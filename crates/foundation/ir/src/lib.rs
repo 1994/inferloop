@@ -44,7 +44,9 @@ pub use execution::{
     OperationIr, PlannedWork, ReadyWork, ResourceSnapshot, SchedulingDecision, StepPlan,
     TaskOutput,
 };
-pub use fusion::{FusedRun, GateActivation, GatedProduct, SigmoidGatedNorm, StreamGateProjection};
+pub use fusion::{
+    DepthMixNorm, FusedRun, GateActivation, GatedProduct, SigmoidGatedNorm, StreamGateProjection,
+};
 pub use hardware::{
     AffineFormat, BackendFormats, BackendKind, BackendRequirements, CapabilityRequirements,
     CheckpointFormat, CodeOffset, ComputeCapability, CudaRequirements, DeviceBackend,
@@ -87,10 +89,8 @@ pub use workload::{
     DecisionAnswer, DecisionQuestion, DecisionReadout, DecisionSchema, FeaturePlan, Pooling,
     RankedDocument, SpeculationPlan, Workload, WorkloadOutput, WorkloadPlan,
 };
-
 mod buffer;
 pub use buffer::SharedOutput;
-
 pub use state_recipe::{
     StateExtent, StateLayout, StateMemory, StateRecipe, StateRecipeOptions, StateRegion,
     StateRegionKind, StateRegionLayout, StateReset,

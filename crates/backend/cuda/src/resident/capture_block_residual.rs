@@ -16,7 +16,7 @@ use infer_cuda_kernels::contract::{
     GATED_UPDATE_OPERANDS, HeadClip, KvCache, LogGain, MAX_HEAD_CLIPS, MAX_SHORT_CONVS, MixNorm,
     Positions, PrefillAppendPlan, Rows, ShortConv, ShortConvOperands,
 };
-use infer_ir::{DataflowGraph, RouteScoring, TensorNode, TensorOp};
+use infer_ir::{DataflowGraph, FusedRun, RouteScoring, TensorNode, TensorOp};
 use std::mem::discriminant;
 
 impl<'a> Capture<'a> {
@@ -118,55 +118,39 @@ impl<'a> Capture<'a> {
     /// # Errors
     /// Returns a missing activation slot or a rejected launch.
     pub(super) fn record_normed_mix(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
-        const PAIR: usize = 2;
-        let (Some(mix), Some(norm)) = (graph.nodes.get(index), graph.nodes.get(index + 1)) else {
-            return Ok(0);
-        };
-        let (
-            TensorOp::DepthMix {
-                queries: 1,
-                hidden,
-                epsilon,
-            },
-            TensorOp::Norm {
-                epsilon: norm_epsilon,
-                offset,
-                head_dim,
-            },
-        ) = (&mix.op, &norm.op)
-        else {
-            return Ok(0);
-        };
-        let &[mixed] = mix.outputs.as_slice() else {
-            return Ok(0);
-        };
-        let only_reader = graph
-            .lifetimes
-            .iter()
-            .any(|lifetime| lifetime.tensor == mixed && lifetime.last_node == index + 1);
-        if !matches!(self.mode, CaptureMode::Flat | CaptureMode::Pooled)
-            || head_dim != hidden
-            || norm.inputs.first() != Some(&mixed)
-            || !only_reader
-        {
+        if !matches!(self.mode, CaptureMode::Flat | CaptureMode::Pooled) {
             return Ok(0);
         }
-        let sources = mix.inputs[1..]
+        let Some(fused) = FusedRun::at(graph, index) else {
+            return Ok(0);
+        };
+        let FusedRun::DepthMixNorm(run) = &fused else {
+            return Ok(0);
+        };
+        let sources = run
+            .sources
             .iter()
             .map(|id| self.input_buffer(*id))
             .collect::<Result<Vec<_>>>()?;
-        let weight = self.input_buffer(norm.inputs[1])?;
+        let weight = self.input_buffer(run.weight)?;
         let normed = MixNorm {
             weight,
-            epsilon: *norm_epsilon,
-            offset: *offset,
+            epsilon: run.norm_epsilon,
+            offset: run.offset,
         };
-        let out = self.input_buffer(norm.outputs[0])?;
-        let query = self.input_buffer(mix.inputs[0])?;
+        let out = self.input_buffer(run.output)?;
+        let query = self.input_buffer(run.query)?;
         self.block_residual()
-            .depth_mix(self.scope, &[out], query, &sources, *epsilon, Some(normed))
+            .depth_mix(
+                self.scope,
+                &[out],
+                query,
+                &sources,
+                run.epsilon,
+                Some(normed),
+            )
             .map_err(error)?;
-        Ok(PAIR)
+        Ok(fused.nodes())
     }
 
     /// The clip a `HeadClip` node records into `out`.

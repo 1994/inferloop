@@ -2,7 +2,7 @@
 //! of the nodes it covers.
 use infer_core::{OpId, Result, TensorId};
 use infer_ir::{
-    DType, DataflowGraph, FusedRun, GateActivation, GatedProduct, SigmoidGatedNorm,
+    DType, DataflowGraph, DepthMixNorm, FusedRun, GateActivation, GatedProduct, SigmoidGatedNorm,
     StreamGateProjection, TensorNode, TensorOp, TensorSpec, TensorStorage,
 };
 
@@ -246,5 +246,111 @@ fn a_stream_gate_projection_whose_projection_is_logits_stays_unfused() -> Result
         WIDTH,
     )?;
     assert_eq!(FusedRun::at(&graph.finish(output)?, 0), None);
+    Ok(())
+}
+
+#[test]
+fn a_one_query_depth_mix_and_its_norm_fuse() -> Result<()> {
+    let mut graph = Graph::default();
+    let (query, first, second, weight) = (
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+    );
+    let mixed = graph.node(
+        TensorOp::DepthMix {
+            queries: 1,
+            hidden: WIDTH,
+            epsilon: EPSILON,
+        },
+        &[query, first, second],
+        WIDTH,
+    )?;
+    let output = graph.node(
+        TensorOp::Norm {
+            epsilon: EPSILON,
+            offset: 0.0,
+            head_dim: WIDTH,
+        },
+        &[mixed, weight],
+        WIDTH,
+    )?;
+    let graph = graph.finish(output)?;
+    assert_eq!(
+        FusedRun::at(&graph, 0),
+        Some(FusedRun::DepthMixNorm(DepthMixNorm {
+            query,
+            sources: vec![first, second],
+            weight,
+            output,
+            hidden: WIDTH,
+            epsilon: EPSILON,
+            norm_epsilon: EPSILON,
+            offset: 0.0,
+            head_dim: WIDTH,
+        }))
+    );
+    assert_eq!(
+        FusedRun::at(&graph, 0).map(|run| (run.nodes(), run.inputs())),
+        Some((2, vec![query, first, second, weight]))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_multi_query_depth_mix_or_live_gate_does_not_fuse() -> Result<()> {
+    let mut graph = Graph::default();
+    let (query, source, weight) = (
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+    );
+    let mixed = graph.node(
+        TensorOp::DepthMix {
+            queries: 2,
+            hidden: WIDTH,
+            epsilon: EPSILON,
+        },
+        &[query, source],
+        WIDTH,
+    )?;
+    let output = graph.node(
+        TensorOp::Norm {
+            epsilon: EPSILON,
+            offset: 0.0,
+            head_dim: WIDTH,
+        },
+        &[mixed, weight],
+        WIDTH,
+    )?;
+    assert_eq!(FusedRun::at(&graph.finish(output)?, 0), None);
+
+    let mut graph = Graph::default();
+    let (query, source, weight) = (
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+    );
+    let mixed = graph.node(
+        TensorOp::DepthMix {
+            queries: 1,
+            hidden: WIDTH,
+            epsilon: EPSILON,
+        },
+        &[query, source],
+        WIDTH,
+    )?;
+    let output = graph.node(
+        TensorOp::Norm {
+            epsilon: EPSILON,
+            offset: 0.0,
+            head_dim: WIDTH,
+        },
+        &[mixed, weight],
+        WIDTH,
+    )?;
+    let result = graph.node(TensorOp::Add, &[output, mixed], WIDTH)?;
+    assert_eq!(FusedRun::at(&graph.finish(result)?, 0), None);
     Ok(())
 }

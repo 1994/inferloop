@@ -52,17 +52,32 @@ pub struct StreamGateProjection {
     pub streams: usize,
 }
 
+/// `Norm(DepthMix(query, sources...), weight)` for a one-query depth mix and its only consumer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DepthMixNorm {
+    pub query: TensorId,
+    pub sources: Vec<TensorId>,
+    pub weight: TensorId,
+    pub output: TensorId,
+    pub hidden: usize,
+    pub epsilon: f32,
+    pub norm_epsilon: f32,
+    pub offset: f32,
+    pub head_dim: usize,
+}
+
 /// A fused run of graph nodes and the tensors it reads and writes.
 ///
 /// The run's intermediate tensors have no reader after it, so a fused kernel writes only
 /// [`Self::output`]. Its inputs are all produced before the run starts, and its output may share
 /// storage with any of them (the lifetime plan frees an input's slot at its last reader): a fused
 /// kernel must read each input element before writing the output element at the same index.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum FusedRun {
     GatedProduct(GatedProduct),
     SigmoidGatedNorm(SigmoidGatedNorm),
     StreamGateProjection(StreamGateProjection),
+    DepthMixNorm(DepthMixNorm),
 }
 
 impl FusedRun {
@@ -72,9 +87,8 @@ impl FusedRun {
         let run = Self::sigmoid_gated_norm(graph, index)
             .map(Self::SigmoidGatedNorm)
             .or_else(|| Self::gated_product(graph, index).map(Self::GatedProduct))
-            .or_else(|| {
-                Self::stream_gate_projection(graph, index).map(Self::StreamGateProjection)
-            })?;
+            .or_else(|| Self::stream_gate_projection(graph, index).map(Self::StreamGateProjection))
+            .or_else(|| Self::depth_mix_norm(graph, index).map(Self::DepthMixNorm))?;
         let members = graph.nodes.get(index..index + run.nodes())?;
         run.closed(graph, index, members).then_some(run)
     }
@@ -85,7 +99,7 @@ impl FusedRun {
         match self {
             Self::GatedProduct(_) => GATED_PRODUCT_NODES,
             Self::SigmoidGatedNorm(_) => SIGMOID_GATED_NORM_NODES,
-            Self::StreamGateProjection(_) => 2,
+            Self::StreamGateProjection(_) | Self::DepthMixNorm(_) => 2,
         }
     }
 
@@ -98,6 +112,13 @@ impl FusedRun {
             Self::GatedProduct(run) => vec![run.gate, run.value],
             Self::SigmoidGatedNorm(run) => vec![run.input, run.gate, run.weight],
             Self::StreamGateProjection(run) => vec![run.input, run.weight, run.residual],
+            Self::DepthMixNorm(run) => {
+                let mut inputs = Vec::with_capacity(run.sources.len() + 2);
+                inputs.push(run.query);
+                inputs.extend_from_slice(&run.sources);
+                inputs.push(run.weight);
+                inputs
+            }
         }
     }
 
@@ -108,6 +129,7 @@ impl FusedRun {
             Self::GatedProduct(run) => run.output,
             Self::SigmoidGatedNorm(run) => run.output,
             Self::StreamGateProjection(run) => run.output,
+            Self::DepthMixNorm(run) => run.output,
         }
     }
 
@@ -166,6 +188,48 @@ impl FusedRun {
             && width.is_multiple_of(head_dim)
             && elements(graph, run.weight) == Some(head_dim))
         .then_some(run)
+    }
+
+    fn depth_mix_norm(graph: &DataflowGraph, index: usize) -> Option<DepthMixNorm> {
+        let [mix, norm] = graph.nodes.get(index..index + 2)? else {
+            return None;
+        };
+        let (
+            TensorOp::DepthMix {
+                queries: 1,
+                hidden,
+                epsilon,
+            },
+            TensorOp::Norm {
+                epsilon: norm_epsilon,
+                offset,
+                head_dim,
+            },
+        ) = (&mix.op, &norm.op)
+        else {
+            return None;
+        };
+        if head_dim != hidden
+            || mix.inputs.is_empty()
+            || mix.outputs.len() != 1
+            || norm.inputs.len() != 2
+            || norm.outputs.len() != 1
+            || norm.inputs[0] != mix.outputs[0]
+        {
+            return None;
+        }
+        let run = DepthMixNorm {
+            query: mix.inputs[0],
+            sources: mix.inputs[1..].to_vec(),
+            weight: norm.inputs[1],
+            output: norm.outputs[0],
+            hidden: *hidden,
+            epsilon: *epsilon,
+            norm_epsilon: *norm_epsilon,
+            offset: *offset,
+            head_dim: *head_dim,
+        };
+        Some(run)
     }
 
     fn stream_gate_projection(graph: &DataflowGraph, index: usize) -> Option<StreamGateProjection> {
