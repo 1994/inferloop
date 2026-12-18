@@ -222,6 +222,9 @@ impl MlpPlan {
         nvfp4: &mut nvfp4_gemm::Workspace,
         active_rows: Option<Buffer<'_, i32>>,
     ) -> Result<Option<usize>> {
+        if arena.activation_bf16(nodes[index].inputs[0]).is_ok() {
+            return Ok(None);
+        }
         match self.multi_linear.get(&index).copied() {
             Some(MultiLinear::Two(indices)) => record_multi_linear_k(
                 scope,
