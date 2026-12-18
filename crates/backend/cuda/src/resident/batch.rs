@@ -1980,6 +1980,7 @@ impl BatchBuilder<'_> {
                         .is_none()
                         .then(|| buffer(prefill_info))
                         .transpose()?,
+                    self.device,
                 )?;
             }
             Dispatch32::Batched => {
