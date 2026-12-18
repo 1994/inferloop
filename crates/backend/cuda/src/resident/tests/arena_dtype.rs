@@ -1,5 +1,6 @@
 use crate::device::CudaDevice;
 use crate::resident::arena::{ActivationArena, ActivationDtype};
+use crate::resident::batch::take_readout;
 use infer_core::{OpId, Result, TensorId};
 use infer_ir::{DType, DataflowGraph, TensorNode, TensorOp, TensorSpec, TensorStorage};
 
@@ -90,5 +91,24 @@ fn bf16_arena_keeps_logits_f32_and_views_exact() -> Result<()> {
         prompt.bytes(),
         ActivationArena::required_prompt_bytes_for(&graph, 4, ActivationDtype::Bf16)?
     );
+    Ok(())
+}
+
+#[test]
+fn bf16_hidden_readout_gets_private_f32_allocation() -> Result<()> {
+    let device = CudaDevice::new(0)?;
+    let graph = fixture_graph(128)?;
+    let arena = ActivationArena::new_with_dtype(&device, &graph, 1 << 20, ActivationDtype::Bf16)?;
+    let hidden = TensorId::new(2)?;
+    let logits = TensorId::new(3)?;
+    let mut entries = Vec::new();
+    let out = take_readout(&device, &arena, Some(hidden), &mut entries)?;
+    assert_eq!(out.len(), 128);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].0, hidden);
+    assert_eq!(entries[0].1.len(), 128);
+    let logits_out = take_readout(&device, &arena, Some(logits), &mut entries)?;
+    assert_eq!(logits_out.len(), 128);
+    assert_eq!(entries.len(), 1, "F32 logits need no widen scratch");
     Ok(())
 }
