@@ -2,12 +2,13 @@
 use super::buffers::buffer;
 #[cfg(test)]
 use super::tests::prefill_demand;
-use super::{ActivationArena, ProgramWeights, capture::error};
+use super::{ActivationArena, ActivationDtype, ProgramWeights, capture::error};
 use crate::constants::METADATA_FIELDS;
 use crate::kernel_source::runtime::Allocation;
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{
-    Buffer, NORM_ROPE_MAX_HEAD_DIM, NormRopeBuffers, NormRopePlan, Recording, RopeMode, RopePlan,
+    Buffer, NORM_ROPE_MAX_HEAD_DIM, NormRopeBf16Buffers, NormRopeBuffers, NormRopePlan, Recording,
+    RopeMode, RopePlan,
 };
 use infer_ir::{DataflowGraph, FusedRun, NormRopePair};
 
@@ -45,7 +46,7 @@ fn record_pair(
         _ => None,
     };
     let slot = arena.slot(pair.output).map_err(error)?;
-    let out = arena.buffer(slot).map_err(error)?;
+    let memory = arena.memory(slot).map_err(error)?;
     let plan = NormRopePlan {
         rope: RopePlan {
             mode,
@@ -57,6 +58,27 @@ fn record_pair(
         epsilon: pair.epsilon,
         offset: pair.offset,
     };
+    let weight = resolve_buffer(arena, weights, pair.norm_weight)?;
+    let frequencies = buffer(frequencies)?;
+    let axes = axes.map(buffer).transpose()?;
+    if memory.dtype() == ActivationDtype::Bf16 {
+        return weights
+            .kernels
+            .rope
+            .norm_rope_bf16(
+                scope,
+                &plan,
+                NormRopeBf16Buffers {
+                    out: memory.buffer_bf16().map_err(error)?,
+                    x: arena.activation_bf16(pair.input).map_err(error)?,
+                    weight,
+                    frequencies,
+                    axes,
+                    metadata,
+                },
+            )
+            .map_err(error);
+    }
     weights
         .kernels
         .rope
@@ -64,11 +86,11 @@ fn record_pair(
             scope,
             &plan,
             NormRopeBuffers {
-                out,
+                out: memory.buffer().map_err(error)?,
                 x: resolve_buffer(arena, weights, pair.input)?,
-                weight: resolve_buffer(arena, weights, pair.norm_weight)?,
-                frequencies: buffer(frequencies)?,
-                axes: axes.map(buffer).transpose()?,
+                weight,
+                frequencies,
+                axes,
                 metadata,
             },
         )

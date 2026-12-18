@@ -747,8 +747,38 @@ pub struct NormRopeBuffers<'a> {
     pub metadata: Buffer<'a, i32>,
 }
 
+/// BF16 norm-rope operands; F32 weights, frequencies, and metadata.
+#[derive(Clone, Copy, Debug)]
+pub struct NormRopeBf16Buffers<'a> {
+    /// `[rows, head_dim]`.
+    pub out: Buffer<'a, Bf16>,
+    /// `[rows, head_dim]`.
+    pub x: Buffer<'a, Bf16>,
+    /// `[head_dim]`.
+    pub weight: Buffer<'a, f32>,
+    /// `[half]`.
+    pub frequencies: Buffer<'a, f32>,
+    /// `[half]`; present exactly when the plan's mode reads per-axis positions.
+    pub axes: Option<Buffer<'a, i32>>,
+    /// Position fields, one row per lane.
+    pub metadata: Buffer<'a, i32>,
+}
+
 /// Rotary position kernels.
 pub trait Rope: Send + Sync {
+    /// BF16 fused norm and rotary, with F32 weights/frequencies and internal arithmetic.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn norm_rope_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &NormRopePlan,
+        buffers: NormRopeBf16Buffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, plan, buffers);
+        Err(unsupported("Rope::norm_rope_bf16"))
+    }
+
     /// Record one rotary launch; no work completes before the graph runs.
     /// # Errors
     /// Fails when a buffer disagrees with the plan, the recording form does not belong to this

@@ -831,6 +831,102 @@ __global__ void core_rms_norm_rope(
     }
 }
 
+__global__ void core_rms_norm_rope_bf16(
+    __nv_bfloat16* out,
+    const __nv_bfloat16* x,
+    const float* __restrict__ weight,
+    const float* __restrict__ freqs,
+    const int* __restrict__ metadata,
+    const int* __restrict__ axes,
+    int mode,
+    int rows,
+    int heads,
+    int dim,
+    int half,
+    int meta_fields,
+    float eps,
+    float offset) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & (WARP_SIZE - 1);
+    const int warps_per_cta = static_cast<int>(blockDim.x) >> 5;
+    const int row = static_cast<int>(blockIdx.x) * warps_per_cta + warp;
+    if (row >= rows || dim > NORM_WARP_MAX_DIM) {
+        return;
+    }
+    const int64_t base = static_cast<int64_t>(row) * dim;
+    const __nv_bfloat16* src = x + base;
+    __nv_bfloat16* dst = out + base;
+    float vals[NORM_ROPE_MAX_ELEMS];
+    float acc = 0.0f;
+#pragma unroll
+    for (int k = 0; k < NORM_ROPE_MAX_ELEMS; ++k) {
+        const int col = k * WARP_SIZE + lane;
+        float v = 0.0f;
+        if (col < dim) {
+            v = __bfloat162float(src[col]);
+            acc += v * v;
+        }
+        vals[k] = v;
+    }
+    const float inv = rsqrtf(warp_sum(acc) / static_cast<float>(dim) + eps);
+#pragma unroll
+    for (int k = 0; k < NORM_ROPE_MAX_ELEMS; ++k) {
+        const int col = k * WARP_SIZE + lane;
+        if (col < dim) {
+            vals[k] = vals[k] * inv * (weight[col] + offset);
+        }
+    }
+
+    const int lane_idx = (mode >= 2) ? (row / heads) : 0;
+    const float fixed_pos = rope_fixed_pos(mode, lane_idx, meta_fields, metadata);
+    if (half >= WARP_SIZE && (half & (WARP_SIZE - 1)) == 0) {
+        const int half_steps = half >> 5;
+        for (int k = 0; k < half_steps; ++k) {
+            const int pair = k * WARP_SIZE + lane;
+            const float angle =
+                rope_angle_fast(mode, lane_idx, fixed_pos, pair, freqs, metadata, axes);
+            float s, c;
+            sincosf(angle, &s, &c);
+            const float a = vals[k];
+            const float b = vals[k + half_steps];
+            dst[pair] = __float2bfloat16(a * c - b * s);
+            dst[pair + half] = __float2bfloat16(b * c + a * s);
+        }
+        for (int k = 2 * half_steps; k < NORM_ROPE_MAX_ELEMS; ++k) {
+            const int col = k * WARP_SIZE + lane;
+            if (col < dim) {
+                dst[col] = __float2bfloat16(vals[k]);
+            }
+        }
+        return;
+    }
+
+    const float partner = __shfl_xor_sync(0xffffffffu, vals[0], half);
+    if (lane < half) {
+        const float angle =
+            rope_angle_fast(mode, lane_idx, fixed_pos, lane, freqs, metadata, axes);
+        float s, c;
+        sincosf(angle, &s, &c);
+        dst[lane] = __float2bfloat16(vals[0] * c - partner * s);
+    } else if (lane < 2 * half) {
+        const int pair = lane - half;
+        const float angle =
+            rope_angle_fast(mode, lane_idx, fixed_pos, pair, freqs, metadata, axes);
+        float s, c;
+        sincosf(angle, &s, &c);
+        dst[lane] = __float2bfloat16(vals[0] * c + partner * s);
+    } else if (lane < dim) {
+        dst[lane] = __float2bfloat16(vals[0]);
+    }
+#pragma unroll
+    for (int k = 1; k < NORM_ROPE_MAX_ELEMS; ++k) {
+        const int col = k * WARP_SIZE + lane;
+        if (col < dim) {
+            dst[col] = __float2bfloat16(vals[k]);
+        }
+    }
+}
+
 __global__ void core_fusion_norm(
     float* __restrict__ out,
     const float* __restrict__ embedding,

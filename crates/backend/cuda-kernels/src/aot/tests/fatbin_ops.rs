@@ -2,8 +2,8 @@ use crate::aot::kernels;
 use crate::aot::runtime::{Allocation, Device, bf16, f4e2m1fnx2, f8e4m3fn};
 use crate::contract::kernels::{
     FusionNormBuffers, GreedyPartials, Norm, NormBf16Buffers, NormBuffers, NormFp4Buffers,
-    NormFp8BlockBuffers, NormMaximumBuffers, NormRopeBuffers, ProductBuffers, RopeBuffers,
-    WeightRef,
+    NormFp8BlockBuffers, NormMaximumBuffers, NormRopeBf16Buffers, NormRopeBuffers, ProductBuffers,
+    RopeBuffers, WeightRef,
 };
 use crate::contract::plan::{
     DownPlan, FusionNormPlan, FusionShape, GreedyPlan, NORM_ROPE_MAX_HEAD_DIM, NormLayout,
@@ -1084,4 +1084,107 @@ fn fatbin_bf16_norm_matches_reference() {
     verify_bf16_norm(&device, 3, 8, false);
     verify_bf16_norm(&device, 130, 8, false);
     verify_bf16_norm(&device, 2, 300, true);
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_bf16_norm_rope_matches_scalar_reference() {
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let rope = &kernels(0).rope;
+    for (heads, head_dim, half, lanes, use_axes) in [
+        (4usize, 64usize, 32usize, 8usize, false),
+        (4, 128, 64, 128, false),
+        (4, 32, 8, 2, true),
+    ] {
+        let rows = lanes * heads;
+        let x_bf16: Vec<bf16> = (0..rows * head_dim)
+            .map(|i| bf16::from_f32((idx_f32(i % 43) - 21.0) * 0.05))
+            .collect();
+        let x: Vec<f32> = x_bf16.iter().map(|value| value.to_f32()).collect();
+        let weight: Vec<f32> = (0..head_dim)
+            .map(|i| idx_f32(i % 11).mul_add(0.04, 0.7))
+            .collect();
+        let freqs: Vec<f32> = (0..half).map(|p| 0.015 * idx_f32(p + 1)).collect();
+        let axes: Vec<i32> = (0..half).map(|p| small_i32(p % 3)).collect();
+        let metadata: Vec<i32> = if use_axes {
+            (0..lanes)
+                .flat_map(|l| {
+                    let li = small_i32(l);
+                    [li + 3, li * 2 + 5, li + 9]
+                })
+                .collect()
+        } else {
+            vec![13]
+        };
+        let d_x = device.upload(x_bf16).expect("bf16 norm rope x");
+        let d_w = device.upload(weight.clone()).expect("weight");
+        let d_freqs = device.upload(freqs.clone()).expect("freqs");
+        let d_axes = device.upload(axes.clone()).expect("axes");
+        let d_meta = device.upload(metadata.clone()).expect("meta");
+        let d_out = device.zeros::<bf16>(rows * head_dim).expect("out");
+        let mode = if use_axes {
+            RopeMode::PromptAxes
+        } else {
+            RopeMode::Prompt
+        };
+        run_graph(&device, |rec| {
+            rope.norm_rope_bf16(
+                rec,
+                &NormRopePlan {
+                    rope: RopePlan {
+                        mode,
+                        rows,
+                        heads,
+                        head_dim,
+                        half,
+                    },
+                    epsilon: EPSILON,
+                    offset: ONE,
+                },
+                NormRopeBf16Buffers {
+                    out: d_out.bf16_buffer(),
+                    x: d_x.bf16_buffer(),
+                    weight: d_w.buffer(),
+                    frequencies: d_freqs.buffer(),
+                    axes: use_axes.then(|| d_axes.buffer()),
+                    metadata: d_meta.buffer(),
+                },
+            )
+        })
+        .expect("run bf16 norm_rope");
+        let mut normed = Vec::with_capacity(rows * head_dim);
+        for row in 0..rows {
+            normed.extend(rms_norm_ref(
+                &x[row * head_dim..(row + 1) * head_dim],
+                &weight,
+                EPSILON,
+                ONE,
+            ));
+        }
+        let meta = &metadata;
+        let ax = &axes;
+        let positions: Vec<f32> = (0..rows)
+            .flat_map(|r| {
+                let lane = r / heads;
+                (0..half).map(move |p| {
+                    if use_axes {
+                        small_i32_f32(meta[lane * 3 + usize::try_from(ax[p]).expect("axis")])
+                    } else {
+                        small_i32_f32(meta[0] + small_i32(lane))
+                    }
+                })
+            })
+            .collect();
+        let want: Vec<f32> = rope_reference(&normed, &freqs, &positions, rows, head_dim, half)
+            .into_iter()
+            .map(|value| bf16::from_f32(value).to_f32())
+            .collect();
+        let got: Vec<f32> = device
+            .read(&d_out)
+            .expect("read bf16 norm_rope")
+            .iter()
+            .map(|value| value.to_f32())
+            .collect();
+        assert_close(&got, &want, 0.02, "bf16 norm_rope");
+    }
 }
