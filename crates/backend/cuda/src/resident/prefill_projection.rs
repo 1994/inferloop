@@ -271,6 +271,9 @@ impl MlpPlan {
         nvfp4: &mut nvfp4_gemm::Workspace,
         active_rows: Option<Buffer<'_, i32>>,
     ) -> Result<bool> {
+        if arena.activation_bf16(nodes[index].inputs[0]).is_ok() {
+            return Ok(false);
+        }
         if let Some(&(gate, up, down)) = self.fused.get(&index) {
             let projections = (&nodes[gate], &nodes[up], &nodes[down]);
             record_fused_mlp(scope, projections, arena, weights, nvfp4)?;
