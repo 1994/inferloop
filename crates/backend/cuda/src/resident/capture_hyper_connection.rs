@@ -76,12 +76,9 @@ impl Capture<'_> {
         Ok(if recorded { fused.nodes() } else { 0 })
     }
 
-    /// Try recording a fused hyper-connection or output-gate run opening at `index`:
-    /// - `[ScaleConst, Split(2), Silu]` (3 nodes), `[ScaleConst, Silu, ScaleConst]` (3 nodes),
-    ///   or `[ScaleConst, Silu]` (2 nodes),
-    /// - `[Norm, Sigmoid, Multiply]` (3 nodes, linear-attention output gate),
-    /// - `[Sigmoid, Multiply]` (2 nodes, self-attention output gate),
-    /// - `[Sigmoid, Scale, Add, StreamScatterAdd]` (4 nodes, shared expert combine + scatter).
+    /// Try recording a fused hyper-connection or output-gate run opening at `index`, dispatching
+    /// on the declared run: split/pair/single scaled Silu, gated norm, gated product, or gated
+    /// add/scatter.
     pub(super) fn record_hc_fused_run(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
         if !matches!(
             self.mode,
@@ -92,19 +89,18 @@ impl Capture<'_> {
         ) {
             return Ok(0);
         }
-        let scale = self.try_record_hc_scale_split_silu(graph, index)?;
-        if scale > 0 {
-            return Ok(scale);
+        let Some(fused) = FusedRun::at(graph, index) else {
+            return Ok(0);
+        };
+        match &fused {
+            FusedRun::ScaledSilu(_) | FusedRun::ScaleSplitSilu(_) | FusedRun::ScalePairSilu(_) => {
+                self.try_record_hc_scale_split_silu(&fused)
+            }
+            FusedRun::SigmoidGatedNorm(_) => self.try_record_gated_rms_norm_sigmoid(&fused),
+            FusedRun::GatedAddScatter(_) => self.try_record_hc_gated_add_scatter(&fused),
+            FusedRun::GatedProduct(_) => self.try_record_sigmoid_mul(&fused),
+            _ => Ok(0),
         }
-        let gated_norm = self.try_record_gated_rms_norm_sigmoid(graph, index)?;
-        if gated_norm > 0 {
-            return Ok(gated_norm);
-        }
-        let scatter = self.try_record_hc_gated_add_scatter(graph, index)?;
-        if scatter > 0 {
-            return Ok(scatter);
-        }
-        self.try_record_sigmoid_mul(graph, index)
     }
 
     #[expect(
@@ -137,12 +133,9 @@ impl Capture<'_> {
             .map_err(error)
     }
 
-    fn try_record_hc_scale_split_silu(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
-        let Some(fused) = FusedRun::at(graph, index) else {
-            return Ok(0);
-        };
+    fn try_record_hc_scale_split_silu(&self, fused: &FusedRun) -> Result<usize> {
         let rows = self.hc_rows();
-        match &fused {
+        match fused {
             FusedRun::ScaledSilu(run) => {
                 let x = self.input_buffer(run.input)?;
                 let total_width = x.len() / rows;
@@ -211,15 +204,8 @@ impl Capture<'_> {
         Ok(fused.nodes())
     }
 
-    fn try_record_hc_gated_add_scatter(
-        &self,
-        graph: &DataflowGraph,
-        index: usize,
-    ) -> Result<usize> {
-        let Some(fused) = FusedRun::at(graph, index) else {
-            return Ok(0);
-        };
-        let FusedRun::GatedAddScatter(run) = &fused else {
+    fn try_record_hc_gated_add_scatter(&self, fused: &FusedRun) -> Result<usize> {
+        let FusedRun::GatedAddScatter(run) = fused else {
             return Ok(0);
         };
         let rows = self.hc_rows();
@@ -251,12 +237,8 @@ impl Capture<'_> {
         Ok(fused.nodes())
     }
 
-    fn try_record_gated_rms_norm_sigmoid(
-        &self,
-        graph: &DataflowGraph,
-        index: usize,
-    ) -> Result<usize> {
-        let Some(run @ FusedRun::SigmoidGatedNorm(gated)) = FusedRun::at(graph, index) else {
+    fn try_record_gated_rms_norm_sigmoid(&self, fused: &FusedRun) -> Result<usize> {
+        let FusedRun::SigmoidGatedNorm(gated) = fused else {
             return Ok(0);
         };
         let rows = self.hc_rows();
@@ -287,18 +269,19 @@ impl Capture<'_> {
                 gated.epsilon,
             )
             .map_err(error)?;
-        Ok(run.nodes())
+        Ok(fused.nodes())
     }
 
-    fn try_record_sigmoid_mul(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
-        let Some(
-            run @ FusedRun::GatedProduct(GatedProduct {
-                activation: GateActivation::Sigmoid,
-                gate,
-                value,
-                output,
-            }),
-        ) = FusedRun::at(graph, index)
+    fn try_record_sigmoid_mul(&self, fused: &FusedRun) -> Result<usize> {
+        let FusedRun::GatedProduct(product) = fused else {
+            return Ok(0);
+        };
+        let GatedProduct {
+            activation: GateActivation::Sigmoid,
+            gate,
+            value,
+            output,
+        } = *product
         else {
             return Ok(0);
         };
@@ -313,7 +296,7 @@ impl Capture<'_> {
             .hyper_connection
             .sigmoid_mul(self.scope, out, x, gate)
             .map_err(error)?;
-        Ok(run.nodes())
+        Ok(fused.nodes())
     }
 
     /// Record a stateless hyper-connection operator into `output`.
