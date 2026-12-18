@@ -522,9 +522,10 @@ fn scale_silu_variants_fuse_and_dead_intermediates_stay_required() -> Result<()>
 #[test]
 fn a_routed_expert_down_and_combine_fuse_while_the_down_output_dies() -> Result<()> {
     let mut graph = Graph::default();
-    let (input, routes, bank) = (
+    let (input, routes, bank, bank_b) = (
         graph.input(WIDTH)?,
         graph.input(HEAD_DIM)?,
+        graph.input(WIDTH)?,
         graph.input(WIDTH)?,
     );
     let down = graph.node(
@@ -535,7 +536,7 @@ fn a_routed_expert_down_and_combine_fuse_while_the_down_output_dies() -> Result<
             output: 2,
             routed_input: true,
         },
-        &[input, routes, bank],
+        &[input, routes, bank, bank_b],
         WIDTH,
     )?;
     let output = graph.node(
@@ -556,15 +557,16 @@ fn a_routed_expert_down_and_combine_fuse_while_the_down_output_dies() -> Result<
             input,
             expert_input: 1,
             routes,
-            bank,
+            weights: vec![bank, bank_b],
             output,
         }))
     );
 
     let mut graph = Graph::default();
-    let (input, routes, bank) = (
+    let (input, routes, bank, bank_b) = (
         graph.input(WIDTH)?,
         graph.input(HEAD_DIM)?,
+        graph.input(WIDTH)?,
         graph.input(WIDTH)?,
     );
     let down = graph.node(
@@ -575,7 +577,7 @@ fn a_routed_expert_down_and_combine_fuse_while_the_down_output_dies() -> Result<
             output: 2,
             routed_input: true,
         },
-        &[input, routes, bank],
+        &[input, routes, bank, bank_b],
         WIDTH,
     )?;
     let output = graph.node(
@@ -587,6 +589,76 @@ fn a_routed_expert_down_and_combine_fuse_while_the_down_output_dies() -> Result<
         WIDTH,
     )?;
     let result = graph.node(TensorOp::Add, &[output, down], WIDTH)?;
+    assert_eq!(FusedRun::at(&graph.finish(result)?, 0), None);
+    Ok(())
+}
+
+#[test]
+fn a_routed_expert_swiglu_fuses_while_its_gate_up_and_silu_die() -> Result<()> {
+    let mut graph = Graph::default();
+    let (input, routes, gate_bank, gate_bank_b, up_bank, up_bank_b) = (
+        graph.input(WIDTH)?,
+        graph.input(HEAD_DIM)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+    );
+    let linear = TensorOp::ExpertLinear {
+        experts: 2,
+        active: 2,
+        input: 1,
+        output: 2,
+        routed_input: true,
+    };
+    let gate = graph.node(
+        linear.clone(),
+        &[input, routes, gate_bank, gate_bank_b],
+        WIDTH,
+    )?;
+    let up = graph.node(linear, &[input, routes, up_bank, up_bank_b], WIDTH)?;
+    let silu = graph.node(TensorOp::Silu, &[gate], WIDTH)?;
+    let output = graph.node(TensorOp::Multiply, &[silu, up], WIDTH)?;
+    let graph = graph.finish(output)?;
+    let Some(FusedRun::ExpertSwiGLU(run)) = FusedRun::at(&graph, 0) else {
+        panic!("expected ExpertSwiGLU");
+    };
+    assert_eq!(run.experts, 2);
+    assert_eq!(run.active, 2);
+    assert_eq!(run.rows, 2);
+    assert_eq!(run.input, input);
+    assert_eq!(run.expert_input, 1);
+    assert_eq!(run.routes, routes);
+    assert_eq!(run.gate_weights, [gate_bank, gate_bank_b]);
+    assert_eq!(run.up_weights, [up_bank, up_bank_b]);
+    assert_eq!(run.output, output);
+    assert!(run.routed_input);
+
+    let mut graph = Graph::default();
+    let (input, routes, gate_bank, gate_bank_b, up_bank, up_bank_b) = (
+        graph.input(WIDTH)?,
+        graph.input(HEAD_DIM)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+    );
+    let linear = TensorOp::ExpertLinear {
+        experts: 2,
+        active: 2,
+        input: 1,
+        output: 2,
+        routed_input: true,
+    };
+    let gate = graph.node(
+        linear.clone(),
+        &[input, routes, gate_bank, gate_bank_b],
+        WIDTH,
+    )?;
+    let up = graph.node(linear, &[input, routes, up_bank, up_bank_b], WIDTH)?;
+    let silu = graph.node(TensorOp::Silu, &[gate], WIDTH)?;
+    let output = graph.node(TensorOp::Multiply, &[silu, up], WIDTH)?;
+    let result = graph.node(TensorOp::Add, &[output, gate], WIDTH)?;
     assert_eq!(FusedRun::at(&graph.finish(result)?, 0), None);
     Ok(())
 }

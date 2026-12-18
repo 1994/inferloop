@@ -252,9 +252,9 @@ pub struct RankedDocument {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum WorkloadOutput {
     Tokens(crate::TokenBuffer),
-    Embedding(crate::SharedOutput<f32>),
-    Ranking(crate::SharedOutput<RankedDocument>),
-    Decisions(crate::SharedOutput<DecisionAnswer>),
+    Embedding(SharedOutput<f32>),
+    Ranking(SharedOutput<RankedDocument>),
+    Decisions(SharedOutput<DecisionAnswer>),
 }
 
 impl WorkloadOutput {
@@ -267,3 +267,5 @@ impl WorkloadOutput {
         }
     }
 }
+
+pub use crate::buffer::SharedOutput;
