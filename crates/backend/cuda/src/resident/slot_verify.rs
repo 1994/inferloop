@@ -481,6 +481,7 @@ impl BatchBuilder<'_> {
     ) -> Result<usize> {
         let mut no_fusion = None;
         let capture = Capture {
+            device: self.device,
             scope,
             arena,
             weights: self.weights,
@@ -528,6 +529,7 @@ impl BatchBuilder<'_> {
             let slot = lane / verify;
             let position = lane % verify;
             let mut capture = Capture {
+                device: self.device,
                 scope,
                 arena,
                 weights: self.weights,
@@ -627,6 +629,7 @@ impl BatchBuilder<'_> {
                 match dispatch32(node, self.weights) {
                     Dispatch32::Linear => return Err(error("slot verify linear dispatch")),
                     Dispatch32::Batched => Capture {
+                        device: self.device,
                         scope,
                         arena,
                         weights: self.weights,

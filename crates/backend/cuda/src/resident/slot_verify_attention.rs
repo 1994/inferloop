@@ -279,6 +279,7 @@ impl BatchBuilder<'_> {
         for (lane, meta) in metadata.iter().enumerate() {
             let slot = lane / verify;
             Capture {
+                device: self.device,
                 scope,
                 arena,
                 weights: self.weights,
@@ -516,6 +517,7 @@ impl BatchBuilder<'_> {
         for (lane, metadata) in metadata.iter().enumerate().skip(first_lane) {
             let slot = lane / VERIFY_LANES;
             Capture {
+                device: self.device,
                 scope,
                 arena,
                 weights: self.weights,
