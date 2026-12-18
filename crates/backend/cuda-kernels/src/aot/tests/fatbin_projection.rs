@@ -2717,3 +2717,63 @@ fn fatbin_dense_bf16_mma_io_matches_reference() {
         }
     }
 }
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_last_rows_bf16_matches_reference() {
+    const HIDDEN: usize = 8;
+    const LANES: usize = 4;
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    let rows_host: Vec<bf16> = (0..LANES * HIDDEN)
+        .map(|i| bf16::from_f32(idx_f32(i).mul_add(0.125, -0.5)))
+        .collect();
+    let d_rows = device.upload(rows_host.clone()).expect("rows");
+    let d_out = device.zeros::<f32>(HIDDEN).expect("one out");
+    let one_meta = device.upload(vec![0i32, 3, 0, 0]).expect("one meta");
+    run_graph(&device, |rec| {
+        proj.last_rows_bf16(
+            rec,
+            &LastRowsPlan {
+                kind: LastRowsKind::One,
+                lanes: LANES,
+                hidden: HIDDEN,
+            },
+            d_out.buffer(),
+            d_rows.bf16_buffer(),
+            one_meta.buffer(),
+        )
+    })
+    .expect("bf16 last rows one");
+    let got = device.read(&d_out).expect("read one");
+    for col in 0..HIDDEN {
+        assert_eq!(got[col], rows_host[2 * HIDDEN + col].to_f32());
+    }
+
+    let segments_out = device.zeros::<f32>(2 * HIDDEN).expect("segments out");
+    let segments_meta = device
+        .upload(vec![0i32, 2, 0, 0, 0, 1, 0, 0])
+        .expect("segments meta");
+    run_graph(&device, |rec| {
+        proj.last_rows_bf16(
+            rec,
+            &LastRowsPlan {
+                kind: LastRowsKind::Segments { segment_rows: 2 },
+                lanes: LANES,
+                hidden: HIDDEN,
+            },
+            segments_out.buffer(),
+            d_rows.bf16_buffer(),
+            segments_meta.buffer(),
+        )
+    })
+    .expect("bf16 last rows segments");
+    let got_segments = device.read(&segments_out).expect("read segments");
+    for col in 0..HIDDEN {
+        assert_eq!(got_segments[col], rows_host[HIDDEN + col].to_f32());
+        assert_eq!(
+            got_segments[HIDDEN + col],
+            rows_host[2 * HIDDEN + col].to_f32()
+        );
+    }
+}

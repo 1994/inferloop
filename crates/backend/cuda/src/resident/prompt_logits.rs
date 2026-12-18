@@ -88,22 +88,31 @@ pub(super) fn record(
     let width = arena.lanes();
     let hidden = row.len();
     {
-        let input = arena.get(node.inputs[0]).map_err(error)?;
-        weights
-            .kernels
-            .projection
-            .last_rows(
-                scope,
-                &LastRowsPlan {
-                    kind: LastRowsKind::One,
-                    lanes: width,
-                    hidden,
-                },
-                row.operand(),
-                buffer(&input)?,
-                buffer(metadata)?,
-            )
-            .map_err(error)?;
+        let plan = LastRowsPlan {
+            kind: LastRowsKind::One,
+            lanes: width,
+            hidden,
+        };
+        if let Ok(input) = arena.activation_bf16(node.inputs[0]) {
+            weights
+                .kernels
+                .projection
+                .last_rows_bf16(scope, &plan, row.operand(), input, buffer(metadata)?)
+                .map_err(error)?;
+        } else {
+            let input = arena.get(node.inputs[0]).map_err(error)?;
+            weights
+                .kernels
+                .projection
+                .last_rows(
+                    scope,
+                    &plan,
+                    row.operand(),
+                    buffer(&input)?,
+                    buffer(metadata)?,
+                )
+                .map_err(error)?;
+        }
     }
     let slot = arena.slot(node.outputs[0]).map_err(error)?;
     let output = arena.buffer(slot).map_err(error)?;
