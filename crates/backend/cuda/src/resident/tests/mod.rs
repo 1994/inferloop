@@ -1,3 +1,4 @@
+mod arena_dtype;
 #[cfg(feature = "cuda-tile")]
 mod arena_tensors;
 #[cfg(feature = "cuda-tile")]

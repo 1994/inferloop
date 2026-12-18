@@ -6,13 +6,15 @@ use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::bf16;
 use crate::kernel_source::runtime::f8e4m3fn;
 use infer_core::{Error, Result, TensorId};
-use infer_cuda_kernels::contract::{Buffer, Fp8};
+use infer_cuda_kernels::contract::{Bf16, Buffer, Fp8};
 use infer_ir::DataflowGraph;
 use std::collections::BTreeMap;
 use std::mem::size_of;
 
 /// Slot layout of one graph: `last_node` and element count per reused slot.
 type ArenaLayout = (Vec<(usize, usize)>, BTreeMap<TensorId, usize>);
+/// Sizes, tensor-to-slot map, and isolated logits slot of a planned arena.
+type PlannedArena = (Vec<usize>, BTreeMap<TensorId, usize>, Option<usize>);
 
 /// Element storage of an activation arena.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,14 +47,25 @@ pub struct ActivationArena {
     /// pool captures a narrow decode rung over it, unlike a scalar `new` arena.
     batched: bool,
     dtype: ActivationDtype,
-    elements: usize,
 }
 
 impl ActivationArena {
     /// # Errors
     /// Rejects invalid graphs, overflowing budgets and failed device allocation.
     pub fn new(device: &CudaDevice, graph: &DataflowGraph, byte_budget: usize) -> Result<Self> {
-        Self::plan(device, graph, 1, byte_budget, false)
+        Self::plan(device, graph, 1, byte_budget, false, ActivationDtype::F32)
+    }
+
+    /// A single-row arena in the requested activation dtype, with logits kept F32.
+    /// # Errors
+    /// Rejects invalid graphs, overflowing budgets and failed device allocation.
+    pub fn new_with_dtype(
+        device: &CudaDevice,
+        graph: &DataflowGraph,
+        byte_budget: usize,
+        dtype: ActivationDtype,
+    ) -> Result<Self> {
+        Self::plan(device, graph, 1, byte_budget, false, dtype)
     }
 
     /// One slot per plan entry holding `lanes` concatenated rows: activations of
@@ -68,7 +81,30 @@ impl ActivationArena {
         if lanes == 0 {
             return Err(Error::invalid("batched activation lanes"));
         }
-        Self::plan(device, graph, lanes, byte_budget, true)
+        Self::plan(
+            device,
+            graph,
+            lanes,
+            byte_budget,
+            true,
+            ActivationDtype::F32,
+        )
+    }
+
+    /// Batched arena in the requested activation dtype, with logits kept F32.
+    /// # Errors
+    /// Rejects zero lanes, invalid graphs, overflowing budgets and failed device allocation.
+    pub fn new_batched_with_dtype(
+        device: &CudaDevice,
+        graph: &DataflowGraph,
+        lanes: usize,
+        byte_budget: usize,
+        dtype: ActivationDtype,
+    ) -> Result<Self> {
+        if lanes == 0 {
+            return Err(Error::invalid("batched activation lanes"));
+        }
+        Self::plan(device, graph, lanes, byte_budget, true, dtype)
     }
 
     /// Slot layout after last-consumer reuse, with the tensor-to-slot mapping. A `single`
@@ -156,36 +192,57 @@ impl ActivationArena {
         Self::bytes_for(graph, lanes, graph.logits, dtype)
     }
 
+    fn planned_layout(
+        graph: &DataflowGraph,
+        lanes: usize,
+        single: Option<TensorId>,
+        dtype: ActivationDtype,
+    ) -> Result<PlannedArena> {
+        let isolate_logits = dtype == ActivationDtype::Bf16 && graph.logits.is_some();
+        let (mut sizes, indices) = Self::sizes(
+            graph,
+            lanes,
+            if isolate_logits { graph.logits } else { single },
+        )?;
+        let logits_slot = graph.logits.and_then(|id| indices.get(&id).copied());
+        if isolate_logits
+            && single.is_none()
+            && let Some(slot) = logits_slot.and_then(|slot| sizes.get_mut(slot))
+        {
+            *slot = slot
+                .checked_mul(lanes)
+                .ok_or_else(|| Error::invalid("activation size overflow"))?;
+        }
+        Ok((sizes, indices, logits_slot))
+    }
+
+    fn planned_bytes(
+        sizes: &[usize],
+        logits_slot: Option<usize>,
+        dtype: ActivationDtype,
+    ) -> Result<usize> {
+        sizes
+            .iter()
+            .enumerate()
+            .try_fold(0usize, |sum, (slot, size)| {
+                let bytes = if dtype == ActivationDtype::Bf16 && Some(slot) == logits_slot {
+                    F32_BYTES
+                } else {
+                    dtype.bytes_per_element()
+                };
+                sum.checked_add(size.checked_mul(bytes)?)
+            })
+            .ok_or_else(|| Error::invalid("activation size overflow"))
+    }
+
     fn bytes_for(
         graph: &DataflowGraph,
         lanes: usize,
         single: Option<TensorId>,
         dtype: ActivationDtype,
     ) -> Result<usize> {
-        let isolate_logits = dtype == ActivationDtype::Bf16 && graph.logits.is_some();
-        let (sizes, indices) = Self::sizes(
-            graph,
-            lanes,
-            if isolate_logits { graph.logits } else { single },
-        )?;
-        let logits_slot = graph.logits.and_then(|id| indices.get(&id).copied());
-        sizes
-            .iter()
-            .enumerate()
-            .try_fold(0usize, |sum, (slot, size)| {
-                let elements = if isolate_logits && single.is_none() && Some(slot) == logits_slot {
-                    size.checked_mul(lanes)?
-                } else {
-                    *size
-                };
-                let bytes = if dtype == ActivationDtype::Bf16 && Some(slot) == logits_slot {
-                    F32_BYTES
-                } else {
-                    dtype.bytes_per_element()
-                };
-                sum.checked_add(elements.checked_mul(bytes)?)
-            })
-            .ok_or_else(|| Error::invalid("activation size overflow"))
+        let (sizes, _, logits_slot) = Self::planned_layout(graph, lanes, single, dtype)?;
+        Self::planned_bytes(&sizes, logits_slot, dtype)
     }
 
     /// One lane of this batched arena as a single-row arena whose slots are that lane's rows,
@@ -206,7 +263,6 @@ impl ActivationArena {
             lanes: 1,
             batched: true,
             dtype: self.dtype,
-            elements: self.elements / self.lanes,
         })
     }
 
@@ -230,7 +286,6 @@ impl ActivationArena {
             lanes: self.lanes,
             batched: self.batched,
             dtype: self.dtype,
-            elements: self.elements,
         })
     }
 
@@ -247,7 +302,7 @@ impl ActivationArena {
         lanes: usize,
         single: Option<TensorId>,
     ) -> Result<Self> {
-        let (sizes, indices) = Self::sizes(graph, lanes, single)?;
+        let (sizes, indices, _) = Self::planned_layout(graph, lanes, single, self.dtype)?;
         if lanes == 0 || lanes > self.lanes || indices != self.indices {
             return Err(Error::invalid("narrowed arena layout"));
         }
@@ -268,7 +323,6 @@ impl ActivationArena {
             lanes,
             batched: self.batched,
             dtype: self.dtype,
-            elements: sizes.iter().sum(),
         })
     }
 
@@ -285,7 +339,7 @@ impl ActivationArena {
         start: usize,
         single: Option<TensorId>,
     ) -> Result<Self> {
-        let (sizes, indices) = Self::sizes(graph, rows, single)?;
+        let (sizes, indices, _) = Self::planned_layout(graph, rows, single, self.dtype)?;
         if rows == 0 || start + rows > self.lanes || indices != self.indices {
             return Err(Error::invalid("arena segment layout"));
         }
@@ -311,7 +365,6 @@ impl ActivationArena {
             lanes: rows,
             batched: self.batched,
             dtype: self.dtype,
-            elements: sizes.iter().sum(),
         })
     }
 
@@ -328,7 +381,31 @@ impl ActivationArena {
         if lanes == 0 {
             return Err(Error::invalid("batched activation lanes"));
         }
-        Self::plan_with(device, graph, lanes, byte_budget, graph.logits, true)
+        Self::plan_with(
+            device,
+            graph,
+            lanes,
+            byte_budget,
+            graph.logits,
+            true,
+            ActivationDtype::F32,
+        )
+    }
+
+    /// Prompt arena in the requested activation dtype, with one-row F32 logits.
+    /// # Errors
+    /// Rejects zero lanes, invalid graphs, overflowing budgets and failed device allocation.
+    pub fn new_prompt_with_dtype(
+        device: &CudaDevice,
+        graph: &DataflowGraph,
+        lanes: usize,
+        byte_budget: usize,
+        dtype: ActivationDtype,
+    ) -> Result<Self> {
+        if lanes == 0 {
+            return Err(Error::invalid("batched activation lanes"));
+        }
+        Self::plan_with(device, graph, lanes, byte_budget, graph.logits, true, dtype)
     }
 
     fn plan(
@@ -337,8 +414,9 @@ impl ActivationArena {
         lanes: usize,
         byte_budget: usize,
         batched: bool,
+        dtype: ActivationDtype,
     ) -> Result<Self> {
-        Self::plan_with(device, graph, lanes, byte_budget, None, batched)
+        Self::plan_with(device, graph, lanes, byte_budget, None, batched, dtype)
     }
 
     fn plan_with(
@@ -348,35 +426,37 @@ impl ActivationArena {
         byte_budget: usize,
         single: Option<TensorId>,
         batched: bool,
+        dtype: ActivationDtype,
     ) -> Result<Self> {
-        let (sizes, indices) = Self::sizes(graph, lanes, single)?;
-        let elements = sizes
-            .iter()
-            .try_fold(0usize, |sum, size| sum.checked_add(*size))
-            .ok_or_else(|| Error::invalid("activation size overflow"))?;
-        if elements
-            .checked_mul(F32_BYTES)
-            .is_none_or(|bytes| bytes > byte_budget)
-        {
+        let (sizes, indices, logits_slot) = Self::planned_layout(graph, lanes, single, dtype)?;
+        let bytes = Self::planned_bytes(sizes.as_slice(), logits_slot, dtype)?;
+        if bytes > byte_budget {
             return Err(Error::invalid("device activation budget exceeded"));
         }
         let mut slots = Vec::with_capacity(sizes.len());
-        for size in sizes {
-            slots.push(Slot::new(device.tile().zeros::<f32>(size)?, 0, size)?);
+        for (index, size) in sizes.into_iter().enumerate() {
+            let storage = if dtype == ActivationDtype::Bf16 && logits_slot != Some(index) {
+                SlotStorage::Bf16(device.tile().zeros::<bf16>(size)?)
+            } else {
+                SlotStorage::F32(device.tile().zeros::<f32>(size)?)
+            };
+            slots.push(Slot::new(storage, 0, size)?);
         }
         Ok(Self {
             indices,
             slots,
             lanes,
             batched,
-            dtype: ActivationDtype::F32,
-            elements,
+            dtype,
         })
     }
 
     #[must_use]
-    pub const fn bytes(&self) -> usize {
-        self.elements * self.dtype.bytes_per_element()
+    pub fn bytes(&self) -> usize {
+        self.slots
+            .iter()
+            .map(|slot| slot.len * slot.memory.bytes_per_element())
+            .sum()
     }
 
     #[must_use]
@@ -407,6 +487,13 @@ impl ActivationArena {
     /// Rejects tensors which are not graph activations.
     pub(crate) fn activation(&self, id: TensorId) -> Result<Buffer<'_, f32>> {
         self.buffer(self.slot(id)?)
+    }
+
+    /// Activation `id` as a BF16 kernel operand.
+    /// # Errors
+    /// Rejects tensors which are not BF16 graph activations.
+    pub fn activation_bf16(&self, id: TensorId) -> Result<Buffer<'_, Bf16>> {
+        self.at(self.slot(id)?)?.buffer_bf16()
     }
 
     /// Slot `index` as a kernel operand, kept alive by any recording that retains it.
@@ -441,7 +528,7 @@ impl ActivationArena {
 /// Elements `offset..offset + len` of an arena slot, sharing its allocation.
 #[derive(Clone)]
 pub struct SlotMemory {
-    memory: Allocation<f32>,
+    memory: SlotStorage,
     offset: usize,
     len: usize,
 }
@@ -449,11 +536,11 @@ pub struct SlotMemory {
 impl SlotMemory {
     /// The memory as a kernel operand, kept alive by any recording that retains it.
     /// # Errors
-    /// As [`Buffer::slice`], which cannot fail for a range the arena checked.
+    /// As [`Buffer::slice`], which cannot fail for a range the arena checked, or when the
+    /// slot does not hold F32 elements.
     pub(crate) fn buffer(&self) -> Result<Buffer<'_, f32>> {
-        self.memory
-            .buffer()
-            .slice(self.offset..self.offset + self.len)
+        let memory = self.memory.f32()?;
+        memory.buffer().slice(self.offset..self.offset + self.len)
     }
 
     #[must_use]
@@ -470,21 +557,69 @@ impl SlotMemory {
     /// The slot as an allocation of its own, holding a share of the arena memory, for an owner
     /// that outlives this handle, such as a graph's readout rows.
     /// # Errors
-    /// As [`Allocation::slice`], which cannot fail for a range the arena checked.
+    /// As [`Allocation::slice`], which cannot fail for a range the arena checked, or when the
+    /// slot does not hold F32 elements.
     pub(crate) fn allocation(&self) -> Result<Allocation<f32>> {
-        self.memory.slice(self.offset..self.offset + self.len)
+        let memory = self.memory.f32()?;
+        memory.slice(self.offset..self.offset + self.len)
+    }
+}
+
+/// One slot's physical elements, either F32 or BF16.
+#[derive(Clone)]
+enum SlotStorage {
+    F32(Allocation<f32>),
+    Bf16(Allocation<bf16>),
+}
+
+impl SlotStorage {
+    fn len(&self) -> usize {
+        match self {
+            Self::F32(memory) => memory.len(),
+            Self::Bf16(memory) => memory.len(),
+        }
+    }
+
+    const fn bytes_per_element(&self) -> usize {
+        match self {
+            Self::F32(_) => F32_BYTES,
+            Self::Bf16(_) => size_of::<bf16>(),
+        }
+    }
+
+    fn f32(&self) -> Result<&Allocation<f32>> {
+        if let Self::F32(memory) = self {
+            Ok(memory)
+        } else {
+            Err(Error::invalid("activation slot is not F32"))
+        }
+    }
+
+    fn bf16(&self) -> Result<&Allocation<bf16>> {
+        if let Self::Bf16(memory) = self {
+            Ok(memory)
+        } else {
+            Err(Error::invalid("activation slot is not BF16"))
+        }
+    }
+
+    fn device(&self) -> usize {
+        match self {
+            Self::F32(memory) => memory.device(),
+            Self::Bf16(memory) => memory.device(),
+        }
     }
 }
 
 /// Elements `offset..offset + len` of an allocation that every view of the slot shares.
 pub(super) struct Slot {
-    pub(super) memory: Allocation<f32>,
+    memory: SlotStorage,
     pub(super) offset: usize,
     pub(super) len: usize,
 }
 
 impl Slot {
-    fn new(memory: Allocation<f32>, offset: usize, len: usize) -> Result<Self> {
+    fn new(memory: SlotStorage, offset: usize, len: usize) -> Result<Self> {
         if offset.checked_add(len).is_none_or(|end| end > memory.len()) {
             return Err(Error::invalid("activation slot range"));
         }
@@ -515,9 +650,20 @@ impl Slot {
         self.range(lane * row, row)
     }
 
+    #[cfg(all(test, feature = "cuda-tile"))]
+    pub(super) fn f32_storage(&self) -> Result<&Allocation<f32>> {
+        self.memory.f32()
+    }
+
     fn buffer(&self) -> Result<Buffer<'_, f32>> {
-        self.memory
-            .buffer()
+        let memory = self.memory.f32()?;
+        memory.buffer().slice(self.offset..self.offset + self.len)
+    }
+
+    fn buffer_bf16(&self) -> Result<Buffer<'_, Bf16>> {
+        let memory = self.memory.bf16()?;
+        memory
+            .bf16_buffer()
             .slice(self.offset..self.offset + self.len)
     }
 
