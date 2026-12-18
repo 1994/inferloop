@@ -8,7 +8,10 @@ use crate::kernel_source::kernels as tile_kernels;
 use crate::kernel_source::runtime::bf16;
 use crate::mlp::{Matrix, ProjectionWeight};
 use crate::resident::arena::ActivationDtype;
+use crate::resident::attention_decode;
 use crate::resident::batch_projection;
+use crate::resident::buffers::buffer;
+use crate::resident::capture::{Capture, CaptureMode};
 use crate::resident::{
     ActivationArena, NarrowElement, ProgramWeights, PromptScratchRegistry, nvfp4_gemm,
 };
@@ -204,6 +207,74 @@ fn bf16_dense_slot_projection_matches_reference() -> TestResult {
                 assert!(
                     (actual - want).abs() <= 0.05,
                     "bf16 slot projection lane {lane} row {row}: {actual} vs {want}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "cuda-device: BF16 dense Capture::record_program"]
+fn bf16_dense_record_program_matches_reference() -> TestResult {
+    let device = CudaDevice::new(0)?;
+    let mut fixture = Fixture::new(&device, [1, 5, 32])?;
+    let mut graph = fixture.graph.clone();
+    graph.nodes.remove(0);
+    graph.nodes.truncate(2);
+    let mut nvfp4 = nvfp4_gemm::Workspace::new(&device, &graph, &fixture.weights, &[])?;
+    let mut attention = attention_decode::Workspace::new(&device, &graph, 32)?;
+    let mut states = BTreeMap::new();
+    let mut fp8_states = BTreeMap::new();
+    let metadata = device.runtime().zeros::<i32>(4)?;
+    let table = device.runtime().zeros::<i32>(1)?;
+    let external = device.runtime().zeros::<f32>(32)?;
+    let mut fusion = None;
+    let captured = device.tile().capture(|scope| {
+        let mut capture = Capture {
+            scope,
+            device: &device,
+            arena: &mut fixture.arena,
+            weights: &fixture.weights,
+            nvfp4: &mut nvfp4,
+            attention: &mut attention,
+            states: &mut states,
+            fp8_states: &mut fp8_states,
+            metadata: buffer(&metadata)?,
+            table: buffer(&table)?,
+            external: buffer(&external)?,
+            capacity: 32,
+            fusion: &mut fusion,
+            mode: CaptureMode::Flat,
+        };
+        capture.record_program(&graph, false, None)
+    })?;
+    block_on(device.tile().run(captured.launch()))?;
+    let [lanes, rows, columns] = fixture.shape;
+    let input: Vec<bf16> = device.read_buffer(fixture.arena.activation_bf16(id(1))?)?;
+    for (output, weight) in [(3usize, 0usize), (5usize, 1usize)] {
+        let got: Vec<f32> = if output == 5 {
+            device.read_buffer(fixture.arena.activation(id(5))?)?
+        } else {
+            device
+                .read_buffer::<bf16>(fixture.arena.activation_bf16(id(output as u64))?)?
+                .into_iter()
+                .map(bf16::to_f32)
+                .collect()
+        };
+        for lane in 0..lanes {
+            for row in 0..rows {
+                let mut want = 0.0f32;
+                for column in 0..columns {
+                    want = input[lane * columns + column].to_f32().mul_add(
+                        fixture.original_weights[weight][row * columns + column].to_f32(),
+                        want,
+                    );
+                }
+                let actual = got[lane * rows + row];
+                assert!(
+                    (actual - want).abs() <= 0.05,
+                    "bf16 record_program lane {lane} row {row}: {actual} vs {want}"
                 );
             }
         }
