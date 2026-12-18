@@ -323,6 +323,36 @@ pub trait Projection: Send + Sync {
         Err(unsupported("Projection::embedding_batch"))
     }
 
+    /// Dense BF16×BF16 projection with BF16 output.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn dense_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &DenseRowsPlan,
+        out: Buffer<'_, Bf16>,
+        x: Buffer<'_, Bf16>,
+        w: Buffer<'_, Bf16>,
+    ) -> Result<()> {
+        let _ = (recording, plan, out, x, w);
+        Err(unsupported("Projection::dense_bf16"))
+    }
+
+    /// Dense BF16×BF16 projection with F32 output.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn dense_bf16_f32(
+        &self,
+        recording: &Recording<'_>,
+        plan: &DenseRowsPlan,
+        out: Buffer<'_, f32>,
+        x: Buffer<'_, Bf16>,
+        w: Buffer<'_, Bf16>,
+    ) -> Result<()> {
+        let _ = (recording, plan, out, x, w);
+        Err(unsupported("Projection::dense_bf16_f32"))
+    }
+
     /// BF16 projection of a pool's rows over an explicit output and depth tile.
     /// # Errors
     /// Fails when a buffer disagrees with the plan, or the launch is rejected.

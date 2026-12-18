@@ -30,7 +30,7 @@ use std::sync::{Arc, OnceLock};
 
 const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/projection-ops.fatbin"));
 
-const ENTRIES: [&str; 44] = [
+const ENTRIES: [&str; 46] = [
     "proj_pack_row",
     "proj_unpack_row",
     "proj_pack_three",
@@ -52,6 +52,8 @@ const ENTRIES: [&str; 44] = [
     "proj_quantize_fp8_block",
     "proj_quantize_swiglu_fp8_block",
     "proj_dense_bf16",
+    "proj_dense_bf16_io",
+    "proj_dense_bf16_f32",
     "proj_dense_bf16_mma",
     "proj_dense_bf16_mma_narrow",
     "proj_dense_f32",
@@ -791,6 +793,81 @@ fn launch_fp8_mma_fused<const K: usize>(
     )
 }
 
+impl FatbinProjection {
+    fn record_dense_bf16_io(
+        &self,
+        recording: &Recording<'_>,
+        plan: &DenseRowsPlan,
+        out: Buffer<'_, Bf16>,
+        x: Buffer<'_, Bf16>,
+        w: Buffer<'_, Bf16>,
+        entry: &'static str,
+    ) -> Result<()> {
+        let (rows, outputs, columns) = (plan.rows, plan.outputs, plan.columns);
+        if rows == 0 || outputs == 0 || columns == 0 {
+            return Err(Error::invalid("dense bf16 geometry invalid"));
+        }
+        let _ = out.require("dense bf16 output", rows * outputs)?;
+        let _ = x.require("dense bf16 input", rows * columns)?;
+        let _ = w.require("dense bf16 weight", outputs * columns)?;
+        recording.retain(out);
+        recording.retain(x);
+        recording.retain(w);
+        let (grid, threads) = gemm_grid(rows, outputs)?;
+        launch_record(
+            self.ordinal,
+            recording,
+            entry,
+            grid,
+            threads,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(x),
+                Argument::buffer(w),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(outputs)?),
+                Argument::I32(idx(columns)?),
+            ],
+        )
+    }
+
+    fn record_dense_bf16_f32(
+        &self,
+        recording: &Recording<'_>,
+        plan: &DenseRowsPlan,
+        out: Buffer<'_, f32>,
+        x: Buffer<'_, Bf16>,
+        w: Buffer<'_, Bf16>,
+    ) -> Result<()> {
+        let (rows, outputs, columns) = (plan.rows, plan.outputs, plan.columns);
+        if rows == 0 || outputs == 0 || columns == 0 {
+            return Err(Error::invalid("dense bf16 f32 geometry invalid"));
+        }
+        let _ = out.require("dense bf16 f32 output", rows * outputs)?;
+        let _ = x.require("dense bf16 input", rows * columns)?;
+        let _ = w.require("dense bf16 weight", outputs * columns)?;
+        recording.retain(out);
+        recording.retain(x);
+        recording.retain(w);
+        let (grid, threads) = gemm_grid(rows, outputs)?;
+        launch_record(
+            self.ordinal,
+            recording,
+            "proj_dense_bf16_f32",
+            grid,
+            threads,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(x),
+                Argument::buffer(w),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(outputs)?),
+                Argument::I32(idx(columns)?),
+            ],
+        )
+    }
+}
+
 impl Projection for FatbinProjection {
     fn rows(
         &self,
@@ -1265,6 +1342,28 @@ impl Projection for FatbinProjection {
             x,
             w,
         )
+    }
+
+    fn dense_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &DenseRowsPlan,
+        out: Buffer<'_, Bf16>,
+        x: Buffer<'_, Bf16>,
+        w: Buffer<'_, Bf16>,
+    ) -> Result<()> {
+        self.record_dense_bf16_io(recording, plan, out, x, w, "proj_dense_bf16_io")
+    }
+
+    fn dense_bf16_f32(
+        &self,
+        recording: &Recording<'_>,
+        plan: &DenseRowsPlan,
+        out: Buffer<'_, f32>,
+        x: Buffer<'_, Bf16>,
+        w: Buffer<'_, Bf16>,
+    ) -> Result<()> {
+        self.record_dense_bf16_f32(recording, plan, out, x, w)
     }
 
     fn embedding(
