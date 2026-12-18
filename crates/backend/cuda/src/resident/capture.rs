@@ -201,7 +201,10 @@ impl Capture<'_> {
             let index = self.arena.slot(*id).map_err(error)?;
             let output = self.arena.memory(index).map_err(error)?;
             #[cfg(test)]
-            if self.mode == CaptureMode::Prefill && matches!(node.op, TensorOp::Attention { .. }) {
+            if self.mode == CaptureMode::Prefill
+                && matches!(node.op, TensorOp::Attention { .. })
+                && !self.attention.taps.buffers.is_empty()
+            {
                 let input = |id| {
                     self.weights.constants.get(&id).map_or_else(
                         || self.arena.activation(id).map_err(error),
@@ -221,7 +224,10 @@ impl Capture<'_> {
             }
             self.operation(node, &output, part)?;
             #[cfg(test)]
-            if self.mode == CaptureMode::Prefill && matches!(node.op, TensorOp::Attention { .. }) {
+            if self.mode == CaptureMode::Prefill
+                && matches!(node.op, TensorOp::Attention { .. })
+                && !self.attention.taps.buffers.is_empty()
+            {
                 self.attention.taps.output(
                     self.scope,
                     (*id, self.arena.lanes()),
