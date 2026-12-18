@@ -43,6 +43,7 @@ pub fn suite<B: BackendProvider>(
     check_checkpoint_round_trip(backend, program)?;
     check_state_and_execution_cycle(backend, program)?;
     check_prefix_publish_and_non_speculative_cycle(backend, program)?;
+    check_prefix_cow(backend, model, program)?;
     Ok(())
 }
 
@@ -428,6 +429,105 @@ fn submit_prefill<B: BackendProvider>(
         media: None,
     }];
     backend.submit(program, &step, tasks)
+}
+
+fn check_prefix_cow<B: BackendProvider>(
+    backend: &mut B,
+    model: &ModelIr,
+    program: &ExecutionProgram,
+) -> Result<()> {
+    let Some(cache) = backend.kv_cache() else {
+        return Ok(());
+    };
+    let block = cache.block_size;
+    let capacity = (block * 2).max(16);
+    if block == 0 || capacity > model.max_sequence || model.vocab_size < 4 {
+        return Ok(());
+    }
+    let prefix: Vec<u32> = (0..block)
+        .map(|index| u32::try_from((index + 1) % (model.vocab_size - 1) + 1).unwrap_or(1))
+        .collect();
+    let reservation = StateReservation::new(capacity);
+    let prefix_state = StateId::new(4)?;
+    backend.reserve_state(prefix_state, reservation)?;
+    let published = run_task_step(
+        backend,
+        program,
+        StepId::new(9)?,
+        ExecutionRole::Prefill,
+        prefix_state,
+        prefix.clone().into(),
+        block,
+        true,
+    )?;
+    recycle_all(backend, prefix_state, published)?;
+    backend.finish_state(prefix_state, FinishedState::PublishPrefix)?;
+
+    let branch_a = StateId::new(5)?;
+    let branch_b = StateId::new(6)?;
+    let reference_a = StateId::new(7)?;
+    let reference_b = StateId::new(8)?;
+    for state in [branch_a, branch_b, reference_a, reference_b] {
+        backend.reserve_state(state, reservation)?;
+    }
+    for state in [branch_a, branch_b] {
+        if backend.reuse_prefix(state, &prefix, block)? != block {
+            return Err(Error::invariant(
+                "published prefix must be reusable for both branches",
+            ));
+        }
+    }
+    let mut prefills = Vec::new();
+    for (state, step) in [(reference_a, 10), (reference_b, 11)] {
+        let prefill = run_task_step(
+            backend,
+            program,
+            StepId::new(step)?,
+            ExecutionRole::Prefill,
+            state,
+            prefix.clone().into(),
+            block,
+            false,
+        )?;
+        prefills.push((state, prefill));
+    }
+    for (state, outputs) in prefills {
+        recycle_all(backend, state, outputs)?;
+    }
+    let decode = |backend: &mut B, state: StateId, step: StepId, token: u32, position: usize| {
+        run_step(
+            backend,
+            program,
+            step,
+            ExecutionRole::Decode,
+            state,
+            ExecutionInput::Decode { token, position },
+            1,
+        )
+    };
+    let a = decode(backend, branch_a, StepId::new(12)?, 2, block)?;
+    let b = decode(backend, branch_b, StepId::new(13)?, 3, block)?;
+    let a_ref = decode(backend, reference_a, StepId::new(14)?, 2, block)?;
+    let b_ref = decode(backend, reference_b, StepId::new(15)?, 3, block)?;
+    if a[0].output != a_ref[0].output || b[0].output != b_ref[0].output {
+        return Err(Error::invariant(
+            "prefix reuse diverged from an uncached decode",
+        ));
+    }
+    recycle_all(backend, branch_a, a)?;
+    recycle_all(backend, branch_b, b)?;
+    recycle_all(backend, reference_a, a_ref)?;
+    recycle_all(backend, reference_b, b_ref)?;
+    backend.validate_state_ownership(&[
+        (branch_a, capacity, block + 1),
+        (branch_b, capacity, block + 1),
+        (reference_a, capacity, block + 1),
+        (reference_b, capacity, block + 1),
+    ])?;
+    for state in [branch_a, branch_b, reference_a, reference_b] {
+        backend.finish_state(state, FinishedState::Release)?;
+    }
+    backend.validate_state_ownership(&[])
 }
 
 fn run_step<B: BackendProvider>(
