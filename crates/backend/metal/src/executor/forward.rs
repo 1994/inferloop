@@ -203,7 +203,10 @@ impl MetalBackend {
             | FusedRegionKind::ElementwiseChain(_)
             | FusedRegionKind::StreamGateProjection(_)
             | FusedRegionKind::DepthMixNorm(_)
-            | FusedRegionKind::GatedAddScatter(_) => {
+            | FusedRegionKind::GatedAddScatter(_)
+            | FusedRegionKind::ScaledSilu(_)
+            | FusedRegionKind::ScaleSplitSilu(_)
+            | FusedRegionKind::ScalePairSilu(_) => {
                 for &member in &region.nodes {
                     prepared.push(self.prepare_node(&self.executor.graph.nodes[member], pages)?);
                 }

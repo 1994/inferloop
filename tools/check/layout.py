@@ -69,7 +69,7 @@ MODEL_NAME_PATTERN = re.compile(
 )
 MODEL_NAME_LAYERS = ("crates/backend", "crates/engine")
 MODEL_NAME_COUNTS = {
-    "crates/backend/cuda/src": 250,
+    "crates/backend/cuda/src": 249,
     "crates/backend/cuda-cutile/src": 111,
     "crates/backend/cuda-kernels/src": 148,
     "crates/backend/metal/src": 10,
@@ -127,7 +127,6 @@ FUSION_DRIVERS = {"resident/capture.rs:record_program", *FUSION_DISPATCHERS}
 FUSION_MATCHER_FUNCTIONS = {
     "resident/capture_block_residual.rs:record_attention_inputs",
     "resident/capture_hyper_connection.rs:record_hc_fused_run",
-    "resident/capture_hyper_connection.rs:try_record_hc_scale_split_silu",
     "resident/dense_group.rs:record_dense_group",
     "resident/dense_group.rs:record_normed_group",
     "resident/moe.rs:record_moe_fused_run",

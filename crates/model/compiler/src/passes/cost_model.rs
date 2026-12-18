@@ -185,7 +185,10 @@ fn analyze_region(
         ),
         FusedRegionKind::StreamGateProjection(_)
         | FusedRegionKind::DepthMixNorm(_)
-        | FusedRegionKind::GatedAddScatter(_) => (
+        | FusedRegionKind::GatedAddScatter(_)
+        | FusedRegionKind::ScaledSilu(_)
+        | FusedRegionKind::ScaleSplitSilu(_)
+        | FusedRegionKind::ScalePairSilu(_) => (
             out_elems.saturating_mul(2),
             BoundRegime::Memory,
             DispatchTrack::TrackAAnchor,
