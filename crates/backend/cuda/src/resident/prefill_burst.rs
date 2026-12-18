@@ -538,7 +538,7 @@ impl PromptBurst {
         ];
         let mut rows = self
             .readbacks
-            .run_async(device, &self.graph, &sources)
+            .run_async(device, &self.graph, None, &sources)
             .await?;
         if let Some(profile) = self.profile.as_ref() {
             let tokens = lanes.iter().map(|lane| lane.tokens.len()).sum();

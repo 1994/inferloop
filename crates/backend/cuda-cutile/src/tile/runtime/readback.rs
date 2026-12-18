@@ -162,6 +162,28 @@ impl Device {
         self.flight(graph.launch().then(move |()| copies.0).boxed())
     }
 
+    /// Replay `graph`, then an optional tail graph, then copy `copies` back, in one submission.
+    #[must_use]
+    pub fn replay_and_read_back_with_tail(
+        &self,
+        graph: &Graph,
+        tail: Option<&Graph>,
+        copies: Copies,
+    ) -> Flight {
+        if let Some(tail) = tail {
+            let tail = tail.launch();
+            self.flight(
+                graph
+                    .launch()
+                    .then(move |()| tail)
+                    .then(move |()| copies.0)
+                    .boxed(),
+            )
+        } else {
+            self.replay_and_read_back(graph, copies)
+        }
+    }
+
     /// Replay `graph` and then `selector`, then copy `copies` and `tokens` back, in one
     /// submission: a step's hidden rows and the tokens chosen from them.
     #[must_use]

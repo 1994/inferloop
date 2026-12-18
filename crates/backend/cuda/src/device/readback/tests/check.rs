@@ -435,13 +435,13 @@ fn split_readback_is_pending_until_stream_completion_and_rejects_reuse() -> Resu
             yield_now();
         }
     })?;
-    reads.submit(&device, &graph, &sources)?;
+    reads.submit(&device, &graph, None, &sources)?;
     assert!(
         !timed_out.load(Ordering::Acquire),
         "submit waited for GPU completion"
     );
     assert!(reads.poll()?.is_none());
-    assert!(reads.submit(&device, &graph, &sources).is_err());
+    assert!(reads.submit(&device, &graph, None, &sources).is_err());
     assert!(reads.run(&device, &graph, &sources).is_err());
     released.store(true, Ordering::Release);
     // The submission must retain captured resources after the public graph is dropped.

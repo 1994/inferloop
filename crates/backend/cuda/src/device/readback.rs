@@ -102,7 +102,7 @@ impl<T: DType + DeviceCopy> Readbacks<T> {
         graph: &Graph,
         sources: &[Option<ReadbackSource<T>>],
     ) -> Result<Rows<T>> {
-        asynchronous::block_on(self.run_async(device, graph, sources))
+        asynchronous::block_on(self.run_async(device, graph, None, sources))
     }
 
     fn copies(&self, sources: &[Option<ReadbackSource<T>>]) -> Result<Copies> {

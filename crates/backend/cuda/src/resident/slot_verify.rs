@@ -953,7 +953,7 @@ impl SlotVerifyGraph {
         };
         let rows = if output.is_none() {
             self.readbacks
-                .run_async(device, &self.graph, &sources)
+                .run_async(device, &self.graph, None, &sources)
                 .await?
         } else {
             Vec::new()

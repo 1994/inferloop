@@ -58,12 +58,18 @@ impl<T: DType + DeviceCopy> Readbacks<T> {
         &mut self,
         device: &CudaDevice,
         graph: &Graph,
+        tail: Option<&Graph>,
         sources: &[Option<ReadbackSource<T>>],
     ) -> Result<()> {
         self.validate_submit(device, graph)?;
         self.prepare(device, sources)?;
         let copies = self.copies(sources)?;
-        self.start(device.tile().replay_and_read_back(graph, copies), sources)
+        self.start(
+            device
+                .tile()
+                .replay_and_read_back_with_tail(graph, tail, copies),
+            sources,
+        )
     }
 
     fn validate_submit(&self, device: &CudaDevice, graph: &Graph) -> Result<()> {
@@ -240,9 +246,10 @@ impl<T: DType + DeviceCopy> Readbacks<T> {
         &mut self,
         device: &CudaDevice,
         graph: &Graph,
+        tail: Option<&Graph>,
         sources: &[Option<ReadbackSource<T>>],
     ) -> Result<Rows<T>> {
-        self.submit(device, graph, sources)?;
+        self.submit(device, graph, tail, sources)?;
         poll_fn(|context| match self.poll_with(context) {
             Ok(Some(rows)) => Poll::Ready(Ok(rows)),
             Ok(None) => Poll::Pending,
