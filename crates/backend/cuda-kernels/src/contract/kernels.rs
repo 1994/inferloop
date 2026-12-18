@@ -1115,6 +1115,14 @@ pub struct ProductBuffers<'a> {
     pub up: Buffer<'a, f32>,
 }
 
+/// BF16 MLP product operands.
+#[derive(Clone, Copy, Debug)]
+pub struct ProductBf16Buffers<'a> {
+    pub out: Buffer<'a, Bf16>,
+    pub gate: Buffer<'a, Bf16>,
+    pub up: Buffer<'a, Bf16>,
+}
+
 /// Fused MLP kernels. Every method records and never waits.
 pub trait Mlp: Send + Sync {
     /// Normalize one flat row.
@@ -1137,6 +1145,18 @@ pub trait Mlp: Send + Sync {
     fn product(&self, recording: &Recording<'_>, buffers: ProductBuffers<'_>) -> Result<()> {
         let _ = (recording, buffers);
         Err(unsupported("Mlp::product"))
+    }
+
+    /// BF16 SiLU(gate) * up, computed in F32 and rounded to BF16.
+    /// # Errors
+    /// Fails when buffers disagree or the launch is rejected.
+    fn product_bf16(
+        &self,
+        recording: &Recording<'_>,
+        buffers: ProductBf16Buffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, buffers);
+        Err(unsupported("Mlp::product_bf16"))
     }
 
     /// `out = down + x`.

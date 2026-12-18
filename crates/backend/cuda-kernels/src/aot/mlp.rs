@@ -2,7 +2,7 @@
 use super::core_module::{core_entries, idx, record_3d, u32_of};
 use super::runtime::Argument;
 use crate::contract::buffer::Buffer;
-use crate::contract::kernels::{Mlp, ProductBuffers, WeightRef};
+use crate::contract::kernels::{Mlp, ProductBf16Buffers, ProductBuffers, WeightRef};
 use crate::contract::plan::{DownPlan, RowNormPlan};
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
@@ -104,6 +104,38 @@ impl Mlp for FatbinMlp {
 
     fn product(&self, recording: &Recording<'_>, buffers: ProductBuffers<'_>) -> Result<()> {
         self.record_product(recording, buffers, "core_mlp_silu_mul")
+    }
+
+    fn product_bf16(
+        &self,
+        recording: &Recording<'_>,
+        buffers: ProductBf16Buffers<'_>,
+    ) -> Result<()> {
+        let len = buffers.out.len();
+        let _ = buffers.gate.require("mlp gate", len)?;
+        let _ = buffers.up.require("mlp up", len)?;
+        if len == 0 {
+            return Err(Error::invalid("mlp product buffer length cannot be zero"));
+        }
+        recording.retain(buffers.out);
+        recording.retain(buffers.gate);
+        recording.retain(buffers.up);
+        let entries = core_entries(self.ordinal)?;
+        let function = entries.function("core_mlp_silu_mul_bf16")?;
+        let blocks = u32_of(len.div_ceil(THREADS as usize))?;
+        record_3d(
+            recording,
+            function,
+            (blocks, 1, 1),
+            THREADS,
+            false,
+            vec![
+                Argument::buffer(buffers.out),
+                Argument::buffer(buffers.gate),
+                Argument::buffer(buffers.up),
+                Argument::I32(idx(len)?),
+            ],
+        )
     }
 
     fn residual(

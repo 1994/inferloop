@@ -31,7 +31,8 @@ use infer_core::Result;
 use infer_core::TensorId;
 use infer_cuda_kernels::contract::{
     Bf16, BinaryOp, Buffer, EmbeddingPlan, FusionNormBuffers, FusionNormPlan, FusionShape, Kernels,
-    NormBf16Buffers, NormBuffers, NormPlan, ProductBuffers, Recording, SplitPlan, UnaryOp,
+    NormBf16Buffers, NormBuffers, NormPlan, ProductBf16Buffers, ProductBuffers, Recording,
+    SplitPlan, UnaryOp,
 };
 #[cfg(test)]
 use infer_cuda_kernels::contract::{DenseKernel, DenseRowsPlan};
@@ -370,6 +371,20 @@ impl Capture<'_> {
         else {
             return Ok(0);
         };
+        if self.arena.activation_bf16(output).is_ok() {
+            let out = self.arena.activation_bf16(output).map_err(error)?;
+            let gate = self.input_buffer_bf16(gate)?;
+            let up = self.input_buffer_bf16(value)?;
+            if out.len() != gate.len() || out.len() != up.len() {
+                return Ok(0);
+            }
+            self.weights
+                .kernels
+                .mlp
+                .product_bf16(self.scope, ProductBf16Buffers { out, gate, up })
+                .map_err(error)?;
+            return Ok(2);
+        }
         let out = self.arena.activation(output).map_err(error)?;
         let gate = self.input_buffer(gate)?;
         let up = self.input_buffer(value)?;

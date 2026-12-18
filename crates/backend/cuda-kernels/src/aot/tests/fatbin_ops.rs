@@ -2,8 +2,8 @@ use crate::aot::kernels;
 use crate::aot::runtime::{Allocation, Device, bf16, f4e2m1fnx2, f8e4m3fn};
 use crate::contract::kernels::{
     FusionNormBuffers, GreedyPartials, Norm, NormBf16Buffers, NormBuffers, NormFp4Buffers,
-    NormFp8BlockBuffers, NormMaximumBuffers, NormRopeBf16Buffers, NormRopeBuffers, ProductBuffers,
-    RopeBf16Buffers, RopeBuffers, WeightRef,
+    NormFp8BlockBuffers, NormMaximumBuffers, NormRopeBf16Buffers, NormRopeBuffers,
+    ProductBf16Buffers, ProductBuffers, RopeBf16Buffers, RopeBuffers, WeightRef,
 };
 use crate::contract::plan::{
     DownPlan, FusionNormPlan, FusionShape, GreedyPlan, NORM_ROPE_MAX_HEAD_DIM, NormLayout,
@@ -1249,5 +1249,44 @@ fn fatbin_bf16_rope_matches_scalar_reference() {
             .map(|value| value.to_f32())
             .collect();
         assert_close(&got, &want, 0.02, "bf16 rope");
+    }
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_bf16_mlp_product_matches_reference() {
+    const LEN: usize = 257;
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let gate_host: Vec<bf16> = (0..LEN)
+        .map(|i| bf16::from_f32(idx_f32(i % 43).mul_add(0.05, -1.0)))
+        .collect();
+    let up_host: Vec<bf16> = (0..LEN)
+        .map(|i| bf16::from_f32(idx_f32(i % 41).mul_add(0.03, 0.5)))
+        .collect();
+    let d_gate = device.upload(gate_host.clone()).expect("gate");
+    let d_up = device.upload(up_host.clone()).expect("up");
+    let d_out = device.zeros::<bf16>(LEN).expect("out");
+    run_graph(&device, |rec| {
+        kernels(0).mlp.product_bf16(
+            rec,
+            ProductBf16Buffers {
+                out: d_out.bf16_buffer(),
+                gate: d_gate.bf16_buffer(),
+                up: d_up.bf16_buffer(),
+            },
+        )
+    })
+    .expect("bf16 mlp product");
+    let got = device.read(&d_out).expect("read bf16 mlp product");
+    for (index, (actual, (gate, up))) in got.iter().zip(gate_host.iter().zip(&up_host)).enumerate()
+    {
+        let g = gate.to_f32();
+        let want = bf16::from_f32((g / (1.0 + (-g).exp())) * up.to_f32());
+        assert!(
+            (actual.to_f32() - want.to_f32()).abs() <= 0.02,
+            "bf16 mlp product index {index}: {} vs {}",
+            actual.to_f32(),
+            want.to_f32()
+        );
     }
 }

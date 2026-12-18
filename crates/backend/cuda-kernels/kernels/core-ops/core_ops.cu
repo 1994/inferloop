@@ -1332,6 +1332,21 @@ __global__ void core_norm_fp8_block(
 // MLP family (`silu_mul`, `silu_mul_pdl`, `residual`, `down_*`)
 // ---------------------------------------------------------------------------
 
+__global__ void core_mlp_silu_mul_bf16(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ gate,
+    const __nv_bfloat16* __restrict__ up,
+    int len) {
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x)
+        + static_cast<int>(threadIdx.x);
+    if (idx >= len) {
+        return;
+    }
+    const float g = __bfloat162float(gate[idx]);
+    const float v = __bfloat162float(up[idx]);
+    out[idx] = __float2bfloat16(silu_f32(g) * v);
+}
+
 __global__ void core_mlp_silu_mul(
     float* __restrict__ out,
     const float* __restrict__ gate,
