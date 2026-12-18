@@ -3,7 +3,7 @@
 use super::core_module::{core_entries, idx, record_3d, u32_of};
 use super::runtime::Argument;
 use crate::contract::buffer::Buffer;
-use crate::contract::kernels::{NormRopeBuffers, Rope, RopeBuffers};
+use crate::contract::kernels::{NormRopeBf16Buffers, NormRopeBuffers, Rope, RopeBuffers};
 use crate::contract::plan::{NORM_ROPE_MAX_HEAD_DIM, NormRopePlan, RopeMode, RopePlan};
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
@@ -197,6 +197,77 @@ impl Rope for FatbinRope {
 
         let entries = core_entries(self.ordinal)?;
         let function = entries.function("core_rms_norm_rope")?;
+        let (grid_x, threads) = warp_grid_and_threads(rows)?;
+        record_3d(
+            recording,
+            function,
+            (grid_x, 1, 1),
+            threads,
+            false,
+            vec![
+                Argument::buffer(buffers.out),
+                Argument::buffer(buffers.x),
+                Argument::buffer(buffers.weight),
+                Argument::buffer(buffers.frequencies),
+                Argument::buffer(buffers.metadata),
+                Argument::Address(axes_addr),
+                Argument::I32(mode_code),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(heads)?),
+                Argument::I32(idx(head_dim)?),
+                Argument::I32(idx(half)?),
+                Argument::I32(idx(meta_fields)?),
+                Argument::F32(plan.epsilon),
+                Argument::F32(plan.offset),
+            ],
+        )
+    }
+
+    fn norm_rope_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &NormRopePlan,
+        buffers: NormRopeBf16Buffers<'_>,
+    ) -> Result<()> {
+        let RopePlan {
+            mode,
+            rows,
+            heads,
+            head_dim,
+            half,
+        } = plan.rope;
+        if rows == 0
+            || head_dim == 0
+            || head_dim > NORM_ROPE_MAX_HEAD_DIM
+            || half == 0
+            || !half.is_power_of_two()
+            || half * 2 > head_dim
+        {
+            return Err(Error::invalid("fused norm+rotary plan geometry invalid"));
+        }
+        let elements = rows * head_dim;
+        let _out = buffers.out.require("norm+rotary output", elements)?;
+        let _x = buffers.x.require("norm+rotary input", elements)?;
+        let _weight = buffers.weight.require("norm+rotary weight", head_dim)?;
+        let _freqs = buffers
+            .frequencies
+            .require("norm+rotary frequencies", half)?;
+        if buffers.metadata.is_empty() {
+            return Err(Error::invalid("norm+rotary metadata empty"));
+        }
+
+        let (mode_code, axes_addr, meta_fields) =
+            resolve_mode(recording, mode, heads, half, buffers.axes)?;
+        for buffer in [buffers.out, buffers.x] {
+            recording.retain(buffer);
+        }
+        for buffer in [buffers.weight, buffers.frequencies] {
+            recording.retain(buffer);
+        }
+        recording.retain(buffers.metadata);
+
+        let entries = core_entries(self.ordinal)?;
+        let function = entries.function("core_rms_norm_rope_bf16")?;
         let (grid_x, threads) = warp_grid_and_threads(rows)?;
         record_3d(
             recording,
