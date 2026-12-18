@@ -3,8 +3,9 @@
 use infer_core::{OpId, Result, TensorId};
 use infer_ir::{
     DType, DataflowGraph, DenseGroup, DepthMixNorm, ExpertDownCombine, FusedRun, GateActivation,
-    GatedAddScatter, GatedProduct, NormGroup, ScalePairSilu, ScaleSplitSilu, ScaledSilu,
-    SigmoidGatedNorm, StreamGateProjection, TensorNode, TensorOp, TensorSpec, TensorStorage,
+    GatedAddScatter, GatedProduct, NormGroup, RouteScoring, ScalePairSilu, ScaleSplitSilu,
+    ScaledSilu, SigmoidGatedNorm, StreamGateProjection, TensorNode, TensorOp, TensorSpec,
+    TensorStorage,
 };
 
 const WIDTH: usize = 16;
@@ -794,5 +795,137 @@ fn a_norm_group_stops_at_logits_and_rejects_a_live_norm_output() -> Result<()> {
         FusedRun::at(&graph, 0),
         Some(FusedRun::NormGroup(_))
     ));
+    Ok(())
+}
+
+#[test]
+fn a_route_and_compacted_expert_swiglu_fuse() -> Result<()> {
+    let mut graph = Graph::default();
+    let (scores, input, gate_weight, gate_weight_b, up_weight, up_weight_b) = (
+        graph.input(HEAD_DIM)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+    );
+    let routes = graph.node(
+        TensorOp::MoeRoute {
+            experts: 2,
+            active: 2,
+            normalize: true,
+            scoring: RouteScoring::Softmax,
+        },
+        &[scores],
+        HEAD_DIM,
+    )?;
+    let linear = TensorOp::ExpertLinear {
+        experts: 2,
+        active: 2,
+        input: 1,
+        output: 2,
+        routed_input: true,
+    };
+    let gate = graph.node(
+        linear.clone(),
+        &[input, routes, gate_weight, gate_weight_b],
+        WIDTH,
+    )?;
+    let up = graph.node(linear, &[input, routes, up_weight, up_weight_b], WIDTH)?;
+    let silu = graph.node(TensorOp::Silu, &[gate], WIDTH)?;
+    let output = graph.node(TensorOp::Multiply, &[silu, up], WIDTH)?;
+    let graph = graph.finish(output)?;
+    let Some(FusedRun::RouteExpertSwiGLU(run)) = FusedRun::at(&graph, 0) else {
+        panic!("expected RouteExpertSwiGLU");
+    };
+    assert_eq!(run.scores, scores);
+    assert_eq!(run.experts, 2);
+    assert_eq!(run.active, 2);
+    assert!(run.normalize);
+    assert_eq!(run.input, input);
+    assert_eq!(run.expert_input, 1);
+    assert_eq!(run.routes, routes);
+    assert_eq!(run.gate_weights, [gate_weight, gate_weight_b]);
+    assert_eq!(run.up_weights, [up_weight, up_weight_b]);
+    assert_eq!(run.swiglu_output, output);
+    assert_eq!(run.output, output);
+    assert!(run.routed_input);
+    assert!(run.down.is_none());
+    Ok(())
+}
+
+#[test]
+fn a_route_and_compacted_expert_swiglu_fuse_with_down() -> Result<()> {
+    let mut graph = Graph::default();
+    let (scores, input, gate_weight, gate_weight_b, up_weight, up_weight_b) = (
+        graph.input(HEAD_DIM)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+    );
+    let routes = graph.node(
+        TensorOp::MoeRoute {
+            experts: 2,
+            active: 2,
+            normalize: true,
+            scoring: RouteScoring::Softmax,
+        },
+        &[scores],
+        HEAD_DIM,
+    )?;
+    let gate = graph.node(
+        TensorOp::ExpertLinear {
+            experts: 2,
+            active: 2,
+            input: 1,
+            output: 2,
+            routed_input: true,
+        },
+        &[input, routes, gate_weight, gate_weight_b],
+        WIDTH,
+    )?;
+    let up = graph.node(
+        TensorOp::ExpertLinear {
+            experts: 2,
+            active: 2,
+            input: 1,
+            output: 2,
+            routed_input: true,
+        },
+        &[input, routes, up_weight, up_weight_b],
+        WIDTH,
+    )?;
+    let silu = graph.node(TensorOp::Silu, &[gate], WIDTH)?;
+    let swiglu = graph.node(TensorOp::Multiply, &[silu, up], WIDTH)?;
+    let down_weight = graph.input(WIDTH)?;
+    let down_weight_b = graph.input(WIDTH)?;
+    let down = graph.node(
+        TensorOp::ExpertLinear {
+            experts: 2,
+            active: 2,
+            input: 2,
+            output: 3,
+            routed_input: true,
+        },
+        &[swiglu, routes, down_weight, down_weight_b],
+        WIDTH,
+    )?;
+    let output = graph.node(
+        TensorOp::MoeCombine {
+            active: 2,
+            hidden: 3,
+        },
+        &[down, routes],
+        WIDTH,
+    )?;
+    let graph = graph.finish(output)?;
+    let Some(FusedRun::RouteExpertSwiGLU(run)) = FusedRun::at(&graph, 0) else {
+        panic!("expected RouteExpertSwiGLU with down");
+    };
+    assert_eq!(run.down.as_ref().map(|down| down.rows), Some(3));
+    assert_eq!(run.output, output);
+    assert_eq!(FusedRun::at(&graph, 0).map(|run| run.nodes()), Some(7));
     Ok(())
 }

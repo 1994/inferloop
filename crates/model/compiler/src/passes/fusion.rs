@@ -124,6 +124,7 @@ pub fn default_rules() -> Vec<Box<dyn FusionRule>> {
         Box::new(ScaleSiluRule),
         Box::new(ExpertDownCombineRule),
         Box::new(ExpertSwiGLURule),
+        Box::new(RouteExpertSwiGLURule),
         Box::new(NormProjectionRule),
         Box::new(SiblingProjectionRule),
         Box::new(ElementwiseChainRule),
@@ -501,6 +502,39 @@ impl FusionRule for ExpertSwiGLURule {
             inputs,
             outputs,
             kind: FusedRegionKind::ExpertSwiGLU(swiglu),
+        })
+    }
+}
+
+struct RouteExpertSwiGLURule;
+
+impl FusionRule for RouteExpertSwiGLURule {
+    fn name(&self) -> &'static str {
+        "route_expert_swiglu"
+    }
+
+    fn try_match(
+        &self,
+        graph: &DataflowGraph,
+        index: usize,
+        claimed: &[bool],
+    ) -> Option<FusedRegion> {
+        let run = FusedRun::at(graph, index)?;
+        let end = index + run.nodes();
+        if !all_unclaimed(claimed, index..end) {
+            return None;
+        }
+        let inputs = run.inputs();
+        let outputs = run.outputs();
+        let FusedRun::RouteExpertSwiGLU(route) = run else {
+            return None;
+        };
+        Some(FusedRegion {
+            anchor: index,
+            nodes: (index..end).collect(),
+            inputs,
+            outputs,
+            kind: FusedRegionKind::RouteExpertSwiGLU(route),
         })
     }
 }

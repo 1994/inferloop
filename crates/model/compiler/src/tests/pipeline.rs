@@ -7,8 +7,8 @@ use infer_ir::{
     BackboneKind, BackendKind, CapabilityRequirements, DType, DataflowGraph, DeviceBackend,
     DeviceCapabilities, DispatchTrack, FeedForward, FusedRegionKind, Head, Mixer, Modality,
     ModelIr, NvidiaArchitecture, NvidiaCapabilities, Operation, PlanStep, PositionSpec,
-    PrecisionPlan, Rotary, ScaleGranularity, ScaleSpec, SpeculationCapability, TensorLayout,
-    TensorNode, TensorOp, TensorSpec, TensorStorage, ValueHeadOrder,
+    PrecisionPlan, Rotary, RouteScoring, ScaleGranularity, ScaleSpec, SpeculationCapability,
+    TensorLayout, TensorNode, TensorOp, TensorSpec, TensorStorage, ValueHeadOrder,
 };
 use infer_kernel_api::KernelRegistry;
 use infer_spi::{KernelProvider, KernelRegistration, SourceLocation};
@@ -577,6 +577,80 @@ fn partitioner_recognizes_expert_swiglu() -> Result<()> {
             assert_eq!(region.nodes, vec![0, 1, 2, 3]);
         }
         PlanStep::Single { .. } => panic!("expected ExpertSwiGLU at node 0"),
+    }
+    Ok(())
+}
+
+#[test]
+fn partitioner_recognizes_route_expert_swiglu() -> Result<()> {
+    let mut b = GraphBuilder::new();
+    let scores = b.weight("scores", &[4])?;
+    let input = b.weight("input", &[16])?;
+    let gate_a = b.weight("gate_a", &[16])?;
+    let gate_b = b.weight("gate_b", &[16])?;
+    let up_a = b.weight("up_a", &[16])?;
+    let up_b = b.weight("up_b", &[16])?;
+    let down_a = b.weight("down_a", &[16])?;
+    let down_b = b.weight("down_b", &[16])?;
+    let routes = b.push(
+        Some(0),
+        TensorOp::MoeRoute {
+            experts: 2,
+            active: 2,
+            normalize: true,
+            scoring: RouteScoring::Softmax,
+        },
+        vec![scores],
+        4,
+    )?;
+    let linear = TensorOp::ExpertLinear {
+        experts: 2,
+        active: 2,
+        input: 1,
+        output: 2,
+        routed_input: true,
+    };
+    let gate = b.push(
+        Some(0),
+        linear.clone(),
+        vec![input, routes, gate_a, gate_b],
+        16,
+    )?;
+    let up = b.push(Some(0), linear, vec![input, routes, up_a, up_b], 16)?;
+    let silu = b.push(Some(0), TensorOp::Silu, vec![gate], 16)?;
+    let swiglu = b.push(Some(0), TensorOp::Multiply, vec![silu, up], 16)?;
+    let down = b.push(
+        Some(0),
+        TensorOp::ExpertLinear {
+            experts: 2,
+            active: 2,
+            input: 2,
+            output: 3,
+            routed_input: true,
+        },
+        vec![swiglu, routes, down_a, down_b],
+        16,
+    )?;
+    let out = b.push(
+        Some(0),
+        TensorOp::MoeCombine {
+            active: 2,
+            hidden: 3,
+        },
+        vec![down, routes],
+        16,
+    )?;
+    let graph = b.finish(out, None)?;
+    let (plan, _) = plan_graph(None, &graph, &PrecisionPlan::f32(), &device_caps())?;
+    let step = plan
+        .step_at(0)
+        .expect("route expert swiglu anchor at node 0");
+    match &step.step {
+        PlanStep::Fused(region) => {
+            assert_eq!(region.kind_label(), "route_expert_swiglu");
+            assert_eq!(region.nodes, vec![0, 1, 2, 3, 4, 5, 6]);
+        }
+        PlanStep::Single { .. } => panic!("expected RouteExpertSwiGLU at node 0"),
     }
     Ok(())
 }
