@@ -357,11 +357,15 @@ fn bf16_dense_attention_capture_replays() -> TestResult {
     let graph = attention_fixture_graph()?;
     let mut arena =
         ActivationArena::new_with_dtype(&device, &graph, 1 << 22, ActivationDtype::Bf16)?;
-    let zeros = device.runtime().zeros::<bf16>(HEADS * DIM)?;
+    let query: Vec<bf16> = values(HEADS * DIM, 3)
+        .into_iter()
+        .map(bf16::from_f32)
+        .collect();
+    let query = device.runtime().upload(query)?;
     device.runtime().enqueue(|transfers| {
         transfers.copy(
             arena.activation_bf16(infer_core::TensorId::new(1)?)?,
-            zeros.bf16_buffer(),
+            query.bf16_buffer(),
         )
     })?;
     let state_id = infer_core::TensorId::new(5)?;
@@ -372,8 +376,15 @@ fn bf16_dense_attention_capture_replays() -> TestResult {
             StateTensor::F32(Shaped::zeros(&device, vec![KV_HEADS, CAPACITY, DIM])?),
         ],
     )]);
+    if let Some(tensors) = states.get(&state_id) {
+        for (index, tensor) in tensors.iter().enumerate() {
+            let data = values(tensor.len(), 5 + index);
+            let source = device.runtime().upload(data)?;
+            device.copy_d2d_at(tensor.f32()?.memory(), &source, 0, 0, tensor.len())?;
+        }
+    }
     let mut fp8_states = BTreeMap::new();
-    let metadata = device.runtime().zeros::<i32>(4)?;
+    let metadata = device.runtime().upload(vec![0i32, 1, 0, 0])?;
     let table = device.runtime().zeros::<i32>(CAPACITY / KV_BLOCK_TOKENS)?;
     let external = device.runtime().zeros::<f32>(HEADS * DIM)?;
     let mut nvfp4 = nvfp4_gemm::Workspace::new(&device, &graph, &fixture.weights, &[])?;
@@ -403,5 +414,6 @@ fn bf16_dense_attention_capture_replays() -> TestResult {
         device.read_buffer(arena.activation_bf16(infer_core::TensorId::new(4)?)?)?;
     assert_eq!(output.len(), HEADS * DIM);
     assert!(output.iter().all(|value| value.to_f32().is_finite()));
+    assert!(output.iter().any(|value| value.to_f32() != 0.0));
     Ok(())
 }
