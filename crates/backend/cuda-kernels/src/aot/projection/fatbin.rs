@@ -30,7 +30,7 @@ use std::sync::{Arc, OnceLock};
 
 const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/projection-ops.fatbin"));
 
-const ENTRIES: [&str; 46] = [
+const ENTRIES: [&str; 48] = [
     "proj_pack_row",
     "proj_unpack_row",
     "proj_pack_three",
@@ -55,6 +55,8 @@ const ENTRIES: [&str; 46] = [
     "proj_dense_bf16_io",
     "proj_dense_bf16_f32",
     "proj_dense_bf16_mma",
+    "proj_dense_bf16_mma_io",
+    "proj_dense_bf16_mma_f32",
     "proj_dense_bf16_mma_narrow",
     "proj_dense_f32",
     "proj_dense_f16",
@@ -813,7 +815,21 @@ impl FatbinProjection {
         recording.retain(out);
         recording.retain(x);
         recording.retain(w);
-        let (grid, threads) = gemm_grid(rows, outputs)?;
+        let use_mma = !matches!(plan.kernel, DenseKernel::Compensated) && rows >= MMA_ROW_THRESHOLD;
+        let (entry, grid, threads) = if use_mma {
+            (
+                "proj_dense_bf16_mma_io",
+                (
+                    u32_of(outputs.div_ceil(MMA_BN))?,
+                    u32_of(rows.div_ceil(MMA_BM))?,
+                    1,
+                ),
+                (MMA_THREADS, 1, 1),
+            )
+        } else {
+            let (grid, threads) = gemm_grid(rows, outputs)?;
+            (entry, grid, threads)
+        };
         launch_record(
             self.ordinal,
             recording,
@@ -849,11 +865,25 @@ impl FatbinProjection {
         recording.retain(out);
         recording.retain(x);
         recording.retain(w);
-        let (grid, threads) = gemm_grid(rows, outputs)?;
+        let use_mma = !matches!(plan.kernel, DenseKernel::Compensated) && rows >= MMA_ROW_THRESHOLD;
+        let (entry, grid, threads) = if use_mma {
+            (
+                "proj_dense_bf16_mma_f32",
+                (
+                    u32_of(outputs.div_ceil(MMA_BN))?,
+                    u32_of(rows.div_ceil(MMA_BM))?,
+                    1,
+                ),
+                (MMA_THREADS, 1, 1),
+            )
+        } else {
+            let (grid, threads) = gemm_grid(rows, outputs)?;
+            ("proj_dense_bf16_f32", grid, threads)
+        };
         launch_record(
             self.ordinal,
             recording,
-            "proj_dense_bf16_f32",
+            entry,
             grid,
             threads,
             vec![

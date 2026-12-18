@@ -2652,3 +2652,68 @@ fn fatbin_dense_bf16_io_matches_reference() {
         }
     }
 }
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_dense_bf16_mma_io_matches_reference() {
+    const OUTPUTS: usize = 70;
+    const COLUMNS: usize = 132;
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    for rows in [32usize, 37usize] {
+        let x_host: Vec<bf16> = (0..rows * COLUMNS)
+            .map(|i| bf16::from_f32(idx_f32(i % 43).mul_add(0.02, -0.4)))
+            .collect();
+        let w_host: Vec<bf16> = (0..OUTPUTS * COLUMNS)
+            .map(|i| bf16::from_f32(idx_f32(i % 41).mul_add(0.02, -0.3)))
+            .collect();
+        let d_x = device.upload(x_host.clone()).expect("x");
+        let d_w = device.upload(w_host.clone()).expect("w");
+        let d_bf16 = device.zeros::<bf16>(rows * OUTPUTS).expect("outb");
+        let d_f32 = device.zeros::<f32>(rows * OUTPUTS).expect("outf");
+        let plan = DenseRowsPlan {
+            kernel: DenseKernel::Native,
+            rows,
+            outputs: OUTPUTS,
+            columns: COLUMNS,
+        };
+        run_graph(&device, |rec| {
+            proj.dense_bf16(
+                rec,
+                &plan,
+                d_bf16.bf16_buffer(),
+                d_x.bf16_buffer(),
+                d_w.bf16_buffer(),
+            )?;
+            proj.dense_bf16_f32(
+                rec,
+                &plan,
+                d_f32.buffer(),
+                d_x.bf16_buffer(),
+                d_w.bf16_buffer(),
+            )
+        })
+        .expect("dense bf16 mma");
+        let got_bf16 = device.read(&d_bf16).expect("read bf16 out");
+        let got_f32 = device.read(&d_f32).expect("read f32 out");
+        for row in 0..rows {
+            for out in 0..OUTPUTS {
+                let mut want = 0.0f32;
+                for col in 0..COLUMNS {
+                    want = x_host[row * COLUMNS + col]
+                        .to_f32()
+                        .mul_add(w_host[out * COLUMNS + col].to_f32(), want);
+                }
+                let index = row * OUTPUTS + out;
+                assert!(
+                    (got_f32[index] - want).abs() <= 0.05,
+                    "mma f32 dense mismatch"
+                );
+                assert!(
+                    (got_bf16[index].to_f32() - want).abs() <= 0.05,
+                    "mma bf16 dense mismatch"
+                );
+            }
+        }
+    }
+}
