@@ -63,7 +63,7 @@ mod slot_verify;
 mod slot_verify_attention;
 mod small_gemm;
 mod validation;
-pub use arena::ActivationArena;
+pub use arena::{ActivationArena, ActivationDtype};
 pub use narrow_kv::NarrowElement;
 pub use program::{DeviceProgram, FusionWeights, ProgramWeights};
 pub(crate) use program::{
