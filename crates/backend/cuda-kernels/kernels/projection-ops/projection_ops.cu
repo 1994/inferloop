@@ -969,6 +969,39 @@ __device__ __forceinline__ void load_sx_tile_bf16(
     }
 }
 
+__device__ __forceinline__ void load_sx_tile_bf16_act(
+    __nv_bfloat16 (&sx)[32][72],
+    const __nv_bfloat16* x,
+    int tid,
+    int m_base,
+    int k0,
+    int rows,
+    int cols,
+    bool x_vec_ok
+) {
+    const __nv_bfloat16 zero_bf16 = __float2bfloat16(0.0f);
+#pragma unroll
+    for (int iter = 0; iter < 4; ++iter) {
+        const int chunk = tid + iter * 128;
+        const int rx = chunk >> 4;
+        const int cx = (chunk & 15) << 2;
+        const int gm = m_base + rx;
+        const int gk = k0 + cx;
+        if (gm < rows && gk + 3 < cols && x_vec_ok) {
+            for (int j = 0; j < 4; ++j) {
+                sx[rx][cx + j] = x[static_cast<size_t>(gm) * cols + gk + j];
+            }
+        } else {
+            for (int j = 0; j < 4; ++j) {
+                const int col = gk + j;
+                sx[rx][cx + j] = (gm < rows && col < cols)
+                    ? x[static_cast<size_t>(gm) * cols + col]
+                    : zero_bf16;
+            }
+        }
+    }
+}
+
 __device__ __forceinline__ void load_sw_tile_bf16_async(
     __nv_bfloat16 (&sw)[64][72],
     const __nv_bfloat16* w,
@@ -1110,6 +1143,229 @@ extern "C" __global__ void proj_dense_bf16_mma(
                 acc += xr[c] * __bfloat162float(wr[c]);
             }
             out[static_cast<size_t>(gm) * outputs + gn] = acc;
+        }
+    }
+#endif
+}
+
+extern "C" __global__ void proj_dense_bf16_mma_io(
+    __nv_bfloat16* out,
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* w,
+    int rows,
+    int outputs,
+    int cols
+) {
+#if __CUDA_ARCH__ >= 800
+    using namespace nvcuda;
+    constexpr int BM = 32;
+    constexpr int BN = 64;
+    constexpr int BK = 64;
+    constexpr int STRIDE = 72;
+    union SharedMma {
+        struct {
+            __nv_bfloat16 sx[2][BM][STRIDE];
+            __nv_bfloat16 sw[3][BN][STRIDE];
+        } stage;
+        float sout[BM][BN];
+    };
+    __shared__ SharedMma smem;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int warp_m = warp_id >> 1;
+    const int warp_n = warp_id & 1;
+    const int m_base = static_cast<int>(blockIdx.y) * BM;
+    const int n_base = static_cast<int>(blockIdx.x) * BN;
+    const bool x_vec_ok = ((cols & 3) == 0) && ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u);
+    const bool w_vec_ok = ((cols & 7) == 0) && ((reinterpret_cast<uintptr_t>(w) & 15u) == 0u);
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc0;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc1;
+    wmma::fill_fragment(acc0, 0.0f);
+    wmma::fill_fragment(acc1, 0.0f);
+
+    load_sw_tile_bf16_async(smem.stage.sw[0], w, tid, n_base, 0, outputs, cols, w_vec_ok);
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+    load_sx_tile_bf16_act(smem.stage.sx[0], x, tid, m_base, 0, rows, cols, x_vec_ok);
+
+    for (int step = 0, k0 = 0; k0 < cols; ++step, k0 += BK) {
+        const int sw_cur = step % 3;
+        const int sw_nxt = (step + 1) % 3;
+        const int sx_cur = step & 1;
+        const int sx_nxt = sx_cur ^ 1;
+        const bool has_next = (k0 + BK < cols);
+        if (has_next) {
+            load_sw_tile_bf16_async(
+                smem.stage.sw[sw_nxt], w, tid, n_base, k0 + BK, outputs, cols, w_vec_ok);
+            asm volatile("cp.async.commit_group;\n" ::: "memory");
+            asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int k_sub = 0; k_sub < BK; k_sub += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> fa;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> fb0;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> fb1;
+            wmma::load_matrix_sync(fa, &smem.stage.sx[sx_cur][warp_m * 16][k_sub], STRIDE);
+            wmma::load_matrix_sync(fb0, &smem.stage.sw[sw_cur][warp_n * 32][k_sub], STRIDE);
+            wmma::load_matrix_sync(fb1, &smem.stage.sw[sw_cur][warp_n * 32 + 16][k_sub], STRIDE);
+            wmma::mma_sync(acc0, fa, fb0, acc0);
+            wmma::mma_sync(acc1, fa, fb1, acc1);
+        }
+
+        if (has_next) {
+            load_sx_tile_bf16_act(
+                smem.stage.sx[sx_nxt], x, tid, m_base, k0 + BK, rows, cols, x_vec_ok);
+        }
+    }
+
+    __syncthreads();
+    wmma::store_matrix_sync(&smem.sout[warp_m * 16][warp_n * 32], acc0, BN, wmma::mem_row_major);
+    wmma::store_matrix_sync(&smem.sout[warp_m * 16][warp_n * 32 + 16], acc1, BN, wmma::mem_row_major);
+    __syncthreads();
+
+    for (int iter = 0; iter < 16; ++iter) {
+        const int idx = tid + iter * 128;
+        const int r = idx >> 6;
+        const int c = idx & 63;
+        const int gm = m_base + r;
+        const int gn = n_base + c;
+        if (gm < rows && gn < outputs) {
+            store_dense(out + static_cast<size_t>(gm) * outputs + gn, smem.sout[r][c]);
+        }
+    }
+#else
+    const int tid = static_cast<int>(threadIdx.x);
+    const int m_base = static_cast<int>(blockIdx.y) * 32;
+    const int n_base = static_cast<int>(blockIdx.x) * 64;
+    for (int iter = 0; iter < 16; ++iter) {
+        const int idx = tid + iter * 128;
+        const int gm = m_base + (idx >> 6);
+        const int gn = n_base + (idx & 63);
+        if (gm < rows && gn < outputs) {
+            float acc = 0.0f;
+            const __nv_bfloat16* xr = x + static_cast<size_t>(gm) * cols;
+            const __nv_bfloat16* wr = w + static_cast<size_t>(gn) * cols;
+            for (int c = 0; c < cols; ++c) {
+                acc += __bfloat162float(xr[c]) * __bfloat162float(wr[c]);
+            }
+            store_dense(out + static_cast<size_t>(gm) * outputs + gn, acc);
+        }
+    }
+#endif
+}
+
+
+extern "C" __global__ void proj_dense_bf16_mma_f32(
+    float* out,
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* w,
+    int rows,
+    int outputs,
+    int cols
+) {
+#if __CUDA_ARCH__ >= 800
+    using namespace nvcuda;
+    constexpr int BM = 32;
+    constexpr int BN = 64;
+    constexpr int BK = 64;
+    constexpr int STRIDE = 72;
+    union SharedMma {
+        struct {
+            __nv_bfloat16 sx[2][BM][STRIDE];
+            __nv_bfloat16 sw[3][BN][STRIDE];
+        } stage;
+        float sout[BM][BN];
+    };
+    __shared__ SharedMma smem;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int warp_m = warp_id >> 1;
+    const int warp_n = warp_id & 1;
+    const int m_base = static_cast<int>(blockIdx.y) * BM;
+    const int n_base = static_cast<int>(blockIdx.x) * BN;
+    const bool x_vec_ok = ((cols & 3) == 0) && ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u);
+    const bool w_vec_ok = ((cols & 7) == 0) && ((reinterpret_cast<uintptr_t>(w) & 15u) == 0u);
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc0;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc1;
+    wmma::fill_fragment(acc0, 0.0f);
+    wmma::fill_fragment(acc1, 0.0f);
+
+    load_sw_tile_bf16_async(smem.stage.sw[0], w, tid, n_base, 0, outputs, cols, w_vec_ok);
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+    load_sx_tile_bf16_act(smem.stage.sx[0], x, tid, m_base, 0, rows, cols, x_vec_ok);
+
+    for (int step = 0, k0 = 0; k0 < cols; ++step, k0 += BK) {
+        const int sw_cur = step % 3;
+        const int sw_nxt = (step + 1) % 3;
+        const int sx_cur = step & 1;
+        const int sx_nxt = sx_cur ^ 1;
+        const bool has_next = (k0 + BK < cols);
+        if (has_next) {
+            load_sw_tile_bf16_async(
+                smem.stage.sw[sw_nxt], w, tid, n_base, k0 + BK, outputs, cols, w_vec_ok);
+            asm volatile("cp.async.commit_group;\n" ::: "memory");
+            asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int k_sub = 0; k_sub < BK; k_sub += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> fa;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> fb0;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> fb1;
+            wmma::load_matrix_sync(fa, &smem.stage.sx[sx_cur][warp_m * 16][k_sub], STRIDE);
+            wmma::load_matrix_sync(fb0, &smem.stage.sw[sw_cur][warp_n * 32][k_sub], STRIDE);
+            wmma::load_matrix_sync(fb1, &smem.stage.sw[sw_cur][warp_n * 32 + 16][k_sub], STRIDE);
+            wmma::mma_sync(acc0, fa, fb0, acc0);
+            wmma::mma_sync(acc1, fa, fb1, acc1);
+        }
+
+        if (has_next) {
+            load_sx_tile_bf16_act(
+                smem.stage.sx[sx_nxt], x, tid, m_base, k0 + BK, rows, cols, x_vec_ok);
+        }
+    }
+
+    __syncthreads();
+    wmma::store_matrix_sync(&smem.sout[warp_m * 16][warp_n * 32], acc0, BN, wmma::mem_row_major);
+    wmma::store_matrix_sync(&smem.sout[warp_m * 16][warp_n * 32 + 16], acc1, BN, wmma::mem_row_major);
+    __syncthreads();
+
+    for (int iter = 0; iter < 16; ++iter) {
+        const int idx = tid + iter * 128;
+        const int r = idx >> 6;
+        const int c = idx & 63;
+        const int gm = m_base + r;
+        const int gn = n_base + c;
+        if (gm < rows && gn < outputs) {
+            store_dense(out + static_cast<size_t>(gm) * outputs + gn, smem.sout[r][c]);
+        }
+    }
+#else
+    const int tid = static_cast<int>(threadIdx.x);
+    const int m_base = static_cast<int>(blockIdx.y) * 32;
+    const int n_base = static_cast<int>(blockIdx.x) * 64;
+    for (int iter = 0; iter < 16; ++iter) {
+        const int idx = tid + iter * 128;
+        const int gm = m_base + (idx >> 6);
+        const int gn = n_base + (idx & 63);
+        if (gm < rows && gn < outputs) {
+            float acc = 0.0f;
+            const __nv_bfloat16* xr = x + static_cast<size_t>(gm) * cols;
+            const __nv_bfloat16* wr = w + static_cast<size_t>(gn) * cols;
+            for (int c = 0; c < cols; ++c) {
+                acc += __bfloat162float(xr[c]) * __bfloat162float(wr[c]);
+            }
+            store_dense(out + static_cast<size_t>(gm) * outputs + gn, acc);
         }
     }
 #endif
