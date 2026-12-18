@@ -3,7 +3,7 @@
 //! A fused run means exactly the composition of its nodes, so the CPU reference and any backend
 //! without the fused kernel keep executing the nodes one by one. Every backend recognizes runs
 //! through [`FusedRun::at`], and decides only whether its kernel covers the run's shapes.
-use crate::{DataflowGraph, TensorNode, TensorOp};
+use crate::{DataflowGraph, RouteScoring, TensorNode, TensorOp};
 use infer_core::TensorId;
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +19,10 @@ const STREAM_SCATTER_INPUTS: usize = 3;
 const EXPERT_SWIGLU_NODES: usize = 4;
 /// Maximum consecutive same-input projections in a [`DenseGroup`].
 const MAX_DENSE_GROUP_NODES: usize = 8;
+/// Nodes a [`RouteExpertSwiGLU`] run covers without a down projection.
+const ROUTE_SWIGLU_NODES: usize = 5;
+/// Nodes a [`RouteExpertSwiGLU`] run covers with a down projection and combine.
+const ROUTE_SWIGLU_DOWN_NODES: usize = 7;
 /// Nodes a [`ScaledSilu`] run covers.
 const SCALED_SILU_NODES: usize = 2;
 /// Nodes a [`ScaleSplitSilu`] or [`ScalePairSilu`] run covers.
@@ -134,6 +138,24 @@ pub struct ExpertSwiGLU {
     pub routed_input: bool,
 }
 
+/// Routed `Route` followed by compacted `SwiGLU` and optional down+combine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteExpertSwiGLU {
+    pub scores: TensorId,
+    pub experts: usize,
+    pub active: usize,
+    pub normalize: bool,
+    pub input: TensorId,
+    pub expert_input: usize,
+    pub routes: TensorId,
+    pub gate_weights: Vec<TensorId>,
+    pub up_weights: Vec<TensorId>,
+    pub swiglu_output: TensorId,
+    pub routed_input: bool,
+    pub down: Option<ExpertDownCombine>,
+    pub output: TensorId,
+}
+
 /// Consecutive linear projections of one input recorded as one dense launch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DenseGroup {
@@ -187,6 +209,7 @@ pub enum FusedRun {
     ExpertSwiGLU(ExpertSwiGLU),
     DenseGroup(DenseGroup),
     NormGroup(NormGroup),
+    RouteExpertSwiGLU(RouteExpertSwiGLU),
 }
 
 impl FusedRun {
@@ -206,6 +229,7 @@ impl FusedRun {
             Self::expert_swiglu(graph, index).map(Self::ExpertSwiGLU),
             Self::dense_group_at(graph, index).map(Self::DenseGroup),
             Self::norm_group(graph, index).map(Self::NormGroup),
+            Self::route_expert_swiglu(graph, index).map(Self::RouteExpertSwiGLU),
         ];
         candidates.into_iter().flatten().find(|run| {
             graph
@@ -230,6 +254,13 @@ impl FusedRun {
             Self::ExpertSwiGLU(_) => EXPERT_SWIGLU_NODES,
             Self::DenseGroup(run) => run.outputs.len(),
             Self::NormGroup(run) => 1 + run.outputs.len(),
+            Self::RouteExpertSwiGLU(run) => {
+                if run.down.is_some() {
+                    ROUTE_SWIGLU_DOWN_NODES
+                } else {
+                    ROUTE_SWIGLU_NODES
+                }
+            }
         }
     }
 
@@ -276,6 +307,15 @@ impl FusedRun {
                 inputs.extend_from_slice(&run.weights);
                 inputs
             }
+            Self::RouteExpertSwiGLU(run) => {
+                let mut inputs = vec![run.scores, run.input];
+                inputs.extend_from_slice(&run.gate_weights);
+                inputs.extend_from_slice(&run.up_weights);
+                if let Some(down) = &run.down {
+                    inputs.extend_from_slice(&down.weights);
+                }
+                inputs
+            }
         }
     }
 
@@ -295,6 +335,7 @@ impl FusedRun {
             Self::ExpertSwiGLU(run) => run.output,
             Self::DenseGroup(run) => run.outputs[0],
             Self::NormGroup(run) => run.outputs[0],
+            Self::RouteExpertSwiGLU(run) => run.output,
         }
     }
 
@@ -541,6 +582,152 @@ impl FusedRun {
         })
     }
 
+    fn route_expert_swiglu(graph: &DataflowGraph, index: usize) -> Option<RouteExpertSwiGLU> {
+        let [route, gate, up, silu, multiply] =
+            graph.nodes.get(index..index + ROUTE_SWIGLU_NODES)?
+        else {
+            return None;
+        };
+        let TensorOp::MoeRoute {
+            experts,
+            active,
+            normalize,
+            scoring: RouteScoring::Softmax,
+        } = route.op
+        else {
+            return None;
+        };
+        let TensorOp::ExpertLinear {
+            experts: gate_experts,
+            active: gate_active,
+            input: gate_input,
+            output: rows,
+            routed_input,
+        } = gate.op
+        else {
+            return None;
+        };
+        if route.inputs.len() != 1
+            || route.outputs.len() != 1
+            || gate_experts != experts
+            || gate_active != active
+            || experts == 0
+            || gate.outputs.len() != 1
+            || up.outputs.len() != 1
+            || gate.inputs.len() != 2 + experts
+            || up.op != gate.op
+            || up.inputs.len() != 2 + experts
+            || silu.op != TensorOp::Silu
+            || silu.inputs.len() != 1
+            || silu.outputs.len() != 1
+            || multiply.op != TensorOp::Multiply
+            || multiply.inputs.len() != 2
+            || multiply.outputs.len() != 1
+            || gate.inputs[0] != up.inputs[0]
+            || gate.inputs[1] != route.outputs[0]
+            || up.inputs[1] != route.outputs[0]
+            || silu.inputs[0] != gate.outputs[0]
+            || multiply.inputs[0] != silu.outputs[0]
+            || multiply.inputs[1] != up.outputs[0]
+        {
+            return None;
+        }
+        let swiglu_output = multiply.outputs[0];
+        let mut run = RouteExpertSwiGLU {
+            scores: route.inputs[0],
+            experts,
+            active,
+            normalize,
+            input: gate.inputs[0],
+            expert_input: gate_input,
+            routes: route.outputs[0],
+            gate_weights: gate.inputs[2..].to_vec(),
+            up_weights: up.inputs[2..].to_vec(),
+            swiglu_output,
+            routed_input,
+            down: None,
+            output: swiglu_output,
+        };
+        if let Some(down) = Self::route_down(
+            graph,
+            index,
+            experts,
+            active,
+            rows,
+            run.routes,
+            swiglu_output,
+        ) {
+            run.output = down.output;
+            run.down = Some(down);
+        }
+        Some(run)
+    }
+
+    fn route_down(
+        graph: &DataflowGraph,
+        index: usize,
+        experts: usize,
+        active: usize,
+        rows: usize,
+        routes: TensorId,
+        swiglu_output: TensorId,
+    ) -> Option<ExpertDownCombine> {
+        let [down, combine] = graph
+            .nodes
+            .get(index + ROUTE_SWIGLU_NODES..index + ROUTE_SWIGLU_DOWN_NODES)?
+        else {
+            return None;
+        };
+        let TensorOp::ExpertLinear {
+            experts: down_experts,
+            active: down_active,
+            input: down_input,
+            output: down_rows,
+            routed_input: true,
+        } = down.op
+        else {
+            return None;
+        };
+        let TensorOp::MoeCombine {
+            active: combine_active,
+            hidden,
+        } = combine.op
+        else {
+            return None;
+        };
+        let last = index + ROUTE_SWIGLU_DOWN_NODES - 1;
+        if !dead_by(graph, swiglu_output, last) {
+            return None;
+        }
+        if down_experts == experts
+            && down_active == active
+            && combine_active == active
+            && down_input == rows
+            && hidden == down_rows
+            && down.inputs.len() == 2 + experts
+            && down.outputs.len() == 1
+            && combine.inputs.len() == 2
+            && combine.outputs.len() == 1
+            && down.inputs[0] == swiglu_output
+            && down.inputs[1] == routes
+            && combine.inputs[0] == down.outputs[0]
+            && combine.inputs[1] == routes
+        {
+            Some(ExpertDownCombine {
+                experts,
+                active,
+                rows: down_rows,
+                input: swiglu_output,
+                expert_input: down_input,
+                routes,
+                weights: down.inputs[2..].to_vec(),
+                output: combine.outputs[0],
+            })
+        } else {
+            None
+        }
+    }
+
     fn gated_add_scatter(graph: &DataflowGraph, index: usize) -> Option<GatedAddScatter> {
         let [sig, scale, add, scatter] = graph.nodes.get(index..index + GATED_ADD_SCATTER_NODES)?
         else {
@@ -665,6 +852,7 @@ impl FusedRun {
             Self::ExpertSwiGLU(run) => vec![run.output],
             Self::DenseGroup(run) => run.outputs.clone(),
             Self::NormGroup(run) => run.outputs.clone(),
+            Self::RouteExpertSwiGLU(run) => vec![run.routes, run.output],
         }
     }
 

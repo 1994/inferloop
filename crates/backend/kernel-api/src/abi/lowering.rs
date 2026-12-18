@@ -603,6 +603,11 @@ impl NodeArgs {
                     "dense group has no fused kernel lowering",
                 ));
             }
+            FusedRun::RouteExpertSwiGLU(_) => {
+                return Err(Error::unsupported(
+                    "route expert swiglu has no fused kernel lowering",
+                ));
+            }
             FusedRun::NormGroup(_) => {
                 return Err(Error::unsupported(
                     "norm group has no fused kernel lowering",

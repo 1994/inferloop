@@ -178,20 +178,31 @@ impl Capture<'_> {
         ) {
             return Ok(0);
         }
-        if let Some(consumed) = self.try_record_route_swiglu_down(graph, index)? {
-            return Ok(consumed);
+        let Some(fused) = FusedRun::at(graph, index) else {
+            return Ok(0);
+        };
+        match &fused {
+            FusedRun::RouteExpertSwiGLU(_) => Ok(self
+                .try_record_route_swiglu_down(graph, index)?
+                .unwrap_or(0)),
+            FusedRun::ExpertSwiGLU(_) => {
+                let Some((routes_id, compaction)) =
+                    self.try_record_expert_swiglu(graph, index, RouteCompaction::Compact)?
+                else {
+                    return Ok(0);
+                };
+                let down = self.try_record_expert_down_combine(
+                    graph,
+                    index + SWIGLU_FUSED_NODES,
+                    Some((routes_id, compaction)),
+                )?;
+                Ok(SWIGLU_FUSED_NODES + down)
+            }
+            FusedRun::ExpertDownCombine(_) => {
+                self.try_record_expert_down_combine(graph, index, None)
+            }
+            _ => Ok(0),
         }
-        if let Some((routes_id, compaction)) =
-            self.try_record_expert_swiglu(graph, index, RouteCompaction::Compact)?
-        {
-            let down = self.try_record_expert_down_combine(
-                graph,
-                index + SWIGLU_FUSED_NODES,
-                Some((routes_id, compaction)),
-            )?;
-            return Ok(SWIGLU_FUSED_NODES + down);
-        }
-        self.try_record_expert_down_combine(graph, index, None)
     }
 
     /// Try fusing `[Route, ExpertLinear(gate), ExpertLinear(up), Silu, Multiply]` (plus optional
@@ -202,49 +213,21 @@ impl Capture<'_> {
         graph: &DataflowGraph,
         index: usize,
     ) -> Result<Option<usize>> {
-        let Some(route_n) = graph.nodes.get(index) else {
+        let Some(fused) = FusedRun::at(graph, index) else {
             return Ok(None);
         };
-        let TensorOp::MoeRoute {
-            experts,
-            active,
-            normalize,
-            scoring: RouteScoring::Softmax,
-        } = route_n.op
-        else {
+        let FusedRun::RouteExpertSwiGLU(run) = &fused else {
             return Ok(None);
         };
-        let Some([gate_n, up_n, silu_n, mul_n]) =
-            graph.nodes.get(index + 1..index + 1 + SWIGLU_FUSED_NODES)
-        else {
-            return Ok(None);
-        };
-        let routes_id = route_n.outputs[0];
-        let is_matching_swiglu = matches!(
-            gate_n.op,
-            TensorOp::ExpertLinear {
-                experts: g_exp,
-                active: g_act,
-                ..
-            } if g_exp == experts && g_act == active
-        ) && up_n.op == gate_n.op
-            && silu_n.op == TensorOp::Silu
-            && mul_n.op == TensorOp::Multiply
-            && gate_n.inputs[0] == up_n.inputs[0]
-            && gate_n.inputs[1] == routes_id
-            && up_n.inputs[1] == routes_id;
-        if !is_matching_swiglu {
-            return Ok(None);
-        }
         let Some(scratch) = self.nvfp4.dense_split_scratch()? else {
             return Ok(None);
         };
-        let out = self.arena.activation(routes_id).map_err(error)?;
-        let scores = self.input_buffer(route_n.inputs[0])?;
+        let out = self.arena.activation(run.routes).map_err(error)?;
+        let scores = self.input_buffer(run.scores)?;
         let plan = RoutePlan {
-            experts,
-            active,
-            normalize,
+            experts: run.experts,
+            active: run.active,
+            normalize: run.normalize,
         };
         if !self
             .weights
