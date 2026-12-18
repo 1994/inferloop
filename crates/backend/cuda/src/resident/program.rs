@@ -1296,6 +1296,7 @@ impl DeviceProgram {
             .run_async(
                 &self.device,
                 graph,
+                None,
                 &[
                     read_hidden.then(|| ReadbackSource::all(&self.hidden)),
                     read_logits.then(|| ReadbackSource::all(&self.logits)),

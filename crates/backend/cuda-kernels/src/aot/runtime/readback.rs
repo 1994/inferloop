@@ -194,6 +194,27 @@ impl Device {
         }
     }
 
+    /// Replay `graph`, then an optional tail graph, then copy `copies` back, in one submission.
+    #[must_use]
+    pub fn replay_and_read_back_with_tail(
+        &self,
+        graph: &Graph,
+        tail: Option<&Graph>,
+        copies: Copies,
+    ) -> Flight {
+        let mut graphs = vec![Arc::clone(&graph.0)];
+        if let Some(tail) = tail {
+            graphs.push(Arc::clone(&tail.0));
+        }
+        Flight {
+            state: State::Pending {
+                device: self.clone(),
+                graphs,
+                copies: vec![copies],
+            },
+        }
+    }
+
     /// Replay `graph` and then `selector`, then copy `copies` and `tokens` back, in one
     /// submission: a step's hidden rows and the tokens chosen from them.
     #[must_use]

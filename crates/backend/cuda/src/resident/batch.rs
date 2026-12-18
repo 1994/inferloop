@@ -2329,7 +2329,7 @@ impl BatchGraph {
         }
         let mut rows = self
             .readbacks
-            .run_async(device, graph, &sources)
+            .run_async(device, graph, None, &sources)
             .await?
             .into_iter();
         (0..tokens.len())
@@ -2594,7 +2594,10 @@ impl BatchGraph {
             device.tile().run(graph.launch()).await?;
             return Ok(vec![(Vec::new(), Vec::new()); tokens.len()]);
         }
-        let rows = self.readbacks.run_async(device, graph, &sources).await;
+        let rows = self
+            .readbacks
+            .run_async(device, graph, None, &sources)
+            .await;
         if rows.is_ok()
             && let Some(profile) = profile
         {
@@ -2975,7 +2978,9 @@ impl SlotDecodeGraph {
             (None, None)
         };
         let rows = if output.is_none() {
-            self.readbacks.run_async(device, graph, &sources).await?
+            self.readbacks
+                .run_async(device, graph, None, &sources)
+                .await?
         } else {
             Vec::new()
         };
