@@ -275,6 +275,7 @@ pub struct DeviceProgram {
     greedy: Option<greedy::DeviceGreedy>,
     token_readout: Option<token_readout::TokenReadout>,
     readbacks: Readbacks,
+    readout: Option<Graph>,
     prefill: Graph,
     metadata: Allocation<i32>,
     /// Identity block table over this program's own KV cache; see `capture::Capture::table`.
@@ -1118,6 +1119,7 @@ impl DeviceProgram {
             greedy: readouts.greedy,
             token_readout: readouts.token_readout,
             readbacks,
+            readout: readouts.readout,
             prefill: captures.prefill,
             metadata,
             uploads,
@@ -1210,7 +1212,7 @@ impl DeviceProgram {
         position: usize,
         read_hidden: bool,
     ) -> Result<batch::BatchReadout> {
-        if self.token_readout.is_none() {
+        if self.token_readout.is_none() || self.readout.is_some() {
             return self
                 .step_readout_async(token, position, position, None, true, read_hidden)
                 .await
@@ -1296,7 +1298,7 @@ impl DeviceProgram {
             .run_async(
                 &self.device,
                 graph,
-                None,
+                self.readout.as_ref(),
                 &[
                     read_hidden.then(|| ReadbackSource::all(&self.hidden)),
                     read_logits.then(|| ReadbackSource::all(&self.logits)),
