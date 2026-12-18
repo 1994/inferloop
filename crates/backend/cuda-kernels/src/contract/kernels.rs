@@ -1304,6 +1304,19 @@ pub trait State: Send + Sync {
         Err(unsupported("State::binary_bf16"))
     }
 
+    /// Widen a BF16 buffer into F32 element for element for readout.
+    /// # Errors
+    /// Fails when the buffers differ in length, or the launch is rejected.
+    fn widen_bf16(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, f32>,
+        x: Buffer<'_, Bf16>,
+    ) -> Result<()> {
+        let _ = (recording, out, x);
+        Err(unsupported("State::widen_bf16"))
+    }
+
     /// BF16 copy.
     /// # Errors
     /// Fails when the buffers differ in length, or the launch is rejected.
