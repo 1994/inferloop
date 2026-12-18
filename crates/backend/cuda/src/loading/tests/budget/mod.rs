@@ -4,7 +4,7 @@ use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::resident::NarrowElement;
 use crate::resident::PromptScratchRegistry;
-use crate::resident::arena::ActivationArena;
+use crate::resident::arena::{ActivationArena, ActivationDtype};
 use crate::resident::attention_mma::catalog::DIM;
 use crate::resident::attention_mma::catalog::HEADS;
 use crate::resident::attention_mma::catalog::KV_HEADS;
@@ -955,5 +955,18 @@ fn verification_partials_follow_the_grouped_verify_geometry() -> Result<()> {
         grouped - wide_group,
         (decode_rows(KV_HEADS) + verify_rows - decode_rows(KV_HEADS / 2)) * row
     );
+    Ok(())
+}
+
+#[test]
+fn bf16_activation_arena_halves_the_f32_byte_plan() -> Result<()> {
+    let graph = fixture_graph(128)?;
+    let f32 = ActivationArena::required_bytes(&graph, 4)?;
+    let bf16 = ActivationArena::required_bytes_for(&graph, 4, ActivationDtype::Bf16)?;
+    assert_eq!(bf16, 3072);
+    let prompt_bf16 = ActivationArena::required_prompt_bytes_for(&graph, 4, ActivationDtype::Bf16)?;
+    assert_eq!(prompt_bf16, 1536);
+    assert!(f32 > bf16);
+    assert!(ActivationArena::required_prompt_bytes(&graph, 4)? > prompt_bf16);
     Ok(())
 }

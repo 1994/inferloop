@@ -3,14 +3,34 @@ use crate::constants::NVFP4_GROUP_SIZE;
 use crate::device::CudaDevice;
 use crate::device::vendor_fp8::nvfp4::SCALE_ROWS;
 use crate::kernel_source::runtime::Allocation;
+use crate::kernel_source::runtime::bf16;
 use crate::kernel_source::runtime::f8e4m3fn;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{Buffer, Fp8};
 use infer_ir::DataflowGraph;
 use std::collections::BTreeMap;
+use std::mem::size_of;
 
 /// Slot layout of one graph: `last_node` and element count per reused slot.
 type ArenaLayout = (Vec<(usize, usize)>, BTreeMap<TensorId, usize>);
+
+/// Element storage of an activation arena.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivationDtype {
+    F32,
+    Bf16,
+}
+
+impl ActivationDtype {
+    /// Device bytes per element.
+    #[must_use]
+    pub const fn bytes_per_element(self) -> usize {
+        match self {
+            Self::F32 => F32_BYTES,
+            Self::Bf16 => size_of::<bf16>(),
+        }
+    }
+}
 
 /// Reuses equal-sized device buffers after their last consumer.
 ///
@@ -24,6 +44,7 @@ pub struct ActivationArena {
     /// Whether slots hold concatenated lane rows. A one-lane arena is still batched when the
     /// pool captures a narrow decode rung over it, unlike a scalar `new` arena.
     batched: bool,
+    dtype: ActivationDtype,
     elements: usize,
 }
 
@@ -103,22 +124,67 @@ impl ActivationArena {
     /// # Errors
     /// Rejects invalid graphs or overflowing sizes.
     pub fn required_bytes(graph: &DataflowGraph, lanes: usize) -> Result<usize> {
-        Self::bytes_for(graph, lanes, None)
+        Self::bytes_for(graph, lanes, None, ActivationDtype::F32)
     }
 
     /// [`Self::required_bytes`] for a prompt arena that keeps one row of logits.
     /// # Errors
     /// Rejects invalid graphs or overflowing sizes.
     pub fn required_prompt_bytes(graph: &DataflowGraph, lanes: usize) -> Result<usize> {
-        Self::bytes_for(graph, lanes, graph.logits)
+        Self::bytes_for(graph, lanes, graph.logits, ActivationDtype::F32)
     }
 
-    fn bytes_for(graph: &DataflowGraph, lanes: usize, single: Option<TensorId>) -> Result<usize> {
-        Self::sizes(graph, lanes, single)?
-            .0
+    /// Device bytes this graph's activations occupy at `lanes` rows in `dtype`.
+    /// # Errors
+    /// Rejects invalid graphs or overflowing sizes.
+    pub fn required_bytes_for(
+        graph: &DataflowGraph,
+        lanes: usize,
+        dtype: ActivationDtype,
+    ) -> Result<usize> {
+        Self::bytes_for(graph, lanes, None, dtype)
+    }
+
+    /// [`Self::required_bytes_for`] for a prompt arena that keeps one row of logits.
+    /// # Errors
+    /// Rejects invalid graphs or overflowing sizes.
+    pub fn required_prompt_bytes_for(
+        graph: &DataflowGraph,
+        lanes: usize,
+        dtype: ActivationDtype,
+    ) -> Result<usize> {
+        Self::bytes_for(graph, lanes, graph.logits, dtype)
+    }
+
+    fn bytes_for(
+        graph: &DataflowGraph,
+        lanes: usize,
+        single: Option<TensorId>,
+        dtype: ActivationDtype,
+    ) -> Result<usize> {
+        let isolate_logits = dtype == ActivationDtype::Bf16 && graph.logits.is_some();
+        let (sizes, indices) = Self::sizes(
+            graph,
+            lanes,
+            if isolate_logits { graph.logits } else { single },
+        )?;
+        let logits_slot = graph.logits.and_then(|id| indices.get(&id).copied());
+        sizes
             .iter()
-            .try_fold(0usize, |sum, size| sum.checked_add(*size))
-            .and_then(|elements| elements.checked_mul(F32_BYTES))
+            .enumerate()
+            .try_fold(0usize, |sum, (slot, size)| {
+                let elements = if isolate_logits && single.is_none() && Some(slot) == logits_slot {
+                    size.checked_mul(lanes)?
+                } else {
+                    *size
+                };
+                let bytes = if dtype == ActivationDtype::Bf16 && Some(slot) == logits_slot {
+                    F32_BYTES
+                } else {
+                    dtype.bytes_per_element()
+                };
+                sum.checked_add(elements.checked_mul(bytes)?)
+            })
             .ok_or_else(|| Error::invalid("activation size overflow"))
     }
 
@@ -139,6 +205,7 @@ impl ActivationArena {
             slots,
             lanes: 1,
             batched: true,
+            dtype: self.dtype,
             elements: self.elements / self.lanes,
         })
     }
@@ -162,6 +229,7 @@ impl ActivationArena {
             slots,
             lanes: self.lanes,
             batched: self.batched,
+            dtype: self.dtype,
             elements: self.elements,
         })
     }
@@ -199,6 +267,7 @@ impl ActivationArena {
             slots,
             lanes,
             batched: self.batched,
+            dtype: self.dtype,
             elements: sizes.iter().sum(),
         })
     }
@@ -241,6 +310,7 @@ impl ActivationArena {
             slots,
             lanes: rows,
             batched: self.batched,
+            dtype: self.dtype,
             elements: sizes.iter().sum(),
         })
     }
@@ -299,13 +369,14 @@ impl ActivationArena {
             slots,
             lanes,
             batched,
+            dtype: ActivationDtype::F32,
             elements,
         })
     }
 
     #[must_use]
     pub const fn bytes(&self) -> usize {
-        self.elements * F32_BYTES
+        self.elements * self.dtype.bytes_per_element()
     }
 
     #[must_use]
