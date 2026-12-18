@@ -730,6 +730,21 @@ pub struct RopeBuffers<'a> {
     pub metadata: Buffer<'a, i32>,
 }
 
+/// BF16 rotary operands; F32 frequencies and metadata.
+#[derive(Clone, Copy, Debug)]
+pub struct RopeBf16Buffers<'a> {
+    /// `[rows, head_dim]`.
+    pub out: Buffer<'a, Bf16>,
+    /// `[rows, head_dim]`, distinct from `out`.
+    pub x: Buffer<'a, Bf16>,
+    /// `[half]`.
+    pub frequencies: Buffer<'a, f32>,
+    /// `[half]`; present exactly when the plan's mode reads per-axis positions.
+    pub axes: Option<Buffer<'a, i32>>,
+    /// Position fields, one row per lane.
+    pub metadata: Buffer<'a, i32>,
+}
+
 /// Operands of one fused RMS normalization + rotary launch.
 #[derive(Clone, Copy, Debug)]
 pub struct NormRopeBuffers<'a> {
@@ -791,6 +806,19 @@ pub trait Rope: Send + Sync {
     ) -> Result<()> {
         let _ = (recording, plan, buffers);
         Err(unsupported("Rope::rope"))
+    }
+
+    /// BF16 rotary with F32 frequencies and internal sine/cosine math.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn rope_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &RopePlan,
+        buffers: RopeBf16Buffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, plan, buffers);
+        Err(unsupported("Rope::rope_bf16"))
     }
 
     /// Record one fused per-head RMS normalization + rotary launch; no work completes before the

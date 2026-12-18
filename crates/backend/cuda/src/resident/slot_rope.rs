@@ -1,8 +1,10 @@
 //! One rotary launch across verification rows, using each row's original position.
-use super::{ActivationArena, buffers::buffer, capture::error, program::ProgramWeights};
+use super::{
+    ActivationArena, ActivationDtype, buffers::buffer, capture::error, program::ProgramWeights,
+};
 use crate::constants::METADATA_FIELDS;
 use crate::kernel_source::runtime::Allocation;
-use infer_cuda_kernels::contract::{Recording, RopeBuffers, RopeMode, RopePlan};
+use infer_cuda_kernels::contract::{Recording, RopeBf16Buffers, RopeBuffers, RopeMode, RopePlan};
 use infer_ir::{TensorNode, TensorOp};
 
 pub(super) fn record(
@@ -35,11 +37,8 @@ pub(super) fn record(
         .get(&node.id)
         .ok_or_else(|| error("missing pooled rotary frequencies"))?;
     let slot = arena.slot(node.outputs[0]).map_err(error)?;
-    let output = arena
-        .buffer(slot)
-        .and_then(|output| output.require("pooled rotary output", arena.lanes() * heads * head_dim))
-        .map_err(error)?;
-    let input = arena.get(node.inputs[0]).map_err(error)?;
+    let memory = arena.memory(slot).map_err(error)?;
+    let elements = arena.lanes() * heads * head_dim;
     let plan = RopePlan {
         mode: RopeMode::Pooled {
             fields: METADATA_FIELDS,
@@ -49,6 +48,32 @@ pub(super) fn record(
         head_dim,
         half,
     };
+    if memory.dtype() == ActivationDtype::Bf16 {
+        weights
+            .kernels
+            .rope
+            .rope_bf16(
+                scope,
+                &plan,
+                RopeBf16Buffers {
+                    out: memory
+                        .buffer_bf16()
+                        .and_then(|output| output.require("pooled bf16 rotary output", elements))
+                        .map_err(error)?,
+                    x: arena.activation_bf16(node.inputs[0]).map_err(error)?,
+                    frequencies: buffer(frequencies)?,
+                    axes: None,
+                    metadata: buffer(metadata)?,
+                },
+            )
+            .map_err(error)?;
+        return Ok(true);
+    }
+    let output = memory
+        .buffer()
+        .and_then(|output| output.require("pooled rotary output", elements))
+        .map_err(error)?;
+    let input = arena.get(node.inputs[0]).map_err(error)?;
     weights
         .kernels
         .rope
