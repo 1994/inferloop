@@ -1250,7 +1250,11 @@ impl BatchBuilder<'_> {
                 {
                     continue;
                 }
-                if width > 1 && node.op == TensorOp::Linear && !(logits && prefill.is_some()) {
+                if width > 1
+                    && node.op == TensorOp::Linear
+                    && !(logits && prefill.is_some())
+                    && lanes[0].arena.activation_bf16(node.inputs[0]).is_err()
+                {
                     batch_projection::record(
                         scope,
                         node,
