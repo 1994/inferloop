@@ -188,6 +188,9 @@ impl MlpPlan {
         else {
             return Ok(None);
         };
+        if arena.activation_bf16(node.inputs[0]).is_ok() {
+            return Ok(None);
+        }
         let TensorOp::Norm {
             head_dim,
             epsilon,
