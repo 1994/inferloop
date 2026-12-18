@@ -174,12 +174,16 @@ impl Capture<'_> {
     }
 
     /// Resolve a BF16 arena activation, applying the same lane slice as `resolve_input`.
-    pub(super) fn input_buffer_bf16(&self, id: TensorId) -> Result<Buffer<'_, Bf16>> {
-        let slot = self.arena.activation_bf16(id).map_err(error)?;
-        let CaptureMode::Row(lane) = self.mode else {
+    pub(super) fn resolve_input_bf16(
+        arena: &ActivationArena,
+        mode: CaptureMode,
+        id: TensorId,
+    ) -> Result<Buffer<'_, Bf16>> {
+        let slot = arena.activation_bf16(id).map_err(error)?;
+        let CaptureMode::Row(lane) = mode else {
             return Ok(slot);
         };
-        let row = slot.len() / self.arena.lanes();
+        let row = slot.len() / arena.lanes();
         let start = lane
             .checked_mul(row)
             .ok_or_else(|| error("activation row offset overflow"))?;
@@ -187,6 +191,10 @@ impl Capture<'_> {
             .checked_add(row)
             .ok_or_else(|| error("activation row end overflow"))?;
         slot.slice(start..end).map_err(error)
+    }
+
+    pub(super) fn input_buffer_bf16(&self, id: TensorId) -> Result<Buffer<'_, Bf16>> {
+        Self::resolve_input_bf16(self.arena, self.mode, id)
     }
 
     pub fn record(&mut self, node: &TensorNode) -> Result<()> {
