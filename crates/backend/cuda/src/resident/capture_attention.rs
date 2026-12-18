@@ -1,3 +1,4 @@
+use super::attention_mma::DecodeBf16Buffers;
 use super::{
     ActivationDtype,
     arena::SlotMemory,
@@ -192,6 +193,23 @@ impl Capture<'_> {
         // decided here, in the open, and a selected kernel then records or fails the capture.
         let geometry = (query_heads, kv_heads, head_dim, lanes, self.capacity);
         let window = i32::try_from(window.unwrap_or(0)).map_err(error)?;
+        if output.dtype() == ActivationDtype::Bf16 {
+            let bf16 = DecodeBf16Buffers {
+                output: output.buffer_bf16().map_err(error)?,
+                query: Self::resolve_input_bf16(self.arena, self.mode, node.inputs[0])?,
+                cache,
+                metadata: self.metadata,
+                table: self.table,
+            };
+            if let Some((mma, variant)) = self.attention.prefill_mma(node.outputs[0], lanes)
+                && mma.accepts_bf16(&bf16, geometry, window)
+            {
+                return mma
+                    .record_bf16(self.scope, bf16, geometry, window, variant)
+                    .map_err(error);
+            }
+            return Err(error("BF16 prefill attention has no selected kernel"));
+        }
         let buffers = DecodeBuffers {
             output: buffer(output)?,
             query: Self::resolve_input(self.weights, self.arena, self.mode, node.inputs[0])?,

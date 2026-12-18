@@ -1,5 +1,5 @@
 use super::super::catalog::Variant;
-use super::super::{Arithmetic, Support};
+use super::super::{Arithmetic, DecodeBf16Buffers, Support};
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::bf16;
@@ -146,6 +146,63 @@ fn assert_parity(dim: usize, paged: &[f32], legacy: &[f32], expected: &[f64]) {
     );
 }
 
+fn verify_direct_bf16(device: &CudaDevice, support: &Support, case: Case) -> Result<()> {
+    let q_host: Vec<f32> = (0..case.lanes * case.heads * case.dim)
+        .map(|i| deterministic_value(i + 3, 0.05))
+        .collect();
+    let k_host: Vec<bf16> = (0..case.kv_heads * case.capacity * case.dim)
+        .map(|i| bf16::from_f32(deterministic_value(i * 3 + 7, 0.04)))
+        .collect();
+    let v_host: Vec<bf16> = (0..case.kv_heads * case.capacity * case.dim)
+        .map(|i| bf16::from_f32(deterministic_value(i * 5 + 11, 0.05)))
+        .collect();
+    let table_host = ensure_bijection(case.capacity / KV_BLOCK_TOKENS);
+    let q_bf16: Vec<bf16> = q_host.iter().map(|&v| bf16::from_f32(v)).collect();
+    let q_dev = device.runtime().upload(q_bf16)?;
+    let k_dev = device.runtime().upload(k_host.clone())?;
+    let v_dev = device.runtime().upload(v_host.clone())?;
+    let table_dev = device.runtime().upload(table_host.clone())?;
+    let meta_dev = device
+        .runtime()
+        .upload(vec![case.start, case.count, case.offset])?;
+    let out = device
+        .runtime()
+        .zeros::<bf16>(case.lanes * case.heads * case.dim)?;
+    let geometry = (
+        case.heads,
+        case.kv_heads,
+        case.dim,
+        case.lanes,
+        case.capacity,
+    );
+    let graph = device.tile().capture(|scope| {
+        support.record_bf16(
+            scope,
+            DecodeBf16Buffers {
+                output: buffer(&out)?,
+                query: buffer(&q_dev)?,
+                cache: kv_cache((&k_dev, &v_dev), case.kv_heads, case.dim, [1.0, 1.0])?,
+                metadata: buffer(&meta_dev)?,
+                table: buffer(&table_dev)?,
+            },
+            geometry,
+            case.window,
+            Variant::FlashInfer,
+        )
+    })?;
+    device.tile().sync(graph.launch())?;
+    let actual = device.runtime().read(&out)?;
+    let expected = causal_window_reference(&q_host, &k_host, &v_host, &table_host, case);
+    for (index, (&got, &want)) in actual.iter().zip(&expected).enumerate() {
+        assert!(
+            (f64::from(got.to_f32()) - want).abs() <= 0.05,
+            "direct BF16 prefill drift at {index}: {} vs {want}",
+            got.to_f32()
+        );
+    }
+    Ok(())
+}
+
 fn verify_case(device: &CudaDevice, case: Case) -> Result<()> {
     let q_host: Vec<f32> = (0..case.lanes * case.heads * case.dim)
         .map(|i| deterministic_value(i + 3, 0.05))
@@ -209,6 +266,7 @@ fn verify_case(device: &CudaDevice, case: Case) -> Result<()> {
     })?;
     device.tile().sync(paged_graph.launch())?;
 
+    verify_direct_bf16(device, &support, case)?;
     support.paged_bf16 = None;
     let legacy_graph = device.tile().capture(|scope| {
         support.record(

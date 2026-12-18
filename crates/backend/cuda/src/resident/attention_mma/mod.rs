@@ -15,6 +15,7 @@ use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::catalog::{
     ATTENTION_PREFILL_FLASHINFER_BF16, ATTENTION_PREFILL_FLASHINFER_F16,
 };
+use infer_cuda_kernels::contract::{Bf16, Buffer, KvCache, Owner};
 use infer_cuda_kernels::contract::{DecodeBuffers, KvBuffers, Recording};
 use infer_ir::kernel_catalog::KernelCell;
 use std::sync::Arc;
@@ -51,9 +52,20 @@ impl Arithmetic {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct DecodeBf16Buffers<'a> {
+    pub output: Buffer<'a, Bf16>,
+    pub query: Buffer<'a, Bf16>,
+    pub cache: KvCache<'a>,
+    pub metadata: Buffer<'a, i32>,
+    pub table: Buffer<'a, i32>,
+}
+
 #[derive(Clone)]
 struct PagedBf16Kernels {
     prepare_q: Arc<Function>,
+    prepare_used: Arc<Function>,
+    zero_inactive: Arc<Function>,
     prefill_d64: Arc<Function>,
     prefill_d128: Arc<Function>,
     prefill_d256: Arc<Function>,
@@ -139,6 +151,12 @@ impl Support {
         let paged_bf16 = match arithmetic {
             Arithmetic::Bf16 => Some(PagedBf16Kernels {
                 prepare_q: Arc::new(module.function("prepare_fi_q_bf16").map_err(device_error)?),
+                prepare_used: Arc::new(module.function("prepare_fi_used").map_err(device_error)?),
+                zero_inactive: Arc::new(
+                    module
+                        .function("zero_fi_inactive_bf16")
+                        .map_err(device_error)?,
+                ),
                 prefill_d64: load_prefill("fi_prefill_paged_bf16_d64", catalog::SMEM_D64_BYTES)?,
                 prefill_d128: load_prefill("fi_prefill_paged_bf16_d128", catalog::SMEM_D128_BYTES)?,
                 prefill_d256: load_prefill("fi_prefill_paged_bf16_d256", catalog::SMEM_D256_BYTES)?,
@@ -236,6 +254,38 @@ impl Support {
         bridge
             && scales.iter().all(|v| v.is_finite() && *v > 0.0)
             && self.operands_valid(b, shape, window)
+    }
+
+    pub fn accepts_bf16(
+        &self,
+        b: &DecodeBf16Buffers<'_>,
+        (heads, kv_heads, dim, lanes, capacity): Geometry,
+        window: i32,
+    ) -> bool {
+        let Some(rows) = b.cache.rows() else {
+            return false;
+        };
+        self.arithmetic == Arithmetic::Bf16
+            && matches!(b.cache.buffers, KvBuffers::Bf16 { .. })
+            && b.cache
+                .scales
+                .iter()
+                .all(|v| v.to_bits() == 1.0f32.to_bits())
+            && usize::try_from(window)
+                .is_ok_and(|win| catalog::geometry(heads, kv_heads, dim, lanes, win))
+            && lanes <= self.lanes
+            && heads * dim <= self.q_width
+            && kv_heads * dim <= self.kv_width
+            && capacity.min(rows) == self.capacity
+            && rows
+                .checked_mul(dim)
+                .and_then(|value| u32::try_from(value).ok())
+                .is_some()
+            && b.query.len() == lanes * heads * dim
+            && (b.cache.groups, b.cache.dim) == (kv_heads, dim)
+            && b.output.len() == lanes * heads * dim
+            && b.metadata.len() >= catalog::METADATA_FIELDS
+            && b.table.len() >= capacity / KV_BLOCK_TOKENS
     }
 
     fn prefill_kernel(&self, dim: usize) -> Result<(&Arc<Function>, u32)> {
@@ -412,6 +462,97 @@ impl Support {
         .pinned_to_stream(self.stream)
         .with_shared_mem(smem_bytes);
         Ok((prepare, prefill))
+    }
+
+    /// Record direct BF16 paged prefill without the F32 Q/O bridge.
+    /// # Errors
+    /// Rejects operands the direct BF16 path does not cover or a capture failure.
+    pub fn record_bf16(
+        &self,
+        recording: &Recording<'_>,
+        b: DecodeBf16Buffers<'_>,
+        shape: Geometry,
+        window: i32,
+        _variant: Variant,
+    ) -> Result<()> {
+        if !self.accepts_bf16(&b, shape, window) || self.paged_bf16.is_none() {
+            return Err(rejected());
+        }
+        let (heads, kv_heads, dim, lanes, _capacity) = shape;
+        let rows = b.cache.rows().ok_or_else(rejected)?;
+        let paged = self.paged_bf16.as_ref().ok_or_else(rejected)?;
+        let u32_of = |value: usize| u32::try_from(value).map_err(capture::error);
+        let i32_of = |value: usize| i32::try_from(value).map_err(capture::error);
+        let [_, _, _, _, used_ptr] = self.scratch.pointers();
+        let window_left = if window > 0 { window - 1 } else { -1 };
+        let sm_scale = 1.0f32 / f32::from(u16::try_from(dim).map_err(capture::error)?).sqrt();
+        let prepare_used = LaunchSpec::grid_1d(
+            Arc::clone(&paged.prepare_used),
+            1,
+            1,
+            vec![
+                Argument::buffer(b.metadata),
+                Argument::Address(used_ptr),
+                Argument::U32(u32_of(rows)?),
+                Argument::U32(u32_of(lanes)?),
+            ],
+        )
+        .pinned_to_stream(self.stream);
+        let (prefill_fn, smem_bytes) = Self::paged_prefill_kernel(paged, dim)?;
+        let group_size = u32_of(heads / kv_heads)?;
+        let prefill_grid_x = u32_of(lanes)?
+            .saturating_mul(group_size)
+            .div_ceil(CTA_TILE_Q);
+        let [k_addr, v_addr] = b.cache.buffers.addresses();
+        let prefill = LaunchSpec::new(
+            Arc::clone(prefill_fn),
+            (prefill_grid_x.max(1), 1, u32_of(kv_heads)?),
+            (WARP_THREADS, PREFILL_WARPS_Q, 1),
+            vec![
+                Argument::buffer(b.query),
+                Argument::Address(k_addr),
+                Argument::Address(v_addr),
+                Argument::buffer(b.table),
+                Argument::buffer(b.output),
+                Argument::Address(used_ptr),
+                Argument::U32(u32_of(rows)?),
+                Argument::I32(i32_of(heads)?),
+                Argument::I32(i32_of(kv_heads)?),
+                Argument::I32(window_left),
+                Argument::F32(sm_scale),
+            ],
+        )
+        .pinned_to_stream(self.stream)
+        .with_shared_mem(smem_bytes);
+        let zero_inactive = LaunchSpec::grid_1d(
+            Arc::clone(&paged.zero_inactive),
+            u32_of((lanes * heads * dim).div_ceil(THREADS as usize))?,
+            THREADS,
+            vec![
+                Argument::buffer(b.output),
+                Argument::buffer(b.metadata),
+                Argument::U32(u32_of(lanes)?),
+                Argument::U32(u32_of(heads)?),
+                Argument::U32(u32_of(dim)?),
+            ],
+        )
+        .pinned_to_stream(self.stream);
+        let [keys, values] = b.cache.buffers.owners();
+        let keep: Vec<Owner> = [
+            b.output.owner(),
+            b.query.owner(),
+            keys,
+            values,
+            b.metadata.owner(),
+            b.table.owner(),
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .chain(self.scratch.owners())
+        .collect();
+        LaunchSpec::record_sequence(vec![prepare_used, prefill, zero_inactive], recording, keep)
+            .map_err(capture::error)
     }
 
     /// Record gather, `FlashInfer` FA2 prefill, and F32 readout into `recording`.

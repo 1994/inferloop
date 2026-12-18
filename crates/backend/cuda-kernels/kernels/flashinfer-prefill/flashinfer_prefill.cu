@@ -544,6 +544,46 @@ __global__ void prepare_fi_bf16_bf16(
     }
 }
 
+__global__ void prepare_fi_used(
+    const int* __restrict__ metadata,
+    int* __restrict__ used,
+    unsigned capacity,
+    unsigned lanes) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) {
+        return;
+    }
+    const int count = max(0, min(int(lanes), metadata[1]));
+    const int end = count > 0 ? max(0, min(int(capacity), metadata[0] + metadata[2] + count)) : 0;
+    const int num_pages = end > 0 ? (end + KV_BLOCK_TOKENS - 1) / KV_BLOCK_TOKENS : 0;
+    const int last_page_len = end > 0 ? ((end - 1) % KV_BLOCK_TOKENS) + 1 : 0;
+    used[0] = count;
+    used[1] = end;
+    used[2] = 0;
+    used[3] = count;
+    used[4] = 0;
+    used[5] = num_pages;
+    used[6] = last_page_len;
+    used[7] = end;
+}
+
+__global__ void zero_fi_inactive_bf16(
+    __nv_bfloat16* __restrict__ output,
+    const int* __restrict__ metadata,
+    unsigned lanes,
+    unsigned heads,
+    unsigned dim) {
+    const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t row_elems = size_t(heads) * dim;
+    if (index >= size_t(lanes) * row_elems) {
+        return;
+    }
+    const int row = int(index / row_elems);
+    const int position = metadata[0] + metadata[2] + row;
+    if (row >= metadata[1] || position < 0) {
+        output[index] = __float2bfloat16(0.0f);
+    }
+}
+
 __global__ void prepare_fi_q_bf16(
     const float* __restrict__ q,
     const int* __restrict__ metadata,
