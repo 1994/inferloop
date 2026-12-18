@@ -3,10 +3,11 @@
 use super::core_module::{CoreEntries, ModuleCache, idx, load_cached, record_3d, u32_of};
 use super::runtime::Argument;
 use crate::contract::attention::{
-    AppendBf16Buffers, AppendBuffers, Attention, DecodeBuffers, DecodePlan, DenseBuffers,
-    DensePlan, GROUPED_ROWS, KvBuffers, KvCache, LanesAppendPlan, LanesDecodePlan, Partials,
-    PooledAppendBuffers, PooledDecodeBuffers, PooledPlan, PrefillAppendPlan, PrefillDecodePlan,
-    STACKED_LANE_ROWS, STACKED_ROWS, SplitDecodePlan, VERIFY_LANES, VerifyDecodeBuffers,
+    AppendBf16Buffers, AppendBuffers, Attention, DecodeBf16Buffers, DecodeBuffers, DecodePlan,
+    DenseBuffers, DensePlan, GROUPED_ROWS, KvBuffers, KvCache, LanesAppendPlan, LanesDecodePlan,
+    Partials, PooledAppendBuffers, PooledDecodeBuffers, PooledPlan, PrefillAppendPlan,
+    PrefillDecodePlan, STACKED_LANE_ROWS, STACKED_ROWS, SplitDecodePlan, VERIFY_LANES,
+    VerifyDecodeBuffers,
 };
 use crate::contract::buffer::Buffer;
 use crate::contract::catalog::CANONICAL_MAX_HEAD_DIM;
@@ -35,7 +36,7 @@ const FMT_FP8: i32 = 1;
 const FMT_F16: i32 = 2;
 const FMT_BF16: i32 = 3;
 
-const ENTRIES: [&str; 16] = [
+const ENTRIES: [&str; 17] = [
     "attn_append",
     "attn_append_bf16",
     "attn_append_prefill",
@@ -44,6 +45,7 @@ const ENTRIES: [&str; 16] = [
     "attn_append_lanes_bf16",
     "attn_dense",
     "attn_decode_paged",
+    "attn_decode_paged_bf16",
     "attn_split_partial",
     "attn_split_partial_fast_d128",
     "attn_split_partial_fast_d256",
@@ -225,6 +227,63 @@ impl FatbinAttention {
         };
         let entries = attention_entries(self.ordinal)?;
         let function = entries.function("attn_decode_paged")?;
+        record_3d(
+            recording,
+            function,
+            (u32_of(lanes)?, grid_y, 1),
+            threads,
+            false,
+            vec![
+                Argument::buffer(buffers.output),
+                Argument::buffer(buffers.query),
+                keys_arg,
+                values_arg,
+                Argument::buffer(buffers.metadata),
+                Argument::buffer(buffers.table),
+                Argument::I32(idx(lanes)?),
+                Argument::I32(idx(heads)?),
+                Argument::I32(idx(kv_heads)?),
+                Argument::I32(idx(capacity)?),
+                Argument::I32(idx(dim)?),
+                Argument::I32(decode.window),
+                Argument::F32(buffers.cache.scales[0]),
+                Argument::F32(buffers.cache.scales[1]),
+                Argument::I32(idx(block)?),
+                Argument::I32(i32::from(prefill_mode)),
+                Argument::I32(fmt),
+            ],
+        )
+    }
+
+    fn record_paged_decode_bf16(
+        &self,
+        recording: &Recording<'_>,
+        decode: DecodePlan,
+        lanes: usize,
+        prefill_mode: bool,
+        buffers: DecodeBf16Buffers<'_>,
+    ) -> Result<()> {
+        let (heads, kv_heads, dim, block) = validate_decode_plan(decode)?;
+        if lanes == 0 || buffers.cache.groups != kv_heads || buffers.cache.dim != dim {
+            return Err(Error::invalid("paged decode cache mismatch"));
+        }
+        let (keys_arg, values_arg, fmt, capacity) = retain_kv(recording, buffers.cache)?;
+        let expected_qo = lanes * heads * dim;
+        let _ = buffers.output.require("decode output", expected_qo)?;
+        let _ = buffers.query.require("decode query", expected_qo)?;
+        recording.retain(buffers.output);
+        recording.retain(buffers.query);
+        recording.retain(buffers.metadata);
+        recording.retain(buffers.table);
+
+        let group = heads / kv_heads;
+        let (grid_y, threads) = if group <= MAX_CTA_WARPS {
+            (u32_of(kv_heads)?, u32_of(group)? * WARP_THREADS)
+        } else {
+            (u32_of(heads)?, WARP_THREADS)
+        };
+        let entries = attention_entries(self.ordinal)?;
+        let function = entries.function("attn_decode_paged_bf16")?;
         record_3d(
             recording,
             function,
@@ -734,6 +793,24 @@ impl Attention for FatbinAttention {
         buffers: DenseBuffers<'_>,
     ) -> Result<()> {
         self.record_dense_inner(recording, plan, buffers)
+    }
+
+    fn decode_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: DecodePlan,
+        buffers: DecodeBf16Buffers<'_>,
+    ) -> Result<()> {
+        self.record_paged_decode_bf16(recording, plan, 1, false, buffers)
+    }
+
+    fn decode_prefill_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: PrefillDecodePlan,
+        buffers: DecodeBf16Buffers<'_>,
+    ) -> Result<()> {
+        self.record_paged_decode_bf16(recording, plan.decode, plan.lanes, true, buffers)
     }
 
     fn decode(

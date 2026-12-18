@@ -1,4 +1,3 @@
-use super::attention_mma::DecodeBf16Buffers;
 use super::{
     ActivationDtype,
     arena::SlotMemory,
@@ -11,8 +10,8 @@ use crate::constants::WIDE_PREFILL_LANES;
 use crate::tuning::attention::Choice;
 use infer_core::Result;
 use infer_cuda_kernels::contract::{
-    AppendBf16Buffers, AppendBuffers, Buffer, DecodeBuffers, DecodePlan, KvBuffers, KvCache,
-    PrefillAppendPlan, PrefillDecodePlan,
+    AppendBf16Buffers, AppendBuffers, Buffer, DecodeBf16Buffers, DecodeBuffers, DecodePlan,
+    KvBuffers, KvCache, PrefillAppendPlan, PrefillDecodePlan,
 };
 use infer_ir::{TensorNode, TensorOp};
 
@@ -66,6 +65,26 @@ impl Capture<'_> {
             window: i32::try_from(window.unwrap_or(0)).map_err(error)?,
             block: KV_BLOCK_TOKENS,
         };
+        if output.dtype() == ActivationDtype::Bf16 {
+            let buffers = DecodeBf16Buffers {
+                output: output.buffer_bf16().map_err(error)?,
+                query: Self::resolve_input_bf16(self.arena, self.mode, node.inputs[0])?,
+                cache,
+                metadata: self.metadata,
+                table: self.table,
+            };
+            let recording = self.scope;
+            let prepared = self.attention.prepared(query_heads, head_dim);
+            if lower(Mode::Decode, window, prepared) == Lowering::Split {
+                return Err(error("BF16 attention split decode is unsupported"));
+            }
+            return self
+                .weights
+                .kernels
+                .attention
+                .decode_bf16(recording, plan, buffers)
+                .map_err(error);
+        }
         let buffers = DecodeBuffers {
             output: buffer(output)?,
             query: Self::resolve_input(self.weights, self.arena, self.mode, node.inputs[0])?,
@@ -217,21 +236,7 @@ impl Capture<'_> {
         let geometry = (query_heads, kv_heads, head_dim, lanes, self.capacity);
         let window = i32::try_from(window.unwrap_or(0)).map_err(error)?;
         if output.dtype() == ActivationDtype::Bf16 {
-            let bf16 = DecodeBf16Buffers {
-                output: output.buffer_bf16().map_err(error)?,
-                query: Self::resolve_input_bf16(self.arena, self.mode, node.inputs[0])?,
-                cache,
-                metadata: self.metadata,
-                table: self.table,
-            };
-            if let Some((mma, variant)) = self.attention.prefill_mma(node.outputs[0], lanes)
-                && mma.accepts_bf16(&bf16, geometry, window)
-            {
-                return mma
-                    .record_bf16(self.scope, bf16, geometry, window, variant)
-                    .map_err(error);
-            }
-            return Err(error("BF16 prefill attention has no selected kernel"));
+            return self.record_prefill_decode_bf16(node, output, cache, geometry, window);
         }
         let buffers = DecodeBuffers {
             output: buffer(output)?,
@@ -281,6 +286,54 @@ impl Capture<'_> {
             _ => self.record_prefill_legacy(node, buffers.output, cache, None),
         }
     }
+    fn record_prefill_decode_bf16(
+        &mut self,
+        node: &TensorNode,
+        output: &SlotMemory,
+        cache: KvCache<'_>,
+        (heads, kv_heads, dim, lanes, capacity): (usize, usize, usize, usize, usize),
+        window: i32,
+    ) -> Result<()> {
+        let bf16 = DecodeBf16Buffers {
+            output: output.buffer_bf16().map_err(error)?,
+            query: Self::resolve_input_bf16(self.arena, self.mode, node.inputs[0])?,
+            cache,
+            metadata: self.metadata,
+            table: self.table,
+        };
+        if let Some((mma, variant)) = self.attention.prefill_mma(node.outputs[0], lanes)
+            && mma.accepts_bf16(&bf16, (heads, kv_heads, dim, lanes, capacity), window)
+        {
+            return mma
+                .record_bf16(
+                    self.scope,
+                    bf16,
+                    (heads, kv_heads, dim, lanes, capacity),
+                    window,
+                    variant,
+                )
+                .map_err(error);
+        }
+        self.weights
+            .kernels
+            .attention
+            .decode_prefill_bf16(
+                self.scope,
+                PrefillDecodePlan {
+                    decode: DecodePlan {
+                        heads,
+                        kv_heads,
+                        dim,
+                        window,
+                        block: KV_BLOCK_TOKENS,
+                    },
+                    lanes,
+                },
+                bf16,
+            )
+            .map_err(error)
+    }
+
     fn record_prefill_legacy(
         &self,
         node: &TensorNode,
