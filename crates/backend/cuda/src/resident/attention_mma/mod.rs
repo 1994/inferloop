@@ -15,7 +15,7 @@ use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::catalog::{
     ATTENTION_PREFILL_FLASHINFER_BF16, ATTENTION_PREFILL_FLASHINFER_F16,
 };
-use infer_cuda_kernels::contract::{Bf16, Buffer, KvCache, Owner};
+use infer_cuda_kernels::contract::{DecodeBf16Buffers, Owner};
 use infer_cuda_kernels::contract::{DecodeBuffers, KvBuffers, Recording};
 use infer_ir::kernel_catalog::KernelCell;
 use std::sync::Arc;
@@ -50,15 +50,6 @@ impl Arithmetic {
             Self::F16 => &ATTENTION_PREFILL_FLASHINFER_F16,
         }
     }
-}
-
-#[derive(Clone, Copy)]
-pub struct DecodeBf16Buffers<'a> {
-    pub output: Buffer<'a, Bf16>,
-    pub query: Buffer<'a, Bf16>,
-    pub cache: KvCache<'a>,
-    pub metadata: Buffer<'a, i32>,
-    pub table: Buffer<'a, i32>,
 }
 
 #[derive(Clone)]

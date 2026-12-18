@@ -2,8 +2,8 @@ use crate::aot::kernels;
 use crate::aot::runtime::{Allocation, Device, bf16, f8e4m3fn, f16};
 use crate::contract::Attention;
 use crate::contract::attention::{
-    AppendBf16Buffers, AppendBuffers, DecodeBuffers, DecodePlan, DenseBuffers, DensePlan,
-    GROUPED_ROWS, KvBuffers, KvCache, LanesAppendPlan, LanesDecodePlan, Partials,
+    AppendBf16Buffers, AppendBuffers, DecodeBf16Buffers, DecodeBuffers, DecodePlan, DenseBuffers,
+    DensePlan, GROUPED_ROWS, KvBuffers, KvCache, LanesAppendPlan, LanesDecodePlan, Partials,
     PooledAppendBuffers, PooledDecodeBuffers, PooledPlan, PrefillAppendPlan, PrefillDecodePlan,
     STACKED_ROWS, SplitDecodePlan, VERIFY_LANES, VerifyDecodeBuffers,
 };
@@ -1310,4 +1310,111 @@ fn fatbin_bf16_append_lanes_write_bf16_cache() {
             );
         }
     }
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_bf16_decode_paged_matches_reference() {
+    const HEADS: usize = 4;
+    const KV_HEADS: usize = 2;
+    const DIM: usize = 8;
+    const CAPACITY: usize = 32;
+
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let attn = &kernels(0).attention;
+    let mut keys_host = vec![bf16::from_f32(0.0); KV_HEADS * CAPACITY * DIM];
+    let mut vals_host = vec![bf16::from_f32(0.0); KV_HEADS * CAPACITY * DIM];
+    for kv in 0..KV_HEADS {
+        for col in 0..DIM {
+            vals_host[(kv * CAPACITY) * DIM + col] =
+                bf16::from_f32(idx_f32(kv * DIM + col).mul_add(0.25, 0.5));
+            vals_host[(kv * CAPACITY + 1) * DIM + col] =
+                bf16::from_f32(idx_f32(kv * DIM + col).mul_add(0.5, 1.0));
+            keys_host[((kv * CAPACITY + 1) * DIM) + col] = bf16::from_f32(0.0);
+        }
+    }
+    let keys = device.upload(keys_host).expect("keys");
+    let vals = device.upload(vals_host).expect("vals");
+    let cache = KvCache {
+        buffers: KvBuffers::Bf16 {
+            keys: keys.bf16_buffer(),
+            values: vals.bf16_buffer(),
+        },
+        groups: KV_HEADS,
+        dim: DIM,
+        scales: [1.0, 1.0],
+    };
+    let q = device
+        .upload(vec![bf16::from_f32(0.5); HEADS * DIM])
+        .expect("q");
+    let table = device.upload(vec![0i32]).expect("table");
+    let single_meta = device.upload(vec![0i32, 0, 0, 0]).expect("single meta");
+    let out = device.zeros::<bf16>(HEADS * DIM).expect("out");
+    run_graph(&device, |rec| {
+        attn.decode_bf16(
+            rec,
+            DecodePlan {
+                heads: HEADS,
+                kv_heads: KV_HEADS,
+                dim: DIM,
+                window: 0,
+                block: BLOCK_CAP,
+            },
+            DecodeBf16Buffers {
+                output: out.bf16_buffer(),
+                query: q.bf16_buffer(),
+                cache,
+                metadata: single_meta.buffer(),
+                table: table.buffer(),
+            },
+        )
+    })
+    .expect("bf16 decode");
+    let got = device.read(&out).expect("read decode");
+    for head in 0..HEADS {
+        let kv = head / (HEADS / KV_HEADS);
+        for col in 0..DIM {
+            let want = bf16::from_f32(idx_f32(kv * DIM + col).mul_add(0.25, 0.5));
+            assert_eq!(got[head * DIM + col], want);
+        }
+    }
+
+    let prefill_meta = device.upload(vec![0i32, 1, 0, 0]).expect("prefill meta");
+    let lanes = 2;
+    let q_batch = device
+        .upload(vec![bf16::from_f32(0.5); lanes * HEADS * DIM])
+        .expect("qb");
+    let out_batch = device.zeros::<bf16>(lanes * HEADS * DIM).expect("outb");
+    run_graph(&device, |rec| {
+        attn.decode_prefill_bf16(
+            rec,
+            PrefillDecodePlan {
+                decode: DecodePlan {
+                    heads: HEADS,
+                    kv_heads: KV_HEADS,
+                    dim: DIM,
+                    window: 0,
+                    block: BLOCK_CAP,
+                },
+                lanes,
+            },
+            DecodeBf16Buffers {
+                output: out_batch.bf16_buffer(),
+                query: q_batch.bf16_buffer(),
+                cache,
+                metadata: prefill_meta.buffer(),
+                table: table.buffer(),
+            },
+        )
+    })
+    .expect("bf16 prefill decode");
+    let got_batch = device.read(&out_batch).expect("read prefill decode");
+    for index in 0..HEADS * DIM {
+        assert_eq!(got_batch[index], got[index]);
+    }
+    assert!(
+        got_batch[HEADS * DIM..]
+            .iter()
+            .all(|value| *value == bf16::from_f32(0.0))
+    );
 }

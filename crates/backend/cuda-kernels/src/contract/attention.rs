@@ -166,6 +166,16 @@ pub struct DecodeBuffers<'a> {
     pub table: Buffer<'a, i32>,
 }
 
+/// One launch's cache read with BF16 query/output.
+#[derive(Clone, Copy, Debug)]
+pub struct DecodeBf16Buffers<'a> {
+    pub output: Buffer<'a, Bf16>,
+    pub query: Buffer<'a, Bf16>,
+    pub cache: KvCache<'a>,
+    pub metadata: Buffer<'a, i32>,
+    pub table: Buffer<'a, i32>,
+}
+
 /// Scratch a split decode's partial writes and its merge reads.
 #[derive(Clone, Copy, Debug)]
 pub struct Partials<'a> {
@@ -424,6 +434,32 @@ pub trait Attention: Send + Sync {
     ) -> Result<()> {
         let _ = (recording, plan, buffers);
         Err(unsupported("Attention::dense_decode"))
+    }
+
+    /// Decode one lane with BF16 query/output.
+    /// # Errors
+    /// See the trait.
+    fn decode_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: DecodePlan,
+        buffers: DecodeBf16Buffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, plan, buffers);
+        Err(unsupported("Attention::decode_bf16"))
+    }
+
+    /// Decode a prompt fallback in BF16 query/output.
+    /// # Errors
+    /// See the trait.
+    fn decode_prefill_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: PrefillDecodePlan,
+        buffers: DecodeBf16Buffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, plan, buffers);
+        Err(unsupported("Attention::decode_prefill_bf16"))
     }
 
     /// Decode one lane with one launch.

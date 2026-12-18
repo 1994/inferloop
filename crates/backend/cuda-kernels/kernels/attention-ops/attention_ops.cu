@@ -359,10 +359,17 @@ __device__ __forceinline__ void warp_attn_shared_tile(
     sum_exp = tile_sum;
 }
 
-template <int FMT>
+__device__ __forceinline__ float load_act(float value) { return value; }
+__device__ __forceinline__ float load_act(__nv_bfloat16 value) { return __bfloat162float(value); }
+__device__ __forceinline__ void store_act(float* out, float value) { *out = value; }
+__device__ __forceinline__ void store_act(__nv_bfloat16* out, float value) {
+    *out = __float2bfloat16(value);
+}
+
+template <int FMT, typename ActT>
 __device__ __forceinline__ void decode_paged_impl(
-    float* __restrict__ out,
-    const float* __restrict__ q,
+    ActT* __restrict__ out,
+    const ActT* __restrict__ q,
     const void* __restrict__ keys,
     const void* __restrict__ values,
     const int* __restrict__ metadata,
@@ -406,7 +413,7 @@ __device__ __forceinline__ void decode_paged_impl(
         for (int i = 0; i < chunks; ++i) {
             const int c = i * WARP_SIZE + lane;
             if (c < dim) {
-                out[qo_base + c] = 0.0f;
+                store_act(out + qo_base + c, 0.0f);
             }
         }
         return;
@@ -423,7 +430,7 @@ __device__ __forceinline__ void decode_paged_impl(
         const float q_scale_log2 = q_scale * LOG2E;
         for (int i = 0; i < chunks; ++i) {
             const int c = i * WARP_SIZE + lane;
-            q_reg[i] = (c < dim) ? (q[qo_base + c] * q_scale_log2) : 0.0f;
+            q_reg[i] = (c < dim) ? (load_act(q[qo_base + c]) * q_scale_log2) : 0.0f;
             acc[i] = 0.0f;
         }
         __shared__ alignas(16) float s_k[MAX_KV_FLOATS];
@@ -441,7 +448,7 @@ __device__ __forceinline__ void decode_paged_impl(
     } else {
         for (int i = 0; i < chunks; ++i) {
             const int c = i * WARP_SIZE + lane;
-            q_reg[i] = (c < dim) ? (q[qo_base + c] * q_scale) : 0.0f;
+            q_reg[i] = (c < dim) ? (load_act(q[qo_base + c]) * q_scale) : 0.0f;
             acc[i] = 0.0f;
         }
         for (int k_pos = start; k_pos <= pos; ++k_pos) {
@@ -474,7 +481,7 @@ __device__ __forceinline__ void decode_paged_impl(
     for (int i = 0; i < chunks; ++i) {
         const int c = i * WARP_SIZE + lane;
         if (c < dim) {
-            out[qo_base + c] = acc[i] * factor;
+            store_act(out + qo_base + c, acc[i] * factor);
         }
     }
 }
@@ -1472,19 +1479,56 @@ __global__ void attn_decode_paged(
     int prefill_mode,
     int fmt) {
     if (fmt == FMT_F32) {
-        decode_paged_impl<FMT_F32>(
+        decode_paged_impl<FMT_F32, float>(
             out, q, keys, values, metadata, table, lanes, heads, kv_heads, capacity, dim, window,
             k_scale, v_scale, block_size, prefill_mode);
     } else if (fmt == FMT_FP8) {
-        decode_paged_impl<FMT_FP8>(
+        decode_paged_impl<FMT_FP8, float>(
             out, q, keys, values, metadata, table, lanes, heads, kv_heads, capacity, dim, window,
             k_scale, v_scale, block_size, prefill_mode);
     } else if (fmt == FMT_F16) {
-        decode_paged_impl<FMT_F16>(
+        decode_paged_impl<FMT_F16, float>(
             out, q, keys, values, metadata, table, lanes, heads, kv_heads, capacity, dim, window,
             k_scale, v_scale, block_size, prefill_mode);
     } else {
-        decode_paged_impl<FMT_BF16>(
+        decode_paged_impl<FMT_BF16, float>(
+            out, q, keys, values, metadata, table, lanes, heads, kv_heads, capacity, dim, window,
+            k_scale, v_scale, block_size, prefill_mode);
+    }
+}
+
+__global__ void attn_decode_paged_bf16(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ q,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int lanes,
+    int heads,
+    int kv_heads,
+    int capacity,
+    int dim,
+    int window,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int prefill_mode,
+    int fmt) {
+    if (fmt == FMT_F32) {
+        decode_paged_impl<FMT_F32, __nv_bfloat16>(
+            out, q, keys, values, metadata, table, lanes, heads, kv_heads, capacity, dim, window,
+            k_scale, v_scale, block_size, prefill_mode);
+    } else if (fmt == FMT_FP8) {
+        decode_paged_impl<FMT_FP8, __nv_bfloat16>(
+            out, q, keys, values, metadata, table, lanes, heads, kv_heads, capacity, dim, window,
+            k_scale, v_scale, block_size, prefill_mode);
+    } else if (fmt == FMT_F16) {
+        decode_paged_impl<FMT_F16, __nv_bfloat16>(
+            out, q, keys, values, metadata, table, lanes, heads, kv_heads, capacity, dim, window,
+            k_scale, v_scale, block_size, prefill_mode);
+    } else {
+        decode_paged_impl<FMT_BF16, __nv_bfloat16>(
             out, q, keys, values, metadata, table, lanes, heads, kv_heads, capacity, dim, window,
             k_scale, v_scale, block_size, prefill_mode);
     }

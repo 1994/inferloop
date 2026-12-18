@@ -1,11 +1,11 @@
 use super::super::catalog::Variant;
-use super::super::{Arithmetic, DecodeBf16Buffers, Support};
+use super::super::{Arithmetic, Support};
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::bf16;
 use crate::resident::buffers::{buffer, kv_cache};
 use infer_core::Result;
-use infer_cuda_kernels::contract::DecodeBuffers;
+use infer_cuda_kernels::contract::{DecodeBf16Buffers, DecodeBuffers};
 
 #[derive(Clone, Copy)]
 struct Case {
