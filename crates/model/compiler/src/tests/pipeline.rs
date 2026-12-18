@@ -445,3 +445,33 @@ fn partitioner_recognizes_depth_mix_norm() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn partitioner_recognizes_gated_add_scatter() -> Result<()> {
+    let mut b = GraphBuilder::new();
+    let gate = b.weight("gate", &[16])?;
+    let shared = b.weight("shared", &[16])?;
+    let moe = b.weight("moe", &[16])?;
+    let residual = b.weight("residual", &[16])?;
+    let inject = b.weight("inject", &[16])?;
+    let sig = b.push(Some(0), TensorOp::Sigmoid, vec![gate], 16)?;
+    let scaled = b.push(Some(0), TensorOp::Scale, vec![shared, sig], 16)?;
+    let sum = b.push(Some(0), TensorOp::Add, vec![moe, scaled], 16)?;
+    let out = b.push(
+        Some(0),
+        TensorOp::StreamScatterAdd { streams: 2 },
+        vec![residual, sum, inject],
+        16,
+    )?;
+    let graph = b.finish(out, None)?;
+    let (plan, _) = plan_graph(None, &graph, &PrecisionPlan::f32(), &device_caps())?;
+    let step = plan.step_at(0).expect("gated add scatter anchor at node 0");
+    match &step.step {
+        PlanStep::Fused(region) => {
+            assert_eq!(region.kind_label(), "gated_add_scatter");
+            assert_eq!(region.nodes, vec![0, 1, 2, 3]);
+        }
+        PlanStep::Single { .. } => panic!("expected GatedAddScatter at node 0"),
+    }
+    Ok(())
+}

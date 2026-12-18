@@ -127,7 +127,6 @@ FUSION_DRIVERS = {"resident/capture.rs:record_program", *FUSION_DISPATCHERS}
 FUSION_MATCHER_FUNCTIONS = {
     "resident/capture_block_residual.rs:record_attention_inputs",
     "resident/capture_hyper_connection.rs:record_hc_fused_run",
-    "resident/capture_hyper_connection.rs:try_record_hc_gated_add_scatter",
     "resident/capture_hyper_connection.rs:try_record_hc_scale_split_silu",
     "resident/dense_group.rs:record_dense_group",
     "resident/dense_group.rs:record_normed_group",

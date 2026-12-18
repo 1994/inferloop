@@ -122,6 +122,7 @@ pub fn default_rules() -> Vec<Box<dyn FusionRule>> {
         Box::new(LastRowHeadRule),
         Box::new(StreamGateProjectionRule),
         Box::new(DepthMixNormRule),
+        Box::new(GatedAddScatterRule),
         Box::new(NormProjectionRule),
         Box::new(SiblingProjectionRule),
         Box::new(ElementwiseChainRule),
@@ -356,6 +357,41 @@ impl FusionRule for DepthMixNormRule {
             inputs,
             outputs: vec![output],
             kind: FusedRegionKind::DepthMixNorm(mixed),
+        })
+    }
+}
+
+struct GatedAddScatterRule;
+
+impl FusionRule for GatedAddScatterRule {
+    fn name(&self) -> &'static str {
+        "gated_add_scatter"
+    }
+
+    fn try_match(
+        &self,
+        graph: &DataflowGraph,
+        index: usize,
+        claimed: &[bool],
+    ) -> Option<FusedRegion> {
+        let Some(run @ FusedRun::GatedAddScatter(_)) = FusedRun::at(graph, index) else {
+            return None;
+        };
+        let end = index + run.nodes();
+        if !all_unclaimed(claimed, index..end) {
+            return None;
+        }
+        let inputs = run.inputs();
+        let output = run.output();
+        let FusedRun::GatedAddScatter(scatter) = run else {
+            return None;
+        };
+        Some(FusedRegion {
+            anchor: index,
+            nodes: (index..end).collect(),
+            inputs,
+            outputs: vec![output],
+            kind: FusedRegionKind::GatedAddScatter(scatter),
         })
     }
 }
