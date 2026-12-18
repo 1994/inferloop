@@ -1,5 +1,6 @@
 //! Compiler-owned graph partition plan, analytical cost classification, and audit report.
-use crate::fusion::{ExpertSwiGLU, RouteExpertSwiGLU};
+use crate::fusion::{AttentionInputs, ExpertSwiGLU, RouteExpertSwiGLU};
+pub use crate::fusion::{NormRope, NormRopePair};
 use crate::{
     DepthMixNorm, ExpertDownCombine, GatedAddScatter, GatedProduct, PrecisionPlan, ScalePairSilu,
     ScaleSplitSilu, ScaledSilu, SigmoidGatedNorm, StreamGateProjection,
@@ -92,6 +93,8 @@ pub enum FusedRegionKind {
     ExpertDownCombine(ExpertDownCombine),
     ExpertSwiGLU(ExpertSwiGLU),
     RouteExpertSwiGLU(RouteExpertSwiGLU),
+    AttentionInputs(AttentionInputs),
+    NormRope(NormRope),
 }
 
 /// One multi-node region emitted by graph partitioning.
@@ -124,6 +127,8 @@ impl FusedRegion {
             FusedRegionKind::ExpertDownCombine(_) => "expert_down_combine",
             FusedRegionKind::ExpertSwiGLU(_) => "expert_swiglu",
             FusedRegionKind::RouteExpertSwiGLU(_) => "route_expert_swiglu",
+            FusedRegionKind::AttentionInputs(_) => "attention_inputs",
+            FusedRegionKind::NormRope(_) => "norm_rope",
         }
     }
 }

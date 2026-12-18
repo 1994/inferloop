@@ -125,6 +125,8 @@ pub fn default_rules() -> Vec<Box<dyn FusionRule>> {
         Box::new(ExpertDownCombineRule),
         Box::new(ExpertSwiGLURule),
         Box::new(RouteExpertSwiGLURule),
+        Box::new(AttentionInputsRule),
+        Box::new(NormRopeRule),
         Box::new(NormProjectionRule),
         Box::new(SiblingProjectionRule),
         Box::new(ElementwiseChainRule),
@@ -535,6 +537,72 @@ impl FusionRule for RouteExpertSwiGLURule {
             inputs,
             outputs,
             kind: FusedRegionKind::RouteExpertSwiGLU(route),
+        })
+    }
+}
+
+struct AttentionInputsRule;
+
+impl FusionRule for AttentionInputsRule {
+    fn name(&self) -> &'static str {
+        "attention_inputs"
+    }
+
+    fn try_match(
+        &self,
+        graph: &DataflowGraph,
+        index: usize,
+        claimed: &[bool],
+    ) -> Option<FusedRegion> {
+        let run = FusedRun::at(graph, index)?;
+        let end = index + run.nodes();
+        if !all_unclaimed(claimed, index..end) {
+            return None;
+        }
+        let inputs = run.inputs();
+        let outputs = run.outputs();
+        let FusedRun::AttentionInputs(batch) = run else {
+            return None;
+        };
+        Some(FusedRegion {
+            anchor: index,
+            nodes: (index..end).collect(),
+            inputs,
+            outputs,
+            kind: FusedRegionKind::AttentionInputs(batch),
+        })
+    }
+}
+
+struct NormRopeRule;
+
+impl FusionRule for NormRopeRule {
+    fn name(&self) -> &'static str {
+        "norm_rope"
+    }
+
+    fn try_match(
+        &self,
+        graph: &DataflowGraph,
+        index: usize,
+        claimed: &[bool],
+    ) -> Option<FusedRegion> {
+        let run = FusedRun::at(graph, index)?;
+        let end = index + run.nodes();
+        if !all_unclaimed(claimed, index..end) {
+            return None;
+        }
+        let inputs = run.inputs();
+        let outputs = run.outputs();
+        let FusedRun::NormRope(rope) = run else {
+            return None;
+        };
+        Some(FusedRegion {
+            anchor: index,
+            nodes: (index..end).collect(),
+            inputs,
+            outputs,
+            kind: FusedRegionKind::NormRope(rope),
         })
     }
 }

@@ -323,7 +323,7 @@ impl Capture<'_> {
         if product > 0 {
             return Ok(product);
         }
-        self.record_attention_inputs(graph, index, stateful)
+        self.record_attention_input_batch(graph, index, stateful)
     }
 
     /// Record a `SwiGLU` [`GatedProduct`] run as one `mlp.product` launch.

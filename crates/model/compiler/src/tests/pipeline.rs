@@ -654,3 +654,70 @@ fn partitioner_recognizes_route_expert_swiglu() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn partitioner_recognizes_norm_rope() -> Result<()> {
+    let mut b = GraphBuilder::new();
+    let input = b.weight("input", &[16])?;
+    let weight = b.weight("weight", &[16])?;
+    let norm = b.push(
+        Some(0),
+        TensorOp::Norm {
+            head_dim: 4,
+            epsilon: 1e-6,
+            offset: 0.0,
+        },
+        vec![input, weight],
+        16,
+    )?;
+    let out = b.push(
+        Some(0),
+        TensorOp::Rope {
+            heads: 2,
+            head_dim: 4,
+            rotary_dim: 4,
+            theta: 10_000.0,
+        },
+        vec![norm],
+        16,
+    )?;
+    let graph = b.finish(out, None)?;
+    let (plan, _) = plan_graph(None, &graph, &PrecisionPlan::f32(), &device_caps())?;
+    let step = plan.step_at(0).expect("norm rope anchor at node 0");
+    match &step.step {
+        PlanStep::Fused(region) => {
+            assert_eq!(region.kind_label(), "norm_rope");
+            assert_eq!(region.nodes, vec![0, 1]);
+        }
+        PlanStep::Single { .. } => panic!("expected NormRope at node 0"),
+    }
+    Ok(())
+}
+
+#[test]
+fn partitioner_recognizes_attention_inputs() -> Result<()> {
+    let mut b = GraphBuilder::new();
+    let input = b.weight("input", &[16])?;
+    let weight = b.weight("weight", &[16])?;
+    let clip = TensorOp::HeadClip {
+        heads: 1,
+        head_dim: 4,
+        threshold: 1.0,
+        scaled: true,
+        log_scale: None,
+    };
+    let first = b.push(Some(0), clip.clone(), vec![input, weight], 16)?;
+    let second = b.push(Some(0), clip, vec![input, weight], 16)?;
+    let graph = b.finish(first, None)?;
+    let (plan, _) = plan_graph(None, &graph, &PrecisionPlan::f32(), &device_caps())?;
+    let step = plan.step_at(0).expect("attention inputs anchor at node 0");
+    match &step.step {
+        PlanStep::Fused(region) => {
+            assert_eq!(region.kind_label(), "attention_inputs");
+            assert_eq!(region.nodes, vec![0, 1]);
+        }
+        PlanStep::Single { .. } => panic!("expected AttentionInputs at node 0"),
+    }
+    assert_eq!(second, second);
+    Ok(())
+}

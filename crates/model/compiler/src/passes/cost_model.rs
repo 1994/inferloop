@@ -191,7 +191,9 @@ fn analyze_region(
         | FusedRegionKind::ScalePairSilu(_)
         | FusedRegionKind::ExpertDownCombine(_)
         | FusedRegionKind::ExpertSwiGLU(_)
-        | FusedRegionKind::RouteExpertSwiGLU(_) => (
+        | FusedRegionKind::RouteExpertSwiGLU(_)
+        | FusedRegionKind::AttentionInputs(_)
+        | FusedRegionKind::NormRope(_) => (
             out_elems.saturating_mul(2),
             BoundRegime::Memory,
             DispatchTrack::TrackAAnchor,

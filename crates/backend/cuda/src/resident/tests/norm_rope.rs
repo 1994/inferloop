@@ -1,7 +1,6 @@
-use super::super::norm_rope::match_graph;
 use infer_core::{OpId, TensorId};
 use infer_ir::{
-    BufferLifetime, DType, DataflowGraph, TensorNode, TensorOp, TensorSpec, TensorStorage,
+    BufferLifetime, DType, DataflowGraph, FusedRun, TensorNode, TensorOp, TensorSpec, TensorStorage,
 };
 
 const DIM_128: usize = 128;
@@ -99,15 +98,15 @@ fn matches_paired_qk_and_adjacent_norm_rope_runs() {
         scratch_elements: 0,
     };
 
-    let qk = match_graph(&graph, 0, |id| id.get() == 3 || id.get() == 4, |_| true)
-        .expect("paired QK match");
-    assert_eq!(qk.consumed, 4);
-    assert!(qk.second.is_some());
+    let Some(FusedRun::NormRope(qk)) = FusedRun::at(&graph, 0) else {
+        panic!("paired QK match");
+    };
+    assert_eq!(qk.pairs.len(), 2);
 
-    let adj = match_graph(&graph, 4, |id| id.get() == 3 || id.get() == 4, |_| true)
-        .expect("adjacent match");
-    assert_eq!(adj.consumed, 2);
-    assert!(adj.second.is_none());
+    let Some(FusedRun::NormRope(adj)) = FusedRun::at(&graph, 4) else {
+        panic!("adjacent match");
+    };
+    assert_eq!(adj.pairs.len(), 1);
 }
 
 #[test]
@@ -128,5 +127,8 @@ fn rejects_norm_rope_when_intermediate_outlives_rope() {
         scratch_elements: 0,
     };
 
-    assert!(match_graph(&graph, 0, |id| id.get() == 2, |_| true).is_none());
+    assert!(!matches!(
+        FusedRun::at(&graph, 0),
+        Some(FusedRun::NormRope(_))
+    ));
 }

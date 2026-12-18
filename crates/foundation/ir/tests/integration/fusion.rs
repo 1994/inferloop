@@ -2,10 +2,10 @@
 //! of the nodes it covers.
 use infer_core::{OpId, Result, TensorId};
 use infer_ir::{
-    DType, DataflowGraph, DenseGroup, DepthMixNorm, ExpertDownCombine, FusedRun, GateActivation,
-    GatedAddScatter, GatedProduct, NormGroup, RouteScoring, ScalePairSilu, ScaleSplitSilu,
-    ScaledSilu, SigmoidGatedNorm, StreamGateProjection, TensorNode, TensorOp, TensorSpec,
-    TensorStorage,
+    AttentionInputKind, DType, DataflowGraph, DenseGroup, DepthMixNorm, ExpertDownCombine,
+    FusedRun, GateActivation, GatedAddScatter, GatedProduct, NormGroup, RouteScoring,
+    ScalePairSilu, ScaleSplitSilu, ScaledSilu, SigmoidGatedNorm, StateKind, StreamGateProjection,
+    TensorNode, TensorOp, TensorSpec, TensorStorage,
 };
 
 const WIDTH: usize = 16;
@@ -927,5 +927,166 @@ fn a_route_and_compacted_expert_swiglu_fuse_with_down() -> Result<()> {
     assert_eq!(run.down.as_ref().map(|down| down.rows), Some(3));
     assert_eq!(run.output, output);
     assert_eq!(FusedRun::at(&graph, 0).map(|run| run.nodes()), Some(7));
+    Ok(())
+}
+
+#[test]
+fn independent_attention_inputs_are_batched() -> Result<()> {
+    let mut graph = Graph::default();
+    let (input, weight) = (graph.input(WIDTH)?, graph.input(WIDTH)?);
+    let clip = TensorOp::HeadClip {
+        heads: 1,
+        head_dim: HEAD_DIM,
+        threshold: 1.0,
+        scaled: true,
+        log_scale: None,
+    };
+    let first = graph.node(clip.clone(), &[input, weight], WIDTH)?;
+    let second = graph.node(clip, &[input, weight], WIDTH)?;
+    let graph = graph.finish(first)?;
+    let Some(FusedRun::AttentionInputs(run)) = FusedRun::at(&graph, 0) else {
+        panic!("expected AttentionInputs");
+    };
+    assert_eq!(run.kind, AttentionInputKind::HeadClip);
+    assert_eq!(run.outputs, vec![first, second]);
+    assert_eq!(FusedRun::at(&graph, 0).map(|run| run.nodes()), Some(2));
+    Ok(())
+}
+
+#[test]
+fn an_adjacent_norm_and_rope_form_one_run() -> Result<()> {
+    let mut graph = Graph::default();
+    let (input, weight) = (graph.input(WIDTH)?, graph.input(WIDTH)?);
+    let norm = graph.node(
+        TensorOp::Norm {
+            epsilon: EPSILON,
+            offset: 0.0,
+            head_dim: HEAD_DIM,
+        },
+        &[input, weight],
+        WIDTH,
+    )?;
+    let output = graph.node(
+        TensorOp::Rope {
+            heads: 2,
+            head_dim: HEAD_DIM,
+            rotary_dim: HEAD_DIM,
+            theta: 10000.0,
+        },
+        &[norm],
+        WIDTH,
+    )?;
+    let graph = graph.finish(output)?;
+    let Some(FusedRun::NormRope(run)) = FusedRun::at(&graph, 0) else {
+        panic!("expected NormRope");
+    };
+    assert_eq!(run.pairs.len(), 1);
+    let pair = &run.pairs[0];
+    assert_eq!(pair.input, input);
+    assert_eq!(pair.norm_weight, weight);
+    assert_eq!(pair.output, output);
+    assert_eq!(pair.heads, 2);
+    assert_eq!(pair.head_dim, HEAD_DIM);
+    assert_eq!(pair.half, HEAD_DIM / 2);
+    assert_eq!(FusedRun::at(&graph, 0).map(|run| run.nodes()), Some(2));
+    Ok(())
+}
+
+#[test]
+fn paired_qk_norm_and_rope_form_one_run() -> Result<()> {
+    let mut graph = Graph::default();
+    let (q, k, qw, kw) = (
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+    );
+    let qn = graph.node(
+        TensorOp::Norm {
+            epsilon: EPSILON,
+            offset: 0.0,
+            head_dim: HEAD_DIM,
+        },
+        &[q, qw],
+        WIDTH,
+    )?;
+    let kn = graph.node(
+        TensorOp::Norm {
+            epsilon: EPSILON,
+            offset: 0.0,
+            head_dim: HEAD_DIM,
+        },
+        &[k, kw],
+        WIDTH,
+    )?;
+    let qr = graph.node(
+        TensorOp::Rope {
+            heads: 2,
+            head_dim: HEAD_DIM,
+            rotary_dim: HEAD_DIM,
+            theta: 10000.0,
+        },
+        &[qn],
+        WIDTH,
+    )?;
+    let kr = graph.node(
+        TensorOp::Rope {
+            heads: 2,
+            head_dim: HEAD_DIM,
+            rotary_dim: HEAD_DIM,
+            theta: 10000.0,
+        },
+        &[kn],
+        WIDTH,
+    )?;
+    let graph = graph.finish(qr)?;
+    let Some(FusedRun::NormRope(run)) = FusedRun::at(&graph, 0) else {
+        panic!("expected paired NormRope");
+    };
+    assert_eq!(run.pairs.len(), 2);
+    assert_eq!(run.pairs[0].output, qr);
+    assert_eq!(run.pairs[1].output, kr);
+    assert_eq!(FusedRun::at(&graph, 0).map(|run| run.nodes()), Some(4));
+    Ok(())
+}
+
+#[test]
+fn independent_stateful_short_convs_are_batched() -> Result<()> {
+    let mut graph = Graph::default();
+    let (a, b, aw, bw) = (
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+    );
+    let ah = graph.tensor(
+        HEAD_DIM,
+        TensorStorage::State {
+            layer: 0,
+            kind: StateKind::Conv,
+        },
+    )?;
+    let bh = graph.tensor(
+        HEAD_DIM,
+        TensorStorage::State {
+            layer: 0,
+            kind: StateKind::Conv,
+        },
+    )?;
+    let conv = TensorOp::ShortConv {
+        channels: 2,
+        kernel: 3,
+        dynamic_heads: None,
+    };
+    let first = graph.node(conv.clone(), &[a, aw], WIDTH)?;
+    let second = graph.node(conv, &[b, bw], WIDTH)?;
+    graph.0.nodes[0].states = vec![ah];
+    graph.0.nodes[1].states = vec![bh];
+    let graph = graph.finish(first)?;
+    let Some(FusedRun::AttentionInputs(run)) = FusedRun::at(&graph, 0) else {
+        panic!("expected stateful ShortConv batch");
+    };
+    assert_eq!(run.outputs, vec![first, second]);
+    assert_eq!(FusedRun::at(&graph, 0).map(|run| run.nodes()), Some(2));
     Ok(())
 }

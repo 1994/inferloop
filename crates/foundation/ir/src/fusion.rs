@@ -4,7 +4,7 @@
 //! without the fused kernel keep executing the nodes one by one. Every backend recognizes runs
 //! through [`FusedRun::at`], and decides only whether its kernel covers the run's shapes.
 use crate::{DataflowGraph, RouteScoring, TensorNode, TensorOp};
-use infer_core::TensorId;
+use infer_core::{OpId, TensorId};
 use serde::{Deserialize, Serialize};
 
 /// Nodes a [`GatedProduct`] run covers: the activation and the product.
@@ -23,6 +23,18 @@ const MAX_DENSE_GROUP_NODES: usize = 8;
 const ROUTE_SWIGLU_NODES: usize = 5;
 /// Nodes a [`RouteExpertSwiGLU`] run covers with a down projection and combine.
 const ROUTE_SWIGLU_DOWN_NODES: usize = 7;
+/// Maximum independent head clips batched together.
+const MAX_HEAD_CLIP_NODES: usize = 3;
+/// Maximum independent short convolutions batched together.
+const MAX_SHORT_CONV_NODES: usize = 2;
+/// Maximum head dimension of a fused norm/rope run.
+const MAX_NORM_ROPE_HEAD_DIM: usize = 256;
+/// Offset of the key norm in a paired QK norm/rope group.
+const NORM_ROPE_KEY_NORM_OFFSET: usize = 1;
+/// Offset of the query rope in a paired QK norm/rope group.
+const NORM_ROPE_QUERY_ROPE_OFFSET: usize = 2;
+/// Offset of the key rope in a paired QK norm/rope group.
+const NORM_ROPE_KEY_ROPE_OFFSET: usize = 3;
 /// Nodes a [`ScaledSilu`] run covers.
 const SCALED_SILU_NODES: usize = 2;
 /// Nodes a [`ScaleSplitSilu`] or [`ScalePairSilu`] run covers.
@@ -138,6 +150,42 @@ pub struct ExpertSwiGLU {
     pub routed_input: bool,
 }
 
+/// One `Norm -> Rope` pair in a shared fused run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NormRopePair {
+    pub input: TensorId,
+    pub norm_weight: TensorId,
+    pub intermediate: TensorId,
+    pub output: TensorId,
+    pub rope: OpId,
+    pub epsilon: f32,
+    pub offset: f32,
+    pub heads: usize,
+    pub head_dim: usize,
+    pub half: usize,
+}
+
+/// One adjacent `Norm -> Rope` pair or a paired QK group.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NormRope {
+    pub pairs: Vec<NormRopePair>,
+}
+
+/// Same-kind attention input nodes batched into one launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AttentionInputKind {
+    HeadClip,
+    ShortConv,
+}
+
+/// A batch of independent same-kind attention input nodes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttentionInputs {
+    pub kind: AttentionInputKind,
+    pub inputs: Vec<TensorId>,
+    pub outputs: Vec<TensorId>,
+}
+
 /// Routed `Route` followed by compacted `SwiGLU` and optional down+combine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteExpertSwiGLU {
@@ -210,6 +258,8 @@ pub enum FusedRun {
     DenseGroup(DenseGroup),
     NormGroup(NormGroup),
     RouteExpertSwiGLU(RouteExpertSwiGLU),
+    AttentionInputs(AttentionInputs),
+    NormRope(NormRope),
 }
 
 impl FusedRun {
@@ -230,6 +280,8 @@ impl FusedRun {
             Self::dense_group_at(graph, index).map(Self::DenseGroup),
             Self::norm_group(graph, index).map(Self::NormGroup),
             Self::route_expert_swiglu(graph, index).map(Self::RouteExpertSwiGLU),
+            Self::attention_inputs(graph, index).map(Self::AttentionInputs),
+            Self::norm_rope(graph, index).map(Self::NormRope),
         ];
         candidates.into_iter().flatten().find(|run| {
             graph
@@ -261,6 +313,8 @@ impl FusedRun {
                     ROUTE_SWIGLU_NODES
                 }
             }
+            Self::AttentionInputs(run) => run.outputs.len(),
+            Self::NormRope(run) => 2 * run.pairs.len(),
         }
     }
 
@@ -316,6 +370,15 @@ impl FusedRun {
                 }
                 inputs
             }
+            Self::AttentionInputs(run) => run.inputs.clone(),
+            Self::NormRope(run) => {
+                let mut inputs = Vec::new();
+                for pair in &run.pairs {
+                    inputs.push(pair.input);
+                    inputs.push(pair.norm_weight);
+                }
+                inputs
+            }
         }
     }
 
@@ -336,6 +399,8 @@ impl FusedRun {
             Self::DenseGroup(run) => run.outputs[0],
             Self::NormGroup(run) => run.outputs[0],
             Self::RouteExpertSwiGLU(run) => run.output,
+            Self::AttentionInputs(run) => run.outputs[0],
+            Self::NormRope(run) => run.pairs[0].output,
         }
     }
 
@@ -728,6 +793,152 @@ impl FusedRun {
         }
     }
 
+    fn attention_inputs(graph: &DataflowGraph, index: usize) -> Option<AttentionInputs> {
+        let first = graph.nodes.get(index)?;
+        let (kind, limit) = match first.op {
+            TensorOp::HeadClip { .. } => (AttentionInputKind::HeadClip, MAX_HEAD_CLIP_NODES),
+            TensorOp::ShortConv { .. } => (AttentionInputKind::ShortConv, MAX_SHORT_CONV_NODES),
+            _ => return None,
+        };
+        let mut written = Vec::new();
+        let mut inputs = Vec::new();
+        let mut outputs = Vec::new();
+        let mut seen_states = Vec::new();
+        for node in graph.nodes.get(index..)?.iter().take(limit) {
+            let node_kind = match node.op {
+                TensorOp::HeadClip { .. } => AttentionInputKind::HeadClip,
+                TensorOp::ShortConv { .. } => AttentionInputKind::ShortConv,
+                _ => {
+                    return Some(AttentionInputs {
+                        kind,
+                        inputs,
+                        outputs,
+                    });
+                }
+            };
+            if node_kind != kind
+                || node.outputs.len() != 1
+                || node.inputs.iter().any(|id| written.contains(id))
+                || node.states.iter().any(|id| seen_states.contains(id))
+                || (kind == AttentionInputKind::HeadClip && !node.states.is_empty())
+            {
+                break;
+            }
+            inputs.extend(node.inputs.iter().copied());
+            written.extend(node.outputs.iter().copied());
+            seen_states.extend(node.states.iter().copied());
+            outputs.push(node.outputs[0]);
+        }
+        if outputs.len() < 2 {
+            return None;
+        }
+        Some(AttentionInputs {
+            kind,
+            inputs,
+            outputs,
+        })
+    }
+
+    fn norm_rope(graph: &DataflowGraph, index: usize) -> Option<NormRope> {
+        let paired = Self::norm_rope_pair(graph, index, index + NORM_ROPE_QUERY_ROPE_OFFSET)
+            .zip(Self::norm_rope_pair(
+                graph,
+                index + NORM_ROPE_KEY_NORM_OFFSET,
+                index + NORM_ROPE_KEY_ROPE_OFFSET,
+            ))
+            .map(|(first, second)| NormRope {
+                pairs: vec![first, second],
+            });
+        paired.or_else(|| {
+            Self::norm_rope_pair(graph, index, index + 1)
+                .map(|first| NormRope { pairs: vec![first] })
+        })
+    }
+
+    fn norm_rope_pair(
+        graph: &DataflowGraph,
+        norm_index: usize,
+        rope_index: usize,
+    ) -> Option<NormRopePair> {
+        let norm = graph.nodes.get(norm_index)?;
+        let rope = graph.nodes.get(rope_index)?;
+        let TensorOp::Norm {
+            head_dim: norm_dim,
+            epsilon,
+            offset,
+        } = norm.op
+        else {
+            return None;
+        };
+        if norm.inputs.len() != 2
+            || norm.outputs.len() != 1
+            || !norm.states.is_empty()
+            || !Self::single_consumer(graph, norm.outputs[0], norm_index, rope_index)
+        {
+            return None;
+        }
+        let TensorOp::Rope {
+            heads,
+            head_dim,
+            rotary_dim,
+            ..
+        } = rope.op
+        else {
+            return None;
+        };
+        let half = rotary_dim / 2;
+        let intermediate = norm.outputs[0];
+        if rope.inputs.len() != 1
+            || rope.outputs.len() != 1
+            || !rope.states.is_empty()
+            || rope.inputs[0] != intermediate
+            || rope.outputs[0] == intermediate
+            || norm_dim != head_dim
+            || head_dim == 0
+            || head_dim > MAX_NORM_ROPE_HEAD_DIM
+            || heads == 0
+            || half == 0
+            || !half.is_power_of_two()
+            || !head_dim.is_multiple_of(half)
+        {
+            return None;
+        }
+        Some(NormRopePair {
+            input: norm.inputs[0],
+            norm_weight: norm.inputs[1],
+            intermediate,
+            output: rope.outputs[0],
+            rope: rope.id,
+            epsilon,
+            offset,
+            heads,
+            head_dim,
+            half,
+        })
+    }
+
+    fn single_consumer(
+        graph: &DataflowGraph,
+        tensor: TensorId,
+        producer: usize,
+        consumer: usize,
+    ) -> bool {
+        if Some(tensor) == graph.logits
+            || Some(tensor) == graph.hidden
+            || Some(tensor) == graph.features
+        {
+            return false;
+        }
+        let dies_at_consumer = graph
+            .lifetimes
+            .iter()
+            .any(|life| life.tensor == tensor && life.last_node == consumer);
+        dies_at_consumer
+            && graph.nodes[producer + 1..consumer]
+                .iter()
+                .all(|node| !node.inputs.contains(&tensor))
+    }
+
     fn gated_add_scatter(graph: &DataflowGraph, index: usize) -> Option<GatedAddScatter> {
         let [sig, scale, add, scatter] = graph.nodes.get(index..index + GATED_ADD_SCATTER_NODES)?
         else {
@@ -853,6 +1064,8 @@ impl FusedRun {
             Self::DenseGroup(run) => run.outputs.clone(),
             Self::NormGroup(run) => run.outputs.clone(),
             Self::RouteExpertSwiGLU(run) => vec![run.routes, run.output],
+            Self::AttentionInputs(run) => run.outputs.clone(),
+            Self::NormRope(run) => run.pairs.iter().map(|pair| pair.output).collect(),
         }
     }
 
@@ -948,9 +1161,13 @@ impl FusedRun {
         let last = index + members.len() - 1;
         let produced = |id: TensorId| members.iter().any(|node| node.outputs.contains(&id));
         let outputs = self.outputs();
+        let allows_states = matches!(
+            self,
+            Self::AttentionInputs(run) if run.kind == AttentionInputKind::ShortConv
+        );
         members
             .iter()
-            .all(|node| node.states.is_empty() && !node.outputs.is_empty())
+            .all(|node| (allows_states || node.states.is_empty()) && !node.outputs.is_empty())
             && !self.inputs().into_iter().any(produced)
             && members
                 .iter()
