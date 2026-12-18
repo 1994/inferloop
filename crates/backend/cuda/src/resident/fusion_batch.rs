@@ -312,6 +312,7 @@ pub(super) fn record(
     for (lane, meta) in metadata.iter().enumerate().take(rows) {
         let embedding = workspace.gathered_rows(lane..lane + 1)?;
         Capture {
+            device: builder.device,
             scope,
             arena: &mut *arena,
             weights: builder.weights,

@@ -22,6 +22,7 @@ use crate::constants::DEFAULT_TILE_COLUMNS;
 use crate::constants::DEFAULT_TILE_ROWS;
 #[cfg(test)]
 use crate::constants::GEMV_WIDE_OUTPUT_RATIO;
+use crate::device::CudaDevice;
 use crate::device::device_error;
 use crate::kernel_source::jit::JitOptions;
 use crate::strategy::LinearTiling;
@@ -59,6 +60,7 @@ pub(super) enum CaptureMode {
 
 pub(super) struct Capture<'a> {
     pub scope: &'a Recording<'a>,
+    pub device: &'a CudaDevice,
     pub arena: &'a mut ActivationArena,
     pub weights: &'a ProgramWeights,
     pub nvfp4: &'a mut nvfp4_gemm::Workspace,
@@ -654,42 +656,9 @@ impl Capture<'_> {
     /// Prefill width 32 linear nodes never reach here; see `prefill_projection`.
     fn linear(&mut self, node: &TensorNode, output: &SlotMemory) -> Result<()> {
         if !self.weights.constants.contains_key(&node.inputs[0])
-            && let Ok(input) = self.input_buffer_bf16(node.inputs[0])
+            && self.input_buffer_bf16(node.inputs[0]).is_ok()
         {
-            let weights = self
-                .weights
-                .projections
-                .get(&node.inputs[1])
-                .ok_or_else(|| error("missing projection"))?;
-            let w = weights
-                .dense()
-                .ok_or_else(|| error("BF16 linear requires dense BF16 weights"))?;
-            let plan = DenseRowsPlan {
-                kernel: DenseKernel::Compensated,
-                rows: 1,
-                outputs: output.len(),
-                columns: input.len(),
-            };
-            if output.dtype() == ActivationDtype::Bf16 {
-                return self
-                    .weights
-                    .kernels
-                    .projection
-                    .dense_bf16(
-                        self.scope,
-                        &plan,
-                        output.buffer_bf16().map_err(error)?,
-                        input,
-                        buffer(w)?,
-                    )
-                    .map_err(error);
-            }
-            return self
-                .weights
-                .kernels
-                .projection
-                .dense_bf16_f32(self.scope, &plan, buffer(output)?, input, buffer(w)?)
-                .map_err(error);
+            return self.linear_bf16(node, output);
         }
         let input = self.weights.constants.get(&node.inputs[0]).map_or_else(
             || self.arena.activation(node.inputs[0]).map_err(error),
@@ -749,6 +718,96 @@ impl Capture<'_> {
                 LinearTiling::new(DEFAULT_TILE_ROWS, DEFAULT_TILE_COLUMNS).map_err(error)?,
             ),
         )?;
+        Ok(())
+    }
+
+    fn linear_bf16(&mut self, node: &TensorNode, output: &SlotMemory) -> Result<()> {
+        let input = self.input_buffer_bf16(node.inputs[0])?;
+        let weights = self
+            .weights
+            .projections
+            .get(&node.inputs[1])
+            .ok_or_else(|| error("missing projection"))?;
+        if let Some(w) = weights.dense() {
+            let plan = DenseRowsPlan {
+                kernel: DenseKernel::Compensated,
+                rows: 1,
+                outputs: output.len(),
+                columns: input.len(),
+            };
+            if output.dtype() == ActivationDtype::Bf16 {
+                return self
+                    .weights
+                    .kernels
+                    .projection
+                    .dense_bf16(
+                        self.scope,
+                        &plan,
+                        output.buffer_bf16().map_err(error)?,
+                        input,
+                        buffer(w)?,
+                    )
+                    .map_err(error);
+            }
+            return self
+                .weights
+                .kernels
+                .projection
+                .dense_bf16_f32(self.scope, &plan, buffer(output)?, input, buffer(w)?)
+                .map_err(error);
+        }
+        let f32_output = (output.dtype() == ActivationDtype::Bf16)
+            .then(|| self.device.runtime().zeros::<f32>(output.len()))
+            .transpose()?;
+        let flat = match &f32_output {
+            Some(out) => out.operand(),
+            None => buffer(output)?,
+        };
+        let widened = self.device.runtime().zeros::<f32>(input.len())?;
+        self.weights
+            .kernels
+            .state
+            .widen_bf16(self.scope, widened.operand(), input)
+            .map_err(error)?;
+        let activation = self.weights.activation_quantization(node.inputs[1]);
+        if let Lowering::Quantized(quantized) = lower(
+            Format::of(weights),
+            activation,
+            Mode::Single,
+            [1, output.len(), input.len()],
+        )? {
+            nvfp4_gemm::record_certified(
+                (&self.weights.kernels, self.scope),
+                self.nvfp4,
+                weights,
+                quantized,
+                widened.operand(),
+                RowMajor::new(flat, 1, output.len())?,
+                input.len(),
+            )?;
+        } else {
+            weights.record(
+                &self.weights.kernels,
+                self.scope,
+                flat,
+                widened.operand(),
+                input.len(),
+                self.weights.tiling.get(&node.inputs[1]).copied().unwrap_or(
+                    LinearTiling::new(DEFAULT_TILE_ROWS, DEFAULT_TILE_COLUMNS).map_err(error)?,
+                ),
+            )?;
+        }
+        if let Some(out) = f32_output {
+            self.weights
+                .kernels
+                .projection
+                .narrow_bf16(
+                    self.scope,
+                    output.buffer_bf16().map_err(error)?,
+                    out.operand(),
+                )
+                .map_err(error)?;
+        }
         Ok(())
     }
 

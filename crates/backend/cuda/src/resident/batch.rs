@@ -471,6 +471,7 @@ impl BatchBuilder<'_> {
     ) -> Result<()> {
         let mut no_fusion = None;
         Capture {
+            device: self.device,
             scope,
             arena,
             weights: self.weights,
@@ -509,6 +510,7 @@ impl BatchBuilder<'_> {
             CaptureMode::Pooled
         };
         Capture {
+            device: self.device,
             scope,
             arena,
             weights: self.weights,
@@ -608,6 +610,7 @@ impl BatchBuilder<'_> {
                     Dispatch32::Row => {
                         for lane in 0..width {
                             Capture {
+                                device: self.device,
                                 scope,
                                 arena,
                                 weights: self.weights,
@@ -677,6 +680,7 @@ impl BatchBuilder<'_> {
     ) -> Result<Graph> {
         self.device.tile().capture(|scope| {
             Capture {
+                device: self.device,
                 scope,
                 arena,
                 weights: self.weights,
@@ -1117,6 +1121,7 @@ impl BatchBuilder<'_> {
             Dispatch32::Batched => {
                 let mut no_fusion = None;
                 Capture {
+                    device: self.device,
                     scope,
                     arena,
                     weights: self.weights,
@@ -1195,6 +1200,7 @@ impl BatchBuilder<'_> {
             .ok_or_else(|| error("missing state binding"))?;
         for (index, lane) in lanes.iter_mut().enumerate() {
             Capture {
+                device: self.device,
                 scope,
                 arena: &mut lane.arena,
                 weights: self.weights,
@@ -1306,6 +1312,7 @@ impl BatchBuilder<'_> {
                         continue;
                     }
                     let mut capture = Capture {
+                        device: self.device,
                         scope,
                         arena: &mut lane.arena,
                         weights: self.weights,
@@ -1412,6 +1419,7 @@ impl BatchBuilder<'_> {
                 _ => (segment.info, CaptureMode::Prefill),
             };
             Capture {
+                device: self.device,
                 scope,
                 arena: &mut segment.arena,
                 weights: self.weights,
@@ -1985,6 +1993,7 @@ impl BatchBuilder<'_> {
             }
             Dispatch32::Batched => {
                 Capture {
+                    device: self.device,
                     scope,
                     arena: &mut *arena,
                     weights: self.weights,
@@ -2006,6 +2015,7 @@ impl BatchBuilder<'_> {
                 // its embedding and normalization against that lane's own hidden.
                 for (lane, meta) in metadata.iter().enumerate().take(self.width) {
                     Capture {
+                        device: self.device,
                         scope,
                         arena: &mut *arena,
                         weights: self.weights,
@@ -2091,6 +2101,7 @@ impl BatchBuilder<'_> {
     ) -> Result<()> {
         let mut no_fusion = None;
         Capture {
+            device: self.device,
             scope,
             arena,
             weights: self.weights,
