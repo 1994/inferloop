@@ -17,8 +17,9 @@ use crate::constants::{KV_BLOCK_TOKENS, METADATA_FIELDS};
 use crate::kernel_source::runtime::Allocation;
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{
-    AppendBf16Buffers, AppendBuffers, Buffer, DecodePlan, KvCache, LanesAppendPlan, Recording,
-    SparseAttentionBuffers, VerifyDecodeBuffers,
+    AppendBf16Buffers, AppendBuffers, Attention, Bf16, Buffer, DecodePlan, KvCache,
+    LanesAppendPlan, Recording, SparseAttentionBuffers, VerifyDecodeBf16Buffers,
+    VerifyDecodeBuffers,
 };
 use infer_ir::{TensorNode, TensorOp};
 
@@ -331,9 +332,23 @@ impl BatchBuilder<'_> {
         )?;
         let attention = &*self.weights.kernels.attention;
         let recording = scope;
-        let output = arena.activation(node.outputs[0]).map_err(error)?;
-        let queries = arena.activation(node.inputs[0]).map_err(error)?;
+        let bf16 = arena.activation_bf16(node.outputs[0]).is_ok();
+        let output = if bf16 {
+            None
+        } else {
+            Some(arena.activation(node.outputs[0]).map_err(error)?)
+        };
+        let queries = if bf16 {
+            None
+        } else {
+            Some(arena.activation(node.inputs[0]).map_err(error)?)
+        };
         if prefix > 0 {
+            if bf16 {
+                return Err(error("BF16 pooled verify attention unsupported"));
+            }
+            let output = output.ok_or_else(|| error("missing F32 verify output"))?;
+            let queries = queries.ok_or_else(|| error("missing F32 verify queries"))?;
             let NarrowState::Fp8(shared) = &caches[0][&state] else {
                 return Err(error("pooled attention over a non-FP8 cache"));
             };
@@ -349,35 +364,97 @@ impl BatchBuilder<'_> {
                 },
             )?;
         }
+        let decode = DecodePlan {
+            heads: query_heads,
+            kv_heads,
+            dim: head_dim,
+            window: i32::try_from(window.unwrap_or(0)).map_err(error)?,
+            block: KV_BLOCK_TOKENS,
+        };
+        self.record_slot_verify_decode(
+            attention, recording, node, arena, caches, metadata, prefix, state, decode, bf16,
+        )?;
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Verification attention forwards lane arena, caches, metadata and geometry"
+    )]
+    fn record_slot_verify_decode(
+        &self,
+        attention: &dyn Attention,
+        recording: &Recording<'_>,
+        node: &TensorNode,
+        arena: &ActivationArena,
+        caches: &[NarrowCaches],
+        metadata: &[Allocation<i32>],
+        prefix: usize,
+        state: TensorId,
+        decode: DecodePlan,
+        bf16: bool,
+    ) -> Result<()> {
+        let output = if bf16 {
+            None
+        } else {
+            Some(arena.activation(node.outputs[0]).map_err(error)?)
+        };
+        let queries = if bf16 {
+            None
+        } else {
+            Some(arena.activation(node.inputs[0]).map_err(error)?)
+        };
         let lanes = metadata.len();
-        let outputs = output;
         for (index, cache) in caches.iter().enumerate().skip(prefix) {
             let base = index * VERIFY_LANES;
             let slot_cache = &cache[&state];
-            let row = |lane: usize| row_buffer(queries, lanes, base + lane);
-            let out = |lane: usize| row_buffer(outputs, lanes, base + lane);
-            self.attention.record_verify(
-                attention,
-                recording,
-                DecodePlan {
-                    heads: query_heads,
-                    kv_heads,
-                    dim: head_dim,
-                    window: i32::try_from(window.unwrap_or(0)).map_err(error)?,
-                    block: KV_BLOCK_TOKENS,
-                },
-                &VerifyDecodeBuffers {
-                    outputs: [out(0)?, out(1)?, out(2)?],
-                    queries: [row(0)?, row(1)?, row(2)?],
-                    metadata: [
-                        buffer(&metadata[base])?,
-                        buffer(&metadata[base + 1])?,
-                        buffer(&metadata[base + 2])?,
-                    ],
-                    cache: slot_cache.cache(self.weights.kv_scales[&state]),
-                    table: buffer(&self.tables[index])?,
-                },
-            )?;
+            if bf16 {
+                let row = |lane: usize| {
+                    let queries = arena.activation_bf16(node.inputs[0]).map_err(error)?;
+                    row_buffer_bf16(queries, lanes, base + lane)
+                };
+                let out = |lane: usize| {
+                    let outputs = arena.activation_bf16(node.outputs[0]).map_err(error)?;
+                    row_buffer_bf16(outputs, lanes, base + lane)
+                };
+                self.attention.record_verify_bf16(
+                    attention,
+                    recording,
+                    decode,
+                    &VerifyDecodeBf16Buffers {
+                        outputs: [out(0)?, out(1)?, out(2)?],
+                        queries: [row(0)?, row(1)?, row(2)?],
+                        metadata: [
+                            buffer(&metadata[base])?,
+                            buffer(&metadata[base + 1])?,
+                            buffer(&metadata[base + 2])?,
+                        ],
+                        cache: slot_cache.cache(self.weights.kv_scales[&state]),
+                        table: buffer(&self.tables[index])?,
+                    },
+                )?;
+            } else {
+                let output = output.ok_or_else(|| error("missing F32 verify output"))?;
+                let queries = queries.ok_or_else(|| error("missing F32 verify queries"))?;
+                let row = |lane: usize| row_buffer(queries, lanes, base + lane);
+                let out = |lane: usize| row_buffer(output, lanes, base + lane);
+                self.attention.record_verify(
+                    attention,
+                    recording,
+                    decode,
+                    &VerifyDecodeBuffers {
+                        outputs: [out(0)?, out(1)?, out(2)?],
+                        queries: [row(0)?, row(1)?, row(2)?],
+                        metadata: [
+                            buffer(&metadata[base])?,
+                            buffer(&metadata[base + 1])?,
+                            buffer(&metadata[base + 2])?,
+                        ],
+                        cache: slot_cache.cache(self.weights.kv_scales[&state]),
+                        table: buffer(&self.tables[index])?,
+                    },
+                )?;
+            }
         }
         Ok(())
     }
@@ -457,4 +534,17 @@ impl BatchBuilder<'_> {
         }
         Ok(())
     }
+}
+fn row_buffer_bf16(slot: Buffer<'_, Bf16>, lanes: usize, lane: usize) -> Result<Buffer<'_, Bf16>> {
+    let row = slot.len() / lanes;
+    if lane >= lanes {
+        return Err(error("BF16 activation lane out of bounds"));
+    }
+    let start = lane
+        .checked_mul(row)
+        .ok_or_else(|| error("BF16 activation lane offset overflow"))?;
+    let end = start
+        .checked_add(row)
+        .ok_or_else(|| error("BF16 activation lane end overflow"))?;
+    slot.slice(start..end).map_err(error)
 }

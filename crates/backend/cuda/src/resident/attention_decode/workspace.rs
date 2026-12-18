@@ -25,7 +25,8 @@ use infer_cuda_kernels::contract::catalog::{
 };
 use infer_cuda_kernels::contract::{
     Attention, DecodeBf16Buffers, DecodeBuffers, DecodePlan, Partials as ContractPartials,
-    QSA_MAX_SPLITS, Recording, SparseQsaScratch, SplitDecodePlan, VerifyDecodeBuffers,
+    QSA_MAX_SPLITS, Recording, SparseQsaScratch, SplitDecodePlan, VerifyDecodeBf16Buffers,
+    VerifyDecodeBuffers,
 };
 use infer_ir::{DataflowGraph, TensorOp};
 use std::collections::BTreeMap;
@@ -726,6 +727,35 @@ impl Workspace {
         };
         attention
             .decode_verify(
+                recording,
+                SplitDecodePlan {
+                    decode,
+                    parts: work.parts,
+                    groups: Some(groups),
+                },
+                partials(stacked)?,
+                *buffers,
+            )
+            .map_err(error)
+    }
+
+    /// BF16 decode of the three lanes of one verification step.
+    pub(crate) fn record_verify_bf16(
+        &self,
+        attention: &dyn Attention,
+        recording: &Recording<'_>,
+        decode: DecodePlan,
+        buffers: &VerifyDecodeBf16Buffers<'_>,
+    ) -> Result<()> {
+        let work = self
+            .buffers
+            .get(&(decode.heads, decode.dim))
+            .ok_or_else(|| error("split KV workspace"))?;
+        let (Some(groups), Some(stacked)) = (work.grouped, work.verify.as_ref()) else {
+            return Err(error("grouped verification workspace"));
+        };
+        attention
+            .decode_verify_bf16(
                 recording,
                 SplitDecodePlan {
                     decode,
