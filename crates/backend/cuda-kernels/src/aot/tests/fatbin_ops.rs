@@ -1,8 +1,9 @@
 use crate::aot::kernels;
 use crate::aot::runtime::{Allocation, Device, bf16, f4e2m1fnx2, f8e4m3fn};
 use crate::contract::kernels::{
-    FusionNormBuffers, GreedyPartials, Norm, NormBuffers, NormFp4Buffers, NormFp8BlockBuffers,
-    NormMaximumBuffers, NormRopeBuffers, ProductBuffers, RopeBuffers, WeightRef,
+    FusionNormBuffers, GreedyPartials, Norm, NormBf16Buffers, NormBuffers, NormFp4Buffers,
+    NormFp8BlockBuffers, NormMaximumBuffers, NormRopeBuffers, ProductBuffers, RopeBuffers,
+    WeightRef,
 };
 use crate::contract::plan::{
     DownPlan, FusionNormPlan, FusionShape, GreedyPlan, NORM_ROPE_MAX_HEAD_DIM, NormLayout,
@@ -1020,4 +1021,67 @@ fn fatbin_norm_rope_matches_scalar_reference() {
         let got = device.read(&d_out).expect("read norm_rope");
         assert_close(&got, &want, PARITY_TOL, "norm_rope");
     }
+}
+
+fn verify_bf16_norm(device: &Device, rows: usize, dim: usize, gated: bool) {
+    let x_bf16: Vec<bf16> = (0..rows * dim)
+        .map(|i| bf16::from_f32(idx_f32(i).mul_add(0.01, -0.5)))
+        .collect();
+    let x_host: Vec<f32> = x_bf16.iter().map(|value| value.to_f32()).collect();
+    let weight: Vec<f32> = (0..dim).map(|i| idx_f32(i).mul_add(0.002, 1.0)).collect();
+    let gate_bf16: Vec<bf16> = (0..rows * dim)
+        .map(|i| bf16::from_f32(idx_f32(i).mul_add(0.02, -0.25)))
+        .collect();
+    let gate_host: Vec<f32> = gate_bf16.iter().map(|value| value.to_f32()).collect();
+    let d_x = device.upload(x_bf16).expect("bf16 x");
+    let d_weight = device.upload(weight.clone()).expect("bf16 weight");
+    let d_gate = device.upload(gate_bf16).expect("bf16 gate");
+    let d_out = device.zeros::<bf16>(rows * dim).expect("bf16 norm out");
+    let norm = &kernels(0).norm;
+    run_graph(device, |rec| {
+        norm.norm_bf16(
+            rec,
+            &NormPlan {
+                layout: NormLayout::Block,
+                rows,
+                dimension: dim,
+                gated,
+                epsilon: EPSILON,
+                offset: 1.0,
+                occupancy: Some(1),
+            },
+            NormBf16Buffers {
+                out: d_out.bf16_buffer(),
+                x: d_x.bf16_buffer(),
+                weight: d_weight.buffer(),
+                gate: d_gate.bf16_buffer(),
+            },
+        )
+    })
+    .expect("bf16 norm");
+    let got = device.read(&d_out).expect("read bf16 norm");
+    for row in 0..rows {
+        let base = rms_norm_ref(&x_host[row * dim..(row + 1) * dim], &weight, EPSILON, 1.0);
+        for col in 0..dim {
+            let mut expected = base[col];
+            if gated {
+                let gate = gate_host[row * dim + col];
+                expected *= gate / (1.0 + (-gate).exp());
+            }
+            let actual = got[row * dim + col].to_f32();
+            assert!(
+                (actual - expected).abs() <= 0.05,
+                "bf16 norm {rows}x{dim} gated={gated} at {row},{col}: {actual} vs {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_bf16_norm_matches_reference() {
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    verify_bf16_norm(&device, 3, 8, false);
+    verify_bf16_norm(&device, 130, 8, false);
+    verify_bf16_norm(&device, 2, 300, true);
 }

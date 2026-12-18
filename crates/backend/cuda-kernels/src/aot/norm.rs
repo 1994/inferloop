@@ -2,7 +2,8 @@
 use super::core_module::{core_entries, idx, record_3d, u32_of};
 use super::runtime::Argument;
 use crate::contract::kernels::{
-    FusionNormBuffers, Norm, NormBuffers, NormFp4Buffers, NormFp8BlockBuffers, NormMaximumBuffers,
+    FusionNormBuffers, Norm, NormBf16Buffers, NormBuffers, NormFp4Buffers, NormFp8BlockBuffers,
+    NormMaximumBuffers,
 };
 use crate::contract::plan::{FusionNormPlan, FusionShape, NormPlan, QuantNormPlan};
 use crate::contract::recording::Recording;
@@ -86,6 +87,62 @@ impl Norm for FatbinNorm {
 
         let entries = core_entries(self.ordinal)?;
         let (kernel_name, grid_x, threads) = norm_grid_and_threads(rows, dimension)?;
+        let function = entries.function(kernel_name)?;
+        record_3d(
+            recording,
+            function,
+            (grid_x, 1, 1),
+            threads,
+            false,
+            vec![
+                Argument::buffer(buffers.out),
+                Argument::buffer(buffers.x),
+                Argument::buffer(buffers.weight),
+                Argument::buffer(buffers.gate),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(dimension)?),
+                Argument::I32(i32::from(plan.gated)),
+                Argument::F32(plan.epsilon),
+                Argument::F32(plan.offset),
+            ],
+        )
+    }
+
+    fn norm_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &NormPlan,
+        buffers: NormBf16Buffers<'_>,
+    ) -> Result<()> {
+        let (rows, dimension) = (plan.rows, plan.dimension);
+        if rows == 0 || dimension == 0 {
+            return Err(Error::invalid(
+                "bf16 norm rows and dimension must be positive",
+            ));
+        }
+        let elements = rows * dimension;
+        let _ = buffers.out.require("bf16 norm output", elements)?;
+        let _ = buffers.x.require("bf16 norm input", elements)?;
+        let _ = buffers.gate.require("bf16 norm gate", elements)?;
+        let _ = buffers.weight.require("bf16 norm weight", dimension)?;
+        for buffer in [buffers.out, buffers.x, buffers.gate] {
+            recording.retain(buffer);
+        }
+        recording.retain(buffers.weight);
+        let entries = core_entries(self.ordinal)?;
+        let (kernel_name, grid_x, threads) = if dimension <= SMALL_NORM_DIM {
+            if rows >= PACKED_WARP_MIN_ROWS {
+                (
+                    "core_rms_norm_warp_bf16",
+                    u32_of(rows.div_ceil(WARPS_PER_PACKED_BLOCK))?,
+                    PACKED_WARP_THREADS,
+                )
+            } else {
+                ("core_rms_norm_warp_bf16", u32_of(rows)?, WARP_THREADS)
+            }
+        } else {
+            ("core_rms_norm_bf16", u32_of(rows)?, NORM_THREADS)
+        };
         let function = entries.function(kernel_name)?;
         record_3d(
             recording,

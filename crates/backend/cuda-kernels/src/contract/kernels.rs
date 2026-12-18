@@ -760,6 +760,19 @@ pub struct NormBuffers<'a> {
     pub gate: Buffer<'a, f32>,
 }
 
+/// Operands of one BF16 normalization; the affine weight stays F32.
+#[derive(Clone, Copy, Debug)]
+pub struct NormBf16Buffers<'a> {
+    /// `[rows, dimension]`.
+    pub out: Buffer<'a, Bf16>,
+    /// `[rows, dimension]`, distinct from `out`.
+    pub x: Buffer<'a, Bf16>,
+    /// `[dimension]`.
+    pub weight: Buffer<'a, f32>,
+    /// `[rows, dimension]`; read only when the plan is gated.
+    pub gate: Buffer<'a, Bf16>,
+}
+
 /// Operands of one draft fusion normalization.
 #[derive(Clone, Copy, Debug)]
 pub struct FusionNormBuffers<'a> {
@@ -828,6 +841,19 @@ pub trait Norm: Send + Sync {
     ) -> Result<()> {
         let _ = (recording, plan, buffers);
         Err(unsupported("Norm::norm"))
+    }
+
+    /// BF16 norm with F32 affine weight and accumulation, returning BF16.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn norm_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &NormPlan,
+        buffers: NormBf16Buffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, plan, buffers);
+        Err(unsupported("Norm::norm_bf16"))
     }
 
     /// # Errors
