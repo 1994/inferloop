@@ -1,6 +1,7 @@
 //! Node-major verification: consecutive projections reuse weights in cache.
 //! Recurrent checkpoints stay on the device; KV rollback is a logical prefix.
 //! Prefill width 32 keeps one batched arena: auxiliaries record once per node.
+use super::ActivationDtype;
 use super::attention_decode;
 use super::attention_lanes;
 use super::attention_lowering::{Lowering, Mode, lower};
@@ -166,6 +167,7 @@ pub(super) struct ProgramCaptures {
 
 pub(super) struct BatchGraph {
     graph: Option<Graph>,
+    readout: Option<Graph>,
     readbacks: Readbacks,
     token_readout: Option<token_readout::TokenReadout>,
     prefill: Graph,
@@ -255,6 +257,7 @@ pub(super) struct BatchBuilder<'a> {
 /// it); slot tenants never rewind, so no rollback checkpoints are captured.
 pub(super) struct SlotDecodeGraph {
     graph: Graph,
+    readout: Option<Graph>,
     state_only: Option<Graph>,
     readbacks: Readbacks,
     token_readout: Option<token_readout::TokenReadout>,
@@ -381,7 +384,13 @@ impl BatchBuilder<'_> {
         } else {
             None
         };
-        let hidden = take_result(&arena, self.graph.hidden)?;
+        let mut readout_entries = Vec::new();
+        let hidden = take_readout(self.device, &arena, self.graph.hidden, &mut readout_entries)?;
+        let readout_refs: Vec<_> = readout_entries
+            .iter()
+            .map(|(id, out)| (&arena, *id, out))
+            .collect();
+        let readout = readout_graph(self.device, self.weights, &readout_refs)?;
         let logits = take_result(&arena, self.graph.logits)?;
         let token_readout = if let Some(index) = use_exact_lm_head {
             match token_readout::TokenReadout::exact_lm_head(self.device, &hidden, width, index)? {
@@ -402,6 +411,7 @@ impl BatchBuilder<'_> {
             token_readout,
             sample_readout,
             graph,
+            readout,
             state_only,
             readbacks: Readbacks::contiguous(self.device, &hidden, &logits, width)?,
             metadata_owner,
@@ -685,6 +695,24 @@ impl BatchBuilder<'_> {
         })
     }
 
+    fn capture_restore(&self, lane: &Lane) -> Result<Graph> {
+        self.device.tile().capture(|scope| {
+            let recording = scope;
+            for (id, tensors) in &lane.checkpoints {
+                for (output, input) in self
+                    .states
+                    .get(id)
+                    .ok_or_else(|| error("checkpoint state"))?
+                    .iter()
+                    .zip(tensors)
+                {
+                    output.record_copy(recording, input).map_err(error)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn build(&mut self) -> Result<BatchGraph> {
         let width = self.width;
         if !(2..=MAX_VERIFICATION_WIDTH).contains(&width)
@@ -718,30 +746,21 @@ impl BatchBuilder<'_> {
         let prefill = self.capture(&mut lanes, &projections, Some(false), None)?;
         let prefill_last = self.capture(&mut lanes, &projections, Some(true), None)?;
         let mut restore = Vec::new();
-        let (mut metadata, mut checkpoints) = (Vec::new(), Vec::new());
-        let mut hidden = Vec::new();
-        let mut logits = Vec::new();
-        for lane in lanes {
-            restore.push(self.device.tile().capture(|scope| {
-                let recording = scope;
-                for (id, tensors) in &lane.checkpoints {
-                    for (output, input) in self
-                        .states
-                        .get(id)
-                        .ok_or_else(|| error("checkpoint state"))?
-                        .iter()
-                        .zip(tensors)
-                    {
-                        output.record_copy(recording, input).map_err(error)?;
-                    }
-                }
-                Ok(())
-            })?);
-            hidden.push(take_result(&lane.arena, self.graph.hidden)?);
+        let (mut metadata, mut checkpoints, mut hidden, mut logits, mut readout_entries) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for lane in &mut lanes {
+            restore.push(self.capture_restore(lane)?);
+            hidden.push(take_readout(
+                self.device,
+                &lane.arena,
+                self.graph.hidden,
+                &mut readout_entries,
+            )?);
             logits.push(take_result(&lane.arena, self.graph.logits)?);
-            metadata.push(lane.metadata);
-            checkpoints.push(lane.checkpoints);
+            metadata.push(lane.metadata.clone());
+            checkpoints.push(lane.checkpoints.clone());
         }
+        let readout = readout_lane_graph(self.device, self.weights, &lanes, &readout_entries)?;
         let token_readout = token_readout::TokenReadout::new(
             self.device,
             &logits,
@@ -752,6 +771,7 @@ impl BatchBuilder<'_> {
         Ok(BatchGraph {
             token_readout,
             graph,
+            readout,
             state_offset: Self::state_offset(self.weights),
             readbacks: Readbacks::pairs(self.device, &hidden, &logits)?,
             prefill,
@@ -886,16 +906,28 @@ impl BatchBuilder<'_> {
             prompt_row.as_ref(),
         )?;
         drop(shared);
-        let hidden = vec![take_result(&arena, self.graph.hidden)?];
+        let mut readout_entries = Vec::new();
+        let hidden = vec![take_readout(
+            self.device,
+            &arena,
+            self.graph.hidden,
+            &mut readout_entries,
+        )?];
         let logits = vec![take_result(&arena, self.graph.logits)?];
         let features = self
             .graph
             .features
-            .map(|id| take_result(&arena, Some(id)))
+            .map(|id| take_readout(self.device, &arena, Some(id), &mut readout_entries))
             .transpose()?;
+        let readout_refs: Vec<_> = readout_entries
+            .iter()
+            .map(|(id, out)| (&arena, *id, out))
+            .collect();
+        let readout = readout_graph(self.device, self.weights, &readout_refs)?;
         Ok(BatchGraph {
             token_readout: None,
             graph: None,
+            readout,
             state_offset: Self::state_offset(self.weights),
             readbacks: Readbacks::pairs(self.device, &hidden, &logits)?,
             prefill: captures.regular.prefill,
@@ -2205,6 +2237,60 @@ pub(super) fn dispatch32(node: &TensorNode, weights: &ProgramWeights) -> Dispatc
     }
 }
 
+/// A BF16 readout gets a private F32 allocation filled by a widen tail graph.
+fn take_readout(
+    device: &CudaDevice,
+    arena: &ActivationArena,
+    id: Option<TensorId>,
+    entries: &mut Vec<(TensorId, Allocation<f32>)>,
+) -> Result<Allocation<f32>> {
+    let id = id.ok_or_else(|| Error::invalid("batch readout binding"))?;
+    let slot = arena.slot(id)?;
+    let memory = arena.memory(slot)?;
+    if memory.dtype() == ActivationDtype::Bf16 {
+        let out = device.runtime().zeros(memory.len())?;
+        entries.push((id, out.clone()));
+        return Ok(out);
+    }
+    memory.allocation()
+}
+
+fn readout_graph<'a>(
+    device: &CudaDevice,
+    weights: &ProgramWeights,
+    entries: &[(&'a ActivationArena, TensorId, &'a Allocation<f32>)],
+) -> Result<Option<Graph>> {
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let graph = device.tile().capture(|scope| {
+        for (arena, id, out) in entries {
+            let input = arena.activation_bf16(*id).map_err(error)?;
+            weights
+                .kernels
+                .state
+                .widen_bf16(scope, out.operand(), input)
+                .map_err(error)?;
+        }
+        Ok(())
+    })?;
+    Ok(Some(graph))
+}
+
+fn readout_lane_graph(
+    device: &CudaDevice,
+    weights: &ProgramWeights,
+    lanes: &[Lane],
+    entries: &[(TensorId, Allocation<f32>)],
+) -> Result<Option<Graph>> {
+    let refs: Vec<_> = entries
+        .iter()
+        .enumerate()
+        .map(|(lane_index, (id, out))| (&lanes[lane_index].arena, *id, out))
+        .collect();
+    readout_graph(device, weights, &refs)
+}
+
 /// One captured output, sharing the arena slot that holds it.
 pub(super) fn take_result(
     arena: &ActivationArena,
@@ -2264,7 +2350,10 @@ impl BatchGraph {
                 .await
                 .map(BatchReadout::host);
         }
-        let device_tokens = plain_greedy && prefill.is_none() && self.token_readout.is_some();
+        let device_tokens = plain_greedy
+            && prefill.is_none()
+            && self.token_readout.is_some()
+            && self.readout.is_none();
         let graph = match prefill {
             None => self
                 .graph
@@ -2329,7 +2418,7 @@ impl BatchGraph {
         }
         let mut rows = self
             .readbacks
-            .run_async(device, graph, None, &sources)
+            .run_async(device, graph, self.readout.as_ref(), &sources)
             .await?
             .into_iter();
         (0..tokens.len())
@@ -2596,7 +2685,7 @@ impl BatchGraph {
         }
         let rows = self
             .readbacks
-            .run_async(device, graph, None, &sources)
+            .run_async(device, graph, self.readout.as_ref(), &sources)
             .await;
         if rows.is_ok()
             && let Some(profile) = profile
@@ -2916,7 +3005,8 @@ impl SlotDecodeGraph {
     ) -> Result<BatchReadout> {
         let device_tokens = read_logits
             && matches!(readout, LaneReadout::PlainGreedy)
-            && self.token_readout.is_some();
+            && self.token_readout.is_some()
+            && self.readout.is_none();
         let sample_rows = match readout {
             LaneReadout::Sample(rows) if read_logits && self.sample_readout.is_some() => Some(rows),
             _ => None,
@@ -2979,7 +3069,7 @@ impl SlotDecodeGraph {
         };
         let rows = if output.is_none() {
             self.readbacks
-                .run_async(device, graph, None, &sources)
+                .run_async(device, graph, self.readout.as_ref(), &sources)
                 .await?
         } else {
             Vec::new()
