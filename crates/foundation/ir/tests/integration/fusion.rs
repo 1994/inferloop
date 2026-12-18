@@ -2,8 +2,8 @@
 //! of the nodes it covers.
 use infer_core::{OpId, Result, TensorId};
 use infer_ir::{
-    DType, DataflowGraph, FusedRun, GateActivation, GatedProduct, SigmoidGatedNorm, TensorNode,
-    TensorOp, TensorSpec, TensorStorage,
+    DType, DataflowGraph, FusedRun, GateActivation, GatedProduct, SigmoidGatedNorm,
+    StreamGateProjection, TensorNode, TensorOp, TensorSpec, TensorStorage,
 };
 
 const WIDTH: usize = 16;
@@ -178,6 +178,73 @@ fn a_norm_with_an_offset_or_a_gate_computed_inside_the_run_stays_unfused() -> Re
     let normed = graph.node(norm(0.0), &[input, weight], WIDTH)?;
     let gated = graph.node(TensorOp::Sigmoid, &[normed], WIDTH)?;
     let output = graph.node(TensorOp::Multiply, &[normed, gated], WIDTH)?;
+    assert_eq!(FusedRun::at(&graph.finish(output)?, 0), None);
+    Ok(())
+}
+
+#[test]
+fn a_stream_gate_projection_fuses_only_while_its_gate_is_dead() -> Result<()> {
+    let mut graph = Graph::default();
+    let (input, weight, residual) = (
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+    );
+    let gate = graph.node(TensorOp::Linear, &[input, weight], WIDTH)?;
+    let output = graph.node(
+        TensorOp::StreamGateMean { streams: 2 },
+        &[residual, gate],
+        WIDTH,
+    )?;
+    let graph = graph.finish(output)?;
+    assert_eq!(
+        FusedRun::at(&graph, 0),
+        Some(FusedRun::StreamGateProjection(StreamGateProjection {
+            input,
+            weight,
+            residual,
+            gate,
+            output,
+            streams: 2,
+        }))
+    );
+    assert_eq!(
+        FusedRun::at(&graph, 0).map(|run| (run.nodes(), run.inputs())),
+        Some((2, vec![input, weight, residual]))
+    );
+
+    let mut graph = Graph::default();
+    let (input, weight, residual) = (
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+    );
+    let gate = graph.node(TensorOp::Linear, &[input, weight], WIDTH)?;
+    let output = graph.node(
+        TensorOp::StreamGateMean { streams: 2 },
+        &[residual, gate],
+        WIDTH,
+    )?;
+    let result = graph.node(TensorOp::Add, &[output, gate], WIDTH)?;
+    assert_eq!(FusedRun::at(&graph.finish(result)?, 0), None);
+    Ok(())
+}
+
+#[test]
+fn a_stream_gate_projection_whose_projection_is_logits_stays_unfused() -> Result<()> {
+    let mut graph = Graph::default();
+    let (input, weight, residual) = (
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+    );
+    let gate = graph.node(TensorOp::Linear, &[input, weight], WIDTH)?;
+    graph.0.logits = Some(gate);
+    let output = graph.node(
+        TensorOp::StreamGateMean { streams: 2 },
+        &[residual, gate],
+        WIDTH,
+    )?;
     assert_eq!(FusedRun::at(&graph.finish(output)?, 0), None);
     Ok(())
 }

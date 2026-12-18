@@ -69,7 +69,7 @@ MODEL_NAME_PATTERN = re.compile(
 )
 MODEL_NAME_LAYERS = ("crates/backend", "crates/engine")
 MODEL_NAME_COUNTS = {
-    "crates/backend/cuda/src": 251,
+    "crates/backend/cuda/src": 250,
     "crates/backend/cuda-cutile/src": 111,
     "crates/backend/cuda-kernels/src": 148,
     "crates/backend/metal/src": 10,
@@ -100,7 +100,6 @@ DFLASH2_IMPORTERS = {
 # declared pattern are free), and entries leave as #501 item 1 migrates them.
 FUSION_DISPATCHERS = {
     "resident/capture.rs:record_run": {
-        "record_hc_up_gate",
         "record_dense_group",
         "record_normed_mix",
         "record_normed_group",
@@ -111,7 +110,6 @@ FUSION_DISPATCHERS = {
         "record_attention_inputs",
     },
     "resident/slot_verify.rs:record_verify_fused_run": {
-        "record_hc_up_gate",
         "record_dense_group",
         "record_moe_fused_run",
         "record_hc_fused_run",
@@ -131,7 +129,6 @@ FUSION_MATCHER_FUNCTIONS = {
     "resident/capture_block_residual.rs:record_attention_inputs",
     "resident/capture_block_residual.rs:record_normed_mix",
     "resident/capture_hyper_connection.rs:record_hc_fused_run",
-    "resident/capture_hyper_connection.rs:record_hc_up_gate",
     "resident/capture_hyper_connection.rs:try_record_hc_gated_add_scatter",
     "resident/capture_hyper_connection.rs:try_record_hc_scale_split_silu",
     "resident/dense_group.rs:record_dense_group",

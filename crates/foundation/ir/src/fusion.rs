@@ -41,6 +41,17 @@ pub struct SigmoidGatedNorm {
     pub epsilon: f32,
 }
 
+/// `StreamGateMean(Linear(input, weight), residual)` for the hyper-connection up-projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamGateProjection {
+    pub input: TensorId,
+    pub weight: TensorId,
+    pub residual: TensorId,
+    pub gate: TensorId,
+    pub output: TensorId,
+    pub streams: usize,
+}
+
 /// A fused run of graph nodes and the tensors it reads and writes.
 ///
 /// The run's intermediate tensors have no reader after it, so a fused kernel writes only
@@ -51,6 +62,7 @@ pub struct SigmoidGatedNorm {
 pub enum FusedRun {
     GatedProduct(GatedProduct),
     SigmoidGatedNorm(SigmoidGatedNorm),
+    StreamGateProjection(StreamGateProjection),
 }
 
 impl FusedRun {
@@ -59,7 +71,10 @@ impl FusedRun {
     pub fn at(graph: &DataflowGraph, index: usize) -> Option<Self> {
         let run = Self::sigmoid_gated_norm(graph, index)
             .map(Self::SigmoidGatedNorm)
-            .or_else(|| Self::gated_product(graph, index).map(Self::GatedProduct))?;
+            .or_else(|| Self::gated_product(graph, index).map(Self::GatedProduct))
+            .or_else(|| {
+                Self::stream_gate_projection(graph, index).map(Self::StreamGateProjection)
+            })?;
         let members = graph.nodes.get(index..index + run.nodes())?;
         run.closed(graph, index, members).then_some(run)
     }
@@ -70,6 +85,7 @@ impl FusedRun {
         match self {
             Self::GatedProduct(_) => GATED_PRODUCT_NODES,
             Self::SigmoidGatedNorm(_) => SIGMOID_GATED_NORM_NODES,
+            Self::StreamGateProjection(_) => 2,
         }
     }
 
@@ -81,6 +97,7 @@ impl FusedRun {
         match self {
             Self::GatedProduct(run) => vec![run.gate, run.value],
             Self::SigmoidGatedNorm(run) => vec![run.input, run.gate, run.weight],
+            Self::StreamGateProjection(run) => vec![run.input, run.weight, run.residual],
         }
     }
 
@@ -90,6 +107,7 @@ impl FusedRun {
         match self {
             Self::GatedProduct(run) => run.output,
             Self::SigmoidGatedNorm(run) => run.output,
+            Self::StreamGateProjection(run) => run.output,
         }
     }
 
@@ -148,6 +166,36 @@ impl FusedRun {
             && width.is_multiple_of(head_dim)
             && elements(graph, run.weight) == Some(head_dim))
         .then_some(run)
+    }
+
+    fn stream_gate_projection(graph: &DataflowGraph, index: usize) -> Option<StreamGateProjection> {
+        let [linear, gate] = graph.nodes.get(index..index + 2)? else {
+            return None;
+        };
+        let TensorOp::StreamGateMean { streams } = gate.op else {
+            return None;
+        };
+        let &[output] = gate.outputs.as_slice() else {
+            return None;
+        };
+        if linear.op != TensorOp::Linear
+            || linear.inputs.len() != 2
+            || linear.outputs.len() != 1
+            || gate.inputs.len() != 2
+            || gate.inputs[1] != linear.outputs[0]
+            || graph.logits == Some(linear.outputs[0])
+        {
+            return None;
+        }
+        let run = StreamGateProjection {
+            input: linear.inputs[0],
+            weight: linear.inputs[1],
+            residual: gate.inputs[0],
+            gate: linear.outputs[0],
+            output,
+            streams,
+        };
+        Some(run)
     }
 
     /// Every member is a stateless single-output node, every input comes from before the run,

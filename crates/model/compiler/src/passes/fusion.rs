@@ -120,6 +120,7 @@ pub fn default_rules() -> Vec<Box<dyn FusionRule>> {
         Box::new(SigmoidGatedNormRule),
         Box::new(GatedProductRule),
         Box::new(LastRowHeadRule),
+        Box::new(StreamGateProjectionRule),
         Box::new(NormProjectionRule),
         Box::new(SiblingProjectionRule),
         Box::new(ElementwiseChainRule),
@@ -289,6 +290,36 @@ impl FusionRule for LastRowHeadRule {
                 intermediate,
                 output: logits_tensor,
             }),
+        })
+    }
+}
+
+struct StreamGateProjectionRule;
+
+impl FusionRule for StreamGateProjectionRule {
+    fn name(&self) -> &'static str {
+        "stream_gate_projection"
+    }
+
+    fn try_match(
+        &self,
+        graph: &DataflowGraph,
+        index: usize,
+        claimed: &[bool],
+    ) -> Option<FusedRegion> {
+        let Some(run @ FusedRun::StreamGateProjection(gated)) = FusedRun::at(graph, index) else {
+            return None;
+        };
+        let end = index + run.nodes();
+        if !all_unclaimed(claimed, index..end) {
+            return None;
+        }
+        Some(FusedRegion {
+            anchor: index,
+            nodes: (index..end).collect(),
+            inputs: run.inputs(),
+            outputs: vec![run.output()],
+            kind: FusedRegionKind::StreamGateProjection(gated),
         })
     }
 }

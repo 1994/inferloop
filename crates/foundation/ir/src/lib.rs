@@ -44,7 +44,7 @@ pub use execution::{
     OperationIr, PlannedWork, ReadyWork, ResourceSnapshot, SchedulingDecision, StepPlan,
     TaskOutput,
 };
-pub use fusion::{FusedRun, GateActivation, GatedProduct, SigmoidGatedNorm};
+pub use fusion::{FusedRun, GateActivation, GatedProduct, SigmoidGatedNorm, StreamGateProjection};
 pub use hardware::{
     AffineFormat, BackendFormats, BackendKind, BackendRequirements, CapabilityRequirements,
     CheckpointFormat, CodeOffset, ComputeCapability, CudaRequirements, DeviceBackend,

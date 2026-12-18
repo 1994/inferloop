@@ -380,3 +380,29 @@ fn standalone_glue_and_irregular_delta_trigger_scalar_fallback_and_warnings() ->
     assert!(report.warnings.iter().any(|w| w.code == "SCALAR_FALLBACK"));
     Ok(())
 }
+
+#[test]
+fn partitioner_recognizes_stream_gate_projection() -> Result<()> {
+    let mut b = GraphBuilder::new();
+    let x = b.weight("x", &[16])?;
+    let up = b.weight("up", &[16, 16])?;
+    let residual = b.weight("residual", &[16])?;
+    let gate = b.push(Some(0), TensorOp::Linear, vec![x, up], 16)?;
+    let out = b.push(
+        Some(0),
+        TensorOp::StreamGateMean { streams: 2 },
+        vec![residual, gate],
+        16,
+    )?;
+    let graph = b.finish(out, None)?;
+    let (plan, _) = plan_graph(None, &graph, &PrecisionPlan::f32(), &device_caps())?;
+    let step = plan.step_at(0).expect("stream gate anchor at node 0");
+    match &step.step {
+        PlanStep::Fused(region) => {
+            assert_eq!(region.kind_label(), "stream_gate_projection");
+            assert_eq!(region.nodes, vec![0, 1]);
+        }
+        PlanStep::Single { .. } => panic!("expected StreamGateProjection at node 0"),
+    }
+    Ok(())
+}

@@ -183,6 +183,12 @@ fn analyze_region(
             DispatchTrack::TrackAAnchor,
             Some("last_row_head_chain".to_owned()),
         ),
+        FusedRegionKind::StreamGateProjection(_) => (
+            out_elems.saturating_mul(2),
+            BoundRegime::Memory,
+            DispatchTrack::TrackAAnchor,
+            None,
+        ),
         FusedRegionKind::ElementwiseChain(chain) => {
             let chain_ops = u64::try_from(chain.nodes.len()).unwrap_or(1);
             let flops = out_elems
