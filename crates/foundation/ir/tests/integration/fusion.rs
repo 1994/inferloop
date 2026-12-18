@@ -2,9 +2,9 @@
 //! of the nodes it covers.
 use infer_core::{OpId, Result, TensorId};
 use infer_ir::{
-    DType, DataflowGraph, DepthMixNorm, ExpertDownCombine, FusedRun, GateActivation,
-    GatedAddScatter, GatedProduct, ScalePairSilu, ScaleSplitSilu, ScaledSilu, SigmoidGatedNorm,
-    StreamGateProjection, TensorNode, TensorOp, TensorSpec, TensorStorage,
+    DType, DataflowGraph, DenseGroup, DepthMixNorm, ExpertDownCombine, FusedRun, GateActivation,
+    GatedAddScatter, GatedProduct, NormGroup, ScalePairSilu, ScaleSplitSilu, ScaledSilu,
+    SigmoidGatedNorm, StreamGateProjection, TensorNode, TensorOp, TensorSpec, TensorStorage,
 };
 
 const WIDTH: usize = 16;
@@ -235,6 +235,14 @@ fn a_stream_gate_projection_fuses_only_while_its_gate_is_dead() -> Result<()> {
         FusedRun::at(&graph, 0).map(|run| (run.nodes(), run.inputs())),
         Some((2, vec![input, weight, residual]))
     );
+    assert_eq!(
+        FusedRun::dense_group_at(&graph, 0),
+        Some(DenseGroup {
+            input,
+            weights: vec![weight],
+            outputs: vec![gate],
+        })
+    );
 
     let mut graph = Graph::default();
     let (input, weight, residual) = (
@@ -249,7 +257,10 @@ fn a_stream_gate_projection_fuses_only_while_its_gate_is_dead() -> Result<()> {
         WIDTH,
     )?;
     let result = graph.node(TensorOp::Add, &[output, gate], WIDTH)?;
-    assert_eq!(FusedRun::at(&graph.finish(result)?, 0), None);
+    assert!(!matches!(
+        FusedRun::at(&graph.finish(result)?, 0),
+        Some(FusedRun::StreamGateProjection(_))
+    ));
     Ok(())
 }
 
@@ -660,5 +671,128 @@ fn a_routed_expert_swiglu_fuses_while_its_gate_up_and_silu_die() -> Result<()> {
     let output = graph.node(TensorOp::Multiply, &[silu, up], WIDTH)?;
     let result = graph.node(TensorOp::Add, &[output, gate], WIDTH)?;
     assert_eq!(FusedRun::at(&graph.finish(result)?, 0), None);
+    Ok(())
+}
+
+#[test]
+fn consecutive_same_input_projections_form_a_dense_group() -> Result<()> {
+    let mut graph = Graph::default();
+    let (input, first_weight, second_weight) = (
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+    );
+    let first = graph.node(TensorOp::Linear, &[input, first_weight], WIDTH)?;
+    let second = graph.node(TensorOp::Linear, &[input, second_weight], WIDTH)?;
+    // A different input ends the run.
+    let other = graph.input(WIDTH)?;
+    let _ = graph.node(TensorOp::Linear, &[other, first_weight], WIDTH)?;
+    let graph = graph.finish(first)?;
+    assert_eq!(
+        FusedRun::at(&graph, 0),
+        Some(FusedRun::DenseGroup(DenseGroup {
+            input,
+            weights: vec![first_weight, second_weight],
+            outputs: vec![first, second],
+        }))
+    );
+    assert_eq!(
+        FusedRun::at(&graph, 0).map(|run| (run.nodes(), run.inputs())),
+        Some((2, vec![input, first_weight, second_weight]))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_norm_and_its_same_input_projections_form_a_norm_group() -> Result<()> {
+    let mut graph = Graph::default();
+    let (input, norm_weight, first_weight, second_weight) = (
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+    );
+    let intermediate = graph.node(
+        TensorOp::Norm {
+            epsilon: EPSILON,
+            offset: 0.0,
+            head_dim: WIDTH,
+        },
+        &[input, norm_weight],
+        WIDTH,
+    )?;
+    let first = graph.node(TensorOp::Linear, &[intermediate, first_weight], WIDTH)?;
+    let second = graph.node(TensorOp::Linear, &[intermediate, second_weight], WIDTH)?;
+    let graph = graph.finish(first)?;
+    assert_eq!(
+        FusedRun::at(&graph, 0),
+        Some(FusedRun::NormGroup(NormGroup {
+            input,
+            norm_weight,
+            intermediate,
+            weights: vec![first_weight, second_weight],
+            outputs: vec![first, second],
+            epsilon: EPSILON,
+            offset: 0.0,
+            head_dim: WIDTH,
+        }))
+    );
+    assert_eq!(
+        FusedRun::at(&graph, 0).map(|run| (run.nodes(), run.inputs())),
+        Some((3, vec![input, norm_weight, first_weight, second_weight]))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_norm_group_stops_at_logits_and_rejects_a_live_norm_output() -> Result<()> {
+    let mut graph = Graph::default();
+    let (input, norm_weight, first_weight, second_weight) = (
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+    );
+    let intermediate = graph.node(
+        TensorOp::Norm {
+            epsilon: EPSILON,
+            offset: 0.0,
+            head_dim: WIDTH,
+        },
+        &[input, norm_weight],
+        WIDTH,
+    )?;
+    let first = graph.node(TensorOp::Linear, &[intermediate, first_weight], WIDTH)?;
+    let second = graph.node(TensorOp::Linear, &[intermediate, second_weight], WIDTH)?;
+    graph.0.logits = Some(first);
+    let graph = graph.finish(first)?;
+    let _ = (first, second);
+    assert!(!matches!(
+        FusedRun::at(&graph, 0),
+        Some(FusedRun::NormGroup(_))
+    ));
+
+    let mut graph = Graph::default();
+    let (input, norm_weight, first_weight) = (
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+    );
+    let intermediate = graph.node(
+        TensorOp::Norm {
+            epsilon: EPSILON,
+            offset: 0.0,
+            head_dim: WIDTH,
+        },
+        &[input, norm_weight],
+        WIDTH,
+    )?;
+    let first = graph.node(TensorOp::Linear, &[intermediate, first_weight], WIDTH)?;
+    let first = graph.node(TensorOp::Add, &[first, intermediate], WIDTH)?;
+    let graph = graph.finish(first)?;
+    assert!(!matches!(
+        FusedRun::at(&graph, 0),
+        Some(FusedRun::NormGroup(_))
+    ));
     Ok(())
 }

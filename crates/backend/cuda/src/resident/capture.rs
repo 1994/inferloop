@@ -286,7 +286,7 @@ impl Capture<'_> {
         if up_gate > 0 {
             return Ok(up_gate);
         }
-        let grouped = self.record_dense_group(&graph.nodes[index..], graph.logits)?;
+        let grouped = self.record_dense_group(graph, index)?;
         if grouped > 0 {
             return Ok(grouped);
         }
