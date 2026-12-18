@@ -103,7 +103,6 @@ FUSION_DISPATCHERS = {
         "record_dense_group",
         "record_normed_group",
         "record_moe_fused_run",
-        "record_hc_fused_run",
         "record_flat",
         # Fuses two or more consecutive independent HeadClip or ShortConv nodes into one launch.
         "record_attention_inputs",
@@ -111,7 +110,6 @@ FUSION_DISPATCHERS = {
     "resident/slot_verify.rs:record_verify_fused_run": {
         "record_dense_group",
         "record_moe_fused_run",
-        "record_hc_fused_run",
     },
 }
 # A dispatcher call that tries a matcher.
@@ -126,7 +124,6 @@ FUSION_MATCHER_INPUT = re.compile(
 FUSION_DRIVERS = {"resident/capture.rs:record_program", *FUSION_DISPATCHERS}
 FUSION_MATCHER_FUNCTIONS = {
     "resident/capture_block_residual.rs:record_attention_inputs",
-    "resident/capture_hyper_connection.rs:record_hc_fused_run",
     "resident/dense_group.rs:record_dense_group",
     "resident/dense_group.rs:record_normed_group",
     "resident/moe.rs:record_moe_fused_run",
