@@ -124,6 +124,7 @@ pub fn default_rules() -> Vec<Box<dyn FusionRule>> {
         Box::new(DepthMixNormRule),
         Box::new(GatedAddScatterRule),
         Box::new(ScaleSiluRule),
+        Box::new(ExpertDownCombineRule),
         Box::new(NormProjectionRule),
         Box::new(SiblingProjectionRule),
         Box::new(ElementwiseChainRule),
@@ -435,6 +436,37 @@ impl FusionRule for ScaleSiluRule {
             inputs,
             outputs,
             kind,
+        })
+    }
+}
+
+struct ExpertDownCombineRule;
+
+impl FusionRule for ExpertDownCombineRule {
+    fn name(&self) -> &'static str {
+        "expert_down_combine"
+    }
+
+    fn try_match(
+        &self,
+        graph: &DataflowGraph,
+        index: usize,
+        claimed: &[bool],
+    ) -> Option<FusedRegion> {
+        let run = FusedRun::at(graph, index)?;
+        let FusedRun::ExpertDownCombine(combine) = run else {
+            return None;
+        };
+        let end = index + 2;
+        if !all_unclaimed(claimed, index..end) {
+            return None;
+        }
+        Some(FusedRegion {
+            anchor: index,
+            nodes: (index..end).collect(),
+            inputs: vec![combine.input, combine.routes, combine.bank],
+            outputs: vec![combine.output],
+            kind: FusedRegionKind::ExpertDownCombine(combine),
         })
     }
 }

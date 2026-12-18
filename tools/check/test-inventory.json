@@ -106,7 +106,7 @@
       "benches": 0,
       "src_inline": 0,
       "src_near": 20,
-      "tests": 69
+      "tests": 70
     },
     "foundation/sampling": {
       "benches": 0,
@@ -129,7 +129,7 @@
     "model/compiler": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 20,
+      "src_near": 21,
       "tests": 0
     },
     "model/format": {
@@ -300,11 +300,11 @@
     }
   ],
   "totals": {
-    "all": 2090,
+    "all": 2092,
     "benches": 0,
-    "src": 1529,
+    "src": 1530,
     "src_inline": 0,
-    "src_near": 1529,
-    "tests": 561
+    "src_near": 1530,
+    "tests": 562
   }
 }

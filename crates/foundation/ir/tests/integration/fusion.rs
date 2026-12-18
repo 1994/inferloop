@@ -2,9 +2,9 @@
 //! of the nodes it covers.
 use infer_core::{OpId, Result, TensorId};
 use infer_ir::{
-    DType, DataflowGraph, DepthMixNorm, FusedRun, GateActivation, GatedAddScatter, GatedProduct,
-    ScalePairSilu, ScaleSplitSilu, ScaledSilu, SigmoidGatedNorm, StreamGateProjection, TensorNode,
-    TensorOp, TensorSpec, TensorStorage,
+    DType, DataflowGraph, DepthMixNorm, ExpertDownCombine, FusedRun, GateActivation,
+    GatedAddScatter, GatedProduct, ScalePairSilu, ScaleSplitSilu, ScaledSilu, SigmoidGatedNorm,
+    StreamGateProjection, TensorNode, TensorOp, TensorSpec, TensorStorage,
 };
 
 const WIDTH: usize = 16;
@@ -515,6 +515,78 @@ fn scale_silu_variants_fuse_and_dead_intermediates_stay_required() -> Result<()>
     let scaled = graph.node(TensorOp::ScaleConst { scale: 2.0 }, &[input], WIDTH)?;
     let silu = graph.node(TensorOp::Silu, &[scaled], WIDTH)?;
     let result = graph.node(TensorOp::Add, &[silu, scaled], WIDTH)?;
+    assert_eq!(FusedRun::at(&graph.finish(result)?, 0), None);
+    Ok(())
+}
+
+#[test]
+fn a_routed_expert_down_and_combine_fuse_while_the_down_output_dies() -> Result<()> {
+    let mut graph = Graph::default();
+    let (input, routes, bank) = (
+        graph.input(WIDTH)?,
+        graph.input(HEAD_DIM)?,
+        graph.input(WIDTH)?,
+    );
+    let down = graph.node(
+        TensorOp::ExpertLinear {
+            experts: 2,
+            active: 2,
+            input: 1,
+            output: 2,
+            routed_input: true,
+        },
+        &[input, routes, bank],
+        WIDTH,
+    )?;
+    let output = graph.node(
+        TensorOp::MoeCombine {
+            active: 2,
+            hidden: 2,
+        },
+        &[down, routes],
+        WIDTH,
+    )?;
+    let graph = graph.finish(output)?;
+    assert_eq!(
+        FusedRun::at(&graph, 0),
+        Some(FusedRun::ExpertDownCombine(ExpertDownCombine {
+            experts: 2,
+            active: 2,
+            rows: 2,
+            input,
+            expert_input: 1,
+            routes,
+            bank,
+            output,
+        }))
+    );
+
+    let mut graph = Graph::default();
+    let (input, routes, bank) = (
+        graph.input(WIDTH)?,
+        graph.input(HEAD_DIM)?,
+        graph.input(WIDTH)?,
+    );
+    let down = graph.node(
+        TensorOp::ExpertLinear {
+            experts: 2,
+            active: 2,
+            input: 1,
+            output: 2,
+            routed_input: true,
+        },
+        &[input, routes, bank],
+        WIDTH,
+    )?;
+    let output = graph.node(
+        TensorOp::MoeCombine {
+            active: 2,
+            hidden: 2,
+        },
+        &[down, routes],
+        WIDTH,
+    )?;
+    let result = graph.node(TensorOp::Add, &[output, down], WIDTH)?;
     assert_eq!(FusedRun::at(&graph.finish(result)?, 0), None);
     Ok(())
 }

@@ -8,7 +8,7 @@ use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
     ExpertPlan, ExpertSwigluRecorded, ExpertWeight, Owner, RouteCompaction, RoutePlan,
 };
-use infer_ir::{DataflowGraph, GroupedIntFormat, RouteScoring, TensorNode, TensorOp};
+use infer_ir::{DataflowGraph, FusedRun, GroupedIntFormat, RouteScoring, TensorNode, TensorOp};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -362,50 +362,29 @@ impl Capture<'_> {
         index: usize,
         prior_routes: Option<(TensorId, RouteCompaction)>,
     ) -> Result<usize> {
-        let Some([down_n, combine_n]) = graph.nodes.get(index..index + 2) else {
+        let Some(fused) = FusedRun::at(graph, index) else {
             return Ok(0);
         };
-        let (
-            &TensorOp::ExpertLinear {
-                experts,
-                active,
-                input,
-                output: rows,
-                routed_input: true,
-            },
-            &TensorOp::MoeCombine {
-                active: c_active,
-                hidden,
-            },
-        ) = (&down_n.op, &combine_n.op)
-        else {
+        let FusedRun::ExpertDownCombine(run) = &fused else {
             return Ok(0);
         };
-        let down_out = down_n.outputs[0];
-        if c_active != active
-            || hidden != rows
-            || combine_n.inputs != [down_out, down_n.inputs[1]]
-            || !tensor_dead_by(graph, down_out, index + 1)
-        {
-            return Ok(0);
-        }
-        let Some(bank) = self.weights.expert_banks.get(&down_n.inputs[2]) else {
+        let Some(bank) = self.weights.expert_banks.get(&run.bank) else {
             return Ok(0);
         };
         let weight = bank.projection.expert_weight(bank.quantized_inputs)?;
         let plan = ExpertPlan {
-            experts,
-            active,
-            rows,
-            input,
+            experts: run.experts,
+            active: run.active,
+            rows: run.rows,
+            input: run.expert_input,
             routed_input: true,
         };
-        let out = self.arena.activation(combine_n.outputs[0]).map_err(error)?;
-        let x = self.input_buffer(down_n.inputs[0])?;
-        let routes = self.input_buffer(down_n.inputs[1])?;
+        let out = self.arena.activation(run.output).map_err(error)?;
+        let x = self.input_buffer(run.input)?;
+        let routes = self.input_buffer(run.routes)?;
         let scratch = self.nvfp4.dense_split_scratch()?;
         let compaction = match prior_routes {
-            Some((prior_id, RouteCompaction::ReuseScratch)) if down_n.inputs[1] == prior_id => {
+            Some((prior_id, RouteCompaction::ReuseScratch)) if run.routes == prior_id => {
                 RouteCompaction::ReuseScratch
             }
             _ => RouteCompaction::Compact,
@@ -423,7 +402,7 @@ impl Capture<'_> {
                 compaction,
             )
             .map_err(error)?;
-        Ok(if recorded { 2 } else { 0 })
+        Ok(if recorded { fused.nodes() } else { 0 })
     }
 
     fn record_experts(

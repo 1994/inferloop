@@ -588,6 +588,11 @@ impl NodeArgs {
                     "scaled silu has no fused kernel lowering",
                 ));
             }
+            FusedRun::ExpertDownCombine(_) => {
+                return Err(Error::unsupported(
+                    "expert down combine has no fused kernel lowering",
+                ));
+            }
             FusedRun::SigmoidGatedNorm(norm) => Self::GatedNorm(GatedNormArgs {
                 width,
                 head_dim: word(norm.head_dim)?,

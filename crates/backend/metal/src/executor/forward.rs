@@ -206,7 +206,8 @@ impl MetalBackend {
             | FusedRegionKind::GatedAddScatter(_)
             | FusedRegionKind::ScaledSilu(_)
             | FusedRegionKind::ScaleSplitSilu(_)
-            | FusedRegionKind::ScalePairSilu(_) => {
+            | FusedRegionKind::ScalePairSilu(_)
+            | FusedRegionKind::ExpertDownCombine(_) => {
                 for &member in &region.nodes {
                     prepared.push(self.prepare_node(&self.executor.graph.nodes[member], pages)?);
                 }
