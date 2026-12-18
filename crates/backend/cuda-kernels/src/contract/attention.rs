@@ -340,6 +340,14 @@ pub trait Attention: Send + Sync {
         Err(unsupported("Attention::append"))
     }
 
+    /// Append BF16 activation keys/values for one lane.
+    /// # Errors
+    /// See the trait.
+    fn append_bf16(&self, recording: &Recording<'_>, buffers: AppendBf16Buffers<'_>) -> Result<()> {
+        let _ = (recording, buffers);
+        Err(unsupported("Attention::append_bf16"))
+    }
+
     /// Append a prompt chunk's rows.
     /// # Errors
     /// See the trait.
@@ -377,6 +385,19 @@ pub trait Attention: Send + Sync {
     ) -> Result<()> {
         let _ = (recording, plan, buffers);
         Err(unsupported("Attention::append_lanes"))
+    }
+
+    /// Append BF16 activation keys/values for every lane of a pool.
+    /// # Errors
+    /// See the trait.
+    fn append_lanes_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: LanesAppendPlan,
+        buffers: AppendBf16Buffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, plan, buffers);
+        Err(unsupported("Attention::append_lanes_bf16"))
     }
 
     /// Dense attention over every query.

@@ -1182,3 +1182,132 @@ fn fatbin_bf16_append_prefill_writes_bf16_cache() {
             .all(|v| *v == bf16::from_f32(0.0))
     );
 }
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_bf16_append_and_lanes_write_bf16_cache() {
+    const KV_HEADS: usize = 2;
+    const DIM: usize = 8;
+    const CAPACITY: usize = 64;
+
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let attn = &kernels(0).attention;
+    let k_in: Vec<bf16> = (0..KV_HEADS * DIM)
+        .map(|i| bf16::from_f32(idx_f32(i).mul_add(0.25, -1.0)))
+        .collect();
+    let v_in: Vec<bf16> = (0..KV_HEADS * DIM)
+        .map(|i| bf16::from_f32(idx_f32(i).mul_add(0.125, 0.5)))
+        .collect();
+    let d_k = device.upload(k_in.clone()).expect("k");
+    let d_v = device.upload(v_in).expect("v");
+    let table = device.upload(vec![0i32]).expect("table");
+
+    let kv = device.zeros::<bf16>(KV_HEADS * CAPACITY * DIM).expect("kv");
+    let vv = device.zeros::<bf16>(KV_HEADS * CAPACITY * DIM).expect("vv");
+    let cache = KvCache {
+        buffers: KvBuffers::Bf16 {
+            keys: kv.bf16_buffer(),
+            values: vv.bf16_buffer(),
+        },
+        groups: KV_HEADS,
+        dim: DIM,
+        scales: [1.0, 1.0],
+    };
+    let meta = device.upload(vec![0i32, 0, 5, 0]).expect("meta");
+    run_graph(&device, |rec| {
+        attn.append_bf16(
+            rec,
+            AppendBf16Buffers {
+                cache,
+                keys: d_k.bf16_buffer(),
+                values: d_v.bf16_buffer(),
+                metadata: meta.buffer(),
+                table: table.buffer(),
+            },
+        )
+    })
+    .expect("append bf16");
+    let keys = device.read(&kv).expect("read append keys");
+    for head in 0..KV_HEADS {
+        for col in 0..DIM {
+            let idx = (head * CAPACITY + 5) * DIM + col;
+            assert_eq!(keys[idx], k_in[head * DIM + col]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_bf16_append_lanes_write_bf16_cache() {
+    const KV_HEADS: usize = 2;
+    const DIM: usize = 8;
+    const CAPACITY: usize = 64;
+
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let attn = &kernels(0).attention;
+    let table = device.upload(vec![0i32]).expect("table");
+    let lk = device.zeros::<bf16>(KV_HEADS * CAPACITY * DIM).expect("lk");
+    let lv = device.zeros::<bf16>(KV_HEADS * CAPACITY * DIM).expect("lv");
+    let lanes_cache = KvCache {
+        buffers: KvBuffers::Bf16 {
+            keys: lk.bf16_buffer(),
+            values: lv.bf16_buffer(),
+        },
+        groups: KV_HEADS,
+        dim: DIM,
+        scales: [1.0, 1.0],
+    };
+    let lane_meta = device
+        .upload(vec![0i32, 0, 2, 0, 0, 0, 5, 0, 0, 0, -1, 0])
+        .expect("lane meta");
+    let lane_keys_host: Vec<bf16> = (0..3 * KV_HEADS * DIM)
+        .map(|i| bf16::from_f32(idx_f32(i)))
+        .collect();
+    let lane_vals_host: Vec<bf16> = (0..3 * KV_HEADS * DIM)
+        .map(|i| bf16::from_f32(idx_f32(i) + 1.0))
+        .collect();
+    let lane_keys = device.upload(lane_keys_host.clone()).expect("lane k");
+    let lane_vals = device.upload(lane_vals_host.clone()).expect("lane v");
+    run_graph(&device, |rec| {
+        attn.append_lanes_bf16(
+            rec,
+            LanesAppendPlan {
+                kv_heads: KV_HEADS,
+                lanes: 3,
+                per_lane: false,
+                table_rows: 1,
+                table_group: 3,
+            },
+            AppendBf16Buffers {
+                cache: lanes_cache,
+                keys: lane_keys.bf16_buffer(),
+                values: lane_vals.bf16_buffer(),
+                metadata: lane_meta.buffer(),
+                table: table.buffer(),
+            },
+        )
+    })
+    .expect("append lanes bf16");
+    let lane_out = device.read(&lk).expect("read lanes keys");
+    let lane_vals_out = device.read(&lv).expect("read lanes vals");
+    for lane in 0..2 {
+        let position = [2usize, 5][lane];
+        for head in 0..KV_HEADS {
+            for col in 0..DIM {
+                let src = (lane * KV_HEADS + head) * DIM + col;
+                let dst = (head * CAPACITY + position) * DIM + col;
+                assert_eq!(lane_out[dst], lane_keys_host[src]);
+                assert_eq!(lane_vals_out[dst], lane_vals_host[src]);
+            }
+        }
+    }
+    for head in 0..KV_HEADS {
+        for col in 0..DIM {
+            assert_eq!(lane_out[(head * CAPACITY) * DIM + col], bf16::from_f32(0.0));
+            assert_eq!(
+                lane_out[(head * CAPACITY + 3) * DIM + col],
+                bf16::from_f32(0.0)
+            );
+        }
+    }
+}
