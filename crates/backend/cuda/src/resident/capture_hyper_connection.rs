@@ -12,8 +12,6 @@ use infer_ir::{DataflowGraph, FusedRun, GateActivation, GatedProduct, TensorNode
 
 /// Nodes covered by the fused `[ScaleConst, Split, Silu]` or `[ScaleConst, Silu, ScaleConst]` run.
 const SCALE_SPLIT_SILU_NODES: usize = 3;
-/// Nodes covered by the fused `[Linear(up), StreamGateMean]` hyper-connection run.
-const HC_UP_GATE_NODES: usize = 2;
 /// Nodes covered by the fused `[Sigmoid, Scale, Add, StreamScatterAdd]` shared-expert run.
 const GATED_ADD_SCATTER_NODES: usize = 4;
 /// Input count of `TensorOp::StreamScatterAdd` (`residual`, `block_out`, `inject`).
@@ -46,51 +44,40 @@ impl Capture<'_> {
         if !enabled {
             return Ok(0);
         }
-        let Some([lin_n, gate_n]) = graph.nodes.get(index..index + HC_UP_GATE_NODES) else {
+        let Some(fused @ FusedRun::StreamGateProjection(run)) = FusedRun::at(graph, index) else {
             return Ok(0);
         };
-        let TensorOp::StreamGateMean { streams } = gate_n.op else {
-            return Ok(0);
-        };
-        if lin_n.op != TensorOp::Linear
-            || Some(lin_n.outputs[0]) == graph.logits
-            || self.weights.constants.contains_key(&lin_n.inputs[0])
-            || self
-                .weights
-                .activation_quantization(lin_n.inputs[1])
-                .is_some()
-            || gate_n.inputs.len() != 2
-            || gate_n.inputs[1] != lin_n.outputs[0]
-            || !hc_dead_by(graph, lin_n.outputs[0], index + 1)
+        if self.weights.constants.contains_key(&run.input)
+            || self.weights.activation_quantization(run.weight).is_some()
         {
             return Ok(0);
         }
         let Some(weight) = self
             .weights
             .projections
-            .get(&lin_n.inputs[1])
+            .get(&run.weight)
             .and_then(|projection| projection.dense())
         else {
             return Ok(0);
         };
-        let out_slot = self.arena.slot(gate_n.outputs[0]).map_err(error)?;
-        let lo_slot = self.arena.slot(lin_n.inputs[0]).map_err(error)?;
+        let out_slot = self.arena.slot(run.output).map_err(error)?;
+        let lo_slot = self.arena.slot(run.input).map_err(error)?;
         if out_slot == lo_slot
-            || (!self.weights.constants.contains_key(&gate_n.inputs[0])
-                && self.arena.slot(gate_n.inputs[0]).map_err(error)? == out_slot)
+            || (!self.weights.constants.contains_key(&run.residual)
+                && self.arena.slot(run.residual).map_err(error)? == out_slot)
         {
             return Ok(0);
         }
-        let out = self.arena.activation(gate_n.outputs[0]).map_err(error)?;
-        let lo = self.arena.activation(lin_n.inputs[0]).map_err(error)?;
-        let xn = self.input_buffer(gate_n.inputs[0])?;
+        let out = self.arena.activation(run.output).map_err(error)?;
+        let lo = self.arena.activation(run.input).map_err(error)?;
+        let xn = self.input_buffer(run.residual)?;
         let recorded = self
             .weights
             .kernels
             .projection
-            .dense_hc_up_gate(self.scope, rows, out, lo, buffer(weight)?, xn, streams)
+            .dense_hc_up_gate(self.scope, rows, out, lo, buffer(weight)?, xn, run.streams)
             .map_err(error)?;
-        Ok(if recorded { HC_UP_GATE_NODES } else { 0 })
+        Ok(if recorded { fused.nodes() } else { 0 })
     }
 
     /// Try recording a fused hyper-connection or output-gate run opening at `index`:

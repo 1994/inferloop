@@ -1,5 +1,5 @@
 //! Compiler-owned graph partition plan, analytical cost classification, and audit report.
-use crate::{GatedProduct, PrecisionPlan, SigmoidGatedNorm};
+use crate::{GatedProduct, PrecisionPlan, SigmoidGatedNorm, StreamGateProjection};
 use infer_core::TensorId;
 use serde::{Deserialize, Serialize};
 
@@ -79,6 +79,7 @@ pub enum FusedRegionKind {
     SiblingProjections(SiblingProjectionGroup),
     LastRowHead(LastRowHeadChain),
     ElementwiseChain(ElementwiseChain),
+    StreamGateProjection(StreamGateProjection),
 }
 
 /// One multi-node region emitted by graph partitioning.
@@ -102,6 +103,7 @@ impl FusedRegion {
             FusedRegionKind::SiblingProjections(_) => "sibling_projections",
             FusedRegionKind::LastRowHead(_) => "last_row_head",
             FusedRegionKind::ElementwiseChain(_) => "elementwise_chain",
+            FusedRegionKind::StreamGateProjection(_) => "stream_gate_projection",
         }
     }
 }
