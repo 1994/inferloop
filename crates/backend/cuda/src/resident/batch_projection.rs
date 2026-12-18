@@ -1,5 +1,5 @@
+use super::ActivationDtype;
 use super::buffers::RowMajor;
-#[cfg(test)]
 use super::buffers::buffer;
 use super::nvfp4_gemm;
 use super::pool_gemv;
@@ -23,9 +23,11 @@ use crate::{
     mlp::ProjectionWeight,
 };
 use infer_core::{Error, OpId, Result};
-use infer_cuda_kernels::contract::{Buffer, Kernels, Recording, RowsKernel, RowsPlan};
 #[cfg(test)]
-use infer_cuda_kernels::contract::{DenseKernel, DenseRowsPlan, LinearRowsPlan};
+use infer_cuda_kernels::contract::LinearRowsPlan;
+use infer_cuda_kernels::contract::{
+    Bf16, Buffer, DenseKernel, DenseRowsPlan, Kernels, Recording, RowsKernel, RowsPlan,
+};
 use infer_ir::{DataflowGraph, TensorNode, TensorOp};
 use std::collections::BTreeMap;
 use std::result::Result as StdResult;
@@ -175,6 +177,55 @@ pub(super) fn record(
     Ok(())
 }
 
+fn record_slot_projection_bf16(
+    scope: &Recording<'_>,
+    node: &TensorNode,
+    arena: &super::ActivationArena,
+    weights: &ProgramWeights,
+    nvfp4: &mut nvfp4_gemm::Workspace,
+    input: Buffer<'_, Bf16>,
+) -> Result<()> {
+    let lanes = arena.lanes();
+    if lanes == 0 || !input.len().is_multiple_of(lanes) {
+        return Err(error("BF16 slot projection geometry"));
+    }
+    let weight = weights
+        .projections
+        .get(&node.inputs[1])
+        .and_then(ProjectionWeight::dense)
+        .ok_or_else(|| error("BF16 slot projection requires dense weights"))?;
+    let slot = arena.slot(node.outputs[0]).map_err(error)?;
+    let output = arena.memory(slot).map_err(error)?;
+    if !output.len().is_multiple_of(lanes) {
+        return Err(error("BF16 slot output geometry"));
+    }
+    nvfp4.clear_quant_reuse();
+    let plan = DenseRowsPlan {
+        kernel: DenseKernel::Native,
+        rows: lanes,
+        outputs: output.len() / lanes,
+        columns: input.len() / lanes,
+    };
+    if output.dtype() == ActivationDtype::Bf16 {
+        return weights
+            .kernels
+            .projection
+            .dense_bf16(
+                scope,
+                &plan,
+                output.buffer_bf16().map_err(error)?,
+                input,
+                buffer(weight)?,
+            )
+            .map_err(error);
+    }
+    return weights
+        .kernels
+        .projection
+        .dense_bf16_f32(scope, &plan, buffer(&output)?, input, buffer(weight)?)
+        .map_err(error);
+}
+
 /// Slot-decode twin of the verify [`record`]: the batched arena slot already holds every
 /// lane, so the fused GEMV reads the `[lanes, K]` slot in place and stores straight into
 /// the reshaped `[lanes, N]` output slot — the pack and unpack copies disappear.
@@ -188,6 +239,9 @@ pub(super) fn record_slots(
 ) -> Result<()> {
     if weights.constants.contains_key(&node.inputs[0]) {
         return Err(error("slot decode constant linear input"));
+    }
+    if let Ok(input) = arena.activation_bf16(node.inputs[0]) {
+        return record_slot_projection_bf16(scope, node, arena, weights, nvfp4, input);
     }
     let lanes = arena.lanes();
     let output = arena.activation(node.outputs[0]).map_err(error)?;
