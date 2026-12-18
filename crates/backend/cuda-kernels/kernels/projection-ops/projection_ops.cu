@@ -838,10 +838,15 @@ __device__ __forceinline__ float load_dense_f32<__half>(__half v) {
     return __half2float(v);
 }
 
-template <typename W>
+__device__ __forceinline__ void store_dense(float* out, float value) { *out = value; }
+__device__ __forceinline__ void store_dense(__nv_bfloat16* out, float value) {
+    *out = __float2bfloat16(value);
+}
+
+template <typename OutT, typename InT, typename W>
 __device__ void gemm_tiled_f32(
-    float* out,
-    const float* x,
+    OutT* out,
+    const InT* x,
     const W* w,
     int rows,
     int outputs,
@@ -854,11 +859,11 @@ __device__ void gemm_tiled_f32(
             const W* w_row = w + static_cast<size_t>(global_warp) * cols;
             float acc = 0.0f;
             for (int k = lane; k < cols; k += WARP_SIZE) {
-                acc += x[k] * load_dense_f32(w_row[k]);
+                acc += load_dense_f32(x[k]) * load_dense_f32(w_row[k]);
             }
             acc = warp_sum(acc);
             if (lane == 0) {
-                out[global_warp] = acc;
+                store_dense(out + global_warp, acc);
             }
         }
         return;
@@ -872,7 +877,9 @@ __device__ void gemm_tiled_f32(
     float acc = 0.0f;
     for (int k0 = 0; k0 < cols; k0 += TILE_K) {
         const int xk = k0 + tx;
-        sx[ty][tx] = (m < rows && xk < cols) ? x[static_cast<size_t>(m) * cols + xk] : 0.0f;
+        sx[ty][tx] = (m < rows && xk < cols)
+            ? load_dense_f32(x[static_cast<size_t>(m) * cols + xk])
+            : 0.0f;
         const int wn = blockIdx.x * TILE_N + ty;
         sw[ty][tx] = (wn < outputs && xk < cols) ? load_dense_f32(w[static_cast<size_t>(wn) * cols + xk]) : 0.0f;
         __syncthreads();
@@ -885,7 +892,7 @@ __device__ void gemm_tiled_f32(
         __syncthreads();
     }
     if (m < rows && n < outputs) {
-        out[static_cast<size_t>(m) * outputs + n] = acc;
+        store_dense(out + static_cast<size_t>(m) * outputs + n, acc);
     }
 }
 
@@ -894,6 +901,28 @@ __device__ void gemm_tiled_f32(
 extern "C" __global__ void proj_dense_bf16(
     float* out,
     const float* x,
+    const __nv_bfloat16* w,
+    int rows,
+    int outputs,
+    int cols
+) {
+    gemm_tiled_f32(out, x, w, rows, outputs, cols);
+}
+
+extern "C" __global__ void proj_dense_bf16_io(
+    __nv_bfloat16* out,
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* w,
+    int rows,
+    int outputs,
+    int cols
+) {
+    gemm_tiled_f32(out, x, w, rows, outputs, cols);
+}
+
+extern "C" __global__ void proj_dense_bf16_f32(
+    float* out,
+    const __nv_bfloat16* x,
     const __nv_bfloat16* w,
     int rows,
     int outputs,

@@ -30,12 +30,10 @@ use infer_core::Error;
 use infer_core::Result;
 use infer_core::TensorId;
 use infer_cuda_kernels::contract::{
-    Bf16, BinaryOp, Buffer, EmbeddingPlan, FusionNormBuffers, FusionNormPlan, FusionShape, Kernels,
-    NormBf16Buffers, NormBuffers, NormPlan, ProductBf16Buffers, ProductBuffers, Recording,
-    SplitPlan, UnaryOp,
+    Bf16, BinaryOp, Buffer, DenseKernel, DenseRowsPlan, EmbeddingPlan, FusionNormBuffers,
+    FusionNormPlan, FusionShape, Kernels, NormBf16Buffers, NormBuffers, NormPlan,
+    ProductBf16Buffers, ProductBuffers, Recording, SplitPlan, UnaryOp,
 };
-#[cfg(test)]
-use infer_cuda_kernels::contract::{DenseKernel, DenseRowsPlan};
 use infer_ir::{DataflowGraph, FusedRun, GateActivation, GatedProduct, TensorNode, TensorOp};
 use std::fmt::Display;
 
@@ -649,6 +647,42 @@ impl Capture<'_> {
     /// Width-1 and verification-width projection: per-lane input tensor.
     /// Prefill width 32 linear nodes never reach here; see `prefill_projection`.
     fn linear(&mut self, node: &TensorNode, output: &SlotMemory) -> Result<()> {
+        if let Ok(input) = self.arena.activation_bf16(node.inputs[0]) {
+            let weights = self
+                .weights
+                .projections
+                .get(&node.inputs[1])
+                .ok_or_else(|| error("missing projection"))?;
+            let w = weights
+                .dense()
+                .ok_or_else(|| error("BF16 linear requires dense BF16 weights"))?;
+            let plan = DenseRowsPlan {
+                kernel: DenseKernel::Compensated,
+                rows: 1,
+                outputs: output.len(),
+                columns: input.len(),
+            };
+            if output.dtype() == ActivationDtype::Bf16 {
+                return self
+                    .weights
+                    .kernels
+                    .projection
+                    .dense_bf16(
+                        self.scope,
+                        &plan,
+                        output.buffer_bf16().map_err(error)?,
+                        input,
+                        buffer(w)?,
+                    )
+                    .map_err(error);
+            }
+            return self
+                .weights
+                .kernels
+                .projection
+                .dense_bf16_f32(self.scope, &plan, buffer(output)?, input, buffer(w)?)
+                .map_err(error);
+        }
         let input = self.weights.constants.get(&node.inputs[0]).map_or_else(
             || self.arena.activation(node.inputs[0]).map_err(error),
             |value| Ok(value.buffer()),
