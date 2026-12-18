@@ -2508,3 +2508,85 @@ fn fatbin_projection_lm_head_parity() {
     assert_eq!(tok[0], exp_best_i32);
     assert_eq!(device.read(&d_ca).expect("ca")[0], exp_best_i32);
 }
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_embedding_bf16_matches_reference() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    let dim = 260;
+    let vocab = 6;
+    let weight: Vec<bf16> = (0..vocab * dim)
+        .map(|i| bf16::from_f32(idx_f32(i % 41).mul_add(0.1, -1.0)))
+        .collect();
+    let external = device
+        .upload(
+            (0..2 * dim)
+                .map(|i| 50.5 + idx_f32(i))
+                .collect::<Vec<f32>>(),
+        )
+        .expect("bf16 embedding external");
+    let d_weight = device
+        .upload(weight.clone())
+        .expect("bf16 embedding weight");
+    let single_meta = device.upload(vec![0i32, 3, 0, 0]).expect("single meta");
+    let override_meta = device.upload(vec![0i32, 4, 0, 1]).expect("override meta");
+    let batch_meta = device
+        .upload(vec![0i32, 2, 0, 0, 0, 4, 0, 1])
+        .expect("batch meta");
+    let single_out = device.zeros::<bf16>(dim).expect("bf16 embedding out");
+    let override_out = device
+        .zeros::<bf16>(dim)
+        .expect("bf16 embedding override out");
+    let batch_out = device
+        .zeros::<bf16>(2 * dim)
+        .expect("bf16 embedding batch out");
+    run_graph(&device, |rec| {
+        proj.embedding_bf16(
+            rec,
+            &EmbeddingPlan {
+                dimension: dim,
+                external: true,
+            },
+            single_out.bf16_buffer(),
+            d_weight.bf16_buffer(),
+            external.buffer().slice(0..dim)?,
+            single_meta.buffer(),
+        )?;
+        proj.embedding_bf16(
+            rec,
+            &EmbeddingPlan {
+                dimension: dim,
+                external: true,
+            },
+            override_out.bf16_buffer(),
+            d_weight.bf16_buffer(),
+            external.buffer().slice(dim..2 * dim)?,
+            override_meta.buffer(),
+        )?;
+        proj.embedding_batch_bf16(
+            rec,
+            &EmbeddingBatchPlan {
+                dimension: dim,
+                fields: 4,
+                tile: 256,
+            },
+            batch_out.bf16_buffer(),
+            d_weight.bf16_buffer(),
+            Some(external.buffer()),
+            batch_meta.buffer(),
+        )
+    })
+    .expect("bf16 embedding");
+    let single = device.read(&single_out).expect("read bf16 embedding");
+    let override_out = device.read(&override_out).expect("read bf16 override");
+    let batch = device.read(&batch_out).expect("read bf16 embedding batch");
+    assert_eq!(single, weight[3 * dim..4 * dim]);
+    for (col, value) in override_out.iter().enumerate() {
+        assert_eq!(*value, bf16::from_f32(50.5 + idx_f32(dim + col)));
+    }
+    assert_eq!(&batch[..dim], &weight[2 * dim..3 * dim]);
+    for (col, value) in batch[dim..].iter().enumerate() {
+        assert_eq!(*value, bf16::from_f32(50.5 + idx_f32(dim + col)));
+    }
+}

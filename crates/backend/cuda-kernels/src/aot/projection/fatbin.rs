@@ -30,7 +30,7 @@ use std::sync::{Arc, OnceLock};
 
 const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/projection-ops.fatbin"));
 
-const ENTRIES: [&str; 42] = [
+const ENTRIES: [&str; 44] = [
     "proj_pack_row",
     "proj_unpack_row",
     "proj_pack_three",
@@ -40,6 +40,8 @@ const ENTRIES: [&str; 42] = [
     "proj_swizzle_fp4_scales",
     "proj_embedding",
     "proj_embedding_batch",
+    "proj_embedding_bf16",
+    "proj_embedding_batch_bf16",
     "proj_last_rows",
     "proj_probe_input",
     "proj_update_metadata",
@@ -1302,6 +1304,97 @@ impl Projection for FatbinProjection {
                 Argument::buffer(metadata),
                 Argument::I32(idx(dim)?),
                 Argument::I32(i32::from(plan.external)),
+            ],
+        )
+    }
+
+    fn embedding_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &EmbeddingPlan,
+        out: Buffer<'_, Bf16>,
+        weight: Buffer<'_, Bf16>,
+        external: Buffer<'_, f32>,
+        metadata: Buffer<'_, i32>,
+    ) -> Result<()> {
+        let dim = plan.dimension;
+        if dim == 0 || !weight.len().is_multiple_of(dim) {
+            return Err(Error::invalid("embedding bf16 dimension"));
+        }
+        let _ = out.require("embedding bf16 out", dim)?;
+        if plan.external {
+            let _ = external.require("embedding bf16 external", dim)?;
+        }
+        require_min(metadata, "embedding bf16 metadata", EMBEDDING_META_MIN)?;
+        recording.retain(out);
+        recording.retain(weight);
+        recording.retain(external);
+        recording.retain(metadata);
+        let func = proj_function(self.ordinal, "proj_embedding_bf16")?;
+        let gx = u32_of(dim.div_ceil(THREADS_1D as usize))?;
+        record_3d(
+            recording,
+            &func,
+            (gx, 1, 1),
+            THREADS_1D,
+            false,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(weight),
+                Argument::buffer(external),
+                Argument::buffer(metadata),
+                Argument::I32(idx(dim)?),
+                Argument::I32(i32::from(plan.external)),
+            ],
+        )
+    }
+
+    fn embedding_batch_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &EmbeddingBatchPlan,
+        out: Buffer<'_, Bf16>,
+        weight: Buffer<'_, Bf16>,
+        external: Option<Buffer<'_, f32>>,
+        metadata: Buffer<'_, i32>,
+    ) -> Result<()> {
+        let EmbeddingBatchPlan {
+            dimension, fields, ..
+        } = *plan;
+        if dimension == 0
+            || fields < EMBEDDING_META_MIN
+            || !out.len().is_multiple_of(dimension)
+            || !weight.len().is_multiple_of(dimension)
+        {
+            return Err(Error::invalid("embedding bf16 batch geometry"));
+        }
+        let rows = out.len() / dimension;
+        require_min(metadata, "embedding bf16 batch metadata", rows * fields)?;
+        if let Some(ext) = external {
+            let _ = ext.require("embedding bf16 batch external", rows * dimension)?;
+            recording.retain(ext);
+        }
+        recording.retain(out);
+        recording.retain(weight);
+        recording.retain(metadata);
+        let func = proj_function(self.ordinal, "proj_embedding_batch_bf16")?;
+        let gx = u32_of(dimension.div_ceil(THREADS_1D as usize))?;
+        let gy = u32_of(rows)?;
+        record_3d(
+            recording,
+            &func,
+            (gx, gy, 1),
+            THREADS_1D,
+            false,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(weight),
+                Argument::Address(external.map_or(0, Buffer::address)),
+                Argument::buffer(metadata),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(dimension)?),
+                Argument::I32(idx(fields)?),
+                Argument::I32(i32::from(external.is_some())),
             ],
         )
     }

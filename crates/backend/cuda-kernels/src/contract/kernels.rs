@@ -275,6 +275,38 @@ pub trait Projection: Send + Sync {
         Err(unsupported("Projection::embedding"))
     }
 
+    /// BF16 embedding row with BF16 output; an external override is narrowed from F32.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn embedding_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &EmbeddingPlan,
+        out: Buffer<'_, Bf16>,
+        weight: Buffer<'_, Bf16>,
+        external: Buffer<'_, f32>,
+        metadata: Buffer<'_, i32>,
+    ) -> Result<()> {
+        let _ = (recording, plan, out, weight, external, metadata);
+        Err(unsupported("Projection::embedding_bf16"))
+    }
+
+    /// BF16 embedding batch rows with BF16 output; external overrides are narrowed from F32.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn embedding_batch_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &EmbeddingBatchPlan,
+        out: Buffer<'_, Bf16>,
+        weight: Buffer<'_, Bf16>,
+        external: Option<Buffer<'_, f32>>,
+        metadata: Buffer<'_, i32>,
+    ) -> Result<()> {
+        let _ = (recording, plan, out, weight, external, metadata);
+        Err(unsupported("Projection::embedding_batch_bf16"))
+    }
+
     /// Embedding rows of a whole metadata batch, taken from `external` where a row allows it.
     /// # Errors
     /// Fails when a buffer disagrees with the plan, or the launch is rejected.

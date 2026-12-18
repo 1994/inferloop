@@ -714,16 +714,32 @@ impl Capture<'_> {
                 .embeddings
                 .get(&node.inputs[0])
                 .ok_or_else(|| error("missing device embedding"))?;
-            record_embedding(
-                self.scope,
-                &self.weights.kernels,
-                &EmbeddingPlan {
-                    dimension,
-                    external: true,
-                },
-                (buffer(output)?, buffer(weight)?),
-                (self.external, self.metadata),
-            )?;
+            let plan = EmbeddingPlan {
+                dimension,
+                external: true,
+            };
+            if output.dtype() == ActivationDtype::Bf16 {
+                self.weights
+                    .kernels
+                    .projection
+                    .embedding_bf16(
+                        self.scope,
+                        &plan,
+                        output.buffer_bf16().map_err(error)?,
+                        buffer(weight)?,
+                        self.external,
+                        self.metadata,
+                    )
+                    .map_err(error)?;
+            } else {
+                record_embedding(
+                    self.scope,
+                    &self.weights.kernels,
+                    &plan,
+                    (buffer(output)?, buffer(weight)?),
+                    (self.external, self.metadata),
+                )?;
+            }
         }
         Ok(())
     }

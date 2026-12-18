@@ -440,6 +440,51 @@ extern "C" __global__ void proj_embedding_batch(
     }
 }
 
+extern "C" __global__ void proj_embedding_bf16(
+    __nv_bfloat16* out,
+    const __nv_bfloat16* weight,
+    const float* external,
+    const int* metadata,
+    int dim,
+    int allow_override
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= dim) {
+        return;
+    }
+    if (allow_override != 0 && metadata[3] == 1) {
+        out[c] = __float2bfloat16(external[c]);
+    } else {
+        const int token = metadata[1];
+        out[c] = weight[static_cast<size_t>(token) * dim + c];
+    }
+}
+
+extern "C" __global__ void proj_embedding_batch_bf16(
+    __nv_bfloat16* out,
+    const __nv_bfloat16* weight,
+    const float* external,
+    const int* metadata,
+    int rows,
+    int dim,
+    int fields,
+    int has_external
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r = blockIdx.y;
+    if (r >= rows || c >= dim) {
+        return;
+    }
+    const size_t out_idx = static_cast<size_t>(r) * dim + c;
+    const int meta_base = r * fields;
+    if (has_external != 0 && metadata[meta_base + 3] == 1) {
+        out[out_idx] = __float2bfloat16(external[out_idx]);
+    } else {
+        const int token = metadata[meta_base + 1];
+        out[out_idx] = weight[static_cast<size_t>(token) * dim + c];
+    }
+}
+
 extern "C" __global__ void proj_last_rows(
     float* out,
     const float* rows_buf,
