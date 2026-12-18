@@ -3,10 +3,10 @@
 use super::core_module::{CoreEntries, ModuleCache, idx, load_cached, record_3d, u32_of};
 use super::runtime::Argument;
 use crate::contract::attention::{
-    AppendBuffers, Attention, DecodeBuffers, DecodePlan, DenseBuffers, DensePlan, GROUPED_ROWS,
-    KvBuffers, KvCache, LanesAppendPlan, LanesDecodePlan, Partials, PooledAppendBuffers,
-    PooledDecodeBuffers, PooledPlan, PrefillAppendPlan, PrefillDecodePlan, STACKED_LANE_ROWS,
-    STACKED_ROWS, SplitDecodePlan, VERIFY_LANES, VerifyDecodeBuffers,
+    AppendBf16Buffers, AppendBuffers, Attention, DecodeBuffers, DecodePlan, DenseBuffers,
+    DensePlan, GROUPED_ROWS, KvBuffers, KvCache, LanesAppendPlan, LanesDecodePlan, Partials,
+    PooledAppendBuffers, PooledDecodeBuffers, PooledPlan, PrefillAppendPlan, PrefillDecodePlan,
+    STACKED_LANE_ROWS, STACKED_ROWS, SplitDecodePlan, VERIFY_LANES, VerifyDecodeBuffers,
 };
 use crate::contract::buffer::Buffer;
 use crate::contract::catalog::CANONICAL_MAX_HEAD_DIM;
@@ -35,9 +35,10 @@ const FMT_FP8: i32 = 1;
 const FMT_F16: i32 = 2;
 const FMT_BF16: i32 = 3;
 
-const ENTRIES: [&str; 13] = [
+const ENTRIES: [&str; 14] = [
     "attn_append",
     "attn_append_prefill",
+    "attn_append_prefill_bf16",
     "attn_append_lanes",
     "attn_dense",
     "attn_decode_paged",
@@ -472,6 +473,56 @@ impl Attention for FatbinAttention {
         recording.retain(buffers.table);
         let entries = attention_entries(self.ordinal)?;
         let function = entries.function("attn_append_prefill")?;
+        let blocks = u32_of((plan.lanes * kv_heads * dim).div_ceil(THREADS as usize))?;
+        record_3d(
+            recording,
+            function,
+            (blocks, 1, 1),
+            THREADS,
+            false,
+            vec![
+                keys_arg,
+                values_arg,
+                Argument::buffer(buffers.keys),
+                Argument::buffer(buffers.values),
+                Argument::buffer(buffers.metadata),
+                Argument::buffer(buffers.table),
+                Argument::I32(idx(plan.lanes)?),
+                Argument::I32(idx(kv_heads)?),
+                Argument::I32(idx(capacity)?),
+                Argument::I32(idx(dim)?),
+                Argument::F32(buffers.cache.scales[0]),
+                Argument::F32(buffers.cache.scales[1]),
+                Argument::I32(idx(plan.block)?),
+                Argument::I32(fmt),
+            ],
+        )
+    }
+
+    fn append_prefill_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: PrefillAppendPlan,
+        buffers: AppendBf16Buffers<'_>,
+    ) -> Result<()> {
+        let kv_heads = buffers.cache.groups;
+        let dim = buffers.cache.dim;
+        if plan.lanes == 0 || plan.block == 0 || kv_heads == 0 || dim == 0 {
+            return Err(Error::invalid("append bf16 prefill plan invalid"));
+        }
+        let _ = buffers
+            .keys
+            .require("append bf16 prefill keys", plan.lanes * kv_heads * dim)?;
+        let _ = buffers
+            .values
+            .require("append bf16 prefill values", plan.lanes * kv_heads * dim)?;
+        let (keys_arg, values_arg, fmt, capacity) = retain_kv(recording, buffers.cache)?;
+        recording.retain(buffers.keys);
+        recording.retain(buffers.values);
+        recording.retain(buffers.metadata);
+        recording.retain(buffers.table);
+        let entries = attention_entries(self.ordinal)?;
+        let function = entries.function("attn_append_prefill_bf16")?;
         let blocks = u32_of((plan.lanes * kv_heads * dim).div_ceil(THREADS as usize))?;
         record_3d(
             recording,

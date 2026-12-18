@@ -146,6 +146,16 @@ pub struct AppendBuffers<'a> {
     pub table: Buffer<'a, i32>,
 }
 
+/// BF16 activation keys/values to append into a cache.
+#[derive(Clone, Copy, Debug)]
+pub struct AppendBf16Buffers<'a> {
+    pub cache: KvCache<'a>,
+    pub keys: Buffer<'a, Bf16>,
+    pub values: Buffer<'a, Bf16>,
+    pub metadata: Buffer<'a, i32>,
+    pub table: Buffer<'a, i32>,
+}
+
 /// One launch's cache read.
 #[derive(Clone, Copy, Debug)]
 pub struct DecodeBuffers<'a> {
@@ -341,6 +351,19 @@ pub trait Attention: Send + Sync {
     ) -> Result<()> {
         let _ = (recording, plan, buffers);
         Err(unsupported("Attention::append_prefill"))
+    }
+
+    /// Append BF16 activation keys/values for a prefill chunk.
+    /// # Errors
+    /// Fails when the plan or buffers are invalid, or the launch is rejected.
+    fn append_prefill_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: PrefillAppendPlan,
+        buffers: AppendBf16Buffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, plan, buffers);
+        Err(unsupported("Attention::append_prefill_bf16"))
     }
 
     /// Append every lane of a pool in one launch.
