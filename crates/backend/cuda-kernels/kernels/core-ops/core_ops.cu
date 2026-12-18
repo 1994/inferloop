@@ -667,6 +667,74 @@ __global__ void core_rms_norm_warp(
     }
 }
 
+__global__ void core_rms_norm_bf16(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ weight,
+    const __nv_bfloat16* __restrict__ gate,
+    int rows,
+    int dim,
+    int gated,
+    float eps,
+    float offset) {
+    __shared__ float s_sum[WARPS_PER_BLOCK];
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= rows) {
+        return;
+    }
+    const int64_t base = static_cast<int64_t>(row) * dim;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int stride = static_cast<int>(blockDim.x);
+    float acc = 0.0f;
+    for (int col = tid; col < dim; col += stride) {
+        const float v = __bfloat162float(x[base + col]);
+        acc += v * v;
+    }
+    const float total = block_sum(acc, s_sum);
+    const float inv = rsqrtf(total / static_cast<float>(dim) + eps);
+    for (int col = tid; col < dim; col += stride) {
+        float val = __bfloat162float(x[base + col]) * inv * (weight[col] + offset);
+        if (gated != 0) {
+            val *= silu_f32(__bfloat162float(gate[base + col]));
+        }
+        out[base + col] = __float2bfloat16(val);
+    }
+}
+
+__global__ void core_rms_norm_warp_bf16(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ weight,
+    const __nv_bfloat16* __restrict__ gate,
+    int rows,
+    int dim,
+    int gated,
+    float eps,
+    float offset) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & (WARP_SIZE - 1);
+    const int warps_per_cta = static_cast<int>(blockDim.x) >> 5;
+    const int row = static_cast<int>(blockIdx.x) * warps_per_cta + warp;
+    if (row >= rows) {
+        return;
+    }
+    const int64_t base = static_cast<int64_t>(row) * dim;
+    float acc = 0.0f;
+    for (int col = lane; col < dim; col += WARP_SIZE) {
+        const float v = __bfloat162float(x[base + col]);
+        acc += v * v;
+    }
+    const float total = warp_sum(acc);
+    const float inv = rsqrtf(total / static_cast<float>(dim) + eps);
+    for (int col = lane; col < dim; col += WARP_SIZE) {
+        float val = __bfloat162float(x[base + col]) * inv * (weight[col] + offset);
+        if (gated != 0) {
+            val *= silu_f32(__bfloat162float(gate[base + col]));
+        }
+        out[base + col] = __float2bfloat16(val);
+    }
+}
+
 __global__ void core_rms_norm_rope(
     float* out,
     const float* x,

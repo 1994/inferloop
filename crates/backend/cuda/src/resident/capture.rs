@@ -31,7 +31,7 @@ use infer_core::Result;
 use infer_core::TensorId;
 use infer_cuda_kernels::contract::{
     Bf16, BinaryOp, Buffer, EmbeddingPlan, FusionNormBuffers, FusionNormPlan, FusionShape, Kernels,
-    NormBuffers, NormPlan, ProductBuffers, Recording, SplitPlan, UnaryOp,
+    NormBf16Buffers, NormBuffers, NormPlan, ProductBuffers, Recording, SplitPlan, UnaryOp,
 };
 #[cfg(test)]
 use infer_cuda_kernels::contract::{DenseKernel, DenseRowsPlan};
@@ -814,20 +814,43 @@ impl Capture<'_> {
         // Match the established full serving pool even when fewer slots fit.
         let normalization_heads = self.normalization_heads(heads)?;
         let layout = layout(dimension, normalization_heads);
+        let plan = NormPlan {
+            layout,
+            rows: heads,
+            dimension,
+            gated,
+            epsilon,
+            offset,
+            occupancy: options.occupancy_hint(),
+        };
+        if output.dtype() == ActivationDtype::Bf16 {
+            let gate = if gated {
+                self.input_buffer_bf16(node.inputs[1])?
+            } else {
+                self.input_buffer_bf16(node.inputs[0])?
+            };
+            self.weights
+                .kernels
+                .norm
+                .norm_bf16(
+                    self.scope,
+                    &plan,
+                    NormBf16Buffers {
+                        out: output.buffer_bf16().map_err(error)?,
+                        x: self.input_buffer_bf16(node.inputs[0])?,
+                        weight: self.input_buffer(node.inputs[if gated { 2 } else { 1 }])?,
+                        gate,
+                    },
+                )
+                .map_err(error)?;
+            return Ok(());
+        }
         self.weights
             .kernels
             .norm
             .norm(
                 self.scope,
-                &NormPlan {
-                    layout,
-                    rows: heads,
-                    dimension,
-                    gated,
-                    epsilon,
-                    offset,
-                    occupancy: options.occupancy_hint(),
-                },
+                &plan,
                 NormBuffers {
                     out: buffer(output)?,
                     x: self.input_buffer(node.inputs[0])?,
