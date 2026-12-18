@@ -2238,7 +2238,7 @@ pub(super) fn dispatch32(node: &TensorNode, weights: &ProgramWeights) -> Dispatc
 }
 
 /// A BF16 readout gets a private F32 allocation filled by a widen tail graph.
-fn take_readout(
+pub(super) fn take_readout(
     device: &CudaDevice,
     arena: &ActivationArena,
     id: Option<TensorId>,
@@ -2255,7 +2255,7 @@ fn take_readout(
     memory.allocation()
 }
 
-fn readout_graph<'a>(
+pub(super) fn readout_graph<'a>(
     device: &CudaDevice,
     weights: &ProgramWeights,
     entries: &[(&'a ActivationArena, TensorId, &'a Allocation<f32>)],
