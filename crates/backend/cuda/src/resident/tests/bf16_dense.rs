@@ -1,6 +1,7 @@
 //! BF16 dense projection capture/replay fixture.
 use super::batch::{fixture, id};
 use crate::AttentionProfile;
+use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::CudaDevice;
 use crate::device::asynchronous::block_on;
 use crate::diagnostics::GraphProfileScope;
@@ -12,12 +13,13 @@ use crate::resident::attention_decode;
 use crate::resident::batch_projection;
 use crate::resident::buffers::buffer;
 use crate::resident::capture::{Capture, CaptureMode};
+use crate::resident::shaped::{Shaped, StateTensor};
 use crate::resident::{
     ActivationArena, NarrowElement, ProgramWeights, PromptScratchRegistry, nvfp4_gemm,
 };
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use infer_ir::{
-    DType as IrDType, DeviceTimingMode, TensorNode, TensorOp, TensorSpec, TensorStorage,
+    DType as IrDType, DeviceTimingMode, StateKind, TensorNode, TensorOp, TensorSpec, TensorStorage,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -279,5 +281,127 @@ fn bf16_dense_record_program_matches_reference() -> TestResult {
             }
         }
     }
+    Ok(())
+}
+
+const HEADS: usize = 4;
+const KV_HEADS: usize = 4;
+const DIM: usize = 64;
+const CAPACITY: usize = 128;
+
+fn attention_fixture_graph() -> TestResult<infer_ir::DataflowGraph> {
+    let mut graph = infer_ir::DataflowGraph::default();
+    for (index, shape, storage) in [
+        (1u64, vec![HEADS * DIM], TensorStorage::Activation),
+        (2, vec![KV_HEADS * DIM], TensorStorage::Activation),
+        (3, vec![KV_HEADS * DIM], TensorStorage::Activation),
+        (4, vec![HEADS * DIM], TensorStorage::Activation),
+        (
+            5,
+            vec![KV_HEADS, CAPACITY, DIM],
+            TensorStorage::State {
+                layer: 0,
+                kind: StateKind::AttentionKv,
+            },
+        ),
+    ] {
+        graph.tensors.push(TensorSpec {
+            id: infer_core::TensorId::new(index)?,
+            shape,
+            dtype: IrDType::F32,
+            storage,
+        });
+    }
+    for (index, output) in [(2u64, 2u64), (3, 3)] {
+        graph.nodes.push(TensorNode {
+            id: infer_core::OpId::new(index)?,
+            layer: None,
+            op: TensorOp::Add,
+            inputs: vec![infer_core::TensorId::new(1)?, infer_core::TensorId::new(1)?],
+            outputs: vec![infer_core::TensorId::new(output)?],
+            states: Vec::new(),
+        });
+    }
+    graph.nodes.push(TensorNode {
+        id: infer_core::OpId::new(1)?,
+        layer: None,
+        op: TensorOp::Attention {
+            query_heads: HEADS,
+            kv_heads: KV_HEADS,
+            head_dim: DIM,
+            window: None,
+            bias: None,
+            sinks: false,
+            bidirectional: false,
+            scale: None,
+            sparse: None,
+        },
+        inputs: vec![
+            infer_core::TensorId::new(1)?,
+            infer_core::TensorId::new(2)?,
+            infer_core::TensorId::new(3)?,
+        ],
+        outputs: vec![infer_core::TensorId::new(4)?],
+        states: vec![infer_core::TensorId::new(5)?],
+    });
+    graph.hidden = Some(infer_core::TensorId::new(4)?);
+    graph.input = Some(infer_core::TensorId::new(1)?);
+    Ok(graph)
+}
+
+#[test]
+#[ignore = "cuda-device: BF16 dense attention capture"]
+fn bf16_dense_attention_capture_replays() -> TestResult {
+    let device = CudaDevice::new(0)?;
+    let fixture = Fixture::new(&device, [1, 5, 32])?;
+    let graph = attention_fixture_graph()?;
+    let mut arena =
+        ActivationArena::new_with_dtype(&device, &graph, 1 << 22, ActivationDtype::Bf16)?;
+    let zeros = device.runtime().zeros::<bf16>(HEADS * DIM)?;
+    device.runtime().enqueue(|transfers| {
+        transfers.copy(
+            arena.activation_bf16(infer_core::TensorId::new(1)?)?,
+            zeros.bf16_buffer(),
+        )
+    })?;
+    let state_id = infer_core::TensorId::new(5)?;
+    let mut states = BTreeMap::from([(
+        state_id,
+        vec![
+            StateTensor::F32(Shaped::zeros(&device, vec![KV_HEADS, CAPACITY, DIM])?),
+            StateTensor::F32(Shaped::zeros(&device, vec![KV_HEADS, CAPACITY, DIM])?),
+        ],
+    )]);
+    let mut fp8_states = BTreeMap::new();
+    let metadata = device.runtime().zeros::<i32>(4)?;
+    let table = device.runtime().zeros::<i32>(CAPACITY / KV_BLOCK_TOKENS)?;
+    let external = device.runtime().zeros::<f32>(HEADS * DIM)?;
+    let mut nvfp4 = nvfp4_gemm::Workspace::new(&device, &graph, &fixture.weights, &[])?;
+    let mut attention = attention_decode::Workspace::new(&device, &graph, CAPACITY)?;
+    let mut fusion = None;
+    let captured = device.tile().capture(|scope| {
+        let mut capture = Capture {
+            scope,
+            device: &device,
+            arena: &mut arena,
+            weights: &fixture.weights,
+            nvfp4: &mut nvfp4,
+            attention: &mut attention,
+            states: &mut states,
+            fp8_states: &mut fp8_states,
+            metadata: buffer(&metadata)?,
+            table: buffer(&table)?,
+            external: buffer(&external)?,
+            capacity: CAPACITY,
+            fusion: &mut fusion,
+            mode: CaptureMode::Flat,
+        };
+        capture.record_program(&graph, false, None)
+    })?;
+    block_on(device.tile().run(captured.launch()))?;
+    let output: Vec<bf16> =
+        device.read_buffer(arena.activation_bf16(infer_core::TensorId::new(4)?)?)?;
+    assert_eq!(output.len(), HEADS * DIM);
+    assert!(output.iter().all(|value| value.to_f32().is_finite()));
     Ok(())
 }
