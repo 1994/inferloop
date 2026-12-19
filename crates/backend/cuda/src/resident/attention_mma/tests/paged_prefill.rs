@@ -437,9 +437,9 @@ fn fp8_causal_window_reference(
                     let kv = f64::from(fp8_decode(k[k_base + d].0)) * f64::from(key_scale);
                     dot = f64::mul_add(qv, kv, dot);
                 }
-                let scaled = dot * inv_sqrt_d;
-                max_score = max_score.max(scaled);
-                scores.push((kv_pos, scaled));
+                let logit = dot * inv_sqrt_d;
+                max_score = max_score.max(logit);
+                scores.push((kv_pos, logit));
             }
             let mut sum_exp = 0.0f64;
             for (_, s) in &mut scores {
@@ -545,14 +545,19 @@ fn verify_fp8_case(device: &CudaDevice, case: Case, scales: [f32; 2]) -> Result<
     let legacy_actual = device.runtime().read(&legacy_out)?;
     let expected =
         fp8_causal_window_reference(&q_host, &k_host, &v_host, &table_host, scales, case);
+    assert_fp8_parity(case, &paged_actual, &legacy_actual, &expected);
+    Ok(())
+}
+
+fn assert_fp8_parity(case: Case, paged_actual: &[f32], legacy_actual: &[f32], expected: &[f64]) {
     let row_elems = case.heads * case.dim;
     let mut max_vs_ref = 0.0f64;
     let mut max_vs_legacy = 0.0f32;
     let mut worst = (0usize, 0.0f32, 0.0f32, 0.0f64);
     for (idx, ((&got, &leg), &want)) in paged_actual
         .iter()
-        .zip(&legacy_actual)
-        .zip(&expected)
+        .zip(legacy_actual)
+        .zip(expected)
         .enumerate()
     {
         assert!(
@@ -595,7 +600,6 @@ fn verify_fp8_case(device: &CudaDevice, case: Case, scales: [f32; 2]) -> Result<
         case.dim,
         case.window,
     );
-    Ok(())
 }
 
 #[test]

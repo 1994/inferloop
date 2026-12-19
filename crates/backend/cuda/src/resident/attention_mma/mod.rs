@@ -8,7 +8,9 @@ use super::attention_oxide::{Geometry, owners};
 use super::capture;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::{CudaDevice, device_error};
-use crate::kernel_source::runtime::{Argument, Function, LaunchSpec, flashinfer_prefill_image};
+use crate::kernel_source::runtime::{
+    Argument, Function, LaunchSpec, Module, flashinfer_prefill_image,
+};
 use catalog::Variant;
 use infer_core::digest::lower_hex;
 use infer_core::{Error, Result};
@@ -69,6 +71,42 @@ struct PagedFp8Kernels {
     finish_scaled: Arc<Function>,
     prefill_d128: Arc<Function>,
     prefill_d256: Arc<Function>,
+}
+
+impl PagedFp8Kernels {
+    fn load(
+        module: &Module,
+        arithmetic: Arithmetic,
+        supports_fp8_mma: bool,
+    ) -> Result<Option<Self>> {
+        if arithmetic != Arithmetic::Bf16 || !supports_fp8_mma {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            prepare_q: Arc::new(module.function("prepare_fi_q_fp8").map_err(device_error)?),
+            finish_scaled: Arc::new(
+                module
+                    .function("finish_fi_bf16_scaled")
+                    .map_err(device_error)?,
+            ),
+            prefill_d128: Arc::new(
+                module
+                    .function_with_shared_memory(
+                        "fi_prefill_paged_fp8_d128",
+                        catalog::SMEM_FP8_D128_BYTES,
+                    )
+                    .map_err(device_error)?,
+            ),
+            prefill_d256: Arc::new(
+                module
+                    .function_with_shared_memory(
+                        "fi_prefill_paged_fp8_d256",
+                        catalog::SMEM_FP8_D256_BYTES,
+                    )
+                    .map_err(device_error)?,
+            ),
+        }))
+    }
 }
 
 pub struct Support {
@@ -165,25 +203,7 @@ impl Support {
             Arithmetic::F16 => None,
         };
         let supports_fp8_mma = device.target().supports_compute(DType::Fp8E4M3);
-        let paged_fp8 = match (arithmetic, supports_fp8_mma) {
-            (Arithmetic::Bf16, true) => Some(PagedFp8Kernels {
-                prepare_q: Arc::new(module.function("prepare_fi_q_fp8").map_err(device_error)?),
-                finish_scaled: Arc::new(
-                    module
-                        .function("finish_fi_bf16_scaled")
-                        .map_err(device_error)?,
-                ),
-                prefill_d128: load_prefill(
-                    "fi_prefill_paged_fp8_d128",
-                    catalog::SMEM_FP8_D128_BYTES,
-                )?,
-                prefill_d256: load_prefill(
-                    "fi_prefill_paged_fp8_d256",
-                    catalog::SMEM_FP8_D256_BYTES,
-                )?,
-            }),
-            _ => None,
-        };
+        let paged_fp8 = PagedFp8Kernels::load(&module, arithmetic, supports_fp8_mma)?;
         let sms = device.profile()?.multiprocessors;
         Ok(Self {
             arithmetic,
