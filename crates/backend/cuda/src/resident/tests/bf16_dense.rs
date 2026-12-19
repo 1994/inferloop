@@ -578,3 +578,114 @@ fn bf16_dense_readout_widen_graph_matches_reference() -> TestResult {
     }
     Ok(())
 }
+
+fn check_bf16_norm_reference(host: &[bf16], got: &[bf16]) {
+    let dimension = f32::from(u16::try_from(host.len()).expect("norm dimension"));
+    let mean = host
+        .iter()
+        .map(|value| value.to_f32() * value.to_f32())
+        .sum::<f32>()
+        / dimension;
+    let inverse = (mean + 1e-6).sqrt().recip();
+    for (actual, value) in got.iter().zip(host) {
+        let want = value.to_f32() * inverse;
+        assert!(
+            (actual.to_f32() - want).abs() <= 0.05,
+            "bf16 norm: {} vs {}",
+            actual.to_f32(),
+            want
+        );
+    }
+}
+
+#[test]
+#[ignore = "cuda-device: BF16 dense norm capture"]
+fn bf16_dense_norm_capture_matches_reference() -> TestResult {
+    const DIM: usize = 64;
+    let device = CudaDevice::new(0)?;
+    let mut fixture = Fixture::new(&device, [1, 5, 32])?;
+    let input = infer_core::TensorId::new(1)?;
+    let weight = infer_core::TensorId::new(2)?;
+    let output = infer_core::TensorId::new(3)?;
+    fixture
+        .weights
+        .constants
+        .insert(weight, device.runtime().upload(vec![1.0f32; DIM])?);
+    let graph = infer_ir::DataflowGraph {
+        tensors: vec![
+            TensorSpec {
+                id: input,
+                shape: vec![DIM],
+                dtype: IrDType::F32,
+                storage: TensorStorage::Activation,
+            },
+            TensorSpec {
+                id: weight,
+                shape: vec![DIM],
+                dtype: IrDType::F32,
+                storage: TensorStorage::Weight {
+                    slot: "norm".into(),
+                },
+            },
+            TensorSpec {
+                id: output,
+                shape: vec![DIM],
+                dtype: IrDType::F32,
+                storage: TensorStorage::Activation,
+            },
+        ],
+        nodes: vec![TensorNode {
+            id: infer_core::OpId::new(1)?,
+            layer: None,
+            op: TensorOp::Norm {
+                head_dim: DIM,
+                epsilon: 1e-6,
+                offset: 0.0,
+            },
+            inputs: vec![input, weight],
+            outputs: vec![output],
+            states: Vec::new(),
+        }],
+        hidden: Some(output),
+        input: Some(input),
+        ..Default::default()
+    };
+    let mut arena =
+        ActivationArena::new_with_dtype(&device, &graph, 1 << 20, ActivationDtype::Bf16)?;
+    let host: Vec<bf16> = values(DIM, 9).into_iter().map(bf16::from_f32).collect();
+    let source = device.runtime().upload(host.clone())?;
+    device
+        .runtime()
+        .enqueue(|transfers| transfers.copy(arena.activation_bf16(input)?, source.bf16_buffer()))?;
+    let metadata = device.runtime().upload(vec![0i32, 1, 0, 0])?;
+    let table = device.runtime().zeros::<i32>(1)?;
+    let external = device.runtime().zeros::<f32>(DIM)?;
+    let mut states = BTreeMap::new();
+    let mut fp8_states = BTreeMap::new();
+    let mut nvfp4 = nvfp4_gemm::Workspace::new(&device, &graph, &fixture.weights, &[])?;
+    let mut attention = attention_decode::Workspace::new(&device, &graph, 64)?;
+    let mut fusion = None;
+    let captured = device.tile().capture(|scope| {
+        let mut capture = Capture {
+            scope,
+            device: &device,
+            arena: &mut arena,
+            weights: &fixture.weights,
+            nvfp4: &mut nvfp4,
+            attention: &mut attention,
+            states: &mut states,
+            fp8_states: &mut fp8_states,
+            metadata: buffer(&metadata)?,
+            table: buffer(&table)?,
+            external: buffer(&external)?,
+            capacity: 64,
+            fusion: &mut fusion,
+            mode: CaptureMode::Flat,
+        };
+        capture.record_program(&graph, false, None)
+    })?;
+    block_on(device.tile().run(captured.launch()))?;
+    let got: Vec<bf16> = device.read_buffer(arena.activation_bf16(output)?)?;
+    check_bf16_norm_reference(&host, &got);
+    Ok(())
+}
