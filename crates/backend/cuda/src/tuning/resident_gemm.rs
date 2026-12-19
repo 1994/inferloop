@@ -13,10 +13,10 @@ use super::search::{self, Protocol, Record};
 use super::store::TuningStore;
 #[cfg(test)]
 use super::store::machine_table_path;
+use crate::constants::FP4_MMA_MIN_ROWS;
 use crate::constants::NVFP4_GROUP_SIZE;
 use crate::constants::NVFP4_QUANT_CODES_TILE;
 use crate::constants::NVFP4_QUANT_SCALES_TILE;
-use crate::constants::PREFILL_LANES;
 use crate::device::vendor_fp8::nvfp4::ModelCache;
 use crate::kernel_source::identity;
 use crate::kernel_source::jit::JitOptions;
@@ -50,7 +50,7 @@ pub use swiglu::Entry as SwigluEntry;
 /// Bump when quantization, arithmetic or the paired measurement protocol changes.
 /// Name of this family's records in the tuning table.
 pub(crate) const FAMILY: &str = "resident_gemm";
-const KERNEL_SCHEMA: &str = "cutile0.4-nvfp4-v3:search-ab:confirm-ba:block16-e4m3:quant512:mma-k256:f32:full-output:alpha1/(wg*xs):tile-m128";
+const KERNEL_SCHEMA: &str = "cutile0.4-nvfp4-v4:search-ab:confirm-ba:block16-e4m3:quant512:mma-m16n8k64:f32:full-output:alpha1/(wg*xs):tile-m128:gemv-m8";
 const ACTIVATION_MODE: &str = "nvfp4-w4a4-block16";
 
 /// Rows processed by one prompt activation quantization block.
@@ -375,9 +375,9 @@ impl GemmConfig {
             tile: self.tile(),
         };
         let inverse = 1.0 / (global * scale);
-        // Prompt rows decode both operands to BF16 and reduce on tensor cores; verify lanes and
-        // backends without the MMA kernel keep the scalar tiled path.
-        if out.rows >= PREFILL_LANES {
+        // Narrow batches (`M <= 8`) use vectorized multi-row GEMV; wider batches use native
+        // block-scaled FP4 MMA (or BF16-decoded WMMA when unaligned).
+        if out.rows >= FP4_MMA_MIN_ROWS {
             match contract.projection.gemm_fp4_mma(
                 scope,
                 &plan,

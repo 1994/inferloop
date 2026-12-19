@@ -9,7 +9,8 @@ use super::catalog::{
     PROJECTION_BF16_GEMV, PROJECTION_BF16_MMA, PROJECTION_BF16_NARROW, PROJECTION_FP8_BLOCK_NATIVE,
     PROJECTION_FP8_BLOCK_WMMA, PROJECTION_FP8_CHANNEL_CUBLASLT, PROJECTION_FP8_CHANNEL_MMA,
     PROJECTION_FP8_GEMV_NATIVE, PROJECTION_FP8_GEMV_SOFTWARE, PROJECTION_NVFP4_CUBLASLT,
-    PROJECTION_NVFP4_MMA, SPARSE_ATTENTION_FLASHINFER_QSA, SPARSE_ATTENTION_PAGED,
+    PROJECTION_NVFP4_GEMV, PROJECTION_NVFP4_MMA, SPARSE_ATTENTION_FLASHINFER_QSA,
+    SPARSE_ATTENTION_PAGED,
 };
 use infer_core::{Error, Result};
 use infer_ir::kernel_catalog::{
@@ -208,6 +209,11 @@ pub const COMPATIBILITY: &[CompatibilityRow] = &[
         family: "nvfp4_gemm",
         recipe: "nvfp4",
         cells: &[&PROJECTION_NVFP4_CUBLASLT, &PROJECTION_NVFP4_MMA],
+    },
+    CompatibilityRow::Cells {
+        family: "nvfp4_gemv",
+        recipe: "nvfp4",
+        cells: &[&PROJECTION_NVFP4_GEMV],
     },
     CompatibilityRow::Cells {
         family: "flashinfer_prefill",

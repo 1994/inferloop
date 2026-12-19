@@ -1,6 +1,7 @@
 //! Driver-only multi-arch fatbin implementation of [`Projection`] and eager `aot::ops` helpers.
 use super::super::core_module::{
-    ModuleCache, idx, launch_direct_on_stream, load_cached, record_3d, record_kernel, u32_of,
+    CoreEntries, ModuleCache, idx, launch_direct_on_stream, load_cached, record_3d, record_kernel,
+    u32_of,
 };
 use super::super::driver::Function;
 use super::super::runtime::{
@@ -31,7 +32,7 @@ use std::sync::{Arc, OnceLock};
 
 const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/projection-ops.fatbin"));
 
-const ENTRIES: [&str; 49] = [
+const ENTRIES: [&str; 55] = [
     "proj_pack_row",
     "proj_unpack_row",
     "proj_pack_three",
@@ -77,8 +78,14 @@ const ENTRIES: [&str; 49] = [
     "proj_gemv_fp8_m1",
     "proj_gemv_fp8_m8",
     "proj_nvfp4_w4a32",
+    "proj_gemv_fp4_m1",
+    "proj_gemv_fp4_m4",
+    "proj_gemv_fp4_m8",
     "proj_gemm_fp4",
     "proj_gemm_fp4_mma",
+    "proj_gemm_fp4_mma_m16",
+    "proj_gemm_fp4_mma_m32",
+    "proj_gemm_fp4_mma_m64",
     "proj_gemm_swiglu_fp4",
     "proj_grouped_int",
 ];
@@ -174,6 +181,57 @@ const FP4_MMA_ROWS: usize = 128;
 /// Outputs one `proj_gemm_fp4_mma` block covers.
 const FP4_MMA_OUTPUTS: usize = 64;
 const FP4_MMA_THREADS: u32 = 256;
+/// Output rows per CTA for vectorized `proj_gemv_fp4_*`.
+const GEMV_FP4_WARPS: usize = 4;
+const GEMV_FP4_THREADS: u32 = 128;
+const GEMV_FP4_M4_MAX_ROWS: usize = 4;
+const GEMV_FP4_MAX_ROWS: usize = 8;
+const GEMV_FP4_COL_ALIGN: usize = 32;
+const FP4_SCALE_PAIR_ALIGN: u64 = 2;
+/// Native Blackwell block-scaled FP4 MMA tile geometry and dispatch thresholds.
+const FP4_MMA_M16_ROWS: usize = 16;
+const FP4_MMA_M16_OUTPUTS: usize = 64;
+const FP4_MMA_M16_THREADS: u32 = 128;
+const FP4_MMA_M16_MAX_ROWS: usize = 24;
+const FP4_MMA_M32_ROWS: usize = 32;
+const FP4_MMA_M32_OUTPUTS: usize = 64;
+const FP4_MMA_M32_THREADS: u32 = 128;
+const FP4_MMA_M64_ROWS: usize = 64;
+const FP4_MMA_M64_OUTPUTS: usize = 128;
+const FP4_MMA_M64_THREADS: u32 = 256;
+const FP4_MMA_M64_MIN_ROWS: usize = 128;
+const FP4_MMA_SATURATION_CTAS: usize = 128;
+const FP4_MMA_FAST_K_ALIGN: usize = 128;
+const FP4_MMA_SCALE_ALIGN: u64 = 8;
+
+const fn fp4_mma_dispatch(rows: usize, outputs: usize) -> (&'static str, usize, usize, u32) {
+    let m32_ctas = outputs.div_ceil(FP4_MMA_M32_OUTPUTS) * rows.div_ceil(FP4_MMA_M32_ROWS);
+    if rows <= FP4_MMA_M16_MAX_ROWS
+        || (rows <= FP4_MMA_M32_ROWS && m32_ctas < FP4_MMA_SATURATION_CTAS)
+    {
+        return (
+            "proj_gemm_fp4_mma_m16",
+            FP4_MMA_M16_ROWS,
+            FP4_MMA_M16_OUTPUTS,
+            FP4_MMA_M16_THREADS,
+        );
+    }
+    let m64_ctas = outputs.div_ceil(FP4_MMA_M64_OUTPUTS) * rows.div_ceil(FP4_MMA_M64_ROWS);
+    if rows >= FP4_MMA_M64_MIN_ROWS && m64_ctas >= FP4_MMA_SATURATION_CTAS {
+        return (
+            "proj_gemm_fp4_mma_m64",
+            FP4_MMA_M64_ROWS,
+            FP4_MMA_M64_OUTPUTS,
+            FP4_MMA_M64_THREADS,
+        );
+    }
+    (
+        "proj_gemm_fp4_mma_m32",
+        FP4_MMA_M32_ROWS,
+        FP4_MMA_M32_OUTPUTS,
+        FP4_MMA_M32_THREADS,
+    )
+}
 const FP4_GROUP: usize = 16;
 const PAIR_DIVISOR: usize = 2;
 const SWIZZLE_ROW_BLOCK: usize = 128;
@@ -199,11 +257,13 @@ const MMA_NARROW_TILE: usize = 16;
 const MMA_NARROW_MAX_OUTPUTS: usize = 32;
 const MMA_ROW_THRESHOLD: usize = LMHEAD_MAX_BATCH_ROWS + 1;
 
-fn proj_function(ordinal: usize, name: &'static str) -> Result<Arc<Function>> {
+fn proj_module(ordinal: usize) -> Result<Arc<CoreEntries>> {
     static LOADED: ModuleCache = OnceLock::new();
-    load_cached(&LOADED, ordinal, "projection-ops", FATBIN, &ENTRIES)?
-        .function(name)
-        .cloned()
+    load_cached(&LOADED, ordinal, "projection-ops", FATBIN, &ENTRIES)
+}
+
+fn proj_function(ordinal: usize, name: &'static str) -> Result<Arc<Function>> {
+    proj_module(ordinal)?.function(name).cloned()
 }
 
 /// Preload the projection fatbins for `ordinal`.
@@ -1794,14 +1854,29 @@ impl Projection for FatbinProjection {
         recording.retain(codes.1);
         recording.retain(w_codes);
         recording.retain(w_scales);
-        let gx = u32_of(outputs.div_ceil(FP4_MMA_OUTPUTS))?;
-        let gy = u32_of(rows.div_ceil(FP4_MMA_ROWS))?;
+        let native_mma = proj_module(self.ordinal)?.native_fp4_mma;
+        let fast_aligned = native_mma
+            && columns.is_multiple_of(FP4_MMA_FAST_K_ALIGN)
+            && ((codes.0.address() | w_codes.address()) & (VECTOR_BYTES - 1)) == 0
+            && ((codes.1.address() | w_scales.address()) & (FP4_MMA_SCALE_ALIGN - 1)) == 0;
+        let (entry, tile_m, tile_n, threads) = if fast_aligned {
+            fp4_mma_dispatch(rows, outputs)
+        } else {
+            (
+                "proj_gemm_fp4_mma",
+                FP4_MMA_ROWS,
+                FP4_MMA_OUTPUTS,
+                FP4_MMA_THREADS,
+            )
+        };
+        let gx = u32_of(outputs.div_ceil(tile_n))?;
+        let gy = u32_of(rows.div_ceil(tile_m))?;
         launch_record(
             self.ordinal,
             recording,
-            "proj_gemm_fp4_mma",
+            entry,
             (gx, gy, 1),
-            (FP4_MMA_THREADS, 1, 1),
+            (threads, 1, 1),
             vec![
                 Argument::buffer(out),
                 Argument::buffer(codes.0),
@@ -1918,6 +1993,39 @@ impl Projection for FatbinProjection {
         recording.retain(codes.1);
         recording.retain(w_codes);
         recording.retain(w_scales);
+        let args = vec![
+            Argument::buffer(out),
+            Argument::buffer(codes.0),
+            Argument::buffer(codes.1),
+            Argument::buffer(w_codes),
+            Argument::buffer(w_scales),
+            Argument::F32(inverse_scale),
+            Argument::I32(idx(rows)?),
+            Argument::I32(idx(outputs)?),
+            Argument::I32(idx(columns)?),
+        ];
+        let fast_gemv = rows <= GEMV_FP4_MAX_ROWS
+            && columns.is_multiple_of(GEMV_FP4_COL_ALIGN)
+            && ((codes.0.address() | w_codes.address()) & (VECTOR_BYTES - 1)) == 0
+            && ((codes.1.address() | w_scales.address()) & (FP4_SCALE_PAIR_ALIGN - 1)) == 0;
+        if fast_gemv {
+            let entry = if rows == 1 {
+                "proj_gemv_fp4_m1"
+            } else if rows <= GEMV_FP4_M4_MAX_ROWS {
+                "proj_gemv_fp4_m4"
+            } else {
+                "proj_gemv_fp4_m8"
+            };
+            let gx = u32_of(outputs.div_ceil(GEMV_FP4_WARPS))?;
+            return launch_record(
+                self.ordinal,
+                recording,
+                entry,
+                (gx, 1, 1),
+                (GEMV_FP4_THREADS, 1, 1),
+                args,
+            );
+        }
         let gx = u32_of(outputs.div_ceil(TILE_DIM))?;
         let gy = u32_of(rows.div_ceil(TILE_DIM))?;
         launch_record(
@@ -1926,17 +2034,7 @@ impl Projection for FatbinProjection {
             "proj_gemm_fp4",
             (gx, gy, 1),
             (TILE_DIM_U32, TILE_DIM_U32, 1),
-            vec![
-                Argument::buffer(out),
-                Argument::buffer(codes.0),
-                Argument::buffer(codes.1),
-                Argument::buffer(w_codes),
-                Argument::buffer(w_scales),
-                Argument::F32(inverse_scale),
-                Argument::I32(idx(rows)?),
-                Argument::I32(idx(outputs)?),
-                Argument::I32(idx(columns)?),
-            ],
+            args,
         )
     }
 

@@ -61,6 +61,7 @@ const ENTRIES: [&str; 41] = [
 pub(super) struct CoreEntries {
     functions: BTreeMap<&'static str, Arc<Function>>,
     pub(super) pdl: bool,
+    pub(super) native_fp4_mma: bool,
 }
 
 impl CoreEntries {
@@ -81,11 +82,16 @@ fn load_module(
         return Ok(None);
     };
     let pdl = module.has_pdl();
+    let native_fp4_mma = module.has_native_fp4_mma();
     let mut functions = BTreeMap::new();
     for &name in entries {
         functions.insert(name, module.function(name)?);
     }
-    Ok(Some(Arc::new(CoreEntries { functions, pdl })))
+    Ok(Some(Arc::new(CoreEntries {
+        functions,
+        pdl,
+        native_fp4_mma,
+    })))
 }
 
 /// Shared thread-safe per-device fatbin module cache.

@@ -2108,6 +2108,196 @@ fn fatbin_projection_fp4_gemm_parity() {
 
 #[test]
 #[ignore = "cuda-device: requires a CUDA device"]
+fn gemm_fp4_vectorized_gemv_matches_scalar_reference() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    let alpha = 0.25f32;
+    for &(rows, outputs, cols) in &[
+        (1usize, 67usize, 32usize),
+        (2, 128, 128),
+        (3, 67, 512),
+        (4, 128, 128),
+        (5, 67, 128),
+        (8, 128, 512),
+    ] {
+        let a_src: Vec<f32> = (0..rows * cols)
+            .map(|i| (idx_f32((i * 11 + 3) % 13) - 6.0) * 0.25)
+            .collect();
+        let w_src: Vec<f32> = (0..outputs * cols)
+            .map(|i| (idx_f32((i * 7 + 5) % 11) - 5.0) * 0.25)
+            .collect();
+        let (a_c, a_s) = scalar_quant_fp4(rows, cols, &a_src, 1.0);
+        let (w_c, w_s) = scalar_quant_fp4(outputs, cols, &w_src, 1.0);
+        let up_fp4 =
+            |v: &[u8]| device.upload(v.iter().map(|&b| f4e2m1fnx2::from_bits(b)).collect());
+        let up_fp8 = |v: &[u8]| device.upload(v.iter().map(|&b| f8e4m3fn::from_bits(b)).collect());
+        let act_codes = up_fp4(&a_c).expect("ac");
+        let act_scales = up_fp8(&a_s).expect("as");
+        let weight_codes = up_fp4(&w_c).expect("wc");
+        let weight_scales = up_fp8(&w_s).expect("ws");
+        let d_out = device.zeros::<f32>(rows * outputs).expect("out");
+        run_graph(&device, |rec| {
+            let plan = GemmPlan {
+                main_loop: GemmLoop::Plain,
+                rows,
+                outputs,
+                columns: cols,
+                tile: [16, 16],
+            };
+            let w_ref = WeightRef::Fp4 {
+                weight: weight_codes.operand(),
+                scales: weight_scales.operand(),
+                inverse_global: 1.0,
+            };
+            proj.gemm_fp4(
+                rec,
+                &plan,
+                d_out.buffer(),
+                (act_codes.operand(), act_scales.operand()),
+                w_ref,
+                alpha,
+            )
+        })
+        .expect("gemv fp4");
+        let got = device.read(&d_out).expect("read");
+        let want = scalar_gemm_fp4((rows, outputs, cols), (&a_c, &a_s), (&w_c, &w_s), alpha);
+        let label = format!("gemv_fp4 m={rows} n={outputs} k={cols}");
+        assert_close(&got, &want, TOL_F32, &label);
+    }
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn gemm_fp4_mma_native_tiles_match_scalar_reference() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    let alpha = 0.25f32;
+    for &(rows, outputs, cols) in &[
+        (9usize, 64usize, 128usize),
+        (16, 131, 256),
+        (19, 64, 512),
+        (32, 131, 256),
+        (64, 256, 256),
+        (128, 131, 512),
+        (131, 256, 128),
+    ] {
+        let a_src: Vec<f32> = (0..rows * cols)
+            .map(|i| (idx_f32((i * 13 + 1) % 15) - 7.0) * 0.2)
+            .collect();
+        let w_src: Vec<f32> = (0..outputs * cols)
+            .map(|i| (idx_f32((i * 5 + 9) % 13) - 6.0) * 0.2)
+            .collect();
+        let (a_c, a_s) = scalar_quant_fp4(rows, cols, &a_src, 1.0);
+        let (w_c, w_s) = scalar_quant_fp4(outputs, cols, &w_src, 1.0);
+        let up_fp4 =
+            |v: &[u8]| device.upload(v.iter().map(|&b| f4e2m1fnx2::from_bits(b)).collect());
+        let up_fp8 = |v: &[u8]| device.upload(v.iter().map(|&b| f8e4m3fn::from_bits(b)).collect());
+        let act_codes = up_fp4(&a_c).expect("ac");
+        let act_scales = up_fp8(&a_s).expect("as");
+        let weight_codes = up_fp4(&w_c).expect("wc");
+        let weight_scales = up_fp8(&w_s).expect("ws");
+        let d_out = device.zeros::<f32>(rows * outputs).expect("out");
+        run_graph(&device, |rec| {
+            let plan = GemmPlan {
+                main_loop: GemmLoop::Plain,
+                rows,
+                outputs,
+                columns: cols,
+                tile: [128, 64],
+            };
+            let w_ref = WeightRef::Fp4 {
+                weight: weight_codes.operand(),
+                scales: weight_scales.operand(),
+                inverse_global: 1.0,
+            };
+            proj.gemm_fp4_mma(
+                rec,
+                &plan,
+                d_out.buffer(),
+                (act_codes.operand(), act_scales.operand()),
+                w_ref,
+                alpha,
+            )
+        })
+        .expect("mma fp4");
+        let got = device.read(&d_out).expect("read");
+        let want = scalar_gemm_fp4((rows, outputs, cols), (&a_c, &a_s), (&w_c, &w_s), alpha);
+        let label = format!("mma_fp4 m={rows} n={outputs} k={cols}");
+        for (idx, (&g, &w)) in got.iter().zip(&want).enumerate() {
+            let tol = 1e-3f32.max(1e-3 * w.abs());
+            let diff = (g - w).abs();
+            assert!(
+                g.is_finite() && diff <= tol,
+                "{label} mismatch at {idx}: got {g}, expected {w} (diff {diff} > {tol})"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn nvfp4_w4a32_m1_vectorized_matches_scalar_reference() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    let (rows, outputs, cols) = (1usize, 67usize, 128usize);
+    let inverse_global = 0.5f32;
+    let x: Vec<f32> = (0..cols)
+        .map(|i| (idx_f32((i * 17 + 2) % 19) - 9.0) * 0.25)
+        .collect();
+    let w_src: Vec<f32> = (0..outputs * cols)
+        .map(|i| (idx_f32((i * 7 + 3) % 13) - 6.0) * 0.25)
+        .collect();
+    let (w_c, w_s) = scalar_quant_fp4(outputs, cols, &w_src, 1.0);
+    let d_x = device.upload(x.clone()).expect("x");
+    let weight_codes = device
+        .upload(w_c.iter().map(|&b| f4e2m1fnx2::from_bits(b)).collect())
+        .expect("wc");
+    let weight_scales = device
+        .upload(w_s.iter().map(|&b| f8e4m3fn::from_bits(b)).collect())
+        .expect("ws");
+    let d_out = device.zeros::<f32>(outputs).expect("out");
+    let d_partial = device.zeros::<f32>(outputs).expect("partial");
+    run_graph(&device, |rec| {
+        proj.prompt_fp4_split(
+            rec,
+            &SplitGemmPlan {
+                prompt: PromptPlan {
+                    rows,
+                    outputs,
+                    columns: cols,
+                    tile: [16, 16],
+                },
+                k_tiles: 1,
+                splits: 1,
+            },
+            d_out.buffer(),
+            d_partial.buffer(),
+            d_x.buffer(),
+            WeightRef::Fp4 {
+                weight: weight_codes.operand(),
+                scales: weight_scales.operand(),
+                inverse_global,
+            },
+        )
+    })
+    .expect("w4a32 m1");
+    let got = device.read(&d_out).expect("read");
+    let mut want = vec![0.0f32; outputs];
+    for (o, slot) in want.iter_mut().enumerate() {
+        let mut sum = 0.0f32;
+        for (k, &xv) in x.iter().enumerate() {
+            let wb = w_c[o * (cols / 2) + k / 2];
+            let nibble = if k % 2 == 0 { wb & 0x0f } else { wb >> 4 };
+            let wv = fp4_to_f32(nibble) * fp8_to_f32(w_s[o * (cols / 16) + k / 16]);
+            sum = wv.mul_add(xv, sum);
+        }
+        *slot = sum * inverse_global;
+    }
+    assert_close(&got, &want, TOL_F32, "nvfp4_w4a32_m1");
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_projection_grouped_int_parity() {
     let (device, _) = Device::open(0).expect("CUDA device");
     let proj = kernels(0).projection;
