@@ -781,15 +781,17 @@ fn bf16_dense_rope_capture_replays() -> TestResult {
 
 #[test]
 #[ignore = "cuda-device: BF16 dense binary+unary capture"]
-fn bf16_dense_binary_unary_capture_matches_reference() -> TestResult {
+fn bf16_dense_binary_swiglu_capture_matches_reference() -> TestResult {
     const DIM: usize = 64;
+    // input -> Add -> Silu -> Multiply (SwiGLU product)
     let device = CudaDevice::new(0)?;
     let fixture = Fixture::new(&device, [1, 5, 32])?;
     let input = infer_core::TensorId::new(1)?;
     let doubled = infer_core::TensorId::new(2)?;
     let output = infer_core::TensorId::new(3)?;
+    let product = infer_core::TensorId::new(4)?;
     let graph = infer_ir::DataflowGraph {
-        tensors: [input, doubled, output]
+        tensors: [input, doubled, output, product]
             .into_iter()
             .map(|id| TensorSpec {
                 id,
@@ -815,8 +817,16 @@ fn bf16_dense_binary_unary_capture_matches_reference() -> TestResult {
                 outputs: vec![output],
                 states: Vec::new(),
             },
+            TensorNode {
+                id: infer_core::OpId::new(3)?,
+                layer: None,
+                op: TensorOp::Multiply,
+                inputs: vec![output, doubled],
+                outputs: vec![product],
+                states: Vec::new(),
+            },
         ],
-        hidden: Some(output),
+        hidden: Some(product),
         input: Some(input),
         ..Default::default()
     };
@@ -855,13 +865,14 @@ fn bf16_dense_binary_unary_capture_matches_reference() -> TestResult {
         capture.record_program(&graph, false, None)
     })?;
     block_on(device.tile().run(captured.launch()))?;
-    let got: Vec<bf16> = device.read_buffer(arena.activation_bf16(output)?)?;
+    let got: Vec<bf16> = device.read_buffer(arena.activation_bf16(product)?)?;
     for (actual, value) in got.iter().zip(&host) {
         let middle = bf16::from_f32(value.to_f32() * 2.0).to_f32();
-        let want = bf16::from_f32(middle / (1.0 + (-middle).exp())).to_f32();
+        let silu = bf16::from_f32(middle / (1.0 + (-middle).exp())).to_f32();
+        let want = bf16::from_f32(silu * middle).to_f32();
         assert!(
             (actual.to_f32() - want).abs() <= 0.02,
-            "bf16 binary/unary: {} vs {}",
+            "bf16 SwiGLU: {} vs {}",
             actual.to_f32(),
             want
         );
