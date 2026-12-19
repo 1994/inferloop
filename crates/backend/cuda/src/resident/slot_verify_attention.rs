@@ -346,24 +346,25 @@ impl BatchBuilder<'_> {
         };
         if prefix > 0 {
             if bf16 {
-                return Err(error("BF16 pooled verify attention unsupported"));
+                self.record_pooled_verify_bf16(scope, node, arena, caches, state)?;
+            } else {
+                let output = output.ok_or_else(|| error("missing F32 verify output"))?;
+                let queries = queries.ok_or_else(|| error("missing F32 verify queries"))?;
+                let NarrowState::Fp8(shared) = &caches[0][&state] else {
+                    return Err(error("pooled attention over a non-FP8 cache"));
+                };
+                self.attention.record_pooled_attention(
+                    attention,
+                    recording,
+                    &Attend {
+                        node: node.id,
+                        output,
+                        queries,
+                        keys: &shared.keys,
+                        values: &shared.values,
+                    },
+                )?;
             }
-            let output = output.ok_or_else(|| error("missing F32 verify output"))?;
-            let queries = queries.ok_or_else(|| error("missing F32 verify queries"))?;
-            let NarrowState::Fp8(shared) = &caches[0][&state] else {
-                return Err(error("pooled attention over a non-FP8 cache"));
-            };
-            self.attention.record_pooled_attention(
-                attention,
-                recording,
-                &Attend {
-                    node: node.id,
-                    output,
-                    queries,
-                    keys: &shared.keys,
-                    values: &shared.values,
-                },
-            )?;
         }
         let decode = DecodePlan {
             heads: query_heads,
@@ -460,6 +461,44 @@ impl BatchBuilder<'_> {
         Ok(())
     }
 
+    fn record_pooled_verify_bf16(
+        &self,
+        scope: &Recording<'_>,
+        node: &TensorNode,
+        arena: &ActivationArena,
+        caches: &[NarrowCaches],
+        state: TensorId,
+    ) -> Result<()> {
+        let Some(NarrowState::Fp8(shared)) = caches[0].get(&state) else {
+            return Err(error("pooled attention over a non-FP8 cache"));
+        };
+        let output = arena.activation_bf16(node.outputs[0]).map_err(error)?;
+        let queries = arena.activation_bf16(node.inputs[0]).map_err(error)?;
+        let output_f32 = self.device.runtime().zeros::<f32>(output.len())?;
+        let queries_f32 = self.device.runtime().zeros::<f32>(queries.len())?;
+        self.weights
+            .kernels
+            .state
+            .widen_bf16(scope, queries_f32.operand(), queries)
+            .map_err(error)?;
+        self.attention.record_pooled_attention(
+            &*self.weights.kernels.attention,
+            scope,
+            &Attend {
+                node: node.id,
+                output: output_f32.operand(),
+                queries: queries_f32.operand(),
+                keys: &shared.keys,
+                values: &shared.values,
+            },
+        )?;
+        self.weights
+            .kernels
+            .projection
+            .narrow_bf16(scope, output, output_f32.operand())
+            .map_err(error)
+    }
+
     fn append_pooled(
         &self,
         scope: &Recording<'_>,
@@ -486,6 +525,34 @@ impl BatchBuilder<'_> {
             let Some(NarrowState::Fp8(shared)) = caches[0].get(&state) else {
                 return Err(error("pooled FP8 cache"));
             };
+            let (keys_f32, values_f32) = match (
+                arena.activation_bf16(node.inputs[1]),
+                arena.activation_bf16(node.inputs[2]),
+            ) {
+                (Ok(keys), Ok(values)) => {
+                    let keys_f32 = self.device.runtime().zeros::<f32>(keys.len())?;
+                    let values_f32 = self.device.runtime().zeros::<f32>(values.len())?;
+                    self.weights
+                        .kernels
+                        .state
+                        .widen_bf16(scope, keys_f32.operand(), keys)
+                        .map_err(error)?;
+                    self.weights
+                        .kernels
+                        .state
+                        .widen_bf16(scope, values_f32.operand(), values)
+                        .map_err(error)?;
+                    (Some(keys_f32), Some(values_f32))
+                }
+                _ => (None, None),
+            };
+            let inputs = match (&keys_f32, &values_f32) {
+                (Some(keys), Some(values)) => [keys.operand(), values.operand()],
+                _ => [
+                    arena.activation(node.inputs[1]).map_err(error)?,
+                    arena.activation(node.inputs[2]).map_err(error)?,
+                ],
+            };
             self.attention.record_pooled_append(
                 &*self.weights.kernels.attention,
                 scope,
@@ -493,10 +560,7 @@ impl BatchBuilder<'_> {
                     node: node.id,
                     keys: &shared.keys,
                     values: &shared.values,
-                    inputs: [
-                        arena.activation(node.inputs[1]).map_err(error)?,
-                        arena.activation(node.inputs[2]).map_err(error)?,
-                    ],
+                    inputs,
                     metadata: metadata_owner,
                     tables: self.tables,
                 },
