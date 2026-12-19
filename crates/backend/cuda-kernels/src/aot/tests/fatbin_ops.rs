@@ -1292,74 +1292,19 @@ fn fatbin_bf16_mlp_product_matches_reference() {
     }
 }
 
-fn check_fp4_norm_case(
-    device: &Device,
+fn verify_fp4_norm_outputs(
     (rows, dim, input_global): (usize, usize, f32),
-    with_residual: bool,
-    write_dense: bool,
+    (with_residual, write_dense): (bool, bool),
+    (norm_src, w_host): (&[f32], &[f32]),
+    (got_out, got_codes, got_scales): (&[f32], &[f4e2m1fnx2], &[f8e4m3fn]),
 ) {
     const FP4_GROUP: usize = 16;
-    let norm = kernels(0).norm;
-    let elems = rows * dim;
-    let x_host: Vec<f32> = (0..elems)
-        .map(|i| idx_f32((i * 7 + 3) % 29).mul_add(0.11, -1.4))
-        .collect();
-    let r_host: Vec<f32> = (0..elems)
-        .map(|i| idx_f32((i * 5 + 1) % 23).mul_add(0.09, -0.9))
-        .collect();
-    let w_host: Vec<f32> = (0..dim)
-        .map(|i| idx_f32((i * 3 + 2) % 17).mul_add(0.06, 0.4))
-        .collect();
-    let d_x = device.upload(x_host.clone()).expect("x");
-    let d_r = device.upload(r_host.clone()).expect("r");
-    let d_res_out = device.zeros::<f32>(elems).expect("res_out");
-    let d_w = device.upload(w_host.clone()).expect("w");
-    let d_out = device.upload(vec![-99.0f32; elems]).expect("out sentinel");
-    let d_codes = device.zeros::<f4e2m1fnx2>(rows * (dim / 2)).expect("codes");
-    let d_scales = device
-        .zeros::<f8e4m3fn>(rows * (dim / FP4_GROUP))
-        .expect("scales");
-    let offset = 1.0f32;
-    let qplan = QuantNormPlan {
-        rows,
-        dimension: dim,
-        epsilon: EPSILON,
-        offset,
-    };
-    run_graph(device, |rec| {
-        norm.fp4(
-            rec,
-            &qplan,
-            (input_global, write_dense),
-            NormFp4Buffers {
-                out: d_out.buffer(),
-                codes: d_codes.operand(),
-                scales: d_scales.operand(),
-                x: d_x.buffer(),
-                weight: d_w.buffer(),
-                residual: with_residual.then_some((d_r.buffer(), d_res_out.buffer())),
-            },
-        )
-    })
-    .expect("core_norm_fp4");
-
-    let norm_src: Vec<f32> = if with_residual {
-        let want_res: Vec<f32> = x_host.iter().zip(&r_host).map(|(a, b)| a + b).collect();
-        let got_res = device.read(&d_res_out).expect("read res_out");
-        assert_close(&got_res, &want_res, PARITY_TOL, "fp4 res_out");
-        want_res
-    } else {
-        x_host
-    };
-    let got_out = device.read(&d_out).expect("read out");
-    let got_codes = device.read(&d_codes).expect("read codes");
-    let got_scales = device.read(&d_scales).expect("read scales");
     for row in 0..rows {
         let row_ref = rms_norm_ref(
             &norm_src[row * dim..(row + 1) * dim],
-            &w_host,
+            w_host,
             EPSILON,
-            offset,
+            1.0f32,
         );
         if write_dense {
             assert_close(
@@ -1417,6 +1362,75 @@ fn check_fp4_norm_case(
             }
         }
     }
+}
+
+fn check_fp4_norm_case(
+    device: &Device,
+    (rows, dim, input_global): (usize, usize, f32),
+    with_residual: bool,
+    write_dense: bool,
+) {
+    const FP4_GROUP: usize = 16;
+    let norm = kernels(0).norm;
+    let elems = rows * dim;
+    let x_host: Vec<f32> = (0..elems)
+        .map(|i| idx_f32((i * 7 + 3) % 29).mul_add(0.11, -1.4))
+        .collect();
+    let r_host: Vec<f32> = (0..elems)
+        .map(|i| idx_f32((i * 5 + 1) % 23).mul_add(0.09, -0.9))
+        .collect();
+    let w_host: Vec<f32> = (0..dim)
+        .map(|i| idx_f32((i * 3 + 2) % 17).mul_add(0.06, 0.4))
+        .collect();
+    let d_x = device.upload(x_host.clone()).expect("x");
+    let d_r = device.upload(r_host.clone()).expect("r");
+    let d_res_out = device.zeros::<f32>(elems).expect("res_out");
+    let d_w = device.upload(w_host.clone()).expect("w");
+    let d_out = device.upload(vec![-99.0f32; elems]).expect("out sentinel");
+    let d_codes = device.zeros::<f4e2m1fnx2>(rows * (dim / 2)).expect("codes");
+    let d_scales = device
+        .zeros::<f8e4m3fn>(rows * (dim / FP4_GROUP))
+        .expect("scales");
+    let qplan = QuantNormPlan {
+        rows,
+        dimension: dim,
+        epsilon: EPSILON,
+        offset: 1.0f32,
+    };
+    run_graph(device, |rec| {
+        norm.fp4(
+            rec,
+            &qplan,
+            (input_global, write_dense),
+            NormFp4Buffers {
+                out: d_out.buffer(),
+                codes: d_codes.operand(),
+                scales: d_scales.operand(),
+                x: d_x.buffer(),
+                weight: d_w.buffer(),
+                residual: with_residual.then_some((d_r.buffer(), d_res_out.buffer())),
+            },
+        )
+    })
+    .expect("core_norm_fp4");
+
+    let norm_src: Vec<f32> = if with_residual {
+        let want_res: Vec<f32> = x_host.iter().zip(&r_host).map(|(a, b)| a + b).collect();
+        let got_res = device.read(&d_res_out).expect("read res_out");
+        assert_close(&got_res, &want_res, PARITY_TOL, "fp4 res_out");
+        want_res
+    } else {
+        x_host
+    };
+    let got_out = device.read(&d_out).expect("read out");
+    let got_codes = device.read(&d_codes).expect("read codes");
+    let got_scales = device.read(&d_scales).expect("read scales");
+    verify_fp4_norm_outputs(
+        (rows, dim, input_global),
+        (with_residual, write_dense),
+        (&norm_src, &w_host),
+        (&got_out, &got_codes, &got_scales),
+    );
 }
 
 #[test]
