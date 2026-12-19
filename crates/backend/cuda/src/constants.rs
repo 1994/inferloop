@@ -32,6 +32,8 @@ pub const FP8_BLOCK_SCALE_K_ALIGN: usize = 4;
 /// Minimum row count where FP8 Tensor Core GEMM replaces vectorized FP8 GEMV (`M <= 5`),
 /// ensuring `DFlash2` single-sequence verification (`M = 8`) runs on Tensor Cores.
 pub const FP8_MMA_MIN_ROWS: usize = 6;
+/// Minimum row count where NVFP4 Tensor Core GEMM replaces vectorized NVFP4 GEMV (`M <= 8`).
+pub const FP4_MMA_MIN_ROWS: usize = 9;
 /// Packed activation codes written by one NVFP4 quantization block.
 pub const NVFP4_QUANT_CODES_TILE: [usize; 2] = [1, 256];
 /// Activation scales written by one NVFP4 quantization block.

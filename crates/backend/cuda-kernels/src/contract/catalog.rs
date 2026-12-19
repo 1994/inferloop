@@ -270,10 +270,19 @@ pub const PROJECTION_NVFP4_MMA: KernelCell = KernelCell::new(
     CellId::new("projection.nvfp4.mma"),
     CellFamily::PROJECTION,
     KernelFramework::Aot,
-    "proj_gemm_fp4_mma / decoded_bf16",
+    "proj_gemm_fp4_mma_m{16,32,64} (block_scale on sm_120a/121a) / decoded_bf16",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
 )
 .serves(PREFILL, NVFP4);
+
+pub const PROJECTION_NVFP4_GEMV: KernelCell = KernelCell::new(
+    CellId::new("projection.nvfp4.gemv"),
+    CellFamily::PROJECTION,
+    KernelFramework::Aot,
+    "proj_gemv_fp4_m{1,4,8} (uint4 + half2/cvt)",
+    cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
+)
+.serves(DECODE, NVFP4);
 
 pub const ATTENTION_PREFILL_FLASHINFER_BF16: KernelCell = KernelCell::new(
     CellId::new("attention.prefill.flashinfer_bf16"),
@@ -523,6 +532,7 @@ pub static CELLS: &[&KernelCell] = &[
     &PROJECTION_FP8_GEMV_SOFTWARE,
     &PROJECTION_NVFP4_CUBLASLT,
     &PROJECTION_NVFP4_MMA,
+    &PROJECTION_NVFP4_GEMV,
     &ATTENTION_PREFILL_FLASHINFER_BF16,
     &ATTENTION_PREFILL_FLASHINFER_F16,
     &ATTENTION_PREFILL_VECTOR_COMBINED,

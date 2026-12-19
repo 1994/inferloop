@@ -141,8 +141,8 @@ fn resident_keys_isolate_full_geometry_hardware_and_numeric_contract() -> Result
     changed.protocol.push_str("-changed");
     variants.push(changed);
     let mut changed = original.clone();
-    assert!(changed.protocol.contains("nvfp4-v3"));
-    changed.protocol = changed.protocol.replace("nvfp4-v3", "nvfp4-v1");
+    assert!(changed.protocol.contains("nvfp4-v4"));
+    changed.protocol = changed.protocol.replace("nvfp4-v4", "nvfp4-v1");
     variants.push(changed);
     let mut changed = original.clone();
     changed.protocol = changed

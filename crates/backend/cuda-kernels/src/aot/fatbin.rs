@@ -11,6 +11,8 @@ pub(super) const MIN_SM75: (i32, i32) = (7, 5);
 pub(super) const MIN_SM80: (i32, i32) = (8, 0);
 /// Compute capability major version that enables Hopper features (PDL and thread-block clusters).
 const SM90_MAJOR: i32 = 9;
+/// Compute capability major version that enables native warp-level block-scaled FP4 MMA (`SM_120+`).
+const SM120_MAJOR: i32 = 12;
 /// Minimum byte alignment required for fatbin header fields read by the CUDA driver.
 const FATBIN_ALIGNMENT: usize = 8;
 
@@ -19,6 +21,7 @@ pub(super) struct LoadedFatbin {
     module: Module,
     pdl: bool,
     clustered: bool,
+    native_fp4_mma: bool,
     multiprocessors: usize,
 }
 
@@ -44,6 +47,7 @@ impl LoadedFatbin {
         let multiprocessors = device.multiprocessor_count()?;
         let pdl = major >= SM90_MAJOR;
         let clustered = pdl && device.supports_cluster_launch()?;
+        let native_fp4_mma = major >= SM120_MAJOR;
         let module = load_aligned_image(&device, image).map_err(|error| {
             Error::new(
                 ErrorCode::Backend,
@@ -56,6 +60,7 @@ impl LoadedFatbin {
             module,
             pdl,
             clustered,
+            native_fp4_mma,
             multiprocessors,
         }))
     }
@@ -95,6 +100,11 @@ impl LoadedFatbin {
     /// Whether the active device supports `SM_90+` thread-block cluster launches.
     pub(super) const fn has_clusters(&self) -> bool {
         self.clustered
+    }
+
+    /// Whether the active device supports native warp-level block-scaled FP4 MMA (`SM_120+`).
+    pub(super) const fn has_native_fp4_mma(&self) -> bool {
+        self.native_fp4_mma
     }
 
     /// Streaming multiprocessor count of the active device.
