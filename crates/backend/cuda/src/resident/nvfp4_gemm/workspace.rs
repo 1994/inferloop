@@ -11,7 +11,7 @@ use crate::resident::norm_fp4;
 use infer_cuda_kernels::contract::{
     Buffer, FUSED_THREE_OUTPUTS, FUSED_TWO_OUTPUTS, Fp4Pair, Fp4QuantKind, Fp4QuantPlan, Fp8,
     Fp8QuantKind, Fp8QuantPlan, GemmLoop, GemmPlan, Kernels, NormFp4Buffers, NormFp8BlockBuffers,
-    NormMaximumBuffers, QuantNormPlan, Recording, WeightRef,
+    NormFp8RowBuffers, NormMaximumBuffers, QuantNormPlan, Recording, WeightRef,
 };
 
 use crate::device::vendor_fp8::{BlockGemm, Gemm};
@@ -940,6 +940,65 @@ impl Workspace {
             pointer,
             rows,
             columns,
+            fp8_row: None,
+        });
+        Ok(())
+    }
+
+    /// Normalize `input` (optionally folding a preceding residual add) and quantize directly into
+    /// the per-row FP8 codes and scales buffers for node `next` and consecutive siblings.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Fused residual-add + norm + FP8-row launch binds norm geometry, residual pair, and quant state"
+    )]
+    pub(crate) fn record_norm_fp8_row(
+        &mut self,
+        (kernels, scope): (&Kernels, &Recording<'_>),
+        next: usize,
+        input: Buffer<'_, f32>,
+        residual: Option<(Buffer<'_, f32>, Buffer<'_, f32>)>,
+        weight: Buffer<'_, f32>,
+        output: RowMajor<'_, f32>,
+        (epsilon, offset, write_dense): (f32, f32, bool),
+    ) -> Result<()> {
+        let rows = output.rows;
+        let columns = output.columns;
+        // Overwriting shared FP8 buffers invalidates any prior reuse/pending permit.
+        self.clear_quant_reuse();
+        let (codes, scales) = self
+            .fp8
+            .get(&(rows, columns, 1))
+            .ok_or_else(|| capture_error("fused norm FP8 row buffers"))?;
+        let (q, qs) = (codes.operand(), buffer(scales)?);
+        let pointer = output.buffer.address();
+        let (codes_ptr, scales_ptr) = (q.address(), qs.address());
+        kernels
+            .norm
+            .fp8_row(
+                scope,
+                &QuantNormPlan {
+                    rows,
+                    dimension: columns,
+                    epsilon,
+                    offset,
+                },
+                write_dense,
+                NormFp8RowBuffers {
+                    out: output.buffer,
+                    codes: q,
+                    scales: qs,
+                    x: input,
+                    weight,
+                    residual,
+                },
+            )
+            .map_err(capture_error)?;
+        self.norm_maximum = Some(norm_maximum::Pending {
+            next,
+            pointer,
+            rows,
+            columns,
+            fp8_row: Some((codes_ptr, scales_ptr)),
         });
         Ok(())
     }
@@ -1405,15 +1464,27 @@ impl Workspace {
         let rows = output.rows;
         // The scales layout follows the weight's quantization mode, and the key has to say which.
         let scale_columns = fp8_scale_columns(weight, columns);
-        let maximum_ready = self.norm_maximum.take().is_some_and(|pending| {
-            matches!(weight, ProjectionWeight::Fp8(..))
-                && pending.matches(certified.then_some(input.address()), rows, columns)
-        });
+        let pending_max = self.norm_maximum.take();
         let (q, qs) = self
             .fp8
             .get(&(rows, columns, scale_columns))
             .ok_or_else(|| error("FP8 quantization workspace missing"))?;
         let (q, qs) = (q.operand(), qs.operand());
+        let row_quantized = pending_max.is_some_and(|pending| {
+            matches!(weight, ProjectionWeight::Fp8(..))
+                && pending.matches_fp8_row(
+                    certified.then_some(input.address()),
+                    rows,
+                    columns,
+                    q.address(),
+                    qs.address(),
+                )
+        });
+        let maximum_ready = !row_quantized
+            && pending_max.is_some_and(|pending| {
+                matches!(weight, ProjectionWeight::Fp8(..))
+                    && pending.matches(certified.then_some(input.address()), rows, columns)
+            });
         let use_block_lt = build_block_gemm(weight, (q, qs), output, columns)
             .is_some_and(|gemm| self.vendor_fp8.can_record_block(gemm));
         let block_ready = self.norm_fp8_block.take().is_some_and(|pending| {
@@ -1464,7 +1535,7 @@ impl Workspace {
                 (q, qs),
                 output,
                 (rows, columns),
-                (maximum_ready, reuse),
+                (maximum_ready, reuse, row_quantized),
             ),
             _ => Err(error("FP8 workspace weight")),
         };
@@ -1486,10 +1557,10 @@ impl Workspace {
         (q, qs): (Buffer<'_, Fp8>, Buffer<'_, f32>),
         output: RowMajor<'_, f32>,
         (rows, columns): (usize, usize),
-        (maximum_ready, reuse): (bool, bool),
+        (maximum_ready, reuse, row_quantized): (bool, bool, bool),
     ) -> Result<()> {
         use super::super::capture::error;
-        if !reuse {
+        if !(reuse || row_quantized) {
             contract
                 .projection
                 .quantize_fp8(
@@ -1504,8 +1575,10 @@ impl Workspace {
                     input,
                 )
                 .map_err(error)?;
-            #[cfg(test)]
-            norm_maximum::record_consumption(maximum_ready);
+        }
+        #[cfg(test)]
+        if !reuse {
+            norm_maximum::record_consumption(maximum_ready || row_quantized);
         }
         let gemm = Gemm {
             input: q,

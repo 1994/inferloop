@@ -8,10 +8,21 @@ pub struct Pending {
     pub pointer: u64,
     pub rows: usize,
     pub columns: usize,
+    pub fp8_row: Option<(u64, u64)>,
 }
 impl Pending {
     pub fn matches(self, pointer: Option<u64>, rows: usize, columns: usize) -> bool {
         pointer == Some(self.pointer) && rows == self.rows && columns == self.columns
+    }
+    pub fn matches_fp8_row(
+        self,
+        pointer: Option<u64>,
+        rows: usize,
+        columns: usize,
+        codes: u64,
+        scales: u64,
+    ) -> bool {
+        self.matches(pointer, rows, columns) && self.fp8_row == Some((codes, scales))
     }
 }
 
