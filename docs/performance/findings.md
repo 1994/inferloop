@@ -71,3 +71,5 @@
 | 共享 arena + 偏移表 | 设备越界，未定位 |
 | 跨引擎“仿真 FP32 张量核”追平 attention | 见 29.4 |
 | 深度 2 的在途批（当前批执行时提交下一批） | 稳态 decode 的 GPU 已基本占满：nsys 统计所有 stream 上 kernel 与拷贝区间的并集，RTX 5090 上 2B 与 27B NVFP4、C1 与 C16、开或关推测、贪心采样时的忙碌占比为 95–99%，步间空隙每步 0.1–0.4 ms；Metal 上 2B 为 99% 左右。收益上限约 1–5%，代价是运行时、调度队列、输出池与两个后端里大量单 flight 不变量。计算 kernel 的稳态忙碌占比低于 90% 时重新评估 |
+| `BF16 Q × FP8 Paged KV` 直接分页 prefill（FlashInfer `KVRepackSmem`） | 启用 `KVRepackSmem` 会在每个 Q-tile 循环内重复将 FP8 KV 反量化为 BF16，而非在 `prepare_fi_fp8_*` 中一次性转换；SM120 4K prefill（1024-tok chunk）attention 合计耗时反增 20–30%（`24.66 → 31.54 ms`）。直读分页 FP8 KV 应走原生 FP8-MMA（`DTypeQ = DTypeKV = FP8`，无 `KVRepackSmem`）并经任务质量门禁 |
+| 宽批（`M = 16..64`）精确 INT8 Cauchy-Schwarz `lm_head` 剪枝（`lmhead_jmeans_int8_scan16/64`） | 在 `vocab=248320, hidden=2048` 的 BF16 `lm_head` 上，`M >= 16` 时 cuBLASLt BF16 GEMM 耗时约 1.0–1.2 ms 且延迟平稳；宽批 INT8 剪枝受多行 `atomicMax`/`atomicAdd` 争用、每行单 CTA 串行 `bf16_verify` 尾延迟及 `M > 32` 两次权重读取拖累，RTX 5090 C16 稳态 decode 中位耗时 `11.35 → 11.56 ms`、P90 `11.96 → 13.07 ms`（端到端 `+0.6%..+1.6%`）。精确 INT8 剪枝保持在 `M <= 8` 带宽受限区间；仅无验证与原子争用的 `DFlash2` top-k 路径在宽批场景下可另行评估 |
