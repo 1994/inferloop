@@ -3,7 +3,7 @@ use super::core_module::{core_entries, idx, record_3d, u32_of};
 use super::runtime::Argument;
 use crate::contract::kernels::{
     FusionNormBuffers, Norm, NormBf16Buffers, NormBuffers, NormFp4Buffers, NormFp8BlockBuffers,
-    NormMaximumBuffers,
+    NormFp8RowBuffers, NormMaximumBuffers,
 };
 use crate::contract::plan::{FusionNormPlan, FusionShape, NormPlan, QuantNormPlan};
 use crate::contract::recording::Recording;
@@ -260,6 +260,69 @@ impl Norm for FatbinNorm {
                 Argument::I32(idx(dimension)?),
                 Argument::F32(plan.epsilon),
                 Argument::F32(plan.offset),
+            ],
+        )
+    }
+
+    fn supports_fp8_row(&self) -> bool {
+        true
+    }
+
+    fn fp8_row(
+        &self,
+        recording: &Recording<'_>,
+        plan: &QuantNormPlan,
+        write_dense: bool,
+        buffers: NormFp8RowBuffers<'_>,
+    ) -> Result<()> {
+        let (rows, dimension) = (plan.rows, plan.dimension);
+        if rows == 0 || dimension == 0 {
+            return Err(Error::invalid(
+                "norm fp8_row rows/dimension must be positive",
+            ));
+        }
+        let elements = rows * dimension;
+        let _ = buffers.out.require("norm output", elements)?;
+        let _ = buffers.codes.require("norm fp8 codes", elements)?;
+        let _ = buffers.scales.require("norm fp8 scales", rows)?;
+        let _ = buffers.x.require("norm input", elements)?;
+        let _ = buffers.weight.require("norm weight", dimension)?;
+
+        for buffer in [buffers.out, buffers.scales, buffers.x, buffers.weight] {
+            recording.retain(buffer);
+        }
+        recording.retain(buffers.codes);
+        let (residual_arg, residual_out_arg) = if let Some((rhs, res_out)) = buffers.residual {
+            let _ = rhs.require("norm fp8_row residual input", elements)?;
+            let _ = res_out.require("norm fp8_row residual output", elements)?;
+            recording.retain(rhs);
+            recording.retain(res_out);
+            (Argument::buffer(rhs), Argument::buffer(res_out))
+        } else {
+            (Argument::Address(0), Argument::Address(0))
+        };
+
+        let entries = core_entries(self.ordinal)?;
+        let function = entries.function("core_norm_fp8_row")?;
+        record_3d(
+            recording,
+            function,
+            (u32_of(rows)?, 1, 1),
+            norm_threads(dimension),
+            false,
+            vec![
+                Argument::buffer(buffers.out),
+                Argument::buffer(buffers.codes),
+                Argument::buffer(buffers.scales),
+                Argument::buffer(buffers.x),
+                residual_arg,
+                residual_out_arg,
+                Argument::buffer(buffers.weight),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(dimension)?),
+                Argument::F32(plan.epsilon),
+                Argument::F32(plan.offset),
+                Argument::I32(i32::from(write_dense)),
             ],
         )
     }

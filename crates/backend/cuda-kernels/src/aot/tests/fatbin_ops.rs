@@ -2,12 +2,13 @@ use crate::aot::kernels;
 use crate::aot::runtime::{Allocation, Device, bf16, f4e2m1fnx2, f8e4m3fn};
 use crate::contract::kernels::{
     FusionNormBuffers, GreedyPartials, Norm, NormBf16Buffers, NormBuffers, NormFp4Buffers,
-    NormFp8BlockBuffers, NormMaximumBuffers, NormRopeBf16Buffers, NormRopeBuffers,
-    ProductBf16Buffers, ProductBuffers, RopeBf16Buffers, RopeBuffers, WeightRef,
+    NormFp8BlockBuffers, NormFp8RowBuffers, NormMaximumBuffers, NormRopeBf16Buffers,
+    NormRopeBuffers, ProductBf16Buffers, ProductBuffers, RopeBf16Buffers, RopeBuffers, WeightRef,
 };
 use crate::contract::plan::{
-    DownPlan, FusionNormPlan, FusionShape, GreedyPlan, NORM_ROPE_MAX_HEAD_DIM, NormLayout,
-    NormPlan, NormRopePlan, QuantNormPlan, RopeMode, RopePlan, RowNormPlan,
+    DownPlan, Fp8QuantKind, Fp8QuantPlan, FusionNormPlan, FusionShape, GreedyPlan,
+    NORM_ROPE_MAX_HEAD_DIM, NormLayout, NormPlan, NormRopePlan, QuantNormPlan, RopeMode, RopePlan,
+    RowNormPlan,
 };
 use crate::contract::recording::Recording;
 use infer_core::Result;
@@ -1443,4 +1444,154 @@ fn fatbin_core_norm_fp4_fused_residual_and_no_dense_parity() {
     check_fp4_norm_case(&device, (64, 5120, 1.5), true, true);
     // Scalar fallback (dim = 8208 > NORM_CACHE_VECS * 256 * 4 = 8192).
     check_fp4_norm_case(&device, (2, 8208, 2.0), true, false);
+}
+
+fn verify_fp8_row_outputs(
+    device: &Device,
+    (rows, dim, with_residual, write_dense): (usize, usize, bool, bool),
+    ref_in_host: &[f32],
+    (d_res_out, d_out, d_scales, d_codes): (
+        &Allocation<f32>,
+        &Allocation<f32>,
+        &Allocation<f32>,
+        &Allocation<f8e4m3fn>,
+    ),
+    (d_want_out, d_want_scales, d_want_codes): (
+        &Allocation<f32>,
+        &Allocation<f32>,
+        &Allocation<f8e4m3fn>,
+    ),
+) {
+    if with_residual {
+        let got_res = device.read(d_res_out).expect("read res_out");
+        assert_close(&got_res, ref_in_host, PARITY_TOL, "fp8_row res_out");
+    }
+    let got_out = device.read(d_out).expect("read out");
+    if write_dense {
+        let want_out = device.read(d_want_out).expect("read ref_out");
+        assert_close(&got_out, &want_out, PARITY_TOL, "fp8_row out");
+    } else {
+        let sentinel = (-99.0f32).to_bits();
+        assert!(
+            got_out.iter().all(|v| v.to_bits() == sentinel),
+            "fp8_row out modified when write_dense=false"
+        );
+    }
+    let got_scales = device.read(d_scales).expect("read scales");
+    let want_scales = device.read(d_want_scales).expect("read ref_scales");
+    assert_close(&got_scales, &want_scales, PARITY_TOL, "fp8_row scales");
+    let got_codes: Vec<u8> = device
+        .read(d_codes)
+        .expect("read codes")
+        .into_iter()
+        .map(|v| v.0)
+        .collect();
+    let want_codes: Vec<u8> = device
+        .read(d_want_codes)
+        .expect("read ref_codes")
+        .into_iter()
+        .map(|v| v.0)
+        .collect();
+    assert_eq!(
+        got_codes, want_codes,
+        "fp8_row codes mismatch ({rows}x{dim} res={with_residual} dense={write_dense})"
+    );
+}
+
+fn check_fp8_row_norm_case(
+    device: &Device,
+    (rows, dim): (usize, usize),
+    with_residual: bool,
+    write_dense: bool,
+) {
+    let norm = kernels(0).norm;
+    let proj = kernels(0).projection;
+    let elems = rows * dim;
+    let x_host: Vec<f32> = (0..elems)
+        .map(|i| idx_f32((i * 7 + 3) % 29).mul_add(0.11, -1.4))
+        .collect();
+    let r_host: Vec<f32> = (0..elems)
+        .map(|i| idx_f32((i * 5 + 1) % 23).mul_add(0.09, -0.9))
+        .collect();
+    let w_host: Vec<f32> = (0..dim)
+        .map(|i| idx_f32((i * 3 + 2) % 17).mul_add(0.06, 0.4))
+        .collect();
+    let d_x = device.upload(x_host.clone()).expect("x");
+    let d_r = device.upload(r_host.clone()).expect("r");
+    let d_res_out = device.zeros::<f32>(elems).expect("res_out");
+    let d_w = device.upload(w_host).expect("w");
+    let d_out = device.upload(vec![-99.0f32; elems]).expect("out sentinel");
+    let d_codes = device.zeros::<f8e4m3fn>(elems).expect("codes");
+    let d_scales = device.zeros::<f32>(rows).expect("scales");
+    let ref_in_host: Vec<f32> = if with_residual {
+        x_host.iter().zip(&r_host).map(|(a, b)| a + b).collect()
+    } else {
+        x_host
+    };
+    let d_ref_in = device.upload(ref_in_host.clone()).expect("ref_in");
+    let d_want_out = device.zeros::<f32>(elems).expect("ref_out");
+    let d_want_codes = device.zeros::<f8e4m3fn>(elems).expect("ref_codes");
+    let d_want_scales = device.zeros::<f32>(rows).expect("ref_scales");
+    let qplan = QuantNormPlan {
+        rows,
+        dimension: dim,
+        epsilon: EPSILON,
+        offset: 1.0f32,
+    };
+    run_graph(device, |rec| {
+        norm.fp8_row(
+            rec,
+            &qplan,
+            write_dense,
+            NormFp8RowBuffers {
+                out: d_out.buffer(),
+                codes: d_codes.operand(),
+                scales: d_scales.buffer(),
+                x: d_x.buffer(),
+                weight: d_w.buffer(),
+                residual: with_residual.then_some((d_r.buffer(), d_res_out.buffer())),
+            },
+        )?;
+        norm.maximum(
+            rec,
+            &qplan,
+            NormMaximumBuffers {
+                out: d_want_out.buffer(),
+                maximum: d_want_scales.buffer(),
+                x: d_ref_in.buffer(),
+                weight: d_w.buffer(),
+            },
+        )?;
+        proj.quantize_fp8(
+            rec,
+            &Fp8QuantPlan {
+                kind: Fp8QuantKind::Whole,
+                rows,
+                columns: dim,
+            },
+            d_want_codes.operand(),
+            d_want_scales.buffer(),
+            d_want_out.buffer(),
+        )
+    })
+    .expect("core_norm_fp8_row parity graph");
+    verify_fp8_row_outputs(
+        device,
+        (rows, dim, with_residual, write_dense),
+        &ref_in_host,
+        (&d_res_out, &d_out, &d_scales, &d_codes),
+        (&d_want_out, &d_want_scales, &d_want_codes),
+    );
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_core_norm_fp8_row_fused_residual_and_no_dense_parity() {
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    // Vectorized float4 register-cached fast path (dim = 5120).
+    check_fp8_row_norm_case(&device, (1, 5120), false, true);
+    check_fp8_row_norm_case(&device, (3, 5120), true, false);
+    check_fp8_row_norm_case(&device, (64, 5120), true, true);
+    // Scalar fallback (dim = 8208 > NORM_CACHE_VECS * 256 * 4 = 8192).
+    check_fp8_row_norm_case(&device, (2, 8208), true, false);
 }

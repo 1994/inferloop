@@ -1137,6 +1137,133 @@ __global__ void core_norm_maximum(
     }
 }
 
+__global__ void core_norm_fp8_row(
+    float* __restrict__ out,
+    uint8_t* __restrict__ out_codes,
+    float* __restrict__ out_scales,
+    const float* __restrict__ x,
+    const float* __restrict__ residual,
+    float* __restrict__ residual_out,
+    const float* __restrict__ weight,
+    int rows,
+    int dim,
+    float eps,
+    float offset,
+    int write_dense) {
+    __shared__ float s_buf[WARPS_PER_BLOCK];
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= rows) {
+        return;
+    }
+    const int64_t base = static_cast<int64_t>(row) * dim;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int stride = static_cast<int>(blockDim.x);
+    const int vec_dim = dim >> 2;
+    const int n_vec = (vec_dim + stride - 1) / stride;
+    const bool has_res = (residual != nullptr);
+    const bool vec_aligned = ((dim & 3) == 0)
+        && aligned16(x)
+        && aligned16(weight)
+        && (!has_res || (aligned16(residual) && aligned16(residual_out)))
+        && (write_dense == 0 || aligned16(out))
+        && ((reinterpret_cast<uintptr_t>(out_codes) & 3u) == 0u)
+        && n_vec <= NORM_CACHE_VECS;
+    if (vec_aligned) {
+        const float4* x4 = reinterpret_cast<const float4*>(x + base);
+        const float4* r4 = has_res ? reinterpret_cast<const float4*>(residual + base) : nullptr;
+        float4* ro4 = has_res ? reinterpret_cast<float4*>(residual_out + base) : nullptr;
+        const float4* w4 = reinterpret_cast<const float4*>(weight);
+        float4* out4 = (write_dense != 0) ? reinterpret_cast<float4*>(out + base) : nullptr;
+        uint32_t* codes4 = reinterpret_cast<uint32_t*>(out_codes + base);
+        float4 cached[NORM_CACHE_VECS];
+        float acc = 0.0f;
+        for (int iter = 0, v = tid; v < vec_dim; ++iter, v += stride) {
+            float4 vx = x4[v];
+            if (r4 != nullptr) {
+                const float4 vr = r4[v];
+                vx.x += vr.x;
+                vx.y += vr.y;
+                vx.z += vr.z;
+                vx.w += vr.w;
+                ro4[v] = vx;
+            }
+            cached[iter] = vx;
+            acc += vx.x * vx.x + vx.y * vx.y + vx.z * vx.z + vx.w * vx.w;
+        }
+        const float total = block_sum(acc, s_buf);
+        const float inv = rsqrtf(total / static_cast<float>(dim) + eps);
+
+        float local_max = 0.0f;
+        for (int iter = 0, v = tid; v < vec_dim; ++iter, v += stride) {
+            const float4 vx = cached[iter];
+            const float4 vw = w4[v];
+            const float4 vo = make_float4(
+                vx.x * inv * (vw.x + offset),
+                vx.y * inv * (vw.y + offset),
+                vx.z * inv * (vw.z + offset),
+                vx.w * inv * (vw.w + offset));
+            cached[iter] = vo;
+            if (out4 != nullptr) {
+                out4[v] = vo;
+            }
+            local_max = fmaxf(local_max, fabsf(vo.x));
+            local_max = fmaxf(local_max, fabsf(vo.y));
+            local_max = fmaxf(local_max, fabsf(vo.z));
+            local_max = fmaxf(local_max, fabsf(vo.w));
+        }
+        const float max_abs = block_max(local_max, s_buf);
+        const float s = fmaxf(max_abs / 448.0f, 1.0e-12f);
+        if (tid == 0) {
+            out_scales[row] = s;
+        }
+        const float inv_s = 1.0f / s;
+        for (int iter = 0, v = tid; v < vec_dim; ++iter, v += stride) {
+            const float4 vo = cached[iter];
+            const uint32_t lo = f32x2_to_fp8x2_e4m3(vo.x * inv_s, vo.y * inv_s);
+            const uint32_t hi = f32x2_to_fp8x2_e4m3(vo.z * inv_s, vo.w * inv_s);
+            codes4[v] = lo | (hi << 16u);
+        }
+        return;
+    }
+
+    float acc = 0.0f;
+    if (has_res) {
+        for (int col = tid; col < dim; col += stride) {
+            const float sum = x[base + col] + residual[base + col];
+            residual_out[base + col] = sum;
+            acc += sum * sum;
+        }
+    } else {
+        for (int col = tid; col < dim; col += stride) {
+            const float v = x[base + col];
+            acc += v * v;
+        }
+    }
+    const float total = block_sum(acc, s_buf);
+    const float inv = rsqrtf(total / static_cast<float>(dim) + eps);
+    const float* src = has_res ? residual_out : x;
+
+    float local_max = 0.0f;
+    for (int col = tid; col < dim; col += stride) {
+        const float val = src[base + col] * inv * (weight[col] + offset);
+        if (write_dense != 0) {
+            out[base + col] = val;
+        }
+        local_max = fmaxf(local_max, fabsf(val));
+    }
+    const float max_abs = block_max(local_max, s_buf);
+    const float s = fmaxf(max_abs / 448.0f, 1.0e-12f);
+    if (tid == 0) {
+        out_scales[row] = s;
+    }
+    const float inv_s = 1.0f / s;
+    for (int col = tid; col < dim; col += stride) {
+        const float val = src[base + col] * inv * (weight[col] + offset);
+        const float clipped = fminf(fmaxf(val * inv_s, -448.0f), 448.0f);
+        out_codes[base + col] = f32_to_fp8_e4m3(clipped);
+    }
+}
+
 __global__ void core_norm_fp4(
     float* __restrict__ dense,
     uint8_t* __restrict__ out_codes,
