@@ -735,6 +735,27 @@ pub trait Projection: Send + Sync {
         Err(unsupported("Projection::gemm_fp4_mma_fused3"))
     }
 
+    /// Fused NVFP4 gate/up MMA projection with `SwiGLU` activation and NVFP4 output quantization.
+    /// # Errors
+    /// Returns `Unsupported` off SM120+ or `Invalid` when geometry or alignment does not match.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Fused NVFP4 MMA SwiGLU binds recording, plan, output codes/scales, input codes/scales, weights, scales, and active_rows"
+    )]
+    fn gemm_fp4_mma_swiglu(
+        &self,
+        recording: &Recording<'_>,
+        plan: &GemmPlan,
+        out: (Buffer<'_, Fp4Pair>, Buffer<'_, Fp8>),
+        codes: (Buffer<'_, Fp4Pair>, Buffer<'_, Fp8>),
+        weights: (WeightRef<'_>, WeightRef<'_>),
+        scales: (f32, f32, f32),
+        active_rows: Option<Buffer<'_, i32>>,
+    ) -> Result<()> {
+        let _ = (recording, plan, out, codes, weights, scales, active_rows);
+        Err(unsupported("Projection::gemm_fp4_mma_swiglu"))
+    }
+
     /// Copy each lane's last active row into `out`.
     /// # Errors
     /// Fails when a buffer disagrees with the plan, or the launch is rejected.

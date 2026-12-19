@@ -32,7 +32,7 @@ use std::sync::{Arc, OnceLock};
 
 const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/projection-ops.fatbin"));
 
-const ENTRIES: [&str; 59] = [
+const ENTRIES: [&str; 62] = [
     "proj_pack_row",
     "proj_unpack_row",
     "proj_pack_three",
@@ -86,6 +86,9 @@ const ENTRIES: [&str; 59] = [
     "proj_gemm_fp4_mma_m16",
     "proj_gemm_fp4_mma_m32",
     "proj_gemm_fp4_mma_m64",
+    "proj_gemm_fp4_mma_m16_swiglu",
+    "proj_gemm_fp4_mma_m32_swiglu",
+    "proj_gemm_fp4_mma_m64_swiglu",
     "proj_gemm_fp4_mma_m32_fused2",
     "proj_gemm_fp4_mma_m32_fused3",
     "proj_gemm_fp4_mma_m64_fused2",
@@ -207,6 +210,10 @@ const FP4_MMA_M64_MIN_ROWS: usize = 128;
 const FP4_MMA_SATURATION_CTAS: usize = 128;
 const FP4_MMA_FAST_K_ALIGN: usize = 128;
 const FP4_MMA_SCALE_ALIGN: u64 = 8;
+/// `uint2` store alignment required by `quantize_fp4_quad16_store` in `proj_gemm_fp4_mma_*_swiglu`.
+const FP4_SWIGLU_OUT_ALIGN: u64 = 8;
+/// Output width covered by one `proj_gemm_fp4_mma_*_swiglu` CTA.
+const FP4_MMA_SWIGLU_OUTPUTS: usize = 64;
 
 const fn fp4_mma_dispatch(rows: usize, outputs: usize) -> (&'static str, usize, usize, u32) {
     let m32_ctas = outputs.div_ceil(FP4_MMA_M32_OUTPUTS) * rows.div_ceil(FP4_MMA_M32_ROWS);
@@ -955,6 +962,176 @@ fn launch_fp4_mma_fused<const K: usize>(
         entry,
         (gx, gy, 1),
         (threads, 1, 1),
+        args,
+    )
+}
+
+struct Fp4MmaSwigluLaunch {
+    entry: &'static str,
+    grid: (u32, u32, u32),
+    block: (u32, u32, u32),
+}
+
+fn select_fp4_mma_swiglu_launch(
+    ordinal: usize,
+    rows: usize,
+    outputs: usize,
+    columns: usize,
+    out_codes: u64,
+    codes: (u64, u64),
+    weights: ((u64, u64), (u64, u64)),
+) -> Result<Fp4MmaSwigluLaunch> {
+    if !proj_module(ordinal)?.native_fp4_mma {
+        return Err(Error::unsupported("NVFP4 SwiGLU MMA requires SM120+"));
+    }
+    let ((g_codes, g_scales), (u_codes, u_scales)) = weights;
+    let aligned = outputs.is_multiple_of(FP4_MMA_SWIGLU_OUTPUTS)
+        && columns >= FP4_MMA_FAST_K_ALIGN
+        && columns.is_multiple_of(FP4_MMA_FAST_K_ALIGN)
+        && (g_codes & (VECTOR_BYTES - 1)) == 0
+        && (u_codes & (VECTOR_BYTES - 1)) == 0
+        && (g_scales & (FP4_MMA_SCALE_ALIGN - 1)) == 0
+        && (u_scales & (FP4_MMA_SCALE_ALIGN - 1)) == 0
+        && (codes.0 & (VECTOR_BYTES - 1)) == 0
+        && (codes.1 & (FP4_MMA_SCALE_ALIGN - 1)) == 0
+        && (out_codes & (FP4_SWIGLU_OUT_ALIGN - 1)) == 0;
+    if !aligned {
+        return Err(Error::invalid("fused NVFP4 SwiGLU MMA alignment"));
+    }
+    let (entry, bm, threads) = if rows <= FP4_MMA_M16_ROWS {
+        (
+            "proj_gemm_fp4_mma_m16_swiglu",
+            FP4_MMA_M16_ROWS,
+            FP4_MMA_M16_THREADS,
+        )
+    } else if rows <= FP4_MMA_M32_ROWS {
+        (
+            "proj_gemm_fp4_mma_m32_swiglu",
+            FP4_MMA_M32_ROWS,
+            FP4_MMA_M32_THREADS,
+        )
+    } else {
+        (
+            "proj_gemm_fp4_mma_m64_swiglu",
+            FP4_MMA_M64_ROWS,
+            FP4_MMA_M64_THREADS,
+        )
+    };
+    Ok(Fp4MmaSwigluLaunch {
+        entry,
+        grid: (
+            u32_of(outputs / FP4_MMA_SWIGLU_OUTPUTS)?,
+            u32_of(rows.div_ceil(bm))?,
+            1,
+        ),
+        block: (threads, 1, 1),
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Fused NVFP4 MMA SwiGLU launcher binds ordinal, recording, plan, output, input, weights, scales, and active_rows"
+)]
+fn launch_fp4_mma_swiglu(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    plan: &GemmPlan,
+    out: (Buffer<'_, Fp4Pair>, Buffer<'_, Fp8>),
+    codes: (Buffer<'_, Fp4Pair>, Buffer<'_, Fp8>),
+    weights: (WeightRef<'_>, WeightRef<'_>),
+    scales: (f32, f32, f32),
+    active_rows: Option<Buffer<'_, i32>>,
+) -> Result<()> {
+    let GemmPlan {
+        rows,
+        outputs,
+        columns,
+        ..
+    } = *plan;
+    let (
+        WeightRef::Fp4 {
+            weight: g_codes,
+            scales: g_scales,
+            ..
+        },
+        WeightRef::Fp4 {
+            weight: u_codes,
+            scales: u_scales,
+            ..
+        },
+    ) = weights
+    else {
+        return Err(Error::invalid("fused NVFP4 SwiGLU takes FP4 weights"));
+    };
+    if rows == 0 || outputs == 0 || columns == 0 {
+        return Err(Error::invalid("fused NVFP4 SwiGLU geometry"));
+    }
+    let _ = out
+        .0
+        .require("SwiGLU codes", rows * (outputs / PAIR_DIVISOR))?;
+    let _ = out
+        .1
+        .require("SwiGLU scales", rows * (outputs / FP4_GROUP))?;
+    let _ = codes
+        .0
+        .require("FP4 codes", rows * (columns / PAIR_DIVISOR))?;
+    let _ = codes
+        .1
+        .require("FP4 scales", rows * (columns / FP4_GROUP))?;
+    let _ = g_codes.require("gate codes", outputs * (columns / PAIR_DIVISOR))?;
+    let _ = g_scales.require("gate scales", outputs * (columns / FP4_GROUP))?;
+    let _ = u_codes.require("up codes", outputs * (columns / PAIR_DIVISOR))?;
+    let _ = u_scales.require("up scales", outputs * (columns / FP4_GROUP))?;
+    let launch = select_fp4_mma_swiglu_launch(
+        ordinal,
+        rows,
+        outputs,
+        columns,
+        out.0.address(),
+        (codes.0.address(), codes.1.address()),
+        (
+            (g_codes.address(), g_scales.address()),
+            (u_codes.address(), u_scales.address()),
+        ),
+    )?;
+    let active_arg = if let Some(meta) = active_rows {
+        require_min(meta, "FP4 active_rows metadata", FUSED_ACTIVE_ROWS_WORDS)?;
+        recording.retain(meta);
+        Argument::buffer(meta)
+    } else {
+        Argument::Address(0)
+    };
+    recording.retain(out.0);
+    recording.retain(out.1);
+    recording.retain(codes.0);
+    recording.retain(codes.1);
+    recording.retain(g_codes);
+    recording.retain(g_scales);
+    recording.retain(u_codes);
+    recording.retain(u_scales);
+    let args = vec![
+        Argument::buffer(out.0),
+        Argument::buffer(out.1),
+        Argument::buffer(codes.0),
+        Argument::buffer(codes.1),
+        Argument::buffer(g_codes),
+        Argument::buffer(g_scales),
+        Argument::buffer(u_codes),
+        Argument::buffer(u_scales),
+        Argument::F32(scales.0),
+        Argument::F32(scales.1),
+        Argument::F32(scales.2),
+        Argument::I32(idx(rows)?),
+        Argument::I32(idx(outputs)?),
+        Argument::I32(idx(columns)?),
+        active_arg,
+    ];
+    launch_record(
+        ordinal,
+        recording,
+        launch.entry,
+        launch.grid,
+        launch.block,
         args,
     )
 }
@@ -2148,6 +2325,28 @@ impl Projection for FatbinProjection {
             codes,
             weights,
             inverse_scales,
+            active_rows,
+        )
+    }
+
+    fn gemm_fp4_mma_swiglu(
+        &self,
+        recording: &Recording<'_>,
+        plan: &GemmPlan,
+        out: (Buffer<'_, Fp4Pair>, Buffer<'_, Fp8>),
+        codes: (Buffer<'_, Fp4Pair>, Buffer<'_, Fp8>),
+        weights: (WeightRef<'_>, WeightRef<'_>),
+        scales: (f32, f32, f32),
+        active_rows: Option<Buffer<'_, i32>>,
+    ) -> Result<()> {
+        launch_fp4_mma_swiglu(
+            self.ordinal,
+            recording,
+            plan,
+            out,
+            codes,
+            weights,
+            scales,
             active_rows,
         )
     }

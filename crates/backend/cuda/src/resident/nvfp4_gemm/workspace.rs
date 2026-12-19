@@ -6,7 +6,7 @@ use super::super::capture::error as capture_error;
 use super::quant_reuse::{CaptureQuantReuse, QuantKey, QuantKind, QuantPairRole};
 use crate::constants::NVFP4_QUANT_CODES_TILE;
 use crate::constants::NVFP4_QUANT_SCALES_TILE;
-use crate::constants::{FP8_BLOCK_COLUMNS, FP8_MMA_MIN_ROWS};
+use crate::constants::{FP4_MMA_MIN_ROWS, FP8_BLOCK_COLUMNS, FP8_MMA_MIN_ROWS};
 use crate::resident::norm_fp4;
 use infer_cuda_kernels::contract::{
     Buffer, FUSED_THREE_OUTPUTS, FUSED_TWO_OUTPUTS, Fp4Pair, Fp4QuantKind, Fp4QuantPlan, Fp8,
@@ -36,6 +36,7 @@ const FP4_FUSED_TILE_OUTPUTS: usize = 64;
 const FP4_FUSED_K_ALIGN: usize = 128;
 const FP4_FUSED_CODE_ALIGN_BYTES: u64 = 16;
 const FP4_FUSED_SCALE_ALIGN_BYTES: u64 = 8;
+const FP4_SWIGLU_OUT_ALIGN_BYTES: u64 = 8;
 
 use super::super::capture;
 use super::super::fp8_quant_reduction;
@@ -116,6 +117,8 @@ pub struct Workspace {
     fp8: BTreeMap<Fp8Key, Fp8Buffers>,
     /// Shared scratch for deterministic multi-row BF16 MMA Split-K partials (`[8, 16, 4096]`).
     dense_split_scratch: Option<Allocation<f32>>,
+    /// Whether the target device supports native SM120+ `mma.sync.m16n8k64` NVFP4 kernels.
+    native_fp4_mma: bool,
 }
 
 impl Workspace {
@@ -327,6 +330,7 @@ impl Workspace {
             vendor_fp4,
             vendor_diagnostic: vendor_diagnostic_enabled(),
             dense_split_scratch: None,
+            native_fp4_mma: device.target().supports_native_fp4_mma(),
         };
         workspace.extend(device, graph, weights, widths)?;
         if prepare_prompts {
@@ -557,21 +561,150 @@ impl Workspace {
         )
     }
 
+    /// Whether the native fused NVFP4 gate/up `SwiGLU` kernel can run for this geometry.
+    pub(crate) fn fp4_swiglu_ready(
+        &self,
+        gate: &ProjectionWeight,
+        up: &ProjectionWeight,
+        rows: usize,
+        columns: usize,
+        hidden: usize,
+    ) -> bool {
+        let (ProjectionWeight::Fp4(gw, gs, _), ProjectionWeight::Fp4(uw, us, _)) = (gate, up)
+        else {
+            return false;
+        };
+        if rows == 0 || columns == hidden {
+            return false;
+        }
+        let Some((out_codes, _)) = self.buffers.get(&(rows, hidden)) else {
+            return false;
+        };
+        if !self.buffers.contains_key(&(rows, columns))
+            || !out_codes
+                .operand()
+                .address()
+                .is_multiple_of(FP4_SWIGLU_OUT_ALIGN_BYTES)
+        {
+            return false;
+        }
+        if rows < FP4_MMA_MIN_ROWS {
+            return false;
+        }
+        self.native_fp4_mma
+            && hidden > 0
+            && hidden.is_multiple_of(FP4_FUSED_TILE_OUTPUTS)
+            && columns >= FP4_FUSED_K_ALIGN
+            && columns.is_multiple_of(FP4_FUSED_K_ALIGN)
+            && buffer(gw).is_ok_and(|b| b.address().is_multiple_of(FP4_FUSED_CODE_ALIGN_BYTES))
+            && buffer(uw).is_ok_and(|b| b.address().is_multiple_of(FP4_FUSED_CODE_ALIGN_BYTES))
+            && buffer(gs).is_ok_and(|b| b.address().is_multiple_of(FP4_FUSED_SCALE_ALIGN_BYTES))
+            && buffer(us).is_ok_and(|b| b.address().is_multiple_of(FP4_FUSED_SCALE_ALIGN_BYTES))
+    }
+
+    /// Record the native fused NVFP4 gate/up `SwiGLU` kernel directly into the down projection's
+    /// activation code/scale buffers.
+    pub(crate) fn record_fp4_swiglu_active(
+        &mut self,
+        (contract, scope): (&Kernels, &Recording<'_>),
+        (gate, up): (&ProjectionWeight, &ProjectionWeight),
+        (input_scale, down_scale): (f32, f32),
+        input: Buffer<'_, f32>,
+        (rows, columns, hidden): (usize, usize, usize),
+        active_rows: Option<Buffer<'_, i32>>,
+    ) -> Result<()> {
+        let pending = self.norm_fp4.take();
+        let (ProjectionWeight::Fp4(_, _, gate_global), ProjectionWeight::Fp4(_, _, up_global)) =
+            (gate, up)
+        else {
+            return Err(capture::error("native fused SwiGLU weights"));
+        };
+        if !self.fp4_swiglu_ready(gate, up, rows, columns, hidden) {
+            return Err(capture::error("native fused SwiGLU geometry"));
+        }
+        self.quant_reuse.clear();
+        let missing = || capture::error("FP4 quantization workspace missing");
+        let (q, qs) = self.buffers.get(&(rows, columns)).ok_or_else(missing)?;
+        let (codes, code_scales) = self.buffers.get(&(rows, hidden)).ok_or_else(missing)?;
+        let (q, qs) = (q.operand(), qs.operand());
+        let ready = pending.is_some_and(|pending| {
+            pending.binding
+                == norm_fp4::Binding {
+                    pointer: input.address(),
+                    rows,
+                    columns,
+                    scale_bits: input_scale.to_bits(),
+                    codes: q.address(),
+                    scales: qs.address(),
+                }
+        });
+        #[cfg(test)]
+        norm_fp4::record_consumption(ready);
+        if !ready {
+            contract
+                .projection
+                .quantize_fp4(
+                    scope,
+                    &fp4_quant_plan(rows, columns),
+                    q,
+                    qs,
+                    input,
+                    input_scale,
+                )
+                .map_err(capture_error)?;
+        }
+        contract
+            .projection
+            .gemm_fp4_mma_swiglu(
+                scope,
+                &GemmPlan {
+                    main_loop: GemmLoop::Plain,
+                    rows,
+                    outputs: hidden,
+                    columns,
+                    tile: native_tile(rows),
+                },
+                (codes.operand(), code_scales.operand()),
+                (q, qs),
+                (gate.weight_ref()?, up.weight_ref()?),
+                (
+                    1.0 / (gate_global * input_scale),
+                    1.0 / (up_global * input_scale),
+                    down_scale,
+                ),
+                active_rows,
+            )
+            .map_err(capture_error)
+    }
+
     /// Down projection whose activation codes [`Self::record_gate_up_swiglu`] already wrote.
     pub(crate) fn record_prequantized(
+        &self,
+        target: (&Kernels, &Recording<'_>),
+        weight: &ProjectionWeight,
+        scale: f32,
+        output: RowMajor<'_, f32>,
+        columns: usize,
+    ) -> Result<()> {
+        self.record_prequantized_active(target, weight, scale, output, columns, None)
+    }
+
+    /// Down projection whose activation codes were already quantized by a fused gate/up kernel.
+    pub(crate) fn record_prequantized_active(
         &self,
         (contract, scope): (&Kernels, &Recording<'_>),
         weight: &ProjectionWeight,
         scale: f32,
         output: RowMajor<'_, f32>,
         columns: usize,
+        active_rows: Option<Buffer<'_, i32>>,
     ) -> Result<()> {
         let rows = output.rows;
         let (q, qs) = self
             .buffers
             .get(&(rows, columns))
             .ok_or_else(|| capture::error("FP4 quantization workspace missing"))?;
-        Self::record_quantized_gemm(
+        Self::record_quantized_gemm_active(
             &self.strategies,
             (contract, scope),
             weight,
@@ -579,6 +712,7 @@ impl Workspace {
             (q.operand(), qs.operand()),
             output,
             (rows, columns),
+            active_rows,
         )
     }
 
@@ -613,20 +747,6 @@ impl Workspace {
             output,
             columns,
             active_rows,
-        )
-    }
-
-    fn record_quantized_gemm(
-        strategies: &BTreeMap<StrategyKey, GemmConfig>,
-        target: (&Kernels, &Recording<'_>),
-        weight: &ProjectionWeight,
-        scale: f32,
-        quantized: (Buffer<'_, Fp4Pair>, Buffer<'_, Fp8>),
-        output: RowMajor<'_, f32>,
-        shape: (usize, usize),
-    ) -> Result<()> {
-        Self::record_quantized_gemm_active(
-            strategies, target, weight, scale, quantized, output, shape, None,
         )
     }
     /// Whether the FP4 quantizer buffers for `rows × columns` exist for a fused norm to fill.
