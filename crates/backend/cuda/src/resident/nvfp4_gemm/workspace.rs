@@ -31,6 +31,11 @@ use crate::tuning::resident_gemm::swiglu::{self, Binding as SwigluBinding};
 
 const FP8_FUSED3_TILE_ROWS: usize = 64;
 const FP8_FUSED3_ALIGN_BYTES: u64 = 16;
+const FP4_FUSED_TILE_ROWS: usize = 32;
+const FP4_FUSED_TILE_OUTPUTS: usize = 64;
+const FP4_FUSED_K_ALIGN: usize = 128;
+const FP4_FUSED_CODE_ALIGN_BYTES: u64 = 16;
+const FP4_FUSED_SCALE_ALIGN_BYTES: u64 = 8;
 
 use super::super::capture;
 use super::super::fp8_quant_reduction;
@@ -352,7 +357,7 @@ impl Workspace {
         clippy::too_many_arguments,
         reason = "Quantization records the exact view pointer alongside its original projection contract"
     )]
-    pub(super) fn record_input(
+    pub(super) fn record_input_active(
         &mut self,
         (contract, scope): (&Kernels, &Recording<'_>),
         weight: &ProjectionWeight,
@@ -360,7 +365,7 @@ impl Workspace {
         input: Buffer<'_, f32>,
         output: RowMajor<'_, f32>,
         columns: usize,
-        certified: bool,
+        (certified, active_rows): (bool, Option<Buffer<'_, i32>>),
     ) -> Result<()> {
         let ProjectionWeight::Fp4(..) = weight else {
             return Err(capture::error("FP4 workspace weight"));
@@ -389,7 +394,7 @@ impl Workspace {
                     .quantize_fp4(scope, &fp4_quant_plan(rows, columns), q, qs, input, scale)
                     .map_err(capture_error)?;
             }
-            Self::record_quantized_gemm(
+            Self::record_quantized_gemm_active(
                 &self.strategies,
                 (contract, scope),
                 weight,
@@ -397,6 +402,7 @@ impl Workspace {
                 (q, qs),
                 output,
                 (rows, columns),
+                active_rows,
             )
         };
         let result = record();
@@ -405,12 +411,12 @@ impl Workspace {
     }
 
     /// Down projection of a gated MLP: quantize `silu(gate) * up` straight into the activation
-    /// codes, then run the same row-tiled W4A4 GEMM as [`Self::record_input`].
+    /// codes, then run the same row-tiled W4A4 GEMM as [`Self::record_input_active`].
     #[expect(
         clippy::too_many_arguments,
         reason = "The fused quantizer names both MLP halves next to the projection contract"
     )]
-    pub(crate) fn record_swiglu_input(
+    pub(crate) fn record_swiglu_input_active(
         &mut self,
         (contract, scope): (&Kernels, &Recording<'_>),
         weight: &ProjectionWeight,
@@ -419,6 +425,7 @@ impl Workspace {
         up: Buffer<'_, f32>,
         output: RowMajor<'_, f32>,
         columns: usize,
+        active_rows: Option<Buffer<'_, i32>>,
     ) -> Result<()> {
         let ProjectionWeight::Fp4(..) = weight else {
             return Err(capture::error("FP4 workspace weight"));
@@ -445,7 +452,7 @@ impl Workspace {
                 scale,
             )
             .map_err(capture_error)?;
-        Self::record_quantized_gemm(
+        Self::record_quantized_gemm_active(
             &self.strategies,
             (contract, scope),
             weight,
@@ -453,6 +460,7 @@ impl Workspace {
             (q, qs),
             output,
             (rows, columns),
+            active_rows,
         )
     }
 
@@ -564,7 +572,11 @@ impl Workspace {
         )
     }
 
-    fn record_quantized_gemm(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Quantized NVFP4 GEMM forwards strategies, kernels, weight, scale, codes, output, shape, and active_rows"
+    )]
+    fn record_quantized_gemm_active(
         strategies: &BTreeMap<StrategyKey, GemmConfig>,
         (contract, scope): (&Kernels, &Recording<'_>),
         weight: &ProjectionWeight,
@@ -572,27 +584,40 @@ impl Workspace {
         quantized: (Buffer<'_, Fp4Pair>, Buffer<'_, Fp8>),
         output: RowMajor<'_, f32>,
         (rows, columns): (usize, usize),
+        active_rows: Option<Buffer<'_, i32>>,
     ) -> Result<()> {
-        {
-            let outputs = output.columns;
-            let config = strategies
-                .get(&(
-                    ResidentGemmWeightKey::new(weight, scale).map_err(capture::error)?,
-                    rows,
-                    outputs,
-                    columns,
-                ))
-                .copied()
-                .unwrap_or_else(|| GemmConfig::baseline(rows));
-            config.record(
-                (contract, scope),
-                (weight, scale),
-                quantized,
-                output,
+        let outputs = output.columns;
+        let config = strategies
+            .get(&(
+                ResidentGemmWeightKey::new(weight, scale).map_err(capture::error)?,
+                rows,
+                outputs,
                 columns,
-            )?;
-            Ok(())
-        }
+            ))
+            .copied()
+            .unwrap_or_else(|| GemmConfig::baseline(rows));
+        config.record_active(
+            (contract, scope),
+            (weight, scale),
+            quantized,
+            output,
+            columns,
+            active_rows,
+        )
+    }
+
+    fn record_quantized_gemm(
+        strategies: &BTreeMap<StrategyKey, GemmConfig>,
+        target: (&Kernels, &Recording<'_>),
+        weight: &ProjectionWeight,
+        scale: f32,
+        quantized: (Buffer<'_, Fp4Pair>, Buffer<'_, Fp8>),
+        output: RowMajor<'_, f32>,
+        shape: (usize, usize),
+    ) -> Result<()> {
+        Self::record_quantized_gemm_active(
+            strategies, target, weight, scale, quantized, output, shape, None,
+        )
     }
     /// Whether the FP4 quantizer buffers for `rows × columns` exist for a fused norm to fill.
     pub(crate) fn norm_fp4_ready(&self, rows: usize, columns: usize) -> bool {
@@ -839,6 +864,210 @@ impl Workspace {
             (rows, columns),
             (use_block_lt, active_rows),
         )
+    }
+
+    pub(crate) fn fp4_fused_ready(
+        &self,
+        weight: &ProjectionWeight,
+        output: RowMajor<'_, f32>,
+        columns: usize,
+    ) -> bool {
+        let ProjectionWeight::Fp4(w, ws, _) = weight else {
+            return false;
+        };
+        let rows = output.rows;
+        let outputs = output.columns;
+        rows >= FP4_FUSED_TILE_ROWS
+            && rows.is_multiple_of(FP4_FUSED_TILE_ROWS)
+            && columns >= FP4_FUSED_K_ALIGN
+            && columns.is_multiple_of(FP4_FUSED_K_ALIGN)
+            && outputs > 0
+            && outputs.is_multiple_of(FP4_FUSED_TILE_OUTPUTS)
+            && buffer(w).is_ok_and(|buf| buf.address().is_multiple_of(FP4_FUSED_CODE_ALIGN_BYTES))
+            && buffer(ws).is_ok_and(|buf| buf.address().is_multiple_of(FP4_FUSED_SCALE_ALIGN_BYTES))
+            && output
+                .buffer
+                .address()
+                .is_multiple_of(FP4_FUSED_CODE_ALIGN_BYTES)
+            && self.buffers.contains_key(&(rows, columns))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Fused two-output NVFP4 launcher forwards kernels, weights, scale, input, outputs, columns, and active_rows"
+    )]
+    pub(crate) fn record_fp4_fused2(
+        &mut self,
+        (contract, scope): (&Kernels, &Recording<'_>),
+        weights: [&ProjectionWeight; FUSED_TWO_OUTPUTS],
+        scale: f32,
+        input: Buffer<'_, f32>,
+        outputs: [RowMajor<'_, f32>; FUSED_TWO_OUTPUTS],
+        columns: usize,
+        active_rows: Option<Buffer<'_, i32>>,
+    ) -> Result<()> {
+        self.record_fp4_fused(
+            (contract, scope),
+            weights,
+            scale,
+            input,
+            outputs,
+            columns,
+            active_rows,
+            |plan, out_bufs, codes, weight_refs, alphas| {
+                contract.projection.gemm_fp4_mma_fused2(
+                    scope,
+                    plan,
+                    out_bufs,
+                    codes,
+                    weight_refs,
+                    alphas,
+                    active_rows,
+                )
+            },
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Fused three-output NVFP4 launcher forwards kernels, weights, scale, input, outputs, columns, and active_rows"
+    )]
+    pub(crate) fn record_fp4_fused3(
+        &mut self,
+        (contract, scope): (&Kernels, &Recording<'_>),
+        weights: [&ProjectionWeight; FUSED_THREE_OUTPUTS],
+        scale: f32,
+        input: Buffer<'_, f32>,
+        outputs: [RowMajor<'_, f32>; FUSED_THREE_OUTPUTS],
+        columns: usize,
+        active_rows: Option<Buffer<'_, i32>>,
+    ) -> Result<()> {
+        self.record_fp4_fused(
+            (contract, scope),
+            weights,
+            scale,
+            input,
+            outputs,
+            columns,
+            active_rows,
+            |plan, out_bufs, codes, weight_refs, alphas| {
+                contract.projection.gemm_fp4_mma_fused3(
+                    scope,
+                    plan,
+                    out_bufs,
+                    codes,
+                    weight_refs,
+                    alphas,
+                    active_rows,
+                )
+            },
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Shared fused NVFP4 launcher owns quant reuse, scale preparation, and SM120 fallback"
+    )]
+    fn record_fp4_fused<const K: usize>(
+        &mut self,
+        (contract, scope): (&Kernels, &Recording<'_>),
+        weights: [&ProjectionWeight; K],
+        scale: f32,
+        input: Buffer<'_, f32>,
+        outputs: [RowMajor<'_, f32>; K],
+        columns: usize,
+        active_rows: Option<Buffer<'_, i32>>,
+        launch: impl FnOnce(
+            &GemmPlan,
+            [Buffer<'_, f32>; K],
+            (Buffer<'_, Fp4Pair>, Buffer<'_, Fp8>),
+            [WeightRef<'_>; K],
+            [f32; K],
+        ) -> Result<()>,
+    ) -> Result<()> {
+        let rows = outputs[0].rows;
+        let (q, qs) = self
+            .buffers
+            .get(&(rows, columns))
+            .ok_or_else(|| capture_error("FP4 fused quantization workspace missing"))?;
+        let (q, qs) = (q.operand(), qs.operand());
+        let norm_ready = self.norm_fp4.take().is_some_and(|pending| {
+            pending.binding
+                == norm_fp4::Binding {
+                    pointer: input.address(),
+                    rows,
+                    columns,
+                    scale_bits: scale.to_bits(),
+                    codes: q.address(),
+                    scales: qs.address(),
+                }
+        });
+        let key = quant_key(
+            true,
+            input,
+            outputs[0],
+            rows,
+            columns,
+            QuantKind::Fp4(scale.to_bits()),
+            (q, qs),
+            false,
+        );
+        let (reuse, ticket) = self.quant_reuse.prepare(key);
+        let result = (|| -> Result<()> {
+            if !(reuse || norm_ready) {
+                contract
+                    .projection
+                    .quantize_fp4(scope, &fp4_quant_plan(rows, columns), q, qs, input, scale)
+                    .map_err(capture_error)?;
+            }
+            let mut weight_refs = Vec::with_capacity(K);
+            let mut out_bufs = Vec::with_capacity(K);
+            let mut alphas = [0.0f32; K];
+            let mut total_outputs = 0usize;
+            for (i, (&weight, out)) in weights.iter().zip(outputs.iter()).enumerate() {
+                let ProjectionWeight::Fp4(_, _, global) = weight else {
+                    return Err(capture_error("FP4 fused weight"));
+                };
+                weight_refs.push(weight.weight_ref()?);
+                out_bufs.push(out.buffer);
+                alphas[i] = 1.0 / (global * scale);
+                total_outputs += out.columns;
+            }
+            let out_arr: [Buffer<'_, f32>; K] = out_bufs
+                .try_into()
+                .map_err(|_| capture_error("FP4 fused output count mismatch"))?;
+            let weight_arr: [WeightRef<'_>; K] = weight_refs
+                .try_into()
+                .map_err(|_| capture_error("FP4 fused weight count mismatch"))?;
+            let plan = GemmPlan {
+                main_loop: GemmLoop::Plain,
+                rows,
+                outputs: total_outputs,
+                columns,
+                tile: native_tile(rows),
+            };
+            match launch(&plan, out_arr, (q, qs), weight_arr, alphas) {
+                Ok(()) => Ok(()),
+                Err(error) if error.code == infer_core::ErrorCode::Unsupported => {
+                    for (&weight, &out) in weights.iter().zip(outputs.iter()) {
+                        Self::record_quantized_gemm_active(
+                            &self.strategies,
+                            (contract, scope),
+                            weight,
+                            scale,
+                            (q, qs),
+                            out,
+                            (rows, columns),
+                            active_rows,
+                        )?;
+                    }
+                    Ok(())
+                }
+                Err(error) => Err(capture_error(error)),
+            }
+        })();
+        self.quant_reuse.finish(ticket, result.is_ok());
+        result
     }
 
     pub(crate) fn fp8_block_fused_ready(

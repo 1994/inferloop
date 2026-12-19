@@ -3544,7 +3544,7 @@ __device__ __forceinline__ void load_fp4_tile_async(
 }
 
 template <int BM, int BN, int WARPS_M, int WARPS_N, int THREADS, int STAGES>
-__device__ __forceinline__ void fp4_mma_sm120_body(
+__device__ __forceinline__ void fp4_mma_sm120_core(
     float* __restrict__ out,
     const uint8_t* __restrict__ a_codes,
     const uint8_t* __restrict__ a_scales,
@@ -3553,7 +3553,9 @@ __device__ __forceinline__ void fp4_mma_sm120_body(
     float alpha,
     int rows,
     int outputs,
-    int cols
+    int cols,
+    int m_base,
+    int n_base
 ) {
     constexpr int BK = 128;
     constexpr int BK_BYTES = 64;
@@ -3562,12 +3564,6 @@ __device__ __forceinline__ void fp4_mma_sm120_body(
     constexpr int WN = BN / WARPS_N;
     constexpr int MTILES = WM / 16;
     constexpr int NTILES = WN / 8;
-
-    int tile_m = 0;
-    int tile_n = 0;
-    fp8_mma_swizzle_tiles<8>(tile_m, tile_n);
-    const int m_base = tile_m * BM;
-    const int n_base = tile_n * BN;
 
     __shared__ alignas(16) uint8_t smem_a[STAGES][BM * BK_BYTES];
     __shared__ alignas(16) uint8_t smem_b[STAGES][BN * BK_BYTES];
@@ -3765,7 +3761,77 @@ __device__ __forceinline__ void fp4_mma_sm120_body(
         }
     }
 }
+
+template <int BM, int BN, int WARPS_M, int WARPS_N, int THREADS, int STAGES>
+__device__ __forceinline__ void fp4_mma_sm120_body(
+    float* __restrict__ out,
+    const uint8_t* __restrict__ a_codes,
+    const uint8_t* __restrict__ a_scales,
+    const uint8_t* __restrict__ w_codes,
+    const uint8_t* __restrict__ w_scales,
+    float alpha,
+    int rows,
+    int outputs,
+    int cols,
+    const int* __restrict__ active_rows
+) {
+    int tile_m = 0;
+    int tile_n = 0;
+    fp8_mma_swizzle_tiles<8>(tile_m, tile_n);
+    const int m_base = tile_m * BM;
+    if (fp8_blk128_tile_inactive(active_rows, rows, m_base)) {
+        return;
+    }
+    const int n_base = tile_n * BN;
+    fp4_mma_sm120_core<BM, BN, WARPS_M, WARPS_N, THREADS, STAGES>(
+        out, a_codes, a_scales, w_codes, w_scales, alpha, rows, outputs, cols, m_base, n_base);
+}
 #else
+template <int BM, int BN, int THREADS>
+__device__ __forceinline__ void fp4_mma_fallback_tile(
+    float* __restrict__ out,
+    const uint8_t* __restrict__ a_codes,
+    const uint8_t* __restrict__ a_scales,
+    const uint8_t* __restrict__ w_codes,
+    const uint8_t* __restrict__ w_scales,
+    float alpha,
+    int rows,
+    int outputs,
+    int cols,
+    int m_base,
+    int n_base
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int half_cols = cols >> 1;
+    const int scale_cols = cols >> 4;
+    constexpr int TOTAL = BM * BN;
+#pragma unroll 1
+    for (int idx = tid; idx < TOTAL; idx += THREADS) {
+        const int r = idx / BN;
+        const int c = idx % BN;
+        const int gm = m_base + r;
+        const int gn = n_base + c;
+        if (gm < rows && gn < outputs) {
+            float total = 0.0f;
+#pragma unroll 1
+            for (int k = 0; k < cols; ++k) {
+                const uint8_t ap = a_codes[static_cast<size_t>(gm) * half_cols + (k >> 1)];
+                const uint8_t an = ((k & 1) == 0) ? (ap & 0x0Fu) : ((ap >> 4) & 0x0Fu);
+                const uint8_t wp = w_codes[static_cast<size_t>(gn) * half_cols + (k >> 1)];
+                const uint8_t wn = ((k & 1) == 0) ? (wp & 0x0Fu) : ((wp >> 4) & 0x0Fu);
+                const float av =
+                    fp4_e2m1_magnitude(an) *
+                    fp8_e4m3_to_f32(a_scales[static_cast<size_t>(gm) * scale_cols + (k >> 4)]);
+                const float wv =
+                    fp4_e2m1_magnitude(wn) *
+                    fp8_e4m3_to_f32(w_scales[static_cast<size_t>(gn) * scale_cols + (k >> 4)]);
+                total = fmaf(av, wv, total);
+            }
+            out[static_cast<size_t>(gm) * outputs + gn] = total * alpha;
+        }
+    }
+}
+
 template <int BM, int BN, int THREADS>
 __device__ __forceinline__ void fp4_mma_fallback_body(
     float* __restrict__ out,
@@ -3776,39 +3842,125 @@ __device__ __forceinline__ void fp4_mma_fallback_body(
     float alpha,
     int rows,
     int outputs,
-    int cols
+    int cols,
+    const int* __restrict__ active_rows
 ) {
-    const int tid = static_cast<int>(threadIdx.x);
     const int m_base = static_cast<int>(blockIdx.y) * BM;
-    const int n_base = static_cast<int>(blockIdx.x) * BN;
-    const int half_cols = cols >> 1;
-    const int scale_cols = cols >> 4;
-    constexpr int TOTAL = BM * BN;
-    for (int idx = tid; idx < TOTAL; idx += THREADS) {
-        const int r = idx / BN;
-        const int c = idx % BN;
-        const int gm = m_base + r;
-        const int gn = n_base + c;
-        if (gm < rows && gn < outputs) {
-            float total = 0.0f;
-            const uint8_t* ar = a_codes + static_cast<size_t>(gm) * half_cols;
-            const uint8_t* as = a_scales + static_cast<size_t>(gm) * scale_cols;
-            const uint8_t* wr = w_codes + static_cast<size_t>(gn) * half_cols;
-            const uint8_t* ws = w_scales + static_cast<size_t>(gn) * scale_cols;
-            for (int k = 0; k < cols; ++k) {
-                const uint8_t ap = ar[k >> 1];
-                const uint8_t an = ((k & 1) == 0) ? (ap & 0x0Fu) : ((ap >> 4) & 0x0Fu);
-                const uint8_t wp = wr[k >> 1];
-                const uint8_t wn = ((k & 1) == 0) ? (wp & 0x0Fu) : ((wp >> 4) & 0x0Fu);
-                const float av = fp4_e2m1_to_f32(an) * fp8_e4m3_to_f32(as[k >> 4]);
-                const float wv = fp4_e2m1_to_f32(wn) * fp8_e4m3_to_f32(ws[k >> 4]);
-                total = fmaf(av, wv, total);
-            }
-            out[static_cast<size_t>(gm) * outputs + gn] = total * alpha;
-        }
+    if (fp8_blk128_tile_inactive(active_rows, rows, m_base)) {
+        return;
     }
+    const int n_base = static_cast<int>(blockIdx.x) * BN;
+    fp4_mma_fallback_tile<BM, BN, THREADS>(
+        out, a_codes, a_scales, w_codes, w_scales, alpha, rows, outputs, cols, m_base, n_base);
 }
 #endif
+
+template <int BM, int BN, int WARPS_M, int WARPS_N, int THREADS, int STAGES>
+__device__ __forceinline__ void fp4_mma_fused2_body(
+    float* __restrict__ o0,
+    float* __restrict__ o1,
+    const uint8_t* __restrict__ a_codes,
+    const uint8_t* __restrict__ a_scales,
+    const uint8_t* __restrict__ w0,
+    const uint8_t* __restrict__ w1,
+    const uint8_t* __restrict__ ws0,
+    const uint8_t* __restrict__ ws1,
+    float a0,
+    float a1,
+    int rows,
+    int n0,
+    int n1,
+    int cols,
+    const int* __restrict__ active_rows
+) {
+    int tile_m = 0;
+    int tile_n = 0;
+    fp8_mma_swizzle_tiles<8>(tile_m, tile_n);
+    const int m_base = tile_m * BM;
+    if (fp8_blk128_tile_inactive(active_rows, rows, m_base)) {
+        return;
+    }
+    const int n_global = tile_n * BN;
+    const bool first = (n_global < n0);
+    float* out_sel = first ? o0 : o1;
+    const uint8_t* w_sel = first ? w0 : w1;
+    const uint8_t* ws_sel = first ? ws0 : ws1;
+    const float alpha_sel = first ? a0 : a1;
+    const int outputs_sel = first ? n0 : n1;
+    const int n_local = first ? n_global : (n_global - n0);
+#if INFER_HAS_BLACKWELL_FP4
+    fp4_mma_sm120_core<BM, BN, WARPS_M, WARPS_N, THREADS, STAGES>(
+        out_sel, a_codes, a_scales, w_sel, ws_sel, alpha_sel, rows, outputs_sel, cols, m_base,
+        n_local);
+#else
+    fp4_mma_fallback_tile<BM, BN, THREADS>(
+        out_sel, a_codes, a_scales, w_sel, ws_sel, alpha_sel, rows, outputs_sel, cols, m_base,
+        n_local);
+#endif
+}
+
+template <int BM, int BN, int WARPS_M, int WARPS_N, int THREADS, int STAGES>
+__device__ __forceinline__ void fp4_mma_fused3_body(
+    float* __restrict__ o0,
+    float* __restrict__ o1,
+    float* __restrict__ o2,
+    const uint8_t* __restrict__ a_codes,
+    const uint8_t* __restrict__ a_scales,
+    const uint8_t* __restrict__ w0,
+    const uint8_t* __restrict__ w1,
+    const uint8_t* __restrict__ w2,
+    const uint8_t* __restrict__ ws0,
+    const uint8_t* __restrict__ ws1,
+    const uint8_t* __restrict__ ws2,
+    float a0,
+    float a1,
+    float a2,
+    int rows,
+    int n0,
+    int n1,
+    int n2,
+    int cols,
+    const int* __restrict__ active_rows
+) {
+    int tile_m = 0;
+    int tile_n = 0;
+    fp8_mma_swizzle_tiles<8>(tile_m, tile_n);
+    const int m_base = tile_m * BM;
+    if (fp8_blk128_tile_inactive(active_rows, rows, m_base)) {
+        return;
+    }
+    const int n_global = tile_n * BN;
+    float* out_sel = o2;
+    const uint8_t* w_sel = w2;
+    const uint8_t* ws_sel = ws2;
+    float alpha_sel = a2;
+    int outputs_sel = n2;
+    int n_local = n_global - (n0 + n1);
+    if (n_global < n0) {
+        out_sel = o0;
+        w_sel = w0;
+        ws_sel = ws0;
+        alpha_sel = a0;
+        outputs_sel = n0;
+        n_local = n_global;
+    } else if (n_global < n0 + n1) {
+        out_sel = o1;
+        w_sel = w1;
+        ws_sel = ws1;
+        alpha_sel = a1;
+        outputs_sel = n1;
+        n_local = n_global - n0;
+    }
+#if INFER_HAS_BLACKWELL_FP4
+    fp4_mma_sm120_core<BM, BN, WARPS_M, WARPS_N, THREADS, STAGES>(
+        out_sel, a_codes, a_scales, w_sel, ws_sel, alpha_sel, rows, outputs_sel, cols, m_base,
+        n_local);
+#else
+    fp4_mma_fallback_tile<BM, BN, THREADS>(
+        out_sel, a_codes, a_scales, w_sel, ws_sel, alpha_sel, rows, outputs_sel, cols, m_base,
+        n_local);
+#endif
+}
 
 }  // namespace
 
@@ -3863,14 +4015,15 @@ extern "C" __global__ void __launch_bounds__(128) proj_gemm_fp4_mma_m16(
     float alpha,
     int rows,
     int outputs,
-    int cols
+    int cols,
+    const int* __restrict__ active_rows
 ) {
 #if INFER_HAS_BLACKWELL_FP4
     fp4_mma_sm120_body<16, 64, 1, 4, 128, 3>(
-        out, a_codes, a_scales, w_codes, w_scales, alpha, rows, outputs, cols);
+        out, a_codes, a_scales, w_codes, w_scales, alpha, rows, outputs, cols, active_rows);
 #else
     fp4_mma_fallback_body<16, 64, 128>(
-        out, a_codes, a_scales, w_codes, w_scales, alpha, rows, outputs, cols);
+        out, a_codes, a_scales, w_codes, w_scales, alpha, rows, outputs, cols, active_rows);
 #endif
 }
 
@@ -3883,14 +4036,15 @@ extern "C" __global__ void __launch_bounds__(128) proj_gemm_fp4_mma_m32(
     float alpha,
     int rows,
     int outputs,
-    int cols
+    int cols,
+    const int* __restrict__ active_rows
 ) {
 #if INFER_HAS_BLACKWELL_FP4
     fp4_mma_sm120_body<32, 64, 2, 2, 128, 3>(
-        out, a_codes, a_scales, w_codes, w_scales, alpha, rows, outputs, cols);
+        out, a_codes, a_scales, w_codes, w_scales, alpha, rows, outputs, cols, active_rows);
 #else
     fp4_mma_fallback_body<32, 64, 128>(
-        out, a_codes, a_scales, w_codes, w_scales, alpha, rows, outputs, cols);
+        out, a_codes, a_scales, w_codes, w_scales, alpha, rows, outputs, cols, active_rows);
 #endif
 }
 
@@ -3903,15 +4057,112 @@ extern "C" __global__ void __launch_bounds__(256) proj_gemm_fp4_mma_m64(
     float alpha,
     int rows,
     int outputs,
-    int cols
+    int cols,
+    const int* __restrict__ active_rows
 ) {
 #if INFER_HAS_BLACKWELL_FP4
     fp4_mma_sm120_body<64, 128, 2, 4, 256, 3>(
-        out, a_codes, a_scales, w_codes, w_scales, alpha, rows, outputs, cols);
+        out, a_codes, a_scales, w_codes, w_scales, alpha, rows, outputs, cols, active_rows);
 #else
     fp4_mma_fallback_body<64, 128, 256>(
-        out, a_codes, a_scales, w_codes, w_scales, alpha, rows, outputs, cols);
+        out, a_codes, a_scales, w_codes, w_scales, alpha, rows, outputs, cols, active_rows);
 #endif
+}
+
+extern "C" __global__ void __launch_bounds__(128) proj_gemm_fp4_mma_m32_fused2(
+    float* __restrict__ o0,
+    float* __restrict__ o1,
+    const uint8_t* __restrict__ a_codes,
+    const uint8_t* __restrict__ a_scales,
+    const uint8_t* __restrict__ w0,
+    const uint8_t* __restrict__ w1,
+    const uint8_t* __restrict__ ws0,
+    const uint8_t* __restrict__ ws1,
+    float a0,
+    float a1,
+    int rows,
+    int n0,
+    int n1,
+    int cols,
+    const int* __restrict__ active_rows
+) {
+    fp4_mma_fused2_body<32, 64, 2, 2, 128, 3>(
+        o0, o1, a_codes, a_scales, w0, w1, ws0, ws1, a0, a1, rows, n0, n1, cols, active_rows);
+}
+
+extern "C" __global__ void __launch_bounds__(128) proj_gemm_fp4_mma_m32_fused3(
+    float* __restrict__ o0,
+    float* __restrict__ o1,
+    float* __restrict__ o2,
+    const uint8_t* __restrict__ a_codes,
+    const uint8_t* __restrict__ a_scales,
+    const uint8_t* __restrict__ w0,
+    const uint8_t* __restrict__ w1,
+    const uint8_t* __restrict__ w2,
+    const uint8_t* __restrict__ ws0,
+    const uint8_t* __restrict__ ws1,
+    const uint8_t* __restrict__ ws2,
+    float a0,
+    float a1,
+    float a2,
+    int rows,
+    int n0,
+    int n1,
+    int n2,
+    int cols,
+    const int* __restrict__ active_rows
+) {
+    fp4_mma_fused3_body<32, 64, 2, 2, 128, 3>(
+        o0, o1, o2, a_codes, a_scales, w0, w1, w2, ws0, ws1, ws2, a0, a1, a2, rows, n0, n1, n2,
+        cols, active_rows);
+}
+
+extern "C" __global__ void __launch_bounds__(256) proj_gemm_fp4_mma_m64_fused2(
+    float* __restrict__ o0,
+    float* __restrict__ o1,
+    const uint8_t* __restrict__ a_codes,
+    const uint8_t* __restrict__ a_scales,
+    const uint8_t* __restrict__ w0,
+    const uint8_t* __restrict__ w1,
+    const uint8_t* __restrict__ ws0,
+    const uint8_t* __restrict__ ws1,
+    float a0,
+    float a1,
+    int rows,
+    int n0,
+    int n1,
+    int cols,
+    const int* __restrict__ active_rows
+) {
+    fp4_mma_fused2_body<64, 128, 2, 4, 256, 3>(
+        o0, o1, a_codes, a_scales, w0, w1, ws0, ws1, a0, a1, rows, n0, n1, cols, active_rows);
+}
+
+extern "C" __global__ void __launch_bounds__(256) proj_gemm_fp4_mma_m64_fused3(
+    float* __restrict__ o0,
+    float* __restrict__ o1,
+    float* __restrict__ o2,
+    const uint8_t* __restrict__ a_codes,
+    const uint8_t* __restrict__ a_scales,
+    const uint8_t* __restrict__ w0,
+    const uint8_t* __restrict__ w1,
+    const uint8_t* __restrict__ w2,
+    const uint8_t* __restrict__ ws0,
+    const uint8_t* __restrict__ ws1,
+    const uint8_t* __restrict__ ws2,
+    float a0,
+    float a1,
+    float a2,
+    int rows,
+    int n0,
+    int n1,
+    int n2,
+    int cols,
+    const int* __restrict__ active_rows
+) {
+    fp4_mma_fused3_body<64, 128, 2, 4, 256, 3>(
+        o0, o1, o2, a_codes, a_scales, w0, w1, w2, ws0, ws1, ws2, a0, a1, a2, rows, n0, n1, n2,
+        cols, active_rows);
 }
 
 extern "C" __global__ void proj_nvfp4_w4a32(

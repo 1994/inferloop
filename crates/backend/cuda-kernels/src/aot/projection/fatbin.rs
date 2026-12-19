@@ -32,7 +32,7 @@ use std::sync::{Arc, OnceLock};
 
 const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/projection-ops.fatbin"));
 
-const ENTRIES: [&str; 55] = [
+const ENTRIES: [&str; 59] = [
     "proj_pack_row",
     "proj_unpack_row",
     "proj_pack_three",
@@ -86,6 +86,10 @@ const ENTRIES: [&str; 55] = [
     "proj_gemm_fp4_mma_m16",
     "proj_gemm_fp4_mma_m32",
     "proj_gemm_fp4_mma_m64",
+    "proj_gemm_fp4_mma_m32_fused2",
+    "proj_gemm_fp4_mma_m32_fused3",
+    "proj_gemm_fp4_mma_m64_fused2",
+    "proj_gemm_fp4_mma_m64_fused3",
     "proj_gemm_swiglu_fp4",
     "proj_grouped_int",
 ];
@@ -254,7 +258,7 @@ const MMA_THREADS: u32 = 128;
 const MMA_BM: usize = 32;
 const MMA_BN: usize = 64;
 const MMA_NARROW_TILE: usize = 16;
-const MMA_NARROW_MAX_OUTPUTS: usize = 32;
+const MMA_NARROW_MAX_OUTPUTS: usize = 64;
 const MMA_ROW_THRESHOLD: usize = LMHEAD_MAX_BATCH_ROWS + 1;
 
 fn proj_module(ordinal: usize) -> Result<Arc<CoreEntries>> {
@@ -771,6 +775,188 @@ fn validate_fused_outputs<'a, const K: usize>(
             .map_err(|_| Error::invalid("FP8 MMA fused scale count mismatch"))?,
         strides,
     })
+}
+
+struct ValidatedFusedFp4Outputs<'a, const K: usize> {
+    n_cols: [usize; K],
+    w_codes: [Buffer<'a, Fp4Pair>; K],
+    w_scales: [Buffer<'a, Fp8>; K],
+}
+
+fn validate_fused_fp4_outputs<'a, const K: usize>(
+    outputs: &[Buffer<'_, f32>; K],
+    weights: &[WeightRef<'a>; K],
+    (rows, total_outputs, columns): (usize, usize, usize),
+) -> Result<ValidatedFusedFp4Outputs<'a, K>> {
+    let mut n_cols = [0usize; K];
+    let mut w_codes = Vec::with_capacity(K);
+    let mut w_scales = Vec::with_capacity(K);
+    for (i, (output_buf, weight_ref)) in outputs.iter().zip(weights).enumerate() {
+        if output_buf.is_empty() || !output_buf.len().is_multiple_of(rows) {
+            return Err(Error::invalid("FP4 MMA fused output shape"));
+        }
+        let n = output_buf.len() / rows;
+        if n == 0 || !n.is_multiple_of(FP4_MMA_M32_OUTPUTS) {
+            return Err(Error::invalid("FP4 MMA fused output alignment"));
+        }
+        let WeightRef::Fp4 {
+            weight: wc,
+            scales: ws,
+            ..
+        } = *weight_ref
+        else {
+            return Err(Error::invalid("FP4 MMA fused requires FP4 weights"));
+        };
+        let _ = output_buf.require("FP4 fused output", rows * n)?;
+        let _ = wc.require("FP4 fused weight codes", n * (columns / PAIR_DIVISOR))?;
+        let _ = ws.require("FP4 fused weight scales", n * (columns / FP4_GROUP))?;
+        if ((output_buf.address() | wc.address()) & (VECTOR_BYTES - 1)) != 0
+            || (ws.address() & (FP4_MMA_SCALE_ALIGN - 1)) != 0
+        {
+            return Err(Error::invalid("FP4 MMA fused alignment"));
+        }
+        n_cols[i] = n;
+        w_codes.push(wc);
+        w_scales.push(ws);
+    }
+    let n_sum: usize = n_cols.iter().sum();
+    if n_sum != total_outputs {
+        return Err(Error::invalid("FP4 MMA fused output sum mismatch"));
+    }
+    Ok(ValidatedFusedFp4Outputs {
+        n_cols,
+        w_codes: w_codes
+            .try_into()
+            .map_err(|_| Error::invalid("FP4 MMA fused weight count mismatch"))?,
+        w_scales: w_scales
+            .try_into()
+            .map_err(|_| Error::invalid("FP4 MMA fused scale count mismatch"))?,
+    })
+}
+
+fn select_fp4_fused_kernel(
+    rows: usize,
+    total_outputs: usize,
+    n_cols: &[usize],
+    entries: (&'static str, &'static str),
+) -> Result<(&'static str, usize, usize, u32)> {
+    let m64_ctas = (total_outputs / FP4_MMA_M64_OUTPUTS) * (rows / FP4_MMA_M64_ROWS);
+    if rows >= FP4_MMA_M64_MIN_ROWS
+        && rows.is_multiple_of(FP4_MMA_M64_ROWS)
+        && n_cols.iter().all(|n| n.is_multiple_of(FP4_MMA_M64_OUTPUTS))
+        && m64_ctas >= FP4_MMA_SATURATION_CTAS
+    {
+        return Ok((
+            entries.1,
+            FP4_MMA_M64_ROWS,
+            FP4_MMA_M64_OUTPUTS,
+            FP4_MMA_M64_THREADS,
+        ));
+    }
+    if rows >= FP4_MMA_M32_ROWS
+        && rows.is_multiple_of(FP4_MMA_M32_ROWS)
+        && n_cols.iter().all(|n| n.is_multiple_of(FP4_MMA_M32_OUTPUTS))
+    {
+        return Ok((
+            entries.0,
+            FP4_MMA_M32_ROWS,
+            FP4_MMA_M32_OUTPUTS,
+            FP4_MMA_M32_THREADS,
+        ));
+    }
+    Err(Error::invalid("FP4 MMA fused geometry"))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Fused NVFP4 MMA launcher binds ordinal, entries, recording, plan, outputs, codes, weights, scales, and active_rows"
+)]
+fn launch_fp4_mma_fused<const K: usize>(
+    ordinal: usize,
+    entries: (&'static str, &'static str),
+    recording: &Recording<'_>,
+    plan: &GemmPlan,
+    outputs: [Buffer<'_, f32>; K],
+    codes: (Buffer<'_, Fp4Pair>, Buffer<'_, Fp8>),
+    weights: [WeightRef<'_>; K],
+    inverse_scales: [f32; K],
+    active_rows: Option<Buffer<'_, i32>>,
+) -> Result<()> {
+    if !proj_module(ordinal)?.native_fp4_mma {
+        return Err(Error::unsupported("NVFP4 fused MMA requires SM120+"));
+    }
+    let GemmPlan {
+        rows,
+        outputs: total_outputs,
+        columns,
+        ..
+    } = *plan;
+    if rows == 0 || columns == 0 || !columns.is_multiple_of(FP4_MMA_FAST_K_ALIGN) {
+        return Err(Error::invalid("FP4 MMA fused geometry"));
+    }
+    let _ = codes
+        .0
+        .require("FP4 fused codes", rows * (columns / PAIR_DIVISOR))?;
+    let _ = codes
+        .1
+        .require("FP4 fused scales", rows * (columns / FP4_GROUP))?;
+    if (codes.0.address() & (VECTOR_BYTES - 1)) != 0
+        || (codes.1.address() & (FP4_MMA_SCALE_ALIGN - 1)) != 0
+    {
+        return Err(Error::invalid("FP4 MMA fused input alignment"));
+    }
+    let ValidatedFusedFp4Outputs {
+        n_cols,
+        w_codes,
+        w_scales,
+    } = validate_fused_fp4_outputs(&outputs, &weights, (rows, total_outputs, columns))?;
+    let (entry, tile_m, tile_n, threads) =
+        select_fp4_fused_kernel(rows, total_outputs, &n_cols, entries)?;
+    let active_arg = if let Some(meta) = active_rows {
+        require_min(meta, "FP4 active_rows metadata", FUSED_ACTIVE_ROWS_WORDS)?;
+        recording.retain(meta);
+        Argument::buffer(meta)
+    } else {
+        Argument::Address(0)
+    };
+    recording.retain(codes.0);
+    recording.retain(codes.1);
+    for i in 0..K {
+        recording.retain(outputs[i]);
+        recording.retain(w_codes[i]);
+        recording.retain(w_scales[i]);
+    }
+    let gx = u32_of(total_outputs / tile_n)?;
+    let gy = u32_of(rows / tile_m)?;
+    let mut args = Vec::with_capacity(K * FUSED_ARGS_PER_OUTPUT + FUSED_SHARED_SCALAR_ARGS);
+    for out in outputs {
+        args.push(Argument::buffer(out));
+    }
+    args.push(Argument::buffer(codes.0));
+    args.push(Argument::buffer(codes.1));
+    for wc in w_codes {
+        args.push(Argument::buffer(wc));
+    }
+    for ws in w_scales {
+        args.push(Argument::buffer(ws));
+    }
+    for alpha in inverse_scales {
+        args.push(Argument::F32(alpha));
+    }
+    args.push(Argument::I32(idx(rows)?));
+    for n in n_cols {
+        args.push(Argument::I32(idx(n)?));
+    }
+    args.push(Argument::I32(idx(columns)?));
+    args.push(active_arg);
+    launch_record(
+        ordinal,
+        recording,
+        entry,
+        (gx, gy, 1),
+        (threads, 1, 1),
+        args,
+    )
 }
 
 #[expect(
@@ -1823,6 +2009,18 @@ impl Projection for FatbinProjection {
         weight: WeightRef<'_>,
         inverse_scale: f32,
     ) -> Result<()> {
+        self.gemm_fp4_mma_active(recording, plan, out, codes, weight, (inverse_scale, None))
+    }
+
+    fn gemm_fp4_mma_active(
+        &self,
+        recording: &Recording<'_>,
+        plan: &GemmPlan,
+        out: Buffer<'_, f32>,
+        codes: (Buffer<'_, Fp4Pair>, Buffer<'_, Fp8>),
+        weight: WeightRef<'_>,
+        (inverse_scale, active_rows): (f32, Option<Buffer<'_, i32>>),
+    ) -> Result<()> {
         let GemmPlan {
             rows,
             outputs,
@@ -1871,23 +2069,86 @@ impl Projection for FatbinProjection {
         };
         let gx = u32_of(outputs.div_ceil(tile_n))?;
         let gy = u32_of(rows.div_ceil(tile_m))?;
+        let mut args = vec![
+            Argument::buffer(out),
+            Argument::buffer(codes.0),
+            Argument::buffer(codes.1),
+            Argument::buffer(w_codes),
+            Argument::buffer(w_scales),
+            Argument::F32(inverse_scale),
+            Argument::I32(idx(rows)?),
+            Argument::I32(idx(outputs)?),
+            Argument::I32(idx(columns)?),
+        ];
+        if fast_aligned {
+            let active_arg = if let Some(meta) = active_rows {
+                require_min(meta, "FP4 active_rows metadata", FUSED_ACTIVE_ROWS_WORDS)?;
+                recording.retain(meta);
+                Argument::buffer(meta)
+            } else {
+                Argument::Address(0)
+            };
+            args.push(active_arg);
+        }
         launch_record(
             self.ordinal,
             recording,
             entry,
             (gx, gy, 1),
             (threads, 1, 1),
-            vec![
-                Argument::buffer(out),
-                Argument::buffer(codes.0),
-                Argument::buffer(codes.1),
-                Argument::buffer(w_codes),
-                Argument::buffer(w_scales),
-                Argument::F32(inverse_scale),
-                Argument::I32(idx(rows)?),
-                Argument::I32(idx(outputs)?),
-                Argument::I32(idx(columns)?),
-            ],
+            args,
+        )
+    }
+
+    fn gemm_fp4_mma_fused2(
+        &self,
+        recording: &Recording<'_>,
+        plan: &GemmPlan,
+        outputs: [Buffer<'_, f32>; FUSED_TWO_OUTPUTS],
+        codes: (Buffer<'_, Fp4Pair>, Buffer<'_, Fp8>),
+        weights: [WeightRef<'_>; FUSED_TWO_OUTPUTS],
+        inverse_scales: [f32; FUSED_TWO_OUTPUTS],
+        active_rows: Option<Buffer<'_, i32>>,
+    ) -> Result<()> {
+        launch_fp4_mma_fused(
+            self.ordinal,
+            (
+                "proj_gemm_fp4_mma_m32_fused2",
+                "proj_gemm_fp4_mma_m64_fused2",
+            ),
+            recording,
+            plan,
+            outputs,
+            codes,
+            weights,
+            inverse_scales,
+            active_rows,
+        )
+    }
+
+    fn gemm_fp4_mma_fused3(
+        &self,
+        recording: &Recording<'_>,
+        plan: &GemmPlan,
+        outputs: [Buffer<'_, f32>; FUSED_THREE_OUTPUTS],
+        codes: (Buffer<'_, Fp4Pair>, Buffer<'_, Fp8>),
+        weights: [WeightRef<'_>; FUSED_THREE_OUTPUTS],
+        inverse_scales: [f32; FUSED_THREE_OUTPUTS],
+        active_rows: Option<Buffer<'_, i32>>,
+    ) -> Result<()> {
+        launch_fp4_mma_fused(
+            self.ordinal,
+            (
+                "proj_gemm_fp4_mma_m32_fused3",
+                "proj_gemm_fp4_mma_m64_fused3",
+            ),
+            recording,
+            plan,
+            outputs,
+            codes,
+            weights,
+            inverse_scales,
+            active_rows,
         )
     }
 

@@ -6,10 +6,10 @@ use infer_cuda_kernels::contract::target::Arch;
 /// keeping small `MoE` routers (`<= 1M` elements) on `records_precise_sparse`.
 const MIN_DELEGATED_WEIGHT_ELEMENTS: usize = 2 * 1024 * 1024;
 /// Minimum geometry/work for small-`N` non-router dense projections to delegate to Tensor Core cuBLAS.
-const MIN_DELEGATED_DENSE_ROWS: usize = 128;
+const MIN_DELEGATED_DENSE_ROWS: usize = 32;
 const MIN_DELEGATED_DENSE_OUTPUTS: usize = 16;
 const MIN_DELEGATED_DENSE_COLUMNS: usize = 256;
-const MIN_DELEGATED_DENSE_OPS: usize = 32 * 1024 * 1024;
+const MIN_DELEGATED_DENSE_OPS: usize = 4 * 1024 * 1024;
 const TENSOR_CORE_MULTIPLE: usize = 8;
 
 pub const fn delegate_dense(m: usize, n: usize, k: usize) -> bool {
