@@ -90,9 +90,15 @@ fn record_input(
     active_rows: Option<Buffer<'_, i32>>,
 ) -> Result<()> {
     match quantized {
-        Quantized::Fp4(scale) => {
-            workspace.record_input(target, weight, scale, input, output, columns, certified)
-        }
+        Quantized::Fp4(scale) => workspace.record_input_active(
+            target,
+            weight,
+            scale,
+            input,
+            output,
+            columns,
+            (certified, active_rows),
+        ),
         Quantized::Fp8Token => workspace.record_fp8_input_active(
             target,
             weight,

@@ -661,6 +661,80 @@ pub trait Projection: Send + Sync {
         Err(unsupported("Projection::gemm_fp4_mma"))
     }
 
+    /// [`Self::gemm_fp4_mma`] skipping M-tiles past GPU-resident `active_rows[1]` when supported.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, the weight is not FP4, or the backend has no
+    /// MMA prompt kernel.
+    fn gemm_fp4_mma_active(
+        &self,
+        recording: &Recording<'_>,
+        plan: &GemmPlan,
+        out: Buffer<'_, f32>,
+        codes: (Buffer<'_, Fp4Pair>, Buffer<'_, Fp8>),
+        weight: WeightRef<'_>,
+        (inverse_scale, _active_rows): (f32, Option<Buffer<'_, i32>>),
+    ) -> Result<()> {
+        self.gemm_fp4_mma(recording, plan, out, codes, weight, inverse_scale)
+    }
+
+    /// Fused two-output NVFP4 MMA GEMM sharing one quantized activation buffer.
+    /// # Errors
+    /// Returns `Unsupported` off SM120+ or `Invalid` when geometry/alignment does not match.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Fused two-output NVFP4 MMA binds recording, plan, outputs, activations, weights, scales, and active_rows"
+    )]
+    fn gemm_fp4_mma_fused2(
+        &self,
+        recording: &Recording<'_>,
+        plan: &GemmPlan,
+        outputs: [Buffer<'_, f32>; FUSED_TWO_OUTPUTS],
+        codes: (Buffer<'_, Fp4Pair>, Buffer<'_, Fp8>),
+        weights: [WeightRef<'_>; FUSED_TWO_OUTPUTS],
+        inverse_scales: [f32; FUSED_TWO_OUTPUTS],
+        active_rows: Option<Buffer<'_, i32>>,
+    ) -> Result<()> {
+        let _ = (
+            recording,
+            plan,
+            outputs,
+            codes,
+            weights,
+            inverse_scales,
+            active_rows,
+        );
+        Err(unsupported("Projection::gemm_fp4_mma_fused2"))
+    }
+
+    /// Fused three-output NVFP4 MMA GEMM sharing one quantized activation buffer.
+    /// # Errors
+    /// Returns `Unsupported` off SM120+ or `Invalid` when geometry/alignment does not match.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Fused three-output NVFP4 MMA binds recording, plan, outputs, activations, weights, scales, and active_rows"
+    )]
+    fn gemm_fp4_mma_fused3(
+        &self,
+        recording: &Recording<'_>,
+        plan: &GemmPlan,
+        outputs: [Buffer<'_, f32>; FUSED_THREE_OUTPUTS],
+        codes: (Buffer<'_, Fp4Pair>, Buffer<'_, Fp8>),
+        weights: [WeightRef<'_>; FUSED_THREE_OUTPUTS],
+        inverse_scales: [f32; FUSED_THREE_OUTPUTS],
+        active_rows: Option<Buffer<'_, i32>>,
+    ) -> Result<()> {
+        let _ = (
+            recording,
+            plan,
+            outputs,
+            codes,
+            weights,
+            inverse_scales,
+            active_rows,
+        );
+        Err(unsupported("Projection::gemm_fp4_mma_fused3"))
+    }
+
     /// Copy each lane's last active row into `out`.
     /// # Errors
     /// Fails when a buffer disagrees with the plan, or the launch is rejected.

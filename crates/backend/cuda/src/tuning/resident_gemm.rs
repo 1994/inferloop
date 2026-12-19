@@ -361,6 +361,19 @@ impl GemmConfig {
         out: RowMajor<'_, f32>,
         columns: usize,
     ) -> Result<()> {
+        self.record_active((contract, scope), (weight, scale), q, out, columns, None)
+    }
+
+    /// [`Self::record`] skipping M-tiles past GPU-resident `active_rows[1]` when supported.
+    pub(crate) fn record_active(
+        self,
+        (contract, scope): (&Kernels, &Recording<'_>),
+        (weight, scale): (&ProjectionWeight, f32),
+        q: (Buffer<'_, Fp4Pair>, Buffer<'_, Fp8>),
+        out: RowMajor<'_, f32>,
+        columns: usize,
+        active_rows: Option<Buffer<'_, i32>>,
+    ) -> Result<()> {
         let ProjectionWeight::Fp4(_, _, global) = weight else {
             return Err(device_error("resident tuning requires FP4 weights"));
         };
@@ -378,13 +391,13 @@ impl GemmConfig {
         // Narrow batches (`M <= 8`) use vectorized multi-row GEMV; wider batches use native
         // block-scaled FP4 MMA (or BF16-decoded WMMA when unaligned).
         if out.rows >= FP4_MMA_MIN_ROWS {
-            match contract.projection.gemm_fp4_mma(
+            match contract.projection.gemm_fp4_mma_active(
                 scope,
                 &plan,
                 out.buffer,
                 q,
                 weight.weight_ref()?,
-                inverse,
+                (inverse, active_rows),
             ) {
                 Ok(()) => return Ok(()),
                 Err(error) if error.code == infer_core::ErrorCode::Unsupported => {}
