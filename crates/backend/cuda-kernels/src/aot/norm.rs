@@ -268,7 +268,7 @@ impl Norm for FatbinNorm {
         &self,
         recording: &Recording<'_>,
         plan: &QuantNormPlan,
-        input_global: f32,
+        (input_global, write_dense): (f32, bool),
         buffers: NormFp4Buffers<'_>,
     ) -> Result<()> {
         let (rows, dimension) = (plan.rows, plan.dimension);
@@ -290,6 +290,15 @@ impl Norm for FatbinNorm {
         }
         recording.retain(buffers.codes);
         recording.retain(buffers.scales);
+        let (residual_arg, residual_out_arg) = if let Some((rhs, res_out)) = buffers.residual {
+            let _ = rhs.require("norm fp4 residual input", elements)?;
+            let _ = res_out.require("norm fp4 residual output", elements)?;
+            recording.retain(rhs);
+            recording.retain(res_out);
+            (Argument::buffer(rhs), Argument::buffer(res_out))
+        } else {
+            (Argument::Address(0), Argument::Address(0))
+        };
 
         let entries = core_entries(self.ordinal)?;
         let function = entries.function("core_norm_fp4")?;
@@ -304,12 +313,15 @@ impl Norm for FatbinNorm {
                 Argument::buffer(buffers.codes),
                 Argument::buffer(buffers.scales),
                 Argument::buffer(buffers.x),
+                residual_arg,
+                residual_out_arg,
                 Argument::buffer(buffers.weight),
                 Argument::I32(idx(rows)?),
                 Argument::I32(idx(dimension)?),
                 Argument::F32(plan.epsilon),
                 Argument::F32(plan.offset),
                 Argument::F32(input_global),
+                Argument::I32(i32::from(write_dense)),
             ],
         )
     }

@@ -528,6 +528,93 @@ impl BatchBuilder<'_> {
         .record_run(self.graph, index, false)
     }
 
+    fn emit_slot_fused_norm(
+        &mut self,
+        scope: &Recording<'_>,
+        (mlp, index, node): (&prefill_projection::MlpPlan, usize, &TensorNode),
+        arena: &ActivationArena,
+        profile: &mut Option<&mut profile::SlotProfile>,
+    ) -> Result<(bool, Option<usize>)> {
+        let Some(fused) =
+            mlp.fused_norm((index, &self.graph.nodes), arena, self.weights, self.nvfp4)?
+        else {
+            return Ok((false, None));
+        };
+        if let Some(profile) = profile.as_mut() {
+            profile.graph().boundary(scope, index, node)?;
+            if let Some(second) = fused.absorbed_node() {
+                profile
+                    .graph()
+                    .boundary(scope, second, &self.graph.nodes[second])?;
+            }
+        }
+        record_fused_norm(scope, fused, self.weights, self.nvfp4)?;
+        Ok((true, fused.absorbed_node()))
+    }
+
+    fn emit_slot_dispatch(
+        &mut self,
+        scope: &Recording<'_>,
+        (mlp, index, node): (&prefill_projection::MlpPlan, usize, &TensorNode),
+        arena: &mut ActivationArena,
+        (metadata, metadata_owner): (&[Allocation<i32>], &Allocation<i32>),
+        (lane_states, lane_fp8): (&mut [States], &mut [NarrowCaches]),
+        fusable: bool,
+    ) -> Result<()> {
+        let width = lane_states.len();
+        if node.op == TensorOp::Linear {
+            if fusable
+                && mlp.record(
+                    scope,
+                    (index, &self.graph.nodes),
+                    arena,
+                    self.weights,
+                    self.nvfp4,
+                    None,
+                )?
+            {
+                return Ok(());
+            }
+            return batch_projection::record_slots(
+                scope,
+                node,
+                arena,
+                self.weights,
+                self.nvfp4,
+                None,
+            );
+        }
+        if self.record_lanes_node(scope, node, arena, lane_fp8, metadata_owner)? {
+            return Ok(());
+        }
+        match dispatch32(node, self.weights) {
+            Dispatch32::Linear => Err(error("slot decode linear dispatch")),
+            Dispatch32::Batched => self.record_pooled_state(scope, node, arena, &metadata[0]),
+            Dispatch32::Row => {
+                for lane in 0..width {
+                    Capture {
+                        device: self.device,
+                        scope,
+                        arena,
+                        weights: self.weights,
+                        nvfp4: self.nvfp4,
+                        attention: self.attention,
+                        states: &mut lane_states[lane],
+                        fp8_states: &mut lane_fp8[lane],
+                        metadata: buffer(&metadata[lane])?,
+                        table: buffer(&self.tables[lane])?,
+                        external: buffer(&self.lane_external[lane])?,
+                        capacity: self.capacity,
+                        fusion: &mut self.lane_fusion[lane],
+                        mode: CaptureMode::Row(lane),
+                    }
+                    .record_row(node, lane)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn capture_slots(
         &mut self,
         arena: &mut ActivationArena,
@@ -544,6 +631,7 @@ impl BatchBuilder<'_> {
         let (lane_states, lane_fp8) = states;
         let width = lane_states.len();
         let quant_plan = nvfp4_gemm::QuantPairPlan::new(self.graph, self.weights);
+        let mlp = prefill_projection::MlpPlan::new(self.graph, self.weights, (width, self.nvfp4));
         self.nvfp4.begin_quant_capture();
         if let Some(delegated) = self.delegated.as_deref_mut() {
             delegated.clear_narrow_cache();
@@ -551,10 +639,31 @@ impl BatchBuilder<'_> {
         let result = self.device.tile().capture(|scope| {
             // Nodes before this index were recorded by a fused run that opened earlier.
             let mut covered = 0;
+            let mut skip_through: Option<usize> = None;
             for (index, node) in self.graph.nodes.iter().enumerate() {
-                self.nvfp4.enter_quant_node(index, quant_plan.role(index));
-                if index < covered {
+                if skip_through.is_some_and(|until| index <= until)
+                    || (fusion.is_none() && mlp.absorbs(index))
+                    || index < covered
+                {
                     continue;
+                }
+                self.nvfp4.enter_quant_node(index, quant_plan.role(index));
+                if !read_logits && node.outputs.iter().any(|id| Some(*id) == self.graph.logits) {
+                    self.nvfp4.clear_quant_reuse();
+                    continue;
+                }
+                if fusion.is_none() {
+                    let mut active_profile = if read_logits { profile.as_mut() } else { None };
+                    let (emitted, absorbed) = self.emit_slot_fused_norm(
+                        scope,
+                        (&mlp, index, node),
+                        arena,
+                        &mut active_profile,
+                    )?;
+                    if emitted {
+                        skip_through = absorbed;
+                        continue;
+                    }
                 }
                 // A profiled graph keeps one boundary per node; prompt fusion owns its nodes.
                 let fusable = fusion.is_none() && profile.is_none();
@@ -566,10 +675,6 @@ impl BatchBuilder<'_> {
                         (&quant_plan, index, fusable),
                     )?;
                 if covered > index {
-                    continue;
-                }
-                if !read_logits && node.outputs.iter().any(|id| Some(*id) == self.graph.logits) {
-                    self.nvfp4.clear_quant_reuse();
                     continue;
                 }
                 if read_logits && let Some(profile) = profile.as_mut() {
@@ -588,47 +693,14 @@ impl BatchBuilder<'_> {
                 {
                     continue;
                 }
-                if node.op == TensorOp::Linear {
-                    batch_projection::record_slots(
-                        scope,
-                        node,
-                        arena,
-                        self.weights,
-                        self.nvfp4,
-                        None,
-                    )?;
-                    continue;
-                }
-                if self.record_lanes_node(scope, node, arena, lane_fp8, metadata_owner)? {
-                    continue;
-                }
-                match dispatch32(node, self.weights) {
-                    Dispatch32::Linear => return Err(error("slot decode linear dispatch")),
-                    Dispatch32::Batched => {
-                        self.record_pooled_state(scope, node, arena, &metadata[0])?;
-                    }
-                    Dispatch32::Row => {
-                        for lane in 0..width {
-                            Capture {
-                                device: self.device,
-                                scope,
-                                arena,
-                                weights: self.weights,
-                                nvfp4: self.nvfp4,
-                                attention: self.attention,
-                                states: &mut lane_states[lane],
-                                fp8_states: &mut lane_fp8[lane],
-                                metadata: buffer(&metadata[lane])?,
-                                table: buffer(&self.tables[lane])?,
-                                external: buffer(&self.lane_external[lane])?,
-                                capacity: self.capacity,
-                                fusion: &mut self.lane_fusion[lane],
-                                mode: CaptureMode::Row(lane),
-                            }
-                            .record_row(node, lane)?;
-                        }
-                    }
-                }
+                self.emit_slot_dispatch(
+                    scope,
+                    (&mlp, index, node),
+                    arena,
+                    (metadata, metadata_owner),
+                    (lane_states, lane_fp8),
+                    fusion.is_none(),
+                )?;
             }
             if read_logits && let Some(profile) = profile.as_mut() {
                 profile.graph().finish(scope)?;
