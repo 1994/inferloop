@@ -689,3 +689,92 @@ fn bf16_dense_norm_capture_matches_reference() -> TestResult {
     check_bf16_norm_reference(&host, &got);
     Ok(())
 }
+
+#[test]
+#[ignore = "cuda-device: BF16 dense Rope capture"]
+fn bf16_dense_rope_capture_replays() -> TestResult {
+    const HEADS: usize = 2;
+    const HEAD_DIM: usize = 16;
+    const ROTARY_DIM: usize = 16;
+    const HALF: usize = ROTARY_DIM / 2;
+    const LEN: usize = HEADS * HEAD_DIM;
+    let device = CudaDevice::new(0)?;
+    let mut fixture = Fixture::new(&device, [1, 5, 32])?;
+    let input = infer_core::TensorId::new(1)?;
+    let output = infer_core::TensorId::new(2)?;
+    let op = infer_core::OpId::new(1)?;
+    fixture
+        .weights
+        .rope_frequencies
+        .insert(op, device.runtime().upload(vec![1.0f32; HALF])?);
+    let graph = infer_ir::DataflowGraph {
+        tensors: vec![
+            TensorSpec {
+                id: input,
+                shape: vec![LEN],
+                dtype: IrDType::F32,
+                storage: TensorStorage::Activation,
+            },
+            TensorSpec {
+                id: output,
+                shape: vec![LEN],
+                dtype: IrDType::F32,
+                storage: TensorStorage::Activation,
+            },
+        ],
+        nodes: vec![TensorNode {
+            id: op,
+            layer: None,
+            op: TensorOp::Rope {
+                heads: HEADS,
+                head_dim: HEAD_DIM,
+                rotary_dim: ROTARY_DIM,
+                theta: 10_000.0,
+            },
+            inputs: vec![input],
+            outputs: vec![output],
+            states: Vec::new(),
+        }],
+        hidden: Some(output),
+        input: Some(input),
+        ..Default::default()
+    };
+    let mut arena =
+        ActivationArena::new_with_dtype(&device, &graph, 1 << 20, ActivationDtype::Bf16)?;
+    let host: Vec<bf16> = values(LEN, 11).into_iter().map(bf16::from_f32).collect();
+    let source = device.runtime().upload(host.clone())?;
+    device
+        .runtime()
+        .enqueue(|transfers| transfers.copy(arena.activation_bf16(input)?, source.bf16_buffer()))?;
+    let metadata = device.runtime().upload(vec![0i32, 1, 0, 0])?;
+    let table = device.runtime().zeros::<i32>(1)?;
+    let external = device.runtime().zeros::<f32>(LEN)?;
+    let mut states = BTreeMap::new();
+    let mut fp8_states = BTreeMap::new();
+    let mut nvfp4 = nvfp4_gemm::Workspace::new(&device, &graph, &fixture.weights, &[])?;
+    let mut attention = attention_decode::Workspace::new(&device, &graph, 64)?;
+    let mut fusion = None;
+    let captured = device.tile().capture(|scope| {
+        let mut capture = Capture {
+            scope,
+            device: &device,
+            arena: &mut arena,
+            weights: &fixture.weights,
+            nvfp4: &mut nvfp4,
+            attention: &mut attention,
+            states: &mut states,
+            fp8_states: &mut fp8_states,
+            metadata: buffer(&metadata)?,
+            table: buffer(&table)?,
+            external: buffer(&external)?,
+            capacity: 64,
+            fusion: &mut fusion,
+            mode: CaptureMode::Flat,
+        };
+        capture.record_program(&graph, false, None)
+    })?;
+    block_on(device.tile().run(captured.launch()))?;
+    let got: Vec<bf16> = device.read_buffer(arena.activation_bf16(output)?)?;
+    assert_eq!(got, host);
+    Ok(())
+}
