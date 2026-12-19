@@ -24,6 +24,12 @@ pub const METADATA_FIELDS: usize = 3;
 pub const SMEM_D64_BYTES: u32 = 16_384;
 pub const SMEM_D128_BYTES: u32 = 32_768;
 pub const SMEM_D256_BYTES: u32 = 65_536;
+/// Exact `PrefillFp8Traits::SharedStoragePaged` sizes verified in `flashinfer_prefill.cu`.
+pub const SMEM_FP8_D128_BYTES: u32 = 19_712;
+pub const SMEM_FP8_D256_BYTES: u32 = 38_400;
+const FP8_TILE_Q: u32 = 16;
+const FP8_WARPS_KV_D128: u32 = 2;
+const FP8_WARPS_KV_D256: u32 = 4;
 pub const PROFILE: &str = "flashinfer-bf16-qkv:f32-acc:bf16-output:gpu-seqlen-v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -94,6 +100,19 @@ pub const fn shared_memory_bytes(dim: usize) -> Option<u32> {
         HEAD_DIM_64 => Some(SMEM_D64_BYTES),
         HEAD_DIM_128 => Some(SMEM_D128_BYTES),
         HEAD_DIM_256 => Some(SMEM_D256_BYTES),
+        _ => None,
+    }
+}
+
+/// `(cta_tile_q, warps_kv, smem_bytes)` required by `fi_prefill_paged_fp8_d{128,256}`.
+///
+/// `head_dim = 64` is excluded because upstream `FlashInfer`'s `vosplit_compute_pv_fp8` requires
+/// `SwizzleMode::k128B`, whereas `KernelTraits` picks `k64B` for 1-byte KV at `head_dim = 64`.
+#[must_use]
+pub const fn fp8_paged_launch_params(dim: usize) -> Option<(u32, u32, u32)> {
+    match dim {
+        HEAD_DIM_128 => Some((FP8_TILE_Q, FP8_WARPS_KV_D128, SMEM_FP8_D128_BYTES)),
+        HEAD_DIM_256 => Some((FP8_TILE_Q, FP8_WARPS_KV_D256, SMEM_FP8_D256_BYTES)),
         _ => None,
     }
 }

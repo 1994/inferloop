@@ -149,11 +149,11 @@ struct GpuPrefillParams {
     __device__ __forceinline__ uint32_t get_kv_len(uint32_t) const { return kv_len; }
 };
 
-template <typename DType>
+template <typename DTypeQ_, typename DTypeKV_ = DTypeQ_, typename DTypeO_ = DTypeQ_>
 struct GpuPagedPrefillParams {
-    using DTypeQ = DType;
-    using DTypeKV = DType;
-    using DTypeO = DType;
+    using DTypeQ = DTypeQ_;
+    using DTypeKV = DTypeKV_;
+    using DTypeO = DTypeO_;
     using IdType = int32_t;
 
     IdType* request_indices;
@@ -195,6 +195,11 @@ struct GpuPagedPrefillParams {
 constexpr uint32_t SMEM_D64_BYTES = 16384;
 constexpr uint32_t SMEM_D128_BYTES = 32768;
 constexpr uint32_t SMEM_D256_BYTES = 65536;
+// Shared-memory sizes matching `PrefillFp8Traits::SharedStoragePaged` (verified below).
+// Note: `d=64` is excluded because upstream FlashInfer's `vosplit_compute_pv_fp8` requires
+// `SwizzleMode::k128B` for V reads whereas `KernelTraits` picks `k64B` when `HEAD_DIM_VO == 64`.
+constexpr uint32_t SMEM_FP8_D128_BYTES = 19712;
+constexpr uint32_t SMEM_FP8_D256_BYTES = 38400;
 
 template <typename DType, uint32_t HEAD_DIM, uint32_t NUM_MMA_KV>
 using PrefillTraits = flashinfer::KernelTraits<
@@ -217,12 +222,37 @@ using PrefillTraits = flashinfer::KernelTraits<
     false,
     false>;
 
+template <uint32_t HEAD_DIM, uint32_t CTA_TILE_Q, uint32_t NUM_WARPS_KV>
+using PrefillFp8Traits = flashinfer::KernelTraits<
+    flashinfer::MaskMode::kCausal,
+    CTA_TILE_Q,
+    CTA_TILE_Q / 16,     // NUM_MMA_Q (single Q warp)
+    4 / NUM_WARPS_KV,    // NUM_MMA_KV (CTA_TILE_KV == 64)
+    HEAD_DIM / 16,       // NUM_MMA_D_QK
+    HEAD_DIM / 16,       // NUM_MMA_D_VO
+    1,                   // NUM_WARPS_Q (required by USE_FP8_MMA)
+    NUM_WARPS_KV,
+    flashinfer::PosEncodingMode::kNone,
+    __nv_fp8_e4m3,
+    __nv_fp8_e4m3,
+    __nv_bfloat16,
+    float,
+    int32_t,
+    flashinfer::DefaultAttention<false, true, false, false>,
+    false,
+    false,
+    true>;
+
 static_assert(sizeof(PrefillTraits<__nv_bfloat16, 64, 2>::SharedStorage) == SMEM_D64_BYTES);
 static_assert(sizeof(PrefillTraits<__nv_bfloat16, 128, 2>::SharedStorage) == SMEM_D128_BYTES);
 static_assert(sizeof(PrefillTraits<__nv_bfloat16, 256, 2>::SharedStorage) == SMEM_D256_BYTES);
 static_assert(sizeof(PrefillTraits<half, 64, 2>::SharedStorage) == SMEM_D64_BYTES);
 static_assert(sizeof(PrefillTraits<half, 128, 2>::SharedStorage) == SMEM_D128_BYTES);
 static_assert(sizeof(PrefillTraits<half, 256, 2>::SharedStorage) == SMEM_D256_BYTES);
+static_assert(!PrefillFp8Traits<128, 16, 2>::IsInvalid());
+static_assert(!PrefillFp8Traits<256, 16, 4>::IsInvalid());
+static_assert(sizeof(PrefillFp8Traits<128, 16, 2>::SharedStoragePaged) == SMEM_FP8_D128_BYTES);
+static_assert(sizeof(PrefillFp8Traits<256, 16, 4>::SharedStoragePaged) == SMEM_FP8_D256_BYTES);
 
 template <typename Traits>
 __device__ __forceinline__ void launch_prefill_impl(
@@ -301,8 +331,10 @@ __device__ __forceinline__ void launch_prefill_paged_impl(
         return;
     }
     constexpr uint32_t HEAD_DIM = Traits::HEAD_DIM_QK;
-    using DType = typename Traits::DTypeQ;
-    flashinfer::paged_kv_t<DType, int32_t> paged_kv;
+    using DTypeQ = typename Traits::DTypeQ;
+    using DTypeKV = typename Traits::DTypeKV;
+    using DTypeO = typename Traits::DTypeO;
+    flashinfer::paged_kv_t<DTypeKV, int32_t> paged_kv;
     paged_kv.page_size = flashinfer::uint_fastdiv(KV_BLOCK_TOKENS);
     paged_kv.num_heads = uint32_t(num_kv_heads);
     paged_kv.head_dim = HEAD_DIM;
@@ -313,8 +345,8 @@ __device__ __forceinline__ void launch_prefill_paged_impl(
     paged_kv.v_stride_page = paged_kv.stride_page;
     paged_kv.v_stride_n = paged_kv.stride_n;
     paged_kv.v_stride_h = paged_kv.stride_h;
-    paged_kv.k_data = const_cast<DType*>(k_cache);
-    paged_kv.v_data = const_cast<DType*>(v_cache);
+    paged_kv.k_data = const_cast<DTypeKV*>(k_cache);
+    paged_kv.v_data = const_cast<DTypeKV*>(v_cache);
     paged_kv.indices = const_cast<int32_t*>(table);
     paged_kv.indptr = const_cast<int32_t*>(&used[4]);
     paged_kv.last_page_len = const_cast<int32_t*>(&used[6]);
@@ -322,13 +354,13 @@ __device__ __forceinline__ void launch_prefill_paged_impl(
 
     int32_t qo_tile_idx = int32_t(blockIdx.x);
     int32_t* zero_ptr = const_cast<int32_t*>(&used[2]);
-    GpuPagedPrefillParams<DType> params{
+    GpuPagedPrefillParams<DTypeQ, DTypeKV, DTypeO> params{
         zero_ptr,
         &qo_tile_idx,
         zero_ptr,
         zero_ptr,
         zero_ptr,
-        const_cast<DType*>(q),
+        const_cast<DTypeQ*>(q),
         o,
         nullptr,
         nullptr,
@@ -355,9 +387,13 @@ __device__ __forceinline__ void launch_prefill_paged_impl(
         1.0f,
     };
     extern __shared__ __align__(16) uint8_t smem[];
+    using SmemStorage = std::conditional_t<
+        Traits::USE_VO_SPLIT,
+        typename Traits::SharedStoragePaged,
+        typename Traits::SharedStorage>;
     flashinfer::BatchPrefillWithPagedKVCacheDevice<Traits, /*SAME_KV_STRIDES=*/true>(
         params,
-        *reinterpret_cast<typename Traits::SharedStorage*>(smem),
+        *reinterpret_cast<SmemStorage*>(smem),
         threadIdx,
         /*bx=*/0u,
         blockIdx.z,
@@ -616,6 +652,70 @@ __global__ void prepare_fi_q_bf16(
     }
 }
 
+__global__ void prepare_fi_q_fp8(
+    const float* __restrict__ q,
+    const int* __restrict__ metadata,
+    unsigned short* __restrict__ qo,
+    int* __restrict__ used,
+    unsigned capacity,
+    unsigned lanes,
+    unsigned heads,
+    unsigned dim) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = size_t(gridDim.x) * blockDim.x;
+    const int count = max(0, min(int(lanes), metadata[1]));
+    const int end = count > 0 ? max(0, min(int(capacity), metadata[0] + metadata[2] + count)) : 0;
+    if (index == 0) {
+        const int num_pages = end > 0 ? (end + KV_BLOCK_TOKENS - 1) / KV_BLOCK_TOKENS : 0;
+        const int last_page_len = end > 0 ? ((end - 1) % KV_BLOCK_TOKENS) + 1 : 0;
+        used[0] = count;
+        used[1] = end;
+        used[2] = 0;
+        used[3] = count;
+        used[4] = 0;
+        used[5] = num_pages;
+        used[6] = last_page_len;
+        used[7] = end;
+    }
+    const size_t half_dim = dim / 2u;
+    const size_t q_pairs = size_t(lanes) * heads * half_dim;
+    for (size_t pair = index; pair < q_pairs; pair += stride) {
+        const float2 q2 = make_float2(q[pair * 2u], q[pair * 2u + 1u]);
+        qo[pair] = __nv_cvt_float2_to_fp8x2(q2, __NV_SATFINITE, __NV_E4M3);
+    }
+#else
+    (void)q;
+    (void)metadata;
+    (void)qo;
+    (void)used;
+    (void)capacity;
+    (void)lanes;
+    (void)heads;
+    (void)dim;
+#endif
+}
+
+__global__ void finish_fi_bf16_scaled(
+    const unsigned short* __restrict__ input,
+    float* __restrict__ output,
+    const int* __restrict__ metadata,
+    unsigned lanes,
+    unsigned heads,
+    unsigned dim,
+    float value_scale) {
+    const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t row_elems = size_t(heads) * dim;
+    if (index >= size_t(lanes) * row_elems) {
+        return;
+    }
+    const int row = int(index / row_elems);
+    const int position = metadata[0] + metadata[2] + row;
+    output[index] = (row < metadata[1] && position >= 0)
+        ? __uint_as_float(unsigned(input[index]) << 16u) * value_scale
+        : 0.0f;
+}
+
 __global__ void finish_fi_bf16(
     const unsigned short* __restrict__ input,
     float* __restrict__ output,
@@ -783,6 +883,66 @@ __global__ __launch_bounds__(128) void fi_prefill_paged_bf16_d256(
     float sm_scale) {
     launch_prefill_paged_impl<PrefillTraits<__nv_bfloat16, 256, 2>>(
         q, k_cache, v_cache, table, o, used, capacity, num_qo_heads, num_kv_heads, window_left, sm_scale);
+}
+
+__global__ __launch_bounds__(64) void fi_prefill_paged_fp8_d128(
+    const __nv_fp8_e4m3* q,
+    const __nv_fp8_e4m3* k_cache,
+    const __nv_fp8_e4m3* v_cache,
+    const int* table,
+    __nv_bfloat16* o,
+    const int* used,
+    unsigned capacity,
+    int num_qo_heads,
+    int num_kv_heads,
+    int window_left,
+    float sm_scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    launch_prefill_paged_impl<PrefillFp8Traits<128, 16, 2>>(
+        q, k_cache, v_cache, table, o, used, capacity, num_qo_heads, num_kv_heads, window_left, sm_scale);
+#else
+    (void)q;
+    (void)k_cache;
+    (void)v_cache;
+    (void)table;
+    (void)o;
+    (void)used;
+    (void)capacity;
+    (void)num_qo_heads;
+    (void)num_kv_heads;
+    (void)window_left;
+    (void)sm_scale;
+#endif
+}
+
+__global__ __launch_bounds__(128) void fi_prefill_paged_fp8_d256(
+    const __nv_fp8_e4m3* q,
+    const __nv_fp8_e4m3* k_cache,
+    const __nv_fp8_e4m3* v_cache,
+    const int* table,
+    __nv_bfloat16* o,
+    const int* used,
+    unsigned capacity,
+    int num_qo_heads,
+    int num_kv_heads,
+    int window_left,
+    float sm_scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    launch_prefill_paged_impl<PrefillFp8Traits<256, 16, 4>>(
+        q, k_cache, v_cache, table, o, used, capacity, num_qo_heads, num_kv_heads, window_left, sm_scale);
+#else
+    (void)q;
+    (void)k_cache;
+    (void)v_cache;
+    (void)table;
+    (void)o;
+    (void)used;
+    (void)capacity;
+    (void)num_qo_heads;
+    (void)num_kv_heads;
+    (void)window_left;
+    (void)sm_scale;
+#endif
 }
 
 }  // extern "C"
