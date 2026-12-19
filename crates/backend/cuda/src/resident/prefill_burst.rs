@@ -74,7 +74,14 @@ pub fn required_bytes(
     let mut shared = width * vocabulary * size_of::<f32>();
     if widest > worker_rows {
         // A covering worker lends its rows and external storage instead.
-        shared += ActivationArena::required_prompt_bytes(graph, widest)?;
+        shared +=
+            ActivationArena::required_prompt_bytes_for(graph, widest, weights.activation_dtype)?;
+        shared += ActivationArena::required_bridge_bytes(
+            graph,
+            weights,
+            weights.activation_dtype,
+            widest,
+        )?;
         shared += widest * hidden * size_of::<f32>();
     }
     bytes
@@ -289,7 +296,23 @@ impl Storage {
             // Replays share one stream.
             wider.keep.arena.narrowed(graph, rows, graph.logits)?
         } else {
-            ActivationArena::new_prompt(device, graph, rows, budget)?
+            let mut arena = ActivationArena::new_prompt_with_dtype(
+                device,
+                graph,
+                rows,
+                budget,
+                weights.activation_dtype,
+            )?;
+            arena.allocate_bridge(
+                device,
+                ActivationArena::bridge_elements_for(
+                    graph,
+                    weights,
+                    weights.activation_dtype,
+                    rows,
+                )?,
+            )?;
+            arena
         };
         let (metadata, metadata_rows) = batch::batched_metadata(device, rows)?;
         let (info, info_rows) = batch::batched_metadata(device, segments)?;

@@ -17,7 +17,7 @@ use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::bf16;
 use infer_core::Result;
 use infer_cuda_kernels::contract::{
-    Buffer, ChunkBuffers, Recording, Recurrent, RecurrentShape, StateBuffer,
+    Bf16, Buffer, ChunkBf16Buffers, ChunkBuffers, Recording, Recurrent, RecurrentShape, StateBuffer,
 };
 
 /// Tokens per chunk.
@@ -68,6 +68,42 @@ pub(super) const fn enabled(dim: usize, lanes: usize) -> bool {
 
 /// F32 operands of [`record`] besides the state.
 pub(super) const CHUNK_OPERANDS: usize = 4;
+/// F32 operands of [`record_bf16`] besides QKV and state (`betas`, `decays`, `output`).
+const CHUNK_F32_OPERANDS: usize = CHUNK_OPERANDS - 1;
+
+/// Record the chunked recurrence over BF16 QKV input; `betas` and `decays` come from the shared
+/// gate kernel.
+pub(super) fn record_bf16(
+    scope: &Recording<'_>,
+    recurrent: &dyn Recurrent,
+    scratch: &Scratch,
+    shape: RecurrentShape,
+    qkv: Buffer<'_, Bf16>,
+    [betas, decays, output]: [Buffer<'_, f32>; CHUNK_F32_OPERANDS],
+    (state, metadata): (StateBuffer<'_>, Buffer<'_, i32>),
+) -> Result<()> {
+    recurrent
+        .chunk_bf16(
+            scope,
+            shape,
+            CHUNK,
+            ChunkBf16Buffers {
+                queries: buffer(&scratch.queries)?,
+                keys: buffer(&scratch.keys)?,
+                u: buffer(&scratch.u)?,
+                w: buffer(&scratch.w)?,
+                p: buffer(&scratch.p)?,
+                cumulative: buffer(&scratch.cumulative)?,
+                qkv,
+                betas,
+                decays,
+                state,
+                output,
+                metadata,
+            },
+        )
+        .map_err(error)
+}
 
 /// Record the chunked recurrence; `betas` and `decays` come from the shared gate kernel.
 pub(super) fn record(

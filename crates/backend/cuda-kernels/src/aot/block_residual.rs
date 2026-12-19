@@ -12,7 +12,7 @@ use crate::contract::block_residual::{
     MAX_MIX_QUERIES, MAX_SHORT_CONVS, MixNorm, Positions, Rows, SHORT_CONV_TAPS, ShortConv,
     ShortConvOperands,
 };
-use crate::contract::buffer::Buffer;
+use crate::contract::buffer::{Bf16, Buffer, Width};
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
 use std::collections::BTreeMap;
@@ -53,9 +53,12 @@ const HEAD_CLIP_ARGUMENTS: usize = 9;
 /// Entry parameters of one short convolution slot: output, three histories, input, weight, taps,
 /// channels and heads.
 const SHORT_CONV_ARGUMENTS: usize = 9;
+const SPLIT_COLUMNS: &str = "inkling_split_columns";
+const SPLIT_COLUMNS_BF16: &str = "inkling_split_columns_bf16";
 /// Non-clustered entries shared by both the SM90+ and portable SM75+ modules.
-const BASE_ENTRIES: [&str; 15] = [
-    "inkling_split_columns",
+const BASE_ENTRIES: [&str; 16] = [
+    SPLIT_COLUMNS,
+    SPLIT_COLUMNS_BF16,
     "inkling_softcap_glu",
     "inkling_gated_update",
     "inkling_softcap",
@@ -290,6 +293,40 @@ impl FatbinBlockResidual {
             .with_dependent(entries.pdl)
             .record(recording, Vec::new())
     }
+
+    fn record_split_columns<T: Width>(
+        &self,
+        recording: &Recording<'_>,
+        name: &str,
+        out: Buffer<'_, T>,
+        x: Buffer<'_, T>,
+        stride: usize,
+        offset: usize,
+    ) -> Result<()> {
+        if stride == 0 || !x.len().is_multiple_of(stride) {
+            return Err(Error::invalid("split operands"));
+        }
+        let rows = x.len() / stride;
+        if rows == 0 || !out.len().is_multiple_of(rows) || offset + out.len() / rows > stride {
+            return Err(Error::invalid("split column range"));
+        }
+        recording.retain(out);
+        recording.retain(x);
+        let arguments = vec![
+            Argument::buffer(out),
+            Argument::buffer(x),
+            Argument::I32(index(rows)?),
+            Argument::I32(index(stride)?),
+            Argument::I32(index(offset)?),
+            Argument::I32(index(out.len() / rows)?),
+        ];
+        self.record(
+            recording,
+            name,
+            (grid(out.len(), unit(THREADS))?, THREADS),
+            arguments,
+        )
+    }
 }
 
 impl BlockResidual for FatbinBlockResidual {
@@ -400,29 +437,21 @@ impl BlockResidual for FatbinBlockResidual {
         stride: usize,
         offset: usize,
     ) -> Result<()> {
-        if stride == 0 || !x.len().is_multiple_of(stride) {
-            return Err(Error::invalid("split operands"));
-        }
-        let rows = x.len() / stride;
-        if rows == 0 || !out.len().is_multiple_of(rows) || offset + out.len() / rows > stride {
-            return Err(Error::invalid("split column range"));
-        }
-        recording.retain(out);
-        recording.retain(x);
-        let arguments = vec![
-            Argument::buffer(out),
-            Argument::buffer(x),
-            Argument::I32(index(rows)?),
-            Argument::I32(index(stride)?),
-            Argument::I32(index(offset)?),
-            Argument::I32(index(out.len() / rows)?),
-        ];
-        self.record(
-            recording,
-            "inkling_split_columns",
-            (grid(out.len(), unit(THREADS))?, THREADS),
-            arguments,
-        )
+        self.record_split_columns(recording, SPLIT_COLUMNS, out, x, stride, offset)
+    }
+
+    /// BF16 columns `offset .. offset + out.len() / rows` of each `stride`-wide row of `x`.
+    /// # Errors
+    /// Rejects a column range outside the rows.
+    fn split_columns_bf16(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, Bf16>,
+        x: Buffer<'_, Bf16>,
+        stride: usize,
+        offset: usize,
+    ) -> Result<()> {
+        self.record_split_columns(recording, SPLIT_COLUMNS_BF16, out, x, stride, offset)
     }
 
     /// Each `width` group of `sources` scaled to unit root mean square, each of `rows` rows of

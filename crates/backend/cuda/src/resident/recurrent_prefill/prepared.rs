@@ -8,12 +8,14 @@ use crate::kernel_source::runtime::Allocation;
 use crate::{device::CudaDevice, resident::ProgramWeights};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
-    Buffer, GateBuffers, PreparedDeltaBuffers, Recording, Recurrent, RecurrentShape, StateBuffer,
+    Bf16, Buffer, GateBf16Buffers, GateBuffers, PreparedDeltaBf16Buffers, PreparedDeltaBuffers,
+    Recording, Recurrent, RecurrentShape, StateBuffer,
 };
 use infer_ir::{DataflowGraph, TensorOp};
 use std::collections::{BTreeMap, BTreeSet};
 
 const INPUT_BINDINGS: usize = 5;
+const DELTA_WEIGHT_BINDINGS: usize = INPUT_BINDINGS - GDN_PROJECTED_INPUTS;
 type Geometry = (usize, usize, usize);
 pub(super) type Buffers = BTreeMap<Geometry, Inputs>;
 
@@ -112,6 +114,63 @@ impl Inputs {
             betas: runtime.zeros::<f32>(lanes * vh)?,
             decays: runtime.zeros::<f32>(lanes * vh)?,
         })
+    }
+
+    pub(super) fn record_bf16<O: Operand<Marker = f32>>(
+        &self,
+        (scope, recurrent): (&Recording<'_>, &dyn Recurrent),
+        [qkv_storage, beta, alpha]: [Buffer<'_, Bf16>; GDN_PROJECTED_INPUTS],
+        [a_log, bias]: [Buffer<'_, f32>; DELTA_WEIGHT_BINDINGS],
+        (state, output): (StateBuffer<'_>, &O),
+        metadata: &Allocation<i32>,
+        (shape, block): (RecurrentShape, usize),
+    ) -> Result<()> {
+        if self.chunk.is_none() {
+            recurrent
+                .normalize_bf16(scope, shape, buffer(&self.normalized)?, qkv_storage)
+                .map_err(error)?;
+        }
+        recurrent
+            .gates_bf16(
+                scope,
+                shape,
+                GateBf16Buffers {
+                    betas: buffer(&self.betas)?,
+                    decays: buffer(&self.decays)?,
+                    beta,
+                    alpha,
+                    decay: a_log,
+                    bias,
+                },
+            )
+            .map_err(error)?;
+        if let Some(scratch) = &self.chunk {
+            return chunk::record_bf16(
+                scope,
+                recurrent,
+                scratch,
+                shape,
+                qkv_storage,
+                [buffer(&self.betas)?, buffer(&self.decays)?, buffer(output)?],
+                (state, buffer(metadata)?),
+            );
+        }
+        recurrent
+            .delta_prepared_bf16(
+                scope,
+                shape,
+                block,
+                PreparedDeltaBf16Buffers {
+                    state,
+                    output: buffer(output)?,
+                    qkv: qkv_storage,
+                    normalized: buffer(&self.normalized)?,
+                    betas: buffer(&self.betas)?,
+                    decays: buffer(&self.decays)?,
+                    metadata: buffer(metadata)?,
+                },
+            )
+            .map_err(error)
     }
 
     pub(super) fn record<O: Operand<Marker = f32>>(

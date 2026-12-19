@@ -6,10 +6,10 @@ use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::kernel_source::runtime::Graph;
 use crate::mlp::Matrix;
-use crate::resident::NarrowElement;
 use crate::resident::buffers::cutile;
 use crate::resident::capture::error as capture_error;
 use crate::resident::prefill_projection::DensePlan;
+use crate::resident::{ActivationDtype, NarrowElement};
 use crate::{
     device::CudaDevice,
     mlp::ProjectionWeight,
@@ -124,6 +124,7 @@ impl Fixture {
             fusion: None,
             attention_profile: AttentionProfile::Canonical,
             recurrent_profile: crate::RecurrentProfile::F32,
+            activation_dtype: ActivationDtype::F32,
             projections,
             input_scales: BTreeMap::new(),
             fp8_inputs: BTreeSet::new(),

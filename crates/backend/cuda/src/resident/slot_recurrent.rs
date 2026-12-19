@@ -9,7 +9,10 @@
 pub use crate::kernel_source::tile::recurrent::slot_recurrent as fused;
 
 use super::recurrent_lowering::Recurrence;
-use super::{ActivationArena, ProgramWeights, batch::States, buffers::buffer, capture::error};
+use super::{
+    ActivationArena, ActivationDtype, ProgramWeights, arena::SlotMemory, batch::States,
+    buffers::buffer, capture::error, shaped::StateTensor,
+};
 use crate::constants::GDN_PROJECTED_INPUTS;
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::Allocation;
@@ -17,7 +20,8 @@ use crate::kernel_source::runtime::Attribute;
 use infer_core::Result;
 use infer_core::{Error, TensorId};
 use infer_cuda_kernels::contract::{
-    Buffer, DeltaStepPlan, FusedConvBuffers, FusedDeltaBuffers, LaneBuffers, Recording,
+    Bf16, Buffer, DeltaStepPlan, FusedConvBf16Buffers, FusedConvBuffers, FusedDeltaBf16Buffers,
+    FusedDeltaBuffers, Kernels, LaneBuffers, Recording,
 };
 use infer_ir::{TensorNode, TensorOp};
 use std::collections::BTreeMap;
@@ -62,19 +66,30 @@ impl Staging {
         scope: &Recording<'_>,
         node: &TensorNode,
         arena: &ActivationArena,
+        kernels: &Kernels,
         index: usize,
     ) -> Result<()> {
         for (input, &id) in commit_inputs(node).iter().enumerate() {
-            let source = arena.activation(id).map_err(error)?;
             let target = self
                 .roots
                 .get(&(index, input))
                 .ok_or_else(|| error("batched recurrent staging input"))?;
-            if source.len() != target.len() {
-                return Err(error("batched recurrent staging geometry"));
+            if let Ok(source) = arena.activation_bf16(id) {
+                if source.len() != target.len() {
+                    return Err(error("batched recurrent staging geometry"));
+                }
+                kernels
+                    .state
+                    .widen_bf16(scope, target.operand(), source)
+                    .map_err(error)?;
+            } else {
+                let source = arena.activation(id).map_err(error)?;
+                if source.len() != target.len() {
+                    return Err(error("batched recurrent staging geometry"));
+                }
+                // The staging and the arena both live beside the captured graphs.
+                scope.copy(target.operand(), source).map_err(error)?;
             }
-            // The staging and the arena both live beside the captured graphs.
-            scope.copy(target.operand(), source).map_err(error)?;
         }
         Ok(())
     }
@@ -283,6 +298,35 @@ fn rows<'a>(
     ])
 }
 
+fn row_buffer_bf16(slot: Buffer<'_, Bf16>, lanes: usize, lane: usize) -> Result<Buffer<'_, Bf16>> {
+    let row = slot.len() / lanes;
+    if lane >= lanes {
+        return Err(error("BF16 activation lane out of bounds"));
+    }
+    let start = lane
+        .checked_mul(row)
+        .ok_or_else(|| error("BF16 activation lane offset overflow"))?;
+    let end = start
+        .checked_add(row)
+        .ok_or_else(|| error("BF16 activation lane end overflow"))?;
+    slot.slice(start..end).map_err(error)
+}
+
+fn rows_bf16<'a>(
+    arena: &'a ActivationArena,
+    id: TensorId,
+    slot: &SlotLanes<'_>,
+) -> Result<LaneBuffers<'a, Bf16>> {
+    let [first, second, third] = slot.lanes;
+    let buf = arena.activation_bf16(id).map_err(error)?;
+    let lanes = arena.lanes();
+    Ok([
+        row_buffer_bf16(buf, lanes, first)?,
+        row_buffer_bf16(buf, lanes, second)?,
+        row_buffer_bf16(buf, lanes, third)?,
+    ])
+}
+
 /// Record the outputs of one slot's verification lanes for a covered recurrent node, reading
 /// but never writing the slot's state.
 pub(super) fn record_verify(
@@ -295,19 +339,27 @@ pub(super) fn record_verify(
     hardware: ValueDevice,
 ) -> Result<()> {
     let index = arena.slot(node.outputs[0]).map_err(error)?;
+    let out_memory = arena.memory(index).map_err(error)?;
     let lanes = arena.lanes();
     let state = states
         .get(&node.states[0])
         .ok_or_else(|| error("slot verify state"))?;
     let [first, second, third] = slot.lanes;
-    let all = arena.buffer(index).map_err(error)?;
+    let metadata = lane_metadata(slot)?;
+    let recording = scope;
+    if out_memory.dtype() == ActivationDtype::Bf16 {
+        return record_verify_bf16(
+            scope,
+            (node, arena, state, slot, weights, hardware),
+            (&out_memory, lanes, [first, second, third], metadata),
+        );
+    }
+    let all = out_memory.buffer().map_err(error)?;
     let outputs = [
         row_buffer(all, lanes, first)?,
         row_buffer(all, lanes, second)?,
         row_buffer(all, lanes, third)?,
     ];
-    let metadata = lane_metadata(slot)?;
-    let recording = scope;
     match node.op {
         TensorOp::Conv { channels, .. } => {
             let [h0, h1, h2] = state.as_slice() else {
@@ -370,6 +422,92 @@ pub(super) fn record_verify(
         _ => return Err(error("slot verify recurrent node")),
     }
     Ok(())
+}
+
+fn record_verify_bf16(
+    scope: &Recording<'_>,
+    (node, arena, state, slot, weights, hardware): (
+        &TensorNode,
+        &ActivationArena,
+        &[StateTensor],
+        &SlotLanes<'_>,
+        &ProgramWeights,
+        ValueDevice,
+    ),
+    (out_memory, lanes, [first, second, third], metadata): (
+        &SlotMemory,
+        usize,
+        [usize; LANES],
+        LaneBuffers<'_, i32>,
+    ),
+) -> Result<()> {
+    let all = out_memory.buffer_bf16().map_err(error)?;
+    let outputs = [
+        row_buffer_bf16(all, lanes, first)?,
+        row_buffer_bf16(all, lanes, second)?,
+        row_buffer_bf16(all, lanes, third)?,
+    ];
+    match node.op {
+        TensorOp::Conv { channels, .. } => {
+            let [h0, h1, h2] = state else {
+                return Err(error("convolution state layout"));
+            };
+            weights
+                .kernels
+                .recurrent_pool
+                .conv_verify_fused_bf16(
+                    scope,
+                    channels,
+                    outputs,
+                    FusedConvBf16Buffers {
+                        history: [buffer(h0)?, buffer(h1)?, buffer(h2)?],
+                        inputs: rows_bf16(arena, node.inputs[0], slot)?,
+                        weight: lane_input(weights, arena, node.inputs[1], first)?,
+                        metadata,
+                    },
+                )
+                .map_err(error)
+        }
+        TensorOp::Delta {
+            key_heads,
+            value_heads,
+            key_dim,
+            value_dim,
+            value_order,
+        } => {
+            let [state] = state else {
+                return Err(error("delta state layout"));
+            };
+            let split =
+                value_split(hardware, value_heads, value_dim, lanes / LANES).map_err(error)?;
+            weights
+                .kernels
+                .recurrent_pool
+                .delta_verify_fused_bf16(
+                    scope,
+                    &DeltaStepPlan {
+                        key_heads,
+                        value_heads,
+                        key_run: value_order.key_run(key_heads, value_heads),
+                        dim: key_dim,
+                        block: fused_block(value_dim, split),
+                        lanes: None,
+                    },
+                    outputs,
+                    FusedDeltaBf16Buffers {
+                        state: state.buffer(),
+                        qkv: rows_bf16(arena, node.inputs[0], slot)?,
+                        beta: rows_bf16(arena, node.inputs[1], slot)?,
+                        alpha: rows_bf16(arena, node.inputs[2], slot)?,
+                        decay: lane_input(weights, arena, node.inputs[3], first)?,
+                        bias: lane_input(weights, arena, node.inputs[4], first)?,
+                        metadata,
+                    },
+                )
+                .map_err(error)
+        }
+        _ => Err(error("slot verify recurrent node")),
+    }
 }
 
 fn staged_buffers(row: &StagedRow) -> LaneBuffers<'_, f32> {

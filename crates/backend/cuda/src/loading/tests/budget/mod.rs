@@ -44,6 +44,7 @@ fn fixture_weights() -> ProgramWeights {
         fusion: None,
         attention_profile: crate::AttentionProfile::Canonical,
         recurrent_profile: crate::RecurrentProfile::F32,
+        activation_dtype: ActivationDtype::F32,
         projections: BTreeMap::new(),
         fp8_inputs: BTreeSet::new(),
         input_scales: BTreeMap::new(),
@@ -968,5 +969,33 @@ fn bf16_activation_arena_halves_the_f32_byte_plan() -> Result<()> {
     assert_eq!(prompt_bf16, 1536);
     assert!(f32 > bf16);
     assert!(ActivationArena::required_prompt_bytes(&graph, 4)? > prompt_bf16);
+    Ok(())
+}
+
+#[test]
+fn bf16_activation_dtype_bridge_and_resolution_follow_graph_coverage() -> Result<()> {
+    let graph = fixture_graph(128)?;
+    let weights = fixture_weights();
+    assert_eq!(
+        ActivationDtype::resolve(&graph, &weights, crate::AttentionProfile::Canonical, None),
+        ActivationDtype::F32
+    );
+    assert_eq!(
+        ActivationDtype::resolve(
+            &graph,
+            &weights,
+            crate::AttentionProfile::Canonical,
+            Some(ActivationDtype::Bf16)
+        ),
+        ActivationDtype::Bf16
+    );
+    assert_eq!(
+        ActivationArena::required_bridge_bytes(&graph, &weights, ActivationDtype::F32, 4)?,
+        0
+    );
+    assert_eq!(
+        ActivationArena::required_bridge_bytes(&graph, &weights, ActivationDtype::Bf16, 4)?,
+        0
+    );
     Ok(())
 }

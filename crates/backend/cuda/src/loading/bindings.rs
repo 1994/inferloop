@@ -18,7 +18,7 @@ use crate::tuning::select_tiling;
 use crate::tuning::{TilingSource, TuningReport, TuningStore, resolve_table, shipped_table};
 use crate::{
     device::CudaDevice,
-    resident::{FusionWeights, ProgramWeights, PromptScratchRegistry},
+    resident::{ActivationDtype, FusionWeights, ProgramWeights, PromptScratchRegistry},
 };
 use infer_core::{Error, Fault, OpId, Result, TensorId, enter_step};
 use infer_ir::{DataflowGraph, KvCacheEncoding, TensorOp, TensorSpec, TensorStorage};
@@ -89,6 +89,12 @@ pub(super) fn load(
         }
         Some(KvCacheEncoding::F32) | None => {}
     }
+    weights.activation_dtype = ActivationDtype::resolve(
+        &package.graph,
+        &weights,
+        weights.attention_profile,
+        options.activation_dtype,
+    );
     let draft = if options.mtp_depth > 0 {
         let draft_phase = phase::Phase::start("draft", "binding the MTP draft head");
         let draft = draft(
@@ -130,6 +136,7 @@ pub(super) fn empty_weights(device: &CudaDevice, options: &LoadOptions) -> Progr
         fusion: None,
         attention_profile: options.attention_profile,
         recurrent_profile: options.recurrent_profile,
+        activation_dtype: ActivationDtype::F32,
         fp8_inputs: BTreeSet::new(),
         chunked_recurrent: options.chunked_recurrent,
         input_scales: BTreeMap::new(),
@@ -584,6 +591,7 @@ fn draft_weights(
         attention_profile: target.attention_profile,
         // The draft keeps F32 states: the profile measures the target's storage alone.
         recurrent_profile: crate::RecurrentProfile::F32,
+        activation_dtype: ActivationDtype::F32,
         fp8_inputs: BTreeSet::new(),
         // The draft proposes for the same sequence, so it follows the target's recurrence policy.
         chunked_recurrent: target.chunked_recurrent,

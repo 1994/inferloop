@@ -14,8 +14,9 @@ use crate::contract::grouped_int::{
     CodePacking, GROUPED_INT_TILE_ROWS, GroupedIntLayout, GroupedIntPlan, GroupedIntWeight,
 };
 use crate::contract::kernels::{
-    DenseSegment, InputNorm, LMHEAD_MAX_SURVIVORS, LMHEAD_TOP_BLOCKS, LmHeadExactScratch,
-    LmHeadIndexBuffers, LmHeadTopKBuffers, SegmentInput, SegmentWeight, WeightRef,
+    DenseBf16Out, DenseBf16Segment, DenseSegment, InputNorm, LMHEAD_MAX_SURVIVORS,
+    LMHEAD_TOP_BLOCKS, LmHeadExactScratch, LmHeadIndexBuffers, LmHeadTopKBuffers, SegmentBf16Input,
+    SegmentInput, SegmentWeight, WeightRef,
 };
 use crate::contract::plan::{
     DenseKernel, DenseRowsPlan, EmbeddingBatchPlan, EmbeddingPlan, Fp4QuantKind, Fp4QuantPlan,
@@ -2775,5 +2776,222 @@ fn fatbin_last_rows_bf16_matches_reference() {
             got_segments[HIDDEN + col],
             rows_host[2 * HIDDEN + col].to_f32()
         );
+    }
+}
+
+fn scalar_bf16_gemm(
+    rows: usize,
+    outputs: usize,
+    columns: usize,
+    x: &[bf16],
+    w: &[bf16],
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; rows * outputs];
+    for r in 0..rows {
+        for o in 0..outputs {
+            let mut sum = 0.0f32;
+            for c in 0..columns {
+                sum = x[r * columns + c]
+                    .to_f32()
+                    .mul_add(w[o * columns + c].to_f32(), sum);
+            }
+            out[r * outputs + o] = sum;
+        }
+    }
+    out
+}
+
+fn assert_bf16_or_f32_close(actual: &[f32], want: &[f32], tol: f32, label: &str) {
+    assert_eq!(actual.len(), want.len(), "{label}: len");
+    for (idx, (&got, &exp)) in actual.iter().zip(want.iter()).enumerate() {
+        let diff = (got - exp).abs();
+        let limit = tol.max(exp.abs() * 0.02);
+        assert!(
+            diff <= limit,
+            "{label} mismatch at {idx}: got {got}, want {exp} (diff {diff} > {limit})"
+        );
+    }
+}
+
+fn bf16_pattern(count: usize, period: usize, center: f32, scale: f32) -> Vec<bf16> {
+    (0..count)
+        .map(|index| bf16::from_f32((idx_f32(index % period) - center) * scale))
+        .collect()
+}
+
+fn check_single_row_segments_bf16(device: &Device, normed: bool) {
+    const COLS: usize = 256;
+    const OUT_FIRST: usize = 32;
+    const OUT_SECOND: usize = 48;
+    const EPS: f32 = 1e-6;
+    const OFFSET: f32 = 0.5;
+    let proj = kernels(0).projection;
+    let input_host = bf16_pattern(COLS, 17, 8.0, 0.125);
+    let weight_first = bf16_pattern(OUT_FIRST * COLS, 13, 6.0, 0.0625);
+    let weight_second = bf16_pattern(OUT_SECOND * COLS, 11, 5.0, 0.0625);
+    let scale_host: Vec<f32> = (0..COLS)
+        .map(|index| idx_f32(index % 7).mul_add(0.1, 0.5))
+        .collect();
+    let d_input = device.upload(input_host.clone()).expect("input");
+    let d_first_w = device.upload(weight_first.clone()).expect("first weight");
+    let d_second_w = device.upload(weight_second.clone()).expect("second weight");
+    let d_scale = device.upload(scale_host.clone()).expect("scale");
+    let d_first_out = device.zeros::<bf16>(OUT_FIRST).expect("first out");
+    let d_second_out = device.zeros::<f32>(OUT_SECOND).expect("second out");
+
+    let mut launched = false;
+    run_graph(device, |rec| {
+        let segs = [
+            DenseBf16Segment {
+                weight: d_first_w.bf16_buffer(),
+                out: DenseBf16Out::Bf16(d_first_out.bf16_buffer()),
+            },
+            DenseBf16Segment {
+                weight: d_second_w.bf16_buffer(),
+                out: DenseBf16Out::F32(d_second_out.buffer()),
+            },
+        ];
+        let input = SegmentBf16Input {
+            first: d_input.bf16_buffer(),
+            norm: normed.then(|| InputNorm {
+                epsilon: EPS,
+                scale: (d_scale.buffer(), OFFSET),
+            }),
+        };
+        launched = proj.dense_segments_bf16(rec, input, &segs)?;
+        Ok(())
+    })
+    .expect("single bf16");
+    assert!(
+        launched,
+        "dense_segments_bf16 normed={normed} should launch"
+    );
+
+    let x_ref: Vec<f32> = if normed {
+        let mean_sq = input_host
+            .iter()
+            .map(|v| {
+                let f = v.to_f32();
+                f * f
+            })
+            .sum::<f32>()
+            / idx_f32(COLS);
+        let inv = 1.0 / (mean_sq + EPS).sqrt();
+        input_host
+            .iter()
+            .zip(&scale_host)
+            .map(|(v, &sw)| v.to_f32() * inv * (sw + OFFSET))
+            .collect()
+    } else {
+        input_host.iter().map(|v| v.to_f32()).collect()
+    };
+    let dot_all = |weight: &[bf16], rows: usize| -> Vec<f32> {
+        (0..rows)
+            .map(|o| {
+                (0..COLS).fold(0.0f32, |s, c| {
+                    x_ref[c].mul_add(weight[o * COLS + c].to_f32(), s)
+                })
+            })
+            .collect()
+    };
+    let got_first: Vec<f32> = device
+        .read(&d_first_out)
+        .expect("read first")
+        .into_iter()
+        .map(bf16::to_f32)
+        .collect();
+    let got_second = device.read(&d_second_out).expect("read second");
+    let f32_tol = if normed { 1e-3 } else { TOL_F32 };
+    assert_bf16_or_f32_close(
+        &got_first,
+        &dot_all(&weight_first, OUT_FIRST),
+        TOL_BF16,
+        &format!("single normed={normed} bf16 out"),
+    );
+    assert_bf16_or_f32_close(
+        &got_second,
+        &dot_all(&weight_second, OUT_SECOND),
+        f32_tol,
+        &format!("single normed={normed} f32 out"),
+    );
+}
+
+fn check_multi_row_segments_bf16(device: &Device, cols: usize, rows: usize) {
+    const OUT_FIRST: usize = 32;
+    const OUT_SECOND: usize = 48;
+    const SPLIT_SCRATCH_EXTRA: usize = 2048;
+    let proj = kernels(0).projection;
+    let weight_first = bf16_pattern(OUT_FIRST * cols, 13, 6.0, 0.0625);
+    let weight_second = bf16_pattern(OUT_SECOND * cols, 11, 5.0, 0.0625);
+    let input_host = bf16_pattern(rows * cols, 17, 8.0, 0.125);
+    let d_first_w = device.upload(weight_first.clone()).expect("first weight");
+    let d_second_w = device.upload(weight_second.clone()).expect("second weight");
+    let d_input = device.upload(input_host.clone()).expect("input");
+    let d_first_out = device
+        .zeros::<bf16>(rows * OUT_FIRST)
+        .expect("first row out");
+    let d_second_out = device
+        .zeros::<f32>(rows * OUT_SECOND)
+        .expect("second row out");
+    let d_scratch = device
+        .zeros::<f32>(16 * rows * (OUT_FIRST + OUT_SECOND) + SPLIT_SCRATCH_EXTRA)
+        .expect("split scratch");
+    let mut launched = false;
+    run_graph(device, |rec| {
+        let segs = [
+            DenseBf16Segment {
+                weight: d_first_w.bf16_buffer(),
+                out: DenseBf16Out::Bf16(d_first_out.bf16_buffer()),
+            },
+            DenseBf16Segment {
+                weight: d_second_w.bf16_buffer(),
+                out: DenseBf16Out::F32(d_second_out.buffer()),
+            },
+        ];
+        launched = proj.dense_segments_rows_bf16(
+            rec,
+            rows,
+            d_input.bf16_buffer(),
+            &segs,
+            Some(d_scratch.buffer()),
+        )?;
+        Ok(())
+    })
+    .expect("multi-row bf16");
+    assert!(
+        launched,
+        "dense_segments_rows_bf16 rows={rows} cols={cols} should launch"
+    );
+    let actual_first: Vec<f32> = device
+        .read(&d_first_out)
+        .expect("read first row out")
+        .into_iter()
+        .map(bf16::to_f32)
+        .collect();
+    let actual_second = device.read(&d_second_out).expect("read second row out");
+    assert_bf16_or_f32_close(
+        &actual_first,
+        &scalar_bf16_gemm(rows, OUT_FIRST, cols, &input_host, &weight_first),
+        TOL_BF16,
+        &format!("rows={rows} cols={cols} bf16 out"),
+    );
+    assert_bf16_or_f32_close(
+        &actual_second,
+        &scalar_bf16_gemm(rows, OUT_SECOND, cols, &input_host, &weight_second),
+        2e-2,
+        &format!("rows={rows} cols={cols} f32 out"),
+    );
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_dense_segments_bf16_and_rows_match_reference() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    check_single_row_segments_bf16(&device, false);
+    check_single_row_segments_bf16(&device, true);
+    for &cols in &[512usize, 72usize] {
+        for &rows in &[3usize, 8usize, 12usize] {
+            check_multi_row_segments_bf16(&device, cols, rows);
+        }
     }
 }

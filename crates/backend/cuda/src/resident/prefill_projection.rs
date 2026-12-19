@@ -30,6 +30,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::ActivationDtype;
+use super::arena::SlotMemory;
 use super::nvfp4_gemm;
 use super::program;
 use crate::tuning::prefill::{delegate_dense_for, narrow_dense_layout};
@@ -693,6 +694,62 @@ fn record_swiglu(
     }
 }
 
+fn record_prompt_dense_bf16_weight(
+    scope: &Recording<'_>,
+    weights: &ProgramWeights,
+    input: Buffer<'_, Bf16>,
+    dense: &Matrix<bf16>,
+    output_memory: &SlotMemory,
+    delegated: Option<&mut Support>,
+    (width, outputs, columns): (usize, usize, usize),
+) -> Result<()> {
+    let has_experts = !weights.expert_banks.is_empty();
+    let plan = DenseRowsPlan {
+        kernel: DenseKernel::Native,
+        rows: width,
+        outputs,
+        columns,
+    };
+    if output_memory.dtype() == ActivationDtype::Bf16 {
+        let out = output_memory.buffer_bf16().map_err(error)?;
+        if let Some(support) = delegated
+            && support.record_dense_bf16_for(
+                scope,
+                input,
+                dense,
+                out,
+                (width, outputs, columns),
+                has_experts,
+            )?
+        {
+            return Ok(());
+        }
+        return weights
+            .kernels
+            .projection
+            .dense_bf16(scope, &plan, out, input, buffer(dense)?)
+            .map_err(error);
+    }
+    let out = buffer(output_memory)?;
+    if let Some(support) = delegated
+        && support.record_dense_bf16_f32_for(
+            scope,
+            input,
+            dense,
+            out,
+            (width, outputs, columns),
+            has_experts,
+        )?
+    {
+        return Ok(());
+    }
+    weights
+        .kernels
+        .projection
+        .dense_bf16_f32(scope, &plan, out, input, buffer(dense)?)
+        .map_err(error)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Prompt BF16 projection forwards arena, workspaces and quantized partials"
@@ -703,9 +760,8 @@ fn record_prompt_dense_bf16(
     arena: &super::ActivationArena,
     weights: &ProgramWeights,
     input: Buffer<'_, Bf16>,
-    delegated: Option<&mut Support>,
+    mut delegated: Option<&mut Support>,
     nvfp4: &mut nvfp4_gemm::Workspace,
-    device: &CudaDevice,
     partials: &Partials,
     active_rows: Option<Buffer<'_, i32>>,
 ) -> Result<()> {
@@ -724,49 +780,37 @@ fn record_prompt_dense_bf16(
         .projections
         .get(&node.inputs[1])
         .ok_or_else(|| error("BF16 prompt projection weight"))?;
-    if let Some(support) = delegated {
+    if let Some(support) = delegated.as_deref_mut() {
         support.clear_narrow_cache();
     }
     nvfp4.clear_quant_reuse();
     if let Some(dense) = weight.dense() {
-        let plan = DenseRowsPlan {
-            kernel: DenseKernel::Native,
-            rows: width,
-            outputs,
-            columns,
-        };
-        if output_memory.dtype() == ActivationDtype::Bf16 {
-            return weights
-                .kernels
-                .projection
-                .dense_bf16(
-                    scope,
-                    &plan,
-                    output_memory.buffer_bf16().map_err(error)?,
-                    input,
-                    buffer(dense)?,
-                )
-                .map_err(error);
-        }
-        return weights
-            .kernels
-            .projection
-            .dense_bf16_f32(scope, &plan, buffer(&output_memory)?, input, buffer(dense)?)
-            .map_err(error);
+        return record_prompt_dense_bf16_weight(
+            scope,
+            weights,
+            input,
+            dense,
+            &output_memory,
+            delegated,
+            (width, outputs, columns),
+        );
     }
-    let f32_output = (output_memory.dtype() == ActivationDtype::Bf16)
-        .then(|| device.runtime().zeros::<f32>(output_memory.len()))
-        .transpose()?;
-    let flat = match &f32_output {
-        Some(out) => out.operand(),
-        None => buffer(&output_memory)?,
+    let out_len = if output_memory.dtype() == ActivationDtype::Bf16 {
+        output_memory.len()
+    } else {
+        0
+    };
+    let [widened, out_f32] = arena.bridge_slices([input.len(), out_len])?;
+    let flat = if out_len > 0 {
+        out_f32
+    } else {
+        buffer(&output_memory)?
     };
     let output = RowMajor::new(flat, width, outputs)?;
-    let widened = device.runtime().zeros::<f32>(input.len())?;
     weights
         .kernels
         .state
-        .widen_bf16(scope, widened.operand(), input)
+        .widen_bf16(scope, widened, input)
         .map_err(error)?;
     let activation = weights.activation_quantization(node.inputs[1]);
     let shape = [width, outputs, columns];
@@ -778,7 +822,7 @@ fn record_prompt_dense_bf16(
                 nvfp4,
                 weight,
                 quantized,
-                (widened.operand(), output, columns),
+                (widened, output, columns),
                 active_rows,
             )?;
         }
@@ -792,19 +836,15 @@ fn record_prompt_dense_bf16(
             other,
             weight,
             output,
-            widened.operand(),
+            widened,
             (width, outputs, columns),
         )?,
     }
-    if let Some(out) = f32_output {
+    if out_len > 0 {
         weights
             .kernels
             .projection
-            .narrow_bf16(
-                scope,
-                output_memory.buffer_bf16().map_err(error)?,
-                out.operand(),
-            )
+            .narrow_bf16(scope, output_memory.buffer_bf16().map_err(error)?, out_f32)
             .map_err(error)?;
     }
     Ok(())
@@ -823,7 +863,6 @@ pub(super) fn record_active(
     nvfp4: &mut nvfp4_gemm::Workspace,
     mut delegated: Option<&mut Support>,
     active_rows: Option<Buffer<'_, i32>>,
-    device: &CudaDevice,
 ) -> Result<()> {
     if weights.constants.contains_key(&node.inputs[0]) {
         return Err(error("prefill32 constant linear input"));
@@ -837,7 +876,6 @@ pub(super) fn record_active(
             input,
             delegated,
             nvfp4,
-            device,
             partials,
             active_rows,
         );

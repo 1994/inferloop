@@ -184,6 +184,32 @@ impl Device {
         }
     }
 
+    /// Replay `graph`, optional `middle`, and then `selector`, then copy `copies` and `tokens`
+    /// back, in one submission.
+    #[must_use]
+    pub fn replay_pair_with_tail_and_read_back(
+        &self,
+        (graph, middle, selector): (&Graph, Option<&Graph>, &Graph),
+        copies: Copies,
+        tokens: Copies,
+    ) -> Flight {
+        if let Some(middle) = middle {
+            let middle = middle.launch();
+            let selector = selector.launch();
+            self.flight(
+                graph
+                    .launch()
+                    .then(move |()| middle)
+                    .then(move |()| selector)
+                    .then(move |()| copies.0)
+                    .then(move |_| tokens.0)
+                    .boxed(),
+            )
+        } else {
+            self.replay_pair_and_read_back((graph, selector), copies, tokens)
+        }
+    }
+
     /// Replay `graph` and then `selector`, then copy `copies` and `tokens` back, in one
     /// submission: a step's hidden rows and the tokens chosen from them.
     #[must_use]

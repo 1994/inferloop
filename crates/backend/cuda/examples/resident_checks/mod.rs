@@ -7,7 +7,7 @@ mod rounded_projection;
 
 use infer_backend_cuda::diagnostics::GraphProfileScope;
 use infer_backend_cuda::mlp::ProjectionWeight;
-use infer_backend_cuda::resident::NarrowElement;
+use infer_backend_cuda::resident::{ActivationDtype, NarrowElement};
 use infer_backend_cuda::tuning::resident_gemm::ResidentTuningSession;
 use infer_backend_cuda::tuning::{TuningStore, kernel_identity_dir_from, table_path_from};
 use infer_backend_cuda::{
@@ -71,6 +71,7 @@ fn empty_check_weights(device: &CudaDevice) -> ProgramWeights {
         narrow_prefill_width: 0,
         attention_profile: infer_backend_cuda::AttentionProfile::Canonical,
         recurrent_profile: infer_backend_cuda::RecurrentProfile::F32,
+        activation_dtype: ActivationDtype::F32,
         kv_scales: BTreeMap::new(),
         kv_element: NarrowElement::default(),
         tiling: BTreeMap::new(),

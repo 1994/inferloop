@@ -3,6 +3,7 @@ use crate::device::CudaDevice;
 use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::mlp::Matrix;
+use crate::resident::ActivationDtype;
 use crate::resident::BatchOutput;
 use crate::resident::LaneReadout;
 use crate::resident::NarrowElement;
@@ -42,6 +43,7 @@ fn fixture_weights(device: &CudaDevice, width: usize) -> Result<ProgramWeights> 
         narrow_prefill_width: 0,
         attention_profile: crate::AttentionProfile::Canonical,
         recurrent_profile: crate::RecurrentProfile::F32,
+        activation_dtype: ActivationDtype::F32,
         kv_scales: BTreeMap::new(),
         kv_element: NarrowElement::default(),
         tiling: BTreeMap::new(),

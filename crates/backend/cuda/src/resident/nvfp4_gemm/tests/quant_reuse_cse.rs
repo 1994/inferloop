@@ -5,9 +5,9 @@ use crate::device::device_error;
 use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::kernel_source::runtime::Graph;
-use crate::resident::NarrowElement;
 use crate::resident::buffers::{Operand, buffer, tensor_rows};
 use crate::resident::projection_lowering::{Format, quantized};
+use crate::resident::{ActivationDtype, NarrowElement};
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::{
     device::CudaDevice,
@@ -158,6 +158,7 @@ fn fixture_weights() -> ProgramWeights {
         narrow_prefill_width: 64,
         attention_profile: crate::AttentionProfile::Canonical,
         recurrent_profile: crate::RecurrentProfile::F32,
+        activation_dtype: ActivationDtype::F32,
         chunked_recurrent: false,
         fusion: None,
         projections: BTreeMap::new(),

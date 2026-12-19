@@ -1,5 +1,5 @@
-use super::ActivationArena;
 use super::shaped::StateTensor;
+use super::{ActivationArena, ActivationDtype};
 use crate::RecurrentProfile;
 use crate::device::ReadbackSource;
 use crate::device::asynchronous::block_on;
@@ -148,6 +148,8 @@ pub struct ProgramWeights {
     pub attention_profile: crate::AttentionProfile,
     /// Storage of this program's gated-delta states, resolved once at load.
     pub recurrent_profile: RecurrentProfile,
+    /// Element dtype of non-logits activation arena slots, resolved once at load.
+    pub activation_dtype: ActivationDtype,
     pub projections: BTreeMap<TensorId, ProjectionWeight>,
     pub input_scales: BTreeMap<TensorId, f32>,
     pub fp8_inputs: BTreeSet<TensorId>,
@@ -1061,7 +1063,16 @@ impl DeviceProgram {
         let forward_captured = needs_forward(slot.is_some(), weights, geometry);
         validation::validate(graph, weights)?;
         let capacity = program_capacity(graph, weights, capacity, hidden, vocabulary)?;
-        let mut arena = ActivationArena::new(device, graph, arena_budget(device)?)?;
+        let mut arena = ActivationArena::new_with_dtype(
+            device,
+            graph,
+            arena_budget(device)?,
+            weights.activation_dtype,
+        )?;
+        arena.allocate_bridge(
+            device,
+            ActivationArena::bridge_elements_for(graph, weights, weights.activation_dtype, 1)?,
+        )?;
         let activation_bytes = arena.bytes();
         let lengths = (
             capacity,
@@ -1212,7 +1223,7 @@ impl DeviceProgram {
         position: usize,
         read_hidden: bool,
     ) -> Result<batch::BatchReadout> {
-        if self.token_readout.is_none() || self.readout.is_some() {
+        if self.token_readout.is_none() {
             return self
                 .step_readout_async(token, position, position, None, true, read_hidden)
                 .await
@@ -1221,13 +1232,18 @@ impl DeviceProgram {
         self.prepare_step_async(token, [position; ROTARY_AXES], position, None, true)
             .await?;
         let sources = [read_hidden.then(|| ReadbackSource::all(&self.hidden)), None];
-        let (rows, tokens) = self
+        let readout = self
             .token_readout
             .as_mut()
-            .ok_or_else(|| Error::invariant("program token readout"))?
+            .ok_or_else(|| Error::invariant("program token readout"))?;
+        let widen = (read_hidden || readout.uses_exact_lm_head())
+            .then_some(self.readout.as_ref())
+            .flatten();
+        let (rows, tokens) = readout
             .run_async(
                 &self.device,
                 &self.graph,
+                widen,
                 &mut self.readbacks,
                 &sources,
                 &[0],
@@ -2302,6 +2318,7 @@ fn warm_delegated(
         return;
     }
     let has_experts = !weights.expert_banks.is_empty();
+    let bf16_out = weights.activation_dtype == ActivationDtype::Bf16;
     let skip_weight = logits_only_weight(graph, weights);
     // The fused draft projection is bound outside `projections` but prompt chunks record it too.
     let fusion = weights.fusion.as_ref().map(|fusion| &fusion.projection);
@@ -2317,7 +2334,12 @@ fn warm_delegated(
         let [rows, columns] = dense.shape();
         for width in geometry.widths() {
             // A shape that fails to warm is planned again, and its error surfaces, at capture.
-            if let Err(error) = delegated.warm_for(width, dense, rows, columns, has_experts) {
+            let warmed = if bf16_out {
+                delegated.warm_bf16_for(width, dense, rows, columns, has_experts)
+            } else {
+                delegated.warm_for(width, dense, rows, columns, has_experts)
+            };
+            if let Err(error) = warmed {
                 tracing::debug!(target: "infer::tuning", %error, width, "cuBLASLt warmup skipped");
             }
         }

@@ -1,5 +1,5 @@
 //! Device-resident routing and selected-expert projections.
-use super::arena::SlotMemory;
+use super::arena::{ActivationDtype, SlotMemory};
 use super::buffers::buffer;
 use super::capture::{Capture, CaptureMode, error};
 use crate::kernel_source::runtime::Allocation;
@@ -175,7 +175,8 @@ impl Capture<'_> {
                 | CaptureMode::Pooled
                 | CaptureMode::Batched
                 | CaptureMode::Verification { .. }
-        ) {
+        ) || self.arena.dtype() == ActivationDtype::Bf16
+        {
             return Ok(0);
         }
         let Some(fused) = FusedRun::at(graph, index) else {

@@ -930,11 +930,71 @@ __device__ __forceinline__ void gdn_replay_apply(float (&s)[GDN_ROWS], const Gdn
     }
 }
 
-template <bool IS_BF16>
+template <typename T>
+__device__ __forceinline__ float gdn_act_load(const T* ptr, int64_t idx);
+
+template <>
+__device__ __forceinline__ float gdn_act_load<float>(const float* ptr, int64_t idx) {
+    return __ldg(ptr + idx);
+}
+
+template <>
+__device__ __forceinline__ float gdn_act_load<uint16_t>(const uint16_t* ptr, int64_t idx) {
+    return bf16_to_f32(__ldg(ptr + idx));
+}
+
+template <typename T>
+__device__ __forceinline__ void gdn_act_store(T* ptr, int64_t idx, float value);
+
+template <>
+__device__ __forceinline__ void gdn_act_store<float>(float* ptr, int64_t idx, float value) {
+    ptr[idx] = value;
+}
+
+template <>
+__device__ __forceinline__ void gdn_act_store<uint16_t>(uint16_t* ptr, int64_t idx, float value) {
+    ptr[idx] = f32_to_bf16_rne(value);
+}
+
+template <typename ActT>
+__device__ __forceinline__ void gdn_conv_verify_lanes_impl(
+    ActT* __restrict__ out, float* __restrict__ staged_input, const ActT* __restrict__ input,
+    const float* __restrict__ h0, const float* __restrict__ h1, const float* __restrict__ h2,
+    const float* __restrict__ weight, const int* __restrict__ metadata, int slots, int lanes,
+    int channels, int fields) {
+    const int c_blocks = (channels + 127) / 128;
+    const int slot = static_cast<int>(blockIdx.x) / c_blocks;
+    const int c = (static_cast<int>(blockIdx.x) % c_blocks) * 128 + static_cast<int>(threadIdx.x);
+    if (slot >= slots || c >= channels) {
+        return;
+    }
+    const int64_t h_off = static_cast<int64_t>(slot) * channels + c;
+    float oldest = __ldg(h0 + h_off);
+    float middle = __ldg(h1 + h_off);
+    float newest = __ldg(h2 + h_off);
+    const float4 w = __ldg(reinterpret_cast<const float4*>(weight) + c);
+    for (int lane = 0; lane < lanes; ++lane) {
+        const int row = slot * lanes + lane;
+        const int64_t off = static_cast<int64_t>(row) * channels + c;
+        const float cur = gdn_act_load(input, off);
+        if (staged_input != nullptr) {
+            staged_input[off] = cur;
+        }
+        const float val = oldest * w.x + middle * w.y + newest * w.z + cur * w.w;
+        const float silu = val / (1.0f + expf(-val));
+        const bool active = metadata[row * fields + 2] >= 0;
+        gdn_act_store(out, off, active ? silu : 0.0f);
+        oldest = middle;
+        middle = newest;
+        newest = cur;
+    }
+}
+
+template <bool IS_BF16, typename ActT>
 __device__ __forceinline__ void gdn_delta_verify_lanes_impl(
-    float* __restrict__ out, float* __restrict__ staged_qkv, float* __restrict__ staged_beta,
+    ActT* __restrict__ out, float* __restrict__ staged_qkv, float* __restrict__ staged_beta,
     float* __restrict__ staged_alpha, void* __restrict__ state_ptr,
-    const float* __restrict__ qkv, const float* __restrict__ beta, const float* __restrict__ alpha,
+    const ActT* __restrict__ qkv, const ActT* __restrict__ beta, const ActT* __restrict__ alpha,
     const float* __restrict__ parameters, const int* __restrict__ metadata, int slots, int lanes,
     int key_heads, int value_heads, int key_run, int fields, const GdnReplay replay) {
     const int chunk = static_cast<int>(blockIdx.x) & 7;
@@ -984,11 +1044,11 @@ __device__ __forceinline__ void gdn_delta_verify_lanes_impl(
     for (int lane = 0; lane < lanes; ++lane) {
         const int row = slot * lanes + lane;
         const int64_t base = static_cast<int64_t>(row) * qkv_heads;
-        const float kd = __ldg(qkv + (base + key_heads + key) * GDN_DIM + tid);
-        const float qd = __ldg(qkv + (base + key) * GDN_DIM + tid);
-        const float v_val = __ldg(qkv + (base + 2 * key_heads + head) * GDN_DIM + chunk * GDN_SW + v_col);
-        const float beta_raw = __ldg(beta + row * value_heads + head);
-        const float alpha_raw = __ldg(alpha + row * value_heads + head);
+        const float kd = gdn_act_load(qkv, (base + key_heads + key) * GDN_DIM + tid);
+        const float qd = gdn_act_load(qkv, (base + key) * GDN_DIM + tid);
+        const float v_val = gdn_act_load(qkv, (base + 2 * key_heads + head) * GDN_DIM + chunk * GDN_SW + v_col);
+        const float beta_raw = gdn_act_load(beta, row * value_heads + head);
+        const float alpha_raw = gdn_act_load(alpha, row * value_heads + head);
         if (staged_qkv != nullptr) {
             if (stage_qk) {
                 staged_qkv[(base + key) * GDN_DIM + tid] = qd;
@@ -1011,7 +1071,7 @@ __device__ __forceinline__ void gdn_delta_verify_lanes_impl(
                                 chunk * GDN_SW + v_col;
         if (!active) {
             if (d_grp == 0) {
-                out[out_off] = 0.0f;
+                gdn_act_store(out, out_off, 0.0f);
             }
             continue;
         }
@@ -1083,7 +1143,7 @@ __device__ __forceinline__ void gdn_delta_verify_lanes_impl(
                                (s_red[1][2][v_col] + s_red[1][3][v_col])) +
                               ((s_red[1][4][v_col] + s_red[1][5][v_col]) +
                                (s_red[1][6][v_col] + s_red[1][7][v_col]));
-            out[out_off] = res;
+            gdn_act_store(out, out_off, res);
         }
     }
 }
@@ -1100,32 +1160,18 @@ __global__ void __launch_bounds__(128, 6) gdn_conv_verify_lanes(
     const float* __restrict__ weight, const int* __restrict__ metadata, int slots, int lanes,
     int channels, int fields) {
     await_predecessor();
-    const int c_blocks = (channels + 127) / 128;
-    const int slot = static_cast<int>(blockIdx.x) / c_blocks;
-    const int c = (static_cast<int>(blockIdx.x) % c_blocks) * 128 + static_cast<int>(threadIdx.x);
-    if (slot >= slots || c >= channels) {
-        return;
-    }
-    const int64_t h_off = static_cast<int64_t>(slot) * channels + c;
-    float oldest = __ldg(h0 + h_off);
-    float middle = __ldg(h1 + h_off);
-    float newest = __ldg(h2 + h_off);
-    const float4 w = __ldg(reinterpret_cast<const float4*>(weight) + c);
-    for (int lane = 0; lane < lanes; ++lane) {
-        const int row = slot * lanes + lane;
-        const int64_t off = static_cast<int64_t>(row) * channels + c;
-        const float cur = __ldg(input + off);
-        if (staged_input != nullptr) {
-            staged_input[off] = cur;
-        }
-        const float val = oldest * w.x + middle * w.y + newest * w.z + cur * w.w;
-        const float silu = val / (1.0f + expf(-val));
-        const bool active = metadata[row * fields + 2] >= 0;
-        out[off] = active ? silu : 0.0f;
-        oldest = middle;
-        middle = newest;
-        newest = cur;
-    }
+    gdn_conv_verify_lanes_impl<float>(out, staged_input, input, h0, h1, h2, weight, metadata, slots,
+                                      lanes, channels, fields);
+}
+
+__global__ void __launch_bounds__(128, 6) gdn_conv_verify_lanes_bf16(
+    uint16_t* __restrict__ out, float* __restrict__ staged_input, const uint16_t* __restrict__ input,
+    const float* __restrict__ h0, const float* __restrict__ h1, const float* __restrict__ h2,
+    const float* __restrict__ weight, const int* __restrict__ metadata, int slots, int lanes,
+    int channels, int fields) {
+    await_predecessor();
+    gdn_conv_verify_lanes_impl<uint16_t>(out, staged_input, input, h0, h1, h2, weight, metadata,
+                                         slots, lanes, channels, fields);
 }
 
 // Read-only Gated-DeltaNet verification across candidate lanes (`dim == 128`, BF16 state),
@@ -1137,10 +1183,26 @@ __global__ void __launch_bounds__(128, 6) gdn_delta_verify_lanes_bf16(
     const float* __restrict__ parameters, const int* __restrict__ metadata, int slots, int lanes,
     int key_heads, int value_heads, int key_run, int fields) {
     await_predecessor();
-    gdn_delta_verify_lanes_impl<true>(out, staged_qkv, staged_beta, staged_alpha,
-                                      const_cast<uint16_t*>(state), qkv, beta, alpha, parameters,
-                                      metadata, slots, lanes, key_heads, value_heads, key_run,
-                                      fields, GdnReplay{nullptr, nullptr, nullptr, nullptr, 0});
+    gdn_delta_verify_lanes_impl<true, float>(out, staged_qkv, staged_beta, staged_alpha,
+                                             const_cast<uint16_t*>(state), qkv, beta, alpha,
+                                             parameters, metadata, slots, lanes, key_heads,
+                                             value_heads, key_run, fields,
+                                             GdnReplay{nullptr, nullptr, nullptr, nullptr, 0});
+}
+
+__global__ void __launch_bounds__(128, 6) gdn_delta_verify_lanes_bf16_act(
+    uint16_t* __restrict__ out, float* __restrict__ staged_qkv, float* __restrict__ staged_beta,
+    float* __restrict__ staged_alpha, const uint16_t* __restrict__ state,
+    const uint16_t* __restrict__ qkv, const uint16_t* __restrict__ beta,
+    const uint16_t* __restrict__ alpha, const float* __restrict__ parameters,
+    const int* __restrict__ metadata, int slots, int lanes, int key_heads, int value_heads,
+    int key_run, int fields) {
+    await_predecessor();
+    gdn_delta_verify_lanes_impl<true, uint16_t>(out, staged_qkv, staged_beta, staged_alpha,
+                                                const_cast<uint16_t*>(state), qkv, beta, alpha,
+                                                parameters, metadata, slots, lanes, key_heads,
+                                                value_heads, key_run, fields,
+                                                GdnReplay{nullptr, nullptr, nullptr, nullptr, 0});
 }
 
 // Read-only Gated-DeltaNet verification across candidate lanes (`dim == 128`, F32 state),
@@ -1152,10 +1214,26 @@ __global__ void __launch_bounds__(128, 6) gdn_delta_verify_lanes_f32(
     const float* __restrict__ parameters, const int* __restrict__ metadata, int slots, int lanes,
     int key_heads, int value_heads, int key_run, int fields) {
     await_predecessor();
-    gdn_delta_verify_lanes_impl<false>(out, staged_qkv, staged_beta, staged_alpha,
-                                       const_cast<float*>(state), qkv, beta, alpha, parameters,
-                                       metadata, slots, lanes, key_heads, value_heads, key_run,
-                                       fields, GdnReplay{nullptr, nullptr, nullptr, nullptr, 0});
+    gdn_delta_verify_lanes_impl<false, float>(out, staged_qkv, staged_beta, staged_alpha,
+                                              const_cast<float*>(state), qkv, beta, alpha,
+                                              parameters, metadata, slots, lanes, key_heads,
+                                              value_heads, key_run, fields,
+                                              GdnReplay{nullptr, nullptr, nullptr, nullptr, 0});
+}
+
+__global__ void __launch_bounds__(128, 6) gdn_delta_verify_lanes_f32_act_bf16(
+    uint16_t* __restrict__ out, float* __restrict__ staged_qkv, float* __restrict__ staged_beta,
+    float* __restrict__ staged_alpha, const float* __restrict__ state,
+    const uint16_t* __restrict__ qkv, const uint16_t* __restrict__ beta,
+    const uint16_t* __restrict__ alpha, const float* __restrict__ parameters,
+    const int* __restrict__ metadata, int slots, int lanes, int key_heads, int value_heads,
+    int key_run, int fields) {
+    await_predecessor();
+    gdn_delta_verify_lanes_impl<false, uint16_t>(out, staged_qkv, staged_beta, staged_alpha,
+                                                 const_cast<float*>(state), qkv, beta, alpha,
+                                                 parameters, metadata, slots, lanes, key_heads,
+                                                 value_heads, key_run, fields,
+                                                 GdnReplay{nullptr, nullptr, nullptr, nullptr, 0});
 }
 
 // ReplaySSM verification (`dim == 128`): rebuild each slot's live state from its checkpoint and
@@ -1168,9 +1246,23 @@ __global__ void __launch_bounds__(128, 6) gdn_delta_verify_replay_bf16(
     float* __restrict__ k, float* __restrict__ g, const int* __restrict__ cursors, int capacity,
     int slots, int lanes, int key_heads, int value_heads, int key_run, int fields) {
     await_predecessor();
-    gdn_delta_verify_lanes_impl<true>(out, nullptr, nullptr, nullptr, state, qkv, beta, alpha,
-                                      parameters, metadata, slots, lanes, key_heads, value_heads,
-                                      key_run, fields, GdnReplay{u, k, g, cursors, capacity});
+    gdn_delta_verify_lanes_impl<true, float>(out, nullptr, nullptr, nullptr, state, qkv, beta,
+                                             alpha, parameters, metadata, slots, lanes, key_heads,
+                                             value_heads, key_run, fields,
+                                             GdnReplay{u, k, g, cursors, capacity});
+}
+
+__global__ void __launch_bounds__(128, 6) gdn_delta_verify_replay_bf16_act(
+    uint16_t* __restrict__ out, uint16_t* __restrict__ state, const uint16_t* __restrict__ qkv,
+    const uint16_t* __restrict__ beta, const uint16_t* __restrict__ alpha,
+    const float* __restrict__ parameters, const int* __restrict__ metadata, float* __restrict__ u,
+    float* __restrict__ k, float* __restrict__ g, const int* __restrict__ cursors, int capacity,
+    int slots, int lanes, int key_heads, int value_heads, int key_run, int fields) {
+    await_predecessor();
+    gdn_delta_verify_lanes_impl<true, uint16_t>(out, nullptr, nullptr, nullptr, state, qkv, beta,
+                                                alpha, parameters, metadata, slots, lanes,
+                                                key_heads, value_heads, key_run, fields,
+                                                GdnReplay{u, k, g, cursors, capacity});
 }
 
 __global__ void __launch_bounds__(128, 6) gdn_delta_verify_replay_f32(
@@ -1180,9 +1272,23 @@ __global__ void __launch_bounds__(128, 6) gdn_delta_verify_replay_f32(
     float* __restrict__ k, float* __restrict__ g, const int* __restrict__ cursors, int capacity,
     int slots, int lanes, int key_heads, int value_heads, int key_run, int fields) {
     await_predecessor();
-    gdn_delta_verify_lanes_impl<false>(out, nullptr, nullptr, nullptr, state, qkv, beta, alpha,
-                                       parameters, metadata, slots, lanes, key_heads, value_heads,
-                                       key_run, fields, GdnReplay{u, k, g, cursors, capacity});
+    gdn_delta_verify_lanes_impl<false, float>(out, nullptr, nullptr, nullptr, state, qkv, beta,
+                                              alpha, parameters, metadata, slots, lanes, key_heads,
+                                              value_heads, key_run, fields,
+                                              GdnReplay{u, k, g, cursors, capacity});
+}
+
+__global__ void __launch_bounds__(128, 6) gdn_delta_verify_replay_f32_act_bf16(
+    uint16_t* __restrict__ out, float* __restrict__ state, const uint16_t* __restrict__ qkv,
+    const uint16_t* __restrict__ beta, const uint16_t* __restrict__ alpha,
+    const float* __restrict__ parameters, const int* __restrict__ metadata, float* __restrict__ u,
+    float* __restrict__ k, float* __restrict__ g, const int* __restrict__ cursors, int capacity,
+    int slots, int lanes, int key_heads, int value_heads, int key_run, int fields) {
+    await_predecessor();
+    gdn_delta_verify_lanes_impl<false, uint16_t>(out, nullptr, nullptr, nullptr, state, qkv, beta,
+                                                 alpha, parameters, metadata, slots, lanes,
+                                                 key_heads, value_heads, key_run, fields,
+                                                 GdnReplay{u, k, g, cursors, capacity});
 }
 
 }  // extern "C"

@@ -57,16 +57,18 @@ pub use hyper_connection::{
     QSA_RAW_RING_SLOTS, SparseAttentionBuffers, SparseAttentionPlan, SparseQsaScratch, StreamShape,
 };
 pub use kernels::{
-    CONV_HISTORY, ChunkBuffers, ConvBuffers, DeltaBuffers, DenseSegment, ExpertSwigluRecorded,
-    ExpertWeight, FUSED_LANES, FusedConvBuffers, FusedDeltaBuffers, FusionNormBuffers, GateBuffers,
+    CONV_HISTORY, ChunkBf16Buffers, ChunkBuffers, ConvBf16Buffers, ConvBuffers, DeltaBf16Buffers,
+    DeltaBuffers, DeltaScanBf16Buffers, DenseBf16Out, DenseBf16Segment, DenseSegment,
+    ExpertSwigluRecorded, ExpertWeight, FUSED_LANES, FusedConvBf16Buffers, FusedConvBuffers,
+    FusedDeltaBf16Buffers, FusedDeltaBuffers, FusionNormBuffers, GateBf16Buffers, GateBuffers,
     GreedyPartials, InputNorm, Kernels, LMHEAD_MAX_BATCH_ROWS, LMHEAD_MAX_SURVIVORS,
     LMHEAD_MAX_TOPK, LMHEAD_TOP_BLOCKS, LaneBuffers, LmHeadExactScratch, LmHeadIndexBuffers,
     LmHeadTopKBuffers, MAX_DENSE_SEGMENT_ROWS, MAX_DENSE_SEGMENTS, Mlp, Moe, Norm, NormBf16Buffers,
     NormBuffers, NormFp4Buffers, NormFp8BlockBuffers, NormMaximumBuffers, NormRopeBf16Buffers,
-    NormRopeBuffers, PoolDeltaBuffers, PreparedDeltaBuffers, ProductBf16Buffers, ProductBuffers,
-    Projection, REPLAY_CURSOR_FIELDS, Recurrent, RecurrentPool, ReplayBuffers, Rope,
-    RopeBf16Buffers, RopeBuffers, RouteCompaction, Sampling, SegmentInput, SegmentWeight, State,
-    StateBuffer, WeightRef,
+    NormRopeBuffers, PoolDeltaBf16Buffers, PoolDeltaBuffers, PreparedDeltaBf16Buffers,
+    PreparedDeltaBuffers, ProductBf16Buffers, ProductBuffers, Projection, REPLAY_CURSOR_FIELDS,
+    Recurrent, RecurrentPool, ReplayBuffers, Rope, RopeBf16Buffers, RopeBuffers, RouteCompaction,
+    Sampling, SegmentBf16Input, SegmentInput, SegmentWeight, State, StateBuffer, WeightRef,
 };
 pub use plan::{
     BinaryOp, ConvKernel, DeltaKernel, DeltaStepPlan, DenseKernel, DenseRowsPlan, DownPlan,

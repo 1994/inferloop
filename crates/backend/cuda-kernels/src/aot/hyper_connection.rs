@@ -2,7 +2,7 @@
 use super::fatbin::{LoadedFatbin, MIN_SM75, MIN_SM80, embedded};
 use super::runtime::{Argument, Function, LaunchSpec};
 use crate::contract::attention::KvBuffers;
-use crate::contract::buffer::Buffer;
+use crate::contract::buffer::{Bf16, Buffer, Width};
 use crate::contract::catalog::{QSA_HEAD_DIM, QSA_MAX_QUERY_GROUP};
 use crate::contract::draft::DraftWalk;
 use crate::contract::hyper_connection::{
@@ -10,8 +10,8 @@ use crate::contract::hyper_connection::{
     SparseAttentionBuffers, SparseAttentionPlan, SparseQsaScratch, StreamShape,
 };
 use crate::contract::kernels::{
-    ConvBuffers, DELTA_STAGED_INPUTS, PoolDeltaBuffers, REPLAY_CURSOR_FIELDS, ReplayBuffers,
-    StateBuffer,
+    CONV_HISTORY, ConvBf16Buffers, ConvBuffers, DELTA_STAGED_INPUTS, PoolDeltaBf16Buffers,
+    PoolDeltaBuffers, REPLAY_CURSOR_FIELDS, ReplayBuffers, StateBuffer,
 };
 use crate::contract::plan::PoolDeltaPlan;
 use crate::contract::recording::Recording;
@@ -45,7 +45,7 @@ const MAX_ROW_THREADS: u32 = 1024;
 /// Vector lane width for `float4` elementwise hyper-connection kernels.
 const VEC4: usize = 4;
 /// Every entry point of `hyper-ops`.
-const ENTRIES: [&str; 33] = [
+const ENTRIES: [&str; 38] = [
     "hc_scale_const",
     "hc_stream_broadcast",
     "hc_grouped_rms_norm",
@@ -66,10 +66,15 @@ const ENTRIES: [&str; 33] = [
     "ple_gather_q8_0",
     "ple_gather_iq4_nl",
     "gdn_conv_verify_lanes",
+    "gdn_conv_verify_lanes_bf16",
     "gdn_delta_verify_lanes_bf16",
+    "gdn_delta_verify_lanes_bf16_act",
     "gdn_delta_verify_lanes_f32",
+    "gdn_delta_verify_lanes_f32_act_bf16",
     "gdn_delta_verify_replay_bf16",
+    "gdn_delta_verify_replay_bf16_act",
     "gdn_delta_verify_replay_f32",
+    "gdn_delta_verify_replay_f32_act_bf16",
     "gdn_replay_flush_bf16",
     "gdn_replay_flush_f32",
     "dflash_select_walk",
@@ -1069,7 +1074,90 @@ fn encode_qsa_params(
 }
 
 /// Record PDL causal Conv1d + `SiLU` verification across candidate lanes (`kernel == 4`),
-/// optionally staging `buffers.input` inline into `staged_input` for commit.
+/// optionally staging `buffers.input` inline into F32 `staged_input` for commit.
+type ConvVerifyRaw<'a, T> = (
+    Buffer<'a, T>,
+    Buffer<'a, T>,
+    [Buffer<'a, f32>; CONV_HISTORY],
+    Buffer<'a, f32>,
+    Buffer<'a, i32>,
+);
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Binds convolution verify buffers and optional inline commit staging"
+)]
+pub(in crate::aot) fn gdn_conv_verify_lanes_generic<T: Width>(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    slots: usize,
+    lanes: usize,
+    channels: usize,
+    fields: usize,
+    (output, input, history, weight, metadata): ConvVerifyRaw<'_, T>,
+    staged_input: Option<Buffer<'_, f32>>,
+    symbol: &'static str,
+) -> Result<bool> {
+    if slots == 0 || lanes == 0 || channels == 0 || !channels.is_multiple_of(VEC4) {
+        return Ok(false);
+    }
+    let [h0, h1, h2] = history;
+    let total = slots * lanes * channels;
+    let hist = slots * channels;
+    if output.len() != total
+        || input.len() != total
+        || h0.len() != hist
+        || h1.len() != hist
+        || h2.len() != hist
+        || weight.len() != channels * VEC4
+        || staged_input.is_some_and(|staged| staged.len() != total)
+    {
+        return Ok(false);
+    }
+    let Some(loaded) = entries(ordinal)? else {
+        return Ok(false);
+    };
+    let Some(function) = loaded.functions.get(symbol) else {
+        return Ok(false);
+    };
+    let c_blocks = channels.div_ceil(COMPACT_THREADS as usize);
+    let blocks = u32::try_from(slots * c_blocks)
+        .map_err(|_| Error::invalid("gdn conv verify grid overflow"))?;
+    recording.retain(output);
+    let staged_arg = staged_input.map_or(Argument::Address(0), |staged| {
+        recording.retain(staged);
+        Argument::buffer(staged)
+    });
+    recording.retain(input);
+    recording.retain(h0);
+    recording.retain(h1);
+    recording.retain(h2);
+    recording.retain(weight);
+    recording.retain(metadata);
+    LaunchSpec::grid_1d(
+        Arc::clone(function),
+        blocks,
+        COMPACT_THREADS,
+        vec![
+            Argument::buffer(output),
+            staged_arg,
+            Argument::buffer(input),
+            Argument::buffer(h0),
+            Argument::buffer(h1),
+            Argument::buffer(h2),
+            Argument::buffer(weight),
+            Argument::buffer(metadata),
+            Argument::I32(idx(slots)?),
+            Argument::I32(idx(lanes)?),
+            Argument::I32(idx(channels)?),
+            Argument::I32(idx(fields)?),
+        ],
+    )
+    .with_dependent(loaded.pdl)
+    .record(recording, Vec::new())?;
+    Ok(true)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Binds convolution verify buffers and optional inline commit staging"
@@ -1084,103 +1172,92 @@ pub(in crate::aot) fn gdn_conv_verify_lanes(
     buffers: &ConvBuffers<'_>,
     staged_input: Option<Buffer<'_, f32>>,
 ) -> Result<bool> {
-    if slots == 0 || lanes == 0 || channels == 0 || !channels.is_multiple_of(VEC4) {
-        return Ok(false);
-    }
-    let [h0, h1, h2] = buffers.history;
-    let total = slots * lanes * channels;
-    let hist = slots * channels;
-    if buffers.output.len() != total
-        || buffers.input.len() != total
-        || h0.len() != hist
-        || h1.len() != hist
-        || h2.len() != hist
-        || buffers.weight.len() != channels * VEC4
-        || staged_input.is_some_and(|staged| staged.len() != total)
-    {
-        return Ok(false);
-    }
-    let Some(loaded) = entries(ordinal)? else {
-        return Ok(false);
-    };
-    let Some(function) = loaded.functions.get("gdn_conv_verify_lanes") else {
-        return Ok(false);
-    };
-    let c_blocks = channels.div_ceil(COMPACT_THREADS as usize);
-    let blocks = u32::try_from(slots * c_blocks)
-        .map_err(|_| Error::invalid("gdn conv verify grid overflow"))?;
-    recording.retain(buffers.output);
-    let staged_arg = staged_input.map_or(Argument::Address(0), |staged| {
-        recording.retain(staged);
-        Argument::buffer(staged)
-    });
-    recording.retain(buffers.input);
-    recording.retain(h0);
-    recording.retain(h1);
-    recording.retain(h2);
-    recording.retain(buffers.weight);
-    recording.retain(buffers.metadata);
-    LaunchSpec::grid_1d(
-        Arc::clone(function),
-        blocks,
-        COMPACT_THREADS,
-        vec![
-            Argument::buffer(buffers.output),
-            staged_arg,
-            Argument::buffer(buffers.input),
-            Argument::buffer(h0),
-            Argument::buffer(h1),
-            Argument::buffer(h2),
-            Argument::buffer(buffers.weight),
-            Argument::buffer(buffers.metadata),
-            Argument::I32(idx(slots)?),
-            Argument::I32(idx(lanes)?),
-            Argument::I32(idx(channels)?),
-            Argument::I32(idx(fields)?),
-        ],
+    gdn_conv_verify_lanes_generic(
+        ordinal,
+        recording,
+        slots,
+        lanes,
+        channels,
+        fields,
+        (
+            buffers.output,
+            buffers.input,
+            buffers.history,
+            buffers.weight,
+            buffers.metadata,
+        ),
+        staged_input,
+        "gdn_conv_verify_lanes",
     )
-    .with_dependent(loaded.pdl)
-    .record(recording, Vec::new())?;
-    Ok(true)
 }
 
-/// Record PDL read-only GDN verification across candidate lanes (`dim == 128`), optionally staging
-/// `(qkv, beta, alpha)` inline for commit.
-pub(in crate::aot) fn gdn_delta_verify_lanes(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Binds BF16 convolution verify buffers and optional inline F32 commit staging"
+)]
+pub(in crate::aot) fn gdn_conv_verify_lanes_bf16(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    slots: usize,
+    lanes: usize,
+    channels: usize,
+    fields: usize,
+    buffers: &ConvBf16Buffers<'_>,
+    staged_input: Option<Buffer<'_, f32>>,
+) -> Result<bool> {
+    gdn_conv_verify_lanes_generic(
+        ordinal,
+        recording,
+        slots,
+        lanes,
+        channels,
+        fields,
+        (
+            buffers.output,
+            buffers.input,
+            buffers.history,
+            buffers.weight,
+            buffers.metadata,
+        ),
+        staged_input,
+        "gdn_conv_verify_lanes_bf16",
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared launcher for F32/BF16 GDN delta lane verification"
+)]
+fn gdn_delta_verify_lanes_generic<T: Width>(
     ordinal: usize,
     recording: &Recording<'_>,
     plan: &PoolDeltaPlan,
-    output: Buffer<'_, f32>,
-    buffers: &PoolDeltaBuffers<'_>,
+    output: Buffer<'_, T>,
+    state: StateBuffer<'_>,
+    (qkv, beta, alpha): (Buffer<'_, T>, Buffer<'_, T>, Buffer<'_, T>),
+    (parameters, metadata): (Buffer<'_, f32>, Buffer<'_, i32>),
     staged: Option<[Buffer<'_, f32>; DELTA_STAGED_INPUTS]>,
+    symbols: (&'static str, &'static str),
 ) -> Result<bool> {
-    if plan.dim != GDN_VERIFY_DIM
-        || plan.slots == 0
-        || plan.lanes == 0
-        || plan.key_heads == 0
-        || plan.value_heads == 0
-        || plan.key_run == 0
-    {
+    if !gdn_supported(plan) {
         return Ok(false);
     }
     if let Some([sq, sb, sa]) = staged
-        && (sq.len() != buffers.qkv.len()
-            || sb.len() != buffers.beta.len()
-            || sa.len() != buffers.alpha.len())
+        && (sq.len() != qkv.len() || sb.len() != beta.len() || sa.len() != alpha.len())
     {
         return Ok(false);
     }
     let Some(loaded) = entries(ordinal)? else {
         return Ok(false);
     };
-    let (name, state_arg) = match buffers.state {
+    let (name, state_arg) = match state {
         StateBuffer::Bf16(state) => {
             recording.retain(state);
-            ("gdn_delta_verify_lanes_bf16", Argument::buffer(state))
+            (symbols.0, Argument::buffer(state))
         }
         StateBuffer::F32(state) => {
             recording.retain(state);
-            ("gdn_delta_verify_lanes_f32", Argument::buffer(state))
+            (symbols.1, Argument::buffer(state))
         }
     };
     let Some(function) = loaded.functions.get(name) else {
@@ -1206,11 +1283,11 @@ pub(in crate::aot) fn gdn_delta_verify_lanes(
         },
     );
     recording.retain(output);
-    recording.retain(buffers.qkv);
-    recording.retain(buffers.beta);
-    recording.retain(buffers.alpha);
-    recording.retain(buffers.parameters);
-    recording.retain(buffers.metadata);
+    recording.retain(qkv);
+    recording.retain(beta);
+    recording.retain(alpha);
+    recording.retain(parameters);
+    recording.retain(metadata);
     LaunchSpec::grid_1d(
         Arc::clone(function),
         blocks,
@@ -1221,11 +1298,11 @@ pub(in crate::aot) fn gdn_delta_verify_lanes(
             beta_staged_arg,
             alpha_staged_arg,
             state_arg,
-            Argument::buffer(buffers.qkv),
-            Argument::buffer(buffers.beta),
-            Argument::buffer(buffers.alpha),
-            Argument::buffer(buffers.parameters),
-            Argument::buffer(buffers.metadata),
+            Argument::buffer(qkv),
+            Argument::buffer(beta),
+            Argument::buffer(alpha),
+            Argument::buffer(parameters),
+            Argument::buffer(metadata),
             Argument::I32(idx(plan.slots)?),
             Argument::I32(idx(plan.lanes)?),
             Argument::I32(idx(plan.key_heads)?),
@@ -1237,6 +1314,55 @@ pub(in crate::aot) fn gdn_delta_verify_lanes(
     .with_dependent(loaded.pdl)
     .record(recording, Vec::new())?;
     Ok(true)
+}
+
+/// Record PDL read-only GDN verification across candidate lanes (`dim == 128`), optionally staging
+/// `(qkv, beta, alpha)` inline for commit.
+pub(in crate::aot) fn gdn_delta_verify_lanes(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    plan: &PoolDeltaPlan,
+    output: Buffer<'_, f32>,
+    buffers: &PoolDeltaBuffers<'_>,
+    staged: Option<[Buffer<'_, f32>; DELTA_STAGED_INPUTS]>,
+) -> Result<bool> {
+    gdn_delta_verify_lanes_generic(
+        ordinal,
+        recording,
+        plan,
+        output,
+        buffers.state,
+        (buffers.qkv, buffers.beta, buffers.alpha),
+        (buffers.parameters, buffers.metadata),
+        staged,
+        ("gdn_delta_verify_lanes_bf16", "gdn_delta_verify_lanes_f32"),
+    )
+}
+
+/// Record PDL read-only GDN verification over BF16 activations (`dim == 128`), optionally staging
+/// F32 `(qkv, beta, alpha)` inline for commit.
+pub(in crate::aot) fn gdn_delta_verify_lanes_bf16(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    plan: &PoolDeltaPlan,
+    output: Buffer<'_, Bf16>,
+    buffers: &PoolDeltaBf16Buffers<'_>,
+    staged: Option<[Buffer<'_, f32>; DELTA_STAGED_INPUTS]>,
+) -> Result<bool> {
+    gdn_delta_verify_lanes_generic(
+        ordinal,
+        recording,
+        plan,
+        output,
+        buffers.state,
+        (buffers.qkv, buffers.beta, buffers.alpha),
+        (buffers.parameters, buffers.metadata),
+        staged,
+        (
+            "gdn_delta_verify_lanes_bf16_act",
+            "gdn_delta_verify_lanes_f32_act_bf16",
+        ),
+    )
 }
 
 /// Check a replay ring against the pooled geometry it serves.
@@ -1288,15 +1414,20 @@ fn push_replay_arguments(
     Ok(())
 }
 
-/// Record PDL `ReplaySSM` GDN verification (`dim == 128`): rebuild each slot's state from its
-/// checkpoint and committed records, verify read-only, and log every lane's record.
-pub(in crate::aot) fn gdn_delta_verify_replay(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared launcher for F32/BF16 ReplaySSM GDN verification"
+)]
+fn gdn_delta_verify_replay_generic<T: Width>(
     ordinal: usize,
     recording: &Recording<'_>,
     plan: &PoolDeltaPlan,
-    output: Buffer<'_, f32>,
-    buffers: &PoolDeltaBuffers<'_>,
+    output: Buffer<'_, T>,
+    state: StateBuffer<'_>,
+    (qkv, beta, alpha): (Buffer<'_, T>, Buffer<'_, T>, Buffer<'_, T>),
+    (parameters, metadata): (Buffer<'_, f32>, Buffer<'_, i32>),
     replay: &ReplayBuffers<'_>,
+    symbols: (&'static str, &'static str),
 ) -> Result<bool> {
     if !gdn_supported(plan) {
         return Ok(false);
@@ -1305,14 +1436,14 @@ pub(in crate::aot) fn gdn_delta_verify_replay(
     let Some(loaded) = entries(ordinal)? else {
         return Ok(false);
     };
-    let (name, state_arg) = match buffers.state {
+    let (name, state_arg) = match state {
         StateBuffer::Bf16(state) => {
             recording.retain(state);
-            ("gdn_delta_verify_replay_bf16", Argument::buffer(state))
+            (symbols.0, Argument::buffer(state))
         }
         StateBuffer::F32(state) => {
             recording.retain(state);
-            ("gdn_delta_verify_replay_f32", Argument::buffer(state))
+            (symbols.1, Argument::buffer(state))
         }
     };
     let Some(function) = loaded.functions.get(name) else {
@@ -1321,19 +1452,19 @@ pub(in crate::aot) fn gdn_delta_verify_replay(
     let blocks = u32::try_from(plan.slots * plan.value_heads * GDN_VERIFY_CHUNKS)
         .map_err(|_| Error::invalid("gdn delta verify grid overflow"))?;
     recording.retain(output);
-    recording.retain(buffers.qkv);
-    recording.retain(buffers.beta);
-    recording.retain(buffers.alpha);
-    recording.retain(buffers.parameters);
-    recording.retain(buffers.metadata);
+    recording.retain(qkv);
+    recording.retain(beta);
+    recording.retain(alpha);
+    recording.retain(parameters);
+    recording.retain(metadata);
     let mut arguments = vec![
         Argument::buffer(output),
         state_arg,
-        Argument::buffer(buffers.qkv),
-        Argument::buffer(buffers.beta),
-        Argument::buffer(buffers.alpha),
-        Argument::buffer(buffers.parameters),
-        Argument::buffer(buffers.metadata),
+        Argument::buffer(qkv),
+        Argument::buffer(beta),
+        Argument::buffer(alpha),
+        Argument::buffer(parameters),
+        Argument::buffer(metadata),
     ];
     push_replay_arguments(recording, replay, &mut arguments)?;
     arguments.extend([
@@ -1348,6 +1479,57 @@ pub(in crate::aot) fn gdn_delta_verify_replay(
         .with_dependent(loaded.pdl)
         .record(recording, Vec::new())?;
     Ok(true)
+}
+
+/// Record PDL `ReplaySSM` GDN verification (`dim == 128`): rebuild each slot's state from its
+/// checkpoint and committed records, verify read-only, and log every lane's record.
+pub(in crate::aot) fn gdn_delta_verify_replay(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    plan: &PoolDeltaPlan,
+    output: Buffer<'_, f32>,
+    buffers: &PoolDeltaBuffers<'_>,
+    replay: &ReplayBuffers<'_>,
+) -> Result<bool> {
+    gdn_delta_verify_replay_generic(
+        ordinal,
+        recording,
+        plan,
+        output,
+        buffers.state,
+        (buffers.qkv, buffers.beta, buffers.alpha),
+        (buffers.parameters, buffers.metadata),
+        replay,
+        (
+            "gdn_delta_verify_replay_bf16",
+            "gdn_delta_verify_replay_f32",
+        ),
+    )
+}
+
+/// Record PDL `ReplaySSM` GDN verification over BF16 activations (`dim == 128`).
+pub(in crate::aot) fn gdn_delta_verify_replay_bf16(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    plan: &PoolDeltaPlan,
+    output: Buffer<'_, Bf16>,
+    buffers: &PoolDeltaBf16Buffers<'_>,
+    replay: &ReplayBuffers<'_>,
+) -> Result<bool> {
+    gdn_delta_verify_replay_generic(
+        ordinal,
+        recording,
+        plan,
+        output,
+        buffers.state,
+        (buffers.qkv, buffers.beta, buffers.alpha),
+        (buffers.parameters, buffers.metadata),
+        replay,
+        (
+            "gdn_delta_verify_replay_bf16_act",
+            "gdn_delta_verify_replay_f32_act_bf16",
+        ),
+    )
 }
 
 /// Record the fold of every flagged slot's committed records into its GDN checkpoint.

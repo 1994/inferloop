@@ -64,11 +64,16 @@ pub fn required_bytes(
     weights: &ProgramWeights,
     lanes: usize,
 ) -> Result<usize> {
-    if supported(graph, weights) {
-        ActivationArena::required_prompt_bytes(graph, lanes)
+    let dtype = weights.activation_dtype;
+    let slots = if supported(graph, weights) {
+        ActivationArena::required_prompt_bytes_for(graph, lanes, dtype)?
     } else {
-        ActivationArena::required_bytes(graph, lanes)
-    }
+        ActivationArena::required_bytes_for(graph, lanes, dtype)?
+    };
+    let bridge = ActivationArena::required_bridge_bytes(graph, weights, dtype, lanes)?;
+    slots
+        .checked_add(bridge)
+        .ok_or_else(|| infer_core::Error::invalid("prompt arena size overflow"))
 }
 
 /// Record the final-lane vocabulary projection of a prompt graph into the one-row logits slot.

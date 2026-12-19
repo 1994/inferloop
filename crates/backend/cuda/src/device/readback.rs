@@ -256,7 +256,7 @@ impl Readbacks<f32> {
         sources: &[Option<ReadbackSource>],
         tail: (&Graph, &mut Readbacks<U>, Allocation<U>),
     ) -> Result<(Rows<f32>, Rows<U>)> {
-        asynchronous::block_on(self.run_with_tokens_async(device, graph, sources, tail))
+        asynchronous::block_on(self.run_with_tokens_async(device, graph, None, sources, tail))
     }
 }
 

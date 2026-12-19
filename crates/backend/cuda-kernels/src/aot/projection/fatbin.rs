@@ -12,14 +12,15 @@ use crate::contract::grouped_int::{
     CodePacking, GROUPED_INT_TILE_ROWS, GroupedIntPlan, GroupedIntWeight,
 };
 use crate::contract::kernels::{
-    DenseSegment, LMHEAD_MAX_BATCH_ROWS, LmHeadExactScratch, LmHeadIndexBuffers, LmHeadTopKBuffers,
-    Projection, SegmentInput, SegmentWeight, WeightRef,
+    DenseBf16Out, DenseBf16Segment, DenseSegment, LMHEAD_MAX_BATCH_ROWS, LmHeadExactScratch,
+    LmHeadIndexBuffers, LmHeadTopKBuffers, MAX_DENSE_SEGMENT_ROWS, Projection, SegmentBf16Input,
+    SegmentInput, SegmentWeight, WeightRef,
 };
 use crate::contract::plan::{
     DenseKernel, DenseRowsPlan, DownPlan, EmbeddingBatchPlan, EmbeddingPlan, FUSED_THREE_OUTPUTS,
     FUSED_TWO_OUTPUTS, Fp4QuantPlan, Fp4ScalePlan, Fp8QuantKind, Fp8QuantPlan, GemmPlan,
-    LastRowsKind, LastRowsPlan, LinearRowsPlan, NARROW_GRANULE, PoolGemvPlan, PromptPlan, RowsPlan,
-    SplitGemmPlan, THREE_ROWS,
+    LastRowsKind, LastRowsPlan, LinearRowsPlan, PoolGemvPlan, PromptPlan, RowsPlan, SplitGemmPlan,
+    THREE_ROWS,
 };
 use crate::contract::recording::Recording;
 use crate::contract::{MatvecGeometry, ProbeGeometry};
@@ -98,6 +99,8 @@ const GEMV_FP8_THREADS: u32 = 128;
 const GEMV_FP8_MAX_ROWS: usize = 8;
 const GEMV_FP8_CHANNEL_ALIGN: usize = 16;
 const GEMV_FP8_BLOCK_ALIGN: usize = 128;
+/// Vector width (BF16 elements per 16-byte load) required by `dense-gemv`.
+const DENSE_GEMV_VECTOR_COLUMNS: usize = 8;
 /// Rows one `proj_gemm_fp8_mma_m16` block covers.
 const TILE_ROWS_MMA_M16: usize = 16;
 /// Outputs one `proj_gemm_fp8_mma_m16` block covers.
@@ -813,6 +816,28 @@ impl FatbinProjection {
         let _ = out.require("dense bf16 output", rows * outputs)?;
         let _ = x.require("dense bf16 input", rows * columns)?;
         let _ = w.require("dense bf16 weight", outputs * columns)?;
+        if !matches!(plan.kernel, DenseKernel::Compensated)
+            && rows <= MAX_DENSE_SEGMENT_ROWS
+            && columns.is_multiple_of(DENSE_GEMV_VECTOR_COLUMNS)
+        {
+            let segment = [DenseBf16Segment {
+                weight: w,
+                out: DenseBf16Out::Bf16(out),
+            }];
+            let recorded = if rows == 1 {
+                dense_gemv::project_bf16(
+                    self.ordinal,
+                    recording,
+                    SegmentBf16Input::raw(x),
+                    &segment,
+                )?
+            } else {
+                dense_gemv::project_rows_bf16(self.ordinal, recording, rows, x, &segment, None)?
+            };
+            if recorded {
+                return Ok(());
+            }
+        }
         recording.retain(out);
         recording.retain(x);
         recording.retain(w);
@@ -863,6 +888,28 @@ impl FatbinProjection {
         let _ = out.require("dense bf16 f32 output", rows * outputs)?;
         let _ = x.require("dense bf16 input", rows * columns)?;
         let _ = w.require("dense bf16 weight", outputs * columns)?;
+        if !matches!(plan.kernel, DenseKernel::Compensated)
+            && rows <= MAX_DENSE_SEGMENT_ROWS
+            && columns.is_multiple_of(DENSE_GEMV_VECTOR_COLUMNS)
+        {
+            let segment = [DenseBf16Segment {
+                weight: w,
+                out: DenseBf16Out::F32(out),
+            }];
+            let recorded = if rows == 1 {
+                dense_gemv::project_bf16(
+                    self.ordinal,
+                    recording,
+                    SegmentBf16Input::raw(x),
+                    &segment,
+                )?
+            } else {
+                dense_gemv::project_rows_bf16(self.ordinal, recording, rows, x, &segment, None)?
+            };
+            if recorded {
+                return Ok(());
+            }
+        }
         recording.retain(out);
         recording.retain(x);
         recording.retain(w);
@@ -1082,6 +1129,26 @@ impl Projection for FatbinProjection {
         dense_gemv::project_rows(self.ordinal, recording, rows, x, segments, scratch)
     }
 
+    fn dense_segments_bf16(
+        &self,
+        recording: &Recording<'_>,
+        x: SegmentBf16Input<'_>,
+        segments: &[DenseBf16Segment<'_>],
+    ) -> Result<bool> {
+        dense_gemv::project_bf16(self.ordinal, recording, x, segments)
+    }
+
+    fn dense_segments_rows_bf16(
+        &self,
+        recording: &Recording<'_>,
+        rows: usize,
+        x: Buffer<'_, Bf16>,
+        segments: &[DenseBf16Segment<'_>],
+        scratch: Option<Buffer<'_, f32>>,
+    ) -> Result<bool> {
+        dense_gemv::project_rows_bf16(self.ordinal, recording, rows, x, segments, scratch)
+    }
+
     fn dense_hc_up_gate(
         &self,
         recording: &Recording<'_>,
@@ -1237,10 +1304,8 @@ impl Projection for FatbinProjection {
         out: Buffer<'_, Bf16>,
         input: Buffer<'_, f32>,
     ) -> Result<()> {
-        if out.len() != input.len() || !out.len().is_multiple_of(NARROW_GRANULE) {
-            return Err(Error::invalid(
-                "narrowing: lengths differ or leave a partial tile",
-            ));
+        if out.len() != input.len() {
+            return Err(Error::invalid("narrowing: lengths differ"));
         }
         if out.is_empty() {
             return Ok(());

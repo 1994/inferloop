@@ -57,6 +57,7 @@ fn fixture_graph(width: usize) -> Result<DataflowGraph> {
 }
 
 #[test]
+#[ignore = "cuda-device: requires an NVIDIA GPU; run under tools/bench/safe-run.sh"]
 fn bf16_arena_keeps_logits_f32_and_views_exact() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let graph = fixture_graph(128)?;
@@ -95,6 +96,7 @@ fn bf16_arena_keeps_logits_f32_and_views_exact() -> Result<()> {
 }
 
 #[test]
+#[ignore = "cuda-device: requires an NVIDIA GPU; run under tools/bench/safe-run.sh"]
 fn bf16_hidden_readout_gets_private_f32_allocation() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let graph = fixture_graph(128)?;

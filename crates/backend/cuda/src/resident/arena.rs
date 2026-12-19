@@ -1,3 +1,5 @@
+use crate::AttentionProfile;
+use crate::constants::CONV_KERNEL_SIZE;
 use crate::constants::F32_BYTES;
 use crate::constants::NVFP4_GROUP_SIZE;
 use crate::device::CudaDevice;
@@ -7,7 +9,7 @@ use crate::kernel_source::runtime::bf16;
 use crate::kernel_source::runtime::f8e4m3fn;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{Bf16, Buffer, Fp8};
-use infer_ir::DataflowGraph;
+use infer_ir::{DataflowGraph, TensorOp};
 use std::collections::BTreeMap;
 use std::mem::size_of;
 
@@ -32,6 +34,52 @@ impl ActivationDtype {
             Self::Bf16 => size_of::<bf16>(),
         }
     }
+
+    /// Resolve the activation dtype for `graph` and `weights` from `attention_profile` and an
+    /// optional explicit override. Zero environment variables are read.
+    #[must_use]
+    pub fn resolve(
+        graph: &DataflowGraph,
+        weights: &super::ProgramWeights,
+        attention_profile: AttentionProfile,
+        explicit: Option<Self>,
+    ) -> Self {
+        if let Some(dtype) = explicit {
+            return dtype;
+        }
+        if attention_profile == AttentionProfile::Canonical
+            || weights.fusion.is_some()
+            || !weights
+                .projections
+                .values()
+                .all(|weight| weight.dense().is_some())
+        {
+            return Self::F32;
+        }
+        let all_supported = graph.nodes.iter().all(|node| match &node.op {
+            TensorOp::Conv { kernel, .. } => *kernel == CONV_KERNEL_SIZE,
+            TensorOp::Embedding
+            | TensorOp::Linear
+            | TensorOp::Norm { .. }
+            | TensorOp::GatedNorm { .. }
+            | TensorOp::Rope { .. }
+            | TensorOp::Silu
+            | TensorOp::Sigmoid
+            | TensorOp::Add
+            | TensorOp::Multiply
+            | TensorOp::Scale
+            | TensorOp::MediaFeature { .. }
+            | TensorOp::Delta { .. }
+            | TensorOp::Attention {
+                bias: None,
+                sinks: false,
+                ..
+            }
+            | TensorOp::Split { .. } => true,
+            _ => false,
+        });
+        if all_supported { Self::Bf16 } else { Self::F32 }
+    }
 }
 
 /// Reuses equal-sized device buffers after their last consumer.
@@ -47,6 +95,9 @@ pub struct ActivationArena {
     /// pool captures a narrow decode rung over it, unlike a scalar `new` arena.
     batched: bool,
     dtype: ActivationDtype,
+    /// Reusable F32 scratch for BF16→F32→BF16 bridges during graph capture; pre-allocated outside
+    /// stream capture and shared across views serialized on one stream.
+    bridge: Option<Allocation<f32>>,
 }
 
 impl ActivationArena {
@@ -263,6 +314,7 @@ impl ActivationArena {
             lanes: 1,
             batched: true,
             dtype: self.dtype,
+            bridge: self.bridge.clone(),
         })
     }
 
@@ -286,6 +338,7 @@ impl ActivationArena {
             lanes: self.lanes,
             batched: self.batched,
             dtype: self.dtype,
+            bridge: self.bridge.clone(),
         })
     }
 
@@ -323,6 +376,7 @@ impl ActivationArena {
             lanes,
             batched: self.batched,
             dtype: self.dtype,
+            bridge: self.bridge.clone(),
         })
     }
 
@@ -365,6 +419,7 @@ impl ActivationArena {
             lanes: rows,
             batched: self.batched,
             dtype: self.dtype,
+            bridge: self.bridge.clone(),
         })
     }
 
@@ -448,7 +503,158 @@ impl ActivationArena {
             lanes,
             batched,
             dtype,
+            bridge: None,
         })
+    }
+
+    /// Maximum F32 elements simultaneously required by any BF16→F32→BF16 bridge op at `lanes`
+    /// rows. Returns zero for F32 arenas or pure native-BF16 graphs.
+    /// # Errors
+    /// Rejects invalid tensor specs or overflowing element counts.
+    pub(crate) fn bridge_elements_for(
+        graph: &DataflowGraph,
+        weights: &super::ProgramWeights,
+        dtype: ActivationDtype,
+        lanes: usize,
+    ) -> Result<usize> {
+        if dtype == ActivationDtype::F32 || lanes == 0 {
+            return Ok(0);
+        }
+        let sizes: BTreeMap<TensorId, usize> = graph
+            .tensors
+            .iter()
+            .map(|tensor| Ok((tensor.id, tensor.elements()?)))
+            .collect::<Result<_>>()?;
+        let row_elems = |id: TensorId| {
+            sizes
+                .get(&id)
+                .copied()
+                .ok_or_else(|| Error::invalid("missing bridge tensor size"))
+        };
+        let mut peak = 0usize;
+        for node in &graph.nodes {
+            let needed = match &node.op {
+                TensorOp::Linear => {
+                    let non_dense = node
+                        .inputs
+                        .get(1)
+                        .and_then(|id| weights.projections.get(id))
+                        .is_some_and(|weight| weight.dense().is_none());
+                    let is_act = node
+                        .inputs
+                        .first()
+                        .is_some_and(|id| !weights.constants.contains_key(id));
+                    if non_dense && is_act {
+                        let input = row_elems(node.inputs[0])?;
+                        let output = if graph.logits == Some(node.outputs[0]) {
+                            0
+                        } else {
+                            row_elems(node.outputs[0])?
+                        };
+                        input
+                            .checked_add(output)
+                            .ok_or_else(|| Error::invalid("BF16 bridge size overflow"))?
+                    } else {
+                        0
+                    }
+                }
+                TensorOp::Attention {
+                    sparse: Some(_), ..
+                } => {
+                    let mut sum = row_elems(node.outputs[0])?
+                        .checked_add(row_elems(node.inputs[0])?)
+                        .and_then(|s| s.checked_add(row_elems(node.inputs[3]).ok()?))
+                        .and_then(|s| s.checked_add(row_elems(node.inputs[4]).ok()?))
+                        .ok_or_else(|| Error::invalid("BF16 sparse bridge size overflow"))?;
+                    if !weights.constants.contains_key(&node.inputs[5]) {
+                        sum = sum
+                            .checked_add(row_elems(node.inputs[5])?)
+                            .ok_or_else(|| Error::invalid("BF16 sparse bridge size overflow"))?;
+                    }
+                    sum
+                }
+                TensorOp::Attention { sparse: None, .. }
+                    if weights.kv_element == super::NarrowElement::Fp8 =>
+                {
+                    let kv = row_elems(node.inputs[1])?
+                        .checked_add(row_elems(node.inputs[2])?)
+                        .ok_or_else(|| Error::invalid("BF16 attention bridge size overflow"))?;
+                    let qo = row_elems(node.inputs[0])?
+                        .checked_add(row_elems(node.outputs[0])?)
+                        .ok_or_else(|| Error::invalid("BF16 attention bridge size overflow"))?;
+                    kv.max(qo)
+                }
+                _ => 0,
+            };
+            let scaled = needed
+                .checked_mul(lanes)
+                .ok_or_else(|| Error::invalid("BF16 bridge size overflow"))?;
+            peak = peak.max(scaled);
+        }
+        Ok(peak)
+    }
+
+    /// Pre-allocate reusable F32 bridge scratch outside CUDA stream capture.
+    /// # Errors
+    /// Reports a failed device allocation.
+    pub(crate) fn allocate_bridge(&mut self, device: &CudaDevice, elements: usize) -> Result<()> {
+        if elements == 0
+            || self
+                .bridge
+                .as_ref()
+                .is_some_and(|buf| buf.len() >= elements)
+        {
+            return Ok(());
+        }
+        self.bridge = Some(device.tile().zeros::<f32>(elements)?);
+        Ok(())
+    }
+
+    /// Slice `N` disjoint sequential F32 bridge buffers without allocating during capture.
+    /// # Errors
+    /// Rejects an unallocated or undersized bridge scratch.
+    pub(crate) fn bridge_slices<const N: usize>(
+        &self,
+        lens: [usize; N],
+    ) -> Result<[Buffer<'_, f32>; N]> {
+        let bridge = self
+            .bridge
+            .as_ref()
+            .ok_or_else(|| Error::invalid("BF16 F32 bridge scratch not prepared"))?;
+        let base = bridge.operand();
+        let mut out = [base.slice(0..0)?; N];
+        let mut offset = 0usize;
+        for (dst, len) in out.iter_mut().zip(lens) {
+            let end = offset
+                .checked_add(len)
+                .ok_or_else(|| Error::invalid("BF16 F32 bridge slice overflow"))?;
+            if end > base.len() {
+                return Err(Error::invalid("BF16 F32 bridge scratch too small"));
+            }
+            *dst = base.slice(offset..end)?;
+            offset = end;
+        }
+        Ok(out)
+    }
+
+    /// Device bytes required for the reusable BF16 bridge scratch at `lanes` rows.
+    /// # Errors
+    /// Rejects invalid tensor specs or overflowing byte counts.
+    pub(crate) fn required_bridge_bytes(
+        graph: &DataflowGraph,
+        weights: &super::ProgramWeights,
+        dtype: ActivationDtype,
+        lanes: usize,
+    ) -> Result<usize> {
+        Self::bridge_elements_for(graph, weights, dtype, lanes)?
+            .checked_mul(F32_BYTES)
+            .ok_or_else(|| Error::invalid("BF16 bridge byte overflow"))
+    }
+
+    /// Element dtype of non-logits slots in this arena.
+    #[must_use]
+    pub(crate) const fn dtype(&self) -> ActivationDtype {
+        self.dtype
     }
 
     #[must_use]

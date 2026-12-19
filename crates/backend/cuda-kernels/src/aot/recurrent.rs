@@ -2,12 +2,13 @@
 //! (`recurrent-ops.fatbin`).
 use super::core_module::{CoreEntries, ModuleCache, idx, load_cached, record_3d, u32_of};
 use super::driver::Function;
-use super::hyper_connection::gdn_conv_verify_lanes;
+use super::hyper_connection::{gdn_conv_verify_lanes, gdn_conv_verify_lanes_bf16};
 use super::runtime::{Argument, Device};
-use crate::contract::buffer::Buffer;
+use crate::contract::buffer::{Bf16, Buffer, Width};
 use crate::contract::kernels::{
-    CONV_HISTORY, ChunkBuffers, ConvBuffers, DeltaBuffers, GateBuffers, PreparedDeltaBuffers,
-    Recurrent, StateBuffer,
+    CONV_HISTORY, ChunkBf16Buffers, ChunkBuffers, ConvBf16Buffers, ConvBuffers, DeltaBf16Buffers,
+    DeltaBuffers, DeltaScanBf16Buffers, GateBf16Buffers, GateBuffers, PreparedDeltaBf16Buffers,
+    PreparedDeltaBuffers, Recurrent, StateBuffer,
 };
 use crate::contract::plan::{ConvKernel, DeltaKernel, DeltaStepPlan, RecurrentShape};
 use crate::contract::recording::Recording;
@@ -32,29 +33,46 @@ const MIN_META_LEN: usize = 3;
 const MAX_WARP_DIM: usize = 512;
 const MAX_CHUNK: usize = 64;
 
-const ENTRIES: [&str; 24] = [
+const ENTRIES: [&str; 41] = [
     "rec_conv_step",
+    "rec_conv_step_bf16",
     "rec_conv_checkpoint",
+    "rec_conv_checkpoint_bf16",
     "rec_conv_lanes",
+    "rec_conv_lanes_bf16",
     "rec_conv_prefill_fwd",
+    "rec_conv_prefill_fwd_bf16",
     "rec_conv_prefill_commit",
+    "rec_conv_prefill_commit_bf16",
     "rec_conv_verify_lanes",
+    "rec_conv_verify_lanes_bf16",
     "rec_conv_verify_fused",
+    "rec_conv_verify_fused_bf16",
     "rec_conv_commit_fused",
     "rec_conv_commit_pool",
     "rec_delta_step",
+    "rec_delta_step_bf16",
     "rec_normalize",
+    "rec_normalize_bf16",
     "rec_gates",
+    "rec_gates_bf16",
     "rec_delta_prepared",
+    "rec_delta_prepared_bf16",
     "rec_delta_scan",
+    "rec_delta_scan_bf16",
     "rec_chunk_normalize",
+    "rec_chunk_normalize_bf16",
     "rec_chunk_prepare",
+    "rec_chunk_prepare_bf16",
     "rec_chunk_scan",
     "rec_chunk_scan_mma",
     "rec_transpose",
+    "rec_transpose_bf16",
     "rec_delta_verify_fused",
+    "rec_delta_verify_fused_bf16",
     "rec_delta_commit_fused",
     "rec_delta_verify_pool",
+    "rec_delta_verify_pool_bf16",
     "rec_delta_commit_pool",
     "rec_pack_parameters",
 ];
@@ -925,6 +943,1051 @@ impl Recurrent for FatbinRecurrent {
         output: Buffer<'_, f32>,
         scratch: Buffer<'_, f32>,
     ) -> Result<()> {
+        self.record_transpose_generic(recording, shape, output, scratch, "rec_transpose")
+    }
+
+    fn delta_step_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &DeltaStepPlan,
+        buffers: DeltaBf16Buffers<'_>,
+    ) -> Result<()> {
+        self.record_delta_step_generic(
+            recording,
+            plan,
+            None,
+            (
+                buffers.state,
+                buffers.output,
+                buffers.qkv,
+                buffers.beta,
+                buffers.alpha,
+                buffers.decay,
+                buffers.bias,
+                buffers.metadata,
+            ),
+            "rec_delta_step_bf16",
+        )
+    }
+
+    fn delta_checkpoint_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &DeltaStepPlan,
+        snapshot: StateBuffer<'_>,
+        buffers: DeltaBf16Buffers<'_>,
+    ) -> Result<()> {
+        if plan.lanes.is_some() {
+            return Err(Error::invalid(
+                "delta_checkpoint_bf16 does not accept lanes",
+            ));
+        }
+        self.record_delta_step_generic(
+            recording,
+            plan,
+            Some(snapshot),
+            (
+                buffers.state,
+                buffers.output,
+                buffers.qkv,
+                buffers.beta,
+                buffers.alpha,
+                buffers.decay,
+                buffers.bias,
+                buffers.metadata,
+            ),
+            "rec_delta_step_bf16",
+        )
+    }
+
+    fn conv_checkpoint_bf16(
+        &self,
+        recording: &Recording<'_>,
+        channels: usize,
+        snapshot: [Buffer<'_, f32>; CONV_HISTORY],
+        buffers: ConvBf16Buffers<'_>,
+    ) -> Result<()> {
+        self.record_conv_checkpoint_generic(
+            recording,
+            channels,
+            snapshot,
+            (
+                buffers.output,
+                buffers.history,
+                buffers.input,
+                buffers.weight,
+                buffers.metadata,
+            ),
+            "rec_conv_checkpoint_bf16",
+        )
+    }
+
+    fn conv_bf16(
+        &self,
+        recording: &Recording<'_>,
+        kernel: ConvKernel,
+        channels: usize,
+        buffers: ConvBf16Buffers<'_>,
+    ) -> Result<()> {
+        if channels == 0 {
+            return Ok(());
+        }
+        let c_blocks = u32_of(channels.div_ceil(CONV_THREADS as usize))?;
+        let raw = (
+            buffers.output,
+            buffers.input,
+            buffers.history,
+            buffers.weight,
+            buffers.metadata,
+        );
+        match kernel {
+            ConvKernel::Step => self.record_conv_step_generic(
+                recording,
+                channels,
+                c_blocks,
+                raw,
+                "rec_conv_step_bf16",
+            ),
+            ConvKernel::Lanes { lanes } => self.record_conv_lanes_generic(
+                recording,
+                lanes,
+                channels,
+                c_blocks,
+                raw,
+                "rec_conv_lanes_bf16",
+            ),
+            ConvKernel::Prefill { lanes } => self.record_conv_prefill_generic(
+                recording,
+                lanes,
+                channels,
+                raw,
+                ("rec_conv_prefill_fwd_bf16", "rec_conv_prefill_commit_bf16"),
+            ),
+            ConvKernel::Verify {
+                slots,
+                lanes,
+                fields,
+                ..
+            } => {
+                if gdn_conv_verify_lanes_bf16(
+                    self.ordinal,
+                    recording,
+                    slots,
+                    lanes,
+                    channels,
+                    fields,
+                    &buffers,
+                    None,
+                )? {
+                    return Ok(());
+                }
+                self.record_conv_verify_fallback(
+                    recording,
+                    (slots, lanes, channels, fields),
+                    c_blocks,
+                    raw,
+                    "rec_conv_verify_lanes_bf16",
+                )
+            }
+        }
+    }
+
+    fn conv_verify_staged_bf16(
+        &self,
+        recording: &Recording<'_>,
+        kernel: ConvKernel,
+        channels: usize,
+        buffers: ConvBf16Buffers<'_>,
+        staged_input: Buffer<'_, f32>,
+    ) -> Result<bool> {
+        let ConvKernel::Verify {
+            slots,
+            lanes,
+            fields,
+            ..
+        } = kernel
+        else {
+            return Ok(false);
+        };
+        gdn_conv_verify_lanes_bf16(
+            self.ordinal,
+            recording,
+            slots,
+            lanes,
+            channels,
+            fields,
+            &buffers,
+            Some(staged_input),
+        )
+    }
+
+    fn chunk_bf16(
+        &self,
+        recording: &Recording<'_>,
+        shape: RecurrentShape,
+        chunk: usize,
+        buffers: ChunkBf16Buffers<'_>,
+    ) -> Result<()> {
+        self.record_chunk_generic(
+            recording,
+            shape,
+            chunk,
+            (
+                buffers.queries,
+                buffers.keys,
+                buffers.u,
+                buffers.w,
+                buffers.p,
+                buffers.cumulative,
+                buffers.qkv,
+                buffers.betas,
+                buffers.decays,
+                buffers.state,
+                buffers.output,
+                buffers.metadata,
+            ),
+            ("rec_chunk_normalize_bf16", "rec_chunk_prepare_bf16"),
+        )
+    }
+
+    fn normalize_bf16(
+        &self,
+        recording: &Recording<'_>,
+        shape: RecurrentShape,
+        normalized: Buffer<'_, f32>,
+        qkv: Buffer<'_, Bf16>,
+    ) -> Result<()> {
+        self.record_normalize_generic(recording, shape, normalized, qkv, "rec_normalize_bf16")
+    }
+
+    fn gates_bf16(
+        &self,
+        recording: &Recording<'_>,
+        shape: RecurrentShape,
+        buffers: GateBf16Buffers<'_>,
+    ) -> Result<()> {
+        self.record_gates_generic(
+            recording,
+            shape,
+            (
+                buffers.betas,
+                buffers.decays,
+                buffers.beta,
+                buffers.alpha,
+                buffers.decay,
+                buffers.bias,
+            ),
+            "rec_gates_bf16",
+        )
+    }
+
+    fn delta_prepared_bf16(
+        &self,
+        recording: &Recording<'_>,
+        shape: RecurrentShape,
+        _block: usize,
+        buffers: PreparedDeltaBf16Buffers<'_>,
+    ) -> Result<()> {
+        self.record_delta_prepared_generic(
+            recording,
+            shape,
+            (
+                buffers.state,
+                buffers.output,
+                buffers.qkv,
+                buffers.normalized,
+                buffers.betas,
+                buffers.decays,
+                buffers.metadata,
+            ),
+            "rec_delta_prepared_bf16",
+        )
+    }
+
+    fn delta_bf16(
+        &self,
+        recording: &Recording<'_>,
+        _kernel: DeltaKernel,
+        shape: RecurrentShape,
+        _block: usize,
+        buffers: DeltaScanBf16Buffers<'_>,
+    ) -> Result<()> {
+        self.record_delta_scan_generic(
+            recording,
+            shape,
+            (
+                buffers.state,
+                buffers.output,
+                buffers.qkv,
+                buffers.beta,
+                buffers.alpha,
+                buffers.decay,
+                buffers.bias,
+                buffers.metadata,
+            ),
+            "rec_delta_scan_bf16",
+        )
+    }
+
+    fn transpose_bf16(
+        &self,
+        recording: &Recording<'_>,
+        shape: RecurrentShape,
+        output: Buffer<'_, Bf16>,
+        scratch: Buffer<'_, f32>,
+    ) -> Result<()> {
+        self.record_transpose_generic(recording, shape, output, scratch, "rec_transpose_bf16")
+    }
+}
+
+type ConvRaw<'a, T> = (
+    Buffer<'a, T>,
+    Buffer<'a, T>,
+    [Buffer<'a, f32>; CONV_HISTORY],
+    Buffer<'a, f32>,
+    Buffer<'a, i32>,
+);
+type ConvCheckpointRaw<'a, T> = (
+    Buffer<'a, T>,
+    [Buffer<'a, f32>; CONV_HISTORY],
+    Buffer<'a, T>,
+    Buffer<'a, f32>,
+    Buffer<'a, i32>,
+);
+type DeltaStepRaw<'a, T> = (
+    StateBuffer<'a>,
+    Buffer<'a, T>,
+    Buffer<'a, T>,
+    Buffer<'a, T>,
+    Buffer<'a, T>,
+    Buffer<'a, f32>,
+    Buffer<'a, f32>,
+    Buffer<'a, i32>,
+);
+type DeltaPreparedRaw<'a, T, O> = (
+    StateBuffer<'a>,
+    Buffer<'a, O>,
+    Buffer<'a, T>,
+    Buffer<'a, f32>,
+    Buffer<'a, f32>,
+    Buffer<'a, f32>,
+    Buffer<'a, i32>,
+);
+type DeltaScanRaw<'a, T, O> = (
+    StateBuffer<'a>,
+    Buffer<'a, O>,
+    Buffer<'a, T>,
+    Buffer<'a, T>,
+    Buffer<'a, T>,
+    Buffer<'a, f32>,
+    Buffer<'a, f32>,
+    Buffer<'a, i32>,
+);
+type GateRaw<'a, T> = (
+    Buffer<'a, f32>,
+    Buffer<'a, f32>,
+    Buffer<'a, T>,
+    Buffer<'a, T>,
+    Buffer<'a, f32>,
+    Buffer<'a, f32>,
+);
+type ChunkRaw<'a, T> = (
+    Buffer<'a, Bf16>,
+    Buffer<'a, Bf16>,
+    Buffer<'a, Bf16>,
+    Buffer<'a, Bf16>,
+    Buffer<'a, Bf16>,
+    Buffer<'a, f32>,
+    Buffer<'a, T>,
+    Buffer<'a, f32>,
+    Buffer<'a, f32>,
+    StateBuffer<'a>,
+    Buffer<'a, f32>,
+    Buffer<'a, i32>,
+);
+type ChunkScanArgs<'a> = (
+    Buffer<'a, f32>,
+    Buffer<'a, Bf16>,
+    Buffer<'a, Bf16>,
+    Buffer<'a, Bf16>,
+    Buffer<'a, Bf16>,
+    Buffer<'a, Bf16>,
+    Buffer<'a, f32>,
+    Buffer<'a, i32>,
+);
+
+impl FatbinRecurrent {
+    fn record_conv_step_generic<T: Width>(
+        &self,
+        recording: &Recording<'_>,
+        channels: usize,
+        c_blocks: u32,
+        (output, input, history, weight, metadata): ConvRaw<'_, T>,
+        symbol: &'static str,
+    ) -> Result<()> {
+        let [h0, h1, h2] = history;
+        Self::retain_conv_common_generic(
+            recording,
+            channels,
+            channels,
+            channels,
+            (output, input, history, weight, metadata),
+        )?;
+        require_min(metadata, "conv step metadata", MIN_META_LEN)?;
+        let func = recurrent_function(self.ordinal, symbol)?;
+        record_3d(
+            recording,
+            &func,
+            (c_blocks, 1, 1),
+            CONV_THREADS,
+            false,
+            vec![
+                Argument::buffer(output),
+                Argument::buffer(h0),
+                Argument::buffer(h1),
+                Argument::buffer(h2),
+                Argument::buffer(input),
+                Argument::buffer(weight),
+                Argument::buffer(metadata),
+                Argument::I32(idx(channels)?),
+            ],
+        )
+    }
+
+    fn record_conv_lanes_generic<T: Width>(
+        &self,
+        recording: &Recording<'_>,
+        lanes: usize,
+        channels: usize,
+        c_blocks: u32,
+        (output, input, history, weight, metadata): ConvRaw<'_, T>,
+        symbol: &'static str,
+    ) -> Result<()> {
+        let [h0, h1, h2] = history;
+        Self::retain_conv_common_generic(
+            recording,
+            channels,
+            lanes * channels,
+            lanes * channels,
+            (output, input, history, weight, metadata),
+        )?;
+        let _ = metadata.require("conv lanes metadata", lanes * META_STRIDE)?;
+        let func = recurrent_function(self.ordinal, symbol)?;
+        record_3d(
+            recording,
+            &func,
+            (u32_of(lanes)?, c_blocks, 1),
+            CONV_THREADS,
+            false,
+            vec![
+                Argument::buffer(output),
+                Argument::buffer(h0),
+                Argument::buffer(h1),
+                Argument::buffer(h2),
+                Argument::buffer(input),
+                Argument::buffer(weight),
+                Argument::buffer(metadata),
+                Argument::I32(idx(lanes)?),
+                Argument::I32(idx(channels)?),
+            ],
+        )
+    }
+
+    fn record_delta_step_generic<T: Width>(
+        &self,
+        recording: &Recording<'_>,
+        plan: &DeltaStepPlan,
+        snapshot: Option<StateBuffer<'_>>,
+        (state, output, qkv, beta, alpha, decay, bias, metadata): DeltaStepRaw<'_, T>,
+        symbol: &'static str,
+    ) -> Result<()> {
+        let DeltaStepPlan {
+            key_heads: kh,
+            value_heads: vh,
+            key_run,
+            dim,
+            lanes,
+            ..
+        } = *plan;
+        if dim == 0 || dim > MAX_WARP_DIM || kh == 0 || vh == 0 || key_run == 0 {
+            return Err(Error::invalid("invalid delta_step geometry"));
+        }
+        let lane_cnt = lanes.unwrap_or(1);
+        let blocks = lane_cnt * vh;
+        let state_elems = blocks * dim * dim;
+        let _ = output.require("delta output", blocks * dim)?;
+        let _ = qkv.require("delta qkv", lane_cnt * (2 * kh + vh) * dim)?;
+        let _ = beta.require("delta beta", blocks)?;
+        let _ = alpha.require("delta alpha", blocks)?;
+        let _ = decay.require("delta decay", vh)?;
+        let _ = bias.require("delta bias", vh)?;
+        let min_meta = if lanes.is_some() {
+            lane_cnt * META_STRIDE
+        } else {
+            MIN_META_LEN
+        };
+        require_min(metadata, "delta metadata", min_meta)?;
+
+        let (state_buf, is_bf16) = state_arg(recording, state, "delta state", state_elems)?;
+        let snap_buf = match snapshot {
+            Some(snap) => snapshot_arg(recording, state, snap, state_elems)?,
+            None => Argument::Address(0),
+        };
+        recording.retain(output);
+        for buf in [qkv, beta, alpha] {
+            recording.retain(buf);
+        }
+        recording.retain(decay);
+        recording.retain(bias);
+        recording.retain(metadata);
+
+        let func = recurrent_function(self.ordinal, symbol)?;
+        let col_tiles = u32_of(dim.div_ceil(WARP_THREADS as usize))?;
+        record_3d(
+            recording,
+            &func,
+            (u32_of(blocks)?, col_tiles, 1),
+            WARP_THREADS,
+            false,
+            vec![
+                Argument::buffer(output),
+                state_buf,
+                snap_buf,
+                Argument::buffer(qkv),
+                Argument::buffer(beta),
+                Argument::buffer(alpha),
+                Argument::buffer(decay),
+                Argument::buffer(bias),
+                Argument::buffer(metadata),
+                Argument::I32(idx(kh)?),
+                Argument::I32(idx(vh)?),
+                Argument::I32(idx(key_run)?),
+                Argument::I32(idx(dim)?),
+                Argument::I32(idx(blocks)?),
+                Argument::I32(is_bf16),
+            ],
+        )
+    }
+
+    fn retain_conv_common_generic<T: Width>(
+        recording: &Recording<'_>,
+        channels: usize,
+        hist_len: usize,
+        io_len: usize,
+        (output, input, history, weight, metadata): ConvRaw<'_, T>,
+    ) -> Result<()> {
+        let [h0, h1, h2] = history;
+        let _ = output.require("conv output", io_len)?;
+        let _ = input.require("conv input", io_len)?;
+        let _ = h0.require("conv history 0", hist_len)?;
+        let _ = h1.require("conv history 1", hist_len)?;
+        let _ = h2.require("conv history 2", hist_len)?;
+        let _ = weight.require("conv weight", channels * CONV_TAPS)?;
+        recording.retain(output);
+        recording.retain(h0);
+        recording.retain(h1);
+        recording.retain(h2);
+        recording.retain(input);
+        recording.retain(weight);
+        recording.retain(metadata);
+        Ok(())
+    }
+
+    fn record_conv_checkpoint_generic<T: Width>(
+        &self,
+        recording: &Recording<'_>,
+        channels: usize,
+        snapshot: [Buffer<'_, f32>; CONV_HISTORY],
+        (output, history, input, weight, metadata): ConvCheckpointRaw<'_, T>,
+        symbol: &'static str,
+    ) -> Result<()> {
+        if channels == 0 {
+            return Ok(());
+        }
+        Self::retain_conv_common_generic(
+            recording,
+            channels,
+            channels,
+            channels,
+            (output, input, history, weight, metadata),
+        )?;
+        require_min(metadata, "conv checkpoint metadata", MIN_META_LEN)?;
+        let [h0, h1, h2] = history;
+        let [c0, c1, c2] = snapshot;
+        for (idx_c, snap) in snapshot.into_iter().enumerate() {
+            let _ = snap.require(&format!("conv snapshot {idx_c}"), channels)?;
+            recording.retain(snap);
+        }
+        let func = recurrent_function(self.ordinal, symbol)?;
+        let blocks = u32_of(channels.div_ceil(CONV_THREADS as usize))?;
+        record_3d(
+            recording,
+            &func,
+            (blocks, 1, 1),
+            CONV_THREADS,
+            false,
+            vec![
+                Argument::buffer(output),
+                Argument::buffer(h0),
+                Argument::buffer(h1),
+                Argument::buffer(h2),
+                Argument::buffer(c0),
+                Argument::buffer(c1),
+                Argument::buffer(c2),
+                Argument::buffer(input),
+                Argument::buffer(weight),
+                Argument::buffer(metadata),
+                Argument::I32(idx(channels)?),
+            ],
+        )
+    }
+
+    fn record_conv_prefill_generic<T: Width>(
+        &self,
+        recording: &Recording<'_>,
+        lanes: usize,
+        channels: usize,
+        (output, input, history, weight, metadata): ConvRaw<'_, T>,
+        (fwd_sym, commit_sym): (&'static str, &'static str),
+    ) -> Result<()> {
+        Self::retain_conv_common_generic(
+            recording,
+            channels,
+            channels,
+            lanes * channels,
+            (output, input, history, weight, metadata),
+        )?;
+        require_min(metadata, "conv prefill metadata", MIN_META_LEN)?;
+        let [h0, h1, h2] = history;
+        let c_blocks = u32_of(channels.div_ceil(CONV_THREADS as usize))?;
+        let fwd = recurrent_function(self.ordinal, fwd_sym)?;
+        record_3d(
+            recording,
+            &fwd,
+            (u32_of(lanes)?, c_blocks, 1),
+            CONV_THREADS,
+            false,
+            vec![
+                Argument::buffer(output),
+                Argument::buffer(h0),
+                Argument::buffer(h1),
+                Argument::buffer(h2),
+                Argument::buffer(input),
+                Argument::buffer(weight),
+                Argument::buffer(metadata),
+                Argument::I32(idx(lanes)?),
+                Argument::I32(idx(channels)?),
+            ],
+        )?;
+        let commit = recurrent_function(self.ordinal, commit_sym)?;
+        record_3d(
+            recording,
+            &commit,
+            (c_blocks, 1, 1),
+            CONV_THREADS,
+            false,
+            vec![
+                Argument::buffer(h0),
+                Argument::buffer(h1),
+                Argument::buffer(h2),
+                Argument::buffer(input),
+                Argument::buffer(metadata),
+                Argument::I32(idx(channels)?),
+            ],
+        )
+    }
+
+    fn record_conv_verify_fallback<T: Width>(
+        &self,
+        recording: &Recording<'_>,
+        (slots, lanes, channels, fields): (usize, usize, usize, usize),
+        c_blocks: u32,
+        (output, input, history, weight, metadata): ConvRaw<'_, T>,
+        symbol: &'static str,
+    ) -> Result<()> {
+        let [h0, h1, h2] = history;
+        Self::retain_conv_common_generic(
+            recording,
+            channels,
+            slots * channels,
+            slots * lanes * channels,
+            (output, input, history, weight, metadata),
+        )?;
+        let _ = metadata.require("conv verify metadata", slots * lanes * fields)?;
+        let func = recurrent_function(self.ordinal, symbol)?;
+        record_3d(
+            recording,
+            &func,
+            (u32_of(slots)?, c_blocks, 1),
+            CONV_THREADS,
+            false,
+            vec![
+                Argument::buffer(output),
+                Argument::buffer(input),
+                Argument::buffer(h0),
+                Argument::buffer(h1),
+                Argument::buffer(h2),
+                Argument::buffer(weight),
+                Argument::buffer(metadata),
+                Argument::I32(idx(slots)?),
+                Argument::I32(idx(lanes)?),
+                Argument::I32(idx(channels)?),
+                Argument::I32(idx(fields)?),
+            ],
+        )
+    }
+
+    fn record_chunk_generic<T: Width>(
+        &self,
+        recording: &Recording<'_>,
+        shape: RecurrentShape,
+        chunk: usize,
+        (queries, keys, u, w, p, cumulative, qkv, betas, decays, state, output, metadata): ChunkRaw<
+            '_,
+            T,
+        >,
+        (norm_sym, prep_sym): (&'static str, &'static str),
+    ) -> Result<()> {
+        let RecurrentShape {
+            key_heads: kh,
+            value_heads: vh,
+            key_run,
+            dim,
+            lanes,
+        } = shape;
+        if chunk == 0 || chunk > MAX_CHUNK || dim == 0 || dim > MAX_WARP_DIM || lanes == 0 {
+            return Err(Error::invalid("invalid chunked recurrent geometry"));
+        }
+        let _ = queries.require("chunk queries", kh * lanes * dim)?;
+        let _ = keys.require("chunk keys", kh * lanes * dim)?;
+        let _ = u.require("chunk u", vh * lanes * dim)?;
+        let _ = w.require("chunk w", vh * lanes * dim)?;
+        let _ = p.require("chunk p", vh * lanes * chunk)?;
+        let _ = cumulative.require("chunk cumulative", vh * lanes)?;
+        let _ = qkv.require("chunk qkv", lanes * (2 * kh + vh) * dim)?;
+        let _ = betas.require("chunk betas", lanes * vh)?;
+        let _ = decays.require("chunk decays", lanes * vh)?;
+        let _ = output.require("chunk output", vh * lanes * dim)?;
+        require_min(metadata, "chunk metadata", MIN_META_LEN)?;
+        let (state_arg, is_bf16) = state_arg(recording, state, "chunk state", vh * dim * dim)?;
+        for buf in [queries, keys, u, w, p] {
+            recording.retain(buf);
+        }
+        for buf in [cumulative, betas, decays, output] {
+            recording.retain(buf);
+        }
+        recording.retain(qkv);
+        recording.retain(metadata);
+        let norm_fn = recurrent_function(self.ordinal, norm_sym)?;
+        record_3d(
+            recording,
+            &norm_fn,
+            (u32_of(kh)?, u32_of(lanes)?, 1),
+            WARP_THREADS,
+            false,
+            vec![
+                Argument::buffer(queries),
+                Argument::buffer(keys),
+                Argument::buffer(qkv),
+                Argument::buffer(metadata),
+                Argument::I32(idx(kh)?),
+                Argument::I32(idx(vh)?),
+                Argument::I32(idx(dim)?),
+                Argument::I32(idx(lanes)?),
+            ],
+        )?;
+        let prep_fn = recurrent_function(self.ordinal, prep_sym)?;
+        record_3d(
+            recording,
+            &prep_fn,
+            (u32_of(vh)?, u32_of(lanes.div_ceil(chunk))?, 1),
+            CHUNK_PREPARE_THREADS,
+            false,
+            vec![
+                Argument::buffer(u),
+                Argument::buffer(w),
+                Argument::buffer(p),
+                Argument::buffer(cumulative),
+                Argument::buffer(qkv),
+                Argument::buffer(queries),
+                Argument::buffer(keys),
+                Argument::buffer(betas),
+                Argument::buffer(decays),
+                Argument::buffer(metadata),
+                Argument::I32(idx(kh)?),
+                Argument::I32(idx(vh)?),
+                Argument::I32(idx(key_run)?),
+                Argument::I32(idx(dim)?),
+                Argument::I32(idx(lanes)?),
+                Argument::I32(idx(chunk)?),
+            ],
+        )?;
+        self.launch_chunk_scan(
+            recording,
+            shape,
+            chunk,
+            (state_arg, is_bf16),
+            (output, u, w, queries, keys, p, cumulative, metadata),
+        )
+    }
+
+    fn launch_chunk_scan(
+        &self,
+        recording: &Recording<'_>,
+        shape: RecurrentShape,
+        chunk: usize,
+        (state_arg, is_bf16): (Argument, i32),
+        (output, u, w, queries, keys, p, cumulative, metadata): ChunkScanArgs<'_>,
+    ) -> Result<()> {
+        let RecurrentShape {
+            key_heads: kh,
+            value_heads: vh,
+            key_run,
+            dim,
+            lanes,
+        } = shape;
+        let (scan_name, scan_y_blocks, scan_threads) = if dim == MMA_CHUNK_DIM {
+            (
+                "rec_chunk_scan_mma",
+                dim.div_ceil(MMA_SCAN_V_TILE),
+                MMA_SCAN_THREADS,
+            )
+        } else {
+            (
+                "rec_chunk_scan",
+                dim.div_ceil(CHUNK_SCAN_WARPS),
+                CHUNK_SCAN_THREADS,
+            )
+        };
+        let scan_fn = recurrent_function(self.ordinal, scan_name)?;
+        record_3d(
+            recording,
+            &scan_fn,
+            (u32_of(vh)?, u32_of(scan_y_blocks)?, 1),
+            scan_threads,
+            false,
+            vec![
+                state_arg,
+                Argument::buffer(output),
+                Argument::buffer(u),
+                Argument::buffer(w),
+                Argument::buffer(queries),
+                Argument::buffer(keys),
+                Argument::buffer(p),
+                Argument::buffer(cumulative),
+                Argument::buffer(metadata),
+                Argument::I32(idx(kh)?),
+                Argument::I32(idx(vh)?),
+                Argument::I32(idx(key_run)?),
+                Argument::I32(idx(dim)?),
+                Argument::I32(idx(lanes)?),
+                Argument::I32(idx(chunk)?),
+                Argument::I32(is_bf16),
+            ],
+        )
+    }
+
+    fn record_normalize_generic<T: Width>(
+        &self,
+        recording: &Recording<'_>,
+        shape: RecurrentShape,
+        normalized: Buffer<'_, f32>,
+        qkv: Buffer<'_, T>,
+        symbol: &'static str,
+    ) -> Result<()> {
+        let RecurrentShape {
+            key_heads: kh,
+            value_heads: vh,
+            dim,
+            lanes,
+            ..
+        } = shape;
+        if dim == 0 || dim > MAX_WARP_DIM {
+            return Err(Error::invalid("invalid normalize dim"));
+        }
+        let _ = normalized.require("normalized", lanes * 2 * kh * dim)?;
+        let _ = qkv.require("qkv", lanes * (2 * kh + vh) * dim)?;
+        recording.retain(normalized);
+        recording.retain(qkv);
+        let func = recurrent_function(self.ordinal, symbol)?;
+        record_3d(
+            recording,
+            &func,
+            (u32_of(lanes)?, u32_of(kh)?, 1),
+            WARP_THREADS,
+            false,
+            vec![
+                Argument::buffer(normalized),
+                Argument::buffer(qkv),
+                Argument::I32(idx(lanes)?),
+                Argument::I32(idx(kh)?),
+                Argument::I32(idx(vh)?),
+                Argument::I32(idx(dim)?),
+            ],
+        )
+    }
+
+    fn record_gates_generic<T: Width>(
+        &self,
+        recording: &Recording<'_>,
+        shape: RecurrentShape,
+        (betas, decays, beta, alpha, decay, bias): GateRaw<'_, T>,
+        symbol: &'static str,
+    ) -> Result<()> {
+        let (lanes, vh) = (shape.lanes, shape.value_heads);
+        let elems = lanes * vh;
+        let _ = betas.require("betas", elems)?;
+        let _ = decays.require("decays", elems)?;
+        let _ = beta.require("beta", elems)?;
+        let _ = alpha.require("alpha", elems)?;
+        let _ = decay.require("decay", vh)?;
+        let _ = bias.require("bias", vh)?;
+        for buf in [betas, decays, decay, bias] {
+            recording.retain(buf);
+        }
+        recording.retain(beta);
+        recording.retain(alpha);
+        let func = recurrent_function(self.ordinal, symbol)?;
+        record_3d(
+            recording,
+            &func,
+            (u32_of(elems.div_ceil(CONV_THREADS as usize))?, 1, 1),
+            CONV_THREADS,
+            false,
+            vec![
+                Argument::buffer(betas),
+                Argument::buffer(decays),
+                Argument::buffer(beta),
+                Argument::buffer(alpha),
+                Argument::buffer(decay),
+                Argument::buffer(bias),
+                Argument::I32(idx(lanes)?),
+                Argument::I32(idx(vh)?),
+            ],
+        )
+    }
+
+    fn record_delta_prepared_generic<T: Width, O: Width>(
+        &self,
+        recording: &Recording<'_>,
+        shape: RecurrentShape,
+        (state, output, qkv, normalized, betas, decays, metadata): DeltaPreparedRaw<'_, T, O>,
+        symbol: &'static str,
+    ) -> Result<()> {
+        let RecurrentShape {
+            key_heads: kh,
+            value_heads: vh,
+            key_run,
+            dim,
+            lanes,
+        } = shape;
+        if dim == 0 || dim > MAX_WARP_DIM {
+            return Err(Error::invalid("invalid delta_prepared dim"));
+        }
+        let _ = output.require("output", vh * lanes * dim)?;
+        let _ = qkv.require("qkv", lanes * (2 * kh + vh) * dim)?;
+        let _ = normalized.require("normalized", lanes * 2 * kh * dim)?;
+        let _ = betas.require("betas", lanes * vh)?;
+        let _ = decays.require("decays", lanes * vh)?;
+        require_min(metadata, "metadata", MIN_META_LEN)?;
+        let (state_arg, is_bf16) = state_arg(recording, state, "delta state", vh * dim * dim)?;
+        recording.retain(output);
+        recording.retain(qkv);
+        for buf in [normalized, betas, decays] {
+            recording.retain(buf);
+        }
+        recording.retain(metadata);
+        let func = recurrent_function(self.ordinal, symbol)?;
+        record_3d(
+            recording,
+            &func,
+            (u32_of(vh)?, u32_of(dim)?, 1),
+            WARP_THREADS,
+            false,
+            vec![
+                state_arg,
+                Argument::buffer(output),
+                Argument::buffer(qkv),
+                Argument::buffer(normalized),
+                Argument::buffer(betas),
+                Argument::buffer(decays),
+                Argument::buffer(metadata),
+                Argument::I32(idx(kh)?),
+                Argument::I32(idx(vh)?),
+                Argument::I32(idx(key_run)?),
+                Argument::I32(idx(dim)?),
+                Argument::I32(idx(lanes)?),
+                Argument::I32(is_bf16),
+            ],
+        )
+    }
+
+    fn record_delta_scan_generic<T: Width, O: Width>(
+        &self,
+        recording: &Recording<'_>,
+        shape: RecurrentShape,
+        (state, output, qkv, beta, alpha, decay, bias, metadata): DeltaScanRaw<'_, T, O>,
+        symbol: &'static str,
+    ) -> Result<()> {
+        let RecurrentShape {
+            key_heads: kh,
+            value_heads: vh,
+            key_run,
+            dim,
+            lanes,
+        } = shape;
+        if dim == 0 || dim > MAX_WARP_DIM {
+            return Err(Error::invalid("invalid delta dim"));
+        }
+        let _ = output.require("output", vh * lanes * dim)?;
+        let _ = qkv.require("qkv", lanes * (2 * kh + vh) * dim)?;
+        let _ = beta.require("beta", lanes * vh)?;
+        let _ = alpha.require("alpha", lanes * vh)?;
+        let _ = decay.require("decay", vh)?;
+        let _ = bias.require("bias", vh)?;
+        require_min(metadata, "metadata", MIN_META_LEN)?;
+        let (state_arg, is_bf16) = state_arg(recording, state, "delta state", vh * dim * dim)?;
+        recording.retain(output);
+        for buf in [qkv, beta, alpha] {
+            recording.retain(buf);
+        }
+        recording.retain(decay);
+        recording.retain(bias);
+        recording.retain(metadata);
+        let func = recurrent_function(self.ordinal, symbol)?;
+        record_3d(
+            recording,
+            &func,
+            (u32_of(vh)?, u32_of(dim)?, 1),
+            WARP_THREADS,
+            false,
+            vec![
+                state_arg,
+                Argument::buffer(output),
+                Argument::buffer(qkv),
+                Argument::buffer(beta),
+                Argument::buffer(alpha),
+                Argument::buffer(decay),
+                Argument::buffer(bias),
+                Argument::buffer(metadata),
+                Argument::I32(idx(kh)?),
+                Argument::I32(idx(vh)?),
+                Argument::I32(idx(key_run)?),
+                Argument::I32(idx(dim)?),
+                Argument::I32(idx(lanes)?),
+                Argument::I32(is_bf16),
+            ],
+        )
+    }
+
+    fn record_transpose_generic<T: Width>(
+        &self,
+        recording: &Recording<'_>,
+        shape: RecurrentShape,
+        output: Buffer<'_, T>,
+        scratch: Buffer<'_, f32>,
+        symbol: &'static str,
+    ) -> Result<()> {
         let RecurrentShape {
             value_heads: vh,
             dim,
@@ -939,7 +2002,7 @@ impl Recurrent for FatbinRecurrent {
         }
         recording.retain(output);
         recording.retain(scratch);
-        let func = recurrent_function(self.ordinal, "rec_transpose")?;
+        let func = recurrent_function(self.ordinal, symbol)?;
         record_3d(
             recording,
             &func,

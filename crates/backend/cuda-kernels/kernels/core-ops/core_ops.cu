@@ -1669,6 +1669,26 @@ __global__ void core_media_feature_rows(
     }
 }
 
+__global__ void core_media_feature_rows_bf16(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ a,
+    const float* __restrict__ feature,
+    const int* __restrict__ metadata,
+    int rows,
+    int dim,
+    int fields) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= rows) {
+        return;
+    }
+    const int is_media = (metadata[static_cast<int64_t>(row) * fields + 3] == 1) ? 1 : 0;
+    const int64_t base = static_cast<int64_t>(row) * dim;
+    for (int col = static_cast<int>(threadIdx.x); col < dim; col += static_cast<int>(blockDim.x)) {
+        const float v = __bfloat162float(a[base + col]);
+        out[base + col] = __float2bfloat16((is_media != 0) ? (v + feature[base + col]) : v);
+    }
+}
+
 __global__ void core_scale(
     float* __restrict__ out,
     const float* __restrict__ x,

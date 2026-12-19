@@ -142,6 +142,7 @@ impl TokenReadout {
         &mut self,
         device: &CudaDevice,
         graph: &Graph,
+        hidden_widen: Option<&Graph>,
         readbacks: &mut Readbacks,
         sources: &[Option<ReadbackSource>],
         active: &[usize],
@@ -153,6 +154,7 @@ impl TokenReadout {
             .run_with_tokens_async(
                 device,
                 graph,
+                hidden_widen,
                 sources,
                 (&self.graph, &mut self.readbacks, self.tokens.clone()),
             )

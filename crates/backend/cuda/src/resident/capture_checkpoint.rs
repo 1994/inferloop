@@ -1,14 +1,16 @@
 //! State writes and their rollback snapshots share the original per-lane launch geometry.
 use super::shaped::StateTensor;
 use super::{
-    arena::SlotMemory,
+    arena::{ActivationDtype, SlotMemory},
     buffers::buffer,
     capture::{Capture, CaptureMode, error},
     capture_state::value_block,
 };
 use crate::constants::CONV_KERNEL_SIZE;
 use infer_core::Result;
-use infer_cuda_kernels::contract::{ConvBuffers, DeltaBuffers, DeltaStepPlan};
+use infer_cuda_kernels::contract::{
+    ConvBf16Buffers, ConvBuffers, DeltaBf16Buffers, DeltaBuffers, DeltaStepPlan,
+};
 use infer_ir::{TensorNode, TensorOp};
 #[cfg(test)]
 use std::cell::Cell;
@@ -98,6 +100,25 @@ impl Capture<'_> {
         let [c0, c1, c2] = snapshot else {
             return Err(error("checkpoint convolution snapshot layout"));
         };
+        if output.dtype() == ActivationDtype::Bf16 {
+            return self
+                .weights
+                .kernels
+                .recurrent
+                .conv_checkpoint_bf16(
+                    self.scope,
+                    channels,
+                    [buffer(c0)?, buffer(c1)?, buffer(c2)?],
+                    ConvBf16Buffers {
+                        output: output.buffer_bf16().map_err(error)?,
+                        history: [buffer(h0)?, buffer(h1)?, buffer(h2)?],
+                        input: self.input_buffer_bf16(node.inputs[0])?,
+                        weight: self.input_buffer(node.inputs[1])?,
+                        metadata: self.metadata,
+                    },
+                )
+                .map_err(error);
+        }
         self.weights
             .kernels
             .recurrent
@@ -139,19 +160,42 @@ impl Capture<'_> {
             return Err(error("checkpoint delta snapshot layout"));
         };
         let block = value_block(value_dim)?;
+        let plan = DeltaStepPlan {
+            key_heads,
+            value_heads,
+            key_run,
+            dim: key_dim,
+            block,
+            lanes: None,
+        };
+        if output.dtype() == ActivationDtype::Bf16 {
+            return self
+                .weights
+                .kernels
+                .recurrent
+                .delta_checkpoint_bf16(
+                    self.scope,
+                    &plan,
+                    snapshot.buffer(),
+                    DeltaBf16Buffers {
+                        state: state.buffer(),
+                        output: output.buffer_bf16().map_err(error)?,
+                        qkv: self.input_buffer_bf16(node.inputs[0])?,
+                        beta: self.input_buffer_bf16(node.inputs[1])?,
+                        alpha: self.input_buffer_bf16(node.inputs[2])?,
+                        decay: self.input_buffer(node.inputs[3])?,
+                        bias: self.input_buffer(node.inputs[4])?,
+                        metadata: self.metadata,
+                    },
+                )
+                .map_err(error);
+        }
         self.weights
             .kernels
             .recurrent
             .delta_checkpoint(
                 self.scope,
-                &DeltaStepPlan {
-                    key_heads,
-                    value_heads,
-                    key_run,
-                    dim: key_dim,
-                    block,
-                    lanes: None,
-                },
+                &plan,
                 snapshot.buffer(),
                 DeltaBuffers {
                     state: state.buffer(),

@@ -4,7 +4,7 @@ use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::mlp::Matrix;
 use crate::resident::LaneReadout;
-use crate::resident::NarrowElement;
+use crate::resident::{ActivationDtype, NarrowElement};
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::{
     mlp::ProjectionWeight,
@@ -120,6 +120,7 @@ fn fixture(device: &CudaDevice) -> Result<(DataflowGraph, ProgramWeights)> {
         narrow_prefill_width: 0,
         attention_profile: crate::AttentionProfile::Canonical,
         recurrent_profile: crate::RecurrentProfile::F32,
+        activation_dtype: ActivationDtype::F32,
         fusion: None,
         kv_scales: BTreeMap::new(),
         kv_element: NarrowElement::default(),

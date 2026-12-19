@@ -5,7 +5,7 @@
 //! sequence's prompt chunk; other modes refuse them rather than read metadata they do not hold.
 use super::shaped::StateTensor;
 use super::{
-    arena::SlotMemory,
+    arena::{ActivationDtype, SlotMemory},
     buffers::{buffer, kv_cache},
     capture::{Capture, CaptureMode, error},
 };
@@ -117,7 +117,9 @@ impl<'a> Capture<'a> {
     /// # Errors
     /// Returns a missing activation slot or a rejected launch.
     pub(super) fn record_normed_mix(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
-        if !matches!(self.mode, CaptureMode::Flat | CaptureMode::Pooled) {
+        if !matches!(self.mode, CaptureMode::Flat | CaptureMode::Pooled)
+            || self.arena.dtype() == ActivationDtype::Bf16
+        {
             return Ok(0);
         }
         let Some(fused) = FusedRun::at(graph, index) else {
@@ -203,6 +205,7 @@ impl<'a> Capture<'a> {
             return Ok(0);
         };
         if self.mode != CaptureMode::Flat
+            || self.arena.dtype() == ActivationDtype::Bf16
             || (batch.kind == AttentionInputKind::ShortConv && !stateful)
         {
             return Ok(0);

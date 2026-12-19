@@ -2,7 +2,7 @@ use super::{
     ActivationDtype,
     arena::SlotMemory,
     attention_lowering::{Lowering, Mode, Prepared, lower},
-    buffers::buffer,
+    buffers::{buffer, kv_cache},
     capture::{Capture, CaptureMode, error},
 };
 use crate::constants::KV_BLOCK_TOKENS;
@@ -23,12 +23,31 @@ impl Capture<'_> {
             .states
             .first()
             .ok_or_else(|| error("missing state binding"))?;
-        let scales = self.weights.kv_scales[&id];
-        let state = self
-            .fp8_states
-            .get(&id)
-            .ok_or_else(|| error("missing FP8 attention state"))?;
-        self.record_append(node, state.cache(scales))
+        let cache = if let Some(state) = self.fp8_states.get(&id) {
+            let scales = self
+                .weights
+                .kv_scales
+                .get(&id)
+                .copied()
+                .ok_or_else(|| error("missing FP8 attention scales"))?;
+            state.cache(scales)
+        } else {
+            let state = self
+                .states
+                .get(&id)
+                .ok_or_else(|| error("missing attention state"))?;
+            let [keys, values] = state.as_slice() else {
+                return Err(error("attention state layout"));
+            };
+            let TensorOp::Attention {
+                kv_heads, head_dim, ..
+            } = node.op
+            else {
+                return Err(error("expected attention op"));
+            };
+            kv_cache((keys, values), kv_heads, head_dim, [1.0, 1.0])?
+        };
+        self.record_append(node, cache)
     }
 
     /// Record one attention node over `cache`, whose groups and dimension are the node's.

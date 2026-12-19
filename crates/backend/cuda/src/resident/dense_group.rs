@@ -12,8 +12,8 @@ use crate::constants::FP8_BLOCK_COLUMNS;
 use crate::mlp::ProjectionWeight;
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{
-    DenseSegment, GroupedIntWeight, InputNorm, MAX_DENSE_SEGMENT_ROWS, MAX_DENSE_SEGMENTS,
-    SegmentInput, SegmentWeight,
+    Bf16, Buffer, DenseBf16Out, DenseBf16Segment, DenseSegment, GroupedIntWeight, InputNorm,
+    MAX_DENSE_SEGMENT_ROWS, MAX_DENSE_SEGMENTS, SegmentBf16Input, SegmentInput, SegmentWeight,
 };
 use infer_ir::{DataflowGraph, FusedRun};
 use std::collections::BTreeSet;
@@ -163,8 +163,8 @@ impl Capture<'_> {
             }
             _ => return Ok(0),
         };
-        if self.arena.activation_bf16(run.input).is_ok() {
-            return Ok(0);
+        if let Ok(input) = self.arena.activation_bf16(run.input) {
+            return self.record_dense_group_bf16(input, run.input, &run.outputs, &run.weights);
         }
         let single = self.single_row_runs_enabled();
         let multi = self.multi_row_runs_enabled();
@@ -221,28 +221,42 @@ impl Capture<'_> {
         if !self.single_row_runs_enabled() || self.weights.constants.contains_key(&run.input) {
             return Ok(0);
         }
-        if self.arena.activation_bf16(run.input).is_ok() {
-            return Ok(0);
+        let input_norm = InputNorm {
+            epsilon: run.epsilon,
+            scale: (self.input_buffer(run.norm_weight)?, run.offset),
+        };
+        let only_readers = |count: usize| {
+            // The normalized row is never stored, so nothing past the run may read it.
+            graph.lifetimes.iter().any(|lifetime| {
+                lifetime.tensor == run.intermediate && lifetime.last_node <= index + count
+            })
+        };
+        if let Ok(first) = self.arena.activation_bf16(run.input) {
+            if run.head_dim != first.len() {
+                return Ok(0);
+            }
+            let members = self.bf16_segment_members(&run.outputs, &run.weights, 1);
+            if members.is_empty() || !only_readers(members.len()) {
+                return Ok(0);
+            }
+            let x = SegmentBf16Input {
+                first,
+                norm: Some(input_norm),
+            };
+            let recorded = self.record_bf16_members(x, 1, &[run.input], &members)?;
+            return Ok(if recorded { 1 + members.len() } else { 0 });
         }
         let first = self.arena.activation(run.input).map_err(error)?;
         if run.head_dim != first.len() {
             return Ok(0);
         }
-        let input_norm = InputNorm {
-            epsilon: run.epsilon,
-            scale: (self.input_buffer(run.norm_weight)?, run.offset),
-        };
         let columns = self
             .arena
             .activation(run.intermediate)
             .map_err(error)?
             .len();
         let members = self.segment_members(&run.outputs, &run.weights, 1, columns);
-        // The normalized row is never stored, so nothing past the run may read it.
-        let only_readers = graph.lifetimes.iter().any(|lifetime| {
-            lifetime.tensor == run.intermediate && lifetime.last_node <= index + members.len()
-        });
-        if members.is_empty() || !only_readers {
+        if members.is_empty() || !only_readers(members.len()) {
             return Ok(0);
         }
         let x = SegmentInput {
@@ -251,5 +265,103 @@ impl Capture<'_> {
         };
         let recorded = self.record_members(x, 1, &[run.input], &members)?;
         Ok(if recorded { 1 + members.len() } else { 0 })
+    }
+
+    fn bf16_segment_members(
+        &self,
+        outputs: &[TensorId],
+        weights: &[TensorId],
+        rows: usize,
+    ) -> Vec<(TensorId, Buffer<'_, Bf16>)> {
+        outputs
+            .iter()
+            .zip(weights)
+            .take(MAX_DENSE_SEGMENTS)
+            .map_while(|(output, weight_id)| {
+                let slot = self.arena.slot(*output).ok()?;
+                let mem = self.arena.memory(slot).ok()?;
+                if !mem.len().is_multiple_of(rows) {
+                    return None;
+                }
+                let dense = self.weights.projections.get(weight_id)?.dense()?;
+                Some((*output, buffer(dense).ok()?))
+            })
+            .collect()
+    }
+
+    fn record_bf16_members(
+        &self,
+        x: SegmentBf16Input<'_>,
+        rows: usize,
+        read: &[TensorId],
+        members: &[(TensorId, Buffer<'_, Bf16>)],
+    ) -> Result<bool> {
+        let mut slots = BTreeSet::new();
+        for id in read {
+            slots.insert(self.arena.slot(*id).map_err(error)?);
+        }
+        for (output, _) in members {
+            if !slots.insert(self.arena.slot(*output).map_err(error)?) {
+                return Ok(false);
+            }
+        }
+        let mut segments = Vec::with_capacity(members.len());
+        for (output, weight) in members {
+            let out = if let Ok(buf) = self.arena.activation_bf16(*output) {
+                DenseBf16Out::Bf16(buf)
+            } else {
+                DenseBf16Out::F32(self.arena.activation(*output).map_err(error)?)
+            };
+            segments.push(DenseBf16Segment {
+                weight: *weight,
+                out,
+            });
+        }
+        if rows == 1 {
+            self.weights
+                .kernels
+                .projection
+                .dense_segments_bf16(self.scope, x, &segments)
+                .map_err(error)
+        } else {
+            let scratch = self.nvfp4.dense_split_scratch()?;
+            self.weights
+                .kernels
+                .projection
+                .dense_segments_rows_bf16(self.scope, rows, x.first, &segments, scratch)
+                .map_err(error)
+        }
+    }
+
+    fn record_dense_group_bf16(
+        &self,
+        x: Buffer<'_, Bf16>,
+        input_id: TensorId,
+        outputs: &[TensorId],
+        weights: &[TensorId],
+    ) -> Result<usize> {
+        let single = self.single_row_runs_enabled();
+        let multi = self.multi_row_runs_enabled();
+        if (!single && !multi) || self.weights.constants.contains_key(&input_id) {
+            return Ok(0);
+        }
+        let rows = self.arena.lanes();
+        if !x.len().is_multiple_of(rows) {
+            return Ok(0);
+        }
+        let members = self.bf16_segment_members(outputs, weights, rows);
+        if members.is_empty() {
+            return Ok(0);
+        }
+        if single && members.len() < 2 {
+            let first_slot = self.arena.slot(members[0].0).map_err(error)?;
+            let first_len = self.arena.memory(first_slot).map_err(error)?.len();
+            if first_len < MIN_BF16_ALONE_ROWS {
+                return Ok(0);
+            }
+        }
+        let recorded =
+            self.record_bf16_members(SegmentBf16Input::raw(x), rows, &[input_id], &members)?;
+        Ok(if recorded { members.len() } else { 0 })
     }
 }

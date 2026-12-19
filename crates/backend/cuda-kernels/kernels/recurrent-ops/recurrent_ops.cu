@@ -45,6 +45,32 @@ __device__ __forceinline__ void bf16_store(uint16_t* ptr, int64_t idx, float val
     ptr[idx] = *reinterpret_cast<const uint16_t*>(&bf);
 }
 
+template <typename T>
+__device__ __forceinline__ float act_load(const T* ptr, int64_t idx);
+
+template <>
+__device__ __forceinline__ float act_load<float>(const float* ptr, int64_t idx) {
+    return ptr[idx];
+}
+
+template <>
+__device__ __forceinline__ float act_load<uint16_t>(const uint16_t* ptr, int64_t idx) {
+    return bf16_load(ptr, idx);
+}
+
+template <typename T>
+__device__ __forceinline__ void act_store(T* ptr, int64_t idx, float val);
+
+template <>
+__device__ __forceinline__ void act_store<float>(float* ptr, int64_t idx, float val) {
+    ptr[idx] = val;
+}
+
+template <>
+__device__ __forceinline__ void act_store<uint16_t>(uint16_t* ptr, int64_t idx, float val) {
+    bf16_store(ptr, idx, val);
+}
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ uint32_t cvta_shared_u32(const void* ptr) {
     return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
@@ -120,9 +146,10 @@ __device__ __forceinline__ float compute_decay(float alpha_val, float bias_val, 
     return expf(-expf(rate_log) * soft);
 }
 
+template <typename ActT>
 __device__ __forceinline__ void load_qk_norm(
-    const float* __restrict__ q_ptr,
-    const float* __restrict__ k_ptr,
+    const ActT* __restrict__ q_ptr,
+    const ActT* __restrict__ k_ptr,
     int dim,
     int lane,
     float* q_reg,
@@ -132,8 +159,8 @@ __device__ __forceinline__ void load_qk_norm(
     float ks = 0.0f;
     for (int i = 0; i < k_chunks; ++i) {
         const int d = i * WARP_SIZE + lane;
-        const float qv = (d < dim) ? q_ptr[d] : 0.0f;
-        const float kv = (d < dim) ? k_ptr[d] : 0.0f;
+        const float qv = (d < dim) ? act_load(q_ptr, d) : 0.0f;
+        const float kv = (d < dim) ? act_load(k_ptr, d) : 0.0f;
         q_reg[i] = qv;
         k_reg[i] = kv;
         qs += qv * qv;
@@ -180,16 +207,13 @@ __device__ __forceinline__ float delta_column_update(
     return warp_sum(out_val);
 }
 
-}  // namespace
-
-extern "C" {
-
-__global__ void rec_conv_step(
-    float* __restrict__ out,
+template <typename ActT>
+__device__ __forceinline__ void rec_conv_step_impl(
+    ActT* __restrict__ out,
     float* __restrict__ h0,
     float* __restrict__ h1,
     float* __restrict__ h2,
-    const float* __restrict__ x,
+    const ActT* __restrict__ x,
     const float* __restrict__ w,
     const int* __restrict__ metadata,
     int channels) {
@@ -198,31 +222,32 @@ __global__ void rec_conv_step(
         return;
     }
     if (metadata[2] < 0) {
-        out[c] = 0.0f;
+        act_store(out, c, 0.0f);
         return;
     }
     const float oldest = h0[c];
     const float middle = h1[c];
     const float newest = h2[c];
-    const float cur = x[c];
+    const float cur = act_load(x, c);
     const int64_t w_base = static_cast<int64_t>(c) * CONV_TAPS;
     const float val = oldest * w[w_base] + middle * w[w_base + 1] +
                       newest * w[w_base + 2] + cur * w[w_base + 3];
-    out[c] = silu_f32(val);
+    act_store(out, c, silu_f32(val));
     h0[c] = middle;
     h1[c] = newest;
     h2[c] = cur;
 }
 
-__global__ void rec_conv_checkpoint(
-    float* __restrict__ out,
+template <typename ActT>
+__device__ __forceinline__ void rec_conv_checkpoint_impl(
+    ActT* __restrict__ out,
     float* __restrict__ h0,
     float* __restrict__ h1,
     float* __restrict__ h2,
     float* __restrict__ c0,
     float* __restrict__ c1,
     float* __restrict__ c2,
-    const float* __restrict__ x,
+    const ActT* __restrict__ x,
     const float* __restrict__ w,
     const int* __restrict__ metadata,
     int channels) {
@@ -231,17 +256,17 @@ __global__ void rec_conv_checkpoint(
         return;
     }
     if (metadata[2] < 0) {
-        out[c] = 0.0f;
+        act_store(out, c, 0.0f);
         return;
     }
     const float oldest = h0[c];
     const float middle = h1[c];
     const float newest = h2[c];
-    const float cur = x[c];
+    const float cur = act_load(x, c);
     const int64_t w_base = static_cast<int64_t>(c) * CONV_TAPS;
     const float val = oldest * w[w_base] + middle * w[w_base + 1] +
                       newest * w[w_base + 2] + cur * w[w_base + 3];
-    out[c] = silu_f32(val);
+    act_store(out, c, silu_f32(val));
     h0[c] = middle;
     h1[c] = newest;
     h2[c] = cur;
@@ -250,12 +275,13 @@ __global__ void rec_conv_checkpoint(
     c2[c] = cur;
 }
 
-__global__ void rec_conv_lanes(
-    float* __restrict__ out,
+template <typename ActT>
+__device__ __forceinline__ void rec_conv_lanes_impl(
+    ActT* __restrict__ out,
     float* __restrict__ h0,
     float* __restrict__ h1,
     float* __restrict__ h2,
-    const float* __restrict__ x,
+    const ActT* __restrict__ x,
     const float* __restrict__ w,
     const int* __restrict__ metadata,
     int lanes,
@@ -267,28 +293,29 @@ __global__ void rec_conv_lanes(
     }
     const int64_t idx = static_cast<int64_t>(lane) * channels + c;
     if (metadata[static_cast<int64_t>(lane) * 4 + 2] < 0) {
-        out[idx] = 0.0f;
+        act_store(out, idx, 0.0f);
         return;
     }
     const float oldest = h0[idx];
     const float middle = h1[idx];
     const float newest = h2[idx];
-    const float cur = x[idx];
+    const float cur = act_load(x, idx);
     const int64_t w_base = static_cast<int64_t>(c) * CONV_TAPS;
     const float val = oldest * w[w_base] + middle * w[w_base + 1] +
                       newest * w[w_base + 2] + cur * w[w_base + 3];
-    out[idx] = silu_f32(val);
+    act_store(out, idx, silu_f32(val));
     h0[idx] = middle;
     h1[idx] = newest;
     h2[idx] = cur;
 }
 
-__global__ void rec_conv_prefill_fwd(
-    float* __restrict__ out,
+template <typename ActT>
+__device__ __forceinline__ void rec_conv_prefill_fwd_impl(
+    ActT* __restrict__ out,
     const float* __restrict__ h0,
     const float* __restrict__ h1,
     const float* __restrict__ h2,
-    const float* __restrict__ x,
+    const ActT* __restrict__ x,
     const float* __restrict__ w,
     const int* __restrict__ metadata,
     int lanes,
@@ -304,39 +331,40 @@ __global__ void rec_conv_prefill_fwd(
     const int first = (base + offset < 0) ? (-(base + offset)) : 0;
     const int64_t out_idx = static_cast<int64_t>(lane) * channels + c;
     if (lane < first || lane >= count) {
-        out[out_idx] = 0.0f;
+        act_store(out, out_idx, 0.0f);
         return;
     }
     float oldest = h0[c];
     float middle = h1[c];
     float newest = h2[c];
     if (lane >= first + 3) {
-        oldest = x[static_cast<int64_t>(lane - 3) * channels + c];
+        oldest = act_load(x, static_cast<int64_t>(lane - 3) * channels + c);
     } else if (lane == first + 2) {
         oldest = newest;
     } else if (lane == first + 1) {
         oldest = middle;
     }
     if (lane >= first + 2) {
-        middle = x[static_cast<int64_t>(lane - 2) * channels + c];
+        middle = act_load(x, static_cast<int64_t>(lane - 2) * channels + c);
     } else if (lane == first + 1) {
         middle = newest;
     }
     if (lane >= first + 1) {
-        newest = x[static_cast<int64_t>(lane - 1) * channels + c];
+        newest = act_load(x, static_cast<int64_t>(lane - 1) * channels + c);
     }
-    const float cur = x[out_idx];
+    const float cur = act_load(x, out_idx);
     const int64_t w_base = static_cast<int64_t>(c) * CONV_TAPS;
     const float val = oldest * w[w_base] + middle * w[w_base + 1] +
                       newest * w[w_base + 2] + cur * w[w_base + 3];
-    out[out_idx] = silu_f32(val);
+    act_store(out, out_idx, silu_f32(val));
 }
 
-__global__ void rec_conv_prefill_commit(
+template <typename ActT>
+__device__ __forceinline__ void rec_conv_prefill_commit_impl(
     float* __restrict__ h0,
     float* __restrict__ h1,
     float* __restrict__ h2,
-    const float* __restrict__ x,
+    const ActT* __restrict__ x,
     const int* __restrict__ metadata,
     int channels) {
     const int c = static_cast<int>(blockIdx.x) * CONV_BLOCK + static_cast<int>(threadIdx.x);
@@ -353,21 +381,22 @@ __global__ void rec_conv_prefill_commit(
     float oldest = h1[c];
     float middle = h2[c];
     if (count - first >= 3) {
-        oldest = x[static_cast<int64_t>(count - 3) * channels + c];
+        oldest = act_load(x, static_cast<int64_t>(count - 3) * channels + c);
     } else if (count - first == 2) {
         oldest = middle;
     }
     if (count - first >= 2) {
-        middle = x[static_cast<int64_t>(count - 2) * channels + c];
+        middle = act_load(x, static_cast<int64_t>(count - 2) * channels + c);
     }
     h0[c] = oldest;
     h1[c] = middle;
-    h2[c] = x[static_cast<int64_t>(count - 1) * channels + c];
+    h2[c] = act_load(x, static_cast<int64_t>(count - 1) * channels + c);
 }
 
-__global__ void rec_conv_verify_lanes(
-    float* __restrict__ out,
-    const float* __restrict__ x,
+template <typename ActT>
+__device__ __forceinline__ void rec_conv_verify_lanes_impl(
+    ActT* __restrict__ out,
+    const ActT* __restrict__ x,
     const float* __restrict__ h0,
     const float* __restrict__ h1,
     const float* __restrict__ h2,
@@ -394,14 +423,210 @@ __global__ void rec_conv_verify_lanes(
     for (int lane = 0; lane < lanes; ++lane) {
         const int row = slot * lanes + lane;
         const int64_t off = static_cast<int64_t>(row) * channels + c;
-        const float cur = x[off];
+        const float cur = act_load(x, off);
         const float val = oldest * wa + middle * wb + newest * wc + cur * wd;
         const bool active = metadata[static_cast<int64_t>(row) * fields + 2] >= 0;
-        out[off] = active ? silu_f32(val) : 0.0f;
+        act_store(out, off, active ? silu_f32(val) : 0.0f);
         oldest = middle;
         middle = newest;
         newest = cur;
     }
+}
+
+template <typename ActT>
+__device__ __forceinline__ void rec_conv_verify_fused_impl(
+    ActT* __restrict__ out0,
+    ActT* __restrict__ out1,
+    ActT* __restrict__ out2,
+    const float* __restrict__ h0,
+    const float* __restrict__ h1,
+    const float* __restrict__ h2,
+    const ActT* __restrict__ x0,
+    const ActT* __restrict__ x1,
+    const ActT* __restrict__ x2,
+    const float* __restrict__ w,
+    const int* __restrict__ m0,
+    const int* __restrict__ m1,
+    const int* __restrict__ m2,
+    int channels) {
+    const int c = static_cast<int>(blockIdx.x) * CONV_BLOCK + static_cast<int>(threadIdx.x);
+    if (c >= channels) {
+        return;
+    }
+    const float oldest = h0[c];
+    const float middle = h1[c];
+    const float newest = h2[c];
+    const float first = act_load(x0, c);
+    const float second = act_load(x1, c);
+    const float third = act_load(x2, c);
+    const int64_t w_base = static_cast<int64_t>(c) * CONV_TAPS;
+    const float wa = w[w_base];
+    const float wb = w[w_base + 1];
+    const float wc = w[w_base + 2];
+    const float wd = w[w_base + 3];
+    act_store(out0, c, (m0[2] >= 0) ? silu_f32(oldest * wa + middle * wb + newest * wc + first * wd) : 0.0f);
+    act_store(out1, c, (m1[2] >= 0) ? silu_f32(middle * wa + newest * wb + first * wc + second * wd) : 0.0f);
+    act_store(out2, c, (m2[2] >= 0) ? silu_f32(newest * wa + first * wb + second * wc + third * wd) : 0.0f);
+}
+
+}  // namespace
+
+extern "C" {
+
+__global__ void rec_conv_step(
+    float* __restrict__ out,
+    float* __restrict__ h0,
+    float* __restrict__ h1,
+    float* __restrict__ h2,
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const int* __restrict__ metadata,
+    int channels) {
+    rec_conv_step_impl(out, h0, h1, h2, x, w, metadata, channels);
+}
+
+__global__ void rec_conv_step_bf16(
+    uint16_t* __restrict__ out,
+    float* __restrict__ h0,
+    float* __restrict__ h1,
+    float* __restrict__ h2,
+    const uint16_t* __restrict__ x,
+    const float* __restrict__ w,
+    const int* __restrict__ metadata,
+    int channels) {
+    rec_conv_step_impl(out, h0, h1, h2, x, w, metadata, channels);
+}
+
+__global__ void rec_conv_checkpoint(
+    float* __restrict__ out,
+    float* __restrict__ h0,
+    float* __restrict__ h1,
+    float* __restrict__ h2,
+    float* __restrict__ c0,
+    float* __restrict__ c1,
+    float* __restrict__ c2,
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const int* __restrict__ metadata,
+    int channels) {
+    rec_conv_checkpoint_impl(out, h0, h1, h2, c0, c1, c2, x, w, metadata, channels);
+}
+
+__global__ void rec_conv_checkpoint_bf16(
+    uint16_t* __restrict__ out,
+    float* __restrict__ h0,
+    float* __restrict__ h1,
+    float* __restrict__ h2,
+    float* __restrict__ c0,
+    float* __restrict__ c1,
+    float* __restrict__ c2,
+    const uint16_t* __restrict__ x,
+    const float* __restrict__ w,
+    const int* __restrict__ metadata,
+    int channels) {
+    rec_conv_checkpoint_impl(out, h0, h1, h2, c0, c1, c2, x, w, metadata, channels);
+}
+
+__global__ void rec_conv_lanes(
+    float* __restrict__ out,
+    float* __restrict__ h0,
+    float* __restrict__ h1,
+    float* __restrict__ h2,
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const int* __restrict__ metadata,
+    int lanes,
+    int channels) {
+    rec_conv_lanes_impl(out, h0, h1, h2, x, w, metadata, lanes, channels);
+}
+
+__global__ void rec_conv_lanes_bf16(
+    uint16_t* __restrict__ out,
+    float* __restrict__ h0,
+    float* __restrict__ h1,
+    float* __restrict__ h2,
+    const uint16_t* __restrict__ x,
+    const float* __restrict__ w,
+    const int* __restrict__ metadata,
+    int lanes,
+    int channels) {
+    rec_conv_lanes_impl(out, h0, h1, h2, x, w, metadata, lanes, channels);
+}
+
+__global__ void rec_conv_prefill_fwd(
+    float* __restrict__ out,
+    const float* __restrict__ h0,
+    const float* __restrict__ h1,
+    const float* __restrict__ h2,
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const int* __restrict__ metadata,
+    int lanes,
+    int channels) {
+    rec_conv_prefill_fwd_impl(out, h0, h1, h2, x, w, metadata, lanes, channels);
+}
+
+__global__ void rec_conv_prefill_fwd_bf16(
+    uint16_t* __restrict__ out,
+    const float* __restrict__ h0,
+    const float* __restrict__ h1,
+    const float* __restrict__ h2,
+    const uint16_t* __restrict__ x,
+    const float* __restrict__ w,
+    const int* __restrict__ metadata,
+    int lanes,
+    int channels) {
+    rec_conv_prefill_fwd_impl(out, h0, h1, h2, x, w, metadata, lanes, channels);
+}
+
+__global__ void rec_conv_prefill_commit(
+    float* __restrict__ h0,
+    float* __restrict__ h1,
+    float* __restrict__ h2,
+    const float* __restrict__ x,
+    const int* __restrict__ metadata,
+    int channels) {
+    rec_conv_prefill_commit_impl(h0, h1, h2, x, metadata, channels);
+}
+
+__global__ void rec_conv_prefill_commit_bf16(
+    float* __restrict__ h0,
+    float* __restrict__ h1,
+    float* __restrict__ h2,
+    const uint16_t* __restrict__ x,
+    const int* __restrict__ metadata,
+    int channels) {
+    rec_conv_prefill_commit_impl(h0, h1, h2, x, metadata, channels);
+}
+
+__global__ void rec_conv_verify_lanes(
+    float* __restrict__ out,
+    const float* __restrict__ x,
+    const float* __restrict__ h0,
+    const float* __restrict__ h1,
+    const float* __restrict__ h2,
+    const float* __restrict__ w,
+    const int* __restrict__ metadata,
+    int slots,
+    int lanes,
+    int channels,
+    int fields) {
+    rec_conv_verify_lanes_impl(out, x, h0, h1, h2, w, metadata, slots, lanes, channels, fields);
+}
+
+__global__ void rec_conv_verify_lanes_bf16(
+    uint16_t* __restrict__ out,
+    const uint16_t* __restrict__ x,
+    const float* __restrict__ h0,
+    const float* __restrict__ h1,
+    const float* __restrict__ h2,
+    const float* __restrict__ w,
+    const int* __restrict__ metadata,
+    int slots,
+    int lanes,
+    int channels,
+    int fields) {
+    rec_conv_verify_lanes_impl(out, x, h0, h1, h2, w, metadata, slots, lanes, channels, fields);
 }
 
 __global__ void rec_conv_verify_fused(
@@ -419,24 +644,25 @@ __global__ void rec_conv_verify_fused(
     const int* __restrict__ m1,
     const int* __restrict__ m2,
     int channels) {
-    const int c = static_cast<int>(blockIdx.x) * CONV_BLOCK + static_cast<int>(threadIdx.x);
-    if (c >= channels) {
-        return;
-    }
-    const float oldest = h0[c];
-    const float middle = h1[c];
-    const float newest = h2[c];
-    const float first = x0[c];
-    const float second = x1[c];
-    const float third = x2[c];
-    const int64_t w_base = static_cast<int64_t>(c) * CONV_TAPS;
-    const float wa = w[w_base];
-    const float wb = w[w_base + 1];
-    const float wc = w[w_base + 2];
-    const float wd = w[w_base + 3];
-    out0[c] = (m0[2] >= 0) ? silu_f32(oldest * wa + middle * wb + newest * wc + first * wd) : 0.0f;
-    out1[c] = (m1[2] >= 0) ? silu_f32(middle * wa + newest * wb + first * wc + second * wd) : 0.0f;
-    out2[c] = (m2[2] >= 0) ? silu_f32(newest * wa + first * wb + second * wc + third * wd) : 0.0f;
+    rec_conv_verify_fused_impl(out0, out1, out2, h0, h1, h2, x0, x1, x2, w, m0, m1, m2, channels);
+}
+
+__global__ void rec_conv_verify_fused_bf16(
+    uint16_t* __restrict__ out0,
+    uint16_t* __restrict__ out1,
+    uint16_t* __restrict__ out2,
+    const float* __restrict__ h0,
+    const float* __restrict__ h1,
+    const float* __restrict__ h2,
+    const uint16_t* __restrict__ x0,
+    const uint16_t* __restrict__ x1,
+    const uint16_t* __restrict__ x2,
+    const float* __restrict__ w,
+    const int* __restrict__ m0,
+    const int* __restrict__ m1,
+    const int* __restrict__ m2,
+    int channels) {
+    rec_conv_verify_fused_impl(out0, out1, out2, h0, h1, h2, x0, x1, x2, w, m0, m1, m2, channels);
 }
 
 __global__ void rec_conv_commit_fused(
@@ -510,13 +736,18 @@ __global__ void rec_conv_commit_pool(
     h2[h_off] = newest;
 }
 
-__global__ void rec_delta_step(
-    float* __restrict__ out,
+}  // extern "C"
+
+namespace {
+
+template <typename ActT>
+__device__ __forceinline__ void rec_delta_step_impl(
+    ActT* __restrict__ out,
     void* __restrict__ state,
     void* __restrict__ snapshot,
-    const float* __restrict__ qkv,
-    const float* __restrict__ beta,
-    const float* __restrict__ alpha,
+    const ActT* __restrict__ qkv,
+    const ActT* __restrict__ beta,
+    const ActT* __restrict__ alpha,
     const float* __restrict__ decay,
     const float* __restrict__ bias,
     const int* __restrict__ metadata,
@@ -537,14 +768,14 @@ __global__ void rec_delta_step(
     const int64_t out_base = static_cast<int64_t>(blk) * dim;
     if (metadata[static_cast<int64_t>(lane) * 4 + 2] < 0) {
         if (v_col < dim) {
-            out[out_base + v_col] = 0.0f;
+            act_store(out, out_base + v_col, 0.0f);
         }
         return;
     }
     const int key = (head / key_run) % kh;
     const int qkv_stride = 2 * kh + vh;
-    const float* q_ptr = qkv + (static_cast<int64_t>(lane) * qkv_stride + key) * dim;
-    const float* k_ptr = qkv + (static_cast<int64_t>(lane) * qkv_stride + kh + key) * dim;
+    const ActT* q_ptr = qkv + (static_cast<int64_t>(lane) * qkv_stride + key) * dim;
+    const ActT* k_ptr = qkv + (static_cast<int64_t>(lane) * qkv_stride + kh + key) * dim;
 
     __shared__ float sq[MAX_K_CHUNKS * WARP_SIZE];
     __shared__ float sk[MAX_K_CHUNKS * WARP_SIZE];
@@ -552,8 +783,8 @@ __global__ void rec_delta_step(
     float qs = 0.0f;
     float ks = 0.0f;
     for (int d = tid; d < dim; d += WARP_SIZE) {
-        const float qv = q_ptr[d];
-        const float kv = k_ptr[d];
+        const float qv = act_load(q_ptr, d);
+        const float kv = act_load(k_ptr, d);
         sq[d] = qv;
         sk[d] = kv;
         qs += qv * qv;
@@ -570,11 +801,11 @@ __global__ void rec_delta_step(
     __syncwarp();
 
     if (v_col < dim) {
-        const float bt = 1.0f / (1.0f + expf(-beta[blk]));
-        const float d_val = compute_decay(alpha[blk], bias[head], decay[head]);
+        const float bt = 1.0f / (1.0f + expf(-act_load(beta, blk)));
+        const float d_val = compute_decay(act_load(alpha, blk), bias[head], decay[head]);
         const int64_t st_base = static_cast<int64_t>(blk) * dim * dim + v_col;
         const float v_val =
-            qkv[(static_cast<int64_t>(lane) * qkv_stride + 2 * kh + head) * dim + v_col];
+            act_load(qkv, (static_cast<int64_t>(lane) * qkv_stride + 2 * kh + head) * dim + v_col);
         float pred = 0.0f;
         for (int d = 0; d < dim; ++d) {
             const float s =
@@ -593,13 +824,14 @@ __global__ void rec_delta_step(
             }
             out_val += s_new * sq[d];
         }
-        out[out_base + v_col] = out_val;
+        act_store(out, out_base + v_col, out_val);
     }
 }
 
-__global__ void rec_normalize(
+template <typename ActT>
+__device__ __forceinline__ void rec_normalize_impl(
     float* __restrict__ normalized,
-    const float* __restrict__ qkv,
+    const ActT* __restrict__ qkv,
     int lanes,
     int kh,
     int vh,
@@ -611,8 +843,8 @@ __global__ void rec_normalize(
         return;
     }
     const int qkv_stride = 2 * kh + vh;
-    const float* q_src = qkv + (static_cast<int64_t>(lane) * qkv_stride + key) * dim;
-    const float* k_src = qkv + (static_cast<int64_t>(lane) * qkv_stride + kh + key) * dim;
+    const ActT* q_src = qkv + (static_cast<int64_t>(lane) * qkv_stride + key) * dim;
+    const ActT* k_src = qkv + (static_cast<int64_t>(lane) * qkv_stride + kh + key) * dim;
     float* q_dst = normalized + (static_cast<int64_t>(lane) * (2 * kh) + key) * dim;
     float* k_dst = normalized + (static_cast<int64_t>(lane) * (2 * kh) + kh + key) * dim;
 
@@ -629,11 +861,12 @@ __global__ void rec_normalize(
     }
 }
 
-__global__ void rec_gates(
+template <typename ActT>
+__device__ __forceinline__ void rec_gates_impl(
     float* __restrict__ betas,
     float* __restrict__ decays,
-    const float* __restrict__ beta,
-    const float* __restrict__ alpha,
+    const ActT* __restrict__ beta,
+    const ActT* __restrict__ alpha,
     const float* __restrict__ decay,
     const float* __restrict__ bias,
     int lanes,
@@ -644,14 +877,15 @@ __global__ void rec_gates(
         return;
     }
     const int head = idx % vh;
-    betas[idx] = 1.0f / (1.0f + expf(-beta[idx]));
-    decays[idx] = compute_decay(alpha[idx], bias[head], decay[head]);
+    betas[idx] = 1.0f / (1.0f + expf(-act_load(beta, idx)));
+    decays[idx] = compute_decay(act_load(alpha, idx), bias[head], decay[head]);
 }
 
-__global__ void rec_delta_prepared(
+template <typename ActT, typename OutT = ActT>
+__device__ __forceinline__ void rec_delta_prepared_impl(
     void* __restrict__ state,
-    float* __restrict__ out,
-    const float* __restrict__ qkv,
+    OutT* __restrict__ out,
+    const ActT* __restrict__ qkv,
     const float* __restrict__ normalized,
     const float* __restrict__ betas,
     const float* __restrict__ decays,
@@ -686,13 +920,14 @@ __global__ void rec_delta_prepared(
         const int64_t out_idx = (static_cast<int64_t>(head) * lanes + lane) * dim + v_col;
         if (lane >= count || base + lane + offset < 0) {
             if (tid == 0) {
-                out[out_idx] = 0.0f;
+                act_store(out, out_idx, 0.0f);
             }
             continue;
         }
         const float* q_ptr = normalized + (static_cast<int64_t>(lane) * (2 * kh) + key) * dim;
         const float* k_ptr = normalized + (static_cast<int64_t>(lane) * (2 * kh) + kh + key) * dim;
-        const float v_val = qkv[(static_cast<int64_t>(lane) * qkv_stride + 2 * kh + head) * dim + v_col];
+        const float v_val =
+            act_load(qkv, (static_cast<int64_t>(lane) * qkv_stride + 2 * kh + head) * dim + v_col);
         float q_reg[MAX_K_CHUNKS];
         float k_reg[MAX_K_CHUNKS];
         for (int i = 0; i < k_chunks; ++i) {
@@ -704,7 +939,7 @@ __global__ void rec_delta_prepared(
         const float dec = decays[static_cast<int64_t>(lane) * vh + head];
         const float out_val = delta_column_update(s_reg, q_reg, k_reg, v_val, bt, dec, dim, tid);
         if (tid == 0) {
-            out[out_idx] = out_val;
+            act_store(out, out_idx, out_val);
         }
     }
 
@@ -716,12 +951,13 @@ __global__ void rec_delta_prepared(
     }
 }
 
-__global__ void rec_delta_scan(
+template <typename ActT, typename OutT = ActT>
+__device__ __forceinline__ void rec_delta_scan_impl(
     void* __restrict__ state,
-    float* __restrict__ out,
-    const float* __restrict__ qkv,
-    const float* __restrict__ beta,
-    const float* __restrict__ alpha,
+    OutT* __restrict__ out,
+    const ActT* __restrict__ qkv,
+    const ActT* __restrict__ beta,
+    const ActT* __restrict__ alpha,
     const float* __restrict__ decay,
     const float* __restrict__ bias,
     const int* __restrict__ metadata,
@@ -757,22 +993,23 @@ __global__ void rec_delta_scan(
         const int64_t out_idx = (static_cast<int64_t>(head) * lanes + lane) * dim + v_col;
         if (lane >= count || base + lane + offset < 0) {
             if (tid == 0) {
-                out[out_idx] = 0.0f;
+                act_store(out, out_idx, 0.0f);
             }
             continue;
         }
-        const float* q_ptr = qkv + (static_cast<int64_t>(lane) * qkv_stride + key) * dim;
-        const float* k_ptr = qkv + (static_cast<int64_t>(lane) * qkv_stride + kh + key) * dim;
-        const float v_val = qkv[(static_cast<int64_t>(lane) * qkv_stride + 2 * kh + head) * dim + v_col];
+        const ActT* q_ptr = qkv + (static_cast<int64_t>(lane) * qkv_stride + key) * dim;
+        const ActT* k_ptr = qkv + (static_cast<int64_t>(lane) * qkv_stride + kh + key) * dim;
+        const float v_val =
+            act_load(qkv, (static_cast<int64_t>(lane) * qkv_stride + 2 * kh + head) * dim + v_col);
         float q_reg[MAX_K_CHUNKS];
         float k_reg[MAX_K_CHUNKS];
         load_qk_norm(q_ptr, k_ptr, dim, tid, q_reg, k_reg);
         const int64_t param_idx = static_cast<int64_t>(lane) * vh + head;
-        const float bt = 1.0f / (1.0f + expf(-beta[param_idx]));
-        const float dec = compute_decay(alpha[param_idx], head_bias, rate_log);
+        const float bt = 1.0f / (1.0f + expf(-act_load(beta, param_idx)));
+        const float dec = compute_decay(act_load(alpha, param_idx), head_bias, rate_log);
         const float out_val = delta_column_update(s_reg, q_reg, k_reg, v_val, bt, dec, dim, tid);
         if (tid == 0) {
-            out[out_idx] = out_val;
+            act_store(out, out_idx, out_val);
         }
     }
 
@@ -784,10 +1021,11 @@ __global__ void rec_delta_scan(
     }
 }
 
-__global__ void rec_chunk_normalize(
+template <typename ActT>
+__device__ __forceinline__ void rec_chunk_normalize_impl(
     uint16_t* __restrict__ queries,
     uint16_t* __restrict__ keys,
-    const float* __restrict__ qkv,
+    const ActT* __restrict__ qkv,
     const int* __restrict__ metadata,
     int kh,
     int vh,
@@ -816,8 +1054,8 @@ __global__ void rec_chunk_normalize(
         return;
     }
     const int qkv_stride = 2 * kh + vh;
-    const float* q_src = qkv + (static_cast<int64_t>(row) * qkv_stride + key) * dim;
-    const float* k_src = qkv + (static_cast<int64_t>(row) * qkv_stride + kh + key) * dim;
+    const ActT* q_src = qkv + (static_cast<int64_t>(row) * qkv_stride + key) * dim;
+    const ActT* k_src = qkv + (static_cast<int64_t>(row) * qkv_stride + kh + key) * dim;
     float q_reg[MAX_K_CHUNKS];
     float k_reg[MAX_K_CHUNKS];
     load_qk_norm(q_src, k_src, dim, tid, q_reg, k_reg);
@@ -830,12 +1068,197 @@ __global__ void rec_chunk_normalize(
     }
 }
 
-__global__ void __launch_bounds__(CHUNK_PREPARE_THREADS, 2) rec_chunk_prepare(
+}  // namespace
+
+extern "C" {
+
+__global__ void rec_delta_step(
+    float* __restrict__ out,
+    void* __restrict__ state,
+    void* __restrict__ snapshot,
+    const float* __restrict__ qkv,
+    const float* __restrict__ beta,
+    const float* __restrict__ alpha,
+    const float* __restrict__ decay,
+    const float* __restrict__ bias,
+    const int* __restrict__ metadata,
+    int kh,
+    int vh,
+    int key_run,
+    int dim,
+    int blocks,
+    int state_is_bf16) {
+    rec_delta_step_impl(out, state, snapshot, qkv, beta, alpha, decay, bias, metadata, kh, vh, key_run, dim, blocks, state_is_bf16);
+}
+
+__global__ void rec_delta_step_bf16(
+    uint16_t* __restrict__ out,
+    void* __restrict__ state,
+    void* __restrict__ snapshot,
+    const uint16_t* __restrict__ qkv,
+    const uint16_t* __restrict__ beta,
+    const uint16_t* __restrict__ alpha,
+    const float* __restrict__ decay,
+    const float* __restrict__ bias,
+    const int* __restrict__ metadata,
+    int kh,
+    int vh,
+    int key_run,
+    int dim,
+    int blocks,
+    int state_is_bf16) {
+    rec_delta_step_impl(out, state, snapshot, qkv, beta, alpha, decay, bias, metadata, kh, vh, key_run, dim, blocks, state_is_bf16);
+}
+
+__global__ void rec_normalize(
+    float* __restrict__ normalized,
+    const float* __restrict__ qkv,
+    int lanes,
+    int kh,
+    int vh,
+    int dim) {
+    rec_normalize_impl(normalized, qkv, lanes, kh, vh, dim);
+}
+
+__global__ void rec_normalize_bf16(
+    float* __restrict__ normalized,
+    const uint16_t* __restrict__ qkv,
+    int lanes,
+    int kh,
+    int vh,
+    int dim) {
+    rec_normalize_impl(normalized, qkv, lanes, kh, vh, dim);
+}
+
+__global__ void rec_gates(
+    float* __restrict__ betas,
+    float* __restrict__ decays,
+    const float* __restrict__ beta,
+    const float* __restrict__ alpha,
+    const float* __restrict__ decay,
+    const float* __restrict__ bias,
+    int lanes,
+    int vh) {
+    rec_gates_impl(betas, decays, beta, alpha, decay, bias, lanes, vh);
+}
+
+__global__ void rec_gates_bf16(
+    float* __restrict__ betas,
+    float* __restrict__ decays,
+    const uint16_t* __restrict__ beta,
+    const uint16_t* __restrict__ alpha,
+    const float* __restrict__ decay,
+    const float* __restrict__ bias,
+    int lanes,
+    int vh) {
+    rec_gates_impl(betas, decays, beta, alpha, decay, bias, lanes, vh);
+}
+
+__global__ void rec_delta_prepared(
+    void* __restrict__ state,
+    float* __restrict__ out,
+    const float* __restrict__ qkv,
+    const float* __restrict__ normalized,
+    const float* __restrict__ betas,
+    const float* __restrict__ decays,
+    const int* __restrict__ metadata,
+    int kh,
+    int vh,
+    int key_run,
+    int dim,
+    int lanes,
+    int state_is_bf16) {
+    rec_delta_prepared_impl(state, out, qkv, normalized, betas, decays, metadata, kh, vh, key_run, dim, lanes, state_is_bf16);
+}
+
+__global__ void rec_delta_prepared_bf16(
+    void* __restrict__ state,
+    float* __restrict__ out,
+    const uint16_t* __restrict__ qkv,
+    const float* __restrict__ normalized,
+    const float* __restrict__ betas,
+    const float* __restrict__ decays,
+    const int* __restrict__ metadata,
+    int kh,
+    int vh,
+    int key_run,
+    int dim,
+    int lanes,
+    int state_is_bf16) {
+    rec_delta_prepared_impl(state, out, qkv, normalized, betas, decays, metadata, kh, vh, key_run, dim, lanes, state_is_bf16);
+}
+
+__global__ void rec_delta_scan(
+    void* __restrict__ state,
+    float* __restrict__ out,
+    const float* __restrict__ qkv,
+    const float* __restrict__ beta,
+    const float* __restrict__ alpha,
+    const float* __restrict__ decay,
+    const float* __restrict__ bias,
+    const int* __restrict__ metadata,
+    int kh,
+    int vh,
+    int key_run,
+    int dim,
+    int lanes,
+    int state_is_bf16) {
+    rec_delta_scan_impl(state, out, qkv, beta, alpha, decay, bias, metadata, kh, vh, key_run, dim, lanes, state_is_bf16);
+}
+
+__global__ void rec_delta_scan_bf16(
+    void* __restrict__ state,
+    float* __restrict__ out,
+    const uint16_t* __restrict__ qkv,
+    const uint16_t* __restrict__ beta,
+    const uint16_t* __restrict__ alpha,
+    const float* __restrict__ decay,
+    const float* __restrict__ bias,
+    const int* __restrict__ metadata,
+    int kh,
+    int vh,
+    int key_run,
+    int dim,
+    int lanes,
+    int state_is_bf16) {
+    rec_delta_scan_impl(state, out, qkv, beta, alpha, decay, bias, metadata, kh, vh, key_run, dim, lanes, state_is_bf16);
+}
+
+__global__ void rec_chunk_normalize(
+    uint16_t* __restrict__ queries,
+    uint16_t* __restrict__ keys,
+    const float* __restrict__ qkv,
+    const int* __restrict__ metadata,
+    int kh,
+    int vh,
+    int dim,
+    int lanes) {
+    rec_chunk_normalize_impl(queries, keys, qkv, metadata, kh, vh, dim, lanes);
+}
+
+__global__ void rec_chunk_normalize_bf16(
+    uint16_t* __restrict__ queries,
+    uint16_t* __restrict__ keys,
+    const uint16_t* __restrict__ qkv,
+    const int* __restrict__ metadata,
+    int kh,
+    int vh,
+    int dim,
+    int lanes) {
+    rec_chunk_normalize_impl(queries, keys, qkv, metadata, kh, vh, dim, lanes);
+}
+
+}  // extern "C"
+
+namespace {
+
+template <typename ActT>
+__device__ __forceinline__ void rec_chunk_prepare_impl(
     uint16_t* __restrict__ u,
     uint16_t* __restrict__ w,
     uint16_t* __restrict__ p,
     float* __restrict__ cumulative,
-    const float* __restrict__ qkv,
+    const ActT* __restrict__ qkv,
     const uint16_t* __restrict__ queries,
     const uint16_t* __restrict__ keys,
     const float* __restrict__ betas,
@@ -898,8 +1321,10 @@ __global__ void __launch_bounds__(CHUNK_PREPARE_THREADS, 2) rec_chunk_prepare(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     {
         constexpr int PREP_D_SLICE = 64;
-        float acc_kk[8][4] = {};
-        float acc_qk[8][4] = {};
+        constexpr int MAX_PREP_NT = MAX_CHUNK / 8;
+        float acc_kk[MAX_PREP_NT][4] = {};
+        float acc_qk[MAX_PREP_NT][4] = {};
+        #pragma unroll 1
         for (int d_beg = 0; d_beg < dim; d_beg += PREP_D_SLICE) {
             const int total = MAX_CHUNK * PREP_D_SLICE;
             for (int idx = tid; idx < total; idx += CHUNK_PREPARE_THREADS) {
@@ -920,6 +1345,7 @@ __global__ void __launch_bounds__(CHUNK_PREPARE_THREADS, 2) rec_chunk_prepare(
             if (i_beg < c_len) {
                 const int k_iters = min(PREP_D_SLICE, dim - d_beg);
                 const int num_nt = min(warp * 2 + 2, (c_len + 7) / 8);
+                #pragma unroll 1
                 for (int ks = 0; ks < k_iters; ks += 16) {
                     uint32_t a_k[4];
                     uint32_t a_q[4];
@@ -927,13 +1353,16 @@ __global__ void __launch_bounds__(CHUNK_PREPARE_THREADS, 2) rec_chunk_prepare(
                     const int sm_c = ks + ((lane >> 4) * 8);
                     ldmatrix_x4(a_k, cvta_shared_u32(&work.qk.k[sm_r][sm_c]));
                     ldmatrix_x4(a_q, cvta_shared_u32(&work.qk.q[sm_r][sm_c]));
-                    for (int nt = 0; nt < num_nt; ++nt) {
-                        uint32_t b_k[2];
-                        const int b_r = nt * 8 + (lane & 7);
-                        const int b_c = ks + (((lane >> 3) & 1) * 8);
-                        ldmatrix_x2(b_k, cvta_shared_u32(&work.qk.k[b_r][b_c]));
-                        mma_bf16_m16n8k16(acc_kk[nt], a_k, b_k);
-                        mma_bf16_m16n8k16(acc_qk[nt], a_q, b_k);
+                    #pragma unroll
+                    for (int nt = 0; nt < MAX_PREP_NT; ++nt) {
+                        if (nt < num_nt) {
+                            uint32_t b_k[2];
+                            const int b_r = nt * 8 + (lane & 7);
+                            const int b_c = ks + (((lane >> 3) & 1) * 8);
+                            ldmatrix_x2(b_k, cvta_shared_u32(&work.qk.k[b_r][b_c]));
+                            mma_bf16_m16n8k16(acc_kk[nt], a_k, b_k);
+                            mma_bf16_m16n8k16(acc_qk[nt], a_q, b_k);
+                        }
                     }
                 }
             }
@@ -944,64 +1373,67 @@ __global__ void __launch_bounds__(CHUNK_PREPARE_THREADS, 2) rec_chunk_prepare(
         const int i_lo = warp * 16 + group;
         const int i_hi = i_lo + 8;
         const int total_nt = (chunk + 7) / 8;
-        for (int nt = 0; nt < total_nt; ++nt) {
-            const int j0 = nt * 8 + col_pair;
-            const int j1 = j0 + 1;
-            const bool emit_nt = nt <= (warp * 2 + 1);
-            if (i_lo < c_len) {
-                const float g_i = s_g[i_lo];
-                const float b_i = s_b[i_lo];
-                const int a_row = i_lo * (i_lo - 1) / 2;
-                const int64_t p_base = (static_cast<int64_t>(head) * lanes + row_beg + i_lo) * chunk;
-                if (j0 < chunk) {
-                    float p0 = 0.0f;
-                    if (emit_nt && j0 <= i_lo) {
-                        const float rel = expf(g_i - s_g[j0]);
-                        if (i_lo > j0) {
-                            s_a[a_row + j0] = acc_kk[nt][0] * rel * b_i;
+        #pragma unroll
+        for (int nt = 0; nt < MAX_PREP_NT; ++nt) {
+            if (nt < total_nt) {
+                const int j0 = nt * 8 + col_pair;
+                const int j1 = j0 + 1;
+                const bool emit_nt = nt <= (warp * 2 + 1);
+                if (i_lo < c_len) {
+                    const float g_i = s_g[i_lo];
+                    const float b_i = s_b[i_lo];
+                    const int a_row = i_lo * (i_lo - 1) / 2;
+                    const int64_t p_base = (static_cast<int64_t>(head) * lanes + row_beg + i_lo) * chunk;
+                    if (j0 < chunk) {
+                        float p0 = 0.0f;
+                        if (emit_nt && j0 <= i_lo) {
+                            const float rel = expf(g_i - s_g[j0]);
+                            if (i_lo > j0) {
+                                s_a[a_row + j0] = acc_kk[nt][0] * rel * b_i;
+                            }
+                            p0 = acc_qk[nt][0] * rel;
                         }
-                        p0 = acc_qk[nt][0] * rel;
+                        bf16_store(p, p_base + j0, p0);
                     }
-                    bf16_store(p, p_base + j0, p0);
+                    if (j1 < chunk) {
+                        float p1 = 0.0f;
+                        if (emit_nt && j1 <= i_lo) {
+                            const float rel = expf(g_i - s_g[j1]);
+                            if (i_lo > j1) {
+                                s_a[a_row + j1] = acc_kk[nt][1] * rel * b_i;
+                            }
+                            p1 = acc_qk[nt][1] * rel;
+                        }
+                        bf16_store(p, p_base + j1, p1);
+                    }
                 }
-                if (j1 < chunk) {
-                    float p1 = 0.0f;
-                    if (emit_nt && j1 <= i_lo) {
-                        const float rel = expf(g_i - s_g[j1]);
-                        if (i_lo > j1) {
-                            s_a[a_row + j1] = acc_kk[nt][1] * rel * b_i;
+                if (i_hi < c_len) {
+                    const float g_i = s_g[i_hi];
+                    const float b_i = s_b[i_hi];
+                    const int a_row = i_hi * (i_hi - 1) / 2;
+                    const int64_t p_base = (static_cast<int64_t>(head) * lanes + row_beg + i_hi) * chunk;
+                    if (j0 < chunk) {
+                        float p2 = 0.0f;
+                        if (emit_nt && j0 <= i_hi) {
+                            const float rel = expf(g_i - s_g[j0]);
+                            if (i_hi > j0) {
+                                s_a[a_row + j0] = acc_kk[nt][2] * rel * b_i;
+                            }
+                            p2 = acc_qk[nt][2] * rel;
                         }
-                        p1 = acc_qk[nt][1] * rel;
+                        bf16_store(p, p_base + j0, p2);
                     }
-                    bf16_store(p, p_base + j1, p1);
-                }
-            }
-            if (i_hi < c_len) {
-                const float g_i = s_g[i_hi];
-                const float b_i = s_b[i_hi];
-                const int a_row = i_hi * (i_hi - 1) / 2;
-                const int64_t p_base = (static_cast<int64_t>(head) * lanes + row_beg + i_hi) * chunk;
-                if (j0 < chunk) {
-                    float p2 = 0.0f;
-                    if (emit_nt && j0 <= i_hi) {
-                        const float rel = expf(g_i - s_g[j0]);
-                        if (i_hi > j0) {
-                            s_a[a_row + j0] = acc_kk[nt][2] * rel * b_i;
+                    if (j1 < chunk) {
+                        float p3 = 0.0f;
+                        if (emit_nt && j1 <= i_hi) {
+                            const float rel = expf(g_i - s_g[j1]);
+                            if (i_hi > j1) {
+                                s_a[a_row + j1] = acc_kk[nt][3] * rel * b_i;
+                            }
+                            p3 = acc_qk[nt][3] * rel;
                         }
-                        p2 = acc_qk[nt][2] * rel;
+                        bf16_store(p, p_base + j1, p3);
                     }
-                    bf16_store(p, p_base + j0, p2);
-                }
-                if (j1 < chunk) {
-                    float p3 = 0.0f;
-                    if (emit_nt && j1 <= i_hi) {
-                        const float rel = expf(g_i - s_g[j1]);
-                        if (i_hi > j1) {
-                            s_a[a_row + j1] = acc_kk[nt][3] * rel * b_i;
-                        }
-                        p3 = acc_qk[nt][3] * rel;
-                    }
-                    bf16_store(p, p_base + j1, p3);
                 }
             }
         }
@@ -1059,7 +1491,7 @@ __global__ void __launch_bounds__(CHUNK_PREPARE_THREADS, 2) rec_chunk_prepare(
             const int lane_i = row_beg + i;
             const bool active = (lane_i < count) && (base + lane_i + offset >= 0);
             const float v_raw =
-                active ? qkv[(static_cast<int64_t>(lane_i) * qkv_stride + 2 * kh + head) * dim + d]
+                active ? act_load(qkv, (static_cast<int64_t>(lane_i) * qkv_stride + 2 * kh + head) * dim + d)
                        : 0.0f;
             float u_val = s_b[i] * v_raw;
             const int a_row = i * (i - 1) / 2;
@@ -1086,6 +1518,50 @@ __global__ void __launch_bounds__(CHUNK_PREPARE_THREADS, 2) rec_chunk_prepare(
             bf16_store(w, dst, w_val);
         }
     }
+}
+
+}  // namespace
+
+extern "C" {
+
+__global__ void __launch_bounds__(CHUNK_PREPARE_THREADS, 2) rec_chunk_prepare(
+    uint16_t* __restrict__ u,
+    uint16_t* __restrict__ w,
+    uint16_t* __restrict__ p,
+    float* __restrict__ cumulative,
+    const float* __restrict__ qkv,
+    const uint16_t* __restrict__ queries,
+    const uint16_t* __restrict__ keys,
+    const float* __restrict__ betas,
+    const float* __restrict__ decays,
+    const int* __restrict__ metadata,
+    int kh,
+    int vh,
+    int key_run,
+    int dim,
+    int lanes,
+    int chunk) {
+    rec_chunk_prepare_impl(u, w, p, cumulative, qkv, queries, keys, betas, decays, metadata, kh, vh, key_run, dim, lanes, chunk);
+}
+
+__global__ void __launch_bounds__(CHUNK_PREPARE_THREADS, 2) rec_chunk_prepare_bf16(
+    uint16_t* __restrict__ u,
+    uint16_t* __restrict__ w,
+    uint16_t* __restrict__ p,
+    float* __restrict__ cumulative,
+    const uint16_t* __restrict__ qkv,
+    const uint16_t* __restrict__ queries,
+    const uint16_t* __restrict__ keys,
+    const float* __restrict__ betas,
+    const float* __restrict__ decays,
+    const int* __restrict__ metadata,
+    int kh,
+    int vh,
+    int key_run,
+    int dim,
+    int lanes,
+    int chunk) {
+    rec_chunk_prepare_impl(u, w, p, cumulative, qkv, queries, keys, betas, decays, metadata, kh, vh, key_run, dim, lanes, chunk);
 }
 
 __global__ void __launch_bounds__(128, 2) rec_chunk_scan_mma(
@@ -1626,8 +2102,13 @@ __global__ void __launch_bounds__(CHUNK_SCAN_THREADS, 1) rec_chunk_scan(
     }
 }
 
-__global__ void rec_transpose(
-    float* __restrict__ out,
+}  // extern "C"
+
+namespace {
+
+template <typename ActT>
+__device__ __forceinline__ void rec_transpose_impl(
+    ActT* __restrict__ out,
     const float* __restrict__ scratch,
     int lanes,
     int vh,
@@ -1642,7 +2123,161 @@ __global__ void rec_transpose(
     const int64_t lh = idx / dim;
     const int head = static_cast<int>(lh % vh);
     const int lane = static_cast<int>(lh / vh);
-    out[idx] = scratch[(static_cast<int64_t>(head) * lanes + lane) * dim + d];
+    act_store(out, idx, scratch[(static_cast<int64_t>(head) * lanes + lane) * dim + d]);
+}
+
+template <typename ActT>
+__device__ __forceinline__ void rec_delta_verify_fused_impl(
+    ActT* __restrict__ out0,
+    ActT* __restrict__ out1,
+    ActT* __restrict__ out2,
+    const void* __restrict__ state,
+    const ActT* __restrict__ qkv0,
+    const ActT* __restrict__ qkv1,
+    const ActT* __restrict__ qkv2,
+    const ActT* __restrict__ b0,
+    const ActT* __restrict__ b1,
+    const ActT* __restrict__ b2,
+    const ActT* __restrict__ a0,
+    const ActT* __restrict__ a1,
+    const ActT* __restrict__ a2,
+    const float* __restrict__ decay,
+    const float* __restrict__ bias,
+    const int* __restrict__ m0,
+    const int* __restrict__ m1,
+    const int* __restrict__ m2,
+    int kh,
+    int vh,
+    int key_run,
+    int dim,
+    int state_is_bf16) {
+    const int head = static_cast<int>(blockIdx.x);
+    const int v_col = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (head >= vh || v_col >= dim) {
+        return;
+    }
+    const int key = (head / key_run) % kh;
+    const int k_chunks = (dim + WARP_SIZE - 1) / WARP_SIZE;
+    const int64_t st_base = static_cast<int64_t>(head) * dim * dim + v_col;
+    float s_reg[MAX_K_CHUNKS];
+    for (int i = 0; i < k_chunks; ++i) {
+        const int d = i * WARP_SIZE + tid;
+        s_reg[i] = (d < dim) ? state_load(state, st_base + static_cast<int64_t>(d) * dim, state_is_bf16) : 0.0f;
+    }
+    const ActT* qkvs[3] = {qkv0, qkv1, qkv2};
+    const ActT* bs[3] = {b0, b1, b2};
+    const ActT* as[3] = {a0, a1, a2};
+    const int* ms[3] = {m0, m1, m2};
+    ActT* outs[3] = {out0, out1, out2};
+    const float rate_log = decay[head];
+    const float head_bias = bias[head];
+    const int64_t out_idx = static_cast<int64_t>(head) * dim + v_col;
+    for (int lane = 0; lane < 3; ++lane) {
+        if (ms[lane][2] < 0) {
+            if (tid == 0) {
+                act_store(outs[lane], out_idx, 0.0f);
+            }
+            continue;
+        }
+        float q_reg[MAX_K_CHUNKS];
+        float k_reg[MAX_K_CHUNKS];
+        load_qk_norm(qkvs[lane] + static_cast<int64_t>(key) * dim,
+                     qkvs[lane] + static_cast<int64_t>(kh + key) * dim,
+                     dim, tid, q_reg, k_reg);
+        const float v_val = act_load(qkvs[lane], static_cast<int64_t>(2 * kh + head) * dim + v_col);
+        const float bt = 1.0f / (1.0f + expf(-act_load(bs[lane], head)));
+        const float dec = compute_decay(act_load(as[lane], head), head_bias, rate_log);
+        const float out_val = delta_column_update(s_reg, q_reg, k_reg, v_val, bt, dec, dim, tid);
+        if (tid == 0) {
+            act_store(outs[lane], out_idx, out_val);
+        }
+    }
+}
+
+template <typename ActT>
+__device__ __forceinline__ void rec_delta_verify_pool_impl(
+    ActT* __restrict__ out,
+    const void* __restrict__ state,
+    const ActT* __restrict__ qkv,
+    const ActT* __restrict__ beta,
+    const ActT* __restrict__ alpha,
+    const float* __restrict__ parameters,
+    const int* __restrict__ metadata,
+    int slots,
+    int lanes,
+    int kh,
+    int vh,
+    int key_run,
+    int dim,
+    int fields,
+    int state_is_bf16) {
+    const int sh = static_cast<int>(blockIdx.x);
+    const int v_col = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int slot = sh / vh;
+    const int head = sh % vh;
+    if (slot >= slots || v_col >= dim) {
+        return;
+    }
+    const int key = (head / key_run) % kh;
+    const int qkv_stride = 2 * kh + vh;
+    const int out_stride = vh * dim;
+    const int k_chunks = (dim + WARP_SIZE - 1) / WARP_SIZE;
+    const int64_t st_base = static_cast<int64_t>(sh) * dim * dim + v_col;
+    const float rate_log = parameters[head];
+    const float head_bias = parameters[vh + head];
+
+    float s_reg[MAX_K_CHUNKS];
+    for (int i = 0; i < k_chunks; ++i) {
+        const int d = i * WARP_SIZE + tid;
+        s_reg[i] = (d < dim) ? state_load(state, st_base + static_cast<int64_t>(d) * dim, state_is_bf16) : 0.0f;
+    }
+
+    for (int lane = 0; lane < lanes; ++lane) {
+        const int row = slot * lanes + lane;
+        const int64_t out_idx = static_cast<int64_t>(row) * out_stride + static_cast<int64_t>(head) * dim + v_col;
+        if (metadata[static_cast<int64_t>(row) * fields + 2] < 0) {
+            if (tid == 0) {
+                act_store(out, out_idx, 0.0f);
+            }
+            continue;
+        }
+        const int64_t base = static_cast<int64_t>(row) * qkv_stride;
+        float q_reg[MAX_K_CHUNKS];
+        float k_reg[MAX_K_CHUNKS];
+        load_qk_norm(qkv + (base + key) * dim, qkv + (base + kh + key) * dim, dim, tid, q_reg, k_reg);
+        const float v_val = act_load(qkv, (base + 2 * kh + head) * dim + v_col);
+        const int64_t p_idx = static_cast<int64_t>(row) * vh + head;
+        const float bt = 1.0f / (1.0f + expf(-act_load(beta, p_idx)));
+        const float dec = compute_decay(act_load(alpha, p_idx), head_bias, rate_log);
+        const float out_val = delta_column_update(s_reg, q_reg, k_reg, v_val, bt, dec, dim, tid);
+        if (tid == 0) {
+            act_store(out, out_idx, out_val);
+        }
+    }
+}
+
+}  // namespace
+
+extern "C" {
+
+__global__ void rec_transpose(
+    float* __restrict__ out,
+    const float* __restrict__ scratch,
+    int lanes,
+    int vh,
+    int dim) {
+    rec_transpose_impl(out, scratch, lanes, vh, dim);
+}
+
+__global__ void rec_transpose_bf16(
+    uint16_t* __restrict__ out,
+    const float* __restrict__ scratch,
+    int lanes,
+    int vh,
+    int dim) {
+    rec_transpose_impl(out, scratch, lanes, vh, dim);
 }
 
 __global__ void rec_delta_verify_fused(
@@ -1669,48 +2304,34 @@ __global__ void rec_delta_verify_fused(
     int key_run,
     int dim,
     int state_is_bf16) {
-    const int head = static_cast<int>(blockIdx.x);
-    const int v_col = static_cast<int>(blockIdx.y);
-    const int tid = static_cast<int>(threadIdx.x);
-    if (head >= vh || v_col >= dim) {
-        return;
-    }
-    const int key = (head / key_run) % kh;
-    const int k_chunks = (dim + WARP_SIZE - 1) / WARP_SIZE;
-    const int64_t st_base = static_cast<int64_t>(head) * dim * dim + v_col;
-    float s_reg[MAX_K_CHUNKS];
-    for (int i = 0; i < k_chunks; ++i) {
-        const int d = i * WARP_SIZE + tid;
-        s_reg[i] = (d < dim) ? state_load(state, st_base + static_cast<int64_t>(d) * dim, state_is_bf16) : 0.0f;
-    }
-    const float* qkvs[3] = {qkv0, qkv1, qkv2};
-    const float* bs[3] = {b0, b1, b2};
-    const float* as[3] = {a0, a1, a2};
-    const int* ms[3] = {m0, m1, m2};
-    float* outs[3] = {out0, out1, out2};
-    const float rate_log = decay[head];
-    const float head_bias = bias[head];
-    const int64_t out_idx = static_cast<int64_t>(head) * dim + v_col;
-    for (int lane = 0; lane < 3; ++lane) {
-        if (ms[lane][2] < 0) {
-            if (tid == 0) {
-                outs[lane][out_idx] = 0.0f;
-            }
-            continue;
-        }
-        float q_reg[MAX_K_CHUNKS];
-        float k_reg[MAX_K_CHUNKS];
-        load_qk_norm(qkvs[lane] + static_cast<int64_t>(key) * dim,
-                     qkvs[lane] + static_cast<int64_t>(kh + key) * dim,
-                     dim, tid, q_reg, k_reg);
-        const float v_val = qkvs[lane][static_cast<int64_t>(2 * kh + head) * dim + v_col];
-        const float bt = 1.0f / (1.0f + expf(-bs[lane][head]));
-        const float dec = compute_decay(as[lane][head], head_bias, rate_log);
-        const float out_val = delta_column_update(s_reg, q_reg, k_reg, v_val, bt, dec, dim, tid);
-        if (tid == 0) {
-            outs[lane][out_idx] = out_val;
-        }
-    }
+    rec_delta_verify_fused_impl(out0, out1, out2, state, qkv0, qkv1, qkv2, b0, b1, b2, a0, a1, a2, decay, bias, m0, m1, m2, kh, vh, key_run, dim, state_is_bf16);
+}
+
+__global__ void rec_delta_verify_fused_bf16(
+    uint16_t* __restrict__ out0,
+    uint16_t* __restrict__ out1,
+    uint16_t* __restrict__ out2,
+    const void* __restrict__ state,
+    const uint16_t* __restrict__ qkv0,
+    const uint16_t* __restrict__ qkv1,
+    const uint16_t* __restrict__ qkv2,
+    const uint16_t* __restrict__ b0,
+    const uint16_t* __restrict__ b1,
+    const uint16_t* __restrict__ b2,
+    const uint16_t* __restrict__ a0,
+    const uint16_t* __restrict__ a1,
+    const uint16_t* __restrict__ a2,
+    const float* __restrict__ decay,
+    const float* __restrict__ bias,
+    const int* __restrict__ m0,
+    const int* __restrict__ m1,
+    const int* __restrict__ m2,
+    int kh,
+    int vh,
+    int key_run,
+    int dim,
+    int state_is_bf16) {
+    rec_delta_verify_fused_impl(out0, out1, out2, state, qkv0, qkv1, qkv2, b0, b1, b2, a0, a1, a2, decay, bias, m0, m1, m2, kh, vh, key_run, dim, state_is_bf16);
 }
 
 __global__ void rec_delta_commit_fused(
@@ -1796,50 +2417,26 @@ __global__ void rec_delta_verify_pool(
     int dim,
     int fields,
     int state_is_bf16) {
-    const int sh = static_cast<int>(blockIdx.x);
-    const int v_col = static_cast<int>(blockIdx.y);
-    const int tid = static_cast<int>(threadIdx.x);
-    const int slot = sh / vh;
-    const int head = sh % vh;
-    if (slot >= slots || v_col >= dim) {
-        return;
-    }
-    const int key = (head / key_run) % kh;
-    const int qkv_stride = 2 * kh + vh;
-    const int out_stride = vh * dim;
-    const int k_chunks = (dim + WARP_SIZE - 1) / WARP_SIZE;
-    const int64_t st_base = static_cast<int64_t>(sh) * dim * dim + v_col;
-    const float rate_log = parameters[head];
-    const float head_bias = parameters[vh + head];
+    rec_delta_verify_pool_impl(out, state, qkv, beta, alpha, parameters, metadata, slots, lanes, kh, vh, key_run, dim, fields, state_is_bf16);
+}
 
-    float s_reg[MAX_K_CHUNKS];
-    for (int i = 0; i < k_chunks; ++i) {
-        const int d = i * WARP_SIZE + tid;
-        s_reg[i] = (d < dim) ? state_load(state, st_base + static_cast<int64_t>(d) * dim, state_is_bf16) : 0.0f;
-    }
-
-    for (int lane = 0; lane < lanes; ++lane) {
-        const int row = slot * lanes + lane;
-        const int64_t out_idx = static_cast<int64_t>(row) * out_stride + static_cast<int64_t>(head) * dim + v_col;
-        if (metadata[static_cast<int64_t>(row) * fields + 2] < 0) {
-            if (tid == 0) {
-                out[out_idx] = 0.0f;
-            }
-            continue;
-        }
-        const int64_t base = static_cast<int64_t>(row) * qkv_stride;
-        float q_reg[MAX_K_CHUNKS];
-        float k_reg[MAX_K_CHUNKS];
-        load_qk_norm(qkv + (base + key) * dim, qkv + (base + kh + key) * dim, dim, tid, q_reg, k_reg);
-        const float v_val = qkv[(base + 2 * kh + head) * dim + v_col];
-        const int64_t p_idx = static_cast<int64_t>(row) * vh + head;
-        const float bt = 1.0f / (1.0f + expf(-beta[p_idx]));
-        const float dec = compute_decay(alpha[p_idx], head_bias, rate_log);
-        const float out_val = delta_column_update(s_reg, q_reg, k_reg, v_val, bt, dec, dim, tid);
-        if (tid == 0) {
-            out[out_idx] = out_val;
-        }
-    }
+__global__ void rec_delta_verify_pool_bf16(
+    uint16_t* __restrict__ out,
+    const void* __restrict__ state,
+    const uint16_t* __restrict__ qkv,
+    const uint16_t* __restrict__ beta,
+    const uint16_t* __restrict__ alpha,
+    const float* __restrict__ parameters,
+    const int* __restrict__ metadata,
+    int slots,
+    int lanes,
+    int kh,
+    int vh,
+    int key_run,
+    int dim,
+    int fields,
+    int state_is_bf16) {
+    rec_delta_verify_pool_impl(out, state, qkv, beta, alpha, parameters, metadata, slots, lanes, kh, vh, key_run, dim, fields, state_is_bf16);
 }
 
 __global__ void rec_delta_commit_pool(

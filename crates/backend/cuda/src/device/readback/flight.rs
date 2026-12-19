@@ -152,15 +152,19 @@ impl<T: DType + DeviceCopy> Readbacks<T> {
 }
 
 impl Readbacks<f32> {
-    pub(crate) fn submit_with_tokens<U: DType + DeviceCopy>(
+    pub(crate) fn submit_with_tokens_and_middle<U: DType + DeviceCopy>(
         &mut self,
         device: &CudaDevice,
         graph: &Graph,
+        middle: Option<&Graph>,
         sources: &[Option<ReadbackSource>],
         tail: (&Graph, &mut Readbacks<U>, Allocation<U>),
     ) -> Result<()> {
         let (selector, tokens, tensor) = tail;
         self.validate_submit(device, graph)?;
+        if let Some(middle) = middle {
+            self.validate_submit(device, middle)?;
+        }
         tokens.validate_submit(device, selector)?;
         let token_sources = [Some(ReadbackSource::all(&tensor))];
         let bytes = self
@@ -179,9 +183,11 @@ impl Readbacks<f32> {
         let token_copies = tokens.copies(&token_sources)?;
         tokens.poisoned = true;
         self.start(
-            device
-                .tile()
-                .replay_pair_and_read_back((graph, selector), copies, token_copies),
+            device.tile().replay_pair_with_tail_and_read_back(
+                (graph, middle, selector),
+                copies,
+                token_copies,
+            ),
             sources,
         )?;
         self.flight
@@ -263,11 +269,18 @@ impl Readbacks<f32> {
         &mut self,
         device: &CudaDevice,
         graph: &Graph,
+        middle: Option<&Graph>,
         sources: &[Option<ReadbackSource>],
         tail: (&Graph, &mut Readbacks<U>, Allocation<U>),
     ) -> Result<(Rows<f32>, Rows<U>)> {
         let (selector, tokens, tensor) = tail;
-        self.submit_with_tokens(device, graph, sources, (selector, tokens, tensor))?;
+        self.submit_with_tokens_and_middle(
+            device,
+            graph,
+            middle,
+            sources,
+            (selector, tokens, tensor),
+        )?;
         poll_fn(|context| match self.poll_tokens_with(tokens, context) {
             Ok(Some(rows)) => Poll::Ready(Ok(rows)),
             Ok(None) => Poll::Pending,

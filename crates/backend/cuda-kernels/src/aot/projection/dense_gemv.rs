@@ -9,9 +9,9 @@ use super::super::runtime::Argument;
 use crate::contract::buffer::{Bf16, Buffer};
 use crate::contract::grouped_int::{GROUPED_INT_TILE_ROWS, GroupedIntLayout};
 use crate::contract::kernels::{
-    DenseSegment, LMHEAD_MAX_BATCH_ROWS, LMHEAD_MAX_SURVIVORS, LMHEAD_MAX_TOPK, LMHEAD_TOP_BLOCKS,
-    LmHeadExactScratch, LmHeadIndexBuffers, LmHeadTopKBuffers, MAX_DENSE_SEGMENT_ROWS,
-    MAX_DENSE_SEGMENTS, SegmentInput, SegmentWeight,
+    DenseBf16Segment, DenseSegment, LMHEAD_MAX_BATCH_ROWS, LMHEAD_MAX_SURVIVORS, LMHEAD_MAX_TOPK,
+    LMHEAD_TOP_BLOCKS, LmHeadExactScratch, LmHeadIndexBuffers, LmHeadTopKBuffers,
+    MAX_DENSE_SEGMENT_ROWS, MAX_DENSE_SEGMENTS, SegmentBf16Input, SegmentInput, SegmentWeight,
 };
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
@@ -55,7 +55,11 @@ const MMA_LAST_BLOCK_COUNTERS: usize = 2048;
 const MMA_SPLIT_LEADING_ARGUMENTS: usize = 3;
 const MMA_LAST_BLOCK_LEADING_ARGUMENTS: usize = 4;
 const MMA_REDUCE_LEADING_ARGUMENTS: usize = 5;
+const MMA_REDUCE_BF16_LEADING_ARGUMENTS: usize = 6;
 const MMA_REDUCE_SEGMENT_ARGUMENTS: usize = 2;
+const BF16_SINGLE_LEADING_ARGUMENTS: usize = 3;
+const BF16_ROWS_LEADING_ARGUMENTS: usize = 5;
+const BF16_SEGMENT_ARGUMENTS: usize = 3;
 const MIN_BLOCKS_PER_MULTIPROCESSOR: usize = 2;
 const LMHEAD_VERIFY_THREADS: u32 = 256;
 const LMHEAD_FINISH_THREADS: u32 = 512;
@@ -64,27 +68,39 @@ const LMHEAD_COLUMN_STEP: usize = 128;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum EntryKind {
     SingleBf16,
+    SingleBf16Io,
     SingleCoded,
     SingleFp8,
     Rows8,
+    Rows8Bf16Io,
     Rows16,
+    Rows16Bf16Io,
 }
 
 impl EntryKind {
     const fn prefix(self) -> &'static str {
         match self {
             Self::SingleBf16 => "dense_gemv_",
+            Self::SingleBf16Io => "dense_gemv_bf16_",
             Self::SingleCoded => "dense_gemv_coded_",
             Self::SingleFp8 => "dense_gemv_fp8_",
             Self::Rows8 => "dense_gemv_rows8_",
+            Self::Rows8Bf16Io => "dense_gemv_rows8_bf16_",
             Self::Rows16 => "dense_gemv_rows16_",
+            Self::Rows16Bf16Io => "dense_gemv_rows16_bf16_",
         }
     }
 
     const fn splits(self) -> &'static [usize] {
         match self {
             Self::SingleCoded => &SPLITS,
-            Self::SingleBf16 | Self::SingleFp8 | Self::Rows8 | Self::Rows16 => &BF16_SPLITS,
+            Self::SingleBf16
+            | Self::SingleBf16Io
+            | Self::SingleFp8
+            | Self::Rows8
+            | Self::Rows8Bf16Io
+            | Self::Rows16
+            | Self::Rows16Bf16Io => &BF16_SPLITS,
         }
     }
 }
@@ -102,6 +118,13 @@ struct ExtraEntries {
     mma_rows8_sk_lb: Arc<Function>,
     mma_rows16_sk_lb: Arc<Function>,
     mma_reduce: Arc<Function>,
+    mma_rows8_bf16: Arc<Function>,
+    mma_rows16_bf16: Arc<Function>,
+    mma_rows8_sk_bf16: Arc<Function>,
+    mma_rows16_sk_bf16: Arc<Function>,
+    mma_rows8_sk_lb_bf16: Arc<Function>,
+    mma_rows16_sk_lb_bf16: Arc<Function>,
+    mma_reduce_bf16: Arc<Function>,
     hc_up_gate: Arc<Function>,
     mma_hc_up_gate_rows8: Arc<Function>,
     mma_hc_up_gate_rows16: Arc<Function>,
@@ -147,10 +170,13 @@ fn load(ordinal: usize) -> Result<Option<Arc<Entries>>> {
     let mut functions = BTreeMap::new();
     for kind in [
         EntryKind::SingleBf16,
+        EntryKind::SingleBf16Io,
         EntryKind::SingleCoded,
         EntryKind::SingleFp8,
         EntryKind::Rows8,
+        EntryKind::Rows8Bf16Io,
         EntryKind::Rows16,
+        EntryKind::Rows16Bf16Io,
     ] {
         for &split in kind.splits() {
             let threads = cta_threads(split);
@@ -169,6 +195,13 @@ fn load(ordinal: usize) -> Result<Option<Arc<Entries>>> {
         mma_rows8_sk_lb: fetch("dense_mma_rows8_sk_lb")?,
         mma_rows16_sk_lb: fetch("dense_mma_rows16_sk_lb")?,
         mma_reduce: fetch("dense_mma_reduce")?,
+        mma_rows8_bf16: fetch("dense_mma_rows8_bf16")?,
+        mma_rows16_bf16: fetch("dense_mma_rows16_bf16")?,
+        mma_rows8_sk_bf16: fetch("dense_mma_rows8_sk_bf16")?,
+        mma_rows16_sk_bf16: fetch("dense_mma_rows16_sk_bf16")?,
+        mma_rows8_sk_lb_bf16: fetch("dense_mma_rows8_sk_lb_bf16")?,
+        mma_rows16_sk_lb_bf16: fetch("dense_mma_rows16_sk_lb_bf16")?,
+        mma_reduce_bf16: fetch("dense_mma_reduce_bf16")?,
         hc_up_gate: fetch("dense_gemv_hc_up_gate")?,
         mma_hc_up_gate_rows8: fetch("dense_mma_hc_up_gate_rows8")?,
         mma_hc_up_gate_rows16: fetch("dense_mma_hc_up_gate_rows16")?,
@@ -833,6 +866,387 @@ pub(super) fn project_rows(
         recording.retain(weight);
         recording.retain(segment.out);
     }
+    record_3d(
+        recording,
+        function,
+        (grid, 1, 1),
+        cta_threads(split),
+        entries.pdl,
+        arguments,
+    )?;
+    Ok(true)
+}
+
+fn bf16_output_mask(segments: &[DenseBf16Segment<'_>]) -> i32 {
+    let mut mask = 0i32;
+    for (index, segment) in segments.iter().enumerate() {
+        if segment.out.is_f32() {
+            mask |= 1 << index;
+        }
+    }
+    mask
+}
+
+fn append_bf16_segment_args(
+    arguments: &mut Vec<Argument>,
+    segments: &[DenseBf16Segment<'_>],
+    units: &[usize],
+) -> Result<()> {
+    arguments.extend(
+        (0..MAX_DENSE_SEGMENTS)
+            .map(|s| Argument::Address(segments.get(s).map_or(0, |seg| seg.weight.address()))),
+    );
+    arguments.extend(
+        (0..MAX_DENSE_SEGMENTS)
+            .map(|s| Argument::Address(segments.get(s).map_or(0, |seg| seg.out.address()))),
+    );
+    for s in 0..MAX_DENSE_SEGMENTS {
+        arguments.push(Argument::I32(extent_i32(
+            units.get(s).copied().unwrap_or(0),
+        )?));
+    }
+    Ok(())
+}
+
+fn retain_bf16_segments(recording: &Recording<'_>, segments: &[DenseBf16Segment<'_>]) {
+    for segment in segments {
+        recording.retain(segment.weight);
+        segment.out.retain(recording);
+    }
+}
+
+fn validate_bf16_segments(
+    segments: &[DenseBf16Segment<'_>],
+    rows: usize,
+    columns: usize,
+) -> Result<Vec<usize>> {
+    let mut units = Vec::with_capacity(segments.len());
+    for segment in segments {
+        if !segment.out.len().is_multiple_of(rows) {
+            return Err(Error::invalid("dense BF16 GEMV output geometry"));
+        }
+        let outputs = segment.out.len() / rows;
+        if outputs == 0 || outputs.checked_mul(columns) != Some(segment.weight.len()) {
+            return Err(Error::invalid("dense BF16 GEMV segment extents"));
+        }
+        extent_i32(outputs)?;
+        units.push(outputs);
+    }
+    Ok(units)
+}
+
+/// Record a native BF16-input single-row projection across up to [`MAX_DENSE_SEGMENTS`].
+/// # Errors
+/// Rejects invalid segment counts, mismatched extents, or driver launch failures.
+pub(super) fn project_bf16(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    x: SegmentBf16Input<'_>,
+    segments: &[DenseBf16Segment<'_>],
+) -> Result<bool> {
+    if segments.is_empty() || segments.len() > MAX_DENSE_SEGMENTS {
+        return Err(Error::invalid("dense BF16 GEMV segment count"));
+    }
+    let columns = x.first.len();
+    if columns == 0
+        || !columns.is_multiple_of(VECTOR)
+        || x.norm.is_some_and(|norm| norm.scale.0.len() != columns)
+    {
+        return Err(Error::invalid("dense BF16 GEMV input"));
+    }
+    let units = validate_bf16_segments(segments, 1, columns)?;
+    let norm_addr = x.norm.map_or(0, |norm| norm.scale.0.address());
+    let aligned = [x.first.address(), norm_addr]
+        .into_iter()
+        .chain(segments.iter().map(|seg| seg.weight.address()))
+        .all(|addr| addr.is_multiple_of(VECTOR_BYTES));
+    if !aligned {
+        return Ok(false);
+    }
+    let Some(entries) = entries(ordinal)? else {
+        return Ok(false);
+    };
+    let split = split(&entries, EntryKind::SingleBf16Io, false, &units, columns)?;
+    let function = &entries
+        .functions
+        .get(&(EntryKind::SingleBf16Io, split))
+        .ok_or_else(|| Error::invariant("dense BF16 GEMV entry missing from its module"))?
+        .function;
+    let grid =
+        u32::try_from(blocks(&units, split)).map_err(|_| Error::invalid("dense GEMV grid"))?;
+    let mut arguments = Vec::with_capacity(
+        INPUT_ARGUMENTS
+            + BF16_SINGLE_LEADING_ARGUMENTS
+            + BF16_SEGMENT_ARGUMENTS * MAX_DENSE_SEGMENTS,
+    );
+    recording.retain(x.first);
+    if let Some(norm) = x.norm {
+        recording.retain(norm.scale.0);
+    }
+    arguments.extend([
+        Argument::buffer(x.first),
+        Argument::I32(i32::from(x.norm.is_some())),
+        Argument::F32(x.norm.map_or(0.0, |norm| norm.epsilon)),
+        Argument::Address(norm_addr),
+        Argument::F32(x.norm.map_or(0.0, |norm| norm.scale.1)),
+        Argument::I32(extent_i32(columns)?),
+        Argument::I32(extent_i32(segments.len())?),
+        Argument::I32(bf16_output_mask(segments)),
+    ]);
+    append_bf16_segment_args(&mut arguments, segments, &units)?;
+    retain_bf16_segments(recording, segments);
+    record_3d(
+        recording,
+        function,
+        (grid, 1, 1),
+        cta_threads(split),
+        entries.pdl,
+        arguments,
+    )?;
+    Ok(true)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Binds native BF16 split-K MMA launch and optional reduce launch over checked operands"
+)]
+fn record_mma_split_k_bf16(
+    entries: &Entries,
+    recording: &Recording<'_>,
+    rows: usize,
+    n_tiles: usize,
+    split_k: usize,
+    total_n: usize,
+    f32_mask: i32,
+    segments: &[DenseBf16Segment<'_>],
+    units: &[usize],
+    base_args: Vec<Argument>,
+    scratch: Buffer<'_, f32>,
+) -> Result<bool> {
+    recording.retain(scratch);
+    let mma_grid = u32::try_from(
+        n_tiles
+            .checked_mul(split_k)
+            .ok_or_else(|| Error::invalid("dense BF16 MMA split grid overflow"))?,
+    )
+    .map_err(|_| Error::invalid("dense BF16 MMA split grid"))?;
+    let needed = split_k
+        .checked_mul(rows)
+        .and_then(|v| v.checked_mul(total_n))
+        .ok_or_else(|| Error::invalid("dense BF16 MMA split scratch overflow"))?;
+    if n_tiles <= MMA_LAST_BLOCK_COUNTERS
+        && needed
+            .checked_add(MMA_LAST_BLOCK_COUNTERS)
+            .is_some_and(|total| total <= scratch.len())
+    {
+        let counters = scratch.slice(scratch.len() - MMA_LAST_BLOCK_COUNTERS..scratch.len())?;
+        let mma_fn = if rows <= ROWS_BUCKET_8 {
+            &entries.extra.mma_rows8_sk_lb_bf16
+        } else {
+            &entries.extra.mma_rows16_sk_lb_bf16
+        };
+        let mut mma_args = Vec::with_capacity(MMA_LAST_BLOCK_LEADING_ARGUMENTS + base_args.len());
+        mma_args.extend([
+            Argument::buffer(scratch),
+            Argument::buffer(counters),
+            Argument::I32(extent_i32(split_k)?),
+            Argument::I32(extent_i32(total_n)?),
+        ]);
+        mma_args.extend(base_args);
+        record_3d(
+            recording,
+            mma_fn,
+            (mma_grid, 1, 1),
+            THREADS,
+            entries.pdl,
+            mma_args,
+        )?;
+        return Ok(true);
+    }
+    let mma_fn = if rows <= ROWS_BUCKET_8 {
+        &entries.extra.mma_rows8_sk_bf16
+    } else {
+        &entries.extra.mma_rows16_sk_bf16
+    };
+    let mut mma_args = Vec::with_capacity(MMA_SPLIT_LEADING_ARGUMENTS + base_args.len());
+    mma_args.extend([
+        Argument::buffer(scratch),
+        Argument::I32(extent_i32(split_k)?),
+        Argument::I32(extent_i32(total_n)?),
+    ]);
+    mma_args.extend(base_args);
+    record_3d(
+        recording,
+        mma_fn,
+        (mma_grid, 1, 1),
+        THREADS,
+        entries.pdl,
+        mma_args,
+    )?;
+    let mut reduce_args = Vec::with_capacity(
+        MMA_REDUCE_BF16_LEADING_ARGUMENTS + MMA_REDUCE_SEGMENT_ARGUMENTS * MAX_DENSE_SEGMENTS,
+    );
+    reduce_args.extend([
+        Argument::buffer(scratch),
+        Argument::I32(extent_i32(rows)?),
+        Argument::I32(extent_i32(split_k)?),
+        Argument::I32(extent_i32(total_n)?),
+        Argument::I32(extent_i32(segments.len())?),
+        Argument::I32(f32_mask),
+    ]);
+    reduce_args.extend(
+        (0..MAX_DENSE_SEGMENTS)
+            .map(|s| Argument::Address(segments.get(s).map_or(0, |seg| seg.out.address()))),
+    );
+    for s in 0..MAX_DENSE_SEGMENTS {
+        reduce_args.push(Argument::I32(extent_i32(
+            units.get(s).copied().unwrap_or(0),
+        )?));
+    }
+    let reduce_grid = u32::try_from((rows * total_n).div_ceil(THREADS as usize))
+        .map_err(|_| Error::invalid("dense BF16 MMA reduce grid"))?;
+    record_3d(
+        recording,
+        &entries.extra.mma_reduce_bf16,
+        (reduce_grid, 1, 1),
+        THREADS,
+        entries.pdl,
+        reduce_args,
+    )?;
+    Ok(true)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Records native BF16 MMA projection and optional Split-K reduction"
+)]
+fn record_mma_rows_bf16(
+    entries: &Entries,
+    recording: &Recording<'_>,
+    rows: usize,
+    columns: usize,
+    x: Buffer<'_, Bf16>,
+    segments: &[DenseBf16Segment<'_>],
+    units: &[usize],
+    scratch: Option<Buffer<'_, f32>>,
+) -> Result<bool> {
+    let n_tiles: usize = units.iter().map(|n| n.div_ceil(MMA_M)).sum();
+    let total_n: usize = units.iter().sum();
+    let split_k = mma_split_k(
+        entries.multiprocessors,
+        n_tiles,
+        total_n,
+        rows,
+        columns,
+        scratch,
+    );
+    let f32_mask = bf16_output_mask(segments);
+    let mut base_args = Vec::with_capacity(
+        BF16_ROWS_LEADING_ARGUMENTS + BF16_SEGMENT_ARGUMENTS * MAX_DENSE_SEGMENTS,
+    );
+    base_args.extend([
+        Argument::buffer(x),
+        Argument::I32(extent_i32(rows)?),
+        Argument::I32(extent_i32(columns)?),
+        Argument::I32(extent_i32(segments.len())?),
+        Argument::I32(f32_mask),
+    ]);
+    append_bf16_segment_args(&mut base_args, segments, units)?;
+    recording.retain(x);
+    retain_bf16_segments(recording, segments);
+    if split_k == 1 {
+        let function = if rows <= ROWS_BUCKET_8 {
+            &entries.extra.mma_rows8_bf16
+        } else {
+            &entries.extra.mma_rows16_bf16
+        };
+        let grid = u32::try_from(n_tiles).map_err(|_| Error::invalid("dense BF16 MMA grid"))?;
+        record_3d(
+            recording,
+            function,
+            (grid, 1, 1),
+            THREADS,
+            entries.pdl,
+            base_args,
+        )?;
+        return Ok(true);
+    }
+    let Some(scratch) = scratch else {
+        return Err(Error::invariant(
+            "BF16 MMA split-K selected without scratch",
+        ));
+    };
+    record_mma_split_k_bf16(
+        entries, recording, rows, n_tiles, split_k, total_n, f32_mask, segments, units, base_args,
+        scratch,
+    )
+}
+
+/// Record a native BF16-input multi-row projection (`2..=MAX_DENSE_SEGMENT_ROWS`) across up to
+/// [`MAX_DENSE_SEGMENTS`].
+/// # Errors
+/// Rejects invalid row counts, segment counts, mismatched extents, or launch failures.
+pub(super) fn project_rows_bf16(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    rows: usize,
+    x: Buffer<'_, Bf16>,
+    segments: &[DenseBf16Segment<'_>],
+    scratch: Option<Buffer<'_, f32>>,
+) -> Result<bool> {
+    if !(2..=MAX_DENSE_SEGMENT_ROWS).contains(&rows)
+        || segments.is_empty()
+        || segments.len() > MAX_DENSE_SEGMENTS
+        || !x.len().is_multiple_of(rows)
+    {
+        return Err(Error::invalid("multi-row dense BF16 GEMV extents"));
+    }
+    let columns = x.len() / rows;
+    if columns == 0 || !columns.is_multiple_of(VECTOR) {
+        return Err(Error::invalid("multi-row dense BF16 GEMV columns"));
+    }
+    let units = validate_bf16_segments(segments, rows, columns)?;
+    let aligned = x.address().is_multiple_of(VECTOR_BYTES)
+        && segments
+            .iter()
+            .all(|seg| seg.weight.address().is_multiple_of(VECTOR_BYTES));
+    if !aligned {
+        return Ok(false);
+    }
+    let Some(entries) = entries(ordinal)? else {
+        return Ok(false);
+    };
+    if columns.is_multiple_of(MMA_K_STEP) {
+        return record_mma_rows_bf16(
+            &entries, recording, rows, columns, x, segments, &units, scratch,
+        );
+    }
+    let kind = if rows <= ROWS_BUCKET_8 {
+        EntryKind::Rows8Bf16Io
+    } else {
+        EntryKind::Rows16Bf16Io
+    };
+    let split = split(&entries, kind, false, &units, columns)?;
+    let function = &entries
+        .functions
+        .get(&(kind, split))
+        .ok_or_else(|| Error::invariant("multi-row dense BF16 GEMV entry missing from its module"))?
+        .function;
+    let grid =
+        u32::try_from(blocks(&units, split)).map_err(|_| Error::invalid("dense GEMV grid"))?;
+    let mut arguments = Vec::with_capacity(
+        BF16_ROWS_LEADING_ARGUMENTS + BF16_SEGMENT_ARGUMENTS * MAX_DENSE_SEGMENTS,
+    );
+    arguments.extend([
+        Argument::buffer(x),
+        Argument::I32(extent_i32(rows)?),
+        Argument::I32(extent_i32(columns)?),
+        Argument::I32(extent_i32(segments.len())?),
+        Argument::I32(bf16_output_mask(segments)),
+    ]);
+    append_bf16_segment_args(&mut arguments, segments, &units)?;
+    recording.retain(x);
+    retain_bf16_segments(recording, segments);
     record_3d(
         recording,
         function,
