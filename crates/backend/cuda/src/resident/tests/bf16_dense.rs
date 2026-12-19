@@ -415,5 +415,15 @@ fn bf16_dense_attention_capture_replays() -> TestResult {
     assert_eq!(output.len(), HEADS * DIM);
     assert!(output.iter().all(|value| value.to_f32().is_finite()));
     assert!(output.iter().any(|value| value.to_f32() != 0.0));
+    let expected: Vec<bf16> =
+        device.read_buffer(arena.activation_bf16(infer_core::TensorId::new(3)?)?)?;
+    for (actual, want) in output.iter().zip(&expected) {
+        assert!(
+            (actual.to_f32() - want.to_f32()).abs() <= 0.02,
+            "bf16 attention output: {} vs {}",
+            actual.to_f32(),
+            want.to_f32()
+        );
+    }
     Ok(())
 }
