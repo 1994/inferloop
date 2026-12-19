@@ -13,8 +13,8 @@ use super::token_readout;
 use super::{
     ActivationArena, ProgramWeights,
     batch::{
-        BatchBuilder, BatchReadout, Dispatch32, LaneReadout, States, dispatch32, readout_graph,
-        take_readout, take_result,
+        BatchBuilder, BatchOutput, BatchReadout, Dispatch32, LaneReadout, States, dispatch32,
+        readout_graph, take_readout, take_result,
     },
     buffers::buffer,
     capture::{Capture, CaptureMode, error},
@@ -435,7 +435,7 @@ impl BatchBuilder<'_> {
         {
             return Ok(());
         }
-        staging.record_node(scope, node, arena, index)?;
+        staging.record_node(scope, node, arena, &self.weights.kernels, index)?;
         if slot_convolution::record(scope, node, arena, batch, self.weights)?
             || slot_states::record_batch(scope, node, arena, batch, hardware)?
         {
@@ -784,6 +784,26 @@ impl BatchBuilder<'_> {
         )
     }
 
+    fn allocate_verify_arena(&self, lanes: usize) -> Result<ActivationArena> {
+        let mut arena = ActivationArena::new_batched_with_dtype(
+            self.device,
+            self.graph,
+            lanes,
+            usize::try_from(self.device.profile()?.arena_budget_bytes()).map_err(device_error)?,
+            self.weights.activation_dtype,
+        )?;
+        arena.allocate_bridge(
+            self.device,
+            ActivationArena::bridge_elements_for(
+                self.graph,
+                self.weights,
+                self.weights.activation_dtype,
+                lanes,
+            )?,
+        )?;
+        Ok(arena)
+    }
+
     /// [`Self::build_slot_verify`] over the pool's first `lane_states.len()` slots, whose
     /// contiguous state families `roots` cover exactly those slots. A narrower graph over the
     /// low slots of a pool replays fewer lanes when only those slots are busy, and stages its
@@ -806,12 +826,7 @@ impl BatchBuilder<'_> {
         } else {
             self.slot_checkpoints(lane_states, verify, &checkpoint_ids)?
         };
-        let mut arena = ActivationArena::new_batched(
-            self.device,
-            self.graph,
-            lanes,
-            usize::try_from(self.device.profile()?.arena_budget_bytes()).map_err(device_error)?,
-        )?;
+        let mut arena = self.allocate_verify_arena(lanes)?;
         let (metadata_owner, metadata) = batch::batched_metadata(self.device, lanes)?;
         let mut profile = profile::SlotProfile::for_weights(self.device, self.weights);
         let shared = full.map(|graph| &graph.recurrent);
@@ -913,6 +928,36 @@ impl SlotVerifyGraph {
     /// Rejects unknown slots, duplicate lanes, out-of-vocabulary tokens, cursors without
     /// room for the whole chain, positions out of capacity, more sample rows than lanes and
     /// CUDA replay failures.
+    async fn run_verify_tokens(
+        &mut self,
+        device: &CudaDevice,
+        sources: &[Option<ReadbackSource>],
+        active: &[usize],
+    ) -> Result<(BatchOutput, Vec<u32>)> {
+        let readout = self
+            .token_readout
+            .as_mut()
+            .ok_or_else(|| Error::invariant("slot verify token readout"))?;
+        let widen = self.readout.as_ref();
+        let readout_base = if readout.uses_exact_lm_head() {
+            self.state_only
+                .as_ref()
+                .ok_or_else(|| Error::invariant("slot verify exact lm_head body graph missing"))?
+        } else {
+            &self.graph
+        };
+        readout
+            .run_async(
+                device,
+                readout_base,
+                widen,
+                &mut self.readbacks,
+                sources,
+                active,
+            )
+            .await
+    }
+
     pub(crate) async fn run_verify_readout_async(
         &mut self,
         device: &CudaDevice,
@@ -920,9 +965,8 @@ impl SlotVerifyGraph {
         (capacity, vocabulary): (usize, usize),
         readout: LaneReadout<'_>,
     ) -> Result<BatchReadout> {
-        let device_tokens = matches!(readout, LaneReadout::PlainGreedy)
-            && self.token_readout.is_some()
-            && self.readout.is_none();
+        let device_tokens =
+            matches!(readout, LaneReadout::PlainGreedy) && self.token_readout.is_some();
         let sample_rows = match readout {
             LaneReadout::Sample(rows) if self.sample_readout.is_some() => Some(rows),
             LaneReadout::Host | LaneReadout::PlainGreedy | LaneReadout::Sample(_) => None,
@@ -965,20 +1009,7 @@ impl SlotVerifyGraph {
                 .enumerate()
                 .filter_map(|(row, entry)| entry.as_ref().map(|_| row))
                 .collect();
-            let readout = self
-                .token_readout
-                .as_mut()
-                .ok_or_else(|| Error::invariant("slot verify token readout"))?;
-            let readout_base = if readout.uses_exact_lm_head() {
-                self.state_only.as_ref().ok_or_else(|| {
-                    Error::invariant("slot verify exact lm_head body graph missing")
-                })?
-            } else {
-                &self.graph
-            };
-            let (rows, selected) = readout
-                .run_async(device, readout_base, &mut self.readbacks, &sources, &active)
-                .await?;
+            let (rows, selected) = self.run_verify_tokens(device, &sources, &active).await?;
             let mut tokens = vec![None; total];
             for (&row, token) in active.iter().zip(selected) {
                 tokens[row] = Some(token);
@@ -1066,9 +1097,15 @@ impl SlotVerifyGraph {
             .sample_readout
             .as_mut()
             .ok_or_else(|| Error::invariant("slot verify sample readout"))?;
+        let widen = sources
+            .iter()
+            .step_by(2)
+            .any(Option::is_some)
+            .then_some(self.readout.as_ref())
+            .flatten();
         let (read, words) = self
             .readbacks
-            .run_with_tokens_async(device, &self.graph, sources, sample.tail())
+            .run_with_tokens_async(device, &self.graph, widen, sources, sample.tail())
             .await?;
         // The replay advanced the slots: they await their commit even if reading the rest fails.
         self.finish_round(lanes, per_lane);

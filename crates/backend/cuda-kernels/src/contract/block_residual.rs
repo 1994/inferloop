@@ -3,7 +3,7 @@
 //! Softcap, subtraction, concatenation, unit RMS norm, per-head L2 clip, depth mix, residual short
 //! convolution, sigmoid routing and attention with a relative bias and sinks.
 use super::attention::KvCache;
-use super::buffer::Buffer;
+use super::buffer::{Bf16, Buffer};
 use super::kernels::CONV_HISTORY;
 use super::recording::Recording;
 use infer_core::{Error, Result};
@@ -229,6 +229,20 @@ pub trait BlockResidual: Send + Sync {
         _offset: usize,
     ) -> Result<()> {
         Err(unsupported("BlockResidual::split_columns"))
+    }
+
+    /// BF16 columns `offset .. offset + out.len() / rows` of each `stride`-wide row of `x`.
+    /// # Errors
+    /// Rejects a column range outside the rows.
+    fn split_columns_bf16(
+        &self,
+        _recording: &Recording<'_>,
+        _out: Buffer<'_, Bf16>,
+        _x: Buffer<'_, Bf16>,
+        _stride: usize,
+        _offset: usize,
+    ) -> Result<()> {
+        Err(unsupported("BlockResidual::split_columns_bf16"))
     }
 
     /// Each `width` group of `sources` scaled to unit root mean square, each of `rows` rows of

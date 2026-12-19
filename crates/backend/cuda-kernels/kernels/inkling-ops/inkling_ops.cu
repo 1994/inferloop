@@ -634,6 +634,16 @@ __global__ void inkling_split_columns(
     }
 }
 
+// BF16 mirror of inkling_split_columns: copies 16-bit elements without conversion.
+__global__ void inkling_split_columns_bf16(
+    uint16_t* out, const uint16_t* x, int rows, int stride, int offset, int width) {
+    await_predecessor();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < rows * width) {
+        out[i] = x[static_cast<int64_t>(i / width) * stride + offset + i % width];
+    }
+}
+
 // One block per `width` group: x / sqrt(mean(x^2) + epsilon).
 // One block per output group: each `width` group of the sources scaled to unit root mean square,
 // with each row of `a` (`a_groups` groups) followed by the same row of `b` (`b_groups` groups,

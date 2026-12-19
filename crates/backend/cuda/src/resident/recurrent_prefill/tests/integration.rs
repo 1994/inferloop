@@ -2,9 +2,9 @@ use super::prefill::values;
 use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::mlp::Matrix;
-use crate::resident::NarrowElement;
 use crate::resident::moe::{ExpertBank, ExpertStorage};
 use crate::resident::recurrent_prefill::{Workspace, required_bytes};
+use crate::resident::{ActivationDtype, NarrowElement};
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::{
     device::CudaDevice,
@@ -69,6 +69,7 @@ fn fixture_at(
         narrow_prefill_width: 0,
         attention_profile: crate::AttentionProfile::Canonical,
         recurrent_profile: crate::RecurrentProfile::F32,
+        activation_dtype: ActivationDtype::F32,
         fusion: None,
         embeddings,
         projections: BTreeMap::from([(

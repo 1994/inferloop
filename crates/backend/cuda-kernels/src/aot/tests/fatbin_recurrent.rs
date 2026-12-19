@@ -2,8 +2,10 @@ use crate::aot::kernels;
 use crate::aot::ops::pack_parameters;
 use crate::aot::runtime::{Allocation, Device, bf16};
 use crate::contract::kernels::{
-    ChunkBuffers, ConvBuffers, DeltaBuffers, FusedConvBuffers, FusedDeltaBuffers, GateBuffers,
-    PoolDeltaBuffers, PreparedDeltaBuffers, StateBuffer,
+    ChunkBf16Buffers, ChunkBuffers, ConvBf16Buffers, ConvBuffers, DeltaBuffers,
+    DeltaScanBf16Buffers, FusedConvBf16Buffers, FusedConvBuffers, FusedDeltaBuffers,
+    GateBf16Buffers, GateBuffers, PoolDeltaBf16Buffers, PoolDeltaBuffers, PreparedDeltaBuffers,
+    Recurrent, RecurrentPool, StateBuffer,
 };
 use crate::contract::plan::{
     ConvKernel, DeltaKernel, DeltaStepPlan, PoolConvPlan, PoolDeltaPlan, RecurrentShape,
@@ -1108,4 +1110,425 @@ fn fatbin_recurrent_chunk_handles_zero_decay_underflow() {
         "non-finite chunk state"
     );
     assert_close(&got_out, &ref_scan, ZERO_DECAY_TOL, "chunk_zero_decay");
+}
+
+#[test]
+#[ignore = "cuda-device: requires an NVIDIA GPU; run under tools/bench/safe-run.sh"]
+fn bf16_conv_and_delta_match_scalar_reference() {
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let rec = &kernels(0).recurrent;
+    let pool = &kernels(0).recurrent_pool;
+    let (channels, lanes) = (16usize, 3usize);
+    let m3: Vec<i32> = [0, 1, 2].into_iter().flat_map(|p| [p, 1, p, 0]).collect();
+    let m3_dev = device.upload(m3).expect("m3");
+    check_bf16_conv_and_verify(
+        &device,
+        rec.as_ref(),
+        pool.as_ref(),
+        (channels, lanes),
+        &m3_dev,
+    );
+    check_bf16_delta_staged(&device, pool.as_ref(), lanes, &m3_dev);
+    check_bf16_chunk_vs_scan(&device, rec.as_ref());
+}
+
+fn check_bf16_conv_and_verify(
+    device: &Device,
+    rec: &dyn Recurrent,
+    pool: &dyn RecurrentPool,
+    (channels, lanes): (usize, usize),
+    m3_dev: &Allocation<i32>,
+) {
+    let h0_f: Vec<f32> = (0..channels).map(|i| idx_f32(i) * 0.04).collect();
+    let h1_f: Vec<f32> = (0..channels)
+        .map(|i| idx_f32(i).mul_add(0.02, -0.05))
+        .collect();
+    let h2_f: Vec<f32> = (0..channels)
+        .map(|i| idx_f32(i).mul_add(-0.03, 0.08))
+        .collect();
+    let w_f: Vec<f32> = (0..channels * 4)
+        .map(|i| (idx_f32(i % 13) - 6.0) * 0.05)
+        .collect();
+    let x_bf16: Vec<bf16> = (0..channels)
+        .map(|i| bf16::from_f32((idx_f32(i) - 7.5) * 0.1))
+        .collect();
+    let x_f32: Vec<f32> = x_bf16.iter().map(|v| v.to_f32()).collect();
+    let mut ref_hist = [h0_f.clone(), h1_f.clone(), h2_f.clone()];
+    let ref_step = scalar_conv_step(&mut ref_hist, &x_f32, &w_f, true);
+    let h0 = device.upload(h0_f.clone()).expect("h0");
+    let h1 = device.upload(h1_f.clone()).expect("h1");
+    let h2 = device.upload(h2_f.clone()).expect("h2");
+    let c0 = device.zeros::<f32>(channels).expect("c0");
+    let c1 = device.zeros::<f32>(channels).expect("c1");
+    let c2 = device.zeros::<f32>(channels).expect("c2");
+    let w_buf = device.upload(w_f.clone()).expect("w");
+    let x_buf = device.upload(x_bf16).expect("x");
+    let out = device.zeros::<bf16>(channels).expect("out");
+    let meta = device.upload(vec![0i32, 1, 0, 0]).expect("meta");
+    run_graph(device, |scope| {
+        rec.conv_checkpoint_bf16(
+            scope,
+            channels,
+            [c0.buffer(), c1.buffer(), c2.buffer()],
+            ConvBf16Buffers {
+                output: out.bf16_buffer(),
+                history: [h0.buffer(), h1.buffer(), h2.buffer()],
+                input: x_buf.bf16_buffer(),
+                weight: w_buf.buffer(),
+                metadata: meta.buffer(),
+            },
+        )
+    })
+    .expect("conv_checkpoint_bf16");
+    let got_step: Vec<f32> = device
+        .read(&out)
+        .expect("read out")
+        .into_iter()
+        .map(bf16::to_f32)
+        .collect();
+    assert_close(&got_step, &ref_step, TOL_BF16, "conv_checkpoint_bf16");
+    assert_close(&device.read(&h0).expect("h0"), &ref_hist[0], TOL_F32, "h0");
+    assert_close(&device.read(&c2).expect("c2"), &ref_hist[2], TOL_F32, "c2");
+    check_bf16_conv_verify_lanes(
+        device,
+        rec,
+        pool,
+        (channels, lanes),
+        ([h0_f, h1_f, h2_f], w_f),
+        (&w_buf, m3_dev),
+    );
+}
+
+fn check_bf16_conv_verify_lanes(
+    device: &Device,
+    rec: &dyn Recurrent,
+    pool: &dyn RecurrentPool,
+    (channels, lanes): (usize, usize),
+    ([h0_f, h1_f, h2_f], w_f): ([Vec<f32>; 3], Vec<f32>),
+    (w_buf, m3_dev): (&Allocation<f32>, &Allocation<i32>),
+) {
+    let verify_in_bf16: Vec<bf16> = (0..lanes * channels)
+        .map(|i| bf16::from_f32((idx_f32(i % 19) - 9.0) * 0.08))
+        .collect();
+    let verify_in_f32: Vec<f32> = verify_in_bf16.iter().map(|v| v.to_f32()).collect();
+    let verify_in = device.upload(verify_in_bf16).expect("verify_in");
+    let out3 = device.zeros::<bf16>(lanes * channels).expect("out3");
+    let staged = device.zeros::<f32>(lanes * channels).expect("staged");
+    let h0v = device.upload(h0_f.clone()).expect("h0v");
+    let h1v = device.upload(h1_f.clone()).expect("h1v");
+    let h2v = device.upload(h2_f.clone()).expect("h2v");
+    let mut staged_ok = false;
+    run_graph(device, |scope| {
+        staged_ok = rec.conv_verify_staged_bf16(
+            scope,
+            ConvKernel::Verify {
+                slots: 1,
+                lanes,
+                fields: META_FIELDS,
+                fused: true,
+            },
+            channels,
+            ConvBf16Buffers {
+                output: out3.bf16_buffer(),
+                history: [h0v.buffer(), h1v.buffer(), h2v.buffer()],
+                input: verify_in.bf16_buffer(),
+                weight: w_buf.buffer(),
+                metadata: m3_dev.buffer(),
+            },
+            staged.buffer(),
+        )?;
+        Ok(())
+    })
+    .expect("conv_verify_staged_bf16");
+    assert!(staged_ok, "expected gdn_conv_verify_lanes_bf16");
+    let mut ref_vh = [h0_f, h1_f, h2_f];
+    let mut ref_v = Vec::new();
+    for lane in 0..lanes {
+        ref_v.extend(scalar_conv_step(
+            &mut ref_vh,
+            &verify_in_f32[lane * channels..(lane + 1) * channels],
+            &w_f,
+            true,
+        ));
+    }
+    let got_v: Vec<f32> = device
+        .read(&out3)
+        .expect("read out3")
+        .into_iter()
+        .map(bf16::to_f32)
+        .collect();
+    assert_close(&got_v, &ref_v, TOL_BF16, "conv_verify_staged_bf16");
+    assert_close(
+        &device.read(&staged).expect("read staged"),
+        &verify_in_f32,
+        TOL_F32,
+        "conv_verify_staged_bf16_staging",
+    );
+    let o0 = device.zeros::<bf16>(channels).expect("o0");
+    let o1 = device.zeros::<bf16>(channels).expect("o1");
+    let o2 = device.zeros::<bf16>(channels).expect("o2");
+    run_graph(device, |scope| {
+        pool.conv_verify_fused_bf16(
+            scope,
+            channels,
+            [o0.bf16_buffer(), o1.bf16_buffer(), o2.bf16_buffer()],
+            FusedConvBf16Buffers {
+                history: [h0v.buffer(), h1v.buffer(), h2v.buffer()],
+                inputs: [
+                    verify_in.bf16_buffer().slice(0..channels)?,
+                    verify_in.bf16_buffer().slice(channels..2 * channels)?,
+                    verify_in.bf16_buffer().slice(2 * channels..3 * channels)?,
+                ],
+                weight: w_buf.buffer(),
+                metadata: [
+                    m3_dev.buffer().slice(0..META_FIELDS)?,
+                    m3_dev.buffer().slice(META_FIELDS..2 * META_FIELDS)?,
+                    m3_dev.buffer().slice(2 * META_FIELDS..3 * META_FIELDS)?,
+                ],
+            },
+        )
+    })
+    .expect("conv_verify_fused_bf16");
+    for (lane, buf) in [o0, o1, o2].iter().enumerate() {
+        let got_l: Vec<f32> = device
+            .read(buf)
+            .expect("read o")
+            .into_iter()
+            .map(bf16::to_f32)
+            .collect();
+        assert_close(
+            &got_l,
+            &ref_v[lane * channels..(lane + 1) * channels],
+            TOL_BF16,
+            "conv_verify_fused_bf16",
+        );
+    }
+}
+
+fn bf16_pattern(n: usize, modulus: usize, offset: f32, scale: f32) -> Vec<bf16> {
+    (0..n)
+        .map(|i| bf16::from_f32((idx_f32(i % modulus) - offset) * scale))
+        .collect()
+}
+
+fn bf16_to_f32(xs: &[bf16]) -> Vec<f32> {
+    xs.iter().map(|v| v.to_f32()).collect()
+}
+
+fn assert_delta_staged_matches_scalar(
+    device: &Device,
+    (kh, vh, dim, lanes): (usize, usize, usize, usize),
+    (mut ref_st, decay_h, bias_h): (Vec<f32>, Vec<f32>, Vec<f32>),
+    (qkv_f, beta_f, alpha_f): (&[f32], &[f32], &[f32]),
+    (d_out, sq): (&Allocation<bf16>, &Allocation<f32>),
+) {
+    let qkv_len = (2 * kh + vh) * dim;
+    let mut ref_d = vec![0.0f32; lanes * vh * dim];
+    for lane in 0..lanes {
+        for head in 0..vh {
+            let b = lane * qkv_len;
+            let qkv_t = (
+                &qkv_f[b + head * dim..b + (head + 1) * dim],
+                &qkv_f[b + (kh + head) * dim..b + (kh + head + 1) * dim],
+                &qkv_f[b + (2 * kh + head) * dim..b + (2 * kh + head + 1) * dim],
+            );
+            let gp = (
+                beta_f[lane * vh + head],
+                alpha_f[lane * vh + head],
+                decay_h[head],
+                bias_h[head],
+            );
+            let dst = (lane * vh + head) * dim;
+            ref_d[dst..dst + dim].copy_from_slice(&scalar_delta_token(
+                &mut ref_st,
+                head,
+                gp,
+                qkv_t,
+                dim,
+            ));
+        }
+    }
+    assert_close(
+        &bf16_to_f32(&device.read(d_out).expect("read d_out")),
+        &ref_d,
+        TOL_BF16,
+        "delta_verify_pool_staged_bf16",
+    );
+    assert_close(&device.read(sq).expect("sq"), qkv_f, TOL_F32, "staged_qkv");
+}
+
+fn check_bf16_delta_staged(
+    device: &Device,
+    pool: &dyn RecurrentPool,
+    lanes: usize,
+    m3_dev: &Allocation<i32>,
+) {
+    let (kh, vh, dim) = (2usize, 2usize, 128usize);
+    let qkv_len = (2 * kh + vh) * dim;
+    let st_init: Vec<f32> = (0..vh * dim * dim)
+        .map(|i| (idx_f32(i % 29) - 14.0) * 0.005)
+        .collect();
+    let (decay_h, bias_h) = (vec![-0.5f32, -0.3], vec![0.1f32, -0.2]);
+    let qkv_h = bf16_pattern(lanes * qkv_len, 23, 11.0, 0.08);
+    let beta_h = bf16_pattern(lanes * vh, 7, 3.0, 0.25);
+    let alpha_h = bf16_pattern(lanes * vh, 5, 2.0, 0.3);
+    let (qkv_f, beta_f, alpha_f) = (
+        bf16_to_f32(&qkv_h),
+        bf16_to_f32(&beta_h),
+        bf16_to_f32(&alpha_h),
+    );
+    let qkv_dev = device.upload(qkv_h).expect("qkv_dev");
+    let beta_dev = device.upload(beta_h).expect("beta_dev");
+    let alpha_dev = device.upload(alpha_h).expect("alpha_dev");
+    let decay_dev = device.upload(decay_h.clone()).expect("decay_dev");
+    let bias_dev = device.upload(bias_h.clone()).expect("bias_dev");
+    let params_dev = device.zeros::<f32>(2 * vh).expect("params");
+    pack_parameters(
+        device,
+        params_dev.buffer(),
+        decay_dev.buffer(),
+        bias_dev.buffer(),
+    )
+    .expect("pack");
+    let st_dev = device.upload(st_init.clone()).expect("st_dev");
+    let d_out = device.zeros::<bf16>(lanes * vh * dim).expect("d_out");
+    let sq = device.zeros::<f32>(lanes * qkv_len).expect("sq");
+    let sb = device.zeros::<f32>(lanes * vh).expect("sb");
+    let sa = device.zeros::<f32>(lanes * vh).expect("sa");
+    let plan = PoolDeltaPlan {
+        key_heads: kh,
+        value_heads: vh,
+        key_run: 1,
+        dim,
+        block: dim,
+        slots: 1,
+        lanes,
+        fields: META_FIELDS,
+        fused: true,
+    };
+    let mut dstaged_ok = false;
+    run_graph(device, |scope| {
+        dstaged_ok = pool.delta_verify_pool_staged_bf16(
+            scope,
+            &plan,
+            d_out.bf16_buffer(),
+            PoolDeltaBf16Buffers {
+                state: StateBuffer::F32(st_dev.buffer()),
+                qkv: qkv_dev.bf16_buffer(),
+                beta: beta_dev.bf16_buffer(),
+                alpha: alpha_dev.bf16_buffer(),
+                parameters: params_dev.buffer(),
+                metadata: m3_dev.buffer(),
+            },
+            [sq.buffer(), sb.buffer(), sa.buffer()],
+        )?;
+        Ok(())
+    })
+    .expect("delta_verify_pool_staged_bf16");
+    assert!(dstaged_ok, "expected gdn_delta_verify_lanes_f32_act_bf16");
+    assert_delta_staged_matches_scalar(
+        device,
+        (kh, vh, dim, lanes),
+        (st_init, decay_h, bias_h),
+        (&qkv_f, &beta_f, &alpha_f),
+        (&d_out, &sq),
+    );
+}
+
+fn check_bf16_chunk_vs_scan(device: &Device, rec: &dyn Recurrent) {
+    let (kh, vh, dim, chunk) = (2usize, 2usize, 128usize, 64usize);
+    let qkv_len = (2 * kh + vh) * dim;
+    let st_init: Vec<f32> = (0..vh * dim * dim)
+        .map(|i| (idx_f32(i % 29) - 14.0) * 0.005)
+        .collect();
+    let decay_dev = device.upload(vec![-0.5f32, -0.3]).expect("decay");
+    let bias_dev = device.upload(vec![0.1f32, -0.2]).expect("bias");
+    let c_qkv = device
+        .upload(bf16_pattern(chunk * qkv_len, 17, 8.0, 0.05))
+        .expect("c_qkv");
+    let c_beta = device
+        .upload(bf16_pattern(chunk * vh, 7, 3.0, 0.2))
+        .expect("c_beta");
+    let c_alpha = device
+        .upload(bf16_pattern(chunk * vh, 5, 2.0, 0.2))
+        .expect("c_alpha");
+    let chunk_meta = device
+        .upload(vec![0i32, i32::try_from(chunk).expect("lanes"), 0, 0])
+        .expect("meta");
+    let c_shape = RecurrentShape {
+        key_heads: kh,
+        value_heads: vh,
+        key_run: 1,
+        dim,
+        lanes: chunk,
+    };
+    let st_chunk = device.upload(st_init.clone()).expect("st_chunk");
+    let st_scan = device.upload(st_init).expect("st_scan");
+    let g_b = device.zeros::<f32>(chunk * vh).expect("gb");
+    let g_d = device.zeros::<f32>(chunk * vh).expect("gd");
+    let ccum = device.zeros::<f32>(vh * chunk).expect("ccum");
+    let cq = device.zeros::<bf16>(kh * chunk * dim).expect("cq");
+    let ck = device.zeros::<bf16>(kh * chunk * dim).expect("ck");
+    let cu = device.zeros::<bf16>(vh * chunk * dim).expect("cu");
+    let cw = device.zeros::<bf16>(vh * chunk * dim).expect("cw");
+    let cp = device.zeros::<bf16>(vh * chunk * chunk).expect("cp");
+    let c_scr = device.zeros::<f32>(vh * chunk * dim).expect("c_scr");
+    let s_scr = device.zeros::<f32>(vh * chunk * dim).expect("s_scr");
+    let c_out = device.zeros::<bf16>(vh * chunk * dim).expect("c_out");
+    let s_out = device.zeros::<bf16>(vh * chunk * dim).expect("s_out");
+    run_graph(device, |scope| {
+        rec.gates_bf16(
+            scope,
+            c_shape,
+            GateBf16Buffers {
+                betas: g_b.buffer(),
+                decays: g_d.buffer(),
+                beta: c_beta.bf16_buffer(),
+                alpha: c_alpha.bf16_buffer(),
+                decay: decay_dev.buffer(),
+                bias: bias_dev.buffer(),
+            },
+        )?;
+        rec.chunk_bf16(
+            scope,
+            c_shape,
+            chunk,
+            ChunkBf16Buffers {
+                queries: cq.bf16_buffer(),
+                keys: ck.bf16_buffer(),
+                u: cu.bf16_buffer(),
+                w: cw.bf16_buffer(),
+                p: cp.bf16_buffer(),
+                cumulative: ccum.buffer(),
+                qkv: c_qkv.bf16_buffer(),
+                betas: g_b.buffer(),
+                decays: g_d.buffer(),
+                state: StateBuffer::F32(st_chunk.buffer()),
+                output: c_scr.buffer(),
+                metadata: chunk_meta.buffer(),
+            },
+        )?;
+        rec.transpose_bf16(scope, c_shape, c_out.bf16_buffer(), c_scr.buffer())?;
+        rec.delta_bf16(
+            scope,
+            DeltaKernel::Scan,
+            c_shape,
+            dim,
+            DeltaScanBf16Buffers {
+                state: StateBuffer::F32(st_scan.buffer()),
+                output: s_scr.buffer(),
+                qkv: c_qkv.bf16_buffer(),
+                beta: c_beta.bf16_buffer(),
+                alpha: c_alpha.bf16_buffer(),
+                decay: decay_dev.buffer(),
+                bias: bias_dev.buffer(),
+                metadata: chunk_meta.buffer(),
+            },
+        )?;
+        rec.transpose_bf16(scope, c_shape, s_out.bf16_buffer(), s_scr.buffer())
+    })
+    .expect("chunk_and_scan_bf16");
+    let c_host = bf16_to_f32(&device.read(&c_out).expect("read c_out"));
+    let s_host = bf16_to_f32(&device.read(&s_out).expect("read s_out"));
+    assert_close(&c_host, &s_host, TOL_BF16, "chunk_bf16_vs_scan_bf16");
 }

@@ -36,7 +36,7 @@ const FMT_FP8: i32 = 1;
 const FMT_F16: i32 = 2;
 const FMT_BF16: i32 = 3;
 
-const ENTRIES: [&str; 19] = [
+const ENTRIES: [&str; 21] = [
     "attn_append",
     "attn_append_bf16",
     "attn_append_prefill",
@@ -50,6 +50,8 @@ const ENTRIES: [&str; 19] = [
     "attn_split_partial_bf16",
     "attn_split_partial_fast_d128",
     "attn_split_partial_fast_d256",
+    "attn_split_partial_fast_d128_bf16",
+    "attn_split_partial_fast_d256_bf16",
     "attn_split_merge",
     "attn_split_merge_bf16",
     "attn_pack_control",
@@ -523,10 +525,10 @@ impl FatbinAttention {
         recording.retain(buffers.metadata);
         recording.retain(buffers.table);
 
-        let (grid_x, threads) =
-            split_partial_launch_geometry(heads, kv_heads, lanes, per_lane, table_group)?;
+        let (partial_entry, grid_x, threads) =
+            split_partial_launch_bf16(heads, kv_heads, dim, lanes, per_lane, table_group)?;
         let entries = attention_entries(self.ordinal)?;
-        let partial_fn = entries.function("attn_split_partial_bf16")?;
+        let partial_fn = entries.function(partial_entry)?;
         record_3d(
             recording,
             partial_fn,
@@ -1390,6 +1392,31 @@ pub(super) fn split_partial_launch(
     let (grid_x, threads) =
         split_partial_launch_geometry(heads, kv_heads, lanes, per_lane, table_group)?;
     Ok(("attn_split_partial", grid_x, threads))
+}
+
+pub(super) fn split_partial_launch_bf16(
+    heads: usize,
+    kv_heads: usize,
+    dim: usize,
+    lanes: usize,
+    per_lane: bool,
+    table_group: usize,
+) -> Result<(&'static str, u32, u32)> {
+    let group = heads / kv_heads;
+    if lanes == 1
+        && (group == 1 || group == 2 || group == FAST_SPLIT_MAX_GROUP)
+        && (dim == FAST_SPLIT_DIM_128 || dim == FAST_SPLIT_DIM_256)
+    {
+        let entry = if dim == FAST_SPLIT_DIM_128 {
+            "attn_split_partial_fast_d128_bf16"
+        } else {
+            "attn_split_partial_fast_d256_bf16"
+        };
+        return Ok((entry, u32_of(kv_heads)?, FAST_SPLIT_THREADS));
+    }
+    let (grid_x, threads) =
+        split_partial_launch_geometry(heads, kv_heads, lanes, per_lane, table_group)?;
+    Ok(("attn_split_partial_bf16", grid_x, threads))
 }
 
 pub(super) fn split_partial_launch_geometry(

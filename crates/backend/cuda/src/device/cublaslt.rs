@@ -449,10 +449,6 @@ impl Support {
 
     /// Exercise every delegated projection shape before a graph records it, including non-router
     /// small-`N` dense projections when `has_experts` is false.
-    #[expect(
-        unsafe_code,
-        reason = "Audited warmup launch: both operands are allocated here with the extents the launch is told about"
-    )]
     pub fn warm_for(
         &mut self,
         m: usize,
@@ -473,17 +469,74 @@ impl Support {
             .runtime()
             .zeros::<f32>(m.saturating_mul(n))
             .map_err(internal)?;
-        let Ok(product) = Product::new(
+        self.warm_launch(
+            &context,
             [m, n, k],
             scratch.operand(),
-            tensor_buffer(weight)?,
+            weight,
             out.operand(),
-        ) else {
+            DATATYPE_F32,
+        )
+    }
+
+    /// Exercise a BF16-output delegated projection shape before a graph records it.
+    ///
+    /// # Errors
+    /// Propagates driver or cuBLAS warmup failures.
+    pub fn warm_bf16_for(
+        &self,
+        m: usize,
+        weight: &Matrix<bf16>,
+        n: usize,
+        k: usize,
+        has_experts: bool,
+    ) -> Result<()> {
+        let Some(context) = self.context.clone() else {
+            return Ok(());
+        };
+        if !delegate_dense_for(m, n, k, has_experts) {
+            return Ok(());
+        }
+        let activations = self
+            .device
+            .runtime()
+            .zeros::<bf16>(m.saturating_mul(k))
+            .map_err(internal)?;
+        let out = self
+            .device
+            .runtime()
+            .zeros::<bf16>(m.saturating_mul(n))
+            .map_err(internal)?;
+        self.warm_launch(
+            &context,
+            [m, n, k],
+            activations.operand(),
+            weight,
+            out.operand(),
+            DATATYPE_BF16,
+        )
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "Audited warmup launch: both operands are allocated here with the extents the launch is told about"
+    )]
+    fn warm_launch<O>(
+        &self,
+        context: &Arc<Context>,
+        [m, n, k]: [usize; GEMM_OPERANDS],
+        activations: Buffer<'_, Bf16>,
+        weight: &Matrix<bf16>,
+        out: Buffer<'_, O>,
+        out_datatype: i32,
+    ) -> Result<()> {
+        let Ok(product) = Product::checked([m, n, k], activations, tensor_buffer(weight)?, out)
+        else {
             return Ok(());
         };
         // SAFETY: the operands are live allocations whose extents were checked, and the stream
         // belongs to this device.
-        let status = unsafe { launch(&context, &product, DATATYPE_F32) };
+        let status = unsafe { launch(context, &product, out_datatype) };
         status.map_err(|code| device_error(format!("cublasGemmEx warmup status {code}")))?;
         self.device
             .reclaim_barrier()
@@ -564,6 +617,97 @@ impl Support {
         Ok(true)
     }
 
+    /// Record `out[m, n] = input[m, k] * weight[n, k]^T` directly from BF16 activations to BF16
+    /// output without intermediate narrowing scratch or copy.
+    ///
+    /// # Errors
+    /// Propagates launch failures; a shape that is not worth delegating is not an error.
+    pub fn record_dense_bf16_for(
+        &self,
+        scope: &Recording<'_>,
+        input: Buffer<'_, Bf16>,
+        weight: &Matrix<bf16>,
+        out: Buffer<'_, Bf16>,
+        extents: (usize, usize, usize),
+        has_experts: bool,
+    ) -> Result<bool> {
+        self.record_dense_bf16_typed(
+            scope,
+            input,
+            weight,
+            out,
+            extents,
+            has_experts,
+            DATATYPE_BF16,
+        )
+    }
+
+    /// Record `out[m, n] = input[m, k] * weight[n, k]^T` directly from BF16 activations to F32
+    /// output without intermediate narrowing scratch or copy.
+    ///
+    /// # Errors
+    /// Propagates launch failures; a shape that is not worth delegating is not an error.
+    pub fn record_dense_bf16_f32_for(
+        &self,
+        scope: &Recording<'_>,
+        input: Buffer<'_, Bf16>,
+        weight: &Matrix<bf16>,
+        out: Buffer<'_, f32>,
+        extents: (usize, usize, usize),
+        has_experts: bool,
+    ) -> Result<bool> {
+        self.record_dense_bf16_typed(
+            scope,
+            input,
+            weight,
+            out,
+            extents,
+            has_experts,
+            DATATYPE_F32,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Shared typed cuBLAS BF16 recording helper checks shape eligibility and retains operands"
+    )]
+    fn record_dense_bf16_typed<O>(
+        &self,
+        scope: &Recording<'_>,
+        input: Buffer<'_, Bf16>,
+        weight: &Matrix<bf16>,
+        out: Buffer<'_, O>,
+        (m, n, k): (usize, usize, usize),
+        has_experts: bool,
+        out_datatype: i32,
+    ) -> Result<bool> {
+        let Some(context) = self.context.clone() else {
+            return Ok(false);
+        };
+        if !delegate_dense_for(m, n, k, has_experts)
+            || Some(input.len()) != m.checked_mul(k)
+            || Some(out.len()) != m.checked_mul(n)
+        {
+            return Ok(false);
+        }
+        let weight = tensor_buffer(weight)?;
+        let product = Product::checked([m, n, k], input, weight, out).map_err(internal)?;
+        let op = GemmBf16 {
+            context,
+            product,
+            out_datatype,
+        };
+        let keep = [input.owner(), weight.owner(), out.owner()]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect::<Vec<Owner>>();
+        scope
+            .foreign(op, keep)
+            .map_err(|error| device_error(error.to_string()))?;
+        Ok(true)
+    }
+
     /// The BF16 activation scratch of `elements`, allocated the first time a shape needs it.
     fn scratch(&mut self, elements: usize) -> Result<Allocation<bf16>> {
         if let Some(scratch) = self.activations.get(&elements) {
@@ -590,6 +734,7 @@ fn internal(error: impl Display) -> Error {
 pub struct GemmBf16 {
     context: Arc<Context>,
     product: Product,
+    out_datatype: i32,
 }
 
 impl GemmBf16 {
@@ -607,6 +752,7 @@ impl GemmBf16 {
         Ok(Self {
             context,
             product: Product::new(extents, activations, weights, out)?,
+            out_datatype: DATATYPE_F32,
         })
     }
 }
@@ -628,7 +774,7 @@ impl Foreign for GemmBf16 {
         }
         // SAFETY: the operand extents were checked in `new`, the recording keeps them alive, and
         // the stream matches the one the handle was created for.
-        let status = unsafe { launch(&self.context, &self.product, DATATYPE_F32) };
+        let status = unsafe { launch(&self.context, &self.product, self.out_datatype) };
         status.map_err(|code| Error::new(ErrorCode::Backend, format!("cublasGemmEx status {code}")))
     }
 }

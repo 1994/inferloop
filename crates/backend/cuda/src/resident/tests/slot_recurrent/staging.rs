@@ -2,6 +2,7 @@ use super::super::super::slot_recurrent::*;
 use crate::constants::CONV_KERNEL_SIZE;
 use crate::device::CudaDevice;
 use crate::device::device_error;
+use crate::kernel_source::kernels;
 use crate::resident::ActivationArena;
 use crate::tests::support::fixture_graph;
 use cutile::prelude::DeviceOp;
@@ -111,8 +112,9 @@ fn contiguous_staging_preserves_rows_after_arena_reuse() -> Result<()> {
     )?;
     drop(narrow_arena);
     let copy = device.tile().capture(|scope| {
+        let kernels = kernels(0);
         for (index, node) in nodes.iter().enumerate() {
-            staging.record_node(scope, node, &arena, index)?;
+            staging.record_node(scope, node, &arena, &kernels, index)?;
         }
         Ok(())
     })?;

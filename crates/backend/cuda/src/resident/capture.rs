@@ -60,6 +60,7 @@ pub(super) enum CaptureMode {
 
 pub(super) struct Capture<'a> {
     pub scope: &'a Recording<'a>,
+    #[expect(dead_code, reason = "Retained for capture test harnesses")]
     pub device: &'a CudaDevice,
     pub arena: &'a mut ActivationArena,
     pub weights: &'a ProgramWeights,
@@ -613,6 +614,20 @@ impl Capture<'_> {
     ) -> Result<()> {
         let stride: usize = widths.iter().sum();
         let offset: usize = widths[..part].iter().sum();
+        if output.dtype() == ActivationDtype::Bf16 {
+            return self
+                .weights
+                .kernels
+                .block_residual
+                .split_columns_bf16(
+                    self.scope,
+                    output.buffer_bf16().map_err(error)?,
+                    self.input_buffer_bf16(node.inputs[0])?,
+                    stride,
+                    offset,
+                )
+                .map_err(error);
+        }
         self.weights
             .kernels
             .block_residual
@@ -729,8 +744,16 @@ impl Capture<'_> {
             .get(&node.inputs[1])
             .ok_or_else(|| error("missing projection"))?;
         if let Some(w) = weights.dense() {
+            #[cfg(test)]
+            let kernel = if small_gemm::precise_dense_enabled() {
+                DenseKernel::Compensated
+            } else {
+                DenseKernel::Native
+            };
+            #[cfg(not(test))]
+            let kernel = DenseKernel::Native;
             let plan = DenseRowsPlan {
-                kernel: DenseKernel::Compensated,
+                kernel,
                 rows: 1,
                 outputs: output.len(),
                 columns: input.len(),
@@ -756,56 +779,58 @@ impl Capture<'_> {
                 .dense_bf16_f32(self.scope, &plan, buffer(output)?, input, buffer(w)?)
                 .map_err(error);
         }
-        let f32_output = (output.dtype() == ActivationDtype::Bf16)
-            .then(|| self.device.runtime().zeros::<f32>(output.len()))
-            .transpose()?;
-        let flat = match &f32_output {
-            Some(out) => out.operand(),
-            None => buffer(output)?,
+        let input_len = input.len();
+        let out_len = if output.dtype() == ActivationDtype::Bf16 {
+            output.len()
+        } else {
+            0
         };
-        let widened = self.device.runtime().zeros::<f32>(input.len())?;
+        let [widened, out_f32] = self.arena.bridge_slices([input_len, out_len])?;
+        let flat = if out_len > 0 {
+            out_f32
+        } else {
+            buffer(output)?
+        };
+        let input = self.input_buffer_bf16(node.inputs[0])?;
         self.weights
             .kernels
             .state
-            .widen_bf16(self.scope, widened.operand(), input)
+            .widen_bf16(self.scope, widened, input)
             .map_err(error)?;
+        self.nvfp4.clear_quant_reuse();
         let activation = self.weights.activation_quantization(node.inputs[1]);
         if let Lowering::Quantized(quantized) = lower(
             Format::of(weights),
             activation,
             Mode::Single,
-            [1, output.len(), input.len()],
+            [1, output.len(), input_len],
         )? {
             nvfp4_gemm::record_certified(
                 (&self.weights.kernels, self.scope),
                 self.nvfp4,
                 weights,
                 quantized,
-                widened.operand(),
+                widened,
                 RowMajor::new(flat, 1, output.len())?,
-                input.len(),
+                input_len,
             )?;
         } else {
             weights.record(
                 &self.weights.kernels,
                 self.scope,
                 flat,
-                widened.operand(),
-                input.len(),
+                widened,
+                input_len,
                 self.weights.tiling.get(&node.inputs[1]).copied().unwrap_or(
                     LinearTiling::new(DEFAULT_TILE_ROWS, DEFAULT_TILE_COLUMNS).map_err(error)?,
                 ),
             )?;
         }
-        if let Some(out) = f32_output {
+        if out_len > 0 {
             self.weights
                 .kernels
                 .projection
-                .narrow_bf16(
-                    self.scope,
-                    output.buffer_bf16().map_err(error)?,
-                    out.operand(),
-                )
+                .narrow_bf16(self.scope, output.buffer_bf16().map_err(error)?, out_f32)
                 .map_err(error)?;
         }
         Ok(())

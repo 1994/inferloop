@@ -506,24 +506,187 @@ __device__ __forceinline__ void project(
     }
 }
 
+__device__ __forceinline__ void store_out(void* ptr, int64_t idx, float val, bool is_f32) {
+    if (is_f32) {
+        static_cast<float*>(ptr)[idx] = val;
+    } else {
+        static_cast<__nv_bfloat16*>(ptr)[idx] = __float2bfloat16_rn(val);
+    }
+}
+
+struct InputBf16 {
+    const __nv_bfloat16* row;
+    float inverse;
+    const float* weight;
+    float offset;
+};
+
+__device__ __forceinline__ void load8_bf16(
+    const InputBf16& in, int v, float4& low, float4& high) {
+    const uint4 packed = __ldg(reinterpret_cast<const uint4*>(in.row) + v);
+    const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&packed);
+    const float2 a = __bfloat1622float2(pairs[0]);
+    const float2 b = __bfloat1622float2(pairs[1]);
+    const float2 c = __bfloat1622float2(pairs[2]);
+    const float2 d = __bfloat1622float2(pairs[3]);
+    low = make_float4(a.x * in.inverse, a.y * in.inverse, b.x * in.inverse, b.y * in.inverse);
+    high = make_float4(c.x * in.inverse, c.y * in.inverse, d.x * in.inverse, d.y * in.inverse);
+    if (in.weight != nullptr) {
+        const int col = v * VECTOR;
+        const float4 wl = __ldg(reinterpret_cast<const float4*>(in.weight + col));
+        const float4 wh = __ldg(reinterpret_cast<const float4*>(in.weight + col + VECTOR / 2));
+        low.x *= wl.x + in.offset;
+        low.y *= wl.y + in.offset;
+        low.z *= wl.z + in.offset;
+        low.w *= wl.w + in.offset;
+        high.x *= wh.x + in.offset;
+        high.y *= wh.y + in.offset;
+        high.z *= wh.z + in.offset;
+        high.w *= wh.w + in.offset;
+    }
+}
+
+__device__ __forceinline__ float bf16_row_bf16(
+    const InputBf16& x, const __nv_bfloat16* weights, int columns, int row, int part, int split,
+    int lane) {
+    const uint4* weight =
+        reinterpret_cast<const uint4*>(weights + static_cast<int64_t>(row) * columns);
+    const int vectors = columns / VECTOR;
+    float sum = 0.0f;
+#pragma unroll 1
+    for (int v = part * WARP + lane; v < vectors; v += split * WARP) {
+        float4 low;
+        float4 high;
+        load8_bf16(x, v, low, high);
+        sum = dot8(__ldcs(weight + v), low, high, sum);
+    }
+#pragma unroll
+    for (int offset = WARP / 2; offset > 0; offset /= 2) {
+        sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+    }
+    return sum;
+}
+
+template <int SPLIT, int WARP_COUNT>
+__device__ __forceinline__ void project_bf16(
+    const __nv_bfloat16* __restrict__ x,
+    int normalize,
+    float epsilon,
+    const float* __restrict__ norm_weight,
+    float norm_offset,
+    int columns,
+    int segments,
+    int f32_out_mask,
+    const void* const (&weights)[MAX_SEGMENTS],
+    void* const (&outs)[MAX_SEGMENTS],
+    const int (&rows)[MAX_SEGMENTS]) {
+    constexpr int UNITS_PER_BLOCK = WARP_COUNT / SPLIT;
+    __shared__ float partial[WARP_COUNT];
+    int block = static_cast<int>(blockIdx.x);
+    const void* weight = nullptr;
+    void* out = nullptr;
+    int units = 0;
+    bool is_f32 = false;
+#pragma unroll
+    for (int s = 0; s < MAX_SEGMENTS; ++s) {
+        const int count = rows[s];
+        const int blocks = (count + UNITS_PER_BLOCK - 1) / UNITS_PER_BLOCK;
+        if (out == nullptr && s < segments) {
+            if (block < blocks) {
+                weight = weights[s];
+                out = outs[s];
+                units = count;
+                is_f32 = ((f32_out_mask >> s) & 1) != 0;
+            } else {
+                block -= blocks;
+            }
+        }
+    }
+    if (out == nullptr) {
+        return;
+    }
+    const int warp = static_cast<int>(threadIdx.x) / WARP;
+    InputBf16 input{x, 1.0f, normalize != 0 ? norm_weight : nullptr, norm_offset};
+    if (normalize != 0) {
+        __shared__ float squares[WARP_COUNT];
+        const uint4* source = reinterpret_cast<const uint4*>(x);
+        const int vectors = columns / VECTOR;
+        float sum = 0.0f;
+#pragma unroll 4
+        for (int i = static_cast<int>(threadIdx.x); i < vectors; i += WARP_COUNT * WARP) {
+            const uint4 packed = source[i];
+            const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&packed);
+            const float2 a = __bfloat1622float2(pairs[0]);
+            const float2 b = __bfloat1622float2(pairs[1]);
+            const float2 c = __bfloat1622float2(pairs[2]);
+            const float2 d = __bfloat1622float2(pairs[3]);
+            sum += a.x * a.x + a.y * a.y + b.x * b.x + b.y * b.y;
+            sum += c.x * c.x + c.y * c.y + d.x * d.x + d.y * d.y;
+        }
+#pragma unroll
+        for (int o = WARP / 2; o > 0; o /= 2) {
+            sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        }
+        if (threadIdx.x % WARP == 0) {
+            squares[warp] = sum;
+        }
+        __syncthreads();
+        float total = 0.0f;
+#pragma unroll
+        for (int w = 0; w < WARP_COUNT; ++w) {
+            total += squares[w];
+        }
+        input.inverse = 1.0f / sqrtf(total / static_cast<float>(columns) + epsilon);
+    }
+    const int lane = static_cast<int>(threadIdx.x) % WARP;
+    const int part = warp % SPLIT;
+    const int unit = block * UNITS_PER_BLOCK + warp / SPLIT;
+    const bool live = unit < units;
+    float sum = 0.0f;
+    if (live) {
+        sum = bf16_row_bf16(
+            input, static_cast<const __nv_bfloat16*>(weight), columns, unit, part, SPLIT, lane);
+    }
+    if constexpr (SPLIT == 1) {
+        if (live && lane == 0) {
+            store_out(out, unit, sum, is_f32);
+        }
+    } else {
+        if (lane == 0) {
+            partial[warp] = sum;
+        }
+        __syncthreads();
+        if (live && part == 0 && lane == 0) {
+            float total = partial[warp];
+#pragma unroll
+            for (int p = 1; p < SPLIT; ++p) {
+                total += partial[warp + p];
+            }
+            store_out(out, unit, total, is_f32);
+        }
+    }
+}
+
 // Multi-row BF16 projection of `[batch_rows, columns]` by up to MAX_SEGMENTS weights in one
 // launch: reads every weight vector once from DRAM for all `batch_rows <= MAX_M` rows while
 // keeping exact per-row F32 accumulation order identical to `bf16_row`.
-template <int SPLIT, int WARP_COUNT, int MAX_M>
+template <int SPLIT, int WARP_COUNT, int MAX_M, bool BF16_IO = false>
 __device__ __forceinline__ void project_rows(
-    const float* __restrict__ x,
+    const void* __restrict__ x,
     int batch_rows,
     int columns,
     int segments,
+    int f32_out_mask,
     const void* const (&weights)[MAX_SEGMENTS],
-    float* const (&outs)[MAX_SEGMENTS],
+    void* const (&outs)[MAX_SEGMENTS],
     const int (&rows)[MAX_SEGMENTS]) {
     constexpr int UNITS_PER_BLOCK = WARP_COUNT / SPLIT;
     __shared__ float partial[WARP_COUNT][MAX_M];
     int block = static_cast<int>(blockIdx.x);
     const __nv_bfloat16* weight = nullptr;
-    float* out = nullptr;
+    void* out = nullptr;
     int units = 0;
+    bool is_f32 = true;
 #pragma unroll
     for (int s = 0; s < MAX_SEGMENTS; ++s) {
         const int count = rows[s];
@@ -533,6 +696,9 @@ __device__ __forceinline__ void project_rows(
                 weight = static_cast<const __nv_bfloat16*>(weights[s]);
                 out = outs[s];
                 units = count;
+                if constexpr (BF16_IO) {
+                    is_f32 = ((f32_out_mask >> s) & 1) != 0;
+                }
             } else {
                 block -= blocks;
             }
@@ -540,6 +706,9 @@ __device__ __forceinline__ void project_rows(
     }
     if (out == nullptr) {
         return;
+    }
+    if constexpr (!BF16_IO) {
+        (void)f32_out_mask;
     }
     const int warp = static_cast<int>(threadIdx.x) / WARP;
     const int lane = static_cast<int>(threadIdx.x) % WARP;
@@ -568,9 +737,26 @@ __device__ __forceinline__ void project_rows(
 #pragma unroll
             for (int m = 0; m < MAX_M; ++m) {
                 if (m < batch_rows) {
-                    const float* xm = x + static_cast<int64_t>(m) * columns + col;
-                    const float4 low = __ldg(reinterpret_cast<const float4*>(xm));
-                    const float4 high = __ldg(reinterpret_cast<const float4*>(xm + 4));
+                    float4 low;
+                    float4 high;
+                    if constexpr (BF16_IO) {
+                        const __nv_bfloat16* xm = static_cast<const __nv_bfloat16*>(x) +
+                                                  static_cast<int64_t>(m) * columns + col;
+                        const uint4 xp = __ldg(reinterpret_cast<const uint4*>(xm));
+                        const __nv_bfloat162* xpairs =
+                            reinterpret_cast<const __nv_bfloat162*>(&xp);
+                        const float2 xa = __bfloat1622float2(xpairs[0]);
+                        const float2 xb = __bfloat1622float2(xpairs[1]);
+                        const float2 xc = __bfloat1622float2(xpairs[2]);
+                        const float2 xd = __bfloat1622float2(xpairs[3]);
+                        low = make_float4(xa.x, xa.y, xb.x, xb.y);
+                        high = make_float4(xc.x, xc.y, xd.x, xd.y);
+                    } else {
+                        const float* xm = static_cast<const float*>(x) +
+                                          static_cast<int64_t>(m) * columns + col;
+                        low = __ldg(reinterpret_cast<const float4*>(xm));
+                        high = __ldg(reinterpret_cast<const float4*>(xm + 4));
+                    }
                     float s = sum[m];
                     s = fmaf(a.x, low.x, s);
                     s = fmaf(a.y, low.y, s);
@@ -595,7 +781,12 @@ __device__ __forceinline__ void project_rows(
             }
             if constexpr (SPLIT == 1) {
                 if (live && lane == 0) {
-                    out[static_cast<int64_t>(m) * units + unit] = s;
+                    const int64_t dst = static_cast<int64_t>(m) * units + unit;
+                    if constexpr (BF16_IO) {
+                        store_out(out, dst, s, is_f32);
+                    } else {
+                        static_cast<float*>(out)[dst] = s;
+                    }
                 }
             } else {
                 if (lane == 0) {
@@ -612,27 +803,33 @@ __device__ __forceinline__ void project_rows(
             for (int p = 1; p < SPLIT; ++p) {
                 total += partial[warp + p][lane];
             }
-            out[static_cast<int64_t>(lane) * units + unit] = total;
+            const int64_t dst = static_cast<int64_t>(lane) * units + unit;
+            if constexpr (BF16_IO) {
+                store_out(out, dst, total, is_f32);
+            } else {
+                static_cast<float*>(out)[dst] = total;
+            }
         }
     }
 }
 
 // Multi-row BF16 Tensor Core projection (16 output rows/CTA x 4 K-warps) over up to MAX_SEGMENTS
-// weights reading the same `[batch_rows, columns]` F32 input. Rounds activations to BF16 per MMA
-// tile and reduces warps and optional Split-K partitions in a fixed deterministic order.
+// weights reading the same `[batch_rows, columns]` input. F32 activations round to BF16 per MMA
+// tile; BF16 activations load directly via uint4/uint32 with zero conversion.
 // Host requires `columns % 64 == 0`, 16-byte alignment, and `2 <= batch_rows <= MAX_M`.
-template <int MAX_M, bool SPLIT_K_ENABLED, bool LAST_BLOCK = false>
+template <int MAX_M, bool SPLIT_K_ENABLED, bool LAST_BLOCK = false, bool BF16_IO = false>
 __device__ __forceinline__ void project_mma_rows(
     float* __restrict__ scratch,
     int* __restrict__ counters,
     int split_k,
     int total_n,
-    const float* __restrict__ x,
+    const void* __restrict__ x,
     int batch_rows,
     int columns,
     int segments,
+    int f32_out_mask,
     const void* const (&weights)[MAX_SEGMENTS],
-    float* const (&outs)[MAX_SEGMENTS],
+    void* const (&outs)[MAX_SEGMENTS],
     const int (&rows)[MAX_SEGMENTS]) {
     constexpr int N_TILES = MAX_M / MMA_N;
     __shared__ float smem[WARPS][MMA_M][MAX_M];
@@ -641,11 +838,12 @@ __device__ __forceinline__ void project_mma_rows(
     int tile_idx = global_tile;
     const int split_id = SPLIT_K_ENABLED ? (static_cast<int>(blockIdx.x) % split_k) : 0;
     const __nv_bfloat16* weight = nullptr;
-    float* out = nullptr;
+    void* out = nullptr;
     int seg_rows = 0;
     int seg_offset = 0;
     int unit_row = 0;
     int running_offset = 0;
+    bool is_f32 = true;
 #pragma unroll
     for (int s = 0; s < MAX_SEGMENTS; ++s) {
         const int count = rows[s];
@@ -657,6 +855,9 @@ __device__ __forceinline__ void project_mma_rows(
                 seg_rows = count;
                 seg_offset = running_offset;
                 unit_row = tile_idx * MMA_M;
+                if constexpr (BF16_IO) {
+                    is_f32 = ((f32_out_mask >> s) & 1) != 0;
+                }
             } else {
                 tile_idx -= tiles;
             }
@@ -667,6 +868,9 @@ __device__ __forceinline__ void project_mma_rows(
     }
     if (out == nullptr) {
         return;
+    }
+    if constexpr (!BF16_IO) {
+        (void)f32_out_mask;
     }
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -682,13 +886,20 @@ __device__ __forceinline__ void project_mma_rows(
     const uint32_t* w_ptr1 =
         live1 ? reinterpret_cast<const uint32_t*>(weight + static_cast<int64_t>(r1) * columns)
               : nullptr;
-    const float2* x_rows[N_TILES];
+    const void* x_rows[N_TILES];
 #pragma unroll
     for (int nt = 0; nt < N_TILES; ++nt) {
         const int m_idx = nt * MMA_N + group;
-        x_rows[nt] = m_idx < batch_rows
-                         ? reinterpret_cast<const float2*>(x + static_cast<int64_t>(m_idx) * columns)
-                         : nullptr;
+        if constexpr (BF16_IO) {
+            x_rows[nt] = m_idx < batch_rows
+                             ? static_cast<const __nv_bfloat16*>(x) +
+                                   static_cast<int64_t>(m_idx) * columns
+                             : nullptr;
+        } else {
+            x_rows[nt] = m_idx < batch_rows
+                             ? static_cast<const float*>(x) + static_cast<int64_t>(m_idx) * columns
+                             : nullptr;
+        }
     }
     float c[N_TILES][4];
 #pragma unroll
@@ -710,11 +921,6 @@ __device__ __forceinline__ void project_mma_rows(
         }
         const uint4* w_vec0 = reinterpret_cast<const uint4*>(w_ptr0);
         const uint4* w_vec1 = reinterpret_cast<const uint4*>(w_ptr1);
-        const float4* x_vec[N_TILES];
-#pragma unroll
-        for (int nt = 0; nt < N_TILES; ++nt) {
-            x_vec[nt] = reinterpret_cast<const float4*>(x_rows[nt]);
-        }
 #pragma unroll 2
         for (int step = step_start; step < step_end; ++step) {
             // Each warp covers 32 K-elements = 4 uint4s (1 uint4 = 8 BF16 per tid in 0..3).
@@ -729,13 +935,22 @@ __device__ __forceinline__ void project_mma_rows(
                 uint32_t b1_lo = 0u;
                 uint32_t b0_hi = 0u;
                 uint32_t b1_hi = 0u;
-                if (x_vec[nt] != nullptr) {
-                    const float4 f0 = __ldg(x_vec[nt] + x_idx);
-                    const float4 f1 = __ldg(x_vec[nt] + x_idx + 1);
-                    b0_lo = pack_bf162(f0.x, f0.y);
-                    b1_lo = pack_bf162(f0.z, f0.w);
-                    b0_hi = pack_bf162(f1.x, f1.y);
-                    b1_hi = pack_bf162(f1.z, f1.w);
+                if (x_rows[nt] != nullptr) {
+                    if constexpr (BF16_IO) {
+                        const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x_rows[nt]) + w_idx);
+                        b0_lo = xv.x;
+                        b1_lo = xv.y;
+                        b0_hi = xv.z;
+                        b1_hi = xv.w;
+                    } else {
+                        const float4* x_vec = reinterpret_cast<const float4*>(x_rows[nt]);
+                        const float4 f0 = __ldg(x_vec + x_idx);
+                        const float4 f1 = __ldg(x_vec + x_idx + 1);
+                        b0_lo = pack_bf162(f0.x, f0.y);
+                        b1_lo = pack_bf162(f0.z, f0.w);
+                        b0_hi = pack_bf162(f1.x, f1.y);
+                        b1_hi = pack_bf162(f1.z, f1.w);
+                    }
                 }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 asm volatile(
@@ -772,10 +987,17 @@ __device__ __forceinline__ void project_mma_rows(
                 uint32_t b0 = 0u;
                 uint32_t b1 = 0u;
                 if (x_rows[nt] != nullptr) {
-                    const float2 f0 = __ldg(x_rows[nt] + col_pair);
-                    const float2 f1 = __ldg(x_rows[nt] + col_pair + 4);
-                    b0 = pack_bf162(f0.x, f0.y);
-                    b1 = pack_bf162(f1.x, f1.y);
+                    if constexpr (BF16_IO) {
+                        const uint32_t* x_u32 = reinterpret_cast<const uint32_t*>(x_rows[nt]);
+                        b0 = __ldg(x_u32 + col_pair);
+                        b1 = __ldg(x_u32 + col_pair + 4);
+                    } else {
+                        const float2* x_f2 = reinterpret_cast<const float2*>(x_rows[nt]);
+                        const float2 f0 = __ldg(x_f2 + col_pair);
+                        const float2 f1 = __ldg(x_f2 + col_pair + 4);
+                        b0 = pack_bf162(f0.x, f0.y);
+                        b1 = pack_bf162(f1.x, f1.y);
+                    }
                 }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 asm volatile(
@@ -805,7 +1027,12 @@ __device__ __forceinline__ void project_mma_rows(
             const float total =
                 ((smem[0][r][m] + smem[1][r][m]) + smem[2][r][m]) + smem[3][r][m];
             if constexpr (!SPLIT_K_ENABLED) {
-                out[static_cast<int64_t>(m) * seg_rows + out_row] = total;
+                const int64_t dst = static_cast<int64_t>(m) * seg_rows + out_row;
+                if constexpr (BF16_IO) {
+                    store_out(out, dst, total, is_f32);
+                } else {
+                    static_cast<float*>(out)[dst] = total;
+                }
             } else {
                 scratch[(static_cast<int64_t>(split_id) * batch_rows + m) * total_n +
                         (seg_offset + out_row)] = total;
@@ -833,7 +1060,12 @@ __device__ __forceinline__ void project_mma_rows(
                         acc += __ldcg(scratch +
                                       (static_cast<int64_t>(s) * batch_rows + m) * total_n + col);
                     }
-                    out[static_cast<int64_t>(m) * seg_rows + out_row] = acc;
+                    const int64_t dst = static_cast<int64_t>(m) * seg_rows + out_row;
+                    if constexpr (BF16_IO) {
+                        store_out(out, dst, acc, is_f32);
+                    } else {
+                        static_cast<float*>(out)[dst] = acc;
+                    }
                 }
             }
             __syncthreads();
@@ -1343,10 +1575,41 @@ __device__ __forceinline__ void lmhead_int8_tile16(
 #define DENSE_GEMV_ROWS_BODY(SPLIT, WARP_COUNT, MAX_M)                                           \
     await_predecessor();                                                                         \
     const void* const weights[MAX_SEGMENTS] = {w0, w1, w2, w3, w4, w5, w6, w7};                  \
-    float* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};                          \
+    void* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};                           \
     const int rows[MAX_SEGMENTS] = {r0, r1, r2, r3, r4, r5, r6, r7};                             \
-    project_rows<SPLIT, WARP_COUNT, MAX_M>(x, batch_rows, columns, segments, weights, outs,      \
-                                           rows);
+    project_rows<SPLIT, WARP_COUNT, MAX_M, false>(x, batch_rows, columns, segments, ~0, weights, \
+                                                  outs, rows);
+
+#define DENSE_GEMV_BF16_PARAMETERS                                                               \
+    const __nv_bfloat16 *__restrict__ x, int normalize, float epsilon,                           \
+        const float *__restrict__ norm_weight, float norm_offset, int columns, int segments,     \
+        int f32_out_mask, const void *w0, const void *w1, const void *w2, const void *w3,        \
+        const void *w4, const void *w5, const void *w6, const void *w7, void *o0, void *o1,      \
+        void *o2, void *o3, void *o4, void *o5, void *o6, void *o7, int r0, int r1, int r2,      \
+        int r3, int r4, int r5, int r6, int r7
+
+#define DENSE_GEMV_BF16_BODY(SPLIT, WARP_COUNT)                                                  \
+    await_predecessor();                                                                         \
+    const void* const weights[MAX_SEGMENTS] = {w0, w1, w2, w3, w4, w5, w6, w7};                  \
+    void* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};                           \
+    const int rows[MAX_SEGMENTS] = {r0, r1, r2, r3, r4, r5, r6, r7};                             \
+    project_bf16<SPLIT, WARP_COUNT>(x, normalize, epsilon, norm_weight, norm_offset, columns,    \
+                                    segments, f32_out_mask, weights, outs, rows);
+
+#define DENSE_GEMV_ROWS_BF16_PARAMETERS                                                          \
+    const __nv_bfloat16 *__restrict__ x, int batch_rows, int columns, int segments,              \
+        int f32_out_mask, const void *w0, const void *w1, const void *w2, const void *w3,        \
+        const void *w4, const void *w5, const void *w6, const void *w7, void *o0, void *o1,      \
+        void *o2, void *o3, void *o4, void *o5, void *o6, void *o7, int r0, int r1, int r2,      \
+        int r3, int r4, int r5, int r6, int r7
+
+#define DENSE_GEMV_ROWS_BF16_BODY(SPLIT, WARP_COUNT, MAX_M)                                      \
+    await_predecessor();                                                                         \
+    const void* const weights[MAX_SEGMENTS] = {w0, w1, w2, w3, w4, w5, w6, w7};                  \
+    void* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};                           \
+    const int rows[MAX_SEGMENTS] = {r0, r1, r2, r3, r4, r5, r6, r7};                             \
+    project_rows<SPLIT, WARP_COUNT, MAX_M, true>(x, batch_rows, columns, segments, f32_out_mask, \
+                                                 weights, outs, rows);
 
 // BF16-only single-row launches.
 extern "C" __global__ void __launch_bounds__(THREADS) dense_gemv_s1(DENSE_GEMV_PARAMETERS) {
@@ -1442,20 +1705,22 @@ extern "C" __global__ void __launch_bounds__(THREADS)
 dense_mma_rows8(DENSE_GEMV_ROWS_PARAMETERS) {
     await_predecessor();
     const void* const weights[MAX_SEGMENTS] = {w0, w1, w2, w3, w4, w5, w6, w7};
-    float* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};
+    void* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};
     const int rows[MAX_SEGMENTS] = {r0, r1, r2, r3, r4, r5, r6, r7};
-    project_mma_rows<MAX_BATCH_ROWS_8, false>(nullptr, nullptr, 1, 0, x, batch_rows, columns,
-                                              segments, weights, outs, rows);
+    project_mma_rows<MAX_BATCH_ROWS_8, false, false, false>(nullptr, nullptr, 1, 0, x, batch_rows,
+                                                            columns, segments, ~0, weights, outs,
+                                                            rows);
 }
 
 extern "C" __global__ void __launch_bounds__(THREADS, 4)
 dense_mma_rows16(DENSE_GEMV_ROWS_PARAMETERS) {
     await_predecessor();
     const void* const weights[MAX_SEGMENTS] = {w0, w1, w2, w3, w4, w5, w6, w7};
-    float* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};
+    void* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};
     const int rows[MAX_SEGMENTS] = {r0, r1, r2, r3, r4, r5, r6, r7};
-    project_mma_rows<MAX_BATCH_ROWS_16, false>(nullptr, nullptr, 1, 0, x, batch_rows, columns,
-                                               segments, weights, outs, rows);
+    project_mma_rows<MAX_BATCH_ROWS_16, false, false, false>(nullptr, nullptr, 1, 0, x, batch_rows,
+                                                             columns, segments, ~0, weights, outs,
+                                                             rows);
 }
 
 // Multi-row BF16 Tensor Core launches with deterministic Split-K into `scratch`.
@@ -1464,11 +1729,11 @@ dense_mma_rows8_sk(float* __restrict__ scratch, int split_k, int total_n,
                    DENSE_GEMV_ROWS_PARAMETERS) {
     await_predecessor();
     const void* const weights[MAX_SEGMENTS] = {w0, w1, w2, w3, w4, w5, w6, w7};
-    float* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};
+    void* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};
     const int rows[MAX_SEGMENTS] = {r0, r1, r2, r3, r4, r5, r6, r7};
-    project_mma_rows<MAX_BATCH_ROWS_8, true, false>(scratch, nullptr, split_k, total_n, x,
-                                                    batch_rows, columns, segments, weights, outs,
-                                                    rows);
+    project_mma_rows<MAX_BATCH_ROWS_8, true, false, false>(scratch, nullptr, split_k, total_n, x,
+                                                           batch_rows, columns, segments, ~0,
+                                                           weights, outs, rows);
 }
 
 extern "C" __global__ void __launch_bounds__(THREADS, 4)
@@ -1476,11 +1741,11 @@ dense_mma_rows16_sk(float* __restrict__ scratch, int split_k, int total_n,
                     DENSE_GEMV_ROWS_PARAMETERS) {
     await_predecessor();
     const void* const weights[MAX_SEGMENTS] = {w0, w1, w2, w3, w4, w5, w6, w7};
-    float* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};
+    void* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};
     const int rows[MAX_SEGMENTS] = {r0, r1, r2, r3, r4, r5, r6, r7};
-    project_mma_rows<MAX_BATCH_ROWS_16, true, false>(scratch, nullptr, split_k, total_n, x,
-                                                     batch_rows, columns, segments, weights, outs,
-                                                     rows);
+    project_mma_rows<MAX_BATCH_ROWS_16, true, false, false>(scratch, nullptr, split_k, total_n, x,
+                                                            batch_rows, columns, segments, ~0,
+                                                            weights, outs, rows);
 }
 
 // Single-launch deterministic Last-Block Split-K BF16 Tensor Core launches (fixed 0..split_k-1 sum).
@@ -1489,11 +1754,11 @@ dense_mma_rows8_sk_lb(float* __restrict__ scratch, int* __restrict__ counters, i
                       int total_n, DENSE_GEMV_ROWS_PARAMETERS) {
     await_predecessor();
     const void* const weights[MAX_SEGMENTS] = {w0, w1, w2, w3, w4, w5, w6, w7};
-    float* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};
+    void* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};
     const int rows[MAX_SEGMENTS] = {r0, r1, r2, r3, r4, r5, r6, r7};
-    project_mma_rows<MAX_BATCH_ROWS_8, true, true>(scratch, counters, split_k, total_n, x,
-                                                   batch_rows, columns, segments, weights, outs,
-                                                   rows);
+    project_mma_rows<MAX_BATCH_ROWS_8, true, true, false>(scratch, counters, split_k, total_n, x,
+                                                          batch_rows, columns, segments, ~0,
+                                                          weights, outs, rows);
 }
 
 extern "C" __global__ void __launch_bounds__(THREADS, 4)
@@ -1501,11 +1766,144 @@ dense_mma_rows16_sk_lb(float* __restrict__ scratch, int* __restrict__ counters, 
                        int total_n, DENSE_GEMV_ROWS_PARAMETERS) {
     await_predecessor();
     const void* const weights[MAX_SEGMENTS] = {w0, w1, w2, w3, w4, w5, w6, w7};
-    float* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};
+    void* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};
     const int rows[MAX_SEGMENTS] = {r0, r1, r2, r3, r4, r5, r6, r7};
-    project_mma_rows<MAX_BATCH_ROWS_16, true, true>(scratch, counters, split_k, total_n, x,
-                                                    batch_rows, columns, segments, weights, outs,
-                                                    rows);
+    project_mma_rows<MAX_BATCH_ROWS_16, true, true, false>(scratch, counters, split_k, total_n, x,
+                                                           batch_rows, columns, segments, ~0,
+                                                           weights, outs, rows);
+}
+
+// Native BF16-input single-row launches (BF16 or F32 output per segment via `f32_out_mask`).
+extern "C" __global__ void __launch_bounds__(THREADS)
+dense_gemv_bf16_s1(DENSE_GEMV_BF16_PARAMETERS) {
+    DENSE_GEMV_BF16_BODY(1, WARPS)
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS)
+dense_gemv_bf16_s2(DENSE_GEMV_BF16_PARAMETERS) {
+    DENSE_GEMV_BF16_BODY(2, WARPS)
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS)
+dense_gemv_bf16_s4(DENSE_GEMV_BF16_PARAMETERS) {
+    DENSE_GEMV_BF16_BODY(4, WARPS)
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS_S8)
+dense_gemv_bf16_s8(DENSE_GEMV_BF16_PARAMETERS) {
+    DENSE_GEMV_BF16_BODY(8, WARPS_S8)
+}
+
+// Native BF16-input multi-row fallback launches (2..=8 and 9..=16 rows, columns % 64 != 0).
+extern "C" __global__ void __launch_bounds__(THREADS)
+dense_gemv_rows8_bf16_s1(DENSE_GEMV_ROWS_BF16_PARAMETERS) {
+    DENSE_GEMV_ROWS_BF16_BODY(1, WARPS, MAX_BATCH_ROWS_8)
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS)
+dense_gemv_rows8_bf16_s2(DENSE_GEMV_ROWS_BF16_PARAMETERS) {
+    DENSE_GEMV_ROWS_BF16_BODY(2, WARPS, MAX_BATCH_ROWS_8)
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS)
+dense_gemv_rows8_bf16_s4(DENSE_GEMV_ROWS_BF16_PARAMETERS) {
+    DENSE_GEMV_ROWS_BF16_BODY(4, WARPS, MAX_BATCH_ROWS_8)
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS_S8)
+dense_gemv_rows8_bf16_s8(DENSE_GEMV_ROWS_BF16_PARAMETERS) {
+    DENSE_GEMV_ROWS_BF16_BODY(8, WARPS_S8, MAX_BATCH_ROWS_8)
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS, 4)
+dense_gemv_rows16_bf16_s1(DENSE_GEMV_ROWS_BF16_PARAMETERS) {
+    DENSE_GEMV_ROWS_BF16_BODY(1, WARPS, MAX_BATCH_ROWS_16)
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS, 4)
+dense_gemv_rows16_bf16_s2(DENSE_GEMV_ROWS_BF16_PARAMETERS) {
+    DENSE_GEMV_ROWS_BF16_BODY(2, WARPS, MAX_BATCH_ROWS_16)
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS, 4)
+dense_gemv_rows16_bf16_s4(DENSE_GEMV_ROWS_BF16_PARAMETERS) {
+    DENSE_GEMV_ROWS_BF16_BODY(4, WARPS, MAX_BATCH_ROWS_16)
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS_S8, 2)
+dense_gemv_rows16_bf16_s8(DENSE_GEMV_ROWS_BF16_PARAMETERS) {
+    DENSE_GEMV_ROWS_BF16_BODY(8, WARPS_S8, MAX_BATCH_ROWS_16)
+}
+
+// Native BF16-input multi-row Tensor Core launches (direct uint4/uint32 loads, zero pack_bf162).
+extern "C" __global__ void __launch_bounds__(THREADS)
+dense_mma_rows8_bf16(DENSE_GEMV_ROWS_BF16_PARAMETERS) {
+    await_predecessor();
+    const void* const weights[MAX_SEGMENTS] = {w0, w1, w2, w3, w4, w5, w6, w7};
+    void* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};
+    const int rows[MAX_SEGMENTS] = {r0, r1, r2, r3, r4, r5, r6, r7};
+    project_mma_rows<MAX_BATCH_ROWS_8, false, false, true>(nullptr, nullptr, 1, 0, x, batch_rows,
+                                                           columns, segments, f32_out_mask,
+                                                           weights, outs, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS, 4)
+dense_mma_rows16_bf16(DENSE_GEMV_ROWS_BF16_PARAMETERS) {
+    await_predecessor();
+    const void* const weights[MAX_SEGMENTS] = {w0, w1, w2, w3, w4, w5, w6, w7};
+    void* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};
+    const int rows[MAX_SEGMENTS] = {r0, r1, r2, r3, r4, r5, r6, r7};
+    project_mma_rows<MAX_BATCH_ROWS_16, false, false, true>(nullptr, nullptr, 1, 0, x, batch_rows,
+                                                            columns, segments, f32_out_mask,
+                                                            weights, outs, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS)
+dense_mma_rows8_sk_bf16(float* __restrict__ scratch, int split_k, int total_n,
+                        DENSE_GEMV_ROWS_BF16_PARAMETERS) {
+    await_predecessor();
+    const void* const weights[MAX_SEGMENTS] = {w0, w1, w2, w3, w4, w5, w6, w7};
+    void* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};
+    const int rows[MAX_SEGMENTS] = {r0, r1, r2, r3, r4, r5, r6, r7};
+    project_mma_rows<MAX_BATCH_ROWS_8, true, false, true>(scratch, nullptr, split_k, total_n, x,
+                                                          batch_rows, columns, segments,
+                                                          f32_out_mask, weights, outs, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS, 4)
+dense_mma_rows16_sk_bf16(float* __restrict__ scratch, int split_k, int total_n,
+                         DENSE_GEMV_ROWS_BF16_PARAMETERS) {
+    await_predecessor();
+    const void* const weights[MAX_SEGMENTS] = {w0, w1, w2, w3, w4, w5, w6, w7};
+    void* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};
+    const int rows[MAX_SEGMENTS] = {r0, r1, r2, r3, r4, r5, r6, r7};
+    project_mma_rows<MAX_BATCH_ROWS_16, true, false, true>(scratch, nullptr, split_k, total_n, x,
+                                                           batch_rows, columns, segments,
+                                                           f32_out_mask, weights, outs, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS)
+dense_mma_rows8_sk_lb_bf16(float* __restrict__ scratch, int* __restrict__ counters, int split_k,
+                           int total_n, DENSE_GEMV_ROWS_BF16_PARAMETERS) {
+    await_predecessor();
+    const void* const weights[MAX_SEGMENTS] = {w0, w1, w2, w3, w4, w5, w6, w7};
+    void* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};
+    const int rows[MAX_SEGMENTS] = {r0, r1, r2, r3, r4, r5, r6, r7};
+    project_mma_rows<MAX_BATCH_ROWS_8, true, true, true>(scratch, counters, split_k, total_n, x,
+                                                         batch_rows, columns, segments,
+                                                         f32_out_mask, weights, outs, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS, 4)
+dense_mma_rows16_sk_lb_bf16(float* __restrict__ scratch, int* __restrict__ counters, int split_k,
+                            int total_n, DENSE_GEMV_ROWS_BF16_PARAMETERS) {
+    await_predecessor();
+    const void* const weights[MAX_SEGMENTS] = {w0, w1, w2, w3, w4, w5, w6, w7};
+    void* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};
+    const int rows[MAX_SEGMENTS] = {r0, r1, r2, r3, r4, r5, r6, r7};
+    project_mma_rows<MAX_BATCH_ROWS_16, true, true, true>(scratch, counters, split_k, total_n, x,
+                                                          batch_rows, columns, segments,
+                                                          f32_out_mask, weights, outs, rows);
 }
 
 // Deterministic Split-K reduction from `scratch[split_k, batch_rows, total_n]` into segment outputs.
@@ -1542,6 +1940,44 @@ extern "C" __global__ void __launch_bounds__(THREADS) dense_mma_reduce(
     }
     if (out != nullptr) {
         out[static_cast<int64_t>(m) * seg_rows + local_n] = acc;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS) dense_mma_reduce_bf16(
+    const float* __restrict__ scratch, int batch_rows, int split_k, int total_n, int segments,
+    int f32_out_mask, void* o0, void* o1, void* o2, void* o3, void* o4, void* o5, void* o6,
+    void* o7, int r0, int r1, int r2, int r3, int r4, int r5, int r6, int r7) {
+    await_predecessor();
+    const int idx = static_cast<int>(blockIdx.x) * THREADS + static_cast<int>(threadIdx.x);
+    if (idx >= batch_rows * total_n) {
+        return;
+    }
+    const int m = idx / total_n;
+    const int gn = idx % total_n;
+    float acc = 0.0f;
+    for (int s = 0; s < split_k; ++s) {
+        acc += scratch[(static_cast<int64_t>(s) * batch_rows + m) * total_n + gn];
+    }
+    void* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};
+    const int rows[MAX_SEGMENTS] = {r0, r1, r2, r3, r4, r5, r6, r7};
+    int local_n = gn;
+    void* out = nullptr;
+    int seg_rows = 0;
+    bool is_f32 = false;
+#pragma unroll
+    for (int s = 0; s < MAX_SEGMENTS; ++s) {
+        if (out == nullptr && s < segments) {
+            if (local_n < rows[s]) {
+                out = outs[s];
+                seg_rows = rows[s];
+                is_f32 = ((f32_out_mask >> s) & 1) != 0;
+            } else {
+                local_n -= rows[s];
+            }
+        }
+    }
+    if (out != nullptr) {
+        store_out(out, static_cast<int64_t>(m) * seg_rows + local_n, acc, is_f32);
     }
 }
 

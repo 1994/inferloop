@@ -1,6 +1,6 @@
 use infer_backend_cuda::diagnostics::GraphProfileScope;
 use infer_backend_cuda::mlp::Matrix;
-use infer_backend_cuda::resident::NarrowElement;
+use infer_backend_cuda::resident::{ActivationDtype, NarrowElement};
 use infer_backend_cuda::strategy::default_tiling;
 use infer_backend_cuda::tuning::resident_gemm::ResidentTuningSession;
 use infer_backend_cuda::tuning::{TuningStore, table_path_from};
@@ -114,6 +114,7 @@ fn weights(device: &CudaDevice, d: usize, id: TensorId) -> Result<ProgramWeights
         narrow_prefill_width: 0,
         attention_profile: infer_backend_cuda::AttentionProfile::Canonical,
         recurrent_profile: infer_backend_cuda::RecurrentProfile::F32,
+        activation_dtype: ActivationDtype::F32,
         kv_scales: BTreeMap::new(),
         kv_element: NarrowElement::default(),
         tiling: BTreeMap::new(),

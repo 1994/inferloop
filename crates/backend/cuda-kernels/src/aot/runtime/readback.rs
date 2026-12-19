@@ -215,6 +215,31 @@ impl Device {
         }
     }
 
+    /// Replay `graph`, optional `middle` (such as a BF16→F32 hidden widen tail), and then
+    /// `selector`, then copy `copies` and `tokens` back, in one submission.
+    #[must_use]
+    pub fn replay_pair_with_tail_and_read_back(
+        &self,
+        (graph, middle, selector): (&Graph, Option<&Graph>, &Graph),
+        copies: Copies,
+        tokens: Copies,
+    ) -> Flight {
+        const PAIR_GRAPH_COUNT: usize = 2;
+        let mut graphs = Vec::with_capacity(PAIR_GRAPH_COUNT + usize::from(middle.is_some()));
+        graphs.push(Arc::clone(&graph.0));
+        if let Some(middle) = middle {
+            graphs.push(Arc::clone(&middle.0));
+        }
+        graphs.push(Arc::clone(&selector.0));
+        Flight {
+            state: State::Pending {
+                device: self.clone(),
+                graphs,
+                copies: vec![copies, tokens],
+            },
+        }
+    }
+
     /// Replay `graph` and then `selector`, then copy `copies` and `tokens` back, in one
     /// submission: a step's hidden rows and the tokens chosen from them.
     #[must_use]
@@ -224,12 +249,6 @@ impl Device {
         copies: Copies,
         tokens: Copies,
     ) -> Flight {
-        Flight {
-            state: State::Pending {
-                device: self.clone(),
-                graphs: vec![Arc::clone(&graph.0), Arc::clone(&selector.0)],
-                copies: vec![copies, tokens],
-            },
-        }
+        self.replay_pair_with_tail_and_read_back((graph, None, selector), copies, tokens)
     }
 }

@@ -17,10 +17,12 @@ use crate::kernel_source::runtime::Allocation;
 use crate::tuning::recurrent::select;
 use crate::{
     device::{CudaDevice, device_error},
-    resident::{ActivationArena, ProgramWeights},
+    resident::{ActivationArena, ActivationDtype, ProgramWeights},
 };
 use infer_core::{Result, TensorId};
-use infer_cuda_kernels::contract::{DeltaBuffers, DeltaKernel, Recording, RecurrentShape};
+use infer_cuda_kernels::contract::{
+    DeltaBuffers, DeltaKernel, DeltaScanBf16Buffers, Recording, RecurrentShape,
+};
 use infer_ir::{DataflowGraph, TensorNode, TensorOp};
 use std::collections::BTreeMap;
 
@@ -197,16 +199,23 @@ impl Workspace {
             .get_mut(&(value_heads, value_dim))
             .ok_or_else(|| error("chunk delta scratch"))?;
         let slot = arena.slot(node.outputs[0]).map_err(error)?;
-        let output = arena
-            .buffer(slot)
-            .and_then(|output| {
-                output.require("chunk delta output", self.lanes * value_heads * value_dim)
-            })
-            .map_err(error)?;
+        let out_memory = arena.memory(slot).map_err(error)?;
+        let is_bf16 = out_memory.dtype() == ActivationDtype::Bf16;
+        let expected = self.lanes * value_heads * value_dim;
+        if out_memory.len() != expected {
+            return Err(error("chunk delta output geometry"));
+        }
         let block = match block {
             Block::Fixed(block) => block,
             Block::Split => capture_state::value_block(value_dim)
                 .map_err(|_| error("chunk delta value split"))?,
+        };
+        let shape = RecurrentShape {
+            key_heads,
+            value_heads,
+            key_run,
+            dim: key_dim,
+            lanes: self.lanes,
         };
         record_delta(
             scope,
@@ -217,31 +226,36 @@ impl Workspace {
             scratch,
             self.prepared.get(&(key_heads, value_heads, key_dim)),
             metadata,
-            (
-                RecurrentShape {
-                    key_heads,
-                    value_heads,
-                    key_run,
-                    dim: key_dim,
-                    lanes: self.lanes,
-                },
-                block,
-            ),
+            (shape, block),
             wy,
+            is_bf16,
         )?;
+        let out_shape = RecurrentShape {
+            key_heads,
+            value_heads,
+            key_run,
+            dim: value_dim,
+            lanes: self.lanes,
+        };
+        if is_bf16 {
+            return weights
+                .kernels
+                .recurrent
+                .transpose_bf16(
+                    scope,
+                    out_shape,
+                    out_memory.buffer_bf16().map_err(error)?,
+                    buffer(&*scratch)?,
+                )
+                .map_err(error);
+        }
         weights
             .kernels
             .recurrent
             .transpose(
                 scope,
-                RecurrentShape {
-                    key_heads,
-                    value_heads,
-                    key_run,
-                    dim: value_dim,
-                    lanes: self.lanes,
-                },
-                output,
+                out_shape,
+                out_memory.buffer().map_err(error)?,
                 buffer(&*scratch)?,
             )
             .map_err(error)
@@ -263,6 +277,7 @@ fn record_delta(
     metadata: &Allocation<i32>,
     (shape, block): (RecurrentShape, usize),
     wy: bool,
+    is_bf16: bool,
 ) -> Result<()> {
     let RecurrentShape {
         dim: key_dim,
@@ -277,15 +292,33 @@ fn record_delta(
         .constants
         .get(&node.inputs[4])
         .ok_or_else(|| error("chunk delta bias"))?;
+    let kernel = if wy {
+        DeltaKernel::Wy
+    } else {
+        DeltaKernel::Scan
+    };
     if key_dim == ORDERED_DIM
         && [ORDERED_BLOCK, ORDERED_DIM].contains(&block)
         && ORDERED_WIDTHS.contains(&lanes)
     {
         #[cfg(test)]
         super::ORDERED_CAPTURE_COUNT.set(super::ORDERED_CAPTURE_COUNT.get() + 1);
-        prepared
-            .ok_or_else(|| error("ordered recurrent preparation"))?
-            .record(
+        let prepared = prepared.ok_or_else(|| error("ordered recurrent preparation"))?;
+        if is_bf16 {
+            prepared.record_bf16(
+                (scope, weights.kernels.recurrent.as_ref()),
+                [
+                    arena.activation_bf16(node.inputs[0]).map_err(error)?,
+                    arena.activation_bf16(node.inputs[1]).map_err(error)?,
+                    arena.activation_bf16(node.inputs[2]).map_err(error)?,
+                ],
+                [decay.buffer(), bias.buffer()],
+                (state.buffer(), scratch),
+                metadata,
+                (shape, block),
+            )?;
+        } else {
+            prepared.record(
                 scope,
                 weights.kernels.recurrent.as_ref(),
                 [
@@ -299,17 +332,35 @@ fn record_delta(
                 metadata,
                 (shape, block),
             )?;
+        }
+    } else if is_bf16 {
+        weights
+            .kernels
+            .recurrent
+            .delta_bf16(
+                scope,
+                kernel,
+                shape,
+                block,
+                DeltaScanBf16Buffers {
+                    state: state.buffer(),
+                    output: buffer(scratch)?,
+                    qkv: arena.activation_bf16(node.inputs[0]).map_err(error)?,
+                    beta: arena.activation_bf16(node.inputs[1]).map_err(error)?,
+                    alpha: arena.activation_bf16(node.inputs[2]).map_err(error)?,
+                    decay: buffer(decay)?,
+                    bias: buffer(bias)?,
+                    metadata: buffer(metadata)?,
+                },
+            )
+            .map_err(error)?;
     } else {
         weights
             .kernels
             .recurrent
             .delta(
                 scope,
-                if wy {
-                    DeltaKernel::Wy
-                } else {
-                    DeltaKernel::Scan
-                },
+                kernel,
                 shape,
                 block,
                 DeltaBuffers {

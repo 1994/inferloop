@@ -352,7 +352,7 @@ impl BatchBuilder<'_> {
         {
             return Err(Error::invalid("slot decode lanes"));
         }
-        let mut arena = slot_arena(self.device, self.graph, width)?;
+        let mut arena = slot_arena(self.device, self.graph, self.weights, width)?;
         let (metadata_owner, metadata) = batched_metadata(self.device, width)?;
         let mut profile = profile::SlotProfile::for_weights(self.device, self.weights);
         let mut fusion = fusion_batch::Workspace::allocate(self.device, self.weights, width)?;
@@ -717,6 +717,26 @@ impl BatchBuilder<'_> {
         })
     }
 
+    fn allocate_shared_arena(&self, width: usize) -> Result<ActivationArena> {
+        let mut arena = ActivationArena::new_batched_with_dtype(
+            self.device,
+            self.graph,
+            width,
+            usize::try_from(self.device.profile()?.arena_budget_bytes()).map_err(device_error)?,
+            self.weights.activation_dtype,
+        )?;
+        arena.allocate_bridge(
+            self.device,
+            ActivationArena::bridge_elements_for(
+                self.graph,
+                self.weights,
+                self.weights.activation_dtype,
+                width,
+            )?,
+        )?;
+        Ok(arena)
+    }
+
     pub fn build(&mut self) -> Result<BatchGraph> {
         let width = self.width;
         if !(2..=MAX_VERIFICATION_WIDTH).contains(&width)
@@ -738,12 +758,7 @@ impl BatchBuilder<'_> {
         }
         // Verification records stateless nodes once over a batched arena whose rows the lanes
         // alias; per-lane stateful nodes and the prompt captures keep their lane views.
-        let mut shared = Some(ActivationArena::new_batched(
-            self.device,
-            self.graph,
-            width,
-            usize::try_from(self.device.profile()?.arena_budget_bytes()).map_err(device_error)?,
-        )?);
+        let mut shared = Some(self.allocate_shared_arena(width)?);
         let mut lanes = self.allocate_lanes(width, shared.as_ref())?;
         let projections = batch_projection::allocate(self.device, self.graph, width)?;
         let graph = Some(self.capture(&mut lanes, &projections, None, shared.as_mut())?);
@@ -816,10 +831,40 @@ impl BatchBuilder<'_> {
         let budget =
             usize::try_from(self.device.profile()?.arena_budget_bytes()).map_err(device_error)?;
         if !prompt_logits::supported(self.graph, self.weights) {
-            let arena = ActivationArena::new_batched(self.device, self.graph, self.width, budget)?;
+            let mut arena = ActivationArena::new_batched_with_dtype(
+                self.device,
+                self.graph,
+                self.width,
+                budget,
+                self.weights.activation_dtype,
+            )?;
+            arena.allocate_bridge(
+                self.device,
+                ActivationArena::bridge_elements_for(
+                    self.graph,
+                    self.weights,
+                    self.weights.activation_dtype,
+                    self.width,
+                )?,
+            )?;
             return Ok((arena, None));
         }
-        let arena = ActivationArena::new_prompt(self.device, self.graph, self.width, budget)?;
+        let mut arena = ActivationArena::new_prompt_with_dtype(
+            self.device,
+            self.graph,
+            self.width,
+            budget,
+            self.weights.activation_dtype,
+        )?;
+        arena.allocate_bridge(
+            self.device,
+            ActivationArena::bridge_elements_for(
+                self.graph,
+                self.weights,
+                self.weights.activation_dtype,
+                self.width,
+            )?,
+        )?;
         Ok((arena, self.prompt_row()?))
     }
 
@@ -1877,9 +1922,6 @@ impl BatchBuilder<'_> {
         else {
             return Ok(false);
         };
-        if arena.activation_bf16(node.inputs[0]).is_ok() {
-            return Ok(false);
-        }
         let lanes = arena.lanes();
         let size = arena.get(node.outputs[0]).map_err(error)?.len();
         let dimension = size / lanes;
@@ -1890,23 +1932,40 @@ impl BatchBuilder<'_> {
         }
         let start = index * store_lanes * dimension;
         let feature = buffer(store)?.slice(start..start + size).map_err(error)?;
-        let output = arena.activation(node.outputs[0]).map_err(error)?;
-        let input = arena.activation(node.inputs[0]).map_err(error)?;
-        self.weights
-            .kernels
-            .state
-            .media_feature_rows(
-                scope,
-                &MediaFeatureRowsPlan {
-                    rows: lanes,
-                    dimension,
-                    fields: METADATA_FIELDS,
-                },
-                output,
-                input,
-                (feature, buffer(metadata_batch)?),
-            )
-            .map_err(error)?;
+        let plan = MediaFeatureRowsPlan {
+            rows: lanes,
+            dimension,
+            fields: METADATA_FIELDS,
+        };
+        if arena.dtype() == ActivationDtype::Bf16 {
+            let output = arena.activation_bf16(node.outputs[0]).map_err(error)?;
+            let input = arena.activation_bf16(node.inputs[0]).map_err(error)?;
+            self.weights
+                .kernels
+                .state
+                .media_feature_rows_bf16(
+                    scope,
+                    &plan,
+                    output,
+                    input,
+                    (feature, buffer(metadata_batch)?),
+                )
+                .map_err(error)?;
+        } else {
+            let output = arena.activation(node.outputs[0]).map_err(error)?;
+            let input = arena.activation(node.inputs[0]).map_err(error)?;
+            self.weights
+                .kernels
+                .state
+                .media_feature_rows(
+                    scope,
+                    &plan,
+                    output,
+                    input,
+                    (feature, buffer(metadata_batch)?),
+                )
+                .map_err(error)?;
+        }
         Ok(true)
     }
 
@@ -1988,7 +2047,6 @@ impl BatchBuilder<'_> {
                         .is_none()
                         .then(|| buffer(prefill_info))
                         .transpose()?,
-                    self.device,
                 )?;
             }
             Dispatch32::Batched => {
@@ -2156,12 +2214,23 @@ impl BatchBuilder<'_> {
                 // Per-lane and whole-slot nodes are recorded in sequence on one stream.
                 shared.lane_view(lanes.len())?
             } else {
-                ActivationArena::new(
+                let mut arena = ActivationArena::new_with_dtype(
                     self.device,
                     self.graph,
                     usize::try_from(self.device.profile()?.arena_budget_bytes())
                         .map_err(device_error)?,
-                )?
+                    self.weights.activation_dtype,
+                )?;
+                arena.allocate_bridge(
+                    self.device,
+                    ActivationArena::bridge_elements_for(
+                        self.graph,
+                        self.weights,
+                        self.weights.activation_dtype,
+                        1,
+                    )?,
+                )?;
+                arena
             };
             lanes.push(Lane {
                 arena,
@@ -2362,10 +2431,7 @@ impl BatchGraph {
                 .await
                 .map(BatchReadout::host);
         }
-        let device_tokens = plain_greedy
-            && prefill.is_none()
-            && self.token_readout.is_some()
-            && self.readout.is_none();
+        let device_tokens = plain_greedy && prefill.is_none() && self.token_readout.is_some();
         let graph = match prefill {
             None => self
                 .graph
@@ -2416,11 +2482,15 @@ impl BatchGraph {
         }
         if device_tokens {
             let active: Vec<_> = (0..tokens.len()).collect();
-            let (rows, tokens) = self
+            let readout = self
                 .token_readout
                 .as_mut()
-                .ok_or_else(|| Error::invariant("batch token readout"))?
-                .run_async(device, graph, &mut self.readbacks, &sources, &active)
+                .ok_or_else(|| Error::invariant("batch token readout"))?;
+            let widen = (read_hidden || readout.uses_exact_lm_head())
+                .then_some(self.readout.as_ref())
+                .flatten();
+            let (rows, tokens) = readout
+                .run_async(device, graph, widen, &mut self.readbacks, &sources, &active)
                 .await?;
             return Ok(BatchReadout {
                 rows,
@@ -3007,6 +3077,47 @@ impl SlotDecodeGraph {
     /// selection or device sampling reads hidden rows plus a token per lane instead of logits.
     /// # Errors
     /// As [`Self::run_lanes_async`], plus rejected device decisions.
+    async fn run_lane_tokens(
+        &mut self,
+        device: &CudaDevice,
+        sources: &[Option<ReadbackSource>],
+        active: &[usize],
+        read_logits: bool,
+    ) -> Result<(BatchOutput, Vec<u32>)> {
+        let graph = if read_logits {
+            &self.graph
+        } else {
+            self.state_only
+                .as_ref()
+                .ok_or_else(|| Error::invalid("state-only draft graph"))?
+        };
+        let readout = self
+            .token_readout
+            .as_mut()
+            .ok_or_else(|| Error::invariant("slot token readout"))?;
+        let needs_hidden = read_logits && self.external_hidden;
+        let widen = (needs_hidden || readout.uses_exact_lm_head())
+            .then_some(self.readout.as_ref())
+            .flatten();
+        let readout_base = if readout.uses_exact_lm_head() {
+            self.state_only
+                .as_ref()
+                .ok_or_else(|| Error::invariant("exact lm_head state-only graph missing"))?
+        } else {
+            graph
+        };
+        readout
+            .run_async(
+                device,
+                readout_base,
+                widen,
+                &mut self.readbacks,
+                sources,
+                active,
+            )
+            .await
+    }
+
     pub(crate) async fn run_lanes_readout_async(
         &mut self,
         device: &CudaDevice,
@@ -3017,18 +3128,10 @@ impl SlotDecodeGraph {
     ) -> Result<BatchReadout> {
         let device_tokens = read_logits
             && matches!(readout, LaneReadout::PlainGreedy)
-            && self.token_readout.is_some()
-            && self.readout.is_none();
+            && self.token_readout.is_some();
         let sample_rows = match readout {
             LaneReadout::Sample(rows) if read_logits && self.sample_readout.is_some() => Some(rows),
             _ => None,
-        };
-        let graph = if read_logits {
-            &self.graph
-        } else {
-            self.state_only
-                .as_ref()
-                .ok_or_else(|| Error::invalid("state-only draft graph"))?
         };
         Self::stage_lanes(
             &mut self.metadata_upload,
@@ -3061,25 +3164,21 @@ impl SlotDecodeGraph {
         }
         let (output, tokens) = if device_tokens {
             let active: Vec<_> = lanes.iter().map(|&(slot, ..)| slot).collect();
-            let readout = self
-                .token_readout
-                .as_mut()
-                .ok_or_else(|| Error::invariant("slot token readout"))?;
-            let readout_base = if readout.uses_exact_lm_head() {
-                self.state_only
-                    .as_ref()
-                    .ok_or_else(|| Error::invariant("exact lm_head state-only graph missing"))?
-            } else {
-                graph
-            };
-            let (rows, tokens) = readout
-                .run_async(device, readout_base, &mut self.readbacks, &sources, &active)
+            let (rows, tokens) = self
+                .run_lane_tokens(device, &sources, &active, read_logits)
                 .await?;
             (Some(rows), Some(tokens.into_iter().map(Some).collect()))
         } else {
             (None, None)
         };
         let rows = if output.is_none() {
+            let graph = if read_logits {
+                &self.graph
+            } else {
+                self.state_only
+                    .as_ref()
+                    .ok_or_else(|| Error::invalid("state-only draft graph"))?
+            };
             self.readbacks
                 .run_async(device, graph, self.readout.as_ref(), &sources)
                 .await?
@@ -3126,9 +3225,15 @@ impl SlotDecodeGraph {
         sample.upload(device, rows, active)?;
         #[cfg(test)]
         count_decode_round();
+        let widen = sources
+            .iter()
+            .step_by(2)
+            .any(Option::is_some)
+            .then_some(self.readout.as_ref())
+            .flatten();
         let (read, words) = self
             .readbacks
-            .run_with_tokens_async(device, &self.graph, sources, sample.tail())
+            .run_with_tokens_async(device, &self.graph, widen, sources, sample.tail())
             .await?;
         // The replay advanced the slots even if reading the rest fails.
         self.advance(lanes, true);
@@ -3263,11 +3368,22 @@ fn shared_prompt_views(
     Ok((shared.arena.shared_view()?, shared.row.clone()))
 }
 
-fn slot_arena(device: &CudaDevice, graph: &DataflowGraph, width: usize) -> Result<ActivationArena> {
-    ActivationArena::new_batched(
+fn slot_arena(
+    device: &CudaDevice,
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+    width: usize,
+) -> Result<ActivationArena> {
+    let mut arena = ActivationArena::new_batched_with_dtype(
         device,
         graph,
         width,
         usize::try_from(device.profile()?.arena_budget_bytes()).map_err(device_error)?,
-    )
+        weights.activation_dtype,
+    )?;
+    arena.allocate_bridge(
+        device,
+        ActivationArena::bridge_elements_for(graph, weights, weights.activation_dtype, width)?,
+    )?;
+    Ok(arena)
 }

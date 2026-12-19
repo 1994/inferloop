@@ -114,6 +114,45 @@ pub trait Projection: Send + Sync {
         Ok(false)
     }
 
+    /// Project a single BF16 input row across up to [`MAX_DENSE_SEGMENTS`] BF16 weights in one
+    /// launch, writing each segment directly as BF16 or F32.
+    ///
+    /// Returns `false` and records nothing when the device lacks the kernel or an operand is not
+    /// 16-byte aligned.
+    /// # Errors
+    /// Fails when there are no segments or more than [`MAX_DENSE_SEGMENTS`], an extent disagrees
+    /// with `x`, or the launch fails.
+    fn dense_segments_bf16(
+        &self,
+        recording: &Recording<'_>,
+        x: SegmentBf16Input<'_>,
+        segments: &[DenseBf16Segment<'_>],
+    ) -> Result<bool> {
+        let _ = (recording, x, segments);
+        Ok(false)
+    }
+
+    /// Project a `[rows, columns]` BF16 batch (`2 <= rows <= MAX_DENSE_SEGMENT_ROWS`) across up to
+    /// [`MAX_DENSE_SEGMENTS`] BF16 weights in one launch (or two when Split-K uses `scratch`),
+    /// writing each segment directly as BF16 or F32.
+    ///
+    /// Returns `false` and records nothing when the device lacks the kernel or an operand is not
+    /// 16-byte aligned.
+    /// # Errors
+    /// Fails when `rows` is outside `2..=MAX_DENSE_SEGMENT_ROWS`, there are no segments or more
+    /// than [`MAX_DENSE_SEGMENTS`], extents disagree, or the launch fails.
+    fn dense_segments_rows_bf16(
+        &self,
+        recording: &Recording<'_>,
+        rows: usize,
+        x: Buffer<'_, Bf16>,
+        segments: &[DenseBf16Segment<'_>],
+        scratch: Option<Buffer<'_, f32>>,
+    ) -> Result<bool> {
+        let _ = (recording, rows, x, segments, scratch);
+        Ok(false)
+    }
+
     /// Fused hyper-connection `up` BF16 projection (`[streams * hidden, columns]`) followed by
     /// `stream_gate_mean` (`(1 / streams) * sum_s xn[s] * sigmoid(gate[s])`) over `1..=16` rows.
     ///
@@ -1051,6 +1090,84 @@ pub const MAX_DENSE_SEGMENTS: usize = 8;
 /// Most input rows one [`Projection::dense_segments_rows`] launch projects together.
 pub const MAX_DENSE_SEGMENT_ROWS: usize = 16;
 
+/// Output buffer for one segment of a native BF16-input shared projection.
+#[derive(Clone, Copy, Debug)]
+pub enum DenseBf16Out<'a> {
+    /// BF16 output rows.
+    Bf16(Buffer<'a, Bf16>),
+    /// F32 output rows (for example logits).
+    F32(Buffer<'a, f32>),
+}
+
+impl DenseBf16Out<'_> {
+    /// Element count of this output buffer.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        match *self {
+            Self::Bf16(buf) => buf.len(),
+            Self::F32(buf) => buf.len(),
+        }
+    }
+
+    /// Whether this output buffer has zero elements.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Device address of this output buffer.
+    #[must_use]
+    pub const fn address(&self) -> u64 {
+        match *self {
+            Self::Bf16(buf) => buf.address(),
+            Self::F32(buf) => buf.address(),
+        }
+    }
+
+    /// Whether this output buffer stores F32 elements.
+    #[must_use]
+    pub const fn is_f32(&self) -> bool {
+        matches!(self, Self::F32(_))
+    }
+
+    /// Retain this output buffer in `recording`.
+    pub fn retain(&self, recording: &Recording<'_>) {
+        match *self {
+            Self::Bf16(buf) => recording.retain(buf),
+            Self::F32(buf) => recording.retain(buf),
+        }
+    }
+}
+
+/// One BF16 weight of a native BF16-input shared projection and the output it writes.
+#[derive(Clone, Copy, Debug)]
+pub struct DenseBf16Segment<'a> {
+    /// `[outputs, columns]` BF16 weight.
+    pub weight: Buffer<'a, Bf16>,
+    /// `[outputs]` (single-row) or `[rows, outputs]` (multi-row) output.
+    pub out: DenseBf16Out<'a>,
+}
+
+/// The BF16 input row of a shared-input projection.
+#[derive(Clone, Copy, Debug)]
+pub struct SegmentBf16Input<'a> {
+    /// The BF16 input row.
+    pub first: Buffer<'a, Bf16>,
+    /// How the kernel normalizes the row before projecting it, when it does.
+    pub norm: Option<InputNorm<'a>>,
+}
+
+impl<'a> SegmentBf16Input<'a> {
+    /// The BF16 row `x` as it is.
+    #[must_use]
+    pub const fn raw(x: Buffer<'a, Bf16>) -> Self {
+        Self {
+            first: x,
+            norm: None,
+        }
+    }
+}
+
 /// One weight of a shared-input projection and the output it writes.
 #[derive(Clone, Copy, Debug)]
 pub struct DenseSegment<'a> {
@@ -1388,6 +1505,21 @@ pub trait State: Send + Sync {
         Err(unsupported("State::media_feature_rows"))
     }
 
+    /// BF16 variant of [`Self::media_feature_rows`]; reads F32 `feature`, writes BF16 `out`.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn media_feature_rows_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &MediaFeatureRowsPlan,
+        out: Buffer<'_, Bf16>,
+        a: Buffer<'_, Bf16>,
+        (feature, metadata): (Buffer<'_, f32>, Buffer<'_, i32>),
+    ) -> Result<()> {
+        let _ = (recording, plan, out, a, feature, metadata);
+        Err(unsupported("State::media_feature_rows_bf16"))
+    }
+
     /// `out = x * scalar`, with `scalar` holding one element.
     /// # Errors
     /// Fails when the launch is rejected.
@@ -1718,6 +1850,114 @@ pub const DELTA_STAGED_INPUTS: usize = 3;
 /// History rows a convolution keeps.
 pub const CONV_HISTORY: usize = 3;
 
+/// Operands of the chunked prompt rule with BF16 activation input.
+#[derive(Clone, Copy)]
+pub struct ChunkBf16Buffers<'a> {
+    pub queries: Buffer<'a, Bf16>,
+    pub keys: Buffer<'a, Bf16>,
+    pub u: Buffer<'a, Bf16>,
+    pub w: Buffer<'a, Bf16>,
+    pub p: Buffer<'a, Bf16>,
+    pub cumulative: Buffer<'a, f32>,
+    pub qkv: Buffer<'a, Bf16>,
+    pub betas: Buffer<'a, f32>,
+    pub decays: Buffer<'a, f32>,
+    pub state: StateBuffer<'a>,
+    pub output: Buffer<'a, f32>,
+    pub metadata: Buffer<'a, i32>,
+}
+
+/// Operands of a recurrence that derives its gates per token, BF16 activations.
+#[derive(Clone, Copy)]
+pub struct DeltaBf16Buffers<'a> {
+    pub state: StateBuffer<'a>,
+    pub output: Buffer<'a, Bf16>,
+    pub qkv: Buffer<'a, Bf16>,
+    pub beta: Buffer<'a, Bf16>,
+    pub alpha: Buffer<'a, Bf16>,
+    pub decay: Buffer<'a, f32>,
+    pub bias: Buffer<'a, f32>,
+    pub metadata: Buffer<'a, i32>,
+}
+
+/// Operands of a recurrence over precomputed normalization and gates, BF16 QKV input and F32 scratch output.
+#[derive(Clone, Copy)]
+pub struct PreparedDeltaBf16Buffers<'a> {
+    pub state: StateBuffer<'a>,
+    pub output: Buffer<'a, f32>,
+    pub qkv: Buffer<'a, Bf16>,
+    pub normalized: Buffer<'a, f32>,
+    pub betas: Buffer<'a, f32>,
+    pub decays: Buffer<'a, f32>,
+    pub metadata: Buffer<'a, i32>,
+}
+
+/// Operands of a prefill delta scan with BF16 activation inputs and F32 head-major scratch output.
+#[derive(Clone, Copy)]
+pub struct DeltaScanBf16Buffers<'a> {
+    pub state: StateBuffer<'a>,
+    pub output: Buffer<'a, f32>,
+    pub qkv: Buffer<'a, Bf16>,
+    pub beta: Buffer<'a, Bf16>,
+    pub alpha: Buffer<'a, Bf16>,
+    pub decay: Buffer<'a, f32>,
+    pub bias: Buffer<'a, f32>,
+    pub metadata: Buffer<'a, i32>,
+}
+
+/// Operands of the shared gate evaluation with BF16 gate inputs.
+#[derive(Clone, Copy)]
+pub struct GateBf16Buffers<'a> {
+    pub betas: Buffer<'a, f32>,
+    pub decays: Buffer<'a, f32>,
+    pub beta: Buffer<'a, Bf16>,
+    pub alpha: Buffer<'a, Bf16>,
+    pub decay: Buffer<'a, f32>,
+    pub bias: Buffer<'a, f32>,
+}
+
+/// Operands of a convolution with BF16 input and output activations; history and weight stay F32.
+#[derive(Clone, Copy)]
+pub struct ConvBf16Buffers<'a> {
+    pub output: Buffer<'a, Bf16>,
+    pub history: [Buffer<'a, f32>; CONV_HISTORY],
+    pub input: Buffer<'a, Bf16>,
+    pub weight: Buffer<'a, f32>,
+    pub metadata: Buffer<'a, i32>,
+}
+
+/// Operands of the fused single-slot convolution verification with BF16 activations.
+#[derive(Clone, Copy)]
+pub struct FusedConvBf16Buffers<'a> {
+    pub history: [Buffer<'a, f32>; CONV_HISTORY],
+    pub inputs: LaneBuffers<'a, Bf16>,
+    pub weight: Buffer<'a, f32>,
+    pub metadata: LaneBuffers<'a, i32>,
+}
+
+/// Operands of the fused single-slot delta verification with BF16 activations.
+#[derive(Clone, Copy)]
+pub struct FusedDeltaBf16Buffers<'a> {
+    pub state: StateBuffer<'a>,
+    pub qkv: LaneBuffers<'a, Bf16>,
+    pub beta: LaneBuffers<'a, Bf16>,
+    pub alpha: LaneBuffers<'a, Bf16>,
+    pub decay: Buffer<'a, f32>,
+    pub bias: Buffer<'a, f32>,
+    pub metadata: LaneBuffers<'a, i32>,
+}
+
+/// Operands of pool-wide delta verification with BF16 activations.
+#[derive(Clone, Copy)]
+pub struct PoolDeltaBf16Buffers<'a> {
+    pub state: StateBuffer<'a>,
+    pub qkv: Buffer<'a, Bf16>,
+    pub beta: Buffer<'a, Bf16>,
+    pub alpha: Buffer<'a, Bf16>,
+    pub parameters: Buffer<'a, f32>,
+    pub metadata: Buffer<'a, i32>,
+}
+
 /// Operands of the chunked prompt rule. The scratch is the caller's, and outlives the graph.
 #[derive(Clone, Copy)]
 pub struct ChunkBuffers<'a> {
@@ -1989,6 +2229,78 @@ pub trait RecurrentPool: Send + Sync {
         let _ = (recording, plan, history, rows, metadata, counts);
         Err(unsupported("RecurrentPool::conv_commit_pool"))
     }
+
+    /// Read-only three-candidate convolution of one slot with BF16 activations.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn conv_verify_fused_bf16(
+        &self,
+        recording: &Recording<'_>,
+        channels: usize,
+        outputs: LaneBuffers<'_, Bf16>,
+        buffers: FusedConvBf16Buffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, channels, outputs, buffers);
+        Err(unsupported("RecurrentPool::conv_verify_fused_bf16"))
+    }
+
+    /// Read-only three-candidate recurrence of one slot with BF16 activations.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn delta_verify_fused_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &DeltaStepPlan,
+        outputs: LaneBuffers<'_, Bf16>,
+        buffers: FusedDeltaBf16Buffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, plan, outputs, buffers);
+        Err(unsupported("RecurrentPool::delta_verify_fused_bf16"))
+    }
+
+    /// Read-only verification across the slot axis with BF16 activations.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn delta_verify_pool_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &PoolDeltaPlan,
+        output: Buffer<'_, Bf16>,
+        buffers: PoolDeltaBf16Buffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, plan, output, buffers);
+        Err(unsupported("RecurrentPool::delta_verify_pool_bf16"))
+    }
+
+    /// Read-only pooled delta verification over BF16 activations that stages F32 `(qkv, beta, alpha)` inline.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn delta_verify_pool_staged_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &PoolDeltaPlan,
+        output: Buffer<'_, Bf16>,
+        buffers: PoolDeltaBf16Buffers<'_>,
+        staged: [Buffer<'_, f32>; DELTA_STAGED_INPUTS],
+    ) -> Result<bool> {
+        let _ = (recording, plan, output, buffers, staged);
+        Ok(false)
+    }
+
+    /// Pooled delta verification over a `ReplaySSM` ring reading and writing BF16 activations.
+    /// # Errors
+    /// Fails when the ring disagrees with the plan, or the launch is rejected.
+    fn delta_verify_pool_replay_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &PoolDeltaPlan,
+        output: Buffer<'_, Bf16>,
+        buffers: PoolDeltaBf16Buffers<'_>,
+        replay: ReplayBuffers<'_>,
+    ) -> Result<bool> {
+        let _ = (recording, plan, output, buffers, replay);
+        Ok(false)
+    }
 }
 
 /// Gated delta recurrence and its convolution.
@@ -2146,6 +2458,160 @@ pub trait Recurrent: Send + Sync {
     ) -> Result<()> {
         let _ = (recording, shape, output, scratch);
         Err(unsupported("Recurrent::transpose"))
+    }
+
+    /// One token's recurrence with BF16 activations.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn delta_step_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &DeltaStepPlan,
+        buffers: DeltaBf16Buffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, plan, buffers);
+        Err(unsupported("Recurrent::delta_step_bf16"))
+    }
+
+    /// One token's recurrence with BF16 activations, keeping the prior state in `snapshot`.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn delta_checkpoint_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &DeltaStepPlan,
+        snapshot: StateBuffer<'_>,
+        buffers: DeltaBf16Buffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, plan, snapshot, buffers);
+        Err(unsupported("Recurrent::delta_checkpoint_bf16"))
+    }
+
+    /// One token's convolution with BF16 activations, keeping the prior history in `snapshot`.
+    /// # Errors
+    /// Fails when a buffer disagrees with the kernel, or the launch is rejected.
+    fn conv_checkpoint_bf16(
+        &self,
+        recording: &Recording<'_>,
+        channels: usize,
+        snapshot: [Buffer<'_, f32>; CONV_HISTORY],
+        buffers: ConvBf16Buffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, channels, snapshot, buffers);
+        Err(unsupported("Recurrent::conv_checkpoint_bf16"))
+    }
+
+    /// A convolution of `channels` with BF16 activations.
+    /// # Errors
+    /// Fails when a buffer disagrees with the kernel, or the launch is rejected.
+    fn conv_bf16(
+        &self,
+        recording: &Recording<'_>,
+        kernel: ConvKernel,
+        channels: usize,
+        buffers: ConvBf16Buffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, kernel, channels, buffers);
+        Err(unsupported("Recurrent::conv_bf16"))
+    }
+
+    /// Read-only pooled convolution verification with BF16 activations that stages F32 `staged_input` inline.
+    /// # Errors
+    /// Fails when a buffer disagrees with the geometry, or the launch is rejected.
+    fn conv_verify_staged_bf16(
+        &self,
+        recording: &Recording<'_>,
+        kernel: ConvKernel,
+        channels: usize,
+        buffers: ConvBf16Buffers<'_>,
+        staged_input: Buffer<'_, f32>,
+    ) -> Result<bool> {
+        let _ = (recording, kernel, channels, buffers, staged_input);
+        Ok(false)
+    }
+
+    /// The chunked BF16 prompt rule over BF16 QKV input.
+    /// # Errors
+    /// Fails when a buffer disagrees with the shape, or the launch is rejected.
+    fn chunk_bf16(
+        &self,
+        recording: &Recording<'_>,
+        shape: RecurrentShape,
+        chunk: usize,
+        buffers: ChunkBf16Buffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, shape, chunk, buffers);
+        Err(unsupported("Recurrent::chunk_bf16"))
+    }
+
+    /// Normalize every query and key per head and token from BF16 QKV input.
+    /// # Errors
+    /// Fails when a buffer disagrees with the shape, or the launch is rejected.
+    fn normalize_bf16(
+        &self,
+        recording: &Recording<'_>,
+        shape: RecurrentShape,
+        normalized: Buffer<'_, f32>,
+        qkv: Buffer<'_, Bf16>,
+    ) -> Result<()> {
+        let _ = (recording, shape, normalized, qkv);
+        Err(unsupported("Recurrent::normalize_bf16"))
+    }
+
+    /// Evaluate beta and decay once per head and token from BF16 inputs.
+    /// # Errors
+    /// Fails when a buffer disagrees with the shape, or the launch is rejected.
+    fn gates_bf16(
+        &self,
+        recording: &Recording<'_>,
+        shape: RecurrentShape,
+        buffers: GateBf16Buffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, shape, buffers);
+        Err(unsupported("Recurrent::gates_bf16"))
+    }
+
+    /// The ordered recurrence over precomputed normalization and gates with BF16 activations.
+    /// # Errors
+    /// Fails when a buffer disagrees with the shape, or the launch is rejected.
+    fn delta_prepared_bf16(
+        &self,
+        recording: &Recording<'_>,
+        shape: RecurrentShape,
+        block: usize,
+        buffers: PreparedDeltaBf16Buffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, shape, block, buffers);
+        Err(unsupported("Recurrent::delta_prepared_bf16"))
+    }
+
+    /// A recurrence that derives its gates per token with BF16 inputs and F32 head-major scratch output.
+    /// # Errors
+    /// Fails when a buffer disagrees with the shape, or the launch is rejected.
+    fn delta_bf16(
+        &self,
+        recording: &Recording<'_>,
+        kernel: DeltaKernel,
+        shape: RecurrentShape,
+        block: usize,
+        buffers: DeltaScanBf16Buffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, kernel, shape, block, buffers);
+        Err(unsupported("Recurrent::delta_bf16"))
+    }
+
+    /// Reorder head-major F32 scratch into lane-major BF16 output.
+    /// # Errors
+    /// Fails when a buffer disagrees with the shape, or the launch is rejected.
+    fn transpose_bf16(
+        &self,
+        recording: &Recording<'_>,
+        shape: RecurrentShape,
+        output: Buffer<'_, Bf16>,
+        scratch: Buffer<'_, f32>,
+    ) -> Result<()> {
+        let _ = (recording, shape, output, scratch);
+        Err(unsupported("Recurrent::transpose_bf16"))
     }
 }
 

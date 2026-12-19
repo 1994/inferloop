@@ -3,14 +3,16 @@ use super::program;
 use super::shaped::StateTensor;
 use super::slot_recurrent::{LANES, Staging, ValueDevice, covers, fused_block, value_split};
 use super::slot_replay::{self, ReplayRings};
-use super::{ActivationArena, buffers::buffer, capture::error};
+use super::{ActivationArena, ActivationDtype, buffers::buffer, capture::error};
 use super::{batch::States, program::ProgramWeights};
 use crate::constants::METADATA_FIELDS;
 use crate::kernel_source::ops::pack_parameters;
 use crate::kernel_source::runtime::Allocation;
 use crate::{constants::F32_BYTES, device::CudaDevice};
 use infer_core::{Error, OpId, Result, TensorId};
-use infer_cuda_kernels::contract::{Buffer, Kernels, PoolDeltaBuffers, PoolDeltaPlan, Recording};
+use infer_cuda_kernels::contract::{
+    Bf16, Buffer, Kernels, PoolDeltaBf16Buffers, PoolDeltaBuffers, PoolDeltaPlan, Recording,
+};
 use infer_ir::{DataflowGraph, TensorNode, TensorOp};
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
@@ -324,6 +326,67 @@ fn pool_delta<'a>(
     Ok(Some((plan, output, buffers)))
 }
 
+/// Operands of a pooled delta node in BF16 activation storage.
+fn pool_delta_bf16<'a>(
+    node: &TensorNode,
+    arena: &'a ActivationArena,
+    batch: &'a VerifyBatch<'_>,
+    hardware: ValueDevice,
+) -> Result<Option<(PoolDeltaPlan, Buffer<'a, Bf16>, PoolDeltaBf16Buffers<'a>)>> {
+    let TensorOp::Delta {
+        key_heads,
+        value_heads,
+        key_dim,
+        value_dim,
+        value_order,
+    } = node.op
+    else {
+        return Ok(None);
+    };
+    let Some(parameters) = batch.parameters.get(&node.id) else {
+        return Ok(None);
+    };
+    let roots = batch
+        .roots
+        .get(&node.states[0])
+        .ok_or_else(|| error("pooled delta owner"))?;
+    let [state] = roots.as_slice() else {
+        return Err(error("pooled delta state layout"));
+    };
+    let lanes = batch.lanes;
+    let slots = arena.lanes() / lanes;
+    let split = value_split(hardware, value_heads, value_dim, slots).map_err(error)?;
+    let output = arena
+        .activation_bf16(node.outputs[0])
+        .and_then(|output| {
+            output.require(
+                "pooled delta output",
+                slots * lanes * value_heads * value_dim,
+            )
+        })
+        .map_err(error)?;
+    let plan = PoolDeltaPlan {
+        key_heads,
+        value_heads,
+        key_run: value_order.key_run(key_heads, value_heads),
+        dim: key_dim,
+        block: fused_block(value_dim, split),
+        slots,
+        lanes,
+        fields: METADATA_FIELDS,
+        fused: lanes == LANES,
+    };
+    let buffers = PoolDeltaBf16Buffers {
+        state: state.buffer(),
+        qkv: arena.activation_bf16(node.inputs[0]).map_err(error)?,
+        beta: arena.activation_bf16(node.inputs[1]).map_err(error)?,
+        alpha: arena.activation_bf16(node.inputs[2]).map_err(error)?,
+        parameters: buffer(parameters)?,
+        metadata: buffer(batch.metadata)?,
+    };
+    Ok(Some((plan, output, buffers)))
+}
+
 /// Record pooled delta verification over the node's `ReplaySSM` ring. Returns `Ok(false)` for
 /// a node the rings do not cover.
 /// # Errors
@@ -335,6 +398,19 @@ pub(super) fn record_batch_replay(
     rings: &ReplayRings,
     node_index: usize,
 ) -> Result<bool> {
+    if arena.dtype() == ActivationDtype::Bf16 {
+        let Some((plan, output, buffers)) = pool_delta_bf16(node, arena, batch, hardware)? else {
+            return Ok(false);
+        };
+        slot_replay::record_verify_bf16(
+            scope,
+            node_index,
+            (rings, batch.kernels),
+            &plan,
+            (output, buffers),
+        )?;
+        return Ok(true);
+    }
     let Some((plan, output, buffers)) = pool_delta(node, arena, batch, hardware)? else {
         return Ok(false);
     };
@@ -366,6 +442,22 @@ pub(super) fn record_batch_staged(
     ) else {
         return Ok(false);
     };
+    if arena.dtype() == ActivationDtype::Bf16 {
+        let Some((plan, output, buffers)) = pool_delta_bf16(node, arena, batch, hardware)? else {
+            return Ok(false);
+        };
+        return batch
+            .kernels
+            .recurrent_pool
+            .delta_verify_pool_staged_bf16(
+                scope,
+                &plan,
+                output,
+                buffers,
+                [buffer(sq)?, buffer(sb)?, buffer(sa)?],
+            )
+            .map_err(error);
+    }
     let Some((plan, output, buffers)) = pool_delta(node, arena, batch, hardware)? else {
         return Ok(false);
     };
@@ -390,6 +482,17 @@ pub(super) fn record_batch(
     batch: &VerifyBatch<'_>,
     hardware: ValueDevice,
 ) -> Result<bool> {
+    if arena.dtype() == ActivationDtype::Bf16 {
+        let Some((plan, output, buffers)) = pool_delta_bf16(node, arena, batch, hardware)? else {
+            return Ok(false);
+        };
+        batch
+            .kernels
+            .recurrent_pool
+            .delta_verify_pool_bf16(scope, &plan, output, buffers)
+            .map_err(error)?;
+        return Ok(true);
+    }
     let TensorOp::Delta {
         key_heads,
         value_heads,

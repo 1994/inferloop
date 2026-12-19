@@ -24,6 +24,7 @@ use crate::device::DeviceProfile;
 use crate::device::image_preprocess::Capability as ImageCapability;
 use crate::device::{CudaImageProcessor as ImageProcessor, ImageBatch, cublaslt, vendor_fp8};
 use crate::mlp::ProjectionWeight;
+use crate::resident::ActivationDtype;
 use crate::resident::SharedPagedKv;
 use crate::resident::dispatch_audit;
 use crate::resident::slot_batch::SlotPool;
@@ -101,6 +102,8 @@ pub struct LoadOptions {
     /// Storage of the target's gated-delta states; `F32` unless a numerical acceptance run selects
     /// BF16. Resolved once here like the attention profile.
     pub recurrent_profile: crate::RecurrentProfile,
+    /// Optional explicit activation arena dtype override (`None` resolves automatically).
+    pub activation_dtype: Option<ActivationDtype>,
     /// Per-prompt media limits: an encoder is bound only for modalities they allow, as vLLM
     /// skips an encoder whose modalities are all limited to zero. Inputs of a modality without
     /// its encoder are rejected.
@@ -138,6 +141,7 @@ impl Default for LoadOptions {
             chunked_recurrent: false,
             attention_profile: crate::AttentionProfile::Canonical,
             recurrent_profile: crate::RecurrentProfile::Bf16,
+            activation_dtype: None,
             media: MediaLimits::default(),
             memory_budget: None,
             device_timing: infer_ir::DeviceTimingConfig::default(),

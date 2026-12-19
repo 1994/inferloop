@@ -1,14 +1,19 @@
 //! Read-only three-candidate convolution verification across the pool's slot axis.
 use super::{
-    ActivationArena, ProgramWeights,
+    ActivationArena, ActivationDtype, ProgramWeights,
+    arena::SlotMemory,
     buffers::buffer,
     capture::error,
+    shaped::StateTensor,
     slot_recurrent::{LANES, Staging, covers},
     slot_states::VerifyBatch,
 };
 use crate::constants::METADATA_FIELDS;
+use crate::kernel_source::runtime::Allocation;
 use infer_core::Result;
-use infer_cuda_kernels::contract::{ConvBuffers, ConvKernel, Recording};
+use infer_cuda_kernels::contract::{
+    CONV_HISTORY, ConvBf16Buffers, ConvBuffers, ConvKernel, Recording,
+};
 use infer_ir::{TensorNode, TensorOp};
 #[cfg(test)]
 use std::cell::Cell;
@@ -50,37 +55,89 @@ pub(super) fn record_staged(
     let lanes = batch.lanes;
     let slots = arena.lanes() / lanes;
     let index = arena.slot(node.outputs[0]).map_err(error)?;
-    let output = arena
-        .buffer(index)
-        .and_then(|output| output.require("pooled convolution output", slots * lanes * channels))
-        .map_err(error)?;
-    let recorded = weights
-        .kernels
-        .recurrent
-        .conv_verify_staged(
+    let out_memory = arena.memory(index).map_err(error)?;
+    let kernel = ConvKernel::Verify {
+        slots,
+        lanes,
+        fields: METADATA_FIELDS,
+        fused: lanes == LANES,
+    };
+    let recorded = if out_memory.dtype() == ActivationDtype::Bf16 {
+        record_staged_bf16(
             scope,
-            ConvKernel::Verify {
-                slots,
-                lanes,
-                fields: METADATA_FIELDS,
-                fused: lanes == LANES,
-            },
-            channels,
-            ConvBuffers {
-                output,
-                history: [buffer(oldest)?, buffer(middle)?, buffer(newest)?],
-                input: arena.activation(node.inputs[0]).map_err(error)?,
-                weight: buffer(weight)?,
-                metadata: buffer(batch.metadata)?,
-            },
-            buffer(staged_root)?,
-        )
-        .map_err(error)?;
+            (node, arena, batch, weights),
+            (kernel, channels, (slots, lanes)),
+            (&out_memory, [oldest, middle, newest], weight, staged_root),
+        )?
+    } else {
+        let output = out_memory
+            .buffer()
+            .and_then(|output| {
+                output.require("pooled convolution output", slots * lanes * channels)
+            })
+            .map_err(error)?;
+        weights
+            .kernels
+            .recurrent
+            .conv_verify_staged(
+                scope,
+                kernel,
+                channels,
+                ConvBuffers {
+                    output,
+                    history: [buffer(oldest)?, buffer(middle)?, buffer(newest)?],
+                    input: arena.activation(node.inputs[0]).map_err(error)?,
+                    weight: buffer(weight)?,
+                    metadata: buffer(batch.metadata)?,
+                },
+                buffer(staged_root)?,
+            )
+            .map_err(error)?
+    };
     #[cfg(test)]
     if recorded {
         BUILDS.set(BUILDS.get() + 1);
     }
     Ok(recorded)
+}
+
+fn record_staged_bf16(
+    scope: &Recording<'_>,
+    (node, arena, batch, weights): (
+        &TensorNode,
+        &ActivationArena,
+        &VerifyBatch<'_>,
+        &ProgramWeights,
+    ),
+    (kernel, channels, (slots, lanes)): (ConvKernel, usize, (usize, usize)),
+    (out_memory, [oldest, middle, newest], weight, staged_root): (
+        &SlotMemory,
+        [&StateTensor; CONV_HISTORY],
+        &Allocation<f32>,
+        &Allocation<f32>,
+    ),
+) -> Result<bool> {
+    let output = out_memory
+        .buffer_bf16()
+        .and_then(|output| output.require("pooled convolution output", slots * lanes * channels))
+        .map_err(error)?;
+    weights
+        .kernels
+        .recurrent
+        .conv_verify_staged_bf16(
+            scope,
+            kernel,
+            channels,
+            ConvBf16Buffers {
+                output,
+                history: [buffer(oldest)?, buffer(middle)?, buffer(newest)?],
+                input: arena.activation_bf16(node.inputs[0]).map_err(error)?,
+                weight: buffer(weight)?,
+                metadata: buffer(batch.metadata)?,
+            },
+            buffer(staged_root)?,
+        )
+        .map_err(error)
 }
 
 /// Preserve the original four-tap expression and leave accepted-prefix mutation to commit.
@@ -114,31 +171,60 @@ pub(super) fn record(
     let lanes = batch.lanes;
     let slots = arena.lanes() / lanes;
     let index = arena.slot(node.outputs[0]).map_err(error)?;
-    let output = arena
-        .buffer(index)
-        .and_then(|output| output.require("pooled convolution output", slots * lanes * channels))
-        .map_err(error)?;
-    weights
-        .kernels
-        .recurrent
-        .conv(
-            scope,
-            ConvKernel::Verify {
-                slots,
-                lanes,
-                fields: METADATA_FIELDS,
-                fused: lanes == LANES,
-            },
-            channels,
-            ConvBuffers {
-                output,
-                history: [buffer(oldest)?, buffer(middle)?, buffer(newest)?],
-                input: arena.activation(node.inputs[0]).map_err(error)?,
-                weight: buffer(weight)?,
-                metadata: buffer(batch.metadata)?,
-            },
-        )
-        .map_err(error)?;
+    let out_memory = arena.memory(index).map_err(error)?;
+    let kernel = ConvKernel::Verify {
+        slots,
+        lanes,
+        fields: METADATA_FIELDS,
+        fused: lanes == LANES,
+    };
+    if out_memory.dtype() == ActivationDtype::Bf16 {
+        let output = out_memory
+            .buffer_bf16()
+            .and_then(|output| {
+                output.require("pooled convolution output", slots * lanes * channels)
+            })
+            .map_err(error)?;
+        weights
+            .kernels
+            .recurrent
+            .conv_bf16(
+                scope,
+                kernel,
+                channels,
+                ConvBf16Buffers {
+                    output,
+                    history: [buffer(oldest)?, buffer(middle)?, buffer(newest)?],
+                    input: arena.activation_bf16(node.inputs[0]).map_err(error)?,
+                    weight: buffer(weight)?,
+                    metadata: buffer(batch.metadata)?,
+                },
+            )
+            .map_err(error)?;
+    } else {
+        let output = out_memory
+            .buffer()
+            .and_then(|output| {
+                output.require("pooled convolution output", slots * lanes * channels)
+            })
+            .map_err(error)?;
+        weights
+            .kernels
+            .recurrent
+            .conv(
+                scope,
+                kernel,
+                channels,
+                ConvBuffers {
+                    output,
+                    history: [buffer(oldest)?, buffer(middle)?, buffer(newest)?],
+                    input: arena.activation(node.inputs[0]).map_err(error)?,
+                    weight: buffer(weight)?,
+                    metadata: buffer(batch.metadata)?,
+                },
+            )
+            .map_err(error)?;
+    }
     #[cfg(test)]
     BUILDS.set(BUILDS.get() + 1);
     Ok(true)

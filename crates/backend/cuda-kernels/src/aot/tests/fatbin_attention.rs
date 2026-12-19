@@ -721,7 +721,9 @@ fn fatbin_attention_dense_and_pooled() {
 
 #[test]
 fn split_partial_launch_geometry_shares_verify_candidates_within_warp_budget() {
-    use crate::aot::attention::{split_partial_launch, split_partial_launch_geometry};
+    use crate::aot::attention::{
+        split_partial_launch, split_partial_launch_bf16, split_partial_launch_geometry,
+    };
 
     assert_eq!(
         split_partial_launch_geometry(8, 2, 60, false, 3).expect("gqa4 60 lanes"),
@@ -750,6 +752,19 @@ fn split_partial_launch_geometry_shares_verify_candidates_within_warp_budget() {
     assert_eq!(
         split_partial_launch(16, 2, 128, 1, false, 1).expect("gqa8 falls back to general"),
         ("attn_split_partial", 2, 256)
+    );
+    assert_eq!(
+        split_partial_launch_bf16(16, 8, 128, 1, false, 1).expect("fast bf16 split gqa2 d128"),
+        ("attn_split_partial_fast_d128_bf16", 8, 128)
+    );
+    assert_eq!(
+        split_partial_launch_bf16(8, 2, 256, 1, false, 1).expect("fast bf16 split gqa4 d256"),
+        ("attn_split_partial_fast_d256_bf16", 2, 128)
+    );
+    assert_eq!(
+        split_partial_launch_bf16(16, 2, 128, 1, false, 1)
+            .expect("bf16 gqa8 falls back to general"),
+        ("attn_split_partial_bf16", 2, 256)
     );
 }
 
@@ -1496,4 +1511,113 @@ fn fatbin_bf16_split_decode_matches_reference() {
             assert_eq!(got[head * DIM + col], want);
         }
     }
+}
+
+fn check_fast_split_decode_bf16(device: &Device, heads: usize, kv_heads: usize, dim: usize) {
+    const BLOCK_CAP: usize = 16;
+    const BLOCKS: usize = 3;
+    const PARTS: usize = 2;
+    const SEQ_LEN: usize = 37;
+    const CAPACITY: usize = BLOCKS * BLOCK_CAP;
+    const FAST_SPLIT_BF16_TOL: f32 = 2e-2;
+    let attn = &kernels(0).attention;
+    let q_f32: Vec<f32> = (0..heads * dim)
+        .map(|i| {
+            let raw = (idx_f32(i % 13) - 6.0) * 0.125;
+            bf16::from_f32(raw).to_f32()
+        })
+        .collect();
+    let q_bf16: Vec<bf16> = q_f32.iter().map(|&v| bf16::from_f32(v)).collect();
+    let k_rows: Vec<f32> = (0..SEQ_LEN * kv_heads * dim)
+        .map(|i| {
+            let raw = (idx_f32(i % 17) - 8.0) * 0.0625;
+            bf16::from_f32(raw).to_f32()
+        })
+        .collect();
+    let v_rows: Vec<f32> = (0..SEQ_LEN * kv_heads * dim)
+        .map(|i| {
+            let raw = (idx_f32(i % 11) - 5.0) * 0.125;
+            bf16::from_f32(raw).to_f32()
+        })
+        .collect();
+    let mut keys_layout = vec![bf16::from_f32(0.0); kv_heads * CAPACITY * dim];
+    let mut vals_layout = vec![bf16::from_f32(0.0); kv_heads * CAPACITY * dim];
+    for pos in 0..SEQ_LEN {
+        for kv in 0..kv_heads {
+            for col in 0..dim {
+                let src = (pos * kv_heads + kv) * dim + col;
+                let dst = (kv * CAPACITY + pos) * dim + col;
+                keys_layout[dst] = bf16::from_f32(k_rows[src]);
+                vals_layout[dst] = bf16::from_f32(v_rows[src]);
+            }
+        }
+    }
+    let d_keys = device.upload(keys_layout).expect("keys");
+    let d_vals = device.upload(vals_layout).expect("vals");
+    let d_q = device.upload(q_bf16).expect("q");
+    let table = device.upload(vec![0i32, 1, 2]).expect("table");
+    let pos_i32 = i32::try_from(SEQ_LEN - 1).expect("seq pos");
+    let meta = device.upload(vec![0i32, 0, pos_i32, 0]).expect("meta");
+    let d_out = device.zeros::<bf16>(heads * dim).expect("out");
+    let d_numerator = device.zeros::<f32>(heads * PARTS * dim).expect("num");
+    let d_max = device.zeros::<f32>(heads * PARTS).expect("max");
+    let d_sums = device.zeros::<f32>(heads * PARTS).expect("sum");
+    let cache = KvCache {
+        buffers: KvBuffers::Bf16 {
+            keys: d_keys.bf16_buffer(),
+            values: d_vals.bf16_buffer(),
+        },
+        groups: kv_heads,
+        dim,
+        scales: [1.0, 1.0],
+    };
+    run_graph(device, |rec| {
+        attn.decode_split_bf16(
+            rec,
+            SplitDecodePlan {
+                decode: DecodePlan {
+                    heads,
+                    kv_heads,
+                    dim,
+                    window: 0,
+                    block: BLOCK_CAP,
+                },
+                parts: PARTS,
+                groups: None,
+            },
+            Partials {
+                numerator: d_numerator.buffer(),
+                maxima: d_max.buffer(),
+                sums: d_sums.buffer(),
+            },
+            DecodeBf16Buffers {
+                output: d_out.bf16_buffer(),
+                query: d_q.bf16_buffer(),
+                cache,
+                metadata: meta.buffer(),
+                table: table.buffer(),
+            },
+        )
+    })
+    .expect("fast bf16 split decode");
+    let got: Vec<f32> = device
+        .read(&d_out)
+        .expect("read out")
+        .into_iter()
+        .map(bf16::to_f32)
+        .collect();
+    let want = scalar_split_decode_ref(
+        (&q_f32, &k_rows, &v_rows),
+        (heads, kv_heads, dim, SEQ_LEN, 0),
+        (false, [1.0, 1.0]),
+    );
+    assert_close(&got, &want, FAST_SPLIT_BF16_TOL, "fast bf16 split decode");
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_fast_split_decode_bf16_matches_reference() {
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    check_fast_split_decode_bf16(&device, 16, 8, 128);
+    check_fast_split_decode_bf16(&device, 8, 2, 256);
 }

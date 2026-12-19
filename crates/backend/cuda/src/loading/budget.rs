@@ -468,7 +468,16 @@ impl LoadedModel {
         profile: &DeviceProfile,
     ) -> Result<u64> {
         let state = add(
-            ActivationArena::required_bytes(&self.graph, 1)? as u64,
+            add(
+                ActivationArena::required_bytes_for(&self.graph, 1, self.weights.activation_dtype)?
+                    as u64,
+                ActivationArena::required_bridge_bytes(
+                    &self.graph,
+                    &self.weights,
+                    self.weights.activation_dtype,
+                    1,
+                )? as u64,
+            )?,
             external_bytes(
                 &self.weights,
                 hidden,
@@ -838,7 +847,11 @@ pub(super) fn pool_storage(
             _ => {}
         }
     }
-    let arena = ActivationArena::required_bytes(graph, lanes)? as u64;
+    let arena = add(
+        ActivationArena::required_bytes_for(graph, lanes, weights.activation_dtype)? as u64,
+        ActivationArena::required_bridge_bytes(graph, weights, weights.activation_dtype, lanes)?
+            as u64,
+    )?;
     let rollback = SlotPool::rollback_bytes(graph, weights, width, verify)?;
     let attention = SlotPool::attention_bytes(graph, weights, (width, verify, capacity), profile)?;
     let mut bytes = SlotPool::parameter_bytes(graph, verify)?;
@@ -902,7 +915,11 @@ fn narrow_graph_bytes(
     let lanes = slots
         .checked_mul(verify)
         .ok_or_else(|| Error::invalid("narrow graph lanes"))?;
-    let mut bytes = ActivationArena::required_bytes(graph, lanes)? as u64;
+    let mut bytes = add(
+        ActivationArena::required_bytes_for(graph, lanes, weights.activation_dtype)? as u64,
+        ActivationArena::required_bridge_bytes(graph, weights, weights.activation_dtype, lanes)?
+            as u64,
+    )?;
     bytes = add(
         bytes,
         SlotPool::narrow_rollback_bytes(graph, weights, slots, verify)?,
@@ -1063,11 +1080,17 @@ pub(super) fn program_price(
     // Activations live in a reuse arena sized by the peak live set, not by the sum of every
     // tensor in the graph; charge what the arena will actually allocate. Prompt arenas and the
     // rest of the prompt scratch are shared by every sequence ([`prompt_scratch_bytes`]).
-    let other_arenas = ActivationArena::required_bytes(graph, lanes - geometry.prompt_lanes())?;
-    bytes = add(
-        bytes,
-        u64::try_from(other_arenas).map_err(|_| Error::invalid("activation budget"))?,
+    let other_lanes = lanes - geometry.prompt_lanes();
+    let other_arenas = add(
+        ActivationArena::required_bytes_for(graph, other_lanes, weights.activation_dtype)? as u64,
+        ActivationArena::required_bridge_bytes(
+            graph,
+            weights,
+            weights.activation_dtype,
+            other_lanes,
+        )? as u64,
     )?;
+    bytes = add(bytes, other_arenas)?;
     // Recurrent, conv, delta and sparse raw-ring state come from the compiled recipe;
     // verification copies each recurrent state except the sparse raw ring.
     bytes = add(bytes, recurrent_state_bytes(recipe, geometry.verification)?)?;

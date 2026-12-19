@@ -346,9 +346,10 @@ fn pinned_float_and_integer_graphs_complete_in_order_and_reuse_buffers() -> Resu
         )?;
         assert_eq!(rows, vec![vec![3.5; 5], Vec::new()]);
         assert_eq!(tokens, vec![expected.clone()]);
-        float_reads.submit_with_tokens(
+        float_reads.submit_with_tokens_and_middle(
             &device,
             &graph,
+            None,
             &floats,
             (&tail, &mut token_reads, integer_output.clone()),
         )?;

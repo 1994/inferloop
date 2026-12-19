@@ -1,7 +1,7 @@
 //! Driver-only fatbin implementation of element-wise and slicing kernels (`core-ops.fatbin`).
 use super::core_module::{core_entries, idx, record_3d, u32_of};
 use super::runtime::Argument;
-use crate::contract::buffer::{Bf16, Buffer};
+use crate::contract::buffer::{Bf16, Buffer, Width};
 use crate::contract::kernels::State;
 use crate::contract::plan::{BinaryOp, MediaFeatureRowsPlan, SplitPlan, UnaryOp};
 use crate::contract::recording::Recording;
@@ -20,6 +20,57 @@ impl FatbinState {
     #[must_use]
     pub const fn new(ordinal: usize) -> Self {
         Self { ordinal }
+    }
+
+    fn record_media_feature_rows<T: Width>(
+        &self,
+        recording: &Recording<'_>,
+        name: &'static str,
+        plan: &MediaFeatureRowsPlan,
+        out: Buffer<'_, T>,
+        a: Buffer<'_, T>,
+        (feature, metadata): (Buffer<'_, f32>, Buffer<'_, i32>),
+    ) -> Result<()> {
+        let MediaFeatureRowsPlan {
+            rows,
+            dimension,
+            fields,
+        } = *plan;
+        let elements = rows
+            .checked_mul(dimension)
+            .ok_or_else(|| Error::invalid("media feature extent overflow"))?;
+        if rows == 0
+            || dimension == 0
+            || fields <= MEDIA_FLAG_FIELD
+            || out.len() != elements
+            || a.len() != elements
+            || feature.len() != elements
+            || metadata.len() < rows.saturating_mul(fields)
+        {
+            return Err(Error::invalid("media feature buffers"));
+        }
+        recording.retain(out);
+        recording.retain(a);
+        recording.retain(feature);
+        recording.retain(metadata);
+        let entries = core_entries(self.ordinal)?;
+        let function = entries.function(name)?;
+        record_3d(
+            recording,
+            function,
+            (u32_of(rows)?, 1, 1),
+            THREADS,
+            false,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(a),
+                Argument::buffer(feature),
+                Argument::buffer(metadata),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(dimension)?),
+                Argument::I32(idx(fields)?),
+            ],
+        )
     }
 }
 
@@ -338,47 +389,26 @@ impl State for FatbinState {
         plan: &MediaFeatureRowsPlan,
         out: Buffer<'_, f32>,
         a: Buffer<'_, f32>,
-        (feature, metadata): (Buffer<'_, f32>, Buffer<'_, i32>),
+        media: (Buffer<'_, f32>, Buffer<'_, i32>),
     ) -> Result<()> {
-        let MediaFeatureRowsPlan {
-            rows,
-            dimension,
-            fields,
-        } = *plan;
-        let elements = rows
-            .checked_mul(dimension)
-            .ok_or_else(|| Error::invalid("media feature extent overflow"))?;
-        if rows == 0
-            || dimension == 0
-            || fields <= MEDIA_FLAG_FIELD
-            || out.len() != elements
-            || a.len() != elements
-            || feature.len() != elements
-            || metadata.len() < rows.saturating_mul(fields)
-        {
-            return Err(Error::invalid("media feature buffers"));
-        }
-        recording.retain(out);
-        recording.retain(a);
-        recording.retain(feature);
-        recording.retain(metadata);
-        let entries = core_entries(self.ordinal)?;
-        let function = entries.function("core_media_feature_rows")?;
-        record_3d(
+        self.record_media_feature_rows(recording, "core_media_feature_rows", plan, out, a, media)
+    }
+
+    fn media_feature_rows_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &MediaFeatureRowsPlan,
+        out: Buffer<'_, Bf16>,
+        a: Buffer<'_, Bf16>,
+        media: (Buffer<'_, f32>, Buffer<'_, i32>),
+    ) -> Result<()> {
+        self.record_media_feature_rows(
             recording,
-            function,
-            (u32_of(rows)?, 1, 1),
-            THREADS,
-            false,
-            vec![
-                Argument::buffer(out),
-                Argument::buffer(a),
-                Argument::buffer(feature),
-                Argument::buffer(metadata),
-                Argument::I32(idx(rows)?),
-                Argument::I32(idx(dimension)?),
-                Argument::I32(idx(fields)?),
-            ],
+            "core_media_feature_rows_bf16",
+            plan,
+            out,
+            a,
+            media,
         )
     }
 

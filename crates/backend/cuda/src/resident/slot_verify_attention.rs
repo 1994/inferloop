@@ -23,6 +23,15 @@ use infer_cuda_kernels::contract::{
 };
 use infer_ir::{TensorNode, TensorOp};
 
+type WidenedSparse<'a> = (
+    Buffer<'a, f32>,
+    Buffer<'a, f32>,
+    Buffer<'a, f32>,
+    Buffer<'a, f32>,
+    Buffer<'a, f32>,
+    Option<Buffer<'a, Bf16>>,
+);
+
 fn slice_buf(buf: Buffer<'_, f32>, slot: usize, stride: usize) -> Result<Buffer<'_, f32>> {
     buf.slice(slot * stride..(slot + 1) * stride).map_err(error)
 }
@@ -134,14 +143,7 @@ impl BatchBuilder<'_> {
             (metadata, metadata_owner),
             (kv_id, plan.kv_heads, verify),
         )?;
-        let out_all = arena.activation(node.outputs[0]).map_err(error)?;
-        let query_all = arena.activation(node.inputs[0]).map_err(error)?;
-        let index_queries = arena.activation(node.inputs[3]).map_err(error)?;
-        let raw_index_keys = arena.activation(node.inputs[4]).map_err(error)?;
-        let k_norm_weight = match self.weights.constants.get(&node.inputs[5]) {
-            Some(c) => buffer(c)?,
-            None => arena.activation(node.inputs[5]).map_err(error)?,
-        };
+        let bf16 = arena.activation_bf16(node.outputs[0]).is_ok();
         let meta_all = buffer(metadata_owner)?;
         let (selected_blocks, selected_counts, _) =
             self.attention.sparse_scratch(verify, plan.top_blocks)?;
@@ -151,6 +153,22 @@ impl BatchBuilder<'_> {
             verify * plan.idx_dim,
             verify * METADATA_FIELDS,
         );
+        let (out_all, query_all, index_queries, raw_index_keys, k_norm_weight, out_bf16) = if bf16 {
+            self.widen_verify_sparse_inputs(scope, node, arena)?
+        } else {
+            let k_norm_weight = match self.weights.constants.get(&node.inputs[5]) {
+                Some(c) => buffer(c)?,
+                None => arena.activation(node.inputs[5]).map_err(error)?,
+            };
+            (
+                arena.activation(node.outputs[0]).map_err(error)?,
+                arena.activation(node.inputs[0]).map_err(error)?,
+                arena.activation(node.inputs[3]).map_err(error)?,
+                arena.activation(node.inputs[4]).map_err(error)?,
+                k_norm_weight,
+                None,
+            )
+        };
         for slot in 0..slots {
             let [k_raw_ring, k_pool] = states[slot]
                 .get(&sparse_id)
@@ -188,7 +206,65 @@ impl BatchBuilder<'_> {
                 .sparse_attention(scope, plan, buffers)
                 .map_err(error)?;
         }
+        if let Some(target) = out_bf16 {
+            self.weights
+                .kernels
+                .projection
+                .narrow_bf16(scope, target, out_all)
+                .map_err(error)?;
+        }
         Ok(())
+    }
+
+    fn widen_verify_sparse_inputs<'a>(
+        &'a self,
+        scope: &Recording<'_>,
+        node: &TensorNode,
+        arena: &'a ActivationArena,
+    ) -> Result<WidenedSparse<'a>> {
+        let out_bf16 = arena.activation_bf16(node.outputs[0]).map_err(error)?;
+        let query_bf16 = arena.activation_bf16(node.inputs[0]).map_err(error)?;
+        let q_idx_bf16 = arena.activation_bf16(node.inputs[3]).map_err(error)?;
+        let k_idx_bf16 = arena.activation_bf16(node.inputs[4]).map_err(error)?;
+        let norm_bf16 = if self.weights.constants.contains_key(&node.inputs[5]) {
+            None
+        } else {
+            Some(arena.activation_bf16(node.inputs[5]).map_err(error)?)
+        };
+        let norm_len = norm_bf16.map_or(0, Buffer::len);
+        let [out_f32, query_f32, q_idx_f32, k_idx_f32, norm_f32] = arena.bridge_slices([
+            out_bf16.len(),
+            query_bf16.len(),
+            q_idx_bf16.len(),
+            k_idx_bf16.len(),
+            norm_len,
+        ])?;
+        let state_kernels = &self.weights.kernels.state;
+        state_kernels
+            .widen_bf16(scope, query_f32, query_bf16)
+            .map_err(error)?;
+        state_kernels
+            .widen_bf16(scope, q_idx_f32, q_idx_bf16)
+            .map_err(error)?;
+        state_kernels
+            .widen_bf16(scope, k_idx_f32, k_idx_bf16)
+            .map_err(error)?;
+        let k_norm_weight = if let Some(buf) = norm_bf16 {
+            state_kernels
+                .widen_bf16(scope, norm_f32, buf)
+                .map_err(error)?;
+            norm_f32
+        } else {
+            buffer(&self.weights.constants[&node.inputs[5]])?
+        };
+        Ok((
+            out_f32,
+            query_f32,
+            q_idx_f32,
+            k_idx_f32,
+            k_norm_weight,
+            Some(out_bf16),
+        ))
     }
 
     fn slot_kv_cache<'a>(
@@ -474,20 +550,19 @@ impl BatchBuilder<'_> {
         };
         let output = arena.activation_bf16(node.outputs[0]).map_err(error)?;
         let queries = arena.activation_bf16(node.inputs[0]).map_err(error)?;
-        let output_f32 = self.device.runtime().zeros::<f32>(output.len())?;
-        let queries_f32 = self.device.runtime().zeros::<f32>(queries.len())?;
+        let [output_f32, queries_f32] = arena.bridge_slices([output.len(), queries.len()])?;
         self.weights
             .kernels
             .state
-            .widen_bf16(scope, queries_f32.operand(), queries)
+            .widen_bf16(scope, queries_f32, queries)
             .map_err(error)?;
         self.attention.record_pooled_attention(
             &*self.weights.kernels.attention,
             scope,
             &Attend {
                 node: node.id,
-                output: output_f32.operand(),
-                queries: queries_f32.operand(),
+                output: output_f32,
+                queries: queries_f32,
                 keys: &shared.keys,
                 values: &shared.values,
             },
@@ -495,7 +570,7 @@ impl BatchBuilder<'_> {
         self.weights
             .kernels
             .projection
-            .narrow_bf16(scope, output, output_f32.operand())
+            .narrow_bf16(scope, output, output_f32)
             .map_err(error)
     }
 
@@ -525,29 +600,24 @@ impl BatchBuilder<'_> {
             let Some(NarrowState::Fp8(shared)) = caches[0].get(&state) else {
                 return Err(error("pooled FP8 cache"));
             };
-            let (keys_f32, values_f32) = match (
+            let inputs = match (
                 arena.activation_bf16(node.inputs[1]),
                 arena.activation_bf16(node.inputs[2]),
             ) {
                 (Ok(keys), Ok(values)) => {
-                    let keys_f32 = self.device.runtime().zeros::<f32>(keys.len())?;
-                    let values_f32 = self.device.runtime().zeros::<f32>(values.len())?;
+                    let [keys_f32, values_f32] = arena.bridge_slices([keys.len(), values.len()])?;
                     self.weights
                         .kernels
                         .state
-                        .widen_bf16(scope, keys_f32.operand(), keys)
+                        .widen_bf16(scope, keys_f32, keys)
                         .map_err(error)?;
                     self.weights
                         .kernels
                         .state
-                        .widen_bf16(scope, values_f32.operand(), values)
+                        .widen_bf16(scope, values_f32, values)
                         .map_err(error)?;
-                    (Some(keys_f32), Some(values_f32))
+                    [keys_f32, values_f32]
                 }
-                _ => (None, None),
-            };
-            let inputs = match (&keys_f32, &values_f32) {
-                (Some(keys), Some(values)) => [keys.operand(), values.operand()],
                 _ => [
                     arena.activation(node.inputs[1]).map_err(error)?,
                     arena.activation(node.inputs[2]).map_err(error)?,

@@ -486,12 +486,12 @@ __device__ __forceinline__ void decode_paged_impl(
     }
 }
 
-template <int FMT, int GROUP, int DIM>
+template <int FMT, int GROUP, int DIM, typename ActT = float>
 __device__ __forceinline__ void split_partial_fast_impl(
     float* __restrict__ numerator,
     float* __restrict__ maxima,
     float* __restrict__ sums,
-    const float* __restrict__ q,
+    const ActT* __restrict__ q,
     const void* __restrict__ keys,
     const void* __restrict__ values,
     const int* __restrict__ metadata,
@@ -567,17 +567,25 @@ __device__ __forceinline__ void split_partial_fast_impl(
 #pragma unroll
     for (int g = 0; g < GROUP; ++g) {
         const int64_t q_off = static_cast<int64_t>(kv * GROUP + g) * DIM + thread_lane * E;
-        const float4 q0 = __ldg(reinterpret_cast<const float4*>(q + q_off));
-        q_reg[g][0] = q0.x * q_scale_log2;
-        q_reg[g][1] = q0.y * q_scale_log2;
-        q_reg[g][2] = q0.z * q_scale_log2;
-        q_reg[g][3] = q0.w * q_scale_log2;
-        if constexpr (E == 8) {
-            const float4 q1 = __ldg(reinterpret_cast<const float4*>(q + q_off + 4));
-            q_reg[g][4] = q1.x * q_scale_log2;
-            q_reg[g][5] = q1.y * q_scale_log2;
-            q_reg[g][6] = q1.z * q_scale_log2;
-            q_reg[g][7] = q1.w * q_scale_log2;
+        if constexpr (sizeof(ActT) == sizeof(__nv_bfloat16)) {
+            kv_load_vec_t<FMT_BF16, E>(q, q_off, q_reg[g]);
+#pragma unroll
+            for (int e = 0; e < E; ++e) {
+                q_reg[g][e] *= q_scale_log2;
+            }
+        } else {
+            const float4 q0 = __ldg(reinterpret_cast<const float4*>(q + q_off));
+            q_reg[g][0] = q0.x * q_scale_log2;
+            q_reg[g][1] = q0.y * q_scale_log2;
+            q_reg[g][2] = q0.z * q_scale_log2;
+            q_reg[g][3] = q0.w * q_scale_log2;
+            if constexpr (E == 8) {
+                const float4 q1 = __ldg(reinterpret_cast<const float4*>(q + q_off + 4));
+                q_reg[g][4] = q1.x * q_scale_log2;
+                q_reg[g][5] = q1.y * q_scale_log2;
+                q_reg[g][6] = q1.z * q_scale_log2;
+                q_reg[g][7] = q1.w * q_scale_log2;
+            }
         }
 #pragma unroll
         for (int e = 0; e < E; ++e) {
@@ -759,12 +767,12 @@ __device__ __forceinline__ void split_partial_fast_impl(
     }
 }
 
-template <int FMT, int DIM>
+template <int FMT, int DIM, typename ActT = float>
 __device__ __forceinline__ void split_partial_fast_dim(
     float* __restrict__ numerator,
     float* __restrict__ maxima,
     float* __restrict__ sums,
-    const float* __restrict__ q,
+    const ActT* __restrict__ q,
     const void* __restrict__ keys,
     const void* __restrict__ values,
     const int* __restrict__ metadata,
@@ -785,15 +793,15 @@ __device__ __forceinline__ void split_partial_fast_dim(
     __shared__ float s_acc[FAST_SPLIT_WARPS * E * WARP_SIZE];
     const int group = heads / kv_heads;
     if (group == 1) {
-        split_partial_fast_impl<FMT, 1, DIM>(
+        split_partial_fast_impl<FMT, 1, DIM, ActT>(
             numerator, maxima, sums, q, keys, values, metadata, table, s_max, s_sum, s_acc,
             kv_heads, capacity, window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
     } else if (group == 2) {
-        split_partial_fast_impl<FMT, 2, DIM>(
+        split_partial_fast_impl<FMT, 2, DIM, ActT>(
             numerator, maxima, sums, q, keys, values, metadata, table, s_max, s_sum, s_acc,
             kv_heads, capacity, window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
     } else {
-        split_partial_fast_impl<FMT, 4, DIM>(
+        split_partial_fast_impl<FMT, 4, DIM, ActT>(
             numerator, maxima, sums, q, keys, values, metadata, table, s_max, s_sum, s_acc,
             kv_heads, capacity, window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
     }
@@ -1730,6 +1738,108 @@ __global__ void __launch_bounds__(128, 2) attn_split_partial_fast_d256(
             window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
     } else {
         split_partial_fast_dim<FMT_BF16, 256>(
+            numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity,
+            window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
+    }
+}
+
+__global__ void __launch_bounds__(128, 4) attn_split_partial_fast_d128_bf16(
+    float* __restrict__ numerator,
+    float* __restrict__ maxima,
+    float* __restrict__ sums,
+    const __nv_bfloat16* __restrict__ q,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int lanes,
+    int heads,
+    int kv_heads,
+    int capacity,
+    int dim,
+    int window,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int parts,
+    int row_stride,
+    int row_offset,
+    int per_lane,
+    int table_cols,
+    int table_group,
+    int meta_stride,
+    int fmt) {
+    (void)lanes;
+    (void)dim;
+    (void)per_lane;
+    (void)table_cols;
+    (void)table_group;
+    (void)meta_stride;
+    if (fmt == FMT_F32) {
+        split_partial_fast_dim<FMT_F32, 128, __nv_bfloat16>(
+            numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity,
+            window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
+    } else if (fmt == FMT_FP8) {
+        split_partial_fast_dim<FMT_FP8, 128, __nv_bfloat16>(
+            numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity,
+            window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
+    } else if (fmt == FMT_F16) {
+        split_partial_fast_dim<FMT_F16, 128, __nv_bfloat16>(
+            numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity,
+            window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
+    } else {
+        split_partial_fast_dim<FMT_BF16, 128, __nv_bfloat16>(
+            numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity,
+            window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
+    }
+}
+
+__global__ void __launch_bounds__(128, 2) attn_split_partial_fast_d256_bf16(
+    float* __restrict__ numerator,
+    float* __restrict__ maxima,
+    float* __restrict__ sums,
+    const __nv_bfloat16* __restrict__ q,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int lanes,
+    int heads,
+    int kv_heads,
+    int capacity,
+    int dim,
+    int window,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int parts,
+    int row_stride,
+    int row_offset,
+    int per_lane,
+    int table_cols,
+    int table_group,
+    int meta_stride,
+    int fmt) {
+    (void)lanes;
+    (void)dim;
+    (void)per_lane;
+    (void)table_cols;
+    (void)table_group;
+    (void)meta_stride;
+    if (fmt == FMT_F32) {
+        split_partial_fast_dim<FMT_F32, 256, __nv_bfloat16>(
+            numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity,
+            window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
+    } else if (fmt == FMT_FP8) {
+        split_partial_fast_dim<FMT_FP8, 256, __nv_bfloat16>(
+            numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity,
+            window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
+    } else if (fmt == FMT_F16) {
+        split_partial_fast_dim<FMT_F16, 256, __nv_bfloat16>(
+            numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity,
+            window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
+    } else {
+        split_partial_fast_dim<FMT_BF16, 256, __nv_bfloat16>(
             numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity,
             window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
     }

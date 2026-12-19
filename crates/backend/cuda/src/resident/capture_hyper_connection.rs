@@ -2,7 +2,7 @@
 #[cfg(test)]
 use super::small_gemm;
 use super::{
-    arena::SlotMemory,
+    arena::{ActivationDtype, SlotMemory},
     buffers::buffer,
     capture::{Capture, CaptureMode, error},
 };
@@ -37,7 +37,7 @@ impl Capture<'_> {
             }
             _ => false,
         };
-        if !enabled {
+        if !enabled || self.arena.dtype() == ActivationDtype::Bf16 {
             return Ok(0);
         }
         let Some(fused @ FusedRun::StreamGateProjection(run)) = FusedRun::at(graph, index) else {
@@ -86,7 +86,8 @@ impl Capture<'_> {
                 | CaptureMode::Pooled
                 | CaptureMode::Batched
                 | CaptureMode::Verification { .. }
-        ) {
+        ) || self.arena.dtype() == ActivationDtype::Bf16
+        {
             return Ok(0);
         }
         let Some(fused) = FusedRun::at(graph, index) else {

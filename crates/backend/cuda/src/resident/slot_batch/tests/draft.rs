@@ -3,8 +3,8 @@ use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::mlp::Matrix;
 use crate::mlp::ProjectionWeight;
-use crate::resident::NarrowElement;
 use crate::resident::attention_lanes;
+use crate::resident::{ActivationDtype, NarrowElement};
 use crate::resident::{DeviceProgram, FusionWeights, PromptScratchRegistry};
 use crate::strategy::default_tiling;
 use crate::tuning::resident_gemm::ResidentTuningSession;
@@ -104,6 +104,7 @@ fn fixture(device: &CudaDevice) -> Result<(DataflowGraph, ProgramWeights)> {
         narrow_prefill_width: 0,
         attention_profile: crate::AttentionProfile::Canonical,
         recurrent_profile: crate::RecurrentProfile::F32,
+        activation_dtype: ActivationDtype::F32,
         fusion: Some(FusionWeights {
             projection: ProjectionWeight::Dense(Matrix::upload(
                 device,

@@ -8,6 +8,7 @@ mod attention_lowering;
 mod attention_prefill;
 mod batch;
 mod bf16_dense;
+mod bf16_resident;
 #[cfg(feature = "cuda-tile")]
 pub mod buffers;
 mod capacity;

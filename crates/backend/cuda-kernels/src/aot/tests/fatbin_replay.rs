@@ -4,7 +4,7 @@ use crate::aot::kernels;
 use crate::aot::ops::pack_parameters;
 use crate::aot::runtime::{Allocation, Device, bf16};
 use crate::contract::kernels::{
-    PoolDeltaBuffers, REPLAY_CURSOR_FIELDS, ReplayBuffers, StateBuffer,
+    PoolDeltaBf16Buffers, PoolDeltaBuffers, REPLAY_CURSOR_FIELDS, ReplayBuffers, StateBuffer,
 };
 use crate::contract::plan::PoolDeltaPlan;
 use crate::contract::recording::Recording;
@@ -320,6 +320,80 @@ impl Fixture {
         }
     }
 
+    fn verify_round_bf16_act(&mut self, device: &Device, round: usize) {
+        let qkv_f = pseudo(SLOTS * LANES * QKV, 17 + round, 1.0);
+        let beta_f = pseudo(SLOTS * LANES * VH, 7 + round, 3.0);
+        let alpha_f = pseudo(SLOTS * LANES * VH, 11 + round, 2.0);
+        let qkv_b: Vec<bf16> = qkv_f.into_iter().map(bf16::from_f32).collect();
+        let beta_b: Vec<bf16> = beta_f.into_iter().map(bf16::from_f32).collect();
+        let alpha_b: Vec<bf16> = alpha_f.into_iter().map(bf16::from_f32).collect();
+        let qkv: Vec<f32> = qkv_b.iter().map(|v| v.to_f32()).collect();
+        let beta: Vec<f32> = beta_b.iter().map(|v| v.to_f32()).collect();
+        let alpha: Vec<f32> = alpha_b.iter().map(|v| v.to_f32()).collect();
+        let metadata: Vec<i32> = (0..SLOTS * LANES)
+            .flat_map(|row| {
+                let active = schedule(round, row / LANES).0 > row % LANES;
+                let position = if active {
+                    i32::try_from(row).expect("row")
+                } else {
+                    -1
+                };
+                [position, 0, position, 0]
+            })
+            .collect();
+        let upload = upload_cursors(&mut self.cursors, |cursor| cursor.held + LANES > COMMITTED);
+        let cursors = device.upload(upload).expect("cursor upload");
+        let output_bf16 = device
+            .zeros::<bf16>(SLOTS * LANES * VH * DIM)
+            .expect("out_bf16");
+        let inputs = (
+            device.upload(qkv_b).expect("qkv"),
+            device.upload(beta_b).expect("beta"),
+            device.upload(alpha_b).expect("alpha"),
+            device.upload(metadata).expect("metadata"),
+        );
+        run(device, |scope| {
+            kernels(0).recurrent_pool.delta_verify_pool_replay_bf16(
+                scope,
+                &self.plan,
+                output_bf16.bf16_buffer(),
+                PoolDeltaBf16Buffers {
+                    state: self.state(),
+                    qkv: inputs.0.bf16_buffer(),
+                    beta: inputs.1.bf16_buffer(),
+                    alpha: inputs.2.bf16_buffer(),
+                    parameters: self.parameters.buffer(),
+                    metadata: inputs.3.buffer(),
+                },
+                self.rings.buffers(&cursors),
+            )
+        });
+        let got: Vec<f32> = device
+            .read(&output_bf16)
+            .expect("read bf16 output")
+            .into_iter()
+            .map(bf16::to_f32)
+            .collect();
+        let (_, label) = self.tolerance();
+        let host = (&qkv[..], &beta[..], &alpha[..], &self.host_parameters[..]);
+        let slot_state = VH * DIM * DIM;
+        for (slot, cursor) in self.cursors.iter_mut().enumerate() {
+            let (active, committed) = schedule(round, slot);
+            let span = slot * slot_state..(slot + 1) * slot_state;
+            let mut scratch = self.reference[span.clone()].to_vec();
+            let expected = scalar_lanes(&mut scratch, slot, active, host);
+            let lanes = slot * LANES * VH * DIM..(slot + 1) * LANES * VH * DIM;
+            let what = format!("{label}_act_bf16 round {round} slot {slot}");
+            assert_close(&got[lanes], &expected, 2.5e-2, &what);
+            if committed > 0 {
+                let mut advanced = self.reference[span.clone()].to_vec();
+                scalar_lanes(&mut advanced, slot, committed, host);
+                self.reference[span].copy_from_slice(&advanced);
+                cursor.held += committed;
+            }
+        }
+    }
+
     fn settle(&mut self, device: &Device) {
         let upload = upload_cursors(&mut self.cursors, |cursor| cursor.held > 0);
         let cursors = device.upload(upload).expect("settle upload");
@@ -350,6 +424,19 @@ fn fatbin_replay_verify_and_settle_match_scalar_recurrence() {
         let mut fixture = Fixture::new(&device, bf16_state);
         for round in 0..ROUNDS {
             fixture.verify_round(&device, round);
+        }
+        fixture.settle(&device);
+    }
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_replay_bf16_act_verify_and_settle_match_scalar_recurrence() {
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    for bf16_state in [false, true] {
+        let mut fixture = Fixture::new(&device, bf16_state);
+        for round in 0..ROUNDS {
+            fixture.verify_round_bf16_act(&device, round);
         }
         fixture.settle(&device);
     }

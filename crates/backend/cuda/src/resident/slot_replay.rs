@@ -15,8 +15,8 @@ use crate::device::{CudaDevice, PinnedUpload, device_error};
 use crate::kernel_source::runtime::{Allocation, Graph};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
-    Buffer, Kernels, PoolDeltaBuffers, PoolDeltaPlan, REPLAY_CURSOR_FIELDS, Recording,
-    ReplayBuffers,
+    Bf16, Buffer, Kernels, PoolDeltaBf16Buffers, PoolDeltaBuffers, PoolDeltaPlan,
+    REPLAY_CURSOR_FIELDS, Recording, ReplayBuffers,
 };
 use infer_ir::{TensorNode, TensorOp};
 use std::collections::BTreeMap;
@@ -379,6 +379,29 @@ pub(super) fn replays(nodes: &[TensorNode], verify: usize) -> bool {
         && (2..=MAX_VERIFICATION_WIDTH).contains(&verify)
         && deltas.peek().is_some()
         && deltas.all(|dims| dims == (REPLAY_DIM, REPLAY_DIM))
+}
+
+/// Record replay verification of one covered delta node over BF16 activations.
+/// # Errors
+/// Rejects a node without a ring, kernels without replay support and rejected launches.
+pub(super) fn record_verify_bf16(
+    scope: &Recording<'_>,
+    index: usize,
+    (rings, kernels): (&ReplayRings, &Kernels),
+    plan: &PoolDeltaPlan,
+    (output, buffers): (Buffer<'_, Bf16>, PoolDeltaBf16Buffers<'_>),
+) -> Result<()> {
+    if kernels.recurrent_pool.delta_verify_pool_replay_bf16(
+        scope,
+        plan,
+        output,
+        buffers,
+        rings.buffers(index)?,
+    )? {
+        Ok(())
+    } else {
+        Err(Error::unsupported("BF16 replay verification kernel"))
+    }
 }
 
 /// Record replay verification of one covered delta node.

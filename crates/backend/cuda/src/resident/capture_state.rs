@@ -2,13 +2,14 @@ use super::capture;
 use super::recurrent_lowering::{Delta, Lowering, Mode, Recurrence, lower};
 use super::shaped::StateTensor;
 use super::{
-    arena::SlotMemory,
+    arena::{ActivationDtype, SlotMemory},
     buffers::{buffer, kv_cache},
     capture::{Capture, error},
 };
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{
-    Buffer, ConvBuffers, ConvKernel, DeltaBuffers, DeltaStepPlan, StateBuffer,
+    Bf16, Buffer, ConvBf16Buffers, ConvBuffers, ConvKernel, DeltaBf16Buffers, DeltaBuffers,
+    DeltaStepPlan, StateBuffer,
 };
 use infer_ir::{TensorNode, TensorOp};
 #[cfg(test)]
@@ -59,6 +60,25 @@ impl Capture<'_> {
         let [h0, h1, h2] = state else {
             return Err(error("convolution state layout"));
         };
+        if output.dtype() == ActivationDtype::Bf16 {
+            return self
+                .weights
+                .kernels
+                .recurrent
+                .conv_bf16(
+                    self.scope,
+                    ConvKernel::Step,
+                    channels,
+                    ConvBf16Buffers {
+                        output: output.buffer_bf16().map_err(error)?,
+                        history: [buffer(h0)?, buffer(h1)?, buffer(h2)?],
+                        input: self.input_buffer_bf16(node.inputs[0])?,
+                        weight: self.input_buffer(node.inputs[1])?,
+                        metadata: self.metadata,
+                    },
+                )
+                .map_err(error);
+        }
         self.weights
             .kernels
             .recurrent
@@ -170,19 +190,24 @@ impl Capture<'_> {
             // Splitting the columns is exact - every reduction is over the key dimension - and is
             // off by default until the full matrix shows a gain.
             Recurrence::Delta(delta) => value_block(delta.value_dim).and_then(|block| {
-                self.record_delta_step(
-                    node,
-                    &DeltaStepPlan {
-                        key_heads: delta.key_heads,
-                        value_heads: delta.value_heads,
-                        key_run: delta.key_run,
-                        dim: delta.key_dim,
-                        block,
-                        lanes: None,
-                    },
-                    buffer(output)?,
-                    state[0].buffer(),
-                )
+                let plan = DeltaStepPlan {
+                    key_heads: delta.key_heads,
+                    value_heads: delta.value_heads,
+                    key_run: delta.key_run,
+                    dim: delta.key_dim,
+                    block,
+                    lanes: None,
+                };
+                if output.dtype() == ActivationDtype::Bf16 {
+                    self.record_delta_step_bf16(
+                        node,
+                        &plan,
+                        output.buffer_bf16().map_err(error)?,
+                        state[0].buffer(),
+                    )
+                } else {
+                    self.record_delta_step(node, &plan, buffer(output)?, state[0].buffer())
+                }
             }),
         };
         self.states.insert(id, state);
@@ -216,6 +241,33 @@ impl Capture<'_> {
             .map_err(error)
     }
 
+    fn record_delta_step_bf16(
+        &self,
+        node: &TensorNode,
+        plan: &DeltaStepPlan,
+        output: Buffer<'_, Bf16>,
+        state: StateBuffer<'_>,
+    ) -> Result<()> {
+        self.weights
+            .kernels
+            .recurrent
+            .delta_step_bf16(
+                self.scope,
+                plan,
+                DeltaBf16Buffers {
+                    state,
+                    output,
+                    qkv: self.input_buffer_bf16(node.inputs[0])?,
+                    beta: self.input_buffer_bf16(node.inputs[1])?,
+                    alpha: self.input_buffer_bf16(node.inputs[2])?,
+                    decay: self.input_buffer(node.inputs[3])?,
+                    bias: self.input_buffer(node.inputs[4])?,
+                    metadata: self.metadata,
+                },
+            )
+            .map_err(error)
+    }
+
     /// Lane-batched convolution decode: one kernel over every lane's pooled history rows.
     fn record_conv_lanes(
         &self,
@@ -235,6 +287,25 @@ impl Capture<'_> {
         let [h0, h1, h2] = state.as_slice() else {
             return Err(error("convolution state layout"));
         };
+        if output.dtype() == ActivationDtype::Bf16 {
+            return self
+                .weights
+                .kernels
+                .recurrent
+                .conv_bf16(
+                    self.scope,
+                    ConvKernel::Lanes { lanes },
+                    channels,
+                    ConvBf16Buffers {
+                        output: output.buffer_bf16().map_err(error)?,
+                        history: [buffer(h0)?, buffer(h1)?, buffer(h2)?],
+                        input: self.input_buffer_bf16(node.inputs[0])?,
+                        weight: self.input_buffer(node.inputs[1])?,
+                        metadata: self.metadata,
+                    },
+                )
+                .map_err(error);
+        }
         self.weights
             .kernels
             .recurrent
@@ -273,18 +344,23 @@ impl Capture<'_> {
             .and_then(|state| state.last())
             .ok_or_else(|| error("delta state layout"))?;
         let block = value_block(delta.value_dim)?;
-        self.record_delta_step(
-            node,
-            &DeltaStepPlan {
-                key_heads: delta.key_heads,
-                value_heads: delta.value_heads,
-                key_run: delta.key_run,
-                dim: delta.key_dim,
-                block,
-                lanes: Some(lanes),
-            },
-            buffer(output)?,
-            root.buffer(),
-        )
+        let plan = DeltaStepPlan {
+            key_heads: delta.key_heads,
+            value_heads: delta.value_heads,
+            key_run: delta.key_run,
+            dim: delta.key_dim,
+            block,
+            lanes: Some(lanes),
+        };
+        if output.dtype() == ActivationDtype::Bf16 {
+            self.record_delta_step_bf16(
+                node,
+                &plan,
+                output.buffer_bf16().map_err(error)?,
+                root.buffer(),
+            )
+        } else {
+            self.record_delta_step(node, &plan, buffer(output)?, root.buffer())
+        }
     }
 }

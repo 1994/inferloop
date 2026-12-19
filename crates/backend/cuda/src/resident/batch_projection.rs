@@ -1,4 +1,5 @@
 use super::ActivationDtype;
+use super::arena::SlotMemory;
 use super::buffers::RowMajor;
 use super::buffers::buffer;
 use super::nvfp4_gemm;
@@ -16,21 +17,24 @@ use crate::constants::F32_BYTES;
 use crate::constants::FUSED_VERIFY_LANES;
 #[cfg(test)]
 use crate::constants::GEMV_WIDE_OUTPUT_RATIO;
-use crate::kernel_source::runtime::Allocation;
+use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::strategy::LinearTiling;
 use crate::{
     device::{CudaDevice, device_error},
-    mlp::ProjectionWeight,
+    mlp::{Matrix, ProjectionWeight},
 };
 use infer_core::{Error, OpId, Result};
 #[cfg(test)]
 use infer_cuda_kernels::contract::LinearRowsPlan;
 use infer_cuda_kernels::contract::{
-    Bf16, Buffer, DenseKernel, DenseRowsPlan, Kernels, Recording, RowsKernel, RowsPlan,
+    Bf16, Buffer, DenseBf16Out, DenseBf16Segment, DenseKernel, DenseRowsPlan, Kernels,
+    MAX_DENSE_SEGMENT_ROWS, Recording, RowsKernel, RowsPlan,
 };
 use infer_ir::{DataflowGraph, TensorNode, TensorOp};
 use std::collections::BTreeMap;
 use std::result::Result as StdResult;
+
+const DENSE_GEMV_VECTOR_COLUMNS: usize = 8;
 
 pub(super) struct Workspace {
     nodes: BTreeMap<OpId, (usize, usize)>,
@@ -177,6 +181,68 @@ pub(super) fn record(
     Ok(())
 }
 
+fn record_slot_dense_bf16(
+    scope: &Recording<'_>,
+    weights: &ProgramWeights,
+    nvfp4: &nvfp4_gemm::Workspace,
+    input: Buffer<'_, Bf16>,
+    dense: &Matrix<bf16>,
+    output_memory: &SlotMemory,
+    (lanes, outputs, columns): (usize, usize, usize),
+) -> Result<()> {
+    #[cfg(test)]
+    let use_precise = small_gemm::precise_dense_enabled();
+    #[cfg(not(test))]
+    let use_precise = false;
+    if !use_precise
+        && (2..=MAX_DENSE_SEGMENT_ROWS).contains(&lanes)
+        && columns.is_multiple_of(DENSE_GEMV_VECTOR_COLUMNS)
+    {
+        let out = if output_memory.dtype() == ActivationDtype::Bf16 {
+            DenseBf16Out::Bf16(output_memory.buffer_bf16().map_err(error)?)
+        } else {
+            DenseBf16Out::F32(buffer(output_memory)?)
+        };
+        let segment = [DenseBf16Segment {
+            weight: buffer(dense)?,
+            out,
+        }];
+        let scratch = nvfp4.dense_split_scratch()?;
+        if weights
+            .kernels
+            .projection
+            .dense_segments_rows_bf16(scope, lanes, input, &segment, scratch)
+            .map_err(error)?
+        {
+            return Ok(());
+        }
+    }
+    let plan = DenseRowsPlan {
+        kernel: DenseKernel::Native,
+        rows: lanes,
+        outputs,
+        columns,
+    };
+    if output_memory.dtype() == ActivationDtype::Bf16 {
+        return weights
+            .kernels
+            .projection
+            .dense_bf16(
+                scope,
+                &plan,
+                output_memory.buffer_bf16().map_err(error)?,
+                input,
+                buffer(dense)?,
+            )
+            .map_err(error);
+    }
+    weights
+        .kernels
+        .projection
+        .dense_bf16_f32(scope, &plan, buffer(output_memory)?, input, buffer(dense)?)
+        .map_err(error)
+}
+
 fn record_slot_projection_bf16(
     scope: &Recording<'_>,
     node: &TensorNode,
@@ -184,6 +250,7 @@ fn record_slot_projection_bf16(
     weights: &ProgramWeights,
     nvfp4: &mut nvfp4_gemm::Workspace,
     input: Buffer<'_, Bf16>,
+    arithmetic_rows: Option<usize>,
 ) -> Result<()> {
     let lanes = arena.lanes();
     if lanes == 0 || !input.len().is_multiple_of(lanes) {
@@ -192,82 +259,81 @@ fn record_slot_projection_bf16(
     let weight = weights
         .projections
         .get(&node.inputs[1])
-        .and_then(ProjectionWeight::dense)
-        .ok_or_else(|| error("BF16 slot projection requires dense weights"))?;
+        .ok_or_else(|| error("BF16 slot projection weight"))?;
     let slot = arena.slot(node.outputs[0]).map_err(error)?;
-    let output = arena.memory(slot).map_err(error)?;
-    if !output.len().is_multiple_of(lanes) {
+    let output_memory = arena.memory(slot).map_err(error)?;
+    if !output_memory.len().is_multiple_of(lanes) {
         return Err(error("BF16 slot output geometry"));
     }
-    nvfp4.clear_quant_reuse();
-    let plan = DenseRowsPlan {
-        kernel: DenseKernel::Native,
-        rows: lanes,
-        outputs: output.len() / lanes,
-        columns: input.len() / lanes,
-    };
-    if output.dtype() == ActivationDtype::Bf16 {
-        return weights
-            .kernels
-            .projection
-            .dense_bf16(
-                scope,
-                &plan,
-                output.buffer_bf16().map_err(error)?,
-                input,
-                buffer(weight)?,
-            )
-            .map_err(error);
-    }
-    return weights
-        .kernels
-        .projection
-        .dense_bf16_f32(scope, &plan, buffer(&output)?, input, buffer(weight)?)
-        .map_err(error);
-}
-
-/// Slot-decode twin of the verify [`record`]: the batched arena slot already holds every
-/// lane, so the fused GEMV reads the `[lanes, K]` slot in place and stores straight into
-/// the reshaped `[lanes, N]` output slot — the pack and unpack copies disappear.
-pub(super) fn record_slots(
-    scope: &Recording<'_>,
-    node: &TensorNode,
-    arena: &super::ActivationArena,
-    weights: &ProgramWeights,
-    nvfp4: &mut nvfp4_gemm::Workspace,
-    arithmetic_rows: Option<usize>,
-) -> Result<()> {
-    if weights.constants.contains_key(&node.inputs[0]) {
-        return Err(error("slot decode constant linear input"));
-    }
-    if let Ok(input) = arena.activation_bf16(node.inputs[0]) {
-        return record_slot_projection_bf16(scope, node, arena, weights, nvfp4, input);
-    }
-    let lanes = arena.lanes();
-    let output = arena.activation(node.outputs[0]).map_err(error)?;
-    let flat = output.len();
-    let output = RowMajor::new(output, lanes, flat / lanes)?;
-    let input = arena.activation(node.inputs[0]).map_err(error)?;
+    let outputs = output_memory.len() / lanes;
     let columns = input.len() / lanes;
-    let input = RowMajor::new(input, lanes, columns)?;
-    let weight = weights
-        .projections
-        .get(&node.inputs[1])
-        .ok_or_else(|| error("slot projection weight"))?;
-    #[cfg(test)]
-    if record_pool_small_f32(
+    nvfp4.clear_quant_reuse();
+    if let Some(dense) = weight.dense() {
+        return record_slot_dense_bf16(
+            scope,
+            weights,
+            nvfp4,
+            input,
+            dense,
+            &output_memory,
+            (lanes, outputs, columns),
+        );
+    }
+    let out_len = if output_memory.dtype() == ActivationDtype::Bf16 {
+        output_memory.len()
+    } else {
+        0
+    };
+    let [widened, out_f32] = arena.bridge_slices([input.len(), out_len])?;
+    let flat = if out_len > 0 {
+        out_f32
+    } else {
+        buffer(&output_memory)?
+    };
+    let input_row = RowMajor::new(widened, lanes, columns)?;
+    let output_row = RowMajor::new(flat, lanes, outputs)?;
+    weights
+        .kernels
+        .state
+        .widen_bf16(scope, widened, input)
+        .map_err(error)?;
+    record_slots_f32_lowering(
         scope,
         node,
         weights,
+        nvfp4,
         weight,
-        input.buffer,
-        output.buffer,
-        columns,
-    )? {
-        return Ok(());
+        input_row,
+        output_row,
+        arithmetic_rows,
+    )?;
+    if out_len > 0 {
+        weights
+            .kernels
+            .projection
+            .narrow_bf16(scope, output_memory.buffer_bf16().map_err(error)?, out_f32)
+            .map_err(error)?;
     }
-    // Verify graphs pin their tensor-core arithmetic through `arithmetic_rows`.
-    let shape = [lanes, flat / lanes, columns];
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared slot lowering forwards scope, node, weights, workspace, matrices and row pricing"
+)]
+fn record_slots_f32_lowering(
+    scope: &Recording<'_>,
+    node: &TensorNode,
+    weights: &ProgramWeights,
+    nvfp4: &mut nvfp4_gemm::Workspace,
+    weight: &ProjectionWeight,
+    input: RowMajor<'_, f32>,
+    output: RowMajor<'_, f32>,
+    arithmetic_rows: Option<usize>,
+) -> Result<()> {
+    let lanes = input.rows;
+    let columns = input.columns;
+    let shape = [lanes, output.columns, columns];
     let tile = weights
         .tiling
         .get(&node.inputs[1])
@@ -324,6 +390,66 @@ pub(super) fn record_slots(
         )?,
     }
     Ok(())
+}
+
+/// Slot-decode twin of the verify [`record`]: the batched arena slot already holds every
+/// lane, so the fused GEMV reads the `[lanes, K]` slot in place and stores straight into
+/// the reshaped `[lanes, N]` output slot — the pack and unpack copies disappear.
+pub(super) fn record_slots(
+    scope: &Recording<'_>,
+    node: &TensorNode,
+    arena: &super::ActivationArena,
+    weights: &ProgramWeights,
+    nvfp4: &mut nvfp4_gemm::Workspace,
+    arithmetic_rows: Option<usize>,
+) -> Result<()> {
+    if weights.constants.contains_key(&node.inputs[0]) {
+        return Err(error("slot decode constant linear input"));
+    }
+    if let Ok(input) = arena.activation_bf16(node.inputs[0]) {
+        return record_slot_projection_bf16(
+            scope,
+            node,
+            arena,
+            weights,
+            nvfp4,
+            input,
+            arithmetic_rows,
+        );
+    }
+    let lanes = arena.lanes();
+    let output = arena.activation(node.outputs[0]).map_err(error)?;
+    let flat = output.len();
+    let output = RowMajor::new(output, lanes, flat / lanes)?;
+    let input = arena.activation(node.inputs[0]).map_err(error)?;
+    let columns = input.len() / lanes;
+    let input = RowMajor::new(input, lanes, columns)?;
+    let weight = weights
+        .projections
+        .get(&node.inputs[1])
+        .ok_or_else(|| error("slot projection weight"))?;
+    #[cfg(test)]
+    if record_pool_small_f32(
+        scope,
+        node,
+        weights,
+        weight,
+        input.buffer,
+        output.buffer,
+        columns,
+    )? {
+        return Ok(());
+    }
+    record_slots_f32_lowering(
+        scope,
+        node,
+        weights,
+        nvfp4,
+        weight,
+        input,
+        output,
+        arithmetic_rows,
+    )
 }
 
 /// Project an already gathered `[rows, columns]` matrix into `output`; `arithmetic_rows` is
