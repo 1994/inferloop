@@ -7,12 +7,15 @@ use crate::device::asynchronous::block_on;
 use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::kernel_source::runtime::bf16;
+use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::mlp::{Matrix, ProjectionWeight};
 use crate::resident::arena::ActivationDtype;
 use crate::resident::attention_decode;
+use crate::resident::batch::States;
 use crate::resident::batch_projection;
 use crate::resident::buffers::buffer;
 use crate::resident::capture::{Capture, CaptureMode};
+use crate::resident::narrow_kv::NarrowCaches;
 use crate::resident::shaped::{Shaped, StateTensor};
 use crate::resident::{
     ActivationArena, NarrowElement, ProgramWeights, PromptScratchRegistry, nvfp4_gemm,
@@ -385,19 +388,32 @@ fn check_two_token_attention(query1: &[bf16], query2: &[bf16], output: &[bf16]) 
     }
 }
 
-#[test]
-#[ignore = "cuda-device: BF16 dense attention capture"]
-fn bf16_dense_attention_capture_replays() -> TestResult {
-    let device = CudaDevice::new(0)?;
-    let fixture = Fixture::new(&device, [1, 5, 32])?;
+struct AttentionSetup {
+    weights: ProgramWeights,
+    graph: infer_ir::DataflowGraph,
+    arena: ActivationArena,
+    states: States,
+    fp8_states: NarrowCaches,
+    metadata: Allocation<i32>,
+    table: Allocation<i32>,
+    external: Allocation<f32>,
+    nvfp4: nvfp4_gemm::Workspace,
+    attention: attention_decode::Workspace,
+}
+
+fn attention_setup(device: &CudaDevice, prefill: bool) -> TestResult<AttentionSetup> {
+    let Fixture { weights, .. } = Fixture::new(device, [1, 5, 32])?;
     let graph = attention_fixture_graph()?;
-    let mut arena =
-        ActivationArena::new_with_dtype(&device, &graph, 1 << 22, ActivationDtype::Bf16)?;
+    let arena = if prefill {
+        ActivationArena::new_prompt_with_dtype(device, &graph, 1, 1 << 22, ActivationDtype::Bf16)?
+    } else {
+        ActivationArena::new_with_dtype(device, &graph, 1 << 22, ActivationDtype::Bf16)?
+    };
     let query_host: Vec<bf16> = values(HEADS * DIM, 3)
         .into_iter()
         .map(bf16::from_f32)
         .collect();
-    let query = device.runtime().upload(query_host.clone())?;
+    let query = device.runtime().upload(query_host)?;
     device.runtime().enqueue(|transfers| {
         transfers.copy(
             arena.activation_bf16(infer_core::TensorId::new(1)?)?,
@@ -405,11 +421,11 @@ fn bf16_dense_attention_capture_replays() -> TestResult {
         )
     })?;
     let state_id = infer_core::TensorId::new(5)?;
-    let mut states = BTreeMap::from([(
+    let states = BTreeMap::from([(
         state_id,
         vec![
-            StateTensor::F32(Shaped::zeros(&device, vec![KV_HEADS, CAPACITY, DIM])?),
-            StateTensor::F32(Shaped::zeros(&device, vec![KV_HEADS, CAPACITY, DIM])?),
+            StateTensor::F32(Shaped::zeros(device, vec![KV_HEADS, CAPACITY, DIM])?),
+            StateTensor::F32(Shaped::zeros(device, vec![KV_HEADS, CAPACITY, DIM])?),
         ],
     )]);
     if let Some(tensors) = states.get(&state_id) {
@@ -419,40 +435,77 @@ fn bf16_dense_attention_capture_replays() -> TestResult {
             device.copy_d2d_at(tensor.f32()?.memory(), &source, 0, 0, tensor.len())?;
         }
     }
-    let mut fp8_states = BTreeMap::new();
-    let metadata = device.runtime().upload(vec![0i32, 1, 0, 0])?;
-    let table = device.runtime().zeros::<i32>(CAPACITY / KV_BLOCK_TOKENS)?;
-    let external = device.runtime().zeros::<f32>(HEADS * DIM)?;
-    let mut nvfp4 = nvfp4_gemm::Workspace::new(&device, &graph, &fixture.weights, &[])?;
-    let mut attention = attention_decode::Workspace::new(&device, &graph, CAPACITY)?;
-    let mut fusion = None;
-    let captured = device.tile().capture(|scope| {
-        let mut capture = Capture {
-            scope,
-            device: &device,
-            arena: &mut arena,
-            weights: &fixture.weights,
-            nvfp4: &mut nvfp4,
-            attention: &mut attention,
-            states: &mut states,
-            fp8_states: &mut fp8_states,
-            metadata: buffer(&metadata)?,
-            table: buffer(&table)?,
-            external: buffer(&external)?,
-            capacity: CAPACITY,
-            fusion: &mut fusion,
-            mode: CaptureMode::Flat,
-        };
-        capture.record_program(&graph, false, None)
-    })?;
+    let nvfp4 = nvfp4_gemm::Workspace::new(device, &graph, &weights, &[])?;
+    let attention = attention_decode::Workspace::new(device, &graph, CAPACITY)?;
+    Ok(AttentionSetup {
+        weights,
+        graph,
+        arena,
+        states,
+        fp8_states: BTreeMap::new(),
+        metadata: device.runtime().upload(vec![0i32, 1, 0, 0])?,
+        table: device.runtime().zeros::<i32>(CAPACITY / KV_BLOCK_TOKENS)?,
+        external: device.runtime().zeros::<f32>(HEADS * DIM)?,
+        nvfp4,
+        attention,
+    })
+}
+
+impl AttentionSetup {
+    fn capture(&mut self, device: &CudaDevice, mode: CaptureMode) -> TestResult<Graph> {
+        let mut fusion = None;
+        let Self {
+            weights,
+            graph,
+            arena,
+            states,
+            fp8_states,
+            metadata,
+            table,
+            external,
+            nvfp4,
+            attention,
+        } = self;
+        Ok(device.tile().capture(|scope| {
+            let mut capture = Capture {
+                scope,
+                device,
+                arena,
+                weights,
+                nvfp4,
+                attention,
+                states,
+                fp8_states,
+                metadata: buffer(&*metadata)?,
+                table: buffer(&*table)?,
+                external: buffer(&*external)?,
+                capacity: CAPACITY,
+                fusion: &mut fusion,
+                mode,
+            };
+            capture.record_program(graph, false, None)
+        })?)
+    }
+}
+
+#[test]
+#[ignore = "cuda-device: BF16 dense attention capture"]
+fn bf16_dense_attention_capture_replays() -> TestResult {
+    let device = CudaDevice::new(0)?;
+    let mut setup = attention_setup(&device, false)?;
+    let query_host: Vec<bf16> = values(HEADS * DIM, 3)
+        .into_iter()
+        .map(bf16::from_f32)
+        .collect();
+    let captured = setup.capture(&device, CaptureMode::Flat)?;
     block_on(device.tile().run(captured.launch()))?;
     let output: Vec<bf16> =
-        device.read_buffer(arena.activation_bf16(infer_core::TensorId::new(4)?)?)?;
+        device.read_buffer(setup.arena.activation_bf16(infer_core::TensorId::new(4)?)?)?;
+    let expected: Vec<bf16> =
+        device.read_buffer(setup.arena.activation_bf16(infer_core::TensorId::new(3)?)?)?;
     assert_eq!(output.len(), HEADS * DIM);
     assert!(output.iter().all(|value| value.to_f32().is_finite()));
     assert!(output.iter().any(|value| value.to_f32() != 0.0));
-    let expected: Vec<bf16> =
-        device.read_buffer(arena.activation_bf16(infer_core::TensorId::new(3)?)?)?;
     for (actual, want) in output.iter().zip(&expected) {
         assert!(
             (actual.to_f32() - want.to_f32()).abs() <= 0.02,
@@ -468,15 +521,38 @@ fn bf16_dense_attention_capture_replays() -> TestResult {
     let query2_device = device.runtime().upload(query2.clone())?;
     device.runtime().enqueue(|transfers| {
         transfers.copy(
-            arena.activation_bf16(infer_core::TensorId::new(1)?)?,
+            setup.arena.activation_bf16(infer_core::TensorId::new(1)?)?,
             query2_device.bf16_buffer(),
         )
     })?;
     let metadata2 = device.runtime().upload(vec![0i32, 1, 1, 0])?;
-    device.copy_d2d_at(&metadata, &metadata2, 0, 0, 4)?;
+    device.copy_d2d_at(&setup.metadata, &metadata2, 0, 0, 4)?;
     block_on(device.tile().run(captured.launch()))?;
     let output2: Vec<bf16> =
-        device.read_buffer(arena.activation_bf16(infer_core::TensorId::new(4)?)?)?;
+        device.read_buffer(setup.arena.activation_bf16(infer_core::TensorId::new(4)?)?)?;
     check_two_token_attention(&query_host, &query2, &output2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "cuda-device: BF16 dense attention prefill capture"]
+fn bf16_dense_attention_prefill_capture_replays() -> TestResult {
+    let device = CudaDevice::new(0)?;
+    let mut setup = attention_setup(&device, true)?;
+    let captured = setup.capture(&device, CaptureMode::Prefill)?;
+    block_on(device.tile().run(captured.launch()))?;
+    let output: Vec<bf16> =
+        device.read_buffer(setup.arena.activation_bf16(infer_core::TensorId::new(4)?)?)?;
+    let expected: Vec<bf16> =
+        device.read_buffer(setup.arena.activation_bf16(infer_core::TensorId::new(3)?)?)?;
+    assert_eq!(output.len(), HEADS * DIM);
+    for (actual, want) in output.iter().zip(&expected) {
+        assert!(
+            (actual.to_f32() - want.to_f32()).abs() <= 0.02,
+            "bf16 prefill attention output: {} vs {}",
+            actual.to_f32(),
+            want.to_f32()
+        );
+    }
     Ok(())
 }
