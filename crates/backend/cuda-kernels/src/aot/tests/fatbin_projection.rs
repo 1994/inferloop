@@ -2131,10 +2131,10 @@ fn gemm_fp4_vectorized_gemv_matches_scalar_reference() {
         let up_fp4 =
             |v: &[u8]| device.upload(v.iter().map(|&b| f4e2m1fnx2::from_bits(b)).collect());
         let up_fp8 = |v: &[u8]| device.upload(v.iter().map(|&b| f8e4m3fn::from_bits(b)).collect());
-        let d_ac = up_fp4(&a_c).expect("ac");
-        let d_as = up_fp8(&a_s).expect("as");
-        let d_wc = up_fp4(&w_c).expect("wc");
-        let d_ws = up_fp8(&w_s).expect("ws");
+        let act_codes = up_fp4(&a_c).expect("ac");
+        let act_scales = up_fp8(&a_s).expect("as");
+        let weight_codes = up_fp4(&w_c).expect("wc");
+        let weight_scales = up_fp8(&w_s).expect("ws");
         let d_out = device.zeros::<f32>(rows * outputs).expect("out");
         run_graph(&device, |rec| {
             let plan = GemmPlan {
@@ -2145,15 +2145,15 @@ fn gemm_fp4_vectorized_gemv_matches_scalar_reference() {
                 tile: [16, 16],
             };
             let w_ref = WeightRef::Fp4 {
-                weight: d_wc.operand(),
-                scales: d_ws.operand(),
+                weight: weight_codes.operand(),
+                scales: weight_scales.operand(),
                 inverse_global: 1.0,
             };
             proj.gemm_fp4(
                 rec,
                 &plan,
                 d_out.buffer(),
-                (d_ac.operand(), d_as.operand()),
+                (act_codes.operand(), act_scales.operand()),
                 w_ref,
                 alpha,
             )
@@ -2192,10 +2192,10 @@ fn gemm_fp4_mma_native_tiles_match_scalar_reference() {
         let up_fp4 =
             |v: &[u8]| device.upload(v.iter().map(|&b| f4e2m1fnx2::from_bits(b)).collect());
         let up_fp8 = |v: &[u8]| device.upload(v.iter().map(|&b| f8e4m3fn::from_bits(b)).collect());
-        let d_ac = up_fp4(&a_c).expect("ac");
-        let d_as = up_fp8(&a_s).expect("as");
-        let d_wc = up_fp4(&w_c).expect("wc");
-        let d_ws = up_fp8(&w_s).expect("ws");
+        let act_codes = up_fp4(&a_c).expect("ac");
+        let act_scales = up_fp8(&a_s).expect("as");
+        let weight_codes = up_fp4(&w_c).expect("wc");
+        let weight_scales = up_fp8(&w_s).expect("ws");
         let d_out = device.zeros::<f32>(rows * outputs).expect("out");
         run_graph(&device, |rec| {
             let plan = GemmPlan {
@@ -2206,15 +2206,15 @@ fn gemm_fp4_mma_native_tiles_match_scalar_reference() {
                 tile: [128, 64],
             };
             let w_ref = WeightRef::Fp4 {
-                weight: d_wc.operand(),
-                scales: d_ws.operand(),
+                weight: weight_codes.operand(),
+                scales: weight_scales.operand(),
                 inverse_global: 1.0,
             };
             proj.gemm_fp4_mma(
                 rec,
                 &plan,
                 d_out.buffer(),
-                (d_ac.operand(), d_as.operand()),
+                (act_codes.operand(), act_scales.operand()),
                 w_ref,
                 alpha,
             )
@@ -2249,10 +2249,10 @@ fn nvfp4_w4a32_m1_vectorized_matches_scalar_reference() {
         .collect();
     let (w_c, w_s) = scalar_quant_fp4(outputs, cols, &w_src, 1.0);
     let d_x = device.upload(x.clone()).expect("x");
-    let d_wc = device
+    let weight_codes = device
         .upload(w_c.iter().map(|&b| f4e2m1fnx2::from_bits(b)).collect())
         .expect("wc");
-    let d_ws = device
+    let weight_scales = device
         .upload(w_s.iter().map(|&b| f8e4m3fn::from_bits(b)).collect())
         .expect("ws");
     let d_out = device.zeros::<f32>(outputs).expect("out");
@@ -2274,8 +2274,8 @@ fn nvfp4_w4a32_m1_vectorized_matches_scalar_reference() {
             d_partial.buffer(),
             d_x.buffer(),
             WeightRef::Fp4 {
-                weight: d_wc.operand(),
-                scales: d_ws.operand(),
+                weight: weight_codes.operand(),
+                scales: weight_scales.operand(),
                 inverse_global,
             },
         )
