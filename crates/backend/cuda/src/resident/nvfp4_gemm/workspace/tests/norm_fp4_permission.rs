@@ -35,6 +35,7 @@ fn workspace(device: &CudaDevice) -> Workspace {
         vendor_fp4,
         vendor_diagnostic: false,
         dense_split_scratch: None,
+        native_fp4_mma: false,
     }
 }
 

@@ -2549,6 +2549,201 @@ fn gemm_fp4_mma_fused3_matches_scalar_reference() {
     }
 }
 
+fn check_swiglu_bytes(
+    device: &Device,
+    got: (&Allocation<f4e2m1fnx2>, &Allocation<f8e4m3fn>),
+    want: (&Allocation<f4e2m1fnx2>, &Allocation<f8e4m3fn>),
+    (rows, outputs, active_limit): (usize, usize, Option<i32>),
+) {
+    let got_c: Vec<u8> = device
+        .read(got.0)
+        .expect("got_c")
+        .into_iter()
+        .map(f4e2m1fnx2::to_bits)
+        .collect();
+    let got_s: Vec<u8> = device
+        .read(got.1)
+        .expect("got_s")
+        .into_iter()
+        .map(|v| v.0)
+        .collect();
+    let want_c: Vec<u8> = device
+        .read(want.0)
+        .expect("want_c")
+        .into_iter()
+        .map(f4e2m1fnx2::to_bits)
+        .collect();
+    let want_s: Vec<u8> = device
+        .read(want.1)
+        .expect("want_s")
+        .into_iter()
+        .map(|v| v.0)
+        .collect();
+    let checked_rows =
+        active_limit.map_or(rows, |lim| usize::try_from(lim).unwrap_or(rows).min(rows));
+    let code_row = outputs / 2;
+    let scale_row = outputs / 16;
+    assert_eq!(
+        &got_c[..checked_rows * code_row],
+        &want_c[..checked_rows * code_row],
+        "codes mismatch rows={rows} outputs={outputs}"
+    );
+    assert_eq!(
+        &got_s[..checked_rows * scale_row],
+        &want_s[..checked_rows * scale_row],
+        "scales mismatch rows={rows} outputs={outputs}"
+    );
+    if checked_rows < rows {
+        assert!(
+            got_c[checked_rows * code_row..].iter().all(|&b| b == 0),
+            "inactive codes dirty"
+        );
+        assert!(
+            got_s[checked_rows * scale_row..].iter().all(|&b| b == 0),
+            "inactive scales dirty"
+        );
+    }
+}
+
+fn upload_fp4_matrix(
+    device: &Device,
+    rows: usize,
+    cols: usize,
+    (mul, add, modulus): (usize, usize, usize),
+) -> (Allocation<f4e2m1fnx2>, Allocation<f8e4m3fn>) {
+    let src: Vec<f32> = (0..rows * cols)
+        .map(|i| (idx_f32((i * mul + add) % modulus) - 6.0) * 0.2)
+        .collect();
+    let (codes, scales) = scalar_quant_fp4(rows, cols, &src, 1.0);
+    let dev_c = device
+        .upload(codes.into_iter().map(f4e2m1fnx2::from_bits).collect())
+        .expect("codes");
+    let dev_s = device
+        .upload(scales.into_iter().map(f8e4m3fn::from_bits).collect())
+        .expect("scales");
+    (dev_c, dev_s)
+}
+
+fn verify_fp4_swiglu_case(
+    device: &Device,
+    proj: &dyn Projection,
+    (rows, outputs, cols): (usize, usize, usize),
+    (gate_alpha, up_alpha, down_global): (f32, f32, f32),
+    active_limit: Option<i32>,
+) {
+    let (act_c, act_s) = upload_fp4_matrix(device, rows, cols, (11, 3, 15));
+    let (gate_c, gate_s) = upload_fp4_matrix(device, outputs, cols, (7, 1, 13));
+    let (w_up_codes, w_up_scales) = upload_fp4_matrix(device, outputs, cols, (5, 9, 11));
+    let out_c = device
+        .zeros::<f4e2m1fnx2>(rows * (outputs / 2))
+        .expect("out_c");
+    let out_s = device
+        .zeros::<f8e4m3fn>(rows * (outputs / 16))
+        .expect("out_s");
+    let ref_c = device
+        .zeros::<f4e2m1fnx2>(rows * (outputs / 2))
+        .expect("ref_c");
+    let ref_s = device
+        .zeros::<f8e4m3fn>(rows * (outputs / 16))
+        .expect("ref_s");
+    let active_meta = active_limit.map(|lim| device.upload(vec![0i32, lim]).expect("active_meta"));
+    let ref_g = device.zeros::<f32>(rows * outputs).expect("ref_g");
+    let ref_u = device.zeros::<f32>(rows * outputs).expect("ref_u");
+    let plan = GemmPlan {
+        main_loop: GemmLoop::Plain,
+        rows,
+        outputs,
+        columns: cols,
+        tile: [32, 64],
+    };
+    let g_ref = WeightRef::Fp4 {
+        weight: gate_c.operand(),
+        scales: gate_s.operand(),
+        inverse_global: 1.0,
+    };
+    let u_ref = WeightRef::Fp4 {
+        weight: w_up_codes.operand(),
+        scales: w_up_scales.operand(),
+        inverse_global: 1.0,
+    };
+    let res = run_graph(device, |rec| {
+        proj.gemm_fp4_mma_swiglu(
+            rec,
+            &plan,
+            (out_c.operand(), out_s.operand()),
+            (act_c.operand(), act_s.operand()),
+            (g_ref, u_ref),
+            (gate_alpha, up_alpha, down_global),
+            active_meta.as_ref().map(Allocation::buffer),
+        )
+    });
+    if matches!(res, Err(ref e) if e.code == infer_core::ErrorCode::Unsupported) {
+        return;
+    }
+    res.expect("gemm_fp4_mma_swiglu");
+    run_graph(device, |rec| {
+        proj.gemm_fp4_mma_active(
+            rec,
+            &plan,
+            ref_g.buffer(),
+            (act_c.operand(), act_s.operand()),
+            g_ref,
+            (gate_alpha, None),
+        )?;
+        proj.gemm_fp4_mma_active(
+            rec,
+            &plan,
+            ref_u.buffer(),
+            (act_c.operand(), act_s.operand()),
+            u_ref,
+            (up_alpha, None),
+        )?;
+        proj.quantize_swiglu(
+            rec,
+            &Fp4QuantPlan {
+                kind: Fp4QuantKind::RowGroups { rows: 16 },
+                rows,
+                columns: outputs,
+                codes_tile: [16, 16],
+                scales_tile: [16, 2],
+            },
+            ref_c.operand(),
+            ref_s.operand(),
+            (ref_g.buffer(), ref_u.buffer()),
+            down_global,
+        )
+    })
+    .expect("reference swiglu");
+    check_swiglu_bytes(
+        device,
+        (&out_c, &out_s),
+        (&ref_c, &ref_s),
+        (rows, outputs, active_limit),
+    );
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn gemm_fp4_mma_swiglu_matches_scalar_reference() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    for (rows, outputs, cols, active) in [
+        (16usize, 128usize, 256usize, None),
+        (32, 128, 256, None),
+        (64, 128, 256, None),
+        (96, 128, 256, None),
+        (128, 128, 256, Some(64)),
+    ] {
+        verify_fp4_swiglu_case(
+            &device,
+            proj.as_ref(),
+            (rows, outputs, cols),
+            (0.25, 0.5, 1.5),
+            active,
+        );
+    }
+}
+
 #[test]
 #[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_projection_grouped_int_parity() {

@@ -128,6 +128,8 @@ pub(super) struct MlpPlan {
     swiglu: BTreeMap<usize, Swiglu>,
     fused: BTreeMap<usize, FusedMlp>,
     fused_downs: BTreeSet<usize>,
+    native_swiglu: BTreeMap<usize, FusedMlp>,
+    native_swiglu_downs: BTreeSet<usize>,
     multi_linear: BTreeMap<usize, MultiLinear>,
     absorbed: BTreeSet<usize>,
     results: [Option<infer_core::TensorId>; 2],
@@ -187,13 +189,28 @@ impl MlpPlan {
         let swiglu = swiglu_plan(graph, weights);
         let fused = fused_mlp_plan(graph, weights, &swiglu, geometry);
         let fused_downs: BTreeSet<usize> = fused.values().map(|&(.., down)| down).collect();
-        let multi_linear = multi_linear_plan(graph, weights, &fused, &fused_downs, geometry.0);
+        let native_swiglu = native_swiglu_plan(graph, weights, &swiglu, &fused_downs, geometry);
+        let native_swiglu_downs: BTreeSet<usize> =
+            native_swiglu.values().map(|&(.., down)| down).collect();
+        let excluded_downs: BTreeSet<usize> = fused_downs
+            .iter()
+            .chain(native_swiglu_downs.iter())
+            .copied()
+            .collect();
+        let multi_linear = multi_linear_plan(
+            graph,
+            weights,
+            (&fused, &native_swiglu),
+            &excluded_downs,
+            geometry.0,
+        );
         let absorbed = swiglu
             .values()
             .flat_map(|&(silu, multiply, ..)| [silu, multiply])
             .chain(
                 fused
                     .iter()
+                    .chain(native_swiglu.iter())
                     .map(|(&first, &(gate, up, _))| if first == gate { up } else { gate }),
             )
             .collect();
@@ -201,6 +218,8 @@ impl MlpPlan {
             swiglu,
             fused,
             fused_downs,
+            native_swiglu,
+            native_swiglu_downs,
             multi_linear,
             absorbed,
             results: [graph.hidden, graph.logits],
@@ -211,6 +230,7 @@ impl MlpPlan {
     pub(super) fn fuses_projection(&self, index: usize) -> bool {
         self.fused
             .values()
+            .chain(self.native_swiglu.values())
             .any(|&(gate, up, _)| index == gate || index == up)
     }
 
@@ -330,9 +350,18 @@ impl MlpPlan {
             record_fused_mlp(scope, projections, arena, weights, nvfp4)?;
             return Ok(true);
         }
+        if let Some(&(gate, up, down)) = self.native_swiglu.get(&index) {
+            let projections = (&nodes[gate], &nodes[up], &nodes[down]);
+            record_native_swiglu_mlp(scope, projections, arena, weights, nvfp4, active_rows)?;
+            return Ok(true);
+        }
         let node = &nodes[index];
         if self.fused_downs.contains(&index) {
             record_fused_down(scope, node, arena, weights, nvfp4)?;
+            return Ok(true);
+        }
+        if self.native_swiglu_downs.contains(&index) {
+            record_native_swiglu_down(scope, node, arena, weights, nvfp4, active_rows)?;
             return Ok(true);
         }
         let Some(&(.., gate, up)) = self.swiglu.get(&index) else {
@@ -551,7 +580,7 @@ fn fp8_fused_candidate(
 fn multi_linear_plan(
     graph: &infer_ir::DataflowGraph,
     weights: &ProgramWeights,
-    fused: &BTreeMap<usize, FusedMlp>,
+    (fused, native_swiglu): (&BTreeMap<usize, FusedMlp>, &BTreeMap<usize, FusedMlp>),
     fused_downs: &BTreeSet<usize>,
     rows: usize,
 ) -> BTreeMap<usize, MultiLinear> {
@@ -564,6 +593,7 @@ fn multi_linear_plan(
     }
     let fused_covered: BTreeSet<usize> = fused
         .values()
+        .chain(native_swiglu.values())
         .flat_map(|&(gate, up, _)| [gate, up])
         .chain(fused_downs.iter().copied())
         .collect();
@@ -685,6 +715,147 @@ fn fused_mlp_plan(
         plan.insert(gate.min(up), (gate, up, down));
     }
     plan
+}
+
+/// [`swiglu_plan`] entries eligible for the native fused NVFP4 gate/up `SwiGLU` kernel.
+fn native_swiglu_plan(
+    graph: &infer_ir::DataflowGraph,
+    weights: &ProgramWeights,
+    swiglu: &BTreeMap<usize, Swiglu>,
+    legacy_downs: &BTreeSet<usize>,
+    (rows, nvfp4): (usize, &nvfp4_gemm::Workspace),
+) -> BTreeMap<usize, FusedMlp> {
+    use infer_ir::TensorOp;
+    let (producer, readers) = dataflow(graph);
+    let fp4_scale = |node: &TensorNode| match (
+        weights.projections.get(&node.inputs[1]),
+        weights.activation_quantization(node.inputs[1]),
+    ) {
+        (Some(weight), Some(program::ActivationQuantization::Fp4(scale))) if weight.is_nvfp4() => {
+            Some(scale.to_bits())
+        }
+        _ => None,
+    };
+    let sizes: BTreeMap<_, _> = graph
+        .tensors
+        .iter()
+        .filter_map(|tensor| Some((tensor.id, tensor.elements().ok()?)))
+        .collect();
+    let mut plan = BTreeMap::new();
+    if rows == 0 {
+        return plan;
+    }
+    for (&down, &(silu, multiply, gate_output, up_output)) in swiglu {
+        if legacy_downs.contains(&down) {
+            continue;
+        }
+        let (Some(&gate), Some(&up)) = (producer.get(&gate_output), producer.get(&up_output))
+        else {
+            continue;
+        };
+        let (first, second) = (gate.min(up), gate.max(up));
+        let [gate_node, up_node] = [&graph.nodes[gate], &graph.nodes[up]];
+        let sole = |id, reader: usize| readers.get(&id).is_some_and(|r| r[..] == [reader]);
+        let (Some(&columns), Some(&hidden)) =
+            (sizes.get(&gate_node.inputs[0]), sizes.get(&gate_output))
+        else {
+            continue;
+        };
+        let (Some(gw), Some(uw)) = (
+            weights.projections.get(&gate_node.inputs[1]),
+            weights.projections.get(&up_node.inputs[1]),
+        ) else {
+            continue;
+        };
+        let clean_span = (first + 1..down).all(|idx| {
+            idx == second
+                || idx == silu
+                || idx == multiply
+                || !matches!(
+                    graph.nodes[idx].op,
+                    TensorOp::Linear | TensorOp::Norm { .. }
+                )
+        });
+        if gate_node.op != TensorOp::Linear
+            || up_node.op != TensorOp::Linear
+            || gate_node.inputs[0] != up_node.inputs[0]
+            || fp4_scale(gate_node).is_none()
+            || fp4_scale(gate_node) != fp4_scale(up_node)
+            || !sole(gate_output, silu)
+            || !sole(up_output, multiply)
+            || sizes.get(&up_output) != Some(&hidden)
+            || !clean_span
+            || !nvfp4.fp4_swiglu_ready(gw, uw, rows, columns, hidden)
+        {
+            continue;
+        }
+        plan.insert(first, (gate, up, down));
+    }
+    plan
+}
+
+/// Record a [`native_swiglu_plan`] gate/up pass into the down projection's FP4 buffers.
+fn record_native_swiglu_mlp(
+    scope: &Recording<'_>,
+    (gate, up, down): (&TensorNode, &TensorNode, &TensorNode),
+    arena: &super::ActivationArena,
+    weights: &ProgramWeights,
+    nvfp4: &mut nvfp4_gemm::Workspace,
+    active_rows: Option<Buffer<'_, i32>>,
+) -> Result<()> {
+    let scale = |node: &TensorNode| match weights.activation_quantization(node.inputs[1]) {
+        Some(program::ActivationQuantization::Fp4(scale)) => Ok(scale),
+        _ => Err(error("native fused SwiGLU activation scale")),
+    };
+    let weight = |node: &TensorNode| {
+        weights
+            .projections
+            .get(&node.inputs[1])
+            .ok_or_else(|| error("native fused SwiGLU projection"))
+    };
+    let width = arena.lanes();
+    let input = arena.activation(gate.inputs[0]).map_err(error)?;
+    let columns = input.len() / width;
+    let hidden = arena.get(gate.outputs[0]).map_err(error)?.len() / width;
+    nvfp4.record_fp4_swiglu_active(
+        (&weights.kernels, scope),
+        (weight(gate)?, weight(up)?),
+        (scale(gate)?, scale(down)?),
+        input,
+        (width, columns, hidden),
+        active_rows,
+    )
+}
+
+/// Record the down projection of a [`native_swiglu_plan`] entry from its prepared FP4 buffers.
+fn record_native_swiglu_down(
+    scope: &Recording<'_>,
+    node: &TensorNode,
+    arena: &super::ActivationArena,
+    weights: &ProgramWeights,
+    nvfp4: &nvfp4_gemm::Workspace,
+    active_rows: Option<Buffer<'_, i32>>,
+) -> Result<()> {
+    let Some(program::ActivationQuantization::Fp4(scale)) =
+        weights.activation_quantization(node.inputs[1])
+    else {
+        return Err(error("native fused SwiGLU down scale"));
+    };
+    let weight = weights
+        .projections
+        .get(&node.inputs[1])
+        .ok_or_else(|| error("prefill projection"))?;
+    let width = arena.lanes();
+    let columns = arena.get(node.inputs[0]).map_err(error)?.len() / width;
+    let output = arena.activation(node.outputs[0]).map_err(error)?;
+    nvfp4.record_prequantized_active(
+        (&weights.kernels, scope),
+        weight,
+        scale,
+        RowMajor::new(output, width, output.len() / width)?,
+        columns,
+        active_rows,
+    )
 }
 
 /// Record a [`fused_mlp_plan`] gate/up pass into the down projection's activation codes.

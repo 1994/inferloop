@@ -70,6 +70,8 @@ pub(crate) const FATBIN_SM80: ComputeCapability = ComputeCapability::new(8, 0);
 pub(crate) const NATIVE_FP8: ComputeCapability = ComputeCapability::new(8, 9);
 /// Oldest architecture with native FP4 Tensor Core compute (`sm_100+`).
 pub(crate) const NATIVE_FP4: ComputeCapability = ComputeCapability::new(10, 0);
+/// Oldest consumer/workstation Blackwell architecture exposing `mma.sync.m16n8k64` NVFP4 (`sm_120+`).
+const NATIVE_FP4_MMA_MIN_MAJOR: u32 = 12;
 const FATBIN_SM75_MIN: u32 = FATBIN_SM75.number();
 const FATBIN_SM80_MIN: u32 = FATBIN_SM80.number();
 const NATIVE_FP8_MIN_SM: u32 = NATIVE_FP8.number();
@@ -417,6 +419,16 @@ impl Arch {
     #[must_use]
     pub const fn qualifies_fused_draft(self) -> bool {
         self.hardware_support().kernels.fused_draft
+    }
+
+    /// Whether this architecture supports the native `mma.sync.m16n8k64` NVFP4 kernel (`sm_120+`).
+    #[must_use]
+    pub const fn supports_native_fp4_mma(self) -> bool {
+        match self {
+            Self::Sm120 | Self::Sm121 => true,
+            Self::Other { major, .. } => major >= NATIVE_FP4_MMA_MIN_MAJOR,
+            _ => false,
+        }
     }
 
     /// Whether narrow prompt graphs qualify to use the dense layout on this device (`sm_80+`).
