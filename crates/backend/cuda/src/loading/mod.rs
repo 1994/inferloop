@@ -10,6 +10,7 @@ use head_padding::pad_package;
 mod concurrency;
 pub(crate) mod grouped_int_tiled;
 pub use grouped_int_tiled::GroupedIntTiled;
+mod kv_policy;
 mod kv_scales;
 mod weights;
 use crate::constants::FUSED_VERIFY_LANES;
@@ -41,6 +42,7 @@ use infer_cuda_kernels::contract::catalog::{
 };
 use infer_cuda_kernels::contract::target::HardwareSupport;
 use infer_spi::media::vision::position_taps;
+pub use kv_policy::resolve as resolve_kv_cache;
 pub use kv_scales::load as load_kv_scales;
 pub use tower::LoadedTower;
 mod bindings;
@@ -85,7 +87,7 @@ pub use weights::floats;
 pub struct LoadOptions {
     pub prefill_width: usize,
     pub verification_width: usize,
-    /// KV storage; `None` resolves through [`QuantizedPackage::default_kv_cache`].
+    /// KV storage; `None` resolves through [`resolve_kv_cache`].
     pub kv_cache: Option<KvCacheEncoding>,
     pub mtp_depth: usize,
     /// Measure GEMV tiles for geometries the local or shipped tables do not cover. On by default:
@@ -631,10 +633,11 @@ impl LoadedModel {
         let padding = pad_package(&mut package, &options)?;
         require_kernel_geometry(&package.graph)?;
         prep_phase.finish();
-        options.kv_cache = Some(match options.kv_cache {
-            Some(explicit) => explicit,
-            None => package.default_kv_cache()?,
-        });
+        options.kv_cache = Some(kv_policy::resolve(
+            &package,
+            device.target(),
+            options.kv_cache,
+        )?);
         let automatic_prefill = options.prefill_width == 0;
         if automatic_prefill {
             options.prefill_width = PREFILL_LANES;

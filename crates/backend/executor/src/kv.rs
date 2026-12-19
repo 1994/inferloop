@@ -45,6 +45,9 @@ impl TryFrom<KvCacheEncoding> for KvElement {
             KvCacheEncoding::Bf16 => Err(Error::unsupported(
                 "attention KV in F32 or F16; BF16 KV has no kernel",
             )),
+            KvCacheEncoding::NvFp4 => Err(Error::unsupported(
+                "attention KV in F32 or F16; NVFP4 KV has no kernel",
+            )),
         }
     }
 }

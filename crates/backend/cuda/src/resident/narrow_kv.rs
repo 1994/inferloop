@@ -5,8 +5,10 @@ use crate::kernel_source::runtime::{
     Allocation, Element, HeadMajor, Transfers, bf16, f8e4m3fn, f16,
 };
 use infer_core::{Error, Result, TensorId};
-use infer_cuda_kernels::contract::{KvCache, KvElement, Width};
-use infer_ir::{DataflowGraph, StateKind, TensorOp, TensorStorage};
+use infer_cuda_kernels::contract::{
+    Bf16, Buffer, F16, Fp8, KvBuffers, KvCache, KvElement, NvFp4Kv, kv_row_len,
+};
+use infer_ir::{DataflowGraph, KvCacheEncoding, StateKind, TensorOp, TensorStorage};
 use std::collections::BTreeMap;
 
 /// Every narrow KV cache of a program or slot, by state.
@@ -23,25 +25,75 @@ pub enum NarrowElement {
     F16,
     /// Brain floating point, written and read through unit scales.
     Bf16,
+    /// Packed NVFP4 rows whose block scales multiply per-tensor global scales.
+    NvFp4,
 }
 
 impl NarrowElement {
-    /// Device bytes of one element.
+    /// The storage encoding this element holds.
     #[must_use]
-    pub const fn bytes(self) -> usize {
+    pub const fn encoding(self) -> KvCacheEncoding {
         match self {
-            Self::Fp8 => 1,
-            Self::F16 | Self::Bf16 => 2,
+            Self::Fp8 => KvCacheEncoding::Fp8E4m3,
+            Self::F16 => KvCacheEncoding::F16,
+            Self::Bf16 => KvCacheEncoding::Bf16,
+            Self::NvFp4 => KvCacheEncoding::NvFp4,
         }
     }
 }
 
-/// One narrow attention state: FP8 or half-precision keys and values.
+/// A device type a narrow cache stores, viewed as the contract element launches name.
+pub trait KvStore: DType + Element {
+    /// The contract element of this type's buffers.
+    type Kv: KvElement;
+
+    /// The storage encoding a cache of this type holds.
+    const ENCODING: KvCacheEncoding = <Self::Kv as KvElement>::ENCODING;
+
+    /// This type's buffer as the contract element.
+    fn view(buffer: Buffer<'_, Self::Marker>) -> Buffer<'_, Self::Kv>;
+}
+
+impl KvStore for f8e4m3fn {
+    type Kv = Fp8;
+
+    fn view(buffer: Buffer<'_, Fp8>) -> Buffer<'_, Fp8> {
+        buffer
+    }
+}
+
+impl KvStore for f16 {
+    type Kv = F16;
+
+    fn view(buffer: Buffer<'_, F16>) -> Buffer<'_, F16> {
+        buffer
+    }
+}
+
+impl KvStore for bf16 {
+    type Kv = Bf16;
+
+    fn view(buffer: Buffer<'_, Bf16>) -> Buffer<'_, Bf16> {
+        buffer
+    }
+}
+
+/// Raw bytes hold packed NVFP4 rows.
+impl KvStore for u8 {
+    type Kv = NvFp4Kv;
+
+    fn view(buffer: Buffer<'_, Self>) -> Buffer<'_, NvFp4Kv> {
+        buffer.nvfp4_kv()
+    }
+}
+
+/// One narrow attention state: FP8, half-precision or NVFP4 keys and values.
 #[derive(Clone)]
 pub enum NarrowState {
     Fp8(KvState<f8e4m3fn>),
     F16(KvState<f16>),
     Bf16(KvState<bf16>),
+    NvFp4(KvState<u8>),
 }
 
 impl NarrowState {
@@ -53,6 +105,7 @@ impl NarrowState {
             NarrowElement::Fp8 => Self::Fp8(KvState::zeros(device, layout)?),
             NarrowElement::F16 => Self::F16(KvState::zeros(device, layout)?),
             NarrowElement::Bf16 => Self::Bf16(KvState::zeros(device, layout)?),
+            NarrowElement::NvFp4 => Self::NvFp4(KvState::zeros(device, layout)?),
         })
     }
 
@@ -61,6 +114,15 @@ impl NarrowState {
     pub const fn as_fp8(&self) -> Option<&KvState<f8e4m3fn>> {
         match self {
             Self::Fp8(state) => Some(state),
+            Self::F16(_) | Self::Bf16(_) | Self::NvFp4(_) => None,
+        }
+    }
+
+    /// The pages as the pooled kernels take them, when these hold FP8 or NVFP4.
+    #[must_use]
+    pub fn pooled(&self) -> Option<KvBuffers<'_>> {
+        match self {
+            Self::Fp8(_) | Self::NvFp4(_) => Some(self.cache([1.0, 1.0]).buffers),
             Self::F16(_) | Self::Bf16(_) => None,
         }
     }
@@ -72,6 +134,7 @@ impl NarrowState {
             Self::Fp8(_) => NarrowElement::Fp8,
             Self::F16(_) => NarrowElement::F16,
             Self::Bf16(_) => NarrowElement::Bf16,
+            Self::NvFp4(_) => NarrowElement::NvFp4,
         }
     }
 
@@ -82,6 +145,7 @@ impl NarrowState {
             Self::Fp8(state) => state.layout,
             Self::F16(state) => state.layout,
             Self::Bf16(state) => state.layout,
+            Self::NvFp4(state) => state.layout,
         }
     }
 
@@ -92,14 +156,19 @@ impl NarrowState {
             Self::Fp8(state) => state.cache(scales),
             Self::F16(state) => state.cache(scales),
             Self::Bf16(state) => state.cache(scales),
+            Self::NvFp4(state) => state.cache(scales),
         }
     }
 
     /// Device bytes of the key and the value cache.
     #[must_use]
-    pub const fn bytes(&self) -> u64 {
-        let layout = self.layout();
-        (2 * layout.len() * self.element().bytes()) as u64
+    pub fn bytes(&self) -> u64 {
+        match self {
+            Self::Fp8(state) => state.bytes(),
+            Self::F16(state) => state.bytes(),
+            Self::Bf16(state) => state.bytes(),
+            Self::NvFp4(state) => state.bytes(),
+        }
     }
 
     /// Whether `other` addresses the same memory.
@@ -109,6 +178,7 @@ impl NarrowState {
             (Self::Fp8(a), Self::Fp8(b)) => a.same_memory(b),
             (Self::F16(a), Self::F16(b)) => a.same_memory(b),
             (Self::Bf16(a), Self::Bf16(b)) => a.same_memory(b),
+            (Self::NvFp4(a), Self::NvFp4(b)) => a.same_memory(b),
             _ => false,
         }
     }
@@ -135,6 +205,7 @@ impl NarrowState {
             (Self::Fp8(to), Self::Fp8(from)) => to.copy_prefix_in(transfers, from, rows),
             (Self::F16(to), Self::F16(from)) => to.copy_prefix_in(transfers, from, rows),
             (Self::Bf16(to), Self::Bf16(from)) => to.copy_prefix_in(transfers, from, rows),
+            (Self::NvFp4(to), Self::NvFp4(from)) => to.copy_prefix_in(transfers, from, rows),
             _ => Err(Error::invariant("KV prefix copy between cache elements")),
         }
     }
@@ -150,16 +221,25 @@ pub struct KvLayout {
 }
 
 impl KvLayout {
-    /// Elements of one of the two caches.
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.heads * self.rows * self.dim
+    /// The layout as one of the two caches stores it in `encoding`: `[heads, rows, row]`, `row`
+    /// counting buffer elements (bytes, for a packed encoding).
+    /// # Errors
+    /// Rejects a head row that splits a storage unit of `encoding`.
+    pub fn stored(&self, encoding: KvCacheEncoding) -> Result<[usize; KV_CACHE_RANK]> {
+        let row = kv_row_len(encoding, self.dim)
+            .ok_or_else(|| Error::invalid("KV head dimension splits a storage block"))?;
+        Ok([self.heads, self.rows, row])
     }
 
-    /// The layout as `[heads, rows, dim]`.
-    #[must_use]
-    pub const fn dims(&self) -> [usize; KV_CACHE_RANK] {
-        [self.heads, self.rows, self.dim]
+    /// Buffer elements of one of the two caches stored in `encoding`.
+    /// # Errors
+    /// As [`Self::stored`], and rejects a size that overflows.
+    pub fn stored_len(&self, encoding: KvCacheEncoding) -> Result<usize> {
+        let [heads, rows, row] = self.stored(encoding)?;
+        heads
+            .checked_mul(rows)
+            .and_then(|n| n.checked_mul(row))
+            .ok_or_else(|| Error::invalid("KV cache size overflow"))
     }
 }
 
@@ -173,24 +253,38 @@ pub struct KvState<T: DType> {
     pub layout: KvLayout,
 }
 
-impl<T: DType + Element<Marker: KvElement>> KvState<T> {
+impl<T: KvStore> KvState<T> {
     /// Zeroed caches of `layout`.
     /// # Errors
-    /// Reports a failed allocation.
+    /// Rejects a head row that splits a storage block and reports a failed allocation.
     pub fn zeros(device: &CudaDevice, layout: KvLayout) -> Result<Self> {
         let runtime = device.runtime();
+        let len = layout.stored_len(T::ENCODING)?;
         Ok(Self {
-            keys: runtime.zeros(layout.len())?,
-            values: runtime.zeros(layout.len())?,
+            keys: runtime.zeros(len)?,
+            values: runtime.zeros(len)?,
             layout,
         })
+    }
+
+    /// `[heads, rows, row]` of each buffer, `row` counting its elements.
+    /// # Errors
+    /// As [`KvLayout::stored`].
+    pub fn dims(&self) -> Result<[usize; KV_CACHE_RANK]> {
+        self.layout.stored(T::ENCODING)
+    }
+
+    /// Device bytes of the key and the value cache.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        ((self.keys.len() + self.values.len()) * size_of::<T>()) as u64
     }
 
     /// The caches as one launch addresses them, read with `scales`.
     #[must_use]
     pub fn cache(&self, scales: [f32; 2]) -> KvCache<'_> {
         KvCache {
-            buffers: T::Marker::kv(self.keys.operand(), self.values.operand()),
+            buffers: T::Kv::kv(T::view(self.keys.operand()), T::view(self.values.operand())),
             groups: self.layout.heads,
             dim: self.layout.dim,
             scales,
@@ -203,10 +297,7 @@ impl<T: DType + Element<Marker: KvElement>> KvState<T> {
     /// # Errors
     /// Rejects another head count or dimension, a prefix past either cache, and a copy the
     /// driver does not enqueue.
-    pub fn copy_prefix_from(&self, device: &CudaDevice, source: &Self, rows: usize) -> Result<()>
-    where
-        T::Marker: Width,
-    {
+    pub fn copy_prefix_from(&self, device: &CudaDevice, source: &Self, rows: usize) -> Result<()> {
         device
             .runtime()
             .enqueue(|transfers| self.copy_prefix_in(transfers, source, rows))
@@ -220,10 +311,7 @@ impl<T: DType + Element<Marker: KvElement>> KvState<T> {
         transfers: &Transfers<'_>,
         source: &Self,
         rows: usize,
-    ) -> Result<()>
-    where
-        T::Marker: Width,
-    {
+    ) -> Result<()> {
         let (to, from) = (self.layout, source.layout);
         if (to.heads, to.dim) != (from.heads, from.dim) || rows > to.rows || rows > from.rows {
             return Err(Error::invariant("KV prefix copy layout"));
@@ -231,9 +319,10 @@ impl<T: DType + Element<Marker: KvElement>> KvState<T> {
         if self.same_memory(source) {
             return Ok(());
         }
+        let (to, from) = (self.dims()?, source.dims()?);
         for (dst, src) in [(&self.keys, &source.keys), (&self.values, &source.values)] {
-            let dst = HeadMajor::new(dst.operand(), to.dims())?;
-            let src = HeadMajor::new(src.operand(), from.dims())?;
+            let dst = HeadMajor::new(dst.operand(), to)?;
+            let src = HeadMajor::new(src.operand(), from)?;
             transfers.copy_heads(dst, src, rows)?;
         }
         Ok(())
@@ -308,8 +397,10 @@ pub(super) fn allocate(
             rows: capacity,
             dim,
         };
-        bytes = size
-            .checked_mul(2 * element.bytes())
+        let unit = element.encoding().storage_unit();
+        bytes = unit
+            .bytes_of(size)
+            .and_then(|n| n.checked_mul(2))
             .and_then(|n| bytes.checked_add(n))
             .ok_or_else(|| Error::invalid("narrow KV budget overflow"))?;
         if bytes as u64 > budget {

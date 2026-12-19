@@ -27,7 +27,7 @@ pub use attention::{
     LanesDecodePlan, MAX_GROUPED_PARTS, PARTIAL_SCALARS, POOLED_TABLES, Partials,
     PooledAppendBuffers, PooledDecodeBuffers, PooledPlan, PrefillAppendPlan, PrefillDecodePlan,
     SPLIT_MAX_PARTS, STACKED_LANE_ROWS, STACKED_ROWS, SplitDecodePlan, VERIFY_LANES,
-    VerifyDecodeBf16Buffers, VerifyDecodeBuffers,
+    VerifyDecodeBf16Buffers, VerifyDecodeBuffers, kv_row_len,
 };
 pub use block_residual::{
     AttentionOperands, BiasedAttention, BlockResidual, GATED_UPDATE_OPERANDS, HeadClip, LogGain,
@@ -35,7 +35,7 @@ pub use block_residual::{
     MAX_MIX_QUERIES, MAX_SHORT_CONVS, MAX_UNIT_NORM_SOURCES, MixNorm, Positions, Rows,
     SHORT_CONV_TAPS, ShortConv, ShortConvOperands,
 };
-pub use buffer::{Bf16, Buffer, F16, Fp4Pair, Fp8, Owner, Width};
+pub use buffer::{Bf16, Buffer, F16, Fp4Pair, Fp8, NvFp4Kv, Owner, Width};
 pub use draft::{
     DRAFT_KEY_TILE, DRAFT_ROW_TILE, Draft, DraftAddNorm, DraftAttention, DraftCausalWalk,
     DraftConv, DraftGatedMsg, DraftGatherExactPred, DraftL2ScaleNorm, DraftNorm, DraftPlainRmsNorm,

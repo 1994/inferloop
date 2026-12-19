@@ -35,7 +35,8 @@ use infer_cuda_kernels::contract::catalog::{
 use infer_ir::kernel_catalog::{KernelCell, ScratchPlan, ScratchQuote, ScratchShape};
 use infer_ir::{DataflowGraph, OutputReadout, StateKind, TensorOp, TensorStorage};
 use infer_ir::{
-    ModelIr, StateExtent, StateMemory, StateRecipe, StateRecipeOptions, StateRegionKind, TensorSpec,
+    ModelIr, StateExtent, StateMemory, StateRecipe, StateRecipeOptions, StateRegionKind,
+    StorageUnit, TensorSpec,
 };
 use infer_kernel_api::abi::{SAMPLE_RESULT_WORDS, SampleRow};
 use std::array::from_fn;
@@ -48,12 +49,12 @@ const fn state_width(weights: &ProgramWeights, spec: &TensorSpec) -> usize {
     spec_profile(spec, weights).element_bytes()
 }
 
-/// Stored width of an attention KV tensor in the CUDA program.
-fn kv_width(weights: &ProgramWeights, spec: &TensorSpec) -> usize {
+/// Storage unit of an attention KV tensor in the CUDA program.
+fn kv_width(weights: &ProgramWeights, spec: &TensorSpec) -> StorageUnit {
     if weights.kv_scales.contains_key(&spec.id) {
-        weights.kv_element.bytes()
+        weights.kv_element.encoding().storage_unit()
     } else {
-        size_of::<f32>()
+        StorageUnit::scalar(size_of::<f32>())
     }
 }
 
@@ -104,7 +105,7 @@ pub(super) fn empty_state_recipe(model: &ModelIr) -> Result<StateRecipe> {
         KV_BLOCK_TOKENS,
         model.max_sequence.max(1),
         |_| size_of::<f32>(),
-        |_| size_of::<f32>(),
+        |_| StorageUnit::scalar(size_of::<f32>()),
         None,
     )
 }
@@ -814,12 +815,12 @@ pub(super) fn pool_storage(
                     .get(1)
                     .ok_or_else(|| Error::invalid("pooled KV shape"))?
                     as u64;
-                let (tokens, size) = if weights.kv_scales.contains_key(&spec.id) {
-                    (kv_tokens, narrow_bytes(weights))
+                let bytes = if weights.kv_scales.contains_key(&spec.id) {
+                    narrow_kv_bytes(weights, mul(columns, 2 * kv_tokens as u64)?)?
                 } else {
-                    (width * capacity, F32)
+                    mul(columns, mul((width * capacity) as u64, 2 * F32)?)?
                 };
-                kv = add(kv, mul(columns, mul(tokens as u64, 2 * size)?)?)?;
+                kv = add(kv, bytes)?;
             }
             TensorStorage::State {
                 kind: StateKind::SparseIndex,
@@ -1000,7 +1001,7 @@ pub(super) fn worker_storage_bytes(
                 as u64;
             return add(
                 sum,
-                mul(columns, 2 * capacity as u64 * narrow_bytes(weights))?,
+                narrow_kv_bytes(weights, mul(columns, 2 * capacity as u64)?)?,
             );
         }
         if shared_kv
@@ -1046,9 +1047,19 @@ pub(super) fn worker_storage_bytes(
     )
 }
 
-/// Device bytes of one element of the program's narrow (scaled) KV states.
-const fn narrow_bytes(weights: &ProgramWeights) -> u64 {
-    weights.kv_element.bytes() as u64
+/// Exact device bytes of `elements` values of the program's narrow (scaled) KV states.
+fn narrow_kv_bytes(weights: &ProgramWeights, elements: u64) -> Result<u64> {
+    usize::try_from(elements)
+        .ok()
+        .and_then(|elements| {
+            weights
+                .kv_element
+                .encoding()
+                .storage_unit()
+                .bytes_of(elements)
+        })
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or_else(|| Error::invalid("narrow KV size splits a storage block or overflows"))
 }
 
 /// One KV block's bytes over the graph's attention and sparse-index states: `columns` per

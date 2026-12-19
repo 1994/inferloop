@@ -11,7 +11,7 @@ pub use cuda::{
 };
 pub use grouped_int::{CodeOffset, GROUPED_INT_MAX_GROUPS, GROUPED_INT_SPAN, GroupedIntFormat};
 use infer_core::{DeviceId, Error, Result};
-pub use kv_cache::KvCacheEncoding;
+pub use kv_cache::{KvCacheEncoding, NVFP4_KV_BLOCK, StorageUnit};
 pub use metal::{MetalCapabilities, MetalRequirements};
 use serde::{Deserialize, Serialize};
 

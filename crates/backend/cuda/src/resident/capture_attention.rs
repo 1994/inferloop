@@ -183,11 +183,14 @@ impl Capture<'_> {
         let rows = cache
             .rows()
             .ok_or_else(|| error("attention cache layout"))?;
-        let fp8 = matches!(cache.buffers, KvBuffers::Fp8 { .. });
+        let quantized = matches!(
+            cache.buffers,
+            KvBuffers::Fp8 { .. } | KvBuffers::NvFp4 { .. }
+        );
         // A CTA owns one physical page, including its unmodified tail. Narrow
         // graphs retain the whole-head loop rather than launching idle pages.
         let append_rows =
-            if fp8 && lanes >= WIDE_PREFILL_LANES && rows.is_multiple_of(KV_BLOCK_TOKENS) {
+            if quantized && lanes >= WIDE_PREFILL_LANES && rows.is_multiple_of(KV_BLOCK_TOKENS) {
                 KV_BLOCK_TOKENS
             } else {
                 rows
@@ -285,10 +288,13 @@ impl Capture<'_> {
         if !fits {
             tracing::info!(target: "infer::capture", lanes, ?selected, "selected prefill attention does not fit this pool");
         }
-        let fp8 = matches!(cache.buffers, KvBuffers::Fp8 { .. });
+        let quantized = matches!(
+            cache.buffers,
+            KvBuffers::Fp8 { .. } | KvBuffers::NvFp4 { .. }
+        );
         let mode = Mode::Prefill {
             selected,
-            fp8,
+            quantized,
             fits,
         };
         let recording = self.scope;

@@ -10,6 +10,8 @@ use crate::contract::attention::{
 use crate::contract::recording::Recording;
 use infer_core::Result;
 
+use super::nvfp4_reference;
+
 const TOL_F32: f32 = 1e-4;
 const TOL_HALF: f32 = 5e-4;
 const TOL_FP8: f32 = 5e-4;
@@ -84,12 +86,17 @@ fn fp8_e4m3_round(val: f32) -> f32 {
     sign * rounded
 }
 
-fn quantize_ref(buffers: KvBuffers<'_>, value: f32, scale: f32) -> f32 {
+/// The values a reader sees for `rows`, each `dim` long, after a round trip through the cache.
+fn quantize_rows_ref(buffers: KvBuffers<'_>, rows: &[f32], dim: usize, scale: f32) -> Vec<f32> {
     match buffers {
-        KvBuffers::Bf16 { .. } => bf16::from_f32(value).to_f32(),
-        KvBuffers::F16 { .. } => f16::from_f32(value).to_f32(),
-        KvBuffers::Fp8 { .. } => fp8_e4m3_round(value / scale) * scale,
-        KvBuffers::F32 { .. } => value,
+        KvBuffers::Bf16 { .. } => rows.iter().map(|&v| bf16::from_f32(v).to_f32()).collect(),
+        KvBuffers::F16 { .. } => rows.iter().map(|&v| f16::from_f32(v).to_f32()).collect(),
+        KvBuffers::Fp8 { .. } => rows
+            .iter()
+            .map(|&v| fp8_e4m3_round(v / scale) * scale)
+            .collect(),
+        KvBuffers::NvFp4 { .. } => nvfp4_reference::round_trip(rows, dim, scale),
+        KvBuffers::F32 { .. } => rows.to_vec(),
     }
 }
 
@@ -105,14 +112,20 @@ fn assert_cache_parity(
     let mut hist_v = vec![0.0f32; kv_heads * BLOCK_CAP * dim];
     for kv in 0..kv_heads {
         for pos in 0..2 {
-            let src_off = (pos * kv_heads + kv) * dim;
-            let dst_off = (kv * BLOCK_CAP + pos) * dim;
-            for col in 0..dim {
-                hist_k[dst_off + col] =
-                    quantize_ref(cache.buffers, k_in[src_off + col], cache.scales[0]);
-                hist_v[dst_off + col] =
-                    quantize_ref(cache.buffers, v_in[src_off + col], cache.scales[1]);
-            }
+            let src = (pos * kv_heads + kv) * dim..(pos * kv_heads + kv + 1) * dim;
+            let dst = (kv * BLOCK_CAP + pos) * dim..(kv * BLOCK_CAP + pos + 1) * dim;
+            hist_k[dst.clone()].copy_from_slice(&quantize_rows_ref(
+                cache.buffers,
+                &k_in[src.clone()],
+                dim,
+                cache.scales[0],
+            ));
+            hist_v[dst].copy_from_slice(&quantize_rows_ref(
+                cache.buffers,
+                &v_in[src],
+                dim,
+                cache.scales[1],
+            ));
         }
     }
     let want = scalar_gqa_ref(q_host, &hist_k, &hist_v, [heads, kv_heads, dim], [0, 1]);
@@ -316,6 +329,44 @@ fn fatbin_attention_append_and_decode_all_kv_formats() {
         [HEADS, KV_HEADS, DIM],
         TOL_FP8,
     );
+}
+
+/// The NVFP4 global scale tests use: an FP8 checkpoint scale of 0.25 over the E2M1 range.
+const NVFP4_GLOBAL: f32 = 0.25 / 6.0;
+/// Decoded NVFP4 values are exact, so attention over them differs from the scalar reference
+/// only by accumulation order.
+const TOL_NVFP4: f32 = 2e-3;
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_attention_append_and_decode_nvfp4_kv() {
+    const HEADS: usize = 4;
+    const KV_HEADS: usize = 2;
+
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    for dim in [64, 128, 256] {
+        let k_in = synthetic_values(2 * KV_HEADS * dim, 13, 7, 29, 14.0);
+        let v_in = synthetic_values(2 * KV_HEADS * dim, 17, 5, 31, 15.0);
+        let q_host = synthetic_values(HEADS * dim, 11, 3, 23, 11.0);
+        let bytes = KV_HEADS * BLOCK_CAP * nvfp4_reference::row_bytes(dim);
+        let keys = device.zeros::<u8>(bytes).expect("k4");
+        let values = device.zeros::<u8>(bytes).expect("v4");
+        verify_cache_ops(
+            &device,
+            KvCache {
+                buffers: KvBuffers::NvFp4 {
+                    keys: keys.buffer().nvfp4_kv(),
+                    values: values.buffer().nvfp4_kv(),
+                },
+                groups: KV_HEADS,
+                dim,
+                scales: [NVFP4_GLOBAL, NVFP4_GLOBAL],
+            },
+            (&k_in, &v_in, &q_host),
+            [HEADS, KV_HEADS, dim],
+            TOL_NVFP4,
+        );
+    }
 }
 
 fn verify_decode_verify(
@@ -614,7 +665,137 @@ fn verify_dense_sdpa(device: &Device, heads: usize, kv_heads: usize, dim: usize)
     assert_close(&got_d[heads * dim..], &[2.0f32; 16], TOL_F32, "dense_row1");
 }
 
-fn verify_pooled_slot(device: &Device, heads: usize, kv_heads: usize, dim: usize) {
+/// The cache encodings the paged decode tests cover.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PageKind {
+    Bf16,
+    Fp8,
+    NvFp4,
+}
+
+impl PageKind {
+    /// The per-tensor scale tests store this encoding under.
+    const fn global(self) -> f32 {
+        match self {
+            Self::Bf16 => 1.0,
+            Self::Fp8 => 0.25,
+            Self::NvFp4 => NVFP4_GLOBAL,
+        }
+    }
+}
+
+/// Key and value pages of one encoding, `[heads, rows, row]` each.
+enum TestPages {
+    Bf16([Allocation<bf16>; 2]),
+    Fp8([Allocation<f8e4m3fn>; 2]),
+    NvFp4([Allocation<u8>; 2]),
+}
+
+impl TestPages {
+    fn zeros(device: &Device, kind: PageKind, [heads, rows, dim]: [usize; 3]) -> Self {
+        let elements = heads * rows * dim;
+        match kind {
+            PageKind::Bf16 => Self::Bf16([0, 1].map(|_| device.zeros(elements).expect("pages"))),
+            PageKind::Fp8 => Self::Fp8([0, 1].map(|_| device.zeros(elements).expect("pages"))),
+            PageKind::NvFp4 => Self::NvFp4([0, 1].map(|_| {
+                device
+                    .zeros(heads * rows * nvfp4_reference::row_bytes(dim))
+                    .expect("pages")
+            })),
+        }
+    }
+
+    /// Pages holding `rows`, laid out `[position, kv_heads, dim]`, at their positions; `None`
+    /// for FP8, which no test uploads.
+    fn upload(
+        device: &Device,
+        kind: PageKind,
+        (k_rows, v_rows): (&[f32], &[f32]),
+        [kv_heads, capacity, dim]: [usize; 3],
+    ) -> Option<Self> {
+        let row_len = match kind {
+            PageKind::Bf16 => dim,
+            PageKind::NvFp4 => nvfp4_reference::row_bytes(dim),
+            PageKind::Fp8 => return None,
+        };
+        let layout = |rows: &[f32]| {
+            let mut bf16_pages = vec![bf16::from_f32(0.0); kv_heads * capacity * row_len];
+            let mut nvfp4_pages = vec![0u8; kv_heads * capacity * row_len];
+            for (index, row) in rows.chunks_exact(dim).enumerate() {
+                let (pos, kv) = (index / kv_heads, index % kv_heads);
+                let at = (kv * capacity + pos) * row_len..(kv * capacity + pos + 1) * row_len;
+                if kind == PageKind::NvFp4 {
+                    nvfp4_pages[at]
+                        .copy_from_slice(&nvfp4_reference::encode_row(row, NVFP4_GLOBAL));
+                } else {
+                    for (slot, &value) in bf16_pages[at].iter_mut().zip(row) {
+                        *slot = bf16::from_f32(value);
+                    }
+                }
+            }
+            (bf16_pages, nvfp4_pages)
+        };
+        let ((k_bf16, k_nvfp4), (v_bf16, v_nvfp4)) = (layout(k_rows), layout(v_rows));
+        Some(if kind == PageKind::NvFp4 {
+            Self::NvFp4([k_nvfp4, v_nvfp4].map(|pages| device.upload(pages).expect("pages")))
+        } else {
+            Self::Bf16([k_bf16, v_bf16].map(|pages| device.upload(pages).expect("pages")))
+        })
+    }
+
+    fn buffers(&self) -> KvBuffers<'_> {
+        match self {
+            Self::Bf16([keys, values]) => KvBuffers::Bf16 {
+                keys: keys.operand(),
+                values: values.operand(),
+            },
+            Self::Fp8([keys, values]) => KvBuffers::Fp8 {
+                keys: keys.operand(),
+                values: values.operand(),
+            },
+            Self::NvFp4([keys, values]) => KvBuffers::NvFp4 {
+                keys: keys.buffer().nvfp4_kv(),
+                values: values.buffer().nvfp4_kv(),
+            },
+        }
+    }
+}
+
+/// Check that `pages` hold the reference NVFP4 encoding of `rows`, laid out
+/// `[position, kv_heads, dim]` (keys, then values) and appended through the page `table` of `block` rows.
+fn assert_nvfp4_pages(
+    device: &Device,
+    pages: &TestPages,
+    rows: [&[f32]; 2],
+    (table, block, capacity): (&[usize], usize, usize),
+    [kv_heads, dim]: [usize; 2],
+) {
+    let TestPages::NvFp4(stored) = pages else {
+        return;
+    };
+    let row_bytes = nvfp4_reference::row_bytes(dim);
+    for (rows, stored) in rows.into_iter().zip(stored) {
+        let bytes = device.read(stored).expect("read pages");
+        for pos in 0..rows.len() / (kv_heads * dim) {
+            let physical = table[pos / block] * block + pos % block;
+            for kv in 0..kv_heads {
+                let row = &rows[(pos * kv_heads + kv) * dim..][..dim];
+                let at = (kv * capacity + physical) * row_bytes;
+                assert_eq!(
+                    &bytes[at..at + row_bytes],
+                    nvfp4_reference::encode_row(row, NVFP4_GLOBAL).as_slice(),
+                    "NVFP4 append bytes at position {pos}, head {kv}"
+                );
+            }
+        }
+    }
+}
+
+fn verify_pooled_slot(
+    device: &Device,
+    (heads, kv_heads, dim): (usize, usize, usize),
+    kind: PageKind,
+) {
     let attn = &kernels(0).attention;
     let (cols, fields, tbl_slots) = (16, 4, 4);
     let ctrl_dev = device.zeros::<i32>(6 * cols).expect("ctrl");
@@ -622,15 +803,15 @@ fn verify_pooled_slot(device: &Device, heads: usize, kv_heads: usize, dim: usize
     let t1 = device.zeros::<i32>(tbl_slots).expect("t1");
     let t2 = device.zeros::<i32>(tbl_slots).expect("t2");
     let t3 = device.zeros::<i32>(tbl_slots).expect("t3");
-    let hdr_bits = i32::from_ne_bytes(0.25f32.to_ne_bytes());
+    let global = kind.global();
+    let hdr_bits = i32::from_ne_bytes(global.to_ne_bytes());
     let hdr_dev = device.upload(vec![hdr_bits, hdr_bits, 4]).expect("hdr");
     let mut meta = vec![-1i32; VERIFY_LANES * fields];
     meta[2] = 0;
     meta[fields + 2] = 1;
     let meta_dev = device.upload(meta).expect("pmeta");
-    let kv_elems = kv_heads * BLOCK_CAP * dim;
-    let k_cache = device.zeros::<f8e4m3fn>(kv_elems).expect("pk");
-    let v_cache = device.zeros::<f8e4m3fn>(kv_elems).expect("pv");
+    let pages = TestPages::zeros(device, kind, [kv_heads, BLOCK_CAP, dim]);
+    let kv = pages.buffers();
     let k_rows = device
         .upload(vec![1.0f32; VERIFY_LANES * kv_heads * dim])
         .expect("pkr");
@@ -666,8 +847,7 @@ fn verify_pooled_slot(device: &Device, heads: usize, kv_heads: usize, dim: usize
                 tables: [t0.buffer(), t1.buffer(), t2.buffer(), t3.buffer()],
                 header: hdr_dev.buffer(),
                 metadata: meta_dev.buffer(),
-                keys: k_cache.operand(),
-                values: v_cache.operand(),
+                kv,
                 key_rows: k_rows.buffer(),
                 value_rows: v_rows.buffer(),
             },
@@ -683,8 +863,7 @@ fn verify_pooled_slot(device: &Device, heads: usize, kv_heads: usize, dim: usize
                     sums: den_part.buffer(),
                 },
                 queries: q_dev.buffer(),
-                keys: k_cache.operand(),
-                values: v_cache.operand(),
+                kv,
                 control: ctrl_dev.buffer(),
             },
         )
@@ -692,15 +871,19 @@ fn verify_pooled_slot(device: &Device, heads: usize, kv_heads: usize, dim: usize
     .expect("pooled");
     let got_po = device.read(&out_dev).expect("read po");
     let row_elems = heads * dim;
+    // Uniform keys weigh every visible position alike: lane 0 sees V = 2, lane 1 averages 2
+    // and 4, each as the cache stores them.
+    let stored = |value: f32| quantize_rows_ref(kv, &vec![value; dim], dim, global)[0];
+    let (two, four) = (stored(2.0), stored(4.0));
     assert_close(
         &got_po[0..row_elems],
-        &vec![2.0f32; row_elems],
+        &vec![two; row_elems],
         TOL_FP8,
         "pooled_l0",
     );
     assert_close(
         &got_po[row_elems..2 * row_elems],
-        &vec![3.0f32; row_elems],
+        &vec![f32::midpoint(two, four); row_elems],
         TOL_FP8,
         "pooled_l1",
     );
@@ -716,8 +899,16 @@ fn fatbin_attention_dense_and_pooled() {
 
     let (device, _) = Device::open(0).expect("open CUDA device 0");
     verify_dense_sdpa(&device, HEADS, KV_HEADS, DIM);
-    verify_pooled_slot(&device, HEADS, KV_HEADS, DIM);
+    verify_pooled_slot(&device, (HEADS, KV_HEADS, DIM), PageKind::Fp8);
+    verify_pooled_slot(
+        &device,
+        (HEADS, KV_HEADS, NVFP4_POOLED_DIM),
+        PageKind::NvFp4,
+    );
 }
+
+/// The smallest head the pooled NVFP4 test exercises: whole scale blocks per control tile.
+const NVFP4_POOLED_DIM: usize = 64;
 
 #[test]
 fn split_partial_launch_geometry_shares_verify_candidates_within_warp_budget() {
@@ -768,10 +959,10 @@ fn split_partial_launch_geometry_shares_verify_candidates_within_warp_budget() {
     );
 }
 
+/// Windowed GQA attention over `k_rows`/`v_rows` as the cache stores them.
 fn scalar_split_decode_ref(
     (q_host, k_rows, v_rows): (&[f32], &[f32], &[f32]),
     (heads, kv_heads, dim, seq_len, window): (usize, usize, usize, usize, i32),
-    (use_fp8, scales): (bool, [f32; 2]),
 ) -> Vec<f32> {
     let group = heads / kv_heads;
     let start = usize::try_from(window)
@@ -788,12 +979,7 @@ fn scalar_split_decode_ref(
             let mut dot = 0.0f32;
             let k_off = (pos * kv_heads + kv) * dim;
             for c in 0..dim {
-                let kv_val = if use_fp8 {
-                    fp8_e4m3_round(k_rows[k_off + c] / scales[0]) * scales[0]
-                } else {
-                    bf16::from_f32(k_rows[k_off + c]).to_f32()
-                };
-                dot = q_vec[c].mul_add(kv_val, dot);
+                dot = q_vec[c].mul_add(k_rows[k_off + c], dot);
             }
             scores.push(dot * scale);
         }
@@ -804,12 +990,7 @@ fn scalar_split_decode_ref(
             let mut acc = 0.0f32;
             for (step, pos) in (start..seq_len).enumerate() {
                 let v_off = (pos * kv_heads + kv) * dim + col;
-                let v_val = if use_fp8 {
-                    fp8_e4m3_round(v_rows[v_off] / scales[1]) * scales[1]
-                } else {
-                    bf16::from_f32(v_rows[v_off]).to_f32()
-                };
-                acc = weights[step].mul_add(v_val, acc);
+                acc = weights[step].mul_add(v_rows[v_off], acc);
             }
             want[head * dim + col] = acc / denom;
         }
@@ -820,7 +1001,7 @@ fn scalar_split_decode_ref(
 fn run_fast_split_decode_case(
     device: &Device,
     attn: &dyn Attention,
-    (heads, kv_heads, dim, window, use_fp8): (usize, usize, usize, i32, bool),
+    (heads, kv_heads, dim, window, kind): (usize, usize, usize, i32, PageKind),
 ) {
     const SEQ_LEN: usize = 53; // Spans multiple 16-token blocks plus a partial tail block.
     const PAGES: usize = 4;
@@ -847,23 +1028,10 @@ fn run_fast_split_decode_case(
     let p_max = device.zeros::<f32>(p_blocks).expect("pmax");
     let p_den = device.zeros::<f32>(p_blocks).expect("pden");
 
-    let bf16_keys = device.zeros::<bf16>(kv_heads * cap * dim).expect("bk");
-    let bf16_vals = device.zeros::<bf16>(kv_heads * cap * dim).expect("bv");
-    let fp8_keys = device.zeros::<f8e4m3fn>(kv_heads * cap * dim).expect("fk");
-    let fp8_vals = device.zeros::<f8e4m3fn>(kv_heads * cap * dim).expect("fv");
-    let scales = if use_fp8 { [0.25, 0.25] } else { [1.0, 1.0] };
+    let pages = TestPages::zeros(device, kind, [kv_heads, cap, dim]);
+    let (buffers, scales) = (pages.buffers(), [kind.global(); 2]);
     let cache = KvCache {
-        buffers: if use_fp8 {
-            KvBuffers::Fp8 {
-                keys: fp8_keys.operand(),
-                values: fp8_vals.operand(),
-            }
-        } else {
-            KvBuffers::Bf16 {
-                keys: bf16_keys.operand(),
-                values: bf16_vals.operand(),
-            }
-        },
+        buffers,
         groups: kv_heads,
         dim,
         scales,
@@ -914,13 +1082,26 @@ fn run_fast_split_decode_case(
     })
     .expect("fast split decode");
 
+    assert_nvfp4_pages(
+        device,
+        &pages,
+        [&k_rows, &v_rows],
+        (&[2, 0, 3, 1], PAGE_CAP, cap),
+        [kv_heads, dim],
+    );
     let got = device.read(&out_dev).expect("read out");
     let want = scalar_split_decode_ref(
-        (&q_host, &k_rows, &v_rows),
+        (
+            &q_host,
+            &quantize_rows_ref(buffers, &k_rows, dim, scales[0]),
+            &quantize_rows_ref(buffers, &v_rows, dim, scales[1]),
+        ),
         (heads, kv_heads, dim, SEQ_LEN, window),
-        (use_fp8, scales),
     );
-    let tol = if use_fp8 { 2e-3 } else { TOL_HALF };
+    let tol = match kind {
+        PageKind::Bf16 => TOL_HALF,
+        PageKind::Fp8 | PageKind::NvFp4 => 2e-3,
+    };
     assert_close(&got, &want, tol, "fast_split");
 }
 
@@ -931,10 +1112,12 @@ fn split_partial_fast_d128_and_d256_match_scalar_reference() {
     let family = kernels(0);
     let attn = family.attention.as_ref();
     for case in [
-        (16, 8, 128, 0, false),
-        (8, 2, 128, 29, true),
-        (8, 2, 256, 0, false),
-        (4, 4, 256, 35, true),
+        (16, 8, 128, 0, PageKind::Bf16),
+        (8, 2, 128, 29, PageKind::Fp8),
+        (8, 2, 256, 0, PageKind::Bf16),
+        (4, 4, 256, 35, PageKind::Fp8),
+        (8, 2, 128, 29, PageKind::NvFp4),
+        (6, 1, 256, 0, PageKind::NvFp4),
     ] {
         run_fast_split_decode_case(&device, attn, case);
     }
@@ -1513,7 +1696,11 @@ fn fatbin_bf16_split_decode_matches_reference() {
     }
 }
 
-fn check_fast_split_decode_bf16(device: &Device, heads: usize, kv_heads: usize, dim: usize) {
+fn check_fast_split_decode_bf16(
+    device: &Device,
+    (heads, kv_heads, dim): (usize, usize, usize),
+    kind: PageKind,
+) {
     const BLOCK_CAP: usize = 16;
     const BLOCKS: usize = 3;
     const PARTS: usize = 2;
@@ -1540,20 +1727,11 @@ fn check_fast_split_decode_bf16(device: &Device, heads: usize, kv_heads: usize, 
             bf16::from_f32(raw).to_f32()
         })
         .collect();
-    let mut keys_layout = vec![bf16::from_f32(0.0); kv_heads * CAPACITY * dim];
-    let mut vals_layout = vec![bf16::from_f32(0.0); kv_heads * CAPACITY * dim];
-    for pos in 0..SEQ_LEN {
-        for kv in 0..kv_heads {
-            for col in 0..dim {
-                let src = (pos * kv_heads + kv) * dim + col;
-                let dst = (kv * CAPACITY + pos) * dim + col;
-                keys_layout[dst] = bf16::from_f32(k_rows[src]);
-                vals_layout[dst] = bf16::from_f32(v_rows[src]);
-            }
-        }
-    }
-    let d_keys = device.upload(keys_layout).expect("keys");
-    let d_vals = device.upload(vals_layout).expect("vals");
+    let pages = TestPages::upload(device, kind, (&k_rows, &v_rows), [kv_heads, CAPACITY, dim])
+        .expect("BF16 or NVFP4 pages");
+    let stored = |rows: &[f32]| quantize_rows_ref(pages.buffers(), rows, dim, kind.global());
+    let (k_stored, v_stored) = (stored(&k_rows), stored(&v_rows));
+    let (buffers, scales) = (pages.buffers(), [kind.global(); 2]);
     let d_q = device.upload(q_bf16).expect("q");
     let table = device.upload(vec![0i32, 1, 2]).expect("table");
     let pos_i32 = i32::try_from(SEQ_LEN - 1).expect("seq pos");
@@ -1563,13 +1741,10 @@ fn check_fast_split_decode_bf16(device: &Device, heads: usize, kv_heads: usize, 
     let d_max = device.zeros::<f32>(heads * PARTS).expect("max");
     let d_sums = device.zeros::<f32>(heads * PARTS).expect("sum");
     let cache = KvCache {
-        buffers: KvBuffers::Bf16 {
-            keys: d_keys.bf16_buffer(),
-            values: d_vals.bf16_buffer(),
-        },
+        buffers,
         groups: kv_heads,
         dim,
-        scales: [1.0, 1.0],
+        scales,
     };
     run_graph(device, |rec| {
         attn.decode_split_bf16(
@@ -1607,9 +1782,8 @@ fn check_fast_split_decode_bf16(device: &Device, heads: usize, kv_heads: usize, 
         .map(bf16::to_f32)
         .collect();
     let want = scalar_split_decode_ref(
-        (&q_f32, &k_rows, &v_rows),
+        (&q_f32, &k_stored, &v_stored),
         (heads, kv_heads, dim, SEQ_LEN, 0),
-        (false, [1.0, 1.0]),
     );
     assert_close(&got, &want, FAST_SPLIT_BF16_TOL, "fast bf16 split decode");
 }
@@ -1618,6 +1792,8 @@ fn check_fast_split_decode_bf16(device: &Device, heads: usize, kv_heads: usize, 
 #[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_fast_split_decode_bf16_matches_reference() {
     let (device, _) = Device::open(0).expect("open CUDA device 0");
-    check_fast_split_decode_bf16(&device, 16, 8, 128);
-    check_fast_split_decode_bf16(&device, 8, 2, 256);
+    check_fast_split_decode_bf16(&device, (16, 8, 128), PageKind::Bf16);
+    check_fast_split_decode_bf16(&device, (8, 2, 256), PageKind::Bf16);
+    check_fast_split_decode_bf16(&device, (16, 8, 128), PageKind::NvFp4);
+    check_fast_split_decode_bf16(&device, (8, 2, 256), PageKind::NvFp4);
 }

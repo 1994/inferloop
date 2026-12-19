@@ -59,7 +59,7 @@ impl BatchBuilder<'_> {
             && self.weights.kv_scales.contains_key(state)
             && caches
                 .iter()
-                .all(|cache| matches!(cache.get(state), Some(NarrowState::Fp8(_))));
+                .all(|cache| cache.get(state).is_some_and(|kv| kv.pooled().is_some()));
         let mode = Mode::Verify {
             lanes: verify,
             operands,
@@ -426,9 +426,10 @@ impl BatchBuilder<'_> {
             } else {
                 let output = output.ok_or_else(|| error("missing F32 verify output"))?;
                 let queries = queries.ok_or_else(|| error("missing F32 verify queries"))?;
-                let NarrowState::Fp8(shared) = &caches[0][&state] else {
-                    return Err(error("pooled attention over a non-FP8 cache"));
-                };
+                let kv = caches[0]
+                    .get(&state)
+                    .and_then(NarrowState::pooled)
+                    .ok_or_else(|| error("pooled attention over an unpaged cache"))?;
                 self.attention.record_pooled_attention(
                     attention,
                     recording,
@@ -436,8 +437,7 @@ impl BatchBuilder<'_> {
                         node: node.id,
                         output,
                         queries,
-                        keys: &shared.keys,
-                        values: &shared.values,
+                        kv,
                     },
                 )?;
             }
@@ -545,9 +545,10 @@ impl BatchBuilder<'_> {
         caches: &[NarrowCaches],
         state: TensorId,
     ) -> Result<()> {
-        let Some(NarrowState::Fp8(shared)) = caches[0].get(&state) else {
-            return Err(error("pooled attention over a non-FP8 cache"));
-        };
+        let kv = caches[0]
+            .get(&state)
+            .and_then(NarrowState::pooled)
+            .ok_or_else(|| error("pooled attention over an unpaged cache"))?;
         let output = arena.activation_bf16(node.outputs[0]).map_err(error)?;
         let queries = arena.activation_bf16(node.inputs[0]).map_err(error)?;
         let [output_f32, queries_f32] = arena.bridge_slices([output.len(), queries.len()])?;
@@ -563,8 +564,7 @@ impl BatchBuilder<'_> {
                 node: node.id,
                 output: output_f32,
                 queries: queries_f32,
-                keys: &shared.keys,
-                values: &shared.values,
+                kv,
             },
         )?;
         self.weights
@@ -583,10 +583,10 @@ impl BatchBuilder<'_> {
         metadata_owner: &Allocation<i32>,
         state: TensorId,
     ) -> Result<usize> {
-        // The pooled kernels read FP8 pages; other caches take one launch per slot.
+        // The pooled kernels read FP8 or NVFP4 pages; other caches take one launch per slot.
         let shared = caches.first().is_some_and(|first| {
             let shared = &first[&state];
-            matches!(shared, NarrowState::Fp8(_))
+            shared.pooled().is_some()
                 && caches.iter().all(|cache| {
                     cache[&state].same_memory(shared) && cache[&state].layout() == shared.layout()
                 })
@@ -597,9 +597,10 @@ impl BatchBuilder<'_> {
             0
         };
         if prefix > 0 {
-            let Some(NarrowState::Fp8(shared)) = caches[0].get(&state) else {
-                return Err(error("pooled FP8 cache"));
-            };
+            let kv = caches[0]
+                .get(&state)
+                .and_then(NarrowState::pooled)
+                .ok_or_else(|| error("pooled paged cache"))?;
             let inputs = match (
                 arena.activation_bf16(node.inputs[1]),
                 arena.activation_bf16(node.inputs[2]),
@@ -628,8 +629,7 @@ impl BatchBuilder<'_> {
                 scope,
                 &Append {
                     node: node.id,
-                    keys: &shared.keys,
-                    values: &shared.values,
+                    kv,
                     inputs,
                     metadata: metadata_owner,
                     tables: self.tables,

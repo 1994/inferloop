@@ -4,6 +4,7 @@ use super::kv_scales;
 use super::phase::{self, LoadProgress};
 use super::staging::{WeightStager, drain_on_err, visit_source_bytes};
 use super::{Draft, LoadOptions, floats};
+use crate::constants::E2M1_MAX;
 use crate::constants::FUSED_VERIFY_LANES;
 use crate::constants::GIB;
 use crate::constants::MAX_PREFILL_LANES;
@@ -86,6 +87,12 @@ pub(super) fn load(
             } else {
                 NarrowElement::F16
             };
+        }
+        Some(KvCacheEncoding::NvFp4) => {
+            let kv_phase = phase::Phase::start("kv_scales", "deriving NVFP4 KV global scales");
+            weights.kv_scales = nvfp4_global_scales(package)?;
+            weights.kv_element = NarrowElement::NvFp4;
+            kv_phase.finish();
         }
         Some(KvCacheEncoding::F32) | None => {}
     }
@@ -530,6 +537,23 @@ fn draft_kv_scales(graph: &DataflowGraph) -> BTreeMap<TensorId, [f32; 2]> {
 }
 
 /// Unit scales for every attention state of `graph`.
+/// Per-tensor global scales of NVFP4 KV: a calibrated FP8 scale maps the tensor's range onto
+/// E4M3's maximum, so dividing it by E2M1's maximum lets the block scales span the same range;
+/// an uncalibrated checkpoint multiplies by one.
+fn nvfp4_global_scales(package: &mut QuantizedPackage) -> Result<BTreeMap<TensorId, [f32; 2]>> {
+    if package.declared_kv_cache()? == Some(KvCacheEncoding::Fp8E4m3) {
+        let mut scales = kv_scales::load(package)?;
+        for pair in scales.values_mut() {
+            for scale in pair {
+                *scale /= E2M1_MAX;
+            }
+        }
+        Ok(scales)
+    } else {
+        Ok(unit_kv_scales(&package.graph))
+    }
+}
+
 fn unit_kv_scales(graph: &DataflowGraph) -> BTreeMap<TensorId, [f32; 2]> {
     graph
         .nodes

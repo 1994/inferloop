@@ -28,6 +28,11 @@ pub struct Fp4Pair;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fp8;
 
+/// One byte of a packed NVFP4 KV row: `dim / 2` E2M1 code pairs, the low nibble first, then
+/// `dim / 16` UE4M3 scales, one per sixteen consecutive values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NvFp4Kv;
+
 /// IEEE half-precision element marker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct F16;
@@ -63,6 +68,9 @@ impl Width for i8 {
     const BYTES: usize = 1;
 }
 impl Width for Fp4Pair {
+    const BYTES: usize = 1;
+}
+impl Width for NvFp4Kv {
     const BYTES: usize = 1;
 }
 
@@ -165,6 +173,18 @@ impl<'a, T> Buffer<'a, T> {
 }
 
 impl<'a> Buffer<'a, u8> {
+    /// The same bytes as packed NVFP4 KV rows. Every byte pattern is a valid code pair or scale,
+    /// so the view needs no check; a launch validates row geometry against its plan.
+    #[must_use]
+    pub const fn nvfp4_kv(self) -> Buffer<'a, NvFp4Kv> {
+        Buffer {
+            address: self.address,
+            len: self.len,
+            owner: self.owner,
+            element: PhantomData,
+        }
+    }
+
     /// The same bytes as 32-bit words, so a kernel can load four codes per element.
     /// # Errors
     /// Rejects memory that is not word aligned or not a whole number of words.

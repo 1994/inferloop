@@ -3,6 +3,8 @@ use infer_cuda_kernels::contract::catalog::KV_PAGE_TOKENS;
 
 /// FP4 values sharing one E4M3 block scale.
 pub const NVFP4_GROUP_SIZE: usize = 16;
+/// Largest E2M1 magnitude, the code a block's maximum maps to.
+pub const E2M1_MAX: f32 = 6.0;
 /// Fallback decode GEMV tile when no measurement applies.
 pub const DEFAULT_TILE_ROWS: usize = 16;
 /// Fallback decode GEMV tile when no measurement applies.

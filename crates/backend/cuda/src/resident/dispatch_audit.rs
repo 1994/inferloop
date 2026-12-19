@@ -2,7 +2,6 @@
 use super::attention_mma::node_eligible;
 use super::batch::{Dispatch32, dispatch32};
 use super::moe::ExpertStorage;
-use super::narrow_kv::NarrowElement;
 use super::program::ProgramWeights;
 use super::projection_lowering::{Format, Lowering, Mode, Quantized, lower};
 use super::prompt_logits;
@@ -268,11 +267,7 @@ fn kv_encoding(node: &TensorNode, weights: &ProgramWeights) -> Option<KvCacheEnc
     if !weights.kv_scales.contains_key(state) {
         return Some(KvCacheEncoding::F32);
     }
-    Some(match weights.kv_element {
-        NarrowElement::Fp8 => KvCacheEncoding::Fp8E4m3,
-        NarrowElement::F16 => KvCacheEncoding::F16,
-        NarrowElement::Bf16 => KvCacheEncoding::Bf16,
-    })
+    Some(weights.kv_element.encoding())
 }
 
 /// The activation profile attention steps of `weights` present. The canonical profile computes

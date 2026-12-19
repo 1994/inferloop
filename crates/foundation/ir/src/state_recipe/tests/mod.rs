@@ -86,8 +86,8 @@ fn visitor_propagates_physical_allocation_failure() {
     );
 }
 use crate::{
-    BackboneKind, DType, DataflowGraph, FeedForward, Head, Modality, ModelIr, PositionSpec,
-    StateKind, TensorSpec, TensorStorage,
+    BackboneKind, DType, DataflowGraph, FeedForward, Head, KvCacheEncoding, Modality, ModelIr,
+    PositionSpec, StateKind, StorageUnit, TensorSpec, TensorStorage,
 };
 use infer_core::ModelId;
 
@@ -140,7 +140,7 @@ fn compile_with_sizes_each_tensor_kind_and_skips_auxiliary_state() -> Result<()>
         &fixture_graph()?,
         16,
         |_| 2,
-        |_| 1,
+        |_| StorageUnit::scalar(1),
         StateRecipeOptions {
             auxiliary: false,
             element_bytes: 0,
@@ -156,12 +156,35 @@ fn compile_with_sizes_each_tensor_kind_and_skips_auxiliary_state() -> Result<()>
     assert_eq!(layout.private_bytes, 16 + 8 + 64);
     assert_eq!(layout.kv_block_bytes, 1024 + 64);
     assert_eq!(layout.max_pages, 4);
-    let tensor_only =
-        StateRecipe::compile_tensors(&fixture_graph()?, 16, 128, |_| 2, |_| 1, Some(8))?;
+    let tensor_only = StateRecipe::compile_tensors(
+        &fixture_graph()?,
+        16,
+        128,
+        |_| 2,
+        |_| StorageUnit::scalar(1),
+        Some(8),
+    )?;
     assert_eq!(tensor_only, recipe);
     assert!(
-        StateRecipe::compile_tensors(&fixture_graph()?, 16, 128, |_| 2, |_| 1, Some(0)).is_err()
+        StateRecipe::compile_tensors(
+            &fixture_graph()?,
+            16,
+            128,
+            |_| 2,
+            |_| StorageUnit::scalar(1),
+            Some(0)
+        )
+        .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn nvfp4_kv_pages_are_priced_in_whole_blocks() -> Result<()> {
+    let nvfp4 = KvCacheEncoding::NvFp4.storage_unit();
+    let recipe = StateRecipe::compile_tensors(&fixture_graph()?, 16, 128, |_| 2, |_| nvfp4, None)?;
+    // Keys and values of 16 rows of 32 values: 64 blocks of 9 bytes, plus the sparse index.
+    assert_eq!(recipe.kv_block_bytes()?, 576 + 64);
     Ok(())
 }
 
@@ -175,7 +198,7 @@ fn uniform_compile_with_matches_compile() -> Result<()> {
         &graph,
         16,
         |_| 2,
-        |_| 1,
+        |_| StorageUnit::scalar(1),
         StateRecipeOptions {
             auxiliary: true,
             element_bytes: 2,
