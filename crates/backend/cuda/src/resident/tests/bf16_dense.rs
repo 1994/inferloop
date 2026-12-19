@@ -12,6 +12,7 @@ use crate::mlp::{Matrix, ProjectionWeight};
 use crate::resident::arena::ActivationDtype;
 use crate::resident::attention_decode;
 use crate::resident::batch::States;
+use crate::resident::batch::{readout_graph, take_readout};
 use crate::resident::batch_projection;
 use crate::resident::buffers::buffer;
 use crate::resident::capture::{Capture, CaptureMode};
@@ -553,6 +554,27 @@ fn bf16_dense_attention_prefill_capture_replays() -> TestResult {
             actual.to_f32(),
             want.to_f32()
         );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "cuda-device: BF16 readout widen tail graph"]
+fn bf16_dense_readout_widen_graph_matches_reference() -> TestResult {
+    let device = CudaDevice::new(0)?;
+    let fixture = Fixture::new(&device, [1, 5, 32])?;
+    let hidden = id(1);
+    let mut entries = Vec::new();
+    let out = take_readout(&device, &fixture.arena, Some(hidden), &mut entries)?;
+    assert_eq!(entries.len(), 1);
+    let refs = [(&fixture.arena, hidden, &out)];
+    let graph = readout_graph(&device, &fixture.weights, &refs)?.expect("widen graph");
+    block_on(device.tile().run(graph.launch()))?;
+    let got: Vec<f32> = device.read_buffer(out.buffer())?;
+    let want = values(fixture.shape[2], 17);
+    assert_eq!(got.len(), want.len());
+    for (actual, value) in got.iter().zip(want) {
+        assert_eq!(*actual, bf16::from_f32(value).to_f32());
     }
     Ok(())
 }
