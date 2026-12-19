@@ -349,6 +349,42 @@ fn attention_fixture_graph() -> TestResult<infer_ir::DataflowGraph> {
     Ok(graph)
 }
 
+fn check_two_token_attention(query1: &[bf16], query2: &[bf16], output: &[bf16]) {
+    let query1: Vec<f32> = query1.iter().map(|value| value.to_f32()).collect();
+    let query2: Vec<f32> = query2.iter().map(|value| value.to_f32()).collect();
+    let to_value = |values: &[f32]| -> Vec<f32> {
+        values
+            .iter()
+            .map(|value| bf16::from_f32(*value * 2.0).to_f32())
+            .collect()
+    };
+    let (value1, value2) = (to_value(&query1), to_value(&query2));
+    let dot = |head: usize, query: &[f32], value: &[f32]| -> f32 {
+        let base = head * DIM;
+        let mut sum = 0.0f32;
+        for index in base..base + DIM {
+            sum = query[index].mul_add(value[index], sum);
+        }
+        sum * 0.125
+    };
+    for head in 0..HEADS {
+        let base = head * DIM;
+        let (score1, score2) = (dot(head, &query2, &value1), dot(head, &query2, &value2));
+        let maximum = score1.max(score2);
+        let (weight1, weight2) = ((score1 - maximum).exp(), (score2 - maximum).exp());
+        let total = weight1 + weight2;
+        let (p1, p2) = (weight1 / total, weight2 / total);
+        for index in base..base + DIM {
+            let want = p2.mul_add(value2[index], p1 * value1[index]);
+            let actual = output[index].to_f32();
+            assert!(
+                (actual - want).abs() <= 0.05,
+                "two-token attention head {head} index {index}: {actual} vs {want}"
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "cuda-device: BF16 dense attention capture"]
 fn bf16_dense_attention_capture_replays() -> TestResult {
@@ -357,11 +393,11 @@ fn bf16_dense_attention_capture_replays() -> TestResult {
     let graph = attention_fixture_graph()?;
     let mut arena =
         ActivationArena::new_with_dtype(&device, &graph, 1 << 22, ActivationDtype::Bf16)?;
-    let query: Vec<bf16> = values(HEADS * DIM, 3)
+    let query_host: Vec<bf16> = values(HEADS * DIM, 3)
         .into_iter()
         .map(bf16::from_f32)
         .collect();
-    let query = device.runtime().upload(query)?;
+    let query = device.runtime().upload(query_host.clone())?;
     device.runtime().enqueue(|transfers| {
         transfers.copy(
             arena.activation_bf16(infer_core::TensorId::new(1)?)?,
@@ -425,5 +461,22 @@ fn bf16_dense_attention_capture_replays() -> TestResult {
             want.to_f32()
         );
     }
+    let query2: Vec<bf16> = values(HEADS * DIM, 7)
+        .into_iter()
+        .map(bf16::from_f32)
+        .collect();
+    let query2_device = device.runtime().upload(query2.clone())?;
+    device.runtime().enqueue(|transfers| {
+        transfers.copy(
+            arena.activation_bf16(infer_core::TensorId::new(1)?)?,
+            query2_device.bf16_buffer(),
+        )
+    })?;
+    let metadata2 = device.runtime().upload(vec![0i32, 1, 1, 0])?;
+    device.copy_d2d_at(&metadata, &metadata2, 0, 0, 4)?;
+    block_on(device.tile().run(captured.launch()))?;
+    let output2: Vec<bf16> =
+        device.read_buffer(arena.activation_bf16(infer_core::TensorId::new(4)?)?)?;
+    check_two_token_attention(&query_host, &query2, &output2);
     Ok(())
 }
