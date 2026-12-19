@@ -2,6 +2,8 @@
 use super::batch;
 use super::batch_projection;
 use super::exact_lm_head::{ExactLmHeadIndex, matches_hidden_lm_head};
+use super::nvfp4_gemm;
+use super::prefill_projection::{self, record_fused_norm};
 use super::sample_readout::{SampleReadout, host_rows};
 use super::slot_convolution;
 use super::slot_recurrent;
@@ -563,6 +565,129 @@ impl BatchBuilder<'_> {
         Ok(())
     }
 
+    fn emit_verify_fused_norm(
+        &mut self,
+        scope: &Recording<'_>,
+        (mlp, index, node): (&prefill_projection::MlpPlan, usize, &TensorNode),
+        arena: &ActivationArena,
+        profile: &mut Option<&mut profile::SlotProfile>,
+    ) -> Result<(bool, Option<usize>)> {
+        let Some(fused_norm) =
+            mlp.fused_norm((index, &self.graph.nodes), arena, self.weights, self.nvfp4)?
+        else {
+            return Ok((false, None));
+        };
+        if let Some(profile) = profile.as_mut() {
+            profile.graph().boundary(scope, index, node)?;
+            if let Some(second) = fused_norm.absorbed_node() {
+                profile
+                    .graph()
+                    .boundary(scope, second, &self.graph.nodes[second])?;
+            }
+        }
+        record_fused_norm(scope, fused_norm, self.weights, self.nvfp4)?;
+        Ok((true, fused_norm.absorbed_node()))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Captures one slot-verify linear, attention, recurrent, or row node"
+    )]
+    fn emit_verify_dispatch(
+        &mut self,
+        scope: &Recording<'_>,
+        (mlp, index, node, mode): (
+            &prefill_projection::MlpPlan,
+            usize,
+            &TensorNode,
+            CaptureMode,
+        ),
+        (lane_states, lane_fp8): (&mut [States], &mut [NarrowCaches]),
+        (verify, fused, metadata, batch): (
+            usize,
+            bool,
+            &[Allocation<i32>],
+            &slot_states::VerifyBatch<'_>,
+        ),
+        arena: &mut ActivationArena,
+        (checkpoints, staging, rings): (
+            &mut [Vec<States>],
+            &mut slot_recurrent::Staging,
+            Option<&ReplayRings>,
+        ),
+        hardware: ValueDevice,
+    ) -> Result<()> {
+        let mut no_fusion = None;
+        if node.op == TensorOp::Linear {
+            if mlp.record(
+                scope,
+                (index, &self.graph.nodes),
+                arena,
+                self.weights,
+                self.nvfp4,
+                None,
+            )? {
+                return Ok(());
+            }
+            return batch_projection::record_slots(
+                scope,
+                node,
+                arena,
+                self.weights,
+                self.nvfp4,
+                // Candidate lanes must not change the target head's reduction policy.
+                // Use the ordinary pool's slot count even in a narrow verification.
+                self.graph.features.map(|_| self.width),
+            );
+        }
+        if slot_rope::record(scope, node, arena, self.weights, batch.metadata)? {
+            return Ok(());
+        }
+        if self.record_pool_verify_attention(
+            (scope, node, arena),
+            (lane_states, lane_fp8),
+            (metadata, batch.metadata),
+            verify,
+        )? {
+            return Ok(());
+        }
+        match dispatch32(node, self.weights) {
+            Dispatch32::Linear => Err(error("slot verify linear dispatch")),
+            Dispatch32::Batched => Capture {
+                device: self.device,
+                scope,
+                arena,
+                weights: self.weights,
+                nvfp4: self.nvfp4,
+                attention: self.attention,
+                states: self.states,
+                fp8_states: self.fp8_states,
+                metadata: buffer(&metadata[0])?,
+                table: buffer(&self.tables[0])?,
+                external: buffer(self.external)?,
+                capacity: self.capacity,
+                fusion: &mut no_fusion,
+                mode,
+            }
+            .record(node),
+            Dispatch32::Row if fused && slot_recurrent::covers(node) => self.record_slot_recurrent(
+                scope,
+                node,
+                arena,
+                (lane_states, metadata),
+                (staging, rings, index),
+                (hardware, batch),
+            ),
+            Dispatch32::Row => self.record_verify_row_lanes(
+                scope,
+                node,
+                arena,
+                (lane_states, lane_fp8),
+                (verify, metadata, checkpoints),
+            ),
+        }
+    }
+
     fn capture_slot_verify(
         &mut self,
         (lane_states, lane_fp8): (&mut [States], &mut [NarrowCaches]),
@@ -580,16 +705,40 @@ impl BatchBuilder<'_> {
         let fused = fused_recurrent(self.graph, verify);
         let hardware = ValueDevice::new(self.device)?;
         let mode = self.verification_mode();
-        self.device.tile().capture(|scope| {
-            let mut no_fusion = None;
+        let quant_plan = nvfp4_gemm::QuantPairPlan::new(self.graph, self.weights);
+        let mlp =
+            prefill_projection::MlpPlan::new(self.graph, self.weights, (arena.lanes(), self.nvfp4));
+        self.nvfp4.begin_quant_capture();
+        let result = self.device.tile().capture(|scope| {
             let mut covered = 0usize;
+            let mut skip_through: Option<usize> = None;
             for (index, node) in self.graph.nodes.iter().enumerate() {
-                if index < covered {
+                if skip_through.is_some_and(|until| index <= until)
+                    || mlp.absorbs(index)
+                    || index < covered
+                {
                     continue;
                 }
+                self.nvfp4.enter_quant_node(index, quant_plan.role(index));
                 if logits_capture == LogitsCapture::Skip
                     && node.outputs.iter().any(|id| Some(*id) == self.graph.logits)
                 {
+                    self.nvfp4.clear_quant_reuse();
+                    continue;
+                }
+                let mut active_profile = if logits_capture == LogitsCapture::Include {
+                    profile.as_mut()
+                } else {
+                    None
+                };
+                let (emitted, absorbed) = self.emit_verify_fused_norm(
+                    scope,
+                    (&mlp, index, node),
+                    arena,
+                    &mut active_profile,
+                )?;
+                if emitted {
+                    skip_through = absorbed;
                     continue;
                 }
                 if logits_capture == LogitsCapture::Include
@@ -602,67 +751,15 @@ impl BatchBuilder<'_> {
                     covered = index + run;
                     continue;
                 }
-                if node.op == TensorOp::Linear {
-                    batch_projection::record_slots(
-                        scope,
-                        node,
-                        arena,
-                        self.weights,
-                        self.nvfp4,
-                        // Candidate lanes must not change the target head's reduction policy.
-                        // Use the ordinary pool's slot count even in a narrow verification.
-                        self.graph.features.map(|_| self.width),
-                    )?;
-                    continue;
-                }
-                if slot_rope::record(scope, node, arena, self.weights, batch.metadata)? {
-                    continue;
-                }
-                if self.record_pool_verify_attention(
-                    (scope, node, arena),
+                self.emit_verify_dispatch(
+                    scope,
+                    (&mlp, index, node, mode),
                     (lane_states, lane_fp8),
-                    (metadata, batch.metadata),
-                    verify,
-                )? {
-                    continue;
-                }
-                match dispatch32(node, self.weights) {
-                    Dispatch32::Linear => return Err(error("slot verify linear dispatch")),
-                    Dispatch32::Batched => Capture {
-                        device: self.device,
-                        scope,
-                        arena,
-                        weights: self.weights,
-                        nvfp4: self.nvfp4,
-                        attention: self.attention,
-                        states: self.states,
-                        fp8_states: self.fp8_states,
-                        metadata: buffer(&metadata[0])?,
-                        table: buffer(&self.tables[0])?,
-                        external: buffer(self.external)?,
-                        capacity: self.capacity,
-                        fusion: &mut no_fusion,
-                        mode,
-                    }
-                    .record(node)?,
-                    Dispatch32::Row if fused && slot_recurrent::covers(node) => {
-                        self.record_slot_recurrent(
-                            scope,
-                            node,
-                            arena,
-                            (lane_states, metadata),
-                            (staging, rings, index),
-                            (hardware, batch),
-                        )?;
-                    }
-                    Dispatch32::Row => self.record_verify_row_lanes(
-                        scope,
-                        node,
-                        arena,
-                        (lane_states, lane_fp8),
-                        (verify, metadata, checkpoints),
-                    )?,
-                }
+                    (verify, fused, metadata, batch),
+                    arena,
+                    (checkpoints, staging, rings),
+                    hardware,
+                )?;
             }
             if logits_capture == LogitsCapture::Include
                 && let Some(profile) = profile.as_mut()
@@ -670,7 +767,9 @@ impl BatchBuilder<'_> {
                 profile.graph().finish(scope)?;
             }
             Ok(())
-        })
+        });
+        self.nvfp4.end_quant_capture();
+        result
     }
 
     /// Capture the pooled speculation graph over per-slot state sets. Lane rows of the

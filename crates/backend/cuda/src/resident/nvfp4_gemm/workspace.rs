@@ -376,6 +376,19 @@ impl Workspace {
             .get(&(rows, columns))
             .ok_or_else(|| capture::error("FP4 quantization workspace missing"))?;
         let (q, qs) = (q.operand(), qs.operand());
+        let norm_ready = self.norm_fp4.take().is_some_and(|pending| {
+            pending.binding
+                == norm_fp4::Binding {
+                    pointer: input.address(),
+                    rows,
+                    columns,
+                    scale_bits: scale.to_bits(),
+                    codes: q.address(),
+                    scales: qs.address(),
+                }
+        });
+        #[cfg(test)]
+        norm_fp4::record_consumption(norm_ready);
         let key = quant_key(
             certified,
             input,
@@ -388,7 +401,7 @@ impl Workspace {
         );
         let (reuse, ticket) = self.quant_reuse.prepare(key);
         let record = || {
-            if !reuse {
+            if !(reuse || norm_ready) {
                 contract
                     .projection
                     .quantize_fp4(scope, &fp4_quant_plan(rows, columns), q, qs, input, scale)
@@ -438,9 +451,6 @@ impl Workspace {
             .get(&(rows, columns))
             .ok_or_else(|| capture::error("FP4 quantization workspace missing"))?;
         let (q, qs) = (q.operand(), qs.operand());
-        if !rows.is_multiple_of(QUANTIZATION_ROWS) {
-            return Err(capture::error("fused SwiGLU row tile"));
-        }
         contract
             .projection
             .quantize_swiglu(
@@ -714,15 +724,21 @@ impl Workspace {
         Ok(())
     }
 
-    /// Write existing dense and FP4 buffers in one RMS pass; permission is capture-local.
+    /// Write existing dense (when `write_dense` is true) and FP4 buffers in one RMS pass,
+    /// optionally folding a preceding residual add; permission is capture-local.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Fused residual-add + norm + FP4 launch binds norm geometry, residual pair, and quant state"
+    )]
     pub(crate) fn record_norm_fp4(
         &mut self,
         (kernels, scope): (&Kernels, &Recording<'_>),
         next: usize,
         input: Buffer<'_, f32>,
+        residual: Option<(Buffer<'_, f32>, Buffer<'_, f32>)>,
         weight: Buffer<'_, f32>,
         output: RowMajor<'_, f32>,
-        (epsilon, offset, scale): (f32, f32, f32),
+        (epsilon, offset, scale, write_dense): (f32, f32, f32, bool),
     ) -> Result<()> {
         self.norm_fp4 = None;
         let rows = output.rows;
@@ -749,13 +765,14 @@ impl Workspace {
                     epsilon,
                     offset,
                 },
-                scale,
+                (scale, write_dense),
                 NormFp4Buffers {
                     out: output.buffer,
                     codes: buffer(codes)?,
                     scales: buffer(scales)?,
                     x: input,
                     weight,
+                    residual,
                 },
             )
             .map_err(capture_error)?;

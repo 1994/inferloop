@@ -5,7 +5,7 @@ use crate::tile::{backend_error, borrowed, capture_scope};
 use cuda_core::{f4e2m1fnx2, f8e4m3fn};
 use cutile::prelude::*;
 use cutile::tile_kernel::CompileOptions;
-use infer_core::Result;
+use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::buffer::{Buffer, Fp4Pair, Fp8};
 use infer_cuda_kernels::contract::kernels::{
     FusionNormBuffers, Norm, NormBuffers, NormFp4Buffers, NormMaximumBuffers,
@@ -267,9 +267,14 @@ impl Norm for TileNorm {
         &self,
         recording: &Recording<'_>,
         plan: &QuantNormPlan,
-        input_global: f32,
+        (input_global, _write_dense): (f32, bool),
         buffers: NormFp4Buffers<'_>,
     ) -> Result<()> {
+        if buffers.residual.is_some() {
+            return Err(Error::unsupported(
+                "cuTile norm_fp4 does not support fused residual",
+            ));
+        }
         let scope = capture(recording)?;
         let (rows, dimension) = (plan.rows, plan.dimension);
         for buffer in [buffers.out, buffers.x, buffers.weight] {

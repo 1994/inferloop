@@ -149,6 +149,96 @@ fn should_write_dense(
     Ok(read_outside)
 }
 
+fn should_write_dense_fp4(
+    results: [Option<TensorId>; 2],
+    nodes: &[TensorNode],
+    next: usize,
+    norm_out_id: TensorId,
+    scale: f32,
+    weights: &ProgramWeights,
+) -> bool {
+    if results.contains(&Some(norm_out_id)) {
+        return true;
+    }
+    let scale_bits = scale.to_bits();
+    let mut run_end = next;
+    while let Some(consumer) = nodes.get(run_end) {
+        let same_fp4 = consumer.op == TensorOp::Linear
+            && consumer.inputs.len() == 2
+            && consumer.outputs.len() == 1
+            && consumer.states.is_empty()
+            && consumer.inputs[0] == norm_out_id
+            && weights
+                .projections
+                .get(&consumer.inputs[1])
+                .is_some_and(ProjectionWeight::is_nvfp4)
+            && matches!(
+                weights.activation_quantization(consumer.inputs[1]),
+                Some(ActivationQuantization::Fp4(other)) if other.to_bits() == scale_bits
+            );
+        if !same_fp4 {
+            break;
+        }
+        run_end += 1;
+    }
+    if run_end == next {
+        return true;
+    }
+    nodes[..next]
+        .iter()
+        .chain(&nodes[run_end..])
+        .any(|node| node.inputs.contains(&norm_out_id))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Resolves transposed/write_dense policy for the matched norm fusion kind"
+)]
+fn resolve_fusion_layout(
+    fusion: Fusion,
+    results: [Option<TensorId>; 2],
+    (nodes, next, norm_out_id): (&[TensorNode], usize, TensorId),
+    linear: &TensorNode,
+    (rows, head_dim): (usize, usize),
+    arena: &ActivationArena,
+    weights: &ProgramWeights,
+    workspace: &Workspace,
+) -> Result<Option<(bool, bool)>> {
+    match fusion {
+        Fusion::Fp8Block => {
+            let Some(transposed) =
+                fp8_block_transposed(linear, (rows, head_dim), arena, weights, workspace)?
+            else {
+                return Ok(None);
+            };
+            let write_dense = should_write_dense(
+                results,
+                nodes,
+                next,
+                norm_out_id,
+                (rows, head_dim, transposed),
+                arena,
+                weights,
+                workspace,
+            )?;
+            Ok(Some((transposed, write_dense)))
+        }
+        Fusion::Fp4(scale) => Ok(Some((
+            false,
+            should_write_dense_fp4(results, nodes, next, norm_out_id, scale, weights),
+        ))),
+        Fusion::Maximum => Ok(Some((false, true))),
+    }
+}
+
+fn norm_workspace_ready(fusion: Fusion, workspace: &Workspace, rows: usize, dim: usize) -> bool {
+    match fusion {
+        Fusion::Fp4(_) => workspace.norm_fp4_ready(rows, dim),
+        Fusion::Maximum => workspace.norm_maximum_ready(rows, dim),
+        Fusion::Fp8Block => workspace.norm_fp8_block_ready(rows, dim),
+    }
+}
+
 type NormOperands<'a> = (Buffer<'a, f32>, Option<(Buffer<'a, f32>, Buffer<'a, f32>)>);
 
 fn resolve_norm_operands<'a>(
@@ -213,12 +303,18 @@ impl MlpPlan {
             format: Format::of(projection),
             activation: weights.activation_quantization(linear.inputs[1]),
             fp8_input: weights.fp8_inputs.contains(&linear.inputs[1]),
-            planned_fp4: self.fused.contains_key(&next),
+            planned_fp4: self.fused.contains_key(&next)
+                || self.multi_linear.contains_key(&next)
+                || (matches!(Format::of(projection), Format::Fp4)
+                    && matches!(
+                        weights.activation_quantization(linear.inputs[1]),
+                        Some(ActivationQuantization::Fp4(_))
+                    )),
         };
         let Some(fusion) = fusion(norm, consumer) else {
             return Ok(None);
         };
-        if (add_node.is_some() && fusion != Fusion::Fp8Block)
+        if (add_node.is_some() && !matches!(fusion, Fusion::Fp8Block | Fusion::Fp4(_)))
             || separate(fusion)
             || weights.constants.contains_key(&node.inputs[0])
         {
@@ -229,12 +325,7 @@ impl MlpPlan {
         };
         let output = arena.activation(node.outputs[0]).map_err(error)?;
         let rows = arena.lanes();
-        let ready = match fusion {
-            Fusion::Fp4(_) => workspace.norm_fp4_ready(rows, head_dim),
-            Fusion::Maximum => workspace.norm_maximum_ready(rows, head_dim),
-            Fusion::Fp8Block => workspace.norm_fp8_block_ready(rows, head_dim),
-        };
-        if !ready
+        if !norm_workspace_ready(fusion, workspace, rows, head_dim)
             || rows == 0
             || Some(output.len()) != rows.checked_mul(head_dim)
             || weight.len() != head_dim
@@ -247,25 +338,18 @@ impl MlpPlan {
         else {
             return Ok(None);
         };
-        let (transposed, write_dense) = if fusion == Fusion::Fp8Block {
-            let Some(transposed) =
-                fp8_block_transposed(linear, (rows, head_dim), arena, weights, workspace)?
-            else {
-                return Ok(None);
-            };
-            let write_dense = should_write_dense(
-                self.results,
-                nodes,
-                next,
-                node.outputs[0],
-                (rows, head_dim, transposed),
-                arena,
-                weights,
-                workspace,
-            )?;
-            (transposed, write_dense)
-        } else {
-            (false, true)
+        let Some((transposed, write_dense)) = resolve_fusion_layout(
+            fusion,
+            self.results,
+            (nodes, next, node.outputs[0]),
+            linear,
+            (rows, head_dim),
+            arena,
+            weights,
+            workspace,
+        )?
+        else {
+            return Ok(None);
         };
         Ok(Some(FusedNorm {
             fusion,
@@ -310,9 +394,10 @@ pub(in crate::resident) fn record(
                 kernels,
                 next,
                 input,
+                residual,
                 weight,
                 output,
-                (norm.epsilon, norm.offset, scale),
+                (norm.epsilon, norm.offset, scale, write_dense),
             )?;
             #[cfg(test)]
             norm_fp4::record_capture();

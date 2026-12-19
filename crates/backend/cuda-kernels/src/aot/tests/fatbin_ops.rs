@@ -384,13 +384,14 @@ fn fatbin_norm_variants_and_fp4_quantization() {
         norm.fp4(
             rec,
             &qplan,
-            input_global,
+            (input_global, true),
             NormFp4Buffers {
                 out: d_out.buffer(),
                 codes: d_codes.operand(),
                 scales: d_scales.operand(),
                 x: d_x.buffer(),
                 weight: d_w.buffer(),
+                residual: None,
             },
         )
     })
@@ -1289,4 +1290,157 @@ fn fatbin_bf16_mlp_product_matches_reference() {
             want.to_f32()
         );
     }
+}
+
+fn verify_fp4_norm_outputs(
+    (rows, dim, input_global): (usize, usize, f32),
+    (with_residual, write_dense): (bool, bool),
+    (norm_src, w_host): (&[f32], &[f32]),
+    (got_out, got_codes, got_scales): (&[f32], &[f4e2m1fnx2], &[f8e4m3fn]),
+) {
+    const FP4_GROUP: usize = 16;
+    for row in 0..rows {
+        let row_ref = rms_norm_ref(
+            &norm_src[row * dim..(row + 1) * dim],
+            w_host,
+            EPSILON,
+            1.0f32,
+        );
+        if write_dense {
+            assert_close(
+                &got_out[row * dim..(row + 1) * dim],
+                &row_ref,
+                PARITY_TOL,
+                "fp4 dense",
+            );
+        } else {
+            assert!(
+                got_out[row * dim..(row + 1) * dim]
+                    .iter()
+                    .all(|&v| v.to_bits() == (-99.0f32).to_bits()),
+                "write_dense=false must not write dense output"
+            );
+        }
+        for grp in 0..(dim / FP4_GROUP) {
+            let group_slice = &row_ref[grp * FP4_GROUP..(grp + 1) * FP4_GROUP];
+            let group_max = group_slice.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let want_scale_f32 = (group_max * input_global / 6.0f32).min(448.0f32);
+            let got_scale_f32 =
+                fp8_e4m3_to_f32(got_scales[row * (dim / FP4_GROUP) + grp].to_bits());
+            let scale_tol = (want_scale_f32 * 0.08).max(1.0e-3);
+            assert!(
+                (got_scale_f32 - want_scale_f32).abs() <= scale_tol,
+                "fp4 scale mismatch ({rows}x{dim} res={with_residual} dense={write_dense}) row={row} grp={grp}: got={got_scale_f32} want={want_scale_f32}"
+            );
+            let scale = got_scale_f32 / input_global;
+            let check_val = |dec: f32, expected: f32, col: usize| {
+                let q = if scale > 0.0 {
+                    (expected / scale).abs()
+                } else {
+                    0.0
+                };
+                let step_tol = if q <= 2.0 {
+                    0.26 * scale
+                } else if q <= 4.0 {
+                    0.52 * scale
+                } else {
+                    1.02 * scale
+                };
+                let tol = step_tol.max(1.0e-3);
+                assert!(
+                    (dec - expected).abs() <= tol,
+                    "fp4 dec mismatch ({rows}x{dim} res={with_residual} dense={write_dense}) row={row} grp={grp} col={col}: dec={dec} ref={expected} scale={scale} tol={tol}"
+                );
+            };
+            for pair in 0..(FP4_GROUP / 2) {
+                let packed = got_codes[row * (dim / 2) + grp * (FP4_GROUP / 2) + pair].to_bits();
+                let dec0 = e2m1_nibble_to_f32(packed & 0x0f) * scale;
+                let dec1 = e2m1_nibble_to_f32((packed >> 4) & 0x0f) * scale;
+                let col0 = grp * FP4_GROUP + pair * 2;
+                check_val(dec0, row_ref[col0], col0);
+                check_val(dec1, row_ref[col0 + 1], col0 + 1);
+            }
+        }
+    }
+}
+
+fn check_fp4_norm_case(
+    device: &Device,
+    (rows, dim, input_global): (usize, usize, f32),
+    with_residual: bool,
+    write_dense: bool,
+) {
+    const FP4_GROUP: usize = 16;
+    let norm = kernels(0).norm;
+    let elems = rows * dim;
+    let x_host: Vec<f32> = (0..elems)
+        .map(|i| idx_f32((i * 7 + 3) % 29).mul_add(0.11, -1.4))
+        .collect();
+    let r_host: Vec<f32> = (0..elems)
+        .map(|i| idx_f32((i * 5 + 1) % 23).mul_add(0.09, -0.9))
+        .collect();
+    let w_host: Vec<f32> = (0..dim)
+        .map(|i| idx_f32((i * 3 + 2) % 17).mul_add(0.06, 0.4))
+        .collect();
+    let d_x = device.upload(x_host.clone()).expect("x");
+    let d_r = device.upload(r_host.clone()).expect("r");
+    let d_res_out = device.zeros::<f32>(elems).expect("res_out");
+    let d_w = device.upload(w_host.clone()).expect("w");
+    let d_out = device.upload(vec![-99.0f32; elems]).expect("out sentinel");
+    let d_codes = device.zeros::<f4e2m1fnx2>(rows * (dim / 2)).expect("codes");
+    let d_scales = device
+        .zeros::<f8e4m3fn>(rows * (dim / FP4_GROUP))
+        .expect("scales");
+    let qplan = QuantNormPlan {
+        rows,
+        dimension: dim,
+        epsilon: EPSILON,
+        offset: 1.0f32,
+    };
+    run_graph(device, |rec| {
+        norm.fp4(
+            rec,
+            &qplan,
+            (input_global, write_dense),
+            NormFp4Buffers {
+                out: d_out.buffer(),
+                codes: d_codes.operand(),
+                scales: d_scales.operand(),
+                x: d_x.buffer(),
+                weight: d_w.buffer(),
+                residual: with_residual.then_some((d_r.buffer(), d_res_out.buffer())),
+            },
+        )
+    })
+    .expect("core_norm_fp4");
+
+    let norm_src: Vec<f32> = if with_residual {
+        let want_res: Vec<f32> = x_host.iter().zip(&r_host).map(|(a, b)| a + b).collect();
+        let got_res = device.read(&d_res_out).expect("read res_out");
+        assert_close(&got_res, &want_res, PARITY_TOL, "fp4 res_out");
+        want_res
+    } else {
+        x_host
+    };
+    let got_out = device.read(&d_out).expect("read out");
+    let got_codes = device.read(&d_codes).expect("read codes");
+    let got_scales = device.read(&d_scales).expect("read scales");
+    verify_fp4_norm_outputs(
+        (rows, dim, input_global),
+        (with_residual, write_dense),
+        (&norm_src, &w_host),
+        (&got_out, &got_codes, &got_scales),
+    );
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_core_norm_fp4_fused_residual_and_no_dense_parity() {
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    // Vectorized float4 register-cached fast path (dim = 5120).
+    check_fp4_norm_case(&device, (1, 5120, 2.0), false, true);
+    check_fp4_norm_case(&device, (3, 5120, 2.0), true, false);
+    check_fp4_norm_case(&device, (64, 5120, 1.5), true, true);
+    // Scalar fallback (dim = 8208 > NORM_CACHE_VECS * 256 * 4 = 8192).
+    check_fp4_norm_case(&device, (2, 8208, 2.0), true, false);
 }

@@ -1045,19 +1045,21 @@ pub struct NormMaximumBuffers<'a> {
     pub weight: Buffer<'a, f32>,
 }
 
-/// Operands of a normalization that also quantizes to FP4.
+/// Operands of a normalization (optionally fused with residual add) that also quantizes to FP4.
 #[derive(Clone, Copy, Debug)]
 pub struct NormFp4Buffers<'a> {
-    /// `[rows, dimension]`.
+    /// `[rows, dimension]` normalized output (only written when `write_dense` is true).
     pub out: Buffer<'a, f32>,
     /// `[rows, dimension / 2]` code pairs.
     pub codes: Buffer<'a, Fp4Pair>,
     /// `[rows, dimension / group]`.
     pub scales: Buffer<'a, Fp8>,
-    /// `[rows, dimension]`.
+    /// `[rows, dimension]` primary input (left operand of residual add when fused).
     pub x: Buffer<'a, f32>,
     /// `[dimension]`.
     pub weight: Buffer<'a, f32>,
+    /// Optional `(residual_rhs, residual_out)` pair when folding a residual add before normalization.
+    pub residual: Option<(Buffer<'a, f32>, Buffer<'a, f32>)>,
 }
 
 /// Operands of a normalization (optionally fused with residual add) that quantizes to block-128 FP8.
@@ -1128,17 +1130,19 @@ pub trait Norm: Send + Sync {
         Err(unsupported("Norm::maximum"))
     }
 
-    /// `input_global` is the activation's global FP4 scale.
+    /// Normalize `x` (optionally updating `residual_out = x + residual` first) and quantize
+    /// to NVFP4 codes and scales. `input_global` is the activation's global FP4 scale; when
+    /// `write_dense` is false, `buffers.out` is not written.
     /// # Errors
     /// Fails when a buffer disagrees with the plan, or the launch is rejected.
     fn fp4(
         &self,
         recording: &Recording<'_>,
         plan: &QuantNormPlan,
-        input_global: f32,
+        (input_global, write_dense): (f32, bool),
         buffers: NormFp4Buffers<'_>,
     ) -> Result<()> {
-        let _ = (recording, plan, input_global, buffers);
+        let _ = (recording, plan, input_global, write_dense, buffers);
         Err(unsupported("Norm::fp4"))
     }
 
