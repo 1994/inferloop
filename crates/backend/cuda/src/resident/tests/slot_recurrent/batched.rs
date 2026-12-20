@@ -7,7 +7,7 @@ use crate::device::device_error;
 use crate::resident::buffers::cutile;
 use crate::{
     device::CudaDevice,
-    resident::slot_recurrent::{ValueDevice, fused, value_split},
+    resident::slot_batch::recurrent::{ValueDevice, fused, value_split},
 };
 use cutile::prelude::*;
 use infer_cuda_kernels::contract::Recording;

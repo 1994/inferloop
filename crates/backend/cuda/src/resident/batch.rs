@@ -25,7 +25,7 @@ use super::readout::token_readout;
 use super::recurrent_lowering::Lowering as RecurrentLowering;
 use super::recurrent_prefill;
 use super::shaped::StateTensor;
-use super::slot_rope;
+use super::slot_batch::rope;
 #[cfg(test)]
 use super::tests::prefill_demand;
 use super::{
@@ -440,9 +440,7 @@ impl BatchBuilder<'_> {
         if self.record_lanes_attention(scope, node, arena, caches, (metadata, 1))? {
             return Ok(true);
         }
-        if self.table_root.is_some()
-            && slot_rope::record(scope, node, arena, self.weights, metadata)?
-        {
+        if self.table_root.is_some() && rope::record(scope, node, arena, self.weights, metadata)? {
             return Ok(true);
         }
         // Pooled state roots let state nodes record one lane-batched kernel instead of one launch

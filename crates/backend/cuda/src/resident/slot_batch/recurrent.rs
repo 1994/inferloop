@@ -8,15 +8,15 @@
 #[cfg(feature = "cuda-tile")]
 pub use crate::kernel_source::tile::recurrent::slot_recurrent as fused;
 
-use super::recurrent_lowering::Recurrence;
-use super::{
-    ActivationArena, ActivationDtype, ProgramWeights, arena::SlotMemory, batch::States,
-    buffers::buffer, capture::error, shaped::StateTensor,
-};
 use crate::constants::GDN_PROJECTED_INPUTS;
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::Attribute;
+use crate::resident::recurrent_lowering::Recurrence;
+use crate::resident::{
+    ActivationArena, ActivationDtype, ProgramWeights, arena::SlotMemory, batch::States,
+    buffers::buffer, capture::error, shaped::StateTensor,
+};
 use infer_core::Result;
 use infer_core::{Error, TensorId};
 use infer_cuda_kernels::contract::{
@@ -27,10 +27,10 @@ use infer_ir::{TensorNode, TensorOp};
 use std::collections::BTreeMap;
 
 /// Candidate lanes of one slot that the fused kernels cover.
-pub(super) const LANES: usize = 3;
+pub(in crate::resident) const LANES: usize = 3;
 
 /// One slot's verification lanes in the batched arena and their per-lane metadata.
-pub(super) struct SlotLanes<'a> {
+pub(in crate::resident) struct SlotLanes<'a> {
     pub lanes: [usize; LANES],
     pub metadata: [&'a Allocation<i32>; LANES],
 }
@@ -42,26 +42,26 @@ type StagedInputs = Vec<StagedRow>;
 /// Commit views precede their owning batched buffers in drop order. Verification copies
 /// each input once for all slots; commits keep the same per-slot/candidate row layout.
 #[derive(Default)]
-pub(super) struct Staging {
-    pub(super) entries: BTreeMap<(usize, usize), StagedInputs>,
-    pub(super) roots: BTreeMap<(usize, usize), Allocation<f32>>,
+pub(in crate::resident) struct Staging {
+    pub(in crate::resident) entries: BTreeMap<(usize, usize), StagedInputs>,
+    pub(in crate::resident) roots: BTreeMap<(usize, usize), Allocation<f32>>,
 }
 
 impl Staging {
-    pub(super) fn new() -> Self {
+    pub(in crate::resident) fn new() -> Self {
         Self::default()
     }
 
-    pub(super) fn root(&self, index: usize, input: usize) -> Option<&Allocation<f32>> {
+    pub(in crate::resident) fn root(&self, index: usize, input: usize) -> Option<&Allocation<f32>> {
         self.roots.get(&(index, input))
     }
 
-    pub(super) fn get(&self, key: &(usize, usize)) -> Option<&StagedInputs> {
+    pub(in crate::resident) fn get(&self, key: &(usize, usize)) -> Option<&StagedInputs> {
         self.entries.get(key)
     }
 
     /// Preserve every slot's commit input before the arena reuses its allocation.
-    pub(super) fn record_node(
+    pub(in crate::resident) fn record_node(
         &self,
         scope: &Recording<'_>,
         node: &TensorNode,
@@ -96,7 +96,7 @@ impl Staging {
 }
 
 /// Activations a covered node's commit re-reads; weights are read in place.
-pub(super) fn commit_inputs(node: &TensorNode) -> &[TensorId] {
+pub(in crate::resident) fn commit_inputs(node: &TensorNode) -> &[TensorId] {
     match node.op {
         TensorOp::Conv { .. } => &node.inputs[..1],
         _ => &node.inputs[..GDN_PROJECTED_INPUTS],
@@ -105,7 +105,7 @@ pub(super) fn commit_inputs(node: &TensorNode) -> &[TensorId] {
 
 /// Whether a covered node's commit re-reads staged inputs: a replayed delta node commits by
 /// cursor alone.
-pub(super) fn stages(node: &TensorNode, replay: bool) -> bool {
+pub(in crate::resident) fn stages(node: &TensorNode, replay: bool) -> bool {
     covers(node) && !(replay && matches!(node.op, TensorOp::Delta { .. }))
 }
 
@@ -117,7 +117,7 @@ pub(super) fn stages(node: &TensorNode, replay: bool) -> bool {
 /// A narrower graph over the pool's low slots passes the full graph's staging as `shared` and
 /// stages into its leading rows: lanes are slot-major, and only one verification is ever
 /// uncommitted, so the graphs never need their staged rows at the same time.
-pub(super) fn allocate_staging(
+pub(in crate::resident) fn allocate_staging(
     device: &CudaDevice,
     nodes: &[TensorNode],
     arena: &ActivationArena,
@@ -169,7 +169,7 @@ pub(super) fn allocate_staging(
 
 /// Value-dimension block of the fused kernels: one CTA per value head per split. Every
 /// reduction is over the key dimension, so the split changes no summation order.
-pub(super) const fn fused_block(value_dim: usize, split: usize) -> usize {
+pub(in crate::resident) const fn fused_block(value_dim: usize, split: usize) -> usize {
     if split > 1 && value_dim.is_multiple_of(split) {
         value_dim / split
     } else {
@@ -179,12 +179,12 @@ pub(super) const fn fused_block(value_dim: usize, split: usize) -> usize {
 
 /// Device facts used by pooled recurrent launch geometry.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct ValueDevice {
-    pub(super) multiprocessors: u32,
-    pub(super) warp_size: u32,
+pub(in crate::resident) struct ValueDevice {
+    pub(in crate::resident) multiprocessors: u32,
+    pub(in crate::resident) warp_size: u32,
 }
 impl ValueDevice {
-    pub(super) fn new(device: &CudaDevice) -> Result<Self> {
+    pub(in crate::resident) fn new(device: &CudaDevice) -> Result<Self> {
         Ok(Self {
             multiprocessors: device.profile()?.multiprocessors,
             warp_size: device.attribute(Attribute::WarpSize)?,
@@ -199,7 +199,7 @@ impl ValueDevice {
 /// even when the wider tile produces fewer CTAs.
 /// Within that bound, choose the legal grid nearest to `SM / (slots * value_heads)`;
 /// at a tie, prefer covering the full wave.
-pub(super) fn value_split(
+pub(in crate::resident) fn value_split(
     hardware: ValueDevice,
     value_heads: usize,
     value_dim: usize,
@@ -246,14 +246,14 @@ pub(super) fn value_split(
 }
 
 /// Whether `node` is a recurrent state writer the fused verify/commit pair covers.
-pub(super) fn covers(node: &TensorNode) -> bool {
+pub(in crate::resident) fn covers(node: &TensorNode) -> bool {
     node.outputs.len() == 1
         && node.states.len() == 1
         && matches!(Recurrence::of(&node.op), Ok(Some(_)))
 }
 
 /// One lane's row of a slot the arena hands out by slice.
-pub(super) fn row_buffer(
+pub(in crate::resident) fn row_buffer(
     slot: Buffer<'_, f32>,
     lanes: usize,
     lane: usize,
@@ -329,7 +329,7 @@ fn rows_bf16<'a>(
 
 /// Record the outputs of one slot's verification lanes for a covered recurrent node, reading
 /// but never writing the slot's state.
-pub(super) fn record_verify(
+pub(in crate::resident) fn record_verify(
     scope: &Recording<'_>,
     node: &TensorNode,
     arena: &ActivationArena,
@@ -524,7 +524,7 @@ fn lane_metadata<'a>(slot: &SlotLanes<'a>) -> Result<LaneBuffers<'a, i32>> {
     clippy::too_many_arguments,
     reason = "The captured commit node binds scope, geometry, state, lanes and staging explicitly"
 )]
-pub(super) fn record_commit(
+pub(in crate::resident) fn record_commit(
     scope: &Recording<'_>,
     node: &TensorNode,
     arena: &ActivationArena,

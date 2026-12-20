@@ -43,14 +43,6 @@ mod recurrent_lowering;
 pub(crate) mod recurrent_prefill;
 pub(crate) mod shaped;
 pub(crate) mod slot_batch;
-mod slot_commit;
-mod slot_convolution;
-mod slot_recurrent;
-mod slot_replay;
-mod slot_rope;
-mod slot_states;
-mod slot_verify;
-mod slot_verify_attention;
 mod small_gemm;
 
 pub use arena::{ActivationArena, ActivationDtype};

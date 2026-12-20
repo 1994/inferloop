@@ -1,15 +1,14 @@
 //! Read-only three-candidate convolution verification across the pool's slot axis.
 use super::{
-    ActivationArena, ActivationDtype, ProgramWeights,
-    arena::SlotMemory,
-    buffers::buffer,
-    capture::error,
-    shaped::StateTensor,
-    slot_recurrent::{LANES, Staging, covers},
-    slot_states::VerifyBatch,
+    recurrent::{LANES, Staging, covers},
+    states::VerifyBatch,
 };
 use crate::constants::METADATA_FIELDS;
 use crate::kernel_source::runtime::Allocation;
+use crate::resident::{
+    ActivationArena, ActivationDtype, ProgramWeights, arena::SlotMemory, buffers::buffer,
+    capture::error, shaped::StateTensor,
+};
 use infer_core::Result;
 use infer_cuda_kernels::contract::{
     CONV_HISTORY, ConvBf16Buffers, ConvBuffers, ConvKernel, Recording,
@@ -20,7 +19,7 @@ use std::cell::Cell;
 
 /// Record pooled convolution verification while staging `node.inputs[0]` inline for commit.
 /// Returns `Ok(true)` only when both the verify kernel and inline staging were recorded.
-pub(super) fn record_staged(
+pub(in crate::resident) fn record_staged(
     scope: &Recording<'_>,
     node: &TensorNode,
     arena: &ActivationArena,
@@ -141,7 +140,7 @@ fn record_staged_bf16(
 }
 
 /// Preserve the original four-tap expression and leave accepted-prefix mutation to commit.
-pub(super) fn record(
+pub(in crate::resident) fn record(
     scope: &Recording<'_>,
     node: &TensorNode,
     arena: &ActivationArena,

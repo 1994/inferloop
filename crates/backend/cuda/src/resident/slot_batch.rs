@@ -2,6 +2,15 @@
 //! decode graph whose lane `i` is baked onto slot `i`. A sequence binds a slot by
 //! device-copying its covered state rows in, then every leased sequence advances
 //! through a single graph replay per step.
+mod commit;
+pub(in crate::resident) mod convolution;
+pub(in crate::resident) mod recurrent;
+pub(in crate::resident) mod replay;
+pub(in crate::resident) mod rope;
+pub(in crate::resident) mod states;
+pub(in crate::resident) mod verify;
+mod verify_attention;
+
 use super::attention_decode;
 use super::attention_lanes;
 use super::batch;
@@ -10,10 +19,6 @@ use super::planning::capacity;
 use super::planning::metadata;
 use super::program;
 use super::ragged_program::RaggedStateBinding;
-use super::slot_recurrent;
-use super::slot_replay;
-use super::slot_states;
-use super::slot_verify;
 use super::{
     batch::{BatchOutput, LaneReadout, SlotDecodeGraph, SlotLane, States},
     buffers::RowMajor,
@@ -21,8 +26,6 @@ use super::{
     narrow_kv::{self, KvLayout, KvState, KvStore, NarrowCaches, NarrowElement, NarrowState},
     program::ProgramWeights,
     shaped::{Shaped, StateTensor},
-    slot_states::SlotStates,
-    slot_verify::{SlotVerifyGraph, SlotVerifyLane},
 };
 use crate::constants::F32_BYTES;
 use crate::constants::KV_BLOCK_TOKENS;
@@ -44,10 +47,12 @@ use infer_ir::{DataflowGraph, StateKind, TensorStorage};
 use infer_state::blocks::BlockLease;
 use infer_state::cache::EvictionPolicy;
 use infer_state::kv::{KvCacheConfig, KvPages, KvPrefix};
+use states::SlotStates;
 #[cfg(test)]
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::iter::successors;
+use verify::{SlotVerifyGraph, SlotVerifyLane};
 
 /// Widest plain-decode rung; above it the full-width graph's batched state kernels win.
 const MAX_NARROW_DECODE_SLOTS: usize = 4;
@@ -62,7 +67,7 @@ pub fn narrow_widths(graph: &DataflowGraph, width: usize, verify: usize) -> Vec<
             .take_while(|&slots| slots <= MAX_NARROW_DECODE_SLOTS && slots < width)
             .collect();
     }
-    if !slot_verify::fused_recurrent(graph, verify) {
+    if !verify::fused_recurrent(graph, verify) {
         return Vec::new();
     }
     successors(Some(1usize), |slots| slots.checked_mul(2))
@@ -620,8 +625,8 @@ pub struct SlotPool {
 
 impl SlotPool {
     pub(crate) fn parameter_bytes(graph: &DataflowGraph, verify: usize) -> Result<u64> {
-        if slot_verify::fused_recurrent(graph, verify) {
-            slot_states::parameter_bytes(&graph.nodes)
+        if verify::fused_recurrent(graph, verify) {
+            states::parameter_bytes(&graph.nodes)
         } else {
             Ok(0)
         }
@@ -657,7 +662,7 @@ impl SlotPool {
         slots: usize,
         verify: usize,
     ) -> Result<u64> {
-        let fused = slot_verify::fused_recurrent(graph, verify);
+        let fused = verify::fused_recurrent(graph, verify);
         if fused {
             Self::checkpoint_rollback_bytes(graph, weights, slots, verify, true)
         } else {
@@ -672,7 +677,7 @@ impl SlotPool {
         verify: usize,
         fused: bool,
     ) -> Result<u64> {
-        let ids = slot_verify::checkpoint_state_ids(graph, fused);
+        let ids = verify::checkpoint_state_ids(graph, fused);
         if ids.is_empty() {
             return Ok(0);
         }
@@ -698,14 +703,14 @@ impl SlotPool {
         verify: usize,
     ) -> Result<u64> {
         // Staging holds F32 activation rows; snapshots copy each state at its storage.
-        let fused = slot_verify::fused_recurrent(graph, verify);
+        let fused = verify::fused_recurrent(graph, verify);
         let snapshots = Self::checkpoint_rollback_bytes(graph, weights, width, verify, fused)?;
         if !fused {
             return Ok(snapshots);
         }
-        let replay = slot_replay::replays(&graph.nodes, verify);
+        let replay = replay::replays(&graph.nodes, verify);
         let rings = if replay {
-            slot_replay::ring_bytes(&graph.nodes, width, verify)?
+            replay::ring_bytes(&graph.nodes, width, verify)?
         } else {
             0
         };
@@ -713,9 +718,9 @@ impl SlotPool {
         for node in graph
             .nodes
             .iter()
-            .filter(|node| slot_recurrent::stages(node, replay))
+            .filter(|node| recurrent::stages(node, replay))
         {
-            for id in slot_recurrent::commit_inputs(node) {
+            for id in recurrent::commit_inputs(node) {
                 let spec = graph
                     .tensors
                     .iter()

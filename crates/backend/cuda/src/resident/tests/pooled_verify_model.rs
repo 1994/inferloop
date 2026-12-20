@@ -3,7 +3,11 @@ use crate::tuning::pool_dense;
 use crate::{
     device::CudaDevice,
     loading::{LoadOptions, LoadedModel},
-    resident::{DeviceProgram, attention_decode::pooled, slot_batch::SlotPool, slot_convolution},
+    resident::{
+        DeviceProgram,
+        attention_decode::pooled,
+        slot_batch::{SlotPool, convolution},
+    },
 };
 use infer_core::{Error, ModelId, Result};
 use infer_model_providers::default_registry;
@@ -20,7 +24,7 @@ impl Operation {
     fn builds(self) -> usize {
         match self {
             Self::Attention => pooled::builds(),
-            Self::Convolution => slot_convolution::builds(),
+            Self::Convolution => convolution::builds(),
             Self::Dense => super::super::pool_gemv::captures(),
         }
     }
@@ -29,7 +33,7 @@ impl Operation {
         let build = || loaded.slot_pool(width, 64, Some(width * 64));
         match self {
             Self::Attention => pooled::with_row_reference(build),
-            Self::Convolution => slot_convolution::with_row_reference(build),
+            Self::Convolution => convolution::with_row_reference(build),
             Self::Dense => pool_dense::with_private_reference(build),
         }
     }

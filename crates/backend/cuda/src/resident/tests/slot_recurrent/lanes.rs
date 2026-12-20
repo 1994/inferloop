@@ -8,8 +8,8 @@ use crate::{
     constants::CONV_KERNEL_TILE,
     device::CudaDevice,
     resident::{
-        slot_convolution::kernels as convolution,
-        slot_recurrent::{ValueDevice, fused, value_split},
+        slot_batch::convolution::kernels as convolution,
+        slot_batch::recurrent::{ValueDevice, fused, value_split},
     },
 };
 use cutile::prelude::*;

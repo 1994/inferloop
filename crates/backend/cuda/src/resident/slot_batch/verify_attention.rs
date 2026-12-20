@@ -1,5 +1,8 @@
 //! One KV read serves the three verification candidates of each pool slot.
-use super::{
+use super::recurrent::row_buffer;
+use crate::constants::{KV_BLOCK_TOKENS, METADATA_FIELDS};
+use crate::kernel_source::runtime::Allocation;
+use crate::resident::{
     ActivationArena, ActivationDtype,
     attention_decode::{
         VERIFY_LANES,
@@ -11,10 +14,7 @@ use super::{
     capture::sparse_attention::sparse_plan,
     capture::{Capture, CaptureMode, error},
     narrow_kv::{NarrowCaches, NarrowState},
-    slot_recurrent::row_buffer,
 };
-use crate::constants::{KV_BLOCK_TOKENS, METADATA_FIELDS};
-use crate::kernel_source::runtime::Allocation;
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{
     AppendBf16Buffers, AppendBuffers, Attention, Bf16, Buffer, DecodePlan, KvCache,
