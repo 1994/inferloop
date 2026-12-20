@@ -1304,13 +1304,13 @@ impl Recurrent for FatbinRecurrent {
                 buffers.beta,
                 buffers.alpha,
             ),
-            (
-                buffers.decay,
-                buffers.bias,
-                buffers.header,
-                buffers.row_meta,
-                buffers.batch_info,
-            ),
+            RaggedDeltaAux {
+                decay: buffers.decay,
+                bias: buffers.bias,
+                header: buffers.header,
+                row_meta: buffers.row_meta,
+                batch_info: buffers.batch_info,
+            },
             "rec_delta_ragged",
         )
     }
@@ -1331,13 +1331,13 @@ impl Recurrent for FatbinRecurrent {
                 buffers.beta,
                 buffers.alpha,
             ),
-            (
-                buffers.decay,
-                buffers.bias,
-                buffers.header,
-                buffers.row_meta,
-                buffers.batch_info,
-            ),
+            RaggedDeltaAux {
+                decay: buffers.decay,
+                bias: buffers.bias,
+                header: buffers.header,
+                row_meta: buffers.row_meta,
+                batch_info: buffers.batch_info,
+            },
             "rec_delta_ragged_bf16",
         )
     }
@@ -2219,15 +2219,16 @@ impl FatbinRecurrent {
             Buffer<'_, T>,
             Buffer<'_, T>,
         ),
-        (decay, bias, header, row_meta, batch_info): (
-            Buffer<'_, f32>,
-            Buffer<'_, f32>,
-            Buffer<'_, i32>,
-            Buffer<'_, i32>,
-            Buffer<'_, i32>,
-        ),
+        aux: RaggedDeltaAux<'_>,
         symbol: &'static str,
     ) -> Result<()> {
+        let RaggedDeltaAux {
+            decay,
+            bias,
+            header,
+            row_meta,
+            batch_info,
+        } = aux;
         let RaggedDeltaPlan {
             key_heads: kh,
             value_heads: vh,
@@ -2292,6 +2293,14 @@ impl FatbinRecurrent {
             ],
         )
     }
+}
+
+struct RaggedDeltaAux<'a> {
+    decay: Buffer<'a, f32>,
+    bias: Buffer<'a, f32>,
+    header: Buffer<'a, i32>,
+    row_meta: Buffer<'a, i32>,
+    batch_info: Buffer<'a, i32>,
 }
 
 fn validate_ragged_delta_plan(

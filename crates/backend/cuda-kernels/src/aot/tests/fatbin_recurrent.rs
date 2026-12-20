@@ -1559,7 +1559,7 @@ fn upload_ragged_fixture(device: &Device) -> RaggedFixture {
         (2usize, 5usize, 3usize, RAGGED_ROLE_VERIFY),
     ];
     let header = device.upload(vec![0i32, 3, 12, 8]).expect("header");
-    let mut row_meta = vec![0i32, -1, -1, -1].repeat(RAGGED_TEST_ROWS);
+    let mut row_meta = [0i32, -1, -1, -1].repeat(RAGGED_TEST_ROWS);
     let mut batch_info = vec![0i32; RAGGED_TEST_MAX_SEGS * META_FIELDS];
     for (seg_idx, &(slot, q_start, q_len, role)) in segments.iter().enumerate() {
         let b = seg_idx * META_FIELDS;
@@ -1623,7 +1623,45 @@ fn check_conv_ragged_case(device: &Device, fixture: &RaggedFixture, use_bf16: bo
         max_segments: RAGGED_TEST_MAX_SEGS,
     };
 
-    let actual_out = if use_bf16 {
+    let actual_out = launch_conv_ragged(
+        device,
+        rec,
+        &plan,
+        fixture,
+        (&h0, &h1, &h2, &weight_dev),
+        &input_raw,
+        use_bf16,
+    );
+    verify_conv_ragged_result(
+        fixture,
+        CHANNELS,
+        (&init_hist, &weights_host, &input_ref),
+        &actual_out,
+        (
+            &device.read(&h0).expect("read h0"),
+            &device.read(&h1).expect("read h1"),
+            &device.read(&h2).expect("read h2"),
+        ),
+        use_bf16,
+    );
+}
+
+fn launch_conv_ragged(
+    device: &Device,
+    rec: &dyn Recurrent,
+    plan: &RaggedConvPlan,
+    fixture: &RaggedFixture,
+    (h0, h1, h2, weight_dev): (
+        &Allocation<f32>,
+        &Allocation<f32>,
+        &Allocation<f32>,
+        &Allocation<f32>,
+    ),
+    input_raw: &[f32],
+    use_bf16: bool,
+) -> Vec<f32> {
+    let total = plan.rows * plan.channels;
+    if use_bf16 {
         let in_bf16 = device
             .upload(
                 input_raw
@@ -1634,12 +1672,12 @@ fn check_conv_ragged_case(device: &Device, fixture: &RaggedFixture, use_bf16: bo
             )
             .expect("in_bf16");
         let out_bf16 = device
-            .upload(vec![bf16::from_f32(-9.0); RAGGED_TEST_ROWS * CHANNELS])
+            .upload(vec![bf16::from_f32(-9.0); total])
             .expect("out_bf16");
         run_graph(device, |scope| {
             rec.conv_ragged_bf16(
                 scope,
-                &plan,
+                plan,
                 &RaggedConvBf16Buffers {
                     output: out_bf16.bf16_buffer(),
                     history: [h0.buffer(), h1.buffer(), h2.buffer()],
@@ -1654,14 +1692,12 @@ fn check_conv_ragged_case(device: &Device, fixture: &RaggedFixture, use_bf16: bo
         .expect("conv_ragged_bf16");
         bf16_to_f32(&device.read(&out_bf16).expect("read out_bf16"))
     } else {
-        let in_f32 = device.upload(input_raw).expect("in_f32");
-        let out_f32 = device
-            .upload(vec![-9.0f32; RAGGED_TEST_ROWS * CHANNELS])
-            .expect("out_f32");
+        let in_f32 = device.upload(input_raw.to_vec()).expect("in_f32");
+        let out_f32 = device.upload(vec![-9.0f32; total]).expect("out_f32");
         run_graph(device, |scope| {
             rec.conv_ragged(
                 scope,
-                &plan,
+                plan,
                 &RaggedConvBuffers {
                     output: out_f32.buffer(),
                     history: [h0.buffer(), h1.buffer(), h2.buffer()],
@@ -1675,20 +1711,7 @@ fn check_conv_ragged_case(device: &Device, fixture: &RaggedFixture, use_bf16: bo
         })
         .expect("conv_ragged");
         device.read(&out_f32).expect("read out_f32")
-    };
-
-    verify_conv_ragged_result(
-        fixture,
-        CHANNELS,
-        (&init_hist, &weights_host, &input_ref),
-        &actual_out,
-        (
-            &device.read(&h0).expect("read h0"),
-            &device.read(&h1).expect("read h1"),
-            &device.read(&h2).expect("read h2"),
-        ),
-        use_bf16,
-    );
+    }
 }
 
 fn verify_conv_ragged_result(
