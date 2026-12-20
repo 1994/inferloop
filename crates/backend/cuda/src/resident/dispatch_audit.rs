@@ -354,10 +354,10 @@ fn sparse_cells(node: &TensorNode, weights: &ProgramWeights, phase: Phase) -> Op
     })
 }
 
-/// Whether load-time measurement chooses the prefill of `node`: FP8 caches are measured against
-/// their SIMT ladder or the canonical prefill, which may reject `FlashInfer`.
+/// Whether load-time measurement chooses the prefill of `node`: FP8 and NVFP4 caches are
+/// measured against their SIMT ladder or the canonical prefill, which may reject `FlashInfer`.
 fn measured_prefill(node: &TensorNode, weights: &ProgramWeights) -> bool {
-    node.states.first().is_some_and(|id| weights.fp8_kv(id))
+    node.states.first().is_some_and(|id| weights.paged_kv(id))
 }
 
 /// The dense matrix-vector cell, when `weight` is dense and wide enough for its vector loads.

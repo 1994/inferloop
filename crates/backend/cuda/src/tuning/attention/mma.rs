@@ -244,9 +244,11 @@ fn prepared_shapes(
                     window.unwrap_or(0),
                 )
             {
-                let fp8 = node.states.first().is_some_and(|id| weights.fp8_kv(id));
+                // NVFP4 pages are staged as FP8 for the same paged kernels, so they are
+                // measured with the FP8 fixtures; the FP16 profile reads FP8 pages only.
+                let fp8 = node.states.first().is_some_and(|id| weights.paged_kv(id));
                 let f16_eligible = target_f16
-                    && fp8
+                    && node.states.first().is_some_and(|id| weights.fp8_kv(id))
                     && f16::supported(
                         architecture,
                         query_heads,
