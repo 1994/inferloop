@@ -491,6 +491,52 @@ extern "C" __global__ void proj_embedding_batch_bf16(
     }
 }
 
+extern "C" __global__ void proj_embedding_ragged(
+    float* out,
+    const __nv_bfloat16* weight,
+    const int* row_meta,
+    int rows,
+    int dim
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r = blockIdx.y;
+    if (r >= rows || c >= dim) {
+        return;
+    }
+    const size_t out_idx = static_cast<size_t>(r) * dim + c;
+    const int meta_base = r * 4;
+    const int token = row_meta[meta_base];
+    const int pos = row_meta[meta_base + 2];
+    if (pos < 0 || token < 0) {
+        out[out_idx] = 0.0f;
+    } else {
+        out[out_idx] = __bfloat162float(weight[static_cast<size_t>(token) * dim + c]);
+    }
+}
+
+extern "C" __global__ void proj_embedding_ragged_bf16(
+    __nv_bfloat16* out,
+    const __nv_bfloat16* weight,
+    const int* row_meta,
+    int rows,
+    int dim
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r = blockIdx.y;
+    if (r >= rows || c >= dim) {
+        return;
+    }
+    const size_t out_idx = static_cast<size_t>(r) * dim + c;
+    const int meta_base = r * 4;
+    const int token = row_meta[meta_base];
+    const int pos = row_meta[meta_base + 2];
+    if (pos < 0 || token < 0) {
+        out[out_idx] = __float2bfloat16(0.0f);
+    } else {
+        out[out_idx] = weight[static_cast<size_t>(token) * dim + c];
+    }
+}
+
 extern "C" __global__ void proj_last_rows(
     float* out,
     const float* rows_buf,

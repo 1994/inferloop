@@ -1,5 +1,6 @@
 //! Fused per-head RMS normalization + rotary position embedding dispatch.
 use super::buffers::buffer;
+use super::ragged_batch::RAGGED_META_STRIDE;
 #[cfg(test)]
 use super::tests::prefill_demand;
 use super::{ActivationArena, ActivationDtype, ProgramWeights, capture::error};
@@ -144,6 +145,51 @@ pub(super) fn record_prompt(
         )?;
     }
     Ok(Some(consumed))
+}
+
+/// Record a ragged fused `Norm -> RoPE` run when eligible, returning the number of nodes
+/// consumed. `rope_meta` must point at the position field of each `RAGGED_META_STRIDE` row
+/// metadata entry (`row_meta[RAGGED_META_POSITION_OFFSET..]`).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "Wired into CudaExecutor in A1-4 (#508)")
+)]
+pub(super) fn record_ragged(
+    scope: &Recording<'_>,
+    (index, graph): (usize, &DataflowGraph),
+    arena: &ActivationArena,
+    weights: &ProgramWeights,
+    rope_meta: Buffer<'_, i32>,
+) -> Result<Option<usize>> {
+    let Some(fused) = FusedRun::at(graph, index) else {
+        return Ok(None);
+    };
+    let FusedRun::NormRope(run) = &fused else {
+        return Ok(None);
+    };
+    if !run.pairs.iter().all(|pair| {
+        !weights.constants.contains_key(&pair.input)
+            && weights.rope_frequencies.contains_key(&pair.rope)
+            && pair.head_dim <= NORM_ROPE_MAX_HEAD_DIM
+    }) {
+        return Ok(None);
+    }
+    let lanes = arena.lanes();
+    let mode = RopeMode::Pooled {
+        fields: RAGGED_META_STRIDE,
+    };
+    for pair in &run.pairs {
+        record_pair(
+            scope,
+            pair,
+            arena,
+            weights,
+            mode,
+            rope_meta,
+            lanes * pair.heads,
+        )?;
+    }
+    Ok(Some(fused.nodes()))
 }
 
 /// Record a single-lane flat decode fused `Norm -> Rope` run when eligible, returning how many

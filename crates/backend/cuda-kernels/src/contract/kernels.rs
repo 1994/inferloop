@@ -363,6 +363,40 @@ pub trait Projection: Send + Sync {
         Err(unsupported("Projection::embedding_batch"))
     }
 
+    /// Gather ragged embedding rows into F32 output using `[token_id, slot_id, position, role]`.
+    ///
+    /// Rows with a negative state position write zeros.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn embedding_ragged(
+        &self,
+        recording: &Recording<'_>,
+        plan: &EmbeddingBatchPlan,
+        out: Buffer<'_, f32>,
+        weight: Buffer<'_, Bf16>,
+        row_meta: Buffer<'_, i32>,
+    ) -> Result<()> {
+        let _ = (recording, plan, out, weight, row_meta);
+        Err(unsupported("Projection::embedding_ragged"))
+    }
+
+    /// Gather ragged embedding rows into BF16 output using `[token_id, slot_id, position, role]`.
+    ///
+    /// Rows with a negative state position write zeros.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn embedding_ragged_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &EmbeddingBatchPlan,
+        out: Buffer<'_, Bf16>,
+        weight: Buffer<'_, Bf16>,
+        row_meta: Buffer<'_, i32>,
+    ) -> Result<()> {
+        let _ = (recording, plan, out, weight, row_meta);
+        Err(unsupported("Projection::embedding_ragged_bf16"))
+    }
+
     /// Dense BF16×BF16 projection with BF16 output.
     /// # Errors
     /// Fails when a buffer disagrees with the plan, or the launch is rejected.
