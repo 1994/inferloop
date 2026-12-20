@@ -1562,6 +1562,47 @@ fn allocate_nvfp4_workspace(
     Ok(nvfp4)
 }
 
+fn warm_delegated(
+    delegated: &mut CublasSupport,
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+    buckets: &[usize],
+) {
+    if !delegated.is_enabled() {
+        return;
+    }
+    let has_experts = !weights.expert_banks.is_empty();
+    let bf16_out = weights.activation_dtype == ActivationDtype::Bf16;
+    let logits_weight = graph
+        .logits
+        .and_then(|logits_id| {
+            graph
+                .nodes
+                .iter()
+                .find(|node| node.op == TensorOp::Linear && node.outputs.contains(&logits_id))
+        })
+        .and_then(|node| node.inputs.get(1).copied());
+    for (id, weight) in &weights.projections {
+        if Some(*id) == logits_weight {
+            continue;
+        }
+        let Some(dense) = weight.dense() else {
+            continue;
+        };
+        let [rows, columns] = dense.shape();
+        for &width in buckets {
+            let warmed = if bf16_out {
+                delegated.warm_bf16_for(width, dense, rows, columns, has_experts)
+            } else {
+                delegated.warm_for(width, dense, rows, columns, has_experts)
+            };
+            if let Err(err) = warmed {
+                tracing::debug!(target: "infer::tuning", %err, width, "cuBLASLt warmup skipped");
+            }
+        }
+    }
+}
+
 impl RaggedProgram {
     /// Capture static ragged CUDA Graphs for every bucket in `config.buckets`.
     ///
@@ -1590,6 +1631,7 @@ impl RaggedProgram {
         let partials = allocate_partials(device, graph, weights, layout.max_bucket)?;
         let (mma, attn_bridge) = allocate_attention_support(device, weights, layout, attn)?;
         let mut delegated = CublasSupport::new(device);
+        warm_delegated(&mut delegated, graph, weights, &config.buckets);
         let readout_hidden_len = config
             .max_readouts
             .checked_mul(config.hidden)

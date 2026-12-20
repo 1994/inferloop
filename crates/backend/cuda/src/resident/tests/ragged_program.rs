@@ -400,9 +400,13 @@ fn append_mlp_block(
     weights: &mut ProgramWeights,
     ids: &mut IdGen,
     input: TensorId,
-    salt: usize,
+    (prefix, salt): (&str, usize),
 ) -> Result<TensorId> {
-    let normed = add_norm(device, graph, weights, ids, input, ("mlp_norm", salt))?;
+    let norm_slot = format!("{prefix}_mlp_norm");
+    let gate_slot = format!("{prefix}_wgate");
+    let up_slot = format!("{prefix}_wup");
+    let down_slot = format!("{prefix}_wdown");
+    let normed = add_norm(device, graph, weights, ids, input, (&norm_slot, salt))?;
     let gate = add_linear(
         device,
         graph,
@@ -410,7 +414,7 @@ fn append_mlp_block(
         ids,
         normed,
         (MLP_DIM, HIDDEN),
-        ("wgate", salt + 1),
+        (&gate_slot, salt + 1),
     )?;
     let up = add_linear(
         device,
@@ -419,7 +423,7 @@ fn append_mlp_block(
         ids,
         normed,
         (MLP_DIM, HIDDEN),
-        ("wup", salt + 2),
+        (&up_slot, salt + 2),
     )?;
     let act = push_act(graph, ids.next_t(), MLP_DIM)?;
     let prod = push_act(graph, ids.next_t(), MLP_DIM)?;
@@ -446,7 +450,7 @@ fn append_mlp_block(
         ids,
         prod,
         (HIDDEN, MLP_DIM),
-        ("wdown", salt + 3),
+        (&down_slot, salt + 3),
     )?;
     let out = push_act(graph, ids.next_t(), HIDDEN)?;
     push_node(
@@ -618,7 +622,8 @@ fn build_fixture(
     let (mut cur, conv_state_id, delta_state_id) = if hybrid {
         let (gdn, conv_id, delta_id) =
             append_gdn_block(device, &mut graph, &mut weights, &mut ids, h0, 10)?;
-        let after_mlp = append_mlp_block(device, &mut graph, &mut weights, &mut ids, gdn, 20)?;
+        let after_mlp =
+            append_mlp_block(device, &mut graph, &mut weights, &mut ids, gdn, ("l0", 20))?;
         (after_mlp, Some(conv_id), Some(delta_id))
     } else {
         (h0, None, None)
@@ -631,7 +636,7 @@ fn build_fixture(
         cur,
         (kv_scales, 30),
     )?;
-    cur = append_mlp_block(device, &mut graph, &mut weights, &mut ids, attn, 40)?;
+    cur = append_mlp_block(device, &mut graph, &mut weights, &mut ids, attn, ("l1", 40))?;
     let hidden_out = add_norm(
         device,
         &mut graph,
