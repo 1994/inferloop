@@ -1,7 +1,7 @@
 use super::CudaBackend;
 use crate::executor::{CudaTicket, validation::check_program};
 use crate::features;
-use crate::resident::profile::TIMING_VARIANTS;
+use crate::resident::planning::profile::TIMING_VARIANTS;
 use infer_core::{Error, Result, StateId};
 use infer_ir::ExecutableEncoding::GroupedInt;
 use infer_ir::{

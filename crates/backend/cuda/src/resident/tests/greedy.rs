@@ -1,4 +1,4 @@
-use super::super::greedy::*;
+use super::super::readout::greedy::*;
 use crate::device::{CudaDevice, device_error};
 use cutile::prelude::DeviceOp;
 use infer_core::Result;

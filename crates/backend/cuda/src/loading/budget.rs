@@ -12,11 +12,11 @@ use crate::kernel_source::runtime::bf16;
 use crate::mlp::ProjectionWeight;
 use crate::resident::arena::ActivationArena;
 use crate::resident::attention_mma::node_eligible;
-use crate::resident::capacity::for_model;
 use crate::resident::fusion_batch;
 use crate::resident::fusion_batch::required_bytes;
-use crate::resident::greedy::TILE_SEARCH;
-use crate::resident::prompt_logits;
+use crate::resident::planning::capacity::for_model;
+use crate::resident::readout::greedy::TILE_SEARCH;
+use crate::resident::readout::prompt_logits;
 use crate::resident::recurrent_prefill::required_bytes as recurrent_prefill_required_bytes;
 use crate::resident::slot_batch::SlotPool;
 use crate::resident::slot_batch::narrow_widths;
@@ -1130,7 +1130,7 @@ pub(super) fn program_price(
 /// normalized rows per lane, except where batched prompt fusion covers the prompt graph and only
 /// decode and verification lanes keep their own.
 /// Prompt-graph scratch one program allocates once and shares across its sequences
-/// (`resident::prompt_scratch`): per prompt width, the arena with its one logits row
+/// (`resident::planning::prompt_scratch`): per prompt width, the arena with its one logits row
 /// (`prompt_logits`), the chunked recurrent workspace and the fusion workspace.
 pub(super) fn prompt_scratch_bytes(
     graph: &DataflowGraph,

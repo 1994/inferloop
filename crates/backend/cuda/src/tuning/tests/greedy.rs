@@ -8,7 +8,7 @@ use crate::tuning::scope::DeviceScope;
 use crate::tuning::search::{self, Evidence};
 use crate::{
     device::{CudaDevice, device_error},
-    resident::greedy::TILE_SEARCH,
+    resident::readout::greedy::TILE_SEARCH,
 };
 use infer_core::{Error, Result};
 

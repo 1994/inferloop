@@ -1,9 +1,9 @@
 //! Device sampling decisions for verify, draft and decode lanes: draws and one-hot verification read
 //! only a token and a status per lane instead of the lane's logits.
-use super::batch::BatchOutput;
-use super::buffers::buffer;
 use crate::device::{CudaDevice, PinnedUpload, ReadbackSource, Readbacks};
 use crate::kernel_source::runtime::{Allocation, Graph};
+use crate::resident::batch::BatchOutput;
+use crate::resident::buffers::buffer;
 use infer_core::{Error, ErrorCode, Result};
 use infer_cuda_kernels::contract::SamplePlan;
 use infer_kernel_api::abi::{SAMPLE_RESULT_WORDS, SampleMode, SampleRow, SampleStatus};
@@ -17,7 +17,7 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// One `sample_rows` launch over a slot graph's logits, with its parameters and results.
-pub(super) struct SampleReadout {
+pub(in crate::resident) struct SampleReadout {
     // The graph is destroyed before every buffer it references.
     graph: Graph,
     params: Allocation<u32>,
@@ -34,7 +34,7 @@ impl SampleReadout {
     /// does not provide device sampling.
     /// # Errors
     /// Rejects an empty or ragged logits layout and fails as allocation or capture does.
-    pub(super) fn new(
+    pub(in crate::resident) fn new(
         device: &CudaDevice,
         logits: &Allocation<f32>,
         rows: usize,
@@ -87,7 +87,7 @@ impl SampleReadout {
     /// Lanes past `rows` and lanes `active` rejects are skipped.
     /// # Errors
     /// Rejects more rows than the launch covers and fails as the upload does.
-    pub(super) fn upload(
+    pub(in crate::resident) fn upload(
         &mut self,
         device: &CudaDevice,
         rows: &[SampleRow],
@@ -106,7 +106,7 @@ impl SampleReadout {
     }
 
     /// The graph to replay after the slot graph, its result owner and the results tensor.
-    pub(super) fn tail(&mut self) -> (&Graph, &mut Readbacks<u32>, Allocation<u32>) {
+    pub(in crate::resident) fn tail(&mut self) -> (&Graph, &mut Readbacks<u32>, Allocation<u32>) {
         #[cfg(test)]
         SAMPLED_ROUNDS.fetch_add(1, Ordering::AcqRel);
         (&self.graph, &mut self.readbacks, self.results.clone())
@@ -116,7 +116,7 @@ impl SampleReadout {
     /// `active` rejects, leaves the decision to the host.
     /// # Errors
     /// Rejects a short result buffer, an unknown status and a token outside the vocabulary.
-    pub(super) fn decisions(
+    pub(in crate::resident) fn decisions(
         &self,
         rows: &[SampleRow],
         words: &[u32],
@@ -162,7 +162,7 @@ impl SampleReadout {
 /// the replay, so the staging that replay prepared serves the copy. Other pairs get no logits.
 /// # Errors
 /// Rejects a short readback and fails as the copy does.
-pub(super) async fn host_rows(
+pub(in crate::resident) async fn host_rows(
     device: &CudaDevice,
     readbacks: &mut Readbacks,
     read: Vec<Vec<f32>>,

@@ -1,17 +1,17 @@
 //! Cross-sequence target verification with per-slot recurrent rollback.
 use super::batch;
 use super::batch_projection;
-use super::exact_lm_head::{ExactLmHeadIndex, matches_hidden_lm_head};
 use super::nvfp4_gemm;
 use super::prefill_projection::{self, record_fused_norm};
-use super::sample_readout::{SampleReadout, host_rows};
+use super::readout::exact_lm_head::{ExactLmHeadIndex, matches_hidden_lm_head};
+use super::readout::sample_readout::{SampleReadout, host_rows};
+use super::readout::token_readout;
 use super::slot_convolution;
 use super::slot_recurrent;
 use super::slot_recurrent::ValueDevice;
 use super::slot_replay::{self, ReplayLog, ReplayRings};
 use super::slot_rope;
 use super::slot_states;
-use super::token_readout;
 use super::{
     ActivationArena, ProgramWeights,
     batch::{
@@ -21,7 +21,7 @@ use super::{
     buffers::buffer,
     capture::{Capture, CaptureMode, error},
     narrow_kv::NarrowCaches,
-    profile,
+    planning::profile,
     slot_commit::CapturedCommit,
 };
 use crate::constants::INACTIVE_LANE_STATE_POSITION;

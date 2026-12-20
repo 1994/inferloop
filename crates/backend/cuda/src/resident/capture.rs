@@ -4,7 +4,7 @@ use super::narrow_kv;
 use super::norm_lowering::layout;
 use super::norm_rope;
 use super::nvfp4_gemm;
-use super::profile;
+use super::planning::profile;
 use super::program;
 use super::projection_lowering::{Format, Lowering, Mode, lower};
 #[cfg(test)]

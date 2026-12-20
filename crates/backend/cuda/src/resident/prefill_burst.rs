@@ -7,12 +7,12 @@
 use super::attention_decode;
 use super::batch;
 use super::batch::{BatchBuilder, States};
-use super::metadata;
 use super::narrow_kv::NarrowCaches;
 use super::nvfp4_gemm;
-use super::profile;
+use super::planning::metadata;
+use super::planning::profile;
+use super::planning::prompt_scratch::{Partials, PromptScratch};
 use super::program;
-use super::prompt_scratch::{Partials, PromptScratch};
 use super::recurrent_prefill;
 use super::{ActivationArena, ProgramWeights};
 use crate::constants::METADATA_FIELDS;

@@ -5,9 +5,9 @@
 use super::attention_decode;
 use super::attention_lanes;
 use super::batch;
-use super::capacity;
-use super::metadata;
 use super::nvfp4_gemm;
+use super::planning::capacity;
+use super::planning::metadata;
 use super::program;
 use super::ragged_program::RaggedStateBinding;
 use super::slot_recurrent;

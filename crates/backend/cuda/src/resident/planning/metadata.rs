@@ -4,11 +4,11 @@ use crate::device::CudaDevice;
 use crate::kernel_source::runtime::Allocation;
 use infer_core::Result;
 
-pub(super) use crate::kernel_source::ops::{update_metadata as update, update_rotary};
+pub(in crate::resident) use crate::kernel_source::ops::{update_metadata as update, update_rotary};
 
 /// Identity block table for one sequence's own KV cache: logical block `b` is physical block `b`.
 /// One identity table per lane in a single `[lanes, blocks]` tensor.
-pub(super) fn identity_tables(
+pub(in crate::resident) fn identity_tables(
     device: &CudaDevice,
     capacity: usize,
     lanes: usize,
@@ -21,7 +21,10 @@ pub(super) fn identity_tables(
     device.runtime().upload(values)
 }
 
-pub(super) fn identity_table(device: &CudaDevice, capacity: usize) -> Result<Allocation<i32>> {
+pub(in crate::resident) fn identity_table(
+    device: &CudaDevice,
+    capacity: usize,
+) -> Result<Allocation<i32>> {
     let blocks = capacity.div_ceil(KV_BLOCK_TOKENS);
     let values: Vec<i32> = (0..blocks)
         .map(|block| i32::try_from(block).unwrap_or(i32::MAX))

@@ -9,7 +9,7 @@ use infer_ir::{DataflowGraph, TensorOp};
 use infer_models::{DFlash2Package, DeviceWeight, QuantizedPackage, TensorDtype};
 
 use super::super::ProgramWeights;
-use super::super::exact_lm_head::ExactLmHeadIndex;
+use super::super::readout::exact_lm_head::ExactLmHeadIndex;
 use crate::kernel_source::runtime::DType;
 use std::sync::Arc;
 

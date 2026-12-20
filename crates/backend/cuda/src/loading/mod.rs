@@ -4,10 +4,10 @@ use crate::constants::EXTRA_WIDE_PREFILL_LANES;
 use crate::constants::WIDER_PREFILL_LANES;
 use crate::constants::WIDEST_PREFILL_LANES;
 use crate::resident::prefill_burst::{self, PromptBurst};
-use crate::resident::prompt_logits;
 use crate::resident::ragged_program::{
     RaggedAttentionInfo, RaggedConfig, RaggedProgram, RaggedStateBinding, check_eligible,
 };
+use crate::resident::readout::prompt_logits;
 use crate::resident::require_kernel_geometry;
 use head_padding::pad_package;
 mod concurrency;
@@ -30,7 +30,7 @@ use crate::device::{CudaImageProcessor as ImageProcessor, ImageBatch, cublaslt, 
 use crate::mlp::ProjectionWeight;
 use crate::resident::ActivationDtype;
 use crate::resident::SharedPagedKv;
-use crate::resident::dispatch_audit;
+use crate::resident::planning::dispatch_audit;
 use crate::resident::slot_batch::SlotPool;
 use crate::tuning::attention::mma::prepare;
 use crate::tuning::encoder as encoder_tuning;
@@ -61,8 +61,8 @@ mod ple;
 mod staging;
 use crate::kernel_source::runtime::Allocation;
 use crate::resident::dflash2::DraftWeights;
-use crate::resident::draft_quote::DraftQuote;
 use crate::resident::encoder::EncoderWeights;
+use crate::resident::planning::draft_quote::DraftQuote;
 #[cfg(test)]
 use crate::tuning::machine_table_path;
 use crate::{

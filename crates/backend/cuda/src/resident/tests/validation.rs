@@ -1,4 +1,4 @@
-use super::super::validation::check_kernel_geometry;
+use super::super::planning::validation::check_kernel_geometry;
 use crate::constants::CONV_KERNEL_SIZE;
 use infer_core::ErrorCode;
 use infer_ir::TensorOp;
