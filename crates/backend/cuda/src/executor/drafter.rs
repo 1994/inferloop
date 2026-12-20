@@ -3,18 +3,31 @@
 //! does not know which draft is loaded.
 use super::Sequence;
 use super::drafting;
-use super::execution;
 use crate::{
     device::CudaDevice,
+    loading::LoadedModel,
     resident::{
-        dflash2::{Engine, VerifiedRows},
+        dflash2::{Cursor, Engine, HostRingSnapshot, RingSnapshot, VerifiedRows},
+        draft_quote::DraftQuote,
         slot_batch::SlotPool,
     },
 };
-use infer_core::{Error, Result, StateId};
-use infer_ir::{ExecutionTask, TaskOutput};
-use infer_speculation::DraftPooling;
+use infer_core::{Error, Fault, Result, StateId};
+use infer_ir::{ExecutionInput, ExecutionTask, TaskOutput};
+use infer_speculation::{DraftPooling, ProposalGate};
 use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// Block-draft ring cursor owned by one speculating sequence.
+pub(super) type DraftCursor = Cursor;
+/// Device snapshot of one block-draft ring.
+pub(super) type DraftRingSnapshot = RingSnapshot;
+/// Host-resident snapshot of one block-draft ring.
+pub(super) type HostDraftRingSnapshot = HostRingSnapshot;
+/// Committed target feature run ingested by a block-draft model.
+pub(super) type DraftVerifiedRows = VerifiedRows;
+/// Resident block-draft engine handle kept behind [`Drafter`].
+pub(super) type DraftModelEngine = Engine;
 
 /// Lifecycle and coordination policy for one loaded draft strategy.
 pub(super) trait DraftStrategy: Send {
@@ -220,6 +233,47 @@ impl Drafter {
         }
     }
 
+    /// Fund and construct the model's draft strategy from the remaining device state budget.
+    /// # Errors
+    /// Rejects a draft engine whose ring allocations do not fit in `state_budget`, or driver
+    /// initialization failures.
+    pub(super) fn from_loaded(
+        loaded: &LoadedModel,
+        maximum_states: usize,
+        state_budget: u64,
+    ) -> Result<(Self, u64)> {
+        let (engine, remaining) = match loaded.dflash2() {
+            Some(weights) => {
+                let rings = maximum_states;
+                let bytes = weights.fixed_bytes(rings)?;
+                if bytes >= state_budget {
+                    return Err(Error::from_fault(Fault::DeviceMemoryShort {
+                        what: format!(
+                            "the pooled draft engine (rings for {rings} resident sequences)"
+                        ),
+                        needed: bytes,
+                        available: state_budget,
+                    }));
+                }
+                let engine = Engine::new(loaded.device(), Arc::clone(weights), rings)?;
+                tracing::info!(
+                    target: "infer::executor",
+                    rings,
+                    engine_bytes = bytes,
+                    "pooled draft engine ready"
+                );
+                (Some(engine), state_budget - bytes)
+            }
+            None => (None, state_budget),
+        };
+        Ok((Self::new(loaded.mtp_depth(), engine), remaining))
+    }
+
+    /// Lease one block-draft ring cursor when a draft model is loaded and has a free ring.
+    pub(super) fn acquire_cursor(&mut self) -> Option<DraftCursor> {
+        self.model().and_then(Engine::acquire)
+    }
+
     /// How this draft runs beside the slot pool; the pool policy that differs by draft
     /// follows from it.
     pub(super) const fn pooling(&self) -> DraftPooling {
@@ -347,22 +401,6 @@ impl Drafter {
         }
     }
 
-    /// Borrow the MTP head's side slot pool for idle checkpoint export.
-    pub(super) fn head_pool(&self) -> Option<&SlotPool> {
-        match self {
-            Self::Head(strategy) => strategy.pool.as_deref(),
-            Self::None | Self::Model(_) => None,
-        }
-    }
-
-    /// Mutably borrow the MTP head's side slot pool for idle checkpoint restore.
-    pub(super) fn head_pool_mut(&mut self) -> Option<&mut SlotPool> {
-        match self {
-            Self::Head(strategy) => strategy.pool.as_deref_mut(),
-            Self::None | Self::Model(_) => None,
-        }
-    }
-
     /// Drop the draft's pooled storage before the target pool goes.
     pub(super) fn detach(&mut self) {
         match self {
@@ -384,7 +422,7 @@ impl Drafter {
         let (chains, settles_after) = match self {
             Self::Model(strategy) if strategy.engine.attached() => (
                 Some(
-                    execution::model_chains(
+                    model_chains(
                         &mut strategy.engine,
                         states,
                         device,
@@ -427,4 +465,63 @@ impl Drafter {
             Self::Model(strategy) => strategy.settle(target, states, device, verified),
         }
     }
+}
+
+/// One draft-model block per eligible participant: the submitted token followed by the draft's
+/// proposals, cut to the sequence's remaining capacity. Other participants verify their
+/// submitted token alone.
+async fn model_chains(
+    engine: &mut Engine,
+    states: &mut BTreeMap<StateId, Sequence>,
+    device: &CudaDevice,
+    tasks: &[ExecutionTask],
+    participants: &[(usize, usize)],
+    width: usize,
+) -> Result<Vec<Vec<u32>>> {
+    let mut chains = Vec::with_capacity(participants.len());
+    let mut requests = Vec::new();
+    let mut lengths = Vec::new();
+    for (row, &(index, slot)) in participants.iter().enumerate() {
+        let task = &tasks[index];
+        let ExecutionInput::Decode { token, position } = task.tokens else {
+            return Err(Error::invariant("pooled draft decode task"));
+        };
+        let state = states
+            .get_mut(&task.state)
+            .ok_or_else(|| Error::invariant("pooled draft state"))?;
+        chains.push(vec![token]);
+        let capacity = state.capacity;
+        let Some(draft) = state.draft.as_mut() else {
+            continue;
+        };
+        draft.timeline.anchor(position);
+        // Parallel fixed-graph drafting generates all `width - 1` candidates in one pass and
+        // replays the same fixed-width verify graph, so scaling depth down with batch size would
+        // discard free candidates without reducing graph work (unlike serial MTP drafting).
+        let count = if draft.adaptive.should_propose() {
+            ProposalGate {
+                depth: usize::MAX,
+                lanes: width,
+                position,
+                capacity,
+                aligned: !draft.stale && draft.cursor.context == position,
+            }
+            .candidates(task.sampling.as_ref())
+        } else {
+            0
+        };
+        if count == 0 {
+            continue;
+        }
+        requests.push((slot, draft.cursor.ring, token, position));
+        lengths.push((row, count));
+    }
+    if requests.is_empty() {
+        return Ok(chains);
+    }
+    let proposals = engine.propose(device, &requests).await?;
+    for ((row, count), proposal) in lengths.into_iter().zip(proposals) {
+        chains[row].extend_from_slice(&proposal[..count.min(proposal.len())]);
+    }
+    Ok(chains)
 }

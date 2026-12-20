@@ -1,4 +1,4 @@
-use super::drafter::{Drafter, Verified};
+use super::drafter::{DraftModelEngine, DraftRingSnapshot, DraftVerifiedRows, Drafter, Verified};
 use super::prefix_state::{DraftSnapshot, ProgramSnapshot};
 use super::profiling;
 use super::profiling::{CaptureDisposition, CaptureOutcome, ExecutionPhase};
@@ -19,7 +19,6 @@ use crate::loading::{LoadedModel, LoadedTower, PooledServingQuote};
 use crate::resident::DeviceProgram;
 use crate::resident::LaneReadout;
 use crate::resident::MediaRows;
-use crate::resident::dflash2::{Engine, RingSnapshot, VerifiedRows};
 use crate::resident::prefill_burst::{self, PromptBurst, SEGMENT_ROWS};
 pub(super) use crate::resident::slot_batch::SlotPool;
 use infer_core::{Error, ErrorCode, Result, SessionId, StateId};
@@ -104,7 +103,7 @@ pub(super) enum DraftRingExport {
     /// The sequence has no external draft context ring; prefix capture proceeds without one.
     None,
     /// The active draft context ring was exported and drained cleanly.
-    Captured(RingSnapshot),
+    Captured(DraftRingSnapshot),
     /// The draft state is stale, misaligned, or failed to export; skip this prefix snapshot.
     Skip,
 }
@@ -120,7 +119,7 @@ pub(super) const fn draft_ingest_skip(position: usize, count: usize, ingest_from
 /// never held across `.await`.
 pub(super) fn export_draft_ring(
     device: &CudaDevice,
-    draft_model: Option<&Engine>,
+    draft_model: Option<&DraftModelEngine>,
     state: &Sequence,
     covered: usize,
 ) -> DraftRingExport {
@@ -141,7 +140,7 @@ pub(super) async fn cacheable_prefix(
     loaded: &LoadedModel,
     state: &mut Sequence,
     covered: usize,
-    ring: Option<RingSnapshot>,
+    ring: Option<DraftRingSnapshot>,
 ) -> Option<prefix::CachedPrefix> {
     let target = ProgramSnapshot::capture_async(device, &state.program, loaded.graph(), covered)
         .await
@@ -214,7 +213,7 @@ pub(super) fn slot_prefix(
     (target_pool, draft_pool, draft_model): (
         Option<&mut SlotPool>,
         Option<&SlotPool>,
-        Option<&Engine>,
+        Option<&DraftModelEngine>,
     ),
     state: &Sequence,
     (slot, covered, positions): (usize, usize, SnapshotPositions),
@@ -268,7 +267,7 @@ fn cached(
     (state, covered): (&Sequence, usize),
     target: ProgramSnapshot,
     draft: Option<DraftSnapshot>,
-    ring: Option<RingSnapshot>,
+    ring: Option<DraftRingSnapshot>,
 ) -> prefix::CachedPrefix {
     let bytes = target
         .bytes
@@ -1498,7 +1497,7 @@ async fn run_on_worker(
     worker: &mut super::Worker,
     task: &ExecutionTask,
     loaded: &LoadedModel,
-    draft: Option<&mut Engine>,
+    draft: Option<&mut DraftModelEngine>,
 ) -> Result<ModelOutput> {
     profiling::phase(ExecutionPhase::WorkerLoad, || -> Result<()> {
         worker
@@ -1845,65 +1844,6 @@ async fn serial_candidates(
     Ok(candidates)
 }
 
-/// One draft-model block per eligible participant: the submitted token followed by the draft's
-/// proposals, cut to the sequence's remaining capacity. Other participants verify their
-/// submitted token alone.
-pub(super) async fn model_chains(
-    engine: &mut Engine,
-    states: &mut BTreeMap<StateId, Sequence>,
-    device: &CudaDevice,
-    tasks: &[ExecutionTask],
-    participants: &[(usize, usize)],
-    width: usize,
-) -> Result<Vec<Vec<u32>>> {
-    let mut chains = Vec::with_capacity(participants.len());
-    let mut requests = Vec::new();
-    let mut lengths = Vec::new();
-    for (row, &(index, slot)) in participants.iter().enumerate() {
-        let task = &tasks[index];
-        let ExecutionInput::Decode { token, position } = task.tokens else {
-            return Err(Error::invariant("DFlash2 decode task"));
-        };
-        let state = states
-            .get_mut(&task.state)
-            .ok_or_else(|| Error::invariant("DFlash2 state"))?;
-        chains.push(vec![token]);
-        let capacity = state.capacity;
-        let Some(draft) = state.draft.as_mut() else {
-            continue;
-        };
-        draft.timeline.anchor(position);
-        // Parallel fixed-graph drafting generates all `width - 1` candidates in one pass and
-        // replays the same fixed-width verify graph, so scaling depth down with batch size would
-        // discard free candidates without reducing graph work (unlike serial MTP drafting).
-        let count = if draft.adaptive.should_propose() {
-            ProposalGate {
-                depth: usize::MAX,
-                lanes: width,
-                position,
-                capacity,
-                aligned: !draft.stale && draft.cursor.context == position,
-            }
-            .candidates(task.sampling.as_ref())
-        } else {
-            0
-        };
-        if count == 0 {
-            continue;
-        }
-        requests.push((slot, draft.cursor.ring, token, position));
-        lengths.push((row, count));
-    }
-    if requests.is_empty() {
-        return Ok(chains);
-    }
-    let proposals = engine.propose(device, &requests).await?;
-    for ((row, count), proposal) in lengths.into_iter().zip(proposals) {
-        chains[row].extend_from_slice(&proposal[..count.min(proposal.len())]);
-    }
-    Ok(chains)
-}
-
 impl Sequence {
     pub(super) fn prepare_verification(&mut self, loaded: &LoadedModel) -> Result<()> {
         // A slot lease already credited the released private storage. Only an
@@ -1921,7 +1861,7 @@ impl Sequence {
     /// The submitted token and every accepted candidate of a verify step that began at
     /// `position` are now target history: their feature rows, from verify lane `lane` on,
     /// become draft context. A ring that missed a position goes stale instead.
-    fn verified_run(&mut self, lane: usize, position: usize) -> Option<VerifiedRows> {
+    fn verified_run(&mut self, lane: usize, position: usize) -> Option<DraftVerifiedRows> {
         let committed = self.history.len();
         let draft = self.draft.as_mut()?;
         if draft.stale || draft.cursor.context != position {
@@ -2047,7 +1987,7 @@ impl Sequence {
         &mut self,
         task: &ExecutionTask,
         loaded: &LoadedModel,
-        mut engine: Option<&mut Engine>,
+        mut engine: Option<&mut DraftModelEngine>,
     ) -> Result<ModelOutput> {
         if let Some(plan) = task.media.as_ref() {
             return self.run_media(task, plan, loaded).await;
@@ -2190,7 +2130,7 @@ impl Sequence {
     /// skipping leading tokens outside the draft ring's sliding window (`total_end - ring`).
     async fn ingest_chunk(
         &mut self,
-        engine: Option<&mut Engine>,
+        engine: Option<&mut DraftModelEngine>,
         device: &CudaDevice,
         (position, count): (usize, usize),
         total_end: usize,

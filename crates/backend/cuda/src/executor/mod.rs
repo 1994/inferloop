@@ -27,8 +27,6 @@ use crate::registry::CudaKernels;
 pub use pool::PoolInspection;
 mod state;
 mod validation;
-use crate::resident::dflash2::{Cursor, Engine};
-use crate::resident::draft_quote::DraftQuote;
 use crate::resident::encoder::{EncoderRunner, EncoderState};
 use crate::resident::ragged_batch::PackedRaggedBuffers;
 use crate::resident::ragged_program::RaggedProgram;
@@ -37,7 +35,7 @@ use crate::{
     resident::DeviceProgram,
     resident::slot_batch::SlotPool,
 };
-use infer_core::{Error, Fault, ProgramId, Result, StateId};
+use infer_core::{Error, ProgramId, Result, StateId};
 use infer_ir::{
     DataflowGraph, DeviceCapabilities, ExecutionProgram, ModelIr, ModelOutput, OutputReadout,
     PrecisionPlan,
@@ -164,7 +162,7 @@ pub(super) const fn is_compact_readout(readout: OutputReadout) -> bool {
 
 /// A sequence's `DFlash2` ring and the sampling state its acceptance needs.
 pub(super) struct DraftState {
-    cursor: Cursor,
+    cursor: drafter::DraftCursor,
     /// The ring missed part of the timeline (a serial step or a restored prefix): the sequence
     /// decodes without proposals rather than drafting from a gap.
     stale: bool,
@@ -172,7 +170,7 @@ pub(super) struct DraftState {
     adaptive: AdaptiveSpeculation,
 }
 impl DraftState {
-    fn new(cursor: Cursor) -> Self {
+    fn new(cursor: drafter::DraftCursor) -> Self {
         Self {
             cursor,
             stale: false,
@@ -370,27 +368,8 @@ impl CudaExecutor {
             media_prefill: false,
         };
         // Rings are sequence state the engine owns outright: fund them before admission.
-        let (dflash, state_budget) = match loaded.dflash2() {
-            Some(weights) => {
-                let rings = maximum_states;
-                let bytes = weights.fixed_bytes(rings)?;
-                if bytes >= state_budget {
-                    return Err(Error::from_fault(Fault::DeviceMemoryShort {
-                        what: format!(
-                            "the DFlash2 draft engine (rings for {rings} resident sequences)"
-                        ),
-                        needed: bytes,
-                        available: state_budget,
-                    }));
-                }
-                let engine = Engine::new(loaded.device(), Arc::clone(weights), rings)?;
-                tracing::info!(target: "infer::executor", rings, engine_bytes = bytes,
-                    "DFlash2 draft engine ready");
-                (Some(engine), state_budget - bytes)
-            }
-            None => (None, state_budget),
-        };
-        let drafter = drafter::Drafter::new(loaded.mtp_depth(), dflash);
+        let (drafter, state_budget) =
+            drafter::Drafter::from_loaded(&loaded, maximum_states, state_budget)?;
         let program = compile_resident_program(
             loaded.model(),
             loaded.graph(),
