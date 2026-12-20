@@ -9,14 +9,12 @@ use crate::preparation::validate_plan;
 use crate::resource::PendingResource;
 use crate::resource::ResourcePhase;
 use crate::stages::prefill::retained_readout;
-use crate::{Engine, PrefixCut, RequestRecord, TenantShare};
+use crate::{Engine, PrefixCut, RequestRecord, RequestStatus, TenantShare};
 use infer_core::credits::CreditLease;
-use infer_core::{
-    Error, ErrorCode, RequestId, RequestStage, RequestStatus, Result, StateId, event::EventKind,
-    event::ObjectKind,
-};
+use infer_core::{Error, ErrorCode, RequestId, RequestStage, Result, StateId};
 use infer_ir::{AdmissionDecision, CanonicalRequest, RequestInput, StateKind, WorkloadPlan};
 use infer_observe::{DiagnosticCode, trace::TraceContext};
+use infer_spi::event::{EventKind, ObjectKind};
 use infer_spi::{
     BackendProvider, ResourceCommand, ResourceReply, SchedulingPolicy, StateReservation,
 };

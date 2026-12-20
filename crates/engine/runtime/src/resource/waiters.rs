@@ -1,6 +1,7 @@
 //! An intrusive FIFO gives bounded, fair resource polling without heap nodes or empty-slot scans.
 use super::PendingResource;
-use infer_core::{Error, RequestHandle, RequestId, Result, arena::Arena, map::BoundedMap};
+use crate::{RequestHandle, arena::Arena};
+use infer_core::{Error, RequestId, Result, map::BoundedMap};
 use std::borrow::Borrow;
 struct Entry {
     id: RequestId,

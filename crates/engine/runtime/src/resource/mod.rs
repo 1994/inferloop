@@ -1,12 +1,10 @@
 //! Preparation waiters retain state ownership until the actual resource acknowledgement.
 mod waiters;
 use crate::stages::prefill::retained_readout;
-use crate::{Engine, EngineOutput};
-use infer_core::event::EventKind;
-use infer_core::event::ObjectKind;
-use infer_core::event::SemanticEvent;
-use infer_core::{Error, ErrorCode, RequestId, RequestStatus, Result};
+use crate::{Engine, EngineOutput, RequestStatus, WaitReason};
+use infer_core::{Error, ErrorCode, RequestId, Result};
 use infer_scheduler::BlockedOn;
+use infer_spi::event::{EventKind, ObjectKind, SemanticEvent};
 use infer_spi::{
     BackendProvider, ResourceCommand, ResourceReply, ResourceTicket, SchedulingPolicy,
 };
@@ -94,7 +92,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             .get_mut(id)
             .ok_or_else(|| Error::invariant("resource request disappeared"))?
             .status
-            .transition(RequestStatus::Waiting(infer_core::WaitReason::BackendBusy))?;
+            .transition(RequestStatus::Waiting(WaitReason::BackendBusy))?;
         self.emit_semantic(SemanticEvent {
             timestamp_us: self.now_us,
             kind: EventKind::Deferred,
@@ -145,7 +143,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             .get_mut(id)
             .ok_or_else(|| Error::invariant("reset owner lost"))?
             .status
-            .transition(RequestStatus::Waiting(infer_core::WaitReason::BackendBusy))?;
+            .transition(RequestStatus::Waiting(WaitReason::BackendBusy))?;
         self.resources_pending.insert(
             id,
             PendingResource {

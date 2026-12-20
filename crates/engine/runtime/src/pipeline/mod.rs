@@ -5,11 +5,9 @@ pub mod dispatch;
 pub mod lifecycle;
 pub mod scheduling;
 use crate::{Engine, EngineOutput};
-use infer_core::event::CpuStage;
-use infer_core::event::EventKind;
-use infer_core::event::ObjectKind;
 use infer_core::{Error, Result};
 use infer_observe::DiagnosticCode;
+use infer_spi::event::{CpuStage, EventKind, ObjectKind};
 use infer_spi::{BackendFeature, BackendProvider, FeatureSupport, SchedulingPolicy};
 use std::time::Instant;
 

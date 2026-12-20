@@ -1,5 +1,6 @@
 use super::{Fixture, deadline, request};
 use infer_core::{Error, FinishReason, RequestId, Result};
+use infer_runtime::RequestStatus;
 use std::{
     sync::atomic::Ordering,
     time::{Duration, Instant},
@@ -47,7 +48,7 @@ fn long_capacity_queue_has_no_implicit_deadline_but_honors_explicit_limits() -> 
         let started_limit = Instant::now() + Duration::from_secs(3);
         while !matches!(
             fixture.engine.request(RequestId::ONE)?.status,
-            infer_core::RequestStatus::Running { .. }
+            RequestStatus::Running { .. }
         ) {
             fixture.engine.tick(fixture.engine.now_us() + 1)?;
             deadline(started_limit)?;

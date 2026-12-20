@@ -8,7 +8,8 @@
 //! Followers wait up to a bounded time budget behind an active leader and automatically fall back
 //! to independent prefill if the leader stalls or takes too long, bounding P99 tail latency.
 use crate::requests::RequestArena;
-use infer_core::{RequestId, RequestStatus, SessionId, WaitReason};
+use crate::{RequestStatus, WaitReason};
+use infer_core::{RequestId, SessionId};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 

@@ -1,12 +1,12 @@
 pub mod collector;
 mod snapshot;
 use crate::{Engine, EngineFault};
-use infer_core::event::SemanticEvent;
-use infer_core::{Error, RequestId, Result, StepId, event::EventKind, event::ObjectKind};
+use infer_core::{Error, RequestId, Result, StepId};
 use infer_observe::{
     Diagnostic, DiagnosticCode, EventQuery, ObservationStore, RuntimeMetrics, Severity,
     export::ResourceGauges, trace::TraceContext,
 };
+use infer_spi::event::{EventKind, ObjectKind, SemanticEvent};
 use infer_spi::{BackendProvider, SchedulingPolicy};
 use serde_json::{Value, json};
 use std::process::id as process_id;

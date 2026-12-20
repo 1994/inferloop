@@ -6,10 +6,10 @@
 
 | 目录 | Crate | 职责 |
 |---|---|---|
-| `crates/foundation/core` | `infer-core` | ID、错误、生命周期、arena、credit、事件与有界容器 |
+| `crates/foundation/core` | `infer-core` | 共享 ID、错误、基础生命周期、credit、摘要与有界 map |
 | `crates/foundation/ir` | `infer-ir` | 请求、模型、执行、设备能力、计划与共享输出 |
 | `crates/foundation/ggml-tables` | `infer-ggml-tables` | GGML 的 IQ 码本与 FP4 值表，纯数据、没有任何生产依赖；容器解码（`infer-format`）与设备表生成（`infer-kernel-api`）共用这一份 |
-| `crates/foundation/spi` | `infer-spi` | 推理核心扩展接口：backend、state、调度、模型、workload、资源、观测与约束；`media` 模块是输入准备与后端共用的媒体几何：prompt 中的媒体数据、占位符对齐、mRoPE 坐标、编码器几何与每 prompt 媒体上限 |
+| `crates/foundation/spi` | `infer-spi` | 推理核心扩展接口：backend、state、调度、模型、workload、资源、观测（含语义事件环 `event`）与约束；`media` 模块是输入准备与后端共用的媒体几何：prompt 中的媒体数据、占位符对齐、mRoPE 坐标、编码器几何与每 prompt 媒体上限 |
 | `crates/foundation/sampling` | `infer-sampling` | 确定性 token 采样原语，由 workload、runtime 与各后端共用 |
 | `crates/foundation/speculation` | `infer-speculation` | 与设备无关的推测解码语义：提议门控与预算、序列采样时间线、验证接受判定、拒绝采样与草稿 pool 策略；各后端只实现草稿/验证执行与物理状态提交 |
 | `crates/backend/api` | `infer-gpu-api` | 设备描述、传输、批次槽协议与跨后端复用的 slot pool 准入/淘汰状态机 |
@@ -27,7 +27,7 @@
 | `crates/engine/state` | `infer-state` | 逻辑状态、块池、prefix cache、KV manager 与物理对照 |
 | `crates/engine/scheduler` | `infer-scheduler` | 多队列、调度策略、公平性、预算、成本校准与进展不变量（`ProgressGuard`） |
 | `crates/engine/workloads` | `infer-workloads` | 采样、embedding、rerank、decision 与 projection；只接收模型层已读取的 readout 权重 |
-| `crates/engine/runtime` | `infer-runtime` | 请求所有权、阶段推进、资源交接与故障处理 |
+| `crates/engine/runtime` | `infer-runtime` | 请求所有权与运行态生命周期（`RequestStatus`/`WaitReason`/`RequestHandle`）、世代 arena、有界集合、线程亲和性与 NUMA placement、阶段推进、资源交接与故障处理 |
 | `crates/diagnostics/observe` | `infer-observe` | 指标、trace、事件、请求测量记录、源码映射与诊断视图 |
 | `crates/diagnostics/diagnose` | `infer-diagnose` | 诊断控制面：工具、证据查询、实验与建议；只依赖引擎与诊断 crate，与服务层的 `infer-agentic` 无关 |
 | `crates/diagnostics/quality` | `infer-quality` | golden、数值对比、校准、基准汇总与实验判定；消费引擎数据，不被引擎依赖 |

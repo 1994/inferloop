@@ -1,5 +1,5 @@
 use super::super::set::*;
-use crate::Result;
+use infer_core::Result;
 #[test]
 fn full_membership_rejects_new_keys_and_reuses_removed_slots() -> Result<()> {
     let mut set = BoundedSet::new(2)?;

@@ -3,12 +3,12 @@ use super::prefix_flight::{
     CoalesceBudget, DEFAULT_COALESCE_STALL_BUDGET_US, FollowDecision, MAX_COALESCE_WAIT_US,
 };
 use crate::{Engine, RequestRecord};
-use infer_core::event::{
+use infer_core::{Error, RequestId, Result};
+use infer_ir::{ExecutionRole, PageGrowth, ReadyWork, Workload};
+use infer_spi::event::{
     COALESCE_OUTCOME_FALLBACK, COALESCE_OUTCOME_RESUMED, CpuStage, EventKind, ObjectKind,
     SemanticEvent,
 };
-use infer_core::{Error, RequestId, Result};
-use infer_ir::{ExecutionRole, PageGrowth, ReadyWork, Workload};
 use infer_spi::{BackendProvider, SchedulingPolicy};
 use std::mem::take;
 use std::time::Instant;

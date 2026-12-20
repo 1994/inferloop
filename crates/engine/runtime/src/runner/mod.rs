@@ -3,9 +3,9 @@ mod control;
 mod worker;
 use crate::constants::MAX_BOUNDED_CAPACITY;
 use crate::constants::MAX_POLL_INTERVAL_US;
+use crate::placement::ThreadPlacement;
+use crate::set::BoundedSet;
 use infer_core::map::BoundedMap;
-use infer_core::placement::ThreadPlacement;
-use infer_core::set::BoundedSet;
 use infer_core::{Error, ErrorCode, Result, StateId, StepId};
 use infer_ir::{
     DeviceCapabilities, ExecutionProgram, ExecutionTiming, FinishedState, KvCacheInspection,

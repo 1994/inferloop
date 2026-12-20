@@ -15,10 +15,7 @@ use crate::stages::worker::OutputCredit;
 use crate::stages::worker::OutputWorker;
 use crate::{RequestRecord, RuntimeConfig};
 use infer_core::map::BoundedMap;
-use infer_core::{
-    Error, FinishReason, IdAllocator, ModelId, ProgramId, RequestId, StepId, event::EventReader,
-    event::EventWriter,
-};
+use infer_core::{Error, FinishReason, IdAllocator, ModelId, ProgramId, RequestId, StepId};
 use infer_ir::{
     BackendKind, CostModelInspection, CostObservation, CostQuery, ExecutionProgram,
     KvCacheInspection, ModelIr, SchedulingDecision, StepPlan, WorkloadOutput,
@@ -26,6 +23,7 @@ use infer_ir::{
 use infer_observe::RequestMeasurement;
 use infer_scheduler::CostAwarePolicy;
 use infer_scheduler::ProgressGuard;
+use infer_spi::event::{EventReader, EventWriter};
 use infer_spi::{
     AdmissionPolicy, BackendProvider, CostModelProvider, SchedulingPolicy, WorkloadProvider,
 };

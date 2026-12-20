@@ -1,8 +1,6 @@
 //! Linux hardware acceptance: fresh mappings bypass the allocator's previously touched page caches.
-use crate::{
-    Error, Result,
-    placement::{CpuTopology, NumaPolicy, ThreadPlacement, native::linux},
-};
+use crate::placement::{CpuTopology, NumaPolicy, ThreadPlacement, native::linux};
+use infer_core::{Error, Result};
 use std::ptr::null;
 use std::ptr::null_mut;
 struct Pages {

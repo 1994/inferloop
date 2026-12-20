@@ -1,6 +1,52 @@
 //! State extension contract.
-use infer_core::{AllocationId, Error, Result, StateId};
+use infer_core::{Error, Result, StableId, StateId};
 use infer_ir::{ModelIr, StateRequirement};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::num::NonZeroU64;
+
+/// Opaque handle to a device-storage reservation issued by [`StateStorageProvider`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AllocationId(NonZeroU64);
+
+impl AllocationId {
+    pub const ONE: Self = Self(NonZeroU64::MIN);
+
+    /// # Errors
+    /// Returns an invalid-input error when `raw` is zero.
+    pub fn new(raw: u64) -> Result<Self> {
+        Self::from_raw(raw)
+    }
+
+    #[must_use]
+    pub const fn from_nonzero(raw: NonZeroU64) -> Self {
+        Self(raw)
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+impl StableId for AllocationId {
+    fn from_raw(raw: u64) -> Result<Self> {
+        NonZeroU64::new(raw)
+            .map(Self)
+            .ok_or_else(|| Error::invalid("IDs must be nonzero"))
+    }
+
+    fn raw(self) -> u64 {
+        self.get()
+    }
+}
+
+impl fmt::Display for AllocationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
 
 pub trait SequenceStateProvider {
     /// # Errors

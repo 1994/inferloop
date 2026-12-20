@@ -13,7 +13,7 @@ mod tests;
 pub const MAX_SUBMISSION_BATCH: usize = 64;
 pub const SUBMISSION_ABI_VERSION: u32 = 1;
 
-pub use batches::{BatchArena, BatchLease};
+pub use batches::{BatchArena, BatchHandle, BatchLease};
 pub use descriptor::{SubmissionDescriptor, WorkDescriptor};
 pub use device::{
     BufferCopy, CompletionWaker, CopyRun, Device, DeviceBuffer, DeviceIdentity, DeviceProperties,

@@ -101,12 +101,12 @@ PY
 }
 
 # Narrowed macOS/Metal test and lint gate for CI: covers the crates with macOS- or
-# Metal-specific code (`infer-core` placement, `infer-backend-metal`, `infer-cli` Metal
+# Metal-specific code (`infer-runtime` placement, `infer-backend-metal`, `infer-cli` Metal
 # selection, `infer-build` macOS SDK discovery). Cross-platform workspace crates run on Linux.
 test_macos_checks() {
     python3 tools/check/test-report.py --entry macos -- \
-        cargo test --locked -p infer-core -p infer-backend-metal -p infer-cli -p infer-build --lib --bins --tests
-    cargo clippy --locked -p infer-core -p infer-backend-metal -p infer-cli -p infer-build --all-targets -- -D warnings
+        cargo test --locked -p infer-runtime -p infer-backend-metal -p infer-cli -p infer-build --lib --bins --tests
+    cargo clippy --locked -p infer-runtime -p infer-backend-metal -p infer-cli -p infer-build --all-targets -- -D warnings
 }
 
 cpu_checks() {
@@ -229,11 +229,11 @@ msrv_checks() {
 
 linux_checks() {
     if [ "$(uname -s)" = Linux ]; then
-        cargo clippy --locked -p infer-core --all-targets -- -D warnings
-        cargo test --locked -p infer-core placement:: -- --test-threads=1
+        cargo clippy --locked -p infer-runtime --all-targets -- -D warnings
+        cargo test --locked -p infer-runtime placement:: -- --test-threads=1
     else
         # Compile Linux-only FFI and tests on development hosts; runtime tests belong to Linux CI.
-        CARGO_TARGET_DIR=target/linux-check cargo clippy --locked -p infer-core --all-targets --target x86_64-unknown-linux-gnu -- -D warnings
+        CARGO_TARGET_DIR=target/linux-check cargo clippy --locked -p infer-runtime --all-targets --target x86_64-unknown-linux-gnu -- -D warnings
     fi
 }
 
@@ -243,7 +243,7 @@ linux_numa_checks() {
         exit 1
     fi
     python3 tools/check/test-report.py --entry numa -- \
-        cargo test --locked --release -p infer-core placement::native::tests::numa:: -- \
+        cargo test --locked --release -p infer-runtime placement::native::tests::numa:: -- \
         --ignored --test-threads=1
 }
 

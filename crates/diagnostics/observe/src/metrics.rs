@@ -1,6 +1,6 @@
 use crate::store::{FINISH_CODE_CANCELLED, FINISH_CODE_FAILED};
-use infer_core::event::{COALESCE_OUTCOME_FALLBACK, CpuStage, EventKind, SemanticEvent};
 use infer_core::{CancelSource, ErrorCode};
+use infer_spi::event::{COALESCE_OUTCOME_FALLBACK, CpuStage, EventKind, SemanticEvent};
 use serde::{Deserialize, Serialize};
 
 pub const LATENCY_BOUNDS_US: [u64; 16] = [
@@ -11,7 +11,7 @@ pub const LATENCY_BOUNDS_US: [u64; 16] = [
 pub const LATENCY_BUCKET_COUNT: usize = 17;
 /// Event-kind slots of [`EventKind::ALL`].
 pub const EVENT_KIND_COUNT: usize = EventKind::ALL.len();
-/// CPU pipeline stages of [`infer_core::event::CpuStage::LABELS`].
+/// CPU pipeline stages of [`infer_spi::event::CpuStage::LABELS`].
 pub const CPU_STAGE_COUNT: usize = CpuStage::LABELS.len();
 /// Whole-percent scale of the requested percentile argument.
 const PERCENT_SCALE: u8 = 100;

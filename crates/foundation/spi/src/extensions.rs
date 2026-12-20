@@ -1,5 +1,6 @@
 //! Extensions extension contract.
-use infer_core::{AllocationId, Result};
+use crate::AllocationId;
+use infer_core::Result;
 use infer_ir::{
     CanonicalRequest, DeviceCapabilities, FeaturePlan, MediaInput, Modality, ModelIr,
     MultimodalGraph, PrecisionPlan, SpeculationPlan,

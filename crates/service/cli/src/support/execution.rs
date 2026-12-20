@@ -2,10 +2,10 @@
 use crate::backend::SelectedBackend;
 use crate::constants::DEVICE_POLL_INTERVAL;
 use crate::constants::MAX_IDLE_TICKS;
-use infer_core::event::SemanticEvent;
 use infer_core::{Error, RequestId, Result};
 use infer_ir::CanonicalRequest;
 use infer_runtime::Engine;
+use infer_spi::event::SemanticEvent;
 use std::thread::sleep;
 use std::time::Instant;
 

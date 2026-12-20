@@ -1,7 +1,8 @@
 //! Diagnostics responsibilities.
 use super::Engine;
-use infer_core::{Error, Result, event::EventKind, event::ObjectKind, event::SemanticEvent};
+use infer_core::{Error, Result};
 use infer_observe::DiagnosticCode;
+use infer_spi::event::{EventKind, ObjectKind, SemanticEvent};
 use infer_spi::{BackendProvider, SchedulingPolicy};
 
 impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {

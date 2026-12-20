@@ -1,5 +1,5 @@
 use super::super::arena::*;
-use crate::{RequestId, Result};
+use infer_core::{RequestId, Result};
 #[test]
 fn stale_handle_cannot_alias_reused_slot() {
     let mut arena = Arena::<RequestId, _>::default();

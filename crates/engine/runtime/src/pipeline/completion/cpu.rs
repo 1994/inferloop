@@ -4,13 +4,12 @@ use crate::pipeline::decides_sampled_tokens;
 use crate::stages::output::{DECIDED_TOKEN_CAPACITY, DecidedTokens, ProcessedOutput};
 use crate::stages::prefill::readout as prefill_readout;
 use crate::{
-    Engine, EngineOutput, stages::output::OutputJob, stages::output::OutputShape,
-    stages::worker::OutputCredit, stages::worker::OutputTicket,
+    Engine, EngineOutput, RequestStatus, WaitReason, stages::output::OutputJob,
+    stages::output::OutputShape, stages::worker::OutputCredit, stages::worker::OutputTicket,
 };
-use infer_core::event::EventKind;
-use infer_core::event::ObjectKind;
-use infer_core::{Error, ErrorCode, RequestStatus, Result};
+use infer_core::{Error, ErrorCode, Result};
 use infer_ir::{ExecutionRole, Head, ModelOutput, OutputReadout, PlannedWork, StepPlan, Workload};
+use infer_spi::event::{EventKind, ObjectKind};
 use infer_spi::{BackendProvider, SchedulingPolicy};
 use std::mem::take;
 use std::sync::Arc;
@@ -161,7 +160,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
                 .get_mut(work.request)
                 .ok_or_else(|| Error::invariant("output owner lost"))?
                 .status
-                .transition(RequestStatus::Waiting(infer_core::WaitReason::BackendBusy))?;
+                .transition(RequestStatus::Waiting(WaitReason::BackendBusy))?;
             self.output_owners.insert(work.request, step.id)?;
         }
         self.output_pending.insert(PendingOutput {

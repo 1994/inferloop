@@ -1,7 +1,7 @@
 use super::super::{PlacementReport, ThreadPlacement, ThreadQos};
 pub(in crate::placement) use super::affinity::allowed as allowed_cpus;
 use super::{affinity, mask::Mask, numa::Policy};
-use crate::{Error, Result};
+use infer_core::{Error, Result};
 use std::io::Error as IoError;
 pub(in crate::placement) struct Guard {
     old_cpus: Option<Mask>,

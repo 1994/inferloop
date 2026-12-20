@@ -1,7 +1,7 @@
 use super::linux;
 use super::mask::Mask;
 use crate::constants::MAX_TOPOLOGY_CPUS;
-use crate::{Error, Result};
+use infer_core::{Error, Result};
 use std::io::Error as IoError;
 
 /// Bits in the legacy `cpu_set_t` bitmap that seeds the affinity probe.

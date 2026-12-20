@@ -1,12 +1,10 @@
 //! Schedule one batch: resource preparation → queue candidates → pure policy → validated commit.
 use crate::resource::ResourcePhase;
-use crate::{Engine, EngineOutput};
-use infer_core::event::CpuStage;
-use infer_core::{
-    Error, RequestStatus, Result, event::EventKind, event::ObjectKind, event::SemanticEvent,
-};
+use crate::{Engine, EngineOutput, RequestStatus, WaitReason};
+use infer_core::{Error, Result};
 use infer_ir::{DeferReason, ReadyWork, ResourceSnapshot, SchedulingDecision};
 use infer_observe::DiagnosticCode;
+use infer_spi::event::{CpuStage, EventKind, ObjectKind, SemanticEvent};
 use infer_spi::{BackendProvider, SchedulingPolicy};
 use std::mem::take;
 use std::time::Instant;
@@ -197,13 +195,10 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
                         .get_mut(deferred.request)
                         .ok_or_else(|| Error::invariant("deferred request disappeared"))?
                         .status
-                        .transition(RequestStatus::Waiting(
-                            infer_core::WaitReason::StateCapacity {
-                                required: usize::try_from(deferred.required).unwrap_or(usize::MAX),
-                                available: usize::try_from(deferred.available)
-                                    .unwrap_or(usize::MAX),
-                            },
-                        ))?;
+                        .transition(RequestStatus::Waiting(WaitReason::StateCapacity {
+                            required: usize::try_from(deferred.required).unwrap_or(usize::MAX),
+                            available: usize::try_from(deferred.available).unwrap_or(usize::MAX),
+                        }))?;
                 }
             }
         }

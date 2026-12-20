@@ -7,13 +7,58 @@ use crate::constants::MAX_BENCHMARK_TICKS;
 use crate::constants::MAX_EXPERIMENT_HISTORY;
 use crate::{AgentBackend, AgentContext};
 use infer_core::digest::lower_hex;
-use infer_core::{Error, ErrorCode, ExperimentId, RequestId, Result};
+use infer_core::{Error, ErrorCode, RequestId, Result, StableId};
 use infer_ir::{CanonicalRequest, WorkloadOutput};
 use infer_quality::{BenchmarkReport, ExperimentVerdict, VerificationReport};
 use infer_runtime::{CompletedRequest, Engine, RuntimeConfig};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::fmt;
+use std::num::NonZeroU64;
 use std::{collections::BTreeMap, collections::BTreeSet, time::Instant};
+
+/// Stable identity of one diagnostic experiment run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ExperimentId(NonZeroU64);
+
+impl ExperimentId {
+    pub const ONE: Self = Self(NonZeroU64::MIN);
+
+    /// # Errors
+    /// Returns an invalid-input error when `raw` is zero.
+    pub fn new(raw: u64) -> Result<Self> {
+        Self::from_raw(raw)
+    }
+
+    #[must_use]
+    pub const fn from_nonzero(raw: NonZeroU64) -> Self {
+        Self(raw)
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+impl StableId for ExperimentId {
+    fn from_raw(raw: u64) -> Result<Self> {
+        NonZeroU64::new(raw)
+            .map(Self)
+            .ok_or_else(|| Error::invalid("IDs must be nonzero"))
+    }
+
+    fn raw(self) -> u64 {
+        self.get()
+    }
+}
+
+impl fmt::Display for ExperimentId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

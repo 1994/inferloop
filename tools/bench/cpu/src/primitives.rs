@@ -1,7 +1,6 @@
 use crate::measure::{Measurement, measure};
-use infer_core::{
-    Error, RequestHandle, Result, arena::Arena, credits::CreditPool, map::BoundedMap,
-};
+use infer_core::{Error, Result, credits::CreditPool, map::BoundedMap};
+use infer_runtime::{RequestHandle, arena::Arena};
 use infer_spi::{ResourcePool, ResourceReply};
 use infer_state::blocks::BlockLease;
 use infer_state::kv::KvCacheConfig;
