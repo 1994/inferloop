@@ -96,10 +96,8 @@ pub fn graph_ineligible(graph: &DataflowGraph) -> Option<&'static str> {
                 head_dim,
                 ..
             } => {
-                if head_dim == 0
-                    || !head_dim.is_power_of_two()
-                    || head_dim < NVFP4_HEAD_ALIGN
-                    || head_dim > NVFP4_MAX_HEAD_DIM
+                if !head_dim.is_power_of_two()
+                    || !(NVFP4_HEAD_ALIGN..=NVFP4_MAX_HEAD_DIM).contains(&head_dim)
                 {
                     return Some("an attention head width has no NVFP4 kernel");
                 }
