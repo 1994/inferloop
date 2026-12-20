@@ -45,6 +45,7 @@ const GDN_OUT_WIDTH: usize = GDN_VALUE_HEADS * GDN_HEAD_DIM;
 const NORM_EPS: f32 = 1e-6;
 const NORM_OFFSET: f32 = 0.0;
 const ROPE_THETA: f64 = 10_000.0;
+const ROPE_THETA_F32: f32 = 10_000.0;
 const POOL_SLOTS: usize = 4;
 const SEQ_CAPACITY: usize = 64;
 const PAGES_PER_SLOT: usize = SEQ_CAPACITY / KV_BLOCK_TOKENS;
@@ -216,9 +217,9 @@ fn rope_freqs(device: &CudaDevice, rotary_dim: usize) -> Result<Allocation<f32>>
     let half = rotary_dim / 2;
     let freqs: Vec<f32> = (0..half)
         .map(|i| {
-            let exp = f64::from(u16::try_from(i).unwrap_or_default())
-                / f64::from(u16::try_from(half).unwrap_or(1));
-            f32::try_from(ROPE_THETA.powf(-exp)).unwrap_or(1.0)
+            let exp = f32::from(u16::try_from(i).unwrap_or_default())
+                / f32::from(u16::try_from(half).unwrap_or(1));
+            ROPE_THETA_F32.powf(-exp)
         })
         .collect();
     device.runtime().upload(freqs)
@@ -547,7 +548,7 @@ fn append_gdn_block(
         value_heads: GDN_VALUE_HEADS,
         key_dim: GDN_HEAD_DIM,
         value_dim: GDN_HEAD_DIM,
-        value_order: ValueHeadOrder::Interleaved,
+        value_order: ValueHeadOrder::Grouped,
     };
     push_node(
         graph,
@@ -588,7 +589,6 @@ fn build_fixture(
     let mut graph = DataflowGraph::default();
     let mut weights = base_weights(activation_dtype, kv_element);
     let mut ids = IdGen::new();
-    let tok = push_tensor(&mut graph, ids.next_t(), vec![1], TensorStorage::Input)?;
     let emb_w = push_weight(&mut graph, ids.next_t(), vec![VOCAB, HIDDEN], "embed")?;
     let h0 = push_act(&mut graph, ids.next_t(), HIDDEN)?;
     weights.embeddings.insert(
@@ -599,7 +599,7 @@ fn build_fixture(
         &mut graph,
         ids.next_o(),
         TensorOp::Embedding,
-        vec![emb_w, tok],
+        vec![emb_w],
         vec![h0],
         vec![],
     )?;
@@ -1256,7 +1256,7 @@ fn ragged_program_eligibility_rejects_unsupported_graphs() -> Result<()> {
         },
     )
     .expect_err("F16 KV must be rejected");
-    assert_eq!(err.code(), ErrorCode::Unsupported);
+    assert_eq!(err.code, ErrorCode::Unsupported);
 
     let mut no_logits = f16_fixture.graph.clone();
     no_logits.logits = None;
@@ -1273,7 +1273,7 @@ fn ragged_program_eligibility_rejects_unsupported_graphs() -> Result<()> {
         },
     )
     .expect_err("missing logits must be rejected");
-    assert_eq!(err.code(), ErrorCode::Unsupported);
+    assert_eq!(err.code, ErrorCode::Unsupported);
 
     let mut fp8_d64_fixture = build_fixture(
         &device,
@@ -1287,7 +1287,8 @@ fn ragged_program_eligibility_rejects_unsupported_graphs() -> Result<()> {
             *head_dim = SMALL_BF16_DIM;
         }
     }
-    let fp8_kv = allocate_pool_kv(&device, &fp8_d64_fixture.kv_state_ids, NarrowElement::Fp8)?;
+    let narrow_kv_cache =
+        allocate_pool_kv(&device, &fp8_d64_fixture.kv_state_ids, NarrowElement::Fp8)?;
     let err = check_eligible(
         &device,
         &fp8_d64_fixture.graph,
@@ -1296,11 +1297,11 @@ fn ragged_program_eligibility_rejects_unsupported_graphs() -> Result<()> {
             slots: POOL_SLOTS,
             capacity: SEQ_CAPACITY,
             table_root: RowMajor::new(table_alloc.buffer(), POOL_SLOTS, PAGES_PER_SLOT)?,
-            kv_caches: &fp8_kv,
+            kv_caches: &narrow_kv_cache,
             recurrent_roots: &empty_roots,
         },
     )
     .expect_err("FP8 d=64 must be rejected");
-    assert_eq!(err.code(), ErrorCode::Unsupported);
+    assert_eq!(err.code, ErrorCode::Unsupported);
     Ok(())
 }
