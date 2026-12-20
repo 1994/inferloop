@@ -1,12 +1,9 @@
 //! Restore responsibilities.
 use super::{Checkpoint, MetalBackend};
 use infer_core::{Error, ErrorCode, Result};
-use infer_executor::Executor;
+use infer_executor::{Executor, check_checkpoint_size};
 use std::collections::BTreeMap;
 use std::mem::swap;
-
-/// Serialized checkpoint bytes tolerated per byte of resident device memory.
-const CHECKPOINT_SIZE_LIMIT_FACTOR: u64 = 16;
 
 impl MetalBackend {
     pub(in crate::executor) fn provider_restore_execution_state(
@@ -25,19 +22,7 @@ impl MetalBackend {
             ));
         }
         let data = data.ok_or_else(|| Error::invalid("Metal checkpoint required"))?;
-        if data.len() as u64
-            > self
-                .executor
-                .backend
-                .config
-                .memory_bytes
-                .saturating_mul(CHECKPOINT_SIZE_LIMIT_FACTOR)
-        {
-            return Err(Error::new(
-                ErrorCode::Capacity,
-                "Metal checkpoint size exceeds budget",
-            ));
-        }
+        check_checkpoint_size(data.len(), self.executor.backend.config.memory_bytes)?;
         let saved: Checkpoint =
             serde_json::from_slice(data).map_err(|e| Error::invalid(e.to_string()))?;
         if saved.identity != self.executor.identity

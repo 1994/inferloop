@@ -14,7 +14,8 @@ mod tests;
 
 pub use arena::{EncodingUndo, KvAllocation, StateArena, StateArenaConfig, allocate_kv};
 pub use checkpoint::{
-    Checkpoint, RestoredBlock, SavedSequence, capture_sequence, restore_sequence,
+    CHECKPOINT_SIZE_LIMIT_FACTOR, Checkpoint, RestoredBlock, SavedSequence, capture_sequence,
+    check_checkpoint_size, restore_sequence,
 };
 pub use completion::{
     CompletionFlight, CompletionNotification, CompletionTicket, FAULT_PROBE_INTERVAL,

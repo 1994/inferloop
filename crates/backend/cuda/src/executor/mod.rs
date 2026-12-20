@@ -4,6 +4,7 @@
 //! Tickets publish committed state only after the complete device flight has fenced.
 mod admission_pool;
 mod capabilities;
+mod checkpoint;
 mod compaction;
 mod drafter;
 mod drafting;

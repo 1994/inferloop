@@ -1,0 +1,324 @@
+//! Host validation and real-GPU round-trip tests for CUDA execution checkpoints.
+use super::super::checkpoint::{CudaCheckpoint, SavedCudaSequence, validate_and_stage_checkpoint};
+use super::super::prefix_state::{
+    HostProgramSnapshot, SerializedNarrowState, SerializedStateTensor,
+};
+use infer_core::{Error, ErrorCode, Result, StateId, TensorId};
+use infer_ir::OutputReadout;
+use std::collections::BTreeMap;
+
+#[test]
+fn checkpoint_serialization_round_trips_all_tensor_and_narrow_kv_variants() -> Result<()> {
+    let original = HostProgramSnapshot::synthetic_for_test();
+    let encoded = original.to_serialized()?;
+    let json = serde_json::to_vec(&encoded).map_err(|e| Error::invalid(e.to_string()))?;
+    let decoded_wire = serde_json::from_slice(&json).map_err(|e| Error::invalid(e.to_string()))?;
+    let restored = HostProgramSnapshot::from_serialized(&decoded_wire)?;
+    let reencoded = restored.to_serialized()?;
+    assert_eq!(reencoded, encoded);
+    assert_eq!(reencoded.position, 4);
+    assert_eq!(reencoded.fp8.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn checkpoint_validation_rejects_bad_schema_identity_nan_dims_and_mismatch() -> Result<()> {
+    let valid_program = HostProgramSnapshot::synthetic_for_test().to_serialized()?;
+    let valid_seq = SavedCudaSequence {
+        capacity: 16,
+        readout: OutputReadout::Logits,
+        allow_speculation: false,
+        session: None,
+        history: vec![1, 2, 3, 4],
+        hidden_bits: vec![vec![1.0_f32.to_bits(), 2.0_f32.to_bits()]],
+        rotary_base: 0,
+        media_prompt_len: 0,
+        target: Some(valid_program.clone()),
+        draft: None,
+    };
+    let checkpoint = CudaCheckpoint {
+        schema: 1,
+        identity: "model-a".to_owned(),
+        sequences: BTreeMap::from([(StateId::ONE, valid_seq)]),
+    };
+    assert!(validate_and_stage_checkpoint(&checkpoint, "model-a", 4, 100).is_ok());
+
+    // Wrong schema.
+    let mut bad_schema = checkpoint.clone();
+    bad_schema.schema = 99;
+    assert_eq!(
+        validate_and_stage_checkpoint(&bad_schema, "model-a", 4, 100)
+            .err()
+            .map(|e| e.code),
+        Some(ErrorCode::InvalidInput)
+    );
+    // Wrong identity.
+    assert_eq!(
+        validate_and_stage_checkpoint(&checkpoint, "model-b", 4, 100)
+            .err()
+            .map(|e| e.code),
+        Some(ErrorCode::InvalidInput)
+    );
+    // Exceeds maximum states.
+    assert_eq!(
+        validate_and_stage_checkpoint(&checkpoint, "model-a", 0, 100)
+            .err()
+            .map(|e| e.code),
+        Some(ErrorCode::Capacity)
+    );
+    // Non-finite hidden value.
+    let mut nan_hidden = checkpoint.clone();
+    if let Some(seq) = nan_hidden.sequences.get_mut(&StateId::ONE) {
+        seq.hidden_bits = vec![vec![f32::NAN.to_bits()]];
+    }
+    assert!(validate_and_stage_checkpoint(&nan_hidden, "model-a", 4, 100).is_err());
+
+    // History/target mismatch.
+    let mut bad_pos = checkpoint;
+    if let Some(seq) = bad_pos.sequences.get_mut(&StateId::ONE)
+        && let Some(target) = &mut seq.target
+    {
+        target.position = 3;
+    }
+    assert!(validate_and_stage_checkpoint(&bad_pos, "model-a", 4, 100).is_err());
+
+    // Bad F32 tensor dims.
+    let mut bad_dims = valid_program.clone();
+    if let Some(tensors) = bad_dims.states.get_mut(&TensorId::ONE) {
+        tensors[0] = SerializedStateTensor::F32 {
+            bits: vec![1.0_f32.to_bits()],
+            dims: vec![2, 2],
+        };
+    }
+    assert!(HostProgramSnapshot::from_serialized(&bad_dims).is_err());
+
+    // Bad narrow KV payload length.
+    let mut bad_kv = valid_program;
+    if let Some(SerializedNarrowState::NvFp4 { keys, .. }) = bad_kv.fp8.get_mut(&TensorId::new(5)?)
+    {
+        keys.pop();
+    }
+    assert!(HostProgramSnapshot::from_serialized(&bad_kv).is_err());
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+mod gpu {
+    use super::super::super::CudaBackend;
+    use crate::AttentionProfile;
+    use crate::constants::MAX_POOL_SLOTS;
+    use crate::device::CudaDevice;
+    use crate::loading::{LoadOptions, LoadedModel};
+    use infer_core::{
+        DecisionId, Error, ErrorCode, ModelId, ProgramId, RequestId, Result, StateId, StepId,
+    };
+    use infer_ir::{
+        CostEstimate, ExecutionInput, ExecutionProgram, ExecutionRole, ExecutionTask,
+        OutputReadout, PlannedWork, StepPlan, TokenBuffer,
+    };
+    use infer_model_providers::default_registry;
+    use infer_spi::{BackendProvider, StateReservation, media::MediaLimits};
+    use std::env::var;
+    use std::slice::from_ref;
+
+    const PROMPT: [u32; 6] = [101, 202, 303, 404, 505, 606];
+    const CAPACITY: usize = 64;
+    const DECODE_STEPS: usize = 3;
+
+    fn backend() -> Result<CudaBackend> {
+        CudaDevice::enable_kernel_cache()?;
+        let loaded = LoadedModel::open(
+            default_registry()?,
+            CudaDevice::new(0)?,
+            var("INFER_TEST_MODEL").map_err(|error| Error::invalid(error.to_string()))?,
+            ModelId::ONE,
+            LoadOptions {
+                prefill_width: 0,
+                mtp_depth: 0,
+                autotune: false,
+                attention_profile: AttentionProfile::Canonical,
+                media: MediaLimits::NONE,
+                ..LoadOptions::with_machine_table()
+            },
+        )?;
+        let budget = loaded
+            .device()
+            .allocatable_memory_bytes()?
+            .saturating_sub(loaded.device().profile()?.device_headroom_bytes())
+            .saturating_sub(loaded.shared_scratch_bytes()?);
+        let backend = CudaBackend::new_automatic(loaded, budget, MAX_POOL_SLOTS)?;
+        backend.with_pool_captured()
+    }
+
+    fn run_one(
+        backend: &mut CudaBackend,
+        program: &ExecutionProgram,
+        step_id: u64,
+        role: ExecutionRole,
+        task: ExecutionTask,
+    ) -> Result<Vec<f32>> {
+        let count = task.tokens.len().saturating_sub(match &task.tokens {
+            ExecutionInput::Prefill { .. } | ExecutionInput::Full(_) => 0,
+            ExecutionInput::Decode { position, .. } => *position,
+        });
+        let plan = StepPlan {
+            id: StepId::new(step_id)?,
+            decision: DecisionId::ONE,
+            program: program.id,
+            role,
+            work: vec![PlannedWork {
+                request: task.request,
+                state: task.state,
+                token_count: count,
+                role,
+            }],
+            cost: CostEstimate {
+                gpu_us: 0,
+                workspace_bytes: 0,
+                num_gpu_blocks: 0,
+                logical_pages: 0,
+                state_bytes: 0,
+                transfer_us: 0,
+                encoder_us: 0,
+            },
+            graph: None,
+            quantum_overrun: false,
+        };
+        let mut ticket = backend.submit(program, &plan, vec![task])?;
+        let outputs = loop {
+            if let Some(done) = backend.poll(&mut ticket)? {
+                break done;
+            }
+        };
+        Ok(outputs[0].output.logits.clone())
+    }
+
+    fn argmax(logits: &[f32]) -> u32 {
+        logits
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .and_then(|(index, _)| u32::try_from(index).ok())
+            .unwrap_or(0)
+    }
+
+    fn exercise_readout(backend: &mut CudaBackend, readout: OutputReadout) -> Result<()> {
+        let program = backend.compile(ProgramId::ONE)?;
+        let state = StateId::ONE;
+        backend.reserve_state(
+            state,
+            StateReservation {
+                capacity_tokens: CAPACITY,
+                readout,
+                session: None,
+                media: None,
+            },
+        )?;
+        let prompt = TokenBuffer::from(PROMPT.to_vec());
+        let prefill = ExecutionTask {
+            generated_tokens: 0,
+            plain_greedy: false,
+            publish_prefix: None,
+            request: RequestId::ONE,
+            state,
+            tokens: ExecutionInput::Prefill {
+                span: prompt.span(0..PROMPT.len())?,
+                readout,
+            },
+            sampling: None,
+            media: None,
+        };
+        let initial = run_one(backend, &program, 1, ExecutionRole::Prefill, prefill)?;
+        let snapshot = backend
+            .capture_execution_state()?
+            .ok_or_else(|| Error::invariant("checkpoint payload missing"))?;
+
+        let mut expected = Vec::with_capacity(DECODE_STEPS);
+        let mut next = argmax(&initial);
+        for step in 0..DECODE_STEPS {
+            let logits = run_one(
+                backend,
+                &program,
+                u64::try_from(step + 2).unwrap_or(2),
+                ExecutionRole::Decode,
+                ExecutionTask {
+                    generated_tokens: step + 1,
+                    plain_greedy: false,
+                    publish_prefix: None,
+                    request: RequestId::ONE,
+                    state,
+                    tokens: ExecutionInput::Decode {
+                        token: next,
+                        position: PROMPT.len() + step,
+                    },
+                    sampling: None,
+                    media: None,
+                },
+            )?;
+            next = argmax(&logits);
+            expected.push(logits);
+        }
+
+        // Corrupt restore must fail without perturbing live state.
+        let corrupt = backend.restore_execution_state(Some(b"{not-valid-json"));
+        assert_eq!(corrupt.err().map(|e| e.code), Some(ErrorCode::InvalidInput));
+        backend.validate_state_ownership(from_ref(&(
+            state,
+            CAPACITY,
+            PROMPT.len() + DECODE_STEPS,
+        )))?;
+
+        // Valid restore returns state to PROMPT.len() and reproduces bit-identical logits.
+        backend.restore_execution_state(Some(&snapshot))?;
+        backend.validate_state_ownership(from_ref(&(state, CAPACITY, PROMPT.len())))?;
+
+        let mut replayed = argmax(&initial);
+        for (step, want) in expected.iter().enumerate() {
+            let got = run_one(
+                backend,
+                &program,
+                u64::try_from(step + 10).unwrap_or(10),
+                ExecutionRole::Decode,
+                ExecutionTask {
+                    generated_tokens: step + 1,
+                    plain_greedy: false,
+                    publish_prefix: None,
+                    request: RequestId::ONE,
+                    state,
+                    tokens: ExecutionInput::Decode {
+                        token: replayed,
+                        position: PROMPT.len() + step,
+                    },
+                    sampling: None,
+                    media: None,
+                },
+            )?;
+            assert_eq!(got.len(), want.len());
+            for (index, (a, b)) in got.iter().zip(want).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "readout={readout:?} step={step} idx={index}: {a} != {b}"
+                );
+            }
+            replayed = argmax(&got);
+        }
+        backend.release_state(state)?;
+        backend.validate_state_ownership(&[])
+    }
+
+    #[test]
+    #[ignore = "cuda-model: requires CUDA device and INFER_TEST_MODEL"]
+    fn cuda_backend_checkpoint_round_trip_matches_decode_bit_for_bit() -> Result<()> {
+        let mut backend = backend()?;
+        assert!(backend.supports_control_checkpoint());
+        let empty = backend
+            .capture_execution_state()?
+            .ok_or_else(|| Error::invariant("empty checkpoint payload missing"))?;
+        assert!(backend.restore_execution_state(Some(b"bad")).is_err());
+        backend.restore_execution_state(Some(&empty))?;
+        exercise_readout(&mut backend, OutputReadout::Logits)?;
+        exercise_readout(&mut backend, OutputReadout::Full)?;
+        Ok(())
+    }
+}

@@ -10,6 +10,22 @@ use infer_state::blocks::BlockLease;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Serialized checkpoint bytes tolerated per byte of resident device memory.
+pub const CHECKPOINT_SIZE_LIMIT_FACTOR: u64 = 16;
+
+/// Reject a serialized checkpoint payload that exceeds the device memory budget cap.
+/// # Errors
+/// Returns a capacity error when `data_len` exceeds `budget * CHECKPOINT_SIZE_LIMIT_FACTOR`.
+pub fn check_checkpoint_size(data_len: usize, budget: u64) -> Result<()> {
+    if data_len as u64 > budget.saturating_mul(CHECKPOINT_SIZE_LIMIT_FACTOR) {
+        return Err(Error::new(
+            ErrorCode::Capacity,
+            "checkpoint size exceeds budget",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SavedSequence {
     pub readout: OutputReadout,

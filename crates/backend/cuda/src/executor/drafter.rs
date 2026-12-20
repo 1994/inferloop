@@ -347,6 +347,22 @@ impl Drafter {
         }
     }
 
+    /// Borrow the MTP head's side slot pool for idle checkpoint export.
+    pub(super) fn head_pool(&self) -> Option<&SlotPool> {
+        match self {
+            Self::Head(strategy) => strategy.pool.as_deref(),
+            Self::None | Self::Model(_) => None,
+        }
+    }
+
+    /// Mutably borrow the MTP head's side slot pool for idle checkpoint restore.
+    pub(super) fn head_pool_mut(&mut self) -> Option<&mut SlotPool> {
+        match self {
+            Self::Head(strategy) => strategy.pool.as_deref_mut(),
+            Self::None | Self::Model(_) => None,
+        }
+    }
+
     /// Drop the draft's pooled storage before the target pool goes.
     pub(super) fn detach(&mut self) {
         match self {
