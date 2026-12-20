@@ -623,6 +623,27 @@ fn unfunded_request_pool_envelope_and_fallback_avoid_backend_quarantine() {
     );
 }
 
+#[test]
+fn should_restore_baseline_pool_defers_rebuild_only_for_fitting_private_fallback() {
+    use crate::executor::admission_pool::should_restore_baseline_pool;
+
+    // Zero demand never triggers a baseline rebuild.
+    assert!(!should_restore_baseline_pool(0, false, false));
+    assert!(!should_restore_baseline_pool(0, false, true));
+    assert!(!should_restore_baseline_pool(0, true, false));
+    assert!(!should_restore_baseline_pool(0, true, true));
+
+    // When a pool is required, restore immediately regardless of private budget fit.
+    assert!(should_restore_baseline_pool(1024, true, false));
+    assert!(should_restore_baseline_pool(1024, true, true));
+
+    // When private admission exceeds budget, restore pooled serving before rejecting.
+    assert!(should_restore_baseline_pool(1024, false, false));
+
+    // When private admission fits within budget, defer rebuild to avoid capture+retire churn.
+    assert!(!should_restore_baseline_pool(1024, false, true));
+}
+
 /// Reproduces #623 path 1: a stale higher `pool_envelope` approves a request-length retirement,
 /// but post-retirement re-measurement cannot fund the requested pool. Admission must not return
 /// `ErrorCode::Backend` or set `fatal`, and a subsequent short request must keep serving.

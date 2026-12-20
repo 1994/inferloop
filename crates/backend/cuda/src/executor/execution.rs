@@ -586,6 +586,7 @@ impl CudaExecutor {
             let Some((allocated_bytes, next_funding)) =
                 self.reject_pool_capture(attempt, allocated, quoted_bytes, envelope, funding)
             else {
+                self.pool_envelope = self.pool_envelope.min(envelope);
                 self.slots_disabled = true;
                 return;
             };
@@ -596,6 +597,7 @@ impl CudaExecutor {
                 allocated_bytes, envelope_bytes = envelope, next_quote_budget = funding,
                 "pooled CUDA capture exceeded budget; replanning before publication");
         }
+        self.pool_envelope = self.pool_envelope.min(envelope);
         self.slots_disabled = true;
     }
 

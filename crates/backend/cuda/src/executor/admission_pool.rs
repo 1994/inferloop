@@ -45,6 +45,21 @@ pub(super) const fn pool_capture_fallback(
     }
 }
 
+/// Whether an unfunded request-length pool capture should immediately rebuild the baseline
+/// zero-demand pool before returning from `resolve_request_pool`.
+///
+/// When the request cannot run privately (`requires_pool`) or its private state quote exceeds
+/// the executor budget, rebuilding immediately restores pooled serving before the caller rejects
+/// the request. When the request can fall back to private admission within budget, deferring the
+/// rebuild avoids capturing a pool that `prepare_reservation_for` would immediately retire.
+pub(super) const fn should_restore_baseline_pool(
+    demand: usize,
+    requires_pool: bool,
+    private_within_budget: bool,
+) -> bool {
+    demand > 0 && (requires_pool || !private_within_budget)
+}
+
 impl CudaExecutor {
     pub(super) fn pool_funding(&self) -> Result<(u64, u64)> {
         let scratch = self.loaded.shared_scratch_bytes()?;
@@ -172,23 +187,35 @@ impl CudaExecutor {
         self.retire_request_pool()?;
         self.warm_slot_pool_for(capacity, demand);
         if self.slots.is_none() {
-            return self.handle_unfunded_pool_capture(capacity, demand);
+            return self.handle_unfunded_pool_capture(capacity, demand, tokens, readout);
         }
         Ok(())
     }
 
-    fn handle_unfunded_pool_capture(&mut self, capacity: usize, demand: usize) -> Result<()> {
+    fn handle_unfunded_pool_capture(
+        &mut self,
+        capacity: usize,
+        demand: usize,
+        tokens: usize,
+        readout: OutputReadout,
+    ) -> Result<()> {
         if let Some(fatal) = self.fatal.clone() {
             return Err(fatal);
         }
         let reason = self.pool_failure_reason.clone();
+        let requires_pool = self.draft_pooling().requires_pool();
+        let private_within_budget = self
+            .reservation_budget(tokens, readout, true)
+            .is_ok_and(|needed| needed <= self.budget);
         if demand > 0 {
-            // Restore the baseline zero-demand pool so subsequent ordinary requests keep
-            // pooled serving after an oversized request could not be funded in a pool.
+            // An oversized request-length demand failing to fund does not make smaller pools
+            // infeasible; clear `slots_disabled` so later shorter requests can recapture.
             self.slots_disabled = false;
-            self.warm_slot_pool_for(capacity, 0);
+            if should_restore_baseline_pool(demand, requires_pool, private_within_budget) {
+                self.warm_slot_pool_for(capacity, 0);
+            }
         }
-        match pool_capture_fallback(self.fatal.is_some(), self.draft_pooling().requires_pool()) {
+        match pool_capture_fallback(self.fatal.is_some(), requires_pool) {
             PoolCaptureFallback::Fatal => Err(self.fatal.clone().unwrap_or_else(|| {
                 Error::new(ErrorCode::Backend, "CUDA executor entered fatal state")
             })),
@@ -251,7 +278,7 @@ impl CudaExecutor {
             && self.drafter.idle()
     }
 
-    fn retire_request_pool(&mut self) -> Result<()> {
+    pub(super) fn retire_request_pool(&mut self) -> Result<()> {
         tracing::info!(target: "infer::cuda_admission", "retired idle CUDA request pool");
         let device = self.loaded.device();
         // Demote live hot prefixes (including page-backed KV) to host RAM before dropping the pool.

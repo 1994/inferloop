@@ -135,24 +135,10 @@ impl CudaExecutor {
         {
             return Ok(());
         }
+        let (pool_width, pool_capacity) = (pool.width(), pool.capacity());
         self.idle()?;
-        let pool_width = pool.width();
-        let pool_capacity = pool.capacity();
         let before = self.physical_available()?;
-        self.ragged = None;
-        self.worker = None;
-        self.homes.clear();
-        self.drafter.detach();
-        drop(self.slots.take());
-        self.pool_quote = None;
-        // Subsequent solo requests remain private; actual concurrent retries may
-        // rebuild a funded shared pool without retaining the old bucket geometry.
-        self.slots_disabled = false;
-        if let Err(error) = self.loaded.device().reclaim_barrier() {
-            self.fatal = Some(error.clone());
-            return Err(error);
-        }
-        self.loaded.reclaim_idle_prompt_scratch()?;
+        self.retire_request_pool()?;
         let after = self.physical_available()?;
         tracing::info!(
             target: "infer::cuda_admission",
