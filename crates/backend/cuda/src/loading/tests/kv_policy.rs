@@ -29,18 +29,28 @@ fn graph_with_kv_reader(op: TensorOp) -> Result<DataflowGraph> {
     })
 }
 
-fn dense_attention(head_dim: usize) -> TensorOp {
+fn attention(
+    head_dim: usize,
+    bias: Option<RelativeBias>,
+    sinks: bool,
+    bidirectional: bool,
+    sparse: Option<SparseAttention>,
+) -> TensorOp {
     TensorOp::Attention {
         query_heads: 8,
         kv_heads: 2,
         head_dim,
         window: None,
-        bias: None,
-        sinks: false,
-        bidirectional: false,
+        bias,
+        sinks,
+        bidirectional,
         scale: None,
-        sparse: None,
+        sparse,
     }
+}
+
+fn dense_attention(head_dim: usize) -> TensorOp {
+    attention(head_dim, None, false, false, None)
 }
 
 #[test]
@@ -64,26 +74,27 @@ fn graph_ineligible_rejects_empty_and_unsupported_kv_readers() -> Result<()> {
         );
     }
 
-    let biased = TensorOp::Attention {
-        bias: Some(RelativeBias { rank: 1, extent: 8 }),
-        ..dense_attention(128)
-    };
+    let biased = attention(
+        128,
+        Some(RelativeBias { rank: 1, extent: 8 }),
+        false,
+        false,
+        None,
+    );
     assert!(graph_ineligible(&graph_with_kv_reader(biased)?).is_some());
 
-    let sinks = TensorOp::Attention {
-        sinks: true,
-        ..dense_attention(128)
-    };
+    let sinks = attention(128, None, true, false, None);
     assert!(graph_ineligible(&graph_with_kv_reader(sinks)?).is_some());
 
-    let bidirectional = TensorOp::Attention {
-        bidirectional: true,
-        ..dense_attention(128)
-    };
+    let bidirectional = attention(128, None, false, true, None);
     assert!(graph_ineligible(&graph_with_kv_reader(bidirectional)?).is_some());
 
-    let sparse = TensorOp::Attention {
-        sparse: Some(SparseAttention {
+    let sparse = attention(
+        128,
+        None,
+        false,
+        false,
+        Some(SparseAttention {
             query_heads: 4,
             kv_heads: 1,
             head_dim: 64,
@@ -94,8 +105,7 @@ fn graph_ineligible_rejects_empty_and_unsupported_kv_readers() -> Result<()> {
             norm_epsilon: 1e-6,
             norm_offset: 0.0,
         }),
-        ..dense_attention(128)
-    };
+    );
     assert!(graph_ineligible(&graph_with_kv_reader(sparse)?).is_some());
 
     assert!(graph_ineligible(&graph_with_kv_reader(TensorOp::Linear)?).is_some());

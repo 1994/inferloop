@@ -70,7 +70,7 @@ impl Entry {
                 .trials
                 .iter()
                 .zip(variants)
-                .all(|(t, v)| t.variant == *v && t.valid(s))
+                .all(|(t, v)| t.variant == *v && t.valid(s, reference::MAX_ERROR))
             && self.history_f64_rows
                 == variants.len()
                     * HISTORY_CASES
