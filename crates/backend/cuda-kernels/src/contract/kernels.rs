@@ -2062,6 +2062,60 @@ pub struct ConvBf16Buffers<'a> {
     pub metadata: Buffer<'a, i32>,
 }
 
+/// Operands of a ragged 4-tap convolution with F32 activations over per-slot history rings.
+#[derive(Clone, Copy)]
+pub struct RaggedConvBuffers<'a> {
+    pub output: Buffer<'a, f32>,
+    pub history: [Buffer<'a, f32>; CONV_HISTORY],
+    pub input: Buffer<'a, f32>,
+    pub weight: Buffer<'a, f32>,
+    pub header: Buffer<'a, i32>,
+    pub row_meta: Buffer<'a, i32>,
+    pub batch_info: Buffer<'a, i32>,
+}
+
+/// Operands of a ragged 4-tap convolution with BF16 activations over F32 per-slot history rings.
+#[derive(Clone, Copy)]
+pub struct RaggedConvBf16Buffers<'a> {
+    pub output: Buffer<'a, Bf16>,
+    pub history: [Buffer<'a, f32>; CONV_HISTORY],
+    pub input: Buffer<'a, Bf16>,
+    pub weight: Buffer<'a, f32>,
+    pub header: Buffer<'a, i32>,
+    pub row_meta: Buffer<'a, i32>,
+    pub batch_info: Buffer<'a, i32>,
+}
+
+/// Operands of a ragged gated delta recurrence with F32 activations over per-slot state matrices.
+#[derive(Clone, Copy)]
+pub struct RaggedDeltaBuffers<'a> {
+    pub out: Buffer<'a, f32>,
+    pub state: StateBuffer<'a>,
+    pub qkv: Buffer<'a, f32>,
+    pub beta: Buffer<'a, f32>,
+    pub alpha: Buffer<'a, f32>,
+    pub decay: Buffer<'a, f32>,
+    pub bias: Buffer<'a, f32>,
+    pub header: Buffer<'a, i32>,
+    pub row_meta: Buffer<'a, i32>,
+    pub batch_info: Buffer<'a, i32>,
+}
+
+/// Operands of a ragged gated delta recurrence with BF16 activations over per-slot state matrices.
+#[derive(Clone, Copy)]
+pub struct RaggedDeltaBf16Buffers<'a> {
+    pub out: Buffer<'a, Bf16>,
+    pub state: StateBuffer<'a>,
+    pub qkv: Buffer<'a, Bf16>,
+    pub beta: Buffer<'a, Bf16>,
+    pub alpha: Buffer<'a, Bf16>,
+    pub decay: Buffer<'a, f32>,
+    pub bias: Buffer<'a, f32>,
+    pub header: Buffer<'a, i32>,
+    pub row_meta: Buffer<'a, i32>,
+    pub batch_info: Buffer<'a, i32>,
+}
+
 /// Operands of the fused single-slot convolution verification with BF16 activations.
 #[derive(Clone, Copy)]
 pub struct FusedConvBf16Buffers<'a> {
@@ -2748,6 +2802,58 @@ pub trait Recurrent: Send + Sync {
     ) -> Result<()> {
         let _ = (recording, shape, output, scratch);
         Err(unsupported("Recurrent::transpose_bf16"))
+    }
+
+    /// Execute a ragged 4-tap convolution over F32 activations, updating non-verify slot history.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn conv_ragged(
+        &self,
+        recording: &Recording<'_>,
+        plan: &RaggedConvPlan,
+        buffers: &RaggedConvBuffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, plan, buffers);
+        Err(unsupported("Recurrent::conv_ragged"))
+    }
+
+    /// Execute a ragged 4-tap convolution over BF16 activations, updating non-verify slot history.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn conv_ragged_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &RaggedConvPlan,
+        buffers: &RaggedConvBf16Buffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, plan, buffers);
+        Err(unsupported("Recurrent::conv_ragged_bf16"))
+    }
+
+    /// Execute a ragged gated delta recurrence over F32 activations, updating non-verify states.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn delta_ragged(
+        &self,
+        recording: &Recording<'_>,
+        plan: &RaggedDeltaPlan,
+        buffers: &RaggedDeltaBuffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, plan, buffers);
+        Err(unsupported("Recurrent::delta_ragged"))
+    }
+
+    /// Execute a ragged gated delta recurrence over BF16 activations, updating non-verify states.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn delta_ragged_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &RaggedDeltaPlan,
+        buffers: &RaggedDeltaBf16Buffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, plan, buffers);
+        Err(unsupported("Recurrent::delta_ragged_bf16"))
     }
 }
 

@@ -68,7 +68,8 @@ pub use kernels::{
     NormBuffers, NormFp4Buffers, NormFp8BlockBuffers, NormFp8RowBuffers, NormMaximumBuffers,
     NormRopeBf16Buffers, NormRopeBuffers, PoolDeltaBf16Buffers, PoolDeltaBuffers,
     PreparedDeltaBf16Buffers, PreparedDeltaBuffers, ProductBf16Buffers, ProductBuffers, Projection,
-    REPLAY_CURSOR_FIELDS, Recurrent, RecurrentPool, ReplayBuffers, Rope, RopeBf16Buffers,
+    REPLAY_CURSOR_FIELDS, RaggedConvBf16Buffers, RaggedConvBuffers, RaggedDeltaBf16Buffers,
+    RaggedDeltaBuffers, Recurrent, RecurrentPool, ReplayBuffers, Rope, RopeBf16Buffers,
     RopeBuffers, RouteCompaction, Sampling, SegmentBf16Input, SegmentInput, SegmentWeight, State,
     StateBuffer, WeightRef,
 };
@@ -79,8 +80,8 @@ pub use plan::{
     FusionShape, GemmLoop, GemmPlan, GreedyPlan, LastRowsKind, LastRowsPlan, LinearRowsPlan,
     MediaFeatureRowsPlan, NARROW_GRANULE, NORM_ROPE_MAX_HEAD_DIM, NormLayout, NormPlan,
     NormRopePlan, PoolConvPlan, PoolDeltaPlan, PoolGemvPlan, PromptPlan, QuantNormPlan,
-    RecurrentShape, RopeMode, RopePlan, RoutePlan, RowNormPlan, RowsKernel, RowsPlan, SamplePlan,
-    SplitGemmPlan, SplitPlan, THREE_ROWS, UnaryOp,
+    RaggedConvPlan, RaggedDeltaPlan, RecurrentShape, RopeMode, RopePlan, RoutePlan, RowNormPlan,
+    RowsKernel, RowsPlan, SamplePlan, SplitGemmPlan, SplitPlan, THREE_ROWS, UnaryOp,
 };
 pub use ple::{DilatedConvPlan, MAX_PLE_CONV_HISTORY, PleGatherFormat, PleGatherPlan, PleOps};
 pub use recording::{Foreign, Recording};

@@ -8,9 +8,12 @@ use crate::contract::buffer::{Bf16, Buffer, Width};
 use crate::contract::kernels::{
     CONV_HISTORY, ChunkBf16Buffers, ChunkBuffers, ConvBf16Buffers, ConvBuffers, DeltaBf16Buffers,
     DeltaBuffers, DeltaScanBf16Buffers, GateBf16Buffers, GateBuffers, PreparedDeltaBf16Buffers,
-    PreparedDeltaBuffers, Recurrent, StateBuffer,
+    PreparedDeltaBuffers, RaggedConvBf16Buffers, RaggedConvBuffers, RaggedDeltaBf16Buffers,
+    RaggedDeltaBuffers, Recurrent, StateBuffer,
 };
-use crate::contract::plan::{ConvKernel, DeltaKernel, DeltaStepPlan, RecurrentShape};
+use crate::contract::plan::{
+    ConvKernel, DeltaKernel, DeltaStepPlan, RaggedConvPlan, RaggedDeltaPlan, RecurrentShape,
+};
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
 use std::sync::{Arc, OnceLock};
@@ -29,11 +32,13 @@ const MMA_SCAN_V_TILE: usize = 16;
 /// Threads per CTA (`4` warps) in `rec_chunk_scan_mma`.
 const MMA_SCAN_THREADS: u32 = 128;
 const META_STRIDE: usize = 4;
+const RAGGED_HEADER_WORDS: usize = 4;
+const RAGGED_BATCH_INFO_STRIDE: usize = 4;
 const MIN_META_LEN: usize = 3;
 const MAX_WARP_DIM: usize = 512;
 const MAX_CHUNK: usize = 64;
 
-const ENTRIES: [&str; 41] = [
+const ENTRIES: [&str; 45] = [
     "rec_conv_step",
     "rec_conv_step_bf16",
     "rec_conv_checkpoint",
@@ -50,6 +55,8 @@ const ENTRIES: [&str; 41] = [
     "rec_conv_verify_fused_bf16",
     "rec_conv_commit_fused",
     "rec_conv_commit_pool",
+    "rec_conv_ragged",
+    "rec_conv_ragged_bf16",
     "rec_delta_step",
     "rec_delta_step_bf16",
     "rec_normalize",
@@ -74,6 +81,8 @@ const ENTRIES: [&str; 41] = [
     "rec_delta_verify_pool",
     "rec_delta_verify_pool_bf16",
     "rec_delta_commit_pool",
+    "rec_delta_ragged",
+    "rec_delta_ragged_bf16",
     "rec_pack_parameters",
 ];
 
@@ -1238,6 +1247,100 @@ impl Recurrent for FatbinRecurrent {
     ) -> Result<()> {
         self.record_transpose_generic(recording, shape, output, scratch, "rec_transpose_bf16")
     }
+
+    fn conv_ragged(
+        &self,
+        recording: &Recording<'_>,
+        plan: &RaggedConvPlan,
+        buffers: &RaggedConvBuffers<'_>,
+    ) -> Result<()> {
+        self.record_conv_ragged_generic(
+            recording,
+            plan,
+            (
+                buffers.output,
+                buffers.input,
+                buffers.history,
+                buffers.weight,
+            ),
+            (buffers.header, buffers.row_meta, buffers.batch_info),
+            "rec_conv_ragged",
+        )
+    }
+
+    fn conv_ragged_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &RaggedConvPlan,
+        buffers: &RaggedConvBf16Buffers<'_>,
+    ) -> Result<()> {
+        self.record_conv_ragged_generic(
+            recording,
+            plan,
+            (
+                buffers.output,
+                buffers.input,
+                buffers.history,
+                buffers.weight,
+            ),
+            (buffers.header, buffers.row_meta, buffers.batch_info),
+            "rec_conv_ragged_bf16",
+        )
+    }
+
+    fn delta_ragged(
+        &self,
+        recording: &Recording<'_>,
+        plan: &RaggedDeltaPlan,
+        buffers: &RaggedDeltaBuffers<'_>,
+    ) -> Result<()> {
+        self.record_delta_ragged_generic(
+            recording,
+            plan,
+            (
+                buffers.out,
+                buffers.state,
+                buffers.qkv,
+                buffers.beta,
+                buffers.alpha,
+            ),
+            (
+                buffers.decay,
+                buffers.bias,
+                buffers.header,
+                buffers.row_meta,
+                buffers.batch_info,
+            ),
+            "rec_delta_ragged",
+        )
+    }
+
+    fn delta_ragged_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &RaggedDeltaPlan,
+        buffers: &RaggedDeltaBf16Buffers<'_>,
+    ) -> Result<()> {
+        self.record_delta_ragged_generic(
+            recording,
+            plan,
+            (
+                buffers.out,
+                buffers.state,
+                buffers.qkv,
+                buffers.beta,
+                buffers.alpha,
+            ),
+            (
+                buffers.decay,
+                buffers.bias,
+                buffers.header,
+                buffers.row_meta,
+                buffers.batch_info,
+            ),
+            "rec_delta_ragged_bf16",
+        )
+    }
 }
 
 type ConvRaw<'a, T> = (
@@ -2018,4 +2121,230 @@ impl FatbinRecurrent {
             ],
         )
     }
+
+    fn record_conv_ragged_generic<T: Width>(
+        &self,
+        recording: &Recording<'_>,
+        plan: &RaggedConvPlan,
+        (output, input, history, weight): (
+            Buffer<'_, T>,
+            Buffer<'_, T>,
+            [Buffer<'_, f32>; CONV_HISTORY],
+            Buffer<'_, f32>,
+        ),
+        (header, row_meta, batch_info): (Buffer<'_, i32>, Buffer<'_, i32>, Buffer<'_, i32>),
+        symbol: &'static str,
+    ) -> Result<()> {
+        let RaggedConvPlan {
+            channels,
+            rows,
+            slots,
+            max_segments,
+        } = *plan;
+        if channels == 0 || rows == 0 || slots == 0 || max_segments == 0 {
+            return Err(Error::invalid("invalid ragged conv plan"));
+        }
+        let act_elems = rows
+            .checked_mul(channels)
+            .ok_or_else(|| Error::invalid("ragged conv activation overflow"))?;
+        let state_elems = slots
+            .checked_mul(channels)
+            .ok_or_else(|| Error::invalid("ragged conv state overflow"))?;
+        let weight_elems = channels
+            .checked_mul(CONV_TAPS)
+            .ok_or_else(|| Error::invalid("ragged conv weight overflow"))?;
+        let meta_elems = rows
+            .checked_mul(META_STRIDE)
+            .ok_or_else(|| Error::invalid("ragged conv metadata overflow"))?;
+        let batch_elems = max_segments
+            .checked_mul(RAGGED_BATCH_INFO_STRIDE)
+            .ok_or_else(|| Error::invalid("ragged conv batch_info overflow"))?;
+        let _ = output.require("ragged conv output", act_elems)?;
+        let _ = input.require("ragged conv input", act_elems)?;
+        for ring in history {
+            let _ = ring.require("ragged conv history", state_elems)?;
+        }
+        let _ = weight.require("ragged conv weight", weight_elems)?;
+        require_min(header, "ragged conv header", RAGGED_HEADER_WORDS)?;
+        require_min(row_meta, "ragged conv row_meta", meta_elems)?;
+        require_min(batch_info, "ragged conv batch_info", batch_elems)?;
+        recording.retain(output);
+        recording.retain(input);
+        for ring in history {
+            recording.retain(ring);
+        }
+        recording.retain(weight);
+        recording.retain(header);
+        recording.retain(row_meta);
+        recording.retain(batch_info);
+        let func = recurrent_function(self.ordinal, symbol)?;
+        let grid_x = u32_of(
+            max_segments
+                .checked_add(1)
+                .ok_or_else(|| Error::invalid("ragged conv grid overflow"))?,
+        )?;
+        let grid_y = u32_of(channels.div_ceil(CONV_THREADS as usize))?;
+        record_3d(
+            recording,
+            &func,
+            (grid_x, grid_y, 1),
+            CONV_THREADS,
+            false,
+            vec![
+                Argument::buffer(output),
+                Argument::buffer(history[0]),
+                Argument::buffer(history[1]),
+                Argument::buffer(history[2]),
+                Argument::buffer(input),
+                Argument::buffer(weight),
+                Argument::buffer(header),
+                Argument::buffer(row_meta),
+                Argument::buffer(batch_info),
+                Argument::I32(idx(channels)?),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(slots)?),
+                Argument::I32(idx(max_segments)?),
+            ],
+        )
+    }
+
+    fn record_delta_ragged_generic<T: Width>(
+        &self,
+        recording: &Recording<'_>,
+        plan: &RaggedDeltaPlan,
+        (out, state, qkv, beta, alpha): (
+            Buffer<'_, T>,
+            StateBuffer<'_>,
+            Buffer<'_, T>,
+            Buffer<'_, T>,
+            Buffer<'_, T>,
+        ),
+        (decay, bias, header, row_meta, batch_info): (
+            Buffer<'_, f32>,
+            Buffer<'_, f32>,
+            Buffer<'_, i32>,
+            Buffer<'_, i32>,
+            Buffer<'_, i32>,
+        ),
+        symbol: &'static str,
+    ) -> Result<()> {
+        let RaggedDeltaPlan {
+            key_heads: kh,
+            value_heads: vh,
+            key_run,
+            dim,
+            rows,
+            slots,
+            max_segments,
+        } = *plan;
+        let (out_elems, qkv_elems, param_elems, state_elems, meta_elems, batch_elems) =
+            validate_ragged_delta_plan(*plan)?;
+        let _ = out.require("ragged delta out", out_elems)?;
+        let _ = qkv.require("ragged delta qkv", qkv_elems)?;
+        let _ = beta.require("ragged delta beta", param_elems)?;
+        let _ = alpha.require("ragged delta alpha", param_elems)?;
+        let _ = decay.require("ragged delta decay", vh)?;
+        let _ = bias.require("ragged delta bias", vh)?;
+        require_min(header, "ragged delta header", RAGGED_HEADER_WORDS)?;
+        require_min(row_meta, "ragged delta row_meta", meta_elems)?;
+        require_min(batch_info, "ragged delta batch_info", batch_elems)?;
+        let (state_arg, is_bf16) = state_arg(recording, state, "ragged delta state", state_elems)?;
+        for buf in [out, qkv, beta, alpha] {
+            recording.retain(buf);
+        }
+        recording.retain(decay);
+        recording.retain(bias);
+        recording.retain(header);
+        recording.retain(row_meta);
+        recording.retain(batch_info);
+        let func = recurrent_function(self.ordinal, symbol)?;
+        let grid_x = u32_of(
+            max_segments
+                .checked_add(1)
+                .and_then(|s| s.checked_mul(vh))
+                .ok_or_else(|| Error::invalid("ragged delta grid overflow"))?,
+        )?;
+        record_3d(
+            recording,
+            &func,
+            (grid_x, u32_of(dim)?, 1),
+            WARP_THREADS,
+            false,
+            vec![
+                Argument::buffer(out),
+                state_arg,
+                Argument::buffer(qkv),
+                Argument::buffer(beta),
+                Argument::buffer(alpha),
+                Argument::buffer(decay),
+                Argument::buffer(bias),
+                Argument::buffer(header),
+                Argument::buffer(row_meta),
+                Argument::buffer(batch_info),
+                Argument::I32(idx(kh)?),
+                Argument::I32(idx(vh)?),
+                Argument::I32(idx(key_run)?),
+                Argument::I32(idx(dim)?),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(slots)?),
+                Argument::I32(idx(max_segments)?),
+                Argument::I32(is_bf16),
+            ],
+        )
+    }
+}
+
+fn validate_ragged_delta_plan(
+    plan: RaggedDeltaPlan,
+) -> Result<(usize, usize, usize, usize, usize, usize)> {
+    let RaggedDeltaPlan {
+        key_heads: kh,
+        value_heads: vh,
+        key_run,
+        dim,
+        rows,
+        slots,
+        max_segments,
+    } = plan;
+    if kh == 0
+        || vh == 0
+        || key_run == 0
+        || dim == 0
+        || dim > MAX_WARP_DIM
+        || rows == 0
+        || slots == 0
+        || max_segments == 0
+    {
+        return Err(Error::invalid("invalid ragged delta plan"));
+    }
+    let out_elems = rows
+        .checked_mul(vh)
+        .and_then(|v| v.checked_mul(dim))
+        .ok_or_else(|| Error::invalid("ragged delta output overflow"))?;
+    let qkv_elems = rows
+        .checked_mul(2 * kh + vh)
+        .and_then(|v| v.checked_mul(dim))
+        .ok_or_else(|| Error::invalid("ragged delta qkv overflow"))?;
+    let param_elems = rows
+        .checked_mul(vh)
+        .ok_or_else(|| Error::invalid("ragged delta param overflow"))?;
+    let state_elems = slots
+        .checked_mul(vh)
+        .and_then(|v| v.checked_mul(dim))
+        .and_then(|v| v.checked_mul(dim))
+        .ok_or_else(|| Error::invalid("ragged delta state overflow"))?;
+    let meta_elems = rows
+        .checked_mul(META_STRIDE)
+        .ok_or_else(|| Error::invalid("ragged delta metadata overflow"))?;
+    let batch_elems = max_segments
+        .checked_mul(RAGGED_BATCH_INFO_STRIDE)
+        .ok_or_else(|| Error::invalid("ragged delta batch_info overflow"))?;
+    Ok((
+        out_elems,
+        qkv_elems,
+        param_elems,
+        state_elems,
+        meta_elems,
+        batch_elems,
+    ))
 }

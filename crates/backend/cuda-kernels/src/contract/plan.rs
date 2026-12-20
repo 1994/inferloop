@@ -489,3 +489,35 @@ pub struct PoolConvPlan {
     /// The kernel specialized for the fused candidate count.
     pub fused: bool,
 }
+
+/// Ragged causal 4-tap convolution over heterogeneous prefill, decode, and verify segments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RaggedConvPlan {
+    /// Channel width of the input, output, and history rings.
+    pub channels: usize,
+    /// Total rows in the ragged activation buffer (active tokens plus inactive tail).
+    pub rows: usize,
+    /// Total slot rows in the per-slot history rings.
+    pub slots: usize,
+    /// Upper bound on active segments dispatched in one static CUDA graph launch.
+    pub max_segments: usize,
+}
+
+/// Ragged gated delta recurrence over heterogeneous prefill, decode, and verify segments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RaggedDeltaPlan {
+    /// Number of key/query heads per row.
+    pub key_heads: usize,
+    /// Number of value heads per row.
+    pub value_heads: usize,
+    /// Adjacent value heads sharing one key head (`v / key_run % key_heads`).
+    pub key_run: usize,
+    /// Head dimension (`dim <= 512`).
+    pub dim: usize,
+    /// Total rows in the ragged activation buffer (active tokens plus inactive tail).
+    pub rows: usize,
+    /// Total slot rows in the recurrent state buffer.
+    pub slots: usize,
+    /// Upper bound on active segments dispatched in one static CUDA graph launch.
+    pub max_segments: usize,
+}

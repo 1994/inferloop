@@ -5,10 +5,12 @@ use crate::contract::kernels::{
     ChunkBf16Buffers, ChunkBuffers, ConvBf16Buffers, ConvBuffers, DeltaBuffers,
     DeltaScanBf16Buffers, FusedConvBf16Buffers, FusedConvBuffers, FusedDeltaBuffers,
     GateBf16Buffers, GateBuffers, PoolDeltaBf16Buffers, PoolDeltaBuffers, PreparedDeltaBuffers,
+    RaggedConvBf16Buffers, RaggedConvBuffers, RaggedDeltaBf16Buffers, RaggedDeltaBuffers,
     Recurrent, RecurrentPool, StateBuffer,
 };
 use crate::contract::plan::{
-    ConvKernel, DeltaKernel, DeltaStepPlan, PoolConvPlan, PoolDeltaPlan, RecurrentShape,
+    ConvKernel, DeltaKernel, DeltaStepPlan, PoolConvPlan, PoolDeltaPlan, RaggedConvPlan,
+    RaggedDeltaPlan, RecurrentShape,
 };
 use crate::contract::recording::Recording;
 use infer_core::Result;
@@ -1531,4 +1533,443 @@ fn check_bf16_chunk_vs_scan(device: &Device, rec: &dyn Recurrent) {
     let c_host = bf16_to_f32(&device.read(&c_out).expect("read c_out"));
     let s_host = bf16_to_f32(&device.read(&s_out).expect("read s_out"));
     assert_close(&c_host, &s_host, TOL_BF16, "chunk_bf16_vs_scan_bf16");
+}
+
+const RAGGED_ROLE_PREFILL: i32 = 0;
+const RAGGED_ROLE_DECODE: i32 = 1;
+const RAGGED_ROLE_VERIFY: i32 = 2;
+const RAGGED_TEST_ROWS: usize = 12;
+const RAGGED_TEST_SLOTS: usize = 5;
+const RAGGED_TEST_MAX_SEGS: usize = 4;
+
+struct RaggedFixture {
+    header: Allocation<i32>,
+    row_meta: Allocation<i32>,
+    batch_info: Allocation<i32>,
+    /// `(slot, q_start, q_len, role)` for each active segment.
+    segments: [(usize, usize, usize, i32); 3],
+}
+
+fn upload_ragged_fixture(device: &Device) -> RaggedFixture {
+    // Active segments: Prefill(slot=3, rows 0..4), Decode(slot=0, row 4..5), Verify(slot=2, rows 5..8).
+    // Slots 1 and 4 are untouched; rows 8..12 are inactive tail.
+    let segments = [
+        (3usize, 0usize, 4usize, RAGGED_ROLE_PREFILL),
+        (0usize, 4usize, 1usize, RAGGED_ROLE_DECODE),
+        (2usize, 5usize, 3usize, RAGGED_ROLE_VERIFY),
+    ];
+    let header = device.upload(vec![0i32, 3, 12, 8]).expect("header");
+    let mut row_meta = vec![0i32, -1, -1, -1].repeat(RAGGED_TEST_ROWS);
+    let mut batch_info = vec![0i32; RAGGED_TEST_MAX_SEGS * META_FIELDS];
+    for (seg_idx, &(slot, q_start, q_len, role)) in segments.iter().enumerate() {
+        let b = seg_idx * META_FIELDS;
+        batch_info[b] = i32::try_from(q_start).expect("q_start");
+        batch_info[b + 1] = i32::try_from(q_len).expect("q_len");
+        batch_info[b + 2] = i32::try_from(q_len + 4).expect("kv_len");
+        batch_info[b + 3] = i32::try_from(slot).expect("slot");
+        for offset in 0..q_len {
+            let m = (q_start + offset) * META_FIELDS;
+            row_meta[m] = i32::try_from(q_start + offset + 1).expect("tok");
+            row_meta[m + 1] = i32::try_from(slot).expect("slot");
+            row_meta[m + 2] = i32::try_from(offset + 2).expect("pos");
+            row_meta[m + 3] = role;
+        }
+    }
+    RaggedFixture {
+        header,
+        row_meta: device.upload(row_meta).expect("row_meta"),
+        batch_info: device.upload(batch_info).expect("batch_info"),
+        segments,
+    }
+}
+
+fn check_conv_ragged_case(device: &Device, fixture: &RaggedFixture, use_bf16: bool) {
+    const CHANNELS: usize = 16;
+    let rec = &*kernels(0).recurrent;
+    let init_hist: [Vec<f32>; 3] = [
+        (0..RAGGED_TEST_SLOTS * CHANNELS)
+            .map(|i| idx_f32(i).mul_add(0.03, -0.4))
+            .collect(),
+        (0..RAGGED_TEST_SLOTS * CHANNELS)
+            .map(|i| idx_f32(i).mul_add(0.02, 0.1))
+            .collect(),
+        (0..RAGGED_TEST_SLOTS * CHANNELS)
+            .map(|i| idx_f32(i).mul_add(-0.025, 0.3))
+            .collect(),
+    ];
+    let weights_host: Vec<f32> = (0..CHANNELS * 4)
+        .map(|i| idx_f32(i % 13).mul_add(0.05, -0.25))
+        .collect();
+    let input_raw: Vec<f32> = (0..RAGGED_TEST_ROWS * CHANNELS)
+        .map(|i| idx_f32(i % 19).mul_add(0.07, -0.6))
+        .collect();
+    let input_ref: Vec<f32> = if use_bf16 {
+        input_raw
+            .iter()
+            .map(|&v| bf16::from_f32(v).to_f32())
+            .collect()
+    } else {
+        input_raw.clone()
+    };
+
+    let h0 = device.upload(init_hist[0].clone()).expect("h0");
+    let h1 = device.upload(init_hist[1].clone()).expect("h1");
+    let h2 = device.upload(init_hist[2].clone()).expect("h2");
+    let weight_dev = device.upload(weights_host.clone()).expect("weight");
+    let plan = RaggedConvPlan {
+        channels: CHANNELS,
+        rows: RAGGED_TEST_ROWS,
+        slots: RAGGED_TEST_SLOTS,
+        max_segments: RAGGED_TEST_MAX_SEGS,
+    };
+
+    let actual_out = if use_bf16 {
+        let in_bf16 = device
+            .upload(
+                input_raw
+                    .iter()
+                    .copied()
+                    .map(bf16::from_f32)
+                    .collect::<Vec<_>>(),
+            )
+            .expect("in_bf16");
+        let out_bf16 = device
+            .upload(vec![bf16::from_f32(-9.0); RAGGED_TEST_ROWS * CHANNELS])
+            .expect("out_bf16");
+        run_graph(device, |scope| {
+            rec.conv_ragged_bf16(
+                scope,
+                &plan,
+                &RaggedConvBf16Buffers {
+                    output: out_bf16.bf16_buffer(),
+                    history: [h0.buffer(), h1.buffer(), h2.buffer()],
+                    input: in_bf16.bf16_buffer(),
+                    weight: weight_dev.buffer(),
+                    header: fixture.header.buffer(),
+                    row_meta: fixture.row_meta.buffer(),
+                    batch_info: fixture.batch_info.buffer(),
+                },
+            )
+        })
+        .expect("conv_ragged_bf16");
+        bf16_to_f32(&device.read(&out_bf16).expect("read out_bf16"))
+    } else {
+        let in_f32 = device.upload(input_raw).expect("in_f32");
+        let out_f32 = device
+            .upload(vec![-9.0f32; RAGGED_TEST_ROWS * CHANNELS])
+            .expect("out_f32");
+        run_graph(device, |scope| {
+            rec.conv_ragged(
+                scope,
+                &plan,
+                &RaggedConvBuffers {
+                    output: out_f32.buffer(),
+                    history: [h0.buffer(), h1.buffer(), h2.buffer()],
+                    input: in_f32.buffer(),
+                    weight: weight_dev.buffer(),
+                    header: fixture.header.buffer(),
+                    row_meta: fixture.row_meta.buffer(),
+                    batch_info: fixture.batch_info.buffer(),
+                },
+            )
+        })
+        .expect("conv_ragged");
+        device.read(&out_f32).expect("read out_f32")
+    };
+
+    verify_conv_ragged_result(
+        fixture,
+        CHANNELS,
+        (&init_hist, &weights_host, &input_ref),
+        &actual_out,
+        (
+            &device.read(&h0).expect("read h0"),
+            &device.read(&h1).expect("read h1"),
+            &device.read(&h2).expect("read h2"),
+        ),
+        use_bf16,
+    );
+}
+
+fn verify_conv_ragged_result(
+    fixture: &RaggedFixture,
+    channels: usize,
+    (init_hist, weights, input_ref): (&[Vec<f32>; 3], &[f32], &[f32]),
+    actual_out: &[f32],
+    (got_h0, got_h1, got_h2): (&[f32], &[f32], &[f32]),
+    use_bf16: bool,
+) {
+    let mut want_out = vec![0.0f32; RAGGED_TEST_ROWS * channels];
+    let mut want_hist = init_hist.clone();
+    for &(slot, q_start, q_len, role) in &fixture.segments {
+        let span = slot * channels..(slot + 1) * channels;
+        let mut ring = [
+            init_hist[0][span.clone()].to_vec(),
+            init_hist[1][span.clone()].to_vec(),
+            init_hist[2][span.clone()].to_vec(),
+        ];
+        for offset in 0..q_len {
+            let row = q_start + offset;
+            let row_span = row * channels..(row + 1) * channels;
+            let step_out = scalar_conv_step(&mut ring, &input_ref[row_span.clone()], weights, true);
+            want_out[row_span].copy_from_slice(&step_out);
+        }
+        if role != RAGGED_ROLE_VERIFY {
+            want_hist[0][span.clone()].copy_from_slice(&ring[0]);
+            want_hist[1][span.clone()].copy_from_slice(&ring[1]);
+            want_hist[2][span].copy_from_slice(&ring[2]);
+        }
+    }
+    let tol = if use_bf16 { TOL_BF16 } else { TOL_F32 };
+    assert_close(actual_out, &want_out, tol, "conv_ragged output");
+    assert_close(got_h0, &want_hist[0], TOL_F32, "conv_ragged h0");
+    assert_close(got_h1, &want_hist[1], TOL_F32, "conv_ragged h1");
+    assert_close(got_h2, &want_hist[2], TOL_F32, "conv_ragged h2");
+    for row in 8..RAGGED_TEST_ROWS {
+        assert!(
+            actual_out[row * channels..(row + 1) * channels]
+                .iter()
+                .all(|&v| v == 0.0),
+            "inactive conv tail row {row} must be zero"
+        );
+    }
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_conv_ragged_matches_reference() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let fixture = upload_ragged_fixture(&device);
+    check_conv_ragged_case(&device, &fixture, false);
+    check_conv_ragged_case(&device, &fixture, true);
+}
+
+fn check_delta_ragged_case(
+    device: &Device,
+    fixture: &RaggedFixture,
+    use_bf16_act: bool,
+    use_bf16_state: bool,
+) {
+    const KH: usize = 2;
+    const VH: usize = 4;
+    const KEY_RUN: usize = 2;
+    const DIM: usize = 64;
+    let rec = &*kernels(0).recurrent;
+    let qkv_stride = 2 * KH + VH;
+    let state_elems = RAGGED_TEST_SLOTS * VH * DIM * DIM;
+    let qkv_raw: Vec<f32> = (0..RAGGED_TEST_ROWS * qkv_stride * DIM)
+        .map(|i| idx_f32(i % 23).mul_add(0.04, -0.44))
+        .collect();
+    let beta_raw: Vec<f32> = (0..RAGGED_TEST_ROWS * VH)
+        .map(|i| idx_f32(i % 11).mul_add(0.15, -0.75))
+        .collect();
+    let alpha_raw: Vec<f32> = (0..RAGGED_TEST_ROWS * VH)
+        .map(|i| idx_f32(i % 9).mul_add(0.12, -0.5))
+        .collect();
+    let decay_host: Vec<f32> = (0..VH).map(|i| idx_f32(i).mul_add(0.2, -1.2)).collect();
+    let bias_host: Vec<f32> = (0..VH).map(|i| idx_f32(i).mul_add(0.08, -0.1)).collect();
+    let init_state_raw: Vec<f32> = (0..state_elems)
+        .map(|i| idx_f32(i % 17).mul_add(0.015, -0.12))
+        .collect();
+
+    let round_act = |vals: &[f32]| -> Vec<f32> {
+        if use_bf16_act {
+            vals.iter().map(|&v| bf16::from_f32(v).to_f32()).collect()
+        } else {
+            vals.to_vec()
+        }
+    };
+    let init_state_ref: Vec<f32> = if use_bf16_state {
+        init_state_raw
+            .iter()
+            .map(|&v| bf16::from_f32(v).to_f32())
+            .collect()
+    } else {
+        init_state_raw.clone()
+    };
+    let decay_dev = device.upload(decay_host.clone()).expect("decay");
+    let bias_dev = device.upload(bias_host.clone()).expect("bias");
+    let plan = RaggedDeltaPlan {
+        key_heads: KH,
+        value_heads: VH,
+        key_run: KEY_RUN,
+        dim: DIM,
+        rows: RAGGED_TEST_ROWS,
+        slots: RAGGED_TEST_SLOTS,
+        max_segments: RAGGED_TEST_MAX_SEGS,
+    };
+
+    let (actual_out, actual_state) = launch_delta_ragged(
+        device,
+        rec,
+        &plan,
+        fixture,
+        (&qkv_raw, &beta_raw, &alpha_raw, &init_state_raw),
+        (&decay_dev, &bias_dev),
+        (use_bf16_act, use_bf16_state),
+    );
+    verify_delta_ragged_result(
+        fixture,
+        (KH, VH, KEY_RUN, DIM),
+        (
+            &round_act(&qkv_raw),
+            &round_act(&beta_raw),
+            &round_act(&alpha_raw),
+        ),
+        (&decay_host, &bias_host, &init_state_ref),
+        (&actual_out, &actual_state),
+        use_bf16_act || use_bf16_state,
+    );
+}
+
+fn launch_delta_ragged(
+    device: &Device,
+    rec: &dyn Recurrent,
+    plan: &RaggedDeltaPlan,
+    fixture: &RaggedFixture,
+    (qkv_raw, beta_raw, alpha_raw, init_state): (&[f32], &[f32], &[f32], &[f32]),
+    (decay_dev, bias_dev): (&Allocation<f32>, &Allocation<f32>),
+    (use_bf16_act, use_bf16_state): (bool, bool),
+) -> (Vec<f32>, Vec<f32>) {
+    let out_elems = plan.rows * plan.value_heads * plan.dim;
+    let state_f32 = device.upload(init_state.to_vec()).expect("st_f32");
+    let state_bf16 = device
+        .upload(
+            init_state
+                .iter()
+                .copied()
+                .map(bf16::from_f32)
+                .collect::<Vec<_>>(),
+        )
+        .expect("st_bf16");
+    let state_buf = if use_bf16_state {
+        StateBuffer::Bf16(state_bf16.bf16_buffer())
+    } else {
+        StateBuffer::F32(state_f32.buffer())
+    };
+    let actual_out = if use_bf16_act {
+        let to_bf16 =
+            |vals: &[f32]| -> Vec<bf16> { vals.iter().copied().map(bf16::from_f32).collect() };
+        let qkv_dev = device.upload(to_bf16(qkv_raw)).expect("qkv");
+        let beta_dev = device.upload(to_bf16(beta_raw)).expect("beta");
+        let alpha_dev = device.upload(to_bf16(alpha_raw)).expect("alpha");
+        let out_dev = device
+            .upload(vec![bf16::from_f32(-9.0); out_elems])
+            .expect("out");
+        run_graph(device, |scope| {
+            rec.delta_ragged_bf16(
+                scope,
+                plan,
+                &RaggedDeltaBf16Buffers {
+                    out: out_dev.bf16_buffer(),
+                    state: state_buf,
+                    qkv: qkv_dev.bf16_buffer(),
+                    beta: beta_dev.bf16_buffer(),
+                    alpha: alpha_dev.bf16_buffer(),
+                    decay: decay_dev.buffer(),
+                    bias: bias_dev.buffer(),
+                    header: fixture.header.buffer(),
+                    row_meta: fixture.row_meta.buffer(),
+                    batch_info: fixture.batch_info.buffer(),
+                },
+            )
+        })
+        .expect("delta_ragged_bf16");
+        bf16_to_f32(&device.read(&out_dev).expect("read out"))
+    } else {
+        let qkv_dev = device.upload(qkv_raw.to_vec()).expect("qkv");
+        let beta_dev = device.upload(beta_raw.to_vec()).expect("beta");
+        let alpha_dev = device.upload(alpha_raw.to_vec()).expect("alpha");
+        let out_dev = device.upload(vec![-9.0f32; out_elems]).expect("out");
+        run_graph(device, |scope| {
+            rec.delta_ragged(
+                scope,
+                plan,
+                &RaggedDeltaBuffers {
+                    out: out_dev.buffer(),
+                    state: state_buf,
+                    qkv: qkv_dev.buffer(),
+                    beta: beta_dev.buffer(),
+                    alpha: alpha_dev.buffer(),
+                    decay: decay_dev.buffer(),
+                    bias: bias_dev.buffer(),
+                    header: fixture.header.buffer(),
+                    row_meta: fixture.row_meta.buffer(),
+                    batch_info: fixture.batch_info.buffer(),
+                },
+            )
+        })
+        .expect("delta_ragged");
+        device.read(&out_dev).expect("read out")
+    };
+    let actual_state = if use_bf16_state {
+        bf16_to_f32(&device.read(&state_bf16).expect("read st_bf16"))
+    } else {
+        device.read(&state_f32).expect("read st_f32")
+    };
+    (actual_out, actual_state)
+}
+
+fn verify_delta_ragged_result(
+    fixture: &RaggedFixture,
+    (kh, vh, key_run, dim): (usize, usize, usize, usize),
+    (qkv_ref, beta_ref, alpha_ref): (&[f32], &[f32], &[f32]),
+    (decay, bias, init_state): (&[f32], &[f32], &[f32]),
+    (actual_out, actual_state): (&[f32], &[f32]),
+    loose_tol: bool,
+) {
+    let qkv_stride = 2 * kh + vh;
+    let slot_state_len = vh * dim * dim;
+    let mut want_out = vec![0.0f32; RAGGED_TEST_ROWS * vh * dim];
+    let mut want_state = init_state.to_vec();
+    for &(slot, q_start, q_len, role) in &fixture.segments {
+        let st_span = slot * slot_state_len..(slot + 1) * slot_state_len;
+        let mut scratch_state = init_state[st_span.clone()].to_vec();
+        for offset in 0..q_len {
+            let row = q_start + offset;
+            let row_base = row * qkv_stride * dim;
+            for head in 0..vh {
+                let key = (head / key_run) % kh;
+                let q_vec = &qkv_ref[row_base + key * dim..row_base + (key + 1) * dim];
+                let k_vec = &qkv_ref[row_base + (kh + key) * dim..row_base + (kh + key + 1) * dim];
+                let v_vec = &qkv_ref
+                    [row_base + (2 * kh + head) * dim..row_base + (2 * kh + head + 1) * dim];
+                let p_idx = row * vh + head;
+                let head_out = scalar_delta_token(
+                    &mut scratch_state,
+                    head,
+                    (beta_ref[p_idx], alpha_ref[p_idx], decay[head], bias[head]),
+                    (q_vec, k_vec, v_vec),
+                    dim,
+                );
+                let out_span = (row * vh + head) * dim..(row * vh + head + 1) * dim;
+                want_out[out_span].copy_from_slice(&head_out);
+            }
+        }
+        if role != RAGGED_ROLE_VERIFY {
+            want_state[st_span].copy_from_slice(&scratch_state);
+        }
+    }
+    let tol = if loose_tol { TOL_BF16 } else { TOL_F32 };
+    assert_close(actual_out, &want_out, tol, "delta_ragged output");
+    assert_close(actual_state, &want_state, tol, "delta_ragged state");
+    for row in 8..RAGGED_TEST_ROWS {
+        let span = row * vh * dim..(row + 1) * vh * dim;
+        assert!(
+            actual_out[span].iter().all(|&v| v == 0.0),
+            "inactive delta tail row {row} must be zero"
+        );
+    }
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_delta_ragged_matches_reference() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let fixture = upload_ragged_fixture(&device);
+    for use_bf16_act in [false, true] {
+        for use_bf16_state in [false, true] {
+            check_delta_ragged_case(&device, &fixture, use_bf16_act, use_bf16_state);
+        }
+    }
 }

@@ -18,6 +18,7 @@ constexpr int CHUNK_SCAN_WARPS = 8;
 constexpr int CHUNK_SCAN_THREADS = CHUNK_SCAN_WARPS * WARP_SIZE;
 constexpr int CHUNK_SCAN_TILE_FLOATS = 2048;
 constexpr int CHUNK_SCAN_MAX_TILE_ROWS = 16;
+constexpr int RAGGED_ROLE_VERIFY = 2;
 
 __device__ __forceinline__ float state_load(const void* base, int64_t idx, int is_bf16) {
     if (is_bf16 != 0) {
@@ -2515,6 +2516,264 @@ __global__ void rec_pack_parameters(
     }
     parameters[idx] = rate[idx];
     parameters[value_heads + idx] = bias[idx];
+}
+
+__device__ __forceinline__ int clamp_active_rows(int rows, int total_tokens) {
+    if (total_tokens <= 0) {
+        return 0;
+    }
+    return (total_tokens < rows) ? total_tokens : rows;
+}
+
+template <typename ActT>
+__device__ __forceinline__ void rec_conv_ragged_impl(
+    ActT* __restrict__ out,
+    float* __restrict__ h0,
+    float* __restrict__ h1,
+    float* __restrict__ h2,
+    const ActT* __restrict__ x,
+    const float* __restrict__ w,
+    const int* __restrict__ header,
+    const int* __restrict__ row_meta,
+    const int* __restrict__ batch_info,
+    int channels,
+    int rows,
+    int slots,
+    int max_segments) {
+    const int seg = static_cast<int>(blockIdx.x);
+    const int c = static_cast<int>(blockIdx.y) * CONV_BLOCK + static_cast<int>(threadIdx.x);
+    if (c >= channels) {
+        return;
+    }
+    if (seg == max_segments) {
+        const int active_rows = clamp_active_rows(rows, header[3]);
+        for (int row = active_rows; row < rows; ++row) {
+            act_store(out, static_cast<int64_t>(row) * channels + c, 0.0f);
+        }
+        return;
+    }
+    if (seg >= header[1]) {
+        return;
+    }
+    const int q_start = batch_info[static_cast<int64_t>(seg) * 4];
+    const int q_len = batch_info[static_cast<int64_t>(seg) * 4 + 1];
+    const int slot_id = batch_info[static_cast<int64_t>(seg) * 4 + 3];
+    if (slot_id < 0 || slot_id >= slots || q_len <= 0 || q_start < 0 || q_start + q_len > rows) {
+        return;
+    }
+    const int64_t state_idx = static_cast<int64_t>(slot_id) * channels + c;
+    float oldest = h0[state_idx];
+    float middle = h1[state_idx];
+    float newest = h2[state_idx];
+    const int64_t w_base = static_cast<int64_t>(c) * CONV_TAPS;
+    const float wa = w[w_base];
+    const float wb = w[w_base + 1];
+    const float wc = w[w_base + 2];
+    const float wd = w[w_base + 3];
+    for (int t = 0; t < q_len; ++t) {
+        const int row = q_start + t;
+        const int64_t off = static_cast<int64_t>(row) * channels + c;
+        if (row_meta[static_cast<int64_t>(row) * 4 + 2] >= 0) {
+            const float cur = act_load(x, off);
+            const float val = oldest * wa + middle * wb + newest * wc + cur * wd;
+            act_store(out, off, silu_f32(val));
+            oldest = middle;
+            middle = newest;
+            newest = cur;
+        } else {
+            act_store(out, off, 0.0f);
+        }
+    }
+    if (row_meta[static_cast<int64_t>(q_start) * 4 + 3] != RAGGED_ROLE_VERIFY) {
+        h0[state_idx] = oldest;
+        h1[state_idx] = middle;
+        h2[state_idx] = newest;
+    }
+}
+
+template <typename ActT>
+__device__ __forceinline__ void rec_delta_ragged_impl(
+    ActT* __restrict__ out,
+    void* __restrict__ state,
+    const ActT* __restrict__ qkv,
+    const ActT* __restrict__ beta,
+    const ActT* __restrict__ alpha,
+    const float* __restrict__ decay,
+    const float* __restrict__ bias,
+    const int* __restrict__ header,
+    const int* __restrict__ row_meta,
+    const int* __restrict__ batch_info,
+    int kh,
+    int vh,
+    int key_run,
+    int dim,
+    int rows,
+    int slots,
+    int max_segments,
+    int state_is_bf16) {
+    const int sh = static_cast<int>(blockIdx.x);
+    const int seg = sh / vh;
+    const int head = sh % vh;
+    const int v_col = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (v_col >= dim) {
+        return;
+    }
+    if (seg == max_segments) {
+        if (tid == 0) {
+            const int active_rows = clamp_active_rows(rows, header[3]);
+            for (int row = active_rows; row < rows; ++row) {
+                const int64_t off =
+                    (static_cast<int64_t>(row) * vh + head) * dim + v_col;
+                act_store(out, off, 0.0f);
+            }
+        }
+        return;
+    }
+    if (seg >= header[1]) {
+        return;
+    }
+    const int q_start = batch_info[static_cast<int64_t>(seg) * 4];
+    const int q_len = batch_info[static_cast<int64_t>(seg) * 4 + 1];
+    const int slot_id = batch_info[static_cast<int64_t>(seg) * 4 + 3];
+    if (slot_id < 0 || slot_id >= slots || q_len <= 0 || q_start < 0 || q_start + q_len > rows) {
+        return;
+    }
+    const int key = (head / key_run) % kh;
+    const int qkv_stride = 2 * kh + vh;
+    const int k_chunks = (dim + WARP_SIZE - 1) / WARP_SIZE;
+    const int64_t st_base =
+        (static_cast<int64_t>(slot_id) * vh + head) * dim * dim + v_col;
+    const float rate_log = decay[head];
+    const float head_bias = bias[head];
+
+    float s_reg[MAX_K_CHUNKS];
+    for (int i = 0; i < k_chunks; ++i) {
+        const int d = i * WARP_SIZE + tid;
+        s_reg[i] = (d < dim)
+            ? state_load(state, st_base + static_cast<int64_t>(d) * dim, state_is_bf16)
+            : 0.0f;
+    }
+    for (int t = 0; t < q_len; ++t) {
+        const int row = q_start + t;
+        const int64_t out_idx = (static_cast<int64_t>(row) * vh + head) * dim + v_col;
+        if (row_meta[static_cast<int64_t>(row) * 4 + 2] < 0) {
+            if (tid == 0) {
+                act_store(out, out_idx, 0.0f);
+            }
+            continue;
+        }
+        const int64_t base = static_cast<int64_t>(row) * qkv_stride;
+        float q_reg[MAX_K_CHUNKS];
+        float k_reg[MAX_K_CHUNKS];
+        load_qk_norm(
+            qkv + (base + key) * dim,
+            qkv + (base + kh + key) * dim,
+            dim,
+            tid,
+            q_reg,
+            k_reg);
+        const float v_val = act_load(qkv, (base + 2 * kh + head) * dim + v_col);
+        const int64_t p_idx = static_cast<int64_t>(row) * vh + head;
+        const float bt = 1.0f / (1.0f + expf(-act_load(beta, p_idx)));
+        const float dec = compute_decay(act_load(alpha, p_idx), head_bias, rate_log);
+        const float out_val = delta_column_update(s_reg, q_reg, k_reg, v_val, bt, dec, dim, tid);
+        if (tid == 0) {
+            act_store(out, out_idx, out_val);
+        }
+    }
+    if (row_meta[static_cast<int64_t>(q_start) * 4 + 3] != RAGGED_ROLE_VERIFY) {
+        for (int i = 0; i < k_chunks; ++i) {
+            const int d = i * WARP_SIZE + tid;
+            if (d < dim) {
+                state_store(state, st_base + static_cast<int64_t>(d) * dim, s_reg[i], state_is_bf16);
+            }
+        }
+    }
+}
+
+__global__ void rec_conv_ragged(
+    float* __restrict__ out,
+    float* __restrict__ h0,
+    float* __restrict__ h1,
+    float* __restrict__ h2,
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const int* __restrict__ header,
+    const int* __restrict__ row_meta,
+    const int* __restrict__ batch_info,
+    int channels,
+    int rows,
+    int slots,
+    int max_segments) {
+    rec_conv_ragged_impl(
+        out, h0, h1, h2, x, w, header, row_meta, batch_info, channels, rows, slots, max_segments);
+}
+
+__global__ void rec_conv_ragged_bf16(
+    uint16_t* __restrict__ out,
+    float* __restrict__ h0,
+    float* __restrict__ h1,
+    float* __restrict__ h2,
+    const uint16_t* __restrict__ x,
+    const float* __restrict__ w,
+    const int* __restrict__ header,
+    const int* __restrict__ row_meta,
+    const int* __restrict__ batch_info,
+    int channels,
+    int rows,
+    int slots,
+    int max_segments) {
+    rec_conv_ragged_impl(
+        out, h0, h1, h2, x, w, header, row_meta, batch_info, channels, rows, slots, max_segments);
+}
+
+__global__ void rec_delta_ragged(
+    float* __restrict__ out,
+    void* __restrict__ state,
+    const float* __restrict__ qkv,
+    const float* __restrict__ beta,
+    const float* __restrict__ alpha,
+    const float* __restrict__ decay,
+    const float* __restrict__ bias,
+    const int* __restrict__ header,
+    const int* __restrict__ row_meta,
+    const int* __restrict__ batch_info,
+    int kh,
+    int vh,
+    int key_run,
+    int dim,
+    int rows,
+    int slots,
+    int max_segments,
+    int state_is_bf16) {
+    rec_delta_ragged_impl(
+        out, state, qkv, beta, alpha, decay, bias, header, row_meta, batch_info, kh, vh, key_run,
+        dim, rows, slots, max_segments, state_is_bf16);
+}
+
+__global__ void rec_delta_ragged_bf16(
+    uint16_t* __restrict__ out,
+    void* __restrict__ state,
+    const uint16_t* __restrict__ qkv,
+    const uint16_t* __restrict__ beta,
+    const uint16_t* __restrict__ alpha,
+    const float* __restrict__ decay,
+    const float* __restrict__ bias,
+    const int* __restrict__ header,
+    const int* __restrict__ row_meta,
+    const int* __restrict__ batch_info,
+    int kh,
+    int vh,
+    int key_run,
+    int dim,
+    int rows,
+    int slots,
+    int max_segments,
+    int state_is_bf16) {
+    rec_delta_ragged_impl(
+        out, state, qkv, beta, alpha, decay, bias, header, row_meta, batch_info, kh, vh, key_run,
+        dim, rows, slots, max_segments, state_is_bf16);
 }
 
 }  // extern "C"
