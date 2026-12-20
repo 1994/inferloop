@@ -19,7 +19,8 @@ use crate::contract::plan::{
     RowNormPlan, RowsPlan, SamplePlan, SplitGemmPlan, SplitPlan, THREE_ROWS, UnaryOp,
 };
 use crate::contract::plan::{
-    ConvKernel, DeltaStepPlan, PoolConvPlan, PoolDeltaPlan, RecurrentShape,
+    ConvKernel, DeltaStepPlan, PoolConvPlan, PoolDeltaPlan, RaggedConvPlan, RaggedDeltaPlan,
+    RecurrentShape,
 };
 use crate::contract::recording::Recording;
 use infer_core::Result;
