@@ -2295,6 +2295,7 @@ impl FatbinRecurrent {
     }
 }
 
+#[derive(Clone, Copy)]
 struct RaggedDeltaAux<'a> {
     decay: Buffer<'a, f32>,
     bias: Buffer<'a, f32>,
