@@ -1,6 +1,6 @@
 //! Host packing contract for unified ragged batches (prefill, decode, and verify segments).
 //!
-//! Packs heterogeneous segments into contiguous ragged row arrays and FlashInfer paged KV
+//! Packs heterogeneous segments into contiguous ragged row arrays and `FlashInfer` paged KV
 //! descriptors, reusing caller-owned buffers across steps with zero steady-state allocations.
 use infer_core::{Error, Result};
 use std::iter::repeat_n;
@@ -19,7 +19,7 @@ pub const RAGGED_META_SLOT_OFFSET: usize = 1;
 pub const RAGGED_META_POSITION_OFFSET: usize = 2;
 /// Index offset of the role field inside each [`RAGGED_META_STRIDE`] row metadata entry.
 pub const RAGGED_META_ROLE_OFFSET: usize = 3;
-/// Header word index for the total scheduled FlashInfer CTA count.
+/// Header word index for the total scheduled `FlashInfer` CTA count.
 pub const RAGGED_HEADER_TOTAL_CTAS: usize = 0;
 /// Header word index for the active segment count.
 pub const RAGGED_HEADER_NUM_SEGMENTS: usize = 1;
@@ -112,7 +112,7 @@ pub struct RaggedGeometry {
     pub vocabulary: u32,
     /// Query heads per KV head (`num_qo_heads / num_kv_heads`).
     pub group_size: usize,
-    /// FlashInfer query tile size in packed `q * group_size` rows.
+    /// `FlashInfer` query tile size in packed `q * group_size` rows.
     pub cta_tile_q: usize,
 }
 
@@ -137,11 +137,11 @@ pub struct PackedRaggedBuffers {
     pub kv_last_page_len: Vec<i32>,
     /// Total KV length per segment (`num_segments`).
     pub kv_len_arr: Vec<i32>,
-    /// Segment index executed by each scheduled FlashInfer CTA.
+    /// Segment index executed by each scheduled `FlashInfer` CTA.
     pub request_indices: Vec<i32>,
-    /// Query tile index executed by each scheduled FlashInfer CTA.
+    /// Query tile index executed by each scheduled `FlashInfer` CTA.
     pub qo_tile_indices: Vec<i32>,
-    /// KV split tile index executed by each scheduled FlashInfer CTA (always `0` without split-KV).
+    /// KV split tile index executed by each scheduled `FlashInfer` CTA (always `0` without split-KV).
     pub kv_tile_indices: Vec<i32>,
     /// Launch header: `[total_ctas, num_segments, max_kv_len, total_tokens]`.
     pub header: [i32; RAGGED_HEADER_WORDS],

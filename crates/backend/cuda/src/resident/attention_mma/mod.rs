@@ -129,6 +129,13 @@ pub struct Support {
     prefill_d256: Arc<Function>,
     paged_bf16: Option<PagedBf16Kernels>,
     paged_fp8: Option<PagedFp8Kernels>,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Wired into unified ragged execution in A1-2 (#508)"
+        )
+    )]
     ragged: Option<ragged::RaggedKernels>,
     /// Page `i` maps to page `i`: the table of NVFP4 caches staged at logical positions.
     staged_pages: Option<Allocation<i32>>,

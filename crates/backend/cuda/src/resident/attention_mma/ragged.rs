@@ -1,8 +1,7 @@
 //! Ragged direct paged `FlashInfer` prefill launchers for heterogeneous batches.
 use super::catalog;
 use super::{
-    Arithmetic, CTA_TILE_Q, NVFP4_STAGE_DIVISOR, PREFILL_WARPS_Q, Support, THREADS, WARP_THREADS,
-    rejected,
+    Arithmetic, NVFP4_STAGE_DIVISOR, PREFILL_WARPS_Q, Support, THREADS, WARP_THREADS, rejected,
 };
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::device_error;
@@ -15,6 +14,13 @@ use infer_ir::NVFP4_KV_BLOCK;
 use std::sync::Arc;
 
 /// Device-resident ragged descriptor arrays packed by [`crate::resident::ragged_batch::pack_into`].
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Wired into unified ragged execution in A1-2 (#508)"
+    )
+)]
 #[derive(Clone, Copy, Debug)]
 pub struct RaggedDescriptor<'a> {
     /// Launch header: `[total_ctas, num_segments, max_kv_len, total_tokens]`.
@@ -39,6 +45,13 @@ pub struct RaggedDescriptor<'a> {
     pub kv_tile_indices: Buffer<'a, i32>,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Wired into unified ragged execution in A1-2 (#508)"
+    )
+)]
 impl RaggedDescriptor<'_> {
     fn owners(&self) -> Vec<Owner> {
         [
@@ -81,6 +94,13 @@ impl RaggedDescriptor<'_> {
 }
 
 /// F32 query/output ragged paged attention operands.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Wired into unified ragged execution in A1-2 (#508)"
+    )
+)]
 #[derive(Clone, Copy, Debug)]
 pub struct RaggedBuffers<'a> {
     pub output: Buffer<'a, f32>,
@@ -90,6 +110,13 @@ pub struct RaggedBuffers<'a> {
 }
 
 /// Direct BF16 query/output ragged paged attention operands.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Wired into unified ragged execution in A1-2 (#508)"
+    )
+)]
 #[derive(Clone, Copy, Debug)]
 pub struct RaggedBf16Buffers<'a> {
     pub output: Buffer<'a, Bf16>,
@@ -98,6 +125,13 @@ pub struct RaggedBf16Buffers<'a> {
     pub descriptor: RaggedDescriptor<'a>,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Wired into unified ragged execution in A1-2 (#508)"
+    )
+)]
 #[derive(Clone)]
 struct RaggedFp8Kernels {
     prepare_q: Arc<Function>,
@@ -145,6 +179,13 @@ impl RaggedFp8Kernels {
     }
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Wired into unified ragged execution in A1-2 (#508)"
+    )
+)]
 #[derive(Clone)]
 pub(super) struct RaggedKernels {
     prepare_q_bf16: Arc<Function>,
@@ -206,6 +247,13 @@ impl RaggedKernels {
         }))
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Wired into unified ragged execution in A1-2 (#508)"
+        )
+    )]
     fn bf16_prefill_kernel(&self, dim: usize) -> Result<(&Arc<Function>, u32)> {
         let smem = catalog::shared_memory_bytes(dim)
             .ok_or_else(|| capture::error("unsupported ragged BF16 head dim"))?;
@@ -218,6 +266,13 @@ impl RaggedKernels {
         Ok((kernel, smem))
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Wired into unified ragged execution in A1-2 (#508)"
+        )
+    )]
     fn fp8_prefill_kernel(
         fp8: &RaggedFp8Kernels,
         dim: usize,
@@ -235,16 +290,44 @@ impl RaggedKernels {
 
 /// Device scratch pointers forwarded into the NVFP4 ragged prepare and prefill launches:
 /// `[q_ptr, k_ptr, v_ptr, o_ptr]`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Wired into unified ragged execution in A1-2 (#508)"
+    )
+)]
 const NVFP4_SCRATCH_POINTERS: usize = 4;
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Wired into unified ragged execution in A1-2 (#508)"
+    )
+)]
 fn u32_of(value: usize) -> Result<u32> {
     u32::try_from(value).map_err(capture::error)
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Wired into unified ragged execution in A1-2 (#508)"
+    )
+)]
 fn i32_of(value: usize) -> Result<i32> {
     i32::try_from(value).map_err(capture::error)
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Wired into unified ragged execution in A1-2 (#508)"
+    )
+)]
 fn validate_ragged_shape(
     support: &Support,
     (heads, kv_heads, dim, lanes): (usize, usize, usize, usize),
@@ -270,6 +353,13 @@ fn validate_ragged_shape(
     Ok(rows)
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Wired into unified ragged execution in A1-2 (#508)"
+    )
+)]
 #[expect(
     clippy::too_many_arguments,
     reason = "Builds the FlashInfer ragged paged launch argument list directly from the kernel ABI"
@@ -307,6 +397,13 @@ fn build_prefill_args(
     ])
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Wired into unified ragged execution in A1-2 (#508)"
+    )
+)]
 impl Support {
     /// Record ragged direct paged `FlashInfer` prefill with F32 query/output buffers.
     ///
@@ -319,7 +416,7 @@ impl Support {
     pub fn record_ragged(
         &self,
         recording: &Recording<'_>,
-        b: RaggedBuffers<'_>,
+        b: &RaggedBuffers<'_>,
         (heads, kv_heads, dim, lanes): (usize, usize, usize, usize),
         window: i32,
     ) -> Result<()> {
@@ -348,7 +445,7 @@ impl Support {
                 }
                 let (prepare, prefill) = self.build_ragged_bf16_pair(
                     ragged,
-                    &b,
+                    b,
                     (heads, kv_heads, dim, lanes),
                     rows,
                     grid_x,
@@ -361,7 +458,7 @@ impl Support {
                 let fp8 = ragged.fp8.as_ref().ok_or_else(rejected)?;
                 let (prepare, prefill) = self.build_ragged_fp8_pair(
                     fp8,
-                    &b,
+                    b,
                     (heads, kv_heads, dim, lanes),
                     rows,
                     grid_x,
@@ -380,7 +477,7 @@ impl Support {
                 }
                 let (prepare, prefill) = self.build_ragged_nvfp4_pair(
                     fp8,
-                    &b,
+                    b,
                     (heads, kv_heads, dim, lanes),
                     rows,
                     grid_x,
@@ -399,8 +496,8 @@ impl Support {
             KvBuffers::F32 { .. } | KvBuffers::F16 { .. } => return Err(rejected()),
         };
         let finish =
-            self.build_ragged_finish(ragged, &b, (heads, dim, lanes), o_ptr, value_scale)?;
-        let keep = self.collect_ragged_owners(&b);
+            self.build_ragged_finish(ragged, b, (heads, dim, lanes), o_ptr, value_scale)?;
+        let keep = self.collect_ragged_owners(b);
         LaunchSpec::record_sequence(vec![prepare, prefill, finish], recording, keep)
             .map_err(capture::error)
     }
@@ -413,7 +510,7 @@ impl Support {
     pub fn record_ragged_bf16(
         &self,
         recording: &Recording<'_>,
-        b: RaggedBf16Buffers<'_>,
+        b: &RaggedBf16Buffers<'_>,
         (heads, kv_heads, dim, lanes): (usize, usize, usize, usize),
         window: i32,
     ) -> Result<()> {

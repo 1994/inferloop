@@ -1055,7 +1055,7 @@ fn check_ragged_bf16_case(
         let graph = device.tile().capture(|scope| {
             support.record_ragged_bf16(
                 scope,
-                RaggedBf16Buffers {
+                &RaggedBf16Buffers {
                     output: buffer(&out_dev)?,
                     query: buffer(&q_dev)?,
                     cache,
@@ -1080,7 +1080,7 @@ fn check_ragged_bf16_case(
         let graph = device.tile().capture(|scope| {
             support.record_ragged(
                 scope,
-                RaggedBuffers {
+                &RaggedBuffers {
                     output: buffer(&out_dev)?,
                     query: buffer(&q_dev)?,
                     cache,
@@ -1135,16 +1135,44 @@ fn ragged_paged_bf16_flashinfer_matches_reference() -> Result<()> {
     Ok(())
 }
 
-fn check_ragged_fp8_or_nvfp4_case(
-    device: &CudaDevice,
-    dim: usize,
+fn assert_ragged_fp8_parity(
+    actual: &[f32],
+    (q_host, k_ref, v_ref): (&[f32], &[f32], &[f32]),
+    packed: &PackedRaggedBuffers,
+    (heads, kv_heads, dim, lanes, capacity): (usize, usize, usize, usize, usize),
     window: i32,
-    use_nvfp4: bool,
-) -> Result<()> {
-    let heads = 16;
-    let kv_heads = 4;
-    let lanes = 32;
-    let capacity = 256;
+    label: &str,
+) {
+    let q_ref: Vec<f32> = q_host
+        .iter()
+        .map(|&v| fp8_decode(fp8_encode(v).0))
+        .collect();
+    let expected = ragged_causal_window_reference(
+        &q_ref,
+        k_ref,
+        v_ref,
+        packed,
+        (heads, kv_heads, dim, lanes, capacity),
+        window,
+    );
+    let total_tokens = usize::try_from(packed.header[3]).expect("total tokens");
+    let row_elems = heads * dim;
+    for (idx, (&got, &want)) in actual.iter().zip(&expected).enumerate() {
+        assert!(got.is_finite(), "non-finite {label} output at {idx}");
+        let row = idx / row_elems;
+        if row >= total_tokens {
+            assert_eq!(got, 0.0, "inactive ragged row {row} must be exact zero");
+        } else {
+            assert!(
+                (f64::from(got) - want).abs() <= 3.5e-2,
+                "{label} mismatch d={dim} win={window} idx={idx}: {got} vs {want}"
+            );
+        }
+    }
+}
+
+fn check_ragged_nvfp4_case(device: &CudaDevice, dim: usize, window: i32) -> Result<()> {
+    let (heads, kv_heads, lanes, capacity) = (16, 4, 32, 256);
     let packed = build_mixed_ragged_batch((heads, kv_heads, lanes, capacity, 16));
     let desc_dev = RaggedDeviceDesc::upload(device, &packed)?;
     let q_host: Vec<f32> = (0..lanes * heads * dim)
@@ -1162,6 +1190,7 @@ fn check_ragged_fp8_or_nvfp4_case(
         kv_heads * dim,
         Arithmetic::Bf16,
     )?;
+    let globals = [0.25f32 / 6.0, 0.5f32 / 6.0];
     let case_geom = Case {
         heads,
         kv_heads,
@@ -1173,116 +1202,117 @@ fn check_ragged_fp8_or_nvfp4_case(
         offset: 0,
         window,
     };
-    let (actual, k_ref, v_ref, tol) = if use_nvfp4 {
-        let globals = [0.25f32 / 6.0, 0.5f32 / 6.0];
-        let (k_bytes, k_staged) = nvfp4_pages(case_geom, 7);
-        let (v_bytes, v_staged) = nvfp4_pages(case_geom, 11);
-        let k_dev = device.runtime().upload(k_bytes)?;
-        let v_dev = device.runtime().upload(v_bytes)?;
-        let cache = KvCache {
-            buffers: KvBuffers::NvFp4 {
-                keys: buffer(&k_dev)?.nvfp4_kv(),
-                values: buffer(&v_dev)?.nvfp4_kv(),
-            },
-            groups: kv_heads,
-            dim,
-            scales: globals,
-        };
-        let graph = device.tile().capture(|scope| {
-            support.record_ragged(
-                scope,
-                RaggedBuffers {
-                    output: buffer(&out_dev)?,
-                    query: buffer(&q_dev)?,
-                    cache,
-                    descriptor: desc_dev.as_descriptor()?,
-                },
-                (heads, kv_heads, dim, lanes),
-                window,
-            )
-        })?;
-        device.tile().sync(graph.launch())?;
-        let eff_k = globals[0] * NVFP4_STAGE_DIVISOR;
-        let eff_v = globals[1] * NVFP4_STAGE_DIVISOR;
-        (
-            device.runtime().read(&out_dev)?,
-            k_staged
-                .into_iter()
-                .map(|b| fp8_decode(b.0) * eff_k)
-                .collect::<Vec<_>>(),
-            v_staged
-                .into_iter()
-                .map(|b| fp8_decode(b.0) * eff_v)
-                .collect::<Vec<_>>(),
-            3.5e-2,
-        )
-    } else {
-        let scales = [0.25f32, 0.5f32];
-        let k_fp8: Vec<f8e4m3fn> = (0..kv_heads * capacity * dim)
-            .map(|i| fp8_encode(deterministic_value(i + 17, 0.12)))
-            .collect();
-        let v_fp8: Vec<f8e4m3fn> = (0..kv_heads * capacity * dim)
-            .map(|i| fp8_encode(deterministic_value(i + 31, 0.12)))
-            .collect();
-        let k_dev = device.runtime().upload(k_fp8.clone())?;
-        let v_dev = device.runtime().upload(v_fp8.clone())?;
-        let cache = kv_cache((&k_dev, &v_dev), kv_heads, dim, scales)?;
-        let graph = device.tile().capture(|scope| {
-            support.record_ragged(
-                scope,
-                RaggedBuffers {
-                    output: buffer(&out_dev)?,
-                    query: buffer(&q_dev)?,
-                    cache,
-                    descriptor: desc_dev.as_descriptor()?,
-                },
-                (heads, kv_heads, dim, lanes),
-                window,
-            )
-        })?;
-        device.tile().sync(graph.launch())?;
-        (
-            device.runtime().read(&out_dev)?,
-            k_fp8
-                .into_iter()
-                .map(|b| fp8_decode(b.0) * scales[0])
-                .collect::<Vec<_>>(),
-            v_fp8
-                .into_iter()
-                .map(|b| fp8_decode(b.0) * scales[1])
-                .collect::<Vec<_>>(),
-            3.5e-2,
-        )
+    let (k_bytes, k_staged) = nvfp4_pages(case_geom, 7);
+    let (v_bytes, v_staged) = nvfp4_pages(case_geom, 11);
+    let k_dev = device.runtime().upload(k_bytes)?;
+    let v_dev = device.runtime().upload(v_bytes)?;
+    let cache = KvCache {
+        buffers: KvBuffers::NvFp4 {
+            keys: buffer(&k_dev)?.nvfp4_kv(),
+            values: buffer(&v_dev)?.nvfp4_kv(),
+        },
+        groups: kv_heads,
+        dim,
+        scales: globals,
     };
-    let q_ref: Vec<f32> = q_host
-        .iter()
-        .map(|&v| fp8_decode(fp8_encode(v).0))
+    let graph = device.tile().capture(|scope| {
+        support.record_ragged(
+            scope,
+            &RaggedBuffers {
+                output: buffer(&out_dev)?,
+                query: buffer(&q_dev)?,
+                cache,
+                descriptor: desc_dev.as_descriptor()?,
+            },
+            (heads, kv_heads, dim, lanes),
+            window,
+        )
+    })?;
+    device.tile().sync(graph.launch())?;
+    let actual = device.runtime().read(&out_dev)?;
+    let (eff_k, eff_v) = (
+        globals[0] * NVFP4_STAGE_DIVISOR,
+        globals[1] * NVFP4_STAGE_DIVISOR,
+    );
+    let k_ref: Vec<f32> = k_staged
+        .into_iter()
+        .map(|b| fp8_decode(b.0) * eff_k)
         .collect();
-    let expected = ragged_causal_window_reference(
-        &q_ref,
-        &k_ref,
-        &v_ref,
+    let v_ref: Vec<f32> = v_staged
+        .into_iter()
+        .map(|b| fp8_decode(b.0) * eff_v)
+        .collect();
+    assert_ragged_fp8_parity(
+        &actual,
+        (&q_host, &k_ref, &v_ref),
         &packed,
         (heads, kv_heads, dim, lanes, capacity),
         window,
+        "ragged NVFP4",
     );
-    let total_tokens = usize::try_from(packed.header[3]).expect("total tokens");
-    let row_elems = heads * dim;
-    for (idx, (&got, &want)) in actual.iter().zip(&expected).enumerate() {
-        assert!(
-            got.is_finite(),
-            "non-finite ragged FP8/NVFP4 output at {idx}"
-        );
-        let row = idx / row_elems;
-        if row >= total_tokens {
-            assert_eq!(got, 0.0, "inactive ragged row {row} must be exact zero");
-        } else {
-            assert!(
-                (f64::from(got) - want).abs() <= tol,
-                "ragged FP8/NVFP4 mismatch nvfp4={use_nvfp4} d={dim} win={window} idx={idx}: {got} vs {want}"
-            );
-        }
-    }
+    Ok(())
+}
+
+fn check_ragged_fp8_case(device: &CudaDevice, dim: usize, window: i32) -> Result<()> {
+    let (heads, kv_heads, lanes, capacity) = (16, 4, 32, 256);
+    let packed = build_mixed_ragged_batch((heads, kv_heads, lanes, capacity, 16));
+    let desc_dev = RaggedDeviceDesc::upload(device, &packed)?;
+    let q_host: Vec<f32> = (0..lanes * heads * dim)
+        .map(|i| deterministic_value(i + 3, 0.1))
+        .collect();
+    let q_dev = device.runtime().upload(q_host.clone())?;
+    let out_dev = device
+        .runtime()
+        .upload(vec![-7.0f32; lanes * heads * dim])?;
+    let support = Support::load(
+        device,
+        capacity,
+        lanes,
+        heads * dim,
+        kv_heads * dim,
+        Arithmetic::Bf16,
+    )?;
+    let scales = [0.25f32, 0.5f32];
+    let k_fp8: Vec<f8e4m3fn> = (0..kv_heads * capacity * dim)
+        .map(|i| fp8_encode(deterministic_value(i + 17, 0.12)))
+        .collect();
+    let v_fp8: Vec<f8e4m3fn> = (0..kv_heads * capacity * dim)
+        .map(|i| fp8_encode(deterministic_value(i + 31, 0.12)))
+        .collect();
+    let k_dev = device.runtime().upload(k_fp8.clone())?;
+    let v_dev = device.runtime().upload(v_fp8.clone())?;
+    let cache = kv_cache((&k_dev, &v_dev), kv_heads, dim, scales)?;
+    let graph = device.tile().capture(|scope| {
+        support.record_ragged(
+            scope,
+            &RaggedBuffers {
+                output: buffer(&out_dev)?,
+                query: buffer(&q_dev)?,
+                cache,
+                descriptor: desc_dev.as_descriptor()?,
+            },
+            (heads, kv_heads, dim, lanes),
+            window,
+        )
+    })?;
+    device.tile().sync(graph.launch())?;
+    let actual = device.runtime().read(&out_dev)?;
+    let k_ref: Vec<f32> = k_fp8
+        .into_iter()
+        .map(|b| fp8_decode(b.0) * scales[0])
+        .collect();
+    let v_ref: Vec<f32> = v_fp8
+        .into_iter()
+        .map(|b| fp8_decode(b.0) * scales[1])
+        .collect();
+    assert_ragged_fp8_parity(
+        &actual,
+        (&q_host, &k_ref, &v_ref),
+        &packed,
+        (heads, kv_heads, dim, lanes, capacity),
+        window,
+        "ragged FP8",
+    );
     Ok(())
 }
 
@@ -1293,8 +1323,8 @@ fn ragged_paged_fp8_and_nvfp4_flashinfer_matches_reference() -> Result<()> {
     let device = CudaDevice::new(0)?;
     for &dim in &[128usize, 256] {
         for &window in &[0i32, 24] {
-            check_ragged_fp8_or_nvfp4_case(&device, dim, window, false)?;
-            check_ragged_fp8_or_nvfp4_case(&device, dim, window, true)?;
+            check_ragged_fp8_case(&device, dim, window)?;
+            check_ragged_nvfp4_case(&device, dim, window)?;
         }
     }
     Ok(())
