@@ -53,9 +53,9 @@ const PHYSICAL_PAGES: usize = 8;
 const STATE_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_READOUTS: usize = 8;
 const BF16_KV_TOL: f32 = 0.02;
-const BF16_ACT_TOL: f32 = 0.04;
-const FP8_KV_TOL: f32 = 0.08;
-const NVFP4_KV_TOL: f32 = 0.14;
+const BF16_ACT_TOL: f32 = 0.02;
+const FP8_KV_TOL: f32 = 0.05;
+const NVFP4_KV_TOL: f32 = 0.08;
 const MIN_ABS_TOL: f32 = 0.01;
 const SMALL_BF16_DIM: usize = 64;
 const BF16_TILE_Q: usize = 64;
@@ -92,7 +92,7 @@ fn synth_f32(len: usize, salt: usize) -> Vec<f32> {
         .map(|i| {
             let bucket = u16::try_from((i.wrapping_mul(29).wrapping_add(salt * 17)) % 101)
                 .unwrap_or_default();
-            (f32::from(bucket) - 50.0) * 0.01
+            (f32::from(bucket) - 50.0) * 0.003
         })
         .collect()
 }
@@ -1226,11 +1226,27 @@ fn ragged_program_attention_matches_device_program_across_kv_encodings() -> Resu
     )?;
     run_attention_case(
         &device,
+        ActivationDtype::Bf16,
+        NarrowElement::Fp8,
+        [0.02, 0.02],
+        FP8_KV_TOL,
+        "bf16_fp8kv",
+    )?;
+    run_attention_case(
+        &device,
         ActivationDtype::F32,
         NarrowElement::NvFp4,
-        [0.05, 0.05],
+        [0.25 / 6.0, 0.5 / 6.0],
         NVFP4_KV_TOL,
         "f32_nvfp4kv",
+    )?;
+    run_attention_case(
+        &device,
+        ActivationDtype::Bf16,
+        NarrowElement::NvFp4,
+        [0.25 / 6.0, 0.5 / 6.0],
+        NVFP4_KV_TOL,
+        "bf16_nvfp4kv",
     )?;
     Ok(())
 }
