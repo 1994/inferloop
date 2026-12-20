@@ -460,6 +460,48 @@ fn append_mlp_block(
     Ok(out)
 }
 
+fn add_gdn_conv(
+    device: &CudaDevice,
+    graph: &mut DataflowGraph,
+    weights: &mut ProgramWeights,
+    ids: &mut IdGen,
+    qkv: TensorId,
+    salt: usize,
+) -> Result<(TensorId, TensorId)> {
+    let conv_w = push_weight(
+        graph,
+        ids.next_t(),
+        vec![GDN_QKV_WIDTH, CONV_KERNEL_SIZE],
+        "conv_w",
+    )?;
+    weights.constants.insert(
+        conv_w,
+        device
+            .runtime()
+            .upload(synth_f32(GDN_QKV_WIDTH * CONV_KERNEL_SIZE, salt))?,
+    );
+    let conv_state = push_state(
+        graph,
+        ids.next_t(),
+        vec![CONV_KERNEL_SIZE - 1, GDN_QKV_WIDTH],
+        StateKind::Conv,
+    )?;
+    let conv_out = push_act(graph, ids.next_t(), GDN_QKV_WIDTH)?;
+    let conv_op = TensorOp::Conv {
+        channels: GDN_QKV_WIDTH,
+        kernel: CONV_KERNEL_SIZE,
+    };
+    push_node(
+        graph,
+        ids.next_o(),
+        conv_op,
+        vec![qkv, conv_w],
+        vec![conv_out],
+        vec![conv_state],
+    )?;
+    Ok((conv_out, conv_state))
+}
+
 fn append_gdn_block(
     device: &CudaDevice,
     graph: &mut DataflowGraph,
@@ -496,37 +538,7 @@ fn append_gdn_block(
         (GDN_VALUE_HEADS, HIDDEN),
         ("gdn_alpha", salt + 3),
     )?;
-    let conv_w = push_weight(
-        graph,
-        ids.next_t(),
-        vec![GDN_QKV_WIDTH, CONV_KERNEL_SIZE],
-        "conv_w",
-    )?;
-    weights.constants.insert(
-        conv_w,
-        device
-            .runtime()
-            .upload(synth_f32(GDN_QKV_WIDTH * CONV_KERNEL_SIZE, salt + 4))?,
-    );
-    let conv_state = push_state(
-        graph,
-        ids.next_t(),
-        vec![CONV_KERNEL_SIZE - 1, GDN_QKV_WIDTH],
-        StateKind::Conv,
-    )?;
-    let conv_out = push_act(graph, ids.next_t(), GDN_QKV_WIDTH)?;
-    let conv_op = TensorOp::Conv {
-        channels: GDN_QKV_WIDTH,
-        kernel: CONV_KERNEL_SIZE,
-    };
-    push_node(
-        graph,
-        ids.next_o(),
-        conv_op,
-        vec![qkv, conv_w],
-        vec![conv_out],
-        vec![conv_state],
-    )?;
+    let (conv_out, conv_state) = add_gdn_conv(device, graph, weights, ids, qkv, salt + 4)?;
     let decay = push_weight(graph, ids.next_t(), vec![GDN_VALUE_HEADS], "gdn_decay")?;
     let bias = push_weight(graph, ids.next_t(), vec![GDN_VALUE_HEADS], "gdn_bias")?;
     weights.constants.insert(
