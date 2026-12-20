@@ -91,4 +91,4 @@ KV 编码是运行时策略，与权重编码无关，不写进 `WeightEncoding`
 - 写入：一个对齐的半 warp 量化一块，块 scale 为 `e4m3_rn(min(amax / (6g), 448))`，码按最近偶数舍入、在 6 处饱和；读取精确还原。
 - decode、split、fast split（d128 / d256）与 pooled verify 直接读 NVFP4 页，各有独立的 `*_nvfp4` 入口，FP8 与 BF16 入口的寄存器与共享内存不受影响。
 - prefill 在有 FP8 tensor core 的设备上先把页解码为 FP8 staging（值除以 8，2 的幂不引入舍入），再用恒等页表运行分页 FP8 FlashInfer kernel，scale 乘回 8；加载期调优按 FP8 夹具测量这一梯。
-- CUDA 自动启用的条件：未显式指定 `--kv-cache-dtype`；checkpoint 是在目标设备上原生运行的 NVFP4；checkpoint 声明了 FP8 KV scale；没有读取目标 KV 的草稿模型；所有读 attention KV 的节点都是稠密 attention，且 `head_dim` 为 64 的倍数、不超过 256。显式要求 `nvfp4` 而图不满足时加载报 Unsupported 并给出原因。
+- CUDA 自动启用的条件：未显式指定 `--kv-cache-dtype`；checkpoint 是在目标设备上原生运行的 NVFP4；checkpoint 声明了 FP8 KV scale；没有读取目标 KV 的草稿模型；所有读 attention KV 的节点都是稠密 attention，且 `head_dim` 为 64、128 或 256。显式要求 `nvfp4` 而图不满足时加载报 Unsupported 并给出原因。

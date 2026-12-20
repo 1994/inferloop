@@ -270,6 +270,15 @@ fn kv_encoding(node: &TensorNode, weights: &ProgramWeights) -> Option<KvCacheEnc
     Some(weights.kv_element.encoding())
 }
 
+/// Audit label for the KV cache format of `node`.
+fn kv_format_label(node: &TensorNode, weights: &ProgramWeights) -> &'static str {
+    match kv_encoding(node, weights) {
+        Some(KvCacheEncoding::Fp8E4m3) => "fp8-kv",
+        Some(KvCacheEncoding::NvFp4) => "nvfp4-kv",
+        _ => "dense-kv",
+    }
+}
+
 /// The activation profile attention steps of `weights` present. The canonical profile computes
 /// in F32 over BF16 activations, which the BF16 cells declare, and a draft always runs the BF16
 /// profile whatever the target chose.
@@ -575,8 +584,7 @@ fn classify_attention_decode(
             Phase::Decode,
         ));
     }
-    let fp8_kv = node.states.first().is_some_and(|id| weights.fp8_kv(id));
-    let kv_format = if fp8_kv { "fp8-kv" } else { "dense-kv" };
+    let kv_format = kv_format_label(node, weights);
     // One partition (a short window, or as many heads as multiprocessors) does not pay for
     // split partials: one pass, which no cell declares yet.
     if let TensorOp::Attention {
@@ -660,8 +668,7 @@ fn classify_attention(
             Phase::Prefill,
         ));
     }
-    let fp8_kv = node.states.first().is_some_and(|id| weights.fp8_kv(id));
-    let kv_format = if fp8_kv { "fp8-kv" } else { "dense-kv" };
+    let kv_format = kv_format_label(node, weights);
     // Where measurement chooses among the SIMT ladder the audit names no cell.
     let cells = |candidates| {
         (!measured_prefill(node, weights))

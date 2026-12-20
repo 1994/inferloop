@@ -32,6 +32,27 @@ use std::{
 };
 pub(super) const MAX_ERROR: f64 = 0.01;
 pub(crate) const SCHEMA: &str = "flashinfer-bf16:full-f64-operator-sanity1e-2:original-append:history0-8k-32k:search:cold-warm-ab-ba-v1";
+/// Operator F64 sanity bound for direct FP8 E4M3-MMA (`Q`, `K`, `V`, and softmax `P` in E4M3).
+/// E4M3 has 3 mantissa bits (16x coarser than BF16's 7); on `Fixture::mma` (`max |v| = 3.5`),
+/// E4M3 `P` and `Q` rounding reaches ~4.7%, while indexing, mask, or scale faults exceed 50%.
+pub(super) const FP8_MAX_ERROR: f64 = 0.08;
+pub(crate) const FP8_SCHEMA: &str = "flashinfer-fp8:full-f64-operator-sanity8e-2:original-append:history0-8k-32k:search:cold-warm-ab-ba-v1";
+
+pub(crate) fn schema_for(architecture: &str, dim: usize) -> &'static str {
+    if catalog::uses_fp8_mma(architecture, dim) {
+        FP8_SCHEMA
+    } else {
+        SCHEMA
+    }
+}
+
+pub(crate) fn max_error_for(architecture: &str, dim: usize) -> f64 {
+    if catalog::uses_fp8_mma(architecture, dim) {
+        FP8_MAX_ERROR
+    } else {
+        MAX_ERROR
+    }
+}
 const HISTORY_CASES: usize = 3;
 const HISTORY_DIVISOR: usize = 4;
 const CAPACITY: usize = 32768;
@@ -75,13 +96,13 @@ impl Trial {
     pub(super) fn accepted(&self) -> bool {
         self.forward.iter().chain(&self.reverse).all(accepted)
     }
-    pub(super) fn valid(&self, shape: Shape) -> bool {
+    pub(super) fn valid(&self, shape: Shape, max_error: f64) -> bool {
         let capacity = capacity(shape);
         let histories = histories(shape, capacity);
         self.fixtures == reference::FIXTURES
             && self.elements == reference::FIXTURES * shape.lanes * shape.heads * shape.dim
             && self.max_f64_error.is_finite()
-            && (0.0..MAX_ERROR).contains(&self.max_f64_error)
+            && (0.0..max_error).contains(&self.max_f64_error)
             && [&self.forward, &self.reverse].iter().all(|cases| {
                 cases.len() == histories.len()
                     && cases
@@ -106,8 +127,11 @@ impl Entry {
     pub(crate) fn valid(&self) -> bool {
         let shape = self.key.shape;
         let variants = Variant::candidates(&self.architecture);
-        current_digest(&self.key, SCHEMA)
-            && self.profile == catalog::PROFILE
+        let schema = schema_for(&self.architecture, shape.dim);
+        let profile = catalog::profile_for(&self.architecture, shape.dim);
+        let max_error = max_error_for(&self.architecture, shape.dim);
+        current_digest(&self.key, schema)
+            && self.profile == profile
             && serde_json::from_str::<serde_json::Value>(&self.key.device.hardware)
                 .ok()
                 .and_then(|v| {
@@ -130,7 +154,7 @@ impl Entry {
                 .trials
                 .iter()
                 .zip(variants)
-                .all(|(trial, variant)| trial.variant == *variant && trial.valid(shape))
+                .all(|(trial, variant)| trial.variant == *variant && trial.valid(shape, max_error))
             && (self.selected == self.baseline
                 || self.trials.iter().any(|trial| {
                     self.selected
@@ -317,7 +341,9 @@ fn resolve(
         attention_mma::artifact_identity(),
         serde_json::to_string(&baseline).map_err(device_error)?
     )));
-    let key = Key::scoped(base.device, kernels, SCHEMA, base.shape);
+    let schema = schema_for(architecture, shape.dim);
+    let profile = catalog::profile_for(architecture, shape.dim);
+    let key = Key::scoped(base.device, kernels, schema, base.shape);
     if let Some(entry) = memo()
         .lock()
         .map_err(|_| Error::invariant("MMA memo poisoned"))?
@@ -342,7 +368,7 @@ fn resolve(
             .lock()
             .map_err(|_| Error::invariant("MMA memo poisoned"))?
             .insert(key, entry);
-        tracing::debug!(target:"infer::tuning",?shape,?choice,profile=catalog::PROFILE,source="table-cache","MMA attention selected");
+        tracing::debug!(target:"infer::tuning",?shape,?choice,profile,source="table-cache","MMA attention selected");
         return Ok(choice);
     }
     // Tensor-core attention is the default arithmetic for these programs; a shape without a
@@ -352,7 +378,7 @@ fn resolve(
         let choice = Variant::candidates(architecture)
             .first()
             .map_or(baseline, |&variant| Choice::Mma { variant });
-        tracing::debug!(target:"infer::tuning",?shape,?choice,profile=catalog::PROFILE,source="default","MMA attention selected");
+        tracing::debug!(target:"infer::tuning",?shape,?choice,profile,source="default","MMA attention selected");
         choice
     };
     if !autotune || !session.permits_attention_search() || cfg!(debug_assertions) {
@@ -363,7 +389,7 @@ fn resolve(
     };
     let cached = key.is_persistable() && search::put(path, FAMILY, &key, &entry);
     let choice = entry.selected;
-    tracing::debug!(target:"infer::tuning",?shape,?choice,cached,profile=catalog::PROFILE,"MMA attention hardware choice");
+    tracing::debug!(target:"infer::tuning",?shape,?choice,cached,profile,"MMA attention hardware choice");
     memo()
         .lock()
         .map_err(|_| Error::invariant("MMA memo poisoned"))?
@@ -404,6 +430,8 @@ pub(super) fn tune(
     baseline: Choice,
 ) -> Result<Option<Entry>> {
     let architecture = device.profile()?.architecture.clone();
+    let limit = max_error_for(&architecture, key.shape.dim);
+    let profile = catalog::profile_for(&architecture, key.shape.dim);
     let mut trials = Vec::new();
     let mut selected = baseline;
     let mut best = 1.0;
@@ -416,7 +444,7 @@ pub(super) fn tune(
             }
             let fixture = Fixture::mma(key.shape, index)?;
             let candidate = Captured::new(device, &fixture, Choice::Mma { variant })?;
-            max_error = max_error.max(candidate.verify_mma(device, &fixture)?);
+            max_error = max_error.max(candidate.verify_mma(device, &fixture, limit)?);
             elements += fixture.expected.len();
         }
         let Some(forward) = cases(device, key.shape, baseline, variant, false, session)? else {
@@ -442,7 +470,7 @@ pub(super) fn tune(
     let entry = Entry {
         key,
         architecture,
-        profile: catalog::PROFILE.into(),
+        profile: profile.into(),
         baseline,
         selected,
         trials,

@@ -90,12 +90,28 @@ pub fn graph_ineligible(graph: &DataflowGraph) -> Option<&'static str> {
         match node.op {
             TensorOp::Attention {
                 sparse: None,
+                bias: None,
+                sinks: false,
+                bidirectional: false,
                 head_dim,
                 ..
             } => {
-                if !head_dim.is_multiple_of(NVFP4_HEAD_ALIGN) || head_dim > NVFP4_MAX_HEAD_DIM {
+                if head_dim == 0
+                    || !head_dim.is_power_of_two()
+                    || head_dim < NVFP4_HEAD_ALIGN
+                    || head_dim > NVFP4_MAX_HEAD_DIM
+                {
                     return Some("an attention head width has no NVFP4 kernel");
                 }
+            }
+            TensorOp::Attention { bias: Some(_), .. } | TensorOp::Attention { sinks: true, .. } => {
+                return Some("biased or sink attention reads KV without an NVFP4 kernel");
+            }
+            TensorOp::Attention {
+                bidirectional: true,
+                ..
+            } => {
+                return Some("bidirectional attention reads KV without an NVFP4 kernel");
             }
             TensorOp::Attention {
                 sparse: Some(_), ..

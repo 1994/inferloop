@@ -574,7 +574,10 @@ impl ActivationArena {
                     sum
                 }
                 TensorOp::Attention { sparse: None, .. }
-                    if weights.kv_element == super::NarrowElement::Fp8 =>
+                    if matches!(
+                        weights.kv_element,
+                        super::NarrowElement::Fp8 | super::NarrowElement::NvFp4
+                    ) =>
                 {
                     let kv = row_elems(node.inputs[1])?
                         .checked_add(row_elems(node.inputs[2])?)

@@ -68,6 +68,7 @@ mod decode_path;
 mod gated_norm_model;
 mod grouped_int_tiled;
 mod head_padding;
+mod kv_policy;
 mod norm_fp4_model;
 #[cfg(feature = "cuda-tile")]
 mod norm_fp4_quant;
