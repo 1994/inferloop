@@ -6,13 +6,13 @@
 //! only advances a host cursor. The next verification rebuilds the live state from the checkpoint
 //! and the committed records in registers, and folds them back into the checkpoint once the ring
 //! would no longer hold another round. See `docs/architecture/speculation.md`.
-use super::batch::States;
-use super::buffers::buffer;
-use super::capture::error;
-use super::slot_recurrent::{LANES, ValueDevice, covers, fused_block, value_split};
+use super::recurrent::{LANES, ValueDevice, covers, fused_block, value_split};
 use crate::constants::{MAX_VERIFICATION_WIDTH, METADATA_FIELDS};
 use crate::device::{CudaDevice, PinnedUpload, device_error};
 use crate::kernel_source::runtime::{Allocation, Graph};
+use crate::resident::batch::States;
+use crate::resident::buffers::buffer;
+use crate::resident::capture::error;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     Bf16, Buffer, Kernels, PoolDeltaBf16Buffers, PoolDeltaBuffers, PoolDeltaPlan,
@@ -31,7 +31,7 @@ const COMMITTED_ROUNDS: usize = 2;
 
 /// Per-slot ring geometry: `committed` record positions plus one uncommitted round.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ReplayWindow {
+pub(in crate::resident) struct ReplayWindow {
     committed: usize,
     capacity: usize,
 }
@@ -40,7 +40,7 @@ impl ReplayWindow {
     /// The window for verification rounds of `verify` lanes.
     /// # Errors
     /// Rejects an empty round and overflowing geometry.
-    pub(super) fn for_verify(verify: usize) -> Result<Self> {
+    pub(in crate::resident) fn for_verify(verify: usize) -> Result<Self> {
         if verify == 0 {
             return Err(Error::invalid("replay window without lanes"));
         }
@@ -57,27 +57,27 @@ impl ReplayWindow {
     }
 
     /// Record positions each slot's ring holds.
-    pub(super) const fn capacity(self) -> usize {
+    pub(in crate::resident) const fn capacity(self) -> usize {
         self.capacity
     }
 }
 
 /// One slot's committed records: they start at ring position `start` and number `held`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct ReplayCursor {
+pub(in crate::resident) struct ReplayCursor {
     start: usize,
     held: usize,
 }
 
 /// Host timeline of every slot's ring; the device reads it only through uploaded cursors.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ReplayCursors {
+pub(in crate::resident) struct ReplayCursors {
     window: ReplayWindow,
     slots: Vec<ReplayCursor>,
 }
 
 impl ReplayCursors {
-    pub(super) fn new(window: ReplayWindow, slots: usize) -> Self {
+    pub(in crate::resident) fn new(window: ReplayWindow, slots: usize) -> Self {
         Self {
             window,
             slots: vec![ReplayCursor::default(); slots],
@@ -85,7 +85,7 @@ impl ReplayCursors {
     }
 
     /// Records `slot` holds beyond its checkpoint.
-    pub(super) fn held(&self, slot: usize) -> usize {
+    pub(in crate::resident) fn held(&self, slot: usize) -> usize {
         self.slots.get(slot).map_or(0, |cursor| cursor.held)
     }
 
@@ -94,7 +94,11 @@ impl ReplayCursors {
     /// folds when its committed records and the new round would overflow the window.
     /// # Errors
     /// Rejects a round wider than the ring's uncommitted part.
-    pub(super) fn begin_round(&mut self, lanes: usize, upload: &mut Vec<i32>) -> Result<()> {
+    pub(in crate::resident) fn begin_round(
+        &mut self,
+        lanes: usize,
+        upload: &mut Vec<i32>,
+    ) -> Result<()> {
         if lanes > self.window.capacity - self.window.committed {
             return Err(Error::invalid("replay round wider than its ring"));
         }
@@ -105,7 +109,7 @@ impl ReplayCursors {
     /// Plan folding every record `slot` holds (all slots with `None`).
     /// # Errors
     /// Rejects a slot past the pool.
-    pub(super) fn begin_settle(
+    pub(in crate::resident) fn begin_settle(
         &mut self,
         slot: Option<usize>,
         upload: &mut Vec<i32>,
@@ -146,7 +150,7 @@ impl ReplayCursors {
     /// Commit `count` lanes of `slot`'s last round as records after its committed ones.
     /// # Errors
     /// Rejects an unknown slot and a commit past the window.
-    pub(super) fn commit(&mut self, slot: usize, count: usize) -> Result<()> {
+    pub(in crate::resident) fn commit(&mut self, slot: usize, count: usize) -> Result<()> {
         let committed = self.window.committed;
         let cursor = self
             .slots
@@ -162,14 +166,14 @@ impl ReplayCursors {
     }
 
     /// Forget `slot`'s records once its checkpoint was overwritten.
-    pub(super) fn reset(&mut self, slot: usize) {
+    pub(in crate::resident) fn reset(&mut self, slot: usize) {
         if let Some(cursor) = self.slots.get_mut(slot) {
             *cursor = ReplayCursor::default();
         }
     }
 
     /// Adopt `source`'s cursors for the slots both cover.
-    pub(super) fn sync_from(&mut self, source: &Self) {
+    pub(in crate::resident) fn sync_from(&mut self, source: &Self) {
         let slots = self.slots.len().min(source.slots.len());
         self.slots[..slots].copy_from_slice(&source.slots[..slots]);
     }
@@ -184,7 +188,7 @@ struct Ring {
 }
 
 /// Device rings and cursors of one graph: a narrower graph views the low slots of the pool's.
-pub(super) struct ReplayRings {
+pub(in crate::resident) struct ReplayRings {
     rings: BTreeMap<usize, Ring>,
     cursors: Allocation<i32>,
     window: ReplayWindow,
@@ -227,7 +231,11 @@ const fn ring_elements(op: &TensorOp, window: ReplayWindow) -> Option<RingElemen
 /// Ring bytes of every covered delta node for `slots` slots of `verify` lanes.
 /// # Errors
 /// Rejects overflowing geometry.
-pub(super) fn ring_bytes(nodes: &[TensorNode], slots: usize, verify: usize) -> Result<u64> {
+pub(in crate::resident) fn ring_bytes(
+    nodes: &[TensorNode],
+    slots: usize,
+    verify: usize,
+) -> Result<u64> {
     let window = ReplayWindow::for_verify(verify)?;
     nodes
         .iter()
@@ -248,7 +256,7 @@ impl ReplayRings {
     /// Allocate rings for every covered delta node, or view the low slots of `shared`.
     /// # Errors
     /// Rejects a narrower `shared` pool and failed device allocation.
-    pub(super) fn allocate(
+    pub(in crate::resident) fn allocate(
         device: &CudaDevice,
         nodes: &[TensorNode],
         (slots, verify): (usize, usize),
@@ -310,7 +318,7 @@ impl ReplayRings {
         })
     }
 
-    pub(super) const fn window(&self) -> ReplayWindow {
+    pub(in crate::resident) const fn window(&self) -> ReplayWindow {
         self.window
     }
 
@@ -364,7 +372,7 @@ const REPLAY_DIM: usize = 128;
 
 /// Whether a pooled verification of `verify` lanes keeps its covered delta states as replay
 /// rings: the wide snapshot-free path with every delta node in the replay kernels' geometry.
-pub(super) fn replays(nodes: &[TensorNode], verify: usize) -> bool {
+pub(in crate::resident) fn replays(nodes: &[TensorNode], verify: usize) -> bool {
     let mut deltas = nodes
         .iter()
         .filter(|node| covers(node))
@@ -384,7 +392,7 @@ pub(super) fn replays(nodes: &[TensorNode], verify: usize) -> bool {
 /// Record replay verification of one covered delta node over BF16 activations.
 /// # Errors
 /// Rejects a node without a ring, kernels without replay support and rejected launches.
-pub(super) fn record_verify_bf16(
+pub(in crate::resident) fn record_verify_bf16(
     scope: &Recording<'_>,
     index: usize,
     (rings, kernels): (&ReplayRings, &Kernels),
@@ -407,7 +415,7 @@ pub(super) fn record_verify_bf16(
 /// Record replay verification of one covered delta node.
 /// # Errors
 /// Rejects a node without a ring, kernels without replay support and rejected launches.
-pub(super) fn record_verify(
+pub(in crate::resident) fn record_verify(
     scope: &Recording<'_>,
     index: usize,
     (rings, kernels): (&ReplayRings, &Kernels),
@@ -430,7 +438,7 @@ pub(super) fn record_verify(
 /// Capture the graph folding flagged slots' records into every covered delta checkpoint.
 /// # Errors
 /// Rejects kernels without replay support and capture failures.
-pub(super) fn capture_settle(
+pub(in crate::resident) fn capture_settle(
     device: &CudaDevice,
     kernels: &Kernels,
     nodes: &[TensorNode],
@@ -463,16 +471,16 @@ pub(super) fn capture_settle(
 }
 
 /// Host side of one graph's rings: its cursor timeline and the staged cursor upload.
-pub(super) struct ReplayLog {
-    pub(super) cursors: ReplayCursors,
+pub(in crate::resident) struct ReplayLog {
+    pub(in crate::resident) cursors: ReplayCursors,
     upload: Vec<i32>,
     staging: PinnedUpload<i32>,
     settle: Option<Graph>,
-    pub(super) rings: ReplayRings,
+    pub(in crate::resident) rings: ReplayRings,
 }
 
 impl ReplayLog {
-    pub(super) fn new(
+    pub(in crate::resident) fn new(
         device: &CudaDevice,
         rings: ReplayRings,
         settle: Option<Graph>,
@@ -490,7 +498,11 @@ impl ReplayLog {
     /// Upload the cursors of a verification round of `lanes` lanes ahead of its replay.
     /// # Errors
     /// Rejects an oversized round and a failed upload.
-    pub(super) fn begin_round(&mut self, device: &CudaDevice, lanes: usize) -> Result<()> {
+    pub(in crate::resident) fn begin_round(
+        &mut self,
+        device: &CudaDevice,
+        lanes: usize,
+    ) -> Result<()> {
         self.cursors.begin_round(lanes, &mut self.upload)?;
         self.staging.copy(device, &self.rings.cursors, &self.upload)
     }
@@ -499,7 +511,11 @@ impl ReplayLog {
     /// stream, so state readers outside verification see the committed state.
     /// # Errors
     /// Rejects a graph without a settle graph while records are held, and launch failures.
-    pub(super) fn settle(&mut self, device: &CudaDevice, slot: Option<usize>) -> Result<()> {
+    pub(in crate::resident) fn settle(
+        &mut self,
+        device: &CudaDevice,
+        slot: Option<usize>,
+    ) -> Result<()> {
         let held = match slot {
             Some(slot) => self.cursors.held(slot),
             None => (0..self.rings.slots)

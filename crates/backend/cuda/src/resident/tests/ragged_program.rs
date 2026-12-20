@@ -16,7 +16,7 @@ use crate::resident::ragged_program::{
     DescriptorLayout, RaggedAttentionInfo, RaggedConfig, RaggedProgram, RaggedStateBinding,
     check_eligible, readout_rungs,
 };
-use crate::resident::slot_states::SlotStates;
+use crate::resident::slot_batch::states::SlotStates;
 use crate::resident::{DeviceProgram, ProgramWeights, PromptScratchRegistry};
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::{AttentionProfile, RecurrentProfile};

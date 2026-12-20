@@ -1,4 +1,4 @@
-use super::super::super::slot_recurrent::*;
+use super::super::super::slot_batch::recurrent::*;
 use crate::constants::CONV_KERNEL_SIZE;
 use crate::device::CudaDevice;
 use crate::device::device_error;

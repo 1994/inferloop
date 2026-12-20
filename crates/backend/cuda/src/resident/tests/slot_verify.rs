@@ -1,4 +1,4 @@
-use super::super::slot_verify::*;
+use super::super::slot_batch::verify::*;
 use crate::device::{CudaDevice, device_error};
 use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;

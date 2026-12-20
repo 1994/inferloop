@@ -1,29 +1,11 @@
 //! Cross-sequence target verification with per-slot recurrent rollback.
-use super::batch;
-use super::batch_projection;
-use super::nvfp4_gemm;
-use super::prefill_projection::{self, record_fused_norm};
-use super::readout::exact_lm_head::{ExactLmHeadIndex, matches_hidden_lm_head};
-use super::readout::sample_readout::{SampleReadout, host_rows};
-use super::readout::token_readout;
-use super::slot_convolution;
-use super::slot_recurrent;
-use super::slot_recurrent::ValueDevice;
-use super::slot_replay::{self, ReplayLog, ReplayRings};
-use super::slot_rope;
-use super::slot_states;
-use super::{
-    ActivationArena, ProgramWeights,
-    batch::{
-        BatchBuilder, BatchOutput, BatchReadout, Dispatch32, LaneReadout, States, dispatch32,
-        readout_graph, take_readout, take_result,
-    },
-    buffers::buffer,
-    capture::{Capture, CaptureMode, error},
-    narrow_kv::NarrowCaches,
-    planning::profile,
-    slot_commit::CapturedCommit,
-};
+use super::commit::CapturedCommit;
+use super::convolution;
+use super::recurrent;
+use super::recurrent::ValueDevice;
+use super::replay::{self, ReplayLog, ReplayRings};
+use super::rope;
+use super::states;
 use crate::constants::INACTIVE_LANE_STATE_POSITION;
 use crate::constants::MAX_POOL_SLOTS;
 use crate::constants::MAX_VERIFICATION_WIDTH;
@@ -34,6 +16,24 @@ use crate::device::Readbacks;
 use crate::device::{CudaDevice, ReadbackSource, device_error};
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::Graph;
+use crate::resident::batch;
+use crate::resident::batch_projection;
+use crate::resident::nvfp4_gemm;
+use crate::resident::prefill_projection::{self, record_fused_norm};
+use crate::resident::readout::exact_lm_head::{ExactLmHeadIndex, matches_hidden_lm_head};
+use crate::resident::readout::sample_readout::{SampleReadout, host_rows};
+use crate::resident::readout::token_readout;
+use crate::resident::{
+    ActivationArena, ProgramWeights,
+    batch::{
+        BatchBuilder, BatchOutput, BatchReadout, Dispatch32, LaneReadout, States, dispatch32,
+        readout_graph, take_readout, take_result,
+    },
+    buffers::buffer,
+    capture::{Capture, CaptureMode, error},
+    narrow_kv::NarrowCaches,
+    planning::profile,
+};
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{LMHEAD_MAX_BATCH_ROWS, Recording};
 use infer_ir::{DataflowGraph, StateKind, TensorNode, TensorOp, TensorStorage};
@@ -79,7 +79,7 @@ fn slot_verify_readout(
     Ok((hidden, logits, features, readout))
 }
 
-pub(super) struct SlotVerifyGraph {
+pub(in crate::resident) struct SlotVerifyGraph {
     graph: Graph,
     readout: Option<Graph>,
     /// Body-only verification graph skipping BF16 `lm_head` when exact INT8-pruned `token_readout`
@@ -145,8 +145,8 @@ struct VerifyRestores {
 /// Captured verification and commits retain all recurrent scratch, staged inputs and the
 /// `ReplaySSM` rings of replayed delta nodes.
 struct RecurrentCapture {
-    staging: slot_recurrent::Staging,
-    parameters: slot_states::RecurrentParameters,
+    staging: recurrent::Staging,
+    parameters: states::RecurrentParameters,
     replay: Option<ReplayLog>,
 }
 impl RecurrentCapture {
@@ -159,9 +159,9 @@ impl RecurrentCapture {
         fused: bool,
         shared: Option<&Self>,
     ) -> Result<Self> {
-        let replays = fused && slot_replay::replays(&builder.graph.nodes, verify);
+        let replays = fused && replay::replays(&builder.graph.nodes, verify);
         let staging = if fused {
-            slot_recurrent::allocate_staging(
+            recurrent::allocate_staging(
                 builder.device,
                 &builder.graph.nodes,
                 arena,
@@ -169,12 +169,12 @@ impl RecurrentCapture {
                 (shared.map(|full| &full.staging), replays),
             )?
         } else {
-            slot_recurrent::Staging::new()
+            recurrent::Staging::new()
         };
         let parameters = if fused {
-            slot_states::prepare_parameters(builder.device, &builder.graph.nodes, builder.weights)?
+            states::prepare_parameters(builder.device, &builder.graph.nodes, builder.weights)?
         } else {
-            slot_states::RecurrentParameters::new()
+            states::RecurrentParameters::new()
         };
         let replay = if replays {
             let full = shared.and_then(|full| full.replay.as_ref());
@@ -185,7 +185,7 @@ impl RecurrentCapture {
                 full.map(|log| &log.rings),
             )?;
             let settle = if full.is_none() {
-                Some(slot_replay::capture_settle(
+                Some(replay::capture_settle(
                     builder.device,
                     &builder.weights.kernels,
                     &builder.graph.nodes,
@@ -209,24 +209,27 @@ impl RecurrentCapture {
 
 /// One active lane of a slot verify replay: slot, candidate position inside the slot's
 /// chain, token, `RoPE` position and state position.
-pub(super) type SlotVerifyLane = (usize, usize, u32, usize, usize);
+pub(in crate::resident) type SlotVerifyLane = (usize, usize, u32, usize, usize);
 
 /// One slot's verification lanes of the pooled arena with their metadata.
-fn slot_lanes(slot: usize, metadata: &[Allocation<i32>]) -> Result<slot_recurrent::SlotLanes<'_>> {
-    let base = slot * slot_recurrent::LANES;
+fn slot_lanes(slot: usize, metadata: &[Allocation<i32>]) -> Result<recurrent::SlotLanes<'_>> {
+    let base = slot * recurrent::LANES;
     let [first, second, third] = [base, base + 1, base + 2];
     let lane = |index: usize| {
         metadata
             .get(index)
             .ok_or_else(|| error("slot verify lane metadata"))
     };
-    Ok(slot_recurrent::SlotLanes {
+    Ok(recurrent::SlotLanes {
         lanes: [first, second, third],
         metadata: [lane(first)?, lane(second)?, lane(third)?],
     })
 }
 
-pub(super) fn validate_commits(pending: &[usize], commits: &[(usize, usize)]) -> Result<()> {
+pub(in crate::resident) fn validate_commits(
+    pending: &[usize],
+    commits: &[(usize, usize)],
+) -> Result<()> {
     let mut seen = vec![false; pending.len()];
     for &(slot, accepted) in commits {
         let Some(&count) = pending.get(slot) else {
@@ -244,7 +247,7 @@ pub(super) fn validate_commits(pending: &[usize], commits: &[(usize, usize)]) ->
 ///
 /// Any remaining non-covered recurrent states (for example `DilatedConv`) fall back to per-lane
 /// checkpoints through [`checkpoint_state_ids`], keeping the covered GDN states snapshot-free.
-pub(super) fn fused_recurrent(graph: &DataflowGraph, verify: usize) -> bool {
+pub(in crate::resident) fn fused_recurrent(graph: &DataflowGraph, verify: usize) -> bool {
     if !(2..=MAX_VERIFICATION_WIDTH).contains(&verify) {
         return false;
     }
@@ -257,11 +260,14 @@ pub(super) fn fused_recurrent(graph: &DataflowGraph, verify: usize) -> bool {
             }
         )
     });
-    !has_recurrent_state || graph.nodes.iter().any(slot_recurrent::covers)
+    !has_recurrent_state || graph.nodes.iter().any(recurrent::covers)
 }
 
 /// Recurrent state tensors that require per-lane rollback checkpoints under `fused`.
-pub(super) fn checkpoint_state_ids(graph: &DataflowGraph, fused: bool) -> BTreeSet<TensorId> {
+pub(in crate::resident) fn checkpoint_state_ids(
+    graph: &DataflowGraph,
+    fused: bool,
+) -> BTreeSet<TensorId> {
     let mut ids = BTreeSet::new();
     for spec in &graph.tensors {
         if !matches!(
@@ -278,7 +284,7 @@ pub(super) fn checkpoint_state_ids(graph: &DataflowGraph, fused: bool) -> BTreeS
                 .nodes
                 .iter()
                 .filter(|node| node.states.contains(&spec.id))
-                .all(slot_recurrent::covers);
+                .all(recurrent::covers);
         if !covered {
             ids.insert(spec.id);
         }
@@ -294,7 +300,7 @@ impl BatchBuilder<'_> {
         lane_states: &mut [States],
         arena: &ActivationArena,
         metadata: &[Allocation<i32>],
-        (verify, staging): (usize, &slot_recurrent::Staging),
+        (verify, staging): (usize, &recurrent::Staging),
     ) -> Result<Vec<Vec<Graph>>> {
         let mut commits = Vec::with_capacity(lane_states.len());
         let hardware = ValueDevice::new(self.device)?;
@@ -304,11 +310,11 @@ impl BatchBuilder<'_> {
             for count in 1..=verify {
                 graphs.push(self.device.tile().capture(|scope| {
                     for (index, node) in self.graph.nodes.iter().enumerate() {
-                        if slot_recurrent::covers(node) {
+                        if recurrent::covers(node) {
                             let staged = staging
                                 .get(&(slot, index))
                                 .ok_or_else(|| error("slot commit staging"))?;
-                            slot_recurrent::record_commit(
+                            recurrent::record_commit(
                                 scope,
                                 node,
                                 arena,
@@ -416,49 +422,33 @@ impl BatchBuilder<'_> {
         node: &TensorNode,
         arena: &ActivationArena,
         (states, metadata): (&[States], &[Allocation<i32>]),
-        (staging, rings, index): (&mut slot_recurrent::Staging, Option<&ReplayRings>, usize),
-        (hardware, batch): (ValueDevice, &slot_states::VerifyBatch<'_>),
+        (staging, rings, index): (&mut recurrent::Staging, Option<&ReplayRings>, usize),
+        (hardware, batch): (ValueDevice, &states::VerifyBatch<'_>),
     ) -> Result<()> {
         if let Some(rings) = rings
-            && slot_states::record_batch_replay(
-                scope,
-                node,
-                (arena, batch, hardware),
-                rings,
-                index,
-            )?
+            && states::record_batch_replay(scope, node, (arena, batch, hardware), rings, index)?
         {
             return Ok(());
         }
-        if slot_convolution::record_staged(scope, node, arena, batch, self.weights, staging, index)?
-            || slot_states::record_batch_staged(
-                scope, node, arena, batch, hardware, staging, index,
-            )?
+        if convolution::record_staged(scope, node, arena, batch, self.weights, staging, index)?
+            || states::record_batch_staged(scope, node, arena, batch, hardware, staging, index)?
         {
             return Ok(());
         }
         staging.record_node(scope, node, arena, &self.weights.kernels, index)?;
-        if slot_convolution::record(scope, node, arena, batch, self.weights)?
-            || slot_states::record_batch(scope, node, arena, batch, hardware)?
+        if convolution::record(scope, node, arena, batch, self.weights)?
+            || states::record_batch(scope, node, arena, batch, hardware)?
         {
             return Ok(());
         }
-        if batch.lanes != slot_recurrent::LANES {
+        if batch.lanes != recurrent::LANES {
             return Err(error(
                 "wide slot verification requires the batched recurrent path",
             ));
         }
         for (slot, states) in states.iter().enumerate() {
             let lanes = slot_lanes(slot, metadata)?;
-            slot_recurrent::record_verify(
-                scope,
-                node,
-                arena,
-                states,
-                &lanes,
-                self.weights,
-                hardware,
-            )?;
+            recurrent::record_verify(scope, node, arena, states, &lanes, self.weights, hardware)?;
         }
         Ok(())
     }
@@ -607,12 +597,12 @@ impl BatchBuilder<'_> {
             usize,
             bool,
             &[Allocation<i32>],
-            &slot_states::VerifyBatch<'_>,
+            &states::VerifyBatch<'_>,
         ),
         arena: &mut ActivationArena,
         (checkpoints, staging, rings): (
             &mut [Vec<States>],
-            &mut slot_recurrent::Staging,
+            &mut recurrent::Staging,
             Option<&ReplayRings>,
         ),
         hardware: ValueDevice,
@@ -640,7 +630,7 @@ impl BatchBuilder<'_> {
                 self.graph.features.map(|_| self.width),
             );
         }
-        if slot_rope::record(scope, node, arena, self.weights, batch.metadata)? {
+        if rope::record(scope, node, arena, self.weights, batch.metadata)? {
             return Ok(());
         }
         if self.record_pool_verify_attention(
@@ -670,7 +660,7 @@ impl BatchBuilder<'_> {
                 mode,
             }
             .record(node),
-            Dispatch32::Row if fused && slot_recurrent::covers(node) => self.record_slot_recurrent(
+            Dispatch32::Row if fused && recurrent::covers(node) => self.record_slot_recurrent(
                 scope,
                 node,
                 arena,
@@ -691,11 +681,11 @@ impl BatchBuilder<'_> {
     fn capture_slot_verify(
         &mut self,
         (lane_states, lane_fp8): (&mut [States], &mut [NarrowCaches]),
-        geometry: (usize, &[Allocation<i32>], &slot_states::VerifyBatch<'_>),
+        geometry: (usize, &[Allocation<i32>], &states::VerifyBatch<'_>),
         arena: &mut ActivationArena,
         (checkpoints, staging, rings): (
             &mut [Vec<States>],
-            &mut slot_recurrent::Staging,
+            &mut recurrent::Staging,
             Option<&ReplayRings>,
         ),
         profile: &mut Option<profile::SlotProfile>,
@@ -782,7 +772,7 @@ impl BatchBuilder<'_> {
     /// capture failures.
     pub fn build_slot_verify(
         &mut self,
-        lane_states: &mut slot_states::SlotStates,
+        lane_states: &mut states::SlotStates,
         lane_fp8: &mut [NarrowCaches],
         verify: usize,
     ) -> Result<SlotVerifyGraph> {
@@ -790,7 +780,12 @@ impl BatchBuilder<'_> {
     }
 
     /// Lanes of a `slots`-slot, `verify`-wide graph, after checking the geometry fits.
-    pub(super) fn verify_lanes(&self, slots: usize, verify: usize, caches: usize) -> Result<usize> {
+    pub(in crate::resident) fn verify_lanes(
+        &self,
+        slots: usize,
+        verify: usize,
+        caches: usize,
+    ) -> Result<usize> {
         let lanes = slots
             .checked_mul(verify)
             .ok_or_else(|| Error::invalid("slot verify width overflow"))?;
@@ -832,9 +827,8 @@ impl BatchBuilder<'_> {
         } else {
             None
         };
-        let wide = fused
-            && verify != slot_recurrent::LANES
-            && self.graph.nodes.iter().any(slot_recurrent::covers);
+        let wide =
+            fused && verify != recurrent::LANES && self.graph.nodes.iter().any(recurrent::covers);
         if wide && batched_commit.is_none() {
             return Err(Error::unsupported(
                 "wide slot verification needs a batched commit",
@@ -842,7 +836,7 @@ impl BatchBuilder<'_> {
         }
         let restore = if wide {
             Vec::new()
-        } else if fused && verify == slot_recurrent::LANES {
+        } else if fused && verify == recurrent::LANES {
             self.capture_commits(lane_states, arena, metadata, (verify, &recurrent.staging))?
         } else if !fused {
             self.capture_restores(lane_states, checkpoints)?
@@ -909,7 +903,7 @@ impl BatchBuilder<'_> {
     /// commit inputs in `full`'s leading rows when given the pool-wide graph.
     /// # Errors
     /// As [`Self::build_slot_verify`], with one slot allowed.
-    pub(super) fn build_slot_verify_parts(
+    pub(in crate::resident) fn build_slot_verify_parts(
         &mut self,
         (lane_states, roots): (&mut [States], &mut States),
         lane_fp8: &mut [NarrowCaches],
@@ -931,7 +925,7 @@ impl BatchBuilder<'_> {
         let shared = full.map(|graph| &graph.recurrent);
         let mut recurrent =
             RecurrentCapture::new(self, (&arena, roots), (slots, verify), fused, shared)?;
-        let batch = slot_states::VerifyBatch {
+        let batch = states::VerifyBatch {
             kernels: &self.weights.kernels,
             roots,
             parameters: &recurrent.parameters,
@@ -1167,7 +1161,7 @@ impl SlotVerifyGraph {
     }
 
     /// Whether the graph captured device sampling over its logits.
-    pub(super) const fn samples_on_device(&self) -> bool {
+    pub(in crate::resident) const fn samples_on_device(&self) -> bool {
         self.sample_readout.is_some()
     }
 
@@ -1299,7 +1293,7 @@ impl SlotVerifyGraph {
 
     #[cfg(test)]
     #[cfg(feature = "cuda-tile")]
-    pub(super) const fn has_batched_commit(&self) -> bool {
+    pub(in crate::resident) const fn has_batched_commit(&self) -> bool {
         self.batched_commit.is_some()
     }
 
@@ -1311,7 +1305,7 @@ impl SlotVerifyGraph {
 
     /// Adopt `source`'s cursors and pending counts for the slots both graphs cover; the
     /// pool keeps one timeline per slot across its graphs of different widths.
-    pub(super) fn sync_from(&mut self, source: &Self) {
+    pub(in crate::resident) fn sync_from(&mut self, source: &Self) {
         let slots = self.slots.min(source.slots);
         self.cursors[..slots].copy_from_slice(&source.cursors[..slots]);
         self.pending[..slots].copy_from_slice(&source.pending[..slots]);
@@ -1332,7 +1326,7 @@ impl SlotVerifyGraph {
     /// Order `device`'s stream after any pending auxiliary commit without stalling the host.
     /// # Errors
     /// Returns the driver error when the stream wait cannot be enqueued.
-    pub(super) fn wait_commit(&self, device: &CudaDevice) -> Result<()> {
+    pub(in crate::resident) fn wait_commit(&self, device: &CudaDevice) -> Result<()> {
         if let Some(batch) = &self.batched_commit {
             batch.wait_on(device)?;
         }
@@ -1343,7 +1337,7 @@ impl SlotVerifyGraph {
     /// without going through `device`'s main stream.
     /// # Errors
     /// Returns the driver error when the auxiliary stream cannot be synchronized.
-    pub(super) fn drain_commit(&self) -> Result<()> {
+    pub(in crate::resident) fn drain_commit(&self) -> Result<()> {
         if let Some(batch) = &self.batched_commit {
             batch.drain()?;
         }
@@ -1353,7 +1347,7 @@ impl SlotVerifyGraph {
     /// Drain the capture stream and auxiliary commit stream: the pool's teardown barrier.
     /// # Errors
     /// Returns the driver error when a stream cannot be synchronized.
-    pub(super) fn barrier(&self) -> Result<()> {
+    pub(in crate::resident) fn barrier(&self) -> Result<()> {
         self.drain_commit()?;
         self.graph.drain()
     }
@@ -1370,7 +1364,7 @@ impl SlotVerifyGraph {
 
     /// Uncommitted lanes a slot holds after a replay.
     #[must_use]
-    pub(super) fn pending(&self, slot: usize) -> usize {
+    pub(in crate::resident) fn pending(&self, slot: usize) -> usize {
         self.pending.get(slot).copied().unwrap_or(0)
     }
 
@@ -1392,7 +1386,7 @@ impl SlotVerifyGraph {
 
     /// Records `slot` holds beyond its recurrent checkpoint; nonzero means readers outside
     /// verification must [`Self::settle`] it first.
-    pub(super) fn replay_held(&self, slot: usize) -> usize {
+    pub(in crate::resident) fn replay_held(&self, slot: usize) -> usize {
         self.recurrent
             .replay
             .as_ref()
@@ -1403,7 +1397,11 @@ impl SlotVerifyGraph {
     /// checkpoints on `device`'s stream.
     /// # Errors
     /// Rejects a narrow graph holding records and launch failures.
-    pub(super) fn settle(&mut self, device: &CudaDevice, slot: Option<usize>) -> Result<()> {
+    pub(in crate::resident) fn settle(
+        &mut self,
+        device: &CudaDevice,
+        slot: Option<usize>,
+    ) -> Result<()> {
         self.recurrent
             .replay
             .as_mut()
@@ -1415,7 +1413,7 @@ type VerifyMetadata = Option<(u32, usize, usize)>;
 
 /// Validate each active slot's state cursor before updating device metadata. Rotary
 /// coordinates are independent of the state cursor for multimodal prompts.
-pub(super) fn verify_lanes(
+pub(in crate::resident) fn verify_lanes(
     lanes: &[SlotVerifyLane],
     cursors: &[usize],
     verify: usize,

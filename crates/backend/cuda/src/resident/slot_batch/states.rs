@@ -1,13 +1,13 @@
 //! Contiguous pool state families with the same per-slot views used by homes and fallback graphs.
-use super::program;
-use super::shaped::StateTensor;
-use super::slot_recurrent::{LANES, Staging, ValueDevice, covers, fused_block, value_split};
-use super::slot_replay::{self, ReplayRings};
-use super::{ActivationArena, ActivationDtype, buffers::buffer, capture::error};
-use super::{batch::States, program::ProgramWeights};
+use super::recurrent::{LANES, Staging, ValueDevice, covers, fused_block, value_split};
+use super::replay::{self, ReplayRings};
 use crate::constants::METADATA_FIELDS;
 use crate::kernel_source::ops::pack_parameters;
 use crate::kernel_source::runtime::Allocation;
+use crate::resident::program;
+use crate::resident::shaped::StateTensor;
+use crate::resident::{ActivationArena, ActivationDtype, buffers::buffer, capture::error};
+use crate::resident::{batch::States, program::ProgramWeights};
 use crate::{constants::F32_BYTES, device::CudaDevice};
 use infer_core::{Error, OpId, Result, TensorId};
 use infer_cuda_kernels::contract::{
@@ -20,9 +20,9 @@ use std::ops::{Deref, DerefMut};
 const RECURRENT_STATE_RANK: usize = 3;
 
 /// Every view of a family holds its allocation, so views stay valid on their own.
-pub(super) struct SlotStates {
+pub(in crate::resident) struct SlotStates {
     lanes: Vec<States>,
-    pub(super) roots: States,
+    pub(in crate::resident) roots: States,
     families: BTreeMap<TensorId, Vec<Family>>,
     /// Shared paged sparse-index key pools appended as tensor `[1]` of each slot's sparse state.
     shared_sparse: BTreeMap<TensorId, StateTensor>,
@@ -42,7 +42,7 @@ impl Family {
 }
 
 impl SlotStates {
-    pub(super) fn allocate(
+    pub(in crate::resident) fn allocate(
         device: &CudaDevice,
         graph: &DataflowGraph,
         weights: &ProgramWeights,
@@ -125,14 +125,14 @@ impl SlotStates {
         Ok(result)
     }
 
-    pub(super) fn parts(&mut self) -> (&mut [States], &mut States) {
+    pub(in crate::resident) fn parts(&mut self) -> (&mut [States], &mut States) {
         (&mut self.lanes, &mut self.roots)
     }
 
     /// The first `slots` lanes of every root family, for a graph narrower than the pool.
     /// # Errors
     /// Rejects a slot count outside `1..=width`.
-    pub(super) fn prefix(&self, slots: usize) -> Result<States> {
+    pub(in crate::resident) fn prefix(&self, slots: usize) -> Result<States> {
         if slots == 0 || slots > self.lanes.len() {
             return Err(Error::invalid("pooled state prefix"));
         }
@@ -156,7 +156,7 @@ impl SlotStates {
     /// Another view of lane `slot` of every family, shaped as the lane's own states.
     /// # Errors
     /// Rejects a slot past the pool.
-    pub(super) fn lane(&self, slot: usize) -> Result<States> {
+    pub(in crate::resident) fn lane(&self, slot: usize) -> Result<States> {
         if slot >= self.lanes.len() {
             return Err(Error::invalid("slot view index"));
         }
@@ -192,10 +192,10 @@ impl DerefMut for SlotStates {
     }
 }
 
-pub(super) type RecurrentParameters = BTreeMap<OpId, Allocation<f32>>;
+pub(in crate::resident) type RecurrentParameters = BTreeMap<OpId, Allocation<f32>>;
 
 /// Full owners used only while constructing the shared verification launch.
-pub(super) struct VerifyBatch<'a> {
+pub(in crate::resident) struct VerifyBatch<'a> {
     pub kernels: &'a Kernels,
     pub roots: &'a States,
     pub parameters: &'a RecurrentParameters,
@@ -208,7 +208,7 @@ const DELTA_PARAMETER_VECTORS: u64 = 2;
 const PARAMETER_ALIGNMENT_BYTES: u64 = 256;
 
 /// Conservative shared-parameter quote, including allocator alignment for every delta node.
-pub(super) fn parameter_bytes(nodes: &[TensorNode]) -> Result<u64> {
+pub(in crate::resident) fn parameter_bytes(nodes: &[TensorNode]) -> Result<u64> {
     let counts = if nodes.iter().any(covers) {
         PARAMETER_ALIGNMENT_BYTES
     } else {
@@ -232,7 +232,7 @@ pub(super) fn parameter_bytes(nodes: &[TensorNode]) -> Result<u64> {
 }
 
 /// Prepack immutable constants without changing their bits or allocating per replay.
-pub(super) fn prepare_parameters(
+pub(in crate::resident) fn prepare_parameters(
     device: &CudaDevice,
     nodes: &[TensorNode],
     weights: &ProgramWeights,
@@ -391,7 +391,7 @@ fn pool_delta_bf16<'a>(
 /// a node the rings do not cover.
 /// # Errors
 /// Rejects a covered node the kernels cannot replay and rejected launches.
-pub(super) fn record_batch_replay(
+pub(in crate::resident) fn record_batch_replay(
     scope: &Recording<'_>,
     node: &TensorNode,
     (arena, batch, hardware): (&ActivationArena, &VerifyBatch<'_>, ValueDevice),
@@ -402,7 +402,7 @@ pub(super) fn record_batch_replay(
         let Some((plan, output, buffers)) = pool_delta_bf16(node, arena, batch, hardware)? else {
             return Ok(false);
         };
-        slot_replay::record_verify_bf16(
+        replay::record_verify_bf16(
             scope,
             node_index,
             (rings, batch.kernels),
@@ -414,7 +414,7 @@ pub(super) fn record_batch_replay(
     let Some((plan, output, buffers)) = pool_delta(node, arena, batch, hardware)? else {
         return Ok(false);
     };
-    slot_replay::record_verify(
+    replay::record_verify(
         scope,
         node_index,
         (rings, batch.kernels),
@@ -426,7 +426,7 @@ pub(super) fn record_batch_replay(
 
 /// Record pooled delta verification while staging `(qkv, beta, alpha)` inline for commit.
 /// Returns `Ok(true)` only when both the verify kernel and inline staging were recorded.
-pub(super) fn record_batch_staged(
+pub(in crate::resident) fn record_batch_staged(
     scope: &Recording<'_>,
     node: &TensorNode,
     arena: &ActivationArena,
@@ -475,7 +475,7 @@ pub(super) fn record_batch_staged(
 }
 
 /// Use the slot axis when its immutable constants and contiguous state family are available.
-pub(super) fn record_batch(
+pub(in crate::resident) fn record_batch(
     scope: &Recording<'_>,
     node: &TensorNode,
     arena: &ActivationArena,

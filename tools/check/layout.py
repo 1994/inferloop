@@ -96,7 +96,7 @@ DFLASH2_IMPORTERS = {
 # declared pattern are free), and entries leave as #501 item 1 migrates them.
 FUSION_DISPATCHERS = {
     "resident/capture.rs:record_run": {},
-    "resident/slot_verify.rs:record_verify_fused_run": {},
+    "resident/slot_batch/verify.rs:record_verify_fused_run": {},
 }
 # A dispatcher call that tries a matcher.
 FUSION_CALL = re.compile(r"\b((?:try_)?record_\w+|match_\w+)\s*\(")

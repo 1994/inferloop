@@ -1,4 +1,4 @@
-use super::super::slot_recurrent::{ValueDevice, fused};
+use super::super::slot_batch::recurrent::{ValueDevice, fused, value_split};
 use crate::constants::CONV_KERNEL_TILE;
 use crate::kernel_source::runtime::Graph;
 use crate::tests::support::f32_state;
@@ -28,7 +28,7 @@ fn wave_split_uses_actual_head_grid_and_value_dimension() -> TestResult {
         (170, 4, 32, 1, 32),
     ] {
         assert_eq!(
-            super::super::slot_recurrent::value_split(
+            value_split(
                 ValueDevice {
                     multiprocessors: sm,
                     warp_size: 32
@@ -49,7 +49,7 @@ fn wave_split_minimizes_global_grid_distance() -> TestResult {
         for heads in [1, 4, 16, 48, 192] {
             for dim in [1, 32, 128] {
                 for slots in [1, 2, 4, 16] {
-                    let split = super::super::slot_recurrent::value_split(
+                    let split = value_split(
                         ValueDevice {
                             multiprocessors: sm,
                             warp_size: 32,
@@ -86,7 +86,7 @@ fn wave_split_rejects_invalid_graph_or_device_geometry() {
         (170, usize::MAX, 128, 2),
     ] {
         assert!(
-            super::super::slot_recurrent::value_split(
+            value_split(
                 ValueDevice {
                     multiprocessors: sm,
                     warp_size: 32
@@ -100,7 +100,7 @@ fn wave_split_rejects_invalid_graph_or_device_geometry() {
     }
     for warp_size in [0, 3] {
         assert!(
-            super::super::slot_recurrent::value_split(
+            value_split(
                 ValueDevice {
                     multiprocessors: 170,
                     warp_size
@@ -545,12 +545,7 @@ fn wave_derived_delta_matches_existing_reference() -> TestResult {
         let [_, heads, dim] = geometry;
         let mut blocks = Vec::new();
         for slots in [1, 2, 4, 16] {
-            let split = super::super::slot_recurrent::value_split(
-                ValueDevice::new(&device)?,
-                heads,
-                dim,
-                slots,
-            )?;
+            let split = value_split(ValueDevice::new(&device)?, heads, dim, slots)?;
             let block = dim / split;
             if blocks.contains(&block) {
                 continue;
@@ -909,7 +904,7 @@ fn wave_derived_head_grid_performance_screen() -> TestResult {
         wave_perf_case(
             &device,
             geometry,
-            super::super::slot_recurrent::value_split(ValueDevice::new(&device)?, heads, dim, 1)?,
+            value_split(ValueDevice::new(&device)?, heads, dim, 1)?,
             &CompileOptions::default(),
         )?;
     }

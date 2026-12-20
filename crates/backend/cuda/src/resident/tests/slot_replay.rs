@@ -1,6 +1,6 @@
 //! `ReplaySSM` cursor timeline: rounds never overwrite records they read, commits stay inside
 //! the window, and settling folds exactly the selected slots.
-use crate::resident::slot_replay::{ReplayCursors, ReplayWindow};
+use crate::resident::slot_batch::replay::{ReplayCursors, ReplayWindow};
 use infer_core::Result;
 
 const FIELDS: usize = 3;
