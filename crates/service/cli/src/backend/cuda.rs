@@ -7,7 +7,7 @@ use infer_backend_cuda::diagnostics::DiagnosticsConfig;
 use infer_backend_cuda::tuning::{TuningReport, kernel_identity_dir_from, table_path_from};
 use infer_backend_cuda::{
     executor::CudaBackend,
-    loading::{LoadOptions, LoadedModel},
+    loading::{LoadOptions, LoadedModel, resolve_kv_cache},
 };
 use infer_core::{Error, ErrorCode, Fault, ModelId, Result};
 use infer_ir::{BackboneKind, DType, DeviceTimingConfig};
@@ -561,18 +561,17 @@ fn preflight(
         attention_profile,
         payload_bytes: minimum,
         native_fp4,
-        kv_cache: kv_cache_label(&package, selection.kv_cache_dtype),
+        kv_cache: kv_cache_label(&package, target, selection.kv_cache_dtype),
     };
     Ok((summary, package))
 }
 
-/// KV storage the load selects, in operator terms: the explicit `--kv-cache-dtype`, else the
-/// package's default (its declaration, else the model's dtype).
+/// KV storage the load selects, in operator terms: the encoding the loader's KV policy resolves
+/// from the explicit `--kv-cache-dtype`, the package and the target.
 fn kv_cache_label(
     package: &QuantizedPackage,
+    target: Arch,
     explicit: Option<infer_ir::KvCacheEncoding>,
 ) -> &'static str {
-    explicit
-        .map_or_else(|| package.default_kv_cache(), Ok)
-        .map_or("invalid", infer_ir::KvCacheEncoding::label)
+    resolve_kv_cache(package, target, explicit).map_or("invalid", infer_ir::KvCacheEncoding::label)
 }

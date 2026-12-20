@@ -15,6 +15,7 @@ use crate::resident::capture::error;
 use cutile::cutile_compiler::compile_api::KernelCompiler;
 use cutile::prelude::*;
 use infer_core::{OpId, Result};
+use infer_cuda_kernels::contract::KvBuffers;
 use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::result::Result as StdResult;
@@ -252,6 +253,10 @@ impl Fixture {
             .collect::<StdResult<Vec<_>, _>>()?;
         self.reference(device, &lane_metadata, window, &mut expected)?;
         let [keys, values] = &self.candidate;
+        let kv = KvBuffers::Fp8 {
+            keys: operand(keys)?,
+            values: operand(values)?,
+        };
         let family = TileAttention::new(device.ordinal());
         let candidate = device.tile().capture(|scope| {
             let recording = scope;
@@ -260,8 +265,7 @@ impl Fixture {
                 recording,
                 &Append {
                     node,
-                    keys,
-                    values,
+                    kv,
                     inputs: [
                         operand(self.inputs[0].as_ref())?,
                         operand(self.inputs[1].as_ref())?,
@@ -277,8 +281,7 @@ impl Fixture {
                     node,
                     output: operand(&actual)?,
                     queries: operand(self.queries.as_ref())?,
-                    keys,
-                    values,
+                    kv,
                 },
             )?;
             Ok(())

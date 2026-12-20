@@ -1,12 +1,12 @@
 //! Prefix snapshots preserve head-major KV strides and whole recurrent state.
 use crate::constants::KV_CACHE_RANK;
 use crate::device::asynchronous::block_on;
-use crate::kernel_source::runtime::{DType, Element, bf16, f8e4m3fn, f16};
+use crate::kernel_source::runtime::{bf16, f8e4m3fn, f16};
 use crate::{
     device::CudaDevice,
     resident::{
         DeviceProgram, SharedPagedKv, attention_states,
-        narrow_kv::{KvLayout, KvState, NarrowCaches, NarrowState},
+        narrow_kv::{KvLayout, KvState, KvStore, NarrowCaches, NarrowState},
         positional_states,
         shaped::{Shaped, StateTensor},
         slot_batch::SlotPool,
@@ -14,7 +14,6 @@ use crate::{
     },
 };
 use infer_core::{Error, Result, TensorId};
-use infer_cuda_kernels::contract::KvElement;
 use infer_ir::DataflowGraph;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -120,6 +119,7 @@ impl ProgramSnapshot {
                     NarrowState::Fp8(_) => NarrowState::Fp8(zeroed(device, layout).await?),
                     NarrowState::F16(_) => NarrowState::F16(zeroed(device, layout).await?),
                     NarrowState::Bf16(_) => NarrowState::Bf16(zeroed(device, layout).await?),
+                    NarrowState::NvFp4(_) => NarrowState::NvFp4(zeroed(device, layout).await?),
                 };
                 bytes = bytes
                     .checked_add(state.bytes())
@@ -353,11 +353,9 @@ async fn copy_state(
 }
 
 /// Zeroed caches of `layout`, allocated on the device stream.
-async fn zeroed<T: DType + Element<Marker: KvElement>>(
-    device: &CudaDevice,
-    layout: KvLayout,
-) -> Result<KvState<T>> {
-    let allocate = async || device.tile().zeroed::<T>(layout.len()).await;
+async fn zeroed<T: KvStore>(device: &CudaDevice, layout: KvLayout) -> Result<KvState<T>> {
+    let len = layout.stored_len(T::ENCODING)?;
+    let allocate = async || device.tile().zeroed::<T>(len).await;
     Ok(KvState {
         keys: allocate().await?,
         values: allocate().await?,
@@ -447,6 +445,11 @@ impl ProgramSnapshot {
                     values: runtime.read(&kv.values)?,
                     layout: kv.layout,
                 },
+                NarrowState::NvFp4(kv) => HostNarrowState::NvFp4 {
+                    keys: runtime.read(&kv.keys)?,
+                    values: runtime.read(&kv.values)?,
+                    layout: kv.layout,
+                },
             };
             fp8.insert(*id, host);
         }
@@ -487,6 +490,11 @@ enum HostNarrowState {
     Bf16 {
         keys: Vec<bf16>,
         values: Vec<bf16>,
+        layout: KvLayout,
+    },
+    NvFp4 {
+        keys: Vec<u8>,
+        values: Vec<u8>,
         layout: KvLayout,
     },
 }
@@ -550,6 +558,15 @@ impl HostProgramSnapshot {
                     values,
                     layout,
                 } => NarrowState::Bf16(KvState {
+                    keys: runtime.upload(keys.clone())?,
+                    values: runtime.upload(values.clone())?,
+                    layout: *layout,
+                }),
+                HostNarrowState::NvFp4 {
+                    keys,
+                    values,
+                    layout,
+                } => NarrowState::NvFp4(KvState {
                     keys: runtime.upload(keys.clone())?,
                     values: runtime.upload(values.clone())?,
                     layout: *layout,

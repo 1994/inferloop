@@ -3,9 +3,10 @@
 //! A family method takes one launch's buffers and a plan, so a kernel's rank, grid and generics
 //! stay beside its source. Launches that only make sense together, a split decode's partial and
 //! merge, are one method.
-use super::buffer::{Bf16, Buffer, F16, Fp8, Owner};
+use super::buffer::{Bf16, Buffer, F16, Fp8, NvFp4Kv, Owner};
 use super::recording::Recording;
 use infer_core::Result;
+use infer_ir::KvCacheEncoding;
 
 /// Padded query rows of one lane's split partials.
 pub const GROUPED_ROWS: usize = 16;
@@ -50,6 +51,12 @@ pub enum KvBuffers<'a> {
         keys: Buffer<'a, Bf16>,
         values: Buffer<'a, Bf16>,
     },
+    /// NVFP4 cache of packed rows (see [`NvFp4Kv`]); the scales are the per-tensor global
+    /// scales its block scales multiply.
+    NvFp4 {
+        keys: Buffer<'a, NvFp4Kv>,
+        values: Buffer<'a, NvFp4Kv>,
+    },
 }
 
 impl<'a> KvBuffers<'a> {
@@ -61,6 +68,7 @@ impl<'a> KvBuffers<'a> {
             Self::Fp8 { keys, values } => [keys.len(), values.len()],
             Self::F16 { keys, values } => [keys.len(), values.len()],
             Self::Bf16 { keys, values } => [keys.len(), values.len()],
+            Self::NvFp4 { keys, values } => [keys.len(), values.len()],
         }
     }
 
@@ -72,6 +80,7 @@ impl<'a> KvBuffers<'a> {
             Self::Fp8 { keys, values } => [keys.address(), values.address()],
             Self::F16 { keys, values } => [keys.address(), values.address()],
             Self::Bf16 { keys, values } => [keys.address(), values.address()],
+            Self::NvFp4 { keys, values } => [keys.address(), values.address()],
         }
     }
 
@@ -83,37 +92,82 @@ impl<'a> KvBuffers<'a> {
             Self::Fp8 { keys, values } => [keys.owner(), values.owner()],
             Self::F16 { keys, values } => [keys.owner(), values.owner()],
             Self::Bf16 { keys, values } => [keys.owner(), values.owner()],
+            Self::NvFp4 { keys, values } => [keys.owner(), values.owner()],
+        }
+    }
+
+    /// The storage encoding these buffers hold.
+    #[must_use]
+    pub const fn encoding(&self) -> KvCacheEncoding {
+        match self {
+            Self::F32 { .. } => KvCacheEncoding::F32,
+            Self::Fp8 { .. } => KvCacheEncoding::Fp8E4m3,
+            Self::F16 { .. } => KvCacheEncoding::F16,
+            Self::Bf16 { .. } => KvCacheEncoding::Bf16,
+            Self::NvFp4 { .. } => KvCacheEncoding::NvFp4,
         }
     }
 }
 
 /// Element types an attention cache can hold.
 pub trait KvElement: Sized {
+    /// The storage encoding a cache of this element holds.
+    const ENCODING: KvCacheEncoding;
+
     /// Name a typed key and value pair.
     fn kv<'a>(keys: Buffer<'a, Self>, values: Buffer<'a, Self>) -> KvBuffers<'a>;
 }
 
 impl KvElement for f32 {
+    const ENCODING: KvCacheEncoding = KvCacheEncoding::F32;
+
     fn kv<'a>(keys: Buffer<'a, Self>, values: Buffer<'a, Self>) -> KvBuffers<'a> {
         KvBuffers::F32 { keys, values }
     }
 }
 
 impl KvElement for Fp8 {
+    const ENCODING: KvCacheEncoding = KvCacheEncoding::Fp8E4m3;
+
     fn kv<'a>(keys: Buffer<'a, Self>, values: Buffer<'a, Self>) -> KvBuffers<'a> {
         KvBuffers::Fp8 { keys, values }
     }
 }
 
 impl KvElement for F16 {
+    const ENCODING: KvCacheEncoding = KvCacheEncoding::F16;
+
     fn kv<'a>(keys: Buffer<'a, Self>, values: Buffer<'a, Self>) -> KvBuffers<'a> {
         KvBuffers::F16 { keys, values }
     }
 }
 
 impl KvElement for Bf16 {
+    const ENCODING: KvCacheEncoding = KvCacheEncoding::Bf16;
+
     fn kv<'a>(keys: Buffer<'a, Self>, values: Buffer<'a, Self>) -> KvBuffers<'a> {
         KvBuffers::Bf16 { keys, values }
+    }
+}
+
+impl KvElement for NvFp4Kv {
+    const ENCODING: KvCacheEncoding = KvCacheEncoding::NvFp4;
+
+    fn kv<'a>(keys: Buffer<'a, Self>, values: Buffer<'a, Self>) -> KvBuffers<'a> {
+        KvBuffers::NvFp4 { keys, values }
+    }
+}
+
+/// Buffer elements that store one row of `dim` values in `encoding`, when the row holds a
+/// whole number of its storage units.
+#[must_use]
+pub const fn kv_row_len(encoding: KvCacheEncoding, dim: usize) -> Option<usize> {
+    let unit = encoding.storage_unit();
+    // Scalar encodings count elements; a packed encoding's buffer counts bytes.
+    if unit.elements() == 1 {
+        Some(dim)
+    } else {
+        unit.bytes_of(dim)
     }
 }
 
@@ -130,7 +184,9 @@ impl KvCache<'_> {
     /// Rows of the `[groups, rows, dim]` layout, when keys and values both hold whole rows of it.
     #[must_use]
     pub fn rows(&self) -> Option<usize> {
-        let row = self.groups.checked_mul(self.dim).filter(|&row| row > 0)?;
+        let row = kv_row_len(self.buffers.encoding(), self.dim)
+            .and_then(|row| self.groups.checked_mul(row))
+            .filter(|&row| row > 0)?;
         let [keys, values] = self.buffers.lens();
         (keys == values && keys.is_multiple_of(row)).then_some(keys / row)
     }
@@ -212,8 +268,8 @@ pub struct PooledAppendBuffers<'a> {
     pub header: Buffer<'a, i32>,
     /// The whole pool's metadata; the plan's group selects its fragment.
     pub metadata: Buffer<'a, i32>,
-    pub keys: Buffer<'a, Fp8>,
-    pub values: Buffer<'a, Fp8>,
+    /// The pool's FP8 or NVFP4 pages.
+    pub kv: KvBuffers<'a>,
     /// The whole pool's key rows.
     pub key_rows: Buffer<'a, f32>,
     /// The whole pool's value rows.
@@ -227,8 +283,8 @@ pub struct PooledDecodeBuffers<'a> {
     pub partials: Partials<'a>,
     /// The whole pool's queries.
     pub queries: Buffer<'a, f32>,
-    pub keys: Buffer<'a, Fp8>,
-    pub values: Buffer<'a, Fp8>,
+    /// The pool's FP8 or NVFP4 pages.
+    pub kv: KvBuffers<'a>,
     pub control: Buffer<'a, i32>,
 }
 

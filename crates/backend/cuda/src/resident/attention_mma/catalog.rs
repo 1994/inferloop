@@ -5,7 +5,7 @@ use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::Arch;
 use infer_cuda_kernels::contract::catalog::ATTENTION_PREFILL_FLASHINFER_BF16;
 use infer_ir::kernel_catalog::{AttentionGeometry, ScratchShape};
-use infer_ir::{DataflowGraph, TensorOp};
+use infer_ir::{DType, DataflowGraph, TensorOp};
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroUsize;
 
@@ -31,6 +31,24 @@ const FP8_TILE_Q: u32 = 16;
 const FP8_WARPS_KV_D128: u32 = 2;
 const FP8_WARPS_KV_D256: u32 = 4;
 pub const PROFILE: &str = "flashinfer-bf16-qkv:f32-acc:bf16-output:gpu-seqlen-v1";
+pub const FP8_PROFILE: &str = "flashinfer-fp8-qkv:f32-acc:bf16-output:gpu-seqlen-v1";
+
+/// Whether `architecture` executes paged prefill at `dim` directly on FP8 E4M3 tensor cores.
+#[must_use]
+pub fn uses_fp8_mma(architecture: &str, dim: usize) -> bool {
+    Arch::from_sm_name(architecture).is_some_and(|arch| arch.supports_compute(DType::Fp8E4M3))
+        && fp8_paged_launch_params(dim).is_some()
+}
+
+/// The numerical profile identifier that `architecture` runs for paged prefill at `dim`.
+#[must_use]
+pub fn profile_for(architecture: &str, dim: usize) -> &'static str {
+    if uses_fp8_mma(architecture, dim) {
+        FP8_PROFILE
+    } else {
+        PROFILE
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Variant {

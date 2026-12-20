@@ -24,10 +24,11 @@ pub(super) enum Mode {
     /// can be shared across them: a dynamic query, an FP8 cache with scales, no checkpoints.
     Verify { lanes: usize, operands: bool },
     /// Prompt tiles of the batched prefill. `selected` is the tuned choice for this output and
-    /// lane count, and `fits` whether its kernel was loaded and accepts the pool's operands.
+    /// lane count, `quantized` whether the cache holds FP8 or NVFP4 pages, and `fits` whether
+    /// the selected kernel was loaded and accepts the pool's operands.
     Prefill {
         selected: Option<Choice>,
-        fp8: bool,
+        quantized: bool,
         fits: bool,
     },
 }
@@ -74,13 +75,13 @@ pub(super) fn lower(mode: Mode, window: Option<usize>, prepared: Prepared) -> Lo
         }
         Mode::Prefill {
             selected,
-            fp8,
+            quantized,
             fits,
         } => match selected {
             Some(Choice::Mma { .. } | Choice::MmaF16) if fits => Lowering::Mma,
             Some(choice) if choice.uses_oxide() && fits => Lowering::Simt,
             // The tiled kernel reads quantized pages only.
-            Some(choice) if fp8 => choice
+            Some(choice) if quantized => choice
                 .query_tile()
                 .map_or(Lowering::Prefill, Lowering::Tiled),
             _ => Lowering::Prefill,

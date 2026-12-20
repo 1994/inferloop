@@ -279,7 +279,7 @@ infer_add_fatbin(NAME dense-gemv SOURCE "dense-gemv/dense_gemv.cu" MIN_SM 80 FP_
 infer_add_fatbin(NAME core-ops SOURCE "core-ops/core_ops.cu" MIN_SM 80 FP_MODE PROD SM90_PTX INCLUDE_KERNEL_API)
 infer_add_fatbin(NAME vision-ops SOURCE "vision-ops/vision_ops.cu" MIN_SM 80 FP_MODE PROD SM90_PTX)
 infer_add_fatbin(NAME draft-ops SOURCE "draft-ops/draft_ops.cu" MIN_SM 80 FP_MODE PROD SM90_PTX)
-infer_add_fatbin(NAME attention-ops SOURCE "attention-ops/attention_ops.cu" MIN_SM 80 FP_MODE PROD SM90_PTX)
+infer_add_fatbin(NAME attention-ops SOURCE "attention-ops/attention_ops.cu" MIN_SM 80 FP_MODE PROD SM90_PTX INCLUDE_KERNEL_API)
 infer_add_fatbin(NAME recurrent-ops SOURCE "recurrent-ops/recurrent_ops.cu" MIN_SM 80 FP_MODE PROD SM90_PTX)
 infer_add_fatbin(NAME projection-ops SOURCE "projection-ops/projection_ops.cu" MIN_SM 80 FP_MODE PROD SM90_PTX)
 infer_add_fatbin(NAME encoder-ops SOURCE "encoder-ops/encoder_ops.cu" MIN_SM 80 FP_MODE PROD)
@@ -290,7 +290,7 @@ infer_add_fatbin(NAME shared-attention SOURCE "shared-attention/shared_attention
 infer_add_fatbin(NAME vector-attention SOURCE "vector-attention/vector_attention.cu" MIN_SM 80 FP_MODE STRICT SM90_PTX)
 infer_add_fatbin(NAME vector-attention-combined SOURCE "vector-attention-combined/v-combined.cu" MIN_SM 80 FP_MODE STRICT SM90_PTX)
 
-infer_add_fatbin(NAME flashinfer-prefill SOURCE "flashinfer-prefill/flashinfer_prefill.cu" MIN_SM 80 FP_MODE FAST_MATH SM90_PTX FLASHINFER)
+infer_add_fatbin(NAME flashinfer-prefill SOURCE "flashinfer-prefill/flashinfer_prefill.cu" MIN_SM 80 FP_MODE FAST_MATH SM90_PTX FLASHINFER INCLUDE_KERNEL_API)
 infer_add_fatbin(NAME flashinfer-qsa SOURCE "flashinfer-qsa/flashinfer_qsa.cu" MIN_SM 80 FP_MODE FAST_MATH SM90_PTX FLASHINFER)
 
 infer_add_fatbin(NAME cutlass-fmha SOURCE "cutlass-fmha/cutlass_fmha.cu" MIN_SM 80 FP_MODE PROD CUTLASS)

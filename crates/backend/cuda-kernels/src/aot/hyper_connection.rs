@@ -725,6 +725,10 @@ fn retain_qsa_buffers(recording: &Recording<'_>, buffers: &SparseAttentionBuffer
             recording.retain(keys);
             recording.retain(values);
         }
+        KvBuffers::NvFp4 { keys, values } => {
+            recording.retain(keys);
+            recording.retain(values);
+        }
     }
     recording.retain(buffers.q_idx);
     recording.retain(buffers.k_idx_raw);
@@ -882,6 +886,11 @@ impl FatbinHyperConnection {
                 Argument::buffer(keys),
                 Argument::buffer(values),
             ),
+            KvBuffers::NvFp4 { .. } => {
+                return Err(Error::unsupported(
+                    "sparse QSA attention reads F32, F16, BF16 or FP8 KV, not NVFP4",
+                ));
+            }
         };
         self.record(
             recording,

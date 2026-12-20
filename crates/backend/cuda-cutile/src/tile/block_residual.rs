@@ -247,11 +247,13 @@ fn short_conv_operands(
 
 /// The plain and clustered attention entries of a cache format and its key and value addresses;
 /// the recording retains both buffers.
+/// # Errors
+/// Rejects an NVFP4 cache, which no block-residual attention kernel reads.
 fn cache_entries(
     recording: &Recording<'_>,
     buffers: KvBuffers<'_>,
-) -> ([&'static str; 2], u64, u64) {
-    match buffers {
+) -> Result<([&'static str; 2], u64, u64)> {
+    Ok(match buffers {
         KvBuffers::F32 { keys, values } => {
             recording.retain(keys);
             recording.retain(values);
@@ -276,7 +278,12 @@ fn cache_entries(
             let entries = ["inkling_attention_fp8", "inkling_attention_fp8_cluster"];
             (entries, keys.address(), values.address())
         }
-    }
+        KvBuffers::NvFp4 { .. } => {
+            return Err(Error::unsupported(
+                "block-residual attention reads F32, F16, BF16 or FP8 KV, not NVFP4",
+            ));
+        }
+    })
 }
 
 /// The entry and shape of an attention launch over `units` (row, head) pairs, from the plain and
@@ -915,7 +922,7 @@ impl BlockResidual for TileBlockResidual {
             return Err(Error::invalid("biased attention operands"));
         }
         positions.rows.check(positions.metadata, rows)?;
-        let (names, keys, values) = cache_entries(recording, cache.buffers);
+        let (names, keys, values) = cache_entries(recording, cache.buffers)?;
         for buffer in [out, query, relative, bank, sinks] {
             recording.retain(buffer);
         }

@@ -46,7 +46,9 @@ pub enum StateReset {
 pub struct StateRegion {
     pub kind: StateRegionKind,
     pub memory: StateMemory,
+    /// Storage units the region holds: elements, or blocks of a block-scaled KV encoding.
     pub extent: StateExtent,
+    /// Bytes of one storage unit.
     pub element_bytes: usize,
     pub reset: StateReset,
 }

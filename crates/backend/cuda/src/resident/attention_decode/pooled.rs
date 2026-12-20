@@ -4,13 +4,13 @@ use super::workspace::{STACKED_LANE_ROWS, STACKED_ROWS, VERIFY_LANES};
 use crate::constants::{F32_BYTES, KV_BLOCK_TOKENS, METADATA_FIELDS};
 use crate::device::{CudaDevice, DeviceProfile, device_error};
 use crate::kernel_source::runtime::Allocation;
-use crate::kernel_source::runtime::f8e4m3fn;
 use crate::resident::buffers::buffer;
 use crate::resident::{ProgramWeights, capture::error};
 use crate::tuning::attention::decode::{grouped_parts_for, partitions};
 use infer_core::{Error, OpId, Result};
 use infer_cuda_kernels::contract::{
-    Attention, Buffer, Partials, PooledAppendBuffers, PooledDecodeBuffers, PooledPlan, Recording,
+    Attention, Buffer, KvBuffers, Partials, PooledAppendBuffers, PooledDecodeBuffers, PooledPlan,
+    Recording,
 };
 use infer_ir::{DataflowGraph, TensorOp};
 #[cfg(test)]
@@ -172,11 +172,11 @@ fn blueprints(
         let Some(state) = node.states.first() else {
             continue;
         };
-        // The pooled kernels read FP8 pages.
+        // The pooled kernels read FP8 or NVFP4 pages.
         let Some(scales) = weights
             .kv_scales
             .get(state)
-            .filter(|_| weights.fp8_kv(state))
+            .filter(|_| weights.paged_kv(state))
         else {
             continue;
         };
@@ -277,8 +277,8 @@ pub(super) struct Workspace {
 
 pub struct Append<'a> {
     pub node: OpId,
-    pub keys: &'a Allocation<f8e4m3fn>,
-    pub values: &'a Allocation<f8e4m3fn>,
+    /// The pool's FP8 or NVFP4 pages.
+    pub kv: KvBuffers<'a>,
     pub inputs: [Buffer<'a, f32>; 2],
     pub metadata: &'a Allocation<i32>,
     pub tables: &'a [Allocation<i32>],
@@ -288,8 +288,8 @@ pub struct Attend<'a> {
     pub node: OpId,
     pub output: Buffer<'a, f32>,
     pub queries: Buffer<'a, f32>,
-    pub keys: &'a Allocation<f8e4m3fn>,
-    pub values: &'a Allocation<f8e4m3fn>,
+    /// The pool's FP8 or NVFP4 pages.
+    pub kv: KvBuffers<'a>,
 }
 
 impl Workspace {
@@ -340,8 +340,7 @@ impl Workspace {
     ) -> Result<()> {
         let Append {
             node,
-            keys,
-            values,
+            kv,
             inputs,
             metadata,
             tables,
@@ -373,8 +372,7 @@ impl Workspace {
                         tables: [table(0)?, table(1)?, table(2)?, table(MAX_BATCH - 1)?],
                         header: header.operand(),
                         metadata: buffer(metadata)?,
-                        keys: buffer(keys)?,
-                        values: buffer(values)?,
+                        kv,
                         key_rows: inputs[0],
                         value_rows: inputs[1],
                     },
@@ -394,8 +392,7 @@ impl Workspace {
             node,
             output,
             queries,
-            keys,
-            values,
+            kv,
         } = *args;
         let work = self.buffer(node)?;
         let l = work.layout;
@@ -419,8 +416,7 @@ impl Workspace {
                             sums: buffer(&work.sums)?,
                         },
                         queries,
-                        keys: buffer(keys)?,
-                        values: buffer(values)?,
+                        kv,
                         control: buffer(control)?,
                     },
                 )

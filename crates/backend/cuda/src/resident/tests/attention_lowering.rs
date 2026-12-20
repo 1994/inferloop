@@ -10,10 +10,10 @@ const PREPARED: Prepared = Prepared {
     grouped_verify: true,
 };
 
-fn prefill(selected: Choice, fp8: bool, fits: bool) -> Lowering {
+fn prefill(selected: Choice, quantized: bool, fits: bool) -> Lowering {
     let mode = Mode::Prefill {
         selected: Some(selected),
-        fp8,
+        quantized,
         fits,
     };
     lower(mode, None, Prepared::default())
@@ -88,7 +88,7 @@ fn the_query_tile_applies_only_to_quantized_pages() {
     assert_eq!(prefill(Choice::Simt, true, true), Lowering::Prefill);
     let untuned = Mode::Prefill {
         selected: None,
-        fp8: true,
+        quantized: true,
         fits: true,
     };
     assert_eq!(lower(untuned, None, PREPARED), Lowering::Prefill);

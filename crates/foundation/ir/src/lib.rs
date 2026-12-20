@@ -55,8 +55,8 @@ pub use hardware::{
     DeviceCapabilities, DeviceIdentity, ExecutableEncoding, GROUPED_INT_MAX_GROUPS,
     GROUPED_INT_SPAN, GroupedIntFormat, HardwareCompatibilityRow, HardwareKernelMatrix,
     KernelCompatibilityEntry, KernelTierCapability, KernelTierStatus, KvCacheEncoding,
-    MetalCapabilities, MetalRequirements, NvidiaArchitecture, NvidiaCapabilities,
-    SpeculationCapability, VendorLib, VendorLibAvailability, format_cuda_driver,
+    MetalCapabilities, MetalRequirements, NVFP4_KV_BLOCK, NvidiaArchitecture, NvidiaCapabilities,
+    SpeculationCapability, StorageUnit, VendorLib, VendorLibAvailability, format_cuda_driver,
 };
 pub use image::{
     EncodedImageInfo, EncodedImageInput, ImageEncoding, ImageInput, ImageNormalization,

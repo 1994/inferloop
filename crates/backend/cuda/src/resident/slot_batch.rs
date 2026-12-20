@@ -17,7 +17,7 @@ use super::{
     batch::{BatchOutput, LaneReadout, SlotDecodeGraph, SlotLane, States},
     buffers::RowMajor,
     buffers::{Operand, buffer},
-    narrow_kv::{self, KvLayout, KvState, NarrowCaches, NarrowElement, NarrowState},
+    narrow_kv::{self, KvLayout, KvState, KvStore, NarrowCaches, NarrowElement, NarrowState},
     program::ProgramWeights,
     shaped::{Shaped, StateTensor},
     slot_states::SlotStates,
@@ -33,11 +33,11 @@ use crate::device::asynchronous::block_on;
 use crate::device::copy_runs;
 use crate::device::{CudaDevice, DeviceProfile, device_error};
 use crate::kernel_source::runtime::Allocation;
-use crate::kernel_source::runtime::{DType, Element, bf16};
+use crate::kernel_source::runtime::bf16;
 use crate::kernel_source::runtime::{Staging, Transfers};
 use crate::loading::kv_block_bytes;
 use infer_core::{Error, ErrorCode, Result, TensorId};
-use infer_cuda_kernels::contract::{KvElement, Owner, VERIFY_LANES, Width};
+use infer_cuda_kernels::contract::{Owner, VERIFY_LANES, Width};
 use infer_ir::KvCacheInspection;
 use infer_ir::{DataflowGraph, StateKind, TensorStorage};
 use infer_state::blocks::BlockLease;
@@ -130,17 +130,20 @@ thread_local! {
 }
 
 /// Lanes of the pool's lane-batched attention: every slot of a decode pool, or every candidate
-/// lane of a verification width that does not use the FP8 pooled grouped kernel.
-pub(super) const fn batched_lanes(width: usize, verify: usize, fp8_kv: bool) -> Option<usize> {
+/// lane of a verification width that does not use the pooled grouped kernel over paged pages.
+pub(super) const fn batched_lanes(width: usize, verify: usize, paged_kv: bool) -> Option<usize> {
     match verify {
         0 | 1 => Some(width),
-        VERIFY_LANES if fp8_kv => None,
+        VERIFY_LANES if paged_kv => None,
         _ => width.checked_mul(verify),
     }
 }
 
-fn pool_uses_fp8_kv(weights: &ProgramWeights) -> bool {
-    weights.kv_element == NarrowElement::Fp8 && !weights.kv_scales.is_empty()
+fn pool_uses_paged_kv(weights: &ProgramWeights) -> bool {
+    matches!(
+        weights.kv_element,
+        NarrowElement::Fp8 | NarrowElement::NvFp4
+    ) && !weights.kv_scales.is_empty()
 }
 
 /// Lane-batched attention scratch for [`batched_lanes`].
@@ -151,7 +154,7 @@ fn lanes_workspace(
     width: usize,
     verify: usize,
 ) -> Result<attention_lanes::Workspace> {
-    batched_lanes(width, verify, pool_uses_fp8_kv(weights)).map_or_else(
+    batched_lanes(width, verify, pool_uses_paged_kv(weights)).map_or_else(
         || Ok(attention_lanes::Workspace::default()),
         |lanes| attention_lanes::Workspace::new(device, graph, lanes),
     )
@@ -374,22 +377,24 @@ fn gather_narrow(
         NarrowState::Fp8(src) => NarrowState::Fp8(gather_typed(src, rows, blocks, device)?),
         NarrowState::F16(src) => NarrowState::F16(gather_typed(src, rows, blocks, device)?),
         NarrowState::Bf16(src) => NarrowState::Bf16(gather_typed(src, rows, blocks, device)?),
+        NarrowState::NvFp4(src) => NarrowState::NvFp4(gather_typed(src, rows, blocks, device)?),
     })
 }
 
 /// [`gather_narrow`] for one element type.
-fn gather_typed<T>(
+fn gather_typed<T: KvStore>(
     src: &KvState<T>,
     rows: usize,
     blocks: Option<&[i32]>,
     device: &CudaDevice,
 ) -> Result<KvState<T>>
 where
-    T: DType + Element<Marker: KvElement + Width>,
+    T::Marker: Width,
 {
     let dst = KvState::zeros(device, KvLayout { rows, ..src.layout })?;
+    let dims = src.dims()?;
     for (to, from) in [(&dst.keys, &src.keys), (&dst.values, &src.values)] {
-        gather_kv_into(to, from, src.layout.dims(), (rows, blocks), device)?;
+        gather_kv_into(to, from, dims, (rows, blocks), device)?;
     }
     Ok(dst)
 }
@@ -628,7 +633,7 @@ impl SlotPool {
         profile: &DeviceProfile,
     ) -> Result<u64> {
         let (slots, verify, _) = geometry;
-        let lanes = batched_lanes(slots, verify, pool_uses_fp8_kv(weights))
+        let lanes = batched_lanes(slots, verify, pool_uses_paged_kv(weights))
             .map(|lanes| attention_lanes::required_bytes(graph, lanes, profile))
             .transpose()?
             .unwrap_or(0);
@@ -2328,19 +2333,22 @@ impl SlotPool {
             (NarrowState::Bf16(to), NarrowState::Bf16(from)) => {
                 Self::scatter_typed(to, from, (rows, blocks), transfers)
             }
+            (NarrowState::NvFp4(to), NarrowState::NvFp4(from)) => {
+                Self::scatter_typed(to, from, (rows, blocks), transfers)
+            }
             _ => Err(Error::invariant("slot bind between KV cache elements")),
         }
     }
 
     /// [`Self::scatter_kv_narrow`] for one element type.
-    fn scatter_typed<T>(
+    fn scatter_typed<T: KvStore>(
         to: &KvState<T>,
         from: &KvState<T>,
         (rows, blocks): (usize, &[i32]),
         transfers: &Transfers<'_>,
     ) -> Result<()>
     where
-        T: DType + Element<Marker: KvElement + Width>,
+        T::Marker: Width,
     {
         let block = KV_BLOCK_TOKENS;
         if rows.div_ceil(block) > blocks.len() {
@@ -2353,7 +2361,8 @@ impl SlotPool {
         if (target.heads, target.dim) != (source.heads, source.dim) || source.rows < rows {
             return Err(Error::invariant("slot bind paged KV layout"));
         }
-        let dim = target.dim;
+        // Runs count buffer elements, so a packed row moves as its bytes.
+        let [_, _, dim] = to.dims()?;
         let mut runs = Vec::new();
         for head in 0..target.heads {
             for (index, &physical) in blocks.iter().enumerate().take(rows.div_ceil(block)) {

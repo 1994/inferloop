@@ -309,6 +309,13 @@ pub struct QuantizedPackage {
 }
 
 impl QuantizedPackage {
+    /// Whether an attached draft attends over this target's KV cache, so that cache must stay
+    /// in an encoding the draft's own attention reads.
+    #[must_use]
+    pub const fn draft_reads_target_kv(&self) -> bool {
+        self.dflash2.is_some()
+    }
+
     /// The KV storage this package declares: its checkpoint's KV scheme, or the format's own
     /// convention (a GGUF file's half precision); `None` when it declares none.
     ///

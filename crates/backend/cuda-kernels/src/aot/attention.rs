@@ -7,7 +7,7 @@ use crate::contract::attention::{
     DenseBuffers, DensePlan, GROUPED_ROWS, KvBuffers, KvCache, LanesAppendPlan, LanesDecodePlan,
     Partials, PooledAppendBuffers, PooledDecodeBuffers, PooledPlan, PrefillAppendPlan,
     PrefillDecodePlan, STACKED_LANE_ROWS, STACKED_ROWS, SplitDecodePlan, VERIFY_LANES,
-    VerifyDecodeBf16Buffers, VerifyDecodeBuffers,
+    VerifyDecodeBf16Buffers, VerifyDecodeBuffers, kv_row_len,
 };
 use crate::contract::buffer::{Bf16, Buffer};
 use crate::contract::catalog::CANONICAL_MAX_HEAD_DIM;
@@ -35,8 +35,9 @@ const FMT_F32: i32 = 0;
 const FMT_FP8: i32 = 1;
 const FMT_F16: i32 = 2;
 const FMT_BF16: i32 = 3;
+const FMT_NVFP4: i32 = 4;
 
-const ENTRIES: [&str; 21] = [
+const ENTRIES: [&str; 37] = [
     "attn_append",
     "attn_append_bf16",
     "attn_append_prefill",
@@ -58,7 +59,68 @@ const ENTRIES: [&str; 21] = [
     "attn_append_pooled",
     "attn_pooled_partial",
     "attn_pooled_merge",
+    "attn_append_nvfp4",
+    "attn_append_bf16_nvfp4",
+    "attn_append_prefill_nvfp4",
+    "attn_append_prefill_bf16_nvfp4",
+    "attn_append_lanes_nvfp4",
+    "attn_append_lanes_bf16_nvfp4",
+    "attn_decode_paged_nvfp4",
+    "attn_decode_paged_bf16_nvfp4",
+    "attn_split_partial_nvfp4",
+    "attn_split_partial_bf16_nvfp4",
+    "attn_split_partial_fast_d128_nvfp4",
+    "attn_split_partial_fast_d256_nvfp4",
+    "attn_split_partial_fast_d128_bf16_nvfp4",
+    "attn_split_partial_fast_d256_bf16_nvfp4",
+    "attn_append_pooled_nvfp4",
+    "attn_pooled_partial_nvfp4",
 ];
+
+/// Each kernel that reads or writes cache pages and its NVFP4 entry: the same parameters,
+/// compiled for NVFP4 pages alone so the other encodings keep their registers and shared memory.
+const NVFP4_ENTRIES: [(&str, &str); 16] = [
+    ("attn_append", "attn_append_nvfp4"),
+    ("attn_append_bf16", "attn_append_bf16_nvfp4"),
+    ("attn_append_prefill", "attn_append_prefill_nvfp4"),
+    ("attn_append_prefill_bf16", "attn_append_prefill_bf16_nvfp4"),
+    ("attn_append_lanes", "attn_append_lanes_nvfp4"),
+    ("attn_append_lanes_bf16", "attn_append_lanes_bf16_nvfp4"),
+    ("attn_decode_paged", "attn_decode_paged_nvfp4"),
+    ("attn_decode_paged_bf16", "attn_decode_paged_bf16_nvfp4"),
+    ("attn_split_partial", "attn_split_partial_nvfp4"),
+    ("attn_split_partial_bf16", "attn_split_partial_bf16_nvfp4"),
+    (
+        "attn_split_partial_fast_d128",
+        "attn_split_partial_fast_d128_nvfp4",
+    ),
+    (
+        "attn_split_partial_fast_d256",
+        "attn_split_partial_fast_d256_nvfp4",
+    ),
+    (
+        "attn_split_partial_fast_d128_bf16",
+        "attn_split_partial_fast_d128_bf16_nvfp4",
+    ),
+    (
+        "attn_split_partial_fast_d256_bf16",
+        "attn_split_partial_fast_d256_bf16_nvfp4",
+    ),
+    ("attn_append_pooled", "attn_append_pooled_nvfp4"),
+    ("attn_pooled_partial", "attn_pooled_partial_nvfp4"),
+];
+
+/// The entry of kernel `entry` for cache encoding `fmt`.
+fn for_format(entry: &'static str, fmt: i32) -> Result<&'static str> {
+    if fmt != FMT_NVFP4 {
+        return Ok(entry);
+    }
+    NVFP4_ENTRIES
+        .iter()
+        .find(|(plain, _)| *plain == entry)
+        .map(|(_, nvfp4)| *nvfp4)
+        .ok_or_else(|| Error::unsupported(format!("{entry} has no NVFP4 KV entry")))
+}
 
 fn attention_entries(ordinal: usize) -> Result<Arc<CoreEntries>> {
     static LOADED: ModuleCache = OnceLock::new();
@@ -104,8 +166,69 @@ fn retain_kv(
             recording.retain(values);
             (Argument::buffer(keys), Argument::buffer(values), FMT_BF16)
         }
+        KvBuffers::NvFp4 { keys, values } => {
+            recording.retain(keys);
+            recording.retain(values);
+            (Argument::buffer(keys), Argument::buffer(values), FMT_NVFP4)
+        }
     };
     Ok((keys_arg, values_arg, fmt, capacity))
+}
+
+/// The pool's paged keys and values as the pooled kernels take them.
+struct PooledPages<'a> {
+    keys: Argument,
+    values: Argument,
+    fmt: i32,
+    /// Physical rows per head.
+    physical: usize,
+    buffers: KvBuffers<'a>,
+}
+
+impl<'a> PooledPages<'a> {
+    /// # Errors
+    /// Rejects a cache the pooled kernels do not read (only FP8 and NVFP4 pages) and buffers
+    /// that do not hold whole rows of `kv_heads` heads of `dim` values.
+    fn of(buffers: KvBuffers<'a>, kv_heads: usize, dim: usize) -> Result<Self> {
+        let (keys, values, fmt) = match buffers {
+            KvBuffers::Fp8 { keys, values } => {
+                (Argument::buffer(keys), Argument::buffer(values), FMT_FP8)
+            }
+            KvBuffers::NvFp4 { keys, values } => {
+                (Argument::buffer(keys), Argument::buffer(values), FMT_NVFP4)
+            }
+            _ => return Err(Error::invalid("pooled attention reads FP8 or NVFP4 pages")),
+        };
+        let row = kv_row_len(buffers.encoding(), dim)
+            .and_then(|row| row.checked_mul(kv_heads))
+            .filter(|&row| row > 0)
+            .ok_or_else(|| Error::invalid("pooled page geometry invalid"))?;
+        let [key_len, value_len] = buffers.lens();
+        if key_len != value_len || !key_len.is_multiple_of(row) {
+            return Err(Error::invalid("pooled page geometry invalid"));
+        }
+        Ok(Self {
+            keys,
+            values,
+            fmt,
+            physical: key_len / row,
+            buffers,
+        })
+    }
+
+    fn retain(&self, recording: &Recording<'_>) {
+        match self.buffers {
+            KvBuffers::Fp8 { keys, values } => {
+                recording.retain(keys);
+                recording.retain(values);
+            }
+            KvBuffers::NvFp4 { keys, values } => {
+                recording.retain(keys);
+                recording.retain(values);
+            }
+            KvBuffers::F32 { .. } | KvBuffers::F16 { .. } | KvBuffers::Bf16 { .. } => {}
+        }
+    }
 }
 
 fn validate_decode_plan(decode: DecodePlan) -> Result<(usize, usize, usize, usize)> {
@@ -230,7 +353,7 @@ impl FatbinAttention {
             (u32_of(heads)?, WARP_THREADS)
         };
         let entries = attention_entries(self.ordinal)?;
-        let function = entries.function("attn_decode_paged")?;
+        let function = entries.function(for_format("attn_decode_paged", fmt)?)?;
         record_3d(
             recording,
             function,
@@ -287,7 +410,7 @@ impl FatbinAttention {
             (u32_of(heads)?, WARP_THREADS)
         };
         let entries = attention_entries(self.ordinal)?;
-        let function = entries.function("attn_decode_paged_bf16")?;
+        let function = entries.function(for_format("attn_decode_paged_bf16", fmt)?)?;
         record_3d(
             recording,
             function,
@@ -378,7 +501,7 @@ impl FatbinAttention {
         let (partial_entry, grid_x, threads) =
             split_partial_launch(heads, kv_heads, dim, lanes, per_lane, table_group)?;
         let entries = attention_entries(self.ordinal)?;
-        let partial_fn = entries.function(partial_entry)?;
+        let partial_fn = entries.function(for_format(partial_entry, fmt)?)?;
         record_3d(
             recording,
             partial_fn,
@@ -528,7 +651,7 @@ impl FatbinAttention {
         let (partial_entry, grid_x, threads) =
             split_partial_launch_bf16(heads, kv_heads, dim, lanes, per_lane, table_group)?;
         let entries = attention_entries(self.ordinal)?;
-        let partial_fn = entries.function(partial_entry)?;
+        let partial_fn = entries.function(for_format(partial_entry, fmt)?)?;
         record_3d(
             recording,
             partial_fn,
@@ -662,7 +785,7 @@ impl Attention for FatbinAttention {
         recording.retain(buffers.metadata);
         recording.retain(buffers.table);
         let entries = attention_entries(self.ordinal)?;
-        let function = entries.function("attn_append")?;
+        let function = entries.function(for_format("attn_append", fmt)?)?;
         let blocks = u32_of((kv_heads * dim).div_ceil(THREADS as usize))?;
         record_3d(
             recording,
@@ -703,7 +826,7 @@ impl Attention for FatbinAttention {
         recording.retain(buffers.metadata);
         recording.retain(buffers.table);
         let entries = attention_entries(self.ordinal)?;
-        let function = entries.function("attn_append_bf16")?;
+        let function = entries.function(for_format("attn_append_bf16", fmt)?)?;
         let blocks = u32_of((kv_heads * dim).div_ceil(THREADS as usize))?;
         record_3d(
             recording,
@@ -752,7 +875,7 @@ impl Attention for FatbinAttention {
         recording.retain(buffers.metadata);
         recording.retain(buffers.table);
         let entries = attention_entries(self.ordinal)?;
-        let function = entries.function("attn_append_prefill")?;
+        let function = entries.function(for_format("attn_append_prefill", fmt)?)?;
         let blocks = u32_of((plan.lanes * kv_heads * dim).div_ceil(THREADS as usize))?;
         record_3d(
             recording,
@@ -802,7 +925,7 @@ impl Attention for FatbinAttention {
         recording.retain(buffers.metadata);
         recording.retain(buffers.table);
         let entries = attention_entries(self.ordinal)?;
-        let function = entries.function("attn_append_prefill_bf16")?;
+        let function = entries.function(for_format("attn_append_prefill_bf16", fmt)?)?;
         let blocks = u32_of((plan.lanes * kv_heads * dim).div_ceil(THREADS as usize))?;
         record_3d(
             recording,
@@ -862,7 +985,7 @@ impl Attention for FatbinAttention {
         recording.retain(buffers.metadata);
         recording.retain(buffers.table);
         let entries = attention_entries(self.ordinal)?;
-        let function = entries.function("attn_append_lanes")?;
+        let function = entries.function(for_format("attn_append_lanes", fmt)?)?;
         let blocks = u32_of((plan.lanes * plan.kv_heads * dim).div_ceil(THREADS as usize))?;
         record_3d(
             recording,
@@ -925,7 +1048,7 @@ impl Attention for FatbinAttention {
         recording.retain(buffers.metadata);
         recording.retain(buffers.table);
         let entries = attention_entries(self.ordinal)?;
-        let function = entries.function("attn_append_lanes_bf16")?;
+        let function = entries.function(for_format("attn_append_lanes_bf16", fmt)?)?;
         let blocks = u32_of((plan.lanes * plan.kv_heads * dim).div_ceil(THREADS as usize))?;
         record_3d(
             recording,
@@ -1194,14 +1317,14 @@ impl Attention for FatbinAttention {
             || plan.columns == 0
             || plan.batch == 0
             || !buffers.control.len().is_multiple_of(plan.columns)
-            || !buffers.keys.len().is_multiple_of(plan.kv_heads * plan.dim)
         {
             return Err(Error::invalid("pooled append plan invalid"));
         }
+        let pages = PooledPages::of(buffers.kv, plan.kv_heads, plan.dim)?;
         let lanes = plan.batch * VERIFY_LANES;
         let first_lane = plan.first * VERIFY_LANES;
         let control_rows = buffers.control.len() / plan.columns;
-        let physical = buffers.keys.len() / (plan.kv_heads * plan.dim);
+        let physical = pages.physical;
         let meta_frag = buffers
             .metadata
             .slice(first_lane * plan.fields..(first_lane + lanes) * plan.fields)?;
@@ -1209,9 +1332,6 @@ impl Attention for FatbinAttention {
             first_lane * plan.kv_heads * plan.dim..(first_lane + lanes) * plan.kv_heads * plan.dim;
         let key_rows = buffers.key_rows.slice(row_range.clone())?;
         let value_rows = buffers.value_rows.slice(row_range)?;
-        let _ = buffers
-            .values
-            .require("pooled values", buffers.keys.len())?;
 
         recording.retain(buffers.control);
         for tbl in buffers.tables {
@@ -1219,8 +1339,7 @@ impl Attention for FatbinAttention {
         }
         recording.retain(buffers.header);
         recording.retain(meta_frag);
-        recording.retain(buffers.keys);
-        recording.retain(buffers.values);
+        pages.retain(recording);
         recording.retain(key_rows);
         recording.retain(value_rows);
 
@@ -1251,7 +1370,7 @@ impl Attention for FatbinAttention {
             ],
         )?;
 
-        let append_fn = entries.function("attn_append_pooled")?;
+        let append_fn = entries.function(for_format("attn_append_pooled", pages.fmt)?)?;
         let blocks = u32_of((lanes * plan.kv_heads * plan.dim).div_ceil(THREADS as usize))?;
         record_3d(
             recording,
@@ -1260,8 +1379,8 @@ impl Attention for FatbinAttention {
             THREADS,
             false,
             vec![
-                Argument::buffer(buffers.keys),
-                Argument::buffer(buffers.values),
+                pages.keys,
+                pages.values,
                 Argument::buffer(key_rows),
                 Argument::buffer(value_rows),
                 Argument::buffer(buffers.control),
@@ -1289,11 +1408,11 @@ impl Attention for FatbinAttention {
             || plan.parts == 0
             || plan.columns == 0
             || plan.batch == 0
-            || !buffers.keys.len().is_multiple_of(plan.kv_heads * plan.dim)
         {
             return Err(Error::invalid("pooled decode plan invalid"));
         }
-        let physical = buffers.keys.len() / (plan.kv_heads * plan.dim);
+        let pages = PooledPages::of(buffers.kv, plan.kv_heads, plan.dim)?;
+        let physical = pages.physical;
         let lanes = plan.batch * VERIFY_LANES;
         let first_row = plan.first * VERIFY_LANES * plan.heads * plan.dim;
         let queries = buffers
@@ -1312,9 +1431,6 @@ impl Attention for FatbinAttention {
             .partials
             .sums
             .require("pooled sums", partial_blocks)?;
-        let _ = buffers
-            .values
-            .require("pooled values", buffers.keys.len())?;
 
         for buf in [
             buffers.partials.numerator,
@@ -1325,8 +1441,7 @@ impl Attention for FatbinAttention {
         ] {
             recording.retain(buf);
         }
-        recording.retain(buffers.keys);
-        recording.retain(buffers.values);
+        pages.retain(recording);
         recording.retain(buffers.control);
 
         let group = plan.heads / plan.kv_heads;
@@ -1339,7 +1454,7 @@ impl Attention for FatbinAttention {
             (u32_of(lanes * plan.heads)?, WARP_THREADS)
         };
         let entries = attention_entries(self.ordinal)?;
-        let partial_fn = entries.function("attn_pooled_partial")?;
+        let partial_fn = entries.function(for_format("attn_pooled_partial", pages.fmt)?)?;
         record_3d(
             recording,
             partial_fn,
@@ -1351,8 +1466,8 @@ impl Attention for FatbinAttention {
                 Argument::buffer(buffers.partials.maxima),
                 Argument::buffer(buffers.partials.sums),
                 Argument::buffer(queries),
-                Argument::buffer(buffers.keys),
-                Argument::buffer(buffers.values),
+                pages.keys,
+                pages.values,
                 Argument::buffer(buffers.control),
                 Argument::I32(idx(plan.columns)?),
                 Argument::I32(idx(plan.batch)?),

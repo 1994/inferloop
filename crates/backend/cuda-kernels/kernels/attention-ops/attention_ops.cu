@@ -6,6 +6,8 @@
 #include <math.h>
 #include <stdint.h>
 
+#include "infer_kv_nvfp4.h"
+
 namespace {
 
 constexpr int WARP_SIZE = 32;
@@ -22,11 +24,14 @@ constexpr float MASKED_SCORE = -1.0e30f;
 constexpr float LOG2E = 1.4426950408889634f;
 constexpr float LN2 = 0.6931471805599453f;
 
-// KV cache element format codes matching `attention.rs`: 0 = F32, 1 = Fp8 E4M3, 2 = F16, 3 = Bf16.
+// KV cache element format codes matching `attention.rs`: 0 = F32, 1 = Fp8 E4M3, 2 = F16, 3 = Bf16,
+// 4 = packed NVFP4 rows.
 constexpr int FMT_F32 = 0;
 constexpr int FMT_FP8 = 1;
 constexpr int FMT_F16 = 2;
 constexpr int FMT_BF16 = 3;
+constexpr int FMT_NVFP4 = 4;
+constexpr int HALF_WARP = 16;
 
 __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t raw) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
@@ -75,9 +80,63 @@ __device__ __forceinline__ uint8_t f32_to_fp8_e4m3(float val) {
     return *reinterpret_cast<const uint8_t*>(&enc);
 }
 
+// `N` consecutive values of an NVFP4 cache from flat element `idx` of `[heads, rows, dim]`; the
+// first is aligned to `N` and all share one scale block.
+template <int N>
+__device__ __forceinline__ void nvfp4_load(const void* base, int64_t idx, int dim, float* out) {
+    const int64_t row = idx / dim;
+    const int col = static_cast<int>(idx - row * dim);
+    const uint8_t* bytes = static_cast<const uint8_t*>(base) + row * infer_nvfp4_row_bytes(dim);
+    const float half_scale = infer_ue4m3_value(__ldg(bytes + dim / 2 + col / INFER_NVFP4_BLOCK)) * 0.5f;
+    uint32_t codes;
+    if constexpr (N == 1) {
+        codes = static_cast<uint32_t>(__ldg(bytes + col / 2)) >> ((col & 1) * INFER_NIBBLE_BITS);
+    } else if constexpr (N == 4) {
+        codes = __ldg(reinterpret_cast<const uint16_t*>(bytes + col / 2));
+    } else {
+        static_assert(N == 8, "NVFP4 loads read 1, 4 or 8 values");
+        codes = __ldg(reinterpret_cast<const uint32_t*>(bytes + col / 2));
+    }
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        out[i] = infer_e2m1_value(codes >> (i * INFER_NIBBLE_BITS), half_scale);
+    }
+}
+
+// Quantize one value per lane into an NVFP4 cache at flat element `idx`. Every lane of an
+// aligned half-warp calls this together, lane j holding value j of one scale block: the block's
+// maximum sets its UE4M3 scale against `global`, and even lanes write code pairs.
+__device__ __forceinline__ void nvfp4_store(void* base, int64_t idx, int dim, float val, float global) {
+    const unsigned lane = threadIdx.x & (WARP_SIZE - 1);
+    const unsigned mask = 0xFFFFu << (lane & HALF_WARP);
+    float amax = fabsf(val);
+#pragma unroll
+    for (int offset = HALF_WARP / 2; offset > 0; offset >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(mask, amax, offset, HALF_WARP));
+    }
+    const uint8_t scale_bits =
+        f32_to_fp8_e4m3(fminf(amax / (INFER_E2M1_MAX * global), INFER_UE4M3_MAX));
+    const float scale = infer_ue4m3_value(scale_bits) * global;
+    const uint32_t code = (scale > 0.0f) ? infer_e2m1_code(val / scale) : 0u;
+    const uint32_t odd = __shfl_down_sync(mask, code, 1, HALF_WARP);
+    const int64_t row = idx / dim;
+    const int col = static_cast<int>(idx - row * dim);
+    uint8_t* bytes = static_cast<uint8_t*>(base) + row * infer_nvfp4_row_bytes(dim);
+    if ((col & 1) == 0) {
+        bytes[col / 2] = static_cast<uint8_t>(code | (odd << INFER_NIBBLE_BITS));
+    }
+    if ((col & (INFER_NVFP4_BLOCK - 1)) == 0) {
+        bytes[dim / 2 + col / INFER_NVFP4_BLOCK] = scale_bits;
+    }
+}
+
 template <int FMT>
-__device__ __forceinline__ float kv_load_t(const void* base, int64_t idx) {
-    if constexpr (FMT == FMT_F32) {
+__device__ __forceinline__ float kv_load_t(const void* base, int64_t idx, int dim) {
+    if constexpr (FMT == FMT_NVFP4) {
+        float value;
+        nvfp4_load<1>(base, idx, dim, &value);
+        return value;
+    } else if constexpr (FMT == FMT_F32) {
         return static_cast<const float*>(base)[idx];
     } else if constexpr (FMT == FMT_FP8) {
         return fp8_e4m3_to_f32(static_cast<const uint8_t*>(base)[idx]);
@@ -90,8 +149,12 @@ __device__ __forceinline__ float kv_load_t(const void* base, int64_t idx) {
 }
 
 template <int FMT>
-__device__ __forceinline__ float4 kv_load4_t(const void* base, int64_t idx) {
-    if constexpr (FMT == FMT_F32) {
+__device__ __forceinline__ float4 kv_load4_t(const void* base, int64_t idx, int dim) {
+    if constexpr (FMT == FMT_NVFP4) {
+        float v[4];
+        nvfp4_load<4>(base, idx, dim, v);
+        return make_float4(v[0], v[1], v[2], v[3]);
+    } else if constexpr (FMT == FMT_F32) {
         return __ldg(reinterpret_cast<const float4*>(static_cast<const float*>(base) + idx));
     } else if constexpr (FMT == FMT_FP8) {
         const uint32_t raw = __ldg(reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(base) + idx));
@@ -115,9 +178,11 @@ __device__ __forceinline__ float4 kv_load4_t(const void* base, int64_t idx) {
 }
 
 template <int FMT, int ELEMS>
-__device__ __forceinline__ void kv_load_vec_t(const void* base, int64_t idx, float (&out)[ELEMS]) {
-    if constexpr (ELEMS == 4) {
-        const float4 v = kv_load4_t<FMT>(base, idx);
+__device__ __forceinline__ void kv_load_vec_t(const void* base, int64_t idx, int dim, float (&out)[ELEMS]) {
+    if constexpr (FMT == FMT_NVFP4) {
+        nvfp4_load<ELEMS>(base, idx, dim, out);
+    } else if constexpr (ELEMS == 4) {
+        const float4 v = kv_load4_t<FMT>(base, idx, dim);
         out[0] = v.x;
         out[1] = v.y;
         out[2] = v.z;
@@ -155,8 +220,8 @@ __device__ __forceinline__ void kv_load_vec_t(const void* base, int64_t idx, flo
             out[6] = f3.x;
             out[7] = f3.y;
         } else {
-            const float4 v0 = kv_load4_t<FMT_F32>(base, idx);
-            const float4 v1 = kv_load4_t<FMT_F32>(base, idx + 4);
+            const float4 v0 = kv_load4_t<FMT_F32>(base, idx, dim);
+            const float4 v1 = kv_load4_t<FMT_F32>(base, idx + 4, dim);
             out[0] = v0.x;
             out[1] = v0.y;
             out[2] = v0.z;
@@ -203,8 +268,8 @@ __device__ __forceinline__ void stage_kv_rows(
             const int col4 = idx4 % dim4;
             const int row = row_base + t;
             const int64_t kv_off = (static_cast<int64_t>(cache_head) * capacity + row) * dim + col4 * 4;
-            reinterpret_cast<float4*>(s_k + t * dim)[col4] = kv_load4_t<FMT>(keys, kv_off);
-            reinterpret_cast<float4*>(s_v + t * dim)[col4] = kv_load4_t<FMT>(values, kv_off);
+            reinterpret_cast<float4*>(s_k + t * dim)[col4] = kv_load4_t<FMT>(keys, kv_off, dim);
+            reinterpret_cast<float4*>(s_v + t * dim)[col4] = kv_load4_t<FMT>(values, kv_off, dim);
         }
     } else {
         const int total = t_len * dim;
@@ -213,8 +278,8 @@ __device__ __forceinline__ void stage_kv_rows(
             const int col = idx % dim;
             const int row = row_base + t;
             const int64_t kv_off = (static_cast<int64_t>(cache_head) * capacity + row) * dim + col;
-            s_k[t * dim + col] = kv_load_t<FMT>(keys, kv_off);
-            s_v[t * dim + col] = kv_load_t<FMT>(values, kv_off);
+            s_k[t * dim + col] = kv_load_t<FMT>(keys, kv_off, dim);
+            s_v[t * dim + col] = kv_load_t<FMT>(values, kv_off, dim);
         }
     }
 }
@@ -243,8 +308,8 @@ __device__ __forceinline__ void stage_kv_linear(
             const int k_pos = k_beg + t;
             const int row = table[k_pos / block_size] * block_size + (k_pos % block_size);
             const int64_t kv_off = (static_cast<int64_t>(kv) * capacity + row) * dim + col4 * 4;
-            reinterpret_cast<float4*>(s_k + t * dim)[col4] = kv_load4_t<FMT>(keys, kv_off);
-            reinterpret_cast<float4*>(s_v + t * dim)[col4] = kv_load4_t<FMT>(values, kv_off);
+            reinterpret_cast<float4*>(s_k + t * dim)[col4] = kv_load4_t<FMT>(keys, kv_off, dim);
+            reinterpret_cast<float4*>(s_v + t * dim)[col4] = kv_load4_t<FMT>(values, kv_off, dim);
         }
     } else {
         const int total = t_len * dim;
@@ -254,18 +319,21 @@ __device__ __forceinline__ void stage_kv_linear(
             const int k_pos = k_beg + t;
             const int row = table[k_pos / block_size] * block_size + (k_pos % block_size);
             const int64_t kv_off = (static_cast<int64_t>(kv) * capacity + row) * dim + col;
-            s_k[t * dim + col] = kv_load_t<FMT>(keys, kv_off);
-            s_v[t * dim + col] = kv_load_t<FMT>(values, kv_off);
+            s_k[t * dim + col] = kv_load_t<FMT>(keys, kv_off, dim);
+            s_v[t * dim + col] = kv_load_t<FMT>(values, kv_off, dim);
         }
     }
 }
 
+// Store one value per thread into a scalar-encoded cache.
 __device__ __forceinline__ void kv_store(
     void* base,
     int64_t idx,
+    int dim,
     float val,
     float scale,
     int fmt) {
+    (void)dim;
     if (fmt == FMT_F32) {
         static_cast<float*>(base)[idx] = val;
     } else if (fmt == FMT_FP8) {
@@ -276,6 +344,19 @@ __device__ __forceinline__ void kv_store(
     } else {
         const __nv_bfloat16 bf = __float2bfloat16_rn(val);
         static_cast<uint16_t*>(base)[idx] = *reinterpret_cast<const uint16_t*>(&bf);
+    }
+}
+
+// Store one value per thread. An NVFP4 cache needs every lane of each aligned half-warp to call
+// this together over one scale block, which the append kernels' row-major thread order gives:
+// rows are whole blocks, so a half-warp exits or stores as one.
+template <bool NVFP4>
+__device__ __forceinline__ void kv_put(void* base, int64_t idx, int dim, float val, float scale, int fmt) {
+    if constexpr (NVFP4) {
+        (void)fmt;
+        nvfp4_store(base, idx, dim, val, scale);
+    } else {
+        kv_store(base, idx, dim, val, scale, fmt);
     }
 }
 
@@ -459,7 +540,7 @@ __device__ __forceinline__ void decode_paged_impl(
             for (int i = 0; i < chunks; ++i) {
                 const int c = i * WARP_SIZE + lane;
                 if (c < dim) {
-                    dot += q_reg[i] * kv_load_t<FMT>(keys, kv_base + c);
+                    dot += q_reg[i] * kv_load_t<FMT>(keys, kv_base + c, dim);
                 }
             }
             dot = warp_sum(dot);
@@ -470,7 +551,7 @@ __device__ __forceinline__ void decode_paged_impl(
             for (int i = 0; i < chunks; ++i) {
                 const int c = i * WARP_SIZE + lane;
                 if (c < dim) {
-                    acc[i] = acc[i] * rescale + weight * kv_load_t<FMT>(values, kv_base + c);
+                    acc[i] = acc[i] * rescale + weight * kv_load_t<FMT>(values, kv_base + c, dim);
                 }
             }
             max_score = next_max;
@@ -568,7 +649,7 @@ __device__ __forceinline__ void split_partial_fast_impl(
     for (int g = 0; g < GROUP; ++g) {
         const int64_t q_off = static_cast<int64_t>(kv * GROUP + g) * DIM + thread_lane * E;
         if constexpr (sizeof(ActT) == sizeof(__nv_bfloat16)) {
-            kv_load_vec_t<FMT_BF16, E>(q, q_off, q_reg[g]);
+            kv_load_vec_t<FMT_BF16, E>(q, q_off, DIM, q_reg[g]);
 #pragma unroll
             for (int e = 0; e < E; ++e) {
                 q_reg[g][e] *= q_scale_log2;
@@ -610,7 +691,7 @@ __device__ __forceinline__ void split_partial_fast_impl(
                     float kv_buf[TILE_T][E];
 #pragma unroll
                     for (int t = 0; t < TILE_T; ++t) {
-                        kv_load_vec_t<FMT, E>(keys, kv_blk_base + static_cast<int64_t>(t0 + t) * DIM, kv_buf[t]);
+                        kv_load_vec_t<FMT, E>(keys, kv_blk_base + static_cast<int64_t>(t0 + t) * DIM, DIM, kv_buf[t]);
                     }
 #pragma unroll
                     for (int g = 0; g < GROUP; ++g) {
@@ -629,7 +710,7 @@ __device__ __forceinline__ void split_partial_fast_impl(
                     float kv_buf[TILE_T][E];
 #pragma unroll
                     for (int t = 0; t < TILE_T; ++t) {
-                        kv_load_vec_t<FMT, E>(values, kv_blk_base + static_cast<int64_t>(t0 + t) * DIM, kv_buf[t]);
+                        kv_load_vec_t<FMT, E>(values, kv_blk_base + static_cast<int64_t>(t0 + t) * DIM, DIM, kv_buf[t]);
                     }
 #pragma unroll
                     for (int g = 0; g < GROUP; ++g) {
@@ -662,7 +743,7 @@ __device__ __forceinline__ void split_partial_fast_impl(
             } else {
                 for (int t = t0; t < b_len; ++t) {
                     float k_vec[E];
-                    kv_load_vec_t<FMT, E>(keys, kv_blk_base + static_cast<int64_t>(t) * DIM, k_vec);
+                    kv_load_vec_t<FMT, E>(keys, kv_blk_base + static_cast<int64_t>(t) * DIM, DIM, k_vec);
                     float s_vec[GROUP];
 #pragma unroll
                     for (int g = 0; g < GROUP; ++g) {
@@ -674,7 +755,7 @@ __device__ __forceinline__ void split_partial_fast_impl(
                         s_vec[g] = warp_sum(dot);
                     }
                     float v_vec[E];
-                    kv_load_vec_t<FMT, E>(values, kv_blk_base + static_cast<int64_t>(t) * DIM, v_vec);
+                    kv_load_vec_t<FMT, E>(values, kv_blk_base + static_cast<int64_t>(t) * DIM, DIM, v_vec);
 #pragma unroll
                     for (int g = 0; g < GROUP; ++g) {
                         const float next_max = fmaxf(max_score[g], s_vec[g]);
@@ -935,7 +1016,7 @@ __device__ __forceinline__ void split_partial_impl(
                 for (int i = 0; i < chunks; ++i) {
                     const int c = i * WARP_SIZE + thread_lane;
                     if (c < dim) {
-                        dot += q_reg[i] * kv_load_t<FMT>(keys, kv_base + c);
+                        dot += q_reg[i] * kv_load_t<FMT>(keys, kv_base + c, dim);
                     }
                 }
                 dot = warp_sum(dot);
@@ -946,7 +1027,7 @@ __device__ __forceinline__ void split_partial_impl(
                 for (int i = 0; i < chunks; ++i) {
                     const int c = i * WARP_SIZE + thread_lane;
                     if (c < dim) {
-                        acc[i] = acc[i] * rescale + weight * kv_load_t<FMT>(values, kv_base + c);
+                        acc[i] = acc[i] * rescale + weight * kv_load_t<FMT>(values, kv_base + c, dim);
                     }
                 }
                 max_score = next_max;
@@ -1131,6 +1212,579 @@ __device__ __forceinline__ void merge_split_partials(
     }
 }
 
+template <int FMT>
+__device__ __forceinline__ void pooled_partial_impl(
+    float* __restrict__ numerator,
+    float* __restrict__ maxima,
+    float* __restrict__ sums,
+    const float* __restrict__ queries,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
+    const int* __restrict__ control,
+    int columns,
+    int batch,
+    int heads,
+    int kv_heads,
+    int capacity,
+    int dim,
+    int parts,
+    int fields) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int thread_lane = tid & (WARP_SIZE - 1);
+    const int split = static_cast<int>(blockIdx.y);
+    const int group = heads / kv_heads;
+    const bool grouped_cta =
+        (group <= MAX_CTA_WARPS) && (dim <= MAX_KV_FLOATS) && (static_cast<int>(blockDim.x) == group * WARP_SIZE);
+    if (split >= parts) {
+        return;
+    }
+    const int chunks = (dim + WARP_SIZE - 1) / WARP_SIZE;
+
+    if (!grouped_cta) {
+        const int b_lane_head = static_cast<int>(blockIdx.x);
+        if (b_lane_head >= batch * 3 * heads) {
+            return;
+        }
+        const int slot = b_lane_head / (3 * heads);
+        const int lane_in_slot = (b_lane_head / heads) % 3;
+        const int head = b_lane_head % heads;
+        const int kv = head / group;
+        const int in_group = head % group;
+        const int64_t grp_idx = (static_cast<int64_t>(slot) * kv_heads + kv) * parts + split;
+        const int64_t p_idx = grp_idx * 32 + (lane_in_slot * 8 + in_group);
+        const int64_t num_base = p_idx * dim;
+
+        const int pos = control[columns + static_cast<int64_t>(slot * 3 + lane_in_slot) * fields + 2];
+        const int window = control[2];
+        const int start = (window > 0 && pos + 1 > window) ? (pos + 1 - window) : 0;
+
+        int first_blk = 0;
+        int last_blk = 0;
+        if (pos >= 0) {
+            const int lowest = start / POOLED_BLOCK;
+            const int end = pos / POOLED_BLOCK + 1;
+            const int block_count = (end - lowest + parts - 1) / parts;
+            first_blk = lowest + split * block_count;
+            last_blk = min(end, first_blk + block_count);
+        }
+
+        if (pos < 0 || first_blk >= last_blk) {
+            for (int i = 0; i < chunks; ++i) {
+                const int c = i * WARP_SIZE + thread_lane;
+                if (c < dim) {
+                    numerator[num_base + c] = 0.0f;
+                }
+            }
+            if (thread_lane == 0) {
+                maxima[p_idx] = MASKED_SCORE;
+                sums[p_idx] = 0.0f;
+            }
+            return;
+        }
+
+        const float k_scale = __int_as_float(control[0]);
+        const float v_scale = __int_as_float(control[1]);
+        const float q_scale = rsqrtf(static_cast<float>(dim)) * k_scale;
+        const int64_t q_base = static_cast<int64_t>(b_lane_head) * dim;
+
+        float q_reg[MAX_DIM_PER_LANE];
+        float acc[MAX_DIM_PER_LANE];
+        for (int i = 0; i < chunks; ++i) {
+            const int c = i * WARP_SIZE + thread_lane;
+            q_reg[i] = (c < dim) ? (queries[q_base + c] * q_scale) : 0.0f;
+            acc[i] = 0.0f;
+        }
+
+        const int* row_table = control + static_cast<int64_t>(slot + 2) * columns;
+        float max_score = MASKED_SCORE;
+        float sum_exp = 0.0f;
+        for (int blk = first_blk; blk < last_blk; ++blk) {
+            const int phys = row_table[blk];
+            const int k_beg = max(start, blk * POOLED_BLOCK);
+            const int k_end = min(pos, (blk + 1) * POOLED_BLOCK - 1);
+            for (int k_pos = k_beg; k_pos <= k_end; ++k_pos) {
+                const int row = phys * POOLED_BLOCK + (k_pos - blk * POOLED_BLOCK);
+                const int64_t kv_base = (static_cast<int64_t>(kv) * capacity + row) * dim;
+                float dot = 0.0f;
+                for (int i = 0; i < chunks; ++i) {
+                    const int c = i * WARP_SIZE + thread_lane;
+                    if (c < dim) {
+                        dot += q_reg[i] * kv_load_t<FMT>(keys, kv_base + c, dim);
+                    }
+                }
+                dot = warp_sum(dot);
+                const float next_max = fmaxf(max_score, dot);
+                const float rescale = expf(max_score - next_max);
+                const float weight = expf(dot - next_max);
+                sum_exp = sum_exp * rescale + weight;
+                for (int i = 0; i < chunks; ++i) {
+                    const int c = i * WARP_SIZE + thread_lane;
+                    if (c < dim) {
+                        acc[i] = acc[i] * rescale + weight * kv_load_t<FMT>(values, kv_base + c, dim);
+                    }
+                }
+                max_score = next_max;
+            }
+        }
+
+        for (int i = 0; i < chunks; ++i) {
+            const int c = i * WARP_SIZE + thread_lane;
+            if (c < dim) {
+                numerator[num_base + c] = acc[i] * v_scale;
+            }
+        }
+        if (thread_lane == 0) {
+            maxima[p_idx] = max_score;
+            sums[p_idx] = sum_exp;
+        }
+        return;
+    }
+
+    const int bx = static_cast<int>(blockIdx.x);
+    if (bx >= batch * kv_heads) {
+        return;
+    }
+    const int slot = bx / kv_heads;
+    const int kv = bx % kv_heads;
+    const int in_group = tid / WARP_SIZE;
+    const int head = kv * group + in_group;
+
+    const int64_t grp_idx = (static_cast<int64_t>(slot) * kv_heads + kv) * parts + split;
+    const int window = control[2];
+    const float k_scale = __int_as_float(control[0]);
+    const float v_scale = __int_as_float(control[1]);
+    const float q_scale = rsqrtf(static_cast<float>(dim)) * k_scale * LOG2E;
+    int pos[3];
+    int start[3];
+    int first_blk[3];
+    int last_blk[3];
+    int cta_first_blk = 0x7fffffff;
+    int cta_last_blk = -1;
+    int cta_min_start = 0x7fffffff;
+    int cta_max_pos = -1;
+#pragma unroll
+    for (int l = 0; l < 3; ++l) {
+        pos[l] = control[columns + static_cast<int64_t>(slot * 3 + l) * fields + 2];
+        start[l] = (window > 0 && pos[l] + 1 > window) ? (pos[l] + 1 - window) : 0;
+        first_blk[l] = 0;
+        last_blk[l] = 0;
+        if (pos[l] >= 0) {
+            const int lowest = start[l] / POOLED_BLOCK;
+            const int end = pos[l] / POOLED_BLOCK + 1;
+            const int block_count = (end - lowest + parts - 1) / parts;
+            first_blk[l] = lowest + split * block_count;
+            last_blk[l] = min(end, first_blk[l] + block_count);
+            if (first_blk[l] < last_blk[l]) {
+                cta_first_blk = min(cta_first_blk, first_blk[l]);
+                cta_last_blk = max(cta_last_blk, last_blk[l]);
+                cta_min_start = min(cta_min_start, start[l]);
+                cta_max_pos = max(cta_max_pos, pos[l]);
+            }
+        }
+    }
+
+    if (cta_last_blk <= cta_first_blk) {
+#pragma unroll
+        for (int l = 0; l < 3; ++l) {
+            const int64_t p_idx = grp_idx * 32 + (l * 8 + in_group);
+            const int64_t num_base = p_idx * dim;
+            for (int i = 0; i < chunks; ++i) {
+                const int c = i * WARP_SIZE + thread_lane;
+                if (c < dim) {
+                    numerator[num_base + c] = 0.0f;
+                }
+            }
+            if (thread_lane == 0) {
+                maxima[p_idx] = MASKED_SCORE;
+                sums[p_idx] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    float max_score[3] = {MASKED_SCORE, MASKED_SCORE, MASKED_SCORE};
+    float sum_exp[3] = {0.0f, 0.0f, 0.0f};
+    const int* row_table = control + static_cast<int64_t>(slot + 2) * columns;
+    const int kv_tile = kv_stage_tile(dim);
+    __shared__ alignas(16) float s_k[MAX_KV_FLOATS];
+    __shared__ alignas(16) float s_v[MAX_KV_FLOATS];
+
+    if (dim <= 128) {
+        constexpr int FAST_CHUNKS = 4;
+        float q_reg[3][FAST_CHUNKS];
+        float acc[3][FAST_CHUNKS];
+#pragma unroll
+        for (int l = 0; l < 3; ++l) {
+            const int64_t q_base = (static_cast<int64_t>(slot * 3 + l) * heads + head) * dim;
+#pragma unroll
+            for (int i = 0; i < FAST_CHUNKS; ++i) {
+                const int c = i * WARP_SIZE + thread_lane;
+                q_reg[l][i] = (c < dim) ? (queries[q_base + c] * q_scale) : 0.0f;
+                acc[l][i] = 0.0f;
+            }
+        }
+        for (int blk = cta_first_blk; blk < cta_last_blk; ++blk) {
+            const int k_beg = max(cta_min_start, blk * POOLED_BLOCK);
+            const int k_end = min(cta_max_pos, (blk + 1) * POOLED_BLOCK - 1);
+            for (int t_beg = k_beg; t_beg <= k_end; t_beg += kv_tile) {
+                const int remain = k_end - t_beg + 1;
+                const int t_len = remain < kv_tile ? remain : kv_tile;
+                stage_kv_rows<FMT>(
+                    s_k, s_v, keys, values, row_table, blk, POOLED_BLOCK, kv, capacity, dim, t_beg, t_len);
+                __syncthreads();
+#pragma unroll
+                for (int l = 0; l < 3; ++l) {
+                    if (pos[l] >= 0 && blk >= first_blk[l] && blk < last_blk[l]) {
+                        warp_attn_shared_tile(
+                            q_reg[l], acc[l], max_score[l], sum_exp[l],
+                            s_k, s_v, dim, FAST_CHUNKS, t_beg, t_len, start[l], pos[l], thread_lane);
+                    }
+                }
+                __syncthreads();
+            }
+        }
+#pragma unroll
+        for (int l = 0; l < 3; ++l) {
+            const int64_t p_idx = grp_idx * 32 + (l * 8 + in_group);
+            const int64_t num_base = p_idx * dim;
+            const bool active_l = (pos[l] >= 0) && (first_blk[l] < last_blk[l]);
+#pragma unroll
+            for (int i = 0; i < FAST_CHUNKS; ++i) {
+                const int c = i * WARP_SIZE + thread_lane;
+                if (c < dim) {
+                    numerator[num_base + c] = active_l ? (acc[l][i] * v_scale) : 0.0f;
+                }
+            }
+            if (thread_lane == 0) {
+                maxima[p_idx] = (active_l && sum_exp[l] > 0.0f) ? (max_score[l] * LN2) : MASKED_SCORE;
+                sums[p_idx] = active_l ? sum_exp[l] : 0.0f;
+            }
+        }
+        return;
+    }
+
+    float acc[3][MAX_DIM_PER_LANE];
+#pragma unroll
+    for (int l = 0; l < 3; ++l) {
+        for (int i = 0; i < chunks; ++i) {
+            acc[l][i] = 0.0f;
+        }
+    }
+    for (int blk = cta_first_blk; blk < cta_last_blk; ++blk) {
+        const int k_beg = max(cta_min_start, blk * POOLED_BLOCK);
+        const int k_end = min(cta_max_pos, (blk + 1) * POOLED_BLOCK - 1);
+        for (int t_beg = k_beg; t_beg <= k_end; t_beg += kv_tile) {
+            const int remain = k_end - t_beg + 1;
+            const int t_len = remain < kv_tile ? remain : kv_tile;
+            stage_kv_rows<FMT>(
+                s_k, s_v, keys, values, row_table, blk, POOLED_BLOCK, kv, capacity, dim, t_beg, t_len);
+            __syncthreads();
+#pragma unroll
+            for (int l = 0; l < 3; ++l) {
+                if (pos[l] >= 0 && blk >= first_blk[l] && blk < last_blk[l]) {
+                    const int64_t q_base = (static_cast<int64_t>(slot * 3 + l) * heads + head) * dim;
+                    float q_reg[MAX_DIM_PER_LANE];
+                    for (int i = 0; i < chunks; ++i) {
+                        const int c = i * WARP_SIZE + thread_lane;
+                        q_reg[i] = (c < dim) ? (queries[q_base + c] * q_scale) : 0.0f;
+                    }
+                    warp_attn_shared_tile(
+                        q_reg, acc[l], max_score[l], sum_exp[l],
+                        s_k, s_v, dim, chunks, t_beg, t_len, start[l], pos[l], thread_lane);
+                }
+            }
+            __syncthreads();
+        }
+    }
+#pragma unroll
+    for (int l = 0; l < 3; ++l) {
+        const int64_t p_idx = grp_idx * 32 + (l * 8 + in_group);
+        const int64_t num_base = p_idx * dim;
+        const bool active_l = (pos[l] >= 0) && (first_blk[l] < last_blk[l]);
+        for (int i = 0; i < chunks; ++i) {
+            const int c = i * WARP_SIZE + thread_lane;
+            if (c < dim) {
+                numerator[num_base + c] = active_l ? (acc[l][i] * v_scale) : 0.0f;
+            }
+        }
+        if (thread_lane == 0) {
+            maxima[p_idx] = (active_l && sum_exp[l] > 0.0f) ? (max_score[l] * LN2) : MASKED_SCORE;
+            sums[p_idx] = active_l ? sum_exp[l] : 0.0f;
+        }
+    }
+}
+
+template <bool NVFP4>
+__device__ __forceinline__ void attn_append_impl(
+    void* __restrict__ keys,
+    void* __restrict__ values,
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int kv_heads,
+    int capacity,
+    int dim,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int fmt) {
+    const int position = metadata[2];
+    if (position < 0) {
+        return;
+    }
+    const int total = kv_heads * dim;
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (idx >= total) {
+        return;
+    }
+    const int kv = idx / dim;
+    const int col = idx % dim;
+    const int physical = table[position / block_size];
+    const int row = physical * block_size + (position % block_size);
+    const int64_t dst_idx = (static_cast<int64_t>(kv) * capacity + row) * dim + col;
+    kv_put<NVFP4>(keys, dst_idx, dim, k_in[idx], k_scale, fmt);
+    kv_put<NVFP4>(values, dst_idx, dim, v_in[idx], v_scale, fmt);
+}
+
+template <bool NVFP4>
+__device__ __forceinline__ void attn_append_bf16_impl(
+    void* __restrict__ keys,
+    void* __restrict__ values,
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int kv_heads,
+    int capacity,
+    int dim,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int fmt) {
+    const int position = metadata[2];
+    if (position < 0) {
+        return;
+    }
+    const int total = kv_heads * dim;
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (idx >= total) {
+        return;
+    }
+    const int kv = idx / dim;
+    const int col = idx % dim;
+    const int physical = table[position / block_size];
+    const int row = physical * block_size + (position % block_size);
+    const int64_t dst_idx = (static_cast<int64_t>(kv) * capacity + row) * dim + col;
+    kv_put<NVFP4>(keys, dst_idx, dim, __bfloat162float(k_in[idx]), k_scale, fmt);
+    kv_put<NVFP4>(values, dst_idx, dim, __bfloat162float(v_in[idx]), v_scale, fmt);
+}
+
+template <bool NVFP4>
+__device__ __forceinline__ void attn_append_prefill_impl(
+    void* __restrict__ keys,
+    void* __restrict__ values,
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int lanes,
+    int kv_heads,
+    int capacity,
+    int dim,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int fmt) {
+    const int base = metadata[0];
+    const int count = metadata[1];
+    const int offset = metadata[2];
+    const int active_lanes = (count < lanes) ? count : lanes;
+    if (active_lanes <= 0) {
+        return;
+    }
+    const int total = active_lanes * kv_heads * dim;
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (idx >= total) {
+        return;
+    }
+    const int col = idx % dim;
+    const int lk = idx / dim;
+    const int kv = lk % kv_heads;
+    const int lane = lk / kv_heads;
+    const int position = base + lane + offset;
+    if (position < 0) {
+        return;
+    }
+    const int physical = table[position / block_size];
+    const int row = physical * block_size + (position % block_size);
+    const int64_t dst_idx = (static_cast<int64_t>(kv) * capacity + row) * dim + col;
+    kv_put<NVFP4>(keys, dst_idx, dim, k_in[idx], k_scale, fmt);
+    kv_put<NVFP4>(values, dst_idx, dim, v_in[idx], v_scale, fmt);
+}
+
+template <bool NVFP4>
+__device__ __forceinline__ void attn_append_prefill_bf16_impl(
+    void* __restrict__ keys,
+    void* __restrict__ values,
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int lanes,
+    int kv_heads,
+    int capacity,
+    int dim,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int fmt) {
+    const int base = metadata[0];
+    const int count = metadata[1];
+    const int offset = metadata[2];
+    const int active_lanes = (count < lanes) ? count : lanes;
+    if (active_lanes <= 0) {
+        return;
+    }
+    const int total = active_lanes * kv_heads * dim;
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (idx >= total) {
+        return;
+    }
+    const int col = idx % dim;
+    const int lk = idx / dim;
+    const int kv = lk % kv_heads;
+    const int lane = lk / kv_heads;
+    const int position = base + lane + offset;
+    if (position < 0) {
+        return;
+    }
+    const int physical = table[position / block_size];
+    const int row = physical * block_size + (position % block_size);
+    const int64_t dst_idx = (static_cast<int64_t>(kv) * capacity + row) * dim + col;
+    kv_put<NVFP4>(keys, dst_idx, dim, __bfloat162float(k_in[idx]), k_scale, fmt);
+    kv_put<NVFP4>(values, dst_idx, dim, __bfloat162float(v_in[idx]), v_scale, fmt);
+}
+
+template <bool NVFP4>
+__device__ __forceinline__ void attn_append_lanes_impl(
+    void* __restrict__ keys,
+    void* __restrict__ values,
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int lanes,
+    int kv_heads,
+    int capacity,
+    int dim,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int per_lane,
+    int table_cols,
+    int table_group,
+    int fmt) {
+    const int total = lanes * kv_heads * dim;
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (idx >= total) {
+        return;
+    }
+    const int col = idx % dim;
+    const int lk = idx / dim;
+    const int kv = lk % kv_heads;
+    const int lane = lk / kv_heads;
+    const int position = metadata[static_cast<int64_t>(lane) * 4 + 2];
+    if (position < 0) {
+        return;
+    }
+    const int table_row = lane / table_group;
+    const int physical = table[static_cast<int64_t>(table_row) * table_cols + (position / block_size)];
+    const int row = physical * block_size + (position % block_size);
+    const int cache_head = (per_lane != 0) ? (lane * kv_heads + kv) : kv;
+    const int64_t dst_idx = (static_cast<int64_t>(cache_head) * capacity + row) * dim + col;
+    kv_put<NVFP4>(keys, dst_idx, dim, k_in[idx], k_scale, fmt);
+    kv_put<NVFP4>(values, dst_idx, dim, v_in[idx], v_scale, fmt);
+}
+
+template <bool NVFP4>
+__device__ __forceinline__ void attn_append_lanes_bf16_impl(
+    void* __restrict__ keys,
+    void* __restrict__ values,
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int lanes,
+    int kv_heads,
+    int capacity,
+    int dim,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int per_lane,
+    int table_cols,
+    int table_group,
+    int fmt) {
+    const int total = lanes * kv_heads * dim;
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (idx >= total) {
+        return;
+    }
+    const int col = idx % dim;
+    const int lk = idx / dim;
+    const int kv = lk % kv_heads;
+    const int lane = lk / kv_heads;
+    const int position = metadata[static_cast<int64_t>(lane) * 4 + 2];
+    if (position < 0) {
+        return;
+    }
+    const int table_row = lane / table_group;
+    const int physical = table[static_cast<int64_t>(table_row) * table_cols + (position / block_size)];
+    const int row = physical * block_size + (position % block_size);
+    const int cache_head = (per_lane != 0) ? (lane * kv_heads + kv) : kv;
+    const int64_t dst_idx = (static_cast<int64_t>(cache_head) * capacity + row) * dim + col;
+    kv_put<NVFP4>(keys, dst_idx, dim, __bfloat162float(k_in[idx]), k_scale, fmt);
+    kv_put<NVFP4>(values, dst_idx, dim, __bfloat162float(v_in[idx]), v_scale, fmt);
+}
+
+template <bool NVFP4>
+__device__ __forceinline__ void attn_append_pooled_impl(
+    void* __restrict__ keys,
+    void* __restrict__ values,
+    const float* __restrict__ key_rows,
+    const float* __restrict__ value_rows,
+    const int* __restrict__ control,
+    int columns,
+    int lanes,
+    int kv_heads,
+    int capacity,
+    int dim,
+    int fields,
+    int fmt) {
+    const int total = lanes * kv_heads * dim;
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (idx >= total) {
+        return;
+    }
+    const int col = idx % dim;
+    const int lk = idx / dim;
+    const int kv = lk % kv_heads;
+    const int lane = lk / kv_heads;
+    const int position = control[columns + static_cast<int64_t>(lane) * fields + 2];
+    if (position < 0) {
+        return;
+    }
+    const int physical =
+        control[static_cast<int64_t>(lane / 3 + 2) * columns + (position / POOLED_BLOCK)];
+    const int row = physical * POOLED_BLOCK + (position % POOLED_BLOCK);
+    const int64_t dst_idx = (static_cast<int64_t>(kv) * capacity + row) * dim + col;
+    const float k_scale = __int_as_float(control[0]);
+    const float v_scale = __int_as_float(control[1]);
+    kv_put<NVFP4>(keys, dst_idx, dim, key_rows[idx], k_scale, fmt);
+    kv_put<NVFP4>(values, dst_idx, dim, value_rows[idx], v_scale, fmt);
+}
+
 }  // namespace
 
 extern "C" {
@@ -1149,22 +1803,24 @@ __global__ void attn_append(
     float v_scale,
     int block_size,
     int fmt) {
-    const int position = metadata[2];
-    if (position < 0) {
-        return;
-    }
-    const int total = kv_heads * dim;
-    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
-    if (idx >= total) {
-        return;
-    }
-    const int kv = idx / dim;
-    const int col = idx % dim;
-    const int physical = table[position / block_size];
-    const int row = physical * block_size + (position % block_size);
-    const int64_t dst_idx = (static_cast<int64_t>(kv) * capacity + row) * dim + col;
-    kv_store(keys, dst_idx, k_in[idx], k_scale, fmt);
-    kv_store(values, dst_idx, v_in[idx], v_scale, fmt);
+    attn_append_impl<false>(keys, values, k_in, v_in, metadata, table, kv_heads, capacity, dim, k_scale, v_scale, block_size, fmt);
+}
+
+__global__ void attn_append_nvfp4(
+    void* __restrict__ keys,
+    void* __restrict__ values,
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int kv_heads,
+    int capacity,
+    int dim,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int fmt) {
+    attn_append_impl<true>(keys, values, k_in, v_in, metadata, table, kv_heads, capacity, dim, k_scale, v_scale, block_size, fmt);
 }
 
 __global__ void attn_append_bf16(
@@ -1181,22 +1837,24 @@ __global__ void attn_append_bf16(
     float v_scale,
     int block_size,
     int fmt) {
-    const int position = metadata[2];
-    if (position < 0) {
-        return;
-    }
-    const int total = kv_heads * dim;
-    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
-    if (idx >= total) {
-        return;
-    }
-    const int kv = idx / dim;
-    const int col = idx % dim;
-    const int physical = table[position / block_size];
-    const int row = physical * block_size + (position % block_size);
-    const int64_t dst_idx = (static_cast<int64_t>(kv) * capacity + row) * dim + col;
-    kv_store(keys, dst_idx, __bfloat162float(k_in[idx]), k_scale, fmt);
-    kv_store(values, dst_idx, __bfloat162float(v_in[idx]), v_scale, fmt);
+    attn_append_bf16_impl<false>(keys, values, k_in, v_in, metadata, table, kv_heads, capacity, dim, k_scale, v_scale, block_size, fmt);
+}
+
+__global__ void attn_append_bf16_nvfp4(
+    void* __restrict__ keys,
+    void* __restrict__ values,
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int kv_heads,
+    int capacity,
+    int dim,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int fmt) {
+    attn_append_bf16_impl<true>(keys, values, k_in, v_in, metadata, table, kv_heads, capacity, dim, k_scale, v_scale, block_size, fmt);
 }
 
 __global__ void attn_append_prefill(
@@ -1214,31 +1872,25 @@ __global__ void attn_append_prefill(
     float v_scale,
     int block_size,
     int fmt) {
-    const int base = metadata[0];
-    const int count = metadata[1];
-    const int offset = metadata[2];
-    const int active_lanes = (count < lanes) ? count : lanes;
-    if (active_lanes <= 0) {
-        return;
-    }
-    const int total = active_lanes * kv_heads * dim;
-    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
-    if (idx >= total) {
-        return;
-    }
-    const int col = idx % dim;
-    const int lk = idx / dim;
-    const int kv = lk % kv_heads;
-    const int lane = lk / kv_heads;
-    const int position = base + lane + offset;
-    if (position < 0) {
-        return;
-    }
-    const int physical = table[position / block_size];
-    const int row = physical * block_size + (position % block_size);
-    const int64_t dst_idx = (static_cast<int64_t>(kv) * capacity + row) * dim + col;
-    kv_store(keys, dst_idx, k_in[idx], k_scale, fmt);
-    kv_store(values, dst_idx, v_in[idx], v_scale, fmt);
+    attn_append_prefill_impl<false>(keys, values, k_in, v_in, metadata, table, lanes, kv_heads, capacity, dim, k_scale, v_scale, block_size, fmt);
+}
+
+__global__ void attn_append_prefill_nvfp4(
+    void* __restrict__ keys,
+    void* __restrict__ values,
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int lanes,
+    int kv_heads,
+    int capacity,
+    int dim,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int fmt) {
+    attn_append_prefill_impl<true>(keys, values, k_in, v_in, metadata, table, lanes, kv_heads, capacity, dim, k_scale, v_scale, block_size, fmt);
 }
 
 __global__ void attn_append_prefill_bf16(
@@ -1256,31 +1908,25 @@ __global__ void attn_append_prefill_bf16(
     float v_scale,
     int block_size,
     int fmt) {
-    const int base = metadata[0];
-    const int count = metadata[1];
-    const int offset = metadata[2];
-    const int active_lanes = (count < lanes) ? count : lanes;
-    if (active_lanes <= 0) {
-        return;
-    }
-    const int total = active_lanes * kv_heads * dim;
-    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
-    if (idx >= total) {
-        return;
-    }
-    const int col = idx % dim;
-    const int lk = idx / dim;
-    const int kv = lk % kv_heads;
-    const int lane = lk / kv_heads;
-    const int position = base + lane + offset;
-    if (position < 0) {
-        return;
-    }
-    const int physical = table[position / block_size];
-    const int row = physical * block_size + (position % block_size);
-    const int64_t dst_idx = (static_cast<int64_t>(kv) * capacity + row) * dim + col;
-    kv_store(keys, dst_idx, __bfloat162float(k_in[idx]), k_scale, fmt);
-    kv_store(values, dst_idx, __bfloat162float(v_in[idx]), v_scale, fmt);
+    attn_append_prefill_bf16_impl<false>(keys, values, k_in, v_in, metadata, table, lanes, kv_heads, capacity, dim, k_scale, v_scale, block_size, fmt);
+}
+
+__global__ void attn_append_prefill_bf16_nvfp4(
+    void* __restrict__ keys,
+    void* __restrict__ values,
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int lanes,
+    int kv_heads,
+    int capacity,
+    int dim,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int fmt) {
+    attn_append_prefill_bf16_impl<true>(keys, values, k_in, v_in, metadata, table, lanes, kv_heads, capacity, dim, k_scale, v_scale, block_size, fmt);
 }
 
 __global__ void attn_append_lanes(
@@ -1301,26 +1947,28 @@ __global__ void attn_append_lanes(
     int table_cols,
     int table_group,
     int fmt) {
-    const int total = lanes * kv_heads * dim;
-    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
-    if (idx >= total) {
-        return;
-    }
-    const int col = idx % dim;
-    const int lk = idx / dim;
-    const int kv = lk % kv_heads;
-    const int lane = lk / kv_heads;
-    const int position = metadata[static_cast<int64_t>(lane) * 4 + 2];
-    if (position < 0) {
-        return;
-    }
-    const int table_row = lane / table_group;
-    const int physical = table[static_cast<int64_t>(table_row) * table_cols + (position / block_size)];
-    const int row = physical * block_size + (position % block_size);
-    const int cache_head = (per_lane != 0) ? (lane * kv_heads + kv) : kv;
-    const int64_t dst_idx = (static_cast<int64_t>(cache_head) * capacity + row) * dim + col;
-    kv_store(keys, dst_idx, k_in[idx], k_scale, fmt);
-    kv_store(values, dst_idx, v_in[idx], v_scale, fmt);
+    attn_append_lanes_impl<false>(keys, values, k_in, v_in, metadata, table, lanes, kv_heads, capacity, dim, k_scale, v_scale, block_size, per_lane, table_cols, table_group, fmt);
+}
+
+__global__ void attn_append_lanes_nvfp4(
+    void* __restrict__ keys,
+    void* __restrict__ values,
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int lanes,
+    int kv_heads,
+    int capacity,
+    int dim,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int per_lane,
+    int table_cols,
+    int table_group,
+    int fmt) {
+    attn_append_lanes_impl<true>(keys, values, k_in, v_in, metadata, table, lanes, kv_heads, capacity, dim, k_scale, v_scale, block_size, per_lane, table_cols, table_group, fmt);
 }
 __global__ void attn_append_lanes_bf16(
     void* __restrict__ keys,
@@ -1340,26 +1988,28 @@ __global__ void attn_append_lanes_bf16(
     int table_cols,
     int table_group,
     int fmt) {
-    const int total = lanes * kv_heads * dim;
-    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
-    if (idx >= total) {
-        return;
-    }
-    const int col = idx % dim;
-    const int lk = idx / dim;
-    const int kv = lk % kv_heads;
-    const int lane = lk / kv_heads;
-    const int position = metadata[static_cast<int64_t>(lane) * 4 + 2];
-    if (position < 0) {
-        return;
-    }
-    const int table_row = lane / table_group;
-    const int physical = table[static_cast<int64_t>(table_row) * table_cols + (position / block_size)];
-    const int row = physical * block_size + (position % block_size);
-    const int cache_head = (per_lane != 0) ? (lane * kv_heads + kv) : kv;
-    const int64_t dst_idx = (static_cast<int64_t>(cache_head) * capacity + row) * dim + col;
-    kv_store(keys, dst_idx, __bfloat162float(k_in[idx]), k_scale, fmt);
-    kv_store(values, dst_idx, __bfloat162float(v_in[idx]), v_scale, fmt);
+    attn_append_lanes_bf16_impl<false>(keys, values, k_in, v_in, metadata, table, lanes, kv_heads, capacity, dim, k_scale, v_scale, block_size, per_lane, table_cols, table_group, fmt);
+}
+
+__global__ void attn_append_lanes_bf16_nvfp4(
+    void* __restrict__ keys,
+    void* __restrict__ values,
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int lanes,
+    int kv_heads,
+    int capacity,
+    int dim,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int per_lane,
+    int table_cols,
+    int table_group,
+    int fmt) {
+    attn_append_lanes_bf16_impl<true>(keys, values, k_in, v_in, metadata, table, lanes, kv_heads, capacity, dim, k_scale, v_scale, block_size, per_lane, table_cols, table_group, fmt);
 }
 
 __global__ void attn_dense(
@@ -1506,6 +2156,30 @@ __global__ void attn_decode_paged(
     }
 }
 
+__global__ void attn_decode_paged_nvfp4(
+    float* __restrict__ out,
+    const float* __restrict__ q,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int lanes,
+    int heads,
+    int kv_heads,
+    int capacity,
+    int dim,
+    int window,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int prefill_mode,
+    int fmt) {
+    (void)fmt;
+    decode_paged_impl<FMT_NVFP4, float>(
+        out, q, keys, values, metadata, table, lanes, heads, kv_heads, capacity, dim, window,
+        k_scale, v_scale, block_size, prefill_mode);
+}
+
 __global__ void attn_decode_paged_bf16(
     __nv_bfloat16* __restrict__ out,
     const __nv_bfloat16* __restrict__ q,
@@ -1541,6 +2215,30 @@ __global__ void attn_decode_paged_bf16(
             out, q, keys, values, metadata, table, lanes, heads, kv_heads, capacity, dim, window,
             k_scale, v_scale, block_size, prefill_mode);
     }
+}
+
+__global__ void attn_decode_paged_bf16_nvfp4(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ q,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int lanes,
+    int heads,
+    int kv_heads,
+    int capacity,
+    int dim,
+    int window,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int prefill_mode,
+    int fmt) {
+    (void)fmt;
+    decode_paged_impl<FMT_NVFP4, __nv_bfloat16>(
+        out, q, keys, values, metadata, table, lanes, heads, kv_heads, capacity, dim, window,
+        k_scale, v_scale, block_size, prefill_mode);
 }
 
 __global__ void attn_split_partial(
@@ -1592,6 +2290,39 @@ __global__ void attn_split_partial(
     }
 }
 
+__global__ void attn_split_partial_nvfp4(
+    float* __restrict__ numerator,
+    float* __restrict__ maxima,
+    float* __restrict__ sums,
+    const float* __restrict__ q,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int lanes,
+    int heads,
+    int kv_heads,
+    int capacity,
+    int dim,
+    int window,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int parts,
+    int row_stride,
+    int row_offset,
+    int per_lane,
+    int table_cols,
+    int table_group,
+    int meta_stride,
+    int fmt) {
+    (void)fmt;
+    split_partial_impl<FMT_NVFP4>(
+        numerator, maxima, sums, q, keys, values, metadata, table, lanes, heads, kv_heads,
+        capacity, dim, window, k_scale, v_scale, block_size, parts, row_stride, row_offset,
+        per_lane, table_cols, table_group, meta_stride);
+}
+
 __global__ void attn_split_partial_bf16(
     float* __restrict__ numerator,
     float* __restrict__ maxima,
@@ -1639,6 +2370,39 @@ __global__ void attn_split_partial_bf16(
             capacity, dim, window, k_scale, v_scale, block_size, parts, row_stride, row_offset,
             per_lane, table_cols, table_group, meta_stride);
     }
+}
+
+__global__ void attn_split_partial_bf16_nvfp4(
+    float* __restrict__ numerator,
+    float* __restrict__ maxima,
+    float* __restrict__ sums,
+    const __nv_bfloat16* __restrict__ q,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int lanes,
+    int heads,
+    int kv_heads,
+    int capacity,
+    int dim,
+    int window,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int parts,
+    int row_stride,
+    int row_offset,
+    int per_lane,
+    int table_cols,
+    int table_group,
+    int meta_stride,
+    int fmt) {
+    (void)fmt;
+    split_partial_impl<FMT_NVFP4, __nv_bfloat16>(
+        numerator, maxima, sums, q, keys, values, metadata, table, lanes, heads, kv_heads,
+        capacity, dim, window, k_scale, v_scale, block_size, parts, row_stride, row_offset,
+        per_lane, table_cols, table_group, meta_stride);
 }
 
 __global__ void __launch_bounds__(128, 4) attn_split_partial_fast_d128(
@@ -1692,6 +2456,44 @@ __global__ void __launch_bounds__(128, 4) attn_split_partial_fast_d128(
     }
 }
 
+__global__ void __launch_bounds__(128, 4) attn_split_partial_fast_d128_nvfp4(
+    float* __restrict__ numerator,
+    float* __restrict__ maxima,
+    float* __restrict__ sums,
+    const float* __restrict__ q,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int lanes,
+    int heads,
+    int kv_heads,
+    int capacity,
+    int dim,
+    int window,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int parts,
+    int row_stride,
+    int row_offset,
+    int per_lane,
+    int table_cols,
+    int table_group,
+    int meta_stride,
+    int fmt) {
+    (void)lanes;
+    (void)dim;
+    (void)per_lane;
+    (void)table_cols;
+    (void)table_group;
+    (void)meta_stride;
+    (void)fmt;
+    split_partial_fast_dim<FMT_NVFP4, 128>(
+        numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity,
+        window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
+}
+
 __global__ void __launch_bounds__(128, 2) attn_split_partial_fast_d256(
     float* __restrict__ numerator,
     float* __restrict__ maxima,
@@ -1741,6 +2543,44 @@ __global__ void __launch_bounds__(128, 2) attn_split_partial_fast_d256(
             numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity,
             window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
     }
+}
+
+__global__ void __launch_bounds__(128, 2) attn_split_partial_fast_d256_nvfp4(
+    float* __restrict__ numerator,
+    float* __restrict__ maxima,
+    float* __restrict__ sums,
+    const float* __restrict__ q,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int lanes,
+    int heads,
+    int kv_heads,
+    int capacity,
+    int dim,
+    int window,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int parts,
+    int row_stride,
+    int row_offset,
+    int per_lane,
+    int table_cols,
+    int table_group,
+    int meta_stride,
+    int fmt) {
+    (void)lanes;
+    (void)dim;
+    (void)per_lane;
+    (void)table_cols;
+    (void)table_group;
+    (void)meta_stride;
+    (void)fmt;
+    split_partial_fast_dim<FMT_NVFP4, 256>(
+        numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity,
+        window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
 }
 
 __global__ void __launch_bounds__(128, 4) attn_split_partial_fast_d128_bf16(
@@ -1794,6 +2634,44 @@ __global__ void __launch_bounds__(128, 4) attn_split_partial_fast_d128_bf16(
     }
 }
 
+__global__ void __launch_bounds__(128, 4) attn_split_partial_fast_d128_bf16_nvfp4(
+    float* __restrict__ numerator,
+    float* __restrict__ maxima,
+    float* __restrict__ sums,
+    const __nv_bfloat16* __restrict__ q,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int lanes,
+    int heads,
+    int kv_heads,
+    int capacity,
+    int dim,
+    int window,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int parts,
+    int row_stride,
+    int row_offset,
+    int per_lane,
+    int table_cols,
+    int table_group,
+    int meta_stride,
+    int fmt) {
+    (void)lanes;
+    (void)dim;
+    (void)per_lane;
+    (void)table_cols;
+    (void)table_group;
+    (void)meta_stride;
+    (void)fmt;
+    split_partial_fast_dim<FMT_NVFP4, 128, __nv_bfloat16>(
+        numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity,
+        window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
+}
+
 __global__ void __launch_bounds__(128, 2) attn_split_partial_fast_d256_bf16(
     float* __restrict__ numerator,
     float* __restrict__ maxima,
@@ -1843,6 +2721,44 @@ __global__ void __launch_bounds__(128, 2) attn_split_partial_fast_d256_bf16(
             numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity,
             window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
     }
+}
+
+__global__ void __launch_bounds__(128, 2) attn_split_partial_fast_d256_bf16_nvfp4(
+    float* __restrict__ numerator,
+    float* __restrict__ maxima,
+    float* __restrict__ sums,
+    const __nv_bfloat16* __restrict__ q,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int lanes,
+    int heads,
+    int kv_heads,
+    int capacity,
+    int dim,
+    int window,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int parts,
+    int row_stride,
+    int row_offset,
+    int per_lane,
+    int table_cols,
+    int table_group,
+    int meta_stride,
+    int fmt) {
+    (void)lanes;
+    (void)dim;
+    (void)per_lane;
+    (void)table_cols;
+    (void)table_group;
+    (void)meta_stride;
+    (void)fmt;
+    split_partial_fast_dim<FMT_NVFP4, 256, __nv_bfloat16>(
+        numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity,
+        window, k_scale, v_scale, block_size, parts, row_stride, row_offset);
 }
 
 __global__ void attn_split_merge(
@@ -1943,8 +2859,8 @@ __global__ void attn_pack_control(
 }
 
 __global__ void attn_append_pooled(
-    uint8_t* __restrict__ keys,
-    uint8_t* __restrict__ values,
+    void* __restrict__ keys,
+    void* __restrict__ values,
     const float* __restrict__ key_rows,
     const float* __restrict__ value_rows,
     const int* __restrict__ control,
@@ -1954,27 +2870,22 @@ __global__ void attn_append_pooled(
     int capacity,
     int dim,
     int fields) {
-    const int total = lanes * kv_heads * dim;
-    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
-    if (idx >= total) {
-        return;
-    }
-    const int col = idx % dim;
-    const int lk = idx / dim;
-    const int kv = lk % kv_heads;
-    const int lane = lk / kv_heads;
-    const int position = control[columns + static_cast<int64_t>(lane) * fields + 2];
-    if (position < 0) {
-        return;
-    }
-    const int physical =
-        control[static_cast<int64_t>(lane / 3 + 2) * columns + (position / POOLED_BLOCK)];
-    const int row = physical * POOLED_BLOCK + (position % POOLED_BLOCK);
-    const int64_t dst_idx = (static_cast<int64_t>(kv) * capacity + row) * dim + col;
-    const float k_scale = __int_as_float(control[0]);
-    const float v_scale = __int_as_float(control[1]);
-    keys[dst_idx] = f32_to_fp8_e4m3(fminf(fmaxf(key_rows[idx] / k_scale, -448.0f), 448.0f));
-    values[dst_idx] = f32_to_fp8_e4m3(fminf(fmaxf(value_rows[idx] / v_scale, -448.0f), 448.0f));
+    attn_append_pooled_impl<false>(keys, values, key_rows, value_rows, control, columns, lanes, kv_heads, capacity, dim, fields, FMT_FP8);
+}
+
+__global__ void attn_append_pooled_nvfp4(
+    void* __restrict__ keys,
+    void* __restrict__ values,
+    const float* __restrict__ key_rows,
+    const float* __restrict__ value_rows,
+    const int* __restrict__ control,
+    int columns,
+    int lanes,
+    int kv_heads,
+    int capacity,
+    int dim,
+    int fields) {
+    attn_append_pooled_impl<true>(keys, values, key_rows, value_rows, control, columns, lanes, kv_heads, capacity, dim, fields, FMT_FP8);
 }
 
 __global__ void attn_pooled_partial(
@@ -1982,8 +2893,8 @@ __global__ void attn_pooled_partial(
     float* __restrict__ maxima,
     float* __restrict__ sums,
     const float* __restrict__ queries,
-    const uint8_t* __restrict__ keys,
-    const uint8_t* __restrict__ values,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
     const int* __restrict__ control,
     int columns,
     int batch,
@@ -1993,289 +2904,30 @@ __global__ void attn_pooled_partial(
     int dim,
     int parts,
     int fields) {
-    const int tid = static_cast<int>(threadIdx.x);
-    const int thread_lane = tid & (WARP_SIZE - 1);
-    const int split = static_cast<int>(blockIdx.y);
-    const int group = heads / kv_heads;
-    const bool grouped_cta =
-        (group <= MAX_CTA_WARPS) && (dim <= MAX_KV_FLOATS) && (static_cast<int>(blockDim.x) == group * WARP_SIZE);
-    if (split >= parts) {
-        return;
-    }
-    const int chunks = (dim + WARP_SIZE - 1) / WARP_SIZE;
+    pooled_partial_impl<FMT_FP8>(
+        numerator, maxima, sums, queries, keys, values, control, columns, batch, heads, kv_heads,
+        capacity, dim, parts, fields);
+}
 
-    if (!grouped_cta) {
-        const int b_lane_head = static_cast<int>(blockIdx.x);
-        if (b_lane_head >= batch * 3 * heads) {
-            return;
-        }
-        const int slot = b_lane_head / (3 * heads);
-        const int lane_in_slot = (b_lane_head / heads) % 3;
-        const int head = b_lane_head % heads;
-        const int kv = head / group;
-        const int in_group = head % group;
-        const int64_t grp_idx = (static_cast<int64_t>(slot) * kv_heads + kv) * parts + split;
-        const int64_t p_idx = grp_idx * 32 + (lane_in_slot * 8 + in_group);
-        const int64_t num_base = p_idx * dim;
-
-        const int pos = control[columns + static_cast<int64_t>(slot * 3 + lane_in_slot) * fields + 2];
-        const int window = control[2];
-        const int start = (window > 0 && pos + 1 > window) ? (pos + 1 - window) : 0;
-
-        int first_blk = 0;
-        int last_blk = 0;
-        if (pos >= 0) {
-            const int lowest = start / POOLED_BLOCK;
-            const int end = pos / POOLED_BLOCK + 1;
-            const int block_count = (end - lowest + parts - 1) / parts;
-            first_blk = lowest + split * block_count;
-            last_blk = min(end, first_blk + block_count);
-        }
-
-        if (pos < 0 || first_blk >= last_blk) {
-            for (int i = 0; i < chunks; ++i) {
-                const int c = i * WARP_SIZE + thread_lane;
-                if (c < dim) {
-                    numerator[num_base + c] = 0.0f;
-                }
-            }
-            if (thread_lane == 0) {
-                maxima[p_idx] = MASKED_SCORE;
-                sums[p_idx] = 0.0f;
-            }
-            return;
-        }
-
-        const float k_scale = __int_as_float(control[0]);
-        const float v_scale = __int_as_float(control[1]);
-        const float q_scale = rsqrtf(static_cast<float>(dim)) * k_scale;
-        const int64_t q_base = static_cast<int64_t>(b_lane_head) * dim;
-
-        float q_reg[MAX_DIM_PER_LANE];
-        float acc[MAX_DIM_PER_LANE];
-        for (int i = 0; i < chunks; ++i) {
-            const int c = i * WARP_SIZE + thread_lane;
-            q_reg[i] = (c < dim) ? (queries[q_base + c] * q_scale) : 0.0f;
-            acc[i] = 0.0f;
-        }
-
-        const int* row_table = control + static_cast<int64_t>(slot + 2) * columns;
-        float max_score = MASKED_SCORE;
-        float sum_exp = 0.0f;
-        for (int blk = first_blk; blk < last_blk; ++blk) {
-            const int phys = row_table[blk];
-            const int k_beg = max(start, blk * POOLED_BLOCK);
-            const int k_end = min(pos, (blk + 1) * POOLED_BLOCK - 1);
-            for (int k_pos = k_beg; k_pos <= k_end; ++k_pos) {
-                const int row = phys * POOLED_BLOCK + (k_pos - blk * POOLED_BLOCK);
-                const int64_t kv_base = (static_cast<int64_t>(kv) * capacity + row) * dim;
-                float dot = 0.0f;
-                for (int i = 0; i < chunks; ++i) {
-                    const int c = i * WARP_SIZE + thread_lane;
-                    if (c < dim) {
-                        dot += q_reg[i] * kv_load_t<FMT_FP8>(keys, kv_base + c);
-                    }
-                }
-                dot = warp_sum(dot);
-                const float next_max = fmaxf(max_score, dot);
-                const float rescale = expf(max_score - next_max);
-                const float weight = expf(dot - next_max);
-                sum_exp = sum_exp * rescale + weight;
-                for (int i = 0; i < chunks; ++i) {
-                    const int c = i * WARP_SIZE + thread_lane;
-                    if (c < dim) {
-                        acc[i] = acc[i] * rescale + weight * kv_load_t<FMT_FP8>(values, kv_base + c);
-                    }
-                }
-                max_score = next_max;
-            }
-        }
-
-        for (int i = 0; i < chunks; ++i) {
-            const int c = i * WARP_SIZE + thread_lane;
-            if (c < dim) {
-                numerator[num_base + c] = acc[i] * v_scale;
-            }
-        }
-        if (thread_lane == 0) {
-            maxima[p_idx] = max_score;
-            sums[p_idx] = sum_exp;
-        }
-        return;
-    }
-
-    const int bx = static_cast<int>(blockIdx.x);
-    if (bx >= batch * kv_heads) {
-        return;
-    }
-    const int slot = bx / kv_heads;
-    const int kv = bx % kv_heads;
-    const int in_group = tid / WARP_SIZE;
-    const int head = kv * group + in_group;
-
-    const int64_t grp_idx = (static_cast<int64_t>(slot) * kv_heads + kv) * parts + split;
-    const int window = control[2];
-    const float k_scale = __int_as_float(control[0]);
-    const float v_scale = __int_as_float(control[1]);
-    const float q_scale = rsqrtf(static_cast<float>(dim)) * k_scale * LOG2E;
-    int pos[3];
-    int start[3];
-    int first_blk[3];
-    int last_blk[3];
-    int cta_first_blk = 0x7fffffff;
-    int cta_last_blk = -1;
-    int cta_min_start = 0x7fffffff;
-    int cta_max_pos = -1;
-#pragma unroll
-    for (int l = 0; l < 3; ++l) {
-        pos[l] = control[columns + static_cast<int64_t>(slot * 3 + l) * fields + 2];
-        start[l] = (window > 0 && pos[l] + 1 > window) ? (pos[l] + 1 - window) : 0;
-        first_blk[l] = 0;
-        last_blk[l] = 0;
-        if (pos[l] >= 0) {
-            const int lowest = start[l] / POOLED_BLOCK;
-            const int end = pos[l] / POOLED_BLOCK + 1;
-            const int block_count = (end - lowest + parts - 1) / parts;
-            first_blk[l] = lowest + split * block_count;
-            last_blk[l] = min(end, first_blk[l] + block_count);
-            if (first_blk[l] < last_blk[l]) {
-                cta_first_blk = min(cta_first_blk, first_blk[l]);
-                cta_last_blk = max(cta_last_blk, last_blk[l]);
-                cta_min_start = min(cta_min_start, start[l]);
-                cta_max_pos = max(cta_max_pos, pos[l]);
-            }
-        }
-    }
-
-    if (cta_last_blk <= cta_first_blk) {
-#pragma unroll
-        for (int l = 0; l < 3; ++l) {
-            const int64_t p_idx = grp_idx * 32 + (l * 8 + in_group);
-            const int64_t num_base = p_idx * dim;
-            for (int i = 0; i < chunks; ++i) {
-                const int c = i * WARP_SIZE + thread_lane;
-                if (c < dim) {
-                    numerator[num_base + c] = 0.0f;
-                }
-            }
-            if (thread_lane == 0) {
-                maxima[p_idx] = MASKED_SCORE;
-                sums[p_idx] = 0.0f;
-            }
-        }
-        return;
-    }
-
-    float max_score[3] = {MASKED_SCORE, MASKED_SCORE, MASKED_SCORE};
-    float sum_exp[3] = {0.0f, 0.0f, 0.0f};
-    const int* row_table = control + static_cast<int64_t>(slot + 2) * columns;
-    const int kv_tile = kv_stage_tile(dim);
-    __shared__ alignas(16) float s_k[MAX_KV_FLOATS];
-    __shared__ alignas(16) float s_v[MAX_KV_FLOATS];
-
-    if (dim <= 128) {
-        constexpr int FAST_CHUNKS = 4;
-        float q_reg[3][FAST_CHUNKS];
-        float acc[3][FAST_CHUNKS];
-#pragma unroll
-        for (int l = 0; l < 3; ++l) {
-            const int64_t q_base = (static_cast<int64_t>(slot * 3 + l) * heads + head) * dim;
-#pragma unroll
-            for (int i = 0; i < FAST_CHUNKS; ++i) {
-                const int c = i * WARP_SIZE + thread_lane;
-                q_reg[l][i] = (c < dim) ? (queries[q_base + c] * q_scale) : 0.0f;
-                acc[l][i] = 0.0f;
-            }
-        }
-        for (int blk = cta_first_blk; blk < cta_last_blk; ++blk) {
-            const int k_beg = max(cta_min_start, blk * POOLED_BLOCK);
-            const int k_end = min(cta_max_pos, (blk + 1) * POOLED_BLOCK - 1);
-            for (int t_beg = k_beg; t_beg <= k_end; t_beg += kv_tile) {
-                const int remain = k_end - t_beg + 1;
-                const int t_len = remain < kv_tile ? remain : kv_tile;
-                stage_kv_rows<FMT_FP8>(
-                    s_k, s_v, keys, values, row_table, blk, POOLED_BLOCK, kv, capacity, dim, t_beg, t_len);
-                __syncthreads();
-#pragma unroll
-                for (int l = 0; l < 3; ++l) {
-                    if (pos[l] >= 0 && blk >= first_blk[l] && blk < last_blk[l]) {
-                        warp_attn_shared_tile(
-                            q_reg[l], acc[l], max_score[l], sum_exp[l],
-                            s_k, s_v, dim, FAST_CHUNKS, t_beg, t_len, start[l], pos[l], thread_lane);
-                    }
-                }
-                __syncthreads();
-            }
-        }
-#pragma unroll
-        for (int l = 0; l < 3; ++l) {
-            const int64_t p_idx = grp_idx * 32 + (l * 8 + in_group);
-            const int64_t num_base = p_idx * dim;
-            const bool active_l = (pos[l] >= 0) && (first_blk[l] < last_blk[l]);
-#pragma unroll
-            for (int i = 0; i < FAST_CHUNKS; ++i) {
-                const int c = i * WARP_SIZE + thread_lane;
-                if (c < dim) {
-                    numerator[num_base + c] = active_l ? (acc[l][i] * v_scale) : 0.0f;
-                }
-            }
-            if (thread_lane == 0) {
-                maxima[p_idx] = (active_l && sum_exp[l] > 0.0f) ? (max_score[l] * LN2) : MASKED_SCORE;
-                sums[p_idx] = active_l ? sum_exp[l] : 0.0f;
-            }
-        }
-        return;
-    }
-
-    float acc[3][MAX_DIM_PER_LANE];
-#pragma unroll
-    for (int l = 0; l < 3; ++l) {
-        for (int i = 0; i < chunks; ++i) {
-            acc[l][i] = 0.0f;
-        }
-    }
-    for (int blk = cta_first_blk; blk < cta_last_blk; ++blk) {
-        const int k_beg = max(cta_min_start, blk * POOLED_BLOCK);
-        const int k_end = min(cta_max_pos, (blk + 1) * POOLED_BLOCK - 1);
-        for (int t_beg = k_beg; t_beg <= k_end; t_beg += kv_tile) {
-            const int remain = k_end - t_beg + 1;
-            const int t_len = remain < kv_tile ? remain : kv_tile;
-            stage_kv_rows<FMT_FP8>(
-                s_k, s_v, keys, values, row_table, blk, POOLED_BLOCK, kv, capacity, dim, t_beg, t_len);
-            __syncthreads();
-#pragma unroll
-            for (int l = 0; l < 3; ++l) {
-                if (pos[l] >= 0 && blk >= first_blk[l] && blk < last_blk[l]) {
-                    const int64_t q_base = (static_cast<int64_t>(slot * 3 + l) * heads + head) * dim;
-                    float q_reg[MAX_DIM_PER_LANE];
-                    for (int i = 0; i < chunks; ++i) {
-                        const int c = i * WARP_SIZE + thread_lane;
-                        q_reg[i] = (c < dim) ? (queries[q_base + c] * q_scale) : 0.0f;
-                    }
-                    warp_attn_shared_tile(
-                        q_reg, acc[l], max_score[l], sum_exp[l],
-                        s_k, s_v, dim, chunks, t_beg, t_len, start[l], pos[l], thread_lane);
-                }
-            }
-            __syncthreads();
-        }
-    }
-#pragma unroll
-    for (int l = 0; l < 3; ++l) {
-        const int64_t p_idx = grp_idx * 32 + (l * 8 + in_group);
-        const int64_t num_base = p_idx * dim;
-        const bool active_l = (pos[l] >= 0) && (first_blk[l] < last_blk[l]);
-        for (int i = 0; i < chunks; ++i) {
-            const int c = i * WARP_SIZE + thread_lane;
-            if (c < dim) {
-                numerator[num_base + c] = active_l ? (acc[l][i] * v_scale) : 0.0f;
-            }
-        }
-        if (thread_lane == 0) {
-            maxima[p_idx] = (active_l && sum_exp[l] > 0.0f) ? (max_score[l] * LN2) : MASKED_SCORE;
-            sums[p_idx] = active_l ? sum_exp[l] : 0.0f;
-        }
-    }
+__global__ void attn_pooled_partial_nvfp4(
+    float* __restrict__ numerator,
+    float* __restrict__ maxima,
+    float* __restrict__ sums,
+    const float* __restrict__ queries,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
+    const int* __restrict__ control,
+    int columns,
+    int batch,
+    int heads,
+    int kv_heads,
+    int capacity,
+    int dim,
+    int parts,
+    int fields) {
+    pooled_partial_impl<FMT_NVFP4>(
+        numerator, maxima, sums, queries, keys, values, control, columns, batch, heads, kv_heads,
+        capacity, dim, parts, fields);
 }
 
 __global__ void attn_pooled_merge(

@@ -18,11 +18,11 @@ use crate::{
 };
 use attention_mma::f16;
 use infer_core::{Error, Result};
-fn entry() -> Entry {
+fn entry_for(architecture: &str, dim: usize) -> Entry {
     let shape = Shape {
         heads: 24,
         kv_heads: 4,
-        dim: 256,
+        dim,
         lanes: 256,
         window: 0,
     };
@@ -54,16 +54,16 @@ fn entry() -> Entry {
     Entry {
         key: Key::scoped(
             DeviceScope {
-                hardware: r#"{"architecture":"sm_100"}"#.into(),
+                hardware: format!(r#"{{"architecture":"{architecture}"}}"#),
                 driver_version: 13040,
                 driver_build: Some("test-driver".into()),
             },
             "a".repeat(64),
-            SCHEMA,
+            schema_for(architecture, dim),
             shape,
         ),
-        architecture: "sm_100".into(),
-        profile: catalog::PROFILE.into(),
+        architecture: architecture.into(),
+        profile: catalog::profile_for(architecture, dim).into(),
         baseline: Choice::Simt,
         selected: Choice::Mma {
             variant: Variant::FlashInfer,
@@ -71,6 +71,11 @@ fn entry() -> Entry {
         trials: vec![trial(Variant::FlashInfer)],
     }
 }
+
+fn entry() -> Entry {
+    entry_for("sm_100", 256)
+}
+
 #[test]
 fn bf16_profile_has_its_own_tuning_identity() {
     // The BF16 FlashInfer choice uses its independent schema/table section, never the canonical
@@ -79,11 +84,17 @@ fn bf16_profile_has_its_own_tuning_identity() {
     assert!(SCHEMA.contains("flashinfer-bf16"));
     assert!(ATTENTION_SCHEMA.contains("prefill-fp8-kv"));
     assert!(catalog::PROFILE.contains("flashinfer-bf16-qkv"));
+    // FP8-MMA has its own schema and profile; neither BF16 nor FP16 entries can satisfy it.
+    assert_ne!(FP8_SCHEMA, SCHEMA);
+    assert_ne!(FP8_SCHEMA, ATTENTION_SCHEMA);
+    assert_ne!(FP8_SCHEMA, f16::SCHEMA);
+    assert!(FP8_SCHEMA.contains("flashinfer-fp8"));
+    assert!(catalog::FP8_PROFILE.contains("flashinfer-fp8-qkv"));
     // FP16 has its own schema and artifact identity; a BF16 entry can never satisfy it.
     assert_ne!(f16::SCHEMA, SCHEMA);
     assert!(f16::SCHEMA.contains("flashinfer-f16"));
     assert_ne!(f16::artifact_identity(), attention_mma::artifact_identity());
-    let mut entry = entry();
+    let mut entry = entry_for("sm_80", 256);
     entry.key = Key::scoped(
         entry.key.device.clone(),
         entry.key.kernels.clone(),
@@ -91,6 +102,45 @@ fn bf16_profile_has_its_own_tuning_identity() {
         entry.key.shape,
     );
     assert!(!entry.valid());
+    let mut fp8_as_bf16 = entry_for("sm_100", 256);
+    fp8_as_bf16.profile = catalog::PROFILE.into();
+    fp8_as_bf16.key = Key::scoped(
+        fp8_as_bf16.key.device.clone(),
+        fp8_as_bf16.key.kernels.clone(),
+        SCHEMA,
+        fp8_as_bf16.key.shape,
+    );
+    assert!(!fp8_as_bf16.valid());
+    let mut bf16_as_fp8 = entry_for("sm_80", 256);
+    bf16_as_fp8.profile = catalog::FP8_PROFILE.into();
+    bf16_as_fp8.key = Key::scoped(
+        bf16_as_fp8.key.device.clone(),
+        bf16_as_fp8.key.kernels.clone(),
+        FP8_SCHEMA,
+        bf16_as_fp8.key.shape,
+    );
+    assert!(!bf16_as_fp8.valid());
+}
+
+#[test]
+fn fp8_mma_and_bf16_mma_enforce_their_own_error_bounds() {
+    let mut bf16 = entry_for("sm_80", 256);
+    assert!(bf16.valid());
+    bf16.trials[0].max_f64_error = 0.0473;
+    assert!(!bf16.valid());
+
+    let mut d64 = entry_for("sm_100", 64);
+    assert_eq!(d64.profile, catalog::PROFILE);
+    assert!(d64.valid());
+    d64.trials[0].max_f64_error = 0.0473;
+    assert!(!d64.valid());
+
+    let mut fp8 = entry_for("sm_100", 256);
+    assert_eq!(fp8.profile, catalog::FP8_PROFILE);
+    fp8.trials[0].max_f64_error = 0.0473;
+    assert!(fp8.valid());
+    fp8.trials[0].max_f64_error = FP8_MAX_ERROR;
+    assert!(!fp8.valid());
 }
 
 #[test]

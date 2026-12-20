@@ -999,3 +999,79 @@ fn bf16_activation_dtype_bridge_and_resolution_follow_graph_coverage() -> Result
     );
     Ok(())
 }
+
+#[test]
+fn bf16_pooled_attention_bridge_covers_fp8_and_nvfp4() -> Result<()> {
+    let q = TensorId::new(1)?;
+    let k = TensorId::new(2)?;
+    let v = TensorId::new(3)?;
+    let out = TensorId::new(4)?;
+    let state = TensorId::new(5)?;
+    let graph = DataflowGraph {
+        tensors: vec![
+            TensorSpec {
+                id: q,
+                shape: vec![512],
+                dtype: DType::F32,
+                storage: TensorStorage::Activation,
+            },
+            TensorSpec {
+                id: k,
+                shape: vec![256],
+                dtype: DType::F32,
+                storage: TensorStorage::Activation,
+            },
+            TensorSpec {
+                id: v,
+                shape: vec![256],
+                dtype: DType::F32,
+                storage: TensorStorage::Activation,
+            },
+            TensorSpec {
+                id: out,
+                shape: vec![512],
+                dtype: DType::F32,
+                storage: TensorStorage::Activation,
+            },
+            TensorSpec {
+                id: state,
+                shape: vec![1, 256],
+                dtype: DType::F32,
+                storage: TensorStorage::State {
+                    layer: 0,
+                    kind: StateKind::AttentionKv,
+                },
+            },
+        ],
+        nodes: vec![TensorNode {
+            id: OpId::new(1)?,
+            layer: Some(0),
+            op: TensorOp::Attention {
+                query_heads: 4,
+                kv_heads: 2,
+                head_dim: 128,
+                window: None,
+                bias: None,
+                sinks: false,
+                bidirectional: false,
+                scale: None,
+                sparse: None,
+            },
+            inputs: vec![q, k, v],
+            outputs: vec![out],
+            states: vec![state],
+        }],
+        ..Default::default()
+    };
+    let mut weights = fixture_weights();
+    weights.kv_element = NarrowElement::Fp8;
+    let fp8 = ActivationArena::required_bridge_bytes(&graph, &weights, ActivationDtype::Bf16, 4)?;
+    weights.kv_element = NarrowElement::NvFp4;
+    let nvfp4 = ActivationArena::required_bridge_bytes(&graph, &weights, ActivationDtype::Bf16, 4)?;
+    weights.kv_element = NarrowElement::Bf16;
+    let bf16 = ActivationArena::required_bridge_bytes(&graph, &weights, ActivationDtype::Bf16, 4)?;
+    assert!(fp8 > 0);
+    assert_eq!(nvfp4, fp8);
+    assert_eq!(bf16, 0);
+    Ok(())
+}

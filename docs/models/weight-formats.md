@@ -79,7 +79,16 @@ pub static ACME_MLX: MlxLayout = MlxLayout {
 
 KV 编码是运行时策略，与权重编码无关，不写进 `WeightEncoding` 或 GGUF 元数据：
 
-- `infer_ir::KvCacheEncoding`：`F32`、`F16`、`Fp8E4m3`。选择顺序：`--kv-cache-dtype` > 包声明（checkpoint 的 `kv_cache_scheme`；GGUF 声明 F16）> F32。包声明了后端存不了的编码时加载前报错。
-- 页字节、前缀与 checkpoint 身份都包含 KV 编码，不同编码之间不复用页；`StateRecipe` 对 attention KV 区域使用独立的元素宽度。
-- CUDA 的 F16 与 FP8 共用同一条“窄 KV”通道（分页、slot 绑定、导出、前缀复制与预算），F16 使用单位 scale；Metal 存 F32 或 F16，以 F32 累加，checkpoint 以 F32 保存页。
-- 块量化 KV（Q8_0 / Q4_0）与 K、V 分别选择尚未实现。
+- `infer_ir::KvCacheEncoding`：`F32`、`F16`、`Bf16`、`Fp8E4m3`、`NvFp4`。选择顺序：`--kv-cache-dtype` > CUDA 的 NVFP4 自动策略 > 包声明（checkpoint 的 `kv_cache_scheme`；GGUF 声明 F16）> F32。包声明了后端存不了的编码时加载前报错。
+- 页字节、前缀与 checkpoint 身份都包含 KV 编码，不同编码之间不复用页。编码以 `StorageUnit`（若干元素占若干字节）计价：标量编码一元素一单位，NVFP4 一单位是 16 个值占 9 字节；`StateRecipe` 的 KV 区域按整单位计 extent，一行不能切开一个块。
+- CUDA 的 F16、FP8 与 NVFP4 共用同一条“窄 KV”通道（分页、slot 绑定、导出、前缀复制与预算），F16 使用单位 scale；Metal 存 F32 或 F16，以 F32 累加，checkpoint 以 F32 保存页，NVFP4 在 Metal 上报 Unsupported。
+- K、V 分别选择与 Q8_0 / Q4_0 块量化 KV 尚未实现。
+
+### NVFP4 KV
+
+一行 `dim` 个值（`dim` 为 16 的倍数）先存 `dim / 2` 字节 E2M1 码（第 2i 个值在第 i 字节的低 4 位），后接 `dim / 16` 个 UE4M3 块 scale，每块覆盖相邻 16 个值，所以一行 `dim * 9 / 16` 字节（d256 为 144 字节，FP8 为 256 字节）。值等于 `E2M1 × 块 scale × g`，`g` 是每个张量的全局 scale，取 checkpoint 的 FP8 静态 KV scale 除以 6（E2M1 的最大值），以原有 `k_scale` / `v_scale` 传给 kernel。共享 codec 在 `kernel-api/include/infer_kv_nvfp4.h`。
+
+- 写入：一个对齐的半 warp 量化一块，块 scale 为 `e4m3_rn(min(amax / (6g), 448))`，码按最近偶数舍入、在 6 处饱和；读取精确还原。
+- decode、split、fast split（d128 / d256）与 pooled verify 直接读 NVFP4 页，各有独立的 `*_nvfp4` 入口，FP8 与 BF16 入口的寄存器与共享内存不受影响。
+- prefill 在有 FP8 tensor core 的设备上先把页解码为 FP8 staging（值除以 8，2 的幂不引入舍入），再用恒等页表运行分页 FP8 FlashInfer kernel，scale 乘回 8；加载期调优按 FP8 夹具测量这一梯。
+- CUDA 自动启用的条件：未显式指定 `--kv-cache-dtype`；checkpoint 是在目标设备上原生运行的 NVFP4；checkpoint 声明了 FP8 KV scale；没有读取目标 KV 的草稿模型；所有读 attention KV 的节点都是稠密 attention，且 `head_dim` 为 64、128 或 256。显式要求 `nvfp4` 而图不满足时加载报 Unsupported 并给出原因。

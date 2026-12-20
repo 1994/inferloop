@@ -5,7 +5,7 @@ use crate::device::CudaDevice;
 use crate::kernel_source::runtime::{bf16, f8e4m3fn};
 use crate::resident::buffers::{buffer, kv_cache};
 use infer_core::Result;
-use infer_cuda_kernels::contract::{DecodeBf16Buffers, DecodeBuffers};
+use infer_cuda_kernels::contract::{DecodeBf16Buffers, DecodeBuffers, KvBuffers, KvCache};
 
 #[derive(Clone, Copy)]
 struct Case {
@@ -666,6 +666,175 @@ fn paged_fp8_flashinfer_prefill_matches_reference_across_geometries_and_windows(
         },
     ] {
         verify_fp8_case(&device, case, scales)?;
+    }
+    Ok(())
+}
+
+/// E2M1 magnitudes by code.
+const E2M1: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+/// What the NVFP4 staging kernel divides decoded values by before rounding them to FP8.
+const NVFP4_STAGE_DIVISOR: f32 = 8.0;
+const NVFP4_BLOCK: usize = 16;
+
+/// Deterministic NVFP4 pages `[kv_heads, capacity, dim * 9 / 16]`, and the FP8 values the
+/// staging kernel derives from them, `[kv_heads, capacity, dim]`, scaled by
+/// `NVFP4_STAGE_DIVISOR` times the global scale.
+fn nvfp4_pages(case: Case, salt: usize) -> (Vec<u8>, Vec<f8e4m3fn>) {
+    let row_bytes = case.dim / 2 + case.dim / NVFP4_BLOCK;
+    let rows = case.kv_heads * case.capacity;
+    let mut bytes = vec![0u8; rows * row_bytes];
+    let mut staged = Vec::with_capacity(rows * case.dim);
+    for (row, encoded) in bytes.chunks_exact_mut(row_bytes).enumerate() {
+        for (index, byte) in encoded.iter_mut().enumerate() {
+            let seed = (row * row_bytes + index) * 37 + salt;
+            *byte = if index < case.dim / 2 {
+                u8::try_from(seed % 256).expect("a byte")
+            } else {
+                // Normal UE4M3 scales from 1/8 to 1.875: values span the FP8 case's range.
+                u8::try_from(0x28 + seed % 0x18).expect("a scale")
+            };
+        }
+        for column in 0..case.dim {
+            let code = (encoded[column / 2] >> ((column % 2) * 4)) & 0xF;
+            let scale = fp8_decode(encoded[case.dim / 2 + column / NVFP4_BLOCK]);
+            let magnitude = E2M1[usize::from(code & 7)] * scale / NVFP4_STAGE_DIVISOR;
+            staged.push(fp8_encode(if code & 8 == 0 {
+                magnitude
+            } else {
+                -magnitude
+            }));
+        }
+    }
+    (bytes, staged)
+}
+
+fn verify_nvfp4_case(device: &CudaDevice, case: Case, globals: [f32; 2]) -> Result<()> {
+    let q_host: Vec<f32> = (0..case.lanes * case.heads * case.dim)
+        .map(|i| deterministic_value(i + 3, 0.1))
+        .collect();
+    let (k_bytes, k_staged) = nvfp4_pages(case, 7);
+    let (v_bytes, v_staged) = nvfp4_pages(case, 11);
+    let table_host = ensure_bijection(case.capacity / KV_BLOCK_TOKENS);
+    let q_dev = device.runtime().upload(q_host.clone())?;
+    let k_dev = device.runtime().upload(k_bytes)?;
+    let v_dev = device.runtime().upload(v_bytes)?;
+    let table_dev = device.runtime().upload(table_host.clone())?;
+    let meta_dev = device
+        .runtime()
+        .upload(vec![case.start, case.count, case.offset])?;
+    let out = device
+        .runtime()
+        .zeros::<f32>(case.lanes * case.heads * case.dim)?;
+    let support = Support::load(
+        device,
+        case.capacity,
+        case.lanes,
+        case.heads * case.dim,
+        case.kv_heads * case.dim,
+        Arithmetic::Bf16,
+    )?;
+    let cache = KvCache {
+        buffers: KvBuffers::NvFp4 {
+            keys: buffer(&k_dev)?.nvfp4_kv(),
+            values: buffer(&v_dev)?.nvfp4_kv(),
+        },
+        groups: case.kv_heads,
+        dim: case.dim,
+        scales: globals,
+    };
+    let geometry = (
+        case.heads,
+        case.kv_heads,
+        case.dim,
+        case.lanes,
+        case.capacity,
+    );
+    let graph = device.tile().capture(|scope| {
+        support.record(
+            scope,
+            DecodeBuffers {
+                output: buffer(&out)?,
+                query: buffer(&q_dev)?,
+                cache,
+                metadata: buffer(&meta_dev)?,
+                table: buffer(&table_dev)?,
+            },
+            geometry,
+            case.window,
+            Variant::FlashInfer,
+        )
+    })?;
+    device.tile().sync(graph.launch())?;
+    let actual = device.runtime().read(&out)?;
+    let expected = fp8_causal_window_reference(
+        &q_host,
+        &k_staged,
+        &v_staged,
+        &table_host,
+        globals.map(|global| global * NVFP4_STAGE_DIVISOR),
+        case,
+    );
+    let row_elems = case.heads * case.dim;
+    for (index, (&got, &want)) in actual.iter().zip(&expected).enumerate() {
+        assert!(
+            got.is_finite(),
+            "non-finite NVFP4 prefill output at {index}"
+        );
+        let row = i32::try_from(index / row_elems).expect("row fits i32");
+        if row >= case.count || case.start + case.offset + row < 0 {
+            assert_eq!(got, 0.0, "inactive row {row} must be exact zero at {index}");
+        }
+        assert!(
+            (f64::from(got) - want).abs() <= 2.5e-2,
+            "NVFP4 staged prefill drift at {index} (dim {}): {got} vs {want}",
+            case.dim
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "cuda-device: requires CUDA; run inside safe-run with --test-threads 1"]
+fn nvfp4_staged_flashinfer_prefill_matches_reference() -> Result<()> {
+    CudaDevice::enable_kernel_cache()?;
+    let device = CudaDevice::new(0)?;
+    let globals = [0.25f32 / 6.0, 0.5f32 / 6.0];
+    for case in [
+        Case {
+            heads: 16,
+            kv_heads: 8,
+            dim: 128,
+            lanes: 64,
+            capacity: 256,
+            start: 35,
+            count: 48,
+            offset: -1,
+            window: 32,
+        },
+        Case {
+            heads: 24,
+            kv_heads: 4,
+            dim: 256,
+            lanes: 64,
+            capacity: 256,
+            start: 65,
+            count: 48,
+            offset: 0,
+            window: 0,
+        },
+        Case {
+            heads: 16,
+            kv_heads: 8,
+            dim: 128,
+            lanes: 64,
+            capacity: 256,
+            start: 10,
+            count: 0,
+            offset: 0,
+            window: 0,
+        },
+    ] {
+        verify_nvfp4_case(&device, case, globals)?;
     }
     Ok(())
 }

@@ -488,6 +488,7 @@ impl Workspace {
                 continue;
             };
             let fp8 = weights.fp8_kv(state);
+            let paged = weights.paged_kv(state);
             let f16_route = weights.fusion.is_none()
                 && weights.attention_profile.is_fp16()
                 && fp8
@@ -505,8 +506,9 @@ impl Workspace {
                     .insert((node.outputs[0], lanes), Ladder::new([Choice::MmaF16]));
                 continue;
             }
-            // Target `AttentionProfile::Bf16` runs FlashInfer MMA on BF16/F32 KV whenever
-            // `self.mma` was loaded; Canonical and FP16 leave `self.mma` unset here.
+            // Target `AttentionProfile::Bf16` runs FlashInfer MMA on FP8, NVFP4, BF16, or F32 KV
+            // whenever `self.mma` was loaded; Canonical and FP16 skip NVFP4/BF16/F32 here and
+            // keep their canonical or FP16 paths.
             if !fp8 && self.mma.is_none() {
                 continue;
             }
@@ -518,9 +520,9 @@ impl Workspace {
                 window: window.unwrap_or(0),
             };
             let (choice, precise) = choices
-                .entry((shape, fp8))
+                .entry((shape, paged))
                 .or_insert_with(|| {
-                    if fp8 {
+                    if paged {
                         self.fp8_prefill_ladders(device, shape, weights)
                     } else {
                         let choice = mma_f32_select(device, shape, false, &weights.resident_tuning);

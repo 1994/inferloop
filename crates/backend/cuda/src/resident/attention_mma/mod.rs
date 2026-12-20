@@ -9,7 +9,7 @@ use super::capture;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::{
-    Argument, Function, LaunchSpec, Module, flashinfer_prefill_image,
+    Allocation, Argument, Function, LaunchSpec, Module, flashinfer_prefill_image,
 };
 use catalog::Variant;
 use infer_core::digest::lower_hex;
@@ -20,6 +20,7 @@ use infer_cuda_kernels::contract::catalog::{
 use infer_cuda_kernels::contract::{DecodeBf16Buffers, Owner};
 use infer_cuda_kernels::contract::{DecodeBuffers, KvBuffers, Recording};
 use infer_ir::DType;
+use infer_ir::NVFP4_KV_BLOCK;
 use infer_ir::kernel_catalog::KernelCell;
 use std::sync::Arc;
 #[cfg(test)]
@@ -68,6 +69,8 @@ struct PagedBf16Kernels {
 #[derive(Clone)]
 struct PagedFp8Kernels {
     prepare_q: Arc<Function>,
+    /// Quantizes Q and decodes an NVFP4 cache into FP8 staging pages.
+    prepare_nvfp4: Arc<Function>,
     finish_scaled: Arc<Function>,
     prefill_d128: Arc<Function>,
     prefill_d256: Arc<Function>,
@@ -84,6 +87,11 @@ impl PagedFp8Kernels {
         }
         Ok(Some(Self {
             prepare_q: Arc::new(module.function("prepare_fi_q_fp8").map_err(device_error)?),
+            prepare_nvfp4: Arc::new(
+                module
+                    .function("prepare_fi_nvfp4_fp8")
+                    .map_err(device_error)?,
+            ),
             finish_scaled: Arc::new(
                 module
                     .function("finish_fi_bf16_scaled")
@@ -120,6 +128,8 @@ pub struct Support {
     prefill_d256: Arc<Function>,
     paged_bf16: Option<PagedBf16Kernels>,
     paged_fp8: Option<PagedFp8Kernels>,
+    /// Page `i` maps to page `i`: the table of NVFP4 caches staged at logical positions.
+    staged_pages: Option<Allocation<i32>>,
     scratch: workspace::Scratch,
     stream: usize,
     grid: u32,
@@ -128,6 +138,10 @@ pub struct Support {
     q_width: usize,
     kv_width: usize,
 }
+
+/// What the NVFP4 staging kernel divides decoded values by, matching `NVFP4_STAGE_DIVISOR` in
+/// `flashinfer_prefill.cu`: the paged FP8 launch multiplies its scales back by it.
+const NVFP4_STAGE_DIVISOR: f32 = 8.0;
 
 fn rejected() -> Error {
     capture::error("selected MMA cannot record these operands")
@@ -204,6 +218,12 @@ impl Support {
         };
         let supports_fp8_mma = device.target().supports_compute(DType::Fp8E4M3);
         let paged_fp8 = PagedFp8Kernels::load(&module, arithmetic, supports_fp8_mma)?;
+        let staged_pages = if paged_fp8.is_some() {
+            let pages = i32::try_from(capacity / KV_BLOCK_TOKENS).map_err(device_error)?;
+            Some(device.runtime().upload((0..pages).collect())?)
+        } else {
+            None
+        };
         let sms = device.profile()?.multiprocessors;
         Ok(Self {
             arithmetic,
@@ -216,6 +236,7 @@ impl Support {
             prefill_d256: load_prefill(d256_name, catalog::SMEM_D256_BYTES)?,
             paged_bf16,
             paged_fp8,
+            staged_pages,
             scratch: workspace::Scratch::new(
                 device, capacity, lanes, q_width, kv_width, arithmetic,
             )?,
@@ -283,6 +304,12 @@ impl Support {
         let scales = b.cache.scales;
         let bridge = match (self.arithmetic, b.cache.buffers) {
             (_, KvBuffers::Fp8 { .. }) => true,
+            // Decoded into FP8 staging pages for the paged FP8 kernel, the only reader.
+            (_, KvBuffers::NvFp4 { .. }) => {
+                self.paged_fp8.is_some()
+                    && self.staged_pages.is_some()
+                    && catalog::fp8_paged_launch_params(b.cache.dim).is_some()
+            }
             (Arithmetic::Bf16, KvBuffers::F32 { .. }) => {
                 self.prepare_f32.is_some() && scales.iter().all(|v| v.to_bits() == 1.0f32.to_bits())
             }
@@ -540,6 +567,75 @@ impl Support {
         Ok((prepare, prefill))
     }
 
+    /// Decode the NVFP4 cache into FP8 staging pages and run the paged FP8 kernel over them.
+    fn build_staged_nvfp4_pair(
+        &self,
+        paged: &PagedFp8Kernels,
+        b: &DecodeBuffers<'_>,
+        shape: Geometry,
+        rows: usize,
+        (window_left, sm_scale): (i32, f32),
+        [q_ptr, k_ptr, v_ptr, o_ptr, used_ptr]: [u64; catalog::OPERANDS],
+    ) -> Result<(LaunchSpec, LaunchSpec)> {
+        let (heads, kv_heads, dim, lanes, _capacity) = shape;
+        let staged_pages = self.staged_pages.as_ref().ok_or_else(rejected)?;
+        let [key_scale, _value_scale] = b.cache.scales;
+        let [keys, values] = b.cache.buffers.addresses();
+        let u32_of = |value: usize| u32::try_from(value).map_err(capture::error);
+        let i32_of = |value: usize| i32::try_from(value).map_err(capture::error);
+        let work = (lanes * heads * (dim / 2)).max(kv_heads * self.capacity * dim / NVFP4_KV_BLOCK);
+        let prepare = LaunchSpec::grid_1d(
+            Arc::clone(&paged.prepare_nvfp4),
+            u32_of(work.div_ceil(THREADS as usize))?
+                .min(self.grid)
+                .max(1),
+            THREADS,
+            vec![
+                Argument::buffer(b.query),
+                Argument::Address(keys),
+                Argument::Address(values),
+                Argument::buffer(b.metadata),
+                Argument::buffer(b.table),
+                Argument::Address(q_ptr),
+                Argument::Address(k_ptr),
+                Argument::Address(v_ptr),
+                Argument::Address(used_ptr),
+                Argument::U32(u32_of(rows)?),
+                Argument::U32(u32_of(self.capacity)?),
+                Argument::U32(u32_of(lanes)?),
+                Argument::U32(u32_of(heads)?),
+                Argument::U32(u32_of(kv_heads)?),
+                Argument::U32(u32_of(dim)?),
+            ],
+        )
+        .pinned_to_stream(self.stream);
+        let (prefill_fn, tile_q, warps_kv, smem_bytes) =
+            Self::paged_fp8_prefill_kernel(paged, dim)?;
+        let group_size = u32_of(heads / kv_heads)?;
+        let prefill_grid_x = u32_of(lanes)?.saturating_mul(group_size).div_ceil(tile_q);
+        let prefill = LaunchSpec::new(
+            Arc::clone(prefill_fn),
+            (prefill_grid_x.max(1), 1, u32_of(kv_heads)?),
+            (WARP_THREADS, 1, warps_kv),
+            vec![
+                Argument::Address(q_ptr),
+                Argument::Address(k_ptr),
+                Argument::Address(v_ptr),
+                Argument::Address(staged_pages.buffer().address()),
+                Argument::Address(o_ptr),
+                Argument::Address(used_ptr),
+                Argument::U32(u32_of(self.capacity)?),
+                Argument::I32(i32_of(heads)?),
+                Argument::I32(i32_of(kv_heads)?),
+                Argument::I32(window_left),
+                Argument::F32(sm_scale * key_scale * NVFP4_STAGE_DIVISOR),
+            ],
+        )
+        .pinned_to_stream(self.stream)
+        .with_shared_mem(smem_bytes);
+        Ok((prepare, prefill))
+    }
+
     fn record_legacy_contiguous(
         &self,
         b: &DecodeBuffers<'_>,
@@ -755,6 +851,19 @@ impl Support {
                     (pointers, b.cache.buffers.addresses()),
                 )?
             }
+            (Some(paged), _, KvBuffers::NvFp4 { .. }, Some(_))
+                if catalog::fp8_paged_launch_params(dim).is_some() =>
+            {
+                value_scale = Some(b.cache.scales[1] * NVFP4_STAGE_DIVISOR);
+                self.build_staged_nvfp4_pair(
+                    paged,
+                    &b,
+                    shape,
+                    rows,
+                    (window_left, sm_scale),
+                    pointers,
+                )?
+            }
             (_, Some(paged), KvBuffers::Bf16 { .. }, Some(_)) => self.build_paged_bf16_pair(
                 paged,
                 &b,
@@ -783,6 +892,11 @@ impl Support {
         }
         let mut keep = owners(&b);
         keep.extend(self.scratch.owners());
+        keep.extend(
+            self.staged_pages
+                .iter()
+                .filter_map(|pages| pages.buffer().owner().cloned()),
+        );
         LaunchSpec::record_sequence(vec![prepare, prefill, finish], recording, keep)
             .map_err(capture::error)
     }

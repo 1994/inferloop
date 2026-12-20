@@ -145,6 +145,9 @@ macro_rules! typed {
                     $self.pair($recording, (retyped_bf16(keys), retyped_bf16(values)), $cache)?;
                 $self.$launch($recording, $bound, $($argument),*)
             }
+            KvBuffers::NvFp4 { .. } => Err(Error::unsupported(
+                "cuTile attention reads F32, F16, BF16 or FP8 KV, not NVFP4",
+            )),
         }
     };
 }
@@ -891,6 +894,15 @@ impl Attention for TileAttention {
         plan: PooledPlan,
         buffers: PooledAppendBuffers<'_>,
     ) -> Result<()> {
+        let KvBuffers::Fp8 {
+            keys: page_keys,
+            values: page_values,
+        } = buffers.kv
+        else {
+            return Err(Error::unsupported(
+                "cuTile pooled attention reads FP8 pages only",
+            ));
+        };
         let scope = capture_scope(recording)?;
         let (dim, kv_heads) = (plan.dim, plan.kv_heads);
         let lanes = plan.batch * VERIFY_LANES;
@@ -921,10 +933,10 @@ impl Attention for TileAttention {
                 .generics(vec![plan.columns.to_string()]),
             )
             .map_err(backend_error)?;
-        let physical = buffers.keys.len() / (kv_heads * dim);
+        let physical = page_keys.len() / (kv_heads * dim);
         let cache = [kv_heads, physical, dim];
-        let mut keys = self.tensor(recording, retyped_fp8(buffers.keys), "keys", &cache)?;
-        let mut values = self.tensor(recording, retyped_fp8(buffers.values), "values", &cache)?;
+        let mut keys = self.tensor(recording, retyped_fp8(page_keys), "keys", &cache)?;
+        let mut values = self.tensor(recording, retyped_fp8(page_values), "values", &cache)?;
         let range = first_lane * kv_heads * dim..(first_lane + lanes) * kv_heads * dim;
         let rows = [lanes, kv_heads, dim];
         let key_rows = self.flat(recording, buffers.key_rows)?;
@@ -957,6 +969,15 @@ impl Attention for TileAttention {
         plan: PooledPlan,
         buffers: PooledDecodeBuffers<'_>,
     ) -> Result<()> {
+        let KvBuffers::Fp8 {
+            keys: page_keys,
+            values: page_values,
+        } = buffers.kv
+        else {
+            return Err(Error::unsupported(
+                "cuTile pooled attention reads FP8 pages only",
+            ));
+        };
         let scope = capture_scope(recording)?;
         let (dim, kv_heads, parts) = (plan.dim, plan.kv_heads, plan.parts);
         let group = plan.heads / kv_heads;
@@ -972,10 +993,10 @@ impl Attention for TileAttention {
         let range = first_row..first_row + lanes * plan.heads * dim;
         let queries = self.flat(recording, buffers.queries)?;
         let queries = queries.slice(from_ref(&range)).map_err(backend_error)?;
-        let physical = buffers.keys.len() / (kv_heads * dim);
+        let physical = page_keys.len() / (kv_heads * dim);
         let cache = [kv_heads, physical, dim];
-        let keys = self.tensor(recording, retyped_fp8(buffers.keys), "keys", &cache)?;
-        let values = self.tensor(recording, retyped_fp8(buffers.values), "values", &cache)?;
+        let keys = self.tensor(recording, retyped_fp8(page_keys), "keys", &cache)?;
+        let values = self.tensor(recording, retyped_fp8(page_values), "values", &cache)?;
         let control_rows = buffers.control.len() / plan.columns;
         let control = self.tensor(
             recording,

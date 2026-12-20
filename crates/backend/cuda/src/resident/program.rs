@@ -190,6 +190,16 @@ impl ProgramWeights {
         self.kv_element == narrow_kv::NarrowElement::Fp8 && self.kv_scales.contains_key(state)
     }
 
+    /// Whether `state` is a block-quantized paged cache, FP8 or NVFP4: the layouts the pooled
+    /// and grouped verification kernels read.
+    #[must_use]
+    pub fn paged_kv(&self, state: &TensorId) -> bool {
+        matches!(
+            self.kv_element,
+            narrow_kv::NarrowElement::Fp8 | narrow_kv::NarrowElement::NvFp4
+        ) && self.kv_scales.contains_key(state)
+    }
+
     /// What a captured graph reads by device pointer. A program or pool holds these, so they outlive
     /// its graphs whatever happens to the model that loaded them; replay never touches them.
     pub(super) fn owners(&self) -> Vec<Owner> {

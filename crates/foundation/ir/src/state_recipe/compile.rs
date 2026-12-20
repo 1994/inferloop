@@ -1,5 +1,5 @@
 use super::{StateExtent, StateMemory, StateRecipe, StateRegion, StateRegionKind, StateReset};
-use crate::{DataflowGraph, Head, ModelIr, StateKind, TensorSpec, TensorStorage};
+use crate::{DataflowGraph, Head, ModelIr, StateKind, StorageUnit, TensorSpec, TensorStorage};
 use infer_core::{Error, Result};
 
 /// Region slots reserved beyond per-tensor regions when pre-allocating the region list;
@@ -63,15 +63,16 @@ impl StateRecipe {
             graph,
             block_size,
             |_| element_bytes,
-            |_| kv_element_bytes,
+            |_| StorageUnit::scalar(kv_element_bytes),
             options,
         )
     }
 
     /// Compile with per-tensor stored widths and an explicit choice of auxiliary regions.
     ///
-    /// `state_width` sizes every state tensor except attention KV pages, which use `kv_width`;
-    /// a sparse-index raw ring (when requested) is sized as a state tensor.
+    /// `state_width` sizes every state tensor except attention KV pages, which store `kv_width`
+    /// units, so a block-scaled KV encoding is priced exactly; a sparse-index raw ring (when
+    /// requested) is sized as a state tensor.
     /// # Errors
     /// Rejects malformed state shapes, zero widths, zero capacities and overflowing physical
     /// dimensions.
@@ -80,7 +81,7 @@ impl StateRecipe {
         graph: &DataflowGraph,
         block_size: usize,
         state_width: impl Fn(&TensorSpec) -> usize,
-        kv_width: impl Fn(&TensorSpec) -> usize,
+        kv_width: impl Fn(&TensorSpec) -> StorageUnit,
         options: StateRecipeOptions,
     ) -> Result<Self> {
         if block_size == 0 || model.max_sequence == 0 {
@@ -140,7 +141,7 @@ impl StateRecipe {
         block_size: usize,
         max_tokens: usize,
         state_width: impl Fn(&TensorSpec) -> usize,
-        kv_width: impl Fn(&TensorSpec) -> usize,
+        kv_width: impl Fn(&TensorSpec) -> StorageUnit,
         sparse_ring_rows: Option<usize>,
     ) -> Result<Self> {
         if block_size == 0 || max_tokens == 0 {
@@ -168,7 +169,7 @@ impl StateRecipe {
         graph: &DataflowGraph,
         block_size: usize,
         state_width: impl Fn(&TensorSpec) -> usize,
-        kv_width: impl Fn(&TensorSpec) -> usize,
+        kv_width: impl Fn(&TensorSpec) -> StorageUnit,
         sparse_ring_rows: Option<usize>,
         regions: &mut Vec<StateRegion>,
     ) -> Result<()> {
@@ -233,10 +234,17 @@ impl StateRecipe {
             };
             let elements =
                 elements.ok_or_else(|| Error::invalid("physical state shape overflow"))?;
-            let width = match kind {
-                StateKind::AttentionKv => kv_width(spec),
-                StateKind::SparseIndex => SPARSE_INDEX_ELEMENT_BYTES,
-                _ => state_width(spec),
+            // A region counts storage units: elements, or KV blocks of a block-scaled encoding.
+            let (extent, width) = match kind {
+                StateKind::AttentionKv => {
+                    let unit = kv_width(spec);
+                    let units = unit.units(elements).ok_or_else(|| {
+                        Error::invalid("KV row splits a block of its storage encoding")
+                    })?;
+                    (units, unit.bytes())
+                }
+                StateKind::SparseIndex => (elements, SPARSE_INDEX_ELEMENT_BYTES),
+                _ => (elements, state_width(spec)),
             };
             if width == 0 {
                 return Err(Error::invalid("zero physical state width"));
@@ -247,7 +255,7 @@ impl StateRecipe {
                     kind,
                 },
                 memory,
-                extent: StateExtent::Fixed(elements.max(1)),
+                extent: StateExtent::Fixed(extent.max(1)),
                 element_bytes: width,
                 reset,
             });

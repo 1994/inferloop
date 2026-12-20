@@ -2,7 +2,6 @@
 use super::attention_mma::node_eligible;
 use super::batch::{Dispatch32, dispatch32};
 use super::moe::ExpertStorage;
-use super::narrow_kv::NarrowElement;
 use super::program::ProgramWeights;
 use super::projection_lowering::{Format, Lowering, Mode, Quantized, lower};
 use super::prompt_logits;
@@ -268,11 +267,16 @@ fn kv_encoding(node: &TensorNode, weights: &ProgramWeights) -> Option<KvCacheEnc
     if !weights.kv_scales.contains_key(state) {
         return Some(KvCacheEncoding::F32);
     }
-    Some(match weights.kv_element {
-        NarrowElement::Fp8 => KvCacheEncoding::Fp8E4m3,
-        NarrowElement::F16 => KvCacheEncoding::F16,
-        NarrowElement::Bf16 => KvCacheEncoding::Bf16,
-    })
+    Some(weights.kv_element.encoding())
+}
+
+/// Audit label for the KV cache format of `node`.
+fn kv_format_label(node: &TensorNode, weights: &ProgramWeights) -> &'static str {
+    match kv_encoding(node, weights) {
+        Some(KvCacheEncoding::Fp8E4m3) => "fp8-kv",
+        Some(KvCacheEncoding::NvFp4) => "nvfp4-kv",
+        _ => "dense-kv",
+    }
 }
 
 /// The activation profile attention steps of `weights` present. The canonical profile computes
@@ -359,10 +363,10 @@ fn sparse_cells(node: &TensorNode, weights: &ProgramWeights, phase: Phase) -> Op
     })
 }
 
-/// Whether load-time measurement chooses the prefill of `node`: FP8 caches are measured against
-/// their SIMT ladder or the canonical prefill, which may reject `FlashInfer`.
+/// Whether load-time measurement chooses the prefill of `node`: FP8 and NVFP4 caches are
+/// measured against their SIMT ladder or the canonical prefill, which may reject `FlashInfer`.
 fn measured_prefill(node: &TensorNode, weights: &ProgramWeights) -> bool {
-    node.states.first().is_some_and(|id| weights.fp8_kv(id))
+    node.states.first().is_some_and(|id| weights.paged_kv(id))
 }
 
 /// The dense matrix-vector cell, when `weight` is dense and wide enough for its vector loads.
@@ -580,8 +584,7 @@ fn classify_attention_decode(
             Phase::Decode,
         ));
     }
-    let fp8_kv = node.states.first().is_some_and(|id| weights.fp8_kv(id));
-    let kv_format = if fp8_kv { "fp8-kv" } else { "dense-kv" };
+    let kv_format = kv_format_label(node, weights);
     // One partition (a short window, or as many heads as multiprocessors) does not pay for
     // split partials: one pass, which no cell declares yet.
     if let TensorOp::Attention {
@@ -665,8 +668,7 @@ fn classify_attention(
             Phase::Prefill,
         ));
     }
-    let fp8_kv = node.states.first().is_some_and(|id| weights.fp8_kv(id));
-    let kv_format = if fp8_kv { "fp8-kv" } else { "dense-kv" };
+    let kv_format = kv_format_label(node, weights);
     // Where measurement chooses among the SIMT ladder the audit names no cell.
     let cells = |candidates| {
         (!measured_prefill(node, weights))
