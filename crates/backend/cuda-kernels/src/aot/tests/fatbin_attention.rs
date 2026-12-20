@@ -165,7 +165,7 @@ fn verify_cache_ops(
     [heads, kv_heads, dim]: [usize; 3],
     tol: f32,
 ) {
-    let attn = &kernels(0).attention;
+    let attn = &*kernels(0).attention;
     let first_k = device.upload(k_in[..kv_heads * dim].to_vec()).expect("fk");
     let first_v = device.upload(v_in[..kv_heads * dim].to_vec()).expect("fv");
     let second_k = device.upload(k_in[kv_heads * dim..].to_vec()).expect("sk");
@@ -391,7 +391,7 @@ fn verify_decode_verify(
     got_pref: &[f32],
     dplan: DecodePlan,
 ) {
-    let attn = &kernels(0).attention;
+    let attn = &*kernels(0).attention;
     let v_queries = [
         device
             .upload(vec![0.5f32; dplan.heads * dplan.dim])
@@ -472,7 +472,7 @@ fn verify_decode_lanes(
     got_pref: &[f32],
     dplan: DecodePlan,
 ) {
-    let attn = &kernels(0).attention;
+    let attn = &*kernels(0).attention;
     let stride = dplan.heads * dplan.dim;
     let lane_meta = device.upload(vec![0, 0, 0, 0, 0, 0, 1, 0]).expect("lmeta");
     let l_blocks = 2 * dplan.kv_heads * GROUPED_ROWS;
@@ -540,7 +540,7 @@ fn fatbin_attention_prefill_lanes_and_verify() {
     const LANES: usize = 2;
 
     let (device, _) = Device::open(0).expect("open CUDA device 0");
-    let attn = &kernels(0).attention;
+    let attn = &*kernels(0).attention;
     let key_cache = device.zeros::<f32>(KV_HEADS * BLOCK_CAP * DIM).expect("kc");
     let val_cache = device.zeros::<f32>(KV_HEADS * BLOCK_CAP * DIM).expect("vc");
     let k_rows = vec![1.0f32; LANES * KV_HEADS * DIM];
@@ -636,7 +636,7 @@ fn fatbin_attention_prefill_lanes_and_verify() {
 }
 
 fn verify_dense_sdpa(device: &Device, heads: usize, kv_heads: usize, dim: usize) {
-    let attn = &kernels(0).attention;
+    let attn = &*kernels(0).attention;
     let q_dense = vec![1.0f32; 2 * heads * dim];
     let k_dense = vec![0.5f32; 2 * kv_heads * dim];
     let mut v_dense = vec![0.0f32; 2 * kv_heads * dim];
@@ -811,7 +811,7 @@ fn verify_pooled_slot(
     (heads, kv_heads, dim): (usize, usize, usize),
     kind: PageKind,
 ) {
-    let attn = &kernels(0).attention;
+    let attn = &*kernels(0).attention;
     let (cols, fields, tbl_slots) = (16, 4, 4);
     let ctrl_dev = device.zeros::<i32>(6 * cols).expect("ctrl");
     let t0 = device.zeros::<i32>(tbl_slots).expect("t0");
@@ -1195,7 +1195,7 @@ fn lanes_bf16_verify_gqa4_dim256_matches_scalar_reference() {
     const PAGES: usize = 2;
 
     let (device, _) = Device::open(0).expect("open CUDA device 0");
-    let attn = &kernels(0).attention;
+    let attn = &*kernels(0).attention;
     let key_cache = device
         .zeros::<bf16>(KV_HEADS * PAGES * BLOCK_CAP * DIM)
         .expect("bkc");
@@ -1300,7 +1300,7 @@ fn fatbin_bf16_append_prefill_writes_bf16_cache() {
     const LANES: usize = 2;
 
     let (device, _) = Device::open(0).expect("open CUDA device 0");
-    let attn = &kernels(0).attention;
+    let attn = &*kernels(0).attention;
     let capacity = 2 * BLOCK_CAP;
     let key_cache = device.zeros::<bf16>(KV_HEADS * capacity * DIM).expect("kb");
     let val_cache = device.zeros::<bf16>(KV_HEADS * capacity * DIM).expect("vb");
@@ -1404,7 +1404,7 @@ fn fatbin_bf16_append_and_lanes_write_bf16_cache() {
     const CAPACITY: usize = 64;
 
     let (device, _) = Device::open(0).expect("open CUDA device 0");
-    let attn = &kernels(0).attention;
+    let attn = &*kernels(0).attention;
     let k_in: Vec<bf16> = (0..KV_HEADS * DIM)
         .map(|i| bf16::from_f32(idx_f32(i).mul_add(0.25, -1.0)))
         .collect();
@@ -1457,7 +1457,7 @@ fn fatbin_bf16_append_lanes_write_bf16_cache() {
     const CAPACITY: usize = 64;
 
     let (device, _) = Device::open(0).expect("open CUDA device 0");
-    let attn = &kernels(0).attention;
+    let attn = &*kernels(0).attention;
     let table = device.upload(vec![0i32]).expect("table");
     let lk = device.zeros::<bf16>(KV_HEADS * CAPACITY * DIM).expect("lk");
     let lv = device.zeros::<bf16>(KV_HEADS * CAPACITY * DIM).expect("lv");
@@ -1534,7 +1534,7 @@ fn fatbin_bf16_decode_paged_matches_reference() {
     const CAPACITY: usize = 32;
 
     let (device, _) = Device::open(0).expect("open CUDA device 0");
-    let attn = &kernels(0).attention;
+    let attn = &*kernels(0).attention;
     let mut keys_host = vec![bf16::from_f32(0.0); KV_HEADS * CAPACITY * DIM];
     let mut vals_host = vec![bf16::from_f32(0.0); KV_HEADS * CAPACITY * DIM];
     for kv in 0..KV_HEADS {
@@ -1642,7 +1642,7 @@ fn fatbin_bf16_split_decode_matches_reference() {
     const PARTS: usize = 2;
 
     let (device, _) = Device::open(0).expect("open CUDA device 0");
-    let attn = &kernels(0).attention;
+    let attn = &*kernels(0).attention;
     let mut vals_host = vec![bf16::from_f32(0.0); KV_HEADS * CAPACITY * DIM];
     for kv in 0..KV_HEADS {
         for col in 0..DIM {
@@ -1722,7 +1722,7 @@ fn check_fast_split_decode_bf16(
     const SEQ_LEN: usize = 37;
     const CAPACITY: usize = BLOCKS * BLOCK_CAP;
     const FAST_SPLIT_BF16_TOL: f32 = 2e-2;
-    let attn = &kernels(0).attention;
+    let attn = &*kernels(0).attention;
     let q_f32: Vec<f32> = (0..heads * dim)
         .map(|i| {
             let raw = (idx_f32(i % 13) - 6.0) * 0.125;
@@ -1903,7 +1903,7 @@ fn check_append_ragged_case(device: &Device, kind: RaggedCacheKind, use_bf16_inp
         )
         .expect("v_bf16");
 
-    let attn = &kernels(0).attention;
+    let attn = &*kernels(0).attention;
     let plan = RaggedAppendPlan {
         kv_heads: KV_HEADS,
         rows: ROWS,
