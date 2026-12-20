@@ -17,7 +17,7 @@ const NVFP4_HEAD_ALIGN: usize = 64;
 const NVFP4_MAX_HEAD_DIM: usize = 256;
 
 /// The encoding to store: `explicit` when the operator chose one, else NVFP4 when
-/// [`nvfp4_ineligible`] finds nothing against it, else the package default.
+/// nothing rules NVFP4 out for this package and target, else the package default.
 ///
 /// # Errors
 /// Rejects an explicit NVFP4 request the graph or checkpoint cannot serve, and a declared KV
