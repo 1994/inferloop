@@ -594,3 +594,87 @@ fn a_model_context_off_a_power_of_two_funds_a_pool() -> Result<()> {
     )?;
     backend.release_state(state)
 }
+
+#[test]
+fn unfunded_request_pool_envelope_and_fallback_avoid_backend_quarantine() {
+    use crate::executor::admission_pool::{
+        PoolCaptureFallback, effective_pool_envelope, pool_capture_fallback,
+    };
+    assert_eq!(effective_pool_envelope(true, 100, 80), 100);
+    assert_eq!(effective_pool_envelope(true, 80, 100), 100);
+    assert_eq!(effective_pool_envelope(false, 100, 80), 80);
+    assert_eq!(effective_pool_envelope(false, 80, 100), 100);
+
+    assert_eq!(
+        pool_capture_fallback(true, false),
+        PoolCaptureFallback::Fatal
+    );
+    assert_eq!(
+        pool_capture_fallback(true, true),
+        PoolCaptureFallback::Fatal
+    );
+    assert_eq!(
+        pool_capture_fallback(false, true),
+        PoolCaptureFallback::RejectCapacity
+    );
+    assert_eq!(
+        pool_capture_fallback(false, false),
+        PoolCaptureFallback::ContinuePrivate
+    );
+}
+
+/// Reproduces #623 path 1: a stale higher `pool_envelope` approves a request-length retirement,
+/// but post-retirement re-measurement cannot fund the requested pool. Admission must not return
+/// `ErrorCode::Backend` or set `fatal`, and a subsequent short request must keep serving.
+#[test]
+#[ignore = "cuda-model: real CUDA checkpoint; run under safe-run with an explicit fixture"]
+fn unfunded_request_length_pool_restores_serving_without_quarantine() -> Result<()> {
+    let mut backend = fixture()?;
+    backend.capture_funded_pool();
+    assert!(backend.slots.is_some(), "initial pool must be captured");
+    let tight_budget = backend.pool_envelope;
+    backend.budget = tight_budget;
+    let demand = backend.slot_capacity();
+    // Inflate the recorded envelope past live funding so resolve_request_pool approves retirement
+    // while warm_slot_pool_for re-measures real free funding and fails with Ok(None).
+    backend.pool_envelope = tight_budget.saturating_mul(2);
+    let oversized = StateId::new(10)?;
+    match backend.reserve_state_for(oversized, demand, OutputReadout::Logits) {
+        Ok(()) => {
+            backend.release_state(oversized)?;
+        }
+        Err(error) => {
+            assert_ne!(
+                error.code,
+                ErrorCode::Backend,
+                "unfunded pool capture must not return Backend quarantine error: {error}"
+            );
+            assert_eq!(error.code, ErrorCode::Capacity);
+        }
+    }
+    assert!(backend.fatal.is_none(), "executor must not become fatal");
+    assert!(
+        backend.pool_envelope <= tight_budget,
+        "stale pool_envelope should reconcile down to live funding"
+    );
+    let short = StateId::new(11)?;
+    backend.reserve_state_for(short, 64, OutputReadout::Logits)?;
+    let prompt = TokenBuffer::from(vec![1, 2, 3]);
+    step(
+        &mut backend,
+        short,
+        ExecutionInput::Prefill {
+            span: prompt.span(0..prompt.len())?,
+            readout: OutputReadout::Logits,
+        },
+    )?;
+    step(
+        &mut backend,
+        short,
+        ExecutionInput::Decode {
+            token: 4,
+            position: 3,
+        },
+    )?;
+    backend.release_state(short)
+}
