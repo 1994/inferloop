@@ -48,6 +48,11 @@ mod projection_lowering;
 pub(crate) mod prompt_logits;
 pub(crate) mod prompt_scratch;
 pub mod ragged_batch;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "Wired into CudaExecutor in A1-4 (#508)")
+)]
+pub(crate) mod ragged_program;
 mod recurrent;
 mod recurrent_checkpoint;
 mod recurrent_lowering;

@@ -3232,6 +3232,71 @@ fn fatbin_embedding_bf16_matches_reference() {
 
 #[test]
 #[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_embedding_ragged_f32_and_bf16_match_reference() {
+    let vocab = 6usize;
+    let dim = 260usize;
+    let rows = 5usize;
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    let weight: Vec<bf16> = (0..vocab * dim)
+        .map(|i| bf16::from_f32(idx_f32(i % 97).mul_add(0.125, -3.5)))
+        .collect();
+    // [token_id, slot_id, position, role]; role=1 must NOT trigger external override, pos<0 zeroes.
+    let meta: Vec<i32> = vec![
+        3, 0, 0, 0, // prefill row
+        1, 2, 7, 1, // decode row (role == 1)
+        5, 1, 12, 2, // verify row
+        0, -1, -1, -1, // inactive tail row
+        2, 0, -1, 0, // negative pos zeros regardless of token
+    ];
+    let d_weight = device.upload(weight.clone()).expect("weight");
+    let d_meta = device.upload(meta).expect("meta");
+    let d_out_f32 = device.zeros::<f32>(rows * dim).expect("out f32");
+    let d_out_bf16 = device.zeros::<bf16>(rows * dim).expect("out bf16");
+    let plan = EmbeddingBatchPlan {
+        dimension: dim,
+        fields: 4,
+        tile: 256,
+    };
+    run_graph(&device, |rec| {
+        proj.embedding_ragged(
+            rec,
+            &plan,
+            d_out_f32.buffer(),
+            d_weight.bf16_buffer(),
+            d_meta.buffer(),
+        )?;
+        proj.embedding_ragged_bf16(
+            rec,
+            &plan,
+            d_out_bf16.bf16_buffer(),
+            d_weight.bf16_buffer(),
+            d_meta.buffer(),
+        )
+    })
+    .expect("ragged embedding");
+    let got_f32 = device.read(&d_out_f32).expect("read f32");
+    let got_bf16 = device.read(&d_out_bf16).expect("read bf16");
+    let expected_tokens: [Option<usize>; 5] = [Some(3), Some(1), Some(5), None, None];
+    for (row, token) in expected_tokens.iter().enumerate() {
+        for col in 0..dim {
+            let expected = token.map_or(bf16::from_f32(0.0), |tok| weight[tok * dim + col]);
+            assert_eq!(
+                got_bf16[row * dim + col],
+                expected,
+                "bf16 row={row} col={col}"
+            );
+            assert_eq!(
+                got_f32[row * dim + col].to_bits(),
+                f32::from(expected).to_bits(),
+                "f32 row={row} col={col}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_dense_bf16_io_matches_reference() {
     const OUTPUTS: usize = 8;
     const COLUMNS: usize = 32;

@@ -1,0 +1,1683 @@
+//! Multi-bucket ragged CUDA Graph builder and executor over shared pool state.
+//!
+//! Lowers heterogeneous prefill, decode, and verify segments into one static CUDA Graph per
+//! configured token-count bucket, reusing existing batched GEMM, fused `Norm+RoPE`, `FlashInfer`
+//! ragged paged attention, ragged 4-tap convolution, and ragged gated delta kernels.
+use super::arena::ActivationDtype;
+use super::attention_decode;
+use super::attention_mma::ragged::{RaggedBf16Buffers, RaggedBuffers, RaggedDescriptor};
+use super::attention_mma::{Arithmetic, Support, catalog};
+use super::batch::{self, Dispatch32, States};
+use super::batch_projection;
+use super::buffers::{RowMajor, buffer};
+use super::capture::{Capture, CaptureMode, error};
+use super::narrow_kv::{NarrowCaches, NarrowElement};
+use super::norm_rope;
+use super::nvfp4_gemm::{self, QuantPairPlan};
+use super::prefill_projection::{self, DensePlan, MlpPlan, record_fused_norm};
+use super::program::ProgramWeights;
+use super::prompt_scratch::Partials;
+use super::ragged_batch::{
+    INACTIVE_READOUT_ROW, PackedRaggedBuffers, RAGGED_BATCH_INFO_STRIDE, RAGGED_BUCKETS,
+    RAGGED_HEADER_NUM_SEGMENTS, RAGGED_HEADER_TOTAL_CTAS, RAGGED_HEADER_TOTAL_TOKENS,
+    RAGGED_HEADER_WORDS, RAGGED_META_POSITION_OFFSET, RAGGED_META_STRIDE, RaggedGeometry,
+};
+use crate::constants::{
+    AUX_KERNEL_TILE, CONV_HISTORY, CONV_KERNEL_SIZE, KV_BLOCK_TOKENS, MAX_POOL_SLOTS,
+};
+use crate::device::asynchronous::block_on;
+use crate::device::{CudaDevice, PinnedUpload, ReadbackSource, Readbacks, device_error};
+use crate::kernel_source::runtime::{Allocation, Graph};
+use crate::mlp::ProjectionWeight;
+use infer_core::{Error, Result};
+use infer_cuda_kernels::contract::catalog::FLASHINFER_LANE_MULTIPLE;
+use infer_cuda_kernels::contract::{
+    Buffer, EmbeddingBatchPlan, KvBuffers, KvCache, LastRowsKind, LastRowsPlan, Owner,
+    RaggedAppendBf16Buffers, RaggedAppendBuffers, RaggedAppendPlan, RaggedConvBf16Buffers,
+    RaggedConvBuffers, RaggedConvPlan, RaggedDeltaBf16Buffers, RaggedDeltaBuffers, RaggedDeltaPlan,
+    Recording, RopeBf16Buffers, RopeBuffers, RopeMode, RopePlan,
+};
+use infer_ir::{DType, DataflowGraph, TensorNode, TensorOp};
+use std::collections::BTreeSet;
+
+/// Word offset of the two-word active-row header slice (`[max_kv_len, total_tokens]`).
+const ACTIVE_ROWS_OFFSET: usize = 2;
+/// Words consumed by `active_rows`-aware GEMM kernels (`active_rows[1] == total_tokens`).
+const ACTIVE_ROWS_WORDS: usize = 2;
+/// Maximum head dimension supported by `rec_delta_ragged`.
+const MAX_DELTA_HEAD_DIM: usize = 512;
+/// Number of `i32` words needed for `kv_indptr`/`q_indptr` per active segment plus sentinel.
+const INDPTR_SENTINEL: usize = 1;
+/// Number of descriptor arrays packed into one contiguous device allocation.
+const DESCRIPTOR_BUFFER_COUNT: usize = 12;
+/// Expected scale entries (`[1.0, 1.0]`) for unscaled BF16 KV caches.
+const UNIT_SCALE_BITS: u32 = 1.0f32.to_bits();
+/// Required tensor count for 4-tap convolution history state.
+const CONV_STATE_COUNT: usize = CONV_HISTORY;
+/// Expected tensor count for gated delta recurrent state.
+const DELTA_STATE_COUNT: usize = 1;
+/// Required shape rank for per-slot convolution history root tensors (`[slots, channels]`).
+const CONV_ROOT_RANK: usize = 2;
+/// Required shape rank for per-slot gated delta root tensors (`[slots, vh * dim, dim]`).
+const DELTA_ROOT_RANK: usize = 3;
+/// Minimum input count on `TensorOp::Delta` (`[qkv, beta, alpha, decay, bias]`).
+const DELTA_INPUT_COUNT: usize = 5;
+/// Index of the constant decay vector inside `TensorOp::Delta::inputs`.
+const DELTA_DECAY_INPUT: usize = 3;
+/// Index of the constant bias vector inside `TensorOp::Delta::inputs`.
+const DELTA_BIAS_INPUT: usize = 4;
+
+/// Shared pool state bound into a [`RaggedProgram`] at graph capture time.
+pub struct RaggedStateBinding<'a> {
+    /// Total slot capacity in the shared tables and recurrent state roots.
+    pub slots: usize,
+    /// Maximum logical token capacity represented by each slot's page table row.
+    pub capacity: usize,
+    /// Two-axis page table `[slots, capacity / KV_BLOCK_TOKENS]`.
+    pub table_root: RowMajor<'a, i32>,
+    /// Shared paged KV caches keyed by attention state tensor ID.
+    pub kv_caches: &'a NarrowCaches,
+    /// Pooled recurrent root tensors keyed by state tensor ID.
+    pub recurrent_roots: &'a States,
+}
+
+/// Static bucket and capacity configuration for a [`RaggedProgram`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RaggedConfig {
+    /// Strictly increasing non-empty subset of [`RAGGED_BUCKETS`].
+    pub buckets: Vec<usize>,
+    /// Maximum number of active segments in one batch (`1..=binding.slots`).
+    pub max_segments: usize,
+    /// Maximum readout rows emitted in one batch (`1..=max_bucket`).
+    pub max_readouts: usize,
+    /// Maximum total physical KV page references across all active segments.
+    pub max_kv_pages: usize,
+    /// Model hidden width.
+    pub hidden: usize,
+    /// Model vocabulary width.
+    pub vocabulary: usize,
+}
+
+/// Verified attention geometry shared by all attention layers of a ragged graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RaggedAttentionInfo {
+    /// Whether the graph contains at least one attention node.
+    pub has_attention: bool,
+    /// Query heads per KV head (`query_heads / kv_heads`).
+    pub group_size: usize,
+    /// `FlashInfer` query tile width in packed `q * group_size` rows.
+    pub cta_tile_q: usize,
+    /// Maximum `query_heads * head_dim` across all attention nodes.
+    pub max_q_width: usize,
+    /// Maximum `kv_heads * head_dim` across all attention nodes.
+    pub max_kv_width: usize,
+    /// Whether any attention node reads an NVFP4 paged KV cache.
+    pub uses_nvfp4_kv: bool,
+}
+
+/// Contiguous element offset and length inside the single descriptor allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DescriptorSpan {
+    pub offset: usize,
+    pub len: usize,
+}
+
+impl DescriptorSpan {
+    const fn end(self) -> usize {
+        self.offset + self.len
+    }
+}
+
+/// Flat element layout of all 12 ragged descriptor arrays inside one `Allocation<i32>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DescriptorLayout {
+    pub header: DescriptorSpan,
+    pub row_meta: DescriptorSpan,
+    pub batch_info: DescriptorSpan,
+    pub readout_rows: DescriptorSpan,
+    pub q_indptr: DescriptorSpan,
+    pub kv_indptr: DescriptorSpan,
+    pub kv_indices: DescriptorSpan,
+    pub kv_last_page_len: DescriptorSpan,
+    pub kv_len_arr: DescriptorSpan,
+    pub request_indices: DescriptorSpan,
+    pub qo_tile_indices: DescriptorSpan,
+    pub kv_tile_indices: DescriptorSpan,
+    pub max_bucket: usize,
+    pub max_segments: usize,
+    pub max_readouts: usize,
+    pub max_kv_pages: usize,
+    pub max_ctas: usize,
+    pub total_words: usize,
+}
+
+impl DescriptorLayout {
+    /// Compute monotonically packed offsets for all descriptor arrays.
+    ///
+    /// # Errors
+    /// Returns an error if dimensions are invalid or any element count overflows.
+    pub fn new(config: &RaggedConfig, attn: RaggedAttentionInfo) -> Result<Self> {
+        let max_bucket = *config
+            .buckets
+            .last()
+            .ok_or_else(|| Error::invalid("ragged buckets must not be empty"))?;
+        let max_ctas = if attn.has_attention {
+            max_bucket
+                .checked_mul(attn.group_size)
+                .map(|rows| rows.div_ceil(attn.cta_tile_q))
+                .and_then(|tiles| tiles.checked_add(config.max_segments))
+                .ok_or_else(|| Error::invalid("ragged max_ctas overflow"))?
+                .max(1)
+        } else {
+            1
+        };
+        let row_meta_words = max_bucket
+            .checked_mul(RAGGED_META_STRIDE)
+            .and_then(|n| n.checked_add(RAGGED_META_POSITION_OFFSET))
+            .ok_or_else(|| Error::invalid("ragged row_meta overflow"))?;
+        let batch_info_words = config
+            .max_segments
+            .checked_mul(RAGGED_BATCH_INFO_STRIDE)
+            .ok_or_else(|| Error::invalid("ragged batch_info overflow"))?;
+        let indptr_words = config
+            .max_segments
+            .checked_add(INDPTR_SENTINEL)
+            .ok_or_else(|| Error::invalid("ragged indptr overflow"))?;
+        let lengths = [
+            RAGGED_HEADER_WORDS,
+            row_meta_words,
+            batch_info_words,
+            config.max_readouts,
+            indptr_words,
+            indptr_words,
+            config.max_kv_pages.max(1),
+            config.max_segments,
+            config.max_segments,
+            max_ctas,
+            max_ctas,
+            max_ctas,
+        ];
+        let mut cursor = 0usize;
+        let mut spans = [DescriptorSpan { offset: 0, len: 0 }; DESCRIPTOR_BUFFER_COUNT];
+        for (slot, len) in spans.iter_mut().zip(lengths) {
+            *slot = DescriptorSpan {
+                offset: cursor,
+                len,
+            };
+            cursor = cursor
+                .checked_add(len)
+                .ok_or_else(|| Error::invalid("ragged descriptor layout overflow"))?;
+        }
+        Ok(Self {
+            header: spans[0],
+            row_meta: spans[1],
+            batch_info: spans[2],
+            readout_rows: spans[3],
+            q_indptr: spans[4],
+            kv_indptr: spans[5],
+            kv_indices: spans[6],
+            kv_last_page_len: spans[7],
+            kv_len_arr: spans[8],
+            request_indices: spans[9],
+            qo_tile_indices: spans[10],
+            kv_tile_indices: spans[11],
+            max_bucket,
+            max_segments: config.max_segments,
+            max_readouts: config.max_readouts,
+            max_kv_pages: config.max_kv_pages.max(1),
+            max_ctas,
+            total_words: cursor,
+        })
+    }
+}
+
+/// Device views sliced out of the single descriptor allocation.
+struct DeviceDescriptors {
+    storage: Allocation<i32>,
+    layout: DescriptorLayout,
+}
+
+impl DeviceDescriptors {
+    fn allocate(device: &CudaDevice, layout: DescriptorLayout) -> Result<Self> {
+        let storage = device.runtime().zeros(layout.total_words)?;
+        Ok(Self { storage, layout })
+    }
+
+    fn slice(&self, span: DescriptorSpan) -> Result<Buffer<'_, i32>> {
+        self.storage
+            .buffer()
+            .slice(span.offset..span.end())
+            .map_err(error)
+    }
+
+    fn slice_len(&self, span: DescriptorSpan, len: usize) -> Result<Buffer<'_, i32>> {
+        if len > span.len {
+            return Err(error("ragged descriptor slice exceeds capacity"));
+        }
+        self.storage
+            .buffer()
+            .slice(span.offset..span.offset + len)
+            .map_err(error)
+    }
+
+    fn active_rows(&self) -> Result<Buffer<'_, i32>> {
+        let start = self.layout.header.offset + ACTIVE_ROWS_OFFSET;
+        self.storage
+            .buffer()
+            .slice(start..start + ACTIVE_ROWS_WORDS)
+            .map_err(error)
+    }
+
+    fn row_meta(&self, bucket: usize) -> Result<Buffer<'_, i32>> {
+        self.slice_len(self.layout.row_meta, bucket * RAGGED_META_STRIDE)
+    }
+
+    fn rope_meta(&self, bucket: usize) -> Result<Buffer<'_, i32>> {
+        let start = self.layout.row_meta.offset + RAGGED_META_POSITION_OFFSET;
+        let len = bucket * RAGGED_META_STRIDE;
+        if RAGGED_META_POSITION_OFFSET + len > self.layout.row_meta.len {
+            return Err(error("ragged rope_meta slice exceeds capacity"));
+        }
+        self.storage
+            .buffer()
+            .slice(start..start + len)
+            .map_err(error)
+    }
+
+    fn attention_descriptor(&self, bucket: usize) -> Result<RaggedDescriptor<'_>> {
+        Ok(RaggedDescriptor {
+            header: self.slice(self.layout.header)?,
+            row_meta: self.row_meta(bucket)?,
+            q_indptr: self.slice(self.layout.q_indptr)?,
+            kv_indptr: self.slice(self.layout.kv_indptr)?,
+            kv_indices: self.slice(self.layout.kv_indices)?,
+            kv_last_page_len: self.slice(self.layout.kv_last_page_len)?,
+            kv_len_arr: self.slice(self.layout.kv_len_arr)?,
+            request_indices: self.slice(self.layout.request_indices)?,
+            qo_tile_indices: self.slice(self.layout.qo_tile_indices)?,
+            kv_tile_indices: self.slice(self.layout.kv_tile_indices)?,
+        })
+    }
+}
+
+/// Optional F32 bridge scratch when BF16 resident activations attend FP8 or NVFP4 paged KV.
+struct AttentionBridge {
+    query: Allocation<f32>,
+    output: Allocation<f32>,
+}
+
+/// One captured bucket CUDA Graph and its readout capacity.
+struct CapturedBucket {
+    bucket: usize,
+    readouts: usize,
+    graph: Graph,
+}
+
+/// Multi-bucket ragged CUDA Graph program over shared pool KV and recurrent state.
+///
+/// Field drop order is significant: `buckets` (CUDA graphs) are declared first so they destroy
+/// before any device buffer, arena, workspace, or weight owner they reference.
+pub struct RaggedProgram {
+    buckets: Vec<CapturedBucket>,
+    layout: DescriptorLayout,
+    group_size: usize,
+    cta_tile_q: usize,
+    vocabulary: usize,
+    host_staging: Vec<i32>,
+    upload: PinnedUpload<i32>,
+    readbacks: Readbacks,
+    logits: Allocation<f32>,
+    descriptors: DeviceDescriptors,
+    _readout_hidden: Allocation<f32>,
+    _attn_bridge: Option<AttentionBridge>,
+    _mma: Option<Support>,
+    _nvfp4: nvfp4_gemm::Workspace,
+    _partials: Partials,
+    _bucket_arenas: Vec<ActivationArena>,
+    _arena: ActivationArena,
+    _weights: Vec<Owner>,
+}
+
+fn validate_config(config: &RaggedConfig, slots: usize) -> Result<()> {
+    if config.buckets.is_empty()
+        || config.max_segments == 0
+        || config.max_segments > slots
+        || config.max_segments > MAX_POOL_SLOTS
+        || config.max_readouts == 0
+        || config.hidden == 0
+        || config.vocabulary == 0
+    {
+        return Err(Error::invalid("ragged program config bounds invalid"));
+    }
+    let mut prev = 0usize;
+    for &bucket in &config.buckets {
+        if bucket <= prev || !RAGGED_BUCKETS.contains(&bucket) {
+            return Err(Error::invalid(
+                "ragged buckets must be a strictly increasing subset of RAGGED_BUCKETS",
+            ));
+        }
+        prev = bucket;
+    }
+    if config.max_readouts > prev {
+        return Err(Error::invalid(
+            "ragged max_readouts exceeds largest captured bucket",
+        ));
+    }
+    let _ = u32::try_from(config.vocabulary)
+        .map_err(|_| Error::invalid("ragged vocabulary overflows u32"))?;
+    Ok(())
+}
+
+fn attention_tile_config(
+    device: &CudaDevice,
+    element: NarrowElement,
+    head_dim: usize,
+    scales: &[f32; 2],
+) -> Result<(usize, bool)> {
+    match element {
+        NarrowElement::Bf16 => {
+            if catalog::shared_memory_bytes(head_dim).is_none()
+                || !scales.iter().all(|s| s.to_bits() == UNIT_SCALE_BITS)
+            {
+                return Err(Error::unsupported(
+                    "ragged BF16 KV requires d in {64, 128, 256} and unit scales",
+                ));
+            }
+            Ok((
+                usize::try_from(FLASHINFER_LANE_MULTIPLE).map_err(device_error)?,
+                false,
+            ))
+        }
+        NarrowElement::Fp8 | NarrowElement::NvFp4 => {
+            if !device.target().supports_compute(DType::Fp8E4M3) {
+                return Err(Error::unsupported(
+                    "ragged FP8/NVFP4 KV requires FP8 E4M3 MMA support",
+                ));
+            }
+            let Some((tile_q, _, _)) = catalog::fp8_paged_launch_params(head_dim) else {
+                return Err(Error::unsupported(
+                    "ragged FP8/NVFP4 KV requires d in {128, 256}",
+                ));
+            };
+            Ok((
+                usize::try_from(tile_q).map_err(device_error)?,
+                element == NarrowElement::NvFp4,
+            ))
+        }
+        NarrowElement::F16 => Err(Error::unsupported(
+            "ragged attention does not support F16 KV caches",
+        )),
+    }
+}
+
+fn check_attention_node(
+    device: &CudaDevice,
+    node: &TensorNode,
+    weights: &ProgramWeights,
+    binding: &RaggedStateBinding<'_>,
+    info: &mut RaggedAttentionInfo,
+) -> Result<()> {
+    let TensorOp::Attention {
+        query_heads,
+        kv_heads,
+        head_dim,
+        window,
+        bias,
+        sinks,
+        bidirectional,
+        scale,
+        sparse,
+    } = &node.op
+    else {
+        return Ok(());
+    };
+    if bias.is_some() || *sinks || *bidirectional || scale.is_some() || sparse.is_some() {
+        return Err(Error::unsupported(
+            "ragged attention rejects bias, sinks, bidirectional, custom scale, or sparse",
+        ));
+    }
+    let state_id = node
+        .states
+        .first()
+        .ok_or_else(|| Error::unsupported("ragged attention requires a KV state binding"))?;
+    let kv_state = binding
+        .kv_caches
+        .get(state_id)
+        .ok_or_else(|| Error::unsupported("ragged attention requires a shared paged KV cache"))?;
+    let scales = weights
+        .kv_scales
+        .get(state_id)
+        .ok_or_else(|| Error::unsupported("ragged attention requires KV scales"))?;
+    if !catalog::geometry(
+        *query_heads,
+        *kv_heads,
+        *head_dim,
+        FLASHINFER_LANE_MULTIPLE,
+        window.unwrap_or(0),
+    ) {
+        return Err(Error::unsupported("ragged attention geometry unsupported"));
+    }
+    let (cta_tile_q, is_nvfp4) =
+        attention_tile_config(device, kv_state.element(), *head_dim, scales)?;
+    let group_size = query_heads / kv_heads;
+    if info.has_attention && (info.group_size != group_size || info.cta_tile_q != cta_tile_q) {
+        return Err(Error::unsupported(
+            "ragged attention layers must share group_size and cta_tile_q",
+        ));
+    }
+    info.has_attention = true;
+    info.group_size = group_size;
+    info.cta_tile_q = cta_tile_q;
+    info.max_q_width = info.max_q_width.max(*query_heads * *head_dim);
+    info.max_kv_width = info.max_kv_width.max(*kv_heads * *head_dim);
+    info.uses_nvfp4_kv |= is_nvfp4;
+    Ok(())
+}
+
+fn check_conv_node(node: &TensorNode, binding: &RaggedStateBinding<'_>) -> Result<()> {
+    let TensorOp::Conv { channels, kernel } = node.op else {
+        return Ok(());
+    };
+    if kernel != CONV_KERNEL_SIZE {
+        return Err(Error::unsupported("ragged conv requires kernel size 4"));
+    }
+    let state_id = node
+        .states
+        .first()
+        .ok_or_else(|| Error::unsupported("ragged conv requires state binding"))?;
+    let history = binding
+        .recurrent_roots
+        .get(state_id)
+        .ok_or_else(|| Error::unsupported("ragged conv missing root state"))?;
+    if history.len() != CONV_STATE_COUNT {
+        return Err(Error::unsupported("ragged conv requires 3 history tensors"));
+    }
+    for tensor in history {
+        let dims = tensor.dims();
+        if dims.len() != CONV_ROOT_RANK || dims[0] != binding.slots || dims[1] != channels {
+            return Err(Error::unsupported(
+                "ragged conv root tensor must be [slots, channels]",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_delta_node(
+    node: &TensorNode,
+    weights: &ProgramWeights,
+    binding: &RaggedStateBinding<'_>,
+) -> Result<()> {
+    let TensorOp::Delta {
+        key_heads,
+        value_heads,
+        key_dim,
+        value_dim,
+        ..
+    } = node.op
+    else {
+        return Ok(());
+    };
+    if key_heads == 0
+        || value_heads < key_heads
+        || !value_heads.is_multiple_of(key_heads)
+        || key_dim != value_dim
+        || key_dim == 0
+        || key_dim > MAX_DELTA_HEAD_DIM
+    {
+        return Err(Error::unsupported("ragged delta dimensions unsupported"));
+    }
+    if node.inputs.len() < DELTA_INPUT_COUNT
+        || !weights
+            .constants
+            .contains_key(&node.inputs[DELTA_DECAY_INPUT])
+        || !weights
+            .constants
+            .contains_key(&node.inputs[DELTA_BIAS_INPUT])
+    {
+        return Err(Error::unsupported(
+            "ragged delta requires constant decay and bias inputs",
+        ));
+    }
+    let state_id = node
+        .states
+        .first()
+        .ok_or_else(|| Error::unsupported("ragged delta requires state binding"))?;
+    let state = binding
+        .recurrent_roots
+        .get(state_id)
+        .ok_or_else(|| Error::unsupported("ragged delta missing root state"))?;
+    if state.len() != DELTA_STATE_COUNT {
+        return Err(Error::unsupported("ragged delta requires 1 state tensor"));
+    }
+    let dims = state[0].dims();
+    if dims.len() != DELTA_ROOT_RANK
+        || dims[0] != binding.slots
+        || dims[1] != value_heads * key_dim
+        || dims[2] != key_dim
+    {
+        return Err(Error::unsupported(
+            "ragged delta root tensor must be [slots, value_heads * dim, dim]",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate whether `graph` and `weights` can be lowered into a [`RaggedProgram`].
+///
+/// # Errors
+/// Returns `Error::unsupported` for unsupported operators, fusion modes, KV cache layouts, or
+/// mismatched attention/recurrent geometries.
+pub fn check_eligible(
+    device: &CudaDevice,
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+    binding: &RaggedStateBinding<'_>,
+) -> Result<RaggedAttentionInfo> {
+    if weights.fusion.is_some() {
+        return Err(Error::unsupported(
+            "ragged program does not support fused draft weights",
+        ));
+    }
+    if graph.logits.is_none() {
+        return Err(Error::unsupported(
+            "ragged program requires a logits output",
+        ));
+    }
+    if binding.slots == 0
+        || binding.capacity == 0
+        || !binding.capacity.is_multiple_of(KV_BLOCK_TOKENS)
+    {
+        return Err(Error::invalid("ragged state binding dimensions invalid"));
+    }
+    let expected_cols = binding.capacity / KV_BLOCK_TOKENS;
+    if binding.table_root.rows != binding.slots || binding.table_root.columns != expected_cols {
+        return Err(Error::invalid("ragged page table shape mismatch"));
+    }
+    let mut info = RaggedAttentionInfo {
+        has_attention: false,
+        group_size: 1,
+        cta_tile_q: usize::try_from(FLASHINFER_LANE_MULTIPLE).map_err(device_error)?,
+        max_q_width: 0,
+        max_kv_width: 0,
+        uses_nvfp4_kv: false,
+    };
+    for node in &graph.nodes {
+        match &node.op {
+            TensorOp::ShortConv { .. }
+            | TensorOp::DilatedConv { .. }
+            | TensorOp::MediaFeature { .. }
+            | TensorOp::PleEmbed { .. }
+            | TensorOp::PleGate { .. }
+            | TensorOp::HeadClip {
+                log_scale: Some(..),
+                ..
+            } => {
+                return Err(Error::unsupported(
+                    "ragged program does not support this operator",
+                ));
+            }
+            TensorOp::Attention { .. } => {
+                check_attention_node(device, node, weights, binding, &mut info)?;
+            }
+            TensorOp::Conv { .. } => check_conv_node(node, binding)?,
+            TensorOp::Delta { .. } => check_delta_node(node, weights, binding)?,
+            _ => {}
+        }
+    }
+    Ok(info)
+}
+
+fn allocate_partials(
+    device: &CudaDevice,
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+    max_bucket: usize,
+) -> Result<Partials> {
+    let mut widths = BTreeSet::new();
+    for node in &graph.nodes {
+        if node.op != TensorOp::Linear
+            || weights.input_scales.contains_key(&node.inputs[1])
+            || !weights
+                .projections
+                .get(&node.inputs[1])
+                .is_some_and(ProjectionWeight::is_nvfp4)
+        {
+            continue;
+        }
+        let rows = graph
+            .tensors
+            .iter()
+            .find(|tensor| tensor.id == node.outputs[0])
+            .ok_or_else(|| Error::invalid("ragged linear output tensor missing"))?
+            .elements()?;
+        widths.insert(rows);
+    }
+    Partials::allocate(device, widths, max_bucket)
+}
+
+fn copy_span(dst: &mut [i32], span: DescriptorSpan, src: &[i32], label: &str) -> Result<()> {
+    if src.len() > span.len {
+        return Err(Error::invalid(format!(
+            "ragged {label} length {} exceeds capacity {}",
+            src.len(),
+            span.len
+        )));
+    }
+    dst[span.offset..span.offset + src.len()].copy_from_slice(src);
+    Ok(())
+}
+
+fn stage_descriptors(
+    staging: &mut [i32],
+    layout: DescriptorLayout,
+    packed: &PackedRaggedBuffers,
+    bucket_readouts: usize,
+) -> Result<()> {
+    copy_span(staging, layout.header, &packed.header, "header")?;
+    copy_span(staging, layout.row_meta, &packed.row_meta, "row_meta")?;
+    let pad_start = layout.row_meta.offset + packed.row_meta.len();
+    let pad_end = (pad_start + RAGGED_META_POSITION_OFFSET).min(layout.row_meta.end());
+    staging[pad_start..pad_end].fill(0);
+    copy_span(staging, layout.batch_info, &packed.batch_info, "batch_info")?;
+    let readout_fill = &mut staging[layout.readout_rows.offset..layout.readout_rows.end()];
+    readout_fill.fill(INACTIVE_READOUT_ROW);
+    let readout_len = packed.readout_rows.len().min(bucket_readouts);
+    if packed.readout_rows[readout_len..]
+        .iter()
+        .any(|&idx| idx != INACTIVE_READOUT_ROW)
+    {
+        return Err(Error::invalid("ragged readout index beyond bucket cap"));
+    }
+    readout_fill[..readout_len].copy_from_slice(&packed.readout_rows[..readout_len]);
+    copy_span(staging, layout.q_indptr, &packed.q_indptr, "q_indptr")?;
+    copy_span(staging, layout.kv_indptr, &packed.kv_indptr, "kv_indptr")?;
+    copy_span(staging, layout.kv_indices, &packed.kv_indices, "kv_indices")?;
+    copy_span(
+        staging,
+        layout.kv_last_page_len,
+        &packed.kv_last_page_len,
+        "kv_last_page_len",
+    )?;
+    copy_span(staging, layout.kv_len_arr, &packed.kv_len_arr, "kv_len_arr")?;
+    copy_span(
+        staging,
+        layout.request_indices,
+        &packed.request_indices,
+        "request_indices",
+    )?;
+    copy_span(
+        staging,
+        layout.qo_tile_indices,
+        &packed.qo_tile_indices,
+        "qo_tile_indices",
+    )?;
+    copy_span(
+        staging,
+        layout.kv_tile_indices,
+        &packed.kv_tile_indices,
+        "kv_tile_indices",
+    )
+}
+
+/// Shared immutable context while recording one bucket graph.
+struct CaptureContext<'a> {
+    device: &'a CudaDevice,
+    graph: &'a DataflowGraph,
+    weights: &'a ProgramWeights,
+    binding: &'a RaggedStateBinding<'a>,
+    descriptors: &'a DeviceDescriptors,
+    mma: Option<&'a Support>,
+    attn_bridge: Option<&'a AttentionBridge>,
+    partials: &'a Partials,
+    readout_hidden: &'a Allocation<f32>,
+    logits: &'a Allocation<f32>,
+    external_dummy: &'a Allocation<f32>,
+    table_dummy: &'a Allocation<i32>,
+    placeholder_states: &'a mut States,
+    placeholder_fp8: &'a mut NarrowCaches,
+    placeholder_attention: &'a mut attention_decode::Workspace,
+    nvfp4: &'a mut nvfp4_gemm::Workspace,
+    bucket: usize,
+    bucket_readouts: usize,
+    vocabulary: usize,
+}
+
+impl CaptureContext<'_> {
+    fn record_embedding(
+        &self,
+        scope: &Recording<'_>,
+        node: &TensorNode,
+        arena: &ActivationArena,
+    ) -> Result<()> {
+        let weight = self
+            .weights
+            .embeddings
+            .get(&node.inputs[0])
+            .ok_or_else(|| error("ragged embedding weight missing"))?;
+        let slot = arena.slot(node.outputs[0]).map_err(error)?;
+        let elements = arena.get(node.outputs[0]).map_err(error)?.len();
+        let dimension = elements / self.bucket;
+        if elements != self.bucket * dimension {
+            return Err(error("ragged embedding output shape mismatch"));
+        }
+        let plan = EmbeddingBatchPlan {
+            dimension,
+            fields: RAGGED_META_STRIDE,
+            tile: AUX_KERNEL_TILE,
+        };
+        let row_meta = self.descriptors.row_meta(self.bucket)?;
+        if let Ok(output) = arena.activation_bf16(node.outputs[0]) {
+            self.weights
+                .kernels
+                .projection
+                .embedding_ragged_bf16(scope, &plan, output, buffer(weight)?, row_meta)
+                .map_err(error)
+        } else {
+            let output = arena.buffer(slot).map_err(error)?;
+            self.weights
+                .kernels
+                .projection
+                .embedding_ragged(scope, &plan, output, buffer(weight)?, row_meta)
+                .map_err(error)
+        }
+    }
+
+    fn record_rope(
+        &self,
+        scope: &Recording<'_>,
+        node: &TensorNode,
+        arena: &ActivationArena,
+    ) -> Result<()> {
+        let TensorOp::Rope {
+            heads,
+            head_dim,
+            rotary_dim,
+            ..
+        } = node.op
+        else {
+            return Err(error("expected rope node"));
+        };
+        let half = rotary_dim / 2;
+        if heads == 0 || !half.is_power_of_two() || !head_dim.is_multiple_of(half) {
+            return Err(error("unsupported ragged rotary dimensions"));
+        }
+        let frequencies = self
+            .weights
+            .rope_frequencies
+            .get(&node.id)
+            .ok_or_else(|| error("missing ragged rotary frequencies"))?;
+        let slot = arena.slot(node.outputs[0]).map_err(error)?;
+        let memory = arena.memory(slot).map_err(error)?;
+        let elements = self.bucket * heads * head_dim;
+        let plan = RopePlan {
+            mode: RopeMode::Pooled {
+                fields: RAGGED_META_STRIDE,
+            },
+            rows: self.bucket * heads,
+            heads,
+            head_dim,
+            half,
+        };
+        let rope_meta = self.descriptors.rope_meta(self.bucket)?;
+        if memory.dtype() == ActivationDtype::Bf16 {
+            self.weights
+                .kernels
+                .rope
+                .rope_bf16(
+                    scope,
+                    &plan,
+                    RopeBf16Buffers {
+                        out: memory
+                            .buffer_bf16()
+                            .and_then(|out| out.require("ragged bf16 rope output", elements))
+                            .map_err(error)?,
+                        x: arena.activation_bf16(node.inputs[0]).map_err(error)?,
+                        frequencies: buffer(frequencies)?,
+                        axes: None,
+                        metadata: rope_meta,
+                    },
+                )
+                .map_err(error)
+        } else {
+            let out = memory
+                .buffer()
+                .and_then(|out| out.require("ragged rope output", elements))
+                .map_err(error)?;
+            let input = arena.get(node.inputs[0]).map_err(error)?;
+            self.weights
+                .kernels
+                .rope
+                .rope(
+                    scope,
+                    &plan,
+                    RopeBuffers {
+                        out,
+                        x: buffer(&input)?,
+                        frequencies: buffer(frequencies)?,
+                        axes: None,
+                        metadata: rope_meta,
+                    },
+                )
+                .map_err(error)
+        }
+    }
+
+    fn record_attention_append(
+        &self,
+        scope: &Recording<'_>,
+        node: &TensorNode,
+        arena: &ActivationArena,
+        cache: KvCache<'_>,
+        kv_heads: usize,
+    ) -> Result<()> {
+        let row_meta = self.descriptors.row_meta(self.bucket)?;
+        let append_plan = RaggedAppendPlan {
+            kv_heads,
+            rows: self.bucket,
+            block: KV_BLOCK_TOKENS,
+            table_rows: self.binding.slots,
+        };
+        if let Ok(keys) = arena.activation_bf16(node.inputs[1]) {
+            let values = arena.activation_bf16(node.inputs[2]).map_err(error)?;
+            self.weights
+                .kernels
+                .attention
+                .append_ragged_bf16(
+                    scope,
+                    append_plan,
+                    RaggedAppendBf16Buffers {
+                        cache,
+                        keys,
+                        values,
+                        row_meta,
+                        table: self.binding.table_root.buffer,
+                    },
+                )
+                .map_err(error)
+        } else {
+            let keys = arena.activation(node.inputs[1]).map_err(error)?;
+            let values = arena.activation(node.inputs[2]).map_err(error)?;
+            self.weights
+                .kernels
+                .attention
+                .append_ragged(
+                    scope,
+                    append_plan,
+                    RaggedAppendBuffers {
+                        cache,
+                        keys,
+                        values,
+                        row_meta,
+                        table: self.binding.table_root.buffer,
+                    },
+                )
+                .map_err(error)
+        }
+    }
+
+    fn record_attention(
+        &self,
+        scope: &Recording<'_>,
+        node: &TensorNode,
+        arena: &ActivationArena,
+    ) -> Result<()> {
+        let TensorOp::Attention {
+            query_heads,
+            kv_heads,
+            head_dim,
+            window,
+            ..
+        } = node.op
+        else {
+            return Err(error("expected attention node"));
+        };
+        let mma = self
+            .mma
+            .ok_or_else(|| error("ragged MMA support missing"))?;
+        let state_id = node
+            .states
+            .first()
+            .ok_or_else(|| error("ragged attention state missing"))?;
+        let kv_state = self
+            .binding
+            .kv_caches
+            .get(state_id)
+            .ok_or_else(|| error("ragged attention cache missing"))?;
+        let scales = self
+            .weights
+            .kv_scales
+            .get(state_id)
+            .copied()
+            .ok_or_else(|| error("ragged attention scales missing"))?;
+        let cache = kv_state.cache(scales);
+        self.record_attention_append(scope, node, arena, cache, kv_heads)?;
+        let descriptor = self.descriptors.attention_descriptor(self.bucket)?;
+        let win = i32::try_from(window.unwrap_or(0)).map_err(error)?;
+        let shape = (query_heads, kv_heads, head_dim, self.bucket);
+        let out_slot = arena.slot(node.outputs[0]).map_err(error)?;
+        let out_mem = arena.memory(out_slot).map_err(error)?;
+        if out_mem.dtype() == ActivationDtype::Bf16 {
+            let query = arena.activation_bf16(node.inputs[0]).map_err(error)?;
+            let output = out_mem.buffer_bf16().map_err(error)?;
+            if matches!(cache.buffers, KvBuffers::Bf16 { .. }) {
+                return mma.record_ragged_bf16(
+                    scope,
+                    &RaggedBf16Buffers {
+                        output,
+                        query,
+                        cache,
+                        descriptor,
+                    },
+                    shape,
+                    win,
+                );
+            }
+            let bridge = self
+                .attn_bridge
+                .ok_or_else(|| error("ragged attention BF16 bridge missing"))?;
+            let qo_elems = self.bucket * query_heads * head_dim;
+            let q_f32 = bridge.query.buffer().slice(0..qo_elems).map_err(error)?;
+            let o_f32 = bridge.output.buffer().slice(0..qo_elems).map_err(error)?;
+            self.weights
+                .kernels
+                .state
+                .widen_bf16(scope, q_f32, query)
+                .map_err(error)?;
+            mma.record_ragged(
+                scope,
+                &RaggedBuffers {
+                    output: o_f32,
+                    query: q_f32,
+                    cache,
+                    descriptor,
+                },
+                shape,
+                win,
+            )?;
+            self.weights
+                .kernels
+                .projection
+                .narrow_bf16(scope, output, o_f32)
+                .map_err(error)
+        } else {
+            let query = arena.activation(node.inputs[0]).map_err(error)?;
+            let output = out_mem.buffer().map_err(error)?;
+            mma.record_ragged(
+                scope,
+                &RaggedBuffers {
+                    output,
+                    query,
+                    cache,
+                    descriptor,
+                },
+                shape,
+                win,
+            )
+        }
+    }
+
+    fn record_conv(
+        &self,
+        scope: &Recording<'_>,
+        node: &TensorNode,
+        arena: &ActivationArena,
+    ) -> Result<()> {
+        let TensorOp::Conv { channels, .. } = node.op else {
+            return Err(error("expected conv node"));
+        };
+        let state_id = node
+            .states
+            .first()
+            .ok_or_else(|| error("ragged conv state missing"))?;
+        let history = self
+            .binding
+            .recurrent_roots
+            .get(state_id)
+            .ok_or_else(|| error("ragged conv root missing"))?;
+        let [h0, h1, h2] = history.as_slice() else {
+            return Err(error("ragged conv history layout invalid"));
+        };
+        let weight = self
+            .weights
+            .constants
+            .get(&node.inputs[1])
+            .ok_or_else(|| error("ragged conv weight missing"))?;
+        let plan = RaggedConvPlan {
+            channels,
+            rows: self.bucket,
+            slots: self.binding.slots,
+            max_segments: self.descriptors.layout.max_segments,
+        };
+        let header = self.descriptors.slice(self.descriptors.layout.header)?;
+        let row_meta = self.descriptors.row_meta(self.bucket)?;
+        let batch_info = self.descriptors.slice(self.descriptors.layout.batch_info)?;
+        let out_slot = arena.slot(node.outputs[0]).map_err(error)?;
+        let out_mem = arena.memory(out_slot).map_err(error)?;
+        if out_mem.dtype() == ActivationDtype::Bf16 {
+            self.weights
+                .kernels
+                .recurrent
+                .conv_ragged_bf16(
+                    scope,
+                    &plan,
+                    &RaggedConvBf16Buffers {
+                        output: out_mem.buffer_bf16().map_err(error)?,
+                        history: [buffer(h0)?, buffer(h1)?, buffer(h2)?],
+                        input: arena.activation_bf16(node.inputs[0]).map_err(error)?,
+                        weight: buffer(weight)?,
+                        header,
+                        row_meta,
+                        batch_info,
+                    },
+                )
+                .map_err(error)
+        } else {
+            self.weights
+                .kernels
+                .recurrent
+                .conv_ragged(
+                    scope,
+                    &plan,
+                    &RaggedConvBuffers {
+                        output: out_mem.buffer().map_err(error)?,
+                        history: [buffer(h0)?, buffer(h1)?, buffer(h2)?],
+                        input: arena.activation(node.inputs[0]).map_err(error)?,
+                        weight: buffer(weight)?,
+                        header,
+                        row_meta,
+                        batch_info,
+                    },
+                )
+                .map_err(error)
+        }
+    }
+
+    fn record_delta(
+        &self,
+        scope: &Recording<'_>,
+        node: &TensorNode,
+        arena: &ActivationArena,
+    ) -> Result<()> {
+        let TensorOp::Delta {
+            key_heads,
+            value_heads,
+            key_dim,
+            value_order,
+            ..
+        } = node.op
+        else {
+            return Err(error("expected delta node"));
+        };
+        let state_id = node
+            .states
+            .first()
+            .ok_or_else(|| error("ragged delta state missing"))?;
+        let state_root = self
+            .binding
+            .recurrent_roots
+            .get(state_id)
+            .ok_or_else(|| error("ragged delta root missing"))?;
+        let [state] = state_root.as_slice() else {
+            return Err(error("ragged delta state layout invalid"));
+        };
+        let decay = self
+            .weights
+            .constants
+            .get(&node.inputs[DELTA_DECAY_INPUT])
+            .ok_or_else(|| error("ragged delta decay missing"))?;
+        let bias = self
+            .weights
+            .constants
+            .get(&node.inputs[DELTA_BIAS_INPUT])
+            .ok_or_else(|| error("ragged delta bias missing"))?;
+        let plan = RaggedDeltaPlan {
+            key_heads,
+            value_heads,
+            key_run: value_order.key_run(key_heads, value_heads),
+            dim: key_dim,
+            rows: self.bucket,
+            slots: self.binding.slots,
+            max_segments: self.descriptors.layout.max_segments,
+        };
+        let header = self.descriptors.slice(self.descriptors.layout.header)?;
+        let row_meta = self.descriptors.row_meta(self.bucket)?;
+        let batch_info = self.descriptors.slice(self.descriptors.layout.batch_info)?;
+        let out_slot = arena.slot(node.outputs[0]).map_err(error)?;
+        let out_mem = arena.memory(out_slot).map_err(error)?;
+        if out_mem.dtype() == ActivationDtype::Bf16 {
+            self.weights
+                .kernels
+                .recurrent
+                .delta_ragged_bf16(
+                    scope,
+                    &plan,
+                    &RaggedDeltaBf16Buffers {
+                        out: out_mem.buffer_bf16().map_err(error)?,
+                        state: state.buffer(),
+                        qkv: arena.activation_bf16(node.inputs[0]).map_err(error)?,
+                        beta: arena.activation_bf16(node.inputs[1]).map_err(error)?,
+                        alpha: arena.activation_bf16(node.inputs[2]).map_err(error)?,
+                        decay: buffer(decay)?,
+                        bias: buffer(bias)?,
+                        header,
+                        row_meta,
+                        batch_info,
+                    },
+                )
+                .map_err(error)
+        } else {
+            self.weights
+                .kernels
+                .recurrent
+                .delta_ragged(
+                    scope,
+                    &plan,
+                    &RaggedDeltaBuffers {
+                        out: out_mem.buffer().map_err(error)?,
+                        state: state.buffer(),
+                        qkv: arena.activation(node.inputs[0]).map_err(error)?,
+                        beta: arena.activation(node.inputs[1]).map_err(error)?,
+                        alpha: arena.activation(node.inputs[2]).map_err(error)?,
+                        decay: buffer(decay)?,
+                        bias: buffer(bias)?,
+                        header,
+                        row_meta,
+                        batch_info,
+                    },
+                )
+                .map_err(error)
+        }
+    }
+
+    fn record_logits(
+        &mut self,
+        scope: &Recording<'_>,
+        node: &TensorNode,
+        arena: &ActivationArena,
+    ) -> Result<()> {
+        let columns = arena.get(node.inputs[0]).map_err(error)?.len() / self.bucket;
+        let plan = LastRowsPlan {
+            kind: LastRowsKind::Indices,
+            lanes: self.bucket,
+            hidden: columns,
+        };
+        let readout_rows = self
+            .descriptors
+            .slice_len(self.descriptors.layout.readout_rows, self.bucket_readouts)?;
+        let gathered = self
+            .readout_hidden
+            .operand()
+            .slice(0..self.bucket_readouts * columns)
+            .map_err(error)?;
+        if let Ok(input) = arena.activation_bf16(node.inputs[0]) {
+            self.weights
+                .kernels
+                .projection
+                .last_rows_bf16(scope, &plan, gathered, input, readout_rows)
+                .map_err(error)?;
+        } else {
+            let input = arena.get(node.inputs[0]).map_err(error)?;
+            self.weights
+                .kernels
+                .projection
+                .last_rows(scope, &plan, gathered, buffer(&input)?, readout_rows)
+                .map_err(error)?;
+        }
+        let weight = self
+            .weights
+            .projections
+            .get(&node.inputs[1])
+            .ok_or_else(|| error("ragged logits weight missing"))?;
+        let out_slice = self
+            .logits
+            .operand()
+            .slice(0..self.bucket_readouts * self.vocabulary)
+            .map_err(error)?;
+        batch_projection::record_rows(
+            (&self.weights.kernels, scope),
+            self.nvfp4,
+            weight,
+            self.weights.activation_quantization(node.inputs[1]),
+            RowMajor::new(gathered, self.bucket_readouts, columns)?,
+            RowMajor::new(out_slice, self.bucket_readouts, self.vocabulary)?,
+            self.bucket_readouts,
+        )
+    }
+
+    fn record_specialized_node(
+        &mut self,
+        scope: &Recording<'_>,
+        (index, node, is_logits): (usize, &TensorNode, bool),
+        (dense, mlp, skip_through): (&DensePlan, &MlpPlan, &mut Option<usize>),
+        arena: &ActivationArena,
+    ) -> Result<bool> {
+        let rope_meta = self.descriptors.rope_meta(self.bucket)?;
+        if let Some(consumed) =
+            norm_rope::record_ragged(scope, (index, self.graph), arena, self.weights, rope_meta)?
+        {
+            *skip_through = Some(index + consumed - 1);
+            return Ok(true);
+        }
+        if let Some(fused) =
+            mlp.fused_norm((index, &self.graph.nodes), arena, self.weights, self.nvfp4)?
+        {
+            record_fused_norm(scope, fused, self.weights, self.nvfp4)?;
+            if let Some(second) = fused.absorbed_node() {
+                *skip_through = Some(second);
+            }
+            return Ok(true);
+        }
+        if let Some(second) = dense.pair(index) {
+            let paired = &self.graph.nodes[second];
+            let paired_logits = paired
+                .outputs
+                .iter()
+                .any(|id| Some(*id) == self.graph.logits);
+            let profile = self.device.profile().map_err(error)?;
+            if !paired_logits
+                && prefill_projection::record_pair(
+                    scope,
+                    node,
+                    paired,
+                    arena,
+                    (self.weights, profile),
+                )?
+            {
+                *skip_through = Some(second);
+                return Ok(true);
+            }
+        }
+        if dense.narrow(index) {
+            let profile = self.device.profile().map_err(error)?;
+            if prefill_projection::record_narrow(scope, node, arena, (self.weights, profile))? {
+                return Ok(true);
+            }
+        }
+        if is_logits {
+            self.record_logits(scope, node, arena)?;
+            return Ok(true);
+        }
+        let active_rows = Some(self.descriptors.active_rows()?);
+        if let Some(until) = mlp.record_multi_linear(
+            scope,
+            (index, &self.graph.nodes),
+            arena,
+            self.weights,
+            self.nvfp4,
+            active_rows,
+        )? {
+            *skip_through = Some(until);
+            return Ok(true);
+        }
+        mlp.record(
+            scope,
+            (index, &self.graph.nodes),
+            arena,
+            self.weights,
+            self.nvfp4,
+            active_rows,
+        )
+    }
+
+    fn record_node(
+        &mut self,
+        scope: &Recording<'_>,
+        node: &TensorNode,
+        arena: &mut ActivationArena,
+    ) -> Result<()> {
+        let dynamic = !node
+            .inputs
+            .iter()
+            .any(|id| self.weights.constants.contains_key(id));
+        match node.op {
+            TensorOp::Embedding => return self.record_embedding(scope, node, arena),
+            TensorOp::Rope { .. } if dynamic => return self.record_rope(scope, node, arena),
+            TensorOp::Attention { .. } => return self.record_attention(scope, node, arena),
+            TensorOp::Conv { .. } => return self.record_conv(scope, node, arena),
+            TensorOp::Delta { .. } => return self.record_delta(scope, node, arena),
+            _ => {}
+        }
+        match batch::dispatch32(node, self.weights) {
+            Dispatch32::Linear => prefill_projection::record_active(
+                scope,
+                node,
+                arena,
+                self.weights,
+                self.partials,
+                self.nvfp4,
+                None,
+                Some(self.descriptors.active_rows()?),
+            ),
+            Dispatch32::Batched => {
+                let mut no_fusion = None;
+                Capture {
+                    device: self.device,
+                    scope,
+                    arena,
+                    weights: self.weights,
+                    nvfp4: self.nvfp4,
+                    attention: self.placeholder_attention,
+                    states: self.placeholder_states,
+                    fp8_states: self.placeholder_fp8,
+                    metadata: self.descriptors.row_meta(self.bucket)?,
+                    table: buffer(self.table_dummy)?,
+                    external: buffer(self.external_dummy)?,
+                    capacity: self.binding.capacity,
+                    fusion: &mut no_fusion,
+                    mode: CaptureMode::Batched,
+                }
+                .record(node)
+            }
+            Dispatch32::Row => Err(Error::unsupported(
+                "ragged program requires batched or ragged lowering for every node",
+            )),
+        }
+    }
+
+    fn capture_bucket(&mut self, arena: &mut ActivationArena) -> Result<Graph> {
+        let quant_plan = QuantPairPlan::new(self.graph, self.weights);
+        let dense = DensePlan::new(self.graph, self.graph.logits);
+        let mlp = MlpPlan::new(self.graph, self.weights, (arena.lanes(), &*self.nvfp4));
+        mlp.prepare_vendor(self.device, self.graph, self.weights, arena, self.nvfp4)
+            .map_err(device_error)?;
+        self.nvfp4.begin_quant_capture();
+        let result = self.device.tile().capture(|scope| {
+            let mut skip_through = None;
+            for (index, node) in self.graph.nodes.iter().enumerate() {
+                if skip_through.is_some_and(|until| index <= until) || mlp.absorbs(index) {
+                    continue;
+                }
+                let is_logits = node.outputs.iter().any(|id| Some(*id) == self.graph.logits);
+                self.nvfp4.enter_quant_node(index, quant_plan.role(index));
+                if !self.record_specialized_node(
+                    scope,
+                    (index, node, is_logits),
+                    (&dense, &mlp, &mut skip_through),
+                    arena,
+                )? {
+                    self.record_node(scope, node, arena)?;
+                }
+            }
+            Ok(())
+        });
+        self.nvfp4.end_quant_capture();
+        result.map_err(device_error)
+    }
+}
+
+fn allocate_shared_arenas(
+    device: &CudaDevice,
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+    buckets: &[usize],
+    max_bucket: usize,
+) -> Result<(ActivationArena, Vec<ActivationArena>)> {
+    let budget = usize::try_from(device.profile()?.arena_budget_bytes()).map_err(device_error)?;
+    let mut widest = ActivationArena::new_prompt_with_dtype(
+        device,
+        graph,
+        max_bucket,
+        budget,
+        weights.activation_dtype,
+    )?;
+    widest.allocate_bridge(
+        device,
+        ActivationArena::bridge_elements_for(graph, weights, weights.activation_dtype, max_bucket)?,
+    )?;
+    let narrowed = buckets
+        .iter()
+        .map(|&bucket| widest.narrowed(graph, bucket, graph.logits))
+        .collect::<Result<Vec<_>>>()?;
+    Ok((widest, narrowed))
+}
+
+fn allocate_attention_support(
+    device: &CudaDevice,
+    weights: &ProgramWeights,
+    layout: DescriptorLayout,
+    attn: RaggedAttentionInfo,
+) -> Result<(Option<Support>, Option<AttentionBridge>)> {
+    if !attn.has_attention {
+        return Ok((None, None));
+    }
+    let mma_cap = if attn.uses_nvfp4_kv {
+        layout.max_kv_pages * KV_BLOCK_TOKENS
+    } else {
+        KV_BLOCK_TOKENS
+    };
+    let mma = Support::load(
+        device,
+        mma_cap,
+        layout.max_bucket,
+        attn.max_q_width,
+        attn.max_kv_width,
+        Arithmetic::Bf16,
+    )?;
+    let needs_bridge = weights.activation_dtype == ActivationDtype::Bf16
+        && weights.kv_element != NarrowElement::Bf16;
+    let bridge = if needs_bridge {
+        let len = layout
+            .max_bucket
+            .checked_mul(attn.max_q_width)
+            .ok_or_else(|| Error::invalid("ragged attention bridge overflow"))?;
+        Some(AttentionBridge {
+            query: device.runtime().zeros(len)?,
+            output: device.runtime().zeros(len)?,
+        })
+    } else {
+        None
+    };
+    Ok((Some(mma), bridge))
+}
+
+fn allocate_nvfp4_workspace(
+    device: &CudaDevice,
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+    config: &RaggedConfig,
+) -> Result<nvfp4_gemm::Workspace> {
+    let mut widths = Vec::with_capacity(config.buckets.len() * 2 + 1);
+    widths.push(1);
+    for &bucket in &config.buckets {
+        widths.push(bucket);
+        widths.push(config.max_readouts.min(bucket));
+    }
+    let mut nvfp4 = nvfp4_gemm::Workspace::pool(device, graph, weights, &widths)?;
+    for &bucket in &config.buckets {
+        nvfp4.prepare_prompt_rows(device, graph, weights, bucket, false)?;
+    }
+    Ok(nvfp4)
+}
+
+impl RaggedProgram {
+    /// Capture static ragged CUDA Graphs for every bucket in `config.buckets`.
+    ///
+    /// # Errors
+    /// Returns an error if eligibility checks fail, device memory allocation fails, or CUDA
+    /// Graph capture fails.
+    pub fn new(
+        device: &CudaDevice,
+        graph: &DataflowGraph,
+        weights: &ProgramWeights,
+        binding: &RaggedStateBinding<'_>,
+        config: &RaggedConfig,
+    ) -> Result<Self> {
+        validate_config(config, binding.slots)?;
+        let attn = check_eligible(device, graph, weights, binding)?;
+        let layout = DescriptorLayout::new(config, attn)?;
+        let descriptors = DeviceDescriptors::allocate(device, layout)?;
+        let (widest_arena, mut bucket_arenas) =
+            allocate_shared_arenas(device, graph, weights, &config.buckets, layout.max_bucket)?;
+        let mut nvfp4 = allocate_nvfp4_workspace(device, graph, weights, config)?;
+        let partials = allocate_partials(device, graph, weights, layout.max_bucket)?;
+        let (mma, attn_bridge) = allocate_attention_support(device, weights, layout, attn)?;
+        let readout_hidden = device
+            .runtime()
+            .zeros(config.max_readouts * config.hidden)?;
+        let logits = device
+            .runtime()
+            .zeros(config.max_readouts * config.vocabulary)?;
+        let external_dummy = device.runtime().zeros(config.hidden)?;
+        let table_dummy = device.runtime().zeros(binding.capacity / KV_BLOCK_TOKENS)?;
+        let mut placeholder_states = States::new();
+        let mut placeholder_fp8 = NarrowCaches::new();
+        let mut placeholder_attention =
+            attention_decode::Workspace::new(device, graph, binding.capacity)?;
+        let mut buckets = Vec::with_capacity(config.buckets.len());
+        for (&bucket, arena) in config.buckets.iter().zip(bucket_arenas.iter_mut()) {
+            let bucket_readouts = config.max_readouts.min(bucket);
+            let mut ctx = CaptureContext {
+                device,
+                graph,
+                weights,
+                binding,
+                descriptors: &descriptors,
+                mma: mma.as_ref(),
+                attn_bridge: attn_bridge.as_ref(),
+                partials: &partials,
+                readout_hidden: &readout_hidden,
+                logits: &logits,
+                external_dummy: &external_dummy,
+                table_dummy: &table_dummy,
+                placeholder_states: &mut placeholder_states,
+                placeholder_fp8: &mut placeholder_fp8,
+                placeholder_attention: &mut placeholder_attention,
+                nvfp4: &mut nvfp4,
+                bucket,
+                bucket_readouts,
+                vocabulary: config.vocabulary,
+            };
+            buckets.push(CapturedBucket {
+                bucket,
+                readouts: bucket_readouts,
+                graph: ctx.capture_bucket(arena)?,
+            });
+        }
+        let upload = PinnedUpload::single(device, layout.total_words)?;
+        let readbacks = Readbacks::allocated(device, config.max_readouts * config.vocabulary)?;
+        Ok(Self {
+            buckets,
+            layout,
+            group_size: attn.group_size,
+            cta_tile_q: attn.cta_tile_q,
+            vocabulary: config.vocabulary,
+            host_staging: vec![0; layout.total_words],
+            upload,
+            readbacks,
+            logits,
+            descriptors,
+            _readout_hidden: readout_hidden,
+            _attn_bridge: attn_bridge,
+            _mma: mma,
+            _nvfp4: nvfp4,
+            _partials: partials,
+            _bucket_arenas: bucket_arenas,
+            _arena: widest_arena,
+            _weights: weights.owners(),
+        })
+    }
+
+    /// Return the smallest captured bucket holding at least `total_tokens`.
+    #[must_use]
+    pub fn select_bucket(&self, total_tokens: usize) -> Option<usize> {
+        if total_tokens == 0 {
+            return None;
+        }
+        self.buckets
+            .iter()
+            .map(|entry| entry.bucket)
+            .find(|&bucket| bucket >= total_tokens)
+    }
+
+    /// Return the host packing geometry for a captured `bucket`.
+    ///
+    /// # Errors
+    /// Returns an error if `bucket` was not captured by this program.
+    pub fn geometry_for(&self, bucket: usize) -> Result<RaggedGeometry> {
+        let entry = self
+            .buckets
+            .iter()
+            .find(|entry| entry.bucket == bucket)
+            .ok_or_else(|| Error::invalid("ragged bucket not captured"))?;
+        Ok(RaggedGeometry {
+            max_rows: entry.bucket,
+            max_readouts: entry.readouts,
+            page_tokens: KV_BLOCK_TOKENS,
+            vocabulary: u32::try_from(self.vocabulary)
+                .map_err(|_| Error::invalid("ragged vocabulary overflows u32"))?,
+            group_size: self.group_size,
+            cta_tile_q: self.cta_tile_q,
+        })
+    }
+
+    /// Upload descriptors once, replay the matching bucket graph asynchronously, and read back
+    /// active logits.
+    ///
+    /// # Errors
+    /// Returns an error if `packed` violates captured bounds or CUDA execution fails.
+    pub async fn execute_async(
+        &mut self,
+        device: &CudaDevice,
+        packed: &PackedRaggedBuffers,
+    ) -> Result<Vec<f32>> {
+        let total_tokens = usize::try_from(packed.header[RAGGED_HEADER_TOTAL_TOKENS])
+            .map_err(|_| Error::invalid("ragged header total_tokens negative"))?;
+        let num_segments = usize::try_from(packed.header[RAGGED_HEADER_NUM_SEGMENTS])
+            .map_err(|_| Error::invalid("ragged header num_segments negative"))?;
+        let total_ctas = usize::try_from(packed.header[RAGGED_HEADER_TOTAL_CTAS])
+            .map_err(|_| Error::invalid("ragged header total_ctas negative"))?;
+        let bucket = self
+            .select_bucket(total_tokens)
+            .ok_or_else(|| Error::invalid("ragged total_tokens exceeds captured buckets"))?;
+        let entry = self
+            .buckets
+            .iter()
+            .find(|e| e.bucket == bucket)
+            .ok_or_else(|| Error::invariant("ragged bucket lookup failed"))?;
+        if num_segments == 0
+            || num_segments > self.layout.max_segments
+            || total_ctas > self.layout.max_ctas
+            || packed.kv_indices.len() > self.layout.max_kv_pages
+        {
+            return Err(Error::invalid(
+                "ragged descriptor exceeds captured capacity",
+            ));
+        }
+        let active_readouts = packed
+            .segments
+            .iter()
+            .try_fold(0usize, |sum, seg| sum.checked_add(seg.readout_count))
+            .ok_or_else(|| Error::invalid("ragged readout count overflow"))?;
+        if active_readouts > entry.readouts {
+            return Err(Error::invalid("ragged active_readouts exceeds bucket cap"));
+        }
+        stage_descriptors(&mut self.host_staging, self.layout, packed, entry.readouts)?;
+        self.upload
+            .copy(device, &self.descriptors.storage, &self.host_staging)?;
+        let readout_words = active_readouts * self.vocabulary;
+        let source =
+            (readout_words > 0).then(|| ReadbackSource::slice(&self.logits, 0, readout_words));
+        let mut rows = self
+            .readbacks
+            .run_async(device, &entry.graph, None, &[source])
+            .await?;
+        if readout_words == 0 {
+            return Ok(Vec::new());
+        }
+        rows.pop()
+            .ok_or_else(|| Error::invariant("ragged program readback missing"))
+    }
+
+    /// Synchronously execute [`Self::execute_async`].
+    ///
+    /// # Errors
+    /// As [`Self::execute_async`].
+    pub fn execute(
+        &mut self,
+        device: &CudaDevice,
+        packed: &PackedRaggedBuffers,
+    ) -> Result<Vec<f32>> {
+        block_on(self.execute_async(device, packed))
+    }
+}

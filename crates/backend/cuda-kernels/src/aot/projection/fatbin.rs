@@ -32,7 +32,7 @@ use std::sync::{Arc, OnceLock};
 
 const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/projection-ops.fatbin"));
 
-const ENTRIES: [&str; 62] = [
+const ENTRIES: [&str; 64] = [
     "proj_pack_row",
     "proj_unpack_row",
     "proj_pack_three",
@@ -44,6 +44,8 @@ const ENTRIES: [&str; 62] = [
     "proj_embedding_batch",
     "proj_embedding_bf16",
     "proj_embedding_batch_bf16",
+    "proj_embedding_ragged",
+    "proj_embedding_ragged_bf16",
     "proj_last_rows",
     "proj_last_rows_bf16",
     "proj_probe_input",
@@ -2066,6 +2068,114 @@ impl Projection for FatbinProjection {
                 Argument::I32(idx(dimension)?),
                 Argument::I32(idx(fields)?),
                 Argument::I32(i32::from(external.is_some())),
+            ],
+        )
+    }
+
+    fn embedding_ragged(
+        &self,
+        recording: &Recording<'_>,
+        plan: &EmbeddingBatchPlan,
+        out: Buffer<'_, f32>,
+        weight: Buffer<'_, Bf16>,
+        row_meta: Buffer<'_, i32>,
+    ) -> Result<()> {
+        let EmbeddingBatchPlan {
+            dimension,
+            fields,
+            tile,
+        } = *plan;
+        if dimension == 0
+            || tile == 0
+            || fields != METADATA_FIELDS
+            || !out.len().is_multiple_of(dimension)
+            || weight.len() < dimension
+            || !weight.len().is_multiple_of(dimension)
+        {
+            return Err(Error::invalid("embedding_ragged geometry"));
+        }
+        let rows = out.len() / dimension;
+        if rows == 0 {
+            return Err(Error::invalid("embedding_ragged rows must be non-zero"));
+        }
+        require_min(
+            row_meta,
+            "embedding_ragged row_meta",
+            rows * METADATA_FIELDS,
+        )?;
+        recording.retain(out);
+        recording.retain(weight);
+        recording.retain(row_meta);
+        let func = proj_function(self.ordinal, "proj_embedding_ragged")?;
+        let gx = u32_of(dimension.div_ceil(tile))?;
+        let gy = u32_of(rows)?;
+        record_3d(
+            recording,
+            &func,
+            (gx, gy, 1),
+            u32_of(tile)?,
+            false,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(weight),
+                Argument::buffer(row_meta),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(dimension)?),
+            ],
+        )
+    }
+
+    fn embedding_ragged_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &EmbeddingBatchPlan,
+        out: Buffer<'_, Bf16>,
+        weight: Buffer<'_, Bf16>,
+        row_meta: Buffer<'_, i32>,
+    ) -> Result<()> {
+        let EmbeddingBatchPlan {
+            dimension,
+            fields,
+            tile,
+        } = *plan;
+        if dimension == 0
+            || tile == 0
+            || fields != METADATA_FIELDS
+            || !out.len().is_multiple_of(dimension)
+            || weight.len() < dimension
+            || !weight.len().is_multiple_of(dimension)
+        {
+            return Err(Error::invalid("embedding_ragged_bf16 geometry"));
+        }
+        let rows = out.len() / dimension;
+        if rows == 0 {
+            return Err(Error::invalid(
+                "embedding_ragged_bf16 rows must be non-zero",
+            ));
+        }
+        require_min(
+            row_meta,
+            "embedding_ragged_bf16 row_meta",
+            rows * METADATA_FIELDS,
+        )?;
+        recording.retain(out);
+        recording.retain(weight);
+        recording.retain(row_meta);
+        let func = proj_function(self.ordinal, "proj_embedding_ragged_bf16")?;
+        let gx = u32_of(dimension.div_ceil(tile))?;
+        let gy = u32_of(rows)?;
+        record_3d(
+            recording,
+            &func,
+            (gx, gy, 1),
+            u32_of(tile)?,
+            false,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(weight),
+                Argument::buffer(row_meta),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(dimension)?),
             ],
         )
     }
