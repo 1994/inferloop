@@ -277,6 +277,29 @@ fn add_linear(
     Ok(out)
 }
 
+fn add_head_norm(
+    device: &CudaDevice,
+    graph: &mut DataflowGraph,
+    weights: &mut ProgramWeights,
+    ids: &mut IdGen,
+    input: TensorId,
+    width: usize,
+    (slot, salt): (&str, usize),
+) -> Result<TensorId> {
+    let nw = push_weight(graph, ids.next_t(), vec![ATTN_HEAD_DIM], slot)?;
+    let out = push_act(graph, ids.next_t(), width)?;
+    weights
+        .constants
+        .insert(nw, unit_norm(device, ATTN_HEAD_DIM, salt)?);
+    let op = TensorOp::Norm {
+        epsilon: NORM_EPS,
+        offset: NORM_OFFSET,
+        head_dim: ATTN_HEAD_DIM,
+    };
+    push_node(graph, ids.next_o(), op, vec![input, nw], vec![out], vec![])?;
+    Ok(out)
+}
+
 fn add_rope(
     device: &CudaDevice,
     graph: &mut DataflowGraph,
@@ -306,6 +329,37 @@ struct ModelFixture {
     kv_state_ids: Vec<TensorId>,
     conv_state_id: Option<TensorId>,
     delta_state_id: Option<TensorId>,
+}
+
+fn add_qk_norm_rope(
+    device: &CudaDevice,
+    graph: &mut DataflowGraph,
+    weights: &mut ProgramWeights,
+    ids: &mut IdGen,
+    (q_raw, k_raw): (TensorId, TensorId),
+    salt: usize,
+) -> Result<(TensorId, TensorId)> {
+    let q_norm = add_head_norm(
+        device,
+        graph,
+        weights,
+        ids,
+        q_raw,
+        ATTN_Q_WIDTH,
+        ("q_norm", salt),
+    )?;
+    let k_norm = add_head_norm(
+        device,
+        graph,
+        weights,
+        ids,
+        k_raw,
+        ATTN_KV_WIDTH,
+        ("k_norm", salt + 1),
+    )?;
+    let q_rope = add_rope(device, graph, weights, ids, q_norm, ATTN_Q_HEADS)?;
+    let k_rope = add_rope(device, graph, weights, ids, k_norm, ATTN_KV_HEADS)?;
+    Ok((q_rope, k_rope))
 }
 
 fn append_attention_block(
@@ -344,8 +398,7 @@ fn append_attention_block(
         (ATTN_KV_WIDTH, HIDDEN),
         ("wv", salt + 3),
     )?;
-    let q_rope = add_rope(device, graph, weights, ids, q_raw, ATTN_Q_HEADS)?;
-    let k_rope = add_rope(device, graph, weights, ids, k_raw, ATTN_KV_HEADS)?;
+    let (q_rope, k_rope) = add_qk_norm_rope(device, graph, weights, ids, (q_raw, k_raw), salt + 5)?;
     let kv_state = push_state(
         graph,
         ids.next_t(),
