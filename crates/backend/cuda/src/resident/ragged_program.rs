@@ -373,7 +373,7 @@ fn attention_tile_config(
     device: &CudaDevice,
     element: NarrowElement,
     head_dim: usize,
-    scales: &[f32; 2],
+    scales: [f32; 2],
 ) -> Result<(usize, bool)> {
     match element {
         NarrowElement::Bf16 => {
@@ -384,10 +384,7 @@ fn attention_tile_config(
                     "ragged BF16 KV requires d in {64, 128, 256} and unit scales",
                 ));
             }
-            Ok((
-                usize::try_from(FLASHINFER_LANE_MULTIPLE).map_err(device_error)?,
-                false,
-            ))
+            Ok((FLASHINFER_LANE_MULTIPLE, false))
         }
         NarrowElement::Fp8 | NarrowElement::NvFp4 => {
             if !device.target().supports_compute(DType::Fp8E4M3) {
@@ -459,7 +456,7 @@ fn check_attention_node(
         return Err(Error::unsupported("ragged attention geometry unsupported"));
     }
     let (cta_tile_q, is_nvfp4) =
-        attention_tile_config(device, kv_state.element(), *head_dim, scales)?;
+        attention_tile_config(device, kv_state.element(), *head_dim, *scales)?;
     let group_size = query_heads / kv_heads;
     if info.has_attention && (info.group_size != group_size || info.cta_tile_q != cta_tile_q) {
         return Err(Error::unsupported(
@@ -598,7 +595,7 @@ pub fn check_eligible(
     let mut info = RaggedAttentionInfo {
         has_attention: false,
         group_size: 1,
-        cta_tile_q: usize::try_from(FLASHINFER_LANE_MULTIPLE).map_err(device_error)?,
+        cta_tile_q: FLASHINFER_LANE_MULTIPLE,
         max_q_width: 0,
         max_kv_width: 0,
         uses_nvfp4_kv: false,

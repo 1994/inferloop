@@ -150,6 +150,10 @@ pub(super) fn record_prompt(
 /// Record a ragged fused `Norm -> RoPE` run when eligible, returning the number of nodes
 /// consumed. `rope_meta` must point at the position field of each `RAGGED_META_STRIDE` row
 /// metadata entry (`row_meta[RAGGED_META_POSITION_OFFSET..]`).
+#[cfg_attr(
+    not(all(test, feature = "cuda-tile")),
+    expect(dead_code, reason = "Wired into CudaExecutor in A1-4 (#508)")
+)]
 pub(super) fn record_ragged(
     scope: &Recording<'_>,
     (index, graph): (usize, &DataflowGraph),
