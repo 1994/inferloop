@@ -1,7 +1,6 @@
 use crate::{Diagnostic, window::EventPages, window::ObservationWindow};
-use infer_core::{
-    Error, RequestId, Result, event::EventKind, event::ObjectKind, event::SemanticEvent,
-};
+use infer_core::{Error, RequestId, Result};
+use infer_spi::event::{EventKind, ObjectKind, SemanticEvent};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, collections::VecDeque, sync::Arc};
 

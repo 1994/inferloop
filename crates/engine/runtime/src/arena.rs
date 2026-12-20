@@ -1,4 +1,4 @@
-use crate::{Error, Result, StableId};
+use infer_core::{Error, ErrorCode, Result, StableId};
 use std::marker::PhantomData;
 
 /// Bit offset of the slot generation inside a packed arena handle.
@@ -41,9 +41,9 @@ impl<I: StableId, T> Arena<I, T> {
         let mut free = Vec::new();
         slots
             .try_reserve_exact(capacity)
-            .map_err(|e| Error::new(crate::ErrorCode::Capacity, e.to_string()))?;
+            .map_err(|e| Error::new(ErrorCode::Capacity, e.to_string()))?;
         free.try_reserve_exact(capacity)
-            .map_err(|e| Error::new(crate::ErrorCode::Capacity, e.to_string()))?;
+            .map_err(|e| Error::new(ErrorCode::Capacity, e.to_string()))?;
         slots.resize_with(capacity, || Slot {
             generation: 1,
             value: None,
@@ -71,10 +71,7 @@ impl<I: StableId, T> Arena<I, T> {
             index
         } else {
             if self.bounded {
-                return Err(Error::new(
-                    crate::ErrorCode::Capacity,
-                    "fixed arena exhausted",
-                ));
+                return Err(Error::new(ErrorCode::Capacity, "fixed arena exhausted"));
             }
             let index =
                 u32::try_from(self.slots.len()).map_err(|_| Error::invariant("arena exhausted"))?;

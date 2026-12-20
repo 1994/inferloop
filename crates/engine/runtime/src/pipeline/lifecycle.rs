@@ -1,13 +1,13 @@
 //! Cancellation and terminal ownership converge through one finish operation.
-use crate::{CompletedRequest, Engine, EngineOutput, TenantShare, Termination};
+use crate::{CompletedRequest, Engine, EngineOutput, RequestStatus, TenantShare, Termination};
 use infer_core::map::BoundedMap;
 use infer_core::{
-    CancelSource, Error, ErrorCode, FinishReason, RequestId, RequestStage, RequestStatus, Result,
-    SessionId, event::EventKind, event::ObjectKind, event::SemanticEvent,
+    CancelSource, Error, ErrorCode, FinishReason, RequestId, RequestStage, Result, SessionId,
 };
 use infer_ir::{FinishedState, WorkloadOutput};
 use infer_observe::DiagnosticCode;
 use infer_observe::RequestMeasurement;
+use infer_spi::event::{EventKind, ObjectKind, SemanticEvent};
 use infer_spi::{BackendProvider, SchedulingPolicy};
 use std::mem::take;
 use std::sync::Arc;

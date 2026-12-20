@@ -1,6 +1,8 @@
 use super::index;
 use crate::Engine;
-use infer_core::{Error, Result, event::EventKind, event::ObjectKind};
+use crate::RequestStatus;
+use infer_core::{Error, Result};
+use infer_spi::event::{EventKind, ObjectKind};
 use infer_spi::{BackendProvider, SchedulingPolicy};
 use std::mem::take;
 
@@ -73,7 +75,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             r.prefill_target = r.context.len();
             r.preemptions = r.preemptions.saturating_add(1);
             self.preemption_focus = Some(focus);
-            if r.status == infer_core::RequestStatus::Runnable {
+            if r.status == RequestStatus::Runnable {
                 self.refresh_queue(victim)?;
             }
             self.event(

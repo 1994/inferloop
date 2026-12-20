@@ -1,5 +1,5 @@
 use super::super::mask::*;
-use crate::Result;
+use infer_core::Result;
 #[test]
 fn large_masks_preserve_word_boundaries_and_reject_overflow() -> Result<()> {
     let mut mask = Mask::new(8193)?;

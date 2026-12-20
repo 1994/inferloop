@@ -2,8 +2,8 @@
 mod queue;
 
 use self::queue::{WorkQueue, WorkSender};
-use infer_core::placement::ThreadPlacement;
 use infer_core::{Error, ErrorCode, Result};
+use infer_runtime::placement::ThreadPlacement;
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroUsize;
 use std::panic::AssertUnwindSafe;

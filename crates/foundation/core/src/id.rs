@@ -40,8 +40,6 @@ macro_rules! ids {
 ids!(
     RequestId,
     OwnerId,
-    RequestHandle,
-    BatchHandle,
     SessionId,
     MediaId,
     ModelId,
@@ -54,9 +52,7 @@ ids!(
     OpId,
     KernelId,
     DeviceId,
-    AllocationId,
     SnapshotId,
-    ExperimentId,
     ProviderId,
     TensorId,
     StageId

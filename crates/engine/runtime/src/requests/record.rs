@@ -1,8 +1,9 @@
 //! Request-owned state and its immutable scheduling projection.
 use crate::CompletedRequest;
+use crate::RequestStatus;
 use crate::pipeline::scheduling::prefix_flight::PrefixAnchor;
 use infer_core::credits::CreditLease;
-use infer_core::{CancelSource, ErrorCode, FinishReason, RequestStage, RequestStatus, StateId};
+use infer_core::{CancelSource, ErrorCode, FinishReason, RequestStage, StateId};
 use infer_ir::{AdmissionDecision, CanonicalRequest, ModelOutput, WorkloadPlan};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;

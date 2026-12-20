@@ -4,14 +4,9 @@ pub mod plans;
 pub mod storage;
 use crate::RuntimeConfig;
 use crate::constants::MAX_POLL_INTERVAL_US;
-use infer_core::event::CpuStage;
-use infer_core::event::EventKind;
-use infer_core::event::ObjectKind;
-use infer_core::event::SemanticEvent;
-use infer_core::placement::PlacementPair;
-use infer_core::placement::PlacementReport;
-use infer_core::placement::ThreadPlacement;
+use crate::placement::{PlacementPair, PlacementReport, ThreadPlacement};
 use infer_core::{Error, Result};
+use infer_spi::event::{CpuStage, EventKind, ObjectKind, SemanticEvent};
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 

@@ -4,7 +4,7 @@ use super::ThreadPlacement;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::native;
 use crate::constants::MAX_TOPOLOGY_CPUS;
-use crate::{Error, Result};
+use infer_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
 use std::fs::read_to_string;

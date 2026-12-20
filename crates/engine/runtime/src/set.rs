@@ -1,5 +1,5 @@
 //! Fixed-capacity membership without allocation on insertion/removal.
-use crate::{Result, map::BoundedMap};
+use infer_core::{Result, map::BoundedMap};
 use std::hash::Hash;
 #[derive(Clone)]
 pub struct BoundedSet<K> {
@@ -12,10 +12,6 @@ impl<K: Eq + Hash> BoundedSet<K> {
         Ok(Self {
             entries: BoundedMap::new(capacity)?,
         })
-    }
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.entries.len()
     }
     #[must_use]
     pub const fn is_empty(&self) -> bool {

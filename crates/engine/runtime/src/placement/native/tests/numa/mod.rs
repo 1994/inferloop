@@ -1,10 +1,8 @@
 mod memory;
 
 use super::super::numa::*;
-use crate::{
-    Error, Result,
-    placement::{CpuTopology, NumaPolicy, ThreadPlacement},
-};
+use crate::placement::{CpuTopology, NumaPolicy, ThreadPlacement};
+use infer_core::{Error, Result};
 use std::sync::mpsc::channel;
 fn identity(policy: &Policy) -> (i32, Vec<usize>) {
     (

@@ -1,5 +1,6 @@
 use crate::Engine;
-use infer_core::{Error, RequestStatus, Result};
+use crate::RequestStatus;
+use infer_core::{Error, Result};
 use infer_ir::{DeferReason, SchedulingDecision};
 use infer_spi::{BackendProvider, SchedulingPolicy};
 

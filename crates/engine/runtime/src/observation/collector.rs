@@ -1,6 +1,7 @@
 //! Retention, parent lifetimes and export barriers belong to one bounded collector owner.
-use infer_core::{Error, ErrorCode, Result, event::EventReader};
+use infer_core::{Error, ErrorCode, Result};
 use infer_observe::{Diagnostic, ObservationStore, ObservationWindow, trace::TraceContext};
+use infer_spi::event::EventReader;
 use std::thread::Builder;
 use std::thread::Thread;
 use std::thread::park;

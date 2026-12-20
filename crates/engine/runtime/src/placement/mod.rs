@@ -8,7 +8,7 @@ mod native;
 #[cfg(test)]
 mod tests;
 mod topology;
-use crate::{Error, ErrorCode, Result};
+use infer_core::{Error, ErrorCode, Result};
 use serde::{Deserialize, Serialize};
 use std::sync::mpsc::sync_channel;
 use std::thread::Builder;

@@ -7,6 +7,7 @@ pub const SPI_VERSION: u32 = 1;
 mod backend;
 mod constraint;
 mod cost;
+pub mod event;
 mod extensions;
 mod features;
 mod generation;
@@ -44,7 +45,10 @@ pub use resource::{
 };
 pub use scheduling::{AdmissionPolicy, PlanningContext, SchedulingPolicy};
 pub use state::{
-    LocalOnlyTransfer, SequenceStateProvider, StateStorageProvider, StateTransferProvider,
-    TransferTicket,
+    AllocationId, LocalOnlyTransfer, SequenceStateProvider, StateStorageProvider,
+    StateTransferProvider, TransferTicket,
 };
 pub use workload::WorkloadProvider;
+
+#[cfg(test)]
+mod tests;

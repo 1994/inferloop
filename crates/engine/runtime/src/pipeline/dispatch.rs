@@ -1,13 +1,14 @@
 //! The dispatch transaction separates planner output, reservation, and executor ownership.
 use super::decides_sampled_tokens;
+use crate::RequestStatus;
 use crate::stages::decode::prepare;
 use crate::stages::prefill::prepare as prefill_prepare;
 use crate::stages::worker::OutputWorker;
 use crate::{Engine, EngineOutput, InFlight};
-use infer_core::event::CpuStage;
-use infer_core::{Error, RequestStatus, Result, event::EventKind, event::ObjectKind};
+use infer_core::{Error, Result};
 use infer_ir::{CostQuery, ExecutionRole, ExecutionTask, ReadyWork, StepPlan};
 use infer_observe::DiagnosticCode;
+use infer_spi::event::{CpuStage, EventKind, ObjectKind};
 use infer_spi::{BackendProvider, SchedulingPolicy};
 use std::sync::Arc;
 use std::time::Instant;

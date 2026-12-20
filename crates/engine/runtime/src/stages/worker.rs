@@ -1,6 +1,6 @@
 //! Persistent completion cells and reader-counted leases bound compute, CPU work and acknowledgements.
 use super::{output::OutputAcknowledgement, output::OutputJob};
-use infer_core::placement::ThreadPlacement;
+use crate::placement::ThreadPlacement;
 use infer_core::{Error, ErrorCode, Result};
 use infer_spi::WorkloadProvider;
 use std::panic::AssertUnwindSafe;

@@ -1744,8 +1744,6 @@ name = "infer-core"
 version = "0.1.0"
 dependencies = [
  "ahash",
- "libc",
- "rtrb",
  "serde",
  "serde_json",
  "tracing",
@@ -1996,6 +1994,7 @@ version = "0.1.0"
 dependencies = [
  "infer-core",
  "infer-ir",
+ "infer-spi",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -2050,6 +2049,7 @@ dependencies = [
  "infer-state",
  "infer-test-support",
  "infer-workloads",
+ "libc",
  "serde",
  "serde_json",
  "tracing",
@@ -2100,6 +2100,7 @@ version = "0.1.0"
 dependencies = [
  "infer-core",
  "infer-ir",
+ "rtrb",
  "serde",
 ]
 

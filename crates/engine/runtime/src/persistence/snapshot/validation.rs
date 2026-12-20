@@ -1,7 +1,8 @@
 //! Validation responsibilities.
 use super::{Engine, RequestRecord, RuntimeSnapshot, validate_active_record};
+use crate::RequestStatus;
 use crate::preparation::validate_plan;
-use infer_core::{Error, RequestId, RequestStatus, Result};
+use infer_core::{Error, RequestId, Result};
 use infer_ir::RequestInput;
 use infer_scheduler::CostAwarePolicy;
 use infer_spi::{

@@ -1,5 +1,5 @@
 use super::super::{PlacementReport, ThreadPlacement, ThreadQos};
-use crate::{Error, Result};
+use infer_core::{Error, Result};
 use std::thread::available_parallelism;
 
 /// Darwin `QOS_CLASS_UTILITY` class passed to `pthread_set_qos_class_self_np`.

@@ -1,7 +1,8 @@
 //! At most one provisional plan overlaps the current compute flight. Publication revalidates it.
 use super::index::ReadyWindow;
+use crate::RequestStatus;
 use crate::{Engine, EngineOutput};
-use infer_core::{Error, RequestStatus, Result};
+use infer_core::{Error, Result};
 use infer_ir::SchedulingDecision;
 use infer_spi::{BackendProvider, SchedulingPolicy};
 use std::mem::take;

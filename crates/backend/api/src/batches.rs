@@ -1,12 +1,56 @@
 //! Generation-checked sealed batches. Rings carry handles; work storage stays in its slot.
 use crate::constants::HANDLE_GENERATION_SHIFT;
 use crate::{MAX_SUBMISSION_BATCH, SubmissionDescriptor};
-use infer_core::{BatchHandle, Error, ErrorCode, OwnerId, Result, new_owner_id};
+use infer_core::{Error, ErrorCode, OwnerId, Result, StableId, new_owner_id};
 use infer_ir::{ExecutionTask, OutputReadout, Pooling, StepPlan};
+use std::fmt;
+use std::num::NonZeroU64;
 use std::{
     sync::Arc, sync::Mutex, sync::atomic::AtomicBool, sync::atomic::AtomicU8,
     sync::atomic::AtomicU32, sync::atomic::Ordering,
 };
+
+/// Packed slot index and generation identifying a sealed batch inside a [`BatchArena`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BatchHandle(NonZeroU64);
+
+impl BatchHandle {
+    pub const ONE: Self = Self(NonZeroU64::MIN);
+
+    /// # Errors
+    /// Returns an invalid-input error when `raw` is zero.
+    pub fn new(raw: u64) -> Result<Self> {
+        Self::from_raw(raw)
+    }
+
+    #[must_use]
+    pub const fn from_nonzero(raw: NonZeroU64) -> Self {
+        Self(raw)
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+impl StableId for BatchHandle {
+    fn from_raw(raw: u64) -> Result<Self> {
+        NonZeroU64::new(raw)
+            .map(Self)
+            .ok_or_else(|| Error::invalid("IDs must be nonzero"))
+    }
+
+    fn raw(self) -> u64 {
+        self.get()
+    }
+}
+
+impl fmt::Display for BatchHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
 
 /// A generation is local to a pool. The owner identity rejects handles from another pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

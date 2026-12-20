@@ -1,7 +1,7 @@
 use crate::constants::MICROSECONDS_PER_SECOND;
 use crate::{LATENCY_BOUNDS_US, LatencyHistogram, ObservationStore, RuntimeMetrics};
-use infer_core::event::EventKind;
 use infer_core::{CancelSource, ErrorCode};
+use infer_spi::event::EventKind;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]

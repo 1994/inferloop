@@ -1,10 +1,10 @@
 use infer_test_support::fixtures as support;
 
-use infer_core::event::CpuStage;
 use infer_core::{Error, ErrorCode, ModelId, RequestId, Result};
 use infer_ir::{CanonicalRequest, PrecisionPlan, WorkloadOutput};
 use infer_kernel_api::KernelRegistry;
 use infer_runtime::{Engine, EngineOutput, RuntimeConfig};
+use infer_spi::event::CpuStage;
 
 fn engine(config: RuntimeConfig) -> Result<Engine<support::ProtocolBackend>> {
     let ir = support::model(ModelId::ONE);

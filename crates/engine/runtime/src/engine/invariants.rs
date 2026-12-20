@@ -1,6 +1,8 @@
 //! Invariants responsibilities.
 use super::Engine;
-use infer_core::{Error, RequestId, RequestStatus, Result, event::EventKind, event::ObjectKind};
+use crate::RequestStatus;
+use infer_core::{Error, RequestId, Result};
+use infer_spi::event::{EventKind, ObjectKind};
 use infer_spi::{BackendProvider, SchedulingPolicy};
 use std::collections::BTreeSet;
 

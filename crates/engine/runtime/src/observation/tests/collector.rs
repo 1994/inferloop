@@ -1,7 +1,7 @@
 use super::super::collector::*;
 use infer_core::Result;
-use infer_core::event::{EventKind, ObjectKind, SemanticEvent, event_ring};
 use infer_observe::{ObservationStore, trace::TraceContext};
+use infer_spi::event::{EventKind, ObjectKind, SemanticEvent, event_ring};
 use std::sync::atomic::Ordering;
 fn event(id: u64) -> SemanticEvent {
     SemanticEvent {

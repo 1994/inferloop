@@ -1,10 +1,7 @@
 use super::linux;
 use super::mask::Mask;
-use crate::placement::topology::allowed_nodes;
-use crate::{
-    Error, Result,
-    placement::{NumaPolicy, parse_cpu_list},
-};
+use crate::placement::{NumaPolicy, parse_cpu_list, topology::allowed_nodes};
+use infer_core::{Error, Result};
 use std::fs::read_to_string;
 use std::ptr::null;
 pub(super) struct Policy {

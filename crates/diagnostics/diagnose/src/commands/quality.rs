@@ -1,10 +1,10 @@
 use super::{NoParams, add, object};
 use crate::constants::MAX_BENCHMARK_REQUESTS;
 use crate::{
-    AgentBackend, AgentContext, experiment, experiment::BenchmarkPlan, experiment::ExperimentPlan,
-    registry::CommandEffect, registry::CommandRegistry,
+    AgentBackend, AgentContext, experiment, experiment::BenchmarkPlan, experiment::ExperimentId,
+    experiment::ExperimentPlan, registry::CommandEffect, registry::CommandRegistry,
 };
-use infer_core::{Error, ErrorCode, ExperimentId, Result};
+use infer_core::{Error, ErrorCode, Result};
 use infer_quality::BenchmarkReport;
 use serde::Deserialize;
 use serde_json::{Value, json};

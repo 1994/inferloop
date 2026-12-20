@@ -1,16 +1,64 @@
 //! Fixed generational cold slots, hot `SoA` columns, and coalesced request mutations.
+mod lifecycle;
 pub mod record;
 mod tenant;
+use crate::arena::Arena;
 use infer_core::{
-    Error, ErrorCode, ProgramId, RequestHandle, RequestId, RequestStatus, Result, StateId, StepId,
-    arena::Arena, map::BoundedMap,
+    Error, ErrorCode, ProgramId, RequestId, Result, StableId, StateId, StepId, map::BoundedMap,
 };
 use infer_ir::{ExecutionRole, Workload};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::mem::take;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
+pub use lifecycle::{RequestStatus, WaitReason};
 pub use record::{PrefixCut, RequestRecord, Termination, TokenContext};
+
+/// Local generational handle into `RequestArena`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RequestHandle(NonZeroU64);
+
+impl RequestHandle {
+    pub const ONE: Self = Self(NonZeroU64::MIN);
+
+    /// # Errors
+    /// Returns an invalid-input error when `raw` is zero.
+    pub fn new(raw: u64) -> Result<Self> {
+        Self::from_raw(raw)
+    }
+
+    #[must_use]
+    pub const fn from_nonzero(raw: NonZeroU64) -> Self {
+        Self(raw)
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+impl StableId for RequestHandle {
+    fn from_raw(raw: u64) -> Result<Self> {
+        NonZeroU64::new(raw)
+            .map(Self)
+            .ok_or_else(|| Error::invalid("IDs must be nonzero"))
+    }
+
+    fn raw(self) -> u64 {
+        self.get()
+    }
+}
+
+impl fmt::Display for RequestHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotStatus {

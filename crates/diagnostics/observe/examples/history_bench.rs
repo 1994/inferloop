@@ -1,6 +1,7 @@
 //! Isolated history handoff cost; exporters and engine throughput are excluded.
-use infer_core::{Result, event::EventKind, event::ObjectKind, event::SemanticEvent};
+use infer_core::Result;
 use infer_observe::ObservationStore;
+use infer_spi::event::{EventKind, ObjectKind, SemanticEvent};
 use std::{hint::black_box, time::Instant};
 
 fn run(capacity: usize) -> Result<()> {

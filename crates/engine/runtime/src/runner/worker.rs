@@ -1,5 +1,5 @@
 use super::{Completion, Shared};
-use infer_core::set::BoundedSet;
+use crate::set::BoundedSet;
 use infer_core::{Error, Result, StateId};
 use infer_gpu_api::BatchLease;
 use infer_ir::{ExecutionProgram, FinishedState};

@@ -1,14 +1,15 @@
 //! Completed executor output is validated before committing cursors or producing client output.
+use crate::RequestStatus;
 use crate::stages::decode::commit;
 use crate::stages::prefill::commit as prefill_commit;
 use crate::{Engine, EngineOutput, InFlight, stages::output::ProcessedOutput};
-use infer_core::event::CpuStage;
-use infer_core::{Error, FinishReason, RequestStatus, Result, event::EventKind, event::ObjectKind};
+use infer_core::{Error, FinishReason, Result};
 use infer_ir::{
     CostObservation, ExecutionRole, ModelOutput, PlannedWork, StepPlan, TaskOutput, Workload,
     WorkloadOutput,
 };
 use infer_observe::DiagnosticCode;
+use infer_spi::event::{CpuStage, EventKind, ObjectKind};
 use infer_spi::{BackendProvider, SchedulingPolicy};
 use std::mem::replace;
 use std::mem::take as mem_take;

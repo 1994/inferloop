@@ -3,6 +3,7 @@ use super::history;
 use super::plans;
 use crate::persistence::checkpoint::CheckpointFlight;
 use crate::pipeline::dispatch::PreparedDispatch;
+use crate::placement::PlacementReport;
 use crate::stages::output::OutputJob;
 use crate::{
     RuntimeConfig, pipeline::scheduling::index::ReadyIndex,
@@ -10,7 +11,6 @@ use crate::{
     requests::RequestArena,
 };
 use infer_core::credits::CreditPool;
-use infer_core::placement::PlacementReport;
 use infer_core::{Error, ErrorCode, ProgramId, RequestId, Result};
 use infer_ir::{BackendKind, CostEstimate, CostQuery, ExecutionRole};
 

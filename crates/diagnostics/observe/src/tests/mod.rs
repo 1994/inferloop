@@ -1,8 +1,8 @@
 mod device;
 
 use super::*;
-use infer_core::event::event_ring;
-use infer_core::{RequestId, Result, event::EventKind, event::ObjectKind, event::SemanticEvent};
+use infer_core::{RequestId, Result};
+use infer_spi::event::{EventKind, ObjectKind, SemanticEvent, event_ring};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
@@ -246,7 +246,7 @@ fn finish_causes_count_by_cancel_source_and_error_code() {
 
 #[test]
 fn coalesce_metrics_record_resumes_fallbacks_and_export_prometheus() {
-    use infer_core::event::{COALESCE_OUTCOME_FALLBACK, COALESCE_OUTCOME_RESUMED};
+    use infer_spi::event::{COALESCE_OUTCOME_FALLBACK, COALESCE_OUTCOME_RESUMED};
     let mut metrics = RuntimeMetrics::default();
     metrics.record(&SemanticEvent {
         timestamp_us: 100,

@@ -1,6 +1,6 @@
 //! Dynamically sized Linux bitmaps; never truncate a large host to `cpu_set_t`'s 1024 bits.
 use crate::constants::MAX_TOPOLOGY_CPUS;
-use crate::{Error, Result};
+use infer_core::{Error, Result};
 use libc::c_ulong;
 #[derive(Clone)]
 pub(super) struct Mask(Vec<c_ulong>);
