@@ -349,7 +349,7 @@ fn append_attention_block(
     let kv_state = push_state(
         graph,
         ids.next_t(),
-        vec![ATTN_KV_HEADS, ATTN_HEAD_DIM],
+        vec![SEQ_CAPACITY, ATTN_KV_WIDTH],
         StateKind::AttentionKv,
     )?;
     weights.kv_scales.insert(kv_state, scales);
