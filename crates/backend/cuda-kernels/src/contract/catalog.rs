@@ -61,18 +61,28 @@ pub const VECTOR_LANES: &[usize] = &[256];
 /// Phases a sparse attention node runs in.
 const SPARSE_PHASES: Phases = Phases::of(&[Phase::Prefill, Phase::Decode, Phase::Verify]);
 /// KV encodings the BF16 `FlashInfer` prefill serves: BF16 directly, F32 and FP8 through a
-/// gather bridge.
+/// gather bridge, and NVFP4 staged as FP8 pages where the device has FP8 tensor cores.
 const FLASHINFER_BF16_KV: &[KvCacheEncoding] = &[
     KvCacheEncoding::F32,
     KvCacheEncoding::Bf16,
     KvCacheEncoding::Fp8E4m3,
+    KvCacheEncoding::NvFp4,
 ];
-/// Every paged KV encoding; the canonical paged attention reads each natively.
+/// The scalar paged KV encodings; the paged sparse kernel reads each natively.
 const PAGED_KV: &[KvCacheEncoding] = &[
     KvCacheEncoding::F32,
     KvCacheEncoding::F16,
     KvCacheEncoding::Bf16,
     KvCacheEncoding::Fp8E4m3,
+];
+/// Every paged KV encoding, block-quantized NVFP4 included; the canonical dense paged
+/// attention reads each natively.
+const DENSE_PAGED_KV: &[KvCacheEncoding] = &[
+    KvCacheEncoding::F32,
+    KvCacheEncoding::F16,
+    KvCacheEncoding::Bf16,
+    KvCacheEncoding::Fp8E4m3,
+    KvCacheEncoding::NvFp4,
 ];
 /// The only head width the `FlashInfer` QSA kernel is instantiated for.
 pub const QSA_HEAD_DIM: usize = 256;
@@ -367,7 +377,7 @@ pub const ATTENTION_PREFILL_CANONICAL: KernelCell = KernelCell::new(
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
 )
 .serves(PREFILL, CANONICAL_PROFILES)
-.reads_kv(PAGED_KV)
+.reads_kv(DENSE_PAGED_KV)
 .accepts(CANONICAL_GEOMETRY);
 
 /// Paged split-KV decode, one row per sequence or per lane of a lane batch.
@@ -382,7 +392,7 @@ pub const ATTENTION_DECODE_SPLIT_KV: KernelCell = KernelCell::new(
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
 )
 .serves(DECODE, CANONICAL_PROFILES)
-.reads_kv(PAGED_KV)
+.reads_kv(DENSE_PAGED_KV)
 .accepts(CANONICAL_GEOMETRY)
 .allocates(DECODE_PARTIALS);
 
@@ -398,7 +408,7 @@ pub const ATTENTION_VERIFY_GROUPED: KernelCell = KernelCell::new(
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
 )
 .serves(VERIFY, CANONICAL_PROFILES)
-.reads_kv(PAGED_KV)
+.reads_kv(DENSE_PAGED_KV)
 .accepts(CellGeometry {
     lanes: DimSet::OneOf(&[VERIFY_LANES]),
     query_group: DimSet::UpTo(STACKED_LANE_ROWS),
