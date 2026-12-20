@@ -25,6 +25,7 @@ pub(super) type PhaseRecords = Arc<Mutex<Vec<(&'static str, Duration)>>>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ExecutionPhase {
     PrefillBurst,
+    RaggedBatch,
     PrefillChunk,
     /// One private-program token whose greedy choice the device selects.
     SelectedStep,
@@ -46,6 +47,7 @@ impl ExecutionPhase {
     pub(super) const fn label(self) -> &'static str {
         match self {
             Self::PrefillBurst => "prefill_burst",
+            Self::RaggedBatch => "ragged_batch",
             Self::PrefillChunk => "prefill_chunk",
             Self::SelectedStep => "selected_step",
             Self::PrefillStep => "prefill_step",
@@ -63,7 +65,7 @@ impl ExecutionPhase {
     /// The phase its device time is reported under.
     pub(super) const fn timed(self) -> TimedPhase {
         match self {
-            Self::PrefillBurst | Self::PrefillChunk => TimedPhase::Prefill,
+            Self::PrefillBurst | Self::RaggedBatch | Self::PrefillChunk => TimedPhase::Prefill,
             Self::SelectedStep | Self::PrefillStep | Self::SlotDecode => TimedPhase::Decode,
             Self::DraftPropose | Self::DraftIngest | Self::PrimeDraft | Self::PrimeReadback => {
                 TimedPhase::Draft

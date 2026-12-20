@@ -52,7 +52,11 @@ const MAX_SEGMENTS_PER_PROMPT: usize = 4;
 /// cadence or at the request's prefix boundary, and always on whole KV blocks. A boundary
 /// inside the chunk qualifies only for a sequence whose state is all positional, so the rows
 /// before it are its whole state there.
-fn reusable_prefix(state: &Sequence, task: &ExecutionTask, inside: bool) -> Option<usize> {
+pub(super) fn reusable_prefix(
+    state: &Sequence,
+    task: &ExecutionTask,
+    inside: bool,
+) -> Option<usize> {
     if state.poisoned
         || !is_compact_readout(state.readout)
         || !matches!(
@@ -288,10 +292,10 @@ pub(super) struct PoolPlan {
 }
 
 /// Prefix snapshot queued during step execution with its follower-attach pin and session intent.
-struct PendingSnapshot {
-    snapshot: prefix::CachedPrefix,
-    coalesce_pin: bool,
-    session: Option<SessionId>,
+pub(super) struct PendingSnapshot {
+    pub(super) snapshot: prefix::CachedPrefix,
+    pub(super) coalesce_pin: bool,
+    pub(super) session: Option<SessionId>,
 }
 
 impl CudaExecutor {
@@ -362,6 +366,7 @@ impl CudaExecutor {
             .map(|task| self.decode_eligible(task))
             .collect();
         // Pool capture belongs to admission; submission only replays prepared graphs.
+        while self.run_ragged(tasks, &mut outputs, snapshots).await? {}
         self.run_burst(tasks, &mut outputs, snapshots).await?;
         let mut index = 0;
         while index < tasks.len() {
@@ -393,7 +398,7 @@ impl CudaExecutor {
     /// sequence reads logits only, and it either already leases a
     /// slot or its KV fits the slot capacity. Sampling is irrelevant: the batched path
     /// leaves token decisions to the engine, exactly like a non-speculative serial step.
-    fn decode_eligible(&self, task: &ExecutionTask) -> bool {
+    pub(super) fn decode_eligible(&self, task: &ExecutionTask) -> bool {
         let Some(state) = self.states.get(&task.state) else {
             return false;
         };
@@ -724,6 +729,7 @@ impl CudaExecutor {
         let pool = self.slots.insert(pool);
         self.drafter.attach(self.loaded.device(), pool, head)?;
         self.build_homes(attempt, capacity, prompt_width);
+        self.build_ragged(baseline, envelope);
         self.build_burst(baseline, envelope);
         profiling::memory(
             self.profile_output(),
@@ -747,6 +753,7 @@ impl CudaExecutor {
     /// Only construction calls this: no live sequence has leased these new homes.
     fn clear_unbound_pool(&mut self) {
         self.pool_quote = None;
+        self.ragged = None;
         self.worker = None;
         self.homes.clear();
         self.drafter.detach();
@@ -889,7 +896,8 @@ impl CudaExecutor {
         let Some(pool) = self.slots.as_ref() else {
             return;
         };
-        if self.worker.is_none()
+        if self.ragged.is_some()
+            || self.worker.is_none()
             || self.loaded.has_ple()
             || pool.verify().is_some()
             || self.drafter.pool().is_some()
@@ -1442,7 +1450,7 @@ fn lease_slots(
 
 /// The engine schedules a step only when its pages are free, so a slot that cannot grow means
 /// the reported growth and the ledger disagree.
-fn pages_exhausted() -> Error {
+pub(super) fn pages_exhausted() -> Error {
     Error::new(ErrorCode::Capacity, "slot KV pages exhausted")
 }
 
@@ -2484,7 +2492,7 @@ impl Sequence {
         }
     }
 
-    const fn rotary_at(&self, position: usize) -> usize {
+    pub(super) const fn rotary_at(&self, position: usize) -> usize {
         if self.media_prompt_len == 0 {
             position
         } else {
@@ -2504,7 +2512,7 @@ impl Sequence {
         }
     }
 
-    fn output(
+    pub(super) fn output(
         &self,
         readout: OutputReadout,
         next_token: Option<u32>,

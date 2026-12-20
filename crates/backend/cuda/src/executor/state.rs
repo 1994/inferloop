@@ -140,6 +140,7 @@ impl CudaExecutor {
         let pool_width = pool.width();
         let pool_capacity = pool.capacity();
         let before = self.physical_available()?;
+        self.ragged = None;
         self.worker = None;
         self.homes.clear();
         self.drafter.detach();

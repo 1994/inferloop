@@ -9,6 +9,7 @@ mod drafter;
 mod drafting;
 mod execution;
 mod owner;
+mod ragged;
 mod submission;
 use crate::device::device_timer::DeviceTimer;
 use crate::device::step_clock::StepClock;
@@ -28,6 +29,8 @@ mod validation;
 use crate::resident::dflash2::{Cursor, Engine};
 use crate::resident::draft_quote::DraftQuote;
 use crate::resident::encoder::{EncoderRunner, EncoderState};
+use crate::resident::ragged_batch::PackedRaggedBuffers;
+use crate::resident::ragged_program::RaggedProgram;
 use crate::{
     loading::{LoadedModel, PooledServingQuote},
     resident::DeviceProgram,
@@ -79,6 +82,11 @@ pub(super) struct CudaExecutor {
     drafter: drafter::Drafter,
     /// Measured speculative vs. plain step timing calibrator for adaptive break-even updates.
     step_timings: StepTimingCalibrator,
+    /// Unified ragged CUDA Graph program over shared pool KV and recurrent state.
+    /// Declared before `slots` so its graphs drop before the pool storage they reference.
+    ragged: Option<RaggedProgram>,
+    /// Reusable host staging buffers for ragged batch packing.
+    ragged_packed: PackedRaggedBuffers,
     /// Continuous-batching decode slots, captured lazily on the first batchable step;
     /// `None` with `slots_disabled` means initialization failed and decode stays serial.
     slots: Option<SlotPool>,
@@ -436,6 +444,8 @@ impl CudaExecutor {
             homes: Vec::new(),
             drafter,
             step_timings: StepTimingCalibrator::default(),
+            ragged: None,
+            ragged_packed: PackedRaggedBuffers::default(),
             slots: None,
             pool_retry: None,
             slots_disabled: is_encoder,
@@ -495,6 +505,7 @@ impl Drop for CudaExecutor {
             // Graphs can retain non-owning row aliases. Keep their physical pools,
             // homes and sequence programs together if the driver cannot fence them.
             forget((
+                self.ragged.take(),
                 self.slots.take(),
                 replace(&mut self.drafter, drafter::Drafter::None),
                 self.worker.take(),

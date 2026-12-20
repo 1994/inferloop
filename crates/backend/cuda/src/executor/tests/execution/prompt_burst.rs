@@ -136,11 +136,12 @@ fn run_round(
     }
     let logits = run(backend, tasks)?;
     assert!(
-        backend
-            .worker
-            .as_ref()
-            .is_some_and(|w| !w.bursts.is_empty()),
-        "fixture has no multi-sequence prompt graph"
+        backend.ragged.is_some()
+            || backend
+                .worker
+                .as_ref()
+                .is_some_and(|w| !w.bursts.is_empty()),
+        "fixture has neither a ragged program nor a multi-sequence prompt graph"
     );
     Ok(logits)
 }

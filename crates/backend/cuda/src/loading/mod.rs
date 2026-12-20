@@ -5,6 +5,9 @@ use crate::constants::WIDER_PREFILL_LANES;
 use crate::constants::WIDEST_PREFILL_LANES;
 use crate::resident::prefill_burst::{self, PromptBurst};
 use crate::resident::prompt_logits;
+use crate::resident::ragged_program::{
+    RaggedAttentionInfo, RaggedConfig, RaggedProgram, RaggedStateBinding, check_eligible,
+};
 use crate::resident::require_kernel_geometry;
 use head_padding::pad_package;
 mod concurrency;
@@ -1111,6 +1114,41 @@ impl LoadedModel {
             })
             .transpose()?;
         Ok((program, draft))
+    }
+
+    /// Validate whether the loaded target graph can lower into a [`RaggedProgram`].
+    ///
+    /// # Errors
+    /// Returns `Error::unsupported` for graphs or KV layouts not covered by ragged kernels.
+    pub(crate) fn ragged_eligible(
+        &self,
+        binding: &RaggedStateBinding<'_>,
+    ) -> Result<RaggedAttentionInfo> {
+        check_eligible(&self.device, &self.graph, &self.weights, binding)
+    }
+
+    /// Conservative device-memory quote for a [`RaggedProgram`] configured with `config`.
+    ///
+    /// # Errors
+    /// Rejects invalid layouts or arithmetic overflow.
+    pub(crate) fn ragged_required_bytes(
+        &self,
+        config: &RaggedConfig,
+        attn: RaggedAttentionInfo,
+    ) -> Result<u64> {
+        RaggedProgram::required_bytes(&self.device, &self.graph, &self.weights, config, attn)
+    }
+
+    /// Capture a multi-bucket [`RaggedProgram`] bound to `binding`.
+    ///
+    /// # Errors
+    /// Rejects ineligible graphs or CUDA capture failures.
+    pub(crate) fn ragged_program(
+        &self,
+        binding: &RaggedStateBinding<'_>,
+        config: &RaggedConfig,
+    ) -> Result<RaggedProgram> {
+        RaggedProgram::new(&self.device, &self.graph, &self.weights, binding, config)
     }
 
     /// One prompt graph over every resident program.
