@@ -1,10 +1,6 @@
-use super::{
-    ActivationDtype,
-    arena::SlotMemory,
-    buffers::buffer,
-    capture::{Capture, CaptureMode, error},
-};
+use super::{Capture, CaptureMode, error};
 use crate::constants::METADATA_FIELDS;
+use crate::resident::{ActivationDtype, arena::SlotMemory, buffers::buffer};
 use infer_core::Result;
 use infer_cuda_kernels::contract::{RopeBf16Buffers, RopeBuffers, RopeMode, RopePlan};
 use infer_ir::{TensorNode, TensorOp};

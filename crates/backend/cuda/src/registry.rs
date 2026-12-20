@@ -100,13 +100,13 @@ const fn lowering(operation: Operation) -> (&'static str, &'static str) {
         Operation::Convolution | Operation::LinearAttention => {
             ("recurrent_lowering.rs", "recurrent_lowering::lower")
         }
-        Operation::Rope => ("capture_rope.rs", "Capture::record_rope"),
+        Operation::Rope => ("capture/rope.rs", "Capture::record_rope"),
         Operation::MoeRoute | Operation::ExpertMatMul | Operation::MoeCombine => {
             ("moe.rs", "Capture::record_moe")
         }
         Operation::TokenEmbedding => ("capture.rs", "Capture::embedding"),
         Operation::GeluErf | Operation::LayerNorm | Operation::Bias => {
-            ("encoder_graph.rs", "EncoderGraph::run")
+            ("encoder/graph.rs", "EncoderGraph::run")
         }
         Operation::Split => ("capture.rs", "Capture::record_split"),
         Operation::Silu
@@ -126,18 +126,18 @@ const fn lowering(operation: Operation) -> (&'static str, &'static str) {
         | Operation::Subtract
         | Operation::GatedUpdate
         | Operation::SoftcapGlu => (
-            "capture_block_residual.rs",
+            "capture/block_residual.rs",
             "Capture::record_block_residual",
         ),
         Operation::StreamBroadcast
         | Operation::GroupedRmsNorm
         | Operation::StreamGateMean
         | Operation::StreamScatterAdd => (
-            "capture_hyper_connection.rs",
+            "capture/hyper_connection.rs",
             "Capture::record_hyper_connection",
         ),
         Operation::PleEmbed | Operation::PleGate | Operation::DilatedConvolution => {
-            ("capture_ple.rs", "Capture::record_ple")
+            ("capture/ple.rs", "Capture::record_ple")
         }
     }
 }

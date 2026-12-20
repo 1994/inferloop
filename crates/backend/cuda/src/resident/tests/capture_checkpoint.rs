@@ -1,5 +1,5 @@
 //! Same-weight checkpoint model gate for serial state-writer snapshot fusion.
-use super::super::capture_checkpoint::LEGACY_FLAT_CAPTURE;
+use super::super::capture::checkpoint::LEGACY_FLAT_CAPTURE;
 use crate::resident::narrow_kv::KvState;
 use crate::{
     device::CudaDevice,

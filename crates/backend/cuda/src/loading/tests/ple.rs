@@ -160,7 +160,7 @@ mod gpu {
     use super::super::super::ple::{PLE_INACTIVE_ROW, PleBudget, PleResidency, PleUploader};
     use crate::device::CudaDevice;
     use crate::kernel_source::runtime::Allocation;
-    use crate::resident::capture_ple::MAX_PLE_STAGING_ROWS;
+    use crate::resident::capture::ple::MAX_PLE_STAGING_ROWS;
     use infer_cuda_kernels::contract::{PleGatherFormat, PleGatherPlan};
     use infer_format::{GgufType, dequantize};
     use infer_ir::PleNgram;

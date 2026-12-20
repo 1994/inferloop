@@ -4,7 +4,7 @@
     clippy::cast_precision_loss,
     reason = "test patterns, widths and positions are small integers"
 )]
-use super::super::encoder_stem::{StemProgram, StemWorkspace};
+use super::super::encoder::stem::{PASS_ELEMENTS, StemProgram, StemWorkspace};
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::bf16;
 use infer_core::Result;
@@ -198,7 +198,7 @@ fn check(budget: usize) -> Result<()> {
 #[test]
 #[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn a_chunked_stem_matches_the_scalar_reference() -> Result<()> {
-    check(super::super::encoder_stem::PASS_ELEMENTS)
+    check(PASS_ELEMENTS)
 }
 
 #[test]

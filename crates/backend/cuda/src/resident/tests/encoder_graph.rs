@@ -4,7 +4,7 @@
     clippy::cast_precision_loss,
     reason = "test patterns, widths and positions are small integers"
 )]
-use super::super::encoder_graph::EncoderGraph;
+use super::super::encoder::graph::EncoderGraph;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::bf16;
 use infer_core::{OpId, Result, TensorId};

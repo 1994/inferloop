@@ -18,7 +18,7 @@ pub struct StemProgram {
 
 /// Scratch elements one stem pass may hold; longer inputs convolve in several passes of whole
 /// chunks, so the im2col buffers stay bounded however long the audio is (256 MiB of BF16).
-pub(super) const PASS_ELEMENTS: usize = 128 << 20;
+pub(in crate::resident) const PASS_ELEMENTS: usize = 128 << 20;
 
 /// Device buffers of a run, kept until the caller has waited for the stream: kernels read them
 /// after `run` returns.
@@ -125,7 +125,7 @@ impl StemProgram {
     }
 
     /// Scratch elements one map of `width` frames needs, and its output columns.
-    pub(super) fn map_elements(&self, width: usize) -> Result<(usize, usize)> {
+    pub(in crate::resident) fn map_elements(&self, width: usize) -> Result<(usize, usize)> {
         let stem = &self.stem;
         let shapes = stem.shapes(width)?;
         let mut channels = 1;
@@ -167,7 +167,7 @@ impl StemProgram {
         self.run_in_passes(device, workspace, input, out, PASS_ELEMENTS)
     }
 
-    pub(super) fn run_in_passes(
+    pub(in crate::resident) fn run_in_passes(
         &self,
         device: &CudaDevice,
         workspace: &mut StemWorkspace,

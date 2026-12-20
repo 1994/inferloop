@@ -11,7 +11,7 @@ use crate::constants::MAX_PREFILL_LANES;
 use crate::device::DeviceProfile;
 use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::mlp::ProjectionWeight;
-use crate::resident::capture_ple::MAX_PLE_STAGING_ROWS;
+use crate::resident::capture::ple::MAX_PLE_STAGING_ROWS;
 use crate::resident::narrow_kv::NarrowElement;
 use crate::resident::readout::exact_lm_head::ExactLmHeadIndex;
 use crate::tuning::resident_gemm::ResidentTuningSession;

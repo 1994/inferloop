@@ -1,11 +1,7 @@
 //! Standalone Engram / per-layer n-gram embedding (PLE) operators in a captured CUDA graph.
-use super::{
-    arena::SlotMemory,
-    buffers::buffer,
-    capture::{Capture, CaptureMode, error},
-    shaped::StateTensor,
-};
+use super::{Capture, CaptureMode, error};
 use crate::constants::{MAX_POOL_SLOTS, MAX_VERIFICATION_WIDTH};
+use crate::resident::{arena::SlotMemory, buffers::buffer, shaped::StateTensor};
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{DilatedConvPlan, StreamShape};
 use infer_ir::{TensorNode, TensorOp};

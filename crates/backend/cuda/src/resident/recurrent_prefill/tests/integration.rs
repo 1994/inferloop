@@ -539,7 +539,7 @@ fn assert_serial_states(
 #[test]
 #[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn serial_recurrent_checkpoints_preserve_exact_prefixes() -> Result<()> {
-    use crate::resident::capture_checkpoint::LEGACY_FLAT_CAPTURE;
+    use crate::resident::capture::checkpoint::LEGACY_FLAT_CAPTURE;
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
     for geometry in [SMALL, (16, 48, 128)] {

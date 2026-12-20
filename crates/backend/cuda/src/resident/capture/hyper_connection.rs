@@ -1,10 +1,10 @@
 //! Hyper-connection decoder operators (`Topology::HyperConnection`) in a captured graph.
+use super::{Capture, CaptureMode, error};
 #[cfg(test)]
-use super::small_gemm;
-use super::{
+use crate::resident::small_gemm;
+use crate::resident::{
     arena::{ActivationDtype, SlotMemory},
     buffers::buffer,
-    capture::{Capture, CaptureMode, error},
 };
 use infer_core::Result;
 use infer_cuda_kernels::contract::{Buffer, MAX_DENSE_SEGMENT_ROWS, StreamShape};
@@ -24,7 +24,11 @@ impl Capture<'_> {
 
     /// Try recording a fused `[Linear(lo, up_weight), StreamGateMean(xn, gate)]` run opening at
     /// `index` before standalone `record_dense_group` claims the projection alone.
-    pub(super) fn record_hc_up_gate(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
+    pub(in crate::resident) fn record_hc_up_gate(
+        &self,
+        graph: &DataflowGraph,
+        index: usize,
+    ) -> Result<usize> {
         #[cfg(test)]
         if small_gemm::precise_dense_enabled() {
             return Ok(0);
@@ -79,7 +83,11 @@ impl Capture<'_> {
     /// Try recording a fused hyper-connection or output-gate run opening at `index`, dispatching
     /// on the declared run: split/pair/single scaled Silu, gated norm, gated product, or gated
     /// add/scatter.
-    pub(super) fn record_hc_fused_run(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
+    pub(in crate::resident) fn record_hc_fused_run(
+        &self,
+        graph: &DataflowGraph,
+        index: usize,
+    ) -> Result<usize> {
         if !matches!(
             self.mode,
             CaptureMode::Flat
