@@ -1,27 +1,18 @@
 //! Provider ownership stays outside the suspended device execution state.
-mod notification;
 mod provider;
 mod view;
-use super::{
-    CudaExecutor, CudaTicket, PoolInspection,
-    submission::{Submission, TicketState},
-};
+use super::{CudaExecutor, CudaTicket, PoolInspection, submission::Submission};
 use crate::loading::LoadedModel;
-use infer_core::{Error, ErrorCode, ProgramId, Result, StateId};
+use infer_core::{Error, ProgramId, Result, StateId};
+use infer_executor::CompletionFlight;
 use infer_ir::{ExecutionProfileInspection, ExecutionProgram, ExecutionTask, ModelIr};
-use notification::Notification;
-use std::sync::Arc;
 use view::View;
 
 pub struct CudaBackend {
     ready: Option<Box<CudaExecutor>>,
     running: Option<Submission>,
     view: View,
-    owner: Arc<()>,
-    generation: u64,
-    busy: bool,
-    fatal: Option<Error>,
-    notification: Notification,
+    pub(super) flight: CompletionFlight,
     recycled_tasks: Vec<ExecutionTask>,
 }
 impl CudaBackend {
@@ -62,11 +53,7 @@ impl CudaBackend {
             ready: Some(executor),
             running: None,
             view,
-            owner: Arc::new(()),
-            generation: 0,
-            busy: false,
-            fatal: None,
-            notification: Notification::new(),
+            flight: CompletionFlight::new(),
             recycled_tasks: Vec::new(),
         })
     }
@@ -109,15 +96,7 @@ impl CudaBackend {
         self.control(CudaExecutor::trim_state_pool)
     }
     fn idle(&self) -> Result<&CudaExecutor> {
-        if let Some(error) = &self.fatal {
-            return Err(error.clone());
-        }
-        if self.busy {
-            return Err(Error::new(
-                ErrorCode::Conflict,
-                "CUDA completion must be consumed first",
-            ));
-        }
+        self.flight.check_idle()?;
         self.ready
             .as_deref()
             .ok_or_else(|| Error::invariant("CUDA executor missing"))
@@ -139,40 +118,28 @@ impl CudaBackend {
         tasks: Vec<ExecutionTask>,
     ) -> Result<CudaTicket> {
         self.idle()?.check_tasks(program, step, &tasks)?;
-        let generation = self
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| Error::new(ErrorCode::Capacity, "CUDA ticket generations exhausted"))?;
+        let ticket = self.flight.begin()?;
         let executor = self
             .ready
             .take()
             .ok_or_else(|| Error::invariant("CUDA executor missing"))?;
         self.running = Some(Submission::new(executor, tasks));
-        self.generation = generation;
-        self.busy = true;
-        self.notification.arm();
         // Poll once to enqueue the first graph before returning ownership to the caller.
         self.progress()?;
-        Ok(CudaTicket {
-            owner: Arc::clone(&self.owner),
-            generation,
-            state: TicketState::Pending,
-            device_us: None,
-            device_timing: None,
-        })
+        Ok(CudaTicket(ticket))
     }
     fn progress(&mut self) -> Result<()> {
         let Some(running) = self.running.as_mut() else {
             return Ok(());
         };
-        if !self.notification.should_poll() {
+        if !self.flight.should_poll() {
             return Ok(());
         }
-        let completed = match running.poll(self.notification.waker()) {
+        let completed = match running.poll(self.flight.waker()) {
             Ok(Some(completed)) => completed,
             Ok(None) => return Ok(()),
             Err(error) => {
-                self.fatal = Some(error);
+                self.flight.set_fatal(error);
                 return Ok(());
             }
         };
@@ -180,22 +147,21 @@ impl CudaBackend {
         self.ready = Some(completed.executor);
         self.recycled_tasks = completed.tasks;
         self.recycled_tasks.clear();
-        self.busy = true;
         let executor = self
             .ready
             .as_deref_mut()
             .ok_or_else(|| Error::invariant("CUDA executor missing"))?;
-        if !completed.fenced {
-            self.fatal = completed.result.err();
-            return Ok(());
+        let executor_fatal = completed.fenced.then(|| executor.fatal.clone()).flatten();
+        if completed.fenced {
+            executor.busy = false;
         }
-        if let Some(error) = &executor.fatal {
-            self.fatal = Some(error.clone());
-        }
-        executor.busy = false;
-        self.view.result = Some(completed.result);
-        self.view.device_us = completed.device_us;
-        self.view.device_timing = completed.device_timing;
+        self.flight.record_device_completion(
+            completed.result,
+            completed.fenced,
+            completed.device_us,
+            completed.device_timing,
+            executor_fatal,
+        );
         Ok(())
     }
 }

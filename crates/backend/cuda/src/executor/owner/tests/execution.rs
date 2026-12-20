@@ -420,7 +420,9 @@ fn async_fatal_completion_reports_error_and_retains_flight() -> TestResult {
     let gate = Gate::new(&device)?;
     let mut ticket = backend.submit_borrowed(&program, &plan, &tasks)?;
     // Simulate the owner observing a driver/fence failure while DMA is still pending.
-    backend.fatal = Some(Error::new(ErrorCode::Backend, "test completion failure"));
+    backend
+        .flight
+        .set_fatal(Error::new(ErrorCode::Backend, "test completion failure"));
     let error = backend.poll(&mut ticket).unwrap_err();
     assert_eq!(error.code, ErrorCode::Backend);
     assert_eq!(

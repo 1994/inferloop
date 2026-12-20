@@ -1,10 +1,10 @@
 use super::CudaExecutor;
 use infer_core::{Error, Result};
+use infer_executor::validate_step_batch;
 use infer_ir::{
-    BackendKind, CompiledOp, DataflowGraph, ExecutionProgram, ExecutionRole, ExecutionTask,
-    ModelIr, OutputReadout, PrecisionPlan, StepPlan,
+    BackendKind, CompiledOp, DataflowGraph, ExecutionProgram, ExecutionTask, ModelIr,
+    OutputReadout, PrecisionPlan, StepPlan,
 };
-use std::collections::BTreeSet;
 impl CudaExecutor {
     pub(super) fn check_program(&self, model: &ModelIr, p: &ExecutionProgram) -> Result<()> {
         check_program(
@@ -27,23 +27,12 @@ impl CudaExecutor {
     ) -> Result<()> {
         self.idle()?;
         self.check_program(self.model(), program)?;
-        if step.program != program.id
-            || step.graph.is_some()
-            || tasks.is_empty()
-            || tasks.len() != step.work.len()
-            || tasks.len() > self.maximum_states
-            || tasks.iter().map(|t| t.state).collect::<BTreeSet<_>>().len() != tasks.len()
-            || tasks
-                .iter()
-                .map(|t| t.request)
-                .collect::<BTreeSet<_>>()
-                .len()
-                != tasks.len()
-        {
+        if step.graph.is_some() {
             return Err(Error::invalid(
                 "CUDA batch/program/graph descriptor mismatch",
             ));
         }
+        validate_step_batch(program.id, step, tasks, self.maximum_states)?;
         if self.loaded.is_encoder() {
             for (task, work) in tasks.iter().zip(&step.work) {
                 let state = self
@@ -55,10 +44,7 @@ impl CudaExecutor {
                     state.capacity,
                     self.model().vocab_size,
                 )?;
-                if task.request != work.request
-                    || task.state != work.state
-                    || work.token_count != delta.len()
-                    || step.role != ExecutionRole::Mixed && step.role != work.role
+                if work.token_count != delta.len()
                     || task.tokens.readout() == OutputReadout::Full
                         && state.readout != OutputReadout::Full
                 {
@@ -83,11 +69,7 @@ impl CudaExecutor {
                 .map_or_else(|| state.program.position(), |lease| lease.position);
             if state.poisoned
                 || position != state.history.len()
-                || task.request != work.request
-                || task.state != work.state
                 || work.token_count != delta.len()
-                || work.role == ExecutionRole::Decode && work.token_count != 1
-                || step.role != ExecutionRole::Mixed && step.role != work.role
                 || task.tokens.readout() == OutputReadout::Full
                     && state.readout != OutputReadout::Full
             {

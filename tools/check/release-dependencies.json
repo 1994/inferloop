@@ -2,7 +2,7 @@
  "configurations": [
   {
    "backend": "cuda",
-   "crates": 311,
+   "crates": 312,
    "duplicates": {
     "base64": [
      "0.13.1",
@@ -55,7 +55,7 @@
      "3.0.10"
     ]
    },
-   "edges": 876,
+   "edges": 882,
    "features": [
     "cuda"
    ],
@@ -127,6 +127,6 @@
    "target": "aarch64-apple-darwin"
   }
  ],
- "lockfile_sha256": "6915f1d3edc9b12918325385f9dcf5b74e60b45ff23e6e355d8b073855a39d26",
+ "lockfile_sha256": "d64fc3212a7a138adc1147ccf23b4a490f53942cc8e1096712efebdd9cf6c932",
  "schema": 1
 }
