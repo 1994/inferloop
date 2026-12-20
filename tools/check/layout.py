@@ -123,6 +123,7 @@ WORKLOAD_BLIND_LAYERS = (CUDA_HOST, "crates/engine/runtime/src")
 KERNEL_CATALOG_DECLARATIONS = (
     "crates/foundation/ir/src/kernel_catalog/",
     "crates/backend/cuda-kernels/src/contract/catalog.rs",
+    "crates/backend/metal/src/catalog.rs",
 )
 KERNEL_CATALOG_TOKENS = (
     (re.compile(r"\bKernelFramework\b"), "branch on declared facts, not on a cell's framework"),

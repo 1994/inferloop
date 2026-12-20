@@ -1,10 +1,14 @@
 use super::super::selection::Binder;
-use infer_core::{ErrorCode, OpId, Result};
+use infer_core::{DeviceId, ErrorCode, OpId, Result};
 use infer_ir::kernel_catalog::{
     CellFamily, CellGeometry, CellId, CellRequirements, CellTarget, CudaCellRequirements, DimSet,
-    KernelCatalog, KernelCell, KernelFramework, NumericProfile, Phase, Phases, SelectionGroup,
+    KernelCatalog, KernelCell, KernelFramework, MetalCellRequirements, NumericProfile, Phase,
+    Phases, SelectionGroup,
 };
-use infer_ir::{ComputeCapability, DataflowGraph, TensorNode, TensorOp};
+use infer_ir::{
+    ComputeCapability, DType, DataflowGraph, DeviceBackend, DeviceCapabilities, MetalCapabilities,
+    SpeculationCapability, TensorNode, TensorOp,
+};
 
 const AMPERE: ComputeCapability = ComputeCapability::new(8, 0);
 const TURING: ComputeCapability = ComputeCapability::new(7, 5);
@@ -205,5 +209,60 @@ fn an_encoder_graph_binds_encoder_families() -> Result<()> {
             .contains("no encoder_attention cell for encoder"),
         "{error}"
     );
+    Ok(())
+}
+
+#[test]
+fn binder_proves_metal_capabilities_against_metal_catalog() -> Result<()> {
+    static METAL_ATTENTION: KernelCell = KernelCell::new(
+        CellId::new("test.metal.attention"),
+        CellFamily::ATTENTION,
+        KernelFramework::Msl,
+        "metal attention",
+        CellRequirements::Metal(MetalCellRequirements::portable(32)),
+    )
+    .serves(
+        Phases::of(&[Phase::Prefill, Phase::Decode]),
+        &[NumericProfile::F32],
+    )
+    .accepts(CellGeometry {
+        head_dims: DimSet::UpTo(MAX_HEAD_DIM),
+        ..CellGeometry::ANY
+    });
+
+    let catalog = catalog(&[&METAL_ATTENTION])?;
+    let metal_caps = |simd_width| DeviceCapabilities {
+        backend: DeviceBackend::Metal(MetalCapabilities { simd_width }),
+        device: DeviceId::ONE,
+        compute_dtypes: vec![DType::F32],
+        memory_bytes: 1024,
+        unified_memory: true,
+        profiling: true,
+        speculation: SpeculationCapability::default(),
+    };
+    let caps = metal_caps(32);
+    let graph = graph(vec![attention(128, None, false)]);
+    let binder = Binder::new(Some(&catalog), CellTarget::from_capabilities(&caps), &graph)?
+        .ok_or_else(|| infer_core::Error::invariant("missing metal binder"))?;
+    let bound = binder
+        .bind(&graph.nodes[0])?
+        .ok_or_else(|| infer_core::Error::invariant("missing metal selection"))?;
+    assert_eq!(bound.family(), CellFamily::ATTENTION);
+
+    let wide = node(attention(512, None, false));
+    assert!(binder.bind(&wide).is_err());
+
+    let narrow_caps = metal_caps(16);
+    let narrow_binder = Binder::new(
+        Some(&catalog),
+        CellTarget::from_capabilities(&narrow_caps),
+        &graph,
+    )?
+    .ok_or_else(|| infer_core::Error::invariant("missing narrow metal binder"))?;
+    let err = narrow_binder
+        .bind(&graph.nodes[0])
+        .err()
+        .ok_or_else(|| infer_core::Error::invariant("narrow SIMD width was accepted"))?;
+    assert!(err.message.contains("SIMD width 32+"), "{err}");
     Ok(())
 }

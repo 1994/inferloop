@@ -788,6 +788,20 @@ fn execution_profile_exposes_compile_report_and_kernel_dispatches() -> TestResul
             .iter()
             .any(|d| d.graph == "metal_forward" && d.variant == "attention_gqa")
     );
+    assert!(profile.kernel_dispatches.iter().any(|d| {
+        d.graph == "metal_forward"
+            && d.variant == "attention_gqa"
+            && d.cell.as_deref() == Some("attention.decode.gqa_vector")
+            && d.framework.as_deref() == Some("msl")
+            && d.source.is_some()
+    }));
+    assert!(profile.kernel_dispatches.iter().any(|d| {
+        d.graph == "metal_forward"
+            && d.op == "linear"
+            && d.cell.is_some()
+            && d.framework.as_deref() == Some("msl")
+            && d.source.is_some()
+    }));
     assert!(
         profile
             .kernel_dispatches

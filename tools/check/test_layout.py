@@ -173,9 +173,19 @@ class HostBoundaryTests(unittest.TestCase):
             "pub const A: KernelCell =\n"
             '    KernelCell::new(CellId::new("a"), F, KernelFramework::Aot, "a", R);\n'
         )
+        metal_src = root / "crates/backend/metal/src"
+        metal_src.mkdir(parents=True)
+        (metal_src / "catalog.rs").write_text(
+            "pub const M: KernelCell =\n"
+            '    KernelCell::new(CellId::new("m"), F, KernelFramework::Msl, "m", R);\n'
+        )
         host = root / CUDA_HOST
         (host / "ok.rs").write_text("// KernelFramework::Aot in a comment\nlet c = &A;\n")
         check_kernel_catalog_declarations(root)
+        (metal_src / "bad.rs").write_text("if cell.framework() == KernelFramework::Msl {}\n")
+        with self.assertRaisesRegex(SystemExit, "not on a cell's framework"):
+            check_kernel_catalog_declarations(root)
+        (metal_src / "bad.rs").unlink()
         for code, advice in (
             ("if cell.framework == KernelFramework::FlashInfer {}", "not on a cell's framework"),
             ('let id = CellId::new("a");', "name cells only"),

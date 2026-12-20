@@ -1,7 +1,9 @@
 //! Inspection responsibilities.
 use super::MetalBackend;
+use crate::catalog::METAL_SIMD_WIDTH;
 use crate::constants::NANOS_PER_MICROSECOND_F64;
 use infer_core::{Error, ErrorCode, Result};
+use infer_ir::kernel_catalog::CellTarget;
 use infer_ir::{ExecutionStats, LayerProbe, ModelIr, OpTrace};
 use std::collections::VecDeque;
 
@@ -9,6 +11,16 @@ impl MetalBackend {
     #[must_use]
     pub fn available() -> bool {
         metal::Device::system_default().is_some_and(|d| d.has_unified_memory())
+    }
+    /// Catalog target for the system Metal device without compiling shaders.
+    #[must_use]
+    pub fn system_cell_target() -> Option<CellTarget> {
+        Self::available().then_some(CellTarget::metal(METAL_SIMD_WIDTH, true))
+    }
+    /// Catalog target for this loaded Metal device.
+    #[must_use]
+    pub fn cell_target(&self) -> CellTarget {
+        CellTarget::metal(self.executor.device.simd_width(), true)
     }
     /// Device-recommended working-set budget for automatic service sizing.
     #[must_use]

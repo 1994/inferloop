@@ -2,6 +2,12 @@ use super::dispatch_policy::{AttentionRoute, DeltaLaunch, RopeLaunch};
 use super::hazards::{Access, Hazards};
 use super::pass::PassTables;
 use super::{MetalBackend, Sequence};
+use crate::catalog::{
+    ATTENTION_GQA_VECTOR, ATTENTION_GQA_WIDE, ATTENTION_PER_ROW, ATTENTION_PREFILL_BLOCKED,
+    ENCODER_ATTENTION_BIDIR, ENCODER_PROJECTION_MATRIX, ENCODER_PROJECTION_VECTOR,
+    PROJECTION_BLOCKS_MATRIX, PROJECTION_BLOCKS_VECTOR, PROJECTION_DENSE_MATRIX,
+    PROJECTION_DENSE_SCALAR, PROJECTION_DENSE_VECTOR, catalog,
+};
 use crate::constants::{
     ATTENTION_BLOCK_DIMS, ATTENTION_BLOCK_THREADS, BIDIR_ATTENTION_LANE_DIMS,
     BIDIR_ATTENTION_SIMDGROUPS, GEMV_OUTPUTS, GEMV_SIMDGROUPS, GEMV_VECTOR, K_BLOCK_VALUES,
@@ -14,9 +20,14 @@ use crate::device::{
 };
 use infer_core::{Error, Result, TensorId};
 use infer_executor::KvElement;
+use infer_ir::kernel_catalog::{
+    AttentionGeometry, CellFamily, CellScenario, CellSource, CellTarget, KernelCatalog, KernelCell,
+    NumericProfile, Phase,
+};
 use infer_ir::{
     DType, FusedRegion, FusedRegionKind, FusedRun, GroupedIntFormat, KernelDispatchEntry,
-    OutputReadout, PlanStep, Pooling, PrecisionPlan, TensorLayout, TensorNode, TensorOp,
+    KvCacheEncoding, OutputReadout, PlanStep, Pooling, PrecisionPlan, TensorLayout, TensorNode,
+    TensorOp,
 };
 use infer_kernel_api::abi::{
     AttentionArgs, EXPERT_BANK_SLOT, EXPERT_SCALE_SLOT, ExpertLinearArgs, GreedyTokenArgs,
@@ -27,6 +38,7 @@ use infer_spi::BackendProvider;
 use metal::{Buffer, MTLResourceUsage, ResourceRef};
 use std::array::from_fn;
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 use std::ops::Range;
 
 /// Which token row a node of the logits head computes when a pass reads only the last row.
@@ -163,10 +175,16 @@ impl MetalBackend {
                 }
             }
         }
+        let kernel_catalog = catalog()?;
+        let cell_target = self.cell_target();
         self.executor.backend.kernel_dispatches = summarize_dispatches(
             &self.executor.graph.nodes,
             &prepared,
             &self.executor.backend.weight_formats,
+            &kernel_catalog,
+            &cell_target,
+            self.executor.backend.config.kv_cache,
+            self.executor.backend.config.block_size,
         );
         self.executor.backend.compile_report = Some(report);
         self.executor.backend.forward_nodes = prepared;
@@ -950,54 +968,289 @@ fn pipeline_variant(pipeline: Pipeline) -> (String, bool, Option<&'static str>) 
     }
 }
 
+type CellRef = (&'static str, &'static str, CellSource);
+
+/// One reported bucket of dispatched Metal kernels and their resolved catalog cell.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct DispatchKey {
+    graph: &'static str,
+    op: String,
+    format: String,
+    variant: String,
+    fallback: bool,
+    reason: Option<&'static str>,
+    cell: Option<CellRef>,
+}
+
+struct DispatchContext<'a> {
+    catalog: &'a KernelCatalog,
+    target: &'a CellTarget,
+    kv_cache: KvCacheEncoding,
+    block_size: usize,
+    encoder: bool,
+}
+
+const fn storage_profile(encoding: StorageEncoding) -> NumericProfile {
+    match encoding {
+        StorageEncoding::F32 => NumericProfile::F32,
+        StorageEncoding::Bf16 => NumericProfile::BF16,
+        StorageEncoding::F16 => NumericProfile::FP16,
+        StorageEncoding::Grouped(_) => NumericProfile::GROUPED_INT,
+        StorageEncoding::Affine(_) => NumericProfile::MLX_AFFINE,
+    }
+}
+
+fn attention_geometry(node: &TensorNode, block_size: usize) -> Option<AttentionGeometry> {
+    match node.op {
+        TensorOp::Attention {
+            query_heads,
+            kv_heads,
+            head_dim,
+            window,
+            bidirectional,
+            ..
+        } => Some(AttentionGeometry {
+            query_heads,
+            kv_heads,
+            head_dim,
+            lanes: None,
+            page_tokens: (!bidirectional).then_some(block_size),
+            window: window.and_then(NonZeroUsize::new),
+        }),
+        _ => None,
+    }
+}
+
+fn resolve_cell(
+    ctx: &DispatchContext<'_>,
+    candidates: &[&'static KernelCell],
+    scenario: &CellScenario,
+) -> Option<CellRef> {
+    let provenance = ctx.catalog.provenance(candidates, scenario, ctx.target)?;
+    Some((
+        provenance.cell.id().as_str(),
+        provenance.cell.framework().label(),
+        provenance.source,
+    ))
+}
+
+fn dispatch_cell(
+    node: &TensorNode,
+    pipeline: Pipeline,
+    encoding: StorageEncoding,
+    ctx: &DispatchContext<'_>,
+) -> Option<CellRef> {
+    match pipeline {
+        Pipeline::AttentionGqa(_) | Pipeline::AttentionGqaWide(_) | Pipeline::Attention(_) => {
+            let candidate = match pipeline {
+                Pipeline::AttentionGqa(_) => &ATTENTION_GQA_VECTOR,
+                Pipeline::AttentionGqaWide(_) => &ATTENTION_GQA_WIDE,
+                _ => &ATTENTION_PER_ROW,
+            };
+            let scenario = CellScenario {
+                family: CellFamily::ATTENTION,
+                phase: Phase::Decode,
+                profile: NumericProfile::F32,
+                kv: Some(ctx.kv_cache),
+                attention: attention_geometry(node, ctx.block_size),
+            };
+            resolve_cell(ctx, &[candidate], &scenario)
+        }
+        Pipeline::BidirectionalAttention => {
+            let scenario = CellScenario {
+                family: CellFamily::ENCODER_ATTENTION,
+                phase: Phase::Encoder,
+                profile: NumericProfile::F32,
+                kv: None,
+                attention: attention_geometry(node, ctx.block_size),
+            };
+            resolve_cell(ctx, &[&ENCODER_ATTENTION_BIDIR], &scenario)
+        }
+        Pipeline::Linear
+        | Pipeline::LinearVectorF32
+        | Pipeline::LinearVectorBf16
+        | Pipeline::LinearVectorF16
+        | Pipeline::LinearBlocks(_)
+            if matches!(node.op, TensorOp::Linear) =>
+        {
+            let (family, phase, candidate) = if ctx.encoder {
+                (
+                    CellFamily::ENCODER,
+                    Phase::Encoder,
+                    &ENCODER_PROJECTION_VECTOR,
+                )
+            } else {
+                let cell = match pipeline {
+                    Pipeline::Linear => &PROJECTION_DENSE_SCALAR,
+                    Pipeline::LinearBlocks(_) => &PROJECTION_BLOCKS_VECTOR,
+                    _ => &PROJECTION_DENSE_VECTOR,
+                };
+                (CellFamily::PROJECTION, Phase::Decode, cell)
+            };
+            let scenario = CellScenario {
+                family,
+                phase,
+                profile: storage_profile(encoding),
+                kv: None,
+                attention: None,
+            };
+            resolve_cell(ctx, &[candidate], &scenario)
+        }
+        _ => None,
+    }
+}
+
+fn prefill_matrix_entry(
+    node: &TensorNode,
+    pipeline: Pipeline,
+    encoding: StorageEncoding,
+    ctx: &DispatchContext<'_>,
+) -> Option<(&'static str, String, Option<CellRef>)> {
+    if !matches!(node.op, TensorOp::Linear) {
+        return None;
+    }
+    let is_blocks = matches!(pipeline, Pipeline::LinearBlocks(_));
+    let (family, phase, candidate, variant) = if ctx.encoder {
+        (
+            CellFamily::ENCODER,
+            Phase::Encoder,
+            &ENCODER_PROJECTION_MATRIX,
+            "linear_matrix",
+        )
+    } else if is_blocks {
+        (
+            CellFamily::PROJECTION,
+            Phase::Prefill,
+            &PROJECTION_BLOCKS_MATRIX,
+            "linear_matrix_blocks",
+        )
+    } else {
+        (
+            CellFamily::PROJECTION,
+            Phase::Prefill,
+            &PROJECTION_DENSE_MATRIX,
+            "linear_matrix",
+        )
+    };
+    let scenario = CellScenario {
+        family,
+        phase,
+        profile: storage_profile(encoding),
+        kv: None,
+        attention: None,
+    };
+    Some((
+        "metal_prefill",
+        variant.to_owned(),
+        resolve_cell(ctx, &[candidate], &scenario),
+    ))
+}
+
 fn summarize_dispatches(
     nodes: &[TensorNode],
     prepared: &[ForwardNode],
     weight_formats: &BTreeMap<TensorId, StorageEncoding>,
+    catalog: &KernelCatalog,
+    target: &CellTarget,
+    kv_cache: KvCacheEncoding,
+    block_size: usize,
 ) -> Vec<KernelDispatchEntry> {
-    let mut counts: BTreeMap<(String, String, String, bool, Option<&'static str>), usize> =
-        BTreeMap::new();
+    let ctx = DispatchContext {
+        catalog,
+        target,
+        kv_cache,
+        block_size,
+        encoder: nodes.iter().any(|node| {
+            matches!(
+                node.op,
+                TensorOp::Attention {
+                    bidirectional: true,
+                    ..
+                }
+            )
+        }),
+    };
+    let mut counts: BTreeMap<DispatchKey, usize> = BTreeMap::new();
     for (node, fwd) in nodes.iter().zip(prepared) {
-        let format = node
+        let encoding = node
             .inputs
             .iter()
             .find_map(|id| weight_formats.get(id).copied())
-            .map_or_else(|| "f32".to_owned(), storage_label);
+            .unwrap_or_default();
+        let format = storage_label(encoding);
+        let op = node.op.label().to_owned();
         for launch in &fwd.dispatches {
             let pipeline = launch.dispatch.pipeline();
-            if matches!(
-                pipeline,
-                Pipeline::KvAppend(_) | Pipeline::AttentionBlock(..)
-            ) {
+            if matches!(pipeline, Pipeline::KvAppend(_)) {
+                continue;
+            }
+            if matches!(pipeline, Pipeline::AttentionBlock(..)) {
+                let scenario = CellScenario {
+                    family: CellFamily::ATTENTION,
+                    phase: Phase::Prefill,
+                    profile: NumericProfile::F32,
+                    kv: Some(ctx.kv_cache),
+                    attention: attention_geometry(node, ctx.block_size),
+                };
+                let key = DispatchKey {
+                    graph: "metal_prefill",
+                    op: op.clone(),
+                    format: format.clone(),
+                    variant: "attention_block".to_owned(),
+                    fallback: false,
+                    reason: None,
+                    cell: resolve_cell(&ctx, &[&ATTENTION_PREFILL_BLOCKED], &scenario),
+                };
+                *counts.entry(key).or_insert(0) += 1;
                 continue;
             }
             let (variant, fallback, reason) = pipeline_variant(pipeline);
-            *counts
-                .entry((
-                    node.op.label().to_owned(),
-                    format.clone(),
-                    variant,
-                    fallback,
-                    reason,
-                ))
-                .or_insert(0) += 1;
+            let key = DispatchKey {
+                graph: "metal_forward",
+                op: op.clone(),
+                format: format.clone(),
+                variant,
+                fallback,
+                reason,
+                cell: dispatch_cell(node, pipeline, encoding, &ctx),
+            };
+            *counts.entry(key).or_insert(0) += 1;
+            if launch.dispatch.has_matrix()
+                && let Some((graph, matrix_variant, cell)) =
+                    prefill_matrix_entry(node, pipeline, encoding, &ctx)
+            {
+                let matrix_key = DispatchKey {
+                    graph,
+                    op: op.clone(),
+                    format: format.clone(),
+                    variant: matrix_variant,
+                    fallback: false,
+                    reason: None,
+                    cell,
+                };
+                *counts.entry(matrix_key).or_insert(0) += 1;
+            }
         }
     }
     counts
         .into_iter()
-        .map(
-            |((op, format, variant, fallback, reason), count)| KernelDispatchEntry {
-                graph: "metal_forward".to_owned(),
-                op,
-                format,
-                variant,
+        .map(|(key, count)| {
+            let (cell, framework, source) = match key.cell {
+                Some((id, fw, src)) => (Some(id.to_owned()), Some(fw.to_owned()), Some(src)),
+                None => (None, None, None),
+            };
+            KernelDispatchEntry {
+                graph: key.graph.to_owned(),
+                op: key.op,
+                format: key.format,
+                variant: key.variant,
                 count,
-                fallback,
-                reason: reason.map(ToOwned::to_owned),
-                cell: None,
-                framework: None,
-                source: None,
-            },
-        )
+                fallback: key.fallback,
+                reason: key.reason.map(ToOwned::to_owned),
+                cell,
+                framework,
+                source,
+            }
+        })
         .collect()
 }

@@ -125,3 +125,17 @@ pub const EXPERT_MMA_TOKENS: u64 = MMA_TOKENS / 2;
 /// Decode rows one batched layer-major pass covers; the LM-head logits slot holds this many
 /// vocabulary rows (32 x 248K F32 is 32 MiB), and larger decode sets split into several passes.
 pub const MAX_DECODE_BATCH: usize = 32;
+
+const _: () = {
+    use crate::catalog;
+    assert!(SIMD_LANES == catalog::METAL_SIMD_WIDTH as u64);
+    assert!(ATTENTION_LANE_DIMS * SIMD_LANES == catalog::ATTENTION_MAX_HEAD_DIM as u64);
+    assert!(ATTENTION_GQA_MAX_HEAD_DIM == catalog::ATTENTION_GQA_MAX_HEAD_DIM as u64);
+    assert!(BIDIR_ATTENTION_LANE_DIMS * SIMD_LANES == catalog::BIDIR_ATTENTION_MAX_HEAD_DIM as u64);
+    assert!(ATTENTION_BLOCK_DIMS.len() == catalog::ATTENTION_BLOCK_DIMS.len());
+    let mut i = 0;
+    while i < ATTENTION_BLOCK_DIMS.len() {
+        assert!(ATTENTION_BLOCK_DIMS[i] as usize == catalog::ATTENTION_BLOCK_DIMS[i]);
+        i += 1;
+    }
+};

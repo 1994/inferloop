@@ -1,7 +1,7 @@
 //! Hard-constraint evaluation of one cell against a device and a scenario.
 use super::cell::{
     CellFamily, CellGeometry, CellRequirements, CudaCellRequirements, CudaTargets, KernelCell,
-    NumericProfile, Phase,
+    MetalCellRequirements, NumericProfile, Phase,
 };
 use crate::hardware::{
     ComputeCapability, DeviceBackend, DeviceCapabilities, KvCacheEncoding, VendorLib,
@@ -39,11 +39,21 @@ pub struct CudaTarget {
     pub libraries: VendorLibAvailability,
 }
 
+/// Metal device facts a cell's Metal requirements are checked against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetalTarget {
+    /// Execution width of one SIMD group on this device.
+    pub simd_width: u32,
+    /// Whether this device supports `simdgroup_matrix` instructions.
+    pub simdgroup_matrix: bool,
+}
+
 /// Device facts the hard constraints read. The variant is the backend discriminator, paired
 /// with the [`CellRequirements`] variant of the same backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetDevice {
     Cuda(CudaTarget),
+    Metal(MetalTarget),
 }
 
 /// Everything about the device and process a cell's requirements are checked against.
@@ -55,8 +65,7 @@ pub struct CellTarget {
 
 impl CellTarget {
     /// What the device `capabilities` describe supports by architecture alone, for checks made
-    /// before any driver, library or artifact is probed; `None` for a backend whose cells are
-    /// not declared yet.
+    /// before any driver, library or artifact is probed.
     #[must_use]
     pub const fn from_capabilities(capabilities: &DeviceCapabilities) -> Option<Self> {
         match &capabilities.backend {
@@ -64,7 +73,19 @@ impl CellTarget {
                 cuda.architecture.compute_major,
                 cuda.architecture.compute_minor,
             ))),
-            DeviceBackend::Metal(_) => None,
+            DeviceBackend::Metal(metal) => Some(Self::metal(metal.simd_width, true)),
+        }
+    }
+
+    /// What a Metal device supports by SIMD width and matrix-unit capability alone.
+    #[must_use]
+    pub const fn metal(simd_width: u32, simdgroup_matrix: bool) -> Self {
+        Self {
+            device: TargetDevice::Metal(MetalTarget {
+                simd_width,
+                simdgroup_matrix,
+            }),
+            artifacts: ArtifactSet::Assumed,
         }
     }
 
@@ -124,6 +145,12 @@ pub enum Rejection {
     },
     Library(VendorLib),
     Artifact(&'static str),
+    BackendMismatch,
+    SimdWidth {
+        required: u32,
+        found: u32,
+    },
+    SimdgroupMatrix,
     Family(CellFamily),
     Phase(Phase),
     Profile(NumericProfile),
@@ -164,6 +191,11 @@ impl fmt::Display for Rejection {
             ),
             Self::Library(lib) => write!(f, "{} unavailable", lib.name()),
             Self::Artifact(name) => write!(f, "artifact {name} not built"),
+            Self::BackendMismatch => write!(f, "cell targets a different backend"),
+            Self::SimdWidth { required, found } => {
+                write!(f, "requires SIMD width {required}+ (got {found})")
+            }
+            Self::SimdgroupMatrix => write!(f, "simdgroup_matrix unavailable"),
             Self::Family(family) => write!(f, "serves family {}", family.as_str()),
             Self::Phase(phase) => write!(f, "does not serve {}", phase.label()),
             Self::Profile(profile) => write!(f, "does not implement {}", profile.as_str()),
@@ -277,6 +309,21 @@ impl CudaCellRequirements {
     }
 }
 
+impl MetalCellRequirements {
+    /// Appends what `target` lacks for these requirements, in a fixed order.
+    fn check(self, target: MetalTarget, rejections: &mut Vec<Rejection>) {
+        if target.simd_width < self.min_simd_width {
+            rejections.push(Rejection::SimdWidth {
+                required: self.min_simd_width,
+                found: target.simd_width,
+            });
+        }
+        if self.simdgroup_matrix && !target.simdgroup_matrix {
+            rejections.push(Rejection::SimdgroupMatrix);
+        }
+    }
+}
+
 impl KernelCell {
     /// Device and process constraints this cell fails on `target`, in a fixed order.
     #[must_use]
@@ -285,6 +332,13 @@ impl KernelCell {
         match (self.requirements(), &target.device) {
             (CellRequirements::Cuda(required), TargetDevice::Cuda(device)) => {
                 required.check(device, &mut rejections);
+            }
+            (CellRequirements::Metal(required), TargetDevice::Metal(device)) => {
+                required.check(*device, &mut rejections);
+            }
+            (CellRequirements::Cuda(_), TargetDevice::Metal(_))
+            | (CellRequirements::Metal(_), TargetDevice::Cuda(_)) => {
+                rejections.push(Rejection::BackendMismatch);
             }
         }
         if let Some(name) = self.artifact()
