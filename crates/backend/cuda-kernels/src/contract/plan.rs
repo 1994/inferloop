@@ -214,6 +214,9 @@ pub enum LastRowsKind {
     One,
     /// One row per burst segment, `segment_rows` lanes each.
     Segments { segment_rows: usize },
+    /// Gather explicit row indices from `metadata[0..picked]`; negative or out-of-range indices
+    /// write zeros.
+    Indices,
 }
 
 /// Copy of `[lanes, hidden]` rows' last active rows.

@@ -3,6 +3,7 @@
 //! The BF16 and FP16 profiles are distinct from canonical F32 exact attention.
 pub mod catalog;
 pub mod f16;
+pub mod ragged;
 mod workspace;
 use super::attention_oxide::{Geometry, owners};
 use super::capture;
@@ -128,6 +129,7 @@ pub struct Support {
     prefill_d256: Arc<Function>,
     paged_bf16: Option<PagedBf16Kernels>,
     paged_fp8: Option<PagedFp8Kernels>,
+    ragged: Option<ragged::RaggedKernels>,
     /// Page `i` maps to page `i`: the table of NVFP4 caches staged at logical positions.
     staged_pages: Option<Allocation<i32>>,
     scratch: workspace::Scratch,
@@ -218,6 +220,7 @@ impl Support {
         };
         let supports_fp8_mma = device.target().supports_compute(DType::Fp8E4M3);
         let paged_fp8 = PagedFp8Kernels::load(&module, arithmetic, supports_fp8_mma)?;
+        let ragged = ragged::RaggedKernels::load(&module, arithmetic, supports_fp8_mma)?;
         let staged_pages = if paged_fp8.is_some() {
             let pages = i32::try_from(capacity / KV_BLOCK_TOKENS).map_err(device_error)?;
             Some(device.runtime().upload((0..pages).collect())?)
@@ -236,6 +239,7 @@ impl Support {
             prefill_d256: load_prefill(d256_name, catalog::SMEM_D256_BYTES)?,
             paged_bf16,
             paged_fp8,
+            ragged,
             staged_pages,
             scratch: workspace::Scratch::new(
                 device, capacity, lanes, q_width, kv_width, arithmetic,

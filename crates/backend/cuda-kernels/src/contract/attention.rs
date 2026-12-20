@@ -349,6 +349,43 @@ pub struct PrefillAppendPlan {
     pub block: usize,
 }
 
+/// Append of heterogeneous ragged rows indexed by per-row `(slot_id, position)` metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RaggedAppendPlan {
+    /// Number of KV heads in the cache and input buffers.
+    pub kv_heads: usize,
+    /// Total rows in the ragged activation buffer (active rows plus inactive tail).
+    pub rows: usize,
+    /// Tokens per physical KV page.
+    pub block: usize,
+    /// Total slot rows in the two-axis page table.
+    pub table_rows: usize,
+}
+
+/// One ragged KV append launch over F32 activation keys and values.
+#[derive(Clone, Copy, Debug)]
+pub struct RaggedAppendBuffers<'a> {
+    pub cache: KvCache<'a>,
+    pub keys: Buffer<'a, f32>,
+    pub values: Buffer<'a, f32>,
+    /// Per-row metadata (`rows * 4`): `[token_id, slot_id, position, role]`.
+    pub row_meta: Buffer<'a, i32>,
+    /// Two-axis page table `[table_rows, table_cols]`.
+    pub table: Buffer<'a, i32>,
+}
+
+/// One ragged KV append launch over BF16 activation keys and values.
+#[derive(Clone, Copy, Debug)]
+pub struct RaggedAppendBf16Buffers<'a> {
+    pub cache: KvCache<'a>,
+    pub keys: Buffer<'a, Bf16>,
+    pub values: Buffer<'a, Bf16>,
+    /// Per-row metadata (`rows * 4`): `[token_id, slot_id, position, role]`.
+    pub row_meta: Buffer<'a, i32>,
+    /// Two-axis page table `[table_rows, table_cols]`.
+    pub table: Buffer<'a, i32>,
+}
+
 /// Append of one launch across a pool's lanes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LanesAppendPlan {
@@ -474,6 +511,32 @@ pub trait Attention: Send + Sync {
     ) -> Result<()> {
         let _ = (recording, plan, buffers);
         Err(unsupported("Attention::append_lanes_bf16"))
+    }
+
+    /// Append heterogeneous ragged F32 activation rows indexed by per-row `(slot_id, position)`.
+    /// # Errors
+    /// Fails when the plan or buffers disagree, or the launch is rejected.
+    fn append_ragged(
+        &self,
+        recording: &Recording<'_>,
+        plan: RaggedAppendPlan,
+        buffers: RaggedAppendBuffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, plan, buffers);
+        Err(unsupported("Attention::append_ragged"))
+    }
+
+    /// Append heterogeneous ragged BF16 activation rows indexed by per-row `(slot_id, position)`.
+    /// # Errors
+    /// Fails when the plan or buffers disagree, or the launch is rejected.
+    fn append_ragged_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: RaggedAppendPlan,
+        buffers: RaggedAppendBf16Buffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, plan, buffers);
+        Err(unsupported("Attention::append_ragged_bf16"))
     }
 
     /// Dense attention over every query.

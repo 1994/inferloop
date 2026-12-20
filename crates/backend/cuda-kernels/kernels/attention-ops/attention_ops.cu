@@ -1748,6 +1748,56 @@ __device__ __forceinline__ void attn_append_lanes_bf16_impl(
     kv_put<NVFP4>(values, dst_idx, dim, __bfloat162float(v_in[idx]), v_scale, fmt);
 }
 
+template <bool NVFP4, typename ActT>
+__device__ __forceinline__ void attn_append_ragged_impl(
+    void* __restrict__ keys,
+    void* __restrict__ values,
+    const ActT* __restrict__ k_in,
+    const ActT* __restrict__ v_in,
+    const int* __restrict__ row_meta,
+    const int* __restrict__ table,
+    int rows,
+    int kv_heads,
+    int capacity,
+    int dim,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int table_rows,
+    int table_cols,
+    int fmt) {
+    const int64_t total = static_cast<int64_t>(rows) * kv_heads * dim;
+    const int64_t idx =
+        static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+    const int col = static_cast<int>(idx % dim);
+    const int64_t rk = idx / dim;
+    const int kv = static_cast<int>(rk % kv_heads);
+    const int r = static_cast<int>(rk / kv_heads);
+    const int slot_id = row_meta[static_cast<int64_t>(r) * 4 + 1];
+    const int position = row_meta[static_cast<int64_t>(r) * 4 + 2];
+    if (slot_id < 0 || slot_id >= table_rows || position < 0) {
+        return;
+    }
+    const int page = position / block_size;
+    if (page >= table_cols) {
+        return;
+    }
+    const int physical = table[static_cast<int64_t>(slot_id) * table_cols + page];
+    if (physical < 0) {
+        return;
+    }
+    const int dst_row = physical * block_size + (position % block_size);
+    if (dst_row >= capacity) {
+        return;
+    }
+    const int64_t dst_idx = (static_cast<int64_t>(kv) * capacity + dst_row) * dim + col;
+    kv_put<NVFP4>(keys, dst_idx, dim, load_act(k_in[idx]), k_scale, fmt);
+    kv_put<NVFP4>(values, dst_idx, dim, load_act(v_in[idx]), v_scale, fmt);
+}
+
 template <bool NVFP4>
 __device__ __forceinline__ void attn_append_pooled_impl(
     void* __restrict__ keys,
@@ -2010,6 +2060,94 @@ __global__ void attn_append_lanes_bf16_nvfp4(
     int table_group,
     int fmt) {
     attn_append_lanes_bf16_impl<true>(keys, values, k_in, v_in, metadata, table, lanes, kv_heads, capacity, dim, k_scale, v_scale, block_size, per_lane, table_cols, table_group, fmt);
+}
+
+__global__ void attn_append_ragged(
+    void* __restrict__ keys,
+    void* __restrict__ values,
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const int* __restrict__ row_meta,
+    const int* __restrict__ table,
+    int rows,
+    int kv_heads,
+    int capacity,
+    int dim,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int table_rows,
+    int table_cols,
+    int fmt) {
+    attn_append_ragged_impl<false, float>(
+        keys, values, k_in, v_in, row_meta, table, rows, kv_heads, capacity, dim, k_scale, v_scale,
+        block_size, table_rows, table_cols, fmt);
+}
+
+__global__ void attn_append_ragged_nvfp4(
+    void* __restrict__ keys,
+    void* __restrict__ values,
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const int* __restrict__ row_meta,
+    const int* __restrict__ table,
+    int rows,
+    int kv_heads,
+    int capacity,
+    int dim,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int table_rows,
+    int table_cols,
+    int fmt) {
+    attn_append_ragged_impl<true, float>(
+        keys, values, k_in, v_in, row_meta, table, rows, kv_heads, capacity, dim, k_scale, v_scale,
+        block_size, table_rows, table_cols, fmt);
+}
+
+__global__ void attn_append_ragged_bf16(
+    void* __restrict__ keys,
+    void* __restrict__ values,
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    const int* __restrict__ row_meta,
+    const int* __restrict__ table,
+    int rows,
+    int kv_heads,
+    int capacity,
+    int dim,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int table_rows,
+    int table_cols,
+    int fmt) {
+    attn_append_ragged_impl<false, __nv_bfloat16>(
+        keys, values, k_in, v_in, row_meta, table, rows, kv_heads, capacity, dim, k_scale, v_scale,
+        block_size, table_rows, table_cols, fmt);
+}
+
+__global__ void attn_append_ragged_bf16_nvfp4(
+    void* __restrict__ keys,
+    void* __restrict__ values,
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    const int* __restrict__ row_meta,
+    const int* __restrict__ table,
+    int rows,
+    int kv_heads,
+    int capacity,
+    int dim,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int table_rows,
+    int table_cols,
+    int fmt) {
+    attn_append_ragged_impl<true, __nv_bfloat16>(
+        keys, values, k_in, v_in, row_meta, table, rows, kv_heads, capacity, dim, k_scale, v_scale,
+        block_size, table_rows, table_cols, fmt);
 }
 
 __global__ void attn_dense(
