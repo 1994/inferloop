@@ -186,6 +186,7 @@ impl CudaExecutor {
         let device = self.loaded.device();
         // Demote live hot prefixes (including page-backed KV) to host RAM before dropping the pool.
         while self.prefix.evict_hot(device, self.slots.as_mut()) {}
+        self.ragged = None;
         self.worker = None;
         self.homes.clear();
         self.drafter.detach();

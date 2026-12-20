@@ -9,6 +9,7 @@ use super::capacity;
 use super::metadata;
 use super::nvfp4_gemm;
 use super::program;
+use super::ragged_program::RaggedStateBinding;
 use super::slot_recurrent;
 use super::slot_replay;
 use super::slot_states;
@@ -1206,6 +1207,46 @@ impl SlotPool {
             (None, Some(graph)) => graph.cursors(),
             (None, None) => &[],
         }
+    }
+
+    /// Borrow shared paged KV, recurrent roots, and the `[slots, blocks]` page table for
+    /// capturing a [`super::ragged_program::RaggedProgram`]; returns `Ok(None)` when unpaged.
+    ///
+    /// # Errors
+    /// Returns an error if the page table view cannot be constructed.
+    pub(crate) fn ragged_binding(&self) -> Result<Option<RaggedStateBinding<'_>>> {
+        let Some(paging) = self.paging.as_ref() else {
+            return Ok(None);
+        };
+        let table_root = RowMajor::new(
+            self.table_memory.buffer(),
+            self.slots,
+            self.table_memory.len() / self.slots.max(1),
+        )
+        .map_err(device_error)?;
+        Ok(Some(RaggedStateBinding {
+            slots: self.slots,
+            capacity: self.capacity,
+            table_root,
+            kv_caches: &paging.shared,
+            recurrent_roots: &self.states.roots,
+        }))
+    }
+
+    /// Physical page IDs currently owned by `slot`, or `None` when unpaged or out of range.
+    #[must_use]
+    pub(crate) fn slot_owned_pages(&self, slot: usize) -> Option<&[i32]> {
+        self.paging
+            .as_ref()
+            .and_then(|paging| paging.owned.get(slot).map(Vec::as_slice))
+    }
+
+    /// Advance every graph cursor covering `slot` to `rows` after an external ragged replay.
+    ///
+    /// # Errors
+    /// Rejects unknown slots or out-of-range cursors.
+    pub(crate) fn advance_slot_cursor(&mut self, slot: usize, rows: usize) -> Result<()> {
+        self.set_slot_cursors(slot, rows)
     }
 
     /// Take a free slot, if any remain.

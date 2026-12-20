@@ -14,7 +14,7 @@ use crate::resident::ragged_batch::{
 };
 use crate::resident::ragged_program::{
     DescriptorLayout, RaggedAttentionInfo, RaggedConfig, RaggedProgram, RaggedStateBinding,
-    check_eligible,
+    check_eligible, readout_rungs,
 };
 use crate::resident::slot_states::SlotStates;
 use crate::resident::{DeviceProgram, ProgramWeights, PromptScratchRegistry};
@@ -1094,6 +1094,11 @@ fn check_readout_free_and_validation(
         out5.is_empty(),
         "{label} readout_count=0 must return empty vec"
     );
+    let greedy5 = h.ragged.execute_greedy(device, packed)?;
+    assert!(
+        greedy5.is_empty(),
+        "{label} greedy readout_count=0 must return empty vec"
+    );
 
     let mut bad_batch_info = packed.clone();
     bad_batch_info.batch_info.pop();
@@ -1113,6 +1118,30 @@ fn check_readout_free_and_validation(
     pack_into(&segs6, h.ragged.geometry_for(16)?, packed)?;
     let out6 = h.ragged.execute(device, packed)?;
     assert_logits_close(&out6[..VOCAB], &r0_p6[0], tol, &format!("{label} step6 s0"));
+
+    // Verify segment leaves KV/recurrent positions unchanged so execute and execute_greedy
+    // evaluate identical inputs across multiple readout rows.
+    let segs7 = [
+        make_seg(0, SegmentRole::Verify, &[9, 11], &[22, 23], 2, 24),
+        make_seg(1, SegmentRole::Verify, &[13], &[14], 1, 15),
+    ];
+    pack_into(&segs7, h.ragged.geometry_for(16)?, packed)?;
+    let out7 = h.ragged.execute(device, packed)?;
+    let greedy7 = h.ragged.execute_greedy(device, packed)?;
+    assert_eq!(greedy7.len(), 3, "{label} step7 greedy row count");
+    for row in 0..3 {
+        let slice = &out7[row * VOCAB..(row + 1) * VOCAB];
+        let expected = slice
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(idx, _)| u32::try_from(idx).unwrap_or(u32::MAX))
+            .ok_or_else(|| Error::invariant("empty logits row"))?;
+        assert_eq!(
+            greedy7[row], expected,
+            "{label} step7 greedy mismatch row {row}"
+        );
+    }
     Ok(())
 }
 
@@ -1180,7 +1209,38 @@ fn run_hybrid_case(
         [50, 51, 52],
         [7, 4, 2],
         (tol, &format!("{label} step3")),
-    )
+    )?;
+    let segs_verify = [
+        make_seg(0, SegmentRole::Verify, &[60, 61], &[8, 9], 2, 10),
+        make_seg(1, SegmentRole::Verify, &[62], &[5], 1, 6),
+    ];
+    pack_into(&segs_verify, h.ragged.geometry_for(16)?, &mut packed)?;
+    let logits_v = h.ragged.execute(device, &packed)?;
+    let greedy_v = h.ragged.execute_greedy(device, &packed)?;
+    assert_eq!(greedy_v.len(), 3, "{label} hybrid greedy row count");
+    for row in 0..3 {
+        let slice = &logits_v[row * VOCAB..(row + 1) * VOCAB];
+        let expected = slice
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(idx, _)| u32::try_from(idx).unwrap_or(u32::MAX))
+            .ok_or_else(|| Error::invariant("empty hybrid logits row"))?;
+        assert_eq!(
+            greedy_v[row], expected,
+            "{label} hybrid greedy mismatch row {row}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn readout_rungs_forms_power_of_two_ladder() {
+    assert_eq!(readout_rungs(0), [] as [usize; 0]);
+    assert_eq!(readout_rungs(1), vec![1]);
+    assert_eq!(readout_rungs(2), vec![1, 2]);
+    assert_eq!(readout_rungs(6), vec![1, 2, 4, 6]);
+    assert_eq!(readout_rungs(8), vec![1, 2, 4, 8]);
 }
 
 #[test]

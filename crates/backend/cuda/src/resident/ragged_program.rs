@@ -11,11 +11,13 @@ use super::batch::{self, Dispatch32, States};
 use super::batch_projection;
 use super::buffers::{RowMajor, buffer};
 use super::capture::{Capture, CaptureMode, error};
+use super::exact_lm_head::{ExactLmHeadIndex, ExactLmHeadScratch, matches_hidden_lm_head};
+use super::greedy::Greedy;
 use super::narrow_kv::{NarrowCaches, NarrowElement};
 use super::norm_rope;
 use super::nvfp4_gemm::{self, QuantPairPlan};
 use super::prefill_projection::{self, DensePlan, MlpPlan, record_fused_norm};
-use super::program::ProgramWeights;
+use super::program::{ActivationQuantization, ProgramWeights};
 use super::prompt_scratch::Partials;
 use super::ragged_batch::{
     INACTIVE_READOUT_ROW, INACTIVE_ROLE_CODE, INACTIVE_SLOT_ID, INACTIVE_STATE_POSITION,
@@ -23,22 +25,28 @@ use super::ragged_batch::{
     RAGGED_HEADER_NUM_SEGMENTS, RAGGED_HEADER_TOTAL_CTAS, RAGGED_HEADER_TOTAL_TOKENS,
     RAGGED_HEADER_WORDS, RAGGED_META_POSITION_OFFSET, RAGGED_META_STRIDE, RaggedGeometry,
 };
-use crate::constants::{AUX_KERNEL_TILE, CONV_KERNEL_SIZE, KV_BLOCK_TOKENS, MAX_POOL_SLOTS};
+use crate::constants::{
+    AUX_KERNEL_TILE, CONV_KERNEL_SIZE, F32_BYTES, KV_BLOCK_TOKENS, MAX_POOL_SLOTS, MIB,
+};
+#[cfg(test)]
 use crate::device::asynchronous::block_on;
 use crate::device::cublaslt::Support as CublasSupport;
 use crate::device::{CudaDevice, PinnedUpload, ReadbackSource, Readbacks, device_error};
 use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::mlp::ProjectionWeight;
+use crate::tuning::greedy::select as select_greedy_tile;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::catalog::FLASHINFER_LANE_MULTIPLE;
 use infer_cuda_kernels::contract::{
-    Buffer, CONV_HISTORY, EmbeddingBatchPlan, KvBuffers, KvCache, LastRowsKind, LastRowsPlan,
-    Owner, RaggedAppendBf16Buffers, RaggedAppendBuffers, RaggedAppendPlan, RaggedConvBf16Buffers,
-    RaggedConvBuffers, RaggedConvPlan, RaggedDeltaBf16Buffers, RaggedDeltaBuffers, RaggedDeltaPlan,
-    Recording, RopeBf16Buffers, RopeBuffers, RopeMode, RopePlan,
+    Buffer, CONV_HISTORY, EmbeddingBatchPlan, KvBuffers, KvCache, LMHEAD_MAX_BATCH_ROWS,
+    LastRowsKind, LastRowsPlan, Owner, RaggedAppendBf16Buffers, RaggedAppendBuffers,
+    RaggedAppendPlan, RaggedConvBf16Buffers, RaggedConvBuffers, RaggedConvPlan,
+    RaggedDeltaBf16Buffers, RaggedDeltaBuffers, RaggedDeltaPlan, Recording, RopeBf16Buffers,
+    RopeBuffers, RopeMode, RopePlan,
 };
 use infer_ir::{DType, DataflowGraph, TensorNode, TensorOp};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// Word offset of the two-word active-row header slice (`[max_kv_len, total_tokens]`).
 const ACTIVE_ROWS_OFFSET: usize = 2;
@@ -66,6 +74,18 @@ const DELTA_INPUT_COUNT: usize = 5;
 const DELTA_DECAY_INPUT: usize = 3;
 /// Index of the constant bias vector inside `TensorOp::Delta::inputs`.
 const DELTA_BIAS_INPUT: usize = 4;
+/// Words written per greedy readout row (`[token_id, invalid_flag]`).
+const GREEDY_TOKEN_FIELDS: usize = 2;
+/// Maximum pinned bytes allowed for logits readback staging (matches `Readbacks` limit).
+pub const MAX_LOGITS_READBACK_BYTES: usize = 64 * MIB;
+/// Conservative fixed CUDA Graph driver overhead per captured bucket graph.
+const RAGGED_GRAPH_FIXED_BYTES: u64 = 2 * MIB as u64;
+/// Conservative fixed CUDA Graph driver overhead per captured readout tail graph.
+const RAGGED_READOUT_GRAPH_BYTES: u64 = 512 * 1024;
+/// Conservative per-IR-node CUDA Graph driver overhead per captured bucket graph.
+const RAGGED_BYTES_PER_NODE: u64 = 8 * 1024;
+/// Conservative upper-bound scratch reservation for NVFP4/partial projection buffers.
+const RAGGED_WORKSPACE_RESERVE_BYTES: u64 = 16 * MIB as u64;
 
 /// Shared pool state bound into a [`RaggedProgram`] at graph capture time.
 pub struct RaggedStateBinding<'a> {
@@ -313,12 +333,50 @@ struct CapturedBucket {
     graph: Graph,
 }
 
+#[expect(
+    dead_code,
+    reason = "Retains device buffers referenced by the captured readout greedy graph"
+)]
+enum GreedyBacking {
+    Logits(Box<Greedy>),
+    ExactLmHead(Box<ExactLmHeadScratch>),
+}
+
+/// Captured tail graphs projecting `readout_hidden[0..rows]` into logits or greedy token IDs.
+struct ReadoutRung {
+    rows: usize,
+    logits_graph: Graph,
+    greedy_graph: Graph,
+    _backing: GreedyBacking,
+}
+
+/// Strictly increasing power-of-two readout rung ladder ending at `max_readouts`.
+#[must_use]
+pub fn readout_rungs(max_readouts: usize) -> Vec<usize> {
+    if max_readouts == 0 {
+        return Vec::new();
+    }
+    let mut rungs = Vec::new();
+    let mut value = 1usize;
+    while value < max_readouts {
+        rungs.push(value);
+        match value.checked_mul(2) {
+            Some(next) => value = next,
+            None => break,
+        }
+    }
+    rungs.push(max_readouts);
+    rungs
+}
+
 /// Multi-bucket ragged CUDA Graph program over shared pool KV and recurrent state.
 ///
-/// Field drop order is significant: `buckets` (CUDA graphs) are declared first so they destroy
-/// before any device buffer, arena, workspace, or weight owner they reference.
+/// Field drop order is significant: `buckets` and `readout_rungs` (CUDA graphs) are declared
+/// first so they destroy before any device buffer, arena, workspace, or weight owner they
+/// reference.
 pub struct RaggedProgram {
     buckets: Vec<CapturedBucket>,
+    readout_rungs: Vec<ReadoutRung>,
     layout: DescriptorLayout,
     group_size: usize,
     cta_tile_q: usize,
@@ -326,7 +384,9 @@ pub struct RaggedProgram {
     host_staging: Vec<i32>,
     upload: PinnedUpload<i32>,
     readbacks: Readbacks,
+    token_readbacks: Readbacks<i32>,
     logits: Allocation<f32>,
+    greedy_tokens: Allocation<i32>,
     descriptors: DeviceDescriptors,
     _readout_hidden: Allocation<f32>,
     _attn_bridge: Option<AttentionBridge>,
@@ -784,7 +844,6 @@ struct CaptureContext<'a> {
     attn_bridge: Option<&'a AttentionBridge>,
     partials: &'a Partials,
     readout_hidden: &'a Allocation<f32>,
-    logits: &'a Allocation<f32>,
     external_dummy: &'a Allocation<f32>,
     table_dummy: &'a Allocation<i32>,
     placeholder_states: &'a mut States,
@@ -793,7 +852,6 @@ struct CaptureContext<'a> {
     nvfp4: &'a mut nvfp4_gemm::Workspace,
     bucket: usize,
     bucket_readouts: usize,
-    vocabulary: usize,
 }
 
 impl CaptureContext<'_> {
@@ -1244,7 +1302,7 @@ impl CaptureContext<'_> {
     }
 
     fn record_logits(
-        &mut self,
+        &self,
         scope: &Recording<'_>,
         node: &TensorNode,
         arena: &ActivationArena,
@@ -1268,34 +1326,15 @@ impl CaptureContext<'_> {
                 .kernels
                 .projection
                 .last_rows_bf16(scope, &plan, gathered, input, readout_rows)
-                .map_err(error)?;
+                .map_err(error)
         } else {
             let input = arena.get(node.inputs[0]).map_err(error)?;
             self.weights
                 .kernels
                 .projection
                 .last_rows(scope, &plan, gathered, buffer(&input)?, readout_rows)
-                .map_err(error)?;
+                .map_err(error)
         }
-        let weight = self
-            .weights
-            .projections
-            .get(&node.inputs[1])
-            .ok_or_else(|| error("ragged logits weight missing"))?;
-        let out_slice = self
-            .logits
-            .operand()
-            .slice(0..self.bucket_readouts * self.vocabulary)
-            .map_err(error)?;
-        batch_projection::record_rows(
-            (&self.weights.kernels, scope),
-            self.nvfp4,
-            weight,
-            self.weights.activation_quantization(node.inputs[1]),
-            RowMajor::new(gathered, self.bucket_readouts, columns)?,
-            RowMajor::new(out_slice, self.bucket_readouts, self.vocabulary)?,
-            self.bucket_readouts,
-        )
     }
 
     fn record_specialized_node(
@@ -1548,18 +1587,194 @@ fn allocate_nvfp4_workspace(
     graph: &DataflowGraph,
     weights: &ProgramWeights,
     config: &RaggedConfig,
+    rungs: &[usize],
 ) -> Result<nvfp4_gemm::Workspace> {
-    let mut widths = Vec::with_capacity(config.buckets.len() * 2 + 1);
+    let mut widths = Vec::with_capacity(config.buckets.len() * 2 + rungs.len() + 1);
     widths.push(1);
     for &bucket in &config.buckets {
         widths.push(bucket);
         widths.push(config.max_readouts.min(bucket));
     }
+    widths.extend_from_slice(rungs);
+    widths.sort_unstable();
+    widths.dedup();
     let mut nvfp4 = nvfp4_gemm::Workspace::pool(device, graph, weights, &widths)?;
     for &bucket in &config.buckets {
         nvfp4.prepare_prompt_rows(device, graph, weights, bucket, false)?;
     }
     Ok(nvfp4)
+}
+
+fn logits_weight_id(graph: &DataflowGraph) -> Result<infer_core::TensorId> {
+    let logits_id = graph
+        .logits
+        .ok_or_else(|| Error::unsupported("ragged program requires a logits output"))?;
+    let node = graph
+        .nodes
+        .iter()
+        .find(|node| node.op == TensorOp::Linear && node.outputs.contains(&logits_id))
+        .ok_or_else(|| Error::unsupported("ragged logits node missing"))?;
+    node.inputs
+        .get(1)
+        .copied()
+        .ok_or_else(|| Error::unsupported("ragged logits weight input missing"))
+}
+
+fn allocate_readout_buffers(
+    device: &CudaDevice,
+    config: &RaggedConfig,
+) -> Result<(Allocation<f32>, Allocation<f32>, Allocation<i32>)> {
+    let readout_hidden_len = config
+        .max_readouts
+        .checked_mul(config.hidden)
+        .ok_or_else(|| Error::invalid("ragged readout_hidden size overflow"))?;
+    let logits_len = config
+        .max_readouts
+        .checked_mul(config.vocabulary)
+        .ok_or_else(|| Error::invalid("ragged logits size overflow"))?;
+    let greedy_len = config
+        .max_readouts
+        .checked_mul(GREEDY_TOKEN_FIELDS)
+        .ok_or_else(|| Error::invalid("ragged greedy token size overflow"))?;
+    Ok((
+        device.runtime().zeros(readout_hidden_len)?,
+        device.runtime().zeros(logits_len)?,
+        device.runtime().zeros(greedy_len)?,
+    ))
+}
+
+fn capture_greedy_rung(
+    device: &CudaDevice,
+    weights: &ProgramWeights,
+    nvfp4: &mut nvfp4_gemm::Workspace,
+    (weight, act_quant, exact_index): (
+        &ProjectionWeight,
+        Option<ActivationQuantization>,
+        Option<&Arc<ExactLmHeadIndex>>,
+    ),
+    (readout_hidden, logits, greedy_tokens): (&Allocation<f32>, &Allocation<f32>, &Allocation<i32>),
+    (rows, hidden, vocabulary): (usize, usize, usize),
+) -> Result<(Graph, GreedyBacking)> {
+    let hidden_len = rows * hidden;
+    let logits_len = rows * vocabulary;
+    if rows <= LMHEAD_MAX_BATCH_ROWS
+        && let Some(index) = exact_index
+    {
+        let scratch = ExactLmHeadScratch::new(device, rows, Arc::clone(index))?;
+        let mut exact_used = false;
+        let graph = device
+            .tile()
+            .capture(|scope| {
+                let h = readout_hidden
+                    .operand()
+                    .slice(0..hidden_len)
+                    .map_err(error)?;
+                let t = greedy_tokens
+                    .buffer()
+                    .slice(0..rows * GREEDY_TOKEN_FIELDS)
+                    .map_err(error)?;
+                exact_used = scratch.record(device, scope, h, t)?;
+                Ok(())
+            })
+            .map_err(device_error)?;
+        if exact_used {
+            return Ok((graph, GreedyBacking::ExactLmHead(Box::new(scratch))));
+        }
+    }
+    let tile = select_greedy_tile(
+        device,
+        rows,
+        vocabulary,
+        weights.autotune,
+        &weights.resident_tuning,
+    );
+    let selector = Greedy::new(device, rows, vocabulary, tile)?;
+    let logits_slice = logits.slice(0..logits_len).map_err(device_error)?;
+    let graph = device
+        .tile()
+        .capture(|scope| {
+            let in_slice = readout_hidden
+                .operand()
+                .slice(0..hidden_len)
+                .map_err(error)?;
+            let out_slice = logits.operand().slice(0..logits_len).map_err(error)?;
+            batch_projection::record_rows(
+                (&weights.kernels, scope),
+                nvfp4,
+                weight,
+                act_quant,
+                RowMajor::new(in_slice, rows, hidden)?,
+                RowMajor::new(out_slice, rows, vocabulary)?,
+                rows,
+            )?;
+            selector.record_into(scope, &logits_slice, greedy_tokens, 0)
+        })
+        .map_err(device_error)?;
+    Ok((graph, GreedyBacking::Logits(Box::new(selector))))
+}
+
+fn capture_readout_rungs(
+    device: &CudaDevice,
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+    nvfp4: &mut nvfp4_gemm::Workspace,
+    buffers: (&Allocation<f32>, &Allocation<f32>, &Allocation<i32>),
+    (hidden, vocabulary, rungs): (usize, usize, &[usize]),
+) -> Result<Vec<ReadoutRung>> {
+    let weight_id = logits_weight_id(graph)?;
+    let weight = weights
+        .projections
+        .get(&weight_id)
+        .ok_or_else(|| Error::invalid("ragged logits weight missing"))?;
+    let act_quant = weights.activation_quantization(weight_id);
+    let exact_index = weights
+        .exact_lm_head
+        .as_ref()
+        .filter(|index| matches_hidden_lm_head(graph, index));
+    let (readout_hidden, logits, _) = buffers;
+    let mut captured = Vec::with_capacity(rungs.len());
+    for &rows in rungs {
+        let hidden_len = rows
+            .checked_mul(hidden)
+            .ok_or_else(|| Error::invalid("ragged readout hidden slice overflow"))?;
+        let logits_len = rows
+            .checked_mul(vocabulary)
+            .ok_or_else(|| Error::invalid("ragged readout logits slice overflow"))?;
+        let logits_graph = device
+            .tile()
+            .capture(|scope| {
+                let in_slice = readout_hidden
+                    .operand()
+                    .slice(0..hidden_len)
+                    .map_err(error)?;
+                let out_slice = logits.operand().slice(0..logits_len).map_err(error)?;
+                batch_projection::record_rows(
+                    (&weights.kernels, scope),
+                    nvfp4,
+                    weight,
+                    act_quant,
+                    RowMajor::new(in_slice, rows, hidden)?,
+                    RowMajor::new(out_slice, rows, vocabulary)?,
+                    rows,
+                )
+            })
+            .map_err(device_error)?;
+        let (greedy_graph, backing) = capture_greedy_rung(
+            device,
+            weights,
+            nvfp4,
+            (weight, act_quant, exact_index),
+            buffers,
+            (rows, hidden, vocabulary),
+        )?;
+        captured.push(ReadoutRung {
+            rows,
+            logits_graph,
+            greedy_graph,
+            _backing: backing,
+        });
+    }
+    Ok(captured)
 }
 
 fn warm_delegated(
@@ -1604,6 +1819,103 @@ fn warm_delegated(
 }
 
 impl RaggedProgram {
+    /// Conservative device-memory quote covering arenas, staging, descriptor/readout buffers,
+    /// and CUDA Graph driver overhead for `config`.
+    ///
+    /// # Errors
+    /// Returns an error if layout or element counts overflow.
+    pub fn required_bytes(
+        _device: &CudaDevice,
+        graph: &DataflowGraph,
+        weights: &ProgramWeights,
+        config: &RaggedConfig,
+        attn: RaggedAttentionInfo,
+    ) -> Result<u64> {
+        let layout = DescriptorLayout::new(config, attn)?;
+        let f32_bytes = u64::try_from(F32_BYTES).map_err(device_error)?;
+        let i32_bytes = u64::try_from(size_of::<i32>()).map_err(device_error)?;
+        let arena = u64::try_from(ActivationArena::required_bytes_for(
+            graph,
+            layout.max_bucket,
+            weights.activation_dtype,
+        )?)
+        .map_err(device_error)?;
+        let bridge = u64::try_from(ActivationArena::required_bridge_bytes(
+            graph,
+            weights,
+            weights.activation_dtype,
+            layout.max_bucket,
+        )?)
+        .map_err(device_error)?;
+        let mma_bytes = if attn.has_attention {
+            let mma_cap = if attn.uses_nvfp4_kv {
+                layout
+                    .max_kv_pages
+                    .checked_mul(KV_BLOCK_TOKENS)
+                    .ok_or_else(|| Error::invalid("ragged NVFP4 staging overflow"))?
+            } else {
+                KV_BLOCK_TOKENS
+            };
+            u64::try_from(catalog::workspace_bytes_for(
+                Arithmetic::Bf16,
+                mma_cap,
+                layout.max_bucket,
+                attn.max_q_width,
+                attn.max_kv_width,
+            )?)
+            .map_err(device_error)?
+        } else {
+            0
+        };
+        let attn_bridge = if attn.has_attention
+            && weights.activation_dtype == ActivationDtype::Bf16
+            && weights.kv_element != NarrowElement::Bf16
+        {
+            (layout.max_bucket as u64)
+                .checked_mul(attn.max_q_width as u64)
+                .and_then(|n| n.checked_mul(2))
+                .and_then(|n| n.checked_mul(f32_bytes))
+                .ok_or_else(|| Error::invalid("ragged attention bridge byte overflow"))?
+        } else {
+            0
+        };
+        let readout_hidden = (config.max_readouts as u64)
+            .checked_mul(config.hidden as u64)
+            .and_then(|n| n.checked_mul(f32_bytes))
+            .ok_or_else(|| Error::invalid("ragged readout_hidden byte overflow"))?;
+        let logits = (config.max_readouts as u64)
+            .checked_mul(config.vocabulary as u64)
+            .and_then(|n| n.checked_mul(f32_bytes))
+            .ok_or_else(|| Error::invalid("ragged logits byte overflow"))?;
+        let descriptors = (layout.total_words as u64)
+            .checked_mul(i32_bytes)
+            .ok_or_else(|| Error::invalid("ragged descriptor byte overflow"))?;
+        let rungs = readout_rungs(config.max_readouts).len() as u64;
+        let bucket_headroom = (config.buckets.len() as u64).saturating_mul(
+            RAGGED_GRAPH_FIXED_BYTES
+                .saturating_add((graph.nodes.len() as u64).saturating_mul(RAGGED_BYTES_PER_NODE)),
+        );
+        let readout_headroom = rungs
+            .saturating_mul(2)
+            .saturating_mul(RAGGED_READOUT_GRAPH_BYTES);
+        [
+            bridge,
+            mma_bytes,
+            attn_bridge,
+            readout_hidden,
+            logits,
+            descriptors,
+            bucket_headroom,
+            readout_headroom,
+            RAGGED_WORKSPACE_RESERVE_BYTES,
+        ]
+        .into_iter()
+        .try_fold(arena, |sum, part| {
+            sum.checked_add(part)
+                .ok_or_else(|| Error::invalid("ragged required_bytes overflow"))
+        })
+    }
+
     /// Capture static ragged CUDA Graphs for every bucket in `config.buckets`.
     ///
     /// # Errors
@@ -1624,24 +1936,16 @@ impl RaggedProgram {
             ));
         }
         let layout = DescriptorLayout::new(config, attn)?;
+        let rungs = readout_rungs(config.max_readouts);
         let descriptors = DeviceDescriptors::allocate(device, layout)?;
         let (widest_arena, mut bucket_arenas) =
             allocate_shared_arenas(device, graph, weights, &config.buckets, layout.max_bucket)?;
-        let mut nvfp4 = allocate_nvfp4_workspace(device, graph, weights, config)?;
+        let mut nvfp4 = allocate_nvfp4_workspace(device, graph, weights, config, &rungs)?;
         let partials = allocate_partials(device, graph, weights, layout.max_bucket)?;
         let (mma, attn_bridge) = allocate_attention_support(device, weights, layout, attn)?;
         let mut delegated = CublasSupport::new(device);
         warm_delegated(&mut delegated, graph, weights, &config.buckets);
-        let readout_hidden_len = config
-            .max_readouts
-            .checked_mul(config.hidden)
-            .ok_or_else(|| Error::invalid("ragged readout_hidden size overflow"))?;
-        let logits_len = config
-            .max_readouts
-            .checked_mul(config.vocabulary)
-            .ok_or_else(|| Error::invalid("ragged logits size overflow"))?;
-        let readout_hidden = device.runtime().zeros(readout_hidden_len)?;
-        let logits = device.runtime().zeros(logits_len)?;
+        let (readout_hidden, logits, greedy_tokens) = allocate_readout_buffers(device, config)?;
         let external_dummy = device.runtime().zeros(config.hidden)?;
         let table_dummy = device.runtime().zeros(binding.capacity / KV_BLOCK_TOKENS)?;
         let mut placeholder_states = States::new();
@@ -1662,7 +1966,6 @@ impl RaggedProgram {
                 attn_bridge: attn_bridge.as_ref(),
                 partials: &partials,
                 readout_hidden: &readout_hidden,
-                logits: &logits,
                 external_dummy: &external_dummy,
                 table_dummy: &table_dummy,
                 placeholder_states: &mut placeholder_states,
@@ -1671,7 +1974,6 @@ impl RaggedProgram {
                 nvfp4: &mut nvfp4,
                 bucket,
                 bucket_readouts,
-                vocabulary: config.vocabulary,
             };
             buckets.push(CapturedBucket {
                 bucket,
@@ -1679,10 +1981,20 @@ impl RaggedProgram {
                 graph: ctx.capture_bucket(arena)?,
             });
         }
+        let readout_rungs = capture_readout_rungs(
+            device,
+            graph,
+            weights,
+            &mut nvfp4,
+            (&readout_hidden, &logits, &greedy_tokens),
+            (config.hidden, config.vocabulary, &rungs),
+        )?;
         let upload = PinnedUpload::single(device, layout.total_words)?;
-        let readbacks = Readbacks::allocated(device, logits_len)?;
+        let readbacks = Readbacks::allocated(device, logits.len())?;
+        let token_readbacks = Readbacks::allocated(device, greedy_tokens.len())?;
         Ok(Self {
             buckets,
+            readout_rungs,
             layout,
             group_size: attn.group_size,
             cta_tile_q: attn.cta_tile_q,
@@ -1690,7 +2002,9 @@ impl RaggedProgram {
             host_staging: vec![0; layout.total_words],
             upload,
             readbacks,
+            token_readbacks,
             logits,
+            greedy_tokens,
             descriptors,
             _readout_hidden: readout_hidden,
             _attn_bridge: attn_bridge,
@@ -1702,6 +2016,30 @@ impl RaggedProgram {
             _arena: widest_arena,
             _weights: weights.owners(),
         })
+    }
+
+    /// Largest captured token-count bucket.
+    #[must_use]
+    pub const fn max_bucket(&self) -> usize {
+        self.layout.max_bucket
+    }
+
+    /// Maximum active segments supported in one batch.
+    #[must_use]
+    pub const fn max_segments(&self) -> usize {
+        self.layout.max_segments
+    }
+
+    /// Maximum readout rows supported in one batch.
+    #[must_use]
+    pub const fn max_readouts(&self) -> usize {
+        self.layout.max_readouts
+    }
+
+    /// Maximum total physical KV page references supported in one batch.
+    #[must_use]
+    pub const fn max_kv_pages(&self) -> usize {
+        self.layout.max_kv_pages
     }
 
     /// Return the smallest captured bucket holding at least `total_tokens`.
@@ -1737,16 +2075,11 @@ impl RaggedProgram {
         })
     }
 
-    /// Upload descriptors once, replay the matching bucket graph asynchronously, and read back
-    /// active logits.
-    ///
-    /// # Errors
-    /// Returns an error if `packed` violates captured bounds or CUDA execution fails.
-    pub async fn execute_async(
+    fn prepare_step(
         &mut self,
         device: &CudaDevice,
         packed: &PackedRaggedBuffers,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<(usize, usize)> {
         let total_tokens = usize::try_from(packed.header[RAGGED_HEADER_TOTAL_TOKENS])
             .map_err(|_| Error::invalid("ragged header total_tokens negative"))?;
         let num_segments = usize::try_from(packed.header[RAGGED_HEADER_NUM_SEGMENTS])
@@ -1756,10 +2089,11 @@ impl RaggedProgram {
         let bucket = self
             .select_bucket(total_tokens)
             .ok_or_else(|| Error::invalid("ragged total_tokens exceeds captured buckets"))?;
-        let entry = self
+        let (bucket_idx, entry) = self
             .buckets
             .iter()
-            .find(|e| e.bucket == bucket)
+            .enumerate()
+            .find(|(_, e)| e.bucket == bucket)
             .ok_or_else(|| Error::invariant("ragged bucket lookup failed"))?;
         validate_packed_lengths(
             packed,
@@ -1787,29 +2121,124 @@ impl RaggedProgram {
         )?;
         self.upload
             .copy(device, &self.descriptors.storage, &self.host_staging)?;
-        let readout_words = active_readouts * self.vocabulary;
-        let source =
-            (readout_words > 0).then(|| ReadbackSource::slice(&self.logits, 0, readout_words));
-        let mut rows = self
-            .readbacks
-            .run_async(device, &entry.graph, None, &[source])
-            .await?;
-        if readout_words == 0 {
+        Ok((bucket_idx, active_readouts))
+    }
+
+    fn select_readout_rung_index(&self, active_readouts: usize) -> Result<usize> {
+        self.readout_rungs
+            .iter()
+            .position(|rung| rung.rows >= active_readouts)
+            .ok_or_else(|| Error::invalid("ragged readout rung missing"))
+    }
+
+    /// Upload descriptors once, replay the matching bucket graph asynchronously, and read back
+    /// active logits. When `active_readouts == 0`, skips the `lm_head` tail graph completely.
+    ///
+    /// # Errors
+    /// Returns an error if `packed` violates captured bounds or CUDA execution fails.
+    pub async fn execute_async(
+        &mut self,
+        device: &CudaDevice,
+        packed: &PackedRaggedBuffers,
+    ) -> Result<Vec<f32>> {
+        let (bucket_idx, active_readouts) = self.prepare_step(device, packed)?;
+        if active_readouts == 0 {
+            let entry = &self.buckets[bucket_idx];
+            let _ = self
+                .readbacks
+                .run_async(device, &entry.graph, None, &[None])
+                .await?;
             return Ok(Vec::new());
         }
+        let rung_idx = self.select_readout_rung_index(active_readouts)?;
+        let entry = &self.buckets[bucket_idx];
+        let rung = &self.readout_rungs[rung_idx];
+        let readout_words = active_readouts * self.vocabulary;
+        let source = ReadbackSource::slice(&self.logits, 0, readout_words);
+        let mut rows = self
+            .readbacks
+            .run_async(
+                device,
+                &entry.graph,
+                Some(&rung.logits_graph),
+                &[Some(source)],
+            )
+            .await?;
         rows.pop()
             .ok_or_else(|| Error::invariant("ragged program readback missing"))
+    }
+
+    /// Upload descriptors once, replay the matching bucket graph asynchronously with GPU greedy
+    /// selection (`ExactLmHead` when eligible), and return one token ID per active readout row.
+    /// When `active_readouts == 0`, skips the `lm_head` and greedy tail graph completely.
+    ///
+    /// # Errors
+    /// Returns an error if `packed` violates captured bounds, logits contain invalid values, or
+    /// CUDA execution fails.
+    pub async fn execute_greedy_async(
+        &mut self,
+        device: &CudaDevice,
+        packed: &PackedRaggedBuffers,
+    ) -> Result<Vec<u32>> {
+        let (bucket_idx, active_readouts) = self.prepare_step(device, packed)?;
+        if active_readouts == 0 {
+            let entry = &self.buckets[bucket_idx];
+            let _ = self
+                .token_readbacks
+                .run_async(device, &entry.graph, None, &[None])
+                .await?;
+            return Ok(Vec::new());
+        }
+        let rung_idx = self.select_readout_rung_index(active_readouts)?;
+        let entry = &self.buckets[bucket_idx];
+        let rung = &self.readout_rungs[rung_idx];
+        let pair_words = active_readouts * GREEDY_TOKEN_FIELDS;
+        let source = ReadbackSource::slice(&self.greedy_tokens, 0, pair_words);
+        let mut rows = self
+            .token_readbacks
+            .run_async(
+                device,
+                &entry.graph,
+                Some(&rung.greedy_graph),
+                &[Some(source)],
+            )
+            .await?;
+        let pairs = rows
+            .pop()
+            .ok_or_else(|| Error::invariant("ragged program greedy readback missing"))?;
+        (0..active_readouts)
+            .map(|row| {
+                Greedy::decode(
+                    &pairs[row * GREEDY_TOKEN_FIELDS..(row + 1) * GREEDY_TOKEN_FIELDS],
+                    self.vocabulary,
+                )
+            })
+            .collect()
     }
 
     /// Synchronously execute [`Self::execute_async`].
     ///
     /// # Errors
     /// As [`Self::execute_async`].
+    #[cfg(test)]
     pub fn execute(
         &mut self,
         device: &CudaDevice,
         packed: &PackedRaggedBuffers,
     ) -> Result<Vec<f32>> {
         block_on(self.execute_async(device, packed))
+    }
+
+    /// Synchronously execute [`Self::execute_greedy_async`].
+    ///
+    /// # Errors
+    /// As [`Self::execute_greedy_async`].
+    #[cfg(test)]
+    pub fn execute_greedy(
+        &mut self,
+        device: &CudaDevice,
+        packed: &PackedRaggedBuffers,
+    ) -> Result<Vec<u32>> {
+        block_on(self.execute_greedy_async(device, packed))
     }
 }
