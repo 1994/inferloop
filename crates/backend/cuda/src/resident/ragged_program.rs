@@ -3,7 +3,7 @@
 //! Lowers heterogeneous prefill, decode, and verify segments into one static CUDA Graph per
 //! configured token-count bucket, reusing existing batched GEMM, fused `Norm+RoPE`, `FlashInfer`
 //! ragged paged attention, ragged 4-tap convolution, and ragged gated delta kernels.
-use super::arena::ActivationDtype;
+use super::arena::{ActivationArena, ActivationDtype};
 use super::attention_decode;
 use super::attention_mma::ragged::{RaggedBf16Buffers, RaggedBuffers, RaggedDescriptor};
 use super::attention_mma::{Arithmetic, Support, catalog};
@@ -18,22 +18,22 @@ use super::prefill_projection::{self, DensePlan, MlpPlan, record_fused_norm};
 use super::program::ProgramWeights;
 use super::prompt_scratch::Partials;
 use super::ragged_batch::{
-    INACTIVE_READOUT_ROW, PackedRaggedBuffers, RAGGED_BATCH_INFO_STRIDE, RAGGED_BUCKETS,
+    INACTIVE_READOUT_ROW, INACTIVE_ROLE_CODE, INACTIVE_SLOT_ID, INACTIVE_STATE_POSITION,
+    INACTIVE_TOKEN_ID, PackedRaggedBuffers, RAGGED_BATCH_INFO_STRIDE, RAGGED_BUCKETS,
     RAGGED_HEADER_NUM_SEGMENTS, RAGGED_HEADER_TOTAL_CTAS, RAGGED_HEADER_TOTAL_TOKENS,
     RAGGED_HEADER_WORDS, RAGGED_META_POSITION_OFFSET, RAGGED_META_STRIDE, RaggedGeometry,
 };
-use crate::constants::{
-    AUX_KERNEL_TILE, CONV_HISTORY, CONV_KERNEL_SIZE, KV_BLOCK_TOKENS, MAX_POOL_SLOTS,
-};
+use crate::constants::{AUX_KERNEL_TILE, CONV_KERNEL_SIZE, KV_BLOCK_TOKENS, MAX_POOL_SLOTS};
 use crate::device::asynchronous::block_on;
+use crate::device::cublaslt::Support as CublasSupport;
 use crate::device::{CudaDevice, PinnedUpload, ReadbackSource, Readbacks, device_error};
 use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::mlp::ProjectionWeight;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::catalog::FLASHINFER_LANE_MULTIPLE;
 use infer_cuda_kernels::contract::{
-    Buffer, EmbeddingBatchPlan, KvBuffers, KvCache, LastRowsKind, LastRowsPlan, Owner,
-    RaggedAppendBf16Buffers, RaggedAppendBuffers, RaggedAppendPlan, RaggedConvBf16Buffers,
+    Buffer, CONV_HISTORY, EmbeddingBatchPlan, KvBuffers, KvCache, LastRowsKind, LastRowsPlan,
+    Owner, RaggedAppendBf16Buffers, RaggedAppendBuffers, RaggedAppendPlan, RaggedConvBf16Buffers,
     RaggedConvBuffers, RaggedConvPlan, RaggedDeltaBf16Buffers, RaggedDeltaBuffers, RaggedDeltaPlan,
     Recording, RopeBf16Buffers, RopeBuffers, RopeMode, RopePlan,
 };
@@ -331,6 +331,7 @@ pub struct RaggedProgram {
     _readout_hidden: Allocation<f32>,
     _attn_bridge: Option<AttentionBridge>,
     _mma: Option<Support>,
+    _delegated: CublasSupport,
     _nvfp4: nvfp4_gemm::Workspace,
     _partials: Partials,
     _bucket_arenas: Vec<ActivationArena>,
@@ -668,15 +669,69 @@ fn copy_span(dst: &mut [i32], span: DescriptorSpan, src: &[i32], label: &str) ->
     Ok(())
 }
 
+fn validate_packed_lengths(
+    packed: &PackedRaggedBuffers,
+    (num_segments, total_tokens, total_ctas): (usize, usize, usize),
+    (bucket, max_segments, max_kv_pages, max_ctas): (usize, usize, usize, usize),
+) -> Result<()> {
+    let min_row_meta = total_tokens
+        .checked_mul(RAGGED_META_STRIDE)
+        .ok_or_else(|| Error::invalid("ragged row_meta minimum overflow"))?;
+    let max_row_meta = bucket
+        .checked_mul(RAGGED_META_STRIDE)
+        .ok_or_else(|| Error::invalid("ragged row_meta maximum overflow"))?;
+    let min_batch_info = num_segments
+        .checked_mul(RAGGED_BATCH_INFO_STRIDE)
+        .ok_or_else(|| Error::invalid("ragged batch_info minimum overflow"))?;
+    let indptr_min = num_segments
+        .checked_add(INDPTR_SENTINEL)
+        .ok_or_else(|| Error::invalid("ragged indptr minimum overflow"))?;
+    if num_segments == 0
+        || num_segments > max_segments
+        || total_ctas > max_ctas
+        || packed.kv_indices.len() > max_kv_pages
+        || packed.segments.len() != num_segments
+        || packed.row_meta.len() < min_row_meta
+        || packed.row_meta.len() > max_row_meta
+        || !packed.row_meta.len().is_multiple_of(RAGGED_META_STRIDE)
+        || packed.batch_info.len() < min_batch_info
+        || packed.q_indptr.len() < indptr_min
+        || packed.kv_indptr.len() < indptr_min
+        || packed.kv_last_page_len.len() < num_segments
+        || packed.kv_len_arr.len() < num_segments
+        || packed.request_indices.len() < total_ctas
+        || packed.qo_tile_indices.len() < total_ctas
+        || packed.kv_tile_indices.len() < total_ctas
+    {
+        return Err(Error::invalid(
+            "ragged descriptor lengths invalid or exceed captured capacity",
+        ));
+    }
+    Ok(())
+}
+
 fn stage_descriptors(
     staging: &mut [i32],
     layout: DescriptorLayout,
     packed: &PackedRaggedBuffers,
-    bucket_readouts: usize,
+    (bucket, bucket_readouts): (usize, usize),
 ) -> Result<()> {
     copy_span(staging, layout.header, &packed.header, "header")?;
     copy_span(staging, layout.row_meta, &packed.row_meta, "row_meta")?;
-    let pad_start = layout.row_meta.offset + packed.row_meta.len();
+    let active_meta_words = packed.row_meta.len();
+    let bucket_meta_words = bucket * RAGGED_META_STRIDE;
+    for row_base in (layout.row_meta.offset + active_meta_words
+        ..layout.row_meta.offset + bucket_meta_words)
+        .step_by(RAGGED_META_STRIDE)
+    {
+        staging[row_base..row_base + RAGGED_META_STRIDE].copy_from_slice(&[
+            INACTIVE_TOKEN_ID,
+            INACTIVE_SLOT_ID,
+            INACTIVE_STATE_POSITION,
+            INACTIVE_ROLE_CODE,
+        ]);
+    }
+    let pad_start = layout.row_meta.offset + bucket_meta_words;
     let pad_end = (pad_start + RAGGED_META_POSITION_OFFSET).min(layout.row_meta.end());
     staging[pad_start..pad_end].fill(0);
     copy_span(staging, layout.batch_info, &packed.batch_info, "batch_info")?;
@@ -728,6 +783,7 @@ struct CaptureContext<'a> {
     binding: &'a RaggedStateBinding<'a>,
     descriptors: &'a DeviceDescriptors,
     mma: Option<&'a Support>,
+    delegated: &'a mut CublasSupport,
     attn_bridge: Option<&'a AttentionBridge>,
     partials: &'a Partials,
     readout_hidden: &'a Allocation<f32>,
@@ -1256,12 +1312,14 @@ impl CaptureContext<'_> {
         if let Some(consumed) =
             norm_rope::record_ragged(scope, (index, self.graph), arena, self.weights, rope_meta)?
         {
+            self.delegated.clear_narrow_cache();
             *skip_through = Some(index + consumed - 1);
             return Ok(true);
         }
         if let Some(fused) =
             mlp.fused_norm((index, &self.graph.nodes), arena, self.weights, self.nvfp4)?
         {
+            self.delegated.clear_narrow_cache();
             record_fused_norm(scope, fused, self.weights, self.nvfp4)?;
             if let Some(second) = fused.absorbed_node() {
                 *skip_through = Some(second);
@@ -1284,6 +1342,7 @@ impl CaptureContext<'_> {
                     (self.weights, profile),
                 )?
             {
+                self.delegated.clear_narrow_cache();
                 *skip_through = Some(second);
                 return Ok(true);
             }
@@ -1291,10 +1350,12 @@ impl CaptureContext<'_> {
         if dense.narrow(index) {
             let profile = self.device.profile().map_err(error)?;
             if prefill_projection::record_narrow(scope, node, arena, (self.weights, profile))? {
+                self.delegated.clear_narrow_cache();
                 return Ok(true);
             }
         }
         if is_logits {
+            self.delegated.clear_narrow_cache();
             self.record_logits(scope, node, arena)?;
             return Ok(true);
         }
@@ -1307,17 +1368,22 @@ impl CaptureContext<'_> {
             self.nvfp4,
             active_rows,
         )? {
+            self.delegated.clear_narrow_cache();
             *skip_through = Some(until);
             return Ok(true);
         }
-        mlp.record(
+        if mlp.record(
             scope,
             (index, &self.graph.nodes),
             arena,
             self.weights,
             self.nvfp4,
             active_rows,
-        )
+        )? {
+            self.delegated.clear_narrow_cache();
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn record_node(
@@ -1346,10 +1412,11 @@ impl CaptureContext<'_> {
                 self.weights,
                 self.partials,
                 self.nvfp4,
-                None,
+                Some(self.delegated),
                 Some(self.descriptors.active_rows()?),
             ),
             Dispatch32::Batched => {
+                self.delegated.clear_narrow_cache();
                 let mut no_fusion = None;
                 Capture {
                     device: self.device,
@@ -1382,6 +1449,7 @@ impl CaptureContext<'_> {
         mlp.prepare_vendor(self.device, self.graph, self.weights, arena, self.nvfp4)
             .map_err(device_error)?;
         self.nvfp4.begin_quant_capture();
+        self.delegated.clear_narrow_cache();
         let result = self.device.tile().capture(|scope| {
             let mut skip_through = None;
             for (index, node) in self.graph.nodes.iter().enumerate() {
@@ -1396,11 +1464,15 @@ impl CaptureContext<'_> {
                     (&dense, &mlp, &mut skip_through),
                     arena,
                 )? {
+                    if node.op != TensorOp::Linear {
+                        self.delegated.clear_narrow_cache();
+                    }
                     self.record_node(scope, node, arena)?;
                 }
             }
             Ok(())
         });
+        self.delegated.clear_narrow_cache();
         self.nvfp4.end_quant_capture();
         result.map_err(device_error)
     }
@@ -1442,7 +1514,10 @@ fn allocate_attention_support(
         return Ok((None, None));
     }
     let mma_cap = if attn.uses_nvfp4_kv {
-        layout.max_kv_pages * KV_BLOCK_TOKENS
+        layout
+            .max_kv_pages
+            .checked_mul(KV_BLOCK_TOKENS)
+            .ok_or_else(|| Error::invalid("ragged NVFP4 staging capacity overflow"))?
     } else {
         KV_BLOCK_TOKENS
     };
@@ -1505,6 +1580,11 @@ impl RaggedProgram {
     ) -> Result<Self> {
         validate_config(config, binding.slots)?;
         let attn = check_eligible(device, graph, weights, binding)?;
+        if attn.has_attention && config.max_kv_pages == 0 {
+            return Err(Error::invalid(
+                "ragged program with attention requires max_kv_pages > 0",
+            ));
+        }
         let layout = DescriptorLayout::new(config, attn)?;
         let descriptors = DeviceDescriptors::allocate(device, layout)?;
         let (widest_arena, mut bucket_arenas) =
@@ -1512,18 +1592,23 @@ impl RaggedProgram {
         let mut nvfp4 = allocate_nvfp4_workspace(device, graph, weights, config)?;
         let partials = allocate_partials(device, graph, weights, layout.max_bucket)?;
         let (mma, attn_bridge) = allocate_attention_support(device, weights, layout, attn)?;
-        let readout_hidden = device
-            .runtime()
-            .zeros(config.max_readouts * config.hidden)?;
-        let logits = device
-            .runtime()
-            .zeros(config.max_readouts * config.vocabulary)?;
+        let mut delegated = CublasSupport::new(device);
+        let readout_hidden_len = config
+            .max_readouts
+            .checked_mul(config.hidden)
+            .ok_or_else(|| Error::invalid("ragged readout_hidden size overflow"))?;
+        let logits_len = config
+            .max_readouts
+            .checked_mul(config.vocabulary)
+            .ok_or_else(|| Error::invalid("ragged logits size overflow"))?;
+        let readout_hidden = device.runtime().zeros(readout_hidden_len)?;
+        let logits = device.runtime().zeros(logits_len)?;
         let external_dummy = device.runtime().zeros(config.hidden)?;
         let table_dummy = device.runtime().zeros(binding.capacity / KV_BLOCK_TOKENS)?;
         let mut placeholder_states = States::new();
         let mut placeholder_fp8 = NarrowCaches::new();
-        let mut placeholder_attention =
-            attention_decode::Workspace::new(device, graph, binding.capacity)?;
+        let empty_graph = DataflowGraph::default();
+        let mut placeholder_attention = attention_decode::Workspace::new(device, &empty_graph, 1)?;
         let mut buckets = Vec::with_capacity(config.buckets.len());
         for (&bucket, arena) in config.buckets.iter().zip(bucket_arenas.iter_mut()) {
             let bucket_readouts = config.max_readouts.min(bucket);
@@ -1534,6 +1619,7 @@ impl RaggedProgram {
                 binding,
                 descriptors: &descriptors,
                 mma: mma.as_ref(),
+                delegated: &mut delegated,
                 attn_bridge: attn_bridge.as_ref(),
                 partials: &partials,
                 readout_hidden: &readout_hidden,
@@ -1555,7 +1641,7 @@ impl RaggedProgram {
             });
         }
         let upload = PinnedUpload::single(device, layout.total_words)?;
-        let readbacks = Readbacks::allocated(device, config.max_readouts * config.vocabulary)?;
+        let readbacks = Readbacks::allocated(device, logits_len)?;
         Ok(Self {
             buckets,
             layout,
@@ -1570,6 +1656,7 @@ impl RaggedProgram {
             _readout_hidden: readout_hidden,
             _attn_bridge: attn_bridge,
             _mma: mma,
+            _delegated: delegated,
             _nvfp4: nvfp4,
             _partials: partials,
             _bucket_arenas: bucket_arenas,
@@ -1635,15 +1722,16 @@ impl RaggedProgram {
             .iter()
             .find(|e| e.bucket == bucket)
             .ok_or_else(|| Error::invariant("ragged bucket lookup failed"))?;
-        if num_segments == 0
-            || num_segments > self.layout.max_segments
-            || total_ctas > self.layout.max_ctas
-            || packed.kv_indices.len() > self.layout.max_kv_pages
-        {
-            return Err(Error::invalid(
-                "ragged descriptor exceeds captured capacity",
-            ));
-        }
+        validate_packed_lengths(
+            packed,
+            (num_segments, total_tokens, total_ctas),
+            (
+                bucket,
+                self.layout.max_segments,
+                self.layout.max_kv_pages,
+                self.layout.max_ctas,
+            ),
+        )?;
         let active_readouts = packed
             .segments
             .iter()
@@ -1652,7 +1740,12 @@ impl RaggedProgram {
         if active_readouts > entry.readouts {
             return Err(Error::invalid("ragged active_readouts exceeds bucket cap"));
         }
-        stage_descriptors(&mut self.host_staging, self.layout, packed, entry.readouts)?;
+        stage_descriptors(
+            &mut self.host_staging,
+            self.layout,
+            packed,
+            (bucket, entry.readouts),
+        )?;
         self.upload
             .copy(device, &self.descriptors.storage, &self.host_staging)?;
         let readout_words = active_readouts * self.vocabulary;

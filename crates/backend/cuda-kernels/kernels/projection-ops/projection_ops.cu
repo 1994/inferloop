@@ -505,11 +505,11 @@ extern "C" __global__ void proj_embedding_ragged(
     }
     const size_t out_idx = static_cast<size_t>(r) * dim + c;
     const int meta_base = r * 4;
+    const int token = row_meta[meta_base];
     const int pos = row_meta[meta_base + 2];
-    if (pos < 0) {
+    if (pos < 0 || token < 0) {
         out[out_idx] = 0.0f;
     } else {
-        const int token = row_meta[meta_base];
         out[out_idx] = __bfloat162float(weight[static_cast<size_t>(token) * dim + c]);
     }
 }
@@ -528,11 +528,11 @@ extern "C" __global__ void proj_embedding_ragged_bf16(
     }
     const size_t out_idx = static_cast<size_t>(r) * dim + c;
     const int meta_base = r * 4;
+    const int token = row_meta[meta_base];
     const int pos = row_meta[meta_base + 2];
-    if (pos < 0) {
+    if (pos < 0 || token < 0) {
         out[out_idx] = __float2bfloat16(0.0f);
     } else {
-        const int token = row_meta[meta_base];
         out[out_idx] = weight[static_cast<size_t>(token) * dim + c];
     }
 }

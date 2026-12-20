@@ -1003,6 +1003,44 @@ fn run_attention_case(
         tol,
         &format!("{label} step4 s1"),
     );
+    check_readout_free_and_validation(device, &mut h, &mut packed, tol, label)
+}
+
+fn check_readout_free_and_validation(
+    device: &CudaDevice,
+    h: &mut TestHarness,
+    packed: &mut PackedRaggedBuffers,
+    tol: f32,
+    label: &str,
+) -> Result<()> {
+    let s0_p5 = [3u32, 4];
+    let _ = run_ref_tokens(&mut h.refs[0], &s0_p5, 19)?;
+    let segs5 = [make_seg(0, SegmentRole::Prefill, &s0_p5, &[19, 20], 0, 21)];
+    pack_into(&segs5, h.ragged.geometry_for(16)?, packed)?;
+    let out5 = h.ragged.execute(device, packed)?;
+    assert!(
+        out5.is_empty(),
+        "{label} readout_count=0 must return empty vec"
+    );
+
+    let mut bad_batch_info = packed.clone();
+    bad_batch_info.batch_info.pop();
+    assert!(
+        h.ragged.execute(device, &bad_batch_info).is_err(),
+        "{label} truncated batch_info must be rejected"
+    );
+    let mut bad_row_meta = packed.clone();
+    bad_row_meta.row_meta.truncate(4);
+    assert!(
+        h.ragged.execute(device, &bad_row_meta).is_err(),
+        "{label} truncated row_meta must be rejected"
+    );
+
+    let r0_p6 = run_ref_tokens(&mut h.refs[0], &[7], 21)?;
+    let segs6 = [make_seg(0, SegmentRole::Decode, &[7], &[21], 1, 22)];
+    pack_into(&segs6, h.ragged.geometry_for(16)?, packed)?;
+    let out6 = h.ragged.execute(device, packed)?;
+    assert_logits_close(&out6[..VOCAB], &r0_p6[0], tol, &format!("{label} step6 s0"));
     Ok(())
 }
 
