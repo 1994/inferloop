@@ -1,13 +1,15 @@
+use infer_core::DeviceId;
 use infer_core::Result;
 use infer_ir::kernel_catalog::{
     ArtifactSet, AttentionConstraints, AttentionGeometry, CellFamily, CellGeometry, CellId,
     CellRequirements, CellScenario, CellSource, CellTarget, CudaCellRequirements, CudaTarget,
-    CudaTargets, DimSet, KernelCatalog, KernelCell, KernelFramework, NumericProfile, Phase, Phases,
-    Rejection, SelectionGroup, TargetDevice,
+    CudaTargets, DimSet, KernelCatalog, KernelCell, KernelFramework, MetalCellRequirements,
+    MetalTarget, NumericProfile, Phase, Phases, Rejection, SelectionGroup, TargetDevice,
 };
 use infer_ir::{
-    CapabilityRequirements, CompiledOp, ComputeCapability, KernelCompatibilityEntry,
-    KernelTierStatus, KvCacheEncoding, VendorLib, VendorLibAvailability,
+    CapabilityRequirements, CompiledOp, ComputeCapability, DType, DeviceBackend,
+    DeviceCapabilities, KernelCompatibilityEntry, KernelTierStatus, KvCacheEncoding,
+    MetalCapabilities, SpeculationCapability, VendorLib, VendorLibAvailability,
 };
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
@@ -506,5 +508,103 @@ fn provenance_compares_the_dispatched_cell_with_the_baseline() -> Result<()> {
         serde_json::to_string(&CellSource::Ineligible).ok(),
         Some(format!("\"{}\"", CellSource::Ineligible.label()))
     );
+    Ok(())
+}
+
+#[test]
+fn metal_requirements_and_backend_mismatches_are_checked() -> Result<()> {
+    const METAL_MATRIX: KernelCell = KernelCell::new(
+        CellId::new("projection.dense.matrix"),
+        CellFamily::PROJECTION,
+        KernelFramework::Msl,
+        "linear_matrix",
+        CellRequirements::Metal(MetalCellRequirements::portable(32).with_simdgroup_matrix()),
+    )
+    .serves(Phases::of(&[Phase::Prefill]), &[NumericProfile::F32]);
+    const METAL_PORTABLE: KernelCell = KernelCell::new(
+        CellId::new("projection.dense.vector"),
+        CellFamily::PROJECTION,
+        KernelFramework::Msl,
+        "linear_vector",
+        CellRequirements::Metal(MetalCellRequirements::portable(32)),
+    )
+    .serves(
+        Phases::of(&[Phase::Prefill, Phase::Decode]),
+        &[NumericProfile::F32],
+    );
+
+    let catalog = KernelCatalog::new([&METAL_MATRIX, &METAL_PORTABLE])?;
+    let scenario = CellScenario {
+        family: CellFamily::PROJECTION,
+        phase: Phase::Prefill,
+        profile: NumericProfile::F32,
+        kv: None,
+        attention: None,
+    };
+
+    let caps = DeviceCapabilities {
+        backend: DeviceBackend::Metal(MetalCapabilities { simd_width: 32 }),
+        device: DeviceId::ONE,
+        compute_dtypes: vec![DType::F32],
+        memory_bytes: 1024,
+        unified_memory: true,
+        profiling: true,
+        speculation: SpeculationCapability::default(),
+    };
+    let from_caps = CellTarget::from_capabilities(&caps);
+    assert_eq!(
+        from_caps,
+        Some(CellTarget {
+            device: TargetDevice::Metal(MetalTarget {
+                simd_width: 32,
+                simdgroup_matrix: true,
+            }),
+            artifacts: ArtifactSet::Assumed,
+        })
+    );
+    let Some(apple) = from_caps else {
+        return Err(infer_core::Error::invariant("missing metal cell target"));
+    };
+    assert_eq!(
+        catalog.resolve(&scenario, &apple)?.cell.id(),
+        METAL_MATRIX.id()
+    );
+
+    let no_matrix = CellTarget::metal(32, false);
+    let fallback = catalog.resolve(&scenario, &no_matrix)?;
+    assert_eq!(fallback.cell.id(), METAL_PORTABLE.id());
+    assert_eq!(
+        fallback.rejected[0].reasons,
+        vec![Rejection::SimdgroupMatrix]
+    );
+    assert_eq!(
+        fallback.rejected[0].reasons[0].to_string(),
+        "simdgroup_matrix unavailable"
+    );
+
+    let narrow = CellTarget::metal(16, false);
+    assert_eq!(
+        METAL_MATRIX.device_rejections(&narrow),
+        vec![
+            Rejection::SimdWidth {
+                required: 32,
+                found: 16,
+            },
+            Rejection::SimdgroupMatrix,
+        ]
+    );
+    assert_eq!(
+        METAL_MATRIX.device_rejections(&target(HOPPER)),
+        vec![Rejection::BackendMismatch]
+    );
+    assert_eq!(
+        PORTABLE.device_rejections(&apple),
+        vec![Rejection::BackendMismatch]
+    );
+    assert_eq!(
+        Rejection::BackendMismatch.to_string(),
+        "cell targets a different backend"
+    );
+    assert_eq!(KernelFramework::Msl.label(), "msl");
     Ok(())
 }

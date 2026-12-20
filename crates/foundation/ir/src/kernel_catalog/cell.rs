@@ -100,6 +100,8 @@ pub enum KernelFramework {
     FlashInfer,
     /// CUTLASS kernels built into a project fatbin.
     Cutlass,
+    /// Project Metal Shading Language kernels compiled at load time.
+    Msl,
 }
 
 impl KernelFramework {
@@ -112,6 +114,7 @@ impl KernelFramework {
             Self::CublasLt => "cublaslt",
             Self::FlashInfer => "flashinfer",
             Self::Cutlass => "cutlass",
+            Self::Msl => "msl",
         }
     }
 }
@@ -288,6 +291,12 @@ impl NumericProfile {
     pub const BF16: Self = Self("bf16");
     /// Plain FP16 operands with F32 accumulation.
     pub const FP16: Self = Self("fp16");
+    /// F32 operands with F32 accumulation.
+    pub const F32: Self = Self("f32");
+    /// GGML grouped-integer block weights decoded to F32.
+    pub const GROUPED_INT: Self = Self("grouped-int");
+    /// MLX affine-quantized group weights decoded to F32.
+    pub const MLX_AFFINE: Self = Self("mlx-affine");
     /// FP8 E4M3 weights with one scale per 128x128 block.
     pub const FP8_BLOCK_128: Self = Self("fp8-block-128");
     /// FP8 E4M3 weights with one scale per output channel.
@@ -363,11 +372,40 @@ impl CudaCellRequirements {
     }
 }
 
-/// Backend requirements of a cell. The variant is the backend discriminator; a Metal variant
-/// joins with the first Metal cell.
+/// What a Metal device must provide to run a cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetalCellRequirements {
+    /// Minimum lanes per SIMD group.
+    pub(super) min_simd_width: u32,
+    /// Whether the implementation uses `simdgroup_matrix` tile instructions.
+    pub(super) simdgroup_matrix: bool,
+}
+
+impl MetalCellRequirements {
+    /// A portable MSL kernel needing at least `min_simd_width` lanes per SIMD group.
+    #[must_use]
+    pub const fn portable(min_simd_width: u32) -> Self {
+        Self {
+            min_simd_width,
+            simdgroup_matrix: false,
+        }
+    }
+
+    /// The implementation uses `simdgroup_matrix` tile instructions.
+    #[must_use]
+    pub const fn with_simdgroup_matrix(self) -> Self {
+        Self {
+            simdgroup_matrix: true,
+            ..self
+        }
+    }
+}
+
+/// Backend requirements of a cell. The variant is the backend discriminator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellRequirements {
     Cuda(CudaCellRequirements),
+    Metal(MetalCellRequirements),
 }
 
 /// One implementation, as its provider declares it.

@@ -11,6 +11,8 @@ use infer_backend_cuda::device::{
 };
 #[cfg(cuda_backend)]
 use infer_backend_cuda::tuning::{TilingTable, table_path_from};
+#[cfg(all(metal_backend, not(cuda_backend)))]
+use infer_backend_metal::{MetalBackend, catalog as metal_catalog};
 use infer_core::{Error, Result};
 use infer_ir::kernel_catalog::{CellSource, KernelSelectionStatus};
 #[cfg(native_backend)]
@@ -400,14 +402,23 @@ fn inspect_tuning_cache() -> TuningCacheSummary {
 }
 
 #[cfg(all(metal_backend, not(cuda_backend)))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "matches the fallible signature shared with CUDA environment probing"
-)]
 fn inspect_environment(_selection: &backend::Selection) -> Result<EnvironmentSection> {
     let tier = |name: &str, status: KernelTierStatus| KernelTierCapability {
         tier: name.to_owned(),
         status,
+    };
+    let Some(target) = MetalBackend::system_cell_target() else {
+        return Ok(EnvironmentSection {
+            backend: "metal",
+            driver_version: None,
+            device: None,
+            kernel_matrix: None,
+            compatibility: Vec::new(),
+            kernel_selections: Vec::new(),
+            vendor_libraries: Vec::new(),
+            tuning_cache: None,
+            note: Some("No unified-memory Metal device available.".into()),
+        });
     };
     let kernel_matrix = HardwareKernelMatrix {
         architecture: "metal".into(),
@@ -417,13 +428,15 @@ fn inspect_environment(_selection: &backend::Selection) -> Result<EnvironmentSec
             tier("unified_memory_kv", KernelTierStatus::Active),
         ],
     };
+    let compatibility = metal_catalog::compatibility_entries(&target);
+    let kernel_selections = metal_catalog::kernel_selections(&target)?;
     Ok(EnvironmentSection {
         backend: "metal",
         driver_version: None,
         device: None,
         kernel_matrix: Some(kernel_matrix),
-        compatibility: Vec::new(),
-        kernel_selections: Vec::new(),
+        compatibility,
+        kernel_selections,
         vendor_libraries: Vec::new(),
         tuning_cache: None,
         note: Some("Metal compiles shaders natively without external cuBLAS libraries.".into()),

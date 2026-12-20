@@ -484,6 +484,10 @@ impl Dispatch {
     pub(crate) const fn pipeline(&self) -> Pipeline {
         self.pipeline
     }
+    /// Whether this dispatch switches to a `simdgroup_matrix` kernel for multi-row passes.
+    pub(crate) const fn has_matrix(&self) -> bool {
+        self.matrix.is_some()
+    }
     /// Records a projection's output columns for the tiled multi-row GEMM.
     #[must_use]
     pub const fn with_columns(mut self, columns: usize) -> Self {

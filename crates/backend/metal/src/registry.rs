@@ -1,4 +1,6 @@
-use infer_core::KernelId;
+use crate::catalog::catalog;
+use infer_core::{KernelId, Result};
+use infer_ir::kernel_catalog::KernelCatalog;
 use infer_ir::{BackendKind, CapabilityRequirements, DType, Operation, PrecisionPlan};
 use infer_spi::{KernelProvider, KernelRegistration, SourceLocation};
 use std::num::NonZeroU64;
@@ -8,6 +10,10 @@ const KERNEL_ID_BASE: u64 = 2000;
 
 pub struct MetalKernels;
 impl KernelProvider for MetalKernels {
+    fn catalog(&self) -> Result<Option<KernelCatalog>> {
+        catalog().map(Some)
+    }
+
     fn kernels(&self) -> Vec<KernelRegistration> {
         [
             Operation::TokenEmbedding,

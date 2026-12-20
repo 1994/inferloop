@@ -14,10 +14,11 @@ mod selection;
 pub use catalog::{KernelCatalog, KernelSelectionStatus, RejectedCell, Resolution};
 pub use cell::{
     CellFamily, CellGeometry, CellId, CellRequirements, CudaCellRequirements, CudaTargets, DimSet,
-    KernelCell, KernelFramework, NumericProfile, Phase, Phases,
+    KernelCell, KernelFramework, MetalCellRequirements, NumericProfile, Phase, Phases,
 };
 pub use evaluate::{
-    ArtifactSet, AttentionGeometry, CellScenario, CellTarget, CudaTarget, Rejection, TargetDevice,
+    ArtifactSet, AttentionGeometry, CellScenario, CellTarget, CudaTarget, MetalTarget, Rejection,
+    TargetDevice,
 };
 pub use provenance::{CellProvenance, CellSource};
 pub use scratch::{ScratchFormula, ScratchPlan, ScratchQuote, ScratchShape};
