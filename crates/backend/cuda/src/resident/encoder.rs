@@ -4,7 +4,10 @@
 //! through cuBLAS Tensor Core GEMMs, fused norms/RoPE/activations/pooling and Tensor-Core
 //! bidirectional `FlashAttention` run through `kernels/encoder-ops`, and pooling precedes the final
 //! linear embedding projection whenever the batch requests pooled embeddings.
-use super::encoder_vision::{EncoderVisionWeights, VisionImage, VisionWorkspace};
+pub mod graph;
+pub mod stem;
+mod vision;
+
 use crate::device::cublaslt::{gemm_bf16, gemm_bf16_out};
 use crate::device::{CudaDevice, PinnedUpload, Readbacks, device_error};
 use crate::kernel_source::runtime::{Allocation, bf16};
@@ -23,6 +26,7 @@ use infer_ir::{
 use infer_models::{DeviceWeight, QuantizedPackage, TensorDtype};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use vision::{EncoderVisionWeights, VisionImage, VisionWorkspace};
 
 /// Bytes per BF16 element.
 const BF16_BYTES: usize = size_of::<u16>();

@@ -1,10 +1,10 @@
 //! Block-pooled sparse indexed attention (`TensorOp::Attention { sparse: Some(..), .. }`).
-use super::{
+use super::{Capture, CaptureMode, error};
+use crate::constants::KV_BLOCK_TOKENS;
+use crate::resident::{
     arena::{ActivationDtype, SlotMemory},
     buffers::{buffer, kv_cache},
-    capture::{Capture, CaptureMode, error},
 };
-use crate::constants::KV_BLOCK_TOKENS;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
     AppendBf16Buffers, AppendBuffers, Attention, Bf16, Buffer, KvCache, PrefillAppendPlan, Rows,
@@ -27,7 +27,11 @@ type WidenedSparse<'a> = (
     clippy::cast_precision_loss,
     reason = "Head dim (<=256) and rope theta are bounded kernel parameters passed as f32"
 )]
-pub(super) fn sparse_plan(op: &TensorOp, rule: usize, rows: usize) -> Result<SparseAttentionPlan> {
+pub(in crate::resident) fn sparse_plan(
+    op: &TensorOp,
+    rule: usize,
+    rows: usize,
+) -> Result<SparseAttentionPlan> {
     let TensorOp::Attention {
         query_heads,
         kv_heads,

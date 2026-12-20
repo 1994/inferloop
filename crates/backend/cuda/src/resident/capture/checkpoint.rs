@@ -1,12 +1,12 @@
 //! State writes and their rollback snapshots share the original per-lane launch geometry.
-use super::shaped::StateTensor;
-use super::{
+use super::state::value_block;
+use super::{Capture, CaptureMode, error};
+use crate::constants::CONV_KERNEL_SIZE;
+use crate::resident::shaped::StateTensor;
+use crate::resident::{
     arena::{ActivationDtype, SlotMemory},
     buffers::buffer,
-    capture::{Capture, CaptureMode, error},
-    capture_state::value_block,
 };
-use crate::constants::CONV_KERNEL_SIZE;
 use infer_core::Result;
 use infer_cuda_kernels::contract::{
     ConvBf16Buffers, ConvBuffers, DeltaBf16Buffers, DeltaBuffers, DeltaStepPlan,
@@ -18,7 +18,7 @@ use std::cell::Cell;
 impl Capture<'_> {
     /// Record only a conv/delta row that has a rollback snapshot. Other row captures
     /// keep their original entry point and kernels.
-    pub(super) fn record_row_checkpoint(
+    pub(in crate::resident) fn record_row_checkpoint(
         &self,
         node: &TensorNode,
         lane: usize,
@@ -35,7 +35,7 @@ impl Capture<'_> {
 
     /// Flat verification lanes own their activation slots; record into them the same state
     /// writer used by pooled checkpoint rows.
-    pub(super) fn record_flat_checkpoint(
+    pub(in crate::resident) fn record_flat_checkpoint(
         &self,
         node: &TensorNode,
         snapshot: &[StateTensor],
@@ -213,17 +213,17 @@ impl Capture<'_> {
 }
 
 #[cfg(not(test))]
-pub(super) const fn flat_checkpoint_enabled() -> bool {
+pub(in crate::resident) const fn flat_checkpoint_enabled() -> bool {
     true
 }
 
 #[cfg(test)]
-pub(super) fn flat_checkpoint_enabled() -> bool {
+pub(in crate::resident) fn flat_checkpoint_enabled() -> bool {
     !LEGACY_FLAT_CAPTURE.get()
 }
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static LEGACY_FLAT_CAPTURE: Cell<bool> =
+    pub(in crate::resident) static LEGACY_FLAT_CAPTURE: Cell<bool> =
         const { Cell::new(false) };
 }

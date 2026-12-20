@@ -1,6 +1,6 @@
 //! Shared head-major scratch for token-chunk recurrent prefill.
 use super::super::batch;
-use super::super::capture_state;
+use super::super::capture::state;
 use super::super::conv_prefill;
 use super::super::recurrent_lowering::{
     Block, Chunk, Delta, Lowering, Mode, Pinned, Recurrence, lower,
@@ -77,8 +77,8 @@ impl Workspace {
                     let shape = [key_heads, value_heads, key_dim, lanes];
                     let selected = if key_dim == ORDERED_DIM && ORDERED_WIDTHS.contains(&lanes) {
                         Some(ORDERED_BLOCK)
-                    } else if capture_state::value_split_override() {
-                        Some(capture_state::value_block(value_dim).map_err(device_error)?)
+                    } else if state::value_split_override() {
+                        Some(state::value_block(value_dim).map_err(device_error)?)
                     } else {
                         select(device, shape, weights.autotune, &weights.resident_tuning)
                     };
@@ -207,8 +207,9 @@ impl Workspace {
         }
         let block = match block {
             Block::Fixed(block) => block,
-            Block::Split => capture_state::value_block(value_dim)
-                .map_err(|_| error("chunk delta value split"))?,
+            Block::Split => {
+                state::value_block(value_dim).map_err(|_| error("chunk delta value split"))?
+            }
         };
         let shape = RecurrentShape {
             key_heads,

@@ -5,8 +5,8 @@
 //! request quotes ([`LoadedTower::footprint`]) are exactly the bytes it allocates.
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::bf16;
-use crate::resident::encoder_graph::EncoderGraph;
-use crate::resident::encoder_stem::{StemProgram, StemWorkspace};
+use crate::resident::encoder::graph::EncoderGraph;
+use crate::resident::encoder::stem::{StemProgram, StemWorkspace};
 use infer_core::{Error, Result};
 use infer_ir::{MediaPlan, Modality, TensorSpec};
 use infer_models::{QuantizedPackage, TensorDtype};

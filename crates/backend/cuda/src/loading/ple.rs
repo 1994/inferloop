@@ -10,7 +10,7 @@ use super::staging::drain_on_err;
 use crate::constants::{MAX_VERIFICATION_WIDTH, MIB, PREFILL_LANES};
 use crate::device::{CudaDevice, DeviceProfile, PinnedUpload};
 use crate::kernel_source::runtime::{Allocation, Graph};
-use crate::resident::capture_ple::MAX_PLE_STAGING_ROWS;
+use crate::resident::capture::ple::MAX_PLE_STAGING_ROWS;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{PleGatherFormat, PleGatherPlan};
 use infer_ir::{MAX_PLE_NGRAM, PleNgram};

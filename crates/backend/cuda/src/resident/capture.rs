@@ -1,3 +1,12 @@
+mod attention;
+mod block_residual;
+pub(in crate::resident) mod checkpoint;
+mod hyper_connection;
+pub mod ple;
+mod rope;
+pub(in crate::resident) mod sparse_attention;
+pub(in crate::resident) mod state;
+
 use super::attention_decode;
 use super::batch;
 use super::narrow_kv;

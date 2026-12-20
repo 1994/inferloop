@@ -7,7 +7,7 @@ use super::attention_lanes;
 use super::attention_lowering::{Lowering, Mode, lower};
 use super::batch_projection;
 use super::buffers::buffer;
-use super::capture_checkpoint;
+use super::capture::checkpoint;
 use super::fusion_batch;
 use super::norm_rope;
 use super::nvfp4_gemm;
@@ -1451,7 +1451,7 @@ impl BatchBuilder<'_> {
                         .flatten()
                         .and_then(|id| lane.checkpoints.get_mut(id));
                     if let Some(snapshot) = snapshot {
-                        if capture_checkpoint::flat_checkpoint_enabled() {
+                        if checkpoint::flat_checkpoint_enabled() {
                             capture.record_flat_checkpoint(node, snapshot)?;
                         } else {
                             capture.record(node)?;

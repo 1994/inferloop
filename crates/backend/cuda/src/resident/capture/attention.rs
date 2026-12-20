@@ -1,12 +1,12 @@
-use super::{
+use super::{Capture, CaptureMode, error};
+use crate::constants::KV_BLOCK_TOKENS;
+use crate::constants::WIDE_PREFILL_LANES;
+use crate::resident::{
     ActivationDtype,
     arena::SlotMemory,
     attention_lowering::{Lowering, Mode, Prepared, lower},
     buffers::{buffer, kv_cache},
-    capture::{Capture, CaptureMode, error},
 };
-use crate::constants::KV_BLOCK_TOKENS;
-use crate::constants::WIDE_PREFILL_LANES;
 use crate::tuning::attention::Choice;
 use infer_core::Result;
 use infer_cuda_kernels::contract::{

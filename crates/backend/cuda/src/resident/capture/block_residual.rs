@@ -3,13 +3,13 @@
 //! They record through the hand-written `inkling-ops` kernels. Rows follow the capture mode: a
 //! flat or per-lane capture holds decode lanes with their own metadata rows, a prefill capture one
 //! sequence's prompt chunk; other modes refuse them rather than read metadata they do not hold.
-use super::shaped::StateTensor;
-use super::{
+use super::{Capture, CaptureMode, error};
+use crate::constants::KV_BLOCK_TOKENS;
+use crate::resident::shaped::StateTensor;
+use crate::resident::{
     arena::{ActivationDtype, SlotMemory},
     buffers::{buffer, kv_cache},
-    capture::{Capture, CaptureMode, error},
 };
-use crate::constants::KV_BLOCK_TOKENS;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
     AppendBuffers, AttentionOperands, BiasedAttention, BlockResidual, Buffer, CONV_HISTORY,
@@ -271,7 +271,7 @@ impl<'a> Capture<'a> {
     }
 
     /// Sigmoid expert routing with the correction bias as its second input.
-    pub(super) fn record_sigmoid_route(
+    pub(in crate::resident) fn record_sigmoid_route(
         &self,
         node: &TensorNode,
         output: &SlotMemory,

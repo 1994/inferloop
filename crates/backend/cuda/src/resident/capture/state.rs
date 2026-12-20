@@ -1,10 +1,10 @@
-use super::capture;
-use super::recurrent_lowering::{Delta, Lowering, Mode, Recurrence, lower};
-use super::shaped::StateTensor;
-use super::{
+use super::super::capture;
+use super::{Capture, error};
+use crate::resident::recurrent_lowering::{Delta, Lowering, Mode, Recurrence, lower};
+use crate::resident::shaped::StateTensor;
+use crate::resident::{
     arena::{ActivationDtype, SlotMemory},
     buffers::{buffer, kv_cache},
-    capture::{Capture, error},
 };
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{
@@ -32,16 +32,16 @@ fn value_split() -> usize {
 
 /// Whether an internal diagnostic overrides the measured chunk-prefill choice.
 #[cfg(not(test))]
-pub(super) const fn value_split_override() -> bool {
+pub(in crate::resident) const fn value_split_override() -> bool {
     false
 }
 #[cfg(test)]
-pub(super) fn value_split_override() -> bool {
+pub(in crate::resident) fn value_split_override() -> bool {
     var_os("INFER_CUDA_RECURRENT_VALUE_SPLIT").is_some()
 }
 
 /// Width of one value-dimension block, rejecting a split that does not divide the dimension.
-pub(super) fn value_block(value_dim: usize) -> Result<usize> {
+pub(in crate::resident) fn value_block(value_dim: usize) -> Result<usize> {
     let split = value_split();
     if split == 0 || !value_dim.is_multiple_of(split) {
         return Err(error("recurrent value split"));

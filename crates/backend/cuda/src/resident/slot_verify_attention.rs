@@ -8,8 +8,8 @@ use super::{
     attention_lowering::{Lowering, Mode, lower},
     batch::{BatchBuilder, States},
     buffers::{buffer, kv_cache},
+    capture::sparse_attention::sparse_plan,
     capture::{Capture, CaptureMode, error},
-    capture_sparse_attention::sparse_plan,
     narrow_kv::{NarrowCaches, NarrowState},
     slot_recurrent::row_buffer,
 };
