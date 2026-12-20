@@ -191,7 +191,7 @@ impl CudaExecutor {
                     .as_ref()
                     .map(|lease| lease.slot)
                     .or(sequence.home),
-                self.drafter.head_pool(),
+                self.drafter.pool(),
                 self.loaded.draft_graph(),
             ) {
                 (Some(slot), Some(pool), Some(draft_graph)) => {
@@ -368,7 +368,7 @@ impl CudaExecutor {
         if let (Some(spec), Some(staged_draft)) = (&mut sequence.speculation, draft) {
             if let Some(snap) = &draft_snap {
                 let draft_covered = covered.saturating_sub(MTP_KV_OFFSET);
-                if let (Some(slot), Some(pool)) = (sequence.home, self.drafter.head_pool_mut()) {
+                if let (Some(slot), Some(pool)) = (sequence.home, self.drafter.pool_mut()) {
                     snap.bind_slot(
                         &device,
                         pool,

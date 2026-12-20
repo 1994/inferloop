@@ -5,7 +5,6 @@ use super::{CudaExecutor, Sequence};
 use crate::constants::MTP_KV_OFFSET;
 use crate::device::asynchronous::block_on;
 use crate::resident::DeviceProgram;
-use crate::resident::dflash2::Engine;
 use crate::resident::encoder::EncoderState;
 use infer_core::{Error, ErrorCode, Result, SessionId, StateId};
 use infer_ir::{FinishedState, OutputReadout};
@@ -650,7 +649,7 @@ impl CudaExecutor {
     /// Lease a `DFlash2` ring to a speculating sequence; without a free ring it decodes plainly.
     fn lease_draft(&mut self, allow_speculation: bool) -> Option<super::DraftState> {
         allow_speculation
-            .then(|| self.drafter.model().and_then(Engine::acquire))
+            .then(|| self.drafter.acquire_cursor())
             .flatten()
             .map(super::DraftState::new)
     }

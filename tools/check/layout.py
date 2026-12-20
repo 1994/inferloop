@@ -69,7 +69,7 @@ MODEL_NAME_PATTERN = re.compile(
 )
 MODEL_NAME_LAYERS = ("crates/backend", "crates/engine")
 MODEL_NAME_COUNTS = {
-    "crates/backend/cuda/src": 249,
+    "crates/backend/cuda/src": 239,
     "crates/backend/cuda-cutile/src": 111,
     "crates/backend/cuda-kernels/src": 148,
     "crates/backend/metal/src": 10,
@@ -88,10 +88,6 @@ DFLASH2_HOME = "resident/dflash2/"
 DFLASH2_REACH = re.compile(r"\bdflash2::|\b(?:resident|super)::(?:\{[^}]*\b)?dflash2\b")
 DFLASH2_ENTRY = {"executor/drafter.rs"}
 DFLASH2_IMPORTERS = {
-    "executor/execution.rs",
-    "executor/mod.rs",
-    "executor/prefix.rs",
-    "executor/state.rs",
     "loading/mod.rs",
 }
 # A new fusion is declared once in the shared IR (`FusedRun`) or the compiler (`FusionRule`) and the

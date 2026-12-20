@@ -1,16 +1,10 @@
 //! CUDA payload and tiered reuse adapter for the shared prefix lifecycle.
 use super::{
     Sequence,
+    drafter::{DraftModelEngine, DraftRingSnapshot, HostDraftRingSnapshot},
     prefix_state::{DraftSnapshot, HostDraftSnapshot, HostProgramSnapshot, ProgramSnapshot},
 };
-use crate::{
-    constants::MTP_KV_OFFSET,
-    device::CudaDevice,
-    resident::{
-        dflash2::{Engine as DraftEngine, HostRingSnapshot, RingSnapshot},
-        slot_batch::SlotPool,
-    },
-};
+use crate::{constants::MTP_KV_OFFSET, device::CudaDevice, resident::slot_batch::SlotPool};
 use infer_core::{Error, Result, SessionId};
 use infer_state::cache::{
     ColdRestore, PrefixCache as SharedPrefixCache, PrefixDemote, PrefixReuse, PrefixSnapshot,
@@ -47,14 +41,14 @@ pub(super) const fn host_prefix_cache_bytes(hot_budget: u64, state_budget: u64) 
 pub struct Snapshot {
     pub target: ProgramSnapshot,
     pub draft: Option<DraftSnapshot>,
-    pub ring: Option<RingSnapshot>,
+    pub ring: Option<DraftRingSnapshot>,
 }
 
 /// Host-resident cold snapshot for evicted non-paged CUDA prefixes.
 pub struct HostSnapshot {
     pub target: HostProgramSnapshot,
     pub draft: Option<HostDraftSnapshot>,
-    pub ring: Option<HostRingSnapshot>,
+    pub ring: Option<HostDraftRingSnapshot>,
     pub bytes: u64,
 }
 
@@ -327,7 +321,7 @@ pub(super) struct Restore<'a> {
     /// The target and draft slot pools a slot-resident sequence binds the snapshot into.
     pub pools: Option<(&'a mut SlotPool, Option<&'a mut SlotPool>)>,
     /// The pooled draft model (`DFlash2`) whose ring receives [`Snapshot::ring`].
-    pub draft_model: Option<&'a DraftEngine>,
+    pub draft_model: Option<&'a DraftModelEngine>,
 }
 impl Restore<'_> {
     pub(super) const fn supports(sequence: &Sequence) -> bool {
