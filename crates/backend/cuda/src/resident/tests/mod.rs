@@ -56,6 +56,7 @@ pub mod prefill_demand;
 #[cfg(feature = "cuda-tile")]
 mod prefill_gemm_bench_check;
 mod projection_lowering;
+mod ragged_batch;
 #[cfg(feature = "cuda-tile")]
 mod recurrent_checkpoint;
 mod recurrent_lowering;

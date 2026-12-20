@@ -3633,3 +3633,81 @@ fn fatbin_dense_segments_bf16_and_rows_match_reference() {
         }
     }
 }
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_last_rows_indices_f32_and_bf16_match_reference() {
+    const LANES: usize = 6;
+    const HIDDEN: usize = 19;
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    let indices = vec![4i32, 0, -1, 6, 99, 2];
+    let picked = indices.len();
+    let d_indices = device.upload(indices.clone()).expect("indices");
+
+    let f32_rows: Vec<f32> = (0..LANES * HIDDEN)
+        .map(|i| idx_f32(i).mul_add(0.25, -1.0))
+        .collect();
+    let d_f32_rows = device.upload(f32_rows.clone()).expect("f32 rows");
+    let d_f32_out = device
+        .upload(vec![-99.0f32; picked * HIDDEN])
+        .expect("f32 out");
+    run_graph(&device, |rec| {
+        proj.last_rows(
+            rec,
+            &LastRowsPlan {
+                kind: LastRowsKind::Indices,
+                lanes: LANES,
+                hidden: HIDDEN,
+            },
+            d_f32_out.buffer(),
+            d_f32_rows.buffer(),
+            d_indices.buffer(),
+        )
+    })
+    .expect("f32 last_rows indices");
+    let got_f32 = device.read(&d_f32_out).expect("read f32 out");
+    for (p, &src) in indices.iter().enumerate() {
+        for col in 0..HIDDEN {
+            let expected = if src >= 0 && src < i32::try_from(LANES).expect("lanes fit i32") {
+                f32_rows[usize::try_from(src).expect("non-negative") * HIDDEN + col]
+            } else {
+                0.0
+            };
+            assert_eq!(got_f32[p * HIDDEN + col], expected, "f32 p={p} col={col}");
+        }
+    }
+
+    let bf16_rows: Vec<bf16> = (0..LANES * HIDDEN)
+        .map(|i| bf16::from_f32(idx_f32(i).mul_add(0.125, -0.5)))
+        .collect();
+    let d_bf16_rows = device.upload(bf16_rows.clone()).expect("bf16 rows");
+    let d_bf16_out = device
+        .upload(vec![-99.0f32; picked * HIDDEN])
+        .expect("bf16 out");
+    run_graph(&device, |rec| {
+        proj.last_rows_bf16(
+            rec,
+            &LastRowsPlan {
+                kind: LastRowsKind::Indices,
+                lanes: LANES,
+                hidden: HIDDEN,
+            },
+            d_bf16_out.buffer(),
+            d_bf16_rows.bf16_buffer(),
+            d_indices.buffer(),
+        )
+    })
+    .expect("bf16 last_rows indices");
+    let got_bf16 = device.read(&d_bf16_out).expect("read bf16 out");
+    for (p, &src) in indices.iter().enumerate() {
+        for col in 0..HIDDEN {
+            let expected = if src >= 0 && src < i32::try_from(LANES).expect("lanes fit i32") {
+                bf16_rows[usize::try_from(src).expect("non-negative") * HIDDEN + col].to_f32()
+            } else {
+                0.0
+            };
+            assert_eq!(got_bf16[p * HIDDEN + col], expected, "bf16 p={p} col={col}");
+        }
+    }
+}

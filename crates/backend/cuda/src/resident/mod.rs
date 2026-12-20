@@ -47,6 +47,7 @@ mod program;
 mod projection_lowering;
 pub(crate) mod prompt_logits;
 pub(crate) mod prompt_scratch;
+pub mod ragged_batch;
 mod recurrent;
 mod recurrent_checkpoint;
 mod recurrent_lowering;

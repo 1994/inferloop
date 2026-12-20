@@ -26,8 +26,9 @@ pub use attention::{
     DenseBuffers, DensePlan, GROUPED_ROWS, KvBuffers, KvCache, KvElement, LanesAppendPlan,
     LanesDecodePlan, MAX_GROUPED_PARTS, PARTIAL_SCALARS, POOLED_TABLES, Partials,
     PooledAppendBuffers, PooledDecodeBuffers, PooledPlan, PrefillAppendPlan, PrefillDecodePlan,
-    SPLIT_MAX_PARTS, STACKED_LANE_ROWS, STACKED_ROWS, SplitDecodePlan, VERIFY_LANES,
-    VerifyDecodeBf16Buffers, VerifyDecodeBuffers, kv_row_len,
+    RaggedAppendBf16Buffers, RaggedAppendBuffers, RaggedAppendPlan, SPLIT_MAX_PARTS,
+    STACKED_LANE_ROWS, STACKED_ROWS, SplitDecodePlan, VERIFY_LANES, VerifyDecodeBf16Buffers,
+    VerifyDecodeBuffers, kv_row_len,
 };
 pub use block_residual::{
     AttentionOperands, BiasedAttention, BlockResidual, GATED_UPDATE_OPERANDS, HeadClip, LogGain,

@@ -5,7 +5,8 @@ use crate::contract::attention::{
     AppendBf16Buffers, AppendBuffers, DecodeBf16Buffers, DecodeBuffers, DecodePlan, DenseBuffers,
     DensePlan, GROUPED_ROWS, KvBuffers, KvCache, LanesAppendPlan, LanesDecodePlan, Partials,
     PooledAppendBuffers, PooledDecodeBuffers, PooledPlan, PrefillAppendPlan, PrefillDecodePlan,
-    STACKED_ROWS, SplitDecodePlan, VERIFY_LANES, VerifyDecodeBuffers,
+    RaggedAppendBf16Buffers, RaggedAppendBuffers, RaggedAppendPlan, STACKED_ROWS, SplitDecodePlan,
+    VERIFY_LANES, VerifyDecodeBuffers,
 };
 use crate::contract::recording::Recording;
 use infer_core::Result;
@@ -86,6 +87,20 @@ fn fp8_e4m3_round(val: f32) -> f32 {
     sign * rounded
 }
 
+fn fp8_e4m3_bits_to_f32(raw: u8) -> f32 {
+    let sign = if (raw & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = (raw >> 3) & 0x0f;
+    let mant = raw & 0x07;
+    if exp == 0 {
+        return sign * f32::from(mant) * (1.0f32 / 512.0f32);
+    }
+    if exp == 15 && mant == 7 {
+        return sign * 448.0f32;
+    }
+    let scale = 2.0f32.powi(i32::from(exp) - 7);
+    sign * (1.0f32 + f32::from(mant) / 8.0f32) * scale
+}
+
 /// The values a reader sees for `rows`, each `dim` long, after a round trip through the cache.
 fn quantize_rows_ref(buffers: KvBuffers<'_>, rows: &[f32], dim: usize, scale: f32) -> Vec<f32> {
     match buffers {
@@ -150,7 +165,7 @@ fn verify_cache_ops(
     [heads, kv_heads, dim]: [usize; 3],
     tol: f32,
 ) {
-    let attn = &kernels(0).attention;
+    let attn = &*kernels(0).attention;
     let first_k = device.upload(k_in[..kv_heads * dim].to_vec()).expect("fk");
     let first_v = device.upload(v_in[..kv_heads * dim].to_vec()).expect("fv");
     let second_k = device.upload(k_in[kv_heads * dim..].to_vec()).expect("sk");
@@ -376,7 +391,7 @@ fn verify_decode_verify(
     got_pref: &[f32],
     dplan: DecodePlan,
 ) {
-    let attn = &kernels(0).attention;
+    let attn = &*kernels(0).attention;
     let v_queries = [
         device
             .upload(vec![0.5f32; dplan.heads * dplan.dim])
@@ -457,7 +472,7 @@ fn verify_decode_lanes(
     got_pref: &[f32],
     dplan: DecodePlan,
 ) {
-    let attn = &kernels(0).attention;
+    let attn = &*kernels(0).attention;
     let stride = dplan.heads * dplan.dim;
     let lane_meta = device.upload(vec![0, 0, 0, 0, 0, 0, 1, 0]).expect("lmeta");
     let l_blocks = 2 * dplan.kv_heads * GROUPED_ROWS;
@@ -525,7 +540,7 @@ fn fatbin_attention_prefill_lanes_and_verify() {
     const LANES: usize = 2;
 
     let (device, _) = Device::open(0).expect("open CUDA device 0");
-    let attn = &kernels(0).attention;
+    let attn = &*kernels(0).attention;
     let key_cache = device.zeros::<f32>(KV_HEADS * BLOCK_CAP * DIM).expect("kc");
     let val_cache = device.zeros::<f32>(KV_HEADS * BLOCK_CAP * DIM).expect("vc");
     let k_rows = vec![1.0f32; LANES * KV_HEADS * DIM];
@@ -621,7 +636,7 @@ fn fatbin_attention_prefill_lanes_and_verify() {
 }
 
 fn verify_dense_sdpa(device: &Device, heads: usize, kv_heads: usize, dim: usize) {
-    let attn = &kernels(0).attention;
+    let attn = &*kernels(0).attention;
     let q_dense = vec![1.0f32; 2 * heads * dim];
     let k_dense = vec![0.5f32; 2 * kv_heads * dim];
     let mut v_dense = vec![0.0f32; 2 * kv_heads * dim];
@@ -796,7 +811,7 @@ fn verify_pooled_slot(
     (heads, kv_heads, dim): (usize, usize, usize),
     kind: PageKind,
 ) {
-    let attn = &kernels(0).attention;
+    let attn = &*kernels(0).attention;
     let (cols, fields, tbl_slots) = (16, 4, 4);
     let ctrl_dev = device.zeros::<i32>(6 * cols).expect("ctrl");
     let t0 = device.zeros::<i32>(tbl_slots).expect("t0");
@@ -1180,7 +1195,7 @@ fn lanes_bf16_verify_gqa4_dim256_matches_scalar_reference() {
     const PAGES: usize = 2;
 
     let (device, _) = Device::open(0).expect("open CUDA device 0");
-    let attn = &kernels(0).attention;
+    let attn = &*kernels(0).attention;
     let key_cache = device
         .zeros::<bf16>(KV_HEADS * PAGES * BLOCK_CAP * DIM)
         .expect("bkc");
@@ -1285,7 +1300,7 @@ fn fatbin_bf16_append_prefill_writes_bf16_cache() {
     const LANES: usize = 2;
 
     let (device, _) = Device::open(0).expect("open CUDA device 0");
-    let attn = &kernels(0).attention;
+    let attn = &*kernels(0).attention;
     let capacity = 2 * BLOCK_CAP;
     let key_cache = device.zeros::<bf16>(KV_HEADS * capacity * DIM).expect("kb");
     let val_cache = device.zeros::<bf16>(KV_HEADS * capacity * DIM).expect("vb");
@@ -1389,7 +1404,7 @@ fn fatbin_bf16_append_and_lanes_write_bf16_cache() {
     const CAPACITY: usize = 64;
 
     let (device, _) = Device::open(0).expect("open CUDA device 0");
-    let attn = &kernels(0).attention;
+    let attn = &*kernels(0).attention;
     let k_in: Vec<bf16> = (0..KV_HEADS * DIM)
         .map(|i| bf16::from_f32(idx_f32(i).mul_add(0.25, -1.0)))
         .collect();
@@ -1442,7 +1457,7 @@ fn fatbin_bf16_append_lanes_write_bf16_cache() {
     const CAPACITY: usize = 64;
 
     let (device, _) = Device::open(0).expect("open CUDA device 0");
-    let attn = &kernels(0).attention;
+    let attn = &*kernels(0).attention;
     let table = device.upload(vec![0i32]).expect("table");
     let lk = device.zeros::<bf16>(KV_HEADS * CAPACITY * DIM).expect("lk");
     let lv = device.zeros::<bf16>(KV_HEADS * CAPACITY * DIM).expect("lv");
@@ -1519,7 +1534,7 @@ fn fatbin_bf16_decode_paged_matches_reference() {
     const CAPACITY: usize = 32;
 
     let (device, _) = Device::open(0).expect("open CUDA device 0");
-    let attn = &kernels(0).attention;
+    let attn = &*kernels(0).attention;
     let mut keys_host = vec![bf16::from_f32(0.0); KV_HEADS * CAPACITY * DIM];
     let mut vals_host = vec![bf16::from_f32(0.0); KV_HEADS * CAPACITY * DIM];
     for kv in 0..KV_HEADS {
@@ -1627,7 +1642,7 @@ fn fatbin_bf16_split_decode_matches_reference() {
     const PARTS: usize = 2;
 
     let (device, _) = Device::open(0).expect("open CUDA device 0");
-    let attn = &kernels(0).attention;
+    let attn = &*kernels(0).attention;
     let mut vals_host = vec![bf16::from_f32(0.0); KV_HEADS * CAPACITY * DIM];
     for kv in 0..KV_HEADS {
         for col in 0..DIM {
@@ -1707,7 +1722,7 @@ fn check_fast_split_decode_bf16(
     const SEQ_LEN: usize = 37;
     const CAPACITY: usize = BLOCKS * BLOCK_CAP;
     const FAST_SPLIT_BF16_TOL: f32 = 2e-2;
-    let attn = &kernels(0).attention;
+    let attn = &*kernels(0).attention;
     let q_f32: Vec<f32> = (0..heads * dim)
         .map(|i| {
             let raw = (idx_f32(i % 13) - 6.0) * 0.125;
@@ -1796,4 +1811,385 @@ fn fatbin_fast_split_decode_bf16_matches_reference() {
     check_fast_split_decode_bf16(&device, (8, 2, 256), PageKind::Bf16);
     check_fast_split_decode_bf16(&device, (16, 8, 128), PageKind::NvFp4);
     check_fast_split_decode_bf16(&device, (8, 2, 256), PageKind::NvFp4);
+}
+
+#[derive(Clone, Copy)]
+enum RaggedCacheKind {
+    F32,
+    Bf16,
+    Fp8,
+    NvFp4,
+}
+
+impl RaggedCacheKind {
+    const fn scales(self) -> [f32; 2] {
+        match self {
+            Self::F32 | Self::Bf16 => [1.0, 1.0],
+            Self::Fp8 => [0.25, 0.5],
+            Self::NvFp4 => [NVFP4_GLOBAL, NVFP4_GLOBAL],
+        }
+    }
+
+    const fn tol(self) -> f32 {
+        match self {
+            Self::Fp8 => TOL_FP8,
+            Self::F32 | Self::Bf16 | Self::NvFp4 => 0.0,
+        }
+    }
+}
+
+const RAGGED_KV_HEADS: usize = 2;
+const RAGGED_DIM: usize = 64;
+const RAGGED_BLOCK: usize = 4;
+const RAGGED_TABLE_ROWS: usize = 3;
+const RAGGED_TABLE_COLS: usize = 2;
+const RAGGED_PHYS_PAGES: usize = 6;
+const RAGGED_CAPACITY: usize = RAGGED_PHYS_PAGES * RAGGED_BLOCK;
+const RAGGED_ROWS: usize = 9;
+const RAGGED_TOTAL_ELEMS: usize = RAGGED_KV_HEADS * RAGGED_CAPACITY * RAGGED_DIM;
+
+struct RaggedAppendInputs {
+    keys_f32: Allocation<f32>,
+    values_f32: Allocation<f32>,
+    keys_bf16: Allocation<bf16>,
+    values_bf16: Allocation<bf16>,
+    row_meta: Allocation<i32>,
+    table: Allocation<i32>,
+}
+
+enum RaggedCacheReadback {
+    Float { keys: Vec<f32>, values: Vec<f32> },
+    NvFp4 { keys: Vec<u8>, values: Vec<u8> },
+}
+
+fn read_ragged_f32_or_bf16(
+    device: &Device,
+    kind: RaggedCacheKind,
+    plan: RaggedAppendPlan,
+    inputs: &RaggedAppendInputs,
+    use_bf16_inputs: bool,
+) -> RaggedCacheReadback {
+    let attn = &*kernels(0).attention;
+    let scales = kind.scales();
+    if matches!(kind, RaggedCacheKind::F32) {
+        let cache_k = device.zeros::<f32>(RAGGED_TOTAL_ELEMS).expect("ck");
+        let cache_v = device.zeros::<f32>(RAGGED_TOTAL_ELEMS).expect("cv");
+        let cache = KvCache {
+            buffers: KvBuffers::F32 {
+                keys: cache_k.buffer(),
+                values: cache_v.buffer(),
+            },
+            groups: RAGGED_KV_HEADS,
+            dim: RAGGED_DIM,
+            scales,
+        };
+        run_ragged_append(device, attn, plan, cache, inputs, use_bf16_inputs);
+        RaggedCacheReadback::Float {
+            keys: device.read(&cache_k).expect("read ck"),
+            values: device.read(&cache_v).expect("read cv"),
+        }
+    } else {
+        let cache_k = device.zeros::<bf16>(RAGGED_TOTAL_ELEMS).expect("ck");
+        let cache_v = device.zeros::<bf16>(RAGGED_TOTAL_ELEMS).expect("cv");
+        let cache = KvCache {
+            buffers: KvBuffers::Bf16 {
+                keys: cache_k.bf16_buffer(),
+                values: cache_v.bf16_buffer(),
+            },
+            groups: RAGGED_KV_HEADS,
+            dim: RAGGED_DIM,
+            scales,
+        };
+        run_ragged_append(device, attn, plan, cache, inputs, use_bf16_inputs);
+        RaggedCacheReadback::Float {
+            keys: device
+                .read(&cache_k)
+                .expect("read ck")
+                .into_iter()
+                .map(bf16::to_f32)
+                .collect(),
+            values: device
+                .read(&cache_v)
+                .expect("read cv")
+                .into_iter()
+                .map(bf16::to_f32)
+                .collect(),
+        }
+    }
+}
+
+fn run_and_read_ragged_cache(
+    device: &Device,
+    kind: RaggedCacheKind,
+    inputs: &RaggedAppendInputs,
+    use_bf16_inputs: bool,
+) -> RaggedCacheReadback {
+    let attn = &*kernels(0).attention;
+    let plan = RaggedAppendPlan {
+        kv_heads: RAGGED_KV_HEADS,
+        rows: RAGGED_ROWS,
+        block: RAGGED_BLOCK,
+        table_rows: RAGGED_TABLE_ROWS,
+    };
+    let scales = kind.scales();
+    match kind {
+        RaggedCacheKind::F32 | RaggedCacheKind::Bf16 => {
+            read_ragged_f32_or_bf16(device, kind, plan, inputs, use_bf16_inputs)
+        }
+        RaggedCacheKind::Fp8 => {
+            let cache_k = device.zeros::<f8e4m3fn>(RAGGED_TOTAL_ELEMS).expect("ck");
+            let cache_v = device.zeros::<f8e4m3fn>(RAGGED_TOTAL_ELEMS).expect("cv");
+            let cache = KvCache {
+                buffers: KvBuffers::Fp8 {
+                    keys: cache_k.operand(),
+                    values: cache_v.operand(),
+                },
+                groups: RAGGED_KV_HEADS,
+                dim: RAGGED_DIM,
+                scales,
+            };
+            run_ragged_append(device, attn, plan, cache, inputs, use_bf16_inputs);
+            RaggedCacheReadback::Float {
+                keys: device
+                    .read(&cache_k)
+                    .expect("read ck")
+                    .into_iter()
+                    .map(|item| fp8_e4m3_bits_to_f32(item.to_bits()) * scales[0])
+                    .collect(),
+                values: device
+                    .read(&cache_v)
+                    .expect("read cv")
+                    .into_iter()
+                    .map(|item| fp8_e4m3_bits_to_f32(item.to_bits()) * scales[1])
+                    .collect(),
+            }
+        }
+        RaggedCacheKind::NvFp4 => {
+            let total_bytes =
+                RAGGED_KV_HEADS * RAGGED_CAPACITY * nvfp4_reference::row_bytes(RAGGED_DIM);
+            let cache_k = device.zeros::<u8>(total_bytes).expect("ck");
+            let cache_v = device.zeros::<u8>(total_bytes).expect("cv");
+            let cache = KvCache {
+                buffers: KvBuffers::NvFp4 {
+                    keys: cache_k.buffer().nvfp4_kv(),
+                    values: cache_v.buffer().nvfp4_kv(),
+                },
+                groups: RAGGED_KV_HEADS,
+                dim: RAGGED_DIM,
+                scales,
+            };
+            run_ragged_append(device, attn, plan, cache, inputs, use_bf16_inputs);
+            RaggedCacheReadback::NvFp4 {
+                keys: device.read(&cache_k).expect("read ck"),
+                values: device.read(&cache_v).expect("read cv"),
+            }
+        }
+    }
+}
+
+fn verify_ragged_cache_output(
+    kind: RaggedCacheKind,
+    actual: RaggedCacheReadback,
+    (want_keys, want_values): (Vec<f32>, Vec<f32>),
+    written_rows: &[bool; RAGGED_KV_HEADS * RAGGED_CAPACITY],
+    use_bf16_inputs: bool,
+) {
+    let scales = kind.scales();
+    match actual {
+        RaggedCacheReadback::NvFp4 { keys, values } => {
+            let row_bytes = nvfp4_reference::row_bytes(RAGGED_DIM);
+            for (row, &written) in written_rows.iter().enumerate() {
+                let start = row * row_bytes;
+                let got_keys = nvfp4_reference::decode_row(
+                    &keys[start..start + row_bytes],
+                    RAGGED_DIM,
+                    scales[0],
+                );
+                let got_values = nvfp4_reference::decode_row(
+                    &values[start..start + row_bytes],
+                    RAGGED_DIM,
+                    scales[1],
+                );
+                let span = row * RAGGED_DIM..(row + 1) * RAGGED_DIM;
+                let exp_keys = if written {
+                    nvfp4_reference::round_trip(&want_keys[span.clone()], RAGGED_DIM, scales[0])
+                } else {
+                    vec![0.0f32; RAGGED_DIM]
+                };
+                let exp_values = if written {
+                    nvfp4_reference::round_trip(&want_values[span], RAGGED_DIM, scales[1])
+                } else {
+                    vec![0.0f32; RAGGED_DIM]
+                };
+                assert_eq!(
+                    got_keys, exp_keys,
+                    "nvfp4 k mismatch row={row} bf16={use_bf16_inputs}"
+                );
+                assert_eq!(
+                    got_values, exp_values,
+                    "nvfp4 v mismatch row={row} bf16={use_bf16_inputs}"
+                );
+            }
+        }
+        RaggedCacheReadback::Float { keys, values } => {
+            let (exp_keys, exp_values) = match kind {
+                RaggedCacheKind::F32 => (want_keys, want_values),
+                RaggedCacheKind::Bf16 => (
+                    want_keys
+                        .into_iter()
+                        .map(|val| bf16::from_f32(val).to_f32())
+                        .collect(),
+                    want_values
+                        .into_iter()
+                        .map(|val| bf16::from_f32(val).to_f32())
+                        .collect(),
+                ),
+                RaggedCacheKind::Fp8 => (
+                    want_keys
+                        .into_iter()
+                        .map(|val| fp8_e4m3_round(val / scales[0]) * scales[0])
+                        .collect(),
+                    want_values
+                        .into_iter()
+                        .map(|val| fp8_e4m3_round(val / scales[1]) * scales[1])
+                        .collect(),
+                ),
+                RaggedCacheKind::NvFp4 => unreachable!(),
+            };
+            assert_close(&keys, &exp_keys, kind.tol(), "ragged append keys");
+            assert_close(&values, &exp_values, kind.tol(), "ragged append values");
+        }
+    }
+}
+
+fn check_append_ragged_case(device: &Device, kind: RaggedCacheKind, use_bf16_inputs: bool) {
+    // Scrambled two-axis page table across 3 slots (6 unique physical pages).
+    let table_host = vec![4i32, 1, 5, 0, 2, 3];
+    // Mixed prefill (slot 0 crossing page 0->1), decode (slot 1 at page 1), verify (slot 2),
+    // negative position on valid slot, negative slot on valid position, and inactive tail.
+    let meta_host = vec![
+        10i32, 0, 3, 0, 11, 0, 4, 0, 12, 1, 5, 1, 13, 2, 1, 2, 14, 2, 2, 2, 15, 0, -1, 0, 16, -1,
+        2, 1, 0, -1, -1, -1, 0, -1, -1, -1,
+    ];
+    let active_rows: &[(usize, usize, usize)] =
+        &[(0, 0, 3), (1, 0, 4), (2, 1, 5), (3, 2, 1), (4, 2, 2)];
+    let key_floats = synthetic_values(RAGGED_ROWS * RAGGED_KV_HEADS * RAGGED_DIM, 13, 7, 29, 14.0);
+    let value_floats =
+        synthetic_values(RAGGED_ROWS * RAGGED_KV_HEADS * RAGGED_DIM, 17, 5, 31, 15.0);
+    let inputs = RaggedAppendInputs {
+        keys_f32: device.upload(key_floats.clone()).expect("k_f32"),
+        values_f32: device.upload(value_floats.clone()).expect("v_f32"),
+        keys_bf16: device
+            .upload(
+                key_floats
+                    .iter()
+                    .copied()
+                    .map(bf16::from_f32)
+                    .collect::<Vec<_>>(),
+            )
+            .expect("k_bf16"),
+        values_bf16: device
+            .upload(
+                value_floats
+                    .iter()
+                    .copied()
+                    .map(bf16::from_f32)
+                    .collect::<Vec<_>>(),
+            )
+            .expect("v_bf16"),
+        row_meta: device.upload(meta_host).expect("row_meta"),
+        table: device.upload(table_host.clone()).expect("table"),
+    };
+    let actual = run_and_read_ragged_cache(device, kind, &inputs, use_bf16_inputs);
+    let round_src = |vals: Vec<f32>| -> Vec<f32> {
+        if use_bf16_inputs {
+            vals.into_iter()
+                .map(|val| bf16::from_f32(val).to_f32())
+                .collect()
+        } else {
+            vals
+        }
+    };
+    let src_keys = round_src(key_floats);
+    let src_values = round_src(value_floats);
+    let mut want_keys = vec![0.0f32; RAGGED_TOTAL_ELEMS];
+    let mut want_values = vec![0.0f32; RAGGED_TOTAL_ELEMS];
+    let mut written_rows = [false; RAGGED_KV_HEADS * RAGGED_CAPACITY];
+    for &(row, slot, pos) in active_rows {
+        let phys = usize::try_from(table_host[slot * RAGGED_TABLE_COLS + (pos / RAGGED_BLOCK)])
+            .expect("valid physical page");
+        let dst_row = phys * RAGGED_BLOCK + (pos % RAGGED_BLOCK);
+        for kv in 0..RAGGED_KV_HEADS {
+            written_rows[kv * RAGGED_CAPACITY + dst_row] = true;
+            let src_start = (row * RAGGED_KV_HEADS + kv) * RAGGED_DIM;
+            let dst_start = (kv * RAGGED_CAPACITY + dst_row) * RAGGED_DIM;
+            want_keys[dst_start..dst_start + RAGGED_DIM]
+                .copy_from_slice(&src_keys[src_start..src_start + RAGGED_DIM]);
+            want_values[dst_start..dst_start + RAGGED_DIM]
+                .copy_from_slice(&src_values[src_start..src_start + RAGGED_DIM]);
+        }
+    }
+    verify_ragged_cache_output(
+        kind,
+        actual,
+        (want_keys, want_values),
+        &written_rows,
+        use_bf16_inputs,
+    );
+}
+
+fn run_ragged_append(
+    device: &Device,
+    attn: &dyn Attention,
+    plan: RaggedAppendPlan,
+    cache: KvCache<'_>,
+    inputs: &RaggedAppendInputs,
+    use_bf16_inputs: bool,
+) {
+    if use_bf16_inputs {
+        run_graph(device, |rec| {
+            attn.append_ragged_bf16(
+                rec,
+                plan,
+                RaggedAppendBf16Buffers {
+                    cache,
+                    keys: inputs.keys_bf16.bf16_buffer(),
+                    values: inputs.values_bf16.bf16_buffer(),
+                    row_meta: inputs.row_meta.buffer(),
+                    table: inputs.table.buffer(),
+                },
+            )
+        })
+        .expect("append_ragged_bf16");
+    } else {
+        run_graph(device, |rec| {
+            attn.append_ragged(
+                rec,
+                plan,
+                RaggedAppendBuffers {
+                    cache,
+                    keys: inputs.keys_f32.buffer(),
+                    values: inputs.values_f32.buffer(),
+                    row_meta: inputs.row_meta.buffer(),
+                    table: inputs.table.buffer(),
+                },
+            )
+        })
+        .expect("append_ragged");
+    }
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_append_ragged_matches_reference() {
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    for kind in [
+        RaggedCacheKind::F32,
+        RaggedCacheKind::Bf16,
+        RaggedCacheKind::Fp8,
+        RaggedCacheKind::NvFp4,
+    ] {
+        check_append_ragged_case(&device, kind, false);
+        check_append_ragged_case(&device, kind, true);
+    }
 }

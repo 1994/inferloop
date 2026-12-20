@@ -6,8 +6,9 @@ use crate::contract::attention::{
     AppendBf16Buffers, AppendBuffers, Attention, DecodeBf16Buffers, DecodeBuffers, DecodePlan,
     DenseBuffers, DensePlan, GROUPED_ROWS, KvBuffers, KvCache, LanesAppendPlan, LanesDecodePlan,
     Partials, PooledAppendBuffers, PooledDecodeBuffers, PooledPlan, PrefillAppendPlan,
-    PrefillDecodePlan, STACKED_LANE_ROWS, STACKED_ROWS, SplitDecodePlan, VERIFY_LANES,
-    VerifyDecodeBf16Buffers, VerifyDecodeBuffers, kv_row_len,
+    PrefillDecodePlan, RaggedAppendBf16Buffers, RaggedAppendBuffers, RaggedAppendPlan,
+    STACKED_LANE_ROWS, STACKED_ROWS, SplitDecodePlan, VERIFY_LANES, VerifyDecodeBf16Buffers,
+    VerifyDecodeBuffers, kv_row_len,
 };
 use crate::contract::buffer::{Bf16, Buffer};
 use crate::contract::catalog::CANONICAL_MAX_HEAD_DIM;
@@ -37,13 +38,15 @@ const FMT_F16: i32 = 2;
 const FMT_BF16: i32 = 3;
 const FMT_NVFP4: i32 = 4;
 
-const ENTRIES: [&str; 37] = [
+const ENTRIES: [&str; 41] = [
     "attn_append",
     "attn_append_bf16",
     "attn_append_prefill",
     "attn_append_prefill_bf16",
     "attn_append_lanes",
     "attn_append_lanes_bf16",
+    "attn_append_ragged",
+    "attn_append_ragged_bf16",
     "attn_dense",
     "attn_decode_paged",
     "attn_decode_paged_bf16",
@@ -65,6 +68,8 @@ const ENTRIES: [&str; 37] = [
     "attn_append_prefill_bf16_nvfp4",
     "attn_append_lanes_nvfp4",
     "attn_append_lanes_bf16_nvfp4",
+    "attn_append_ragged_nvfp4",
+    "attn_append_ragged_bf16_nvfp4",
     "attn_decode_paged_nvfp4",
     "attn_decode_paged_bf16_nvfp4",
     "attn_split_partial_nvfp4",
@@ -79,13 +84,15 @@ const ENTRIES: [&str; 37] = [
 
 /// Each kernel that reads or writes cache pages and its NVFP4 entry: the same parameters,
 /// compiled for NVFP4 pages alone so the other encodings keep their registers and shared memory.
-const NVFP4_ENTRIES: [(&str, &str); 16] = [
+const NVFP4_ENTRIES: [(&str, &str); 18] = [
     ("attn_append", "attn_append_nvfp4"),
     ("attn_append_bf16", "attn_append_bf16_nvfp4"),
     ("attn_append_prefill", "attn_append_prefill_nvfp4"),
     ("attn_append_prefill_bf16", "attn_append_prefill_bf16_nvfp4"),
     ("attn_append_lanes", "attn_append_lanes_nvfp4"),
     ("attn_append_lanes_bf16", "attn_append_lanes_bf16_nvfp4"),
+    ("attn_append_ragged", "attn_append_ragged_nvfp4"),
+    ("attn_append_ragged_bf16", "attn_append_ragged_bf16_nvfp4"),
     ("attn_decode_paged", "attn_decode_paged_nvfp4"),
     ("attn_decode_paged_bf16", "attn_decode_paged_bf16_nvfp4"),
     ("attn_split_partial", "attn_split_partial_nvfp4"),
@@ -242,6 +249,34 @@ fn validate_decode_plan(decode: DecodePlan) -> Result<(usize, usize, usize, usiz
         return Err(Error::invalid("attention decode plan invalid"));
     }
     Ok((decode.heads, decode.kv_heads, decode.dim, decode.block))
+}
+
+fn validate_ragged_append(
+    plan: RaggedAppendPlan,
+    cache: KvCache<'_>,
+    row_meta: Buffer<'_, i32>,
+    table: Buffer<'_, i32>,
+) -> Result<usize> {
+    if plan.kv_heads == 0
+        || plan.rows == 0
+        || plan.block == 0
+        || plan.table_rows == 0
+        || cache.dim == 0
+        || cache.groups != plan.kv_heads
+        || table.is_empty()
+        || !table.len().is_multiple_of(plan.table_rows)
+    {
+        return Err(Error::invalid("append ragged plan invalid"));
+    }
+    let meta_needed = plan
+        .rows
+        .checked_mul(META_STRIDE)
+        .ok_or_else(|| Error::invalid("append ragged metadata overflow"))?;
+    let _ = row_meta.require("append ragged metadata", meta_needed)?;
+    plan.rows
+        .checked_mul(plan.kv_heads)
+        .and_then(|n| n.checked_mul(cache.dim))
+        .ok_or_else(|| Error::invalid("append ragged operand overflow"))
 }
 
 /// Attention kernels backed by `attention-ops.fatbin`.
@@ -1073,6 +1108,100 @@ impl Attention for FatbinAttention {
                 Argument::I32(i32::from(plan.per_lane)),
                 Argument::I32(idx(table_cols)?),
                 Argument::I32(idx(plan.table_group)?),
+                Argument::I32(fmt),
+            ],
+        )
+    }
+
+    fn append_ragged(
+        &self,
+        recording: &Recording<'_>,
+        plan: RaggedAppendPlan,
+        buffers: RaggedAppendBuffers<'_>,
+    ) -> Result<()> {
+        let dim = buffers.cache.dim;
+        let expected =
+            validate_ragged_append(plan, buffers.cache, buffers.row_meta, buffers.table)?;
+        let _ = buffers.keys.require("append ragged keys", expected)?;
+        let _ = buffers.values.require("append ragged values", expected)?;
+        let table_cols = buffers.table.len() / plan.table_rows;
+        let (keys_arg, values_arg, fmt, capacity) = retain_kv(recording, buffers.cache)?;
+        recording.retain(buffers.keys);
+        recording.retain(buffers.values);
+        recording.retain(buffers.row_meta);
+        recording.retain(buffers.table);
+        let entries = attention_entries(self.ordinal)?;
+        let function = entries.function(for_format("attn_append_ragged", fmt)?)?;
+        let blocks = u32_of(expected.div_ceil(THREADS as usize))?;
+        record_3d(
+            recording,
+            function,
+            (blocks, 1, 1),
+            THREADS,
+            false,
+            vec![
+                keys_arg,
+                values_arg,
+                Argument::buffer(buffers.keys),
+                Argument::buffer(buffers.values),
+                Argument::buffer(buffers.row_meta),
+                Argument::buffer(buffers.table),
+                Argument::I32(idx(plan.rows)?),
+                Argument::I32(idx(plan.kv_heads)?),
+                Argument::I32(idx(capacity)?),
+                Argument::I32(idx(dim)?),
+                Argument::F32(buffers.cache.scales[0]),
+                Argument::F32(buffers.cache.scales[1]),
+                Argument::I32(idx(plan.block)?),
+                Argument::I32(idx(plan.table_rows)?),
+                Argument::I32(idx(table_cols)?),
+                Argument::I32(fmt),
+            ],
+        )
+    }
+
+    fn append_ragged_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: RaggedAppendPlan,
+        buffers: RaggedAppendBf16Buffers<'_>,
+    ) -> Result<()> {
+        let dim = buffers.cache.dim;
+        let expected =
+            validate_ragged_append(plan, buffers.cache, buffers.row_meta, buffers.table)?;
+        let _ = buffers.keys.require("append ragged keys", expected)?;
+        let _ = buffers.values.require("append ragged values", expected)?;
+        let table_cols = buffers.table.len() / plan.table_rows;
+        let (keys_arg, values_arg, fmt, capacity) = retain_kv(recording, buffers.cache)?;
+        recording.retain(buffers.keys);
+        recording.retain(buffers.values);
+        recording.retain(buffers.row_meta);
+        recording.retain(buffers.table);
+        let entries = attention_entries(self.ordinal)?;
+        let function = entries.function(for_format("attn_append_ragged_bf16", fmt)?)?;
+        let blocks = u32_of(expected.div_ceil(THREADS as usize))?;
+        record_3d(
+            recording,
+            function,
+            (blocks, 1, 1),
+            THREADS,
+            false,
+            vec![
+                keys_arg,
+                values_arg,
+                Argument::buffer(buffers.keys),
+                Argument::buffer(buffers.values),
+                Argument::buffer(buffers.row_meta),
+                Argument::buffer(buffers.table),
+                Argument::I32(idx(plan.rows)?),
+                Argument::I32(idx(plan.kv_heads)?),
+                Argument::I32(idx(capacity)?),
+                Argument::I32(idx(dim)?),
+                Argument::F32(buffers.cache.scales[0]),
+                Argument::F32(buffers.cache.scales[1]),
+                Argument::I32(idx(plan.block)?),
+                Argument::I32(idx(plan.table_rows)?),
+                Argument::I32(idx(table_cols)?),
                 Argument::I32(fmt),
             ],
         )

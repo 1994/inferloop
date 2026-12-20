@@ -509,6 +509,12 @@ extern "C" __global__ void proj_last_rows(
     if (is_segments == 0) {
         const int count = metadata[1];
         src_row = count - 1;
+    } else if (is_segments == 2) {
+        src_row = metadata[p];
+        if (src_row < 0 || src_row >= segment_rows) {
+            out[static_cast<size_t>(p) * hidden + c] = 0.0f;
+            return;
+        }
     } else {
         const int count = metadata[p * 4 + 1];
         int last = count - 1;
@@ -539,6 +545,12 @@ extern "C" __global__ void proj_last_rows_bf16(
     if (is_segments == 0) {
         const int count = metadata[1];
         src_row = count - 1;
+    } else if (is_segments == 2) {
+        src_row = metadata[p];
+        if (src_row < 0 || src_row >= segment_rows) {
+            out[static_cast<size_t>(p) * hidden + c] = 0.0f;
+            return;
+        }
     } else {
         const int count = metadata[p * 4 + 1];
         int last = count - 1;

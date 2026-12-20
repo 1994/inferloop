@@ -1852,6 +1852,11 @@ impl Projection for TileProjection {
                         .generics(vec![hidden.to_string(), segment_rows.to_string()]),
                 )
                 .map(drop),
+            LastRowsKind::Indices => {
+                return Err(Error::unsupported(
+                    "cuTile last_rows does not support ragged indices",
+                ));
+            }
         }
         .map_err(backend_error)
     }
