@@ -1,5 +1,5 @@
 //! Exact BF16 output-head greedy selection via INT8 Cauchy-Schwarz pruning, plus fused
-//! `DFlash2` INT8 top-k candidate extraction.
+//! block-draft INT8 top-k candidate extraction.
 //!
 //! At model load time, large BF16 `lm_head` matrices are quantized once on the GPU to per-row
 //! symmetric offset-INT8 (`u8 = q + 128`) together with each row's exact F64 residual L2 norm
@@ -34,7 +34,7 @@ const MIN_HEADROOM_AFTER_INDEX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const F32_BYTES: u64 = 4;
 
 /// Resident INT8 index over a model's BF16 `lm_head` weight, shared by target greedy readouts
-/// and an attached `DFlash2` draft.
+/// and an attached block draft.
 pub struct ExactLmHeadIndex {
     pub weight_id: TensorId,
     pub vocab: usize,

@@ -73,7 +73,7 @@ use crate::{
 use infer_core::{Error, ModelId, Result, enter_step};
 use infer_ir::{
     BackboneKind, DataflowGraph, EncodedImageInput, ImageInput, ImageTransform, KvCacheEncoding,
-    Mixer, ModelIr, PrecisionPlan, StateRecipe, Topology,
+    Mixer, ModelIr, PrecisionPlan, StateRecipe,
 };
 use infer_models::{ModelRegistry, QuantizedPackage};
 use infer_spi::ImagePreprocessing;
@@ -779,8 +779,8 @@ impl LoadedModel {
     #[must_use]
     pub(crate) const fn sparse_attention_budget(&self) -> Option<usize> {
         match &self.model.topology {
-            Some(Topology::HyperConnection(hc)) => hc.sparse_attention_budget,
-            _ => None,
+            Some(topology) => topology.sparse_attention_budget(),
+            None => None,
         }
     }
 

@@ -137,7 +137,7 @@ impl DraftStrategy for MtpHeadStrategy {
     }
 }
 
-/// Separate block-draft model strategy (`DFlash2` / `DSpine`) backed by resident [`Engine`].
+/// Separate block-draft model strategy (block-draft) backed by resident [`Engine`].
 pub(super) struct BlockDraftStrategy {
     engine: Box<Engine>,
 }
@@ -197,7 +197,7 @@ pub(super) enum Drafter {
     None,
     /// Multi-token-prediction layers of the target.
     Head(MtpHeadStrategy),
-    /// A separate block-draft model (`DFlash2` or `DSpine`).
+    /// A separate block-draft model (block-draft).
     Model(BlockDraftStrategy),
 }
 

@@ -1,4 +1,4 @@
-//! The block-draft family: the launches of one `DFlash2` proposal and its ring ingestion.
+//! The block-draft family: the launches of one block-draft proposal and its ring ingestion.
 use super::buffer::{Bf16, Buffer, Fp8};
 use super::recording::Recording;
 use infer_core::Result;

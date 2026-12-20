@@ -133,8 +133,8 @@ struct ExtraEntries {
     lmhead_jmeans_int8_scan1: Arc<Function>,
     lmhead_jmeans_int8_scan8: Arc<Function>,
     lmhead_jmeans_bf16_verify: Arc<Function>,
-    dflash_lmhead_topk_int8: Arc<Function>,
-    dflash_top_finish: Arc<Function>,
+    draft_lmhead_topk_int8: Arc<Function>,
+    draft_top_finish: Arc<Function>,
 }
 
 struct Entries {
@@ -210,8 +210,8 @@ fn load(ordinal: usize) -> Result<Option<Arc<Entries>>> {
         lmhead_jmeans_int8_scan1: fetch("lmhead_jmeans_int8_scan1")?,
         lmhead_jmeans_int8_scan8: fetch("lmhead_jmeans_int8_scan8")?,
         lmhead_jmeans_bf16_verify: fetch("lmhead_jmeans_bf16_verify")?,
-        dflash_lmhead_topk_int8: fetch("dflash_lmhead_topk_int8")?,
-        dflash_top_finish: fetch("dflash_top_finish")?,
+        draft_lmhead_topk_int8: fetch("dflash_lmhead_topk_int8")?,
+        draft_top_finish: fetch("dflash_top_finish")?,
     };
     Ok(Some(Arc::new(Entries {
         functions,
@@ -1258,7 +1258,7 @@ pub(super) fn project_rows_bf16(
     Ok(true)
 }
 
-/// Record fused hyper-connection `up` BF16 projection + `stream_gate_mean` for `1..=16` rows.
+/// Record fused stream-residual `up` BF16 projection + `stream_gate_mean` for `1..=16` rows.
 /// # Errors
 /// Rejects invalid shapes or driver failures.
 #[expect(
@@ -1550,10 +1550,10 @@ pub(super) fn exact_greedy_lm_head(
     Ok(true)
 }
 
-/// Record fused `DFlash2` INT8 `lm_head` + top-k candidate extraction directly into `unary`/`candidates`.
+/// Record fused block-draft INT8 `lm_head` + top-k candidate extraction directly into `unary`/`candidates`.
 /// # Errors
 /// Rejects invalid buffer extents or driver launch failures.
-pub(super) fn dflash_lm_head_topk(
+pub(super) fn draft_lm_head_topk(
     ordinal: usize,
     recording: &Recording<'_>,
     index: LmHeadIndexBuffers<'_>,
@@ -1575,7 +1575,7 @@ pub(super) fn dflash_lm_head_topk(
         || buffers.partial_ids.len() < partials
     {
         return Err(Error::invalid(
-            "dflash lm_head top-k buffer lengths disagree",
+            "draft lm_head top-k buffer lengths disagree",
         ));
     }
     if !buffers.x.address().is_multiple_of(VECTOR_BYTES) {
@@ -1592,8 +1592,8 @@ pub(super) fn dflash_lm_head_topk(
     recording.retain(buffers.partial_ids);
     recording.retain(index.codes);
     recording.retain(index.scales);
-    let rows_u32 = u32::try_from(buffers.rows).map_err(|_| Error::invalid("dflash topk rows"))?;
-    let blocks_u32 = u32::try_from(blocks).map_err(|_| Error::invalid("dflash topk blocks"))?;
+    let rows_u32 = u32::try_from(buffers.rows).map_err(|_| Error::invalid("draft topk rows"))?;
+    let blocks_u32 = u32::try_from(blocks).map_err(|_| Error::invalid("draft topk blocks"))?;
     record_3d(
         recording,
         &entries.extra.lmhead_prepare_x,
@@ -1611,7 +1611,7 @@ pub(super) fn dflash_lm_head_topk(
     )?;
     record_3d(
         recording,
-        &entries.extra.dflash_lmhead_topk_int8,
+        &entries.extra.draft_lmhead_topk_int8,
         (blocks_u32, 1, 1),
         THREADS,
         entries.pdl,
@@ -1630,7 +1630,7 @@ pub(super) fn dflash_lm_head_topk(
     )?;
     record_3d(
         recording,
-        &entries.extra.dflash_top_finish,
+        &entries.extra.draft_top_finish,
         (rows_u32, 1, 1),
         LMHEAD_FINISH_THREADS,
         entries.pdl,

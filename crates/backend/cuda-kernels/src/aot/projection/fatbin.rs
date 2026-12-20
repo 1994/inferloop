@@ -3161,13 +3161,13 @@ impl Projection for FatbinProjection {
         )
     }
 
-    fn dflash_lm_head_topk(
+    fn draft_lm_head_topk(
         &self,
         recording: &Recording<'_>,
         index: LmHeadIndexBuffers<'_>,
         buffers: LmHeadTopKBuffers<'_>,
     ) -> Result<bool> {
-        dense_gemv::dflash_lm_head_topk(self.ordinal, recording, index, buffers)
+        dense_gemv::draft_lm_head_topk(self.ordinal, recording, index, buffers)
     }
 }
 

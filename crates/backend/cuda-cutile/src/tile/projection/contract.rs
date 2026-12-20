@@ -45,7 +45,7 @@ const NIBBLE_GEMV_SPANS: usize = 4;
 /// each is halved until it divides the span count.
 const BYTE_GEMV_SPANS: [usize; 2] = [2, 4];
 /// Spans one split (nibble plus high plane) GEMV step decodes, halved until it divides the span
-/// count. On RTX 5090 (cold L2, Qwen3-VL-2B) four spans took the `Q6_K` head 219 -> 210 us and
+/// count. On RTX 5090 (cold L2, 2B dense model) four spans took the `Q6_K` head 219 -> 210 us and
 /// the 2048-column projections 3-12% faster than two; eight spans or occupancy above two ran
 /// slower.
 const HIGH_GEMV_SPANS: usize = 4;
@@ -64,7 +64,7 @@ const SPLIT_WORDS: usize = 2;
 const HIGH_GENERICS: usize = 4;
 /// Reductions longer than this keep whole nibble tiles per CTA and take longer byte steps.
 ///
-/// Measured on RTX 5090 over the Qwen3-VL-2B projections (cold L2): splitting took the
+/// Measured on RTX 5090 over the 2B dense projections (cold L2): splitting took the
 /// 2048-column projections 10-30% faster in both packings and the `Q6_K` head 262 -> 246 us
 /// (`Q8_0`: 262 -> 223 us); on the 6144-column down projection split nibble tiles ran 25% slower,
 /// and byte tiles were fastest split with four-span steps.
@@ -1921,13 +1921,13 @@ impl Projection for TileProjection {
         )
     }
 
-    fn dflash_lm_head_topk(
+    fn draft_lm_head_topk(
         &self,
         recording: &Recording<'_>,
         index: LmHeadIndexBuffers<'_>,
         buffers: LmHeadTopKBuffers<'_>,
     ) -> Result<bool> {
-        dense_gemv::dflash_lm_head_topk(self.ordinal, recording, index, buffers)
+        dense_gemv::draft_lm_head_topk(self.ordinal, recording, index, buffers)
     }
 }
 

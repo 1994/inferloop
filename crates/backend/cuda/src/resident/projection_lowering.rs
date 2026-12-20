@@ -52,7 +52,7 @@ pub(super) enum Mode {
     /// The single prompt-logits row: quantized weights take their quantized GEMM; dense and
     /// grouped weights take [`Lowering::Matvec`].
     Logits,
-    /// A `DFlash2` draft projection over F32 activations; `split` says whether the proposal owns
+    /// A block-draft projection over F32 activations; `split` says whether the proposal owns
     /// a split-K partial buffer for this output width.
     Draft { split: bool },
 }
@@ -217,7 +217,7 @@ pub(super) fn lower(
 /// records the weight's own kernel with its tuned tiling, as a private decode does.
 ///
 /// In the whole decode step this beat every pooled choice measured in isolation: on
-/// Qwen3.5-2B the vocabulary head took 601 against 719 us on the verification rows tile, and
+/// 2B hybrid model the vocabulary head took 601 against 719 us on the verification rows tile, and
 /// the 6144-output projections 17.0 against 17.9 us on the measured tensor-core tile. A priced
 /// slot graph pins its arithmetic and keeps its rows kernel.
 pub(super) const fn single_lane(rows: usize, priced: bool) -> bool {

@@ -180,7 +180,7 @@ impl Capture<'_> {
         };
         self.weights
             .kernels
-            .hyper_connection
+            .stream_residual
             .sparse_attention(self.scope, plan, buffers)
             .map_err(error)?;
         if let Some(target) = out_bf16 {

@@ -1,10 +1,10 @@
-//! Driver-only fatbin implementation of `DFlash2` speculative block drafting (`draft-ops.fatbin`,
+//! Driver-only fatbin implementation of speculative block drafting (`draft-ops.fatbin`,
 //! `core-ops.fatbin`, and `hyper-ops.fatbin`).
 use super::core_module::{
     CoreEntries, ModuleCache, core_entries, idx, load_cached, record_3d, record_kernel, u32_of,
 };
-use super::hyper_connection::dflash_select_walk;
 use super::runtime::Argument;
+use super::stream_residual::draft_select_walk;
 use crate::contract::buffer::{Bf16, Buffer, Fp8};
 use crate::contract::draft::{
     DRAFT_ROW_TILE, Draft, DraftAddNorm, DraftAttention, DraftCausalWalk, DraftConv, DraftGatedMsg,
@@ -782,7 +782,7 @@ impl Draft for FatbinDraft {
     }
 
     fn walk(&self, recording: &Recording<'_>, walk: DraftWalk<'_>) -> Result<()> {
-        if dflash_select_walk(self.ordinal, recording, &walk)? {
+        if draft_select_walk(self.ordinal, recording, &walk)? {
             return Ok(());
         }
         if walk.slots == 0 || walk.block == 0 || walk.top_k == 0 || walk.rank == 0 {

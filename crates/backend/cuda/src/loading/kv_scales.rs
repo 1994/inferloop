@@ -1,4 +1,4 @@
-//! Qwen-specific source names are resolved at load time, outside device execution.
+//! Provider-specific source names are resolved at load time, outside device execution.
 use infer_core::{Error, Result};
 use infer_ir::TensorOp;
 use infer_models::QuantizedPackage;

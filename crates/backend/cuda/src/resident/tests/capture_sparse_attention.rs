@@ -286,7 +286,7 @@ fn run_prefill(
                 table: buffer(&fixture.table)?,
             },
         )?;
-        kernels.hyper_connection.sparse_attention(
+        kernels.stream_residual.sparse_attention(
             scope,
             plan_for(1, PREFILL_LEN),
             SparseAttentionBuffers {
@@ -343,7 +343,7 @@ fn run_decode(
                 table: buffer(&fixture.table)?,
             },
         )?;
-        kernels.hyper_connection.sparse_attention(
+        kernels.stream_residual.sparse_attention(
             scope,
             plan_for(0, 1),
             SparseAttentionBuffers {
@@ -505,7 +505,7 @@ fn run_dim256_qsa_case(
                 })
             })
             .transpose()?;
-        kernels.hyper_connection.sparse_attention(
+        kernels.stream_residual.sparse_attention(
             scope,
             plan,
             SparseAttentionBuffers {

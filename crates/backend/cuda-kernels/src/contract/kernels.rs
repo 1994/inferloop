@@ -4,8 +4,8 @@ use super::attention::Attention;
 use super::block_residual::BlockResidual;
 use super::draft::Draft;
 use super::encoder::Encoder;
-use super::hyper_connection::HyperConnectionOps;
 use super::ple::PleOps;
+use super::stream_residual::StreamResidualOps;
 use super::vision::Vision;
 use crate::contract::buffer::{Bf16, Buffer, Fp4Pair, Fp8};
 use crate::contract::grouped_int::{
@@ -154,7 +154,7 @@ pub trait Projection: Send + Sync {
         Ok(false)
     }
 
-    /// Fused hyper-connection `up` BF16 projection (`[streams * hidden, columns]`) followed by
+    /// Fused stream-residual `up` BF16 projection (`[streams * hidden, columns]`) followed by
     /// `stream_gate_mean` (`(1 / streams) * sum_s xn[s] * sigmoid(gate[s])`) over `1..=16` rows.
     ///
     /// Returns `false` when the device lacks the kernel or operands are not aligned / divisible.
@@ -870,11 +870,11 @@ pub trait Projection: Send + Sync {
         Ok(false)
     }
 
-    /// Fused `DFlash2` INT8 output-head projection and top-k candidate selection (`1..=8` rows,
+    /// Fused block-draft INT8 output-head projection and top-k candidate selection (`1..=8` rows,
     /// `1..=16` candidates) without materializing `[rows, vocab]` logits in device memory.
     /// # Errors
     /// Fails when buffer extents disagree or a launch is rejected.
-    fn dflash_lm_head_topk(
+    fn draft_lm_head_topk(
         &self,
         recording: &Recording<'_>,
         index: LmHeadIndexBuffers<'_>,
@@ -888,11 +888,11 @@ pub trait Projection: Send + Sync {
 /// Maximum Cauchy-Schwarz survivors buffered per batch row before exact BF16 verification falls
 /// back to scanning the full vocabulary.
 pub const LMHEAD_MAX_SURVIVORS: usize = 8192;
-/// Maximum batch rows handled by the INT8-indexed exact `lm_head` and `DFlash2` top-k kernels.
+/// Maximum batch rows handled by the INT8-indexed exact `lm_head` and block-draft top-k kernels.
 pub const LMHEAD_MAX_BATCH_ROWS: usize = 8;
-/// Maximum candidate count `k` supported by fused `DFlash2` INT8 `lm_head` top-k.
+/// Maximum candidate count `k` supported by fused block-draft INT8 `lm_head` top-k.
 pub const LMHEAD_MAX_TOPK: usize = 16;
-/// Block count of fused `DFlash2` INT8 `lm_head` top-k partial reductions.
+/// Block count of fused block-draft INT8 `lm_head` top-k partial reductions.
 pub const LMHEAD_TOP_BLOCKS: usize = 512;
 
 /// Device buffers of an INT8-indexed BF16 output head (`[vocab, columns]`).
@@ -916,7 +916,7 @@ pub struct LmHeadExactScratch<'a> {
     pub surv_ubs: Buffer<'a, f32>,
 }
 
-/// Operands of fused `DFlash2` INT8 `lm_head` top-k candidate selection.
+/// Operands of fused block-draft INT8 `lm_head` top-k candidate selection.
 #[derive(Clone, Copy, Debug)]
 pub struct LmHeadTopKBuffers<'a> {
     pub unary: Buffer<'a, f32>,
@@ -2908,7 +2908,7 @@ pub struct Kernels {
     pub recurrent_pool: Box<dyn RecurrentPool>,
     pub block_residual: Box<dyn BlockResidual>,
     pub encoder: Box<dyn Encoder>,
-    pub hyper_connection: Box<dyn HyperConnectionOps>,
+    pub stream_residual: Box<dyn StreamResidualOps>,
     pub ple: Box<dyn PleOps>,
 }
 

@@ -646,7 +646,7 @@ impl CudaExecutor {
         }
         Ok(())
     }
-    /// Lease a `DFlash2` ring to a speculating sequence; without a free ring it decodes plainly.
+    /// Lease a block-draft ring to a speculating sequence; without a free ring it decodes plainly.
     fn lease_draft(&mut self, allow_speculation: bool) -> Option<super::DraftState> {
         allow_speculation
             .then(|| self.drafter.acquire_cursor())

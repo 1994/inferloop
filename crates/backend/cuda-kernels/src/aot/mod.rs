@@ -19,8 +19,6 @@ mod driver;
 mod encoder;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 pub mod fatbin;
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
-mod hyper_connection;
 pub mod identity;
 pub mod jit;
 mod kernels;
@@ -45,6 +43,8 @@ pub mod runtime;
 mod sampling;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod state;
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
+mod stream_residual;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod vision;
 

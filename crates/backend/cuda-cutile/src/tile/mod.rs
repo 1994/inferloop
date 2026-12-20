@@ -8,7 +8,6 @@ use cutile::cuda_async::error::DeviceError;
 pub use cutile::prelude::Scope;
 use cutile::prelude::Tensor;
 use encoder::TileEncoder;
-use hyper_connection::TileHyperConnection;
 use infer_core::{Error, ErrorCode, Fault, Result};
 use infer_cuda_kernels::contract::Kernels;
 use infer_cuda_kernels::contract::buffer::Buffer;
@@ -25,13 +24,13 @@ use speculation::TileDraft;
 use state::TileState;
 use std::any::Any;
 use std::fmt::Display;
+use stream_residual::TileStreamResidual;
 use vision::TileVision;
 
 pub mod attention;
 mod block_residual;
 mod encoder;
 mod fatbin;
-mod hyper_connection;
 mod identities;
 pub mod identity;
 pub mod jit;
@@ -47,6 +46,7 @@ pub mod runtime;
 pub mod sampling;
 pub mod speculation;
 pub mod state;
+mod stream_residual;
 mod toolchain;
 pub mod vision;
 
@@ -68,7 +68,7 @@ pub fn kernels(ordinal: usize) -> Kernels {
         sampling: Box::new(TileSampling::new(ordinal)),
         block_residual: Box::new(TileBlockResidual::new(ordinal)),
         encoder: Box::new(TileEncoder::new(ordinal)),
-        hyper_connection: Box::new(TileHyperConnection::new(ordinal)),
+        stream_residual: Box::new(TileStreamResidual::new(ordinal)),
         ple: Box::new(TilePle::new(ordinal)),
     }
 }

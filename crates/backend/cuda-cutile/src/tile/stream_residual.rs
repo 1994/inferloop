@@ -1,4 +1,4 @@
-//! Launchers for the hand-written `hyper-ops` PTX module (Qwen4 hyper-connections and PLE).
+//! Launchers for the hand-written `hyper-ops` PTX module (stream-residual operators and PLE).
 #![expect(
     unsafe_code,
     reason = "Launches a loaded PTX kernel over buffers whose extents are checked here"
@@ -10,16 +10,16 @@ use infer_cuda_kernels::aot::fatbin::embedded;
 use infer_cuda_kernels::contract::attention::KvBuffers;
 use infer_cuda_kernels::contract::buffer::{Buffer, Owner};
 use infer_cuda_kernels::contract::draft::DraftWalk;
-use infer_cuda_kernels::contract::hyper_connection::{
-    HyperConnectionOps, QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM, QSA_MAX_TOP_BLOCKS, QSA_RAW_RING_SLOTS,
-    SparseAttentionBuffers, SparseAttentionPlan, SparseQsaScratch, StreamShape,
-};
 use infer_cuda_kernels::contract::kernels::{
     ConvBuffers, DELTA_STAGED_INPUTS, PoolDeltaBuffers, REPLAY_CURSOR_FIELDS, ReplayBuffers,
     StateBuffer,
 };
 use infer_cuda_kernels::contract::plan::PoolDeltaPlan;
 use infer_cuda_kernels::contract::recording::{Foreign, Recording};
+use infer_cuda_kernels::contract::stream_residual::{
+    QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM, QSA_MAX_TOP_BLOCKS, QSA_RAW_RING_SLOTS,
+    SparseAttentionBuffers, SparseAttentionPlan, SparseQsaScratch, StreamResidualOps, StreamShape,
+};
 use std::collections::BTreeMap;
 use std::f32::consts::LOG2_E;
 use std::ffi::c_void;
@@ -49,7 +49,7 @@ pub(super) const THREADS: u32 = 256;
 const WARP: u32 = 32;
 /// Maximum reduction block width (32 warps).
 const MAX_ROW_THREADS: u32 = 1024;
-/// Vector lane width for `float4` elementwise hyper-connection kernels.
+/// Vector lane width for `float4` elementwise stream-residual kernels.
 const VEC4: usize = 4;
 /// Every entry point of `hyper-ops`.
 const ENTRIES: [&str; 33] = [
@@ -95,9 +95,9 @@ const GDN_VERIFY_DIM: usize = 128;
 const GDN_VERIFY_CHUNKS: usize = 8;
 /// Threads per CTA for `gdn_conv_verify_lanes` and `gdn_delta_verify_lanes_*`.
 const COMPACT_THREADS: u32 = 128;
-/// Maximum `top_k` candidates supported by `dflash_select_walk`.
+/// Maximum `top_k` candidates supported by `draft_select_walk`.
 const WALK_MAX_TOPK: usize = 16;
-/// Maximum selector rank supported by `dflash_select_walk`.
+/// Maximum selector rank supported by `draft_select_walk`.
 const WALK_MAX_RANK: usize = 4096;
 
 struct Entries {
@@ -270,12 +270,12 @@ pub(super) fn record(
     )
 }
 
-/// Device-bound launcher for the hyper-connection entries of the `hyper-ops` PTX module.
-pub struct TileHyperConnection {
+/// Device-bound launcher for the stream-residual entries of the `hyper-ops` PTX module.
+pub struct TileStreamResidual {
     ordinal: usize,
 }
 
-impl TileHyperConnection {
+impl TileStreamResidual {
     pub(crate) const fn new(ordinal: usize) -> Self {
         Self { ordinal }
     }
@@ -292,7 +292,7 @@ impl TileHyperConnection {
     }
 }
 
-impl HyperConnectionOps for TileHyperConnection {
+impl StreamResidualOps for TileStreamResidual {
     fn scale_const(
         &self,
         recording: &Recording<'_>,
@@ -809,7 +809,7 @@ fn retain_qsa_buffers(recording: &Recording<'_>, buffers: &SparseAttentionBuffer
     }
 }
 
-impl TileHyperConnection {
+impl TileStreamResidual {
     fn record_qsa_kpool(
         &self,
         recording: &Recording<'_>,
@@ -1497,8 +1497,8 @@ pub(in crate::tile) fn gdn_replay_flush(
     Ok(true)
 }
 
-/// Record PDL warp-parallel greedy walk over the `DFlash2` candidate lattice.
-pub(in crate::tile) fn dflash_select_walk(
+/// Record PDL warp-parallel greedy walk over the block-draft candidate lattice.
+pub(in crate::tile) fn draft_select_walk(
     ordinal: usize,
     recording: &Recording<'_>,
     walk: &DraftWalk<'_>,
@@ -1518,10 +1518,10 @@ pub(in crate::tile) fn dflash_select_walk(
     let Some(function) = loaded.functions.get("dflash_select_walk") else {
         return Ok(false);
     };
-    let blocks = u32::try_from(walk.slots)
-        .map_err(|_| Error::invalid("dflash select walk grid overflow"))?;
+    let blocks =
+        u32::try_from(walk.slots).map_err(|_| Error::invalid("draft select walk grid overflow"))?;
     let threads =
-        u32::try_from(walk.top_k).map_err(|_| Error::invalid("dflash select walk threads"))? * WARP;
+        u32::try_from(walk.top_k).map_err(|_| Error::invalid("draft select walk threads"))? * WARP;
     recording.retain(walk.tokens);
     recording.retain(walk.candidates);
     recording.retain(walk.unary);

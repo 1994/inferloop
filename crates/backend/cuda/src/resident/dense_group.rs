@@ -206,7 +206,7 @@ impl Capture<'_> {
 
     /// Record a `Norm` over the whole row and the run of projections after it that are its only
     /// readers as one launch, in which every CTA normalizes the row itself; return how many nodes
-    /// it recorded. Unit norms keep their own launch: an Inkling 2 message gate's unit norm and
+    /// it recorded. Unit norms keep their own launch: a block-residual message gate's unit norm and
     /// `down` projection took 5.2 us fused against 3.7 us apart on RTX 5090, every CTA of the
     /// 64-row projection repeating the 4608-value reduction.
     /// # Errors

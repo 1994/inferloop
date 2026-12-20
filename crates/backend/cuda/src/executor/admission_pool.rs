@@ -151,7 +151,7 @@ impl CudaExecutor {
             if self.draft_pooling().requires_pool() {
                 return Err(Error::new(
                     ErrorCode::Capacity,
-                    "DFlash2 proposal and verification graphs exceed the serving budget",
+                    "block-draft proposal and verification graphs exceed the serving budget",
                 ));
             }
             // A single long request may still use the current pool or private execution.

@@ -1,12 +1,12 @@
 //! Driver-only fatbin implementation of fused and pool-wide speculative recurrent verification
 //! (`recurrent-ops.fatbin` + `hyper-ops.fatbin`).
 use super::core_module::{idx, record_3d, u32_of};
-use super::hyper_connection::{
+use super::recurrent::{recurrent_function, require_min, state_arg};
+use super::runtime::Argument;
+use super::stream_residual::{
     gdn_delta_verify_lanes, gdn_delta_verify_lanes_bf16, gdn_delta_verify_replay,
     gdn_delta_verify_replay_bf16, gdn_replay_flush,
 };
-use super::recurrent::{recurrent_function, require_min, state_arg};
-use super::runtime::Argument;
 use crate::contract::buffer::{Bf16, Buffer, Width};
 use crate::contract::kernels::{
     CONV_HISTORY, DELTA_STAGED_INPUTS, FusedConvBf16Buffers, FusedConvBuffers,

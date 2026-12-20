@@ -1,7 +1,7 @@
 //! cuTile implementation of fused and pool-wide recurrent verification.
 use super::slot_recurrent as fused;
-use crate::tile::hyper_connection;
 use crate::tile::runtime::Device;
+use crate::tile::stream_residual;
 use crate::tile::{backend_error, borrowed, capture_scope};
 use cuda_core::DType;
 use cutile::prelude::*;
@@ -283,7 +283,7 @@ impl RecurrentPool for TileRecurrentPool {
         output: Buffer<'_, f32>,
         buffers: PoolDeltaBuffers<'_>,
     ) -> Result<()> {
-        if hyper_connection::gdn_delta_verify_lanes(
+        if stream_residual::gdn_delta_verify_lanes(
             self.ordinal,
             recording,
             plan,
@@ -375,7 +375,7 @@ impl RecurrentPool for TileRecurrentPool {
         buffers: PoolDeltaBuffers<'_>,
         staged: [Buffer<'_, f32>; DELTA_STAGED_INPUTS],
     ) -> Result<bool> {
-        hyper_connection::gdn_delta_verify_lanes(
+        stream_residual::gdn_delta_verify_lanes(
             self.ordinal,
             recording,
             plan,
@@ -393,7 +393,7 @@ impl RecurrentPool for TileRecurrentPool {
         buffers: PoolDeltaBuffers<'_>,
         replay: ReplayBuffers<'_>,
     ) -> Result<bool> {
-        hyper_connection::gdn_delta_verify_replay(
+        stream_residual::gdn_delta_verify_replay(
             self.ordinal,
             recording,
             plan,
@@ -410,7 +410,7 @@ impl RecurrentPool for TileRecurrentPool {
         state: StateBuffer<'_>,
         replay: ReplayBuffers<'_>,
     ) -> Result<bool> {
-        hyper_connection::gdn_replay_flush(self.ordinal, recording, plan, state, &replay)
+        stream_residual::gdn_replay_flush(self.ordinal, recording, plan, state, &replay)
     }
 
     fn delta_commit_pool(

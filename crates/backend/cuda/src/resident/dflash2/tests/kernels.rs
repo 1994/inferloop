@@ -1,7 +1,7 @@
 //! Draft block attention against a host reference over BF16-rounded operands: blocks that
 //! straddle a key tile, wrap their ring, or sit idle.
 use crate::device::CudaDevice;
-pub use crate::kernel_source::tile::speculation::dflash2 as draft;
+pub use crate::kernel_source::tile::speculation::block_draft as draft;
 use cutile::{half::bf16, prelude::*};
 use std::error::Error;
 use std::sync::Arc;

@@ -1,11 +1,11 @@
 mod attention;
 mod block_residual;
 pub(in crate::resident) mod checkpoint;
-mod hyper_connection;
 pub mod ple;
 mod rope;
 pub(in crate::resident) mod sparse_attention;
 pub(in crate::resident) mod state;
+mod stream_residual;
 
 use super::attention_decode;
 use super::batch;
@@ -488,7 +488,7 @@ impl Capture<'_> {
             | TensorOp::StreamBroadcast { .. }
             | TensorOp::GroupedRmsNorm { .. }
             | TensorOp::StreamGateMean { .. }
-            | TensorOp::StreamScatterAdd { .. } => self.record_hyper_connection(node, output)?,
+            | TensorOp::StreamScatterAdd { .. } => self.record_stream_residual(node, output)?,
             TensorOp::PleEmbed { .. } | TensorOp::PleGate { .. } => {
                 self.record_ple(node, output)?;
             }

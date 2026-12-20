@@ -320,7 +320,7 @@ pub(super) struct Restore<'a> {
     pub sequence: &'a mut Sequence,
     /// The target and draft slot pools a slot-resident sequence binds the snapshot into.
     pub pools: Option<(&'a mut SlotPool, Option<&'a mut SlotPool>)>,
-    /// The pooled draft model (`DFlash2`) whose ring receives [`Snapshot::ring`].
+    /// The pooled block-draft model whose ring receives [`Snapshot::ring`].
     pub draft_model: Option<&'a DraftModelEngine>,
 }
 impl Restore<'_> {

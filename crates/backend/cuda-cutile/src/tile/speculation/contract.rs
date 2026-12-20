@@ -1,7 +1,7 @@
 //! cuTile implementation of the block-draft family.
-use super::dflash2 as draft;
-use crate::tile::hyper_connection;
+use super::block_draft as draft;
 use crate::tile::projection::{prefill_gemm as gemm, retyped_bf16, retyped_fp8};
+use crate::tile::stream_residual;
 use crate::tile::{backend_error, borrowed, capture_scope};
 use cuda_core::DType;
 use cutile::half::bf16;
@@ -437,7 +437,7 @@ impl Draft for TileDraft {
     }
 
     fn walk(&self, recording: &Recording<'_>, walk: DraftWalk<'_>) -> Result<()> {
-        if hyper_connection::dflash_select_walk(self.ordinal, recording, &walk)? {
+        if stream_residual::draft_select_walk(self.ordinal, recording, &walk)? {
             return Ok(());
         }
         let scope = capture_scope(recording)?;

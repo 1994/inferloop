@@ -131,7 +131,7 @@ impl Choice {
             scales: ws,
         };
         // Vectorized GEMV covers up to 5 rows; Tensor Core MMA takes over from 6 rows up
-        // (`DFlash2` verify `M = 8`, batched decode, and prefill).
+        // (block-draft verify `M = 8`, batched decode, and prefill).
         if rows < FP8_MMA_MIN_ROWS {
             return contract
                 .projection

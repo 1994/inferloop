@@ -202,7 +202,7 @@ impl BatchBuilder<'_> {
             };
             self.weights
                 .kernels
-                .hyper_connection
+                .stream_residual
                 .sparse_attention(scope, plan, buffers)
                 .map_err(error)?;
         }

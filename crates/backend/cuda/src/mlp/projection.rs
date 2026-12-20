@@ -226,7 +226,7 @@ impl ProjectionWeight {
         }
     }
 
-    /// The projection in the forms the `DFlash2` draft kernel takes.
+    /// The projection in the forms the block-draft kernel takes.
     pub(crate) fn draft_weight(&self) -> Result<DraftWeight<'_>> {
         match self {
             Self::Dense(weight) => Ok(DraftWeight::Dense(buffer(weight)?)),
@@ -239,9 +239,9 @@ impl ProjectionWeight {
                 scales: buffer(scales)?,
                 scale_columns: scales.columns(),
             }),
-            Self::Fp4(..) | Self::GroupedInt { .. } => Err(device_error(
-                "DFlash2 draft projections do not support NVFP4",
-            )),
+            Self::Fp4(..) | Self::GroupedInt { .. } => {
+                Err(device_error("block-draft projections do not support NVFP4"))
+            }
         }
     }
 

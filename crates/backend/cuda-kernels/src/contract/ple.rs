@@ -1,7 +1,7 @@
 //! Kernel contract for standalone Engram / per-layer n-gram embedding (PLE) operators.
 use crate::contract::buffer::Buffer;
-use crate::contract::hyper_connection::StreamShape;
 use crate::contract::recording::Recording;
+use crate::contract::stream_residual::StreamShape;
 use infer_core::{Error, Result};
 
 /// Maximum PLE dilated convolution history length supported by the device kernel.

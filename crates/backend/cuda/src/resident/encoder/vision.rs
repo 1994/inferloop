@@ -1,4 +1,4 @@
-//! Resident Gemma4 / `EmbeddingGemma` 2 vision tower weights and batched CUDA execution.
+//! Resident vision tower weights and batched CUDA execution.
 //!
 //! Encodes all patchified RGB images across an encoder batch in a single varlen `ViT` pass into a
 //! reusable [`VisionWorkspace`], then scatters each image's `[num_soft_tokens, text_hidden]` BF16
@@ -23,7 +23,7 @@ use std::collections::BTreeSet;
 const BF16_BYTES: usize = size_of::<u16>();
 /// Staging budget for reading a single dense vision weight tensor (512 MiB).
 const MAX_VISION_WEIGHT_BYTES: u64 = 512 * 1024 * 1024;
-/// Unit attention score scale matching `Gemma4VisionAttention.scaling = 1.0`.
+/// Unit attention score scale matching unit attention scaling (1.0).
 const VISION_ATTN_SCALE: f32 = 1.0;
 /// Unit pre-scale for standard `RMSNorm`.
 const UNIT_PRE_SCALE: f32 = 1.0;

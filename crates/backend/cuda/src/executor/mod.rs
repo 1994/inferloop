@@ -145,12 +145,12 @@ struct Sequence {
     /// Whether `budget` included private verification storage; a slot-lease credit and a
     /// reset restore only apply to bytes admission actually charged.
     verification_priced: bool,
-    /// `DFlash2` timeline of this sequence, when it speculates with the draft engine.
+    /// Block-draft timeline of this sequence, when it speculates with the draft engine.
     draft: Option<DraftState>,
 }
-/// Default break-even accepted candidates per step (in milli-tokens) for a pooled `DFlash2`
+/// Default break-even accepted candidates per step (in milli-tokens) for a pooled block-draft
 /// draft (`(draft + verify) / decode - 1`, `0.60` tokens/step).
-const DFLASH_BREAKEVEN_MILLIS: u32 = 600;
+const BLOCK_DRAFT_BREAKEVEN_MILLIS: u32 = 600;
 /// Default break-even accepted candidates per step (in milli-tokens) for an MTP head
 /// (`verify / decode - 1`, `0.40` tokens/step).
 const MTP_BREAKEVEN_MILLIS: u32 = 400;
@@ -160,7 +160,7 @@ pub(super) const fn is_compact_readout(readout: OutputReadout) -> bool {
     matches!(readout, OutputReadout::Logits | OutputReadout::None)
 }
 
-/// A sequence's `DFlash2` ring and the sampling state its acceptance needs.
+/// A sequence's block-draft ring and the sampling state its acceptance needs.
 pub(super) struct DraftState {
     cursor: drafter::DraftCursor,
     /// The ring missed part of the timeline (a serial step or a restored prefix): the sequence
@@ -175,7 +175,7 @@ impl DraftState {
             cursor,
             stale: false,
             timeline: Timeline::default(),
-            adaptive: AdaptiveSpeculation::from_breakeven_millis(DFLASH_BREAKEVEN_MILLIS),
+            adaptive: AdaptiveSpeculation::from_breakeven_millis(BLOCK_DRAFT_BREAKEVEN_MILLIS),
         }
     }
     /// Start a new timeline in the same ring.
