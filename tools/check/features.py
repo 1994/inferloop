@@ -41,7 +41,7 @@ METHODS = {
     "StateRecipe": ["state_recipe"],
 }
 # Unsupported features per backend. Exact: implementing one lowers its count here.
-UNSUPPORTED_COUNT = {"cuda": 2, "metal": 3}
+UNSUPPORTED_COUNT = {"cuda": 0, "metal": 3}
 
 ARM = re.compile(
     r"((?:\|?\s*BackendFeature::\w+\s*)+)=>\s*\{?\s*FeatureSupport::(Implemented|Unsupported)"

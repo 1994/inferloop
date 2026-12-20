@@ -13,8 +13,9 @@ use crate::{
         sparse_index_states,
     },
 };
-use infer_core::{Error, Result, TensorId};
-use infer_ir::DataflowGraph;
+use infer_core::{Error, ErrorCode, Result, TensorId};
+use infer_ir::{DataflowGraph, KvCacheEncoding};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::mem::forget;
@@ -615,5 +616,422 @@ impl HostDraftSnapshot {
             program: self.program.to_device(device)?,
             hidden: self.hidden.clone(),
         })
+    }
+}
+
+/// Bit-exact serialized representation of a [`HostStateTensor`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum SerializedStateTensor {
+    F32 { bits: Vec<u32>, dims: Vec<usize> },
+    Bf16 { bits: Vec<u16>, dims: Vec<usize> },
+}
+
+/// Serialized layout metadata for one narrow KV cache tensor pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct SerializedKvLayout {
+    pub heads: usize,
+    pub rows: usize,
+    pub dim: usize,
+}
+
+impl SerializedKvLayout {
+    const fn from_layout(layout: KvLayout) -> Self {
+        Self {
+            heads: layout.heads,
+            rows: layout.rows,
+            dim: layout.dim,
+        }
+    }
+
+    fn validate(self, encoding: KvCacheEncoding) -> Result<(KvLayout, usize)> {
+        let layout = KvLayout {
+            heads: self.heads,
+            rows: self.rows,
+            dim: self.dim,
+        };
+        let [heads, rows, row] = layout.stored(encoding)?;
+        let len = heads
+            .checked_mul(rows)
+            .and_then(|total| total.checked_mul(row))
+            .ok_or_else(|| Error::invalid("checkpoint narrow KV length overflow"))?;
+        Ok((layout, len))
+    }
+}
+
+/// Bit-exact serialized representation of one narrow KV cache tensor pair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum SerializedNarrowState {
+    Fp8 {
+        keys: Vec<u8>,
+        values: Vec<u8>,
+        layout: SerializedKvLayout,
+    },
+    F16 {
+        keys: Vec<u16>,
+        values: Vec<u16>,
+        layout: SerializedKvLayout,
+    },
+    Bf16 {
+        keys: Vec<u16>,
+        values: Vec<u16>,
+        layout: SerializedKvLayout,
+    },
+    NvFp4 {
+        keys: Vec<u8>,
+        values: Vec<u8>,
+        layout: SerializedKvLayout,
+    },
+}
+
+/// Bit-exact serialized representation of a [`HostProgramSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct SerializedProgramSnapshot {
+    pub states: BTreeMap<TensorId, Vec<SerializedStateTensor>>,
+    pub kv: BTreeSet<TensorId>,
+    pub sparse: BTreeMap<TensorId, usize>,
+    pub fp8: BTreeMap<TensorId, SerializedNarrowState>,
+    pub position: usize,
+}
+
+fn validate_dims(dims: &[usize], actual_len: usize) -> Result<()> {
+    if dims.is_empty() {
+        return Err(Error::invalid("checkpoint state tensor has empty dims"));
+    }
+    let expected = dims
+        .iter()
+        .try_fold(1_usize, |acc, &dim| acc.checked_mul(dim))
+        .ok_or_else(|| Error::invalid("checkpoint state tensor dims overflow"))?;
+    if expected != actual_len {
+        return Err(Error::invalid(
+            "checkpoint state tensor length does not match dims",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_f32_finite(values: &[f32], code: ErrorCode, message: &'static str) -> Result<()> {
+    if values.iter().any(|value| !value.is_finite()) {
+        return Err(Error::new(code, message));
+    }
+    Ok(())
+}
+
+fn validate_narrow_len(keys_len: usize, values_len: usize, expected: usize) -> Result<()> {
+    if keys_len != expected || values_len != expected {
+        return Err(Error::invalid(
+            "checkpoint narrow KV payload length mismatch",
+        ));
+    }
+    Ok(())
+}
+
+impl HostProgramSnapshot {
+    /// Convert this host snapshot into a bit-exact, finite-checked serializable form.
+    /// # Errors
+    /// Rejects non-finite F32 state values or inconsistent tensor shapes.
+    pub(super) fn to_serialized(&self) -> Result<SerializedProgramSnapshot> {
+        let mut states = BTreeMap::new();
+        for (id, tensors) in &self.states {
+            let mut out = Vec::with_capacity(tensors.len());
+            for tensor in tensors {
+                let encoded = match tensor {
+                    HostStateTensor::F32 { data, dims } => {
+                        validate_f32_finite(
+                            data,
+                            ErrorCode::Backend,
+                            "non-finite F32 state in CUDA checkpoint",
+                        )?;
+                        validate_dims(dims, data.len())?;
+                        SerializedStateTensor::F32 {
+                            bits: data.iter().copied().map(f32::to_bits).collect(),
+                            dims: dims.clone(),
+                        }
+                    }
+                    HostStateTensor::Bf16 { data, dims } => {
+                        validate_dims(dims, data.len())?;
+                        SerializedStateTensor::Bf16 {
+                            bits: data.iter().copied().map(bf16::to_bits).collect(),
+                            dims: dims.clone(),
+                        }
+                    }
+                };
+                out.push(encoded);
+            }
+            states.insert(*id, out);
+        }
+        let mut fp8 = BTreeMap::new();
+        for (id, narrow) in &self.fp8 {
+            let encoded = match narrow {
+                HostNarrowState::Fp8 {
+                    keys,
+                    values,
+                    layout,
+                } => SerializedNarrowState::Fp8 {
+                    keys: keys.iter().map(|v| v.0).collect(),
+                    values: values.iter().map(|v| v.0).collect(),
+                    layout: SerializedKvLayout::from_layout(*layout),
+                },
+                HostNarrowState::F16 {
+                    keys,
+                    values,
+                    layout,
+                } => SerializedNarrowState::F16 {
+                    keys: keys.iter().copied().map(f16::to_bits).collect(),
+                    values: values.iter().copied().map(f16::to_bits).collect(),
+                    layout: SerializedKvLayout::from_layout(*layout),
+                },
+                HostNarrowState::Bf16 {
+                    keys,
+                    values,
+                    layout,
+                } => SerializedNarrowState::Bf16 {
+                    keys: keys.iter().copied().map(bf16::to_bits).collect(),
+                    values: values.iter().copied().map(bf16::to_bits).collect(),
+                    layout: SerializedKvLayout::from_layout(*layout),
+                },
+                HostNarrowState::NvFp4 {
+                    keys,
+                    values,
+                    layout,
+                } => SerializedNarrowState::NvFp4 {
+                    keys: keys.clone(),
+                    values: values.clone(),
+                    layout: SerializedKvLayout::from_layout(*layout),
+                },
+            };
+            fp8.insert(*id, encoded);
+        }
+        Ok(SerializedProgramSnapshot {
+            states,
+            kv: self.kv.clone(),
+            sparse: self.sparse.clone(),
+            fp8,
+            position: self.position,
+        })
+    }
+
+    /// Validate and reconstruct a host snapshot from its serialized form.
+    /// # Errors
+    /// Rejects non-finite F32 values, invalid layouts, overflow, or mismatched lengths.
+    pub(super) fn from_serialized(serialized: &SerializedProgramSnapshot) -> Result<Self> {
+        let mut states = BTreeMap::new();
+        let mut bytes = 0_u64;
+        for (id, tensors) in &serialized.states {
+            let mut decoded = Vec::with_capacity(tensors.len());
+            for tensor in tensors {
+                let (host, len_bytes) = match tensor {
+                    SerializedStateTensor::F32 { bits, dims } => {
+                        validate_dims(dims, bits.len())?;
+                        let data: Vec<f32> = bits.iter().copied().map(f32::from_bits).collect();
+                        validate_f32_finite(
+                            &data,
+                            ErrorCode::InvalidInput,
+                            "non-finite F32 state in CUDA checkpoint",
+                        )?;
+                        let len_bytes = (data.len() as u64)
+                            .checked_mul(size_of::<f32>() as u64)
+                            .ok_or_else(|| Error::invalid("checkpoint byte count overflow"))?;
+                        (
+                            HostStateTensor::F32 {
+                                data,
+                                dims: dims.clone(),
+                            },
+                            len_bytes,
+                        )
+                    }
+                    SerializedStateTensor::Bf16 { bits, dims } => {
+                        validate_dims(dims, bits.len())?;
+                        let data: Vec<bf16> = bits.iter().copied().map(bf16::from_bits).collect();
+                        let len_bytes = (data.len() as u64)
+                            .checked_mul(size_of::<u16>() as u64)
+                            .ok_or_else(|| Error::invalid("checkpoint byte count overflow"))?;
+                        (
+                            HostStateTensor::Bf16 {
+                                data,
+                                dims: dims.clone(),
+                            },
+                            len_bytes,
+                        )
+                    }
+                };
+                bytes = bytes
+                    .checked_add(len_bytes)
+                    .ok_or_else(|| Error::invalid("checkpoint byte count overflow"))?;
+                decoded.push(host);
+            }
+            states.insert(*id, decoded);
+        }
+        let mut fp8 = BTreeMap::new();
+        for (id, narrow) in &serialized.fp8 {
+            let (host, pair_bytes) = decode_narrow(narrow)?;
+            bytes = bytes
+                .checked_add(pair_bytes)
+                .ok_or_else(|| Error::invalid("checkpoint byte count overflow"))?;
+            fp8.insert(*id, host);
+        }
+        Ok(Self {
+            states,
+            kv: serialized.kv.clone(),
+            sparse: serialized.sparse.clone(),
+            fp8,
+            position: serialized.position,
+            bytes,
+        })
+    }
+}
+
+fn decode_narrow(narrow: &SerializedNarrowState) -> Result<(HostNarrowState, u64)> {
+    match narrow {
+        SerializedNarrowState::Fp8 {
+            keys,
+            values,
+            layout,
+        } => {
+            let (layout, expected) = layout.validate(KvCacheEncoding::Fp8E4m3)?;
+            validate_narrow_len(keys.len(), values.len(), expected)?;
+            let pair_bytes = (expected as u64)
+                .checked_mul(2)
+                .ok_or_else(|| Error::invalid("checkpoint byte count overflow"))?;
+            Ok((
+                HostNarrowState::Fp8 {
+                    keys: keys.iter().copied().map(f8e4m3fn).collect(),
+                    values: values.iter().copied().map(f8e4m3fn).collect(),
+                    layout,
+                },
+                pair_bytes,
+            ))
+        }
+        SerializedNarrowState::F16 {
+            keys,
+            values,
+            layout,
+        } => {
+            let (layout, expected) = layout.validate(KvCacheEncoding::F16)?;
+            validate_narrow_len(keys.len(), values.len(), expected)?;
+            let pair_bytes = (expected as u64)
+                .checked_mul(2 * size_of::<u16>() as u64)
+                .ok_or_else(|| Error::invalid("checkpoint byte count overflow"))?;
+            Ok((
+                HostNarrowState::F16 {
+                    keys: keys.iter().copied().map(f16::from_bits).collect(),
+                    values: values.iter().copied().map(f16::from_bits).collect(),
+                    layout,
+                },
+                pair_bytes,
+            ))
+        }
+        SerializedNarrowState::Bf16 {
+            keys,
+            values,
+            layout,
+        } => {
+            let (layout, expected) = layout.validate(KvCacheEncoding::Bf16)?;
+            validate_narrow_len(keys.len(), values.len(), expected)?;
+            let pair_bytes = (expected as u64)
+                .checked_mul(2 * size_of::<u16>() as u64)
+                .ok_or_else(|| Error::invalid("checkpoint byte count overflow"))?;
+            Ok((
+                HostNarrowState::Bf16 {
+                    keys: keys.iter().copied().map(bf16::from_bits).collect(),
+                    values: values.iter().copied().map(bf16::from_bits).collect(),
+                    layout,
+                },
+                pair_bytes,
+            ))
+        }
+        SerializedNarrowState::NvFp4 {
+            keys,
+            values,
+            layout,
+        } => {
+            let (layout, expected) = layout.validate(KvCacheEncoding::NvFp4)?;
+            validate_narrow_len(keys.len(), values.len(), expected)?;
+            let pair_bytes = (expected as u64)
+                .checked_mul(2)
+                .ok_or_else(|| Error::invalid("checkpoint byte count overflow"))?;
+            Ok((
+                HostNarrowState::NvFp4 {
+                    keys: keys.clone(),
+                    values: values.clone(),
+                    layout,
+                },
+                pair_bytes,
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+impl HostProgramSnapshot {
+    pub(super) fn synthetic_for_test() -> Self {
+        Self {
+            states: BTreeMap::from([(
+                TensorId::ONE,
+                vec![
+                    HostStateTensor::F32 {
+                        data: vec![1.0, -2.5, 0.0, 3.25],
+                        dims: vec![2, 2],
+                    },
+                    HostStateTensor::Bf16 {
+                        data: vec![bf16::from_f32(1.0), bf16::from_f32(-0.5)],
+                        dims: vec![2],
+                    },
+                ],
+            )]),
+            kv: BTreeSet::new(),
+            sparse: BTreeMap::new(),
+            fp8: BTreeMap::from([
+                (
+                    TensorId::new(2).unwrap_or(TensorId::ONE),
+                    HostNarrowState::Fp8 {
+                        keys: vec![f8e4m3fn(0x38), f8e4m3fn(0xc0)],
+                        values: vec![f8e4m3fn(0x40), f8e4m3fn(0x28)],
+                        layout: KvLayout {
+                            heads: 1,
+                            rows: 1,
+                            dim: 2,
+                        },
+                    },
+                ),
+                (
+                    TensorId::new(3).unwrap_or(TensorId::ONE),
+                    HostNarrowState::F16 {
+                        keys: vec![f16::from_f32(0.5), f16::from_f32(-1.0)],
+                        values: vec![f16::from_f32(2.0), f16::from_f32(0.25)],
+                        layout: KvLayout {
+                            heads: 1,
+                            rows: 1,
+                            dim: 2,
+                        },
+                    },
+                ),
+                (
+                    TensorId::new(4).unwrap_or(TensorId::ONE),
+                    HostNarrowState::Bf16 {
+                        keys: vec![bf16::from_f32(0.5), bf16::from_f32(-1.5)],
+                        values: vec![bf16::from_f32(3.0), bf16::from_f32(0.125)],
+                        layout: KvLayout {
+                            heads: 1,
+                            rows: 1,
+                            dim: 2,
+                        },
+                    },
+                ),
+                (
+                    TensorId::new(5).unwrap_or(TensorId::ONE),
+                    HostNarrowState::NvFp4 {
+                        keys: vec![0_u8; 18],
+                        values: vec![1_u8; 18],
+                        layout: KvLayout {
+                            heads: 1,
+                            rows: 1,
+                            dim: 32,
+                        },
+                    },
+                ),
+            ]),
+            position: 4,
+            bytes: 0,
+        }
     }
 }

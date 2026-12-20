@@ -142,6 +142,15 @@ impl BackendProvider for CudaBackend {
     fn supports_recompute_preemption(&self) -> bool {
         true
     }
+    fn supports_control_checkpoint(&self) -> bool {
+        true
+    }
+    fn capture_execution_state(&self) -> Result<Option<Vec<u8>>> {
+        self.idle()?.capture_execution_state()
+    }
+    fn restore_execution_state(&mut self, state: Option<&[u8]>) -> Result<()> {
+        self.control(|executor| executor.restore_execution_state(state))
+    }
     fn snapshots_inside_chunk(&self) -> bool {
         self.view.snapshots_inside_chunk
     }

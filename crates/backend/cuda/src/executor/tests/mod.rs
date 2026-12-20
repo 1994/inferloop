@@ -1,4 +1,5 @@
 mod admission_pool;
+mod checkpoint;
 mod execution;
 mod mtp_fusion_model;
 mod pool;

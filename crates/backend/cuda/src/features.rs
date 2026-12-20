@@ -15,11 +15,8 @@ pub const fn feature(feature: BackendFeature) -> FeatureSupport {
         | BackendFeature::RecomputePreemption
         | BackendFeature::Multimodal
         | BackendFeature::Speculation
-        | BackendFeature::StateRecipe => FeatureSupport::Implemented,
-        BackendFeature::ExecutionCheckpoint | BackendFeature::ControlCheckpoint => {
-            FeatureSupport::Unsupported {
-                reason: "resident graph state is not serialized into engine checkpoints",
-            }
-        }
+        | BackendFeature::StateRecipe
+        | BackendFeature::ExecutionCheckpoint
+        | BackendFeature::ControlCheckpoint => FeatureSupport::Implemented,
     }
 }
