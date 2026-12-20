@@ -9,6 +9,7 @@ use crate::kernel_source::runtime::{Argument, Function, LaunchSpec, Module};
 use crate::resident::capture;
 use crate::resident::ragged_batch::{RAGGED_HEADER_WORDS, RAGGED_META_STRIDE};
 use infer_core::{Error, Result};
+use infer_cuda_kernels::contract::catalog::FLASHINFER_LANE_MULTIPLE;
 use infer_cuda_kernels::contract::{Bf16, Buffer, KvBuffers, KvCache, Owner, Recording};
 use infer_ir::NVFP4_KV_BLOCK;
 use std::sync::Arc;
@@ -336,9 +337,11 @@ fn validate_ragged_shape(
 ) -> Result<usize> {
     let rows = cache.rows().ok_or_else(rejected)?;
     let valid_window = usize::try_from(window)
-        .is_ok_and(|win| catalog::geometry(heads, kv_heads, dim, lanes, win));
+        .is_ok_and(|win| catalog::geometry(heads, kv_heads, dim, FLASHINFER_LANE_MULTIPLE, win));
     if !valid_window
+        || lanes == 0
         || lanes > support.lanes
+        || i32::try_from(lanes).is_err()
         || heads * dim > support.q_width
         || kv_heads * dim > support.kv_width
         || (cache.groups, cache.dim) != (kv_heads, dim)
