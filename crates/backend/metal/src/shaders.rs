@@ -19,5 +19,5 @@ pub const SOURCES: [&str; 13] = [
     include_str!("kernels/recurrent.metal"),
     include_str!("kernels/elementwise.metal"),
     include_str!("kernels/block_residual.metal"),
-    include_str!("kernels/hyper_connection.metal"),
+    include_str!("kernels/stream_residual.metal"),
 ];

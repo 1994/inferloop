@@ -93,7 +93,7 @@ const fn family(op: Operation) -> &'static str {
         }
         Operation::MoeRoute | Operation::ExpertMatMul | Operation::MoeCombine => "moe",
         Operation::DepthMix | Operation::HeadClip => "block_residual",
-        _ => "hyper_connection",
+        _ => "stream_residual",
     }
 }
 pub const fn shader(op: Operation) -> &'static str {

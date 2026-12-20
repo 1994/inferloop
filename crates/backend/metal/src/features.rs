@@ -22,7 +22,7 @@ pub const fn feature(feature: BackendFeature) -> FeatureSupport {
             reason: "sampled tokens are drawn on the host from Metal logits",
         },
         BackendFeature::Speculation => FeatureSupport::Unsupported {
-            reason: "draft execution (MTP, DFlash2) runs on CUDA only",
+            reason: "draft execution (MTP, block drafts) runs on CUDA only",
         },
     }
 }

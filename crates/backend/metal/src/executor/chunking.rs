@@ -7,7 +7,7 @@ use infer_ir::{BackboneKind, FeedForward, ModelIr};
 const ENCODER_PREFILL_CHUNK_TOKENS: usize = 2048;
 /// Token tiles of the grouped expert kernel one prefill chunk should give each expert on average.
 /// With one tile per expert most tiles are partly empty and each expert's weights are decoded
-/// for few tokens; on an M4, Inkling-2-Mini (128 experts, 8 active) prefills a ~2.5k-token prompt
+/// for few tokens; on an M4, a 128-expert (8 active) `MoE` decoder prefills a ~2.5k-token prompt
 /// in 21.8 s with 256-row chunks (one tile per expert) and 18.6 s with 512 (two).
 const PREFILL_EXPERT_TILES: usize = 2;
 

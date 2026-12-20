@@ -57,7 +57,7 @@ struct NodeDispatch {
 }
 type DispatchStep = (Pipeline, Vec<u32>, u32, u64);
 
-fn hyper_connection_dispatch(args: &NodeArgs) -> Result<Vec<DispatchStep>> {
+fn stream_and_ple_dispatch(args: &NodeArgs) -> Result<Vec<DispatchStep>> {
     Ok(match args {
         NodeArgs::StreamBroadcast(a) => vec![(
             Pipeline::StreamBroadcast,
@@ -93,11 +93,15 @@ fn hyper_connection_dispatch(args: &NodeArgs) -> Result<Vec<DispatchStep>> {
             vec![(Pipeline::PleGate, a.words().into(), a.streams, threads)]
         }
         NodeArgs::DilatedConv(a) => vec![(Pipeline::DilatedConv, a.words().into(), a.channels, 0)],
-        _ => return Err(Error::invariant("unexpected hyper-connection dispatch")),
+        _ => {
+            return Err(Error::invariant(
+                "unexpected multi-stream residual or PLE dispatch",
+            ));
+        }
     })
 }
 
-/// The launches of the block-residual (Inkling 2) operators.
+/// The launches of the block-residual operators.
 fn block_residual_dispatch(args: &NodeArgs) -> Result<Vec<DispatchStep>> {
     Ok(match args {
         NodeArgs::ShortConv(a) => {
@@ -469,7 +473,7 @@ impl MetalBackend {
             | NodeArgs::StreamScatterAdd(_)
             | NodeArgs::PleEmbed(_)
             | NodeArgs::PleGate(_)
-            | NodeArgs::DilatedConv(_) => hyper_connection_dispatch(&args)?,
+            | NodeArgs::DilatedConv(_) => stream_and_ple_dispatch(&args)?,
         })
     }
 

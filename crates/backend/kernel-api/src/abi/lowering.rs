@@ -174,9 +174,7 @@ impl NodeArgs {
             | TensorOp::StreamScatterAdd { .. }
             | TensorOp::PleEmbed { .. }
             | TensorOp::PleGate { .. }
-            | TensorOp::DilatedConv { .. } => {
-                Self::hyper_connection(node, specs, width, encodings)?
-            }
+            | TensorOp::DilatedConv { .. } => Self::stream_and_ple(node, specs, width, encodings)?,
             TensorOp::ShortConv { .. }
             | TensorOp::DepthMix { .. }
             | TensorOp::HeadClip { .. }
@@ -221,8 +219,8 @@ impl NodeArgs {
         )))
     }
 
-    /// Lowers hyper-connection and Engram/PLE operators.
-    fn hyper_connection(
+    /// Lowers multi-stream residual and Engram/PLE operators.
+    fn stream_and_ple(
         node: &TensorNode,
         specs: &BTreeMap<TensorId, TensorSpec>,
         width: u32,
@@ -271,7 +269,11 @@ impl NodeArgs {
                 dilation: word(*dilation)?,
                 encodings,
             }),
-            _ => return Err(Error::invariant("hyper-connection lowering mismatch")),
+            _ => {
+                return Err(Error::invariant(
+                    "multi-stream residual or PLE lowering mismatch",
+                ));
+            }
         })
     }
 
@@ -438,7 +440,7 @@ impl NodeArgs {
         })
     }
 
-    /// Lowers the block-residual operators (Inkling 2).
+    /// Lowers the block-residual operators.
     #[expect(
         clippy::cast_precision_loss,
         reason = "Convolution tap counts are small kernel sizes far below 2^24"

@@ -15,6 +15,17 @@ pub enum Topology {
     HyperConnection(HyperConnection),
 }
 
+impl Topology {
+    /// Sparse-attention token budget when the topology caps dense full attention.
+    #[must_use]
+    pub const fn sparse_attention_budget(&self) -> Option<usize> {
+        match self {
+            Self::HyperConnection(hc) => hc.sparse_attention_budget,
+            Self::BlockResidual(_) | Self::PleEncoder(_) => None,
+        }
+    }
+}
+
 /// Multi-stream hyper-connection residual topology (e.g. `Qwen4` / `qwen4exp`).
 ///
 /// The decoder maintains `streams` parallel residual streams of width `hidden_size`. Before each

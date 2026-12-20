@@ -1,4 +1,4 @@
-// Hyper-connection and Engram/PLE operators.
+// Multi-stream residual and Engram/PLE operators.
 kernel void stream_broadcast(BUFFERS(StreamBroadcastArgs), THREAD) {
   uint total=p.streams*p.hidden;
   if(t<total*s.rows) {

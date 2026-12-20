@@ -29,19 +29,19 @@ impl MetalBackend {
             ));
         }
         arena.transfers_pending(gpu)?;
-        let sparse_budget = match &model.topology {
-            Some(Topology::HyperConnection(hc)) => hc.sparse_attention_budget,
-            _ => None,
-        }
-        .or_else(|| {
-            model.mixers.iter().find_map(|mixer| match mixer {
-                infer_ir::Mixer::Attention {
-                    sparse_indexer: Some(indexer),
-                    ..
-                } => Some(indexer.budget),
-                _ => None,
-            })
-        });
+        let sparse_budget = model
+            .topology
+            .as_ref()
+            .and_then(Topology::sparse_attention_budget)
+            .or_else(|| {
+                model.mixers.iter().find_map(|mixer| match mixer {
+                    infer_ir::Mixer::Attention {
+                        sparse_indexer: Some(indexer),
+                        ..
+                    } => Some(indexer.budget),
+                    _ => None,
+                })
+            });
         if let Some(budget) = sparse_budget
             && tasks.iter().any(|t| t.tokens.len() > budget)
         {
