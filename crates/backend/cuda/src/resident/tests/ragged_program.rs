@@ -483,7 +483,7 @@ fn add_gdn_conv(
     let conv_state = push_state(
         graph,
         ids.next_t(),
-        vec![CONV_KERNEL_SIZE - 1, GDN_QKV_WIDTH],
+        vec![GDN_QKV_WIDTH, CONV_KERNEL_SIZE],
         StateKind::Conv,
     )?;
     let conv_out = push_act(graph, ids.next_t(), GDN_QKV_WIDTH)?;
