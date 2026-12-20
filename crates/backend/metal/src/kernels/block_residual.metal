@@ -1,4 +1,4 @@
-// Block-residual (Inkling 2) operators: head clips and depth mixes.
+// Block-residual operators: head clips and depth mixes.
 // One threadgroup per (row, head): scale (slot 1 when scaled), clip the head's L2 norm to the
 // threshold, then apply the position's log gain.
 kernel void head_clip(BUFFERS(HeadClipArgs), GROUP) {

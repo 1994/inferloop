@@ -36,7 +36,7 @@ type CachedPrefix = infer_executor::CachedPrefix<MetalBuffer>;
 /// One prefix snapshot queued during step encoding.
 type PendingPrefix = infer_executor::PendingPrefix<MetalBuffer>;
 /// Default token rows in a layer-major prefill chunk: eight matrix-unit token tiles. On an M4
-/// with Qwen3.5-2B, 512-token prompts prefill at 227 / 454 / 532 / 582 tok/s for widths 32 / 128 /
+/// with a 2B hybrid decoder, 512-token prompts prefill at 227 / 454 / 532 / 582 tok/s for widths 32 / 128 /
 /// 256 / 512; 256 keeps most of the gain while bounding scratch and how long one prompt step
 /// holds back concurrent decodes.
 const DEFAULT_PREFILL_CHUNK_TOKENS: usize = 256;
