@@ -1,8 +1,8 @@
 use super::CudaBackend;
-use crate::executor::{CudaTicket, submission::TicketState, validation::check_program};
+use crate::executor::{CudaTicket, validation::check_program};
 use crate::features;
 use crate::resident::profile::TIMING_VARIANTS;
-use infer_core::{Error, ErrorCode, Result, StateId};
+use infer_core::{Error, Result, StateId};
 use infer_ir::ExecutableEncoding::GroupedInt;
 use infer_ir::{
     DeviceCapabilities, ExecutionProgram, ExecutionTask, ExecutionTiming, GroupedIntFormat,
@@ -69,15 +69,13 @@ impl BackendProvider for CudaBackend {
         Some(self.view.kernel_matrix.clone())
     }
     fn control_ready(&self) -> bool {
-        !self.busy && self.fatal.is_none()
+        self.flight.control_ready()
     }
     fn maintenance(&mut self) -> Result<()> {
-        self.fatal
-            .as_ref()
-            .map_or(Ok(()), |error| Err(error.clone()))
+        self.flight.maintenance()
     }
     fn set_waker(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
-        self.notification.set_waker(wake);
+        self.flight.set_waker(wake);
     }
     fn execution_graph(&self, model: &ModelIr) -> Result<infer_ir::DataflowGraph> {
         if model != self.model() {
@@ -186,7 +184,7 @@ impl BackendProvider for CudaBackend {
         self.control(|executor| executor.reuse_prefix_shared(state, &tokens, maximum))
     }
     fn validate_state_ownership(&self, states: &[(StateId, usize, usize)]) -> Result<()> {
-        if !self.busy
+        if !self.flight.is_busy()
             && let Some(executor) = &self.ready
         {
             return executor.ownership(states);
@@ -229,13 +227,10 @@ impl BackendProvider for CudaBackend {
         self.start(program, step, owned)
     }
     fn completion_timing(&self, ticket: &CudaTicket) -> Option<ExecutionTiming> {
-        Some(ExecutionTiming {
-            elapsed_us: ticket.device_us?,
-            source: TimingSource::CudaGpu,
-        })
+        ticket.0.timing(TimingSource::CudaGpu)
     }
     fn device_timing(&self, ticket: &CudaTicket) -> Option<infer_ir::DeviceTimingSample> {
-        ticket.device_timing.clone()
+        ticket.0.device_timing()
     }
     fn device_timing_variants(&self) -> Vec<String> {
         TIMING_VARIANTS
@@ -244,36 +239,18 @@ impl BackendProvider for CudaBackend {
             .collect()
     }
     fn poll(&mut self, ticket: &mut CudaTicket) -> Result<Option<Vec<TaskOutput>>> {
-        if !Arc::ptr_eq(&self.owner, &ticket.owner)
-            || ticket.generation != self.generation
-            || matches!(ticket.state, TicketState::Consumed)
-            || !self.busy
-        {
-            return Err(Error::invalid("foreign or consumed CUDA completion"));
-        }
+        self.flight.validate_ticket(&ticket.0)?;
         self.progress()?;
-        if let Some(error) = &self.fatal {
-            ticket.state = TicketState::Consumed;
-            return Err(error.clone());
-        }
-        let Some(result) = self.view.result.take() else {
-            return Ok(None);
-        };
-        ticket.state = TicketState::Consumed;
-        ticket.device_us = self.view.device_us.take();
-        ticket.device_timing = self.view.device_timing.take();
-        self.busy = false;
-        let result = if let Some(executor) = self.ready.as_deref() {
-            let refresh = self.view.refresh_after_step(executor);
-            result.and_then(|outputs| refresh.map(|()| outputs))
-        } else {
-            Err(Error::invariant("completed CUDA executor missing"))
-        };
-        if let Err(error) = &result
-            && error.code == ErrorCode::Backend
-        {
-            self.fatal = Some(error.clone());
-        }
-        result.map(Some)
+        let ready = self.ready.as_deref();
+        let view = &mut self.view;
+        self.flight.take_completion(&mut ticket.0, |result| {
+            ready.map_or_else(
+                || Err(Error::invariant("completed CUDA executor missing")),
+                |executor| {
+                    let refresh = view.refresh_after_step(executor);
+                    result.and_then(|outputs| refresh.map(|()| outputs))
+                },
+            )
+        })
     }
 }

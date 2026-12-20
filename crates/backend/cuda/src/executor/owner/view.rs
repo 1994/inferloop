@@ -4,7 +4,7 @@ use crate::loading::LoadedVision;
 use infer_core::{Error, ProgramId, Result, StateId};
 use infer_ir::{
     DeviceCapabilities, ExecutionProfileInspection, ExecutionProgram, HardwareKernelMatrix,
-    KvCacheInspection, ModelIr, PageGrowth, PrefillGeometry, StateRecipe, TaskOutput,
+    KvCacheInspection, ModelIr, PageGrowth, PrefillGeometry, StateRecipe,
 };
 use infer_spi::ImagePreprocessing;
 use std::collections::BTreeMap;
@@ -37,9 +37,6 @@ pub(super) struct View {
     pub snapshots_inside_chunk: bool,
     pub image_preprocessing: Option<Arc<dyn ImagePreprocessing>>,
     pub states: BTreeMap<StateId, StateView>,
-    pub result: Option<Result<Vec<TaskOutput>>>,
-    pub device_us: Option<u64>,
-    pub device_timing: Option<infer_ir::DeviceTimingSample>,
 }
 impl View {
     pub(super) fn new(executor: &CudaExecutor) -> Result<Self> {
@@ -65,9 +62,6 @@ impl View {
                 .vision()
                 .and_then(LoadedVision::image_preprocessing),
             states: BTreeMap::new(),
-            result: None,
-            device_us: None,
-            device_timing: None,
         };
         view.refresh(executor)?;
         Ok(view)

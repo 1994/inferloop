@@ -1,5 +1,6 @@
 //! One in-flight execution step: submission bookkeeping, fence ownership and completion.
 use super::arena::{EncodingUndo, StateArena};
+use super::completion::validate_step_batch;
 use super::io::IdleBufferIo;
 use super::probes::ProbeRing;
 use super::readout::{OutputPool, ReadoutTask, greedy_readout};
@@ -24,7 +25,7 @@ static NEXT_FLIGHT: AtomicU64 = AtomicU64::new(0);
 pub struct FlightId(u64);
 
 impl FlightId {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self(NEXT_FLIGHT.fetch_add(1, Ordering::Relaxed))
     }
 }
@@ -140,38 +141,19 @@ impl StepFlight {
             return Err(Error::invalid("batch exceeds ticket metadata capacity"));
         }
         arena.transfers_pending(device)?;
-        let unique_states = tasks
-            .iter()
-            .enumerate()
-            .all(|(i, task)| tasks[..i].iter().all(|other| other.state != task.state));
-        let unique_requests = tasks
-            .iter()
-            .enumerate()
-            .all(|(i, task)| tasks[..i].iter().all(|other| other.request != task.request));
-        if step.program != program_id
-            || tasks.is_empty()
-            || !unique_states
-            || !unique_requests
-            || tasks.len() != step.work.len()
-            || tasks.iter().zip(&step.work).any(|(task, work)| {
-                task.request != work.request
-                    || task.state != work.state
-                    || work.token_count == 0
-                    || work.role == infer_ir::ExecutionRole::Decode && work.token_count != 1
-                    || step.role != infer_ir::ExecutionRole::Mixed && step.role != work.role
-                    || !arena.sequence(task.state).is_some_and(|sequence| {
-                        sequence.tokens.len().checked_add(work.token_count)
-                            == Some(task.tokens.len())
-                            && task.tokens.len() <= sequence.capacity
-                            && (task.tokens.readout() != infer_ir::OutputReadout::Full
-                                || sequence.readout == infer_ir::OutputReadout::Full)
-                            && task
-                                .tokens
-                                .validate(&sequence.tokens, sequence.capacity, vocabulary)
-                                .is_ok()
-                    })
+        validate_step_batch(program_id, step, tasks, super::MAX_TICKET_TASKS)?;
+        if tasks.iter().zip(&step.work).any(|(task, work)| {
+            !arena.sequence(task.state).is_some_and(|sequence| {
+                sequence.tokens.len().checked_add(work.token_count) == Some(task.tokens.len())
+                    && task.tokens.len() <= sequence.capacity
+                    && (task.tokens.readout() != infer_ir::OutputReadout::Full
+                        || sequence.readout == infer_ir::OutputReadout::Full)
+                    && task
+                        .tokens
+                        .validate(&sequence.tokens, sequence.capacity, vocabulary)
+                        .is_ok()
             })
-        {
+        }) {
             return Err(Error::invalid("submission/cursor mismatch"));
         }
         let required_pages = if arena.has_kv() {

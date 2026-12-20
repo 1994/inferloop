@@ -1641,6 +1641,7 @@ dependencies = [
  "infer-cuda-acceptance",
  "infer-cuda-cutile",
  "infer-cuda-kernels",
+ "infer-executor",
  "infer-format",
  "infer-gpu-api",
  "infer-ir",

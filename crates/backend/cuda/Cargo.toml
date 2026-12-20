@@ -14,6 +14,7 @@ default = []
 cuda = [
     "dep:sha2",
     "dep:infer-state",
+    "dep:infer-executor",
     "dep:futures-channel",
     "dep:infer-cuda-kernels",
     "infer-cuda-kernels/fatbin",
@@ -22,6 +23,7 @@ cuda = [
 cuda-aot = [
     "dep:sha2",
     "dep:infer-state",
+    "dep:infer-executor",
     "dep:futures-channel",
     "dep:infer-cuda-kernels",
     "infer-cuda-kernels/aot",
@@ -32,6 +34,7 @@ cuda-tile = [
     "dep:cuda-core",
     "dep:sha2",
     "dep:infer-state",
+    "dep:infer-executor",
     "dep:futures-channel",
     "dep:infer-cuda-kernels",
     "dep:infer-cuda-cutile",
@@ -56,6 +59,7 @@ serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 infer-state = { workspace = true, optional = true }
+infer-executor = { workspace = true, optional = true }
 infer-cuda-cutile = { workspace = true, optional = true }
 cutile = { workspace = true, optional = true }
 cuda-core = { workspace = true, optional = true }

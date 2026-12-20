@@ -7,6 +7,7 @@ use super::{
 use crate::device::CudaDevice;
 use crate::device::device_timer::DeviceTimer;
 use infer_core::Result;
+use infer_executor::CompletionTicket;
 use infer_ir::{DeviceTimingSample, ExecutionTask, TaskOutput};
 use std::{
     future::Future,
@@ -15,17 +16,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-pub struct CudaTicket {
-    pub(super) owner: Arc<()>,
-    pub(super) generation: u64,
-    pub(super) state: TicketState,
-    pub(super) device_us: Option<u64>,
-    pub(super) device_timing: Option<DeviceTimingSample>,
-}
-pub(super) enum TicketState {
-    Pending,
-    Consumed,
-}
+pub struct CudaTicket(pub(super) CompletionTicket);
 pub(super) struct Completed {
     pub executor: Box<CudaExecutor>,
     pub tasks: Vec<ExecutionTask>,
