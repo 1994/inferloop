@@ -2,8 +2,8 @@
 //! (`recurrent-ops.fatbin`).
 use super::core_module::{CoreEntries, ModuleCache, idx, load_cached, record_3d, u32_of};
 use super::driver::Function;
-use super::hyper_connection::{gdn_conv_verify_lanes, gdn_conv_verify_lanes_bf16};
 use super::runtime::{Argument, Device};
+use super::stream_residual::{gdn_conv_verify_lanes, gdn_conv_verify_lanes_bf16};
 use crate::contract::buffer::{Bf16, Buffer, Width};
 use crate::contract::kernels::{
     CONV_HISTORY, ChunkBf16Buffers, ChunkBuffers, ConvBf16Buffers, ConvBuffers, DeltaBf16Buffers,

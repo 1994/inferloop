@@ -1,4 +1,4 @@
-//! `DFlash2` draft kernels: everything the draft does that the target graph does not.
+//! Block-draft kernels: everything the draft does that the target graph does not.
 #[cutile::module]
 pub mod draft {
     use cutile::core::{

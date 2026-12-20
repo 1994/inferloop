@@ -173,7 +173,7 @@ def check_exceptions():
         TILE_KERNELS / "projection/dense_gemv.rs",
         TILE_KERNELS / "vision/vision_position_kernels.rs",
         TILE_KERNELS / "block_residual.rs",
-        TILE_KERNELS / "hyper_connection.rs",
+        TILE_KERNELS / "stream_residual.rs",
         TILE_KERNELS / "encoder.rs",
         TILE_KERNELS / "moe/packed.rs",
     )
@@ -291,7 +291,7 @@ UNSAFE_BUDGET = {
     # Legacy opt-in cuTile backend (`cuda-tile` feature).
     "crates/backend/cuda-cutile/src/tile/block_residual.rs": 2,
     "crates/backend/cuda-cutile/src/tile/encoder.rs": 1,
-    "crates/backend/cuda-cutile/src/tile/hyper_connection.rs": 4,
+    "crates/backend/cuda-cutile/src/tile/stream_residual.rs": 4,
     "crates/backend/cuda-cutile/src/tile/mlp/contract.rs": 7,
     "crates/backend/cuda-cutile/src/tile/mlp/pdl_consumers_kernels.rs": 6,
     "crates/backend/cuda-cutile/src/tile/mlp/pdl_kernels.rs": 1,

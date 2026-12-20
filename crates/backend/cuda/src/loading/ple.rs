@@ -35,7 +35,7 @@ pub(super) struct PleBudget {
     pub backbone_used_bytes: u64,
     /// Shared prompt scratch charged against `memory_budget` after weight loading finishes.
     pub shared_scratch_bytes: u64,
-    /// Additional fixed request-state reserve (such as `DFlash2` KV rings) charged before admission.
+    /// Additional fixed request-state reserve (such as block-draft KV rings) charged before admission.
     pub extra_state_reserve_bytes: u64,
 }
 

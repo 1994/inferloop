@@ -7,7 +7,6 @@ use super::{
     core_module::core_entries,
     draft::{FatbinDraft, preload as preload_draft},
     encoder::FatbinEncoder,
-    hyper_connection::{FatbinHyperConnection, preload as preload_hyper},
     mlp::FatbinMlp,
     moe::{FatbinMoe, preload as preload_moe},
     norm::FatbinNorm,
@@ -18,13 +17,14 @@ use super::{
     rope::FatbinRope,
     sampling::FatbinSampling,
     state::FatbinState,
+    stream_residual::{FatbinStreamResidual, preload as preload_hyper},
     vision::{FatbinVision, preload as preload_vision},
 };
 use crate::contract::Kernels;
 #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
 use crate::contract::{
-    Attention, BlockResidual, Draft, Encoder, HyperConnectionOps, Mlp, Moe, Norm, PleOps,
-    Projection, Recurrent, RecurrentPool, Rope, Sampling, State, Vision,
+    Attention, BlockResidual, Draft, Encoder, Mlp, Moe, Norm, PleOps, Projection, Recurrent,
+    RecurrentPool, Rope, Sampling, State, StreamResidualOps, Vision,
 };
 
 /// A family whose methods all report they are not provided.
@@ -60,7 +60,7 @@ impl BlockResidual for Unavailable {}
 #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
 impl Encoder for Unavailable {}
 #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
-impl HyperConnectionOps for Unavailable {}
+impl StreamResidualOps for Unavailable {}
 #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
 impl PleOps for Unavailable {}
 
@@ -138,9 +138,9 @@ pub fn kernels(ordinal: usize) -> Kernels {
         #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
         encoder: Box::new(Unavailable),
         #[cfg(all(feature = "fatbin", target_os = "linux"))]
-        hyper_connection: Box::new(FatbinHyperConnection::new(ordinal)),
+        stream_residual: Box::new(FatbinStreamResidual::new(ordinal)),
         #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
-        hyper_connection: Box::new(Unavailable),
+        stream_residual: Box::new(Unavailable),
         #[cfg(all(feature = "fatbin", target_os = "linux"))]
         ple: Box::new(FatbinPle::new(ordinal)),
         #[cfg(not(all(feature = "fatbin", target_os = "linux")))]

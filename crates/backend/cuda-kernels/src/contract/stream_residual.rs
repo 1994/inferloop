@@ -1,4 +1,4 @@
-//! Kernel contract for multi-stream hyper-connection decoder operators.
+//! Kernel contract for multi-stream residual decoder operators.
 use crate::contract::attention::KvCache;
 use crate::contract::buffer::{Bf16, Buffer};
 use crate::contract::recording::Recording;
@@ -89,8 +89,8 @@ pub struct StreamShape {
     pub width: usize,
 }
 
-/// Hyper-connection operator family.
-pub trait HyperConnectionOps: Send + Sync {
+/// Stream-residual operator family.
+pub trait StreamResidualOps: Send + Sync {
     /// Elementwise scalar multiplication `out[i] = x[i] * scale`.
     /// # Errors
     /// Fails when buffer extents disagree or the launch is rejected.
@@ -102,7 +102,7 @@ pub trait HyperConnectionOps: Send + Sync {
         scale: f32,
     ) -> Result<()> {
         let _ = (recording, out, x, scale);
-        Err(unsupported("HyperConnectionOps::scale_const"))
+        Err(unsupported("StreamResidualOps::scale_const"))
     }
 
     /// Replicate `[rows, width]` across `streams` into `[rows, streams, width]`.
@@ -116,7 +116,7 @@ pub trait HyperConnectionOps: Send + Sync {
         shape: StreamShape,
     ) -> Result<()> {
         let _ = (recording, out, x, shape);
-        Err(unsupported("HyperConnectionOps::stream_broadcast"))
+        Err(unsupported("StreamResidualOps::stream_broadcast"))
     }
 
     /// Per-stream `RMSNorm` over `[rows, streams, width]` with `[streams, width]` weight.
@@ -132,7 +132,7 @@ pub trait HyperConnectionOps: Send + Sync {
         epsilon: f32,
     ) -> Result<()> {
         let _ = (recording, out, x, weight, shape, epsilon);
-        Err(unsupported("HyperConnectionOps::grouped_rms_norm"))
+        Err(unsupported("StreamResidualOps::grouped_rms_norm"))
     }
 
     /// Collapse `streams` via `(1 / streams) * sum_s xn[s] * sigmoid(gate[s])`.
@@ -147,7 +147,7 @@ pub trait HyperConnectionOps: Send + Sync {
         shape: StreamShape,
     ) -> Result<()> {
         let _ = (recording, out, xn, gate, shape);
-        Err(unsupported("HyperConnectionOps::stream_gate_mean"))
+        Err(unsupported("StreamResidualOps::stream_gate_mean"))
     }
 
     /// Scatter-add `res[s] + 2 * sigmoid(inject[s]) * block_out` across `streams`.
@@ -163,7 +163,7 @@ pub trait HyperConnectionOps: Send + Sync {
         shape: StreamShape,
     ) -> Result<()> {
         let _ = (recording, out, residual, block_out, inject, shape);
-        Err(unsupported("HyperConnectionOps::stream_scatter_add"))
+        Err(unsupported("StreamResidualOps::stream_scatter_add"))
     }
 
     /// Fused `scale_const` + optional `split` + `silu` on the leading `split_a` columns.
@@ -194,7 +194,7 @@ pub trait HyperConnectionOps: Send + Sync {
             total_width,
             split_a,
         );
-        Err(unsupported("HyperConnectionOps::scale_split_silu"))
+        Err(unsupported("StreamResidualOps::scale_split_silu"))
     }
 
     /// Fused `out_a = silu(x_a * scale)` and `out_b = x_b * scale` in one launch.
@@ -219,7 +219,7 @@ pub trait HyperConnectionOps: Send + Sync {
         let _ = (
             recording, out_a, out_b, x_a, x_b, scale, rows, width_a, width_b,
         );
-        Err(unsupported("HyperConnectionOps::scale_pair_silu"))
+        Err(unsupported("StreamResidualOps::scale_pair_silu"))
     }
 
     /// Fused per-head `RMSNorm(x, weight, eps) * sigmoid(z)`.
@@ -240,7 +240,7 @@ pub trait HyperConnectionOps: Send + Sync {
         epsilon: f32,
     ) -> Result<()> {
         let _ = (recording, out, x, weight, gate, shape, epsilon);
-        Err(unsupported("HyperConnectionOps::gated_rms_norm_sigmoid"))
+        Err(unsupported("StreamResidualOps::gated_rms_norm_sigmoid"))
     }
 
     /// Fused elementwise `out[i] = x[i] * sigmoid(gate[i])`.
@@ -254,7 +254,7 @@ pub trait HyperConnectionOps: Send + Sync {
         gate: Buffer<'_, f32>,
     ) -> Result<()> {
         let _ = (recording, out, x, gate);
-        Err(unsupported("HyperConnectionOps::sigmoid_mul"))
+        Err(unsupported("StreamResidualOps::sigmoid_mul"))
     }
 
     /// Fused `res + 2 * sigmoid(inject) * (moe_out + sigmoid(shexp_gate) * shexp_out)`.
@@ -278,7 +278,7 @@ pub trait HyperConnectionOps: Send + Sync {
         let _ = (
             recording, out, residual, moe_out, shexp_out, shexp_gate, inject, shape,
         );
-        Err(unsupported("HyperConnectionOps::gated_add_scatter"))
+        Err(unsupported("StreamResidualOps::gated_add_scatter"))
     }
 
     /// Block-pooled sparse causal attention: update indexer K-pool, score & select top blocks,
@@ -292,7 +292,7 @@ pub trait HyperConnectionOps: Send + Sync {
         buffers: SparseAttentionBuffers<'_>,
     ) -> Result<()> {
         let _ = (recording, plan, buffers);
-        Err(unsupported("HyperConnectionOps::sparse_attention"))
+        Err(unsupported("StreamResidualOps::sparse_attention"))
     }
 }
 

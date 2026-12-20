@@ -597,7 +597,7 @@ struct HyperInputs<'a> {
     inject: &'a [f32],
 }
 
-fn hyper_connection_reference(
+fn stream_residual_reference(
     (rows, streams, hidden, split_a): (usize, usize, usize, usize),
     scale: f32,
     inputs: HyperInputs<'_>,
@@ -636,7 +636,7 @@ fn hyper_connection_reference(
 
 #[test]
 #[ignore = "cuda-device: requires a CUDA device"]
-fn fused_hyper_connection_kernels_match_reference() -> Result<()> {
+fn fused_stream_residual_kernels_match_reference() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
     let kernels = device.kernels();
@@ -665,7 +665,7 @@ fn fused_hyper_connection_kernels_match_reference() -> Result<()> {
     let scale = 0.25f32;
     let hc_graph = device.tile().capture(|scope| {
         kernels
-            .hyper_connection
+            .stream_residual
             .scale_split_silu(
                 scope,
                 buffer(&silu_dev)?,
@@ -678,7 +678,7 @@ fn fused_hyper_connection_kernels_match_reference() -> Result<()> {
             )
             .map_err(error)?;
         kernels
-            .hyper_connection
+            .stream_residual
             .gated_add_scatter(
                 scope,
                 buffer(&scat_dev)?,
@@ -699,7 +699,7 @@ fn fused_hyper_connection_kernels_match_reference() -> Result<()> {
         .launch()
         .sync_on(device.stream())
         .map_err(device_error)?;
-    let (exp_silu, exp_tail, exp_scat) = hyper_connection_reference(
+    let (exp_silu, exp_tail, exp_scat) = stream_residual_reference(
         (rows, streams, hidden, split_a),
         scale,
         HyperInputs {

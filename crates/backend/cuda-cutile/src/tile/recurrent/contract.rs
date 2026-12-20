@@ -3,8 +3,8 @@ use super::{
     conv_prefill, recurrent, recurrent_checkpoint, recurrent_chunk, recurrent_prefill,
     slot_convolution,
 };
-use crate::tile::hyper_connection;
 use crate::tile::projection::retyped_bf16;
+use crate::tile::stream_residual;
 use crate::tile::{backend_error, borrowed, capture_scope};
 use cuda_core::DType;
 use cutile::half::bf16;
@@ -459,7 +459,7 @@ impl Recurrent for TileRecurrent {
             fields,
             ..
         } = kernel
-            && hyper_connection::gdn_conv_verify_lanes(
+            && stream_residual::gdn_conv_verify_lanes(
                 self.ordinal,
                 recording,
                 slots,
@@ -521,7 +521,7 @@ impl Recurrent for TileRecurrent {
         else {
             return Ok(false);
         };
-        hyper_connection::gdn_conv_verify_lanes(
+        stream_residual::gdn_conv_verify_lanes(
             self.ordinal,
             recording,
             slots,

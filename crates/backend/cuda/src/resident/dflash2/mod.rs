@@ -1685,7 +1685,7 @@ fn try_record_exact_topk(
     let stats_len = w.rows * 2;
     let partial_len = exact_ids.len();
     r.projection
-        .dflash_lm_head_topk(
+        .draft_lm_head_topk(
             r.recording,
             index.buffers()?,
             LmHeadTopKBuffers {

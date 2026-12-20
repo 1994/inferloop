@@ -13,7 +13,7 @@ use infer_core::{Error, Result};
 const FP4_GROUP: usize = 16;
 /// Elements per block-scaled FP8 group.
 const FP8_BLOCK_DIM: usize = 128;
-/// Two vectors normalized per token for Qwen/Gemma fusion norm.
+/// Two vectors normalized per token for dual-vector fused `RMSNorm`.
 const FUSION_ROWS_PER_LANE: usize = 2;
 /// Reduction CTA width for single-warp small normalizations.
 const WARP_THREADS: u32 = 32;

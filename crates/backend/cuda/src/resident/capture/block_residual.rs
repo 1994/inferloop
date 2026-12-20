@@ -1,6 +1,6 @@
 //! Block-residual decoder operators (`Topology::BlockResidual`) in a captured graph.
 //!
-//! They record through the hand-written `inkling-ops` kernels. Rows follow the capture mode: a
+//! They record through the hand-written block-residual kernels. Rows follow the capture mode: a
 //! flat or per-lane capture holds decode lanes with their own metadata rows, a prefill capture one
 //! sequence's prompt chunk; other modes refuse them rather than read metadata they do not hold.
 use super::{Capture, CaptureMode, error};

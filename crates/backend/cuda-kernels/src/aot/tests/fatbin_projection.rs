@@ -3115,7 +3115,7 @@ fn fatbin_projection_lm_head_parity() {
                 surv_ubs: surv_ubs_dev.buffer(),
             },
         )?);
-        assert!(proj.dflash_lm_head_topk(
+        assert!(proj.draft_lm_head_topk(
             rec,
             idx_bufs,
             LmHeadTopKBuffers {

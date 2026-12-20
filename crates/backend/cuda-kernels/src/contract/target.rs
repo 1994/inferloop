@@ -132,7 +132,7 @@ pub struct TensorRates {
     reason = "declarative capability matrix reporting independent kernel-tier flags for one SM architecture"
 )]
 pub struct KernelSupport {
-    /// Multi-arch fatbins targeting `sm_75+` (`grouped-int-dot`, `hyper-ops`, `inkling-ops`, `image-preprocess`).
+    /// Multi-arch fatbins targeting `sm_75+` (`grouped-int-dot`, `hyper-ops`, block-residual, `image-preprocess`).
     pub fatbins_sm75: bool,
     /// Multi-arch fatbins targeting `sm_80+` (`dense-gemv`, `expert-ops`, `encoder-ops`, and SIMT attention).
     pub fatbins_sm80: bool,

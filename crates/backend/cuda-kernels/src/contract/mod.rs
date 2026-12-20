@@ -9,7 +9,7 @@ pub mod draft;
 pub mod encoder;
 pub mod geometry;
 pub mod grouped_int;
-pub mod hyper_connection;
+pub mod stream_residual;
 pub use grouped_int::{
     CodePacking, GROUPED_INT_GEMM_ROWS, GROUPED_INT_TILE_ROWS, GroupedIntLayout, GroupedIntPlan,
     GroupedIntWeight, NIBBLE_PAIR_STRIDE,
@@ -53,10 +53,6 @@ pub use geometry::{
     AttentionShape, DenseSearch, Fp4Search, GEMM_RANK, MatvecGeometry, ProbeGeometry,
     RECURRENT_RANK, SwigluSearch,
 };
-pub use hyper_connection::{
-    HyperConnectionOps, QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM, QSA_MAX_SPLITS, QSA_MAX_TOP_BLOCKS,
-    QSA_RAW_RING_SLOTS, SparseAttentionBuffers, SparseAttentionPlan, SparseQsaScratch, StreamShape,
-};
 pub use kernels::{
     CONV_HISTORY, ChunkBf16Buffers, ChunkBuffers, ConvBf16Buffers, ConvBuffers, DeltaBf16Buffers,
     DeltaBuffers, DeltaScanBf16Buffers, DenseBf16Out, DenseBf16Segment, DenseSegment,
@@ -85,6 +81,10 @@ pub use plan::{
 };
 pub use ple::{DilatedConvPlan, MAX_PLE_CONV_HISTORY, PleGatherFormat, PleGatherPlan, PleOps};
 pub use recording::{Foreign, Recording};
+pub use stream_residual::{
+    QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM, QSA_MAX_SPLITS, QSA_MAX_TOP_BLOCKS, QSA_RAW_RING_SLOTS,
+    SparseAttentionBuffers, SparseAttentionPlan, SparseQsaScratch, StreamResidualOps, StreamShape,
+};
 pub use target::Arch;
 pub use vision::{Gelu, Pack, PositionTaps, Vision, VisionDense, VisionNorm, VisionRope};
 

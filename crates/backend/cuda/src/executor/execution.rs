@@ -98,7 +98,7 @@ fn upload_rows(loaded: &LoadedModel, mut rows: Vec<f32>) -> Result<Allocation<f3
     loaded.device().runtime().upload(rows)
 }
 
-/// Result of exporting a sequence's optional `DFlash2` context ring before async prefix capture.
+/// Result of exporting a sequence's optional block-draft context ring before async prefix capture.
 pub(super) enum DraftRingExport {
     /// The sequence has no external draft context ring; prefix capture proceeds without one.
     None,
@@ -115,7 +115,7 @@ pub(super) const fn draft_ingest_skip(position: usize, count: usize, ingest_from
     if end < count { end } else { count }
 }
 
-/// Export the sequence's `DFlash2` context ring before any async prefix capture so `&Engine` is
+/// Export the sequence's block-draft context ring before any async prefix capture so `&Engine` is
 /// never held across `.await`.
 pub(super) fn export_draft_ring(
     device: &CudaDevice,
@@ -2009,7 +2009,7 @@ impl Sequence {
         // host rows.
         let mut priming = Vec::new();
         let mut device_primed = false;
-        // A DFlash2 ring follows a prompt only through the prompt graph's feature rows, so every
+        // A block-draft ring follows a prompt only through the prompt graph's feature rows, so every
         // prompt chunk of a drafting sequence replays the prompt graph. A serial decode step
         // leaves a gap instead: the sequence then decodes without proposals.
         let ingest = engine.is_some()

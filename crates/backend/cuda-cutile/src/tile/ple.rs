@@ -1,14 +1,14 @@
 //! Device-bound launcher for standalone PLE kernels (`ple_gate`, `ple_dilated_conv_*`,
 //! `ple_gather_*`) backed by the shared `hyper-ops` PTX module.
-use crate::tile::hyper_connection::{THREADS, grid, idx, record, row_threads};
 use crate::tile::runtime::Argument;
+use crate::tile::stream_residual::{THREADS, grid, idx, record, row_threads};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::buffer::Buffer;
-use infer_cuda_kernels::contract::hyper_connection::StreamShape;
 use infer_cuda_kernels::contract::ple::{
     DilatedConvPlan, MAX_PLE_CONV_HISTORY, PleGatherFormat, PleGatherPlan, PleOps,
 };
 use infer_cuda_kernels::contract::recording::Recording;
+use infer_cuda_kernels::contract::stream_residual::StreamShape;
 
 /// GGML block width for `Q8_0` and `IQ4_NL` PLE tables.
 const GGML_BLOCK_ELEMS: usize = 32;

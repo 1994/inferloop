@@ -1,4 +1,4 @@
-//! Hyper-connection decoder operators (`Topology::HyperConnection`) in a captured graph.
+//! Stream-residual decoder operators (`Topology::HyperConnection`) in a captured graph.
 use super::{Capture, CaptureMode, error};
 #[cfg(test)]
 use crate::resident::small_gemm;
@@ -80,7 +80,7 @@ impl Capture<'_> {
         Ok(if recorded { fused.nodes() } else { 0 })
     }
 
-    /// Try recording a fused hyper-connection or output-gate run opening at `index`, dispatching
+    /// Try recording a fused stream-residual or output-gate run opening at `index`, dispatching
     /// on the declared run: split/pair/single scaled Silu, gated norm, gated product, or gated
     /// add/scatter.
     pub(in crate::resident) fn record_hc_fused_run(
@@ -128,7 +128,7 @@ impl Capture<'_> {
     ) -> Result<()> {
         self.weights
             .kernels
-            .hyper_connection
+            .stream_residual
             .scale_split_silu(
                 self.scope,
                 out_a,
@@ -194,7 +194,7 @@ impl Capture<'_> {
                 let x_b = self.input_buffer(run.second_input)?;
                 self.weights
                     .kernels
-                    .hyper_connection
+                    .stream_residual
                     .scale_pair_silu(
                         self.scope,
                         out_a,
@@ -227,7 +227,7 @@ impl Capture<'_> {
         let hidden = moe_out.len() / rows;
         self.weights
             .kernels
-            .hyper_connection
+            .stream_residual
             .gated_add_scatter(
                 self.scope,
                 out,
@@ -263,7 +263,7 @@ impl Capture<'_> {
         let heads = width / head_dim;
         self.weights
             .kernels
-            .hyper_connection
+            .stream_residual
             .gated_rms_norm_sigmoid(
                 self.scope,
                 out,
@@ -302,19 +302,19 @@ impl Capture<'_> {
         }
         self.weights
             .kernels
-            .hyper_connection
+            .stream_residual
             .sigmoid_mul(self.scope, out, x, gate)
             .map_err(error)?;
         Ok(fused.nodes())
     }
 
-    /// Record a stateless hyper-connection operator into `output`.
-    pub(super) fn record_hyper_connection(
+    /// Record a stateless stream-residual operator into `output`.
+    pub(super) fn record_stream_residual(
         &self,
         node: &TensorNode,
         output: &SlotMemory,
     ) -> Result<()> {
-        let kernels = &*self.weights.kernels.hyper_connection;
+        let kernels = &*self.weights.kernels.stream_residual;
         let out = buffer(output)?;
         let rows = self.hc_rows();
         let shape = |streams, width| StreamShape {
@@ -375,7 +375,7 @@ impl Capture<'_> {
                     )
                     .map_err(error)?;
             }
-            _ => return Err(error("not a stateless hyper-connection operator")),
+            _ => return Err(error("not a stateless stream-residual operator")),
         }
         Ok(())
     }

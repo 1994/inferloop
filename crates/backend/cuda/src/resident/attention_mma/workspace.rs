@@ -161,7 +161,7 @@ pub fn node_eligible(
         return false;
     }
     if draft {
-        // MTP/DFlash2 draft proposals use the BF16 profile for both FP8 and F32 KV.
+        // MTP and block-draft proposals use the BF16 profile for both FP8 and F32 KV.
         return true;
     }
     let fp8 = node.states.first().is_some_and(|id| weights.fp8_kv(id));

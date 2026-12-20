@@ -207,7 +207,7 @@ fn exact_lm_head_handles_extreme_outliers_and_repeated_graph_replays() -> Result
 
 #[test]
 #[ignore = "cuda-device: requires a CUDA device"]
-fn dflash_lm_head_topk_int8_matches_reference() -> Result<()> {
+fn draft_lm_head_topk_int8_matches_reference() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let (vocab, columns, rows, top_k) = (2048usize, 256usize, 8usize, 16usize);
     let weights_host = deterministic_bf16_weights(vocab, columns, 0xbeef_1234);
@@ -228,7 +228,7 @@ fn dflash_lm_head_topk_int8_matches_reference() -> Result<()> {
     let graph = device.tile().capture(|scope| {
         recorded = kernels
             .projection
-            .dflash_lm_head_topk(
+            .draft_lm_head_topk(
                 scope,
                 index.buffers()?,
                 LmHeadTopKBuffers {
@@ -245,7 +245,7 @@ fn dflash_lm_head_topk_int8_matches_reference() -> Result<()> {
             .map_err(error)?;
         Ok(())
     })?;
-    assert!(recorded, "expected dflash_lm_head_topk to record");
+    assert!(recorded, "expected draft_lm_head_topk to record");
     block_on(device.tile().run(graph.launch()))?;
 
     // Independent F64 reference over the exact quantized INT8 codes & scales stored on device.

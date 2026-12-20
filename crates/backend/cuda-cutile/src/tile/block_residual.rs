@@ -1,4 +1,4 @@
-//! The cuTile-side source of the block-residual decoder family: launchers of the operators (`kernels/inkling-ops` of the CUDA backend,
+//! The cuTile-side source of the block-residual decoder family: launchers of the operators (block-residual fatbin of the CUDA backend,
 //! embedded as nvcc PTX): softcap, subtraction, concatenation, unit RMS norm, per-head L2 clip,
 //! depth mix, residual short convolution, sigmoid routing and attention with a relative bias and
 //! sinks. Each launch checks its operands' extents against the kernel's indexing, and records
@@ -25,7 +25,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Multi-architecture CUDA fatbin (`SM_75+` native SASS cubins + PTX fallback) built from
-/// `inkling_ops.cu`, enabling PDL and thread-block clusters on `SM_90+`.
+/// block-residual CUDA operators, enabling PDL and thread-block clusters on `SM_90+`.
 const FATBIN: &[u8] = embedded::INKLING_OPS;
 /// Threads of element-wise and row launches.
 const THREADS: u32 = 256;
@@ -36,7 +36,7 @@ const MIX_VALUES: usize = 8;
 const MIX_CLUSTER: usize = 8;
 const CLUSTER_VALUES: usize = 4;
 /// Rows up to which a depth mix spreads each row over a cluster: decode lanes. On RTX 5090 an
-/// Inkling 2 row (2304 values, up to eight sources) took about 4 us in one CTA.
+/// A 2304-wide row with up to eight sources took about 4 us in one CTA.
 const CLUSTER_ROWS: usize = 16;
 /// One warp: the clip entry runs a warp per head.
 const WARP: u32 = 32;
@@ -119,7 +119,7 @@ fn load_module(ordinal: usize) -> Result<Option<Arc<Entries>>> {
 fn entries(ordinal: usize) -> Result<Option<Arc<Entries>>> {
     static LOADED: OnceLock<Mutex<BTreeMap<usize, Option<Arc<Entries>>>>> = OnceLock::new();
     let cache = LOADED.get_or_init(Mutex::default);
-    let poisoned = || Error::invariant("inkling kernel module cache poisoned");
+    let poisoned = || Error::invariant("block-residual kernel module cache poisoned");
     let cached = cache.lock().map_err(|_| poisoned())?.get(&ordinal).cloned();
     if let Some(entries) = cached {
         return Ok(entries);
@@ -167,12 +167,12 @@ impl Foreign for Launch {
 }
 
 fn index(value: usize) -> Result<i32> {
-    i32::try_from(value).map_err(|_| Error::invalid("inkling kernel extent exceeds i32"))
+    i32::try_from(value).map_err(|_| Error::invalid("block-residual kernel extent exceeds i32"))
 }
 
 fn grid(work: usize, per_block: usize) -> Result<u32> {
     u32::try_from(work.div_ceil(per_block).max(1))
-        .map_err(|_| Error::invalid("inkling kernel grid exceeds u32"))
+        .map_err(|_| Error::invalid("block-residual kernel grid exceeds u32"))
 }
 
 const fn unit(threads: u32) -> usize {
@@ -331,7 +331,7 @@ impl TileBlockResidual {
         let function = entries
             .functions
             .get(name)
-            .ok_or_else(|| Error::invariant("inkling entry missing from its module"))?;
+            .ok_or_else(|| Error::invariant("block-residual entry missing from its module"))?;
         let keep: Vec<Owner> = vec![Arc::clone(function) as Owner];
         recording.foreign(
             Launch {

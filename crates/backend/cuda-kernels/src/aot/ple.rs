@@ -1,13 +1,13 @@
 //! Device-bound launcher for standalone PLE kernels (`ple_gate`, `ple_dilated_conv_*`,
 //! `ple_gather_*`) backed by the shared `hyper-ops` PTX module.
-use super::hyper_connection::{THREADS, grid, idx, record, row_threads};
 use super::runtime::Argument;
+use super::stream_residual::{THREADS, grid, idx, record, row_threads};
 use crate::contract::buffer::Buffer;
-use crate::contract::hyper_connection::StreamShape;
 use crate::contract::ple::{
     DilatedConvPlan, MAX_PLE_CONV_HISTORY, PleGatherFormat, PleGatherPlan, PleOps,
 };
 use crate::contract::recording::Recording;
+use crate::contract::stream_residual::StreamShape;
 use infer_core::{Error, Result};
 
 /// GGML block width for `Q8_0` and `IQ4_NL` PLE tables.

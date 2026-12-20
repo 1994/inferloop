@@ -133,8 +133,8 @@ const fn lowering(operation: Operation) -> (&'static str, &'static str) {
         | Operation::GroupedRmsNorm
         | Operation::StreamGateMean
         | Operation::StreamScatterAdd => (
-            "capture/hyper_connection.rs",
-            "Capture::record_hyper_connection",
+            "capture/stream_residual.rs",
+            "Capture::record_stream_residual",
         ),
         Operation::PleEmbed | Operation::PleGate | Operation::DilatedConvolution => {
             ("capture/ple.rs", "Capture::record_ple")

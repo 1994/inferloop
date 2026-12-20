@@ -1,4 +1,4 @@
-//! The block-residual decoder family (`Topology::BlockResidual`, Inkling 2).
+//! The block-residual decoder family (`Topology::BlockResidual`).
 //!
 //! Softcap, subtraction, concatenation, unit RMS norm, per-head L2 clip, depth mix, residual short
 //! convolution, sigmoid routing and attention with a relative bias and sinks.

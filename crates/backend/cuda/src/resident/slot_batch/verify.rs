@@ -462,7 +462,7 @@ impl BatchBuilder<'_> {
     }
 
     /// Try recording a batched stateless fused run (packed `MoE` `SwiGLU`/down+combine or
-    /// hyper-connection scale-split-silu / gated-add-scatter) opening at `index`.
+    /// stream-residual scale-split-silu / gated-add-scatter) opening at `index`.
     fn record_verify_fused_run(
         &mut self,
         scope: &Recording<'_>,

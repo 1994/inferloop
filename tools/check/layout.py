@@ -69,9 +69,9 @@ MODEL_NAME_PATTERN = re.compile(
 )
 MODEL_NAME_LAYERS = ("crates/backend", "crates/engine")
 MODEL_NAME_COUNTS = {
-    "crates/backend/cuda/src": 239,
-    "crates/backend/cuda-cutile/src": 111,
-    "crates/backend/cuda-kernels/src": 148,
+    "crates/backend/cuda/src": 188,
+    "crates/backend/cuda-cutile/src": 46,
+    "crates/backend/cuda-kernels/src": 60,
     "crates/backend/metal/src": 0,
     "crates/backend/kernel-api/src": 0,
     "crates/backend/api/src": 0,
