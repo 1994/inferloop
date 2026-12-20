@@ -1,7 +1,7 @@
-use super::ProgramWeights;
-use super::moe;
-use super::recurrent_lowering::Recurrence;
 use crate::constants::{KV_BLOCK_TOKENS, MAX_HIDDEN_SIZE};
+use crate::resident::ProgramWeights;
+use crate::resident::moe;
+use crate::resident::recurrent_lowering::Recurrence;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     GATED_UPDATE_OPERANDS, MAX_DEPTH_SOURCES, MAX_EXPERTS, MAX_EXTENT, MAX_HEAD_DIM,
@@ -36,7 +36,7 @@ pub fn require_kernel_geometry(graph: &DataflowGraph) -> Result<()> {
         .try_for_each(|node| check_kernel_geometry(&node.op))
 }
 
-pub(super) fn check_kernel_geometry(op: &TensorOp) -> Result<()> {
+pub(in crate::resident) fn check_kernel_geometry(op: &TensorOp) -> Result<()> {
     match *op {
         TensorOp::Attention {
             query_heads,
@@ -218,7 +218,7 @@ fn binding_counts(node: &TensorNode) -> Result<(usize, usize, usize)> {
     })
 }
 
-pub(super) fn validate(graph: &DataflowGraph, weights: &ProgramWeights) -> Result<()> {
+pub(in crate::resident) fn validate(graph: &DataflowGraph, weights: &ProgramWeights) -> Result<()> {
     graph.validate()?;
     let specs: BTreeMap<_, _> = graph.tensors.iter().map(|spec| (spec.id, spec)).collect();
     for node in &graph.nodes {

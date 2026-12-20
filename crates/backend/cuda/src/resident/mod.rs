@@ -13,7 +13,6 @@ mod batch_projection;
 pub(crate) mod buffers;
 pub(crate) use buffers::buffer as tensor_buffer;
 mod attention_lowering;
-pub(crate) mod capacity;
 mod capture;
 mod capture_attention;
 mod capture_block_residual;
@@ -25,8 +24,9 @@ mod capture_sparse_attention;
 mod capture_state;
 mod dense_group;
 pub(crate) mod dflash2;
-pub(crate) mod dispatch_audit;
-pub(crate) mod draft_quote;
+pub(crate) mod planning;
+pub(crate) mod readout;
+
 pub(crate) mod encoder;
 pub(crate) mod encoder_graph;
 pub(crate) mod encoder_stem;
@@ -35,18 +35,17 @@ pub(crate) mod fp8_gemm;
 pub(crate) mod fusion_batch;
 pub(crate) mod kernels;
 pub(crate) mod linear_batch;
-mod metadata;
+
 pub(crate) mod narrow_kv;
 pub(crate) mod norm_rope;
 pub(crate) mod nvfp4_gemm;
 pub(crate) mod prefill_burst;
 pub(crate) mod prefill_gemm;
 mod prefill_projection;
-pub(crate) mod profile;
+
 mod program;
 mod projection_lowering;
-pub(crate) mod prompt_logits;
-pub(crate) mod prompt_scratch;
+
 pub mod ragged_batch;
 pub(crate) mod ragged_program;
 mod recurrent;
@@ -64,16 +63,16 @@ mod slot_states;
 mod slot_verify;
 mod slot_verify_attention;
 mod small_gemm;
-mod validation;
+
 pub use arena::{ActivationArena, ActivationDtype};
 pub use narrow_kv::NarrowElement;
+pub use planning::prompt_scratch::Registry as PromptScratchRegistry;
+pub(crate) use planning::validation::require_kernel_geometry;
 pub use program::{DeviceProgram, FusionWeights, ProgramWeights};
 pub(crate) use program::{
     MediaRows, ProgramGeometry, SharedPagedKv, attention_states, positional_states,
     sparse_index_states, spec_profile,
 };
-pub use prompt_scratch::Registry as PromptScratchRegistry;
-pub(crate) use validation::require_kernel_geometry;
 
 mod conv_prefill;
 
@@ -81,18 +80,12 @@ pub mod moe;
 
 mod reset;
 
-pub(crate) mod exact_lm_head;
-pub(crate) mod greedy;
-
-mod sample_readout;
-mod token_readout;
-
 #[cfg(test)]
 #[cfg(feature = "cuda-tile")]
 pub(crate) use attention_decode::tests::taps as attention_prefill_taps;
 
 #[cfg(test)]
-pub(crate) use sample_readout::{
+pub(crate) use readout::sample_readout::{
     decode_rounds, fallback_lanes, sampled_rounds, with_device_sampling,
 };
 

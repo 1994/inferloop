@@ -1,8 +1,8 @@
 mod dense;
 mod norm;
 use super::buffers::{RowMajor, buffer};
+use super::planning::prompt_scratch::Partials;
 use super::projection_lowering::{Format, Lowering, Mode, lower};
-use super::prompt_scratch::Partials;
 use super::{ProgramWeights, capture::error};
 use crate::constants::FP4_MMA_MIN_ROWS;
 use crate::constants::FP8_BLOCK_COLUMNS;

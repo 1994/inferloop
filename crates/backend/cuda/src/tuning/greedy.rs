@@ -7,7 +7,7 @@ use super::scope::ScenarioKey;
 use super::search::{self, Protocol, Record};
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::{Allocation, Graph};
-use crate::resident::greedy::{Greedy, TILE_SEARCH};
+use crate::resident::readout::greedy::{Greedy, TILE_SEARCH};
 use infer_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{

@@ -1,4 +1,4 @@
-use super::super::metadata::update;
+use super::super::planning::metadata::{update, update_rotary};
 use crate::device::{CudaDevice, device_error};
 use crate::resident::buffers::buffer;
 use crate::resident::buffers::cutile;
@@ -103,7 +103,7 @@ fn rotary_metadata_preserves_independent_axes() -> Result<()> {
         ([4, 17, 81, 1], [4, 9, 14]),
         ([29, 151_645, 95, 0], [29, 29, 29]),
     ] {
-        super::super::metadata::update_rotary(
+        update_rotary(
             &graph,
             buffer(&input).map_err(device_error)?,
             control,

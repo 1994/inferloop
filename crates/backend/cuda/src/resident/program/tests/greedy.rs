@@ -9,7 +9,7 @@ use crate::resident::LaneReadout;
 use crate::resident::NarrowElement;
 use crate::resident::PromptScratchRegistry;
 use crate::resident::batch::BatchReadout;
-use crate::resident::metadata::identity_table;
+use crate::resident::planning::metadata::identity_table;
 use crate::resident::program::{DeviceProgram, ProgramWeights};
 use crate::resident::shaped::Shaped;
 use crate::strategy::default_tiling;

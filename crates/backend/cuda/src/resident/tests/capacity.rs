@@ -1,4 +1,4 @@
-use super::super::capacity::*;
+use super::super::planning::capacity::*;
 use infer_core::Result;
 
 #[test]

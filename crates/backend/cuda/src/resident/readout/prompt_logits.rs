@@ -1,14 +1,14 @@
 //! Prompt graphs project only the last active lane onto the vocabulary.
 //!
 //! A prompt chunk reads back one row of logits, so its arena keeps one row (see
-//! [`super::ActivationArena::new_prompt`]) instead of `lanes x vocabulary`, which is most of a
+//! [`crate::resident::ActivationArena::new_prompt`]) instead of `lanes x vocabulary`, which is most of a
 //! wide prompt arena (2 GB at 2048 lanes for a 248K vocabulary).
-use super::buffers::{RowMajor, buffer};
-use super::nvfp4_gemm;
-use super::projection_lowering::{Format, Lowering, Mode, lower};
-use super::{ActivationArena, ProgramWeights, capture::error};
 use crate::constants::{DEFAULT_TILE_COLUMNS, DEFAULT_TILE_ROWS};
 use crate::kernel_source::runtime::Allocation;
+use crate::resident::buffers::{RowMajor, buffer};
+use crate::resident::nvfp4_gemm;
+use crate::resident::projection_lowering::{Format, Lowering, Mode, lower};
+use crate::resident::{ActivationArena, ProgramWeights, capture::error};
 use crate::strategy::LinearTiling;
 use infer_core::Result;
 use infer_cuda_kernels::contract::{LastRowsKind, LastRowsPlan, Recording};
@@ -77,7 +77,7 @@ pub fn required_bytes(
 }
 
 /// Record the final-lane vocabulary projection of a prompt graph into the one-row logits slot.
-pub(super) fn record(
+pub(in crate::resident) fn record(
     scope: &Recording<'_>,
     node: &TensorNode,
     arena: &ActivationArena,

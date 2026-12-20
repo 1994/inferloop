@@ -11,20 +11,20 @@ use super::batch::{self, Dispatch32, States};
 use super::batch_projection;
 use super::buffers::{RowMajor, buffer};
 use super::capture::{Capture, CaptureMode, error};
-use super::exact_lm_head::{ExactLmHeadIndex, ExactLmHeadScratch, matches_hidden_lm_head};
-use super::greedy::Greedy;
 use super::narrow_kv::{NarrowCaches, NarrowElement};
 use super::norm_rope;
 use super::nvfp4_gemm::{self, QuantPairPlan};
+use super::planning::prompt_scratch::Partials;
 use super::prefill_projection::{self, DensePlan, MlpPlan, record_fused_norm};
 use super::program::{ActivationQuantization, ProgramWeights};
-use super::prompt_scratch::Partials;
 use super::ragged_batch::{
     INACTIVE_READOUT_ROW, INACTIVE_ROLE_CODE, INACTIVE_SLOT_ID, INACTIVE_STATE_POSITION,
     INACTIVE_TOKEN_ID, PackedRaggedBuffers, RAGGED_BATCH_INFO_STRIDE, RAGGED_BUCKETS,
     RAGGED_HEADER_NUM_SEGMENTS, RAGGED_HEADER_TOTAL_CTAS, RAGGED_HEADER_TOTAL_TOKENS,
     RAGGED_HEADER_WORDS, RAGGED_META_POSITION_OFFSET, RAGGED_META_STRIDE, RaggedGeometry,
 };
+use super::readout::exact_lm_head::{ExactLmHeadIndex, ExactLmHeadScratch, matches_hidden_lm_head};
+use super::readout::greedy::Greedy;
 use crate::constants::{
     AUX_KERNEL_TILE, CONV_KERNEL_SIZE, F32_BYTES, KV_BLOCK_TOKENS, MAX_POOL_SLOTS, MIB,
 };

@@ -4,7 +4,7 @@ use super::{
     DRAFT_MMA_SPLIT_SCRATCH_WIDTH, KEY_TILE, PROMPT_ROWS, ROW_FIELDS, ROW_TILE, SLOT_FIELDS,
     TOP_BLOCK, exact_topk_id_elements, split_plan,
 };
-use crate::resident::draft_quote::DraftQuote;
+use crate::resident::planning::draft_quote::DraftQuote;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::MAX_DENSE_SEGMENT_ROWS;
 use std::collections::BTreeSet;

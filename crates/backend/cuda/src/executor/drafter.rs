@@ -8,7 +8,7 @@ use crate::{
     loading::LoadedModel,
     resident::{
         dflash2::{Cursor, Engine, HostRingSnapshot, RingSnapshot, VerifiedRows},
-        draft_quote::DraftQuote,
+        planning::draft_quote::DraftQuote,
         slot_batch::SlotPool,
     },
 };

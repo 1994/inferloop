@@ -1,11 +1,12 @@
 //! Exact plain-greedy output for contiguous or separately allocated resident logits.
-use super::batch;
-use super::buffers::buffer;
 use super::exact_lm_head::{ExactLmHeadIndex, ExactLmHeadScratch};
-use super::{ProgramWeights, greedy::Greedy};
+use super::greedy::Greedy;
 use crate::device::{CudaDevice, ReadbackSource, Readbacks};
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::Graph;
+use crate::resident::ProgramWeights;
+use crate::resident::batch;
+use crate::resident::buffers::buffer;
 use crate::tuning::greedy::select;
 use infer_core::{Error, Result};
 #[cfg(test)]
@@ -22,7 +23,7 @@ enum ReadoutBacking {
     ExactLmHead(Box<ExactLmHeadScratch>),
 }
 
-pub(super) struct TokenReadout {
+pub(in crate::resident) struct TokenReadout {
     // The graph is destroyed before every buffer it references.
     graph: Graph,
     tokens: Allocation<i32>,
@@ -31,11 +32,11 @@ pub(super) struct TokenReadout {
     vocabulary: usize,
 }
 impl TokenReadout {
-    pub(super) const fn uses_exact_lm_head(&self) -> bool {
+    pub(in crate::resident) const fn uses_exact_lm_head(&self) -> bool {
         matches!(self.backing, ReadoutBacking::ExactLmHead(_))
     }
 
-    pub(super) fn exact_lm_head(
+    pub(in crate::resident) fn exact_lm_head(
         device: &CudaDevice,
         hidden: &Allocation<f32>,
         rows: usize,
@@ -75,7 +76,7 @@ impl TokenReadout {
             vocabulary,
         }))
     }
-    pub(super) fn contiguous(
+    pub(in crate::resident) fn contiguous(
         device: &CudaDevice,
         logits: &Allocation<f32>,
         rows: usize,
@@ -87,7 +88,7 @@ impl TokenReadout {
         Self::new(device, from_ref(logits), rows, logits.len() / rows, weights)
     }
 
-    pub(super) fn new(
+    pub(in crate::resident) fn new(
         device: &CudaDevice,
         logits: &[Allocation<f32>],
         rows: usize,
@@ -138,7 +139,7 @@ impl TokenReadout {
         }))
     }
 
-    pub(super) async fn run_async(
+    pub(in crate::resident) async fn run_async(
         &mut self,
         device: &CudaDevice,
         graph: &Graph,

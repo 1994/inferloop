@@ -1,15 +1,15 @@
 //! Load-time summary of kernel dispatch choices and optional vendor library availability.
-use super::attention_mma::node_eligible;
-use super::batch::{Dispatch32, dispatch32};
-use super::moe::ExpertStorage;
-use super::program::ProgramWeights;
-use super::projection_lowering::{Format, Lowering, Mode, Quantized, lower};
-use super::prompt_logits;
-use super::recurrent_prefill::{delta_chunk_enabled, delta_chunk_ordered};
 use crate::AttentionProfile;
 use crate::constants::PREFILL_LANES;
 use crate::device::{cublaslt, vendor_fp8};
 use crate::mlp::ProjectionWeight;
+use crate::resident::attention_mma::node_eligible;
+use crate::resident::batch::{Dispatch32, dispatch32};
+use crate::resident::moe::ExpertStorage;
+use crate::resident::program::ProgramWeights;
+use crate::resident::projection_lowering::{Format, Lowering, Mode, Quantized, lower};
+use crate::resident::readout::prompt_logits;
+use crate::resident::recurrent_prefill::{delta_chunk_enabled, delta_chunk_ordered};
 use crate::tuning::attention::decode::partitions;
 use crate::tuning::prefill::delegate_dense_for;
 use infer_cuda_kernels::contract::NARROW_GRANULE;

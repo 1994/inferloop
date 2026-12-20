@@ -8,34 +8,34 @@ use super::attention_lowering::{Lowering, Mode, lower};
 use super::batch_projection;
 use super::buffers::buffer;
 use super::capture_checkpoint;
-use super::exact_lm_head::matches_hidden_lm_head;
 use super::fusion_batch;
-use super::metadata;
 use super::norm_rope;
 use super::nvfp4_gemm;
+use super::planning::metadata;
 use super::prefill_burst;
 use super::prefill_projection;
 use super::prefill_projection::{DensePlan, record_fused_norm, record_narrow};
 use super::program;
-use super::prompt_logits;
+use super::readout::exact_lm_head::matches_hidden_lm_head;
+use super::readout::prompt_logits;
+#[cfg(test)]
+use super::readout::sample_readout::count_decode_round;
+use super::readout::sample_readout::{SampleReadout, host_rows};
+use super::readout::token_readout;
 use super::recurrent_lowering::Lowering as RecurrentLowering;
 use super::recurrent_prefill;
-#[cfg(test)]
-use super::sample_readout::count_decode_round;
-use super::sample_readout::{SampleReadout, host_rows};
 use super::shaped::StateTensor;
 use super::slot_rope;
 #[cfg(test)]
 use super::tests::prefill_demand;
-use super::token_readout;
 use super::{
     ActivationArena, ProgramWeights,
     buffers::RowMajor,
     capture::{Capture, CaptureMode, error},
     moe,
     narrow_kv::NarrowCaches,
-    profile,
-    prompt_scratch::{Partials, PromptScratch},
+    planning::profile,
+    planning::prompt_scratch::{Partials, PromptScratch},
 };
 use crate::attention_profile::precise_prefix_positions;
 use crate::constants::AUX_KERNEL_TILE;

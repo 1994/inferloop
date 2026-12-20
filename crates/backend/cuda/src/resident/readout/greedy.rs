@@ -1,10 +1,10 @@
 //! Exact finite F32 greedy selection; only token IDs and validation flags leave the GPU.
-use super::buffers::{Operand, buffer};
-use super::capture::error;
 use crate::device::Readbacks;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::identity;
 use crate::kernel_source::runtime::Allocation;
+use crate::resident::buffers::{Operand, buffer};
+use crate::resident::capture::error;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{Buffer, GreedyPartials, GreedyPlan, Kernels, Recording};
 use std::sync::Arc;
