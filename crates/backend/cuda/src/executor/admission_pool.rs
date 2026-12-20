@@ -6,6 +6,45 @@ use infer_core::{Error, ErrorCode, Result, StateId};
 use infer_gpu_api::{LiveStates, PoolAction, PoolDemand, PoolFacts, decide_pool};
 use infer_ir::OutputReadout;
 
+/// Effective serving envelope for a pool decision.
+///
+/// While a pool is resident, its recorded envelope stays an upper bound so an idle replacement can
+/// reclaim that pool's own memory. Without a resident pool, use live free funding directly so a
+/// stale higher envelope cannot trigger repeated futile retirements and captures.
+pub(super) const fn effective_pool_envelope(
+    has_pool: bool,
+    recorded_envelope: u64,
+    current_funding: u64,
+) -> u64 {
+    if has_pool && recorded_envelope > current_funding {
+        recorded_envelope
+    } else {
+        current_funding
+    }
+}
+
+/// Recovery disposition when a funded request-length pool capture leaves no resident pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PoolCaptureFallback {
+    Fatal,
+    RejectCapacity,
+    ContinuePrivate,
+}
+
+/// Map an unfunded pool-capture outcome to its recovery action without quarantining healthy state.
+pub(super) const fn pool_capture_fallback(
+    has_fatal: bool,
+    requires_pool: bool,
+) -> PoolCaptureFallback {
+    if has_fatal {
+        PoolCaptureFallback::Fatal
+    } else if requires_pool {
+        PoolCaptureFallback::RejectCapacity
+    } else {
+        PoolCaptureFallback::ContinuePrivate
+    }
+}
+
 impl CudaExecutor {
     pub(super) fn pool_funding(&self) -> Result<(u64, u64)> {
         let scratch = self.loaded.shared_scratch_bytes()?;
@@ -105,9 +144,9 @@ impl CudaExecutor {
             PoolAction::Fund { demand } => demand,
         };
         let maximum = self.maximum_states.min(MAX_POOL_SLOTS);
-        // An accepted pool's envelope remains an upper bound for the idle replacement.
-        // Actual free memory is measured again after retirement, before any allocation.
-        let envelope = self.pool_envelope.max(self.pool_funding()?.0);
+        let current_funding = self.pool_funding()?.0;
+        let envelope =
+            effective_pool_envelope(self.slots.is_some(), self.pool_envelope, current_funding);
         let Some(plan) = self.pooled_plan_for(capacity, maximum, envelope, demand)? else {
             if self.draft_pooling().requires_pool() {
                 return Err(Error::new(
@@ -133,17 +172,48 @@ impl CudaExecutor {
         self.retire_request_pool()?;
         self.warm_slot_pool_for(capacity, demand);
         if self.slots.is_none() {
-            return Err(Error::new(
-                ErrorCode::Backend,
-                format!(
-                    "funded request-length CUDA capture failed: {}",
-                    self.pool_failure_reason
-                        .as_deref()
-                        .unwrap_or("no captured pool")
-                ),
-            ));
+            return self.handle_unfunded_pool_capture(capacity, demand);
         }
         Ok(())
+    }
+
+    fn handle_unfunded_pool_capture(&mut self, capacity: usize, demand: usize) -> Result<()> {
+        if let Some(fatal) = self.fatal.clone() {
+            return Err(fatal);
+        }
+        let reason = self.pool_failure_reason.clone();
+        if demand > 0 {
+            // Restore the baseline zero-demand pool so subsequent ordinary requests keep
+            // pooled serving after an oversized request could not be funded in a pool.
+            self.slots_disabled = false;
+            self.warm_slot_pool_for(capacity, 0);
+        }
+        match pool_capture_fallback(self.fatal.is_some(), self.draft_pooling().requires_pool()) {
+            PoolCaptureFallback::Fatal => Err(self.fatal.clone().unwrap_or_else(|| {
+                Error::new(ErrorCode::Backend, "CUDA executor entered fatal state")
+            })),
+            PoolCaptureFallback::RejectCapacity => Err(Error::new(
+                ErrorCode::Capacity,
+                format!(
+                    "draft proposal and verification graphs exceed the serving budget: {}",
+                    reason.as_deref().unwrap_or("no captured pool")
+                ),
+            )),
+            PoolCaptureFallback::ContinuePrivate => {
+                tracing::warn!(
+                    target: "infer::cuda_admission",
+                    demand,
+                    capacity,
+                    restored_pool = self.slots.is_some(),
+                    reason = reason.as_deref().unwrap_or("no captured pool"),
+                    "request-length CUDA pool could not be funded; falling back to private admission"
+                );
+                if self.slots.is_none() {
+                    self.pool_quote = None;
+                }
+                Ok(())
+            }
+        }
     }
 
     /// The physical facts behind this reservation's pool decision.

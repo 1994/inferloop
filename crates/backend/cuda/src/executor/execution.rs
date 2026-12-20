@@ -533,6 +533,9 @@ impl CudaExecutor {
             let plan = match selected {
                 Ok(Some(plan)) => plan,
                 Ok(None) => {
+                    if attempt == 0 {
+                        self.pool_envelope = self.pool_envelope.min(envelope);
+                    }
                     self.pool_failure_reason =
                         Some(format!("joint pool quote exceeds {funding} bytes"));
                     return;
