@@ -421,6 +421,42 @@ pub struct LanesDecodePlan {
     pub table_group: usize,
 }
 
+/// Most query rows one stacked tensor-core split-KV CTA holds: four `m16` tiles.
+pub const STACKED_MMA_ROWS: usize = 64;
+/// Head dimensions the stacked tensor-core split-KV kernels instantiate.
+pub const STACKED_MMA_HEAD_DIMS: [usize; 2] = [128, 256];
+
+/// Whether one stacked tensor-core CTA serves `rows` query rows of width `dim` over a cache of
+/// `encoding`: BF16 pages, an instantiated head width and at most [`STACKED_MMA_ROWS`] rows.
+#[must_use]
+pub fn stacked_mma_serves(rows: usize, dim: usize, encoding: KvCacheEncoding) -> bool {
+    encoding == KvCacheEncoding::Bf16
+        && (1..=STACKED_MMA_ROWS).contains(&rows)
+        && STACKED_MMA_HEAD_DIMS.contains(&dim)
+}
+
+/// Whether a lane-batched decode stacks each sequence's lanes into one tensor-core CTA per KV head.
+///
+/// The CTA holds the `table_group` lanes times the query group. It reads each sequence's pages
+/// once for all its lanes, so its context split is chosen per sequence rather than per lane.
+#[must_use]
+pub fn stacks_lanes(
+    decode: &DecodePlan,
+    table_group: usize,
+    per_lane: bool,
+    encoding: KvCacheEncoding,
+) -> bool {
+    !per_lane
+        && table_group > 1
+        && decode.kv_heads > 0
+        && decode.heads.is_multiple_of(decode.kv_heads)
+        && stacked_mma_serves(
+            table_group.saturating_mul(decode.heads / decode.kv_heads),
+            decode.dim,
+            encoding,
+        )
+}
+
 /// One group of a pooled launch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PooledPlan {

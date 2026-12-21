@@ -8,13 +8,17 @@ use crate::contract::attention::{
     Partials, PooledAppendBuffers, PooledDecodeBuffers, PooledPlan, PrefillAppendPlan,
     PrefillDecodePlan, RaggedAppendBf16Buffers, RaggedAppendBuffers, RaggedAppendPlan,
     STACKED_LANE_ROWS, STACKED_ROWS, SplitDecodePlan, VERIFY_LANES, VerifyDecodeBf16Buffers,
-    VerifyDecodeBuffers, kv_row_len,
+    VerifyDecodeBuffers, kv_row_len, stacks_lanes,
 };
 use crate::contract::buffer::{Bf16, Buffer};
 use crate::contract::catalog::CANONICAL_MAX_HEAD_DIM;
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
 use std::sync::{Arc, OnceLock};
+
+mod stacked;
+use stacked::StackedIo;
+pub(super) use stacked::record_stacked_draft;
 
 const ATTENTION_FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attention-ops.fatbin"));
 const THREADS: u32 = 256;
@@ -38,7 +42,13 @@ const FMT_F16: i32 = 2;
 const FMT_BF16: i32 = 3;
 const FMT_NVFP4: i32 = 4;
 
-const ENTRIES: [&str; 41] = [
+const ENTRIES: [&str; 47] = [
+    "attn_stacked_verify_d128",
+    "attn_stacked_verify_d256",
+    "attn_stacked_verify_d128_bf16",
+    "attn_stacked_verify_d256_bf16",
+    "attn_stacked_draft_d128",
+    "attn_stacked_draft_d256",
     "attn_append",
     "attn_append_bf16",
     "attn_append_prefill",
@@ -1303,6 +1313,14 @@ impl Attention for FatbinAttention {
         partials: Partials<'_>,
         buffers: DecodeBf16Buffers<'_>,
     ) -> Result<()> {
+        if stacks_lanes(
+            &plan.decode,
+            plan.table_group,
+            plan.per_lane,
+            buffers.cache.buffers.encoding(),
+        ) {
+            return self.record_stacked_lanes(recording, plan, partials, &StackedIo::Bf16(buffers));
+        }
         self.record_split_partial_and_merge_bf16(
             recording,
             Bf16SplitPlan {
@@ -1384,6 +1402,14 @@ impl Attention for FatbinAttention {
         partials: Partials<'_>,
         buffers: DecodeBuffers<'_>,
     ) -> Result<()> {
+        if stacks_lanes(
+            &plan.decode,
+            plan.table_group,
+            plan.per_lane,
+            buffers.cache.buffers.encoding(),
+        ) {
+            return self.record_stacked_lanes(recording, plan, partials, &StackedIo::F32(buffers));
+        }
         self.record_split_partial_and_merge(
             recording,
             plan.decode,

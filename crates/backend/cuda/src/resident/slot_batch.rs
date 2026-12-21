@@ -162,7 +162,9 @@ fn lanes_workspace(
 ) -> Result<attention_lanes::Workspace> {
     batched_lanes(width, verify, pool_uses_paged_kv(weights)).map_or_else(
         || Ok(attention_lanes::Workspace::default()),
-        |lanes| attention_lanes::Workspace::new(device, graph, lanes),
+        |lanes| {
+            attention_lanes::Workspace::new(device, graph, (lanes / verify.max(1), verify.max(1)))
+        },
     )
 }
 
@@ -640,7 +642,13 @@ impl SlotPool {
     ) -> Result<u64> {
         let (slots, verify, _) = geometry;
         let lanes = batched_lanes(slots, verify, pool_uses_paged_kv(weights))
-            .map(|lanes| attention_lanes::required_bytes(graph, lanes, profile))
+            .map(|lanes| {
+                attention_lanes::required_bytes(
+                    graph,
+                    (lanes / verify.max(1), verify.max(1)),
+                    profile,
+                )
+            })
             .transpose()?
             .unwrap_or(0);
         if verify < 2 {

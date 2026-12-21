@@ -14,10 +14,11 @@ use crate::kernel_source::kernels as tile_kernels;
 use crate::kernel_source::runtime::{Allocation, Graph};
 use infer_cuda_kernels::contract::{
     Buffer, DRAFT_KEY_TILE as KEY_TILE, DRAFT_ROW_TILE as ROW_TILE, DenseSegment, Draft,
-    DraftAddNorm, DraftAttention, DraftConv, DraftNorm, DraftProjection, DraftRingStore, DraftRope,
-    DraftSplit, DraftTop, DraftWalk, LMHEAD_MAX_BATCH_ROWS, LMHEAD_MAX_TOPK, LMHEAD_TOP_BLOCKS,
-    LmHeadTopKBuffers, MAX_DENSE_SEGMENT_ROWS, Projection, Recording, RowsKernel, RowsPlan,
-    SegmentWeight,
+    DraftAddNorm, DraftAttention, DraftContextSplit, DraftConv, DraftNorm, DraftProjection,
+    DraftRingStore, DraftRope, DraftSplit, DraftTop, DraftWalk, LMHEAD_MAX_BATCH_ROWS,
+    LMHEAD_MAX_TOPK, LMHEAD_TOP_BLOCKS, LmHeadTopKBuffers, MAX_DENSE_SEGMENT_ROWS,
+    Partials as AttentionPartials, Projection, Recording, RowsKernel, RowsPlan, SegmentWeight,
+    stacked_mma_serves,
 };
 pub use weights::DraftWeights;
 
@@ -29,7 +30,9 @@ use crate::device::{CudaDevice, PinnedUpload, Readbacks, device_error};
 use crate::kernel_source::runtime::DType;
 use crate::kernel_source::runtime::bf16;
 use crate::mlp::ProjectionWeight;
+use crate::tuning::attention::decode::grouped_parts_for;
 use infer_core::{Error, Result};
+use infer_ir::KvCacheEncoding;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -287,6 +290,38 @@ struct ProposeBuffers {
     mma_scratch: Option<Allocation<f32>>,
     /// Partial candidate IDs for fused INT8 `lm_head` top-k when `rows <= 8` and `top_k <= 16`.
     exact_topk_ids: Option<Allocation<i32>>,
+    /// Split-KV partials of the stacked block attention, when the geometry has one.
+    context: Option<ContextSplit>,
+}
+
+/// F32 partials that split each slot's draft context across CTAs; see [`context_parts`].
+struct ContextSplit {
+    numerator: Allocation<f32>,
+    maxima: Allocation<f32>,
+    sums: Allocation<f32>,
+    parts: usize,
+}
+
+/// Parts each slot's draft context splits into for `slots` slots, when a stacked tensor-core
+/// kernel serves the block's rows times the query group: about one and a half waves of
+/// `(KV head, slot)` CTAs, as the target's grouped decode.
+pub(super) fn context_parts(g: &Geometry, slots: usize, multiprocessors: usize) -> Option<usize> {
+    let group = g.heads.checked_div(g.kv_heads)?;
+    stacked_mma_serves(
+        g.block.checked_mul(group)?,
+        g.head_dim,
+        KvCacheEncoding::Bf16,
+    )
+    .then(|| grouped_parts_for(g.heads, g.kv_heads, multiprocessors, slots))
+    .flatten()
+}
+
+/// Partial rows of [`ContextSplit`]: one per query row, head and part.
+pub(super) fn context_rows(g: &Geometry, slots: usize, parts: usize) -> Option<usize> {
+    slots
+        .checked_mul(g.block)?
+        .checked_mul(g.heads)?
+        .checked_mul(parts)
 }
 
 struct Propose {
@@ -816,6 +851,38 @@ impl Ingest {
     }
 }
 
+impl ContextSplit {
+    fn new(
+        device: &CudaDevice,
+        geometry: &Geometry,
+        slots: usize,
+        multiprocessors: usize,
+    ) -> Result<Option<Self>> {
+        let Some(parts) = context_parts(geometry, slots, multiprocessors) else {
+            return Ok(None);
+        };
+        let rows = context_rows(geometry, slots, parts)
+            .ok_or_else(|| Error::invalid("block-draft attention partials overflow"))?;
+        Ok(Some(Self {
+            numerator: zeros::<f32>(device, &[rows, geometry.head_dim])?,
+            maxima: zeros::<f32>(device, &[rows])?,
+            sums: zeros::<f32>(device, &[rows])?,
+            parts,
+        }))
+    }
+
+    fn split(&self) -> Result<DraftContextSplit<'_>> {
+        Ok(DraftContextSplit {
+            partials: AttentionPartials {
+                numerator: buffer(&self.numerator)?,
+                maxima: buffer(&self.maxima)?,
+                sums: buffer(&self.sums)?,
+            },
+            parts: self.parts,
+        })
+    }
+}
+
 impl ProposeBuffers {
     fn new(device: &CudaDevice, geometry: &Geometry, slots: usize) -> Result<Self> {
         let rows = slots * geometry.block;
@@ -907,6 +974,7 @@ impl ProposeBuffers {
                 Some(len) => Some(zeros::<i32>(device, &[len])?),
                 None => None,
             },
+            context: ContextSplit::new(device, geometry, slots, multiprocessors)?,
         })
     }
 }
@@ -1391,6 +1459,7 @@ fn record_attention_block(
                 ring_rows: rings.ring,
                 window: g.window,
                 causal: g.causal,
+                split: w.context.as_ref().map(ContextSplit::split).transpose()?,
             },
         )
         .map_err(error)?;

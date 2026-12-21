@@ -1020,6 +1020,7 @@ fn verify_draft_ring_and_attend(device: &Device) {
                 ring_rows,
                 window: 4,
                 causal: true,
+                split: None,
             },
         )
     })
