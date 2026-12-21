@@ -13,9 +13,9 @@ mod batch_projection;
 pub(crate) mod buffers;
 pub(crate) use buffers::buffer as tensor_buffer;
 mod attention_lowering;
+pub(crate) mod block_draft;
 pub(crate) mod capture;
 mod dense_group;
-pub(crate) mod dflash2;
 pub(crate) mod planning;
 pub(crate) mod readout;
 

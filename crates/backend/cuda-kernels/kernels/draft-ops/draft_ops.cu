@@ -1074,7 +1074,7 @@ __global__ void draft_rms_norm_plain(
     }
 }
 
-__global__ void draft_dspine_prepare_pred(
+__global__ void draft_spine_prepare_pred(
     float* __restrict__ out,
     const float* __restrict__ features,
     const uint16_t* __restrict__ codebook_bf16,
@@ -1104,7 +1104,7 @@ __global__ void draft_dspine_prepare_pred(
     }
 }
 
-__global__ void draft_dspine_gated_msg(
+__global__ void draft_spine_gated_msg(
     float* __restrict__ out,
     const float* __restrict__ recv_gate,
     const float* __restrict__ pred_gate,
@@ -1134,7 +1134,7 @@ __global__ void draft_dspine_gated_msg(
     out[idx_global] = g * msg[idx_global];
 }
 
-__global__ void draft_dspine_rms_residual(
+__global__ void draft_spine_rms_residual(
     float* __restrict__ out,
     const float* __restrict__ pre,
     const float* __restrict__ write_out,
@@ -1172,7 +1172,7 @@ __global__ void draft_dspine_rms_residual(
     }
 }
 
-__global__ void draft_dspine_gather_exact_pred(
+__global__ void draft_spine_gather_exact_pred(
     float* __restrict__ out,
     const uint16_t* __restrict__ codebook_bf16,
     const int* __restrict__ anchors,
@@ -1201,7 +1201,7 @@ __global__ void draft_dspine_gather_exact_pred(
         bf16_to_f32(codebook_bf16[static_cast<int64_t>(tid) * transfer_dim + col]) * scale_num;
 }
 
-__global__ void draft_dspine_refine_scores(
+__global__ void draft_spine_refine_scores(
     float* __restrict__ scores,
     const float* __restrict__ pre_final,
     const float* __restrict__ delta,
@@ -1274,7 +1274,7 @@ __global__ void draft_dspine_refine_scores(
     }
 }
 
-__global__ void draft_dspine_walk(
+__global__ void draft_spine_walk(
     int* __restrict__ tokens,
     const int* __restrict__ anchors,
     const int* __restrict__ candidates,

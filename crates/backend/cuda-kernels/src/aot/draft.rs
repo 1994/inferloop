@@ -51,12 +51,12 @@ const EXTRA_ENTRIES: [&str; 10] = [
     "draft_select_walk",
     "draft_l2_scale_norm",
     "draft_rms_norm_plain",
-    "draft_dspine_prepare_pred",
-    "draft_dspine_gated_msg",
-    "draft_dspine_rms_residual",
-    "draft_dspine_gather_exact_pred",
-    "draft_dspine_refine_scores",
-    "draft_dspine_walk",
+    "draft_spine_prepare_pred",
+    "draft_spine_gated_msg",
+    "draft_spine_rms_residual",
+    "draft_spine_gather_exact_pred",
+    "draft_spine_refine_scores",
+    "draft_spine_walk",
 ];
 
 fn draft_entries(ordinal: usize) -> Result<Arc<CoreEntries>> {
@@ -911,7 +911,7 @@ impl Draft for FatbinDraft {
         recording.retain(op.anchors);
         let blocks = u32_of((op.slots * steps * op.transfer_dim).div_ceil(THREADS as usize))?;
         let entries = draft_entries(self.ordinal)?;
-        let function = entries.function("draft_dspine_prepare_pred")?;
+        let function = entries.function("draft_spine_prepare_pred")?;
         record_3d(
             recording,
             function,
@@ -957,7 +957,7 @@ impl Draft for FatbinDraft {
         recording.retain(op.bias);
         let blocks = u32_of(total.div_ceil(THREADS as usize))?;
         let entries = draft_entries(self.ordinal)?;
-        let function = entries.function("draft_dspine_gated_msg")?;
+        let function = entries.function("draft_spine_gated_msg")?;
         record_3d(
             recording,
             function,
@@ -995,7 +995,7 @@ impl Draft for FatbinDraft {
         recording.retain(op.pre);
         recording.retain(op.write_out);
         let entries = draft_entries(self.ordinal)?;
-        let function = entries.function("draft_dspine_rms_residual")?;
+        let function = entries.function("draft_spine_rms_residual")?;
         record_3d(
             recording,
             function,
@@ -1042,7 +1042,7 @@ impl Draft for FatbinDraft {
         recording.retain(op.candidates);
         let blocks = u32_of(total.div_ceil(THREADS as usize))?;
         let entries = draft_entries(self.ordinal)?;
-        let function = entries.function("draft_dspine_gather_exact_pred")?;
+        let function = entries.function("draft_spine_gather_exact_pred")?;
         record_3d(
             recording,
             function,
@@ -1097,7 +1097,7 @@ impl Draft for FatbinDraft {
         recording.retain(op.lm_head);
         recording.retain(op.candidates);
         let entries = draft_entries(self.ordinal)?;
-        let function = entries.function("draft_dspine_refine_scores")?;
+        let function = entries.function("draft_spine_refine_scores")?;
         record_3d(
             recording,
             function,
@@ -1142,7 +1142,7 @@ impl Draft for FatbinDraft {
         recording.retain(op.candidates);
         recording.retain(op.scores);
         let entries = draft_entries(self.ordinal)?;
-        let function = entries.function("draft_dspine_walk")?;
+        let function = entries.function("draft_spine_walk")?;
         record_3d(
             recording,
             function,

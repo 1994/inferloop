@@ -22,7 +22,7 @@ const MLP_BUFFERS: usize = 3;
 /// Pair of full-block buffers (`final_pre`, `pre_rms` or `pred_feat`, `pred_norm` or `partial_values`/`unary`).
 const BUFFER_PAIR: usize = 2;
 /// `pred_gate`, `msg`, and `gated` scratch tensors for exact transition scoring.
-const DSPINE_MSG_BUFFERS: usize = 3;
+const SPINE_MSG_BUFFERS: usize = 3;
 /// Anchor position skipped in `steps = block - 1`.
 const ANCHOR_TOKENS: usize = 1;
 
@@ -33,11 +33,11 @@ fn buffers(shapes: impl IntoIterator<Item = Vec<usize>>) -> Result<u64> {
             .into_iter()
             .try_fold(size_of::<f32>() as u64, |n, dim| {
                 n.checked_mul(dim as u64)
-                    .ok_or_else(|| Error::invalid("DFlash2 buffer size overflow"))
+                    .ok_or_else(|| Error::invalid("block-draft buffer size overflow"))
             })?;
         total
             .checked_add(bytes)
-            .ok_or_else(|| Error::invalid("DFlash2 buffer total overflow"))
+            .ok_or_else(|| Error::invalid("block-draft buffer total overflow"))
     })
 }
 
@@ -47,7 +47,7 @@ pub(super) fn ingest_bytes(g: &Geometry, rows: usize) -> Result<u64> {
     let kv = g
         .kv_heads
         .checked_mul(g.head_dim)
-        .ok_or_else(|| Error::invalid("DFlash2 KV width overflow"))?;
+        .ok_or_else(|| Error::invalid("block-draft KV width overflow"))?;
     let mut total = buffers([
         vec![2, rows],
         vec![rows, g.hidden],
@@ -56,7 +56,7 @@ pub(super) fn ingest_bytes(g: &Geometry, rows: usize) -> Result<u64> {
     if (2..=MAX_DENSE_SEGMENT_ROWS).contains(&rows) {
         total = total
             .checked_add(buffers([vec![rows, DRAFT_MMA_SPLIT_SCRATCH_WIDTH]])?)
-            .ok_or_else(|| Error::invalid("DFlash2 MMA scratch overflow"))?;
+            .ok_or_else(|| Error::invalid("block-draft MMA scratch overflow"))?;
     }
     Ok(total)
 }
@@ -68,7 +68,7 @@ pub(super) fn fixed_bytes(g: &Geometry, layers: usize, rings: usize) -> Result<u
         .checked_add(g.block)
         .and_then(|n| n.checked_add(KEY_TILE - 1))
         .map(|n| n / KEY_TILE * KEY_TILE)
-        .ok_or_else(|| Error::invalid("DFlash2 ring length overflow"))?;
+        .ok_or_else(|| Error::invalid("block-draft ring length overflow"))?;
     // K and V are BF16: together they occupy one F32 word per element.
     let bytes = buffers([
         vec![layers, rings, ring, g.kv_heads, g.head_dim],
@@ -76,27 +76,27 @@ pub(super) fn fixed_bytes(g: &Geometry, layers: usize, rings: usize) -> Result<u
     ])?;
     bytes
         .checked_add(ingest_bytes(g, PROMPT_ROWS)?)
-        .ok_or_else(|| Error::invalid("DFlash2 engine size overflow"))
+        .ok_or_else(|| Error::invalid("block-draft engine size overflow"))
 }
 
 /// Every proposal tensor, including narrow split-K partials. F32 and I32 are both four bytes.
 pub(super) fn propose_bytes(g: &Geometry, slots: usize, multiprocessors: usize) -> Result<u64> {
     let rows = slots
         .checked_mul(g.block)
-        .ok_or_else(|| Error::invalid("DFlash2 proposal rows overflow"))?;
+        .ok_or_else(|| Error::invalid("block-draft proposal rows overflow"))?;
     let query = g
         .heads
         .checked_mul(g.head_dim)
-        .ok_or_else(|| Error::invalid("DFlash2 query width overflow"))?;
+        .ok_or_else(|| Error::invalid("block-draft query width overflow"))?;
     let kv = g
         .kv_heads
         .checked_mul(g.head_dim)
-        .ok_or_else(|| Error::invalid("DFlash2 KV width overflow"))?;
+        .ok_or_else(|| Error::invalid("block-draft KV width overflow"))?;
     let candidates = g
         .vocabulary
         .div_ceil(TOP_BLOCK)
         .checked_mul(g.top_k)
-        .ok_or_else(|| Error::invalid("DFlash2 candidate size overflow"))?;
+        .ok_or_else(|| Error::invalid("block-draft candidate size overflow"))?;
     let mut bytes = buffers([
         vec![ROW_FIELDS, rows],
         vec![SLOT_FIELDS, slots],
@@ -109,24 +109,24 @@ pub(super) fn propose_bytes(g: &Geometry, slots: usize, multiprocessors: usize) 
         vec![BUFFER_PAIR, rows, g.top_k],
         vec![rows],
     ])?;
-    let variant_bytes = if let Some(ds) = g.dspine {
+    let variant_bytes = if let Some(ds) = g.spine {
         let steps = g
             .block
             .checked_sub(ANCHOR_TOKENS)
-            .ok_or_else(|| Error::invalid("DSpine block underflow"))?;
+            .ok_or_else(|| Error::invalid("spine-draft block underflow"))?;
         let step_rows = slots
             .checked_mul(steps)
-            .ok_or_else(|| Error::invalid("DSpine step rows overflow"))?;
+            .ok_or_else(|| Error::invalid("spine-draft step rows overflow"))?;
         let exact_rows = step_rows
             .checked_mul(g.top_k)
-            .ok_or_else(|| Error::invalid("DSpine exact rows overflow"))?;
+            .ok_or_else(|| Error::invalid("spine-draft exact rows overflow"))?;
         buffers([
             vec![BUFFER_PAIR, rows, g.hidden],
             vec![BUFFER_PAIR, rows, ds.transfer_dim],
             vec![step_rows, ds.transfer_dim],
             vec![rows, ds.message_dim],
             vec![exact_rows, ds.transfer_dim],
-            vec![DSPINE_MSG_BUFFERS, exact_rows, ds.message_dim],
+            vec![SPINE_MSG_BUFFERS, exact_rows, ds.message_dim],
             vec![exact_rows, g.hidden],
             vec![exact_rows, g.top_k],
         ])?
@@ -139,7 +139,7 @@ pub(super) fn propose_bytes(g: &Geometry, slots: usize, multiprocessors: usize) 
     };
     bytes = bytes
         .checked_add(variant_bytes)
-        .ok_or_else(|| Error::invalid("DFlash2 proposal total overflow"))?;
+        .ok_or_else(|| Error::invalid("block-draft proposal total overflow"))?;
     let shapes: BTreeSet<_> = [
         (query, g.hidden),
         (kv, g.hidden),
@@ -152,18 +152,18 @@ pub(super) fn propose_bytes(g: &Geometry, slots: usize, multiprocessors: usize) 
         if let Some((splits, _)) = split_plan(rows, n, k, multiprocessors) {
             bytes = bytes
                 .checked_add(buffers([vec![splits, ROW_TILE, n]])?)
-                .ok_or_else(|| Error::invalid("DFlash2 partial size overflow"))?;
+                .ok_or_else(|| Error::invalid("block-draft partial size overflow"))?;
         }
     }
     if (2..=MAX_DENSE_SEGMENT_ROWS).contains(&rows) {
         bytes = bytes
             .checked_add(buffers([vec![rows, DRAFT_MMA_SPLIT_SCRATCH_WIDTH]])?)
-            .ok_or_else(|| Error::invalid("DFlash2 MMA scratch overflow"))?;
+            .ok_or_else(|| Error::invalid("block-draft MMA scratch overflow"))?;
     }
     if let Some(len) = exact_topk_id_elements(rows, g.vocabulary, g.top_k) {
         bytes = bytes
             .checked_add(buffers([vec![len]])?)
-            .ok_or_else(|| Error::invalid("DFlash2 exact top-k scratch overflow"))?;
+            .ok_or_else(|| Error::invalid("block-draft exact top-k scratch overflow"))?;
     }
     Ok(bytes)
 }
@@ -172,10 +172,10 @@ pub(super) fn propose_bytes(g: &Geometry, slots: usize, multiprocessors: usize) 
 pub(super) fn pooled_bytes(g: &Geometry, slots: usize, multiprocessors: usize) -> Result<u64> {
     let rows = slots
         .checked_mul(g.block)
-        .ok_or_else(|| Error::invalid("DFlash2 ingestion rows overflow"))?;
+        .ok_or_else(|| Error::invalid("block-draft ingestion rows overflow"))?;
     propose_bytes(g, slots, multiprocessors)?
         .checked_add(ingest_bytes(g, rows)?)
-        .ok_or_else(|| Error::invalid("DFlash2 pool size overflow"))
+        .ok_or_else(|| Error::invalid("block-draft pool size overflow"))
 }
 
 impl DraftQuote for DraftWeights {

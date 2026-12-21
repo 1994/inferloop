@@ -1,5 +1,5 @@
-//! `DSpine` block-causal adjacent injection and transition-refinement graph recording.
-use super::weights::{DSpineGeometry, DSpineWeights, DraftWeights};
+//! `spine-draft` block-causal adjacent injection and transition-refinement graph recording.
+use super::weights::{DraftWeights, SpineGeometry, SpineWeights};
 use super::{ProposeBuffers, Recorder, buffer, error, record_gemm, try_record_dense_group, zeros};
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::Allocation;
@@ -15,9 +15,9 @@ const FIRST_PRED_OFFSET: usize = 1;
 /// In-block injection uses a 1:1 target-to-predecessor gate broadcast ratio.
 const BLOCK_GATE_REPEAT: usize = 1;
 
-/// Device scratch buffers specific to `DSpine` adjacent causal injection and last-write
+/// Device scratch buffers specific to `spine-draft` adjacent causal injection and last-write
 /// transition refinement.
-pub(super) struct DSpineProposeBuffers {
+pub(super) struct SpineProposeBuffers {
     pub(super) final_pre: Allocation<f32>,
     pub(super) pre_rms: Allocation<f32>,
     pub(super) pred_feat: Allocation<f32>,
@@ -32,10 +32,10 @@ pub(super) struct DSpineProposeBuffers {
     pub(super) scores: Allocation<f32>,
 }
 
-impl DSpineProposeBuffers {
+impl SpineProposeBuffers {
     pub(super) fn new(
         device: &CudaDevice,
-        ds: DSpineGeometry,
+        ds: SpineGeometry,
         (slots, block, top_k, hidden): (usize, usize, usize, usize),
     ) -> Result<Self> {
         let rows = slots * block;
@@ -82,7 +82,7 @@ impl DSpineProposeBuffers {
 fn transfer_scale(transfer_dim: usize) -> f32 {
     #[expect(
         clippy::cast_precision_loss,
-        reason = "DSpine transfer_dim is bounded by hidden_size and small enough for exact f32"
+        reason = "spine-draft transfer_dim is bounded by hidden_size and small enough for exact f32"
     )]
     let dim_f = transfer_dim as f32;
     dim_f.sqrt()
@@ -90,7 +90,7 @@ fn transfer_scale(transfer_dim: usize) -> f32 {
 
 fn project_gate_and_msg(
     r: &Recorder<'_>,
-    ds: &DSpineWeights,
+    ds: &SpineWeights,
     input: Buffer<'_, f32>,
     (pred_gate, msg): (Buffer<'_, f32>, Buffer<'_, f32>),
     (rows, transfer_dim): (usize, usize),
@@ -119,8 +119,8 @@ fn project_injection_features(
     r: &Recorder<'_>,
     weights: &DraftWeights,
     w: &ProposeBuffers,
-    (ds, ds_geom): (&DSpineWeights, DSpineGeometry),
-    ds_bufs: &DSpineProposeBuffers,
+    (ds, ds_geom): (&SpineWeights, SpineGeometry),
+    ds_bufs: &SpineProposeBuffers,
     (layer_idx, anchors, transfer_elems): (usize, Buffer<'_, i32>, usize),
 ) -> Result<()> {
     let g = weights.geometry;
@@ -212,8 +212,8 @@ pub(super) fn record_injection(
     r: &Recorder<'_>,
     weights: &DraftWeights,
     w: &ProposeBuffers,
-    (ds, ds_geom): (&DSpineWeights, DSpineGeometry),
-    ds_bufs: &DSpineProposeBuffers,
+    (ds, ds_geom): (&SpineWeights, SpineGeometry),
+    ds_bufs: &SpineProposeBuffers,
     (layer_idx, anchors, next): (usize, Buffer<'_, i32>, Buffer<'_, f32>),
 ) -> Result<()> {
     let g = weights.geometry;
@@ -307,8 +307,8 @@ fn refine_transition_deltas(
     r: &Recorder<'_>,
     weights: &DraftWeights,
     w: &ProposeBuffers,
-    (ds, ds_geom): (&DSpineWeights, DSpineGeometry),
-    ds_bufs: &DSpineProposeBuffers,
+    (ds, ds_geom): (&SpineWeights, SpineGeometry),
+    ds_bufs: &SpineProposeBuffers,
     anchors: Buffer<'_, i32>,
 ) -> Result<()> {
     let g = weights.geometry;
@@ -389,8 +389,8 @@ pub(super) fn record_candidates(
     r: &Recorder<'_>,
     weights: &DraftWeights,
     w: &ProposeBuffers,
-    (ds, ds_geom): (&DSpineWeights, DSpineGeometry),
-    ds_bufs: &DSpineProposeBuffers,
+    (ds, ds_geom): (&SpineWeights, SpineGeometry),
+    ds_bufs: &SpineProposeBuffers,
     anchors: Buffer<'_, i32>,
 ) -> Result<()> {
     let g = weights.geometry;
@@ -399,7 +399,7 @@ pub(super) fn record_candidates(
     let lm_head = weights
         .head
         .dense()
-        .ok_or_else(|| Error::unsupported("DSpine requires a dense BF16 target lm_head"))?;
+        .ok_or_else(|| Error::unsupported("spine-draft requires a dense BF16 target lm_head"))?;
 
     refine_transition_deltas(r, weights, w, (ds, ds_geom), ds_bufs, anchors)?;
     r.draft

@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// Multi-architecture CUDA fatbin (`SM_75+` native SASS cubins + PTX fallback) built from
 /// block-residual CUDA operators, enabling PDL and thread-block clusters on `SM_90+`.
-const FATBIN: &[u8] = embedded::INKLING_OPS;
+const FATBIN: &[u8] = embedded::BLOCK_RESIDUAL_OPS;
 /// Threads of element-wise and row launches.
 const THREADS: u32 = 256;
 /// Values of each source one depth-mix thread keeps in registers (the entry's `MIX_VALUES`).
@@ -53,34 +53,34 @@ const HEAD_CLIP_ARGUMENTS: usize = 9;
 /// Entry parameters of one short convolution slot: output, three histories, input, weight, taps,
 /// channels and heads.
 const SHORT_CONV_ARGUMENTS: usize = 9;
-const SPLIT_COLUMNS: &str = "inkling_split_columns";
-const SPLIT_COLUMNS_BF16: &str = "inkling_split_columns_bf16";
+const SPLIT_COLUMNS: &str = "block_residual_split_columns";
+const SPLIT_COLUMNS_BF16: &str = "block_residual_split_columns_bf16";
 /// Non-clustered entries shared by both the SM90+ and portable SM75+ modules.
 const BASE_ENTRIES: [&str; 16] = [
     SPLIT_COLUMNS,
     SPLIT_COLUMNS_BF16,
-    "inkling_softcap_glu",
-    "inkling_gated_update",
-    "inkling_softcap",
-    "inkling_subtract",
-    "inkling_concat",
-    "inkling_unit_norm",
-    "inkling_head_clip",
-    "inkling_depth_mix",
-    "inkling_short_conv",
-    "inkling_sigmoid_route",
-    "inkling_attention_f32",
-    "inkling_attention_f16",
-    "inkling_attention_bf16",
-    "inkling_attention_fp8",
+    "block_residual_softcap_glu",
+    "block_residual_gated_update",
+    "block_residual_softcap",
+    "block_residual_subtract",
+    "block_residual_concat",
+    "block_residual_unit_norm",
+    "block_residual_head_clip",
+    "block_residual_depth_mix",
+    "block_residual_short_conv",
+    "block_residual_sigmoid_route",
+    "block_residual_attention_f32",
+    "block_residual_attention_f16",
+    "block_residual_attention_bf16",
+    "block_residual_attention_fp8",
 ];
 /// Thread-block cluster entries present only in the SM90+ module.
 const CLUSTER_ENTRIES: [&str; 5] = [
-    "inkling_attention_f32_cluster",
-    "inkling_attention_f16_cluster",
-    "inkling_attention_bf16_cluster",
-    "inkling_attention_fp8_cluster",
-    "inkling_depth_mix_cluster",
+    "block_residual_attention_f32_cluster",
+    "block_residual_attention_f16_cluster",
+    "block_residual_attention_bf16_cluster",
+    "block_residual_attention_fp8_cluster",
+    "block_residual_depth_mix_cluster",
 ];
 
 /// The loaded entries of one device, plus which SM90+ capabilities the loaded tier enables.
@@ -91,7 +91,7 @@ struct Entries {
 }
 
 fn load_module(ordinal: usize) -> Result<Option<Arc<Entries>>> {
-    let Some(module) = LoadedFatbin::load(ordinal, "inkling-ops", MIN_SM75, FATBIN)? else {
+    let Some(module) = LoadedFatbin::load(ordinal, "block-residual-ops", MIN_SM75, FATBIN)? else {
         return Ok(None);
     };
     let pdl = module.has_pdl();
@@ -221,25 +221,37 @@ fn cache_entries(
         KvBuffers::F32 { keys, values } => {
             recording.retain(keys);
             recording.retain(values);
-            let entries = ["inkling_attention_f32", "inkling_attention_f32_cluster"];
+            let entries = [
+                "block_residual_attention_f32",
+                "block_residual_attention_f32_cluster",
+            ];
             (entries, keys.address(), values.address())
         }
         KvBuffers::F16 { keys, values } => {
             recording.retain(keys);
             recording.retain(values);
-            let entries = ["inkling_attention_f16", "inkling_attention_f16_cluster"];
+            let entries = [
+                "block_residual_attention_f16",
+                "block_residual_attention_f16_cluster",
+            ];
             (entries, keys.address(), values.address())
         }
         KvBuffers::Bf16 { keys, values } => {
             recording.retain(keys);
             recording.retain(values);
-            let entries = ["inkling_attention_bf16", "inkling_attention_bf16_cluster"];
+            let entries = [
+                "block_residual_attention_bf16",
+                "block_residual_attention_bf16_cluster",
+            ];
             (entries, keys.address(), values.address())
         }
         KvBuffers::Fp8 { keys, values } => {
             recording.retain(keys);
             recording.retain(values);
-            let entries = ["inkling_attention_fp8", "inkling_attention_fp8_cluster"];
+            let entries = [
+                "block_residual_attention_fp8",
+                "block_residual_attention_fp8_cluster",
+            ];
             (entries, keys.address(), values.address())
         }
         KvBuffers::NvFp4 { .. } => {
@@ -360,7 +372,7 @@ impl BlockResidual for FatbinBlockResidual {
         ];
         self.record(
             recording,
-            "inkling_softcap",
+            "block_residual_softcap",
             (grid(out.len(), unit(THREADS))?, THREADS),
             arguments,
         )
@@ -390,7 +402,7 @@ impl BlockResidual for FatbinBlockResidual {
         ];
         self.record(
             recording,
-            "inkling_subtract",
+            "block_residual_subtract",
             (grid(out.len(), unit(THREADS))?, THREADS),
             arguments,
         )
@@ -427,7 +439,7 @@ impl BlockResidual for FatbinBlockResidual {
         ];
         self.record(
             recording,
-            "inkling_concat",
+            "block_residual_concat",
             (grid(out.len(), unit(THREADS))?, THREADS),
             arguments,
         )
@@ -507,7 +519,7 @@ impl BlockResidual for FatbinBlockResidual {
         ];
         self.record(
             recording,
-            "inkling_unit_norm",
+            "block_residual_unit_norm",
             (grid(out.len() / width, 1)?, row_threads(width)),
             arguments,
         )
@@ -545,7 +557,7 @@ impl BlockResidual for FatbinBlockResidual {
         ];
         self.record(
             recording,
-            "inkling_softcap_glu",
+            "block_residual_softcap_glu",
             (grid(out.len(), unit(THREADS))?, THREADS),
             arguments,
         )
@@ -569,7 +581,7 @@ impl BlockResidual for FatbinBlockResidual {
         arguments.push(Argument::I32(index(out.len())?));
         self.record(
             recording,
-            "inkling_gated_update",
+            "block_residual_gated_update",
             (grid(out.len(), unit(THREADS))?, THREADS),
             arguments,
         )
@@ -653,7 +665,7 @@ impl BlockResidual for FatbinBlockResidual {
         arguments.extend(slots);
         self.record(
             recording,
-            "inkling_head_clip",
+            "block_residual_head_clip",
             (grid(units * unit(WARP), unit(THREADS))?, THREADS),
             arguments,
         )
@@ -730,7 +742,7 @@ impl BlockResidual for FatbinBlockResidual {
                 arguments.extend(tail.iter().copied());
                 self.record(
                     recording,
-                    "inkling_depth_mix_cluster",
+                    "block_residual_depth_mix_cluster",
                     (grid(rows * MIX_CLUSTER, 1)?, threads),
                     arguments,
                 )?;
@@ -745,7 +757,7 @@ impl BlockResidual for FatbinBlockResidual {
             arguments.extend(tail.iter().copied());
             self.record(
                 recording,
-                "inkling_depth_mix",
+                "block_residual_depth_mix",
                 (grid(rows, 1)?, row_threads(hidden.div_ceil(MIX_VALUES))),
                 arguments,
             )?;
@@ -791,7 +803,7 @@ impl BlockResidual for FatbinBlockResidual {
         arguments.extend(slots);
         self.record(
             recording,
-            "inkling_short_conv",
+            "block_residual_short_conv",
             (grid(work, unit(THREADS))?, THREADS),
             arguments,
         )
@@ -841,7 +853,7 @@ impl BlockResidual for FatbinBlockResidual {
         ];
         self.record(
             recording,
-            "inkling_sigmoid_route",
+            "block_residual_sigmoid_route",
             (grid(logits.len() / experts, 1)?, row_threads(experts)),
             arguments,
         )

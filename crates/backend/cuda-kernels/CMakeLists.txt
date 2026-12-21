@@ -272,7 +272,7 @@ function(infer_add_fatbin)
 endfunction()
 
 infer_add_fatbin(NAME grouped-int-dot SOURCE "grouped-int-dot/grouped_int_dot.cu" MIN_SM 75 FP_MODE PROD)
-infer_add_fatbin(NAME inkling-ops SOURCE "inkling-ops/inkling_ops.cu" MIN_SM 75 FP_MODE PROD SM90_PTX INCLUDE_KERNEL_API)
+infer_add_fatbin(NAME block-residual-ops SOURCE "block-residual-ops/block_residual_ops.cu" MIN_SM 75 FP_MODE PROD SM90_PTX INCLUDE_KERNEL_API)
 infer_add_fatbin(NAME expert-ops SOURCE "expert-ops/expert_ops.cu" MIN_SM 80 FP_MODE PROD SM90_PTX)
 infer_add_fatbin(NAME hyper-ops SOURCE "hyper-ops/hyper_ops.cu" MIN_SM 75 FP_MODE PROD SM90_PTX)
 infer_add_fatbin(NAME dense-gemv SOURCE "dense-gemv/dense_gemv.cu" MIN_SM 80 FP_MODE PROD SM90_PTX)

@@ -223,7 +223,7 @@ pub struct LoadedModel {
     state_recipe: StateRecipe,
     /// Resident weights for a bidirectional PLE encoder, absent for autoregressive decoders.
     encoder: Option<Arc<EncoderWeights>>,
-    /// Host-mapped Engram/PLE table and pinned uploader, present for Qwen4 models with PLE.
+    /// Host-mapped Engram/PLE table and pinned uploader, present for models with PLE.
     ple: Option<Mutex<PleUploader>>,
     vision: Option<LoadedVision>,
     /// Graph-described encoder towers, one per modality that declares one.
@@ -1415,7 +1415,7 @@ fn resolve_prompt_geometry(
 /// always pass through the cache, and the prompt GEMM accumulates per element over K. It is also
 /// fewer replays, which is where the measured gains come from. The narrow width (128 lanes for
 /// dense graphs, 64 for quantized recurrent ones) stays as the graph short chunks replay on, and
-/// the widest rung above it that the arena funds becomes the wide prompt graph. On Qwen3.5-2B
+/// the widest rung above it that the arena funds becomes the wide prompt graph. On a 2B dense model
 /// that is 512 lanes, which halved 1000-word TTFT at an unchanged short-prompt TTFT and TPOT.
 fn select_prompt_width(
     graph: &DataflowGraph,

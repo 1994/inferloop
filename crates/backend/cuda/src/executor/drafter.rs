@@ -8,7 +8,7 @@ use crate::{
     loading::LoadedModel,
     resident::{
         ProgramWeights,
-        dflash2::{Cursor, DraftWeights, Engine, HostRingSnapshot, RingSnapshot, VerifiedRows},
+        block_draft::{Cursor, DraftWeights, Engine, HostRingSnapshot, RingSnapshot, VerifiedRows},
         planning::draft_quote::DraftQuote,
         slot_batch::SlotPool,
     },

@@ -69,9 +69,9 @@ MODEL_NAME_PATTERN = re.compile(
 )
 MODEL_NAME_LAYERS = ("crates/backend", "crates/engine")
 MODEL_NAME_COUNTS = {
-    "crates/backend/cuda/src": 164,
-    "crates/backend/cuda-cutile/src": 46,
-    "crates/backend/cuda-kernels/src": 60,
+    "crates/backend/cuda/src": 5,
+    "crates/backend/cuda-cutile/src": 0,
+    "crates/backend/cuda-kernels/src": 0,
     "crates/backend/metal/src": 0,
     "crates/backend/kernel-api/src": 0,
     "crates/backend/api/src": 0,
@@ -83,9 +83,11 @@ MODEL_NAME_COUNTS = {
 }
 # The DFlash2 implementation stays behind the draft entry point. Shrink-only: each file leaves as
 # #501 item 2 moves draft topology to the model layer and item 3 de-models the budget.
-DFLASH2_HOME = "resident/dflash2/"
+DFLASH2_HOME = "resident/block_draft/"
 # A path into the module, also through a braced or aliased import of it.
-DFLASH2_REACH = re.compile(r"\bdflash2::|\b(?:resident|super)::(?:\{[^}]*\b)?dflash2\b")
+DFLASH2_REACH = re.compile(
+    r"\b(?:dflash2|block_draft)::|\b(?:resident|super)::(?:\{[^}]*\b)?(?:dflash2|block_draft)\b"
+)
 DFLASH2_ENTRY = {"executor/drafter.rs"}
 DFLASH2_IMPORTERS = set()
 # A new fusion is declared once in the shared IR (`FusedRun`) or the compiler (`FusionRule`) and the
@@ -620,7 +622,7 @@ def check_dflash2_containment(root=ROOT, importers=None):
     new, stale = sorted(found - importers), sorted(importers - found)
     require(
         not new,
-        f"{CUDA_HOST}: {new} reach into resident::dflash2; route draft work through the draft "
+        f"{CUDA_HOST}: {new} reach into resident::block_draft; route draft work through the draft "
         "entry point or the program's declared state",
     )
     require(not stale, f"{CUDA_HOST}: {stale} no longer reach dflash2; drop them from the list")

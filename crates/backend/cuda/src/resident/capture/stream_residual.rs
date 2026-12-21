@@ -1,4 +1,4 @@
-//! Stream-residual decoder operators (`Topology::HyperConnection`) in a captured graph.
+//! Stream-residual decoder operators (stream-residual decoder topology) in a captured graph.
 use super::{Capture, CaptureMode, error};
 #[cfg(test)]
 use crate::resident::small_gemm;
