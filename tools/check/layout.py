@@ -109,7 +109,6 @@ FUSION_MATCHER_INPUT = re.compile(
 )
 FUSION_DRIVERS = {"resident/capture.rs:record_program", *FUSION_DISPATCHERS}
 FUSION_MATCHER_FUNCTIONS = {
-    "resident/prefill_projection.rs:record_multi_linear",
     "resident/prefill_projection/norm.rs:match_norm_consumer",
 }
 # Artifact catalogs name the architectures they ship; everything else asks `Arch` what it can do.

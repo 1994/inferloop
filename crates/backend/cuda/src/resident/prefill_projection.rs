@@ -35,7 +35,7 @@ use super::arena::SlotMemory;
 use super::nvfp4_gemm;
 use super::program;
 use crate::tuning::prefill::{delegate_dense_for, narrow_dense_layout};
-use infer_core::Result;
+use infer_core::{Result, TensorId};
 const MMA_FP8_FUSED3_MIN_ROWS: usize = 128;
 const MMA_FP8_FUSED3_TILE_ROWS: usize = 64;
 const MMA_FP8_FUSED3_SATURATION_CTAS: usize = 128;
@@ -44,13 +44,42 @@ const MMA_FP4_FUSED_MIN_ROWS: usize = 32;
 const MMA_FP4_FUSED_TILE_ROWS: usize = 32;
 const MMA_FP4_FUSED_TILE_OUTPUTS: usize = 64;
 const MMA_FP4_FUSED_K_ALIGN: usize = 128;
+/// Pre-extracted operands for `K` consecutive sibling linear projections sharing one input.
+#[derive(Clone, Copy)]
+struct MultiLinearOperands<const K: usize> {
+    input: TensorId,
+    weights: [TensorId; K],
+    outputs: [TensorId; K],
+    last_index: usize,
+}
+
+impl<const K: usize> MultiLinearOperands<K> {
+    fn from_nodes(nodes: &[TensorNode], indices: [usize; K]) -> Self {
+        Self {
+            input: nodes[indices[0]].inputs[0],
+            weights: indices.map(|idx| nodes[idx].inputs[1]),
+            outputs: indices.map(|idx| nodes[idx].outputs[0]),
+            last_index: indices[K - 1],
+        }
+    }
+}
+
 /// Two or three consecutive projections of one input fused into one block-scaled MMA kernel.
 #[derive(Clone, Copy)]
 enum MultiLinear {
-    Fp8Two([usize; FUSED_TWO_OUTPUTS]),
-    Fp8Three([usize; FUSED_THREE_OUTPUTS]),
-    Fp4Two([usize; FUSED_TWO_OUTPUTS], f32),
-    Fp4Three([usize; FUSED_THREE_OUTPUTS], f32),
+    Fp8Two(MultiLinearOperands<FUSED_TWO_OUTPUTS>),
+    Fp8Three(MultiLinearOperands<FUSED_THREE_OUTPUTS>),
+    Fp4Two(MultiLinearOperands<FUSED_TWO_OUTPUTS>, f32),
+    Fp4Three(MultiLinearOperands<FUSED_THREE_OUTPUTS>, f32),
+}
+
+impl MultiLinear {
+    const fn input(&self) -> TensorId {
+        match self {
+            Self::Fp8Two(ops) | Self::Fp4Two(ops, _) => ops.input,
+            Self::Fp8Three(ops) | Self::Fp4Three(ops, _) => ops.input,
+        }
+    }
 }
 
 const NARROW_DENSE_TILE: [usize; 2] = [PREFILL_LANES, 16];
@@ -244,19 +273,21 @@ impl MlpPlan {
     pub(super) fn record_multi_linear(
         &self,
         scope: &Recording<'_>,
-        (index, nodes): (usize, &[TensorNode]),
+        index: usize,
         arena: &super::ActivationArena,
         weights: &ProgramWeights,
         nvfp4: &mut nvfp4_gemm::Workspace,
         active_rows: Option<Buffer<'_, i32>>,
     ) -> Result<Option<usize>> {
-        if arena.activation_bf16(nodes[index].inputs[0]).is_ok() {
+        let Some(plan) = self.multi_linear.get(&index).copied() else {
+            return Ok(None);
+        };
+        if arena.activation_bf16(plan.input()).is_ok() {
             return Ok(None);
         }
-        match self.multi_linear.get(&index).copied() {
-            Some(MultiLinear::Fp8Two(indices)) => record_multi_linear_k(
-                scope,
-                (indices, nodes),
+        match plan {
+            MultiLinear::Fp8Two(operands) => record_multi_linear_k(
+                operands,
                 arena,
                 weights,
                 nvfp4,
@@ -272,9 +303,8 @@ impl MlpPlan {
                     )
                 },
             ),
-            Some(MultiLinear::Fp8Three(indices)) => record_multi_linear_k(
-                scope,
-                (indices, nodes),
+            MultiLinear::Fp8Three(operands) => record_multi_linear_k(
+                operands,
                 arena,
                 weights,
                 nvfp4,
@@ -290,9 +320,8 @@ impl MlpPlan {
                     )
                 },
             ),
-            Some(MultiLinear::Fp4Two(indices, scale)) => record_multi_linear_k(
-                scope,
-                (indices, nodes),
+            MultiLinear::Fp4Two(operands, scale) => record_multi_linear_k(
+                operands,
                 arena,
                 weights,
                 nvfp4,
@@ -309,9 +338,8 @@ impl MlpPlan {
                     )
                 },
             ),
-            Some(MultiLinear::Fp4Three(indices, scale)) => record_multi_linear_k(
-                scope,
-                (indices, nodes),
+            MultiLinear::Fp4Three(operands, scale) => record_multi_linear_k(
+                operands,
                 arena,
                 weights,
                 nvfp4,
@@ -328,7 +356,6 @@ impl MlpPlan {
                     )
                 },
             ),
-            None => Ok(None),
         }
     }
 
@@ -395,8 +422,7 @@ fn dataflow(graph: &infer_ir::DataflowGraph) -> Dataflow {
 }
 
 fn record_multi_linear_k<'a, const K: usize>(
-    scope: &Recording<'_>,
-    (indices, nodes): ([usize; K], &[TensorNode]),
+    operands: MultiLinearOperands<K>,
     arena: &super::ActivationArena,
     weights: &'a ProgramWeights,
     nvfp4: &mut nvfp4_gemm::Workspace,
@@ -409,27 +435,26 @@ fn record_multi_linear_k<'a, const K: usize>(
         usize,
     ) -> Result<()>,
 ) -> Result<Option<usize>> {
-    let _ = scope;
-    let first = &nodes[indices[0]];
     let width = arena.lanes();
-    let input = arena.activation(first.inputs[0]).map_err(error)?;
+    let input = arena.activation(operands.input).map_err(error)?;
     let columns = input.len() / width;
     let mut out_rows = Vec::with_capacity(K);
     let mut proj_weights = Vec::with_capacity(K);
     let mut out_slots = [0usize; K];
-    let input_slot = arena.slot(first.inputs[0]).map_err(error)?;
-    for (slot_idx, node_idx) in indices.into_iter().enumerate() {
-        let node = &nodes[node_idx];
+    let input_slot = arena.slot(operands.input).map_err(error)?;
+    for slot_idx in 0..K {
         let weight = weights
             .projections
-            .get(&node.inputs[1])
+            .get(&operands.weights[slot_idx])
             .ok_or_else(|| error("fused projection weight"))?;
-        let out_slot = arena.slot(node.outputs[0]).map_err(error)?;
+        let out_slot = arena.slot(operands.outputs[slot_idx]).map_err(error)?;
         if out_slot == input_slot || out_slots[..slot_idx].contains(&out_slot) {
             return Ok(None);
         }
         out_slots[slot_idx] = out_slot;
-        let buf = arena.activation(node.outputs[0]).map_err(error)?;
+        let buf = arena
+            .activation(operands.outputs[slot_idx])
+            .map_err(error)?;
         let row = RowMajor::new(buf, width, buf.len() / width)?;
         if !ready(nvfp4, weight, row, columns) {
             return Ok(None);
@@ -444,7 +469,7 @@ fn record_multi_linear_k<'a, const K: usize>(
         .try_into()
         .map_err(|_| error("fused output count mismatch"))?;
     launch(nvfp4, w_arr, input, out_arr, columns)?;
-    Ok(Some(indices[K - 1]))
+    Ok(Some(operands.last_index))
 }
 
 fn fused_k_geometry_eligible<const K: usize>(
@@ -617,12 +642,24 @@ fn multi_linear_plan(
                     fp8_fused_candidate(graph, weights, &fused_covered, idx + 2, input_id)
                 && fused3_geometry_eligible(rows, [n0, n1, n2], [k0, k1, k2])
             {
-                plan.insert(idx, MultiLinear::Fp8Three([idx, idx + 1, idx + 2]));
+                plan.insert(
+                    idx,
+                    MultiLinear::Fp8Three(MultiLinearOperands::from_nodes(
+                        &graph.nodes,
+                        [idx, idx + 1, idx + 2],
+                    )),
+                );
                 idx += FUSED_THREE_OUTPUTS;
                 continue;
             }
             if fused2_geometry_eligible(rows, [n0, n1], [k0, k1]) {
-                plan.insert(idx, MultiLinear::Fp8Two([idx, idx + 1]));
+                plan.insert(
+                    idx,
+                    MultiLinear::Fp8Two(MultiLinearOperands::from_nodes(
+                        &graph.nodes,
+                        [idx, idx + 1],
+                    )),
+                );
                 idx += FUSED_TWO_OUTPUTS;
                 continue;
             }
@@ -641,11 +678,23 @@ fn multi_linear_plan(
                 && k2 == k0
                 && s2.to_bits() == s0.to_bits()
             {
-                plan.insert(idx, MultiLinear::Fp4Three([idx, idx + 1, idx + 2], s0));
+                plan.insert(
+                    idx,
+                    MultiLinear::Fp4Three(
+                        MultiLinearOperands::from_nodes(&graph.nodes, [idx, idx + 1, idx + 2]),
+                        s0,
+                    ),
+                );
                 idx += FUSED_THREE_OUTPUTS;
                 continue;
             }
-            plan.insert(idx, MultiLinear::Fp4Two([idx, idx + 1], s0));
+            plan.insert(
+                idx,
+                MultiLinear::Fp4Two(
+                    MultiLinearOperands::from_nodes(&graph.nodes, [idx, idx + 1]),
+                    s0,
+                ),
+            );
             idx += FUSED_TWO_OUTPUTS;
             continue;
         }
