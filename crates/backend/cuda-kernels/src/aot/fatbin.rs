@@ -150,7 +150,8 @@ fn load_aligned_image(device: &Device, image: &[u8]) -> Result<Module> {
 /// Shared multi-architecture CUDA fatbins compiled once by `infer-cuda-kernels` and reused by
 /// both `aot` and optional future kernel crates (`infer-cuda-cutile`) without duplicate embeds.
 pub mod embedded {
-    pub const INKLING_OPS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/inkling-ops.fatbin"));
+    pub const BLOCK_RESIDUAL_OPS: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/block-residual-ops.fatbin"));
     pub const ENCODER_OPS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/encoder-ops.fatbin"));
     pub const CUTLASS_FMHA: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/cutlass-fmha.fatbin"));

@@ -18,11 +18,11 @@ fn geometry() -> Geometry {
         mask_token: 0,
         epsilon: 1e-6,
         causal: false,
-        dspine: None,
+        spine: None,
     }
 }
 
-fn dspine_geometry() -> Geometry {
+fn spine_geometry() -> Geometry {
     Geometry {
         hidden: 512,
         intermediate: 1024,
@@ -39,7 +39,7 @@ fn dspine_geometry() -> Geometry {
         mask_token: 0,
         epsilon: 1e-6,
         causal: true,
-        dspine: Some(DSpineGeometry {
+        spine: Some(SpineGeometry {
             transfer_dim: 32,
             message_dim: 64,
             transfer_eps: 1e-6,
@@ -52,7 +52,7 @@ fn draft_quotes_reject_overflow_before_allocation() {
     let g = geometry();
     assert!(budget::fixed_bytes(&g, usize::MAX, usize::MAX).is_err());
     assert!(budget::pooled_bytes(&g, usize::MAX, 128).is_err());
-    let ds = dspine_geometry();
+    let ds = spine_geometry();
     assert!(budget::fixed_bytes(&ds, usize::MAX, usize::MAX).is_err());
     assert!(budget::pooled_bytes(&ds, usize::MAX, 128).is_err());
 }
@@ -65,7 +65,7 @@ fn bytes<T: DType>(memory: &Allocation<T>) -> u64 {
 #[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn draft_buffer_quotes_cover_allocated_tensors_at_every_width() -> Result<()> {
     let device = CudaDevice::new(0)?;
-    for g in [geometry(), dspine_geometry()] {
+    for g in [geometry(), spine_geometry()] {
         assert_quotes_match_allocations(&device, g)?;
     }
     Ok(())
@@ -85,11 +85,11 @@ fn assert_quotes_match_allocations(device: &CudaDevice, g: Geometry) -> Result<(
             + bytes(&work.k_rotated)
             + work.mma_scratch.as_ref().map_or(0, bytes);
         let w = ProposeBuffers::new(device, &g, slots)?;
-        let dflash_floats = w.dflash.as_ref().map_or(0, |df| {
+        let block_floats = w.block_draft.as_ref().map_or(0, |df| {
             bytes(&df.coefficients) + bytes(&df.conv) + bytes(&df.selector)
         });
-        let dspine_floats: u64 = w
-            .dspine
+        let spine_floats: u64 = w
+            .spine
             .as_ref()
             .map_or(0, |ds| ds.iter_bytes().map(bytes).sum());
         let floats = [
@@ -115,8 +115,8 @@ fn assert_quotes_match_allocations(device: &CudaDevice, g: Geometry) -> Result<(
         .into_iter()
         .map(bytes)
         .sum::<u64>()
-            + dflash_floats
-            + dspine_floats;
+            + block_floats
+            + spine_floats;
         let ints = [&w.meta, &w.partial_ids, &w.candidates, &w.tokens]
             .into_iter()
             .map(bytes)

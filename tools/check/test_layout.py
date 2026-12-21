@@ -318,21 +318,23 @@ class BackflowRatchetTests(unittest.TestCase):
             )
 
     def test_a_new_dflash2_importer_is_rejected_but_the_draft_entry_may_import(self):
-        reach = "use crate::resident::dflash2::Engine;\n"
+        reach = "use crate::resident::block_draft::Engine;\n"
+        legacy = "use crate::resident::dflash2::Engine;\n"
         check_dflash2_containment(
             self.tree({f"{CUDA_HOST}/executor/drafter.rs": reach}), importers=set()
         )
         for relative, text in (
             ("executor/new.rs", reach),
-            ("executor/alias.rs", "use crate::resident::{arena, dflash2 as df};\n"),
-            ("resident/dflash2_bridge.rs", reach),
+            ("executor/legacy.rs", legacy),
+            ("executor/alias.rs", "use crate::resident::{arena, block_draft as df};\n"),
+            ("resident/block_draft_bridge.rs", reach),
         ):
             root = self.tree({f"{CUDA_HOST}/{relative}": text})
             with self.subTest(relative), self.assertRaisesRegex(SystemExit, "reach into"):
                 check_dflash2_containment(root, importers=set())
-        inside = self.tree({f"{CUDA_HOST}/resident/dflash2/mod.rs": reach})
+        inside = self.tree({f"{CUDA_HOST}/resident/block_draft/mod.rs": reach})
         check_dflash2_containment(inside, importers=set())
-        comment = self.tree({f"{CUDA_HOST}/executor/doc.rs": "/// See dflash2::Engine.\n"})
+        comment = self.tree({f"{CUDA_HOST}/executor/doc.rs": "/// See block_draft::Engine.\n"})
         check_dflash2_containment(comment, importers=set())
         with self.assertRaisesRegex(SystemExit, "no longer reach"):
             check_dflash2_containment(comment, importers={"executor/doc.rs"})

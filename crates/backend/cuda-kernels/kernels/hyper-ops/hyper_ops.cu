@@ -1351,7 +1351,7 @@ __global__ void __launch_bounds__(128, 6) gdn_replay_flush_f32(
 }
 
 // Warp-parallel greedy walk over the DFlash2 candidate lattice (`top_k <= 16`, `rank <= 4096`).
-__global__ void __launch_bounds__(512, 2) dflash_select_walk(
+__global__ void __launch_bounds__(512, 2) draft_select_walk(
     int* __restrict__ tokens, const int* __restrict__ candidates, const float* __restrict__ unary,
     const float* __restrict__ hidden, const uint16_t* __restrict__ predecessor,
     const uint16_t* __restrict__ successor, const int* __restrict__ anchors, int slots, int rank,

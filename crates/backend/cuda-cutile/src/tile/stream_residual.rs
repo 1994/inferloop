@@ -79,7 +79,7 @@ const ENTRIES: [&str; 33] = [
     "gdn_delta_verify_replay_f32",
     "gdn_replay_flush_bf16",
     "gdn_replay_flush_f32",
-    "dflash_select_walk",
+    "draft_select_walk",
     "qsa_update_kpool",
     "qsa_score_topk",
     "qsa_attend_f32",
@@ -1515,7 +1515,7 @@ pub(in crate::tile) fn draft_select_walk(
     let Some(loaded) = entries(ordinal)? else {
         return Ok(false);
     };
-    let Some(function) = loaded.functions.get("dflash_select_walk") else {
+    let Some(function) = loaded.functions.get("draft_select_walk") else {
         return Ok(false);
     };
     let blocks =

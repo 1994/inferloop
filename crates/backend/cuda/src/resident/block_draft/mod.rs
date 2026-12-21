@@ -1,4 +1,4 @@
-//! `DFlash2` block drafting beside the target's pooled verification.
+//! `block-draft` block drafting beside the target's pooled verification.
 //!
 //! The draft reads the target through one fused feature per committed token (the target graph's
 //! `features` result). Every feature is turned into draft K/V once, in [`Engine::ingest_prompt_slice`] or
@@ -8,7 +8,7 @@
 //! Rings belong to sequences, not pool slots, because a prompt is ingested before its sequence
 //! is bound to a slot.
 mod budget;
-mod dspine;
+mod spine;
 mod weights;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::kernel_source::runtime::{Allocation, Graph};
@@ -34,7 +34,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 #[cfg(test)]
-use weights::DSpineGeometry;
+use weights::SpineGeometry;
 use weights::{DraftSelector, Geometry};
 
 /// Channels one embedding or convolution block handles.
@@ -114,7 +114,7 @@ pub struct Cursor {
     pub context: usize,
 }
 
-/// Device-resident snapshot of one sequence's `DFlash2` context ring for prefix caching.
+/// Device-resident snapshot of one sequence's `block-draft` context ring for prefix caching.
 pub struct RingSnapshot {
     keys: Vec<Allocation<bf16>>,
     values: Vec<Allocation<bf16>>,
@@ -160,7 +160,7 @@ impl RingSnapshot {
     }
 }
 
-/// Host-resident snapshot of one sequence's `DFlash2` context ring for tiered prefix offload.
+/// Host-resident snapshot of one sequence's `block-draft` context ring for tiered prefix offload.
 pub struct HostRingSnapshot {
     keys: Vec<Vec<bf16>>,
     values: Vec<Vec<bf16>>,
@@ -245,7 +245,7 @@ struct VerifiedIngest {
     _features: Allocation<f32>,
 }
 
-struct DFlashProposeBuffers {
+struct BlockDraftProposeBuffers {
     coefficients: Allocation<f32>,
     conv: Allocation<f32>,
     selector: Allocation<f32>,
@@ -260,8 +260,8 @@ struct ProposeBuffers {
     meta: Allocation<i32>,
     stream: [Allocation<f32>; 2],
     normed: Allocation<f32>,
-    dflash: Option<DFlashProposeBuffers>,
-    dspine: Option<dspine::DSpineProposeBuffers>,
+    block_draft: Option<BlockDraftProposeBuffers>,
+    spine: Option<spine::SpineProposeBuffers>,
     q: Allocation<f32>,
     k: Allocation<f32>,
     v: Allocation<f32>,
@@ -332,7 +332,7 @@ impl Engine {
     /// Rejects an empty ring count and reports CUDA allocation or capture failures.
     pub fn new(device: &CudaDevice, weights: Arc<DraftWeights>, rings: usize) -> Result<Self> {
         if rings == 0 {
-            return Err(Error::invalid("DFlash2 needs at least one ring"));
+            return Err(Error::invalid("block-draft needs at least one ring"));
         }
         let geometry = weights.geometry;
         let ring = (geometry.window + geometry.block).div_ceil(KEY_TILE) * KEY_TILE;
@@ -401,7 +401,7 @@ impl Engine {
     /// Rejects an out-of-range ring index or a device allocation/copy failure.
     pub fn export_ring(&self, device: &CudaDevice, cursor: &Cursor) -> Result<RingSnapshot> {
         if cursor.ring >= self.rings.count {
-            return Err(Error::invariant("DFlash2 ring index out of bounds"));
+            return Err(Error::invariant("block-draft ring index out of bounds"));
         }
         let geometry = self.weights.geometry;
         let rows = cursor.context.min(self.rings.ring);
@@ -427,9 +427,9 @@ impl Engine {
                     .checked_mul(rows)
                     .and_then(|n| n.checked_mul(geometry.head_dim))
                     .and_then(|n| n.checked_mul(size_of::<bf16>()))
-                    .ok_or_else(|| Error::invalid("DFlash2 ring snapshot byte overflow"))?,
+                    .ok_or_else(|| Error::invalid("block-draft ring snapshot byte overflow"))?,
             )
-            .map_err(|_| Error::invalid("DFlash2 ring snapshot byte overflow"))?;
+            .map_err(|_| Error::invalid("block-draft ring snapshot byte overflow"))?;
             for (src_k, src_v) in self.rings.keys.iter().zip(&self.rings.values) {
                 let dst_k = zeros::<bf16>(device, &shape)?;
                 let dst_v = zeros::<bf16>(device, &shape)?;
@@ -437,7 +437,7 @@ impl Engine {
                 device.copy_d2d_runs(&dst_v, src_v, runs.iter().copied())?;
                 bytes = bytes
                     .checked_add(layer_bytes.saturating_mul(2))
-                    .ok_or_else(|| Error::invalid("DFlash2 ring snapshot byte overflow"))?;
+                    .ok_or_else(|| Error::invalid("block-draft ring snapshot byte overflow"))?;
                 keys.push(dst_k);
                 values.push(dst_v);
             }
@@ -471,13 +471,15 @@ impl Engine {
             || snapshot.ring_stride != self.rings.ring
             || snapshot.rows > self.rings.ring
         {
-            return Err(Error::invariant("DFlash2 ring snapshot geometry mismatch"));
+            return Err(Error::invariant(
+                "block-draft ring snapshot geometry mismatch",
+            ));
         }
         if snapshot.rows > 0 {
             if snapshot.keys.len() != self.rings.keys.len()
                 || snapshot.values.len() != self.rings.values.len()
             {
-                return Err(Error::invariant("DFlash2 ring snapshot layer mismatch"));
+                return Err(Error::invariant("block-draft ring snapshot layer mismatch"));
             }
             let total_rows = self.rings.count * self.rings.ring;
             let row_elems = snapshot.rows * geometry.head_dim;
@@ -614,7 +616,7 @@ impl Engine {
     ) -> Result<()> {
         let hidden = self.weights.geometry.hidden;
         if skip > rows || features.len() < rows * hidden || cursor.ring >= self.rings.count {
-            return Err(Error::invalid("DFlash2 prompt ingestion rows"));
+            return Err(Error::invalid("block-draft prompt ingestion rows"));
         }
         if skip == rows {
             cursor.context = cursor.context.max(position + rows);
@@ -664,14 +666,14 @@ impl Engine {
             .pooled
             .iter_mut()
             .find(|graphs| graphs.slots == slots)
-            .ok_or_else(|| Error::invalid("DFlash2 pool is not attached at this width"))?
+            .ok_or_else(|| Error::invalid("block-draft pool is not attached at this width"))?
             .verified;
         let rows = verified.work.rows;
         let mut upload = vec![-1i32; 2 * rows];
         upload[..rows].fill(0);
         for &(lane, ring, position, count) in runs {
             if lane + count > rows || ring >= self.rings.count {
-                return Err(Error::invalid("DFlash2 verified rows"));
+                return Err(Error::invalid("block-draft verified rows"));
             }
             for offset in 0..count {
                 upload[lane + offset] = i32::try_from(ring).map_err(device_error)?;
@@ -700,9 +702,9 @@ impl Engine {
                     reason = "a diagnostic mean of bounded token counts"
                 )]
                 let mean = self.committed_tokens as f64 / self.verified_blocks as f64;
-                tracing::debug!(target: "infer::dflash2", blocks = self.verified_blocks,
+                tracing::debug!(target: "infer::block_draft", blocks = self.verified_blocks,
                     tokens = self.committed_tokens, mean_acceptance_length = mean,
-                    "DFlash2 acceptance");
+                    "block-draft acceptance");
             }
         }
     }
@@ -726,7 +728,7 @@ impl Engine {
             .pooled
             .iter_mut()
             .find(|graphs| graphs.slots >= busy)
-            .ok_or_else(|| Error::invalid("DFlash2 pool is not attached"))?
+            .ok_or_else(|| Error::invalid("block-draft pool is not attached"))?
             .propose;
         let ProposeBuffers { slots, rows, .. } = propose.buffers;
         let block = geometry.block;
@@ -744,7 +746,7 @@ impl Engine {
         let mut seen = vec![false; slots];
         for &(slot, ring, anchor, position) in requests {
             if slot >= slots || seen[slot] || ring >= self.rings.count {
-                return Err(Error::invalid("DFlash2 block request"));
+                return Err(Error::invalid("block-draft block request"));
             }
             seen[slot] = true;
             let ring = i32::try_from(ring).map_err(device_error)?;
@@ -778,7 +780,7 @@ impl Engine {
                         u32::try_from(token)
                             .ok()
                             .filter(|&token| (token as usize) < geometry.vocabulary)
-                            .ok_or_else(|| Error::invariant("DFlash2 proposed token"))
+                            .ok_or_else(|| Error::invariant("block-draft proposed token"))
                     })
                     .collect()
             })
@@ -844,10 +846,10 @@ impl ProposeBuffers {
         let kv = geometry.kv_heads * geometry.head_dim;
         let top_blocks = geometry.vocabulary.div_ceil(TOP_BLOCK);
         let f = |shape: &[usize]| zeros::<f32>(device, shape);
-        let (dflash, dspine) = if let Some(ds) = geometry.dspine {
+        let (block_draft, spine) = if let Some(ds) = geometry.spine {
             (
                 None,
-                Some(dspine::DSpineProposeBuffers::new(
+                Some(spine::SpineProposeBuffers::new(
                     device,
                     ds,
                     (slots, geometry.block, geometry.top_k, hidden),
@@ -856,7 +858,7 @@ impl ProposeBuffers {
         } else {
             let coefficients = 2 * 2 * geometry.groups;
             (
-                Some(DFlashProposeBuffers {
+                Some(BlockDraftProposeBuffers {
                     coefficients: f(&[rows, coefficients])?,
                     conv: f(&[rows, hidden])?,
                     selector: f(&[rows, geometry.rank])?,
@@ -870,8 +872,8 @@ impl ProposeBuffers {
             meta: zeros::<i32>(device, &[meta_len(slots * geometry.block, slots)])?,
             stream: [f(&[rows, hidden])?, f(&[rows, hidden])?],
             normed: f(&[rows, hidden])?,
-            dflash,
-            dspine,
+            block_draft,
+            spine,
             q: f(&[rows, query])?,
             k: f(&[rows, kv])?,
             v: f(&[rows, kv])?,
@@ -1289,12 +1291,12 @@ fn record_attention_inputs(
     let normed = buffer(&w.normed)?;
     let scratch = w.mma_scratch.as_ref().map(buffer).transpose()?;
     let attn_in = if let Some(conv) = &layer.attention_conv {
-        let dflash = w
-            .dflash
+        let block_draft = w
+            .block_draft
             .as_ref()
-            .ok_or_else(|| Error::invariant("DFlash2 convolution buffers missing"))?;
-        let convolved = buffer(&dflash.conv)?;
-        let coefficients = buffer(&dflash.coefficients)?;
+            .ok_or_else(|| Error::invariant("block-draft convolution buffers missing"))?;
+        let convolved = buffer(&block_draft.conv)?;
+        let coefficients = buffer(&block_draft.coefficients)?;
         if !try_record_dense_group(
             r,
             normed,
@@ -1405,15 +1407,15 @@ fn record_attention_block(
         )?;
     }
     let delta = if let Some(conv) = &layer.attention_conv {
-        let dflash = w
-            .dflash
+        let block_draft = w
+            .block_draft
             .as_ref()
-            .ok_or_else(|| Error::invariant("DFlash2 convolution buffers missing"))?;
-        let convolved = buffer(&dflash.conv)?;
+            .ok_or_else(|| Error::invariant("block-draft convolution buffers missing"))?;
+        let convolved = buffer(&block_draft.conv)?;
         record_conv(
             r,
             (convolved, projected),
-            buffer(&dflash.coefficients)?,
+            buffer(&block_draft.coefficients)?,
             buffer(&conv.base)?,
             (rows, 1),
             &g,
@@ -1435,7 +1437,7 @@ fn record_attention_block(
 }
 
 /// One draft layer's MLP block inside its optional dynamic convolution, then the residual
-/// update (with optional `DSpine` causal injection) and the next layer's (or final) norm.
+/// update (with optional `spine-draft` causal injection) and the next layer's (or final) norm.
 fn record_mlp_block(
     r: &Recorder<'_>,
     weights: &DraftWeights,
@@ -1451,12 +1453,12 @@ fn record_mlp_block(
     let (activated, projected) = (buffer(&w.activated)?, buffer(&w.projected)?);
     let scratch = w.mma_scratch.as_ref().map(buffer).transpose()?;
     let mlp_in = if let Some(conv) = &layer.mlp_conv {
-        let dflash = w
-            .dflash
+        let block_draft = w
+            .block_draft
             .as_ref()
-            .ok_or_else(|| Error::invariant("DFlash2 convolution buffers missing"))?;
-        let convolved = buffer(&dflash.conv)?;
-        let coefficients = buffer(&dflash.coefficients)?;
+            .ok_or_else(|| Error::invariant("block-draft convolution buffers missing"))?;
+        let convolved = buffer(&block_draft.conv)?;
+        let coefficients = buffer(&block_draft.coefficients)?;
         if !try_record_dense_group(
             r,
             normed,
@@ -1519,15 +1521,15 @@ fn record_mlp_residual(
     let layer = &weights.layers[index];
     let normed = buffer(&w.normed)?;
     if let Some(conv) = &layer.mlp_conv {
-        let dflash = w
-            .dflash
+        let block_draft = w
+            .block_draft
             .as_ref()
-            .ok_or_else(|| Error::invariant("DFlash2 convolution buffers missing"))?;
-        let convolved = buffer(&dflash.conv)?;
+            .ok_or_else(|| Error::invariant("block-draft convolution buffers missing"))?;
+        let convolved = buffer(&block_draft.conv)?;
         record_conv(
             r,
             (convolved, projected),
-            buffer(&dflash.coefficients)?,
+            buffer(&block_draft.coefficients)?,
             buffer(&conv.base)?,
             (w.rows, 1),
             &g,
@@ -1544,8 +1546,8 @@ fn record_mlp_residual(
             )
             .map_err(error);
     }
-    if let (DraftSelector::DSpine(ds), Some(ds_geom), Some(ds_bufs)) =
-        (&weights.selector, g.dspine, &w.dspine)
+    if let (DraftSelector::Spine(ds), Some(ds_geom), Some(ds_bufs)) =
+        (&weights.selector, g.spine, &w.spine)
     {
         r.draft
             .add_norm(
@@ -1558,7 +1560,7 @@ fn record_mlp_residual(
             )
             .map_err(error)?;
         let anchors = meta_field(&w.meta, meta_range(Field::Anchors, w.rows, w.slots))?;
-        dspine::record_injection(
+        spine::record_injection(
             r,
             weights,
             w,
@@ -1592,16 +1594,16 @@ fn record_candidates(r: &Recorder<'_>, weights: &DraftWeights, w: &ProposeBuffer
     let scratch = w.mma_scratch.as_ref().map(buffer).transpose()?;
     let fused_int8_topk = try_record_exact_topk(r, weights, w)?;
     match &weights.selector {
-        DraftSelector::DFlash2 {
+        DraftSelector::Block {
             selector: selector_w,
             predecessor,
             successor,
         } => {
-            let dflash = w
-                .dflash
+            let block_draft = w
+                .block_draft
                 .as_ref()
-                .ok_or_else(|| Error::invariant("DFlash2 selector buffer missing"))?;
-            let selector = buffer(&dflash.selector)?;
+                .ok_or_else(|| Error::invariant("block-draft selector buffer missing"))?;
+            let selector = buffer(&block_draft.selector)?;
             let selector_w = selector_w.as_ref();
             if fused_int8_topk {
                 if !try_record_dense_group(r, normed, &[(selector_w, selector)], rows, scratch)? {
@@ -1643,7 +1645,7 @@ fn record_candidates(r: &Recorder<'_>, weights: &DraftWeights, w: &ProposeBuffer
                 )
                 .map_err(error)
         }
-        DraftSelector::DSpine(ds) => {
+        DraftSelector::Spine(ds) => {
             if !fused_int8_topk {
                 if !try_record_dense_group(r, normed, &[(&weights.head, logits)], rows, scratch)? {
                     record_gemm(r, &weights.head, normed, logits, (rows, hidden))?;
@@ -1651,13 +1653,13 @@ fn record_candidates(r: &Recorder<'_>, weights: &DraftWeights, w: &ProposeBuffer
                 record_top_candidates(r, w, logits, g)?;
             }
             let (ds_geom, ds_bufs) = (
-                g.dspine
-                    .ok_or_else(|| Error::invariant("DSpine geometry missing"))?,
-                w.dspine
+                g.spine
+                    .ok_or_else(|| Error::invariant("spine-draft geometry missing"))?,
+                w.spine
                     .as_ref()
-                    .ok_or_else(|| Error::invariant("DSpine propose buffers missing"))?,
+                    .ok_or_else(|| Error::invariant("spine-draft propose buffers missing"))?,
             );
-            dspine::record_candidates(
+            spine::record_candidates(
                 r,
                 weights,
                 w,

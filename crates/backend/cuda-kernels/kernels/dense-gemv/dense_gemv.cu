@@ -2452,7 +2452,7 @@ extern "C" __global__ void __launch_bounds__(256) lmhead_jmeans_bf16_verify(
 
 // Fused DFlash2 offset-INT8 lm_head + block-local top-k (`1 <= B <= 8`, `1 <= top_k <= 16`).
 // Avoids materializing `[rows, vocab]` logits in DRAM and replaces cuTile `top_partial`.
-extern "C" __global__ void __launch_bounds__(THREADS, 6) dflash_lmhead_topk_int8(
+extern "C" __global__ void __launch_bounds__(THREADS, 6) draft_lmhead_topk_int8(
     float* __restrict__ partial_values, int* __restrict__ partial_ids,
     const float* __restrict__ x, const float* __restrict__ x_stats,
     const uint8_t* __restrict__ codes, const float* __restrict__ scales,
@@ -2550,7 +2550,7 @@ extern "C" __global__ void __launch_bounds__(THREADS, 6) dflash_lmhead_topk_int8
 
 // Merge `n <= 8192` block-local top-k candidates per row into exact descending top-k (`k <= 16`)
 // with lowest-ID tie-breaking. Keeps all 16 items/thread in registers for ~3 us latency.
-extern "C" __global__ void __launch_bounds__(LMHEAD_FINISH_THREADS) dflash_top_finish(
+extern "C" __global__ void __launch_bounds__(LMHEAD_FINISH_THREADS) draft_top_finish(
     float* __restrict__ unary, int* __restrict__ candidates,
     const float* __restrict__ partial_values, const int* __restrict__ partial_ids,
     int n, int top_k) {

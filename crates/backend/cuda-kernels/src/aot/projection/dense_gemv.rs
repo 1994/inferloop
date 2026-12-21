@@ -210,8 +210,8 @@ fn load(ordinal: usize) -> Result<Option<Arc<Entries>>> {
         lmhead_jmeans_int8_scan1: fetch("lmhead_jmeans_int8_scan1")?,
         lmhead_jmeans_int8_scan8: fetch("lmhead_jmeans_int8_scan8")?,
         lmhead_jmeans_bf16_verify: fetch("lmhead_jmeans_bf16_verify")?,
-        draft_lmhead_topk_int8: fetch("dflash_lmhead_topk_int8")?,
-        draft_top_finish: fetch("dflash_top_finish")?,
+        draft_lmhead_topk_int8: fetch("draft_lmhead_topk_int8")?,
+        draft_top_finish: fetch("draft_top_finish")?,
     };
     Ok(Some(Arc::new(Entries {
         functions,

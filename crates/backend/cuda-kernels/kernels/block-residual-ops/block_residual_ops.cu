@@ -484,7 +484,7 @@ __device__ __forceinline__ void attend_width(int per_lane, Args&&... args) {
     }
 }
 
-// Residual short convolution of one thread's work; see `inkling_short_conv`.
+// Residual short convolution of one thread's work; see `block_residual_short_conv`.
 __device__ __forceinline__ void short_conv(
     int thread,
     float* out,
@@ -557,7 +557,7 @@ __device__ __forceinline__ void short_conv(
     h2[c] = newest;
 }
 
-// One warp's clip of one (row, head) unit; see `inkling_head_clip`.
+// One warp's clip of one (row, head) unit; see `block_residual_head_clip`.
 __device__ __forceinline__ void head_clip(
     int warp,
     int lane,
@@ -594,7 +594,7 @@ __device__ __forceinline__ void head_clip(
 
 extern "C" {
 
-__global__ void inkling_softcap(float* out, const float* x, int n, float cap) {
+__global__ void block_residual_softcap(float* out, const float* x, int n, float cap) {
     await_predecessor();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -602,7 +602,7 @@ __global__ void inkling_softcap(float* out, const float* x, int n, float cap) {
     }
 }
 
-__global__ void inkling_subtract(float* out, const float* a, const float* b, int n) {
+__global__ void block_residual_subtract(float* out, const float* a, const float* b, int n) {
     await_predecessor();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -611,7 +611,7 @@ __global__ void inkling_subtract(float* out, const float* a, const float* b, int
 }
 
 // out[row] = a[row] followed by b[row].
-__global__ void inkling_concat(
+__global__ void block_residual_concat(
     float* out, const float* a, const float* b, int rows, int width_a, int width_b) {
     await_predecessor();
     const int width = width_a + width_b;
@@ -625,7 +625,7 @@ __global__ void inkling_concat(
 }
 
 // out[row] = x[row, offset .. offset + width) of rows `stride` wide.
-__global__ void inkling_split_columns(
+__global__ void block_residual_split_columns(
     float* out, const float* x, int rows, int stride, int offset, int width) {
     await_predecessor();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -634,8 +634,8 @@ __global__ void inkling_split_columns(
     }
 }
 
-// BF16 mirror of inkling_split_columns: copies 16-bit elements without conversion.
-__global__ void inkling_split_columns_bf16(
+// BF16 mirror of block_residual_split_columns: copies 16-bit elements without conversion.
+__global__ void block_residual_split_columns_bf16(
     uint16_t* out, const uint16_t* x, int rows, int stride, int offset, int width) {
     await_predecessor();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -648,7 +648,7 @@ __global__ void inkling_split_columns_bf16(
 // One block per output group: each `width` group of the sources scaled to unit root mean square,
 // with each row of `a` (`a_groups` groups) followed by the same row of `b` (`b_groups` groups,
 // zero for a single source).
-__global__ void inkling_unit_norm(
+__global__ void block_residual_unit_norm(
     float* out, const float* a, const float* b, int a_groups, int b_groups, int width,
     float epsilon) {
     await_predecessor();
@@ -671,7 +671,7 @@ __global__ void inkling_unit_norm(
 }
 
 // `x - tanh(forget) * x + tanh(gain) * message`, rounded after each operation in that order.
-__global__ void inkling_gated_update(
+__global__ void block_residual_gated_update(
     float* out, const float* x, const float* message, const float* forget, const float* gain,
     int n) {
     await_predecessor();
@@ -684,7 +684,7 @@ __global__ void inkling_gated_update(
 // Softcapped gated linear unit: out[p] = softcap(g, gate_cap) * sigmoid(g) * softcap(u, up_cap),
 // rounded after each operation in that order. `x` stores `run` gates then their `run` ups,
 // repeatedly; `n` outputs.
-__global__ void inkling_softcap_glu(
+__global__ void block_residual_softcap_glu(
     float* out, const float* x, int n, int run, float gate_cap, float up_cap) {
     await_predecessor();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -699,7 +699,7 @@ __global__ void inkling_softcap_glu(
 // Up to three independent head clips of the same rows in one launch (an attention's query, key
 // and relative-bias clips): warp w takes the first clip's (row, head) units, then the second's,
 // then the third's.
-__global__ void inkling_head_clip(
+__global__ void block_residual_head_clip(
     const int* metadata, int rule, int rows, int clips,
     float* out0, const float* x0, const float* scale0, int heads0, int dim0, float threshold0,
     int log_scale0, float alpha0, float floor0,
@@ -735,7 +735,7 @@ __global__ void inkling_head_clip(
 // the RMS norm that follows the mix, out = mix / rms(mix) * (norm_weight + norm_offset), and
 // never stores the mix itself. A block reads all of its row before it writes, so `out` may
 // alias a source row.
-__global__ void inkling_depth_mix(
+__global__ void block_residual_depth_mix(
     float* out,
     const float* query,
     const float* s0,
@@ -857,8 +857,8 @@ __global__ void inkling_depth_mix(
 // the CTAs exchange their partial squares and per-query dots through distributed shared memory
 // and add them in rank order, so every CTA derives the same weights (and, with `norm_weight`
 // and one query, the same RMS of the mixed row), then writes its slice of every query's output.
-// `query` holds the queries' rows back to back; same formulas as `inkling_depth_mix`.
-__global__ void __cluster_dims__(MIX_CLUSTER, 1, 1) inkling_depth_mix_cluster(
+// `query` holds the queries' rows back to back; same formulas as `block_residual_depth_mix`.
+__global__ void __cluster_dims__(MIX_CLUSTER, 1, 1) block_residual_depth_mix_cluster(
     float* o0,
     float* o1,
     float* o2,
@@ -1057,7 +1057,7 @@ __global__ void __cluster_dims__(MIX_CLUSTER, 1, 1) inkling_depth_mix_cluster(
 // last three real inputs.
 // Up to two independent convolutions of the same rows in one launch (an attention's key and value
 // convolutions): threads past the first's work take the second.
-__global__ void inkling_short_conv(
+__global__ void block_residual_short_conv(
     const int* metadata, int rule, int rows, int convolutions,
     float* out0, float* h00, float* h10, float* h20, const float* x0, const float* weight0,
     const float* taps0, int channels0, int heads0,
@@ -1080,7 +1080,7 @@ __global__ void inkling_short_conv(
 // (normalized by their sum in rank order when `normalize`) times `scale`. Writes `active` expert
 // indices then their weights. Each expert counts the experts that beat it, so its rank is its
 // output slot and the selection takes one pass with no serial rounds.
-__global__ void inkling_sigmoid_route(
+__global__ void block_residual_sigmoid_route(
     float* out,
     const float* logits,
     const float* bias,
@@ -1134,9 +1134,9 @@ __global__ void inkling_sigmoid_route(
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-// The clustered form of `inkling_attention_f32` for decode lanes; launched as
+// The clustered form of `block_residual_attention_f32` for decode lanes; launched as
 // ATTENTION_CLUSTER CTAs of CLUSTER_ATTENTION_THREADS per (row, head).
-__global__ void __cluster_dims__(ATTENTION_CLUSTER, 1, 1) inkling_attention_f32_cluster(
+__global__ void __cluster_dims__(ATTENTION_CLUSTER, 1, 1) block_residual_attention_f32_cluster(
     float* out, const float* query, const float* keys, const float* values, const float* relative,
     const float* bank, const float* sinks, const int* metadata, const int* table, int rule,
     int table_stride, int heads, int kv_heads, int dim, int window, int rank, int extent,
@@ -1150,7 +1150,7 @@ __global__ void __cluster_dims__(ATTENTION_CLUSTER, 1, 1) inkling_attention_f32_
 }
 #endif
 
-__global__ void inkling_attention_f32(
+__global__ void block_residual_attention_f32(
     float* out, const float* query, const float* keys, const float* values, const float* relative,
     const float* bank, const float* sinks, const int* metadata, const int* table, int rule,
     int table_stride, int heads, int kv_heads, int dim, int window, int rank, int extent,
@@ -1163,9 +1163,9 @@ __global__ void inkling_attention_f32(
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-// The clustered form of `inkling_attention_f16` for decode lanes; launched as
+// The clustered form of `block_residual_attention_f16` for decode lanes; launched as
 // ATTENTION_CLUSTER CTAs of CLUSTER_ATTENTION_THREADS per (row, head).
-__global__ void __cluster_dims__(ATTENTION_CLUSTER, 1, 1) inkling_attention_f16_cluster(
+__global__ void __cluster_dims__(ATTENTION_CLUSTER, 1, 1) block_residual_attention_f16_cluster(
     float* out, const float* query, const __half* keys, const __half* values, const float* relative,
     const float* bank, const float* sinks, const int* metadata, const int* table, int rule,
     int table_stride, int heads, int kv_heads, int dim, int window, int rank, int extent,
@@ -1179,7 +1179,7 @@ __global__ void __cluster_dims__(ATTENTION_CLUSTER, 1, 1) inkling_attention_f16_
 }
 #endif
 
-__global__ void inkling_attention_f16(
+__global__ void block_residual_attention_f16(
     float* out, const float* query, const __half* keys, const __half* values, const float* relative,
     const float* bank, const float* sinks, const int* metadata, const int* table, int rule,
     int table_stride, int heads, int kv_heads, int dim, int window, int rank, int extent,
@@ -1192,9 +1192,9 @@ __global__ void inkling_attention_f16(
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-// The clustered form of `inkling_attention_bf16` for decode lanes; launched as
+// The clustered form of `block_residual_attention_bf16` for decode lanes; launched as
 // ATTENTION_CLUSTER CTAs of CLUSTER_ATTENTION_THREADS per (row, head).
-__global__ void __cluster_dims__(ATTENTION_CLUSTER, 1, 1) inkling_attention_bf16_cluster(
+__global__ void __cluster_dims__(ATTENTION_CLUSTER, 1, 1) block_residual_attention_bf16_cluster(
     float* out, const float* query, const uint16_t* keys, const uint16_t* values, const float* relative,
     const float* bank, const float* sinks, const int* metadata, const int* table, int rule,
     int table_stride, int heads, int kv_heads, int dim, int window, int rank, int extent,
@@ -1208,7 +1208,7 @@ __global__ void __cluster_dims__(ATTENTION_CLUSTER, 1, 1) inkling_attention_bf16
 }
 #endif
 
-__global__ void inkling_attention_bf16(
+__global__ void block_residual_attention_bf16(
     float* out, const float* query, const uint16_t* keys, const uint16_t* values, const float* relative,
     const float* bank, const float* sinks, const int* metadata, const int* table, int rule,
     int table_stride, int heads, int kv_heads, int dim, int window, int rank, int extent,
@@ -1221,9 +1221,9 @@ __global__ void inkling_attention_bf16(
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-// The clustered form of `inkling_attention_fp8` for decode lanes; launched as
+// The clustered form of `block_residual_attention_fp8` for decode lanes; launched as
 // ATTENTION_CLUSTER CTAs of CLUSTER_ATTENTION_THREADS per (row, head).
-__global__ void __cluster_dims__(ATTENTION_CLUSTER, 1, 1) inkling_attention_fp8_cluster(
+__global__ void __cluster_dims__(ATTENTION_CLUSTER, 1, 1) block_residual_attention_fp8_cluster(
     float* out, const float* query, const __nv_fp8_e4m3* keys, const __nv_fp8_e4m3* values, const float* relative,
     const float* bank, const float* sinks, const int* metadata, const int* table, int rule,
     int table_stride, int heads, int kv_heads, int dim, int window, int rank, int extent,
@@ -1237,7 +1237,7 @@ __global__ void __cluster_dims__(ATTENTION_CLUSTER, 1, 1) inkling_attention_fp8_
 }
 #endif
 
-__global__ void inkling_attention_fp8(
+__global__ void block_residual_attention_fp8(
     float* out, const float* query, const __nv_fp8_e4m3* keys, const __nv_fp8_e4m3* values, const float* relative,
     const float* bank, const float* sinks, const int* metadata, const int* table, int rule,
     int table_stride, int heads, int kv_heads, int dim, int window, int rank, int extent,

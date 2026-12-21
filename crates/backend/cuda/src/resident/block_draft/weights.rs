@@ -1,4 +1,4 @@
-//! Device weights of an attached `DFlash2` draft, with the target tensors it shares.
+//! Device weights of an attached `block-draft` draft, with the target tensors it shares.
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::bf16;
@@ -6,7 +6,9 @@ use crate::loading::floats;
 use crate::mlp::ProjectionWeight;
 use infer_core::{Error, Result};
 use infer_ir::{DataflowGraph, TensorOp};
-use infer_models::{DFlash2Package, DeviceWeight, QuantizedPackage, TensorDtype};
+use infer_models::{
+    DFlash2Package as BlockDraftPackage, DeviceWeight, QuantizedPackage, TensorDtype,
+};
 
 use super::super::ProgramWeights;
 use super::super::readout::exact_lm_head::ExactLmHeadIndex;
@@ -18,9 +20,9 @@ const CODEBOOK_READ_BYTES: u64 = 1 << 30;
 /// Byte width of one F32 element in a selector codebook.
 const F32_BYTES: usize = size_of::<f32>();
 
-/// `DSpine` bridge dimensions attached when the draft uses causal adjacent injection.
+/// `spine-draft` bridge dimensions attached when the draft uses causal adjacent injection.
 #[derive(Debug, Clone, Copy)]
-pub struct DSpineGeometry {
+pub struct SpineGeometry {
     pub transfer_dim: usize,
     pub message_dim: usize,
     pub transfer_eps: f32,
@@ -44,7 +46,7 @@ pub struct Geometry {
     pub mask_token: u32,
     pub epsilon: f32,
     pub causal: bool,
-    pub dspine: Option<DSpineGeometry>,
+    pub spine: Option<SpineGeometry>,
 }
 
 /// One dynamic two-tap convolution: the base kernel `[side * tap, channels]` and the
@@ -70,8 +72,8 @@ pub struct Layer {
     pub down: ProjectionWeight,
 }
 
-/// `AdjacentCausalInjection` bridge weights for `DSpine` block-causal drafting.
-pub struct DSpineWeights {
+/// `AdjacentCausalInjection` bridge weights for `spine-draft` block-causal drafting.
+pub struct SpineWeights {
     pub codebook: Allocation<bf16>,
     pub readouts: Vec<ProjectionWeight>,
     pub writes: Vec<ProjectionWeight>,
@@ -83,12 +85,12 @@ pub struct DSpineWeights {
 
 /// Selector and path-scoring weights for one speculative draft variant.
 pub enum DraftSelector {
-    DFlash2 {
+    Block {
         selector: Box<ProjectionWeight>,
         predecessor: Allocation<bf16>,
         successor: Allocation<bf16>,
     },
-    DSpine(Box<DSpineWeights>),
+    Spine(Box<SpineWeights>),
 }
 
 pub struct DraftWeights {
@@ -118,7 +120,7 @@ impl DraftWeights {
         let draft = package
             .dflash2
             .take()
-            .ok_or_else(|| Error::invalid("no DFlash2 draft is attached"))?;
+            .ok_or_else(|| Error::invalid("no block-draft draft is attached"))?;
         let result = Self::bind(device, package, &draft, target);
         package.dflash2 = Some(draft);
         result
@@ -127,14 +129,16 @@ impl DraftWeights {
     fn bind(
         device: &CudaDevice,
         package: &mut QuantizedPackage,
-        draft: &DFlash2Package,
+        draft: &BlockDraftPackage,
         target: &ProgramWeights,
     ) -> Result<Self> {
         let geometry = Geometry::of(draft)?;
-        if geometry.dspine.is_some() && draft.config.num_hidden_layers == 0 {
-            return Err(Error::invalid("DSpine requires at least one draft layer"));
+        if geometry.spine.is_some() && draft.config.num_hidden_layers == 0 {
+            return Err(Error::invalid(
+                "spine-draft requires at least one draft layer",
+            ));
         }
-        let with_convs = geometry.dspine.is_none();
+        let with_convs = geometry.spine.is_none();
         let mut source = Source {
             device,
             package,
@@ -153,12 +157,12 @@ impl DraftWeights {
         let frequencies = (0..half)
             .map(|i| theta.powf(-((2 * i) as f64) / geometry.head_dim as f64) as f32)
             .collect();
-        let selector = if geometry.dspine.is_some() {
-            DraftSelector::DSpine(Box::new(
-                source.dspine_selector(draft.config.num_hidden_layers)?,
+        let selector = if geometry.spine.is_some() {
+            DraftSelector::Spine(Box::new(
+                source.spine_selector(draft.config.num_hidden_layers)?,
             ))
         } else {
-            DraftSelector::DFlash2 {
+            DraftSelector::Block {
                 selector: Box::new(
                     source.projection("candidate_selector.hidden_projection.weight")?,
                 ),
@@ -167,9 +171,9 @@ impl DraftWeights {
             }
         };
         let (embedding, head) = shared_target(&source.package.graph, target)?;
-        if geometry.dspine.is_some() && head.dense().is_none() {
+        if geometry.spine.is_some() && head.dense().is_none() {
             return Err(Error::unsupported(
-                "DSpine requires a dense BF16 target lm_head",
+                "spine-draft requires a dense BF16 target lm_head",
             ));
         }
         Ok(Self {
@@ -192,12 +196,12 @@ impl DraftWeights {
             + bytes(&self.norm)
             + bytes(&self.frequencies)
             + match &self.selector {
-                DraftSelector::DFlash2 {
+                DraftSelector::Block {
                     selector,
                     predecessor,
                     successor,
                 } => projection(selector.as_ref()) + bytes(predecessor) + bytes(successor),
-                DraftSelector::DSpine(ds) => {
+                DraftSelector::Spine(ds) => {
                     bytes(&ds.codebook)
                         + bytes(&ds.gate_bias)
                         + projection(&ds.message)
@@ -243,31 +247,31 @@ impl DraftWeights {
 }
 
 impl Geometry {
-    fn of(draft: &DFlash2Package) -> Result<Self> {
+    fn of(draft: &BlockDraftPackage) -> Result<Self> {
         let config = &draft.config;
-        let mask_token = config
-            .dflash_config
+        let draft_config = &config.dflash_config;
+        let mask_token = draft_config
             .mask_token_id
             .ok_or_else(|| Error::invalid("draft has no mask token"))?;
-        let dspine = draft.dspine.as_ref().map(|bridge| {
+        let spine = draft.dspine.as_ref().map(|bridge| {
             #[expect(
                 clippy::cast_possible_truncation,
-                reason = "DSpine transfer_space_eps is representable in F32"
+                reason = "spine-draft transfer_space_eps is representable in F32"
             )]
             let transfer_eps = bridge.transfer_space_eps as f32;
-            DSpineGeometry {
+            SpineGeometry {
                 transfer_dim: bridge.transfer_dim,
                 message_dim: bridge.message_dim,
                 transfer_eps,
             }
         });
-        let (groups, group_size) = if dspine.is_some() {
+        let (groups, group_size) = if spine.is_some() {
             (0, 0)
         } else {
-            let group_size = config.dflash_config.conv_group_size;
+            let group_size = draft_config.conv_group_size;
             if group_size == 0 || !config.hidden_size.is_multiple_of(group_size) {
                 return Err(Error::invalid(
-                    "DFlash2 conv_group_size must divide hidden_size",
+                    "block-draft conv_group_size must divide hidden_size",
                 ));
             }
             (config.hidden_size / group_size, group_size)
@@ -279,10 +283,10 @@ impl Geometry {
             kv_heads: config.num_key_value_heads,
             head_dim: config.head_dim,
             vocabulary: config.vocab_size,
-            block: config.dflash_config.block_size,
+            block: draft_config.block_size,
             window: config.sliding_window,
-            rank: config.dflash_config.selector_rank,
-            top_k: config.dflash_config.selector_top_k,
+            rank: draft_config.selector_rank,
+            top_k: draft_config.selector_top_k,
             groups,
             group_size,
             mask_token: u32::try_from(mask_token).map_err(|e| Error::invalid(e.to_string()))?,
@@ -293,7 +297,7 @@ impl Geometry {
             )]
             epsilon: config.rms_norm_eps as f32,
             causal: config.is_causal,
-            dspine,
+            spine,
         })
     }
 }
@@ -302,7 +306,7 @@ impl Geometry {
 struct Source<'a> {
     device: &'a CudaDevice,
     package: &'a mut QuantizedPackage,
-    draft: &'a DFlash2Package,
+    draft: &'a BlockDraftPackage,
 }
 
 impl Source<'_> {
@@ -343,21 +347,21 @@ impl Source<'_> {
                 .collect(),
             _ => {
                 return Err(Error::unsupported(
-                    "draft selector codebooks must be BF16 (or F32 for DSpine)",
+                    "draft selector codebooks must be BF16 (or F32 for spine-draft)",
                 ));
             }
         };
         self.device.runtime().upload(values)
     }
 
-    fn dspine_selector(&mut self, layers: usize) -> Result<DSpineWeights> {
+    fn spine_selector(&mut self, layers: usize) -> Result<SpineWeights> {
         let readouts = (0..layers)
             .map(|layer| self.projection(&format!("injection.readouts.{layer}.weight")))
             .collect::<Result<_>>()?;
         let writes = (0..layers)
             .map(|layer| self.projection(&format!("injection.writes.{layer}.weight")))
             .collect::<Result<_>>()?;
-        Ok(DSpineWeights {
+        Ok(SpineWeights {
             codebook: self.codebook("transfer_codebook", true)?,
             readouts,
             writes,
