@@ -9,7 +9,9 @@ use super::{
 use crate::constants::{ATTENTION_SPLIT_THRESHOLD, KV_BLOCK_TOKENS};
 use crate::device::{CudaDevice, DeviceProfile, device_error};
 use crate::kernel_source::runtime::Allocation;
-use crate::tuning::attention::decode::{GROUPED_ROWS, grouped_parts_for, partitions};
+use crate::tuning::attention::decode::{
+    GROUPED_ROWS, grouped_parts_for, grouped_scratch_groups, partitions,
+};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     AppendBf16Buffers, AppendBuffers, Attention, DecodeBf16Buffers, DecodeBuffers, DecodePlan,
@@ -23,19 +25,24 @@ use std::collections::BTreeMap;
 /// Elements of one split's `numerator`, `maxima` and `sums` rows beyond the head dimension.
 const PARTIAL_ROW_SCALARS: usize = 2;
 
-/// Scratch of one geometry's lane-batched splits.
+/// Scratch of one geometry's lane-batched splits, sized for every graph width up to the pool's.
 pub struct Buffers {
-    parts: usize,
+    kv_heads: usize,
     numerator: Allocation<f32>,
     maxima: Allocation<f32>,
     sums: Allocation<f32>,
 }
 
-/// Lane-batched scratch per `(heads, dim)`.
+/// Lane-batched scratch per `(heads, dim)`; each recorded graph derives its own split from its
+/// lane count and the multiprocessors, so a narrow graph keeps its context parallelism.
 #[derive(Default)]
-pub struct Workspace(BTreeMap<(usize, usize), Buffers>);
+pub struct Workspace {
+    multiprocessors: usize,
+    buffers: BTreeMap<(usize, usize), Buffers>,
+}
 
-/// `(heads, kv_heads, dim, parts)` of each covered geometry.
+/// `(heads, kv_heads, dim, groups)` of each covered geometry, where `groups` per KV head bounds
+/// `lanes * parts` over every width up to `lanes`.
 fn geometries(
     graph: &DataflowGraph,
     lanes: usize,
@@ -57,8 +64,9 @@ fn geometries(
         if partitions(query_heads, window, multiprocessors) == 1 {
             continue;
         }
-        if let Some(parts) = grouped_parts_for(query_heads, kv_heads, multiprocessors, lanes) {
-            plans.insert((query_heads, head_dim), (kv_heads, parts));
+        if let Some(groups) = grouped_scratch_groups(query_heads, kv_heads, multiprocessors, lanes)
+        {
+            plans.insert((query_heads, head_dim), (kv_heads, groups));
         }
     }
     plans
@@ -71,8 +79,8 @@ pub fn required_bytes(graph: &DataflowGraph, lanes: usize, profile: &DeviceProfi
     let multiprocessors = usize::try_from(profile.multiprocessors).map_err(device_error)?;
     let bytes: usize = geometries(graph, lanes, multiprocessors)
         .into_iter()
-        .map(|((_, dim), (kv_heads, parts))| {
-            lanes * kv_heads * parts * GROUPED_ROWS * (dim + PARTIAL_ROW_SCALARS) * size_of::<f32>()
+        .map(|((_, dim), (kv_heads, groups))| {
+            kv_heads * groups * GROUPED_ROWS * (dim + PARTIAL_ROW_SCALARS) * size_of::<f32>()
         })
         .sum();
     u64::try_from(bytes).map_err(device_error)
@@ -87,21 +95,39 @@ impl Workspace {
         let runtime = device.runtime();
         let zeros = |shape: &[usize]| runtime.zeros::<f32>(shape.iter().product());
         let mut buffers = BTreeMap::new();
-        for ((heads, dim), (kv_heads, parts)) in geometries(graph, lanes, multiprocessors) {
-            let blocks = lanes
-                .checked_mul(kv_heads * parts)
+        for ((heads, dim), (kv_heads, groups)) in geometries(graph, lanes, multiprocessors) {
+            let blocks = groups
+                .checked_mul(kv_heads)
                 .ok_or_else(|| Error::invalid("lane attention overflow"))?;
             buffers.insert(
                 (heads, dim),
                 Buffers {
-                    parts,
+                    kv_heads,
                     numerator: zeros(&[blocks, GROUPED_ROWS, dim])?,
                     maxima: zeros(&[blocks, GROUPED_ROWS])?,
                     sums: zeros(&[blocks, GROUPED_ROWS])?,
                 },
             );
         }
-        Ok(Self(buffers))
+        Ok(Self {
+            multiprocessors,
+            buffers,
+        })
+    }
+
+    fn covers(&self, heads: usize, dim: usize) -> bool {
+        self.buffers.contains_key(&(heads, dim))
+    }
+
+    /// The scratch of `(heads, dim)` and the split a launch over `lanes` lanes uses.
+    fn split(&self, heads: usize, dim: usize, lanes: usize) -> Result<(&Buffers, usize)> {
+        let work = self
+            .buffers
+            .get(&(heads, dim))
+            .ok_or_else(|| error("pooled attention scratch"))?;
+        let parts = grouped_parts_for(heads, work.kv_heads, self.multiprocessors, lanes)
+            .ok_or_else(|| error("pooled attention split"))?;
+        Ok((work, parts))
     }
 }
 
@@ -115,11 +141,11 @@ pub fn recorded() -> usize {
     RECORDED.get()
 }
 
-/// The leading partial rows of `work` that `groups` KV-head groups split into its parts: graphs
+/// The leading partial rows of `work` that `groups` KV-head groups split into `parts`: graphs
 /// narrower than the pool share the pool's scratch, since one graph replays at a time.
-fn partials(work: &Buffers, groups: usize, dim: usize) -> Result<Partials<'_>> {
+fn partials(work: &Buffers, groups: usize, parts: usize, dim: usize) -> Result<Partials<'_>> {
     let rows = groups
-        .checked_mul(work.parts * GROUPED_ROWS)
+        .checked_mul(parts * GROUPED_ROWS)
         .ok_or_else(|| Error::invalid("lane attention partial overflow"))?;
     let elements = rows
         .checked_mul(dim)
@@ -205,7 +231,7 @@ impl BatchBuilder<'_> {
             || !self
                 .lanes_attention
                 .as_ref()
-                .is_some_and(|work| work.0.contains_key(&(query_heads, head_dim)))
+                .is_some_and(|work| work.covers(query_heads, head_dim))
         {
             return Ok(false);
         }
@@ -274,11 +300,11 @@ impl BatchBuilder<'_> {
         if cache.rows().is_none() {
             return Err(error("pooled attention cache layout"));
         }
-        let work = self
+        let (work, parts) = self
             .lanes_attention
             .as_deref()
-            .and_then(|work| work.0.get(&(query_heads, head_dim)))
-            .ok_or_else(|| error("pooled attention scratch"))?;
+            .ok_or_else(|| error("pooled attention scratch"))?
+            .split(query_heads, head_dim, lanes)?;
         let attention = &self.weights.kernels.attention;
         let recording = scope;
         let table_rows = table.rows;
@@ -316,13 +342,13 @@ impl BatchBuilder<'_> {
                 window: i32::try_from(window.unwrap_or(0)).map_err(error)?,
                 block: KV_BLOCK_TOKENS,
             },
-            parts: work.parts,
+            parts,
             lanes,
             per_lane,
             table_rows,
             table_group,
         };
-        let partials = partials(work, lanes * kv_heads, head_dim)?;
+        let partials = partials(work, lanes * kv_heads, parts, head_dim)?;
         let decode_bf16 = arena.activation_bf16(node.outputs[0]).is_ok();
         let decode = if decode_bf16 {
             LanesDecode::Bf16(DecodeBf16Buffers {
