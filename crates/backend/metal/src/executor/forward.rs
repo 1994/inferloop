@@ -63,7 +63,7 @@ pub(super) struct ForwardNode {
 }
 struct NodeDispatch {
     dispatch: Dispatch,
-    output: Buffer,
+    pub(super) output: Buffer,
     /// What the launch writes: its output (unless the shared dummy) and the node's state.
     writes: Box<[Access]>,
 }
@@ -830,7 +830,7 @@ fn attention_dispatch(
 }
 
 /// Threadgroups and their width for a norm over `group`-wide slices of a `width`-wide row.
-fn norm_groups(width: u32, group: u32) -> (u32, u64) {
+pub(super) fn norm_groups(width: u32, group: u32) -> (u32, u64) {
     let threads = u64::from(group)
         .next_multiple_of(SIMD_LANES)
         .clamp(SIMD_LANES, NORM_MAX_THREADS);
@@ -839,7 +839,7 @@ fn norm_groups(width: u32, group: u32) -> (u32, u64) {
 
 /// The vectorized GEMV for the weight's storage when rows are 16-byte aligned; otherwise the
 /// scalar SIMD-row kernel.
-fn linear(args: LinearArgs) -> Result<(Pipeline, Vec<u32>, u32, u64)> {
+pub(super) fn linear(args: LinearArgs) -> Result<(Pipeline, Vec<u32>, u32, u64)> {
     let encoding = StorageEncoding::unpack(args.encodings, 1)?;
     if encoding.is_dense() && !args.inputs.is_multiple_of(GEMV_VECTOR) {
         return Ok((Pipeline::Linear, args.words().into(), args.outputs, 0));

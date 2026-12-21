@@ -25,6 +25,7 @@ sha2.workspace = true
 block.workspace = true
 infer-gpu-api.workspace = true
 infer-executor.workspace = true
+infer-speculation.workspace = true
 half.workspace = true
 metal.workspace = true
 objc.workspace = true

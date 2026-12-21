@@ -1,5 +1,6 @@
 use super::hazards::Hazards;
 use super::pass::StepTables;
+use super::speculation::MetalMtpDraft;
 use super::state::fixed_device_bytes;
 use super::timing::DeviceTimer;
 use super::{MetalBackend, MetalConfig, MetalDevice, MetalStepBackend, bytes};
@@ -174,7 +175,7 @@ fn preflight(
     Ok(())
 }
 /// The encoding Metal keeps `weight` in: its stored one, decoded by the kernels that read it.
-fn storage_encoding(weight: &DeviceWeight, slot: &str) -> Result<StorageEncoding> {
+pub(super) fn storage_encoding(weight: &DeviceWeight, slot: &str) -> Result<StorageEncoding> {
     match weight {
         DeviceWeight::Float { data } => dense_encoding(data.dtype),
         DeviceWeight::GroupedInt { format, .. } => Ok(StorageEncoding::Grouped(*format)),
@@ -196,6 +197,10 @@ fn identity(model: &ModelIr, payload: &str, config: &MetalConfig) -> Result<Stri
     }
     digest.update(b"fast-math=false;compute=f32;native-weights;layer-major-v1;kv=");
     digest.update(config.kv_cache.label().as_bytes());
+    if config.mtp_depth > 0 {
+        digest.update(b";mtp=");
+        digest.update(config.mtp_depth.to_string().as_bytes());
+    }
     digest.update(serde_json::to_vec(model).map_err(|e| Error::invalid(e.to_string()))?);
     digest.update(payload.as_bytes());
     Ok(format!(
@@ -245,6 +250,11 @@ impl MetalBackend {
             .map(|(slot, buffer)| (slots[slot.as_str()], buffer))
             .collect();
         let identity = identity(&model, &loaded.payload_fingerprint, &config)?;
+        if config.mtp_depth > 0 {
+            return Err(Error::unsupported(
+                "MTP draft loading requires a quantized package checkpoint",
+            ));
+        }
         Self::assemble(
             model,
             graph,
@@ -258,6 +268,7 @@ impl MetalBackend {
             },
             None,
             config,
+            None,
         )
     }
 
@@ -358,7 +369,9 @@ impl MetalBackend {
         resident.expert_scales = expert_scales(&gpu, &graph, package, &mut digest)?;
         resident.identity = identity(&model, &lower_hex(&digest.finalize()), &config)?;
         let ple_table = package.ple_table.take();
-        Self::assemble(model, graph, gpu, resident, ple_table, config)
+        let mtp =
+            MetalMtpDraft::load(&gpu, package, &model, &graph, &resident, &config)?.map(Box::new);
+        Self::assemble(model, graph, gpu, resident, ple_table, config, mtp)
     }
 
     /// Construct from caller-owned F32 tensors and a provider-built dataflow graph;
@@ -390,8 +403,13 @@ impl MetalBackend {
                     .ok_or_else(|| Error::invalid("weight size overflow"))
             })?;
         preflight(&gpu, &graph, resident, &config)?;
+        if config.mtp_depth > 0 {
+            return Err(Error::unsupported(
+                "MTP draft loading requires a quantized package checkpoint",
+            ));
+        }
         let weights = upload_host(&gpu, &model, &graph, weights, &config)?;
-        Self::assemble(model, graph, gpu, weights, ple_table, config)
+        Self::assemble(model, graph, gpu, weights, ple_table, config, None)
     }
 
     pub(super) fn assemble(
@@ -401,6 +419,7 @@ impl MetalBackend {
         mut weights: ResidentWeights,
         ple_table: Option<PleHostTable>,
         config: MetalConfig,
+        mtp: Option<Box<MetalMtpDraft>>,
     ) -> Result<Self> {
         bank_experts(&gpu, &graph, &mut weights)?;
         preflight(&gpu, &graph, weights.plan.resident_bytes, &config)?;
@@ -420,7 +439,9 @@ impl MetalBackend {
             scratch_bytes,
             greedy.raw().length(),
             config.prefix_cache_bytes,
-        )?;
+        )?
+        .checked_add(mtp.as_deref().map_or(0, MetalMtpDraft::resident_bytes))
+        .ok_or_else(|| Error::invalid("Metal fixed device bytes overflow"))?;
         let arena_config = StateArenaConfig {
             block_size: config.block_size,
             memory_bytes: config.memory_bytes,
@@ -477,6 +498,7 @@ impl MetalBackend {
             forward_nodes: vec![],
             compile_report: None,
             kernel_dispatches: Vec::new(),
+            mtp,
         };
         let mut backend = Self {
             executor: Executor::new(
@@ -634,7 +656,7 @@ fn dense_encoding(dtype: TensorDtype) -> Result<StorageEncoding> {
 
 /// Upload one stored payload in `chunk`-byte writes: mapped bytes directly, gathered views and
 /// grouped-integer blocks through one owned read whose size the plan records as staging.
-fn upload_weight(
+pub(super) fn upload_weight(
     gpu: &MetalDevice,
     package: &mut QuantizedPackage,
     data: &WeightSource,
@@ -661,7 +683,7 @@ fn upload_weight(
 }
 
 /// Allocate a resident buffer and fill it in `chunk`-byte writes.
-fn upload_bytes(
+pub(super) fn upload_bytes(
     gpu: &MetalDevice,
     bytes: &[u8],
     chunk: usize,
@@ -677,7 +699,7 @@ fn upload_bytes(
 
 /// Bytes one weight occupies on the device: its stored payload, or for MLX affine weights the
 /// repacked groups (an F32 scale and bias beside each group's codes).
-fn resident_size(weight: &DeviceWeight) -> Result<u64> {
+pub(super) fn resident_size(weight: &DeviceWeight) -> Result<u64> {
     let DeviceWeight::MlxAffine { data, format, .. } = weight else {
         return Ok(weight.data().bytes);
     };
@@ -699,7 +721,7 @@ fn resident_size(weight: &DeviceWeight) -> Result<u64> {
 
 /// Repack an MLX affine weight as the Metal kernels read it: per row, per group, the F32 scale,
 /// the F32 bias, then the group's codes exactly as MLX packed them.
-fn affine_blocks(
+pub(super) fn affine_blocks(
     package: &QuantizedPackage,
     weight: &DeviceWeight,
     format: AffineFormat,

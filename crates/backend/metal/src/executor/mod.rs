@@ -11,6 +11,7 @@ mod pass;
 mod prefix;
 mod provider;
 mod setup;
+mod speculation;
 mod state;
 mod submission;
 mod timing;
@@ -78,6 +79,9 @@ pub struct MetalConfig {
     /// Device time measured per step; node mode times every dataflow node of sampled steps.
     #[serde(default)]
     pub device_timing: DeviceTimingConfig,
+    /// Draft candidates proposed per decode step via the checkpoint's MTP head (zero disables).
+    #[serde(default)]
+    pub mtp_depth: usize,
 }
 const fn default_kv_cache() -> KvCacheEncoding {
     KvCacheEncoding::F32
@@ -102,6 +106,7 @@ impl Default for MetalConfig {
             upload_staging_bytes: default_staging_bytes(),
             kv_cache: default_kv_cache(),
             device_timing: DeviceTimingConfig::default(),
+            mtp_depth: 0,
         }
     }
 }
@@ -160,6 +165,8 @@ pub struct MetalStepBackend {
     timer: timing::DeviceTimer,
     /// Reused access record of a concurrent pass, kept between steps for its capacity.
     hazards: hazards::Hazards,
+    /// Optional 1-layer multi-token prediction draft head sharing target embeddings and head.
+    mtp: Option<Box<speculation::MetalMtpDraft>>,
 }
 pub struct MetalBackend {
     executor: Executor<MetalDevice, MetalStepBackend>,

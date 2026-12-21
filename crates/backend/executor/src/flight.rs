@@ -41,6 +41,7 @@ pub struct StepTicket<D: Device> {
     done: bool,
     pending_cache: Vec<PendingPrefix<D::Buffer>>,
     device_timing: Option<DeviceTimingSample>,
+    ready_outputs: Option<Vec<TaskOutput>>,
 }
 
 impl<D: Device> StepTicket<D> {
@@ -246,6 +247,45 @@ impl StepFlight {
             done: false,
             pending_cache,
             device_timing: None,
+            ready_outputs: None,
+        })
+    }
+
+    /// Commit a step whose outputs were already computed synchronously (such as a speculative
+    /// propose+verify step), preserving flight ownership, busy tracking, and double-poll safety.
+    ///
+    /// # Errors
+    /// Rejects a busy flight.
+    pub fn commit_ready<D: Device>(
+        &mut self,
+        step: StepId,
+        states: impl IntoIterator<Item = StateId>,
+        tokens_executed: u64,
+        dispatches: usize,
+        outputs: Vec<TaskOutput>,
+        fence: D::Fence,
+    ) -> Result<StepTicket<D>> {
+        if self.busy.is_some() {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "execution scratch is in flight",
+            ));
+        }
+        self.tokens_executed += tokens_executed;
+        self.busy = Some(step);
+        self.inflight_states.clear();
+        self.inflight_states.extend(states);
+        Ok(StepTicket {
+            owner: self.owner,
+            fence,
+            step,
+            tasks: Vec::new(),
+            submitted: Instant::now(),
+            dispatches,
+            done: false,
+            pending_cache: Vec::new(),
+            device_timing: None,
+            ready_outputs: Some(outputs),
         })
     }
 
@@ -271,6 +311,19 @@ impl StepFlight {
         } = poll;
         if ticket.owner != self.owner || ticket.done || self.busy != Some(ticket.step) {
             return Err(Error::invariant("ticket ownership mismatch"));
+        }
+        if let Some(outputs) = ticket.ready_outputs.take() {
+            self.busy = None;
+            self.inflight_states.clear();
+            ticket.done = true;
+            let completed = CompletedStep {
+                step: ticket.step,
+                tasks: &ticket.tasks,
+                dispatches: ticket.dispatches,
+                submitted: ticket.submitted,
+            };
+            ticket.device_timing = on_complete(&ticket.fence, completed)?;
+            return Ok(Some(outputs));
         }
         match device.poll(&ticket.fence) {
             Ok(FenceStatus::Pending) => return Ok(None),

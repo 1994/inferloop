@@ -1,4 +1,5 @@
 //! State responsibilities.
+use super::speculation::MetalMtpDraft;
 use super::{MetalBackend, MetalDevice, MetalKernels, Sequence};
 use crate::constants::F32_BYTES_U64;
 use infer_core::{Error, ErrorCode, Result, StateId};
@@ -57,7 +58,11 @@ impl MetalBackend {
         }
         self.executor
             .arena
-            .fork_sequence(&self.executor.device, source, target, capacity)
+            .fork_sequence(&self.executor.device, source, target, capacity)?;
+        if let Some(mtp) = self.executor.backend.mtp.as_mut() {
+            mtp.fork_state(source, target, capacity)?;
+        }
+        Ok(())
     }
     pub(super) fn base_bytes(&self) -> Result<u64> {
         fixed_device_bytes(
@@ -69,6 +74,15 @@ impl MetalBackend {
         .checked_add(
             self.executor.arena.kv_block_bytes() * self.executor.arena.kv_capacity() as u64,
         )
+        .and_then(|total| {
+            total.checked_add(
+                self.executor
+                    .backend
+                    .mtp
+                    .as_deref()
+                    .map_or(0, MetalMtpDraft::resident_bytes),
+            )
+        })
         .ok_or_else(|| Error::invalid("Metal base budget overflow"))
     }
     pub(super) fn state_bytes(&self, capacity: usize, readout: OutputReadout) -> Result<u64> {

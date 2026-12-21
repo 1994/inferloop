@@ -185,7 +185,7 @@ impl MetalBackend {
     }
 
     /// Writes one pass's row, run, page and state-address tables into the step arena.
-    fn pass_tables(&mut self, runs: &[PassRun<'_>]) -> Result<PassTables> {
+    pub(super) fn pass_tables(&mut self, runs: &[PassRun<'_>]) -> Result<PassTables> {
         let single = runs.len() == 1;
         let mut words = take(&mut self.executor.backend.table_scratch);
         let mut bases = Vec::with_capacity(runs.len());
@@ -308,6 +308,27 @@ impl MetalBackend {
         step: &StepPlan,
         runs: &[PassRun<'_>],
     ) -> Result<usize> {
+        self.encode_pass_with_mode(command, program, step, runs, false)
+    }
+
+    pub(super) fn encode_pass_all_heads(
+        &mut self,
+        command: &metal::CommandBufferRef,
+        program: &ExecutionProgram,
+        step: &StepPlan,
+        runs: &[PassRun<'_>],
+    ) -> Result<usize> {
+        self.encode_pass_with_mode(command, program, step, runs, true)
+    }
+
+    fn encode_pass_with_mode(
+        &mut self,
+        command: &metal::CommandBufferRef,
+        program: &ExecutionProgram,
+        step: &StepPlan,
+        runs: &[PassRun<'_>],
+        all_head_rows: bool,
+    ) -> Result<usize> {
         let single = runs.len() == 1;
         let encoder_batch = self.executor.model.backbone == BackboneKind::Encoder;
         if !single && !encoder_batch && runs.iter().any(|run| run.chunk.len() != 1) {
@@ -355,7 +376,7 @@ impl MetalBackend {
             };
             let span = prepared
                 .head
-                .filter(|_| single)
+                .filter(|_| single && !all_head_rows)
                 .map_or(full, |head| RowSpan {
                     rows: 1,
                     first_row: match head {

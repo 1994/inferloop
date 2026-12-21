@@ -40,7 +40,7 @@
       "benches": 0,
       "src_inline": 0,
       "src_near": 25,
-      "tests": 35
+      "tests": 37
     },
     "diagnostics/diagnose": {
       "benches": 0,
@@ -301,11 +301,11 @@
     }
   ],
   "totals": {
-    "all": 2197,
+    "all": 2199,
     "benches": 0,
     "src": 1619,
     "src_inline": 0,
     "src_near": 1619,
-    "tests": 578
+    "tests": 580
   }
 }

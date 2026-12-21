@@ -1,4 +1,5 @@
 //! Setup responsibilities.
+use super::speculation::MetalMtpDraft;
 use super::{MetalBackend, loading};
 use infer_core::{Error, ErrorCode, Result};
 
@@ -12,6 +13,14 @@ impl MetalBackend {
                 "fork Metal executor after completion",
             ));
         }
+        let mtp = self
+            .executor
+            .backend
+            .mtp
+            .as_deref()
+            .map(MetalMtpDraft::fresh)
+            .transpose()?
+            .map(Box::new);
         Self::assemble(
             self.executor.model.clone(),
             self.executor.graph.clone(),
@@ -25,6 +34,7 @@ impl MetalBackend {
             },
             self.executor.backend.ple_table.clone(),
             self.executor.backend.config.clone(),
+            mtp,
         )
     }
 }
