@@ -1,4 +1,5 @@
 mod completion;
+mod speculation;
 use super::*;
 use crate::checkpoint::validate_saved_sequence;
 use infer_backend_conformance::host_device::{HostBuffer, HostDevice};

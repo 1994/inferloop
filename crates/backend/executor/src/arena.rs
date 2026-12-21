@@ -554,6 +554,7 @@ impl<D: IdleBufferIo> StateArena<D> {
             token_buffer: Self::zero_f32(device, capacity)?,
             table_mirror,
             pending_prefix: None,
+            speculation: None,
         })
     }
 
@@ -799,6 +800,9 @@ impl<D: IdleBufferIo> StateArena<D> {
         sequence.blocks.clear();
         sequence.tokens.clear();
         sequence.pending_prefix = None;
+        if let Some(spec) = sequence.speculation.as_mut() {
+            spec.reset();
+        }
         sequence.table_mirror.fill(u32::MAX);
         device.write_u32_idle(&sequence.page_table, 0, &sequence.table_mirror)?;
         for buffer in sequence
@@ -850,6 +854,9 @@ impl<D: IdleBufferIo> StateArena<D> {
         sequence.tokens.clone_from(&cached.tokens);
         sequence.blocks.clone_from(&cached.blocks);
         sequence.pending_prefix = Some(cached);
+        if let Some(spec) = sequence.speculation.as_mut() {
+            spec.reset();
+        }
         self.update_table(device, id)?;
         self.prefix_hits = self.prefix_hits.saturating_add(1);
         Ok(self.sequence(id).map_or(0, |s| s.tokens.len()))

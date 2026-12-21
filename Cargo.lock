@@ -1828,6 +1828,7 @@ dependencies = [
  "infer-core",
  "infer-gpu-api",
  "infer-ir",
+ "infer-speculation",
  "infer-state",
  "serde",
 ]

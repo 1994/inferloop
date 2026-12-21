@@ -9,6 +9,7 @@ mod kv;
 mod probes;
 mod readout;
 mod sequence;
+mod speculation;
 #[cfg(test)]
 mod tests;
 
@@ -30,3 +31,4 @@ pub use readout::{
     COMPLETION_POOL_SIZE, GREEDY_WORDS, MAX_TICKET_TASKS, OutputPool, ReadoutTask, greedy_readout,
 };
 pub use sequence::{CachedPrefix, PendingPrefix, SequenceState};
+pub use speculation::{SpeculationSession, committed_len_after_verify, unaccepted_tail};

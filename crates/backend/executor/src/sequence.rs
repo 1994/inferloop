@@ -1,4 +1,5 @@
 //! Per-sequence physical state and the prefix snapshot it may shadow.
+use crate::SpeculationSession;
 use infer_core::{SessionId, TensorId};
 use infer_gpu_api::DeviceBuffer;
 use infer_ir::{ModelOutput, OutputReadout};
@@ -56,4 +57,5 @@ pub struct SequenceState<B: DeviceBuffer> {
     pub token_buffer: B,
     pub table_mirror: Vec<u32>,
     pub pending_prefix: Option<CachedPrefix<B>>,
+    pub speculation: Option<SpeculationSession>,
 }
