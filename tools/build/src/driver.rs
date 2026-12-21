@@ -183,6 +183,10 @@ pub struct TargetBuildOptions {
     pub jobs: Option<usize>,
     /// CUDA fatbin architecture selection (`all` by default).
     pub cuda_arch: CudaArch,
+    /// Optional Cargo package name (`infer-cli` by default).
+    pub package: Option<String>,
+    /// Optional Cargo example binary name to compile.
+    pub example: Option<String>,
     /// Print resolved environment and Cargo command without executing Cargo.
     pub dry_run: bool,
     /// Additional flags forwarded to Cargo.
@@ -197,6 +201,8 @@ impl Default for TargetBuildOptions {
             profile: BuildProfile::Release,
             jobs: None,
             cuda_arch: CudaArch::All,
+            package: None,
+            example: None,
             dry_run: false,
             extra_args: Vec::new(),
         }
@@ -309,8 +315,8 @@ pub fn prepare_target_invocation(
             profile: options.profile.clone(),
             jobs: options.jobs,
             cuda_arch: options.cuda_arch.clone(),
-            package: None,
-            example: None,
+            package: options.package.clone(),
+            example: options.example.clone(),
             dry_run: options.dry_run,
             extra_args: options.extra_args.clone(),
         };
@@ -327,6 +333,8 @@ pub fn prepare_target_invocation(
     let mut prep = collect_target_checks(&plan, host, use_zig, probe)?;
     options.cuda_arch.apply_env(&plan, &mut prep.env_updates)?;
 
+    let package = options.package.as_deref().unwrap_or(DEFAULT_PACKAGE);
+    let example = options.example.as_deref();
     let cargo = probe.env("CARGO").unwrap_or_else(|| "cargo".to_owned());
     let subcommand = if use_zig { "zigbuild" } else { "build" };
     let cargo_target = if use_zig {
@@ -337,14 +345,14 @@ pub fn prepare_target_invocation(
     let mut args = base_cargo_args(
         subcommand,
         Some(cargo_target),
-        DEFAULT_PACKAGE,
-        None,
+        package,
+        example,
         &plan,
         &options.profile,
         options.jobs,
     );
     args.extend(options.extra_args.iter().cloned());
-    let binary_path = expected_binary_path(Some(plan.target), None, &options.profile, probe);
+    let binary_path = expected_binary_path(Some(plan.target), example, &options.profile, probe);
     let linker = if use_zig { "zigbuild" } else { "native" };
     let mut summary = format!(
         "target={} backend={} features={} profile={} linker={linker}",
@@ -385,8 +393,9 @@ fn collect_target_checks(
         ("INFER_PACKAGE_TARGET".to_owned(), plan.zig_target.clone()),
     ];
     let mut checks = Vec::new();
-    let needs_native_probe =
-        plan.target == host || (plan.backend == BACKEND_METAL && host.ends_with("-apple-darwin"));
+    let needs_native_probe = plan.target == host
+        || (plan.backend == BACKEND_METAL && host.ends_with("-apple-darwin"))
+        || (plan.backend == BACKEND_CUDA && host.contains("-linux-"));
     if needs_native_probe {
         let native = prepare_native(plan, probe);
         for (key, value) in native.env_updates {
@@ -526,8 +535,9 @@ fn gather_env_checks(
     probe: &dyn Probe,
 ) -> Vec<CheckEntry> {
     let mut checks = Vec::new();
-    let probe_native =
-        plan.target == host || (plan.backend == BACKEND_METAL && host.ends_with("-apple-darwin"));
+    let probe_native = plan.target == host
+        || (plan.backend == BACKEND_METAL && host.ends_with("-apple-darwin"))
+        || (plan.backend == BACKEND_CUDA && host.contains("-linux-"));
     if probe_native {
         checks.extend(prepare_native(plan, probe).checks);
     } else if plan.backend == BACKEND_METAL {

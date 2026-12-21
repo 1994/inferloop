@@ -51,6 +51,7 @@ fn main() -> BuildResult<()> {
         "CUDA_TOOLKIT_PATH",
         "CUDA_HOME",
         "CUDA_PATH",
+        "CUDA_TOOLKIT_TARGET_DIR",
         "CONDA_PREFIX",
         "CUDAHOSTCXX",
         "INFER_CUDA_HOST_COMPILER",
@@ -71,19 +72,21 @@ fn main() -> BuildResult<()> {
     let (generator, make_program) = select_build_generator()?;
     let python = find_python(&manifest_dir)?;
     let nvcc = find_nvcc()?;
+    let cuda_include = find_cuda_include_dir(&nvcc);
 
     let build_dir = out_dir.join("cmake-build");
     reset_if_generator_changed(&build_dir, generator)?;
-    configure_cmake(
-        &cmake,
+    configure_cmake(&CmakeBuild {
+        cmake: &cmake,
         generator,
-        &make_program,
-        &nvcc,
-        &python,
-        &manifest_dir,
-        &build_dir,
-        &out_dir,
-    )?;
+        make_program: &make_program,
+        nvcc: &nvcc,
+        cuda_include: cuda_include.as_deref(),
+        python: &python,
+        source_dir: &manifest_dir,
+        build_dir: &build_dir,
+        out_dir: &out_dir,
+    })?;
     build_cmake(&cmake, generator, &build_dir)?;
     emit_fatbin_digests(&build_dir, &out_dir)
 }
@@ -198,29 +201,39 @@ fn reset_if_generator_changed(build_dir: &Path, generator: &str) -> BuildResult<
     Ok(())
 }
 
-fn configure_cmake(
-    cmake: &Path,
-    generator: &str,
-    make_program: &Path,
-    nvcc: &Path,
-    python: &Path,
-    source_dir: &Path,
-    build_dir: &Path,
-    out_dir: &Path,
-) -> BuildResult<()> {
+struct CmakeBuild<'a> {
+    cmake: &'a Path,
+    generator: &'a str,
+    make_program: &'a Path,
+    nvcc: &'a Path,
+    cuda_include: Option<&'a Path>,
+    python: &'a Path,
+    source_dir: &'a Path,
+    build_dir: &'a Path,
+    out_dir: &'a Path,
+}
+
+fn configure_cmake(cfg: &CmakeBuild<'_>) -> BuildResult<()> {
     let (arch_mode, arch) = resolve_arch_settings()?;
     let host_compiler = env::var("INFER_CUDA_HOST_COMPILER").unwrap_or_default();
-    let mut cmd = Command::new(cmake);
+    let cuda_include = cfg
+        .cuda_include
+        .map_or_else(String::new, |path| path.display().to_string());
+    let mut cmd = Command::new(cfg.cmake);
     cmd.arg("-S")
-        .arg(source_dir)
+        .arg(cfg.source_dir)
         .arg("-B")
-        .arg(build_dir)
+        .arg(cfg.build_dir)
         .arg("-G")
-        .arg(generator)
-        .arg(format!("-DCMAKE_MAKE_PROGRAM={}", make_program.display()))
-        .arg(format!("-DINFER_NVCC={}", nvcc.display()))
-        .arg(format!("-DINFER_PYTHON={}", python.display()))
-        .arg(format!("-DINFER_FATBIN_OUT_DIR={}", out_dir.display()))
+        .arg(cfg.generator)
+        .arg(format!(
+            "-DCMAKE_MAKE_PROGRAM={}",
+            cfg.make_program.display()
+        ))
+        .arg(format!("-DINFER_NVCC={}", cfg.nvcc.display()))
+        .arg(format!("-DINFER_CUDA_INCLUDE_DIR={cuda_include}"))
+        .arg(format!("-DINFER_PYTHON={}", cfg.python.display()))
+        .arg(format!("-DINFER_FATBIN_OUT_DIR={}", cfg.out_dir.display()))
         .arg(format!("-DINFER_CUDA_ARCH_MODE={arch_mode}"))
         // Always pass cache strings so switching back to native/release clears stale entries.
         .arg(format!("-DINFER_CUDA_ARCH={arch}"))
@@ -233,6 +246,62 @@ fn configure_cmake(
         ));
     }
     run_checked(&mut cmd, "CMake configure for infer-cuda-kernels")
+}
+
+fn find_cuda_include_dir(nvcc: &Path) -> Option<PathBuf> {
+    let mut roots = Vec::new();
+    for var in ["CUDA_TOOLKIT_PATH", "CUDA_HOME", "CUDA_PATH"] {
+        if let Some(root) = env::var_os(var).filter(|val| !val.is_empty()) {
+            push_unique(&mut roots, PathBuf::from(root));
+        }
+    }
+    if let Ok(real) = fs::canonicalize(nvcc)
+        && let Some(root) = real.parent().and_then(Path::parent)
+    {
+        push_unique(&mut roots, root.to_path_buf());
+    }
+    if let Some(root) = nvcc.parent().and_then(Path::parent) {
+        push_unique(&mut roots, root.to_path_buf());
+    }
+    if let Some(conda) = env::var_os("CONDA_PREFIX").filter(|val| !val.is_empty()) {
+        push_unique(&mut roots, PathBuf::from(conda));
+    }
+    for root in ["/usr/local/cuda", "/opt/cuda", "/usr/lib/cuda"] {
+        push_unique(&mut roots, PathBuf::from(root));
+    }
+    for nvcc_path in versioned_cuda_nvccs() {
+        if let Some(root) = nvcc_path.parent().and_then(Path::parent) {
+            push_unique(&mut roots, root.to_path_buf());
+        }
+    }
+
+    let explicit_target = env::var("CUDA_TOOLKIT_TARGET_DIR")
+        .ok()
+        .filter(|val| !val.trim().is_empty());
+    let arch_targets: &[&str] = if env::consts::ARCH == "aarch64" {
+        &["sbsa-linux", "aarch64-linux", "x86_64-linux"]
+    } else {
+        &["x86_64-linux", "sbsa-linux", "aarch64-linux"]
+    };
+    for root in roots {
+        if let Some(target) = &explicit_target {
+            let dir = root.join("targets").join(target.trim()).join("include");
+            if is_file(&dir.join("cuda.h")) {
+                return Some(dir);
+            }
+        }
+        let primary = root.join("include");
+        if is_file(&primary.join("cuda.h")) {
+            return Some(primary);
+        }
+        for target in arch_targets {
+            let dir = root.join("targets").join(target).join("include");
+            if is_file(&dir.join("cuda.h")) {
+                return Some(dir);
+            }
+        }
+    }
+    None
 }
 
 fn build_cmake(cmake: &Path, generator: &str, build_dir: &Path) -> BuildResult<()> {

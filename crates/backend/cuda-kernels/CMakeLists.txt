@@ -9,6 +9,7 @@ set(INFER_CUTLASS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cutlass")
 set(INFER_NVCC_COMPILE_SCRIPT "${INFER_REPO_ROOT}/tools/cuda/nvcc_compile.py")
 
 set(INFER_NVCC "" CACHE FILEPATH "Path to the NVIDIA nvcc compiler driver")
+set(INFER_CUDA_INCLUDE_DIR "" CACHE PATH "Optional CUDA Toolkit include directory containing cuda.h")
 set(INFER_PYTHON "" CACHE FILEPATH "Path to the Python 3 interpreter")
 set(INFER_FATBIN_OUT_DIR "${CMAKE_BINARY_DIR}/fatbins" CACHE PATH "Output directory for .fatbin artifacts")
 set(INFER_CUDA_ARCH_MODE "release" CACHE STRING "Build preset mode: release (multi-arch) or dev (single native SM)")
@@ -29,6 +30,38 @@ endif()
 if(NOT INFER_PYTHON)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     set(INFER_PYTHON "${Python3_EXECUTABLE}")
+endif()
+
+if(NOT INFER_CUDA_INCLUDE_DIR)
+    get_filename_component(_infer_nvcc_bin_dir "${INFER_NVCC}" DIRECTORY)
+    get_filename_component(_infer_nvcc_root "${_infer_nvcc_bin_dir}" DIRECTORY)
+    set(_infer_cuda_roots "")
+    foreach(_env_var CUDA_TOOLKIT_PATH CUDA_HOME CUDA_PATH CONDA_PREFIX)
+        if(DEFINED ENV{${_env_var}} AND NOT "$ENV{${_env_var}}" STREQUAL "")
+            list(APPEND _infer_cuda_roots "$ENV{${_env_var}}")
+        endif()
+    endforeach()
+    list(APPEND _infer_cuda_roots "${_infer_nvcc_root}")
+    set(_infer_cuda_subdirs "include" "targets/x86_64-linux/include" "targets/sbsa-linux/include" "targets/aarch64-linux/include")
+    if(DEFINED ENV{CUDA_TOOLKIT_TARGET_DIR} AND NOT "$ENV{CUDA_TOOLKIT_TARGET_DIR}" STREQUAL "")
+        list(PREPEND _infer_cuda_subdirs "targets/$ENV{CUDA_TOOLKIT_TARGET_DIR}/include")
+    endif()
+    foreach(_root IN LISTS _infer_cuda_roots)
+        foreach(_sub IN LISTS _infer_cuda_subdirs)
+            if(EXISTS "${_root}/${_sub}/cuda.h")
+                set(INFER_CUDA_INCLUDE_DIR "${_root}/${_sub}")
+                break()
+            endif()
+        endforeach()
+        if(INFER_CUDA_INCLUDE_DIR)
+            break()
+        endif()
+    endforeach()
+endif()
+set(_infer_cuda_inc_flags "")
+if(INFER_CUDA_INCLUDE_DIR)
+    set(_infer_cuda_inc_flags -isystem "${INFER_CUDA_INCLUDE_DIR}")
+    message(STATUS "infer-cuda-kernels cuda-include=${INFER_CUDA_INCLUDE_DIR}")
 endif()
 set(_infer_launcher_explicit FALSE)
 if(INFER_NVCC_LAUNCHER)
@@ -86,7 +119,7 @@ function(_infer_resolve_host_compiler _out_ccbin_flags)
     endif()
     if(_explicit_cc)
         _infer_try_nvcc_compile(_ok _err
-            "${INFER_NVCC}" --fatbin "-gencode" "arch=compute_90,code=sm_90" "-ccbin" "${_explicit_cc}"
+            "${INFER_NVCC}" --fatbin "-gencode" "arch=compute_90,code=sm_90" "-ccbin" "${_explicit_cc}" ${_infer_cuda_inc_flags}
         )
         if(NOT _ok)
             message(FATAL_ERROR
@@ -100,7 +133,7 @@ function(_infer_resolve_host_compiler _out_ccbin_flags)
     endif()
 
     _infer_try_nvcc_compile(_default_ok _default_err
-        "${INFER_NVCC}" --fatbin "-gencode" "arch=compute_90,code=sm_90"
+        "${INFER_NVCC}" --fatbin "-gencode" "arch=compute_90,code=sm_90" ${_infer_cuda_inc_flags}
     )
     if(_default_ok)
         set(${_out_ccbin_flags} "" PARENT_SCOPE)
@@ -113,7 +146,7 @@ function(_infer_resolve_host_compiler _out_ccbin_flags)
         find_program(_cand_path NAMES "${_cand}")
         if(_cand_path)
             _infer_try_nvcc_compile(_cand_ok _cand_err
-                "${INFER_NVCC}" --fatbin "-gencode" "arch=compute_90,code=sm_90" "-ccbin" "${_cand_path}"
+                "${INFER_NVCC}" --fatbin "-gencode" "arch=compute_90,code=sm_90" "-ccbin" "${_cand_path}" ${_infer_cuda_inc_flags}
             )
             if(_cand_ok)
                 message(STATUS "infer-cuda-kernels host-compiler=${_cand_path} (auto-selected fallback)")
@@ -138,7 +171,7 @@ if(NOT _infer_launcher_explicit)
         find_program(_infer_launcher_cand NAMES "${_launcher_name}")
         if(_infer_launcher_cand)
             _infer_try_nvcc_compile(_launcher_ok _launcher_err
-                "${_infer_launcher_cand}" "${INFER_NVCC}" --fatbin "-gencode" "arch=compute_90,code=sm_90" ${_infer_ccbin_flags}
+                "${_infer_launcher_cand}" "${INFER_NVCC}" --fatbin "-gencode" "arch=compute_90,code=sm_90" ${_infer_ccbin_flags} ${_infer_cuda_inc_flags}
             )
             if(_launcher_ok)
                 set(INFER_NVCC_LAUNCHER "${_infer_launcher_cand}")
@@ -152,7 +185,7 @@ endif()
 
 function(_infer_probe_arch_suffix _sm _out_var)
     _infer_try_nvcc_compile(_probe_ok _probe_err
-        "${INFER_NVCC}" --fatbin "-gencode" "arch=compute_${_sm}a,code=sm_${_sm}a" ${_infer_ccbin_flags}
+        "${INFER_NVCC}" --fatbin "-gencode" "arch=compute_${_sm}a,code=sm_${_sm}a" ${_infer_ccbin_flags} ${_infer_cuda_inc_flags}
     )
     set(${_out_var} "${_probe_ok}" PARENT_SCOPE)
 endfunction()
@@ -164,7 +197,7 @@ _infer_probe_arch_suffix(121 _infer_has_121a)
 
 function(_infer_probe_nvcc_flag _flag _out_var)
     _infer_try_nvcc_compile(_probe_ok _probe_err
-        "${INFER_NVCC}" --fatbin "-gencode" "arch=compute_90,code=sm_90" ${_infer_ccbin_flags} "${_flag}"
+        "${INFER_NVCC}" --fatbin "-gencode" "arch=compute_90,code=sm_90" ${_infer_ccbin_flags} ${_infer_cuda_inc_flags} "${_flag}"
     )
     set(${_out_var} "${_probe_ok}" PARENT_SCOPE)
 endfunction()
@@ -233,6 +266,9 @@ set(_infer_common_nvcc_flags
 )
 if(_infer_ccbin_flags)
     list(APPEND _infer_common_nvcc_flags ${_infer_ccbin_flags})
+endif()
+if(_infer_cuda_inc_flags)
+    list(APPEND _infer_common_nvcc_flags ${_infer_cuda_inc_flags})
 endif()
 if(_infer_has_compress_mode)
     list(APPEND _infer_common_nvcc_flags "--compress-mode=size")

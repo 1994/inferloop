@@ -390,3 +390,87 @@ fn local_build_rejects_cuda_arch_on_macos_metal() {
         .expect_err("cuda-arch on metal");
     assert!(err.contains("--cuda-arch"), "{err}");
 }
+
+#[test]
+fn target_build_linux_cross_arch_cuda_uses_zigbuild_and_host_cuda() {
+    let mut probe = DriverProbe::linux_cuda_ready();
+    probe
+        .files
+        .insert(PathBuf::from("/usr/bin/rustup"), String::new());
+    probe
+        .files
+        .insert(PathBuf::from("/usr/bin/cargo-zigbuild"), String::new());
+    probe
+        .files
+        .insert(PathBuf::from("/usr/bin/zig"), String::new());
+    probe.commands.insert(
+        (
+            "/usr/bin/rustup".to_owned(),
+            vec![
+                "target".to_owned(),
+                "list".to_owned(),
+                "--installed".to_owned(),
+            ],
+        ),
+        Ok(CommandOutput {
+            success: true,
+            stdout: "x86_64-unknown-linux-gnu\naarch64-unknown-linux-gnu\n".to_owned(),
+            stderr: String::new(),
+        }),
+    );
+    probe.commands.insert(
+        (
+            "/usr/bin/cargo-zigbuild".to_owned(),
+            vec!["--version".to_owned()],
+        ),
+        Ok(CommandOutput {
+            success: true,
+            stdout: "cargo-zigbuild 0.23.4\n".to_owned(),
+            stderr: String::new(),
+        }),
+    );
+    probe.commands.insert(
+        ("/usr/bin/zig".to_owned(), vec!["version".to_owned()]),
+        Ok(CommandOutput {
+            success: true,
+            stdout: "0.16.0\n".to_owned(),
+            stderr: String::new(),
+        }),
+    );
+
+    let options = TargetBuildOptions {
+        platform: "linux-cuda".to_owned(),
+        target: "aarch64-unknown-linux-gnu.2.28".to_owned(),
+        cuda_arch: CudaArch::Sm("sm_90a".to_owned()),
+        package: Some("infer-backend-cuda".to_owned()),
+        example: Some("hopper-attention-check".to_owned()),
+        dry_run: true,
+        ..TargetBuildOptions::default()
+    };
+    let (inv, _) =
+        prepare_target_invocation(&options, "x86_64-unknown-linux-gnu", &probe).expect("cross");
+    assert_eq!(inv.args[0], "zigbuild");
+    assert!(inv.args.contains(&"infer-backend-cuda".to_owned()));
+    assert!(inv.args.contains(&"hopper-attention-check".to_owned()));
+    assert_eq!(
+        inv.binary_path,
+        PathBuf::from("target/aarch64-unknown-linux-gnu/release/examples/hopper-attention-check")
+    );
+    let envs: BTreeMap<_, _> = inv.env.into_iter().collect();
+    assert_eq!(
+        envs.get("CUDA_HOME").map(String::as_str),
+        Some("/usr/local/cuda-13.2")
+    );
+    assert_eq!(
+        envs.get("CUDA_TOOLKIT_PATH").map(String::as_str),
+        Some("/usr/local/cuda-13.2")
+    );
+    assert_eq!(
+        envs.get("INFER_CUDA_BUILD_PRESET").map(String::as_str),
+        Some("dev")
+    );
+    assert_eq!(
+        envs.get("INFER_CUDA_ARCH").map(String::as_str),
+        Some("sm_90a")
+    );
+}

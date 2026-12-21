@@ -184,12 +184,46 @@ fn prepare_native_linux_cuda_falls_back_to_clang_when_gcc_is_absent() {
 
     let envs: BTreeMap<_, _> = report.env_updates.into_iter().collect();
     assert!(!envs.contains_key("CUDA_HOME"));
+    assert_eq!(
+        envs.get("CUDA_TOOLKIT_PATH").map(String::as_str),
+        Some("/opt/cuda")
+    );
     assert!(!envs.contains_key("CUDA_NVCC"));
     assert_eq!(
         envs.get("BINDGEN_EXTRA_CLANG_ARGS").map(String::as_str),
         Some("-DFOO=1 -isystem /usr/lib/clang/19/include")
     );
     assert!(!envs.contains_key("LIBCLANG_PATH"));
+}
+
+#[test]
+fn prepare_native_linux_cuda_syncs_cuda_home_and_toolkit_path() {
+    let mut probe = FakeProbe::default();
+    probe
+        .envs
+        .insert("CUDA_TOOLKIT_PATH".to_owned(), "/opt/cuda-12.8".to_owned());
+    probe.add_file(
+        "/opt/cuda-12.8/targets/x86_64-linux/include/cuda.h",
+        "#define CUDA_VERSION 12080\n",
+    );
+    probe.add_file("/opt/cuda-12.8/bin/nvcc", "");
+    probe.add_file("/usr/lib/gcc/x86_64-linux-gnu/12/include/stddef.h", "");
+    probe.ok_cmd(
+        "gcc",
+        &["-print-file-name=include"],
+        "/usr/lib/gcc/x86_64-linux-gnu/12/include\n",
+    );
+    probe.add_fatbin_tools();
+
+    let plan = Plan::new("aarch64-unknown-linux-gnu", "auto").expect("aarch64 plan");
+    let report = prepare_native(&plan, &probe);
+    assert!(!report.has_errors(), "{}", report.format_errors());
+    let envs: BTreeMap<_, _> = report.env_updates.into_iter().collect();
+    assert_eq!(
+        envs.get("CUDA_HOME").map(String::as_str),
+        Some("/opt/cuda-12.8")
+    );
+    assert!(!envs.contains_key("CUDA_TOOLKIT_PATH"));
 }
 
 #[test]

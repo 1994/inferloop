@@ -10,7 +10,7 @@ infer-build: native and cross-platform build driver for infer-cli
 
 USAGE:
   infer-build local-build [--profile <release|dev|NAME>] [--jobs <N>] [--cuda-arch <all|native|sm_XX[a]>] [--package <PKG>] [--example <NAME>] [--dry-run] [-- <cargo-args>...]
-  infer-build build [--platform <auto|linux-cuda|macos-metal>] [--target <TRIPLE[.GLIBC]>] [--profile <NAME>] [--jobs <N>] [--cuda-arch <all|native|sm_XX[a]>] [--dry-run] [-- <cargo-args>...]
+  infer-build build [--platform <auto|linux-cuda|macos-metal>] [--target <TRIPLE[.GLIBC]>] [--profile <NAME>] [--jobs <N>] [--cuda-arch <all|native|sm_XX[a]>] [--package <PKG>] [--example <NAME>] [--dry-run] [-- <cargo-args>...]
   infer-build check-env [--target <TRIPLE[.GLIBC]>] [--platform <auto|linux-cuda|macos-metal>]
   infer-build plan [--target <TRIPLE[.GLIBC]>] [--platform <auto|linux-cuda|macos-metal>]
   infer-build help
@@ -54,6 +54,10 @@ pub enum Command {
         jobs: Option<usize>,
         /// CUDA fatbin architecture selection.
         cuda_arch: CudaArch,
+        /// Optional Cargo package override.
+        package: Option<String>,
+        /// Optional Cargo example binary override.
+        example: Option<String>,
         /// Print plan and command without running Cargo.
         dry_run: bool,
         /// Extra arguments passed through to Cargo.
@@ -142,6 +146,8 @@ where
             profile,
             jobs,
             cuda_arch,
+            package,
+            example,
             dry_run,
             extra_args,
         } => run_target_build(&TargetBuildOptions {
@@ -150,6 +156,8 @@ where
             profile,
             jobs,
             cuda_arch,
+            package,
+            example,
             dry_run,
             extra_args,
         }),
@@ -221,6 +229,8 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     let mut profile = BuildProfile::Release;
     let mut jobs = None;
     let mut cuda_arch = CudaArch::All;
+    let mut package = None;
+    let mut example = None;
     let mut dry_run = false;
     let mut extra_args = Vec::new();
     let mut index = 0;
@@ -243,6 +253,15 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
             "--cuda-arch" => {
                 cuda_arch = CudaArch::parse(next_value(args, &mut index, "--cuda-arch")?)?;
             }
+            "--package" | "-p" => {
+                package = Some(parse_non_empty(next_value(args, &mut index, arg)?, arg)?);
+            }
+            "--example" => {
+                example = Some(parse_non_empty(
+                    next_value(args, &mut index, "--example")?,
+                    "--example",
+                )?);
+            }
             other => {
                 return Err(format!(
                     "unknown flag '{other}' for 'build'; pass Cargo flags after '--' or run 'infer-build --help'"
@@ -258,6 +277,8 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
         profile,
         jobs,
         cuda_arch,
+        package,
+        example,
         dry_run,
         extra_args,
     })

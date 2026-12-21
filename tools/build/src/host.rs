@@ -394,10 +394,7 @@ fn discover_cuda_toolkit(
     for candidate in candidates {
         if let Some(header) = find_cuda_header(&candidate, arch, probe) {
             record_cuda_header_status(&candidate, &header, CheckSeverity::Auto, probe, report);
-            report.env_updates.push((
-                "CUDA_HOME".to_owned(),
-                candidate.to_string_lossy().into_owned(),
-            ));
+            sync_cuda_toolkit_env(&candidate, probe, report);
             return Some(candidate);
         }
     }
@@ -423,11 +420,7 @@ fn validate_explicit_cuda_toolkit(
 ) -> Option<PathBuf> {
     if let Some(header) = find_cuda_header(&root, arch, probe) {
         record_cuda_header_status(&root, &header, CheckSeverity::Ok, probe, report);
-        if var == "CUDA_PATH" {
-            report
-                .env_updates
-                .push(("CUDA_HOME".to_owned(), root.to_string_lossy().into_owned()));
-        }
+        sync_cuda_toolkit_env(&root, probe, report);
         return Some(root);
     }
     report.checks.push(CheckEntry {
@@ -524,6 +517,15 @@ fn cuda_toolkit_candidates(probe: &dyn Probe) -> Vec<PathBuf> {
     candidates
 }
 
+fn sync_cuda_toolkit_env(root: &Path, probe: &dyn Probe, report: &mut NativeReport) {
+    let value = root.to_string_lossy();
+    for var in ["CUDA_HOME", "CUDA_TOOLKIT_PATH"] {
+        if probe.env(var).as_deref() != Some(value.as_ref()) {
+            report.env_updates.push((var.to_owned(), value.to_string()));
+        }
+    }
+}
+
 fn find_cuda_header(root: &Path, arch: &str, probe: &dyn Probe) -> Option<PathBuf> {
     if let Some(target_dir) = probe.env("CUDA_TOOLKIT_TARGET_DIR") {
         let candidate = root.join("targets").join(target_dir).join("include/cuda.h");
@@ -534,9 +536,9 @@ fn find_cuda_header(root: &Path, arch: &str, probe: &dyn Probe) -> Option<PathBu
         return Some(primary);
     }
     let arch_dirs: &[&str] = if arch == "aarch64" {
-        &["sbsa-linux", "aarch64-linux"]
+        &["sbsa-linux", "aarch64-linux", "x86_64-linux"]
     } else {
-        &["x86_64-linux"]
+        &["x86_64-linux", "sbsa-linux", "aarch64-linux"]
     };
     arch_dirs
         .iter()
