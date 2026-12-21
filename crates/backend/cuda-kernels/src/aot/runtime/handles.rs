@@ -204,6 +204,24 @@ pub const fn flashinfer_qsa_image() -> Option<&'static [u8]> {
     None
 }
 
+/// Embedded Hopper `sm_90a` fatbin for `FlashInfer` FA3 paged prefill attention.
+#[must_use]
+pub const fn flashinfer_fa3_sm90a_image() -> Option<&'static [u8]> {
+    #[cfg(all(feature = "fatbin", target_os = "linux"))]
+    return Some(embedded::FLASHINFER_FA3_SM90A);
+    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
+    None
+}
+
+/// Embedded Hopper `sm_90a` fatbin for CUTLASS fused multi-head paged prefill attention.
+#[must_use]
+pub const fn cutlass_fmha_sm90a_image() -> Option<&'static [u8]> {
+    #[cfg(all(feature = "fatbin", target_os = "linux"))]
+    return Some(embedded::CUTLASS_FMHA_SM90A);
+    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
+    None
+}
+
 impl Device {
     /// Load an in-memory CUDA module image (fatbin, cubin, or PTX) for this device.
     /// # Errors

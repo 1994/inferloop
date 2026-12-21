@@ -1,17 +1,18 @@
 use crate::contract::attention::{STACKED_LANE_ROWS, VERIFY_LANES};
 use crate::contract::catalog::{
-    ATTENTION_DECODE_SPLIT_KV, ATTENTION_PREFILL_FLASHINFER_BF16, ATTENTION_PREFILL_FLASHINFER_F16,
+    ATTENTION_DECODE_SPLIT_KV, ATTENTION_PREFILL_CUTLASS_FMHA_SM90A, ATTENTION_PREFILL_FA3_BF16,
+    ATTENTION_PREFILL_FA3_FP8, ATTENTION_PREFILL_FLASHINFER_BF16, ATTENTION_PREFILL_FLASHINFER_F16,
     ATTENTION_VERIFY_GROUPED, CANONICAL_MAX_HEAD_DIM, CELLS, CUTLASS_FMHA_ARTIFACT,
-    ENCODER_ATTENTION_CUTLASS, ENCODER_ATTENTION_NATIVE, KV_PAGE_TOKENS,
-    PROJECTION_FP8_GEMV_NATIVE, QSA_HEAD_DIM, QSA_MAX_QUERY_GROUP, SPARSE_ATTENTION_FLASHINFER_QSA,
-    SPARSE_ATTENTION_PAGED, catalog,
+    CUTLASS_FMHA_SM90A_DIM_PAIRS, ENCODER_ATTENTION_CUTLASS, ENCODER_ATTENTION_NATIVE,
+    FA3_PAGE_TOKENS, KV_PAGE_TOKENS, PROJECTION_FP8_GEMV_NATIVE, QSA_HEAD_DIM, QSA_MAX_QUERY_GROUP,
+    SPARSE_ATTENTION_FLASHINFER_QSA, SPARSE_ATTENTION_PAGED, catalog,
 };
 use crate::contract::encoder::ENCODER_ATTN_BR;
 use crate::contract::target::{Arch, COMPATIBILITY, CompatibilityRow};
 use infer_core::Result;
 use infer_ir::kernel_catalog::{
     ArtifactSet, AttentionConstraints, AttentionGeometry, CellFamily, CellScenario, CellTarget,
-    CudaTarget, KernelCatalog, KernelCell, NumericProfile, Phase, Phases, Rejection,
+    CudaTarget, KernelCatalog, KernelCell, NumericProfile, Phase, Phases, Rejection, ScratchShape,
     SelectionGroup, TargetDevice,
 };
 use infer_ir::{
@@ -461,5 +462,50 @@ fn sparse_attention_resolves_qsa_within_its_limits_and_paged_otherwise() -> Resu
             "{kv:?} {query_heads} {head_dim}"
         );
     }
+    Ok(())
+}
+
+/// Specialized Hopper `sm_90a` FA3 and CUTLASS FMHA cells admit only `sm_90` and quote LSE.
+#[test]
+fn hopper_fa3_and_cutlass_fmha_cells_specialize_on_sm90_and_quote_lse() -> Result<()> {
+    let hopper = CellTarget::cuda_architecture(Arch::Sm90.capability());
+    let ampere = CellTarget::cuda_architecture(Arch::Sm80.capability());
+    let blackwell = CellTarget::cuda_architecture(Arch::Sm120.capability());
+    for cell in [
+        &ATTENTION_PREFILL_FA3_BF16,
+        &ATTENTION_PREFILL_FA3_FP8,
+        &ATTENTION_PREFILL_CUTLASS_FMHA_SM90A,
+    ] {
+        assert!(cell.runs_on(&hopper), "{} on sm_90", cell.id().as_str());
+        assert!(!cell.runs_on(&ampere), "{} on sm_80", cell.id().as_str());
+        assert!(
+            !cell.runs_on(&blackwell),
+            "{} on sm_120",
+            cell.id().as_str()
+        );
+        assert!(
+            cell.device_rejections(&ampere)
+                .iter()
+                .any(|r| matches!(r, Rejection::Architecture { .. })),
+            "{} must reject sm_80 by architecture",
+            cell.id().as_str()
+        );
+    }
+    assert_eq!(FA3_PAGE_TOKENS, &[16, 32]);
+    assert_eq!(
+        CUTLASS_FMHA_SM90A_DIM_PAIRS,
+        &[(64, 64), (128, 128), (192, 128)]
+    );
+    let shape = ScratchShape {
+        query_heads: 16,
+        kv_heads: 2,
+        head_dim: 128,
+        lanes: 64,
+    };
+    let fa2_quote = ATTENTION_PREFILL_FLASHINFER_BF16.scratch().quote(shape)?;
+    let fa3_quote = ATTENTION_PREFILL_FA3_BF16.scratch().quote(shape)?;
+    // LSE adds 64 * 16 * 4 = 4096 bytes in fixed scratch.
+    assert_eq!(fa3_quote.fixed_bytes - fa2_quote.fixed_bytes, 64 * 16 * 4);
+    assert_eq!(fa3_quote.per_token_bytes, fa2_quote.per_token_bytes);
     Ok(())
 }

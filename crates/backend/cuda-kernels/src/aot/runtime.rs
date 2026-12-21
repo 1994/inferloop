@@ -36,8 +36,9 @@ pub use events::{SubmissionFence, SyncEvent, record_event, timing_event};
 pub use half::{bf16, f16};
 pub use handles::{
     CudaEvent, Event, Module, PinnedHostBuffer, combined_attention_image, cutlass_fmha_image,
-    flashinfer_prefill_image, flashinfer_qsa_image, image_preprocess_image, shared_attention_image,
-    simt_attention_image, vector_attention_image,
+    cutlass_fmha_sm90a_image, flashinfer_fa3_sm90a_image, flashinfer_prefill_image,
+    flashinfer_qsa_image, image_preprocess_image, shared_attention_image, simt_attention_image,
+    vector_attention_image,
 };
 pub use launch::{Argument, KernelLaunch, LaunchSpec};
 pub use operation::{Operation, Pending};

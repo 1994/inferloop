@@ -7,9 +7,9 @@ use crate::kernel_source::ops::dense_matvec;
 use crate::kernel_source::runtime::DeviceCopy;
 use crate::kernel_source::runtime::{Allocation, DType, Device as Runtime, Element, Transfers};
 use crate::kernel_source::runtime::{
-    Attribute, combined_attention_image, cutlass_fmha_image, driver_version,
-    flashinfer_prefill_image, flashinfer_qsa_image, shared_attention_image, simt_attention_image,
-    vector_attention_image,
+    Attribute, combined_attention_image, cutlass_fmha_image, cutlass_fmha_sm90a_image,
+    driver_version, flashinfer_fa3_sm90a_image, flashinfer_prefill_image, flashinfer_qsa_image,
+    shared_attention_image, simt_attention_image, vector_attention_image,
 };
 use crate::mlp::Matrix;
 use crate::resident::buffers::{Operand, buffer};
@@ -21,9 +21,9 @@ use cutile::prelude::Tensor;
 use infer_core::{Error as InferError, ErrorCode, Result};
 use infer_cuda_kernels::contract::MatvecGeometry;
 use infer_cuda_kernels::contract::catalog::{
-    COMBINED_ATTENTION_ARTIFACT, CUTLASS_FMHA_ARTIFACT, FLASHINFER_PREFILL_ARTIFACT,
-    FLASHINFER_QSA_ARTIFACT, SHARED_ATTENTION_ARTIFACT, SIMT_ATTENTION_ARTIFACT,
-    VECTOR_ATTENTION_ARTIFACT, catalog,
+    COMBINED_ATTENTION_ARTIFACT, CUTLASS_FMHA_ARTIFACT, CUTLASS_FMHA_SM90A_ARTIFACT,
+    FLASHINFER_FA3_ARTIFACT, FLASHINFER_PREFILL_ARTIFACT, FLASHINFER_QSA_ARTIFACT,
+    SHARED_ATTENTION_ARTIFACT, SIMT_ATTENTION_ARTIFACT, VECTOR_ATTENTION_ARTIFACT, catalog,
 };
 use infer_cuda_kernels::contract::target::{Arch, cuda_compatibility_matrix as contract_matrix};
 use infer_cuda_kernels::contract::{Buffer, Kernels, Width};
@@ -228,6 +228,8 @@ pub fn vendor_availability() -> VendorLibAvailability {
 fn built_artifacts() -> BTreeSet<&'static str> {
     [
         (FLASHINFER_PREFILL_ARTIFACT, flashinfer_prefill_image()),
+        (FLASHINFER_FA3_ARTIFACT, flashinfer_fa3_sm90a_image()),
+        (CUTLASS_FMHA_SM90A_ARTIFACT, cutlass_fmha_sm90a_image()),
         (FLASHINFER_QSA_ARTIFACT, flashinfer_qsa_image()),
         (CUTLASS_FMHA_ARTIFACT, cutlass_fmha_image()),
         (SIMT_ATTENTION_ARTIFACT, simt_attention_image()),

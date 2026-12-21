@@ -9,7 +9,7 @@ use super::attention::{
     STACKED_ROWS, VERIFY_LANES,
 };
 use super::target::{CUDA_11_8, CUDA_12_0, CUDA_12_4, CUDA_12_8};
-use super::target::{FATBIN_SM75, FATBIN_SM80, NATIVE_FP4, NATIVE_FP8};
+use super::target::{FATBIN_SM75, FATBIN_SM80, NATIVE_FP4, NATIVE_FP8, SM90A};
 use infer_core::Result;
 use infer_ir::kernel_catalog::{
     AttentionGeometry, CellFamily, CellGeometry, CellId, CellRequirements, CudaCellRequirements,
@@ -20,6 +20,20 @@ use infer_ir::{KvCacheEncoding, VendorLib};
 
 /// Name of the build artifact holding the `FlashInfer` FA2 prefill kernels.
 pub const FLASHINFER_PREFILL_ARTIFACT: &str = "flashinfer-prefill";
+/// Name of the Hopper `sm_90a` build artifact holding the `FlashInfer` FA3 WGMMA prefill kernels.
+pub const FLASHINFER_FA3_ARTIFACT: &str = "flashinfer-fa3-sm90a";
+/// Name of the Hopper `sm_90a` build artifact holding the CUTLASS WGMMA FMHA kernels.
+pub const CUTLASS_FMHA_SM90A_ARTIFACT: &str = "cutlass-fmha-sm90a";
+/// Paged KV block sizes supported by the Hopper `sm_90a` FA3 prefill kernels.
+pub const FA3_PAGE_TOKENS: &[usize] = &[16, 32];
+/// Head dimensions instantiated by the Hopper `sm_90a` FA3 BF16 prefill kernels.
+pub const FA3_BF16_HEAD_DIMS: &[usize] = &[64, 128, 256];
+/// Head dimensions instantiated by the Hopper `sm_90a` FA3 FP8 prefill kernels.
+pub const FA3_FP8_HEAD_DIMS: &[usize] = &[128, 256];
+/// `(head_dim_qk, head_dim_vo)` pairs instantiated by the Hopper `sm_90a` CUTLASS FMHA kernels.
+pub const CUTLASS_FMHA_SM90A_DIM_PAIRS: &[(usize, usize)] = &[(64, 64), (128, 128), (192, 128)];
+/// Query head dimensions accepted by the Hopper `sm_90a` CUTLASS FMHA cell.
+const CUTLASS_FMHA_SM90A_QK_DIMS: &[usize] = &[64, 128, 192];
 /// Name of the build artifact holding the CUTLASS fused multi-head attention kernels.
 pub const CUTLASS_FMHA_ARTIFACT: &str = "cutlass-fmha";
 /// The head dimension the CUTLASS attention wrappers instantiate.
@@ -101,6 +115,16 @@ const FLASHINFER_STAGING: ScratchFormula = ScratchFormula::Staging {
     element_bytes: size_of::<u16>() as u64,
     header_bytes: (FLASHINFER_HEADER_WORDS * size_of::<i32>()) as u64,
 };
+
+/// 16-bit Q/O and K/V staging plus per-row, per-query-head F32 LSE for Hopper `sm_90a` prefill.
+const FA3_STAGING: ScratchFormula = ScratchFormula::StagingWithLse {
+    element_bytes: size_of::<u16>() as u64,
+    lse_element_bytes: size_of::<f32>() as u64,
+    header_bytes: (FLASHINFER_HEADER_WORDS * size_of::<i32>()) as u64,
+};
+
+/// KV encodings the Hopper `sm_90a` FA3 FP8 prefill kernel consumes directly or via staging.
+const FA3_FP8_KV: &[KvCacheEncoding] = &[KvCacheEncoding::Fp8E4m3, KvCacheEncoding::NvFp4];
 
 /// F32 split-decode partials: one row per query head and partition, or the grouped layout of
 /// padded query rows per KV head and partition, whichever is larger.
@@ -293,6 +317,66 @@ pub const PROJECTION_NVFP4_GEMV: KernelCell = KernelCell::new(
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
 )
 .serves(DECODE, NVFP4);
+
+const FA3_BF16_GEOMETRY: CellGeometry = CellGeometry {
+    head_dims: DimSet::OneOf(FA3_BF16_HEAD_DIMS),
+    lanes: DimSet::MultipleOf(FLASHINFER_LANE_MULTIPLE),
+    page_tokens: DimSet::OneOf(FA3_PAGE_TOKENS),
+    ..CellGeometry::ANY
+};
+
+const FA3_FP8_GEOMETRY: CellGeometry = CellGeometry {
+    head_dims: DimSet::OneOf(FA3_FP8_HEAD_DIMS),
+    lanes: DimSet::MultipleOf(FLASHINFER_LANE_MULTIPLE),
+    page_tokens: DimSet::OneOf(FA3_PAGE_TOKENS),
+    ..CellGeometry::ANY
+};
+
+const CUTLASS_FMHA_SM90A_GEOMETRY: CellGeometry = CellGeometry {
+    head_dims: DimSet::OneOf(CUTLASS_FMHA_SM90A_QK_DIMS),
+    lanes: DimSet::MultipleOf(FLASHINFER_LANE_MULTIPLE),
+    page_tokens: PAGED,
+    ..CellGeometry::ANY
+};
+
+pub const ATTENTION_PREFILL_FA3_BF16: KernelCell = KernelCell::new(
+    CellId::new("attention.prefill.fa3_sm90a_bf16"),
+    CellFamily::ATTENTION,
+    KernelFramework::FlashInfer,
+    "fa3_sm90a_prefill (WGMMA BF16 paged)",
+    cuda(CudaCellRequirements::specialized(SM90A, CUDA_12_0)),
+)
+.serves(PREFILL, BF16)
+.reads_kv(FLASHINFER_BF16_KV)
+.accepts(FA3_BF16_GEOMETRY)
+.loads(FLASHINFER_FA3_ARTIFACT)
+.allocates(FA3_STAGING);
+
+pub const ATTENTION_PREFILL_FA3_FP8: KernelCell = KernelCell::new(
+    CellId::new("attention.prefill.fa3_sm90a_fp8"),
+    CellFamily::ATTENTION,
+    KernelFramework::FlashInfer,
+    "fa3_sm90a_prefill (WGMMA FP8 paged)",
+    cuda(CudaCellRequirements::specialized(SM90A, CUDA_12_0)),
+)
+.serves(PREFILL, BF16)
+.reads_kv(FA3_FP8_KV)
+.accepts(FA3_FP8_GEOMETRY)
+.loads(FLASHINFER_FA3_ARTIFACT)
+.allocates(FA3_STAGING);
+
+pub const ATTENTION_PREFILL_CUTLASS_FMHA_SM90A: KernelCell = KernelCell::new(
+    CellId::new("attention.prefill.cutlass_fmha_sm90a"),
+    CellFamily::ATTENTION,
+    KernelFramework::Cutlass,
+    "cutlass_fmha_sm90a (WGMMA cooperative (64,64)/(128,128)/(192,128))",
+    cuda(CudaCellRequirements::specialized(SM90A, CUDA_12_0)),
+)
+.serves(PREFILL, BF16)
+.reads_kv(FLASHINFER_BF16_KV)
+.accepts(CUTLASS_FMHA_SM90A_GEOMETRY)
+.loads(CUTLASS_FMHA_SM90A_ARTIFACT)
+.allocates(FA3_STAGING);
 
 pub const ATTENTION_PREFILL_FLASHINFER_BF16: KernelCell = KernelCell::new(
     CellId::new("attention.prefill.flashinfer_bf16"),
@@ -543,6 +627,9 @@ pub static CELLS: &[&KernelCell] = &[
     &PROJECTION_NVFP4_CUBLASLT,
     &PROJECTION_NVFP4_MMA,
     &PROJECTION_NVFP4_GEMV,
+    &ATTENTION_PREFILL_FA3_BF16,
+    &ATTENTION_PREFILL_FA3_FP8,
+    &ATTENTION_PREFILL_CUTLASS_FMHA_SM90A,
     &ATTENTION_PREFILL_FLASHINFER_BF16,
     &ATTENTION_PREFILL_FLASHINFER_F16,
     &ATTENTION_PREFILL_VECTOR_COMBINED,

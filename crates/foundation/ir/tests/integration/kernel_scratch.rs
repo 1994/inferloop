@@ -42,6 +42,14 @@ const PARTIALS: KernelCell = cell(
         element_bytes: 4,
     },
 );
+const STAGING_WITH_LSE: KernelCell = cell(
+    "attention.staging_lse",
+    ScratchFormula::StagingWithLse {
+        element_bytes: 2,
+        lse_element_bytes: 4,
+        header_bytes: 32,
+    },
+);
 const NONE: KernelCell = cell("attention.none", ScratchFormula::None);
 
 const fn shape(query_heads: usize, kv_heads: usize, head_dim: usize, lanes: usize) -> ScratchShape {
@@ -96,6 +104,31 @@ fn partials_are_charged_once_per_geometry_at_the_larger_layout() -> Result<()> {
     assert_eq!(
         PARTIALS.scratch().quote(shape(16, 2, 128, 1))?.fixed_bytes,
         grouped
+    );
+    Ok(())
+}
+
+#[test]
+fn staging_with_lse_adds_query_row_logsumexp_bytes_and_shares_them() -> Result<()> {
+    let mut plan = ScratchPlan::default();
+    for _ in 0..8 {
+        plan.add(&STAGING_WITH_LSE, shape(16, 2, 128, 64))?;
+    }
+    plan.add(&STAGING_WITH_LSE, shape(32, 4, 64, 64))?;
+    // Max rows = 64 * 16 * 128 = 131072 (524_288 B), header 32 B,
+    // max LSE rows = 64 * 32 = 2048 * 4 B = 8_192 B, max token = 4 * 64 = 256 (1024 B).
+    assert_eq!(
+        plan.quote()?,
+        ScratchQuote {
+            fixed_bytes: 524_288 + 32 + 8_192,
+            per_token_bytes: 1024,
+        }
+    );
+    assert!(
+        STAGING_WITH_LSE
+            .scratch()
+            .quote(shape(usize::MAX, 1, 1, 2))
+            .is_err()
     );
     Ok(())
 }

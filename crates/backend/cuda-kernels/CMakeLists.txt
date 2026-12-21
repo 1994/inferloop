@@ -186,7 +186,7 @@ endfunction()
 
 function(infer_add_fatbin)
     cmake_parse_arguments(ARG
-        "SM90_PTX;INCLUDE_KERNEL_API;FLASHINFER;CUTLASS"
+        "SM90_PTX;ONLY_SM90A;INCLUDE_KERNEL_API;FLASHINFER;CUTLASS"
         "NAME;SOURCE;MIN_SM;FP_MODE"
         ""
         ${ARGN}
@@ -200,7 +200,16 @@ function(infer_add_fatbin)
     set(_depfile_path "${CMAKE_BINARY_DIR}/deps/${ARG_NAME}.d")
     set(_report_path "${CMAKE_BINARY_DIR}/ptxas-report/${ARG_NAME}.json")
 
-    _infer_build_gencode("${ARG_MIN_SM}" "${ARG_SM90_PTX}" _gencode_flags)
+    if(ARG_ONLY_SM90A)
+        # Specialized Hopper-only artifact: never bundled into portable multi-arch fatbins.
+        if(_infer_has_90a)
+            set(_gencode_flags "-gencode" "arch=compute_90a,code=sm_90a")
+        else()
+            set(_gencode_flags "-gencode" "arch=compute_90,code=sm_90")
+        endif()
+    else()
+        _infer_build_gencode("${ARG_MIN_SM}" "${ARG_SM90_PTX}" _gencode_flags)
+    endif()
 
     set(_flags ${_infer_common_nvcc_flags})
     set(_target_spill_limit "${INFER_ALLOW_SPILL_BYTES}")
@@ -294,6 +303,9 @@ infer_add_fatbin(NAME flashinfer-prefill SOURCE "flashinfer-prefill/flashinfer_p
 infer_add_fatbin(NAME flashinfer-qsa SOURCE "flashinfer-qsa/flashinfer_qsa.cu" MIN_SM 80 FP_MODE FAST_MATH SM90_PTX FLASHINFER)
 
 infer_add_fatbin(NAME cutlass-fmha SOURCE "cutlass-fmha/cutlass_fmha.cu" MIN_SM 80 FP_MODE PROD CUTLASS)
+
+infer_add_fatbin(NAME flashinfer-fa3-sm90a SOURCE "flashinfer-fa3/flashinfer_fa3_sm90a.cu" MIN_SM 90 FP_MODE PROD ONLY_SM90A)
+infer_add_fatbin(NAME cutlass-fmha-sm90a SOURCE "cutlass-fmha-sm90a/cutlass_fmha_sm90a.cu" MIN_SM 90 FP_MODE PROD ONLY_SM90A CUTLASS)
 
 string(JOIN ",\n" _compile_db_body ${_infer_compile_db_entries})
 file(WRITE "${CMAKE_BINARY_DIR}/compile_commands.json" "[\n${_compile_db_body}\n]\n")

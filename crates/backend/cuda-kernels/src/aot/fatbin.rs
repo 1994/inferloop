@@ -176,4 +176,8 @@ pub mod embedded {
     ));
     pub const FLASHINFER_PREFILL: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/flashinfer-prefill.fatbin"));
+    pub const FLASHINFER_FA3_SM90A: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/flashinfer-fa3-sm90a.fatbin"));
+    pub const CUTLASS_FMHA_SM90A: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/cutlass-fmha-sm90a.fatbin"));
 }

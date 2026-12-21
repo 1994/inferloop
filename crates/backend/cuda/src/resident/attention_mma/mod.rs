@@ -3,6 +3,7 @@
 //! The BF16 and FP16 profiles are distinct from canonical F32 exact attention.
 pub mod catalog;
 pub mod f16;
+pub mod hopper;
 pub mod ragged;
 mod workspace;
 use super::attention_oxide::{Geometry, owners};
@@ -10,7 +11,8 @@ use super::capture;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::{
-    Allocation, Argument, Function, LaunchSpec, Module, flashinfer_prefill_image,
+    Allocation, Argument, Function, LaunchSpec, Module, cutlass_fmha_sm90a_image,
+    flashinfer_fa3_sm90a_image, flashinfer_prefill_image,
 };
 use catalog::Variant;
 use infer_core::digest::lower_hex;
@@ -129,6 +131,8 @@ pub struct Support {
     prefill_d256: Arc<Function>,
     paged_bf16: Option<PagedBf16Kernels>,
     paged_fp8: Option<PagedFp8Kernels>,
+    hopper_fa3: Option<hopper::Fa3Kernels>,
+    hopper_cutlass: Option<hopper::CutlassFmhaKernels>,
     ragged: Option<ragged::RaggedKernels>,
     /// Page `i` maps to page `i`: the table of NVFP4 caches staged at logical positions.
     staged_pages: Option<Allocation<i32>>,
@@ -220,6 +224,7 @@ impl Support {
         };
         let supports_fp8_mma = device.target().supports_compute(DType::Fp8E4M3);
         let paged_fp8 = PagedFp8Kernels::load(&module, arithmetic, supports_fp8_mma)?;
+        let (hopper_fa3, hopper_cutlass) = load_hopper_kernels(device, arithmetic)?;
         let ragged = ragged::RaggedKernels::load(&module, arithmetic, supports_fp8_mma)?;
         let staged_pages = if paged_fp8.is_some() {
             let pages = i32::try_from(capacity / KV_BLOCK_TOKENS).map_err(device_error)?;
@@ -239,6 +244,8 @@ impl Support {
             prefill_d256: load_prefill(d256_name, catalog::SMEM_D256_BYTES)?,
             paged_bf16,
             paged_fp8,
+            hopper_fa3,
+            hopper_cutlass,
             ragged,
             staged_pages,
             scratch: workspace::Scratch::new(
@@ -689,7 +696,7 @@ impl Support {
         b: DecodeBf16Buffers<'_>,
         shape: Geometry,
         window: i32,
-        _variant: Variant,
+        variant: Variant,
     ) -> Result<()> {
         if !self.accepts_bf16(&b, shape, window) || self.paged_bf16.is_none() {
             return Err(rejected());
@@ -720,26 +727,38 @@ impl Support {
             .saturating_mul(group_size)
             .div_ceil(CTA_TILE_Q);
         let [k_addr, v_addr] = b.cache.buffers.addresses();
-        let prefill = LaunchSpec::new(
-            Arc::clone(prefill_fn),
-            (prefill_grid_x.max(1), 1, u32_of(kv_heads)?),
-            (WARP_THREADS, PREFILL_WARPS_Q, 1),
-            vec![
-                Argument::buffer(b.query),
-                Argument::Address(k_addr),
-                Argument::Address(v_addr),
-                Argument::buffer(b.table),
-                Argument::buffer(b.output),
-                Argument::Address(used_ptr),
-                Argument::U32(u32_of(rows)?),
-                Argument::I32(i32_of(heads)?),
-                Argument::I32(i32_of(kv_heads)?),
-                Argument::I32(window_left),
-                Argument::F32(sm_scale),
-            ],
-        )
-        .pinned_to_stream(self.stream)
-        .with_shared_mem(smem_bytes);
+        let hopper_prefill = self.build_hopper_bf16_spec(
+            variant,
+            &b,
+            shape,
+            rows,
+            used_ptr,
+            (window_left, sm_scale),
+        )?;
+        let prefill = if let Some(spec) = hopper_prefill {
+            spec
+        } else {
+            LaunchSpec::new(
+                Arc::clone(prefill_fn),
+                (prefill_grid_x.max(1), 1, u32_of(kv_heads)?),
+                (WARP_THREADS, PREFILL_WARPS_Q, 1),
+                vec![
+                    Argument::buffer(b.query),
+                    Argument::Address(k_addr),
+                    Argument::Address(v_addr),
+                    Argument::buffer(b.table),
+                    Argument::buffer(b.output),
+                    Argument::Address(used_ptr),
+                    Argument::U32(u32_of(rows)?),
+                    Argument::I32(i32_of(heads)?),
+                    Argument::I32(i32_of(kv_heads)?),
+                    Argument::I32(window_left),
+                    Argument::F32(sm_scale),
+                ],
+            )
+            .pinned_to_stream(self.stream)
+            .with_shared_mem(smem_bytes)
+        };
         let zero_inactive = LaunchSpec::grid_1d(
             Arc::clone(&paged.zero_inactive),
             u32_of((lanes * heads * dim).div_ceil(THREADS as usize))?,
@@ -815,7 +834,103 @@ impl Support {
         .pinned_to_stream(self.stream))
     }
 
-    /// Record gather, `FlashInfer` FA2 prefill, and F32 readout into `recording`.
+    fn build_hopper_bf16_spec(
+        &self,
+        variant: Variant,
+        b: &DecodeBf16Buffers<'_>,
+        shape: Geometry,
+        rows: usize,
+        used_ptr: u64,
+        (window_left, sm_scale): (i32, f32),
+    ) -> Result<Option<LaunchSpec>> {
+        let (heads, kv_heads, dim, lanes, _capacity) = shape;
+        let [k_ptr, v_ptr] = b.cache.buffers.addresses();
+        let args = hopper::PagedLaunchArgs {
+            q_ptr: b.query.address(),
+            k_ptr,
+            v_ptr,
+            page_table_ptr: b.table.address(),
+            o_ptr: b.output.address(),
+            lse_ptr: self.scratch.lse_ptr(),
+            used_ptr,
+            capacity: u32::try_from(rows).map_err(capture::error)?,
+            lanes: u32::try_from(lanes).map_err(capture::error)?,
+            heads: i32::try_from(heads).map_err(capture::error)?,
+            kv_heads: i32::try_from(kv_heads).map_err(capture::error)?,
+            window_left,
+            sm_scale,
+        };
+        self.build_hopper_prefill_spec(variant, dim, args, false)
+    }
+
+    fn build_hopper_prefill_spec(
+        &self,
+        variant: Variant,
+        dim: usize,
+        args: hopper::PagedLaunchArgs,
+        fp8: bool,
+    ) -> Result<Option<LaunchSpec>> {
+        match (variant, fp8) {
+            (Variant::FlashInferFa3, true) => self
+                .hopper_fa3
+                .as_ref()
+                .filter(|_| catalog::fp8_paged_launch_params(dim).is_some())
+                .map(|k| k.build_fp8_launch(self.stream, dim, KV_BLOCK_TOKENS, args))
+                .transpose(),
+            (Variant::FlashInferFa3, false) => self
+                .hopper_fa3
+                .as_ref()
+                .map(|k| k.build_bf16_launch(self.stream, dim, KV_BLOCK_TOKENS, args))
+                .transpose(),
+            (Variant::CutlassFmha, false) => self
+                .hopper_cutlass
+                .as_ref()
+                .filter(|_| variant.supports_geometry(dim))
+                .map(|k| k.build_launch(self.stream, dim, dim, args))
+                .transpose(),
+            _ => Ok(None),
+        }
+    }
+
+    fn maybe_replace_with_hopper(
+        &self,
+        variant: Variant,
+        b: &DecodeBuffers<'_>,
+        shape: Geometry,
+        rows: usize,
+        (window_left, sm_scale): (i32, f32),
+        pointers: [u64; catalog::OPERANDS],
+    ) -> Result<Option<LaunchSpec>> {
+        let is_fp8 = matches!(b.cache.buffers, KvBuffers::Fp8 { .. });
+        let is_bf16 = matches!(b.cache.buffers, KvBuffers::Bf16 { .. });
+        if !is_fp8 && !is_bf16 {
+            return Ok(None);
+        }
+        let (heads, kv_heads, dim, lanes, _capacity) = shape;
+        let [k_ptr, v_ptr] = b.cache.buffers.addresses();
+        let args = hopper::PagedLaunchArgs {
+            q_ptr: pointers[0],
+            k_ptr,
+            v_ptr,
+            page_table_ptr: b.table.address(),
+            o_ptr: pointers[3],
+            lse_ptr: self.scratch.lse_ptr(),
+            used_ptr: pointers[4],
+            capacity: u32::try_from(rows).map_err(capture::error)?,
+            lanes: u32::try_from(lanes).map_err(capture::error)?,
+            heads: i32::try_from(heads).map_err(capture::error)?,
+            kv_heads: i32::try_from(kv_heads).map_err(capture::error)?,
+            window_left,
+            sm_scale: if is_fp8 {
+                sm_scale * b.cache.scales[0]
+            } else {
+                sm_scale
+            },
+        };
+        self.build_hopper_prefill_spec(variant, dim, args, is_fp8)
+    }
+
+    /// Record gather, `FlashInfer` FA2/FA3 or CUTLASS FMHA prefill, and F32 readout into `recording`.
     /// # Errors
     /// Rejects operands [`Self::accepts`] refuses or returns a capture failure.
     pub fn record(
@@ -824,7 +939,7 @@ impl Support {
         b: DecodeBuffers<'_>,
         shape: Geometry,
         window: i32,
-        _variant: Variant,
+        variant: Variant,
     ) -> Result<()> {
         let (heads, kv_heads, dim, lanes, capacity) = shape;
         if !self.accepts(&b, shape, window) {
@@ -836,7 +951,7 @@ impl Support {
         let window_left = if window > 0 { window - 1 } else { -1 };
         let sm_scale = 1.0f32 / f32::from(u16::try_from(dim).map_err(capture::error)?).sqrt();
         let mut value_scale = None;
-        let (prepare, prefill) = match (
+        let (prepare, mut prefill) = match (
             &self.paged_fp8,
             &self.paged_bf16,
             b.cache.buffers,
@@ -878,6 +993,16 @@ impl Support {
             )?,
             _ => self.record_legacy_contiguous(&b, shape, rows, window_left, sm_scale, pointers)?,
         };
+        if let Some(hopper_prefill) = self.maybe_replace_with_hopper(
+            variant,
+            &b,
+            shape,
+            rows,
+            (window_left, sm_scale),
+            pointers,
+        )? {
+            prefill = hopper_prefill;
+        }
         let finish = self.build_finish_launch(&b, shape, o_ptr, value_scale)?;
         if self.arithmetic == Arithmetic::F16 {
             tracing::debug!(
@@ -906,11 +1031,30 @@ impl Support {
     }
 }
 
+fn load_hopper_kernels(
+    device: &CudaDevice,
+    arithmetic: Arithmetic,
+) -> Result<(
+    Option<hopper::Fa3Kernels>,
+    Option<hopper::CutlassFmhaKernels>,
+)> {
+    if arithmetic == Arithmetic::Bf16 {
+        Ok((
+            hopper::Fa3Kernels::load(device)?,
+            hopper::CutlassFmhaKernels::load(device)?,
+        ))
+    } else {
+        Ok((None, None))
+    }
+}
+
 #[must_use]
 pub fn artifact_identity() -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     hash.update(flashinfer_prefill_image().unwrap_or(b"aot-unavailable"));
+    hash.update(flashinfer_fa3_sm90a_image().unwrap_or(b"fa3-unavailable"));
+    hash.update(cutlass_fmha_sm90a_image().unwrap_or(b"cutlass-sm90a-unavailable"));
     hash.update(catalog::PROFILE);
     hash.update(HOST_CONTRACT);
     hash.update(format!("{THREADS}:{RESIDENT_BLOCKS_PER_SM}"));

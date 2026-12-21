@@ -19,9 +19,10 @@ use crate::tuning::attention::vector::select as vector_select;
 use crate::tuning::attention::vector_combined::select as vector_combined_select;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::catalog::{
-    ATTENTION_VERIFY_GROUPED, COMBINED_ATTENTION_ARTIFACT, FLASHINFER_PREFILL_ARTIFACT,
-    SHARED_ATTENTION_ARTIFACT, SIMT_ATTENTION_ARTIFACT, SPARSE_ATTENTION_FLASHINFER_QSA,
-    VECTOR_ATTENTION_ARTIFACT, grouped_verify_geometry,
+    ATTENTION_VERIFY_GROUPED, COMBINED_ATTENTION_ARTIFACT, CUTLASS_FMHA_SM90A_ARTIFACT,
+    FLASHINFER_FA3_ARTIFACT, FLASHINFER_PREFILL_ARTIFACT, SHARED_ATTENTION_ARTIFACT,
+    SIMT_ATTENTION_ARTIFACT, SPARSE_ATTENTION_FLASHINFER_QSA, VECTOR_ATTENTION_ARTIFACT,
+    grouped_verify_geometry,
 };
 use infer_cuda_kernels::contract::{
     Attention, DecodeBf16Buffers, DecodeBuffers, DecodePlan, Partials as ContractPartials,
@@ -648,6 +649,10 @@ impl Workspace {
         let unavailable = || Error::unsupported(format!("{artifact} is not available here"));
         match artifact {
             FLASHINFER_PREFILL_ARTIFACT => MmaSupport::prepare_variant(device, Variant::FlashInfer),
+            FLASHINFER_FA3_ARTIFACT => MmaSupport::prepare_variant(device, Variant::FlashInferFa3),
+            CUTLASS_FMHA_SM90A_ARTIFACT => {
+                MmaSupport::prepare_variant(device, Variant::CutlassFmha)
+            }
             SIMT_ATTENTION_ARTIFACT => {
                 self.oxide = Some(OxideSupport::load(device)?.ok_or_else(unavailable)?);
                 Ok(())
