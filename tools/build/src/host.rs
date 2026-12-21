@@ -9,8 +9,9 @@ use std::process::Command;
 
 use crate::plan::{BACKEND_CUDA, BACKEND_METAL, Plan};
 
-const MIN_CUDA_VERSION: u32 = 13_000;
+const MIN_CUDA_VERSION: u32 = 12_040;
 const MIN_TILE_CUDA_VERSION: u32 = 13_020;
+const MIN_CMAKE_VERSION: (u32, u32) = (3, 24);
 const CUDA_VERSION_MAJOR_DIVISOR: u32 = 1_000;
 const CUDA_VERSION_MINOR_DIVISOR: u32 = 10;
 const DEFAULT_CUDA_ROOTS: &[&str] = &["/usr/local/cuda", "/opt/cuda", "/usr/lib/cuda"];
@@ -259,6 +260,7 @@ pub fn prepare_native(plan: &Plan<'_>, probe: &dyn Probe) -> NativeReport {
     if plan.backend == BACKEND_CUDA {
         let toolkit = discover_cuda_toolkit(plan.arch, probe, &mut report);
         discover_nvcc(toolkit.as_deref(), probe, &mut report);
+        discover_fatbin_tools(probe, &mut report);
         discover_c_headers(probe, &mut report);
         discover_libclang(probe, &mut report);
     } else {
@@ -405,7 +407,7 @@ fn discover_cuda_toolkit(
         component: "cuda-toolkit",
         detail: "no CUDA Toolkit headers (cuda.h) found in CUDA_HOME, PATH, /usr/local/cuda*, /opt/cuda, or /usr/lib/cuda".to_owned(),
         fix: Some(
-            "Install CUDA Toolkit 13.2+ headers (e.g. cuda-cudart-dev-13-2 cuda-crt-13-2 cuda-driver-dev-13-2 libcurand-dev-13-2 cuda-nvcc-13-2) or set CUDA_HOME"
+            "Install CUDA Toolkit 12.4+ (13.2+ for Blackwell/cuda-tile) headers (e.g. cuda-cudart-dev cuda-crt cuda-driver-dev libcurand-dev cuda-nvcc) or set CUDA_HOME"
                 .to_owned(),
         ),
     });
@@ -433,7 +435,7 @@ fn validate_explicit_cuda_toolkit(
         component: "cuda-toolkit",
         detail: format!("{var}={} does not contain cuda.h", root.display()),
         fix: Some(format!(
-            "Point {var} to a valid CUDA Toolkit 13.2+ directory (containing include/cuda.h) or unset {var} for auto-discovery"
+            "Point {var} to a valid CUDA Toolkit 12.4+ (13.2+ for Blackwell/cuda-tile) directory (containing include/cuda.h) or unset {var} for auto-discovery"
         )),
     });
     None
@@ -461,19 +463,22 @@ fn record_cuda_header_status(
             severity: CheckSeverity::Error,
             component: "cuda-toolkit",
             detail: format!(
-                "{label} is CUDA {} (< 13.0 minimum)",
+                "{label} is CUDA {} (< 12.4 minimum)",
                 format_cuda_version(ver)
             ),
-            fix: Some("Install CUDA Toolkit 13.2+ and point CUDA_HOME to it".to_owned()),
+            fix: Some(
+                "Install CUDA Toolkit 12.4+ (13.2+ for Blackwell/cuda-tile) and point CUDA_HOME to it"
+                    .to_owned(),
+            ),
         }),
         Some(ver) if ver < MIN_TILE_CUDA_VERSION => report.checks.push(CheckEntry {
-            severity: CheckSeverity::Warn,
+            severity: base_severity,
             component: "cuda-toolkit",
             detail: format!(
-                "{label} is CUDA {}; cuTile and SM90 fatbins require CUDA 13.2+",
+                "{label} (CUDA {}; supports sm_75..sm_90a; CUDA 13.2+ needed only for Blackwell/cuda-tile)",
                 format_cuda_version(ver)
             ),
-            fix: Some("Upgrade to CUDA Toolkit 13.2+ if nvcc reports unsupported sm_90".to_owned()),
+            fix: None,
         }),
         Some(ver) => report.checks.push(CheckEntry {
             severity: base_severity,
@@ -595,7 +600,118 @@ fn discover_nvcc(toolkit: Option<&Path>, probe: &dyn Probe, report: &mut NativeR
             detail:
                 "nvcc compiler not found in CUDA_HOME/bin, PATH, /usr/local/cuda*, or /opt/cuda"
                     .to_owned(),
-            fix: Some("Install cuda-nvcc-13-2 (or CUDA Toolkit 13.2+) or set CUDA_NVCC".to_owned()),
+            fix: Some(
+                "Install CUDA Toolkit 12.4+ (13.2+ for Blackwell/cuda-tile) or set CUDA_NVCC"
+                    .to_owned(),
+            ),
+        });
+    }
+}
+
+fn discover_fatbin_tools(probe: &dyn Probe, report: &mut NativeReport) {
+    discover_cmake(probe, report);
+    discover_ninja(probe, report);
+    discover_python(probe, report);
+}
+
+fn discover_cmake(probe: &dyn Probe, report: &mut NativeReport) {
+    let Some(path) = find_on_path("cmake", probe) else {
+        report.checks.push(CheckEntry {
+            severity: CheckSeverity::Error,
+            component: "cmake",
+            detail: "cmake not found on PATH (required to build CUDA fatbins)".to_owned(),
+            fix: Some(
+                "Install CMake 3.24+ (e.g. 'apt-get install -y cmake' or 'python3 -m pip install cmake')"
+                    .to_owned(),
+            ),
+        });
+        return;
+    };
+
+    let version = probe
+        .run(&path, &["--version"])
+        .ok()
+        .filter(|out| out.success)
+        .and_then(|out| parse_cmake_version(&out.stdout));
+    match version {
+        Some((major, minor)) if (major, minor) < MIN_CMAKE_VERSION => {
+            report.checks.push(CheckEntry {
+                severity: CheckSeverity::Error,
+                component: "cmake",
+                detail: format!(
+                    "cmake {major}.{minor} at {} (< {}.{} minimum)",
+                    path.display(),
+                    MIN_CMAKE_VERSION.0,
+                    MIN_CMAKE_VERSION.1
+                ),
+                fix: Some(
+                    "Upgrade CMake to 3.24+ (e.g. 'python3 -m pip install --upgrade cmake' or the Kitware APT repository)"
+                        .to_owned(),
+                ),
+            });
+        }
+        Some((major, minor)) => report.checks.push(CheckEntry {
+            severity: CheckSeverity::Ok,
+            component: "cmake",
+            detail: format!("cmake {major}.{minor} ({})", path.display()),
+            fix: None,
+        }),
+        None => report.checks.push(CheckEntry {
+            severity: CheckSeverity::Ok,
+            component: "cmake",
+            detail: path.display().to_string(),
+            fix: None,
+        }),
+    }
+}
+
+fn parse_cmake_version(stdout: &str) -> Option<(u32, u32)> {
+    let first = stdout.lines().next()?.trim();
+    let version = first.strip_prefix("cmake version ")?;
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor_raw = parts.next()?;
+    let minor_digits: String = minor_raw.chars().take_while(char::is_ascii_digit).collect();
+    let minor = minor_digits.parse::<u32>().ok()?;
+    Some((major, minor))
+}
+
+fn discover_ninja(probe: &dyn Probe, report: &mut NativeReport) {
+    if let Some(path) = find_on_path("ninja", probe) {
+        report.checks.push(CheckEntry {
+            severity: CheckSeverity::Ok,
+            component: "ninja",
+            detail: path.display().to_string(),
+            fix: None,
+        });
+    } else {
+        report.checks.push(CheckEntry {
+            severity: CheckSeverity::Error,
+            component: "ninja",
+            detail: "ninja not found on PATH (required to build CUDA fatbins)".to_owned(),
+            fix: Some(
+                "Install Ninja (e.g. 'apt-get install -y ninja-build' or 'python3 -m pip install ninja')"
+                    .to_owned(),
+            ),
+        });
+    }
+}
+
+fn discover_python(probe: &dyn Probe, report: &mut NativeReport) {
+    if let Some(path) = find_on_path("python3", probe).or_else(|| find_on_path("python", probe)) {
+        report.checks.push(CheckEntry {
+            severity: CheckSeverity::Ok,
+            component: "python3",
+            detail: path.display().to_string(),
+            fix: None,
+        });
+    } else {
+        report.checks.push(CheckEntry {
+            severity: CheckSeverity::Error,
+            component: "python3",
+            detail: "python3 not found on PATH (required to run tools/cuda/nvcc_compile.py)"
+                .to_owned(),
+            fix: Some("Install Python 3 (e.g. 'apt-get install -y python3')".to_owned()),
         });
     }
 }
@@ -769,7 +885,7 @@ fn discover_libclang(probe: &dyn Probe, report: &mut NativeReport) {
     report.checks.push(CheckEntry {
         severity: CheckSeverity::Warn,
         component: "libclang",
-        detail: "libclang.so not found in standard directories (bindgen requires libclang)"
+        detail: "libclang.so not found in standard directories (only required for optional --features cuda-tile)"
             .to_owned(),
         fix: Some(
             "Install libclang-dev (Debian/Ubuntu) or clang-libs, or set LIBCLANG_PATH".to_owned(),

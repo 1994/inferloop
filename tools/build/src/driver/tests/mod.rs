@@ -53,6 +53,24 @@ impl DriverProbe {
             vec!["libclang.so".to_owned()],
         );
         probe
+            .files
+            .insert(PathBuf::from("/usr/bin/cmake"), String::new());
+        probe
+            .files
+            .insert(PathBuf::from("/usr/bin/ninja"), String::new());
+        probe
+            .files
+            .insert(PathBuf::from("/usr/bin/python3"), String::new());
+        probe.path_entries.push(PathBuf::from("/usr/bin"));
+        probe.commands.insert(
+            ("/usr/bin/cmake".to_owned(), vec!["--version".to_owned()]),
+            Ok(CommandOutput {
+                success: true,
+                stdout: "cmake version 3.28.3\n".to_owned(),
+                stderr: String::new(),
+            }),
+        );
+        probe
     }
 
     fn macos_metal_ready() -> Self {
@@ -136,6 +154,7 @@ fn local_build_linux_cuda_does_not_require_zig_or_target() {
         jobs: Some(8),
         dry_run: true,
         extra_args: vec!["--offline".to_owned()],
+        ..LocalBuildOptions::default()
     };
     let (inv, _) =
         prepare_local_invocation(&options, "x86_64-unknown-linux-gnu", &probe).expect("prepare");
@@ -280,4 +299,91 @@ fn target_build_linux_explicit_requires_zig_and_uses_zigbuild() {
         inv.args
             .contains(&"x86_64-unknown-linux-gnu.2.28".to_owned())
     );
+}
+
+#[test]
+fn local_build_cuda_arch_native_and_explicit_sm_set_dev_preset_env() {
+    let probe = DriverProbe::linux_cuda_ready();
+    let native_opts = LocalBuildOptions {
+        cuda_arch: CudaArch::Native,
+        dry_run: true,
+        ..LocalBuildOptions::default()
+    };
+    let (native_inv, _) =
+        prepare_local_invocation(&native_opts, "x86_64-unknown-linux-gnu", &probe).expect("native");
+    let native_envs: BTreeMap<_, _> = native_inv.env.into_iter().collect();
+    assert_eq!(
+        native_envs
+            .get("INFER_CUDA_BUILD_PRESET")
+            .map(String::as_str),
+        Some("dev")
+    );
+    assert_eq!(
+        native_envs.get("INFER_CUDA_ARCH").map(String::as_str),
+        Some("")
+    );
+    assert!(native_inv.summary.contains("cuda_arch=native"));
+
+    let sm_opts = LocalBuildOptions {
+        cuda_arch: CudaArch::parse("9.0a").expect("parse 9.0a"),
+        dry_run: true,
+        ..LocalBuildOptions::default()
+    };
+    let (sm_inv, _) =
+        prepare_local_invocation(&sm_opts, "x86_64-unknown-linux-gnu", &probe).expect("sm_90a");
+    let sm_envs: BTreeMap<_, _> = sm_inv.env.into_iter().collect();
+    assert_eq!(
+        sm_envs.get("INFER_CUDA_BUILD_PRESET").map(String::as_str),
+        Some("dev")
+    );
+    assert_eq!(
+        sm_envs.get("INFER_CUDA_ARCH").map(String::as_str),
+        Some("sm_90a")
+    );
+    assert!(sm_inv.summary.contains("cuda_arch=sm_90a"));
+}
+
+#[test]
+fn local_build_package_and_example_target_hopper_attention_check() {
+    let probe = DriverProbe::linux_cuda_ready();
+    let options = LocalBuildOptions {
+        cuda_arch: CudaArch::Sm("sm_90a".to_owned()),
+        package: Some("infer-backend-cuda".to_owned()),
+        example: Some("hopper-attention-check".to_owned()),
+        dry_run: true,
+        ..LocalBuildOptions::default()
+    };
+    let (inv, _) =
+        prepare_local_invocation(&options, "x86_64-unknown-linux-gnu", &probe).expect("prepare");
+    assert_eq!(
+        inv.args,
+        vec![
+            "build",
+            "--locked",
+            "-p",
+            "infer-backend-cuda",
+            "--no-default-features",
+            "--example",
+            "hopper-attention-check",
+            "--features",
+            "cuda",
+            "--release",
+        ]
+    );
+    assert_eq!(
+        inv.binary_path,
+        PathBuf::from("target/release/examples/hopper-attention-check")
+    );
+}
+
+#[test]
+fn local_build_rejects_cuda_arch_on_macos_metal() {
+    let probe = DriverProbe::macos_metal_ready();
+    let options = LocalBuildOptions {
+        cuda_arch: CudaArch::Native,
+        ..LocalBuildOptions::default()
+    };
+    let err = prepare_local_invocation(&options, "aarch64-apple-darwin", &probe)
+        .expect_err("cuda-arch on metal");
+    assert!(err.contains("--cuda-arch"), "{err}");
 }

@@ -58,7 +58,7 @@ endforeach()
 list(REMOVE_DUPLICATES _infer_supported_sms)
 
 if(NOT "90" IN_LIST _infer_supported_sms)
-    message(FATAL_ERROR "${INFER_NVCC} does not report sm_90 in --list-gpu-code; CUDA Toolkit 13.2+ is required")
+    message(FATAL_ERROR "${INFER_NVCC} does not report sm_90 in --list-gpu-code; CUDA Toolkit 12.4+ is required")
 endif()
 
 function(_infer_probe_arch_suffix _sm _out_var)
@@ -84,6 +84,27 @@ _infer_probe_arch_suffix(90 _infer_has_90a)
 _infer_probe_arch_suffix(100 _infer_has_100a)
 _infer_probe_arch_suffix(120 _infer_has_120a)
 _infer_probe_arch_suffix(121 _infer_has_121a)
+
+function(_infer_probe_nvcc_flag _flag _out_var)
+    set(_probe_cu "${CMAKE_BINARY_DIR}/_probe_flag.cu")
+    set(_probe_out "${CMAKE_BINARY_DIR}/_probe_flag.fatbin")
+    file(WRITE "${_probe_cu}" "__global__ void _infer_flag_probe() {}\n")
+    execute_process(
+        COMMAND "${INFER_NVCC}" --fatbin "-gencode" "arch=compute_90,code=sm_90"
+                "${_flag}" "${_probe_cu}" "-o" "${_probe_out}"
+        OUTPUT_QUIET
+        ERROR_QUIET
+        RESULT_VARIABLE _probe_rc
+    )
+    file(REMOVE "${_probe_cu}" "${_probe_out}")
+    if(_probe_rc EQUAL 0)
+        set(${_out_var} TRUE PARENT_SCOPE)
+    else()
+        set(${_out_var} FALSE PARENT_SCOPE)
+    endif()
+endfunction()
+
+_infer_probe_nvcc_flag("--compress-mode=size" _infer_has_compress_mode)
 
 function(_infer_format_sm_code _sm _out_arch_suffix)
     if(_sm STREQUAL "90" AND _infer_has_90a)
@@ -119,6 +140,8 @@ if(INFER_CUDA_ARCH_MODE STREQUAL "dev")
             endif()
         endif()
     endif()
+    string(STRIP "${_dev_sm}" _dev_sm)
+    string(REPLACE "." "" _dev_sm "${_dev_sm}")
     string(REGEX REPLACE "^sm_" "" _dev_sm "${_dev_sm}")
     string(REGEX REPLACE "a$" "" _dev_sm_num "${_dev_sm}")
     if(NOT _dev_sm_num)
@@ -137,13 +160,15 @@ set(_infer_common_nvcc_flags
     -std=c++17
     -O3
     --fatbin
-    --compress-mode=size
     --extra-device-vectorization
     --expt-relaxed-constexpr
     --display-error-number
     -Werror=all-warnings
     "--threads=${INFER_NVCC_THREADS}"
 )
+if(_infer_has_compress_mode)
+    list(APPEND _infer_common_nvcc_flags "--compress-mode=size")
+endif()
 
 set(_infer_host_strict_flag "-Xcompiler=-Wall,-Wextra,-Wshadow,-Wconversion,-Werror")
 set(_infer_strict_fp_flags --fmad=false --ftz=false --prec-div=true --prec-sqrt=true)

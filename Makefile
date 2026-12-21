@@ -3,6 +3,8 @@
 PYTHON ?= python3
 CARGO ?= cargo
 TARGET ?=
+CUDA_ARCH ?=
+CUDA_ARCH_FLAG := $(if $(strip $(CUDA_ARCH)),--cuda-arch $(CUDA_ARCH),)
 LOCAL_BUILD_ARGS ?=
 CARGO_ZIGBUILD_VERSION := 0.23.4
 DIST_DIR ?= artifacts/packages
@@ -14,12 +16,14 @@ KERNELS_OUT ?= target/kernels/aot
 LIBRARY ?=
 REV ?=
 
-.PHONY: help build local-build check-env test test-package package verify-package accept clean-artifacts
+.PHONY: help build local-build check-env check-hopper test test-package package verify-package accept clean-artifacts
 help:
 	@echo 'Tests: make test  # the workspace test entries, nothing else'
-	@echo 'Native developer build (no Python or Zig required):'
-	@echo '  make local-build  # native release CLI with auto-discovered host SDK/CUDA'
-	@echo '  make check-env    # verify host toolchain, SDK/CUDA headers, and optional Zig'
+	@echo 'Native developer build (no Zig required):'
+	@echo '  make local-build                     # native release CLI with auto-discovered host SDK/CUDA'
+	@echo '  make local-build CUDA_ARCH=native    # fast single-SM CUDA build for the local GPU (e.g. sm_90a)'
+	@echo '  make check-env                       # verify host toolchain, CUDA/CMake/Ninja/Python, SDK, and optional Zig'
+	@echo '  make check-hopper                    # build and run sm_90a hopper-attention-check'
 	@echo 'Target & packaging pipelines (Linux/CUDA or macOS/Metal):'
 	@echo '  make build TARGET=<rust-target>[.<glibc>]'
 	@echo '  make test-package | package TARGET=<rust-target>[.<glibc>]'
@@ -42,26 +46,30 @@ test:
 	./tools/check/gate.sh test
 
 build:
-	$(CARGO) run --locked --quiet -p infer-build -- build --platform auto --target "$(TARGET)"
+	$(CARGO) run --locked --quiet -p infer-build -- build --platform auto --target "$(TARGET)" $(CUDA_ARCH_FLAG)
 
 test-package package:
 	$(PYTHON) tools/package/package.py $(patsubst test-package,test,$@) --platform auto --target "$(TARGET)" --out "$(DIST_DIR)"
 
 # Cargo features are compile-time and cannot be selected by the CLI at runtime. `infer-build`
 # shares `tools/build/src/plan/mod.rs` with root `build.rs` and auto-discovers host CUDA/SDK paths
-# without requiring Python or Zig.
+# without requiring Zig. Pass CUDA_ARCH=native or CUDA_ARCH=sm_90a for fast single-SM CUDA builds.
 local-build:
-	$(CARGO) run --locked --quiet -p infer-build -- local-build $(LOCAL_BUILD_ARGS)
+	$(CARGO) run --locked --quiet -p infer-build -- local-build $(CUDA_ARCH_FLAG) $(LOCAL_BUILD_ARGS)
 
 check-env:
 	$(CARGO) run --locked --quiet -p infer-build -- check-env
+
+check-hopper:
+	$(CARGO) run --locked --quiet -p infer-build -- local-build --cuda-arch sm_90a --package infer-backend-cuda --example hopper-attention-check $(LOCAL_BUILD_ARGS)
+	"$${CARGO_TARGET_DIR:-target}/release/examples/hopper-attention-check"
 
 # Recursive Make expansion is deliberately avoided: each package action sequences
 # target checks -> Zig release -> archive -> integrity/native smoke -> publication.
 define platform_targets
 .PHONY: build-$(1) test-$(1) package-$(1)
 build-$(1):
-	$$(CARGO) run --locked --quiet -p infer-build -- build --platform $(1) --target "$$(TARGET)"
+	$$(CARGO) run --locked --quiet -p infer-build -- build --platform $(1) --target "$$(TARGET)" $$(CUDA_ARCH_FLAG)
 
 test-$(1) package-$(1):
 	$$(PYTHON) tools/package/package.py $$(word 1,$$(subst -, ,$$@)) --platform $(1) --target "$$(TARGET)" --out "$$(DIST_DIR)"

@@ -187,12 +187,9 @@ fn configure_cmake(
         .arg(format!("-DINFER_FATBIN_OUT_DIR={}", out_dir.display()))
         .arg(format!("-DINFER_CUDA_ARCH_MODE={arch_mode}"));
 
-    if let Some(arch) = env::var_os("INFER_CUDA_ARCH") {
-        cmd.arg(format!(
-            "-DINFER_CUDA_ARCH={}",
-            PathBuf::from(arch).display()
-        ));
-    }
+    // Always pass INFER_CUDA_ARCH so switching back to native/release clears stale CMakeCache entries.
+    let arch = env::var("INFER_CUDA_ARCH").unwrap_or_default();
+    cmd.arg(format!("-DINFER_CUDA_ARCH={arch}"));
     if let Some(launcher) = env::var_os("INFER_NVCC_LAUNCHER") {
         cmd.arg(format!(
             "-DINFER_NVCC_LAUNCHER={}",
@@ -309,7 +306,7 @@ fn find_nvcc() -> BuildResult<PathBuf> {
         .ok_or_else(|| {
             concat!(
                 "CUDA compiler `nvcc` was not found in CUDA_NVCC, CUDA_TOOLKIT_PATH, CUDA_HOME, ",
-                "CUDA_PATH, PATH, /usr/local/cuda*, or /opt/cuda; install CUDA Toolkit 13.2+ to ",
+                "CUDA_PATH, PATH, /usr/local/cuda*, or /opt/cuda; install CUDA Toolkit 12.4+ to ",
                 "build `infer-cuda-kernels` with feature `fatbin`",
             )
             .into()
