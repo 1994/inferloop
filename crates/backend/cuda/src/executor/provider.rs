@@ -194,18 +194,19 @@ impl CudaExecutor {
         } else {
             (None, self.drafter.model_ref())
         };
-        self.prefix
-            .reuse(
-                tokens,
-                maximum,
-                &mut Restore {
-                    device: self.loaded.device(),
-                    sequence,
-                    pools: draft_pool,
-                    draft_model,
-                },
-            )
-            .map(|matched| matched.unwrap_or(0))
+        let mut restore = Restore {
+            device: self.loaded.device(),
+            sequence,
+            pools: draft_pool,
+            draft_model,
+            pages_exhausted: false,
+        };
+        match self.prefix.reuse(tokens, maximum, &mut restore) {
+            Ok(matched) => Ok(matched.unwrap_or(0)),
+            // The slot could not lease the restored rows; the prompt prefills instead.
+            Err(_) if restore.pages_exhausted => Ok(0),
+            Err(error) => Err(error),
+        }
     }
 
     #[cfg(test)]

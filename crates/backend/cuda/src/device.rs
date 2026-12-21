@@ -479,10 +479,11 @@ pub(crate) fn coalesce_runs(
         let (dst, src, mut elements) = pending?;
         pending = None;
         for next in runs.by_ref() {
-            if dst.checked_add(elements) == Some(next.0)
-                && src.checked_add(elements) == Some(next.1)
-            {
-                elements += next.2;
+            let continues = dst.checked_add(elements) == Some(next.0)
+                && src.checked_add(elements) == Some(next.1);
+            // A sum past the address space stays two runs, which `copy_runs` then rejects.
+            if let (true, Some(total)) = (continues, elements.checked_add(next.2)) {
+                elements = total;
             } else {
                 pending = Some(next);
                 break;

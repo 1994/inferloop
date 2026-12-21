@@ -644,17 +644,20 @@ impl Draft for FatbinDraft {
         }
         let width = group * dim;
         let slots = rows / block;
-        if let Some(split) = split
-            && stacked_mma_serves(block * group, dim, KvCacheEncoding::Bf16)
-        {
-            return record_stacked_draft(self.ordinal, recording, &attention, split);
-        }
         let _ = out.require("draft attention out", rows * kv_heads * width)?;
         let _ = queries.require("draft attention q", rows * kv_heads * width)?;
         let _ = keys.require("draft attention k", kv_heads * capacity * dim)?;
         let _ = values.require("draft attention v", kv_heads * capacity * dim)?;
         let _ = bases.require("draft attention bases", slots)?;
         let _ = rings.require("draft attention rings", slots)?;
+        let stacked_rows = block
+            .checked_mul(group)
+            .ok_or_else(|| Error::invalid("draft attention rows overflow"))?;
+        if let Some(split) = split
+            && stacked_mma_serves(stacked_rows, dim, KvCacheEncoding::Bf16)
+        {
+            return record_stacked_draft(self.ordinal, recording, &attention, split);
+        }
         for buf in [out, queries] {
             recording.retain(buf);
         }

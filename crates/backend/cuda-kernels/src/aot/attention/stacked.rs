@@ -2,6 +2,7 @@
 //! query row that reads that head, so a verification step reads each page once for all its
 //! candidates instead of once per lane group.
 use super::super::core_module::{CoreEntries, idx, u32_of};
+use super::super::driver::Function;
 use super::super::runtime::{Argument, LaunchSpec};
 use super::{Bf16Merge, FatbinAttention, META_STRIDE, attention_entries, retain_kv};
 use crate::contract::attention::{
@@ -43,6 +44,14 @@ pub(super) fn launch_shape(rows: usize, dim: usize) -> Result<(u32, u32)> {
     let stride = (dim + SHARED_PAD) * size_of::<u16>();
     let bytes = (tiles * TILE_ROWS + STAGES * 2 * keys) * stride;
     Ok((u32_of(tiles * WARP_THREADS)?, u32_of(bytes)?))
+}
+
+/// Opt `function` into the dynamic shared memory of its widest launch. The attribute belongs to
+/// the process-wide function, so a narrower launch recorded later must not lower it below a node
+/// already captured with more rows.
+fn opt_into_shared(function: &Function, dim: usize) -> Result<()> {
+    let (_, widest) = launch_shape(STACKED_MMA_ROWS, dim)?;
+    function.set_max_dynamic_shared_memory(widest)
 }
 
 /// The verification kernel for a head width, query precision and cache encoding.
@@ -123,6 +132,8 @@ impl FatbinAttention {
             plan.per_lane,
             cache.buffers.encoding(),
         ) || plan.parts == 0
+            || plan.lanes == 0
+            || plan.table_rows == 0
             || !plan.lanes.is_multiple_of(plan.table_group)
             || plan.lanes / plan.table_group > plan.table_rows
             || (cache.dim, cache.groups) != (decode.dim, decode.kv_heads)
@@ -173,7 +184,7 @@ impl FatbinAttention {
         let entries = attention_entries(self.ordinal)?;
         let (threads, shared) = launch_shape(plan.table_group * group, dim)?;
         let function = entries.function(entry)?;
-        function.set_max_dynamic_shared_memory(shared)?;
+        opt_into_shared(function, dim)?;
         LaunchSpec::new(
             Arc::clone(function),
             (u32_of(kv_heads)?, u32_of(plan.parts)?, u32_of(sequences)?),
@@ -314,7 +325,7 @@ pub(in crate::aot) fn record_stacked_draft(
     };
     let (threads, shared) = launch_shape(stacked, dim)?;
     let function = entries.function(entry)?;
-    function.set_max_dynamic_shared_memory(shared)?;
+    opt_into_shared(function, dim)?;
     LaunchSpec::new(
         Arc::clone(function),
         (u32_of(kv_heads)?, u32_of(split.parts)?, u32_of(slots)?),

@@ -775,6 +775,20 @@ pub trait Attention: Send + Sync {
         Err(unsupported("Attention::decode_split_bf16"))
     }
 
+    /// Whether this source records a lane batch of `decode` as one stacked launch per sequence
+    /// (see the free [`stacks_lanes`]), whose partials keep one row per query head and whose
+    /// split is per sequence. A source without the stacked kernel always splits per lane.
+    fn stacks_lanes(
+        &self,
+        decode: &DecodePlan,
+        table_group: usize,
+        per_lane: bool,
+        encoding: KvCacheEncoding,
+    ) -> bool {
+        let _ = (decode, table_group, per_lane, encoding);
+        false
+    }
+
     /// BF16 split decode across a pool's lanes.
     /// # Errors
     /// See the trait.

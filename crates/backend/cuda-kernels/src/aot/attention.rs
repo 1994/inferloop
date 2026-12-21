@@ -14,6 +14,7 @@ use crate::contract::buffer::{Bf16, Buffer};
 use crate::contract::catalog::CANONICAL_MAX_HEAD_DIM;
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
+use infer_ir::KvCacheEncoding;
 use std::sync::{Arc, OnceLock};
 
 mod stacked;
@@ -1312,6 +1313,16 @@ impl Attention for FatbinAttention {
             partials,
             buffers,
         )
+    }
+
+    fn stacks_lanes(
+        &self,
+        decode: &DecodePlan,
+        table_group: usize,
+        per_lane: bool,
+        encoding: KvCacheEncoding,
+    ) -> bool {
+        stacks_lanes(decode, table_group, per_lane, encoding)
     }
 
     fn decode_lanes_bf16(
