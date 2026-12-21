@@ -15,10 +15,9 @@ use crate::tuning::attention::decode::{
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     AppendBf16Buffers, AppendBuffers, Attention, DecodeBf16Buffers, DecodeBuffers, DecodePlan,
-    KvCache, LanesAppendPlan, LanesDecodePlan, Partials, Recording, stacked_mma_serves,
+    KvCache, LanesAppendPlan, LanesDecodePlan, Partials, Recording, stacked_mma_shape,
     stacks_lanes,
 };
-use infer_ir::KvCacheEncoding;
 use infer_ir::{DataflowGraph, TensorNode, TensorOp};
 #[cfg(test)]
 use std::cell::Cell;
@@ -55,14 +54,13 @@ fn partial_rows(
     let per_lane = grouped_scratch_groups(heads, kv_heads, multiprocessors, lanes)?
         .checked_mul(GROUPED_ROWS)?;
     let group = heads / kv_heads;
-    let stacked =
-        if table_group > 1 && stacked_mma_serves(table_group * group, dim, KvCacheEncoding::Bf16) {
-            grouped_scratch_groups(heads, kv_heads, multiprocessors, slots)?
-                .checked_mul(table_group)?
-                .checked_mul(group)?
-        } else {
-            0
-        };
+    let stacked = if table_group > 1 && stacked_mma_shape(table_group * group, dim) {
+        grouped_scratch_groups(heads, kv_heads, multiprocessors, slots)?
+            .checked_mul(table_group)?
+            .checked_mul(group)?
+    } else {
+        0
+    };
     Some(per_lane.max(stacked))
 }
 

@@ -27,9 +27,9 @@ pub use attention::{
     LanesDecodePlan, MAX_GROUPED_PARTS, PARTIAL_SCALARS, POOLED_TABLES, Partials,
     PooledAppendBuffers, PooledDecodeBuffers, PooledPlan, PrefillAppendPlan, PrefillDecodePlan,
     RaggedAppendBf16Buffers, RaggedAppendBuffers, RaggedAppendPlan, SPLIT_MAX_PARTS,
-    STACKED_LANE_ROWS, STACKED_MMA_HEAD_DIMS, STACKED_MMA_ROWS, STACKED_ROWS, SplitDecodePlan,
-    VERIFY_LANES, VerifyDecodeBf16Buffers, VerifyDecodeBuffers, kv_row_len, stacked_mma_serves,
-    stacks_lanes,
+    STACKED_LANE_ROWS, STACKED_MMA_HEAD_DIMS, STACKED_MMA_KV, STACKED_MMA_ROWS, STACKED_ROWS,
+    SplitDecodePlan, VERIFY_LANES, VerifyDecodeBf16Buffers, VerifyDecodeBuffers, kv_row_len,
+    stacked_mma_serves, stacked_mma_shape, stacks_lanes,
 };
 pub use block_residual::{
     AttentionOperands, BiasedAttention, BlockResidual, GATED_UPDATE_OPERANDS, HeadClip, LogGain,

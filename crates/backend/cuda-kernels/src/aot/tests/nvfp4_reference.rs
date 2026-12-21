@@ -38,6 +38,16 @@ fn e4m3_bits(value: f32) -> u8 {
         .expect("an E4M3 value")
 }
 
+/// The value of a signed E4M3 code (the KV cache's FP8 element), NaN codes excluded.
+pub fn e4m3_signed(bits: u8) -> f32 {
+    let magnitude = e4m3_value(bits & E4M3_FINITE_CODES);
+    if bits & !E4M3_FINITE_CODES == 0 {
+        magnitude
+    } else {
+        -magnitude
+    }
+}
+
 fn e4m3_value(bits: u8) -> f32 {
     let exponent = i32::from(bits >> 3);
     let mantissa = f32::from(bits & 7);

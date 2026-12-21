@@ -42,7 +42,15 @@ const FMT_F16: i32 = 2;
 const FMT_BF16: i32 = 3;
 const FMT_NVFP4: i32 = 4;
 
-const ENTRIES: [&str; 47] = [
+const ENTRIES: [&str; 55] = [
+    "attn_stacked_verify_d128_fp8",
+    "attn_stacked_verify_d128_nvfp4",
+    "attn_stacked_verify_d128_bf16_fp8",
+    "attn_stacked_verify_d128_bf16_nvfp4",
+    "attn_stacked_verify_d256_fp8",
+    "attn_stacked_verify_d256_nvfp4",
+    "attn_stacked_verify_d256_bf16_fp8",
+    "attn_stacked_verify_d256_bf16_nvfp4",
     "attn_stacked_verify_d128",
     "attn_stacked_verify_d256",
     "attn_stacked_verify_d128_bf16",

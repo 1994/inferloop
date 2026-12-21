@@ -1943,14 +1943,16 @@ __device__ __forceinline__ __nv_bfloat16 to_bf16(float value) { return __float2b
 template <>
 __device__ __forceinline__ __nv_bfloat16 to_bf16(__nv_bfloat16 value) { return value; }
 
-// Stage K and V rows `[t0, t0 + KEYS)` of `kv_head` into stage buffers; keys outside
-// `[k_lo, k_hi]` are zero-filled so masked weights never multiply stale values.
-template <int DIM, typename Keys>
+// Stage K and V rows `[t0, t0 + KEYS)` of `kv_head` into stage buffers as BF16; keys outside
+// `[k_lo, k_hi]` are zero-filled so masked weights never multiply stale values. BF16 pages copy
+// asynchronously; FP8 and NVFP4 pages decode through registers (both convert to BF16 exactly)
+// and leave their per-tensor scales to the caller.
+template <int DIM, int FMT, typename Keys>
 __device__ __forceinline__ void stacked_stage(
     __nv_bfloat16* s_k,
     __nv_bfloat16* s_v,
-    const __nv_bfloat16* __restrict__ keys,
-    const __nv_bfloat16* __restrict__ values,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
     const Keys& addr,
     int64_t head_base,
     int t0,
@@ -1965,22 +1967,45 @@ __device__ __forceinline__ void stacked_stage(
         const int key = t0 + t;
         const bool valid = key >= k_lo && key <= k_hi;
         const int64_t off = valid ? (head_base + addr.row(key)) * DIM + col : 0;
-        stacked_cp_async(smem_u32(s_k + t * S::STRIDE + col), keys + off, valid);
-        stacked_cp_async(smem_u32(s_v + t * S::STRIDE + col), values + off, valid);
+        __nv_bfloat16* k_dst = s_k + t * S::STRIDE + col;
+        __nv_bfloat16* v_dst = s_v + t * S::STRIDE + col;
+        if constexpr (FMT == FMT_BF16) {
+            stacked_cp_async(smem_u32(k_dst), static_cast<const __nv_bfloat16*>(keys) + off, valid);
+            stacked_cp_async(smem_u32(v_dst), static_cast<const __nv_bfloat16*>(values) + off, valid);
+        } else {
+            float k_vals[STACKED_CHUNK];
+            float v_vals[STACKED_CHUNK];
+            if (valid) {
+                kv_load_vec_t<FMT, STACKED_CHUNK>(keys, off, DIM, k_vals);
+                kv_load_vec_t<FMT, STACKED_CHUNK>(values, off, DIM, v_vals);
+            } else {
+#pragma unroll
+                for (int e = 0; e < STACKED_CHUNK; ++e) {
+                    k_vals[e] = 0.0f;
+                    v_vals[e] = 0.0f;
+                }
+            }
+            *reinterpret_cast<uint4*>(k_dst) = make_uint4(
+                pack_bf16(k_vals[0], k_vals[1]), pack_bf16(k_vals[2], k_vals[3]),
+                pack_bf16(k_vals[4], k_vals[5]), pack_bf16(k_vals[6], k_vals[7]));
+            *reinterpret_cast<uint4*>(v_dst) = make_uint4(
+                pack_bf16(v_vals[0], v_vals[1]), pack_bf16(v_vals[2], v_vals[3]),
+                pack_bf16(v_vals[4], v_vals[5]), pack_bf16(v_vals[6], v_vals[7]));
+        }
     }
 }
 
 // Attend `rows` stacked rows (row `r`'s range is `row_at(r)`) over keys `[k_lo, k_hi]` of KV head
 // `head_base / capacity`, writing one split partial per row. At most 64 rows (four warps); the CTA
 // has `ceil(rows / 16)` warps and `StackedShared<DIM>(rows)` bytes of dynamic shared memory.
-template <int DIM, typename ActT, typename Keys, typename RowAt>
+template <int DIM, int FMT, typename ActT, typename Keys, typename RowAt>
 __device__ __forceinline__ void stacked_attend(
     float* __restrict__ numerator,
     float* __restrict__ maxima,
     float* __restrict__ sums,
     const ActT* __restrict__ q,
-    const __nv_bfloat16* __restrict__ keys,
-    const __nv_bfloat16* __restrict__ values,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
     const Keys& addr,
     int64_t head_base,
     int rows,
@@ -2044,7 +2069,7 @@ __device__ __forceinline__ void stacked_attend(
     const int tiles = k_lo >= 0 && k_hi >= k_lo ? (k_hi - first) / S::KEYS + 1 : 0;
     auto stage = [&](int tile) {
         __nv_bfloat16* s_k = s_kv + (tile % STACKED_STAGES) * 2 * S::TILE_ELEMS;
-        stacked_stage<DIM>(s_k, s_k + S::TILE_ELEMS, keys, values, addr, head_base,
+        stacked_stage<DIM, FMT>(s_k, s_k + S::TILE_ELEMS, keys, values, addr, head_base,
                            first + tile * S::KEYS, k_lo, k_hi);
     };
     if (tiles > 0) {
@@ -2176,14 +2201,14 @@ __device__ __forceinline__ void stacked_attend(
 
 // Verification over paged KV: CTA `(kv, split, seq)` stacks the `table_group` candidate lanes of
 // sequence `seq` times the query group of KV head `kv`. Partials use the grouped lane layout.
-template <int DIM, typename ActT>
+template <int DIM, int FMT, typename ActT>
 __device__ __forceinline__ void stacked_verify_impl(
     float* __restrict__ numerator,
     float* __restrict__ maxima,
     float* __restrict__ sums,
     const ActT* __restrict__ q,
-    const __nv_bfloat16* __restrict__ keys,
-    const __nv_bfloat16* __restrict__ values,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
     const int* __restrict__ metadata,
     const int* __restrict__ table,
     int heads,
@@ -2242,7 +2267,7 @@ __device__ __forceinline__ void stacked_verify_impl(
         return row;
     };
     const float scale_log2 = rsqrtf(static_cast<float>(DIM)) * k_scale * LOG2E;
-    stacked_attend<DIM>(numerator, maxima, sums, q, keys, values, addr,
+    stacked_attend<DIM, FMT>(numerator, maxima, sums, q, keys, values, addr,
                         static_cast<int64_t>(kv) * capacity, rows, k_lo, k_hi, scale_log2, v_scale,
                         row_at);
 }
@@ -2301,7 +2326,7 @@ __device__ __forceinline__ void stacked_draft_impl(
         return row;
     };
     const float scale_log2 = rsqrtf(static_cast<float>(DIM)) * LOG2E;
-    stacked_attend<DIM>(numerator, maxima, sums, queries, keys, values, addr,
+    stacked_attend<DIM, FMT_BF16>(numerator, maxima, sums, queries, keys, values, addr,
                         static_cast<int64_t>(kv) * capacity, block * group, k_lo, k_hi, scale_log2,
                         1.0f, row_at);
 }
@@ -3571,8 +3596,8 @@ __global__ void __launch_bounds__(128) attn_stacked_verify_d128(
     float* __restrict__ maxima,
     float* __restrict__ sums,
     const float* __restrict__ q,
-    const __nv_bfloat16* __restrict__ keys,
-    const __nv_bfloat16* __restrict__ values,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
     const int* __restrict__ metadata,
     const int* __restrict__ table,
     int heads,
@@ -3587,7 +3612,59 @@ __global__ void __launch_bounds__(128) attn_stacked_verify_d128(
     int table_cols,
     int table_group,
     int meta_stride) {
-    stacked_verify_impl<128>(
+    stacked_verify_impl<128, FMT_BF16>(
+        numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity, window,
+        k_scale, v_scale, block_size, parts, row_stride, table_cols, table_group, meta_stride);
+}
+
+__global__ void __launch_bounds__(128) attn_stacked_verify_d128_fp8(
+    float* __restrict__ numerator,
+    float* __restrict__ maxima,
+    float* __restrict__ sums,
+    const float* __restrict__ q,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int heads,
+    int kv_heads,
+    int capacity,
+    int window,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int parts,
+    int row_stride,
+    int table_cols,
+    int table_group,
+    int meta_stride) {
+    stacked_verify_impl<128, FMT_FP8>(
+        numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity, window,
+        k_scale, v_scale, block_size, parts, row_stride, table_cols, table_group, meta_stride);
+}
+
+__global__ void __launch_bounds__(128) attn_stacked_verify_d128_nvfp4(
+    float* __restrict__ numerator,
+    float* __restrict__ maxima,
+    float* __restrict__ sums,
+    const float* __restrict__ q,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int heads,
+    int kv_heads,
+    int capacity,
+    int window,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int parts,
+    int row_stride,
+    int table_cols,
+    int table_group,
+    int meta_stride) {
+    stacked_verify_impl<128, FMT_NVFP4>(
         numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity, window,
         k_scale, v_scale, block_size, parts, row_stride, table_cols, table_group, meta_stride);
 }
@@ -3597,8 +3674,8 @@ __global__ void __launch_bounds__(128) attn_stacked_verify_d128_bf16(
     float* __restrict__ maxima,
     float* __restrict__ sums,
     const __nv_bfloat16* __restrict__ q,
-    const __nv_bfloat16* __restrict__ keys,
-    const __nv_bfloat16* __restrict__ values,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
     const int* __restrict__ metadata,
     const int* __restrict__ table,
     int heads,
@@ -3613,7 +3690,59 @@ __global__ void __launch_bounds__(128) attn_stacked_verify_d128_bf16(
     int table_cols,
     int table_group,
     int meta_stride) {
-    stacked_verify_impl<128>(
+    stacked_verify_impl<128, FMT_BF16>(
+        numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity, window,
+        k_scale, v_scale, block_size, parts, row_stride, table_cols, table_group, meta_stride);
+}
+
+__global__ void __launch_bounds__(128) attn_stacked_verify_d128_bf16_fp8(
+    float* __restrict__ numerator,
+    float* __restrict__ maxima,
+    float* __restrict__ sums,
+    const __nv_bfloat16* __restrict__ q,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int heads,
+    int kv_heads,
+    int capacity,
+    int window,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int parts,
+    int row_stride,
+    int table_cols,
+    int table_group,
+    int meta_stride) {
+    stacked_verify_impl<128, FMT_FP8>(
+        numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity, window,
+        k_scale, v_scale, block_size, parts, row_stride, table_cols, table_group, meta_stride);
+}
+
+__global__ void __launch_bounds__(128) attn_stacked_verify_d128_bf16_nvfp4(
+    float* __restrict__ numerator,
+    float* __restrict__ maxima,
+    float* __restrict__ sums,
+    const __nv_bfloat16* __restrict__ q,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int heads,
+    int kv_heads,
+    int capacity,
+    int window,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int parts,
+    int row_stride,
+    int table_cols,
+    int table_group,
+    int meta_stride) {
+    stacked_verify_impl<128, FMT_NVFP4>(
         numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity, window,
         k_scale, v_scale, block_size, parts, row_stride, table_cols, table_group, meta_stride);
 }
@@ -3645,8 +3774,8 @@ __global__ void __launch_bounds__(128) attn_stacked_verify_d256(
     float* __restrict__ maxima,
     float* __restrict__ sums,
     const float* __restrict__ q,
-    const __nv_bfloat16* __restrict__ keys,
-    const __nv_bfloat16* __restrict__ values,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
     const int* __restrict__ metadata,
     const int* __restrict__ table,
     int heads,
@@ -3661,7 +3790,59 @@ __global__ void __launch_bounds__(128) attn_stacked_verify_d256(
     int table_cols,
     int table_group,
     int meta_stride) {
-    stacked_verify_impl<256>(
+    stacked_verify_impl<256, FMT_BF16>(
+        numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity, window,
+        k_scale, v_scale, block_size, parts, row_stride, table_cols, table_group, meta_stride);
+}
+
+__global__ void __launch_bounds__(128) attn_stacked_verify_d256_fp8(
+    float* __restrict__ numerator,
+    float* __restrict__ maxima,
+    float* __restrict__ sums,
+    const float* __restrict__ q,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int heads,
+    int kv_heads,
+    int capacity,
+    int window,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int parts,
+    int row_stride,
+    int table_cols,
+    int table_group,
+    int meta_stride) {
+    stacked_verify_impl<256, FMT_FP8>(
+        numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity, window,
+        k_scale, v_scale, block_size, parts, row_stride, table_cols, table_group, meta_stride);
+}
+
+__global__ void __launch_bounds__(128) attn_stacked_verify_d256_nvfp4(
+    float* __restrict__ numerator,
+    float* __restrict__ maxima,
+    float* __restrict__ sums,
+    const float* __restrict__ q,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int heads,
+    int kv_heads,
+    int capacity,
+    int window,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int parts,
+    int row_stride,
+    int table_cols,
+    int table_group,
+    int meta_stride) {
+    stacked_verify_impl<256, FMT_NVFP4>(
         numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity, window,
         k_scale, v_scale, block_size, parts, row_stride, table_cols, table_group, meta_stride);
 }
@@ -3671,8 +3852,8 @@ __global__ void __launch_bounds__(128) attn_stacked_verify_d256_bf16(
     float* __restrict__ maxima,
     float* __restrict__ sums,
     const __nv_bfloat16* __restrict__ q,
-    const __nv_bfloat16* __restrict__ keys,
-    const __nv_bfloat16* __restrict__ values,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
     const int* __restrict__ metadata,
     const int* __restrict__ table,
     int heads,
@@ -3687,7 +3868,59 @@ __global__ void __launch_bounds__(128) attn_stacked_verify_d256_bf16(
     int table_cols,
     int table_group,
     int meta_stride) {
-    stacked_verify_impl<256>(
+    stacked_verify_impl<256, FMT_BF16>(
+        numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity, window,
+        k_scale, v_scale, block_size, parts, row_stride, table_cols, table_group, meta_stride);
+}
+
+__global__ void __launch_bounds__(128) attn_stacked_verify_d256_bf16_fp8(
+    float* __restrict__ numerator,
+    float* __restrict__ maxima,
+    float* __restrict__ sums,
+    const __nv_bfloat16* __restrict__ q,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int heads,
+    int kv_heads,
+    int capacity,
+    int window,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int parts,
+    int row_stride,
+    int table_cols,
+    int table_group,
+    int meta_stride) {
+    stacked_verify_impl<256, FMT_FP8>(
+        numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity, window,
+        k_scale, v_scale, block_size, parts, row_stride, table_cols, table_group, meta_stride);
+}
+
+__global__ void __launch_bounds__(128) attn_stacked_verify_d256_bf16_nvfp4(
+    float* __restrict__ numerator,
+    float* __restrict__ maxima,
+    float* __restrict__ sums,
+    const __nv_bfloat16* __restrict__ q,
+    const void* __restrict__ keys,
+    const void* __restrict__ values,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int heads,
+    int kv_heads,
+    int capacity,
+    int window,
+    float k_scale,
+    float v_scale,
+    int block_size,
+    int parts,
+    int row_stride,
+    int table_cols,
+    int table_group,
+    int meta_stride) {
+    stacked_verify_impl<256, FMT_NVFP4>(
         numerator, maxima, sums, q, keys, values, metadata, table, heads, kv_heads, capacity, window,
         k_scale, v_scale, block_size, parts, row_stride, table_cols, table_group, meta_stride);
 }

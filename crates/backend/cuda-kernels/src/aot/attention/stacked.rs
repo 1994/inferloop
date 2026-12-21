@@ -45,6 +45,43 @@ pub(super) fn launch_shape(rows: usize, dim: usize) -> Result<(u32, u32)> {
     Ok((u32_of(tiles * WARP_THREADS)?, u32_of(bytes)?))
 }
 
+/// The verification kernel for a head width, query precision and cache encoding.
+fn verify_entry(wide: bool, bf16_query: bool, encoding: KvCacheEncoding) -> Result<&'static str> {
+    const ENTRIES: [[[&str; 3]; 2]; 2] = [
+        [
+            [
+                "attn_stacked_verify_d128",
+                "attn_stacked_verify_d128_fp8",
+                "attn_stacked_verify_d128_nvfp4",
+            ],
+            [
+                "attn_stacked_verify_d128_bf16",
+                "attn_stacked_verify_d128_bf16_fp8",
+                "attn_stacked_verify_d128_bf16_nvfp4",
+            ],
+        ],
+        [
+            [
+                "attn_stacked_verify_d256",
+                "attn_stacked_verify_d256_fp8",
+                "attn_stacked_verify_d256_nvfp4",
+            ],
+            [
+                "attn_stacked_verify_d256_bf16",
+                "attn_stacked_verify_d256_bf16_fp8",
+                "attn_stacked_verify_d256_bf16_nvfp4",
+            ],
+        ],
+    ];
+    let format = match encoding {
+        KvCacheEncoding::Bf16 => 0,
+        KvCacheEncoding::Fp8E4m3 => 1,
+        KvCacheEncoding::NvFp4 => 2,
+        _ => return Err(Error::invalid("stacked attention cache encoding")),
+    };
+    Ok(ENTRIES[usize::from(wide)][usize::from(bf16_query)][format])
+}
+
 /// The partial row stride of a stacked launch: one row per query head of a KV head's group.
 pub(super) const fn row_stride(group: usize) -> usize {
     group
@@ -104,32 +141,23 @@ impl FatbinAttention {
         let _ = partials.maxima.require("stacked maxima", rows)?;
         let _ = partials.sums.require("stacked sums", rows)?;
         let elements = plan.lanes * heads * dim;
-        let (query, metadata, table, entry) = match io {
+        let (query, metadata, table, bf16_query) = match io {
             StackedIo::F32(b) => {
                 let _ = b.output.require("stacked output", elements)?;
                 let _ = b.query.require("stacked query", elements)?;
                 recording.retain(b.output);
                 recording.retain(b.query);
-                let entry = if dim == WIDE_DIM {
-                    "attn_stacked_verify_d256"
-                } else {
-                    "attn_stacked_verify_d128"
-                };
-                (Argument::buffer(b.query), b.metadata, b.table, entry)
+                (Argument::buffer(b.query), b.metadata, b.table, false)
             }
             StackedIo::Bf16(b) => {
                 let _ = b.output.require("stacked output", elements)?;
                 let _ = b.query.require("stacked query", elements)?;
                 recording.retain(b.output);
                 recording.retain(b.query);
-                let entry = if dim == WIDE_DIM {
-                    "attn_stacked_verify_d256_bf16"
-                } else {
-                    "attn_stacked_verify_d128_bf16"
-                };
-                (Argument::buffer(b.query), b.metadata, b.table, entry)
+                (Argument::buffer(b.query), b.metadata, b.table, true)
             }
         };
+        let entry = verify_entry(dim == WIDE_DIM, bf16_query, cache.buffers.encoding())?;
         if !table.len().is_multiple_of(plan.table_rows) {
             return Err(Error::invalid("stacked attention table invalid"));
         }

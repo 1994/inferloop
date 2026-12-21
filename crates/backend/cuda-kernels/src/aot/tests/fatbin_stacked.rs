@@ -1,6 +1,7 @@
 //! The stacked tensor-core split-KV kernels against an independent scalar reference.
+use super::nvfp4_reference;
 use crate::aot::kernels;
-use crate::aot::runtime::{Device, bf16};
+use crate::aot::runtime::{Allocation, Device, bf16, f8e4m3fn};
 use crate::contract::attention::{
     DecodeBf16Buffers, DecodeBuffers, DecodePlan, KvBuffers, KvCache, LanesDecodePlan, Partials,
     stacks_lanes,
@@ -83,16 +84,52 @@ struct Case {
     window: usize,
     parts: usize,
     bf16_io: bool,
+    encoding: KvCacheEncoding,
+}
+
+/// Per-tensor scale of the FP8 test cache.
+const FP8_SCALE: f32 = 0.25;
+/// Per-tensor global scale of the NVFP4 test cache.
+const NVFP4_GLOBAL: f32 = 0.25 / 6.0;
+/// E4M3 codes below this have exponent fields up to 7, so magnitudes stay under 2.
+const FP8_SMALL_CODES: usize = 0x40;
+/// The sign bit of an E4M3 code.
+const FP8_SIGN: u8 = 0x80;
+
+/// Key and value pages of one encoding.
+enum Pages {
+    Bf16([Allocation<bf16>; 2]),
+    Fp8([Allocation<f8e4m3fn>; 2]),
+    NvFp4([Allocation<u8>; 2]),
+}
+
+impl Pages {
+    fn buffers(&self) -> KvBuffers<'_> {
+        match self {
+            Self::Bf16([keys, values]) => KvBuffers::Bf16 {
+                keys: keys.bf16_buffer(),
+                values: values.bf16_buffer(),
+            },
+            Self::Fp8([keys, values]) => KvBuffers::Fp8 {
+                keys: keys.operand(),
+                values: values.operand(),
+            },
+            Self::NvFp4([keys, values]) => KvBuffers::NvFp4 {
+                keys: keys.buffer().nvfp4_kv(),
+                values: values.buffer().nvfp4_kv(),
+            },
+        }
+    }
 }
 
 /// Host copies of one case's paged cache, positions and queries.
 struct Fixture {
     longest: usize,
-    pages: usize,
-    capacity: usize,
     table: Vec<i32>,
     metadata: Vec<i32>,
     query: Vec<f32>,
+    /// Decoded keys and values, `[sequence][kv head][key][dim]`, scales applied.
+    decoded: [Vec<f32>; 2],
 }
 
 impl Case {
@@ -100,20 +137,62 @@ impl Case {
         self.bases.len() * self.group
     }
 
-    /// BF16-rounded logical key (`salt` 1) or value (`salt` 2) of a sequence's KV head.
-    fn logical(
-        &self,
-        f: &Fixture,
-        (s, kv, key, col): (usize, usize, usize, usize),
-        salt: usize,
-    ) -> f32 {
-        round(wave(
-            ((s * self.kv_heads + kv) * f.longest + key) * self.dim + col,
-            salt,
-        ))
+    const fn scale(&self) -> f32 {
+        match self.encoding {
+            KvCacheEncoding::Fp8E4m3 => FP8_SCALE,
+            KvCacheEncoding::NvFp4 => NVFP4_GLOBAL,
+            _ => 1.0,
+        }
     }
 
-    fn fixture(&self) -> Fixture {
+    /// The stored bytes of one logical row and its decoded values, scale applied.
+    fn encode_row(&self, row: usize, salt: usize) -> (Vec<u8>, Vec<f32>) {
+        let dim = self.dim;
+        let raw: Vec<f32> = (0..dim).map(|col| wave(row * dim + col, salt)).collect();
+        match self.encoding {
+            KvCacheEncoding::Fp8E4m3 => {
+                let codes: Vec<u8> = (0..dim)
+                    .map(|col| {
+                        let hash = (row * dim + col) * 40_503 + salt * 7;
+                        let code = u8::try_from(hash % FP8_SMALL_CODES).expect("code");
+                        if hash.is_multiple_of(3) {
+                            code | FP8_SIGN
+                        } else {
+                            code
+                        }
+                    })
+                    .collect();
+                let values = codes
+                    .iter()
+                    .map(|&code| nvfp4_reference::e4m3_signed(code) * FP8_SCALE)
+                    .collect();
+                (codes, values)
+            }
+            KvCacheEncoding::NvFp4 => {
+                let bytes = nvfp4_reference::encode_row(&raw, NVFP4_GLOBAL);
+                let values = nvfp4_reference::decode_row(&bytes, dim, NVFP4_GLOBAL);
+                (bytes, values)
+            }
+            _ => {
+                let halves: Vec<bf16> = raw.iter().map(|&v| bf16::from_f32(v)).collect();
+                let bytes = halves
+                    .iter()
+                    .flat_map(|h| h.to_bits().to_le_bytes())
+                    .collect();
+                (bytes, halves.iter().map(|h| h.to_f32()).collect())
+            }
+        }
+    }
+
+    const fn row_bytes(&self) -> usize {
+        match self.encoding {
+            KvCacheEncoding::Fp8E4m3 => self.dim,
+            KvCacheEncoding::NvFp4 => nvfp4_reference::row_bytes(self.dim),
+            _ => self.dim * 2,
+        }
+    }
+
+    fn fixture(&self) -> (Fixture, [Vec<u8>; 2]) {
         let sequences = self.bases.len();
         let longest = self
             .bases
@@ -123,11 +202,30 @@ impl Case {
             .unwrap_or(0)
             + self.group;
         let pages = longest.div_ceil(PAGE);
+        let capacity = sequences * pages * PAGE;
         // Sequence `s` owns physical pages in reverse, interleaved with the other sequences.
-        let table = (0..sequences)
+        let table: Vec<i32> = (0..sequences)
             .flat_map(|s| (0..pages).map(move |p| (pages - 1 - p) * sequences + s))
             .map(|page| i32::try_from(page).expect("page fits"))
             .collect();
+        let row_bytes = self.row_bytes();
+        let mut stored = [0, 1].map(|_| vec![0_u8; self.kv_heads * capacity * row_bytes]);
+        let mut decoded =
+            [0, 1].map(|_| Vec::with_capacity(sequences * self.kv_heads * longest * self.dim));
+        for s in 0..sequences {
+            for kv in 0..self.kv_heads {
+                for key in 0..longest {
+                    let page = usize::try_from(table[s * pages + key / PAGE]).expect("page");
+                    let at = (kv * capacity + page * PAGE + key % PAGE) * row_bytes;
+                    let logical = (s * self.kv_heads + kv) * longest + key;
+                    for (side, (pages, values)) in stored.iter_mut().zip(&mut decoded).enumerate() {
+                        let (bytes, row) = self.encode_row(logical, side + 1);
+                        pages[at..at + row_bytes].copy_from_slice(&bytes);
+                        values.extend(row);
+                    }
+                }
+            }
+        }
         let mut metadata = vec![0_i32; self.lanes() * META];
         for (s, &base) in self.bases.iter().enumerate() {
             for c in 0..self.group {
@@ -140,52 +238,46 @@ impl Case {
                 metadata[(s * self.group + c) * META + 2] = pos;
             }
         }
-        Fixture {
+        let fixture = Fixture {
             longest,
-            pages,
-            capacity: sequences * pages * PAGE,
             table,
             metadata,
             query: (0..self.lanes() * self.heads * self.dim)
                 .map(|i| wave(i, 3))
                 .collect(),
-        }
+            decoded,
+        };
+        (fixture, stored)
     }
 
-    /// The paged BF16 key and value caches.
-    fn caches(&self, f: &Fixture) -> [Vec<bf16>; 2] {
-        let dim = self.dim;
-        let mut caches =
-            [0, 1].map(|_| vec![bf16::from_f32(0.0); self.kv_heads * f.capacity * dim]);
-        for s in 0..self.bases.len() {
-            for kv in 0..self.kv_heads {
-                for key in 0..f.longest {
-                    let page = usize::try_from(f.table[s * f.pages + key / PAGE]).expect("page");
-                    let row = (kv * f.capacity + page * PAGE + key % PAGE) * dim;
-                    for col in 0..dim {
-                        for (salt, cache) in caches.iter_mut().enumerate() {
-                            cache[row + col] =
-                                bf16::from_f32(self.logical(f, (s, kv, key, col), salt + 1));
-                        }
-                    }
-                }
+    fn upload(&self, device: &Device, stored: [Vec<u8>; 2]) -> Pages {
+        match self.encoding {
+            KvCacheEncoding::Fp8E4m3 => Pages::Fp8(stored.map(|bytes| {
+                let codes: Vec<f8e4m3fn> = bytes.into_iter().map(f8e4m3fn::from_bits).collect();
+                device.upload(codes).expect("pages")
+            })),
+            KvCacheEncoding::NvFp4 => {
+                Pages::NvFp4(stored.map(|bytes| device.upload(bytes).expect("pages")))
             }
+            _ => Pages::Bf16(stored.map(|bytes| {
+                let halves: Vec<bf16> = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&pair| bf16::from_bits(u16::from_le_bytes(pair)))
+                    .collect();
+                device.upload(halves).expect("pages")
+            })),
         }
-        caches
     }
 
-    fn run(&self, device: &Device, f: &Fixture) -> Vec<f32> {
-        let [key_cache, value_cache] = self.caches(f);
-        let keys = device.upload(key_cache).expect("keys");
-        let values = device.upload(value_cache).expect("values");
+    fn run(&self, device: &Device, f: &Fixture, stored: [Vec<u8>; 2]) -> Vec<f32> {
+        let pages = self.upload(device, stored);
         let cache = KvCache {
-            buffers: KvBuffers::Bf16 {
-                keys: keys.bf16_buffer(),
-                values: values.bf16_buffer(),
-            },
+            buffers: pages.buffers(),
             groups: self.kv_heads,
             dim: self.dim,
-            scales: [1.0, 1.0],
+            scales: [self.scale(); 2],
         };
         let decode = DecodePlan {
             heads: self.heads,
@@ -194,12 +286,7 @@ impl Case {
             window: i32::try_from(self.window).expect("window"),
             block: PAGE,
         };
-        assert!(stacks_lanes(
-            &decode,
-            self.group,
-            false,
-            KvCacheEncoding::Bf16
-        ));
+        assert!(stacks_lanes(&decode, self.group, false, self.encoding));
         let plan = LanesDecodePlan {
             decode,
             parts: self.parts,
@@ -272,6 +359,7 @@ impl Case {
 
     fn check(&self, f: &Fixture, got: &[f32]) {
         let (heads, dim) = (self.heads, self.dim);
+        let head_rows = f.longest * dim;
         for lane in 0..self.lanes() {
             let s = lane / self.group;
             for head in 0..heads {
@@ -287,14 +375,16 @@ impl Case {
                 } else {
                     0
                 };
-                let [keys, values] = [1, 2].map(|salt| {
-                    (0..f.longest * dim)
-                        .map(|i| self.logical(f, (s, kv, i / dim, i % dim), salt))
-                        .collect::<Vec<_>>()
-                });
+                let from = (s * self.kv_heads + kv) * head_rows;
+                let span = from..from + head_rows;
+                let kv_rows = (&f.decoded[0][span.clone()], &f.decoded[1][span]);
                 let q_row: Vec<f32> = f.query[at..at + dim].iter().map(|&v| round(v)).collect();
-                let want = reference_row(&q_row, (&keys, &values), (lo, pos), dim);
-                assert_row(slice, &want, &format!("lane {lane} head {head}"));
+                let want = reference_row(&q_row, kv_rows, (lo, pos), dim);
+                assert_row(
+                    slice,
+                    &want,
+                    &format!("{:?} lane {lane} head {head}", self.encoding),
+                );
             }
         }
     }
@@ -315,6 +405,7 @@ fn stacked_verify_matches_scalar_reference() {
             window: 0,
             parts: 4,
             bf16_io: false,
+            encoding: KvCacheEncoding::Bf16,
         },
         Case {
             heads: 24,
@@ -325,6 +416,7 @@ fn stacked_verify_matches_scalar_reference() {
             window: 0,
             parts: 16,
             bf16_io: true,
+            encoding: KvCacheEncoding::Bf16,
         },
         // A full 64-row CTA at d128 with a sliding window.
         Case {
@@ -336,6 +428,7 @@ fn stacked_verify_matches_scalar_reference() {
             window: 45,
             parts: 8,
             bf16_io: false,
+            encoding: KvCacheEncoding::Bf16,
         },
         // Splits outnumbering the context's pages leave empty parts.
         Case {
@@ -347,11 +440,35 @@ fn stacked_verify_matches_scalar_reference() {
             window: 0,
             parts: 64,
             bf16_io: true,
+            encoding: KvCacheEncoding::Bf16,
+        },
+        // The default NVFP4 cache of NVFP4 checkpoints, and an FP8 cache under a window.
+        Case {
+            heads: 24,
+            kv_heads: 4,
+            dim: 256,
+            group: 8,
+            bases: &[400, 33],
+            window: 0,
+            parts: 8,
+            bf16_io: true,
+            encoding: KvCacheEncoding::NvFp4,
+        },
+        Case {
+            heads: 16,
+            kv_heads: 2,
+            dim: 128,
+            group: 4,
+            bases: &[260, 90],
+            window: 70,
+            parts: 4,
+            bf16_io: false,
+            encoding: KvCacheEncoding::Fp8E4m3,
         },
     ];
     for case in &cases {
-        let fixture = case.fixture();
-        let got = case.run(&device, &fixture);
+        let (fixture, stored) = case.fixture();
+        let got = case.run(&device, &fixture, stored);
         case.check(&fixture, &got);
     }
 }

@@ -426,13 +426,26 @@ pub const STACKED_MMA_ROWS: usize = 64;
 /// Head dimensions the stacked tensor-core split-KV kernels instantiate.
 pub const STACKED_MMA_HEAD_DIMS: [usize; 2] = [128, 256];
 
+/// KV encodings the stacked tensor-core kernels read: BF16 pages directly, FP8 and NVFP4 pages
+/// decoded to BF16 (exactly) as each tile stages.
+pub const STACKED_MMA_KV: [KvCacheEncoding; 3] = [
+    KvCacheEncoding::Bf16,
+    KvCacheEncoding::Fp8E4m3,
+    KvCacheEncoding::NvFp4,
+];
+
+/// Whether a stacked tensor-core CTA holds `rows` query rows of width `dim`: an instantiated head
+/// width and at most [`STACKED_MMA_ROWS`] rows, whatever the cache encoding.
+#[must_use]
+pub fn stacked_mma_shape(rows: usize, dim: usize) -> bool {
+    (1..=STACKED_MMA_ROWS).contains(&rows) && STACKED_MMA_HEAD_DIMS.contains(&dim)
+}
+
 /// Whether one stacked tensor-core CTA serves `rows` query rows of width `dim` over a cache of
-/// `encoding`: BF16 pages, an instantiated head width and at most [`STACKED_MMA_ROWS`] rows.
+/// `encoding`; see [`stacked_mma_shape`] and [`STACKED_MMA_KV`].
 #[must_use]
 pub fn stacked_mma_serves(rows: usize, dim: usize, encoding: KvCacheEncoding) -> bool {
-    encoding == KvCacheEncoding::Bf16
-        && (1..=STACKED_MMA_ROWS).contains(&rows)
-        && STACKED_MMA_HEAD_DIMS.contains(&dim)
+    STACKED_MMA_KV.contains(&encoding) && stacked_mma_shape(rows, dim)
 }
 
 /// Whether a lane-batched decode stacks each sequence's lanes into one tensor-core CTA per KV head.
