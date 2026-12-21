@@ -61,6 +61,9 @@ impl DriverProbe {
         probe
             .files
             .insert(PathBuf::from("/usr/bin/python3"), String::new());
+        probe
+            .files
+            .insert(PathBuf::from("/usr/bin/g++"), String::new());
         probe.path_entries.push(PathBuf::from("/usr/bin"));
         probe.commands.insert(
             ("/usr/bin/cmake".to_owned(), vec!["--version".to_owned()]),

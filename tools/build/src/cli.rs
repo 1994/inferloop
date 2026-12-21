@@ -17,9 +17,9 @@ USAGE:
 
 NOTES:
   - 'local-build' and native 'build' do not require zig or cargo-zigbuild.
-  - Linux CUDA fatbin compilation requires CUDA Toolkit 12.4+, CMake 3.24+, Ninja, and Python 3 (verified by check-env).
-  - Linux CUDA builds auto-discover CUDA_HOME, CUDA_NVCC, C stddef.h headers, and LIBCLANG_PATH.
-  - Use '--cuda-arch native' or '--cuda-arch sm_90a' for fast single-architecture local CUDA builds.
+  - Linux CUDA fatbin compilation requires CUDA Toolkit 12.4+, CMake 3.20+, Ninja (or Make), host C++ compiler, and Python 3 (verified by check-env).
+  - Linux CUDA builds auto-discover CUDA_HOME, CUDA_NVCC, CONDA_PREFIX, C stddef.h headers, and LIBCLANG_PATH.
+  - Use '--cuda-arch native' or '--cuda-arch sm_90a' for fast single-architecture local CUDA builds (or set INFER_CUDA_ARCH directly with cargo).
   - macOS Metal builds auto-discover SDKROOT via xcrun when unset.";
 
 /// Parsed CLI command ready for execution.

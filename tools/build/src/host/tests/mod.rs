@@ -57,6 +57,7 @@ impl FakeProbe {
         self.add_file("/usr/bin/cmake", "");
         self.add_file("/usr/bin/ninja", "");
         self.add_file("/usr/bin/python3", "");
+        self.add_file("/usr/bin/g++", "");
         if !self.path_entries.contains(&PathBuf::from("/usr/bin")) {
             self.path_entries.push(PathBuf::from("/usr/bin"));
         }
@@ -233,8 +234,9 @@ fn prepare_native_linux_cuda_reports_actionable_errors_when_missing() {
     assert!(text.contains("cuda-toolkit"), "{text}");
     assert!(text.contains("nvcc"), "{text}");
     assert!(text.contains("cmake"), "{text}");
-    assert!(text.contains("ninja"), "{text}");
+    assert!(text.contains("build-tool"), "{text}");
     assert!(text.contains("python3"), "{text}");
+    assert!(text.contains("cxx-compiler"), "{text}");
     assert!(text.contains("c-headers"), "{text}");
 }
 
@@ -310,7 +312,75 @@ fn prepare_native_linux_cuda_rejects_cuda_below_12_4() {
 }
 
 #[test]
-fn prepare_native_linux_cuda_rejects_old_cmake_and_missing_ninja_or_python() {
+fn prepare_native_linux_cuda_accepts_cmake_3_22_and_make_fallback() {
+    let mut probe = FakeProbe::default();
+    probe
+        .envs
+        .insert("CUDA_HOME".to_owned(), "/usr/local/cuda-12.4".to_owned());
+    probe.add_file(
+        "/usr/local/cuda-12.4/include/cuda.h",
+        "#define CUDA_VERSION 12040\n",
+    );
+    probe.add_file("/usr/local/cuda-12.4/bin/nvcc", "");
+    probe.add_file("/usr/bin/cmake", "");
+    probe.add_file("/usr/bin/make", "");
+    probe.add_file("/usr/bin/python3", "");
+    probe.add_file("/usr/bin/g++", "");
+    probe.path_entries.push(PathBuf::from("/usr/bin"));
+    probe.ok_cmd("/usr/bin/cmake", &["--version"], "cmake version 3.22.1\n");
+    probe.add_file("/usr/lib/gcc/x86_64-linux-gnu/11/include/stddef.h", "");
+    probe.ok_cmd(
+        "gcc",
+        &["-print-file-name=include"],
+        "/usr/lib/gcc/x86_64-linux-gnu/11/include\n",
+    );
+
+    let plan = Plan::new("x86_64-unknown-linux-gnu", "auto").expect("linux plan");
+    let report = prepare_native(&plan, &probe);
+    assert!(!report.has_errors(), "{}", report.format_errors());
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|entry| entry.component == "build-tool" && entry.detail.contains("make"))
+    );
+}
+
+#[test]
+fn prepare_native_linux_cuda_discovers_conda_prefix() {
+    let mut probe = FakeProbe::default();
+    probe
+        .envs
+        .insert("CONDA_PREFIX".to_owned(), "/opt/conda/envs/cuda".to_owned());
+    probe.add_file(
+        "/opt/conda/envs/cuda/include/cuda.h",
+        "#define CUDA_VERSION 12060\n",
+    );
+    probe.add_file("/opt/conda/envs/cuda/bin/nvcc", "");
+    probe.add_file("/usr/lib/gcc/x86_64-linux-gnu/12/include/stddef.h", "");
+    probe.ok_cmd(
+        "gcc",
+        &["-print-file-name=include"],
+        "/usr/lib/gcc/x86_64-linux-gnu/12/include\n",
+    );
+    probe.add_fatbin_tools();
+
+    let plan = Plan::new("x86_64-unknown-linux-gnu", "auto").expect("linux plan");
+    let report = prepare_native(&plan, &probe);
+    assert!(!report.has_errors(), "{}", report.format_errors());
+    let envs: BTreeMap<_, _> = report.env_updates.into_iter().collect();
+    assert_eq!(
+        envs.get("CUDA_HOME").map(String::as_str),
+        Some("/opt/conda/envs/cuda")
+    );
+    assert_eq!(
+        envs.get("CUDA_NVCC").map(String::as_str),
+        Some("/opt/conda/envs/cuda/bin/nvcc")
+    );
+}
+
+#[test]
+fn prepare_native_linux_cuda_rejects_old_cmake_and_missing_tools() {
     let mut probe = FakeProbe::default();
     probe
         .envs
@@ -322,7 +392,7 @@ fn prepare_native_linux_cuda_rejects_old_cmake_and_missing_ninja_or_python() {
     probe.add_file("/usr/local/cuda-12.8/bin/nvcc", "");
     probe.add_file("/usr/bin/cmake", "");
     probe.path_entries.push(PathBuf::from("/usr/bin"));
-    probe.ok_cmd("/usr/bin/cmake", &["--version"], "cmake version 3.22.1\n");
+    probe.ok_cmd("/usr/bin/cmake", &["--version"], "cmake version 3.19.0\n");
     probe.add_file("/usr/lib/gcc/x86_64-linux-gnu/12/include/stddef.h", "");
     probe.ok_cmd(
         "gcc",
@@ -334,9 +404,10 @@ fn prepare_native_linux_cuda_rejects_old_cmake_and_missing_ninja_or_python() {
     let report = prepare_native(&plan, &probe);
     assert!(report.has_errors());
     let text = report.format_errors();
-    assert!(text.contains("cmake 3.22"), "{text}");
-    assert!(text.contains("ninja"), "{text}");
+    assert!(text.contains("cmake 3.19"), "{text}");
+    assert!(text.contains("build-tool"), "{text}");
     assert!(text.contains("python3"), "{text}");
+    assert!(text.contains("cxx-compiler"), "{text}");
 }
 
 #[test]

@@ -22,7 +22,7 @@ help:
 	@echo 'Native developer build (no Zig required):'
 	@echo '  make local-build                     # native release CLI with auto-discovered host SDK/CUDA'
 	@echo '  make local-build CUDA_ARCH=native    # fast single-SM CUDA build for the local GPU (e.g. sm_90a)'
-	@echo '  make check-env                       # verify host toolchain, CUDA/CMake/Ninja/Python, SDK, and optional Zig'
+	@echo '  make check-env                       # verify host toolchain, CUDA/CMake/Ninja|Make/Python/g++, SDK, and optional Zig'
 	@echo '  make check-hopper                    # build and run sm_90a hopper-attention-check'
 	@echo 'Target & packaging pipelines (Linux/CUDA or macOS/Metal):'
 	@echo '  make build TARGET=<rust-target>[.<glibc>]'

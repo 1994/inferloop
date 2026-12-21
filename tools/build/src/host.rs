@@ -11,7 +11,7 @@ use crate::plan::{BACKEND_CUDA, BACKEND_METAL, Plan};
 
 const MIN_CUDA_VERSION: u32 = 12_040;
 const MIN_TILE_CUDA_VERSION: u32 = 13_020;
-const MIN_CMAKE_VERSION: (u32, u32) = (3, 24);
+const MIN_CMAKE_VERSION: (u32, u32) = (3, 20);
 const CUDA_VERSION_MAJOR_DIVISOR: u32 = 1_000;
 const CUDA_VERSION_MINOR_DIVISOR: u32 = 10;
 const DEFAULT_CUDA_ROOTS: &[&str] = &["/usr/local/cuda", "/opt/cuda", "/usr/lib/cuda"];
@@ -502,6 +502,9 @@ fn cuda_toolkit_candidates(probe: &dyn Probe) -> Vec<PathBuf> {
     {
         push_unique(&mut candidates, root.to_path_buf());
     }
+    if let Some(conda) = probe.env("CONDA_PREFIX") {
+        push_unique(&mut candidates, PathBuf::from(conda));
+    }
     if let Some(nvcc) = find_on_path("nvcc", probe) {
         if let Some(real) = probe.canonicalize(&nvcc)
             && let Some(root) = real.parent().and_then(Path::parent)
@@ -566,6 +569,9 @@ fn discover_nvcc(toolkit: Option<&Path>, probe: &dyn Probe, report: &mut NativeR
     if let Some(root) = toolkit {
         push_unique(&mut candidates, root.join("bin/nvcc"));
     }
+    if let Some(conda) = probe.env("CONDA_PREFIX") {
+        push_unique(&mut candidates, PathBuf::from(conda).join("bin/nvcc"));
+    }
     if let Some(path_nvcc) = find_on_path("nvcc", probe) {
         push_unique(&mut candidates, path_nvcc);
     }
@@ -610,8 +616,9 @@ fn discover_nvcc(toolkit: Option<&Path>, probe: &dyn Probe, report: &mut NativeR
 
 fn discover_fatbin_tools(probe: &dyn Probe, report: &mut NativeReport) {
     discover_cmake(probe, report);
-    discover_ninja(probe, report);
+    discover_build_tool(probe, report);
     discover_python(probe, report);
+    discover_cxx_compiler(probe, report);
 }
 
 fn discover_cmake(probe: &dyn Probe, report: &mut NativeReport) {
@@ -621,7 +628,7 @@ fn discover_cmake(probe: &dyn Probe, report: &mut NativeReport) {
             component: "cmake",
             detail: "cmake not found on PATH (required to build CUDA fatbins)".to_owned(),
             fix: Some(
-                "Install CMake 3.24+ (e.g. 'apt-get install -y cmake' or 'python3 -m pip install cmake')"
+                "Install CMake 3.20+ (e.g. 'apt-get install -y cmake' or 'python3 -m pip install cmake')"
                     .to_owned(),
             ),
         });
@@ -645,7 +652,7 @@ fn discover_cmake(probe: &dyn Probe, report: &mut NativeReport) {
                     MIN_CMAKE_VERSION.1
                 ),
                 fix: Some(
-                    "Upgrade CMake to 3.24+ (e.g. 'python3 -m pip install --upgrade cmake' or the Kitware APT repository)"
+                    "Upgrade CMake to 3.20+ (e.g. 'python3 -m pip install --upgrade cmake' or the Kitware APT repository)"
                         .to_owned(),
                 ),
             });
@@ -676,25 +683,69 @@ fn parse_cmake_version(stdout: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
-fn discover_ninja(probe: &dyn Probe, report: &mut NativeReport) {
+fn discover_build_tool(probe: &dyn Probe, report: &mut NativeReport) {
     if let Some(path) = find_on_path("ninja", probe) {
         report.checks.push(CheckEntry {
             severity: CheckSeverity::Ok,
-            component: "ninja",
-            detail: path.display().to_string(),
+            component: "build-tool",
+            detail: format!("ninja ({})", path.display()),
+            fix: None,
+        });
+    } else if let Some(path) = find_on_path("make", probe) {
+        report.checks.push(CheckEntry {
+            severity: CheckSeverity::Ok,
+            component: "build-tool",
+            detail: format!(
+                "make ({}; Unix Makefiles fallback, install ninja-build for faster builds)",
+                path.display()
+            ),
             fix: None,
         });
     } else {
         report.checks.push(CheckEntry {
             severity: CheckSeverity::Error,
-            component: "ninja",
-            detail: "ninja not found on PATH (required to build CUDA fatbins)".to_owned(),
+            component: "build-tool",
+            detail: "neither ninja nor make found on PATH (required to build CUDA fatbins)"
+                .to_owned(),
             fix: Some(
-                "Install Ninja (e.g. 'apt-get install -y ninja-build' or 'python3 -m pip install ninja')"
+                "Install Ninja or Make (e.g. 'apt-get install -y ninja-build' or 'apt-get install -y make')"
                     .to_owned(),
             ),
         });
     }
+}
+
+fn discover_cxx_compiler(probe: &dyn Probe, report: &mut NativeReport) {
+    for var in ["CUDAHOSTCXX", "CXX"] {
+        if let Some(explicit) = probe.env(var) {
+            report.checks.push(CheckEntry {
+                severity: CheckSeverity::Ok,
+                component: "cxx-compiler",
+                detail: format!("{explicit} (from {var})"),
+                fix: None,
+            });
+            return;
+        }
+    }
+    for name in ["g++", "g++-13", "g++-12", "g++-11", "clang++", "c++"] {
+        if let Some(path) = find_on_path(name, probe) {
+            report.checks.push(CheckEntry {
+                severity: CheckSeverity::Ok,
+                component: "cxx-compiler",
+                detail: path.display().to_string(),
+                fix: None,
+            });
+            return;
+        }
+    }
+    report.checks.push(CheckEntry {
+        severity: CheckSeverity::Error,
+        component: "cxx-compiler",
+        detail: "no host C++ compiler (g++ or clang++) found on PATH (required by nvcc)".to_owned(),
+        fix: Some(
+            "Install a C++ compiler (e.g. 'apt-get install -y g++') or set CUDAHOSTCXX".to_owned(),
+        ),
+    });
 }
 
 fn discover_python(probe: &dyn Probe, report: &mut NativeReport) {

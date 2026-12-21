@@ -17,6 +17,7 @@ type BuildResult<T> = StdResult<T, Box<dyn Error + Send + Sync>>;
 const NVCC_BIN: &str = "nvcc";
 const CMAKE_BIN: &str = "cmake";
 const NINJA_BIN: &str = "ninja";
+const MAKE_BIN: &str = "make";
 const PYTHON_BIN: &str = "python3";
 const KERNELS_DIR: &str = "kernels";
 const INCLUDE_DIR: &str = "../kernel-api/include";
@@ -50,6 +51,9 @@ fn main() -> BuildResult<()> {
         "CUDA_TOOLKIT_PATH",
         "CUDA_HOME",
         "CUDA_PATH",
+        "CONDA_PREFIX",
+        "CUDAHOSTCXX",
+        "INFER_CUDA_HOST_COMPILER",
         "INFER_CUDA_BUILD_PRESET",
         "INFER_CUDA_ARCH",
         "INFER_NVCC_LAUNCHER",
@@ -63,22 +67,24 @@ fn main() -> BuildResult<()> {
     ensure_vendored_headers(&third_party)?;
     emit_rerun_sources(&manifest_dir, &third_party)?;
 
-    let cmake = find_tool(CMAKE_BIN, "Install CMake 3.24+ to build CUDA fatbins.")?;
-    let ninja = find_tool(NINJA_BIN, "Install Ninja to build CUDA fatbins.")?;
+    let cmake = find_tool(CMAKE_BIN, "Install CMake 3.20+ to build CUDA fatbins.")?;
+    let (generator, make_program) = select_build_generator()?;
     let python = find_python(&manifest_dir)?;
     let nvcc = find_nvcc()?;
 
     let build_dir = out_dir.join("cmake-build");
+    reset_if_generator_changed(&build_dir, generator)?;
     configure_cmake(
         &cmake,
-        &ninja,
+        generator,
+        &make_program,
         &nvcc,
         &python,
         &manifest_dir,
         &build_dir,
         &out_dir,
     )?;
-    build_cmake(&cmake, &build_dir)?;
+    build_cmake(&cmake, generator, &build_dir)?;
     emit_fatbin_digests(&build_dir, &out_dir)
 }
 
@@ -164,32 +170,62 @@ fn emit_rerun_tree(dir: &Path) -> BuildResult<()> {
     Ok(())
 }
 
+fn select_build_generator() -> BuildResult<(&'static str, PathBuf)> {
+    if let Some(ninja) = find_in_path(NINJA_BIN) {
+        return Ok(("Ninja", ninja));
+    }
+    if let Some(make) = find_in_path(MAKE_BIN) {
+        return Ok(("Unix Makefiles", make));
+    }
+    Err("required build tool `ninja` or `make` was not found in PATH. Install ninja-build or make to build CUDA fatbins.".into())
+}
+
+fn reset_if_generator_changed(build_dir: &Path, generator: &str) -> BuildResult<()> {
+    let cache = build_dir.join("CMakeCache.txt");
+    if !is_file(&cache) {
+        return Ok(());
+    }
+    let contents = fs::read_to_string(&cache)?;
+    let previous = contents
+        .lines()
+        .find_map(|line| line.strip_prefix("CMAKE_GENERATOR:INTERNAL="))
+        .map(str::trim);
+    if let Some(prev) = previous
+        && prev != generator
+    {
+        fs::remove_dir_all(build_dir)?;
+    }
+    Ok(())
+}
+
 fn configure_cmake(
     cmake: &Path,
-    ninja: &Path,
+    generator: &str,
+    make_program: &Path,
     nvcc: &Path,
     python: &Path,
     source_dir: &Path,
     build_dir: &Path,
     out_dir: &Path,
 ) -> BuildResult<()> {
-    let arch_mode = resolve_arch_mode()?;
+    let (arch_mode, arch) = resolve_arch_settings()?;
+    let host_compiler = env::var("INFER_CUDA_HOST_COMPILER").unwrap_or_default();
     let mut cmd = Command::new(cmake);
     cmd.arg("-S")
         .arg(source_dir)
         .arg("-B")
         .arg(build_dir)
         .arg("-G")
-        .arg("Ninja")
-        .arg(format!("-DCMAKE_MAKE_PROGRAM={}", ninja.display()))
+        .arg(generator)
+        .arg(format!("-DCMAKE_MAKE_PROGRAM={}", make_program.display()))
         .arg(format!("-DINFER_NVCC={}", nvcc.display()))
         .arg(format!("-DINFER_PYTHON={}", python.display()))
         .arg(format!("-DINFER_FATBIN_OUT_DIR={}", out_dir.display()))
-        .arg(format!("-DINFER_CUDA_ARCH_MODE={arch_mode}"));
+        .arg(format!("-DINFER_CUDA_ARCH_MODE={arch_mode}"))
+        // Always pass cache strings so switching back to native/release clears stale entries.
+        .arg(format!("-DINFER_CUDA_ARCH={arch}"))
+        .arg(format!("-DINFER_CUDA_HOST_COMPILER={host_compiler}"));
 
-    // Always pass INFER_CUDA_ARCH so switching back to native/release clears stale CMakeCache entries.
-    let arch = env::var("INFER_CUDA_ARCH").unwrap_or_default();
-    cmd.arg(format!("-DINFER_CUDA_ARCH={arch}"));
     if let Some(launcher) = env::var_os("INFER_NVCC_LAUNCHER") {
         cmd.arg(format!(
             "-DINFER_NVCC_LAUNCHER={}",
@@ -199,7 +235,7 @@ fn configure_cmake(
     run_checked(&mut cmd, "CMake configure for infer-cuda-kernels")
 }
 
-fn build_cmake(cmake: &Path, build_dir: &Path) -> BuildResult<()> {
+fn build_cmake(cmake: &Path, generator: &str, build_dir: &Path) -> BuildResult<()> {
     let mut cmd = Command::new(cmake);
     cmd.arg("--build").arg(build_dir);
     if let Ok(jobs) = env::var("NUM_JOBS")
@@ -207,7 +243,7 @@ fn build_cmake(cmake: &Path, build_dir: &Path) -> BuildResult<()> {
     {
         cmd.arg("--parallel").arg(jobs.trim());
     }
-    run_checked(&mut cmd, "CMake + Ninja CUDA fatbin build")
+    run_checked(&mut cmd, &format!("CMake + {generator} CUDA fatbin build"))
 }
 
 fn run_checked(cmd: &mut Command, stage: &str) -> BuildResult<()> {
@@ -222,18 +258,31 @@ fn run_checked(cmd: &mut Command, stage: &str) -> BuildResult<()> {
     Ok(())
 }
 
-fn resolve_arch_mode() -> BuildResult<&'static str> {
-    env::var("INFER_CUDA_BUILD_PRESET").map_or_else(
-        |_| Ok(DEFAULT_PRESET),
-        |value| match value.trim() {
-            "release" | "" => Ok(DEFAULT_PRESET),
-            "dev" => Ok("dev"),
-            other => Err(format!(
-                "unsupported INFER_CUDA_BUILD_PRESET `{other}`; expected `release` or `dev`"
-            )
-            .into()),
+fn resolve_arch_settings() -> BuildResult<(&'static str, String)> {
+    let raw_preset = env::var("INFER_CUDA_BUILD_PRESET").unwrap_or_default();
+    let raw_arch = env::var("INFER_CUDA_ARCH").unwrap_or_default();
+    let preset = raw_preset.trim();
+    let arch = raw_arch.trim();
+    match preset {
+        "dev" => {
+            let normalized = if arch == "native" {
+                String::new()
+            } else {
+                arch.to_owned()
+            };
+            Ok(("dev", normalized))
+        }
+        "release" => Ok((DEFAULT_PRESET, String::new())),
+        "" => match arch {
+            "" | "all" => Ok((DEFAULT_PRESET, String::new())),
+            "native" => Ok(("dev", String::new())),
+            other => Ok(("dev", other.to_owned())),
         },
-    )
+        other => Err(format!(
+            "unsupported INFER_CUDA_BUILD_PRESET `{other}`; expected `release` or `dev`"
+        )
+        .into()),
+    }
 }
 
 fn ensure_vendored_headers(third_party: &Path) -> BuildResult<()> {
@@ -281,7 +330,12 @@ fn find_nvcc() -> BuildResult<PathBuf> {
         return Err(format!("CUDA_NVCC points to missing file {}", path.display()).into());
     }
     let mut candidates = Vec::new();
-    for var in ["CUDA_TOOLKIT_PATH", "CUDA_HOME", "CUDA_PATH"] {
+    for var in [
+        "CUDA_TOOLKIT_PATH",
+        "CUDA_HOME",
+        "CUDA_PATH",
+        "CONDA_PREFIX",
+    ] {
         if let Some(root) = env::var_os(var) {
             push_unique(
                 &mut candidates,
@@ -294,7 +348,7 @@ fn find_nvcc() -> BuildResult<PathBuf> {
             push_unique(&mut candidates, dir.join(NVCC_BIN));
         }
     }
-    for root in ["/usr/local/cuda", "/opt/cuda"] {
+    for root in ["/usr/local/cuda", "/opt/cuda", "/usr/lib/cuda"] {
         push_unique(&mut candidates, Path::new(root).join("bin").join(NVCC_BIN));
     }
     for path in versioned_cuda_nvccs() {
