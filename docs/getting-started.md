@@ -14,11 +14,14 @@ cargo build --locked --release -p infer-cli --features cuda    # Linux / CUDA
 Linux CUDA 还需要 [CUDA 环境](../crates/backend/cuda/README.md)。希望按本机平台自动选择后端并探测宿主环境时，使用仓库入口：
 
 ```sh
-make check-env    # 检查宿主编译器、CUDA Toolkit / macOS SDK 与可选项
-make local-build  # 构建本机 release CLI（不依赖 Python 或 Zig）
+make check-env                       # 检查宿主编译器、CUDA Toolkit / CMake / Ninja(或 Make) / g++ / Python / macOS SDK 与可选项
+make local-build                     # 构建本机 release CLI（多架构 CUDA 或 Metal，不依赖 Zig）
+make local-build CUDA_ARCH=native    # Linux/CUDA 快速单架构构建（自动探测本机 SM，如 sm_90a）
+make local-build CUDA_ARCH=sm_90a    # 显式指定目标 SM
+make check-hopper                    # 编译并运行 sm_90a hopper-attention-check
 ```
 
-这两个入口由零依赖的 Rust 构建工具 [infer-build](../tools/build/Cargo.toml) 驱动：在 Linux 上启用 CUDA 并自动探测 `CUDA_HOME`、`CUDA_NVCC`、bindgen 所需的 C 标准头与 `LIBCLANG_PATH`；在 macOS 上使用 Metal 并通过 `xcrun` 校验 `SDKROOT`。Cargo 本身不会按运行时 GPU 自动启用 feature；`auto` 只在已编译且可用的 GPU 中选择，不回退到 CPU。没有 GPU 的协议、单元与数值参考检查由 `make test` 运行。跨平台打包见[构建与打包](engineering/build-and-packaging.md)。
+这两个入口由零依赖的 Rust 构建工具 [infer-build](../tools/build/Cargo.toml) 驱动：在 Linux 上启用 CUDA（要求 CUDA Toolkit 12.4+、CMake 3.20+、Ninja 或 Make、宿主 C++ 编译器与 Python 3，Blackwell 与可选 `cuda-tile` 需要 CUDA 13.2+），自动探测 `CUDA_HOME`、`CUDA_NVCC`、`CONDA_PREFIX`、bindgen 所需的 C 标准头与 `LIBCLANG_PATH`（非标准路径只需指定 `CUDA_HOME=/path/to/cuda`，构建脚本会同步探测 `include/` 与 `targets/*/include/`）；直接调用 Cargo 时也可通过 `INFER_CUDA_ARCH=native cargo build --release -p infer-cli --features cuda` 启用单架构构建。需要生成跨发行版可移植二进制（固定 glibc 基线或 Linux `x86_64`→`aarch64` 交叉编译）时，使用 `make build TARGET=x86_64-unknown-linux-gnu.2.28 CUDA_ARCH=sm_90a` 联合 `cargo-zigbuild`。在 macOS 上使用 Metal 并通过 `xcrun` 校验 `SDKROOT`。Cargo 本身不会按运行时 GPU 自动启用 feature；`auto` 只在已编译且可用的 GPU 中选择，不回退到 CPU。没有 GPU 的协议、单元与数值参考检查由 `make test` 运行。跨平台打包见[构建与打包](engineering/build-and-packaging.md)。
 
 ## 2.2 默认启动
 

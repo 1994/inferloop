@@ -1,23 +1,25 @@
 //! Zero-dependency CLI argument parser and dispatcher for `infer-build`.
 
 use crate::driver::{
-    BuildProfile, LocalBuildOptions, TargetBuildOptions, TargetQueryOptions, run_check_env,
-    run_local_build, run_plan, run_target_build,
+    BuildProfile, CudaArch, LocalBuildOptions, TargetBuildOptions, TargetQueryOptions,
+    run_check_env, run_local_build, run_plan, run_target_build,
 };
 
 const HELP_TEXT: &str = "\
 infer-build: native and cross-platform build driver for infer-cli
 
 USAGE:
-  infer-build local-build [--profile <release|dev|NAME>] [--jobs <N>] [--dry-run] [-- <cargo-args>...]
-  infer-build build [--platform <auto|linux-cuda|macos-metal>] [--target <TRIPLE[.GLIBC]>] [--profile <NAME>] [--jobs <N>] [--dry-run] [-- <cargo-args>...]
+  infer-build local-build [--profile <release|dev|NAME>] [--jobs <N>] [--cuda-arch <all|native|sm_XX[a]>] [--package <PKG>] [--example <NAME>] [--dry-run] [-- <cargo-args>...]
+  infer-build build [--platform <auto|linux-cuda|macos-metal>] [--target <TRIPLE[.GLIBC]>] [--profile <NAME>] [--jobs <N>] [--cuda-arch <all|native|sm_XX[a]>] [--package <PKG>] [--example <NAME>] [--dry-run] [-- <cargo-args>...]
   infer-build check-env [--target <TRIPLE[.GLIBC]>] [--platform <auto|linux-cuda|macos-metal>]
   infer-build plan [--target <TRIPLE[.GLIBC]>] [--platform <auto|linux-cuda|macos-metal>]
   infer-build help
 
 NOTES:
-  - 'local-build' and native 'build' do not require Python, zig, or cargo-zigbuild.
-  - Linux CUDA builds auto-discover CUDA_HOME, CUDA_NVCC, C stddef.h headers, and LIBCLANG_PATH.
+  - 'local-build' and native 'build' do not require zig or cargo-zigbuild.
+  - Linux CUDA fatbin compilation requires CUDA Toolkit 12.4+, CMake 3.20+, Ninja (or Make), host C++ compiler, and Python 3 (verified by check-env).
+  - Linux CUDA builds auto-discover CUDA_HOME, CUDA_NVCC, CONDA_PREFIX, C stddef.h headers, and LIBCLANG_PATH.
+  - Use '--cuda-arch native' or '--cuda-arch sm_90a' for fast single-architecture local CUDA builds (or set INFER_CUDA_ARCH directly with cargo).
   - macOS Metal builds auto-discover SDKROOT via xcrun when unset.";
 
 /// Parsed CLI command ready for execution.
@@ -29,6 +31,12 @@ pub enum Command {
         profile: BuildProfile,
         /// Optional job count.
         jobs: Option<usize>,
+        /// CUDA fatbin architecture selection.
+        cuda_arch: CudaArch,
+        /// Optional Cargo package override.
+        package: Option<String>,
+        /// Optional Cargo example binary override.
+        example: Option<String>,
         /// Print plan and command without running Cargo.
         dry_run: bool,
         /// Extra arguments passed through to Cargo.
@@ -44,6 +52,12 @@ pub enum Command {
         profile: BuildProfile,
         /// Optional job count.
         jobs: Option<usize>,
+        /// CUDA fatbin architecture selection.
+        cuda_arch: CudaArch,
+        /// Optional Cargo package override.
+        package: Option<String>,
+        /// Optional Cargo example binary override.
+        example: Option<String>,
         /// Print plan and command without running Cargo.
         dry_run: bool,
         /// Extra arguments passed through to Cargo.
@@ -112,11 +126,17 @@ where
         Command::LocalBuild {
             profile,
             jobs,
+            cuda_arch,
+            package,
+            example,
             dry_run,
             extra_args,
         } => run_local_build(&LocalBuildOptions {
             profile,
             jobs,
+            cuda_arch,
+            package,
+            example,
             dry_run,
             extra_args,
         }),
@@ -125,6 +145,9 @@ where
             target,
             profile,
             jobs,
+            cuda_arch,
+            package,
+            example,
             dry_run,
             extra_args,
         } => run_target_build(&TargetBuildOptions {
@@ -132,6 +155,9 @@ where
             target,
             profile,
             jobs,
+            cuda_arch,
+            package,
+            example,
             dry_run,
             extra_args,
         }),
@@ -145,6 +171,9 @@ where
 fn parse_local_build(args: &[String]) -> Result<Command, String> {
     let mut profile = BuildProfile::Release;
     let mut jobs = None;
+    let mut cuda_arch = CudaArch::All;
+    let mut package = None;
+    let mut example = None;
     let mut dry_run = false;
     let mut extra_args = Vec::new();
     let mut index = 0;
@@ -162,6 +191,18 @@ fn parse_local_build(args: &[String]) -> Result<Command, String> {
                 profile = BuildProfile::parse(next_value(args, &mut index, "--profile")?)?;
             }
             "--jobs" | "-j" => jobs = Some(parse_jobs(next_value(args, &mut index, arg)?)?),
+            "--cuda-arch" => {
+                cuda_arch = CudaArch::parse(next_value(args, &mut index, "--cuda-arch")?)?;
+            }
+            "--package" | "-p" => {
+                package = Some(parse_non_empty(next_value(args, &mut index, arg)?, arg)?);
+            }
+            "--example" => {
+                example = Some(parse_non_empty(
+                    next_value(args, &mut index, "--example")?,
+                    "--example",
+                )?);
+            }
             other => {
                 return Err(format!(
                     "unknown flag '{other}' for 'local-build'; pass Cargo flags after '--' or run 'infer-build --help'"
@@ -174,6 +215,9 @@ fn parse_local_build(args: &[String]) -> Result<Command, String> {
     Ok(Command::LocalBuild {
         profile,
         jobs,
+        cuda_arch,
+        package,
+        example,
         dry_run,
         extra_args,
     })
@@ -184,6 +228,9 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     let mut target = String::new();
     let mut profile = BuildProfile::Release;
     let mut jobs = None;
+    let mut cuda_arch = CudaArch::All;
+    let mut package = None;
+    let mut example = None;
     let mut dry_run = false;
     let mut extra_args = Vec::new();
     let mut index = 0;
@@ -203,6 +250,18 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
                 profile = BuildProfile::parse(next_value(args, &mut index, "--profile")?)?;
             }
             "--jobs" | "-j" => jobs = Some(parse_jobs(next_value(args, &mut index, arg)?)?),
+            "--cuda-arch" => {
+                cuda_arch = CudaArch::parse(next_value(args, &mut index, "--cuda-arch")?)?;
+            }
+            "--package" | "-p" => {
+                package = Some(parse_non_empty(next_value(args, &mut index, arg)?, arg)?);
+            }
+            "--example" => {
+                example = Some(parse_non_empty(
+                    next_value(args, &mut index, "--example")?,
+                    "--example",
+                )?);
+            }
             other => {
                 return Err(format!(
                     "unknown flag '{other}' for 'build'; pass Cargo flags after '--' or run 'infer-build --help'"
@@ -217,6 +276,9 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
         target,
         profile,
         jobs,
+        cuda_arch,
+        package,
+        example,
         dry_run,
         extra_args,
     })
@@ -253,6 +315,14 @@ fn next_value<'a>(args: &'a [String], index: &mut usize, flag: &str) -> Result<&
     args.get(*index)
         .map(String::as_str)
         .ok_or_else(|| format!("missing value for '{flag}'"))
+}
+
+fn parse_non_empty(raw: &str, flag: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("value for '{flag}' must not be empty"));
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn parse_jobs(raw: &str) -> Result<usize, String> {

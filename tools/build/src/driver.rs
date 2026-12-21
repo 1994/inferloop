@@ -1,5 +1,6 @@
 //! High-level build driver for `local-build`, `build`, `check-env`, and `plan`.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
@@ -9,6 +10,112 @@ use crate::host::{
     check_rustup_target, check_zig_toolchain, needs_zig, prepare_native, rust_host, rustc_version,
 };
 use crate::plan::{BACKEND_CUDA, BACKEND_METAL, Plan};
+
+const DEFAULT_PACKAGE: &str = "infer-cli";
+const MIN_CUDA_SM: u32 = 75;
+const MAX_CUDA_SM: u32 = 999;
+const LOGGED_INHERITED_ENV_VARS: &[&str] = &[
+    "CUDA_HOME",
+    "CUDA_TOOLKIT_PATH",
+    "CUDA_PATH",
+    "CUDA_NVCC",
+    "CUDA_TOOLKIT_TARGET_DIR",
+    "CUDAHOSTCXX",
+    "INFER_CUDA_HOST_COMPILER",
+    "INFER_CUDA_BUILD_PRESET",
+    "INFER_CUDA_ARCH",
+    "INFER_NVCC_LAUNCHER",
+    "CONDA_PREFIX",
+    "BINDGEN_EXTRA_CLANG_ARGS",
+    "LIBCLANG_PATH",
+    "RUSTFLAGS",
+    "CARGO_TARGET_DIR",
+    "CARGO_BUILD_JOBS",
+    "SDKROOT",
+    "CARGO_ZIGBUILD_ZIG_PATH",
+];
+
+/// Target GPU architecture selection for CUDA fatbin builds.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CudaArch {
+    /// Multi-architecture release fatbins (default).
+    #[default]
+    All,
+    /// Single native architecture detected via `nvidia-smi` (`dev` preset).
+    Native,
+    /// Explicit single SM architecture (normalized as `sm_XX` or `sm_XXa`).
+    Sm(String),
+}
+
+impl CudaArch {
+    /// Parses `all`, `native`, or a compute architecture such as `sm_90a`, `90`, or `9.0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `raw` is not a supported architecture selector.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        match trimmed {
+            "" | "all" => return Ok(Self::All),
+            "native" => return Ok(Self::Native),
+            _ => {}
+        }
+        let body = trimmed.strip_prefix("sm_").unwrap_or(trimmed);
+        let compact = body.replace('.', "");
+        let (digits, suffix) = compact
+            .strip_suffix('a')
+            .map_or((compact.as_str(), ""), |stem| (stem, "a"));
+        let sm = digits.parse::<u32>().map_err(|_| {
+            format!(
+                "invalid --cuda-arch '{raw}'; expected 'all', 'native', or an SM such as 'sm_90a', '90', or '9.0'"
+            )
+        })?;
+        if !(MIN_CUDA_SM..=MAX_CUDA_SM).contains(&sm) || digits.is_empty() {
+            return Err(format!(
+                "invalid --cuda-arch '{raw}'; SM number must be between {MIN_CUDA_SM} and {MAX_CUDA_SM}"
+            ));
+        }
+        Ok(Self::Sm(format!("sm_{sm}{suffix}")))
+    }
+
+    /// Short display label used in build summaries.
+    #[must_use]
+    pub const fn label(&self) -> &str {
+        match self {
+            Self::All => "all",
+            Self::Native => "native",
+            Self::Sm(sm) => sm.as_str(),
+        }
+    }
+
+    fn apply_env(
+        &self,
+        plan: &Plan<'_>,
+        env_updates: &mut Vec<(String, String)>,
+    ) -> Result<(), String> {
+        if matches!(self, Self::All) {
+            return Ok(());
+        }
+        if plan.backend != BACKEND_CUDA {
+            return Err("--cuda-arch is only supported for CUDA builds".to_owned());
+        }
+        upsert_env(env_updates, "INFER_CUDA_BUILD_PRESET", "dev");
+        match self {
+            Self::Native => upsert_env(env_updates, "INFER_CUDA_ARCH", ""),
+            Self::Sm(sm) => upsert_env(env_updates, "INFER_CUDA_ARCH", sm),
+            Self::All => {}
+        }
+        Ok(())
+    }
+}
+
+fn upsert_env(env_updates: &mut Vec<(String, String)>, key: &str, value: &str) {
+    if let Some((_, existing)) = env_updates.iter_mut().find(|(k, _)| k == key) {
+        value.clone_into(existing);
+    } else {
+        env_updates.push((key.to_owned(), value.to_owned()));
+    }
+}
 
 /// Cargo build profile selected by the caller.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -72,6 +179,12 @@ pub struct LocalBuildOptions {
     pub profile: BuildProfile,
     /// Optional `-j` parallelism override.
     pub jobs: Option<usize>,
+    /// CUDA fatbin architecture selection (`all` by default).
+    pub cuda_arch: CudaArch,
+    /// Optional Cargo package name (`infer-cli` by default).
+    pub package: Option<String>,
+    /// Optional Cargo example binary name to compile.
+    pub example: Option<String>,
     /// Print resolved environment and Cargo command without executing Cargo.
     pub dry_run: bool,
     /// Additional flags forwarded to `cargo build`.
@@ -89,6 +202,12 @@ pub struct TargetBuildOptions {
     pub profile: BuildProfile,
     /// Optional `-j` parallelism override.
     pub jobs: Option<usize>,
+    /// CUDA fatbin architecture selection (`all` by default).
+    pub cuda_arch: CudaArch,
+    /// Optional Cargo package name (`infer-cli` by default).
+    pub package: Option<String>,
+    /// Optional Cargo example binary name to compile.
+    pub example: Option<String>,
     /// Print resolved environment and Cargo command without executing Cargo.
     pub dry_run: bool,
     /// Additional flags forwarded to Cargo.
@@ -102,6 +221,9 @@ impl Default for TargetBuildOptions {
             target: String::new(),
             profile: BuildProfile::Release,
             jobs: None,
+            cuda_arch: CudaArch::All,
+            package: None,
+            example: None,
             dry_run: false,
             extra_args: Vec::new(),
         }
@@ -152,24 +274,41 @@ pub fn prepare_local_invocation(
     probe: &dyn Probe,
 ) -> Result<(CargoInvocation, Vec<CheckEntry>), String> {
     let plan = Plan::new(host, "auto")?;
-    let report = prepare_native(&plan, probe);
+    let mut report = prepare_native(&plan, probe);
     if report.has_errors() {
         return Err(format!(
             "native build preflight failed for {host}:\n{}",
             report.format_errors()
         ));
     }
+    options
+        .cuda_arch
+        .apply_env(&plan, &mut report.env_updates)?;
+    let package = options.package.as_deref().unwrap_or(DEFAULT_PACKAGE);
+    let example = options.example.as_deref();
     let cargo = probe.env("CARGO").unwrap_or_else(|| "cargo".to_owned());
-    let mut args = base_cargo_args("build", None, &plan, &options.profile, options.jobs);
+    let mut args = base_cargo_args(
+        "build",
+        None,
+        package,
+        example,
+        &plan,
+        &options.profile,
+        options.jobs,
+    );
     args.extend(options.extra_args.iter().cloned());
-    let binary_path = expected_binary_path(None, &options.profile, probe);
-    let summary = format!(
+    let binary_path = expected_binary_path(None, example, &options.profile, probe);
+    let mut summary = format!(
         "target={} backend={} features={} profile={} linker=native",
         plan.target,
         plan.backend,
         format_features(&plan),
         options.profile.label()
     );
+    if plan.backend == BACKEND_CUDA && options.cuda_arch != CudaArch::All {
+        summary.push_str(" cuda_arch=");
+        summary.push_str(options.cuda_arch.label());
+    }
     Ok((
         CargoInvocation {
             program: cargo,
@@ -196,6 +335,9 @@ pub fn prepare_target_invocation(
         let local = LocalBuildOptions {
             profile: options.profile.clone(),
             jobs: options.jobs,
+            cuda_arch: options.cuda_arch.clone(),
+            package: options.package.clone(),
+            example: options.example.clone(),
             dry_run: options.dry_run,
             extra_args: options.extra_args.clone(),
         };
@@ -209,8 +351,11 @@ pub fn prepare_target_invocation(
     };
     let plan = Plan::new(requested, &options.platform)?;
     let use_zig = needs_zig(&plan, host, !options.target.is_empty());
-    let prep = collect_target_checks(&plan, host, use_zig, probe)?;
+    let mut prep = collect_target_checks(&plan, host, use_zig, probe)?;
+    options.cuda_arch.apply_env(&plan, &mut prep.env_updates)?;
 
+    let package = options.package.as_deref().unwrap_or(DEFAULT_PACKAGE);
+    let example = options.example.as_deref();
     let cargo = probe.env("CARGO").unwrap_or_else(|| "cargo".to_owned());
     let subcommand = if use_zig { "zigbuild" } else { "build" };
     let cargo_target = if use_zig {
@@ -221,20 +366,26 @@ pub fn prepare_target_invocation(
     let mut args = base_cargo_args(
         subcommand,
         Some(cargo_target),
+        package,
+        example,
         &plan,
         &options.profile,
         options.jobs,
     );
     args.extend(options.extra_args.iter().cloned());
-    let binary_path = expected_binary_path(Some(plan.target), &options.profile, probe);
+    let binary_path = expected_binary_path(Some(plan.target), example, &options.profile, probe);
     let linker = if use_zig { "zigbuild" } else { "native" };
-    let summary = format!(
+    let mut summary = format!(
         "target={} backend={} features={} profile={} linker={linker}",
         cargo_target,
         plan.backend,
         format_features(&plan),
         options.profile.label()
     );
+    if plan.backend == BACKEND_CUDA && options.cuda_arch != CudaArch::All {
+        summary.push_str(" cuda_arch=");
+        summary.push_str(options.cuda_arch.label());
+    }
     Ok((
         CargoInvocation {
             program: cargo,
@@ -263,8 +414,9 @@ fn collect_target_checks(
         ("INFER_PACKAGE_TARGET".to_owned(), plan.zig_target.clone()),
     ];
     let mut checks = Vec::new();
-    let needs_native_probe =
-        plan.target == host || (plan.backend == BACKEND_METAL && host.ends_with("-apple-darwin"));
+    let needs_native_probe = plan.target == host
+        || (plan.backend == BACKEND_METAL && host.ends_with("-apple-darwin"))
+        || (plan.backend == BACKEND_CUDA && host.contains("-linux-"));
     if needs_native_probe {
         let native = prepare_native(plan, probe);
         for (key, value) in native.env_updates {
@@ -310,7 +462,7 @@ pub fn run_local_build(options: &LocalBuildOptions) -> Result<(), String> {
     let probe = SystemProbe;
     let host = rust_host(&probe)?;
     let (invocation, checks) = prepare_local_invocation(options, &host, &probe)?;
-    execute_build(&invocation, &checks, options.dry_run)
+    execute_build(&invocation, &checks, options.dry_run, &probe)
 }
 
 /// Runs `build` on the live system.
@@ -322,7 +474,7 @@ pub fn run_target_build(options: &TargetBuildOptions) -> Result<(), String> {
     let probe = SystemProbe;
     let host = rust_host(&probe)?;
     let (invocation, checks) = prepare_target_invocation(options, &host, &probe)?;
-    execute_build(&invocation, &checks, options.dry_run)
+    execute_build(&invocation, &checks, options.dry_run, &probe)
 }
 
 /// Runs `check-env` and prints a structured host toolchain diagnostic report.
@@ -404,8 +556,9 @@ fn gather_env_checks(
     probe: &dyn Probe,
 ) -> Vec<CheckEntry> {
     let mut checks = Vec::new();
-    let probe_native =
-        plan.target == host || (plan.backend == BACKEND_METAL && host.ends_with("-apple-darwin"));
+    let probe_native = plan.target == host
+        || (plan.backend == BACKEND_METAL && host.ends_with("-apple-darwin"))
+        || (plan.backend == BACKEND_CUDA && host.contains("-linux-"));
     if probe_native {
         checks.extend(prepare_native(plan, probe).checks);
     } else if plan.backend == BACKEND_METAL {
@@ -460,25 +613,38 @@ fn downgrade_optional_zig(entry: CheckEntry) -> CheckEntry {
     }
 }
 
+pub(crate) fn effective_build_env(
+    injected: &[(String, String)],
+    probe: &dyn Probe,
+) -> Vec<(String, String)> {
+    let mut merged = BTreeMap::new();
+    for key in LOGGED_INHERITED_ENV_VARS {
+        if let Some(value) = probe.env(key) {
+            merged.insert((*key).to_owned(), value);
+        }
+    }
+    for (key, value) in injected {
+        merged.insert(key.clone(), value.clone());
+    }
+    merged.into_iter().collect()
+}
+
 fn execute_build(
     invocation: &CargoInvocation,
     checks: &[CheckEntry],
     dry_run: bool,
+    probe: &dyn Probe,
 ) -> Result<(), String> {
     println!("infer-build: {}", invocation.summary);
     for entry in checks {
-        if matches!(
-            entry.severity,
-            CheckSeverity::Auto | CheckSeverity::Warn | CheckSeverity::Error
-        ) {
-            print_check_entry(entry);
-        }
+        print_check_entry(entry);
+    }
+    let env_label = if dry_run { "dry-run env:" } else { "env:" };
+    println!("{env_label}");
+    for (key, value) in effective_build_env(&invocation.env, probe) {
+        println!("  {key}={value}");
     }
     if dry_run {
-        println!("dry-run env:");
-        for (key, value) in &invocation.env {
-            println!("  {key}={value}");
-        }
         println!(
             "dry-run cmd: {} {}",
             invocation.program,
@@ -510,6 +676,8 @@ fn execute_build(
 fn base_cargo_args(
     subcommand: &str,
     target: Option<&str>,
+    package: &str,
+    example: Option<&str>,
     plan: &Plan<'_>,
     profile: &BuildProfile,
     jobs: Option<usize>,
@@ -521,9 +689,13 @@ fn base_cargo_args(
     }
     args.extend([
         "-p".to_owned(),
-        "infer-cli".to_owned(),
+        package.to_owned(),
         "--no-default-features".to_owned(),
     ]);
+    if let Some(example_name) = example {
+        args.push("--example".to_owned());
+        args.push(example_name.to_owned());
+    }
     let features = plan.features();
     if !features.is_empty() {
         args.push("--features".to_owned());
@@ -539,6 +711,7 @@ fn base_cargo_args(
 
 fn expected_binary_path(
     target: Option<&str>,
+    example: Option<&str>,
     profile: &BuildProfile,
     probe: &dyn Probe,
 ) -> PathBuf {
@@ -550,6 +723,16 @@ fn expected_binary_path(
         path.push(triple);
     }
     path.push(profile.target_subdir());
+    if let Some(example_name) = example {
+        path.push("examples");
+        let file = if env::consts::OS == "windows" {
+            format!("{example_name}.exe")
+        } else {
+            example_name.to_owned()
+        };
+        path.push(file);
+        return path;
+    }
     path.push(if env::consts::OS == "windows" {
         "infer.exe"
     } else {

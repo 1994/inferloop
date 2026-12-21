@@ -53,6 +53,27 @@ impl DriverProbe {
             vec!["libclang.so".to_owned()],
         );
         probe
+            .files
+            .insert(PathBuf::from("/usr/bin/cmake"), String::new());
+        probe
+            .files
+            .insert(PathBuf::from("/usr/bin/ninja"), String::new());
+        probe
+            .files
+            .insert(PathBuf::from("/usr/bin/python3"), String::new());
+        probe
+            .files
+            .insert(PathBuf::from("/usr/bin/g++"), String::new());
+        probe.path_entries.push(PathBuf::from("/usr/bin"));
+        probe.commands.insert(
+            ("/usr/bin/cmake".to_owned(), vec!["--version".to_owned()]),
+            Ok(CommandOutput {
+                success: true,
+                stdout: "cmake version 3.28.3\n".to_owned(),
+                stderr: String::new(),
+            }),
+        );
+        probe
     }
 
     fn macos_metal_ready() -> Self {
@@ -136,6 +157,7 @@ fn local_build_linux_cuda_does_not_require_zig_or_target() {
         jobs: Some(8),
         dry_run: true,
         extra_args: vec!["--offline".to_owned()],
+        ..LocalBuildOptions::default()
     };
     let (inv, _) =
         prepare_local_invocation(&options, "x86_64-unknown-linux-gnu", &probe).expect("prepare");
@@ -280,4 +302,212 @@ fn target_build_linux_explicit_requires_zig_and_uses_zigbuild() {
         inv.args
             .contains(&"x86_64-unknown-linux-gnu.2.28".to_owned())
     );
+}
+
+#[test]
+fn local_build_cuda_arch_native_and_explicit_sm_set_dev_preset_env() {
+    let probe = DriverProbe::linux_cuda_ready();
+    let native_opts = LocalBuildOptions {
+        cuda_arch: CudaArch::Native,
+        dry_run: true,
+        ..LocalBuildOptions::default()
+    };
+    let (native_inv, _) =
+        prepare_local_invocation(&native_opts, "x86_64-unknown-linux-gnu", &probe).expect("native");
+    let native_envs: BTreeMap<_, _> = native_inv.env.into_iter().collect();
+    assert_eq!(
+        native_envs
+            .get("INFER_CUDA_BUILD_PRESET")
+            .map(String::as_str),
+        Some("dev")
+    );
+    assert_eq!(
+        native_envs.get("INFER_CUDA_ARCH").map(String::as_str),
+        Some("")
+    );
+    assert!(native_inv.summary.contains("cuda_arch=native"));
+
+    let sm_opts = LocalBuildOptions {
+        cuda_arch: CudaArch::parse("9.0a").expect("parse 9.0a"),
+        dry_run: true,
+        ..LocalBuildOptions::default()
+    };
+    let (sm_inv, _) =
+        prepare_local_invocation(&sm_opts, "x86_64-unknown-linux-gnu", &probe).expect("sm_90a");
+    let sm_envs: BTreeMap<_, _> = sm_inv.env.into_iter().collect();
+    assert_eq!(
+        sm_envs.get("INFER_CUDA_BUILD_PRESET").map(String::as_str),
+        Some("dev")
+    );
+    assert_eq!(
+        sm_envs.get("INFER_CUDA_ARCH").map(String::as_str),
+        Some("sm_90a")
+    );
+    assert!(sm_inv.summary.contains("cuda_arch=sm_90a"));
+}
+
+#[test]
+fn local_build_package_and_example_target_hopper_attention_check() {
+    let probe = DriverProbe::linux_cuda_ready();
+    let options = LocalBuildOptions {
+        cuda_arch: CudaArch::Sm("sm_90a".to_owned()),
+        package: Some("infer-backend-cuda".to_owned()),
+        example: Some("hopper-attention-check".to_owned()),
+        dry_run: true,
+        ..LocalBuildOptions::default()
+    };
+    let (inv, _) =
+        prepare_local_invocation(&options, "x86_64-unknown-linux-gnu", &probe).expect("prepare");
+    assert_eq!(
+        inv.args,
+        vec![
+            "build",
+            "--locked",
+            "-p",
+            "infer-backend-cuda",
+            "--no-default-features",
+            "--example",
+            "hopper-attention-check",
+            "--features",
+            "cuda",
+            "--release",
+        ]
+    );
+    assert_eq!(
+        inv.binary_path,
+        PathBuf::from("target/release/examples/hopper-attention-check")
+    );
+}
+
+#[test]
+fn local_build_rejects_cuda_arch_on_macos_metal() {
+    let probe = DriverProbe::macos_metal_ready();
+    let options = LocalBuildOptions {
+        cuda_arch: CudaArch::Native,
+        ..LocalBuildOptions::default()
+    };
+    let err = prepare_local_invocation(&options, "aarch64-apple-darwin", &probe)
+        .expect_err("cuda-arch on metal");
+    assert!(err.contains("--cuda-arch"), "{err}");
+}
+
+#[test]
+fn target_build_linux_cross_arch_cuda_uses_zigbuild_and_host_cuda() {
+    let mut probe = DriverProbe::linux_cuda_ready();
+    probe
+        .files
+        .insert(PathBuf::from("/usr/bin/rustup"), String::new());
+    probe
+        .files
+        .insert(PathBuf::from("/usr/bin/cargo-zigbuild"), String::new());
+    probe
+        .files
+        .insert(PathBuf::from("/usr/bin/zig"), String::new());
+    probe.commands.insert(
+        (
+            "/usr/bin/rustup".to_owned(),
+            vec![
+                "target".to_owned(),
+                "list".to_owned(),
+                "--installed".to_owned(),
+            ],
+        ),
+        Ok(CommandOutput {
+            success: true,
+            stdout: "x86_64-unknown-linux-gnu\naarch64-unknown-linux-gnu\n".to_owned(),
+            stderr: String::new(),
+        }),
+    );
+    probe.commands.insert(
+        (
+            "/usr/bin/cargo-zigbuild".to_owned(),
+            vec!["--version".to_owned()],
+        ),
+        Ok(CommandOutput {
+            success: true,
+            stdout: "cargo-zigbuild 0.23.4\n".to_owned(),
+            stderr: String::new(),
+        }),
+    );
+    probe.commands.insert(
+        ("/usr/bin/zig".to_owned(), vec!["version".to_owned()]),
+        Ok(CommandOutput {
+            success: true,
+            stdout: "0.16.0\n".to_owned(),
+            stderr: String::new(),
+        }),
+    );
+
+    let options = TargetBuildOptions {
+        platform: "linux-cuda".to_owned(),
+        target: "aarch64-unknown-linux-gnu.2.28".to_owned(),
+        cuda_arch: CudaArch::Sm("sm_90a".to_owned()),
+        package: Some("infer-backend-cuda".to_owned()),
+        example: Some("hopper-attention-check".to_owned()),
+        dry_run: true,
+        ..TargetBuildOptions::default()
+    };
+    let (inv, _) =
+        prepare_target_invocation(&options, "x86_64-unknown-linux-gnu", &probe).expect("cross");
+    assert_eq!(inv.args[0], "zigbuild");
+    assert!(inv.args.contains(&"infer-backend-cuda".to_owned()));
+    assert!(inv.args.contains(&"hopper-attention-check".to_owned()));
+    assert_eq!(
+        inv.binary_path,
+        PathBuf::from("target/aarch64-unknown-linux-gnu/release/examples/hopper-attention-check")
+    );
+    let envs: BTreeMap<_, _> = inv.env.into_iter().collect();
+    assert_eq!(
+        envs.get("CUDA_HOME").map(String::as_str),
+        Some("/usr/local/cuda-13.2")
+    );
+    assert_eq!(
+        envs.get("CUDA_TOOLKIT_PATH").map(String::as_str),
+        Some("/usr/local/cuda-13.2")
+    );
+    assert_eq!(
+        envs.get("INFER_CUDA_BUILD_PRESET").map(String::as_str),
+        Some("dev")
+    );
+    assert_eq!(
+        envs.get("INFER_CUDA_ARCH").map(String::as_str),
+        Some("sm_90a")
+    );
+}
+
+#[test]
+fn effective_build_env_merges_allowlisted_vars_and_excludes_secrets() {
+    let mut probe = DriverProbe::default();
+    probe
+        .envs
+        .insert("CUDA_HOME".to_owned(), "/old/cuda".to_owned());
+    probe
+        .envs
+        .insert("RUSTFLAGS".to_owned(), "-C target-cpu=native".to_owned());
+    probe
+        .envs
+        .insert("API_SECRET".to_owned(), "do-not-print".to_owned());
+    probe
+        .envs
+        .insert("GITHUB_TOKEN".to_owned(), "ghp_secret".to_owned());
+
+    let injected = vec![
+        ("CUDA_HOME".to_owned(), "/opt/cuda".to_owned()),
+        ("INFER_PACKAGE_BUILD".to_owned(), "1".to_owned()),
+    ];
+    let merged: BTreeMap<_, _> = effective_build_env(&injected, &probe).into_iter().collect();
+    assert_eq!(
+        merged.get("CUDA_HOME").map(String::as_str),
+        Some("/opt/cuda")
+    );
+    assert_eq!(
+        merged.get("RUSTFLAGS").map(String::as_str),
+        Some("-C target-cpu=native")
+    );
+    assert_eq!(
+        merged.get("INFER_PACKAGE_BUILD").map(String::as_str),
+        Some("1")
+    );
+    assert!(!merged.contains_key("API_SECRET"));
+    assert!(!merged.contains_key("GITHUB_TOKEN"));
 }

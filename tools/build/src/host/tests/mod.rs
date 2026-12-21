@@ -52,6 +52,21 @@ impl FakeProbe {
             }),
         );
     }
+
+    fn add_fatbin_tools(&mut self) {
+        self.add_file("/usr/bin/cmake", "");
+        self.add_file("/usr/bin/ninja", "");
+        self.add_file("/usr/bin/python3", "");
+        self.add_file("/usr/bin/g++", "");
+        if !self.path_entries.contains(&PathBuf::from("/usr/bin")) {
+            self.path_entries.push(PathBuf::from("/usr/bin"));
+        }
+        self.ok_cmd(
+            "/usr/bin/cmake",
+            &["--version"],
+            "cmake version 3.28.3\nCMake suite maintained and supported by Kitware.\n",
+        );
+    }
 }
 
 impl Probe for FakeProbe {
@@ -117,6 +132,7 @@ fn prepare_native_linux_cuda_auto_discovers_toolkit_nvcc_headers_and_libclang() 
         "/usr/lib/gcc/x86_64-linux-gnu/14/include\n",
     );
     probe.add_file("/usr/lib/llvm-19/lib/libclang.so", "");
+    probe.add_fatbin_tools();
 
     let plan = Plan::new("x86_64-unknown-linux-gnu", "auto").expect("linux plan");
     let report = prepare_native(&plan, &probe);
@@ -160,6 +176,7 @@ fn prepare_native_linux_cuda_falls_back_to_clang_when_gcc_is_absent() {
     probe.add_file("/usr/lib/clang/19/include/stddef.h", "");
     probe.ok_cmd("clang", &["-print-resource-dir"], "/usr/lib/clang/19\n");
     probe.add_file("/usr/lib/x86_64-linux-gnu/libclang-19.so.1", "");
+    probe.add_fatbin_tools();
 
     let plan = Plan::new("x86_64-unknown-linux-gnu", "auto").expect("linux plan");
     let report = prepare_native(&plan, &probe);
@@ -167,12 +184,46 @@ fn prepare_native_linux_cuda_falls_back_to_clang_when_gcc_is_absent() {
 
     let envs: BTreeMap<_, _> = report.env_updates.into_iter().collect();
     assert!(!envs.contains_key("CUDA_HOME"));
+    assert_eq!(
+        envs.get("CUDA_TOOLKIT_PATH").map(String::as_str),
+        Some("/opt/cuda")
+    );
     assert!(!envs.contains_key("CUDA_NVCC"));
     assert_eq!(
         envs.get("BINDGEN_EXTRA_CLANG_ARGS").map(String::as_str),
         Some("-DFOO=1 -isystem /usr/lib/clang/19/include")
     );
     assert!(!envs.contains_key("LIBCLANG_PATH"));
+}
+
+#[test]
+fn prepare_native_linux_cuda_syncs_cuda_home_and_toolkit_path() {
+    let mut probe = FakeProbe::default();
+    probe
+        .envs
+        .insert("CUDA_TOOLKIT_PATH".to_owned(), "/opt/cuda-12.8".to_owned());
+    probe.add_file(
+        "/opt/cuda-12.8/targets/x86_64-linux/include/cuda.h",
+        "#define CUDA_VERSION 12080\n",
+    );
+    probe.add_file("/opt/cuda-12.8/bin/nvcc", "");
+    probe.add_file("/usr/lib/gcc/x86_64-linux-gnu/12/include/stddef.h", "");
+    probe.ok_cmd(
+        "gcc",
+        &["-print-file-name=include"],
+        "/usr/lib/gcc/x86_64-linux-gnu/12/include\n",
+    );
+    probe.add_fatbin_tools();
+
+    let plan = Plan::new("aarch64-unknown-linux-gnu", "auto").expect("aarch64 plan");
+    let report = prepare_native(&plan, &probe);
+    assert!(!report.has_errors(), "{}", report.format_errors());
+    let envs: BTreeMap<_, _> = report.env_updates.into_iter().collect();
+    assert_eq!(
+        envs.get("CUDA_HOME").map(String::as_str),
+        Some("/opt/cuda-12.8")
+    );
+    assert!(!envs.contains_key("CUDA_TOOLKIT_PATH"));
 }
 
 #[test]
@@ -194,6 +245,7 @@ fn prepare_native_linux_cuda_propagates_cuda_path_to_cuda_home() {
         "/usr/lib/gcc/x86_64-linux-gnu/14/include\n",
     );
     probe.add_file("/usr/lib/x86_64-linux-gnu/libclang-19.so.1", "");
+    probe.add_fatbin_tools();
 
     let plan = Plan::new("x86_64-unknown-linux-gnu", "auto").expect("linux plan");
     let report = prepare_native(&plan, &probe);
@@ -215,7 +267,181 @@ fn prepare_native_linux_cuda_reports_actionable_errors_when_missing() {
     let text = report.format_errors();
     assert!(text.contains("cuda-toolkit"), "{text}");
     assert!(text.contains("nvcc"), "{text}");
+    assert!(text.contains("cmake"), "{text}");
+    assert!(text.contains("build-tool"), "{text}");
+    assert!(text.contains("python3"), "{text}");
+    assert!(text.contains("cxx-compiler"), "{text}");
     assert!(text.contains("c-headers"), "{text}");
+}
+
+#[test]
+fn prepare_native_linux_cuda_accepts_cuda_12_4_without_warnings_or_errors() {
+    let mut probe = FakeProbe::default();
+    probe
+        .envs
+        .insert("CUDA_HOME".to_owned(), "/usr/local/cuda-12.4".to_owned());
+    probe.add_file(
+        "/usr/local/cuda-12.4/include/cuda.h",
+        "#define CUDA_VERSION 12040\n",
+    );
+    probe.add_file("/usr/local/cuda-12.4/bin/nvcc", "");
+    probe
+        .path_entries
+        .push(PathBuf::from("/usr/local/cuda-12.4/bin"));
+    probe.add_file("/usr/lib/gcc/x86_64-linux-gnu/12/include/stddef.h", "");
+    probe.ok_cmd(
+        "gcc",
+        &["-print-file-name=include"],
+        "/usr/lib/gcc/x86_64-linux-gnu/12/include\n",
+    );
+    probe.add_file("/usr/lib/x86_64-linux-gnu/libclang-18.so.1", "");
+    probe.add_fatbin_tools();
+
+    let plan = Plan::new("x86_64-unknown-linux-gnu", "auto").expect("linux plan");
+    let report = prepare_native(&plan, &probe);
+    assert!(!report.has_errors(), "{}", report.format_errors());
+    assert!(
+        report
+            .checks
+            .iter()
+            .all(|entry| entry.severity != CheckSeverity::Warn),
+        "{:?}",
+        report.checks
+    );
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|entry| entry.component == "cuda-toolkit" && entry.detail.contains("12.4"))
+    );
+}
+
+#[test]
+fn prepare_native_linux_cuda_rejects_cuda_below_12_4() {
+    let mut probe = FakeProbe::default();
+    probe
+        .envs
+        .insert("CUDA_HOME".to_owned(), "/usr/local/cuda-12.2".to_owned());
+    probe.add_file(
+        "/usr/local/cuda-12.2/include/cuda.h",
+        "#define CUDA_VERSION 12020\n",
+    );
+    probe.add_file("/usr/local/cuda-12.2/bin/nvcc", "");
+    probe.add_file("/usr/lib/gcc/x86_64-linux-gnu/12/include/stddef.h", "");
+    probe.ok_cmd(
+        "gcc",
+        &["-print-file-name=include"],
+        "/usr/lib/gcc/x86_64-linux-gnu/12/include\n",
+    );
+    probe.add_fatbin_tools();
+
+    let plan = Plan::new("x86_64-unknown-linux-gnu", "auto").expect("linux plan");
+    let report = prepare_native(&plan, &probe);
+    assert!(report.has_errors());
+    let text = report.format_errors();
+    assert!(
+        text.contains("cuda-toolkit") && text.contains("12.2"),
+        "{text}"
+    );
+}
+
+#[test]
+fn prepare_native_linux_cuda_accepts_cmake_3_22_and_make_fallback() {
+    let mut probe = FakeProbe::default();
+    probe
+        .envs
+        .insert("CUDA_HOME".to_owned(), "/usr/local/cuda-12.4".to_owned());
+    probe.add_file(
+        "/usr/local/cuda-12.4/include/cuda.h",
+        "#define CUDA_VERSION 12040\n",
+    );
+    probe.add_file("/usr/local/cuda-12.4/bin/nvcc", "");
+    probe.add_file("/usr/bin/cmake", "");
+    probe.add_file("/usr/bin/make", "");
+    probe.add_file("/usr/bin/python3", "");
+    probe.add_file("/usr/bin/g++", "");
+    probe.path_entries.push(PathBuf::from("/usr/bin"));
+    probe.ok_cmd("/usr/bin/cmake", &["--version"], "cmake version 3.22.1\n");
+    probe.add_file("/usr/lib/gcc/x86_64-linux-gnu/11/include/stddef.h", "");
+    probe.ok_cmd(
+        "gcc",
+        &["-print-file-name=include"],
+        "/usr/lib/gcc/x86_64-linux-gnu/11/include\n",
+    );
+
+    let plan = Plan::new("x86_64-unknown-linux-gnu", "auto").expect("linux plan");
+    let report = prepare_native(&plan, &probe);
+    assert!(!report.has_errors(), "{}", report.format_errors());
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|entry| entry.component == "build-tool" && entry.detail.contains("make"))
+    );
+}
+
+#[test]
+fn prepare_native_linux_cuda_discovers_conda_prefix() {
+    let mut probe = FakeProbe::default();
+    probe
+        .envs
+        .insert("CONDA_PREFIX".to_owned(), "/opt/conda/envs/cuda".to_owned());
+    probe.add_file(
+        "/opt/conda/envs/cuda/include/cuda.h",
+        "#define CUDA_VERSION 12060\n",
+    );
+    probe.add_file("/opt/conda/envs/cuda/bin/nvcc", "");
+    probe.add_file("/usr/lib/gcc/x86_64-linux-gnu/12/include/stddef.h", "");
+    probe.ok_cmd(
+        "gcc",
+        &["-print-file-name=include"],
+        "/usr/lib/gcc/x86_64-linux-gnu/12/include\n",
+    );
+    probe.add_fatbin_tools();
+
+    let plan = Plan::new("x86_64-unknown-linux-gnu", "auto").expect("linux plan");
+    let report = prepare_native(&plan, &probe);
+    assert!(!report.has_errors(), "{}", report.format_errors());
+    let envs: BTreeMap<_, _> = report.env_updates.into_iter().collect();
+    assert_eq!(
+        envs.get("CUDA_HOME").map(String::as_str),
+        Some("/opt/conda/envs/cuda")
+    );
+    assert_eq!(
+        envs.get("CUDA_NVCC").map(String::as_str),
+        Some("/opt/conda/envs/cuda/bin/nvcc")
+    );
+}
+
+#[test]
+fn prepare_native_linux_cuda_rejects_old_cmake_and_missing_tools() {
+    let mut probe = FakeProbe::default();
+    probe
+        .envs
+        .insert("CUDA_HOME".to_owned(), "/usr/local/cuda-12.8".to_owned());
+    probe.add_file(
+        "/usr/local/cuda-12.8/include/cuda.h",
+        "#define CUDA_VERSION 12080\n",
+    );
+    probe.add_file("/usr/local/cuda-12.8/bin/nvcc", "");
+    probe.add_file("/usr/bin/cmake", "");
+    probe.path_entries.push(PathBuf::from("/usr/bin"));
+    probe.ok_cmd("/usr/bin/cmake", &["--version"], "cmake version 3.19.0\n");
+    probe.add_file("/usr/lib/gcc/x86_64-linux-gnu/12/include/stddef.h", "");
+    probe.ok_cmd(
+        "gcc",
+        &["-print-file-name=include"],
+        "/usr/lib/gcc/x86_64-linux-gnu/12/include\n",
+    );
+
+    let plan = Plan::new("x86_64-unknown-linux-gnu", "auto").expect("linux plan");
+    let report = prepare_native(&plan, &probe);
+    assert!(report.has_errors());
+    let text = report.format_errors();
+    assert!(text.contains("cmake 3.19"), "{text}");
+    assert!(text.contains("build-tool"), "{text}");
+    assert!(text.contains("python3"), "{text}");
+    assert!(text.contains("cxx-compiler"), "{text}");
 }
 
 #[test]
