@@ -1,5 +1,6 @@
 //! State responsibilities.
 use super::speculation::MetalMtpDraft;
+use super::vision::MetalVisionTower;
 use super::{MetalBackend, MetalDevice, MetalKernels, Sequence};
 use crate::constants::F32_BYTES_U64;
 use infer_core::{Error, ErrorCode, Result, StateId};
@@ -81,6 +82,15 @@ impl MetalBackend {
                     .mtp
                     .as_deref()
                     .map_or(0, MetalMtpDraft::resident_bytes),
+            )
+        })
+        .and_then(|total| {
+            total.checked_add(
+                self.executor
+                    .backend
+                    .vision
+                    .as_deref()
+                    .map_or(0, MetalVisionTower::resident_bytes),
             )
         })
         .ok_or_else(|| Error::invalid("Metal base budget overflow"))

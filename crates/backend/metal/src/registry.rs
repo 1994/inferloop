@@ -19,6 +19,8 @@ impl KernelProvider for MetalKernels {
             Operation::TokenEmbedding,
             Operation::MatMul,
             Operation::RmsNorm,
+            Operation::LayerNorm,
+            Operation::Bias,
             Operation::Split,
             Operation::Rope,
             Operation::Attention,
@@ -29,6 +31,7 @@ impl KernelProvider for MetalKernels {
             Operation::Silu,
             Operation::Sigmoid,
             Operation::GeluTanh,
+            Operation::GeluErf,
             Operation::Multiply,
             Operation::Residual,
             Operation::LmHead,
@@ -86,13 +89,17 @@ const fn family(op: Operation) -> &'static str {
         | Operation::Silu
         | Operation::Sigmoid
         | Operation::GeluTanh
+        | Operation::GeluErf
+        | Operation::Bias
         | Operation::Multiply
         | Operation::Residual
         | Operation::Softcap
         | Operation::SoftcapGlu
         | Operation::GatedUpdate => "elementwise",
         Operation::MatMul | Operation::LmHead => "linear",
-        Operation::RmsNorm | Operation::GatedNorm | Operation::UnitNorm => "norm",
+        Operation::RmsNorm | Operation::LayerNorm | Operation::GatedNorm | Operation::UnitNorm => {
+            "norm"
+        }
         Operation::Rope | Operation::Attention => "attention",
         Operation::Convolution | Operation::LinearAttention | Operation::ShortConvolution => {
             "recurrent"
@@ -107,6 +114,8 @@ pub const fn shader(op: Operation) -> &'static str {
         Operation::TokenEmbedding => "embedding",
         Operation::MatMul | Operation::LmHead => "linear",
         Operation::RmsNorm => "norm",
+        Operation::LayerNorm => "layer_norm",
+        Operation::Bias => "bias_add",
         Operation::Split => "split",
         Operation::Rope => "rope",
         Operation::Attention => "attention",
@@ -114,7 +123,7 @@ pub const fn shader(op: Operation) -> &'static str {
         Operation::LinearAttention => "delta",
         Operation::GatedNorm => "gated_norm",
         Operation::UnitNorm => "unit_norm",
-        Operation::Silu | Operation::Sigmoid | Operation::GeluTanh => "unary",
+        Operation::Silu | Operation::Sigmoid | Operation::GeluTanh | Operation::GeluErf => "unary",
         Operation::Multiply | Operation::Residual => "binary",
         Operation::MoeRoute => "moe_route",
         Operation::ExpertMatMul => "expert",

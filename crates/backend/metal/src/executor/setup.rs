@@ -32,9 +32,14 @@ impl MetalBackend {
                 plan: self.executor.backend.load_plan.clone(),
                 identity: self.executor.identity.clone(),
             },
-            self.executor.backend.ple_table.clone(),
             self.executor.backend.config.clone(),
-            mtp,
+            loading::BackendAttachments {
+                ple_table: self.executor.backend.ple_table.clone(),
+                mtp,
+                vision: self.executor.backend.vision.clone(),
+                imported: self.executor.backend.imported.clone(),
+                mrope_axes: self.executor.backend.mrope_axes.clone(),
+            },
         )
     }
 }

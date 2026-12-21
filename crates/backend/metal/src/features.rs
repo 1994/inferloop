@@ -15,10 +15,8 @@ pub const fn feature(feature: BackendFeature) -> FeatureSupport {
         | BackendFeature::ExecutionCheckpoint
         | BackendFeature::ControlCheckpoint
         | BackendFeature::StateRecipe
-        | BackendFeature::Speculation => FeatureSupport::Implemented,
-        BackendFeature::Multimodal => FeatureSupport::Unsupported {
-            reason: "no media encoder runs on Metal",
-        },
+        | BackendFeature::Speculation
+        | BackendFeature::Multimodal => FeatureSupport::Implemented,
         BackendFeature::DeviceSampling => FeatureSupport::Unsupported {
             reason: "sampled tokens are drawn on the host from Metal logits",
         },

@@ -50,11 +50,11 @@ class FeaturesTest(unittest.TestCase):
         path = root / features.BACKENDS["metal"] / "features.rs"
         self.edit(
             path,
-            "        | BackendFeature::Speculation => FeatureSupport::Implemented,",
+            "        | BackendFeature::Multimodal => FeatureSupport::Implemented,",
             "        => FeatureSupport::Implemented,\n"
-            '        BackendFeature::Speculation => FeatureSupport::Unsupported { reason: "x" },',
+            '        BackendFeature::Multimodal => FeatureSupport::Unsupported { reason: "x" },',
         )
-        self.assertIn("Speculation is declared unsupported", self.rejected(root))
+        self.assertIn("Multimodal is declared unsupported", self.rejected(root))
 
     def test_the_unsupported_count_is_exact(self):
         actual = features.UNSUPPORTED_COUNT["cuda"]

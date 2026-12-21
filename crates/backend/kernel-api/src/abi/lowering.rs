@@ -1,12 +1,12 @@
 //! Lowering one dataflow node to its kernel parameter blocks.
 use super::{
-    AttentionArgs, BidirectionalAttentionArgs, BinaryArgs, BinaryFunction, ConvArgs, DeltaArgs,
-    DepthMixArgs, DilatedConvArgs, EmbeddingArgs, ExpertLinearArgs, GatedNormArgs,
-    GatedProductArgs, GatedUpdateArgs, GroupedRmsNormArgs, HeadClipArgs, KvAppendArgs, LinearArgs,
-    MoeCombineArgs, MoeRouteArgs, NormArgs, PleEmbedArgs, PleGateArgs, RopeArgs, ScaleArgs,
-    ScaleConstArgs, ShortConvArgs, SoftcapArgs, SoftcapGluArgs, SplitArgs, StorageEncoding,
-    StreamBroadcastArgs, StreamGateMeanArgs, StreamScatterAddArgs, UnaryArgs, UnaryFunction,
-    UnitNormArgs,
+    AttentionArgs, BiasArgs, BidirectionalAttentionArgs, BinaryArgs, BinaryFunction, ConvArgs,
+    DeltaArgs, DepthMixArgs, DilatedConvArgs, EmbeddingArgs, ExpertLinearArgs, GatedNormArgs,
+    GatedProductArgs, GatedUpdateArgs, GroupedRmsNormArgs, HeadClipArgs, KvAppendArgs,
+    LayerNormArgs, LinearArgs, MediaFeatureArgs, MoeCombineArgs, MoeRouteArgs, NormArgs,
+    PleEmbedArgs, PleGateArgs, RopeArgs, ScaleArgs, ScaleConstArgs, ShortConvArgs, SoftcapArgs,
+    SoftcapGluArgs, SplitArgs, StorageEncoding, StreamBroadcastArgs, StreamGateMeanArgs,
+    StreamScatterAddArgs, UnaryArgs, UnaryFunction, UnitNormArgs,
 };
 
 /// The bound slot of an expert projection's bank (after the activation and the routes).
@@ -34,6 +34,9 @@ pub enum NodeArgs {
     Embedding(EmbeddingArgs),
     Linear(LinearArgs),
     Norm(NormArgs),
+    LayerNorm(LayerNormArgs),
+    Bias(BiasArgs),
+    MediaFeature(MediaFeatureArgs),
     /// One block per output, in output order.
     Split(Box<[SplitArgs]>),
     Rope(RopeArgs),
@@ -151,7 +154,17 @@ impl NodeArgs {
             }),
             TensorOp::Silu => Self::unary(width, UnaryFunction::Silu),
             TensorOp::GeluTanh => Self::unary(width, UnaryFunction::GeluTanh),
+            TensorOp::GeluErf => Self::unary(width, UnaryFunction::GeluErf),
             TensorOp::Sigmoid => Self::unary(width, UnaryFunction::Sigmoid),
+            TensorOp::LayerNorm { epsilon } => Self::LayerNorm(LayerNormArgs {
+                width,
+                epsilon: *epsilon,
+                encodings,
+            }),
+            TensorOp::Bias => Self::Bias(BiasArgs { width, encodings }),
+            TensorOp::MediaFeature { .. } => {
+                Self::MediaFeature(MediaFeatureArgs { width, active: 0 })
+            }
             TensorOp::ScaleConst { scale } => Self::ScaleConst(ScaleConstArgs {
                 width,
                 scale: *scale,
@@ -181,12 +194,7 @@ impl NodeArgs {
             | TensorOp::Softcap { .. }
             | TensorOp::GatedUpdate
             | TensorOp::SoftcapGlu { .. } => Self::block_residual(node, width, encodings)?,
-            TensorOp::MediaFeature { .. }
-            | TensorOp::Concat
-            | TensorOp::Subtract
-            | TensorOp::GeluErf
-            | TensorOp::LayerNorm { .. }
-            | TensorOp::Bias => Self::unsupported(&node.op)?,
+            TensorOp::Concat | TensorOp::Subtract => Self::unsupported(&node.op)?,
         })
     }
 

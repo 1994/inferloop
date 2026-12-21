@@ -78,3 +78,11 @@ kernel void embedding(BUFFERS(EmbeddingArgs), THREAD) {
   if(t<p.width*s.rows)
     out[t]=matrix_value(x,row_info[t/p.width].token,t%p.width,p.width,p.encodings&INFER_ENCODING_MASK);
 }
+// Broadcast bias addition: slot 0 activation `[rows, width]`, slot 1 bias `[width]`.
+kernel void bias_add(BUFFERS(BiasArgs), THREAD) {
+  if(t<p.width*s.rows) out[t]=x[t]+weight(w,t%p.width,1,p.encodings);
+}
+// Residual media deepstack injection; passes `x` through unchanged when `active` is zero.
+kernel void media_feature(BUFFERS(MediaFeatureArgs), THREAD) {
+  if(t<p.width*s.rows) out[t]=p.active!=0 ? x[t]+w[t] : x[t];
+}

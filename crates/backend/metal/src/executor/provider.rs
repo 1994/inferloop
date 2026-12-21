@@ -84,6 +84,9 @@ impl BackendProvider for MetalBackend {
     fn supports_control_checkpoint(&self) -> bool {
         true
     }
+    fn supports_multimodal(&self) -> bool {
+        self.executor.backend.vision.is_some()
+    }
     fn formats(&self) -> infer_ir::BackendFormats {
         Self::FORMATS
     }
@@ -109,7 +112,14 @@ impl BackendProvider for MetalBackend {
                 tier("simdgroup_matrix", KernelTierStatus::Active),
                 tier("unified_memory_kv", KernelTierStatus::Active),
                 tier("speculation", KernelTierStatus::Active),
-                tier("multimodal", KernelTierStatus::Unsupported),
+                tier(
+                    "multimodal",
+                    if self.supports_multimodal() {
+                        KernelTierStatus::Active
+                    } else {
+                        KernelTierStatus::Unsupported
+                    },
+                ),
             ],
         })
     }
@@ -137,9 +147,19 @@ impl BackendProvider for MetalBackend {
         self.executor.state_recipe()
     }
     fn state_reservation_bytes(&self, request: StateReservation<'_>) -> Result<Option<u64>> {
-        self.executor
-            .state_reservation_bytes(request.capacity_tokens, request.readout)
+        let base = self
+            .executor
+            .state_reservation_bytes(request.capacity_tokens, request.readout)?;
+        let media = match (request.media, self.executor.backend.vision.as_deref()) {
+            (Some(plan), Some(vision)) => vision.footprint(plan)?,
+            (Some(_), None) => {
+                return Err(Error::unsupported("model has no bound vision encoder"));
+            }
+            (None, _) => 0,
+        };
+        base.checked_add(media)
             .map(Some)
+            .ok_or_else(|| Error::invalid("Metal state reservation overflow"))
     }
     fn free_state_bytes(&self) -> Result<Option<u64>> {
         let used = self
@@ -211,6 +231,8 @@ impl BackendProvider for MetalBackend {
 
     fn reset_state(&mut self, id: StateId) -> Result<()> {
         self.executor.reset_state(id)?;
+        self.executor.backend.media_states.remove(&id);
+        self.executor.backend.media_rotary.remove(&id);
         if let Some(mtp) = self.executor.backend.mtp.as_mut() {
             mtp.reset_state(id)?;
         }
@@ -219,6 +241,8 @@ impl BackendProvider for MetalBackend {
 
     fn release_state(&mut self, id: StateId) -> Result<()> {
         self.executor.release_state(id)?;
+        self.executor.backend.media_states.remove(&id);
+        self.executor.backend.media_rotary.remove(&id);
         if let Some(mtp) = self.executor.backend.mtp.as_mut() {
             mtp.release_state(id)?;
         }

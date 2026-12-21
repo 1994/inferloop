@@ -235,7 +235,7 @@ fn storage_encodings_follow_input_order() -> Result<()> {
 
 #[test]
 fn operators_without_a_dense_abi_and_quantized_storage_are_rejected() -> Result<()> {
-    let (node, specs) = lowered_node(TensorOp::MediaFeature { index: 0 }, &[1], &[(2, 8)])?;
+    let (node, specs) = lowered_node(TensorOp::Concat, &[1], &[(2, 8)])?;
     assert!(NodeArgs::lower(&node, &specs, &[StorageEncoding::F32], PAGES).is_err());
     assert!(StorageEncoding::from_dtype(DType::Fp8E4M3).is_err());
     let grouped = StorageEncoding::Grouped(GroupedIntFormat::Q4K);

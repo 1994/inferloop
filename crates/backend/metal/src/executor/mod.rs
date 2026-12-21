@@ -15,6 +15,7 @@ mod speculation;
 mod state;
 mod submission;
 mod timing;
+mod vision;
 use crate::constants::F32_BYTES_U64;
 use crate::constants::MIB;
 use crate::constants::MIB_U64;
@@ -26,8 +27,10 @@ use infer_executor::{Checkpoint, Executor, StepTicket};
 use infer_ir::{DeviceTimingConfig, KvCacheEncoding};
 use infer_kernel_api::abi::StorageEncoding;
 use infer_models::{PleHostTable, WeightLoadPlan};
+use infer_spi::ImportedModel;
 use metal::Buffer;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::{collections::BTreeMap, collections::VecDeque, time::Instant};
 
 /// One sequence's physical state in the shared arena.
@@ -167,6 +170,16 @@ pub struct MetalStepBackend {
     hazards: hazards::Hazards,
     /// Optional 1-layer multi-token prediction draft head sharing target embeddings and head.
     mtp: Option<Box<speculation::MetalMtpDraft>>,
+    /// Optional graph-driven vision encoder tower (shared across `fresh()` clones).
+    vision: Option<Arc<vision::MetalVisionTower>>,
+    /// Imported model metadata for laying out multimodal prompts.
+    imported: Option<Arc<ImportedModel>>,
+    /// Precomputed per-pair `MRoPE` axis selectors when multimodal rotary is declared.
+    mrope_axes: Option<Buffer>,
+    /// Per-sequence media buffers cached across chunked prefill passes.
+    media_states: BTreeMap<StateId, vision::SequenceMedia>,
+    /// Per-sequence `(prompt_len, next_rotary)` retained after multimodal prefill completes.
+    media_rotary: BTreeMap<StateId, (usize, usize)>,
 }
 pub struct MetalBackend {
     executor: Executor<MetalDevice, MetalStepBackend>,

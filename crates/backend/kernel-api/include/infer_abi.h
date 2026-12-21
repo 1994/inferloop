@@ -52,6 +52,7 @@ typedef uint32_t infer_u32;
 #define INFER_UNARY_SILU 0u
 #define INFER_UNARY_SIGMOID 1u
 #define INFER_UNARY_GELU_TANH 2u
+#define INFER_UNARY_GELU_ERF 3u
 #define INFER_BINARY_ADD 0u
 #define INFER_BINARY_MULTIPLY 1u
 #define INFER_SAMPLE_MODE_SKIP 0u
@@ -94,6 +95,29 @@ typedef struct NormArgs {
   float offset;
   infer_u32 encodings;
 } NormArgs;
+typedef struct LayerNormArgs {
+  infer_u32 width;
+  float epsilon;
+  infer_u32 encodings;
+} LayerNormArgs;
+typedef struct BiasArgs {
+  infer_u32 width;
+  infer_u32 encodings;
+} BiasArgs;
+typedef struct MediaFeatureArgs {
+  infer_u32 width;
+  infer_u32 active;
+} MediaFeatureArgs;
+typedef struct VisionRopeArgs {
+  infer_u32 width;
+  infer_u32 head_dim;
+} VisionRopeArgs;
+typedef struct MropeArgs {
+  infer_u32 width;
+  infer_u32 head_dim;
+  infer_u32 rotary_dim;
+  float theta;
+} MropeArgs;
 typedef struct SplitArgs {
   infer_u32 width;
   infer_u32 source_width;

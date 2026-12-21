@@ -7,6 +7,8 @@ use crate::ModalityEncoder;
 use infer_core::{Error, Result};
 use serde::Serialize;
 
+pub use super::vision_graph::{VisionTowerGraphs, lower_tower};
+
 /// Q, K and V projections packed into one encoder tensor.
 const QKV_WIDTH: usize = 3;
 
