@@ -125,6 +125,10 @@ pub const EXPERT_MMA_TOKENS: u64 = MMA_TOKENS / 2;
 /// Decode rows one batched layer-major pass covers; the LM-head logits slot holds this many
 /// vocabulary rows (32 x 248K F32 is 32 MiB), and larger decode sets split into several passes.
 pub const MAX_DECODE_BATCH: usize = 32;
+/// Maximum speculative draft candidates verified per decode step (`1 + MAX_MTP_DEPTH <= MAX_DECODE_BATCH`).
+pub const MAX_MTP_DEPTH: usize = MAX_DECODE_BATCH - 1;
+/// Target positions the draft KV cache lags behind the token it consumes.
+pub const MTP_KV_OFFSET: usize = 1;
 
 const _: () = {
     use crate::catalog;

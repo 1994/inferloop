@@ -1,4 +1,4 @@
-use super::{SelectedBackend, Selection};
+use super::{SelectedBackend, Selection, SpeculativeTokens, speculation};
 use crate::constants::DEFAULT_KV_PAGE_TOKENS;
 use crate::constants::DEFAULT_STAGING_MIB;
 use crate::constants::MIB;
@@ -31,12 +31,6 @@ pub fn load(path: &Path, memory_bytes: u64, selection: &Selection) -> Result<Sel
     } else {
         memory_bytes.min(share)
     };
-    if matches!(selection.num_speculative_tokens, Some(super::SpeculativeTokens::Depth(depth)) if depth != 0)
-    {
-        return Err(Error::unsupported(
-            "MTP draft depth requires the CUDA resident backend",
-        ));
-    }
     if selection.draft_model.is_some() {
         return Err(Error::unsupported(
             "a separate draft model requires the CUDA resident backend",
@@ -44,6 +38,13 @@ pub fn load(path: &Path, memory_bytes: u64, selection: &Selection) -> Result<Sel
     }
     let mut package =
         infer_models::QuantizedPackage::open_with(default_registry()?, path, ModelId::new(1)?)?;
+    let mtp_depth = speculation::resolve(
+        selection
+            .num_speculative_tokens
+            .unwrap_or(SpeculativeTokens::Auto),
+        selection.max_num_batched_tokens,
+        &package,
+    );
     // The explicit `--kv-cache-dtype`, else the package's declaration, else F32: Metal has no
     // BF16 KV for the model-dtype default CUDA takes. The backend rejects FP8 and BF16.
     let kv_cache = match selection.kv_cache_dtype {
@@ -66,6 +67,7 @@ pub fn load(path: &Path, memory_bytes: u64, selection: &Selection) -> Result<Sel
                     .checked_mul(MIB)
                     .ok_or_else(|| Error::invalid("upload staging size overflow"))?,
                 kv_cache,
+                mtp_depth,
                 device_timing: DeviceTimingConfig {
                     mode: selection.device_timing,
                     sample_every: selection

@@ -2,6 +2,7 @@
 use super::{MetalBackend, MetalTicket};
 use crate::features;
 use infer_core::{DeviceId, Error, Result, StateId};
+use infer_executor::SpeculationSession;
 use infer_ir::GroupedIntFormat;
 use infer_ir::{
     DType, DeviceBackend, DeviceCapabilities, ExecutionProgram, ExecutionTask, ExecutionTiming,
@@ -55,7 +56,7 @@ impl BackendProvider for MetalBackend {
             prefill_width: self.executor.backend.config.prefill_chunk_tokens,
             pooled_prefill_width: None,
             batch_width: 1,
-            draft_depth: 0,
+            draft_depth: self.mtp_depth(),
             automatic_prefill: !self.executor.backend.config.explicit_prefill_chunk,
             arena_budget_bytes: self.executor.backend.scratch_bytes,
             attention_profile: String::new(),
@@ -107,7 +108,7 @@ impl BackendProvider for MetalBackend {
                 tier("metal_shaders", KernelTierStatus::Active),
                 tier("simdgroup_matrix", KernelTierStatus::Active),
                 tier("unified_memory_kv", KernelTierStatus::Active),
-                tier("speculation", KernelTierStatus::Unsupported),
+                tier("speculation", KernelTierStatus::Active),
                 tier("multimodal", KernelTierStatus::Unsupported),
             ],
         })
@@ -122,7 +123,14 @@ impl BackendProvider for MetalBackend {
             memory_bytes: self.executor.backend.config.memory_bytes,
             unified_memory: true,
             profiling: true,
-            speculation: infer_ir::SpeculationCapability::default(),
+            speculation: self.speculation_capability(),
+        }
+    }
+    fn speculation_capability(&self) -> infer_ir::SpeculationCapability {
+        infer_ir::SpeculationCapability {
+            draft_depth: self.mtp_depth(),
+            greedy_only: false,
+            media_prefill: false,
         }
     }
     fn state_recipe(&self) -> Option<&infer_ir::StateRecipe> {
@@ -190,18 +198,31 @@ impl BackendProvider for MetalBackend {
 
     fn reserve_state(&mut self, id: StateId, request: StateReservation<'_>) -> Result<()> {
         self.provider_reserve_state_for(id, request.capacity_tokens, request.readout)?;
+        let depth = self.mtp_depth();
         if let Some(sequence) = self.executor.arena.sequence_mut(id) {
             sequence.session = request.session;
+            sequence.speculation = (depth > 0).then(|| SpeculationSession::new(depth));
+        }
+        if let Some(mtp) = self.executor.backend.mtp.as_mut() {
+            mtp.reserve_state(id, request.capacity_tokens)?;
         }
         Ok(())
     }
 
     fn reset_state(&mut self, id: StateId) -> Result<()> {
-        self.executor.reset_state(id)
+        self.executor.reset_state(id)?;
+        if let Some(mtp) = self.executor.backend.mtp.as_mut() {
+            mtp.reset_state(id)?;
+        }
+        Ok(())
     }
 
     fn release_state(&mut self, id: StateId) -> Result<()> {
-        self.executor.release_state(id)
+        self.executor.release_state(id)?;
+        if let Some(mtp) = self.executor.backend.mtp.as_mut() {
+            mtp.release_state(id)?;
+        }
+        Ok(())
     }
 
     fn submit(

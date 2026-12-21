@@ -9,3 +9,5 @@ mod paging;
 mod retention;
 #[cfg(target_os = "macos")]
 mod runtime;
+#[cfg(target_os = "macos")]
+mod speculation;

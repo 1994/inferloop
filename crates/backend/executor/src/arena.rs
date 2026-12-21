@@ -816,6 +816,37 @@ impl<D: IdleBufferIo> StateArena<D> {
         Ok(())
     }
 
+    /// Truncate a sequence's committed token history and release any KV pages past `committed_len`.
+    ///
+    /// # Errors
+    /// Rejects a missing sequence, lease error, or page-table update failure.
+    pub fn truncate_sequence_kv(
+        &mut self,
+        device: &D,
+        id: StateId,
+        committed_len: usize,
+    ) -> Result<()> {
+        let block_size = self.config.block_size;
+        let needed_blocks = committed_len.div_ceil(block_size);
+        let excess = {
+            let sequence = self
+                .sequences
+                .get_mut(&id)
+                .ok_or_else(|| Error::invalid("unknown state"))?;
+            sequence.tokens.truncate(committed_len);
+            if sequence.blocks.len() > needed_blocks {
+                sequence.blocks.drain(needed_blocks..).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        if !excess.is_empty() {
+            self.kv.release(&excess)?;
+            self.update_table(device, id)?;
+        }
+        Ok(())
+    }
+
     /// Attach the longest compatible cached prefix to a sequence.
     /// # Errors
     /// Rejects a missing sequence, prefix error, lease error or table update failure.

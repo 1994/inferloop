@@ -66,6 +66,10 @@ impl MetalBackend {
                 "Metal batch exceeds ticket metadata capacity",
             ));
         }
+        if self.executor.backend.mtp.is_some() {
+            self.prepare_submission(program, step, tasks)?;
+            return self.submit_speculative(program, step, tasks);
+        }
         self.prepare_submission(program, step, tasks)?;
         autoreleasepool(|| {
             let command = self.executor.device.queue.new_command_buffer().to_owned();

@@ -121,12 +121,12 @@
      "3.0.10"
     ]
    },
-   "edges": 902,
+   "edges": 903,
    "features": [],
    "name": "macos-metal",
    "target": "aarch64-apple-darwin"
   }
  ],
- "lockfile_sha256": "ff36400c4c855478755af0884863fe984225aeae6fe3e73891065ba6ef108f11",
+ "lockfile_sha256": "bbab05530952a7002671c79122e378565dcdd8477e86f34b3357d32708d555f1",
  "schema": 1
 }

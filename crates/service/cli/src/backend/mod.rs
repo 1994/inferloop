@@ -7,7 +7,7 @@ mod cuda;
 mod metal;
 #[cfg(native_backend)]
 mod selected;
-#[cfg(any(test, cuda_backend))]
+#[cfg(any(test, cuda_backend, metal_backend))]
 mod speculation;
 #[cfg(cuda_backend)]
 use infer_backend_cuda::device::CudaDevice;

@@ -36,7 +36,7 @@ class FeaturesTest(unittest.TestCase):
     def test_a_catch_all_arm_is_rejected(self):
         root = self.tree()
         path = root / features.BACKENDS["metal"] / "features.rs"
-        self.edit(path, "BackendFeature::Speculation =>", "_ =>")
+        self.edit(path, "BackendFeature::DeviceSampling =>", "_ =>")
         self.assertIn("no catch-all arm", self.rejected(root))
 
     def test_a_feature_declared_implemented_needs_its_method(self):
@@ -50,11 +50,11 @@ class FeaturesTest(unittest.TestCase):
         path = root / features.BACKENDS["metal"] / "features.rs"
         self.edit(
             path,
-            "        | BackendFeature::StateRecipe => FeatureSupport::Implemented,",
+            "        | BackendFeature::Speculation => FeatureSupport::Implemented,",
             "        => FeatureSupport::Implemented,\n"
-            '        BackendFeature::StateRecipe => FeatureSupport::Unsupported { reason: "x" },',
+            '        BackendFeature::Speculation => FeatureSupport::Unsupported { reason: "x" },',
         )
-        self.assertIn("StateRecipe is declared unsupported", self.rejected(root))
+        self.assertIn("Speculation is declared unsupported", self.rejected(root))
 
     def test_the_unsupported_count_is_exact(self):
         actual = features.UNSUPPORTED_COUNT["cuda"]
