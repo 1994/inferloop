@@ -20,6 +20,10 @@ from pathlib import Path
 from typing import ClassVar
 from unittest.mock import patch
 
+# Bound on a child benchmark process starting, sending, and exiting after SIGINT. The gate
+# runs these tests beside parallel builds, where a two-second bound expired before exit.
+SUBPROCESS_WAIT_SECONDS = 30
+
 spec = importlib.util.spec_from_file_location(
     "serve_image_load", Path(__file__).with_name("serve-image-load.py")
 )
@@ -1021,12 +1025,12 @@ class ImageLoadTest(unittest.TestCase):
             stderr=subprocess.PIPE,
         )
         try:
-            deadline = time.monotonic() + 2
+            deadline = time.monotonic() + SUBPROCESS_WAIT_SECONDS
             while len(Handler.received) < 2 and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertEqual(len(Handler.received), 2)
             process.send_signal(signal.SIGINT)
-            stdout, stderr = process.communicate(timeout=2)
+            stdout, stderr = process.communicate(timeout=SUBPROCESS_WAIT_SECONDS)
             self.assertEqual(process.returncode, 1, (stdout, stderr))
             report = json.loads(path.read_text())
             self.assertTrue(report["interrupted"])
@@ -1036,7 +1040,7 @@ class ImageLoadTest(unittest.TestCase):
         finally:
             if process.poll() is None:
                 process.kill()
-                process.communicate(timeout=2)
+                process.communicate(timeout=SUBPROCESS_WAIT_SECONDS)
 
     def test_server_hostname_uses_explicit_numeric_address_without_dns(self):
         port = self.server.server_port
