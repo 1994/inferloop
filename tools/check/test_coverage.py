@@ -57,7 +57,9 @@ class CoverageTest(unittest.TestCase):
         self.edit(
             lowering,
             "            TensorOp::Concat | TensorOp::Subtract => Self::unsupported(&node.op)?,",
-            "            TensorOp::Concat | TensorOp::Subtract | TensorOp::MediaFeature { .. } => Self::unsupported(&node.op)?,",
+            "            TensorOp::Concat\n"
+            "            | TensorOp::Subtract\n"
+            "            | TensorOp::MediaFeature { .. } => Self::unsupported(&node.op)?,",
         )
         with self.assertRaises(SystemExit) as raised:
             coverage.check_coverage(root, rejected={"metal": {}})
