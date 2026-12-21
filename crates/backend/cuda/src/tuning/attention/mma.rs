@@ -126,7 +126,11 @@ pub struct Entry {
 impl Entry {
     pub(crate) fn valid(&self) -> bool {
         let shape = self.key.shape;
-        let variants = Variant::candidates(&self.architecture);
+        let variants: Vec<_> = Variant::candidates(&self.architecture)
+            .iter()
+            .copied()
+            .filter(|variant| variant.supports_geometry(shape.dim))
+            .collect();
         let schema = schema_for(&self.architecture, shape.dim);
         let profile = catalog::profile_for(&self.architecture, shape.dim);
         let max_error = max_error_for(&self.architecture, shape.dim);
@@ -153,7 +157,7 @@ impl Entry {
             && self
                 .trials
                 .iter()
-                .zip(variants)
+                .zip(&variants)
                 .all(|(trial, variant)| trial.variant == *variant && trial.valid(shape, max_error))
             && (self.selected == self.baseline
                 || self.trials.iter().any(|trial| {
@@ -436,6 +440,9 @@ pub(super) fn tune(
     let mut selected = baseline;
     let mut best = 1.0;
     for &variant in Variant::candidates(&architecture) {
+        if !variant.supports_geometry(key.shape.dim) {
+            continue;
+        }
         let mut max_error = 0.0_f64;
         let mut elements = 0;
         for index in 0..reference::FIXTURES {

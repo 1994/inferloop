@@ -160,3 +160,7 @@ required-features = ["cuda-tile"]
 
 [[example]]
 name = "cuda-tuning-report"
+
+[[example]]
+name = "hopper-attention-check"
+required-features = ["cuda"]

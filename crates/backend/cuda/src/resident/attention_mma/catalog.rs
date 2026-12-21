@@ -3,7 +3,10 @@ use super::Arithmetic;
 use crate::resident::ProgramWeights;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::Arch;
-use infer_cuda_kernels::contract::catalog::ATTENTION_PREFILL_FLASHINFER_BF16;
+use infer_cuda_kernels::contract::catalog::{
+    ATTENTION_PREFILL_CUTLASS_FMHA_SM90A, ATTENTION_PREFILL_FA3_BF16,
+    ATTENTION_PREFILL_FLASHINFER_BF16,
+};
 use infer_ir::kernel_catalog::{AttentionGeometry, ScratchShape};
 use infer_ir::{DType, DataflowGraph, TensorOp};
 use serde::{Deserialize, Serialize};
@@ -27,6 +30,17 @@ pub const SMEM_D256_BYTES: u32 = 65_536;
 /// Exact `PrefillFp8Traits::SharedStoragePaged` sizes verified in `flashinfer_prefill.cu`.
 pub const SMEM_FP8_D128_BYTES: u32 = 19_712;
 pub const SMEM_FP8_D256_BYTES: u32 = 38_400;
+/// Shared memory bytes for Hopper `sm_90a` FA3 BF16 kernels (`2`-stage `64x64` chunks).
+pub const FA3_BF16_SMEM_D64: u32 = 40_960;
+pub const FA3_BF16_SMEM_D128: u32 = 81_920;
+pub const FA3_BF16_SMEM_D256: u32 = 163_840;
+/// Shared memory bytes for Hopper `sm_90a` FA3 FP8 kernels (`2`-stage + `4 KB` `P` tile).
+pub const FA3_FP8_SMEM_D128: u32 = 45_056;
+pub const FA3_FP8_SMEM_D256: u32 = 86_016;
+/// Shared memory bytes for Hopper `sm_90a` CUTLASS FMHA `2`-warpgroup cooperative kernels.
+pub const CUTLASS_SMEM_64_64: u32 = 49_152;
+pub const CUTLASS_SMEM_128_128: u32 = 98_304;
+pub const CUTLASS_SMEM_192_128: u32 = 131_072;
 const FP8_TILE_Q: u32 = 16;
 const FP8_WARPS_KV_D128: u32 = 2;
 const FP8_WARPS_KV_D256: u32 = 4;
@@ -53,6 +67,8 @@ pub fn profile_for(architecture: &str, dim: usize) -> &'static str {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Variant {
     FlashInfer,
+    FlashInferFa3,
+    CutlassFmha,
 }
 
 impl Variant {
@@ -60,14 +76,31 @@ impl Variant {
     pub const fn name(self) -> &'static str {
         match self {
             Self::FlashInfer => "flashinfer",
+            Self::FlashInferFa3 => "flashinfer-fa3",
+            Self::CutlassFmha => "cutlass-fmha",
+        }
+    }
+
+    #[must_use]
+    pub const fn supports_geometry(self, dim: usize) -> bool {
+        match self {
+            Self::FlashInfer | Self::FlashInferFa3 => {
+                matches!(dim, HEAD_DIM_64 | HEAD_DIM_128 | HEAD_DIM_256)
+            }
+            Self::CutlassFmha => matches!(dim, HEAD_DIM_64 | HEAD_DIM_128),
         }
     }
 
     #[must_use]
     pub fn candidates(architecture: &str) -> &'static [Self] {
-        if Arch::from_sm_name(architecture)
-            .is_some_and(|arch| arch.admits(&ATTENTION_PREFILL_FLASHINFER_BF16))
+        let Some(arch) = Arch::from_sm_name(architecture) else {
+            return &[];
+        };
+        if arch.admits(&ATTENTION_PREFILL_FA3_BF16)
+            && arch.admits(&ATTENTION_PREFILL_CUTLASS_FMHA_SM90A)
         {
+            &[Self::FlashInferFa3, Self::CutlassFmha, Self::FlashInfer]
+        } else if arch.admits(&ATTENTION_PREFILL_FLASHINFER_BF16) {
             &[Self::FlashInfer]
         } else {
             &[]

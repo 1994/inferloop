@@ -22,9 +22,10 @@ use crate::resident::attention_mma::catalog::Variant;
 use capture::Captured;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::catalog::{
-    ATTENTION_PREFILL_CANONICAL, ATTENTION_PREFILL_FLASHINFER_BF16,
-    ATTENTION_PREFILL_FLASHINFER_F16, ATTENTION_PREFILL_RUST_SIMT, ATTENTION_PREFILL_SHARED,
-    ATTENTION_PREFILL_VECTOR, ATTENTION_PREFILL_VECTOR_COMBINED,
+    ATTENTION_PREFILL_CANONICAL, ATTENTION_PREFILL_CUTLASS_FMHA_SM90A, ATTENTION_PREFILL_FA3_BF16,
+    ATTENTION_PREFILL_FLASHINFER_BF16, ATTENTION_PREFILL_FLASHINFER_F16,
+    ATTENTION_PREFILL_RUST_SIMT, ATTENTION_PREFILL_SHARED, ATTENTION_PREFILL_VECTOR,
+    ATTENTION_PREFILL_VECTOR_COMBINED,
 };
 use infer_ir::kernel_catalog::{AttentionGeometry, KernelCell};
 use reference::Fixture;
@@ -114,6 +115,12 @@ impl Choice {
             Self::Mma {
                 variant: Variant::FlashInfer,
             } => Some(&ATTENTION_PREFILL_FLASHINFER_BF16),
+            Self::Mma {
+                variant: Variant::FlashInferFa3,
+            } => Some(&ATTENTION_PREFILL_FA3_BF16),
+            Self::Mma {
+                variant: Variant::CutlassFmha,
+            } => Some(&ATTENTION_PREFILL_CUTLASS_FMHA_SM90A),
             Self::MmaF16 => Some(&ATTENTION_PREFILL_FLASHINFER_F16),
             Self::Tiled { .. } => None,
         }

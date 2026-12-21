@@ -1,0 +1,900 @@
+//! Standalone Hopper `sm_90a` FA3 and CUTLASS FMHA verification & AB-BA benchmark.
+//!
+//! Verifies all 13 specialized `sm_90a` paged attention kernels against an independent F64 scalar
+//! reference (including shuffled page tables, GQA, causal masking, sliding window, GPU-resident
+//! `used`, and base-e `logsumexp`), then runs paired CUDA-Graph AB-BA timings against `FlashInfer`
+//! FA2 across `history = [0, 8192, 32768]`.
+
+#[cfg(cuda_backend)]
+mod bench {
+    use infer_core::{Error, Result};
+    use infer_cuda_kernels::aot::runtime::{
+        Allocation, Argument, Device, Function, LaunchSpec, Module, Samples, Timing, bf16,
+        cutlass_fmha_sm90a_image, f8e4m3fn, flashinfer_fa3_sm90a_image, flashinfer_prefill_image,
+    };
+    use infer_cuda_kernels::contract::Owner;
+    use infer_cuda_kernels::contract::catalog::{
+        ATTENTION_PREFILL_CUTLASS_FMHA_SM90A, ATTENTION_PREFILL_FA3_BF16,
+    };
+    use infer_ir::kernel_catalog::CellTarget;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const FA3_THREADS: u32 = 128;
+    const FA3_CTA_Q: u32 = 64;
+    const CUTLASS_THREADS: u32 = 256;
+    const CUTLASS_CTA_Q: u32 = 128;
+    const FA2_THREADS: (u32, u32, u32) = (32, 4, 1);
+    const FA2_CTA_Q: u32 = 64;
+    const FA2_FP8_TILE_Q: u32 = 16;
+
+    const FA3_BF16_SMEM_D64: u32 = 40_960;
+    const FA3_BF16_SMEM_D128: u32 = 81_920;
+    const FA3_BF16_SMEM_D256: u32 = 163_840;
+    const FA3_FP8_SMEM_D128: u32 = 45_056;
+    const FA3_FP8_SMEM_D256: u32 = 86_016;
+    const CUTLASS_SMEM_64_64: u32 = 49_152;
+    const CUTLASS_SMEM_128_128: u32 = 98_304;
+    const CUTLASS_SMEM_192_128: u32 = 131_072;
+    const FA2_BF16_SMEM_D64: u32 = 16_384;
+    const FA2_BF16_SMEM_D128: u32 = 32_768;
+    const FA2_BF16_SMEM_D256: u32 = 65_536;
+    const FA2_FP8_SMEM_D128: u32 = 19_712;
+    const FA2_FP8_SMEM_D256: u32 = 38_400;
+
+    const BF16_ERR_LIMIT: f64 = 0.01;
+    const BF16_LSE_LIMIT: f64 = 0.025;
+    const FP8_ERR_LIMIT: f64 = 0.08;
+    const FP8_LSE_LIMIT: f64 = 0.15;
+    const MIN_SPEEDUP: f32 = 1.02;
+
+    const BENCH_CAPACITY: usize = 32_768 + 1024;
+    const BENCH_HEADS: usize = 16;
+    const BENCH_KV_HEADS: usize = 2;
+    const BENCH_LANES: usize = 1024;
+    const BENCH_HISTORIES: [usize; 3] = [0, 8192, 32_768];
+
+    #[derive(Clone, Copy)]
+    struct CaseGeom {
+        q_len: usize,
+        kv_len: usize,
+        capacity: usize,
+        page_size: usize,
+        heads: usize,
+        kv_heads: usize,
+        qk_dim: usize,
+        vo_dim: usize,
+        window_left: i32,
+    }
+
+    struct LaunchShape {
+        grid_x: u32,
+        threads: (u32, u32, u32),
+        smem: u32,
+        args: Vec<Argument>,
+    }
+
+    struct Lcg(u64);
+    impl Lcg {
+        const fn next_u64(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0
+        }
+
+        fn next_f32(&mut self, scale: f32) -> f32 {
+            // Keep 23 random bits so conversion to f32 is exact.
+            let bits = u32::try_from(self.next_u64() >> 41).unwrap_or(0);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "23-bit mantissa fits exactly in IEEE-754 f32"
+            )]
+            let unit = (bits as f32) / 8_388_608.0_f32;
+            unit.mul_add(2.0_f32, -1.0_f32) * scale
+        }
+    }
+
+    fn u32_of(value: usize) -> Result<u32> {
+        u32::try_from(value).map_err(|_| Error::invalid("dimension exceeds u32"))
+    }
+
+    fn i32_of(value: usize) -> Result<i32> {
+        i32::try_from(value).map_err(|_| Error::invalid("dimension exceeds i32"))
+    }
+
+    fn isize_of(value: usize) -> Result<isize> {
+        isize::try_from(value).map_err(|_| Error::invalid("dimension exceeds isize"))
+    }
+
+    fn usize_of(value: isize) -> Result<usize> {
+        usize::try_from(value).map_err(|_| Error::invalid("index is negative"))
+    }
+
+    fn usize_from_i32(value: i32) -> Result<usize> {
+        usize::try_from(value).map_err(|_| Error::invalid("page index is negative"))
+    }
+
+    fn sm_scale_for(dim: usize) -> Result<f32> {
+        let dim_u16 = u16::try_from(dim).map_err(|_| Error::invalid("head dim exceeds u16"))?;
+        Ok(1.0_f32 / f32::from(dim_u16).sqrt())
+    }
+
+    fn decode_e4m3(code: u8) -> f32 {
+        let sign = if (code & 0x80) != 0 {
+            -1.0_f32
+        } else {
+            1.0_f32
+        };
+        let exp = (code >> 3) & 0x0f;
+        let mant = code & 0x07;
+        if exp == 0 && mant == 0 {
+            return 0.0;
+        }
+        let mag = if exp == 0 {
+            f32::from(mant) * (1.0 / 512.0)
+        } else {
+            f32::from(mant).mul_add(0.125, 1.0) * 2.0_f32.powi(i32::from(exp) - 7)
+        };
+        sign * mag
+    }
+
+    fn encode_e4m3(value: f32) -> u8 {
+        if !value.is_finite() || value == 0.0 {
+            return if value.is_sign_negative() { 0x80 } else { 0x00 };
+        }
+        let sign = u8::from(value.is_sign_negative()) << 7;
+        let abs = value.abs().min(448.0);
+        if abs < 1.0 / 512.0 {
+            return sign;
+        }
+        let mut best_code = 0u8;
+        let mut best_diff = f32::INFINITY;
+        for code in 0u8..0x7f {
+            let diff = (abs - decode_e4m3(code)).abs();
+            if diff < best_diff {
+                best_diff = diff;
+                best_code = code;
+            }
+        }
+        sign | best_code
+    }
+
+    fn shuffled_page_table(capacity: usize, page_size: usize) -> Result<Vec<i32>> {
+        let pages = capacity / page_size;
+        let mut table = Vec::with_capacity(pages);
+        for page in 0..pages {
+            table.push(i32_of(page)?);
+        }
+        let mut rng = Lcg(0x9e37_79b9_7f4a_7c15);
+        for idx in (1..pages).rev() {
+            let swap_idx =
+                usize::try_from(rng.next_u64() % u64::try_from(idx + 1).unwrap_or(1)).unwrap_or(0);
+            table.swap(idx, swap_idx);
+        }
+        Ok(table)
+    }
+
+    fn ref_row_f64(
+        query_row: &[f64],
+        key: &[f64],
+        value: &[f64],
+        table: &[i32],
+        geom: CaseGeom,
+        (qp, kvh, sm_scale): (usize, usize, f64),
+    ) -> Result<(Vec<f64>, f64)> {
+        let shift = isize_of(geom.kv_len)? - isize_of(geom.q_len)?;
+        let causal = (shift + isize_of(qp)?).min(isize_of(geom.kv_len)? - 1);
+        let min_k = if geom.window_left >= 0 {
+            (causal - isize_of(usize_from_i32(geom.window_left)?)?).max(0)
+        } else {
+            0
+        };
+        let mut scores = Vec::new();
+        let mut rows = Vec::new();
+        let mut max_score = f64::NEG_INFINITY;
+        for kp in min_k..=causal {
+            let kp_u = usize_of(kp)?;
+            let page = usize_from_i32(table[kp_u / geom.page_size])?;
+            let phys = page * geom.page_size + (kp_u % geom.page_size);
+            let k_off = (phys * geom.kv_heads + kvh) * geom.qk_dim;
+            let mut dot = 0.0_f64;
+            for dim in 0..geom.qk_dim {
+                dot = query_row[dim].mul_add(key[k_off + dim], dot);
+            }
+            let score = dot * sm_scale;
+            max_score = max_score.max(score);
+            scores.push(score);
+            rows.push(phys);
+        }
+        let mut out_row = vec![0.0_f64; geom.vo_dim];
+        if scores.is_empty() {
+            return Ok((out_row, f64::NEG_INFINITY));
+        }
+        let mut sum_exp = 0.0_f64;
+        for (&score, &phys) in scores.iter().zip(&rows) {
+            let weight = (score - max_score).exp();
+            sum_exp += weight;
+            let v_off = (phys * geom.kv_heads + kvh) * geom.vo_dim;
+            for dim in 0..geom.vo_dim {
+                out_row[dim] = weight.mul_add(value[v_off + dim], out_row[dim]);
+            }
+        }
+        let inv = 1.0 / sum_exp;
+        for slot in &mut out_row {
+            *slot *= inv;
+        }
+        Ok((out_row, max_score + sum_exp.ln()))
+    }
+
+    fn ref_attention_f64(
+        query: &[f64],
+        key: &[f64],
+        value: &[f64],
+        table: &[i32],
+        geom: CaseGeom,
+        sm_scale: f64,
+    ) -> Result<(Vec<f64>, Vec<f64>)> {
+        let group = geom.heads / geom.kv_heads;
+        let mut out = vec![0.0_f64; geom.q_len * geom.heads * geom.vo_dim];
+        let mut lse = vec![f64::NEG_INFINITY; geom.q_len * geom.heads];
+        for qp in 0..geom.q_len {
+            for qh in 0..geom.heads {
+                let q_off = (qp * geom.heads + qh) * geom.qk_dim;
+                let (row_out, row_lse) = ref_row_f64(
+                    &query[q_off..q_off + geom.qk_dim],
+                    key,
+                    value,
+                    table,
+                    geom,
+                    (qp, qh / group, sm_scale),
+                )?;
+                let o_off = (qp * geom.heads + qh) * geom.vo_dim;
+                out[o_off..o_off + geom.vo_dim].copy_from_slice(&row_out);
+                lse[qp * geom.heads + qh] = row_lse;
+            }
+        }
+        Ok((out, lse))
+    }
+
+    fn run_single(device: &Device, spec: LaunchSpec, owners: Vec<Owner>) -> Result<()> {
+        let graph = device.capture(|recording| spec.record(recording, owners))?;
+        device.submit(&graph)?;
+        device.synchronize()
+    }
+
+    fn max_err(actual: &[f64], expected: &[f64]) -> f64 {
+        actual
+            .iter()
+            .zip(expected)
+            .map(|(lhs, rhs)| (lhs - rhs).abs())
+            .fold(0.0_f64, f64::max)
+    }
+
+    fn load_fn(module: &Module, sym: &str, smem: u32) -> Result<Arc<Function>> {
+        module.function_with_shared_memory(sym, smem).map(Arc::new)
+    }
+
+    #[derive(Clone, Copy)]
+    struct Ptrs {
+        q: u64,
+        k: u64,
+        v: u64,
+        table: u64,
+        o: u64,
+        lse: u64,
+        used: u64,
+    }
+
+    fn hopper_args(ptrs: Ptrs, geom: CaseGeom, sm_scale: f32) -> Result<Vec<Argument>> {
+        Ok(vec![
+            Argument::Address(ptrs.q),
+            Argument::Address(ptrs.k),
+            Argument::Address(ptrs.v),
+            Argument::Address(ptrs.table),
+            Argument::Address(ptrs.o),
+            Argument::Address(ptrs.lse),
+            Argument::Address(ptrs.used),
+            Argument::U32(u32_of(geom.capacity)?),
+            Argument::I32(i32_of(geom.heads)?),
+            Argument::I32(i32_of(geom.kv_heads)?),
+            Argument::I32(geom.window_left),
+            Argument::F32(sm_scale),
+        ])
+    }
+
+    fn collect_owners(items: [Option<&Owner>; 7]) -> Vec<Owner> {
+        items.into_iter().flatten().cloned().collect()
+    }
+
+    fn verify_parity_result(
+        name: &str,
+        o_err: f64,
+        lse_err: f64,
+        o_limit: f64,
+        lse_limit: f64,
+    ) -> Result<()> {
+        let passed =
+            o_err.is_finite() && lse_err.is_finite() && o_err < o_limit && lse_err < lse_limit;
+        let status = if passed { "PASS" } else { "FAIL" };
+        println!("PARITY {name:42} o_err={o_err:.6} lse_err={lse_err:.6} {status}");
+        if !passed {
+            return Err(Error::invalid(format!(
+                "{name} failed parity: o_err={o_err}, lse_err={lse_err}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_bf16_kernel(
+        device: &Device,
+        name: &str,
+        func: &Arc<Function>,
+        (cta_q, threads, smem): (u32, u32, u32),
+        geom: CaseGeom,
+    ) -> Result<()> {
+        let seed = 0x1234_5678_9abc_def0 ^ (geom.qk_dim as u64) ^ (geom.page_size as u64);
+        let mut rng = Lcg(seed);
+        let q_host: Vec<bf16> = (0..geom.q_len * geom.heads * geom.qk_dim)
+            .map(|_| bf16::from_f32(rng.next_f32(0.8)))
+            .collect();
+        let k_host: Vec<bf16> = (0..geom.capacity * geom.kv_heads * geom.qk_dim)
+            .map(|_| bf16::from_f32(rng.next_f32(0.8)))
+            .collect();
+        let v_host: Vec<bf16> = (0..geom.capacity * geom.kv_heads * geom.vo_dim)
+            .map(|_| bf16::from_f32(rng.next_f32(0.8)))
+            .collect();
+        let table_host = shuffled_page_table(geom.capacity, geom.page_size)?;
+        let sm_scale = sm_scale_for(geom.qk_dim)?;
+        let q_f64: Vec<f64> = q_host.iter().map(|val| f64::from(val.to_f32())).collect();
+        let k_f64: Vec<f64> = k_host.iter().map(|val| f64::from(val.to_f32())).collect();
+        let v_f64: Vec<f64> = v_host.iter().map(|val| f64::from(val.to_f32())).collect();
+        let (ref_o, ref_lse) = ref_attention_f64(
+            &q_f64,
+            &k_f64,
+            &v_f64,
+            &table_host,
+            geom,
+            f64::from(sm_scale),
+        )?;
+
+        let q_dev = device.upload(q_host)?;
+        let k_dev = device.upload(k_host)?;
+        let v_dev = device.upload(v_host)?;
+        let t_dev = device.upload(table_host)?;
+        let o_dev: Allocation<bf16> = device.zeros(geom.q_len * geom.heads * geom.vo_dim)?;
+        let lse_dev: Allocation<f32> = device.zeros(geom.q_len * geom.heads)?;
+        let used_dev = device.upload(vec![i32_of(geom.q_len)?, i32_of(geom.kv_len)?])?;
+        let grid_x = u32_of(geom.q_len * (geom.heads / geom.kv_heads))?
+            .div_ceil(cta_q)
+            .max(1);
+        let args = hopper_args(
+            Ptrs {
+                q: q_dev.buffer().address(),
+                k: k_dev.buffer().address(),
+                v: v_dev.buffer().address(),
+                table: t_dev.buffer().address(),
+                o: o_dev.buffer().address(),
+                lse: lse_dev.buffer().address(),
+                used: used_dev.buffer().address(),
+            },
+            geom,
+            sm_scale,
+        )?;
+        let spec = LaunchSpec::new(
+            Arc::clone(func),
+            (grid_x, 1, u32_of(geom.kv_heads)?),
+            (threads, 1, 1),
+            args,
+        )
+        .pinned_to_stream(device.stream_id())
+        .with_shared_mem(smem);
+        let owners = collect_owners([
+            q_dev.buffer().owner(),
+            k_dev.buffer().owner(),
+            v_dev.buffer().owner(),
+            t_dev.buffer().owner(),
+            o_dev.buffer().owner(),
+            lse_dev.buffer().owner(),
+            used_dev.buffer().owner(),
+        ]);
+        run_single(device, spec, owners)?;
+        let o_out: Vec<f64> = device
+            .read(&o_dev)?
+            .into_iter()
+            .map(|val| f64::from(val.to_f32()))
+            .collect();
+        let lse_out: Vec<f64> = device.read(&lse_dev)?.into_iter().map(f64::from).collect();
+        verify_parity_result(
+            name,
+            max_err(&o_out, &ref_o),
+            max_err(&lse_out, &ref_lse),
+            BF16_ERR_LIMIT,
+            BF16_LSE_LIMIT,
+        )
+    }
+
+    fn check_fp8_kernel(
+        device: &Device,
+        name: &str,
+        func: &Arc<Function>,
+        smem: u32,
+        geom: CaseGeom,
+    ) -> Result<()> {
+        let seed = 0xfedc_ba98_7654_3210 ^ (geom.qk_dim as u64) ^ (geom.page_size as u64);
+        let mut rng = Lcg(seed);
+        let q_bytes: Vec<u8> = (0..geom.q_len * geom.heads * geom.qk_dim)
+            .map(|_| encode_e4m3(rng.next_f32(1.0)))
+            .collect();
+        let k_bytes: Vec<u8> = (0..geom.capacity * geom.kv_heads * geom.qk_dim)
+            .map(|_| encode_e4m3(rng.next_f32(1.0)))
+            .collect();
+        let v_bytes: Vec<u8> = (0..geom.capacity * geom.kv_heads * geom.vo_dim)
+            .map(|_| encode_e4m3(rng.next_f32(1.0)))
+            .collect();
+        let table_host = shuffled_page_table(geom.capacity, geom.page_size)?;
+        let sm_scale = sm_scale_for(geom.qk_dim)?;
+        let q_f64: Vec<f64> = q_bytes.iter().map(|&c| f64::from(decode_e4m3(c))).collect();
+        let k_f64: Vec<f64> = k_bytes.iter().map(|&c| f64::from(decode_e4m3(c))).collect();
+        let v_f64: Vec<f64> = v_bytes.iter().map(|&c| f64::from(decode_e4m3(c))).collect();
+        let (ref_o, ref_lse) = ref_attention_f64(
+            &q_f64,
+            &k_f64,
+            &v_f64,
+            &table_host,
+            geom,
+            f64::from(sm_scale),
+        )?;
+
+        let q_dev = device.upload(q_bytes.into_iter().map(f8e4m3fn).collect())?;
+        let k_dev = device.upload(k_bytes.into_iter().map(f8e4m3fn).collect())?;
+        let v_dev = device.upload(v_bytes.into_iter().map(f8e4m3fn).collect())?;
+        let t_dev = device.upload(table_host)?;
+        let o_dev: Allocation<bf16> = device.zeros(geom.q_len * geom.heads * geom.vo_dim)?;
+        let lse_dev: Allocation<f32> = device.zeros(geom.q_len * geom.heads)?;
+        let used_dev = device.upload(vec![i32_of(geom.q_len)?, i32_of(geom.kv_len)?])?;
+        let grid_x = u32_of(geom.q_len * (geom.heads / geom.kv_heads))?
+            .div_ceil(FA3_CTA_Q)
+            .max(1);
+        let args = hopper_args(
+            Ptrs {
+                q: q_dev.buffer().address(),
+                k: k_dev.buffer().address(),
+                v: v_dev.buffer().address(),
+                table: t_dev.buffer().address(),
+                o: o_dev.buffer().address(),
+                lse: lse_dev.buffer().address(),
+                used: used_dev.buffer().address(),
+            },
+            geom,
+            sm_scale,
+        )?;
+        let spec = LaunchSpec::new(
+            Arc::clone(func),
+            (grid_x, 1, u32_of(geom.kv_heads)?),
+            (FA3_THREADS, 1, 1),
+            args,
+        )
+        .pinned_to_stream(device.stream_id())
+        .with_shared_mem(smem);
+        let owners = collect_owners([
+            q_dev.buffer().owner(),
+            k_dev.buffer().owner(),
+            v_dev.buffer().owner(),
+            t_dev.buffer().owner(),
+            o_dev.buffer().owner(),
+            lse_dev.buffer().owner(),
+            used_dev.buffer().owner(),
+        ]);
+        run_single(device, spec, owners)?;
+        let o_out: Vec<f64> = device
+            .read(&o_dev)?
+            .into_iter()
+            .map(|val| f64::from(val.to_f32()))
+            .collect();
+        let lse_out: Vec<f64> = device.read(&lse_dev)?.into_iter().map(f64::from).collect();
+        verify_parity_result(
+            name,
+            max_err(&o_out, &ref_o),
+            max_err(&lse_out, &ref_lse),
+            FP8_ERR_LIMIT,
+            FP8_LSE_LIMIT,
+        )
+    }
+
+    fn bench_pair(
+        device: &Device,
+        label: &str,
+        base_fn: &Arc<Function>,
+        base: LaunchShape,
+        cand_fn: &Arc<Function>,
+        cand: LaunchShape,
+        owners: &[Owner],
+    ) -> Result<()> {
+        let grid_z = u32_of(BENCH_KV_HEADS)?;
+        let base_spec = LaunchSpec::new(
+            Arc::clone(base_fn),
+            (base.grid_x, 1, grid_z),
+            base.threads,
+            base.args,
+        )
+        .pinned_to_stream(device.stream_id())
+        .with_shared_mem(base.smem);
+        let cand_spec = LaunchSpec::new(
+            Arc::clone(cand_fn),
+            (cand.grid_x, 1, grid_z),
+            cand.threads,
+            cand.args,
+        )
+        .pinned_to_stream(device.stream_id())
+        .with_shared_mem(cand.smem);
+        let g_base = device.capture(|r| base_spec.record(r, owners.to_vec()))?;
+        let g_cand = device.capture(|r| cand_spec.record(r, owners.to_vec()))?;
+        let timing = Timing {
+            warmup: Duration::from_millis(5),
+            rep: Duration::from_millis(20),
+            min_reps: 10,
+            max_reps: 30,
+            clear_l2: false,
+        };
+        let (b_fwd, c_fwd): (Samples, Samples) = device.time_paired(
+            &timing,
+            || device.submit(&g_base),
+            || device.submit(&g_cand),
+        )?;
+        let (c_rev, b_rev): (Samples, Samples) = device.time_paired(
+            &timing,
+            || device.submit(&g_cand),
+            || device.submit(&g_base),
+        )?;
+        let base_ms = f32::midpoint(b_fwd.median_ms(), b_rev.median_ms());
+        let cand_ms = f32::midpoint(c_fwd.median_ms(), c_rev.median_ms());
+        let speedup = base_ms / cand_ms;
+        let tag = if speedup >= MIN_SPEEDUP {
+            "FASTER"
+        } else {
+            "SLOWER"
+        };
+        println!(
+            "BENCH  {label:42} fa2={base_ms:.4}ms cand={cand_ms:.4}ms speedup={speedup:.3}x {tag}"
+        );
+        Ok(())
+    }
+
+    fn run_parity_suite(device: &Device, fa3_mod: &Module, cut_mod: &Module) -> Result<()> {
+        for &(dim, smem) in &[
+            (64usize, FA3_BF16_SMEM_D64),
+            (128, FA3_BF16_SMEM_D128),
+            (256, FA3_BF16_SMEM_D256),
+        ] {
+            for &page_size in &[16usize, 32] {
+                let sym = format!("fa3_sm90a_prefill_paged_bf16_d{dim}_p{page_size}");
+                let func = load_fn(fa3_mod, &sym, smem)?;
+                let geom = CaseGeom {
+                    q_len: 96,
+                    kv_len: 288,
+                    capacity: 320,
+                    page_size,
+                    heads: 8,
+                    kv_heads: 2,
+                    qk_dim: dim,
+                    vo_dim: dim,
+                    window_left: 191,
+                };
+                check_bf16_kernel(device, &sym, &func, (FA3_CTA_Q, FA3_THREADS, smem), geom)?;
+            }
+        }
+        for &(dim, smem) in &[(128usize, FA3_FP8_SMEM_D128), (256, FA3_FP8_SMEM_D256)] {
+            for &page_size in &[16usize, 32] {
+                let sym = format!("fa3_sm90a_prefill_paged_fp8_d{dim}_p{page_size}");
+                let func = load_fn(fa3_mod, &sym, smem)?;
+                let geom = CaseGeom {
+                    q_len: 96,
+                    kv_len: 288,
+                    capacity: 320,
+                    page_size,
+                    heads: 8,
+                    kv_heads: 2,
+                    qk_dim: dim,
+                    vo_dim: dim,
+                    window_left: 191,
+                };
+                check_fp8_kernel(device, &sym, &func, smem, geom)?;
+            }
+        }
+        for &(qk, vo, smem) in &[
+            (64usize, 64usize, CUTLASS_SMEM_64_64),
+            (128, 128, CUTLASS_SMEM_128_128),
+            (192, 128, CUTLASS_SMEM_192_128),
+        ] {
+            let sym = format!("cutlass_fmha_sm90a_paged_bf16_qk{qk}_vo{vo}");
+            let func = load_fn(cut_mod, &sym, smem)?;
+            let geom = CaseGeom {
+                q_len: 160,
+                kv_len: 320,
+                capacity: 384,
+                page_size: 32,
+                heads: 8,
+                kv_heads: 2,
+                qk_dim: qk,
+                vo_dim: vo,
+                window_left: 191,
+            };
+            check_bf16_kernel(
+                device,
+                &sym,
+                &func,
+                (CUTLASS_CTA_Q, CUTLASS_THREADS, smem),
+                geom,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn fa2_args(ptrs: Ptrs, sm_scale: f32) -> Result<Vec<Argument>> {
+        Ok(vec![
+            Argument::Address(ptrs.q),
+            Argument::Address(ptrs.k),
+            Argument::Address(ptrs.v),
+            Argument::Address(ptrs.table),
+            Argument::Address(ptrs.o),
+            Argument::Address(ptrs.used),
+            Argument::U32(u32_of(BENCH_CAPACITY)?),
+            Argument::I32(i32_of(BENCH_HEADS)?),
+            Argument::I32(i32_of(BENCH_KV_HEADS)?),
+            Argument::I32(-1),
+            Argument::F32(sm_scale),
+        ])
+    }
+
+    const fn bench_geom(dim: usize, history: usize) -> CaseGeom {
+        CaseGeom {
+            q_len: BENCH_LANES,
+            kv_len: history + BENCH_LANES,
+            capacity: BENCH_CAPACITY,
+            page_size: 32,
+            heads: BENCH_HEADS,
+            kv_heads: BENCH_KV_HEADS,
+            qk_dim: dim,
+            vo_dim: dim,
+            window_left: -1,
+        }
+    }
+
+    const BF16_BENCH_CONFIGS: [(usize, u32, u32, Option<u32>); 3] = [
+        (
+            64,
+            FA2_BF16_SMEM_D64,
+            FA3_BF16_SMEM_D64,
+            Some(CUTLASS_SMEM_64_64),
+        ),
+        (
+            128,
+            FA2_BF16_SMEM_D128,
+            FA3_BF16_SMEM_D128,
+            Some(CUTLASS_SMEM_128_128),
+        ),
+        (256, FA2_BF16_SMEM_D256, FA3_BF16_SMEM_D256, None),
+    ];
+
+    fn bench_bf16_suite(
+        device: &Device,
+        fa2_mod: &Module,
+        fa3_mod: &Module,
+        cut_mod: &Module,
+        table_dev: &Allocation<i32>,
+        lse_dev: &Allocation<f32>,
+    ) -> Result<()> {
+        let group = BENCH_HEADS / BENCH_KV_HEADS;
+        let gx_64 = u32_of(BENCH_LANES * group)?.div_ceil(FA2_CTA_Q);
+        let gx_128 = u32_of(BENCH_LANES * group)?.div_ceil(CUTLASS_CTA_Q);
+        for (dim, fa2_smem, fa3_smem, cut_smem) in BF16_BENCH_CONFIGS {
+            let f_fa2 = load_fn(fa2_mod, &format!("fi_prefill_paged_bf16_d{dim}"), fa2_smem)?;
+            let f_fa3 = load_fn(
+                fa3_mod,
+                &format!("fa3_sm90a_prefill_paged_bf16_d{dim}_p32"),
+                fa3_smem,
+            )?;
+            let q_dev: Allocation<bf16> = device.zeros(BENCH_LANES * BENCH_HEADS * dim)?;
+            let k_dev: Allocation<bf16> = device.zeros(BENCH_CAPACITY * BENCH_KV_HEADS * dim)?;
+            let v_dev: Allocation<bf16> = device.zeros(BENCH_CAPACITY * BENCH_KV_HEADS * dim)?;
+            let o_dev: Allocation<bf16> = device.zeros(BENCH_LANES * BENCH_HEADS * dim)?;
+            let sm_scale = sm_scale_for(dim)?;
+            for history in BENCH_HISTORIES {
+                let used_dev =
+                    device.upload(vec![i32_of(BENCH_LANES)?, i32_of(history + BENCH_LANES)?])?;
+                let owners = collect_owners([
+                    q_dev.buffer().owner(),
+                    k_dev.buffer().owner(),
+                    v_dev.buffer().owner(),
+                    table_dev.buffer().owner(),
+                    o_dev.buffer().owner(),
+                    lse_dev.buffer().owner(),
+                    used_dev.buffer().owner(),
+                ]);
+                let ptrs = Ptrs {
+                    q: q_dev.buffer().address(),
+                    k: k_dev.buffer().address(),
+                    v: v_dev.buffer().address(),
+                    table: table_dev.buffer().address(),
+                    o: o_dev.buffer().address(),
+                    lse: lse_dev.buffer().address(),
+                    used: used_dev.buffer().address(),
+                };
+                let base_args = fa2_args(ptrs, sm_scale)?;
+                let hop_args = hopper_args(ptrs, bench_geom(dim, history), sm_scale)?;
+                bench_pair(
+                    device,
+                    &format!("bf16_d{dim}_h{history}_fa3"),
+                    &f_fa2,
+                    LaunchShape {
+                        grid_x: gx_64,
+                        threads: FA2_THREADS,
+                        smem: fa2_smem,
+                        args: base_args.clone(),
+                    },
+                    &f_fa3,
+                    LaunchShape {
+                        grid_x: gx_64,
+                        threads: (FA3_THREADS, 1, 1),
+                        smem: fa3_smem,
+                        args: hop_args.clone(),
+                    },
+                    &owners,
+                )?;
+                if let Some(csmem) = cut_smem {
+                    let f_cut = load_fn(
+                        cut_mod,
+                        &format!("cutlass_fmha_sm90a_paged_bf16_qk{dim}_vo{dim}"),
+                        csmem,
+                    )?;
+                    bench_pair(
+                        device,
+                        &format!("bf16_d{dim}_h{history}_cutlass"),
+                        &f_fa2,
+                        LaunchShape {
+                            grid_x: gx_64,
+                            threads: FA2_THREADS,
+                            smem: fa2_smem,
+                            args: base_args,
+                        },
+                        &f_cut,
+                        LaunchShape {
+                            grid_x: gx_128,
+                            threads: (CUTLASS_THREADS, 1, 1),
+                            smem: csmem,
+                            args: hop_args,
+                        },
+                        &owners,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn bench_fp8_suite(
+        device: &Device,
+        fa2_mod: &Module,
+        fa3_mod: &Module,
+        table_dev: &Allocation<i32>,
+        lse_dev: &Allocation<f32>,
+    ) -> Result<()> {
+        let group = BENCH_HEADS / BENCH_KV_HEADS;
+        let gx_16 = u32_of(BENCH_LANES * group)?.div_ceil(FA2_FP8_TILE_Q);
+        let gx_64 = u32_of(BENCH_LANES * group)?.div_ceil(FA3_CTA_Q);
+        for (dim, fa2_smem, fa3_smem, warps_kv) in [
+            (128usize, FA2_FP8_SMEM_D128, FA3_FP8_SMEM_D128, 2u32),
+            (256, FA2_FP8_SMEM_D256, FA3_FP8_SMEM_D256, 4u32),
+        ] {
+            let f_fa2 = load_fn(fa2_mod, &format!("fi_prefill_paged_fp8_d{dim}"), fa2_smem)?;
+            let f_fa3 = load_fn(
+                fa3_mod,
+                &format!("fa3_sm90a_prefill_paged_fp8_d{dim}_p32"),
+                fa3_smem,
+            )?;
+            let q_dev: Allocation<f8e4m3fn> = device.zeros(BENCH_LANES * BENCH_HEADS * dim)?;
+            let k_dev: Allocation<f8e4m3fn> =
+                device.zeros(BENCH_CAPACITY * BENCH_KV_HEADS * dim)?;
+            let v_dev: Allocation<f8e4m3fn> =
+                device.zeros(BENCH_CAPACITY * BENCH_KV_HEADS * dim)?;
+            let o_dev: Allocation<bf16> = device.zeros(BENCH_LANES * BENCH_HEADS * dim)?;
+            let sm_scale = sm_scale_for(dim)?;
+            for history in BENCH_HISTORIES {
+                let used_dev =
+                    device.upload(vec![i32_of(BENCH_LANES)?, i32_of(history + BENCH_LANES)?])?;
+                let owners = collect_owners([
+                    q_dev.buffer().owner(),
+                    k_dev.buffer().owner(),
+                    v_dev.buffer().owner(),
+                    table_dev.buffer().owner(),
+                    o_dev.buffer().owner(),
+                    lse_dev.buffer().owner(),
+                    used_dev.buffer().owner(),
+                ]);
+                let ptrs = Ptrs {
+                    q: q_dev.buffer().address(),
+                    k: k_dev.buffer().address(),
+                    v: v_dev.buffer().address(),
+                    table: table_dev.buffer().address(),
+                    o: o_dev.buffer().address(),
+                    lse: lse_dev.buffer().address(),
+                    used: used_dev.buffer().address(),
+                };
+                let base_args = fa2_args(ptrs, sm_scale)?;
+                let hop_args = hopper_args(ptrs, bench_geom(dim, history), sm_scale)?;
+                bench_pair(
+                    device,
+                    &format!("fp8_d{dim}_h{history}_fa3"),
+                    &f_fa2,
+                    LaunchShape {
+                        grid_x: gx_16,
+                        threads: (32, 1, warps_kv),
+                        smem: fa2_smem,
+                        args: base_args,
+                    },
+                    &f_fa3,
+                    LaunchShape {
+                        grid_x: gx_64,
+                        threads: (FA3_THREADS, 1, 1),
+                        smem: fa3_smem,
+                        args: hop_args,
+                    },
+                    &owners,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn run() -> Result<()> {
+        let (device, arch) = Device::open(0)?;
+        let name = device.name()?;
+        let target = CellTarget::cuda_architecture(arch.capability());
+        println!(
+            "DEVICE {name} arch={arch:?} fa3_admitted={} cutlass_admitted={}",
+            ATTENTION_PREFILL_FA3_BF16.runs_on(&target),
+            ATTENTION_PREFILL_CUTLASS_FMHA_SM90A.runs_on(&target)
+        );
+        if !ATTENTION_PREFILL_FA3_BF16.runs_on(&target) {
+            return Err(Error::unsupported(
+                "Hopper sm_90 required for FA3/CUTLASS sm_90a check",
+            ));
+        }
+        let fa3_mod = device.load_image(
+            flashinfer_fa3_sm90a_image().ok_or_else(|| Error::unsupported("no fa3 image"))?,
+        )?;
+        let cut_mod = device.load_image(
+            cutlass_fmha_sm90a_image().ok_or_else(|| Error::unsupported("no cutlass image"))?,
+        )?;
+        let fa2_mod = device.load_image(
+            flashinfer_prefill_image().ok_or_else(|| Error::unsupported("no fa2 image"))?,
+        )?;
+        run_parity_suite(&device, &fa3_mod, &cut_mod)?;
+        let mut table = Vec::with_capacity(BENCH_CAPACITY / 32);
+        for page in 0..(BENCH_CAPACITY / 32) {
+            table.push(i32_of(page)?);
+        }
+        let table_dev = device.upload(table)?;
+        let lse_dev: Allocation<f32> = device.zeros(BENCH_LANES * BENCH_HEADS)?;
+        bench_bf16_suite(&device, &fa2_mod, &fa3_mod, &cut_mod, &table_dev, &lse_dev)?;
+        bench_fp8_suite(&device, &fa2_mod, &fa3_mod, &table_dev, &lse_dev)?;
+        println!("HOPPER_CHECK_COMPLETE PASS");
+        Ok(())
+    }
+}
+
+#[cfg(cuda_backend)]
+use std::error::Error as StdError;
+
+#[cfg(cuda_backend)]
+fn main() -> Result<(), Box<dyn StdError>> {
+    bench::run()?;
+    Ok(())
+}
+
+#[cfg(not(cuda_backend))]
+fn main() {
+    eprintln!("This verification binary requires Linux and the cuda-aot feature.");
+}

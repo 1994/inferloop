@@ -4,14 +4,28 @@ use infer_core::Result;
 #[test]
 fn hardware_candidates_cover_sm80_plus_architectures() {
     for supported_arch in [
-        "sm_80", "sm_86", "sm_89", "sm_90", "sm_100", "sm_103", "sm_120", "sm_130",
+        "sm_80", "sm_86", "sm_89", "sm_100", "sm_103", "sm_120", "sm_130",
     ] {
         assert_eq!(Variant::candidates(supported_arch), &[Variant::FlashInfer]);
     }
+    assert_eq!(
+        Variant::candidates("sm_90"),
+        &[
+            Variant::FlashInferFa3,
+            Variant::CutlassFmha,
+            Variant::FlashInfer,
+        ]
+    );
     for unsupported in ["sm_70", "sm_75", "sm_", "invalid", ""] {
         assert_eq!(Variant::candidates(unsupported), []);
     }
     assert_eq!(Variant::FlashInfer.name(), "flashinfer");
+    assert_eq!(Variant::FlashInferFa3.name(), "flashinfer-fa3");
+    assert_eq!(Variant::CutlassFmha.name(), "cutlass-fmha");
+    assert!(Variant::CutlassFmha.supports_geometry(64));
+    assert!(Variant::CutlassFmha.supports_geometry(128));
+    assert!(!Variant::CutlassFmha.supports_geometry(256));
+    assert!(Variant::FlashInferFa3.supports_geometry(256));
 }
 
 #[test]

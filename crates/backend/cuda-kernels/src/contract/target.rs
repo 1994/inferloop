@@ -66,6 +66,8 @@ const SM120_BF16: u128 = 512;
 pub(crate) const FATBIN_SM75: ComputeCapability = ComputeCapability::new(7, 5);
 /// Oldest architecture of the Ampere+ multi-architecture fatbins (`sm_80+`).
 pub(crate) const FATBIN_SM80: ComputeCapability = ComputeCapability::new(8, 0);
+/// Exact Hopper specialized architecture (`sm_90a`).
+pub(crate) const SM90A: ComputeCapability = ComputeCapability::new(9, 0);
 /// Oldest architecture with native FP8 Tensor Core compute (`sm_89+`).
 pub(crate) const NATIVE_FP8: ComputeCapability = ComputeCapability::new(8, 9);
 /// Oldest architecture with native FP4 Tensor Core compute (`sm_100+`).

@@ -21,6 +21,13 @@ pub enum ScratchFormula {
         element_bytes: u64,
         header_bytes: u64,
     },
+    /// Like [`Self::Staging`], plus a per-row, per-query-head log-sum-exp vector of
+    /// `lanes * query_heads * lse_element_bytes` bytes in fixed scratch.
+    StagingWithLse {
+        element_bytes: u64,
+        lse_element_bytes: u64,
+        header_bytes: u64,
+    },
     /// Split partials shared by the nodes of one `(query_heads, head_dim)`: the larger of
     /// `query_head_rows` rows per query head and `kv_head_rows` rows per KV head, each row
     /// `head_dim` values plus `scalars` reduction values.
@@ -86,7 +93,17 @@ impl ScratchFormula {
             Self::Staging {
                 element_bytes,
                 header_bytes,
-            } => staging(element_bytes, header_bytes, Widths::of(shape)?),
+            } => staging(element_bytes, header_bytes, 0, Widths::of(shape)?),
+            Self::StagingWithLse {
+                element_bytes,
+                lse_element_bytes,
+                header_bytes,
+            } => staging(
+                element_bytes,
+                header_bytes,
+                lse_element_bytes,
+                Widths::of(shape)?,
+            ),
             Self::Partials {
                 query_head_rows,
                 kv_head_rows,
@@ -119,7 +136,7 @@ impl ScratchFormula {
 /// depend on the order nodes are added in.
 #[derive(Debug, Default)]
 pub struct ScratchPlan {
-    staging: BTreeMap<CellId, (u64, u64, Widths)>,
+    staging: BTreeMap<CellId, (u64, u64, u64, Widths)>,
     partials: BTreeMap<(CellId, usize, usize), u64>,
 }
 
@@ -138,8 +155,19 @@ impl ScratchPlan {
                 let widths = Widths::of(shape)?;
                 self.staging
                     .entry(cell.id())
-                    .and_modify(|(_, _, widest)| *widest = widest.max(widths))
-                    .or_insert((element_bytes, header_bytes, widths));
+                    .and_modify(|(_, _, _, widest)| *widest = widest.max(widths))
+                    .or_insert((element_bytes, header_bytes, 0, widths));
+            }
+            ScratchFormula::StagingWithLse {
+                element_bytes,
+                lse_element_bytes,
+                header_bytes,
+            } => {
+                let widths = Widths::of(shape)?;
+                self.staging
+                    .entry(cell.id())
+                    .and_modify(|(_, _, _, widest)| *widest = widest.max(widths))
+                    .or_insert((element_bytes, header_bytes, lse_element_bytes, widths));
             }
             formula @ ScratchFormula::Partials { .. } => {
                 let bytes = formula.quote(shape)?.fixed_bytes;
@@ -167,18 +195,24 @@ impl ScratchPlan {
                 fixed_bytes: partials,
                 per_token_bytes: 0,
             },
-            |quote, &(element_bytes, header_bytes, widths)| {
-                quote.checked_add(staging(element_bytes, header_bytes, widths)?)
+            |quote, &(element_bytes, header_bytes, lse_element_bytes, widths)| {
+                quote.checked_add(staging(
+                    element_bytes,
+                    header_bytes,
+                    lse_element_bytes,
+                    widths,
+                )?)
             },
         )
     }
 }
 
-/// Elements of a node's query rows and of one cached token's keys.
+/// Elements of a node's query rows, one cached token's keys, and query-head LSE rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Widths {
     rows: u64,
     token: u64,
+    lse_rows: u64,
 }
 
 impl Widths {
@@ -187,6 +221,10 @@ impl Widths {
         Ok(Self {
             rows: scaled(scaled(dim, shape.query_heads)?, shape.lanes)?,
             token: scaled(dim, shape.kv_heads)?,
+            lse_rows: scaled(
+                u64::try_from(shape.query_heads).map_err(|_| overflow())?,
+                shape.lanes,
+            )?,
         })
     }
 
@@ -194,17 +232,28 @@ impl Widths {
         Self {
             rows: self.rows.max(other.rows),
             token: self.token.max(other.token),
+            lse_rows: self.lse_rows.max(other.lse_rows),
         }
     }
 }
 
-fn staging(element_bytes: u64, header_bytes: u64, widths: Widths) -> Result<ScratchQuote> {
+fn staging(
+    element_bytes: u64,
+    header_bytes: u64,
+    lse_element_bytes: u64,
+    widths: Widths,
+) -> Result<ScratchQuote> {
     let pair_bytes = PAIR.checked_mul(element_bytes).ok_or_else(overflow)?;
+    let lse_bytes = widths
+        .lse_rows
+        .checked_mul(lse_element_bytes)
+        .ok_or_else(overflow)?;
     Ok(ScratchQuote {
         fixed_bytes: widths
             .rows
             .checked_mul(pair_bytes)
             .and_then(|bytes| bytes.checked_add(header_bytes))
+            .and_then(|bytes| bytes.checked_add(lse_bytes))
             .ok_or_else(overflow)?,
         per_token_bytes: widths.token.checked_mul(pair_bytes).ok_or_else(overflow)?,
     })
