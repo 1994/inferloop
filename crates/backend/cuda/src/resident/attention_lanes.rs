@@ -64,6 +64,24 @@ fn partial_rows(
     Some(per_lane.max(stacked))
 }
 
+/// The split and partial rows (over all KV heads) of one launch of `lanes` lanes in sequences of
+/// `table_group`: a stacked launch splits per sequence and keeps one row per query head, a
+/// per-lane launch splits per lane and pads each lane's query group to [`GROUPED_ROWS`].
+fn launch_split(
+    (heads, kv_heads): (usize, usize),
+    (lanes, table_group, stacked): (usize, usize, bool),
+    multiprocessors: usize,
+) -> Option<(usize, usize)> {
+    let width = if stacked { lanes / table_group } else { lanes };
+    let parts = grouped_parts_for(heads, kv_heads, multiprocessors, width)?;
+    let per_head = if stacked {
+        heads
+    } else {
+        kv_heads.checked_mul(GROUPED_ROWS)?
+    };
+    Some((parts, lanes.checked_mul(per_head)?.checked_mul(parts)?))
+}
+
 /// `(heads, dim) -> (kv_heads, rows)` of each covered geometry, `rows` per KV head.
 fn geometries(
     graph: &DataflowGraph,
@@ -149,26 +167,32 @@ impl Workspace {
     /// The scratch of `decode`'s geometry and the split of a launch over `lanes` lanes, each
     /// `table_group` reading one sequence's pages of `cache`. A stacked launch reads a sequence's
     /// pages once for all its lanes, so its split shares the multiprocessors among sequences.
+    /// The scratch and split a launch of `lanes` uses, with the partial rows its layout fills:
+    /// a stacked launch splits per sequence and keeps one row per query head, a per-lane launch
+    /// pads each lane's query group to [`GROUPED_ROWS`].
     fn split(
         &self,
         decode: &DecodePlan,
         (lanes, table_group, per_lane): (usize, usize, bool),
         cache: KvCache<'_>,
-    ) -> Result<(&Buffers, usize)> {
+    ) -> Result<(&Buffers, usize, usize)> {
         let work = self
             .buffers
             .get(&(decode.heads, decode.dim))
             .ok_or_else(|| error("pooled attention scratch"))?;
-        let width = if stacks_lanes(decode, table_group, per_lane, cache.buffers.encoding()) {
-            lanes / table_group
-        } else {
-            lanes
-        };
-        let parts = grouped_parts_for(decode.heads, work.kv_heads, self.multiprocessors, width)
-            .ok_or_else(|| error("pooled attention split"))?;
-        Ok((work, parts))
+        let stacked = stacks_lanes(decode, table_group, per_lane, cache.buffers.encoding());
+        let (parts, rows) = launch_split(
+            (decode.heads, work.kv_heads),
+            (lanes, table_group, stacked),
+            self.multiprocessors,
+        )
+        .ok_or_else(|| error("pooled attention split"))?;
+        Ok((work, parts, rows))
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 #[cfg(test)]
 std::thread_local! {
@@ -180,13 +204,16 @@ pub fn recorded() -> usize {
     RECORDED.get()
 }
 
-/// The partial rows of `work`: graphs narrower than the pool share the pool's scratch, since
-/// one graph replays at a time, and the kernels check the rows their split needs.
-fn partials(work: &Buffers) -> Result<Partials<'_>> {
+/// The leading `rows` partial rows of `work`: graphs narrower than the pool share the pool's
+/// scratch, since one graph replays at a time.
+fn partials(work: &Buffers, rows: usize, dim: usize) -> Result<Partials<'_>> {
+    let elements = rows
+        .checked_mul(dim)
+        .ok_or_else(|| error("lane attention partial overflow"))?;
     Ok(Partials {
-        numerator: buffer(&work.numerator)?,
-        maxima: buffer(&work.maxima)?,
-        sums: buffer(&work.sums)?,
+        numerator: buffer(&work.numerator)?.slice(0..elements).map_err(error)?,
+        maxima: buffer(&work.maxima)?.slice(0..rows).map_err(error)?,
+        sums: buffer(&work.sums)?.slice(0..rows).map_err(error)?,
     })
 }
 
@@ -341,7 +368,7 @@ impl BatchBuilder<'_> {
             window,
             block: KV_BLOCK_TOKENS,
         };
-        let (work, parts) = self
+        let (work, parts, rows) = self
             .lanes_attention
             .as_deref()
             .ok_or_else(|| error("pooled attention scratch"))?
@@ -383,7 +410,7 @@ impl BatchBuilder<'_> {
             table_rows,
             table_group,
         };
-        let partials = partials(work)?;
+        let partials = partials(work, rows, head_dim)?;
         let decode_bf16 = arena.activation_bf16(node.outputs[0]).is_ok();
         let decode = if decode_bf16 {
             LanesDecode::Bf16(DecodeBf16Buffers {
