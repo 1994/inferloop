@@ -379,6 +379,28 @@ pub(super) struct Restore<'a> {
     pub draft_model: Option<&'a DraftModelEngine>,
 }
 impl Restore<'_> {
+    /// Lease the slot pages a copied (not page-backed) snapshot's rows land in, before anything
+    /// is restored. False when the pools lack them: the prompt then prefills instead.
+    fn lease_copied_rows(
+        &mut self,
+        snapshot: &Snapshot,
+        (target_rows, draft_rows): (usize, usize),
+    ) -> Result<bool> {
+        let (Some(slot), Some((target, draft_pool))) = (self.sequence.home, self.pools.as_mut())
+        else {
+            return Ok(true);
+        };
+        if !snapshot.target.pages() && !target.grow(slot, target_rows, self.device)? {
+            return Ok(false);
+        }
+        match (snapshot.draft.as_ref(), draft_pool.as_deref_mut()) {
+            (Some(draft), Some(pool)) if !draft.program.pages() => {
+                pool.grow(slot, draft_rows, self.device)
+            }
+            _ => Ok(true),
+        }
+    }
+
     pub(super) const fn supports(sequence: &Sequence) -> bool {
         // A leased slot's state already belongs to the pooled timeline; a slot-resident
         // sequence (`home`) owns its slot and binds the snapshot into it instead.
@@ -409,6 +431,9 @@ impl PrefixReuse<Snapshot> for Restore<'_> {
     fn reuse(&mut self, tokens: &[u32], snapshot: &Snapshot) -> Result<usize> {
         let matched = tokens.len();
         let draft_covered = matched.saturating_sub(MTP_KV_OFFSET);
+        if !self.lease_copied_rows(snapshot, (matched, draft_covered))? {
+            return Ok(0);
+        }
         let restored = (|| {
             match (self.sequence.home, self.pools.as_mut()) {
                 (Some(slot), Some((target, draft_pool))) => {

@@ -182,17 +182,13 @@ impl CudaExecutor {
             return Ok(0);
         }
         let maximum = maximum.min(sequence.capacity);
-        let (draft_pool, draft_model) = if let Some(slot) = sequence.home {
+        // A slot-resident sequence's pages are leased by the restore itself: a page-backed
+        // prefix maps its own pages, and a copied one leases only the rows it covers. Leasing the
+        // whole prompt first would reclaim the very pages a cached prefix holds.
+        let (draft_pool, draft_model) = if sequence.home.is_some() {
             let Some(target) = self.slots.as_mut() else {
                 return Ok(0);
             };
-            // Restored rows land in the slot's pages; without them the prompt prefills instead.
-            let device = self.loaded.device();
-            if !target.grow(slot, maximum, device)?
-                || !self.drafter.grow_pages(slot, maximum, device)?
-            {
-                return Ok(0);
-            }
             let (draft_pool, draft_model) = self.drafter.prefix_handles();
             (Some((target, draft_pool)), draft_model)
         } else {
