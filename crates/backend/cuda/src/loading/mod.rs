@@ -59,8 +59,8 @@ mod head_padding;
 mod phase;
 mod ple;
 mod staging;
+use crate::executor::LoadedBlockDraft;
 use crate::kernel_source::runtime::Allocation;
-use crate::resident::dflash2::DraftWeights;
 use crate::resident::encoder::EncoderWeights;
 use crate::resident::planning::draft_quote::DraftQuote;
 #[cfg(test)]
@@ -215,8 +215,8 @@ pub struct LoadedModel {
     graph: DataflowGraph,
     weights: ProgramWeights,
     draft: Option<Draft>,
-    /// Attached `DFlash2` draft weights, shared by the executor's draft engine.
-    dflash2: Option<Arc<DraftWeights>>,
+    /// Attached resident block-draft weights, shared by the executor's draft engine.
+    block_draft: Option<LoadedBlockDraft>,
     /// The draft's admission quote, read without naming its implementation.
     draft_quote: Option<Arc<dyn DraftQuote>>,
     /// Compiled physical state layout for admission and the KV page ledger.
@@ -460,9 +460,9 @@ impl LoadedModel {
         self.draft.as_ref().map(|draft| &draft.graph)
     }
 
-    /// Attached `DFlash2` draft weights.
-    pub(crate) const fn dflash2(&self) -> Option<&Arc<DraftWeights>> {
-        self.dflash2.as_ref()
+    /// Attached resident block-draft weights.
+    pub(crate) const fn block_draft(&self) -> Option<&LoadedBlockDraft> {
+        self.block_draft.as_ref()
     }
 
     /// Resident bidirectional encoder weights, present for encoder models.
@@ -484,12 +484,12 @@ impl LoadedModel {
             .is_some_and(|encoder| encoder.has_vision())
     }
 
-    /// Tokens one speculative step may propose: the MTP depth or the `DFlash2` block's masks.
+    /// Tokens one speculative step may propose: the MTP depth or the block draft's masks.
     #[must_use]
     pub fn draft_depth(&self) -> usize {
-        self.dflash2
+        self.block_draft
             .as_ref()
-            .map_or(self.mtp_depth, |draft| draft.geometry.block - 1)
+            .map_or(self.mtp_depth, LoadedBlockDraft::depth)
     }
 
     /// Dominant dense/quantized weight precision inferred from loaded projections.
@@ -624,7 +624,7 @@ impl LoadedModel {
         let profile = device.profile()?.clone();
         log_hardware_support(&profile, device.target().hardware_support());
         if package.imported.model.backbone == BackboneKind::Encoder {
-            if package.dflash2.is_some() {
+            if package.block_draft_width().is_some() {
                 return Err(Error::unsupported(
                     "an encoder does not decode, so it cannot verify a speculative draft",
                 ));
@@ -648,10 +648,8 @@ impl LoadedModel {
         let free_before_load = device.allocatable_memory_bytes()?;
         let (mut weights, mut draft, tuning) =
             bindings::load(&device, &profile, &mut package, &options, &padding)?;
-        let dflash2 = bind_dflash2(&device, &mut package, &weights)?;
-        let draft_quote = dflash2
-            .as_ref()
-            .map(|draft| Arc::clone(draft) as Arc<dyn DraftQuote>);
+        let block_draft = bind_block_draft(&device, &mut package, &weights)?;
+        let draft_quote = block_draft.as_ref().map(LoadedBlockDraft::quote);
         resolve_prompt_geometry(
             &package.graph,
             &profile,
@@ -690,7 +688,7 @@ impl LoadedModel {
             graph: package.graph,
             weights,
             draft,
-            dflash2,
+            block_draft,
             draft_quote,
             state_recipe,
             encoder: None,
@@ -754,7 +752,7 @@ impl LoadedModel {
             graph: package.graph,
             weights,
             draft: None,
-            dflash2: None,
+            block_draft: None,
             draft_quote: None,
             state_recipe,
             encoder: Some(encoder),
@@ -1277,7 +1275,7 @@ fn log_hardware_support(profile: &DeviceProfile, support: HardwareSupport) {
 /// # Errors
 /// Rejects a draft beside an MTP depth, and a draft block outside the verification widths.
 fn verify_with_draft(package: &QuantizedPackage, options: &mut LoadOptions) -> Result<()> {
-    let Some(draft) = &package.dflash2 else {
+    let Some(block) = package.block_draft_width() else {
         return Ok(());
     };
     if options.mtp_depth > 0 {
@@ -1285,7 +1283,6 @@ fn verify_with_draft(package: &QuantizedPackage, options: &mut LoadOptions) -> R
             "an MTP depth and a separate draft model are exclusive",
         ));
     }
-    let block = draft.config.dflash_config.block_size;
     if !(2..=MAX_VERIFICATION_WIDTH).contains(&block) {
         return Err(Error::unsupported(format!(
             "draft block {block} exceeds the verification width limit"
@@ -1295,20 +1292,22 @@ fn verify_with_draft(package: &QuantizedPackage, options: &mut LoadOptions) -> R
     Ok(())
 }
 
-/// Upload the attached `DFlash2` draft, sharing the target's embedding and head.
-fn bind_dflash2(
+/// Upload the attached block draft, sharing the target's embedding and head.
+fn bind_block_draft(
     device: &CudaDevice,
     package: &mut QuantizedPackage,
     weights: &ProgramWeights,
-) -> Result<Option<Arc<DraftWeights>>> {
-    if package.dflash2.is_none() {
+) -> Result<Option<LoadedBlockDraft>> {
+    if package.block_draft_width().is_none() {
         return Ok(None);
     }
-    let phase = phase::Phase::start("dflash2", "binding the DFlash2 draft");
-    let draft = DraftWeights::load(device, package, weights)?;
+    let phase = phase::Phase::start("block_draft", "binding the block draft");
+    let Some(draft) = LoadedBlockDraft::load(device, package, weights)? else {
+        return Ok(None);
+    };
     phase.finish();
-    tracing::info!(target: "infer::load", bytes = draft.bytes(), "DFlash2 draft bound");
-    Ok(Some(Arc::new(draft)))
+    tracing::info!(target: "infer::load", bytes = draft.bytes(), "block draft bound");
+    Ok(Some(draft))
 }
 
 /// Whether the graph has recurrent (Delta) layers fed by quantized projections.
