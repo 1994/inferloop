@@ -919,6 +919,46 @@ fn pooled_graph_headroom_scales_with_draft_homes_and_stays_capped() -> Result<()
     Ok(())
 }
 
+#[test]
+fn private_graph_headroom_scales_with_captured_graphs_and_stays_capped() -> Result<()> {
+    let profile = fixture_profile();
+    let decode_only = ProgramGeometry {
+        verification: 0,
+        prompts: [0, 0],
+    };
+    let with_verify = ProgramGeometry {
+        verification: 3,
+        prompts: [0, 0],
+    };
+    let with_prompts = ProgramGeometry {
+        verification: 3,
+        prompts: [1024, 64],
+    };
+    let base = private_graph_headroom_bytes(&profile, 200, None, decode_only, None)?;
+    let more_nodes = private_graph_headroom_bytes(&profile, 400, None, decode_only, None)?;
+    let verified = private_graph_headroom_bytes(&profile, 200, None, with_verify, None)?;
+    let prompted = private_graph_headroom_bytes(&profile, 200, None, with_prompts, None)?;
+    let with_draft =
+        private_graph_headroom_bytes(&profile, 200, Some(50), with_prompts, Some(with_prompts))?;
+    assert!(base > profile.graph_headroom_bytes());
+    assert!(more_nodes > base);
+    assert!(verified > base);
+    assert!(prompted > verified);
+    assert!(with_draft > prompted);
+    let capped = private_graph_headroom_bytes(
+        &profile,
+        100_000,
+        Some(100_000),
+        with_prompts,
+        Some(with_prompts),
+    )?;
+    assert_eq!(
+        capped,
+        profile.graph_headroom_bytes() + POOLED_GRAPH_OVERHEAD_CAP
+    );
+    Ok(())
+}
+
 /// Admission charges the verification partials only where the decode workspace allocates them:
 /// a query group wider than one verification lane's stacked rows keeps only decode partials.
 #[test]

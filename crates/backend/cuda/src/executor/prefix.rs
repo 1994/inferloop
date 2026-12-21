@@ -5,7 +5,7 @@ use super::{
     prefix_state::{DraftSnapshot, HostDraftSnapshot, HostProgramSnapshot, ProgramSnapshot},
 };
 use crate::{constants::MTP_KV_OFFSET, device::CudaDevice, resident::slot_batch::SlotPool};
-use infer_core::{Error, Result, SessionId};
+use infer_core::{Error, ErrorCode, Result, SessionId};
 use infer_state::cache::{
     ColdRestore, PrefixCache as SharedPrefixCache, PrefixDemote, PrefixReuse, PrefixSnapshot,
     PrefixTier, SnapshotScan, TieredPrefixCache,
@@ -83,6 +83,45 @@ struct HostDemoter<'a> {
     slots: Option<&'a mut SlotPool>,
 }
 
+/// Whether a best-effort prefix cache error reflects memory pressure rather than a device fault.
+///
+/// Prefix caching and demotion are opportunistic: capacity/device-OOM failures drop the snapshot
+/// so the live request finishes cleanly without quarantining the engine, while `Backend` and
+/// `Invariant` faults still propagate.
+pub(super) const fn classify_best_effort_prefix_error(error: &Error) -> bool {
+    matches!(error.code, ErrorCode::Capacity)
+}
+
+/// Convert a best-effort demotion failure into `Ok(None)` on capacity pressure, invoking
+/// `on_capacity` for cleanup/logging while propagating non-capacity faults.
+pub(super) fn handle_demote_result<T>(
+    result: Result<Option<T>>,
+    on_capacity: impl FnOnce(&Error) -> Result<()>,
+) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) if classify_best_effort_prefix_error(&error) => {
+            on_capacity(&error)?;
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn on_demote_capacity(device: &CudaDevice, tokens: usize, error: &Error) -> Result<()> {
+    tracing::warn!(
+        target: "infer::cuda",
+        %error,
+        tokens,
+        "host prefix demotion skipped due to device memory pressure; dropping evicted GPU prefix"
+    );
+    match device.reclaim_barrier() {
+        Ok(()) => Ok(()),
+        Err(barrier) if classify_best_effort_prefix_error(&barrier) => Ok(()),
+        Err(barrier) => Err(barrier),
+    }
+}
+
 impl PrefixDemote<Snapshot, HostSnapshot> for HostDemoter<'_> {
     type Error = Error;
 
@@ -91,29 +130,45 @@ impl PrefixDemote<Snapshot, HostSnapshot> for HostDemoter<'_> {
         tokens: &[u32],
         hot: Snapshot,
     ) -> StdResult<Option<(HostSnapshot, u64)>, Error> {
+        let device = self.device;
+        let token_count = tokens.len();
         let published_kv = if hot.target.pages() {
             match self.slots.as_deref_mut() {
-                Some(pool) => pool.export_published_kv(tokens, self.device)?,
+                Some(pool) => {
+                    handle_demote_result(pool.export_published_kv(tokens, device), |error| {
+                        on_demote_capacity(device, token_count, error)
+                    })?
+                }
                 None => return Ok(None),
             }
         } else {
             None
         };
-        let Some(target) = hot.target.to_host(self.device, published_kv.as_ref())? else {
+        let Some(target) =
+            handle_demote_result(hot.target.to_host(device, published_kv.as_ref()), |error| {
+                on_demote_capacity(device, token_count, error)
+            })?
+        else {
             return Ok(None);
         };
         let draft = match hot.draft {
-            Some(draft) => match draft.to_host(self.device)? {
+            Some(draft) => match handle_demote_result(draft.to_host(device), |error| {
+                on_demote_capacity(device, token_count, error)
+            })? {
                 Some(demoted) => Some(demoted),
                 None => return Ok(None),
             },
             None => None,
         };
-        let ring = hot
-            .ring
-            .as_ref()
-            .map(|ring| ring.to_host(self.device))
-            .transpose()?;
+        let ring = match hot.ring.as_ref() {
+            Some(ring) => match handle_demote_result(ring.to_host(device).map(Some), |error| {
+                on_demote_capacity(device, token_count, error)
+            })? {
+                Some(demoted) => Some(demoted),
+                None => return Ok(None),
+            },
+            None => None,
+        };
         let bytes = target
             .bytes
             .saturating_add(draft.as_ref().map_or(0, |d| d.program.bytes))
