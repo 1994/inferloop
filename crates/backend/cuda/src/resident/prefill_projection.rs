@@ -86,7 +86,7 @@ const NARROW_DENSE_TILE: [usize; 2] = [PREFILL_LANES, 16];
 
 /// Down projection absorbing `silu(gate) * up`: node indices of the `SiLU` and multiply it
 /// replaces, then the gate and up tensors it reads.
-type Swiglu = (usize, usize, infer_core::TensorId, infer_core::TensorId);
+type Swiglu = (usize, usize, TensorId, TensorId);
 
 /// Target-graph NVFP4 and block-scaled FP8 down projections whose input is `silu(gate) * up` with
 /// no other reader of the `SiLU` or product rows. Their prompt capture quantizes straight from
@@ -161,7 +161,7 @@ pub(super) struct MlpPlan {
     native_swiglu_downs: BTreeSet<usize>,
     multi_linear: BTreeMap<usize, MultiLinear>,
     absorbed: BTreeSet<usize>,
-    results: [Option<infer_core::TensorId>; 2],
+    results: [Option<TensorId>; 2],
 }
 
 impl MlpPlan {
@@ -402,10 +402,7 @@ impl MlpPlan {
 }
 
 /// Producing node and reading nodes of every tensor.
-type Dataflow = (
-    BTreeMap<infer_core::TensorId, usize>,
-    BTreeMap<infer_core::TensorId, Vec<usize>>,
-);
+type Dataflow = (BTreeMap<TensorId, usize>, BTreeMap<TensorId, Vec<usize>>);
 
 fn dataflow(graph: &infer_ir::DataflowGraph) -> Dataflow {
     let mut producer = BTreeMap::new();
@@ -524,7 +521,7 @@ fn fp4_fused_candidate(
     weights: &ProgramWeights,
     fused_covered: &BTreeSet<usize>,
     idx: usize,
-    shared_input: infer_core::TensorId,
+    shared_input: TensorId,
 ) -> Option<(usize, usize, f32)> {
     use infer_ir::TensorOp;
     if fused_covered.contains(&idx) {
@@ -566,7 +563,7 @@ fn fp8_fused_candidate(
     weights: &ProgramWeights,
     fused_covered: &BTreeSet<usize>,
     idx: usize,
-    shared_input: infer_core::TensorId,
+    shared_input: TensorId,
 ) -> Option<(usize, usize)> {
     use infer_ir::TensorOp;
     if fused_covered.contains(&idx) {
@@ -986,7 +983,7 @@ fn record_fused_down(
 fn record_swiglu(
     scope: &Recording<'_>,
     node: &TensorNode,
-    (gate, up): (infer_core::TensorId, infer_core::TensorId),
+    (gate, up): (TensorId, TensorId),
     arena: &super::ActivationArena,
     weights: &ProgramWeights,
     nvfp4: &mut nvfp4_gemm::Workspace,
