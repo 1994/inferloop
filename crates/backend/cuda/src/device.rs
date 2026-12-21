@@ -39,6 +39,7 @@ use serde::Serialize;
 use std::any::Any;
 use std::collections::BTreeSet;
 use std::fmt::Display;
+use std::iter;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -466,6 +467,31 @@ impl CudaDevice {
     }
 }
 
+/// Merge each `(dst, src, elements)` run into the previous one when it continues it on both
+/// sides, so a paged prefix whose pages happen to be consecutive moves in one copy per head
+/// instead of one per page. Merged copies move the same elements to the same places.
+pub(crate) fn coalesce_runs(
+    runs: impl IntoIterator<Item = (usize, usize, usize)>,
+) -> impl Iterator<Item = (usize, usize, usize)> {
+    let mut runs = runs.into_iter().filter(|&(_, _, elements)| elements > 0);
+    let mut pending = runs.next();
+    iter::from_fn(move || {
+        let (dst, src, mut elements) = pending?;
+        pending = None;
+        for next in runs.by_ref() {
+            if dst.checked_add(elements) == Some(next.0)
+                && src.checked_add(elements) == Some(next.1)
+            {
+                elements += next.2;
+            } else {
+                pending = Some(next);
+                break;
+            }
+        }
+        Some((dst, src, elements))
+    })
+}
+
 /// Copy every `(dst_offset, src_offset, elements)` run of `src` into `dst` within one transfer
 /// batch, which retains both owners once and records one completion event.
 /// # Errors
@@ -483,7 +509,7 @@ pub(crate) fn copy_runs<M: Width>(
             .map(|end| offset..end)
             .ok_or_else(outside)
     };
-    for (dst_offset, src_offset, elements) in runs {
+    for (dst_offset, src_offset, elements) in coalesce_runs(runs) {
         transfers.copy(
             dst.slice(range(dst_offset, elements)?)
                 .map_err(|_| outside())?,
