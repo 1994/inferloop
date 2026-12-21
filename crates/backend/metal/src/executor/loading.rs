@@ -3,7 +3,163 @@ use super::pass::StepTables;
 use super::speculation::MetalMtpDraft;
 use super::state::fixed_device_bytes;
 use super::timing::DeviceTimer;
+use super::vision::MetalVisionTower;
 use super::{MetalBackend, MetalConfig, MetalDevice, MetalStepBackend, bytes};
+use infer_ir::PositionSpec;
+use infer_spi::ImportedModel;
+use infer_spi::media::mrope;
+use std::sync::Arc;
+
+/// Optional model-scoped attachments assembled alongside the core weights.
+#[derive(Default)]
+pub(super) struct BackendAttachments {
+    pub ple_table: Option<PleHostTable>,
+    pub mtp: Option<Box<MetalMtpDraft>>,
+    pub vision: Option<Arc<MetalVisionTower>>,
+    pub imported: Option<Arc<ImportedModel>>,
+    pub mrope_axes: Option<Buffer>,
+}
+
+fn build_mrope_axes(
+    gpu: &MetalDevice,
+    model: &ModelIr,
+    graph: &DataflowGraph,
+) -> Result<Option<Buffer>> {
+    let PositionSpec::Rotary(rotary) = &model.position else {
+        return Ok(None);
+    };
+    if rotary.multimodal_sections.is_empty() {
+        return Ok(None);
+    }
+    let Some(half) = graph.nodes.iter().find_map(|node| match node.op {
+        TensorOp::Rope { rotary_dim, .. } => Some(rotary_dim / 2),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    let axes = mrope::axes(rotary, half)?;
+    let words: Vec<u32> = axes
+        .into_iter()
+        .map(|axis| u32::try_from(axis).map_err(|_| Error::invalid("invalid MRoPE axis index")))
+        .collect::<Result<_>>()?;
+    gpu.upload_indices(&words).map(Some)
+}
+
+fn load_attachments(
+    gpu: &MetalDevice,
+    package: &mut QuantizedPackage,
+    model: &ModelIr,
+    graph: &DataflowGraph,
+    resident: &ResidentWeights,
+    config: &MetalConfig,
+) -> Result<BackendAttachments> {
+    let ple_table = package.ple_table.take();
+    let mtp = MetalMtpDraft::load(gpu, package, model, graph, resident, config)?.map(Box::new);
+    let vision = MetalVisionTower::load(gpu, package, config.upload_staging_bytes)?.map(Arc::new);
+    let mrope_axes = build_mrope_axes(gpu, model, graph)?;
+    let imported = vision.is_some().then(|| Arc::new(package.imported.clone()));
+    Ok(BackendAttachments {
+        ple_table,
+        mtp,
+        vision,
+        imported,
+        mrope_axes,
+    })
+}
+
+fn fixed_with_attachments<'a>(
+    weights: impl Iterator<Item = &'a Buffer>,
+    scratch_bytes: u64,
+    greedy_bytes: u64,
+    config: &MetalConfig,
+    attachments: &BackendAttachments,
+) -> Result<u64> {
+    fixed_device_bytes(
+        weights,
+        scratch_bytes,
+        greedy_bytes,
+        config.prefix_cache_bytes,
+    )?
+    .checked_add(
+        attachments
+            .mtp
+            .as_deref()
+            .map_or(0, MetalMtpDraft::resident_bytes),
+    )
+    .and_then(|total| {
+        total.checked_add(
+            attachments
+                .vision
+                .as_deref()
+                .map_or(0, MetalVisionTower::resident_bytes),
+        )
+    })
+    .ok_or_else(|| Error::invalid("Metal fixed device bytes overflow"))
+}
+
+struct BuiltStepBackend {
+    identity_clone: String,
+    step: MetalStepBackend,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Assembles MetalStepBackend from initialized buffers, timers, and attachments"
+)]
+fn build_step_backend(
+    weights: ResidentWeights,
+    slots: BTreeMap<TensorId, usize>,
+    scratch: Vec<Buffer>,
+    scratch_bytes: u64,
+    dummy: Buffer,
+    config: MetalConfig,
+    step_tables: StepTables,
+    timer: DeviceTimer,
+    attachments: BackendAttachments,
+) -> Result<BuiltStepBackend> {
+    let BackendAttachments {
+        ple_table,
+        mtp,
+        vision,
+        imported,
+        mrope_axes,
+    } = attachments;
+    Ok(BuiltStepBackend {
+        identity_clone: weights.identity,
+        step: MetalStepBackend {
+            timer,
+            hazards: Hazards::default(),
+            step_tables,
+            table_scratch: Vec::new(),
+            ple_table,
+            ple_scratch: Vec::new(),
+            ple_words: Vec::new(),
+            resources: infer_spi::ResourcePool::new(RESOURCE_POOL_CAPACITY)?,
+            weights: weights.buffers,
+            weight_formats: weights.formats,
+            expert_scales: weights.expert_scales,
+            load_plan: weights.plan,
+            slots,
+            scratch,
+            scratch_bytes,
+            dummy,
+            config,
+            traces: VecDeque::new(),
+            trace_dropped: 0,
+            commands: VecDeque::new(),
+            origin: Instant::now(),
+            forward_nodes: Vec::new(),
+            compile_report: None,
+            kernel_dispatches: Vec::new(),
+            mtp,
+            vision,
+            imported,
+            mrope_axes,
+            media_states: BTreeMap::new(),
+            media_rotary: BTreeMap::new(),
+        },
+    })
+}
 use crate::constants::F32_BYTES;
 use crate::constants::F32_BYTES_U64;
 use crate::constants::MAX_DECODE_BATCH;
@@ -266,9 +422,8 @@ impl MetalBackend {
                 plan: loaded.plan,
                 identity,
             },
-            None,
             config,
-            None,
+            BackendAttachments::default(),
         )
     }
 
@@ -368,10 +523,8 @@ impl MetalBackend {
         }
         resident.expert_scales = expert_scales(&gpu, &graph, package, &mut digest)?;
         resident.identity = identity(&model, &lower_hex(&digest.finalize()), &config)?;
-        let ple_table = package.ple_table.take();
-        let mtp =
-            MetalMtpDraft::load(&gpu, package, &model, &graph, &resident, &config)?.map(Box::new);
-        Self::assemble(model, graph, gpu, resident, ple_table, config, mtp)
+        let attachments = load_attachments(&gpu, package, &model, &graph, &resident, &config)?;
+        Self::assemble(model, graph, gpu, resident, config, attachments)
     }
 
     /// Construct from caller-owned F32 tensors and a provider-built dataflow graph;
@@ -409,7 +562,17 @@ impl MetalBackend {
             ));
         }
         let weights = upload_host(&gpu, &model, &graph, weights, &config)?;
-        Self::assemble(model, graph, gpu, weights, ple_table, config, None)
+        Self::assemble(
+            model,
+            graph,
+            gpu,
+            weights,
+            config,
+            BackendAttachments {
+                ple_table,
+                ..BackendAttachments::default()
+            },
+        )
     }
 
     pub(super) fn assemble(
@@ -417,9 +580,8 @@ impl MetalBackend {
         graph: DataflowGraph,
         gpu: MetalDevice,
         mut weights: ResidentWeights,
-        ple_table: Option<PleHostTable>,
         config: MetalConfig,
-        mtp: Option<Box<MetalMtpDraft>>,
+        attachments: BackendAttachments,
     ) -> Result<Self> {
         bank_experts(&gpu, &graph, &mut weights)?;
         preflight(&gpu, &graph, weights.plan.resident_bytes, &config)?;
@@ -434,14 +596,13 @@ impl MetalBackend {
             .collect::<Result<_>>()?;
         let state_recipe = state_recipe(&model, &graph, &config)?;
         let greedy = greedy_buffer(&gpu)?;
-        let fixed = fixed_device_bytes(
+        let fixed = fixed_with_attachments(
             weights.buffers.values(),
             scratch_bytes,
             greedy.raw().length(),
-            config.prefix_cache_bytes,
-        )?
-        .checked_add(mtp.as_deref().map_or(0, MetalMtpDraft::resident_bytes))
-        .ok_or_else(|| Error::invalid("Metal fixed device bytes overflow"))?;
+            &config,
+            &attachments,
+        )?;
         let arena_config = StateArenaConfig {
             block_size: config.block_size,
             memory_bytes: config.memory_bytes,
@@ -472,34 +633,17 @@ impl MetalBackend {
         let dummy = gpu.zeros(1)?;
         let step_tables = StepTables::new(&gpu)?;
         let timer = DeviceTimer::new(&gpu.device, config.device_timing)?;
-        let backend = MetalStepBackend {
-            timer,
-            hazards: Hazards::default(),
-            step_tables,
-            table_scratch: Vec::new(),
-            ple_table,
-            ple_scratch: Vec::new(),
-            ple_words: Vec::new(),
-            resources: infer_spi::ResourcePool::new(RESOURCE_POOL_CAPACITY)?,
-            weights: weights.buffers,
-            weight_formats: weights.formats,
-            expert_scales: weights.expert_scales,
-            load_plan: weights.plan,
+        let backend = build_step_backend(
+            weights,
             slots,
             scratch,
             scratch_bytes,
             dummy,
             config,
-
-            traces: VecDeque::new(),
-            trace_dropped: 0,
-            commands: VecDeque::new(),
-            origin: Instant::now(),
-            forward_nodes: vec![],
-            compile_report: None,
-            kernel_dispatches: Vec::new(),
-            mtp,
-        };
+            step_tables,
+            timer,
+            attachments,
+        )?;
         let mut backend = Self {
             executor: Executor::new(
                 RuntimeState {
@@ -514,9 +658,9 @@ impl MetalBackend {
                     model,
                     graph,
                     specs,
-                    identity: weights.identity,
+                    identity: backend.identity_clone,
                 },
-                backend,
+                backend.step,
                 kv_element,
             )?,
         };

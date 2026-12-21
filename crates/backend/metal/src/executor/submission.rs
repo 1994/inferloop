@@ -112,6 +112,7 @@ impl MetalBackend {
             if batched.contains(&index) {
                 continue;
             }
+            self.prepare_task_media(task)?;
             let mut position = starts[index];
             while position < task.tokens.len() {
                 let chunk = self.next_chunk(position, task.tokens.len());
@@ -126,6 +127,7 @@ impl MetalBackend {
                         chunk,
                     }],
                 )?;
+                self.finish_task_media_chunk(task.state, end);
                 self.cache_after(command, task, end, &mut pending)?;
                 position = end;
             }
@@ -135,6 +137,37 @@ impl MetalBackend {
             dispatches,
             pending_cache: pending.entries,
         })
+    }
+
+    fn prepare_task_media(&mut self, task: &ExecutionTask) -> Result<()> {
+        if let Some(plan) = task.media.as_ref()
+            && !self.executor.backend.media_states.contains_key(&task.state)
+            && !self.executor.backend.media_rotary.contains_key(&task.state)
+        {
+            let (Some(vision), Some(imported)) = (
+                self.executor.backend.vision.as_deref(),
+                self.executor.backend.imported.as_deref(),
+            ) else {
+                return Err(Error::unsupported("model has no bound vision encoder"));
+            };
+            let want_mrope = self.executor.backend.mrope_axes.is_some();
+            let encoded = vision.encode_plan(&self.executor.device, plan, imported, want_mrope)?;
+            self.executor
+                .backend
+                .media_states
+                .insert(task.state, encoded);
+        }
+        Ok(())
+    }
+
+    fn finish_task_media_chunk(&mut self, state: infer_core::StateId, end: usize) {
+        if let Some(media) = self.executor.backend.media_states.get(&state)
+            && end >= media.prompt_len
+        {
+            let summary = (media.prompt_len, media.next_rotary);
+            self.executor.backend.media_states.remove(&state);
+            self.executor.backend.media_rotary.insert(state, summary);
+        }
     }
 
     /// Publishes a prefix snapshot of `task`'s sequence when its first `end` tokens end on a block
@@ -151,7 +184,10 @@ impl MetalBackend {
             .arena
             .sequence(task.state)
             .ok_or_else(|| Error::invariant("encoding sequence missing"))?;
-        if end.is_multiple_of(self.executor.backend.config.block_size)
+        let is_media = self.executor.backend.media_states.contains_key(&task.state)
+            || self.executor.backend.media_rotary.contains_key(&task.state);
+        if !is_media
+            && end.is_multiple_of(self.executor.backend.config.block_size)
             && pending.bytes < self.executor.backend.config.prefix_cache_bytes
             && pending.entries.len() < MAX_PREFIX_ENTRIES
             && let Some(cached) = self.cache_boundary(

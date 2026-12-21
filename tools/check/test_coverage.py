@@ -53,6 +53,12 @@ class CoverageTest(unittest.TestCase):
 
     def test_a_metal_lowering_rejection_must_be_explained(self):
         root = self.tree()
+        lowering = root / coverage.METAL_LOWERING
+        self.edit(
+            lowering,
+            "            TensorOp::Concat | TensorOp::Subtract => Self::unsupported(&node.op)?,",
+            "            TensorOp::Concat | TensorOp::Subtract | TensorOp::MediaFeature { .. } => Self::unsupported(&node.op)?,",
+        )
         with self.assertRaises(SystemExit) as raised:
             coverage.check_coverage(root, rejected={"metal": {}})
         self.assertIn("cannot lower ['MediaFeature']", str(raised.exception))

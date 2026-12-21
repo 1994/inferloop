@@ -30,17 +30,12 @@ UNSUPPORTED = {
     "metal": {
         "Concat": "no model on Metal uses it yet",
         "Subtract": "no model on Metal uses it yet",
-        "GeluErf": "encoder graphs run only on the CUDA encoder program so far",
-        "LayerNorm": "encoder graphs run only on the CUDA encoder program so far",
-        "Bias": "encoder graphs run only on the CUDA encoder program so far",
     },
 }
 # Operators whose `Operation` a backend registers but whose lowering still rejects them, with why
 # no model reaches them there.
 DECLARED_BUT_REJECTED = {
-    "metal": {
-        "MediaFeature": "media prefill: the Metal backend reports no multimodal support",
-    },
+    "metal": {},
 }
 # Variants of implemented operators the Metal lowering rejects, by the variant its error names.
 # A model using one fails at load on Metal even though the coverage count includes the operator.

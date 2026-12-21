@@ -4,6 +4,7 @@ mod limits;
 pub mod mrope;
 mod placement;
 pub mod vision;
+mod vision_graph;
 
 #[cfg(test)]
 mod tests;

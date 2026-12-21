@@ -424,6 +424,14 @@ impl MetalBackend {
                 let (groups, threads) = norm_groups(a.width, a.head_dim);
                 vec![(Pipeline::Norm, a.words().into(), groups, threads)]
             }
+            NodeArgs::LayerNorm(a) => {
+                let (groups, threads) = norm_groups(a.width, a.width);
+                vec![(Pipeline::LayerNorm, a.words().into(), groups, threads)]
+            }
+            NodeArgs::Bias(a) => vec![(Pipeline::Bias, a.words().into(), a.width, 0)],
+            NodeArgs::MediaFeature(a) => {
+                vec![(Pipeline::MediaFeature, a.words().into(), a.width, 0)]
+            }
             NodeArgs::Split(parts) => parts
                 .iter()
                 .map(|part| (Pipeline::Split, part.words().into(), part.width, 0))
@@ -960,7 +968,7 @@ fn pipeline_variant(pipeline: Pipeline) -> (String, bool, Option<&'static str>) 
         ),
         Pipeline::Delta => ("delta_sram_tiled".to_owned(), false, None),
         Pipeline::Rope => ("rope_sincos".to_owned(), false, None),
-        Pipeline::Norm | Pipeline::GatedNorm | Pipeline::UnitNorm => {
+        Pipeline::Norm | Pipeline::LayerNorm | Pipeline::GatedNorm | Pipeline::UnitNorm => {
             ("norm_vec4".to_owned(), false, None)
         }
         Pipeline::GatedProduct => ("fused_gated_product".to_owned(), false, None),

@@ -80,8 +80,13 @@ pub enum Pipeline {
     LinearRowsF16,
     LinearPrefill,
     Norm,
+    LayerNorm,
+    Bias,
+    MediaFeature,
     Split,
     Rope,
+    VisionRope,
+    Mrope,
     Conv,
     Delta,
     GatedNorm,
@@ -177,8 +182,13 @@ impl Pipeline {
         Self::LinearRowsF16,
         Self::LinearPrefill,
         Self::Norm,
+        Self::LayerNorm,
+        Self::Bias,
+        Self::MediaFeature,
         Self::Split,
         Self::Rope,
+        Self::VisionRope,
+        Self::Mrope,
         Self::Conv,
         Self::Delta,
         Self::GatedNorm,
@@ -275,6 +285,7 @@ impl Pipeline {
             | Self::MoeRoute
             | Self::GreedyToken
             | Self::Norm
+            | Self::LayerNorm
             | Self::UnitNorm
             | Self::GatedNorm
             | Self::GroupedRmsNorm
@@ -291,7 +302,11 @@ impl Pipeline {
             | Self::LinearMatrix(_)
             | Self::ExpertMatrix(_)
             | Self::Split
+            | Self::Bias
+            | Self::MediaFeature
             | Self::Rope
+            | Self::VisionRope
+            | Self::Mrope
             | Self::Unary
             | Self::Binary
             | Self::GatedProduct
@@ -398,8 +413,13 @@ impl Pipeline {
             Self::LinearRowsF16 => "linear_rows_f16",
             Self::LinearPrefill => "linear_prefill",
             Self::Norm => "norm",
+            Self::LayerNorm => "layer_norm",
+            Self::Bias => "bias_add",
+            Self::MediaFeature => "media_feature",
             Self::Split => "split",
             Self::Rope => "rope",
+            Self::VisionRope => "vision_rope",
+            Self::Mrope => "mrope",
             Self::Conv => "conv",
             Self::Delta => "delta",
             Self::GatedNorm => "gated_norm",

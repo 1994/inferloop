@@ -17,6 +17,41 @@ kernel void rope(BUFFERS(RopeArgs), THREAD) {
     if(i1<p.head_dim) out[start+i1]=x[start+i1];
   }
 }
+// Half-head paired 2D axial rotary embedding reading per-row cos (`w`) and sin (`v`).
+kernel void vision_rope(BUFFERS(VisionRopeArgs), THREAD) {
+  uint half_head=p.head_dim/2, heads=p.width/p.head_dim, pairs_per_row=heads*half_head;
+  if(t>=pairs_per_row*s.rows) return;
+  uint row=t/pairs_per_row, rem=t%pairs_per_row, head=rem/half_head, pair=rem%half_head;
+  uint start=row*p.width+head*p.head_dim;
+  float c=w[row*p.head_dim+pair], sn=v[row*p.head_dim+pair];
+  float x0=x[start+pair], x1=x[start+pair+half_head];
+  out[start+pair]=x0*c-x1*sn;
+  out[start+pair+half_head]=x1*c+x0*sn;
+}
+// Three-axis multimodal rotary embedding: slot 1 (`w`) holds `[rows, 3]` u32 positions and
+// slot 2 (`v`) holds `[rotary_dim / 2]` u32 axis selectors (0=time, 1=height, 2=width).
+kernel void mrope(BUFFERS(MropeArgs), THREAD) {
+  uint half_head=(p.head_dim+1)/2, heads=p.width/p.head_dim, pairs_per_row=heads*half_head;
+  if(t>=pairs_per_row*s.rows) return;
+  uint row=t/pairs_per_row, rem=t%pairs_per_row, head=rem/half_head, pair=rem%half_head;
+  uint start=row*p.width+head*p.head_dim, halfdim=p.rotary_dim/2;
+  if(pair<halfdim) {
+    device const uint* pos3=reinterpret_cast<device const uint*>(w);
+    device const uint* axis_map=reinterpret_cast<device const uint*>(v);
+    uint axis=axis_map[pair];
+    float pos=float(pos3[row*3u+axis]);
+    float angle=pos/pow(p.theta,float(2*pair)/float(p.rotary_dim));
+    float c;
+    float sn=sincos(angle, c);
+    float x0=x[start+pair], x1=x[start+pair+halfdim];
+    out[start+pair]=x0*c-x1*sn;
+    out[start+pair+halfdim]=x1*c+x0*sn;
+  } else {
+    uint i0=p.rotary_dim+2*(pair-halfdim), i1=i0+1;
+    if(i0<p.head_dim) out[start+i0]=x[start+i0];
+    if(i1<p.head_dim) out[start+i1]=x[start+i1];
+  }
+}
 // KV pools store keys then values as `KV` elements (float or half); kernels accumulate in float.
 template<typename KV> kernel void kv_append(BUFFERS(KvAppendArgs), THREAD) {
   if(t>=p.kv_width*s.rows) return;

@@ -4,16 +4,20 @@
 //! token from each of several sequences (a decode batch). Every node launches once over all rows:
 //! kernels read each row's position, token and page-table offset from the row table, and
 //! recurrent kernels advance each run through the state its entry of the address table names.
+use super::dispatch_policy::RopeLaunch;
 use super::forward::{HeadRow, Readout};
 use super::hazards::Hazards;
+use super::vision::SequenceMedia;
 use super::{EncodedOp, MetalBackend};
-use crate::device::{MetalDevice, PassTimestamps};
+use crate::device::{Bindings, Bound, Dispatch, MetalDevice, PassTimestamps, Pipeline, RowTables};
 use infer_core::{Error, Result};
 use infer_executor::greedy_readout;
 use infer_ir::{
-    BackboneKind, ExecutionProgram, ExecutionTask, OutputReadout, PleNgram, StepPlan, TensorOp,
+    BackboneKind, ExecutionProgram, ExecutionTask, OutputReadout, PleNgram, StepPlan, TensorNode,
+    TensorOp,
 };
-use infer_kernel_api::abi::{RowInfo, RowSpan, RunInfo};
+use infer_kernel_api::abi::{MediaFeatureArgs, MropeArgs, RopeArgs, RowInfo, RowSpan, RunInfo};
+use infer_spi::media::mrope::ROTARY_AXES;
 use metal::{Buffer, MTLDispatchType, MTLResourceUsage, ResourceRef};
 use std::collections::VecDeque;
 use std::mem::take;
@@ -215,23 +219,13 @@ impl MetalBackend {
         for (index, (run, base)) in runs.iter().zip(&bases).enumerate() {
             let s = self.sequence(run.task.state)?;
             let committed = s.tokens.len();
-            let tokens = run
-                .task
-                .tokens
-                .delta(committed)?
-                .get(run.chunk.start - committed..run.chunk.end - committed)
-                .ok_or_else(|| Error::invariant("pass chunk outside the task's new tokens"))?;
-            for (position, token) in run.chunk.clone().zip(tokens) {
-                words.extend_from_slice(
-                    &RowInfo {
-                        position: super::u32_size(position)?,
-                        token: *token,
-                        pages: *base,
-                        run: super::u32_size(index)?,
-                    }
-                    .words(),
-                );
-            }
+            let rotary_offset = self
+                .executor
+                .backend
+                .media_rotary
+                .get(&run.task.state)
+                .copied();
+            push_run_rows(&mut words, run, committed, index, *base, rotary_offset)?;
             let rows = super::u32_size(run.chunk.len())?;
             run_words.extend_from_slice(&RunInfo { first_row, rows }.words());
             first_row += rows;
@@ -364,11 +358,6 @@ impl MetalBackend {
             let timestamp_ns = u64::try_from(self.executor.backend.origin.elapsed().as_nanos())
                 .unwrap_or(u64::MAX);
             let start = Instant::now();
-            let compute = pass.open(
-                command,
-                &tables.resident,
-                self.executor.backend.timer.time_node(index),
-            )?;
             let full = RowSpan {
                 rows,
                 first_row: 0,
@@ -385,27 +374,31 @@ impl MetalBackend {
                     },
                     runs: 1,
                 });
-            let encoded =
-                self.encode_node(compute, prepared, &tables, index, span, &mut pass.hazards)?;
+            let override_encoded = if runs.len() == 1
+                && self
+                    .executor
+                    .backend
+                    .media_states
+                    .contains_key(&runs[0].task.state)
+            {
+                self.try_encode_media_override(command, &mut pass, node, &tables, span, runs)?
+            } else {
+                None
+            };
+            let encoded = if let Some(count) = override_encoded {
+                count
+            } else {
+                let compute = pass.open(
+                    command,
+                    &tables.resident,
+                    self.executor.backend.timer.time_node(index),
+                )?;
+                self.encode_node(compute, prepared, &tables, index, span, &mut pass.hazards)?
+            };
             self.executor.backend.timer.encoded(index, encoded);
             dispatches += encoded;
-            if let Some(probes) = &probes
-                && let Some(layer) = self.executor.probes.layers().get(&node.id)
-            {
-                pass.close();
-                for (row, position) in runs[0].chunk.clone().enumerate() {
-                    MetalDevice::copy_range(
-                        command,
-                        &self.executor.backend.scratch
-                            [self.executor.backend.slots[&node.outputs[0]]],
-                        row * self.executor.model.hidden_size,
-                        probes,
-                        (position * self.executor.model.mixers.len() + layer)
-                            * self.executor.model.hidden_size,
-                        self.executor.model.hidden_size,
-                    )?;
-                }
-            }
+            self.maybe_inject_embeddings(command, &mut pass, single, node, runs)?;
+            self.copy_layer_probe(command, &mut pass, probes.as_ref(), node, runs)?;
             let elapsed_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
             record_pass_traces(
                 &mut self.executor.backend.traces,
@@ -424,6 +417,206 @@ impl MetalBackend {
         self.executor.backend.hazards = take(&mut pass.hazards);
         self.encode_readouts(command, runs, logits)?;
         Ok(dispatches)
+    }
+
+    fn maybe_inject_embeddings(
+        &self,
+        command: &metal::CommandBufferRef,
+        pass: &mut NodePasses<'_>,
+        single: bool,
+        node: &TensorNode,
+        runs: &[PassRun<'_>],
+    ) -> Result<()> {
+        if single
+            && matches!(node.op, TensorOp::Embedding)
+            && let Some(media) = self.executor.backend.media_states.get(&runs[0].task.state)
+        {
+            pass.close();
+            let embed_out =
+                &self.executor.backend.scratch[self.executor.backend.slots[&node.outputs[0]]];
+            media.inject_embeddings(command, runs[0].chunk.clone(), embed_out)?;
+        }
+        Ok(())
+    }
+
+    fn copy_layer_probe(
+        &self,
+        command: &metal::CommandBufferRef,
+        pass: &mut NodePasses<'_>,
+        probes: Option<&Buffer>,
+        node: &TensorNode,
+        runs: &[PassRun<'_>],
+    ) -> Result<()> {
+        if let Some(probes) = probes
+            && let Some(layer) = self.executor.probes.layers().get(&node.id)
+        {
+            pass.close();
+            for (row, position) in runs[0].chunk.clone().enumerate() {
+                MetalDevice::copy_range(
+                    command,
+                    &self.executor.backend.scratch[self.executor.backend.slots[&node.outputs[0]]],
+                    row * self.executor.model.hidden_size,
+                    probes,
+                    (position * self.executor.model.mixers.len() + layer)
+                        * self.executor.model.hidden_size,
+                    self.executor.model.hidden_size,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn try_encode_media_override<'a>(
+        &self,
+        command: &'a metal::CommandBufferRef,
+        pass: &mut NodePasses<'a>,
+        node: &TensorNode,
+        tables: &PassTables,
+        span: RowSpan,
+        runs: &[PassRun<'_>],
+    ) -> Result<Option<usize>> {
+        let Some(media) = self.executor.backend.media_states.get(&runs[0].task.state) else {
+            return Ok(None);
+        };
+        if let TensorOp::MediaFeature { index: level } = node.op
+            && self.encode_media_feature(command, pass, media, level, node, tables, span, runs)?
+        {
+            return Ok(Some(1));
+        }
+        if let TensorOp::Rope {
+            head_dim,
+            rotary_dim,
+            theta,
+            ..
+        } = node.op
+            && self.encode_mrope_node(
+                command,
+                pass,
+                media,
+                (head_dim, rotary_dim, theta),
+                node,
+                tables,
+                span,
+                runs,
+            )?
+        {
+            return Ok(Some(1));
+        }
+        Ok(None)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Encodes one active deepstack MediaFeature residual override with explicit barriers"
+    )]
+    fn encode_media_feature<'a>(
+        &self,
+        command: &'a metal::CommandBufferRef,
+        pass: &mut NodePasses<'a>,
+        media: &SequenceMedia,
+        level: usize,
+        node: &TensorNode,
+        tables: &PassTables,
+        span: RowSpan,
+        runs: &[PassRun<'_>],
+    ) -> Result<bool> {
+        pass.close();
+        let Some(feat_buf) =
+            media.stage_feature(&self.executor.device, command, level, runs[0].chunk.clone())?
+        else {
+            return Ok(false);
+        };
+        let width = self.executor.model.hidden_size;
+        let args = MediaFeatureArgs {
+            width: super::u32_size(width)?,
+            active: 1,
+        };
+        let dispatch = Dispatch::new(Pipeline::MediaFeature, &args.words(), width)?;
+        let x = &self.executor.backend.scratch[self.executor.backend.slots[&node.inputs[0]]];
+        let out = &self.executor.backend.scratch[self.executor.backend.slots[&node.outputs[0]]];
+        let compute = pass.open(command, &tables.resident, None)?;
+        self.executor.device.encode(
+            compute,
+            &dispatch,
+            &Bindings {
+                inputs: &[x, &feat_buf],
+                state: Bound::whole(&self.executor.backend.dummy),
+                output: out,
+                dummy: &self.executor.backend.dummy,
+                tables: pass_row_tables(tables),
+            },
+            span,
+        )?;
+        pass.close();
+        Ok(true)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Stages the chunk's 3-axis MRoPE coordinates and encodes Pipeline::Mrope"
+    )]
+    fn encode_mrope_node<'a>(
+        &self,
+        command: &'a metal::CommandBufferRef,
+        pass: &mut NodePasses<'a>,
+        media: &SequenceMedia,
+        rope: (usize, usize, f64),
+        node: &TensorNode,
+        tables: &PassTables,
+        span: RowSpan,
+        runs: &[PassRun<'_>],
+    ) -> Result<bool> {
+        let (Some(axes), Some(pos3)) = (
+            self.executor.backend.mrope_axes.as_ref(),
+            media.mrope_positions.as_ref(),
+        ) else {
+            return Ok(false);
+        };
+        let (head_dim, rotary_dim, theta) = rope;
+        let width = self.executor.specs[&node.outputs[0]].elements()?;
+        let args = MropeArgs {
+            width: super::u32_size(width)?,
+            head_dim: super::u32_size(head_dim)?,
+            rotary_dim: super::u32_size(rotary_dim)?,
+            theta: narrow_theta(theta),
+        };
+        let launch = RopeLaunch::select(&RopeArgs {
+            width: args.width,
+            head_dim: args.head_dim,
+            rotary_dim: args.rotary_dim,
+            theta: args.theta,
+        })?;
+        let dispatch = Dispatch::new(Pipeline::Mrope, &args.words(), launch.items as usize)?;
+        let x = &self.executor.backend.scratch[self.executor.backend.slots[&node.inputs[0]]];
+        let out = &self.executor.backend.scratch[self.executor.backend.slots[&node.outputs[0]]];
+        let pos_words = runs[0].chunk.len() * ROTARY_AXES;
+        let pos_offset = (runs[0].chunk.start * ROTARY_AXES * size_of::<u32>()) as u64;
+        let chunk_pos = self.executor.device.zeros(pos_words)?;
+        pass.close();
+        let copy = command.new_blit_command_encoder();
+        copy.copy_from_buffer(
+            pos3,
+            pos_offset,
+            &chunk_pos,
+            0,
+            (pos_words * size_of::<u32>()) as u64,
+        );
+        copy.end_encoding();
+        let compute = pass.open(command, &tables.resident, None)?;
+        self.executor.device.encode(
+            compute,
+            &dispatch,
+            &Bindings {
+                inputs: &[x, &chunk_pos, axes],
+                state: Bound::whole(&self.executor.backend.dummy),
+                output: out,
+                dummy: &self.executor.backend.dummy,
+                tables: pass_row_tables(tables),
+            },
+            span,
+        )?;
+        pass.close();
+        Ok(true)
     }
 
     /// Reads back each run's rows of the pass, in pass row order.
@@ -543,4 +736,68 @@ fn open_compute<'a>(
         encoder.use_resources(&resources, MTLResourceUsage::Read | MTLResourceUsage::Write);
     }
     Ok(encoder)
+}
+
+const fn map_rotary_position(position: usize, offset: Option<(usize, usize)>) -> usize {
+    match offset {
+        Some((prompt_len, next_rotary)) if position >= prompt_len => {
+            next_rotary + (position - prompt_len)
+        }
+        _ => position,
+    }
+}
+
+fn push_run_rows(
+    words: &mut Vec<u32>,
+    run: &PassRun<'_>,
+    committed: usize,
+    run_index: usize,
+    base: u32,
+    rotary_offset: Option<(usize, usize)>,
+) -> Result<()> {
+    let tokens = run
+        .task
+        .tokens
+        .delta(committed)?
+        .get(run.chunk.start - committed..run.chunk.end - committed)
+        .ok_or_else(|| Error::invariant("pass chunk outside the task's new tokens"))?;
+    let run_id = super::u32_size(run_index)?;
+    for (position, token) in run.chunk.clone().zip(tokens) {
+        let mapped_pos = map_rotary_position(position, rotary_offset);
+        words.extend_from_slice(
+            &RowInfo {
+                position: super::u32_size(mapped_pos)?,
+                token: *token,
+                pages: base,
+                run: run_id,
+            }
+            .words(),
+        );
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "RoPE kernels compute in F32; the F64 base is rounded once at dispatch"
+)]
+const fn narrow_theta(theta: f64) -> f32 {
+    theta as f32
+}
+
+fn pass_row_tables(tables: &PassTables) -> RowTables<'_> {
+    RowTables {
+        pages: Bound {
+            buffer: &tables.pages,
+            offset: tables.pages_offset,
+        },
+        rows: Bound {
+            buffer: &tables.tables,
+            offset: tables.rows,
+        },
+        runs: Bound {
+            buffer: &tables.tables,
+            offset: tables.runs,
+        },
+    }
 }

@@ -57,5 +57,6 @@ inline float group_sum(float value, threadgroup float* partials, uint sg, uint l
 inline float activate(uint function, float value) {
   return function==INFER_UNARY_SILU ? infer_silu(value)
        : function==INFER_UNARY_GELU_TANH ? infer_gelu_tanh(value)
+       : function==INFER_UNARY_GELU_ERF ? infer_gelu_erf(value)
        : infer_sigmoid(value);
 }

@@ -1,7 +1,8 @@
 //! Multi-token prediction (MTP) draft loading and speculative propose/verify execution on Metal.
 use super::forward::{linear, norm_groups};
 use super::loading::{
-    ResidentWeights, affine_blocks, resident_size, storage_encoding, upload_bytes, upload_weight,
+    BackendAttachments, ResidentWeights, affine_blocks, resident_size, storage_encoding,
+    upload_bytes, upload_weight,
 };
 use super::pass::{PassRun, PassTables};
 use super::{MetalBackend, MetalConfig, MetalTicket, u32_size};
@@ -302,9 +303,8 @@ impl MetalMtpDraft {
             draft_graph,
             gpu.clone(),
             draft_weights,
-            None,
             draft_config,
-            None,
+            BackendAttachments::default(),
         )?;
         let resident_bytes = fusion
             .weight_bytes

@@ -137,6 +137,35 @@ parameter_blocks! {
         offset: f32,
         encodings: u32,
     }
+    /// Affine layer normalization over a `width`-wide row, using scale slot 1 and bias slot 2.
+    LayerNormArgs {
+        width: u32,
+        epsilon: f32,
+        encodings: u32,
+    }
+    /// Per-column bias addition (`out[t] = x[t] + bias[t % width]`) using bias slot 1.
+    BiasArgs {
+        width: u32,
+        encodings: u32,
+    }
+    /// Optional residual addition of externally encoded media features (`active != 0`).
+    MediaFeatureArgs {
+        width: u32,
+        active: u32,
+    }
+    /// Half-head paired 2D axial rotary embedding reading per-row `cos` (slot 1) and `sin` (slot 2).
+    VisionRopeArgs {
+        width: u32,
+        head_dim: u32,
+    }
+    /// Three-axis multimodal rotary embedding reading `[t, h, w]` positions (slot 1) and per-pair
+    /// axis indices (slot 2).
+    MropeArgs {
+        width: u32,
+        head_dim: u32,
+        rotary_dim: u32,
+        theta: f32,
+    }
     /// One output of a head-interleaved split: `part_width` values per head at `offset` within
     /// each `source_width`-wide head group; the output row holds `width` values.
     SplitArgs {
@@ -601,9 +630,10 @@ pub enum UnaryFunction {
     Silu,
     Sigmoid,
     GeluTanh,
+    GeluErf,
 }
 impl UnaryFunction {
-    const ALL: [Self; 3] = [Self::Silu, Self::Sigmoid, Self::GeluTanh];
+    const ALL: [Self; 4] = [Self::Silu, Self::Sigmoid, Self::GeluTanh, Self::GeluErf];
     /// The function code kernels compare against.
     #[must_use]
     pub const fn code(self) -> u32 {
@@ -614,6 +644,7 @@ impl UnaryFunction {
             Self::Silu => "INFER_UNARY_SILU",
             Self::Sigmoid => "INFER_UNARY_SIGMOID",
             Self::GeluTanh => "INFER_UNARY_GELU_TANH",
+            Self::GeluErf => "INFER_UNARY_GELU_ERF",
         }
     }
 }
