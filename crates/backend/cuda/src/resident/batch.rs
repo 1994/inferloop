@@ -1882,7 +1882,7 @@ impl BatchBuilder<'_> {
         }
         if let Some(until) = mlp.record_multi_linear(
             scope,
-            (index, &self.graph.nodes),
+            index,
             arena,
             self.weights,
             self.nvfp4,

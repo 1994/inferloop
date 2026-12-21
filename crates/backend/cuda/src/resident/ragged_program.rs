@@ -1396,14 +1396,9 @@ impl CaptureContext<'_> {
             return Ok(true);
         }
         let active_rows = Some(self.descriptors.active_rows()?);
-        if let Some(until) = mlp.record_multi_linear(
-            scope,
-            (index, &self.graph.nodes),
-            arena,
-            self.weights,
-            self.nvfp4,
-            active_rows,
-        )? {
+        if let Some(until) =
+            mlp.record_multi_linear(scope, index, arena, self.weights, self.nvfp4, active_rows)?
+        {
             self.delegated.clear_narrow_cache();
             *skip_through = Some(until);
             return Ok(true);
