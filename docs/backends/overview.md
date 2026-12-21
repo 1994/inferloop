@@ -44,7 +44,7 @@ Runtime 通过静态的 `BackendProvider` 协调资源与 ticket。设备 buffer
 
 加载期的实现选择也按 cell 判定。以 CUDA 注意力 prefill 为例：tuning 链的每一级都对照下一级测过，每个节点因此得到一架按偏好排序的“资格梯”（如 FlashInfer → 向量合并 → 向量 → 共享 KV → 精确 SIMT → canonical paged prefill），最后一级是任何节点都能跑的 canonical 实现：它读取所有分页 KV 编码，在 F32 中计算，同时服务 BF16 与 FP16 两种激活 profile。加载时先丢掉梯顶上不能运行的 cell（制品未构建、架构不符或模块加载失败），再只加载梯顶 cell 的模块；模块加载失败记作制品不可用，节点退到梯上下一级。回退只会落在该节点测过的实现或 canonical 实现上，也不会让读 BF16 KV 的节点落到只读 FP8 KV 的 kernel。
 
-注意力的每个阶段都有 cell：除 prefill 外，分页 split-KV decode 读所有分页 KV 编码；grouped verify 只接受固定的验证 lane 数，且每个 KV 头对应的查询头数不超过一个 lane 在叠放 scratch 中的行数。带几何的解析（`KernelCatalog::resolve`）因此把其它宽度或更大的分组报为 Unsupported 并给出原因；decode 与 verify 的 lowering 尚未读取这些 cell。
+注意力的每个阶段都有 cell：除 prefill 外，分页 split-KV decode 读所有分页 KV 编码；grouped verify 只接受固定的验证 lane 数，且每个 KV 头对应的查询头数不超过一个 lane 在叠放 scratch 中的行数。带几何的解析（`KernelCatalog::resolve`）因此把其它宽度或更大的分组报为 Unsupported 并给出原因；decode 与 verify 的 lowering 尚未读取这些 cell。lane 批量 decode 的 cell 内，同一序列有多个候选 lane、且一个 KV 头上的“候选 × 查询组”行数不超过 64 时（head 宽 128 或 256，KV 为 BF16、FP8 或 NVFP4），合约谓词选择叠放张量核变体：每个 CTA 处理一个 (KV 头, split, 序列)，partials 按每查询头一行写出，split 数按该图自己的宽度取。
 
 cell 在声明里写出它在激活 arena 之外分配的 scratch（`ScratchFormula`），准入按这份公式报价：FlashInfer workspace 的尺寸校验用同一公式，decode workspace 是否分配 verify partials 也读 verify cell 的几何。FlashInfer prefill 声明一块由程序内所有层共享的 16 位 staging：按最宽节点计 Q/O 行、按每个缓存 token 计 K/V，加固定的描述字；split-KV decode 与分组 verify 声明 F32 partials，每种 `(query_heads, head_dim)` 一份，行数取每查询头与每 KV 头两种布局中的较大者，分区数取与设备无关的上限。`ScratchPlan` 汇总一个程序派发的 (cell, 形状)，按各公式的共享方式计价；verify 几何不接受的分组（每 KV 头的查询头超过一个 lane 的叠放行）不分配也不计价。准入代码不得自行写出分区与行数的上限，`tools/check/layout.py` 检查这一点。
 
