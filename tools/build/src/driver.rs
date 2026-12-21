@@ -1,5 +1,6 @@
 //! High-level build driver for `local-build`, `build`, `check-env`, and `plan`.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
@@ -13,6 +14,26 @@ use crate::plan::{BACKEND_CUDA, BACKEND_METAL, Plan};
 const DEFAULT_PACKAGE: &str = "infer-cli";
 const MIN_CUDA_SM: u32 = 75;
 const MAX_CUDA_SM: u32 = 999;
+const LOGGED_INHERITED_ENV_VARS: &[&str] = &[
+    "CUDA_HOME",
+    "CUDA_TOOLKIT_PATH",
+    "CUDA_PATH",
+    "CUDA_NVCC",
+    "CUDA_TOOLKIT_TARGET_DIR",
+    "CUDAHOSTCXX",
+    "INFER_CUDA_HOST_COMPILER",
+    "INFER_CUDA_BUILD_PRESET",
+    "INFER_CUDA_ARCH",
+    "INFER_NVCC_LAUNCHER",
+    "CONDA_PREFIX",
+    "BINDGEN_EXTRA_CLANG_ARGS",
+    "LIBCLANG_PATH",
+    "RUSTFLAGS",
+    "CARGO_TARGET_DIR",
+    "CARGO_BUILD_JOBS",
+    "SDKROOT",
+    "CARGO_ZIGBUILD_ZIG_PATH",
+];
 
 /// Target GPU architecture selection for CUDA fatbin builds.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -441,7 +462,7 @@ pub fn run_local_build(options: &LocalBuildOptions) -> Result<(), String> {
     let probe = SystemProbe;
     let host = rust_host(&probe)?;
     let (invocation, checks) = prepare_local_invocation(options, &host, &probe)?;
-    execute_build(&invocation, &checks, options.dry_run)
+    execute_build(&invocation, &checks, options.dry_run, &probe)
 }
 
 /// Runs `build` on the live system.
@@ -453,7 +474,7 @@ pub fn run_target_build(options: &TargetBuildOptions) -> Result<(), String> {
     let probe = SystemProbe;
     let host = rust_host(&probe)?;
     let (invocation, checks) = prepare_target_invocation(options, &host, &probe)?;
-    execute_build(&invocation, &checks, options.dry_run)
+    execute_build(&invocation, &checks, options.dry_run, &probe)
 }
 
 /// Runs `check-env` and prints a structured host toolchain diagnostic report.
@@ -592,25 +613,38 @@ fn downgrade_optional_zig(entry: CheckEntry) -> CheckEntry {
     }
 }
 
+pub(crate) fn effective_build_env(
+    injected: &[(String, String)],
+    probe: &dyn Probe,
+) -> Vec<(String, String)> {
+    let mut merged = BTreeMap::new();
+    for key in LOGGED_INHERITED_ENV_VARS {
+        if let Some(value) = probe.env(key) {
+            merged.insert((*key).to_owned(), value);
+        }
+    }
+    for (key, value) in injected {
+        merged.insert(key.clone(), value.clone());
+    }
+    merged.into_iter().collect()
+}
+
 fn execute_build(
     invocation: &CargoInvocation,
     checks: &[CheckEntry],
     dry_run: bool,
+    probe: &dyn Probe,
 ) -> Result<(), String> {
     println!("infer-build: {}", invocation.summary);
     for entry in checks {
-        if matches!(
-            entry.severity,
-            CheckSeverity::Auto | CheckSeverity::Warn | CheckSeverity::Error
-        ) {
-            print_check_entry(entry);
-        }
+        print_check_entry(entry);
+    }
+    let env_label = if dry_run { "dry-run env:" } else { "env:" };
+    println!("{env_label}");
+    for (key, value) in effective_build_env(&invocation.env, probe) {
+        println!("  {key}={value}");
     }
     if dry_run {
-        println!("dry-run env:");
-        for (key, value) in &invocation.env {
-            println!("  {key}={value}");
-        }
         println!(
             "dry-run cmd: {} {}",
             invocation.program,

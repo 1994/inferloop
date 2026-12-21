@@ -474,3 +474,40 @@ fn target_build_linux_cross_arch_cuda_uses_zigbuild_and_host_cuda() {
         Some("sm_90a")
     );
 }
+
+#[test]
+fn effective_build_env_merges_allowlisted_vars_and_excludes_secrets() {
+    let mut probe = DriverProbe::default();
+    probe
+        .envs
+        .insert("CUDA_HOME".to_owned(), "/old/cuda".to_owned());
+    probe
+        .envs
+        .insert("RUSTFLAGS".to_owned(), "-C target-cpu=native".to_owned());
+    probe
+        .envs
+        .insert("API_SECRET".to_owned(), "do-not-print".to_owned());
+    probe
+        .envs
+        .insert("GITHUB_TOKEN".to_owned(), "ghp_secret".to_owned());
+
+    let injected = vec![
+        ("CUDA_HOME".to_owned(), "/opt/cuda".to_owned()),
+        ("INFER_PACKAGE_BUILD".to_owned(), "1".to_owned()),
+    ];
+    let merged: BTreeMap<_, _> = effective_build_env(&injected, &probe).into_iter().collect();
+    assert_eq!(
+        merged.get("CUDA_HOME").map(String::as_str),
+        Some("/opt/cuda")
+    );
+    assert_eq!(
+        merged.get("RUSTFLAGS").map(String::as_str),
+        Some("-C target-cpu=native")
+    );
+    assert_eq!(
+        merged.get("INFER_PACKAGE_BUILD").map(String::as_str),
+        Some("1")
+    );
+    assert!(!merged.contains_key("API_SECRET"));
+    assert!(!merged.contains_key("GITHUB_TOKEN"));
+}
