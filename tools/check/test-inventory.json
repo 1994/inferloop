@@ -27,7 +27,7 @@
     "backend/executor": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 19,
+      "src_near": 22,
       "tests": 0
     },
     "backend/kernel-api": {
@@ -301,11 +301,11 @@
     }
   ],
   "totals": {
-    "all": 2194,
+    "all": 2197,
     "benches": 0,
-    "src": 1616,
+    "src": 1619,
     "src_inline": 0,
-    "src_near": 1616,
+    "src_near": 1619,
     "tests": 578
   }
 }

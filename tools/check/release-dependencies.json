@@ -55,7 +55,7 @@
      "3.0.10"
     ]
    },
-   "edges": 882,
+   "edges": 883,
    "features": [
     "cuda"
    ],
@@ -64,7 +64,7 @@
   },
   {
    "backend": "metal",
-   "crates": 323,
+   "crates": 324,
    "duplicates": {
     "base64": [
      "0.13.1",
@@ -121,12 +121,12 @@
      "3.0.10"
     ]
    },
-   "edges": 898,
+   "edges": 902,
    "features": [],
    "name": "macos-metal",
    "target": "aarch64-apple-darwin"
   }
  ],
- "lockfile_sha256": "d64fc3212a7a138adc1147ccf23b4a490f53942cc8e1096712efebdd9cf6c932",
+ "lockfile_sha256": "ff36400c4c855478755af0884863fe984225aeae6fe3e73891065ba6ef108f11",
  "schema": 1
 }
