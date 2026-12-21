@@ -138,6 +138,12 @@ const DRAFT_HOME_GRAPH_BYTES: u64 = 8 * MIB as u64;
 pub(super) const POOLED_GRAPH_OVERHEAD_CAP: u64 = 2 * 1024 * MIB as u64;
 /// Fixed graphs per pooled component beyond narrow rungs (decode/verify pool + prompt worker).
 const BASE_POOLED_GRAPHS: u64 = 2;
+/// One decode graph per private sequence program.
+const BASE_PRIVATE_GRAPHS: u64 = 1;
+/// Each captured prompt width builds two CUDA graphs (`prefill` and `prefill_last`).
+const PROMPT_GRAPHS_PER_WIDTH: u64 = 2;
+/// Identity block tables allocated per private sequence when a draft program is bound.
+const IDENTITY_TABLES_WITH_DRAFT: u64 = 2;
 
 /// Exact storage price for one immutable program geometry.
 #[derive(Clone, Copy, Default)]
@@ -239,9 +245,24 @@ impl LoadedModel {
         let hidden = self.model.hidden_size;
         let vocabulary = self.model.vocab_size;
         let profile = self.device().profile()?;
+        let target_geometry = ProgramGeometry::new(&self.weights, private_verification);
+        let draft_geometry = self
+            .draft
+            .as_ref()
+            .map(|draft| ProgramGeometry::new(&draft.weights, true));
         let mut price = SequencePrice {
-            fixed: profile.graph_headroom_bytes(),
-            per_token: F32,
+            fixed: private_graph_headroom_bytes(
+                profile,
+                self.graph.nodes.len(),
+                self.draft.as_ref().map(|draft| draft.graph.nodes.len()),
+                target_geometry,
+                draft_geometry,
+            )?,
+            per_token: if self.draft.is_some() {
+                mul(F32, IDENTITY_TABLES_WITH_DRAFT)?
+            } else {
+                F32
+            },
             per_page: 0,
         };
         price = price.combine(program_price(
@@ -250,10 +271,10 @@ impl LoadedModel {
             &self.weights,
             (hidden, vocabulary),
             readout,
-            ProgramGeometry::new(&self.weights, private_verification),
+            target_geometry,
             profile,
         )?)?;
-        if let Some(draft) = &self.draft {
+        if let (Some(draft), Some(geometry)) = (&self.draft, draft_geometry) {
             // Draft priming retains a prefill arena and always captures private verification.
             price = price.combine(program_price(
                 &draft.state_recipe,
@@ -261,7 +282,7 @@ impl LoadedModel {
                 &draft.weights,
                 (hidden, vocabulary),
                 readout,
-                ProgramGeometry::new(&draft.weights, true),
+                geometry,
                 profile,
             )?)?;
         }
@@ -666,6 +687,35 @@ pub(super) fn pooled_graph_headroom_bytes(
         extra = add(extra, mul(width as u64, DRAFT_HOME_GRAPH_BYTES)?)?;
     }
     add(base, extra.min(POOLED_GRAPH_OVERHEAD_CAP))
+}
+
+/// Estimate private sequence CUDA graph driver storage alongside tensor quotes so admission
+/// prices the captured decode, optional verification, and prompt graphs within the same cap as
+/// [`pooled_graph_headroom_bytes`].
+pub(super) fn private_graph_headroom_bytes(
+    profile: &DeviceProfile,
+    target_nodes: usize,
+    draft_nodes: Option<usize>,
+    target: ProgramGeometry,
+    draft: Option<ProgramGeometry>,
+) -> Result<u64> {
+    let program_graphs = |nodes: usize, geometry: ProgramGeometry| -> Result<u64> {
+        let count = BASE_PRIVATE_GRAPHS
+            .saturating_add(u64::from(geometry.verification > 1))
+            .saturating_add(
+                (geometry.prompt_widths().len() as u64).saturating_mul(PROMPT_GRAPHS_PER_WIDTH),
+            );
+        let per_graph = add(GRAPH_FIXED_BYTES, mul(nodes as u64, BYTES_PER_GRAPH_NODE)?)?;
+        mul(count, per_graph)
+    };
+    let mut extra = program_graphs(target_nodes, target)?;
+    if let (Some(nodes), Some(geometry)) = (draft_nodes, draft) {
+        extra = add(extra, program_graphs(nodes, geometry)?)?;
+    }
+    add(
+        profile.graph_headroom_bytes(),
+        extra.min(POOLED_GRAPH_OVERHEAD_CAP),
+    )
 }
 
 /// Check that a zero-KV pooled serving quote fits within both the VRAM envelope and the device activation arena budget.

@@ -1,6 +1,6 @@
 use super::super::prefix::*;
 use crate::executor::prefix_state::ProgramSnapshot;
-use infer_core::Result;
+use infer_core::{Error, ErrorCode, Fault, Result};
 use infer_state::cache::{PrefixReuse, SnapshotScan};
 use std::convert::Infallible;
 use std::result::Result as StdResult;
@@ -75,4 +75,43 @@ fn insert_deduplicates_and_evicts_by_capacity() {
     assert_eq!(cache.matched_tokens(&[1], 1), 0);
     assert_eq!(cache.publish(entry(&[9], 21)).unwrap().len(), 1);
     assert_eq!((cache.len(), cache.cached_tokens()), (2, 2));
+}
+
+#[test]
+fn best_effort_prefix_demote_drops_capacity_oom_and_propagates_backend_fault() {
+    assert!(classify_best_effort_prefix_error(&Error::new(
+        ErrorCode::Capacity,
+        "pool full",
+    )));
+    assert!(!classify_best_effort_prefix_error(&Error::new(
+        ErrorCode::Backend,
+        "device lost",
+    )));
+    assert!(!classify_best_effort_prefix_error(&Error::new(
+        ErrorCode::Invariant,
+        "corrupt metadata",
+    )));
+
+    let mut cleaned = false;
+    let oom = Error::from_fault(Fault::DeviceOutOfMemory {
+        requested: Some(1 << 20),
+        driver: "CUDA_ERROR_OUT_OF_MEMORY".to_owned(),
+    });
+    let dropped: Option<u32> = handle_demote_result(Err(oom), |_| {
+        cleaned = true;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(dropped, None);
+    assert!(cleaned);
+
+    let mut fault_cleaned = false;
+    let err =
+        handle_demote_result::<u32>(Err(Error::new(ErrorCode::Backend, "device lost")), |_| {
+            fault_cleaned = true;
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Backend);
+    assert!(!fault_cleaned);
 }

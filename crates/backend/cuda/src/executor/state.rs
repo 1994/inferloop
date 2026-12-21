@@ -275,8 +275,20 @@ impl CudaExecutor {
             self.loaded.sequence_pooled(capacity)
         })?;
         let speculation = if allow_speculation {
-            self.allocate_with_barrier(self.loaded.draft(capacity))?
-                .map(|program| super::Speculation::new(program, self.loaded.mtp_depth()))
+            match self.loaded.draft(capacity) {
+                Ok(draft) => {
+                    draft.map(|program| super::Speculation::new(program, self.loaded.mtp_depth()))
+                }
+                Err(error) => {
+                    // Release the target program's VRAM before the reclaim barrier so an OOM
+                    // during draft allocation frees it immediately.
+                    drop(program);
+                    if let Err(drain_error) = self.loaded.device().reclaim_barrier() {
+                        self.fatal = Some(drain_error);
+                    }
+                    return Err(error);
+                }
+            }
         } else {
             None
         };

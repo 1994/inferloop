@@ -307,7 +307,7 @@ impl CudaExecutor {
         let result = self.run_grouped(tasks, &mut snapshots).await;
         let device = self.loaded.device();
         let published = snapshots.into_iter().try_for_each(|pending| {
-            if pending.coalesce_pin {
+            let outcome = if pending.coalesce_pin {
                 self.prefix.publish_pinned_for_session(
                     device,
                     self.slots.as_mut(),
@@ -321,6 +321,17 @@ impl CudaExecutor {
                     pending.snapshot,
                     pending.session,
                 )
+            };
+            match outcome {
+                Err(error) if prefix::classify_best_effort_prefix_error(&error) => {
+                    tracing::warn!(
+                        target: "infer::cuda",
+                        %error,
+                        "prefix snapshot publication skipped due to capacity; keeping completed step output"
+                    );
+                    Ok(())
+                }
+                other => other,
             }
         });
         let result = result.and_then(|outputs| published.map(|()| outputs));
