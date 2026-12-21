@@ -563,7 +563,7 @@ fn record(
 /// # Errors
 /// As [`pad_heads`].
 pub fn pad_package(package: &mut QuantizedPackage, options: &LoadOptions) -> Result<HeadPadding> {
-    let drafted = options.mtp_depth > 0 || package.dflash2.is_some();
+    let drafted = options.mtp_depth > 0 || package.block_draft_width().is_some();
     let multimodal = !package
         .imported
         .model

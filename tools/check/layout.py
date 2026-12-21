@@ -69,7 +69,7 @@ MODEL_NAME_PATTERN = re.compile(
 )
 MODEL_NAME_LAYERS = ("crates/backend", "crates/engine")
 MODEL_NAME_COUNTS = {
-    "crates/backend/cuda/src": 188,
+    "crates/backend/cuda/src": 164,
     "crates/backend/cuda-cutile/src": 46,
     "crates/backend/cuda-kernels/src": 60,
     "crates/backend/metal/src": 0,
@@ -87,9 +87,7 @@ DFLASH2_HOME = "resident/dflash2/"
 # A path into the module, also through a braced or aliased import of it.
 DFLASH2_REACH = re.compile(r"\bdflash2::|\b(?:resident|super)::(?:\{[^}]*\b)?dflash2\b")
 DFLASH2_ENTRY = {"executor/drafter.rs"}
-DFLASH2_IMPORTERS = {
-    "loading/mod.rs",
-}
+DFLASH2_IMPORTERS = set()
 # A new fusion is declared once in the shared IR (`FusedRun`) or the compiler (`FusionRule`) and the
 # backend only records it; hand-written structural matching in CUDA capture does not grow. Each
 # dispatcher tries only the listed hand-written matchers (recorders that ask `FusedRun::at` for a

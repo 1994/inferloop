@@ -7,6 +7,7 @@ mod capabilities;
 mod checkpoint;
 mod compaction;
 mod drafter;
+pub(crate) use drafter::LoadedBlockDraft;
 mod drafting;
 mod execution;
 mod owner;

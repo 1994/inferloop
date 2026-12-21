@@ -316,6 +316,15 @@ impl QuantizedPackage {
         self.dflash2.is_some()
     }
 
+    /// Verification block width declared by an attached block draft, or `None` when no separate
+    /// block draft is attached.
+    #[must_use]
+    pub fn block_draft_width(&self) -> Option<usize> {
+        self.dflash2
+            .as_ref()
+            .map(|draft| draft.config.dflash_config.block_size)
+    }
+
     /// The KV storage this package declares: its checkpoint's KV scheme, or the format's own
     /// convention (a GGUF file's half precision); `None` when it declares none.
     ///

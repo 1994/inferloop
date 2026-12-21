@@ -7,13 +7,15 @@ use crate::{
     device::CudaDevice,
     loading::LoadedModel,
     resident::{
-        dflash2::{Cursor, Engine, HostRingSnapshot, RingSnapshot, VerifiedRows},
+        ProgramWeights,
+        dflash2::{Cursor, DraftWeights, Engine, HostRingSnapshot, RingSnapshot, VerifiedRows},
         planning::draft_quote::DraftQuote,
         slot_batch::SlotPool,
     },
 };
 use infer_core::{Error, Fault, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask, TaskOutput};
+use infer_models::QuantizedPackage;
 use infer_speculation::{DraftPooling, ProposalGate};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -28,6 +30,43 @@ pub(super) type HostDraftRingSnapshot = HostRingSnapshot;
 pub(super) type DraftVerifiedRows = VerifiedRows;
 /// Resident block-draft engine handle kept behind [`Drafter`].
 pub(super) type DraftModelEngine = Engine;
+
+/// Resident block-draft weights kept opaque outside the draft entry point.
+pub(crate) struct LoadedBlockDraft(Arc<DraftWeights>);
+
+impl LoadedBlockDraft {
+    /// Upload and bind the attached block draft against `weights`, returning `None` if absent.
+    ///
+    /// # Errors
+    /// Propagates weight upload or draft validation errors.
+    pub(crate) fn load(
+        device: &CudaDevice,
+        package: &mut QuantizedPackage,
+        weights: &ProgramWeights,
+    ) -> Result<Option<Self>> {
+        if package.block_draft_width().is_none() {
+            return Ok(None);
+        }
+        let draft = DraftWeights::load(device, package, weights)?;
+        Ok(Some(Self(Arc::new(draft))))
+    }
+
+    pub(crate) fn quote(&self) -> Arc<dyn DraftQuote> {
+        Arc::clone(&self.0) as Arc<dyn DraftQuote>
+    }
+
+    pub(crate) fn depth(&self) -> usize {
+        self.0.geometry.block - 1
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.0.bytes()
+    }
+
+    fn weights(&self) -> &Arc<DraftWeights> {
+        &self.0
+    }
+}
 
 /// Lifecycle and coordination policy for one loaded draft strategy.
 pub(super) trait DraftStrategy: Send {
@@ -242,8 +281,9 @@ impl Drafter {
         maximum_states: usize,
         state_budget: u64,
     ) -> Result<(Self, u64)> {
-        let (engine, remaining) = match loaded.dflash2() {
-            Some(weights) => {
+        let (engine, remaining) = match loaded.block_draft() {
+            Some(block_draft) => {
+                let weights = block_draft.weights();
                 let rings = maximum_states;
                 let bytes = weights.fixed_bytes(rings)?;
                 if bytes >= state_budget {
