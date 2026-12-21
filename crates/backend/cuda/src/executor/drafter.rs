@@ -32,14 +32,14 @@ pub(super) type DraftVerifiedRows = VerifiedRows;
 pub(super) type DraftModelEngine = Engine;
 
 /// Resident block-draft weights kept opaque outside the draft entry point.
-pub(crate) struct LoadedBlockDraft(Arc<DraftWeights>);
+pub struct LoadedBlockDraft(Arc<DraftWeights>);
 
 impl LoadedBlockDraft {
     /// Upload and bind the attached block draft against `weights`, returning `None` if absent.
     ///
     /// # Errors
     /// Propagates weight upload or draft validation errors.
-    pub(crate) fn load(
+    pub fn load(
         device: &CudaDevice,
         package: &mut QuantizedPackage,
         weights: &ProgramWeights,
@@ -51,19 +51,22 @@ impl LoadedBlockDraft {
         Ok(Some(Self(Arc::new(draft))))
     }
 
-    pub(crate) fn quote(&self) -> Arc<dyn DraftQuote> {
+    #[must_use]
+    pub fn quote(&self) -> Arc<dyn DraftQuote> {
         Arc::clone(&self.0) as Arc<dyn DraftQuote>
     }
 
-    pub(crate) fn depth(&self) -> usize {
+    #[must_use]
+    pub fn depth(&self) -> usize {
         self.0.geometry.block - 1
     }
 
-    pub(crate) fn bytes(&self) -> u64 {
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
         self.0.bytes()
     }
 
-    fn weights(&self) -> &Arc<DraftWeights> {
+    const fn weights(&self) -> &Arc<DraftWeights> {
         &self.0
     }
 }
