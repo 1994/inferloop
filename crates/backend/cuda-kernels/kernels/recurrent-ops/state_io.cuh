@@ -110,7 +110,7 @@ __device__ __forceinline__ void load_qk_norm(
         ks += kv * kv;
     }
     qs = infer_cuda::warp_sum(qs);
-    ks = warp_sum(ks);
+    ks = infer_cuda::warp_sum(ks);
     const float q_scale = rsqrtf(qs + 1.0e-6f) * rsqrtf(static_cast<float>(dim));
     const float k_scale = rsqrtf(ks + 1.0e-6f);
     for (int i = 0; i < k_chunks; ++i) {
@@ -147,7 +147,7 @@ __device__ __forceinline__ float delta_column_update(
             out_val += s_reg[i] * q_reg[i];
         }
     }
-    return warp_sum(out_val);
+    return infer_cuda::warp_sum(out_val);
 }
 
 __device__ __forceinline__ int clamp_active_rows(int rows, int total_tokens) {
