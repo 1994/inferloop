@@ -27,8 +27,14 @@ static_assert(offsetof(qsa::Params, score_scale) == 192);
 static_assert(offsetof(qsa::Params, num_rows) == 200);
 static_assert(offsetof(qsa::Params, num_splits) == 236);
 
+// Rule-0 metadata holds one record per row; the row's position sits in field 2 (as in the SIMT
+// QSA kernels). Rule-1 metadata is one `[base, count, offset, _]` record for contiguous rows.
+constexpr int QSA_METADATA_FIELDS = 4;
+constexpr int QSA_POSITION_FIELD = 2;
+
 __device__ __forceinline__ int qsa_row_pos(const int* metadata, int rule, int row) {
-    return (rule == 0) ? (metadata[0] + metadata[2]) : (metadata[0] + metadata[2] + row);
+    return (rule == 0) ? metadata[row * QSA_METADATA_FIELDS + QSA_POSITION_FIELD]
+                       : (metadata[0] + metadata[2] + row);
 }
 
 }  // namespace

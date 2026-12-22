@@ -7,6 +7,7 @@
 - **画像会过期。** 一次优化之后，占比最高的算子可能完全换了（例如长上下文 prefill 中 GDN 从“约一半”降到 4%，attention 升到 70%）。每轮候选都基于当前代码重新 profile，不依据旧画像排优先级。
 - **先区分带宽、指令与固定开销。** 长上下文 attention 的 NCU 显示 DRAM 利用率不到 1%、LSU 与 FMA 管线约一半，属于片上访问与依赖瓶颈，不能按带宽问题处理；GDN 验证的耗时来自每个候选几次依赖的跨线程归约，而不是读状态的流量（带宽下限只有实测的十分之一）。存在 bank conflict 或低效指令，不等于它是主要延迟来源。
 - **核对 kernel 时间与墙钟。** decode 的 GPU kernel 时间合计等于墙钟时，瓶颈在 kernel 本身，优化 launch 或 host 无效；反之先查主机空洞。
+- **PDL 链上用独占时间排序 kernel。** 带 `await_predecessor()` 的 kernel 会提前启动并在前驱结束前等待，nsys 的 kernel 区间因此包含前驱的执行时间：池化稀疏注意力验证中 `qsa_update_kpool` 的含等待区间占 GPU 时间的三分之一，独占时间只有每次约 2.5 µs，真正的热点是紧随其后的注意力 kernel。按同一流上 `end − max(start, 前一个 end)` 计算独占时间后再排序。
 - **用逐节点计时定位。** `--device-timing node`、`fixed-work-serving.py --profile` 加 `graph-profile-summary.py` 按图与算子类型汇总；profile 运行本身会扰动计时，只用于定位。
 
 ## 29.2 decode
@@ -45,6 +46,7 @@
 - **池化 GDN 验证在每个宽度上都用 replay 回滚。** 按 slot 暂存候选行、按接受数逐 slot 提交的路径，每次提交都要重写整份递归状态；replay 只记录 `(u, k, g)`，提交只移动游标。2B + MTP（验证宽度 3）上，delta 状态的提交从每步约 61 µs 的整份重写变成只移动游标（conv 状态仍随批量提交），C16 吞吐约 +10%、C32 约 +11%。
 - GDN 的 chunked 验证（三角求解）在 cuTile 中比手写串行验证更慢：约 60 次 16 行张量核乘积的固定延迟超过 24 次归约。实际采用的是在串行验证 kernel 的序言里用检查点加记录在寄存器重建状态，flush 融合进验证，游标由主机维护。记录用 F32 以与寄存器值逐位一致。
 - 激活参数小的混合 MoE（每步权重读取小、GDN 状态读写占比高）是输入缓存重放最有收益的场景；大 dense 模型上收益可能被 Fold 抵消。
+- **稀疏注意力的池化验证走张量核 QSA。** 每个 (行, head) 一个 CTA、逐 token 串行在线 softmax 的 SIMT 稀疏注意力受访存延迟限制：2K 上下文、每 slot 8 个候选行时每次约 0.8 ms，占 35B-A3B + DFlash2 在 C16 下 GPU 时间的一半。改走与 prefill 相同的张量核 QSA 后，该模型 C1 吞吐约 ×2（TPOT 10 → 4 ms），C16 约 ×1.9（TPOT 约 120 → 58 ms）。逐行定位的验证要求 QSA 输入准备按每行自己的 metadata 读取位置。
 - 能与目标 head 精确对照的剪枝（例如只在候选集合上算 LM head、并保证与完整 head 的 argmax 相同）可以同时加速草稿与验证；不精确的 shortlist 只能用于草稿。
 
 ## 29.6 容量与并发

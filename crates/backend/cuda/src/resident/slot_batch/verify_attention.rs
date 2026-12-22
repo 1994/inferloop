@@ -183,6 +183,9 @@ impl BatchBuilder<'_> {
                 kv_id,
                 (plan.kv_heads, plan.head_dim),
             )?;
+            // Slots replay one after another on the stream, so they share the Tensor-Core QSA
+            // scratch exactly as they share the selected-block lists.
+            let (_, _, flashinfer_qsa) = self.attention.sparse_scratch(verify, plan.top_blocks)?;
             let buffers = SparseAttentionBuffers {
                 out: slice_buf(out_all, slot, strides.0)?,
                 query: slice_buf(query_all, slot, strides.0)?,
@@ -198,7 +201,7 @@ impl BatchBuilder<'_> {
                     .slice(slot * strides.3..(slot + 1) * strides.3)
                     .map_err(error)?,
                 table: buffer(&self.tables[slot])?,
-                flashinfer_qsa: None,
+                flashinfer_qsa,
             };
             self.weights
                 .kernels
