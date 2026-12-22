@@ -457,7 +457,7 @@ impl BackendProvider for TimedBackend {
     fn reuse_prefix(&mut self, state: StateId, tokens: &[u32], maximum: usize) -> Result<usize> {
         self.inner.reuse_prefix(state, tokens, maximum)
     }
-    fn capture_execution_state(&self) -> Result<Option<Vec<u8>>> {
+    fn capture_execution_state(&mut self) -> Result<Option<Vec<u8>>> {
         self.inner.capture_execution_state()
     }
     fn restore_execution_state(&mut self, state: Option<&[u8]>) -> Result<()> {

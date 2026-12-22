@@ -400,7 +400,7 @@ impl BackendProvider for SelectedBackend {
     fn finish_state(&mut self, id: StateId, kept: infer_ir::FinishedState) -> Result<()> {
         forward!(self, finish_state, id, kept)
     }
-    fn capture_execution_state(&self) -> Result<Option<Vec<u8>>> {
+    fn capture_execution_state(&mut self) -> Result<Option<Vec<u8>>> {
         forward!(self, capture_execution_state)
     }
     fn validate_state_ownership(&self, s: &[(StateId, usize, usize)]) -> Result<()> {

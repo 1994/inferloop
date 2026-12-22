@@ -473,7 +473,7 @@ impl BackendProvider for ProtocolBackend {
             },
         }
     }
-    fn capture_execution_state(&self) -> Result<Option<Vec<u8>>> {
+    fn capture_execution_state(&mut self) -> Result<Option<Vec<u8>>> {
         if !self.busy.is_empty() {
             return Err(Error::new(
                 ErrorCode::Conflict,

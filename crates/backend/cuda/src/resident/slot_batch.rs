@@ -2018,6 +2018,17 @@ impl SlotPool {
     /// and other readers outside verification see the committed state.
     /// # Errors
     /// Returns the driver error when the settle launch is rejected.
+    /// Fold every slot's replay records into its state after pending commits finish, so
+    /// exports read whole states.
+    /// # Errors
+    /// Rejects failed commit waits and settle launches.
+    pub(crate) fn settle_all(&mut self, device: &CudaDevice) -> Result<()> {
+        self.wait_pending_commits(device)?;
+        self.verify
+            .as_mut()
+            .map_or(Ok(()), |graph| graph.settle(device, None))
+    }
+
     pub(crate) fn settle(&mut self, slot: usize, device: &CudaDevice) -> Result<()> {
         self.verify
             .as_mut()

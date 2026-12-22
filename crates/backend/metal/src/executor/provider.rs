@@ -276,7 +276,7 @@ impl BackendProvider for MetalBackend {
         self.provider_poll(t)
     }
 
-    fn capture_execution_state(&self) -> Result<Option<Vec<u8>>> {
+    fn capture_execution_state(&mut self) -> Result<Option<Vec<u8>>> {
         self.provider_capture_execution_state()
     }
 

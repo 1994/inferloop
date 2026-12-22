@@ -145,8 +145,9 @@ pub(in crate::resident) fn allocate_staging(
                     .slice(0..len)?,
                 None => device.runtime().zeros(len)?,
             };
-            // Per-slot rows feed the three-lane commit graphs; wider pools commit in one batch.
-            if verify == LANES {
+            // Per-slot rows feed the three-lane commit graphs; wider or replaying pools commit in
+            // one batch.
+            if verify == LANES && !replay {
                 let mut rows = memory.rows(lanes)?.into_iter();
                 let mut next = || {
                     rows.next()

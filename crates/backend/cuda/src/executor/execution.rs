@@ -585,12 +585,14 @@ impl CudaExecutor {
                     if attempt == 0 {
                         self.pool_envelope = self.pool_envelope.min(envelope);
                     }
-                    self.pool_failure_reason =
-                        Some(format!("joint pool quote exceeds {funding} bytes"));
+                    self.reject_pool_quote(
+                        capacity,
+                        format!("joint pool quote exceeds {funding} bytes"),
+                    );
                     return;
                 }
                 Err(error) => {
-                    self.pool_failure_reason = Some(error.to_string());
+                    self.reject_pool_quote(capacity, error.to_string());
                     return;
                 }
             };
@@ -662,6 +664,13 @@ impl CudaExecutor {
             }
         }
         true
+    }
+
+    /// Record and report why no slot pool was quoted at this attempt.
+    fn reject_pool_quote(&mut self, capacity: usize, reason: String) {
+        tracing::warn!(target: "infer::executor", capacity, %reason,
+            requires_pool = self.draft_pooling().requires_pool(), "CUDA slot pool not quoted");
+        self.pool_failure_reason = Some(reason);
     }
 
     fn reject_pool_capture(

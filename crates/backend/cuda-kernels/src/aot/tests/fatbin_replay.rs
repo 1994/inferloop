@@ -15,22 +15,42 @@ const KH: usize = 2;
 const VH: usize = 4;
 const KR: usize = VH / KH;
 const SLOTS: usize = 3;
-const LANES: usize = 4;
-const COMMITTED: usize = 2 * LANES;
-const CAPACITY: usize = COMMITTED + LANES;
+/// Verification widths covered: the three-lane MTP width and a wide one.
+const WIDTHS: [usize; 2] = [3, 4];
+/// Committed rounds a ring holds before folding, as the backend's replay window.
+const COMMITTED_ROUNDS: usize = 2;
 const FIELDS: usize = 4;
 const ROUNDS: usize = 9;
 const QKV: usize = (2 * KH + VH) * DIM;
 const TOL_F32: f32 = 1e-4;
 const TOL_BF16: f32 = 3e-2;
 
+/// Lanes per round and the ring geometry they imply.
+#[derive(Clone, Copy)]
+struct Window {
+    lanes: usize,
+    committed: usize,
+    capacity: usize,
+}
+
+impl Window {
+    const fn new(lanes: usize) -> Self {
+        let committed = COMMITTED_ROUNDS * lanes;
+        Self {
+            lanes,
+            committed,
+            capacity: committed + lanes,
+        }
+    }
+}
+
 /// Active lanes and committed lanes of each slot per round: slot 1 pads its tail, slot 2
 /// idles every third round, and commits range from the seed alone to the whole round.
-fn schedule(round: usize, slot: usize) -> (usize, usize) {
+fn schedule(window: Window, round: usize, slot: usize) -> (usize, usize) {
     let active = match slot {
-        1 => 2 + round % 3,
+        1 => (2 + round % 3).min(window.lanes),
         2 if round % 3 == 2 => 0,
-        _ => LANES,
+        _ => window.lanes,
     };
     let committed = if active == 0 {
         0
@@ -86,13 +106,13 @@ fn scalar_token(
 /// Scalar outputs of one slot's lanes, advancing `state` through all of them.
 fn scalar_lanes(
     state: &mut [f32],
-    slot: usize,
+    (window, slot): (Window, usize),
     active: usize,
     (qkv, beta, alpha, parameters): (&[f32], &[f32], &[f32], &[f32]),
 ) -> Vec<f32> {
-    let mut out = vec![0.0; LANES * VH * DIM];
+    let mut out = vec![0.0; window.lanes * VH * DIM];
     for lane in 0..active {
-        let row = slot * LANES + lane;
+        let row = slot * window.lanes + lane;
         let base = row * QKV;
         for head in 0..VH {
             let key = head / KR;
@@ -148,7 +168,11 @@ struct Cursor {
     held: usize,
 }
 
-fn upload_cursors(cursors: &mut [Cursor], fold: impl Fn(&Cursor) -> bool) -> Vec<i32> {
+fn upload_cursors(
+    cursors: &mut [Cursor],
+    capacity: usize,
+    fold: impl Fn(&Cursor) -> bool,
+) -> Vec<i32> {
     let mut upload = Vec::with_capacity(SLOTS * REPLAY_CURSOR_FIELDS);
     for cursor in cursors {
         let folds = fold(cursor);
@@ -158,7 +182,7 @@ fn upload_cursors(cursors: &mut [Cursor], fold: impl Fn(&Cursor) -> bool) -> Vec
             i32::from(folds),
         ]);
         if folds {
-            cursor.start = (cursor.start + cursor.held) % CAPACITY;
+            cursor.start = (cursor.start + cursor.held) % capacity;
             cursor.held = 0;
         }
     }
@@ -169,14 +193,16 @@ struct Rings {
     u: Allocation<f32>,
     k: Allocation<f32>,
     g: Allocation<f32>,
+    capacity: usize,
 }
 
 impl Rings {
-    fn new(device: &Device) -> Self {
+    fn new(device: &Device, capacity: usize) -> Self {
         Self {
-            u: device.zeros(SLOTS * CAPACITY * VH * DIM).expect("u ring"),
-            k: device.zeros(SLOTS * CAPACITY * KH * DIM).expect("k ring"),
-            g: device.zeros(SLOTS * CAPACITY * VH).expect("g ring"),
+            u: device.zeros(SLOTS * capacity * VH * DIM).expect("u ring"),
+            k: device.zeros(SLOTS * capacity * KH * DIM).expect("k ring"),
+            g: device.zeros(SLOTS * capacity * VH).expect("g ring"),
+            capacity,
         }
     }
 
@@ -186,13 +212,14 @@ impl Rings {
             k: self.k.buffer(),
             g: self.g.buffer(),
             cursors: cursors.buffer(),
-            capacity: CAPACITY,
+            capacity: self.capacity,
         }
     }
 }
 
 /// Device operands of one replay run and the scalar timeline they must follow.
 struct Fixture {
+    window: Window,
     bf16_state: bool,
     host_parameters: Vec<f32>,
     parameters: Allocation<f32>,
@@ -206,7 +233,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(device: &Device, bf16_state: bool) -> Self {
+    fn new(device: &Device, window: Window, bf16_state: bool) -> Self {
         let host_parameters = [pseudo(VH, 5, 0.6), pseudo(VH, 3, 0.4)].concat();
         let rate = device.upload(host_parameters[..VH].to_vec()).expect("rate");
         let bias = device.upload(host_parameters[VH..].to_vec()).expect("bias");
@@ -221,13 +248,16 @@ impl Fixture {
             initial.clone()
         };
         Self {
+            window,
             bf16_state,
             host_parameters,
             parameters,
             state_f32: device.upload(initial).expect("state"),
             state_bf16: device.upload(rounded).expect("state bf16"),
-            rings: Rings::new(device),
-            output: device.zeros(SLOTS * LANES * VH * DIM).expect("output"),
+            rings: Rings::new(device, window.capacity),
+            output: device
+                .zeros(SLOTS * window.lanes * VH * DIM)
+                .expect("output"),
             reference,
             cursors: [Cursor::default(); SLOTS],
             plan: PoolDeltaPlan {
@@ -237,7 +267,7 @@ impl Fixture {
                 dim: DIM,
                 block: DIM,
                 slots: SLOTS,
-                lanes: LANES,
+                lanes: window.lanes,
                 fields: FIELDS,
                 fused: false,
             },
@@ -261,12 +291,13 @@ impl Fixture {
     }
 
     fn verify_round(&mut self, device: &Device, round: usize) {
-        let qkv = pseudo(SLOTS * LANES * QKV, 17 + round, 1.0);
-        let beta = pseudo(SLOTS * LANES * VH, 7 + round, 3.0);
-        let alpha = pseudo(SLOTS * LANES * VH, 11 + round, 2.0);
-        let metadata: Vec<i32> = (0..SLOTS * LANES)
+        let window = self.window;
+        let qkv = pseudo(SLOTS * window.lanes * QKV, 17 + round, 1.0);
+        let beta = pseudo(SLOTS * window.lanes * VH, 7 + round, 3.0);
+        let alpha = pseudo(SLOTS * window.lanes * VH, 11 + round, 2.0);
+        let metadata: Vec<i32> = (0..SLOTS * window.lanes)
             .flat_map(|row| {
-                let active = schedule(round, row / LANES).0 > row % LANES;
+                let active = schedule(window, round, row / window.lanes).0 > row % window.lanes;
                 let position = if active {
                     i32::try_from(row).expect("row")
                 } else {
@@ -275,7 +306,9 @@ impl Fixture {
                 [position, 0, position, 0]
             })
             .collect();
-        let upload = upload_cursors(&mut self.cursors, |cursor| cursor.held + LANES > COMMITTED);
+        let upload = upload_cursors(&mut self.cursors, window.capacity, |cursor| {
+            cursor.held + window.lanes > window.committed
+        });
         let cursors = device.upload(upload).expect("cursor upload");
         let inputs = (
             device.upload(qkv.clone()).expect("qkv"),
@@ -304,16 +337,16 @@ impl Fixture {
         let host = (&qkv[..], &beta[..], &alpha[..], &self.host_parameters[..]);
         let slot_state = VH * DIM * DIM;
         for (slot, cursor) in self.cursors.iter_mut().enumerate() {
-            let (active, committed) = schedule(round, slot);
+            let (active, committed) = schedule(window, round, slot);
             let span = slot * slot_state..(slot + 1) * slot_state;
             let mut scratch = self.reference[span.clone()].to_vec();
-            let expected = scalar_lanes(&mut scratch, slot, active, host);
-            let lanes = slot * LANES * VH * DIM..(slot + 1) * LANES * VH * DIM;
-            let what = format!("{label} round {round} slot {slot}");
+            let expected = scalar_lanes(&mut scratch, (window, slot), active, host);
+            let lanes = slot * window.lanes * VH * DIM..(slot + 1) * window.lanes * VH * DIM;
+            let what = format!("{label} lanes {} round {round} slot {slot}", window.lanes);
             assert_close(&got[lanes], &expected, tol, &what);
             if committed > 0 {
                 let mut advanced = self.reference[span.clone()].to_vec();
-                scalar_lanes(&mut advanced, slot, committed, host);
+                scalar_lanes(&mut advanced, (window, slot), committed, host);
                 self.reference[span].copy_from_slice(&advanced);
                 cursor.held += committed;
             }
@@ -321,18 +354,19 @@ impl Fixture {
     }
 
     fn verify_round_bf16_act(&mut self, device: &Device, round: usize) {
-        let qkv_f = pseudo(SLOTS * LANES * QKV, 17 + round, 1.0);
-        let beta_f = pseudo(SLOTS * LANES * VH, 7 + round, 3.0);
-        let alpha_f = pseudo(SLOTS * LANES * VH, 11 + round, 2.0);
+        let window = self.window;
+        let qkv_f = pseudo(SLOTS * window.lanes * QKV, 17 + round, 1.0);
+        let beta_f = pseudo(SLOTS * window.lanes * VH, 7 + round, 3.0);
+        let alpha_f = pseudo(SLOTS * window.lanes * VH, 11 + round, 2.0);
         let qkv_b: Vec<bf16> = qkv_f.into_iter().map(bf16::from_f32).collect();
         let beta_b: Vec<bf16> = beta_f.into_iter().map(bf16::from_f32).collect();
         let alpha_b: Vec<bf16> = alpha_f.into_iter().map(bf16::from_f32).collect();
         let qkv: Vec<f32> = qkv_b.iter().map(|v| v.to_f32()).collect();
         let beta: Vec<f32> = beta_b.iter().map(|v| v.to_f32()).collect();
         let alpha: Vec<f32> = alpha_b.iter().map(|v| v.to_f32()).collect();
-        let metadata: Vec<i32> = (0..SLOTS * LANES)
+        let metadata: Vec<i32> = (0..SLOTS * window.lanes)
             .flat_map(|row| {
-                let active = schedule(round, row / LANES).0 > row % LANES;
+                let active = schedule(window, round, row / window.lanes).0 > row % window.lanes;
                 let position = if active {
                     i32::try_from(row).expect("row")
                 } else {
@@ -341,10 +375,12 @@ impl Fixture {
                 [position, 0, position, 0]
             })
             .collect();
-        let upload = upload_cursors(&mut self.cursors, |cursor| cursor.held + LANES > COMMITTED);
+        let upload = upload_cursors(&mut self.cursors, window.capacity, |cursor| {
+            cursor.held + window.lanes > window.committed
+        });
         let cursors = device.upload(upload).expect("cursor upload");
         let output_bf16 = device
-            .zeros::<bf16>(SLOTS * LANES * VH * DIM)
+            .zeros::<bf16>(SLOTS * window.lanes * VH * DIM)
             .expect("out_bf16");
         let inputs = (
             device.upload(qkv_b).expect("qkv"),
@@ -378,16 +414,19 @@ impl Fixture {
         let host = (&qkv[..], &beta[..], &alpha[..], &self.host_parameters[..]);
         let slot_state = VH * DIM * DIM;
         for (slot, cursor) in self.cursors.iter_mut().enumerate() {
-            let (active, committed) = schedule(round, slot);
+            let (active, committed) = schedule(window, round, slot);
             let span = slot * slot_state..(slot + 1) * slot_state;
             let mut scratch = self.reference[span.clone()].to_vec();
-            let expected = scalar_lanes(&mut scratch, slot, active, host);
-            let lanes = slot * LANES * VH * DIM..(slot + 1) * LANES * VH * DIM;
-            let what = format!("{label}_act_bf16 round {round} slot {slot}");
+            let expected = scalar_lanes(&mut scratch, (window, slot), active, host);
+            let lanes = slot * window.lanes * VH * DIM..(slot + 1) * window.lanes * VH * DIM;
+            let what = format!(
+                "{label}_act_bf16 lanes {} round {round} slot {slot}",
+                window.lanes
+            );
             assert_close(&got[lanes], &expected, 2.5e-2, &what);
             if committed > 0 {
                 let mut advanced = self.reference[span.clone()].to_vec();
-                scalar_lanes(&mut advanced, slot, committed, host);
+                scalar_lanes(&mut advanced, (window, slot), committed, host);
                 self.reference[span].copy_from_slice(&advanced);
                 cursor.held += committed;
             }
@@ -395,7 +434,9 @@ impl Fixture {
     }
 
     fn settle(&mut self, device: &Device) {
-        let upload = upload_cursors(&mut self.cursors, |cursor| cursor.held > 0);
+        let upload = upload_cursors(&mut self.cursors, self.window.capacity, |cursor| {
+            cursor.held > 0
+        });
         let cursors = device.upload(upload).expect("settle upload");
         run(device, |scope| {
             kernels(0).recurrent_pool.delta_replay_flush(
@@ -412,7 +453,12 @@ impl Fixture {
             device.read(&self.state_f32).expect("read state")
         };
         let (tol, label) = self.tolerance();
-        assert_close(&settled, &self.reference, tol, &format!("{label} settled"));
+        assert_close(
+            &settled,
+            &self.reference,
+            tol,
+            &format!("{label} lanes {} settled", self.window.lanes),
+        );
     }
 }
 
@@ -420,8 +466,8 @@ impl Fixture {
 #[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_replay_verify_and_settle_match_scalar_recurrence() {
     let (device, _) = Device::open(0).expect("open CUDA device 0");
-    for bf16_state in [false, true] {
-        let mut fixture = Fixture::new(&device, bf16_state);
+    for (lanes, bf16_state) in WIDTHS.into_iter().flat_map(|w| [(w, false), (w, true)]) {
+        let mut fixture = Fixture::new(&device, Window::new(lanes), bf16_state);
         for round in 0..ROUNDS {
             fixture.verify_round(&device, round);
         }
@@ -433,8 +479,8 @@ fn fatbin_replay_verify_and_settle_match_scalar_recurrence() {
 #[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_replay_bf16_act_verify_and_settle_match_scalar_recurrence() {
     let (device, _) = Device::open(0).expect("open CUDA device 0");
-    for bf16_state in [false, true] {
-        let mut fixture = Fixture::new(&device, bf16_state);
+    for (lanes, bf16_state) in WIDTHS.into_iter().flat_map(|w| [(w, false), (w, true)]) {
+        let mut fixture = Fixture::new(&device, Window::new(lanes), bf16_state);
         for round in 0..ROUNDS {
             fixture.verify_round_bf16_act(&device, round);
         }

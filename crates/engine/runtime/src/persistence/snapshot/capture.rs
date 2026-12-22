@@ -45,7 +45,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
     ///
     /// # Errors
     /// Returns a conflict error while execution is in flight, or a state/cost-provider error while capturing a checkpoint.
-    pub fn snapshot(&self) -> Result<RuntimeSnapshot> {
+    pub fn snapshot(&mut self) -> Result<RuntimeSnapshot> {
         if self.host.requests.values().any(|r| r.constraint.is_some()) {
             return Err(Error::unsupported(
                 "live generation constraints cannot be checkpointed",
