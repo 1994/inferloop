@@ -172,10 +172,17 @@ pub(super) fn allocate_ple_staging(
     graph: &DataflowGraph,
     weights: &mut ProgramWeights,
 ) -> Result<()> {
-    if let Some(width) = graph.nodes.iter().find_map(|node| match node.op {
+    let mut widths = graph.nodes.iter().filter_map(|node| match node.op {
         TensorOp::PleEmbed { width } => Some(width),
         _ => None,
-    }) {
+    });
+    if let Some(width) = widths.next() {
+        // One staging buffer serves every embedding node, so they must agree on its rows.
+        if widths.any(|other| other != width) {
+            return Err(Error::invalid(
+                "PLE embedding nodes disagree on their width",
+            ));
+        }
         let elements = ple_staging_rows(weights.prefill_width)
             .checked_mul(width)
             .ok_or_else(|| Error::invalid("PLE staging buffer overflow"))?;

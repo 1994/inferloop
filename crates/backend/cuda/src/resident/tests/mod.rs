@@ -55,7 +55,6 @@ mod pooled_verify_model;
 pub mod prefill_demand;
 #[cfg(feature = "cuda-tile")]
 mod prefill_gemm_bench_check;
-mod prefill_projection;
 mod projection_lowering;
 mod ragged_batch;
 mod ragged_program;

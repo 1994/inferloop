@@ -605,7 +605,7 @@ fn fp8_fused_candidate(
 
 /// The activation input of a two-operand linear node, or `None` for any other node, including
 /// nodes with no inputs at all.
-pub(super) fn linear_input(node: &TensorNode) -> Option<TensorId> {
+fn linear_input(node: &TensorNode) -> Option<TensorId> {
     use infer_ir::TensorOp;
     match node.inputs.as_slice() {
         &[input, _] if node.op == TensorOp::Linear => Some(input),
@@ -723,7 +723,6 @@ fn fused_mlp_plan(
     swiglu: &BTreeMap<usize, Swiglu>,
     (rows, nvfp4): (usize, &nvfp4_gemm::Workspace),
 ) -> BTreeMap<usize, FusedMlp> {
-    use infer_ir::TensorOp;
     let (producer, readers) = dataflow(graph);
     let fp4_scale = |node: &TensorNode| match (
         weights.projections.get(&node.inputs[1]),
@@ -751,15 +750,16 @@ fn fused_mlp_plan(
             continue;
         };
         let [gate_node, up_node] = [&graph.nodes[gate], &graph.nodes[up]];
-        let sole = |id, reader: usize| readers.get(&id).is_some_and(|r| r[..] == [reader]);
-        let (Some(&columns), Some(&hidden)) =
-            (sizes.get(&gate_node.inputs[0]), sizes.get(&gate_output))
+        let (Some(gate_input), Some(up_input)) = (linear_input(gate_node), linear_input(up_node))
         else {
             continue;
         };
-        if gate_node.op != TensorOp::Linear
-            || up_node.op != TensorOp::Linear
-            || gate_node.inputs[0] != up_node.inputs[0]
+        let sole = |id, reader: usize| readers.get(&id).is_some_and(|r| r[..] == [reader]);
+        let (Some(&columns), Some(&hidden)) = (sizes.get(&gate_input), sizes.get(&gate_output))
+        else {
+            continue;
+        };
+        if gate_input != up_input
             || fp4_scale(gate_node).is_none()
             || fp4_scale(gate_node) != fp4_scale(up_node)
             || !sole(gate_output, silu)
@@ -812,9 +812,12 @@ fn native_swiglu_plan(
         };
         let (first, second) = (gate.min(up), gate.max(up));
         let [gate_node, up_node] = [&graph.nodes[gate], &graph.nodes[up]];
+        let (Some(gate_input), Some(up_input)) = (linear_input(gate_node), linear_input(up_node))
+        else {
+            continue;
+        };
         let sole = |id, reader: usize| readers.get(&id).is_some_and(|r| r[..] == [reader]);
-        let (Some(&columns), Some(&hidden)) =
-            (sizes.get(&gate_node.inputs[0]), sizes.get(&gate_output))
+        let (Some(&columns), Some(&hidden)) = (sizes.get(&gate_input), sizes.get(&gate_output))
         else {
             continue;
         };
@@ -833,9 +836,7 @@ fn native_swiglu_plan(
                     TensorOp::Linear | TensorOp::Norm { .. }
                 )
         });
-        if gate_node.op != TensorOp::Linear
-            || up_node.op != TensorOp::Linear
-            || gate_node.inputs[0] != up_node.inputs[0]
+        if gate_input != up_input
             || fp4_scale(gate_node).is_none()
             || fp4_scale(gate_node) != fp4_scale(up_node)
             || !sole(gate_output, silu)

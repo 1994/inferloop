@@ -7,7 +7,7 @@ use infer_cuda_kernels::contract::{DilatedConvPlan, StreamShape};
 use infer_ir::{TensorNode, TensorOp};
 
 /// Rows one full pooled verification batch stages: every slot's verification lanes.
-const PLE_VERIFY_STAGING_ROWS: usize = MAX_POOL_SLOTS * MAX_VERIFICATION_WIDTH;
+pub const PLE_VERIFY_STAGING_ROWS: usize = MAX_POOL_SLOTS * MAX_VERIFICATION_WIDTH;
 
 /// Rows `ProgramWeights::ple_staging` holds for a model prefilling `prefill_width` rows a chunk:
 /// the widest prompt chunk or a full pooled verification batch, whichever is larger.

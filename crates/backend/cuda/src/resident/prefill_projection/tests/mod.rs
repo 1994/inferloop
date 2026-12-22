@@ -1,8 +1,37 @@
 use super::{
-    DENSE_REFERENCE, fused2_geometry_eligible, fused3_geometry_eligible, narrow_dense_layout,
-    with_dense_reference,
+    DENSE_REFERENCE, fused2_geometry_eligible, fused3_geometry_eligible, linear_input,
+    narrow_dense_layout, with_dense_reference,
 };
+use infer_core::{OpId, Result, TensorId};
+use infer_ir::{TensorNode, TensorOp};
 use std::panic::catch_unwind;
+
+fn node(op: TensorOp, inputs: Vec<TensorId>) -> Result<TensorNode> {
+    Ok(TensorNode {
+        id: OpId::new(1)?,
+        layer: None,
+        op,
+        inputs,
+        outputs: vec![TensorId::new(9)?],
+        states: Vec::new(),
+    })
+}
+
+#[test]
+fn input_free_nodes_are_not_projection_candidates() -> Result<()> {
+    let embedding = node(TensorOp::PleEmbed { width: 2048 }, Vec::new())?;
+    assert_eq!(linear_input(&embedding), None);
+    Ok(())
+}
+
+#[test]
+fn only_two_operand_linears_yield_their_activation() -> Result<()> {
+    let (x, w) = (TensorId::new(1)?, TensorId::new(2)?);
+    assert_eq!(linear_input(&node(TensorOp::Linear, vec![x, w])?), Some(x));
+    assert_eq!(linear_input(&node(TensorOp::Linear, vec![x])?), None);
+    assert_eq!(linear_input(&node(TensorOp::Add, vec![x, w])?), None);
+    Ok(())
+}
 
 #[test]
 fn narrow_dense_control_geometry_is_not_model_specific() {

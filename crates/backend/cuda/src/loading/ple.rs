@@ -7,13 +7,15 @@
 //! PLE table), residency falls back automatically to host `mmap` with pinned F32 row staging.
 use super::phase::LoadProgress;
 use super::staging::drain_on_err;
-use crate::constants::{MAX_VERIFICATION_WIDTH, MIB, PREFILL_LANES};
+use crate::constants::{MAX_POOL_SLOTS, MAX_VERIFICATION_WIDTH, MIB, PREFILL_LANES};
 use crate::device::{CudaDevice, DeviceProfile, PinnedUpload};
 use crate::kernel_source::runtime::{Allocation, Graph};
+use crate::resident::capture::ple::PLE_VERIFY_STAGING_ROWS;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{PleGatherFormat, PleGatherPlan};
 use infer_ir::{MAX_PLE_NGRAM, PleNgram};
 use infer_models::{PleDeviceFormat, PleHostTable};
+use std::iter::successors;
 
 /// Sentinel row index instructing the device gather kernel to zero-fill an inactive lane.
 pub(super) const PLE_INACTIVE_ROW: u32 = u32::MAX;
@@ -335,7 +337,7 @@ impl PleUploader {
 /// Rows the shared staging buffer holds for embeddings `width` columns wide.
 fn staging_rows(staging: &Allocation<f32>, width: usize) -> Result<usize> {
     match staging.len().checked_div(width) {
-        Some(rows) if rows > 0 && rows * width == staging.len() => Ok(rows),
+        Some(rows) if rows > 0 && staging.len().is_multiple_of(width) => Ok(rows),
         _ => Err(Error::invalid(
             "PLE staging does not hold whole embedding rows",
         )),
@@ -545,12 +547,19 @@ fn capture_gather_buckets(
     table: &PleHostTable,
 ) -> Result<Vec<GatherBucket>> {
     let kernels = device.kernels();
+    // Decode, verification and prompt chunks each pick the narrowest bucket that covers them:
+    // the fixed decode/verify rungs, then doubling prompt rungs up to the staging capacity.
     let mut bucket_rows = vec![
         1,
-        MAX_VERIFICATION_WIDTH.min(rows),
-        PREFILL_LANES.min(rows),
-        rows,
+        MAX_VERIFICATION_WIDTH,
+        PREFILL_LANES,
+        MAX_POOL_SLOTS,
+        PLE_VERIFY_STAGING_ROWS,
     ];
+    bucket_rows
+        .extend(successors(Some(PREFILL_LANES), |n| n.checked_mul(2)).take_while(|&n| n < rows));
+    bucket_rows.push(rows);
+    bucket_rows.retain(|&n| n <= rows);
     bucket_rows.sort_unstable();
     bucket_rows.dedup();
     let mut buckets = Vec::with_capacity(bucket_rows.len());
