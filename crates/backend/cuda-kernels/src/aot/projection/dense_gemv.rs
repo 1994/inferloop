@@ -579,13 +579,16 @@ fn mma_split_k(
         return 1;
     }
     let k_steps = columns / MMA_K_STEP;
+    // The last-block counters live in the scratch tail; partials never reach them, so a
+    // two-launch reduction cannot leave a later last-block launch counting from garbage.
+    let partial_capacity = scratch.len().saturating_sub(MMA_LAST_BLOCK_COUNTERS);
     for split_k in MMA_SPLIT_K_CANDIDATES {
         let enough_k = k_steps >= split_k * MIN_MMA_SPLIT_STEPS;
         let needs_split = n_tiles * (split_k / 2) < target_ctas;
         let fits_scratch = split_k
             .checked_mul(rows)
             .and_then(|v| v.checked_mul(total_n))
-            .is_some_and(|needed| needed <= scratch.len());
+            .is_some_and(|needed| needed <= partial_capacity);
         if enough_k && needs_split && fits_scratch {
             return split_k;
         }

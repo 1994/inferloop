@@ -365,16 +365,20 @@ impl CudaExecutor {
         if step_snapshot_bytes == 0 || self.prefix.is_empty() {
             return Ok(());
         }
+        // Scratch already allocated is out of `physical_available`; only the rest is demand.
         let floor = self
             .loaded
-            .shared_scratch_bytes()?
+            .pending_prompt_scratch_bytes(true)?
             .saturating_add(step_snapshot_bytes);
+        let device = self.loaded.device();
+        device.reclaim_barrier()?;
         while self.physical_available()? < floor {
-            let device = self.loaded.device();
-            if !self.prefix.evict_hot(device, self.slots.as_mut()) {
+            let evicted = self.prefix.evict_hot(device, self.slots.as_mut());
+            // A failed demotion may still have dropped an entry: reap before rechecking.
+            device.reclaim_barrier()?;
+            if !evicted {
                 break;
             }
-            device.reclaim_barrier()?;
         }
         Ok(())
     }

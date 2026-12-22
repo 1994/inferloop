@@ -106,7 +106,7 @@ pub fn stacked_parts_for(kv_heads: usize, multiprocessors: usize, slots: usize) 
         .saturating_mul(WAVE_NUMERATOR)
         .div_ceil(WAVE_DENOMINATOR);
     let limit = blocks.div_ceil(kv_heads.saturating_mul(slots)).max(1);
-    Some(limit.next_power_of_two().min(MAX_STACKED_PARTS))
+    Some(limit.clamp(1, MAX_STACKED_PARTS).next_power_of_two())
 }
 
 /// Split groups (`slots * parts` per KV head) a scratch must hold so that every stacked launch

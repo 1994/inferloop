@@ -2669,7 +2669,7 @@ __global__ void __launch_bounds__(COMMIT_COLS * WARP_SIZE) rec_delta_commit_pool
         return;
     }
     const int count = counts[slot];
-    if (count < 1 || metadata[static_cast<int64_t>(slot) * lanes * fields + 2] < 0) {
+    if (count < 1 || lanes < 1 || metadata[static_cast<int64_t>(slot) * lanes * fields + 2] < 0) {
         return;
     }
     const int threads = static_cast<int>(blockDim.x);

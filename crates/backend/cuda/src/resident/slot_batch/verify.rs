@@ -24,7 +24,7 @@ use crate::resident::readout::exact_lm_head::{ExactLmHeadIndex, matches_hidden_l
 use crate::resident::readout::sample_readout::{SampleReadout, host_rows};
 use crate::resident::readout::token_readout;
 use crate::resident::{
-    ActivationArena, ProgramWeights,
+    ActivationArena, ActivationDtype, ProgramWeights,
     batch::{
         BatchBuilder, BatchOutput, BatchReadout, Dispatch32, LaneReadout, States, dispatch32,
         readout_graph, take_readout, take_result,
@@ -887,6 +887,8 @@ impl BatchBuilder<'_> {
             return Ok(());
         }
         let has_experts = !self.weights.expert_banks.is_empty();
+        // The arena keeps BF16 activations except the logits, which stay F32.
+        let bf16_arena = self.weights.activation_dtype == ActivationDtype::Bf16;
         let mut shapes = BTreeSet::new();
         for node in &self.graph.nodes {
             if node.op != TensorOp::Linear {
@@ -903,8 +905,13 @@ impl BatchBuilder<'_> {
                 continue;
             };
             let [outputs, columns] = projection.shape();
-            if shapes.insert((outputs, columns)) {
+            let bf16_out = bf16_arena && node.outputs.first() != self.graph.logits.as_ref();
+            if !shapes.insert((outputs, columns, bf16_out)) {
+                continue;
+            }
+            if bf16_out {
                 vendor.warm_bf16_for(lanes, dense, outputs, columns, has_experts)?;
+            } else {
                 vendor.warm_bf16_f32_for(lanes, dense, outputs, columns, has_experts)?;
             }
         }

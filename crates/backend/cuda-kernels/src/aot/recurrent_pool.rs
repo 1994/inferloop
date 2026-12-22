@@ -94,6 +94,12 @@ impl FatbinRecurrentPool {
         if dim == 0 || dim > MAX_WARP_DIM {
             return Err(Error::invalid("invalid pool delta dim"));
         }
+        // The commit reads lane 0's metadata position before folding any lane.
+        if lanes == 0 || fields < MIN_META_LEN {
+            return Err(Error::invalid(
+                "invalid pool delta lanes or metadata fields",
+            ));
+        }
         let state_info = state_arg(recording, buffers.state, "state", slots * vh * dim * dim)?;
         let total_lanes = slots * lanes;
         let _ = buffers
@@ -758,6 +764,12 @@ impl FatbinRecurrentPool {
         } = *plan;
         if dim == 0 || dim > MAX_WARP_DIM {
             return Err(Error::invalid("invalid pool delta dim"));
+        }
+        // The commit reads lane 0's metadata position before folding any lane.
+        if lanes == 0 || fields < MIN_META_LEN {
+            return Err(Error::invalid(
+                "invalid pool delta lanes or metadata fields",
+            ));
         }
         let state_info = state_arg(recording, state, "state", slots * vh * dim * dim)?;
         let total_lanes = slots * lanes;
