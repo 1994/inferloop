@@ -5,6 +5,7 @@ use crate::resident::buffers::{buffer, kv_cache};
 use crate::resident::narrow_kv::{KvLayout, KvState, NarrowState};
 use crate::resident::shaped::{Shaped, StateTensor};
 use infer_core::{Error, Result};
+use infer_cuda_kernels::contract::catalog::SPARSE_ATTENTION_FLASHINFER_QSA;
 use infer_cuda_kernels::contract::{
     AppendBuffers, Buffer, KvCache, PrefillAppendPlan, QSA_MAX_SPLITS, QSA_RAW_RING_SLOTS,
     SparseAttentionBuffers, SparseAttentionPlan, SparseQsaScratch,
@@ -474,12 +475,24 @@ fn dim256_plan(rule: usize, rows: usize) -> SparseAttentionPlan {
     plan
 }
 
-/// Per-row (rule 0) metadata of the verification rows: each row's own position.
+/// Rotary position offset written into field 0 of each rule-0 record. Production rule-0
+/// metadata carries the rotary position there, which attention must not read.
+const ROPE_FIELD_OFFSET: i32 = 1000;
+/// Verification rows past this one are inactive lanes (state position `-1`).
+const ACTIVE_VERIFY_ROWS: usize = VERIFY_ROWS - 1;
+
+/// Per-row (rule 0) metadata of the verification rows: each row's own
+/// `[rotary, token, state position, flag]` record, the last row an inactive lane.
 fn verify_metadata() -> Result<Vec<i32>> {
     let mut fields = Vec::with_capacity(VERIFY_ROWS * METADATA_FIELDS);
-    for position in VERIFY_START..PREFILL_LEN {
+    for (row, position) in (VERIFY_START..PREFILL_LEN).enumerate() {
         let position = i32::try_from(position).map_err(|_| Error::invalid("position overflow"))?;
-        fields.extend([0, 0, position, 0]);
+        let state = if row < ACTIVE_VERIFY_ROWS {
+            position
+        } else {
+            -1
+        };
+        fields.extend([position + ROPE_FIELD_OFFSET, 7, state, 0]);
     }
     Ok(fields)
 }
@@ -594,6 +607,10 @@ fn flashinfer_qsa_matches_simt_across_fp8_and_bf16_at_head_dim_256() -> Result<(
 
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
+    assert!(
+        SPARSE_ATTENTION_FLASHINFER_QSA.runs_on(&device.cell_target()),
+        "this device must run Tensor-Core QSA, or the comparison would run SIMT twice"
+    );
     let query = synth(PREFILL_LEN * FI_Q_HEADS * FI_HEAD_DIM, 101);
     let keys = synth(PREFILL_LEN * FI_KV_HEADS * FI_HEAD_DIM, 202);
     let values = synth(PREFILL_LEN * FI_KV_HEADS * FI_HEAD_DIM, 303);
@@ -609,7 +626,7 @@ fn flashinfer_qsa_matches_simt_across_fp8_and_bf16_at_head_dim_256() -> Result<(
         k_norm_weight: &k_norm_weight,
     };
     for mode in [
-        (KvMode::Fp8, [1.5_f32 / 448.0, 1.5 / 448.0]),
+        (KvMode::Fp8, [1.5_f32 / 448.0, 1.25 / 448.0]),
         (KvMode::Bf16, [1.0, 1.0]),
     ] {
         let simt = run_dim256_qsa_case(&device, mode, false, &inputs)?;
@@ -633,6 +650,10 @@ fn flashinfer_qsa_matches_simt_across_fp8_and_bf16_at_head_dim_256() -> Result<(
                 simt.iter().any(|&a| a != 0.0),
                 "{step}: SIMT wrote no output"
             );
+            if step == "verify" {
+                let inactive = &fi[ACTIVE_VERIFY_ROWS * FI_Q_ROW_ELEMS..];
+                assert!(inactive.iter().all(|&a| a == 0.0), "inactive lane attended");
+            }
             eprintln!(
                 "FlashInfer QSA {step} {:?} max diff vs SIMT: {worst:.6}",
                 mode.0

@@ -111,8 +111,9 @@ impl BatchBuilder<'_> {
         self.record_lanes_attention(scope, node, arena, caches, (metadata_owner, verify))
     }
 
-    /// Batch all `verify` candidate lanes of each slot into one `sparse_attention` launch
-    /// (scoring all candidate lanes in parallel and attending with `verify * query_heads` CTAs).
+    /// Batch all `verify` candidate lanes of each slot into one `sparse_attention` launch that
+    /// scores every candidate lane in parallel. Slots replay one after another on the stream, so
+    /// they share the selected-block lists and the Tensor-Core QSA scratch.
     fn record_slot_verify_sparse_attention(
         &mut self,
         scope: &Recording<'_>,
@@ -145,7 +146,7 @@ impl BatchBuilder<'_> {
         )?;
         let bf16 = arena.activation_bf16(node.outputs[0]).is_ok();
         let meta_all = buffer(metadata_owner)?;
-        let (selected_blocks, selected_counts, _) =
+        let (selected_blocks, selected_counts, flashinfer_qsa) =
             self.attention.sparse_scratch(verify, plan.top_blocks)?;
         let strides = (
             verify * plan.query_heads * plan.head_dim,
@@ -183,9 +184,6 @@ impl BatchBuilder<'_> {
                 kv_id,
                 (plan.kv_heads, plan.head_dim),
             )?;
-            // Slots replay one after another on the stream, so they share the Tensor-Core QSA
-            // scratch exactly as they share the selected-block lists.
-            let (_, _, flashinfer_qsa) = self.attention.sparse_scratch(verify, plan.top_blocks)?;
             let buffers = SparseAttentionBuffers {
                 out: slice_buf(out_all, slot, strides.0)?,
                 query: slice_buf(query_all, slot, strides.0)?,
