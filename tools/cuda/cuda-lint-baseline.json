@@ -29,7 +29,7 @@
     "projection-ops/projection_ops_09.cuh::fp4_mma_sm120_core": 218,
     "projection-ops/projection_ops_11.cuh::fp4_mma_sm120_swiglu_core": 287,
     "projection-ops/projection_ops_12.cuh::proj_gemm_fp4_mma": 178,
-    "recurrent-ops/recurrent_ops_04.cuh::rec_chunk_prepare_impl": 267,
+    "recurrent-ops/recurrent_ops_04.cuh::rec_chunk_prepare_impl": 287,
     "recurrent-ops/recurrent_ops_05.cuh::rec_chunk_scan": 192,
     "recurrent-ops/recurrent_ops_05.cuh::rec_chunk_scan_mma": 344
   }
