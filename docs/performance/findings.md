@@ -21,7 +21,7 @@
 - **验证宽度超过 16 行仍要走张量核行 kernel。** 池化验证把所有 slot 的候选行叠在一起（16 路 × 3 行 = 48 行），超过 16 行的 BF16 dense 投影原先落到每 tile 32 行、无 split-K 的通用 MMA kernel，占 C16 GPU 时间的四成以上、只到带宽的四分之一左右。32 / 64 行的 split-K 行 kernel，加上超过 16 行时交给 cuBLAS，让 2B 的 C16 吞吐提升约四成。
 - **按列跨步访问的状态要经共享内存转置。** 递归状态提交按列分 warp、每个元素一次跨行访问，每次访存只用一个 sector；一个 block 负责 8 列、先合并读入共享内存再逐列计算并合并写回，逐列算术不变、结果逐位一致，池化提交从每层约 137 µs 降到约 65 µs。
 - **共享内存分阶段的 split kernel 要多个常驻 CTA。** 按 lane 的 split attention 每个 CTA 在块级屏障后串行处理小 KV tile，只按 1.5 个 wave、每 SM 一个 CTA 估算 split 时是延迟受限的；多 lane 启动按每 SM 约 8 个常驻 CTA 取 split，草稿 attention 从约 290 µs 降到约 127 µs。叠放验证同理按每 SM 2 个常驻 CTA 取 split，单路长上下文的验证 attention 每层快约四成。
-- **寄存器与 spill 是硬约束。** 新 kernel 先在单层计时上胜过现有 kernel，并核对 `0 B spill` 与捕获后的池宽度：一次寄存器溢出让 capture 超出池预算，池被重新规划为 1 个 slot，端到端吞吐降到四分之一。
+- **寄存器与 spill 是硬约束。** 新 kernel 先在单层计时上胜过现有 kernel，并核对 `0 B spill`（在 CI 使用的最低工具链版本上也要核对：不同版本的 ptxas 对同一 kernel 的分配不同，较旧版本可能在只用四十多个寄存器时就溢出）与捕获后的池宽度：一次寄存器溢出让 capture 超出池预算，池被重新规划为 1 个 slot，端到端吞吐降到四分之一。
 
 ## 29.3 prefill
 

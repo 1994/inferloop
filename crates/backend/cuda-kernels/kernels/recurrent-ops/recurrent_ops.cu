@@ -2516,7 +2516,9 @@ constexpr int COMMIT_MAX_DIM = MAX_K_CHUNKS * WARP_SIZE;
 
 // Fold the accepted lanes (`count`, at most three) into each state column with the very
 // per-column arithmetic of verification, so the committed state matches it bit for bit.
-__global__ void __launch_bounds__(COMMIT_COLS * WARP_SIZE) rec_delta_commit_fused(
+// One resident block per SM is enough (shared tile bounds occupancy); asking for no more keeps
+// older ptxas releases from spilling the register-resident column state.
+__global__ void __launch_bounds__(COMMIT_COLS * WARP_SIZE, 1) rec_delta_commit_fused(
     void* __restrict__ state,
     const float* __restrict__ qkv0,
     const float* __restrict__ qkv1,
