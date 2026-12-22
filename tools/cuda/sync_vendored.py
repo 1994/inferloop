@@ -126,6 +126,10 @@ def wrapper_include_roots(
         for cu_path in sorted(kernels_root.glob(library.wrapper_glob)):
             text = cu_path.read_text(errors="ignore")
             for kind, target in INCLUDE_RE.findall(text):
+                if kind == '"' and (
+                    (cu_path.parent / target).is_file() or (kernels_root / target).is_file()
+                ):
+                    continue
                 resolved = resolve_include(library, root, None, kind, target)
                 if resolved is not None:
                     roots.add(resolved)

@@ -51,6 +51,13 @@ make check-vendored
 所有平台检查源文件与 vendored 上游头文件哈希及 CUDA 静态 lint，不要求本机安装 CUDA Toolkit 或 GPU。
 `make check-rust` 和 `make test-cuda-hosted` 都调用同一入口。
 
+## 共享设备头文件
+
+`common/` 目录存放仅 CUDA 使用的共享设备原语（`reduce.cuh`、`convert.cuh`、`math.cuh`、`canonical_fp8.cuh`、`mma.cuh`、`pdl.cuh`），
+跨后端（MSL + CUDA）的 ABI、数学与权重/KV 编解码仍放在 `../../kernel-api/include/`。
+数值归约顺序、舍入契约以及只降不升的重复/长度门禁见
+[CUDA 后端文档](../../../../docs/backends/cuda.md#124-制品与共享设备头)。
+
 ## 重建与同步
 
 `tools/cuda/sync_vendored.py` 为每个库（`flashinfer`、`cutlass`）登记上游地址、include 目录与所属路径；

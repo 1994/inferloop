@@ -26,106 +26,24 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math.h>
+#include "common/canonical_fp8.cuh"
+#include "common/convert.cuh"
 
-__device__ __forceinline__ float fp8_scalar(unsigned char x) {
-    const unsigned sign = (unsigned(x) & 0x80u) << 24u;
-    const unsigned exponent = (unsigned(x) & 0x7fu) >> 3u;
-    const unsigned mantissa = unsigned(x) & 0x7u;
-    if (exponent == 0u) {
-        const float magnitude = float(mantissa) * (1.0f / 512.0f);
-        return sign == 0u ? magnitude : -magnitude;
-    }
-    return __uint_as_float(sign | ((exponent + 120u) << 23u) | (mantissa << 20u));
-}
+using infer_cuda::widen_pair;
+using infer_cuda::canonical_exp;
+using infer_cuda::key_layout;
+using infer_cuda::dot_eight;
+using infer_cuda::paired_half;
+using infer_cuda::add_pair;
+using infer_cuda::weighted_value;
 
 // Preserve all 256 existing FP8 code meanings, including reserved +/-480.
-__device__ __forceinline__ unsigned widen_pair(unsigned short raw) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-    union { __half2_raw half; unsigned bits; } packed;
-    packed.half=__nv_cvt_fp8x2_to_halfraw2(raw,__NV_E4M3);
-    if((raw&0x7fu)==0x7fu)
-        packed.bits=(packed.bits&0xffff0000u)|0x5f80u|((unsigned(raw)&0x80u)<<8u);
-    if((raw&0x7f00u)==0x7f00u)
-        packed.bits=(packed.bits&0x0000ffffu)|0x5f800000u|((unsigned(raw)&0x8000u)<<16u);
-    return packed.bits;
-#else
-    const __half2 h2 = __floats2half2_rn(
-        fp8_scalar(static_cast<unsigned char>(raw & 0xffu)),
-        fp8_scalar(static_cast<unsigned char>((raw >> 8u) & 0xffu)));
-    union { __half2 half; unsigned bits; } packed;
-    packed.half = h2;
-    return packed.bits;
-#endif
-}
 // Preserve the pinned Rust/PTX exponential, including its explicit range reduction.
 // Using expf or __expf here would change the numerical contract independently of layout.
-__device__ __forceinline__ float canonical_exp(float x) {
-    float result;
-    asm volatile(
-        "{ .reg .f32 a,b,c,d,e,f,g,h; .reg .b32 bits; "
-        "fma.rn.f32 a,%1,0f3BBB989D,0f3F000000; "
-        "cvt.sat.f32.f32 b,a; "
-        "fma.rm.f32 c,b,0f437C0000,0f4B400001; "
-        "add.rn.f32 d,c,0fCB40007F; "
-        "neg.f32 e,d; "
-        "fma.rn.f32 f,%1,0f3FB8AA3B,e; "
-        "fma.rn.f32 g,%1,0f32A57060,f; "
-        "mov.b32 bits,c; shl.b32 bits,bits,23; "
-        "ex2.approx.ftz.f32 h,g; "
-        "mov.b32 a,bits; mul.rn.f32 %0,h,a; }"
-        : "=f"(result) : "f"(x));
-    return result;
-}
 // Each half of a16-element dot-lane fragment is contiguous and aligned16bytes.
 // Consumer warp lanes address consecutive16byte fragments, so every128byte shared
 // transaction covers eight distinct16byte fragments without consumer bank conflicts.
-__device__ __forceinline__ int key_layout(int index) {
-    const int row=index/256,dimension=index%256;
-    return row*256+(dimension/8%2)*128+(dimension/16)*8+dimension%8;
-}
-__device__ __forceinline__ float2 dot_eight(
-    const float* q,const __half* key,float scale) {
-    unsigned a,b,c,d;
-    const unsigned address=unsigned(__cvta_generic_to_shared(key));
-    asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3},[%4];"
-                 : "=r"(a),"=r"(b),"=r"(c),"=r"(d) : "r"(address));
-    union { unsigned bits; __half2 half; } pair;
-    float p[8];
-    pair.bits=a;
-    p[0]=__fmul_rn(q[0],__fmul_rn(__low2float(pair.half),scale));
-    p[1]=__fmul_rn(q[1],__fmul_rn(__high2float(pair.half),scale));
-    pair.bits=b;
-    p[2]=__fmul_rn(q[2],__fmul_rn(__low2float(pair.half),scale));
-    p[3]=__fmul_rn(q[3],__fmul_rn(__high2float(pair.half),scale));
-    pair.bits=c;
-    p[4]=__fmul_rn(q[4],__fmul_rn(__low2float(pair.half),scale));
-    p[5]=__fmul_rn(q[5],__fmul_rn(__high2float(pair.half),scale));
-    pair.bits=d;
-    p[6]=__fmul_rn(q[6],__fmul_rn(__low2float(pair.half),scale));
-    p[7]=__fmul_rn(q[7],__fmul_rn(__high2float(pair.half),scale));
-    return make_float2((p[0]+p[2])+(p[4]+p[6]),
-                       (p[1]+p[3])+(p[5]+p[7]));
-}
-
 // Paired shared loads preserve the original two scalar F32 values.
-__device__ __forceinline__ float2 paired_half(const __half* pointer) {
-    unsigned raw;
-    const unsigned address=unsigned(__cvta_generic_to_shared(pointer));
-    asm volatile("ld.shared.b32 %0,[%1];" : "=r"(raw) : "r"(address));
-    union { unsigned raw; __half2 value; } pair;
-    pair.raw=raw;
-    return make_float2(__low2float(pair.value),__high2float(pair.value));
-}
-__device__ __forceinline__ float2 add_pair(float2 a,float2 b) {
-    return make_float2(__fadd_rn(a.x,b.x),__fadd_rn(a.y,b.y));
-}
-__device__ __forceinline__ float2 weighted_value(
-    const __half* values,const float* probabilities,int row,int dimension,float scale) {
-    const float2 value=paired_half(values+row*256+dimension);
-    const float p=probabilities[row];
-    return make_float2(__fmul_rn(__fmul_rn(value.x,scale),p),
-                      __fmul_rn(__fmul_rn(value.y,scale),p));
-}
 // One row's 8 halves for lane l: dims 8l..8l+7, as four float2 (dim 2c, 2c+1).
 // The four u32 are 16B-aligned and contiguous; LDS.128 is conflict-free because
 // consecutive lanes step 16B, so each 8-lane phase hits banks {0,4,...,28}.

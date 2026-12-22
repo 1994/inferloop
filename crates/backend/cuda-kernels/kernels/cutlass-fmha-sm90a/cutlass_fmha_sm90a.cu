@@ -5,8 +5,25 @@
 #include <cutlass/bfloat16.h>
 #include <cuda_bf16.h>
 #include <stdint.h>
+#include "common/convert.cuh"
+#include "common/math.cuh"
+#include "common/mma.cuh"
 
 namespace {
+
+using infer_cuda::smem_u32;
+using infer_cuda::make_desc_sw128;
+using infer_cuda::sw128_off;
+using infer_cuda::cp_async_cg_16;
+using infer_cuda::cp_async_commit;
+using infer_cuda::cp_async_wait;
+using infer_cuda::wgmma_fence;
+using infer_cuda::wgmma_commit;
+using infer_cuda::wgmma_wait;
+using infer_cuda::wgmma_bf16_ss;
+using infer_cuda::wgmma_bf16_rs_mn;
+using infer_cuda::pack_bf16x2;
+using infer_cuda::safe_exp2;
 
 constexpr int kWarpgroups = 2;
 constexpr int kWgRows = 64;
@@ -19,148 +36,7 @@ constexpr float kLog2E = 1.4426950408889634f;
 constexpr float kLn2 = 0.6931471805599453f;
 constexpr float kNegInf = -3.4028234663852886e+38f;
 
-__device__ __forceinline__ uint32_t smem_u32(const void* ptr) {
-  return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
-}
-
 // 128B-swizzled GMMA descriptor (layout_type = 1, SBO = 1024 B => 64).
-__device__ __forceinline__ uint64_t make_desc_sw128(uint32_t smem_addr) {
-  uint64_t desc = 0;
-  desc |= static_cast<uint64_t>((smem_addr >> 4) & 0x3FFFu);
-  desc |= static_cast<uint64_t>(64u) << 32;
-  desc |= static_cast<uint64_t>(1u) << 62;
-  return desc;
-}
-
-__device__ __forceinline__ uint32_t sw128_off(int row, int col_byte) {
-  return static_cast<uint32_t>(row * 128 + (col_byte ^ ((row & 7) << 4)));
-}
-
-__device__ __forceinline__ void cp_async_cg_16(uint32_t smem_addr, const void* gmem_ptr, bool pred) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  int bytes = pred ? 16 : 0;
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-               :: "r"(smem_addr), "l"(gmem_ptr), "r"(bytes));
-#else
-  (void)smem_addr;
-  (void)gmem_ptr;
-  (void)pred;
-#endif
-}
-
-__device__ __forceinline__ void cp_async_commit() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  asm volatile("cp.async.commit_group;\n" ::: "memory");
-#endif
-}
-
-template <int N>
-__device__ __forceinline__ void cp_async_wait() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
-#endif
-}
-
-__device__ __forceinline__ void wgmma_fence() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-  asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
-#endif
-}
-
-__device__ __forceinline__ void wgmma_commit() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
-#endif
-}
-
-template <int N>
-__device__ __forceinline__ void wgmma_wait() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("wgmma.wait_group.sync.aligned %0;\n" :: "n"(N) : "memory");
-#endif
-}
-
-template <int ScaleD>
-__device__ __forceinline__ void wgmma_bf16_ss(float d[32], uint64_t desc_a, uint64_t desc_b) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile(
-      "{\n"
-      ".reg .pred p;\n"
-      "setp.ne.b32 p, %34, 0;\n"
-      "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 "
-      "{%0,  %1,  %2,  %3,  %4,  %5,  %6,  %7,  "
-      " %8,  %9,  %10, %11, %12, %13, %14, %15, "
-      " %16, %17, %18, %19, %20, %21, %22, %23, "
-      " %24, %25, %26, %27, %28, %29, %30, %31}, "
-      "%32, %33, p, 1, 1, 0, 0;\n"
-      "}\n"
-      : "+f"(d[0]),  "+f"(d[1]),  "+f"(d[2]),  "+f"(d[3]),
-        "+f"(d[4]),  "+f"(d[5]),  "+f"(d[6]),  "+f"(d[7]),
-        "+f"(d[8]),  "+f"(d[9]),  "+f"(d[10]), "+f"(d[11]),
-        "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]),
-        "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]),
-        "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]),
-        "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]),
-        "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
-      : "l"(desc_a), "l"(desc_b), "r"(ScaleD));
-#else
-  (void)d;
-  (void)desc_a;
-  (void)desc_b;
-#endif
-}
-
-template <int ScaleD>
-__device__ __forceinline__ void wgmma_bf16_rs_mn(
-    float d[32], const uint32_t a[4], uint64_t desc_b) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile(
-      "{\n"
-      ".reg .pred p;\n"
-      "setp.ne.b32 p, %37, 0;\n"
-      "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 "
-      "{%0,  %1,  %2,  %3,  %4,  %5,  %6,  %7,  "
-      " %8,  %9,  %10, %11, %12, %13, %14, %15, "
-      " %16, %17, %18, %19, %20, %21, %22, %23, "
-      " %24, %25, %26, %27, %28, %29, %30, %31}, "
-      "{%32, %33, %34, %35}, %36, p, 1, 1, 1;\n"
-      "}\n"
-      : "+f"(d[0]),  "+f"(d[1]),  "+f"(d[2]),  "+f"(d[3]),
-        "+f"(d[4]),  "+f"(d[5]),  "+f"(d[6]),  "+f"(d[7]),
-        "+f"(d[8]),  "+f"(d[9]),  "+f"(d[10]), "+f"(d[11]),
-        "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]),
-        "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]),
-        "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]),
-        "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]),
-        "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc_b), "r"(ScaleD));
-#else
-  (void)d;
-  (void)a;
-  (void)desc_b;
-#endif
-}
-
-__device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
-  __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
-  return *reinterpret_cast<const uint32_t*>(&v);
-}
-
-__device__ __forceinline__ float safe_exp2(float x) {
-  return x <= -126.0f ? 0.0f : exp2f(x);
-}
-
-__device__ __forceinline__ int paged_kv_row(
-    const int* __restrict__ page_table, int kv_pos, int capacity) {
-  if (kv_pos < 0 || kv_pos >= capacity) {
-    return -1;
-  }
-  int page_idx = kv_pos / kPageSize;
-  int page_off = kv_pos - page_idx * kPageSize;
-  return page_table[page_idx] * kPageSize + page_off;
-}
-
 template <int HEAD_DIM_QK>
 __device__ __forceinline__ void load_coop_q(
     uint32_t smem_base,
@@ -219,7 +95,7 @@ __device__ __forceinline__ void load_coop_kv(
     int c_in_chunk = (col_vec & 7) << 4;
     int kv_pos = kv_tile_start + r;
     bool valid = (kv_pos < kv_len);
-    int phys_row = valid ? paged_kv_row(page_table, kv_pos, capacity) : -1;
+    int phys_row = valid ? infer_cuda::paged_kv_row(page_table, kv_pos, kPageSize, capacity) : -1;
     valid = valid && (phys_row >= 0);
     const __nv_bfloat16* src = valid
         ? (cache + static_cast<int64_t>(phys_row) * row_stride +

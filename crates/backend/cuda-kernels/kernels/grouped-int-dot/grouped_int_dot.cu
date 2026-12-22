@@ -112,7 +112,7 @@ __device__ __forceinline__ uint32_t gather(const uint32_t (&lanes)[4], uint32_t 
 // codes are below 64, so they read the same as signed bytes; byte codes are returned as
 // `code - 128`, which `dp4a` multiplies as signed bytes.
 template <int PACK>
-__device__ __forceinline__ void decode(const Params& p, int tile_span, int g, int half, int word,
+__device__ __forceinline__ void decode_grouped_tile(const Params& p, int tile_span, int g, int half, int word,
                                        uint32_t (&low)[4][4], uint32_t (&high)[4][4]) {
     const int first = half * 16;
     if constexpr (PACK == BYTE) {
@@ -192,7 +192,7 @@ __device__ __forceinline__ void decode(const Params& p, int tile_span, int g, in
 }
 
 template <int PACK, bool BIAS, int R, int TILES, int KSPLIT>
-__device__ void project(const Params& p) {
+__device__ void project_grouped_int(const Params& p) {
     static_assert(TILES * KSPLIT * WARP == THREADS, "eight warps per CTA");
     constexpr int GROUP_THREADS = TILES * WARP;
     __shared__ Quantized<R, KSPLIT> s;
@@ -228,7 +228,7 @@ __device__ void project(const Params& p) {
         const int tile_span = tile * spans + span;
         uint32_t low[4][4];
         uint32_t high[4][4];
-        decode<PACK>(p, tile_span, g, half, word, low, high);
+        decode_grouped_tile<PACK>(p, tile_span, g, half, word, low, high);
         const int group_low = (g * 64 + half * 16) / GROUP;
         const int group_high = (g * 64 + 32 + half * 16) / GROUP;
         const float4 f_low = *reinterpret_cast<const float4*>(
@@ -327,7 +327,7 @@ __device__ void project(const Params& p) {
         const float *factors, const float *biases, int rows, int outputs, int columns, int zero
 
 #define GROUPED_INT_DOT_BODY(PACK, BIAS, R, TILES, KSPLIT)                                       \
-    project<PACK, BIAS, R, TILES, KSPLIT>(                                                      \
+    project_grouped_int<PACK, BIAS, R, TILES, KSPLIT>(                                          \
         Params{out, x, codes, high, factors, biases, rows, outputs, columns, zero})
 
 extern "C" __global__ void __launch_bounds__(THREADS, 1)

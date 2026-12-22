@@ -59,6 +59,7 @@ def main():
     shutil.rmtree(staging, ignore_errors=True)
     staging.mkdir(parents=True)
     entries = []
+    kernels_inc = REPO / "crates/backend/cuda-kernels/kernels"
     for kernel in registry["kernels"]:
         source = REPO / kernel["source"]
         cubin = staging / kernel["cubin"]
@@ -67,6 +68,8 @@ def main():
             "--cubin",
             f"-arch={arguments.arch}",
             "-O3",
+            "-I",
+            str(kernels_inc),
             *registry["flags"],
             str(source),
             "-o",

@@ -4,7 +4,7 @@ Metal 后端（`infer-backend-metal`）在 Apple GPU 上执行与 CUDA 相同的
 
 ## 13.1 执行模型
 
-- **编译。** 着色器源码在加载时编译为 MSL pipeline，编译前拼接 `infer_abi.h` 与 `infer_math.h`；节点与不可变 buffer 在加载期预绑定，scratch 按 dataflow lifetime 分配。
+- **编译。** 着色器源码在加载时编译为 MSL pipeline，编译前按 `shaders.rs` 的顺序拼接共享头（`infer_abi.h`、`infer_math.h`、`infer_codebooks.h`、`infer_formats.h`、`common.metal`、`storage.metal`）与各算子族 `.metal` 文件；节点与不可变 buffer 在加载期预绑定，scratch 按 dataflow lifetime 分配。静态门禁（`tools/check/metal_lint.py`）校验 `shaders.rs`/`registry.rs` 一致性、禁止 `double` 与无原因诊断抑制、禁止覆盖共享辅助函数或跨文件重复定义 `kernel`/`inline` 函数、要求统一通过 `common.metal` 解码 BF16，并约束单文件 ≤ 600 行、单函数 ≤ 150 行、单行 ≤ 100 列、每行至多一条语句。
 - **提交。** 每个 compute flight 独占共享 scratch，深度为 1；同一请求的步骤编码在同一个 command buffer 内。ticket 绑定 executor owner，完成后才能读取 shared output。
 - **prompt 宽度。** 经 `execution_profile` 报告（默认 256 行），scheduler 的 prompt 量子据此设定，与 CUDA 走同一条推导。
 - **计算精度。** activation、累加与 recurrent 状态使用 F32；KV 元素为 F32 或 F16（加载时选定，attention 以 F32 累加）。

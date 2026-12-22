@@ -229,5 +229,171 @@ ptxas info    : Used 48 registers, used 2 barriers, 16384 bytes smem, 448 bytes 
         self.assertTrue(callable(shutil.which))
 
 
+class CudaLintRatchetTests(unittest.TestCase):
+    def _empty_baseline(self):
+        return {
+            "schema": check_cuda_lint.BASELINE_SCHEMA,
+            "max_file_lines": check_cuda_lint.MAX_CUDA_FILE_LINES,
+            "max_function_lines": check_cuda_lint.MAX_CUDA_FN_LINES,
+            "shared_helper_shadows": {},
+            "duplicate_device_helpers": {},
+            "file_line_limits": {},
+            "function_line_limits": {},
+        }
+
+    def test_parse_cuda_functions_handles_templates_multiline_and_decls(self):
+        source = (
+            "// __device__ void fake_in_comment() {}\n"
+            "__device__ void forward_decl(int x);\n"
+            "template <int N>\n"
+            "__device__ __forceinline__ void\n"
+            "wait_n(const float* ptr) {\n"
+            '    const char* s = "__global__ void fake_in_string() {}";\n'
+            "    (void)s;\n"
+            "    (void)ptr;\n"
+            "}\n"
+            "__global__ void __launch_bounds__(128, 4) entry(\n"
+            "    float* out,\n"
+            "    int n) {\n"
+            "    if (n > 0) {\n"
+            "        out[0] = 0.0f;\n"
+            "    }\n"
+            "}\n"
+        )
+        fns = check_cuda_lint.parse_cuda_functions(source)
+        self.assertEqual(
+            [(f.kind, f.name, f.start_line, f.end_line) for f in fns],
+            [
+                ("__device__", "wait_n", 3, 9),
+                ("__global__", "entry", 10, 16),
+            ],
+        )
+
+    def test_check_common_headers_validates_guards_namespace_size_and_dups(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            common = Path(tmp) / "common"
+            common.mkdir()
+            (common / "a.cuh").write_text(
+                "__device__ float foo(float x) { return x; }\n" + "// pad\n" * 601
+            )
+            (common / "b.cuh").write_text(
+                "#pragma once\nnamespace infer_cuda {\n"
+                "__device__ float foo(float x) { return x; }\n}\n"
+            )
+            helpers, errors = check_cuda_lint.check_common_headers(common)
+            self.assertIn("foo", helpers)
+            joined = "\n".join(errors)
+            self.assertIn("missing `#pragma once`", joined)
+            self.assertIn("namespace infer_cuda", joined)
+            self.assertIn("exceeds shared-header limit", joined)
+            self.assertIn("defined in multiple common headers", joined)
+
+    def test_shadow_and_duplicate_ratchets_block_growth_and_require_shrinking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kernels_root = Path(tmp) / "kernels"
+            common_root = kernels_root / "common"
+            (kernels_root / "fam-a").mkdir(parents=True)
+            (kernels_root / "fam-b").mkdir(parents=True)
+            common_root.mkdir(parents=True)
+            (kernels_root / "fam-a/a.cu").write_text(
+                "__device__ float warp_sum(float v) { return v; }\n"
+                "__device__ float local_dup(float v) { return v; }\n"
+            )
+            (kernels_root / "fam-b/b.cu").write_text(
+                "__device__ float local_dup(float v) { return v; }\n"
+            )
+            live = check_cuda_lint.collect_kernel_metrics(
+                kernels_root=kernels_root,
+                common_root=common_root,
+                shared_helpers={"warp_sum"},
+            )
+            errors = check_cuda_lint.compare_ratchet(live, self._empty_baseline())
+            self.assertEqual(len(errors), 2)
+            self.assertTrue(any("Shared helper shadow `warp_sum`" in e for e in errors))
+            self.assertTrue(any("Duplicate __device__ helper `local_dup`" in e for e in errors))
+
+            # Baselined matches cleanly.
+            self.assertEqual(check_cuda_lint.compare_ratchet(live, live), [])
+
+            # Adding a third file to a baselined duplicate fails.
+            (kernels_root / "fam-c").mkdir()
+            (kernels_root / "fam-c/c.cu").write_text(
+                "__device__ float local_dup(float v) { return v; }\n"
+            )
+            grown = check_cuda_lint.collect_kernel_metrics(
+                kernels_root=kernels_root,
+                common_root=common_root,
+                shared_helpers={"warp_sum"},
+            )
+            errs = check_cuda_lint.compare_ratchet(grown, live)
+            self.assertTrue(any("fam-c/c.cu" in e for e in errs))
+
+            # Removing a shadow requires shrinking the baseline.
+            (kernels_root / "fam-c/c.cu").unlink()
+            (kernels_root / "fam-a/a.cu").write_text(
+                "__device__ float local_dup(float v) { return v; }\n"
+            )
+            shrunk = check_cuda_lint.collect_kernel_metrics(
+                kernels_root=kernels_root,
+                common_root=common_root,
+                shared_helpers={"warp_sum"},
+            )
+            errs = check_cuda_lint.compare_ratchet(shrunk, live)
+            self.assertTrue(any("shrink tools/cuda/cuda-lint-baseline.json" in e for e in errs))
+
+    def test_file_and_function_length_ratchets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kernels_root = Path(tmp) / "kernels"
+            common_root = kernels_root / "common"
+            (kernels_root / "fam").mkdir(parents=True)
+            common_root.mkdir(parents=True)
+            body = "    x += 1.0f;\n" * 155
+            pad = "// line\n" * 450
+            (kernels_root / "fam/big.cu").write_text(
+                f"__global__ void huge(float* out) {{\n    float x = 0.0f;\n{body}"
+                f"    out[0] = x;\n}}\n{pad}"
+            )
+            live = check_cuda_lint.collect_kernel_metrics(
+                kernels_root=kernels_root, common_root=common_root, shared_helpers=set()
+            )
+            self.assertIn("fam/big.cu", live["file_line_limits"])
+            self.assertIn("fam/big.cu::huge", live["function_line_limits"])
+
+            errs = check_cuda_lint.compare_ratchet(live, self._empty_baseline())
+            self.assertEqual(len(errs), 2)
+            self.assertEqual(check_cuda_lint.compare_ratchet(live, live), [])
+
+            # Growing by 1 line fails both file and function limits.
+            grown = {
+                **live,
+                "file_line_limits": {"fam/big.cu": live["file_line_limits"]["fam/big.cu"] + 1},
+                "function_line_limits": {
+                    "fam/big.cu::huge": live["function_line_limits"]["fam/big.cu::huge"] + 1
+                },
+            }
+            errs = check_cuda_lint.compare_ratchet(grown, live)
+            self.assertTrue(any("grew from" in e for e in errs))
+            _, shrink_errs = check_cuda_lint.shrink_baseline(grown, live)
+            self.assertTrue(any("cannot grow" in e for e in shrink_errs))
+
+            # Shrinking passes `shrink_baseline` and fails `compare_ratchet` until updated.
+            shrunk = {
+                **live,
+                "file_line_limits": {},
+                "function_line_limits": {
+                    "fam/big.cu::huge": live["function_line_limits"]["fam/big.cu::huge"] - 2
+                },
+            }
+            errs = check_cuda_lint.compare_ratchet(shrunk, live)
+            self.assertTrue(any("remove from" in e for e in errs))
+            self.assertTrue(any("shrank from" in e for e in errs))
+            updated, shrink_errs = check_cuda_lint.shrink_baseline(shrunk, live)
+            self.assertEqual(shrink_errs, [])
+            self.assertEqual(updated, shrunk)
+
+    def test_repo_passes_cuda_lint_and_ratchet(self):
+        self.assertEqual(check_cuda_lint.run_checks(), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
