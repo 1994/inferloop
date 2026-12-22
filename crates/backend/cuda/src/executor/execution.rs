@@ -305,6 +305,9 @@ impl CudaExecutor {
         }
         let mut snapshots: Vec<PendingSnapshot> = Vec::new();
         let result = self.run_grouped(tasks, &mut snapshots).await;
+        let step_snapshot_bytes = snapshots.iter().fold(0_u64, |sum, pending| {
+            sum.saturating_add(pending.snapshot.bytes)
+        });
         let device = self.loaded.device();
         let published = snapshots.into_iter().try_for_each(|pending| {
             let outcome = if pending.coalesce_pin {
@@ -334,7 +337,12 @@ impl CudaExecutor {
                 other => other,
             }
         });
-        let result = result.and_then(|outputs| published.map(|()| outputs));
+        let result = result
+            .and_then(|outputs| published.map(|()| outputs))
+            .and_then(|outputs| {
+                self.relieve_prefix_pressure(step_snapshot_bytes)
+                    .map(|()| outputs)
+            });
         if result.is_err() {
             for task in tasks {
                 if let Some(state) = self.states.get_mut(&task.state) {
@@ -343,6 +351,32 @@ impl CudaExecutor {
             }
         }
         result
+    }
+
+    /// Demote device prefix snapshots to host RAM while free device memory is below what the
+    /// next step may allocate outside every quote: the same step's snapshots again and the
+    /// shared prompt scratch. The hot budget is a share of the state budget that a slot pool
+    /// may already fund in full, so snapshots must only occupy memory no owner has claimed.
+    ///
+    /// # Errors
+    /// Propagates device memory queries and reclaim failures.
+    fn relieve_prefix_pressure(&mut self, step_snapshot_bytes: u64) -> Result<()> {
+        // Only a step that published snapshots grows them; decode steps skip the device query.
+        if step_snapshot_bytes == 0 || self.prefix.is_empty() {
+            return Ok(());
+        }
+        let floor = self
+            .loaded
+            .shared_scratch_bytes()?
+            .saturating_add(step_snapshot_bytes);
+        while self.physical_available()? < floor {
+            let device = self.loaded.device();
+            if !self.prefix.evict_hot(device, self.slots.as_mut()) {
+                break;
+            }
+            device.reclaim_barrier()?;
+        }
+        Ok(())
     }
 
     pub(super) fn prepare_execution(&mut self) -> Result<()> {

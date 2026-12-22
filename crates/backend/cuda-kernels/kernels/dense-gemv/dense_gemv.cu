@@ -63,6 +63,8 @@ constexpr int VECTOR = 8;
 constexpr int MAX_SEGMENTS = 8;
 constexpr int MAX_BATCH_ROWS_8 = 8;
 constexpr int MAX_BATCH_ROWS_16 = 16;
+constexpr int MAX_BATCH_ROWS_32 = 32;
+constexpr int MAX_BATCH_ROWS_64 = 64;
 constexpr int MMA_M = 16;
 constexpr int MMA_N = 8;
 constexpr int MMA_K = 16;
@@ -1902,6 +1904,80 @@ dense_mma_rows16_sk_lb_bf16(float* __restrict__ scratch, int* __restrict__ count
     void* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};
     const int rows[MAX_SEGMENTS] = {r0, r1, r2, r3, r4, r5, r6, r7};
     project_mma_rows<MAX_BATCH_ROWS_16, true, true, true>(scratch, counters, split_k, total_n, x,
+                                                          batch_rows, columns, segments,
+                                                          f32_out_mask, weights, outs, rows);
+}
+
+// Wide BF16 Tensor Core launches (17..=32 rows): pooled verification
+// stacks every slot's candidates, and each weight tile still streams once for all of them.
+extern "C" __global__ void __launch_bounds__(THREADS, 2)
+dense_mma_rows32_bf16(DENSE_GEMV_ROWS_BF16_PARAMETERS) {
+    await_predecessor();
+    const void* const weights[MAX_SEGMENTS] = {w0, w1, w2, w3, w4, w5, w6, w7};
+    void* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};
+    const int rows[MAX_SEGMENTS] = {r0, r1, r2, r3, r4, r5, r6, r7};
+    project_mma_rows<MAX_BATCH_ROWS_32, false, false, true>(nullptr, nullptr, 1, 0, x, batch_rows,
+                                                            columns, segments, f32_out_mask,
+                                                            weights, outs, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS, 2)
+dense_mma_rows32_sk_bf16(float* __restrict__ scratch, int split_k, int total_n,
+                         DENSE_GEMV_ROWS_BF16_PARAMETERS) {
+    await_predecessor();
+    const void* const weights[MAX_SEGMENTS] = {w0, w1, w2, w3, w4, w5, w6, w7};
+    void* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};
+    const int rows[MAX_SEGMENTS] = {r0, r1, r2, r3, r4, r5, r6, r7};
+    project_mma_rows<MAX_BATCH_ROWS_32, true, false, true>(scratch, nullptr, split_k, total_n, x,
+                                                           batch_rows, columns, segments,
+                                                           f32_out_mask, weights, outs, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS, 2)
+dense_mma_rows32_sk_lb_bf16(float* __restrict__ scratch, int* __restrict__ counters, int split_k,
+                            int total_n, DENSE_GEMV_ROWS_BF16_PARAMETERS) {
+    await_predecessor();
+    const void* const weights[MAX_SEGMENTS] = {w0, w1, w2, w3, w4, w5, w6, w7};
+    void* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};
+    const int rows[MAX_SEGMENTS] = {r0, r1, r2, r3, r4, r5, r6, r7};
+    project_mma_rows<MAX_BATCH_ROWS_32, true, true, true>(scratch, counters, split_k, total_n, x,
+                                                          batch_rows, columns, segments,
+                                                          f32_out_mask, weights, outs, rows);
+}
+
+// Wide BF16 Tensor Core launches (33..=64 rows): pooled verification
+// stacks every slot's candidates, and each weight tile still streams once for all of them.
+extern "C" __global__ void __launch_bounds__(THREADS, 2)
+dense_mma_rows64_bf16(DENSE_GEMV_ROWS_BF16_PARAMETERS) {
+    await_predecessor();
+    const void* const weights[MAX_SEGMENTS] = {w0, w1, w2, w3, w4, w5, w6, w7};
+    void* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};
+    const int rows[MAX_SEGMENTS] = {r0, r1, r2, r3, r4, r5, r6, r7};
+    project_mma_rows<MAX_BATCH_ROWS_64, false, false, true>(nullptr, nullptr, 1, 0, x, batch_rows,
+                                                            columns, segments, f32_out_mask,
+                                                            weights, outs, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS, 2)
+dense_mma_rows64_sk_bf16(float* __restrict__ scratch, int split_k, int total_n,
+                         DENSE_GEMV_ROWS_BF16_PARAMETERS) {
+    await_predecessor();
+    const void* const weights[MAX_SEGMENTS] = {w0, w1, w2, w3, w4, w5, w6, w7};
+    void* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};
+    const int rows[MAX_SEGMENTS] = {r0, r1, r2, r3, r4, r5, r6, r7};
+    project_mma_rows<MAX_BATCH_ROWS_64, true, false, true>(scratch, nullptr, split_k, total_n, x,
+                                                           batch_rows, columns, segments,
+                                                           f32_out_mask, weights, outs, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS, 2)
+dense_mma_rows64_sk_lb_bf16(float* __restrict__ scratch, int* __restrict__ counters, int split_k,
+                            int total_n, DENSE_GEMV_ROWS_BF16_PARAMETERS) {
+    await_predecessor();
+    const void* const weights[MAX_SEGMENTS] = {w0, w1, w2, w3, w4, w5, w6, w7};
+    void* const outs[MAX_SEGMENTS] = {o0, o1, o2, o3, o4, o5, o6, o7};
+    const int rows[MAX_SEGMENTS] = {r0, r1, r2, r3, r4, r5, r6, r7};
+    project_mma_rows<MAX_BATCH_ROWS_64, true, true, true>(scratch, counters, split_k, total_n, x,
                                                           batch_rows, columns, segments,
                                                           f32_out_mask, weights, outs, rows);
 }

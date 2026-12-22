@@ -10,7 +10,8 @@ use crate::constants::{ATTENTION_SPLIT_THRESHOLD, KV_BLOCK_TOKENS};
 use crate::device::{CudaDevice, DeviceProfile, device_error};
 use crate::kernel_source::runtime::Allocation;
 use crate::tuning::attention::decode::{
-    GROUPED_ROWS, grouped_parts_for, grouped_scratch_groups, partitions,
+    GROUPED_ROWS, lanes_parts_for, lanes_scratch_groups, partitions, stacked_parts_for,
+    stacked_scratch_groups,
 };
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
@@ -50,11 +51,11 @@ fn partial_rows(
     multiprocessors: usize,
 ) -> Option<usize> {
     let lanes = slots.checked_mul(table_group)?;
-    let per_lane = grouped_scratch_groups(heads, kv_heads, multiprocessors, lanes)?
-        .checked_mul(GROUPED_ROWS)?;
+    let per_lane =
+        lanes_scratch_groups(heads, kv_heads, multiprocessors, lanes)?.checked_mul(GROUPED_ROWS)?;
     let group = heads / kv_heads;
     let stacked = if table_group > 1 && stacked_mma_shape(table_group * group, dim) {
-        grouped_scratch_groups(heads, kv_heads, multiprocessors, slots)?
+        stacked_scratch_groups(kv_heads, multiprocessors, slots)?
             .checked_mul(table_group)?
             .checked_mul(group)?
     } else {
@@ -71,8 +72,11 @@ fn launch_split(
     (lanes, table_group, stacked): (usize, usize, bool),
     multiprocessors: usize,
 ) -> Option<(usize, usize)> {
-    let width = if stacked { lanes / table_group } else { lanes };
-    let parts = grouped_parts_for(heads, kv_heads, multiprocessors, width)?;
+    let parts = if stacked {
+        stacked_parts_for(kv_heads, multiprocessors, lanes / table_group)?
+    } else {
+        lanes_parts_for(heads, kv_heads, multiprocessors, lanes)?
+    };
     let per_head = if stacked {
         heads
     } else {

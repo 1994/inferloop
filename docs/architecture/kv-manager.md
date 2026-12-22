@@ -64,6 +64,8 @@ available_blocks = free_blocks + unpinned_cache_only_blocks
 
 active 与 cache 可以共享同一块，容量按 unique block 统计；pinned cache-only 不可回收。压力下先淘汰 cache-only，再由调度策略选择安全的重算 victim。恢复前缀时先映射 cache 持有的页，只为复制恢复的行增页；在匹配之前按整个 prompt 增页会先回收请求自己要复用的前缀。固定驻留字节、私有状态、cache snapshot 与 host mirror 分别统计。
 
+CUDA 设备前缀快照（递归状态与未分页的部分）的热预算是状态预算的一个份额，而 slot pool 可以按同一预算占满显存，快照本身不在任何报价里。因此每个发布了快照的步骤结束后，只要空闲显存低于下一步可能在报价之外分配的量（同一步的快照字节加共享 prompt scratch），就把设备快照降级到主机冷层，直到空闲显存够用或没有可降级项。只解码的步骤不发布快照，也不查询显存。
+
 ## Metal 布局、COW 与 prefix
 
 - 每层 K/V plane 形状为 `[blocks, block_size, kv_width]`，元素为 F32 或 F16（加载时选定，attention 以 F32 累加），sequence 用持久页表定位块；conv / delta / hidden / logits 为私有设备 buffer。attention 的 KV 写入与读取分 pass。

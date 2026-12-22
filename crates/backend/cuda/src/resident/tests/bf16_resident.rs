@@ -343,7 +343,7 @@ fn run_fp8_slots(
     let mut nvfp4 = nvfp4_gemm::Workspace::new(device, graph, weights, &[])?;
     let captured = device.tile().capture(|scope| {
         for node in &graph.nodes {
-            batch_projection::record_slots(scope, node, arena, weights, &mut nvfp4, None)?;
+            batch_projection::record_slots(scope, node, arena, weights, (&mut nvfp4, None), None)?;
         }
         Ok(())
     })?;

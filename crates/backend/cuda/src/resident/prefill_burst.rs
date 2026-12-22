@@ -373,6 +373,15 @@ impl Storage {
     }
 }
 
+/// KV positions every segment's program can address: the narrowest program's reach.
+fn shared_reach(capacity: usize, programs: &[&mut program::DeviceProgram]) -> usize {
+    programs
+        .iter()
+        .map(|program| program::reach(capacity, program.fp8_states()))
+        .min()
+        .unwrap_or(capacity)
+}
+
 impl PromptBurst {
     /// Capture one graph over `programs`, each a resident slot's program.
     /// # Errors
@@ -404,11 +413,7 @@ impl PromptBurst {
         nvfp4.ensure_width(device, graph, weights, rows)?;
         nvfp4.ensure_width(device, graph, weights, segments)?;
         nvfp4.prepare_prompt_rows(device, graph, weights, rows, false)?;
-        let reach = programs
-            .iter()
-            .map(|program| program::reach(capacity, program.fp8_states()))
-            .min()
-            .unwrap_or(capacity);
+        let reach = shared_reach(capacity, programs);
         let (mut attention, recurrent) = workspaces(device, graph, weights, (capacity, reach))?;
         let views = storage.segment_views(graph, segments)?;
         let bound = bind_segments(programs, views, (&storage.info_rows, &storage.rotary_rows));
@@ -443,6 +448,7 @@ impl PromptBurst {
             table_root: None,
             lanes_attention: None,
             burst: Some(binding),
+            verify_vendor: None,
         };
         let partials = match storage.scratch_partials.take() {
             Some(partials) => partials,

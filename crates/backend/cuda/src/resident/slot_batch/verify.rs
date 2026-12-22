@@ -35,7 +35,7 @@ use crate::resident::{
     planning::profile,
 };
 use infer_core::{Error, Result, TensorId};
-use infer_cuda_kernels::contract::{LMHEAD_MAX_BATCH_ROWS, Recording};
+use infer_cuda_kernels::contract::{LMHEAD_MAX_BATCH_ROWS, MAX_DENSE_SEGMENT_ROWS, Recording};
 use infer_ir::{DataflowGraph, StateKind, TensorNode, TensorOp, TensorStorage};
 use infer_kernel_api::abi::SampleRow;
 use infer_speculation::LaneDecision;
@@ -624,7 +624,7 @@ impl BatchBuilder<'_> {
                 node,
                 arena,
                 self.weights,
-                self.nvfp4,
+                (self.nvfp4, self.verify_vendor),
                 // Candidate lanes must not change the target head's reduction policy.
                 // Use the ordinary pool's slot count even in a narrow verification.
                 self.graph.features.map(|_| self.width),
@@ -877,6 +877,40 @@ impl BatchBuilder<'_> {
         )
     }
 
+    /// Run every dense projection shape a `lanes`-row verify graph may hand to the vendor GEMM
+    /// once before capture: cuBLAS picks its algorithm on first sight, which capture forbids.
+    fn warm_verify_vendor(&self, lanes: usize) -> Result<()> {
+        let Some(vendor) = self.verify_vendor else {
+            return Ok(());
+        };
+        if lanes <= MAX_DENSE_SEGMENT_ROWS {
+            return Ok(());
+        }
+        let has_experts = !self.weights.expert_banks.is_empty();
+        let mut shapes = BTreeSet::new();
+        for node in &self.graph.nodes {
+            if node.op != TensorOp::Linear {
+                continue;
+            }
+            let Some(projection) = node
+                .inputs
+                .get(1)
+                .and_then(|id| self.weights.projections.get(id))
+            else {
+                continue;
+            };
+            let Some(dense) = projection.dense() else {
+                continue;
+            };
+            let [outputs, columns] = projection.shape();
+            if shapes.insert((outputs, columns)) {
+                vendor.warm_bf16_for(lanes, dense, outputs, columns, has_experts)?;
+                vendor.warm_bf16_f32_for(lanes, dense, outputs, columns, has_experts)?;
+            }
+        }
+        Ok(())
+    }
+
     fn allocate_verify_arena(&self, lanes: usize) -> Result<ActivationArena> {
         let mut arena = ActivationArena::new_batched_with_dtype(
             self.device,
@@ -919,6 +953,7 @@ impl BatchBuilder<'_> {
         } else {
             self.slot_checkpoints(lane_states, verify, &checkpoint_ids)?
         };
+        self.warm_verify_vendor(lanes)?;
         let mut arena = self.allocate_verify_arena(lanes)?;
         let (metadata_owner, metadata) = batch::batched_metadata(self.device, lanes)?;
         let mut profile = profile::SlotProfile::for_weights(self.device, self.weights);

@@ -745,18 +745,46 @@ fn fatbin_recurrent_delta_and_chunk() {
 fn assert_pool_delta_parity(
     qkv_host: &[f32],
     (beta_host, alpha_host, meta_host): (&[f32], &[f32], &[i32]),
-    got_out: &[f32],
+    (got_out, got_state, counts): (&[f32], &[f32], &[i32]),
     (slots, lanes, kh, vh, dim): (usize, usize, usize, usize, usize),
 ) {
     let qkv_stride = 2 * kh + vh;
     let mut ref_state = vec![0.0f32; slots * vh * dim * dim];
     let mut ref_out = vec![0.0f32; slots * lanes * vh * dim];
-    for slot in 0..slots {
+    // Verification reads the state without writing it; the commit then folds each slot's
+    // accepted lanes, stopping at its count or its first masked lane.
+    let mut ref_commit = vec![0.0f32; slots * vh * dim * dim];
+    for (slot, &count) in counts.iter().enumerate().take(slots) {
         let slot_off = slot * vh * dim * dim;
+        let accepted = usize::try_from(count).expect("non-negative count");
+        let mut committing = true;
         for lane in 0..lanes {
             let row = slot * lanes + lane;
             if meta_host[row * META_FIELDS + 2] < 0 {
+                committing = false;
                 continue;
+            }
+            if committing && lane < accepted {
+                let base = row * qkv_stride;
+                for head in 0..vh {
+                    let _ = scalar_delta_token(
+                        &mut ref_commit[slot_off..slot_off + vh * dim * dim],
+                        head,
+                        (
+                            beta_host[row * vh + head],
+                            alpha_host[row * vh + head],
+                            if head == 0 { -0.4 } else { -0.3 },
+                            if head == 0 { 0.1 } else { -0.2 },
+                        ),
+                        (
+                            &qkv_host[base * dim..(base + 1) * dim],
+                            &qkv_host[(base + kh) * dim..(base + kh + 1) * dim],
+                            &qkv_host
+                                [(base + 2 * kh + head) * dim..(base + 2 * kh + head + 1) * dim],
+                        ),
+                        dim,
+                    );
+                }
             }
             let base = row * qkv_stride;
             for head in 0..vh {
@@ -782,6 +810,7 @@ fn assert_pool_delta_parity(
         }
     }
     assert_close(got_out, &ref_out, TOL_F32, "delta_verify_pool");
+    assert_close(got_state, &ref_commit, TOL_F32, "delta_commit_pool");
 }
 
 fn verify_pool_dim(device: &Device, dim: usize) {
@@ -855,7 +884,11 @@ fn verify_pool_dim(device: &Device, dim: usize) {
     assert_pool_delta_parity(
         &qkv_host,
         (&beta_host, &alpha_host, &meta_host),
-        &device.read(&out_dev).expect("read pout"),
+        (
+            &device.read(&out_dev).expect("read pout"),
+            &device.read(&state_dev).expect("read pool state"),
+            &[2, 1],
+        ),
         (SLOTS, LANES, KH, VH, dim),
     );
 }

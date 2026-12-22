@@ -19,6 +19,9 @@ pub const SPLIT_MAX_PARTS: usize = 16;
 /// Most partitions a grouped decode or verification divides the context into, independent of
 /// the device so scratch never depends on the multiprocessor count.
 pub const MAX_GROUPED_PARTS: usize = 64;
+/// Most partitions a stacked tensor-core launch divides a sequence's context into: the merge
+/// kernel's shared weight table (`MERGE_PARTS_SMEM`) holds this many partials per row.
+pub const MAX_STACKED_PARTS: usize = 128;
 /// Reduction values per partial row beside its numerator: the running maximum and sum.
 pub const PARTIAL_SCALARS: usize = 2;
 /// Lanes of one verification step sharing a grouped launch.

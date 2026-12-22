@@ -176,7 +176,7 @@ fn bf16_dense_slot_projection_matches_reference() -> TestResult {
             &fixture.graph.nodes[1],
             &fixture.arena,
             &fixture.weights,
-            &mut nvfp4,
+            (&mut nvfp4, None),
             None,
         )?;
         batch_projection::record_slots(
@@ -184,7 +184,7 @@ fn bf16_dense_slot_projection_matches_reference() -> TestResult {
             &fixture.graph.nodes[2],
             &fixture.arena,
             &fixture.weights,
-            &mut nvfp4,
+            (&mut nvfp4, None),
             None,
         )
     })?;

@@ -3697,6 +3697,12 @@ fn fatbin_dense_segments_bf16_and_rows_match_reference() {
             check_multi_row_segments_bf16(&device, cols, rows);
         }
     }
+    // Wide verify batches: every tensor-core row bucket and its tail, with and without Split-K.
+    for &cols in &[512usize, 2048usize] {
+        for &rows in &[17usize, 24, 32, 33, 48, 64] {
+            check_multi_row_segments_bf16(&device, cols, rows);
+        }
+    }
 }
 
 #[test]
