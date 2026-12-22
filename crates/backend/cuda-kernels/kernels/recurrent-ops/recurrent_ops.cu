@@ -1464,22 +1464,30 @@ __device__ __forceinline__ void rec_chunk_prepare_impl(
     __shared__ float s_b[MAX_CHUNK];
     __shared__ float s_g[MAX_CHUNK];
     __shared__ float s_exp_g[MAX_CHUNK];
+    // Rows load their gates and log decays in parallel; only the running sum is serial, in row
+    // order, so the cumulative decay is bitwise the sequential one.
+    for (int r = tid; r < c_len; r += CHUNK_PREPARE_THREADS) {
+        const int lane_r = row_beg + r;
+        const bool active = (lane_r < count) && (base + lane_r + offset >= 0);
+        const float bt = active ? betas[static_cast<int64_t>(lane_r) * vh + head] : 0.0f;
+        const float dec = active ? decays[static_cast<int64_t>(lane_r) * vh + head] : 1.0f;
+        // Zero decay (large positive A_log / alpha) wipes state; clamp log decay so
+        // s_g[i] - s_g[j] and g_last - s_g[i] never produce -inf - (-inf) == NaN.
+        s_b[r] = bt;
+        s_g[r] = active ? ((dec > 1.0e-37f) ? fminf(logf(dec), 0.0f) : -100.0f) : 0.0f;
+    }
+    __syncthreads();
     if (tid == 0) {
         float g_acc = 0.0f;
         for (int r = 0; r < c_len; ++r) {
-            const int lane_r = row_beg + r;
-            const bool active = (lane_r < count) && (base + lane_r + offset >= 0);
-            const float bt = active ? betas[static_cast<int64_t>(lane_r) * vh + head] : 0.0f;
-            const float dec = active ? decays[static_cast<int64_t>(lane_r) * vh + head] : 1.0f;
-            // Zero decay (large positive A_log / alpha) wipes state; clamp log decay so
-            // s_g[i] - s_g[j] and g_last - s_g[i] never produce -inf - (-inf) == NaN.
-            const float step = active ? ((dec > 1.0e-37f) ? fminf(logf(dec), 0.0f) : -100.0f) : 0.0f;
-            g_acc += step;
-            s_b[r] = bt;
+            g_acc += s_g[r];
             s_g[r] = g_acc;
-            s_exp_g[r] = expf(g_acc);
-            cumulative[static_cast<int64_t>(head) * lanes + lane_r] = g_acc;
         }
+    }
+    __syncthreads();
+    for (int r = tid; r < c_len; r += CHUNK_PREPARE_THREADS) {
+        s_exp_g[r] = expf(s_g[r]);
+        cumulative[static_cast<int64_t>(head) * lanes + row_beg + r] = s_g[r];
     }
     __syncthreads();
 
@@ -1661,6 +1669,9 @@ __device__ __forceinline__ void rec_chunk_prepare_impl(
     __syncthreads();
 
     float* col = work.col[tid];
+    // Each pass first stages every row's right-hand side with independent loads, then runs the
+    // forward substitution in place: the dependent chain no longer waits on global memory, and
+    // every value is computed by the same expression in the same order as before.
     for (int d = tid; d < dim; d += CHUNK_PREPARE_THREADS) {
         for (int i = 0; i < c_len; ++i) {
             const int lane_i = row_beg + i;
@@ -1668,13 +1679,18 @@ __device__ __forceinline__ void rec_chunk_prepare_impl(
             const float v_raw =
                 active ? act_load(qkv, (static_cast<int64_t>(lane_i) * qkv_stride + 2 * kh + head) * dim + d)
                        : 0.0f;
-            float u_val = s_b[i] * v_raw;
+            col[i] = s_b[i] * v_raw;
+        }
+        for (int i = 0; i < c_len; ++i) {
+            float u_val = col[i];
             const int a_row = i * (i - 1) / 2;
+            // Unrolled so the shared loads run ahead of the FMA chain; the order is unchanged.
+#pragma unroll 8
             for (int j = 0; j < i; ++j) {
                 u_val -= s_a[a_row + j] * col[j];
             }
             col[i] = u_val;
-            const int64_t dst = (static_cast<int64_t>(head) * lanes + lane_i) * dim + d;
+            const int64_t dst = (static_cast<int64_t>(head) * lanes + row_beg + i) * dim + d;
             bf16_store(u, dst, u_val);
         }
     }
@@ -1683,13 +1699,17 @@ __device__ __forceinline__ void rec_chunk_prepare_impl(
             const int lane_i = row_beg + i;
             const float k_raw =
                 bf16_load(keys, (static_cast<int64_t>(key) * lanes + lane_i) * dim + d);
-            float w_val = s_b[i] * s_exp_g[i] * k_raw;
+            col[i] = s_b[i] * s_exp_g[i] * k_raw;
+        }
+        for (int i = 0; i < c_len; ++i) {
+            float w_val = col[i];
             const int a_row = i * (i - 1) / 2;
+#pragma unroll 8
             for (int j = 0; j < i; ++j) {
                 w_val -= s_a[a_row + j] * col[j];
             }
             col[i] = w_val;
-            const int64_t dst = (static_cast<int64_t>(head) * lanes + lane_i) * dim + d;
+            const int64_t dst = (static_cast<int64_t>(head) * lanes + row_beg + i) * dim + d;
             bf16_store(w, dst, w_val);
         }
     }
