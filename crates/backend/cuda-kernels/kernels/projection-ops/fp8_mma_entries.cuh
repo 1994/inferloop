@@ -412,18 +412,6 @@ extern "C" __global__ void FP8_MMA_BOUNDS_M64_BLK proj_gemm_fp8_mma_m64_blk128(
         out, codes, x_scales, w, w_scales, rows, outputs, cols, block, w_scale_stride);
 }
 
-__device__ __forceinline__ bool fp8_blk128_tile_inactive(
-    const int* active_rows,
-    int rows,
-    int m_base
-) {
-    if (active_rows == nullptr) {
-        return false;
-    }
-    const int active = max(0, min(rows, active_rows[1]));
-    return m_base >= active;
-}
-
 __device__ __forceinline__ void fp8_blk128_scalar_fallback(
     float* out,
     const uint8_t* codes,

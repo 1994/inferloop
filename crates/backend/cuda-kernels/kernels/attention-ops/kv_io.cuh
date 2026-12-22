@@ -1,6 +1,9 @@
 // Shared KV cache format codes, load/store, staging, and warp attention helpers.
 #pragma once
 
+#include "common/convert.cuh"
+#include "common/reduce.cuh"
+
 namespace attn_ops {
 
 inline constexpr int WARP_SIZE = 32;
@@ -76,7 +79,7 @@ __device__ __forceinline__ void nvfp4_store(void* base, int64_t idx, int dim, fl
         amax = fmaxf(amax, __shfl_xor_sync(mask, amax, offset, HALF_WARP));
     }
     const uint8_t scale_bits =
-        f32_to_fp8_e4m3(fminf(amax / (INFER_E2M1_MAX * global), INFER_UE4M3_MAX));
+        infer_cuda::f32_to_fp8_e4m3(fminf(amax / (INFER_E2M1_MAX * global), INFER_UE4M3_MAX));
     const float scale = infer_ue4m3_value(scale_bits) * global;
     const uint32_t code = (scale > 0.0f) ? infer_e2m1_code(val / scale) : 0u;
     const uint32_t odd = __shfl_down_sync(mask, code, 1, HALF_WARP);
@@ -299,7 +302,7 @@ __device__ __forceinline__ void kv_store(
         static_cast<float*>(base)[idx] = val;
     } else if (fmt == FMT_FP8) {
         const float scaled = fminf(fmaxf(val / scale, -448.0f), 448.0f);
-        static_cast<uint8_t*>(base)[idx] = f32_to_fp8_e4m3(scaled);
+        static_cast<uint8_t*>(base)[idx] = infer_cuda::f32_to_fp8_e4m3(scaled);
     } else if (fmt == FMT_F16) {
         static_cast<__half*>(base)[idx] = __float2half_rn(val);
     } else {
@@ -361,7 +364,7 @@ __device__ __forceinline__ void warp_attn_shared_tile(
                 dot += q_reg_log2[i] * s_k_row[c];
             }
         }
-        dot = warp_sum(dot);
+        dot = infer_cuda::warp_sum(dot);
         scores[t] = dot;
         tile_max = fmaxf(tile_max, dot);
     }

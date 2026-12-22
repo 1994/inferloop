@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "common/convert.cuh"
+#include "common/math.cuh"
 #include "common/reduce.cuh"
 #include "core_common.cuh"
 
@@ -18,6 +19,7 @@ using infer_cuda::warp_sum;
 using infer_cuda::warp_max;
 using infer_cuda::block_sum;
 using infer_cuda::block_max;
+using infer_cuda::silu_f32;
 using namespace core_ops;
 
 }  // namespace

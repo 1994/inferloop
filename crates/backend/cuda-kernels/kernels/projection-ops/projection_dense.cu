@@ -15,6 +15,7 @@ using infer_cuda::warp_max;
 using infer_cuda::fp8_e4m3_to_f32_sw;
 using infer_cuda::fp8_e4m3_to_f32;
 using infer_cuda::f32_to_fp8_e4m3;
+using infer_cuda::f32x2_to_fp8x2_e4m3;
 using infer_cuda::f32_to_fp4_e2m1;
 using namespace proj_ops;
 

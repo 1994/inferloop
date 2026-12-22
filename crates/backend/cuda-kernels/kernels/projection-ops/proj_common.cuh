@@ -1,6 +1,8 @@
 // Shared constants, Blackwell FP4 guard, scale/quant, and SM89+ async copy helpers.
 #pragma once
 
+#include "common/convert.cuh"
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
 #define INFER_HAS_BLACKWELL_FP4 1
 #else
@@ -13,6 +15,21 @@ inline constexpr int WARP_SIZE = 32;
 inline constexpr int FP4_GROUP = 16;
 inline constexpr int SWIZZLE_ROWS = 128;
 inline constexpr int SWIZZLE_GROUPS = 4;
+inline constexpr int TILE_M = 16;
+inline constexpr int TILE_N = 16;
+inline constexpr int TILE_K = 16;
+
+__device__ __forceinline__ bool fp8_blk128_tile_inactive(
+    const int* active_rows,
+    int rows,
+    int m_base
+) {
+    if (active_rows == nullptr) {
+        return false;
+    }
+    const int active = max(0, min(rows, active_rows[1]));
+    return m_base >= active;
+}
 
 __device__ __forceinline__ float half_warp_max(float value) {
     value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, 1));
@@ -54,12 +71,12 @@ __device__ __forceinline__ void quantize_fp4_group_lane(
     const float safe_val = valid ? val : 0.0f;
     const float amax = half_warp_max(fabsf(safe_val));
     const float scale = fminf(amax * (input_global / 6.0f), 448.0f);
-    const uint8_t encoded = f32_to_fp8_e4m3(scale);
-    const float rounded = fp8_e4m3_to_f32(encoded);
+    const uint8_t encoded = infer_cuda::f32_to_fp8_e4m3(scale);
+    const float rounded = infer_cuda::fp8_e4m3_to_f32(encoded);
     const float denom = (rounded == 0.0f) ? 1.0f : rounded;
     const float normalized = safe_val * (input_global / denom);
     const float clipped = fminf(fmaxf(normalized, -6.0f), 6.0f);
-    const uint32_t nibble = static_cast<uint32_t>(f32_to_fp4_e2m1(clipped));
+    const uint32_t nibble = static_cast<uint32_t>(infer_cuda::f32_to_fp4_e2m1(clipped));
     const uint32_t partner = __shfl_down_sync(0xffffffffu, nibble, 1);
     const int in_group = lane & 15;
     if (valid && (in_group & 1) == 0) {

@@ -1,6 +1,9 @@
 // Shared state/activation load/store, decay, QK-norm, and column update helpers.
 #pragma once
 
+#include "common/convert.cuh"
+#include "common/reduce.cuh"
+
 namespace rec_ops {
 
 inline constexpr int WARP_SIZE = 32;
@@ -74,7 +77,7 @@ __device__ __forceinline__ uint32_t cvta_shared_u32(const void* ptr) {
 }
 
 __device__ __forceinline__ void store_bf16x2(uint16_t* dst, float a, float b) {
-    const uint32_t bits = pack_bf16x2(a, b);
+    const uint32_t bits = infer_cuda::pack_bf16x2(a, b);
     *reinterpret_cast<uint32_t*>(dst) = bits;
 }
 
@@ -106,7 +109,7 @@ __device__ __forceinline__ void load_qk_norm(
         qs += qv * qv;
         ks += kv * kv;
     }
-    qs = warp_sum(qs);
+    qs = infer_cuda::warp_sum(qs);
     ks = warp_sum(ks);
     const float q_scale = rsqrtf(qs + 1.0e-6f) * rsqrtf(static_cast<float>(dim));
     const float k_scale = rsqrtf(ks + 1.0e-6f);
@@ -134,7 +137,7 @@ __device__ __forceinline__ float delta_column_update(
             pred += s_reg[i] * k_reg[i];
         }
     }
-    pred = warp_sum(pred);
+    pred = infer_cuda::warp_sum(pred);
     const float diff = (v_val - pred) * bt;
     float out_val = 0.0f;
     for (int i = 0; i < k_chunks; ++i) {

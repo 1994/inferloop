@@ -3,10 +3,6 @@
 
 namespace {
 
-constexpr int TILE_M = 16;
-constexpr int TILE_N = 16;
-constexpr int TILE_K = 16;
-
 template <typename W>
 __device__ __forceinline__ float load_dense_f32(W v);
 

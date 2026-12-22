@@ -13,8 +13,11 @@
 namespace {
 
 using infer_cuda::bf16_to_f32;
+using infer_cuda::f32_to_fp8_e4m3;
 using infer_cuda::warp_sum;
+using infer_cuda::warp_max;
 using infer_cuda::block_sum;
+using infer_cuda::block_max;
 using infer_cuda::silu_f32;
 using namespace core_ops;
 
