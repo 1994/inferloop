@@ -17,8 +17,9 @@ using infer_cuda::sigmoid_f;
 using infer_cuda::silu_f;
 
 }  // namespace
-
-#include "hyper_ops_01.cuh"
-#include "hyper_ops_02.cuh"
-#include "hyper_ops_03.cuh"
-#include "hyper_ops_04.cuh"
+#include "ple.cuh"
+#include "hc.cuh"
+#include "qsa_attend.cuh"
+#include "qsa_pool_score.cuh"
+#include "gdn_verify.cuh"
+#include "gdn_replay.cuh"

@@ -16,7 +16,6 @@ using infer_cuda::warp_sum;
 using infer_cuda::block_sum;
 
 }  // namespace
-
-#include "draft_ops_01.cuh"
-#include "draft_ops_02.cuh"
-#include "draft_ops_03.cuh"
+#include "gemm.cuh"
+#include "attention.cuh"
+#include "spine.cuh"

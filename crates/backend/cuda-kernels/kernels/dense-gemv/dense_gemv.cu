@@ -44,10 +44,10 @@ using infer_cuda::pack_f162;
 using infer_cuda::sigmoid_f;
 
 }  // namespace
-
-#include "dense_gemv_01.cuh"
-#include "dense_gemv_02.cuh"
-#include "dense_gemv_03.cuh"
-#include "dense_gemv_04.cuh"
-#include "dense_gemv_05.cuh"
-#include "dense_gemv_06.cuh"
+#include "gemv_core.cuh"
+#include "gemv_mma.cuh"
+#include "gemv_hc_mma.cuh"
+#include "gemv_entries_fp32.cuh"
+#include "gemv_entries_bf16.cuh"
+#include "lmhead_int8.cuh"
+#include "draft_top.cuh"

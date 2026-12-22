@@ -26,6 +26,5 @@ using infer_cuda::safe_exp2;
 using infer_cuda::paged_kv_row;
 
 }  // namespace
-
-#include "flashinfer_fa3_sm90a_01.cuh"
-#include "flashinfer_fa3_sm90a_02.cuh"
+#include "bf16_paged.cuh"
+#include "fp8_paged.cuh"

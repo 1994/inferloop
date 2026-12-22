@@ -69,7 +69,6 @@ namespace {
 using infer_cuda::pack_bf16x2;
 
 }  // namespace
-
-#include "flashinfer_prefill_01.cuh"
-#include "flashinfer_prefill_02.cuh"
-#include "flashinfer_prefill_03.cuh"
+#include "launch_impl.cuh"
+#include "paged_entries.cuh"
+#include "ragged_entries.cuh"

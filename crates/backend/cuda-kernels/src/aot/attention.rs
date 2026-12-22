@@ -1,6 +1,8 @@
 //! Driver-only fatbin implementation of KV append, dense SDPA, paged decode, split-KV
 //! verification, and pooled speculative attention (`attention-ops.fatbin`).
-use super::core_module::{CoreEntries, ModuleCache, idx, load_cached, record_3d, u32_of};
+use super::core_module::{
+    CoreEntries, FatbinPart, ModuleCache, idx, load_cached_bundle, record_3d, u32_of,
+};
 use super::runtime::Argument;
 use crate::contract::attention::{
     AppendBf16Buffers, AppendBuffers, Attention, DecodeBf16Buffers, DecodeBuffers, DecodePlan,
@@ -21,7 +23,11 @@ mod stacked;
 use stacked::StackedIo;
 pub(super) use stacked::record_stacked_draft;
 
-const ATTENTION_FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attention-ops.fatbin"));
+const ATTENTION_KV_FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attention-kv.fatbin"));
+const ATTENTION_SPLIT_FATBIN: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/attention-split.fatbin"));
+const ATTENTION_STACKED_FATBIN: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/attention-stacked.fatbin"));
 const THREADS: u32 = 256;
 const WARP_THREADS: u32 = 32;
 const FAST_SPLIT_THREADS: u32 = 128;
@@ -43,7 +49,54 @@ const FMT_F16: i32 = 2;
 const FMT_BF16: i32 = 3;
 const FMT_NVFP4: i32 = 4;
 
-const ENTRIES: [&str; 55] = [
+const KV_ENTRIES: [&str; 22] = [
+    "attn_append",
+    "attn_append_bf16",
+    "attn_append_prefill",
+    "attn_append_prefill_bf16",
+    "attn_append_lanes",
+    "attn_append_lanes_bf16",
+    "attn_append_ragged",
+    "attn_append_ragged_bf16",
+    "attn_dense",
+    "attn_decode_paged",
+    "attn_decode_paged_bf16",
+    "attn_pack_control",
+    "attn_append_nvfp4",
+    "attn_append_bf16_nvfp4",
+    "attn_append_prefill_nvfp4",
+    "attn_append_prefill_bf16_nvfp4",
+    "attn_append_lanes_nvfp4",
+    "attn_append_lanes_bf16_nvfp4",
+    "attn_append_ragged_nvfp4",
+    "attn_append_ragged_bf16_nvfp4",
+    "attn_decode_paged_nvfp4",
+    "attn_decode_paged_bf16_nvfp4",
+];
+
+const SPLIT_ENTRIES: [&str; 19] = [
+    "attn_split_partial",
+    "attn_split_partial_bf16",
+    "attn_split_partial_fast_d128",
+    "attn_split_partial_fast_d256",
+    "attn_split_partial_fast_d128_bf16",
+    "attn_split_partial_fast_d256_bf16",
+    "attn_split_merge",
+    "attn_split_merge_bf16",
+    "attn_append_pooled",
+    "attn_pooled_partial",
+    "attn_pooled_merge",
+    "attn_split_partial_nvfp4",
+    "attn_split_partial_bf16_nvfp4",
+    "attn_split_partial_fast_d128_nvfp4",
+    "attn_split_partial_fast_d256_nvfp4",
+    "attn_split_partial_fast_d128_bf16_nvfp4",
+    "attn_split_partial_fast_d256_bf16_nvfp4",
+    "attn_append_pooled_nvfp4",
+    "attn_pooled_partial_nvfp4",
+];
+
+const STACKED_ENTRIES: [&str; 14] = [
     "attn_stacked_verify_d128_fp8",
     "attn_stacked_verify_d128_nvfp4",
     "attn_stacked_verify_d128_bf16_fp8",
@@ -58,47 +111,6 @@ const ENTRIES: [&str; 55] = [
     "attn_stacked_verify_d256_bf16",
     "attn_stacked_draft_d128",
     "attn_stacked_draft_d256",
-    "attn_append",
-    "attn_append_bf16",
-    "attn_append_prefill",
-    "attn_append_prefill_bf16",
-    "attn_append_lanes",
-    "attn_append_lanes_bf16",
-    "attn_append_ragged",
-    "attn_append_ragged_bf16",
-    "attn_dense",
-    "attn_decode_paged",
-    "attn_decode_paged_bf16",
-    "attn_split_partial",
-    "attn_split_partial_bf16",
-    "attn_split_partial_fast_d128",
-    "attn_split_partial_fast_d256",
-    "attn_split_partial_fast_d128_bf16",
-    "attn_split_partial_fast_d256_bf16",
-    "attn_split_merge",
-    "attn_split_merge_bf16",
-    "attn_pack_control",
-    "attn_append_pooled",
-    "attn_pooled_partial",
-    "attn_pooled_merge",
-    "attn_append_nvfp4",
-    "attn_append_bf16_nvfp4",
-    "attn_append_prefill_nvfp4",
-    "attn_append_prefill_bf16_nvfp4",
-    "attn_append_lanes_nvfp4",
-    "attn_append_lanes_bf16_nvfp4",
-    "attn_append_ragged_nvfp4",
-    "attn_append_ragged_bf16_nvfp4",
-    "attn_decode_paged_nvfp4",
-    "attn_decode_paged_bf16_nvfp4",
-    "attn_split_partial_nvfp4",
-    "attn_split_partial_bf16_nvfp4",
-    "attn_split_partial_fast_d128_nvfp4",
-    "attn_split_partial_fast_d256_nvfp4",
-    "attn_split_partial_fast_d128_bf16_nvfp4",
-    "attn_split_partial_fast_d256_bf16_nvfp4",
-    "attn_append_pooled_nvfp4",
-    "attn_pooled_partial_nvfp4",
 ];
 
 /// Each kernel that reads or writes cache pages and its NVFP4 entry: the same parameters,
@@ -150,13 +162,24 @@ fn for_format(entry: &'static str, fmt: i32) -> Result<&'static str> {
 
 fn attention_entries(ordinal: usize) -> Result<Arc<CoreEntries>> {
     static LOADED: ModuleCache = OnceLock::new();
-    load_cached(
-        &LOADED,
-        ordinal,
-        "attention-ops",
-        ATTENTION_FATBIN,
-        &ENTRIES,
-    )
+    const PARTS: [FatbinPart; 3] = [
+        FatbinPart {
+            label: "attention-kv",
+            image: ATTENTION_KV_FATBIN,
+            entries: &KV_ENTRIES,
+        },
+        FatbinPart {
+            label: "attention-split",
+            image: ATTENTION_SPLIT_FATBIN,
+            entries: &SPLIT_ENTRIES,
+        },
+        FatbinPart {
+            label: "attention-stacked",
+            image: ATTENTION_STACKED_FATBIN,
+            entries: &STACKED_ENTRIES,
+        },
+    ];
+    load_cached_bundle(&LOADED, ordinal, "attention-ops", &PARTS)
 }
 
 /// Preload `attention-ops` fatbin entries on `ordinal` outside stream capture.

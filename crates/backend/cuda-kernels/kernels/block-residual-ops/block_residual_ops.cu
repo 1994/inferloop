@@ -25,7 +25,7 @@ using infer_cuda::await_predecessor;
 using infer_cuda::warp_sum;
 
 }  // namespace
-
-#include "block_residual_ops_01.cuh"
-#include "block_residual_ops_02.cuh"
-#include "block_residual_ops_03.cuh"
+#include "helpers.cuh"
+#include "elementwise.cuh"
+#include "depth_mix.cuh"
+#include "attention.cuh"

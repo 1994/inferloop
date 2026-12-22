@@ -391,6 +391,17 @@ class CudaLintRatchetTests(unittest.TestCase):
             self.assertEqual(shrink_errs, [])
             self.assertEqual(updated, shrunk)
 
+    def test_numeric_chunk_header_filename_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kernels_root = Path(tmp) / "kernels"
+            (kernels_root / "fam").mkdir(parents=True)
+            (kernels_root / "fam/foo_01.cuh").write_text("#pragma once\n")
+            (kernels_root / "fam/attention.cuh").write_text("#pragma once\n")
+            errors = check_cuda_lint.check_submodule_filenames(kernels_root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("fam/foo_01.cuh", errors[0])
+            self.assertIn("domain/operator", errors[0])
+
     def test_repo_passes_cuda_lint_and_ratchet(self):
         self.assertEqual(check_cuda_lint.run_checks(), 0)
 

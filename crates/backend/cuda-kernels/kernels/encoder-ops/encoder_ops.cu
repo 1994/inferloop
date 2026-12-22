@@ -20,8 +20,7 @@ using infer_cuda::ldmatrix_x4;
 using infer_cuda::ldmatrix_x4_trans;
 
 }  // namespace
-
-#include "encoder_ops_01.cuh"
-#include "encoder_ops_02.cuh"
-#include "encoder_ops_03.cuh"
-#include "encoder_ops_04.cuh"
+#include "helpers.cuh"
+#include "bidir_attn.cuh"
+#include "norm_rope.cuh"
+#include "vision.cuh"

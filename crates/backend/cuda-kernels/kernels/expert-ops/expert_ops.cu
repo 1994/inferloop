@@ -27,10 +27,10 @@ using infer_cuda::pack_f162;
 using infer_cuda::silu_f;
 
 }  // namespace
-
-#include "expert_ops_01.cuh"
-#include "expert_ops_02.cuh"
-#include "expert_ops_03.cuh"
-#include "expert_ops_04.cuh"
-#include "expert_ops_05.cuh"
-#include "expert_ops_06.cuh"
+#include "quant_dot.cuh"
+#include "quant_fast.cuh"
+#include "major_mma.cuh"
+#include "quant_mma_entries.cuh"
+#include "quant_ggml_entries.cuh"
+#include "grouped_nvfp4.cuh"
+#include "routing.cuh"

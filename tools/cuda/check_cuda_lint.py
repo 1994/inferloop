@@ -52,6 +52,7 @@ FN_NAME_RE = re.compile(r"([A-Za-z_]\w*)\s*$")
 PRAGMA_ONCE_RE = re.compile(r"^\s*#\s*pragma\s+once\b", re.MULTILINE)
 IFNDEF_GUARD_RE = re.compile(r"^\s*#\s*ifndef\s+[A-Za-z_]\w*", re.MULTILINE)
 INFER_CUDA_NS_RE = re.compile(r"\bnamespace\s+infer_cuda\b")
+NUMERIC_CHUNK_RE = re.compile(r"_\d+\.cuh$")
 SKIP_FN_NAMES = {
     "if",
     "for",
@@ -285,6 +286,21 @@ def check_cmake_rust_parity(
         errors.append(f"Fatbins embedded in Rust missing from CMakeLists.txt: {missing_in_cmake}")
     if missing_in_rust:
         errors.append(f"CMakeLists.txt targets unused by Rust: {missing_in_rust}")
+    return errors
+
+
+def check_submodule_filenames(kernels_root: Path = KERNELS_ROOT) -> list[str]:
+    """Reject mechanically numbered `.cuh` chunk filenames under `kernels/`."""
+    errors: list[str] = []
+    if not kernels_root.is_dir():
+        return errors
+    for header in sorted(kernels_root.rglob("*.cuh")):
+        if NUMERIC_CHUNK_RE.search(header.name):
+            rel = header.relative_to(kernels_root).as_posix()
+            errors.append(
+                f"{rel}: numeric chunk header filename is forbidden; "
+                "name CUDA submodules by domain/operator instead"
+            )
     return errors
 
 
@@ -556,6 +572,7 @@ def run_checks(
         errors.extend(check_fp64_and_pragmas(path, rel))
 
     errors.extend(check_cmake_rust_parity())
+    errors.extend(check_submodule_filenames(kernels_root=kernels_root))
 
     shared_helpers, common_errors = check_common_headers(common_root=common_root)
     errors.extend(common_errors)
