@@ -11,7 +11,7 @@ use crate::constants::MAX_PREFILL_LANES;
 use crate::device::DeviceProfile;
 use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::mlp::ProjectionWeight;
-use crate::resident::capture::ple::MAX_PLE_STAGING_ROWS;
+use crate::resident::capture::ple::ple_staging_rows;
 use crate::resident::narrow_kv::NarrowElement;
 use crate::resident::readout::exact_lm_head::ExactLmHeadIndex;
 use crate::tuning::resident_gemm::ResidentTuningSession;
@@ -163,17 +163,27 @@ pub(super) fn empty_weights(device: &CudaDevice, options: &LoadOptions) -> Progr
     }
 }
 
-/// Bind every graph weight: projections choose a tile, embeddings and constants get uploaded.
-fn allocate_ple_staging(
+/// Allocate the shared PLE staging rows once the prompt width is resolved: a prompt chunk of
+/// `weights.prefill_width` rows stages every row in one upload.
+/// # Errors
+/// Rejects overflowing sizes and reports allocation failures.
+pub(super) fn allocate_ple_staging(
     device: &CudaDevice,
     graph: &DataflowGraph,
     weights: &mut ProgramWeights,
 ) -> Result<()> {
-    if let Some(width) = graph.nodes.iter().find_map(|node| match node.op {
+    let mut widths = graph.nodes.iter().filter_map(|node| match node.op {
         TensorOp::PleEmbed { width } => Some(width),
         _ => None,
-    }) {
-        let elements = MAX_PLE_STAGING_ROWS
+    });
+    if let Some(width) = widths.next() {
+        // One staging buffer serves every embedding node, so they must agree on its rows.
+        if widths.any(|other| other != width) {
+            return Err(Error::invalid(
+                "PLE embedding nodes disagree on their width",
+            ));
+        }
+        let elements = ple_staging_rows(weights.prefill_width)
             .checked_mul(width)
             .ok_or_else(|| Error::invalid("PLE staging buffer overflow"))?;
         weights.ple_staging = Some(device.runtime().zeros(elements)?);
@@ -241,6 +251,7 @@ fn non_bank_weight_totals(
     Ok((total, total_bytes))
 }
 
+/// Bind every graph weight: projections choose a tile, embeddings and constants get uploaded.
 fn bind_tensors(
     device: &CudaDevice,
     profile: &DeviceProfile,
@@ -253,7 +264,6 @@ fn bind_tensors(
     let mut stager = WeightStager::new(device)?;
     let (banks, bank_ids) = experts::load(device, package, &mut stager)?;
     weights.expert_banks = banks;
-    allocate_ple_staging(device, &package.graph, weights)?;
     let (total, total_bytes) = non_bank_weight_totals(package, &bank_ids)?;
     let mut progress = LoadProgress::start(
         "weights",

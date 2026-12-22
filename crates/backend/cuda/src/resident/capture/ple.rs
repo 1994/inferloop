@@ -6,9 +6,19 @@ use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{DilatedConvPlan, StreamShape};
 use infer_ir::{TensorNode, TensorOp};
 
-/// Maximum rows staged in `ProgramWeights::ple_staging` (covers 512-token prefill chunks and full
-/// pooled verification batches `MAX_POOL_SLOTS * MAX_VERIFICATION_WIDTH`).
-pub const MAX_PLE_STAGING_ROWS: usize = MAX_POOL_SLOTS * MAX_VERIFICATION_WIDTH;
+/// Rows one full pooled verification batch stages: every slot's verification lanes.
+pub const PLE_VERIFY_STAGING_ROWS: usize = MAX_POOL_SLOTS * MAX_VERIFICATION_WIDTH;
+
+/// Rows `ProgramWeights::ple_staging` holds for a model prefilling `prefill_width` rows a chunk:
+/// the widest prompt chunk or a full pooled verification batch, whichever is larger.
+#[must_use]
+pub const fn ple_staging_rows(prefill_width: usize) -> usize {
+    if prefill_width > PLE_VERIFY_STAGING_ROWS {
+        prefill_width
+    } else {
+        PLE_VERIFY_STAGING_ROWS
+    }
+}
 
 impl Capture<'_> {
     /// Rows one launch addresses: a per-lane capture one, every other mode all of the slot's.

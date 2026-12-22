@@ -7,14 +7,15 @@
 //! PLE table), residency falls back automatically to host `mmap` with pinned F32 row staging.
 use super::phase::LoadProgress;
 use super::staging::drain_on_err;
-use crate::constants::{MAX_VERIFICATION_WIDTH, MIB, PREFILL_LANES};
+use crate::constants::{MAX_POOL_SLOTS, MAX_VERIFICATION_WIDTH, MIB, PREFILL_LANES};
 use crate::device::{CudaDevice, DeviceProfile, PinnedUpload};
 use crate::kernel_source::runtime::{Allocation, Graph};
-use crate::resident::capture::ple::MAX_PLE_STAGING_ROWS;
+use crate::resident::capture::ple::PLE_VERIFY_STAGING_ROWS;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{PleGatherFormat, PleGatherPlan};
 use infer_ir::{MAX_PLE_NGRAM, PleNgram};
 use infer_models::{PleDeviceFormat, PleHostTable};
+use std::iter::successors;
 
 /// Sentinel row index instructing the device gather kernel to zero-fill an inactive lane.
 pub(super) const PLE_INACTIVE_ROW: u32 = u32::MAX;
@@ -194,13 +195,14 @@ impl PleUploader {
         );
         let reserve_bytes = ple_vram_reserve_bytes(profile, budget.memory_budget)
             .saturating_add(budget.extra_state_reserve_bytes);
+        let rows = staging_rows(staging, ple.width())?;
         let format = device_gather_format(&table);
         let decision =
             choose_ple_residency(effective_vram, ple_bytes, reserve_bytes, format.is_some());
         if decision == PleResidency::Device
             && let Some(gather_format) = format
         {
-            match DevicePle::build(device, &ple, &table, gather_format, staging) {
+            match DevicePle::build(device, &ple, &table, gather_format, (staging, rows)) {
                 Ok(dev) => {
                     tracing::info!(
                         target: "infer::load",
@@ -228,7 +230,7 @@ impl PleUploader {
                 }
             }
         }
-        let host = HostPle::new(device, &ple, table)?;
+        let host = HostPle::new(device, &ple, table, rows)?;
         tracing::info!(
             target: "infer::load",
             ple_residency = PleResidency::HostMmap.label(),
@@ -332,13 +334,23 @@ impl PleUploader {
     }
 }
 
+/// Rows the shared staging buffer holds for embeddings `width` columns wide.
+fn staging_rows(staging: &Allocation<f32>, width: usize) -> Result<usize> {
+    match staging.len().checked_div(width) {
+        Some(rows) if rows > 0 && staging.len().is_multiple_of(width) => Ok(rows),
+        _ => Err(Error::invalid(
+            "PLE staging does not hold whole embedding rows",
+        )),
+    }
+}
+
 impl DevicePle {
     fn build(
         device: &CudaDevice,
         ple: &PleNgram,
         table: &PleHostTable,
         format: PleGatherFormat,
-        staging: &Allocation<f32>,
+        staging: (&Allocation<f32>, usize),
     ) -> Result<Self> {
         let raw_bytes = table.raw_byte_len();
         let mut progress = LoadProgress::start(
@@ -366,7 +378,7 @@ impl DevicePle {
         ple: &PleNgram,
         table: &PleHostTable,
         format: PleGatherFormat,
-        staging: &Allocation<f32>,
+        (staging, rows): (&Allocation<f32>, usize),
         raw_bytes: usize,
         progress: &mut LoadProgress,
     ) -> Result<Self> {
@@ -388,7 +400,7 @@ impl DevicePle {
         }
 
         let n_heads = ple.n_heads();
-        let max_indices = MAX_PLE_STAGING_ROWS
+        let max_indices = rows
             .checked_mul(n_heads)
             .and_then(|n| n.checked_add(1))
             .ok_or_else(|| Error::invalid("PLE index buffer size overflow"))?;
@@ -396,7 +408,7 @@ impl DevicePle {
         let indices_upload: PinnedUpload<u32> = PinnedUpload::single(device, max_indices)?;
         let buckets = capture_gather_buckets(
             device,
-            staging,
+            (staging, rows),
             &indices_dev,
             &dev_table,
             format,
@@ -527,7 +539,7 @@ impl DevicePle {
 
 fn capture_gather_buckets(
     device: &CudaDevice,
-    staging: &Allocation<f32>,
+    (staging, rows): (&Allocation<f32>, usize),
     indices_dev: &Allocation<u32>,
     dev_table: &Allocation<u8>,
     format: PleGatherFormat,
@@ -535,12 +547,19 @@ fn capture_gather_buckets(
     table: &PleHostTable,
 ) -> Result<Vec<GatherBucket>> {
     let kernels = device.kernels();
+    // Decode, verification and prompt chunks each pick the narrowest bucket that covers them:
+    // the fixed decode/verify rungs, then doubling prompt rungs up to the staging capacity.
     let mut bucket_rows = vec![
         1,
-        MAX_VERIFICATION_WIDTH.min(MAX_PLE_STAGING_ROWS),
-        PREFILL_LANES.min(MAX_PLE_STAGING_ROWS),
-        MAX_PLE_STAGING_ROWS,
+        MAX_VERIFICATION_WIDTH,
+        PREFILL_LANES,
+        MAX_POOL_SLOTS,
+        PLE_VERIFY_STAGING_ROWS,
     ];
+    bucket_rows
+        .extend(successors(Some(PREFILL_LANES), |n| n.checked_mul(2)).take_while(|&n| n < rows));
+    bucket_rows.push(rows);
+    bucket_rows.retain(|&n| n <= rows);
     bucket_rows.sort_unstable();
     bucket_rows.dedup();
     let mut buckets = Vec::with_capacity(bucket_rows.len());
@@ -570,8 +589,8 @@ fn capture_gather_buckets(
 }
 
 impl HostPle {
-    fn new(device: &CudaDevice, ple: &PleNgram, table: PleHostTable) -> Result<Self> {
-        let elements = MAX_PLE_STAGING_ROWS
+    fn new(device: &CudaDevice, ple: &PleNgram, table: PleHostTable, rows: usize) -> Result<Self> {
+        let elements = rows
             .checked_mul(ple.width())
             .ok_or_else(|| Error::invalid("PLE pinned upload overflow"))?;
         Ok(Self {
