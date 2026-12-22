@@ -1,4 +1,4 @@
-use super::super::decode::{grouped_parts, grouped_parts_for, partitions};
+use super::super::decode::{grouped_parts, grouped_parts_for, grouped_scratch_groups, partitions};
 use infer_cuda_kernels::contract::MAX_GROUPED_PARTS;
 #[test]
 fn partition_tree_obeys_hardware_and_window_without_storage_capacity() {
@@ -40,4 +40,26 @@ fn pooled_launch_shares_the_wave_target_across_slots() {
     assert_eq!(grouped_parts_for(24, 4, 170, 4), Some(16));
     assert_eq!(grouped_parts_for(24, 4, 170, 64), Some(1));
     assert_eq!(grouped_parts_for(24, 4, 170, 0), None);
+}
+
+#[test]
+fn narrow_launches_keep_their_own_split_inside_the_pool_scratch() {
+    // An H200 (132 SMs) pool of eight 8-lane verify slots: a one-slot graph splits eight ways
+    // rather than inheriting the single split of the 64-lane graph.
+    assert_eq!(grouped_parts_for(24, 4, 132, 64), Some(1));
+    assert_eq!(grouped_parts_for(24, 4, 132, 8), Some(8));
+    for sms in [16, 82, 132, 170] {
+        for lanes in [1, 3, 8, 16, 24, 64] {
+            let groups = grouped_scratch_groups(24, 4, sms, lanes).unwrap();
+            for width in 1..=lanes {
+                let parts = grouped_parts_for(24, 4, sms, width).unwrap();
+                assert!(
+                    width * parts <= groups,
+                    "{sms} SMs, {width} of {lanes} lanes"
+                );
+            }
+        }
+    }
+    assert_eq!(grouped_scratch_groups(24, 4, 132, 0), None);
+    assert_eq!(grouped_scratch_groups(31, 4, 132, 8), None);
 }

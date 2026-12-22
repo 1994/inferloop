@@ -62,7 +62,7 @@ CUDA 为 target 与 MTP draft 各编译一份只含物理张量的 recipe：conv
 available_blocks = free_blocks + unpinned_cache_only_blocks
 ```
 
-active 与 cache 可以共享同一块，容量按 unique block 统计；pinned cache-only 不可回收。压力下先淘汰 cache-only，再由调度策略选择安全的重算 victim。固定驻留字节、私有状态、cache snapshot 与 host mirror 分别统计。
+active 与 cache 可以共享同一块，容量按 unique block 统计；pinned cache-only 不可回收。压力下先淘汰 cache-only，再由调度策略选择安全的重算 victim。恢复前缀时先映射 cache 持有的页，只为复制恢复的行增页；在匹配之前按整个 prompt 增页会先回收请求自己要复用的前缀。固定驻留字节、私有状态、cache snapshot 与 host mirror 分别统计。
 
 ## Metal 布局、COW 与 prefix
 

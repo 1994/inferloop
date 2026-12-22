@@ -421,6 +421,55 @@ pub struct LanesDecodePlan {
     pub table_group: usize,
 }
 
+/// Most query rows one stacked tensor-core split-KV CTA holds: four `m16` tiles.
+pub const STACKED_MMA_ROWS: usize = 64;
+/// Head dimensions the stacked tensor-core split-KV kernels instantiate.
+pub const STACKED_MMA_HEAD_DIMS: [usize; 2] = [128, 256];
+
+/// KV encodings the stacked tensor-core kernels read: BF16 pages directly, FP8 and NVFP4 pages
+/// decoded to BF16 (exactly) as each tile stages.
+pub const STACKED_MMA_KV: [KvCacheEncoding; 3] = [
+    KvCacheEncoding::Bf16,
+    KvCacheEncoding::Fp8E4m3,
+    KvCacheEncoding::NvFp4,
+];
+
+/// Whether a stacked tensor-core CTA holds `rows` query rows of width `dim`: an instantiated head
+/// width and at most [`STACKED_MMA_ROWS`] rows, whatever the cache encoding.
+#[must_use]
+pub fn stacked_mma_shape(rows: usize, dim: usize) -> bool {
+    (1..=STACKED_MMA_ROWS).contains(&rows) && STACKED_MMA_HEAD_DIMS.contains(&dim)
+}
+
+/// Whether one stacked tensor-core CTA serves `rows` query rows of width `dim` over a cache of
+/// `encoding`; see [`stacked_mma_shape`] and [`STACKED_MMA_KV`].
+#[must_use]
+pub fn stacked_mma_serves(rows: usize, dim: usize, encoding: KvCacheEncoding) -> bool {
+    STACKED_MMA_KV.contains(&encoding) && stacked_mma_shape(rows, dim)
+}
+
+/// Whether a lane-batched decode stacks each sequence's lanes into one tensor-core CTA per KV head.
+///
+/// The CTA holds the `table_group` lanes times the query group. It reads each sequence's pages
+/// once for all its lanes, so its context split is chosen per sequence rather than per lane.
+#[must_use]
+pub fn stacks_lanes(
+    decode: &DecodePlan,
+    table_group: usize,
+    per_lane: bool,
+    encoding: KvCacheEncoding,
+) -> bool {
+    !per_lane
+        && table_group > 1
+        && decode.kv_heads > 0
+        && decode.heads.is_multiple_of(decode.kv_heads)
+        && stacked_mma_serves(
+            table_group.saturating_mul(decode.heads / decode.kv_heads),
+            decode.dim,
+            encoding,
+        )
+}
+
 /// One group of a pooled launch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PooledPlan {
@@ -724,6 +773,20 @@ pub trait Attention: Send + Sync {
     ) -> Result<()> {
         let _ = (recording, plan, partials, buffers);
         Err(unsupported("Attention::decode_split_bf16"))
+    }
+
+    /// Whether this source records a lane batch of `decode` as one stacked launch per sequence
+    /// (see the free [`stacks_lanes`]), whose partials keep one row per query head and whose
+    /// split is per sequence. A source without the stacked kernel always splits per lane.
+    fn stacks_lanes(
+        &self,
+        decode: &DecodePlan,
+        table_group: usize,
+        per_lane: bool,
+        encoding: KvCacheEncoding,
+    ) -> bool {
+        let _ = (decode, table_group, per_lane, encoding);
+        false
     }
 
     /// BF16 split decode across a pool's lanes.

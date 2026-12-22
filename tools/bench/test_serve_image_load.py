@@ -20,6 +20,10 @@ from pathlib import Path
 from typing import ClassVar
 from unittest.mock import patch
 
+# Bound on a child benchmark process starting, sending, and exiting after SIGINT. The gate
+# runs these tests beside parallel builds, where two seconds did not cover a loaded host.
+SUBPROCESS_WAIT_SECONDS = 30
+
 spec = importlib.util.spec_from_file_location(
     "serve_image_load", Path(__file__).with_name("serve-image-load.py")
 )
@@ -43,6 +47,8 @@ class Handler(BaseHTTPRequestHandler):
     malformed_chunk = b""
     manifest_update = None
     second_arrived = threading.Event()
+    # Set by a test to end every "held" stream; a held stream otherwise heartbeats until then.
+    release = threading.Event()
     all_arrived = None
 
     def log_message(self, *_):
@@ -85,6 +91,16 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(b"still active\n")
                     self.wfile.flush()
                     time.sleep(0.05)
+            except OSError:
+                pass
+            return
+        if self.mode == "held":
+            try:
+                self.send_response(200)
+                self.end_headers()
+                while not self.release.wait(timeout=0.05):
+                    self.wfile.write(b": heartbeat\n\n")
+                    self.wfile.flush()
             except OSError:
                 pass
             return
@@ -257,6 +273,7 @@ class ImageLoadTest(unittest.TestCase):
         Handler.mode = None
         Handler.manifest_update = None
         Handler.second_arrived = threading.Event()
+        Handler.release = threading.Event()
         Handler.all_arrived = None
         # Avoid DNS reverse lookups in HTTPServer.server_bind on developer machines.
         with patch("socket.getfqdn", return_value="localhost"):
@@ -989,7 +1006,7 @@ class ImageLoadTest(unittest.TestCase):
         self.assertIn("sample_0:first_visible_content_missing_or_invalid", result["issues"])
 
     def test_keyboard_interrupt_saves_the_partial_report(self):
-        Handler.mode = "heartbeat"
+        Handler.mode = "held"
         path = self.root / "interrupted.json"
         process = subprocess.Popen(
             [
@@ -1013,7 +1030,7 @@ class ImageLoadTest(unittest.TestCase):
                 "0",
                 "--stream",
                 "--timeout",
-                "5",
+                str(SUBPROCESS_WAIT_SECONDS),
                 "--output",
                 str(path),
             ],
@@ -1021,12 +1038,12 @@ class ImageLoadTest(unittest.TestCase):
             stderr=subprocess.PIPE,
         )
         try:
-            deadline = time.monotonic() + 2
+            deadline = time.monotonic() + SUBPROCESS_WAIT_SECONDS
             while len(Handler.received) < 2 and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertEqual(len(Handler.received), 2)
             process.send_signal(signal.SIGINT)
-            stdout, stderr = process.communicate(timeout=2)
+            stdout, stderr = process.communicate(timeout=SUBPROCESS_WAIT_SECONDS)
             self.assertEqual(process.returncode, 1, (stdout, stderr))
             report = json.loads(path.read_text())
             self.assertTrue(report["interrupted"])
@@ -1034,9 +1051,10 @@ class ImageLoadTest(unittest.TestCase):
             self.assertEqual(report["counts"]["unattempted"], 2)
             self.assertEqual(report["counts"]["by_outcome"], {"cancelled": 2})
         finally:
+            Handler.release.set()
             if process.poll() is None:
                 process.kill()
-                process.communicate(timeout=2)
+                process.communicate(timeout=SUBPROCESS_WAIT_SECONDS)
 
     def test_server_hostname_uses_explicit_numeric_address_without_dns(self):
         port = self.server.server_port

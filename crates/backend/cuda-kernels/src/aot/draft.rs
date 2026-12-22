@@ -1,10 +1,12 @@
 //! Driver-only fatbin implementation of speculative block drafting (`draft-ops.fatbin`,
 //! `core-ops.fatbin`, and `hyper-ops.fatbin`).
+use super::attention::record_stacked_draft;
 use super::core_module::{
     CoreEntries, ModuleCache, core_entries, idx, load_cached, record_3d, record_kernel, u32_of,
 };
 use super::runtime::Argument;
 use super::stream_residual::draft_select_walk;
+use crate::contract::attention::stacked_mma_serves;
 use crate::contract::buffer::{Bf16, Buffer, Fp8};
 use crate::contract::draft::{
     DRAFT_ROW_TILE, Draft, DraftAddNorm, DraftAttention, DraftCausalWalk, DraftConv, DraftGatedMsg,
@@ -14,6 +16,7 @@ use crate::contract::draft::{
 };
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
+use infer_ir::KvCacheEncoding;
 use std::sync::{Arc, OnceLock};
 
 const DRAFT_FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/draft-ops.fatbin"));
@@ -625,6 +628,7 @@ impl Draft for FatbinDraft {
             ring_rows,
             window,
             causal,
+            split,
         } = attention;
         if rows == 0
             || kv_heads == 0
@@ -646,6 +650,14 @@ impl Draft for FatbinDraft {
         let _ = values.require("draft attention v", kv_heads * capacity * dim)?;
         let _ = bases.require("draft attention bases", slots)?;
         let _ = rings.require("draft attention rings", slots)?;
+        let stacked_rows = block
+            .checked_mul(group)
+            .ok_or_else(|| Error::invalid("draft attention rows overflow"))?;
+        if let Some(split) = split
+            && stacked_mma_serves(stacked_rows, dim, KvCacheEncoding::Bf16)
+        {
+            return record_stacked_draft(self.ordinal, recording, &attention, split);
+        }
         for buf in [out, queries] {
             recording.retain(buf);
         }

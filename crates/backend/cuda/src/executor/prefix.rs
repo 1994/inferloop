@@ -377,8 +377,41 @@ pub(super) struct Restore<'a> {
     pub pools: Option<(&'a mut SlotPool, Option<&'a mut SlotPool>)>,
     /// The pooled block-draft model whose ring receives [`Snapshot::ring`].
     pub draft_model: Option<&'a DraftModelEngine>,
+    /// Set when the slot's pools could not lease the rows a copied snapshot restores: the hook
+    /// then failed before restoring anything, and the prompt prefills instead.
+    pub pages_exhausted: bool,
 }
 impl Restore<'_> {
+    /// Lease the slot pages a copied (not page-backed) target or draft snapshot's rows land in,
+    /// before anything is restored or uploaded.
+    /// # Errors
+    /// A capacity error, with [`Self::pages_exhausted`] set, when the pools lack the pages: the
+    /// failed hook makes the cache count no hit and promote nothing.
+    fn lease_copied_rows(
+        &mut self,
+        (target_copied, draft_copied): (bool, bool),
+        (target_rows, draft_rows): (usize, usize),
+    ) -> Result<()> {
+        let (Some(slot), Some((target, draft_pool))) = (self.sequence.home, self.pools.as_mut())
+        else {
+            return Ok(());
+        };
+        let target_leased = !target_copied || target.grow(slot, target_rows, self.device)?;
+        let draft_leased = match draft_pool.as_deref_mut() {
+            Some(pool) if draft_copied => pool.grow(slot, draft_rows, self.device)?,
+            _ => true,
+        };
+        // Pages a slot leased stay its own: the prompt's prefill grows into them either way.
+        if target_leased && draft_leased {
+            return Ok(());
+        }
+        self.pages_exhausted = true;
+        Err(Error::new(
+            ErrorCode::Capacity,
+            "slot pages for a restored prefix are exhausted",
+        ))
+    }
+
     pub(super) const fn supports(sequence: &Sequence) -> bool {
         // A leased slot's state already belongs to the pooled timeline; a slot-resident
         // sequence (`home`) owns its slot and binds the snapshot into it instead.
@@ -409,6 +442,16 @@ impl PrefixReuse<Snapshot> for Restore<'_> {
     fn reuse(&mut self, tokens: &[u32], snapshot: &Snapshot) -> Result<usize> {
         let matched = tokens.len();
         let draft_covered = matched.saturating_sub(MTP_KV_OFFSET);
+        self.lease_copied_rows(
+            (
+                !snapshot.target.pages(),
+                snapshot
+                    .draft
+                    .as_ref()
+                    .is_some_and(|draft| !draft.program.pages()),
+            ),
+            (matched, draft_covered),
+        )?;
         let restored = (|| {
             match (self.sequence.home, self.pools.as_mut()) {
                 (Some(slot), Some((target, draft_pool))) => {
@@ -503,6 +546,12 @@ impl PrefixTier<Snapshot, HostSnapshot> for Restore<'_> {
         tokens: &[u32],
         cold: &HostSnapshot,
     ) -> Result<ColdRestore<usize, Snapshot>> {
+        // A host snapshot restores by copy: lease its rows before uploading it.
+        let matched = tokens.len();
+        self.lease_copied_rows(
+            (true, cold.draft.is_some()),
+            (matched, matched.saturating_sub(MTP_KV_OFFSET)),
+        )?;
         let promoted = cold.to_device(self.device)?;
         let matched = self.reuse(tokens, &promoted)?;
         Ok(ColdRestore {

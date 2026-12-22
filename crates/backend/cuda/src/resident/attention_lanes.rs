@@ -9,11 +9,13 @@ use super::{
 use crate::constants::{ATTENTION_SPLIT_THRESHOLD, KV_BLOCK_TOKENS};
 use crate::device::{CudaDevice, DeviceProfile, device_error};
 use crate::kernel_source::runtime::Allocation;
-use crate::tuning::attention::decode::{GROUPED_ROWS, grouped_parts_for, partitions};
+use crate::tuning::attention::decode::{
+    GROUPED_ROWS, grouped_parts_for, grouped_scratch_groups, partitions,
+};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     AppendBf16Buffers, AppendBuffers, Attention, DecodeBf16Buffers, DecodeBuffers, DecodePlan,
-    KvCache, LanesAppendPlan, LanesDecodePlan, Partials, Recording,
+    KvCache, LanesAppendPlan, LanesDecodePlan, Partials, Recording, stacked_mma_shape,
 };
 use infer_ir::{DataflowGraph, TensorNode, TensorOp};
 #[cfg(test)]
@@ -23,24 +25,68 @@ use std::collections::BTreeMap;
 /// Elements of one split's `numerator`, `maxima` and `sums` rows beyond the head dimension.
 const PARTIAL_ROW_SCALARS: usize = 2;
 
-/// Scratch of one geometry's lane-batched splits.
+/// Scratch of one geometry's lane-batched splits, sized for every graph width up to the pool's.
 pub struct Buffers {
-    parts: usize,
     numerator: Allocation<f32>,
     maxima: Allocation<f32>,
     sums: Allocation<f32>,
 }
 
-/// Lane-batched scratch per `(heads, dim)`.
+/// Lane-batched scratch per `(heads, dim)`; each recorded graph derives its own split from its
+/// width and the multiprocessors, so a narrow graph keeps its context parallelism.
 #[derive(Default)]
-pub struct Workspace(BTreeMap<(usize, usize), Buffers>);
+pub struct Workspace {
+    multiprocessors: usize,
+    /// Keyed by `(heads, kv_heads, dim)`.
+    buffers: BTreeMap<(usize, usize, usize), Buffers>,
+}
 
-/// `(heads, kv_heads, dim, parts)` of each covered geometry.
+/// Partial rows per KV head that every graph of at most `slots` sequences of `table_group` lanes
+/// needs: per-lane splits pad each lane's query group to [`GROUPED_ROWS`], while a stacked launch
+/// (see [`Attention::stacks_lanes`]) splits per sequence and keeps one row per query head.
+fn partial_rows(
+    (heads, kv_heads, dim): (usize, usize, usize),
+    (slots, table_group): (usize, usize),
+    multiprocessors: usize,
+) -> Option<usize> {
+    let lanes = slots.checked_mul(table_group)?;
+    let per_lane = grouped_scratch_groups(heads, kv_heads, multiprocessors, lanes)?
+        .checked_mul(GROUPED_ROWS)?;
+    let group = heads / kv_heads;
+    let stacked = if table_group > 1 && stacked_mma_shape(table_group * group, dim) {
+        grouped_scratch_groups(heads, kv_heads, multiprocessors, slots)?
+            .checked_mul(table_group)?
+            .checked_mul(group)?
+    } else {
+        0
+    };
+    Some(per_lane.max(stacked))
+}
+
+/// The split and partial rows (over all KV heads) of one launch of `lanes` lanes in sequences of
+/// `table_group`: a stacked launch splits per sequence and keeps one row per query head, a
+/// per-lane launch splits per lane and pads each lane's query group to [`GROUPED_ROWS`].
+fn launch_split(
+    (heads, kv_heads): (usize, usize),
+    (lanes, table_group, stacked): (usize, usize, bool),
+    multiprocessors: usize,
+) -> Option<(usize, usize)> {
+    let width = if stacked { lanes / table_group } else { lanes };
+    let parts = grouped_parts_for(heads, kv_heads, multiprocessors, width)?;
+    let per_head = if stacked {
+        heads
+    } else {
+        kv_heads.checked_mul(GROUPED_ROWS)?
+    };
+    Some((parts, lanes.checked_mul(per_head)?.checked_mul(parts)?))
+}
+
+/// `(heads, kv_heads, dim) -> rows` of each covered geometry, `rows` per KV head.
 fn geometries(
     graph: &DataflowGraph,
-    lanes: usize,
+    width: (usize, usize),
     multiprocessors: usize,
-) -> BTreeMap<(usize, usize), (usize, usize)> {
+) -> BTreeMap<(usize, usize, usize), usize> {
     let mut plans = BTreeMap::new();
     for node in &graph.nodes {
         let TensorOp::Attention {
@@ -57,53 +103,90 @@ fn geometries(
         if partitions(query_heads, window, multiprocessors) == 1 {
             continue;
         }
-        if let Some(parts) = grouped_parts_for(query_heads, kv_heads, multiprocessors, lanes) {
-            plans.insert((query_heads, head_dim), (kv_heads, parts));
+        if let Some(rows) = partial_rows((query_heads, kv_heads, head_dim), width, multiprocessors)
+        {
+            plans.insert((query_heads, kv_heads, head_dim), rows);
         }
     }
     plans
 }
 
-/// Device bytes of [`Workspace::new`].
+/// Device bytes of [`Workspace::new`] for `(slots, table_group)`.
 /// # Errors
 /// Rejects an unrepresentable multiprocessor count.
-pub fn required_bytes(graph: &DataflowGraph, lanes: usize, profile: &DeviceProfile) -> Result<u64> {
+pub fn required_bytes(
+    graph: &DataflowGraph,
+    width: (usize, usize),
+    profile: &DeviceProfile,
+) -> Result<u64> {
     let multiprocessors = usize::try_from(profile.multiprocessors).map_err(device_error)?;
-    let bytes: usize = geometries(graph, lanes, multiprocessors)
+    let bytes: usize = geometries(graph, width, multiprocessors)
         .into_iter()
-        .map(|((_, dim), (kv_heads, parts))| {
-            lanes * kv_heads * parts * GROUPED_ROWS * (dim + PARTIAL_ROW_SCALARS) * size_of::<f32>()
+        .map(|((_, kv_heads, dim), rows)| {
+            kv_heads * rows * (dim + PARTIAL_ROW_SCALARS) * size_of::<f32>()
         })
         .sum();
     u64::try_from(bytes).map_err(device_error)
 }
 
 impl Workspace {
+    /// Scratch for graphs of at most `slots` sequences, each `table_group` lanes wide.
     /// # Errors
     /// Reports CUDA allocation failures.
-    pub fn new(device: &CudaDevice, graph: &DataflowGraph, lanes: usize) -> Result<Self> {
+    pub fn new(device: &CudaDevice, graph: &DataflowGraph, width: (usize, usize)) -> Result<Self> {
         let multiprocessors =
             usize::try_from(device.profile()?.multiprocessors).map_err(device_error)?;
         let runtime = device.runtime();
         let zeros = |shape: &[usize]| runtime.zeros::<f32>(shape.iter().product());
         let mut buffers = BTreeMap::new();
-        for ((heads, dim), (kv_heads, parts)) in geometries(graph, lanes, multiprocessors) {
-            let blocks = lanes
-                .checked_mul(kv_heads * parts)
+        for ((heads, kv_heads, dim), rows) in geometries(graph, width, multiprocessors) {
+            let rows = rows
+                .checked_mul(kv_heads)
                 .ok_or_else(|| Error::invalid("lane attention overflow"))?;
             buffers.insert(
-                (heads, dim),
+                (heads, kv_heads, dim),
                 Buffers {
-                    parts,
-                    numerator: zeros(&[blocks, GROUPED_ROWS, dim])?,
-                    maxima: zeros(&[blocks, GROUPED_ROWS])?,
-                    sums: zeros(&[blocks, GROUPED_ROWS])?,
+                    numerator: zeros(&[rows, dim])?,
+                    maxima: zeros(&[rows])?,
+                    sums: zeros(&[rows])?,
                 },
             );
         }
-        Ok(Self(buffers))
+        Ok(Self {
+            multiprocessors,
+            buffers,
+        })
+    }
+
+    fn covers(&self, heads: usize, kv_heads: usize, dim: usize) -> bool {
+        self.buffers.contains_key(&(heads, kv_heads, dim))
+    }
+
+    /// The scratch of `decode`'s geometry, the split of a launch over `lanes` lanes in sequences
+    /// of `table_group`, and the partial rows it fills. `stacked` is the kernel source's own
+    /// choice ([`Attention::stacks_lanes`]): a stacked launch reads a sequence's pages once for
+    /// all its lanes, so its split shares the multiprocessors among sequences.
+    fn split(
+        &self,
+        decode: &DecodePlan,
+        (lanes, table_group, stacked): (usize, usize, bool),
+    ) -> Result<(&Buffers, usize, usize)> {
+        let work = self
+            .buffers
+            .get(&(decode.heads, decode.kv_heads, decode.dim))
+            .ok_or_else(|| error("pooled attention scratch"))?;
+        let (parts, rows) = launch_split(
+            (decode.heads, decode.kv_heads),
+            (lanes, table_group, stacked),
+            self.multiprocessors,
+        )
+        .ok_or_else(|| error("pooled attention split"))?;
+        Ok((work, parts, rows))
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 #[cfg(test)]
 std::thread_local! {
@@ -115,15 +198,12 @@ pub fn recorded() -> usize {
     RECORDED.get()
 }
 
-/// The leading partial rows of `work` that `groups` KV-head groups split into its parts: graphs
-/// narrower than the pool share the pool's scratch, since one graph replays at a time.
-fn partials(work: &Buffers, groups: usize, dim: usize) -> Result<Partials<'_>> {
-    let rows = groups
-        .checked_mul(work.parts * GROUPED_ROWS)
-        .ok_or_else(|| Error::invalid("lane attention partial overflow"))?;
+/// The leading `rows` partial rows of `work`: graphs narrower than the pool share the pool's
+/// scratch, since one graph replays at a time.
+fn partials(work: &Buffers, rows: usize, dim: usize) -> Result<Partials<'_>> {
     let elements = rows
         .checked_mul(dim)
-        .ok_or_else(|| Error::invalid("lane attention partial overflow"))?;
+        .ok_or_else(|| error("lane attention partial overflow"))?;
     Ok(Partials {
         numerator: buffer(&work.numerator)?.slice(0..elements).map_err(error)?,
         maxima: buffer(&work.maxima)?.slice(0..rows).map_err(error)?,
@@ -205,7 +285,7 @@ impl BatchBuilder<'_> {
             || !self
                 .lanes_attention
                 .as_ref()
-                .is_some_and(|work| work.0.contains_key(&(query_heads, head_dim)))
+                .is_some_and(|work| work.covers(query_heads, kv_heads, head_dim))
         {
             return Ok(false);
         }
@@ -274,12 +354,22 @@ impl BatchBuilder<'_> {
         if cache.rows().is_none() {
             return Err(error("pooled attention cache layout"));
         }
-        let work = self
+        let window = i32::try_from(window.unwrap_or(0)).map_err(error)?;
+        let decode = DecodePlan {
+            heads: query_heads,
+            kv_heads,
+            dim: head_dim,
+            window,
+            block: KV_BLOCK_TOKENS,
+        };
+        let attention = &self.weights.kernels.attention;
+        let stacked =
+            attention.stacks_lanes(&decode, table_group, per_lane, cache.buffers.encoding());
+        let (work, parts, rows) = self
             .lanes_attention
             .as_deref()
-            .and_then(|work| work.0.get(&(query_heads, head_dim)))
-            .ok_or_else(|| error("pooled attention scratch"))?;
-        let attention = &self.weights.kernels.attention;
+            .ok_or_else(|| error("pooled attention scratch"))?
+            .split(&decode, (lanes, table_group, stacked))?;
         let recording = scope;
         let table_rows = table.rows;
         let plan = LanesAppendPlan {
@@ -309,20 +399,14 @@ impl BatchBuilder<'_> {
         };
         record_lanes_append(attention.as_ref(), recording, plan, &append).map_err(error)?;
         let decode_plan = LanesDecodePlan {
-            decode: DecodePlan {
-                heads: query_heads,
-                kv_heads,
-                dim: head_dim,
-                window: i32::try_from(window.unwrap_or(0)).map_err(error)?,
-                block: KV_BLOCK_TOKENS,
-            },
-            parts: work.parts,
+            decode,
+            parts,
             lanes,
             per_lane,
             table_rows,
             table_group,
         };
-        let partials = partials(work, lanes * kv_heads, head_dim)?;
+        let partials = partials(work, rows, head_dim)?;
         let decode_bf16 = arena.activation_bf16(node.outputs[0]).is_ok();
         let decode = if decode_bf16 {
             LanesDecode::Bf16(DecodeBf16Buffers {

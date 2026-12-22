@@ -12,6 +12,8 @@
 ## 29.2 decode
 
 - **并行度不足是最常见的问题。** 每个 (行, head) 一个 warp 的 decode attention 只占满少数 SM，其余空闲，且耗时随上下文线性增长；一个 CTA 处理 16 输出行、沿 K 串行的 GEMV 在 2048 输出时不足一个 wave，只到 roofline 的 30% 左右。先把工作拆到至少一个 SM wave（按 KV 分块的 split、按行拆 tile 给多个 CTA），再谈指令优化。
+- **多候选验证要叠放读同一 KV 的查询行。** 推测验证中同一序列的多个候选 lane 读同一段 KV；按 lane 逐 key 的标量 split kernel 每两个 lane 就把整段 KV 重读一遍，长上下文下只到显存带宽的 1% 左右，验证 attention 成为单步的大头。把一个 KV 头上“候选 × 查询组”的所有行叠成 m16 张量核 tile、每个 CTA 只读一次 K/V 页（FP8 / NVFP4 在共享内存里解码成 BF16），27B DFlash2 在约 3 万 token 上下文的单路 TPOT 降到原来的三分之一到四分之一。草稿的块内 attention 同理，并且要沿上下文 split，不能让单个 CTA 串行扫完整段环形缓冲。
+- **split 数按实际启动宽度取，不按池宽。** 按最宽池计算的 split 数在只有一两个活跃 slot 时只启动很少的 CTA，长上下文 decode 随池变宽反而变慢；每个图按自己的宽度取 split，scratch 覆盖所有宽度中的最大值。
 - **向量化加载与多行复用。** 量化 GEMV 逐字节读 block 时带宽只有峰值的四分之一；128-bit（`uint4` / `float4`）合并加载、每次加载服务多行输出是主要手段。MoE 专家 kernel 直接从 E2M1 / E4M3 解码到 FP16 并用 128B 合并加载，可以接近显存带宽。
 - **小算子多就融合。** 每 token 数千个 graph 节点时，norm、softcap、clip、拼接、路由压缩等小 kernel 合计可达总时间的 15–20%。融合路由（softmax + top-k + 唯一专家压缩到单 CTA）、在验证 kernel 里直接写出提交所需的 staged 缓冲（消除 D2D 拷贝节点）、用单启动的确定性 split-K（尾块原子计数器 + 固定顺序归约）替代独立的 reduce 启动，都是有效的模式。
 - **主机步间空洞。** 稳态 decode 中避免逐步 `cuMemGetInfo`、配置字符串克隆与不必要的 host 回调：fence 先用非阻塞 `cuStreamQuery`，流已完成就跳过回调；GPU 已裁决的 plain-greedy token 直接在同一 scheduler tick 内提交并派发下一步，不经输出线程往返。每一项都在每 token 数百微秒量级。

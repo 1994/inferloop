@@ -1,4 +1,5 @@
 //! The block-draft family: the launches of one block-draft proposal and its ring ingestion.
+use super::attention::Partials;
 use super::buffer::{Bf16, Buffer, Fp8};
 use super::recording::Recording;
 use infer_core::Result;
@@ -124,6 +125,17 @@ pub struct DraftAttention<'a> {
     pub ring_rows: usize,
     pub window: usize,
     pub causal: bool,
+    /// Scratch that lets each slot's context split across CTAs; the kernel library uses it
+    /// when it has a stacked kernel for the geometry and otherwise attends unsplit.
+    pub split: Option<DraftContextSplit<'a>>,
+}
+
+/// Split-KV scratch of a draft attention: F32 partials of `rows * kv_heads * group` query rows
+/// per part, merged into the output after the split launch.
+#[derive(Clone, Copy, Debug)]
+pub struct DraftContextSplit<'a> {
+    pub partials: Partials<'a>,
+    pub parts: usize,
 }
 
 /// Top candidates of every row.

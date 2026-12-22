@@ -46,3 +46,21 @@ pub fn grouped_parts_for(
         .clamp(1, MAX_GROUPED_PARTS);
     Some(limit.next_power_of_two())
 }
+
+/// Split groups (`lanes * parts` per KV head) a scratch must hold so that every launch over at
+/// most `lanes` lanes can use its own [`grouped_parts_for`] split: the power-of-two rounding
+/// makes narrower launches need more groups than the widest one.
+pub fn grouped_scratch_groups(
+    heads: usize,
+    kv_heads: usize,
+    multiprocessors: usize,
+    lanes: usize,
+) -> Option<usize> {
+    (1..=lanes)
+        .map(|width| {
+            grouped_parts_for(heads, kv_heads, multiprocessors, width)
+                .and_then(|parts| parts.checked_mul(width))
+        })
+        .try_fold(0, |most, groups| groups.map(|groups| most.max(groups)))
+        .filter(|&groups| groups > 0)
+}

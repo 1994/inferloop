@@ -34,6 +34,7 @@ fn profile_derives_bandwidth_headroom_and_identity() {
     assert_ne!(device.identity(), profile(24 * 1024 * MIB).identity());
 }
 
+mod copy_runs;
 #[cfg(feature = "cuda-tile")]
 mod cublaslt;
 mod device_primitives;

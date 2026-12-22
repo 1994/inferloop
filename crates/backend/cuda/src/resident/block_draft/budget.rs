@@ -2,11 +2,11 @@
 use super::weights::{DraftWeights, Geometry};
 use super::{
     DRAFT_MMA_SPLIT_SCRATCH_WIDTH, KEY_TILE, PROMPT_ROWS, ROW_FIELDS, ROW_TILE, SLOT_FIELDS,
-    TOP_BLOCK, exact_topk_id_elements, split_plan,
+    TOP_BLOCK, context_parts, context_rows, exact_topk_id_elements, split_plan,
 };
 use crate::resident::planning::draft_quote::DraftQuote;
 use infer_core::{Error, Result};
-use infer_cuda_kernels::contract::MAX_DENSE_SEGMENT_ROWS;
+use infer_cuda_kernels::contract::{MAX_DENSE_SEGMENT_ROWS, PARTIAL_SCALARS};
 use std::collections::BTreeSet;
 
 /// K, V, normalized K and rotated K retained by ingestion and proposal.
@@ -164,6 +164,13 @@ pub(super) fn propose_bytes(g: &Geometry, slots: usize, multiprocessors: usize) 
         bytes = bytes
             .checked_add(buffers([vec![len]])?)
             .ok_or_else(|| Error::invalid("block-draft exact top-k scratch overflow"))?;
+    }
+    if let Some(parts) = context_parts(g, slots, multiprocessors) {
+        let rows = context_rows(g, slots, parts)
+            .ok_or_else(|| Error::invalid("block-draft attention partials overflow"))?;
+        bytes = bytes
+            .checked_add(buffers([vec![rows, g.head_dim + PARTIAL_SCALARS]])?)
+            .ok_or_else(|| Error::invalid("block-draft attention partials overflow"))?;
     }
     Ok(bytes)
 }
