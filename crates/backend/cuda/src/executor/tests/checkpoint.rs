@@ -114,7 +114,7 @@ mod gpu {
     };
     use infer_ir::{
         CostEstimate, ExecutionInput, ExecutionProgram, ExecutionRole, ExecutionTask,
-        OutputReadout, PlannedWork, StepPlan, TokenBuffer,
+        OutputReadout, PlannedWork, Sampling, StepPlan, TaskOutput, TokenBuffer,
     };
     use infer_model_providers::default_registry;
     use infer_spi::{BackendProvider, StateReservation, media::MediaLimits};
@@ -126,6 +126,10 @@ mod gpu {
     const DECODE_STEPS: usize = 3;
 
     fn backend() -> Result<CudaBackend> {
+        backend_with_depth(0)
+    }
+
+    fn backend_with_depth(mtp_depth: usize) -> Result<CudaBackend> {
         CudaDevice::enable_kernel_cache()?;
         let loaded = LoadedModel::open(
             default_registry()?,
@@ -134,7 +138,7 @@ mod gpu {
             ModelId::ONE,
             LoadOptions {
                 prefill_width: 0,
-                mtp_depth: 0,
+                mtp_depth,
                 autotune: false,
                 attention_profile: AttentionProfile::Canonical,
                 media: MediaLimits::NONE,
@@ -157,21 +161,35 @@ mod gpu {
         role: ExecutionRole,
         task: ExecutionTask,
     ) -> Result<Vec<f32>> {
-        let count = task.tokens.len().saturating_sub(match &task.tokens {
-            ExecutionInput::Prefill { .. } | ExecutionInput::Full(_) => 0,
-            ExecutionInput::Decode { position, .. } => *position,
-        });
+        let outputs = run_step(backend, program, step_id, role, vec![task])?;
+        Ok(outputs[0].output.logits.clone())
+    }
+
+    fn run_step(
+        backend: &mut CudaBackend,
+        program: &ExecutionProgram,
+        step_id: u64,
+        role: ExecutionRole,
+        tasks: Vec<ExecutionTask>,
+    ) -> Result<Vec<TaskOutput>> {
+        let work = tasks
+            .iter()
+            .map(|task| PlannedWork {
+                request: task.request,
+                state: task.state,
+                token_count: task.tokens.len().saturating_sub(match &task.tokens {
+                    ExecutionInput::Prefill { .. } | ExecutionInput::Full(_) => 0,
+                    ExecutionInput::Decode { position, .. } => *position,
+                }),
+                role,
+            })
+            .collect();
         let plan = StepPlan {
             id: StepId::new(step_id)?,
             decision: DecisionId::ONE,
             program: program.id,
             role,
-            work: vec![PlannedWork {
-                request: task.request,
-                state: task.state,
-                token_count: count,
-                role,
-            }],
+            work,
             cost: CostEstimate {
                 gpu_us: 0,
                 workspace_bytes: 0,
@@ -184,13 +202,12 @@ mod gpu {
             graph: None,
             quantum_overrun: false,
         };
-        let mut ticket = backend.submit(program, &plan, vec![task])?;
-        let outputs = loop {
+        let mut ticket = backend.submit(program, &plan, tasks)?;
+        loop {
             if let Some(done) = backend.poll(&mut ticket)? {
-                break done;
+                return Ok(done);
             }
-        };
-        Ok(outputs[0].output.logits.clone())
+        }
     }
 
     fn argmax(logits: &[f32]) -> u32 {
@@ -320,5 +337,142 @@ mod gpu {
         exercise_readout(&mut backend, OutputReadout::Logits)?;
         exercise_readout(&mut backend, OutputReadout::Full)?;
         Ok(())
+    }
+
+    /// One pooled sequence's decode cursor: the next input token and its position.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    struct Cursor {
+        request: RequestId,
+        state: StateId,
+        token: u32,
+        position: usize,
+        generated: usize,
+    }
+
+    /// Run one pooled plain-greedy decode step over `cursors`, advancing each by its decided
+    /// tokens (accepted drafts, then the next token), and return them.
+    fn speculate(
+        backend: &mut CudaBackend,
+        program: &ExecutionProgram,
+        step_id: u64,
+        cursors: &mut [Cursor],
+    ) -> Result<Vec<Vec<u32>>> {
+        let tasks = cursors
+            .iter()
+            .map(|cursor| ExecutionTask {
+                generated_tokens: cursor.generated,
+                plain_greedy: true,
+                publish_prefix: None,
+                request: cursor.request,
+                state: cursor.state,
+                tokens: ExecutionInput::Decode {
+                    token: cursor.token,
+                    position: cursor.position,
+                },
+                sampling: Some(Sampling::default()),
+                media: None,
+            })
+            .collect();
+        let outputs = run_step(backend, program, step_id, ExecutionRole::Decode, tasks)?;
+        let mut decided = Vec::with_capacity(cursors.len());
+        for cursor in cursors.iter_mut() {
+            let output = &outputs
+                .iter()
+                .find(|output| output.request == cursor.request)
+                .ok_or_else(|| Error::invariant("pooled decode output missing"))?
+                .output;
+            let mut tokens = output.tokens.clone();
+            tokens.push(output.next_token.unwrap_or_else(|| argmax(&output.logits)));
+            cursor.position += tokens.len();
+            cursor.generated += tokens.len();
+            cursor.token = *tokens
+                .last()
+                .ok_or_else(|| Error::invariant("no decided token"))?;
+            decided.push(tokens);
+        }
+        Ok(decided)
+    }
+
+    /// A pooled MTP verification defers recurrent commits as replay records; a checkpoint taken
+    /// between decode steps folds them, and decoding resumed from it matches the live run.
+    #[test]
+    #[ignore = "cuda-model: requires CUDA device and an MTP INFER_TEST_MODEL"]
+    fn pooled_mtp_checkpoint_after_decode_resumes_identically() -> Result<()> {
+        const POOLED_STEPS: usize = 3;
+        let mut backend = backend_with_depth(2)?;
+        let program = backend.compile(ProgramId::ONE)?;
+        let mut cursors = Vec::with_capacity(2);
+        for index in 0..2_u64 {
+            let state = StateId::new(index + 1)?;
+            let request = RequestId::new(index + 1)?;
+            backend.reserve_state(
+                state,
+                StateReservation {
+                    capacity_tokens: CAPACITY,
+                    readout: OutputReadout::Logits,
+                    session: None,
+                    media: None,
+                },
+            )?;
+            let prompt = TokenBuffer::from(
+                PROMPT
+                    .iter()
+                    .map(|t| t + u32::try_from(index).unwrap_or(0))
+                    .collect::<Vec<_>>(),
+            );
+            let logits = run_one(
+                &mut backend,
+                &program,
+                index + 1,
+                ExecutionRole::Prefill,
+                ExecutionTask {
+                    generated_tokens: 0,
+                    plain_greedy: true,
+                    publish_prefix: None,
+                    request,
+                    state,
+                    tokens: ExecutionInput::Prefill {
+                        span: prompt.span(0..PROMPT.len())?,
+                        readout: OutputReadout::Logits,
+                    },
+                    sampling: Some(Sampling::default()),
+                    media: None,
+                },
+            )?;
+            cursors.push(Cursor {
+                request,
+                state,
+                token: argmax(&logits),
+                position: PROMPT.len(),
+                generated: 1,
+            });
+        }
+        for step in 0..POOLED_STEPS {
+            speculate(&mut backend, &program, 10 + step as u64, &mut cursors)?;
+        }
+        let snapshot = backend
+            .capture_execution_state()?
+            .ok_or_else(|| Error::invariant("checkpoint payload missing"))?;
+        let saved = cursors.clone();
+        let mut expected = Vec::with_capacity(POOLED_STEPS);
+        for step in 0..POOLED_STEPS {
+            expected.push(speculate(
+                &mut backend,
+                &program,
+                20 + step as u64,
+                &mut cursors,
+            )?);
+        }
+        backend.restore_execution_state(Some(&snapshot))?;
+        let mut resumed = saved;
+        for (step, want) in expected.iter().enumerate() {
+            let got = speculate(&mut backend, &program, 30 + step as u64, &mut resumed)?;
+            assert_eq!(&got, want, "resumed pooled step {step}");
+        }
+        assert_eq!(resumed, cursors);
+        for cursor in &cursors {
+            backend.release_state(cursor.state)?;
+        }
+        backend.validate_state_ownership(&[])
     }
 }

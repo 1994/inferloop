@@ -359,7 +359,7 @@ pub trait BackendProvider {
     }
     /// # Errors
     /// Returns a conflict error while execution is in flight or a backend/serialization error during capture.
-    fn capture_execution_state(&self) -> Result<Option<Vec<u8>>> {
+    fn capture_execution_state(&mut self) -> Result<Option<Vec<u8>>> {
         Ok(None)
     }
     /// # Errors

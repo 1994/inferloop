@@ -236,7 +236,7 @@ where
         self.pending_releases.push_back((state, kept));
         self.maintenance()
     }
-    fn capture_execution_state(&self) -> Result<Option<Vec<u8>>> {
+    fn capture_execution_state(&mut self) -> Result<Option<Vec<u8>>> {
         Err(Error::unsupported(
             "threaded owner checkpoint requires a coordinated resource/flight snapshot",
         ))

@@ -419,7 +419,7 @@ fn checkpoint_restores_shared_pages_in_a_pool_smaller_than_the_sum_of_tables() {
             "restore lost every shared block: {after:?}"
         );
         let valid = restored
-            .backend()
+            .backend_mut()
             .capture_execution_state()
             .unwrap()
             .unwrap();
@@ -436,7 +436,7 @@ fn checkpoint_restores_shared_pages_in_a_pool_smaller_than_the_sum_of_tables() {
         );
         assert_eq!(
             restored
-                .backend()
+                .backend_mut()
                 .capture_execution_state()
                 .unwrap()
                 .unwrap(),

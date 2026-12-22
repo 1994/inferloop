@@ -40,7 +40,7 @@ impl BackendProvider for Backpressure {
     ) -> Result<()> {
         self.inner.reserve_state(state, request)
     }
-    fn capture_execution_state(&self) -> Result<Option<Vec<u8>>> {
+    fn capture_execution_state(&mut self) -> Result<Option<Vec<u8>>> {
         self.inner.capture_execution_state()
     }
     fn restore_execution_state(&mut self, state: Option<&[u8]>) -> Result<()> {

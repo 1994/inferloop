@@ -1,5 +1,5 @@
 use super::CudaBackend;
-use crate::executor::{CudaTicket, validation::check_program};
+use crate::executor::{CudaExecutor, CudaTicket, validation::check_program};
 use crate::features;
 use crate::resident::planning::profile::TIMING_VARIANTS;
 use infer_core::{Error, Result, StateId};
@@ -145,8 +145,8 @@ impl BackendProvider for CudaBackend {
     fn supports_control_checkpoint(&self) -> bool {
         true
     }
-    fn capture_execution_state(&self) -> Result<Option<Vec<u8>>> {
-        self.idle()?.capture_execution_state()
+    fn capture_execution_state(&mut self) -> Result<Option<Vec<u8>>> {
+        self.control(CudaExecutor::capture_execution_state)
     }
     fn restore_execution_state(&mut self, state: Option<&[u8]>) -> Result<()> {
         self.control(|executor| executor.restore_execution_state(state))

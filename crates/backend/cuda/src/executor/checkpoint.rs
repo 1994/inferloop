@@ -285,11 +285,12 @@ impl CudaExecutor {
         })
     }
 
-    /// Capture every live sequence's state into a self-contained JSON checkpoint.
+    /// Capture every live sequence's state into a self-contained JSON checkpoint, first folding
+    /// deferred replay records into the slot states.
     /// # Errors
     /// Rejects non-idle/fatal executors, poisoned/multimodal/pooled-draft/encoder states, non-finite
     /// values, or device copy failures.
-    pub(super) fn capture_execution_state(&self) -> Result<Option<Vec<u8>>> {
+    pub(super) fn capture_execution_state(&mut self) -> Result<Option<Vec<u8>>> {
         self.idle()?;
         if self.loaded.is_encoder() {
             if !self.encoder_states.is_empty() {
@@ -305,6 +306,10 @@ impl CudaExecutor {
             return Ok(Some(
                 serde_json::to_vec(&empty).map_err(|e| Error::invalid(e.to_string()))?,
             ));
+        }
+        // Replay rings defer delta-state commits; fold them so each slot's state is whole.
+        if let Some(pool) = self.slots.as_mut() {
+            pool.settle_all(self.loaded.device())?;
         }
         let mut sequences = BTreeMap::new();
         for (&id, sequence) in &self.states {

@@ -1303,7 +1303,7 @@ impl SlotVerifyGraph {
                 replay.cursors.commit(slot, accepted + 1)?;
             }
         }
-        // Wide pools capture no per-slot commit graphs: every commit runs batched.
+        // Wide or replaying pools capture no per-slot commit graphs: every commit runs batched.
         let batched = commits.len() > 1 || self.restore.is_empty();
         if let Some(batch) = self.batched_commit.as_mut().filter(|_| batched) {
             batch.submit(device, commits)?;

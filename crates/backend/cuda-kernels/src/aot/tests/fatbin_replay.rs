@@ -342,7 +342,7 @@ impl Fixture {
             let mut scratch = self.reference[span.clone()].to_vec();
             let expected = scalar_lanes(&mut scratch, (window, slot), active, host);
             let lanes = slot * window.lanes * VH * DIM..(slot + 1) * window.lanes * VH * DIM;
-            let what = format!("{label} round {round} slot {slot}");
+            let what = format!("{label} lanes {} round {round} slot {slot}", window.lanes);
             assert_close(&got[lanes], &expected, tol, &what);
             if committed > 0 {
                 let mut advanced = self.reference[span.clone()].to_vec();
@@ -419,7 +419,10 @@ impl Fixture {
             let mut scratch = self.reference[span.clone()].to_vec();
             let expected = scalar_lanes(&mut scratch, (window, slot), active, host);
             let lanes = slot * window.lanes * VH * DIM..(slot + 1) * window.lanes * VH * DIM;
-            let what = format!("{label}_act_bf16 round {round} slot {slot}");
+            let what = format!(
+                "{label}_act_bf16 lanes {} round {round} slot {slot}",
+                window.lanes
+            );
             assert_close(&got[lanes], &expected, 2.5e-2, &what);
             if committed > 0 {
                 let mut advanced = self.reference[span.clone()].to_vec();
@@ -450,7 +453,12 @@ impl Fixture {
             device.read(&self.state_f32).expect("read state")
         };
         let (tol, label) = self.tolerance();
-        assert_close(&settled, &self.reference, tol, &format!("{label} settled"));
+        assert_close(
+            &settled,
+            &self.reference,
+            tol,
+            &format!("{label} lanes {} settled", self.window.lanes),
+        );
     }
 }
 

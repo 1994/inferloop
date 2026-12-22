@@ -666,10 +666,10 @@ impl CudaExecutor {
         true
     }
 
-    /// Record why no slot pool was quoted, and say so: the private path then serves alone.
+    /// Record and report why no slot pool was quoted at this attempt.
     fn reject_pool_quote(&mut self, capacity: usize, reason: String) {
         tracing::warn!(target: "infer::executor", capacity, %reason,
-            "CUDA slot pool not quoted; retaining private execution");
+            requires_pool = self.draft_pooling().requires_pool(), "CUDA slot pool not quoted");
         self.pool_failure_reason = Some(reason);
     }
 

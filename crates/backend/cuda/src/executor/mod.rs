@@ -261,13 +261,15 @@ const fn prefix_cache_bytes(state_budget: u64) -> u64 {
 }
 
 impl CudaExecutor {
-    /// Whether sequences run on the private single-sequence path by design, so no slot pool
-    /// is part of a complete serving plan: at most one resident sequence, or a roofline of one,
-    /// with a draft that does not need a pool.
+    /// Whether decoder sequences run on the private single-sequence path by design, so no slot
+    /// pool is part of a complete serving plan: at most one resident sequence, or a roofline of
+    /// one, with a draft that does not need a pool. Encoders never pool and answer false.
     #[must_use]
     pub const fn serves_privately(&self) -> bool {
-        self.draft_pooling()
-            .private(self.maximum_states, self.roofline_bound)
+        !self.loaded.is_encoder()
+            && self
+                .draft_pooling()
+                .private(self.maximum_states, self.roofline_bound)
     }
 
     /// Whether a prompt chunk may run through its prefix boundary and leave the rows before it

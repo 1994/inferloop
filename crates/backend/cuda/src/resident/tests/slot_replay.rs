@@ -16,7 +16,7 @@ fn field(upload: &[i32], slot: usize, index: usize) -> usize {
 
 #[test]
 fn rounds_never_write_records_they_replay() -> Result<()> {
-    for lanes in [2, 4, 8, 9] {
+    for lanes in [2, 3, 4, 8, 9] {
         let window = ReplayWindow::for_verify(lanes)?;
         let capacity = window.capacity();
         let slots = 3;

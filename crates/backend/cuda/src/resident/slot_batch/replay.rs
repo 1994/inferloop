@@ -371,7 +371,7 @@ fn delta_plan(
 const REPLAY_DIM: usize = 128;
 
 /// Whether a pooled verification of `verify` lanes keeps its covered delta states as replay
-/// rings: the wide snapshot-free path with every delta node in the replay kernels' geometry.
+/// rings: any snapshot-free width with every delta node in the replay kernels' geometry.
 pub(in crate::resident) fn replays(nodes: &[TensorNode], verify: usize) -> bool {
     let mut deltas = nodes
         .iter()
