@@ -1670,8 +1670,8 @@ __device__ __forceinline__ void rec_chunk_prepare_impl(
 
     float* col = work.col[tid];
     // Each pass first stages every row's right-hand side with independent loads, then runs the
-    // forward substitution in place: the dependent chain no longer waits on global memory, and
-    // every value is computed by the same expression in the same order as before.
+    // forward substitution in place, so the dependent chain reads only shared memory and keeps
+    // the sequential row and column order of the exact solve.
     for (int d = tid; d < dim; d += CHUNK_PREPARE_THREADS) {
         for (int i = 0; i < c_len; ++i) {
             const int lane_i = row_beg + i;
@@ -1684,8 +1684,8 @@ __device__ __forceinline__ void rec_chunk_prepare_impl(
         for (int i = 0; i < c_len; ++i) {
             float u_val = col[i];
             const int a_row = i * (i - 1) / 2;
-            // Unrolled so the shared loads run ahead of the FMA chain; the order is unchanged.
-#pragma unroll 8
+            // Unrolled so the shared loads run ahead of the sequential FMA chain.
+            #pragma unroll 8
             for (int j = 0; j < i; ++j) {
                 u_val -= s_a[a_row + j] * col[j];
             }
@@ -1704,7 +1704,7 @@ __device__ __forceinline__ void rec_chunk_prepare_impl(
         for (int i = 0; i < c_len; ++i) {
             float w_val = col[i];
             const int a_row = i * (i - 1) / 2;
-#pragma unroll 8
+            #pragma unroll 8
             for (int j = 0; j < i; ++j) {
                 w_val -= s_a[a_row + j] * col[j];
             }
