@@ -1,4 +1,5 @@
-//! Shared `core-ops.fatbin` module cache and driver launch wrapper for core fatbin families.
+//! Shared `core-{norm-rope,elementwise,sampling}.fatbin` module cache and driver launch wrapper
+//! for core fatbin families.
 use super::driver::Function;
 use super::fatbin::{LoadedFatbin, MIN_SM80};
 use super::runtime::{Argument, LaunchSpec};
@@ -8,21 +9,23 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Multi-architecture CUDA fatbin (`SM_80+` native SASS cubins + `SM_90` PTX) built from
-/// `core_ops.cu`.
-const CORE_FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/core-ops.fatbin"));
+/// Multi-architecture CUDA fatbins (`SM_80+` native SASS cubins + `SM_90` PTX) built from the
+/// focused `core-ops/` translation units.
+const CORE_NORM_ROPE_FATBIN: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/core-norm-rope.fatbin"));
+const CORE_ELEMENTWISE_FATBIN: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/core-elementwise.fatbin"));
+const CORE_SAMPLING_FATBIN: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/core-sampling.fatbin"));
 
-/// Entry names required in `core-ops.fatbin`.
-const ENTRIES: [&str; 42] = [
+/// Entry names required in `core-norm-rope.fatbin`.
+const NORM_ROPE_ENTRIES: [&str; 15] = [
     "core_rope",
     "core_rope_warp",
     "core_rope_bf16",
     "core_rope_warp_bf16",
     "core_rms_norm_rope",
     "core_rms_norm_rope_bf16",
-    "core_greedy_partials",
-    "core_greedy_finish",
-    "core_sample_rows",
     "core_rms_norm",
     "core_rms_norm_warp",
     "core_rms_norm_bf16",
@@ -32,6 +35,10 @@ const ENTRIES: [&str; 42] = [
     "core_norm_fp8_row",
     "core_norm_fp4",
     "core_norm_fp8_block",
+];
+
+/// Entry names required in `core-elementwise.fatbin`.
+const ELEMENTWISE_ENTRIES: [&str; 24] = [
     "core_mlp_silu_mul",
     "core_mlp_silu_mul_bf16",
     "core_mlp_silu_mul_pdl",
@@ -58,7 +65,21 @@ const ENTRIES: [&str; 42] = [
     "core_moe_expert_fp8",
 ];
 
-/// Cached kernel entry points for one fatbin module on one device.
+/// Entry names required in `core-sampling.fatbin`.
+const SAMPLING_ENTRIES: [&str; 3] = [
+    "core_greedy_partials",
+    "core_greedy_finish",
+    "core_sample_rows",
+];
+
+/// One domain `.fatbin` artifact and the kernel entry points resolved from it.
+pub(super) struct FatbinPart {
+    pub(super) label: &'static str,
+    pub(super) image: &'static [u8],
+    pub(super) entries: &'static [&'static str],
+}
+
+/// Cached kernel entry points for one fatbin module (or bundle of domain fatbins) on one device.
 pub(super) struct CoreEntries {
     functions: BTreeMap<&'static str, Arc<Function>>,
     pub(super) pdl: bool,
@@ -73,20 +94,24 @@ impl CoreEntries {
     }
 }
 
-fn load_module(
-    ordinal: usize,
-    label: &'static str,
-    fatbin: &'static [u8],
-    entries: &[&'static str],
-) -> Result<Option<Arc<CoreEntries>>> {
-    let Some(module) = LoadedFatbin::load(ordinal, label, MIN_SM80, fatbin)? else {
-        return Ok(None);
-    };
-    let pdl = module.has_pdl();
-    let native_fp4_mma = module.has_native_fp4_mma();
+fn load_module_bundle(ordinal: usize, parts: &[FatbinPart]) -> Result<Option<Arc<CoreEntries>>> {
+    if parts.is_empty() {
+        return Err(Error::invalid("fatbin bundle cannot be empty"));
+    }
     let mut functions = BTreeMap::new();
-    for &name in entries {
-        functions.insert(name, module.function(name)?);
+    let mut pdl = false;
+    let mut native_fp4_mma = false;
+    for (index, part) in parts.iter().enumerate() {
+        let Some(module) = LoadedFatbin::load(ordinal, part.label, MIN_SM80, part.image)? else {
+            return Ok(None);
+        };
+        if index == 0 {
+            pdl = module.has_pdl();
+            native_fp4_mma = module.has_native_fp4_mma();
+        }
+        for &name in part.entries {
+            functions.insert(name, module.function(name)?);
+        }
     }
     Ok(Some(Arc::new(CoreEntries {
         functions,
@@ -98,16 +123,15 @@ fn load_module(
 /// Shared thread-safe per-device fatbin module cache.
 pub(super) type ModuleCache = OnceLock<Mutex<BTreeMap<usize, Option<Arc<CoreEntries>>>>>;
 
-/// Resolve cached entry points from `cache` for `ordinal`, loading `fatbin` on first use.
+/// Resolve cached entry points across `parts` from `cache` for `ordinal`, loading on first use.
 ///
 /// # Errors
 /// Fails if driver initialization, device query, or module loading fails.
-pub(super) fn load_cached(
+pub(super) fn load_cached_bundle(
     cache: &ModuleCache,
     ordinal: usize,
     label: &'static str,
-    fatbin: &'static [u8],
-    entries: &[&'static str],
+    parts: &[FatbinPart],
 ) -> Result<Arc<CoreEntries>> {
     let map = cache.get_or_init(Mutex::default);
     let poisoned = || Error::invariant(format!("{label} kernel module cache poisoned"));
@@ -119,7 +143,7 @@ pub(super) fn load_cached(
         return entry
             .ok_or_else(|| Error::unsupported(format!("{label} requires SM80+ CUDA hardware")));
     }
-    let loaded = load_module(ordinal, label, fatbin, entries)?;
+    let loaded = load_module_bundle(ordinal, parts)?;
     let stored = map
         .lock()
         .map_err(|_| poisoned())?
@@ -129,13 +153,49 @@ pub(super) fn load_cached(
     stored.ok_or_else(|| Error::unsupported(format!("{label} requires SM80+ CUDA hardware")))
 }
 
+/// Resolve cached entry points from `cache` for `ordinal`, loading `fatbin` on first use.
+///
+/// # Errors
+/// Fails if driver initialization, device query, or module loading fails.
+pub(super) fn load_cached(
+    cache: &ModuleCache,
+    ordinal: usize,
+    label: &'static str,
+    fatbin: &'static [u8],
+    entries: &'static [&'static str],
+) -> Result<Arc<CoreEntries>> {
+    let parts = [FatbinPart {
+        label,
+        image: fatbin,
+        entries,
+    }];
+    load_cached_bundle(cache, ordinal, label, &parts)
+}
+
 /// Resolve cached `core-ops` entry points for `ordinal`, loading once on first use.
 ///
 /// # Errors
 /// Fails if driver initialization, device query, or module loading fails.
 pub(super) fn core_entries(ordinal: usize) -> Result<Arc<CoreEntries>> {
     static LOADED: OnceLock<Mutex<BTreeMap<usize, Option<Arc<CoreEntries>>>>> = OnceLock::new();
-    load_cached(&LOADED, ordinal, "core-ops", CORE_FATBIN, &ENTRIES)
+    const PARTS: [FatbinPart; 3] = [
+        FatbinPart {
+            label: "core-norm-rope",
+            image: CORE_NORM_ROPE_FATBIN,
+            entries: &NORM_ROPE_ENTRIES,
+        },
+        FatbinPart {
+            label: "core-elementwise",
+            image: CORE_ELEMENTWISE_FATBIN,
+            entries: &ELEMENTWISE_ENTRIES,
+        },
+        FatbinPart {
+            label: "core-sampling",
+            image: CORE_SAMPLING_FATBIN,
+            entries: &SAMPLING_ENTRIES,
+        },
+    ];
+    load_cached_bundle(&LOADED, ordinal, "core-ops", &PARTS)
 }
 
 pub(super) fn record_kernel(

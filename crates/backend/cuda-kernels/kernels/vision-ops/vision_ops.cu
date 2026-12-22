@@ -2,8 +2,14 @@
 // `layernorm`, `rope`, `pack`, `add_positions`), compiled without fast-math.
 #include <math.h>
 #include <stdint.h>
+#include "common/convert.cuh"
+#include "common/reduce.cuh"
 
 namespace {
+
+using infer_cuda::bf16_to_f32;
+using infer_cuda::warp_sum;
+using infer_cuda::block_sum;
 
 constexpr int TILE_DIM = 16;
 constexpr int BLOCK_THREADS = 256;
@@ -14,38 +20,6 @@ constexpr float HALF = 0.5f;
 constexpr float GELU_CUBIC = 0.044715f;
 constexpr float GELU_SCALE = 0.7978845608028654f;
 constexpr float FRAC_1_SQRT_2 = 0.7071067811865475f;
-
-__device__ __forceinline__ float bf16_to_f32(uint16_t bits) {
-    return __uint_as_float(static_cast<uint32_t>(bits) << 16u);
-}
-
-__device__ __forceinline__ float warp_sum(float val) {
-#pragma unroll
-    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
-        val += __shfl_xor_sync(0xffffffffu, val, offset);
-    }
-    return val;
-}
-
-__device__ __forceinline__ float block_sum(float val, float* shared) {
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid / WARP_SIZE;
-    const int lane = tid % WARP_SIZE;
-    val = warp_sum(val);
-    if (lane == 0) {
-        shared[warp] = val;
-    }
-    __syncthreads();
-    val = (tid < WARPS_PER_BLOCK) ? shared[tid] : 0.0f;
-    if (warp == 0) {
-        val = warp_sum(val);
-        if (lane == 0) {
-            shared[0] = val;
-        }
-    }
-    __syncthreads();
-    return shared[0];
-}
 
 }  // namespace
 

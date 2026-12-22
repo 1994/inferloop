@@ -1,7 +1,7 @@
 //! Driver-only multi-arch fatbin implementation of [`Projection`] and eager `aot::ops` helpers.
 use super::super::core_module::{
-    CoreEntries, ModuleCache, idx, launch_direct_on_stream, load_cached, record_3d, record_kernel,
-    u32_of,
+    CoreEntries, FatbinPart, ModuleCache, idx, launch_direct_on_stream, load_cached_bundle,
+    record_3d, record_kernel, u32_of,
 };
 use super::super::driver::Function;
 use super::super::runtime::{
@@ -30,9 +30,14 @@ use infer_ir::CodeOffset;
 use std::any::{TypeId, type_name};
 use std::sync::{Arc, OnceLock};
 
-const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/projection-ops.fatbin"));
+const PROJECTION_DENSE_FATBIN: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/projection-dense.fatbin"));
+const PROJECTION_FP8_FATBIN: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/projection-fp8.fatbin"));
+const PROJECTION_FP4_FATBIN: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/projection-fp4.fatbin"));
 
-const ENTRIES: [&str; 64] = [
+const DENSE_ENTRIES: [&str; 33] = [
     "proj_pack_row",
     "proj_unpack_row",
     "proj_pack_three",
@@ -65,6 +70,10 @@ const ENTRIES: [&str; 64] = [
     "proj_dense_bf16_mma_narrow",
     "proj_dense_f32",
     "proj_dense_f16",
+    "proj_grouped_int",
+];
+
+const FP8_ENTRIES: [&str; 14] = [
     "proj_fp8_w8a32",
     "proj_gemm_fp8",
     "proj_gemm_fp8_mma",
@@ -79,6 +88,9 @@ const ENTRIES: [&str; 64] = [
     "proj_gemm_fp8_mma_m64_blk128_fused3",
     "proj_gemv_fp8_m1",
     "proj_gemv_fp8_m8",
+];
+
+const FP4_ENTRIES: [&str; 17] = [
     "proj_nvfp4_w4a32",
     "proj_gemv_fp4_m1",
     "proj_gemv_fp4_m4",
@@ -96,7 +108,6 @@ const ENTRIES: [&str; 64] = [
     "proj_gemm_fp4_mma_m64_fused2",
     "proj_gemm_fp4_mma_m64_fused3",
     "proj_gemm_swiglu_fp4",
-    "proj_grouped_int",
 ];
 
 const THREADS_1D: u32 = 256;
@@ -275,7 +286,24 @@ const MMA_ROW_THRESHOLD: usize = LMHEAD_MAX_BATCH_ROWS + 1;
 
 fn proj_module(ordinal: usize) -> Result<Arc<CoreEntries>> {
     static LOADED: ModuleCache = OnceLock::new();
-    load_cached(&LOADED, ordinal, "projection-ops", FATBIN, &ENTRIES)
+    const PARTS: [FatbinPart; 3] = [
+        FatbinPart {
+            label: "projection-dense",
+            image: PROJECTION_DENSE_FATBIN,
+            entries: &DENSE_ENTRIES,
+        },
+        FatbinPart {
+            label: "projection-fp8",
+            image: PROJECTION_FP8_FATBIN,
+            entries: &FP8_ENTRIES,
+        },
+        FatbinPart {
+            label: "projection-fp4",
+            image: PROJECTION_FP4_FATBIN,
+            entries: &FP4_ENTRIES,
+        },
+    ];
+    load_cached_bundle(&LOADED, ordinal, "projection-ops", &PARTS)
 }
 
 fn proj_function(ordinal: usize, name: &'static str) -> Result<Arc<Function>> {

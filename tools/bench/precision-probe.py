@@ -525,6 +525,7 @@ def _run_ptxas(args: argparse.Namespace) -> int:
         kernels_root = REPO_ROOT / "crates/backend/cuda-kernels/kernels"
         sources = sorted(str(p) for p in kernels_root.glob("*/*.cu"))
     shared_inc = REPO_ROOT / "crates/backend/kernel-api/include"
+    kernels_inc = REPO_ROOT / "crates/backend/cuda-kernels/kernels"
     flashinfer_inc = REPO_ROOT / "crates/backend/cuda-kernels/third_party/flashinfer/include"
     for source in sources:
         src_flags = list(extra_flags)
@@ -532,6 +533,8 @@ def _run_ptxas(args: argparse.Namespace) -> int:
             src_flags.append("-O3")
         if shared_inc.is_dir() and str(shared_inc) not in src_flags:
             src_flags.extend(["-I", str(shared_inc)])
+        if kernels_inc.is_dir() and str(kernels_inc) not in src_flags:
+            src_flags.extend(["-I", str(kernels_inc)])
         if "flashinfer" in Path(source).name:
             for flag in ("-std=c++17", "--use_fast_math"):
                 if flag not in src_flags:
@@ -666,7 +669,11 @@ METAL_AUDIT_RULES: tuple[MetalAuditRule, ...] = (
         description="Grouped matrix staging gates `if(tid<OUTS)`, idling half the threadgroup.",
         recommendation="Have all 128 threads cooperate on grouped weight decoding/staging.",
         check_fn=lambda src: (
-            "if(tid<OUTS)" not in _extract_metal_fn(src, "inline void matrix_tile")
+            re.search(
+                r"\bif\s*\(\s*tid\s*<\s*OUTS\s*\)",
+                _extract_metal_fn(src, "inline void matrix_tile"),
+            )
+            is None
         ),
     ),
     MetalAuditRule(
@@ -676,8 +683,12 @@ METAL_AUDIT_RULES: tuple[MetalAuditRule, ...] = (
         description="Every expert threadgroup scans the full `s.rows*p.active` routing table.",
         recommendation="Use host/GPU bucketing or compacted expert offsets before matrix dispatch.",
         check_fn=lambda src: (
-            "for(uint task=tid;task<total;task+=MMA_THREADS)"
-            not in _extract_metal_fn(src, "kernel void expert_matrix")
+            re.search(
+                r"\bfor\s*\(\s*uint\s+task\s*=\s*tid\s*;\s*task\s*<\s*total\s*;"
+                r"\s*task\s*\+=\s*MMA_THREADS\s*\)",
+                _extract_metal_fn(src, "kernel void expert_matrix"),
+            )
+            is None
         ),
     ),
 )

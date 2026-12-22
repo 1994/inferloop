@@ -1,6 +1,8 @@
 //! Driver-only fatbin implementation of recurrent gated-delta and convolution kernels
 //! (`recurrent-ops.fatbin`).
-use super::core_module::{CoreEntries, ModuleCache, idx, load_cached, record_3d, u32_of};
+use super::core_module::{
+    CoreEntries, FatbinPart, ModuleCache, idx, load_cached_bundle, record_3d, u32_of,
+};
 use super::driver::Function;
 use super::runtime::{Argument, Device};
 use super::stream_residual::{gdn_conv_verify_lanes, gdn_conv_verify_lanes_bf16};
@@ -18,7 +20,12 @@ use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
 use std::sync::{Arc, OnceLock};
 
-const FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/recurrent-ops.fatbin"));
+const RECURRENT_CONV_FATBIN: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/recurrent-conv.fatbin"));
+const RECURRENT_DELTA_FATBIN: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/recurrent-delta.fatbin"));
+const RECURRENT_CHUNK_FATBIN: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/recurrent-chunk.fatbin"));
 const CONV_TAPS: usize = 4;
 const CONV_THREADS: u32 = 128;
 const WARP_THREADS: u32 = 32;
@@ -38,7 +45,7 @@ const MIN_META_LEN: usize = 3;
 const MAX_WARP_DIM: usize = 512;
 const MAX_CHUNK: usize = 64;
 
-const ENTRIES: [&str; 45] = [
+const CONV_ENTRIES: [&str; 19] = [
     "rec_conv_step",
     "rec_conv_step_bf16",
     "rec_conv_checkpoint",
@@ -57,6 +64,10 @@ const ENTRIES: [&str; 45] = [
     "rec_conv_commit_pool",
     "rec_conv_ragged",
     "rec_conv_ragged_bf16",
+    "rec_pack_parameters",
+];
+
+const DELTA_ENTRIES: [&str; 20] = [
     "rec_delta_step",
     "rec_delta_step_bf16",
     "rec_normalize",
@@ -67,12 +78,6 @@ const ENTRIES: [&str; 45] = [
     "rec_delta_prepared_bf16",
     "rec_delta_scan",
     "rec_delta_scan_bf16",
-    "rec_chunk_normalize",
-    "rec_chunk_normalize_bf16",
-    "rec_chunk_prepare",
-    "rec_chunk_prepare_bf16",
-    "rec_chunk_scan",
-    "rec_chunk_scan_mma",
     "rec_transpose",
     "rec_transpose_bf16",
     "rec_delta_verify_fused",
@@ -83,12 +88,37 @@ const ENTRIES: [&str; 45] = [
     "rec_delta_commit_pool",
     "rec_delta_ragged",
     "rec_delta_ragged_bf16",
-    "rec_pack_parameters",
+];
+
+const CHUNK_ENTRIES: [&str; 6] = [
+    "rec_chunk_normalize",
+    "rec_chunk_normalize_bf16",
+    "rec_chunk_prepare",
+    "rec_chunk_prepare_bf16",
+    "rec_chunk_scan",
+    "rec_chunk_scan_mma",
 ];
 
 fn recurrent_entries(ordinal: usize) -> Result<Arc<CoreEntries>> {
     static LOADED: ModuleCache = OnceLock::new();
-    load_cached(&LOADED, ordinal, "recurrent-ops", FATBIN, &ENTRIES)
+    const PARTS: [FatbinPart; 3] = [
+        FatbinPart {
+            label: "recurrent-conv",
+            image: RECURRENT_CONV_FATBIN,
+            entries: &CONV_ENTRIES,
+        },
+        FatbinPart {
+            label: "recurrent-delta",
+            image: RECURRENT_DELTA_FATBIN,
+            entries: &DELTA_ENTRIES,
+        },
+        FatbinPart {
+            label: "recurrent-chunk",
+            image: RECURRENT_CHUNK_FATBIN,
+            entries: &CHUNK_ENTRIES,
+        },
+    ];
+    load_cached_bundle(&LOADED, ordinal, "recurrent-ops", &PARTS)
 }
 
 pub(super) fn recurrent_function(ordinal: usize, name: &'static str) -> Result<Arc<Function>> {

@@ -19,14 +19,21 @@ include!(concat!(env!("OUT_DIR"), "/fatbin_digests.rs"));
 /// The fatbins whose kernels each family's tuning measures. A set may name more than its
 /// kernels use, which only re-measures more often; it must not name fewer.
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
-const CORE: &[&str] = &["core-ops"];
+const CORE: &[&str] = &["core-norm-rope", "core-elementwise", "core-sampling"];
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
-const RECURRENT: &[&str] = &["recurrent-ops"];
+const RECURRENT: &[&str] = &["recurrent-conv", "recurrent-delta", "recurrent-chunk"];
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
-const PROJECTION: &[&str] = &["projection-ops", "dense-gemv"];
+const PROJECTION: &[&str] = &[
+    "projection-dense",
+    "projection-fp8",
+    "projection-fp4",
+    "dense-gemv",
+];
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 const ATTENTION: &[&str] = &[
-    "attention-ops",
+    "attention-kv",
+    "attention-split",
+    "attention-stacked",
     "simt-attention",
     "shared-attention",
     "vector-attention",

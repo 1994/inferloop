@@ -33,9 +33,10 @@ rust_lint_checks() {
     cargo fmt --all --check
     # Every registered golden records what produced it, so it can be regenerated rather than trusted.
     python3 tools/check/golden-provenance.py
-    # All embedded device artifacts, CUDA static lint, and vendored FlashInfer headers share CPU-only gates.
+    # All embedded device artifacts, CUDA/Metal static lint, and vendored FlashInfer headers share CPU-only gates.
     python3 tools/cuda/kernels.py verify
     python3 tools/cuda/check_cuda_lint.py
+    python3 tools/check/metal_lint.py
     # Each workspace boundary states the dependency or toolchain isolation it exists for.
     python3 tools/check/workspaces.py
     # A signed baseline's numbers have to follow from the evidence it froze, not merely hash to it.
@@ -120,6 +121,7 @@ tool_checks() {
     uv tool run --from ruff==0.15.7 ruff check tools
     uv tool run --from ruff==0.15.7 ruff format --check tools
     python3 tools/cuda/check_cuda_lint.py
+    python3 tools/check/metal_lint.py
     go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7 -shellcheck= .github/workflows/*.yml
 }
 

@@ -5,6 +5,10 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math.h>
+#include "common/canonical_fp8.cuh"
+#include "common/convert.cuh"
+
+using infer_cuda::canonical_exp;
 
 constexpr int HEADS = 24;
 constexpr int KV_HEADS = 4;
@@ -15,59 +19,8 @@ constexpr int DOT_LANES = 16;
 constexpr float QUERY_SCALE = 0.0625f;
 constexpr float MASKED_SCORE_MAGNITUDE = 1.0e30f;
 
-__device__ __forceinline__ float fp8_scalar(unsigned char x) {
-    const unsigned sign = (unsigned(x) & 0x80u) << 24u;
-    const unsigned exponent = (unsigned(x) & 0x7fu) >> 3u;
-    const unsigned mantissa = unsigned(x) & 0x7u;
-    if (exponent == 0u) {
-        const float magnitude = float(mantissa) * (1.0f / 512.0f);
-        return sign == 0u ? magnitude : -magnitude;
-    }
-    return __uint_as_float(sign | ((exponent + 120u) << 23u) | (mantissa << 20u));
-}
-
 // Preserve all 256 existing FP8 code meanings, including reserved +/-480.
-__device__ __forceinline__ float2 fp8_pair_f32(unsigned short raw) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-    union {
-        __half2_raw raw;
-        __half2 half;
-    } cvt;
-    cvt.raw = __nv_cvt_fp8x2_to_halfraw2(raw, __NV_E4M3);
-    const float lo_finite = __low2float(cvt.half);
-    const float hi_finite = __high2float(cvt.half);
-    const float lo_reserved = (unsigned(raw) & 0x80u) != 0u ? -480.0f : 480.0f;
-    const float hi_reserved = (unsigned(raw) & 0x8000u) != 0u ? -480.0f : 480.0f;
-    const float lo = ((unsigned(raw) & 0x7fu) == 0x7fu) ? lo_reserved : lo_finite;
-    const float hi = ((unsigned(raw) & 0x7f00u) == 0x7f00u) ? hi_reserved : hi_finite;
-    return make_float2(lo, hi);
-#else
-    return make_float2(
-        fp8_scalar(static_cast<unsigned char>(raw & 0xffu)),
-        fp8_scalar(static_cast<unsigned char>((raw >> 8u) & 0xffu)));
-#endif
-}
-
 // Preserve the pinned exponential, including its explicit range reduction.
-__device__ __forceinline__ float canonical_exp(float x) {
-    float result;
-    asm volatile(
-        "{ .reg .f32 a,b,c,d,e,f,g,h; .reg .b32 bits; "
-        "fma.rn.f32 a,%1,0f3BBB989D,0f3F000000; "
-        "cvt.sat.f32.f32 b,a; "
-        "fma.rm.f32 c,b,0f437C0000,0f4B400001; "
-        "add.rn.f32 d,c,0fCB40007F; "
-        "neg.f32 e,d; "
-        "fma.rn.f32 f,%1,0f3FB8AA3B,e; "
-        "fma.rn.f32 g,%1,0f32A57060,f; "
-        "mov.b32 bits,c; shl.b32 bits,bits,23; "
-        "ex2.approx.ftz.f32 h,g; "
-        "mov.b32 a,bits; mul.rn.f32 %0,h,a; }"
-        : "=f"(result)
-        : "f"(x));
-    return result;
-}
-
 extern "C" __global__ void attention_fp8_256(
     const float* __restrict__ query,
     const unsigned char* __restrict__ keys,
@@ -125,7 +78,7 @@ extern "C" __global__ void attention_fp8_256(
             float p[16];
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const float2 kv = fp8_pair_f32(kp[i]);
+                const float2 kv = infer_cuda::fp8x2_to_f32x2_ext(kp[i]);
                 p[i * 2] = __fmul_rn(q[i * 2], __fmul_rn(kv.x, k_scale));
                 p[i * 2 + 1] = __fmul_rn(q[i * 2 + 1], __fmul_rn(kv.y, k_scale));
             }
@@ -181,7 +134,7 @@ extern "C" __global__ void attention_fp8_256(
             const unsigned short packed =
                 static_cast<unsigned short>(vcol[static_cast<size_t>(i * 2) * HEAD_DIM])
                 | (static_cast<unsigned short>(vcol[static_cast<size_t>(i * 2 + 1) * HEAD_DIM]) << 8u);
-            const float2 vv = fp8_pair_f32(packed);
+            const float2 vv = infer_cuda::fp8x2_to_f32x2_ext(packed);
             v[i * 2] = __fmul_rn(__fmul_rn(vv.x, v_scale), probs[i * 2]);
             v[i * 2 + 1] = __fmul_rn(__fmul_rn(vv.y, v_scale), probs[i * 2 + 1]);
         }
