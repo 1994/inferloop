@@ -369,7 +369,11 @@ impl MlpPlan {
         nvfp4: &mut nvfp4_gemm::Workspace,
         active_rows: Option<Buffer<'_, i32>>,
     ) -> Result<bool> {
-        if arena.activation_bf16(nodes[index].inputs[0]).is_ok() {
+        // Input-free nodes such as per-layer embeddings are never projections.
+        let Some(&input) = nodes[index].inputs.first() else {
+            return Ok(false);
+        };
+        if arena.activation_bf16(input).is_ok() {
             return Ok(false);
         }
         if let Some(&(gate, up, down)) = self.fused.get(&index) {
@@ -599,6 +603,16 @@ fn fp8_fused_candidate(
     Some((outputs, columns))
 }
 
+/// The activation input of a two-operand linear node, or `None` for any other node, including
+/// nodes with no inputs at all.
+pub(super) fn linear_input(node: &TensorNode) -> Option<TensorId> {
+    use infer_ir::TensorOp;
+    match node.inputs.as_slice() {
+        &[input, _] if node.op == TensorOp::Linear => Some(input),
+        _ => None,
+    }
+}
+
 fn multi_linear_plan(
     graph: &infer_ir::DataflowGraph,
     weights: &ProgramWeights,
@@ -606,7 +620,6 @@ fn multi_linear_plan(
     fused_downs: &BTreeSet<usize>,
     rows: usize,
 ) -> BTreeMap<usize, MultiLinear> {
-    use infer_ir::TensorOp;
     let mut plan = BTreeMap::new();
     let fp8_ok = rows >= MMA_FP8_FUSED3_MIN_ROWS && rows.is_multiple_of(MMA_FP8_FUSED3_TILE_ROWS);
     let fp4_ok = rows >= MMA_FP4_FUSED_MIN_ROWS && rows.is_multiple_of(MMA_FP4_FUSED_TILE_ROWS);
@@ -622,9 +635,7 @@ fn multi_linear_plan(
     let mut idx = 0usize;
     while idx + 1 < graph.nodes.len() {
         let node0 = &graph.nodes[idx];
-        let Some(input_id) =
-            (node0.op == TensorOp::Linear && node0.inputs.len() == 2).then_some(node0.inputs[0])
-        else {
+        let Some(input_id) = linear_input(node0) else {
             idx += 1;
             continue;
         };

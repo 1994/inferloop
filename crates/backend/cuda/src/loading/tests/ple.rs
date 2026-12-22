@@ -160,7 +160,7 @@ mod gpu {
     use super::super::super::ple::{PLE_INACTIVE_ROW, PleBudget, PleResidency, PleUploader};
     use crate::device::CudaDevice;
     use crate::kernel_source::runtime::Allocation;
-    use crate::resident::capture::ple::MAX_PLE_STAGING_ROWS;
+    use crate::resident::capture::ple::ple_staging_rows;
     use infer_cuda_kernels::contract::{PleGatherFormat, PleGatherPlan};
     use infer_format::{GgufType, dequantize};
     use infer_ir::PleNgram;
@@ -168,6 +168,8 @@ mod gpu {
 
     const HEAD_DIM: usize = 64;
     const TABLE_ROWS: usize = 8;
+    /// A prompt chunk wider than every pooled verification batch.
+    const WIDE_CHUNK: usize = 2048;
     const SCALE: f32 = 0.005_127;
 
     fn decode_fp8_ref(byte: u8) -> f32 {
@@ -386,12 +388,8 @@ mod gpu {
         verify_iq4_nl_gather(&device, &indices);
     }
 
-    #[test]
-    #[ignore = "cuda-device: requires a CUDA device"]
-    fn ple_uploader_uses_device_residency_for_small_table_and_matches_host_lookup() {
-        let device = CudaDevice::new(0).unwrap();
-        let profile = device.profile().unwrap().clone();
-        let ple = PleNgram {
+    fn small_ple() -> PleNgram {
+        PleNgram {
             layer: 1,
             ngram_size: 2,
             heads_per_ngram: 2,
@@ -402,18 +400,31 @@ mod gpu {
             layer_multipliers: vec![131, 257],
             head_offsets: vec![0, 16],
             head_vocab_sizes: vec![16, 16],
-        };
+        }
+    }
+
+    fn small_table(ple: &PleNgram) -> PleHostTable {
         let total_rows = ple.min_table_rows();
         let data: Vec<f32> = (0..(total_rows * ple.head_dim))
             .map(|i| f32::from(u16::try_from(i).unwrap()).mul_add(0.25, -10.0))
             .collect();
-        let table = PleHostTable::from_f32(total_rows, ple.head_dim, data).unwrap();
+        PleHostTable::from_f32(total_rows, ple.head_dim, data).unwrap()
+    }
+
+    /// A device-resident uploader over staging sized for prompt chunks of `prefill_width` rows.
+    fn device_uploader(
+        device: &CudaDevice,
+        ple: &PleNgram,
+        table: &PleHostTable,
+        prefill_width: usize,
+    ) -> (PleUploader, Allocation<f32>) {
+        let profile = device.profile().unwrap().clone();
         let staging: Allocation<f32> = device
             .runtime()
-            .zeros(MAX_PLE_STAGING_ROWS * ple.width())
+            .zeros(ple_staging_rows(prefill_width) * ple.width())
             .unwrap();
-        let mut uploader = PleUploader::new(
-            &device,
+        let uploader = PleUploader::new(
+            device,
             &profile,
             ple.clone(),
             table.clone(),
@@ -422,6 +433,39 @@ mod gpu {
         )
         .unwrap();
         assert_eq!(uploader.residency(), PleResidency::Device);
+        (uploader, staging)
+    }
+
+    #[test]
+    #[ignore = "cuda-device: requires a CUDA device"]
+    fn ple_uploader_stages_every_row_of_a_wide_prompt_chunk() {
+        let device = CudaDevice::new(0).unwrap();
+        let ple = small_ple();
+        let table = small_table(&ple);
+        let (mut uploader, staging) = device_uploader(&device, &ple, &table, WIDE_CHUNK);
+        let chunk: Vec<u32> = (0..WIDE_CHUNK)
+            .map(|i| u32::try_from(2 + i % 13).unwrap())
+            .collect();
+        uploader
+            .upload_chunk(&device, &staging, &[], &[], &chunk)
+            .unwrap();
+        let got = device.runtime().read(&staging).unwrap();
+        let width = ple.width();
+        let mut expected = vec![0.0f32; WIDE_CHUNK * width];
+        for (row, out) in expected.chunks_exact_mut(width).enumerate() {
+            let previous: &[u32] = if row == 0 { &[] } else { &chunk[row - 1..row] };
+            table.lookup_token(&ple, chunk[row], previous, out).unwrap();
+        }
+        assert_close(&got[..WIDE_CHUNK * width], &expected, 1e-6);
+    }
+
+    #[test]
+    #[ignore = "cuda-device: requires a CUDA device"]
+    fn ple_uploader_uses_device_residency_for_small_table_and_matches_host_lookup() {
+        let device = CudaDevice::new(0).unwrap();
+        let ple = small_ple();
+        let table = small_table(&ple);
+        let (mut uploader, staging) = device_uploader(&device, &ple, &table, 1);
 
         let entries: &[(usize, &[u32], u32)] = &[(0, &[3, 4], 5), (2, &[7], 8)];
         uploader

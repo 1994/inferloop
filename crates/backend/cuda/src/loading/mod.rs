@@ -658,6 +658,7 @@ impl LoadedModel {
             &mut weights,
             draft.as_mut(),
         )?;
+        bindings::allocate_ple_staging(&device, &package.graph, &mut weights)?;
         let requirements = package.imported.requirements.clone();
         let state_recipe =
             budget::compile_state_recipe(&package.imported.model, &package.graph, &weights)?;

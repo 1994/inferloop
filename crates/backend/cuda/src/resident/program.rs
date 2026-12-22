@@ -158,7 +158,7 @@ pub struct ProgramWeights {
     pub expert_banks: BTreeMap<TensorId, moe::ExpertBank>,
     pub constants: BTreeMap<TensorId, Allocation<f32>>,
     pub embeddings: BTreeMap<TensorId, Allocation<bf16>>,
-    /// Per-step host-staged Engram/PLE embedding rows `[MAX_PLE_STAGING_ROWS, ple_width]`.
+    /// Per-step host-staged Engram/PLE embedding rows `[ple_staging_rows(prefill_width), ple_width]`.
     pub ple_staging: Option<Allocation<f32>>,
     /// Optional INT8 index over a large BF16 `lm_head` for exact Cauchy-Schwarz greedy readout
     /// and fused block-draft top-k candidate selection.
