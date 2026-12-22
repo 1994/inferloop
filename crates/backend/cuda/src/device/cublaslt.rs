@@ -14,6 +14,7 @@ use crate::device::CudaDevice;
 use crate::device::device_error;
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::bf16;
+use crate::kernel_source::runtime::{DType, Element};
 use crate::mlp::Matrix;
 use crate::resident::tensor_buffer;
 use crate::tuning::prefill::delegate_dense_for;
@@ -491,29 +492,49 @@ impl Support {
         k: usize,
         has_experts: bool,
     ) -> Result<()> {
+        self.warm_bf16_typed::<bf16>([m, n, k], weight, has_experts, DATATYPE_BF16)
+    }
+
+    /// Exercise a BF16-input, F32-output delegated projection shape before a graph records it.
+    ///
+    /// # Errors
+    /// Propagates driver or cuBLAS warmup failures.
+    pub fn warm_bf16_f32_for(
+        &self,
+        m: usize,
+        weight: &Matrix<bf16>,
+        n: usize,
+        k: usize,
+        has_experts: bool,
+    ) -> Result<()> {
+        self.warm_bf16_typed::<f32>([m, n, k], weight, has_experts, DATATYPE_F32)
+    }
+
+    fn warm_bf16_typed<O: DType + Element>(
+        &self,
+        [m, n, k]: [usize; GEMM_OPERANDS],
+        weight: &Matrix<bf16>,
+        has_experts: bool,
+        out_datatype: i32,
+    ) -> Result<()> {
         let Some(context) = self.context.clone() else {
             return Ok(());
         };
         if !delegate_dense_for(m, n, k, has_experts) {
             return Ok(());
         }
-        let activations = self
-            .device
-            .runtime()
+        let runtime = self.device.runtime();
+        let activations = runtime
             .zeros::<bf16>(m.saturating_mul(k))
             .map_err(internal)?;
-        let out = self
-            .device
-            .runtime()
-            .zeros::<bf16>(m.saturating_mul(n))
-            .map_err(internal)?;
+        let out = runtime.zeros::<O>(m.saturating_mul(n)).map_err(internal)?;
         self.warm_launch(
             &context,
             [m, n, k],
             activations.operand(),
             weight,
             out.operand(),
-            DATATYPE_BF16,
+            out_datatype,
         )
     }
 

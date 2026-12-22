@@ -2509,7 +2509,16 @@ __global__ void rec_delta_verify_fused_bf16(
     rec_delta_verify_fused_impl(out0, out1, out2, state, qkv0, qkv1, qkv2, b0, b1, b2, a0, a1, a2, decay, bias, m0, m1, m2, kh, vh, key_run, dim, state_is_bf16);
 }
 
-__global__ void rec_delta_commit_fused(
+// Columns of one head's state a commit block owns: one warp per column, staged through shared
+// memory so the state moves in contiguous row segments instead of one element per sector.
+constexpr int COMMIT_COLS = 8;
+constexpr int COMMIT_MAX_DIM = MAX_K_CHUNKS * WARP_SIZE;
+
+// Fold the accepted lanes (`count`, at most three) into each state column with the very
+// per-column arithmetic of verification, so the committed state matches it bit for bit.
+// One resident block per SM is enough (shared tile bounds occupancy); asking for no more keeps
+// older ptxas releases from spilling the register-resident column state.
+__global__ void __launch_bounds__(COMMIT_COLS * WARP_SIZE, 1) rec_delta_commit_fused(
     void* __restrict__ state,
     const float* __restrict__ qkv0,
     const float* __restrict__ qkv1,
@@ -2531,47 +2540,68 @@ __global__ void rec_delta_commit_fused(
     int dim,
     int count,
     int state_is_bf16) {
-    if (count < 1) {
-        return;
-    }
+    // Padding one column keeps a warp's column reads on distinct banks.
+    __shared__ float tile[COMMIT_MAX_DIM][COMMIT_COLS + 1];
     const int head = static_cast<int>(blockIdx.x);
-    const int v_col = static_cast<int>(blockIdx.y);
-    const int tid = static_cast<int>(threadIdx.x);
-    if (head >= vh || v_col >= dim) {
+    const int col0 = static_cast<int>(blockIdx.y) * COMMIT_COLS;
+    if (count < 1 || head >= vh || col0 >= dim || dim > COMMIT_MAX_DIM) {
         return;
     }
-    const int key = (head / key_run) % kh;
-    const int k_chunks = (dim + WARP_SIZE - 1) / WARP_SIZE;
-    const int64_t st_base = static_cast<int64_t>(head) * dim * dim + v_col;
-    float s_reg[MAX_K_CHUNKS];
-    for (int i = 0; i < k_chunks; ++i) {
-        const int d = i * WARP_SIZE + tid;
-        s_reg[i] = (d < dim) ? state_load(state, st_base + static_cast<int64_t>(d) * dim, state_is_bf16) : 0.0f;
-    }
-    const float* qkvs[3] = {qkv0, qkv1, qkv2};
-    const float* bs[3] = {b0, b1, b2};
-    const float* as[3] = {a0, a1, a2};
-    const int* ms[3] = {m0, m1, m2};
-    const float rate_log = decay[head];
-    const float head_bias = bias[head];
-    for (int lane = 0; lane < 3; ++lane) {
-        if (lane + 1 > count || ms[lane][2] < 0) {
-            break;
+    const int threads = static_cast<int>(blockDim.x);
+    const int warp = static_cast<int>(threadIdx.x) / WARP_SIZE;
+    const int tid = static_cast<int>(threadIdx.x) % WARP_SIZE;
+    const int cols = min(COMMIT_COLS, dim - col0);
+    const int64_t head_base = static_cast<int64_t>(head) * dim * dim + col0;
+    for (int idx = static_cast<int>(threadIdx.x); idx < dim * COMMIT_COLS; idx += threads) {
+        const int row = idx / COMMIT_COLS;
+        const int col = idx % COMMIT_COLS;
+        if (col < cols) {
+            tile[row][col] = state_load(state, head_base + static_cast<int64_t>(row) * dim + col, state_is_bf16);
         }
-        float q_reg[MAX_K_CHUNKS];
-        float k_reg[MAX_K_CHUNKS];
-        load_qk_norm(qkvs[lane] + static_cast<int64_t>(key) * dim,
-                     qkvs[lane] + static_cast<int64_t>(kh + key) * dim,
-                     dim, tid, q_reg, k_reg);
-        const float v_val = qkvs[lane][static_cast<int64_t>(2 * kh + head) * dim + v_col];
-        const float bt = 1.0f / (1.0f + expf(-bs[lane][head]));
-        const float dec = compute_decay(as[lane][head], head_bias, rate_log);
-        (void)delta_column_update(s_reg, q_reg, k_reg, v_val, bt, dec, dim, tid);
     }
-    for (int i = 0; i < k_chunks; ++i) {
-        const int d = i * WARP_SIZE + tid;
-        if (d < dim) {
-            state_store(state, st_base + static_cast<int64_t>(d) * dim, s_reg[i], state_is_bf16);
+    __syncthreads();
+    if (warp < cols) {
+        const int v_col = col0 + warp;
+        const int key = (head / key_run) % kh;
+        const int k_chunks = (dim + WARP_SIZE - 1) / WARP_SIZE;
+        float s_reg[MAX_K_CHUNKS];
+        for (int i = 0; i < k_chunks; ++i) {
+            const int d = i * WARP_SIZE + tid;
+            s_reg[i] = (d < dim) ? tile[d][warp] : 0.0f;
+        }
+        const float* qkvs[3] = {qkv0, qkv1, qkv2};
+        const float* bs[3] = {b0, b1, b2};
+        const float* as[3] = {a0, a1, a2};
+        const int* ms[3] = {m0, m1, m2};
+        const float rate_log = decay[head];
+        const float head_bias = bias[head];
+        for (int lane = 0; lane < 3; ++lane) {
+            if (lane + 1 > count || ms[lane][2] < 0) {
+                break;
+            }
+            float q_reg[MAX_K_CHUNKS];
+            float k_reg[MAX_K_CHUNKS];
+            load_qk_norm(qkvs[lane] + static_cast<int64_t>(key) * dim,
+                         qkvs[lane] + static_cast<int64_t>(kh + key) * dim,
+                         dim, tid, q_reg, k_reg);
+            const float v_val = qkvs[lane][static_cast<int64_t>(2 * kh + head) * dim + v_col];
+            const float bt = 1.0f / (1.0f + expf(-bs[lane][head]));
+            const float dec = compute_decay(as[lane][head], head_bias, rate_log);
+            (void)delta_column_update(s_reg, q_reg, k_reg, v_val, bt, dec, dim, tid);
+        }
+        for (int i = 0; i < k_chunks; ++i) {
+            const int d = i * WARP_SIZE + tid;
+            if (d < dim) {
+                tile[d][warp] = s_reg[i];
+            }
+        }
+    }
+    __syncthreads();
+    for (int idx = static_cast<int>(threadIdx.x); idx < dim * COMMIT_COLS; idx += threads) {
+        const int row = idx / COMMIT_COLS;
+        const int col = idx % COMMIT_COLS;
+        if (col < cols) {
+            state_store(state, head_base + static_cast<int64_t>(row) * dim + col, tile[row][col], state_is_bf16);
         }
     }
 }
@@ -2614,7 +2644,9 @@ __global__ void rec_delta_verify_pool_bf16(
     rec_delta_verify_pool_impl(out, state, qkv, beta, alpha, parameters, metadata, slots, lanes, kh, vh, key_run, dim, fields, state_is_bf16);
 }
 
-__global__ void rec_delta_commit_pool(
+// Pool twin of `rec_delta_commit_fused`: block (slot*vh + head, column tile) stages its columns
+// through shared memory and folds each slot's accepted lanes with the verification arithmetic.
+__global__ void __launch_bounds__(COMMIT_COLS * WARP_SIZE) rec_delta_commit_pool(
     void* __restrict__ state,
     const float* __restrict__ qkv,
     const float* __restrict__ beta,
@@ -2630,51 +2662,71 @@ __global__ void rec_delta_commit_pool(
     int dim,
     int fields,
     int state_is_bf16) {
+    __shared__ float tile[COMMIT_MAX_DIM][COMMIT_COLS + 1];
     const int sh = static_cast<int>(blockIdx.x);
-    const int v_col = static_cast<int>(blockIdx.y);
-    const int tid = static_cast<int>(threadIdx.x);
+    const int col0 = static_cast<int>(blockIdx.y) * COMMIT_COLS;
     const int slot = sh / vh;
     const int head = sh % vh;
-    if (slot >= slots || v_col >= dim) {
+    if (slot >= slots || col0 >= dim || dim > COMMIT_MAX_DIM) {
         return;
     }
     const int count = counts[slot];
-    if (count < 1) {
+    if (count < 1 || lanes < 1 || metadata[static_cast<int64_t>(slot) * lanes * fields + 2] < 0) {
         return;
     }
-    const int key = (head / key_run) % kh;
-    const int qkv_stride = 2 * kh + vh;
-    const int k_chunks = (dim + WARP_SIZE - 1) / WARP_SIZE;
-    const int64_t st_base = static_cast<int64_t>(sh) * dim * dim + v_col;
-    const float rate_log = parameters[head];
-    const float head_bias = parameters[vh + head];
-
-    float s_reg[MAX_K_CHUNKS];
-    for (int i = 0; i < k_chunks; ++i) {
-        const int d = i * WARP_SIZE + tid;
-        s_reg[i] = (d < dim) ? state_load(state, st_base + static_cast<int64_t>(d) * dim, state_is_bf16) : 0.0f;
-    }
-
-    for (int lane = 0; lane < lanes; ++lane) {
-        const int row = slot * lanes + lane;
-        if (lane + 1 > count || metadata[static_cast<int64_t>(row) * fields + 2] < 0) {
-            break;
+    const int threads = static_cast<int>(blockDim.x);
+    const int warp = static_cast<int>(threadIdx.x) / WARP_SIZE;
+    const int tid = static_cast<int>(threadIdx.x) % WARP_SIZE;
+    const int cols = min(COMMIT_COLS, dim - col0);
+    const int64_t head_base = static_cast<int64_t>(sh) * dim * dim + col0;
+    for (int idx = static_cast<int>(threadIdx.x); idx < dim * COMMIT_COLS; idx += threads) {
+        const int row = idx / COMMIT_COLS;
+        const int col = idx % COMMIT_COLS;
+        if (col < cols) {
+            tile[row][col] = state_load(state, head_base + static_cast<int64_t>(row) * dim + col, state_is_bf16);
         }
-        const int64_t base = static_cast<int64_t>(row) * qkv_stride;
-        float q_reg[MAX_K_CHUNKS];
-        float k_reg[MAX_K_CHUNKS];
-        load_qk_norm(qkv + (base + key) * dim, qkv + (base + kh + key) * dim, dim, tid, q_reg, k_reg);
-        const float v_val = qkv[(base + 2 * kh + head) * dim + v_col];
-        const int64_t p_idx = static_cast<int64_t>(row) * vh + head;
-        const float bt = 1.0f / (1.0f + expf(-beta[p_idx]));
-        const float dec = compute_decay(alpha[p_idx], head_bias, rate_log);
-        (void)delta_column_update(s_reg, q_reg, k_reg, v_val, bt, dec, dim, tid);
     }
-
-    for (int i = 0; i < k_chunks; ++i) {
-        const int d = i * WARP_SIZE + tid;
-        if (d < dim) {
-            state_store(state, st_base + static_cast<int64_t>(d) * dim, s_reg[i], state_is_bf16);
+    __syncthreads();
+    if (warp < cols) {
+        const int v_col = col0 + warp;
+        const int key = (head / key_run) % kh;
+        const int qkv_stride = 2 * kh + vh;
+        const int k_chunks = (dim + WARP_SIZE - 1) / WARP_SIZE;
+        const float rate_log = parameters[head];
+        const float head_bias = parameters[vh + head];
+        float s_reg[MAX_K_CHUNKS];
+        for (int i = 0; i < k_chunks; ++i) {
+            const int d = i * WARP_SIZE + tid;
+            s_reg[i] = (d < dim) ? tile[d][warp] : 0.0f;
+        }
+        for (int lane = 0; lane < lanes; ++lane) {
+            const int row = slot * lanes + lane;
+            if (lane + 1 > count || metadata[static_cast<int64_t>(row) * fields + 2] < 0) {
+                break;
+            }
+            const int64_t base = static_cast<int64_t>(row) * qkv_stride;
+            float q_reg[MAX_K_CHUNKS];
+            float k_reg[MAX_K_CHUNKS];
+            load_qk_norm(qkv + (base + key) * dim, qkv + (base + kh + key) * dim, dim, tid, q_reg, k_reg);
+            const float v_val = qkv[(base + 2 * kh + head) * dim + v_col];
+            const int64_t p_idx = static_cast<int64_t>(row) * vh + head;
+            const float bt = 1.0f / (1.0f + expf(-beta[p_idx]));
+            const float dec = compute_decay(alpha[p_idx], head_bias, rate_log);
+            (void)delta_column_update(s_reg, q_reg, k_reg, v_val, bt, dec, dim, tid);
+        }
+        for (int i = 0; i < k_chunks; ++i) {
+            const int d = i * WARP_SIZE + tid;
+            if (d < dim) {
+                tile[d][warp] = s_reg[i];
+            }
+        }
+    }
+    __syncthreads();
+    for (int idx = static_cast<int>(threadIdx.x); idx < dim * COMMIT_COLS; idx += threads) {
+        const int row = idx / COMMIT_COLS;
+        const int col = idx % COMMIT_COLS;
+        if (col < cols) {
+            state_store(state, head_base + static_cast<int64_t>(row) * dim + col, tile[row][col], state_is_bf16);
         }
     }
 }

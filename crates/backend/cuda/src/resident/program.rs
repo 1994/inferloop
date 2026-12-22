@@ -692,6 +692,7 @@ impl DeviceProgram {
             table_root: None,
             lanes_attention: None,
             burst: None,
+            verify_vendor: None,
         };
         self.batch = Some(builder.build()?);
         let prompt = retained_prompt_lanes(&self.prompts);
@@ -954,6 +955,7 @@ impl DeviceProgram {
             table_root: None,
             lanes_attention: None,
             burst: None,
+            verify_vendor: None,
         }
         .build_program(geometry, arena, metadata, fusion, forward_captured)
     }

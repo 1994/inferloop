@@ -133,14 +133,15 @@ pub trait Projection: Send + Sync {
         Ok(false)
     }
 
-    /// Project a `[rows, columns]` BF16 batch (`2 <= rows <= MAX_DENSE_SEGMENT_ROWS`) across up to
+    /// Project a `[rows, columns]` BF16 batch (`2 <= rows <= MAX_DENSE_MMA_ROWS`) across up to
     /// [`MAX_DENSE_SEGMENTS`] BF16 weights in one launch (or two when Split-K uses `scratch`),
     /// writing each segment directly as BF16 or F32.
     ///
-    /// Returns `false` and records nothing when the device lacks the kernel or an operand is not
-    /// 16-byte aligned.
+    /// Returns `false` and records nothing when the device lacks the kernel, an operand is not
+    /// 16-byte aligned, or more than [`MAX_DENSE_SEGMENT_ROWS`] rows need a column count the
+    /// tensor-core kernels cannot step through.
     /// # Errors
-    /// Fails when `rows` is outside `2..=MAX_DENSE_SEGMENT_ROWS`, there are no segments or more
+    /// Fails when `rows` is outside `2..=MAX_DENSE_MMA_ROWS`, there are no segments or more
     /// than [`MAX_DENSE_SEGMENTS`], extents disagree, or the launch fails.
     fn dense_segments_rows_bf16(
         &self,
@@ -1260,6 +1261,9 @@ pub trait Norm: Send + Sync {
 pub const MAX_DENSE_SEGMENTS: usize = 8;
 /// Most input rows one [`Projection::dense_segments_rows`] launch projects together.
 pub const MAX_DENSE_SEGMENT_ROWS: usize = 16;
+/// Most rows a BF16-input dense projection records on the multi-row tensor-core path: pooled
+/// verification stacks every slot's candidate lanes, and the weights stream once for all rows.
+pub const MAX_DENSE_MMA_ROWS: usize = 64;
 
 /// Output buffer for one segment of a native BF16-input shared projection.
 #[derive(Clone, Copy, Debug)]

@@ -17,6 +17,7 @@ use crate::constants::F32_BYTES;
 use crate::constants::FUSED_VERIFY_LANES;
 #[cfg(test)]
 use crate::constants::GEMV_WIDE_OUTPUT_RATIO;
+use crate::device::cublaslt::Support;
 use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::strategy::LinearTiling;
 use crate::{
@@ -28,7 +29,7 @@ use infer_core::{Error, OpId, Result};
 use infer_cuda_kernels::contract::LinearRowsPlan;
 use infer_cuda_kernels::contract::{
     Bf16, Buffer, DenseBf16Out, DenseBf16Segment, DenseKernel, DenseRowsPlan, Kernels,
-    MAX_DENSE_SEGMENT_ROWS, Recording, RowsKernel, RowsPlan,
+    MAX_DENSE_MMA_ROWS, MAX_DENSE_SEGMENT_ROWS, Recording, RowsKernel, RowsPlan,
 };
 use infer_ir::{DataflowGraph, TensorNode, TensorOp};
 use std::collections::BTreeMap;
@@ -184,7 +185,7 @@ pub(super) fn record(
 fn record_slot_dense_bf16(
     scope: &Recording<'_>,
     weights: &ProgramWeights,
-    nvfp4: &nvfp4_gemm::Workspace,
+    (nvfp4, vendor): (&nvfp4_gemm::Workspace, Option<&Support>),
     input: Buffer<'_, Bf16>,
     dense: &Matrix<bf16>,
     output_memory: &SlotMemory,
@@ -194,8 +195,27 @@ fn record_slot_dense_bf16(
     let use_precise = small_gemm::precise_dense_enabled();
     #[cfg(not(test))]
     let use_precise = false;
+    // Past the multi-row kernels' rows a vendor GEMM stages tiles through shared memory, where
+    // the row kernels reload every activation row per weight tile.
     if !use_precise
-        && (2..=MAX_DENSE_SEGMENT_ROWS).contains(&lanes)
+        && lanes > MAX_DENSE_SEGMENT_ROWS
+        && let Some(vendor) = vendor
+    {
+        let has_experts = !weights.expert_banks.is_empty();
+        let extents = (lanes, outputs, columns);
+        let recorded = if output_memory.dtype() == ActivationDtype::Bf16 {
+            let out = output_memory.buffer_bf16().map_err(error)?;
+            vendor.record_dense_bf16_for(scope, input, dense, out, extents, has_experts)?
+        } else {
+            let out = buffer(output_memory)?;
+            vendor.record_dense_bf16_f32_for(scope, input, dense, out, extents, has_experts)?
+        };
+        if recorded {
+            return Ok(());
+        }
+    }
+    if !use_precise
+        && (2..=MAX_DENSE_MMA_ROWS).contains(&lanes)
         && columns.is_multiple_of(DENSE_GEMV_VECTOR_COLUMNS)
     {
         let out = if output_memory.dtype() == ActivationDtype::Bf16 {
@@ -248,7 +268,7 @@ fn record_slot_projection_bf16(
     node: &TensorNode,
     arena: &super::ActivationArena,
     weights: &ProgramWeights,
-    nvfp4: &mut nvfp4_gemm::Workspace,
+    (nvfp4, vendor): (&mut nvfp4_gemm::Workspace, Option<&Support>),
     input: Buffer<'_, Bf16>,
     arithmetic_rows: Option<usize>,
 ) -> Result<()> {
@@ -272,7 +292,7 @@ fn record_slot_projection_bf16(
         return record_slot_dense_bf16(
             scope,
             weights,
-            nvfp4,
+            (nvfp4, vendor),
             input,
             dense,
             &output_memory,
@@ -400,7 +420,7 @@ pub(super) fn record_slots(
     node: &TensorNode,
     arena: &super::ActivationArena,
     weights: &ProgramWeights,
-    nvfp4: &mut nvfp4_gemm::Workspace,
+    (nvfp4, vendor): (&mut nvfp4_gemm::Workspace, Option<&Support>),
     arithmetic_rows: Option<usize>,
 ) -> Result<()> {
     if weights.constants.contains_key(&node.inputs[0]) {
@@ -412,7 +432,7 @@ pub(super) fn record_slots(
             node,
             arena,
             weights,
-            nvfp4,
+            (nvfp4, vendor),
             input,
             arithmetic_rows,
         );

@@ -3619,7 +3619,23 @@ fn check_single_row_segments_bf16(device: &Device, normed: bool) {
     );
 }
 
+/// Whether a multi-row BF16 launch may use Split-K partials.
+#[derive(Clone, Copy, Debug)]
+enum SplitScratch {
+    Provided,
+    Absent,
+}
+
 fn check_multi_row_segments_bf16(device: &Device, cols: usize, rows: usize) {
+    check_multi_row_segments_bf16_with(device, cols, rows, SplitScratch::Provided);
+}
+
+fn check_multi_row_segments_bf16_with(
+    device: &Device,
+    cols: usize,
+    rows: usize,
+    split: SplitScratch,
+) {
     const OUT_FIRST: usize = 32;
     const OUT_SECOND: usize = 48;
     const SPLIT_SCRATCH_EXTRA: usize = 2048;
@@ -3656,14 +3672,17 @@ fn check_multi_row_segments_bf16(device: &Device, cols: usize, rows: usize) {
             rows,
             d_input.bf16_buffer(),
             &segs,
-            Some(d_scratch.buffer()),
+            match split {
+                SplitScratch::Provided => Some(d_scratch.buffer()),
+                SplitScratch::Absent => None,
+            },
         )?;
         Ok(())
     })
     .expect("multi-row bf16");
     assert!(
         launched,
-        "dense_segments_rows_bf16 rows={rows} cols={cols} should launch"
+        "dense_segments_rows_bf16 rows={rows} cols={cols} {split:?} should launch"
     );
     let actual_first: Vec<f32> = device
         .read(&d_first_out)
@@ -3676,13 +3695,13 @@ fn check_multi_row_segments_bf16(device: &Device, cols: usize, rows: usize) {
         &actual_first,
         &scalar_bf16_gemm(rows, OUT_FIRST, cols, &input_host, &weight_first),
         TOL_BF16,
-        &format!("rows={rows} cols={cols} bf16 out"),
+        &format!("rows={rows} cols={cols} {split:?} bf16 out"),
     );
     assert_bf16_or_f32_close(
         &actual_second,
         &scalar_bf16_gemm(rows, OUT_SECOND, cols, &input_host, &weight_second),
         2e-2,
-        &format!("rows={rows} cols={cols} f32 out"),
+        &format!("rows={rows} cols={cols} {split:?} f32 out"),
     );
 }
 
@@ -3695,6 +3714,14 @@ fn fatbin_dense_segments_bf16_and_rows_match_reference() {
     for &cols in &[512usize, 72usize] {
         for &rows in &[3usize, 8usize, 12usize] {
             check_multi_row_segments_bf16(&device, cols, rows);
+        }
+    }
+    // Wide verify batches: every tensor-core row bucket and its tail, with and without Split-K.
+    // 192 columns is a multiple of 64 but not of 128: the odd K step runs alone.
+    for &cols in &[192usize, 512, 2048] {
+        for &rows in &[17usize, 24, 32, 33, 48, 64] {
+            check_multi_row_segments_bf16(&device, cols, rows);
+            check_multi_row_segments_bf16_with(&device, cols, rows, SplitScratch::Absent);
         }
     }
 }

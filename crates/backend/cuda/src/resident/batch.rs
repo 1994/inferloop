@@ -226,6 +226,9 @@ pub(super) struct BatchBuilder<'a> {
     pub weights: &'a ProgramWeights,
     pub nvfp4: &'a mut nvfp4_gemm::Workspace,
     pub delegated: Option<&'a mut Support>,
+    /// Vendor GEMMs for the dense projections of pooled verification wider than the multi-row
+    /// kernels' sweet spot; its shapes are warmed before each verify graph is captured.
+    pub verify_vendor: Option<&'a Support>,
     pub attention: &'a mut attention_decode::Workspace,
     pub states: &'a mut States,
     pub fp8_states: &'a mut NarrowCaches,
@@ -578,7 +581,7 @@ impl BatchBuilder<'_> {
                 node,
                 arena,
                 self.weights,
-                self.nvfp4,
+                (self.nvfp4, None),
                 None,
             );
         }
@@ -1231,7 +1234,14 @@ impl BatchBuilder<'_> {
     ) -> Result<bool> {
         match dispatch32(node, self.weights) {
             Dispatch32::Linear if !self.weights.constants.contains_key(&node.inputs[0]) => {
-                batch_projection::record_slots(scope, node, arena, self.weights, self.nvfp4, None)?;
+                batch_projection::record_slots(
+                    scope,
+                    node,
+                    arena,
+                    self.weights,
+                    (self.nvfp4, None),
+                    None,
+                )?;
             }
             Dispatch32::Batched => {
                 let mut no_fusion = None;

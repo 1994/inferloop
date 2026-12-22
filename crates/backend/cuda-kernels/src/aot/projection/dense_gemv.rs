@@ -11,7 +11,8 @@ use crate::contract::grouped_int::{GROUPED_INT_TILE_ROWS, GroupedIntLayout};
 use crate::contract::kernels::{
     DenseBf16Segment, DenseSegment, LMHEAD_MAX_BATCH_ROWS, LMHEAD_MAX_SURVIVORS, LMHEAD_MAX_TOPK,
     LMHEAD_TOP_BLOCKS, LmHeadExactScratch, LmHeadIndexBuffers, LmHeadTopKBuffers,
-    MAX_DENSE_SEGMENT_ROWS, MAX_DENSE_SEGMENTS, SegmentBf16Input, SegmentInput, SegmentWeight,
+    MAX_DENSE_MMA_ROWS, MAX_DENSE_SEGMENT_ROWS, MAX_DENSE_SEGMENTS, SegmentBf16Input, SegmentInput,
+    SegmentWeight,
 };
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
@@ -47,6 +48,10 @@ const SPLIT_4: usize = 4;
 const SPLIT_8: usize = 8;
 const MIN_SPLIT_8_COLUMNS: usize = SPLIT_8 * WARP_WIDTH * VECTOR;
 const ROWS_BUCKET_8: usize = 8;
+/// Row capacities of the BF16-input tensor-core launches (`dense_mma_rows{N}*_bf16`), ascending;
+/// the last is [`MAX_DENSE_MMA_ROWS`].
+const MMA_BF16_ROW_BUCKETS: [usize; MMA_BF16_BUCKETS] = [8, 16, 32, MAX_DENSE_MMA_ROWS];
+const MMA_BF16_BUCKETS: usize = 4;
 const MMA_M: usize = 16;
 const MMA_K_STEP: usize = 64;
 const MIN_MMA_SPLIT_STEPS: usize = 4;
@@ -118,12 +123,10 @@ struct ExtraEntries {
     mma_rows8_sk_lb: Arc<Function>,
     mma_rows16_sk_lb: Arc<Function>,
     mma_reduce: Arc<Function>,
-    mma_rows8_bf16: Arc<Function>,
-    mma_rows16_bf16: Arc<Function>,
-    mma_rows8_sk_bf16: Arc<Function>,
-    mma_rows16_sk_bf16: Arc<Function>,
-    mma_rows8_sk_lb_bf16: Arc<Function>,
-    mma_rows16_sk_lb_bf16: Arc<Function>,
+    /// BF16-input tensor-core launches per [`MMA_BF16_ROW_BUCKETS`] entry.
+    mma_bf16: [Arc<Function>; MMA_BF16_BUCKETS],
+    mma_sk_bf16: [Arc<Function>; MMA_BF16_BUCKETS],
+    mma_sk_lb_bf16: [Arc<Function>; MMA_BF16_BUCKETS],
     mma_reduce_bf16: Arc<Function>,
     hc_up_gate: Arc<Function>,
     mma_hc_up_gate_rows8: Arc<Function>,
@@ -195,12 +198,9 @@ fn load(ordinal: usize) -> Result<Option<Arc<Entries>>> {
         mma_rows8_sk_lb: fetch("dense_mma_rows8_sk_lb")?,
         mma_rows16_sk_lb: fetch("dense_mma_rows16_sk_lb")?,
         mma_reduce: fetch("dense_mma_reduce")?,
-        mma_rows8_bf16: fetch("dense_mma_rows8_bf16")?,
-        mma_rows16_bf16: fetch("dense_mma_rows16_bf16")?,
-        mma_rows8_sk_bf16: fetch("dense_mma_rows8_sk_bf16")?,
-        mma_rows16_sk_bf16: fetch("dense_mma_rows16_sk_bf16")?,
-        mma_rows8_sk_lb_bf16: fetch("dense_mma_rows8_sk_lb_bf16")?,
-        mma_rows16_sk_lb_bf16: fetch("dense_mma_rows16_sk_lb_bf16")?,
+        mma_bf16: bf16_bucket_functions(&fetch, "")?,
+        mma_sk_bf16: bf16_bucket_functions(&fetch, "_sk")?,
+        mma_sk_lb_bf16: bf16_bucket_functions(&fetch, "_sk_lb")?,
         mma_reduce_bf16: fetch("dense_mma_reduce_bf16")?,
         hc_up_gate: fetch("dense_gemv_hc_up_gate")?,
         mma_hc_up_gate_rows8: fetch("dense_mma_hc_up_gate_rows8")?,
@@ -545,6 +545,24 @@ pub(super) fn project(
     Ok(true)
 }
 
+/// Index into [`MMA_BF16_ROW_BUCKETS`] of the narrowest launch holding `rows`.
+fn bf16_bucket(rows: usize) -> Result<usize> {
+    MMA_BF16_ROW_BUCKETS
+        .iter()
+        .position(|&capacity| rows <= capacity)
+        .ok_or_else(|| Error::invalid("dense BF16 MMA rows exceed the widest launch"))
+}
+
+/// The `dense_mma_rows{N}{suffix}_bf16` function of every row bucket.
+fn bf16_bucket_functions(
+    fetch: &dyn Fn(&str) -> Result<Arc<Function>>,
+    suffix: &str,
+) -> Result<[Arc<Function>; MMA_BF16_BUCKETS]> {
+    let [a, b, c, d] = MMA_BF16_ROW_BUCKETS
+        .map(|capacity| fetch(&format!("dense_mma_rows{capacity}{suffix}_bf16")));
+    Ok([a?, b?, c?, d?])
+}
+
 fn mma_split_k(
     multiprocessors: usize,
     n_tiles: usize,
@@ -561,13 +579,16 @@ fn mma_split_k(
         return 1;
     }
     let k_steps = columns / MMA_K_STEP;
+    // The last-block counters live in the scratch tail; partials never reach them, so a
+    // two-launch reduction cannot leave a later last-block launch counting from garbage.
+    let partial_capacity = scratch.len().saturating_sub(MMA_LAST_BLOCK_COUNTERS);
     for split_k in MMA_SPLIT_K_CANDIDATES {
         let enough_k = k_steps >= split_k * MIN_MMA_SPLIT_STEPS;
         let needs_split = n_tiles * (split_k / 2) < target_ctas;
         let fits_scratch = split_k
             .checked_mul(rows)
             .and_then(|v| v.checked_mul(total_n))
-            .is_some_and(|needed| needed <= scratch.len());
+            .is_some_and(|needed| needed <= partial_capacity);
         if enough_k && needs_split && fits_scratch {
             return split_k;
         }
@@ -1040,11 +1061,7 @@ fn record_mma_split_k_bf16(
             .is_some_and(|total| total <= scratch.len())
     {
         let counters = scratch.slice(scratch.len() - MMA_LAST_BLOCK_COUNTERS..scratch.len())?;
-        let mma_fn = if rows <= ROWS_BUCKET_8 {
-            &entries.extra.mma_rows8_sk_lb_bf16
-        } else {
-            &entries.extra.mma_rows16_sk_lb_bf16
-        };
+        let mma_fn = &entries.extra.mma_sk_lb_bf16[bf16_bucket(rows)?];
         let mut mma_args = Vec::with_capacity(MMA_LAST_BLOCK_LEADING_ARGUMENTS + base_args.len());
         mma_args.extend([
             Argument::buffer(scratch),
@@ -1063,11 +1080,7 @@ fn record_mma_split_k_bf16(
         )?;
         return Ok(true);
     }
-    let mma_fn = if rows <= ROWS_BUCKET_8 {
-        &entries.extra.mma_rows8_sk_bf16
-    } else {
-        &entries.extra.mma_rows16_sk_bf16
-    };
+    let mma_fn = &entries.extra.mma_sk_bf16[bf16_bucket(rows)?];
     let mut mma_args = Vec::with_capacity(MMA_SPLIT_LEADING_ARGUMENTS + base_args.len());
     mma_args.extend([
         Argument::buffer(scratch),
@@ -1155,11 +1168,7 @@ fn record_mma_rows_bf16(
     recording.retain(x);
     retain_bf16_segments(recording, segments);
     if split_k == 1 {
-        let function = if rows <= ROWS_BUCKET_8 {
-            &entries.extra.mma_rows8_bf16
-        } else {
-            &entries.extra.mma_rows16_bf16
-        };
+        let function = &entries.extra.mma_bf16[bf16_bucket(rows)?];
         let grid = u32::try_from(n_tiles).map_err(|_| Error::invalid("dense BF16 MMA grid"))?;
         record_3d(
             recording,
@@ -1182,7 +1191,8 @@ fn record_mma_rows_bf16(
     )
 }
 
-/// Record a native BF16-input multi-row projection (`2..=MAX_DENSE_SEGMENT_ROWS`) across up to
+/// Record a native BF16-input multi-row projection (`2..=MAX_DENSE_MMA_ROWS`; past
+/// `MAX_DENSE_SEGMENT_ROWS` only on the tensor-core path, else `Ok(false)`) across up to
 /// [`MAX_DENSE_SEGMENTS`].
 /// # Errors
 /// Rejects invalid row counts, segment counts, mismatched extents, or launch failures.
@@ -1194,7 +1204,7 @@ pub(super) fn project_rows_bf16(
     segments: &[DenseBf16Segment<'_>],
     scratch: Option<Buffer<'_, f32>>,
 ) -> Result<bool> {
-    if !(2..=MAX_DENSE_SEGMENT_ROWS).contains(&rows)
+    if !(2..=MAX_DENSE_MMA_ROWS).contains(&rows)
         || segments.is_empty()
         || segments.len() > MAX_DENSE_SEGMENTS
         || !x.len().is_multiple_of(rows)
@@ -1220,6 +1230,10 @@ pub(super) fn project_rows_bf16(
         return record_mma_rows_bf16(
             &entries, recording, rows, columns, x, segments, &units, scratch,
         );
+    }
+    // The CUDA-core fallback holds at most `MAX_DENSE_SEGMENT_ROWS` rows.
+    if rows > MAX_DENSE_SEGMENT_ROWS {
+        return Ok(false);
     }
     let kind = if rows <= ROWS_BUCKET_8 {
         EntryKind::Rows8Bf16Io

@@ -14,7 +14,7 @@ use crate::contract::grouped_int::{
 };
 use crate::contract::kernels::{
     DenseBf16Out, DenseBf16Segment, DenseSegment, LMHEAD_MAX_BATCH_ROWS, LmHeadExactScratch,
-    LmHeadIndexBuffers, LmHeadTopKBuffers, MAX_DENSE_SEGMENT_ROWS, Projection, SegmentBf16Input,
+    LmHeadIndexBuffers, LmHeadTopKBuffers, MAX_DENSE_MMA_ROWS, Projection, SegmentBf16Input,
     SegmentInput, SegmentWeight, WeightRef,
 };
 use crate::contract::plan::{
@@ -1245,7 +1245,7 @@ impl FatbinProjection {
         let _ = x.require("dense bf16 input", rows * columns)?;
         let _ = w.require("dense bf16 weight", outputs * columns)?;
         if !matches!(plan.kernel, DenseKernel::Compensated)
-            && rows <= MAX_DENSE_SEGMENT_ROWS
+            && rows <= MAX_DENSE_MMA_ROWS
             && columns.is_multiple_of(DENSE_GEMV_VECTOR_COLUMNS)
         {
             let segment = [DenseBf16Segment {
@@ -1317,7 +1317,7 @@ impl FatbinProjection {
         let _ = x.require("dense bf16 input", rows * columns)?;
         let _ = w.require("dense bf16 weight", outputs * columns)?;
         if !matches!(plan.kernel, DenseKernel::Compensated)
-            && rows <= MAX_DENSE_SEGMENT_ROWS
+            && rows <= MAX_DENSE_MMA_ROWS
             && columns.is_multiple_of(DENSE_GEMV_VECTOR_COLUMNS)
         {
             let segment = [DenseBf16Segment {
