@@ -280,6 +280,7 @@ class CudaLintRatchetTests(unittest.TestCase):
                 "#pragma once\nnamespace infer_cuda {\n"
                 "__device__ float foo(float x) { return x; }\n}\n"
             )
+            (common / "check_headers.cu").write_text('#include "common/a.cuh"\n')
             helpers, errors = check_cuda_lint.check_common_headers(common)
             self.assertIn("foo", helpers)
             joined = "\n".join(errors)
@@ -287,6 +288,7 @@ class CudaLintRatchetTests(unittest.TestCase):
             self.assertIn("namespace infer_cuda", joined)
             self.assertIn("exceeds shared-header limit", joined)
             self.assertIn("defined in multiple common headers", joined)
+            self.assertIn('missing `#include "common/b.cuh"`', joined)
 
     def test_shadow_and_duplicate_ratchets_block_growth_and_require_shrinking(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -390,6 +392,23 @@ class CudaLintRatchetTests(unittest.TestCase):
             updated, shrink_errs = check_cuda_lint.shrink_baseline(shrunk, live)
             self.assertEqual(shrink_errs, [])
             self.assertEqual(updated, shrunk)
+
+    def test_cmake_inline_cuda_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cmake = Path(tmp) / "CMakeLists.txt"
+            cmake.write_text(
+                'file(WRITE "${CMAKE_BINARY_DIR}/compile_commands.json" "[\\n]\\n")\n'
+                'file(WRITE "${CMAKE_BINARY_DIR}/fatbins.txt" "${_out}\\n")\n'
+                '# file(WRITE "${CMAKE_BINARY_DIR}/ignored.cu" "__global__ void x() {}")\n'
+            )
+            self.assertEqual(check_cuda_lint.check_cmake_no_inline_cuda(cmake), [])
+
+            cmake.write_text(
+                'file(WRITE "${CMAKE_BINARY_DIR}/smoke.cu" [=[__global__ void f() {}]=])\n'
+            )
+            errors = check_cuda_lint.check_cmake_no_inline_cuda(cmake)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("must not embed CUDA/C++ source code", errors[0])
 
     def test_numeric_chunk_header_filename_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
