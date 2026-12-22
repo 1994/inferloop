@@ -1622,9 +1622,11 @@ pub trait State: Send + Sync {
         Err(unsupported("State::copy_bf16"))
     }
 
-    /// BF16 scale by an F32 scalar.
+    /// BF16 scale by F32 scalars, each covering `out.len() / scalar.len()` contiguous elements:
+    /// one scalar scales the whole buffer, one per row scales a pooled activation row by row.
     /// # Errors
-    /// Fails when the buffers differ in length, the scalar is empty, or the launch is rejected.
+    /// Fails when the buffers differ in length, the scalars are empty or do not divide the
+    /// buffer, or the launch is rejected.
     fn scale_bf16(
         &self,
         recording: &Recording<'_>,
@@ -1695,9 +1697,11 @@ pub trait State: Send + Sync {
         Err(unsupported("State::media_feature_rows_bf16"))
     }
 
-    /// `out = x * scalar`, with `scalar` holding one element.
+    /// `out = x * scalar`, each scalar covering `out.len() / scalar.len()` contiguous elements
+    /// as for [`Self::scale_bf16`].
     /// # Errors
-    /// Fails when the launch is rejected.
+    /// Fails when the buffers differ in length, the scalars are empty or do not divide the
+    /// buffer, or the launch is rejected.
     fn scale(
         &self,
         recording: &Recording<'_>,

@@ -310,9 +310,7 @@ impl State for FatbinState {
     ) -> Result<()> {
         let len = out.len();
         let _ = x.require("state scale bf16 input", len)?;
-        if scalar.is_empty() {
-            return Err(Error::invalid("state scale bf16 scalar empty"));
-        }
+        let span = scale_span(len, scalar.len())?;
         if len == 0 {
             return Ok(());
         }
@@ -333,6 +331,7 @@ impl State for FatbinState {
                 Argument::buffer(x),
                 Argument::buffer(scalar),
                 Argument::I32(idx(len)?),
+                Argument::I32(idx(span)?),
             ],
         )
     }
@@ -421,9 +420,7 @@ impl State for FatbinState {
     ) -> Result<()> {
         let len = out.len();
         let _ = x.require("state scale input", len)?;
-        if scalar.is_empty() {
-            return Err(Error::invalid("state scale scalar empty"));
-        }
+        let span = scale_span(len, scalar.len())?;
         if len == 0 {
             return Ok(());
         }
@@ -444,6 +441,7 @@ impl State for FatbinState {
                 Argument::buffer(x),
                 Argument::buffer(scalar),
                 Argument::I32(idx(len)?),
+                Argument::I32(idx(span)?),
             ],
         )
     }
@@ -512,4 +510,14 @@ impl State for FatbinState {
             vec![Argument::buffer(out), Argument::I32(idx(len)?)],
         )
     }
+}
+
+/// Elements each scale factor covers: the scalars split `len` into equal contiguous spans.
+fn scale_span(len: usize, scalars: usize) -> Result<usize> {
+    if scalars == 0 || !len.is_multiple_of(scalars) {
+        return Err(Error::invalid(
+            "state scale scalars do not divide the buffer",
+        ));
+    }
+    Ok((len / scalars).max(1))
 }

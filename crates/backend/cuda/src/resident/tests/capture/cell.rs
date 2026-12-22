@@ -69,3 +69,56 @@ fn tile_sources_pass_the_shared_cases() -> Result<()> {
     }
     Ok(())
 }
+
+/// Rows of a pooled activation, each scaled by its own gate.
+const SCALE_ROWS: usize = 3;
+/// A row width the cuTile row kernel tiles exactly.
+const SCALE_WIDTH: usize = 512;
+
+/// Scale `x` by `scalars` through the cuTile state source and return the output.
+fn tile_scale(device: &CudaDevice, x: &[f32], scalars: &[f32]) -> Result<Vec<f32>> {
+    let input = device.upload(x.to_vec(), &[x.len()])?;
+    let gates = device.upload(scalars.to_vec(), &[scalars.len()])?;
+    let output = device.upload(vec![f32::NAN; x.len()], &[x.len()])?;
+    let kernels = device.kernels();
+    let graph = device.tile().capture(|scope| {
+        let (out, x, scalar) = (
+            buffer(output.as_ref())?,
+            buffer(input.as_ref())?,
+            buffer(gates.as_ref())?,
+        );
+        kernels.state.scale(scope, out, x, scalar).map_err(error)
+    })?;
+    graph
+        .launch()
+        .sync_on(device.stream())
+        .map_err(device_error)?;
+    device.read_borrowed(&output)
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn tile_scale_applies_one_scalar_per_row() -> Result<()> {
+    CudaDevice::enable_kernel_cache()?;
+    let device = CudaDevice::new(0)?;
+    let x: Vec<f32> = (0..SCALE_ROWS * SCALE_WIDTH)
+        .map(|i| f32::from(u16::try_from(i % 997).unwrap_or(0)).mul_add(0.01, -3.0))
+        .collect();
+    let gates = [0.25_f32, -1.5, 2.0];
+    let rows = tile_scale(&device, &x, &gates)?;
+    for (index, (&got, &source)) in rows.iter().zip(&x).enumerate() {
+        let want = source * gates[index / SCALE_WIDTH];
+        if got.to_bits() != want.to_bits() {
+            return Err(Error::invariant(format!(
+                "row scale {index}: {got} vs {want}"
+            )));
+        }
+    }
+    let whole = tile_scale(&device, &x, &gates[1..2])?;
+    for (index, (&got, &source)) in whole.iter().zip(&x).enumerate() {
+        if got.to_bits() != (source * gates[1]).to_bits() {
+            return Err(Error::invariant(format!("single scale {index}: {got}")));
+        }
+    }
+    Ok(())
+}

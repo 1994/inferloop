@@ -30,6 +30,7 @@
 - **多档 prompt 图。** 在宽、窄图之间再捕获几档减半宽度的图，每块 prompt 在能容纳它的最窄图上重放；各档共享最宽档的 arena，只各自分配循环 workspace。短 prompt 的 prefill 因此显著缩短，KV 容量不变。
 - **混合模型的 prefix 边界会切出一段窄尾。** GDN 状态不能按位置回取，CUDA 只在 chunk 末尾取 prefix 快照；聊天请求的 prefix 断点向下取整到整页后，剩下的十几个 token 要单独重放一次窄 prompt 图。2B 上这次重放约 5.9 ms，占一个 1.8K prompt prefill 的约 12%。消除它需要 chunk scan 在块内导出边界处的状态，而不是换 chunk 宽度。
 - **GDN chunk prepare 在单个 wave 内的耗时与 prompt chunk 宽度无关。** 每个 CTA 处理一个 64 行 GDN 块，门控前缀与前向代换都是串行依赖链，所以 256 行与 1024 行 prompt chunk 的单次耗时几乎相同。各行并行加载门控与 log 衰减（只把累加留给一个线程），每趟代换前先用独立加载暂存右端项再原地代换，算术与求和顺序不变、输出逐位一致，单次从约 76 µs 降到约 64 µs。
+- **逐行分派的算子在 prompt 图里按行数放大 launch。** 一个只有逐行实现的算子会在 1024 行的 prompt chunk 里录成 1024 次微小 launch；共享专家的门控缩放（每行一个标量）就曾因此每层约 0.8 ms，占 35B-A3B 一个 prompt chunk 的约 15%。逐元素与逐行广播的算子都应走一次覆盖全部行的批量 kernel；按算子汇总图 profile 的段耗时，找“单次很小、次数乘以行数”的项。
 - **长前缀之后的 prefill 吞吐**是多轮 agent 的主要剩余成本，应单独 profile。
 - **外部 attention 库是候选，不是默认。** CUTLASS FMHA（SM80 `mma.sync` 前向）在 SM120 的 d64 视觉编码 attention 上冷缓存快约 1.2 倍、热缓存慢约 15%，达不到冷热两种状态都要胜出的确认门，原生 FA2 tile 保持选中。它留在编码器调优的候选里，由每张卡实测决定，不按库名推定更快。
 
@@ -75,6 +76,7 @@
 | 单独的逆布局 K gather 生产者（消除 2 路 shared 写冲突） | 真实输入只快约 0.5%，未达每项至少 2% 的门 |
 | GDN 的 QT16、tiled / WY / prepared 变体 | 任务质量失败 |
 | 优先削减 GDN launch 数 | 当前占比约 4%，收益太小 |
+| PLE 表常驻锁页主存、由设备 gather kernel 经 PCIe 直接读取 | prompt TTFT 不变（主机侧 gather 并非 prompt 瓶颈），而 decode 与验证图里的 gather 改走总线，35B-A3B 的 C16 TPOT 慢约 60% |
 | 池化草稿取消按并发缩减深度（C16 / C32 保持深度 2） | 与其余池化修复叠加后 2B 的 C16 / C32 吞吐反而低约 2% |
 | 用 2048 行 prompt 图一次重放整段 1.8K prompt | C1 TTFT 与 C16 吞吐都与 1024 / 512 / 256 阶梯相同：补齐行的成本抵消了少重放的收益 |
 | 每步按 FIFO 给每个待准入序列一整段 prompt 的预算 | 突发准入从约 1.37 s 降到约 1.0 s，C16 吞吐 +4.6%，但 TTFT p50 增加约 35%；稳态到达是错开的，收益只在突发首波 |

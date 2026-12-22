@@ -89,15 +89,18 @@ __global__ void core_widen_bf16(
     }
 }
 
+// Each scalar scales `span` contiguous elements: one span covers a whole row of a pooled
+// activation, or the whole buffer for a single scalar.
 __global__ void core_scale_bf16(
     __nv_bfloat16* __restrict__ out,
     const __nv_bfloat16* __restrict__ x,
     const float* __restrict__ scalar,
-    int len) {
+    int len,
+    int span) {
     const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x)
         + static_cast<int>(threadIdx.x);
     if (idx < len) {
-        out[idx] = __float2bfloat16(__bfloat162float(x[idx]) * scalar[0]);
+        out[idx] = __float2bfloat16(__bfloat162float(x[idx]) * scalar[idx / span]);
     }
 }
 
@@ -171,11 +174,12 @@ __global__ void core_scale(
     float* __restrict__ out,
     const float* __restrict__ x,
     const float* __restrict__ scalar,
-    int len) {
+    int len,
+    int span) {
     const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x)
         + static_cast<int>(threadIdx.x);
     if (idx < len) {
-        out[idx] = x[idx] * scalar[0];
+        out[idx] = x[idx] * scalar[idx / span];
     }
 }
 
