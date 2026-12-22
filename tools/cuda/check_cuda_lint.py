@@ -53,6 +53,9 @@ PRAGMA_ONCE_RE = re.compile(r"^\s*#\s*pragma\s+once\b", re.MULTILINE)
 IFNDEF_GUARD_RE = re.compile(r"^\s*#\s*ifndef\s+[A-Za-z_]\w*", re.MULTILINE)
 INFER_CUDA_NS_RE = re.compile(r"\bnamespace\s+infer_cuda\b")
 NUMERIC_CHUNK_RE = re.compile(r"_\d+\.cuh$")
+CMAKE_FILE_WRITE_RE = re.compile(r"\bfile\s*\(\s*WRITE\b", re.IGNORECASE)
+CMAKE_CUDA_TARGET_RE = re.compile(r"\.(?:cu|cuh|h)\b", re.IGNORECASE)
+CMAKE_INLINE_CODE_RE = re.compile(r"\b(?:__global__|__device__)\b|#\s*include\b")
 SKIP_FN_NAMES = {
     "if",
     "for",
@@ -289,6 +292,78 @@ def check_cmake_rust_parity(
     return errors
 
 
+def _scan_cmake_call_end(text: str, open_paren: int) -> int:
+    """Return index of matching `)` for a CMake call (comments, quotes, `[=[...]=]`)."""
+    depth = 0
+    i = open_paren
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "#":
+            nl = text.find("\n", i)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                elif text[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            continue
+        if ch == "[":
+            eq = i + 1
+            while eq < n and text[eq] == "=":
+                eq += 1
+            if eq < n and text[eq] == "[":
+                closer = "]" + ("=" * (eq - i - 1)) + "]"
+                end = text.find(closer, eq + 1)
+                i = n if end == -1 else end + len(closer)
+                continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return n - 1
+
+
+def check_cmake_no_inline_cuda(cmake_file: Path = CMAKE_FILE) -> list[str]:
+    """Forbid `file(WRITE ...)` calls in CMakeLists.txt that generate CUDA/C++ source files."""
+    if not cmake_file.is_file():
+        return [f"Missing CMakeLists.txt at {cmake_file}"]
+    text = cmake_file.read_text()
+    errors: list[str] = []
+    for match in CMAKE_FILE_WRITE_RE.finditer(text):
+        line_start = text.rfind("\n", 0, match.start()) + 1
+        if text[line_start : match.start()].lstrip().startswith("#"):
+            continue
+        open_paren = text.find("(", match.start())
+        if open_paren == -1:
+            continue
+        close_paren = _scan_cmake_call_end(text, open_paren)
+        args_text = text[open_paren + 1 : close_paren]
+        stripped_args = args_text.lstrip()
+        if not stripped_args.startswith("WRITE"):
+            continue
+        payload = stripped_args[len("WRITE") :].lstrip()
+        target_end = payload.find("\n")
+        first_line = payload if target_end == -1 else payload[:target_end]
+        target_token = first_line.split(None, 1)[0] if first_line.split(None, 1) else ""
+        lineno = text.count("\n", 0, match.start()) + 1
+        if CMAKE_CUDA_TARGET_RE.search(target_token) or CMAKE_INLINE_CODE_RE.search(payload):
+            errors.append(
+                f"CMakeLists.txt:{lineno}: `file(WRITE ...)` must not embed CUDA/C++ source code; "
+                "place it in a checked-in `.cu` file under `kernels/common/`"
+            )
+    return errors
+
+
 def check_submodule_filenames(kernels_root: Path = KERNELS_ROOT) -> list[str]:
     """Reject mechanically numbered `.cuh` chunk filenames under `kernels/`."""
     errors: list[str] = []
@@ -347,6 +422,38 @@ def check_common_headers(
             errors.append(
                 f"Shared CUDA helper `{name}` defined in multiple common headers: {owners}"
             )
+
+    for source in sorted(common_root.rglob("*.cu")):
+        rel = source.relative_to(common_root).as_posix()
+        raw = source.read_text()
+        line_count = len(raw.splitlines())
+        if line_count > max_file_lines:
+            errors.append(
+                f"common/{rel}: {line_count} lines exceeds shared-source limit {max_file_lines}"
+            )
+        errors.extend(
+            f"common/{rel}:{fn.start_line}: `{fn.name}` is {fn.line_count} lines "
+            f"(limit {max_function_lines})"
+            for fn in parse_cuda_functions(raw)
+            if fn.line_count > max_function_lines
+        )
+
+    check_headers_cu = common_root / "check_headers.cu"
+    if not check_headers_cu.is_file():
+        errors.append("common/check_headers.cu: missing shared-header compile check source")
+    else:
+        # Keep raw text for `#include "common/..."` because strip blanks string literals.
+        smoke_raw = "\n".join(
+            line
+            for line in check_headers_cu.read_text().splitlines()
+            if not line.lstrip().startswith("//")
+        )
+        for header in headers:
+            rel = header.relative_to(common_root).as_posix()
+            if f'"common/{rel}"' not in smoke_raw:
+                errors.append(
+                    f'common/check_headers.cu: missing `#include "common/{rel}"` compile check'
+                )
     return set(helper_owners.keys()), errors
 
 
@@ -572,6 +679,7 @@ def run_checks(
         errors.extend(check_fp64_and_pragmas(path, rel))
 
     errors.extend(check_cmake_rust_parity())
+    errors.extend(check_cmake_no_inline_cuda())
     errors.extend(check_submodule_filenames(kernels_root=kernels_root))
 
     shared_helpers, common_errors = check_common_headers(common_root=common_root)
