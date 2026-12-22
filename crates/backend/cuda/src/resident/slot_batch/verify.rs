@@ -827,11 +827,14 @@ impl BatchBuilder<'_> {
         } else {
             None
         };
-        let wide =
-            fused && verify != recurrent::LANES && self.graph.nodes.iter().any(recurrent::covers);
+        // Replay rings replace the delta staging that per-slot commit graphs read, so a
+        // replaying pool commits batched at every width, like a wide one.
+        let wide = fused
+            && (verify != recurrent::LANES || replay)
+            && self.graph.nodes.iter().any(recurrent::covers);
         if wide && batched_commit.is_none() {
             return Err(Error::unsupported(
-                "wide slot verification needs a batched commit",
+                "wide or replaying slot verification needs a batched commit",
             ));
         }
         let restore = if wide {

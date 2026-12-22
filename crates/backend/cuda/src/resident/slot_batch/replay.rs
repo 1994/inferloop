@@ -6,7 +6,7 @@
 //! only advances a host cursor. The next verification rebuilds the live state from the checkpoint
 //! and the committed records in registers, and folds them back into the checkpoint once the ring
 //! would no longer hold another round. See `docs/architecture/speculation.md`.
-use super::recurrent::{LANES, ValueDevice, covers, fused_block, value_split};
+use super::recurrent::{ValueDevice, covers, fused_block, value_split};
 use crate::constants::{MAX_VERIFICATION_WIDTH, METADATA_FIELDS};
 use crate::device::{CudaDevice, PinnedUpload, device_error};
 use crate::kernel_source::runtime::{Allocation, Graph};
@@ -383,8 +383,7 @@ pub(in crate::resident) fn replays(nodes: &[TensorNode], verify: usize) -> bool 
             _ => None,
         })
         .peekable();
-    verify != LANES
-        && (2..=MAX_VERIFICATION_WIDTH).contains(&verify)
+    (2..=MAX_VERIFICATION_WIDTH).contains(&verify)
         && deltas.peek().is_some()
         && deltas.all(|dims| dims == (REPLAY_DIM, REPLAY_DIM))
 }

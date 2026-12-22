@@ -80,6 +80,12 @@ impl CudaBackend {
     pub fn pool_inspection(&self) -> PoolInspection {
         self.view.pool.clone()
     }
+    /// Whether sequences run on the private single-sequence path by design, so a missing slot
+    /// pool does not leave the serving plan incomplete.
+    #[must_use]
+    pub const fn serves_privately(&self) -> bool {
+        self.view.serves_privately
+    }
     /// # Errors
     /// Rejects unknown states.
     pub fn prefill_width_for(&self, state: StateId) -> Result<usize> {
