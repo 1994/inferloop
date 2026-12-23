@@ -928,7 +928,6 @@ impl SlotPool {
 
     #[expect(
         clippy::too_many_arguments,
-        clippy::ptr_arg,
         reason = "Captures base pool graphs and optional two-pass self-draft graphs in one pass using BatchBuilder fields"
     )]
     fn build_all_graphs(

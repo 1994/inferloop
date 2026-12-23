@@ -1637,16 +1637,13 @@ const fn paged_tokens(width: usize, capacity: usize) -> usize {
     width * capacity
 }
 
-async fn slot_replay(
-    (pool, drafter, timings): (&mut SlotPool, &mut Drafter, &mut StepTimingCalibrator),
+fn bind_new_slots(
+    pool: &mut SlotPool,
     states: &mut BTreeMap<StateId, Sequence>,
-    loaded: &LoadedModel,
     tasks: &[ExecutionTask],
-    participants: &[(usize, usize)],
     newly: &[(usize, usize)],
-    outputs: &mut [Option<TaskOutput>],
+    device: &CudaDevice,
 ) -> Result<()> {
-    let device = loaded.device();
     for &(index, slot) in newly {
         let state = states
             .get_mut(&tasks[index].state)
@@ -1677,6 +1674,20 @@ async fn slot_replay(
             batched: true,
         });
     }
+    Ok(())
+}
+
+async fn slot_replay(
+    (pool, drafter, timings): (&mut SlotPool, &mut Drafter, &mut StepTimingCalibrator),
+    states: &mut BTreeMap<StateId, Sequence>,
+    loaded: &LoadedModel,
+    tasks: &[ExecutionTask],
+    participants: &[(usize, usize)],
+    newly: &[(usize, usize)],
+    outputs: &mut [Option<TaskOutput>],
+) -> Result<()> {
+    let device = loaded.device();
+    bind_new_slots(pool, states, tasks, newly, device)?;
     if let Some(width) = pool.verify() {
         return slot_speculate(
             (pool, drafter, timings),
