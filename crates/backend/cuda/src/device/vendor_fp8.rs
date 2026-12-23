@@ -746,6 +746,15 @@ fn heuristic_candidates_with_workspace(
     }
 }
 
+/// Kernel a shape uses by default once the library has been asked.
+#[derive(Clone, Copy, Debug)]
+pub enum ShapeDefault {
+    /// The library's first usable algorithm.
+    Library(AlgorithmConfig),
+    /// The library offers nothing usable, so the native kernels remain.
+    Native,
+}
+
 /// Descriptor owners must be retained beside all graphs that captured this support.
 pub struct Support {
     device: CudaDevice,
@@ -753,6 +762,8 @@ pub struct Support {
     prepared: BTreeMap<Shape, Arc<Prepared>>,
     algorithms: BTreeMap<(Shape, AlgorithmConfig), Arc<Prepared>>,
     available: BTreeMap<Shape, Vec<AlgorithmConfig>>,
+    /// What each `[M, N, K]` settled on.
+    defaults: BTreeMap<[usize; GEMM_RANK], ShapeDefault>,
     /// The epilogue that applies the channel factors the Lt GEMM leaves at one.
     kernels: Arc<Kernels>,
     /// Lt workspace shared by every captured algorithm, grown to the largest requirement.
@@ -768,6 +779,7 @@ impl Support {
             prepared: BTreeMap::new(),
             algorithms: BTreeMap::new(),
             available: BTreeMap::new(),
+            defaults: BTreeMap::new(),
             kernels: device.kernels(),
             scratch: None,
             rejected: BTreeSet::new(),
@@ -931,7 +943,34 @@ impl Support {
         Ok(true)
     }
 
+    /// The default already settled for `extents`, without touching the device.
+    pub(crate) fn known_default(&self, extents: [usize; GEMM_RANK]) -> Option<ShapeDefault> {
+        self.defaults.get(&extents).copied()
+    }
+
+    /// Settle `extents` on `choice` for the lifetime of this workspace.
+    pub(crate) fn settle_default(&mut self, extents: [usize; GEMM_RANK], choice: ShapeDefault) {
+        self.defaults.insert(extents, choice);
+    }
+
+    /// Warm the library's first usable algorithm for this shape.
+    pub(crate) fn prepare_default(&mut self, gemm: Gemm<'_>) -> Result<Option<AlgorithmConfig>> {
+        Ok(self.warm_candidates(gemm, 1)?.first().copied())
+    }
+
     pub(crate) fn prepare_candidates(&mut self, gemm: Gemm<'_>) -> Result<Vec<AlgorithmConfig>> {
+        if let Some(configs) = self.available.get(&gemm.shape()?) {
+            return Ok(configs.clone());
+        }
+        let accepted = self.warm_candidates(gemm, HEURISTIC_COUNT)?;
+        if !accepted.is_empty() {
+            self.available.insert(gemm.shape()?, accepted.clone());
+        }
+        Ok(accepted)
+    }
+
+    /// Launch the heuristic's candidates in its order until `limit` of them have run.
+    fn warm_candidates(&mut self, gemm: Gemm<'_>, limit: usize) -> Result<Vec<AlgorithmConfig>> {
         let Some(context) = self.context.clone() else {
             return Ok(Vec::new());
         };
@@ -947,9 +986,6 @@ impl Support {
         for pointer in gemm.pointers() {
             same_context(&context, pointer)?;
         }
-        if let Some(configs) = self.available.get(&shape) {
-            return Ok(configs.clone());
-        }
         if self.rejected.contains(&shape) {
             return Ok(Vec::new());
         }
@@ -958,6 +994,9 @@ impl Support {
         let api = context.api;
         let mut accepted = Vec::new();
         for candidate in &candidates {
+            if accepted.len() == limit {
+                break;
+            }
             if candidate.state != SUCCESS || candidate.workspace > MAX_WORKSPACE_BYTES {
                 continue;
             }
@@ -984,7 +1023,6 @@ impl Support {
         if accepted.is_empty() {
             self.rejected.insert(shape);
         }
-        self.available.insert(shape, accepted.clone());
         Ok(accepted)
     }
 

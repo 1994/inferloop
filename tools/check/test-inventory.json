@@ -118,7 +118,7 @@
       "benches": 0,
       "src_inline": 0,
       "src_near": 0,
-      "tests": 30
+      "tests": 32
     },
     "foundation/spi": {
       "benches": 0,
@@ -301,11 +301,11 @@
     }
   ],
   "totals": {
-    "all": 2248,
+    "all": 2250,
     "benches": 0,
     "src": 1665,
     "src_inline": 0,
     "src_near": 1665,
-    "tests": 583
+    "tests": 585
   }
 }

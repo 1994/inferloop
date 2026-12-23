@@ -34,6 +34,8 @@ pub struct AdaptiveSpeculation {
     ewma_accepted: f64,
     low_streak: u32,
     cooldown_remaining: u32,
+    /// The current step is one the running pause covers.
+    paused: bool,
     cooldown_span: u32,
     observations: u64,
 }
@@ -52,6 +54,7 @@ impl AdaptiveSpeculation {
             ewma_accepted: breakeven_accepted + INITIAL_MARGIN,
             low_streak: 0,
             cooldown_remaining: 0,
+            paused: false,
             cooldown_span: MIN_COOLDOWN_STEPS,
             observations: 0,
         }
@@ -70,6 +73,7 @@ impl AdaptiveSpeculation {
             ewma_accepted: breakeven_accepted + INITIAL_MARGIN,
             low_streak: 0,
             cooldown_remaining: 0,
+            paused: false,
             cooldown_span: MIN_COOLDOWN_STEPS,
             observations: 0,
         })
@@ -97,8 +101,10 @@ impl AdaptiveSpeculation {
     pub const fn should_propose(&mut self) -> bool {
         if self.cooldown_remaining > 0 {
             self.cooldown_remaining -= 1;
+            self.paused = true;
             return false;
         }
+        self.paused = false;
         true
     }
 
@@ -113,6 +119,11 @@ impl AdaptiveSpeculation {
             return;
         }
         let sample = accepted.min(proposed) as f64;
+        // A paused sequence that rode along in a shared step had its depth set by the others, so
+        // a miss says nothing new about it; only a hit counts, and ends the pause.
+        if self.paused && sample < self.breakeven_accepted {
+            return;
+        }
         self.ewma_accepted = (1.0 - EWMA_ALPHA).mul_add(self.ewma_accepted, EWMA_ALPHA * sample);
         self.observations = self.observations.saturating_add(1);
         if sample >= self.breakeven_accepted {
@@ -136,6 +147,7 @@ impl AdaptiveSpeculation {
         self.ewma_accepted = self.breakeven_accepted + INITIAL_MARGIN;
         self.low_streak = 0;
         self.cooldown_remaining = 0;
+        self.paused = false;
         self.cooldown_span = MIN_COOLDOWN_STEPS;
         self.observations = 0;
     }
@@ -244,5 +256,31 @@ impl StepTimingCalibrator {
             return None;
         }
         Some((self.speculative_us / self.plain_us - 1.0).clamp(0.0, MAX_DERIVED_BREAKEVEN))
+    }
+}
+
+/// What one sequence brings to a draft pass it shares with the rest of its batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SharedProposal {
+    /// Candidates the sequence has room for.
+    pub candidates: usize,
+    /// Whether [`AdaptiveSpeculation::should_propose`] pauses the sequence on this step.
+    pub paused: bool,
+}
+
+/// Settle how many candidates each sequence of a shared draft pass proposes.
+///
+/// The pass costs the same for the whole batch, so a paused sequence proposes along with the
+/// others, but never deeper than the deepest sequence that is not paused: it must not lengthen
+/// the pass. When every sequence is paused nothing is proposed and the pass is skipped.
+pub fn settle_shared(proposals: &mut [SharedProposal]) {
+    let depth = proposals
+        .iter()
+        .filter(|proposal| !proposal.paused)
+        .map(|proposal| proposal.candidates)
+        .max()
+        .unwrap_or(0);
+    for proposal in proposals.iter_mut().filter(|proposal| proposal.paused) {
+        proposal.candidates = proposal.candidates.min(depth);
     }
 }
