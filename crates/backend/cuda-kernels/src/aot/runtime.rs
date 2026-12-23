@@ -11,6 +11,7 @@ use super::driver;
 use crate::contract::buffer::{Bf16, Buffer, F16, Fp4Pair, Fp8, Owner, Width};
 use crate::contract::recording::{Foreign, Recording};
 use crate::contract::target::Arch;
+use completion::{Submitted, enqueue_graph};
 use infer_core::{Error, Result};
 use std::any::Any;
 use std::ffi::c_void;
@@ -22,6 +23,7 @@ use std::result::Result as StdResult;
 use std::slice;
 use std::sync::{Arc, Mutex, Weak};
 
+mod completion;
 mod events;
 mod handles;
 mod launch;
@@ -399,11 +401,15 @@ impl Device {
         Staging::new(self, elements, depth)
     }
 
-    /// `len` zeroed elements; the future resolves once the device has written them.
+    /// `len` zeroed elements. The zeroing is queued on the stream, ahead of whatever uses the
+    /// allocation next, so the future resolves without waiting for the device.
     /// # Errors
     /// Reports a failed allocation.
     pub fn zeroed<T: DType>(&self, len: usize) -> impl Future<Output = Result<Allocation<T>>> {
-        ready(self.zeros(len))
+        ready(
+            self.allocate::<T>(len)
+                .and_then(|allocation| self.zero(&allocation).map(|()| allocation)),
+        )
     }
 
     /// A copy of `values`, complete when this returns.
@@ -465,11 +471,17 @@ impl Device {
         Ok(Graph(Arc::new(self.driver.capture(record)?)))
     }
 
-    /// Run a launch on this stream; it completes when the device has.
+    /// Run a launch on this stream when the future is first polled; it resolves once the device
+    /// has finished, without blocking the polling thread meanwhile.
     /// # Errors
-    /// Returns device failures.
-    pub fn run(&self, launch: Launch) -> impl Future<Output = Result<()>> {
-        ready(self.sync(launch))
+    /// Rejects a graph captured on another stream, or returns device failures.
+    pub fn run(&self, launch: Launch) -> impl Future<Output = Result<()>> + Send + use<> {
+        Submitted::new(self.clone(), move |device, retained| {
+            for graph in launch.0 {
+                enqueue_graph(device, graph, retained)?;
+            }
+            Ok(())
+        })
     }
 
     /// Run a launch and wait until the device has finished it.
@@ -492,11 +504,12 @@ impl Device {
         graph.0.launch()
     }
 
-    /// Wait for everything queued on this stream.
+    /// Wait for everything queued on this stream when the future is first polled, without
+    /// blocking the polling thread.
     /// # Errors
     /// Returns device failures.
-    pub fn fence(&self) -> impl Future<Output = Result<()>> {
-        ready(self.driver.synchronize())
+    pub fn fence(&self) -> impl Future<Output = Result<()>> + Send + use<> {
+        Submitted::new(self.clone(), |_, _| Ok(()))
     }
 
     /// Open a handle sharing this single-stream AOT runtime.

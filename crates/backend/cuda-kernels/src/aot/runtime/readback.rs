@@ -3,11 +3,12 @@
     unsafe_code,
     reason = "D2H copies between ranges checked here, into pinned memory locked until the stream has passed them"
 )]
+use super::completion::{Retained, Submitted, enqueue_graph};
 use super::{Allocation, DType, Device, DeviceCopy, Graph, PinnedHostBuffer, driver};
 use infer_core::{Error, Result};
 use std::any::Any;
 use std::future::Future;
-use std::mem::{replace, size_of};
+use std::mem::size_of;
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -75,8 +76,8 @@ impl<T: DType + DeviceCopy> Copyback for Readback<T> {
             if len > 0 {
                 // SAFETY: `new` bounds the source range by the allocation and the check above
                 // bounds the destination range by the pinned buffer. `source` and `destination`
-                // are retained inside `Flight` until the completion event finishes or `Drop`
-                // synchronizes the stream.
+                // are retained inside `Flight` until the completion event passes or `Drop`
+                // waits for it.
                 unsafe {
                     device.driver.enqueue_read(
                         destination.as_mut_ptr().wrapping_add(self.at).cast(),
@@ -104,7 +105,7 @@ impl Copies {
         self.0.push(Box::new(copy));
     }
 
-    fn enqueue_all(&self, device: &Device, retained: &mut Vec<Box<dyn Any + Send>>) -> Result<()> {
+    fn enqueue_all(&self, device: &Device, retained: &mut Retained) -> Result<()> {
         retained.reserve(self.0.len());
         for copy in &self.0 {
             retained.push(copy.enqueue(device)?);
@@ -113,59 +114,37 @@ impl Copies {
     }
 }
 
-enum State {
-    Pending {
-        device: Device,
-        graphs: Vec<Arc<driver::Graph>>,
-        copies: Vec<Copies>,
-    },
-    Done,
-}
+type Enqueue = Box<dyn FnOnce(&Device, &mut Retained) -> Result<()> + Send>;
 
 /// Work submitted by [`Device::read_back`] or a replay variant.
 ///
-/// The first poll launches any captured graphs, enqueues all async D2H copies together, and
-/// performs one stream synchronization so every destination slice is readable once `Ready`
-/// returns.
-pub struct Flight {
-    state: State,
-}
+/// The first poll launches any captured graphs and enqueues all D2H copies together. Later polls
+/// only query completion, so every destination slice is readable once `Ready` returns and the
+/// polling thread is free until then.
+pub struct Flight(Submitted<Enqueue>);
 
 impl Flight {
-    fn launch_and_sync(
-        device: &Device,
-        graphs: &[Arc<driver::Graph>],
-        copies: Vec<Copies>,
-    ) -> Result<()> {
-        let mut retained = Vec::new();
-        let queue_result = (|| {
-            for graph in graphs {
-                graph.launch()?;
-            }
-            for batch in copies {
-                batch.enqueue_all(device, &mut retained)?;
-            }
-            Ok(())
-        })();
-        let sync_result = device.driver.synchronize();
-        drop(retained);
-        queue_result?;
-        sync_result
+    fn new(device: Device, graphs: Vec<Arc<driver::Graph>>, copies: Vec<Copies>) -> Self {
+        Self(Submitted::new(
+            device,
+            Box::new(move |device, retained| {
+                for graph in graphs {
+                    enqueue_graph(device, graph, retained)?;
+                }
+                for batch in copies {
+                    batch.enqueue_all(device, retained)?;
+                }
+                Ok(())
+            }),
+        ))
     }
 }
 
 impl Future for Flight {
     type Output = Result<()>;
 
-    fn poll(mut self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<Result<()>> {
-        match replace(&mut self.state, State::Done) {
-            State::Pending {
-                device,
-                graphs,
-                copies,
-            } => Poll::Ready(Self::launch_and_sync(&device, &graphs, copies)),
-            State::Done => Poll::Ready(Err(Error::invariant("readback polled after completion"))),
-        }
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Result<()>> {
+        Pin::new(&mut self.0).poll(context)
     }
 }
 
@@ -173,25 +152,13 @@ impl Device {
     /// Copy `copies` back once the work already on this stream is done.
     #[must_use]
     pub fn read_back(&self, copies: Copies) -> Flight {
-        Flight {
-            state: State::Pending {
-                device: self.clone(),
-                graphs: Vec::new(),
-                copies: vec![copies],
-            },
-        }
+        Flight::new(self.clone(), Vec::new(), vec![copies])
     }
 
     /// Replay `graph`, then copy `copies` back, in one submission.
     #[must_use]
     pub fn replay_and_read_back(&self, graph: &Graph, copies: Copies) -> Flight {
-        Flight {
-            state: State::Pending {
-                device: self.clone(),
-                graphs: vec![Arc::clone(&graph.0)],
-                copies: vec![copies],
-            },
-        }
+        Flight::new(self.clone(), vec![Arc::clone(&graph.0)], vec![copies])
     }
 
     /// Replay `graph`, then an optional tail graph, then copy `copies` back, in one submission.
@@ -206,13 +173,7 @@ impl Device {
         if let Some(tail) = tail {
             graphs.push(Arc::clone(&tail.0));
         }
-        Flight {
-            state: State::Pending {
-                device: self.clone(),
-                graphs,
-                copies: vec![copies],
-            },
-        }
+        Flight::new(self.clone(), graphs, vec![copies])
     }
 
     /// Replay `graph`, optional `middle` (such as a BF16→F32 hidden widen tail), and then
@@ -231,13 +192,7 @@ impl Device {
             graphs.push(Arc::clone(&middle.0));
         }
         graphs.push(Arc::clone(&selector.0));
-        Flight {
-            state: State::Pending {
-                device: self.clone(),
-                graphs,
-                copies: vec![copies, tokens],
-            },
-        }
+        Flight::new(self.clone(), graphs, vec![copies, tokens])
     }
 
     /// Replay `graph` and then `selector`, then copy `copies` and `tokens` back, in one
