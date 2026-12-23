@@ -169,11 +169,11 @@ fn record_lora_overlay(
     let mid_len = lanes * adapter.rank;
     let state_k = &device.kernels().state;
     let proj_k = &device.kernels().projection;
-    let in_f32 = buffer(&lora.in_f32)?.slice(0..in_len).map_err(error)?;
-    let base_f32 = buffer(&lora.base_f32)?.slice(0..out_len).map_err(error)?;
-    let out_f32 = buffer(&lora.out_f32)?.slice(0..out_len).map_err(error)?;
-    let mid_f32 = buffer(&lora.mid_f32)?.slice(0..mid_len).map_err(error)?;
-    let delta_f32 = buffer(&lora.delta_f32)?.slice(0..out_len).map_err(error)?;
+    let in_f32 = buffer(&lora.input)?.slice(0..in_len).map_err(error)?;
+    let base_f32 = buffer(&lora.base)?.slice(0..out_len).map_err(error)?;
+    let out_f32 = buffer(&lora.output)?.slice(0..out_len).map_err(error)?;
+    let mid_f32 = buffer(&lora.mid)?.slice(0..mid_len).map_err(error)?;
+    let delta_f32 = buffer(&lora.delta)?.slice(0..out_len).map_err(error)?;
     if arena.activation_bf16(node.outputs[0]).is_ok() {
         let src_in = arena.activation_bf16(node.inputs[0]).map_err(error)?;
         let dst_out = arena.activation_bf16(node.outputs[0]).map_err(error)?;
@@ -985,6 +985,49 @@ fn build_verify_readout_pair(
     Ok((readout, uses_exact))
 }
 
+fn capture_verify_pair(
+    device: &CudaDevice,
+    refs: &mut SelfDraftPoolRefs<'_>,
+    arena: &mut ActivationArena,
+    buffers: &SelfDraftBuffers,
+    (hidden, logits): (&Allocation<f32>, &Allocation<f32>),
+    (slots, budget): (usize, usize),
+) -> Result<(Graph, Option<Graph>, TokenReadout)> {
+    let verify_graph = capture_pass(
+        device,
+        refs,
+        arena,
+        buffers,
+        (
+            slots,
+            budget,
+            PassKind::Verify {
+                include_logits: true,
+            },
+        ),
+    )?;
+    let (token_readout, uses_exact) =
+        build_verify_readout_pair(device, refs, hidden, logits, slots * budget)?;
+    let verify_state_only = if uses_exact {
+        Some(capture_pass(
+            device,
+            refs,
+            arena,
+            buffers,
+            (
+                slots,
+                budget,
+                PassKind::Verify {
+                    include_logits: false,
+                },
+            ),
+        )?)
+    } else {
+        None
+    };
+    Ok((verify_graph, verify_state_only, token_readout))
+}
+
 impl SelfDraftGraph {
     /// Allocate the shared arena, buffers, and capture Pass-1, Pass-2, and commit graphs.
     pub(in crate::resident) fn build(
@@ -1037,38 +1080,14 @@ impl SelfDraftGraph {
             )
         })?;
         let readback_fence = device.tile().capture(|_| Ok(()))?;
-        let verify_graph = capture_pass(
+        let (verify_graph, verify_state_only, token_readout) = capture_verify_pair(
             device,
             refs,
             &mut arena,
             &buffers,
-            (
-                slots,
-                budget,
-                PassKind::Verify {
-                    include_logits: true,
-                },
-            ),
+            (&hidden, &logits),
+            (slots, budget),
         )?;
-        let (token_readout, uses_exact) =
-            build_verify_readout_pair(device, refs, &hidden, &logits, lanes)?;
-        let verify_state_only = if uses_exact {
-            Some(capture_pass(
-                device,
-                refs,
-                &mut arena,
-                &buffers,
-                (
-                    slots,
-                    budget,
-                    PassKind::Verify {
-                        include_logits: false,
-                    },
-                ),
-            )?)
-        } else {
-            None
-        };
         let commit_graph = device.tile().capture(|scope| {
             for (index, node) in refs.graph.nodes.iter().enumerate() {
                 record_commit_node(scope, index, node, refs, &buffers, (slots, budget))?;

@@ -27,7 +27,6 @@ const DEFAULT_TREE_BUDGET: usize = 32;
 
 /// Distinct non-aliasing F32 buffers for one `LoRA` overlay launch (`out = base_out + x A^T B_s^T`).
 #[derive(Clone, Copy)]
-#[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
 pub struct OverlayBuffers<'a> {
     pub input: Buffer<'a, f32>,
     pub base_out: Buffer<'a, f32>,
@@ -37,7 +36,6 @@ pub struct OverlayBuffers<'a> {
 }
 
 /// One target projection's uploaded BF16 `LoRA` pair `(A: [rank, in_dim], B_scaled: [out_dim, rank])`.
-#[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
 pub struct AdapterLayerPair {
     pub a: Allocation<bf16>,
     pub b: Allocation<bf16>,
@@ -212,7 +210,6 @@ impl AdapterOverlay {
     ///
     /// # Errors
     /// Fails if a buffer length disagrees with `(rows, in_dim, rank, out_dim)` or recording fails.
-    #[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
     pub fn record_overlay_f32(
         &self,
         device: &CudaDevice,
@@ -538,7 +535,6 @@ impl TreeScorerWeights {
 }
 
 /// Complete device weights for a two-pass self-draft speculative configuration.
-#[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
 pub struct SelfDraftWeights {
     pub adapter: AdapterOverlay,
     pub scorer: Option<TreeScorerWeights>,

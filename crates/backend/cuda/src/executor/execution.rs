@@ -1282,21 +1282,7 @@ impl CudaExecutor {
             .slots
             .as_mut()
             .ok_or_else(|| Error::invariant("CUDA slot pool"))?;
-        let mut participants: Vec<(usize, usize)> = Vec::new();
-        let mut unbound: Vec<usize> = Vec::new();
-        // Slot-resident sequences already hold their slot and wrote its state in place.
-        let mut homed: Vec<(usize, usize)> = Vec::new();
-        for index in segment {
-            let state = self
-                .states
-                .get(&tasks[index].state)
-                .ok_or_else(|| Error::invariant("validated CUDA state"))?;
-            match (&state.slot, state.home) {
-                (Some(lease), _) => participants.push((index, lease.slot)),
-                (None, Some(slot)) => homed.push((index, slot)),
-                (None, None) => unbound.push(index),
-            }
-        }
+        let (mut participants, homed, unbound) = partition_segment(&self.states, tasks, segment)?;
         // Slots lease pages as their sequences reach them, so every bound sequence first grows
         // to cover this step's rows.
         let lanes = pool
@@ -1606,6 +1592,46 @@ const fn swap_worker(state: &mut Sequence, worker: &mut super::Worker) {
     }
 }
 
+type SlotPartition = (Vec<(usize, usize)>, Vec<(usize, usize)>, Vec<usize>);
+
+fn partition_segment(
+    states: &BTreeMap<StateId, Sequence>,
+    tasks: &[ExecutionTask],
+    segment: Range<usize>,
+) -> Result<SlotPartition> {
+    let mut participants = Vec::new();
+    let mut homed = Vec::new();
+    let mut unbound = Vec::new();
+    for index in segment {
+        let state = states
+            .get(&tasks[index].state)
+            .ok_or_else(|| Error::invariant("validated CUDA state"))?;
+        match (&state.slot, state.home) {
+            (Some(lease), _) => participants.push((index, lease.slot)),
+            (None, Some(slot)) => homed.push((index, slot)),
+            (None, None) => unbound.push(index),
+        }
+    }
+    Ok((participants, homed, unbound))
+}
+
+fn can_self_draft(
+    pool: &SlotPool,
+    states: &BTreeMap<StateId, Sequence>,
+    tasks: &[ExecutionTask],
+    participants: &[(usize, usize)],
+) -> bool {
+    let Some(budget) = pool.self_draft_budget() else {
+        return false;
+    };
+    participants.iter().all(|&(i, _)| tasks[i].plain_greedy)
+        && participants.iter().all(|&(i, _)| {
+            states
+                .get(&tasks[i].state)
+                .is_some_and(|s| s.history.len() + budget <= s.capacity)
+        })
+}
+
 /// Physical KV positions a pool of `width` slots of `capacity` tokens shares.
 const fn paged_tokens(width: usize, capacity: usize) -> usize {
     width * capacity
@@ -1663,16 +1689,8 @@ async fn slot_replay(
         )
         .await;
     }
-    if let Some(budget) = pool.self_draft_budget() {
-        let all_plain_greedy = participants.iter().all(|&(i, _)| tasks[i].plain_greedy);
-        let all_fit = participants.iter().all(|&(i, _)| {
-            states
-                .get(&tasks[i].state)
-                .is_some_and(|s| s.history.len() + budget <= s.capacity)
-        });
-        if all_plain_greedy && all_fit {
-            return slot_speculate_tree(pool, states, loaded, tasks, participants, outputs).await;
-        }
+    if can_self_draft(pool, states, tasks, participants) {
+        return slot_speculate_tree(pool, states, loaded, tasks, participants, outputs).await;
     }
     let step_start = Instant::now();
     let mut lanes = Vec::with_capacity(participants.len());

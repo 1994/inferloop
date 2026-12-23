@@ -26,7 +26,6 @@ fn checked_mul(a: usize, b: usize) -> Result<usize> {
 }
 
 /// Preallocated device buffers reused across every tree-scoring round.
-#[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
 pub struct TreeScorerScratch {
     pub config: LiteTreeConfig,
     pub norm: Allocation<f32>,
@@ -79,7 +78,6 @@ impl TreeScorerScratch {
     ///
     /// # Errors
     /// Fails on dimension overflow or device allocation failure.
-    #[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
     pub fn allocate(device: &CudaDevice, cfg: LiteTreeConfig) -> Result<Self> {
         let d = cfg.depth;
         let lattice = checked_mul(checked_mul(d, cfg.slots())?, cfg.candidates)?;
@@ -112,7 +110,6 @@ impl TreeScorerScratch {
 
 /// Input buffers for one learned tree-scoring and best-first selection pass.
 #[derive(Clone, Copy)]
-#[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
 pub struct TreeScorerInputs<'a> {
     pub hidden: Buffer<'a, f32>,
     pub log_probs: Buffer<'a, f32>,
@@ -121,7 +118,6 @@ pub struct TreeScorerInputs<'a> {
 }
 
 /// Records one learned tree-scoring and best-first selection pass into a CUDA graph.
-#[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
 pub struct TreeScorer;
 
 impl TreeScorer {
@@ -130,7 +126,6 @@ impl TreeScorer {
     ///
     /// # Errors
     /// Fails if geometry mismatches or any kernel recording rejects a buffer.
-    #[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
     pub fn record_score_and_build(
         device: &CudaDevice,
         recording: &Recording<'_>,

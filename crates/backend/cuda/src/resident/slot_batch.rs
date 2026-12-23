@@ -926,6 +926,78 @@ impl SlotPool {
         Ok((Some(full_sd), narrow_graphs, sd_roots))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Captures base pool graphs and optional two-pass self-draft graphs in one pass"
+    )]
+    fn build_all_graphs(
+        device: &CudaDevice,
+        graph: &DataflowGraph,
+        weights: &ProgramWeights,
+        (width, capacity, vocabulary, verify): (usize, usize, usize, usize),
+        (states, fp8, tables): (&mut SlotStates, &mut [NarrowCaches], &Tables),
+        (external, lane_external, lane_fusion): (
+            &Allocation<f32>,
+            &mut [Allocation<f32>],
+            &mut [Option<program::FusionWorkspace>],
+        ),
+        (nvfp4, attention, lanes_attention, vendor): (
+            &mut nvfp4_gemm::Workspace,
+            &mut attention_decode::Workspace,
+            &mut attention_lanes::Workspace,
+            &mut Support,
+        ),
+        narrow_slots: &[usize],
+        self_draft_weights: Option<&Arc<SelfDraftWeights>>,
+    ) -> Result<(PoolGraphs, SelfDraftGraphs)> {
+        let (mut placeholder_states, mut placeholder_fp8) = (States::new(), NarrowCaches::new());
+        let base = {
+            let mut builder = batch::BatchBuilder {
+                device,
+                graph,
+                weights,
+                nvfp4,
+                delegated: None,
+                attention,
+                states: &mut placeholder_states,
+                fp8_states: &mut placeholder_fp8,
+                external,
+                lane_external,
+                lane_external_owner: None,
+                media_features: None,
+                lane_fusion,
+                tables: &tables.rows,
+                capacity,
+                width,
+                table_root: None,
+                lanes_attention: None,
+                burst: None,
+                verify_vendor: Some(vendor),
+            };
+            Self::build_pool_graphs(
+                &mut builder,
+                (states, fp8, lanes_attention),
+                (verify, narrow_slots, tables.root()?),
+            )?
+        };
+        let self_draft = Self::build_self_draft_graphs(
+            device,
+            graph,
+            weights,
+            self_draft_weights,
+            states,
+            fp8,
+            tables,
+            external,
+            lane_external,
+            lane_fusion,
+            nvfp4,
+            attention,
+            (width, capacity, vocabulary),
+        )?;
+        Ok((base, self_draft))
+    }
+
     /// Construct a slot pool optionally carrying captured two-pass self-drafting graphs alongside
     /// its ordinary decode graph (for non-greedy and near-capacity fallbacks).
     #[expect(
@@ -946,8 +1018,14 @@ impl SlotPool {
     ) -> Result<Self> {
         let (vocabulary, verify) = output;
         let capacity = capacity::padded(capacity)?;
-        let has_sd = self_draft_weights.is_some();
-        if !valid_pool_geometry(width, verify, has_sd, capacity, hidden, vocabulary) {
+        if !valid_pool_geometry(
+            width,
+            verify,
+            self_draft_weights.is_some(),
+            capacity,
+            hidden,
+            vocabulary,
+        ) {
             return Err(Error::invalid("slot pool width, capacity or geometry"));
         }
         reject_fused_verification(weights, verify)?;
@@ -985,49 +1063,26 @@ impl SlotPool {
             &narrow_slots,
             sd_geom,
         )?;
-        let (mut placeholder_states, mut placeholder_fp8) = (States::new(), NarrowCaches::new());
         let mut lanes_attention = lanes_workspace(device, graph, weights, width, verify)?;
         let mut vendor = Support::new(device);
-        let (decode, verify_graph, decode_narrow, narrow, narrow_roots) = Self::build_pool_graphs(
-            &mut batch::BatchBuilder {
-                device,
-                graph,
-                weights,
-                nvfp4: &mut nvfp4,
-                delegated: None,
-                attention: &mut attention,
-                states: &mut placeholder_states,
-                fp8_states: &mut placeholder_fp8,
-                external: &external,
-                lane_external: &mut lane_external,
-                lane_external_owner: None,
-                media_features: None,
-                lane_fusion: &mut lane_fusion,
-                tables: &tables.rows,
-                capacity,
-                width,
-                table_root: None,
-                lanes_attention: None,
-                burst: None,
-                verify_vendor: Some(&mut vendor),
-            },
-            (&mut states, &mut fp8, &mut lanes_attention),
-            (verify, &narrow_slots, tables.root()?),
-        )?;
-        let (self_draft, narrow_self_draft, narrow_sd_roots) = Self::build_self_draft_graphs(
+        let (
+            (decode, verify_graph, decode_narrow, narrow, narrow_roots),
+            (self_draft, narrow_self_draft, narrow_sd_roots),
+        ) = Self::build_all_graphs(
             device,
             graph,
             weights,
+            (width, capacity, vocabulary, verify),
+            (&mut states, &mut fp8, &tables),
+            (&external, &mut lane_external, &mut lane_fusion),
+            (
+                &mut nvfp4,
+                &mut attention,
+                &mut lanes_attention,
+                &mut vendor,
+            ),
+            &narrow_slots,
             self_draft_weights,
-            &mut states,
-            &mut fp8,
-            &tables,
-            &external,
-            &lane_external,
-            &mut lane_fusion,
-            &mut nvfp4,
-            &mut attention,
-            (width, capacity, vocabulary),
         )?;
         Ok(Self {
             _weights: weights.owners(),

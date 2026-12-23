@@ -17,11 +17,11 @@ pub(super) const TREE_OUT_ARRAYS: usize = 3;
 
 /// Non-aliasing F32 scratch buffers for one `LoRA` overlay launch.
 pub(super) struct LoraScratch {
-    pub(super) in_f32: Allocation<f32>,
-    pub(super) base_f32: Allocation<f32>,
-    pub(super) out_f32: Allocation<f32>,
-    pub(super) mid_f32: Allocation<f32>,
-    pub(super) delta_f32: Allocation<f32>,
+    pub(super) input: Allocation<f32>,
+    pub(super) base: Allocation<f32>,
+    pub(super) output: Allocation<f32>,
+    pub(super) mid: Allocation<f32>,
+    pub(super) delta: Allocation<f32>,
 }
 
 /// Pass-2 recurrent staging buffers read by the snapshot-free tree commit graph.
@@ -117,11 +117,11 @@ fn allocate_lora_scratch(
         .checked_mul(adapter.rank)
         .ok_or_else(|| Error::invalid("self-draft lora mid scratch overflow"))?;
     Ok(Some(LoraScratch {
-        in_f32: rt.zeros::<f32>(in_elems)?,
-        base_f32: rt.zeros::<f32>(out_elems)?,
-        out_f32: rt.zeros::<f32>(out_elems)?,
-        mid_f32: rt.zeros::<f32>(mid_elems)?,
-        delta_f32: rt.zeros::<f32>(out_elems)?,
+        input: rt.zeros::<f32>(in_elems)?,
+        base: rt.zeros::<f32>(out_elems)?,
+        output: rt.zeros::<f32>(out_elems)?,
+        mid: rt.zeros::<f32>(mid_elems)?,
+        delta: rt.zeros::<f32>(out_elems)?,
     }))
 }
 
