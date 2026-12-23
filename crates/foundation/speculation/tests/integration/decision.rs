@@ -324,20 +324,6 @@ fn adaptive_speculation_cools_down_on_low_yield_and_recovers_on_good_probe() -> 
         skipped += 1;
     }
     assert_eq!(skipped, 4);
-    // A step shared with other sequences keeps proposing through cooldown, which still runs down.
-    for _ in 0..12 {
-        if ctrl.in_cooldown() {
-            break;
-        }
-        ctrl.observe(4, 0);
-    }
-    assert!(ctrl.in_cooldown());
-    let mut proposed = 0;
-    while ctrl.in_cooldown() {
-        assert!(ctrl.should_propose(2));
-        proposed += 1;
-    }
-    assert!(proposed > 0);
     // A good probe immediately clears cooldown and resets backoff span.
     ctrl.observe(4, 3);
     assert!(!ctrl.in_cooldown());
@@ -644,4 +630,24 @@ fn verification_streams_are_separate_from_each_other_and_from_draws() {
     assert_ne!(acceptance, correction);
     assert_ne!(acceptance, sampling_uniform(3, 7, 9));
     assert_eq!(verification_uniforms(3, 7, 9), (acceptance, correction));
+}
+
+#[test]
+fn a_shared_step_keeps_proposing_through_cooldown() -> Result<()> {
+    let mut ctrl = AdaptiveSpeculation::from_step_timings(6.0, 4.0)?;
+    for _ in 0..12 {
+        if ctrl.in_cooldown() {
+            break;
+        }
+        ctrl.observe(4, 0);
+    }
+    assert!(ctrl.in_cooldown());
+    // The pause still runs down while the other sequences of the step keep it proposing.
+    let mut proposed = 0;
+    while ctrl.in_cooldown() {
+        assert!(ctrl.should_propose(2));
+        proposed += 1;
+    }
+    assert!(proposed > 0);
+    Ok(())
 }
