@@ -1146,6 +1146,9 @@ impl SelfDraftGraph {
         let mut rotary = vec![0_i32; self.slots];
         let mut roots = vec![0_i32; self.slots];
         let mut meta = vec![0_i32; lanes * METADATA_FIELDS];
+        for lane in 0..lanes {
+            meta[lane * METADATA_FIELDS + 2] = -1;
+        }
         for item in inputs {
             if item.slot >= self.slots {
                 return Err(Error::invalid("self-draft slot out of range"));

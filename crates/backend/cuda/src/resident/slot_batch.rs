@@ -290,6 +290,16 @@ impl Tables {
         )
         .map_err(device_error)
     }
+
+    /// The first `slots` rows of the table as `[slots, blocks]`.
+    fn prefix(&self, slots: usize) -> Result<RowMajor<'_, i32>> {
+        let cols = self.memory.len() / self.rows.len().max(1);
+        let len = slots
+            .checked_mul(cols)
+            .ok_or_else(|| Error::invalid("table prefix length overflow"))?;
+        let slice = self.memory.buffer().slice(0..len).map_err(device_error)?;
+        RowMajor::new(slice, slots, cols).map_err(device_error)
+    }
 }
 
 /// How one state family moves into a slot at bind time: a token-row prefix of a
@@ -880,12 +890,7 @@ impl SlotPool {
         for s in narrow_sd_slots {
             let mut root = states.prefix(s)?;
             let (lane_states, _) = states.parts();
-            let table_root = RowMajor::new(
-                tables.memory.buffer(),
-                s,
-                tables.memory.len() / width.max(1),
-            )
-            .map_err(device_error)?;
+            let table_root = tables.prefix(s)?;
             let mut refs = SelfDraftPoolRefs {
                 graph,
                 weights,
@@ -1553,6 +1558,14 @@ impl SlotPool {
                     rung.discard(slot);
                 }
             }
+            if let Some(sd) = self.self_draft.as_mut() {
+                sd.discard(slot);
+            }
+            for rung in &mut self.narrow_self_draft {
+                if slot < rung.slots {
+                    rung.discard(slot);
+                }
+            }
             if let Some(paging) = self.paging.as_mut()
                 && let Err(error) = paging.release(slot)
             {
@@ -1583,6 +1596,13 @@ impl SlotPool {
     pub(crate) fn narrow_rung(&self, live: usize) -> Option<usize> {
         if live == 0 {
             return None;
+        }
+        if self.self_draft.is_some() {
+            return self
+                .narrow_self_draft
+                .iter()
+                .map(|graph| graph.slots)
+                .find(|&slots| slots >= live);
         }
         if self.verify.is_some() {
             self.narrow
