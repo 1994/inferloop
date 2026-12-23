@@ -928,7 +928,8 @@ impl SlotPool {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "Captures base pool graphs and optional two-pass self-draft graphs in one pass"
+        clippy::ptr_arg,
+        reason = "Captures base pool graphs and optional two-pass self-draft graphs in one pass using BatchBuilder fields"
     )]
     fn build_all_graphs(
         device: &CudaDevice,
@@ -938,8 +939,8 @@ impl SlotPool {
         (states, fp8, tables): (&mut SlotStates, &mut [NarrowCaches], &Tables),
         (external, lane_external, lane_fusion): (
             &Allocation<f32>,
-            &mut [Allocation<f32>],
-            &mut [Option<program::FusionWorkspace>],
+            &mut Vec<Allocation<f32>>,
+            &mut Vec<Option<program::FusionWorkspace>>,
         ),
         (nvfp4, attention, lanes_attention, vendor): (
             &mut nvfp4_gemm::Workspace,
