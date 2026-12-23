@@ -191,7 +191,7 @@ struct DevicePle {
     buckets: Vec<GatherBucket>,
 }
 
-/// Host-decoded rows, for an encoding without a device gather kernel.
+/// Host-decoded rows, for an encoding without a device gather kernel or when the window does not fit.
 struct HostPle {
     table: PleHostTable,
     upload: PinnedUpload<f32>,
@@ -203,8 +203,8 @@ enum PleStorage {
     Host(HostPle),
 }
 
-/// Engram/PLE lookup and staging engine, transparently dispatching between GPU-resident gather
-/// and host-mmap F32 staging.
+/// Engram/PLE lookup and staging engine. The device gathers and decodes rows from a resident table
+/// or from a window of host-mmap rows; the host decodes when no device gather is available.
 pub struct PleUploader {
     ple: PleNgram,
     storage: PleStorage,
@@ -212,10 +212,11 @@ pub struct PleUploader {
 
 impl PleUploader {
     /// Construct a PLE uploader, automatically placing the raw table in VRAM when the caller's
-    /// remaining VRAM budget covers it plus serving headroom and falling back to host `mmap`
-    /// otherwise.
+    /// remaining VRAM budget covers it plus serving headroom and leaving it on host `mmap`
+    /// otherwise. Failing to set up either device gather is logged and falls back to the next
+    /// path.
     /// # Errors
-    /// Rejects invalid staging extents or failed pinned-memory allocation for host fallback.
+    /// Rejects invalid staging extents or a failed pinned-memory allocation for host decoding.
     pub fn new(
         device: &CudaDevice,
         profile: &DeviceProfile,
@@ -269,6 +270,22 @@ impl PleUploader {
                 }
             }
         }
+        let window = format.and_then(|format| {
+            DevicePle::window(device, &ple, table.clone(), format, (staging, rows))
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        target: "infer::load",
+                        %error,
+                        "PLE row window unavailable; decoding rows on the host"
+                    );
+                })
+                .ok()
+        });
+        let device_decode = window.is_some();
+        let storage = match window {
+            Some(window) => PleStorage::Device(window),
+            None => PleStorage::Host(HostPle::new(device, &ple, table, rows)?),
+        };
         tracing::info!(
             target: "infer::load",
             ple_residency = PleResidency::HostMmap.label(),
@@ -276,19 +293,9 @@ impl PleUploader {
             effective_vram_bytes = effective_vram,
             allocatable_vram_bytes = allocatable_vram,
             reserve_bytes,
-            device_decode = format.is_some(),
+            device_decode,
             "PLE table kept on host mmap"
         );
-        let storage = match format {
-            Some(format) => PleStorage::Device(DevicePle::window(
-                device,
-                &ple,
-                table,
-                format,
-                (staging, rows),
-            )?),
-            None => PleStorage::Host(HostPle::new(device, &ple, table, rows)?),
-        };
         Ok(Self { ple, storage })
     }
 
