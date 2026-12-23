@@ -763,7 +763,7 @@ pub struct Support {
     algorithms: BTreeMap<(Shape, AlgorithmConfig), Arc<Prepared>>,
     available: BTreeMap<Shape, Vec<AlgorithmConfig>>,
     /// What each `[M, N, K]` settled on.
-    defaults: BTreeMap<[usize; 3], ShapeDefault>,
+    defaults: BTreeMap<[usize; GEMM_RANK], ShapeDefault>,
     /// The epilogue that applies the channel factors the Lt GEMM leaves at one.
     kernels: Arc<Kernels>,
     /// Lt workspace shared by every captured algorithm, grown to the largest requirement.
@@ -944,12 +944,12 @@ impl Support {
     }
 
     /// The default already settled for `extents`, without touching the device.
-    pub(crate) fn known_default(&self, extents: [usize; 3]) -> Option<ShapeDefault> {
+    pub(crate) fn known_default(&self, extents: [usize; GEMM_RANK]) -> Option<ShapeDefault> {
         self.defaults.get(&extents).copied()
     }
 
     /// Settle `extents` on `choice` for the lifetime of this workspace.
-    pub(crate) fn settle_default(&mut self, extents: [usize; 3], choice: ShapeDefault) {
+    pub(crate) fn settle_default(&mut self, extents: [usize; GEMM_RANK], choice: ShapeDefault) {
         self.defaults.insert(extents, choice);
     }
 
