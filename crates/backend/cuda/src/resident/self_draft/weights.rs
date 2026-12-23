@@ -726,10 +726,16 @@ fn per_slot_recurrent_bytes(
     for node in &graph.nodes {
         let node_elems = match node.op {
             TensorOp::Conv { .. } => get(node.inputs[0])?,
-            TensorOp::Delta { .. } => get(node.inputs[0])?
-                .checked_add(get(node.inputs[1])?)
-                .and_then(|n| n.checked_add(get(node.inputs[2])?))
-                .ok_or_else(|| Error::invalid("self-draft delta staging overflow"))?,
+            TensorOp::Delta { .. } => {
+                let (a, b, c) = (
+                    get(node.inputs[0])?,
+                    get(node.inputs[1])?,
+                    get(node.inputs[2])?,
+                );
+                a.checked_add(b)
+                    .and_then(|n| n.checked_add(c))
+                    .ok_or_else(|| Error::invalid("self-draft delta staging overflow"))?
+            }
             _ => continue,
         };
         total = total
