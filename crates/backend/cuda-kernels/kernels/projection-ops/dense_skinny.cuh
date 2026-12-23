@@ -19,7 +19,9 @@ constexpr int SKINNY_VECTOR = 4;
 // `out[rows, outputs] = x[rows, cols] * w[outputs, cols]^T` with exact F32 inputs and F32
 // accumulation. Requires `outputs <= SKINNY_MAX_OUTPUTS`, `cols % 4 == 0`, a 16-byte aligned
 // `x` and an 8-byte aligned `w`. Grid: `ceil(rows / SKINNY_ROWS)` blocks of `SKINNY_THREADS`.
-extern "C" __global__ void __launch_bounds__(SKINNY_THREADS) proj_dense_bf16_skinny(
+// Two resident blocks per SM bound the registers the unrolled reads may hold, which keeps every
+// toolkit from spilling while wide prompt batches still overlap blocks.
+extern "C" __global__ void __launch_bounds__(SKINNY_THREADS, 2) proj_dense_bf16_skinny(
     float* __restrict__ out,
     const float* __restrict__ x,
     const __nv_bfloat16* __restrict__ w,
