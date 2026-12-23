@@ -106,6 +106,24 @@ impl Variant {
             &[]
         }
     }
+
+    /// Whether this variant is its architecture's settled choice: it runs wherever its numerics
+    /// hold, without having to win a timing search.
+    #[must_use]
+    pub const fn settled(self) -> bool {
+        matches!(self, Self::FlashInferFa3)
+    }
+
+    /// The candidates a load-time search measures on `architecture`: the settled one alone where
+    /// there is one, otherwise every candidate.
+    #[must_use]
+    pub fn contenders(architecture: &str) -> &'static [Self] {
+        let candidates = Self::candidates(architecture);
+        match candidates {
+            [first, ..] if first.settled() => &candidates[..1],
+            _ => candidates,
+        }
+    }
 }
 
 #[must_use]

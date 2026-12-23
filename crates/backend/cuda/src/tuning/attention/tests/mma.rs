@@ -216,3 +216,28 @@ fn stored_history_cases_read_as_shared_cases() -> Result<()> {
     assert!(accepted(&case));
     Ok(())
 }
+
+/// An entry whose only trial is `variant`, twice as slow as the baseline.
+fn slower(architecture: &str, variant: Variant) -> Entry {
+    let mut entry = entry_for(architecture, 256);
+    entry.selected = Choice::Mma { variant };
+    entry.trials[0].variant = variant;
+    let trial = &mut entry.trials[0];
+    for case in trial.forward.iter_mut().chain(&mut trial.reverse) {
+        case.cold.candidate_ms.fill(2.0);
+        case.warm.candidate_ms.fill(2.0);
+    }
+    entry
+}
+
+#[test]
+fn hopper_keeps_fa3_on_numerics_alone() {
+    let mut fa3 = slower("sm_90", Variant::FlashInferFa3);
+    assert!(fa3.valid());
+    fa3.trials[0].max_f64_error = f64::INFINITY;
+    assert!(!fa3.valid());
+    // A record from a search over other variants does not stand in for the settled choice.
+    assert!(!slower("sm_90", Variant::FlashInfer).valid());
+    // Elsewhere a variant that loses the timing is still refused.
+    assert!(!slower("sm_120", Variant::FlashInfer).valid());
+}
