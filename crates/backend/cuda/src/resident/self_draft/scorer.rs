@@ -104,6 +104,16 @@ impl TreeScorerScratch {
     }
 }
 
+/// Input buffers for one learned tree-scoring and best-first selection pass.
+#[derive(Clone, Copy)]
+#[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
+pub struct TreeScorerInputs<'a> {
+    pub hidden: Buffer<'a, f32>,
+    pub log_probs: Buffer<'a, f32>,
+    pub ids: Buffer<'a, i32>,
+    pub root: Buffer<'a, i32>,
+}
+
 /// Records one learned tree-scoring and best-first selection pass into a CUDA graph.
 #[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
 pub struct TreeScorer;
@@ -120,10 +130,7 @@ impl TreeScorer {
         recording: &Recording<'_>,
         weights: &TreeScorerWeights,
         scratch: &TreeScorerScratch,
-        hidden: Buffer<'_, f32>,
-        log_probs: Buffer<'_, f32>,
-        ids: Buffer<'_, i32>,
-        root: Buffer<'_, i32>,
+        inputs: TreeScorerInputs<'_>,
     ) -> Result<()> {
         let cfg = weights.config;
         if cfg != scratch.config {
@@ -139,8 +146,8 @@ impl TreeScorer {
             DraftTreeRmsTail {
                 norm_out: buffer(&scratch.norm)?,
                 none_out: buffer(&scratch.none_log)?,
-                hidden,
-                log_probs,
+                hidden: inputs.hidden,
+                log_probs: inputs.log_probs,
                 depth,
                 hidden_dim: cfg.hidden_input_dim,
                 candidates: cfg.candidates,
@@ -185,13 +192,26 @@ impl TreeScorer {
                 columns: proj_rank,
             },
         )?;
+        Self::record_lattice_and_build(device, recording, weights, scratch, inputs)
+    }
+
+    fn record_lattice_and_build(
+        device: &CudaDevice,
+        recording: &Recording<'_>,
+        weights: &TreeScorerWeights,
+        scratch: &TreeScorerScratch,
+        inputs: TreeScorerInputs<'_>,
+    ) -> Result<()> {
+        let cfg = weights.config;
+        let draft = &device.kernels().draft;
+        let depth = cfg.depth;
         draft.tree_score_lattice(
             recording,
             DraftTreeScoreLattice {
                 out: buffer(&scratch.lattice_scores)?,
-                ids,
-                log_probs,
-                root,
+                ids: inputs.ids,
+                log_probs: inputs.log_probs,
+                root: inputs.root,
                 none_log: buffer(&scratch.none_log)?,
                 hp: buffer(&scratch.hp)?,
                 mixed: buffer(&scratch.mixed)?,
@@ -212,7 +232,7 @@ impl TreeScorer {
                 gh_w: buffer(&weights.gh_w)?,
                 depth,
                 candidates: cfg.candidates,
-                proj_rank,
+                proj_rank: cfg.proj_rank,
                 mlp_hidden: cfg.mlp_hidden,
                 hidden_feats_dim: cfg.hidden_features,
             },
@@ -235,8 +255,8 @@ impl TreeScorer {
                 out_depths: buffer(&scratch.out_depths)?,
                 srank: buffer(&scratch.sorted_ranks)?,
                 sscore: buffer(&scratch.sorted_scores)?,
-                ids,
-                seed: root,
+                ids: inputs.ids,
+                seed: inputs.root,
                 rows: depth,
                 candidates: cfg.candidates,
                 budget: cfg.tree_budget(),
