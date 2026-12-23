@@ -1,5 +1,5 @@
 use crate::aot::kernels;
-use crate::aot::runtime::{Allocation, Device, bf16};
+use crate::aot::runtime::{Allocation, Device, bf16, f8e4m3fn};
 use crate::contract::draft::{
     DraftCandBase, DraftCausalWalk, DraftFactorScores, DraftGatedMsg, DraftGatherExactPred,
     DraftL2ScaleNorm, DraftPlainRmsNorm, DraftPreparePred, DraftPrepareRead, DraftProjection,
@@ -884,7 +884,7 @@ fn check_factor_scores(device: &Device, d_raw: &Allocation<f32>, raw_input: Vec<
                 raw_rms: d_row_rms.buffer(),
                 pre_final: d_raw.buffer(),
                 norm_w: d_norm_w.buffer(),
-                lm_head: d_lm.bf16_buffer(),
+                lm_head: DraftWeight::Dense(d_lm.bf16_buffer()),
                 candidates: d_cands.buffer(),
                 slots: SLOTS,
                 block: BLOCK,
@@ -964,4 +964,97 @@ fn fatbin_dspine_prepare_read_and_factor_scores_parity() {
         "prepare_read_normed",
     );
     check_factor_scores(&device, &d_raw, ref_raw);
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_dspine_cand_base_fp8_matches_reference() {
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let draft = &kernels(0).draft;
+    let step_rows = SLOTS * STEPS;
+    let exact_rows = step_rows * TOP_K;
+    // Simple exact E4M3FN byte values: 0x38 = 1.0, 0x40 = 2.0, 0x30 = 0.5, 0xB8 = -1.0.
+    let fp8_lut: [(u8, f32); 4] = [(0x38, 1.0), (0x40, 2.0), (0x30, 0.5), (0xB8, -1.0)];
+    let lm_codes: Vec<f8e4m3fn> = (0..VOCAB * HIDDEN)
+        .map(|i| f8e4m3fn::from_bits(fp8_lut[(i * 7 + 3) % fp8_lut.len()].0))
+        .collect();
+    let lm_f32: Vec<f32> = (0..VOCAB * HIDDEN)
+        .map(|i| fp8_lut[(i * 7 + 3) % fp8_lut.len()].1)
+        .collect();
+    let scales: Vec<f32> = (0..VOCAB)
+        .map(|v| idx_f32(v % 5).mul_add(0.125, 0.5))
+        .collect();
+    let norm_w: Vec<f32> = (0..HIDDEN)
+        .map(|h| idx_f32(h % 7).mul_add(0.1, 0.5))
+        .collect();
+    let pre_final: Vec<f32> = (0..SLOTS * BLOCK * HIDDEN)
+        .map(|i| idx_f32(i % 9).mul_add(0.1, -0.4))
+        .collect();
+    let candidates: Vec<i32> = (0..SLOTS * BLOCK * TOP_K)
+        .map(|i| i32::try_from((i * 5 + 1) % VOCAB).expect("vocab idx"))
+        .collect();
+
+    let d_lm = device.upload(lm_codes).expect("lm fp8");
+    let d_scales = device.upload(scales.clone()).expect("scales");
+    let d_norm_w = device.upload(norm_w.clone()).expect("nw");
+    let d_pre = device.upload(pre_final.clone()).expect("pre");
+    let d_cands = device.upload(candidates.clone()).expect("cands");
+    let d_cand_norm = device.zeros::<f32>(exact_rows * HIDDEN).expect("cand_norm");
+    let d_base = device.zeros::<f32>(exact_rows).expect("base");
+    let d_sq = device.zeros::<f32>(step_rows).expect("sq");
+    let d_rms = device.zeros::<f32>(step_rows).expect("rms");
+
+    run_graph(&device, |rec| {
+        draft.cand_base(
+            rec,
+            DraftCandBase {
+                head_cand_norm: d_cand_norm.buffer(),
+                base_scores: d_base.buffer(),
+                raw_sq: d_sq.buffer(),
+                raw_rms: d_rms.buffer(),
+                pre_final: d_pre.buffer(),
+                norm_w: d_norm_w.buffer(),
+                lm_head: DraftWeight::Fp8 {
+                    weight: d_lm.buffer(),
+                    scales: d_scales.buffer(),
+                },
+                candidates: d_cands.buffer(),
+                slots: SLOTS,
+                block: BLOCK,
+                top_k: TOP_K,
+                hidden: HIDDEN,
+            },
+        )
+    })
+    .expect("cand_base fp8");
+
+    let mut want_norm = vec![0.0f32; exact_rows * HIDDEN];
+    let mut want_base = vec![0.0f32; exact_rows];
+    for row in 0..exact_rows {
+        let step_idx = row / TOP_K;
+        let ck = row % TOP_K;
+        let s = step_idx / STEPS;
+        let st = step_idx % STEPS;
+        let pre_row = s * BLOCK + st + 1;
+        let cid = usize::try_from(candidates[pre_row * TOP_K + ck]).expect("cid");
+        let mut dot = 0.0f32;
+        for h in 0..HIDDEN {
+            let v = lm_f32[cid * HIDDEN + h] * scales[cid] * norm_w[h];
+            want_norm[row * HIDDEN + h] = v;
+            dot = pre_final[pre_row * HIDDEN + h].mul_add(v, dot);
+        }
+        want_base[row] = dot;
+    }
+    assert_close(
+        &device.read(&d_cand_norm).expect("read norm"),
+        &want_norm,
+        TOL,
+        "cand_base_fp8_norm",
+    );
+    assert_close(
+        &device.read(&d_base).expect("read base"),
+        &want_base,
+        TOL,
+        "cand_base_fp8_scores",
+    );
 }

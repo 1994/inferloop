@@ -283,7 +283,7 @@ pub struct DraftCandBase<'a> {
     pub raw_rms: Buffer<'a, f32>,
     pub pre_final: Buffer<'a, f32>,
     pub norm_w: Buffer<'a, f32>,
-    pub lm_head: Buffer<'a, Bf16>,
+    pub lm_head: DraftWeight<'a>,
     pub candidates: Buffer<'a, i32>,
     pub slots: usize,
     pub block: usize,

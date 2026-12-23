@@ -4,6 +4,7 @@ use super::attention::record_stacked_draft;
 use super::core_module::{
     CoreEntries, ModuleCache, core_entries, idx, load_cached, record_3d, record_kernel, u32_of,
 };
+use super::driver::Function;
 use super::runtime::Argument;
 use super::stream_residual::draft_select_walk;
 use crate::contract::attention::stacked_mma_serves;
@@ -51,7 +52,7 @@ const ENTRIES: [&str; 15] = [
     "draft_top_partial",
 ];
 
-const EXTRA_ENTRIES: [&str; 13] = [
+const EXTRA_ENTRIES: [&str; 14] = [
     "draft_top_finish",
     "draft_select_walk",
     "draft_l2_scale_norm",
@@ -64,11 +65,12 @@ const EXTRA_ENTRIES: [&str; 13] = [
     "draft_spine_walk",
     "draft_spine_prepare_read",
     "draft_spine_cand_base",
+    "draft_spine_cand_base_fp8",
     "draft_spine_factor_scores",
 ];
 
 fn draft_entries(ordinal: usize) -> Result<Arc<CoreEntries>> {
-    static ALL_ENTRIES: [&str; 28] = [
+    static ALL_ENTRIES: [&str; 29] = [
         ENTRIES[0],
         ENTRIES[1],
         ENTRIES[2],
@@ -97,6 +99,7 @@ fn draft_entries(ordinal: usize) -> Result<Arc<CoreEntries>> {
         EXTRA_ENTRIES[10],
         EXTRA_ENTRIES[11],
         EXTRA_ENTRIES[12],
+        EXTRA_ENTRIES[13],
     ];
     static LOADED: ModuleCache = OnceLock::new();
     load_cached(&LOADED, ordinal, "draft-ops", DRAFT_FATBIN, &ALL_ENTRIES)
@@ -105,6 +108,62 @@ fn draft_entries(ordinal: usize) -> Result<Arc<CoreEntries>> {
 /// Preload `draft-ops` fatbin entries on `ordinal` outside stream capture.
 pub(super) fn preload(ordinal: usize) {
     let _ = draft_entries(ordinal);
+}
+
+fn cand_base_head<'a>(
+    recording: &Recording<'_>,
+    entries: &'a CoreEntries,
+    lm_head: DraftWeight<'_>,
+    hidden: usize,
+    args: &mut Vec<Argument>,
+) -> Result<&'a Arc<Function>> {
+    match lm_head {
+        DraftWeight::Dense(weight) => {
+            if weight.is_empty() || !weight.len().is_multiple_of(hidden) {
+                return Err(Error::invalid("draft cand_base lm_head geometry invalid"));
+            }
+            recording.retain(weight);
+            args.push(Argument::buffer(weight));
+            entries.function("draft_spine_cand_base")
+        }
+        DraftWeight::Fp8 { weight, scales } => {
+            if weight.is_empty() || !weight.len().is_multiple_of(hidden) {
+                return Err(Error::invalid("draft cand_base lm_head geometry invalid"));
+            }
+            let vocab = weight.len() / hidden;
+            let _ = scales.require("draft cand_base lm_head scales", vocab)?;
+            recording.retain(weight);
+            recording.retain(scales);
+            args.push(Argument::buffer(weight));
+            args.push(Argument::buffer(scales));
+            entries.function("draft_spine_cand_base_fp8")
+        }
+        DraftWeight::Fp8Block {
+            weight,
+            scales,
+            scale_columns,
+        } => {
+            if scale_columns == 0
+                || !hidden.is_multiple_of(scale_columns)
+                || weight.is_empty()
+                || !weight.len().is_multiple_of(hidden)
+            {
+                return Err(Error::invalid(
+                    "draft cand_base FP8 block lm_head geometry invalid",
+                ));
+            }
+            let vocab = weight.len() / hidden;
+            let _ = scales.require(
+                "draft cand_base lm_head block scales",
+                vocab * scale_columns,
+            )?;
+            recording.retain(weight);
+            recording.retain(scales);
+            args.push(Argument::buffer(weight));
+            args.push(Argument::buffer(scales));
+            entries.function("draft_spine_cand_base_fp8")
+        }
+    }
 }
 
 /// Block-draft kernels backed by `draft-ops.fatbin`, `core-ops.fatbin`, and `hyper-ops.fatbin`.
@@ -1192,13 +1251,7 @@ impl Draft for FatbinDraft {
     }
 
     fn cand_base(&self, recording: &Recording<'_>, op: DraftCandBase<'_>) -> Result<()> {
-        if op.slots == 0
-            || op.block < 2
-            || op.top_k == 0
-            || op.hidden == 0
-            || op.lm_head.is_empty()
-            || !op.lm_head.len().is_multiple_of(op.hidden)
-        {
+        if op.slots == 0 || op.block < 2 || op.top_k == 0 || op.hidden == 0 {
             return Err(Error::invalid("draft cand_base geometry invalid"));
         }
         let step_rows = op.slots * (op.block - 1);
@@ -1224,30 +1277,39 @@ impl Draft for FatbinDraft {
         recording.retain(op.raw_rms);
         recording.retain(op.pre_final);
         recording.retain(op.norm_w);
-        recording.retain(op.lm_head);
         recording.retain(op.candidates);
         let entries = draft_entries(self.ordinal)?;
-        let function = entries.function("draft_spine_cand_base")?;
+        let mut args = vec![
+            Argument::buffer(op.head_cand_norm),
+            Argument::buffer(op.base_scores),
+            Argument::buffer(op.raw_sq),
+            Argument::buffer(op.raw_rms),
+            Argument::buffer(op.pre_final),
+            Argument::buffer(op.norm_w),
+        ];
+        let function = cand_base_head(recording, &entries, op.lm_head, op.hidden, &mut args)?;
+        let scale_columns = match op.lm_head {
+            DraftWeight::Dense(_) => None,
+            DraftWeight::Fp8 { .. } => Some(0),
+            DraftWeight::Fp8Block { scale_columns, .. } => Some(idx(scale_columns)?),
+        };
+        args.extend([
+            Argument::buffer(op.candidates),
+            Argument::I32(idx(op.slots)?),
+            Argument::I32(idx(op.block)?),
+            Argument::I32(idx(op.top_k)?),
+            Argument::I32(idx(op.hidden)?),
+        ]);
+        if let Some(cols) = scale_columns {
+            args.push(Argument::I32(cols));
+        }
         record_3d(
             recording,
             function,
             (u32_of(rows)?, 1, 1),
             THREADS,
             false,
-            vec![
-                Argument::buffer(op.head_cand_norm),
-                Argument::buffer(op.base_scores),
-                Argument::buffer(op.raw_sq),
-                Argument::buffer(op.raw_rms),
-                Argument::buffer(op.pre_final),
-                Argument::buffer(op.norm_w),
-                Argument::buffer(op.lm_head),
-                Argument::buffer(op.candidates),
-                Argument::I32(idx(op.slots)?),
-                Argument::I32(idx(op.block)?),
-                Argument::I32(idx(op.top_k)?),
-                Argument::I32(idx(op.hidden)?),
-            ],
+            args,
         )
     }
 

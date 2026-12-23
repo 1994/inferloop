@@ -177,9 +177,9 @@ impl DraftWeights {
             }
         };
         let (embedding, head) = shared_target(&source.package.graph, target)?;
-        if geometry.spine.is_some() && head.dense().is_none() {
+        if geometry.spine.is_some() && head.draft_weight().is_err() {
             return Err(Error::unsupported(
-                "spine-draft requires a dense BF16 target lm_head",
+                "spine-draft requires a BF16 or FP8 target lm_head",
             ));
         }
         Ok(Self {

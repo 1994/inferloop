@@ -433,10 +433,7 @@ pub(super) fn record_candidates(
     let g = weights.geometry;
     let candidates = buffer(&w.candidates)?;
     let scores = buffer(&ds_bufs.scores)?;
-    let lm_head = weights
-        .head
-        .dense()
-        .ok_or_else(|| Error::unsupported("spine-draft requires a dense BF16 target lm_head"))?;
+    let lm_head = weights.head.draft_weight()?;
 
     r.draft
         .cand_base(
@@ -448,7 +445,7 @@ pub(super) fn record_candidates(
                 raw_rms: buffer(&ds_bufs.raw_rms)?,
                 pre_final: buffer(&ds_bufs.final_pre)?,
                 norm_w: buffer(&weights.norm)?,
-                lm_head: buffer(lm_head.allocation())?,
+                lm_head,
                 candidates,
                 slots: w.slots,
                 block: g.block,

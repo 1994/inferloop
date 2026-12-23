@@ -92,6 +92,71 @@ __global__ void draft_spine_cand_base(
     }
 }
 
+__global__ void draft_spine_cand_base_fp8(
+    float* __restrict__ head_cand_norm,
+    float* __restrict__ base_scores,
+    float* __restrict__ raw_sq,
+    float* __restrict__ raw_rms,
+    const float* __restrict__ pre_final,
+    const float* __restrict__ norm_w,
+    const uint8_t* __restrict__ lm_head_fp8,
+    const float* __restrict__ scales,
+    const int* __restrict__ candidates,
+    int slots,
+    int block,
+    int top_k,
+    int hidden,
+    int scale_columns) {
+    constexpr float kFltMin = 1.17549435e-38f;
+    __shared__ float s_sum[WARPS_PER_BLOCK];
+
+    const int steps = block - 1;
+    const int total_rows = slots * steps * top_k;
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= total_rows) {
+        return;
+    }
+    const int tid = static_cast<int>(threadIdx.x);
+    const int step_idx = row / top_k;
+    const int ck = row % top_k;
+    const int s = step_idx / steps;
+    const int st = step_idx % steps;
+    const int pre_row = s * block + st + 1;
+    const int64_t pre_base = static_cast<int64_t>(pre_row) * hidden;
+    const int64_t out_base = static_cast<int64_t>(row) * hidden;
+    const int cid = candidates[static_cast<int64_t>(pre_row) * top_k + ck];
+    const int64_t lm_base = static_cast<int64_t>(cid) * hidden;
+    const int block_cols = (scale_columns > 0) ? (hidden / scale_columns) : hidden;
+    const float channel_scale = (scale_columns > 0) ? 1.0f : scales[cid];
+
+    float base_acc = 0.0f;
+    float sq_acc = 0.0f;
+    for (int h = tid; h < hidden; h += BLOCK_THREADS) {
+        const float p = pre_final[pre_base + h];
+        const float scale = (scale_columns > 0)
+            ? scales[static_cast<int64_t>(cid) * scale_columns + (h / block_cols)]
+            : channel_scale;
+        const float v = infer_cuda::fp8_e4m3_to_f32(lm_head_fp8[lm_base + h]) * scale * norm_w[h];
+        head_cand_norm[out_base + h] = v;
+        base_acc += p * v;
+        if (ck == 0) {
+            sq_acc += p * p;
+        }
+    }
+    const float base_total = block_sum(base_acc, s_sum);
+    if (tid == 0) {
+        base_scores[row] = base_total;
+    }
+    if (ck == 0) {
+        const float sq_total = block_sum(sq_acc, s_sum);
+        if (tid == 0) {
+            const float safe_sq = fmaxf(sq_total, 0.0f);
+            raw_sq[step_idx] = safe_sq;
+            raw_rms[step_idx] = sqrtf(fmaxf(safe_sq / static_cast<float>(hidden), kFltMin));
+        }
+    }
+}
+
 __global__ void draft_spine_factor_scores(
     float* __restrict__ scores,
     const float* __restrict__ base_scores,
