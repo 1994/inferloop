@@ -839,12 +839,11 @@ impl Support {
     /// Select and execute a zero-workspace algorithm before any Scope starts capture.
     /// Metadata is cached by full M/N/K, independently of checkpoint weight identity.
     pub(crate) fn prepare(&mut self, gemm: Gemm<'_>) -> Result<bool> {
-        let configs = self.prepare_candidates(gemm)?;
-        let Some(config) = configs.first() else {
+        let Some(config) = self.prepare_default(gemm)? else {
             return Ok(false);
         };
         let shape = gemm.shape()?;
-        if let Some(prepared) = self.algorithms.get(&(shape, *config)).cloned() {
+        if let Some(prepared) = self.algorithms.get(&(shape, config)).cloned() {
             self.prepared.insert(shape, prepared);
             return Ok(true);
         }
