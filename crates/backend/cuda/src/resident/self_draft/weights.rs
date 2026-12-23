@@ -365,39 +365,52 @@ impl TreeScorerWeights {
             (&w_vec, &wv, &wu),
         )?;
         let mut total_bytes = 0_u64;
-        let mut add = |n: u64| -> Result<()> {
-            total_bytes = total_bytes
+        let add = |total: &mut u64, n: u64| -> Result<()> {
+            *total = total
                 .checked_add(n)
                 .ok_or_else(|| Error::invalid("tree scorer byte total overflow"))?;
             Ok(())
         };
-        let mut up_bf16 = |name: &str| -> Result<Allocation<bf16>> {
-            let (alloc, n) = upload_bf16(device, package, require_head(spec, name)?)?;
-            add(n)?;
-            Ok(alloc)
-        };
-        let mut up_f32 = |name: &str| -> Result<Allocation<f32>> {
-            let (alloc, n) = upload_f32(device, package, require_head(spec, name)?)?;
-            add(n)?;
-            Ok(alloc)
-        };
-        let w_hidden = up_bf16("Wh.weight")?;
-        let m_weight = up_bf16("M.weight")?;
-        let w_mix = up_bf16("Wm.weight")?;
-        let mlp0_w = up_f32("mlp.0.weight")?;
-        let mlp0_b = up_f32("mlp.0.bias")?;
-        let mlp2_w = up_f32("mlp.2.weight")?;
-        let mlp2_b = up_f32("mlp.2.bias")?;
-        let q_rank = up_f32("q.weight")?;
-        let log_a = up_f32("log_a")?;
-        let t_bias = up_f32("T")?;
-        let eq_w = up_f32("eq")?;
-        let bn_w = up_f32("bn")?;
-        let g_w = up_f32("g")?;
-        let gh_w = up_f32("gh")?;
-        add(checked_mul_u64(unary_h.len(), size_of::<f32>())?)?;
-        add(checked_mul_u64(child_h.len(), size_of::<f32>())?)?;
-        add(checked_mul_u64(parent_h.len(), size_of::<f32>())?)?;
+        let (w_hidden, n) = upload_bf16(device, package, require_head(spec, "Wh.weight")?)?;
+        add(&mut total_bytes, n)?;
+        let (m_weight, n) = upload_bf16(device, package, require_head(spec, "M.weight")?)?;
+        add(&mut total_bytes, n)?;
+        let (w_mix, n) = upload_bf16(device, package, require_head(spec, "Wm.weight")?)?;
+        add(&mut total_bytes, n)?;
+        let (mlp0_w, n) = upload_f32(device, package, require_head(spec, "mlp.0.weight")?)?;
+        add(&mut total_bytes, n)?;
+        let (mlp0_b, n) = upload_f32(device, package, require_head(spec, "mlp.0.bias")?)?;
+        add(&mut total_bytes, n)?;
+        let (mlp2_w, n) = upload_f32(device, package, require_head(spec, "mlp.2.weight")?)?;
+        add(&mut total_bytes, n)?;
+        let (mlp2_b, n) = upload_f32(device, package, require_head(spec, "mlp.2.bias")?)?;
+        add(&mut total_bytes, n)?;
+        let (q_rank, n) = upload_f32(device, package, require_head(spec, "q.weight")?)?;
+        add(&mut total_bytes, n)?;
+        let (log_a, n) = upload_f32(device, package, require_head(spec, "log_a")?)?;
+        add(&mut total_bytes, n)?;
+        let (t_bias, n) = upload_f32(device, package, require_head(spec, "T")?)?;
+        add(&mut total_bytes, n)?;
+        let (eq_w, n) = upload_f32(device, package, require_head(spec, "eq")?)?;
+        add(&mut total_bytes, n)?;
+        let (bn_w, n) = upload_f32(device, package, require_head(spec, "bn")?)?;
+        add(&mut total_bytes, n)?;
+        let (gain_w, n) = upload_f32(device, package, require_head(spec, "g")?)?;
+        add(&mut total_bytes, n)?;
+        let (gate_w, n) = upload_f32(device, package, require_head(spec, "gh")?)?;
+        add(&mut total_bytes, n)?;
+        add(
+            &mut total_bytes,
+            checked_mul_u64(unary_h.len(), size_of::<f32>())?,
+        )?;
+        add(
+            &mut total_bytes,
+            checked_mul_u64(child_h.len(), size_of::<f32>())?,
+        )?;
+        add(
+            &mut total_bytes,
+            checked_mul_u64(parent_h.len(), size_of::<f32>())?,
+        )?;
         let rt = device.runtime();
         let unary = rt.upload(unary_h)?;
         let child = rt.upload(child_h)?;
@@ -417,8 +430,8 @@ impl TreeScorerWeights {
             t_bias,
             eq_w,
             bn_w,
-            g_w,
-            gh_w,
+            g_w: gain_w,
+            gh_w: gate_w,
             unary,
             child,
             parent,
