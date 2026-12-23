@@ -7,7 +7,7 @@
 | Rust | `cargo fmt --all --check` 与 `make check-rust` |
 | 仅文档 | 本地链接、`git diff --check`、`python3 tools/check/layout.py` |
 | 工具 / 依赖 / MSRV / Linux | 对应的 `make check-tools`、`check-security`、`check-msrv` 或 `check-linux` |
-| CUDA | `make test-cuda-hosted`；设备行为用 `make test-cuda` |
+| CUDA | `make test-cuda-hosted`；设备行为用 `make test-cuda`；cuTile 源码用 `make check-cuda-tile` |
 | Metal | 设备行为用 `make test-metal` |
 | Attention 数值与性能 | `make check-attention`（需要参考资产与硬件） |
 
@@ -49,17 +49,19 @@ make bench            # 隔离的 CPU 分配计数（别名 check-cpu），见 2
 make test-metal       # Metal 实机验收（仅 macOS，别名 check-metal）
 make test-cuda-hosted # CUDA 编译、lint 与 CPU 侧测试：需 Toolkit 头文件，不需 GPU
 make check-cuda-tile  # 可选 cuTile 源码的编译与 lint，按需运行，不参与其他门禁
-make test-cuda        # CUDA 实机 kernel 验收（需 Toolkit、GPU 与 tileiras，别名 check-cuda）
+make test-cuda        # CUDA 实机 kernel 验收（需 Toolkit 与 GPU，别名 check-cuda）
 make check-attention  # 自研 Attention 对 Candle 基线：数值与性能不达标均非零退出
 make check-linux      # Linux 原生放置测试
 make check-linux-numa # Linux NUMA 硬件验收，见 Linux 指南
 ```
 
-`check-rust` 对 CUDA crate 的无 feature 版本只检查编译隔离：整个库被排除，
-该入口报告 `compiled`，不声称执行了 CUDA 测试。纯主机用例也随 CUDA 库启用，
-在 `test-cuda-hosted` 中执行。需要 Toolkit 的部分分成两半：`test-cuda-hosted` 用 CUDA 13.2 开发头文件编译、lint 全部 target 并运行 CPU 侧测试，因此托管 CI 可以运行，也是唯一会编译 cuda-gated `#[cfg(test)]` 模块的门禁；`test-cuda` 追加设备验收（`cuda-kernels` 示例与需 GPU 的用例）。可选的 cuTile 源码默认不构建，因此不卡合并；修改它或它与默认运行时共用的接口时运行 `check-cuda-tile`。缺少 GPU 或相应 syscall 权限时，硬件门禁明确失败，不会跳过。
+`check-rust` 对无 feature 的 CUDA crate 只检查编译隔离，报告 `compiled`，不声称执行了 CUDA 测试。
+`test-cuda-hosted` 用 CUDA Toolkit 编译、lint 默认 fatbin 构建并运行 CPU 侧测试，不需要 GPU，
+是合并门禁中唯一编译 CUDA 门控的 `#[cfg(test)]` 模块的入口；`test-cuda` 追加设备验收（`cuda-kernels`
+示例）。缺少 GPU 或 syscall 权限时，硬件门禁明确失败，不会跳过。
 
-`check-rust` 对无 feature 的 CUDA crate 只检查编译隔离，报告 `compiled`，不声称执行了 CUDA 测试。`test-cuda-hosted` 用 CUDA 开发头文件编译、lint 全部 target 并运行 CPU 侧测试，不需要 GPU，是唯一会编译 CUDA 门控的 `#[cfg(test)]` 模块的门禁；`test-cuda` 追加设备验收。缺少 GPU 或 syscall 权限时，硬件门禁明确失败，不会跳过。
+cuTile 源码是可选构建，默认不编译，因此不卡合并。修改它，或修改它与默认构建共用的运行时接口时，
+运行 `make check-cuda-tile`；该入口额外需要 libclang，也是唯一编译 `cuda-tile` 门控代码与测试的入口。
 
 ## 26.3 迭代与发布分级
 

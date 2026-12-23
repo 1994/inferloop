@@ -142,9 +142,18 @@ secrets_checks() {
     fi
 }
 
-# bindgen cannot find the host C standard headers by itself, and the path is host-specific.
-# `package.py::native_env` performs the same discovery for packaging; the gate repeats it in shell
-# so `make test-cuda-hosted` also works from a plain developer shell, not only through packaging.
+# Headless CUDA half. Needs the Toolkit to compile the fatbins, but never opens a device,
+# so it runs on a hosted runner. This is the only required check that compiles the cuda-gated
+# `#[cfg(test)]` modules: without it a test-only break stays invisible to every other gate.
+cuda_hosted_lint_checks() {
+    cargo clippy --locked -p infer-backend-cuda -p infer-cli \
+        --features infer-backend-cuda/cuda,infer-cli/cuda --all-targets -- -D warnings
+    RUSTDOCFLAGS="-D warnings" cargo doc --locked -p infer-backend-cuda --features cuda --no-deps
+    cargo clippy --locked -p infer-cuda-kernels --features fatbin --all-targets -- -D warnings
+}
+
+# bindgen, which only the cuTile build uses, cannot find the host C standard headers by itself, and
+# the path is host-specific.
 cuda_bindgen_env() {
     include=$(gcc -print-file-name=include 2>/dev/null || true)
     if [ -n "$include" ] && [ -f "$include/stddef.h" ]; then
@@ -158,17 +167,6 @@ cuda_bindgen_env() {
     fi
 }
 
-# Headless CUDA half. Needs the Toolkit headers and libclang to compile, but never opens a device,
-# so it runs on a hosted runner. This is the only check that compiles the cuda-gated `#[cfg(test)]`
-# modules: without it a test-only break stays invisible to every other gate.
-cuda_hosted_lint_checks() {
-    cuda_bindgen_env
-    cargo clippy --locked -p infer-backend-cuda -p infer-cli \
-        --features infer-backend-cuda/cuda,infer-cli/cuda --all-targets -- -D warnings
-    RUSTDOCFLAGS="-D warnings" cargo doc --locked -p infer-backend-cuda --features cuda --no-deps
-    cargo clippy --locked -p infer-cuda-kernels --features fatbin --all-targets -- -D warnings
-}
-
 # The opt-in cuTile kernel source, which no default build compiles. Run it when changing that
 # source or the runtime interface it shares with the fatbin build; it gates no pull request.
 cuda_tile_checks() {
@@ -178,7 +176,6 @@ cuda_tile_checks() {
 }
 
 cuda_hosted_test_checks() {
-    cuda_bindgen_env
     # Release optimization and assertions, reporting what it collected. The suite branches on
     # `cfg!(debug_assertions)` where the two differ; `hosted-test` keeps them and skips LTO.
     python3 tools/check/test-report.py --entry cuda -- \
@@ -196,9 +193,8 @@ cuda_hosted_checks() {
     cuda_hosted_test_checks
 }
 
-# Device acceptance. Requires a driver plus a `tileiras` that supports the installed device.
+# Device acceptance. Requires a driver and a device the fatbins cover.
 cuda_device_checks() {
-    cuda_bindgen_env
     cargo run --locked --release -p infer-backend-cuda --features cuda --example cuda-kernels
 }
 

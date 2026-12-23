@@ -17,16 +17,17 @@
 
 ## 构建与运行
 
-需要 Linux、Rust、CUDA Toolkit 开发头文件、libclang 及标准 C 头文件；执行还需要 NVIDIA driver 与支持目标设备的 `tileiras`。打包 CI 使用 CUDA 13.2 开发头文件，本地设备验证使用 CUDA 13.4。构建通过不代表目标硬件与 JIT 工具链已验收。
+需要 Linux、Rust 与 CUDA Toolkit（含 `nvcc`）；执行只需要 NVIDIA driver。打包 CI 使用 CUDA 13.2 开发头文件，本地设备验证使用 CUDA 13.4。构建通过不代表目标硬件已验收。
 
 ```sh
 export CUDA_TOOLKIT_PATH=/path/to/cuda
 cargo build --locked --release -p infer-cli --features cuda
 make test-cuda-hosted   # 编译、Clippy、Rustdoc 与 CPU 侧测试；不需要 GPU
 make test-cuda          # 追加 GPU kernel 验收
+make check-cuda-tile    # 可选 cuTile 源码的编译与 Clippy，按需运行
 ```
 
-bindgen 找不到 C 标准头时，将实际主机 include 路径传给 `BINDGEN_EXTRA_CLANG_ARGS`，例如 `-isystem /path/to/gcc/include`；该路径不能照搬其他机器。默认 CLI 不启用 CUDA feature，普通 hosted Rust 门禁不需要 Toolkit；需要 Toolkit 的固定检查集中在 `make test-cuda-hosted`。
+可选的 `cuda-tile` 构建还需要 libclang 与支持目标设备的 `tileiras`。bindgen 找不到 C 标准头时，将实际主机 include 路径传给 `BINDGEN_EXTRA_CLANG_ARGS`，例如 `-isystem /path/to/gcc/include`；该路径不能照搬其他机器。默认 CLI 不启用 CUDA feature，普通 hosted Rust 门禁不需要 Toolkit；需要 Toolkit 的固定检查集中在 `make test-cuda-hosted`。
 
 ## 条件编译边界
 
@@ -118,7 +119,7 @@ kernel 的 K 累积顺序相同。
 | `make check-attention` | 独立 F64 oracle 与 Candle 数值/性能门禁 |
 | `cuda-resident-check` / `cuda-provider-check` | 驻留执行图、加载与 provider 回归 |
 | `cuda-model-smoke` | 完整模型诊断与 MTP 对照 |
-| `cuda-mma-probe` / `cuda-mlp-check --pdl` | lowering 与可选 PDL 能力探针 |
+| `cuda-mma-probe` / `cuda-mlp-check --pdl` | lowering 与可选 PDL 能力探针；`cuda-mma-probe` 需改用 `--no-default-features --features cuda-tile` 构建 |
 
 示例先通过 `cargo build --locked --release -p infer-backend-cuda --features cuda --example <name>` 构建，再通过 `tools/bench/safe-run.sh` 执行。数值与性能测量规范见 [CUDA 性能指南](../../../docs/performance/cuda-tuning.md)。
 
