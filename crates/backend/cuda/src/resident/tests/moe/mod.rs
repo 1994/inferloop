@@ -69,6 +69,39 @@ fn routing_matches_independent_reference() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// With fewer finite scores than ranks, later ranks still name distinct experts, lowest ID
+/// first among the `-inf` scores (the reference rejects non-finite scores, so this checks IDs).
+#[test]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
+fn routing_names_distinct_experts_past_the_finite_scores() -> Result<(), Box<dyn Error>> {
+    CudaDevice::enable_kernel_cache()?;
+    let device = CudaDevice::new(0)?;
+    let scores = vec![f32::NEG_INFINITY, 1.0, f32::NEG_INFINITY, f32::NEG_INFINITY];
+    let active = scores.len();
+    let x = device.upload(scores.clone(), &[1, scores.len()])?;
+    let output = kernels::route(
+        api::zeros::<f32>(&[1, 2 * active]).partition([1, 1]),
+        &x,
+        f32::NEG_INFINITY,
+    )
+    .generics(vec![
+        scores.len().to_string(),
+        scores.len().next_power_of_two().to_string(),
+        active.to_string(),
+        "1".to_owned(),
+    ])
+    .first()
+    .unpartition()
+    .sync_on(device.stream())?;
+    let actual = device.read_borrowed(&output)?;
+    assert_eq!(
+        &actual[..active],
+        &[1.0, 0.0, 2.0, 3.0],
+        "routed experts {actual:?}"
+    );
+    Ok(())
+}
+
 #[test]
 #[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn selected_dense_experts_match_reference() -> Result<(), Box<dyn Error>> {

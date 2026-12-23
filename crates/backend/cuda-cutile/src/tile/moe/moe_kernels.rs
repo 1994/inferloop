@@ -21,10 +21,21 @@ pub mod kernels {
             .partition(shape![1, B])
             .load([pid.0, 0i32])
             .reshape(shape![B]);
-        let mut remaining = select(
-            lt_tile(ids, EXPERTS.broadcast(shape![B])),
-            raw,
+        let real = lt_tile(ids, EXPERTS.broadcast(shape![B]));
+        let masked = select(real, raw, excluded.broadcast(shape![B]));
+        // NaN orders as `excluded`; `eq_tile` is false only for NaN against itself.
+        let remaining = select(
+            eq_tile(masked, masked),
+            masked,
             excluded.broadcast(shape![B]),
+        );
+        // 1 marks an expert no earlier rank picked, so every rank names a distinct expert even
+        // among `excluded` scores: the expert-major kernels bound one expert's pairs by the
+        // token count.
+        let mut open = select(
+            real,
+            1.0f32.broadcast(shape![B]),
+            0.0f32.broadcast(shape![B]),
         );
         let maximum: Tile<f32, { [] }> = reduce_max(remaining, 0i32);
         let probabilities = exp(remaining - maximum.reshape(shape![1]).broadcast(shape![B]));
@@ -33,12 +44,15 @@ pub mod kernels {
         let mut probability = 0.0f32;
         let mut selected_total = 0.0f32;
         for rank in 0i32..A {
-            let best: Tile<f32, { [] }> = reduce_max(remaining, 0i32);
-            let candidates = select(
-                eq_tile(remaining, best.reshape(shape![1]).broadcast(shape![B])),
+            let is_open = eq_tile(open, 1.0f32.broadcast(shape![B]));
+            let live = select(is_open, remaining, excluded.broadcast(shape![B]));
+            let best: Tile<f32, { [] }> = reduce_max(live, 0i32);
+            let tied = select(
+                eq_tile(live, best.reshape(shape![1]).broadcast(shape![B])),
                 0.0f32.broadcast(shape![B]) - indices,
                 excluded.broadcast(shape![B]),
             );
+            let candidates = select(is_open, tied, excluded.broadcast(shape![B]));
             let negative_id: Tile<f32, { [] }> = reduce_max(candidates, 0i32);
             let negative: f32 = tile_to_scalar(negative_id);
             let expert = 0.0f32 - negative;
@@ -48,10 +62,10 @@ pub mod kernels {
                 probability = p;
             }
             selected_total = selected_total + p;
-            remaining = select(
+            open = select(
                 eq_tile(indices, expert.broadcast(shape![B])),
-                excluded.broadcast(shape![B]),
-                remaining,
+                0.0f32.broadcast(shape![B]),
+                open,
             );
         }
         if pid.1 < A {

@@ -528,6 +528,88 @@ fn fatbin_moe_ops() {
     verify_moe_fp8_block(&device, &d_x, &d_routes, &x_host, &got_routes, &plan);
 }
 
+/// Route scores where few or no experts are finite: one finite score, all `-inf`, NaN mixed with
+/// finite, and finite with ties.
+fn degenerate_route_scores(experts: usize) -> Vec<f32> {
+    let mut scores = vec![f32::NEG_INFINITY; 4 * experts];
+    scores[3] = 1.0;
+    for (expert, score) in scores[2 * experts..3 * experts].iter_mut().enumerate() {
+        *score = if expert % 3 == 0 {
+            f32::NAN
+        } else {
+            idx_f32(expert % 5)
+        };
+    }
+    for (expert, score) in scores[3 * experts..].iter_mut().enumerate() {
+        *score = idx_f32(expert % 7);
+    }
+    scores
+}
+
+/// Every rank of a route names a distinct expert, whatever the scores, through the top-k kernel
+/// (64 experts) and the general fallback (600); a finite row picks the highest scores, lowest
+/// expert first on ties; more active than experts is rejected.
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_route_names_distinct_experts_for_any_scores() {
+    const ACTIVE: usize = 8;
+    const ROWS: usize = 4;
+    const EXPERTS_BY_KERNEL: [usize; 2] = [64, 600];
+
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let moe = &kernels(0).moe;
+    for experts in EXPERTS_BY_KERNEL {
+        let d_scores = device
+            .upload(degenerate_route_scores(experts))
+            .expect("scores");
+        let d_routes = device.zeros::<f32>(ROWS * ACTIVE * 2).expect("routes");
+        let plan = RoutePlan {
+            experts,
+            active: ACTIVE,
+            normalize: true,
+        };
+        run_graph(&device, |rec| {
+            moe.route(rec, &plan, d_routes.buffer(), d_scores.buffer())
+        })
+        .expect("route");
+        let routes = device.read(&d_routes).expect("read routes");
+        for row in 0..ROWS {
+            let ids: Vec<f32> = routes[row * ACTIVE * 2..row * ACTIVE * 2 + ACTIVE].to_vec();
+            for (rank, id) in ids.iter().enumerate() {
+                assert!(
+                    id.fract() == 0.0 && *id >= 0.0 && *id < idx_f32(experts),
+                    "{experts} experts row {row} rank {rank}: id {id}"
+                );
+                assert!(
+                    !ids[..rank].contains(id),
+                    "{experts} experts row {row}: expert {id} routed twice in {ids:?}"
+                );
+            }
+        }
+        // Row 3 scores `expert % 7`: experts scoring 6 come first, lowest id first.
+        let finite = &routes[3 * ACTIVE * 2..3 * ACTIVE * 2 + ACTIVE];
+        let expected: Vec<f32> = [6usize, 13, 20, 27, 34, 41, 48, 55]
+            .iter()
+            .map(|&id| idx_f32(id))
+            .collect();
+        assert_eq!(finite, expected.as_slice(), "{experts} experts finite row");
+    }
+    let d_scores = device.zeros::<f32>(4).expect("few scores");
+    let d_routes = device.zeros::<f32>(ACTIVE * 2).expect("routes");
+    let too_many = RoutePlan {
+        experts: 4,
+        active: ACTIVE,
+        normalize: true,
+    };
+    let result = run_graph(&device, |rec| {
+        moe.route(rec, &too_many, d_routes.buffer(), d_scores.buffer())
+    });
+    assert!(
+        result.is_err(),
+        "more active experts than experts must be rejected"
+    );
+}
+
 #[test]
 #[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_dense_experts_match_reference() {

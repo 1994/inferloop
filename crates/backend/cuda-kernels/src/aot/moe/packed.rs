@@ -354,6 +354,10 @@ pub(super) fn experts(
     } else {
         tokens
     };
+    // The kernels walk a launch's `tokens * active` routed entries with `int` indices.
+    span.checked_mul(active)
+        .ok_or_else(|| Error::invalid("expert routed pairs overflow"))
+        .and_then(index)?;
     let x_width = if routed_input { active } else { 1 } * input;
     for first in (0..tokens).step_by(span) {
         let count = span.min(tokens - first);

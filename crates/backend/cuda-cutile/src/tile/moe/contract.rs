@@ -78,6 +78,10 @@ impl Moe for TileMoe {
             .checked_mul(2)
             .filter(|&n| n > 0)
             .ok_or_else(|| Error::invalid("route active count"))?;
+        // Each rank names a distinct expert, so a token cannot route to more than all of them.
+        if plan.active > plan.experts {
+            return Err(Error::invalid("route active count exceeds experts"));
+        }
         if plan.experts == 0 || !out.len().is_multiple_of(per_row) {
             return Err(Error::invalid("route output shape"));
         }
@@ -122,6 +126,10 @@ impl Moe for TileMoe {
             .checked_mul(2)
             .filter(|&n| n > 0)
             .ok_or_else(|| Error::invalid("route active count"))?;
+        // Each rank names a distinct expert, so a token cannot route to more than all of them.
+        if plan.active > plan.experts {
+            return Err(Error::invalid("route active count exceeds experts"));
+        }
         if plan.experts == 0 || !out.len().is_multiple_of(per_row) {
             return Err(Error::invalid("route output shape"));
         }
