@@ -263,7 +263,7 @@ fn adaptive_speculation_contract_holds_across_heterogeneous_device_timing_profil
     let mut observed_spans = Vec::new();
     for _ in 0..6 {
         for _ in 0..16 {
-            if ctrl.should_propose(1) {
+            if ctrl.should_propose() {
                 ctrl.observe(4, 0);
             }
             if ctrl.in_cooldown() {
@@ -271,7 +271,7 @@ fn adaptive_speculation_contract_holds_across_heterogeneous_device_timing_profil
             }
         }
         let mut span = 0_u32;
-        while !ctrl.should_propose(1) {
+        while !ctrl.should_propose() {
             span += 1;
         }
         observed_spans.push(span);
@@ -281,7 +281,7 @@ fn adaptive_speculation_contract_holds_across_heterogeneous_device_timing_profil
     // Prefix restore resets cooldown state back to optimistic initial probing.
     ctrl.reset();
     assert!(!ctrl.in_cooldown());
-    assert!(ctrl.should_propose(1));
+    assert!(ctrl.should_propose());
 
     // Batch depth scaling must be monotonically non-increasing and never drop below 1 when max >= 1.
     let mut prev = AdaptiveSpeculation::batch_depth(8, 1);

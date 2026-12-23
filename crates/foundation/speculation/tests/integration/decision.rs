@@ -2,8 +2,9 @@ use infer_core::{ErrorCode, RequestId, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask, Sampling};
 use infer_sampling::sampling_uniform;
 use infer_speculation::{
-    AdaptiveSpeculation, LaneDecision, ProposalGate, StepTimingCalibrator, TargetChoices,
-    TargetDecisions, Timeline, Verdict, decide, verification_uniforms,
+    AdaptiveSpeculation, LaneDecision, ProposalGate, SharedProposal, StepTimingCalibrator,
+    TargetChoices, TargetDecisions, Timeline, Verdict, decide, settle_shared,
+    verification_uniforms,
 };
 use std::cell::RefCell;
 
@@ -302,16 +303,16 @@ fn adaptive_speculation_cools_down_on_low_yield_and_recovers_on_good_probe() -> 
     assert!(AdaptiveSpeculation::from_step_timings(0.0, 4.0).is_err());
     let mut ctrl = AdaptiveSpeculation::from_step_timings(6.0, 4.0)?;
     assert!((ctrl.breakeven_accepted() - 0.5).abs() < 1e-12);
-    assert!(ctrl.should_propose(1));
+    assert!(ctrl.should_propose());
     // Sustained high acceptance never enters cooldown.
     for _ in 0..8 {
-        assert!(ctrl.should_propose(1));
+        assert!(ctrl.should_propose());
         ctrl.observe(4, 2);
         assert!(!ctrl.in_cooldown());
     }
     // Consecutive zero-acceptance steps eventually drive EWMA below break-even and trigger cooldown.
     for _ in 0..12 {
-        if ctrl.should_propose(1) {
+        if ctrl.should_propose() {
             ctrl.observe(4, 0);
         }
         if ctrl.in_cooldown() {
@@ -320,14 +321,14 @@ fn adaptive_speculation_cools_down_on_low_yield_and_recovers_on_good_probe() -> 
     }
     assert!(ctrl.in_cooldown());
     let mut skipped = 0;
-    while !ctrl.should_propose(1) {
+    while !ctrl.should_propose() {
         skipped += 1;
     }
     assert_eq!(skipped, 4);
     // A good probe immediately clears cooldown and resets backoff span.
     ctrl.observe(4, 3);
     assert!(!ctrl.in_cooldown());
-    assert!(ctrl.should_propose(1));
+    assert!(ctrl.should_propose());
     assert_eq!(AdaptiveSpeculation::batch_depth(7, 1), 7);
     assert_eq!(AdaptiveSpeculation::batch_depth(7, 2), 7);
     assert_eq!(AdaptiveSpeculation::batch_depth(7, 4), 3);
@@ -632,8 +633,7 @@ fn verification_streams_are_separate_from_each_other_and_from_draws() {
     assert_eq!(verification_uniforms(3, 7, 9), (acceptance, correction));
 }
 
-#[test]
-fn a_shared_step_keeps_proposing_through_cooldown() -> Result<()> {
+fn low_yield_controller() -> Result<AdaptiveSpeculation> {
     let mut ctrl = AdaptiveSpeculation::from_step_timings(6.0, 4.0)?;
     for _ in 0..12 {
         if ctrl.in_cooldown() {
@@ -642,12 +642,47 @@ fn a_shared_step_keeps_proposing_through_cooldown() -> Result<()> {
         ctrl.observe(4, 0);
     }
     assert!(ctrl.in_cooldown());
-    // The pause still runs down while the other sequences of the step keep it proposing.
-    let mut proposed = 0;
-    while ctrl.in_cooldown() {
-        assert!(ctrl.should_propose(2));
-        proposed += 1;
+    Ok(ctrl)
+}
+
+fn pause_length(ctrl: &mut AdaptiveSpeculation) -> usize {
+    let mut paused = 0;
+    while !ctrl.should_propose() {
+        paused += 1;
     }
-    assert!(proposed > 0);
+    paused
+}
+
+#[test]
+fn misses_in_shared_steps_do_not_extend_a_running_pause() -> Result<()> {
+    let alone = pause_length(&mut low_yield_controller()?);
+    let mut ctrl = low_yield_controller()?;
+    for _ in 1..alone {
+        assert!(!ctrl.should_propose());
+        ctrl.observe(4, 0);
+    }
+    assert_eq!(pause_length(&mut ctrl), 1);
+    // A good shared step ends the pause at once.
+    let mut ctrl = low_yield_controller()?;
+    assert!(!ctrl.should_propose());
+    ctrl.observe(4, 4);
+    assert!(ctrl.should_propose());
     Ok(())
+}
+
+#[test]
+fn paused_sequences_ride_along_without_deepening_a_shared_pass() {
+    let settle = |rows: &[(usize, bool)]| {
+        let mut proposals: Vec<_> = rows
+            .iter()
+            .map(|&(candidates, paused)| SharedProposal { candidates, paused })
+            .collect();
+        settle_shared(&mut proposals);
+        proposals.iter().map(|p| p.candidates).collect::<Vec<_>>()
+    };
+    assert_eq!(settle(&[(7, false), (7, true)]), [7, 7]);
+    assert_eq!(settle(&[(2, false), (7, true), (1, true)]), [2, 2, 1]);
+    assert_eq!(settle(&[(7, true), (7, true)]), [0, 0]);
+    assert_eq!(settle(&[(0, false), (7, true)]), [0, 0]);
+    assert_eq!(settle(&[]), Vec::<usize>::new());
 }

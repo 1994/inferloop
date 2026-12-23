@@ -90,19 +90,14 @@ impl AdaptiveSpeculation {
         Self::new(breakeven)
     }
 
-    /// Whether this sequence should propose speculative candidates on a decode step it shares
-    /// with `sequences` decoding sequences, itself included.
+    /// Whether this sequence should propose speculative candidates on the current decode step.
     ///
-    /// Cooldown pauses only a sequence that decodes alone, where it saves the draft and the
-    /// wider verification. A batched step runs both for the whole batch, so a paused sequence
-    /// would give up its candidates and save nothing.
-    ///
-    /// Decrements the cooldown counter while cooling down; when it reaches zero the next call
+    /// Decrements the cooldown counter while paused; when cooldown reaches zero the next call
     /// returns `true` to probe whether acceptance has recovered.
-    pub const fn should_propose(&mut self, sequences: usize) -> bool {
+    pub const fn should_propose(&mut self) -> bool {
         if self.cooldown_remaining > 0 {
             self.cooldown_remaining -= 1;
-            return sequences > 1;
+            return false;
         }
         true
     }
@@ -127,6 +122,10 @@ impl AdaptiveSpeculation {
             return;
         }
         self.low_streak = self.low_streak.saturating_add(1);
+        // A paused sequence that rode along in a shared step leaves its running pause unchanged.
+        if self.cooldown_remaining > 0 {
+            return;
+        }
         if self.low_streak >= LOW_STREAK_TRIGGER && self.ewma_accepted < self.breakeven_accepted {
             self.cooldown_remaining = self.cooldown_span;
             self.cooldown_span = self
@@ -249,5 +248,31 @@ impl StepTimingCalibrator {
             return None;
         }
         Some((self.speculative_us / self.plain_us - 1.0).clamp(0.0, MAX_DERIVED_BREAKEVEN))
+    }
+}
+
+/// What one sequence brings to a draft pass it shares with the rest of its batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SharedProposal {
+    /// Candidates the sequence has room for.
+    pub candidates: usize,
+    /// Whether [`AdaptiveSpeculation::should_propose`] pauses the sequence on this step.
+    pub paused: bool,
+}
+
+/// Settle how many candidates each sequence of a shared draft pass proposes.
+///
+/// The pass costs the same for the whole batch, so a paused sequence proposes along with the
+/// others, but never deeper than the deepest sequence that is not paused: it must not lengthen
+/// the pass. When every sequence is paused nothing is proposed and the pass is skipped.
+pub fn settle_shared(proposals: &mut [SharedProposal]) {
+    let depth = proposals
+        .iter()
+        .filter(|proposal| !proposal.paused)
+        .map(|proposal| proposal.candidates)
+        .max()
+        .unwrap_or(0);
+    for proposal in proposals.iter_mut().filter(|proposal| proposal.paused) {
+        proposal.candidates = proposal.candidates.min(depth);
     }
 }
