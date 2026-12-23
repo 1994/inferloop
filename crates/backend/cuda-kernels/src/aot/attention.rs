@@ -9,7 +9,8 @@ use crate::contract::attention::{
     DenseBuffers, DensePlan, GROUPED_ROWS, KvBuffers, KvCache, LanesAppendPlan, LanesDecodePlan,
     Partials, PooledAppendBuffers, PooledDecodeBuffers, PooledPlan, PrefillAppendPlan,
     PrefillDecodePlan, RaggedAppendBf16Buffers, RaggedAppendBuffers, RaggedAppendPlan,
-    STACKED_LANE_ROWS, STACKED_ROWS, SplitDecodePlan, VERIFY_LANES, VerifyDecodeBf16Buffers,
+    STACKED_LANE_ROWS, STACKED_ROWS, SplitDecodePlan, TreeDecodeBf16Buffers, TreeDecodeBuffers,
+    TreeDecodePlan, TreeKvCompactBuffers, TreeKvCompactPlan, VERIFY_LANES, VerifyDecodeBf16Buffers,
     VerifyDecodeBuffers, kv_row_len, stacks_lanes,
 };
 use crate::contract::buffer::{Bf16, Buffer};
@@ -42,6 +43,8 @@ const MAX_SPLIT_CTA_WARPS: usize = 16;
 const POOLED_BLOCK_SIZE: usize = 32;
 const META_STRIDE: usize = 4;
 const MAX_DIM: usize = CANONICAL_MAX_HEAD_DIM;
+const TREE_MAX_NODES: usize = 32;
+const NVFP4_BLOCK_ELEMENTS: usize = 16;
 
 const FMT_F32: i32 = 0;
 const FMT_FP8: i32 = 1;
@@ -49,7 +52,7 @@ const FMT_F16: i32 = 2;
 const FMT_BF16: i32 = 3;
 const FMT_NVFP4: i32 = 4;
 
-const KV_ENTRIES: [&str; 22] = [
+const KV_ENTRIES: [&str; 27] = [
     "attn_append",
     "attn_append_bf16",
     "attn_append_prefill",
@@ -72,6 +75,11 @@ const KV_ENTRIES: [&str; 22] = [
     "attn_append_ragged_bf16_nvfp4",
     "attn_decode_paged_nvfp4",
     "attn_decode_paged_bf16_nvfp4",
+    "attn_tree_decode",
+    "attn_tree_decode_bf16",
+    "attn_tree_decode_nvfp4",
+    "attn_tree_decode_bf16_nvfp4",
+    "attn_kv_compact_tree",
 ];
 
 const SPLIT_ENTRIES: [&str; 19] = [
@@ -115,7 +123,7 @@ const STACKED_ENTRIES: [&str; 14] = [
 
 /// Each kernel that reads or writes cache pages and its NVFP4 entry: the same parameters,
 /// compiled for NVFP4 pages alone so the other encodings keep their registers and shared memory.
-const NVFP4_ENTRIES: [(&str, &str); 18] = [
+const NVFP4_ENTRIES: [(&str, &str); 20] = [
     ("attn_append", "attn_append_nvfp4"),
     ("attn_append_bf16", "attn_append_bf16_nvfp4"),
     ("attn_append_prefill", "attn_append_prefill_nvfp4"),
@@ -146,6 +154,8 @@ const NVFP4_ENTRIES: [(&str, &str); 18] = [
     ),
     ("attn_append_pooled", "attn_append_pooled_nvfp4"),
     ("attn_pooled_partial", "attn_pooled_partial_nvfp4"),
+    ("attn_tree_decode", "attn_tree_decode_nvfp4"),
+    ("attn_tree_decode_bf16", "attn_tree_decode_bf16_nvfp4"),
 ];
 
 /// The entry of kernel `entry` for cache encoding `fmt`.
@@ -1348,6 +1358,131 @@ impl Attention for FatbinAttention {
         stacks_lanes(decode, table_group, per_lane, encoding)
     }
 
+    fn decode_tree(
+        &self,
+        recording: &Recording<'_>,
+        plan: TreeDecodePlan,
+        buffers: TreeDecodeBuffers<'_>,
+    ) -> Result<()> {
+        let rows = plan.slots * plan.nodes;
+        let elems = rows * plan.decode.heads * plan.decode.dim;
+        let _ = buffers.output.require("tree decode output", elems)?;
+        let _ = buffers.query.require("tree decode query", elems)?;
+        recording.retain(buffers.output);
+        recording.retain(buffers.query);
+        self.record_tree_decode(
+            recording,
+            "attn_tree_decode",
+            plan,
+            (
+                Argument::buffer(buffers.output),
+                Argument::buffer(buffers.query),
+            ),
+            buffers.cache,
+            (
+                buffers.table,
+                buffers.prefix_lens,
+                buffers.depths,
+                buffers.ancestor_masks,
+            ),
+        )
+    }
+
+    fn decode_tree_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: TreeDecodePlan,
+        buffers: TreeDecodeBf16Buffers<'_>,
+    ) -> Result<()> {
+        let rows = plan.slots * plan.nodes;
+        let elems = rows * plan.decode.heads * plan.decode.dim;
+        let _ = buffers.output.require("tree decode output", elems)?;
+        let _ = buffers.query.require("tree decode query", elems)?;
+        recording.retain(buffers.output);
+        recording.retain(buffers.query);
+        self.record_tree_decode(
+            recording,
+            "attn_tree_decode_bf16",
+            plan,
+            (
+                Argument::buffer(buffers.output),
+                Argument::buffer(buffers.query),
+            ),
+            buffers.cache,
+            (
+                buffers.table,
+                buffers.prefix_lens,
+                buffers.depths,
+                buffers.ancestor_masks,
+            ),
+        )
+    }
+
+    fn compact_tree_kv(
+        &self,
+        recording: &Recording<'_>,
+        plan: TreeKvCompactPlan,
+        buffers: TreeKvCompactBuffers<'_>,
+    ) -> Result<()> {
+        if plan.slots == 0
+            || plan.nodes == 0
+            || plan.nodes > TREE_MAX_NODES
+            || plan.kv_heads == 0
+            || plan.dim == 0
+            || plan.block == 0
+            || plan.table_cols == 0
+        {
+            return Err(Error::invalid("tree KV compact geometry invalid"));
+        }
+        let cache = buffers.cache;
+        if (cache.dim, cache.groups) != (plan.dim, plan.kv_heads) {
+            return Err(Error::invalid("tree KV compact cache geometry mismatch"));
+        }
+        let row_bytes = tree_kv_row_bytes(cache.buffers.encoding(), plan.dim)?;
+        let (keys, values, _, capacity) = retain_kv(recording, cache)?;
+        let rows = plan.slots * plan.nodes;
+        let _ = buffers
+            .table
+            .require("tree compact table", plan.slots * plan.table_cols)?;
+        let _ = buffers
+            .prefix_lens
+            .require("tree compact prefix_lens", plan.slots)?;
+        let _ = buffers
+            .accepted_path
+            .require("tree compact accepted_path", rows)?;
+        let _ = buffers
+            .accepted_len
+            .require("tree compact accepted_len", plan.slots)?;
+        recording.retain(buffers.table);
+        recording.retain(buffers.prefix_lens);
+        recording.retain(buffers.accepted_path);
+        recording.retain(buffers.accepted_len);
+        let entries = attention_entries(self.ordinal)?;
+        let func = entries.function("attn_kv_compact_tree")?;
+        record_3d(
+            recording,
+            func,
+            (u32_of(plan.slots)?, u32_of(plan.kv_heads)?, 1),
+            THREADS,
+            false,
+            vec![
+                keys,
+                values,
+                Argument::buffer(buffers.table),
+                Argument::buffer(buffers.prefix_lens),
+                Argument::buffer(buffers.accepted_path),
+                Argument::buffer(buffers.accepted_len),
+                Argument::I32(idx(plan.slots)?),
+                Argument::I32(idx(plan.nodes)?),
+                Argument::I32(idx(plan.kv_heads)?),
+                Argument::I32(idx(capacity)?),
+                Argument::I32(idx(row_bytes)?),
+                Argument::I32(idx(plan.block)?),
+                Argument::I32(idx(plan.table_cols)?),
+            ],
+        )
+    }
+
     fn decode_lanes_bf16(
         &self,
         recording: &Recording<'_>,
@@ -1757,7 +1892,98 @@ pub(super) fn split_partial_launch_geometry(
     Ok((u32_of(lanes * heads)?, WARP_THREADS))
 }
 
+fn tree_kv_row_bytes(encoding: KvCacheEncoding, dim: usize) -> Result<usize> {
+    match encoding {
+        KvCacheEncoding::F32 => dim
+            .checked_mul(size_of::<f32>())
+            .ok_or_else(|| Error::invalid("tree KV row bytes overflow")),
+        KvCacheEncoding::F16 | KvCacheEncoding::Bf16 => dim
+            .checked_mul(size_of::<u16>())
+            .ok_or_else(|| Error::invalid("tree KV row bytes overflow")),
+        KvCacheEncoding::Fp8E4m3 => Ok(dim),
+        KvCacheEncoding::NvFp4 => {
+            if !dim.is_multiple_of(NVFP4_BLOCK_ELEMENTS) {
+                return Err(Error::invalid("NVFP4 tree KV dim must be a multiple of 16"));
+            }
+            Ok(dim / 2 + dim / NVFP4_BLOCK_ELEMENTS)
+        }
+        _ => Err(Error::unsupported("tree KV compact cache encoding")),
+    }
+}
+
 impl FatbinAttention {
+    fn record_tree_decode(
+        &self,
+        recording: &Recording<'_>,
+        entry: &'static str,
+        plan: TreeDecodePlan,
+        (output, query): (Argument, Argument),
+        cache: KvCache<'_>,
+        (table, prefix_lens, depths, ancestor_masks): (
+            Buffer<'_, i32>,
+            Buffer<'_, i32>,
+            Buffer<'_, i32>,
+            Buffer<'_, i32>,
+        ),
+    ) -> Result<()> {
+        let d = plan.decode;
+        if plan.slots == 0
+            || plan.nodes == 0
+            || plan.nodes > TREE_MAX_NODES
+            || d.heads == 0
+            || d.kv_heads == 0
+            || !d.heads.is_multiple_of(d.kv_heads)
+            || d.dim == 0
+            || d.dim > MAX_DIM
+            || d.block == 0
+            || plan.table_cols == 0
+            || (cache.dim, cache.groups) != (d.dim, d.kv_heads)
+        {
+            return Err(Error::invalid("tree decode geometry invalid"));
+        }
+        let rows = plan.slots * plan.nodes;
+        let _ = table.require("tree decode table", plan.slots * plan.table_cols)?;
+        let _ = prefix_lens.require("tree decode prefix_lens", plan.slots)?;
+        let _ = depths.require("tree decode depths", rows)?;
+        let _ = ancestor_masks.require("tree decode ancestor_masks", rows)?;
+        let (keys, values, fmt, capacity) = retain_kv(recording, cache)?;
+        recording.retain(table);
+        recording.retain(prefix_lens);
+        recording.retain(depths);
+        recording.retain(ancestor_masks);
+        let entries = attention_entries(self.ordinal)?;
+        let func = entries.function(for_format(entry, fmt)?)?;
+        record_3d(
+            recording,
+            func,
+            (u32_of(rows)?, u32_of(d.heads)?, 1),
+            WARP_THREADS,
+            false,
+            vec![
+                output,
+                query,
+                keys,
+                values,
+                Argument::buffer(table),
+                Argument::buffer(prefix_lens),
+                Argument::buffer(depths),
+                Argument::buffer(ancestor_masks),
+                Argument::I32(idx(plan.slots)?),
+                Argument::I32(idx(plan.nodes)?),
+                Argument::I32(idx(d.heads)?),
+                Argument::I32(idx(d.kv_heads)?),
+                Argument::I32(idx(d.dim)?),
+                Argument::I32(idx(capacity)?),
+                Argument::I32(d.window),
+                Argument::F32(cache.scales[0]),
+                Argument::F32(cache.scales[1]),
+                Argument::I32(idx(d.block)?),
+                Argument::I32(idx(plan.table_cols)?),
+                Argument::I32(fmt),
+            ],
+        )
+    }
+
     fn record_pooled_merge(
         recording: &Recording<'_>,
         entries: &CoreEntries,

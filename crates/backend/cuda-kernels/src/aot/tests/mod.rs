@@ -18,6 +18,8 @@ mod fatbin_sampling;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod fatbin_stacked;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
+mod fatbin_tree_attention;
+#[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod fatbin_tree_recurrent;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod fatbin_tree_scorer;

@@ -492,6 +492,60 @@ pub struct PooledPlan {
     pub batch: usize,
 }
 
+/// Geometry of a tree-structured or bidirectional-block paged attention launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TreeDecodePlan {
+    pub decode: DecodePlan,
+    pub slots: usize,
+    pub nodes: usize,
+    pub table_cols: usize,
+}
+
+/// F32 buffers of a tree/bidirectional paged attention launch.
+#[derive(Clone, Copy, Debug)]
+pub struct TreeDecodeBuffers<'a> {
+    pub output: Buffer<'a, f32>,
+    pub query: Buffer<'a, f32>,
+    pub cache: KvCache<'a>,
+    pub table: Buffer<'a, i32>,
+    pub prefix_lens: Buffer<'a, i32>,
+    pub depths: Buffer<'a, i32>,
+    pub ancestor_masks: Buffer<'a, i32>,
+}
+
+/// BF16 buffers of a tree/bidirectional paged attention launch.
+#[derive(Clone, Copy, Debug)]
+pub struct TreeDecodeBf16Buffers<'a> {
+    pub output: Buffer<'a, Bf16>,
+    pub query: Buffer<'a, Bf16>,
+    pub cache: KvCache<'a>,
+    pub table: Buffer<'a, i32>,
+    pub prefix_lens: Buffer<'a, i32>,
+    pub depths: Buffer<'a, i32>,
+    pub ancestor_masks: Buffer<'a, i32>,
+}
+
+/// Geometry of an in-place tree KV compaction launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TreeKvCompactPlan {
+    pub slots: usize,
+    pub nodes: usize,
+    pub kv_heads: usize,
+    pub dim: usize,
+    pub block: usize,
+    pub table_cols: usize,
+}
+
+/// Buffers of an in-place tree KV compaction launch.
+#[derive(Clone, Copy, Debug)]
+pub struct TreeKvCompactBuffers<'a> {
+    pub cache: KvCache<'a>,
+    pub table: Buffer<'a, i32>,
+    pub prefix_lens: Buffer<'a, i32>,
+    pub accepted_path: Buffer<'a, i32>,
+    pub accepted_len: Buffer<'a, i32>,
+}
+
 /// KV append and decode.
 ///
 /// Every method records and never waits. # Errors below: a buffer disagrees with the plan, or the
@@ -804,6 +858,45 @@ pub trait Attention: Send + Sync {
     ) -> Result<()> {
         let _ = (recording, plan, partials, buffers);
         Err(unsupported("Attention::decode_lanes_bf16"))
+    }
+
+    /// Tree-structured or bidirectional-block paged attention (F32 activations).
+    /// # Errors
+    /// See the trait.
+    fn decode_tree(
+        &self,
+        recording: &Recording<'_>,
+        plan: TreeDecodePlan,
+        buffers: TreeDecodeBuffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, plan, buffers);
+        Err(unsupported("Attention::decode_tree"))
+    }
+
+    /// Tree-structured or bidirectional-block paged attention (BF16 activations).
+    /// # Errors
+    /// See the trait.
+    fn decode_tree_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: TreeDecodePlan,
+        buffers: TreeDecodeBf16Buffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, plan, buffers);
+        Err(unsupported("Attention::decode_tree_bf16"))
+    }
+
+    /// Compact accepted tree branch KV rows in place across any supported cache encoding.
+    /// # Errors
+    /// See the trait.
+    fn compact_tree_kv(
+        &self,
+        recording: &Recording<'_>,
+        plan: TreeKvCompactPlan,
+        buffers: TreeKvCompactBuffers<'_>,
+    ) -> Result<()> {
+        let _ = (recording, plan, buffers);
+        Err(unsupported("Attention::compact_tree_kv"))
     }
 }
 

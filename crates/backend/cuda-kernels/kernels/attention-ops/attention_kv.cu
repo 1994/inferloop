@@ -22,3 +22,4 @@ using namespace attn_ops;
 #include "append_impl.cuh"
 #include "append_entries.cuh"
 #include "decode_paged.cuh"
+#include "tree_kv.cuh"
