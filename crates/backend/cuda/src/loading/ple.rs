@@ -165,16 +165,14 @@ impl RowWindow {
     /// Upload the table rows `indices` names and point each index at its row in the window.
     fn load(&mut self, device: &CudaDevice, indices: &mut [u32]) -> Result<()> {
         self.scratch.clear();
-        let mut next = 0u32;
-        for index in indices
+        let active = indices
             .iter_mut()
-            .filter(|index| **index != PLE_INACTIVE_ROW)
-        {
+            .filter(|index| **index != PLE_INACTIVE_ROW);
+        for (slot, index) in (0u32..).zip(active) {
             let row = usize::try_from(*index)
                 .map_err(|_| Error::invalid("PLE row index exceeds usize"))?;
             self.table.append_raw_row(row, &mut self.scratch)?;
-            *index = next;
-            next += 1;
+            *index = slot;
         }
         self.upload.copy_at(device, &self.device, 0, &self.scratch)
     }
@@ -199,7 +197,7 @@ struct HostPle {
 }
 
 enum PleStorage {
-    Device(DevicePle),
+    Device(Box<DevicePle>),
     Host(HostPle),
 }
 
@@ -255,7 +253,7 @@ impl PleUploader {
                     );
                     return Ok(Self {
                         ple,
-                        storage: PleStorage::Device(dev),
+                        storage: PleStorage::Device(Box::new(dev)),
                     });
                 }
                 Err(error) => {
@@ -271,7 +269,7 @@ impl PleUploader {
             }
         }
         let window = format.and_then(|format| {
-            DevicePle::window(device, &ple, table.clone(), format, (staging, rows))
+            DevicePle::window(device, &ple, &table, format, (staging, rows))
                 .inspect_err(|error| {
                     tracing::warn!(
                         target: "infer::load",
@@ -283,7 +281,7 @@ impl PleUploader {
         });
         let device_decode = window.is_some();
         let storage = match window {
-            Some(window) => PleStorage::Device(window),
+            Some(window) => PleStorage::Device(Box::new(window)),
             None => PleStorage::Host(HostPle::new(device, &ple, table, rows)?),
         };
         tracing::info!(
@@ -302,12 +300,11 @@ impl PleUploader {
     /// Active residency mode chosen at load time.
     #[cfg(test)]
     #[must_use]
-    pub const fn residency(&self) -> PleResidency {
+    pub fn residency(&self) -> PleResidency {
         match &self.storage {
-            PleStorage::Device(DevicePle {
-                source: RowSource::Resident,
-                ..
-            }) => PleResidency::Device,
+            PleStorage::Device(dev) if matches!(dev.source, RowSource::Resident) => {
+                PleResidency::Device
+            }
             PleStorage::Device(_) | PleStorage::Host(_) => PleResidency::HostMmap,
         }
     }
@@ -405,7 +402,7 @@ impl DevicePle {
     fn window(
         device: &CudaDevice,
         ple: &PleNgram,
-        table: PleHostTable,
+        table: &PleHostTable,
         format: PleGatherFormat,
         (staging, rows): (&Allocation<f32>, usize),
     ) -> Result<Self> {
@@ -430,7 +427,7 @@ impl DevicePle {
             device,
             ple,
             (window, source, head_rows),
-            (&table, format),
+            (table, format),
             (staging, rows),
         )
     }
