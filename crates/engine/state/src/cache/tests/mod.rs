@@ -358,3 +358,43 @@ fn tiered_publish_pinned_protects_until_follower_reuse_and_bounds_ring() {
     assert_eq!(wide.hot().pinned_count(), 8);
     assert!(wide.has_evictable_hot());
 }
+
+#[test]
+fn memory_pressure_reclaims_prefixes_held_for_followers() -> Result<(), infer_core::Error> {
+    struct KeepCold;
+    impl PrefixDemote<u32, u32> for KeepCold {
+        type Error = infer_core::Error;
+        fn demote(&mut self, _: &[u32], hot: u32) -> Result<Option<(u32, u64)>, Self::Error> {
+            Ok(Some((hot, 10)))
+        }
+    }
+
+    let mut tiered =
+        TieredPrefixCache::with_policy(b"pressure", 4, (200, 20), (200, 20), SnapshotScan)?;
+    let prefix = |idx: u32| vec![idx, idx + 1, idx + 2, idx + 3];
+    for idx in [10, 20, 30] {
+        let _ = tiered.publish_pinned_with(
+            PrefixSnapshot {
+                tokens: prefix(idx),
+                value: idx,
+                bytes: 10,
+            },
+            &mut KeepCold,
+        )?;
+    }
+    assert!(tiered.pin_hot(&prefix(30)));
+    assert_eq!(tiered.hot().pinned_count(), 3);
+
+    // Oldest first, each demoted so its follower can still restore it.
+    assert!(tiered.has_evictable_hot());
+    assert!(tiered.evict_hot_with(&mut KeepCold)?);
+    assert!(!tiered.hot().contains(&prefix(10)));
+    assert!(tiered.hot().contains(&prefix(20)));
+    assert!(tiered.cold().contains(&prefix(10)));
+    assert!(tiered.evict_hot_with(&mut KeepCold)?);
+    // An entry an active owner pins stays, and eviction ends instead of looping.
+    assert!(!tiered.evict_hot_with(&mut KeepCold)?);
+    assert!(tiered.hot().contains(&prefix(30)));
+    assert!(!tiered.has_evictable_hot());
+    Ok(())
+}
