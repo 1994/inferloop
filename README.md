@@ -114,7 +114,7 @@ Run `infer --help` for the full CLI reference and `infer doctor` to inspect dete
 
 | Component | Requirement |
 |---|---|
-| Linux / CUDA | NVIDIA GPU (Ampere `sm_80` or newer) + driver, and the cuTile JIT toolchain (`tileiras`) to run; CUDA Toolkit headers, C compiler, and `libclang` to build |
+| Linux / CUDA | NVIDIA GPU (Ampere `sm_80` or newer) + driver to run; CUDA Toolkit and a C++ compiler to build |
 | macOS / Metal | Metal-capable Apple Silicon / Apple GPU |
 | Rust | `1.99.1`, pinned by `rust-toolchain.toml` (MSRV `1.90`) |
 | Build helper | `make local-build` / `make check-env` require only Rust and the host GPU SDK (no Python or Zig); Python 3.12+ is only needed for `make check*` and packaging archives |
@@ -149,7 +149,6 @@ Model providers own topology, weight semantics, and draft graphs. The compiler l
 - Decoder GGUF runs on CUDA only (Qwen4-MoE, Qwen3-VL, Inkling 2); EmbeddingGemma 2 GGUF text runs on both CUDA and Metal (and CUDA image+text with a sibling `mmproj-*.gguf`). `Q2_K`, `Q3_K`, most `IQ` variants beyond `IQ4_NL`/`IQ4_XS` expert banks, and quantized (`Q8_0`/`Q4_0`) KV caches are not supported.
 - Inkling 2 serves text on CUDA only; its vision tower and MTP draft are not wired yet, and its custom operator PTX currently targets `sm_120`.
 - Media requests do not use prefix reuse or speculative decoding, and each prompt carries one media modality.
-- CUDA execution still depends on the cuTile JIT toolchain for operators not yet covered by precompiled PTX; ahead-of-time coverage continues to expand.
 - No CPU execution backend.
 
 ## Documentation

@@ -198,14 +198,13 @@ jobs:
             --output "$RUNNER_TEMP/cuda-keyring.deb"
           sudo dpkg -i "$RUNNER_TEMP/cuda-keyring.deb"
           bounded_apt update
-          packages=(cmake ninja-build libclang-dev cuda-cudart-dev-13-2 cuda-crt-13-2 cuda-driver-dev-13-2 libcurand-dev-13-2 cuda-nvcc-13-2)
+          packages=(cmake ninja-build cuda-cudart-dev-13-2 cuda-crt-13-2 cuda-driver-dev-13-2 libcurand-dev-13-2 cuda-nvcc-13-2)
           bounded_apt install --download-only --yes --no-install-recommends "${packages[@]}"
           sudo apt-get "${apt_options[@]}" install --yes --no-install-recommends "${packages[@]}"
           test -f /usr/local/cuda-13.2/include/crt/host_config.h
           echo 'CUDA_HOME=/usr/local/cuda-13.2' >> "$GITHUB_ENV"
-          # cuda-bindings generates bindings from cuda.h without a rerun-if-changed on the
-          # header; salt the cache with the installed toolkit package versions so an apt
-          # update at the same path cannot reuse bindings generated from older headers.
+          # Salt the cache with the installed toolkit package versions, so an apt update at the
+          # same path cannot reuse fatbins compiled by an older toolkit.
           echo "CUDA_TOOLKIT_CACHE_KEY=$(dpkg-query -W -f='${Package}=${Version}\n' cuda-cudart-dev-13-2 cuda-crt-13-2 cuda-driver-dev-13-2 libcurand-dev-13-2 cuda-nvcc-13-2 | sort | paste -sd, -)" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
@@ -305,14 +304,13 @@ jobs:
             --output "$RUNNER_TEMP/cuda-keyring.deb"
           sudo dpkg -i "$RUNNER_TEMP/cuda-keyring.deb"
           bounded_apt update
-          packages=(cmake ninja-build libclang-dev cuda-cudart-dev-13-2 cuda-crt-13-2 cuda-driver-dev-13-2 libcurand-dev-13-2 cuda-nvcc-13-2)
+          packages=(cmake ninja-build cuda-cudart-dev-13-2 cuda-crt-13-2 cuda-driver-dev-13-2 libcurand-dev-13-2 cuda-nvcc-13-2)
           bounded_apt install --download-only --yes --no-install-recommends "${packages[@]}"
           sudo apt-get "${apt_options[@]}" install --yes --no-install-recommends "${packages[@]}"
           test -f /usr/local/cuda-13.2/include/crt/host_config.h
           echo 'CUDA_HOME=/usr/local/cuda-13.2' >> "$GITHUB_ENV"
-          # cuda-bindings generates bindings from cuda.h without a rerun-if-changed on the
-          # header; salt the cache with the installed toolkit package versions so an apt
-          # update at the same path cannot reuse bindings generated from older headers.
+          # Salt the cache with the installed toolkit package versions, so an apt update at the
+          # same path cannot reuse fatbins compiled by an older toolkit.
           echo "CUDA_TOOLKIT_CACHE_KEY=$(dpkg-query -W -f='${Package}=${Version}\n' cuda-cudart-dev-13-2 cuda-crt-13-2 cuda-driver-dev-13-2 libcurand-dev-13-2 cuda-nvcc-13-2 | sort | paste -sd, -)" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
