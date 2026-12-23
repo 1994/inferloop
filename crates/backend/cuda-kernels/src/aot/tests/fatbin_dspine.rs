@@ -1015,7 +1015,7 @@ fn fatbin_dspine_cand_base_fp8_matches_reference() {
                 pre_final: d_pre.buffer(),
                 norm_w: d_norm_w.buffer(),
                 lm_head: DraftWeight::Fp8 {
-                    weight: d_lm.buffer(),
+                    weight: d_lm.operand(),
                     scales: d_scales.buffer(),
                 },
                 candidates: d_cands.buffer(),
