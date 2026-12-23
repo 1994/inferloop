@@ -188,6 +188,82 @@ pub struct FatbinDraft {
     ordinal: usize,
 }
 
+fn retain_lattice_buffers(
+    recording: &Recording<'_>,
+    op: DraftTreeScoreLattice<'_>,
+    (slots, mlp_in, mlp_out, lattice): (usize, usize, usize, usize),
+) -> Result<()> {
+    let _ = op.out.require("tree_score_lattice out", lattice)?;
+    let _ = op
+        .ids
+        .require("tree_score_lattice ids", op.depth * op.candidates)?;
+    let _ = op
+        .log_probs
+        .require("tree_score_lattice log_probs", op.depth * op.candidates)?;
+    let _ = op.root.require("tree_score_lattice root", 1)?;
+    let _ = op
+        .none_log
+        .require("tree_score_lattice none_log", op.depth)?;
+    let _ = op
+        .hp
+        .require("tree_score_lattice hp", op.depth * op.proj_rank)?;
+    let _ = op
+        .mixed
+        .require("tree_score_lattice mixed", op.depth * op.proj_rank)?;
+    let _ = op.hidden_feats.require(
+        "tree_score_lattice hidden_feats",
+        op.depth * op.hidden_feats_dim,
+    )?;
+    let _ = op
+        .mlp0_w
+        .require("tree_score_lattice mlp0_w", op.mlp_hidden * mlp_in)?;
+    let _ = op
+        .mlp0_b
+        .require("tree_score_lattice mlp0_b", op.mlp_hidden)?;
+    let _ = op
+        .mlp2_w
+        .require("tree_score_lattice mlp2_w", mlp_out * op.mlp_hidden)?;
+    let _ = op.mlp2_b.require("tree_score_lattice mlp2_b", mlp_out)?;
+    let _ = op.q_rank.require("tree_score_lattice q_rank", 2 * slots)?;
+    let _ = op.log_a.require("tree_score_lattice log_a", op.depth)?;
+    let _ = op.t_bias.require("tree_score_lattice t_bias", lattice)?;
+    let _ = op.eq_w.require("tree_score_lattice eq_w", op.depth)?;
+    let _ = op.bn_w.require("tree_score_lattice bn_w", op.depth)?;
+    let _ = op
+        .g_w
+        .require("tree_score_lattice g_w", op.depth * op.proj_rank)?;
+    let _ = op
+        .gh_w
+        .require("tree_score_lattice gh_w", op.depth * op.proj_rank)?;
+    for buf in [
+        op.out,
+        op.log_probs,
+        op.none_log,
+        op.hp,
+        op.mixed,
+        op.hidden_feats,
+        op.unary,
+        op.child_emb,
+        op.parent_emb,
+        op.mlp0_w,
+        op.mlp0_b,
+        op.mlp2_w,
+        op.mlp2_b,
+        op.q_rank,
+        op.log_a,
+        op.t_bias,
+        op.eq_w,
+        op.bn_w,
+        op.g_w,
+        op.gh_w,
+    ] {
+        recording.retain(buf);
+    }
+    recording.retain(op.ids);
+    recording.retain(op.root);
+    Ok(())
+}
+
 impl FatbinDraft {
     /// Build the block-draft launcher for `ordinal`.
     #[must_use]
@@ -1519,74 +1595,7 @@ impl Draft for FatbinDraft {
             ));
         }
         let lattice = op.depth * slots * op.candidates;
-        let _ = op.out.require("tree_score_lattice out", lattice)?;
-        let _ = op
-            .ids
-            .require("tree_score_lattice ids", op.depth * op.candidates)?;
-        let _ = op
-            .log_probs
-            .require("tree_score_lattice log_probs", op.depth * op.candidates)?;
-        let _ = op.root.require("tree_score_lattice root", 1)?;
-        let _ = op
-            .none_log
-            .require("tree_score_lattice none_log", op.depth)?;
-        let _ = op
-            .hp
-            .require("tree_score_lattice hp", op.depth * op.proj_rank)?;
-        let _ = op
-            .mixed
-            .require("tree_score_lattice mixed", op.depth * op.proj_rank)?;
-        let _ = op.hidden_feats.require(
-            "tree_score_lattice hidden_feats",
-            op.depth * op.hidden_feats_dim,
-        )?;
-        let _ = op
-            .mlp0_w
-            .require("tree_score_lattice mlp0_w", op.mlp_hidden * mlp_in)?;
-        let _ = op
-            .mlp0_b
-            .require("tree_score_lattice mlp0_b", op.mlp_hidden)?;
-        let _ = op
-            .mlp2_w
-            .require("tree_score_lattice mlp2_w", mlp_out * op.mlp_hidden)?;
-        let _ = op.mlp2_b.require("tree_score_lattice mlp2_b", mlp_out)?;
-        let _ = op.q_rank.require("tree_score_lattice q_rank", 2 * slots)?;
-        let _ = op.log_a.require("tree_score_lattice log_a", op.depth)?;
-        let _ = op.t_bias.require("tree_score_lattice t_bias", lattice)?;
-        let _ = op.eq_w.require("tree_score_lattice eq_w", op.depth)?;
-        let _ = op.bn_w.require("tree_score_lattice bn_w", op.depth)?;
-        let _ = op
-            .g_w
-            .require("tree_score_lattice g_w", op.depth * op.proj_rank)?;
-        let _ = op
-            .gh_w
-            .require("tree_score_lattice gh_w", op.depth * op.proj_rank)?;
-        for buf in [
-            op.out,
-            op.log_probs,
-            op.none_log,
-            op.hp,
-            op.mixed,
-            op.hidden_feats,
-            op.unary,
-            op.child_emb,
-            op.parent_emb,
-            op.mlp0_w,
-            op.mlp0_b,
-            op.mlp2_w,
-            op.mlp2_b,
-            op.q_rank,
-            op.log_a,
-            op.t_bias,
-            op.eq_w,
-            op.bn_w,
-            op.g_w,
-            op.gh_w,
-        ] {
-            recording.retain(buf);
-        }
-        recording.retain(op.ids);
-        recording.retain(op.root);
+        retain_lattice_buffers(recording, op, (slots, mlp_in, mlp_out, lattice))?;
         let entries = draft_entries(self.ordinal)?;
         let function = entries.function("draft_tree_score_lattice")?;
         LaunchSpec::new(

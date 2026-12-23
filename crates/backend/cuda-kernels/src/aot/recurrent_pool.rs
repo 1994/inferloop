@@ -711,7 +711,7 @@ impl RecurrentPool for FatbinRecurrentPool {
         plan: TreeConvPlan,
         buffers: TreeConvVerify<'_, f32>,
     ) -> Result<()> {
-        self.record_conv_tree_verify(recording, "rec_conv_tree_verify", plan, buffers)
+        self.record_conv_tree_verify(recording, "rec_conv_tree_verify", plan, &buffers)
     }
 
     fn conv_tree_verify_bf16(
@@ -720,7 +720,7 @@ impl RecurrentPool for FatbinRecurrentPool {
         plan: TreeConvPlan,
         buffers: TreeConvVerify<'_, Bf16>,
     ) -> Result<()> {
-        self.record_conv_tree_verify(recording, "rec_conv_tree_verify_bf16", plan, buffers)
+        self.record_conv_tree_verify(recording, "rec_conv_tree_verify_bf16", plan, &buffers)
     }
 
     fn conv_tree_commit(
@@ -729,7 +729,7 @@ impl RecurrentPool for FatbinRecurrentPool {
         plan: TreeConvPlan,
         buffers: TreeConvCommit<'_, f32>,
     ) -> Result<()> {
-        self.record_conv_tree_commit(recording, "rec_conv_tree_commit", plan, buffers)
+        self.record_conv_tree_commit(recording, "rec_conv_tree_commit", plan, &buffers)
     }
 
     fn conv_tree_commit_bf16(
@@ -738,7 +738,7 @@ impl RecurrentPool for FatbinRecurrentPool {
         plan: TreeConvPlan,
         buffers: TreeConvCommit<'_, Bf16>,
     ) -> Result<()> {
-        self.record_conv_tree_commit(recording, "rec_conv_tree_commit_bf16", plan, buffers)
+        self.record_conv_tree_commit(recording, "rec_conv_tree_commit_bf16", plan, &buffers)
     }
 
     fn delta_tree_verify(
@@ -747,7 +747,7 @@ impl RecurrentPool for FatbinRecurrentPool {
         plan: TreeDeltaPlan,
         buffers: TreeDeltaVerify<'_, f32>,
     ) -> Result<()> {
-        self.record_delta_tree_verify(recording, "rec_delta_tree_verify", plan, buffers)
+        self.record_delta_tree_verify(recording, "rec_delta_tree_verify", plan, &buffers)
     }
 
     fn delta_tree_verify_bf16(
@@ -756,7 +756,7 @@ impl RecurrentPool for FatbinRecurrentPool {
         plan: TreeDeltaPlan,
         buffers: TreeDeltaVerify<'_, Bf16>,
     ) -> Result<()> {
-        self.record_delta_tree_verify(recording, "rec_delta_tree_verify_bf16", plan, buffers)
+        self.record_delta_tree_verify(recording, "rec_delta_tree_verify_bf16", plan, &buffers)
     }
 
     fn delta_tree_commit(
@@ -765,7 +765,7 @@ impl RecurrentPool for FatbinRecurrentPool {
         plan: TreeDeltaPlan,
         buffers: TreeDeltaCommit<'_, f32>,
     ) -> Result<()> {
-        self.record_delta_tree_commit(recording, "rec_delta_tree_commit", plan, buffers)
+        self.record_delta_tree_commit(recording, "rec_delta_tree_commit", plan, &buffers)
     }
 
     fn delta_tree_commit_bf16(
@@ -774,7 +774,7 @@ impl RecurrentPool for FatbinRecurrentPool {
         plan: TreeDeltaPlan,
         buffers: TreeDeltaCommit<'_, Bf16>,
     ) -> Result<()> {
-        self.record_delta_tree_commit(recording, "rec_delta_tree_commit_bf16", plan, buffers)
+        self.record_delta_tree_commit(recording, "rec_delta_tree_commit_bf16", plan, &buffers)
     }
 }
 
@@ -784,7 +784,7 @@ impl FatbinRecurrentPool {
         recording: &Recording<'_>,
         entry: &'static str,
         plan: TreeConvPlan,
-        buffers: TreeConvVerify<'_, T>,
+        buffers: &TreeConvVerify<'_, T>,
     ) -> Result<()> {
         if plan.slots == 0 || plan.nodes == 0 || plan.nodes > TREE_MAX_NODES || plan.channels == 0 {
             return Err(Error::invalid("invalid tree conv verify geometry"));
@@ -841,7 +841,7 @@ impl FatbinRecurrentPool {
         recording: &Recording<'_>,
         entry: &'static str,
         plan: TreeConvPlan,
-        buffers: TreeConvCommit<'_, T>,
+        buffers: &TreeConvCommit<'_, T>,
     ) -> Result<()> {
         if plan.slots == 0 || plan.nodes == 0 || plan.nodes > TREE_MAX_NODES || plan.channels == 0 {
             return Err(Error::invalid("invalid tree conv commit geometry"));
@@ -894,7 +894,7 @@ impl FatbinRecurrentPool {
         recording: &Recording<'_>,
         entry: &'static str,
         plan: TreeDeltaPlan,
-        buffers: TreeDeltaVerify<'_, T>,
+        buffers: &TreeDeltaVerify<'_, T>,
     ) -> Result<()> {
         if plan.slots == 0
             || plan.nodes == 0
@@ -969,7 +969,7 @@ impl FatbinRecurrentPool {
         recording: &Recording<'_>,
         entry: &'static str,
         plan: TreeDeltaPlan,
-        buffers: TreeDeltaCommit<'_, T>,
+        buffers: &TreeDeltaCommit<'_, T>,
     ) -> Result<()> {
         if plan.slots == 0
             || plan.nodes == 0

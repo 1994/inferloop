@@ -1907,7 +1907,6 @@ fn tree_kv_row_bytes(encoding: KvCacheEncoding, dim: usize) -> Result<usize> {
             }
             Ok(dim / 2 + dim / NVFP4_BLOCK_ELEMENTS)
         }
-        _ => Err(Error::unsupported("tree KV compact cache encoding")),
     }
 }
 
