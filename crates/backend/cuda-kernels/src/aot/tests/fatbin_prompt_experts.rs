@@ -6,7 +6,7 @@ use crate::aot::runtime::{Allocation, Device, bf16};
 use crate::contract::kernels::{
     ExpertStaging, ExpertSwigluRecorded, ExpertWeight, Moe, RouteCompaction,
 };
-use crate::contract::plan::ExpertPlan;
+use crate::contract::plan::{ExpertPlan, RoutePlan};
 use crate::contract::recording::Recording;
 use infer_core::Result;
 
@@ -144,11 +144,13 @@ fn check_tokens(device: &Device, moe: &dyn Moe, (gate, up): (&Bank, &Bank), toke
     let d_x = device.upload(x.clone()).expect("x");
     let d_pair_inputs = device.upload(rx.clone()).expect("routed x");
     let d_table = device.upload(table).expect("routes");
+    // Staging starts as stale NaN, as a reused arena slot may: an unrouted pair is never
+    // written, so the combine must skip it rather than weight it by zero.
     let d_swiglu = device
-        .zeros::<f32>(tokens * ACTIVE * ROWS)
+        .upload(vec![f32::NAN; tokens * ACTIVE * ROWS])
         .expect("swiglu out");
     let d_pairs = device
-        .zeros::<f32>(tokens * ACTIVE * ROWS)
+        .upload(vec![f32::NAN; tokens * ACTIVE * ROWS])
         .expect("pair outputs");
     let d_out = device.zeros::<f32>(tokens * ROWS).expect("combined out");
     let d_scratch = device.zeros::<f32>(SCRATCH).expect("scratch");
@@ -194,7 +196,7 @@ fn check_tokens(device: &Device, moe: &dyn Moe, (gate, up): (&Bank, &Bank), toke
         for row in 0..ROWS {
             let Some(expert) = id else {
                 // An unrouted pair is never written.
-                want_swiglu.push(Some(0.0));
+                want_swiglu.push(None);
                 continue;
             };
             let g = gate.dot(expert, row, &x[token * INPUT..(token + 1) * INPUT]);
@@ -227,4 +229,46 @@ fn fatbin_prompt_width_nvfp4_experts_match_reference() {
     for tokens in TOKENS {
         check_tokens(&device, moe.as_ref(), (&gate, &up), tokens);
     }
+}
+
+/// At the narrowest sorted width the fused route + compaction declines, since its grouped table
+/// and the sorted table share scratch and a layer must take exactly one of them.
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_route_compaction_declines_sorted_width() {
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let moe = &kernels(0).moe;
+    let tokens = EXPERTS / ACTIVE;
+    let plan = RoutePlan {
+        experts: EXPERTS,
+        active: ACTIVE,
+        normalize: true,
+    };
+    let scores = device.zeros::<f32>(tokens * EXPERTS).expect("scores");
+    let out = device.zeros::<f32>(tokens * ACTIVE * 2).expect("routes");
+    let scratch = device.zeros::<f32>(SCRATCH).expect("scratch");
+    let narrower = device.zeros::<f32>((tokens - 1) * EXPERTS).expect("scores");
+    let narrower_out = device
+        .zeros::<f32>((tokens - 1) * ACTIVE * 2)
+        .expect("routes");
+    run_graph(&device, |record| {
+        let sorted = moe.route_and_compact(
+            record,
+            &plan,
+            out.buffer(),
+            scores.buffer(),
+            scratch.buffer(),
+        )?;
+        let grouped = moe.route_and_compact(
+            record,
+            &plan,
+            narrower_out.buffer(),
+            narrower.buffer(),
+            scratch.buffer(),
+        )?;
+        assert!(!sorted, "compaction at the sorted width {tokens}");
+        assert!(grouped, "compaction just below the sorted width");
+        Ok(())
+    })
+    .expect("route compaction");
 }

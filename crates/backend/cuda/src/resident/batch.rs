@@ -1753,6 +1753,8 @@ impl BatchBuilder<'_> {
                         metadata_batch,
                     )?;
                     if covered > 0 {
+                        // The run writes arena slots a cached narrowed input may share.
+                        self.clear_narrow_cache();
                         skip_through = Some(index + covered - 1);
                         continue;
                     }

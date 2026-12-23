@@ -253,6 +253,7 @@ pub(super) fn route_and_compact(
         || plan.active == 0
         || plan.active > ROUTE_TOPK_MAX_ACTIVE
         || rows * plan.active > GROUPED_MAX_PAIRS.min(GROUPED_MAX_UNIQUE)
+        || sorts_routes(rows * plan.active, plan.experts)
         || scratch.len() < GROUPED_META_ELEMENTS
     {
         return Ok(false);
@@ -424,13 +425,25 @@ const fn raw_bank_spec(
     }
 }
 
+/// Whether `pairs` routed pairs over `experts` experts take the sorted prompt-width kernels: at
+/// least one expected pair per expert (or `EXPERT_MAJOR_ROWS` for small-expert models). The
+/// compacted grouped table and the sorted table share scratch, so a batch takes exactly one.
+const fn sorts_routes(pairs: usize, experts: usize) -> bool {
+    let floor = if experts > EXPERT_MAJOR_ROWS {
+        experts
+    } else {
+        EXPERT_MAJOR_ROWS
+    };
+    pairs >= floor
+}
+
 /// Tokens of a batch whose `out_len` outputs are `per_token` each, when it routes enough pairs
 /// that the sorted prompt-width kernels take it rather than the per-output and compacted forms.
 fn prompt_tokens(plan: &ExpertPlan, out_len: usize, per_token: usize) -> Option<usize> {
     let tokens = out_len
         .checked_div(per_token)
         .filter(|_| out_len.is_multiple_of(per_token))?;
-    (tokens.checked_mul(plan.active)? >= plan.experts.max(EXPERT_MAJOR_ROWS)).then_some(tokens)
+    sorts_routes(tokens.checked_mul(plan.active)?, plan.experts).then_some(tokens)
 }
 
 /// Record fused NVFP4 `SwiGLU`: the sorted kernels for prompt-width batches, otherwise the
@@ -443,7 +456,11 @@ fn swiglu_nvfp4(
     (gate, up): (prompt::Nvfp4Bank<'_>, prompt::Nvfp4Bank<'_>),
     staging: (Option<Buffer<'_, f32>>, RouteCompaction),
 ) -> Result<ExpertSwigluRecorded> {
-    let Some(tokens) = prompt_tokens(plan, operands.0.len(), plan.active * plan.rows) else {
+    let Some(tokens) = plan
+        .active
+        .checked_mul(plan.rows)
+        .and_then(|per_token| prompt_tokens(plan, operands.0.len(), per_token))
+    else {
         return experts_swiglu_nvfp4(ordinal, recording, plan, operands, gate, up, staging);
     };
     let Some(entries) = entries(ordinal)? else {
@@ -582,8 +599,7 @@ pub(super) fn experts_down_combine(
         factors,
     } = weight
     {
-        let wide = prompt_tokens(plan, out.len(), plan.rows).filter(|_| plan.routed_input);
-        if let Some(tokens) = wide {
+        if let Some(tokens) = prompt_tokens(plan, out.len(), plan.rows) {
             let Some(entries) = entries(ordinal)? else {
                 return Ok(false);
             };

@@ -288,14 +288,15 @@ impl Workspace {
         self.dense_split_scratch.as_ref().map(buffer).transpose()
     }
 
-    /// Scratch for fused expert runs: route metadata at the front, sized for every expert batch
-    /// width this workspace was extended with.
+    /// Scratch for fused expert runs, route metadata at the front: the larger of the sorted route
+    /// table sized for this workspace's expert widths and the split-K scratch.
     pub(crate) fn expert_scratch(&self) -> Result<Option<Buffer<'_, f32>>> {
-        self.expert_routes
-            .as_ref()
-            .or(self.dense_split_scratch.as_ref())
-            .map(buffer)
-            .transpose()
+        let routes = self.expert_routes.as_ref().map(buffer).transpose()?;
+        let split = self.dense_split_scratch.as_ref().map(buffer).transpose()?;
+        Ok(match (routes, split) {
+            (Some(routes), Some(split)) if split.len() > routes.len() => Some(split),
+            (routes, split) => routes.or(split),
+        })
     }
 
     pub(crate) fn pool(

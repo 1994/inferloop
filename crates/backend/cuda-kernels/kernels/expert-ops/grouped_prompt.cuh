@@ -253,6 +253,13 @@ __device__ __forceinline__ void prompt_gemm(
     }
 }
 
+// Expert of routed pair `i` of a `[tokens, active]` table (ids then weights), or -1 for a route
+// that names no expert. Compared as float first so a NaN id never casts to expert 0.
+__device__ __forceinline__ int prompt_route_expert(const float* routes, int i, int active, int experts) {
+    const float id = routes[static_cast<int64_t>(i / active) * active * 2 + i % active];
+    return id >= 0.0f && id < static_cast<float>(experts) ? static_cast<int>(id) : -1;
+}
+
 }  // namespace
 
 extern "C" {
@@ -276,8 +283,8 @@ __global__ void __launch_bounds__(PROMPT_SORT_THREADS) expert_sort_routes(
     }
     __syncthreads();
     for (int i = thread; i < pairs; i += PROMPT_SORT_THREADS) {
-        const int id = static_cast<int>(routes[static_cast<int64_t>(i / active) * active * 2 + i % active]);
-        if (id >= 0 && id < experts) {
+        const int id = prompt_route_expert(routes, i, active, experts);
+        if (id >= 0) {
             atomicAdd(&s_count[id], 1);
         }
     }
@@ -319,8 +326,8 @@ __global__ void __launch_bounds__(PROMPT_SORT_THREADS) expert_sort_routes(
     __syncthreads();
     int* sorted = meta + at + 2 * max_tiles;
     for (int i = thread; i < pairs; i += PROMPT_SORT_THREADS) {
-        const int id = static_cast<int>(routes[static_cast<int64_t>(i / active) * active * 2 + i % active]);
-        if (id >= 0 && id < experts) {
+        const int id = prompt_route_expert(routes, i, active, experts);
+        if (id >= 0) {
             sorted[atomicAdd(&s_cursor[id], 1)] = i;
         }
     }
