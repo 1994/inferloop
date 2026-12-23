@@ -1753,12 +1753,14 @@ pub enum ExpertWeight<'a> {
         block_columns: usize,
         quantized_inputs: bool,
     },
-    /// Weight-only NVFP4: `[experts, rows, input / 2]` E2M1 code pairs (even column in the low
-    /// nibble), `[experts, rows, input / 16]` E4M3 scale bytes and one F32 factor per expert.
+    /// NVFP4: `[experts, rows, input / 2]` E2M1 code pairs (even column in the low nibble),
+    /// `[experts, rows, input / 16]` E4M3 scale bytes and one F32 factor per expert. `inputs`
+    /// says whether kernels may quantize activations to NVFP4.
     Nvfp4 {
         codes: Buffer<'a, u8>,
         scales: Buffer<'a, u8>,
         factors: Buffer<'a, f32>,
+        inputs: Nvfp4Inputs,
     },
     /// Weight-only MXFP8: `[experts, rows, input]` E4M3 bytes and `[experts, rows, input / 32]`
     /// UE8M0 exponents.
@@ -1774,6 +1776,16 @@ pub enum ExpertWeight<'a> {
         blocks: Buffer<'a, u8>,
         format: GroupedIntFormat,
     },
+}
+
+/// The activations an NVFP4 expert bank's checkpoint was calibrated against.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Nvfp4Inputs {
+    /// Float activations (weight-only NVFP4): kernels multiply BF16 inputs.
+    Float,
+    /// NVFP4 activations (W4A4): kernels may quantize inputs to NVFP4 with a dynamic per-row
+    /// scale and multiply on FP4 tensor cores.
+    Nvfp4,
 }
 
 /// Outcome of recording a fused expert `SwiGLU` launch.

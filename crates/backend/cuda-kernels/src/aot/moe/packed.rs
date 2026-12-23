@@ -4,11 +4,11 @@
 //! waiting.
 use super::prompt;
 use crate::aot::driver::Function;
-use crate::aot::fatbin::{LoadedFatbin, MIN_SM80, embedded};
+use crate::aot::fatbin::{LoadedFatbin, MIN_SM80, cached_device, embedded};
 use crate::aot::runtime::{Argument, LaunchSpec};
 use crate::contract::buffer::Buffer;
 use crate::contract::kernels::{
-    ExpertStaging, ExpertSwigluRecorded, ExpertWeight, RouteCompaction,
+    ExpertStaging, ExpertSwigluRecorded, ExpertWeight, Nvfp4Inputs, RouteCompaction,
 };
 use crate::contract::plan::{ExpertPlan, RoutePlan};
 use crate::contract::recording::Recording;
@@ -47,7 +47,12 @@ const IQ4_NL_BYTES: usize = 18;
 /// Stored bytes of one `IQ4_XS` super-block.
 const IQ4_XS_BYTES: usize = 136;
 /// Every entry of the module.
-const ENTRIES: [&str; 50] = [
+/// The entry reporting whether the loaded code has the W4A4 FP4 tensor-core body.
+const FP4_MMA_PROBE: &str = "expert_fp4_mma_probe";
+/// Bytes of the probe's one `u32` answer.
+const PROBE_BYTES: usize = 4;
+
+const ENTRIES: [&str; 54] = [
     "expert_nvfp4",
     "expert_mxfp8",
     "expert_fp8_channel",
@@ -93,6 +98,10 @@ const ENTRIES: [&str; 50] = [
     "expert_sort_routes",
     "expert_prompt_swiglu_nvfp4",
     "expert_prompt_swiglu_nvfp4_k64",
+    "expert_quantize_nvfp4_rows",
+    "expert_fp4_mma_probe",
+    "expert_prompt_swiglu_w4a4",
+    "expert_prompt_w4a4",
     "expert_prompt_nvfp4",
     "expert_prompt_swiglu_nvfp4_narrow",
     "expert_prompt_nvfp4_narrow",
@@ -136,10 +145,12 @@ const GROUPED_K_STEP_256: usize = 256;
 /// Threads per CTA for grouped NVFP4 tensor-core `MoE` blocks (4 K-warps).
 const GROUPED_THREADS: u32 = 128;
 
-/// The loaded entries of one device, and whether the loaded tier supports PDL.
+/// The loaded entries of one device, whether the loaded tier supports PDL, and whether the
+/// device has the SM120 block-scaled FP4 tensor core the W4A4 prompt kernels need.
 pub(super) struct Entries {
     pub(super) functions: BTreeMap<&'static str, Arc<Function>>,
     pub(super) pdl: bool,
+    pub(super) native_fp4_mma: bool,
 }
 
 /// The loaded entries of one device; `None` when it cannot load either PTX tier.
@@ -156,7 +167,34 @@ fn load_module(ordinal: usize) -> Result<Loaded> {
         let shared = prompt::dynamic_shared_limit(name);
         functions.insert(name, module.function_with_shared_memory(name, shared)?);
     }
-    Ok(Some(Arc::new(Entries { functions, pdl })))
+    let native_fp4_mma = module.has_native_fp4_mma() && fp4_mma_loaded(ordinal, &functions)?;
+    Ok(Some(Arc::new(Entries {
+        functions,
+        pdl,
+        native_fp4_mma,
+    })))
+}
+
+/// Whether the code the driver loaded for `ordinal` has the FP4 tensor-core body of the W4A4
+/// entries: an `SM12x` device without a matching arch-specific build runs the portable PTX, whose
+/// W4A4 entries trap. Synchronizes the device's own stream, so it runs at load, never in capture.
+fn fp4_mma_loaded(ordinal: usize, functions: &BTreeMap<&str, Arc<Function>>) -> Result<bool> {
+    let probe = functions
+        .get(FP4_MMA_PROBE)
+        .ok_or_else(|| Error::invariant("expert FP4 MMA probe not loaded"))?;
+    let device = cached_device(ordinal)?;
+    let output = device.alloc(PROBE_BYTES)?;
+    LaunchSpec::new(
+        Arc::clone(probe),
+        (1, 1, 1),
+        (1, 1, 1),
+        vec![Argument::Address(output.pointer())],
+    )
+    .enqueue_on_stream(device.stream())?;
+    // The download synchronizes the stream the probe ran on.
+    let mut word = [0_u8; PROBE_BYTES];
+    device.download(&output, &mut word)?;
+    Ok(u32::from_le_bytes(word) != 0)
 }
 
 /// Preload `expert-ops` on `ordinal` outside stream capture.
@@ -457,7 +495,7 @@ fn swiglu_nvfp4(
     recording: &Recording<'_>,
     plan: &ExpertPlan,
     operands: prompt::Operands<'_>,
-    (gate, up): (prompt::Nvfp4Bank<'_>, prompt::Nvfp4Bank<'_>),
+    (gate, up, inputs): (prompt::Nvfp4Bank<'_>, prompt::Nvfp4Bank<'_>, Nvfp4Inputs),
     staging: (Option<Buffer<'_, f32>>, RouteCompaction),
 ) -> Result<ExpertSwigluRecorded> {
     let Some(tokens) = plan
@@ -475,9 +513,18 @@ fn swiglu_nvfp4(
         &entries,
         (plan, tokens),
         operands,
-        (gate, up),
+        (gate, up, inputs),
         staging,
     )
+}
+
+/// The inputs contract of a gate and up projection that read the same activations: NVFP4 only
+/// when both were calibrated against it.
+const fn shared_inputs(gate: Nvfp4Inputs, up: Nvfp4Inputs) -> Nvfp4Inputs {
+    match (gate, up) {
+        (Nvfp4Inputs::Nvfp4, Nvfp4Inputs::Nvfp4) => Nvfp4Inputs::Nvfp4,
+        _ => Nvfp4Inputs::Float,
+    }
 }
 
 /// Record fused `silu(gate(x)) * up(x)` over two matched packed expert banks.
@@ -495,11 +542,13 @@ pub(super) fn experts_swiglu(
             codes: g_codes,
             scales: g_scales,
             factors: g_factors,
+            inputs: g_inputs,
         },
         ExpertWeight::Nvfp4 {
             codes: u_codes,
             scales: u_scales,
             factors: u_factors,
+            inputs: u_inputs,
         },
     ) = (gate, up)
     {
@@ -511,6 +560,7 @@ pub(super) fn experts_swiglu(
             (
                 (g_codes, g_scales, g_factors),
                 (u_codes, u_scales, u_factors),
+                shared_inputs(g_inputs, u_inputs),
             ),
             (scratch, compaction),
         );
@@ -601,13 +651,14 @@ pub(super) fn experts_down_combine(
         codes,
         scales,
         factors,
+        inputs,
     } = weight
     {
         if let Some(tokens) = prompt_tokens(plan, out.len(), plan.rows) {
             let Some(entries) = entries(ordinal)? else {
                 return Ok(false);
             };
-            let (operands, bank) = ((out, x, routes), (codes, scales, factors));
+            let (operands, bank) = ((out, x, routes), ((codes, scales, factors), inputs));
             return prompt::down_combine(
                 recording,
                 &entries,
@@ -1151,6 +1202,7 @@ fn bank_arguments(
             codes,
             scales,
             factors,
+            ..
         } => {
             if codes.len() != cells * input / 2
                 || scales.len() != cells * input / NVFP4_GROUP

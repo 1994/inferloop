@@ -6,8 +6,8 @@ use crate::kernel_source::runtime::Allocation;
 use crate::mlp::ProjectionWeight;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
-    Buffer, ExpertPlan, ExpertStaging, ExpertSwigluRecorded, ExpertWeight, Owner, RouteCompaction,
-    RoutePlan,
+    Buffer, ExpertPlan, ExpertStaging, ExpertSwigluRecorded, ExpertWeight, Nvfp4Inputs, Owner,
+    RouteCompaction, RoutePlan,
 };
 use infer_ir::{DataflowGraph, FusedRun, GroupedIntFormat, RouteScoring, TensorNode, TensorOp};
 use std::collections::BTreeMap;
@@ -54,6 +54,11 @@ impl ExpertStorage {
                 codes: buffer(codes)?,
                 scales: buffer(scales)?,
                 factors: buffer(factors)?,
+                inputs: if quantized_inputs {
+                    Nvfp4Inputs::Nvfp4
+                } else {
+                    Nvfp4Inputs::Float
+                },
             },
             Self::Mxfp8 { weight, scales } => ExpertWeight::Mxfp8 {
                 weight: buffer(weight)?,
