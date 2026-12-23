@@ -41,6 +41,74 @@ fn buffers(shapes: impl IntoIterator<Item = Vec<usize>>) -> Result<u64> {
     })
 }
 
+/// Vendor GEMM memory for projections reading `reductions` and writing `outputs`, each a
+/// `(rows, width)` pair: one BF16 narrowing scratch per distinct input element count (the
+/// engine's graphs share scratch of equal extent), plus the largest F32 output a warmup
+/// briefly allocates.
+fn vendor_bytes(reductions: &[(usize, usize)], outputs: &[(usize, usize)]) -> Result<u64> {
+    let overflow = || Error::invalid("block-draft vendor size overflow");
+    let elements = |&(rows, width): &(usize, usize)| rows.checked_mul(width).ok_or_else(overflow);
+    let inputs = reductions
+        .iter()
+        .map(elements)
+        .collect::<Result<BTreeSet<usize>>>()?;
+    let scratch = inputs.into_iter().try_fold(0u64, |total, count| {
+        count
+            .checked_mul(size_of::<u16>())
+            .and_then(|bytes| total.checked_add(bytes as u64))
+            .ok_or_else(overflow)
+    })?;
+    let widest = outputs
+        .iter()
+        .map(elements)
+        .try_fold(0usize, |widest, count| Ok::<_, Error>(widest.max(count?)))?;
+    scratch
+        .checked_add(buffers([vec![widest]])?)
+        .ok_or_else(overflow)
+}
+
+/// Vendor GEMM memory of one proposal and verified ingestion of `slots` slots: every dense
+/// projection the draft records, at each row count it records it.
+fn pooled_vendor_bytes(g: &Geometry, slots: usize) -> Result<u64> {
+    let overflow = || Error::invalid("block-draft vendor shape overflow");
+    let rows = slots.checked_mul(g.block).ok_or_else(overflow)?;
+    let query = g.heads.checked_mul(g.head_dim).ok_or_else(overflow)?;
+    let conv = g
+        .groups
+        .checked_mul(COEFFICIENT_BUFFERS)
+        .ok_or_else(overflow)?;
+    let mut reductions = vec![(rows, g.hidden), (rows, query), (rows, g.intermediate)];
+    let mut outputs = vec![
+        (rows, query),
+        (rows, kv_width(g)?),
+        (rows, g.hidden),
+        (rows, g.intermediate),
+        (rows, conv),
+        (rows, g.rank),
+    ];
+    if let Some(ds) = g.spine {
+        let steps = g.block.checked_sub(ANCHOR_TOKENS).ok_or_else(overflow)?;
+        let step_rows = slots.checked_mul(steps).ok_or_else(overflow)?;
+        let exact_rows = step_rows.checked_mul(g.top_k).ok_or_else(overflow)?;
+        for spine_rows in [rows, step_rows, exact_rows] {
+            for width in [ds.transfer_dim, ds.message_dim] {
+                reductions.push((spine_rows, width));
+            }
+            for width in [ds.message_dim, g.hidden] {
+                outputs.push((spine_rows, width));
+            }
+        }
+    }
+    vendor_bytes(&reductions, &outputs)
+}
+
+/// K/V projection width of the draft's attention.
+fn kv_width(g: &Geometry) -> Result<usize> {
+    g.kv_heads
+        .checked_mul(g.head_dim)
+        .ok_or_else(|| Error::invalid("block-draft KV width overflow"))
+}
+
 /// Prompt/verified ingestion: metadata, normalized features, four KV projection buffers, and
 /// optional BF16 MMA Split-K scratch for narrow batches (`2..=MAX_DENSE_SEGMENT_ROWS`).
 pub(super) fn ingest_bytes(g: &Geometry, rows: usize) -> Result<u64> {
@@ -61,7 +129,7 @@ pub(super) fn ingest_bytes(g: &Geometry, rows: usize) -> Result<u64> {
     Ok(total)
 }
 
-/// Rings plus prompt ingestion, charged once before request admission.
+/// Rings plus prompt ingestion and its vendor GEMM memory, charged once before request admission.
 pub(super) fn fixed_bytes(g: &Geometry, layers: usize, rings: usize) -> Result<u64> {
     let ring = g
         .window
@@ -74,8 +142,10 @@ pub(super) fn fixed_bytes(g: &Geometry, layers: usize, rings: usize) -> Result<u
         vec![layers, rings, ring, g.kv_heads, g.head_dim],
         vec![PROMPT_ROWS, g.hidden],
     ])?;
+    let vendor = vendor_bytes(&[(PROMPT_ROWS, g.hidden)], &[(PROMPT_ROWS, kv_width(g)?)])?;
     bytes
         .checked_add(ingest_bytes(g, PROMPT_ROWS)?)
+        .and_then(|bytes| bytes.checked_add(vendor))
         .ok_or_else(|| Error::invalid("block-draft engine size overflow"))
 }
 
@@ -175,8 +245,21 @@ pub(super) fn propose_bytes(g: &Geometry, slots: usize, multiprocessors: usize) 
     Ok(bytes)
 }
 
-/// One proposal and verified ingestion pair at a captured slot width.
+/// One proposal and verified ingestion pair at a captured slot width, with the vendor GEMM memory
+/// of their projections.
 pub(super) fn pooled_bytes(g: &Geometry, slots: usize, multiprocessors: usize) -> Result<u64> {
+    let vendor = pooled_vendor_bytes(g, slots)?;
+    pooled_tensor_bytes(g, slots, multiprocessors)?
+        .checked_add(vendor)
+        .ok_or_else(|| Error::invalid("block-draft pool size overflow"))
+}
+
+/// The tensors [`pooled_bytes`] quotes, without the vendor GEMM memory.
+pub(super) fn pooled_tensor_bytes(
+    g: &Geometry,
+    slots: usize,
+    multiprocessors: usize,
+) -> Result<u64> {
     let rows = slots
         .checked_mul(g.block)
         .ok_or_else(|| Error::invalid("block-draft ingestion rows overflow"))?;

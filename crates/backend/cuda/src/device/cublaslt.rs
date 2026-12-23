@@ -422,6 +422,21 @@ impl Support {
         }
     }
 
+    /// Release the activation scratches; returns the bytes released.
+    ///
+    /// Graphs that recorded a scratch keep it alive, so this frees only what no live graph reads.
+    /// A later warmup allocates afresh.
+    pub fn release_scratch(&mut self) -> usize {
+        let bytes = self
+            .activations
+            .values()
+            .map(|scratch| scratch.len() * size_of::<bf16>())
+            .sum();
+        self.activations.clear();
+        self.cached_narrow = None;
+        bytes
+    }
+
     /// Invalidate any memoized `narrow_bf16` activation buffer before non-linear writes or graph edges.
     pub const fn clear_narrow_cache(&mut self) {
         self.cached_narrow = None;
