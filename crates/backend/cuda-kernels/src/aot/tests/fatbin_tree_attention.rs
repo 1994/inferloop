@@ -122,7 +122,7 @@ fn run_case(device: &Device, encoding: KvCacheEncoding, bidirectional: bool, win
         KvCacheEncoding::NvFp4 => NVFP4_GLOBAL,
         _ => 1.0,
     };
-    let mut raw_bytes = [0, 1].map(|_| vec![0_u8; KV_HEADS * capacity * row_bytes]);
+    let mut kv_bytes = [0, 1].map(|_| vec![0_u8; KV_HEADS * capacity * row_bytes]);
     let mut decoded_slot0 = [0, 1].map(|_| vec![0.0_f32; KV_HEADS * total_logical * DIM]);
     for kv in 0..KV_HEADS {
         for pos in 0..total_logical {
@@ -149,15 +149,17 @@ fn run_case(device: &Device, encoding: KvCacheEncoding, bidirectional: bool, win
                     }
                 };
                 let dst = (kv * capacity + phys) * row_bytes;
-                raw_bytes[side][dst..dst + row_bytes].copy_from_slice(&bytes);
+                kv_bytes[side][dst..dst + row_bytes].copy_from_slice(&bytes);
                 let dec_dst = (kv * total_logical + pos) * DIM;
                 decoded_slot0[side][dec_dst..dec_dst + DIM].copy_from_slice(&dec);
             }
         }
     }
     let pages = match encoding {
-        KvCacheEncoding::NvFp4 => KvPages::NvFp4(raw_bytes.map(|b| device.upload(b).expect("kv"))),
-        _ => KvPages::Bf16(raw_bytes.map(|b| {
+        KvCacheEncoding::NvFp4 => {
+            KvPages::NvFp4(kv_bytes.clone().map(|b| device.upload(b).expect("kv")))
+        }
+        _ => KvPages::Bf16(kv_bytes.clone().map(|b| {
             let halves: Vec<bf16> = b
                 .as_chunks::<2>()
                 .0
@@ -294,7 +296,7 @@ fn run_case(device: &Device, encoding: KvCacheEncoding, bidirectional: bool, win
                 for side in 0..2 {
                     assert_eq!(
                         &after_bytes[side][dst_off..dst_off + row_bytes],
-                        &raw_bytes[side][src_off..src_off + row_bytes],
+                        &kv_bytes[side][src_off..src_off + row_bytes],
                         "compact mismatch side {side} kv {kv} t {dst_t}"
                     );
                 }

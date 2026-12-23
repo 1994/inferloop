@@ -99,7 +99,7 @@ fn fatbin_tree_scorer_matches_cpu_reference() {
     let ids_u32: Vec<u32> = (0..DEPTH * CANDS)
         .map(|i| u32::try_from((i * 3 + 1) % VOCAB).expect("id"))
         .collect();
-    let ids_i32: Vec<i32> = ids_u32
+    let ids_signed: Vec<i32> = ids_u32
         .iter()
         .map(|&v| i32::try_from(v).expect("i32 id"))
         .collect();
@@ -171,7 +171,7 @@ fn fatbin_tree_scorer_matches_cpu_reference() {
     let d_norm = device.zeros::<f32>(DEPTH * HIDDEN_IN).expect("norm");
     let d_none = device.zeros::<f32>(DEPTH).expect("none");
     let d_raw = device.upload(raw_cpu).expect("raw");
-    let d_hp = device.zeros::<f32>(DEPTH * PROJ_RANK).expect("hp");
+    let d_proj_hidden = device.zeros::<f32>(DEPTH * PROJ_RANK).expect("hp");
     run_graph(&device, |rec| {
         draft.tree_rms_tail(
             rec,
@@ -188,7 +188,7 @@ fn fatbin_tree_scorer_matches_cpu_reference() {
         draft.tree_layer_norm(
             rec,
             DraftTreeLayerNorm {
-                out: d_hp.buffer(),
+                out: d_proj_hidden.buffer(),
                 input: d_raw.buffer(),
                 depth: DEPTH,
                 dim: PROJ_RANK,
@@ -197,11 +197,15 @@ fn fatbin_tree_scorer_matches_cpu_reference() {
     })
     .expect("norm graph");
     assert_close(&device.read(&d_norm).expect("read norm"), &norm_ref, "rms");
-    assert_close(&device.read(&d_hp).expect("read hp"), &hp_ref, "ln");
+    assert_close(
+        &device.read(&d_proj_hidden).expect("read hp"),
+        &hp_ref,
+        "ln",
+    );
 
     let lattice = DEPTH * SLOTS * CANDS;
     let d_out = device.zeros::<f32>(lattice).expect("out");
-    let d_ids = device.upload(ids_i32).expect("ids");
+    let d_ids = device.upload(ids_signed).expect("ids");
     let d_root = device
         .upload(vec![i32::try_from(root_u32).expect("root")])
         .expect("root");
@@ -211,13 +215,13 @@ fn fatbin_tree_scorer_matches_cpu_reference() {
     let d_child = device.upload(child).expect("child");
     let d_parent = device.upload(parent).expect("parent");
     let d_m0w = device.upload(mlp0_w).expect("m0w");
-    let d_m0b = device.upload(mlp0_b).expect("m0b");
+    let d_mlp0_bias = device.upload(mlp0_b).expect("m0b");
     let d_m2w = device.upload(mlp2_w).expect("m2w");
-    let d_m2b = device.upload(mlp2_b).expect("m2b");
+    let d_mlp2_bias = device.upload(mlp2_b).expect("m2b");
     let d_q = device.upload(q_rank).expect("q");
-    let d_la = device.upload(log_a).expect("log_a");
+    let d_temp_log = device.upload(log_a).expect("log_a");
     let d_tb = device.upload(t_bias).expect("t_bias");
-    let d_eq = device.upload(eq).expect("eq");
+    let d_eq_weight = device.upload(eq).expect("eq");
     let d_bn = device.upload(bn).expect("bn");
     let d_g = device.upload(g).expect("g");
     let d_gh = device.upload(gh).expect("gh");
@@ -236,20 +240,20 @@ fn fatbin_tree_scorer_matches_cpu_reference() {
                 log_probs: d_lp.buffer(),
                 root: d_root.buffer(),
                 none_log: d_none.buffer(),
-                hp: d_hp.buffer(),
+                hp: d_proj_hidden.buffer(),
                 mixed: d_mixed.buffer(),
                 hidden_feats: d_feats.buffer(),
                 unary: d_unary.buffer(),
                 child_emb: d_child.buffer(),
                 parent_emb: d_parent.buffer(),
                 mlp0_w: d_m0w.buffer(),
-                mlp0_b: d_m0b.buffer(),
+                mlp0_b: d_mlp0_bias.buffer(),
                 mlp2_w: d_m2w.buffer(),
-                mlp2_b: d_m2b.buffer(),
+                mlp2_b: d_mlp2_bias.buffer(),
                 q_rank: d_q.buffer(),
-                log_a: d_la.buffer(),
+                log_a: d_temp_log.buffer(),
                 t_bias: d_tb.buffer(),
-                eq_w: d_eq.buffer(),
+                eq_w: d_eq_weight.buffer(),
                 bn_w: d_bn.buffer(),
                 g_w: d_g.buffer(),
                 gh_w: d_gh.buffer(),
