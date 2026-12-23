@@ -37,7 +37,7 @@ pub fn block_on<T>(future: impl Future<Output = T>) -> T {
     loop {
         match future.as_mut().poll(&mut context) {
             Poll::Ready(output) => return output,
-            // After a stream fault the driver may never wake this thread.
+            // A wait that relies on a driver callback may never wake this thread after a fault.
             Poll::Pending => thread::park_timeout(FAULT_PROBE_INTERVAL),
         }
     }

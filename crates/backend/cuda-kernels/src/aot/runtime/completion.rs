@@ -1,4 +1,8 @@
-//! Waits for queued stream work that suspend the polling task instead of blocking its thread.
+//! Waits for queued stream work that return to the polling task instead of blocking its thread.
+//!
+//! A pending wait asks to be polled again at once. Its owner can serve other work between polls,
+//! and sees the device finish as soon as a blocking wait would. A driver callback would let the
+//! owner sleep, but it wakes later and is itself a stream operation that the next launch waits for.
 use super::super::driver;
 use super::Device;
 use infer_core::{Error, Result};
@@ -6,37 +10,10 @@ use std::any::Any;
 use std::future::Future;
 use std::mem::{ManuallyDrop, replace, take};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 
 /// What a wait keeps alive until the stream has passed the work that uses it.
 pub(super) type Retained = Vec<Box<dyn Any + Send>>;
-
-/// The task a driver callback wakes: the last one that polled the wait.
-#[derive(Default)]
-struct Signal(Mutex<Option<Waker>>);
-
-impl Signal {
-    fn register(&self, waker: &Waker) -> Result<()> {
-        let mut slot = self
-            .0
-            .lock()
-            .map_err(|_| Error::invariant("completion waker poisoned"))?;
-        match slot.as_mut() {
-            Some(current) => current.clone_from(waker),
-            None => *slot = Some(waker.clone()),
-        }
-        drop(slot);
-        Ok(())
-    }
-
-    fn wake(&self) {
-        let waker = self.0.lock().ok().and_then(|mut slot| slot.take());
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-}
 
 /// Work already queued on a stream, tracked by an event recorded after it.
 ///
@@ -44,61 +21,31 @@ impl Signal {
 /// retains is released while the device may still use it.
 struct Queued {
     event: driver::Event,
-    signal: Arc<Signal>,
     retained: ManuallyDrop<Retained>,
     /// The device has passed the event, so the retained memory may be released.
     passed: bool,
 }
 
 impl Queued {
-    /// Track what the stream holds now. The callback only wakes; [`Self::poll`] decides
-    /// completion from the event.
-    fn track(device: &Device, retained: Retained, waker: &Waker) -> Result<Self> {
+    /// Track what the stream holds now.
+    fn track(device: &Device, retained: Retained) -> Result<Self> {
         let recorded = device
             .driver
             .sync_event()
             .and_then(|event| event.record(&device.driver).map(|()| event));
-        let event = match recorded {
-            Ok(event) => event,
-            Err(error) => return Err(settle(device, retained, error)),
-        };
-        let mut queued = Self {
-            event,
-            signal: Arc::new(Signal::default()),
-            retained: ManuallyDrop::new(retained),
-            passed: false,
-        };
-        // A stream that is already idle needs no callback.
-        if queued.query()? {
-            return Ok(queued);
+        match recorded {
+            Ok(event) => Ok(Self {
+                event,
+                retained: ManuallyDrop::new(retained),
+                passed: false,
+            }),
+            Err(error) => Err(settle(device, retained, error)),
         }
-        queued.signal.register(waker)?;
-        let signal = Arc::clone(&queued.signal);
-        if device
-            .driver
-            .after_completion(Box::new(move || signal.wake()))
-            .is_err()
-        {
-            // Without a callback nothing would wake the task, so wait here instead.
-            queued.event.synchronize()?;
-            queued.passed = true;
-        }
-        Ok(queued)
     }
 
     fn query(&mut self) -> Result<bool> {
         self.passed = self.passed || self.event.query()?;
         Ok(self.passed)
-    }
-
-    fn poll(&mut self, waker: &Waker) -> Result<bool> {
-        if self.passed {
-            return Ok(true);
-        }
-        // Register before querying: a callback that ran before this waker was stored implies the
-        // event has passed, which the query then sees.
-        self.signal.register(waker)?;
-        self.query()
     }
 }
 
@@ -152,7 +99,7 @@ impl<F: FnOnce(&Device, &mut Retained) -> Result<()>> Future for Submitted<F> {
                     // What was enqueued before the refusal still runs.
                     return Poll::Ready(Err(settle(&device, retained, error)));
                 }
-                match Queued::track(&device, retained, context.waker()) {
+                match Queued::track(&device, retained) {
                     Ok(queued) => queued,
                     Err(error) => return Poll::Ready(Err(error)),
                 }
@@ -162,10 +109,11 @@ impl<F: FnOnce(&Device, &mut Retained) -> Result<()>> Future for Submitted<F> {
                 return Poll::Ready(Err(Error::invariant("device work polled after completion")));
             }
         };
-        match queued.poll(context.waker()) {
+        match queued.query() {
             Ok(true) => Poll::Ready(Ok(())),
             Ok(false) => {
                 self.0 = State::Queued(queued);
+                context.waker().wake_by_ref();
                 Poll::Pending
             }
             Err(error) => Poll::Ready(Err(error)),

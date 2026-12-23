@@ -3,6 +3,7 @@
 use super::*;
 use std::pin::pin;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{Thread, current, park_timeout};
@@ -329,6 +330,16 @@ fn a_fence_wakes_once_and_refuses_a_callback_inside_a_capture() -> Result<()> {
     after.wait()
 }
 
+/// Counts how often a wait asked to be polled again.
+#[derive(Default)]
+struct Asked(AtomicUsize);
+
+impl Wake for Asked {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Hold `device`'s stream until the returned sender is used or dropped.
 fn hold(device: &Device) -> Result<mpsc::Sender<()>> {
     let (release, held) = mpsc::channel::<()>();
@@ -340,7 +351,7 @@ fn hold(device: &Device) -> Result<mpsc::Sender<()>> {
 
 #[test]
 #[ignore = "cuda-device: requires a CUDA device"]
-fn waits_suspend_while_the_stream_is_busy_and_wake_the_last_poller() -> Result<()> {
+fn waits_return_while_the_stream_is_busy_and_ask_to_be_polled_again() -> Result<()> {
     let (device, _) = Device::open(0)?;
     let source = device.upload(vec![3u32, 4])?;
     let pinned = Arc::new(Mutex::new(device.pinned::<u32>(2)?));
@@ -349,10 +360,13 @@ fn waits_suspend_while_the_stream_is_busy_and_wake_the_last_poller() -> Result<(
     copies.push(Readback::new(source, 0..2, Arc::clone(&pinned), 0)?);
     let mut readback = pin!(device.read_back(copies));
     let mut fence = pin!(device.fence());
-    let mut idle = Context::from_waker(Waker::noop());
-    assert!(readback.as_mut().poll(&mut idle).is_pending());
-    assert!(fence.as_mut().poll(&mut idle).is_pending());
-    // Both were first polled without a real waker; the one of the last poll must be woken.
+    let asked = Arc::new(Asked::default());
+    let waker = Waker::from(Arc::clone(&asked));
+    let mut context = Context::from_waker(&waker);
+    assert!(readback.as_mut().poll(&mut context).is_pending());
+    assert_eq!(asked.0.load(Ordering::Relaxed), 1);
+    assert!(fence.as_mut().poll(&mut context).is_pending());
+    assert_eq!(asked.0.load(Ordering::Relaxed), 2);
     drop(release);
     now(readback)?;
     now(fence)?;
