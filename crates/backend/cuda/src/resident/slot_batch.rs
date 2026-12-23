@@ -621,6 +621,8 @@ pub struct SlotPool {
     narrow_self_draft: Vec<SelfDraftGraph>,
     active_self_draft: Option<usize>,
     _narrow_self_draft_roots: Vec<States>,
+    self_draft_blocks: u64,
+    self_draft_tokens: u64,
     states: SlotStates,
     fp8: Vec<NarrowCaches>,
     _lanes_attention: attention_lanes::Workspace,
@@ -1096,6 +1098,8 @@ impl SlotPool {
             narrow_self_draft,
             active_self_draft: None,
             _narrow_self_draft_roots: narrow_sd_roots,
+            self_draft_blocks: 0,
+            self_draft_tokens: 0,
             states,
             fp8,
             tables: tables.rows,
@@ -2285,6 +2289,26 @@ impl SlotPool {
                 .ok_or_else(|| Error::invariant("self-draft graph missing"))?,
         };
         graph.commit_many(device, commits)?;
+        let step_blocks = commits.len() as u64;
+        let step_tokens: u64 = commits.iter().map(|(_, p)| p.len() as u64).sum();
+        self.self_draft_blocks = self.self_draft_blocks.saturating_add(step_blocks);
+        self.self_draft_tokens = self.self_draft_tokens.saturating_add(step_tokens);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "acceptance ratio is diagnostic telemetry only"
+        )]
+        let mean_acceptance_length = if self.self_draft_blocks > 0 {
+            self.self_draft_tokens as f64 / self.self_draft_blocks as f64
+        } else {
+            0.0
+        };
+        tracing::debug!(
+            target: "infer::self_draft",
+            blocks = self.self_draft_blocks,
+            tokens = self.self_draft_tokens,
+            mean_acceptance_length,
+            "self-draft tree step committed"
+        );
         for &(slot, path) in commits {
             let new_pos = self.cursors()[slot].saturating_add(path.len());
             self.set_slot_cursors(slot, new_pos)?;

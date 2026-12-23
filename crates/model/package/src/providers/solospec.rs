@@ -239,8 +239,7 @@ pub fn is_solospec_dir(root: &Path) -> bool {
 /// Rejects malformed JSON, non-LoRA adapters, zero/non-finite rank or alpha, unsupported `LoRA`
 /// variants (`fan_in_fan_out`, `lora_bias`, `use_dora`, `use_rslora`), or unknown target modules.
 pub fn parse_adapter_config(raw: &[u8]) -> Result<SoloSpecAdapterConfig> {
-    let cfg: RawAdapterConfig =
-        from_slice(raw).map_err(|err| Error::invalid(err.to_string()))?;
+    let cfg: RawAdapterConfig = from_slice(raw).map_err(|err| Error::invalid(err.to_string()))?;
     if cfg.peft_type != EXPECTED_PEFT_TYPE {
         return Err(Error::unsupported(format!(
             "SoloSpec adapter peft_type '{}' is not supported; expected '{EXPECTED_PEFT_TYPE}'",
@@ -315,8 +314,7 @@ pub fn parse_adapter_config(raw: &[u8]) -> Result<SoloSpecAdapterConfig> {
 /// Rejects malformed JSON, zero dimensions, candidate counts above [`MAX_CANDIDATES`], or tree
 /// budgets above [`MAX_TREE_BUDGET`].
 pub fn parse_litetree_config(raw: &[u8]) -> Result<LiteTreeConfig> {
-    let cfg: RawLiteTreeConfig =
-        from_slice(raw).map_err(|err| Error::invalid(err.to_string()))?;
+    let cfg: RawLiteTreeConfig = from_slice(raw).map_err(|err| Error::invalid(err.to_string()))?;
     if cfg.candidates == 0 || cfg.candidates > MAX_CANDIDATES {
         return Err(Error::invalid(format!(
             "LiteTree K={} must be in 1..={MAX_CANDIDATES}",
