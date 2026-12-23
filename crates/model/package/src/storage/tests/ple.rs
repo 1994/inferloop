@@ -105,6 +105,15 @@ fn multi_shard_fp8_table_decodes_rows_and_streams_chunks() -> Result<()> {
     let mut expected = raw_a[2..].to_vec();
     expected.extend_from_slice(&raw_b);
     assert_eq!(streamed, expected);
+    let mut rows = Vec::new();
+    for row in [3, 0, 2] {
+        table.append_raw_row(row, &mut rows)?;
+    }
+    assert_eq!(
+        rows,
+        [&expected[12..16], &expected[0..4], &expected[8..12]].concat()
+    );
+    assert!(table.append_raw_row(4, &mut rows).is_err());
     let _ = remove_dir_all(&dir);
     Ok(())
 }

@@ -548,54 +548,84 @@ impl PleHostTable {
         Ok(())
     }
 
-    /// Decode a single table row into `dst` (length `head_dim`).
+    /// Append row `row` to `out` in the table's stored encoding, as [`Self::for_each_raw_chunk`]
+    /// streams it.
     /// # Errors
-    /// Rejects an out-of-bounds row index or a dequantization failure.
-    pub fn decode_row(&self, row: usize, dst: &mut [f32]) -> Result<()> {
+    /// Rejects an out-of-bounds row index.
+    pub fn append_raw_row(&self, row: usize, out: &mut Vec<u8>) -> Result<()> {
+        if let TableBacking::OwnedF32(data) = &self.inner.backing {
+            self.check_row(row)?;
+            let head_dim = self.inner.head_dim;
+            for value in &data[row * head_dim..(row + 1) * head_dim] {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            return Ok(());
+        }
+        out.extend_from_slice(self.mapped_row(row)?);
+        Ok(())
+    }
+
+    fn check_row(&self, row: usize) -> Result<()> {
         if row >= self.inner.rows {
             return Err(Error::invalid(format!(
                 "PLE row index {row} out of range ({})",
                 self.inner.rows
             )));
         }
-        let head_dim = self.inner.head_dim;
-        match &self.inner.backing {
+        Ok(())
+    }
+
+    /// The stored bytes of row `row` of a file-backed table.
+    fn mapped_row(&self, row: usize) -> Result<&[u8]> {
+        self.check_row(row)?;
+        let (mmap, base, byte_len, row_bytes, local) = match &self.inner.backing {
             TableBacking::Mapped {
                 mmap,
                 offset,
                 byte_len,
-                dtype,
                 row_bytes,
-            } => {
-                let start = row
-                    .checked_mul(*row_bytes)
-                    .ok_or_else(|| Error::invalid("PLE row offset overflow"))?;
-                let end = start
-                    .checked_add(*row_bytes)
-                    .ok_or_else(|| Error::invalid("PLE row end overflow"))?;
-                if end > *byte_len {
-                    return Err(Error::invalid("PLE row outside mapped table"));
-                }
-                let slice = &mmap[*offset + start..*offset + end];
-                dequantize(*dtype, slice, dst)?;
-            }
-            TableBacking::MappedShards { shards, dtype } => {
+                ..
+            } => (&**mmap, *offset, *byte_len, *row_bytes, row),
+            TableBacking::MappedShards { shards, .. } => {
                 let idx = shards.partition_point(|shard| shard.start_row + shard.rows <= row);
                 let shard = shards
                     .get(idx)
                     .ok_or_else(|| Error::invalid("PLE shard lookup out of range"))?;
-                let local_row = row - shard.start_row;
-                let start = local_row
-                    .checked_mul(shard.row_bytes)
-                    .ok_or_else(|| Error::invalid("PLE shard row offset overflow"))?;
-                let end = start
-                    .checked_add(shard.row_bytes)
-                    .ok_or_else(|| Error::invalid("PLE shard row end overflow"))?;
-                if end > shard.byte_len {
-                    return Err(Error::invalid("PLE row outside mapped shard"));
-                }
-                let slice = &shard.mmap[shard.offset + start..shard.offset + end];
-                decode_safetensors_row(*dtype, slice, dst)?;
+                (
+                    &**shard.mmap,
+                    shard.offset,
+                    shard.byte_len,
+                    shard.row_bytes,
+                    row - shard.start_row,
+                )
+            }
+            TableBacking::OwnedF32(_) => {
+                return Err(Error::invariant("in-memory PLE table has no mapped rows"));
+            }
+        };
+        let start = local
+            .checked_mul(row_bytes)
+            .ok_or_else(|| Error::invalid("PLE row offset overflow"))?;
+        let end = start
+            .checked_add(row_bytes)
+            .ok_or_else(|| Error::invalid("PLE row end overflow"))?;
+        if end > byte_len {
+            return Err(Error::invalid("PLE row outside mapped table"));
+        }
+        mmap.get(base + start..base + end)
+            .ok_or_else(|| Error::invalid("PLE row outside mapped file"))
+    }
+
+    /// Decode a single table row into `dst` (length `head_dim`).
+    /// # Errors
+    /// Rejects an out-of-bounds row index or a dequantization failure.
+    pub fn decode_row(&self, row: usize, dst: &mut [f32]) -> Result<()> {
+        self.check_row(row)?;
+        let head_dim = self.inner.head_dim;
+        match &self.inner.backing {
+            TableBacking::Mapped { dtype, .. } => dequantize(*dtype, self.mapped_row(row)?, dst)?,
+            TableBacking::MappedShards { dtype, .. } => {
+                decode_safetensors_row(*dtype, self.mapped_row(row)?, dst)?;
             }
             TableBacking::OwnedF32(data) => {
                 dst.copy_from_slice(&data[row * head_dim..(row + 1) * head_dim]);
