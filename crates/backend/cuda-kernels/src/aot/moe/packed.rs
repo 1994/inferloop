@@ -4,7 +4,7 @@
 //! waiting.
 use super::prompt;
 use crate::aot::driver::Function;
-use crate::aot::fatbin::{LoadedFatbin, MIN_SM80, embedded};
+use crate::aot::fatbin::{LoadedFatbin, MIN_SM80, cached_device, embedded};
 use crate::aot::runtime::{Argument, LaunchSpec};
 use crate::contract::buffer::Buffer;
 use crate::contract::kernels::{
@@ -47,7 +47,12 @@ const IQ4_NL_BYTES: usize = 18;
 /// Stored bytes of one `IQ4_XS` super-block.
 const IQ4_XS_BYTES: usize = 136;
 /// Every entry of the module.
-const ENTRIES: [&str; 53] = [
+/// The entry reporting whether the loaded code has the W4A4 FP4 tensor-core body.
+const FP4_MMA_PROBE: &str = "expert_fp4_mma_probe";
+/// Bytes of the probe's one `u32` answer.
+const PROBE_BYTES: usize = 4;
+
+const ENTRIES: [&str; 54] = [
     "expert_nvfp4",
     "expert_mxfp8",
     "expert_fp8_channel",
@@ -94,6 +99,7 @@ const ENTRIES: [&str; 53] = [
     "expert_prompt_swiglu_nvfp4",
     "expert_prompt_swiglu_nvfp4_k64",
     "expert_quantize_nvfp4_rows",
+    "expert_fp4_mma_probe",
     "expert_prompt_swiglu_w4a4",
     "expert_prompt_w4a4",
     "expert_prompt_nvfp4",
@@ -161,11 +167,34 @@ fn load_module(ordinal: usize) -> Result<Loaded> {
         let shared = prompt::dynamic_shared_limit(name);
         functions.insert(name, module.function_with_shared_memory(name, shared)?);
     }
+    let native_fp4_mma = module.has_native_fp4_mma() && fp4_mma_loaded(ordinal, &functions)?;
     Ok(Some(Arc::new(Entries {
         functions,
         pdl,
-        native_fp4_mma: module.has_native_fp4_mma(),
+        native_fp4_mma,
     })))
+}
+
+/// Whether the code the driver loaded for `ordinal` has the FP4 tensor-core body of the W4A4
+/// entries: an `SM12x` device without a matching arch-specific build runs the portable PTX, whose
+/// W4A4 entries trap. Synchronizes the device's own stream, so it runs at load, never in capture.
+fn fp4_mma_loaded(ordinal: usize, functions: &BTreeMap<&str, Arc<Function>>) -> Result<bool> {
+    let probe = functions
+        .get(FP4_MMA_PROBE)
+        .ok_or_else(|| Error::invariant("expert FP4 MMA probe not loaded"))?;
+    let device = cached_device(ordinal)?;
+    let output = device.alloc(PROBE_BYTES)?;
+    LaunchSpec::new(
+        Arc::clone(probe),
+        (1, 1, 1),
+        (1, 1, 1),
+        vec![Argument::Address(output.pointer())],
+    )
+    .enqueue_on_stream(device.stream())?;
+    // The download synchronizes the stream the probe ran on.
+    let mut word = [0_u8; PROBE_BYTES];
+    device.download(&output, &mut word)?;
+    Ok(u32::from_le_bytes(word) != 0)
 }
 
 /// Preload `expert-ops` on `ordinal` outside stream capture.

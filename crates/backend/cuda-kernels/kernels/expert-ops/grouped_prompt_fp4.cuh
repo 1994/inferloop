@@ -329,4 +329,11 @@ __global__ void __launch_bounds__(PROMPT_THREADS, 1) expert_prompt_w4a4(
                 routed, experts, max_tiles);
 }
 
+// Write 1 to `out` when the code the driver loaded for this device has the FP4 tensor-core body
+// of the W4A4 entries (an arch-specific SM120 build), 0 when it compiled the portable PTX, where
+// they trap. The host runs it once per device before selecting W4A4.
+__global__ void expert_fp4_mma_probe(uint32_t* __restrict__ out) {
+    *out = EXPERT_FP4_MMA;
+}
+
 }  // extern "C"

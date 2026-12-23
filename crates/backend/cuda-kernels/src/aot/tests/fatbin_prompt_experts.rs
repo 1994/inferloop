@@ -22,6 +22,14 @@ const INPUT: usize = 512;
 /// Input columns a multiple of 64 but not of 128 or 256: wide tables only, through the 64-column
 /// fused `SwiGLU` kernel.
 const INPUT_K64: usize = 320;
+/// Distinct row magnitudes of the test activations, cycling through `ROW_GAINS` steps.
+const ROW_GAINS: usize = 5;
+
+/// The magnitude of activation row `row`: 1, 1.5, 2, 2.5 or 3.
+fn row_gain(row: usize) -> f32 {
+    small(row % ROW_GAINS).mul_add(0.5, 1.0)
+}
+
 /// Which tile a batch sorts into.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Table {
@@ -198,11 +206,13 @@ fn check_tokens(
         table.extend(ranks.iter().map(|(id, _)| id.map_or(-1.0, small)));
         table.extend(ranks.iter().map(|&(_, weight)| weight));
     }
+    // Each row has its own magnitude, so the W4A4 encoding's per-row scales differ and a row
+    // read with another row's scale is caught.
     let x: Vec<f32> = (0..tokens * input)
-        .map(|i| small(i % 29).mul_add(0.004, -0.056))
+        .map(|i| small(i % 29).mul_add(0.004, -0.056) * row_gain(i / input))
         .collect();
     let rx: Vec<f32> = (0..tokens * ACTIVE * input)
-        .map(|i| small(i % 23).mul_add(0.005, -0.055))
+        .map(|i| small(i % 23).mul_add(0.005, -0.055) * row_gain(i / input))
         .collect();
     let d_x = device.upload(x.clone()).expect("x");
     let d_pair_inputs = device.upload(rx.clone()).expect("routed x");
