@@ -147,7 +147,7 @@
     "model/package": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 74,
+      "src_near": 75,
       "tests": 0
     },
     "model/providers": {
@@ -301,11 +301,11 @@
     }
   ],
   "totals": {
-    "all": 2250,
+    "all": 2251,
     "benches": 0,
-    "src": 1665,
+    "src": 1666,
     "src_inline": 0,
-    "src_near": 1665,
+    "src_near": 1666,
     "tests": 585
   }
 }

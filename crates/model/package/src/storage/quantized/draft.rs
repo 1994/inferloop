@@ -435,8 +435,8 @@ fn slice_bridge_stack(
         let offset = (idx as u64)
             .checked_mul(slice_elems)
             .ok_or_else(|| Error::invalid("DSpine slice offset overflow"))?;
+        let slot = format!("{prefix}.{idx}.{suffix}");
         let layer_source = WeightSource {
-            name: format!("{prefix}.{idx}.{suffix}"),
             shape: vec![*rows, *cols],
             bytes: slice_bytes,
             view: Some(WeightView {
@@ -447,15 +447,12 @@ fn slice_bridge_stack(
             }),
             ..source.clone()
         };
-        entries.push((
-            layer_source.name.clone(),
-            DeviceWeight::Float { data: layer_source },
-        ));
+        entries.push((slot, DeviceWeight::Float { data: layer_source }));
     }
     Ok(entries)
 }
 
-fn map_dspine_weights(
+pub(super) fn map_dspine_weights(
     sources: &BTreeMap<String, WeightSource>,
     block: Option<[usize; 2]>,
     num_layers: usize,
