@@ -194,10 +194,11 @@ impl<Hot, Cold, M: PrefixPolicy> TieredPrefixCache<Hot, Cold, M> {
         self.hot.unpin(tokens)
     }
 
-    /// Whether the hot tier holds at least one unpinned entry eligible for eviction.
+    /// Whether [`Self::evict_hot_with`] has entries to try: unpinned ones, or ones held for
+    /// followers to attach.
     #[must_use]
     pub fn has_evictable_hot(&self) -> bool {
-        self.hot.has_evictable()
+        self.hot.has_evictable() || !self.coalesce_pins.is_empty()
     }
 
     /// Publish a freshly coalesced prefix into the hot tier and protect it with a bounded
@@ -346,8 +347,12 @@ impl<Hot, Cold, M: PrefixPolicy> TieredPrefixCache<Hot, Cold, M> {
         }
     }
 
-    /// Reclaim one unpinned hot-tier snapshot and demote it into the cold tier if supported.
+    /// Reclaim one hot-tier snapshot and demote it into the cold tier if supported.
     /// Returns `Ok(true)` when a hot entry was reclaimed.
+    ///
+    /// Unpinned entries go first. When only pinned ones remain, the oldest follower-attach pins
+    /// are released: memory the device needs outranks a follower's chance to reuse a prefix,
+    /// which it can still restore from the cold tier.
     ///
     /// # Errors
     /// Propagates cache validation or backend demotion errors.
@@ -356,8 +361,14 @@ impl<Hot, Cold, M: PrefixPolicy> TieredPrefixCache<Hot, Cold, M> {
         D: PrefixDemote<Hot, Cold>,
         D::Error: From<infer_core::Error>,
     {
-        let Some(victim) = self.hot.evict_oldest_retired() else {
-            return Ok(false);
+        let victim = loop {
+            if let Some(victim) = self.hot.evict_oldest_retired() {
+                break victim;
+            }
+            let Some(oldest) = self.coalesce_pins.pop_front() else {
+                return Ok(false);
+            };
+            self.hot.unpin(&oldest);
         };
         let victim_session = victim.session;
         let victim = victim.snapshot;

@@ -204,7 +204,8 @@ impl CudaExecutor {
                 sequences: self.states.len() + self.pool.entries.len(),
                 maximum_sequences: self.maximum_states,
                 has_cached: !self.pool.entries.is_empty(),
-                has_prefix: self.prefix.has_evictable(),
+                // Snapshots held only in slot-pool pages own no memory to give up.
+                has_prefix: self.prefix.bytes() > 0 && self.prefix.has_evictable(),
             };
             match next_room_step(&facts) {
                 RoomStep::Fits => return Ok(()),

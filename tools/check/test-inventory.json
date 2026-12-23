@@ -81,7 +81,7 @@
     "engine/state": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 17,
+      "src_near": 18,
       "tests": 25
     },
     "engine/workloads": {
@@ -301,11 +301,11 @@
     }
   ],
   "totals": {
-    "all": 2242,
+    "all": 2243,
     "benches": 0,
-    "src": 1659,
+    "src": 1660,
     "src_inline": 0,
-    "src_near": 1659,
+    "src_near": 1660,
     "tests": 583
   }
 }

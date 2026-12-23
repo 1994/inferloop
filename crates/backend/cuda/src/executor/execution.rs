@@ -372,7 +372,7 @@ impl CudaExecutor {
             .saturating_add(step_snapshot_bytes);
         let device = self.loaded.device();
         device.reclaim_barrier()?;
-        while self.physical_available()? < floor {
+        while self.prefix.bytes() > 0 && self.physical_available()? < floor {
             let evicted = self.prefix.evict_hot(device, self.slots.as_mut());
             // A failed demotion may still have dropped an entry: reap before rechecking.
             device.reclaim_barrier()?;

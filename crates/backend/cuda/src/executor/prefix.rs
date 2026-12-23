@@ -333,14 +333,15 @@ impl PrefixStore {
         Ok(())
     }
 
-    /// Reclaim one unpinned hot-tier snapshot from VRAM, demoting it to host RAM if supported.
+    /// Reclaim one hot-tier snapshot from VRAM, demoting it to host RAM if supported. Whether a
+    /// snapshot left the hot tier; a failed demotion drops it, which frees its memory as well.
     pub fn evict_hot(&mut self, device: &CudaDevice, slots: Option<&mut SlotPool>) -> bool {
         let mut demoter = HostDemoter { device, slots };
         match self.cache.evict_hot_with(&mut demoter) {
             Ok(reclaimed) => reclaimed,
             Err(error) => {
-                tracing::warn!(target: "infer::cuda", %error, "host prefix demotion failed; dropping GPU prefix");
-                self.cache.hot_mut().evict_oldest().is_some()
+                tracing::warn!(target: "infer::cuda", %error, "host prefix demotion failed; dropped GPU prefix");
+                true
             }
         }
     }
