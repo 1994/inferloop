@@ -9,7 +9,7 @@
 | 设备身份 | `DeviceProfile`：型号、架构、SM 数、显存、显存时钟与位宽、L2、驱动版本与构建号；是所有调优键的一部分 | 换硬件或驱动自动重新测量 |
 | 调优预热 | 服务启动前在独立子进程中调优（超时 600 s，也会捕获 slot pool 以测到池宽度的形状），写准备戳；戳匹配时下次跳过 | `CUDA tuning preparation complete` |
 | 调优缓存 | `$XDG_CACHE_HOME/infer-cuda/tuning.json`（默认 `~/.cache/infer-cuda/`），每条带配对计时证据；`baselines/tuning.json` 随包分发 | — |
-| NVFP4 / FP8 投影 | `tuning/resident_gemm.rs`、`tuning/fp8_gemm.rs`：按 `(M, N, K)` 搜索 tile 与主循环，FP8 同时比较 cuBLASLt 候选 | `resident GEMM selected … source=measured` |
+| NVFP4 / FP8 投影 | `tuning/resident_gemm.rs`、`tuning/fp8_gemm.rs`：按 `(M, N, K)` 搜索 tile 与主循环；channel FP8 在走张量核心的行数上默认用 cuBLASLt 为本机选出的算法 | `resident GEMM selected … source=measured` |
 | BF16 池化 / prompt 投影 | `tuning/pool_dense.rs`：按实际行数比较 GEMV 与各 tile 的 tensor-core kernel，候选须与基线逐位相同 | `pooled dense choice …` |
 | 融合 SwiGLU tile | `tuning/resident_gemm/swiglu`：完整 codes / scales 逐位校验 | — |
 | attention、递推、norm | `tuning/attention`、`tuning/recurrent`、`tuning/gated_norm` 各自按形状实测 | `preparing hardware attention choices` |

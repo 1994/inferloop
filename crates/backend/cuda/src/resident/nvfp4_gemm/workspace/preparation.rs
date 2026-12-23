@@ -16,7 +16,7 @@ use crate::strategy::LinearTiling;
 use crate::tuning::pool_dense;
 use crate::tuning::prefill::vendor_dense;
 use crate::tuning::{
-    fp8_gemm::{self, prefill_choice, probe_inputs::Scope as ProbeInputsScope, select},
+    fp8_gemm::{self, library_choice, probe_inputs::Scope as ProbeInputsScope, select},
     projection_budget::{ProjectionKind, ProjectionShape},
     resident_gemm::{self, swiglu},
 };
@@ -640,11 +640,11 @@ impl Workspace {
                 if self.fp8_strategies.contains_key(&key) {
                     continue;
                 }
-                let lt_prefill = self
+                let library = self
                     .fp8
                     .get(&(rows, columns, 1))
                     .map(|(q, ..)| {
-                        prefill_choice(
+                        library_choice(
                             device,
                             &mut self.vendor_fp8,
                             buffer(q).map_err(device_error)?,
@@ -654,7 +654,7 @@ impl Workspace {
                     })
                     .transpose()?
                     .flatten();
-                let choice = if let Some(choice) = lt_prefill {
+                let choice = if let Some(choice) = library {
                     choice
                 } else if self.vendor_diagnostic {
                     let q = &self
@@ -684,7 +684,7 @@ impl Workspace {
                     )
                 };
                 self.fp8_strategies.insert(key, choice);
-                if lt_prefill.is_some() {
+                if library.is_some() {
                     weights
                         .resident_tuning
                         .complete_projection(ProjectionKind::Fp8, [rows, outputs, columns])?;

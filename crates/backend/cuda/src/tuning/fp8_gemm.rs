@@ -7,8 +7,7 @@ use super::measure::{measure_cold_warm, require_release_jit};
 use super::projection_budget::{GEMM_RANK, ProjectionKind};
 use super::resident_gemm::{MeasurementOrder, ResidentGemmKey, ResidentTuningSession};
 use super::search::{self, Protocol, Record};
-use crate::constants::AUX_KERNEL_TILE;
-use crate::constants::{FP8_MMA_MIN_ROWS, WIDE_PREFILL_LANES};
+use crate::constants::{AUX_KERNEL_TILE, FP8_MMA_MIN_ROWS};
 pub use crate::device::vendor_fp8::{AlgorithmConfig, LibraryIdentity};
 use crate::kernel_source::identity;
 use crate::kernel_source::runtime::f8e4m3fn;
@@ -968,9 +967,10 @@ pub(crate) fn vendor_autotune_enabled() -> bool {
     var("INFER_CUDA_FP8_LT_AUTOTUNE").is_ok_and(|value| value == "1" || value == "true")
 }
 
-/// Default prompt projection algorithm queried from the installed library for this device.
-/// The vendor heuristic warms zero-workspace candidates before graph capture.
-pub(crate) fn prefill_choice(
+/// Default algorithm for a tensor-core projection, queried from the installed library for this
+/// device. It serves prompt chunks and verification batches alike; narrower batches run the native
+/// GEMV. The vendor heuristic warms zero-workspace candidates before graph capture.
+pub(crate) fn library_choice(
     device: &CudaDevice,
     support: &mut vendor_fp8::Support,
     input: Buffer<'_, Fp8>,
@@ -982,7 +982,7 @@ pub(crate) fn prefill_choice(
         return Ok(None);
     }
     let [rows, outputs, _] = shape;
-    if rows < WIDE_PREFILL_LANES {
+    if rows < FP8_MMA_MIN_ROWS {
         return Ok(None);
     }
     let out = device.runtime().zeros::<f32>(rows * outputs)?;
@@ -994,7 +994,7 @@ pub(crate) fn prefill_choice(
     };
     let configs = support.prepare_candidates(gemm).map_err(device_error)?;
     let choice = configs.first().copied().map(Choice::Lt);
-    tracing::debug!(target: "infer::tuning", ?shape, ?choice, "FP8 prefill cuBLASLt default");
+    tracing::debug!(target: "infer::tuning", ?shape, ?choice, "FP8 cuBLASLt default");
     Ok(choice)
 }
 
