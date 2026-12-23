@@ -1,4 +1,5 @@
 //! Device tensors retained by the draft engine, before any graph is captured.
+use super::head;
 use super::weights::{DraftWeights, Geometry};
 use super::{
     DRAFT_MMA_SPLIT_SCRATCH_WIDTH, KEY_TILE, PROMPT_ROWS, ROW_FIELDS, ROW_TILE, SLOT_FIELDS,
@@ -99,7 +100,9 @@ fn pooled_vendor_bytes(g: &Geometry, slots: usize) -> Result<u64> {
             }
         }
     }
-    vendor_bytes(&reductions, &outputs)
+    vendor_bytes(&reductions, &outputs)?
+        .checked_add(head::bytes(rows, g.hidden).ok_or_else(overflow)?)
+        .ok_or_else(overflow)
 }
 
 /// K/V projection width of the draft's attention.
