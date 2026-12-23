@@ -746,16 +746,16 @@ fn heuristic_candidates_with_workspace(
     }
 }
 
-/// Descriptor owners must be retained beside all graphs that captured this support.
 /// Kernel a shape uses by default once the library has been asked.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum ShapeDefault {
+pub enum ShapeDefault {
     /// The library's first usable algorithm.
     Library(AlgorithmConfig),
     /// The library offers nothing usable, so the native kernels remain.
     Native,
 }
 
+/// Descriptor owners must be retained beside all graphs that captured this support.
 pub struct Support {
     device: CudaDevice,
     context: Option<Arc<Context>>,
