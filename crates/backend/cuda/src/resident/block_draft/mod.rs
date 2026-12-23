@@ -15,7 +15,7 @@ use crate::kernel_source::runtime::{Allocation, Graph};
 use infer_cuda_kernels::contract::{
     Buffer, DRAFT_KEY_TILE as KEY_TILE, DRAFT_ROW_TILE as ROW_TILE, DenseSegment, Draft,
     DraftAddNorm, DraftAttention, DraftContextSplit, DraftConv, DraftNorm, DraftProjection,
-    DraftRingStore, DraftRope, DraftSplit, DraftTop, DraftWalk, LMHEAD_MAX_BATCH_ROWS,
+    DraftRingStore, DraftRope, DraftSplit, DraftTop, DraftWalk, Kernels, LMHEAD_MAX_BATCH_ROWS,
     LMHEAD_MAX_TOPK, LMHEAD_TOP_BLOCKS, LmHeadTopKBuffers, MAX_DENSE_SEGMENT_ROWS,
     Partials as AttentionPartials, Projection, Recording, RowsKernel, RowsPlan, SegmentWeight,
     stacked_mma_serves,
@@ -26,15 +26,18 @@ use super::buffers::buffer;
 use super::capture::error;
 use super::projection_lowering::{Format, Lowering, Mode, lower};
 use crate::constants::WIDEST_PREFILL_LANES;
+use crate::device::cublaslt::Support;
 use crate::device::{CudaDevice, PinnedUpload, Readbacks, device_error};
 use crate::kernel_source::runtime::DType;
 use crate::kernel_source::runtime::bf16;
-use crate::mlp::ProjectionWeight;
+use crate::mlp::{Matrix, ProjectionWeight};
 use crate::tuning::attention::decode::grouped_parts_for;
 use infer_core::{Error, Result};
 use infer_ir::KvCacheEncoding;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::ptr;
 use std::sync::Arc;
 #[cfg(test)]
 use weights::SpineGeometry;
@@ -357,8 +360,9 @@ pub struct Engine {
     prompt: PromptIngest,
     rings: Rings,
     weights: Arc<DraftWeights>,
-    draft: Box<dyn Draft>,
-    projection: Box<dyn Projection>,
+    kernels: Kernels,
+    /// The vendor GEMM for wide dense projections; its narrowing scratch outlives the graphs.
+    vendor: RefCell<Support>,
 }
 
 impl Engine {
@@ -389,11 +393,9 @@ impl Engine {
         let features = zeros::<f32>(device, &[PROMPT_ROWS, geometry.hidden])?;
         let work = Ingest::new(device, &geometry, PROMPT_ROWS)?;
         let kernels = tile_kernels(device.ordinal());
-        let (draft, projection) = (kernels.draft, kernels.projection);
-        let graph = device.runtime().capture(|recording| {
-            let recorder = Recorder::new(&*draft, &*projection, recording);
-            record_ingest(&recorder, &weights, &rings, &work, features.operand())
-                .map_err(device_error)
+        let vendor = RefCell::new(Support::new(device));
+        let graph = capture_delegated(device, (&kernels, &vendor, &weights.head), |recorder| {
+            record_ingest(recorder, &weights, &rings, &work, features.operand())
         })?;
         let prompt = PromptIngest {
             features,
@@ -408,8 +410,8 @@ impl Engine {
             prompt,
             rings,
             weights,
-            draft,
-            projection,
+            kernels,
+            vendor,
         })
     }
 
@@ -576,17 +578,11 @@ impl Engine {
         let work = Ingest::new(device, &geometry, rows)?;
         let weights = &self.weights;
         let rings = &self.rings;
-        let draft = &*self.draft;
-        let projection = &*self.projection;
-        let graph = device
-            .runtime()
-            .capture(|recording| {
-                let recorder = Recorder::new(draft, projection, recording);
-                buffer(&features)
-                    .and_then(|features| record_ingest(&recorder, weights, rings, &work, features))
-                    .map_err(device_error)
-            })
-            .map_err(|error| device_error(format!("{slots}-slot verified ingestion: {error}")))?;
+        let delegation = (&self.kernels, &self.vendor, &weights.head);
+        let graph = capture_delegated(device, delegation, |recorder| {
+            record_ingest(recorder, weights, rings, &work, buffer(&features)?)
+        })
+        .map_err(|error| device_error(format!("{slots}-slot verified ingestion: {error}")))?;
         let verified = VerifiedIngest {
             graph,
             work,
@@ -594,18 +590,10 @@ impl Engine {
             _features: features,
         };
         let buffers = ProposeBuffers::new(device, &geometry, slots)?;
-        let graph = device
-            .runtime()
-            .capture(|recording| {
-                record_propose(
-                    &Recorder::new(draft, projection, recording),
-                    weights,
-                    rings,
-                    &buffers,
-                )
-                .map_err(device_error)
-            })
-            .map_err(|error| device_error(format!("{slots}-slot proposal: {error}")))?;
+        let graph = capture_delegated(device, delegation, |recorder| {
+            record_propose(recorder, weights, rings, &buffers)
+        })
+        .map_err(|error| device_error(format!("{slots}-slot proposal: {error}")))?;
         let meta = buffers.meta.len();
         let propose = Propose {
             graph,
@@ -621,9 +609,11 @@ impl Engine {
         })
     }
 
-    /// Drop the pooled graphs; the pool they read is going away.
+    /// Drop the pooled graphs and the vendor scratch only they read; the pool is going away.
     pub fn detach_pool(&mut self) {
         self.pooled.clear();
+        // The prompt graph keeps its own scratch alive; the next pool warms its widths afresh.
+        let _released = self.vendor.get_mut().release_scratch();
     }
 
     pub const fn attached(&self) -> bool {
@@ -983,21 +973,61 @@ impl ProposeBuffers {
 struct Recorder<'a> {
     draft: &'a dyn Draft,
     projection: &'a dyn Projection,
+    kernels: &'a Kernels,
     recording: &'a Recording<'a>,
+    vendor: Vendor<'a>,
+    /// The shared vocabulary head, which stays on the draft kernel: its vendor warmup would
+    /// allocate a vocabulary-wide F32 matrix while the pool attaches.
+    head: &'a ProjectionWeight,
 }
 
-impl<'a> Recorder<'a> {
-    const fn new(
-        draft: &'a dyn Draft,
-        projection: &'a dyn Projection,
-        recording: &'a Recording<'a>,
-    ) -> Self {
-        Self {
-            draft,
-            projection,
-            recording,
+/// One dense BF16 projection shape `(rows, weight, outputs, columns)` a capture may delegate.
+type VendorShape = (usize, Matrix<bf16>, usize, usize);
+
+/// How one capture records the dense BF16 projections the vendor GEMM takes.
+enum Vendor<'a> {
+    /// On the draft kernels, noting each shape so the vendor can warm it.
+    Collect(&'a RefCell<Vec<VendorShape>>),
+    /// Through the vendor GEMM, every shape it accepts warmed beforehand.
+    Record(&'a RefCell<Support>),
+}
+
+/// Capture `record` with the vendor GEMM taking the wide dense projections it serves.
+///
+/// cuBLAS picks its algorithm the first time it sees a shape, which capture forbids. A first
+/// capture on the draft kernels collects every dense shape, the vendor warms the ones it
+/// accepts, and the second capture records through it; the vendor declines any other shape the
+/// same way during both, so the two captures agree.
+///
+/// # Errors
+/// Propagates recording, warmup and capture failures.
+fn capture_delegated(
+    device: &CudaDevice,
+    (kernels, vendor, head): (&Kernels, &RefCell<Support>, &ProjectionWeight),
+    record: impl Fn(&Recorder<'_>) -> Result<()>,
+) -> Result<Graph> {
+    let capture = |mode: Vendor<'_>| {
+        device.runtime().capture(|recording| {
+            record(&Recorder {
+                draft: &*kernels.draft,
+                projection: &*kernels.projection,
+                kernels,
+                recording,
+                vendor: mode,
+                head,
+            })
+            .map_err(device_error)
+        })
+    };
+    if vendor.borrow().is_enabled() {
+        let shapes = RefCell::new(Vec::new());
+        drop(capture(Vendor::Collect(&shapes))?);
+        let mut vendor = vendor.borrow_mut();
+        for (rows, weight, outputs, columns) in shapes.into_inner() {
+            vendor.warm(rows, &weight, outputs, columns)?;
         }
     }
+    capture(Vendor::Record(vendor))
 }
 
 /// One field of the metadata buffer.
@@ -1042,6 +1072,35 @@ fn record_gemm(
     out: Buffer<'_, f32>,
     (rows, columns): (usize, usize),
 ) -> Result<()> {
+    if let Some(dense) = weight.dense()
+        && !ptr::eq(weight, r.head)
+    {
+        let outputs = out.len() / rows;
+        match &r.vendor {
+            Vendor::Collect(shapes) => {
+                shapes
+                    .borrow_mut()
+                    .push((rows, dense.clone(), outputs, columns));
+            }
+            Vendor::Record(vendor) => {
+                let mut vendor = vendor.borrow_mut();
+                // Draft kernels rewrite activations between projections, so no narrowed input
+                // is reused across them.
+                vendor.clear_narrow_cache();
+                let recorded = vendor.record_dense(
+                    (r.kernels, r.recording),
+                    input,
+                    dense,
+                    out,
+                    (rows, outputs, columns),
+                )?;
+                vendor.clear_narrow_cache();
+                if recorded {
+                    return Ok(());
+                }
+            }
+        }
+    }
     if matches!(weight, ProjectionWeight::GroupedInt { .. }) {
         return r
             .projection

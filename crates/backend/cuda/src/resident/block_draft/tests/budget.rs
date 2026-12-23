@@ -127,9 +127,12 @@ fn assert_quotes_match_allocations(device: &CudaDevice, g: Geometry) -> Result<(
             .values()
             .map(|(buffer, ..)| bytes(buffer))
             .sum::<u64>()
-            + w.mma_scratch.as_ref().map_or(0, bytes);
+            + w.mma_scratch.as_ref().map_or(0, bytes)
+            + w.context.as_ref().map_or(0, |split| {
+                bytes(&split.numerator) + bytes(&split.maxima) + bytes(&split.sums)
+            });
         assert_eq!(
-            budget::pooled_bytes(&g, slots, multiprocessors)?,
+            budget::pooled_tensor_bytes(&g, slots, multiprocessors)?,
             ingestion + floats + ints + partials,
             "{slots} slots"
         );
