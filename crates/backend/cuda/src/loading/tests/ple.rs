@@ -155,7 +155,6 @@ fn gather_prev_collects_oldest_first_across_history_prior_and_chunk() {
     assert_eq!(short, 0);
 }
 
-#[cfg(feature = "cuda-tile")]
 mod gpu {
     use super::super::super::ple::{PLE_INACTIVE_ROW, PleBudget, PleResidency, PleUploader};
     use crate::device::CudaDevice;
@@ -411,9 +410,13 @@ mod gpu {
         PleHostTable::from_f32(total_rows, ple.head_dim, data).unwrap()
     }
 
-    /// A device-resident uploader over staging sized for prompt chunks of `prefill_width` rows.
-    fn device_uploader(
+    /// Both places a table with a device gather kernel can live.
+    const RESIDENCIES: [PleResidency; 2] = [PleResidency::Device, PleResidency::HostMmap];
+
+    /// An uploader of `residency` over staging sized for prompt chunks of `prefill_width` rows.
+    fn uploader(
         device: &CudaDevice,
+        residency: PleResidency,
         ple: &PleNgram,
         table: &PleHostTable,
         prefill_width: usize,
@@ -423,16 +426,21 @@ mod gpu {
             .runtime()
             .zeros(ple_staging_rows(prefill_width) * ple.width())
             .unwrap();
+        // A spent budget keeps the table on the host.
+        let memory_budget = (residency == PleResidency::HostMmap).then_some(0);
         let uploader = PleUploader::new(
             device,
             &profile,
             ple.clone(),
             table.clone(),
             &staging,
-            PleBudget::default(),
+            PleBudget {
+                memory_budget,
+                ..PleBudget::default()
+            },
         )
         .unwrap();
-        assert_eq!(uploader.residency(), PleResidency::Device);
+        assert_eq!(uploader.residency(), residency);
         (uploader, staging)
     }
 
@@ -442,35 +450,47 @@ mod gpu {
         let device = CudaDevice::new(0).unwrap();
         let ple = small_ple();
         let table = small_table(&ple);
-        let (mut uploader, staging) = device_uploader(&device, &ple, &table, WIDE_CHUNK);
-        let chunk: Vec<u32> = (0..WIDE_CHUNK)
-            .map(|i| u32::try_from(2 + i % 13).unwrap())
-            .collect();
-        uploader
-            .upload_chunk(&device, &staging, &[], &[], &chunk)
-            .unwrap();
-        let got = device.runtime().read(&staging).unwrap();
         let width = ple.width();
-        let mut expected = vec![0.0f32; WIDE_CHUNK * width];
-        for (row, out) in expected.chunks_exact_mut(width).enumerate() {
-            let previous: &[u32] = if row == 0 { &[] } else { &chunk[row - 1..row] };
-            table.lookup_token(&ple, chunk[row], previous, out).unwrap();
+        for residency in RESIDENCIES {
+            let (mut uploader, staging) = uploader(&device, residency, &ple, &table, WIDE_CHUNK);
+            // Unread chunks queue behind each other; each must keep its own rows and indices.
+            for round in 0..3 {
+                let chunk: Vec<u32> = (0..WIDE_CHUNK)
+                    .map(|i| u32::try_from(2 + (i + round) % 13).unwrap())
+                    .collect();
+                uploader
+                    .upload_chunk(&device, &staging, &[], &[], &chunk)
+                    .unwrap();
+                if round == 1 {
+                    continue;
+                }
+                let got = device.runtime().read(&staging).unwrap();
+                let mut expected = vec![0.0f32; WIDE_CHUNK * width];
+                for (row, out) in expected.chunks_exact_mut(width).enumerate() {
+                    let previous: &[u32] = if row == 0 { &[] } else { &chunk[row - 1..row] };
+                    table.lookup_token(&ple, chunk[row], previous, out).unwrap();
+                }
+                assert_close(&got[..WIDE_CHUNK * width], &expected, 1e-6);
+            }
         }
-        assert_close(&got[..WIDE_CHUNK * width], &expected, 1e-6);
     }
 
     #[test]
     #[ignore = "cuda-device: requires a CUDA device"]
-    fn ple_uploader_uses_device_residency_for_small_table_and_matches_host_lookup() {
+    fn pooled_and_verify_rows_match_host_lookup_for_either_residency() {
         let device = CudaDevice::new(0).unwrap();
+        for residency in RESIDENCIES {
+            check_pooled_and_verify_rows(&device, residency);
+        }
+    }
+
+    fn check_pooled_and_verify_rows(device: &CudaDevice, residency: PleResidency) {
         let ple = small_ple();
         let table = small_table(&ple);
-        let (mut uploader, staging) = device_uploader(&device, &ple, &table, 1);
+        let (mut uploader, staging) = uploader(device, residency, &ple, &table, 1);
 
         let entries: &[(usize, &[u32], u32)] = &[(0, &[3, 4], 5), (2, &[7], 8)];
-        uploader
-            .upload_slots(&device, &staging, 3, entries)
-            .unwrap();
+        uploader.upload_slots(device, &staging, 3, entries).unwrap();
         let got = device.runtime().read(&staging).unwrap();
         let width = ple.width();
         let mut expected = vec![0.0f32; 3 * width];
@@ -485,7 +505,7 @@ mod gpu {
         let verify_entries: &[(usize, &[u32], &[u32])] =
             &[(0, &[1, 2], &[3, 4, 5]), (1, &[9], &[10, 11])];
         uploader
-            .upload_verify_lanes(&device, &staging, 3, verify_entries)
+            .upload_verify_lanes(device, &staging, 3, verify_entries)
             .unwrap();
         let got_verify = device.runtime().read(&staging).unwrap();
         let mut exp_verify = vec![0.0f32; 6 * width];
