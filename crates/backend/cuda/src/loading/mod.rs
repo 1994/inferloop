@@ -1276,6 +1276,11 @@ fn log_hardware_support(profile: &DeviceProfile, support: HardwareSupport) {
 /// # Errors
 /// Rejects a draft beside an MTP depth, and a draft block outside the verification widths.
 fn verify_with_draft(package: &QuantizedPackage, options: &mut LoadOptions) -> Result<()> {
+    if package.solospec.is_some() {
+        return Err(Error::unsupported(
+            "SoloSpec two-pass LoRA/LiteTree CUDA execution is not yet wired",
+        ));
+    }
     let Some(block) = package.block_draft_width() else {
         return Ok(());
     };

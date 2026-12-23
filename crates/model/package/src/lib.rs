@@ -22,6 +22,16 @@ pub use providers::family::{FormatSupport, ModelFamily};
 pub use providers::gguf::GgufAdapters;
 pub use providers::mlx::MlxAdapters;
 pub use providers::registry::ModelRegistry;
+pub use providers::solospec::{
+    ADAPTER_CONFIG_FILE as SOLOSPEC_ADAPTER_CONFIG_FILE,
+    ADAPTER_WEIGHTS_FILE as SOLOSPEC_ADAPTER_WEIGHTS_FILE,
+    LITETREE_CONFIG_FILE as SOLOSPEC_LITETREE_CONFIG_FILE, LITETREE_DIR as SOLOSPEC_LITETREE_DIR,
+    LITETREE_TENSOR_COUNT as SOLOSPEC_LITETREE_TENSOR_COUNT,
+    LITETREE_WEIGHTS_FILE as SOLOSPEC_LITETREE_WEIGHTS_FILE, LiteTreeConfig,
+    MASK_TOKEN as SOLOSPEC_MASK_TOKEN, ParsedLoraKey, SoloSpecAdapterConfig, SoloSpecTargetModule,
+    expected_lora_shape, is_solospec_dir, lora_key, parse_adapter_config, parse_litetree_config,
+    parse_lora_key,
+};
 pub use providers::support::{AdapterKind, AdapterOwner, AdapterSupport, SupportMatrixEntry};
 pub use storage::gguf;
 pub use storage::index::SafetensorsIndex;
@@ -34,8 +44,8 @@ pub use storage::mlx::MlxLayout;
 pub use storage::package::{ModelPackage, PackageManifest, WeightBinding, package_path};
 pub use storage::ple::{PleDeviceFormat, PleHostTable, PleShardSlice};
 pub use storage::quantized::{
-    DFlash2Package, DeviceWeight, FeatureLowering, QuantizedPackage, WeightEncoding, WeightSource,
-    WeightView,
+    DFlash2Package, DeviceWeight, FeatureLowering, QuantizedPackage, SoloSpecLoraPair,
+    SoloSpecPackage, WeightEncoding, WeightSource, WeightView,
 };
 pub use storage::safetensors::{
     SafetensorsFile, TensorDtype, TensorHeader, convert_float_bytes, validate_float_bytes,
