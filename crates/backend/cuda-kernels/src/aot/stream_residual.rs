@@ -3,7 +3,7 @@ use super::fatbin::{LoadedFatbin, MIN_SM75, MIN_SM80, embedded};
 use super::runtime::{Argument, Function, LaunchSpec};
 use crate::contract::attention::KvBuffers;
 use crate::contract::buffer::{Bf16, Buffer, Width};
-use crate::contract::catalog::{QSA_HEAD_DIM, QSA_MAX_QUERY_GROUP};
+use crate::contract::catalog::QSA_HEAD_DIM;
 use crate::contract::draft::DraftWalk;
 use crate::contract::kernels::{
     CONV_HISTORY, ConvBf16Buffers, ConvBuffers, DELTA_STAGED_INPUTS, PoolDeltaBf16Buffers,
@@ -687,11 +687,15 @@ fn validate_qsa_plan(
         || buffers.k_raw_ring.len() != QSA_RAW_RING_SLOTS * plan.idx_dim
         || buffers.selected_blocks.len() < plan.rows * plan.top_blocks
         || buffers.selected_counts.len() < plan.rows
+        || buffers.metadata.len() < SparseAttentionBuffers::metadata_len(&plan)
         || buffers.cache.rows().is_none()
     {
         return Err(Error::invalid("sparse attention buffer lengths disagree"));
     }
-    if let Some(qsa) = &buffers.flashinfer_qsa
+    // Scratch is checked only for a step that takes the Tensor-Core path: one workspace
+    // serves every sparse layer, including those the SIMT kernels attend.
+    if buffers.tensor_core_qsa(&plan)
+        && let Some(qsa) = &buffers.flashinfer_qsa
         && (qsa.max_splits < 2
             || qsa.topk_tokens < plan.top_blocks * plan.compress_ratio + plan.compress_ratio
             || qsa.q_bf16.len() < q_len
@@ -851,12 +855,7 @@ impl FatbinStreamResidual {
             .cache
             .rows()
             .ok_or_else(|| Error::invalid("sparse attention cache layout"))?;
-        if plan.head_dim == QSA_HEAD_DIM
-            && plan.query_heads / plan.kv_heads <= QSA_MAX_QUERY_GROUP
-            && matches!(
-                buffers.cache.buffers,
-                KvBuffers::Fp8 { .. } | KvBuffers::Bf16 { .. }
-            )
+        if buffers.tensor_core_qsa(&plan)
             && let Some(qsa) = &buffers.flashinfer_qsa
             && let Some(entries) = qsa_entries(self.ordinal)?
         {

@@ -1,6 +1,7 @@
 //! Kernel contract for multi-stream residual decoder operators.
-use crate::contract::attention::KvCache;
+use crate::contract::attention::{KvBuffers, KvCache};
 use crate::contract::buffer::{Bf16, Buffer};
+use crate::contract::catalog::{QSA_HEAD_DIM, QSA_MAX_QUERY_GROUP};
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
 
@@ -15,6 +16,9 @@ pub const QSA_MAX_TOP_BLOCKS: usize = 512;
 pub const QSA_MAX_HEAD_DIM: usize = 256;
 /// Maximum KV splits used by `FlashInfer` QSA sparse paged attention (`>= 2` skips output gate).
 pub const QSA_MAX_SPLITS: usize = 16;
+/// `i32` fields of one sparse attention metadata record: a row's own record under rule 0 (its
+/// position in field 2), the single contiguous-run record under rule 1.
+pub const QSA_METADATA_FIELDS: usize = 4;
 
 /// Geometry and numeric contract for one block-pooled sparse attention step.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,6 +58,7 @@ pub struct SparseAttentionPlan {
 }
 
 /// Scratch buffers for `FlashInfer` Tensor-Core QSA (`head_dim == 256`, `Fp8`/`Bf16` KV).
+#[derive(Clone, Copy)]
 pub struct SparseQsaScratch<'a> {
     pub q_bf16: Buffer<'a, Bf16>,
     pub indices: Buffer<'a, i32>,
@@ -79,6 +84,36 @@ pub struct SparseAttentionBuffers<'a> {
     pub metadata: Buffer<'a, i32>,
     pub table: Buffer<'a, i32>,
     pub flashinfer_qsa: Option<SparseQsaScratch<'a>>,
+}
+
+impl SparseAttentionBuffers<'_> {
+    /// Whether `plan` attends through Tensor-Core QSA: scratch is bound, the head geometry and
+    /// KV format are the ones the kernel serves, and the cache holds whole KV blocks, since the
+    /// kernel addresses complete pages only. Any other step attends through the SIMT kernels.
+    #[must_use]
+    pub fn tensor_core_qsa(&self, plan: &SparseAttentionPlan) -> bool {
+        self.flashinfer_qsa.is_some()
+            && plan.head_dim == QSA_HEAD_DIM
+            && plan.kv_heads > 0
+            && plan.query_heads / plan.kv_heads <= QSA_MAX_QUERY_GROUP
+            && matches!(
+                self.cache.buffers,
+                KvBuffers::Fp8 { .. } | KvBuffers::Bf16 { .. }
+            )
+            && self.cache.rows().is_some_and(|rows| {
+                plan.kv_block > 0 && rows >= plan.kv_block && rows.is_multiple_of(plan.kv_block)
+            })
+    }
+
+    /// `i32` metadata a step of `plan` reads: one record per row under rule 0, one otherwise.
+    #[must_use]
+    pub const fn metadata_len(plan: &SparseAttentionPlan) -> usize {
+        if plan.rule == 0 {
+            plan.rows.saturating_mul(QSA_METADATA_FIELDS)
+        } else {
+            QSA_METADATA_FIELDS
+        }
+    }
 }
 
 /// Common `[rows, streams, width]` geometry for multi-stream residual launches.
