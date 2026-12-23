@@ -62,8 +62,7 @@ fn pooled_quote_covers_scratch_tree_meta_and_adapter_intermediate() {
 fn scale_and_pack_bf16_folds_lora_scale_exactly() {
     let vals = [1.5_f32, -0.25, 3.0, 0.0];
     let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let packed = weights::scale_and_pack_bf16(&raw, infer_models::TensorDtype::F32, 2.0)
-        .expect("pack scaled");
+    let packed = weights::scale_and_pack_bf16(&raw, TensorDtype::F32, 2.0).expect("pack scaled");
     let got: Vec<f32> = packed.iter().map(|h| h.to_f32()).collect();
     assert_eq!(got, vec![3.0, -0.5, 6.0, 0.0]);
 }
