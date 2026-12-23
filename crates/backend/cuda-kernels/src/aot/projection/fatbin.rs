@@ -37,7 +37,7 @@ const PROJECTION_FP8_FATBIN: &[u8] =
 const PROJECTION_FP4_FATBIN: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/projection-fp4.fatbin"));
 
-const DENSE_ENTRIES: [&str; 33] = [
+const DENSE_ENTRIES: [&str; 34] = [
     "proj_pack_row",
     "proj_unpack_row",
     "proj_pack_three",
@@ -68,6 +68,7 @@ const DENSE_ENTRIES: [&str; 33] = [
     "proj_dense_bf16_mma_io",
     "proj_dense_bf16_mma_f32",
     "proj_dense_bf16_mma_narrow",
+    "proj_dense_bf16_skinny",
     "proj_dense_f32",
     "proj_dense_f16",
     "proj_grouped_int",
@@ -282,6 +283,18 @@ const MMA_BM: usize = 32;
 const MMA_BN: usize = 64;
 const MMA_NARROW_TILE: usize = 16;
 const MMA_NARROW_MAX_OUTPUTS: usize = 64;
+/// Outputs the CUDA-core skinny projection takes (`SKINNY_MAX_OUTPUTS`): a few FLOPs per input
+/// element, where a tensor-core tile walks the whole reduction from a handful of blocks.
+const SKINNY_MAX_OUTPUTS: usize = 16;
+/// Rows per skinny block (`SKINNY_ROWS`).
+const SKINNY_ROWS: usize = 1;
+/// Threads of one skinny block (`SKINNY_THREADS`).
+const SKINNY_THREADS: u32 = 256;
+/// Input columns per vector read of the skinny projection.
+const SKINNY_VECTOR: usize = 4;
+/// Byte alignment of the skinny projection's float4 input and four-element weight reads.
+const SKINNY_INPUT_ALIGN: u64 = 16;
+const SKINNY_WEIGHT_ALIGN: u64 = 8;
 const MMA_ROW_THRESHOLD: usize = LMHEAD_MAX_BATCH_ROWS + 1;
 
 fn proj_module(ordinal: usize) -> Result<Arc<CoreEntries>> {
@@ -394,8 +407,15 @@ fn launch_dense_bf16_matrix(
     recording.retain(out);
     recording.retain(x);
     recording.retain(w);
+    let skinny = outputs <= SKINNY_MAX_OUTPUTS
+        && columns.is_multiple_of(SKINNY_VECTOR)
+        && x.address().is_multiple_of(SKINNY_INPUT_ALIGN)
+        && w.address().is_multiple_of(SKINNY_WEIGHT_ALIGN);
     let (entry, grid, threads) = if use_mma && rows >= MMA_ROW_THRESHOLD {
-        if outputs <= MMA_NARROW_MAX_OUTPUTS {
+        if skinny {
+            let gx = u32_of(rows.div_ceil(SKINNY_ROWS))?;
+            ("proj_dense_bf16_skinny", (gx, 1, 1), (SKINNY_THREADS, 1, 1))
+        } else if outputs <= MMA_NARROW_MAX_OUTPUTS {
             let gx = u32_of(outputs.div_ceil(MMA_NARROW_TILE))?;
             let gy = u32_of(rows.div_ceil(MMA_NARROW_TILE))?;
             (

@@ -611,6 +611,83 @@ fn fatbin_projection_dense_parity() {
     );
 }
 
+/// Runs the native dense projection over `rows` rows of a fixed input and returns its outputs.
+fn native_dense(device: &Device, (rows, outputs, cols): (usize, usize, usize)) -> Vec<f32> {
+    let proj = kernels(0).projection;
+    let d_x = device.upload(skinny_input(rows, cols)).expect("x");
+    let d_w = device.upload(skinny_weight(outputs, cols)).expect("w");
+    let d_out = device.upload(vec![f32::NAN; rows * outputs]).expect("out");
+    run_graph(device, |rec| {
+        proj.dense(
+            rec,
+            &DenseRowsPlan {
+                kernel: DenseKernel::Native,
+                rows,
+                outputs,
+                columns: cols,
+            },
+            d_out.buffer(),
+            d_x.buffer(),
+            d_w.bf16_buffer(),
+        )
+    })
+    .expect("native dense");
+    device.read(&d_out).expect("read")
+}
+
+fn skinny_input(rows: usize, cols: usize) -> Vec<f32> {
+    (0..rows * cols)
+        .map(|i| (idx_f32(i % 251) - 125.0).mul_add(0.0037, idx_f32(i % 7) * 1e-5))
+        .collect()
+}
+
+fn skinny_weight(outputs: usize, cols: usize) -> Vec<bf16> {
+    (0..outputs * cols)
+        .map(|i| bf16::from_f32((idx_f32(i % 97) - 48.0) * 0.011))
+        .collect()
+}
+
+/// Many-row projections with at most sixteen outputs (hyper-connection mixing, expert gates)
+/// against an F64 reference over the exact F32 inputs, with every output a function of its
+/// own row alone whatever the batch width.
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_projection_dense_skinny_matches_reference() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    for (rows, outputs, cols) in [(37, 4, 8192), (128, 1, 2048), (9, 16, 260), (33, 3, 262)] {
+        let got = native_dense(&device, (rows, outputs, cols));
+        let x = skinny_input(rows, cols);
+        let w = skinny_weight(outputs, cols);
+        let want: Vec<f64> = (0..rows * outputs)
+            .map(|i| {
+                let (r, o) = (i / outputs, i % outputs);
+                (0..cols)
+                    .map(|c| f64::from(x[r * cols + c]) * f64::from(f32::from(w[o * cols + c])))
+                    .sum()
+            })
+            .collect();
+        let peak = want.iter().fold(1.0f64, |p, v| p.max(v.abs()));
+        // Columns that are not a multiple of four take the tensor-core tile, which rounds the
+        // input to BF16.
+        let tolerance = if cols.is_multiple_of(4) { 1e-5 } else { 1e-2 };
+        for (index, (&g, &e)) in got.iter().zip(&want).enumerate() {
+            assert!(
+                (f64::from(g) - e).abs() <= tolerance * peak,
+                "skinny {rows}x{outputs}x{cols} at {index}: {g} vs {e}"
+            );
+        }
+    }
+    let narrow = native_dense(&device, (37, 4, 8192));
+    let wide = native_dense(&device, (300, 4, 8192));
+    assert!(
+        narrow
+            .iter()
+            .zip(&wide)
+            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "skinny rows depend on the batch width"
+    );
+}
+
 #[test]
 #[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_projection_dense_segments_parity() {

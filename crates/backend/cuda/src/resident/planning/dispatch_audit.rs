@@ -11,7 +11,7 @@ use crate::resident::projection_lowering::{Format, Lowering, Mode, Quantized, lo
 use crate::resident::readout::prompt_logits;
 use crate::resident::recurrent_prefill::{delta_chunk_enabled, delta_chunk_ordered};
 use crate::tuning::attention::decode::partitions;
-use crate::tuning::prefill::delegate_dense_for;
+use crate::tuning::prefill::vendor_dense;
 use infer_cuda_kernels::contract::NARROW_GRANULE;
 use infer_cuda_kernels::contract::catalog::{
     ATTENTION_DECODE_SPLIT_KV, ATTENTION_PREFILL_CANONICAL, ATTENTION_PREFILL_FLASHINFER_BF16,
@@ -452,7 +452,7 @@ fn classify_dense_prompt(
 ) -> DensePrompt {
     // cuBLAS takes a delegated shape only when the activations fill whole narrow granules; the
     // measured prompt choice runs every other dense prompt, so those name no cell.
-    let delegated = delegate_dense_for(width, outputs, columns, !weights.expert_banks.is_empty())
+    let delegated = vendor_dense(width, outputs, columns)
         && width.saturating_mul(columns).is_multiple_of(NARROW_GRANULE);
     if delegated && cublas {
         DensePrompt {

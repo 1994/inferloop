@@ -2329,7 +2329,6 @@ fn warm_delegated(
     if !delegated.is_enabled() {
         return;
     }
-    let has_experts = !weights.expert_banks.is_empty();
     let bf16_out = weights.activation_dtype == ActivationDtype::Bf16;
     let skip_weight = logits_only_weight(graph, weights);
     // The fused draft projection is bound outside `projections` but prompt chunks record it too.
@@ -2347,9 +2346,9 @@ fn warm_delegated(
         for width in geometry.widths() {
             // A shape that fails to warm is planned again, and its error surfaces, at capture.
             let warmed = if bf16_out {
-                delegated.warm_bf16_for(width, dense, rows, columns, has_experts)
+                delegated.warm_bf16(width, dense, rows, columns)
             } else {
-                delegated.warm_for(width, dense, rows, columns, has_experts)
+                delegated.warm(width, dense, rows, columns)
             };
             if let Err(error) = warmed {
                 tracing::debug!(target: "infer::tuning", %error, width, "cuBLASLt warmup skipped");

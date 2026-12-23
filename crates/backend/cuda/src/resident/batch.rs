@@ -228,7 +228,7 @@ pub(super) struct BatchBuilder<'a> {
     pub delegated: Option<&'a mut Support>,
     /// Vendor GEMMs for the dense projections of pooled verification wider than the multi-row
     /// kernels' sweet spot; its shapes are warmed before each verify graph is captured.
-    pub verify_vendor: Option<&'a Support>,
+    pub verify_vendor: Option<&'a mut Support>,
     pub attention: &'a mut attention_decode::Workspace,
     pub states: &'a mut States,
     pub fp8_states: &'a mut NarrowCaches,

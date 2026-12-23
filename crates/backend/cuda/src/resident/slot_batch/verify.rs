@@ -624,7 +624,7 @@ impl BatchBuilder<'_> {
                 node,
                 arena,
                 self.weights,
-                (self.nvfp4, self.verify_vendor),
+                (self.nvfp4, self.verify_vendor.as_deref_mut()),
                 // Candidate lanes must not change the target head's reduction policy.
                 // Use the ordinary pool's slot count even in a narrow verification.
                 self.graph.features.map(|_| self.width),
@@ -882,14 +882,13 @@ impl BatchBuilder<'_> {
 
     /// Run every dense projection shape a `lanes`-row verify graph may hand to the vendor GEMM
     /// once before capture: cuBLAS picks its algorithm on first sight, which capture forbids.
-    fn warm_verify_vendor(&self, lanes: usize) -> Result<()> {
-        let Some(vendor) = self.verify_vendor else {
+    fn warm_verify_vendor(&mut self, lanes: usize) -> Result<()> {
+        let Some(vendor) = self.verify_vendor.as_deref_mut() else {
             return Ok(());
         };
         if lanes <= MAX_DENSE_SEGMENT_ROWS {
             return Ok(());
         }
-        let has_experts = !self.weights.expert_banks.is_empty();
         // The arena keeps BF16 activations except the logits, which stay F32.
         let bf16_arena = self.weights.activation_dtype == ActivationDtype::Bf16;
         let mut shapes = BTreeSet::new();
@@ -912,10 +911,13 @@ impl BatchBuilder<'_> {
             if !shapes.insert((outputs, columns, bf16_out)) {
                 continue;
             }
-            if bf16_out {
-                vendor.warm_bf16_for(lanes, dense, outputs, columns, has_experts)?;
+            if !bf16_arena {
+                // F32 activations narrow into a BF16 scratch the warm allocates.
+                vendor.warm(lanes, dense, outputs, columns)?;
+            } else if bf16_out {
+                vendor.warm_bf16(lanes, dense, outputs, columns)?;
             } else {
-                vendor.warm_bf16_f32_for(lanes, dense, outputs, columns, has_experts)?;
+                vendor.warm_bf16_f32(lanes, dense, outputs, columns)?;
             }
         }
         Ok(())

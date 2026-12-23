@@ -13,7 +13,7 @@ use crate::resident::tensor_buffer as buffer;
 use crate::resident::{ProgramWeights, prefill_projection::MlpPlan};
 use crate::strategy::LinearTiling;
 use crate::tuning::pool_dense;
-use crate::tuning::prefill::delegate_dense_for;
+use crate::tuning::prefill::vendor_dense;
 use crate::tuning::{
     fp8_gemm::{self, prefill_choice, probe_inputs::Scope as ProbeInputsScope, select},
     projection_budget::{ProjectionKind, ProjectionShape},
@@ -75,7 +75,7 @@ pub(super) const fn prompt_dense_eligible(
     let [rows, outputs, columns] = shape;
     let activation_elements = rows.saturating_mul(columns);
     !(delegated_dense
-        && delegate_dense_for(rows, outputs, columns, has_experts)
+        && vendor_dense(rows, outputs, columns)
         && activation_elements.is_multiple_of(NARROW_GRANULE))
 }
 

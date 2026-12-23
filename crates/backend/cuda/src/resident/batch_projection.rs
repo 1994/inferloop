@@ -201,14 +201,13 @@ fn record_slot_dense_bf16(
         && lanes > MAX_DENSE_SEGMENT_ROWS
         && let Some(vendor) = vendor
     {
-        let has_experts = !weights.expert_banks.is_empty();
         let extents = (lanes, outputs, columns);
         let recorded = if output_memory.dtype() == ActivationDtype::Bf16 {
             let out = output_memory.buffer_bf16().map_err(error)?;
-            vendor.record_dense_bf16_for(scope, input, dense, out, extents, has_experts)?
+            vendor.record_dense_bf16(scope, input, dense, out, extents)?
         } else {
             let out = buffer(output_memory)?;
-            vendor.record_dense_bf16_f32_for(scope, input, dense, out, extents, has_experts)?
+            vendor.record_dense_bf16_f32(scope, input, dense, out, extents)?
         };
         if recorded {
             return Ok(());
@@ -420,7 +419,7 @@ pub(super) fn record_slots(
     node: &TensorNode,
     arena: &super::ActivationArena,
     weights: &ProgramWeights,
-    (nvfp4, vendor): (&mut nvfp4_gemm::Workspace, Option<&Support>),
+    (nvfp4, vendor): (&mut nvfp4_gemm::Workspace, Option<&mut Support>),
     arithmetic_rows: Option<usize>,
 ) -> Result<()> {
     if weights.constants.contains_key(&node.inputs[0]) {
@@ -432,7 +431,7 @@ pub(super) fn record_slots(
             node,
             arena,
             weights,
-            (nvfp4, vendor),
+            (nvfp4, vendor.as_deref()),
             input,
             arithmetic_rows,
         );
@@ -459,6 +458,27 @@ pub(super) fn record_slots(
         columns,
     )? {
         return Ok(());
+    }
+    if let (Some(vendor), Some(dense)) = (vendor, weight.dense())
+        && lanes > MAX_DENSE_SEGMENT_ROWS
+    {
+        // Past the multi-row kernels' rows a vendor GEMM over the BF16-narrowed input stages
+        // tiles and splits long reductions, where the native tiles leave most SMs idle. The
+        // native wide tiles round the input to BF16 too. Verify graphs keep no narrowed-input
+        // reuse across nodes, so every projection narrows its own input.
+        vendor.clear_narrow_cache();
+        let extents = (lanes, output.columns, columns);
+        if vendor.record_dense(
+            (&weights.kernels, scope),
+            input.buffer,
+            dense,
+            output.buffer,
+            extents,
+        )? {
+            vendor.clear_narrow_cache();
+            nvfp4.clear_quant_reuse();
+            return Ok(());
+        }
     }
     record_slots_f32_lowering(
         scope,

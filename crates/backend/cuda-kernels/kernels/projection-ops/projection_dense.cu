@@ -25,4 +25,5 @@ using namespace proj_ops;
 #include "quantize.cuh"
 #include "dense_gemm.cuh"
 #include "dense_mma.cuh"
+#include "dense_skinny.cuh"
 #include "grouped_int.cuh"

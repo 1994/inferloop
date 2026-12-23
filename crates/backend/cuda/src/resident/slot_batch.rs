@@ -826,7 +826,7 @@ impl SlotPool {
         let mut nvfp4 = pool_workspace(device, graph, weights, (lanes, verify), &narrow_slots)?;
         let (mut placeholder_states, mut placeholder_fp8) = (States::new(), NarrowCaches::new());
         let mut lanes_attention = lanes_workspace(device, graph, weights, width, verify)?;
-        let vendor = Support::new(device);
+        let mut vendor = Support::new(device);
         let (decode, verify_graph, decode_narrow, narrow, narrow_roots) = Self::build_pool_graphs(
             &mut batch::BatchBuilder {
                 device,
@@ -848,7 +848,7 @@ impl SlotPool {
                 table_root: None,
                 lanes_attention: None,
                 burst: None,
-                verify_vendor: Some(&vendor),
+                verify_vendor: Some(&mut vendor),
             },
             (&mut states, &mut fp8, &mut lanes_attention),
             (verify, &narrow_slots, tables.root()?),

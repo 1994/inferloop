@@ -1781,7 +1781,6 @@ fn warm_delegated(
     if !delegated.is_enabled() {
         return;
     }
-    let has_experts = !weights.expert_banks.is_empty();
     let bf16_out = weights.activation_dtype == ActivationDtype::Bf16;
     let logits_weight = graph
         .logits
@@ -1802,9 +1801,9 @@ fn warm_delegated(
         let [rows, columns] = dense.shape();
         for &width in buckets {
             let warmed = if bf16_out {
-                delegated.warm_bf16_for(width, dense, rows, columns, has_experts)
+                delegated.warm_bf16(width, dense, rows, columns)
             } else {
-                delegated.warm_for(width, dense, rows, columns, has_experts)
+                delegated.warm(width, dense, rows, columns)
             };
             if let Err(err) = warmed {
                 tracing::debug!(target: "infer::tuning", %err, width, "cuBLASLt warmup skipped");
