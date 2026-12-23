@@ -57,9 +57,6 @@ pub fn nvfp4_ineligible(package: &QuantizedPackage, target: Arch) -> Result<Opti
     if package.declared_kv_cache()? != Some(KvCacheEncoding::Fp8E4m3) {
         return Ok(Some("the checkpoint declares no calibrated FP8 KV scales"));
     }
-    if package.draft_reads_target_kv() {
-        return Ok(Some("the attached draft reads the target KV"));
-    }
     Ok(graph_ineligible(&package.graph))
 }
 
