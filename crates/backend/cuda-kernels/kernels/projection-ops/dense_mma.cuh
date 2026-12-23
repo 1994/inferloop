@@ -1,4 +1,9 @@
 // Ampere+ WMMA/MMA dense BF16 prompt projection tiles and entries.
+//
+// The 32x64 tile entries take row tiles on `blockIdx.x` and output tiles on `blockIdx.y`, so the
+// row tiles sharing one weight tile are scheduled together and read it once from DRAM: a large
+// head (a 248K vocabulary is a 1 GB weight) otherwise streams once per row tile. Each block's
+// arithmetic, and so every output bit, is independent of the order.
 #pragma once
 
 namespace {
@@ -134,8 +139,8 @@ extern "C" __global__ void proj_dense_bf16_mma(
     const int warp_id = tid >> 5;
     const int warp_m = warp_id >> 1;
     const int warp_n = warp_id & 1;
-    const int m_base = static_cast<int>(blockIdx.y) * BM;
-    const int n_base = static_cast<int>(blockIdx.x) * BN;
+    const int m_base = static_cast<int>(blockIdx.x) * BM;
+    const int n_base = static_cast<int>(blockIdx.y) * BN;
     const bool x_vec_ok = ((cols & 3) == 0) && ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u);
     const bool w_vec_ok = ((cols & 7) == 0) && ((reinterpret_cast<uintptr_t>(w) & 15u) == 0u);
 
@@ -199,8 +204,8 @@ extern "C" __global__ void proj_dense_bf16_mma(
     }
 #else
     const int tid = static_cast<int>(threadIdx.x);
-    const int m_base = static_cast<int>(blockIdx.y) * 32;
-    const int n_base = static_cast<int>(blockIdx.x) * 64;
+    const int m_base = static_cast<int>(blockIdx.x) * 32;
+    const int n_base = static_cast<int>(blockIdx.y) * 64;
     for (int iter = 0; iter < 16; ++iter) {
         const int idx = tid + iter * 128;
         const int gm = m_base + (idx >> 6);
@@ -245,8 +250,8 @@ extern "C" __global__ void proj_dense_bf16_mma_io(
     const int warp_id = tid >> 5;
     const int warp_m = warp_id >> 1;
     const int warp_n = warp_id & 1;
-    const int m_base = static_cast<int>(blockIdx.y) * BM;
-    const int n_base = static_cast<int>(blockIdx.x) * BN;
+    const int m_base = static_cast<int>(blockIdx.x) * BM;
+    const int n_base = static_cast<int>(blockIdx.y) * BN;
     const bool x_vec_ok = ((cols & 3) == 0) && ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u);
     const bool w_vec_ok = ((cols & 7) == 0) && ((reinterpret_cast<uintptr_t>(w) & 15u) == 0u);
 
@@ -310,8 +315,8 @@ extern "C" __global__ void proj_dense_bf16_mma_io(
     }
 #else
     const int tid = static_cast<int>(threadIdx.x);
-    const int m_base = static_cast<int>(blockIdx.y) * 32;
-    const int n_base = static_cast<int>(blockIdx.x) * 64;
+    const int m_base = static_cast<int>(blockIdx.x) * 32;
+    const int n_base = static_cast<int>(blockIdx.y) * 64;
     for (int iter = 0; iter < 16; ++iter) {
         const int idx = tid + iter * 128;
         const int gm = m_base + (idx >> 6);
@@ -357,8 +362,8 @@ extern "C" __global__ void proj_dense_bf16_mma_f32(
     const int warp_id = tid >> 5;
     const int warp_m = warp_id >> 1;
     const int warp_n = warp_id & 1;
-    const int m_base = static_cast<int>(blockIdx.y) * BM;
-    const int n_base = static_cast<int>(blockIdx.x) * BN;
+    const int m_base = static_cast<int>(blockIdx.x) * BM;
+    const int n_base = static_cast<int>(blockIdx.y) * BN;
     const bool x_vec_ok = ((cols & 3) == 0) && ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u);
     const bool w_vec_ok = ((cols & 7) == 0) && ((reinterpret_cast<uintptr_t>(w) & 15u) == 0u);
 
@@ -422,8 +427,8 @@ extern "C" __global__ void proj_dense_bf16_mma_f32(
     }
 #else
     const int tid = static_cast<int>(threadIdx.x);
-    const int m_base = static_cast<int>(blockIdx.y) * 32;
-    const int n_base = static_cast<int>(blockIdx.x) * 64;
+    const int m_base = static_cast<int>(blockIdx.x) * 32;
+    const int n_base = static_cast<int>(blockIdx.y) * 64;
     for (int iter = 0; iter < 16; ++iter) {
         const int idx = tid + iter * 128;
         const int gm = m_base + (idx >> 6);

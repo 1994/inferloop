@@ -28,6 +28,8 @@ const MMA_SMALL_THREADS: u32 = 128;
 const MMA_WIDE_M: usize = 64;
 const MMA_WIDE_N: usize = 128;
 const MMA_WIDE_THREADS: u32 = 256;
+/// Largest `gridDim.y` a launch accepts.
+const MAX_GRID_Y: usize = 65_535;
 const MAX_ATTN_DIM: usize = 512;
 const COEFF_STRIDE_FACTOR: usize = 4;
 
@@ -163,13 +165,9 @@ impl FatbinDraft {
         } else {
             (MMA_SMALL_M, MMA_SMALL_N, MMA_SMALL_THREADS)
         };
-        let grid = (
-            u32_of(outputs.div_ceil(tile_n))?,
-            u32_of(rows.div_ceil(tile_m))?,
-            1,
-        );
         Ok(MmaLaunch {
-            grid,
+            row_tiles: u32_of(rows.div_ceil(tile_m))?,
+            output_tiles: outputs.div_ceil(tile_n),
             threads: (threads, 1, 1),
             wide,
         })
@@ -178,9 +176,32 @@ impl FatbinDraft {
 
 /// Launch configuration for a draft Tensor Core GEMM.
 struct MmaLaunch {
-    grid: (u32, u32, u32),
+    row_tiles: u32,
+    output_tiles: usize,
     threads: (u32, u32, u32),
     wide: bool,
+}
+
+impl MmaLaunch {
+    /// Grid of the BF16 entries: row tiles on x, so the row tiles sharing one weight tile run
+    /// together and read it from DRAM once (a draft head streams its whole weight per row tile
+    /// otherwise); output tiles on y.
+    ///
+    /// # Errors
+    /// Fails when the output tiles exceed `gridDim.y`.
+    fn rows_first(&self) -> Result<(u32, u32, u32)> {
+        if self.output_tiles > MAX_GRID_Y {
+            return Err(Error::invalid(
+                "draft projection outputs exceed the MMA grid",
+            ));
+        }
+        Ok((self.row_tiles, u32_of(self.output_tiles)?, 1))
+    }
+
+    /// Grid of the FP8 entries: output tiles on x, row tiles on y.
+    fn outputs_first(&self) -> Result<(u32, u32, u32)> {
+        Ok((u32_of(self.output_tiles)?, self.row_tiles, 1))
+    }
 }
 
 impl Draft for FatbinDraft {
@@ -205,11 +226,8 @@ impl Draft for FatbinDraft {
         recording.retain(input);
 
         let entries = draft_entries(self.ordinal)?;
-        let MmaLaunch {
-            grid,
-            threads,
-            wide,
-        } = Self::mma_launch(rows, outputs)?;
+        let launch = Self::mma_launch(rows, outputs)?;
+        let (threads, wide) = (launch.threads, launch.wide);
 
         match weight {
             DraftWeight::Dense(weights) => {
@@ -224,7 +242,7 @@ impl Draft for FatbinDraft {
                 record_kernel(
                     recording,
                     function,
-                    grid,
+                    launch.rows_first()?,
                     threads,
                     false,
                     vec![
@@ -254,7 +272,7 @@ impl Draft for FatbinDraft {
                 record_kernel(
                     recording,
                     function,
-                    grid,
+                    launch.outputs_first()?,
                     threads,
                     false,
                     vec![
@@ -275,7 +293,7 @@ impl Draft for FatbinDraft {
             } => Self::record_fp8_block_project(
                 recording,
                 &entries,
-                grid,
+                launch.outputs_first()?,
                 threads,
                 if wide {
                     "draft_gemm_fp8_block_m64"
