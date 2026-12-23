@@ -10,6 +10,7 @@ use crate::{
         ProgramWeights,
         block_draft::{Cursor, DraftWeights, Engine, HostRingSnapshot, RingSnapshot, VerifiedRows},
         planning::draft_quote::DraftQuote,
+        self_draft::SelfDraftWeights,
         slot_batch::SlotPool,
     },
 };
@@ -67,6 +68,41 @@ impl LoadedBlockDraft {
     }
 
     const fn weights(&self) -> &Arc<DraftWeights> {
+        &self.0
+    }
+}
+
+/// Resident two-pass self-draft weights (adapter overlay + learned tree scorer).
+pub struct LoadedSelfDraft(Arc<SelfDraftWeights>);
+
+impl LoadedSelfDraft {
+    /// Upload and bind the attached self-draft package, returning `None` if absent.
+    ///
+    /// # Errors
+    /// Propagates adapter, tree scorer, or CUDA upload errors.
+    pub fn load(device: &CudaDevice, package: &mut QuantizedPackage) -> Result<Option<Self>> {
+        let Some(weights) = SelfDraftWeights::load(device, package)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self(Arc::new(weights))))
+    }
+
+    #[must_use]
+    pub fn quote(&self) -> Arc<dyn DraftQuote> {
+        Arc::clone(&self.0) as Arc<dyn DraftQuote>
+    }
+
+    #[must_use]
+    pub fn tree_budget(&self) -> usize {
+        self.0.tree_budget
+    }
+
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.0.bytes()
+    }
+
+    pub(crate) const fn weights(&self) -> &Arc<SelfDraftWeights> {
         &self.0
     }
 }

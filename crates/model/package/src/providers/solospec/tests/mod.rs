@@ -113,3 +113,16 @@ fn parses_and_formats_lora_keys() {
     assert_eq!(expected_lora_shape(128, 6144, 5120, true), [5120, 128]);
     assert!(parse_lora_key("base_model.model.model.layers.0.mlp.down_proj.lora_A.weight").is_err());
 }
+
+#[test]
+fn resolves_mask_token_from_added_tokens_or_vocab() {
+    let added = br#"{"added_tokens":[{"id":248059,"content":"<|fim_pad|>"}],"model":{"vocab":{}}}"#;
+    assert_eq!(resolve_token_id(added, MASK_TOKEN).expect("added"), 248_059);
+
+    let vocab = br#"{"added_tokens":[],"model":{"vocab":{"<|fim_pad|>":151660}}}"#;
+    assert_eq!(resolve_token_id(vocab, MASK_TOKEN).expect("vocab"), 151_660);
+
+    let missing = br#"{"added_tokens":[],"model":{"vocab":{"a":1}}}"#;
+    assert!(resolve_token_id(missing, MASK_TOKEN).is_err());
+    assert!(resolve_token_id(b"{bad", MASK_TOKEN).is_err());
+}

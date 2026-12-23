@@ -49,8 +49,14 @@ impl TreeScorerScratch {
     /// # Errors
     /// Rejects dimensions whose byte product overflows `u64`.
     pub fn scratch_bytes(cfg: LiteTreeConfig) -> Result<u64> {
-        let slots = cfg.slots();
-        let budget = cfg.tree_budget();
+        let slots = cfg
+            .candidates
+            .checked_add(1)
+            .ok_or_else(|| Error::invalid("self-draft slot count overflow"))?;
+        let budget = cfg
+            .depth
+            .checked_add(1)
+            .ok_or_else(|| Error::invalid("self-draft tree budget overflow"))?;
         let lattice = checked_mul(checked_mul(cfg.depth, slots)?, cfg.candidates)?;
         let f32_elems = checked_mul(cfg.depth, cfg.hidden_input_dim)?
             .checked_add(cfg.depth)

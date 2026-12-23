@@ -30,7 +30,7 @@ pub use providers::solospec::{
     LITETREE_WEIGHTS_FILE as SOLOSPEC_LITETREE_WEIGHTS_FILE, LiteTreeConfig,
     MASK_TOKEN as SOLOSPEC_MASK_TOKEN, ParsedLoraKey, SoloSpecAdapterConfig, SoloSpecTargetModule,
     expected_lora_shape, is_solospec_dir, lora_key, parse_adapter_config, parse_litetree_config,
-    parse_lora_key,
+    parse_lora_key, resolve_token_id as resolve_solospec_token_id,
 };
 pub use providers::support::{AdapterKind, AdapterOwner, AdapterSupport, SupportMatrixEntry};
 pub use storage::gguf;

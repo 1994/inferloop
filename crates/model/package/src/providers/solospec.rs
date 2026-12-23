@@ -1,6 +1,7 @@
 //! `SoloSpec` two-pass `LoRA` draft adapter and learned `LiteTree` scorer schema and validation.
 use infer_core::{Error, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, from_slice};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -28,6 +29,40 @@ const EXPECTED_PEFT_TYPE: &str = "LORA";
 const LORA_KEY_PREFIX: &str = "base_model.model.model.layers.";
 /// Number of tensors stored in a `LiteTree` head safetensors file.
 pub const LITETREE_TENSOR_COUNT: usize = 17;
+
+/// Resolve a special token ID from raw Hugging Face `tokenizer.json` bytes.
+///
+/// Checks `added_tokens` first, then `model.vocab`. Fails explicitly if the token is missing or
+/// exceeds `u32`.
+///
+/// # Errors
+/// Returns an invalid-input error for malformed JSON, missing tokens, or out-of-range IDs.
+pub fn resolve_token_id(tokenizer_json: &[u8], token: &str) -> Result<u32> {
+    let value: Value = from_slice(tokenizer_json)
+        .map_err(|err| Error::invalid(format!("failed to parse tokenizer.json: {err}")))?;
+    if let Some(added) = value.get("added_tokens").and_then(Value::as_array) {
+        for entry in added {
+            if entry.get("content").and_then(Value::as_str) == Some(token)
+                && let Some(id) = entry.get("id").and_then(Value::as_u64)
+            {
+                return u32::try_from(id)
+                    .map_err(|_| Error::invalid(format!("token '{token}' id {id} exceeds u32")));
+            }
+        }
+    }
+    if let Some(id) = value
+        .get("model")
+        .and_then(|m| m.get("vocab"))
+        .and_then(|v| v.get(token))
+        .and_then(Value::as_u64)
+    {
+        return u32::try_from(id)
+            .map_err(|_| Error::invalid(format!("token '{token}' id {id} exceeds u32")));
+    }
+    Err(Error::invalid(format!(
+        "tokenizer.json is missing required special token '{token}'"
+    )))
+}
 
 /// Which projection inside a transformer layer a `SoloSpec` `LoRA` pair attaches to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -205,7 +240,7 @@ pub fn is_solospec_dir(root: &Path) -> bool {
 /// variants (`fan_in_fan_out`, `lora_bias`, `use_dora`, `use_rslora`), or unknown target modules.
 pub fn parse_adapter_config(raw: &[u8]) -> Result<SoloSpecAdapterConfig> {
     let cfg: RawAdapterConfig =
-        serde_json::from_slice(raw).map_err(|err| Error::invalid(err.to_string()))?;
+        from_slice(raw).map_err(|err| Error::invalid(err.to_string()))?;
     if cfg.peft_type != EXPECTED_PEFT_TYPE {
         return Err(Error::unsupported(format!(
             "SoloSpec adapter peft_type '{}' is not supported; expected '{EXPECTED_PEFT_TYPE}'",
@@ -281,7 +316,7 @@ pub fn parse_adapter_config(raw: &[u8]) -> Result<SoloSpecAdapterConfig> {
 /// budgets above [`MAX_TREE_BUDGET`].
 pub fn parse_litetree_config(raw: &[u8]) -> Result<LiteTreeConfig> {
     let cfg: RawLiteTreeConfig =
-        serde_json::from_slice(raw).map_err(|err| Error::invalid(err.to_string()))?;
+        from_slice(raw).map_err(|err| Error::invalid(err.to_string()))?;
     if cfg.candidates == 0 || cfg.candidates > MAX_CANDIDATES {
         return Err(Error::invalid(format!(
             "LiteTree K={} must be in 1..={MAX_CANDIDATES}",

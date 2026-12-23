@@ -11,8 +11,11 @@ use infer_backend_cuda::{
 };
 use infer_core::{Error, ErrorCode, Fault, ModelId, Result};
 use infer_ir::{BackboneKind, DType, DeviceTimingConfig};
-use infer_models::{QuantizedPackage, WeightEncoding};
+use infer_models::{
+    QuantizedPackage, SOLOSPEC_MASK_TOKEN, WeightEncoding, resolve_solospec_token_id,
+};
 use std::env::var_os;
+use std::fs;
 use std::path::Path;
 
 use super::defaults;
@@ -131,6 +134,23 @@ fn load_once(
                 .checked_add(1)
                 .ok_or_else(|| Error::invalid("draft block size overflow"))?;
             package.set_draft_block_size(block_size)?;
+        }
+        if let Some(spec) = package.solospec.as_mut()
+            && spec.mask_token_id.is_none()
+        {
+            let primary = path.join("tokenizer.json");
+            let tok_path = if primary.is_file() {
+                primary
+            } else {
+                path.join("tokenizer-compat").join("tokenizer.json")
+            };
+            let raw = fs::read(&tok_path).map_err(|err| {
+                Error::invalid(format!(
+                    "failed to read {} for SoloSpec mask token: {err}",
+                    tok_path.display()
+                ))
+            })?;
+            spec.mask_token_id = Some(resolve_solospec_token_id(&raw, SOLOSPEC_MASK_TOKEN)?);
         }
     }
     let loaded = LoadedModel::open_package(
