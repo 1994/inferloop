@@ -15,3 +15,4 @@ using namespace rec_ops;
 
 #include "conv_impl.cuh"
 #include "conv_entries.cuh"
+#include "conv_tree.cuh"

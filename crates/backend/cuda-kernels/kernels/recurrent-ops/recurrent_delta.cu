@@ -16,3 +16,4 @@ using namespace rec_ops;
 #include "delta_step_impl.cuh"
 #include "delta_step_entries.cuh"
 #include "delta_verify.cuh"
+#include "delta_tree.cuh"

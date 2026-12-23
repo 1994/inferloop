@@ -11,7 +11,8 @@ use crate::contract::buffer::{Bf16, Buffer, Width};
 use crate::contract::kernels::{
     CONV_HISTORY, DELTA_STAGED_INPUTS, FusedConvBf16Buffers, FusedConvBuffers,
     FusedDeltaBf16Buffers, FusedDeltaBuffers, LaneBuffers, PoolDeltaBf16Buffers, PoolDeltaBuffers,
-    RecurrentPool, ReplayBuffers, StateBuffer,
+    RecurrentPool, ReplayBuffers, StateBuffer, TreeConvCommit, TreeConvPlan, TreeConvVerify,
+    TreeDeltaCommit, TreeDeltaPlan, TreeDeltaVerify,
 };
 use crate::contract::plan::{DeltaStepPlan, PoolConvPlan, PoolDeltaPlan};
 use crate::contract::recording::Recording;
@@ -22,6 +23,7 @@ const CONV_THREADS: u32 = 128;
 const WARP_THREADS: u32 = 32;
 const MIN_META_LEN: usize = 3;
 const MAX_WARP_DIM: usize = 512;
+const TREE_MAX_NODES: usize = 32;
 /// State columns of one `rec_delta_commit_fused` or `rec_delta_commit_pool` block
 /// (`COMMIT_COLS`), one warp each.
 const COMMIT_COLUMNS: usize = 8;
@@ -701,6 +703,339 @@ impl RecurrentPool for FatbinRecurrentPool {
         replay: ReplayBuffers<'_>,
     ) -> Result<bool> {
         gdn_delta_verify_replay_bf16(self.ordinal, recording, plan, output, &buffers, &replay)
+    }
+
+    fn conv_tree_verify(
+        &self,
+        recording: &Recording<'_>,
+        plan: TreeConvPlan,
+        buffers: TreeConvVerify<'_, f32>,
+    ) -> Result<()> {
+        self.record_conv_tree_verify(recording, "rec_conv_tree_verify", plan, buffers)
+    }
+
+    fn conv_tree_verify_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: TreeConvPlan,
+        buffers: TreeConvVerify<'_, Bf16>,
+    ) -> Result<()> {
+        self.record_conv_tree_verify(recording, "rec_conv_tree_verify_bf16", plan, buffers)
+    }
+
+    fn conv_tree_commit(
+        &self,
+        recording: &Recording<'_>,
+        plan: TreeConvPlan,
+        buffers: TreeConvCommit<'_, f32>,
+    ) -> Result<()> {
+        self.record_conv_tree_commit(recording, "rec_conv_tree_commit", plan, buffers)
+    }
+
+    fn conv_tree_commit_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: TreeConvPlan,
+        buffers: TreeConvCommit<'_, Bf16>,
+    ) -> Result<()> {
+        self.record_conv_tree_commit(recording, "rec_conv_tree_commit_bf16", plan, buffers)
+    }
+
+    fn delta_tree_verify(
+        &self,
+        recording: &Recording<'_>,
+        plan: TreeDeltaPlan,
+        buffers: TreeDeltaVerify<'_, f32>,
+    ) -> Result<()> {
+        self.record_delta_tree_verify(recording, "rec_delta_tree_verify", plan, buffers)
+    }
+
+    fn delta_tree_verify_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: TreeDeltaPlan,
+        buffers: TreeDeltaVerify<'_, Bf16>,
+    ) -> Result<()> {
+        self.record_delta_tree_verify(recording, "rec_delta_tree_verify_bf16", plan, buffers)
+    }
+
+    fn delta_tree_commit(
+        &self,
+        recording: &Recording<'_>,
+        plan: TreeDeltaPlan,
+        buffers: TreeDeltaCommit<'_, f32>,
+    ) -> Result<()> {
+        self.record_delta_tree_commit(recording, "rec_delta_tree_commit", plan, buffers)
+    }
+
+    fn delta_tree_commit_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: TreeDeltaPlan,
+        buffers: TreeDeltaCommit<'_, Bf16>,
+    ) -> Result<()> {
+        self.record_delta_tree_commit(recording, "rec_delta_tree_commit_bf16", plan, buffers)
+    }
+}
+
+impl FatbinRecurrentPool {
+    fn record_conv_tree_verify<T: Width>(
+        &self,
+        recording: &Recording<'_>,
+        entry: &'static str,
+        plan: TreeConvPlan,
+        buffers: TreeConvVerify<'_, T>,
+    ) -> Result<()> {
+        if plan.slots == 0 || plan.nodes == 0 || plan.nodes > TREE_MAX_NODES || plan.channels == 0 {
+            return Err(Error::invalid("invalid tree conv verify geometry"));
+        }
+        let rows = plan.slots * plan.nodes;
+        let _ = buffers.out.require("tree conv out", rows * plan.channels)?;
+        let _ = buffers
+            .input
+            .require("tree conv input", rows * plan.channels)?;
+        for h in buffers.history {
+            let _ = h.require("tree conv history", plan.slots * plan.channels)?;
+            recording.retain(h);
+        }
+        let _ = buffers
+            .weight
+            .require("tree conv weight", plan.channels * CONV_TAPS)?;
+        let _ = buffers.parents.require("tree conv parents", rows)?;
+        let _ = buffers.active.require("tree conv active", plan.slots)?;
+        recording.retain(buffers.out);
+        recording.retain(buffers.input);
+        recording.retain(buffers.weight);
+        recording.retain(buffers.parents);
+        recording.retain(buffers.active);
+        let [h0, h1, h2] = buffers.history;
+        let func = recurrent_function(self.ordinal, entry)?;
+        record_3d(
+            recording,
+            &func,
+            (
+                u32_of(plan.slots)?,
+                u32_of(plan.nodes)?,
+                u32_of(plan.channels.div_ceil(CONV_THREADS as usize))?,
+            ),
+            CONV_THREADS,
+            false,
+            vec![
+                Argument::buffer(buffers.out),
+                Argument::buffer(h0),
+                Argument::buffer(h1),
+                Argument::buffer(h2),
+                Argument::buffer(buffers.input),
+                Argument::buffer(buffers.weight),
+                Argument::buffer(buffers.parents),
+                Argument::buffer(buffers.active),
+                Argument::I32(idx(plan.slots)?),
+                Argument::I32(idx(plan.nodes)?),
+                Argument::I32(idx(plan.channels)?),
+            ],
+        )
+    }
+
+    fn record_conv_tree_commit<T: Width>(
+        &self,
+        recording: &Recording<'_>,
+        entry: &'static str,
+        plan: TreeConvPlan,
+        buffers: TreeConvCommit<'_, T>,
+    ) -> Result<()> {
+        if plan.slots == 0 || plan.nodes == 0 || plan.nodes > TREE_MAX_NODES || plan.channels == 0 {
+            return Err(Error::invalid("invalid tree conv commit geometry"));
+        }
+        let rows = plan.slots * plan.nodes;
+        for h in buffers.history {
+            let _ = h.require("tree conv commit history", plan.slots * plan.channels)?;
+            recording.retain(h);
+        }
+        let _ = buffers
+            .input
+            .require("tree conv commit input", rows * plan.channels)?;
+        let _ = buffers
+            .accepted_path
+            .require("tree conv commit path", rows)?;
+        let _ = buffers
+            .accepted_len
+            .require("tree conv commit len", plan.slots)?;
+        recording.retain(buffers.input);
+        recording.retain(buffers.accepted_path);
+        recording.retain(buffers.accepted_len);
+        let [h0, h1, h2] = buffers.history;
+        let func = recurrent_function(self.ordinal, entry)?;
+        record_3d(
+            recording,
+            &func,
+            (
+                u32_of(plan.slots)?,
+                u32_of(plan.channels.div_ceil(CONV_THREADS as usize))?,
+                1,
+            ),
+            CONV_THREADS,
+            false,
+            vec![
+                Argument::buffer(h0),
+                Argument::buffer(h1),
+                Argument::buffer(h2),
+                Argument::buffer(buffers.input),
+                Argument::buffer(buffers.accepted_path),
+                Argument::buffer(buffers.accepted_len),
+                Argument::I32(idx(plan.slots)?),
+                Argument::I32(idx(plan.nodes)?),
+                Argument::I32(idx(plan.channels)?),
+            ],
+        )
+    }
+
+    fn record_delta_tree_verify<T: Width>(
+        &self,
+        recording: &Recording<'_>,
+        entry: &'static str,
+        plan: TreeDeltaPlan,
+        buffers: TreeDeltaVerify<'_, T>,
+    ) -> Result<()> {
+        if plan.slots == 0
+            || plan.nodes == 0
+            || plan.nodes > TREE_MAX_NODES
+            || plan.dim == 0
+            || plan.dim > MAX_WARP_DIM
+            || plan.key_run == 0
+        {
+            return Err(Error::invalid("invalid tree delta verify geometry"));
+        }
+        let rows = plan.slots * plan.nodes;
+        let state_info = state_arg(
+            recording,
+            buffers.state,
+            "state",
+            plan.slots * plan.value_heads * plan.dim * plan.dim,
+        )?;
+        let _ = buffers
+            .out
+            .require("tree delta out", rows * plan.value_heads * plan.dim)?;
+        let _ = buffers.qkv.require(
+            "tree delta qkv",
+            rows * (2 * plan.key_heads + plan.value_heads) * plan.dim,
+        )?;
+        let _ = buffers
+            .beta
+            .require("tree delta beta", rows * plan.value_heads)?;
+        let _ = buffers
+            .alpha
+            .require("tree delta alpha", rows * plan.value_heads)?;
+        let _ = buffers
+            .parameters
+            .require("tree delta parameters", 2 * plan.value_heads)?;
+        let _ = buffers.parents.require("tree delta parents", rows)?;
+        let _ = buffers.active.require("tree delta active", plan.slots)?;
+        recording.retain(buffers.out);
+        recording.retain(buffers.qkv);
+        recording.retain(buffers.beta);
+        recording.retain(buffers.alpha);
+        recording.retain(buffers.parameters);
+        recording.retain(buffers.parents);
+        recording.retain(buffers.active);
+        let func = recurrent_function(self.ordinal, entry)?;
+        record_3d(
+            recording,
+            &func,
+            (u32_of(plan.slots * plan.value_heads)?, u32_of(plan.dim)?, 1),
+            WARP_THREADS,
+            false,
+            vec![
+                Argument::buffer(buffers.out),
+                state_info.0,
+                Argument::buffer(buffers.qkv),
+                Argument::buffer(buffers.beta),
+                Argument::buffer(buffers.alpha),
+                Argument::buffer(buffers.parameters),
+                Argument::buffer(buffers.parents),
+                Argument::buffer(buffers.active),
+                Argument::I32(idx(plan.slots)?),
+                Argument::I32(idx(plan.nodes)?),
+                Argument::I32(idx(plan.key_heads)?),
+                Argument::I32(idx(plan.value_heads)?),
+                Argument::I32(idx(plan.key_run)?),
+                Argument::I32(idx(plan.dim)?),
+                Argument::I32(state_info.1),
+            ],
+        )
+    }
+
+    fn record_delta_tree_commit<T: Width>(
+        &self,
+        recording: &Recording<'_>,
+        entry: &'static str,
+        plan: TreeDeltaPlan,
+        buffers: TreeDeltaCommit<'_, T>,
+    ) -> Result<()> {
+        if plan.slots == 0
+            || plan.nodes == 0
+            || plan.nodes > TREE_MAX_NODES
+            || plan.dim == 0
+            || plan.dim > MAX_WARP_DIM
+            || plan.key_run == 0
+        {
+            return Err(Error::invalid("invalid tree delta commit geometry"));
+        }
+        let rows = plan.slots * plan.nodes;
+        let state_info = state_arg(
+            recording,
+            buffers.state,
+            "state",
+            plan.slots * plan.value_heads * plan.dim * plan.dim,
+        )?;
+        let _ = buffers.qkv.require(
+            "tree delta commit qkv",
+            rows * (2 * plan.key_heads + plan.value_heads) * plan.dim,
+        )?;
+        let _ = buffers
+            .beta
+            .require("tree delta commit beta", rows * plan.value_heads)?;
+        let _ = buffers
+            .alpha
+            .require("tree delta commit alpha", rows * plan.value_heads)?;
+        let _ = buffers
+            .parameters
+            .require("tree delta commit parameters", 2 * plan.value_heads)?;
+        let _ = buffers
+            .accepted_path
+            .require("tree delta commit path", rows)?;
+        let _ = buffers
+            .accepted_len
+            .require("tree delta commit len", plan.slots)?;
+        recording.retain(buffers.qkv);
+        recording.retain(buffers.beta);
+        recording.retain(buffers.alpha);
+        recording.retain(buffers.parameters);
+        recording.retain(buffers.accepted_path);
+        recording.retain(buffers.accepted_len);
+        let func = recurrent_function(self.ordinal, entry)?;
+        record_3d(
+            recording,
+            &func,
+            (u32_of(plan.slots * plan.value_heads)?, u32_of(plan.dim)?, 1),
+            WARP_THREADS,
+            false,
+            vec![
+                state_info.0,
+                Argument::buffer(buffers.qkv),
+                Argument::buffer(buffers.beta),
+                Argument::buffer(buffers.alpha),
+                Argument::buffer(buffers.parameters),
+                Argument::buffer(buffers.accepted_path),
+                Argument::buffer(buffers.accepted_len),
+                Argument::I32(idx(plan.slots)?),
+                Argument::I32(idx(plan.nodes)?),
+                Argument::I32(idx(plan.key_heads)?),
+                Argument::I32(idx(plan.value_heads)?),
+                Argument::I32(idx(plan.key_run)?),
+                Argument::I32(idx(plan.dim)?),
+                Argument::I32(state_info.1),
+            ],
+        )
     }
 }
 
