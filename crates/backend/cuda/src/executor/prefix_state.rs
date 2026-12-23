@@ -9,7 +9,7 @@ use crate::{
     resident::{
         DeviceProgram, SharedPagedKv, attention_states,
         block_draft::{HostRingSnapshot, RingSnapshot},
-        narrow_kv::{KvLayout, KvState, KvStore, NarrowCaches, NarrowState},
+        narrow_kv::{KvLayout, KvState, NarrowCaches, NarrowState},
         positional_states,
         shaped::{Shaped, StateTensor},
         slot_batch::SlotPool,
@@ -953,6 +953,10 @@ impl HostProgramSnapshot {
     }
 }
 
+fn decode_bits<B: Copy, T>(bits: &[B], decode: fn(B) -> T) -> HostData<T> {
+    HostData::Readable(bits.iter().copied().map(decode).collect())
+}
+
 fn decode_narrow(narrow: &SerializedNarrowState) -> Result<(HostNarrowState, u64)> {
     match narrow {
         SerializedNarrowState::Fp8 {
@@ -967,18 +971,8 @@ fn decode_narrow(narrow: &SerializedNarrowState) -> Result<(HostNarrowState, u64
                 .ok_or_else(|| Error::invalid("checkpoint byte count overflow"))?;
             Ok((
                 HostNarrowState::Fp8 {
-                    keys: keys
-                        .iter()
-                        .copied()
-                        .map(f8e4m3fn)
-                        .collect::<Vec<_>>()
-                        .into(),
-                    values: values
-                        .iter()
-                        .copied()
-                        .map(f8e4m3fn)
-                        .collect::<Vec<_>>()
-                        .into(),
+                    keys: decode_bits(keys, f8e4m3fn),
+                    values: decode_bits(values, f8e4m3fn),
                     layout,
                 },
                 pair_bytes,
@@ -996,18 +990,8 @@ fn decode_narrow(narrow: &SerializedNarrowState) -> Result<(HostNarrowState, u64
                 .ok_or_else(|| Error::invalid("checkpoint byte count overflow"))?;
             Ok((
                 HostNarrowState::F16 {
-                    keys: keys
-                        .iter()
-                        .copied()
-                        .map(f16::from_bits)
-                        .collect::<Vec<_>>()
-                        .into(),
-                    values: values
-                        .iter()
-                        .copied()
-                        .map(f16::from_bits)
-                        .collect::<Vec<_>>()
-                        .into(),
+                    keys: decode_bits(keys, f16::from_bits),
+                    values: decode_bits(values, f16::from_bits),
                     layout,
                 },
                 pair_bytes,
@@ -1025,18 +1009,8 @@ fn decode_narrow(narrow: &SerializedNarrowState) -> Result<(HostNarrowState, u64
                 .ok_or_else(|| Error::invalid("checkpoint byte count overflow"))?;
             Ok((
                 HostNarrowState::Bf16 {
-                    keys: keys
-                        .iter()
-                        .copied()
-                        .map(bf16::from_bits)
-                        .collect::<Vec<_>>()
-                        .into(),
-                    values: values
-                        .iter()
-                        .copied()
-                        .map(bf16::from_bits)
-                        .collect::<Vec<_>>()
-                        .into(),
+                    keys: decode_bits(keys, bf16::from_bits),
+                    values: decode_bits(values, bf16::from_bits),
                     layout,
                 },
                 pair_bytes,
