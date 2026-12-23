@@ -34,26 +34,41 @@ fn scratch_bytes_matches_exact_official_geometry() {
 #[test]
 fn pooled_quote_covers_scratch_tree_meta_and_adapter_intermediate() {
     let cfg = sample_config();
-    let slots = 4_u64;
-    let budget = 32_u64;
-    let rank = 128_u64;
+    let slots = 4_usize;
+    let budget = 32_usize;
+    let rank = 128_usize;
     let want = TreeScorerScratch::scratch_bytes(cfg).expect("scratch")
-        + slots * budget * 4 * 4
-        + slots * budget * rank * 2;
-    let got =
-        weights::pooled_quote_bytes(Some(cfg), budget as usize, rank as usize, slots as usize)
-            .expect("quote bytes");
+        + (slots as u64) * (budget as u64) * 4 * 4
+        + (slots as u64) * (budget as u64) * (rank as u64) * 2;
+    let got = weights::pooled_quote_bytes(Some(cfg), budget, rank, slots).expect("quote bytes");
     assert_eq!(got, want);
-    assert!(
+    assert_eq!(
         DraftQuote::fixed_bytes(
             &weights::QuoteOnly {
                 cfg: Some(cfg),
-                budget: 32,
-                rank: 128,
+                budget,
+                rank,
             },
             16
         )
-        .expect("fixed")
-            == 0
+        .expect("fixed"),
+        0
     );
+}
+
+#[test]
+fn scale_and_pack_bf16_folds_lora_scale_exactly() {
+    let vals = [1.5_f32, -0.25, 3.0, 0.0];
+    let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let packed = weights::scale_and_pack_bf16(&raw, infer_models::TensorDtype::F32, 2.0)
+        .expect("pack scaled");
+    let got: Vec<f32> = packed.iter().map(|h| h.to_f32()).collect();
+    assert_eq!(got, vec![3.0, -0.5, 6.0, 0.0]);
+}
+
+#[test]
+fn scratch_bytes_rejects_overflow() {
+    let mut cfg = sample_config();
+    cfg.depth = usize::MAX;
+    assert!(TreeScorerScratch::scratch_bytes(cfg).is_err());
 }

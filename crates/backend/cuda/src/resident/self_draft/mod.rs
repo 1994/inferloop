@@ -4,7 +4,7 @@ mod scorer;
 mod weights;
 
 #[cfg(test)]
-pub(crate) use scorer::TreeScorerScratch;
+pub use scorer::TreeScorerScratch;
 
 #[cfg(test)]
 mod tests;

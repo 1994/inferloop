@@ -4,6 +4,7 @@ use crate::device::CudaDevice;
 use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::resident::planning::draft_quote::DraftQuote;
 use infer_core::{Error, Result};
+use infer_cuda_kernels::contract::{Buffer, DraftProjection, DraftWeight, Recording};
 use infer_models::{
     DeviceWeight, LiteTreeConfig, QuantizedPackage, SoloSpecPackage, TensorDtype, WeightSource,
 };
@@ -21,8 +22,21 @@ const NORM_EPS: f32 = 1e-5;
 const SLOT_TREE_META_ARRAYS: usize = 4;
 /// Byte width of one little-endian IEEE-754 `f32` value.
 const F32_BYTES: usize = size_of::<f32>();
+/// Default verification tree budget when an adapter is loaded without a learned head.
+const DEFAULT_TREE_BUDGET: usize = 32;
 
-/// One target projection's uploaded BF16 `LoRA` pair `(A: [rank, in_dim], B: [out_dim, rank])`.
+/// Distinct non-aliasing F32 buffers for one `LoRA` overlay launch (`out = base_out + x A^T B_s^T`).
+#[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
+pub struct OverlayBuffers<'a> {
+    pub input: Buffer<'a, f32>,
+    pub base_out: Buffer<'a, f32>,
+    pub out: Buffer<'a, f32>,
+    pub mid_scratch: Buffer<'a, f32>,
+    pub delta_scratch: Buffer<'a, f32>,
+}
+
+/// One target projection's uploaded BF16 `LoRA` pair `(A: [rank, in_dim], B_scaled: [out_dim, rank])`.
+#[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
 pub struct AdapterLayerPair {
     pub a: Allocation<bf16>,
     pub b: Allocation<bf16>,
@@ -31,6 +45,7 @@ pub struct AdapterLayerPair {
 }
 
 /// All uploaded `LoRA` pairs for a two-pass self-draft adapter, keyed by target weight slot name.
+#[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
 pub struct AdapterOverlay {
     pub rank: usize,
     pub scale: f32,
@@ -79,33 +94,55 @@ fn decode_floats(raw: &[u8], dtype: TensorDtype) -> Result<Vec<f32>> {
     }
 }
 
+pub(super) fn scale_and_pack_bf16(raw: &[u8], dtype: TensorDtype, scale: f32) -> Result<Vec<bf16>> {
+    match dtype {
+        TensorDtype::BF16 => {
+            if !raw.len().is_multiple_of(size_of::<u16>()) {
+                return Err(Error::invalid("BF16 tensor byte length not multiple of 2"));
+            }
+            if (scale - 1.0).abs() == 0.0 {
+                return Ok(raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&chunk| bf16::from_bits(u16::from_le_bytes(chunk)))
+                    .collect());
+            }
+            Ok(raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&chunk| {
+                    bf16::from_f32(bf16::from_bits(u16::from_le_bytes(chunk)).to_f32() * scale)
+                })
+                .collect())
+        }
+        TensorDtype::F32 => Ok(decode_floats(raw, TensorDtype::F32)?
+            .into_iter()
+            .map(|v| bf16::from_f32(v * scale))
+            .collect()),
+        other => Err(Error::unsupported(format!(
+            "unsupported self-draft tensor dtype {other:?}"
+        ))),
+    }
+}
+
 fn upload_bf16(
     device: &CudaDevice,
     package: &mut QuantizedPackage,
     source: &WeightSource,
 ) -> Result<(Allocation<bf16>, u64)> {
+    upload_bf16_scaled(device, package, source, 1.0)
+}
+
+fn upload_bf16_scaled(
+    device: &CudaDevice,
+    package: &mut QuantizedPackage,
+    source: &WeightSource,
+    scale: f32,
+) -> Result<(Allocation<bf16>, u64)> {
     let raw = package.read(source, MAX_TENSOR_READ_BYTES)?;
-    let halves: Vec<bf16> = match source.dtype {
-        TensorDtype::BF16 => {
-            if !raw.len().is_multiple_of(size_of::<u16>()) {
-                return Err(Error::invalid("BF16 tensor byte length not multiple of 2"));
-            }
-            raw.as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&chunk| bf16::from_bits(u16::from_le_bytes(chunk)))
-                .collect()
-        }
-        TensorDtype::F32 => decode_floats(&raw, TensorDtype::F32)?
-            .into_iter()
-            .map(bf16::from_f32)
-            .collect(),
-        other => {
-            return Err(Error::unsupported(format!(
-                "unsupported self-draft tensor dtype {other:?}"
-            )));
-        }
-    };
+    let halves = scale_and_pack_bf16(&raw, source.dtype, scale)?;
     let bytes = checked_mul_u64(halves.len(), size_of::<bf16>())?;
     Ok((device.runtime().upload(halves)?, bytes))
 }
@@ -127,20 +164,25 @@ fn require_head<'a>(spec: &'a SoloSpecPackage, name: &str) -> Result<&'a WeightS
 }
 
 impl AdapterOverlay {
-    /// Load and upload every `LoRA` `(A, B)` pair from `spec` onto `device`.
+    /// Load and upload every `LoRA` `(A, B_scaled)` pair from `spec` onto `device`.
+    ///
+    /// `B` is pre-multiplied by `spec.adapter.lora_scale` before BF16 narrowing so the hot path
+    /// needs no separate scaling kernel.
     ///
     /// # Errors
     /// Fails on unsupported dtypes, read errors, or CUDA allocation failures.
+    #[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
     pub fn load(
         device: &CudaDevice,
         package: &mut QuantizedPackage,
         spec: &SoloSpecPackage,
     ) -> Result<Self> {
+        let scale = spec.adapter.lora_scale;
         let mut layers = BTreeMap::new();
         let mut total_bytes = 0_u64;
         for pair in spec.lora.values() {
             let (a, a_bytes) = upload_bf16(device, package, &pair.a)?;
-            let (b, b_bytes) = upload_bf16(device, package, &pair.b)?;
+            let (b, b_bytes) = upload_bf16_scaled(device, package, &pair.b, scale)?;
             total_bytes = total_bytes
                 .checked_add(a_bytes)
                 .and_then(|n| n.checked_add(b_bytes))
@@ -157,10 +199,56 @@ impl AdapterOverlay {
         }
         Ok(Self {
             rank: spec.adapter.rank,
-            scale: spec.adapter.lora_scale,
+            scale,
             layers,
             total_bytes,
         })
+    }
+
+    /// Record `out = base_out + (input @ A^T) @ B_scaled^T` if `target_key` has an attached
+    /// adapter pair, returning `false` otherwise.
+    ///
+    /// All buffers must be distinct to satisfy `core_mlp_residual`'s `__restrict__` contract.
+    ///
+    /// # Errors
+    /// Fails if a buffer length disagrees with `(rows, in_dim, rank, out_dim)` or recording fails.
+    #[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
+    pub fn record_overlay_f32(
+        &self,
+        device: &CudaDevice,
+        recording: &Recording<'_>,
+        target_key: &str,
+        rows: usize,
+        bufs: OverlayBuffers<'_>,
+    ) -> Result<bool> {
+        let Some(pair) = self.get(target_key) else {
+            return Ok(false);
+        };
+        let kernels = device.kernels();
+        kernels.draft.project(
+            recording,
+            DraftWeight::Dense(pair.a.bf16_buffer()),
+            DraftProjection {
+                out: bufs.mid_scratch,
+                input: bufs.input,
+                rows,
+                columns: pair.in_dim,
+            },
+        )?;
+        kernels.draft.project(
+            recording,
+            DraftWeight::Dense(pair.b.bf16_buffer()),
+            DraftProjection {
+                out: bufs.delta_scratch,
+                input: bufs.mid_scratch,
+                rows,
+                columns: self.rank,
+            },
+        )?;
+        kernels
+            .mlp
+            .residual(recording, bufs.out, bufs.delta_scratch, bufs.base_out)?;
+        Ok(true)
     }
 
     /// Lookup the uploaded `LoRA` pair attached to a target projection key.
@@ -171,24 +259,28 @@ impl AdapterOverlay {
 
     /// Total device bytes held by uploaded adapter weights.
     #[must_use]
+    #[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
     pub const fn bytes(&self) -> u64 {
         self.total_bytes
     }
 
     /// Number of target projections carrying a `LoRA` pair.
     #[must_use]
+    #[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
     pub fn len(&self) -> usize {
         self.layers.len()
     }
 
     /// Whether the overlay carries no projections.
     #[must_use]
+    #[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
     pub fn is_empty(&self) -> bool {
         self.layers.is_empty()
     }
 }
 
 /// Uploaded weights and preprojected vocabulary tables for the learned tree-scoring head.
+#[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
 pub struct TreeScorerWeights {
     pub config: LiteTreeConfig,
     pub vocab: usize,
@@ -339,6 +431,7 @@ impl TreeScorerWeights {
     ///
     /// # Errors
     /// Fails if the head config is absent, tensors are missing, or allocation/upload fails.
+    #[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
     pub fn load(
         device: &CudaDevice,
         package: &mut QuantizedPackage,
@@ -441,22 +534,53 @@ impl TreeScorerWeights {
 
     /// Total device bytes held by head weights and preprojected vocabulary tables.
     #[must_use]
+    #[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
     pub const fn bytes(&self) -> u64 {
         self.total_bytes
     }
 }
 
 /// Complete device weights for a two-pass self-draft speculative configuration.
+#[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
 pub struct SelfDraftWeights {
     pub adapter: AdapterOverlay,
     pub scorer: Option<TreeScorerWeights>,
-    pub mask_token_id: u32,
+    pub mask_token_id: Option<u32>,
     pub tree_budget: usize,
 }
 
 impl SelfDraftWeights {
+    /// Load and upload the attached self-draft package, returning `Ok(None)` when absent.
+    ///
+    /// # Errors
+    /// Propagates read, dtype, or CUDA allocation failures.
+    #[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
+    pub fn load(device: &CudaDevice, package: &mut QuantizedPackage) -> Result<Option<Self>> {
+        let Some(spec) = package.solospec.take() else {
+            return Ok(None);
+        };
+        let result = (|| {
+            let adapter = AdapterOverlay::load(device, package, &spec)?;
+            let scorer = if spec.litetree.is_some() {
+                Some(TreeScorerWeights::load(device, package, &spec)?)
+            } else {
+                None
+            };
+            let tree_budget = spec.tree_budget().unwrap_or(DEFAULT_TREE_BUDGET);
+            Ok(Self {
+                adapter,
+                scorer,
+                mask_token_id: spec.mask_token_id,
+                tree_budget,
+            })
+        })();
+        package.solospec = Some(spec);
+        result.map(Some)
+    }
+
     /// Total static device bytes held by adapter and optional tree scorer weights.
     #[must_use]
+    #[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
     pub fn bytes(&self) -> u64 {
         self.adapter
             .bytes()
