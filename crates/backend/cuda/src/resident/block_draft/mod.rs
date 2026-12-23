@@ -1823,10 +1823,10 @@ fn record_head(
     logits: Buffer<'_, f32>,
     extents: (usize, usize),
 ) -> Result<()> {
-    match library {
-        Some(library) => library.record(r, r.head, normed, logits),
-        None => record_gemm(r, r.head, normed, logits, extents),
+    if let Some(library) = library {
+        return library.record(r, r.head, normed, logits);
     }
+    record_gemm(r, r.head, normed, logits, extents)
 }
 
 fn try_record_exact_topk(
