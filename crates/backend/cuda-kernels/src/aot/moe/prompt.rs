@@ -1,12 +1,13 @@
 //! Prompt-width routed NVFP4 experts: one counting sort of the route table per `MoE` layer, then
 //! expert-grouped BF16 tensor-core GEMM tiles over the sorted `(token, rank)` pairs
-//! (`grouped_prompt.cuh`). Narrower batches keep the per-output and compacted grouped kernels.
+//! (`grouped_prompt.cuh`), narrow or wide by how many pairs each expert sees. Narrower batches
+//! keep the per-output and compacted grouped kernels.
 use super::packed::{Entries, index};
 use crate::aot::driver::Function;
 use crate::aot::runtime::{Argument, LaunchSpec};
 use crate::contract::buffer::Buffer;
 use crate::contract::kernels::{ExpertStaging, ExpertSwigluRecorded, RouteCompaction};
-use crate::contract::plan::ExpertPlan;
+use crate::contract::plan::{ExpertPlan, RouteTile};
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
 use std::sync::Arc;
@@ -29,10 +30,24 @@ const NVFP4_GROUP: usize = 16;
 const COPY_ALIGN: u64 = 16;
 /// Byte alignment of the 4-byte `cp.async` reads of scales.
 const SCALE_ALIGN: u64 = 4;
+/// Input columns of one narrow `SwiGLU` step (`PROMPT_NARROW_SWIGLU_K`); narrow tables also
+/// need their weight rows a multiple, since the layer's down projection reads them as input.
+const NARROW_K: usize = 256;
+/// Dynamic shared memory of the narrow `SwiGLU` kernel (`PROMPT_NARROW_SWIGLU_SMEM`).
+const NARROW_SWIGLU_SMEM: u32 = 90_112;
+/// Dynamic shared memory of the narrow projection kernel (`PROMPT_NARROW_PROJECT_SMEM`).
+const NARROW_PROJECT_SMEM: u32 = 39_936;
+/// How many times as many narrow tiles as wide ones a batch may take and still run narrow: a
+/// narrow tile decodes each weight once and reads whole runs of every weight row, so it streams
+/// an expert's weights about twice as fast as a wide tile, which pays only while experts see
+/// enough pairs to fill its 32 slots.
+const NARROW_TILE_RATE: usize = 2;
 
 /// Sizes of one prompt-width batch's sorted route table.
 #[derive(Clone, Copy, Debug)]
 struct PromptRoutes {
+    /// Pairs per tile, and so which kernels read the table.
+    tile: RouteTile,
     /// Routed `(token, rank)` pairs.
     pairs: usize,
     /// Upper bound on GEMM tiles: every expert's pairs padded to whole tiles.
@@ -55,17 +70,47 @@ impl PromptRoutes {
         {
             return None;
         }
-        let max_tiles = plan.sorted_route_tiles(pairs)?;
+        let tile = Self::tile(plan, pairs)?;
+        let max_tiles = plan.sorted_route_tiles(pairs, tile)?;
         if pairs > MAX_SORTED || max_tiles > MAX_SORTED {
             return None;
         }
-        let meta_len = plan.sorted_routes_elements(tokens)?;
+        let meta_len = plan.sorted_routes_elements_in(tokens, tile)?;
         i32::try_from(meta_len).ok()?;
         Some(Self {
+            tile,
             pairs,
             max_tiles,
             meta_len,
         })
+    }
+
+    /// The tile `pairs` routed pairs sort into. A layer's down projection reads the table its
+    /// gate/up projection sorted, and its `(rows, input)` is gate/up's `(input, rows)`, so this
+    /// reads only what both see alike: the pair count and the unordered pair of extents.
+    fn tile(plan: &ExpertPlan, pairs: usize) -> Option<RouteTile> {
+        let narrow_shape =
+            plan.rows.is_multiple_of(NARROW_K) && plan.input.is_multiple_of(NARROW_K);
+        let narrow = plan.sorted_route_tiles(pairs, RouteTile::Narrow)?;
+        let wide = plan.sorted_route_tiles(pairs, RouteTile::Wide)?;
+        Some(
+            if narrow_shape && narrow < wide.checked_mul(NARROW_TILE_RATE)? {
+                RouteTile::Narrow
+            } else {
+                RouteTile::Wide
+            },
+        )
+    }
+
+    /// The `(name, dynamic shared memory)` of the kernel for this table: the fused `SwiGLU`
+    /// when `swiglu`, else the single projection.
+    const fn kernel(&self, swiglu: bool) -> (&'static str, u32) {
+        match (self.tile, swiglu) {
+            (RouteTile::Narrow, true) => ("expert_prompt_swiglu_nvfp4_narrow", NARROW_SWIGLU_SMEM),
+            (RouteTile::Narrow, false) => ("expert_prompt_nvfp4_narrow", NARROW_PROJECT_SMEM),
+            (RouteTile::Wide, true) => ("expert_prompt_swiglu_nvfp4", 0),
+            (RouteTile::Wide, false) => ("expert_prompt_nvfp4", 0),
+        }
     }
 
     /// Elements of a `[pairs, width]` tensor.
@@ -87,6 +132,16 @@ impl PromptRoutes {
             u32::try_from(rows / TILE_ROWS).map_err(|_| Error::invalid("prompt expert grid"))?;
         let y = u32::try_from(self.max_tiles).map_err(|_| Error::invalid("prompt expert grid"))?;
         Ok((x, y))
+    }
+}
+
+/// Dynamic shared memory entry `name` must be allowed beyond the default 48 KiB when it loads,
+/// or zero.
+pub(super) fn dynamic_shared_limit(name: &str) -> u32 {
+    if name == "expert_prompt_swiglu_nvfp4_narrow" {
+        NARROW_SWIGLU_SMEM
+    } else {
+        0
     }
 }
 
@@ -126,7 +181,7 @@ impl<'r, 'a> Launches<'r, 'a> {
 
     fn push(
         &mut self,
-        name: &'static str,
+        (name, shared): (&'static str, u32),
         grid: (u32, u32),
         threads: u32,
         arguments: Vec<Argument>,
@@ -137,6 +192,7 @@ impl<'r, 'a> Launches<'r, 'a> {
             (threads, 1, 1),
             arguments,
         )
+        .with_shared_mem(shared)
         .with_dependent(self.entries.pdl);
         self.specs.push(spec);
         Ok(())
@@ -163,10 +219,11 @@ fn push_sort(
         Argument::I32(index(plan.active)?),
         Argument::I32(index(plan.experts)?),
         Argument::I32(index(table.max_tiles)?),
+        Argument::I32(index(table.tile.pairs())?),
     ];
     launches.retain(meta);
     launches.retain(routes);
-    launches.push("expert_sort_routes", (1, 1), SORT_THREADS, arguments)
+    launches.push(("expert_sort_routes", 0), (1, 1), SORT_THREADS, arguments)
 }
 
 fn push_bank(
@@ -196,8 +253,13 @@ fn push_shape(
     Ok(())
 }
 
-/// Whether `bank` holds `plan`'s experts and its codes and scales meet the `cp.async` alignment.
-fn bank_fits(plan: &ExpertPlan, (codes, scales, factors): Nvfp4Bank<'_>) -> Result<bool> {
+/// Whether `bank` holds `plan`'s experts and its codes and scales meet the `cp.async` alignment,
+/// `scale_align` bytes for scales.
+fn bank_fits(
+    plan: &ExpertPlan,
+    (codes, scales, factors): Nvfp4Bank<'_>,
+    scale_align: u64,
+) -> Result<bool> {
     let extent = |per_cell: usize| {
         plan.experts
             .checked_mul(plan.rows)
@@ -210,7 +272,7 @@ fn bank_fits(plan: &ExpertPlan, (codes, scales, factors): Nvfp4Bank<'_>) -> Resu
     {
         return Err(Error::invalid("prompt NVFP4 expert bank"));
     }
-    Ok(codes.address().is_multiple_of(COPY_ALIGN) && scales.address().is_multiple_of(SCALE_ALIGN))
+    Ok(codes.address().is_multiple_of(COPY_ALIGN) && scales.address().is_multiple_of(scale_align))
 }
 
 /// The sorted table and checked input of one batch, or `None` when its shape does not tile,
@@ -258,7 +320,12 @@ pub(super) fn swiglu(
     let Some((table, meta)) = prepare((plan, tokens), x, routes, scratch)? else {
         return Ok(ExpertSwigluRecorded::Unsupported);
     };
-    if !bank_fits(plan, gate)? || !bank_fits(plan, up)? {
+    // The narrow `SwiGLU` kernel copies a row's 16 scale bytes of each step at once.
+    let scale_align = match table.tile {
+        RouteTile::Narrow => COPY_ALIGN,
+        RouteTile::Wide => SCALE_ALIGN,
+    };
+    if !bank_fits(plan, gate, scale_align)? || !bank_fits(plan, up, scale_align)? {
         return Ok(ExpertSwigluRecorded::Unsupported);
     }
     if out.len() != table.pair_elements(plan.rows)? {
@@ -280,7 +347,7 @@ pub(super) fn swiglu(
     launches.retain(out);
     launches.retain(x);
     launches.retain(meta);
-    launches.push("expert_prompt_swiglu_nvfp4", grid, THREADS, arguments)?;
+    launches.push(table.kernel(true), grid, THREADS, arguments)?;
     launches.record()?;
     Ok(ExpertSwigluRecorded::GroupedCompacted)
 }
@@ -302,7 +369,7 @@ pub(super) fn down_combine(
     let Some((table, meta)) = prepare((plan, tokens), x, routes, staging.scratch)? else {
         return Ok(false);
     };
-    if !bank_fits(plan, bank)? {
+    if !bank_fits(plan, bank, SCALE_ALIGN)? {
         return Ok(false);
     }
     let out_len = tokens
@@ -328,7 +395,7 @@ pub(super) fn down_combine(
     launches.retain(pairs);
     launches.retain(x);
     launches.retain(meta);
-    launches.push("expert_prompt_nvfp4", grid, THREADS, arguments)?;
+    launches.push(table.kernel(false), grid, THREADS, arguments)?;
     let combine = vec![
         Argument::buffer(out),
         Argument::buffer(pairs),
@@ -339,7 +406,12 @@ pub(super) fn down_combine(
     ];
     launches.retain(out);
     launches.retain(routes);
-    launches.push("expert_combine_routes", (combine_grid, 1), THREADS, combine)?;
+    launches.push(
+        ("expert_combine_routes", 0),
+        (combine_grid, 1),
+        THREADS,
+        combine,
+    )?;
     launches.record()?;
     Ok(true)
 }

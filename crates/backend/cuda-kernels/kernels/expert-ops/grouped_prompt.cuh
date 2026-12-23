@@ -1,6 +1,9 @@
 // Prompt-width routed NVFP4 experts: one counting sort of the route table per MoE layer, then
 // expert-grouped BF16 tensor-core GEMM tiles over the sorted (token, rank) pairs.
 //
+// Two tile shapes share the table layout: the wide 32-pair tiles here, for prompt chunks whose
+// experts see many pairs each, and the narrow 8-pair tiles of `grouped_prompt_narrow.cuh`.
+//
 // Numerics match the expert-major path: E2M1 x E4M3 weights decode exactly to BF16, inputs round
 // to BF16, products accumulate in F32 along K in order, and the per-expert factor scales the sum.
 // The order of pairs inside one expert is not deterministic, but each output element depends only
@@ -18,7 +21,7 @@ namespace {
 // where tiles_at = 2 + experts.
 constexpr int PROMPT_SORT_THREADS = 512;
 constexpr int PROMPT_MAX_EXPERTS = PROMPT_SORT_THREADS;
-// Must equal the contract's `SORTED_ROUTE_TILE`, which sizes the table on the host.
+// Must equal the contract's `WIDE_ROUTE_PAIRS`.
 constexpr int PROMPT_TILE_PAIRS = 32;
 constexpr int PROMPT_TILE_ROWS = 128;
 constexpr int PROMPT_TILE_K = 64;
@@ -187,7 +190,7 @@ struct PromptTile {
 };
 
 __device__ __forceinline__ bool prompt_tile(
-    const int* meta, int experts, int max_tiles, PromptTile& tile) {
+    const int* meta, int experts, int max_tiles, int tile_pairs, PromptTile& tile) {
     const int index = static_cast<int>(blockIdx.y);
     if (index >= meta[0]) {
         return false;
@@ -196,7 +199,7 @@ __device__ __forceinline__ bool prompt_tile(
     tile.expert = meta[at + index];
     tile.start = meta[at + max_tiles + index];
     const int end = meta[1 + tile.expert + 1];
-    tile.live = end - tile.start < PROMPT_TILE_PAIRS ? end - tile.start : PROMPT_TILE_PAIRS;
+    tile.live = end - tile.start < tile_pairs ? end - tile.start : tile_pairs;
     return tile.live > 0;
 }
 
@@ -265,11 +268,11 @@ __device__ __forceinline__ int prompt_route_expert(const float* routes, int i, i
 extern "C" {
 
 // Counting-sort `[tokens, active]` routes by expert into `meta` (layout above), padding each
-// expert to whole `PROMPT_TILE_PAIRS` tiles. A route naming no expert (a padding row under
+// expert to whole tiles of `tile_pairs` pairs. A route naming no expert (a padding row under
 // sigmoid routing) gets no pair, as in the expert-major form. One block; `experts <= 512`.
 __global__ void __launch_bounds__(PROMPT_SORT_THREADS) expert_sort_routes(
     int* __restrict__ meta, const float* __restrict__ routes, int tokens, int active, int experts,
-    int max_tiles) {
+    int max_tiles, int tile_pairs) {
     __shared__ int s_count[PROMPT_MAX_EXPERTS];
     __shared__ int s_cursor[PROMPT_MAX_EXPERTS];
     __shared__ int s_warp_sums[PROMPT_SORT_THREADS / WARP];
@@ -292,7 +295,7 @@ __global__ void __launch_bounds__(PROMPT_SORT_THREADS) expert_sort_routes(
     // One expert per thread: exclusive scans of pair counts and padded tile counts, packed as
     // (tiles << 16 | pairs) since a launch never routes 65536 pairs to one block of experts.
     const int count = thread < experts ? s_count[thread] : 0;
-    const int tiles = (count + PROMPT_TILE_PAIRS - 1) / PROMPT_TILE_PAIRS;
+    const int tiles = (count + tile_pairs - 1) / tile_pairs;
     const int packed = (tiles << 16) | count;
     int scan = warp_inclusive_scan(packed, lane);
     if (lane == WARP - 1) {
@@ -316,7 +319,7 @@ __global__ void __launch_bounds__(PROMPT_SORT_THREADS) expert_sort_routes(
         meta[1 + thread] = first_pair;
         for (int j = 0; j < tiles && first_tile + j < max_tiles; ++j) {
             meta[at + first_tile + j] = thread;
-            meta[at + max_tiles + first_tile + j] = first_pair + j * PROMPT_TILE_PAIRS;
+            meta[at + max_tiles + first_tile + j] = first_pair + j * tile_pairs;
         }
     }
     if (thread == experts - 1) {
@@ -345,7 +348,7 @@ __global__ void __launch_bounds__(PROMPT_THREADS, 2) expert_prompt_swiglu_nvfp4(
     int active, int rows, int input, int routed, int experts, int max_tiles) {
     wait_predecessor();
     PromptTile tile;
-    if (!prompt_tile(meta, experts, max_tiles, tile)) {
+    if (!prompt_tile(meta, experts, max_tiles, PROMPT_TILE_PAIRS, tile)) {
         release_dependents();
         return;
     }
@@ -389,7 +392,7 @@ __global__ void __launch_bounds__(PROMPT_THREADS, 2) expert_prompt_nvfp4(
     int active, int rows, int input, int routed, int experts, int max_tiles) {
     wait_predecessor();
     PromptTile tile;
-    if (!prompt_tile(meta, experts, max_tiles, tile)) {
+    if (!prompt_tile(meta, experts, max_tiles, PROMPT_TILE_PAIRS, tile)) {
         release_dependents();
         return;
     }

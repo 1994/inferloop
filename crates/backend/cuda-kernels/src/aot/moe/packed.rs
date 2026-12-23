@@ -47,7 +47,7 @@ const IQ4_NL_BYTES: usize = 18;
 /// Stored bytes of one `IQ4_XS` super-block.
 const IQ4_XS_BYTES: usize = 136;
 /// Every entry of the module.
-const ENTRIES: [&str; 47] = [
+const ENTRIES: [&str; 49] = [
     "expert_nvfp4",
     "expert_mxfp8",
     "expert_fp8_channel",
@@ -93,6 +93,8 @@ const ENTRIES: [&str; 47] = [
     "expert_sort_routes",
     "expert_prompt_swiglu_nvfp4",
     "expert_prompt_nvfp4",
+    "expert_prompt_swiglu_nvfp4_narrow",
+    "expert_prompt_nvfp4_narrow",
     "expert_route_topk",
     "expert_route_and_compact",
 ];
@@ -150,7 +152,8 @@ fn load_module(ordinal: usize) -> Result<Loaded> {
     let pdl = module.has_pdl();
     let mut functions = BTreeMap::new();
     for name in ENTRIES {
-        functions.insert(name, module.function(name)?);
+        let shared = prompt::dynamic_shared_limit(name);
+        functions.insert(name, module.function_with_shared_memory(name, shared)?);
     }
     Ok(Some(Arc::new(Entries { functions, pdl })))
 }

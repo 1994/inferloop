@@ -16,9 +16,10 @@ const EXPERTS: usize = 64;
 const ACTIVE: usize = 4;
 const ROWS: usize = 256;
 const INPUT: usize = 512;
-/// From the narrowest batch the sorted path takes (`tokens * active == experts`) to experts
-/// holding several whole and partial 32-pair tiles.
-const TOKENS: [usize; 3] = [16, 300, 1100];
+/// From the narrowest batch the sorted path takes (`tokens * active == experts`), through 8-pair
+/// narrow tables (16 tokens with partial tiles; 200 with experts over a full and a partial tile),
+/// to wide tables whose experts hold several whole and partial 32-pair tiles.
+const TOKENS: [usize; 4] = [16, 200, 300, 1100];
 /// Every this many tokens, one route names no expert (a padding row under sigmoid routing).
 const UNROUTED_EVERY: usize = 7;
 /// Scratch elements: the sorted route table of the widest case fits with room to spare.
