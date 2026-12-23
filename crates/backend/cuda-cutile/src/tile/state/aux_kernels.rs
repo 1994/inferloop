@@ -6,6 +6,19 @@ pub mod aux {
         exp, ftz, get_tile_block_id, reduce_sum, rsqrt, select, sin, tile_to_scalar,
     };
 
+    /// Scales each `W`-element row of `x` by that row's scalar.
+    #[cutile::entry()]
+    fn scale_rows<const W: i32>(
+        out: &mut Tensor<f32, { [1, 256] }>,
+        x: &Tensor<f32, { [-1, W] }>,
+        scalar: &Tensor<f32, { [-1] }>,
+    ) {
+        let pid = get_tile_block_id();
+        let value = scalar.partition(shape![1]).load([pid.0]).reshape(shape![]);
+        let row: Tile<f32, { [1, 256] }> = x.load_like(out);
+        out.store(row * value.reshape(shape![1, 1]).broadcast(shape![1, 256]));
+    }
+
     #[cutile::entry()]
     fn zero(out: &mut Tensor<f32, { [256] }>) {
         out.store(0.0f32.broadcast(shape![256]));

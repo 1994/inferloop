@@ -34,6 +34,46 @@ impl TileState {
         recording.retain(buffer);
         borrowed(buffer, self.ordinal, &[buffer.len()])
     }
+
+    /// Scale each row of `x` by its own scalar, rows being `out.len() / scalar.len()` wide; the
+    /// caller has validated the extents. A row width the 2-D tile does not divide scales row by
+    /// row through the 1-D kernel.
+    fn scale_rows(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, f32>,
+        x: Buffer<'_, f32>,
+        scalar: Buffer<'_, f32>,
+    ) -> Result<()> {
+        let rows = scalar.len();
+        let width = out.len() / rows;
+        if !width.is_multiple_of(TILE) {
+            for row in 0..rows {
+                let span = row * width..(row + 1) * width;
+                self.scale(
+                    recording,
+                    out.slice(span.clone())?,
+                    x.slice(span)?,
+                    scalar.slice(row..row + 1)?,
+                )?;
+            }
+            return Ok(());
+        }
+        let scope = capture_scope(recording)?;
+        let shape = [rows, width];
+        recording.retain(out);
+        recording.retain(x);
+        let mut out = borrowed(out, self.ordinal, &shape)?;
+        let x = borrowed(x, self.ordinal, &shape)?;
+        let scalar = self.flat(recording, scalar)?;
+        scope
+            .record(
+                aux::scale_rows((&mut out).partition([1, TILE]), &x, &scalar)
+                    .generics(vec![width.to_string()]),
+            )
+            .map_err(backend_error)?;
+        Ok(())
+    }
 }
 
 impl State for TileState {
@@ -146,6 +186,15 @@ impl State for TileState {
         x: Buffer<'_, f32>,
         scalar: Buffer<'_, f32>,
     ) -> Result<()> {
+        if x.len() != out.len() || scalar.is_empty() || !out.len().is_multiple_of(scalar.len()) {
+            return Err(Error::invalid("state scale buffers"));
+        }
+        if out.is_empty() {
+            return Ok(());
+        }
+        if scalar.len() > 1 {
+            return self.scale_rows(recording, out, x, scalar);
+        }
         let scope = capture_scope(recording)?;
         let mut out = self.flat(recording, out)?;
         let x = self.flat(recording, x)?;

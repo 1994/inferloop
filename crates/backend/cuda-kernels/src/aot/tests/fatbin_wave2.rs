@@ -1377,12 +1377,9 @@ fn fatbin_state_bf16_ops() {
     .expect("bf16 add");
     let got = device.read(&d_out).expect("read bf16 add");
     for (index, (value, (a, b))) in got.iter().zip(input.iter().zip(&other)).enumerate() {
-        let reference = a.to_f32() + b.to_f32();
-        assert!(
-            (value.to_f32() - reference).abs() <= 0.02,
-            "bf16 add index {index}: {} vs {reference}",
-            value.to_f32()
-        );
+        // Exact in F32 for two BF16 operands, so the kernel's one rounding must match.
+        let reference = bf16::from_f32(a.to_f32() + b.to_f32());
+        assert_eq!(*value, reference, "bf16 add index {index}");
     }
 
     run_graph(&device, |rec| {
@@ -1397,12 +1394,9 @@ fn fatbin_state_bf16_ops() {
     .expect("bf16 multiply");
     let got = device.read(&d_out).expect("read bf16 multiply");
     for (index, (value, (a, b))) in got.iter().zip(input.iter().zip(&other)).enumerate() {
-        let reference = a.to_f32() * b.to_f32();
-        assert!(
-            (value.to_f32() - reference).abs() <= 0.02,
-            "bf16 multiply index {index}: {} vs {reference}",
-            value.to_f32()
-        );
+        // Exact in F32 for two BF16 operands, so the kernel's one rounding must match.
+        let reference = bf16::from_f32(a.to_f32() * b.to_f32());
+        assert_eq!(*value, reference, "bf16 multiply index {index}");
     }
 
     let d_empty = device.zeros::<bf16>(0).expect("empty out");
@@ -1488,6 +1482,81 @@ fn fatbin_state_bf16_copy_scale_split() {
         state.copy_bf16(rec, d_empty.bf16_buffer(), d_empty.bf16_buffer())
     })
     .expect("empty bf16 copy");
+}
+
+/// One scalar per row scales that row only, in F32 and BF16; empty scalars, a scalar count that
+/// does not divide the buffer, and an input of another length are rejected.
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_state_scale_by_row_matches_reference() {
+    const ROWS: usize = 5;
+    const WIDTH: usize = 72;
+
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let state = &kernels(0).state;
+    let input: Vec<f32> = (0..ROWS * WIDTH)
+        .map(|i| idx_f32(i).mul_add(0.01, -1.5))
+        .collect();
+    let scalars: Vec<f32> = (0..ROWS)
+        .map(|row| idx_f32(row).mul_add(-0.75, 2.0))
+        .collect();
+    let d_in = device.upload(input.clone()).expect("f32 in");
+    let d_out = device.zeros::<f32>(ROWS * WIDTH).expect("f32 out");
+    let d_scalars = device.upload(scalars.clone()).expect("row scalars");
+    run_graph(&device, |rec| {
+        state.scale(rec, d_out.buffer(), d_in.buffer(), d_scalars.buffer())
+    })
+    .expect("f32 row scale");
+    let got = device.read(&d_out).expect("read f32 row scale");
+    for (index, (&value, &source)) in got.iter().zip(&input).enumerate() {
+        assert_eq!(
+            value,
+            source * scalars[index / WIDTH],
+            "f32 row scale index {index}"
+        );
+    }
+
+    let input_bf16: Vec<bf16> = input.iter().map(|&v| bf16::from_f32(v)).collect();
+    let d_in_bf16 = device.upload(input_bf16.clone()).expect("bf16 in");
+    let d_out_bf16 = device.zeros::<bf16>(ROWS * WIDTH).expect("bf16 out");
+    run_graph(&device, |rec| {
+        state.scale_bf16(
+            rec,
+            d_out_bf16.bf16_buffer(),
+            d_in_bf16.bf16_buffer(),
+            d_scalars.buffer(),
+        )
+    })
+    .expect("bf16 row scale");
+    let got = device.read(&d_out_bf16).expect("read bf16 row scale");
+    for (index, (value, source)) in got.iter().zip(&input_bf16).enumerate() {
+        let reference = bf16::from_f32(source.to_f32() * scalars[index / WIDTH]);
+        assert_eq!(*value, reference, "bf16 row scale index {index}");
+    }
+
+    let d_uneven = device
+        .upload(vec![1.0f32; ROWS + 2])
+        .expect("uneven scalars");
+    let d_empty = device.zeros::<f32>(0).expect("empty scalars");
+    let d_short = device.zeros::<f32>(WIDTH).expect("short input");
+    let rejected = [
+        (d_in.buffer(), d_uneven.buffer(), "uneven scalars"),
+        (d_in.buffer(), d_empty.buffer(), "empty scalars"),
+        (d_short.buffer(), d_scalars.buffer(), "short input"),
+    ];
+    for (x, scalar, case) in rejected {
+        let result = run_graph(&device, |rec| state.scale(rec, d_out.buffer(), x, scalar));
+        assert!(result.is_err(), "f32 scale must reject {case}");
+    }
+    let result = run_graph(&device, |rec| {
+        state.scale_bf16(
+            rec,
+            d_out_bf16.bf16_buffer(),
+            d_in_bf16.bf16_buffer(),
+            d_uneven.buffer(),
+        )
+    });
+    assert!(result.is_err(), "bf16 scale must reject uneven scalars");
 }
 
 #[test]

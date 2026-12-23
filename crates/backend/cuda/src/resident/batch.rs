@@ -2362,7 +2362,9 @@ pub(super) fn dispatch32(node: &TensorNode, weights: &ProgramWeights) -> Dispatc
         | TensorOp::StreamGateMean { .. }
         | TensorOp::MoeCombine { .. }
         | TensorOp::Subtract
-        | TensorOp::Concat => !constant(0) && !constant(1),
+        | TensorOp::Concat
+        // One gate per row scales every row of the pooled activation in one launch.
+        | TensorOp::Scale => !constant(0) && !constant(1),
         TensorOp::StreamScatterAdd { .. } | TensorOp::PleGate { .. } => {
             !constant(0) && !constant(1) && !constant(2)
         }
