@@ -318,13 +318,6 @@ pub struct QuantizedPackage {
 }
 
 impl QuantizedPackage {
-    /// Whether an attached draft attends over this target's KV cache, so that cache must stay
-    /// in an encoding the draft's own attention reads.
-    #[must_use]
-    pub const fn draft_reads_target_kv(&self) -> bool {
-        self.dflash2.is_some()
-    }
-
     /// Verification block width declared by an attached block draft, or `None` when no separate
     /// block draft is attached.
     #[must_use]
