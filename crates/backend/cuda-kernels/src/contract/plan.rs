@@ -161,28 +161,57 @@ pub struct ExpertPlan {
     pub routed_input: bool,
 }
 
-/// Routed `(token, rank)` pairs one tile of a prompt-width fused expert run holds.
-pub const SORTED_ROUTE_TILE: usize = 32;
+/// Pairs one narrow sorted-route tile holds (`PROMPT_NARROW_PAIRS`): one `m16n8k16` column tile.
+const NARROW_ROUTE_PAIRS: usize = 8;
+/// Pairs one wide sorted-route tile holds (`PROMPT_TILE_PAIRS`): two warps of two column tiles.
+const WIDE_ROUTE_PAIRS: usize = 32;
+
+/// Routed `(token, rank)` pairs one tile of a sorted route table holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteTile {
+    /// Eight pairs, for batches whose experts see few pairs each.
+    Narrow,
+    /// Thirty-two pairs, for prompt chunks whose experts see many.
+    Wide,
+}
+
+impl RouteTile {
+    /// Pairs one tile holds.
+    #[must_use]
+    pub const fn pairs(self) -> usize {
+        match self {
+            Self::Narrow => NARROW_ROUTE_PAIRS,
+            Self::Wide => WIDE_ROUTE_PAIRS,
+        }
+    }
+}
 
 impl ExpertPlan {
     /// Upper bound on the tiles of a sorted route table for `pairs` routed pairs: every expert's
-    /// pairs padded to whole [`SORTED_ROUTE_TILE`] tiles. `None` on overflow.
+    /// pairs padded to whole `tile`s. `None` on overflow.
     #[must_use]
-    pub const fn sorted_route_tiles(&self, pairs: usize) -> Option<usize> {
-        pairs.div_ceil(SORTED_ROUTE_TILE).checked_add(self.experts)
+    pub const fn sorted_route_tiles(&self, pairs: usize, tile: RouteTile) -> Option<usize> {
+        pairs.div_ceil(tile.pairs()).checked_add(self.experts)
     }
 
-    /// Elements (4 bytes each) of the sorted route table a prompt-width fused expert run keeps
-    /// at the front of its scratch for `tokens` routed tokens: the tile count, each expert's first
-    /// sorted pair plus the total, the expert and first pair of every tile, and the sorted pairs.
-    /// `None` on overflow.
+    /// Elements (4 bytes each) of the sorted route table of `tokens` routed tokens in `tile`s:
+    /// the tile count, each expert's first sorted pair plus the total, the expert and first pair
+    /// of every tile, and the sorted pairs. `None` on overflow.
     #[must_use]
-    pub fn sorted_routes_elements(&self, tokens: usize) -> Option<usize> {
+    pub fn sorted_routes_elements_in(&self, tokens: usize, tile: RouteTile) -> Option<usize> {
         let pairs = tokens.checked_mul(self.active)?;
         2usize
             .checked_add(self.experts)?
-            .checked_add(self.sorted_route_tiles(pairs)?.checked_mul(2)?)?
+            .checked_add(self.sorted_route_tiles(pairs, tile)?.checked_mul(2)?)?
             .checked_add(pairs)
+    }
+
+    /// Elements (4 bytes each) a prompt-width fused expert run keeps at the front of its scratch
+    /// for its sorted route table of `tokens` routed tokens, whichever tile it sorts into: the
+    /// narrow table, which has the most tiles. `None` on overflow.
+    #[must_use]
+    pub fn sorted_routes_elements(&self, tokens: usize) -> Option<usize> {
+        self.sorted_routes_elements_in(tokens, RouteTile::Narrow)
     }
 }
 
