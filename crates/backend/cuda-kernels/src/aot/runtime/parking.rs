@@ -1,8 +1,4 @@
 //! Device memory parked in host RAM and brought back, without waiting on either side.
-#![expect(
-    unsafe_code,
-    reason = "Bulk copies between owned device allocations and owned host blocks, whose extents are checked and whose lifetimes the streams order"
-)]
 use super::{Allocation, DType, Device, driver};
 use infer_core::{Error, Result};
 use std::marker::PhantomData;
@@ -109,25 +105,9 @@ impl Packer<'_> {
     /// # Errors
     /// Fails when the host cannot pin another block or the driver refuses a copy.
     pub fn park<T: DType>(&mut self, source: &Allocation<T>) -> Result<Parked<T>> {
-        let device = &self.shelf.device;
+        let start = source.offset * size_of::<T>();
         let total = source.len() * size_of::<T>();
         let mut parts = Vec::with_capacity(total.div_ceil(BLOCK_BYTES) + 1);
-        device.driver.bulk_after_main()?;
-        let copied = self.copy(source.address(), total, &mut parts);
-        // Dropping an ordinary allocation waits for the main stream only, so that stream has to
-        // include the copies.
-        if !source.memory.is_ordered() {
-            device.driver.main_after_bulk()?;
-        }
-        copied?;
-        Ok(Parked {
-            parts,
-            len: source.len(),
-            element: PhantomData,
-        })
-    }
-
-    fn copy(&mut self, source: u64, total: usize, parts: &mut Vec<Part>) -> Result<()> {
         let mut done = 0;
         while done < total {
             let (block, offset) = match self.open.take() {
@@ -135,16 +115,11 @@ impl Packer<'_> {
                 _ => (self.shelf.block()?, 0),
             };
             let bytes = (total - done).min(BLOCK_BYTES - offset);
-            // SAFETY: the range lies inside the live source allocation, whose drop is ordered
-            // behind this copy, and the block outlives it: a returned block stays allocated and
-            // freeing one waits for the bulk stream.
-            unsafe {
-                self.shelf.device.driver.bulk_read(
-                    (block.memory()?, offset),
-                    source + done as u64,
-                    bytes,
-                )
-            }?;
+            self.shelf.device.driver.bulk_read(
+                (block.memory()?, offset),
+                (&source.memory, start + done),
+                bytes,
+            )?;
             parts.push(Part {
                 block: Arc::clone(&block),
                 offset,
@@ -153,7 +128,11 @@ impl Packer<'_> {
             self.open = Some((block, offset + bytes));
             done += bytes;
         }
-        Ok(())
+        Ok(Parked {
+            parts,
+            len: source.len(),
+            element: PhantomData,
+        })
     }
 }
 
@@ -161,27 +140,19 @@ impl<T: DType> Parked<T> {
     /// Bring the contents back into device memory; work queued on `device`'s stream afterwards
     /// sees them. `self` may be dropped at once.
     /// # Errors
-    /// Fails when the device has no room or the driver refuses a copy.
+    /// Fails when the device has no room, is not the shelf's, or the driver refuses a copy.
     pub fn restore(&self, device: &Device) -> Result<Allocation<T>> {
         let bytes = self.len * size_of::<T>();
-        let memory = device.driver.alloc_bulk(bytes.max(1))?;
+        let memory = device.driver.alloc_ordered(bytes.max(1))?;
         let mut done = 0;
-        let copied = self.parts.iter().try_for_each(|part| {
-            // SAFETY: the parts add up to exactly the allocation just made; the block stays
-            // allocated until the bulk stream has passed the copy, as in `Packer::copy`.
-            let copied = unsafe {
-                device.driver.bulk_write(
-                    memory.pointer() + done as u64,
-                    (part.block.memory()?, part.offset),
-                    part.bytes,
-                )
-            };
+        for part in &self.parts {
+            device.driver.bulk_write(
+                (&memory, done),
+                (part.block.memory()?, part.offset),
+                part.bytes,
+            )?;
             done += part.bytes;
-            copied
-        });
-        // Also after a failure: the allocation is freed behind the copies already queued.
-        device.driver.main_after_bulk()?;
-        copied?;
+        }
         Ok(Allocation::whole(memory, device.ordinal, self.len))
     }
 }

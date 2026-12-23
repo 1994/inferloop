@@ -203,18 +203,6 @@ impl Session {
         self.driver.check(status)
     }
 
-    /// Free pool memory after everything both streams have queued so far, without waiting.
-    /// # Safety
-    /// `pointer` must come from this session's pool and be freed only once.
-    pub(super) unsafe fn free_ordered(&self, pointer: CuDeviceptr) -> Result<()> {
-        // The bulk stream may still read the block, so the free goes behind both streams there.
-        // On the main stream it would make kernels wait for the copy.
-        self.order(After::Main)?;
-        // SAFETY: the caller guarantees the pointer; the stream belongs to this session.
-        let status = unsafe { (self.driver.ordered.free_async)(pointer, self.ordered.stream) };
-        self.driver.check(status)
-    }
-
     fn pool_bytes(&self, attribute: i32) -> Result<u64> {
         let mut bytes = 0_u64;
         // SAFETY: both attributes read here are 64-bit values and `bytes` is writable.
@@ -229,16 +217,32 @@ impl Session {
     }
 }
 
+impl Buffer {
+    /// Queue the free of this pool memory behind everything both streams have queued so far,
+    /// without waiting. Only the buffer's drop calls this; a second call does nothing.
+    pub(super) fn free_in_order(&mut self) -> Result<()> {
+        if !self.ordered || self.pointer == 0 {
+            return Ok(());
+        }
+        // The bulk stream may still read the block, so the free goes behind both streams there.
+        // On the main stream it would make kernels wait for the copy.
+        self.session.order(After::Main)?;
+        let calls = &self.session.driver.ordered;
+        // SAFETY: an ordered buffer owns a block of this session's pool, and the pointer is
+        // cleared below so the block is freed once.
+        let status = unsafe { (calls.free_async)(self.pointer, self.session.ordered.stream) };
+        self.session.driver.check(status)?;
+        self.pointer = 0;
+        Ok(())
+    }
+}
+
 impl Device {
     /// Allocate `bytes` in stream order: neither this nor dropping the buffer waits for the
     /// device. Work queued on this stream from here on may use it.
     /// # Errors
     /// Fails when the device has no room for the allocation.
     pub fn alloc_ordered(&self, bytes: usize) -> Result<Buffer> {
-        self.pool_alloc(bytes, self.session.stream)
-    }
-
-    fn pool_alloc(&self, bytes: usize, stream: CuStream) -> Result<Buffer> {
         self.session.bind()?;
         let mut pointer: CuDeviceptr = 0;
         // SAFETY: `pointer` is writable; the pool and stream belong to this session.
@@ -247,7 +251,7 @@ impl Device {
                 &raw mut pointer,
                 bytes,
                 self.session.ordered.pool,
-                stream,
+                self.session.stream,
             )
         };
         self.session.driver.check(status)?;
@@ -267,80 +271,83 @@ impl Device {
         Ok(reserved.saturating_sub(self.session.pool_bytes(POOL_USED)?))
     }
 
-    /// Order bulk copies queued from here on after everything on this stream.
+    /// Queue a copy of `bytes` bytes at `start` in `source` to `offset` in `host`, after all work
+    /// queued so far. Both may be dropped at once: `host` waits for its copies and `source` is
+    /// freed behind this one.
     /// # Errors
-    /// Returns the driver's refusal.
-    pub(crate) fn bulk_after_main(&self) -> Result<()> {
-        self.session.order(After::Main)
-    }
-
-    /// Order work queued on this stream from here on after every bulk copy.
-    /// # Errors
-    /// Returns the driver's refusal.
-    pub(crate) fn main_after_bulk(&self) -> Result<()> {
-        self.session.order(After::Bulk)
-    }
-
-    /// Memory only bulk copies may use until [`Self::main_after_bulk`].
-    /// # Errors
-    /// Fails when the device has no room for the allocation.
-    pub(crate) fn alloc_bulk(&self, bytes: usize) -> Result<Buffer> {
-        self.pool_alloc(bytes, self.session.ordered.stream)
-    }
-
-    /// Queue a copy of `bytes` bytes from device memory at `source` to `offset` in `host`.
-    /// # Safety
-    /// `source` must start `bytes` live bytes of this context's device memory that stay live
-    /// until the bulk stream has passed the copy, and `host` must stay allocated as long.
-    pub(crate) unsafe fn bulk_read(
+    /// Rejects a range outside either allocation or another session's memory, and returns the
+    /// driver's refusal.
+    pub(crate) fn bulk_read(
         &self,
         (host, offset): (&Pinned, usize),
-        source: u64,
+        (source, start): (&Buffer, usize),
         bytes: usize,
     ) -> Result<()> {
-        let destination = host.range(offset, bytes)?;
-        self.session.bind()?;
-        // SAFETY: the host range was checked; the caller guarantees the device range.
-        self.session.driver.check(unsafe {
+        let destination = self.host_range(host, offset, bytes)?;
+        let source_address = self.device_range(source, start, bytes)?;
+        self.session.order(After::Main)?;
+        // SAFETY: both ranges were checked. `Pinned::drop` waits for this stream, and a buffer's
+        // free is queued behind it: on this stream when ordered, else through the edge below.
+        let status = unsafe {
             (self.session.driver.memcpy_dtoh)(
                 destination,
-                source,
+                source_address,
                 bytes,
                 self.session.ordered.stream,
             )
-        })
+        };
+        if !source.ordered {
+            // Dropping an ordinary buffer waits for the main stream only.
+            self.session.order(After::Bulk)?;
+        }
+        self.session.driver.check(status)
     }
 
-    /// Queue a copy of `bytes` bytes from `offset` in `host` to device memory at `destination`.
-    /// # Safety
-    /// As [`Self::bulk_read`], with `destination` writable.
-    pub(crate) unsafe fn bulk_write(
+    /// Queue a copy of `bytes` bytes at `offset` in `host` to `start` in `destination`, after all
+    /// work queued so far; work queued on this stream afterwards sees them. Both may be dropped
+    /// at once, as for [`Self::bulk_read`].
+    /// # Errors
+    /// As [`Self::bulk_read`].
+    pub(crate) fn bulk_write(
         &self,
-        destination: u64,
+        (destination, start): (&Buffer, usize),
         (host, offset): (&Pinned, usize),
         bytes: usize,
     ) -> Result<()> {
-        let source = host.range(offset, bytes)?;
-        self.session.bind()?;
-        // SAFETY: the host range was checked; the caller guarantees the device range.
-        self.session.driver.check(unsafe {
+        let source = self.host_range(host, offset, bytes)?;
+        let destination_address = self.device_range(destination, start, bytes)?;
+        self.session.order(After::Main)?;
+        // SAFETY: as in `bulk_read`; the edge below orders every later use of the destination.
+        let status = unsafe {
             (self.session.driver.memcpy_htod)(
-                destination,
+                destination_address,
                 source,
                 bytes,
                 self.session.ordered.stream,
             )
-        })
+        };
+        self.session.order(After::Bulk)?;
+        self.session.driver.check(status)
     }
-}
 
-impl Pinned {
-    /// Address of `bytes` bytes at `offset`.
-    fn range(&self, offset: usize, bytes: usize) -> Result<*mut c_void> {
-        if offset.checked_add(bytes).is_none_or(|end| end > self.bytes) {
-            return Err(Error::invalid("bulk copy exceeds the host block"));
+    fn host_range(&self, host: &Pinned, offset: usize, bytes: usize) -> Result<*mut c_void> {
+        if !Arc::ptr_eq(&host.session, &self.session)
+            || offset.checked_add(bytes).is_none_or(|end| end > host.bytes)
+        {
+            return Err(Error::invalid("bulk copy outside the host block"));
         }
         // SAFETY: the offset lies inside the allocation, as checked above.
-        Ok(unsafe { self.pointer.cast::<u8>().add(offset) }.cast())
+        Ok(unsafe { host.pointer.cast::<u8>().add(offset) }.cast())
+    }
+
+    fn device_range(&self, buffer: &Buffer, start: usize, bytes: usize) -> Result<CuDeviceptr> {
+        if !Arc::ptr_eq(&buffer.session, &self.session)
+            || start
+                .checked_add(bytes)
+                .is_none_or(|end| end > buffer.bytes)
+        {
+            return Err(Error::invalid("bulk copy outside the device buffer"));
+        }
+        Ok(buffer.pointer + start as u64)
     }
 }

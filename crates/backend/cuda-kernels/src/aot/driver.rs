@@ -490,13 +490,15 @@ impl Device {
     pub fn alloc(&self, bytes: usize) -> Result<Buffer> {
         self.session.bind()?;
         let mut pointer: CuDeviceptr = 0;
-        // SAFETY: `pointer` is writable and only read after a successful call.
-        let mut status = unsafe { (self.session.driver.mem_alloc)(&raw mut pointer, bytes) };
+        let mut allocate = || {
+            // SAFETY: `pointer` is writable and only read after a successful call.
+            unsafe { (self.session.driver.mem_alloc)(&raw mut pointer, bytes) }
+        };
+        let mut status = allocate();
         if status == CUDA_ERROR_OUT_OF_MEMORY {
             // Memory dropped by stream-ordered buffers still belongs to their pool.
             self.session.release_unused()?;
-            // SAFETY: as above.
-            status = unsafe { (self.session.driver.mem_alloc)(&raw mut pointer, bytes) };
+            status = allocate();
         }
         self.session.driver.check(status)?;
         Ok(Buffer {
@@ -929,22 +931,15 @@ impl Buffer {
     pub const fn len_bytes(&self) -> usize {
         self.bytes
     }
-
-    /// Whether the allocation is freed in stream order.
-    #[must_use]
-    pub const fn is_ordered(&self) -> bool {
-        self.ordered
-    }
 }
 
 impl Drop for Buffer {
     fn drop(&mut self) {
         if self.ordered {
-            // SAFETY: the pointer came from this session's pool and is freed once: a refused
-            // free leaves the memory allocated, and it is then freed below.
-            if unsafe { self.session.free_ordered(self.pointer) }.is_ok() {
+            if self.free_in_order().is_ok() {
                 return;
             }
+            // A refused free leaves the memory allocated, so it is freed below.
             let _ = self.session.synchronize_bulk();
         }
         // A queued launch may still read this allocation, so drain before freeing.
