@@ -262,8 +262,7 @@ fn validate_native_bridge(raw: &RawDSpineConfig) -> Result<DSpineBridgeConfig> {
             "DSpine requires independent causal writes at every layer",
         ));
     }
-    let mut second_topk = None;
-    if let Some(second) = raw.code_bridge_second_pass.as_ref() {
+    let second_topk = if let Some(second) = raw.code_bridge_second_pass.as_ref() {
         if second.mode != "serial_table"
             || raw.num_hidden_layers == 0
             || second.first_exact != raw.num_hidden_layers - 1
@@ -272,10 +271,11 @@ fn validate_native_bridge(raw: &RawDSpineConfig) -> Result<DSpineBridgeConfig> {
                 "DSpine requires serial_table code_bridge_second_pass on the last layer",
             ));
         }
-        second_topk = Some(second.head_topk);
-    }
-    let mut refine_topk = None;
-    if let Some(refine) = draft.selected_prefix_last_write_refine.as_ref() {
+        Some(second.head_topk)
+    } else {
+        None
+    };
+    let refine_topk = if let Some(refine) = draft.selected_prefix_last_write_refine.as_ref() {
         let version = refine.version.unwrap_or(1);
         let weight = refine.weight.unwrap_or(1.0);
         if refine.kind != "exact_sender" || version != 1 || !weight.is_finite() || weight < 0.0 {
@@ -283,8 +283,10 @@ fn validate_native_bridge(raw: &RawDSpineConfig) -> Result<DSpineBridgeConfig> {
                 "DSpine selected_prefix_last_write_refine must use exact_sender v1 with non-negative weight",
             ));
         }
-        refine_topk = Some(refine.head_topk);
-    }
+        Some(refine.head_topk)
+    } else {
+        None
+    };
     let transition_top_k = match (second_topk, refine_topk) {
         (Some(a), Some(b)) if a != b => {
             return Err(Error::invalid(
