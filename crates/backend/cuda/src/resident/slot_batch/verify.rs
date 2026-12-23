@@ -619,12 +619,19 @@ impl BatchBuilder<'_> {
             )? {
                 return Ok(());
             }
+            let vendor = batch_projection::verify_vendor_extents(
+                self.graph,
+                self.weights,
+                node,
+                arena.lanes(),
+            )
+            .and(self.verify_vendor.as_deref_mut());
             return batch_projection::record_slots(
                 scope,
                 node,
                 arena,
                 self.weights,
-                (self.nvfp4, self.verify_vendor),
+                (self.nvfp4, vendor),
                 // Candidate lanes must not change the target head's reduction policy.
                 // Use the ordinary pool's slot count even in a narrow verification.
                 self.graph.features.map(|_| self.width),
@@ -882,14 +889,13 @@ impl BatchBuilder<'_> {
 
     /// Run every dense projection shape a `lanes`-row verify graph may hand to the vendor GEMM
     /// once before capture: cuBLAS picks its algorithm on first sight, which capture forbids.
-    fn warm_verify_vendor(&self, lanes: usize) -> Result<()> {
-        let Some(vendor) = self.verify_vendor else {
+    fn warm_verify_vendor(&mut self, lanes: usize) -> Result<()> {
+        let Some(vendor) = self.verify_vendor.as_deref_mut() else {
             return Ok(());
         };
         if lanes <= MAX_DENSE_SEGMENT_ROWS {
             return Ok(());
         }
-        let has_experts = !self.weights.expert_banks.is_empty();
         // The arena keeps BF16 activations except the logits, which stay F32.
         let bf16_arena = self.weights.activation_dtype == ActivationDtype::Bf16;
         let mut shapes = BTreeSet::new();
@@ -909,13 +915,20 @@ impl BatchBuilder<'_> {
             };
             let [outputs, columns] = projection.shape();
             let bf16_out = bf16_arena && node.outputs.first() != self.graph.logits.as_ref();
-            if !shapes.insert((outputs, columns, bf16_out)) {
+            // F32 activations narrow into a BF16 scratch the warm allocates, for exactly the
+            // projections capture hands the vendor.
+            let narrowed = !bf16_arena
+                && batch_projection::verify_vendor_extents(self.graph, self.weights, node, lanes)
+                    .is_some();
+            if (!bf16_arena && !narrowed) || !shapes.insert((outputs, columns, bf16_out)) {
                 continue;
             }
-            if bf16_out {
-                vendor.warm_bf16_for(lanes, dense, outputs, columns, has_experts)?;
+            if narrowed {
+                vendor.warm(lanes, dense, outputs, columns)?;
+            } else if bf16_out {
+                vendor.warm_bf16(lanes, dense, outputs, columns)?;
             } else {
-                vendor.warm_bf16_f32_for(lanes, dense, outputs, columns, has_experts)?;
+                vendor.warm_bf16_f32(lanes, dense, outputs, columns)?;
             }
         }
         Ok(())

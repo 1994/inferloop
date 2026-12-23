@@ -34,7 +34,7 @@ use super::ActivationDtype;
 use super::arena::SlotMemory;
 use super::nvfp4_gemm;
 use super::program;
-use crate::tuning::prefill::{delegate_dense_for, narrow_dense_layout};
+use crate::tuning::prefill::{narrow_dense_layout, vendor_dense};
 use infer_core::{Result, TensorId};
 const MMA_FP8_FUSED3_MIN_ROWS: usize = 128;
 const MMA_FP8_FUSED3_TILE_ROWS: usize = 64;
@@ -1051,7 +1051,6 @@ fn record_prompt_dense_bf16_weight(
     delegated: Option<&mut Support>,
     (width, outputs, columns): (usize, usize, usize),
 ) -> Result<()> {
-    let has_experts = !weights.expert_banks.is_empty();
     let plan = DenseRowsPlan {
         kernel: DenseKernel::Native,
         rows: width,
@@ -1061,14 +1060,7 @@ fn record_prompt_dense_bf16_weight(
     if output_memory.dtype() == ActivationDtype::Bf16 {
         let out = output_memory.buffer_bf16().map_err(error)?;
         if let Some(support) = delegated
-            && support.record_dense_bf16_for(
-                scope,
-                input,
-                dense,
-                out,
-                (width, outputs, columns),
-                has_experts,
-            )?
+            && support.record_dense_bf16(scope, input, dense, out, (width, outputs, columns))?
         {
             return Ok(());
         }
@@ -1080,14 +1072,7 @@ fn record_prompt_dense_bf16_weight(
     }
     let out = buffer(output_memory)?;
     if let Some(support) = delegated
-        && support.record_dense_bf16_f32_for(
-            scope,
-            input,
-            dense,
-            out,
-            (width, outputs, columns),
-            has_experts,
-        )?
+        && support.record_dense_bf16_f32(scope, input, dense, out, (width, outputs, columns))?
     {
         return Ok(());
     }
@@ -1399,11 +1384,9 @@ fn record_prompt_dense(
     (width, rows, columns): (usize, usize, usize),
     (nvfp4, mut delegated): (&nvfp4_gemm::Workspace, Option<&mut Support>),
 ) -> Result<()> {
-    // Wide projections and non-router dense projections run through cuBLAS, while MoE routers
-    // stay on exact F32 sparse/native kernels.
+    // Projections the vendor policy takes run through cuBLAS over the BF16-narrowed input.
     if records_vendor_gemm(
         (&weights.kernels, scope),
-        weights,
         delegated.as_deref_mut(),
         input,
         w,
@@ -1483,9 +1466,8 @@ pub(super) fn record_pair(
         return Ok(false);
     }
     let width = arena.lanes();
-    let has_experts = !weights.expert_banks.is_empty();
     if width == 0
-        || delegate_dense_for(width, rows, columns, has_experts)
+        || vendor_dense(width, rows, columns)
         || narrow_dense_layout(&profile.architecture, (width, rows, columns))
     {
         return Ok(false);
@@ -1560,7 +1542,6 @@ fn record_legacy_fp4(
 /// Whether the vendor GEMM recorded this projection instead of the tile kernel.
 fn records_vendor_gemm(
     target: (&Kernels, &Recording<'_>),
-    weights: &ProgramWeights,
     delegated: Option<&mut Support>,
     input: Buffer<'_, f32>,
     weight: &Matrix<bf16>,
@@ -1570,17 +1551,10 @@ fn records_vendor_gemm(
     let Some(delegated) = delegated else {
         return Ok(false);
     };
-    delegated.record_dense_for(
-        target,
-        input,
-        weight,
-        output,
-        (width, rows, columns),
-        !weights.expert_banks.is_empty(),
-    )
+    delegated.record_dense(target, input, weight, output, (width, rows, columns))
 }
 
-// Preserve F32 router inputs through a high BF16 term and a low residual term.
+// A projection of an `MoE` program the vendor GEMM declines takes the native dense kernel.
 fn records_precise_sparse(
     (contract, scope): (&Kernels, &Recording<'_>),
     weights: &ProgramWeights,
@@ -1632,7 +1606,7 @@ pub(super) fn record_narrow(
     }
     let width = arena.lanes();
     if !narrow_dense_layout(&profile.architecture, (width, rows, columns))
-        || delegate_dense_for(width, rows, columns, !weights.expert_banks.is_empty())
+        || vendor_dense(width, rows, columns)
     {
         return Ok(false);
     }

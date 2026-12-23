@@ -2329,27 +2329,45 @@ fn warm_delegated(
     if !delegated.is_enabled() {
         return;
     }
-    let has_experts = !weights.expert_banks.is_empty();
     let bf16_out = weights.activation_dtype == ActivationDtype::Bf16;
     let skip_weight = logits_only_weight(graph, weights);
+    // A BF16 arena keeps the logits F32, so the head's weight also records an F32-output GEMM.
+    let head_weight = graph
+        .nodes
+        .iter()
+        .find(|node| node.outputs.first() == graph.logits.as_ref())
+        .and_then(|node| node.inputs.get(1))
+        .copied();
     // The fused draft projection is bound outside `projections` but prompt chunks record it too.
-    let fusion = weights.fusion.as_ref().map(|fusion| &fusion.projection);
+    let fusion = weights
+        .fusion
+        .as_ref()
+        .map(|fusion| (None, &fusion.projection));
     let active_projections = weights
         .projections
         .iter()
         .filter(|(id, _)| Some(**id) != skip_weight)
-        .map(|(_, weight)| weight);
-    for weight in active_projections.chain(fusion) {
+        .map(|(id, weight)| (Some(*id), weight));
+    for (id, weight) in active_projections.chain(fusion) {
         let Some(dense) = weight.dense() else {
             continue;
         };
         let [rows, columns] = dense.shape();
+        let head = bf16_out && id.is_some() && id == head_weight;
         for width in geometry.widths() {
             // A shape that fails to warm is planned again, and its error surfaces, at capture.
             let warmed = if bf16_out {
-                delegated.warm_bf16_for(width, dense, rows, columns, has_experts)
+                delegated
+                    .warm_bf16(width, dense, rows, columns)
+                    .and_then(|()| {
+                        if head {
+                            delegated.warm_bf16_f32(width, dense, rows, columns)
+                        } else {
+                            Ok(())
+                        }
+                    })
             } else {
-                delegated.warm_for(width, dense, rows, columns, has_experts)
+                delegated.warm(width, dense, rows, columns)
             };
             if let Err(error) = warmed {
                 tracing::debug!(target: "infer::tuning", %error, width, "cuBLASLt warmup skipped");

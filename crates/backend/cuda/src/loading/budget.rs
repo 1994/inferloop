@@ -905,7 +905,8 @@ pub(super) fn pool_storage(
     )?;
     let rollback = SlotPool::rollback_bytes(graph, weights, width, verify)?;
     let attention = SlotPool::attention_bytes(graph, weights, (width, verify, capacity), profile)?;
-    let mut bytes = SlotPool::parameter_bytes(graph, verify)?;
+    let vendor = SlotPool::vendor_bytes(graph, weights, width, verify);
+    let mut bytes = add(SlotPool::parameter_bytes(graph, verify)?, vendor)?;
     // These widths prepare packed projection inputs; pooled verification writes directly
     // into arena rows and needs none of the private graph's pack/unpack buffers.
     bytes = add(
@@ -924,13 +925,7 @@ pub(super) fn pool_storage(
         attention_scratch(graph, weights, &profile.architecture, 0)?.fixed_bytes,
     )?;
     bytes = add(bytes, required_bytes(weights, lanes, profile))?;
-    let external_rows = 1 + lanes as u64
-        * if weights.fusion.is_some() {
-            MTP_FUSION_ROWS
-        } else {
-            1
-        };
-    bytes = add(bytes, mul(mul(hidden as u64, external_rows)?, F32)?)?;
+    bytes = add(bytes, pool_external_bytes(weights, hidden, lanes)?)?;
     // A block table per slot, plus scalar and per-lane control words.
     let controls = width * capacity.div_ceil(KV_BLOCK_TOKENS) + (1 + lanes) * POOLED_CONTROL_WORDS;
     bytes = add(bytes, mul(controls as u64, F32)?)?;
@@ -956,6 +951,17 @@ pub(super) fn pool_storage(
     })
 }
 
+/// F32 rows of the pool's external hidden staging: one per lane (more for an MTP fusion) plus one.
+fn pool_external_bytes(weights: &ProgramWeights, hidden: usize, lanes: usize) -> Result<u64> {
+    let external_rows = 1 + lanes as u64
+        * if weights.fusion.is_some() {
+            MTP_FUSION_ROWS
+        } else {
+            1
+        };
+    mul(mul(hidden as u64, external_rows)?, F32)
+}
+
 fn narrow_graph_bytes(
     graph: &DataflowGraph,
     weights: &ProgramWeights,
@@ -976,6 +982,7 @@ fn narrow_graph_bytes(
         SlotPool::narrow_rollback_bytes(graph, weights, slots, verify)?,
     )?;
     bytes = add(bytes, SlotPool::parameter_bytes(graph, verify)?)?;
+    bytes = add(bytes, SlotPool::vendor_bytes(graph, weights, slots, verify))?;
     bytes = add(
         bytes,
         projection_workspace(

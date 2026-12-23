@@ -17,7 +17,7 @@ use crate::kernel_source::runtime::bf16;
 use crate::kernel_source::runtime::{DType, Element};
 use crate::mlp::Matrix;
 use crate::resident::tensor_buffer;
-use crate::tuning::prefill::delegate_dense_for;
+use crate::tuning::prefill::vendor_dense;
 use infer_core::Result;
 use infer_core::{Error, ErrorCode};
 use infer_cuda_kernels::contract::{
@@ -439,29 +439,21 @@ impl Support {
         self.context.as_ref()
     }
 
-    /// Run one GEMM per shape on the device stream before any graph captures it.
+    /// Run one GEMM per delegated shape on the device stream before any graph captures it, and
+    /// allocate its BF16 activation scratch.
     ///
     /// cuBLAS chooses workspace and algorithm the first time it sees a configuration, and that
     /// host-side work is rejected while a stream is capturing, so every shape a graph will record
     /// has to be exercised here first.
+    ///
+    /// # Errors
+    /// Propagates allocation, driver or cuBLAS warmup failures.
     pub fn warm(&mut self, m: usize, weight: &Matrix<bf16>, n: usize, k: usize) -> Result<()> {
-        self.warm_for(m, weight, n, k, true)
-    }
-
-    /// Exercise every delegated projection shape before a graph records it, including non-router
-    /// small-`N` dense projections when `has_experts` is false.
-    pub fn warm_for(
-        &mut self,
-        m: usize,
-        weight: &Matrix<bf16>,
-        n: usize,
-        k: usize,
-        has_experts: bool,
-    ) -> Result<()> {
         let Some(context) = self.context.clone() else {
             return Ok(());
         };
-        if !delegate_dense_for(m, n, k, has_experts) {
+        // Only shapes `record_dense` accepts are worth a scratch and a warmup launch.
+        if !vendor_dense(m, n, k) || !m.saturating_mul(k).is_multiple_of(NARROW_GRANULE) {
             return Ok(());
         }
         let scratch = self.scratch(m.saturating_mul(k))?;
@@ -484,43 +476,28 @@ impl Support {
     ///
     /// # Errors
     /// Propagates driver or cuBLAS warmup failures.
-    pub fn warm_bf16_for(
-        &self,
-        m: usize,
-        weight: &Matrix<bf16>,
-        n: usize,
-        k: usize,
-        has_experts: bool,
-    ) -> Result<()> {
-        self.warm_bf16_typed::<bf16>([m, n, k], weight, has_experts, DATATYPE_BF16)
+    pub fn warm_bf16(&self, m: usize, weight: &Matrix<bf16>, n: usize, k: usize) -> Result<()> {
+        self.warm_bf16_typed::<bf16>([m, n, k], weight, DATATYPE_BF16)
     }
 
     /// Exercise a BF16-input, F32-output delegated projection shape before a graph records it.
     ///
     /// # Errors
     /// Propagates driver or cuBLAS warmup failures.
-    pub fn warm_bf16_f32_for(
-        &self,
-        m: usize,
-        weight: &Matrix<bf16>,
-        n: usize,
-        k: usize,
-        has_experts: bool,
-    ) -> Result<()> {
-        self.warm_bf16_typed::<f32>([m, n, k], weight, has_experts, DATATYPE_F32)
+    pub fn warm_bf16_f32(&self, m: usize, weight: &Matrix<bf16>, n: usize, k: usize) -> Result<()> {
+        self.warm_bf16_typed::<f32>([m, n, k], weight, DATATYPE_F32)
     }
 
     fn warm_bf16_typed<O: DType + Element>(
         &self,
         [m, n, k]: [usize; GEMM_OPERANDS],
         weight: &Matrix<bf16>,
-        has_experts: bool,
         out_datatype: i32,
     ) -> Result<()> {
         let Some(context) = self.context.clone() else {
             return Ok(());
         };
-        if !delegate_dense_for(m, n, k, has_experts) {
+        if !vendor_dense(m, n, k) {
             return Ok(());
         }
         let runtime = self.device.runtime();
@@ -578,27 +555,11 @@ impl Support {
         out: Buffer<'_, f32>,
         (m, n, k): (usize, usize, usize),
     ) -> Result<bool> {
-        self.record_dense_for((kernels, scope), input, weight, out, (m, n, k), true)
-    }
-
-    /// [`Self::record_dense`] with explicit `has_experts` router eligibility.
-    ///
-    /// # Errors
-    /// Propagates launch failures; a shape that is not worth delegating is not an error.
-    pub fn record_dense_for(
-        &mut self,
-        (kernels, scope): (&Kernels, &Recording<'_>),
-        input: Buffer<'_, f32>,
-        weight: &Matrix<bf16>,
-        out: Buffer<'_, f32>,
-        (m, n, k): (usize, usize, usize),
-        has_experts: bool,
-    ) -> Result<bool> {
         let Some(context) = self.context.clone() else {
             return Ok(false);
         };
         let activation_elements = m.saturating_mul(k);
-        if !delegate_dense_for(m, n, k, has_experts)
+        if !vendor_dense(m, n, k)
             || !activation_elements.is_multiple_of(NARROW_GRANULE)
             || input.len() != activation_elements
         {
@@ -643,24 +604,15 @@ impl Support {
     ///
     /// # Errors
     /// Propagates launch failures; a shape that is not worth delegating is not an error.
-    pub fn record_dense_bf16_for(
+    pub fn record_dense_bf16(
         &self,
         scope: &Recording<'_>,
         input: Buffer<'_, Bf16>,
         weight: &Matrix<bf16>,
         out: Buffer<'_, Bf16>,
         extents: (usize, usize, usize),
-        has_experts: bool,
     ) -> Result<bool> {
-        self.record_dense_bf16_typed(
-            scope,
-            input,
-            weight,
-            out,
-            extents,
-            has_experts,
-            DATATYPE_BF16,
-        )
+        self.record_dense_bf16_typed(scope, input, weight, out, extents, DATATYPE_BF16)
     }
 
     /// Record `out[m, n] = input[m, k] * weight[n, k]^T` directly from BF16 activations to F32
@@ -668,30 +620,17 @@ impl Support {
     ///
     /// # Errors
     /// Propagates launch failures; a shape that is not worth delegating is not an error.
-    pub fn record_dense_bf16_f32_for(
+    pub fn record_dense_bf16_f32(
         &self,
         scope: &Recording<'_>,
         input: Buffer<'_, Bf16>,
         weight: &Matrix<bf16>,
         out: Buffer<'_, f32>,
         extents: (usize, usize, usize),
-        has_experts: bool,
     ) -> Result<bool> {
-        self.record_dense_bf16_typed(
-            scope,
-            input,
-            weight,
-            out,
-            extents,
-            has_experts,
-            DATATYPE_F32,
-        )
+        self.record_dense_bf16_typed(scope, input, weight, out, extents, DATATYPE_F32)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Shared typed cuBLAS BF16 recording helper checks shape eligibility and retains operands"
-    )]
     fn record_dense_bf16_typed<O>(
         &self,
         scope: &Recording<'_>,
@@ -699,13 +638,12 @@ impl Support {
         weight: &Matrix<bf16>,
         out: Buffer<'_, O>,
         (m, n, k): (usize, usize, usize),
-        has_experts: bool,
         out_datatype: i32,
     ) -> Result<bool> {
         let Some(context) = self.context.clone() else {
             return Ok(false);
         };
-        if !delegate_dense_for(m, n, k, has_experts)
+        if !vendor_dense(m, n, k)
             || Some(input.len()) != m.checked_mul(k)
             || Some(out.len()) != m.checked_mul(n)
         {

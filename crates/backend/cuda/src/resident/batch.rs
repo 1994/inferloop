@@ -228,7 +228,7 @@ pub(super) struct BatchBuilder<'a> {
     pub delegated: Option<&'a mut Support>,
     /// Vendor GEMMs for the dense projections of pooled verification wider than the multi-row
     /// kernels' sweet spot; its shapes are warmed before each verify graph is captured.
-    pub verify_vendor: Option<&'a Support>,
+    pub verify_vendor: Option<&'a mut Support>,
     pub attention: &'a mut attention_decode::Workspace,
     pub states: &'a mut States,
     pub fp8_states: &'a mut NarrowCaches,
@@ -1777,7 +1777,14 @@ impl BatchBuilder<'_> {
                     #[cfg(test)]
                     demand.as_ref(),
                 )? {
-                    if node.op != TensorOp::Linear {
+                    // Only a projection over an activation manages the narrowed-input cache itself;
+                    // a constant-input projection takes the row path and writes arena slots too.
+                    if node.op != TensorOp::Linear
+                        || node
+                            .inputs
+                            .first()
+                            .is_some_and(|input| self.weights.constants.contains_key(input))
+                    {
                         self.clear_narrow_cache();
                     }
                     self.record_prompt_node(

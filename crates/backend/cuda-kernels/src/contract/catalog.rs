@@ -226,6 +226,16 @@ pub const PROJECTION_BF16_NARROW: KernelCell = KernelCell::new(
 )
 .serves(PREFILL, BF16);
 
+/// Dense BF16 projections with at most eight outputs over many rows, on CUDA cores.
+pub const PROJECTION_BF16_SKINNY: KernelCell = KernelCell::new(
+    CellId::new("projection.bf16.skinny"),
+    CellFamily::PROJECTION,
+    KernelFramework::Aot,
+    "proj_dense_bf16_skinny",
+    cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
+)
+.serves(PREFILL, BF16);
+
 /// The dense matrix-vector kernel serves every single-row step: decode, and the prompt-logits row
 /// of a prefill.
 pub const PROJECTION_BF16_GEMV: KernelCell = KernelCell::new(
@@ -617,6 +627,7 @@ pub static CELLS: &[&KernelCell] = &[
     &PROJECTION_BF16_CUBLAS,
     &PROJECTION_BF16_MMA,
     &PROJECTION_BF16_NARROW,
+    &PROJECTION_BF16_SKINNY,
     &PROJECTION_BF16_GEMV,
     &PROJECTION_FP8_BLOCK_NATIVE,
     &PROJECTION_FP8_BLOCK_WMMA,
