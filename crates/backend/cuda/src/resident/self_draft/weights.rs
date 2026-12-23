@@ -1,0 +1,502 @@
+//! Device weights for two-pass self-drafting: low-rank adapter overlay and learned tree scorer.
+use super::scorer::TreeScorerScratch;
+use crate::device::CudaDevice;
+use crate::kernel_source::runtime::{Allocation, bf16};
+use crate::resident::planning::draft_quote::DraftQuote;
+use infer_core::{Error, Result};
+use infer_models::{
+    DeviceWeight, LiteTreeConfig, QuantizedPackage, SoloSpecPackage, TensorDtype, WeightSource,
+};
+use std::collections::BTreeMap;
+
+/// Maximum bytes accepted when reading one adapter or head tensor from safetensors.
+const MAX_TENSOR_READ_BYTES: u64 = 1 << 30;
+/// Maximum bytes accepted when reading the target input embedding table.
+const MAX_EMBED_READ_BYTES: u64 = 1 << 33;
+/// Rows processed per host chunk when preprojecting vocabulary tables.
+const VOCAB_CHUNK_ROWS: usize = 4096;
+/// Normalization epsilon matching `RMSNorm` and `LayerNorm` inside the learned tree head.
+const NORM_EPS: f32 = 1e-5;
+/// Number of per-slot `i32` tree metadata arrays (`parents`, `depths`, `ancestor_masks`, `path`).
+const SLOT_TREE_META_ARRAYS: usize = 4;
+/// Byte width of one little-endian IEEE-754 `f32` value.
+const F32_BYTES: usize = size_of::<f32>();
+
+/// One target projection's uploaded BF16 `LoRA` pair `(A: [rank, in_dim], B: [out_dim, rank])`.
+pub struct AdapterLayerPair {
+    pub a: Allocation<bf16>,
+    pub b: Allocation<bf16>,
+    pub in_dim: usize,
+    pub out_dim: usize,
+}
+
+/// All uploaded `LoRA` pairs for a two-pass self-draft adapter, keyed by target weight slot name.
+pub struct AdapterOverlay {
+    pub rank: usize,
+    pub scale: f32,
+    layers: BTreeMap<String, AdapterLayerPair>,
+    total_bytes: u64,
+}
+
+fn checked_mul_u64(a: usize, b: usize) -> Result<u64> {
+    (a as u64)
+        .checked_mul(b as u64)
+        .ok_or_else(|| Error::invalid("self-draft byte size overflow"))
+}
+
+fn read_as_f32(package: &mut QuantizedPackage, source: &WeightSource) -> Result<Vec<f32>> {
+    let raw = package.read(source, MAX_TENSOR_READ_BYTES)?;
+    decode_floats(&raw, source.dtype)
+}
+
+fn decode_floats(raw: &[u8], dtype: TensorDtype) -> Result<Vec<f32>> {
+    match dtype {
+        TensorDtype::F32 => {
+            if !raw.len().is_multiple_of(size_of::<f32>()) {
+                return Err(Error::invalid("F32 tensor byte length not multiple of 4"));
+            }
+            Ok(raw
+                .as_chunks::<F32_BYTES>()
+                .0
+                .iter()
+                .map(|&chunk| f32::from_le_bytes(chunk))
+                .collect())
+        }
+        TensorDtype::BF16 => {
+            if !raw.len().is_multiple_of(size_of::<u16>()) {
+                return Err(Error::invalid("BF16 tensor byte length not multiple of 2"));
+            }
+            Ok(raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&chunk| bf16::from_bits(u16::from_le_bytes(chunk)).to_f32())
+                .collect())
+        }
+        other => Err(Error::unsupported(format!(
+            "unsupported self-draft tensor dtype {other:?}"
+        ))),
+    }
+}
+
+fn upload_bf16(
+    device: &CudaDevice,
+    package: &mut QuantizedPackage,
+    source: &WeightSource,
+) -> Result<(Allocation<bf16>, u64)> {
+    let raw = package.read(source, MAX_TENSOR_READ_BYTES)?;
+    let halves: Vec<bf16> = match source.dtype {
+        TensorDtype::BF16 => {
+            if !raw.len().is_multiple_of(size_of::<u16>()) {
+                return Err(Error::invalid("BF16 tensor byte length not multiple of 2"));
+            }
+            raw.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&chunk| bf16::from_bits(u16::from_le_bytes(chunk)))
+                .collect()
+        }
+        TensorDtype::F32 => decode_floats(&raw, TensorDtype::F32)?
+            .into_iter()
+            .map(bf16::from_f32)
+            .collect(),
+        other => {
+            return Err(Error::unsupported(format!(
+                "unsupported self-draft tensor dtype {other:?}"
+            )));
+        }
+    };
+    let bytes = checked_mul_u64(halves.len(), size_of::<bf16>())?;
+    Ok((device.upload(halves)?, bytes))
+}
+
+fn upload_f32(
+    device: &CudaDevice,
+    package: &mut QuantizedPackage,
+    source: &WeightSource,
+) -> Result<(Allocation<f32>, u64)> {
+    let vals = read_as_f32(package, source)?;
+    let bytes = checked_mul_u64(vals.len(), size_of::<f32>())?;
+    Ok((device.upload(vals)?, bytes))
+}
+
+fn require_head<'a>(spec: &'a SoloSpecPackage, name: &str) -> Result<&'a WeightSource> {
+    spec.head_weights
+        .get(name)
+        .ok_or_else(|| Error::invalid(format!("tree scorer head missing tensor '{name}'")))
+}
+
+impl AdapterOverlay {
+    /// Load and upload every `LoRA` `(A, B)` pair from `spec` onto `device`.
+    ///
+    /// # Errors
+    /// Fails on unsupported dtypes, read errors, or CUDA allocation failures.
+    pub fn load(
+        device: &CudaDevice,
+        package: &mut QuantizedPackage,
+        spec: &SoloSpecPackage,
+    ) -> Result<Self> {
+        let mut layers = BTreeMap::new();
+        let mut total_bytes = 0_u64;
+        for pair in spec.lora.values() {
+            let (a, a_bytes) = upload_bf16(device, package, &pair.a)?;
+            let (b, b_bytes) = upload_bf16(device, package, &pair.b)?;
+            total_bytes = total_bytes
+                .checked_add(a_bytes)
+                .and_then(|n| n.checked_add(b_bytes))
+                .ok_or_else(|| Error::invalid("adapter overlay byte total overflow"))?;
+            layers.insert(
+                pair.target_key.clone(),
+                AdapterLayerPair {
+                    a,
+                    b,
+                    in_dim: pair.a.shape[1],
+                    out_dim: pair.b.shape[0],
+                },
+            );
+        }
+        Ok(Self {
+            rank: spec.adapter.rank,
+            scale: spec.adapter.lora_scale,
+            layers,
+            total_bytes,
+        })
+    }
+
+    /// Lookup the uploaded `LoRA` pair attached to a target projection key.
+    #[must_use]
+    pub fn get(&self, target_key: &str) -> Option<&AdapterLayerPair> {
+        self.layers.get(target_key)
+    }
+
+    /// Total device bytes held by uploaded adapter weights.
+    #[must_use]
+    pub const fn bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    /// Number of target projections carrying a `LoRA` pair.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Whether the overlay carries no projections.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.layers.is_empty()
+    }
+}
+
+/// Uploaded weights and preprojected vocabulary tables for the learned tree-scoring head.
+pub struct TreeScorerWeights {
+    pub config: LiteTreeConfig,
+    pub vocab: usize,
+    pub w_hidden: Allocation<bf16>,
+    pub m_weight: Allocation<bf16>,
+    pub w_mix: Allocation<bf16>,
+    pub mlp0_w: Allocation<f32>,
+    pub mlp0_b: Allocation<f32>,
+    pub mlp2_w: Allocation<f32>,
+    pub mlp2_b: Allocation<f32>,
+    pub q_rank: Allocation<f32>,
+    pub log_a: Allocation<f32>,
+    pub t_bias: Allocation<f32>,
+    pub eq_w: Allocation<f32>,
+    pub bn_w: Allocation<f32>,
+    pub g_w: Allocation<f32>,
+    pub gh_w: Allocation<f32>,
+    pub unary: Allocation<f32>,
+    pub child: Allocation<f32>,
+    pub parent: Allocation<f32>,
+    total_bytes: u64,
+}
+
+fn find_embed_source(package: &QuantizedPackage) -> Result<(WeightSource, usize, usize)> {
+    let found = package
+        .weights
+        .iter()
+        .find(|(key, _)| key.ends_with("embed_tokens.weight"))
+        .ok_or_else(|| Error::invalid("target package missing embed_tokens.weight"))?;
+    let data = match found.1 {
+        DeviceWeight::Float { data } => data.clone(),
+        other => {
+            return Err(Error::unsupported(format!(
+                "tree scorer requires floating embed_tokens.weight, got {other:?}"
+            )));
+        }
+    };
+    let shape = &data.shape;
+    if shape.len() != 2 {
+        return Err(Error::invalid("embed_tokens.weight must be rank 2"));
+    }
+    Ok((data, shape[0], shape[1]))
+}
+
+fn project_vocab_tables(
+    embed_raw: &[u8],
+    embed_dtype: TensorDtype,
+    (vocab, dim, rank): (usize, usize, usize),
+    (w_vec, wv, wu): (&[f32], &[f32], &[f32]),
+) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+    let elem_bytes = match embed_dtype {
+        TensorDtype::BF16 => size_of::<u16>(),
+        TensorDtype::F32 => size_of::<f32>(),
+        other => {
+            return Err(Error::unsupported(format!(
+                "unsupported embedding dtype {other:?} for tree scorer"
+            )));
+        }
+    };
+    let row_bytes = dim
+        .checked_mul(elem_bytes)
+        .ok_or_else(|| Error::invalid("embedding row bytes overflow"))?;
+    let mut unary = vec![0.0_f32; vocab];
+    let mut child = vec![0.0_f32; vocab * rank];
+    let mut parent = vec![0.0_f32; vocab * rank];
+    let dim_u32 = u32::try_from(dim).map_err(|_| Error::invalid("embed dim exceeds u32"))?;
+    let rank_u32 = u32::try_from(rank).map_err(|_| Error::invalid("proj rank exceeds u32"))?;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "embedding and projection dimensions fit in f32 mantissa"
+    )]
+    let (dim_f, rank_f) = (dim_u32 as f32, rank_u32 as f32);
+    let mut norm_row = vec![0.0_f32; dim];
+    let mut p_row = vec![0.0_f32; rank];
+
+    for start in (0..vocab).step_by(VOCAB_CHUNK_ROWS) {
+        let stop = (start + VOCAB_CHUNK_ROWS).min(vocab);
+        for tok in start..stop {
+            let slice = &embed_raw[tok * row_bytes..(tok + 1) * row_bytes];
+            let mut sum_sq = 0.0_f32;
+            for (col, dst) in norm_row.iter_mut().enumerate() {
+                let val = match embed_dtype {
+                    TensorDtype::BF16 => {
+                        let bits = u16::from_le_bytes([slice[col * 2], slice[col * 2 + 1]]);
+                        bf16::from_bits(bits).to_f32()
+                    }
+                    TensorDtype::F32 => {
+                        let base = col * F32_BYTES;
+                        let bytes = &slice[base..base + F32_BYTES];
+                        f32::from_le_bytes(
+                            bytes
+                                .try_into()
+                                .map_err(|_| Error::invalid("truncated F32 embedding value"))?,
+                        )
+                    }
+                    _ => 0.0,
+                };
+                *dst = val;
+                sum_sq = val.mul_add(val, sum_sq);
+            }
+            let inv_rms = 1.0 / (sum_sq / dim_f + NORM_EPS).sqrt();
+            for dst in &mut norm_row {
+                *dst *= inv_rms;
+            }
+            unary[tok] = norm_row
+                .iter()
+                .zip(w_vec)
+                .map(|(&a, &b)| a * b)
+                .sum::<f32>();
+            let mut mean = 0.0_f32;
+            for r in 0..rank {
+                let c_row = &wv[r * dim..(r + 1) * dim];
+                let u_row = &wu[r * dim..(r + 1) * dim];
+                child[tok * rank + r] = norm_row
+                    .iter()
+                    .zip(c_row)
+                    .map(|(&a, &b)| a * b)
+                    .sum::<f32>();
+                let pv = norm_row
+                    .iter()
+                    .zip(u_row)
+                    .map(|(&a, &b)| a * b)
+                    .sum::<f32>();
+                p_row[r] = pv;
+                mean += pv;
+            }
+            mean /= rank_f;
+            let var = p_row
+                .iter()
+                .map(|&v| {
+                    let d = v - mean;
+                    d * d
+                })
+                .sum::<f32>()
+                / rank_f;
+            let inv_std = 1.0 / (var + NORM_EPS).sqrt();
+            for r in 0..rank {
+                parent[tok * rank + r] = (p_row[r] - mean) * inv_std;
+            }
+        }
+    }
+    Ok((unary, child, parent))
+}
+
+impl TreeScorerWeights {
+    /// Load all 17 learned head tensors and preproject target `embed_tokens` into `unary`,
+    /// `child`, and `parent` tables on `device`.
+    ///
+    /// # Errors
+    /// Fails if the head config is absent, tensors are missing, or allocation/upload fails.
+    pub fn load(
+        device: &CudaDevice,
+        package: &mut QuantizedPackage,
+        spec: &SoloSpecPackage,
+    ) -> Result<Self> {
+        let config = spec
+            .litetree
+            .ok_or_else(|| Error::invalid("self-draft package has no tree scorer head"))?;
+        let (embed_src, vocab, embed_dim) = find_embed_source(package)?;
+        if embed_dim != config.embed_dim {
+            return Err(Error::invalid(format!(
+                "embed_tokens dim {embed_dim} != tree scorer embed_dim {}",
+                config.embed_dim
+            )));
+        }
+        let embed_raw = package.read(&embed_src, MAX_EMBED_READ_BYTES)?;
+        let w_vec = read_as_f32(package, require_head(spec, "w.weight")?)?;
+        let wv = read_as_f32(package, require_head(spec, "Wv.weight")?)?;
+        let wu = read_as_f32(package, require_head(spec, "Wu.weight")?)?;
+        let (unary_h, child_h, parent_h) = project_vocab_tables(
+            &embed_raw,
+            embed_src.dtype,
+            (vocab, embed_dim, config.proj_rank),
+            (&w_vec, &wv, &wu),
+        )?;
+        let (w_hidden, b_wh) = upload_bf16(device, package, require_head(spec, "Wh.weight")?)?;
+        let (m_weight, b_m) = upload_bf16(device, package, require_head(spec, "M.weight")?)?;
+        let (w_mix, b_wm) = upload_bf16(device, package, require_head(spec, "Wm.weight")?)?;
+        let (mlp0_w, b_m0w) = upload_f32(device, package, require_head(spec, "mlp.0.weight")?)?;
+        let (mlp0_b, b_m0b) = upload_f32(device, package, require_head(spec, "mlp.0.bias")?)?;
+        let (mlp2_w, b_m2w) = upload_f32(device, package, require_head(spec, "mlp.2.weight")?)?;
+        let (mlp2_b, b_m2b) = upload_f32(device, package, require_head(spec, "mlp.2.bias")?)?;
+        let (q_rank, b_q) = upload_f32(device, package, require_head(spec, "q.weight")?)?;
+        let (log_a, b_la) = upload_f32(device, package, require_head(spec, "log_a")?)?;
+        let (t_bias, b_tb) = upload_f32(device, package, require_head(spec, "T")?)?;
+        let (eq_w, b_eq) = upload_f32(device, package, require_head(spec, "eq")?)?;
+        let (bn_w, b_bn) = upload_f32(device, package, require_head(spec, "bn")?)?;
+        let (g_w, b_g) = upload_f32(device, package, require_head(spec, "g")?)?;
+        let (gh_w, b_gh) = upload_f32(device, package, require_head(spec, "gh")?)?;
+        let b_u = checked_mul_u64(unary_h.len(), size_of::<f32>())?;
+        let b_c = checked_mul_u64(child_h.len(), size_of::<f32>())?;
+        let b_p = checked_mul_u64(parent_h.len(), size_of::<f32>())?;
+        let unary = device.upload(unary_h)?;
+        let child = device.upload(child_h)?;
+        let parent = device.upload(parent_h)?;
+        let total_bytes = [
+            b_wh, b_m, b_wm, b_m0w, b_m0b, b_m2w, b_m2b, b_q, b_la, b_tb, b_eq, b_bn, b_g, b_gh,
+            b_u, b_c, b_p,
+        ]
+        .into_iter()
+        .try_fold(0_u64, |acc, n| {
+            acc.checked_add(n)
+                .ok_or_else(|| Error::invalid("tree scorer byte total overflow"))
+        })?;
+        Ok(Self {
+            config,
+            vocab,
+            w_hidden,
+            m_weight,
+            w_mix,
+            mlp0_w,
+            mlp0_b,
+            mlp2_w,
+            mlp2_b,
+            q_rank,
+            log_a,
+            t_bias,
+            eq_w,
+            bn_w,
+            g_w,
+            gh_w,
+            unary,
+            child,
+            parent,
+            total_bytes,
+        })
+    }
+
+    /// Total device bytes held by head weights and preprojected vocabulary tables.
+    #[must_use]
+    pub const fn bytes(&self) -> u64 {
+        self.total_bytes
+    }
+}
+
+/// Complete device weights for a two-pass self-draft speculative configuration.
+pub struct SelfDraftWeights {
+    pub adapter: AdapterOverlay,
+    pub scorer: Option<TreeScorerWeights>,
+    pub mask_token_id: u32,
+    pub tree_budget: usize,
+}
+
+impl SelfDraftWeights {
+    /// Total static device bytes held by adapter and optional tree scorer weights.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.adapter
+            .bytes()
+            .saturating_add(self.scorer.as_ref().map_or(0, TreeScorerWeights::bytes))
+    }
+}
+
+/// Checked pooled-buffer bytes for `slots` sequences, `budget` nodes, `rank` `LoRA` width, and
+/// optional learned tree scorer scratch.
+pub(super) fn pooled_quote_bytes(
+    scorer: Option<LiteTreeConfig>,
+    budget: usize,
+    rank: usize,
+    slots: usize,
+) -> Result<u64> {
+    let scratch = scorer.map_or(Ok(0_u64), TreeScorerScratch::scratch_bytes)?;
+    let tree_meta = (slots as u64)
+        .checked_mul(budget as u64)
+        .and_then(|n| n.checked_mul(SLOT_TREE_META_ARRAYS as u64))
+        .and_then(|n| n.checked_mul(size_of::<i32>() as u64))
+        .ok_or_else(|| Error::invalid("self-draft tree metadata size overflow"))?;
+    let lora_mid = (slots as u64)
+        .checked_mul(budget as u64)
+        .and_then(|n| n.checked_mul(rank as u64))
+        .and_then(|n| n.checked_mul(size_of::<u16>() as u64))
+        .ok_or_else(|| Error::invalid("self-draft adapter scratch size overflow"))?;
+    scratch
+        .checked_add(tree_meta)
+        .and_then(|n| n.checked_add(lora_mid))
+        .ok_or_else(|| Error::invalid("self-draft pooled quote overflow"))
+}
+
+impl DraftQuote for SelfDraftWeights {
+    fn fixed_bytes(&self, _states: usize) -> Result<u64> {
+        // Two-pass self-drafting reuses the target's KV cache and recurrent states.
+        Ok(0)
+    }
+
+    fn pooled_bytes(&self, slots: usize, _multiprocessors: usize) -> Result<u64> {
+        pooled_quote_bytes(
+            self.scorer.as_ref().map(|s| s.config),
+            self.tree_budget,
+            self.adapter.rank,
+            slots,
+        )
+    }
+}
+
+#[cfg(test)]
+pub(super) struct QuoteOnly {
+    pub cfg: Option<LiteTreeConfig>,
+    pub budget: usize,
+    pub rank: usize,
+}
+
+#[cfg(test)]
+impl DraftQuote for QuoteOnly {
+    fn fixed_bytes(&self, _states: usize) -> Result<u64> {
+        Ok(0)
+    }
+
+    fn pooled_bytes(&self, slots: usize, _multiprocessors: usize) -> Result<u64> {
+        pooled_quote_bytes(self.cfg, self.budget, self.rank, slots)
+    }
+}

@@ -164,7 +164,8 @@ __global__ void draft_tree_rms_tail(
         const float v = src[col];
         sum_sq += v * v;
     }
-    const float total_sq = block_sum(sum_sq);
+    __shared__ float s_sum[32];
+    const float total_sq = block_sum(sum_sq, s_sum);
     const float scale = rsqrtf(total_sq / static_cast<float>(hidden_dim) + TREE_NORM_EPS);
     for (int col = tid; col < hidden_dim; col += threads) {
         dst[col] = src[col] * scale;
@@ -210,14 +211,15 @@ __global__ void draft_tree_layer_norm(
     for (int col = tid; col < dim; col += threads) {
         local_sum += src[col];
     }
-    const float mean = block_sum(local_sum) / static_cast<float>(dim);
+    __shared__ float s_sum[32];
+    const float mean = block_sum(local_sum, s_sum) / static_cast<float>(dim);
 
     float local_var = 0.0f;
     for (int col = tid; col < dim; col += threads) {
         const float diff = src[col] - mean;
         local_var += diff * diff;
     }
-    const float scale = rsqrtf(block_sum(local_var) / static_cast<float>(dim) + TREE_NORM_EPS);
+    const float scale = rsqrtf(block_sum(local_var, s_sum) / static_cast<float>(dim) + TREE_NORM_EPS);
     for (int col = tid; col < dim; col += threads) {
         dst[col] = (src[col] - mean) * scale;
     }
@@ -271,7 +273,6 @@ __global__ void draft_tree_score_lattice(
     __shared__ int s_ptok;
     __shared__ int s_pin;
     __shared__ float s_plp;
-    __shared__ float s_max;
     __shared__ float s_lse;
 
     const int* ids_row = ids + static_cast<int64_t>(row) * candidates;
@@ -341,12 +342,10 @@ __global__ void draft_tree_score_lattice(
         for (int c = 0; c < candidates; ++c) {
             sum_exp += expf(s_logits[c] - m);
         }
-        s_max = m;
         s_lse = m + logf(sum_exp);
     }
     __syncthreads();
 
-    (void)s_max;
     float* out_slot = out + t_base;
     for (int c = tid; c < candidates; c += threads) {
         out_slot[c] = s_logits[c] - s_lse;
