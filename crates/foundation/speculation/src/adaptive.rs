@@ -34,6 +34,8 @@ pub struct AdaptiveSpeculation {
     ewma_accepted: f64,
     low_streak: u32,
     cooldown_remaining: u32,
+    /// The current step is one the running pause covers.
+    paused: bool,
     cooldown_span: u32,
     observations: u64,
 }
@@ -52,6 +54,7 @@ impl AdaptiveSpeculation {
             ewma_accepted: breakeven_accepted + INITIAL_MARGIN,
             low_streak: 0,
             cooldown_remaining: 0,
+            paused: false,
             cooldown_span: MIN_COOLDOWN_STEPS,
             observations: 0,
         }
@@ -70,6 +73,7 @@ impl AdaptiveSpeculation {
             ewma_accepted: breakeven_accepted + INITIAL_MARGIN,
             low_streak: 0,
             cooldown_remaining: 0,
+            paused: false,
             cooldown_span: MIN_COOLDOWN_STEPS,
             observations: 0,
         })
@@ -97,8 +101,10 @@ impl AdaptiveSpeculation {
     pub const fn should_propose(&mut self) -> bool {
         if self.cooldown_remaining > 0 {
             self.cooldown_remaining -= 1;
+            self.paused = true;
             return false;
         }
+        self.paused = false;
         true
     }
 
@@ -113,6 +119,11 @@ impl AdaptiveSpeculation {
             return;
         }
         let sample = accepted.min(proposed) as f64;
+        // A paused sequence that rode along in a shared step had its depth set by the others, so
+        // a miss says nothing new about it; only a hit counts, and ends the pause.
+        if self.paused && sample < self.breakeven_accepted {
+            return;
+        }
         self.ewma_accepted = (1.0 - EWMA_ALPHA).mul_add(self.ewma_accepted, EWMA_ALPHA * sample);
         self.observations = self.observations.saturating_add(1);
         if sample >= self.breakeven_accepted {
@@ -122,10 +133,6 @@ impl AdaptiveSpeculation {
             return;
         }
         self.low_streak = self.low_streak.saturating_add(1);
-        // A paused sequence that rode along in a shared step leaves its running pause unchanged.
-        if self.cooldown_remaining > 0 {
-            return;
-        }
         if self.low_streak >= LOW_STREAK_TRIGGER && self.ewma_accepted < self.breakeven_accepted {
             self.cooldown_remaining = self.cooldown_span;
             self.cooldown_span = self
@@ -140,6 +147,7 @@ impl AdaptiveSpeculation {
         self.ewma_accepted = self.breakeven_accepted + INITIAL_MARGIN;
         self.low_streak = 0;
         self.cooldown_remaining = 0;
+        self.paused = false;
         self.cooldown_span = MIN_COOLDOWN_STEPS;
         self.observations = 0;
     }

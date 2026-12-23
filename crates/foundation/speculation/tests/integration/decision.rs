@@ -657,11 +657,14 @@ const fn pause_length(ctrl: &mut AdaptiveSpeculation) -> usize {
 fn misses_in_shared_steps_do_not_extend_a_running_pause() -> Result<()> {
     let alone = pause_length(&mut low_yield_controller()?);
     let mut ctrl = low_yield_controller()?;
-    for _ in 1..alone {
+    for _ in 0..alone {
         assert!(!ctrl.should_propose());
         ctrl.observe(4, 0);
     }
-    assert_eq!(pause_length(&mut ctrl), 1);
+    // The step after the pause probes as usual, and only its miss starts a longer pause.
+    assert!(ctrl.should_propose());
+    ctrl.observe(4, 0);
+    assert_eq!(pause_length(&mut ctrl), 2 * alone);
     // A good shared step ends the pause at once.
     let mut ctrl = low_yield_controller()?;
     assert!(!ctrl.should_propose());
@@ -682,7 +685,10 @@ fn paused_sequences_ride_along_without_deepening_a_shared_pass() {
     };
     assert_eq!(settle(&[(7, false), (7, true)]), [7, 7]);
     assert_eq!(settle(&[(2, false), (7, true), (1, true)]), [2, 2, 1]);
+    assert_eq!(settle(&[(7, false), (0, true)]), [7, 0]);
     assert_eq!(settle(&[(7, true), (7, true)]), [0, 0]);
+    assert_eq!(settle(&[(7, true)]), [0]);
+    assert_eq!(settle(&[(7, false)]), [7]);
     assert_eq!(settle(&[(0, false), (7, true)]), [0, 0]);
     assert_eq!(settle(&[]), Vec::<usize>::new());
 }

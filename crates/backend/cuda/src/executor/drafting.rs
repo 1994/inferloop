@@ -152,6 +152,17 @@ fn bind(
             paused,
         });
     }
+    // One sampled row would take the greedy token readout away from the whole pass.
+    let sampled = |row: usize| !tasks[participants[row].0].plain_greedy;
+    let greedy_pass = proposals
+        .iter()
+        .enumerate()
+        .all(|(row, proposal)| proposal.paused || proposal.candidates == 0 || !sampled(row));
+    for (row, proposal) in proposals.iter_mut().enumerate() {
+        if greedy_pass && proposal.paused && sampled(row) {
+            proposal.candidates = 0;
+        }
+    }
     settle_shared(&mut proposals);
     let counts = proposals
         .iter()
