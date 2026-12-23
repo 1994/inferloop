@@ -84,6 +84,10 @@ fn scalar_vocab_reference(
     (w_vec, wv, wu): (&[f32], &[f32], &[f32]),
 ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     const EPS: f32 = 1e-5;
+    let round = |v: f32| bf16::from_f32(v).to_f32();
+    let w_vec: Vec<f32> = w_vec.iter().copied().map(round).collect();
+    let wv: Vec<f32> = wv.iter().copied().map(round).collect();
+    let wu: Vec<f32> = wu.iter().copied().map(round).collect();
     let mut unary = vec![0.0_f32; vocab];
     let mut child = vec![0.0_f32; vocab * rank];
     let mut parent = vec![0.0_f32; vocab * rank];
@@ -91,8 +95,8 @@ fn scalar_vocab_reference(
         let row = &embed[tok * dim..(tok + 1) * dim];
         let sum_sq: f32 = row.iter().map(|&v| v * v).sum();
         let inv_rms = 1.0 / (sum_sq / dim as f32 + EPS).sqrt();
-        let normed: Vec<f32> = row.iter().map(|&v| v * inv_rms).collect();
-        unary[tok] = normed.iter().zip(w_vec).map(|(&a, &b)| a * b).sum();
+        let normed: Vec<f32> = row.iter().map(|&v| round(v * inv_rms)).collect();
+        unary[tok] = normed.iter().zip(&w_vec).map(|(&a, &b)| a * b).sum();
         let mut p_row = vec![0.0_f32; rank];
         for r in 0..rank {
             child[tok * rank + r] = normed
@@ -131,16 +135,21 @@ fn check_gpu_vocab_case(dtype: TensorDtype, vocab: usize) {
     let w_vec: Vec<f32> = (0..dim).map(|i| synth_value(i + 5, 0.03)).collect();
     let wv: Vec<f32> = (0..rank * dim).map(|i| synth_value(i + 11, 0.02)).collect();
     let wu: Vec<f32> = (0..rank * dim).map(|i| synth_value(i + 23, 0.02)).collect();
-    let embed_raw: Vec<u8> = match dtype {
-        TensorDtype::BF16 => embed_f32
-            .iter()
-            .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
-            .collect(),
-        TensorDtype::F32 => embed_f32.iter().flat_map(|v| v.to_le_bytes()).collect(),
+    let (embed_ref, embed_raw): (Vec<f32>, Vec<u8>) = match dtype {
+        TensorDtype::BF16 => {
+            let rounded: Vec<bf16> = embed_f32.iter().copied().map(bf16::from_f32).collect();
+            let as_f32 = rounded.iter().map(|h| h.to_f32()).collect();
+            let bytes = rounded.iter().flat_map(|h| h.to_le_bytes()).collect();
+            (as_f32, bytes)
+        }
+        TensorDtype::F32 => {
+            let bytes = embed_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+            (embed_f32, bytes)
+        }
         other => panic!("unexpected dtype {other:?}"),
     };
     let (want_u, want_c, want_p) =
-        scalar_vocab_reference(&embed_f32, (vocab, dim, rank), (&w_vec, &wv, &wu));
+        scalar_vocab_reference(&embed_ref, (vocab, dim, rank), (&w_vec, &wv, &wu));
     let (gpu_u, gpu_c, gpu_p) = weights::project_vocab_tables_gpu(
         &device,
         &embed_raw,
@@ -159,10 +168,9 @@ fn check_gpu_vocab_case(dtype: TensorDtype, vocab: usize) {
         ("parent", got_p.as_slice(), want_p.as_slice()),
     ] {
         for (idx, (&g, &w)) in got.iter().zip(want).enumerate() {
-            let tol = 5e-3_f32.mul_add(w.abs(), 2e-2);
             assert!(
-                (g - w).abs() <= tol,
-                "{dtype:?} {name}[{idx}]: got {g}, want {w} (tol {tol})"
+                (g - w).abs() <= 1e-3,
+                "{dtype:?} {name}[{idx}]: got {g}, want {w}"
             );
         }
     }
