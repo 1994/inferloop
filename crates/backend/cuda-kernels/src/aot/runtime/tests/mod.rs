@@ -6,11 +6,14 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::task::{Context, Poll, Wake, Waker};
-use std::thread::{Thread, current, park_timeout};
+use std::thread::{Thread, current, park_timeout, sleep, spawn};
 use std::time::{Duration, Instant};
 
 /// Longest a test waits for one wake-up; a missing one fails here instead of hanging.
 const WAKE_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long a dropped wait must hold on before the device is let go.
+const DROP_HOLD: Duration = Duration::from_millis(100);
 
 struct Unpark(Thread);
 
@@ -388,10 +391,18 @@ fn dropping_an_unfinished_readback_waits_for_the_device() -> Result<()> {
     let mut readback = Box::pin(device.read_back(copies));
     let mut idle = Context::from_waker(Waker::noop());
     assert!(readback.as_mut().poll(&mut idle).is_pending());
-    release
-        .send(())
-        .map_err(|_| Error::invariant("stream hold ended early"))?;
+    // The device is released only while the drop below is already waiting for it.
+    let releaser = spawn(move || {
+        sleep(DROP_HOLD);
+        release.send(())
+    });
+    let start = Instant::now();
     drop(readback);
+    assert!(start.elapsed() >= DROP_HOLD / 2, "drop did not wait");
+    releaser
+        .join()
+        .map_err(|_| Error::invariant("releasing thread panicked"))?
+        .map_err(|_| Error::invariant("stream hold ended early"))?;
     let pinned = pinned.lock().map_err(|_| Error::invariant("poisoned"))?;
     assert_eq!(pinned.as_slice(), [5, 6]);
     drop(pinned);

@@ -10,6 +10,7 @@ use std::any::Any;
 use std::future::Future;
 use std::mem::{ManuallyDrop, replace, take};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 /// What a wait keeps alive until the stream has passed the work that uses it.
@@ -66,6 +67,20 @@ fn settle(device: &Device, retained: Retained, error: Error) -> Error {
         drop(ManuallyDrop::into_inner(retained));
     }
     error
+}
+
+/// Replay `graph` on `device`'s stream, whose event then covers it.
+pub(super) fn enqueue_graph(
+    device: &Device,
+    graph: Arc<driver::Graph>,
+    retained: &mut Retained,
+) -> Result<()> {
+    if !graph.runs_on(&device.driver) {
+        return Err(Error::invalid("graph replay on another stream"));
+    }
+    graph.launch()?;
+    retained.push(Box::new(graph));
+    Ok(())
 }
 
 enum State<F> {

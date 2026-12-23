@@ -3,7 +3,7 @@
     unsafe_code,
     reason = "D2H copies between ranges checked here, into pinned memory locked until the stream has passed them"
 )]
-use super::completion::{Retained, Submitted};
+use super::completion::{Retained, Submitted, enqueue_graph};
 use super::{Allocation, DType, Device, DeviceCopy, Graph, PinnedHostBuffer, driver};
 use infer_core::{Error, Result};
 use std::any::Any;
@@ -129,8 +129,7 @@ impl Flight {
             device,
             Box::new(move |device, retained| {
                 for graph in graphs {
-                    graph.launch()?;
-                    retained.push(Box::new(graph));
+                    enqueue_graph(device, graph, retained)?;
                 }
                 for batch in copies {
                     batch.enqueue_all(device, retained)?;

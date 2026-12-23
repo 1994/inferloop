@@ -11,7 +11,7 @@ use super::driver;
 use crate::contract::buffer::{Bf16, Buffer, F16, Fp4Pair, Fp8, Owner, Width};
 use crate::contract::recording::{Foreign, Recording};
 use crate::contract::target::Arch;
-use completion::Submitted;
+use completion::{Submitted, enqueue_graph};
 use infer_core::{Error, Result};
 use std::any::Any;
 use std::ffi::c_void;
@@ -474,12 +474,11 @@ impl Device {
     /// Run a launch on this stream when the future is first polled; it resolves once the device
     /// has finished, without blocking the polling thread meanwhile.
     /// # Errors
-    /// Returns device failures.
+    /// Rejects a graph captured on another stream, or returns device failures.
     pub fn run(&self, launch: Launch) -> impl Future<Output = Result<()>> + Send + use<> {
-        Submitted::new(self.clone(), move |_, retained| {
+        Submitted::new(self.clone(), move |device, retained| {
             for graph in launch.0 {
-                graph.launch()?;
-                retained.push(Box::new(graph));
+                enqueue_graph(device, graph, retained)?;
             }
             Ok(())
         })
