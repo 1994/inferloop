@@ -645,7 +645,7 @@ fn low_yield_controller() -> Result<AdaptiveSpeculation> {
     Ok(ctrl)
 }
 
-fn pause_length(ctrl: &mut AdaptiveSpeculation) -> usize {
+const fn pause_length(ctrl: &mut AdaptiveSpeculation) -> usize {
     let mut paused = 0;
     while !ctrl.should_propose() {
         paused += 1;

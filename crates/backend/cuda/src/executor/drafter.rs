@@ -16,7 +16,7 @@ use crate::{
 use infer_core::{Error, Fault, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask, TaskOutput};
 use infer_models::QuantizedPackage;
-use infer_speculation::{DraftPooling, ProposalGate};
+use infer_speculation::{DraftPooling, ProposalGate, SharedProposal, settle_shared};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
