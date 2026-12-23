@@ -1,18 +1,22 @@
 //! Device weights for two-pass self-drafting: low-rank adapter overlay and learned tree scorer.
 use super::scorer::TreeScorerScratch;
+use crate::constants::METADATA_FIELDS;
 use crate::device::{CudaDevice, cublaslt};
 use crate::kernel_source::runtime::{Allocation, bf16};
+use crate::resident::ActivationArena;
 use crate::resident::buffers::buffer;
 use crate::resident::planning::draft_quote::DraftQuote;
-use infer_core::{Error, Result};
+use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
     Buffer, DraftNorm, DraftProjection, DraftTreeLayerNorm, DraftWeight, Kernels, NARROW_GRANULE,
     Recording,
 };
+use infer_ir::{DataflowGraph, TensorOp, TensorStorage};
 use infer_models::{
     DeviceWeight, LiteTreeConfig, QuantizedPackage, SoloSpecPackage, TensorDtype, WeightSource,
 };
 use std::collections::BTreeMap;
+use std::iter::{once, successors};
 
 /// Maximum bytes accepted when reading one adapter or head tensor from safetensors.
 const MAX_TENSOR_READ_BYTES: u64 = 1 << 30;
@@ -22,8 +26,14 @@ const MAX_EMBED_READ_BYTES: u64 = 1 << 33;
 const VOCAB_CHUNK_ROWS: usize = 4096;
 /// Normalization epsilon matching `RMSNorm` and `LayerNorm` inside the learned tree head.
 const NORM_EPS: f32 = 1e-5;
-/// Number of per-slot `i32` tree metadata arrays (`parents`, `depths`, `ancestor_masks`, `path`).
+/// Number of `i32` tree metadata arrays per slot (`parents`, `depths`, `ancestor_masks`, `path`).
 const SLOT_TREE_META_ARRAYS: usize = 4;
+/// Number of `i32` packed drafted tree output arrays (`tokens`, `parents`, `depths`).
+const TREE_OUT_ARRAYS: usize = 3;
+/// Byte width of one `(i32 id, f32 log_prob)` top-`K` candidate pair.
+const TOP_K_PAIR_BYTES: u64 = (size_of::<i32>() + size_of::<f32>()) as u64;
+/// Number of non-aliasing F32 `out_dim` scratch buffers in `LoraScratch` (`base`, `output`, `delta`).
+const LORA_OUT_SCRATCH_COUNT: u64 = 3;
 /// Byte width of one little-endian IEEE-754 `f32` value.
 const F32_BYTES: usize = size_of::<f32>();
 /// Default verification tree budget when an adapter is loaded without a learned head.
@@ -691,6 +701,97 @@ pub struct SelfDraftWeights {
     pub scorer: Option<TreeScorerWeights>,
     pub mask_token_id: Option<u32>,
     pub tree_budget: usize,
+    per_slot_graph_bytes: u64,
+}
+
+fn checked_scale_u64(a: usize, b: usize, elem_bytes: usize) -> Result<u64> {
+    (a as u64)
+        .checked_mul(b as u64)
+        .and_then(|n| n.checked_mul(elem_bytes as u64))
+        .ok_or_else(|| Error::invalid("self-draft graph byte quote overflow"))
+}
+
+fn per_slot_recurrent_bytes(
+    graph: &DataflowGraph,
+    elems: &BTreeMap<TensorId, usize>,
+    budget: usize,
+) -> Result<u64> {
+    let mut total = 0_u64;
+    let get = |id: TensorId| {
+        elems
+            .get(&id)
+            .copied()
+            .ok_or_else(|| Error::invalid("self-draft quote missing tensor extent"))
+    };
+    for node in &graph.nodes {
+        let node_elems = match node.op {
+            TensorOp::Conv { .. } => get(node.inputs[0])?,
+            TensorOp::Delta { .. } => get(node.inputs[0])?
+                .checked_add(get(node.inputs[1])?)
+                .and_then(|n| n.checked_add(get(node.inputs[2])?))
+                .ok_or_else(|| Error::invalid("self-draft delta staging overflow"))?,
+            _ => continue,
+        };
+        total = total
+            .checked_add(checked_scale_u64(node_elems, budget, F32_BYTES)?)
+            .ok_or_else(|| Error::invalid("self-draft recurrent quote overflow"))?;
+    }
+    Ok(total)
+}
+
+fn per_slot_lora_bytes(
+    graph: &DataflowGraph,
+    adapter: &AdapterOverlay,
+    budget: usize,
+) -> Result<u64> {
+    let mut max_in = 0_usize;
+    let mut max_out = 0_usize;
+    for spec in &graph.tensors {
+        if let TensorStorage::Weight { slot } = &spec.storage
+            && let Some(pair) = adapter.get(slot)
+        {
+            max_in = max_in.max(pair.in_dim);
+            max_out = max_out.max(pair.out_dim);
+        }
+    }
+    if max_in == 0 || max_out == 0 {
+        return Ok(0);
+    }
+    let per_lane = (max_in as u64)
+        .checked_add(
+            (max_out as u64)
+                .checked_mul(LORA_OUT_SCRATCH_COUNT)
+                .ok_or_else(|| Error::invalid("self-draft lora out quote overflow"))?,
+        )
+        .and_then(|n| n.checked_add(adapter.rank as u64))
+        .ok_or_else(|| Error::invalid("self-draft lora quote overflow"))?;
+    per_lane
+        .checked_mul(budget as u64)
+        .and_then(|n| n.checked_mul(F32_BYTES as u64))
+        .ok_or_else(|| Error::invalid("self-draft lora byte quote overflow"))
+}
+
+fn compute_per_slot_graph_bytes(
+    graph: &DataflowGraph,
+    adapter: &AdapterOverlay,
+    budget: usize,
+) -> Result<u64> {
+    let arena = ActivationArena::required_bytes(graph, budget)? as u64;
+    let mut elems = BTreeMap::new();
+    for spec in &graph.tensors {
+        elems.insert(spec.id, spec.elements()?);
+    }
+    let recurrent = per_slot_recurrent_bytes(graph, &elems, budget)?;
+    let lora = per_slot_lora_bytes(graph, adapter, budget)?;
+    let readout = match graph.hidden.and_then(|id| elems.get(&id).copied()) {
+        Some(h) => checked_scale_u64(h, budget, F32_BYTES)?,
+        None => 0,
+    };
+    arena
+        .checked_add(recurrent)
+        .and_then(|n| n.checked_add(lora))
+        .and_then(|n| n.checked_add(readout))
+        .ok_or_else(|| Error::invalid("self-draft per-slot graph quote overflow"))
 }
 
 impl SelfDraftWeights {
@@ -710,11 +811,14 @@ impl SelfDraftWeights {
                 None
             };
             let tree_budget = spec.tree_budget().unwrap_or(DEFAULT_TREE_BUDGET);
+            let per_slot_graph_bytes =
+                compute_per_slot_graph_bytes(&package.graph, &adapter, tree_budget)?;
             Ok(Self {
                 adapter,
                 scorer,
                 mask_token_id: spec.mask_token_id,
                 tree_budget,
+                per_slot_graph_bytes,
             })
         })();
         package.solospec = Some(spec);
@@ -730,28 +834,55 @@ impl SelfDraftWeights {
     }
 }
 
-/// Checked pooled-buffer bytes for `slots` sequences, `budget` nodes, `rank` `LoRA` width, and
-/// optional learned tree scorer scratch.
+/// Checked pooled-buffer bytes across every captured rung (`1, 2, 4, ... < slots` plus `slots`),
+/// covering per-rung tree scorer scratch, per-slot graph arena/staging/overlay bytes, tree
+/// metadata, top-`K` buffers, and readback storage.
 pub(super) fn pooled_quote_bytes(
     scorer: Option<LiteTreeConfig>,
     budget: usize,
-    rank: usize,
+    per_slot_graph_bytes: u64,
     slots: usize,
 ) -> Result<u64> {
-    let scratch = scorer.map_or(Ok(0_u64), TreeScorerScratch::scratch_bytes)?;
-    let tree_meta = (slots as u64)
-        .checked_mul(budget as u64)
-        .and_then(|n| n.checked_mul(SLOT_TREE_META_ARRAYS as u64))
-        .and_then(|n| n.checked_mul(size_of::<i32>() as u64))
+    if slots == 0 {
+        return Ok(0);
+    }
+    let narrow_rungs: Vec<usize> = successors(Some(1_usize), |s| s.checked_mul(2))
+        .take_while(|&s| s < slots)
+        .collect();
+    let rung_count = (narrow_rungs.len() + 1) as u64;
+    let rung_slots: u64 = narrow_rungs
+        .into_iter()
+        .map(|s| s as u64)
+        .chain(once(slots as u64))
+        .try_fold(0_u64, |acc, s| {
+            acc.checked_add(s)
+                .ok_or_else(|| Error::invalid("self-draft rung slot sum overflow"))
+        })?;
+    let scratch_total = scorer
+        .map_or(Ok(0_u64), TreeScorerScratch::scratch_bytes)?
+        .checked_mul(rung_count)
+        .ok_or_else(|| Error::invalid("self-draft scorer scratch quote overflow"))?;
+    let meta_arrays = (SLOT_TREE_META_ARRAYS + 2 * METADATA_FIELDS + TREE_OUT_ARRAYS) as u64;
+    let per_slot_meta = (budget as u64)
+        .checked_mul(meta_arrays)
+        .and_then(|n| n.checked_mul(F32_BYTES as u64))
         .ok_or_else(|| Error::invalid("self-draft tree metadata size overflow"))?;
-    let lora_mid = (slots as u64)
-        .checked_mul(budget as u64)
-        .and_then(|n| n.checked_mul(rank as u64))
-        .and_then(|n| n.checked_mul(size_of::<u16>() as u64))
-        .ok_or_else(|| Error::invalid("self-draft adapter scratch size overflow"))?;
-    scratch
-        .checked_add(tree_meta)
-        .and_then(|n| n.checked_add(lora_mid))
+    let per_slot_topk = scorer.map_or(Ok(0_u64), |cfg| {
+        (cfg.depth as u64)
+            .checked_mul(cfg.candidates as u64)
+            .and_then(|n| n.checked_mul(TOP_K_PAIR_BYTES))
+            .ok_or_else(|| Error::invalid("self-draft top-k quote overflow"))
+    })?;
+    let per_slot = per_slot_graph_bytes
+        .checked_add(per_slot_meta)
+        .and_then(|n| n.checked_add(per_slot_topk))
+        .ok_or_else(|| Error::invalid("self-draft per-slot quote overflow"))?;
+    scratch_total
+        .checked_add(
+            per_slot
+                .checked_mul(rung_slots)
+                .ok_or_else(|| Error::invalid("self-draft pooled rung quote overflow"))?,
+        )
         .ok_or_else(|| Error::invalid("self-draft pooled quote overflow"))
 }
 
@@ -765,7 +896,7 @@ impl DraftQuote for SelfDraftWeights {
         pooled_quote_bytes(
             self.scorer.as_ref().map(|s| s.config),
             self.tree_budget,
-            self.adapter.rank,
+            self.per_slot_graph_bytes,
             slots,
         )
     }
@@ -775,7 +906,7 @@ impl DraftQuote for SelfDraftWeights {
 pub(super) struct QuoteOnly {
     pub cfg: Option<LiteTreeConfig>,
     pub budget: usize,
-    pub rank: usize,
+    pub per_slot_graph_bytes: u64,
 }
 
 #[cfg(test)]
@@ -785,6 +916,6 @@ impl DraftQuote for QuoteOnly {
     }
 
     fn pooled_bytes(&self, slots: usize, _multiprocessors: usize) -> Result<u64> {
-        pooled_quote_bytes(self.cfg, self.budget, self.rank, slots)
+        pooled_quote_bytes(self.cfg, self.budget, self.per_slot_graph_bytes, slots)
     }
 }

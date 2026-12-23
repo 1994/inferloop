@@ -34,22 +34,27 @@ fn scratch_bytes_matches_exact_official_geometry() {
 }
 
 #[test]
-fn pooled_quote_covers_scratch_tree_meta_and_adapter_intermediate() {
+fn pooled_quote_covers_all_rungs_graph_bytes_and_metadata() {
     let cfg = sample_config();
     let slots = 4_usize;
     let budget = 32_usize;
-    let rank = 128_usize;
-    let want = TreeScorerScratch::scratch_bytes(cfg).expect("scratch")
-        + (slots as u64) * (budget as u64) * 4 * 4
-        + (slots as u64) * (budget as u64) * (rank as u64) * 2;
-    let got = weights::pooled_quote_bytes(Some(cfg), budget, rank, slots).expect("quote bytes");
+    let per_slot_graph_bytes = 100_000_000_u64;
+    // Rungs for width 4 are [1, 2, 4]: 3 scorer scratches and 1 + 2 + 4 = 7 slot-equivalents.
+    let rung_count = 3_u64;
+    let rung_slots = 7_u64;
+    let per_slot_meta = (budget as u64) * (4 + 2 * 4 + 3) * 4;
+    let per_slot_topk = (cfg.depth as u64) * (cfg.candidates as u64) * 8;
+    let want = TreeScorerScratch::scratch_bytes(cfg).expect("scratch") * rung_count
+        + (per_slot_graph_bytes + per_slot_meta + per_slot_topk) * rung_slots;
+    let got = weights::pooled_quote_bytes(Some(cfg), budget, per_slot_graph_bytes, slots)
+        .expect("quote bytes");
     assert_eq!(got, want);
     assert_eq!(
         DraftQuote::fixed_bytes(
             &weights::QuoteOnly {
                 cfg: Some(cfg),
                 budget,
-                rank,
+                per_slot_graph_bytes,
             },
             16
         )
