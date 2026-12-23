@@ -503,6 +503,7 @@ impl Drop for CudaExecutor {
                 self.worker.take(),
                 take(&mut self.homes),
                 take(&mut self.states),
+                self.encoder_runner.take(),
             ));
         }
     }
