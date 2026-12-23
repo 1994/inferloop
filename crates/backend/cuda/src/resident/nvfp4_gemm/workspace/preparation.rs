@@ -8,6 +8,7 @@ use crate::device::vendor_fp8::{BlockGemm, Gemm};
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::{f4e2m1fnx2, f8e4m3fn};
 use crate::mlp::ProjectionWeight;
+use crate::resident::batch_projection::verify_vendor_extents;
 use crate::resident::projection_lowering::single_lane;
 use crate::resident::tensor_buffer as buffer;
 use crate::resident::{ProgramWeights, prefill_projection::MlpPlan};
@@ -213,17 +214,18 @@ impl Workspace {
         if rows <= 1 {
             return Ok(());
         }
-        self.prepare_pool_rows(device, graph, weights, rows, false)
+        self.prepare_pool_rows(device, graph, weights, rows, (false, false))
     }
 
     /// Search one pool graph's row count, including the one-lane rung a lone request replays.
+    /// `verify` marks a verify graph's rows, whose vendor-delegated projections need no search.
     pub(crate) fn prepare_pool_rows(
         &mut self,
         device: &CudaDevice,
         graph: &DataflowGraph,
         weights: &ProgramWeights,
         rows: usize,
-        priced: bool,
+        (priced, verify): (bool, bool),
     ) -> Result<()> {
         let mut projections = Vec::new();
         for node in &graph.nodes {
@@ -242,7 +244,9 @@ impl Workspace {
                 elements(graph, node.outputs[0])?,
                 elements(graph, node.inputs[0])?,
             ];
-            if !pool_dense_eligible(shape, priced) {
+            if !pool_dense_eligible(shape, priced)
+                || (verify && verify_vendor_extents(graph, weights, node, rows).is_some())
+            {
                 continue;
             }
             let tile = weights

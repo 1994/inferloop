@@ -226,7 +226,7 @@ pub const PROJECTION_BF16_NARROW: KernelCell = KernelCell::new(
 )
 .serves(PREFILL, BF16);
 
-/// Dense BF16 projections with at most sixteen outputs over many rows, on CUDA cores.
+/// Dense BF16 projections with at most eight outputs over many rows, on CUDA cores.
 pub const PROJECTION_BF16_SKINNY: KernelCell = KernelCell::new(
     CellId::new("projection.bf16.skinny"),
     CellFamily::PROJECTION,

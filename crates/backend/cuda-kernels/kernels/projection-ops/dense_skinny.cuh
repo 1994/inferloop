@@ -8,7 +8,7 @@
 
 namespace {
 
-constexpr int SKINNY_MAX_OUTPUTS = 16;
+constexpr int SKINNY_MAX_OUTPUTS = 8;
 constexpr int SKINNY_SPLITS = 8;
 constexpr int SKINNY_ROWS = 1;
 constexpr int SKINNY_THREADS = SKINNY_SPLITS * SKINNY_ROWS * 32;

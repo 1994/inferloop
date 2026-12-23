@@ -14,6 +14,7 @@ mod verify_attention;
 use super::attention_decode;
 use super::attention_lanes;
 use super::batch;
+use super::batch_projection;
 use super::nvfp4_gemm;
 use super::planning::capacity;
 use super::planning::metadata;
@@ -102,7 +103,7 @@ fn pool_workspace(
     let mut workspace = nvfp4_gemm::Workspace::pool(device, graph, weights, &widths)?;
     let priced = verify >= 2 && graph.features.is_some();
     for &rows in &widths[1..] {
-        workspace.prepare_pool_rows(device, graph, weights, rows, priced)?;
+        workspace.prepare_pool_rows(device, graph, weights, rows, (priced, verify >= 2))?;
     }
     Ok(workspace)
 }
@@ -702,6 +703,20 @@ impl SlotPool {
             .checked_mul(verify.saturating_sub(1) as u64)
             .and_then(|n| n.checked_mul(width as u64))
             .ok_or_else(|| Error::invalid("pooled rollback overflow"))
+    }
+
+    /// Device bytes the vendor GEMM of a `slots`-slot verify graph retains or briefly needs; zero
+    /// for a pool without verification.
+    pub(crate) fn vendor_bytes(
+        graph: &DataflowGraph,
+        weights: &ProgramWeights,
+        slots: usize,
+        verify: usize,
+    ) -> u64 {
+        if verify < 2 {
+            return 0;
+        }
+        batch_projection::verify_vendor_bytes(graph, weights, slots.saturating_mul(verify))
     }
 
     /// Device staging or rollback storage used by the same recurrent policy as capture.

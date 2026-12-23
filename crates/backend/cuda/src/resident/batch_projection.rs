@@ -20,6 +20,7 @@ use crate::constants::GEMV_WIDE_OUTPUT_RATIO;
 use crate::device::cublaslt::Support;
 use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::strategy::LinearTiling;
+use crate::tuning::prefill::vendor_dense;
 use crate::{
     device::{CudaDevice, device_error},
     mlp::{Matrix, ProjectionWeight},
@@ -29,10 +30,10 @@ use infer_core::{Error, OpId, Result};
 use infer_cuda_kernels::contract::LinearRowsPlan;
 use infer_cuda_kernels::contract::{
     Bf16, Buffer, DenseBf16Out, DenseBf16Segment, DenseKernel, DenseRowsPlan, Kernels,
-    MAX_DENSE_MMA_ROWS, MAX_DENSE_SEGMENT_ROWS, Recording, RowsKernel, RowsPlan,
+    MAX_DENSE_MMA_ROWS, MAX_DENSE_SEGMENT_ROWS, NARROW_GRANULE, Recording, RowsKernel, RowsPlan,
 };
 use infer_ir::{DataflowGraph, TensorNode, TensorOp};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::result::Result as StdResult;
 
 const DENSE_GEMV_VECTOR_COLUMNS: usize = 8;
@@ -459,13 +460,10 @@ pub(super) fn record_slots(
     )? {
         return Ok(());
     }
-    if let (Some(vendor), Some(dense)) = (vendor, weight.dense())
-        && lanes > MAX_DENSE_SEGMENT_ROWS
-    {
-        // Past the multi-row kernels' rows a vendor GEMM over the BF16-narrowed input stages
-        // tiles and splits long reductions, where the native tiles leave most SMs idle. The
-        // native wide tiles round the input to BF16 too. Verify graphs keep no narrowed-input
-        // reuse across nodes, so every projection narrows its own input.
+    // A caller passes the vendor only for a projection `verify_vendor_extents` admits.
+    if let (Some(vendor), Some(dense)) = (vendor, weight.dense()) {
+        // Verify graphs keep no narrowed-input reuse across nodes, so every projection narrows
+        // its own input.
         vendor.clear_narrow_cache();
         let extents = (lanes, output.columns, columns);
         if vendor.record_dense(
@@ -490,6 +488,66 @@ pub(super) fn record_slots(
         output,
         arithmetic_rows,
     )
+}
+
+/// The `(lanes, outputs, columns)` a pooled verify graph of `lanes` rows hands to the vendor GEMM
+/// for `node`, or `None` when the node keeps the native kernels.
+///
+/// Only dense BF16 projections over F32 activations qualify, past the multi-row kernels' rows,
+/// where the vendor GEMM over the BF16-narrowed input stages tiles and splits long reductions
+/// while the native wide tiles leave most SMs idle (and round the input to BF16 as well). The
+/// head never qualifies: candidate lanes must not change its reduction policy. Capture, warmup,
+/// the pool quote and load-time tuning all decide through this one predicate.
+pub(super) fn verify_vendor_extents(
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+    node: &TensorNode,
+    lanes: usize,
+) -> Option<(usize, usize, usize)> {
+    #[cfg(test)]
+    if small_gemm::precise_dense_enabled() {
+        return None;
+    }
+    if weights.activation_dtype != ActivationDtype::F32
+        || node.op != TensorOp::Linear
+        || lanes <= MAX_DENSE_SEGMENT_ROWS
+        || node.outputs.first() == graph.logits.as_ref()
+        || weights.constants.contains_key(node.inputs.first()?)
+    {
+        return None;
+    }
+    let id = node.inputs.get(1)?;
+    if weights.activation_quantization(*id).is_some() {
+        return None;
+    }
+    let [outputs, columns] = weights.projections.get(id)?.dense()?.shape();
+    (vendor_dense(lanes, outputs, columns)
+        && lanes.checked_mul(columns)?.is_multiple_of(NARROW_GRANULE))
+    .then_some((lanes, outputs, columns))
+}
+
+/// Device bytes the vendor path of a `lanes`-row pooled verify graph retains and briefly needs:
+/// the BF16 narrowing scratch of each distinct input extent, plus the largest F32 output its
+/// warmup allocates.
+pub(super) fn verify_vendor_bytes(
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+    lanes: usize,
+) -> u64 {
+    let mut inputs = BTreeSet::new();
+    let mut warm_output = 0u64;
+    for node in &graph.nodes {
+        if let Some((rows, outputs, columns)) = verify_vendor_extents(graph, weights, node, lanes) {
+            inputs.insert(rows.saturating_mul(columns));
+            warm_output =
+                warm_output.max(rows.saturating_mul(outputs).saturating_mul(F32_BYTES) as u64);
+        }
+    }
+    let scratch: u64 = inputs
+        .iter()
+        .map(|&elements| elements.saturating_mul(size_of::<bf16>()) as u64)
+        .sum();
+    scratch.saturating_add(warm_output)
 }
 
 /// Project an already gathered `[rows, columns]` matrix into `output`; `arithmetic_rows` is

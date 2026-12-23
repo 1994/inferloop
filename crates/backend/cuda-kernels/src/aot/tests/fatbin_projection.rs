@@ -647,14 +647,14 @@ fn skinny_weight(outputs: usize, cols: usize) -> Vec<bf16> {
         .collect()
 }
 
-/// Many-row projections with at most sixteen outputs (hyper-connection mixing, expert gates)
+/// Many-row projections with at most eight outputs (hyper-connection mixing, expert gates)
 /// against an F64 reference over the exact F32 inputs, with every output a function of its
 /// own row alone whatever the batch width.
 #[test]
 #[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_projection_dense_skinny_matches_reference() {
     let (device, _) = Device::open(0).expect("CUDA device");
-    for (rows, outputs, cols) in [(37, 4, 8192), (128, 1, 2048), (9, 16, 260), (33, 3, 262)] {
+    for (rows, outputs, cols) in [(37, 4, 8192), (128, 1, 2048), (9, 8, 260), (33, 3, 262)] {
         let got = native_dense(&device, (rows, outputs, cols));
         let x = skinny_input(rows, cols);
         let w = skinny_weight(outputs, cols);

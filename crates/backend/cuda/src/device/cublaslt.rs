@@ -452,7 +452,8 @@ impl Support {
         let Some(context) = self.context.clone() else {
             return Ok(());
         };
-        if !vendor_dense(m, n, k) {
+        // Only shapes `record_dense` accepts are worth a scratch and a warmup launch.
+        if !vendor_dense(m, n, k) || !m.saturating_mul(k).is_multiple_of(NARROW_GRANULE) {
             return Ok(());
         }
         let scratch = self.scratch(m.saturating_mul(k))?;

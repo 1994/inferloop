@@ -619,12 +619,19 @@ impl BatchBuilder<'_> {
             )? {
                 return Ok(());
             }
+            let vendor = batch_projection::verify_vendor_extents(
+                self.graph,
+                self.weights,
+                node,
+                arena.lanes(),
+            )
+            .and(self.verify_vendor.as_deref_mut());
             return batch_projection::record_slots(
                 scope,
                 node,
                 arena,
                 self.weights,
-                (self.nvfp4, self.verify_vendor.as_deref_mut()),
+                (self.nvfp4, vendor),
                 // Candidate lanes must not change the target head's reduction policy.
                 // Use the ordinary pool's slot count even in a narrow verification.
                 self.graph.features.map(|_| self.width),
@@ -908,11 +915,15 @@ impl BatchBuilder<'_> {
             };
             let [outputs, columns] = projection.shape();
             let bf16_out = bf16_arena && node.outputs.first() != self.graph.logits.as_ref();
-            if !shapes.insert((outputs, columns, bf16_out)) {
+            // F32 activations narrow into a BF16 scratch the warm allocates, for exactly the
+            // projections capture hands the vendor.
+            let narrowed = !bf16_arena
+                && batch_projection::verify_vendor_extents(self.graph, self.weights, node, lanes)
+                    .is_some();
+            if (!bf16_arena && !narrowed) || !shapes.insert((outputs, columns, bf16_out)) {
                 continue;
             }
-            if !bf16_arena {
-                // F32 activations narrow into a BF16 scratch the warm allocates.
+            if narrowed {
                 vendor.warm(lanes, dense, outputs, columns)?;
             } else if bf16_out {
                 vendor.warm_bf16(lanes, dense, outputs, columns)?;

@@ -284,8 +284,10 @@ const MMA_BN: usize = 64;
 const MMA_NARROW_TILE: usize = 16;
 const MMA_NARROW_MAX_OUTPUTS: usize = 64;
 /// Outputs the CUDA-core skinny projection takes (`SKINNY_MAX_OUTPUTS`): a few FLOPs per input
-/// element, where a tensor-core tile walks the whole reduction from a handful of blocks.
-const SKINNY_MAX_OUTPUTS: usize = 16;
+/// element, where a tensor-core tile walks the whole reduction from a handful of blocks. It
+/// stays below the vendor policy's smallest output count, so no width moves a skinny
+/// projection between kernel families.
+const SKINNY_MAX_OUTPUTS: usize = 8;
 /// Rows per skinny block (`SKINNY_ROWS`).
 const SKINNY_ROWS: usize = 1;
 /// Threads of one skinny block (`SKINNY_THREADS`).

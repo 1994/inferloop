@@ -1777,7 +1777,14 @@ impl BatchBuilder<'_> {
                     #[cfg(test)]
                     demand.as_ref(),
                 )? {
-                    if node.op != TensorOp::Linear {
+                    // Only a projection over an activation manages the narrowed-input cache itself;
+                    // a constant-input projection takes the row path and writes arena slots too.
+                    if node.op != TensorOp::Linear
+                        || node
+                            .inputs
+                            .first()
+                            .is_some_and(|input| self.weights.constants.contains_key(input))
+                    {
                         self.clear_narrow_cache();
                     }
                     self.record_prompt_node(
