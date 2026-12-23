@@ -545,8 +545,9 @@ fn fatbin_dense_experts_match_reference() {
         .map(|index| bf16::from_f32((idx_f32(index % 29) * 0.1).sin()))
         .collect();
     let d_weights = device.upload(weights.clone()).expect("dense expert bank");
-    // Three routed pairs stay on the warp-per-output path; eighty take expert-major.
-    for tokens in [3usize, 40] {
+    // Three routed pairs stay on the warp-per-output path; eighty take expert-major. At 1500
+    // tokens one launch gathers about 750 pairs per expert, past `tokens * active` = 2048.
+    for tokens in [3usize, 40, 1500] {
         for routed_input in [false, true] {
             let x_rows = tokens * if routed_input { ACTIVE } else { 1 };
             let x: Vec<f32> = (0..x_rows * INPUT)

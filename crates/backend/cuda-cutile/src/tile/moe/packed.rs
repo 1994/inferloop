@@ -89,7 +89,8 @@ const ENTRIES: [&str; 38] = [
 /// Routed rows from which the expert-major form beats one warp per output: each weight is then
 /// read once per pass, not once per routed row. Below it, most experts see no row at all.
 const EXPERT_MAJOR_ROWS: usize = 64;
-/// Routed rows one expert-major launch gathers per expert.
+/// Routed rows one expert-major launch gathers per expert (`MAX_PAIRS` in the kernel). A token
+/// routes to distinct experts, so this bounds the tokens of one launch, whatever `active` is.
 const EXPERT_MAJOR_PAIRS: usize = 2048;
 /// Weight rows one expert-major block takes.
 const EXPERT_MAJOR_TILE: usize = 64;
@@ -351,11 +352,11 @@ pub(super) fn experts(
     // product: the weights decode exactly and the inputs round to BF16, with F32 accumulation.
     // Only amortize across all experts once routed pairs reach at least one expected row per
     // expert (or `EXPERT_MAJOR_ROWS` for small-expert models); sparser batches stay on the
-    // warp-per-output kernels. One launch gathers at most `EXPERT_MAJOR_PAIRS` routed rows, so a
-    // larger batch splits into even token ranges, each still reading every weight once.
-    let major_tokens = EXPERT_MAJOR_PAIRS / active;
+    // warp-per-output kernels. One launch gathers at most `EXPERT_MAJOR_PAIRS` routed rows per
+    // expert, at most one per token, so only a larger batch splits into even token ranges; each
+    // range reads every weight again.
+    let major_tokens = EXPERT_MAJOR_PAIRS;
     let major = tokens * active >= experts.max(EXPERT_MAJOR_ROWS)
-        && major_tokens > 0
         && input.is_multiple_of(EXPERT_MAJOR_COLUMNS);
     let span = if major {
         tokens.div_ceil(tokens.div_ceil(major_tokens))

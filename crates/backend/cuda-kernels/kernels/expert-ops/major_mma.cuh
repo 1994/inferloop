@@ -19,14 +19,19 @@ __device__ void expert_major(
         count = 0;
     }
     __syncthreads();
+    // A token routes to distinct experts, so one expert gathers at most `tokens` pairs; the host
+    // caps `tokens` at `MAX_PAIRS`, and the bound check keeps a malformed route table in bounds.
     for (int i = thread; i < tokens * active; i += blockDim.x) {
         const int id = static_cast<int>(routes[static_cast<int64_t>(i / active) * active * 2 + i % active]);
         if (id == expert) {
-            pairs[atomicAdd(&count, 1)] = i;
+            const int slot = atomicAdd(&count, 1);
+            if (slot < MAX_PAIRS) {
+                pairs[slot] = i;
+            }
         }
     }
     __syncthreads();
-    const int found = count;
+    const int found = count < MAX_PAIRS ? count : MAX_PAIRS;
     const int lane = thread % WARP;
     const int warp = thread / WARP;
     // Fragment coordinates: group `g` and thread-in-group `t` of the m16n8k16 layout.
