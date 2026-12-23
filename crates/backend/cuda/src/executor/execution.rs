@@ -1945,7 +1945,8 @@ impl Sequence {
             return Ok(chain);
         };
         spec.timeline.anchor(position);
-        let count = if spec.adaptive.should_propose() {
+        // This path drafts one sequence at a time, so a pause saves its draft steps.
+        let count = if spec.adaptive.should_propose(1) {
             ProposalGate {
                 depth: spec.depth,
                 lanes: width,

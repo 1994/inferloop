@@ -541,7 +541,7 @@ async fn model_chains(
         // Parallel fixed-graph drafting generates all `width - 1` candidates in one pass and
         // replays the same fixed-width verify graph, so scaling depth down with batch size would
         // discard free candidates without reducing graph work (unlike serial MTP drafting).
-        let count = if draft.adaptive.should_propose() {
+        let count = if draft.adaptive.should_propose(participants.len()) {
             ProposalGate {
                 depth: usize::MAX,
                 lanes: width,

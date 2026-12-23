@@ -145,7 +145,7 @@ fn bind(
         )?;
         chains.push(vec![token]);
         hidden.push(spec.last_hidden.clone());
-        let proposed = if spec.adaptive.should_propose() {
+        let proposed = if spec.adaptive.should_propose(participants.len()) {
             let base = gate(state, width).map_or(0, |gate| gate.candidates(task.sampling.as_ref()));
             AdaptiveSpeculation::batch_depth(base, participants.len())
         } else {
@@ -185,8 +185,7 @@ fn host_pick(
 }
 
 /// Whether several participants draft in one batch: every head consumed each committed token
-/// before its submitted one. A head in cooldown or without room for candidates still steps,
-/// proposing nothing.
+/// before its submitted one. A head without room for candidates still steps, proposing nothing.
 fn batchable(
     states: &BTreeMap<StateId, Sequence>,
     tasks: &[ExecutionTask],

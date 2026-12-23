@@ -128,7 +128,7 @@ impl SpeculationSession {
             aligned: true,
         };
         let candidates = gate.candidates(task.sampling.as_ref());
-        if candidates == 0 || !self.adaptive.should_propose() {
+        if candidates == 0 || !self.adaptive.should_propose(active_sequences) {
             return 0;
         }
         candidates

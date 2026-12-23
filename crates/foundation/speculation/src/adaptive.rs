@@ -90,14 +90,19 @@ impl AdaptiveSpeculation {
         Self::new(breakeven)
     }
 
-    /// Whether this sequence should propose speculative candidates on the current decode step.
+    /// Whether this sequence should propose speculative candidates on a decode step it shares
+    /// with `sequences` decoding sequences, itself included.
     ///
-    /// Decrements the cooldown counter while paused; when cooldown reaches zero the next call
+    /// Cooldown pauses only a sequence that decodes alone, where it saves the draft and the
+    /// wider verification. A batched step runs both for the whole batch, so a paused sequence
+    /// would give up its candidates and save nothing.
+    ///
+    /// Decrements the cooldown counter while cooling down; when it reaches zero the next call
     /// returns `true` to probe whether acceptance has recovered.
-    pub const fn should_propose(&mut self) -> bool {
+    pub const fn should_propose(&mut self, sequences: usize) -> bool {
         if self.cooldown_remaining > 0 {
             self.cooldown_remaining -= 1;
-            return false;
+            return sequences > 1;
         }
         true
     }

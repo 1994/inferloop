@@ -302,16 +302,16 @@ fn adaptive_speculation_cools_down_on_low_yield_and_recovers_on_good_probe() -> 
     assert!(AdaptiveSpeculation::from_step_timings(0.0, 4.0).is_err());
     let mut ctrl = AdaptiveSpeculation::from_step_timings(6.0, 4.0)?;
     assert!((ctrl.breakeven_accepted() - 0.5).abs() < 1e-12);
-    assert!(ctrl.should_propose());
+    assert!(ctrl.should_propose(1));
     // Sustained high acceptance never enters cooldown.
     for _ in 0..8 {
-        assert!(ctrl.should_propose());
+        assert!(ctrl.should_propose(1));
         ctrl.observe(4, 2);
         assert!(!ctrl.in_cooldown());
     }
     // Consecutive zero-acceptance steps eventually drive EWMA below break-even and trigger cooldown.
     for _ in 0..12 {
-        if ctrl.should_propose() {
+        if ctrl.should_propose(1) {
             ctrl.observe(4, 0);
         }
         if ctrl.in_cooldown() {
@@ -320,14 +320,28 @@ fn adaptive_speculation_cools_down_on_low_yield_and_recovers_on_good_probe() -> 
     }
     assert!(ctrl.in_cooldown());
     let mut skipped = 0;
-    while !ctrl.should_propose() {
+    while !ctrl.should_propose(1) {
         skipped += 1;
     }
     assert_eq!(skipped, 4);
+    // A step shared with other sequences keeps proposing through cooldown, which still runs down.
+    for _ in 0..12 {
+        if ctrl.in_cooldown() {
+            break;
+        }
+        ctrl.observe(4, 0);
+    }
+    assert!(ctrl.in_cooldown());
+    let mut proposed = 0;
+    while ctrl.in_cooldown() {
+        assert!(ctrl.should_propose(2));
+        proposed += 1;
+    }
+    assert!(proposed > 0);
     // A good probe immediately clears cooldown and resets backoff span.
     ctrl.observe(4, 3);
     assert!(!ctrl.in_cooldown());
-    assert!(ctrl.should_propose());
+    assert!(ctrl.should_propose(1));
     assert_eq!(AdaptiveSpeculation::batch_depth(7, 1), 7);
     assert_eq!(AdaptiveSpeculation::batch_depth(7, 2), 7);
     assert_eq!(AdaptiveSpeculation::batch_depth(7, 4), 3);

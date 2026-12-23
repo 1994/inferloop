@@ -20,6 +20,8 @@ MTP（模型内置的多 token 预测头）和 DFlash2（独立草稿模型）�
 
 `infer-speculation` 持有提议门控与预算（`draft_budget`、`draft_may_propose`）、接受前缀判定（`accepted_prefix`）、序列采样时间线、拒绝采样与草稿池策略；MTP 与 DFlash2 共用这些规则。接受策略是类型而不是字符串。新增一种草稿不需要修改执行器的策略分支。
 
+命中率低于盈亏点的序列会暂停提议一段时间（`AdaptiveSpeculation` 的冷却），但只在它独自解码时生效：那时省下的是草稿和更宽的验证。多条序列共用一步时，草稿与验证按整批运行，暂停其中一条不省时间，只会少产出 token，所以批内的序列始终提议。
+
 ## 9.2 计划契约
 
 模型包解析、权重绑定、资源报价、规划与图录制都发生在冷路径。热路径按逻辑执行 `propose → verify → decide → settle`，这些阶段可以在后端内融合，不要求阶段之间回到 CPU；提交与完成复用 `BackendProvider::submit/poll` 和 ticket 协议。
