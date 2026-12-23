@@ -35,7 +35,7 @@ use crate::resident::{
     planning::profile,
 };
 use infer_core::{Error, Result, TensorId};
-use infer_cuda_kernels::contract::{LMHEAD_MAX_BATCH_ROWS, MAX_DENSE_SEGMENT_ROWS, Recording};
+use infer_cuda_kernels::contract::{LMHEAD_MAX_BATCH_ROWS, Recording};
 use infer_ir::{DataflowGraph, StateKind, TensorNode, TensorOp, TensorStorage};
 use infer_kernel_api::abi::SampleRow;
 use infer_speculation::LaneDecision;
@@ -893,42 +893,31 @@ impl BatchBuilder<'_> {
         let Some(vendor) = self.verify_vendor.as_deref_mut() else {
             return Ok(());
         };
-        if lanes <= MAX_DENSE_SEGMENT_ROWS {
-            return Ok(());
-        }
-        // The arena keeps BF16 activations except the logits, which stay F32.
-        let bf16_arena = self.weights.activation_dtype == ActivationDtype::Bf16;
+        // F32 activations narrow into a BF16 scratch the warm allocates; a BF16 arena's
+        // projections (every one but the head, which never qualifies) write BF16.
+        let narrows = self.weights.activation_dtype == ActivationDtype::F32;
         let mut shapes = BTreeSet::new();
         for node in &self.graph.nodes {
-            if node.op != TensorOp::Linear {
-                continue;
-            }
-            let Some(projection) = node
-                .inputs
-                .get(1)
-                .and_then(|id| self.weights.projections.get(id))
+            let Some((_, outputs, columns)) =
+                batch_projection::verify_vendor_extents(self.graph, self.weights, node, lanes)
             else {
                 continue;
             };
-            let Some(dense) = projection.dense() else {
+            let Some(dense) = node
+                .inputs
+                .get(1)
+                .and_then(|id| self.weights.projections.get(id))
+                .and_then(|projection| projection.dense())
+            else {
                 continue;
             };
-            let [outputs, columns] = projection.shape();
-            let bf16_out = bf16_arena && node.outputs.first() != self.graph.logits.as_ref();
-            // F32 activations narrow into a BF16 scratch the warm allocates, for exactly the
-            // projections capture hands the vendor.
-            let narrowed = !bf16_arena
-                && batch_projection::verify_vendor_extents(self.graph, self.weights, node, lanes)
-                    .is_some();
-            if (!bf16_arena && !narrowed) || !shapes.insert((outputs, columns, bf16_out)) {
+            if !shapes.insert((outputs, columns)) {
                 continue;
             }
-            if narrowed {
+            if narrows {
                 vendor.warm(lanes, dense, outputs, columns)?;
-            } else if bf16_out {
-                vendor.warm_bf16(lanes, dense, outputs, columns)?;
             } else {
-                vendor.warm_bf16_f32(lanes, dense, outputs, columns)?;
+                vendor.warm_bf16(lanes, dense, outputs, columns)?;
             }
         }
         Ok(())
