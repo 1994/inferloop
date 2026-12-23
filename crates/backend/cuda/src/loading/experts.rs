@@ -109,6 +109,7 @@ fn validate_bank_parts(
     if parts.iter().any(|part| {
         part.encoding() != first.encoding()
             || part.token_input() != first.token_input()
+            || part.nvfp4_input() != first.nvfp4_input()
             || part.shape() != [output, input]
     }) {
         return Err(Error::unsupported("mixed expert bank encodings"));
@@ -126,7 +127,7 @@ fn load_specs(
     let mut banks = BTreeMap::new();
     for spec in specs {
         let first = &spec.parts[0];
-        let quantized_inputs = first.token_input();
+        let quantized_inputs = first.token_input() || first.nvfp4_input();
         let rows = spec
             .experts
             .checked_mul(spec.output)

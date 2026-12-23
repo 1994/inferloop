@@ -1,10 +1,13 @@
 //! Prompt-width routed NVFP4 experts (route sort, grouped tensor-core `SwiGLU` and down
-//! projection, combine) against an F64 reference over the same bytes.
-use super::nvfp4_reference::e4m3_signed;
+//! projection, combine) against an F64 reference over the same bytes: BF16 activations for
+//! banks calibrated against float activations, and for banks calibrated against NVFP4 activations
+//! on an SM120 FP4 tensor core, the kernels' NVFP4 activation encoding for wide tables whose input
+//! is a whole number of 128-column steps.
+use super::nvfp4_reference::{e4m3_signed, w4a4_row};
 use crate::aot::kernels;
 use crate::aot::runtime::{Allocation, Device, bf16};
 use crate::contract::kernels::{
-    ExpertStaging, ExpertSwigluRecorded, ExpertWeight, Moe, RouteCompaction,
+    ExpertStaging, ExpertSwigluRecorded, ExpertWeight, Moe, Nvfp4Inputs, RouteCompaction,
 };
 use crate::contract::plan::{ExpertPlan, RoutePlan};
 use crate::contract::recording::Recording;
@@ -19,15 +22,29 @@ const INPUT: usize = 512;
 /// Input columns a multiple of 64 but not of 128 or 256: wide tables only, through the 64-column
 /// fused `SwiGLU` kernel.
 const INPUT_K64: usize = 320;
+/// Which tile a batch sorts into.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Table {
+    Narrow,
+    Wide,
+}
+
 /// Wide batches checked at `INPUT_K64`.
 const TOKENS_K64: [usize; 2] = [300, 1100];
 /// From the narrowest batch the sorted path takes (`tokens * active == experts`), through 8-pair
 /// narrow tables (16 tokens with partial tiles; 200 with experts over a full and a partial tile),
 /// to wide tables whose experts hold several whole and partial 32-pair tiles.
-const TOKENS: [usize; 4] = [16, 200, 300, 1100];
+const TOKENS: [(usize, Table); 4] = [
+    (16, Table::Narrow),
+    (200, Table::Narrow),
+    (300, Table::Wide),
+    (1100, Table::Wide),
+];
+/// Columns of one W4A4 step: wide tables run W4A4 when `input` is a multiple.
+const FP4_STEP: usize = 128;
 /// Every this many tokens, one route names no expert (a padding row under sigmoid routing).
 const UNROUTED_EVERY: usize = 7;
-/// Scratch elements: the sorted route table of the widest case fits with room to spare.
+/// Scratch elements of the route compaction check: its sorted table fits with room to spare.
 const SCRATCH: usize = 1 << 16;
 const E2M1: [f64; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
 /// Relative to each output's peak magnitude: F32 accumulation over `INPUT` products.
@@ -46,6 +63,7 @@ fn run_graph(device: &Device, record: impl FnOnce(&Recording<'_>) -> Result<()>)
 /// One NVFP4 bank with its exactly decoded `[experts, rows, input]` values.
 struct Bank {
     input: usize,
+    inputs: Nvfp4Inputs,
     codes: Allocation<u8>,
     scales: Allocation<u8>,
     factors: Allocation<f32>,
@@ -53,14 +71,25 @@ struct Bank {
 }
 
 impl Bank {
-    fn new(device: &Device, seed: usize, factor: f32, input: usize) -> Self {
+    fn new(
+        device: &Device,
+        seed: usize,
+        factor: f32,
+        (input, inputs): (usize, Nvfp4Inputs),
+    ) -> Self {
         let cells = EXPERTS * ROWS;
         let codes: Vec<u8> = (0..cells * input / 2)
             .map(|i| u8::try_from((i * 131 + seed * 7919) % 251).expect("byte"))
             .collect();
-        // Moderate positive and negative E4M3 scales, no NaN codes.
+        // Moderate E4M3 scales, no NaN codes. The W4A16 kernels decode signed scales, so a third
+        // are negative there; a W4A4 checkpoint's scales are non-negative, and the FP4 tensor
+        // core reads them unsigned (`ue4m3`).
+        let negative = |i: usize| match inputs {
+            Nvfp4Inputs::Float => (i % 3 / 2) << 7,
+            Nvfp4Inputs::Nvfp4 => 0,
+        };
         let scales: Vec<u8> = (0..cells * input / 16)
-            .map(|i| u8::try_from(0x30 | ((i * 37 + seed) % 16) | (i % 3 / 2) << 7).expect("byte"))
+            .map(|i| u8::try_from(0x30 | ((i * 37 + seed) % 16) | negative(i)).expect("byte"))
             .collect();
         let factors: Vec<f32> = (0..EXPERTS)
             .map(|e| small(e).mul_add(0.0004, factor))
@@ -80,6 +109,7 @@ impl Bank {
         }
         Self {
             input,
+            inputs,
             codes: device.upload(codes).expect("codes"),
             scales: device.upload(scales).expect("scales"),
             factors: device.upload(factors).expect("factors"),
@@ -92,14 +122,28 @@ impl Bank {
             codes: self.codes.buffer(),
             scales: self.scales.buffer(),
             factors: self.factors.buffer(),
+            inputs: self.inputs,
         }
     }
 
-    fn dot(&self, expert: usize, row: usize, x: &[f32]) -> f64 {
+    /// The product of `expert`'s weight row `row` and activations `x`.
+    fn dot(&self, expert: usize, row: usize, x: &[f64]) -> f64 {
         let base = (expert * ROWS + row) * self.input;
         (0..self.input)
-            .map(|col| self.values[base + col] * f64::from(bf16::from_f32(x[col]).to_f32()))
+            .map(|col| self.values[base + col] * x[col])
             .sum()
+    }
+}
+
+/// The activations the kernels multiply for `rows` (each `input` wide): their NVFP4 encoding when
+/// `w4a4`, else BF16 rounding.
+fn activations(rows: &[f32], input: usize, w4a4: bool) -> Vec<f64> {
+    if w4a4 {
+        rows.chunks(input).flat_map(w4a4_row).collect()
+    } else {
+        rows.iter()
+            .map(|&value| f64::from(bf16::from_f32(value).to_f32()))
+            .collect()
     }
 }
 
@@ -135,8 +179,18 @@ fn check_close(label: &str, actual: &[f32], expected: &[Option<f64>]) {
     }
 }
 
-fn check_tokens(device: &Device, moe: &dyn Moe, (gate, up): (&Bank, &Bank), tokens: usize) {
+fn check_tokens(
+    device: &Device,
+    moe: &dyn Moe,
+    (gate, up): (&Bank, &Bank),
+    (tokens, table): (usize, Table),
+    native_fp4: bool,
+) {
     let input = gate.input;
+    let w4a4 = native_fp4
+        && gate.inputs == Nvfp4Inputs::Nvfp4
+        && table == Table::Wide
+        && input.is_multiple_of(FP4_STEP);
     let routed = routes(tokens);
     let mut table = Vec::with_capacity(tokens * ACTIVE * 2);
     for token in 0..tokens {
@@ -162,7 +216,6 @@ fn check_tokens(device: &Device, moe: &dyn Moe, (gate, up): (&Bank, &Bank), toke
         .upload(vec![f32::NAN; tokens * ACTIVE * ROWS])
         .expect("pair outputs");
     let d_out = device.zeros::<f32>(tokens * ROWS).expect("combined out");
-    let d_scratch = device.zeros::<f32>(SCRATCH).expect("scratch");
     let plan = |routed_input| ExpertPlan {
         experts: EXPERTS,
         active: ACTIVE,
@@ -170,6 +223,13 @@ fn check_tokens(device: &Device, moe: &dyn Moe, (gate, up): (&Bank, &Bank), toke
         input,
         routed_input,
     };
+    // Scratch as the pool quotes it, so wide tables have room for the NVFP4 input encoding.
+    let need = [false, true]
+        .into_iter()
+        .filter_map(|routed_input| plan(routed_input).sorted_routes_elements(tokens))
+        .max()
+        .expect("scratch quote");
+    let d_scratch = device.zeros::<f32>(need).expect("scratch");
     run_graph(device, |record| {
         let swiglu = moe.experts_swiglu(
             record,
@@ -198,6 +258,8 @@ fn check_tokens(device: &Device, moe: &dyn Moe, (gate, up): (&Bank, &Bank), toke
         Ok(())
     })
     .expect("prompt-width experts");
+    let xa = activations(&x, input, w4a4);
+    let rxa = activations(&rx, input, w4a4);
     let mut want_swiglu = Vec::with_capacity(tokens * ACTIVE * ROWS);
     let mut want_out = vec![Some(0.0f64); tokens * ROWS];
     for (pair, &(id, weight)) in routed.iter().enumerate() {
@@ -208,21 +270,21 @@ fn check_tokens(device: &Device, moe: &dyn Moe, (gate, up): (&Bank, &Bank), toke
                 want_swiglu.push(None);
                 continue;
             };
-            let g = gate.dot(expert, row, &x[token * input..(token + 1) * input]);
-            let u = up.dot(expert, row, &x[token * input..(token + 1) * input]);
+            let g = gate.dot(expert, row, &xa[token * input..(token + 1) * input]);
+            let u = up.dot(expert, row, &xa[token * input..(token + 1) * input]);
             want_swiglu.push(Some(g / (1.0 + (-g).exp()) * u));
-            let d = gate.dot(expert, row, &rx[pair * input..(pair + 1) * input]);
+            let d = gate.dot(expert, row, &rxa[pair * input..(pair + 1) * input]);
             let slot = &mut want_out[token * ROWS + row];
             *slot = slot.map(|sum| f64::from(weight).mul_add(d, sum));
         }
     }
     check_close(
-        &format!("swiglu t{tokens}"),
+        &format!("swiglu t{tokens} w4a4={w4a4}"),
         &device.read(&d_swiglu).expect("read"),
         &want_swiglu,
     );
     check_close(
-        &format!("combine t{tokens}"),
+        &format!("combine t{tokens} w4a4={w4a4}"),
         &device.read(&d_out).expect("read"),
         &want_out,
     );
@@ -231,17 +293,26 @@ fn check_tokens(device: &Device, moe: &dyn Moe, (gate, up): (&Bank, &Bank), toke
 #[test]
 #[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_prompt_width_nvfp4_experts_match_reference() {
-    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let (device, arch) = Device::open(0).expect("open CUDA device 0");
+    let native_fp4 = arch.supports_native_fp4_mma();
     let moe = &kernels(0).moe;
-    let gate = Bank::new(&device, 19, 0.05, INPUT);
-    let up = Bank::new(&device, 41, 0.04, INPUT);
-    for tokens in TOKENS {
-        check_tokens(&device, moe.as_ref(), (&gate, &up), tokens);
+    for inputs in [Nvfp4Inputs::Float, Nvfp4Inputs::Nvfp4] {
+        let gate = Bank::new(&device, 19, 0.05, (INPUT, inputs));
+        let up = Bank::new(&device, 41, 0.04, (INPUT, inputs));
+        for case in TOKENS {
+            check_tokens(&device, moe.as_ref(), (&gate, &up), case, native_fp4);
+        }
     }
-    let gate = Bank::new(&device, 23, 0.05, INPUT_K64);
-    let up = Bank::new(&device, 43, 0.04, INPUT_K64);
+    let gate = Bank::new(&device, 23, 0.05, (INPUT_K64, Nvfp4Inputs::Nvfp4));
+    let up = Bank::new(&device, 43, 0.04, (INPUT_K64, Nvfp4Inputs::Nvfp4));
     for tokens in TOKENS_K64 {
-        check_tokens(&device, moe.as_ref(), (&gate, &up), tokens);
+        check_tokens(
+            &device,
+            moe.as_ref(),
+            (&gate, &up),
+            (tokens, Table::Wide),
+            native_fp4,
+        );
     }
 }
 

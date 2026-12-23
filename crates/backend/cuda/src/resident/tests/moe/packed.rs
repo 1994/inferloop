@@ -7,7 +7,8 @@ use crate::resident::capture::error;
 use cutile::prelude::*;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
-    ExpertPlan, ExpertStaging, ExpertSwigluRecorded, ExpertWeight, RouteCompaction, StreamShape,
+    ExpertPlan, ExpertStaging, ExpertSwigluRecorded, ExpertWeight, Nvfp4Inputs, RouteCompaction,
+    StreamShape,
 };
 use infer_format::{GroupedSpan, decode_span, span_bytes};
 use infer_ir::{GROUPED_INT_SPAN, GroupedIntFormat};
@@ -236,6 +237,7 @@ fn check(device: &CudaDevice, tokens: usize) -> Result<()> {
                     codes: buffer(&tensors[0])?,
                     scales: buffer(&tensors[1])?,
                     factors: buffer(factors.as_ref().ok_or_else(|| error("factors"))?)?,
+                    inputs: Nvfp4Inputs::Float,
                 },
                 Bank::Mxfp8 { .. } => ExpertWeight::Mxfp8 {
                     weight: buffer(&tensors[0])?,
@@ -875,11 +877,13 @@ fn check_nvfp4_fused_input(device: &CudaDevice, input: usize) -> Result<()> {
             codes: buffer(&gate_bank.codes)?,
             scales: buffer(&gate_bank.scales)?,
             factors: buffer(&gate_bank.factors)?,
+            inputs: Nvfp4Inputs::Float,
         };
         let up_w = ExpertWeight::Nvfp4 {
             codes: buffer(&up_bank.codes)?,
             scales: buffer(&up_bank.scales)?,
             factors: buffer(&up_bank.factors)?,
+            inputs: Nvfp4Inputs::Float,
         };
         let swiglu_outcome = kernels
             .moe

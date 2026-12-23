@@ -1,14 +1,16 @@
 //! Prompt-width routed NVFP4 experts: one counting sort of the route table per `MoE` layer, then
 //! expert-grouped BF16 tensor-core GEMM tiles over the sorted `(token, rank)` pairs
 //! (`grouped_prompt.cuh`, `grouped_prompt_rows.cuh`), narrow or wide by how many pairs each
-//! expert sees. Narrower batches
+//! expert sees. When the checkpoint calibrated the bank against NVFP4 activations and the device
+//! has SM120 FP4 tensor cores, wide tables quantize their input to NVFP4 and run W4A4
+//! (`grouped_prompt_fp4.cuh`). Narrower batches
 //! keep the per-output and compacted grouped kernels.
 use super::packed::{Entries, index};
 use crate::aot::driver::Function;
 use crate::aot::runtime::{Argument, LaunchSpec};
 use crate::contract::buffer::Buffer;
-use crate::contract::kernels::{ExpertStaging, ExpertSwigluRecorded, RouteCompaction};
-use crate::contract::plan::{ExpertPlan, RouteTile};
+use crate::contract::kernels::{ExpertStaging, ExpertSwigluRecorded, Nvfp4Inputs, RouteCompaction};
+use crate::contract::plan::{ExpertPlan, Fp4InputLayout, RouteTile};
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
 use std::sync::Arc;
@@ -31,6 +33,8 @@ const NVFP4_GROUP: usize = 16;
 const COPY_ALIGN: u64 = 16;
 /// Byte alignment of the 4-byte `cp.async` reads of scales.
 const SCALE_ALIGN: u64 = 4;
+/// Byte alignment of the 8-byte `cp.async` reads of scales in the W4A4 kernels.
+const FP4_SCALE_ALIGN: u64 = 8;
 /// Input columns of one narrow `SwiGLU` step (`PROMPT_NARROW_SWIGLU_K`); narrow tables also
 /// need their weight rows a multiple, since the layer's down projection reads them as input.
 const NARROW_K: usize = 256;
@@ -49,6 +53,15 @@ const WIDE_SWIGLU_K64_SMEM: u32 = 52_224;
 const WIDE_SWIGLU: &str = "expert_prompt_swiglu_nvfp4";
 const WIDE_SWIGLU_K64: &str = "expert_prompt_swiglu_nvfp4_k64";
 const NARROW_SWIGLU: &str = "expert_prompt_swiglu_nvfp4_narrow";
+const FP4_SWIGLU: &str = "expert_prompt_swiglu_w4a4";
+const FP4_PROJECT: &str = "expert_prompt_w4a4";
+const FP4_QUANTIZE: &str = "expert_quantize_nvfp4_rows";
+/// Dynamic shared memory of the W4A4 `SwiGLU` kernel (`PROMPT_FP4_SWIGLU_SMEM`).
+const FP4_SWIGLU_SMEM: u32 = 62_208;
+/// Dynamic shared memory of the W4A4 projection kernel (`PROMPT_FP4_PROJECT_SMEM`).
+const FP4_PROJECT_SMEM: u32 = 34_560;
+/// Input columns of one W4A4 step (`FP4_STEP`); W4A4 needs `input` a multiple.
+const FP4_STEP: usize = 128;
 /// How many times as many narrow tiles as wide ones a batch may take and still run narrow: a
 /// narrow tile decodes each weight once and reads whole runs of every weight row, so it streams
 /// an expert's weights about twice as fast as a wide tile, which pays only while experts see
@@ -157,6 +170,7 @@ pub(super) fn dynamic_shared_limit(name: &str) -> u32 {
         NARROW_SWIGLU => NARROW_SWIGLU_SMEM,
         WIDE_SWIGLU => WIDE_SWIGLU_SMEM,
         WIDE_SWIGLU_K64 => WIDE_SWIGLU_K64_SMEM,
+        FP4_SWIGLU => FP4_SWIGLU_SMEM,
         _ => 0,
     }
 }
@@ -298,7 +312,7 @@ fn prepare<'a>(
     x: Buffer<'_, f32>,
     routes: Buffer<'_, f32>,
     scratch: Option<Buffer<'a, f32>>,
-) -> Result<Option<(PromptRoutes, Buffer<'a, f32>)>> {
+) -> Result<Option<Prepared<'a>>> {
     let Some(table) = PromptRoutes::new(plan, tokens) else {
         return Ok(None);
     };
@@ -316,9 +330,119 @@ fn prepare<'a>(
     if x.len() != x_len || routes.len() != table.pair_elements(2)? {
         return Err(Error::invalid("prompt expert operands"));
     }
-    Ok(x.address()
-        .is_multiple_of(COPY_ALIGN)
-        .then_some((table, meta)))
+    if !x.address().is_multiple_of(COPY_ALIGN) {
+        return Ok(None);
+    }
+    let fp4 = scratch.and_then(|scratch| Fp4Input::carve(plan, tokens, &table, scratch));
+    Ok(Some(Prepared { table, meta, fp4 }))
+}
+
+/// One batch's sorted table, the scratch front holding it, and the scratch carved for the NVFP4
+/// encoding of its input when the table is wide and scratch holds both.
+struct Prepared<'a> {
+    table: PromptRoutes,
+    meta: Buffer<'a, f32>,
+    fp4: Option<Fp4Input<'a>>,
+}
+
+/// Scratch for the NVFP4 encoding of a wide table's input rows: E2M1 codes, E4M3 group scales
+/// and F32 row scales, after the table (`ExpertPlan::wide_fp4_layout`).
+#[derive(Clone, Copy)]
+struct Fp4Input<'a> {
+    rows: usize,
+    codes: Buffer<'a, f32>,
+    scales: Buffer<'a, f32>,
+    row_scales: Buffer<'a, f32>,
+}
+
+impl<'a> Fp4Input<'a> {
+    /// The encoding's parts in `scratch`, or `None` when the table is narrow, `input` is not a
+    /// whole number of W4A4 steps, or `scratch` is too small.
+    fn carve(
+        plan: &ExpertPlan,
+        tokens: usize,
+        table: &PromptRoutes,
+        scratch: Buffer<'a, f32>,
+    ) -> Option<Self> {
+        if table.tile != RouteTile::Wide || !plan.input.is_multiple_of(FP4_STEP) {
+            return None;
+        }
+        let Fp4InputLayout {
+            codes,
+            scales,
+            row_scales,
+            end,
+        } = plan.wide_fp4_layout(tokens)?;
+        if scratch.len() < end || !scratch.address().is_multiple_of(COPY_ALIGN) {
+            return None;
+        }
+        Some(Self {
+            rows: if plan.routed_input {
+                table.pairs
+            } else {
+                tokens
+            },
+            codes: scratch.slice(codes..scales).ok()?,
+            scales: scratch.slice(scales..row_scales).ok()?,
+            row_scales: scratch.slice(row_scales..end).ok()?,
+        })
+    }
+
+    fn retain(&self, launches: &Launches<'_, '_>) {
+        launches.retain(self.codes);
+        launches.retain(self.scales);
+        launches.retain(self.row_scales);
+    }
+
+    /// Add the quantization of `x[rows, input]` into this encoding.
+    fn push_quantize(
+        &self,
+        launches: &mut Launches<'_, '_>,
+        x: Buffer<'_, f32>,
+        input: usize,
+    ) -> Result<()> {
+        let blocks =
+            u32::try_from(self.rows).map_err(|_| Error::invalid("prompt FP4 quantize grid"))?;
+        let arguments = vec![
+            Argument::buffer(self.codes),
+            Argument::buffer(self.scales),
+            Argument::buffer(self.row_scales),
+            Argument::buffer(x),
+            Argument::I32(index(self.rows)?),
+            Argument::I32(index(input)?),
+        ];
+        self.retain(launches);
+        launches.retain(x);
+        launches.push((FP4_QUANTIZE, 0), (blocks, 1), THREADS, arguments)
+    }
+
+    /// The leading W4A4 kernel arguments: output, this encoding and the table.
+    fn arguments(&self, out: Buffer<'_, f32>, meta: Buffer<'_, f32>) -> Vec<Argument> {
+        vec![
+            Argument::buffer(out),
+            Argument::buffer(self.codes),
+            Argument::buffer(self.scales),
+            Argument::buffer(self.row_scales),
+            Argument::buffer(meta),
+        ]
+    }
+}
+
+/// Whether a bank calibrated against `inputs` may run W4A4 on this device.
+const fn w4a4(entries: &Entries, inputs: Nvfp4Inputs) -> bool {
+    matches!(inputs, Nvfp4Inputs::Nvfp4) && entries.native_fp4_mma
+}
+
+/// Whether `bank`'s scales meet the W4A4 kernels' 8-byte copies.
+const fn fp4_scales_fit((_, scales, _): Nvfp4Bank<'_>) -> bool {
+    scales.address().is_multiple_of(FP4_SCALE_ALIGN)
+}
+
+/// Grid of the W4A4 kernels: tiles on x, so the tiles of one expert run while its weights are in
+/// L2; weight row blocks on y.
+fn fp4_grid(table: &PromptRoutes, rows: usize) -> Result<(u32, u32)> {
+    let (row_blocks, tiles) = table.grid(rows)?;
+    Ok((tiles, row_blocks))
 }
 
 /// Record prompt-width fused `silu(gate(x)) * up(x)` for every routed pair of `tokens` tokens
@@ -330,12 +454,13 @@ pub(super) fn swiglu(
     entries: &Entries,
     (plan, tokens): (&ExpertPlan, usize),
     (out, x, routes): Operands<'_>,
-    (gate, up): (Nvfp4Bank<'_>, Nvfp4Bank<'_>),
+    (gate, up, inputs): (Nvfp4Bank<'_>, Nvfp4Bank<'_>, Nvfp4Inputs),
     (scratch, compaction): (Option<Buffer<'_, f32>>, RouteCompaction),
 ) -> Result<ExpertSwigluRecorded> {
-    let Some((table, meta)) = prepare((plan, tokens), x, routes, scratch)? else {
+    let Some(Prepared { table, meta, fp4 }) = prepare((plan, tokens), x, routes, scratch)? else {
         return Ok(ExpertSwigluRecorded::Unsupported);
     };
+    let fp4 = fp4.filter(|_| w4a4(entries, inputs) && fp4_scales_fit(gate) && fp4_scales_fit(up));
     // The narrow `SwiGLU` kernel copies a row's 16 scale bytes of each step at once.
     let scale_align = match table.tile {
         RouteTile::Narrow => COPY_ALIGN,
@@ -352,6 +477,19 @@ pub(super) fn swiglu(
     if compaction == RouteCompaction::Compact {
         push_sort(&mut launches, (plan, &table, tokens), (meta, routes))?;
     }
+    launches.retain(out);
+    launches.retain(meta);
+    if let Some(fp4) = fp4 {
+        fp4.push_quantize(&mut launches, x, plan.input)?;
+        let mut arguments = fp4.arguments(out, meta);
+        push_bank(&mut arguments, &launches, gate);
+        push_bank(&mut arguments, &launches, up);
+        push_shape(&mut arguments, plan, &table)?;
+        let grid = fp4_grid(&table, plan.rows)?;
+        launches.push((FP4_SWIGLU, FP4_SWIGLU_SMEM), grid, THREADS, arguments)?;
+        launches.record()?;
+        return Ok(ExpertSwigluRecorded::GroupedCompacted);
+    }
     let mut arguments = vec![
         Argument::buffer(out),
         Argument::buffer(x),
@@ -360,9 +498,7 @@ pub(super) fn swiglu(
     push_bank(&mut arguments, &launches, gate);
     push_bank(&mut arguments, &launches, up);
     push_shape(&mut arguments, plan, &table)?;
-    launches.retain(out);
     launches.retain(x);
-    launches.retain(meta);
     launches.push(table.kernel(true, plan.input), grid, THREADS, arguments)?;
     launches.record()?;
     Ok(ExpertSwigluRecorded::GroupedCompacted)
@@ -376,15 +512,17 @@ pub(super) fn down_combine(
     entries: &Entries,
     (plan, tokens): (&ExpertPlan, usize),
     (out, x, routes): Operands<'_>,
-    bank: Nvfp4Bank<'_>,
+    (bank, inputs): (Nvfp4Bank<'_>, Nvfp4Inputs),
     (staging, compaction): (ExpertStaging<'_>, RouteCompaction),
 ) -> Result<bool> {
     let Some(pairs) = staging.pairs else {
         return Ok(false);
     };
-    let Some((table, meta)) = prepare((plan, tokens), x, routes, staging.scratch)? else {
+    let Some(Prepared { table, meta, fp4 }) = prepare((plan, tokens), x, routes, staging.scratch)?
+    else {
         return Ok(false);
     };
+    let fp4 = fp4.filter(|_| w4a4(entries, inputs) && fp4_scales_fit(bank));
     if !bank_fits(plan, bank, SCALE_ALIGN)? {
         return Ok(false);
     }
@@ -401,17 +539,26 @@ pub(super) fn down_combine(
     if compaction == RouteCompaction::Compact {
         push_sort(&mut launches, (plan, &table, tokens), (meta, routes))?;
     }
-    let mut arguments = vec![
-        Argument::buffer(pairs),
-        Argument::buffer(x),
-        Argument::buffer(meta),
-    ];
-    push_bank(&mut arguments, &launches, bank);
-    push_shape(&mut arguments, plan, &table)?;
     launches.retain(pairs);
-    launches.retain(x);
     launches.retain(meta);
-    launches.push(table.kernel(false, plan.input), grid, THREADS, arguments)?;
+    if let Some(fp4) = fp4 {
+        fp4.push_quantize(&mut launches, x, plan.input)?;
+        let mut arguments = fp4.arguments(pairs, meta);
+        push_bank(&mut arguments, &launches, bank);
+        push_shape(&mut arguments, plan, &table)?;
+        let grid = fp4_grid(&table, plan.rows)?;
+        launches.push((FP4_PROJECT, FP4_PROJECT_SMEM), grid, THREADS, arguments)?;
+    } else {
+        let mut arguments = vec![
+            Argument::buffer(pairs),
+            Argument::buffer(x),
+            Argument::buffer(meta),
+        ];
+        push_bank(&mut arguments, &launches, bank);
+        push_shape(&mut arguments, plan, &table)?;
+        launches.retain(x);
+        launches.push(table.kernel(false, plan.input), grid, THREADS, arguments)?;
+    }
     let combine = vec![
         Argument::buffer(out),
         Argument::buffer(pairs),

@@ -63,7 +63,7 @@ pub use kernels::{
     LMHEAD_MAX_TOPK, LMHEAD_TOP_BLOCKS, LaneBuffers, LmHeadExactScratch, LmHeadIndexBuffers,
     LmHeadTopKBuffers, MAX_DENSE_MMA_ROWS, MAX_DENSE_SEGMENT_ROWS, MAX_DENSE_SEGMENTS, Mlp, Moe,
     Norm, NormBf16Buffers, NormBuffers, NormFp4Buffers, NormFp8BlockBuffers, NormFp8RowBuffers,
-    NormMaximumBuffers, NormRopeBf16Buffers, NormRopeBuffers, PoolDeltaBf16Buffers,
+    NormMaximumBuffers, NormRopeBf16Buffers, NormRopeBuffers, Nvfp4Inputs, PoolDeltaBf16Buffers,
     PoolDeltaBuffers, PreparedDeltaBf16Buffers, PreparedDeltaBuffers, ProductBf16Buffers,
     ProductBuffers, Projection, REPLAY_CURSOR_FIELDS, RaggedConvBf16Buffers, RaggedConvBuffers,
     RaggedDeltaBf16Buffers, RaggedDeltaBuffers, Recurrent, RecurrentPool, ReplayBuffers, Rope,
@@ -73,10 +73,10 @@ pub use kernels::{
 pub use plan::{
     BinaryOp, ConvKernel, DeltaKernel, DeltaStepPlan, DenseKernel, DenseRowsPlan, DownPlan,
     EmbeddingBatchPlan, EmbeddingPlan, ExpertPlan, FUSED_THREE_OUTPUTS, FUSED_TWO_OUTPUTS,
-    Fp4QuantKind, Fp4QuantPlan, Fp4ScalePlan, Fp8QuantKind, Fp8QuantPlan, FusionNormPlan,
-    FusionShape, GemmLoop, GemmPlan, GreedyPlan, LastRowsKind, LastRowsPlan, LinearRowsPlan,
-    MediaFeatureRowsPlan, NARROW_GRANULE, NORM_ROPE_MAX_HEAD_DIM, NormLayout, NormPlan,
-    NormRopePlan, PoolConvPlan, PoolDeltaPlan, PoolGemvPlan, PromptPlan, QuantNormPlan,
+    Fp4InputLayout, Fp4QuantKind, Fp4QuantPlan, Fp4ScalePlan, Fp8QuantKind, Fp8QuantPlan,
+    FusionNormPlan, FusionShape, GemmLoop, GemmPlan, GreedyPlan, LastRowsKind, LastRowsPlan,
+    LinearRowsPlan, MediaFeatureRowsPlan, NARROW_GRANULE, NORM_ROPE_MAX_HEAD_DIM, NormLayout,
+    NormPlan, NormRopePlan, PoolConvPlan, PoolDeltaPlan, PoolGemvPlan, PromptPlan, QuantNormPlan,
     RaggedConvPlan, RaggedDeltaPlan, RecurrentShape, RopeMode, RopePlan, RoutePlan, RouteTile,
     RowNormPlan, RowsKernel, RowsPlan, SamplePlan, SplitGemmPlan, SplitPlan, THREE_ROWS, UnaryOp,
 };

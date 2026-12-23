@@ -127,14 +127,17 @@ pub enum DeviceWeight {
         biases: WeightSource,
         format: AffineFormat,
     },
-    /// Weight-only NVFP4 as NVIDIA Model Optimizer stores it: packed E2M1 code pairs, one E4M3
+    /// NVFP4 weights as NVIDIA Model Optimizer stores them: packed E2M1 code pairs, one E4M3
     /// scale per 16 columns, and the per-matrix factor (`amax / denominator` when `denominator`
-    /// is present, or `amax` directly for `ModelOpt` `weight_scale_2`).
+    /// is present, or `amax` directly for `ModelOpt` `weight_scale_2`). `input` is the calibrated
+    /// activation scale of a checkpoint quantized with NVFP4 activations (W4A4); its presence
+    /// lets kernels quantize this weight's inputs to NVFP4.
     Nvfp4Amax {
         data: WeightSource,
         scale: WeightSource,
         amax: WeightSource,
         denominator: Option<WeightSource>,
+        input: Option<WeightSource>,
     },
     /// MXFP8: E4M3 values with one UE8M0 exponent per 32 columns of a row.
     Mxfp8 {
@@ -227,6 +230,12 @@ impl DeviceWeight {
             Self::Nvfp4 { input_global, .. } => Some(input_global),
             _ => None,
         }
+    }
+
+    /// Whether the checkpoint quantized this weight's input activations to NVFP4 (W4A4).
+    #[must_use]
+    pub const fn nvfp4_input(&self) -> bool {
+        matches!(self, Self::Nvfp4Amax { input: Some(_), .. })
     }
 
     /// The FP8 block geometry, absent for other encodings.
@@ -895,6 +904,17 @@ impl QuantizedPackage {
         file.read_row_f32(&source.name, row, budget)
     }
 
+    /// Inspect a tensor descriptor the package may omit; `None` when it does.
+    /// # Errors
+    /// Reports a descriptor [`Self::source`] cannot read.
+    fn optional_source(&self, name: &str) -> Result<Option<WeightSource>> {
+        let stored = self.provider.stored_tensor_name(name);
+        let present = self.vision_sources.contains_key(name)
+            || self.tensor_map.contains_key(name)
+            || stored.is_some_and(|stored| self.tensor_map.contains_key(&stored));
+        present.then(|| self.source(name)).transpose()
+    }
+
     /// Inspect a tensor descriptor without reading its payload.
     /// # Errors
     /// Rejects names not present in the validated package index.
@@ -1097,6 +1117,7 @@ impl QuantizedPackage {
                 )?,
                 amax: element_view(companion("_amax")?, expert)?,
                 denominator: Some(companion("_outer_scale_denominator")?),
+                input: None,
             }),
             Some(modelopt::Format::Mxfp8) => Ok(DeviceWeight::Mxfp8 {
                 data: Self::expert_view(source, expert, 0, *rows, *rows, *columns)?,
@@ -1360,11 +1381,20 @@ impl QuantizedPackage {
                 "{base}: invalid modelopt weight_scale_2"
             )));
         }
+        let input = self.optional_source(&format!("{base}.input_scale"))?;
+        if input.as_ref().is_some_and(|input| {
+            input.dtype != TensorDtype::F32 || !(input.shape.is_empty() || input.shape == [1])
+        }) {
+            return Err(Error::invalid(format!(
+                "{base}: invalid modelopt input_scale"
+            )));
+        }
         Ok(DeviceWeight::Nvfp4Amax {
             data,
             scale,
             amax: scale2,
             denominator: None,
+            input,
         })
     }
 

@@ -450,11 +450,13 @@ pub(super) fn experts_swiglu(
             codes: g_codes,
             scales: g_scales,
             factors: g_factors,
+            ..
         },
         ExpertWeight::Nvfp4 {
             codes: u_codes,
             scales: u_scales,
             factors: u_factors,
+            ..
         },
     ) = (gate, up)
     {
@@ -556,6 +558,7 @@ pub(super) fn experts_down_combine(
         codes,
         scales,
         factors,
+        ..
     } = weight
     {
         return experts_down_combine_nvfp4(
@@ -1065,6 +1068,7 @@ fn bank_arguments(
             codes,
             scales,
             factors,
+            ..
         } => {
             if codes.len() != cells * input / 2
                 || scales.len() != cells * input / NVFP4_GROUP

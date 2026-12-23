@@ -59,6 +59,8 @@ IQ1/IQ2/IQ3、Q2_0、MXFP4、NVFP4 是向量量化或查表格式：几个值共
 - **dense 投影**中出现的少量此类张量走“解码 → 8-bit code”路径。
 - `decode_span` 仍为每种格式写一个分支，它是 CPU 参考与 dense 路径的唯一来源；码本表只在 `infer-ggml-tables` 定义一次，由 kernel-api 生成给 shader，不手抄第二份。
 
+safetensors 的 NVFP4 专家（modelopt）是否还按 NVFP4 激活校准，由 checkpoint 是否带 `input_scale` 决定：带了就绑定为 `DeviceWeight::Nvfp4Amax { input: Some(..) }`，专家库的 `quantized_inputs` 随之置位，kernel 契约得到 `Nvfp4Inputs::Nvfp4`，CUDA 在有 FP4 张量核的设备上对 prompt 宽度的宽 tile 用每行动态 scale 量化输入并走 W4A4；否则一律以 BF16 激活计算。静态 `input_scale` 只作为声明，不参与量化。
+
 ## 17.4 MLX
 
 MLX 布局是数据，不写代码，照抄 `mlx_lm.models.<model_type>` 的 `sanitize`：

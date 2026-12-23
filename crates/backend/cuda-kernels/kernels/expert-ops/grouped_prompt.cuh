@@ -191,9 +191,9 @@ struct PromptTile {
     int live;
 };
 
-__device__ __forceinline__ bool prompt_tile(
-    const int* meta, int experts, int max_tiles, int tile_pairs, PromptTile& tile) {
-    const int index = static_cast<int>(blockIdx.y);
+// Fill `tile` from entry `index` of the table; false when it is past the tiles in use or empty.
+__device__ __forceinline__ bool prompt_tile_at(
+    const int* meta, int experts, int max_tiles, int tile_pairs, int index, PromptTile& tile) {
     if (index >= meta[0]) {
         return false;
     }
@@ -203,6 +203,12 @@ __device__ __forceinline__ bool prompt_tile(
     const int end = meta[1 + tile.expert + 1];
     tile.live = end - tile.start < tile_pairs ? end - tile.start : tile_pairs;
     return tile.live > 0;
+}
+
+// `prompt_tile_at` for the tile on `blockIdx.y`.
+__device__ __forceinline__ bool prompt_tile(
+    const int* meta, int experts, int max_tiles, int tile_pairs, PromptTile& tile) {
+    return prompt_tile_at(meta, experts, max_tiles, tile_pairs, static_cast<int>(blockIdx.y), tile);
 }
 
 // Run the K loop of one tile: `MATS` matrices against the tile's gathered inputs.

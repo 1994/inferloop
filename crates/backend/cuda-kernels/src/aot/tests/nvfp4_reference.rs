@@ -1,5 +1,5 @@
-//! An independent scalar NVFP4 KV row codec: the bytes and values the attention kernels must
-//! produce and read.
+//! An independent scalar NVFP4 codec: the KV rows the attention kernels must produce and read,
+//! and the activation rows the W4A4 prompt expert kernels multiply.
 
 use std::cmp::Ordering;
 
@@ -15,6 +15,8 @@ const E4M3_MANTISSA_STEPS: f32 = 8.0;
 const E4M3_BIAS: i32 = 7;
 /// Non-negative finite E4M3 codes; 0x7F is NaN.
 const E4M3_FINITE_CODES: u8 = 0x7F;
+/// Largest E2M1 magnitude.
+const E2M1_MAX: f32 = 6.0;
 
 /// Bytes of one row of `dim` values.
 pub const fn row_bytes(dim: usize) -> usize {
@@ -127,4 +129,39 @@ pub fn round_trip(rows: &[f32], dim: usize, global: f32) -> Vec<f32> {
     rows.chunks_exact(dim)
         .flat_map(|row| decode_row(&encode_row(row, global), dim, global))
         .collect()
+}
+
+/// The values the W4A4 prompt expert kernels multiply for one activation row, as
+/// `expert_quantize_nvfp4_rows` encodes it: the row's absolute maximum maps to the largest code
+/// under the largest group scale, each 16 values share an E4M3 scale, and each value is the
+/// nearest E2M1 code times its group scale times the row scale. The F32 steps follow the kernel's.
+pub fn w4a4_row(row: &[f32]) -> Vec<f64> {
+    let amax = row.iter().fold(0.0f32, |max, value| max.max(value.abs()));
+    let global = if amax > 0.0 {
+        E2M1_MAX * E4M3_MAX / amax
+    } else {
+        1.0
+    };
+    let row_scale = f64::from(1.0 / global);
+    let mut values = Vec::with_capacity(row.len());
+    for group in row.chunks(BLOCK) {
+        let group_max = group.iter().fold(0.0f32, |max, value| max.max(value.abs()));
+        let scale = e4m3_round((group_max * (global / E2M1_MAX)).min(E4M3_MAX));
+        for &value in group {
+            let normalized = if scale == 0.0 {
+                0.0
+            } else {
+                value * (global / scale)
+            };
+            let code = e2m1_code(normalized.clamp(-E2M1_MAX, E2M1_MAX));
+            let magnitude = f64::from(GRID[usize::from(code & !SIGN)]);
+            let signed = if code & SIGN == 0 {
+                magnitude
+            } else {
+                -magnitude
+            };
+            values.push(signed * f64::from(scale) * row_scale);
+        }
+    }
+    values
 }

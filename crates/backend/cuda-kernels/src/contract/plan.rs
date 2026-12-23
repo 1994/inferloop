@@ -161,6 +161,12 @@ pub struct ExpertPlan {
     pub routed_input: bool,
 }
 
+/// Bytes of one scratch element.
+const ELEMENT_BYTES: usize = 4;
+/// Byte alignment of each part of an NVFP4 input encoding: whole 16-byte `cp.async` copies.
+const FP4_PART_ALIGN: usize = 16;
+/// Columns sharing one E4M3 scale in an NVFP4 encoding.
+const NVFP4_GROUP_COLUMNS: usize = 16;
 /// Pairs one narrow sorted-route tile holds (`PROMPT_NARROW_PAIRS`): one `m16n8k16` column tile.
 const NARROW_ROUTE_PAIRS: usize = 8;
 /// Pairs one wide sorted-route tile holds (`PROMPT_TILE_PAIRS`): two warps of two column tiles.
@@ -206,13 +212,64 @@ impl ExpertPlan {
             .checked_add(pairs)
     }
 
-    /// Elements (4 bytes each) a prompt-width fused expert run keeps at the front of its scratch
-    /// for its sorted route table of `tokens` routed tokens, whichever tile it sorts into: the
-    /// narrow table, which has the most tiles. `None` on overflow.
+    /// Elements (4 bytes each) a prompt-width fused expert run of `tokens` routed tokens needs in
+    /// its scratch, whichever tile it sorts into: the narrow table, which has the most tiles, or
+    /// the wide table followed by the NVFP4 encoding of the input
+    /// ([`Self::wide_fp4_elements`]). `None` on overflow.
     #[must_use]
     pub fn sorted_routes_elements(&self, tokens: usize) -> Option<usize> {
-        self.sorted_routes_elements_in(tokens, RouteTile::Narrow)
+        Some(
+            self.sorted_routes_elements_in(tokens, RouteTile::Narrow)?
+                .max(self.wide_fp4_elements(tokens)?),
+        )
     }
+
+    /// Elements (4 bytes each) of a wide sorted table of `tokens` routed tokens followed by the
+    /// NVFP4 encoding of its input rows (one per pair when `routed_input`, else one per token):
+    /// E2M1 codes, an E4M3 scale per 16 columns and an F32 scale per row, each part starting on
+    /// a 16-byte boundary. `None` on overflow.
+    #[must_use]
+    pub fn wide_fp4_elements(&self, tokens: usize) -> Option<usize> {
+        Some(self.wide_fp4_layout(tokens)?.end)
+    }
+
+    /// Element offsets of the NVFP4 input encoding after a wide table of `tokens` routed tokens.
+    /// `None` on overflow.
+    #[must_use]
+    pub fn wide_fp4_layout(&self, tokens: usize) -> Option<Fp4InputLayout> {
+        let rows = if self.routed_input {
+            tokens.checked_mul(self.active)?
+        } else {
+            tokens
+        };
+        let elements = rows.checked_mul(self.input)?;
+        let part =
+            |bytes: usize| Some(bytes.checked_next_multiple_of(FP4_PART_ALIGN)? / ELEMENT_BYTES);
+        let codes = self
+            .sorted_routes_elements_in(tokens, RouteTile::Wide)?
+            .checked_next_multiple_of(FP4_PART_ALIGN / ELEMENT_BYTES)?;
+        let scales = codes.checked_add(part(elements / 2)?)?;
+        let row_scales = scales.checked_add(part(elements / NVFP4_GROUP_COLUMNS)?)?;
+        let end = row_scales.checked_add(part(rows.checked_mul(ELEMENT_BYTES)?)?)?;
+        Some(Fp4InputLayout {
+            codes,
+            scales,
+            row_scales,
+            end,
+        })
+    }
+}
+
+/// Where a wide table's NVFP4 input encoding sits in prompt expert scratch.
+///
+/// Offsets count 4-byte elements: the starts of the E2M1 codes, the E4M3 group scales and the
+/// F32 row scales, and the end of the encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fp4InputLayout {
+    pub codes: usize,
+    pub scales: usize,
+    pub row_scales: usize,
+    pub end: usize,
 }
 
 /// Greedy selection over `rows` rows of `vocabulary` logits, split into `blocks` of `tile`.
