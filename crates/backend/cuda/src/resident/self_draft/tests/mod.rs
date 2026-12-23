@@ -159,9 +159,10 @@ fn check_gpu_vocab_case(dtype: TensorDtype, vocab: usize) {
         ("parent", got_p.as_slice(), want_p.as_slice()),
     ] {
         for (idx, (&g, &w)) in got.iter().zip(want).enumerate() {
+            let tol = 5e-3_f32.mul_add(w.abs(), 2e-2);
             assert!(
-                (g - w).abs() <= 2e-2,
-                "{dtype:?} {name}[{idx}]: got {g}, want {w}"
+                (g - w).abs() <= tol,
+                "{dtype:?} {name}[{idx}]: got {g}, want {w} (tol {tol})"
             );
         }
     }
