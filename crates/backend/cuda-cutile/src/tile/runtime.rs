@@ -485,6 +485,15 @@ impl Device {
         Staging::new(&self.stream, elements, depth)
     }
 
+    /// Wait for the device and return finished transfers' memory to the pool. The pool keeps it:
+    /// its bindings offer no trim, so only [`Self::pool_reclaimable_bytes`] shows the memory.
+    /// # Errors
+    /// Returns device failures.
+    pub fn release_unused(&self) -> Result<()> {
+        self.synchronize()?;
+        self.reap()
+    }
+
     /// Release what finished transfers retained, without waiting; a fence or synchronization of
     /// this stream beforehand makes that everything enqueued until then.
     /// # Errors

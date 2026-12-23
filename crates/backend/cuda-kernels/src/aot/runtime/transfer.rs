@@ -266,6 +266,14 @@ pub(super) fn enqueue<R>(
     tracked.and(result)
 }
 
+/// Whether operands are still held for batches not yet seen to finish.
+pub(super) fn pending(inflight: &Mutex<Inflight>) -> Result<bool> {
+    inflight
+        .lock()
+        .map(|inflight| !inflight.batches.is_empty())
+        .map_err(|_| Error::invariant("transfer queue poisoned"))
+}
+
 /// Drop the owners of every batch `device`'s stream has passed.
 pub(super) fn reap(inflight: &Mutex<Inflight>) -> Result<()> {
     inflight

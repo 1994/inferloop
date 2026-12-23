@@ -12,7 +12,7 @@ use crate::contract::buffer::{Bf16, Buffer, F16, Fp4Pair, Fp8, Owner, Width};
 use crate::contract::recording::{Foreign, Recording};
 use crate::contract::target::Arch;
 use completion::{Submitted, enqueue_graph};
-use infer_core::{Error, Result};
+use infer_core::{Error, ErrorCode, Result};
 use std::any::Any;
 use std::ffi::c_void;
 use std::future::{Future, ready};
@@ -369,7 +369,7 @@ impl Device {
             .checked_mul(size_of::<T>())
             .ok_or_else(|| Error::invalid("allocation size overflow"))?;
         // A zero-length allocation still names an address, as the cuTile build's does.
-        let memory = self.driver.alloc(bytes.max(1))?;
+        let memory = self.reserve(bytes, driver::Device::alloc)?;
         Ok(Allocation::whole(memory, self.ordinal, len))
     }
 
@@ -395,7 +395,7 @@ impl Device {
         let bytes = len
             .checked_mul(size_of::<T>())
             .ok_or_else(|| Error::invalid("allocation size overflow"))?;
-        let memory = self.driver.alloc_ordered(bytes.max(1))?;
+        let memory = self.reserve(bytes, driver::Device::alloc_ordered)?;
         let allocation = Allocation::whole(memory, self.ordinal, len);
         self.zero(&allocation)?;
         Ok(allocation)
@@ -581,6 +581,34 @@ impl Device {
     /// Returns what `work` returns, or a device failure.
     pub fn enqueue<R>(&self, work: impl FnOnce(&Transfers<'_>) -> Result<R>) -> Result<R> {
         transfer::enqueue(&self.inflight, self, work)
+    }
+
+    /// Allocate at least one byte with `alloc`. A refusal is retried once after waiting for the
+    /// transfers whose operands were dropped but are still held for them.
+    fn reserve(
+        &self,
+        bytes: usize,
+        alloc: impl Fn(&driver::Device, usize) -> Result<driver::Buffer>,
+    ) -> Result<driver::Buffer> {
+        let bytes = bytes.max(1);
+        match alloc(&self.driver, bytes) {
+            Err(error)
+                if error.code == ErrorCode::Capacity && transfer::pending(&self.inflight)? =>
+            {
+                self.drain_stream()?;
+                alloc(&self.driver, bytes)
+            }
+            outcome => outcome,
+        }
+    }
+
+    /// Return memory no allocation uses to the driver, for callers that allocate outside this
+    /// runtime, such as graph instantiation and vendor libraries. Waits for the device.
+    /// # Errors
+    /// Returns device failures.
+    pub fn release_unused(&self) -> Result<()> {
+        self.drain_stream()?;
+        self.driver.release_unused()
     }
 
     /// Release any transfer owners whose stream batch has already completed.

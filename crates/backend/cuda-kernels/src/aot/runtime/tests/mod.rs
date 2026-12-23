@@ -484,3 +484,53 @@ fn ordinary_allocations_get_memory_dropped_in_stream_order() -> Result<()> {
     assert_eq!(memory.len(), most);
     Ok(())
 }
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn memory_dropped_on_a_busy_device_counts_as_available_at_once() -> Result<()> {
+    let (device, _) = Device::open(0)?;
+    let memory = device.zeros_ordered::<u8>(PARKED_ELEMENTS)?;
+    let before = device.pool_reclaimable_bytes()?;
+    let release = hold(&device)?;
+    drop(memory);
+    let after = device.pool_reclaimable_bytes()?;
+    drop(release);
+    assert!(
+        after >= before + PARKED_ELEMENTS as u64,
+        "{before} reclaimable bytes became {after}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn stream_ordered_memory_keeps_out_of_a_capture() -> Result<()> {
+    let (device, _) = Device::open(0)?;
+    let memory = device.zeros_ordered::<u8>(PARKED_ELEMENTS)?;
+    let before = device.pool_reclaimable_bytes()?;
+    let mut refused = false;
+    // Capturing succeeds only if neither the drop nor the refused allocation touches the stream.
+    let graph = device.capture(|_| {
+        drop(memory);
+        refused = device.zeros_ordered::<u8>(PARKED_ELEMENTS).is_err();
+        Ok(())
+    })?;
+    assert!(refused, "allocated in stream order during a capture");
+    assert!(
+        device.pool_reclaimable_bytes()? >= before + PARKED_ELEMENTS as u64,
+        "memory dropped during the capture was not freed after it"
+    );
+    device.submit(&graph)?;
+    device.drain_stream()
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn releasing_unused_memory_returns_it_to_the_driver() -> Result<()> {
+    let (device, _) = Device::open(0)?;
+    drop(device.zeros_ordered::<u8>(PARKED_ELEMENTS)?);
+    assert!(device.pool_reclaimable_bytes()? >= PARKED_ELEMENTS as u64);
+    device.release_unused()?;
+    assert_eq!(device.pool_reclaimable_bytes()?, 0);
+    Ok(())
+}

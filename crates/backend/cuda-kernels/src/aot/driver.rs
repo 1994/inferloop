@@ -468,6 +468,8 @@ impl Device {
         // SAFETY: the stream entered capture mode above; `graph` is writable.
         let status = unsafe { (session.driver.end_capture)(session.stream, &raw mut graph) };
         drop(capturing);
+        // Buffers dropped during the capture could not be freed on a capturing stream.
+        session.free_deferred();
         // A failed capture may still return a graph; `Graph` owns and destroys it either way.
         let mut owned = Graph {
             session: Arc::clone(session),
@@ -495,9 +497,8 @@ impl Device {
             unsafe { (self.session.driver.mem_alloc)(&raw mut pointer, bytes) }
         };
         let mut status = allocate();
-        if status == CUDA_ERROR_OUT_OF_MEMORY {
-            // Memory dropped by stream-ordered buffers still belongs to their pool.
-            self.session.release_unused()?;
+        if status == CUDA_ERROR_OUT_OF_MEMORY && self.session.release_unused()? {
+            // Memory dropped by stream-ordered buffers belonged to their pool until now.
             status = allocate();
         }
         self.session.driver.check(status)?;
@@ -748,7 +749,14 @@ impl Device {
         let bytes = bytes.max(1);
         // SAFETY: `pointer` is writable and the context is current; ownership moves into `Pinned`.
         let status = unsafe { (self.session.driver.mem_alloc_host)(&raw mut pointer, bytes) };
-        self.session.driver.check(status)?;
+        self.session.driver.check(status).map_err(|error| {
+            // Whatever the driver reports, such as an operating system limit on locked memory,
+            // the host has no room for the pages; the device is fine.
+            Error::new(
+                ErrorCode::Capacity,
+                format!("cannot page-lock {bytes} bytes of host memory: {error}"),
+            )
+        })?;
         // SAFETY: the driver just allocated `bytes` writable host bytes at `pointer`.
         unsafe { ptr::write_bytes(pointer.cast::<u8>(), 0, bytes) };
         Ok(Pinned {
@@ -936,11 +944,8 @@ impl Buffer {
 impl Drop for Buffer {
     fn drop(&mut self) {
         if self.ordered {
-            if self.free_in_order().is_ok() {
-                return;
-            }
-            // A refused free leaves the memory allocated, so it is freed below.
-            let _ = self.session.synchronize_bulk();
+            self.free_in_order();
+            return;
         }
         // A queued launch may still read this allocation, so drain before freeing.
         let _ = self.session.synchronize();
@@ -1293,9 +1298,11 @@ impl Pinned {
 
 impl Drop for Pinned {
     fn drop(&mut self) {
-        // A queued copy may still use this memory, so drain both streams before freeing.
-        let _ = self.session.synchronize();
-        let _ = self.session.synchronize_bulk();
+        // A queued copy may still use this memory, so drain both streams before freeing. On a
+        // failed device it leaks instead: the device may still write to it.
+        if self.session.synchronize().is_err() || self.session.synchronize_bulk().is_err() {
+            return;
+        }
         // SAFETY: the memory was allocated by this object and is freed once.
         let _ = unsafe { (self.session.driver.mem_free_host)(self.pointer) };
     }

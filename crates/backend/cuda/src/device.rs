@@ -644,18 +644,15 @@ impl CudaDevice {
         self.runtime.pool_reclaimable_bytes()
     }
 
-    // cuda-async frees tensors on a separate deallocator stream. Join it before
-    // using driver free-memory queries to admit allocations after cache eviction.
+    /// Wait for the device and hand memory no allocation uses back to the driver, so that free
+    /// memory can be queried and used by allocations the runtime does not make itself: graph
+    /// instantiation, module loading and vendor libraries.
+    ///
+    /// # Errors
+    /// Returns a driver error when the device context cannot be bound or synchronized.
     pub(crate) fn reclaim_barrier(&self) -> Result<()> {
         self.runtime.bind_to_thread()?;
-        // Tensors come from the device memory pool, and a block returned to the pool keeps
-        // counting as used in `cuMemGetInfo` until the driver trims it. Neither raising the
-        // release threshold nor `cuMemPoolTrimTo` (unbound in cuda-bindings 0.4) gets the memory
-        // back in time, so a failed slot-pool attempt is only visible through
-        // `pool_reclaimable_bytes`; nothing here pretends to make the query honest.
-        self.runtime.synchronize()?;
-        // Memory finished transfers retained returns to the pool before the next query.
-        self.runtime.reap()
+        self.runtime.release_unused()
     }
 
     /// Waits until all work queued on the device has completed.

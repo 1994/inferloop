@@ -101,7 +101,7 @@ pub struct Packer<'a> {
 
 impl Packer<'_> {
     /// Queue a copy of `source` into host RAM, after the work already on its stream. `source` may
-    /// be dropped at once.
+    /// be dropped at once; if it is kept, it must not be written again until the copy has run.
     /// # Errors
     /// Fails when the host cannot pin another block or the driver refuses a copy.
     pub fn park<T: DType>(&mut self, source: &Allocation<T>) -> Result<Parked<T>> {
@@ -143,7 +143,7 @@ impl<T: DType> Parked<T> {
     /// Fails when the device has no room, is not the shelf's, or the driver refuses a copy.
     pub fn restore(&self, device: &Device) -> Result<Allocation<T>> {
         let bytes = self.len * size_of::<T>();
-        let memory = device.driver.alloc_ordered(bytes.max(1))?;
+        let memory = device.reserve(bytes, driver::Device::alloc_ordered)?;
         let mut done = 0;
         for part in &self.parts {
             device.driver.bulk_write(
