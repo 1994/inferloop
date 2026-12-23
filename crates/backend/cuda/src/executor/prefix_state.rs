@@ -1,11 +1,14 @@
 //! Prefix snapshots preserve head-major KV strides and whole recurrent state.
 use crate::constants::KV_CACHE_RANK;
 use crate::device::asynchronous::block_on;
-use crate::kernel_source::runtime::{bf16, f8e4m3fn, f16};
+use crate::kernel_source::runtime::{
+    Allocation, DType, Device as Runtime, Packer, Parked, bf16, f8e4m3fn, f16,
+};
 use crate::{
     device::CudaDevice,
     resident::{
         DeviceProgram, SharedPagedKv, attention_states,
+        block_draft::{HostRingSnapshot, RingSnapshot},
         narrow_kv::{KvLayout, KvState, KvStore, NarrowCaches, NarrowState},
         positional_states,
         shaped::{Shaped, StateTensor},
@@ -90,15 +93,11 @@ impl ProgramSnapshot {
                         (index == 1).then(|| sparse.get(id).copied()).flatten(),
                         covered,
                     )?;
-                    let len = shape.iter().product::<usize>();
                     let copy = match tensor {
-                        StateTensor::F32(_) => {
-                            Shaped::new(device.tile().zeroed::<f32>(len).await?, shape)?.into()
+                        StateTensor::F32(_) => Shaped::<f32>::zeros_ordered(device, shape)?.into(),
+                        StateTensor::Bf16(_) => {
+                            StateTensor::Bf16(Shaped::zeros_ordered(device, shape)?)
                         }
-                        StateTensor::Bf16(_) => StateTensor::Bf16(Shaped::new(
-                            device.tile().zeroed::<bf16>(len).await?,
-                            shape,
-                        )?),
                     };
                     bytes = bytes
                         .checked_add(copy.bytes())
@@ -117,10 +116,18 @@ impl ProgramSnapshot {
                     ..source.layout()
                 };
                 let state = match source {
-                    NarrowState::Fp8(_) => NarrowState::Fp8(zeroed(device, layout).await?),
-                    NarrowState::F16(_) => NarrowState::F16(zeroed(device, layout).await?),
-                    NarrowState::Bf16(_) => NarrowState::Bf16(zeroed(device, layout).await?),
-                    NarrowState::NvFp4(_) => NarrowState::NvFp4(zeroed(device, layout).await?),
+                    NarrowState::Fp8(_) => {
+                        NarrowState::Fp8(KvState::zeros_ordered(device, layout)?)
+                    }
+                    NarrowState::F16(_) => {
+                        NarrowState::F16(KvState::zeros_ordered(device, layout)?)
+                    }
+                    NarrowState::Bf16(_) => {
+                        NarrowState::Bf16(KvState::zeros_ordered(device, layout)?)
+                    }
+                    NarrowState::NvFp4(_) => {
+                        NarrowState::NvFp4(KvState::zeros_ordered(device, layout)?)
+                    }
                 };
                 bytes = bytes
                     .checked_add(state.bytes())
@@ -353,17 +360,6 @@ async fn copy_state(
     Ok(())
 }
 
-/// Zeroed caches of `layout`, allocated on the device stream.
-async fn zeroed<T: KvStore>(device: &CudaDevice, layout: KvLayout) -> Result<KvState<T>> {
-    let len = layout.stored_len(T::ENCODING)?;
-    let allocate = async || device.tile().zeroed::<T>(len).await;
-    Ok(KvState {
-        keys: allocate().await?,
-        values: allocate().await?,
-        layout,
-    })
-}
-
 /// Copy the first `covered` positions of a narrow cache; a failed enqueue fences first, since
 /// earlier copies of the batch may still be running.
 pub(super) async fn copy_kv(
@@ -380,14 +376,14 @@ pub(super) async fn copy_kv(
 }
 
 impl ProgramSnapshot {
-    /// Demote a device snapshot into host RAM. When `self.pages` is set, the caller supplies the
+    /// Copy a device snapshot into host RAM through `sink`. When `self.pages` is set, the caller supplies the
     /// gathered `published_kv` from the owning slot pool; otherwise `Ok(None)` opts out cleanly.
     ///
     /// # Errors
-    /// Propagates device-to-host readback failures.
+    /// Propagates host allocation and device-to-host copy failures.
     pub(super) fn to_host(
         &self,
-        device: &CudaDevice,
+        sink: &mut HostSink<'_>,
         published_kv: Option<&SharedPagedKv>,
     ) -> Result<Option<HostProgramSnapshot>> {
         let (narrow_source, published_sparse) = if self.pages {
@@ -398,7 +394,6 @@ impl ProgramSnapshot {
         } else {
             (&self.fp8, None)
         };
-        let runtime = device.runtime();
         let mut states = BTreeMap::new();
         let mut extra_sparse_bytes = 0_u64;
         for (id, tensors) in &self.states {
@@ -406,11 +401,11 @@ impl ProgramSnapshot {
             for tensor in tensors {
                 let host = match tensor {
                     StateTensor::F32(shaped) => HostStateTensor::F32 {
-                        data: runtime.read(shaped.memory())?,
+                        data: sink.take(shaped.memory())?,
                         dims: shaped.dims().to_vec(),
                     },
                     StateTensor::Bf16(shaped) => HostStateTensor::Bf16 {
-                        data: runtime.read(shaped.memory())?,
+                        data: sink.take(shaped.memory())?,
                         dims: shaped.dims().to_vec(),
                     },
                 };
@@ -420,7 +415,7 @@ impl ProgramSnapshot {
                 extra_sparse_bytes = extra_sparse_bytes.saturating_add(pool.bytes());
                 let shaped = pool.bf16()?;
                 host_tensors.push(HostStateTensor::Bf16 {
-                    data: runtime.read(shaped.memory())?,
+                    data: sink.take(shaped.memory())?,
                     dims: shaped.dims().to_vec(),
                 });
             }
@@ -432,23 +427,23 @@ impl ProgramSnapshot {
             narrow_bytes = narrow_bytes.saturating_add(narrow.bytes());
             let host = match narrow {
                 NarrowState::Fp8(kv) => HostNarrowState::Fp8 {
-                    keys: runtime.read(&kv.keys)?,
-                    values: runtime.read(&kv.values)?,
+                    keys: sink.take(&kv.keys)?,
+                    values: sink.take(&kv.values)?,
                     layout: kv.layout,
                 },
                 NarrowState::F16(kv) => HostNarrowState::F16 {
-                    keys: runtime.read(&kv.keys)?,
-                    values: runtime.read(&kv.values)?,
+                    keys: sink.take(&kv.keys)?,
+                    values: sink.take(&kv.values)?,
                     layout: kv.layout,
                 },
                 NarrowState::Bf16(kv) => HostNarrowState::Bf16 {
-                    keys: runtime.read(&kv.keys)?,
-                    values: runtime.read(&kv.values)?,
+                    keys: sink.take(&kv.keys)?,
+                    values: sink.take(&kv.values)?,
                     layout: kv.layout,
                 },
                 NarrowState::NvFp4(kv) => HostNarrowState::NvFp4 {
-                    keys: runtime.read(&kv.keys)?,
-                    values: runtime.read(&kv.values)?,
+                    keys: sink.take(&kv.keys)?,
+                    values: sink.take(&kv.values)?,
                     layout: kv.layout,
                 },
             };
@@ -472,30 +467,91 @@ impl ProgramSnapshot {
     }
 }
 
+/// Where a device snapshot's tensors go on the host.
+pub(super) enum HostSink<'a> {
+    /// Vectors the host can read, for checkpoints. Waits for every copy.
+    Readable(&'a Runtime),
+    /// Pinned blocks only the device reads back, for the cold prefix tier. Waits for nothing.
+    Parked(Packer<'a>),
+}
+
+impl HostSink<'_> {
+    fn take<T: DType>(&mut self, source: &Allocation<T>) -> Result<HostData<T>> {
+        match self {
+            Self::Readable(runtime) => runtime.read(source).map(HostData::Readable),
+            Self::Parked(packer) => packer.park(source).map(HostData::Parked),
+        }
+    }
+
+    /// Park a block-draft ring; checkpoints never hold one.
+    /// # Errors
+    /// Rejects a readable sink and propagates copy failures.
+    pub(super) fn park_ring(&mut self, ring: &RingSnapshot) -> Result<HostRingSnapshot> {
+        match self {
+            Self::Readable(_) => Err(Error::invariant("block-draft ring in a readable sink")),
+            Self::Parked(packer) => ring.to_host(packer),
+        }
+    }
+}
+
+/// One tensor's contents on the host; see [`HostSink`].
+enum HostData<T> {
+    Readable(Vec<T>),
+    Parked(Parked<T>),
+}
+
+impl<T: DType> HostData<T> {
+    fn to_device(&self, runtime: &Runtime) -> Result<Allocation<T>> {
+        match self {
+            Self::Readable(values) => runtime.upload(values.clone()),
+            Self::Parked(parked) => parked.restore(runtime),
+        }
+    }
+
+    fn readable(&self) -> Result<&[T]> {
+        match self {
+            Self::Readable(values) => Ok(values),
+            Self::Parked(_) => Err(Error::invariant("host read of a parked snapshot")),
+        }
+    }
+}
+
+impl<T> From<Vec<T>> for HostData<T> {
+    fn from(values: Vec<T>) -> Self {
+        Self::Readable(values)
+    }
+}
+
 enum HostStateTensor {
-    F32 { data: Vec<f32>, dims: Vec<usize> },
-    Bf16 { data: Vec<bf16>, dims: Vec<usize> },
+    F32 {
+        data: HostData<f32>,
+        dims: Vec<usize>,
+    },
+    Bf16 {
+        data: HostData<bf16>,
+        dims: Vec<usize>,
+    },
 }
 
 enum HostNarrowState {
     Fp8 {
-        keys: Vec<f8e4m3fn>,
-        values: Vec<f8e4m3fn>,
+        keys: HostData<f8e4m3fn>,
+        values: HostData<f8e4m3fn>,
         layout: KvLayout,
     },
     F16 {
-        keys: Vec<f16>,
-        values: Vec<f16>,
+        keys: HostData<f16>,
+        values: HostData<f16>,
         layout: KvLayout,
     },
     Bf16 {
-        keys: Vec<bf16>,
-        values: Vec<bf16>,
+        keys: HostData<bf16>,
+        values: HostData<bf16>,
         layout: KvLayout,
     },
     NvFp4 {
-        keys: Vec<u8>,
-        values: Vec<u8>,
+        keys: HostData<u8>,
+        values: HostData<u8>,
         layout: KvLayout,
     },
 }
@@ -523,10 +579,10 @@ impl HostProgramSnapshot {
             for tensor in tensors {
                 let dev = match tensor {
                     HostStateTensor::F32 { data, dims } => {
-                        Shaped::new(runtime.upload(data.clone())?, dims.clone())?.into()
+                        Shaped::new(data.to_device(&runtime)?, dims.clone())?.into()
                     }
                     HostStateTensor::Bf16 { data, dims } => {
-                        StateTensor::Bf16(Shaped::new(runtime.upload(data.clone())?, dims.clone())?)
+                        StateTensor::Bf16(Shaped::new(data.to_device(&runtime)?, dims.clone())?)
                     }
                 };
                 dev_tensors.push(dev);
@@ -541,8 +597,8 @@ impl HostProgramSnapshot {
                     values,
                     layout,
                 } => NarrowState::Fp8(KvState {
-                    keys: runtime.upload(keys.clone())?,
-                    values: runtime.upload(values.clone())?,
+                    keys: keys.to_device(&runtime)?,
+                    values: values.to_device(&runtime)?,
                     layout: *layout,
                 }),
                 HostNarrowState::F16 {
@@ -550,8 +606,8 @@ impl HostProgramSnapshot {
                     values,
                     layout,
                 } => NarrowState::F16(KvState {
-                    keys: runtime.upload(keys.clone())?,
-                    values: runtime.upload(values.clone())?,
+                    keys: keys.to_device(&runtime)?,
+                    values: values.to_device(&runtime)?,
                     layout: *layout,
                 }),
                 HostNarrowState::Bf16 {
@@ -559,8 +615,8 @@ impl HostProgramSnapshot {
                     values,
                     layout,
                 } => NarrowState::Bf16(KvState {
-                    keys: runtime.upload(keys.clone())?,
-                    values: runtime.upload(values.clone())?,
+                    keys: keys.to_device(&runtime)?,
+                    values: values.to_device(&runtime)?,
                     layout: *layout,
                 }),
                 HostNarrowState::NvFp4 {
@@ -568,8 +624,8 @@ impl HostProgramSnapshot {
                     values,
                     layout,
                 } => NarrowState::NvFp4(KvState {
-                    keys: runtime.upload(keys.clone())?,
-                    values: runtime.upload(values.clone())?,
+                    keys: keys.to_device(&runtime)?,
+                    values: values.to_device(&runtime)?,
                     layout: *layout,
                 }),
             };
@@ -593,8 +649,8 @@ pub struct DraftSnapshot {
 }
 
 impl DraftSnapshot {
-    pub(super) fn to_host(&self, device: &CudaDevice) -> Result<Option<HostDraftSnapshot>> {
-        let Some(program) = self.program.to_host(device, None)? else {
+    pub(super) fn to_host(&self, sink: &mut HostSink<'_>) -> Result<Option<HostDraftSnapshot>> {
+        let Some(program) = self.program.to_host(sink, None)? else {
             return Ok(None);
         };
         Ok(Some(HostDraftSnapshot {
@@ -736,6 +792,7 @@ impl HostProgramSnapshot {
             for tensor in tensors {
                 let encoded = match tensor {
                     HostStateTensor::F32 { data, dims } => {
+                        let data = data.readable()?;
                         validate_f32_finite(
                             data,
                             ErrorCode::Backend,
@@ -748,6 +805,7 @@ impl HostProgramSnapshot {
                         }
                     }
                     HostStateTensor::Bf16 { data, dims } => {
+                        let data = data.readable()?;
                         validate_dims(dims, data.len())?;
                         SerializedStateTensor::Bf16 {
                             bits: data.iter().copied().map(bf16::to_bits).collect(),
@@ -767,8 +825,8 @@ impl HostProgramSnapshot {
                     values,
                     layout,
                 } => SerializedNarrowState::Fp8 {
-                    keys: keys.iter().map(|v| v.0).collect(),
-                    values: values.iter().map(|v| v.0).collect(),
+                    keys: keys.readable()?.iter().map(|v| v.0).collect(),
+                    values: values.readable()?.iter().map(|v| v.0).collect(),
                     layout: SerializedKvLayout::from_layout(*layout),
                 },
                 HostNarrowState::F16 {
@@ -776,8 +834,13 @@ impl HostProgramSnapshot {
                     values,
                     layout,
                 } => SerializedNarrowState::F16 {
-                    keys: keys.iter().copied().map(f16::to_bits).collect(),
-                    values: values.iter().copied().map(f16::to_bits).collect(),
+                    keys: keys.readable()?.iter().copied().map(f16::to_bits).collect(),
+                    values: values
+                        .readable()?
+                        .iter()
+                        .copied()
+                        .map(f16::to_bits)
+                        .collect(),
                     layout: SerializedKvLayout::from_layout(*layout),
                 },
                 HostNarrowState::Bf16 {
@@ -785,8 +848,18 @@ impl HostProgramSnapshot {
                     values,
                     layout,
                 } => SerializedNarrowState::Bf16 {
-                    keys: keys.iter().copied().map(bf16::to_bits).collect(),
-                    values: values.iter().copied().map(bf16::to_bits).collect(),
+                    keys: keys
+                        .readable()?
+                        .iter()
+                        .copied()
+                        .map(bf16::to_bits)
+                        .collect(),
+                    values: values
+                        .readable()?
+                        .iter()
+                        .copied()
+                        .map(bf16::to_bits)
+                        .collect(),
                     layout: SerializedKvLayout::from_layout(*layout),
                 },
                 HostNarrowState::NvFp4 {
@@ -794,8 +867,8 @@ impl HostProgramSnapshot {
                     values,
                     layout,
                 } => SerializedNarrowState::NvFp4 {
-                    keys: keys.clone(),
-                    values: values.clone(),
+                    keys: keys.readable()?.to_vec(),
+                    values: values.readable()?.to_vec(),
                     layout: SerializedKvLayout::from_layout(*layout),
                 },
             };
@@ -833,7 +906,7 @@ impl HostProgramSnapshot {
                             .ok_or_else(|| Error::invalid("checkpoint byte count overflow"))?;
                         (
                             HostStateTensor::F32 {
-                                data,
+                                data: data.into(),
                                 dims: dims.clone(),
                             },
                             len_bytes,
@@ -847,7 +920,7 @@ impl HostProgramSnapshot {
                             .ok_or_else(|| Error::invalid("checkpoint byte count overflow"))?;
                         (
                             HostStateTensor::Bf16 {
-                                data,
+                                data: data.into(),
                                 dims: dims.clone(),
                             },
                             len_bytes,
@@ -894,8 +967,18 @@ fn decode_narrow(narrow: &SerializedNarrowState) -> Result<(HostNarrowState, u64
                 .ok_or_else(|| Error::invalid("checkpoint byte count overflow"))?;
             Ok((
                 HostNarrowState::Fp8 {
-                    keys: keys.iter().copied().map(f8e4m3fn).collect(),
-                    values: values.iter().copied().map(f8e4m3fn).collect(),
+                    keys: keys
+                        .iter()
+                        .copied()
+                        .map(f8e4m3fn)
+                        .collect::<Vec<_>>()
+                        .into(),
+                    values: values
+                        .iter()
+                        .copied()
+                        .map(f8e4m3fn)
+                        .collect::<Vec<_>>()
+                        .into(),
                     layout,
                 },
                 pair_bytes,
@@ -913,8 +996,18 @@ fn decode_narrow(narrow: &SerializedNarrowState) -> Result<(HostNarrowState, u64
                 .ok_or_else(|| Error::invalid("checkpoint byte count overflow"))?;
             Ok((
                 HostNarrowState::F16 {
-                    keys: keys.iter().copied().map(f16::from_bits).collect(),
-                    values: values.iter().copied().map(f16::from_bits).collect(),
+                    keys: keys
+                        .iter()
+                        .copied()
+                        .map(f16::from_bits)
+                        .collect::<Vec<_>>()
+                        .into(),
+                    values: values
+                        .iter()
+                        .copied()
+                        .map(f16::from_bits)
+                        .collect::<Vec<_>>()
+                        .into(),
                     layout,
                 },
                 pair_bytes,
@@ -932,8 +1025,18 @@ fn decode_narrow(narrow: &SerializedNarrowState) -> Result<(HostNarrowState, u64
                 .ok_or_else(|| Error::invalid("checkpoint byte count overflow"))?;
             Ok((
                 HostNarrowState::Bf16 {
-                    keys: keys.iter().copied().map(bf16::from_bits).collect(),
-                    values: values.iter().copied().map(bf16::from_bits).collect(),
+                    keys: keys
+                        .iter()
+                        .copied()
+                        .map(bf16::from_bits)
+                        .collect::<Vec<_>>()
+                        .into(),
+                    values: values
+                        .iter()
+                        .copied()
+                        .map(bf16::from_bits)
+                        .collect::<Vec<_>>()
+                        .into(),
                     layout,
                 },
                 pair_bytes,
@@ -951,8 +1054,8 @@ fn decode_narrow(narrow: &SerializedNarrowState) -> Result<(HostNarrowState, u64
                 .ok_or_else(|| Error::invalid("checkpoint byte count overflow"))?;
             Ok((
                 HostNarrowState::NvFp4 {
-                    keys: keys.clone(),
-                    values: values.clone(),
+                    keys: keys.clone().into(),
+                    values: values.clone().into(),
                     layout,
                 },
                 pair_bytes,
@@ -969,11 +1072,11 @@ impl HostProgramSnapshot {
                 TensorId::ONE,
                 vec![
                     HostStateTensor::F32 {
-                        data: vec![1.0, -2.5, 0.0, 3.25],
+                        data: vec![1.0, -2.5, 0.0, 3.25].into(),
                         dims: vec![2, 2],
                     },
                     HostStateTensor::Bf16 {
-                        data: vec![bf16::from_f32(1.0), bf16::from_f32(-0.5)],
+                        data: vec![bf16::from_f32(1.0), bf16::from_f32(-0.5)].into(),
                         dims: vec![2],
                     },
                 ],
@@ -984,8 +1087,8 @@ impl HostProgramSnapshot {
                 (
                     TensorId::new(2).unwrap_or(TensorId::ONE),
                     HostNarrowState::Fp8 {
-                        keys: vec![f8e4m3fn(0x38), f8e4m3fn(0xc0)],
-                        values: vec![f8e4m3fn(0x40), f8e4m3fn(0x28)],
+                        keys: vec![f8e4m3fn(0x38), f8e4m3fn(0xc0)].into(),
+                        values: vec![f8e4m3fn(0x40), f8e4m3fn(0x28)].into(),
                         layout: KvLayout {
                             heads: 1,
                             rows: 1,
@@ -996,8 +1099,8 @@ impl HostProgramSnapshot {
                 (
                     TensorId::new(3).unwrap_or(TensorId::ONE),
                     HostNarrowState::F16 {
-                        keys: vec![f16::from_f32(0.5), f16::from_f32(-1.0)],
-                        values: vec![f16::from_f32(2.0), f16::from_f32(0.25)],
+                        keys: vec![f16::from_f32(0.5), f16::from_f32(-1.0)].into(),
+                        values: vec![f16::from_f32(2.0), f16::from_f32(0.25)].into(),
                         layout: KvLayout {
                             heads: 1,
                             rows: 1,
@@ -1008,8 +1111,8 @@ impl HostProgramSnapshot {
                 (
                     TensorId::new(4).unwrap_or(TensorId::ONE),
                     HostNarrowState::Bf16 {
-                        keys: vec![bf16::from_f32(0.5), bf16::from_f32(-1.5)],
-                        values: vec![bf16::from_f32(3.0), bf16::from_f32(0.125)],
+                        keys: vec![bf16::from_f32(0.5), bf16::from_f32(-1.5)].into(),
+                        values: vec![bf16::from_f32(3.0), bf16::from_f32(0.125)].into(),
                         layout: KvLayout {
                             heads: 1,
                             rows: 1,
@@ -1020,8 +1123,8 @@ impl HostProgramSnapshot {
                 (
                     TensorId::new(5).unwrap_or(TensorId::ONE),
                     HostNarrowState::NvFp4 {
-                        keys: vec![0_u8; 18],
-                        values: vec![1_u8; 18],
+                        keys: vec![0_u8; 18].into(),
+                        values: vec![1_u8; 18].into(),
                         layout: KvLayout {
                             heads: 1,
                             rows: 1,

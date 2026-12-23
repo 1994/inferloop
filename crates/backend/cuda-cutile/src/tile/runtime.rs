@@ -34,6 +34,7 @@ mod handles;
 mod info;
 mod launch;
 mod operation;
+mod parking;
 mod pointer;
 mod readback;
 mod staging;
@@ -56,6 +57,7 @@ pub use handles::{
 pub use info::{Attribute, driver_version};
 pub use launch::{Argument, KernelLaunch, LaunchSpec};
 pub use operation::{Operation, Pending};
+pub use parking::{HostShelf, Packer, Parked};
 pub use readback::{Copies, Flight, Pinned, Readback};
 pub use staging::Staging;
 pub use timing::{Samples, Timing};
@@ -405,6 +407,14 @@ impl Device {
             .sync_on(&self.stream)
             .map_err(|error| allocation_error(error, len.saturating_mul(size_of::<T>())))?;
         Allocation::adopt(Arc::new(tensor))
+    }
+
+    /// `len` zeroed elements for memory that comes and goes while requests run. This build's
+    /// allocations all come from the driver's stream-ordered pool.
+    /// # Errors
+    /// Reports a failed allocation.
+    pub fn zeros_ordered<T: DType>(&self, len: usize) -> Result<Allocation<T>> {
+        self.zeros(len)
     }
 
     /// A copy of `values`, complete when this returns.

@@ -408,3 +408,79 @@ fn dropping_an_unfinished_readback_waits_for_the_device() -> Result<()> {
     drop(pinned);
     Ok(())
 }
+
+/// Elements of a parked allocation that spans several host blocks and ends inside one.
+const PARKED_ELEMENTS: usize = 3 * 1024 * 1024 + 7;
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn parking_and_restoring_never_wait_for_a_busy_device() -> Result<()> {
+    let (device, _) = Device::open(0)?;
+    let shelf = HostShelf::new(&device);
+    let values: Vec<u32> = (0..).take(PARKED_ELEMENTS).collect();
+    let uploaded = device.upload(values.clone())?;
+    let small = device.upload(vec![5u32, 6, 7])?;
+    // The first use of a block pins it, so pin them all before timing.
+    let mut packer = shelf.pack();
+    drop((packer.park(&uploaded)?, packer.park(&small)?));
+    drop(packer);
+    let release = hold(&device)?;
+    let start = Instant::now();
+    let copy = device.zeros_ordered::<u32>(PARKED_ELEMENTS)?;
+    device.enqueue(|transfers| transfers.copy(copy.operand(), uploaded.operand()))?;
+    let mut packer = shelf.pack();
+    let parked = (packer.park(&copy)?, packer.park(&small)?);
+    drop((packer, copy));
+    let restored = (parked.0.restore(&device)?, parked.1.restore(&device)?);
+    drop(parked);
+    assert!(start.elapsed() < WAKE_LIMIT / 2, "a queued copy waited");
+    drop(release);
+    assert_eq!(device.read(&restored.0)?, values);
+    assert_eq!(device.read(&restored.1)?, [5, 6, 7]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn a_block_given_back_with_copies_queued_can_be_refilled() -> Result<()> {
+    let (device, _) = Device::open(0)?;
+    let shelf = HostShelf::new(&device);
+    let sources = [vec![1u32; 4], vec![2; 4], vec![3; 4]];
+    let uploaded = sources
+        .iter()
+        .map(|values| device.upload(values.clone()))
+        .collect::<Result<Vec<_>>>()?;
+    let release = hold(&device)?;
+    let mut restored = Vec::new();
+    for source in &uploaded {
+        // The block returns to the shelf before any copy of this round ran, and the next round
+        // takes it again.
+        let parked = shelf.pack().park(source)?;
+        restored.push(parked.restore(&device)?);
+    }
+    drop(release);
+    for (memory, values) in restored.iter().zip(&sources) {
+        assert_eq!(&device.read(memory)?, values);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn ordinary_allocations_get_memory_dropped_in_stream_order() -> Result<()> {
+    let (device, _) = Device::open(0)?;
+    let (free, _) = device.memory_info()?;
+    let most = usize::try_from(free / 4 * 3)
+        .map_err(|_| Error::invariant("free memory exceeds the address space"))?;
+    let before = device.pool_reclaimable_bytes()?;
+    drop(device.zeros_ordered::<u8>(most)?);
+    let unused = device.pool_reclaimable_bytes()? - before;
+    assert!(
+        unused >= most as u64,
+        "{unused} of {most} bytes reclaimable"
+    );
+    // Three quarters are still with the pool, so this fits only after taking them back.
+    let memory = device.zeros::<u8>(most)?;
+    assert_eq!(memory.len(), most);
+    Ok(())
+}

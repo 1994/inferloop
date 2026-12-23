@@ -1,6 +1,6 @@
 use super::super::prefix_state::*;
 use crate::device::asynchronous::block_on;
-use crate::kernel_source::runtime::{bf16, f8e4m3fn, f16};
+use crate::kernel_source::runtime::{HostShelf, bf16, f8e4m3fn, f16};
 use crate::resident::narrow_kv::NarrowElement;
 use crate::{
     device::CudaDevice,
@@ -159,8 +159,9 @@ fn bf16_prefix_snapshot_round_trips_through_device_and_host_tier() -> Result<()>
         bytes,
         pages: false,
     };
+    let shelf = HostShelf::new(device.tile());
     let host = snapshot
-        .to_host(&device, None)?
+        .to_host(&mut HostSink::Parked(shelf.pack()), None)?
         .expect("unpaged snapshot converts to host tier");
     assert_eq!(host.bytes, bytes);
     let restored = host.to_device(&device)?;

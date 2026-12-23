@@ -329,7 +329,7 @@ fn gather_sparse_pool(
     let &[1, physical, dim] = src.dims() else {
         return Err(Error::invariant("slot export sparse-index pool layout"));
     };
-    let dst = Shaped::zeros(device, vec![1, pooled_blocks, dim])?;
+    let dst = Shaped::zeros_ordered(device, vec![1, pooled_blocks, dim])?;
     if pooled_blocks == 0 {
         return Ok(dst);
     }
@@ -371,7 +371,7 @@ fn gather_kv(
     let &[heads, physical, dim] = src.dims() else {
         return Err(Error::invariant("slot export KV layout"));
     };
-    let dst = Shaped::zeros(device, vec![heads, rows, dim])?;
+    let dst = Shaped::zeros_ordered(device, vec![heads, rows, dim])?;
     gather_kv_into(&dst, src, [heads, physical, dim], (rows, blocks), device)?;
     Ok(dst)
 }
@@ -401,7 +401,7 @@ fn gather_typed<T: KvStore>(
 where
     T::Marker: Width,
 {
-    let dst = KvState::zeros(device, KvLayout { rows, ..src.layout })?;
+    let dst = KvState::zeros_ordered(device, KvLayout { rows, ..src.layout })?;
     let dims = src.dims()?;
     for (to, from) in [(&dst.keys, &src.keys), (&dst.values, &src.values)] {
         gather_kv_into(to, from, dims, (rows, blocks), device)?;
@@ -1737,11 +1737,9 @@ impl SlotPool {
             }
             Ok(())
         })();
-        // Settle gather reads before releasing the temporary page leases.
-        let drained = device.drain();
-        let released = paging.pages.release(&prefix.blocks);
-        drained?;
-        released?;
+        // The pages may be leased again at once: whatever writes them is queued on this stream
+        // after the gathers.
+        paging.pages.release(&prefix.blocks)?;
         gathered?;
         Ok(Some((out_fp8, out_sparse)))
     }
@@ -2131,9 +2129,7 @@ impl SlotPool {
                     let [ring, pool] = tensors.as_slice() else {
                         return Err(Error::invariant("slot export sparse-index layout"));
                     };
-                    let ring_copy = ring.zeros_like(device)?;
-                    ring_copy.copy_from(device, ring)?;
-                    let mut copies = vec![ring_copy];
+                    let mut copies = vec![ring.duplicate(device)?];
                     if with_kv {
                         let gathered = gather_sparse_pool(
                             pool.bf16()?,
@@ -2150,12 +2146,10 @@ impl SlotPool {
                     let tensors = states
                         .get(id)
                         .ok_or_else(|| Error::invariant("slot export state"))?;
-                    let mut copies = Vec::with_capacity(tensors.len());
-                    for tensor in tensors {
-                        let copy = tensor.zeros_like(device)?;
-                        copy.copy_from(device, tensor)?;
-                        copies.push(copy);
-                    }
+                    let copies = tensors
+                        .iter()
+                        .map(|tensor| tensor.duplicate(device))
+                        .collect::<Result<_>>()?;
                     out.insert(*id, copies);
                 }
             }

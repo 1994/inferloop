@@ -28,6 +28,7 @@ mod events;
 mod handles;
 mod launch;
 mod operation;
+mod parking;
 mod readback;
 mod staging;
 mod timing;
@@ -44,6 +45,7 @@ pub use handles::{
 };
 pub use launch::{Argument, KernelLaunch, LaunchSpec};
 pub use operation::{Operation, Pending};
+pub use parking::{HostShelf, Packer, Parked};
 pub use readback::{Copies, Flight, Pinned, Readback};
 pub use staging::Staging;
 pub use timing::{Samples, Timing};
@@ -385,6 +387,20 @@ impl Device {
         Ok(allocation)
     }
 
+    /// `len` zeroed elements that are allocated and freed in stream order: neither this nor
+    /// dropping them waits for the device. For memory that comes and goes while requests run.
+    /// # Errors
+    /// Reports a failed allocation.
+    pub fn zeros_ordered<T: DType>(&self, len: usize) -> Result<Allocation<T>> {
+        let bytes = len
+            .checked_mul(size_of::<T>())
+            .ok_or_else(|| Error::invalid("allocation size overflow"))?;
+        let memory = self.driver.alloc_ordered(bytes.max(1))?;
+        let allocation = Allocation::whole(memory, self.ordinal, len);
+        self.zero(&allocation)?;
+        Ok(allocation)
+    }
+
     /// Zero `allocation` on the stream, without waiting.
     fn zero<T: DType>(&self, allocation: &Allocation<T>) -> Result<()> {
         // SAFETY: the range is exactly the allocation's, which it keeps alive.
@@ -588,16 +604,12 @@ impl Device {
         self.driver.memory_info()
     }
 
-    /// Memory an allocation pool holds but no allocation uses: none, since this runtime allocates
-    /// from the driver directly.
+    /// Bytes the stream-ordered pool holds but no allocation uses. An ordinary allocation that
+    /// finds no driver memory gets them.
     /// # Errors
-    /// Never fails; the signature matches the cuTile build's.
-    #[expect(
-        clippy::missing_const_for_fn,
-        reason = "Not const in the cuTile build, so host callers compile under either source"
-    )]
+    /// Returns the driver's failure.
     pub fn pool_reclaimable_bytes(&self) -> Result<u64> {
-        Ok(0)
+        self.driver.unused_ordered_bytes()
     }
 
     /// The device's marketing name.
