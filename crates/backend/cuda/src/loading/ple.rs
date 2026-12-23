@@ -4,7 +4,9 @@
 //! alongside KV cache, activation arena, and graph headroom, the table is streamed into VRAM in
 //! bounded chunks and each step uploads only `u32` row indices before replaying a captured gather
 //! kernel. When VRAM is tight (for example a 32 GiB GPU hosting a 26 GiB backbone and a 20 GiB
-//! PLE table), residency falls back automatically to host `mmap` with pinned F32 row staging.
+//! PLE table), the table stays in host `mmap`: each step copies the rows it needs, still in their
+//! stored encoding, into a small device window that the same kernel gathers from. Only an encoding
+//! without a device gather kernel is decoded on the host and staged as F32 rows.
 use super::phase::LoadProgress;
 use super::staging::drain_on_err;
 use crate::constants::{MAX_POOL_SLOTS, MAX_VERIFICATION_WIDTH, MIB, PREFILL_LANES};
@@ -45,7 +47,7 @@ pub(super) struct PleBudget {
 pub enum PleResidency {
     /// Raw table lives in GPU VRAM; steps upload only `u32` row indices and run device gather.
     Device,
-    /// Table stays host `mmap`-backed; steps decode active rows on CPU and stage F32 rows.
+    /// Table stays host `mmap`-backed; steps upload the rows they need.
     HostMmap,
 }
 
@@ -143,16 +145,51 @@ struct GatherBucket {
     graph: Graph,
 }
 
-/// VRAM-resident PLE table and captured gather buckets.
+/// Where the gather kernel's rows come from.
+enum RowSource {
+    /// The whole table is in VRAM and the kernel indexes it directly.
+    Resident,
+    /// The table is on the host; each gather first uploads its rows.
+    Window(RowWindow),
+}
+
+/// Device memory holding just the host-table rows one gather reads, in their stored encoding.
+struct RowWindow {
+    table: PleHostTable,
+    device: Allocation<u8>,
+    upload: PinnedUpload<u8>,
+    scratch: Vec<u8>,
+}
+
+impl RowWindow {
+    /// Upload the table rows `indices` names and point each index at its row in the window.
+    fn load(&mut self, device: &CudaDevice, indices: &mut [u32]) -> Result<()> {
+        self.scratch.clear();
+        let active = indices
+            .iter_mut()
+            .filter(|index| **index != PLE_INACTIVE_ROW);
+        for (slot, index) in (0u32..).zip(active) {
+            let row = usize::try_from(*index)
+                .map_err(|_| Error::invalid("PLE row index exceeds usize"))?;
+            self.table.append_raw_row(row, &mut self.scratch)?;
+            *index = slot;
+        }
+        self.upload.copy_at(device, &self.device, 0, &self.scratch)
+    }
+}
+
+/// Captured device gathers over a VRAM-resident PLE table or a window of host rows.
 struct DevicePle {
-    _table: Allocation<u8>,
+    /// The resident table or the window; the captured graphs read it.
+    _rows: Allocation<u8>,
+    source: RowSource,
     indices_dev: Allocation<u32>,
     indices_upload: PinnedUpload<u32>,
     indices_scratch: Vec<u32>,
     buckets: Vec<GatherBucket>,
 }
 
-/// Host-mmap PLE table and pinned F32 row staging buffer.
+/// Host-decoded rows, for an encoding without a device gather kernel or when the window does not fit.
 struct HostPle {
     table: PleHostTable,
     upload: PinnedUpload<f32>,
@@ -160,12 +197,12 @@ struct HostPle {
 }
 
 enum PleStorage {
-    Device(DevicePle),
+    Device(Box<DevicePle>),
     Host(HostPle),
 }
 
-/// Engram/PLE lookup and staging engine, transparently dispatching between GPU-resident gather
-/// and host-mmap F32 staging.
+/// Engram/PLE lookup and staging engine. The device gathers and decodes rows from a resident table
+/// or from a window of host-mmap rows; the host decodes when no device gather is available.
 pub struct PleUploader {
     ple: PleNgram,
     storage: PleStorage,
@@ -173,10 +210,11 @@ pub struct PleUploader {
 
 impl PleUploader {
     /// Construct a PLE uploader, automatically placing the raw table in VRAM when the caller's
-    /// remaining VRAM budget covers it plus serving headroom and falling back to host `mmap`
-    /// otherwise.
+    /// remaining VRAM budget covers it plus serving headroom and leaving it on host `mmap`
+    /// otherwise. Failing to set up either device gather is logged and falls back to the next
+    /// path.
     /// # Errors
-    /// Rejects invalid staging extents or failed pinned-memory allocation for host fallback.
+    /// Rejects invalid staging extents or a failed pinned-memory allocation for host decoding.
     pub fn new(
         device: &CudaDevice,
         profile: &DeviceProfile,
@@ -202,7 +240,7 @@ impl PleUploader {
         if decision == PleResidency::Device
             && let Some(gather_format) = format
         {
-            match DevicePle::build(device, &ple, &table, gather_format, (staging, rows)) {
+            match DevicePle::resident(device, &ple, &table, gather_format, (staging, rows)) {
                 Ok(dev) => {
                     tracing::info!(
                         target: "infer::load",
@@ -215,7 +253,7 @@ impl PleUploader {
                     );
                     return Ok(Self {
                         ple,
-                        storage: PleStorage::Device(dev),
+                        storage: PleStorage::Device(Box::new(dev)),
                     });
                 }
                 Err(error) => {
@@ -230,7 +268,22 @@ impl PleUploader {
                 }
             }
         }
-        let host = HostPle::new(device, &ple, table, rows)?;
+        let window = format.and_then(|format| {
+            DevicePle::window(device, &ple, &table, format, (staging, rows))
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        target: "infer::load",
+                        %error,
+                        "PLE row window unavailable; decoding rows on the host"
+                    );
+                })
+                .ok()
+        });
+        let device_decode = window.is_some();
+        let storage = match window {
+            Some(window) => PleStorage::Device(Box::new(window)),
+            None => PleStorage::Host(HostPle::new(device, &ple, table, rows)?),
+        };
         tracing::info!(
             target: "infer::load",
             ple_residency = PleResidency::HostMmap.label(),
@@ -238,21 +291,21 @@ impl PleUploader {
             effective_vram_bytes = effective_vram,
             allocatable_vram_bytes = allocatable_vram,
             reserve_bytes,
+            device_decode,
             "PLE table kept on host mmap"
         );
-        Ok(Self {
-            ple,
-            storage: PleStorage::Host(host),
-        })
+        Ok(Self { ple, storage })
     }
 
     /// Active residency mode chosen at load time.
-    #[cfg(all(test, feature = "cuda-tile"))]
+    #[cfg(test)]
     #[must_use]
-    pub const fn residency(&self) -> PleResidency {
-        match self.storage {
-            PleStorage::Device(_) => PleResidency::Device,
-            PleStorage::Host(_) => PleResidency::HostMmap,
+    pub fn residency(&self) -> PleResidency {
+        match &self.storage {
+            PleStorage::Device(dev) if matches!(dev.source, RowSource::Resident) => {
+                PleResidency::Device
+            }
+            PleStorage::Device(_) | PleStorage::Host(_) => PleResidency::HostMmap,
         }
     }
 
@@ -345,7 +398,42 @@ fn staging_rows(staging: &Allocation<f32>, width: usize) -> Result<usize> {
 }
 
 impl DevicePle {
-    fn build(
+    /// Gather from a window that each step fills with the host rows it reads.
+    fn window(
+        device: &CudaDevice,
+        ple: &PleNgram,
+        table: &PleHostTable,
+        format: PleGatherFormat,
+        (staging, rows): (&Allocation<f32>, usize),
+    ) -> Result<Self> {
+        let head_rows = rows
+            .checked_mul(ple.n_heads())
+            .ok_or_else(|| Error::invalid("PLE window row count overflow"))?;
+        let bytes = table
+            .raw_byte_len()
+            .checked_div(table.rows())
+            .and_then(|row_bytes| row_bytes.checked_mul(head_rows))
+            .ok_or_else(|| Error::invalid("PLE window size overflow"))?;
+        let window: Allocation<u8> = device.runtime().zeros(bytes)?;
+        let source = RowSource::Window(RowWindow {
+            table: table.clone(),
+            device: window.clone(),
+            // A long prompt gathers several chunks per step; the next one fills while the
+            // device still reads the last.
+            upload: PinnedUpload::double(device, bytes)?,
+            scratch: Vec::with_capacity(bytes),
+        });
+        Self::captured(
+            device,
+            ple,
+            (window, source, head_rows),
+            (table, format),
+            (staging, rows),
+        )
+    }
+
+    /// Upload the whole table into VRAM and gather from it.
+    fn resident(
         device: &CudaDevice,
         ple: &PleNgram,
         table: &PleHostTable,
@@ -399,24 +487,36 @@ impl DevicePle {
             return Err(Error::invariant("PLE chunked upload byte count mismatch"));
         }
 
+        let source = (dev_table, RowSource::Resident, table.rows());
+        Self::captured(device, ple, source, (table, format), (staging, rows))
+    }
+
+    fn captured(
+        device: &CudaDevice,
+        ple: &PleNgram,
+        (source_rows, source, total_rows): (Allocation<u8>, RowSource, usize),
+        (table, format): (&PleHostTable, PleGatherFormat),
+        (staging, rows): (&Allocation<f32>, usize),
+    ) -> Result<Self> {
         let n_heads = ple.n_heads();
         let max_indices = rows
             .checked_mul(n_heads)
             .and_then(|n| n.checked_add(1))
             .ok_or_else(|| Error::invalid("PLE index buffer size overflow"))?;
         let indices_dev: Allocation<u32> = device.runtime().zeros(max_indices)?;
-        let indices_upload: PinnedUpload<u32> = PinnedUpload::single(device, max_indices)?;
+        let indices_upload: PinnedUpload<u32> = PinnedUpload::double(device, max_indices)?;
         let buckets = capture_gather_buckets(
             device,
             (staging, rows),
             &indices_dev,
-            &dev_table,
+            (&source_rows, total_rows),
             format,
             n_heads,
             table,
         )?;
         Ok(Self {
-            _table: dev_table,
+            _rows: source_rows,
+            source,
             indices_dev,
             indices_upload,
             indices_scratch: Vec::with_capacity(max_indices),
@@ -430,6 +530,9 @@ impl DevicePle {
             .iter()
             .find(|bucket| rows <= bucket.max_rows)
             .ok_or_else(|| Error::invalid("PLE row count exceeds staging capacity"))?;
+        if let RowSource::Window(window) = &mut self.source {
+            window.load(device, &mut self.indices_scratch[1..])?;
+        }
         self.indices_upload
             .copy(device, &self.indices_dev, &self.indices_scratch)?;
         device.runtime().submit(&bucket.graph)
@@ -541,7 +644,7 @@ fn capture_gather_buckets(
     device: &CudaDevice,
     (staging, rows): (&Allocation<f32>, usize),
     indices_dev: &Allocation<u32>,
-    dev_table: &Allocation<u8>,
+    (source_rows, total_rows): (&Allocation<u8>, usize),
     format: PleGatherFormat,
     n_heads: usize,
     table: &PleHostTable,
@@ -571,7 +674,7 @@ fn capture_gather_buckets(
             format,
             max_count,
             head_dim: table.head_dim(),
-            total_rows: table.rows(),
+            total_rows,
             scale: table.scale(),
         };
         let graph = device.runtime().capture(|recording| {
@@ -579,7 +682,7 @@ fn capture_gather_buckets(
                 recording,
                 staging.buffer(),
                 indices_dev.buffer(),
-                dev_table.buffer(),
+                source_rows.buffer(),
                 plan,
             )
         })?;
