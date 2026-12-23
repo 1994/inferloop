@@ -8,6 +8,7 @@
 //! Rings belong to sequences, not pool slots, because a prompt is ingested before its sequence
 //! is bound to a slot.
 mod budget;
+mod head;
 mod spine;
 mod weights;
 use crate::kernel_source::kernels as tile_kernels;
@@ -32,6 +33,7 @@ use crate::kernel_source::runtime::DType;
 use crate::kernel_source::runtime::bf16;
 use crate::mlp::{Matrix, ProjectionWeight};
 use crate::tuning::attention::decode::grouped_parts_for;
+use head::LibraryHead;
 use infer_core::{Error, Result};
 use infer_ir::KvCacheEncoding;
 use std::cell::RefCell;
@@ -330,6 +332,8 @@ pub(super) fn context_rows(g: &Geometry, slots: usize, parts: usize) -> Option<u
 struct Propose {
     graph: Graph,
     buffers: ProposeBuffers,
+    /// Serves the graph's vocabulary head, when it is FP8.
+    _head: Option<LibraryHead>,
     uploads: PinnedUpload<i32>,
     readbacks: Readbacks<i32>,
     upload: Vec<i32>,
@@ -590,14 +594,21 @@ impl Engine {
             _features: features,
         };
         let buffers = ProposeBuffers::new(device, &geometry, slots)?;
+        let head = LibraryHead::new(
+            device,
+            &weights.head,
+            &buffers.logits,
+            (rows, geometry.hidden),
+        )?;
         let graph = capture_delegated(device, delegation, |recorder| {
-            record_propose(recorder, weights, rings, &buffers)
+            record_propose(recorder, weights, rings, (&buffers, head.as_ref()))
         })
         .map_err(|error| device_error(format!("{slots}-slot proposal: {error}")))?;
         let meta = buffers.meta.len();
         let propose = Propose {
             graph,
             buffers,
+            _head: head,
             uploads: PinnedUpload::single(device, meta)?,
             readbacks: Readbacks::allocated(device, rows)?,
             upload: Vec::with_capacity(meta),
@@ -1367,7 +1378,7 @@ fn record_propose(
     r: &Recorder<'_>,
     weights: &DraftWeights,
     rings: &Rings,
-    w: &ProposeBuffers,
+    (w, library): (&ProposeBuffers, Option<&LibraryHead>),
 ) -> Result<()> {
     let g = weights.geometry;
     let first = buffer(&w.stream[0])?;
@@ -1398,7 +1409,7 @@ fn record_propose(
         record_mlp_block(r, weights, w, (index, current))?;
         current = 1 - current;
     }
-    record_candidates(r, weights, w)
+    record_candidates(r, weights, w, library)
 }
 
 /// The attention block's inputs: the first dynamic convolution, Q/K/V with their norms and
@@ -1714,7 +1725,12 @@ fn record_mlp_residual(
 }
 
 /// Top candidates of every row from the target head, then the selector or causal transition walk.
-fn record_candidates(r: &Recorder<'_>, weights: &DraftWeights, w: &ProposeBuffers) -> Result<()> {
+fn record_candidates(
+    r: &Recorder<'_>,
+    weights: &DraftWeights,
+    w: &ProposeBuffers,
+    library: Option<&LibraryHead>,
+) -> Result<()> {
     let g = weights.geometry;
     let (rows, slots, hidden) = (w.rows, w.slots, g.hidden);
     let normed = buffer(&w.normed)?;
@@ -1746,7 +1762,7 @@ fn record_candidates(r: &Recorder<'_>, weights: &DraftWeights, w: &ProposeBuffer
                     scratch,
                 )?;
                 if !fused {
-                    record_gemm(r, &weights.head, normed, logits, (rows, hidden))?;
+                    record_head(r, library, normed, logits, (rows, hidden))?;
                 }
                 record_top_candidates(r, w, logits, g)?;
                 if !fused {
@@ -1776,7 +1792,7 @@ fn record_candidates(r: &Recorder<'_>, weights: &DraftWeights, w: &ProposeBuffer
         DraftSelector::Spine(ds) => {
             if !fused_int8_topk {
                 if !try_record_dense_group(r, normed, &[(&weights.head, logits)], rows, scratch)? {
-                    record_gemm(r, &weights.head, normed, logits, (rows, hidden))?;
+                    record_head(r, library, normed, logits, (rows, hidden))?;
                 }
                 record_top_candidates(r, w, logits, g)?;
             }
@@ -1797,6 +1813,20 @@ fn record_candidates(r: &Recorder<'_>, weights: &DraftWeights, w: &ProposeBuffer
             )
         }
     }
+}
+
+/// Record the vocabulary logits of every proposal row, through the library when it serves the head.
+fn record_head(
+    r: &Recorder<'_>,
+    library: Option<&LibraryHead>,
+    normed: Buffer<'_, f32>,
+    logits: Buffer<'_, f32>,
+    extents: (usize, usize),
+) -> Result<()> {
+    if let Some(library) = library {
+        return library.record(r, r.head, normed, logits);
+    }
+    record_gemm(r, r.head, normed, logits, extents)
 }
 
 fn try_record_exact_topk(
