@@ -391,7 +391,7 @@ impl Source<'_> {
                 let row_j = &transposed_f32[j * hidden..(j + 1) * hidden];
                 let mut acc = 0.0_f64;
                 for h in 0..hidden {
-                    acc += f64::from(row_i[h]) * f64::from(row_j[h]);
+                    acc = f64::mul_add(f64::from(row_i[h]), f64::from(row_j[h]), acc);
                 }
                 #[expect(
                     clippy::cast_possible_truncation,
