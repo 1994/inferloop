@@ -706,17 +706,20 @@ impl SlotPool {
     }
 
     /// Device bytes the vendor GEMM of a `slots`-slot verify graph retains or briefly needs; zero
-    /// for a pool without verification.
+    /// for a pool that runs neither a vendor verification width nor a tensor-core FP8 width.
     pub(crate) fn vendor_bytes(
         graph: &DataflowGraph,
         weights: &ProgramWeights,
         slots: usize,
         verify: usize,
     ) -> u64 {
+        let lanes = slots.saturating_mul(verify.max(1));
+        let warmup = batch_projection::fp8_warmup_bytes(graph, weights, slots)
+            .max(batch_projection::fp8_warmup_bytes(graph, weights, lanes));
         if verify < 2 {
-            return 0;
+            return warmup;
         }
-        batch_projection::verify_vendor_bytes(graph, weights, slots.saturating_mul(verify))
+        batch_projection::verify_vendor_bytes(graph, weights, lanes).saturating_add(warmup)
     }
 
     /// Device staging or rollback storage used by the same recurrent policy as capture.

@@ -7,8 +7,8 @@ use super::measure::{measure_cold_warm, require_release_jit};
 use super::projection_budget::{GEMM_RANK, ProjectionKind};
 use super::resident_gemm::{MeasurementOrder, ResidentGemmKey, ResidentTuningSession};
 use super::search::{self, Protocol, Record};
-use crate::constants::AUX_KERNEL_TILE;
-use crate::constants::{FP8_MMA_MIN_ROWS, WIDE_PREFILL_LANES};
+use crate::constants::{AUX_KERNEL_TILE, FP8_MMA_MIN_ROWS};
+use crate::device::vendor_fp8::ShapeDefault;
 pub use crate::device::vendor_fp8::{AlgorithmConfig, LibraryIdentity};
 use crate::kernel_source::identity;
 use crate::kernel_source::runtime::f8e4m3fn;
@@ -957,8 +957,8 @@ fn resolve(
     session.complete_projection(ProjectionKind::Fp8, shape)?;
     Ok(choice)
 }
-/// Lt's reduction order lacks a full model qualification. Only internal tests may search it;
-/// production automatically tunes the qualified native geometry candidates.
+/// Whether the timed search also ranks cuBLASLt algorithms. Production takes the library's own
+/// first choice through [`library_choice`] and searches only the native geometries it falls back to.
 #[cfg(not(test))]
 pub(crate) const fn vendor_autotune_enabled() -> bool {
     false
@@ -968,9 +968,11 @@ pub(crate) fn vendor_autotune_enabled() -> bool {
     var("INFER_CUDA_FP8_LT_AUTOTUNE").is_ok_and(|value| value == "1" || value == "true")
 }
 
-/// Default prompt projection algorithm queried from the installed library for this device.
-/// The vendor heuristic warms zero-workspace candidates before graph capture.
-pub(crate) fn prefill_choice(
+/// Default algorithm for a tensor-core projection, queried from the installed library for this
+/// device. It serves prompt chunks and verification batches alike; narrower batches run the native
+/// GEMV. Each shape is warmed once, before graph capture. `None` keeps the native kernels, also
+/// when the warmup itself cannot run.
+pub(crate) fn library_choice(
     device: &CudaDevice,
     support: &mut vendor_fp8::Support,
     input: Buffer<'_, Fp8>,
@@ -978,24 +980,44 @@ pub(crate) fn prefill_choice(
     shape: [usize; GEMM_RANK],
 ) -> Result<Option<Choice>> {
     let hw = HardwareContext::for_device(device)?;
-    if !hw.prefers_fp8_channel_lt() {
+    if shape[0] < FP8_MMA_MIN_ROWS || !hw.prefers_fp8_channel_lt() {
         return Ok(None);
     }
-    let [rows, outputs, _] = shape;
-    if rows < WIDE_PREFILL_LANES {
-        return Ok(None);
+    if let Some(known) = support.known_default(shape) {
+        return Ok(library_algorithm(known));
     }
-    let out = device.runtime().zeros::<f32>(rows * outputs)?;
+    let settled = warm_default(device, support, input, weight, shape).unwrap_or_else(|error| {
+        tracing::warn!(target: "infer::tuning", ?shape, %error, "FP8 cuBLASLt warmup failed: native kernels remain");
+        ShapeDefault::Native
+    });
+    support.settle_default(shape, settled);
+    tracing::debug!(target: "infer::tuning", ?shape, ?settled, "FP8 cuBLASLt default");
+    Ok(library_algorithm(settled))
+}
+
+const fn library_algorithm(settled: ShapeDefault) -> Option<Choice> {
+    match settled {
+        ShapeDefault::Library(config) => Some(Choice::Lt(config)),
+        ShapeDefault::Native => None,
+    }
+}
+
+fn warm_default(
+    device: &CudaDevice,
+    support: &mut vendor_fp8::Support,
+    input: Buffer<'_, Fp8>,
+    weight: &Matrix<f8e4m3fn>,
+    shape: [usize; GEMM_RANK],
+) -> Result<ShapeDefault> {
+    let out = device.runtime().zeros::<f32>(shape[0] * shape[1])?;
     let gemm = Gemm {
         input,
         weight: buffer(weight).map_err(device_error)?,
         output: buffer(&out).map_err(device_error)?,
         extents: shape,
     };
-    let configs = support.prepare_candidates(gemm).map_err(device_error)?;
-    let choice = configs.first().copied().map(Choice::Lt);
-    tracing::debug!(target: "infer::tuning", ?shape, ?choice, "FP8 prefill cuBLASLt default");
-    Ok(choice)
+    let config = support.prepare_default(gemm).map_err(device_error)?;
+    Ok(config.map_or(ShapeDefault::Native, ShapeDefault::Library))
 }
 
 /// Resolve every loaded channel weight before its graph capture; failures affect only this weight.
