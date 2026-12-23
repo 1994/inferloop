@@ -6,7 +6,8 @@ use crate::resident::buffers::buffer;
 use crate::resident::planning::draft_quote::DraftQuote;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
-    Buffer, DraftNorm, DraftProjection, DraftTreeLayerNorm, DraftWeight, NARROW_GRANULE, Recording,
+    Buffer, DraftNorm, DraftProjection, DraftTreeLayerNorm, DraftWeight, Kernels, NARROW_GRANULE,
+    Recording,
 };
 use infer_models::{
     DeviceWeight, LiteTreeConfig, QuantizedPackage, SoloSpecPackage, TensorDtype, WeightSource,
@@ -361,14 +362,13 @@ struct VocabWeights {
 }
 
 fn record_vocab_pre(
-    device: &CudaDevice,
+    kernels: &Kernels,
     recording: &Recording<'_>,
     (weights, scratch, out): (&VocabWeights, &VocabScratch, &VocabTables),
     (input_bf16, input_f32): (Option<&Allocation<bf16>>, Option<&Allocation<f32>>),
     (start, rows, dim, rank): (usize, usize, usize, usize),
     use_cublas: bool,
 ) -> Result<()> {
-    let kernels = device.kernels();
     let elems = rows * dim;
     let rank_elems = rows * rank;
     let stop = start + rows;
@@ -434,6 +434,7 @@ fn record_vocab_pre(
 
 fn run_vocab_chunk(
     device: &CudaDevice,
+    kernels: &Kernels,
     embed_raw: &[u8],
     embed_dtype: TensorDtype,
     (weights, scratch, out): (&VocabWeights, &VocabScratch, &VocabTables),
@@ -463,7 +464,7 @@ fn run_vocab_chunk(
     };
     let pre = tile.capture(|rec| {
         record_vocab_pre(
-            device,
+            kernels,
             rec,
             (weights, scratch, out),
             (in_bf16.as_ref(), in_f32.as_ref()),
@@ -501,7 +502,7 @@ fn run_vocab_chunk(
         parent_raw,
     )?;
     let post = tile.capture(|rec| {
-        device.kernels().draft.tree_layer_norm(
+        kernels.draft.tree_layer_norm(
             rec,
             DraftTreeLayerNorm {
                 out: buffer(&out.parent)?.slice(start * rank..stop * rank)?,
@@ -558,10 +559,12 @@ pub(super) fn project_vocab_tables_gpu(
         parent_raw: tile.zeros::<f32>(chunk_rank)?,
     };
     let use_cublas = cublaslt::available();
+    let kernels = device.kernels();
     for start in (0..vocab).step_by(VOCAB_CHUNK_ROWS) {
         let rows = (start + VOCAB_CHUNK_ROWS).min(vocab) - start;
         run_vocab_chunk(
             device,
+            &kernels,
             embed_raw,
             embed_dtype,
             (&weights, &scratch, &tables),
