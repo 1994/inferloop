@@ -7,7 +7,7 @@ use crate::resident::capture::error;
 use cutile::prelude::*;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
-    ExpertPlan, ExpertSwigluRecorded, ExpertWeight, RouteCompaction, StreamShape,
+    ExpertPlan, ExpertStaging, ExpertSwigluRecorded, ExpertWeight, RouteCompaction, StreamShape,
 };
 use infer_format::{GroupedSpan, decode_span, span_bytes};
 use infer_ir::{GROUPED_INT_SPAN, GroupedIntFormat};
@@ -555,7 +555,7 @@ fn check_grouped_int_format(
                 &plan_down,
                 (buffer(&out_combine)?, buffer(rxs)?, buffer(rs)?),
                 gate_w,
-                None,
+                ExpertStaging::default(),
                 RouteCompaction::Compact,
             )
             .map_err(error)?
@@ -898,7 +898,7 @@ fn check_nvfp4_fused_input(device: &CudaDevice, input: usize) -> Result<()> {
                 &plan(true),
                 (buffer(&out_combine)?, buffer(&rxs)?, buffer(&rs)?),
                 gate_w,
-                None,
+                ExpertStaging::default(),
                 RouteCompaction::Compact,
             )
             .map_err(error)?;
@@ -909,7 +909,10 @@ fn check_nvfp4_fused_input(device: &CudaDevice, input: usize) -> Result<()> {
                 &plan(true),
                 (buffer(&out_combine_grouped)?, buffer(&rxs)?, buffer(&rs)?),
                 gate_w,
-                Some(buffer(&scratch)?),
+                ExpertStaging {
+                    scratch: Some(buffer(&scratch)?),
+                    pairs: None,
+                },
                 RouteCompaction::ReuseScratch,
             )
             .map_err(error)?;

@@ -161,6 +161,31 @@ pub struct ExpertPlan {
     pub routed_input: bool,
 }
 
+/// Routed `(token, rank)` pairs one tile of a prompt-width fused expert run holds.
+pub const SORTED_ROUTE_TILE: usize = 32;
+
+impl ExpertPlan {
+    /// Upper bound on the tiles of a sorted route table for `pairs` routed pairs: every expert's
+    /// pairs padded to whole [`SORTED_ROUTE_TILE`] tiles. `None` on overflow.
+    #[must_use]
+    pub const fn sorted_route_tiles(&self, pairs: usize) -> Option<usize> {
+        pairs.div_ceil(SORTED_ROUTE_TILE).checked_add(self.experts)
+    }
+
+    /// Elements (4 bytes each) of the sorted route table a prompt-width fused expert run keeps
+    /// at the front of its scratch for `tokens` routed tokens: the tile count, each expert's first
+    /// sorted pair plus the total, the expert and first pair of every tile, and the sorted pairs.
+    /// `None` on overflow.
+    #[must_use]
+    pub fn sorted_routes_elements(&self, tokens: usize) -> Option<usize> {
+        let pairs = tokens.checked_mul(self.active)?;
+        2usize
+            .checked_add(self.experts)?
+            .checked_add(self.sorted_route_tiles(pairs)?.checked_mul(2)?)?
+            .checked_add(pairs)
+    }
+}
+
 /// Greedy selection over `rows` rows of `vocabulary` logits, split into `blocks` of `tile`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GreedyPlan {

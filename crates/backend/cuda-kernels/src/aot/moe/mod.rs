@@ -1,11 +1,14 @@
 //! Driver-only fatbin implementation of mixture-of-experts kernels (`expert-ops.fatbin` for
 //! dense BF16, FP8 channel/block, and packed banks, `core-ops.fatbin` for routing and combine).
 mod packed;
+mod prompt;
 
 use super::core_module::{core_entries, idx, record_3d, u32_of};
 use super::runtime::Argument;
 use crate::contract::buffer::Buffer;
-use crate::contract::kernels::{ExpertSwigluRecorded, ExpertWeight, Moe, RouteCompaction};
+use crate::contract::kernels::{
+    ExpertStaging, ExpertSwigluRecorded, ExpertWeight, Moe, RouteCompaction,
+};
 use crate::contract::plan::{ExpertPlan, RoutePlan};
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
@@ -224,7 +227,7 @@ impl Moe for FatbinMoe {
         plan: &ExpertPlan,
         operands: (Buffer<'_, f32>, Buffer<'_, f32>, Buffer<'_, f32>),
         weight: ExpertWeight<'_>,
-        scratch: Option<Buffer<'_, f32>>,
+        staging: ExpertStaging<'_>,
         compaction: RouteCompaction,
     ) -> Result<bool> {
         packed::experts_down_combine(
@@ -233,7 +236,7 @@ impl Moe for FatbinMoe {
             plan,
             operands,
             weight,
-            scratch,
+            staging,
             compaction,
         )
     }

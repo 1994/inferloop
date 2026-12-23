@@ -1744,6 +1744,21 @@ impl BatchBuilder<'_> {
                 if self.skip_quant(&quant_plan, index, skip) {
                     continue;
                 }
+                // A profiled graph keeps one boundary per node, so it records experts per node.
+                if boundaries.is_none() {
+                    let covered = self.record_prompt_moe_run(
+                        scope,
+                        arena,
+                        (&quant_plan, index),
+                        metadata_batch,
+                    )?;
+                    if covered > 0 {
+                        // The run writes arena slots a cached narrowed input may share.
+                        self.clear_narrow_cache();
+                        skip_through = Some(index + covered - 1);
+                        continue;
+                    }
+                }
                 if let Some(boundaries) = boundaries.as_mut() {
                     boundaries.boundary(scope, index, node)?;
                 }
@@ -1782,6 +1797,51 @@ impl BatchBuilder<'_> {
         self.clear_narrow_cache();
         self.nvfp4.end_quant_capture();
         result.map_err(device_error)
+    }
+
+    /// Record the fused routed-expert run that opens at `index` over every prompt row; return how
+    /// many nodes it covered. The run neither takes nor feeds a quantized-activation role.
+    fn record_prompt_moe_run(
+        &mut self,
+        scope: &Recording<'_>,
+        arena: &mut ActivationArena,
+        (quant_plan, index): (&nvfp4_gemm::QuantPairPlan, usize),
+        metadata: &Allocation<i32>,
+    ) -> Result<usize> {
+        if !matches!(
+            self.graph.nodes[index].op,
+            TensorOp::MoeRoute { .. } | TensorOp::ExpertLinear { .. }
+        ) || quant_plan.role(index).is_some()
+            || quant_plan.role(index + 1).is_some()
+        {
+            return Ok(0);
+        }
+        let mut no_fusion = None;
+        let covered = Capture {
+            device: self.device,
+            scope,
+            arena,
+            weights: self.weights,
+            nvfp4: self.nvfp4,
+            attention: self.attention,
+            states: self.states,
+            fp8_states: self.fp8_states,
+            metadata: buffer(metadata)?,
+            table: buffer(&self.tables[0])?,
+            external: buffer(self.external)?,
+            capacity: self.capacity,
+            fusion: &mut no_fusion,
+            mode: CaptureMode::Batched,
+        }
+        .record_moe_fused_run(self.graph, index)?;
+        if covered == 0 {
+            return Ok(0);
+        }
+        self.nvfp4.clear_quant_reuse();
+        for member in index + 1..index + covered {
+            self.nvfp4.enter_quant_node(member, None);
+        }
+        Ok(covered)
     }
 
     fn record_prompt_norm_rope(

@@ -536,12 +536,17 @@ __global__ void __launch_bounds__(256) expert_combine_routes(
     }
     const int token = static_cast<int>(idx / rows);
     const int row = static_cast<int>(idx % rows);
-    const float* weights = routes + static_cast<int64_t>(token) * active * 2 + active;
+    const float* ids = routes + static_cast<int64_t>(token) * active * 2;
+    const float* weights = ids + active;
     const int64_t base = static_cast<int64_t>(token) * active * rows + row;
     float acc = 0.0f;
+    // A route naming no expert (a padding row) has no staged output: its slot holds whatever the
+    // arena last stored there, so it is skipped rather than weighted by zero.
 #pragma unroll 4
     for (int rank = 0; rank < active; ++rank) {
-        acc = fmaf(__ldg(weights + rank), scratch[base + static_cast<int64_t>(rank) * rows], acc);
+        if (__ldg(ids + rank) >= 0.0f) {
+            acc = fmaf(__ldg(weights + rank), scratch[base + static_cast<int64_t>(rank) * rows], acc);
+        }
     }
     out[idx] = acc;
 }

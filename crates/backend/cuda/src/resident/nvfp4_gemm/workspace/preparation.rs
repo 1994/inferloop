@@ -20,7 +20,7 @@ use crate::tuning::{
     resident_gemm::{self, swiglu},
 };
 use infer_core::{Error, Result, TensorId};
-use infer_cuda_kernels::contract::{MAX_DENSE_SEGMENT_ROWS, NARROW_GRANULE};
+use infer_cuda_kernels::contract::{ExpertPlan, MAX_DENSE_SEGMENT_ROWS, NARROW_GRANULE};
 use std::collections::BTreeMap;
 
 /// Elements reserved for deterministic multi-row BF16 MMA Split-K partials (`8 * 16 * 4096` = 2 MiB).
@@ -79,7 +79,61 @@ pub(super) const fn prompt_dense_eligible(
         && activation_elements.is_multiple_of(NARROW_GRANULE))
 }
 
+/// Elements of the widest sorted route table any routed expert projection of `graph` needs at
+/// one of `widths`.
+fn expert_routes_elements(graph: &DataflowGraph, widths: &[usize]) -> Result<usize> {
+    let mut need = 0;
+    for node in &graph.nodes {
+        let TensorOp::ExpertLinear {
+            experts,
+            active,
+            input,
+            output,
+            routed_input,
+        } = node.op
+        else {
+            continue;
+        };
+        let plan = ExpertPlan {
+            experts,
+            active,
+            rows: output,
+            input,
+            routed_input,
+        };
+        for &width in widths {
+            let elements = plan
+                .sorted_routes_elements(width)
+                .ok_or_else(|| Error::invalid("expert route table size"))?;
+            need = need.max(elements);
+        }
+    }
+    Ok(need)
+}
+
 impl Workspace {
+    /// Allocate the sorted route table when the dense split scratch cannot hold the widest one.
+    fn ensure_expert_routes(
+        &mut self,
+        device: &CudaDevice,
+        graph: &DataflowGraph,
+        widths: &[usize],
+    ) -> Result<()> {
+        let need = expert_routes_elements(graph, widths)?;
+        let held = match self
+            .expert_routes
+            .as_ref()
+            .or(self.dense_split_scratch.as_ref())
+        {
+            Some(allocation) => buffer(allocation)?.len(),
+            None => 0,
+        };
+        if need > held {
+            self.expert_routes = Some(device.tile().zeros::<f32>(need)?);
+        }
+        Ok(())
+    }
+
     pub(super) fn extend(
         &mut self,
         device: &CudaDevice,
@@ -99,6 +153,7 @@ impl Workspace {
             self.dense_split_scratch =
                 Some(device.tile().zeros::<f32>(DENSE_SPLIT_SCRATCH_ELEMENTS)?);
         }
+        self.ensure_expert_routes(device, graph, widths)?;
         let _probe_inputs = ProbeInputsScope::new(device)?;
         self.allocate_inputs(device, graph, weights, widths)?;
         self.prepare_fp8_block(device, graph, weights, widths)?;

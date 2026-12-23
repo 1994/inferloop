@@ -25,6 +25,7 @@ using infer_cuda::await_predecessor;
 using infer_cuda::warp_sum;
 using infer_cuda::pack_f162;
 using infer_cuda::silu_f;
+using infer_cuda::silu_f32;
 
 }  // namespace
 #include "quant_dot.cuh"
@@ -33,4 +34,5 @@ using infer_cuda::silu_f;
 #include "quant_mma_entries.cuh"
 #include "quant_ggml_entries.cuh"
 #include "grouped_nvfp4.cuh"
+#include "grouped_prompt.cuh"
 #include "routing.cuh"
