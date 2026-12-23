@@ -72,3 +72,95 @@ fn scratch_bytes_rejects_overflow() {
     cfg.depth = usize::MAX;
     assert!(TreeScorerScratch::scratch_bytes(cfg).is_err());
 }
+
+fn scalar_vocab_reference(
+    embed: &[f32],
+    (vocab, dim, rank): (usize, usize, usize),
+    (w_vec, wv, wu): (&[f32], &[f32], &[f32]),
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    const EPS: f32 = 1e-5;
+    let mut unary = vec![0.0_f32; vocab];
+    let mut child = vec![0.0_f32; vocab * rank];
+    let mut parent = vec![0.0_f32; vocab * rank];
+    for tok in 0..vocab {
+        let row = &embed[tok * dim..(tok + 1) * dim];
+        let sum_sq: f32 = row.iter().map(|&v| v * v).sum();
+        let inv_rms = 1.0 / (sum_sq / dim as f32 + EPS).sqrt();
+        let normed: Vec<f32> = row.iter().map(|&v| v * inv_rms).collect();
+        unary[tok] = normed.iter().zip(w_vec).map(|(&a, &b)| a * b).sum();
+        let mut p_row = vec![0.0_f32; rank];
+        for r in 0..rank {
+            child[tok * rank + r] = normed
+                .iter()
+                .zip(&wv[r * dim..(r + 1) * dim])
+                .map(|(&a, &b)| a * b)
+                .sum();
+            p_row[r] = normed
+                .iter()
+                .zip(&wu[r * dim..(r + 1) * dim])
+                .map(|(&a, &b)| a * b)
+                .sum();
+        }
+        let mean = p_row.iter().sum::<f32>() / rank as f32;
+        let var = p_row.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / rank as f32;
+        let inv_std = 1.0 / (var + EPS).sqrt();
+        for r in 0..rank {
+            parent[tok * rank + r] = (p_row[r] - mean) * inv_std;
+        }
+    }
+    (unary, child, parent)
+}
+
+fn check_gpu_vocab_case(dtype: infer_models::TensorDtype, vocab: usize) {
+    let device = crate::device::CudaDevice::new(0).expect("cuda device");
+    let (dim, rank) = (64_usize, 16_usize);
+    let synth = |i: usize, scale: f32| (((i * 37 + 13) % 97) as f32 - 48.0) * scale;
+    let embed_f32: Vec<f32> = (0..vocab * dim).map(|i| synth(i, 0.02)).collect();
+    let w_vec: Vec<f32> = (0..dim).map(|i| synth(i + 5, 0.03)).collect();
+    let wv: Vec<f32> = (0..rank * dim).map(|i| synth(i + 11, 0.02)).collect();
+    let wu: Vec<f32> = (0..rank * dim).map(|i| synth(i + 23, 0.02)).collect();
+    let embed_raw: Vec<u8> = match dtype {
+        infer_models::TensorDtype::BF16 => embed_f32
+            .iter()
+            .flat_map(|&v| crate::kernel_source::runtime::bf16::from_f32(v).to_le_bytes())
+            .collect(),
+        infer_models::TensorDtype::F32 => embed_f32.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        other => panic!("unexpected dtype {other:?}"),
+    };
+    let (want_u, want_c, want_p) =
+        scalar_vocab_reference(&embed_f32, (vocab, dim, rank), (&w_vec, &wv, &wu));
+    let (gpu_u, gpu_c, gpu_p) = weights::project_vocab_tables_gpu(
+        &device,
+        &embed_raw,
+        dtype,
+        (vocab, dim, rank),
+        (&w_vec, &wv, &wu),
+    )
+    .expect("gpu vocab projection");
+    let rt = device.tile();
+    let got_u = rt.read(&gpu_u).expect("read unary");
+    let got_c = rt.read(&gpu_c).expect("read child");
+    let got_p = rt.read(&gpu_p).expect("read parent");
+    for (name, got, want) in [
+        ("unary", got_u.as_slice(), want_u.as_slice()),
+        ("child", got_c.as_slice(), want_c.as_slice()),
+        ("parent", got_p.as_slice(), want_p.as_slice()),
+    ] {
+        for (idx, (&g, &w)) in got.iter().zip(want).enumerate() {
+            assert!(
+                (g - w).abs() <= 2e-2,
+                "{dtype:?} {name}[{idx}]: got {g}, want {w}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
+fn project_vocab_tables_gpu_matches_scalar_reference() {
+    // 32 * 64 = 2048 hits the cuBLAS path; 19 * 64 = 1216 exercises the tail fallback.
+    check_gpu_vocab_case(infer_models::TensorDtype::BF16, 32);
+    check_gpu_vocab_case(infer_models::TensorDtype::F32, 32);
+    check_gpu_vocab_case(infer_models::TensorDtype::BF16, 19);
+    check_gpu_vocab_case(infer_models::TensorDtype::F32, 19);
+}

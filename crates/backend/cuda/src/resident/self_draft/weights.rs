@@ -1,10 +1,13 @@
 //! Device weights for two-pass self-drafting: low-rank adapter overlay and learned tree scorer.
 use super::scorer::TreeScorerScratch;
-use crate::device::CudaDevice;
+use crate::device::{CudaDevice, cublaslt};
 use crate::kernel_source::runtime::{Allocation, bf16};
+use crate::resident::buffers::buffer;
 use crate::resident::planning::draft_quote::DraftQuote;
 use infer_core::{Error, Result};
-use infer_cuda_kernels::contract::{Buffer, DraftProjection, DraftWeight, Recording};
+use infer_cuda_kernels::contract::{
+    Buffer, DraftNorm, DraftProjection, DraftTreeLayerNorm, DraftWeight, NARROW_GRANULE, Recording,
+};
 use infer_models::{
     DeviceWeight, LiteTreeConfig, QuantizedPackage, SoloSpecPackage, TensorDtype, WeightSource,
 };
@@ -321,12 +324,122 @@ fn find_embed_source(package: &QuantizedPackage) -> Result<(WeightSource, usize,
     Ok((data, rows, cols))
 }
 
-fn project_vocab_tables(
+fn decode_bf16_slice(raw: &[u8]) -> Result<Vec<bf16>> {
+    if !raw.len().is_multiple_of(size_of::<u16>()) {
+        return Err(Error::invalid("BF16 tensor byte length not multiple of 2"));
+    }
+    Ok(raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&chunk| bf16::from_bits(u16::from_le_bytes(chunk)))
+        .collect())
+}
+
+fn pack_f32_to_bf16(values: &[f32]) -> Vec<bf16> {
+    values.iter().map(|&v| bf16::from_f32(v)).collect()
+}
+
+struct VocabScratch {
+    widened: Allocation<f32>,
+    norm: Allocation<f32>,
+    narrowed: Allocation<bf16>,
+    parent_raw: Allocation<f32>,
+}
+
+struct VocabTables {
+    unary: Allocation<f32>,
+    child: Allocation<f32>,
+    parent: Allocation<f32>,
+}
+
+struct VocabWeights {
+    ones: Allocation<f32>,
+    w_bf16: Allocation<bf16>,
+    wv_bf16: Allocation<bf16>,
+    wu_bf16: Allocation<bf16>,
+}
+
+fn record_vocab_pre(
+    device: &CudaDevice,
+    recording: &Recording<'_>,
+    (weights, scratch, out): (&VocabWeights, &VocabScratch, &VocabTables),
+    (input_bf16, input_f32): (Option<&Allocation<bf16>>, Option<&Allocation<f32>>),
+    (start, rows, dim, rank): (usize, usize, usize, usize),
+    use_cublas: bool,
+) -> Result<()> {
+    let kernels = device.kernels();
+    let elems = rows * dim;
+    let rank_elems = rows * rank;
+    let stop = start + rows;
+    let in_buf = match (input_bf16, input_f32) {
+        (Some(src), None) => {
+            let widened = buffer(&scratch.widened)?.slice(0..elems)?;
+            kernels.state.widen_bf16(recording, widened, buffer(src)?)?;
+            widened
+        }
+        (None, Some(src)) => buffer(src)?,
+        _ => return Err(Error::invalid("vocab chunk requires one input buffer")),
+    };
+    let norm_buf = buffer(&scratch.norm)?.slice(0..elems)?;
+    kernels.draft.norm(
+        recording,
+        DraftNorm {
+            out: norm_buf,
+            input: in_buf,
+            weight: buffer(&weights.ones)?,
+            dim,
+            tile: 0,
+            epsilon: NORM_EPS,
+        },
+    )?;
+    if use_cublas {
+        let narrowed = buffer(&scratch.narrowed)?.slice(0..elems)?;
+        return kernels
+            .projection
+            .narrow_bf16(recording, narrowed, norm_buf);
+    }
+    let proj_in = |out_buf| DraftProjection {
+        out: out_buf,
+        input: norm_buf,
+        rows,
+        columns: dim,
+    };
+    kernels.draft.project(
+        recording,
+        DraftWeight::Dense(weights.w_bf16.bf16_buffer()),
+        proj_in(buffer(&out.unary)?.slice(start..stop)?),
+    )?;
+    kernels.draft.project(
+        recording,
+        DraftWeight::Dense(weights.wv_bf16.bf16_buffer()),
+        proj_in(buffer(&out.child)?.slice(start * rank..stop * rank)?),
+    )?;
+    let parent_raw = buffer(&scratch.parent_raw)?.slice(0..rank_elems)?;
+    kernels.draft.project(
+        recording,
+        DraftWeight::Dense(weights.wu_bf16.bf16_buffer()),
+        proj_in(parent_raw),
+    )?;
+    kernels.draft.tree_layer_norm(
+        recording,
+        DraftTreeLayerNorm {
+            out: buffer(&out.parent)?.slice(start * rank..stop * rank)?,
+            input: parent_raw,
+            depth: rows,
+            dim: rank,
+        },
+    )
+}
+
+fn run_vocab_chunk(
+    device: &CudaDevice,
     embed_raw: &[u8],
     embed_dtype: TensorDtype,
-    (vocab, dim, rank): (usize, usize, usize),
-    (w_vec, wv, wu): (&[f32], &[f32], &[f32]),
-) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+    (weights, scratch, out): (&VocabWeights, &VocabScratch, &VocabTables),
+    (start, rows, dim, rank): (usize, usize, usize, usize),
+    use_cublas: bool,
+) -> Result<()> {
     let elem_bytes = match embed_dtype {
         TensorDtype::BF16 => size_of::<u16>(),
         TensorDtype::F32 => size_of::<f32>(),
@@ -339,86 +452,125 @@ fn project_vocab_tables(
     let row_bytes = dim
         .checked_mul(elem_bytes)
         .ok_or_else(|| Error::invalid("embedding row bytes overflow"))?;
-    let mut unary = vec![0.0_f32; vocab];
-    let mut child = vec![0.0_f32; vocab * rank];
-    let mut parent = vec![0.0_f32; vocab * rank];
-    let dim_u32 = u32::try_from(dim).map_err(|_| Error::invalid("embed dim exceeds u32"))?;
-    let rank_u32 = u32::try_from(rank).map_err(|_| Error::invalid("proj rank exceeds u32"))?;
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "embedding and projection dimensions fit in f32 mantissa"
-    )]
-    let (dim_f, rank_f) = (dim_u32 as f32, rank_u32 as f32);
-    let mut norm_row = vec![0.0_f32; dim];
-    let mut p_row = vec![0.0_f32; rank];
-
-    for start in (0..vocab).step_by(VOCAB_CHUNK_ROWS) {
-        let stop = (start + VOCAB_CHUNK_ROWS).min(vocab);
-        for tok in start..stop {
-            let slice = &embed_raw[tok * row_bytes..(tok + 1) * row_bytes];
-            let mut sum_sq = 0.0_f32;
-            for (col, dst) in norm_row.iter_mut().enumerate() {
-                let val = match embed_dtype {
-                    TensorDtype::BF16 => {
-                        let bits = u16::from_le_bytes([slice[col * 2], slice[col * 2 + 1]]);
-                        bf16::from_bits(bits).to_f32()
-                    }
-                    TensorDtype::F32 => {
-                        let base = col * F32_BYTES;
-                        let bytes = &slice[base..base + F32_BYTES];
-                        f32::from_le_bytes(
-                            bytes
-                                .try_into()
-                                .map_err(|_| Error::invalid("truncated F32 embedding value"))?,
-                        )
-                    }
-                    _ => 0.0,
-                };
-                *dst = val;
-                sum_sq = val.mul_add(val, sum_sq);
-            }
-            let inv_rms = 1.0 / (sum_sq / dim_f + NORM_EPS).sqrt();
-            for dst in &mut norm_row {
-                *dst *= inv_rms;
-            }
-            unary[tok] = norm_row
-                .iter()
-                .zip(w_vec)
-                .map(|(&a, &b)| a * b)
-                .sum::<f32>();
-            let mut mean = 0.0_f32;
-            for r in 0..rank {
-                let c_row = &wv[r * dim..(r + 1) * dim];
-                let u_row = &wu[r * dim..(r + 1) * dim];
-                child[tok * rank + r] = norm_row
-                    .iter()
-                    .zip(c_row)
-                    .map(|(&a, &b)| a * b)
-                    .sum::<f32>();
-                let pv = norm_row
-                    .iter()
-                    .zip(u_row)
-                    .map(|(&a, &b)| a * b)
-                    .sum::<f32>();
-                p_row[r] = pv;
-                mean += pv;
-            }
-            mean /= rank_f;
-            let var = p_row
-                .iter()
-                .map(|&v| {
-                    let d = v - mean;
-                    d * d
-                })
-                .sum::<f32>()
-                / rank_f;
-            let inv_std = 1.0 / (var + NORM_EPS).sqrt();
-            for r in 0..rank {
-                parent[tok * rank + r] = (p_row[r] - mean) * inv_std;
-            }
-        }
+    let stop = start + rows;
+    let slice = &embed_raw[start * row_bytes..stop * row_bytes];
+    let tile = device.tile();
+    let use_cublas = use_cublas && (rows * dim).is_multiple_of(NARROW_GRANULE);
+    let (in_bf16, in_f32) = match embed_dtype {
+        TensorDtype::BF16 => (Some(tile.upload(decode_bf16_slice(slice)?)?), None),
+        TensorDtype::F32 => (None, Some(tile.upload(decode_floats(slice, embed_dtype)?)?)),
+        _ => return Err(Error::unsupported("unsupported embedding dtype")),
+    };
+    let pre = tile.capture(|rec| {
+        record_vocab_pre(
+            device,
+            rec,
+            (weights, scratch, out),
+            (in_bf16.as_ref(), in_f32.as_ref()),
+            (start, rows, dim, rank),
+            use_cublas,
+        )
+    })?;
+    if !use_cublas {
+        return tile.sync(pre.launch());
     }
-    Ok((unary, child, parent))
+    tile.submit(&pre)?;
+    let elems = rows * dim;
+    let rank_elems = rows * rank;
+    let narrowed = buffer(&scratch.narrowed)?.slice(0..elems)?;
+    let parent_raw = buffer(&scratch.parent_raw)?.slice(0..rank_elems)?;
+    cublaslt::gemm_bf16(
+        device,
+        [rows, 1, dim],
+        narrowed,
+        buffer(&weights.w_bf16)?,
+        buffer(&out.unary)?.slice(start..stop)?,
+    )?;
+    cublaslt::gemm_bf16(
+        device,
+        [rows, rank, dim],
+        narrowed,
+        buffer(&weights.wv_bf16)?,
+        buffer(&out.child)?.slice(start * rank..stop * rank)?,
+    )?;
+    cublaslt::gemm_bf16(
+        device,
+        [rows, rank, dim],
+        narrowed,
+        buffer(&weights.wu_bf16)?,
+        parent_raw,
+    )?;
+    let post = tile.capture(|rec| {
+        device.kernels().draft.tree_layer_norm(
+            rec,
+            DraftTreeLayerNorm {
+                out: buffer(&out.parent)?.slice(start * rank..stop * rank)?,
+                input: parent_raw,
+                depth: rows,
+                dim: rank,
+            },
+        )
+    })?;
+    // Synchronize before `in_bf16` / `in_f32` drop at the end of the chunk.
+    tile.sync(post.launch())
+}
+
+pub(super) fn project_vocab_tables_gpu(
+    device: &CudaDevice,
+    embed_raw: &[u8],
+    embed_dtype: TensorDtype,
+    (vocab, dim, rank): (usize, usize, usize),
+    (w_vec, wv, wu): (&[f32], &[f32], &[f32]),
+) -> Result<(Allocation<f32>, Allocation<f32>, Allocation<f32>)> {
+    let tile = device.tile();
+    let use_cublas = use_cublas && (rows * dim).is_multiple_of(NARROW_GRANULE);
+    let vocab_rank = vocab
+        .checked_mul(rank)
+        .ok_or_else(|| Error::invalid("vocab projection element count overflow"))?;
+    let tables = VocabTables {
+        unary: tile.zeros::<f32>(vocab)?,
+        child: tile.zeros::<f32>(vocab_rank)?,
+        parent: tile.zeros::<f32>(vocab_rank)?,
+    };
+    if vocab == 0 {
+        return Ok((tables.unary, tables.child, tables.parent));
+    }
+    let weights = VocabWeights {
+        ones: tile.upload(vec![1.0_f32; dim])?,
+        w_bf16: tile.upload(pack_f32_to_bf16(w_vec))?,
+        wv_bf16: tile.upload(pack_f32_to_bf16(wv))?,
+        wu_bf16: tile.upload(pack_f32_to_bf16(wu))?,
+    };
+    let chunk_cap = VOCAB_CHUNK_ROWS.min(vocab);
+    let chunk_elems = chunk_cap
+        .checked_mul(dim)
+        .ok_or_else(|| Error::invalid("vocab chunk element count overflow"))?;
+    let chunk_rank = chunk_cap
+        .checked_mul(rank)
+        .ok_or_else(|| Error::invalid("vocab chunk rank element count overflow"))?;
+    let scratch = VocabScratch {
+        widened: tile.zeros::<f32>(if embed_dtype == TensorDtype::BF16 {
+            chunk_elems
+        } else {
+            0
+        })?,
+        norm: tile.zeros::<f32>(chunk_elems)?,
+        narrowed: tile.zeros::<bf16>(chunk_elems)?,
+        parent_raw: tile.zeros::<f32>(chunk_rank)?,
+    };
+    let use_cublas = cublaslt::available();
+    for start in (0..vocab).step_by(VOCAB_CHUNK_ROWS) {
+        let rows = (start + VOCAB_CHUNK_ROWS).min(vocab) - start;
+        run_vocab_chunk(
+            device,
+            embed_raw,
+            embed_dtype,
+            (&weights, &scratch, &tables),
+            (start, rows, dim, rank),
+            use_cublas,
+        )?;
+    }
+    Ok((tables.unary, tables.child, tables.parent))
 }
 
 impl TreeScorerWeights {
@@ -446,7 +598,8 @@ impl TreeScorerWeights {
         let w_vec = read_as_f32(package, require_head(spec, "w.weight")?)?;
         let wv = read_as_f32(package, require_head(spec, "Wv.weight")?)?;
         let wu = read_as_f32(package, require_head(spec, "Wu.weight")?)?;
-        let (unary_h, child_h, parent_h) = project_vocab_tables(
+        let (unary, child, parent) = project_vocab_tables_gpu(
+            device,
             &embed_raw,
             embed_src.dtype,
             (vocab, embed_dim, config.proj_rank),
@@ -489,20 +642,16 @@ impl TreeScorerWeights {
         add(&mut total_bytes, n)?;
         add(
             &mut total_bytes,
-            checked_mul_u64(unary_h.len(), size_of::<f32>())?,
+            checked_mul_u64(unary.len(), size_of::<f32>())?,
         )?;
         add(
             &mut total_bytes,
-            checked_mul_u64(child_h.len(), size_of::<f32>())?,
+            checked_mul_u64(child.len(), size_of::<f32>())?,
         )?;
         add(
             &mut total_bytes,
-            checked_mul_u64(parent_h.len(), size_of::<f32>())?,
+            checked_mul_u64(parent.len(), size_of::<f32>())?,
         )?;
-        let rt = device.runtime();
-        let unary = rt.upload(unary_h)?;
-        let child = rt.upload(child_h)?;
-        let parent = rt.upload(parent_h)?;
         Ok(Self {
             config,
             vocab,
