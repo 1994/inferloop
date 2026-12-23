@@ -27,10 +27,10 @@ pub(super) struct LibraryHead {
 impl LibraryHead {
     /// Warm the library for `rows` proposal rows, writing the warmup into `logits`. `None` keeps
     /// the draft kernel: the head is not channel-scaled FP8, the batch is too narrow, or the
-    /// library has no algorithm for this device and shape.
+    /// library cannot run this shape on this device.
     ///
     /// # Errors
-    /// Reports allocation and library failures.
+    /// Reports allocation failures.
     pub fn new(
         device: &CudaDevice,
         head: &ProjectionWeight,
@@ -57,7 +57,10 @@ impl LibraryHead {
             output: buffer(logits)?,
             extents: [rows, logits.len() / rows, columns],
         };
-        let ready = warmed.support.prepare(gemm).map_err(device_error)?;
+        let ready = warmed.support.prepare(gemm).unwrap_or_else(|error| {
+            tracing::warn!(target: "infer::tuning", rows, %error, "draft head cuBLASLt warmup failed: its own kernel remains");
+            false
+        });
         Ok(ready.then_some(warmed))
     }
 
