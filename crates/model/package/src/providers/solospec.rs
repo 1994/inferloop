@@ -311,8 +311,8 @@ pub fn parse_adapter_config(raw: &[u8]) -> Result<SoloSpecAdapterConfig> {
 /// Parse and validate `litetree/config.json`.
 ///
 /// # Errors
-/// Rejects malformed JSON, zero dimensions, candidate counts above [`MAX_CANDIDATES`], or tree
-/// budgets above [`MAX_TREE_BUDGET`].
+/// Rejects malformed JSON, zero dimensions, candidate counts above `MAX_CANDIDATES`, or tree
+/// budgets above `MAX_TREE_BUDGET`.
 pub fn parse_litetree_config(raw: &[u8]) -> Result<LiteTreeConfig> {
     let cfg: RawLiteTreeConfig = from_slice(raw).map_err(|err| Error::invalid(err.to_string()))?;
     if cfg.candidates == 0 || cfg.candidates > MAX_CANDIDATES {
