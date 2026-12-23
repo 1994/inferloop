@@ -165,8 +165,9 @@ __device__ __forceinline__ void draft_bf16_mma_impl(
     const int warp_id = tid >> 5;
     const int warp_m = warp_id / WARPS_N;
     const int warp_n = warp_id % WARPS_N;
-    const int m_base = static_cast<int>(blockIdx.y) * BM;
-    const int n_base = static_cast<int>(blockIdx.x) * BN;
+    // Row tiles on x, output tiles on y: the row tiles of one weight tile run together.
+    const int m_base = static_cast<int>(blockIdx.x) * BM;
+    const int n_base = static_cast<int>(blockIdx.y) * BN;
 
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[MTILES][NTILES];
 #pragma unroll
@@ -225,8 +226,9 @@ __device__ __forceinline__ void draft_bf16_mma_impl(
     }
 #else
     const int tid = static_cast<int>(threadIdx.x);
-    const int m_base = static_cast<int>(blockIdx.y) * BM;
-    const int n_base = static_cast<int>(blockIdx.x) * BN;
+    // Row tiles on x, output tiles on y: the row tiles of one weight tile run together.
+    const int m_base = static_cast<int>(blockIdx.x) * BM;
+    const int n_base = static_cast<int>(blockIdx.y) * BN;
     for (int idx = tid; idx < BM * BN; idx += THREADS) {
         const int gm = m_base + (idx / BN);
         const int gn = n_base + (idx % BN);

@@ -281,6 +281,8 @@ const BF16_VECTOR: usize = 8;
 const MMA_THREADS: u32 = 128;
 const MMA_BM: usize = 32;
 const MMA_BN: usize = 64;
+/// Largest `gridDim.y` a launch accepts.
+const MAX_GRID_Y: usize = 65_535;
 const MMA_NARROW_TILE: usize = 16;
 const MMA_NARROW_MAX_OUTPUTS: usize = 64;
 /// Outputs the CUDA-core skinny projection takes (`SKINNY_MAX_OUTPUTS`): a few FLOPs per input
@@ -370,6 +372,21 @@ fn launch_record(
     record_kernel(recording, &func, grid, threads, false, args)
 }
 
+/// Grid of the 32x64 dense MMA entries: row tiles on x, so the row tiles sharing one weight tile
+/// run together and read it from DRAM once; output tiles on y.
+///
+/// # Errors
+/// Fails when the output tiles exceed `gridDim.y`.
+fn mma_grid(rows: usize, outputs: usize) -> Result<(u32, u32, u32)> {
+    let output_tiles = outputs.div_ceil(MMA_BN);
+    if output_tiles > MAX_GRID_Y {
+        return Err(Error::invalid(
+            "dense projection outputs exceed the MMA grid",
+        ));
+    }
+    Ok((u32_of(rows.div_ceil(MMA_BM))?, u32_of(output_tiles)?, 1))
+}
+
 fn launch_dense_bf16_matrix(
     ordinal: usize,
     recording: &Recording<'_>,
@@ -426,9 +443,11 @@ fn launch_dense_bf16_matrix(
                 (MMA_THREADS, 1, 1),
             )
         } else {
-            let gx = u32_of(outputs.div_ceil(MMA_BN))?;
-            let gy = u32_of(rows.div_ceil(MMA_BM))?;
-            ("proj_dense_bf16_mma", (gx, gy, 1), (MMA_THREADS, 1, 1))
+            (
+                "proj_dense_bf16_mma",
+                mma_grid(rows, outputs)?,
+                (MMA_THREADS, 1, 1),
+            )
         }
     } else {
         let (grid, threads) = gemm_grid(rows, outputs)?;
@@ -1323,11 +1342,7 @@ impl FatbinProjection {
         let (entry, grid, threads) = if use_mma {
             (
                 "proj_dense_bf16_mma_io",
-                (
-                    u32_of(outputs.div_ceil(MMA_BN))?,
-                    u32_of(rows.div_ceil(MMA_BM))?,
-                    1,
-                ),
+                mma_grid(rows, outputs)?,
                 (MMA_THREADS, 1, 1),
             )
         } else {
@@ -1395,11 +1410,7 @@ impl FatbinProjection {
         let (entry, grid, threads) = if use_mma {
             (
                 "proj_dense_bf16_mma_f32",
-                (
-                    u32_of(outputs.div_ceil(MMA_BN))?,
-                    u32_of(rows.div_ceil(MMA_BM))?,
-                    1,
-                ),
+                mma_grid(rows, outputs)?,
                 (MMA_THREADS, 1, 1),
             )
         } else {
