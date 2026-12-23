@@ -1,8 +1,8 @@
 use crate::aot::kernels;
 use crate::aot::runtime::{Allocation, Device};
 use crate::contract::draft::{
-    DraftTreeBuildBestFirst, DraftTreeLayerNorm, DraftTreeRmsTail, DraftTreeScoreLattice,
-    DraftTreeSortLattice,
+    DraftTreeBuildBestFirst, DraftTreeLayerNorm, DraftTreeLogSoftmaxTopK, DraftTreePrepareVerify,
+    DraftTreeRmsTail, DraftTreeScoreLattice, DraftTreeSortLattice,
 };
 use crate::contract::recording::Recording;
 use infer_core::Result;
@@ -418,4 +418,141 @@ fn fatbin_tree_scorer_matches_cpu_reference() {
 
     let norms = check_norms_and_project(&device, &f);
     check_lattice_and_tree(&device, &f, norms, &want_scores, &want_tree);
+}
+
+#[test]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
+fn fatbin_tree_log_softmax_topk_matches_scalar_reference() {
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let draft = kernels(0).draft;
+    let slots = 2_usize;
+    let depth = 2_usize;
+    let budget = depth + 1;
+    let vocab = 300_usize;
+    let k = 8_usize;
+    let mask_id = 7_usize;
+    let mut logits = vec![0.0_f32; slots * budget * vocab];
+    for (i, slot) in logits.iter_mut().enumerate() {
+        let bucket = f32::from(u16::try_from((i * 73 + 19) % 101).expect("bucket"));
+        *slot = (bucket - 50.0) * 0.08;
+    }
+    // Put a massive logit on the masked token to confirm suppression before softmax.
+    logits[vocab + mask_id] = 50.0;
+    // Create an exact tie to verify deterministic smaller-ID tie breaking.
+    logits[2 * vocab + 40] = 6.0;
+    logits[2 * vocab + 12] = 6.0;
+    let prefix_lens = vec![5_i32, -1];
+    let d_logits = device.upload(logits.clone()).expect("logits");
+    let d_prefix = device.upload(prefix_lens).expect("prefix");
+    let d_ids = device.zeros::<i32>(slots * depth * k).expect("ids");
+    let d_lp = device.zeros::<f32>(slots * depth * k).expect("lp");
+    run_graph(&device, |rec| {
+        draft.tree_log_softmax_topk(
+            rec,
+            DraftTreeLogSoftmaxTopK {
+                out_ids: d_ids.buffer(),
+                out_log_probs: d_lp.buffer(),
+                logits: d_logits.buffer(),
+                prefix_lens: d_prefix.buffer(),
+                slots,
+                depth,
+                budget,
+                vocab,
+                candidates: k,
+                mask_token_id: i32::try_from(mask_id).expect("mask id"),
+            },
+        )
+    })
+    .expect("topk graph");
+    let got_ids = device.read(&d_ids).expect("ids");
+    let got_lp = device.read(&d_lp).expect("lp");
+    for pos in 0..depth {
+        let row = &logits[(pos + 1) * vocab..(pos + 2) * vocab];
+        let mut pairs: Vec<(usize, f32)> = row
+            .iter()
+            .enumerate()
+            .filter(|&(col, _)| col != mask_id)
+            .map(|(col, &v)| (col, v))
+            .collect();
+        pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let max_v = pairs[0].1;
+        let lse = max_v
+            + pairs
+                .iter()
+                .map(|&(_, v)| (v - max_v).exp())
+                .sum::<f32>()
+                .ln();
+        for c in 0..k {
+            let want_id = i32::try_from(pairs[c].0).expect("tok");
+            let want_lp = pairs[c].1 - lse;
+            assert_eq!(got_ids[pos * k + c], want_id, "pos {pos} c {c}");
+            assert!(
+                (got_lp[pos * k + c] - want_lp).abs() <= TOL,
+                "pos {pos} c {c}: got {}, want {want_lp}",
+                got_lp[pos * k + c]
+            );
+        }
+    }
+    assert!(
+        got_ids[depth * k..].iter().all(|&v| v == 0),
+        "inactive slot ids must stay untouched"
+    );
+}
+
+#[test]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
+fn fatbin_tree_prepare_verify_builds_masks_and_metadata() {
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let draft = kernels(0).draft;
+    let slots = 2_usize;
+    let budget = 5_usize;
+    let tree_tokens = vec![10_i32, 11, 12, 13, 14, 20, 21, 22, 23, 24];
+    let tree_parents = vec![-1_i32, 0, 0, 1, 2, -1, 0, 0, 1, 2];
+    let tree_depths = vec![0_i32, 1, 1, 2, 2, 0, 1, 1, 2, 2];
+    let prefix_lens = vec![12_i32, -1];
+    let rotary_bases = vec![40_i32, 99];
+    let d_toks = device.upload(tree_tokens.clone()).expect("toks");
+    let d_pars = device.upload(tree_parents).expect("pars");
+    let d_deps = device.upload(tree_depths.clone()).expect("deps");
+    let d_pref = device.upload(prefix_lens).expect("pref");
+    let d_rope = device.upload(rotary_bases).expect("rope");
+    let d_masks = device.zeros::<i32>(slots * budget).expect("masks");
+    let d_meta = device.zeros::<i32>(slots * budget * 4).expect("meta");
+    run_graph(&device, |rec| {
+        draft.tree_prepare_verify(
+            rec,
+            DraftTreePrepareVerify {
+                out_ancestor_masks: d_masks.buffer(),
+                out_verify_metadata: d_meta.buffer(),
+                tree_tokens: d_toks.buffer(),
+                tree_parents: d_pars.buffer(),
+                tree_depths: d_deps.buffer(),
+                prefix_lens: d_pref.buffer(),
+                rotary_bases: d_rope.buffer(),
+                slots,
+                budget,
+            },
+        )
+    })
+    .expect("prepare graph");
+    let got_masks = device.read(&d_masks).expect("masks");
+    let got_meta = device.read(&d_meta).expect("meta");
+    assert_eq!(
+        &got_masks[..budget],
+        &[0b00001, 0b00011, 0b00101, 0b01011, 0b10101]
+    );
+    assert!(got_masks[budget..].iter().all(|&m| m == 0));
+    for n in 0..budget {
+        assert_eq!(
+            &got_meta[n * 4..(n + 1) * 4],
+            &[
+                40 + tree_depths[n],
+                tree_tokens[n],
+                12 + i32::try_from(n).expect("n"),
+                0
+            ]
+        );
+        let off = (budget + n) * 4;
+        assert_eq!(&got_meta[off..off + 4], &[0, 0, -1, 0]);
+    }
 }

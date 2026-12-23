@@ -14,8 +14,8 @@ use crate::contract::draft::{
     DraftFactorScores, DraftGatedMsg, DraftGatherExactPred, DraftL2ScaleNorm, DraftNorm,
     DraftPlainRmsNorm, DraftPreparePred, DraftPrepareRead, DraftProjection, DraftRefineScores,
     DraftRingStore, DraftRmsResidual, DraftRope, DraftSplit, DraftTop, DraftTreeBuildBestFirst,
-    DraftTreeLayerNorm, DraftTreeRmsTail, DraftTreeScoreLattice, DraftTreeSortLattice, DraftWalk,
-    DraftWeight,
+    DraftTreeLayerNorm, DraftTreeLogSoftmaxTopK, DraftTreePrepareVerify, DraftTreeRmsTail,
+    DraftTreeScoreLattice, DraftTreeSortLattice, DraftWalk, DraftWeight,
 };
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
@@ -37,6 +37,7 @@ const MAX_ATTN_DIM: usize = 512;
 const COEFF_STRIDE_FACTOR: usize = 4;
 const TREE_SCORE_THREADS: u32 = 128;
 const TREE_SORT_THREADS: u32 = 64;
+const TREE_META_FIELDS: usize = 4;
 const TREE_MAX_CANDIDATES: usize = 64;
 const TREE_MAX_BUDGET: usize = 32;
 const TREE_MAX_STATIC_SMEM_BYTES: usize = 48 * 1024;
@@ -59,7 +60,7 @@ const ENTRIES: [&str; 15] = [
     "draft_top_partial",
 ];
 
-const EXTRA_ENTRIES: [&str; 19] = [
+const EXTRA_ENTRIES: [&str; 21] = [
     "draft_top_finish",
     "draft_select_walk",
     "draft_l2_scale_norm",
@@ -79,10 +80,12 @@ const EXTRA_ENTRIES: [&str; 19] = [
     "draft_tree_score_lattice",
     "draft_tree_sort_lattice",
     "draft_tree_build_best_first",
+    "draft_tree_log_softmax_topk",
+    "draft_tree_prepare_verify",
 ];
 
 fn draft_entries(ordinal: usize) -> Result<Arc<CoreEntries>> {
-    static ALL_ENTRIES: [&str; 34] = [
+    static ALL_ENTRIES: [&str; 36] = [
         ENTRIES[0],
         ENTRIES[1],
         ENTRIES[2],
@@ -117,6 +120,8 @@ fn draft_entries(ordinal: usize) -> Result<Arc<CoreEntries>> {
         EXTRA_ENTRIES[16],
         EXTRA_ENTRIES[17],
         EXTRA_ENTRIES[18],
+        EXTRA_ENTRIES[19],
+        EXTRA_ENTRIES[20],
     ];
     static LOADED: ModuleCache = OnceLock::new();
     load_cached(&LOADED, ordinal, "draft-ops", DRAFT_FATBIN, &ALL_ENTRIES)
@@ -1732,6 +1737,120 @@ impl Draft for FatbinDraft {
                 Argument::buffer(op.seed),
                 Argument::I32(idx(op.rows)?),
                 Argument::I32(idx(op.candidates)?),
+                Argument::I32(idx(op.budget)?),
+            ],
+        )
+    }
+
+    fn tree_log_softmax_topk(
+        &self,
+        recording: &Recording<'_>,
+        op: DraftTreeLogSoftmaxTopK<'_>,
+    ) -> Result<()> {
+        if op.slots == 0
+            || op.depth == 0
+            || op.budget <= op.depth
+            || op.budget > TREE_MAX_BUDGET
+            || op.vocab == 0
+            || op.candidates == 0
+            || op.candidates > TREE_MAX_CANDIDATES
+            || op.candidates > op.vocab
+        {
+            return Err(Error::invalid(
+                "draft tree_log_softmax_topk geometry invalid",
+            ));
+        }
+        let rows = op.slots * op.depth;
+        let out_elems = rows * op.candidates;
+        let _ = op.out_ids.require("tree_topk out_ids", out_elems)?;
+        let _ = op
+            .out_log_probs
+            .require("tree_topk out_log_probs", out_elems)?;
+        let _ = op
+            .logits
+            .require("tree_topk logits", op.slots * op.budget * op.vocab)?;
+        let _ = op.prefix_lens.require("tree_topk prefix_lens", op.slots)?;
+        recording.retain(op.out_ids);
+        recording.retain(op.out_log_probs);
+        recording.retain(op.logits);
+        recording.retain(op.prefix_lens);
+        let entries = draft_entries(self.ordinal)?;
+        let function = entries.function("draft_tree_log_softmax_topk")?;
+        record_3d(
+            recording,
+            function,
+            (u32_of(rows)?, 1, 1),
+            THREADS,
+            false,
+            vec![
+                Argument::buffer(op.out_ids),
+                Argument::buffer(op.out_log_probs),
+                Argument::buffer(op.logits),
+                Argument::buffer(op.prefix_lens),
+                Argument::I32(idx(op.slots)?),
+                Argument::I32(idx(op.depth)?),
+                Argument::I32(idx(op.budget)?),
+                Argument::I32(idx(op.vocab)?),
+                Argument::I32(idx(op.candidates)?),
+                Argument::I32(op.mask_token_id),
+            ],
+        )
+    }
+
+    fn tree_prepare_verify(
+        &self,
+        recording: &Recording<'_>,
+        op: DraftTreePrepareVerify<'_>,
+    ) -> Result<()> {
+        if op.slots == 0 || op.budget == 0 || op.budget > TREE_MAX_BUDGET {
+            return Err(Error::invalid("draft tree_prepare_verify geometry invalid"));
+        }
+        let nodes = op.slots * op.budget;
+        let _ = op
+            .out_ancestor_masks
+            .require("tree_prepare ancestor_masks", nodes)?;
+        let _ = op
+            .out_verify_metadata
+            .require("tree_prepare verify_metadata", nodes * TREE_META_FIELDS)?;
+        let _ = op.tree_tokens.require("tree_prepare tree_tokens", nodes)?;
+        let _ = op
+            .tree_parents
+            .require("tree_prepare tree_parents", nodes)?;
+        let _ = op.tree_depths.require("tree_prepare tree_depths", nodes)?;
+        let _ = op
+            .prefix_lens
+            .require("tree_prepare prefix_lens", op.slots)?;
+        let _ = op
+            .rotary_bases
+            .require("tree_prepare rotary_bases", op.slots)?;
+        for buf in [
+            op.out_ancestor_masks,
+            op.out_verify_metadata,
+            op.tree_tokens,
+            op.tree_parents,
+            op.tree_depths,
+            op.prefix_lens,
+            op.rotary_bases,
+        ] {
+            recording.retain(buf);
+        }
+        let entries = draft_entries(self.ordinal)?;
+        let function = entries.function("draft_tree_prepare_verify")?;
+        record_3d(
+            recording,
+            function,
+            (u32_of(op.slots)?, 1, 1),
+            WARP_THREADS,
+            false,
+            vec![
+                Argument::buffer(op.out_ancestor_masks),
+                Argument::buffer(op.out_verify_metadata),
+                Argument::buffer(op.tree_tokens),
+                Argument::buffer(op.tree_parents),
+                Argument::buffer(op.tree_depths),
+                Argument::buffer(op.prefix_lens),
+                Argument::buffer(op.rotary_bases),
+                Argument::I32(idx(op.slots)?),
                 Argument::I32(idx(op.budget)?),
             ],
         )

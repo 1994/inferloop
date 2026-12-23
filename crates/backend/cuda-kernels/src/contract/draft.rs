@@ -400,6 +400,36 @@ pub struct DraftTreeBuildBestFirst<'a> {
     pub budget: usize,
 }
 
+/// Mask `mask_token_id`, compute row-wise `log_softmax`, and extract top-`K` `(id, log_prob)`
+/// pairs for each draft position `1..budget` of every active slot.
+#[derive(Clone, Copy, Debug)]
+pub struct DraftTreeLogSoftmaxTopK<'a> {
+    pub out_ids: Buffer<'a, i32>,
+    pub out_log_probs: Buffer<'a, f32>,
+    pub logits: Buffer<'a, f32>,
+    pub prefix_lens: Buffer<'a, i32>,
+    pub slots: usize,
+    pub depth: usize,
+    pub budget: usize,
+    pub vocab: usize,
+    pub candidates: usize,
+    pub mask_token_id: i32,
+}
+
+/// Build 32-bit ancestor masks and Pass-2 verification metadata from a drafted tree.
+#[derive(Clone, Copy, Debug)]
+pub struct DraftTreePrepareVerify<'a> {
+    pub out_ancestor_masks: Buffer<'a, i32>,
+    pub out_verify_metadata: Buffer<'a, i32>,
+    pub tree_tokens: Buffer<'a, i32>,
+    pub tree_parents: Buffer<'a, i32>,
+    pub tree_depths: Buffer<'a, i32>,
+    pub prefix_lens: Buffer<'a, i32>,
+    pub rotary_bases: Buffer<'a, i32>,
+    pub slots: usize,
+    pub budget: usize,
+}
+
 /// Block-draft kernels. Every method records and never waits.
 ///
 /// # Errors of every method
@@ -661,6 +691,30 @@ pub trait Draft: Send + Sync {
     ) -> Result<()> {
         let _ = (recording, op);
         Err(unsupported("Draft::tree_build_best_first"))
+    }
+
+    /// Extract masked `log_softmax` top-`K` `(id, log_prob)` rows for each draft step.
+    /// # Errors
+    /// See the trait.
+    fn tree_log_softmax_topk(
+        &self,
+        recording: &Recording<'_>,
+        op: DraftTreeLogSoftmaxTopK<'_>,
+    ) -> Result<()> {
+        let _ = (recording, op);
+        Err(unsupported("Draft::tree_log_softmax_topk"))
+    }
+
+    /// Build 32-bit ancestor masks and Pass-2 metadata for each active slot's draft tree.
+    /// # Errors
+    /// See the trait.
+    fn tree_prepare_verify(
+        &self,
+        recording: &Recording<'_>,
+        op: DraftTreePrepareVerify<'_>,
+    ) -> Result<()> {
+        let _ = (recording, op);
+        Err(unsupported("Draft::tree_prepare_verify"))
     }
 }
 

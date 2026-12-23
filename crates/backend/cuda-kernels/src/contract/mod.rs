@@ -43,7 +43,8 @@ pub use draft::{
     DraftContextSplit, DraftConv, DraftGatedMsg, DraftGatherExactPred, DraftL2ScaleNorm, DraftNorm,
     DraftPlainRmsNorm, DraftPreparePred, DraftProjection, DraftRefineScores, DraftRingStore,
     DraftRmsResidual, DraftRope, DraftSplit, DraftTop, DraftTreeBuildBestFirst, DraftTreeLayerNorm,
-    DraftTreeRmsTail, DraftTreeScoreLattice, DraftTreeSortLattice, DraftWalk, DraftWeight,
+    DraftTreeLogSoftmaxTopK, DraftTreePrepareVerify, DraftTreeRmsTail, DraftTreeScoreLattice,
+    DraftTreeSortLattice, DraftWalk, DraftWeight,
 };
 pub use encoder::{
     Conv2dGeometry, ENCODER_ATTN_BR, ENCODER_MAX_HEAD_DIM, Encoder, EncoderAttentionBuffers,

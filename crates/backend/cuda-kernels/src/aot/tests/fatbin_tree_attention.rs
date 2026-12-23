@@ -101,7 +101,7 @@ fn prepare_kv(
     encoding: KvCacheEncoding,
     capacity: usize,
     total_logical: usize,
-    page0: usize,
+    slot_page: usize,
 ) -> PreparedKv {
     let row_bytes = if encoding == KvCacheEncoding::NvFp4 {
         nvfp4_reference::row_bytes(DIM)
@@ -117,7 +117,7 @@ fn prepare_kv(
     let mut decoded_slot0 = [0, 1].map(|_| vec![0.0_f32; KV_HEADS * total_logical * DIM]);
     for kv in 0..KV_HEADS {
         for pos in 0..total_logical {
-            let phys = page0 * PAGE + pos;
+            let phys = slot_page * PAGE + pos;
             for side in 0..2 {
                 let raw: Vec<f32> = (0..DIM)
                     .map(|c| wave(kv * 1000 + pos * DIM + c, side + 1))
