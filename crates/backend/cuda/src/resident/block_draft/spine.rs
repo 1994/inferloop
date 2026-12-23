@@ -4,7 +4,7 @@ use super::weights::{DraftWeights, SpineGeometry, SpineWeights};
 use super::{ProposeBuffers, Recorder, buffer, error, record_gemm, try_record_dense_group, zeros};
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::Allocation;
-use infer_core::{Error, Result};
+use infer_core::Result;
 use infer_cuda_kernels::contract::Buffer;
 use infer_cuda_kernels::contract::draft::{
     DraftCandBase, DraftCausalWalk, DraftFactorScores, DraftGatedMsg, DraftGatherExactPred,
