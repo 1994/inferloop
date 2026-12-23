@@ -1,6 +1,7 @@
 //! Explicit stream futures for execution; synchronous adapters are diagnostic compatibility.
 use super::CudaDevice;
 use infer_core::Result;
+use infer_executor::FAULT_PROBE_INTERVAL;
 use std::{
     future::Future,
     pin::pin,
@@ -36,7 +37,8 @@ pub fn block_on<T>(future: impl Future<Output = T>) -> T {
     loop {
         match future.as_mut().poll(&mut context) {
             Poll::Ready(output) => return output,
-            Poll::Pending => thread::park(),
+            // After a stream fault the driver may never wake this thread.
+            Poll::Pending => thread::park_timeout(FAULT_PROBE_INTERVAL),
         }
     }
 }
