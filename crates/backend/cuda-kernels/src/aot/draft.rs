@@ -190,7 +190,7 @@ pub struct FatbinDraft {
 
 fn retain_lattice_buffers(
     recording: &Recording<'_>,
-    op: DraftTreeScoreLattice<'_>,
+    op: &DraftTreeScoreLattice<'_>,
     (slots, mlp_in, mlp_out, lattice): (usize, usize, usize, usize),
 ) -> Result<()> {
     let _ = op.out.require("tree_score_lattice out", lattice)?;
@@ -1595,7 +1595,7 @@ impl Draft for FatbinDraft {
             ));
         }
         let lattice = op.depth * slots * op.candidates;
-        retain_lattice_buffers(recording, op, (slots, mlp_in, mlp_out, lattice))?;
+        retain_lattice_buffers(recording, &op, (slots, mlp_in, mlp_out, lattice))?;
         let entries = draft_entries(self.ordinal)?;
         let function = entries.function("draft_tree_score_lattice")?;
         LaunchSpec::new(
