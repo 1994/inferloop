@@ -35,7 +35,9 @@ impl TileState {
         borrowed(buffer, self.ordinal, &[buffer.len()])
     }
 
-    /// Scale each row of `x` by its own scalar, rows being `out.len() / scalar.len()` wide.
+    /// Scale each row of `x` by its own scalar, rows being `out.len() / scalar.len()` wide; the
+    /// caller has validated the extents. A row width the 2-D tile does not divide scales row by
+    /// row through the 1-D kernel.
     fn scale_rows(
         &self,
         recording: &Recording<'_>,
@@ -45,12 +47,17 @@ impl TileState {
     ) -> Result<()> {
         let rows = scalar.len();
         let width = out.len() / rows;
-        if !out.len().is_multiple_of(rows)
-            || width == 0
-            || !width.is_multiple_of(TILE)
-            || x.len() != out.len()
-        {
-            return Err(Error::invalid("row scale buffers"));
+        if !width.is_multiple_of(TILE) {
+            for row in 0..rows {
+                let span = row * width..(row + 1) * width;
+                self.scale(
+                    recording,
+                    out.slice(span.clone())?,
+                    x.slice(span)?,
+                    scalar.slice(row..row + 1)?,
+                )?;
+            }
+            return Ok(());
         }
         let scope = capture_scope(recording)?;
         let shape = [rows, width];
@@ -179,6 +186,12 @@ impl State for TileState {
         x: Buffer<'_, f32>,
         scalar: Buffer<'_, f32>,
     ) -> Result<()> {
+        if x.len() != out.len() || scalar.is_empty() || !out.len().is_multiple_of(scalar.len()) {
+            return Err(Error::invalid("state scale buffers"));
+        }
+        if out.is_empty() {
+            return Ok(());
+        }
         if scalar.len() > 1 {
             return self.scale_rows(recording, out, x, scalar);
         }

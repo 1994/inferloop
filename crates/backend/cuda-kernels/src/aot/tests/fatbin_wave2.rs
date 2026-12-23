@@ -1484,8 +1484,8 @@ fn fatbin_state_bf16_copy_scale_split() {
     .expect("empty bf16 copy");
 }
 
-/// One scalar per row scales that row only, in F32 and BF16, and a scalar count that does not
-/// divide the buffer is rejected.
+/// One scalar per row scales that row only, in F32 and BF16; empty scalars, a scalar count that
+/// does not divide the buffer, and an input of another length are rejected.
 #[test]
 #[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_state_scale_by_row_matches_reference() {
@@ -1537,13 +1537,26 @@ fn fatbin_state_scale_by_row_matches_reference() {
     let d_uneven = device
         .upload(vec![1.0f32; ROWS + 2])
         .expect("uneven scalars");
-    let rejected = run_graph(&device, |rec| {
-        state.scale(rec, d_out.buffer(), d_in.buffer(), d_uneven.buffer())
+    let d_empty = device.zeros::<f32>(0).expect("empty scalars");
+    let d_short = device.zeros::<f32>(WIDTH).expect("short input");
+    let rejected = [
+        (d_in.buffer(), d_uneven.buffer(), "uneven scalars"),
+        (d_in.buffer(), d_empty.buffer(), "empty scalars"),
+        (d_short.buffer(), d_scalars.buffer(), "short input"),
+    ];
+    for (x, scalar, case) in rejected {
+        let result = run_graph(&device, |rec| state.scale(rec, d_out.buffer(), x, scalar));
+        assert!(result.is_err(), "f32 scale must reject {case}");
+    }
+    let result = run_graph(&device, |rec| {
+        state.scale_bf16(
+            rec,
+            d_out_bf16.bf16_buffer(),
+            d_in_bf16.bf16_buffer(),
+            d_uneven.buffer(),
+        )
     });
-    assert!(
-        rejected.is_err(),
-        "scalars that do not divide the buffer must be rejected"
-    );
+    assert!(result.is_err(), "bf16 scale must reject uneven scalars");
 }
 
 #[test]

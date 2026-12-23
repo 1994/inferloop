@@ -67,7 +67,6 @@ impl ActivationDtype {
             | TensorOp::Sigmoid
             | TensorOp::Add
             | TensorOp::Multiply
-            | TensorOp::Scale
             | TensorOp::MediaFeature { .. }
             | TensorOp::Delta { .. }
             | TensorOp::Attention {
@@ -76,6 +75,8 @@ impl ActivationDtype {
                 ..
             }
             | TensorOp::Split { .. } => true,
+            // The BF16 scale reads its scalars as F32, which only a constant gate provides.
+            TensorOp::Scale => weights.constants.contains_key(&node.inputs[1]),
             _ => false,
         });
         if all_supported { Self::Bf16 } else { Self::F32 }
