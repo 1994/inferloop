@@ -19,7 +19,7 @@ use infer_cuda_kernels::contract::{
     DraftRingStore, DraftRope, DraftSplit, DraftTop, DraftWalk, Kernels, LMHEAD_MAX_BATCH_ROWS,
     LMHEAD_MAX_TOPK, LMHEAD_TOP_BLOCKS, LmHeadTopKBuffers, MAX_DENSE_SEGMENT_ROWS,
     Partials as AttentionPartials, Projection, Recording, RowsKernel, RowsPlan, SegmentWeight,
-    stacked_mma_serves,
+    draft::DraftPrepareRead, stacked_mma_serves,
 };
 pub use weights::DraftWeights;
 
@@ -1689,12 +1689,16 @@ fn record_mlp_residual(
         (&weights.selector, g.spine, &w.spine)
     {
         r.draft
-            .add_norm(
+            .prepare_read(
                 r.recording,
-                DraftAddNorm {
-                    norm: hidden_norm(normed, residual, buffer(norm)?, &g),
-                    stream: buffer(&ds_bufs.final_pre)?,
+                DraftPrepareRead {
+                    raw: buffer(&ds_bufs.final_pre)?,
+                    normed: buffer(&ds_bufs.pre_rms)?,
+                    residual,
                     delta: projected,
+                    rows: w.rows,
+                    dim: g.hidden,
+                    eps: ds_geom.transfer_eps,
                 },
             )
             .map_err(error)?;

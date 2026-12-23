@@ -12,6 +12,9 @@ pub const ARCHITECTURES: [&str; 3] = [
     "DSpineQwen3ForCausalLM",
 ];
 
+/// Architecture declared by `DSpine2` shared-target-state draft checkpoints.
+pub const DSPINE2_ARCHITECTURE: &str = "Qwen4DSpine2DraftModel";
+
 /// Default epsilon for `AdjacentCausalInjection` L2/RMS projections when omitted.
 const DEFAULT_TRANSFER_EPS: f64 = 1e-6;
 /// Default `RMSNorm` epsilon when omitted.
@@ -20,13 +23,27 @@ const DEFAULT_NORM_EPS: f64 = 1e-6;
 const DEFAULT_SLIDING_WINDOW: usize = 2048;
 /// Minimum tokens in one `DSpine` speculative block (1 anchor + >=1 draft tokens).
 const MIN_BLOCK_SIZE: usize = 2;
+/// Minimum supported `head_topk` refinement width (must be a power of two).
+const MIN_HEAD_TOPK: usize = 2;
+/// Maximum supported `head_topk` refinement width (must be a power of two).
+const MAX_HEAD_TOPK: usize = 64;
+/// Expected scalar value for every native bridge version marker tensor.
+pub const EXPECTED_METADATA_VERSION: i64 = 1;
 
-/// Native bridge metadata tensors ignored after validating checkpoint integrity.
-pub const BRIDGE_METADATA_KEYS: [&str; 5] = [
+/// Native bridge scalar version tensors that must equal [`EXPECTED_METADATA_VERSION`].
+pub const VERSION_METADATA_KEYS: [&str; 4] = [
     "draft_block_causal_version",
     "last_write_refine_version",
     "selected_prefix_bridge.independent_write_version",
     "selected_prefix_bridge.terminal_disabled_version",
+];
+
+/// Native bridge metadata tensors ignored after validating checkpoint integrity.
+pub const BRIDGE_METADATA_KEYS: [&str; 5] = [
+    VERSION_METADATA_KEYS[0],
+    VERSION_METADATA_KEYS[1],
+    VERSION_METADATA_KEYS[2],
+    VERSION_METADATA_KEYS[3],
     "selected_prefix_bridge.out.weight",
 ];
 
@@ -75,7 +92,11 @@ struct SecondPassSection {
 #[derive(Debug, Deserialize)]
 struct RefineSection {
     kind: String,
+    #[serde(default)]
+    version: Option<usize>,
     head_topk: usize,
+    #[serde(default)]
+    weight: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -156,6 +177,43 @@ const fn default_norm_eps() -> f64 {
     DEFAULT_NORM_EPS
 }
 
+/// Whether `value` declares a `DSpine2` shared-target-state draft checkpoint.
+#[must_use]
+pub fn declares_dspine2(value: &Value) -> bool {
+    if value.get("dspine2_config").is_some_and(Value::is_object) {
+        return true;
+    }
+    value
+        .get("architectures")
+        .and_then(Value::as_array)
+        .is_some_and(|arches| {
+            arches
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|arch| arch == DSPINE2_ARCHITECTURE)
+        })
+}
+
+/// Whether `value` uses the native Tencent `selected_prefix_code_bridge` checkpoint format.
+#[must_use]
+pub fn is_native_config(value: &Value) -> bool {
+    value
+        .get("dflash_config")
+        .and_then(Value::as_object)
+        .is_some_and(|section| section.contains_key("selected_prefix_code_bridge"))
+}
+
+/// Clamp `config.sliding_window` to the target's `max_sequence` while preserving room for one
+/// full draft block.
+pub fn clamp_window_to_target(config: &mut DFlash2Config, target_max_sequence: usize) {
+    if target_max_sequence > 0 {
+        config.sliding_window = config
+            .sliding_window
+            .min(target_max_sequence)
+            .max(config.dflash_config.block_size);
+    }
+}
+
 /// Whether `value` declares a `DSpine` checkpoint configuration rather than plain `DFlash2`.
 #[must_use]
 pub fn declares_dspine(value: &Value) -> bool {
@@ -204,25 +262,48 @@ fn validate_native_bridge(raw: &RawDSpineConfig) -> Result<DSpineBridgeConfig> {
             "DSpine requires independent causal writes at every layer",
         ));
     }
-    let second = raw
-        .code_bridge_second_pass
-        .as_ref()
-        .ok_or_else(|| Error::invalid("DSpine requires code_bridge_second_pass settings"))?;
-    let refine = draft
-        .selected_prefix_last_write_refine
-        .as_ref()
-        .ok_or_else(|| {
-            Error::invalid("DSpine requires selected_prefix_last_write_refine settings")
-        })?;
-    if second.mode != "serial_table"
-        || raw.num_hidden_layers == 0
-        || second.first_exact != raw.num_hidden_layers - 1
-        || refine.kind != "exact_sender"
-        || second.head_topk != refine.head_topk
+    let mut second_topk = None;
+    if let Some(second) = raw.code_bridge_second_pass.as_ref() {
+        if second.mode != "serial_table"
+            || raw.num_hidden_layers == 0
+            || second.first_exact != raw.num_hidden_layers - 1
+        {
+            return Err(Error::invalid(
+                "DSpine requires serial_table code_bridge_second_pass on the last layer",
+            ));
+        }
+        second_topk = Some(second.head_topk);
+    }
+    let mut refine_topk = None;
+    if let Some(refine) = draft.selected_prefix_last_write_refine.as_ref() {
+        let version = refine.version.unwrap_or(1);
+        let weight = refine.weight.unwrap_or(1.0);
+        if refine.kind != "exact_sender" || version != 1 || !weight.is_finite() || weight < 0.0 {
+            return Err(Error::invalid(
+                "DSpine selected_prefix_last_write_refine must use exact_sender v1 with non-negative weight",
+            ));
+        }
+        refine_topk = Some(refine.head_topk);
+    }
+    let transition_top_k = match (second_topk, refine_topk) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(Error::invalid(
+                "DSpine refinement widths disagree between code_bridge_second_pass and selected_prefix_last_write_refine",
+            ));
+        }
+        (Some(k), _) | (_, Some(k)) => k,
+        (None, None) => {
+            return Err(Error::invalid(
+                "DSpine requires code_bridge_second_pass or selected_prefix_last_write_refine",
+            ));
+        }
+    };
+    if !transition_top_k.is_power_of_two()
+        || !(MIN_HEAD_TOPK..=MAX_HEAD_TOPK).contains(&transition_top_k)
     {
-        return Err(Error::invalid(
-            "DSpine requires matching serial last-write refinement settings",
-        ));
+        return Err(Error::invalid(format!(
+            "DSpine head_topk must be a power of two in {MIN_HEAD_TOPK}..={MAX_HEAD_TOPK}, got {transition_top_k}"
+        )));
     }
     let block_size = raw
         .block_size
@@ -231,7 +312,7 @@ fn validate_native_bridge(raw: &RawDSpineConfig) -> Result<DSpineBridgeConfig> {
     Ok(DSpineBridgeConfig {
         transfer_dim: bridge.code_size,
         message_dim: bridge.rank,
-        transition_top_k: second.head_topk,
+        transition_top_k,
         transfer_space_eps: bridge.eps,
         block_size,
         num_layers: raw.num_hidden_layers,

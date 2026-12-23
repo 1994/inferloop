@@ -1,8 +1,9 @@
 use crate::aot::kernels;
 use crate::aot::runtime::{Allocation, Device, bf16};
 use crate::contract::draft::{
-    DraftCausalWalk, DraftGatedMsg, DraftGatherExactPred, DraftL2ScaleNorm, DraftPlainRmsNorm,
-    DraftPreparePred, DraftProjection, DraftRefineScores, DraftRmsResidual, DraftWeight,
+    DraftCandBase, DraftCausalWalk, DraftFactorScores, DraftGatedMsg, DraftGatherExactPred,
+    DraftL2ScaleNorm, DraftPlainRmsNorm, DraftPreparePred, DraftPrepareRead, DraftProjection,
+    DraftRefineScores, DraftRmsResidual, DraftWeight,
 };
 use crate::contract::recording::Recording;
 use infer_core::Result;
@@ -714,4 +715,216 @@ fn fatbin_dspine_refine_scores_exact_f32_parity() {
     }
     let got = device.read(&d_scores).expect("read scores");
     assert_close(&got, &expected, TOL, "refine_scores_exact_f32");
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_dspine_prepare_read_and_factor_scores_parity() {
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let draft = &kernels(0).draft;
+    let rows = SLOTS * BLOCK;
+    let step_rows = SLOTS * STEPS;
+    let exact_rows = step_rows * TOP_K;
+
+    let residual: Vec<f32> = (0..rows * HIDDEN)
+        .map(|i| idx_f32(i % 13).mul_add(0.07, -0.4))
+        .collect();
+    let delta: Vec<f32> = (0..rows * HIDDEN)
+        .map(|i| idx_f32((i * 5) % 11).mul_add(0.05, -0.25))
+        .collect();
+    let d_res = device.upload(residual.clone()).expect("res");
+    let d_dlt = device.upload(delta.clone()).expect("dlt");
+    let d_raw = device.zeros::<f32>(rows * HIDDEN).expect("raw");
+    let d_nrm = device.zeros::<f32>(rows * HIDDEN).expect("nrm");
+    run_graph(&device, |rec| {
+        draft.prepare_read(
+            rec,
+            DraftPrepareRead {
+                raw: d_raw.buffer(),
+                normed: d_nrm.buffer(),
+                residual: d_res.buffer(),
+                delta: d_dlt.buffer(),
+                rows,
+                dim: HIDDEN,
+                eps: EPS,
+            },
+        )
+    })
+    .expect("prepare_read");
+    let ref_raw: Vec<f32> = residual.iter().zip(&delta).map(|(a, b)| a + b).collect();
+    let ref_nrm = plain_rms_ref(&ref_raw, rows, HIDDEN, EPS);
+    assert_close(
+        &device.read(&d_raw).expect("read raw"),
+        &ref_raw,
+        TOL,
+        "prepare_read_raw",
+    );
+    assert_close(
+        &device.read(&d_nrm).expect("read nrm"),
+        &ref_nrm,
+        TOL,
+        "prepare_read_normed",
+    );
+
+    let (_, w_last_f32) = bf16_matrix(HIDDEN * MSG_DIM, 17, 0.03, -0.3);
+    let gated: Vec<f32> = (0..exact_rows * MSG_DIM)
+        .map(|i| idx_f32((i * 7) % 23).mul_add(0.04, -0.45))
+        .collect();
+    let norm_w: Vec<f32> = (0..HIDDEN).map(|i| idx_f32(i).mul_add(0.02, 0.9)).collect();
+    let candidates: Vec<i32> = (0..rows * TOP_K)
+        .map(|i| i32::try_from((i * 5 + 3) % VOCAB).expect("cid"))
+        .collect();
+    let (lm_bf16, lm_f32) = bf16_matrix(VOCAB * HIDDEN, 23, 0.04, -0.45);
+
+    let mut xw = vec![0.0_f32; rows * MSG_DIM];
+    for r in 0..rows {
+        for m in 0..MSG_DIM {
+            xw[r * MSG_DIM + m] = (0..HIDDEN)
+                .map(|h| ref_raw[r * HIDDEN + h] * w_last_f32[h * MSG_DIM + m])
+                .sum();
+        }
+    }
+    let mut tg = vec![0.0_f32; exact_rows * MSG_DIM];
+    for er in 0..exact_rows {
+        let step_idx = er / TOP_K;
+        let ck = er % TOP_K;
+        let pre_row = (step_idx / STEPS) * BLOCK + (step_idx % STEPS) + 1;
+        let cid = usize::try_from(candidates[pre_row * TOP_K + ck]).expect("cid");
+        for m in 0..MSG_DIM {
+            tg[er * MSG_DIM + m] = (0..HIDDEN)
+                .map(|h| lm_f32[cid * HIDDEN + h] * norm_w[h] * w_last_f32[h * MSG_DIM + m])
+                .sum();
+        }
+    }
+    let mut gram = vec![0.0_f64; MSG_DIM * MSG_DIM];
+    for i in 0..MSG_DIM {
+        for j in 0..MSG_DIM {
+            gram[i * MSG_DIM + j] = (0..HIDDEN)
+                .map(|h| {
+                    f64::from(w_last_f32[h * MSG_DIM + i]) * f64::from(w_last_f32[h * MSG_DIM + j])
+                })
+                .sum();
+        }
+    }
+    let mut mg = vec![0.0_f32; exact_rows * MSG_DIM];
+    for er in 0..exact_rows {
+        for j in 0..MSG_DIM {
+            let acc: f64 = (0..MSG_DIM)
+                .map(|i| f64::from(gated[er * MSG_DIM + i]) * gram[i * MSG_DIM + j])
+                .sum();
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "converting F64 reference dot product to F32 for comparison"
+            )]
+            {
+                mg[er * MSG_DIM + j] = acc as f32;
+            }
+        }
+    }
+
+    let d_nw = device.upload(norm_w.clone()).expect("nw");
+    let d_lm = device.upload(lm_bf16).expect("lm");
+    let d_cands = device.upload(candidates.clone()).expect("cands");
+    let d_cand_norm = device.zeros::<f32>(exact_rows * HIDDEN).expect("cand_norm");
+    let d_base = device.zeros::<f32>(exact_rows).expect("base");
+    let d_sq = device.zeros::<f32>(step_rows).expect("sq");
+    let d_rms = device.zeros::<f32>(step_rows).expect("rms");
+    let d_xw = device.upload(xw).expect("xw");
+    let d_tg = device.upload(tg).expect("tg");
+    let d_mg = device.upload(mg).expect("mg");
+    let d_gated = device.upload(gated.clone()).expect("gated");
+    let d_scores = device.zeros::<f32>(exact_rows * TOP_K).expect("scores");
+
+    run_graph(&device, |rec| {
+        draft.cand_base(
+            rec,
+            DraftCandBase {
+                head_cand_norm: d_cand_norm.buffer(),
+                base_scores: d_base.buffer(),
+                raw_sq: d_sq.buffer(),
+                raw_rms: d_rms.buffer(),
+                pre_final: d_raw.buffer(),
+                norm_w: d_nw.buffer(),
+                lm_head: d_lm.bf16_buffer(),
+                candidates: d_cands.buffer(),
+                slots: SLOTS,
+                block: BLOCK,
+                top_k: TOP_K,
+                hidden: HIDDEN,
+            },
+        )?;
+        draft.factor_scores(
+            rec,
+            DraftFactorScores {
+                scores: d_scores.buffer(),
+                base_scores: d_base.buffer(),
+                raw_sq: d_sq.buffer(),
+                raw_rms: d_rms.buffer(),
+                xw: d_xw.buffer(),
+                tg: d_tg.buffer(),
+                mg: d_mg.buffer(),
+                gated: d_gated.buffer(),
+                slots: SLOTS,
+                block: BLOCK,
+                top_k: TOP_K,
+                hidden: HIDDEN,
+                msg_dim: MSG_DIM,
+                rms_eps: EPS,
+            },
+        )
+    })
+    .expect("factor_scores");
+
+    let mut expected = vec![0.0_f32; exact_rows * TOP_K];
+    for s in 0..SLOTS {
+        for st in 0..STEPS {
+            let pre_row = &ref_raw[(s * BLOCK + st + 1) * HIDDEN..(s * BLOCK + st + 2) * HIDDEN];
+            let rms_pre = (pre_row
+                .iter()
+                .map(|v| f64::from(*v) * f64::from(*v))
+                .sum::<f64>()
+                / f64::from(idx_f32(HIDDEN)))
+            .max(f64::from(f32::MIN_POSITIVE))
+            .sqrt();
+            for pk in 0..TOP_K {
+                let er = (s * STEPS + st) * TOP_K + pk;
+                let refined: Vec<f64> = (0..HIDDEN)
+                    .map(|h| {
+                        let d: f64 = (0..MSG_DIM)
+                            .map(|m| {
+                                f64::from(gated[er * MSG_DIM + m])
+                                    * f64::from(w_last_f32[h * MSG_DIM + m])
+                            })
+                            .sum();
+                        f64::from(pre_row[h]) + rms_pre * d
+                    })
+                    .collect();
+                let inv_ref = 1.0
+                    / (refined.iter().map(|v| v * v).sum::<f64>() / f64::from(idx_f32(HIDDEN))
+                        + f64::from(EPS))
+                    .sqrt();
+                for ck in 0..TOP_K {
+                    let cid = usize::try_from(candidates[(s * BLOCK + st + 1) * TOP_K + ck])
+                        .expect("cid");
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "converting F64 scalar reference score to F32 for comparison"
+                    )]
+                    {
+                        expected[er * TOP_K + ck] = (0..HIDDEN)
+                            .map(|h| {
+                                refined[h]
+                                    * inv_ref
+                                    * f64::from(norm_w[h])
+                                    * f64::from(lm_f32[cid * HIDDEN + h])
+                            })
+                            .sum::<f64>()
+                            as f32;
+                    }
+                }
+            }
+        }
+    }
+    let got = device.read(&d_scores).expect("read factor scores");
+    assert_close(&got, &expected, TOL, "factor_scores_f64_ref");
 }

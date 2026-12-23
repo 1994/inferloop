@@ -3,7 +3,7 @@
 
 extern "C" {
 
-__global__ void __launch_bounds__(128) attn_stacked_verify_d128(
+__global__ void __launch_bounds__(192) attn_stacked_verify_d128(
     float* __restrict__ numerator,
     float* __restrict__ maxima,
     float* __restrict__ sums,
@@ -29,7 +29,7 @@ __global__ void __launch_bounds__(128) attn_stacked_verify_d128(
         k_scale, v_scale, block_size, parts, row_stride, table_cols, table_group, meta_stride);
 }
 
-__global__ void __launch_bounds__(128) attn_stacked_verify_d128_fp8(
+__global__ void __launch_bounds__(192) attn_stacked_verify_d128_fp8(
     float* __restrict__ numerator,
     float* __restrict__ maxima,
     float* __restrict__ sums,
@@ -55,7 +55,7 @@ __global__ void __launch_bounds__(128) attn_stacked_verify_d128_fp8(
         k_scale, v_scale, block_size, parts, row_stride, table_cols, table_group, meta_stride);
 }
 
-__global__ void __launch_bounds__(128) attn_stacked_verify_d128_nvfp4(
+__global__ void __launch_bounds__(192) attn_stacked_verify_d128_nvfp4(
     float* __restrict__ numerator,
     float* __restrict__ maxima,
     float* __restrict__ sums,
@@ -81,7 +81,7 @@ __global__ void __launch_bounds__(128) attn_stacked_verify_d128_nvfp4(
         k_scale, v_scale, block_size, parts, row_stride, table_cols, table_group, meta_stride);
 }
 
-__global__ void __launch_bounds__(128) attn_stacked_verify_d128_bf16(
+__global__ void __launch_bounds__(192) attn_stacked_verify_d128_bf16(
     float* __restrict__ numerator,
     float* __restrict__ maxima,
     float* __restrict__ sums,
@@ -107,7 +107,7 @@ __global__ void __launch_bounds__(128) attn_stacked_verify_d128_bf16(
         k_scale, v_scale, block_size, parts, row_stride, table_cols, table_group, meta_stride);
 }
 
-__global__ void __launch_bounds__(128) attn_stacked_verify_d128_bf16_fp8(
+__global__ void __launch_bounds__(192) attn_stacked_verify_d128_bf16_fp8(
     float* __restrict__ numerator,
     float* __restrict__ maxima,
     float* __restrict__ sums,
@@ -133,7 +133,7 @@ __global__ void __launch_bounds__(128) attn_stacked_verify_d128_bf16_fp8(
         k_scale, v_scale, block_size, parts, row_stride, table_cols, table_group, meta_stride);
 }
 
-__global__ void __launch_bounds__(128) attn_stacked_verify_d128_bf16_nvfp4(
+__global__ void __launch_bounds__(192) attn_stacked_verify_d128_bf16_nvfp4(
     float* __restrict__ numerator,
     float* __restrict__ maxima,
     float* __restrict__ sums,
@@ -159,7 +159,7 @@ __global__ void __launch_bounds__(128) attn_stacked_verify_d128_bf16_nvfp4(
         k_scale, v_scale, block_size, parts, row_stride, table_cols, table_group, meta_stride);
 }
 
-__global__ void __launch_bounds__(128) attn_stacked_draft_d128(
+__global__ void __launch_bounds__(192) attn_stacked_draft_d128(
     float* __restrict__ numerator,
     float* __restrict__ maxima,
     float* __restrict__ sums,
@@ -181,7 +181,7 @@ __global__ void __launch_bounds__(128) attn_stacked_draft_d128(
         ring_rows, window, causal, parts);
 }
 
-__global__ void __launch_bounds__(128) attn_stacked_verify_d256(
+__global__ void __launch_bounds__(192) attn_stacked_verify_d256(
     float* __restrict__ numerator,
     float* __restrict__ maxima,
     float* __restrict__ sums,
@@ -207,7 +207,7 @@ __global__ void __launch_bounds__(128) attn_stacked_verify_d256(
         k_scale, v_scale, block_size, parts, row_stride, table_cols, table_group, meta_stride);
 }
 
-__global__ void __launch_bounds__(128) attn_stacked_verify_d256_fp8(
+__global__ void __launch_bounds__(192) attn_stacked_verify_d256_fp8(
     float* __restrict__ numerator,
     float* __restrict__ maxima,
     float* __restrict__ sums,
@@ -233,7 +233,7 @@ __global__ void __launch_bounds__(128) attn_stacked_verify_d256_fp8(
         k_scale, v_scale, block_size, parts, row_stride, table_cols, table_group, meta_stride);
 }
 
-__global__ void __launch_bounds__(128) attn_stacked_verify_d256_nvfp4(
+__global__ void __launch_bounds__(192) attn_stacked_verify_d256_nvfp4(
     float* __restrict__ numerator,
     float* __restrict__ maxima,
     float* __restrict__ sums,
@@ -259,7 +259,7 @@ __global__ void __launch_bounds__(128) attn_stacked_verify_d256_nvfp4(
         k_scale, v_scale, block_size, parts, row_stride, table_cols, table_group, meta_stride);
 }
 
-__global__ void __launch_bounds__(128) attn_stacked_verify_d256_bf16(
+__global__ void __launch_bounds__(192) attn_stacked_verify_d256_bf16(
     float* __restrict__ numerator,
     float* __restrict__ maxima,
     float* __restrict__ sums,
@@ -285,7 +285,7 @@ __global__ void __launch_bounds__(128) attn_stacked_verify_d256_bf16(
         k_scale, v_scale, block_size, parts, row_stride, table_cols, table_group, meta_stride);
 }
 
-__global__ void __launch_bounds__(128) attn_stacked_verify_d256_bf16_fp8(
+__global__ void __launch_bounds__(192) attn_stacked_verify_d256_bf16_fp8(
     float* __restrict__ numerator,
     float* __restrict__ maxima,
     float* __restrict__ sums,
@@ -311,7 +311,7 @@ __global__ void __launch_bounds__(128) attn_stacked_verify_d256_bf16_fp8(
         k_scale, v_scale, block_size, parts, row_stride, table_cols, table_group, meta_stride);
 }
 
-__global__ void __launch_bounds__(128) attn_stacked_verify_d256_bf16_nvfp4(
+__global__ void __launch_bounds__(192) attn_stacked_verify_d256_bf16_nvfp4(
     float* __restrict__ numerator,
     float* __restrict__ maxima,
     float* __restrict__ sums,
@@ -337,7 +337,7 @@ __global__ void __launch_bounds__(128) attn_stacked_verify_d256_bf16_nvfp4(
         k_scale, v_scale, block_size, parts, row_stride, table_cols, table_group, meta_stride);
 }
 
-__global__ void __launch_bounds__(128) attn_stacked_draft_d256(
+__global__ void __launch_bounds__(192) attn_stacked_draft_d256(
     float* __restrict__ numerator,
     float* __restrict__ maxima,
     float* __restrict__ sums,

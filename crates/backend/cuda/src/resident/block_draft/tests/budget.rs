@@ -22,7 +22,7 @@ fn geometry() -> Geometry {
     }
 }
 
-fn spine_geometry() -> Geometry {
+fn spine_geometry(block: usize) -> Geometry {
     Geometry {
         hidden: 512,
         intermediate: 1024,
@@ -30,7 +30,7 @@ fn spine_geometry() -> Geometry {
         kv_heads: 2,
         head_dim: 128,
         vocabulary: 4096,
-        block: 8,
+        block,
         window: 100,
         rank: 64,
         top_k: 8,
@@ -52,9 +52,11 @@ fn draft_quotes_reject_overflow_before_allocation() {
     let g = geometry();
     assert!(budget::fixed_bytes(&g, usize::MAX, usize::MAX).is_err());
     assert!(budget::pooled_bytes(&g, usize::MAX, 128).is_err());
-    let ds = spine_geometry();
-    assert!(budget::fixed_bytes(&ds, usize::MAX, usize::MAX).is_err());
-    assert!(budget::pooled_bytes(&ds, usize::MAX, 128).is_err());
+    for block in [8, 16] {
+        let ds = spine_geometry(block);
+        assert!(budget::fixed_bytes(&ds, usize::MAX, usize::MAX).is_err());
+        assert!(budget::pooled_bytes(&ds, usize::MAX, 128).is_err());
+    }
 }
 
 fn bytes<T: DType>(memory: &Allocation<T>) -> u64 {
@@ -65,7 +67,7 @@ fn bytes<T: DType>(memory: &Allocation<T>) -> u64 {
 #[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn draft_buffer_quotes_cover_allocated_tensors_at_every_width() -> Result<()> {
     let device = CudaDevice::new(0)?;
-    for g in [geometry(), spine_geometry()] {
+    for g in [geometry(), spine_geometry(8), spine_geometry(16)] {
         assert_quotes_match_allocations(&device, g)?;
     }
     Ok(())

@@ -327,6 +327,36 @@ impl QuantizedPackage {
             .map(|draft| draft.config.dflash_config.block_size)
     }
 
+    /// Narrow an attached `DSpine` block draft's served block size to `2..=trained_block_size`.
+    ///
+    /// # Errors
+    /// Rejects a package without an attached `DSpine` draft, or a `block_size` outside
+    /// `2..=trained_block_size`.
+    pub fn set_draft_block_size(&mut self, block_size: usize) -> Result<()> {
+        let draft = self
+            .dflash2
+            .as_mut()
+            .ok_or_else(|| Error::invalid("no block draft is attached"))?;
+        let Some(bridge) = draft.dspine.as_mut() else {
+            if block_size == draft.config.dflash_config.block_size {
+                return Ok(());
+            }
+            return Err(Error::unsupported(format!(
+                "only DSpine drafts support narrowing block_size (trained={}, requested={block_size})",
+                draft.config.dflash_config.block_size
+            )));
+        };
+        if !(2..=bridge.block_size).contains(&block_size) {
+            return Err(Error::invalid(format!(
+                "DSpine served block_size must be in 2..={}, got {block_size}",
+                bridge.block_size
+            )));
+        }
+        bridge.block_size = block_size;
+        draft.config.dflash_config.block_size = block_size;
+        Ok(())
+    }
+
     /// The KV storage this package declares: its checkpoint's KV scheme, or the format's own
     /// convention (a GGUF file's half precision); `None` when it declares none.
     ///

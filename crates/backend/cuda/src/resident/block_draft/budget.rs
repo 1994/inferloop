@@ -91,6 +91,7 @@ fn pooled_vendor_bytes(g: &Geometry, slots: usize) -> Result<u64> {
         let steps = g.block.checked_sub(ANCHOR_TOKENS).ok_or_else(overflow)?;
         let step_rows = slots.checked_mul(steps).ok_or_else(overflow)?;
         let exact_rows = step_rows.checked_mul(g.top_k).ok_or_else(overflow)?;
+        reductions.push((exact_rows, g.hidden));
         for spine_rows in [rows, step_rows, exact_rows] {
             for width in [ds.transfer_dim, ds.message_dim] {
                 reductions.push((spine_rows, width));
@@ -197,10 +198,13 @@ pub(super) fn propose_bytes(g: &Geometry, slots: usize, multiprocessors: usize) 
             vec![BUFFER_PAIR, rows, g.hidden],
             vec![BUFFER_PAIR, rows, ds.transfer_dim],
             vec![step_rows, ds.transfer_dim],
-            vec![rows, ds.message_dim],
+            vec![BUFFER_PAIR, rows, ds.message_dim],
             vec![exact_rows, ds.transfer_dim],
             vec![SPINE_MSG_BUFFERS, exact_rows, ds.message_dim],
+            vec![BUFFER_PAIR, exact_rows, ds.message_dim],
             vec![exact_rows, g.hidden],
+            vec![BUFFER_PAIR, step_rows],
+            vec![step_rows, g.top_k],
             vec![exact_rows, g.top_k],
         ])?
     } else {

@@ -3,6 +3,173 @@
 
 extern "C" {
 
+__global__ void draft_spine_prepare_read(
+    float* __restrict__ raw,
+    float* __restrict__ normed,
+    const float* __restrict__ residual,
+    const float* __restrict__ delta,
+    int rows,
+    int dim,
+    float eps) {
+    constexpr float kFltMin = 1.17549435e-38f;
+    __shared__ float s_sum[WARPS_PER_BLOCK];
+
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= rows) {
+        return;
+    }
+    const int tid = static_cast<int>(threadIdx.x);
+    const int64_t base = static_cast<int64_t>(row) * dim;
+
+    float acc = 0.0f;
+    for (int col = tid; col < dim; col += BLOCK_THREADS) {
+        const float val = residual[base + col] + delta[base + col];
+        raw[base + col] = val;
+        acc += val * val;
+    }
+    const float mean_sq = block_sum(acc, s_sum) / static_cast<float>(dim);
+    const float inv = 1.0f / (sqrtf(fmaxf(mean_sq, kFltMin)) + eps);
+    for (int col = tid; col < dim; col += BLOCK_THREADS) {
+        normed[base + col] = raw[base + col] * inv;
+    }
+}
+
+__global__ void draft_spine_cand_base(
+    float* __restrict__ head_cand_norm,
+    float* __restrict__ base_scores,
+    float* __restrict__ raw_sq,
+    float* __restrict__ raw_rms,
+    const float* __restrict__ pre_final,
+    const float* __restrict__ norm_w,
+    const uint16_t* __restrict__ lm_head_bf16,
+    const int* __restrict__ candidates,
+    int slots,
+    int block,
+    int top_k,
+    int hidden) {
+    constexpr float kFltMin = 1.17549435e-38f;
+    __shared__ float s_sum[WARPS_PER_BLOCK];
+
+    const int steps = block - 1;
+    const int total_rows = slots * steps * top_k;
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= total_rows) {
+        return;
+    }
+    const int tid = static_cast<int>(threadIdx.x);
+    const int step_idx = row / top_k;
+    const int ck = row % top_k;
+    const int s = step_idx / steps;
+    const int st = step_idx % steps;
+    const int pre_row = s * block + st + 1;
+    const int64_t pre_base = static_cast<int64_t>(pre_row) * hidden;
+    const int64_t out_base = static_cast<int64_t>(row) * hidden;
+    const int cid = candidates[static_cast<int64_t>(pre_row) * top_k + ck];
+    const int64_t lm_base = static_cast<int64_t>(cid) * hidden;
+
+    float base_acc = 0.0f;
+    float sq_acc = 0.0f;
+    for (int h = tid; h < hidden; h += BLOCK_THREADS) {
+        const float p = pre_final[pre_base + h];
+        const float v = bf16_to_f32(lm_head_bf16[lm_base + h]) * norm_w[h];
+        head_cand_norm[out_base + h] = v;
+        base_acc += p * v;
+        if (ck == 0) {
+            sq_acc += p * p;
+        }
+    }
+    const float base_total = block_sum(base_acc, s_sum);
+    if (tid == 0) {
+        base_scores[row] = base_total;
+    }
+    if (ck == 0) {
+        const float sq_total = block_sum(sq_acc, s_sum);
+        if (tid == 0) {
+            const float safe_sq = fmaxf(sq_total, 0.0f);
+            raw_sq[step_idx] = safe_sq;
+            raw_rms[step_idx] = sqrtf(fmaxf(safe_sq / static_cast<float>(hidden), kFltMin));
+        }
+    }
+}
+
+__global__ void draft_spine_factor_scores(
+    float* __restrict__ scores,
+    const float* __restrict__ base_scores,
+    const float* __restrict__ raw_sq,
+    const float* __restrict__ raw_rms,
+    const float* __restrict__ xw,
+    const float* __restrict__ tg,
+    const float* __restrict__ mg,
+    const float* __restrict__ gated,
+    int slots,
+    int block,
+    int top_k,
+    int hidden,
+    int msg_dim,
+    float rms_eps) {
+    constexpr int kTileK = 8;
+    __shared__ float s_sum[WARPS_PER_BLOCK];
+    __shared__ float s_inv_denom;
+
+    const int steps = block - 1;
+    const int total_rows = slots * steps * top_k;
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= total_rows) {
+        return;
+    }
+    const int tid = static_cast<int>(threadIdx.x);
+    const int step_idx = row / top_k;
+    const int s = step_idx / steps;
+    const int st = step_idx % steps;
+    const int pre_row = s * block + st + 1;
+    const int64_t xw_base = static_cast<int64_t>(pre_row) * msg_dim;
+    const int64_t m_base = static_cast<int64_t>(row) * msg_dim;
+
+    const float a = raw_rms[step_idx];
+    const float first = raw_sq[step_idx];
+
+    float cross_acc = 0.0f;
+    float quad_acc = 0.0f;
+    for (int r = tid; r < msg_dim; r += BLOCK_THREADS) {
+        const float m = gated[m_base + r];
+        cross_acc += xw[xw_base + r] * m;
+        quad_acc += mg[m_base + r] * m;
+    }
+    const float cross = block_sum(cross_acc, s_sum);
+    const float quad = block_sum(quad_acc, s_sum);
+    if (tid == 0) {
+        const float d = fmaxf(first + 2.0f * a * cross + a * a * quad, 0.0f);
+        s_inv_denom = rsqrtf(d / static_cast<float>(hidden) + rms_eps);
+    }
+    __syncthreads();
+    const float inv_denom = s_inv_denom;
+
+    const int64_t step_cand_base = static_cast<int64_t>(step_idx) * top_k;
+    const int64_t score_base = static_cast<int64_t>(row) * top_k;
+
+    for (int k0 = 0; k0 < top_k; k0 += kTileK) {
+        float acc[kTileK];
+        const int active = (k0 + kTileK <= top_k) ? kTileK : (top_k - k0);
+        for (int i = 0; i < kTileK; ++i) {
+            acc[i] = 0.0f;
+        }
+        for (int r = tid; r < msg_dim; r += BLOCK_THREADS) {
+            const float m = gated[m_base + r];
+            for (int i = 0; i < active; ++i) {
+                const int64_t tg_base = (step_cand_base + k0 + i) * msg_dim;
+                acc[i] += m * tg[tg_base + r];
+            }
+        }
+        for (int i = 0; i < active; ++i) {
+            const float prod = block_sum(acc[i], s_sum);
+            if (tid == 0) {
+                const float base_val = base_scores[step_cand_base + k0 + i];
+                scores[score_base + k0 + i] = (base_val + a * prod) * inv_denom;
+            }
+        }
+    }
+}
+
 __global__ void draft_spine_prepare_pred(
     float* __restrict__ out,
     const float* __restrict__ features,
