@@ -4,7 +4,7 @@ use crate::resident::{BatchReadout, LaneReadout};
 use crate::{device::CudaDevice, resident::slot_batch::SlotPool};
 use infer_core::{Error, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask};
-use infer_speculation::{AdaptiveSpeculation, ProposalGate};
+use infer_speculation::{AdaptiveSpeculation, ProposalGate, SharedProposal, settle_shared};
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -122,7 +122,7 @@ fn bind(
 ) -> Result<Bound> {
     let mut chains = Vec::with_capacity(participants.len());
     let mut hidden = Vec::with_capacity(participants.len());
-    let mut counts = Vec::with_capacity(participants.len());
+    let mut proposals = Vec::with_capacity(participants.len());
     for &(index, slot) in participants {
         let task = &tasks[index];
         let state = states
@@ -145,14 +145,29 @@ fn bind(
         )?;
         chains.push(vec![token]);
         hidden.push(spec.last_hidden.clone());
-        let proposed = if spec.adaptive.should_propose() {
-            let base = gate(state, width).map_or(0, |gate| gate.candidates(task.sampling.as_ref()));
-            AdaptiveSpeculation::batch_depth(base, participants.len())
-        } else {
-            0
-        };
-        counts.push(proposed);
+        let paused = !spec.adaptive.should_propose();
+        let base = gate(state, width).map_or(0, |gate| gate.candidates(task.sampling.as_ref()));
+        proposals.push(SharedProposal {
+            candidates: AdaptiveSpeculation::batch_depth(base, participants.len()),
+            paused,
+        });
     }
+    // One sampled row would take the greedy token readout away from the whole pass.
+    let sampled = |row: usize| !tasks[participants[row].0].plain_greedy;
+    let greedy_pass = proposals
+        .iter()
+        .enumerate()
+        .all(|(row, proposal)| proposal.paused || proposal.candidates == 0 || !sampled(row));
+    for (row, proposal) in proposals.iter_mut().enumerate() {
+        if greedy_pass && proposal.paused && sampled(row) {
+            proposal.candidates = 0;
+        }
+    }
+    settle_shared(&mut proposals);
+    let counts = proposals
+        .iter()
+        .map(|proposal| proposal.candidates)
+        .collect();
     Ok(Bound {
         chains,
         hidden,
@@ -185,8 +200,7 @@ fn host_pick(
 }
 
 /// Whether several participants draft in one batch: every head consumed each committed token
-/// before its submitted one. A head in cooldown or without room for candidates still steps,
-/// proposing nothing.
+/// before its submitted one. A head without room for candidates still steps, proposing nothing.
 fn batchable(
     states: &BTreeMap<StateId, Sequence>,
     tasks: &[ExecutionTask],
