@@ -76,20 +76,21 @@ impl TreeScorerScratch {
         let d = cfg.depth;
         let lattice = checked_mul(checked_mul(d, cfg.slots())?, cfg.candidates)?;
         let budget = cfg.tree_budget();
+        let rt = device.runtime();
         Ok(Self {
             config: cfg,
-            norm: device.zeros::<f32>(checked_mul(d, cfg.hidden_input_dim)?)?,
-            none_log: device.zeros::<f32>(d)?,
-            raw: device.zeros::<f32>(checked_mul(d, cfg.proj_rank)?)?,
-            hp: device.zeros::<f32>(checked_mul(d, cfg.proj_rank)?)?,
-            mixed: device.zeros::<f32>(checked_mul(d, cfg.proj_rank)?)?,
-            hidden_feats: device.zeros::<f32>(checked_mul(d, cfg.hidden_features)?)?,
-            lattice_scores: device.zeros::<f32>(lattice)?,
-            sorted_ranks: device.zeros::<i32>(lattice)?,
-            sorted_scores: device.zeros::<f32>(lattice)?,
-            out_tokens: device.zeros::<i32>(budget)?,
-            out_parents: device.zeros::<i32>(budget)?,
-            out_depths: device.zeros::<i32>(budget)?,
+            norm: rt.zeros::<f32>(checked_mul(d, cfg.hidden_input_dim)?)?,
+            none_log: rt.zeros::<f32>(d)?,
+            raw: rt.zeros::<f32>(checked_mul(d, cfg.proj_rank)?)?,
+            hp: rt.zeros::<f32>(checked_mul(d, cfg.proj_rank)?)?,
+            mixed: rt.zeros::<f32>(checked_mul(d, cfg.proj_rank)?)?,
+            hidden_feats: rt.zeros::<f32>(checked_mul(d, cfg.hidden_features)?)?,
+            lattice_scores: rt.zeros::<f32>(lattice)?,
+            sorted_ranks: rt.zeros::<i32>(lattice)?,
+            sorted_scores: rt.zeros::<f32>(lattice)?,
+            out_tokens: rt.zeros::<i32>(budget)?,
+            out_parents: rt.zeros::<i32>(budget)?,
+            out_depths: rt.zeros::<i32>(budget)?,
         })
     }
 

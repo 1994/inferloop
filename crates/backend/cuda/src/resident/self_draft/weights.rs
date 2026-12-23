@@ -107,7 +107,7 @@ fn upload_bf16(
         }
     };
     let bytes = checked_mul_u64(halves.len(), size_of::<bf16>())?;
-    Ok((device.upload(halves)?, bytes))
+    Ok((device.runtime().upload(halves)?, bytes))
 }
 
 fn upload_f32(
@@ -117,7 +117,7 @@ fn upload_f32(
 ) -> Result<(Allocation<f32>, u64)> {
     let vals = read_as_f32(package, source)?;
     let bytes = checked_mul_u64(vals.len(), size_of::<f32>())?;
-    Ok((device.upload(vals)?, bytes))
+    Ok((device.runtime().upload(vals)?, bytes))
 }
 
 fn require_head<'a>(spec: &'a SoloSpecPackage, name: &str) -> Result<&'a WeightSource> {
@@ -226,11 +226,11 @@ fn find_embed_source(package: &QuantizedPackage) -> Result<(WeightSource, usize,
             )));
         }
     };
-    let shape = &data.shape;
-    if shape.len() != 2 {
+    if data.shape.len() != 2 {
         return Err(Error::invalid("embed_tokens.weight must be rank 2"));
     }
-    Ok((data, shape[0], shape[1]))
+    let (rows, cols) = (data.shape[0], data.shape[1]);
+    Ok((data, rows, cols))
 }
 
 fn project_vocab_tables(
@@ -364,35 +364,44 @@ impl TreeScorerWeights {
             (vocab, embed_dim, config.proj_rank),
             (&w_vec, &wv, &wu),
         )?;
-        let (w_hidden, b_wh) = upload_bf16(device, package, require_head(spec, "Wh.weight")?)?;
-        let (m_weight, b_m) = upload_bf16(device, package, require_head(spec, "M.weight")?)?;
-        let (w_mix, b_wm) = upload_bf16(device, package, require_head(spec, "Wm.weight")?)?;
-        let (mlp0_w, b_m0w) = upload_f32(device, package, require_head(spec, "mlp.0.weight")?)?;
-        let (mlp0_b, b_m0b) = upload_f32(device, package, require_head(spec, "mlp.0.bias")?)?;
-        let (mlp2_w, b_m2w) = upload_f32(device, package, require_head(spec, "mlp.2.weight")?)?;
-        let (mlp2_b, b_m2b) = upload_f32(device, package, require_head(spec, "mlp.2.bias")?)?;
-        let (q_rank, b_q) = upload_f32(device, package, require_head(spec, "q.weight")?)?;
-        let (log_a, b_la) = upload_f32(device, package, require_head(spec, "log_a")?)?;
-        let (t_bias, b_tb) = upload_f32(device, package, require_head(spec, "T")?)?;
-        let (eq_w, b_eq) = upload_f32(device, package, require_head(spec, "eq")?)?;
-        let (bn_w, b_bn) = upload_f32(device, package, require_head(spec, "bn")?)?;
-        let (g_w, b_g) = upload_f32(device, package, require_head(spec, "g")?)?;
-        let (gh_w, b_gh) = upload_f32(device, package, require_head(spec, "gh")?)?;
-        let b_u = checked_mul_u64(unary_h.len(), size_of::<f32>())?;
-        let b_c = checked_mul_u64(child_h.len(), size_of::<f32>())?;
-        let b_p = checked_mul_u64(parent_h.len(), size_of::<f32>())?;
-        let unary = device.upload(unary_h)?;
-        let child = device.upload(child_h)?;
-        let parent = device.upload(parent_h)?;
-        let total_bytes = [
-            b_wh, b_m, b_wm, b_m0w, b_m0b, b_m2w, b_m2b, b_q, b_la, b_tb, b_eq, b_bn, b_g, b_gh,
-            b_u, b_c, b_p,
-        ]
-        .into_iter()
-        .try_fold(0_u64, |acc, n| {
-            acc.checked_add(n)
-                .ok_or_else(|| Error::invalid("tree scorer byte total overflow"))
-        })?;
+        let mut total_bytes = 0_u64;
+        let mut add = |n: u64| -> Result<()> {
+            total_bytes = total_bytes
+                .checked_add(n)
+                .ok_or_else(|| Error::invalid("tree scorer byte total overflow"))?;
+            Ok(())
+        };
+        let mut up_bf16 = |name: &str| -> Result<Allocation<bf16>> {
+            let (alloc, n) = upload_bf16(device, package, require_head(spec, name)?)?;
+            add(n)?;
+            Ok(alloc)
+        };
+        let mut up_f32 = |name: &str| -> Result<Allocation<f32>> {
+            let (alloc, n) = upload_f32(device, package, require_head(spec, name)?)?;
+            add(n)?;
+            Ok(alloc)
+        };
+        let w_hidden = up_bf16("Wh.weight")?;
+        let m_weight = up_bf16("M.weight")?;
+        let w_mix = up_bf16("Wm.weight")?;
+        let mlp0_w = up_f32("mlp.0.weight")?;
+        let mlp0_b = up_f32("mlp.0.bias")?;
+        let mlp2_w = up_f32("mlp.2.weight")?;
+        let mlp2_b = up_f32("mlp.2.bias")?;
+        let q_rank = up_f32("q.weight")?;
+        let log_a = up_f32("log_a")?;
+        let t_bias = up_f32("T")?;
+        let eq_w = up_f32("eq")?;
+        let bn_w = up_f32("bn")?;
+        let g_w = up_f32("g")?;
+        let gh_w = up_f32("gh")?;
+        add(checked_mul_u64(unary_h.len(), size_of::<f32>())?)?;
+        add(checked_mul_u64(child_h.len(), size_of::<f32>())?)?;
+        add(checked_mul_u64(parent_h.len(), size_of::<f32>())?)?;
+        let rt = device.runtime();
+        let unary = rt.upload(unary_h)?;
+        let child = rt.upload(child_h)?;
+        let parent = rt.upload(parent_h)?;
         Ok(Self {
             config,
             vocab,

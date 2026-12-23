@@ -3,8 +3,8 @@
 mod scorer;
 mod weights;
 
-pub use scorer::{TreeScorer, TreeScorerScratch};
-pub use weights::{AdapterLayerPair, AdapterOverlay, SelfDraftWeights, TreeScorerWeights};
+#[cfg(test)]
+pub(crate) use scorer::TreeScorerScratch;
 
 #[cfg(test)]
 mod tests;
