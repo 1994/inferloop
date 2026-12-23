@@ -16,6 +16,11 @@ const EXPERTS: usize = 64;
 const ACTIVE: usize = 4;
 const ROWS: usize = 256;
 const INPUT: usize = 512;
+/// Input columns a multiple of 64 but not of 128 or 256: wide tables only, through the 64-column
+/// fused `SwiGLU` kernel.
+const INPUT_K64: usize = 320;
+/// Wide batches checked at `INPUT_K64`.
+const TOKENS_K64: [usize; 2] = [300, 1100];
 /// From the narrowest batch the sorted path takes (`tokens * active == experts`), through 8-pair
 /// narrow tables (16 tokens with partial tiles; 200 with experts over a full and a partial tile),
 /// to wide tables whose experts hold several whole and partial 32-pair tiles.
@@ -40,6 +45,7 @@ fn run_graph(device: &Device, record: impl FnOnce(&Recording<'_>) -> Result<()>)
 
 /// One NVFP4 bank with its exactly decoded `[experts, rows, input]` values.
 struct Bank {
+    input: usize,
     codes: Allocation<u8>,
     scales: Allocation<u8>,
     factors: Allocation<f32>,
@@ -47,23 +53,23 @@ struct Bank {
 }
 
 impl Bank {
-    fn new(device: &Device, seed: usize, factor: f32) -> Self {
+    fn new(device: &Device, seed: usize, factor: f32, input: usize) -> Self {
         let cells = EXPERTS * ROWS;
-        let codes: Vec<u8> = (0..cells * INPUT / 2)
+        let codes: Vec<u8> = (0..cells * input / 2)
             .map(|i| u8::try_from((i * 131 + seed * 7919) % 251).expect("byte"))
             .collect();
         // Moderate positive and negative E4M3 scales, no NaN codes.
-        let scales: Vec<u8> = (0..cells * INPUT / 16)
+        let scales: Vec<u8> = (0..cells * input / 16)
             .map(|i| u8::try_from(0x30 | ((i * 37 + seed) % 16) | (i % 3 / 2) << 7).expect("byte"))
             .collect();
         let factors: Vec<f32> = (0..EXPERTS)
             .map(|e| small(e).mul_add(0.0004, factor))
             .collect();
-        let mut values = Vec::with_capacity(cells * INPUT);
+        let mut values = Vec::with_capacity(cells * input);
         for cell in 0..cells {
             let expert_factor = f64::from(factors[cell / ROWS]);
-            for col in 0..INPUT {
-                let element = cell * INPUT + col;
+            for col in 0..input {
+                let element = cell * input + col;
                 let byte = codes[element / 2];
                 let code = if col % 2 == 0 { byte & 15 } else { byte >> 4 };
                 let magnitude = E2M1[usize::from(code & 7)];
@@ -73,6 +79,7 @@ impl Bank {
             }
         }
         Self {
+            input,
             codes: device.upload(codes).expect("codes"),
             scales: device.upload(scales).expect("scales"),
             factors: device.upload(factors).expect("factors"),
@@ -89,8 +96,8 @@ impl Bank {
     }
 
     fn dot(&self, expert: usize, row: usize, x: &[f32]) -> f64 {
-        let base = (expert * ROWS + row) * INPUT;
-        (0..INPUT)
+        let base = (expert * ROWS + row) * self.input;
+        (0..self.input)
             .map(|col| self.values[base + col] * f64::from(bf16::from_f32(x[col]).to_f32()))
             .sum()
     }
@@ -129,6 +136,7 @@ fn check_close(label: &str, actual: &[f32], expected: &[Option<f64>]) {
 }
 
 fn check_tokens(device: &Device, moe: &dyn Moe, (gate, up): (&Bank, &Bank), tokens: usize) {
+    let input = gate.input;
     let routed = routes(tokens);
     let mut table = Vec::with_capacity(tokens * ACTIVE * 2);
     for token in 0..tokens {
@@ -136,10 +144,10 @@ fn check_tokens(device: &Device, moe: &dyn Moe, (gate, up): (&Bank, &Bank), toke
         table.extend(ranks.iter().map(|(id, _)| id.map_or(-1.0, small)));
         table.extend(ranks.iter().map(|&(_, weight)| weight));
     }
-    let x: Vec<f32> = (0..tokens * INPUT)
+    let x: Vec<f32> = (0..tokens * input)
         .map(|i| small(i % 29).mul_add(0.004, -0.056))
         .collect();
-    let rx: Vec<f32> = (0..tokens * ACTIVE * INPUT)
+    let rx: Vec<f32> = (0..tokens * ACTIVE * input)
         .map(|i| small(i % 23).mul_add(0.005, -0.055))
         .collect();
     let d_x = device.upload(x.clone()).expect("x");
@@ -159,7 +167,7 @@ fn check_tokens(device: &Device, moe: &dyn Moe, (gate, up): (&Bank, &Bank), toke
         experts: EXPERTS,
         active: ACTIVE,
         rows: ROWS,
-        input: INPUT,
+        input,
         routed_input,
     };
     run_graph(device, |record| {
@@ -200,10 +208,10 @@ fn check_tokens(device: &Device, moe: &dyn Moe, (gate, up): (&Bank, &Bank), toke
                 want_swiglu.push(None);
                 continue;
             };
-            let g = gate.dot(expert, row, &x[token * INPUT..(token + 1) * INPUT]);
-            let u = up.dot(expert, row, &x[token * INPUT..(token + 1) * INPUT]);
+            let g = gate.dot(expert, row, &x[token * input..(token + 1) * input]);
+            let u = up.dot(expert, row, &x[token * input..(token + 1) * input]);
             want_swiglu.push(Some(g / (1.0 + (-g).exp()) * u));
-            let d = gate.dot(expert, row, &rx[pair * INPUT..(pair + 1) * INPUT]);
+            let d = gate.dot(expert, row, &rx[pair * input..(pair + 1) * input]);
             let slot = &mut want_out[token * ROWS + row];
             *slot = slot.map(|sum| f64::from(weight).mul_add(d, sum));
         }
@@ -225,9 +233,14 @@ fn check_tokens(device: &Device, moe: &dyn Moe, (gate, up): (&Bank, &Bank), toke
 fn fatbin_prompt_width_nvfp4_experts_match_reference() {
     let (device, _) = Device::open(0).expect("open CUDA device 0");
     let moe = &kernels(0).moe;
-    let gate = Bank::new(&device, 19, 0.05);
-    let up = Bank::new(&device, 41, 0.04);
+    let gate = Bank::new(&device, 19, 0.05, INPUT);
+    let up = Bank::new(&device, 41, 0.04, INPUT);
     for tokens in TOKENS {
+        check_tokens(&device, moe.as_ref(), (&gate, &up), tokens);
+    }
+    let gate = Bank::new(&device, 23, 0.05, INPUT_K64);
+    let up = Bank::new(&device, 43, 0.04, INPUT_K64);
+    for tokens in TOKENS_K64 {
         check_tokens(&device, moe.as_ref(), (&gate, &up), tokens);
     }
 }

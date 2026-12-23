@@ -35,5 +35,5 @@ using infer_cuda::silu_f32;
 #include "quant_ggml_entries.cuh"
 #include "grouped_nvfp4.cuh"
 #include "grouped_prompt.cuh"
-#include "grouped_prompt_narrow.cuh"
+#include "grouped_prompt_rows.cuh"
 #include "routing.cuh"

@@ -1,8 +1,10 @@
 // Prompt-width routed NVFP4 experts: one counting sort of the route table per MoE layer, then
 // expert-grouped BF16 tensor-core GEMM tiles over the sorted (token, rank) pairs.
 //
-// Two tile shapes share the table layout: the wide 32-pair tiles here, for prompt chunks whose
-// experts see many pairs each, and the narrow 8-pair tiles of `grouped_prompt_narrow.cuh`.
+// Two tile sizes share the table layout: wide 32-pair tiles, for prompt chunks whose experts see
+// many pairs each, and narrow 8-pair tiles. The wide single projection is here; the fused
+// gate/up projections of both sizes, and the narrow single projection, split rows across warps in
+// `grouped_prompt_rows.cuh`.
 //
 // Numerics match the expert-major path: E2M1 x E4M3 weights decode exactly to BF16, inputs round
 // to BF16, products accumulate in F32 along K in order, and the per-expert factor scales the sum.
@@ -337,54 +339,8 @@ __global__ void __launch_bounds__(PROMPT_SORT_THREADS) expert_sort_routes(
     release_dependents();
 }
 
-// Prompt-width fused gate + up + SwiGLU over NVFP4 banks into `out[pair, rows]`. Grid:
-// `(rows / 128, max_tiles)`; requires `rows % 128 == 0` and `input % 64 == 0`.
-__global__ void __launch_bounds__(PROMPT_THREADS, 2) expert_prompt_swiglu_nvfp4(
-    float* __restrict__ out, const float* __restrict__ x, const int* __restrict__ meta,
-    const uint8_t* __restrict__ gate_codes, const uint8_t* __restrict__ gate_scales,
-    const float* __restrict__ gate_factors,
-    const uint8_t* __restrict__ up_codes, const uint8_t* __restrict__ up_scales,
-    const float* __restrict__ up_factors,
-    int active, int rows, int input, int routed, int experts, int max_tiles) {
-    wait_predecessor();
-    PromptTile tile;
-    if (!prompt_tile(meta, experts, max_tiles, PROMPT_TILE_PAIRS, tile)) {
-        release_dependents();
-        return;
-    }
-    const int first_row = static_cast<int>(blockIdx.x) * PROMPT_TILE_ROWS;
-    const int* sorted = meta + prompt_tiles_at(experts) + 2 * max_tiles;
-    const PromptBank banks[2] = {{gate_codes, gate_scales}, {up_codes, up_scales}};
-    float acc[2][PROMPT_M_TILES][PROMPT_N_TILES][4];
-    prompt_gemm<2>(acc, banks, x, sorted, tile, active, rows, input, routed, first_row);
-    release_dependents();
-    const float g_fac = __ldg(gate_factors + tile.expert);
-    const float u_fac = __ldg(up_factors + tile.expert);
-    const int lane = static_cast<int>(threadIdx.x) % WARP;
-    const int warp = static_cast<int>(threadIdx.x) / WARP;
-    const int warp_row = (warp % PROMPT_ROW_WARPS) * PROMPT_WARP_ROWS;
-    const int warp_pair = (warp / PROMPT_ROW_WARPS) * PROMPT_WARP_PAIRS;
-#pragma unroll
-    for (int mt = 0; mt < PROMPT_M_TILES; ++mt) {
-#pragma unroll
-        for (int nt = 0; nt < PROMPT_N_TILES; ++nt) {
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const int row = first_row + warp_row + mt * MMA_M + lane / 4 + (i >= 2 ? MMA_N : 0);
-                const int slot = warp_pair + nt * MMA_N + 2 * (lane % 4) + (i % 2);
-                if (slot < tile.live) {
-                    const int pair = sorted[tile.start + slot];
-                    const float gate = acc[0][mt][nt][i] * g_fac;
-                    const float up = acc[1][mt][nt][i] * u_fac;
-                    out[static_cast<int64_t>(pair) * rows + row] = silu_f32(gate) * up;
-                }
-            }
-        }
-    }
-}
-
 // Prompt-width routed projection over one NVFP4 bank into `out[pair, rows]` (the expert-major
-// output layout). Grid and shape requirements as `expert_prompt_swiglu_nvfp4`.
+// output layout). Grid `(rows / 128, max_tiles)`; requires `rows % 128 == 0` and `input % 64 == 0`.
 __global__ void __launch_bounds__(PROMPT_THREADS, 2) expert_prompt_nvfp4(
     float* __restrict__ out, const float* __restrict__ x, const int* __restrict__ meta,
     const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
