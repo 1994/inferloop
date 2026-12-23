@@ -1,4 +1,5 @@
 //! Prefix snapshots preserve head-major KV strides and whole recurrent state.
+use super::drafter::{DraftRingSnapshot, HostDraftRingSnapshot};
 use crate::constants::KV_CACHE_RANK;
 use crate::device::asynchronous::block_on;
 use crate::kernel_source::runtime::{
@@ -8,7 +9,6 @@ use crate::{
     device::CudaDevice,
     resident::{
         DeviceProgram, SharedPagedKv, attention_states,
-        block_draft::{HostRingSnapshot, RingSnapshot},
         narrow_kv::{KvLayout, KvState, NarrowCaches, NarrowState},
         positional_states,
         shaped::{Shaped, StateTensor},
@@ -486,7 +486,7 @@ impl HostSink<'_> {
     /// Park a block-draft ring; checkpoints never hold one.
     /// # Errors
     /// Rejects a readable sink and propagates copy failures.
-    pub(super) fn park_ring(&mut self, ring: &RingSnapshot) -> Result<HostRingSnapshot> {
+    pub(super) fn park_ring(&mut self, ring: &DraftRingSnapshot) -> Result<HostDraftRingSnapshot> {
         match self {
             Self::Readable(_) => Err(Error::invariant("block-draft ring in a readable sink")),
             Self::Parked(packer) => ring.to_host(packer),
