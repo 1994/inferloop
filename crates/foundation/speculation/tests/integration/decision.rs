@@ -2,8 +2,9 @@ use infer_core::{ErrorCode, RequestId, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask, Sampling};
 use infer_sampling::sampling_uniform;
 use infer_speculation::{
-    AdaptiveSpeculation, LaneDecision, ProposalGate, StepTimingCalibrator, TargetChoices,
-    TargetDecisions, Timeline, Verdict, decide, verification_uniforms,
+    AdaptiveSpeculation, LaneDecision, ProposalGate, SharedProposal, StepTimingCalibrator,
+    TargetChoices, TargetDecisions, Timeline, Verdict, decide, settle_shared,
+    verification_uniforms,
 };
 use std::cell::RefCell;
 
@@ -630,4 +631,64 @@ fn verification_streams_are_separate_from_each_other_and_from_draws() {
     assert_ne!(acceptance, correction);
     assert_ne!(acceptance, sampling_uniform(3, 7, 9));
     assert_eq!(verification_uniforms(3, 7, 9), (acceptance, correction));
+}
+
+fn low_yield_controller() -> Result<AdaptiveSpeculation> {
+    let mut ctrl = AdaptiveSpeculation::from_step_timings(6.0, 4.0)?;
+    for _ in 0..12 {
+        if ctrl.in_cooldown() {
+            break;
+        }
+        ctrl.observe(4, 0);
+    }
+    assert!(ctrl.in_cooldown());
+    Ok(ctrl)
+}
+
+const fn pause_length(ctrl: &mut AdaptiveSpeculation) -> usize {
+    let mut paused = 0;
+    while !ctrl.should_propose() {
+        paused += 1;
+    }
+    paused
+}
+
+#[test]
+fn misses_in_shared_steps_do_not_extend_a_running_pause() -> Result<()> {
+    let alone = pause_length(&mut low_yield_controller()?);
+    let mut ctrl = low_yield_controller()?;
+    for _ in 0..alone {
+        assert!(!ctrl.should_propose());
+        ctrl.observe(4, 0);
+    }
+    // The step after the pause probes as usual, and only its miss starts a longer pause.
+    assert!(ctrl.should_propose());
+    ctrl.observe(4, 0);
+    assert_eq!(pause_length(&mut ctrl), 2 * alone);
+    // A good shared step ends the pause at once.
+    let mut ctrl = low_yield_controller()?;
+    assert!(!ctrl.should_propose());
+    ctrl.observe(4, 4);
+    assert!(ctrl.should_propose());
+    Ok(())
+}
+
+#[test]
+fn paused_sequences_ride_along_without_deepening_a_shared_pass() {
+    let settle = |rows: &[(usize, bool)]| {
+        let mut proposals: Vec<_> = rows
+            .iter()
+            .map(|&(candidates, paused)| SharedProposal { candidates, paused })
+            .collect();
+        settle_shared(&mut proposals);
+        proposals.iter().map(|p| p.candidates).collect::<Vec<_>>()
+    };
+    assert_eq!(settle(&[(7, false), (7, true)]), [7, 7]);
+    assert_eq!(settle(&[(2, false), (7, true), (1, true)]), [2, 2, 1]);
+    assert_eq!(settle(&[(7, false), (0, true)]), [7, 0]);
+    assert_eq!(settle(&[(7, true), (7, true)]), [0, 0]);
+    assert_eq!(settle(&[(7, true)]), [0]);
+    assert_eq!(settle(&[(7, false)]), [7]);
+    assert_eq!(settle(&[(0, false), (7, true)]), [0, 0]);
+    assert_eq!(settle(&[]), Vec::<usize>::new());
 }

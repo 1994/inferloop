@@ -16,7 +16,7 @@ use crate::{
 use infer_core::{Error, Fault, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask, TaskOutput};
 use infer_models::QuantizedPackage;
-use infer_speculation::{DraftPooling, ProposalGate};
+use infer_speculation::{DraftPooling, ProposalGate, SharedProposal, settle_shared};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -522,8 +522,8 @@ async fn model_chains(
     width: usize,
 ) -> Result<Vec<Vec<u32>>> {
     let mut chains = Vec::with_capacity(participants.len());
-    let mut requests = Vec::new();
-    let mut lengths = Vec::new();
+    let mut rows = Vec::with_capacity(participants.len());
+    let mut proposals = Vec::with_capacity(participants.len());
     for (row, &(index, slot)) in participants.iter().enumerate() {
         let task = &tasks[index];
         let ExecutionInput::Decode { token, position } = task.tokens else {
@@ -541,23 +541,26 @@ async fn model_chains(
         // Parallel fixed-graph drafting generates all `width - 1` candidates in one pass and
         // replays the same fixed-width verify graph, so scaling depth down with batch size would
         // discard free candidates without reducing graph work (unlike serial MTP drafting).
-        let count = if draft.adaptive.should_propose() {
-            ProposalGate {
-                depth: usize::MAX,
-                lanes: width,
-                position,
-                capacity,
-                aligned: !draft.stale && draft.cursor.context == position,
-            }
-            .candidates(task.sampling.as_ref())
-        } else {
-            0
-        };
-        if count == 0 {
-            continue;
+        let paused = !draft.adaptive.should_propose();
+        let candidates = ProposalGate {
+            depth: usize::MAX,
+            lanes: width,
+            position,
+            capacity,
+            aligned: !draft.stale && draft.cursor.context == position,
         }
-        requests.push((slot, draft.cursor.ring, token, position));
-        lengths.push((row, count));
+        .candidates(task.sampling.as_ref());
+        rows.push((row, (slot, draft.cursor.ring, token, position)));
+        proposals.push(SharedProposal { candidates, paused });
+    }
+    settle_shared(&mut proposals);
+    let mut requests = Vec::with_capacity(participants.len());
+    let mut lengths = Vec::with_capacity(participants.len());
+    for ((row, request), proposal) in rows.into_iter().zip(proposals) {
+        if proposal.candidates > 0 {
+            requests.push(request);
+            lengths.push((row, proposal.candidates));
+        }
     }
     if requests.is_empty() {
         return Ok(chains);

@@ -3,14 +3,37 @@
 use super::*;
 use std::pin::pin;
 use std::sync::Mutex;
-use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::{Thread, current, park_timeout, sleep, spawn};
+use std::time::{Duration, Instant};
 
-/// Ready futures resolve on their first poll; anything else is a runtime bug here.
+/// Longest a test waits for one wake-up; a missing one fails here instead of hanging.
+const WAKE_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long a dropped wait must hold on before the device is let go.
+const DROP_HOLD: Duration = Duration::from_millis(100);
+
+struct Unpark(Thread);
+
+impl Wake for Unpark {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// Drive `future`, sleeping between polls until its waker runs.
 fn now<T>(future: impl Future<Output = T>) -> T {
-    match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(value) => value,
-        Poll::Pending => unreachable!("AOT runtime futures complete before they are returned"),
+    let waker = Waker::from(Arc::new(Unpark(current())));
+    let mut future = pin!(future);
+    let deadline = Instant::now() + WAKE_LIMIT;
+    loop {
+        if let Poll::Ready(value) = future.as_mut().poll(&mut Context::from_waker(&waker)) {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "device work never woke its task");
+        park_timeout(WAKE_LIMIT);
     }
 }
 
@@ -308,4 +331,80 @@ fn a_fence_wakes_once_and_refuses_a_callback_inside_a_capture() -> Result<()> {
     // Outside the capture the gate is open again.
     let ((), after) = device.fenced(|| Ok(()), Some(Box::new(|| {})))?;
     after.wait()
+}
+
+/// Counts how often a wait asked to be polled again.
+#[derive(Default)]
+struct Asked(AtomicUsize);
+
+impl Wake for Asked {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Hold `device`'s stream until the returned sender is used or dropped.
+fn hold(device: &Device) -> Result<mpsc::Sender<()>> {
+    let (release, held) = mpsc::channel::<()>();
+    device.driver.after_completion(Box::new(move || {
+        let _ = held.recv_timeout(WAKE_LIMIT);
+    }))?;
+    Ok(release)
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn waits_return_while_the_stream_is_busy_and_ask_to_be_polled_again() -> Result<()> {
+    let (device, _) = Device::open(0)?;
+    let source = device.upload(vec![3u32, 4])?;
+    let pinned = Arc::new(Mutex::new(device.pinned::<u32>(2)?));
+    let release = hold(&device)?;
+    let mut copies = Copies::with_capacity(1);
+    copies.push(Readback::new(source, 0..2, Arc::clone(&pinned), 0)?);
+    let mut readback = pin!(device.read_back(copies));
+    let mut fence = pin!(device.fence());
+    let asked = Arc::new(Asked::default());
+    let waker = Waker::from(Arc::clone(&asked));
+    let mut context = Context::from_waker(&waker);
+    assert!(readback.as_mut().poll(&mut context).is_pending());
+    assert_eq!(asked.0.load(Ordering::Relaxed), 1);
+    assert!(fence.as_mut().poll(&mut context).is_pending());
+    assert_eq!(asked.0.load(Ordering::Relaxed), 2);
+    drop(release);
+    now(readback)?;
+    now(fence)?;
+    let pinned = pinned.lock().map_err(|_| Error::invariant("poisoned"))?;
+    assert_eq!(pinned.as_slice(), [3, 4]);
+    drop(pinned);
+    Ok(())
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn dropping_an_unfinished_readback_waits_for_the_device() -> Result<()> {
+    let (device, _) = Device::open(0)?;
+    let source = device.upload(vec![5u32, 6])?;
+    let pinned = Arc::new(Mutex::new(device.pinned::<u32>(2)?));
+    let release = hold(&device)?;
+    let mut copies = Copies::with_capacity(1);
+    copies.push(Readback::new(source, 0..2, Arc::clone(&pinned), 0)?);
+    let mut readback = Box::pin(device.read_back(copies));
+    let mut idle = Context::from_waker(Waker::noop());
+    assert!(readback.as_mut().poll(&mut idle).is_pending());
+    // The device is released only while the drop below is already waiting for it.
+    let releaser = spawn(move || {
+        sleep(DROP_HOLD);
+        release.send(())
+    });
+    let start = Instant::now();
+    drop(readback);
+    assert!(start.elapsed() >= DROP_HOLD / 2, "drop did not wait");
+    releaser
+        .join()
+        .map_err(|_| Error::invariant("releasing thread panicked"))?
+        .map_err(|_| Error::invariant("stream hold ended early"))?;
+    let pinned = pinned.lock().map_err(|_| Error::invariant("poisoned"))?;
+    assert_eq!(pinned.as_slice(), [5, 6]);
+    drop(pinned);
+    Ok(())
 }

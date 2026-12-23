@@ -37,6 +37,7 @@ help:
 	@echo 'Iteration: check-iteration (performance + 64 tasks, <=10min); release: check-release'
 	@echo 'Quality gates: check, check-rust, check-tools, check-security,'
 	@echo '  test-cuda, test-cuda-hosted (CUDA compile/lint/tests, no GPU), test-kernels-aot, test-metal, bench'
+	@echo '  check-cuda-tile (opt-in cuTile source, on demand)'
 	@echo '  (aliases: check-cuda, check-metal, check-cpu),'
 	@echo '  check-attention, check-msrv, check-linux, check-linux-numa, check-package'
 
@@ -85,7 +86,7 @@ accept:
 
 # Device and tool entries use the documented verbs; the check-* names remain as aliases while the
 # rest of the tree migrates.
-.PHONY: check test-cuda test-cuda-hosted test-kernels-aot test-metal bench check-rust check-rust-lint check-rust-release check-tools check-security check-metal check-cuda check-attention check-msrv check-cpu check-linux check-linux-numa check-package
+.PHONY: check test-cuda test-cuda-hosted test-kernels-aot test-metal bench check-rust check-rust-lint check-rust-release check-tools check-security check-metal check-cuda check-cuda-tile check-attention check-msrv check-cpu check-linux check-linux-numa check-package
 check:
 	./tools/check/gate.sh all
 
@@ -99,6 +100,10 @@ test-cuda-hosted:
 # AOT kernel source: no CUDA toolkit or headers required.
 test-kernels-aot:
 	./tools/check/gate.sh cuda-aot
+
+# Opt-in cuTile kernel source; not part of any other gate.
+check-cuda-tile:
+	./tools/check/gate.sh cuda-tile
 
 test-metal:
 	./tools/check/gate.sh metal
