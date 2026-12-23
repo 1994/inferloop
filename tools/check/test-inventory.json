@@ -269,7 +269,7 @@
   ],
   "gated": {
     "feature = \"cuda\"": 1,
-    "feature = \"cuda-tile\"": 24,
+    "feature = \"cuda-tile\"": 23,
     "target_os = \"linux\"": 6,
     "target_os = \"macos\"": 1
   },
