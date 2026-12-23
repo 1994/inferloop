@@ -1013,21 +1013,14 @@ impl SlotPool {
         width: usize,
         capacity: usize,
         hidden: usize,
-        output: (usize, usize),
+        (vocabulary, verify): (usize, usize),
         kv_tokens: Option<usize>,
         block_bytes: Option<u64>,
         self_draft_weights: Option<&Arc<SelfDraftWeights>>,
     ) -> Result<Self> {
-        let (vocabulary, verify) = output;
         let capacity = capacity::padded(capacity)?;
-        if !valid_pool_geometry(
-            width,
-            verify,
-            self_draft_weights.is_some(),
-            capacity,
-            hidden,
-            vocabulary,
-        ) {
+        let has_sd = self_draft_weights.is_some();
+        if !valid_pool_geometry(width, verify, has_sd, capacity, hidden, vocabulary) {
             return Err(Error::invalid("slot pool width, capacity or geometry"));
         }
         reject_fused_verification(weights, verify)?;
