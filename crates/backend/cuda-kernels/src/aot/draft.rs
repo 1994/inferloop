@@ -5,7 +5,7 @@ use super::core_module::{
     CoreEntries, ModuleCache, core_entries, idx, load_cached, record_3d, record_kernel, u32_of,
 };
 use super::driver::Function;
-use super::runtime::Argument;
+use super::runtime::{Argument, LaunchSpec};
 use super::stream_residual::draft_select_walk;
 use crate::contract::attention::stacked_mma_serves;
 use crate::contract::buffer::{Bf16, Buffer, Fp8};
@@ -13,7 +13,9 @@ use crate::contract::draft::{
     DRAFT_ROW_TILE, Draft, DraftAddNorm, DraftAttention, DraftCandBase, DraftCausalWalk, DraftConv,
     DraftFactorScores, DraftGatedMsg, DraftGatherExactPred, DraftL2ScaleNorm, DraftNorm,
     DraftPlainRmsNorm, DraftPreparePred, DraftPrepareRead, DraftProjection, DraftRefineScores,
-    DraftRingStore, DraftRmsResidual, DraftRope, DraftSplit, DraftTop, DraftWalk, DraftWeight,
+    DraftRingStore, DraftRmsResidual, DraftRope, DraftSplit, DraftTop, DraftTreeBuildBestFirst,
+    DraftTreeLayerNorm, DraftTreeRmsTail, DraftTreeScoreLattice, DraftTreeSortLattice, DraftWalk,
+    DraftWeight,
 };
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
@@ -33,6 +35,11 @@ const MMA_WIDE_THREADS: u32 = 256;
 const MAX_GRID_Y: usize = 65_535;
 const MAX_ATTN_DIM: usize = 512;
 const COEFF_STRIDE_FACTOR: usize = 4;
+const TREE_SCORE_THREADS: u32 = 128;
+const TREE_SORT_THREADS: u32 = 64;
+const TREE_MAX_CANDIDATES: usize = 64;
+const TREE_MAX_BUDGET: usize = 32;
+const TREE_MAX_STATIC_SMEM_BYTES: usize = 48 * 1024;
 
 const ENTRIES: [&str; 15] = [
     "draft_gemm_bf16",
@@ -52,7 +59,7 @@ const ENTRIES: [&str; 15] = [
     "draft_top_partial",
 ];
 
-const EXTRA_ENTRIES: [&str; 14] = [
+const EXTRA_ENTRIES: [&str; 19] = [
     "draft_top_finish",
     "draft_select_walk",
     "draft_l2_scale_norm",
@@ -67,10 +74,15 @@ const EXTRA_ENTRIES: [&str; 14] = [
     "draft_spine_cand_base",
     "draft_spine_cand_base_fp8",
     "draft_spine_factor_scores",
+    "draft_tree_rms_tail",
+    "draft_tree_layer_norm",
+    "draft_tree_score_lattice",
+    "draft_tree_sort_lattice",
+    "draft_tree_build_best_first",
 ];
 
 fn draft_entries(ordinal: usize) -> Result<Arc<CoreEntries>> {
-    static ALL_ENTRIES: [&str; 29] = [
+    static ALL_ENTRIES: [&str; 34] = [
         ENTRIES[0],
         ENTRIES[1],
         ENTRIES[2],
@@ -100,6 +112,11 @@ fn draft_entries(ordinal: usize) -> Result<Arc<CoreEntries>> {
         EXTRA_ENTRIES[11],
         EXTRA_ENTRIES[12],
         EXTRA_ENTRIES[13],
+        EXTRA_ENTRIES[14],
+        EXTRA_ENTRIES[15],
+        EXTRA_ENTRIES[16],
+        EXTRA_ENTRIES[17],
+        EXTRA_ENTRIES[18],
     ];
     static LOADED: ModuleCache = OnceLock::new();
     load_cached(&LOADED, ordinal, "draft-ops", DRAFT_FATBIN, &ALL_ENTRIES)
@@ -1409,6 +1426,304 @@ impl Draft for FatbinDraft {
                 Argument::I32(idx(op.slots)?),
                 Argument::I32(idx(op.block)?),
                 Argument::I32(idx(op.top_k)?),
+            ],
+        )
+    }
+
+    fn tree_rms_tail(&self, recording: &Recording<'_>, op: DraftTreeRmsTail<'_>) -> Result<()> {
+        if op.depth == 0 || op.hidden_dim == 0 || op.candidates == 0 {
+            return Err(Error::invalid("draft tree_rms_tail geometry invalid"));
+        }
+        let hidden_elems = op.depth * op.hidden_dim;
+        let _ = op
+            .norm_out
+            .require("tree_rms_tail norm_out", hidden_elems)?;
+        let _ = op.hidden.require("tree_rms_tail hidden", hidden_elems)?;
+        let _ = op.none_out.require("tree_rms_tail none_out", op.depth)?;
+        let _ = op
+            .log_probs
+            .require("tree_rms_tail log_probs", op.depth * op.candidates)?;
+        recording.retain(op.norm_out);
+        recording.retain(op.none_out);
+        recording.retain(op.hidden);
+        recording.retain(op.log_probs);
+        let entries = draft_entries(self.ordinal)?;
+        let function = entries.function("draft_tree_rms_tail")?;
+        record_3d(
+            recording,
+            function,
+            (u32_of(op.depth)?, 1, 1),
+            THREADS,
+            false,
+            vec![
+                Argument::buffer(op.norm_out),
+                Argument::buffer(op.none_out),
+                Argument::buffer(op.hidden),
+                Argument::buffer(op.log_probs),
+                Argument::I32(idx(op.depth)?),
+                Argument::I32(idx(op.hidden_dim)?),
+                Argument::I32(idx(op.candidates)?),
+            ],
+        )
+    }
+
+    fn tree_layer_norm(&self, recording: &Recording<'_>, op: DraftTreeLayerNorm<'_>) -> Result<()> {
+        if op.depth == 0 || op.dim == 0 {
+            return Err(Error::invalid("draft tree_layer_norm geometry invalid"));
+        }
+        let elems = op.depth * op.dim;
+        let _ = op.out.require("tree_layer_norm out", elems)?;
+        let _ = op.input.require("tree_layer_norm input", elems)?;
+        recording.retain(op.out);
+        recording.retain(op.input);
+        let entries = draft_entries(self.ordinal)?;
+        let function = entries.function("draft_tree_layer_norm")?;
+        record_3d(
+            recording,
+            function,
+            (u32_of(op.depth)?, 1, 1),
+            THREADS,
+            false,
+            vec![
+                Argument::buffer(op.out),
+                Argument::buffer(op.input),
+                Argument::I32(idx(op.depth)?),
+                Argument::I32(idx(op.dim)?),
+            ],
+        )
+    }
+
+    fn tree_score_lattice(
+        &self,
+        recording: &Recording<'_>,
+        op: DraftTreeScoreLattice<'_>,
+    ) -> Result<()> {
+        let slots = op.candidates + 1;
+        if op.depth == 0
+            || op.candidates == 0
+            || op.candidates > TREE_MAX_CANDIDATES
+            || op.proj_rank == 0
+            || op.mlp_hidden == 0
+        {
+            return Err(Error::invalid("draft tree_score_lattice geometry invalid"));
+        }
+        let mlp_in = 2 * op.candidates + 1 + op.depth + slots + 1 + slots + op.hidden_feats_dim;
+        let mlp_out = op.candidates + 2;
+        let smem_floats = mlp_in + op.mlp_hidden + mlp_out + op.proj_rank + op.candidates;
+        let smem_bytes = smem_floats
+            .checked_mul(size_of::<f32>())
+            .ok_or_else(|| Error::invalid("draft tree_score_lattice shared memory overflow"))?;
+        if smem_bytes > TREE_MAX_STATIC_SMEM_BYTES {
+            return Err(Error::unsupported(
+                "draft tree_score_lattice shared memory exceeds 48 KiB",
+            ));
+        }
+        let lattice = op.depth * slots * op.candidates;
+        let _ = op.out.require("tree_score_lattice out", lattice)?;
+        let _ = op
+            .ids
+            .require("tree_score_lattice ids", op.depth * op.candidates)?;
+        let _ = op
+            .log_probs
+            .require("tree_score_lattice log_probs", op.depth * op.candidates)?;
+        let _ = op.root.require("tree_score_lattice root", 1)?;
+        let _ = op
+            .none_log
+            .require("tree_score_lattice none_log", op.depth)?;
+        let _ = op
+            .hp
+            .require("tree_score_lattice hp", op.depth * op.proj_rank)?;
+        let _ = op
+            .mixed
+            .require("tree_score_lattice mixed", op.depth * op.proj_rank)?;
+        let _ = op.hidden_feats.require(
+            "tree_score_lattice hidden_feats",
+            op.depth * op.hidden_feats_dim,
+        )?;
+        let _ = op
+            .mlp0_w
+            .require("tree_score_lattice mlp0_w", op.mlp_hidden * mlp_in)?;
+        let _ = op
+            .mlp0_b
+            .require("tree_score_lattice mlp0_b", op.mlp_hidden)?;
+        let _ = op
+            .mlp2_w
+            .require("tree_score_lattice mlp2_w", mlp_out * op.mlp_hidden)?;
+        let _ = op.mlp2_b.require("tree_score_lattice mlp2_b", mlp_out)?;
+        let _ = op.q_rank.require("tree_score_lattice q_rank", 2 * slots)?;
+        let _ = op.log_a.require("tree_score_lattice log_a", op.depth)?;
+        let _ = op.t_bias.require("tree_score_lattice t_bias", lattice)?;
+        let _ = op.eq_w.require("tree_score_lattice eq_w", op.depth)?;
+        let _ = op.bn_w.require("tree_score_lattice bn_w", op.depth)?;
+        let _ = op
+            .g_w
+            .require("tree_score_lattice g_w", op.depth * op.proj_rank)?;
+        let _ = op
+            .gh_w
+            .require("tree_score_lattice gh_w", op.depth * op.proj_rank)?;
+        for buf in [
+            op.out,
+            op.log_probs,
+            op.none_log,
+            op.hp,
+            op.mixed,
+            op.hidden_feats,
+            op.unary,
+            op.child_emb,
+            op.parent_emb,
+            op.mlp0_w,
+            op.mlp0_b,
+            op.mlp2_w,
+            op.mlp2_b,
+            op.q_rank,
+            op.log_a,
+            op.t_bias,
+            op.eq_w,
+            op.bn_w,
+            op.g_w,
+            op.gh_w,
+        ] {
+            recording.retain(buf);
+        }
+        recording.retain(op.ids);
+        recording.retain(op.root);
+        let entries = draft_entries(self.ordinal)?;
+        let function = entries.function("draft_tree_score_lattice")?;
+        LaunchSpec::new(
+            Arc::clone(function),
+            (u32_of(op.depth)?, u32_of(slots)?, 1),
+            (TREE_SCORE_THREADS, 1, 1),
+            vec![
+                Argument::buffer(op.out),
+                Argument::buffer(op.ids),
+                Argument::buffer(op.log_probs),
+                Argument::buffer(op.root),
+                Argument::buffer(op.none_log),
+                Argument::buffer(op.hp),
+                Argument::buffer(op.mixed),
+                Argument::buffer(op.hidden_feats),
+                Argument::buffer(op.unary),
+                Argument::buffer(op.child_emb),
+                Argument::buffer(op.parent_emb),
+                Argument::buffer(op.mlp0_w),
+                Argument::buffer(op.mlp0_b),
+                Argument::buffer(op.mlp2_w),
+                Argument::buffer(op.mlp2_b),
+                Argument::buffer(op.q_rank),
+                Argument::buffer(op.log_a),
+                Argument::buffer(op.t_bias),
+                Argument::buffer(op.eq_w),
+                Argument::buffer(op.bn_w),
+                Argument::buffer(op.g_w),
+                Argument::buffer(op.gh_w),
+                Argument::I32(idx(op.depth)?),
+                Argument::I32(idx(op.candidates)?),
+                Argument::I32(idx(op.proj_rank)?),
+                Argument::I32(idx(op.mlp_hidden)?),
+                Argument::I32(idx(op.hidden_feats_dim)?),
+            ],
+        )
+        .with_shared_mem(u32_of(smem_bytes)?)
+        .record(recording, Vec::new())
+    }
+
+    fn tree_sort_lattice(
+        &self,
+        recording: &Recording<'_>,
+        op: DraftTreeSortLattice<'_>,
+    ) -> Result<()> {
+        if op.depth == 0 || op.candidates == 0 || op.candidates > TREE_MAX_CANDIDATES {
+            return Err(Error::invalid("draft tree_sort_lattice geometry invalid"));
+        }
+        let slots = op.candidates + 1;
+        let total = op.depth * slots * op.candidates;
+        let _ = op.out_ranks.require("tree_sort_lattice out_ranks", total)?;
+        let _ = op
+            .out_scores
+            .require("tree_sort_lattice out_scores", total)?;
+        let _ = op.scores.require("tree_sort_lattice scores", total)?;
+        recording.retain(op.out_ranks);
+        recording.retain(op.out_scores);
+        recording.retain(op.scores);
+        let entries = draft_entries(self.ordinal)?;
+        let function = entries.function("draft_tree_sort_lattice")?;
+        record_3d(
+            recording,
+            function,
+            (u32_of(op.depth)?, u32_of(slots)?, 1),
+            TREE_SORT_THREADS,
+            false,
+            vec![
+                Argument::buffer(op.out_ranks),
+                Argument::buffer(op.out_scores),
+                Argument::buffer(op.scores),
+                Argument::I32(idx(op.depth)?),
+                Argument::I32(idx(op.candidates)?),
+            ],
+        )
+    }
+
+    fn tree_build_best_first(
+        &self,
+        recording: &Recording<'_>,
+        op: DraftTreeBuildBestFirst<'_>,
+    ) -> Result<()> {
+        if op.rows == 0
+            || op.candidates == 0
+            || op.candidates > TREE_MAX_CANDIDATES
+            || op.budget == 0
+            || op.budget > TREE_MAX_BUDGET
+        {
+            return Err(Error::invalid(
+                "draft tree_build_best_first geometry invalid",
+            ));
+        }
+        let total = op.rows * (op.candidates + 1) * op.candidates;
+        let _ = op
+            .out_tokens
+            .require("tree_build_best_first out_tokens", op.budget)?;
+        let _ = op
+            .out_parents
+            .require("tree_build_best_first out_parents", op.budget)?;
+        let _ = op
+            .out_depths
+            .require("tree_build_best_first out_depths", op.budget)?;
+        let _ = op.srank.require("tree_build_best_first srank", total)?;
+        let _ = op.sscore.require("tree_build_best_first sscore", total)?;
+        let _ = op
+            .ids
+            .require("tree_build_best_first ids", op.rows * op.candidates)?;
+        let _ = op.seed.require("tree_build_best_first seed", 1)?;
+        for buf in [
+            op.out_tokens,
+            op.out_parents,
+            op.out_depths,
+            op.srank,
+            op.ids,
+            op.seed,
+        ] {
+            recording.retain(buf);
+        }
+        recording.retain(op.sscore);
+        let entries = draft_entries(self.ordinal)?;
+        let function = entries.function("draft_tree_build_best_first")?;
+        record_3d(
+            recording,
+            function,
+            (1, 1, 1),
+            WARP_THREADS,
+            false,
+            vec![
+                Argument::buffer(op.out_tokens),
+                Argument::buffer(op.out_parents),
+                Argument::buffer(op.out_depths),
+                Argument::buffer(op.srank),
+                Argument::buffer(op.sscore),
+                Argument::buffer(op.ids),
+                Argument::buffer(op.seed),
+                Argument::I32(idx(op.rows)?),
+                Argument::I32(idx(op.candidates)?),
+                Argument::I32(idx(op.budget)?),
             ],
         )
     }
