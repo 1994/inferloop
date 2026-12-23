@@ -7,6 +7,7 @@ use crate::kernel_source::runtime::Allocation;
 use crate::resident::slot_batch::states::{RecurrentParameters, prepare_parameters};
 use crate::resident::{ActivationArena, ProgramWeights};
 use infer_core::{Error, Result, TensorId};
+use infer_cuda_kernels::contract::Buffer;
 use infer_ir::{DataflowGraph, TensorNode, TensorOp, TensorStorage};
 use std::collections::BTreeMap;
 
@@ -16,8 +17,6 @@ pub(super) const TREE_OUT_ARRAYS: usize = 3;
 
 /// Non-aliasing F32 scratch buffers for one `LoRA` overlay launch.
 pub(super) struct LoraScratch {
-    pub(super) max_in_dim: usize,
-    pub(super) max_out_dim: usize,
     pub(super) in_f32: Allocation<f32>,
     pub(super) base_f32: Allocation<f32>,
     pub(super) out_f32: Allocation<f32>,
@@ -118,8 +117,6 @@ fn allocate_lora_scratch(
         .checked_mul(adapter.rank)
         .ok_or_else(|| Error::invalid("self-draft lora mid scratch overflow"))?;
     Ok(Some(LoraScratch {
-        max_in_dim: max_in,
-        max_out_dim: max_out,
         in_f32: rt.zeros::<f32>(in_elems)?,
         base_f32: rt.zeros::<f32>(out_elems)?,
         out_f32: rt.zeros::<f32>(out_elems)?,
@@ -129,11 +126,10 @@ fn allocate_lora_scratch(
 }
 
 fn slot_elements(arena: &ActivationArena, id: TensorId) -> Result<usize> {
-    if let Ok(buf) = arena.activation_bf16(id) {
-        Ok(buf.len())
-    } else {
-        arena.activation(id).map(|buf| buf.len())
-    }
+    arena.activation_bf16(id).map_or_else(
+        |_| arena.activation(id).map(Buffer::len),
+        |buf| Ok(buf.len()),
+    )
 }
 
 fn allocate_recurrent_staging(

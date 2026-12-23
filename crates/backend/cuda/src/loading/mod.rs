@@ -1249,7 +1249,7 @@ impl LoadedModel {
         kv_tokens: Option<usize>,
     ) -> Result<SlotPool> {
         self.validate_capacity(capacity)?;
-        SlotPool::new_with_block_bytes(
+        SlotPool::new_with_self_draft(
             &self.device,
             &self.graph,
             &self.weights,
@@ -1259,6 +1259,7 @@ impl LoadedModel {
             (self.model.vocab_size, self.speculation_width()),
             kv_tokens,
             Some(self.state_recipe.kv_block_bytes()?),
+            self.self_draft.as_ref().map(LoadedSelfDraft::weights),
         )
     }
 }

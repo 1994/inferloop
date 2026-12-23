@@ -19,10 +19,6 @@ const VOCAB_CHUNK_ROWS: usize = 4096;
 /// Normalization epsilon matching `RMSNorm` and `LayerNorm` inside the learned tree head.
 const NORM_EPS: f32 = 1e-5;
 /// Number of per-slot `i32` tree metadata arrays (`parents`, `depths`, `ancestor_masks`, `path`).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into two-pass executor in Phase 2F")
-)]
 const SLOT_TREE_META_ARRAYS: usize = 4;
 /// Byte width of one little-endian IEEE-754 `f32` value.
 const F32_BYTES: usize = size_of::<f32>();
@@ -176,7 +172,6 @@ impl AdapterOverlay {
     ///
     /// # Errors
     /// Fails on unsupported dtypes, read errors, or CUDA allocation failures.
-    #[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
     pub fn load(
         device: &CudaDevice,
         package: &mut QuantizedPackage,
@@ -264,7 +259,6 @@ impl AdapterOverlay {
 
     /// Total device bytes held by uploaded adapter weights.
     #[must_use]
-    #[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
     pub const fn bytes(&self) -> u64 {
         self.total_bytes
     }
@@ -436,7 +430,6 @@ impl TreeScorerWeights {
     ///
     /// # Errors
     /// Fails if the head config is absent, tensors are missing, or allocation/upload fails.
-    #[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
     pub fn load(
         device: &CudaDevice,
         package: &mut QuantizedPackage,
@@ -539,7 +532,6 @@ impl TreeScorerWeights {
 
     /// Total device bytes held by head weights and preprojected vocabulary tables.
     #[must_use]
-    #[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
     pub const fn bytes(&self) -> u64 {
         self.total_bytes
     }
@@ -559,7 +551,6 @@ impl SelfDraftWeights {
     ///
     /// # Errors
     /// Propagates read, dtype, or CUDA allocation failures.
-    #[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
     pub fn load(device: &CudaDevice, package: &mut QuantizedPackage) -> Result<Option<Self>> {
         let Some(spec) = package.solospec.take() else {
             return Ok(None);
@@ -585,7 +576,6 @@ impl SelfDraftWeights {
 
     /// Total static device bytes held by adapter and optional tree scorer weights.
     #[must_use]
-    #[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
     pub fn bytes(&self) -> u64 {
         self.adapter
             .bytes()
@@ -595,10 +585,6 @@ impl SelfDraftWeights {
 
 /// Checked pooled-buffer bytes for `slots` sequences, `budget` nodes, `rank` `LoRA` width, and
 /// optional learned tree scorer scratch.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into two-pass executor in Phase 2F")
-)]
 pub(super) fn pooled_quote_bytes(
     scorer: Option<LiteTreeConfig>,
     budget: usize,

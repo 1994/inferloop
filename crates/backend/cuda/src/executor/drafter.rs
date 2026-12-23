@@ -269,14 +269,39 @@ impl DraftStrategy for BlockDraftStrategy {
     }
 }
 
-/// The loaded draft, exclusive at load: no draft, a head over the target's own layers, or a
-/// separate draft model.
+/// Two-pass self-draft strategy sharing the target [`SlotPool`].
+pub(super) struct SelfDraftStrategy;
+
+impl DraftStrategy for SelfDraftStrategy {
+    const POOLING: DraftPooling = DraftPooling::Pooled;
+
+    fn attach(&mut self, _: &CudaDevice, _: &SlotPool, _: Option<SlotPool>) -> Result<()> {
+        Ok(())
+    }
+
+    fn detach(&mut self) {}
+
+    fn settle(
+        &mut self,
+        _: &SlotPool,
+        _: &mut BTreeMap<StateId, Sequence>,
+        _: &CudaDevice,
+        _: &Verified<'_>,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// The loaded draft, exclusive at load: no draft, a head over the target's own layers, a
+/// separate draft model, or a two-pass self-draft adapter.
 pub(super) enum Drafter {
     None,
     /// Multi-token-prediction layers of the target.
     Head(MtpHeadStrategy),
     /// A separate block-draft model (block-draft).
     Model(BlockDraftStrategy),
+    /// A two-pass self-draft adapter sharing the target pool.
+    SelfDraft(SelfDraftStrategy),
 }
 
 /// What one pooled verify step leaves for the draft to settle.
@@ -320,6 +345,9 @@ impl Drafter {
         maximum_states: usize,
         state_budget: u64,
     ) -> Result<(Self, u64)> {
+        if loaded.self_draft().is_some() {
+            return Ok((Self::SelfDraft(SelfDraftStrategy), state_budget));
+        }
         let (engine, remaining) = match loaded.block_draft() {
             Some(block_draft) => {
                 let weights = block_draft.weights();
@@ -358,6 +386,7 @@ impl Drafter {
     pub(super) const fn pooling(&self) -> DraftPooling {
         match self {
             Self::Model(_) => BlockDraftStrategy::POOLING,
+            Self::SelfDraft(_) => SelfDraftStrategy::POOLING,
             Self::Head(_) => MtpHeadStrategy::POOLING,
             Self::None => NoDraftStrategy::POOLING,
         }
@@ -368,6 +397,7 @@ impl Drafter {
         match self {
             Self::Head(_) => MtpHeadStrategy::WANTS_POOL,
             Self::Model(_) => BlockDraftStrategy::WANTS_POOL,
+            Self::SelfDraft(_) => SelfDraftStrategy::WANTS_POOL,
             Self::None => NoDraftStrategy::WANTS_POOL,
         }
     }
@@ -376,14 +406,14 @@ impl Drafter {
     pub(super) fn pool(&self) -> Option<&SlotPool> {
         match self {
             Self::Head(strategy) => strategy.pool.as_deref(),
-            Self::None | Self::Model(_) => None,
+            Self::None | Self::Model(_) | Self::SelfDraft(_) => None,
         }
     }
 
     pub(super) fn pool_mut(&mut self) -> Option<&mut SlotPool> {
         match self {
             Self::Head(strategy) => strategy.pool.as_deref_mut(),
-            Self::None | Self::Model(_) => None,
+            Self::None | Self::Model(_) | Self::SelfDraft(_) => None,
         }
     }
 
@@ -428,7 +458,7 @@ impl Drafter {
     pub(super) fn model(&mut self) -> Option<&mut Engine> {
         match self {
             Self::Model(strategy) => Some(&mut strategy.engine),
-            Self::None | Self::Head(_) => None,
+            Self::None | Self::Head(_) | Self::SelfDraft(_) => None,
         }
     }
 
@@ -436,7 +466,7 @@ impl Drafter {
     pub(super) fn model_ref(&self) -> Option<&Engine> {
         match self {
             Self::Model(strategy) => Some(&strategy.engine),
-            Self::None | Self::Head(_) => None,
+            Self::None | Self::Head(_) | Self::SelfDraft(_) => None,
         }
     }
 
@@ -445,7 +475,7 @@ impl Drafter {
         match self {
             Self::Head(strategy) => (strategy.pool.as_deref_mut(), None),
             Self::Model(strategy) => (None, Some(&*strategy.engine)),
-            Self::None => (None, None),
+            Self::None | Self::SelfDraft(_) => (None, None),
         }
     }
 
@@ -455,6 +485,7 @@ impl Drafter {
             Self::None => NoDraftStrategy.idle(),
             Self::Head(strategy) => strategy.idle(),
             Self::Model(strategy) => strategy.idle(),
+            Self::SelfDraft(strategy) => strategy.idle(),
         }
     }
 
@@ -469,6 +500,7 @@ impl Drafter {
             Self::None => NoDraftStrategy.attach(device, target, head),
             Self::Head(strategy) => strategy.attach(device, target, head),
             Self::Model(strategy) => strategy.attach(device, target, head),
+            Self::SelfDraft(strategy) => strategy.attach(device, target, head),
         }
     }
 
@@ -476,7 +508,7 @@ impl Drafter {
     pub(super) const fn attached(&self) -> bool {
         match self {
             Self::Head(strategy) => strategy.pool.is_some(),
-            Self::None | Self::Model(_) => true,
+            Self::None | Self::Model(_) | Self::SelfDraft(_) => true,
         }
     }
 
@@ -486,6 +518,7 @@ impl Drafter {
             Self::None => NoDraftStrategy.detach(),
             Self::Head(strategy) => strategy.detach(),
             Self::Model(strategy) => strategy.detach(),
+            Self::SelfDraft(strategy) => strategy.detach(),
         }
     }
 
@@ -522,7 +555,7 @@ impl Drafter {
                 },
                 strategy.settles_after_verify(),
             ),
-            Self::None | Self::Model(_) => (None, false),
+            Self::None | Self::Model(_) | Self::SelfDraft(_) => (None, false),
         };
         Ok(chains.map(|chains| Proposal {
             chains,
@@ -542,6 +575,7 @@ impl Drafter {
             Self::None => NoDraftStrategy.settle(target, states, device, verified),
             Self::Head(strategy) => strategy.settle(target, states, device, verified),
             Self::Model(strategy) => strategy.settle(target, states, device, verified),
+            Self::SelfDraft(strategy) => strategy.settle(target, states, device, verified),
         }
     }
 }

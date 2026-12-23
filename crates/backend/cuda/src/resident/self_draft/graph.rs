@@ -28,28 +28,26 @@ const META_UNUSED_OFFSET: usize = 3;
 
 /// Host-supplied input for one active slot participating in a two-pass self-draft step.
 #[derive(Clone, Copy, Debug)]
-#[expect(dead_code, reason = "wired into SlotPool in Step 3C")]
-pub(crate) struct SelfDraftSlotInput {
-    pub(crate) slot: usize,
-    pub(crate) root_token: u32,
-    pub(crate) prefix_len: usize,
-    pub(crate) rotary_base: usize,
+pub struct SelfDraftSlotInput {
+    pub slot: usize,
+    pub root_token: u32,
+    pub prefix_len: usize,
+    pub rotary_base: usize,
 }
 
-/// Device outputs returned by one back-to-back Pass-1 + Pass-2 replay.
-#[expect(dead_code, reason = "wired into SlotPool in Step 3C")]
-pub(crate) struct SelfDraftStepOutput {
-    pub(crate) tokens: Vec<Vec<u32>>,
-    pub(crate) parents: Vec<Vec<i32>>,
-    pub(crate) depths: Vec<Vec<u32>>,
-    /// Plain-greedy next-token prediction per `(slot, node)`, present when device greedy ran.
-    pub(crate) predictions: Option<Vec<Vec<u32>>>,
-    /// Full logits per `(slot, node)` when host sampling is requested.
-    pub(crate) logits: Option<Vec<Vec<Vec<f32>>>>,
+/// Device outputs returned by one back-to-back Pass-1 + Pass-2 plain-greedy replay.
+pub struct SelfDraftStepOutput {
+    pub tokens: Vec<Vec<u32>>,
+    pub parents: Vec<Vec<i32>>,
+    pub depths: Vec<Vec<u32>>,
+    /// Plain-greedy next-token prediction per `(slot, node)`.
+    pub predictions: Vec<Vec<u32>>,
 }
+
+/// Unpacked drafted tree arrays `(tokens, parents, depths)` across all pool slots.
+type UnpackedTree = (Vec<Vec<u32>>, Vec<Vec<i32>>, Vec<Vec<u32>>);
 
 /// Borrowed pool resources shared by [`SelfDraftGraph`]'s captured graphs.
-#[expect(dead_code, reason = "wired into SlotPool in Step 3C")]
 pub(in crate::resident) struct SelfDraftPoolRefs<'a> {
     pub(in crate::resident) graph: &'a DataflowGraph,
     pub(in crate::resident) weights: &'a ProgramWeights,
@@ -75,7 +73,6 @@ enum PassKind {
 }
 
 /// Captured two-pass self-drafting engine for `slots` concurrent sequences at fixed `budget`.
-#[expect(dead_code, reason = "wired into SlotPool in Step 3C")]
 pub(in crate::resident) struct SelfDraftGraph {
     draft_graph: Graph,
     draft_tail_graph: Graph,
@@ -86,14 +83,12 @@ pub(in crate::resident) struct SelfDraftGraph {
     /// Empty marker graph so `tree_readbacks` drains stream-ordered `tree_out` without re-running
     /// `verify_graph`.
     readback_fence: Graph,
-    token_readout: Option<TokenReadout>,
+    token_readout: TokenReadout,
     tree_readbacks: Readbacks<i32>,
-    logits_readbacks: Readbacks<f32>,
-    hidden: Allocation<f32>,
-    logits: Allocation<f32>,
+    _hidden: Allocation<f32>,
+    _logits: Allocation<f32>,
     pub(in crate::resident) slots: usize,
     pub(in crate::resident) budget: usize,
-    pub(in crate::resident) vocab: usize,
     mask_token_id: i32,
     cursors: Vec<usize>,
     pending: Vec<usize>,
@@ -124,7 +119,7 @@ fn slot_kv_cache<'a>(
     kv_cache((keys, values), kv_heads, head_dim, [1.0, 1.0])
 }
 
-fn delta_params<'a>(buffers: &'a SelfDraftBuffers, op_id: OpId) -> Result<&'a Allocation<f32>> {
+fn delta_params(buffers: &SelfDraftBuffers, op_id: OpId) -> Result<&Allocation<f32>> {
     buffers
         .recurrent
         .parameters
@@ -632,7 +627,14 @@ fn capture_pass(
                     let _ = rope::record(scope, node, arena, refs.weights, metadata)?;
                 }
                 TensorOp::Attention { .. } => {
-                    record_tree_attention(scope, node, arena, refs, buffers, (pass, slots, budget))?
+                    record_tree_attention(
+                        scope,
+                        node,
+                        arena,
+                        refs,
+                        buffers,
+                        (pass, slots, budget),
+                    )?;
                 }
                 TensorOp::Conv { .. } => record_tree_conv(
                     scope,
@@ -653,7 +655,7 @@ fn capture_pass(
                     (stage, slots, budget),
                 )?,
                 _ => {
-                    record_other_node(device, scope, node, arena, refs, metadata, (slots, budget))?
+                    record_other_node(device, scope, node, arena, refs, metadata, (slots, budget))?;
                 }
             }
         }
@@ -765,7 +767,51 @@ fn record_draft_tail(
         .map_err(error)
 }
 
-fn record_commit_node(
+fn record_commit_attention(
+    scope: &Recording<'_>,
+    node: &TensorNode,
+    refs: &SelfDraftPoolRefs<'_>,
+    buffers: &SelfDraftBuffers,
+    (slots, budget): (usize, usize),
+) -> Result<()> {
+    let TensorOp::Attention {
+        kv_heads, head_dim, ..
+    } = node.op
+    else {
+        return Ok(());
+    };
+    let cache = slot_kv_cache(
+        refs.weights,
+        refs.roots,
+        refs.lane_fp8,
+        node.states[0],
+        (kv_heads, head_dim),
+    )?;
+    refs.weights
+        .kernels
+        .attention
+        .compact_tree_kv(
+            scope,
+            TreeKvCompactPlan {
+                slots,
+                nodes: budget,
+                kv_heads,
+                dim: head_dim,
+                block: KV_BLOCK_TOKENS,
+                table_cols: refs.table_root.columns,
+            },
+            TreeKvCompactBuffers {
+                cache,
+                table: refs.table_root.buffer,
+                prefix_lens: buffer(&buffers.prefix_lens)?,
+                accepted_path: buffer(&buffers.accepted_path)?,
+                accepted_len: buffer(&buffers.accepted_len)?,
+            },
+        )
+        .map_err(error)
+}
+
+fn record_commit_recurrent(
     scope: &Recording<'_>,
     index: usize,
     node: &TensorNode,
@@ -774,39 +820,6 @@ fn record_commit_node(
     (slots, budget): (usize, usize),
 ) -> Result<()> {
     match node.op {
-        TensorOp::Attention {
-            kv_heads, head_dim, ..
-        } => {
-            let cache = slot_kv_cache(
-                refs.weights,
-                refs.roots,
-                refs.lane_fp8,
-                node.states[0],
-                (kv_heads, head_dim),
-            )?;
-            refs.weights
-                .kernels
-                .attention
-                .compact_tree_kv(
-                    scope,
-                    TreeKvCompactPlan {
-                        slots,
-                        nodes: budget,
-                        kv_heads,
-                        dim: head_dim,
-                        block: KV_BLOCK_TOKENS,
-                        table_cols: refs.table_root.columns,
-                    },
-                    TreeKvCompactBuffers {
-                        cache,
-                        table: refs.table_root.buffer,
-                        prefix_lens: buffer(&buffers.prefix_lens)?,
-                        accepted_path: buffer(&buffers.accepted_path)?,
-                        accepted_len: buffer(&buffers.accepted_len)?,
-                    },
-                )
-                .map_err(error)
-        }
         TensorOp::Conv { channels, .. } => {
             let Some(staged) = buffers.recurrent.conv.get(&index) else {
                 return Ok(());
@@ -848,7 +861,7 @@ fn record_commit_node(
             let Some([qkv, beta, alpha]) = buffers.recurrent.delta.get(&index) else {
                 return Ok(());
             };
-            let [state] = refs
+            let [delta_state] = refs
                 .roots
                 .get(&node.states[0])
                 .ok_or_else(|| error("missing delta root for commit"))?
@@ -871,7 +884,7 @@ fn record_commit_node(
                         dim: key_dim,
                     },
                     TreeDeltaCommit {
-                        state: state.buffer(),
+                        state: delta_state.buffer(),
                         qkv: buffer(qkv)?,
                         beta: buffer(beta)?,
                         alpha: buffer(alpha)?,
@@ -886,11 +899,24 @@ fn record_commit_node(
     }
 }
 
-fn unpack_tree_output(
-    flat_tree: &[i32],
-    slots: usize,
-    budget: usize,
-) -> Result<(Vec<Vec<u32>>, Vec<Vec<i32>>, Vec<Vec<u32>>)> {
+fn record_commit_node(
+    scope: &Recording<'_>,
+    index: usize,
+    node: &TensorNode,
+    refs: &SelfDraftPoolRefs<'_>,
+    buffers: &SelfDraftBuffers,
+    dims: (usize, usize),
+) -> Result<()> {
+    match node.op {
+        TensorOp::Attention { .. } => record_commit_attention(scope, node, refs, buffers, dims),
+        TensorOp::Conv { .. } | TensorOp::Delta { .. } => {
+            record_commit_recurrent(scope, index, node, refs, buffers, dims)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn unpack_tree_output(flat_tree: &[i32], slots: usize, budget: usize) -> Result<UnpackedTree> {
     let lanes = slots * budget;
     let mut tokens = Vec::with_capacity(slots);
     let mut parents = Vec::with_capacity(slots);
@@ -914,7 +940,51 @@ fn unpack_tree_output(
     Ok((tokens, parents, depths))
 }
 
-#[expect(dead_code, reason = "wired into SlotPool in Step 3C")]
+fn allocate_self_draft_arena(
+    device: &CudaDevice,
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+    lanes: usize,
+) -> Result<ActivationArena> {
+    let arena_budget =
+        usize::try_from(device.profile()?.arena_budget_bytes()).map_err(device_error)?;
+    let mut arena = ActivationArena::new_batched_with_dtype(
+        device,
+        graph,
+        lanes,
+        arena_budget,
+        weights.activation_dtype,
+    )?;
+    arena.allocate_bridge(
+        device,
+        ActivationArena::bridge_elements_for(graph, weights, weights.activation_dtype, lanes)?,
+    )?;
+    Ok(arena)
+}
+
+fn build_verify_readout_pair(
+    device: &CudaDevice,
+    refs: &SelfDraftPoolRefs<'_>,
+    hidden: &Allocation<f32>,
+    logits: &Allocation<f32>,
+    lanes: usize,
+) -> Result<(TokenReadout, bool)> {
+    let exact_lm_head = refs
+        .weights
+        .exact_lm_head
+        .as_ref()
+        .filter(|index| lanes <= LMHEAD_MAX_BATCH_ROWS && matches_hidden_lm_head(refs.graph, index))
+        .cloned();
+    let uses_exact = exact_lm_head.is_some();
+    let readout = if let Some(index) = exact_lm_head {
+        TokenReadout::exact_lm_head(device, hidden, lanes, index)?
+    } else {
+        TokenReadout::new(device, from_ref(logits), lanes, refs.vocab, refs.weights)?
+    }
+    .ok_or_else(|| Error::unsupported("two-pass self-drafting requires a device token readout"))?;
+    Ok((readout, uses_exact))
+}
+
 impl SelfDraftGraph {
     /// Allocate the shared arena, buffers, and capture Pass-1, Pass-2, and commit graphs.
     pub(in crate::resident) fn build(
@@ -932,24 +1002,7 @@ impl SelfDraftGraph {
         let lanes = slots
             .checked_mul(budget)
             .ok_or_else(|| Error::invalid("self-draft lane overflow"))?;
-        let arena_budget =
-            usize::try_from(device.profile()?.arena_budget_bytes()).map_err(device_error)?;
-        let mut arena = ActivationArena::new_batched_with_dtype(
-            device,
-            refs.graph,
-            lanes,
-            arena_budget,
-            refs.weights.activation_dtype,
-        )?;
-        arena.allocate_bridge(
-            device,
-            ActivationArena::bridge_elements_for(
-                refs.graph,
-                refs.weights,
-                refs.weights.activation_dtype,
-                lanes,
-            )?,
-        )?;
+        let mut arena = allocate_self_draft_arena(device, refs.graph, refs.weights, lanes)?;
         let buffers = SelfDraftBuffers::allocate(
             device,
             refs.graph,
@@ -997,15 +1050,9 @@ impl SelfDraftGraph {
                 },
             ),
         )?;
-        let exact_lm_head = refs
-            .weights
-            .exact_lm_head
-            .as_ref()
-            .filter(|index| {
-                lanes <= LMHEAD_MAX_BATCH_ROWS && matches_hidden_lm_head(refs.graph, index)
-            })
-            .cloned();
-        let verify_state_only = if exact_lm_head.is_some() {
+        let (token_readout, uses_exact) =
+            build_verify_readout_pair(device, refs, &hidden, &logits, lanes)?;
+        let verify_state_only = if uses_exact {
             Some(capture_pass(
                 device,
                 refs,
@@ -1021,11 +1068,6 @@ impl SelfDraftGraph {
             )?)
         } else {
             None
-        };
-        let token_readout = if let Some(index) = exact_lm_head {
-            TokenReadout::exact_lm_head(device, &hidden, lanes, index)?
-        } else {
-            TokenReadout::new(device, from_ref(&logits), lanes, refs.vocab, refs.weights)?
         };
         let commit_graph = device.tile().capture(|scope| {
             for (index, node) in refs.graph.nodes.iter().enumerate() {
@@ -1043,12 +1085,10 @@ impl SelfDraftGraph {
             readback_fence,
             token_readout,
             tree_readbacks: Readbacks::allocated(device, lanes * TREE_OUT_ARRAYS)?,
-            logits_readbacks: Readbacks::allocated(device, lanes * refs.vocab)?,
-            hidden,
-            logits,
+            _hidden: hidden,
+            _logits: logits,
             slots,
             budget,
-            vocab: refs.vocab,
             mask_token_id,
             cursors: vec![0; slots],
             pending: vec![0; slots],
@@ -1126,75 +1166,44 @@ impl SelfDraftGraph {
         &mut self,
         device: &CudaDevice,
         inputs: &[SelfDraftSlotInput],
-        plain_greedy: bool,
     ) -> Result<SelfDraftStepOutput> {
         if self.pending.iter().any(|&p| p != 0) {
             return Err(Error::invalid("uncommitted self-draft tree step"));
         }
         self.upload_step_inputs(device, inputs)?;
         device.tile().submit(&self.draft_graph)?;
+        if let Some(widen) = self.verify_readout.as_ref() {
+            device.tile().submit(widen)?;
+        }
         device.tile().submit(&self.draft_tail_graph)?;
-        let use_tokens = plain_greedy && self.token_readout.is_some();
-        let (predictions, logits_out) = if use_tokens {
-            let readout = self
-                .token_readout
-                .as_mut()
-                .ok_or_else(|| Error::invariant("self-draft token readout missing"))?;
-            let base = if readout.uses_exact_lm_head() {
-                self.verify_state_only
-                    .as_ref()
-                    .ok_or_else(|| Error::invariant("self-draft state-only graph missing"))?
-            } else {
-                &self.verify_graph
-            };
-            let budget = self.budget;
-            let active: Vec<usize> = inputs
-                .iter()
-                .flat_map(|item| (0..budget).map(move |n| item.slot * budget + n))
-                .collect();
-            let mut empty_readbacks = Readbacks::default();
-            let (_, selected) = readout
-                .run_async(
-                    device,
-                    base,
-                    self.verify_readout.as_ref(),
-                    &mut empty_readbacks,
-                    &[],
-                    &active,
-                )
-                .await?;
-            let mut per_slot = vec![vec![0_u32; self.budget]; self.slots];
-            for (&row, tok) in active.iter().zip(selected) {
-                per_slot[row / self.budget][row % self.budget] = tok;
-            }
-            (Some(per_slot), None)
+        let base = if self.token_readout.uses_exact_lm_head() {
+            self.verify_state_only
+                .as_ref()
+                .ok_or_else(|| Error::invariant("self-draft state-only graph missing"))?
         } else {
-            let l_src = [Some(ReadbackSource::whole(self.logits.clone()))];
-            let rows = self
-                .logits_readbacks
-                .run_async(
-                    device,
-                    &self.verify_graph,
-                    self.verify_readout.as_ref(),
-                    &l_src,
-                )
-                .await?;
-            let flat = rows
-                .into_iter()
-                .next()
-                .ok_or_else(|| Error::invariant("self-draft logits readback missing"))?;
-            let per_slot = (0..self.slots)
-                .map(|slot| {
-                    (0..self.budget)
-                        .map(|n| {
-                            let off = (slot * self.budget + n) * self.vocab;
-                            flat[off..off + self.vocab].to_vec()
-                        })
-                        .collect()
-                })
-                .collect();
-            (None, Some(per_slot))
+            &self.verify_graph
         };
+        let budget = self.budget;
+        let active: Vec<usize> = inputs
+            .iter()
+            .flat_map(|item| (0..budget).map(move |n| item.slot * budget + n))
+            .collect();
+        let mut empty_readbacks = Readbacks::default();
+        let (_, selected) = self
+            .token_readout
+            .run_async(
+                device,
+                base,
+                self.verify_readout.as_ref(),
+                &mut empty_readbacks,
+                &[],
+                &active,
+            )
+            .await?;
+        let mut predictions = vec![vec![0_u32; budget]; self.slots];
+        for (&row, tok) in active.iter().zip(selected) {
+            predictions[row / budget][row % budget] = tok;
+        }
         let tree_src = [Some(ReadbackSource::whole(self.buffers.tree_out.clone()))];
         let tree_raw = self
             .tree_readbacks
@@ -1204,13 +1213,12 @@ impl SelfDraftGraph {
             .into_iter()
             .next()
             .ok_or_else(|| Error::invariant("self-draft tree readback missing"))?;
-        let (tokens, parents, depths) = unpack_tree_output(&flat_tree, self.slots, self.budget)?;
+        let (tokens, parents, depths) = unpack_tree_output(&flat_tree, self.slots, budget)?;
         Ok(SelfDraftStepOutput {
             tokens,
             parents,
             depths,
             predictions,
-            logits: logits_out,
         })
     }
 

@@ -20,6 +20,9 @@ use super::planning::capacity;
 use super::planning::metadata;
 use super::program;
 use super::ragged_program::RaggedStateBinding;
+use super::self_draft::{
+    SelfDraftGraph, SelfDraftPoolRefs, SelfDraftSlotInput, SelfDraftStepOutput, SelfDraftWeights,
+};
 use super::{
     batch::{BatchOutput, LaneReadout, SlotDecodeGraph, SlotLane, States},
     buffers::RowMajor,
@@ -54,6 +57,7 @@ use states::SlotStates;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::iter::successors;
+use std::sync::Arc;
 use verify::{SlotVerifyGraph, SlotVerifyLane};
 
 /// Widest plain-decode rung; above it the full-width graph's batched state kernels win.
@@ -77,29 +81,41 @@ pub fn narrow_widths(graph: &DataflowGraph, width: usize, verify: usize) -> Vec<
         .collect()
 }
 
-/// A single slot is useful for speculative verification; plain batching needs two.
+/// A single slot is useful for speculative verification or self-drafting; plain batching needs two.
 fn valid_pool_geometry(
     width: usize,
     verify: usize,
+    self_draft: bool,
     capacity: usize,
     hidden: usize,
     vocabulary: usize,
 ) -> bool {
-    let minimum = if verify >= 2 { 1 } else { 2 };
+    let minimum = if verify >= 2 || self_draft { 1 } else { 2 };
     (minimum..=MAX_POOL_SLOTS).contains(&width) && capacity > 0 && hidden > 0 && vocabulary > 0
 }
 
-/// NVFP4 workspace for every lane count the pool's graphs replay.
+/// NVFP4 workspace for every lane count the pool's graphs replay (including optional self-draft).
 fn pool_workspace(
     device: &CudaDevice,
     graph: &DataflowGraph,
     weights: &ProgramWeights,
     (lanes, verify): (usize, usize),
     narrow: &[usize],
+    self_draft: Option<(usize, usize)>,
 ) -> Result<nvfp4_gemm::Workspace> {
     let mut widths = vec![1, lanes];
     // A pool without verification has `verify == 0` and one lane per slot.
     widths.extend(narrow.iter().map(|&slots| slots * verify.max(1)));
+    if let Some((pool_slots, budget)) = self_draft {
+        widths.extend(
+            successors(Some(1_usize), |s| s.checked_mul(2))
+                .take_while(|&s| s < pool_slots)
+                .map(|s| s * budget),
+        );
+        widths.push(pool_slots * budget);
+    }
+    widths.sort_unstable();
+    widths.dedup();
     let mut workspace = nvfp4_gemm::Workspace::pool(device, graph, weights, &widths)?;
     let priced = verify >= 2 && graph.features.is_some();
     for &rows in &widths[1..] {
@@ -253,6 +269,8 @@ type PoolGraphs = (
     Vec<SlotVerifyGraph>,
     Vec<States>,
 );
+type SelfDraftGraphs = (Option<SelfDraftGraph>, Vec<SelfDraftGraph>, Vec<States>);
+
 /// Each slot's FP8 KV caches and the allocations they view.
 type Fp8Slots = Vec<NarrowCaches>;
 /// Each slot's block table row and the allocation they share, the whole `[slots, blocks]` table.
@@ -598,6 +616,11 @@ pub struct SlotPool {
     active_verify: Option<usize>,
     /// Root-family views the narrow graphs read; they alias `states` and drop before it.
     _narrow_roots: Vec<States>,
+    /// Two-pass self-drafting graphs over all `slots` sequences (plus power-of-two narrow rungs).
+    self_draft: Option<SelfDraftGraph>,
+    narrow_self_draft: Vec<SelfDraftGraph>,
+    active_self_draft: Option<usize>,
+    _narrow_self_draft_roots: Vec<States>,
     states: SlotStates,
     fp8: Vec<NarrowCaches>,
     _lanes_attention: attention_lanes::Workspace,
@@ -811,9 +834,120 @@ impl SlotPool {
         kv_tokens: Option<usize>,
         block_bytes: Option<u64>,
     ) -> Result<Self> {
+        Self::new_with_self_draft(
+            device,
+            graph,
+            weights,
+            width,
+            capacity,
+            hidden,
+            output,
+            kv_tokens,
+            block_bytes,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Builds full and narrow self-draft graphs over borrowed pool storage"
+    )]
+    fn build_self_draft_graphs(
+        device: &CudaDevice,
+        graph: &DataflowGraph,
+        weights: &ProgramWeights,
+        self_draft_weights: Option<&Arc<SelfDraftWeights>>,
+        states: &mut SlotStates,
+        fp8: &mut [NarrowCaches],
+        tables: &Tables,
+        external: &Allocation<f32>,
+        lane_external: &[Allocation<f32>],
+        lane_fusion: &mut [Option<program::FusionWorkspace>],
+        nvfp4: &mut nvfp4_gemm::Workspace,
+        attention: &mut attention_decode::Workspace,
+        (width, capacity, vocabulary): (usize, usize, usize),
+    ) -> Result<SelfDraftGraphs> {
+        let Some(sd_w) = self_draft_weights else {
+            return Ok((None, Vec::new(), Vec::new()));
+        };
+        let mut narrow_graphs = Vec::new();
+        let mut sd_roots = Vec::new();
+        let narrow_sd_slots: Vec<usize> = successors(Some(1_usize), |s| s.checked_mul(2))
+            .take_while(|&s| s < width)
+            .collect();
+        for s in narrow_sd_slots {
+            let mut root = states.prefix(s)?;
+            let (lane_states, _) = states.parts();
+            let table_root = RowMajor::new(
+                tables.memory.buffer(),
+                s,
+                tables.memory.len() / width.max(1),
+            )
+            .map_err(device_error)?;
+            let mut refs = SelfDraftPoolRefs {
+                graph,
+                weights,
+                draft: sd_w,
+                lane_states: &mut lane_states[..s],
+                roots: &mut root,
+                lane_fp8: &mut fp8[..s],
+                table_root,
+                tables: &tables.rows[..s],
+                external,
+                lane_external,
+                lane_fusion,
+                nvfp4,
+                attention,
+                capacity,
+                vocab: vocabulary,
+            };
+            narrow_graphs.push(SelfDraftGraph::build(device, &mut refs, s)?);
+            sd_roots.push(root);
+        }
+        let (lane_states, full_roots) = states.parts();
+        let mut refs = SelfDraftPoolRefs {
+            graph,
+            weights,
+            draft: sd_w,
+            lane_states,
+            roots: full_roots,
+            lane_fp8: fp8,
+            table_root: tables.root()?,
+            tables: &tables.rows,
+            external,
+            lane_external,
+            lane_fusion,
+            nvfp4,
+            attention,
+            capacity,
+            vocab: vocabulary,
+        };
+        let full_sd = SelfDraftGraph::build(device, &mut refs, width)?;
+        Ok((Some(full_sd), narrow_graphs, sd_roots))
+    }
+
+    /// Construct a slot pool optionally carrying captured two-pass self-drafting graphs alongside
+    /// its ordinary decode graph (for non-greedy and near-capacity fallbacks).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Pool construction binds model, geometry, readout, paging, block price, and optional self-draft weights"
+    )]
+    pub(crate) fn new_with_self_draft(
+        device: &CudaDevice,
+        graph: &DataflowGraph,
+        weights: &ProgramWeights,
+        width: usize,
+        capacity: usize,
+        hidden: usize,
+        output: (usize, usize),
+        kv_tokens: Option<usize>,
+        block_bytes: Option<u64>,
+        self_draft_weights: Option<&Arc<SelfDraftWeights>>,
+    ) -> Result<Self> {
         let (vocabulary, verify) = output;
         let capacity = capacity::padded(capacity)?;
-        if !valid_pool_geometry(width, verify, capacity, hidden, vocabulary) {
+        let has_sd = self_draft_weights.is_some();
+        if !valid_pool_geometry(width, verify, has_sd, capacity, hidden, vocabulary) {
             return Err(Error::invalid("slot pool width, capacity or geometry"));
         }
         reject_fused_verification(weights, verify)?;
@@ -830,7 +964,9 @@ impl SlotPool {
             paging.as_ref(),
             budget,
         )?;
-        let lanes = if verify >= 2 { width * verify } else { width };
+        let base_lanes = if verify >= 2 { width * verify } else { width };
+        let sd_geom = self_draft_weights.map(|w| (width, w.tree_budget));
+        let lanes = sd_geom.map_or(base_lanes, |(s, b)| base_lanes.max(s * b));
         let (external, mut lane_external, pinned_external, mut lane_fusion) =
             Self::lane_inputs(device, weights.fusion.is_some(), lanes, hidden)?;
         let mut attention = Self::pool_attention(
@@ -841,7 +977,14 @@ impl SlotPool {
             paging.is_some(),
         )?;
         let narrow_slots = narrow_widths(graph, width, verify);
-        let mut nvfp4 = pool_workspace(device, graph, weights, (lanes, verify), &narrow_slots)?;
+        let mut nvfp4 = pool_workspace(
+            device,
+            graph,
+            weights,
+            (base_lanes, verify),
+            &narrow_slots,
+            sd_geom,
+        )?;
         let (mut placeholder_states, mut placeholder_fp8) = (States::new(), NarrowCaches::new());
         let mut lanes_attention = lanes_workspace(device, graph, weights, width, verify)?;
         let mut vendor = Support::new(device);
@@ -871,6 +1014,21 @@ impl SlotPool {
             (&mut states, &mut fp8, &mut lanes_attention),
             (verify, &narrow_slots, tables.root()?),
         )?;
+        let (self_draft, narrow_self_draft, narrow_sd_roots) = Self::build_self_draft_graphs(
+            device,
+            graph,
+            weights,
+            self_draft_weights,
+            &mut states,
+            &mut fp8,
+            &tables,
+            &external,
+            &lane_external,
+            &mut lane_fusion,
+            &mut nvfp4,
+            &mut attention,
+            (width, capacity, vocabulary),
+        )?;
         Ok(Self {
             _weights: weights.owners(),
             decode,
@@ -879,6 +1037,10 @@ impl SlotPool {
             narrow,
             active_verify: None,
             _narrow_roots: narrow_roots,
+            self_draft,
+            narrow_self_draft,
+            active_self_draft: None,
+            _narrow_self_draft_roots: narrow_sd_roots,
             states,
             fp8,
             tables: tables.rows,
@@ -1076,6 +1238,12 @@ impl SlotPool {
     /// Drain in-flight detached work before the pool's buffers free.
     fn barrier(&self) -> Result<()> {
         self.drain_pending_commits()?;
+        if let Some(sd) = &self.self_draft {
+            sd.barrier()?;
+        }
+        for rung in &self.narrow_self_draft {
+            rung.barrier()?;
+        }
         match (&self.decode, &self.verify) {
             (Some(graph), _) => graph.barrier(),
             (None, Some(graph)) => graph.barrier(),
@@ -1837,6 +2005,14 @@ impl SlotPool {
                 rung.discard(slot);
             }
         }
+        if let Some(sd) = self.self_draft.as_mut() {
+            sd.discard(slot);
+        }
+        for rung in &mut self.narrow_self_draft {
+            if slot < rung.slots {
+                rung.discard(slot);
+            }
+        }
     }
 
     /// Copy a sequence's covered state into `slot`: KV token rows up to `rows` (both sides
@@ -1992,6 +2168,71 @@ impl SlotPool {
             if slot < rung.slots {
                 rung.set_cursor(slot, rows)?;
             }
+        }
+        if let Some(sd) = self.self_draft.as_mut() {
+            sd.set_cursor(slot, rows)?;
+        }
+        for rung in &mut self.narrow_self_draft {
+            if slot < rung.slots {
+                rung.set_cursor(slot, rows)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether this pool holds captured two-pass self-drafting graphs.
+    #[must_use]
+    pub const fn has_self_draft(&self) -> bool {
+        self.self_draft.is_some()
+    }
+
+    /// Verification tree node budget when two-pass self-drafting is attached.
+    #[must_use]
+    pub fn self_draft_budget(&self) -> Option<usize> {
+        self.self_draft.as_ref().map(|sd| sd.budget)
+    }
+
+    /// Run one back-to-back Pass-1 + tree-scorer + Pass-2 step on the narrowest rung covering
+    /// every active slot in `inputs`.
+    pub(crate) async fn run_self_draft_step_async(
+        &mut self,
+        device: &CudaDevice,
+        inputs: &[SelfDraftSlotInput],
+    ) -> Result<SelfDraftStepOutput> {
+        let max_slot = inputs.iter().map(|i| i.slot).max().unwrap_or(0);
+        let chosen = self
+            .narrow_self_draft
+            .iter()
+            .position(|rung| rung.slots > max_slot);
+        self.active_self_draft = chosen;
+        let graph = match chosen {
+            Some(idx) => &mut self.narrow_self_draft[idx],
+            None => self
+                .self_draft
+                .as_mut()
+                .ok_or_else(|| Error::invariant("self-draft graph missing"))?,
+        };
+        graph.run_step_async(device, inputs).await
+    }
+
+    /// Commit accepted tree branches on the active self-draft rung and sync every pool cursor.
+    pub(crate) fn commit_self_draft_many(
+        &mut self,
+        device: &CudaDevice,
+        commits: &[(usize, &[usize])],
+    ) -> Result<()> {
+        let chosen = self.active_self_draft.take();
+        let graph = match chosen {
+            Some(idx) => &mut self.narrow_self_draft[idx],
+            None => self
+                .self_draft
+                .as_mut()
+                .ok_or_else(|| Error::invariant("self-draft graph missing"))?,
+        };
+        graph.commit_many(device, commits)?;
+        for &(slot, path) in commits {
+            let new_pos = self.cursors()[slot].saturating_add(path.len());
+            self.set_slot_cursors(slot, new_pos)?;
         }
         Ok(())
     }
