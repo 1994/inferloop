@@ -7,6 +7,13 @@ extern "C" {
 // MoE fallback kernels (`route`, `combine`, `dense_bf16`, `fp8`)
 // ---------------------------------------------------------------------------
 
+// A routing score with NaN ordered as `-inf`. Searches start at `-inf`, so `-inf` experts still
+// tie and go by lowest ID, and every rank names a distinct expert whatever the scores.
+__device__ __forceinline__ float route_score(const float* row, int col) {
+    const float score = row[col];
+    return isnan(score) ? -INFINITY : score;
+}
+
 __global__ void core_moe_route(
     float* __restrict__ out,
     const float* __restrict__ scores,
@@ -30,7 +37,7 @@ __global__ void core_moe_route(
         float vals[MAX_ROUTE_PER_LANE];
         float local_max = -3.4e38f;
         for (int i = 0; i < count; ++i) {
-            const float v = row_scores[lane + i * WARP_SIZE];
+            const float v = route_score(row_scores, lane + i * WARP_SIZE);
             vals[i] = v;
             local_max = fmaxf(local_max, v);
         }
@@ -47,7 +54,7 @@ __global__ void core_moe_route(
         uint32_t used = 0u;
         float selected_sum = 0.0f;
         for (int rank = 0; rank < active; ++rank) {
-            float best_val = -3.4e38f;
+            float best_val = -INFINITY;
             int best_id = 0x7fffffff;
             int best_slot = -1;
             for (int i = 0; i < count; ++i) {
@@ -113,7 +120,7 @@ __global__ void core_moe_route(
     float selected_sum = 0.0f;
 
     for (int rank = 0; rank < active; ++rank) {
-        float best_val = -3.4e38f;
+        float best_val = -INFINITY;
         int best_id = 0x7fffffff;
         for (int col = tid; col < experts; col += static_cast<int>(blockDim.x)) {
             bool already = false;
@@ -124,7 +131,7 @@ __global__ void core_moe_route(
                 }
             }
             if (!already) {
-                const float val = row_scores[col];
+                const float val = route_score(row_scores, col);
                 if (val > best_val || (val == best_val && col < best_id)) {
                     best_val = val;
                     best_id = col;
@@ -146,7 +153,7 @@ __global__ void core_moe_route(
         }
         __syncthreads();
         if (warp == 0) {
-            float wb = (lane < active_warps) ? s_buf[lane] : -3.4e38f;
+            float wb = (lane < active_warps) ? s_buf[lane] : -INFINITY;
             int wi = (lane < active_warps) ? s_idx[lane] : 0x7fffffff;
 #pragma unroll
             for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {

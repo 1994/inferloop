@@ -93,7 +93,8 @@ const ENTRIES: [&str; 44] = [
 /// Routed rows from which the expert-major form beats one warp per output: each weight is then
 /// read once per pass, not once per routed row. Below it, most experts see no row at all.
 const EXPERT_MAJOR_ROWS: usize = 64;
-/// Routed rows one expert-major launch gathers per expert.
+/// Routed rows one expert-major launch gathers per expert (`MAX_PAIRS` in the kernel). A token
+/// routes to distinct experts, so this bounds the tokens of one launch, whatever `active` is.
 const EXPERT_MAJOR_PAIRS: usize = 2048;
 /// Weight rows one expert-major block takes.
 const EXPERT_MAJOR_TILE: usize = 64;
@@ -335,17 +336,17 @@ pub(super) fn experts(
     // product: the weights decode exactly and the inputs round to BF16, with F32 accumulation.
     // Only amortize across all experts once routed pairs reach at least one expected row per
     // expert (or `EXPERT_MAJOR_ROWS` for small-expert models); sparser batches stay on the
-    // warp-per-output kernels. One launch gathers at most `EXPERT_MAJOR_PAIRS` routed rows, so a
-    // larger batch splits into even token ranges, each still reading every weight once.
+    // warp-per-output kernels. One launch gathers at most `EXPERT_MAJOR_PAIRS` routed rows per
+    // expert, at most one per token, so only a larger batch splits into even token ranges; each
+    // range reads every weight again.
     let fp8_major_block_ok = match weight {
         ExpertWeight::Fp8Block { block_columns, .. } => {
             block_columns.is_multiple_of(FP8_MAJOR_PIECE)
         }
         _ => true,
     };
-    let major_tokens = EXPERT_MAJOR_PAIRS / active;
+    let major_tokens = EXPERT_MAJOR_PAIRS;
     let major = tokens * active >= experts.max(EXPERT_MAJOR_ROWS)
-        && major_tokens > 0
         && input.is_multiple_of(EXPERT_MAJOR_COLUMNS)
         && fp8_major_block_ok;
     let span = if major {
@@ -353,6 +354,10 @@ pub(super) fn experts(
     } else {
         tokens
     };
+    // The kernels walk a launch's `tokens * active` routed entries with `int` indices.
+    span.checked_mul(active)
+        .ok_or_else(|| Error::invalid("expert routed pairs overflow"))
+        .and_then(index)?;
     let x_width = if routed_input { active } else { 1 } * input;
     for first in (0..tokens).step_by(span) {
         let count = span.min(tokens - first);
