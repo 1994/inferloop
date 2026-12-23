@@ -19,7 +19,10 @@ const VOCAB_CHUNK_ROWS: usize = 4096;
 /// Normalization epsilon matching `RMSNorm` and `LayerNorm` inside the learned tree head.
 const NORM_EPS: f32 = 1e-5;
 /// Number of per-slot `i32` tree metadata arrays (`parents`, `depths`, `ancestor_masks`, `path`).
-#[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired into two-pass executor in Phase 2F")
+)]
 const SLOT_TREE_META_ARRAYS: usize = 4;
 /// Byte width of one little-endian IEEE-754 `f32` value.
 const F32_BYTES: usize = size_of::<f32>();
@@ -592,7 +595,10 @@ impl SelfDraftWeights {
 
 /// Checked pooled-buffer bytes for `slots` sequences, `budget` nodes, `rank` `LoRA` width, and
 /// optional learned tree scorer scratch.
-#[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired into two-pass executor in Phase 2F")
+)]
 pub(super) fn pooled_quote_bytes(
     scorer: Option<LiteTreeConfig>,
     budget: usize,
