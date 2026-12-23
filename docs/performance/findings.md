@@ -83,6 +83,7 @@
 | GDN 的 QT16、tiled / WY / prepared 变体 | 任务质量失败 |
 | 优先削减 GDN launch 数 | 当前占比约 4%，收益太小 |
 | PLE 表常驻锁页主存、由设备 gather kernel 经 PCIe 直接读取 | prompt TTFT 不变（主机侧 gather 并非 prompt 瓶颈），而 decode 与验证图里的 gather 改走总线，35B-A3B 的 C16 TPOT 慢约 60% |
+| 加载时把 PLE 表整张拷进主存，主机 gather 不再走文件映射 | 刚加载完的服务器上，映射的表页已被权重文件挤出 page cache，合成 prompt 的随机 n-gram 行每步要等磁盘缺页；拷贝后 35B-A3B 纯 decode16 步约快 23%，但真实文本（GSM8K）的常用行本就留在 page cache 里，端到端不变，却要多占约 20 GB 主存、加载多约 13 s。长时间运行的服务器不再读权重页之后，表页会自然留在 page cache 里 |
 | 池化草稿取消按并发缩减深度（C16 / C32 保持深度 2） | 与其余池化修复叠加后 2B 的 C16 / C32 吞吐反而低约 2% |
 | 用 2048 行 prompt 图一次重放整段 1.8K prompt | C1 TTFT 与 C16 吞吐都与 1024 / 512 / 256 阶梯相同：补齐行的成本抵消了少重放的收益 |
 | 每步按 FIFO 给每个待准入序列一整段 prompt 的预算 | 突发准入从约 1.37 s 降到约 1.0 s，C16 吞吐 +4.6%，但 TTFT p50 增加约 35%；稳态到达是错开的，收益只在突发首波 |
