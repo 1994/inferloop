@@ -47,7 +47,7 @@ const IQ4_NL_BYTES: usize = 18;
 /// Stored bytes of one `IQ4_XS` super-block.
 const IQ4_XS_BYTES: usize = 136;
 /// Every entry of the module.
-const ENTRIES: [&str; 49] = [
+const ENTRIES: [&str; 50] = [
     "expert_nvfp4",
     "expert_mxfp8",
     "expert_fp8_channel",
@@ -92,6 +92,7 @@ const ENTRIES: [&str; 49] = [
     "expert_combine_routes",
     "expert_sort_routes",
     "expert_prompt_swiglu_nvfp4",
+    "expert_prompt_swiglu_nvfp4_k64",
     "expert_prompt_nvfp4",
     "expert_prompt_swiglu_nvfp4_narrow",
     "expert_prompt_nvfp4_narrow",

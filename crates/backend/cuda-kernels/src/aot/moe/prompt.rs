@@ -1,6 +1,7 @@
 //! Prompt-width routed NVFP4 experts: one counting sort of the route table per `MoE` layer, then
 //! expert-grouped BF16 tensor-core GEMM tiles over the sorted `(token, rank)` pairs
-//! (`grouped_prompt.cuh`), narrow or wide by how many pairs each expert sees. Narrower batches
+//! (`grouped_prompt.cuh`, `grouped_prompt_rows.cuh`), narrow or wide by how many pairs each
+//! expert sees. Narrower batches
 //! keep the per-output and compacted grouped kernels.
 use super::packed::{Entries, index};
 use crate::aot::driver::Function;
@@ -37,6 +38,17 @@ const NARROW_K: usize = 256;
 const NARROW_SWIGLU_SMEM: u32 = 90_112;
 /// Dynamic shared memory of the narrow projection kernel (`PROMPT_NARROW_PROJECT_SMEM`).
 const NARROW_PROJECT_SMEM: u32 = 39_936;
+/// Input columns of one wide `SwiGLU` step (`PROMPT_WIDE_SWIGLU_K`); other inputs take the
+/// 64-column kernel.
+const WIDE_SWIGLU_K: usize = 128;
+/// Dynamic shared memory of the wide `SwiGLU` kernel (`PROMPT_WIDE_SWIGLU_SMEM`).
+const WIDE_SWIGLU_SMEM: u32 = 69_632;
+/// Dynamic shared memory of the 64-column wide `SwiGLU` kernel (`PROMPT_WIDE_SWIGLU_K64_SMEM`).
+const WIDE_SWIGLU_K64_SMEM: u32 = 52_224;
+/// Entry names of the row-split kernels with more than 48 KiB of dynamic shared memory.
+const WIDE_SWIGLU: &str = "expert_prompt_swiglu_nvfp4";
+const WIDE_SWIGLU_K64: &str = "expert_prompt_swiglu_nvfp4_k64";
+const NARROW_SWIGLU: &str = "expert_prompt_swiglu_nvfp4_narrow";
 /// How many times as many narrow tiles as wide ones a batch may take and still run narrow: a
 /// narrow tile decodes each weight once and reads whole runs of every weight row, so it streams
 /// an expert's weights about twice as fast as a wide tile, which pays only while experts see
@@ -102,13 +114,16 @@ impl PromptRoutes {
         )
     }
 
-    /// The `(name, dynamic shared memory)` of the kernel for this table: the fused `SwiGLU`
-    /// when `swiglu`, else the single projection.
-    const fn kernel(&self, swiglu: bool) -> (&'static str, u32) {
+    /// The `(name, dynamic shared memory)` of the kernel for this table over `input` columns:
+    /// the fused `SwiGLU` when `swiglu`, else the single projection.
+    const fn kernel(&self, swiglu: bool, input: usize) -> (&'static str, u32) {
         match (self.tile, swiglu) {
-            (RouteTile::Narrow, true) => ("expert_prompt_swiglu_nvfp4_narrow", NARROW_SWIGLU_SMEM),
+            (RouteTile::Narrow, true) => (NARROW_SWIGLU, NARROW_SWIGLU_SMEM),
             (RouteTile::Narrow, false) => ("expert_prompt_nvfp4_narrow", NARROW_PROJECT_SMEM),
-            (RouteTile::Wide, true) => ("expert_prompt_swiglu_nvfp4", 0),
+            (RouteTile::Wide, true) if input.is_multiple_of(WIDE_SWIGLU_K) => {
+                (WIDE_SWIGLU, WIDE_SWIGLU_SMEM)
+            }
+            (RouteTile::Wide, true) => (WIDE_SWIGLU_K64, WIDE_SWIGLU_K64_SMEM),
             (RouteTile::Wide, false) => ("expert_prompt_nvfp4", 0),
         }
     }
@@ -138,10 +153,11 @@ impl PromptRoutes {
 /// Dynamic shared memory entry `name` must be allowed beyond the default 48 KiB when it loads,
 /// or zero.
 pub(super) fn dynamic_shared_limit(name: &str) -> u32 {
-    if name == "expert_prompt_swiglu_nvfp4_narrow" {
-        NARROW_SWIGLU_SMEM
-    } else {
-        0
+    match name {
+        NARROW_SWIGLU => NARROW_SWIGLU_SMEM,
+        WIDE_SWIGLU => WIDE_SWIGLU_SMEM,
+        WIDE_SWIGLU_K64 => WIDE_SWIGLU_K64_SMEM,
+        _ => 0,
     }
 }
 
@@ -347,7 +363,7 @@ pub(super) fn swiglu(
     launches.retain(out);
     launches.retain(x);
     launches.retain(meta);
-    launches.push(table.kernel(true), grid, THREADS, arguments)?;
+    launches.push(table.kernel(true, plan.input), grid, THREADS, arguments)?;
     launches.record()?;
     Ok(ExpertSwigluRecorded::GroupedCompacted)
 }
@@ -395,7 +411,7 @@ pub(super) fn down_combine(
     launches.retain(pairs);
     launches.retain(x);
     launches.retain(meta);
-    launches.push(table.kernel(false), grid, THREADS, arguments)?;
+    launches.push(table.kernel(false, plan.input), grid, THREADS, arguments)?;
     let combine = vec![
         Argument::buffer(out),
         Argument::buffer(pairs),
