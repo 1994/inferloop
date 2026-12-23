@@ -5,7 +5,9 @@ mod graph;
 mod scorer;
 mod weights;
 
+#[expect(unused_imports, reason = "wired into SlotPool in Step 3C")]
 pub(in crate::resident) use graph::{SelfDraftGraph, SelfDraftPoolRefs};
+#[expect(unused_imports, reason = "wired into SlotPool in Step 3C")]
 pub(crate) use graph::{SelfDraftSlotInput, SelfDraftStepOutput};
 #[cfg(test)]
 pub use scorer::TreeScorerScratch;

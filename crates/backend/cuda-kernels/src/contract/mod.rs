@@ -28,8 +28,9 @@ pub use attention::{
     Partials, PooledAppendBuffers, PooledDecodeBuffers, PooledPlan, PrefillAppendPlan,
     PrefillDecodePlan, RaggedAppendBf16Buffers, RaggedAppendBuffers, RaggedAppendPlan,
     SPLIT_MAX_PARTS, STACKED_LANE_ROWS, STACKED_MMA_HEAD_DIMS, STACKED_MMA_KV, STACKED_MMA_ROWS,
-    STACKED_ROWS, SplitDecodePlan, VERIFY_LANES, VerifyDecodeBf16Buffers, VerifyDecodeBuffers,
-    kv_row_len, stacked_mma_serves, stacked_mma_shape, stacks_lanes,
+    STACKED_ROWS, SplitDecodePlan, TreeDecodeBf16Buffers, TreeDecodeBuffers, TreeDecodePlan,
+    TreeKvCompactBuffers, TreeKvCompactPlan, VERIFY_LANES, VerifyDecodeBf16Buffers,
+    VerifyDecodeBuffers, kv_row_len, stacked_mma_serves, stacked_mma_shape, stacks_lanes,
 };
 pub use block_residual::{
     AttentionOperands, BiasedAttention, BlockResidual, GATED_UPDATE_OPERANDS, HeadClip, LogGain,
@@ -70,7 +71,8 @@ pub use kernels::{
     ProductBuffers, Projection, REPLAY_CURSOR_FIELDS, RaggedConvBf16Buffers, RaggedConvBuffers,
     RaggedDeltaBf16Buffers, RaggedDeltaBuffers, Recurrent, RecurrentPool, ReplayBuffers, Rope,
     RopeBf16Buffers, RopeBuffers, RouteCompaction, Sampling, SegmentBf16Input, SegmentInput,
-    SegmentWeight, State, StateBuffer, WeightRef,
+    SegmentWeight, State, StateBuffer, TreeConvCommit, TreeConvPlan, TreeConvVerify,
+    TreeDeltaCommit, TreeDeltaPlan, TreeDeltaVerify, WeightRef,
 };
 pub use plan::{
     BinaryOp, ConvKernel, DeltaKernel, DeltaStepPlan, DenseKernel, DenseRowsPlan, DownPlan,

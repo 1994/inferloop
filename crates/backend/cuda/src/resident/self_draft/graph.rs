@@ -174,11 +174,11 @@ fn record_lora_overlay(
     let mid_len = lanes * adapter.rank;
     let state_k = &device.kernels().state;
     let proj_k = &device.kernels().projection;
-    let in_f32 = buffer(&lora.in_f32)?.slice(..in_len).map_err(error)?;
-    let base_f32 = buffer(&lora.base_f32)?.slice(..out_len).map_err(error)?;
-    let out_f32 = buffer(&lora.out_f32)?.slice(..out_len).map_err(error)?;
-    let mid_f32 = buffer(&lora.mid_f32)?.slice(..mid_len).map_err(error)?;
-    let delta_f32 = buffer(&lora.delta_f32)?.slice(..out_len).map_err(error)?;
+    let in_f32 = buffer(&lora.in_f32)?.slice(0..in_len).map_err(error)?;
+    let base_f32 = buffer(&lora.base_f32)?.slice(0..out_len).map_err(error)?;
+    let out_f32 = buffer(&lora.out_f32)?.slice(0..out_len).map_err(error)?;
+    let mid_f32 = buffer(&lora.mid_f32)?.slice(0..mid_len).map_err(error)?;
+    let delta_f32 = buffer(&lora.delta_f32)?.slice(0..out_len).map_err(error)?;
     if arena.activation_bf16(node.outputs[0]).is_ok() {
         let src_in = arena.activation_bf16(node.inputs[0]).map_err(error)?;
         let dst_out = arena.activation_bf16(node.outputs[0]).map_err(error)?;
@@ -455,7 +455,7 @@ fn record_tree_delta(
     else {
         return Err(error("expected delta node"));
     };
-    let [state] = refs
+    let [delta_state] = refs
         .roots
         .get(&node.states[0])
         .ok_or_else(|| error("missing delta root"))?
@@ -487,7 +487,7 @@ fn record_tree_delta(
             plan,
             TreeDeltaVerify {
                 out: arena.activation_bf16(node.outputs[0]).map_err(error)?,
-                state: state.buffer(),
+                state: delta_state.buffer(),
                 qkv: arena.activation_bf16(node.inputs[0]).map_err(error)?,
                 beta: arena.activation_bf16(node.inputs[1]).map_err(error)?,
                 alpha: arena.activation_bf16(node.inputs[2]).map_err(error)?,
@@ -503,7 +503,7 @@ fn record_tree_delta(
             plan,
             TreeDeltaVerify {
                 out: arena.activation(node.outputs[0]).map_err(error)?,
-                state: state.buffer(),
+                state: delta_state.buffer(),
                 qkv: arena.activation(node.inputs[0]).map_err(error)?,
                 beta: arena.activation(node.inputs[1]).map_err(error)?,
                 alpha: arena.activation(node.inputs[2]).map_err(error)?,
@@ -542,7 +542,7 @@ fn record_other_node(
             attention: refs.attention,
             states: &mut refs.lane_states[0],
             fp8_states: &mut refs.lane_fp8[0],
-            metadata: meta_all.slice(..METADATA_FIELDS).map_err(error)?,
+            metadata: meta_all.slice(0..METADATA_FIELDS).map_err(error)?,
             table: buffer(&refs.tables[0])?,
             external: buffer(refs.external)?,
             capacity: refs.capacity,
@@ -751,7 +751,7 @@ fn record_draft_tail(
             DraftTreePrepareVerify {
                 out_ancestor_masks: buffer(&buffers.verify_masks)?,
                 out_verify_metadata: buffer(&buffers.verify_metadata)?,
-                tree_tokens: tree_all.slice(..lanes).map_err(error)?,
+                tree_tokens: tree_all.slice(0..lanes).map_err(error)?,
                 tree_parents: tree_all.slice(lanes..2 * lanes).map_err(error)?,
                 tree_depths: tree_all
                     .slice(2 * lanes..TREE_OUT_ARRAYS * lanes)
@@ -1147,9 +1147,10 @@ impl SelfDraftGraph {
             } else {
                 &self.verify_graph
             };
+            let budget = self.budget;
             let active: Vec<usize> = inputs
                 .iter()
-                .flat_map(|item| (0..self.budget).map(move |n| item.slot * self.budget + n))
+                .flat_map(|item| (0..budget).map(move |n| item.slot * budget + n))
                 .collect();
             let mut empty_readbacks = Readbacks::default();
             let (_, selected) = readout
