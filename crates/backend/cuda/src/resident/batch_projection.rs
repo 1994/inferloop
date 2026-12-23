@@ -14,9 +14,11 @@ use crate::constants::CB_DECODE_SLOTS;
 use crate::constants::DEFAULT_TILE_COLUMNS;
 use crate::constants::DEFAULT_TILE_ROWS;
 use crate::constants::F32_BYTES;
+use crate::constants::FP8_MMA_MIN_ROWS;
 use crate::constants::FUSED_VERIFY_LANES;
 #[cfg(test)]
 use crate::constants::GEMV_WIDE_OUTPUT_RATIO;
+use crate::constants::PREFILL_LANES;
 use crate::device::cublaslt::Support;
 use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::strategy::LinearTiling;
@@ -554,6 +556,31 @@ pub(super) fn verify_vendor_bytes(
     }
     let scratch: u64 = inputs.iter().map(|&elements| bf16_bytes(elements)).sum();
     scratch.saturating_add(warm_peak)
+}
+
+/// Largest output the cuBLASLt warmup of a channel-FP8 projection briefly allocates at `lanes`
+/// rows. Heads of prompt-width graphs are never warmed.
+pub(super) fn fp8_warmup_bytes(
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+    lanes: usize,
+) -> u64 {
+    if lanes < FP8_MMA_MIN_ROWS {
+        return 0;
+    }
+    graph
+        .nodes
+        .iter()
+        .filter(|node| node.op == TensorOp::Linear)
+        .filter(|node| lanes < PREFILL_LANES || node.outputs.first() != graph.logits.as_ref())
+        .filter_map(|node| weights.projections.get(node.inputs.get(1)?)?.fp8())
+        .map(|(codes, _)| {
+            lanes
+                .saturating_mul(codes.shape()[0])
+                .saturating_mul(F32_BYTES) as u64
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 /// Project an already gathered `[rows, columns]` matrix into `output`; `arithmetic_rows` is

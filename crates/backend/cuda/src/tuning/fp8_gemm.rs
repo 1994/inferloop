@@ -956,8 +956,8 @@ fn resolve(
     session.complete_projection(ProjectionKind::Fp8, shape)?;
     Ok(choice)
 }
-/// Lt's reduction order lacks a full model qualification. Only internal tests may search it;
-/// production automatically tunes the qualified native geometry candidates.
+/// Whether the timed search also ranks cuBLASLt algorithms. Production takes the library's own
+/// first choice through [`library_choice`] and searches only the native geometries it falls back to.
 #[cfg(not(test))]
 pub(crate) const fn vendor_autotune_enabled() -> bool {
     false
@@ -969,7 +969,8 @@ pub(crate) fn vendor_autotune_enabled() -> bool {
 
 /// Default algorithm for a tensor-core projection, queried from the installed library for this
 /// device. It serves prompt chunks and verification batches alike; narrower batches run the native
-/// GEMV. The vendor heuristic warms zero-workspace candidates before graph capture.
+/// GEMV. Each shape is warmed once, before graph capture. `None` keeps the native kernels, also
+/// when the warmup itself cannot run.
 pub(crate) fn library_choice(
     device: &CudaDevice,
     support: &mut vendor_fp8::Support,
@@ -978,24 +979,36 @@ pub(crate) fn library_choice(
     shape: [usize; GEMM_RANK],
 ) -> Result<Option<Choice>> {
     let hw = HardwareContext::for_device(device)?;
-    if !hw.prefers_fp8_channel_lt() {
+    if shape[0] < FP8_MMA_MIN_ROWS || !hw.prefers_fp8_channel_lt() {
         return Ok(None);
     }
-    let [rows, outputs, _] = shape;
-    if rows < FP8_MMA_MIN_ROWS {
-        return Ok(None);
+    if let Some(known) = support.known_default(shape) {
+        return Ok(known.map(Choice::Lt));
     }
-    let out = device.runtime().zeros::<f32>(rows * outputs)?;
+    let config = warm_default(device, support, input, weight, shape).unwrap_or_else(|error| {
+        tracing::warn!(target: "infer::tuning", ?shape, %error, "FP8 cuBLASLt warmup failed: native kernels remain");
+        None
+    });
+    support.settle_default(shape, config);
+    tracing::debug!(target: "infer::tuning", ?shape, ?config, "FP8 cuBLASLt default");
+    Ok(config.map(Choice::Lt))
+}
+
+fn warm_default(
+    device: &CudaDevice,
+    support: &mut vendor_fp8::Support,
+    input: Buffer<'_, Fp8>,
+    weight: &Matrix<f8e4m3fn>,
+    shape: [usize; GEMM_RANK],
+) -> Result<Option<AlgorithmConfig>> {
+    let out = device.runtime().zeros::<f32>(shape[0] * shape[1])?;
     let gemm = Gemm {
         input,
         weight: buffer(weight).map_err(device_error)?,
         output: buffer(&out).map_err(device_error)?,
         extents: shape,
     };
-    let configs = support.prepare_candidates(gemm).map_err(device_error)?;
-    let choice = configs.first().copied().map(Choice::Lt);
-    tracing::debug!(target: "infer::tuning", ?shape, ?choice, "FP8 cuBLASLt default");
-    Ok(choice)
+    support.prepare_default(gemm).map_err(device_error)
 }
 
 /// Resolve every loaded channel weight before its graph capture; failures affect only this weight.

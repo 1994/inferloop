@@ -99,11 +99,11 @@ baseline 写成已测缓存结果。缓存身份解析和已缓存配置的当�
 
 `--no-autotune` 禁止新的性能搜索，仍可复用有效缓存；驻留配置仍需当前真实权重的数值验收，
 未命中有效缓存或数值验收失败时使用保守配置。硬件相关的 arena 预算、解码分片、投影和量化 tile 由 `tuning/`
-统一选择，生产路径不再提供环境变量覆盖器；宽 prompt 的 FP8 投影默认使用设备库查询到的
-cuBLASLt 算法。验证图批处理、SwiGLU 融合、chunked GDN 和 FP8 draft 投影默认启用。
+统一选择，生产路径不再提供环境变量覆盖器；走张量核心的 channel FP8 投影（prompt 与
+推测验证）默认使用设备库查询到的 cuBLASLt 算法。验证图批处理、SwiGLU 融合、chunked GDN 和 FP8 draft 投影默认启用。
 
-窄图的 FP8 自动搜索保持原生 K 累积顺序的 tile；内部测试可通过 `INFER_CUDA_FP8_LT_AUTOTUNE=1`
-（或 `true`）将 cuBLASLt 加入数值对照候选。宽 prompt 默认委托 cuBLASLt，SDK 不承诺它与原生
+设备库不可用时，FP8 自动搜索在原生 K 累积顺序的 tile 中选择；内部测试可通过 `INFER_CUDA_FP8_LT_AUTOTUNE=1`
+（或 `true`）将 cuBLASLt 加入数值对照候选。SDK 不承诺 cuBLASLt 与原生
 kernel 的 K 累积顺序相同。
 四种激活 pattern 的全部输出通过 finite/bitwise 检查，只证明这些验收输入，不能证明所有输入等价。
 这些 bitwise 检查属于内部数值诊断；生产默认路径的质量按任务准确率验收，
