@@ -117,6 +117,9 @@ pub struct Workspace {
     fp8: BTreeMap<Fp8Key, Fp8Buffers>,
     /// Shared scratch for deterministic multi-row BF16 MMA Split-K partials (`[8, 16, 4096]`).
     dense_split_scratch: Option<Allocation<f32>>,
+    /// Sorted route table of prompt-width fused expert runs, when `dense_split_scratch` is
+    /// absent or too small for the widest batch.
+    expert_routes: Option<Allocation<f32>>,
     /// Whether the target device supports native SM120+ `mma.sync.m16n8k64` NVFP4 kernels.
     native_fp4_mma: bool,
 }
@@ -285,6 +288,16 @@ impl Workspace {
         self.dense_split_scratch.as_ref().map(buffer).transpose()
     }
 
+    /// Scratch for fused expert runs: route metadata at the front, sized for every expert batch
+    /// width this workspace was extended with.
+    pub(crate) fn expert_scratch(&self) -> Result<Option<Buffer<'_, f32>>> {
+        self.expert_routes
+            .as_ref()
+            .or(self.dense_split_scratch.as_ref())
+            .map(buffer)
+            .transpose()
+    }
+
     pub(crate) fn pool(
         device: &CudaDevice,
         graph: &DataflowGraph,
@@ -330,6 +343,7 @@ impl Workspace {
             vendor_fp4,
             vendor_diagnostic: vendor_diagnostic_enabled(),
             dense_split_scratch: None,
+            expert_routes: None,
             native_fp4_mma: device.target().supports_native_fp4_mma(),
         };
         workspace.extend(device, graph, weights, widths)?;

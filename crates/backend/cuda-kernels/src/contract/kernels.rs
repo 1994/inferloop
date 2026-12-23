@@ -1797,6 +1797,15 @@ pub enum RouteCompaction {
     ReuseScratch,
 }
 
+/// Device memory a fused routed down-projection plus combine may stage through.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExpertStaging<'a> {
+    /// Route metadata at the front and, for narrow batches, staged per-pair outputs after it.
+    pub scratch: Option<Buffer<'a, f32>>,
+    /// `[tokens * active, rows]` per-pair outputs for batches too wide to stage in `scratch`.
+    pub pairs: Option<Buffer<'a, f32>>,
+}
+
 /// Mixture-of-experts kernels. Every method records and never waits.
 pub trait Moe: Send + Sync {
     /// # Errors
@@ -1900,10 +1909,11 @@ pub trait Moe: Send + Sync {
     /// Fused routed down-projection plus weighted expert combine into `[tokens, rows]`; returns
     /// `false` when the kernel source does not support fusing this weight or batch size.
     ///
-    /// When `scratch` is supplied with at least `512 + tokens * active * rows` elements,
+    /// When `staging.scratch` is supplied with at least `512 + tokens * active * rows` elements,
     /// multi-token NVFP4 batches stage expert-grouped tensor-core outputs before deterministic
-    /// combination. Pass [`RouteCompaction::ReuseScratch`] only when the immediately preceding
-    /// launch compacted the same `routes` buffer into `scratch`.
+    /// combination; prompt-width batches stage them in `staging.pairs` instead and keep only the
+    /// sorted route table in `staging.scratch`. Pass [`RouteCompaction::ReuseScratch`] only when
+    /// the immediately preceding launch compacted the same `routes` buffer into `scratch`.
     /// # Errors
     /// Fails when buffer extents disagree with the plan, or the launch is rejected.
     fn experts_down_combine(
@@ -1912,10 +1922,10 @@ pub trait Moe: Send + Sync {
         plan: &ExpertPlan,
         operands: (Buffer<'_, f32>, Buffer<'_, f32>, Buffer<'_, f32>),
         weight: ExpertWeight<'_>,
-        scratch: Option<Buffer<'_, f32>>,
+        staging: ExpertStaging<'_>,
         compaction: RouteCompaction,
     ) -> Result<bool> {
-        let _ = (recording, plan, operands, weight, scratch, compaction);
+        let _ = (recording, plan, operands, weight, staging, compaction);
         Ok(false)
     }
 }

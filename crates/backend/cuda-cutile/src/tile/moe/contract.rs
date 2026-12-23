@@ -8,7 +8,7 @@ use cutile::prelude::*;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::buffer::{Bf16, Buffer, Fp8};
 use infer_cuda_kernels::contract::kernels::{
-    ExpertSwigluRecorded, ExpertWeight, Moe, RouteCompaction,
+    ExpertStaging, ExpertSwigluRecorded, ExpertWeight, Moe, RouteCompaction,
 };
 use infer_cuda_kernels::contract::plan::{ExpertPlan, RoutePlan};
 use infer_cuda_kernels::contract::recording::Recording;
@@ -338,7 +338,7 @@ impl Moe for TileMoe {
         plan: &ExpertPlan,
         operands: (Buffer<'_, f32>, Buffer<'_, f32>, Buffer<'_, f32>),
         weight: ExpertWeight<'_>,
-        scratch: Option<Buffer<'_, f32>>,
+        staging: ExpertStaging<'_>,
         compaction: RouteCompaction,
     ) -> Result<bool> {
         packed::experts_down_combine(
@@ -347,7 +347,7 @@ impl Moe for TileMoe {
             plan,
             operands,
             weight,
-            scratch,
+            staging.scratch,
             compaction,
         )
     }

@@ -57,9 +57,9 @@ pub use geometry::{
 pub use kernels::{
     CONV_HISTORY, ChunkBf16Buffers, ChunkBuffers, ConvBf16Buffers, ConvBuffers, DeltaBf16Buffers,
     DeltaBuffers, DeltaScanBf16Buffers, DenseBf16Out, DenseBf16Segment, DenseSegment,
-    ExpertSwigluRecorded, ExpertWeight, FUSED_LANES, FusedConvBf16Buffers, FusedConvBuffers,
-    FusedDeltaBf16Buffers, FusedDeltaBuffers, FusionNormBuffers, GateBf16Buffers, GateBuffers,
-    GreedyPartials, InputNorm, Kernels, LMHEAD_MAX_BATCH_ROWS, LMHEAD_MAX_SURVIVORS,
+    ExpertStaging, ExpertSwigluRecorded, ExpertWeight, FUSED_LANES, FusedConvBf16Buffers,
+    FusedConvBuffers, FusedDeltaBf16Buffers, FusedDeltaBuffers, FusionNormBuffers, GateBf16Buffers,
+    GateBuffers, GreedyPartials, InputNorm, Kernels, LMHEAD_MAX_BATCH_ROWS, LMHEAD_MAX_SURVIVORS,
     LMHEAD_MAX_TOPK, LMHEAD_TOP_BLOCKS, LaneBuffers, LmHeadExactScratch, LmHeadIndexBuffers,
     LmHeadTopKBuffers, MAX_DENSE_MMA_ROWS, MAX_DENSE_SEGMENT_ROWS, MAX_DENSE_SEGMENTS, Mlp, Moe,
     Norm, NormBf16Buffers, NormBuffers, NormFp4Buffers, NormFp8BlockBuffers, NormFp8RowBuffers,
@@ -78,7 +78,8 @@ pub use plan::{
     MediaFeatureRowsPlan, NARROW_GRANULE, NORM_ROPE_MAX_HEAD_DIM, NormLayout, NormPlan,
     NormRopePlan, PoolConvPlan, PoolDeltaPlan, PoolGemvPlan, PromptPlan, QuantNormPlan,
     RaggedConvPlan, RaggedDeltaPlan, RecurrentShape, RopeMode, RopePlan, RoutePlan, RowNormPlan,
-    RowsKernel, RowsPlan, SamplePlan, SplitGemmPlan, SplitPlan, THREE_ROWS, UnaryOp,
+    RowsKernel, RowsPlan, SORTED_ROUTE_TILE, SamplePlan, SplitGemmPlan, SplitPlan, THREE_ROWS,
+    UnaryOp,
 };
 pub use ple::{DilatedConvPlan, MAX_PLE_CONV_HISTORY, PleGatherFormat, PleGatherPlan, PleOps};
 pub use recording::{Foreign, Recording};

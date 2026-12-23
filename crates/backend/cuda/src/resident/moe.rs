@@ -6,7 +6,8 @@ use crate::kernel_source::runtime::Allocation;
 use crate::mlp::ProjectionWeight;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
-    ExpertPlan, ExpertSwigluRecorded, ExpertWeight, Owner, RouteCompaction, RoutePlan,
+    Buffer, ExpertPlan, ExpertStaging, ExpertSwigluRecorded, ExpertWeight, Owner, RouteCompaction,
+    RoutePlan,
 };
 use infer_ir::{DataflowGraph, FusedRun, GroupedIntFormat, RouteScoring, TensorNode, TensorOp};
 use std::collections::BTreeMap;
@@ -220,7 +221,7 @@ impl Capture<'_> {
         let FusedRun::RouteExpertSwiGLU(run) = &fused else {
             return Ok(None);
         };
-        let Some(scratch) = self.nvfp4.dense_split_scratch()? else {
+        let Some(scratch) = self.nvfp4.expert_scratch()? else {
             return Ok(None);
         };
         let out = self.arena.activation(run.routes).map_err(error)?;
@@ -284,7 +285,7 @@ impl Capture<'_> {
         let out = self.arena.activation(run.output).map_err(error)?;
         let x = self.input_buffer(run.input)?;
         let routes = self.input_buffer(run.routes)?;
-        let scratch = self.nvfp4.dense_split_scratch()?;
+        let scratch = self.nvfp4.expert_scratch()?;
         let outcome = self
             .weights
             .kernels
@@ -333,7 +334,10 @@ impl Capture<'_> {
         let out = self.arena.activation(run.output).map_err(error)?;
         let x = self.input_buffer(run.input)?;
         let routes = self.input_buffer(run.routes)?;
-        let scratch = self.nvfp4.dense_split_scratch()?;
+        let staging = ExpertStaging {
+            scratch: self.nvfp4.expert_scratch()?,
+            pairs: self.down_pairs(graph, index)?,
+        };
         let compaction = match prior_routes {
             Some((prior_id, RouteCompaction::ReuseScratch)) if run.routes == prior_id => {
                 RouteCompaction::ReuseScratch
@@ -349,11 +353,20 @@ impl Capture<'_> {
                 &plan,
                 (out, x, routes),
                 weight,
-                scratch,
+                staging,
                 compaction,
             )
             .map_err(error)?;
         Ok(if recorded { fused.nodes() } else { 0 })
+    }
+
+    /// The per-pair output of the down projection opening the run at `index`, which a
+    /// prompt-width fused down + combine stages through before its deterministic combine.
+    fn down_pairs(&self, graph: &DataflowGraph, index: usize) -> Result<Option<Buffer<'_, f32>>> {
+        let Some(&id) = graph.nodes.get(index).and_then(|node| node.outputs.first()) else {
+            return Ok(None);
+        };
+        self.arena.activation(id).map(Some).map_err(error)
     }
 
     fn record_experts(

@@ -1,0 +1,230 @@
+//! Prompt-width routed NVFP4 experts (route sort, grouped tensor-core `SwiGLU` and down
+//! projection, combine) against an F64 reference over the same bytes.
+use super::nvfp4_reference::e4m3_signed;
+use crate::aot::kernels;
+use crate::aot::runtime::{Allocation, Device, bf16};
+use crate::contract::kernels::{
+    ExpertStaging, ExpertSwigluRecorded, ExpertWeight, Moe, RouteCompaction,
+};
+use crate::contract::plan::ExpertPlan;
+use crate::contract::recording::Recording;
+use infer_core::Result;
+
+/// Experts, active experts, weight rows and input columns: whole 128-row tiles, eight 64-column
+/// steps, and four routes per token.
+const EXPERTS: usize = 64;
+const ACTIVE: usize = 4;
+const ROWS: usize = 256;
+const INPUT: usize = 512;
+/// From the narrowest batch the sorted path takes (`tokens * active == experts`) to experts
+/// holding several whole and partial 32-pair tiles.
+const TOKENS: [usize; 3] = [16, 300, 1100];
+/// Every this many tokens, one route names no expert (a padding row under sigmoid routing).
+const UNROUTED_EVERY: usize = 7;
+/// Scratch elements: the sorted route table of the widest case fits with room to spare.
+const SCRATCH: usize = 1 << 16;
+const E2M1: [f64; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+/// Relative to each output's peak magnitude: F32 accumulation over `INPUT` products.
+const TOLERANCE: f64 = 1e-4;
+
+fn small(index: usize) -> f32 {
+    f32::from(u16::try_from(index).expect("small test value"))
+}
+
+fn run_graph(device: &Device, record: impl FnOnce(&Recording<'_>) -> Result<()>) -> Result<()> {
+    let graph = device.capture(record)?;
+    device.submit(&graph)?;
+    device.synchronize()
+}
+
+/// One NVFP4 bank with its exactly decoded `[experts, rows, input]` values.
+struct Bank {
+    codes: Allocation<u8>,
+    scales: Allocation<u8>,
+    factors: Allocation<f32>,
+    values: Vec<f64>,
+}
+
+impl Bank {
+    fn new(device: &Device, seed: usize, factor: f32) -> Self {
+        let cells = EXPERTS * ROWS;
+        let codes: Vec<u8> = (0..cells * INPUT / 2)
+            .map(|i| u8::try_from((i * 131 + seed * 7919) % 251).expect("byte"))
+            .collect();
+        // Moderate positive and negative E4M3 scales, no NaN codes.
+        let scales: Vec<u8> = (0..cells * INPUT / 16)
+            .map(|i| u8::try_from(0x30 | ((i * 37 + seed) % 16) | (i % 3 / 2) << 7).expect("byte"))
+            .collect();
+        let factors: Vec<f32> = (0..EXPERTS)
+            .map(|e| small(e).mul_add(0.0004, factor))
+            .collect();
+        let mut values = Vec::with_capacity(cells * INPUT);
+        for cell in 0..cells {
+            let expert_factor = f64::from(factors[cell / ROWS]);
+            for col in 0..INPUT {
+                let element = cell * INPUT + col;
+                let byte = codes[element / 2];
+                let code = if col % 2 == 0 { byte & 15 } else { byte >> 4 };
+                let magnitude = E2M1[usize::from(code & 7)];
+                let value = if code & 8 == 0 { magnitude } else { -magnitude };
+                let scale = f64::from(e4m3_signed(scales[element / 16]));
+                values.push(value * scale * expert_factor);
+            }
+        }
+        Self {
+            codes: device.upload(codes).expect("codes"),
+            scales: device.upload(scales).expect("scales"),
+            factors: device.upload(factors).expect("factors"),
+            values,
+        }
+    }
+
+    fn weight(&self) -> ExpertWeight<'_> {
+        ExpertWeight::Nvfp4 {
+            codes: self.codes.buffer(),
+            scales: self.scales.buffer(),
+            factors: self.factors.buffer(),
+        }
+    }
+
+    fn dot(&self, expert: usize, row: usize, x: &[f32]) -> f64 {
+        let base = (expert * ROWS + row) * INPUT;
+        (0..INPUT)
+            .map(|col| self.values[base + col] * f64::from(bf16::from_f32(x[col]).to_f32()))
+            .sum()
+    }
+}
+
+/// `[tokens, active]` expert ids then weights; distinct per token, one unrouted pair every
+/// `UNROUTED_EVERY` tokens.
+fn routes(tokens: usize) -> Vec<(Option<usize>, f32)> {
+    (0..tokens * ACTIVE)
+        .map(|pair| {
+            let (token, rank) = (pair / ACTIVE, pair % ACTIVE);
+            if rank == ACTIVE - 1 && token % UNROUTED_EVERY == 0 {
+                return (None, 0.0);
+            }
+            (
+                Some((token * 5 + rank * 17) % EXPERTS),
+                small(rank + 1) * 0.1,
+            )
+        })
+        .collect()
+}
+
+fn check_close(label: &str, actual: &[f32], expected: &[Option<f64>]) {
+    let peak = expected
+        .iter()
+        .flatten()
+        .fold(1.0f64, |p, v| p.max(v.abs()));
+    for (index, (&got, want)) in actual.iter().zip(expected).enumerate() {
+        if let Some(want) = want {
+            assert!(
+                (f64::from(got) - want).abs() <= TOLERANCE * peak,
+                "{label} mismatch at {index}: {got} vs {want} (peak {peak})"
+            );
+        }
+    }
+}
+
+fn check_tokens(device: &Device, moe: &dyn Moe, (gate, up): (&Bank, &Bank), tokens: usize) {
+    let routed = routes(tokens);
+    let mut table = Vec::with_capacity(tokens * ACTIVE * 2);
+    for token in 0..tokens {
+        let ranks = &routed[token * ACTIVE..(token + 1) * ACTIVE];
+        table.extend(ranks.iter().map(|(id, _)| id.map_or(-1.0, small)));
+        table.extend(ranks.iter().map(|&(_, weight)| weight));
+    }
+    let x: Vec<f32> = (0..tokens * INPUT)
+        .map(|i| small(i % 29).mul_add(0.004, -0.056))
+        .collect();
+    let rx: Vec<f32> = (0..tokens * ACTIVE * INPUT)
+        .map(|i| small(i % 23).mul_add(0.005, -0.055))
+        .collect();
+    let d_x = device.upload(x.clone()).expect("x");
+    let d_pair_inputs = device.upload(rx.clone()).expect("routed x");
+    let d_table = device.upload(table).expect("routes");
+    let d_swiglu = device
+        .zeros::<f32>(tokens * ACTIVE * ROWS)
+        .expect("swiglu out");
+    let d_pairs = device
+        .zeros::<f32>(tokens * ACTIVE * ROWS)
+        .expect("pair outputs");
+    let d_out = device.zeros::<f32>(tokens * ROWS).expect("combined out");
+    let d_scratch = device.zeros::<f32>(SCRATCH).expect("scratch");
+    let plan = |routed_input| ExpertPlan {
+        experts: EXPERTS,
+        active: ACTIVE,
+        rows: ROWS,
+        input: INPUT,
+        routed_input,
+    };
+    run_graph(device, |record| {
+        let swiglu = moe.experts_swiglu(
+            record,
+            &plan(false),
+            (d_swiglu.buffer(), d_x.buffer(), d_table.buffer()),
+            (gate.weight(), up.weight()),
+            Some(d_scratch.buffer()),
+        )?;
+        let down = moe.experts_down_combine(
+            record,
+            &plan(true),
+            (d_out.buffer(), d_pair_inputs.buffer(), d_table.buffer()),
+            gate.weight(),
+            ExpertStaging {
+                scratch: Some(d_scratch.buffer()),
+                pairs: Some(d_pairs.buffer()),
+            },
+            RouteCompaction::ReuseScratch,
+        )?;
+        assert_eq!(
+            swiglu,
+            ExpertSwigluRecorded::GroupedCompacted,
+            "sorted SwiGLU at {tokens}"
+        );
+        assert!(down, "sorted down + combine at {tokens}");
+        Ok(())
+    })
+    .expect("prompt-width experts");
+    let mut want_swiglu = Vec::with_capacity(tokens * ACTIVE * ROWS);
+    let mut want_out = vec![Some(0.0f64); tokens * ROWS];
+    for (pair, &(id, weight)) in routed.iter().enumerate() {
+        let token = pair / ACTIVE;
+        for row in 0..ROWS {
+            let Some(expert) = id else {
+                // An unrouted pair is never written.
+                want_swiglu.push(Some(0.0));
+                continue;
+            };
+            let g = gate.dot(expert, row, &x[token * INPUT..(token + 1) * INPUT]);
+            let u = up.dot(expert, row, &x[token * INPUT..(token + 1) * INPUT]);
+            want_swiglu.push(Some(g / (1.0 + (-g).exp()) * u));
+            let d = gate.dot(expert, row, &rx[pair * INPUT..(pair + 1) * INPUT]);
+            let slot = &mut want_out[token * ROWS + row];
+            *slot = slot.map(|sum| f64::from(weight).mul_add(d, sum));
+        }
+    }
+    check_close(
+        &format!("swiglu t{tokens}"),
+        &device.read(&d_swiglu).expect("read"),
+        &want_swiglu,
+    );
+    check_close(
+        &format!("combine t{tokens}"),
+        &device.read(&d_out).expect("read"),
+        &want_out,
+    );
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_prompt_width_nvfp4_experts_match_reference() {
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let moe = &kernels(0).moe;
+    let gate = Bank::new(&device, 19, 0.05);
+    let up = Bank::new(&device, 41, 0.04);
+    for tokens in TOKENS {
+        check_tokens(&device, moe.as_ref(), (&gate, &up), tokens);
+    }
+}

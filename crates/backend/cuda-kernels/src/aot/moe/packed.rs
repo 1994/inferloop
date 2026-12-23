@@ -2,11 +2,14 @@
 //! BF16 banks, through the hand-written `expert-ops` kernels of the CUDA backend, embedded as
 //! nvcc PTX. Each launch checks its operands against the bank's extents and records without
 //! waiting.
+use super::prompt;
 use crate::aot::driver::Function;
 use crate::aot::fatbin::{LoadedFatbin, MIN_SM80, embedded};
 use crate::aot::runtime::{Argument, LaunchSpec};
 use crate::contract::buffer::Buffer;
-use crate::contract::kernels::{ExpertSwigluRecorded, ExpertWeight, RouteCompaction};
+use crate::contract::kernels::{
+    ExpertStaging, ExpertSwigluRecorded, ExpertWeight, RouteCompaction,
+};
 use crate::contract::plan::{ExpertPlan, RoutePlan};
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
@@ -44,7 +47,7 @@ const IQ4_NL_BYTES: usize = 18;
 /// Stored bytes of one `IQ4_XS` super-block.
 const IQ4_XS_BYTES: usize = 136;
 /// Every entry of the module.
-const ENTRIES: [&str; 44] = [
+const ENTRIES: [&str; 47] = [
     "expert_nvfp4",
     "expert_mxfp8",
     "expert_fp8_channel",
@@ -87,6 +90,9 @@ const ENTRIES: [&str; 44] = [
     "expert_grouped_down_nvfp4",
     "expert_grouped_down_nvfp4_256",
     "expert_combine_routes",
+    "expert_sort_routes",
+    "expert_prompt_swiglu_nvfp4",
+    "expert_prompt_nvfp4",
     "expert_route_topk",
     "expert_route_and_compact",
 ];
@@ -128,9 +134,9 @@ const GROUPED_K_STEP_256: usize = 256;
 const GROUPED_THREADS: u32 = 128;
 
 /// The loaded entries of one device, and whether the loaded tier supports PDL.
-struct Entries {
-    functions: BTreeMap<&'static str, Arc<Function>>,
-    pdl: bool,
+pub(super) struct Entries {
+    pub(super) functions: BTreeMap<&'static str, Arc<Function>>,
+    pub(super) pdl: bool,
 }
 
 /// The loaded entries of one device; `None` when it cannot load either PTX tier.
@@ -172,7 +178,7 @@ fn entries(ordinal: usize) -> Result<Loaded> {
         .clone())
 }
 
-fn index(value: usize) -> Result<i32> {
+pub(super) fn index(value: usize) -> Result<i32> {
     i32::try_from(value).map_err(|_| Error::invalid("packed expert extent exceeds i32"))
 }
 
@@ -418,7 +424,42 @@ const fn raw_bank_spec(
     }
 }
 
-/// Record fused `silu(gate(x)) * up(x)` over two matched packed expert banks in decode.
+/// Tokens of a batch whose `out_len` outputs are `per_token` each, when it routes enough pairs
+/// that the sorted prompt-width kernels take it rather than the per-output and compacted forms.
+fn prompt_tokens(plan: &ExpertPlan, out_len: usize, per_token: usize) -> Option<usize> {
+    let tokens = out_len
+        .checked_div(per_token)
+        .filter(|_| out_len.is_multiple_of(per_token))?;
+    (tokens.checked_mul(plan.active)? >= plan.experts.max(EXPERT_MAJOR_ROWS)).then_some(tokens)
+}
+
+/// Record fused NVFP4 `SwiGLU`: the sorted kernels for prompt-width batches, otherwise the
+/// per-output or compacted grouped forms.
+fn swiglu_nvfp4(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    plan: &ExpertPlan,
+    operands: prompt::Operands<'_>,
+    (gate, up): (prompt::Nvfp4Bank<'_>, prompt::Nvfp4Bank<'_>),
+    staging: (Option<Buffer<'_, f32>>, RouteCompaction),
+) -> Result<ExpertSwigluRecorded> {
+    let Some(tokens) = prompt_tokens(plan, operands.0.len(), plan.active * plan.rows) else {
+        return experts_swiglu_nvfp4(ordinal, recording, plan, operands, gate, up, staging);
+    };
+    let Some(entries) = entries(ordinal)? else {
+        return Ok(ExpertSwigluRecorded::Unsupported);
+    };
+    prompt::swiglu(
+        recording,
+        &entries,
+        (plan, tokens),
+        operands,
+        (gate, up),
+        staging,
+    )
+}
+
+/// Record fused `silu(gate(x)) * up(x)` over two matched packed expert banks.
 pub(super) fn experts_swiglu(
     ordinal: usize,
     recording: &Recording<'_>,
@@ -441,13 +482,15 @@ pub(super) fn experts_swiglu(
         },
     ) = (gate, up)
     {
-        return experts_swiglu_nvfp4(
+        return swiglu_nvfp4(
             ordinal,
             recording,
             plan,
             (out, x, routes),
-            (g_codes, g_scales, g_factors),
-            (u_codes, u_scales, u_factors),
+            (
+                (g_codes, g_scales, g_factors),
+                (u_codes, u_scales, u_factors),
+            ),
             (scratch, compaction),
         );
     }
@@ -530,7 +573,7 @@ pub(super) fn experts_down_combine(
     plan: &ExpertPlan,
     (out, x, routes): (Buffer<'_, f32>, Buffer<'_, f32>, Buffer<'_, f32>),
     weight: ExpertWeight<'_>,
-    scratch: Option<Buffer<'_, f32>>,
+    staging: ExpertStaging<'_>,
     compaction: RouteCompaction,
 ) -> Result<bool> {
     if let ExpertWeight::Nvfp4 {
@@ -539,13 +582,28 @@ pub(super) fn experts_down_combine(
         factors,
     } = weight
     {
+        let wide = prompt_tokens(plan, out.len(), plan.rows).filter(|_| plan.routed_input);
+        if let Some(tokens) = wide {
+            let Some(entries) = entries(ordinal)? else {
+                return Ok(false);
+            };
+            let (operands, bank) = ((out, x, routes), (codes, scales, factors));
+            return prompt::down_combine(
+                recording,
+                &entries,
+                (plan, tokens),
+                operands,
+                bank,
+                (staging, compaction),
+            );
+        }
         return experts_down_combine_nvfp4(
             ordinal,
             recording,
             plan,
             (out, x, routes),
             (codes, scales, factors),
-            scratch,
+            staging,
             compaction,
         );
     }
@@ -816,7 +874,7 @@ fn experts_down_combine_nvfp4(
     plan: &ExpertPlan,
     (out, x, routes): (Buffer<'_, f32>, Buffer<'_, f32>, Buffer<'_, f32>),
     (codes, scales, factors): (Buffer<'_, u8>, Buffer<'_, u8>, Buffer<'_, f32>),
-    scratch: Option<Buffer<'_, f32>>,
+    staging: ExpertStaging<'_>,
     compaction: RouteCompaction,
 ) -> Result<bool> {
     let ExpertPlan {
@@ -847,6 +905,7 @@ fn experts_down_combine_nvfp4(
     let Some(entries) = entries(ordinal)? else {
         return Ok(false);
     };
+    let scratch = staging.scratch;
     let needed_scratch = tokens
         .checked_mul(active)
         .and_then(|pairs| pairs.checked_mul(rows))
