@@ -1,6 +1,8 @@
 use super::*;
+use crate::device::CudaDevice;
+use crate::kernel_source::runtime::bf16;
 use crate::resident::planning::draft_quote::DraftQuote;
-use infer_models::LiteTreeConfig;
+use infer_models::{LiteTreeConfig, TensorDtype};
 
 fn sample_config() -> LiteTreeConfig {
     LiteTreeConfig {
@@ -73,6 +75,10 @@ fn scratch_bytes_rejects_overflow() {
     assert!(TreeScorerScratch::scratch_bytes(cfg).is_err());
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "synthetic test dimensions fit exactly in f32 mantissa"
+)]
 fn scalar_vocab_reference(
     embed: &[f32],
     (vocab, dim, rank): (usize, usize, usize),
@@ -111,20 +117,27 @@ fn scalar_vocab_reference(
     (unary, child, parent)
 }
 
-fn check_gpu_vocab_case(dtype: infer_models::TensorDtype, vocab: usize) {
-    let device = crate::device::CudaDevice::new(0).expect("cuda device");
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "synthetic test indices fit exactly in f32 mantissa"
+)]
+fn synth_value(idx: usize, scale: f32) -> f32 {
+    (((idx * 37 + 13) % 97) as f32 - 48.0) * scale
+}
+
+fn check_gpu_vocab_case(dtype: TensorDtype, vocab: usize) {
+    let device = CudaDevice::new(0).expect("cuda device");
     let (dim, rank) = (64_usize, 16_usize);
-    let synth = |i: usize, scale: f32| (((i * 37 + 13) % 97) as f32 - 48.0) * scale;
-    let embed_f32: Vec<f32> = (0..vocab * dim).map(|i| synth(i, 0.02)).collect();
-    let w_vec: Vec<f32> = (0..dim).map(|i| synth(i + 5, 0.03)).collect();
-    let wv: Vec<f32> = (0..rank * dim).map(|i| synth(i + 11, 0.02)).collect();
-    let wu: Vec<f32> = (0..rank * dim).map(|i| synth(i + 23, 0.02)).collect();
+    let embed_f32: Vec<f32> = (0..vocab * dim).map(|i| synth_value(i, 0.02)).collect();
+    let w_vec: Vec<f32> = (0..dim).map(|i| synth_value(i + 5, 0.03)).collect();
+    let wv: Vec<f32> = (0..rank * dim).map(|i| synth_value(i + 11, 0.02)).collect();
+    let wu: Vec<f32> = (0..rank * dim).map(|i| synth_value(i + 23, 0.02)).collect();
     let embed_raw: Vec<u8> = match dtype {
-        infer_models::TensorDtype::BF16 => embed_f32
+        TensorDtype::BF16 => embed_f32
             .iter()
-            .flat_map(|&v| crate::kernel_source::runtime::bf16::from_f32(v).to_le_bytes())
+            .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
             .collect(),
-        infer_models::TensorDtype::F32 => embed_f32.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        TensorDtype::F32 => embed_f32.iter().flat_map(|v| v.to_le_bytes()).collect(),
         other => panic!("unexpected dtype {other:?}"),
     };
     let (want_u, want_c, want_p) =
@@ -159,8 +172,8 @@ fn check_gpu_vocab_case(dtype: infer_models::TensorDtype, vocab: usize) {
 #[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
 fn project_vocab_tables_gpu_matches_scalar_reference() {
     // 32 * 64 = 2048 hits the cuBLAS path; 19 * 64 = 1216 exercises the tail fallback.
-    check_gpu_vocab_case(infer_models::TensorDtype::BF16, 32);
-    check_gpu_vocab_case(infer_models::TensorDtype::F32, 32);
-    check_gpu_vocab_case(infer_models::TensorDtype::BF16, 19);
-    check_gpu_vocab_case(infer_models::TensorDtype::F32, 19);
+    check_gpu_vocab_case(TensorDtype::BF16, 32);
+    check_gpu_vocab_case(TensorDtype::F32, 32);
+    check_gpu_vocab_case(TensorDtype::BF16, 19);
+    check_gpu_vocab_case(TensorDtype::F32, 19);
 }

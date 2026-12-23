@@ -523,7 +523,6 @@ pub(super) fn project_vocab_tables_gpu(
     (w_vec, wv, wu): (&[f32], &[f32], &[f32]),
 ) -> Result<(Allocation<f32>, Allocation<f32>, Allocation<f32>)> {
     let tile = device.tile();
-    let use_cublas = use_cublas && (rows * dim).is_multiple_of(NARROW_GRANULE);
     let vocab_rank = vocab
         .checked_mul(rank)
         .ok_or_else(|| Error::invalid("vocab projection element count overflow"))?;
