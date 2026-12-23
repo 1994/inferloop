@@ -4,6 +4,7 @@ use crate::AttentionProfile;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::CudaDevice;
 use crate::device::asynchronous::block_on;
+use crate::device::cublaslt::Support;
 use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::kernel_source::runtime::bf16;
@@ -22,6 +23,7 @@ use crate::resident::{
     ActivationArena, NarrowElement, ProgramWeights, PromptScratchRegistry, nvfp4_gemm,
 };
 use crate::tuning::resident_gemm::ResidentTuningSession;
+use infer_cuda_kernels::contract::MAX_DENSE_SEGMENT_ROWS;
 use infer_ir::{
     DType as IrDType, DeviceTimingMode, StateKind, TensorNode, TensorOp, TensorSpec, TensorStorage,
 };
@@ -216,6 +218,62 @@ fn bf16_dense_slot_projection_matches_reference() -> TestResult {
                     "bf16 slot projection lane {lane} row {row}: {actual} vs {want}"
                 );
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "cuda-device: BF16 pooled verify vendor projection"]
+fn bf16_verify_vendor_projection_matches_reference() -> TestResult {
+    let device = CudaDevice::new(0)?;
+    let [lanes, rows, columns] = [48, 64, 2048];
+    let mut fixture = Fixture::new(&device, [lanes, rows, columns])?;
+    fixture.weights.activation_dtype = ActivationDtype::Bf16;
+    let (hidden, head) = (&fixture.graph.nodes[1], &fixture.graph.nodes[2]);
+    let extents = |node, lanes| {
+        batch_projection::verify_vendor_extents(&fixture.graph, &fixture.weights, node, lanes)
+    };
+    assert_eq!(extents(hidden, lanes), Some((lanes, rows, columns)));
+    assert_eq!(
+        extents(head, lanes),
+        None,
+        "the head keeps its reduction policy"
+    );
+    assert_eq!(extents(hidden, MAX_DENSE_SEGMENT_ROWS), None);
+    let dense = fixture.weights.projections[&id(2)]
+        .dense()
+        .ok_or("dense hidden projection")?;
+    let mut vendor = Support::new(&device);
+    vendor.warm_bf16(lanes, dense, rows, columns)?;
+    let mut nvfp4 = nvfp4_gemm::Workspace::new(&device, &fixture.graph, &fixture.weights, &[])?;
+    let graph = device.tile().capture(|scope| {
+        batch_projection::record_slots(
+            scope,
+            hidden,
+            &fixture.arena,
+            &fixture.weights,
+            (&mut nvfp4, Some(&mut vendor)),
+            None,
+        )
+    })?;
+    block_on(device.tile().run(graph.launch()))?;
+    let input: Vec<bf16> = device.read_buffer(fixture.arena.activation_bf16(id(1))?)?;
+    let got: Vec<bf16> = device.read_buffer(fixture.arena.activation_bf16(id(3))?)?;
+    for lane in 0..lanes {
+        for row in 0..rows {
+            let want: f64 = (0..columns)
+                .map(|column| {
+                    f64::from(input[lane * columns + column].to_f32())
+                        * f64::from(fixture.original_weights[0][row * columns + column].to_f32())
+                })
+                .sum();
+            let actual = f64::from(got[lane * rows + row].to_f32());
+            // One BF16 rounding of the output dominates the error.
+            assert!(
+                (actual - want).abs() <= 1e-2 * want.abs().max(1.0),
+                "vendor verify projection lane {lane} row {row}: {actual} vs {want}"
+            );
         }
     }
     Ok(())

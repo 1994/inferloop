@@ -493,11 +493,12 @@ pub(super) fn record_slots(
 /// The `(lanes, outputs, columns)` a pooled verify graph of `lanes` rows hands to the vendor GEMM
 /// for `node`, or `None` when the node keeps the native kernels.
 ///
-/// Only dense BF16 projections over F32 activations qualify, past the multi-row kernels' rows,
-/// where the vendor GEMM over the BF16-narrowed input stages tiles and splits long reductions
-/// while the native wide tiles leave most SMs idle (and round the input to BF16 as well). The
-/// head never qualifies: candidate lanes must not change its reduction policy. Capture, warmup,
-/// the pool quote and load-time tuning all decide through this one predicate.
+/// Only dense BF16 projections qualify, past the multi-row kernels' rows, where the vendor GEMM
+/// stages tiles and splits long reductions while the native row kernels reload every activation
+/// row per weight tile. A BF16 arena hands its activations over as they are; F32 activations
+/// narrow to BF16 first (the native wide tiles round them the same way), in whole narrow
+/// granules. The head never qualifies: candidate lanes must not change its reduction policy.
+/// Capture, warmup, the pool quote and load-time tuning all decide through this one predicate.
 pub(super) fn verify_vendor_extents(
     graph: &DataflowGraph,
     weights: &ProgramWeights,
@@ -508,8 +509,8 @@ pub(super) fn verify_vendor_extents(
     if small_gemm::precise_dense_enabled() {
         return None;
     }
-    if weights.activation_dtype != ActivationDtype::F32
-        || node.op != TensorOp::Linear
+    let narrows = weights.activation_dtype == ActivationDtype::F32;
+    if node.op != TensorOp::Linear
         || lanes <= MAX_DENSE_SEGMENT_ROWS
         || node.outputs.first() == graph.logits.as_ref()
         || weights.constants.contains_key(node.inputs.first()?)
@@ -522,32 +523,37 @@ pub(super) fn verify_vendor_extents(
     }
     let [outputs, columns] = weights.projections.get(id)?.dense()?.shape();
     (vendor_dense(lanes, outputs, columns)
-        && lanes.checked_mul(columns)?.is_multiple_of(NARROW_GRANULE))
+        && (!narrows || lanes.checked_mul(columns)?.is_multiple_of(NARROW_GRANULE)))
     .then_some((lanes, outputs, columns))
 }
 
 /// Device bytes the vendor path of a `lanes`-row pooled verify graph retains and briefly needs:
-/// the BF16 narrowing scratch of each distinct input extent, plus the largest F32 output its
-/// warmup allocates.
+/// the BF16 narrowing scratch of each distinct F32 input extent, plus the largest warmup, which
+/// allocates a BF16 input (unless narrowing scratch serves it) and an F32-sized output.
 pub(super) fn verify_vendor_bytes(
     graph: &DataflowGraph,
     weights: &ProgramWeights,
     lanes: usize,
 ) -> u64 {
+    let narrows = weights.activation_dtype == ActivationDtype::F32;
+    let bf16_bytes = |elements: usize| elements.saturating_mul(size_of::<bf16>()) as u64;
     let mut inputs = BTreeSet::new();
-    let mut warm_output = 0u64;
+    let mut warm_peak = 0u64;
     for node in &graph.nodes {
         if let Some((rows, outputs, columns)) = verify_vendor_extents(graph, weights, node, lanes) {
-            inputs.insert(rows.saturating_mul(columns));
-            warm_output =
-                warm_output.max(rows.saturating_mul(outputs).saturating_mul(F32_BYTES) as u64);
+            let input = rows.saturating_mul(columns);
+            let output = rows.saturating_mul(outputs).saturating_mul(F32_BYTES) as u64;
+            let transient_input = if narrows {
+                inputs.insert(input);
+                0
+            } else {
+                bf16_bytes(input)
+            };
+            warm_peak = warm_peak.max(output.saturating_add(transient_input));
         }
     }
-    let scratch: u64 = inputs
-        .iter()
-        .map(|&elements| elements.saturating_mul(size_of::<bf16>()) as u64)
-        .sum();
-    scratch.saturating_add(warm_output)
+    let scratch: u64 = inputs.iter().map(|&elements| bf16_bytes(elements)).sum();
+    scratch.saturating_add(warm_peak)
 }
 
 /// Project an already gathered `[rows, columns]` matrix into `output`; `arithmetic_rows` is
