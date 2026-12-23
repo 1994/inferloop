@@ -42,7 +42,7 @@ Runtime 通过静态的 `BackendProvider` 协调资源与 ticket。设备 buffer
 
 `KernelCatalog::resolve` 是唯一的解析规则：取声明顺序中第一个通过全部硬约束的 cell。声明顺序就是基线偏好，顺序全序，解析结果确定。无合格 cell 时返回 Unsupported 并列出每个 cell 的原因，不会落到另一个数值契约。
 
-加载期的实现选择也按 cell 判定。以 CUDA 注意力 prefill 为例：tuning 链的每一级都对照下一级测过，每个节点因此得到一架按偏好排序的“资格梯”（如 FlashInfer → 向量合并 → 向量 → 共享 KV → 精确 SIMT → canonical paged prefill），最后一级是任何节点都能跑的 canonical 实现：它读取所有分页 KV 编码，在 F32 中计算，同时服务 BF16 与 FP16 两种激活 profile。加载时先丢掉梯顶上不能运行的 cell（制品未构建、架构不符或模块加载失败），再只加载梯顶 cell 的模块；模块加载失败记作制品不可用，节点退到梯上下一级。回退只会落在该节点测过的实现或 canonical 实现上，也不会让读 BF16 KV 的节点落到只读 FP8 KV 的 kernel。
+加载期的实现选择也按 cell 判定。以 CUDA 注意力 prefill 为例：tuning 链的每一级都对照下一级测过，每个节点因此得到一架按偏好排序的“资格梯”（如 FlashInfer → 向量合并 → 向量 → 共享 KV → 精确 SIMT → canonical paged prefill），最后一级是任何节点都能跑的 canonical 实现：它读取所有分页 KV 编码，在 F32 中计算，同时服务 BF16 与 FP16 两种激活 profile。加载时先丢掉梯顶上不能运行的 cell（制品未构建、架构不符或模块加载失败），再只加载梯顶 cell 的模块；模块加载失败记作制品不可用，节点退到梯上下一级。回退只会落在该节点测过的实现或 canonical 实现上，也不会让读 BF16 KV 的节点落到只读 FP8 KV 的 kernel。个别架构上有公认的既定实现（Hopper 的 FlashInfer FA3），不要求它在测速中胜出：FP8 KV 的形状由调优核验数值，不合格退回基线；BF16 KV 的形状直接选用，数值由 `hopper-attention-check` 在真机上核验。FA3 不读的 KV 编码（NVFP4、F32）继续走 FA2。
 
 注意力的每个阶段都有 cell：除 prefill 外，分页 split-KV decode 读所有分页 KV 编码；grouped verify 只接受固定的验证 lane 数，且每个 KV 头对应的查询头数不超过一个 lane 在叠放 scratch 中的行数。带几何的解析（`KernelCatalog::resolve`）因此把其它宽度或更大的分组报为 Unsupported 并给出原因；decode 与 verify 的 lowering 尚未读取这些 cell。lane 批量 decode 的 cell 内，同一序列有多个候选 lane、且一个 KV 头上的“候选 × 查询组”行数不超过 64 时（head 宽 128 或 256，KV 为 BF16、FP8 或 NVFP4），合约谓词选择叠放张量核变体：每个 CTA 处理一个 (KV 头, split, 序列)，partials 按每查询头一行写出，split 数按该图自己的宽度取。
 

@@ -46,7 +46,7 @@ pub struct Entry {
 impl Entry {
     pub(crate) fn valid(&self) -> bool {
         let s = self.key.shape;
-        let variants = Variant::candidates(&self.architecture);
+        let variants = Variant::contenders(&self.architecture);
         current_digest(&self.key, SCHEMA)
             && self.profile == PROFILE
             && catalog::supported(
@@ -84,7 +84,7 @@ impl Entry {
                 || self
                     .trials
                     .iter()
-                    .any(|t| self.selected == Choice::Mma { variant: t.variant } && t.accepted()))
+                    .any(|t| self.selected == Choice::Mma { variant: t.variant } && t.selectable()))
     }
 }
 type Memo = Mutex<BTreeMap<Key, Entry>>;
@@ -146,7 +146,14 @@ fn resolve(
     } else {
         None
     };
-    if let Some(e) = table.and_then(|table| search::find(&table, FAMILY, &key, |_: &Entry| true)) {
+    if let Some(e) = table.and_then(|table| {
+        search::find(&table, FAMILY, &key, |e: &Entry| {
+            e.trials
+                .iter()
+                .map(|trial| trial.variant)
+                .eq(Variant::contenders(architecture).iter().copied())
+        })
+    }) {
         if !e.valid() {
             return Err(Error::invalid(
                 "incomplete F32 KV numerical/cluster evidence",
@@ -169,7 +176,7 @@ fn resolve(
         tracing::debug!(target:"infer::tuning",?shape,?choice,profile=PROFILE,source="default","F32 KV MMA selected");
         choice
     };
-    if Variant::candidates(architecture).len() <= 1 {
+    if Variant::contenders(architecture).len() <= 1 {
         return Ok(untuned());
     }
     if !autotune || !session.permits_attention_search() {
@@ -232,7 +239,7 @@ pub(super) fn tune(
     let mut best = 1.0;
     let mut overall = Proof::default();
     let mut history_rows = 0;
-    for &variant in Variant::candidates(&architecture) {
+    for &variant in Variant::contenders(&architecture) {
         let mut proof = Proof::default();
         for i in 0..reference::FIXTURES {
             if !session.permits_attention_search() {
@@ -274,7 +281,7 @@ pub(super) fn tune(
             forward,
             reverse,
         };
-        if trial.accepted() && trial.score() > best {
+        if variant.settled() || (trial.accepted() && trial.score() > best) {
             best = trial.score();
             selected = Choice::Mma { variant };
         }

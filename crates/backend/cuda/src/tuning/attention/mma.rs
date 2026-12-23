@@ -96,6 +96,11 @@ impl Trial {
     pub(super) fn accepted(&self) -> bool {
         self.forward.iter().chain(&self.reverse).all(accepted)
     }
+    /// Whether this trial may replace the baseline: a settled variant needs only its numerics,
+    /// which every trial has already passed; any other must also win the timing.
+    pub(super) fn selectable(&self) -> bool {
+        self.variant.settled() || self.accepted()
+    }
     pub(super) fn valid(&self, shape: Shape, max_error: f64) -> bool {
         let capacity = capacity(shape);
         let histories = histories(shape, capacity);
@@ -126,11 +131,6 @@ pub struct Entry {
 impl Entry {
     pub(crate) fn valid(&self) -> bool {
         let shape = self.key.shape;
-        let variants: Vec<_> = Variant::candidates(&self.architecture)
-            .iter()
-            .copied()
-            .filter(|variant| variant.supports_geometry(shape.dim))
-            .collect();
         let schema = schema_for(&self.architecture, shape.dim);
         let profile = catalog::profile_for(&self.architecture, shape.dim);
         let max_error = max_error_for(&self.architecture, shape.dim);
@@ -153,20 +153,29 @@ impl Entry {
                 shape.window,
             )
             && !matches!(self.baseline, Choice::Mma { .. } | Choice::Tiled { .. })
-            && self.trials.len() == variants.len()
+            && self.covers_contenders()
             && self
                 .trials
                 .iter()
-                .zip(&variants)
-                .all(|(trial, variant)| trial.variant == *variant && trial.valid(shape, max_error))
+                .all(|trial| trial.valid(shape, max_error))
             && (self.selected == self.baseline
                 || self.trials.iter().any(|trial| {
                     self.selected
                         == Choice::Mma {
                             variant: trial.variant,
                         }
-                        && trial.accepted()
+                        && trial.selectable()
                 }))
+    }
+    /// Whether the trials are exactly the variants a search on this architecture measures now.
+    fn covers_contenders(&self) -> bool {
+        self.trials
+            .iter()
+            .map(|trial| trial.variant)
+            .eq(Variant::contenders(&self.architecture)
+                .iter()
+                .copied()
+                .filter(|variant| variant.supports_geometry(self.key.shape.dim)))
     }
 }
 pub(super) fn capacity(shape: Shape) -> usize {
@@ -179,6 +188,12 @@ type Memo = Mutex<BTreeMap<Key, Entry>>;
 pub(super) fn memo() -> &'static Memo {
     static MEMO: OnceLock<Memo> = OnceLock::new();
     MEMO.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+/// Keys whose search failed, numerically or on the device. Graph capture resolves the same key
+/// without searching and must keep the baseline instead of the unmeasured default.
+fn refused() -> &'static Mutex<BTreeSet<Key>> {
+    static REFUSED: OnceLock<Mutex<BTreeSet<Key>>> = OnceLock::new();
+    REFUSED.get_or_init(|| Mutex::new(BTreeSet::new()))
 }
 /// Cold searches run at model loading, before request resource acknowledgement deadlines.
 /// Request capture may only reuse completed, artifact-scoped choices.
@@ -355,15 +370,24 @@ fn resolve(
     {
         return Ok(entry.selected);
     }
+    if refused()
+        .lock()
+        .map_err(|_| Error::invariant("MMA refusals poisoned"))?
+        .contains(&key)
+    {
+        return Ok(baseline);
+    }
     let path = session.store().path();
     let table = if key.is_persistable() {
         resolve_table(path)?
     } else {
         None
     };
-    if let Some(entry) = table
-        .and_then(|table| search::find(&table, FAMILY, &key, |e: &Entry| e.baseline == baseline))
-    {
+    if let Some(entry) = table.and_then(|table| {
+        search::find(&table, FAMILY, &key, |e: &Entry| {
+            e.baseline == baseline && e.covers_contenders()
+        })
+    }) {
         if !entry.valid() {
             return Err(Error::invalid("incomplete MMA profile/cluster evidence"));
         }
@@ -388,8 +412,16 @@ fn resolve(
     if !autotune || !session.permits_attention_search() || cfg!(debug_assertions) {
         return Ok(untuned());
     }
-    let Some(entry) = tune(device, key.clone(), session, baseline)? else {
-        return Ok(untuned());
+    let entry = match tune(device, key.clone(), session, baseline) {
+        Ok(Some(entry)) => entry,
+        Ok(None) => return Ok(untuned()),
+        Err(error) => {
+            refused()
+                .lock()
+                .map_err(|_| Error::invariant("MMA refusals poisoned"))?
+                .insert(key);
+            return Err(error);
+        }
     };
     let cached = key.is_persistable() && search::put(path, FAMILY, &key, &entry);
     let choice = entry.selected;
@@ -439,7 +471,7 @@ pub(super) fn tune(
     let mut trials = Vec::new();
     let mut selected = baseline;
     let mut best = 1.0;
-    for &variant in Variant::candidates(&architecture) {
+    for &variant in Variant::contenders(&architecture) {
         if !variant.supports_geometry(key.shape.dim) {
             continue;
         }
@@ -468,7 +500,7 @@ pub(super) fn tune(
             forward,
             reverse,
         };
-        if trial.accepted() && trial.score() > best {
+        if variant.settled() || (trial.accepted() && trial.score() > best) {
             best = trial.score();
             selected = Choice::Mma { variant };
         }

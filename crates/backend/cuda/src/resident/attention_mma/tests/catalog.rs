@@ -29,6 +29,17 @@ fn hardware_candidates_cover_sm80_plus_architectures() {
 }
 
 #[test]
+fn hopper_settles_on_fa3_without_a_timing_search() {
+    assert_eq!(Variant::contenders("sm_90"), &[Variant::FlashInferFa3]);
+    assert!(Variant::FlashInferFa3.settled());
+    for searched in ["sm_80", "sm_89", "sm_100", "sm_120"] {
+        assert_eq!(Variant::contenders(searched), Variant::candidates(searched));
+    }
+    assert!(!Variant::FlashInfer.settled());
+    assert!(!Variant::CutlassFmha.settled());
+}
+
+#[test]
 fn dynamic_width_supports_gqa_and_head_dims_64_128_256() {
     for lanes in [64, 128, 256, 512, 1024, 4096, 65536] {
         assert!(geometry(24, 4, 256, lanes, 0));
