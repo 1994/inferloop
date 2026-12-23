@@ -1,5 +1,5 @@
 use crate::aot::kernels;
-use crate::aot::runtime::Device;
+use crate::aot::runtime::{Allocation, Device};
 use crate::contract::kernels::{
     StateBuffer, TreeConvCommit, TreeConvPlan, TreeConvVerify, TreeDeltaCommit, TreeDeltaPlan,
     TreeDeltaVerify,
@@ -84,7 +84,7 @@ fn delta_step_ref(
         let k: Vec<f32> = k_raw.iter().map(|v| v * k_norm).collect();
         let bt = 1.0 / (1.0 + (-beta[head]).exp());
         let at = alpha[head] + params[VH + head];
-        let soft = if at > 20.0 { at } else { (1.0 + at.exp()).ln() };
+        let soft = if at > 20.0 { at } else { at.exp().ln_1p() };
         let dec = (-params[head].exp() * soft).exp();
         let _ = stride;
         let st = &mut state[head * DIM * DIM..(head + 1) * DIM * DIM];
@@ -106,18 +106,27 @@ fn delta_step_ref(
     out
 }
 
-#[test]
-#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
-fn fatbin_tree_conv_and_delta_match_branch_reference() {
-    let (device, _) = Device::open(0).expect("open CUDA device 0");
-    let pool = kernels(0).recurrent_pool;
-    // Tree: 0 -> {1 -> 3, 2 -> 4}; slot 0 active, slot 1 inactive.
-    let parents: Vec<i32> = vec![-1, 0, 0, 1, 2, -1, 0, 0, 1, 2];
-    let active: Vec<i32> = vec![0, -1];
-    let accepted_path: Vec<i32> = vec![0, 2, 4, 0, 0, 0, 0, 0, 0, 0];
-    let accepted_len: Vec<i32> = vec![3, 0];
+fn ancestor_chain(parents: &[i32], node: usize) -> Vec<usize> {
+    let mut chain = vec![node];
+    let mut cur = parents[node];
+    while cur >= 0 {
+        let idx = usize::try_from(cur).expect("parent");
+        chain.push(idx);
+        cur = parents[idx];
+    }
+    chain.reverse();
+    chain
+}
 
-    // --- Conv1d ---
+fn verify_conv_tree(
+    device: &Device,
+    parents: &[i32],
+    d_parents: &Allocation<i32>,
+    d_active: &Allocation<i32>,
+    d_path: &Allocation<i32>,
+    d_len: &Allocation<i32>,
+) {
+    let pool = kernels(0).recurrent_pool;
     let h0 = wave(SLOTS * CHANNELS, 0.02);
     let h1 = wave(SLOTS * CHANNELS, 0.015);
     let h2 = wave(SLOTS * CHANNELS, 0.01);
@@ -126,14 +135,7 @@ fn fatbin_tree_conv_and_delta_match_branch_reference() {
     let mut want_conv = vec![0.0_f32; SLOTS * NODES * CHANNELS];
     let mut want_h = [h0.clone(), h1.clone(), h2.clone()];
     for node in 0..NODES {
-        let mut chain = vec![node];
-        let mut cur = parents[node];
-        while cur >= 0 {
-            let idx = usize::try_from(cur).expect("parent");
-            chain.push(idx);
-            cur = parents[idx];
-        }
-        chain.reverse();
+        let chain = ancestor_chain(parents, node);
         let mut st = [
             h0[..CHANNELS].to_vec(),
             h1[..CHANNELS].to_vec(),
@@ -156,10 +158,6 @@ fn fatbin_tree_conv_and_delta_match_branch_reference() {
     let d_h2 = device.upload(h2).expect("h2");
     let d_x = device.upload(x).expect("x");
     let d_w = device.upload(w).expect("w");
-    let d_parents = device.upload(parents.clone()).expect("parents");
-    let d_active = device.upload(active.clone()).expect("active");
-    let d_path = device.upload(accepted_path.clone()).expect("path");
-    let d_len = device.upload(accepted_len.clone()).expect("len");
     let d_conv_out = device
         .zeros::<f32>(SLOTS * NODES * CHANNELS)
         .expect("conv out");
@@ -168,7 +166,7 @@ fn fatbin_tree_conv_and_delta_match_branch_reference() {
         nodes: NODES,
         channels: CHANNELS,
     };
-    run_graph(&device, |rec| {
+    run_graph(device, |rec| {
         pool.conv_tree_verify(
             rec,
             conv_plan,
@@ -213,8 +211,17 @@ fn fatbin_tree_conv_and_delta_match_branch_reference() {
         &want_h[2],
         "conv_commit h2",
     );
+}
 
-    // --- Gated DeltaNet ---
+fn verify_delta_tree(
+    device: &Device,
+    parents: &[i32],
+    d_parents: &Allocation<i32>,
+    d_active: &Allocation<i32>,
+    d_path: &Allocation<i32>,
+    d_len: &Allocation<i32>,
+) {
+    let pool = kernels(0).recurrent_pool;
     let qkv_stride = (2 * KH + VH) * DIM;
     let init_state = wave(SLOTS * VH * DIM * DIM, 0.005);
     let qkv = wave(SLOTS * NODES * qkv_stride, 0.01);
@@ -225,14 +232,7 @@ fn fatbin_tree_conv_and_delta_match_branch_reference() {
     let mut want_state = init_state.clone();
     let slot_st = VH * DIM * DIM;
     for node in 0..NODES {
-        let mut chain = vec![node];
-        let mut cur = parents[node];
-        while cur >= 0 {
-            let idx = usize::try_from(cur).expect("parent");
-            chain.push(idx);
-            cur = parents[idx];
-        }
-        chain.reverse();
+        let chain = ancestor_chain(parents, node);
         let mut st = init_state[..slot_st].to_vec();
         let mut last = vec![0.0_f32; VH * DIM];
         for &n in &chain {
@@ -266,7 +266,7 @@ fn fatbin_tree_conv_and_delta_match_branch_reference() {
         key_run: KEY_RUN,
         dim: DIM,
     };
-    run_graph(&device, |rec| {
+    run_graph(device, |rec| {
         pool.delta_tree_verify(
             rec,
             delta_plan,
@@ -306,4 +306,22 @@ fn fatbin_tree_conv_and_delta_match_branch_reference() {
         &want_state,
         "delta_tree_commit",
     );
+}
+
+#[test]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
+fn fatbin_tree_conv_and_delta_match_branch_reference() {
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    // Tree: 0 -> {1 -> 3, 2 -> 4}; slot 0 active, slot 1 inactive.
+    let parents: Vec<i32> = vec![-1, 0, 0, 1, 2, -1, 0, 0, 1, 2];
+    let active: Vec<i32> = vec![0, -1];
+    let accepted_path: Vec<i32> = vec![0, 2, 4, 0, 0, 0, 0, 0, 0, 0];
+    let accepted_len: Vec<i32> = vec![3, 0];
+    let d_parents = device.upload(parents.clone()).expect("parents");
+    let d_active = device.upload(active).expect("active");
+    let d_path = device.upload(accepted_path).expect("path");
+    let d_len = device.upload(accepted_len).expect("len");
+
+    verify_conv_tree(&device, &parents, &d_parents, &d_active, &d_path, &d_len);
+    verify_delta_tree(&device, &parents, &d_parents, &d_active, &d_path, &d_len);
 }

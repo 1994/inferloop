@@ -88,65 +88,49 @@ impl KvPages {
     }
 }
 
-fn run_case(device: &Device, encoding: KvCacheEncoding, bidirectional: bool, window: usize) {
-    let attn = kernels(0).attention;
-    let total_logical = PREFIX_0 + NODES;
-    let capacity = SLOTS * PAGE;
-    let table_cols = 1_usize;
-    let table: Vec<i32> = vec![1, 0];
-    let prefix_lens: Vec<i32> = vec![i32::try_from(PREFIX_0).expect("prefix"), -1];
-    // Tree: 0 -> {1 -> 3, 2 -> 4}
-    let depths: Vec<i32> = vec![0, 1, 1, 2, 2, 0, 1, 1, 2, 2];
-    let tree_masks: [u32; NODES] = [0b00001, 0b00011, 0b00101, 0b01011, 0b10101];
-    let bidir_mask: u32 = (1_u32 << NODES) - 1;
-    let masks: Vec<i32> = (0..SLOTS)
-        .flat_map(|_| {
-            (0..NODES).map(|n| {
-                if bidirectional {
-                    bidir_mask
-                } else {
-                    tree_masks[n]
-                }
-                .cast_signed()
-            })
-        })
-        .collect();
-    let accepted_path: Vec<i32> = vec![0, 2, 4, 0, 0, 0, 0, 0, 0, 0];
-    let accepted_len: Vec<i32> = vec![3, 0];
+struct PreparedKv {
+    pages: KvPages,
+    kv_bytes: [Vec<u8>; 2],
+    decoded_slot0: [Vec<f32>; 2],
+    row_bytes: usize,
+    scale: f32,
+}
 
-    let row_bytes = match encoding {
-        KvCacheEncoding::NvFp4 => nvfp4_reference::row_bytes(DIM),
-        _ => DIM * 2,
+fn prepare_kv(
+    device: &Device,
+    encoding: KvCacheEncoding,
+    capacity: usize,
+    total_logical: usize,
+    page0: usize,
+) -> PreparedKv {
+    let row_bytes = if encoding == KvCacheEncoding::NvFp4 {
+        nvfp4_reference::row_bytes(DIM)
+    } else {
+        DIM * 2
     };
-    let scale = match encoding {
-        KvCacheEncoding::NvFp4 => NVFP4_GLOBAL,
-        _ => 1.0,
+    let scale = if encoding == KvCacheEncoding::NvFp4 {
+        NVFP4_GLOBAL
+    } else {
+        1.0
     };
     let mut kv_bytes = [0, 1].map(|_| vec![0_u8; KV_HEADS * capacity * row_bytes]);
     let mut decoded_slot0 = [0, 1].map(|_| vec![0.0_f32; KV_HEADS * total_logical * DIM]);
     for kv in 0..KV_HEADS {
         for pos in 0..total_logical {
-            let phys = usize::try_from(table[0]).expect("page") * PAGE + pos;
+            let phys = page0 * PAGE + pos;
             for side in 0..2 {
                 let raw: Vec<f32> = (0..DIM)
                     .map(|c| wave(kv * 1000 + pos * DIM + c, side + 1))
                     .collect();
-                let (bytes, dec) = match encoding {
-                    KvCacheEncoding::NvFp4 => (
-                        nvfp4_reference::encode_row(&raw, NVFP4_GLOBAL),
-                        nvfp4_reference::decode_row(
-                            &nvfp4_reference::encode_row(&raw, NVFP4_GLOBAL),
-                            DIM,
-                            NVFP4_GLOBAL,
-                        ),
-                    ),
-                    _ => {
-                        let bf: Vec<bf16> = raw.iter().map(|&v| bf16::from_f32(v)).collect();
-                        let b: Vec<u8> =
-                            bf.iter().flat_map(|h| h.to_bits().to_le_bytes()).collect();
-                        let d: Vec<f32> = bf.iter().map(|h| h.to_f32()).collect();
-                        (b, d)
-                    }
+                let (bytes, dec) = if encoding == KvCacheEncoding::NvFp4 {
+                    let encoded = nvfp4_reference::encode_row(&raw, NVFP4_GLOBAL);
+                    let decoded = nvfp4_reference::decode_row(&encoded, DIM, NVFP4_GLOBAL);
+                    (encoded, decoded)
+                } else {
+                    let bf: Vec<bf16> = raw.iter().map(|&v| bf16::from_f32(v)).collect();
+                    let b: Vec<u8> = bf.iter().flat_map(|h| h.to_bits().to_le_bytes()).collect();
+                    let d: Vec<f32> = bf.iter().map(|h| h.to_f32()).collect();
+                    (b, d)
                 };
                 let dst = (kv * capacity + phys) * row_bytes;
                 kv_bytes[side][dst..dst + row_bytes].copy_from_slice(&bytes);
@@ -155,11 +139,10 @@ fn run_case(device: &Device, encoding: KvCacheEncoding, bidirectional: bool, win
             }
         }
     }
-    let pages = match encoding {
-        KvCacheEncoding::NvFp4 => {
-            KvPages::NvFp4(kv_bytes.clone().map(|b| device.upload(b).expect("kv")))
-        }
-        _ => KvPages::Bf16(kv_bytes.clone().map(|b| {
+    let pages = if encoding == KvCacheEncoding::NvFp4 {
+        KvPages::NvFp4(kv_bytes.clone().map(|b| device.upload(b).expect("kv")))
+    } else {
+        KvPages::Bf16(kv_bytes.clone().map(|b| {
             let halves: Vec<bf16> = b
                 .as_chunks::<2>()
                 .0
@@ -167,8 +150,157 @@ fn run_case(device: &Device, encoding: KvCacheEncoding, bidirectional: bool, win
                 .map(|&p| bf16::from_bits(u16::from_le_bytes(p)))
                 .collect();
             device.upload(halves).expect("kv")
-        })),
+        }))
     };
+    PreparedKv {
+        pages,
+        kv_bytes,
+        decoded_slot0,
+        row_bytes,
+        scale,
+    }
+}
+
+fn check_decoded_slot0(
+    got: &[f32],
+    query: &[f32],
+    decoded_slot0: &[Vec<f32>; 2],
+    depths: &[i32],
+    window: usize,
+    masks: [u32; NODES],
+    tol: f32,
+) {
+    let total_logical = PREFIX_0 + NODES;
+    for node in 0..NODES {
+        let q_pos = PREFIX_0 + usize::try_from(depths[node]).expect("depth");
+        let start = if window > 0 && q_pos + 1 > window {
+            q_pos + 1 - window
+        } else {
+            0
+        };
+        let mut vis: Vec<usize> = (start..PREFIX_0).collect();
+        for j in 0..NODES {
+            if ((masks[node] >> j) & 1) != 0 {
+                vis.push(PREFIX_0 + j);
+            }
+        }
+        for head in 0..HEADS {
+            let kv = head / (HEADS / KV_HEADS);
+            let off = (node * HEADS + head) * DIM;
+            let want = scalar_attn(
+                &query[off..off + DIM],
+                &decoded_slot0[0][kv * total_logical * DIM..(kv + 1) * total_logical * DIM],
+                &decoded_slot0[1][kv * total_logical * DIM..(kv + 1) * total_logical * DIM],
+                &vis,
+            );
+            assert_close(&got[off..off + DIM], &want, tol, "tree_decode");
+        }
+    }
+    assert!(
+        got[NODES * HEADS * DIM..].iter().all(|&v| v == 0.0),
+        "inactive slot must be zero"
+    );
+}
+
+fn check_compacted_branch(
+    device: &Device,
+    pages: &KvPages,
+    kv_bytes: &[Vec<u8>; 2],
+    row_bytes: usize,
+    capacity: usize,
+) {
+    let after_bytes = match pages {
+        KvPages::NvFp4([k, v]) => [device.read(k).expect("k"), device.read(v).expect("v")],
+        KvPages::Bf16([k, v]) => [k, v].map(|a| {
+            device
+                .read(a)
+                .expect("bf")
+                .into_iter()
+                .flat_map(|h| h.to_bits().to_le_bytes())
+                .collect()
+        }),
+    };
+    for kv in 0..KV_HEADS {
+        for (dst_t, &src_n) in [0_usize, 2, 4].iter().enumerate() {
+            let src_off = (kv * capacity + PAGE + PREFIX_0 + src_n) * row_bytes;
+            let dst_off = (kv * capacity + PAGE + PREFIX_0 + dst_t) * row_bytes;
+            for side in 0..2 {
+                assert_eq!(
+                    &after_bytes[side][dst_off..dst_off + row_bytes],
+                    &kv_bytes[side][src_off..src_off + row_bytes],
+                    "compact mismatch side {side} kv {kv} t {dst_t}"
+                );
+            }
+        }
+    }
+}
+
+fn compact_and_check(
+    device: &Device,
+    cache: KvCache<'_>,
+    prepared: &PreparedKv,
+    d_table: &Allocation<i32>,
+    d_prefix: &Allocation<i32>,
+    d_path: &Allocation<i32>,
+    d_len: &Allocation<i32>,
+) {
+    let attn = kernels(0).attention;
+    run_graph(device, |rec| {
+        attn.compact_tree_kv(
+            rec,
+            TreeKvCompactPlan {
+                slots: SLOTS,
+                nodes: NODES,
+                kv_heads: KV_HEADS,
+                dim: DIM,
+                block: PAGE,
+                table_cols: 1,
+            },
+            TreeKvCompactBuffers {
+                cache,
+                table: d_table.buffer(),
+                prefix_lens: d_prefix.buffer(),
+                accepted_path: d_path.buffer(),
+                accepted_len: d_len.buffer(),
+            },
+        )
+    })
+    .expect("compact");
+    check_compacted_branch(
+        device,
+        &prepared.pages,
+        &prepared.kv_bytes,
+        prepared.row_bytes,
+        SLOTS * PAGE,
+    );
+}
+
+fn run_case(device: &Device, encoding: KvCacheEncoding, bidirectional: bool, window: usize) {
+    let attn = kernels(0).attention;
+    let total_logical = PREFIX_0 + NODES;
+    let table: Vec<i32> = vec![1, 0];
+    let prefix_lens: Vec<i32> = vec![i32::try_from(PREFIX_0).expect("prefix"), -1];
+    // Tree: 0 -> {1 -> 3, 2 -> 4}
+    let depths: Vec<i32> = vec![0, 1, 1, 2, 2, 0, 1, 1, 2, 2];
+    let tree_masks: [u32; NODES] = [0b00001, 0b00011, 0b00101, 0b01011, 0b10101];
+    let bidir_mask: u32 = (1_u32 << NODES) - 1;
+    let node_masks = if bidirectional {
+        [bidir_mask; NODES]
+    } else {
+        tree_masks
+    };
+    let masks: Vec<i32> = (0..SLOTS)
+        .flat_map(|_| node_masks.iter().map(|&m| m.cast_signed()))
+        .collect();
+    let accepted_path: Vec<i32> = vec![0, 2, 4, 0, 0, 0, 0, 0, 0, 0];
+    let accepted_len: Vec<i32> = vec![3, 0];
+    let prepared = prepare_kv(
+        device,
+        encoding,
+        SLOTS * PAGE,
+        total_logical,
+        usize::try_from(table[0]).expect("page"),
+    );
     let query: Vec<f32> = (0..SLOTS * NODES * HEADS * DIM)
         .map(|i| wave(i, 7))
         .collect();
@@ -181,10 +313,10 @@ fn run_case(device: &Device, encoding: KvCacheEncoding, bidirectional: bool, win
     let d_path = device.upload(accepted_path).expect("path");
     let d_len = device.upload(accepted_len).expect("len");
     let cache = KvCache {
-        buffers: pages.buffers(),
+        buffers: prepared.pages.buffers(),
         groups: KV_HEADS,
         dim: DIM,
-        scales: [scale; 2],
+        scales: [prepared.scale; 2],
     };
     let plan = TreeDecodePlan {
         decode: DecodePlan {
@@ -196,7 +328,7 @@ fn run_case(device: &Device, encoding: KvCacheEncoding, bidirectional: bool, win
         },
         slots: SLOTS,
         nodes: NODES,
-        table_cols,
+        table_cols: 1,
     };
     run_graph(device, |rec| {
         attn.decode_tree(
@@ -214,94 +346,25 @@ fn run_case(device: &Device, encoding: KvCacheEncoding, bidirectional: bool, win
         )
     })
     .expect("tree decode");
-    let got = device.read(&d_out).expect("read out");
-    let tol = match encoding {
-        KvCacheEncoding::NvFp4 => TOL_NVFP4,
-        _ => TOL_BF16,
+    let tol = if encoding == KvCacheEncoding::NvFp4 {
+        TOL_NVFP4
+    } else {
+        TOL_BF16
     };
-    for node in 0..NODES {
-        let q_pos = PREFIX_0 + usize::try_from(depths[node]).expect("depth");
-        let start = if window > 0 && q_pos + 1 > window {
-            q_pos + 1 - window
-        } else {
-            0
-        };
-        let mut vis: Vec<usize> = (start..PREFIX_0).collect();
-        let m = if bidirectional {
-            bidir_mask
-        } else {
-            tree_masks[node]
-        };
-        for j in 0..NODES {
-            if ((m >> j) & 1) != 0 {
-                vis.push(PREFIX_0 + j);
-            }
-        }
-        for head in 0..HEADS {
-            let kv = head / (HEADS / KV_HEADS);
-            let off = (node * HEADS + head) * DIM;
-            let want = scalar_attn(
-                &query[off..off + DIM],
-                &decoded_slot0[0][kv * total_logical * DIM..(kv + 1) * total_logical * DIM],
-                &decoded_slot0[1][kv * total_logical * DIM..(kv + 1) * total_logical * DIM],
-                &vis,
-            );
-            assert_close(&got[off..off + DIM], &want, tol, "tree_decode");
-        }
-    }
-    // Slot 1 is inactive -> all zeros.
-    assert!(
-        got[NODES * HEADS * DIM..].iter().all(|&v| v == 0.0),
-        "inactive slot must be zero"
+    let got = device.read(&d_out).expect("read out");
+    check_decoded_slot0(
+        &got,
+        &query,
+        &prepared.decoded_slot0,
+        &depths,
+        window,
+        node_masks,
+        tol,
     );
-
     if !bidirectional {
-        // Test lossless in-place compaction on accepted branch [0, 2, 4].
-        run_graph(device, |rec| {
-            attn.compact_tree_kv(
-                rec,
-                TreeKvCompactPlan {
-                    slots: SLOTS,
-                    nodes: NODES,
-                    kv_heads: KV_HEADS,
-                    dim: DIM,
-                    block: PAGE,
-                    table_cols,
-                },
-                TreeKvCompactBuffers {
-                    cache,
-                    table: d_table.buffer(),
-                    prefix_lens: d_prefix.buffer(),
-                    accepted_path: d_path.buffer(),
-                    accepted_len: d_len.buffer(),
-                },
-            )
-        })
-        .expect("compact");
-        let after_bytes = match &pages {
-            KvPages::NvFp4([k, v]) => [device.read(k).expect("k"), device.read(v).expect("v")],
-            KvPages::Bf16([k, v]) => [k, v].map(|a| {
-                device
-                    .read(a)
-                    .expect("bf")
-                    .into_iter()
-                    .flat_map(|h| h.to_bits().to_le_bytes())
-                    .collect()
-            }),
-        };
-        for kv in 0..KV_HEADS {
-            for (dst_t, &src_n) in [0_usize, 2, 4].iter().enumerate() {
-                let src_off = (kv * capacity + PAGE + PREFIX_0 + src_n) * row_bytes;
-                let dst_off = (kv * capacity + PAGE + PREFIX_0 + dst_t) * row_bytes;
-                for side in 0..2 {
-                    assert_eq!(
-                        &after_bytes[side][dst_off..dst_off + row_bytes],
-                        &kv_bytes[side][src_off..src_off + row_bytes],
-                        "compact mismatch side {side} kv {kv} t {dst_t}"
-                    );
-                }
-            }
-        }
+        compact_and_check(
+            device, cache, &prepared, &d_table, &d_prefix, &d_path, &d_len,
+        );
     }
 }
 

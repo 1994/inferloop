@@ -1,5 +1,5 @@
 use crate::aot::kernels;
-use crate::aot::runtime::Device;
+use crate::aot::runtime::{Allocation, Device};
 use crate::contract::draft::{
     DraftTreeBuildBestFirst, DraftTreeLayerNorm, DraftTreeRmsTail, DraftTreeScoreLattice,
     DraftTreeSortLattice,
@@ -7,7 +7,7 @@ use crate::contract::draft::{
 use crate::contract::recording::Recording;
 use infer_core::Result;
 use infer_speculation::{
-    LatticeShape, LatticeWeights, build_best_first_tree, score_lattice_reference,
+    DraftTree, LatticeShape, LatticeWeights, build_best_first_tree, score_lattice_reference,
 };
 
 const TOL: f32 = 1e-4;
@@ -79,79 +79,77 @@ fn wave(len: usize, salt: f32) -> Vec<f32> {
         .collect()
 }
 
-#[test]
-#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
-fn fatbin_tree_scorer_matches_cpu_reference() {
-    let (device, _) = Device::open(0).expect("open CUDA device 0");
-    let draft = kernels(0).draft;
-    let shape = LatticeShape {
-        depth: DEPTH,
-        candidates: CANDS,
-        hidden_input_dim: HIDDEN_IN,
-        proj_rank: PROJ_RANK,
-        mlp_hidden: MLP_HIDDEN,
-        hidden_features: HIDDEN_FEATS,
-    };
-    let hidden = wave(DEPTH * HIDDEN_IN, 0.05);
-    let lp: Vec<f32> = (0..DEPTH * CANDS)
-        .map(|i| -0.4 - 0.3 * f32::from(u16::try_from(i % CANDS).expect("cand")))
+struct ScorerFixture {
+    hidden: Vec<f32>,
+    lp: Vec<f32>,
+    ids_u32: Vec<u32>,
+    root_u32: u32,
+    unary: Vec<f32>,
+    child: Vec<f32>,
+    parent: Vec<f32>,
+    w_hidden: Vec<f32>,
+    m_weight: Vec<f32>,
+    w_mix: Vec<f32>,
+    mlp0_w: Vec<f32>,
+    mlp0_b: Vec<f32>,
+    mlp2_w: Vec<f32>,
+    mlp2_b: Vec<f32>,
+    q_rank: Vec<f32>,
+    log_a: Vec<f32>,
+    t_bias: Vec<f32>,
+    eq: Vec<f32>,
+    bn: Vec<f32>,
+    g: Vec<f32>,
+    gh: Vec<f32>,
+}
+
+fn build_fixture(shape: LatticeShape) -> ScorerFixture {
+    let lp = (0..DEPTH * CANDS)
+        .map(|i| 0.3_f32.mul_add(-f32::from(u16::try_from(i % CANDS).expect("cand")), -0.4))
         .collect();
-    let ids_u32: Vec<u32> = (0..DEPTH * CANDS)
+    let ids_u32 = (0..DEPTH * CANDS)
         .map(|i| u32::try_from((i * 3 + 1) % VOCAB).expect("id"))
         .collect();
-    let ids_signed: Vec<i32> = ids_u32
-        .iter()
-        .map(|&v| i32::try_from(v).expect("i32 id"))
-        .collect();
-    let root_u32 = 2_u32;
-    let unary = wave(VOCAB, 0.01);
-    let child = wave(VOCAB * PROJ_RANK, 0.02);
-    let parent = wave(VOCAB * PROJ_RANK, -0.01);
-    let w_hidden = wave(PROJ_RANK * HIDDEN_IN, 0.0);
-    let m_weight = wave(PROJ_RANK * PROJ_RANK, 0.0);
-    let w_mix = wave(HIDDEN_FEATS * PROJ_RANK, 0.0);
-    let mlp0_w = wave(MLP_HIDDEN * shape.mlp_input_dim(), 0.0);
-    let mlp0_b = wave(MLP_HIDDEN, 0.01);
-    let mlp2_w = wave(shape.mlp_output_dim() * MLP_HIDDEN, 0.0);
-    let mlp2_b = wave(shape.mlp_output_dim(), -0.01);
-    let q_rank = wave(2 * SLOTS, 0.02);
-    let log_a = wave(DEPTH, 0.0);
-    let t_bias = wave(DEPTH * SLOTS * CANDS, 0.0);
-    let eq = wave(DEPTH, 0.05);
-    let bn = wave(DEPTH, 0.0);
-    let g = wave(DEPTH * PROJ_RANK, 0.1);
-    let gh = wave(DEPTH * PROJ_RANK, -0.05);
+    ScorerFixture {
+        hidden: wave(DEPTH * HIDDEN_IN, 0.05),
+        lp,
+        ids_u32,
+        root_u32: 2,
+        unary: wave(VOCAB, 0.01),
+        child: wave(VOCAB * PROJ_RANK, 0.02),
+        parent: wave(VOCAB * PROJ_RANK, -0.01),
+        w_hidden: wave(PROJ_RANK * HIDDEN_IN, 0.0),
+        m_weight: wave(PROJ_RANK * PROJ_RANK, 0.0),
+        w_mix: wave(HIDDEN_FEATS * PROJ_RANK, 0.0),
+        mlp0_w: wave(MLP_HIDDEN * shape.mlp_input_dim(), 0.0),
+        mlp0_b: wave(MLP_HIDDEN, 0.01),
+        mlp2_w: wave(shape.mlp_output_dim() * MLP_HIDDEN, 0.0),
+        mlp2_b: wave(shape.mlp_output_dim(), -0.01),
+        q_rank: wave(2 * SLOTS, 0.02),
+        log_a: wave(DEPTH, 0.0),
+        t_bias: wave(DEPTH * SLOTS * CANDS, 0.0),
+        eq: wave(DEPTH, 0.05),
+        bn: wave(DEPTH, 0.0),
+        g: wave(DEPTH * PROJ_RANK, 0.1),
+        gh: wave(DEPTH * PROJ_RANK, -0.05),
+    }
+}
 
-    let ref_weights = LatticeWeights {
-        shape,
-        unary: &unary,
-        child: &child,
-        parent: &parent,
-        w_hidden: &w_hidden,
-        m_weight: &m_weight,
-        w_mix: &w_mix,
-        mlp0_weight: &mlp0_w,
-        mlp0_bias: &mlp0_b,
-        mlp2_weight: &mlp2_w,
-        mlp2_bias: &mlp2_b,
-        q_rank: &q_rank,
-        log_a: &log_a,
-        t_bias: &t_bias,
-        eq: &eq,
-        bn: &bn,
-        g: &g,
-        gh: &gh,
-    };
-    let want_scores =
-        score_lattice_reference(&ref_weights, &ids_u32, &lp, root_u32, &hidden).expect("ref");
-    let want_tree = build_best_first_tree(&want_scores, &ids_u32, root_u32, DEPTH, CANDS, BUDGET)
-        .expect("tree");
+struct NormOutputs {
+    d_lp: Allocation<f32>,
+    d_none: Allocation<f32>,
+    d_proj_hidden: Allocation<f32>,
+    mixed_cpu: Vec<f32>,
+    feats_cpu: Vec<f32>,
+}
 
-    let norm_ref = norm_rows_ref(&hidden, DEPTH, HIDDEN_IN, false);
+fn check_norms_and_project(device: &Device, f: &ScorerFixture) -> NormOutputs {
+    let draft = kernels(0).draft;
+    let norm_ref = norm_rows_ref(&f.hidden, DEPTH, HIDDEN_IN, false);
     let mut raw_cpu = Vec::with_capacity(DEPTH * PROJ_RANK);
     for j in 0..DEPTH {
         raw_cpu.extend(matvec(
-            &w_hidden,
+            &f.w_hidden,
             PROJ_RANK,
             HIDDEN_IN,
             &norm_ref[j * HIDDEN_IN..(j + 1) * HIDDEN_IN],
@@ -162,17 +160,16 @@ fn fatbin_tree_scorer_matches_cpu_reference() {
     let mut feats_cpu = Vec::with_capacity(DEPTH * HIDDEN_FEATS);
     for j in 0..DEPTH {
         let hp_j = &hp_ref[j * PROJ_RANK..(j + 1) * PROJ_RANK];
-        mixed_cpu.extend(matvec(&m_weight, PROJ_RANK, PROJ_RANK, hp_j));
-        feats_cpu.extend(matvec(&w_mix, HIDDEN_FEATS, PROJ_RANK, hp_j));
+        mixed_cpu.extend(matvec(&f.m_weight, PROJ_RANK, PROJ_RANK, hp_j));
+        feats_cpu.extend(matvec(&f.w_mix, HIDDEN_FEATS, PROJ_RANK, hp_j));
     }
-
-    let d_hidden = device.upload(hidden).expect("hidden");
-    let d_lp = device.upload(lp).expect("lp");
+    let d_hidden = device.upload(f.hidden.clone()).expect("hidden");
+    let d_lp = device.upload(f.lp.clone()).expect("lp");
     let d_norm = device.zeros::<f32>(DEPTH * HIDDEN_IN).expect("norm");
     let d_none = device.zeros::<f32>(DEPTH).expect("none");
     let d_raw = device.upload(raw_cpu).expect("raw");
     let d_proj_hidden = device.zeros::<f32>(DEPTH * PROJ_RANK).expect("hp");
-    run_graph(&device, |rec| {
+    run_graph(device, |rec| {
         draft.tree_rms_tail(
             rec,
             DraftTreeRmsTail {
@@ -202,61 +199,137 @@ fn fatbin_tree_scorer_matches_cpu_reference() {
         &hp_ref,
         "ln",
     );
+    NormOutputs {
+        d_lp,
+        d_none,
+        d_proj_hidden,
+        mixed_cpu,
+        feats_cpu,
+    }
+}
 
+struct DeviceLatticeWeights {
+    unary: Allocation<f32>,
+    child: Allocation<f32>,
+    parent: Allocation<f32>,
+    m0w: Allocation<f32>,
+    m0b: Allocation<f32>,
+    m2w: Allocation<f32>,
+    m2b: Allocation<f32>,
+    q: Allocation<f32>,
+    log_a: Allocation<f32>,
+    tb: Allocation<f32>,
+    eq: Allocation<f32>,
+    bn: Allocation<f32>,
+    g: Allocation<f32>,
+    gh: Allocation<f32>,
+}
+
+fn upload_lattice_weights(device: &Device, f: &ScorerFixture) -> DeviceLatticeWeights {
+    DeviceLatticeWeights {
+        unary: device.upload(f.unary.clone()).expect("unary"),
+        child: device.upload(f.child.clone()).expect("child"),
+        parent: device.upload(f.parent.clone()).expect("parent"),
+        m0w: device.upload(f.mlp0_w.clone()).expect("m0w"),
+        m0b: device.upload(f.mlp0_b.clone()).expect("m0b"),
+        m2w: device.upload(f.mlp2_w.clone()).expect("m2w"),
+        m2b: device.upload(f.mlp2_b.clone()).expect("m2b"),
+        q: device.upload(f.q_rank.clone()).expect("q"),
+        log_a: device.upload(f.log_a.clone()).expect("log_a"),
+        tb: device.upload(f.t_bias.clone()).expect("t_bias"),
+        eq: device.upload(f.eq.clone()).expect("eq"),
+        bn: device.upload(f.bn.clone()).expect("bn"),
+        g: device.upload(f.g.clone()).expect("g"),
+        gh: device.upload(f.gh.clone()).expect("gh"),
+    }
+}
+
+fn assert_tree_outputs(
+    device: &Device,
+    d_out: &Allocation<f32>,
+    d_toks: &Allocation<i32>,
+    d_pars: &Allocation<i32>,
+    d_deps: &Allocation<i32>,
+    want_scores: &[f32],
+    want_tree: &DraftTree,
+) {
+    assert_close(
+        &device.read(d_out).expect("read out"),
+        want_scores,
+        "lattice",
+    );
+    let got_toks: Vec<u32> = device
+        .read(d_toks)
+        .expect("toks")
+        .into_iter()
+        .map(|v| u32::try_from(v).expect("u32 tok"))
+        .collect();
+    let got_pars = device.read(d_pars).expect("pars");
+    let got_deps: Vec<u32> = device
+        .read(d_deps)
+        .expect("deps")
+        .into_iter()
+        .map(|v| u32::try_from(v).expect("u32 depth"))
+        .collect();
+    assert_eq!(got_toks, want_tree.tokens);
+    assert_eq!(got_pars, want_tree.parents);
+    assert_eq!(got_deps, want_tree.depths);
+}
+
+fn check_lattice_and_tree(
+    device: &Device,
+    f: &ScorerFixture,
+    norms: NormOutputs,
+    want_scores: &[f32],
+    want_tree: &DraftTree,
+) {
+    let draft = kernels(0).draft;
     let lattice = DEPTH * SLOTS * CANDS;
+    let ids_signed: Vec<i32> = f
+        .ids_u32
+        .iter()
+        .map(|&v| i32::try_from(v).expect("i32 id"))
+        .collect();
     let d_out = device.zeros::<f32>(lattice).expect("out");
     let d_ids = device.upload(ids_signed).expect("ids");
     let d_root = device
-        .upload(vec![i32::try_from(root_u32).expect("root")])
+        .upload(vec![i32::try_from(f.root_u32).expect("root")])
         .expect("root");
-    let d_mixed = device.upload(mixed_cpu).expect("mixed");
-    let d_feats = device.upload(feats_cpu).expect("feats");
-    let d_unary = device.upload(unary).expect("unary");
-    let d_child = device.upload(child).expect("child");
-    let d_parent = device.upload(parent).expect("parent");
-    let d_m0w = device.upload(mlp0_w).expect("m0w");
-    let d_mlp0_bias = device.upload(mlp0_b).expect("m0b");
-    let d_m2w = device.upload(mlp2_w).expect("m2w");
-    let d_mlp2_bias = device.upload(mlp2_b).expect("m2b");
-    let d_q = device.upload(q_rank).expect("q");
-    let d_temp_log = device.upload(log_a).expect("log_a");
-    let d_tb = device.upload(t_bias).expect("t_bias");
-    let d_eq_weight = device.upload(eq).expect("eq");
-    let d_bn = device.upload(bn).expect("bn");
-    let d_g = device.upload(g).expect("g");
-    let d_gh = device.upload(gh).expect("gh");
+    let d_mixed = device.upload(norms.mixed_cpu).expect("mixed");
+    let d_feats = device.upload(norms.feats_cpu).expect("feats");
+    let w = upload_lattice_weights(device, f);
     let d_srank = device.zeros::<i32>(lattice).expect("srank");
     let d_sscore = device.zeros::<f32>(lattice).expect("sscore");
     let d_toks = device.zeros::<i32>(BUDGET).expect("toks");
     let d_pars = device.zeros::<i32>(BUDGET).expect("pars");
     let d_deps = device.zeros::<i32>(BUDGET).expect("deps");
 
-    run_graph(&device, |rec| {
+    run_graph(device, |rec| {
         draft.tree_score_lattice(
             rec,
             DraftTreeScoreLattice {
                 out: d_out.buffer(),
                 ids: d_ids.buffer(),
-                log_probs: d_lp.buffer(),
+                log_probs: norms.d_lp.buffer(),
                 root: d_root.buffer(),
-                none_log: d_none.buffer(),
-                hp: d_proj_hidden.buffer(),
+                none_log: norms.d_none.buffer(),
+                hp: norms.d_proj_hidden.buffer(),
                 mixed: d_mixed.buffer(),
                 hidden_feats: d_feats.buffer(),
-                unary: d_unary.buffer(),
-                child_emb: d_child.buffer(),
-                parent_emb: d_parent.buffer(),
-                mlp0_w: d_m0w.buffer(),
-                mlp0_b: d_mlp0_bias.buffer(),
-                mlp2_w: d_m2w.buffer(),
-                mlp2_b: d_mlp2_bias.buffer(),
-                q_rank: d_q.buffer(),
-                log_a: d_temp_log.buffer(),
-                t_bias: d_tb.buffer(),
-                eq_w: d_eq_weight.buffer(),
-                bn_w: d_bn.buffer(),
-                g_w: d_g.buffer(),
-                gh_w: d_gh.buffer(),
+                unary: w.unary.buffer(),
+                child_emb: w.child.buffer(),
+                parent_emb: w.parent.buffer(),
+                mlp0_w: w.m0w.buffer(),
+                mlp0_b: w.m0b.buffer(),
+                mlp2_w: w.m2w.buffer(),
+                mlp2_b: w.m2b.buffer(),
+                q_rank: w.q.buffer(),
+                log_a: w.log_a.buffer(),
+                t_bias: w.tb.buffer(),
+                eq_w: w.eq.buffer(),
+                bn_w: w.bn.buffer(),
+                g_w: w.g.buffer(),
+                gh_w: w.gh.buffer(),
                 depth: DEPTH,
                 candidates: CANDS,
                 proj_rank: PROJ_RANK,
@@ -292,25 +365,57 @@ fn fatbin_tree_scorer_matches_cpu_reference() {
     })
     .expect("lattice graph");
 
-    assert_close(
-        &device.read(&d_out).expect("read out"),
-        &want_scores,
-        "lattice",
+    assert_tree_outputs(
+        device,
+        &d_out,
+        &d_toks,
+        &d_pars,
+        &d_deps,
+        want_scores,
+        want_tree,
     );
-    let got_toks: Vec<u32> = device
-        .read(&d_toks)
-        .expect("toks")
-        .into_iter()
-        .map(|v| u32::try_from(v).expect("u32 tok"))
-        .collect();
-    let got_pars = device.read(&d_pars).expect("pars");
-    let got_deps: Vec<u32> = device
-        .read(&d_deps)
-        .expect("deps")
-        .into_iter()
-        .map(|v| u32::try_from(v).expect("u32 depth"))
-        .collect();
-    assert_eq!(got_toks, want_tree.tokens);
-    assert_eq!(got_pars, want_tree.parents);
-    assert_eq!(got_deps, want_tree.depths);
+}
+
+#[test]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
+fn fatbin_tree_scorer_matches_cpu_reference() {
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let shape = LatticeShape {
+        depth: DEPTH,
+        candidates: CANDS,
+        hidden_input_dim: HIDDEN_IN,
+        proj_rank: PROJ_RANK,
+        mlp_hidden: MLP_HIDDEN,
+        hidden_features: HIDDEN_FEATS,
+    };
+    let f = build_fixture(shape);
+    let ref_weights = LatticeWeights {
+        shape,
+        unary: &f.unary,
+        child: &f.child,
+        parent: &f.parent,
+        w_hidden: &f.w_hidden,
+        m_weight: &f.m_weight,
+        w_mix: &f.w_mix,
+        mlp0_weight: &f.mlp0_w,
+        mlp0_bias: &f.mlp0_b,
+        mlp2_weight: &f.mlp2_w,
+        mlp2_bias: &f.mlp2_b,
+        q_rank: &f.q_rank,
+        log_a: &f.log_a,
+        t_bias: &f.t_bias,
+        eq: &f.eq,
+        bn: &f.bn,
+        g: &f.g,
+        gh: &f.gh,
+    };
+    let want_scores =
+        score_lattice_reference(&ref_weights, &f.ids_u32, &f.lp, f.root_u32, &f.hidden)
+            .expect("ref");
+    let want_tree =
+        build_best_first_tree(&want_scores, &f.ids_u32, f.root_u32, DEPTH, CANDS, BUDGET)
+            .expect("tree");
+
+    let norms = check_norms_and_project(&device, &f);
+    check_lattice_and_tree(&device, &f, norms, &want_scores, &want_tree);
 }
