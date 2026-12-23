@@ -8,6 +8,7 @@ use super::projection_budget::{GEMM_RANK, ProjectionKind};
 use super::resident_gemm::{MeasurementOrder, ResidentGemmKey, ResidentTuningSession};
 use super::search::{self, Protocol, Record};
 use crate::constants::{AUX_KERNEL_TILE, FP8_MMA_MIN_ROWS};
+use crate::device::vendor_fp8::ShapeDefault;
 pub use crate::device::vendor_fp8::{AlgorithmConfig, LibraryIdentity};
 use crate::kernel_source::identity;
 use crate::kernel_source::runtime::f8e4m3fn;
@@ -983,15 +984,22 @@ pub(crate) fn library_choice(
         return Ok(None);
     }
     if let Some(known) = support.known_default(shape) {
-        return Ok(known.map(Choice::Lt));
+        return Ok(library_algorithm(known));
     }
-    let config = warm_default(device, support, input, weight, shape).unwrap_or_else(|error| {
+    let settled = warm_default(device, support, input, weight, shape).unwrap_or_else(|error| {
         tracing::warn!(target: "infer::tuning", ?shape, %error, "FP8 cuBLASLt warmup failed: native kernels remain");
-        None
+        ShapeDefault::Native
     });
-    support.settle_default(shape, config);
-    tracing::debug!(target: "infer::tuning", ?shape, ?config, "FP8 cuBLASLt default");
-    Ok(config.map(Choice::Lt))
+    support.settle_default(shape, settled);
+    tracing::debug!(target: "infer::tuning", ?shape, ?settled, "FP8 cuBLASLt default");
+    Ok(library_algorithm(settled))
+}
+
+const fn library_algorithm(settled: ShapeDefault) -> Option<Choice> {
+    match settled {
+        ShapeDefault::Library(config) => Some(Choice::Lt(config)),
+        ShapeDefault::Native => None,
+    }
 }
 
 fn warm_default(
@@ -1000,7 +1008,7 @@ fn warm_default(
     input: Buffer<'_, Fp8>,
     weight: &Matrix<f8e4m3fn>,
     shape: [usize; GEMM_RANK],
-) -> Result<Option<AlgorithmConfig>> {
+) -> Result<ShapeDefault> {
     let out = device.runtime().zeros::<f32>(shape[0] * shape[1])?;
     let gemm = Gemm {
         input,
@@ -1008,7 +1016,8 @@ fn warm_default(
         output: buffer(&out).map_err(device_error)?,
         extents: shape,
     };
-    support.prepare_default(gemm).map_err(device_error)
+    let config = support.prepare_default(gemm).map_err(device_error)?;
+    Ok(config.map_or(ShapeDefault::Native, ShapeDefault::Library))
 }
 
 /// Resolve every loaded channel weight before its graph capture; failures affect only this weight.

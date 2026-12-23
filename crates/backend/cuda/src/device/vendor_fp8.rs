@@ -747,14 +747,23 @@ fn heuristic_candidates_with_workspace(
 }
 
 /// Descriptor owners must be retained beside all graphs that captured this support.
+/// Kernel a shape uses by default once the library has been asked.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ShapeDefault {
+    /// The library's first usable algorithm.
+    Library(AlgorithmConfig),
+    /// The library offers nothing usable, so the native kernels remain.
+    Native,
+}
+
 pub struct Support {
     device: CudaDevice,
     context: Option<Arc<Context>>,
     prepared: BTreeMap<Shape, Arc<Prepared>>,
     algorithms: BTreeMap<(Shape, AlgorithmConfig), Arc<Prepared>>,
     available: BTreeMap<Shape, Vec<AlgorithmConfig>>,
-    /// The library's first usable algorithm per `[M, N, K]`; `None` keeps the native kernel.
-    defaults: BTreeMap<[usize; 3], Option<AlgorithmConfig>>,
+    /// What each `[M, N, K]` settled on.
+    defaults: BTreeMap<[usize; 3], ShapeDefault>,
     /// The epilogue that applies the channel factors the Lt GEMM leaves at one.
     kernels: Arc<Kernels>,
     /// Lt workspace shared by every captured algorithm, grown to the largest requirement.
@@ -935,12 +944,12 @@ impl Support {
     }
 
     /// The default already settled for `extents`, without touching the device.
-    pub(crate) fn known_default(&self, extents: [usize; 3]) -> Option<Option<AlgorithmConfig>> {
+    pub(crate) fn known_default(&self, extents: [usize; 3]) -> Option<ShapeDefault> {
         self.defaults.get(&extents).copied()
     }
 
     /// Settle `extents` on `choice` for the lifetime of this workspace.
-    pub(crate) fn settle_default(&mut self, extents: [usize; 3], choice: Option<AlgorithmConfig>) {
+    pub(crate) fn settle_default(&mut self, extents: [usize; 3], choice: ShapeDefault) {
         self.defaults.insert(extents, choice);
     }
 
