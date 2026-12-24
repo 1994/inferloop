@@ -39,6 +39,8 @@ const CHUNK_PREPARE_THREADS: u32 = 128;
 const CHUNK_WORD: usize = 8;
 /// Alignment of the sixteen-byte loads the chunk kernels read their rows with.
 const CHUNK_LOAD_ALIGN: u64 = 16;
+/// Operands of the chunk kernels that are read or written in whole words.
+const CHUNK_OPERANDS: usize = 7;
 const CHUNK_SCAN_WARPS: usize = 8;
 const CHUNK_SCAN_THREADS: u32 = 256;
 /// Value-head dimension specialized by the BF16 tensor-core chunk scan kernel.
@@ -259,6 +261,18 @@ fn conv_forward_grid(lanes: usize, channels: usize) -> Result<(u32, u32, u32)> {
         u32_of((channels / CONV_FWD_CHANNELS).div_ceil(CONV_THREADS as usize))?,
         1,
     ))
+}
+
+/// Check that the chunk kernels can read and write every operand in whole words.
+fn chunk_aligned(addresses: [u64; CHUNK_OPERANDS]) -> Result<()> {
+    if addresses
+        .iter()
+        .all(|address| address.is_multiple_of(CHUNK_LOAD_ALIGN))
+    {
+        Ok(())
+    } else {
+        Err(Error::invalid("chunked recurrent operands are misaligned"))
+    }
 }
 
 impl FatbinRecurrent {
@@ -1788,7 +1802,7 @@ impl FatbinRecurrent {
         let _ = keys.require("chunk keys", kh * lanes * dim)?;
         let _ = u.require("chunk u", vh * lanes * dim)?;
         let _ = w.require("chunk w", vh * lanes * dim)?;
-        if [
+        chunk_aligned([
             queries.address(),
             keys.address(),
             qkv.address(),
@@ -1796,12 +1810,7 @@ impl FatbinRecurrent {
             p.address(),
             u.address(),
             output.address(),
-        ]
-        .iter()
-        .any(|address| !address.is_multiple_of(CHUNK_LOAD_ALIGN))
-        {
-            return Err(Error::invalid("chunked recurrent operands are misaligned"));
-        }
+        ])?;
         let _ = p.require("chunk p", vh * lanes * chunk)?;
         let _ = cumulative.require("chunk cumulative", vh * lanes)?;
         let _ = qkv.require("chunk qkv", lanes * (2 * kh + vh) * dim)?;
