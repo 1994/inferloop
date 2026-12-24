@@ -1428,6 +1428,7 @@ fn resolve_prompt_geometry(
             graph,
             quantized_recurrent,
             profile.arena_budget_bytes(),
+            draft.is_some(),
             weights,
         )?;
         geometry_phase.finish();
@@ -1470,6 +1471,7 @@ fn select_prompt_width(
     graph: &DataflowGraph,
     quantized_recurrent: bool,
     arena_budget: u64,
+    draft_prompts: bool,
     weights: &mut ProgramWeights,
 ) -> Result<()> {
     let recurrent_limit = if quantized_recurrent {
@@ -1500,9 +1502,10 @@ fn select_prompt_width(
             MAX_PREFILL_LANES,
         ];
         for wide in rungs.into_iter().filter(|&wide| wide > selected) {
-            // Target and draft retain separate prompt workspaces. Keep the automatic
-            // fast pair on the joint 1024-row rung so long private states remain fundable.
-            if weights.batch_width > 1
+            // A draft that prefills the prompt itself retains its own prompt workspace beside the
+            // target's. Keep that pair on the joint 1024-row rung so long private states remain
+            // fundable; a block draft reads the target's taps and owns no prompt graph.
+            if draft_prompts
                 && weights.attention_profile.is_bf16()
                 && wide > WIDER_PREFILL_LANES
             {
