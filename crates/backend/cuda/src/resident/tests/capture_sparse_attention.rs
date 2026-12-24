@@ -158,6 +158,7 @@ fn plan_for(rule: usize, rows: usize) -> SparseAttentionPlan {
     SparseAttentionPlan {
         rule,
         rows,
+        groups: 1,
         query_heads: QUERY_HEADS,
         kv_heads: KV_HEADS,
         head_dim: HEAD_DIM,

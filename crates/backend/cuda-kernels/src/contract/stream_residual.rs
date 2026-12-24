@@ -55,6 +55,10 @@ pub struct SparseAttentionPlan {
     pub rule: usize,
     /// Query lanes in this capture.
     pub rows: usize,
+    /// Sequences the rows belong to, `rows / groups` consecutive ones each. A sequence has its own
+    /// row of the page table and its own raw key ring; all share the KV cache and the key pool.
+    /// Contiguous prefill serves one.
+    pub groups: usize,
     /// Main attention query heads.
     pub query_heads: usize,
     /// Main attention KV heads.
@@ -128,7 +132,29 @@ pub struct SparseAttentionBuffers<'a> {
     pub flashinfer_qsa: Option<SparseQsaScratch<'a>>,
 }
 
+impl SparseAttentionPlan {
+    /// Consecutive rows of one sequence.
+    #[must_use]
+    pub const fn group_rows(&self) -> usize {
+        self.rows / self.groups
+    }
+
+    /// Whether the rows split evenly into sequences the row rule can address.
+    #[must_use]
+    pub const fn groups_rows(&self) -> bool {
+        self.groups > 0
+            && self.rows.is_multiple_of(self.groups)
+            && (self.rule == 0 || self.groups == 1)
+    }
+}
+
 impl SparseAttentionBuffers<'_> {
+    /// Pages one sequence's row of the table holds.
+    #[must_use]
+    pub const fn table_width(&self, plan: &SparseAttentionPlan) -> usize {
+        self.table.len() / plan.groups
+    }
+
     /// Whether `plan` attends through Tensor-Core QSA: scratch is bound, the head geometry and
     /// KV format are the ones the kernel serves, and the cache holds whole KV blocks, since the
     /// kernel addresses complete pages only. Any other step attends through the SIMT kernels.

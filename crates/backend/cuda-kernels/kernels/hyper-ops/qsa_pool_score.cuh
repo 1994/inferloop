@@ -3,7 +3,8 @@
 
 extern "C" {
 
-// Update raw indexer key ring and materialize BF16 pooled+RMSNorm+RoPE block keys.
+// Update raw indexer key ring and materialize BF16 pooled+RMSNorm+RoPE block keys. Each run of
+// `group_rows` rows is one sequence, with its own ring and page-table row.
 __global__ void qsa_update_kpool(
     float* __restrict__ k_raw_ring,
     uint16_t* __restrict__ k_pool,
@@ -20,7 +21,9 @@ __global__ void qsa_update_kpool(
     int rotary_dim,
     float rope_theta,
     float norm_eps,
-    float norm_offset) {
+    float norm_offset,
+    int group_rows,
+    int table_width) {
     await_predecessor();
     __shared__ float s_vec[QSA_MAX_IDX_DIM];
     __shared__ float s_red[MAX_WARPS];
@@ -78,6 +81,9 @@ __global__ void qsa_update_kpool(
         if (row >= rows) {
             return;
         }
+        const int group = row / group_rows;
+        table += static_cast<int64_t>(group) * table_width;
+        k_raw_ring += static_cast<int64_t>(group) * (QSA_RAW_RING_MASK + 1) * idx_dim;
         const int pos = qsa_row_position(metadata, 0, row);
         if (pos < 0) {
             return;
@@ -88,7 +94,7 @@ __global__ void qsa_update_kpool(
             for (int d = tid; d < idx_dim; d += static_cast<int>(blockDim.x)) {
                 ring_dst[d] = src[d];
             }
-            if (rows > 1) {
+            if (group_rows > 1) {
                 return;
             }
             __syncthreads();
@@ -152,12 +158,15 @@ __global__ void qsa_score_topk(
     int idx_dim,
     int compress,
     int top_blocks,
-    int kv_block) {
+    int kv_block,
+    int group_rows,
+    int table_width) {
     await_predecessor();
     const int row = static_cast<int>(blockIdx.x);
     if (row >= rows) {
         return;
     }
+    table += static_cast<int64_t>(row / group_rows) * table_width;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid / WARP;
     const int lane = tid % WARP;

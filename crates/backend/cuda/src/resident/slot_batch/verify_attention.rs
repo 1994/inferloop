@@ -1,5 +1,5 @@
 //! One KV read serves the three verification candidates of each pool slot.
-use super::recurrent::row_buffer;
+use super::{recurrent::row_buffer, sparse::shared_index};
 use crate::constants::{KV_BLOCK_TOKENS, METADATA_FIELDS};
 use crate::kernel_source::runtime::Allocation;
 use crate::resident::{
@@ -22,19 +22,6 @@ use infer_cuda_kernels::contract::{
     VerifyDecodeBuffers,
 };
 use infer_ir::{TensorNode, TensorOp};
-
-type WidenedSparse<'a> = (
-    Buffer<'a, f32>,
-    Buffer<'a, f32>,
-    Buffer<'a, f32>,
-    Buffer<'a, f32>,
-    Buffer<'a, f32>,
-    Option<Buffer<'a, Bf16>>,
-);
-
-fn slice_buf(buf: Buffer<'_, f32>, slot: usize, stride: usize) -> Result<Buffer<'_, f32>> {
-    buf.slice(slot * stride..(slot + 1) * stride).map_err(error)
-}
 
 impl BatchBuilder<'_> {
     /// How this attention node lowers across `verify` candidates of each slot.
@@ -79,7 +66,7 @@ impl BatchBuilder<'_> {
         (scope, node, arena): (&Recording<'_>, &TensorNode, &mut ActivationArena),
         (states, caches): (&mut [States], &mut [NarrowCaches]),
         (metadata, metadata_owner): (&[Allocation<i32>], &Allocation<i32>),
-        verify: usize,
+        (verify, roots): (usize, &States),
     ) -> Result<bool> {
         if matches!(
             node.op,
@@ -88,13 +75,12 @@ impl BatchBuilder<'_> {
                 ..
             }
         ) {
-            self.record_slot_verify_sparse_attention(
-                scope,
-                node,
-                arena,
+            let index = shared_index(node, (states, caches), roots);
+            self.record_slots_sparse(
+                (scope, node, arena),
                 (states, caches),
                 (metadata, metadata_owner),
-                verify,
+                (verify, index),
             )?;
             return Ok(true);
         }
@@ -109,271 +95,6 @@ impl BatchBuilder<'_> {
             return Ok(true);
         }
         self.record_lanes_attention(scope, node, arena, caches, (metadata_owner, verify))
-    }
-
-    /// Batch all `verify` candidate lanes of each slot into one `sparse_attention` launch that
-    /// scores every candidate lane in parallel. Slots replay one after another on the stream, so
-    /// they share the selected-block lists and the Tensor-Core QSA scratch.
-    fn record_slot_verify_sparse_attention(
-        &mut self,
-        scope: &Recording<'_>,
-        node: &TensorNode,
-        arena: &mut ActivationArena,
-        (states, caches): (&mut [States], &mut [NarrowCaches]),
-        (metadata, metadata_owner): (&[Allocation<i32>], &Allocation<i32>),
-        verify: usize,
-    ) -> Result<()> {
-        let plan = sparse_plan(&node.op, 0, verify)?;
-        let kv_id = *node
-            .states
-            .first()
-            .ok_or_else(|| error("missing KV state binding"))?;
-        let sparse_id = *node
-            .states
-            .get(1)
-            .ok_or_else(|| error("missing sparse-index state binding"))?;
-        let slots = states.len();
-        if slots == 0 || metadata.len() != slots * verify {
-            return Err(error("sparse verify lane geometry"));
-        }
-        self.append_verify_sparse_kv(
-            scope,
-            node,
-            arena,
-            (states, caches),
-            (metadata, metadata_owner),
-            (kv_id, plan.kv_heads, verify),
-        )?;
-        let bf16 = arena.activation_bf16(node.outputs[0]).is_ok();
-        let meta_all = buffer(metadata_owner)?;
-        let (selected_blocks, selected_counts, flashinfer_qsa) =
-            self.attention.sparse_scratch(verify, plan.top_blocks)?;
-        let strides = (
-            verify * plan.query_heads * plan.head_dim,
-            verify * plan.idx_heads * plan.idx_dim,
-            verify * plan.idx_dim,
-            verify * METADATA_FIELDS,
-        );
-        let (out_all, query_all, index_queries, raw_index_keys, k_norm_weight, out_bf16) = if bf16 {
-            self.widen_verify_sparse_inputs(scope, node, arena)?
-        } else {
-            let k_norm_weight = match self.weights.constants.get(&node.inputs[5]) {
-                Some(c) => buffer(c)?,
-                None => arena.activation(node.inputs[5]).map_err(error)?,
-            };
-            (
-                arena.activation(node.outputs[0]).map_err(error)?,
-                arena.activation(node.inputs[0]).map_err(error)?,
-                arena.activation(node.inputs[3]).map_err(error)?,
-                arena.activation(node.inputs[4]).map_err(error)?,
-                k_norm_weight,
-                None,
-            )
-        };
-        for slot in 0..slots {
-            let [k_raw_ring, k_pool] = states[slot]
-                .get(&sparse_id)
-                .ok_or_else(|| error("missing slot sparse-index state"))?
-                .as_slice()
-            else {
-                return Err(error("slot sparse-index state layout"));
-            };
-            let cache = self.slot_kv_cache(
-                &states[slot],
-                &caches[slot],
-                kv_id,
-                (plan.kv_heads, plan.head_dim),
-            )?;
-            let buffers = SparseAttentionBuffers {
-                out: slice_buf(out_all, slot, strides.0)?,
-                query: slice_buf(query_all, slot, strides.0)?,
-                cache,
-                q_idx: slice_buf(index_queries, slot, strides.1)?,
-                k_idx_raw: slice_buf(raw_index_keys, slot, strides.2)?,
-                k_norm_weight,
-                k_raw_ring: buffer(k_raw_ring.f32()?)?,
-                k_pool: buffer(k_pool.bf16()?)?,
-                selected_blocks: buffer(selected_blocks)?,
-                selected_counts: buffer(selected_counts)?,
-                metadata: meta_all
-                    .slice(slot * strides.3..(slot + 1) * strides.3)
-                    .map_err(error)?,
-                table: buffer(&self.tables[slot])?,
-                flashinfer_qsa,
-            };
-            self.weights
-                .kernels
-                .stream_residual
-                .sparse_attention(scope, plan, buffers)
-                .map_err(error)?;
-        }
-        if let Some(target) = out_bf16 {
-            self.weights
-                .kernels
-                .projection
-                .narrow_bf16(scope, target, out_all)
-                .map_err(error)?;
-        }
-        Ok(())
-    }
-
-    fn widen_verify_sparse_inputs<'a>(
-        &'a self,
-        scope: &Recording<'_>,
-        node: &TensorNode,
-        arena: &'a ActivationArena,
-    ) -> Result<WidenedSparse<'a>> {
-        let out_bf16 = arena.activation_bf16(node.outputs[0]).map_err(error)?;
-        let query_bf16 = arena.activation_bf16(node.inputs[0]).map_err(error)?;
-        let q_idx_bf16 = arena.activation_bf16(node.inputs[3]).map_err(error)?;
-        let k_idx_bf16 = arena.activation_bf16(node.inputs[4]).map_err(error)?;
-        let norm_bf16 = if self.weights.constants.contains_key(&node.inputs[5]) {
-            None
-        } else {
-            Some(arena.activation_bf16(node.inputs[5]).map_err(error)?)
-        };
-        let norm_len = norm_bf16.map_or(0, Buffer::len);
-        let [out_f32, query_f32, q_idx_f32, k_idx_f32, norm_f32] = arena.bridge_slices([
-            out_bf16.len(),
-            query_bf16.len(),
-            q_idx_bf16.len(),
-            k_idx_bf16.len(),
-            norm_len,
-        ])?;
-        let state_kernels = &self.weights.kernels.state;
-        state_kernels
-            .widen_bf16(scope, query_f32, query_bf16)
-            .map_err(error)?;
-        state_kernels
-            .widen_bf16(scope, q_idx_f32, q_idx_bf16)
-            .map_err(error)?;
-        state_kernels
-            .widen_bf16(scope, k_idx_f32, k_idx_bf16)
-            .map_err(error)?;
-        let k_norm_weight = if let Some(buf) = norm_bf16 {
-            state_kernels
-                .widen_bf16(scope, norm_f32, buf)
-                .map_err(error)?;
-            norm_f32
-        } else {
-            buffer(&self.weights.constants[&node.inputs[5]])?
-        };
-        Ok((
-            out_f32,
-            query_f32,
-            q_idx_f32,
-            k_idx_f32,
-            k_norm_weight,
-            Some(out_bf16),
-        ))
-    }
-
-    fn slot_kv_cache<'a>(
-        &self,
-        slot_state: &'a States,
-        slot_cache: &'a NarrowCaches,
-        kv_id: TensorId,
-        (kv_heads, head_dim): (usize, usize),
-    ) -> Result<KvCache<'a>> {
-        if let Some(narrow) = slot_cache.get(&kv_id) {
-            return Ok(narrow.cache(self.weights.kv_scales[&kv_id]));
-        }
-        let kv_state = slot_state
-            .get(&kv_id)
-            .ok_or_else(|| error("missing slot F32 KV state"))?;
-        let [keys, values] = kv_state.as_slice() else {
-            return Err(error("slot F32 KV layout"));
-        };
-        kv_cache((keys, values), kv_heads, head_dim, [1.0, 1.0])
-    }
-
-    fn append_verify_sparse_kv(
-        &mut self,
-        scope: &Recording<'_>,
-        node: &TensorNode,
-        arena: &mut ActivationArena,
-        (states, caches): (&mut [States], &mut [NarrowCaches]),
-        (metadata, metadata_owner): (&[Allocation<i32>], &Allocation<i32>),
-        (kv_id, kv_heads, verify): (TensorId, usize, usize),
-    ) -> Result<()> {
-        if let Some(table) = self.table_root
-            && let Some(scales) = self.weights.kv_scales.get(&kv_id).copied()
-            && let Some((first, rest)) = caches.split_first()
-            && let Some(shared) = first.get(&kv_id)
-            && rest.iter().all(|slot| {
-                slot.get(&kv_id)
-                    .is_some_and(|cache| cache.same_memory(shared))
-            })
-        {
-            let cache: KvCache<'_> = shared.cache(scales);
-            let plan = LanesAppendPlan {
-                kv_heads,
-                lanes: metadata.len(),
-                per_lane: false,
-                table_rows: table.rows,
-                table_group: verify,
-            };
-            let bf16 = arena
-                .slot(node.inputs[1])
-                .ok()
-                .and_then(|slot| arena.memory(slot).ok())
-                .is_some_and(|memory| memory.dtype() == ActivationDtype::Bf16);
-            if bf16 {
-                return self
-                    .weights
-                    .kernels
-                    .attention
-                    .append_lanes_bf16(
-                        scope,
-                        plan,
-                        AppendBf16Buffers {
-                            cache,
-                            keys: arena.activation_bf16(node.inputs[1]).map_err(error)?,
-                            values: arena.activation_bf16(node.inputs[2]).map_err(error)?,
-                            metadata: buffer(metadata_owner)?,
-                            table: table.buffer,
-                        },
-                    )
-                    .map_err(error);
-            }
-            return self
-                .weights
-                .kernels
-                .attention
-                .append_lanes(
-                    scope,
-                    plan,
-                    AppendBuffers {
-                        cache,
-                        keys: arena.activation(node.inputs[1]).map_err(error)?,
-                        values: arena.activation(node.inputs[2]).map_err(error)?,
-                        metadata: buffer(metadata_owner)?,
-                        table: table.buffer,
-                    },
-                )
-                .map_err(error);
-        }
-        for (lane, meta) in metadata.iter().enumerate() {
-            let slot = lane / verify;
-            Capture {
-                device: self.device,
-                scope,
-                arena,
-                weights: self.weights,
-                nvfp4: self.nvfp4,
-                attention: self.attention,
-                states: &mut states[slot],
-                fp8_states: &mut caches[slot],
-                metadata: buffer(meta)?,
-                table: buffer(&self.tables[slot])?,
-                external: buffer(&self.lane_external[lane])?,
-                capacity: self.capacity,
-                fusion: &mut self.lane_fusion[lane],
-                mode: CaptureMode::Row(lane),
-            }
-            .record_attention_append(node)?;
-        }
-        Ok(())
     }
 
     /// Append all candidates before attending; per-lane metadata still enforces causality.
