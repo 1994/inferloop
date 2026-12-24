@@ -6,7 +6,7 @@
 //! against other kernel binaries never matches, while a change to an unrelated fatbin keeps it.
 //! Without `fatbin`, each reports unsupported.
 use super::runtime::{DType, Device};
-use crate::contract::{Fp4ScalePlan, GEMM_RANK, GreedyPlan, RECURRENT_RANK};
+use crate::contract::{GEMM_RANK, GreedyPlan, RECURRENT_RANK};
 use infer_core::{Error, Result};
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 use sha2::{Digest, Sha256};
