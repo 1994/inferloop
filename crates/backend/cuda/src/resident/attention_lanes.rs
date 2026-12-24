@@ -54,7 +54,7 @@ fn partial_rows(
     let per_lane =
         lanes_scratch_groups(heads, kv_heads, multiprocessors, lanes)?.checked_mul(GROUPED_ROWS)?;
     let group = heads / kv_heads;
-    let stacked = if table_group > 1 && stacked_mma_shape(table_group * group, dim) {
+    let stacked = if stacked_mma_shape(table_group * group, dim) {
         stacked_scratch_groups(kv_heads, multiprocessors, slots)?
             .checked_mul(table_group)?
             .checked_mul(group)?
@@ -367,8 +367,10 @@ impl BatchBuilder<'_> {
             block: KV_BLOCK_TOKENS,
         };
         let attention = &self.weights.kernels.attention;
-        let stacked =
-            attention.stacks_lanes(&decode, table_group, per_lane, cache.buffers.encoding());
+        // The stacked kernel rounds queries to BF16. Candidates of one sequence always share its
+        // pages through it; a lane of its own takes it only under a profile that rounds anyway.
+        let stacked = (table_group > 1 || self.weights.attention_profile.is_bf16())
+            && attention.stacks_lanes(&decode, table_group, per_lane, cache.buffers.encoding());
         let (work, parts, rows) = self
             .lanes_attention
             .as_deref()
@@ -409,6 +411,7 @@ impl BatchBuilder<'_> {
             per_lane,
             table_rows,
             table_group,
+            stacked,
         };
         let partials = partials(work, rows, head_dim)?;
         let decode_bf16 = arena.activation_bf16(node.outputs[0]).is_ok();

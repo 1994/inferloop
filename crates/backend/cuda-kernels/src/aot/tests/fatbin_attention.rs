@@ -507,6 +507,7 @@ fn verify_decode_lanes(
                 per_lane: false,
                 table_rows: 1,
                 table_group: 2,
+                stacked: false,
             },
             Partials {
                 numerator: lane_num.buffer(),
@@ -1266,6 +1267,7 @@ fn lanes_bf16_verify_gqa4_dim256_matches_scalar_reference() {
                 per_lane: false,
                 table_rows: SLOTS,
                 table_group: VERIFY_LANES,
+                stacked: false,
             },
             Partials {
                 numerator: lane_num.buffer(),
