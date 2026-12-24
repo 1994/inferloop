@@ -51,7 +51,7 @@ fn text_assets_use_the_selected_provider_generation_policy() {
                 return Err(Error::invalid("wrong configuration"));
             }
             Ok(GenerationPolicy {
-                enable_thinking: true,
+                enable_thinking: Some(true),
                 non_thinking: Some(GenerationPreset {
                     temperature: Some(0.4),
                     top_p: Some(0.75),
@@ -84,7 +84,7 @@ fn text_assets_use_the_selected_provider_generation_policy() {
         .generation
         .resolve(&SamplingOverrides::default())
         .unwrap();
-    assert!(default.enable_thinking);
+    assert!(default.enable_thinking == Some(true));
     assert_eq!(default.sampling.temperature, 0.9);
     let direct = assets
         .generation
@@ -101,11 +101,12 @@ fn text_assets_use_the_selected_provider_generation_policy() {
     assert_eq!(direct.sources["top_p"], "request override");
     let generic = open_text_assets(&root, 128).unwrap();
     assert!(
-        !generic
+        generic
             .generation
             .resolve(&SamplingOverrides::default())
             .unwrap()
             .enable_thinking
+            .is_none()
     );
     remove_dir_all(root).unwrap();
 }

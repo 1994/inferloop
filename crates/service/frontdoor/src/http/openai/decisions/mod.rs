@@ -141,7 +141,7 @@ struct Read {
 const fn reading() -> ChatOptions {
     ChatOptions {
         add_generation_prompt: true,
-        enable_thinking: false,
+        enable_thinking: Some(false),
         tools: None,
     }
 }

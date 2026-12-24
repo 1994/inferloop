@@ -211,7 +211,7 @@ fn official_qwen_text_parity_when_assets_are_supplied() {
     for case in golden["cases"].as_array().unwrap() {
         let messages: Vec<ChatMessage> = serde_json::from_value(case["messages"].clone()).unwrap();
         let options = ChatOptions {
-            enable_thinking: case["enable_thinking"].as_bool().unwrap(),
+            enable_thinking: case["enable_thinking"].as_bool(),
             ..Default::default()
         };
         let rendered = assets.render_chat(&messages, &options).unwrap();
@@ -428,7 +428,7 @@ fn qwen3_hybrid_generation_resolves_the_mode_and_request_overrides() {
     .unwrap();
     let defaults = open_generation_defaults(&root).unwrap();
     let thinking = defaults.resolve(&SamplingOverrides::default()).unwrap();
-    assert!(thinking.enable_thinking);
+    assert!(thinking.enable_thinking == Some(true));
     assert_eq!(thinking.sampling.temperature, 0.6);
     assert_eq!(thinking.sampling.top_p, 0.95);
     assert_eq!(thinking.sampling.top_k, Some(20));
@@ -459,7 +459,7 @@ fn qwen3_hybrid_generation_resolves_the_mode_and_request_overrides() {
         .unwrap()
         .resolve(&SamplingOverrides::default())
         .unwrap();
-    assert!(fallback.enable_thinking);
+    assert!(fallback.enable_thinking == Some(true));
     assert_eq!(fallback.sampling.temperature, 0.6);
     assert_eq!(fallback.sampling.top_p, 0.95);
     assert_eq!(fallback.sampling.top_k, Some(20));
@@ -497,7 +497,7 @@ fn qwen3_hybrid_generation_resolves_the_mode_and_request_overrides() {
             ..Default::default()
         })
         .unwrap();
-    assert!(!other.enable_thinking);
+    assert_eq!(other.enable_thinking, Some(false));
     assert_eq!(other.sampling.temperature, 0.55);
     assert_eq!(other.sampling.top_p, 0.93);
     remove_dir_all(root).unwrap();
@@ -519,7 +519,7 @@ fn qwen38_fallback_respects_package_values_and_explicit_greedy() {
     .unwrap();
     let defaults = open_generation_defaults(&root).unwrap();
     let thinking = defaults.resolve(&SamplingOverrides::default()).unwrap();
-    assert!(thinking.enable_thinking);
+    assert!(thinking.enable_thinking == Some(true));
     assert_eq!(thinking.sampling.temperature, 1.3);
     assert_eq!(thinking.sampling.top_k, None);
     assert_eq!(thinking.sampling.top_p, 0.95);
@@ -563,6 +563,45 @@ const REASONING_TEMPLATE: &str = r#"{%- set ns = namespace(last_query_index=mess
 {%- if loop.index0 > ns.last_query_index %}{{- '<|im_start|>assistant\n<think>\n' + reasoning_content|trim + '\n</think>\n\n' + message.content + '<|im_end|>\n' }}
 {%- else %}{{- '<|im_start|>assistant\n' + message.content + '<|im_end|>\n' }}{%- endif %}
 {%- else %}{{- '<|im_start|>' + message.role + '\n' + message.content + '<|im_end|>\n' }}{%- endif %}{%- endfor %}"#;
+
+/// The part of the shipped Qwen4 template that picks a mode: thinking unless told otherwise. The
+/// last line tests the variable the way templates without a `default` filter do.
+const ADAPTIVE_TEMPLATE: &str = r#"{%- set mode = enable_thinking | default(none) %}
+{%- if mode is none %}{{- 'adaptive' }}{%- elif mode %}{{- 'on' }}{%- else %}{{- 'off' }}{%- endif %}
+{%- if enable_thinking %}{{- '+' }}{%- endif %}"#;
+
+#[test]
+fn a_mode_nobody_chose_is_left_to_the_chat_template() {
+    let fixture =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen-hybrid-tiny");
+    let package = temp();
+    for file in ["tokenizer.json", "tokenizer_config.json", "config.json"] {
+        write(package.join(file), read(fixture.join(file)).unwrap()).unwrap();
+    }
+    write(package.join("chat_template.jinja"), ADAPTIVE_TEMPLATE).unwrap();
+    let assets = open_text_assets(&package, 4096).unwrap();
+    for (request, expected) in [
+        (None, "adaptive"),
+        (Some(true), "on+"),
+        (Some(false), "off"),
+    ] {
+        let resolved = assets
+            .resolve_chat_generation(&SamplingOverrides {
+                enable_thinking: request,
+                ..Default::default()
+            })
+            .unwrap();
+        let options = ChatOptions {
+            enable_thinking: resolved.enable_thinking,
+            ..Default::default()
+        };
+        let rendered = assets
+            .render_chat(&[ChatMessage::new("user", "hi")], &options)
+            .unwrap();
+        assert_eq!(rendered, expected, "{request:?}");
+    }
+    remove_dir_all(package).unwrap();
+}
 
 #[test]
 fn replayed_reasoning_reaches_a_template_that_keeps_it() {

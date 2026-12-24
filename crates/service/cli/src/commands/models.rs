@@ -188,7 +188,7 @@ pub fn tokenize(options: TokenizeOptions) -> Result<()> {
         let rendered = assets.render_chat(
             &messages,
             &infer_model_input::ChatOptions {
-                enable_thinking,
+                enable_thinking: enable_thinking.then_some(true),
                 ..Default::default()
             },
         )?;
