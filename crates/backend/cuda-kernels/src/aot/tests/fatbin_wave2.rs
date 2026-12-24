@@ -1247,7 +1247,7 @@ fn draft_top_candidates_match_a_host_sort_with_ties_and_a_short_tail() {
     .expect("draft top");
     let values = device.read(&d_unary).expect("read unary");
     let ids = device.read(&d_candidates).expect("read candidates");
-    for (row, logits) in logits.chunks_exact(VOCAB).enumerate() {
+    for (row, logits) in logits.as_chunks::<VOCAB>().0.iter().enumerate() {
         let (want_values, want_ids) = host_top(logits, TOP_K);
         let range = row * TOP_K..(row + 1) * TOP_K;
         assert_eq!(&ids[range.clone()], &want_ids[..], "row {row}");
