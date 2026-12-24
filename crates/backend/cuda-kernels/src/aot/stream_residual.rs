@@ -14,6 +14,7 @@ use crate::contract::recording::Recording;
 use crate::contract::stream_residual::{
     QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM, QSA_MAX_TOP_BLOCKS, QSA_RAW_RING_SLOTS,
     SparseAttentionBuffers, SparseAttentionPlan, SparseQsaScratch, StreamResidualOps, StreamShape,
+    qsa_splits,
 };
 use infer_core::{Error, Result};
 use std::collections::BTreeMap;
@@ -696,13 +697,10 @@ fn validate_qsa_plan(
     // serves every sparse layer, including those the SIMT kernels attend.
     if buffers.tensor_core_qsa(&plan)
         && let Some(qsa) = &buffers.flashinfer_qsa
-        && (qsa.max_splits < 2
-            || qsa.topk_tokens < plan.top_blocks * plan.compress_ratio + plan.compress_ratio
+        && (qsa.topk_tokens < plan.top_blocks * plan.compress_ratio + plan.compress_ratio
             || qsa.q_bf16.len() < q_len
             || qsa.indices.len() < plan.rows * (qsa.topk_tokens + 1)
-            || qsa.token_to_req.len() < plan.rows
-            || qsa.partial_out.len() < qsa.max_splits * q_len
-            || qsa.partial_lse.len() < qsa.max_splits * plan.rows * plan.query_heads)
+            || qsa.token_to_req.len() < plan.rows)
     {
         return Err(Error::invalid("FlashInfer QSA scratch lengths disagree"));
     }
@@ -952,11 +950,11 @@ fn record_flashinfer_qsa(
         }
     };
     let num_tiles = qsa.topk_tokens.div_ceil(tile_tokens).max(1);
-    let target_ctas = entries.multiprocessors.saturating_mul(2).max(2);
-    let base_ctas = (plan.rows * plan.kv_heads).max(1);
-    let num_splits = target_ctas
-        .div_ceil(base_ctas)
-        .clamp(2, qsa.max_splits.min(num_tiles.max(2)));
+    let num_splits =
+        qsa_splits(entries.multiprocessors, plan.rows, plan.kv_heads).min(num_tiles.max(2));
+    if !qsa.holds(&plan, num_splits) {
+        return Err(Error::invalid("FlashInfer QSA partials are too small"));
+    }
     LaunchSpec::new(
         Arc::clone(&entries.prepare),
         (u32_of(plan.rows)?, 1, 1),

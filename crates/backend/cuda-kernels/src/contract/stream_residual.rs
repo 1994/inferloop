@@ -16,6 +16,34 @@ pub const QSA_MAX_TOP_BLOCKS: usize = 512;
 pub const QSA_MAX_HEAD_DIM: usize = 256;
 /// Maximum KV splits used by `FlashInfer` QSA sparse paged attention (`>= 2` skips output gate).
 pub const QSA_MAX_SPLITS: usize = 16;
+/// Fewest KV splits of a `FlashInfer` QSA launch.
+const QSA_MIN_SPLITS: usize = 2;
+/// Blocks a QSA launch aims to give each multiprocessor.
+const QSA_BLOCKS_PER_SM: usize = 2;
+
+/// KV splits of a Tensor-Core QSA launch over `rows`: narrow launches split the KV so that they
+/// still fill the device.
+#[must_use]
+pub fn qsa_splits(multiprocessors: usize, rows: usize, kv_heads: usize) -> usize {
+    multiprocessors
+        .saturating_mul(QSA_BLOCKS_PER_SM)
+        .div_ceil(rows.saturating_mul(kv_heads).max(1))
+        .clamp(QSA_MIN_SPLITS, QSA_MAX_SPLITS)
+}
+
+/// Row partials that hold every launch of at most `rows` rows, `rows * qsa_splits` of the
+/// largest one.
+#[must_use]
+pub fn qsa_partial_rows(multiprocessors: usize, rows: usize, kv_heads: usize) -> usize {
+    let filling = multiprocessors
+        .saturating_mul(QSA_BLOCKS_PER_SM)
+        .div_ceil(kv_heads.max(1))
+        .saturating_add(rows);
+    filling
+        .max(rows.saturating_mul(QSA_MIN_SPLITS))
+        .min(rows.saturating_mul(QSA_MAX_SPLITS))
+}
+
 /// `i32` fields of one sparse attention metadata record: a row's own record under rule 0 (its
 /// position in field 2), the single contiguous-run record under rule 1.
 pub const QSA_METADATA_FIELDS: usize = 4;
@@ -66,7 +94,18 @@ pub struct SparseQsaScratch<'a> {
     pub partial_out: Buffer<'a, f32>,
     pub partial_lse: Buffer<'a, f32>,
     pub topk_tokens: usize,
-    pub max_splits: usize,
+}
+
+impl SparseQsaScratch<'_> {
+    /// Whether the partials hold `splits` splits of a launch of `plan`.
+    #[must_use]
+    pub const fn holds(&self, plan: &SparseAttentionPlan, splits: usize) -> bool {
+        let heads = splits
+            .saturating_mul(plan.rows)
+            .saturating_mul(plan.query_heads);
+        self.partial_lse.len() >= heads
+            && self.partial_out.len() >= heads.saturating_mul(plan.head_dim)
+    }
 }
 
 /// Device buffers bound to one block-pooled sparse attention step.

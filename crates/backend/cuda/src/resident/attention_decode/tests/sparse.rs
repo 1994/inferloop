@@ -1,5 +1,6 @@
 //! Pricing of the sparse attention scratch.
 use super::super::sparse_scratch_bytes;
+use crate::device::DeviceProfile;
 use infer_core::{OpId, Result};
 use infer_ir::{DataflowGraph, SparseAttention, TensorNode, TensorOp};
 
@@ -37,18 +38,37 @@ fn sparse_graph() -> Result<DataflowGraph> {
     Ok(graph)
 }
 
+fn four_sm_device() -> DeviceProfile {
+    DeviceProfile {
+        name: "fixture".into(),
+        architecture: "sm_120".into(),
+        multiprocessors: 4,
+        total_memory_bytes: 0,
+        memory_clock_khz: 0,
+        memory_bus_width_bits: 0,
+        l2_cache_bytes: 0,
+    }
+}
+
 #[test]
 fn sparse_scratch_is_priced_for_every_prompt_row() -> Result<()> {
-    let graph = sparse_graph()?;
-    // Two rows: selected blocks and counts, queries, indices, request ids, then the partials of
-    // 16 splits.
-    let selection = (2 * 2 + 2) * 4;
-    let queries = 2 * 256 * 2;
-    let indices = 2 * (2 * 32 + 32 + 1) * 4 + 2 * 4;
-    let partials = 16 * 2 * (256 + 1) * 4;
-    let two = sparse_scratch_bytes(&graph, 2)?;
-    assert_eq!(two, selection + queries + indices + partials);
-    assert_eq!(sparse_scratch_bytes(&graph, 2048)?, two * 1024);
-    assert_eq!(sparse_scratch_bytes(&DataflowGraph::default(), 2048)?, 0);
+    let (graph, profile) = (sparse_graph()?, four_sm_device());
+    // Selected blocks and counts, queries, indices with their count, and request ids of a row.
+    let row = (2 + 1) * 4 + 256 * 2 + (2 * 32 + 32 + 1) * 4 + 4;
+    // Split partials: eight blocks fill the device, so two rows keep ten partial rows, and a
+    // wide prompt keeps two splits of each row.
+    let partial = (256 + 1) * 4;
+    assert_eq!(
+        sparse_scratch_bytes(&graph, 2, &profile)?,
+        2 * row + 10 * partial
+    );
+    assert_eq!(
+        sparse_scratch_bytes(&graph, 2048, &profile)?,
+        2048 * (row + 2 * partial)
+    );
+    assert_eq!(
+        sparse_scratch_bytes(&DataflowGraph::default(), 2048, &profile)?,
+        0
+    );
     Ok(())
 }
