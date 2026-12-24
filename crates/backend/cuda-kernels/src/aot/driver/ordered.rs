@@ -341,6 +341,13 @@ impl Device {
         Ok(reserved.saturating_sub(self.session.pool_bytes(POOL_USED)?))
     }
 
+    /// Wait for every bulk copy queued so far.
+    /// # Errors
+    /// Returns device failures.
+    pub(crate) fn synchronize_bulk(&self) -> Result<()> {
+        self.session.synchronize_bulk()
+    }
+
     /// Queue a copy of `bytes` bytes at `start` in `source` to `offset` in `host`, after all work
     /// queued so far. Both may be dropped at once: `host` waits for its copies and `source` is
     /// freed behind this one. Later writes to a stream-ordered `source` that is kept instead are
