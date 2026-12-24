@@ -433,7 +433,7 @@ pub const STACKED_MMA_ROWS: usize = 96;
 pub const STACKED_MMA_HEAD_DIMS: [usize; 2] = [128, 256];
 
 /// Head width from which the stacked kernels stage 16 keys per tile instead of 32.
-const STACKED_MMA_WIDE_DIM: usize = 256;
+pub const STACKED_MMA_WIDE_DIM: usize = 256;
 /// Keys per K/V tile below [`STACKED_MMA_WIDE_DIM`].
 const STACKED_MMA_NARROW_KEYS: usize = 32;
 /// Keys per K/V tile from [`STACKED_MMA_WIDE_DIM`] on.

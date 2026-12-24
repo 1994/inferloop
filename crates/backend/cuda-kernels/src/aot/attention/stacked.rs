@@ -7,7 +7,7 @@ use super::super::runtime::{Argument, LaunchSpec};
 use super::{Bf16Merge, FatbinAttention, META_STRIDE, attention_entries, retain_kv};
 use crate::contract::attention::{
     DecodeBf16Buffers, DecodeBuffers, KvCache, LanesDecodePlan, Partials, STACKED_MMA_ROWS,
-    stacked_mma_serves, stacked_mma_tile_keys, stacks_lanes,
+    STACKED_MMA_WIDE_DIM, stacked_mma_serves, stacked_mma_tile_keys, stacks_lanes,
 };
 use crate::contract::draft::{DraftAttention, DraftContextSplit};
 use crate::contract::recording::Recording;
@@ -156,7 +156,11 @@ impl FatbinAttention {
                 (Argument::buffer(b.query), b.metadata, b.table, true)
             }
         };
-        let entry = verify_entry(dim == WIDE_DIM, bf16_query, cache.buffers.encoding())?;
+        let entry = verify_entry(
+            dim == STACKED_MMA_WIDE_DIM,
+            bf16_query,
+            cache.buffers.encoding(),
+        )?;
         if !table.len().is_multiple_of(plan.table_rows) {
             return Err(Error::invalid("stacked attention table invalid"));
         }
@@ -306,7 +310,7 @@ pub(in crate::aot) fn record_stacked_draft(
     recording.retain(bases);
     recording.retain(rings);
     let entries = attention_entries(ordinal)?;
-    let entry = if dim == WIDE_DIM {
+    let entry = if dim == STACKED_MMA_WIDE_DIM {
         "attn_stacked_draft_d256"
     } else {
         "attn_stacked_draft_d128"
