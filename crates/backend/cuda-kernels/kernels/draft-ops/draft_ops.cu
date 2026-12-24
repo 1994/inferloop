@@ -19,3 +19,5 @@ using infer_cuda::block_sum;
 #include "gemm.cuh"
 #include "attention.cuh"
 #include "spine.cuh"
+#include "tree_scorer.cuh"
+#include "tree_io.cuh"

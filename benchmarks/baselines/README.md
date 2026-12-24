@@ -16,6 +16,7 @@
 | `rtx5090-confirmation-environment.txt`、`rtx5090-confirmation-source-sha256.txt` | 复测环境与源码指纹 |
 | `rtx5090-bf16-17408x5120.json` | 更早的 debug 搜索样本（15 组配对比较） |
 | `rtx5090-bf16-wide-17408x5120.json` | 包含 8192 列 tile 的宽归约搜索，结果回退，保留为负面证据 |
+| [`rtx5090-qwen38-27b-nvfp4-speculation.md`](rtx5090-qwen38-27b-nvfp4-speculation.md) | `Qwen3.8-27B-NVFP4` 下 `AR` / `DFlash2` / `DSpine-b16` / `SoloSpec` 四路推测解码对比及与官方报告分析 |
 
 release 复测中，`17408 × 5120` BF16 投影的 `4 × 128` 配置为 0.187120 ms，`16 × 256` 为 0.130672 ms（1.432×）。每个候选在测量前都通过了 CPU 数值参考。
 

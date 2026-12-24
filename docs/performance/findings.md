@@ -37,6 +37,7 @@
 - **大 head 的 MMA 网格让共用一块权重的行 tile 相邻。** 目标验证与草稿的词表 head（`vocab=248320, hidden=2048`，1 GB BF16）跑原生 MMA tile：它们的归约顺序必须与批内行数无关，不能交给按形状选算法的 cuBLAS。原网格让输出 tile 走 x、行 tile 走 y，每个行 tile 都要从显存把整张权重读一遍，耗时随行数线性增长（C16 的 128 行约 2.7 ms，相当于读 4 GB）。把行 tile 放到 x，共用同一权重块的块就被一起调度，多读的那几遍命中 L2；每个块的运算不变，结果逐位相同。128 行的目标 head 2.68 → 1.84 ms、草稿 head 1.92 → 1.25 ms，35B-A3B 的 C16 吞吐约提升 4%。剩下的成本在算力上（单行 tile 约 0.64 ms 已到带宽），更大的行 tile 才能继续压。
 - **prompt 宽度的路由专家先排序，再做 grouped tensor-core GEMM。** 让每个专家 CTA 扫描全部路由、在块内解码权重的 expert-major 形式只有约 22 TFLOPS，曾占 35B-A3B 一个 1024 行 prompt chunk 的约 50 ms。每层先对路由做一次计数排序（同一专家的 pair 连续，按 32 对补成整 tile），gate、up 与 SiLU 合成一次 BF16 tensor-core GEMM，down 写入逐 pair 输出后按固定顺序合并：专家部分约快 2.7 倍（gate+up 约 100 TFLOPS），1.8K prompt 的 TTFT 约降 25%，宽验证批次也受益。prompt 图逐节点录制，必须在 prompt 捕获里显式尝试 MoE 融合段，decode 的融合入口覆盖不到它。
 - **专家稀疏的批次改用 8 对窄 tile 和宽 K 步。** 验证批次（如 16 路 × 8 个块位置，256 个专家、top-8）平均每个专家只分到约 4 对，32 对的宽 tile 大半是补零；更大的问题在访存粒度：宽 tile 每个 K 步只读每行权重的 32 字节，而各行相距 1 KB，gate+up 只跑到 down 投影一半的带宽。窄 tile 让 8 个 warp 各管不同的权重行、每个权重只解码一次，gate+up 每步 256 列、down 每步 128 列（三级流水）。结果逐位不变，35B-A3B 的 gate+up 约快 2.4 倍、down 约快 20%，C16 吞吐约提升 14%。每个专家分到的 pair 多到能填满 32 对时宽 tile 更快（单测约在 1024 token 交叉），所以窄 tile 只在所需 tile 数少于宽 tile 两倍时启用；gate/up 与 down 共用同一张路由表，选择只看两者共有的形状。宽 tile 的 gate+up 也按同样方式按行分给 8 个 warp（每个 warp 16 行 × 4 个 8 对列块，128 列一步），逐位不变，单测在 512–4096 token 上快 9–38%，35B-A3B 的 C1 TTFT 约快 4%；宽 tile 的 down 投影这样改在 1024 token 以下反而变慢，所以保留原形。
+- **稠密 NVFP4 MLP 交给 cuBLASLt。** cuBLASLt 的 FP4 × FP4 乘法要求权重 scale 按 128 行 × 4 组交错排布，与 checkpoint 的逐行布局不同；每次 launch 前用一个小 kernel 重排到共享的临时缓冲，再把 gate、up、down 三个乘积交给库。解码、验证与 prompt 三类行数都比原生 tile kernel 快，27B NVFP4 的 C16 吞吐约升 9%，与 GSM8K 抽查的正确率变化在采样噪声内。重排 scale 本身仍占 GPU 时间约 7%；保留第二份排好的副本要多占约 800 MB，要省掉这段时间只能让权重 scale 原地换布局，并让仍在使用的原生 kernel 读新布局。
 - **声明了 NVFP4 激活的专家库，在 prompt 宽度改走 W4A4。** 排序后的宽 tile gate+up 已到 BF16 张量核峰值（约 200 TFLOPS），路由专家仍占 35B-A3B prompt 图约三分之一。checkpoint 按 W4A4 校准（modelopt 专家带 `input_scale`）时，每层先把输入行量化成 NVFP4（每行动态 scale，约 10 µs），再用 SM120 的 `mma.sync` FP4 张量核做 gate+up 与 down，专家部分快约 2 倍，1.8K prompt 的 TTFT 约降 8%；16 路验证批次同样走宽 tile，C16 的 decode 步约快 15%。GSM8K 正确率不降。只声明 FP4 权重的库保持 BF16 激活，decode 的单行路径不变。
 - **长前缀之后的 prefill 吞吐**是多轮 agent 的主要剩余成本，应单独 profile。
 - **外部 attention 库是候选，不是默认。** CUTLASS FMHA（SM80 `mma.sync` 前向）在 SM120 的 d64 视觉编码 attention 上冷缓存快约 1.2 倍、热缓存慢约 15%，达不到冷热两种状态都要胜出的确认门，原生 FA2 tile 保持选中。它留在编码器调优的候选里，由每张卡实测决定，不按库名推定更快。
@@ -94,7 +95,6 @@
 | 高并发下取消 MTP 深度缩放 | 2B 的 C16 下（验证投影走 cuBLAS），深度 2 与按并发缩到的深度 1 吞吐持平，深度 3 低约 8%。每多一级深度就多一步草稿，其中全词表草稿 head 约 0.64 ms，已在带宽上限；再加更宽的验证，抵消了多接受的 token。SGLang 在同负载下每步接受约 2.5 个 token（我们约 1.6），要让更深的草稿划算，先降低每级草稿的成本 |
 | 草稿 head 复用目标的精确 INT8 索引 | 单路草稿走私有程序、池化宽批超出精确剪枝的行数，测不到收益 |
 | cuBLAS 禁止降精度 split-K 归约 | 与原有实现的贪心输出分叉程度不变，C16 吞吐低约 5%，分叉来自归约顺序而非 BF16 归约 |
-| 通用 NVFP4 split-K 默认 | 合成权重微基准中 gate 最佳候选仍慢约 16%（down 快约 11%，需实际权重、临时内存与质量验收后单独评估） |
 | SDPA 深流水、delta 代数重写等一批 GEMM / attention 改写 | 未带来端到端收益 |
 | 加大单槽 token 上限 / 槽数提并发 | 见 29.6 |
 | 在共享注意力 kernel 内按运行时 `fmt` 分支加入 NVFP4 | 新实例的静态共享内存与寄存器计入同一 kernel，FP8 fast d256 从 128 升到 140 个寄存器，降低所有既有格式的占用率；改为独立的 `*_nvfp4` 入口 |

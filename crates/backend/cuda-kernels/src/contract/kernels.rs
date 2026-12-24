@@ -7,7 +7,7 @@ use super::encoder::Encoder;
 use super::ple::PleOps;
 use super::stream_residual::StreamResidualOps;
 use super::vision::Vision;
-use crate::contract::buffer::{Bf16, Buffer, Fp4Pair, Fp8};
+use crate::contract::buffer::{Bf16, Buffer, Fp4Pair, Fp8, Width};
 use crate::contract::grouped_int::{
     CodePacking, GROUPED_INT_TILE_ROWS, GroupedIntPlan, GroupedIntWeight,
 };
@@ -2348,6 +2348,70 @@ pub struct ReplayBuffers<'a> {
     pub capacity: usize,
 }
 
+/// Geometry for tree-structured causal 4-tap convolution verify and commit.
+#[derive(Clone, Copy, Debug)]
+pub struct TreeConvPlan {
+    pub slots: usize,
+    pub nodes: usize,
+    pub channels: usize,
+}
+
+/// Geometry for tree-structured gated-delta verify and commit.
+#[derive(Clone, Copy, Debug)]
+pub struct TreeDeltaPlan {
+    pub slots: usize,
+    pub nodes: usize,
+    pub key_heads: usize,
+    pub value_heads: usize,
+    pub key_run: usize,
+    pub dim: usize,
+}
+
+/// Buffers for read-only tree convolution verification.
+#[derive(Clone, Copy, Debug)]
+pub struct TreeConvVerify<'a, T: Width> {
+    pub out: Buffer<'a, T>,
+    pub history: [Buffer<'a, f32>; CONV_HISTORY],
+    pub input: Buffer<'a, T>,
+    pub weight: Buffer<'a, f32>,
+    pub parents: Buffer<'a, i32>,
+    pub active: Buffer<'a, i32>,
+}
+
+/// Buffers for committing an accepted tree branch into convolution history.
+#[derive(Clone, Copy, Debug)]
+pub struct TreeConvCommit<'a, T: Width> {
+    pub history: [Buffer<'a, f32>; CONV_HISTORY],
+    pub input: Buffer<'a, T>,
+    pub accepted_path: Buffer<'a, i32>,
+    pub accepted_len: Buffer<'a, i32>,
+}
+
+/// Buffers for read-only tree gated-delta verification.
+#[derive(Clone, Copy, Debug)]
+pub struct TreeDeltaVerify<'a, T: Width> {
+    pub out: Buffer<'a, T>,
+    pub state: StateBuffer<'a>,
+    pub qkv: Buffer<'a, T>,
+    pub beta: Buffer<'a, T>,
+    pub alpha: Buffer<'a, T>,
+    pub parameters: Buffer<'a, f32>,
+    pub parents: Buffer<'a, i32>,
+    pub active: Buffer<'a, i32>,
+}
+
+/// Buffers for committing an accepted tree branch into gated-delta state.
+#[derive(Clone, Copy, Debug)]
+pub struct TreeDeltaCommit<'a, T: Width> {
+    pub state: StateBuffer<'a>,
+    pub qkv: Buffer<'a, T>,
+    pub beta: Buffer<'a, T>,
+    pub alpha: Buffer<'a, T>,
+    pub parameters: Buffer<'a, f32>,
+    pub accepted_path: Buffer<'a, i32>,
+    pub accepted_len: Buffer<'a, i32>,
+}
+
 /// Fused and pool-wide speculative verification of the recurrence.
 pub trait RecurrentPool: Send + Sync {
     /// Read-only three-candidate convolution of one slot.
@@ -2570,6 +2634,110 @@ pub trait RecurrentPool: Send + Sync {
     ) -> Result<bool> {
         let _ = (recording, plan, output, buffers, replay);
         Ok(false)
+    }
+
+    /// Read-only tree-structured causal 4-tap convolution verification (F32 activations).
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn conv_tree_verify(
+        &self,
+        recording: &Recording<'_>,
+        plan: TreeConvPlan,
+        buffers: TreeConvVerify<'_, f32>,
+    ) -> Result<()> {
+        let _ = (recording, plan, buffers);
+        Err(unsupported("RecurrentPool::conv_tree_verify"))
+    }
+
+    /// Read-only tree-structured causal 4-tap convolution verification (BF16 activations).
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn conv_tree_verify_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: TreeConvPlan,
+        buffers: TreeConvVerify<'_, Bf16>,
+    ) -> Result<()> {
+        let _ = (recording, plan, buffers);
+        Err(unsupported("RecurrentPool::conv_tree_verify_bf16"))
+    }
+
+    /// Commit each slot's accepted tree branch into convolution history (F32 activations).
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn conv_tree_commit(
+        &self,
+        recording: &Recording<'_>,
+        plan: TreeConvPlan,
+        buffers: TreeConvCommit<'_, f32>,
+    ) -> Result<()> {
+        let _ = (recording, plan, buffers);
+        Err(unsupported("RecurrentPool::conv_tree_commit"))
+    }
+
+    /// Commit each slot's accepted tree branch into convolution history (BF16 activations).
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn conv_tree_commit_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: TreeConvPlan,
+        buffers: TreeConvCommit<'_, Bf16>,
+    ) -> Result<()> {
+        let _ = (recording, plan, buffers);
+        Err(unsupported("RecurrentPool::conv_tree_commit_bf16"))
+    }
+
+    /// Read-only tree-structured gated-delta verification (F32 activations).
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn delta_tree_verify(
+        &self,
+        recording: &Recording<'_>,
+        plan: TreeDeltaPlan,
+        buffers: TreeDeltaVerify<'_, f32>,
+    ) -> Result<()> {
+        let _ = (recording, plan, buffers);
+        Err(unsupported("RecurrentPool::delta_tree_verify"))
+    }
+
+    /// Read-only tree-structured gated-delta verification (BF16 activations).
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn delta_tree_verify_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: TreeDeltaPlan,
+        buffers: TreeDeltaVerify<'_, Bf16>,
+    ) -> Result<()> {
+        let _ = (recording, plan, buffers);
+        Err(unsupported("RecurrentPool::delta_tree_verify_bf16"))
+    }
+
+    /// Commit each slot's accepted tree branch into gated-delta state (F32 activations).
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn delta_tree_commit(
+        &self,
+        recording: &Recording<'_>,
+        plan: TreeDeltaPlan,
+        buffers: TreeDeltaCommit<'_, f32>,
+    ) -> Result<()> {
+        let _ = (recording, plan, buffers);
+        Err(unsupported("RecurrentPool::delta_tree_commit"))
+    }
+
+    /// Commit each slot's accepted tree branch into gated-delta state (BF16 activations).
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn delta_tree_commit_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: TreeDeltaPlan,
+        buffers: TreeDeltaCommit<'_, Bf16>,
+    ) -> Result<()> {
+        let _ = (recording, plan, buffers);
+        Err(unsupported("RecurrentPool::delta_tree_commit_bf16"))
     }
 }
 
