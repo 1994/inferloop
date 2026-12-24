@@ -3,6 +3,7 @@
 //! does not know which draft is loaded.
 use super::Sequence;
 use super::drafting;
+use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::{
     device::CudaDevice,
     loading::LoadedModel,

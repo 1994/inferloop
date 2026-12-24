@@ -2,33 +2,31 @@
 use super::LoadedModel;
 use crate::kernel_source::runtime::{Allocation, bf16};
 use infer_core::{Error, Result};
-use infer_ir::{TensorId, TensorOp};
+use infer_ir::TensorOp;
 use std::mem::size_of;
-use std::sync::Arc;
 
 impl LoadedModel {
     /// The target's token embedding, unless a projection reads the same memory: a tied output head
     /// streams the whole table every step and must stay on the device.
-    fn movable_embedding(&self) -> Option<(TensorId, &Allocation<bf16>)> {
+    fn movable_embedding(&self) -> Option<&Allocation<bf16>> {
         let node = self
             .graph
             .nodes
             .iter()
             .find(|node| node.op == TensorOp::Embedding)?;
-        let id = *node.inputs.first()?;
-        let table = self.weights.embeddings.get(&id)?;
+        let table = self.weights.embeddings.get(node.inputs.first()?)?;
         let tied = self
             .weights
             .projections
             .values()
             .filter_map(|projection| projection.dense())
             .any(|dense| dense.allocation().identity() == table.identity());
-        (!tied).then_some((id, table))
+        (!tied).then_some(table)
     }
 
     /// Device bytes [`Self::move_embedding_to_host`] would free.
     pub(crate) fn movable_embedding_bytes(&self) -> u64 {
-        self.movable_embedding().map_or(0, |(_, table)| {
+        self.movable_embedding().map_or(0, |table| {
             u64::try_from(table.len().saturating_mul(size_of::<bf16>())).unwrap_or(0)
         })
     }
@@ -48,7 +46,7 @@ impl LoadedModel {
     /// Fails without a movable table, when the host cannot page-lock it, or on device failures;
     /// the model then still reads the device copy.
     pub(crate) fn move_embedding_to_host(&mut self) -> Result<u64> {
-        let (_, table) = self
+        let table = self
             .movable_embedding()
             .ok_or_else(|| Error::invalid("the model has no movable token embedding"))?;
         let before = self.device.allocatable_memory_bytes()?;
