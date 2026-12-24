@@ -1291,16 +1291,14 @@ impl CudaExecutor {
             .or_else(|| pool.self_draft_budget())
             .unwrap_or(1);
         let device = self.loaded.device();
-        let reach_cap = |state_cap: usize| {
-            if pool.has_self_draft() {
-                pool.capacity()
-            } else {
-                state_cap
-            }
-        };
+        let self_draft_cap = pool.has_self_draft().then(|| pool.capacity());
         for &(index, slot) in participants.iter().chain(&homed) {
             let state = &self.states[&tasks[index].state];
-            let tokens = reach(&tasks[index], lanes, reach_cap(state.capacity));
+            let tokens = reach(
+                &tasks[index],
+                lanes,
+                self_draft_cap.unwrap_or(state.capacity),
+            );
             if !pool.grow(slot, tokens, device)?
                 || !self.drafter.grow_pages(slot, tokens, device)?
             {
