@@ -477,6 +477,46 @@ fn partitioner_recognizes_gated_add_scatter() -> Result<()> {
 }
 
 #[test]
+fn partitioner_joins_a_scatter_with_the_next_norm() -> Result<()> {
+    let mut b = GraphBuilder::new();
+    let block = b.weight("block", &[16])?;
+    let residual = b.weight("residual", &[16])?;
+    let inject = b.weight("inject", &[16])?;
+    let weight = b.weight("norm", &[8])?;
+    let updated = b.push(
+        Some(0),
+        TensorOp::StreamScatterAdd { streams: 2 },
+        vec![residual, block, inject],
+        16,
+    )?;
+    let normalized = b.push(
+        Some(1),
+        TensorOp::GroupedRmsNorm {
+            streams: 2,
+            head_dim: 8,
+            epsilon: 1e-6,
+            offset: 0.0,
+        },
+        vec![updated, weight],
+        16,
+    )?;
+    // A later node still reads the residual the run writes.
+    let out = b.push(Some(1), TensorOp::Add, vec![normalized, updated], 16)?;
+    let graph = b.finish(out, None)?;
+    let (plan, _) = plan_graph(None, &graph, &PrecisionPlan::f32(), &device_caps())?;
+    let step = plan.step_at(0).expect("scatter norm anchor at node 0");
+    match &step.step {
+        PlanStep::Fused(region) => {
+            assert_eq!(region.kind_label(), "scatter_norm");
+            assert_eq!(region.nodes, vec![0, 1]);
+            assert_eq!(region.outputs, vec![updated, normalized]);
+        }
+        PlanStep::Single { .. } => panic!("expected ScatterNorm at node 0"),
+    }
+    Ok(())
+}
+
+#[test]
 fn partitioner_recognizes_scaled_silu() -> Result<()> {
     let mut b = GraphBuilder::new();
     let input = b.weight("input", &[16])?;

@@ -4,6 +4,7 @@
 //! through a single graph replay per step.
 mod commit;
 pub(in crate::resident) mod convolution;
+mod lead;
 pub(in crate::resident) mod recurrent;
 pub(in crate::resident) mod replay;
 pub(in crate::resident) mod rope;
@@ -2643,6 +2644,55 @@ impl SlotPool {
         block_on(self.run_verify_readout_async(device, lanes, readout))
     }
 
+    /// Start verifying `lanes` before their n-gram embedding rows are uploaded; running the same
+    /// lanes finishes the round.
+    /// # Errors
+    /// Fails as [`SlotVerifyGraph::begin`] does, or without a verify graph.
+    pub(crate) fn begin_verify(
+        &mut self,
+        device: &CudaDevice,
+        lanes: &[SlotVerifyLane],
+    ) -> Result<()> {
+        self.wait_pending_commits(device)?;
+        let limits = (self.capacity, self.vocabulary);
+        self.on_verify_graph(busy_slots(lanes), |graph| {
+            graph.begin(device, lanes, limits)
+        })
+    }
+
+    /// Finish a round [`Self::begin_verify`] started whose embedding rows never arrived. Folding
+    /// the recurrent records spans every layer, so the slots outside the round need the rest of
+    /// the layers to run; the round's own sequences are lost.
+    /// # Errors
+    /// Fails as launches do.
+    pub(crate) fn abandon_verify(
+        &mut self,
+        device: &CudaDevice,
+        lanes: &[SlotVerifyLane],
+    ) -> Result<()> {
+        self.on_verify_graph(busy_slots(lanes), |graph| graph.abandon(device))
+    }
+
+    /// Run `step` on the narrowest graph covering `busy` slots, keeping the full graph's cursors
+    /// the timeline of record.
+    fn on_verify_graph(
+        &mut self,
+        busy: usize,
+        step: impl FnOnce(&mut SlotVerifyGraph) -> Result<()>,
+    ) -> Result<()> {
+        let full = self
+            .verify
+            .as_mut()
+            .ok_or_else(|| Error::invalid("slot pool has no verify graph"))?;
+        let Some(graph) = self.narrow.iter_mut().find(|graph| graph.slots >= busy) else {
+            return step(full);
+        };
+        graph.sync_from(full);
+        let result = step(graph);
+        full.sync_from(graph);
+        result
+    }
+
     pub(crate) async fn run_verify_readout_async(
         &mut self,
         device: &CudaDevice,
@@ -2655,7 +2705,7 @@ impl SlotPool {
             .verify
             .as_mut()
             .ok_or_else(|| Error::invalid("slot pool has no verify graph"))?;
-        let busy = lanes.iter().map(|&(slot, ..)| slot + 1).max().unwrap_or(0);
+        let busy = busy_slots(lanes);
         self.active_verify = self.narrow.iter().position(|graph| graph.slots >= busy);
         let Some(graph) = self.active_verify.map(|index| &mut self.narrow[index]) else {
             return full
@@ -3017,6 +3067,11 @@ impl SlotPool {
         }
         Ok(())
     }
+}
+
+/// Slots a verify graph must cover to run `lanes`.
+fn busy_slots(lanes: &[SlotVerifyLane]) -> usize {
+    lanes.iter().map(|&(slot, ..)| slot + 1).max().unwrap_or(0)
 }
 
 impl Drop for SlotPool {

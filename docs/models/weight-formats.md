@@ -61,6 +61,10 @@ IQ1/IQ2/IQ3、Q2_0、MXFP4、NVFP4 是向量量化或查表格式：几个值共
 
 safetensors 的 NVFP4 专家（modelopt）是否还按 NVFP4 激活校准，由 checkpoint 是否带 `input_scale` 决定：带了就绑定为 `DeviceWeight::Nvfp4Amax { input: Some(..) }`，专家库的 `quantized_inputs` 随之置位，kernel 契约得到 `Nvfp4Inputs::Nvfp4`，CUDA 在有 FP4 张量核的设备上对 prompt 宽度的宽 tile 用每行动态 scale 量化输入并走 W4A4；否则一律以 BF16 激活计算。静态 `input_scale` 只作为声明，不参与量化。
 
+### 加载时改用 FP8
+
+`--quantize-projections fp8`（CUDA）把 checkpoint 以浮点保存、且较短边不小于 512 的投影在加载时重新编码为按输出通道缩放的 FP8，输入逐 token 量化。它会改变数值，换来更少的权重读取与 FP8 张量核，默认 `off`，由部署者选择。checkpoint 已经量化的权重不受影响；超连接混合、路由器等窄投影保持原样，它们字节占比小而驱动门控，对粗码最敏感。规则只有一处：`loading::ProjectionQuantization`。
+
 ## 17.4 MLX
 
 MLX 布局是数据，不写代码，照抄 `mlx_lm.models.<model_type>` 的 `sanitize`：
