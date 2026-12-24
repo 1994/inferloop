@@ -8,8 +8,8 @@ use crate::kernel_source::runtime::Allocation;
 use crate::{device::CudaDevice, resident::ProgramWeights};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
-    Bf16, Buffer, GateBf16Buffers, GateBuffers, PreparedDeltaBf16Buffers, PreparedDeltaBuffers,
-    Recording, Recurrent, RecurrentShape, StateBuffer,
+    Bf16, Buffer, FloatBuffer, GateBf16Buffers, GateBuffers, PreparedDeltaBf16Buffers,
+    PreparedDeltaBuffers, Recording, Recurrent, RecurrentShape,
 };
 use infer_ir::{DataflowGraph, TensorOp};
 use std::collections::{BTreeMap, BTreeSet};
@@ -121,7 +121,7 @@ impl Inputs {
         (scope, recurrent): (&Recording<'_>, &dyn Recurrent),
         [qkv_storage, beta, alpha]: [Buffer<'_, Bf16>; GDN_PROJECTED_INPUTS],
         [a_log, bias]: [Buffer<'_, f32>; DELTA_WEIGHT_BINDINGS],
-        (state, output): (StateBuffer<'_>, &O),
+        (state, output): (FloatBuffer<'_>, &O),
         metadata: &Allocation<i32>,
         (shape, block): (RecurrentShape, usize),
     ) -> Result<()> {
@@ -178,7 +178,7 @@ impl Inputs {
         scope: &Recording<'_>,
         recurrent: &dyn Recurrent,
         [qkv_storage, beta, alpha, a_log, bias]: [Buffer<'_, f32>; INPUT_BINDINGS],
-        (state, output): (StateBuffer<'_>, &O),
+        (state, output): (FloatBuffer<'_>, &O),
         metadata: &Allocation<i32>,
         (shape, block): (RecurrentShape, usize),
     ) -> Result<()> {

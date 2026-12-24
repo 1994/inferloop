@@ -1,5 +1,6 @@
 // Multi-architecture compile check covering every shared header under `kernels/common/`.
 // Compiled by CMake into a non-embedded fatbin and excluded from `fatbins.txt`.
+#include "common/activation.cuh"
 #include "common/canonical_fp8.cuh"
 #include "common/convert.cuh"
 #include "common/math.cuh"
@@ -22,6 +23,9 @@ extern "C" __global__ void _infer_common_headers_smoke(
     v += infer_cuda::sigmoid_f(v) + infer_cuda::silu_f(v) + infer_cuda::silu_f32(v);
     v += infer_cuda::safe_exp2(v) + infer_cuda::canonical_exp(v);
     v += infer_cuda::bf16_to_f32(in_bf16[tid]);
+    v += infer_cuda::load_act(v) + infer_cuda::load_act(in_bf16[tid]);
+    const float4 quad = infer_cuda::load_quad(in_bf16, tid);
+    v += quad.x + quad.w + infer_cuda::load_quad(in, tid).y;
     const uint16_t b = infer_cuda::f32_to_bf16(v);
     const uint32_t pb = infer_cuda::pack_bf16(b, b);
     const uint32_t pb2 = infer_cuda::pack_bf16x2(v, -v);

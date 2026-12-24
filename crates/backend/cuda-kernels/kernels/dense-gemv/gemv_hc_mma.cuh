@@ -1,15 +1,37 @@
 // Fused hyper-connection up-gate MMA row projection implementation.
 #pragma once
 
-namespace  {
+namespace {
+
+// Eight activations from column `8 * index` of `row` as BF16 pairs.
+__device__ __forceinline__ uint4 pack_row8(const float* row, int index) {
+    const float4 low = __ldg(reinterpret_cast<const float4*>(row) + 2 * index);
+    const float4 high = __ldg(reinterpret_cast<const float4*>(row) + 2 * index + 1);
+    return make_uint4(pack_bf162(low.x, low.y), pack_bf162(low.z, low.w),
+                      pack_bf162(high.x, high.y), pack_bf162(high.z, high.w));
+}
+
+__device__ __forceinline__ uint4 pack_row8(const uint16_t* row, int index) {
+    return __ldg(reinterpret_cast<const uint4*>(row) + index);
+}
+
+// Two activations from column `2 * index` of `row` as one BF16 pair.
+__device__ __forceinline__ uint32_t pack_row2(const float* row, int index) {
+    const float2 pair = reinterpret_cast<const float2*>(row)[index];
+    return pack_bf162(pair.x, pair.y);
+}
+
+__device__ __forceinline__ uint32_t pack_row2(const uint16_t* row, int index) {
+    return reinterpret_cast<const uint32_t*>(row)[index];
+}
 
 // Fused hyper-connection `up` BF16 projection + `stream_gate_mean` for `M = 2..=MAX_M`.
-template <int MAX_M>
+template <int MAX_M, typename T>
 __device__ __forceinline__ void project_mma_hc_up_gate_rows(
-    float* __restrict__ out,
-    const float* __restrict__ lo,
+    T* __restrict__ out,
+    const T* __restrict__ lo,
     const __nv_bfloat16* __restrict__ weight,
-    const float* __restrict__ xn,
+    const T* __restrict__ xn,
     int batch_rows,
     int hidden,
     int columns,
@@ -28,12 +50,12 @@ __device__ __forceinline__ void project_mma_hc_up_gate_rows(
     const int d1 = d0 + 8;
     const bool live0 = d0 < hidden;
     const bool live1 = d1 < hidden;
-    const float2* x_rows[N_TILES];
+    const T* x_rows[N_TILES];
 #pragma unroll
     for (int nt = 0; nt < N_TILES; ++nt) {
         const int m_idx = nt * MMA_N + group;
         x_rows[nt] = m_idx < batch_rows
-                         ? reinterpret_cast<const float2*>(lo + static_cast<int64_t>(m_idx) * columns)
+                         ? lo + static_cast<int64_t>(m_idx) * columns
                          : nullptr;
     }
     constexpr int ELEMS_PER_THREAD = (MMA_M * MAX_M) / THREADS;
@@ -44,11 +66,6 @@ __device__ __forceinline__ void project_mma_hc_up_gate_rows(
     }
     const bool vec_k = (columns & 127) == 0;
     const int total_steps = vec_k ? (columns / 128) : (columns / MMA_K_STEP);
-    const float4* x_vec[N_TILES];
-#pragma unroll
-    for (int nt = 0; nt < N_TILES; ++nt) {
-        x_vec[nt] = reinterpret_cast<const float4*>(x_rows[nt]);
-    }
     // Fast path for 4-stream hyper-connections (`columns % 32 == 0`): assign one warp per stream
     // so each stream completes its full K reduction and sigmoid gating in registers with a single
     // final `__syncthreads()` instead of two barriers per stream.
@@ -72,17 +89,15 @@ __device__ __forceinline__ void project_mma_hc_up_gate_rows(
             const int w_idx = step * 4 + tid;
             const uint4 w0 = live0 ? __ldcs(w_vec0 + w_idx) : make_uint4(0u, 0u, 0u, 0u);
             const uint4 w1 = live1 ? __ldcs(w_vec1 + w_idx) : make_uint4(0u, 0u, 0u, 0u);
-            const int x_idx = w_idx * 2;
 #pragma unroll
             for (int nt = 0; nt < N_TILES; ++nt) {
                 uint32_t b0_lo = 0u, b1_lo = 0u, b0_hi = 0u, b1_hi = 0u;
-                if (x_vec[nt] != nullptr) {
-                    const float4 f0 = __ldg(x_vec[nt] + x_idx);
-                    const float4 f1 = __ldg(x_vec[nt] + x_idx + 1);
-                    b0_lo = pack_bf162(f0.x, f0.y);
-                    b1_lo = pack_bf162(f0.z, f0.w);
-                    b0_hi = pack_bf162(f1.x, f1.y);
-                    b1_hi = pack_bf162(f1.z, f1.w);
+                if (x_rows[nt] != nullptr) {
+                    const uint4 b = pack_row8(x_rows[nt], w_idx);
+                    b0_lo = b.x;
+                    b1_lo = b.y;
+                    b0_hi = b.z;
+                    b1_hi = b.w;
                 }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 asm volatile(
@@ -105,21 +120,21 @@ __device__ __forceinline__ void project_mma_hc_up_gate_rows(
             float v00 = 0.0f, v01 = 0.0f, v10 = 0.0f, v11 = 0.0f;
             if (live0) {
                 if (m0 < batch_rows) {
-                    v00 = __ldg(xn + (static_cast<int64_t>(m0) * WARPS + warp) * hidden + d0) *
+                    v00 = load_act(__ldg(xn + (static_cast<int64_t>(m0) * WARPS + warp) * hidden + d0)) *
                           sigmoid_f(c[nt][0]);
                 }
                 if (m1 < batch_rows) {
-                    v01 = __ldg(xn + (static_cast<int64_t>(m1) * WARPS + warp) * hidden + d0) *
+                    v01 = load_act(__ldg(xn + (static_cast<int64_t>(m1) * WARPS + warp) * hidden + d0)) *
                           sigmoid_f(c[nt][1]);
                 }
             }
             if (live1) {
                 if (m0 < batch_rows) {
-                    v10 = __ldg(xn + (static_cast<int64_t>(m0) * WARPS + warp) * hidden + d1) *
+                    v10 = load_act(__ldg(xn + (static_cast<int64_t>(m0) * WARPS + warp) * hidden + d1)) *
                           sigmoid_f(c[nt][2]);
                 }
                 if (m1 < batch_rows) {
-                    v11 = __ldg(xn + (static_cast<int64_t>(m1) * WARPS + warp) * hidden + d1) *
+                    v11 = load_act(__ldg(xn + (static_cast<int64_t>(m1) * WARPS + warp) * hidden + d1)) *
                           sigmoid_f(c[nt][3]);
                 }
             }
@@ -139,7 +154,7 @@ __device__ __forceinline__ void project_mma_hc_up_gate_rows(
             if (d < hidden && m < batch_rows) {
                 const float sum =
                     ((smem[0][r][m] + smem[1][r][m]) + smem[2][r][m]) + smem[3][r][m];
-                out[static_cast<int64_t>(m) * hidden + d] = sum * inv_streams;
+                store_act(out + static_cast<int64_t>(m) * hidden + d, sum * inv_streams);
             }
         }
         return;
@@ -150,16 +165,15 @@ __device__ __forceinline__ void project_mma_hc_up_gate_rows(
     if (preload_256) {
 #pragma unroll
         for (int step = 0; step < 2; ++step) {
-            const int x_idx = ((step * 16 + warp * 4) + tid) * 2;
+            const int w_idx = (step * 16 + warp * 4) + tid;
 #pragma unroll
             for (int nt = 0; nt < N_TILES; ++nt) {
-                if (x_vec[nt] != nullptr) {
-                    const float4 f0 = __ldg(x_vec[nt] + x_idx);
-                    const float4 f1 = __ldg(x_vec[nt] + x_idx + 1);
-                    pre_b[nt][step][0] = pack_bf162(f0.x, f0.y);
-                    pre_b[nt][step][1] = pack_bf162(f0.z, f0.w);
-                    pre_b[nt][step][2] = pack_bf162(f1.x, f1.y);
-                    pre_b[nt][step][3] = pack_bf162(f1.z, f1.w);
+                if (x_rows[nt] != nullptr) {
+                    const uint4 b = pack_row8(x_rows[nt], w_idx);
+                    pre_b[nt][step][0] = b.x;
+                    pre_b[nt][step][1] = b.y;
+                    pre_b[nt][step][2] = b.z;
+                    pre_b[nt][step][3] = b.w;
                 } else {
                     pre_b[nt][step][0] = 0u;
                     pre_b[nt][step][1] = 0u;
@@ -219,17 +233,15 @@ __device__ __forceinline__ void project_mma_hc_up_gate_rows(
                 const int w_idx = (step * 16 + warp * 4) + tid;
                 const uint4 w0 = live0 ? __ldcs(w_vec0 + w_idx) : make_uint4(0u, 0u, 0u, 0u);
                 const uint4 w1 = live1 ? __ldcs(w_vec1 + w_idx) : make_uint4(0u, 0u, 0u, 0u);
-                const int x_idx = w_idx * 2;
 #pragma unroll
                 for (int nt = 0; nt < N_TILES; ++nt) {
                     uint32_t b0_lo = 0u, b1_lo = 0u, b0_hi = 0u, b1_hi = 0u;
-                    if (x_vec[nt] != nullptr) {
-                        const float4 f0 = x_vec[nt][x_idx];
-                        const float4 f1 = x_vec[nt][x_idx + 1];
-                        b0_lo = pack_bf162(f0.x, f0.y);
-                        b1_lo = pack_bf162(f0.z, f0.w);
-                        b0_hi = pack_bf162(f1.x, f1.y);
-                        b1_hi = pack_bf162(f1.z, f1.w);
+                    if (x_rows[nt] != nullptr) {
+                        const uint4 b = pack_row8(x_rows[nt], w_idx);
+                        b0_lo = b.x;
+                        b1_lo = b.y;
+                        b0_hi = b.z;
+                        b1_hi = b.w;
                     }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     asm volatile(
@@ -258,10 +270,8 @@ __device__ __forceinline__ void project_mma_hc_up_gate_rows(
                     uint32_t b0 = 0u;
                     uint32_t b1 = 0u;
                     if (x_rows[nt] != nullptr) {
-                        const float2 f0 = x_rows[nt][col_pair];
-                        const float2 f1 = x_rows[nt][col_pair + 4];
-                        b0 = pack_bf162(f0.x, f0.y);
-                        b1 = pack_bf162(f1.x, f1.y);
+                        b0 = pack_row2(x_rows[nt], col_pair);
+                        b1 = pack_row2(x_rows[nt], col_pair + 4);
                     }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     asm volatile(
@@ -292,7 +302,7 @@ __device__ __forceinline__ void project_mma_hc_up_gate_rows(
                 const float g =
                     ((smem[0][r][m] + smem[1][r][m]) + smem[2][r][m]) + smem[3][r][m];
                 const float xval =
-                    xn[(static_cast<int64_t>(m) * streams + s) * hidden + d];
+                    load_act(xn[(static_cast<int64_t>(m) * streams + s) * hidden + d]);
                 mixed[i] += xval * sigmoid_f(g);
             }
         }
@@ -306,7 +316,7 @@ __device__ __forceinline__ void project_mma_hc_up_gate_rows(
         const int m = idx % MAX_M;
         const int d = d_base + r;
         if (d < hidden && m < batch_rows) {
-            out[static_cast<int64_t>(m) * hidden + d] = mixed[i] * inv_streams;
+            store_act(out + static_cast<int64_t>(m) * hidden + d, mixed[i] * inv_streams);
         }
     }
 }

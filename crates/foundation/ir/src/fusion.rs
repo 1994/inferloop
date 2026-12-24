@@ -13,6 +13,8 @@ const GATED_PRODUCT_NODES: usize = 2;
 const SIGMOID_GATED_NORM_NODES: usize = 3;
 /// Nodes a [`GatedAddScatter`] run covers.
 const GATED_ADD_SCATTER_NODES: usize = 4;
+/// Nodes a [`ScatterNorm`] run covers when it adds one block output.
+const SCATTER_NORM_NODES: usize = 2;
 /// Inputs of the closing `StreamScatterAdd` node.
 const STREAM_SCATTER_INPUTS: usize = 3;
 /// Nodes a [`ExpertSwiGLU`] run covers.
@@ -237,6 +239,25 @@ pub struct GatedAddScatter {
     pub streams: usize,
 }
 
+/// `StreamScatterAdd(residual, block, inject)` and the `GroupedRmsNorm` that opens the next
+/// hyper-connection. Later nodes read both the updated residual and its normalized form.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ScatterNorm {
+    /// The block output every residual stream receives.
+    pub block: TensorId,
+    /// A second output and its gate: the block is then `block + sigmoid(gate) * output`, as in
+    /// [`GatedAddScatter`].
+    pub shared: Option<(TensorId, TensorId)>,
+    pub residual: TensorId,
+    pub inject: TensorId,
+    pub weight: TensorId,
+    pub updated: TensorId,
+    pub normalized: TensorId,
+    pub streams: usize,
+    pub head_dim: usize,
+    pub epsilon: f32,
+}
+
 /// A fused run of graph nodes and the tensors it reads and writes.
 ///
 /// The run's intermediate tensors have no reader after it, so a fused kernel writes only
@@ -250,6 +271,7 @@ pub enum FusedRun {
     StreamGateProjection(StreamGateProjection),
     DepthMixNorm(DepthMixNorm),
     GatedAddScatter(GatedAddScatter),
+    ScatterNorm(ScatterNorm),
     ScaledSilu(ScaledSilu),
     ScaleSplitSilu(ScaleSplitSilu),
     ScalePairSilu(ScalePairSilu),
@@ -271,6 +293,7 @@ impl FusedRun {
             Self::gated_product(graph, index).map(Self::GatedProduct),
             Self::stream_gate_projection(graph, index).map(Self::StreamGateProjection),
             Self::depth_mix_norm(graph, index).map(Self::DepthMixNorm),
+            Self::scatter_norm(graph, index).map(Self::ScatterNorm),
             Self::gated_add_scatter(graph, index).map(Self::GatedAddScatter),
             Self::scale_split_silu(graph, index).map(Self::ScaleSplitSilu),
             Self::scale_pair_silu(graph, index).map(Self::ScalePairSilu),
@@ -301,6 +324,10 @@ impl FusedRun {
                 SCALED_SILU_NODES
             }
             Self::GatedAddScatter(_) => GATED_ADD_SCATTER_NODES,
+            Self::ScatterNorm(run) => match run.shared {
+                None => SCATTER_NORM_NODES,
+                Some(_) => GATED_ADD_SCATTER_NODES + 1,
+            },
             Self::ScaleSplitSilu(_) | Self::ScalePairSilu(_) => SCALE_SILU_NODES,
             Self::ExpertDownCombine(_) => 2,
             Self::ExpertSwiGLU(_) => EXPERT_SWIGLU_NODES,
@@ -336,6 +363,15 @@ impl FusedRun {
             }
             Self::GatedAddScatter(run) => {
                 vec![run.gate, run.shared, run.moe, run.residual, run.inject]
+            }
+            Self::ScatterNorm(run) => {
+                let mut inputs = vec![run.block, run.residual, run.inject, run.weight];
+                inputs.extend(
+                    run.shared
+                        .iter()
+                        .flat_map(|&pair| <[TensorId; 2]>::from(pair)),
+                );
+                inputs
             }
             Self::ScaledSilu(run) => vec![run.input],
             Self::ScaleSplitSilu(run) => vec![run.input],
@@ -391,6 +427,7 @@ impl FusedRun {
             Self::StreamGateProjection(run) => run.output,
             Self::DepthMixNorm(run) => run.output,
             Self::GatedAddScatter(run) => run.output,
+            Self::ScatterNorm(run) => run.normalized,
             Self::ScaledSilu(run) => run.output,
             Self::ScaleSplitSilu(run) => run.silu_output,
             Self::ScalePairSilu(run) => run.silu_output,
@@ -975,6 +1012,62 @@ impl FusedRun {
         })
     }
 
+    /// The gated scatter opening at `index`, ignoring the wider run that adds the next norm, for a
+    /// backend whose kernel does not cover that one.
+    #[must_use]
+    pub fn gated_add_scatter_at(graph: &DataflowGraph, index: usize) -> Option<Self> {
+        let run = Self::GatedAddScatter(Self::gated_add_scatter(graph, index)?);
+        let members = graph.nodes.get(index..index + run.nodes())?;
+        run.closed(graph, index, members).then_some(run)
+    }
+
+    fn scatter_norm(graph: &DataflowGraph, index: usize) -> Option<ScatterNorm> {
+        let (block, shared, scatter) = match Self::gated_add_scatter(graph, index) {
+            Some(run) => (
+                run.moe,
+                Some((run.shared, run.gate)),
+                index + GATED_ADD_SCATTER_NODES - 1,
+            ),
+            None => (*graph.nodes.get(index)?.inputs.get(1)?, None, index),
+        };
+        let [scatter, norm] = graph.nodes.get(scatter..scatter + SCATTER_NORM_NODES)? else {
+            return None;
+        };
+        let TensorOp::StreamScatterAdd { streams } = scatter.op else {
+            return None;
+        };
+        let TensorOp::GroupedRmsNorm {
+            streams: groups,
+            head_dim,
+            epsilon,
+            ..
+        } = norm.op
+        else {
+            return None;
+        };
+        let (&[residual, _, inject], &[updated]) =
+            (scatter.inputs.as_slice(), scatter.outputs.as_slice())
+        else {
+            return None;
+        };
+        let (&[normed, weight], &[normalized]) = (norm.inputs.as_slice(), norm.outputs.as_slice())
+        else {
+            return None;
+        };
+        (groups == streams && normed == updated).then_some(ScatterNorm {
+            block,
+            shared,
+            residual,
+            inject,
+            weight,
+            updated,
+            normalized,
+            streams,
+            head_dim,
+            epsilon,
+        })
+    }
+
     fn depth_mix_norm(graph: &DataflowGraph, index: usize) -> Option<DepthMixNorm> {
         let [mix, norm] = graph.nodes.get(index..index + 2)? else {
             return None;
@@ -1056,6 +1149,7 @@ impl FusedRun {
             Self::StreamGateProjection(run) => vec![run.output],
             Self::DepthMixNorm(run) => vec![run.output],
             Self::GatedAddScatter(run) => vec![run.output],
+            Self::ScatterNorm(run) => vec![run.updated, run.normalized],
             Self::ScaledSilu(run) => vec![run.output],
             Self::ScaleSplitSilu(run) => vec![run.silu_output, run.split_output],
             Self::ScalePairSilu(run) => vec![run.silu_output, run.pair_output],

@@ -226,6 +226,7 @@ impl MetalBackend {
             | FusedRegionKind::StreamGateProjection(_)
             | FusedRegionKind::DepthMixNorm(_)
             | FusedRegionKind::GatedAddScatter(_)
+            | FusedRegionKind::ScatterNorm(_)
             | FusedRegionKind::ScaledSilu(_)
             | FusedRegionKind::ScaleSplitSilu(_)
             | FusedRegionKind::ScalePairSilu(_)

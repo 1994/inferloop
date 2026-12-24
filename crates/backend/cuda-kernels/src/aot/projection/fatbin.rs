@@ -8,7 +8,7 @@ use super::super::runtime::{
     Allocation, Argument, DType, Device, Graph, bf16, f4e2m1fnx2, f8e4m3fn, f16,
 };
 use super::{dense_gemv, grouped_int_dot};
-use crate::contract::buffer::{Bf16, Buffer, Fp4Pair, Fp8};
+use crate::contract::buffer::{Bf16, Buffer, FloatBuffer, Fp4Pair, Fp8};
 use crate::contract::grouped_int::{
     CodePacking, GROUPED_INT_TILE_ROWS, GroupedIntPlan, GroupedIntWeight,
 };
@@ -37,7 +37,7 @@ const PROJECTION_FP8_FATBIN: &[u8] =
 const PROJECTION_FP4_FATBIN: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/projection-fp4.fatbin"));
 
-const DENSE_ENTRIES: [&str; 35] = [
+const DENSE_ENTRIES: [&str; 36] = [
     "proj_pack_row",
     "proj_unpack_row",
     "proj_pack_three",
@@ -70,6 +70,7 @@ const DENSE_ENTRIES: [&str; 35] = [
     "proj_dense_bf16_mma_f32",
     "proj_dense_bf16_mma_narrow",
     "proj_dense_bf16_skinny",
+    "proj_dense_bf16_skinny_io",
     "proj_dense_f32",
     "proj_dense_f16",
     "proj_grouped_int",
@@ -298,9 +299,9 @@ const SKINNY_THREADS: u32 = 256;
 const SKINNY_VECTOR: usize = 4;
 /// Bytes the scale tiler moves at once: the scales of four groups.
 const FP4_SCALE_WORD: u64 = 4;
-/// Byte alignment of the skinny projection's float4 input and four-element weight reads.
-const SKINNY_INPUT_ALIGN: u64 = 16;
-const SKINNY_WEIGHT_ALIGN: u64 = 8;
+/// Byte alignment of the skinny projection's four-element F32 and BF16 reads.
+const SKINNY_F32_ALIGN: u64 = 16;
+const SKINNY_BF16_ALIGN: u64 = 8;
 const MMA_ROW_THRESHOLD: usize = LMHEAD_MAX_BATCH_ROWS + 1;
 
 fn proj_module(ordinal: usize) -> Result<Arc<CoreEntries>> {
@@ -389,6 +390,22 @@ fn mma_grid(rows: usize, outputs: usize) -> Result<(u32, u32, u32)> {
     Ok((u32_of(rows.div_ceil(MMA_BM))?, u32_of(output_tiles)?, 1))
 }
 
+/// Whether the skinny kernel takes a projection onto `outputs` rows of `w`; the caller checks that
+/// its activations are aligned to four elements.
+const fn takes_skinny(outputs: usize, columns: usize, w: Buffer<'_, Bf16>) -> bool {
+    outputs <= SKINNY_MAX_OUTPUTS
+        && columns.is_multiple_of(SKINNY_VECTOR)
+        && w.address().is_multiple_of(SKINNY_BF16_ALIGN)
+}
+
+/// Blocks of a skinny projection over `rows` rows, each of [`SKINNY_THREADS`] threads.
+///
+/// # Errors
+/// Fails when the block count exceeds `u32`.
+fn skinny_grid(rows: usize) -> Result<(u32, u32, u32)> {
+    Ok((u32_of(rows.div_ceil(SKINNY_ROWS))?, 1, 1))
+}
+
 fn launch_dense_bf16_matrix(
     ordinal: usize,
     recording: &Recording<'_>,
@@ -428,14 +445,11 @@ fn launch_dense_bf16_matrix(
     recording.retain(out);
     recording.retain(x);
     recording.retain(w);
-    let skinny = outputs <= SKINNY_MAX_OUTPUTS
-        && columns.is_multiple_of(SKINNY_VECTOR)
-        && x.address().is_multiple_of(SKINNY_INPUT_ALIGN)
-        && w.address().is_multiple_of(SKINNY_WEIGHT_ALIGN);
+    let skinny = x.address().is_multiple_of(SKINNY_F32_ALIGN) && takes_skinny(outputs, columns, w);
     let (entry, grid, threads) = if use_mma && rows >= MMA_ROW_THRESHOLD {
         if skinny {
-            let gx = u32_of(rows.div_ceil(SKINNY_ROWS))?;
-            ("proj_dense_bf16_skinny", (gx, 1, 1), (SKINNY_THREADS, 1, 1))
+            let grid = skinny_grid(rows)?;
+            ("proj_dense_bf16_skinny", grid, (SKINNY_THREADS, 1, 1))
         } else if outputs <= MMA_NARROW_MAX_OUTPUTS {
             let gx = u32_of(outputs.div_ceil(MMA_NARROW_TILE))?;
             let gy = u32_of(rows.div_ceil(MMA_NARROW_TILE))?;
@@ -1341,7 +1355,12 @@ impl FatbinProjection {
         recording.retain(x);
         recording.retain(w);
         let use_mma = !matches!(plan.kernel, DenseKernel::Compensated) && rows >= MMA_ROW_THRESHOLD;
-        let (entry, grid, threads) = if use_mma {
+        let skinny =
+            x.address().is_multiple_of(SKINNY_BF16_ALIGN) && takes_skinny(outputs, columns, w);
+        let (entry, grid, threads) = if use_mma && skinny {
+            let grid = skinny_grid(rows)?;
+            ("proj_dense_bf16_skinny_io", grid, (SKINNY_THREADS, 1, 1))
+        } else if use_mma {
             (
                 "proj_dense_bf16_mma_io",
                 mma_grid(rows, outputs)?,
@@ -1644,10 +1663,10 @@ impl Projection for FatbinProjection {
         &self,
         recording: &Recording<'_>,
         rows: usize,
-        out: Buffer<'_, f32>,
-        lo: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        lo: FloatBuffer<'_>,
         weight: Buffer<'_, Bf16>,
-        xn: Buffer<'_, f32>,
+        xn: FloatBuffer<'_>,
         streams: usize,
     ) -> Result<bool> {
         dense_gemv::project_hc_up_gate(self.ordinal, recording, rows, out, lo, weight, xn, streams)

@@ -1,4 +1,4 @@
-// Dense BF16 projections with at most `SKINNY_MAX_OUTPUTS` outputs over F32 rows, such as
+// Dense BF16 projections with at most `SKINNY_MAX_OUTPUTS` outputs over F32 or BF16 rows, such as
 // hyper-connection stream mixing and shared-expert gates. The work is a few FLOPs per input
 // element, so the kernel reads each input row once as float4 vectors from CUDA cores while the
 // small weight matrix stays cached. `SKINNY_SPLITS` warps share one row's reduction so even a
@@ -14,16 +14,15 @@ constexpr int SKINNY_ROWS = 1;
 constexpr int SKINNY_THREADS = SKINNY_SPLITS * SKINNY_ROWS * 32;
 constexpr int SKINNY_VECTOR = 4;
 
-}  // namespace
-
-// `out[rows, outputs] = x[rows, cols] * w[outputs, cols]^T` with exact F32 inputs and F32
-// accumulation. Requires `outputs <= SKINNY_MAX_OUTPUTS`, `cols % 4 == 0`, a 16-byte aligned
-// `x` and an 8-byte aligned `w`. Grid: `ceil(rows / SKINNY_ROWS)` blocks of `SKINNY_THREADS`.
+// `out[rows, outputs] = x[rows, cols] * w[outputs, cols]^T` with exactly widened inputs and F32
+// accumulation. Requires `outputs <= SKINNY_MAX_OUTPUTS`, `cols % 4 == 0`, a four-element
+// aligned `x` and an 8-byte aligned `w`. Grid: `ceil(rows / SKINNY_ROWS)` blocks of `SKINNY_THREADS`.
 // Two resident blocks per SM bound the registers the unrolled reads may hold, which keeps every
 // toolkit from spilling while wide prompt batches still overlap blocks.
-extern "C" __global__ void __launch_bounds__(SKINNY_THREADS, 2) proj_dense_bf16_skinny(
-    float* __restrict__ out,
-    const float* __restrict__ x,
+template <typename T>
+__device__ __forceinline__ void project_skinny(
+    T* __restrict__ out,
+    const T* __restrict__ x,
     const __nv_bfloat16* __restrict__ w,
     int rows,
     int outputs,
@@ -42,12 +41,12 @@ extern "C" __global__ void __launch_bounds__(SKINNY_THREADS, 2) proj_dense_bf16_
     }
     if (row < rows) {
         const int vectors = cols / SKINNY_VECTOR;
-        const float4* xr = reinterpret_cast<const float4*>(x + static_cast<int64_t>(row) * cols);
+        const T* xr = x + static_cast<int64_t>(row) * cols;
         // Unrolled so one warp keeps several independent reads in flight: the reduction is short
         // enough that memory latency, not bandwidth, bounds it.
 #pragma unroll 4
         for (int v = split * 32 + lane; v < vectors; v += SKINNY_SPLITS * 32) {
-            const float4 xv = xr[v];
+            const float4 xv = load_quad(xr, v);
 #pragma unroll
             for (int n = 0; n < SKINNY_MAX_OUTPUTS; ++n) {
                 if (n < outputs) {
@@ -84,7 +83,21 @@ extern "C" __global__ void __launch_bounds__(SKINNY_THREADS, 2) proj_dense_bf16_
             for (int s = 0; s < SKINNY_SPLITS; ++s) {
                 sum += partial[r][s][n];
             }
-            out[static_cast<int64_t>(target) * outputs + n] = sum;
+            store_act(out + static_cast<int64_t>(target) * outputs + n, sum);
         }
     }
+}
+
+}  // namespace
+
+extern "C" __global__ void __launch_bounds__(SKINNY_THREADS, 2) proj_dense_bf16_skinny(
+    float* __restrict__ out, const float* __restrict__ x, const __nv_bfloat16* __restrict__ w,
+    int rows, int outputs, int cols) {
+    project_skinny(out, x, w, rows, outputs, cols);
+}
+
+extern "C" __global__ void __launch_bounds__(SKINNY_THREADS, 2) proj_dense_bf16_skinny_io(
+    uint16_t* __restrict__ out, const uint16_t* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w, int rows, int outputs, int cols) {
+    project_skinny(out, x, w, rows, outputs, cols);
 }

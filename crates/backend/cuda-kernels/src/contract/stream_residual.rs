@@ -1,6 +1,6 @@
 //! Kernel contract for multi-stream residual decoder operators.
 use crate::contract::attention::{KvBuffers, KvCache};
-use crate::contract::buffer::{Bf16, Buffer};
+use crate::contract::buffer::{Bf16, Buffer, FloatBuffer};
 use crate::contract::catalog::{QSA_HEAD_DIM, QSA_MAX_QUERY_GROUP};
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
@@ -163,6 +163,25 @@ pub struct StreamShape {
     pub width: usize,
 }
 
+/// What a fused scatter and norm reads and writes.
+#[derive(Clone, Copy, Debug)]
+pub struct ScatterNormBuffers<'a> {
+    /// The residual after the scatter, `[rows, streams, width]`.
+    pub updated: FloatBuffer<'a>,
+    /// `updated`, normalized per stream.
+    pub normalized: FloatBuffer<'a>,
+    /// The residual before the scatter.
+    pub residual: FloatBuffer<'a>,
+    /// The block output `[rows, width]` added to every stream.
+    pub block: FloatBuffer<'a>,
+    /// A shared output `[rows, width]` and its gate logit `[rows]`, added to `block`.
+    pub shared: Option<(FloatBuffer<'a>, FloatBuffer<'a>)>,
+    /// Injection logits `[rows, streams]`.
+    pub inject: FloatBuffer<'a>,
+    /// Norm weights `[streams, width]`.
+    pub weight: Buffer<'a, f32>,
+}
+
 /// Stream-residual operator family.
 pub trait StreamResidualOps: Send + Sync {
     /// Elementwise scalar multiplication `out[i] = x[i] * scale`.
@@ -171,8 +190,8 @@ pub trait StreamResidualOps: Send + Sync {
     fn scale_const(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        x: FloatBuffer<'_>,
         scale: f32,
     ) -> Result<()> {
         let _ = (recording, out, x, scale);
@@ -185,8 +204,8 @@ pub trait StreamResidualOps: Send + Sync {
     fn stream_broadcast(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        x: FloatBuffer<'_>,
         shape: StreamShape,
     ) -> Result<()> {
         let _ = (recording, out, x, shape);
@@ -199,8 +218,8 @@ pub trait StreamResidualOps: Send + Sync {
     fn grouped_rms_norm(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        x: FloatBuffer<'_>,
         weight: Buffer<'_, f32>,
         shape: StreamShape,
         epsilon: f32,
@@ -215,9 +234,9 @@ pub trait StreamResidualOps: Send + Sync {
     fn stream_gate_mean(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        xn: Buffer<'_, f32>,
-        gate: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        xn: FloatBuffer<'_>,
+        gate: FloatBuffer<'_>,
         shape: StreamShape,
     ) -> Result<()> {
         let _ = (recording, out, xn, gate, shape);
@@ -230,10 +249,10 @@ pub trait StreamResidualOps: Send + Sync {
     fn stream_scatter_add(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        residual: Buffer<'_, f32>,
-        block_out: Buffer<'_, f32>,
-        inject: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        residual: FloatBuffer<'_>,
+        block_out: FloatBuffer<'_>,
+        inject: FloatBuffer<'_>,
         shape: StreamShape,
     ) -> Result<()> {
         let _ = (recording, out, residual, block_out, inject, shape);
@@ -250,9 +269,9 @@ pub trait StreamResidualOps: Send + Sync {
     fn scale_split_silu(
         &self,
         recording: &Recording<'_>,
-        out_a: Buffer<'_, f32>,
-        out_b: Option<Buffer<'_, f32>>,
-        x: Buffer<'_, f32>,
+        out_a: FloatBuffer<'_>,
+        out_b: Option<FloatBuffer<'_>>,
+        x: FloatBuffer<'_>,
         scale: f32,
         rows: usize,
         total_width: usize,
@@ -281,10 +300,10 @@ pub trait StreamResidualOps: Send + Sync {
     fn scale_pair_silu(
         &self,
         recording: &Recording<'_>,
-        out_a: Buffer<'_, f32>,
-        out_b: Buffer<'_, f32>,
-        x_a: Buffer<'_, f32>,
-        x_b: Buffer<'_, f32>,
+        out_a: FloatBuffer<'_>,
+        out_b: FloatBuffer<'_>,
+        x_a: FloatBuffer<'_>,
+        x_b: FloatBuffer<'_>,
         scale: f32,
         rows: usize,
         width_a: usize,
@@ -306,10 +325,10 @@ pub trait StreamResidualOps: Send + Sync {
     fn gated_rms_norm_sigmoid(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        x: FloatBuffer<'_>,
         weight: Buffer<'_, f32>,
-        gate: Buffer<'_, f32>,
+        gate: FloatBuffer<'_>,
         shape: StreamShape,
         epsilon: f32,
     ) -> Result<()> {
@@ -323,9 +342,9 @@ pub trait StreamResidualOps: Send + Sync {
     fn sigmoid_mul(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
-        gate: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        x: FloatBuffer<'_>,
+        gate: FloatBuffer<'_>,
     ) -> Result<()> {
         let _ = (recording, out, x, gate);
         Err(unsupported("StreamResidualOps::sigmoid_mul"))
@@ -341,18 +360,34 @@ pub trait StreamResidualOps: Send + Sync {
     fn gated_add_scatter(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        residual: Buffer<'_, f32>,
-        moe_out: Buffer<'_, f32>,
-        shexp_out: Buffer<'_, f32>,
-        shexp_gate: Buffer<'_, f32>,
-        inject: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        residual: FloatBuffer<'_>,
+        moe_out: FloatBuffer<'_>,
+        shexp_out: FloatBuffer<'_>,
+        shexp_gate: FloatBuffer<'_>,
+        inject: FloatBuffer<'_>,
         shape: StreamShape,
     ) -> Result<()> {
         let _ = (
             recording, out, residual, moe_out, shexp_out, shexp_gate, inject, shape,
         );
         Err(unsupported("StreamResidualOps::gated_add_scatter"))
+    }
+
+    /// Fused stream scatter add and grouped RMS norm of its result: writes the updated residual
+    /// and its normalized form while reading the residual once. The updated residual may share
+    /// storage with the old one. Returns whether the backend covers the shape.
+    /// # Errors
+    /// Fails when buffer extents disagree or the launch is rejected.
+    fn scatter_norm(
+        &self,
+        recording: &Recording<'_>,
+        buffers: ScatterNormBuffers<'_>,
+        shape: StreamShape,
+        epsilon: f32,
+    ) -> Result<bool> {
+        let _ = (recording, buffers, shape, epsilon);
+        Ok(false)
     }
 
     /// Block-pooled sparse causal attention: update indexer K-pool, score & select top blocks,

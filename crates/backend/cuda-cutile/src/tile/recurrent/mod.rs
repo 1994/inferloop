@@ -6,12 +6,12 @@
 macro_rules! with_state {
     ($state:expr, |$buffer:ident| $bind:expr, |$tensor:pat_param, $dtype:ident| $body:block) => {
         match $state {
-            $crate::tile::recurrent::StateBuffer::F32($buffer) => {
+            $crate::tile::recurrent::FloatBuffer::F32($buffer) => {
                 let $tensor = $bind?;
                 let $dtype = String::from(<f32 as cuda_core::DType>::DTYPE.as_str());
                 $body
             }
-            $crate::tile::recurrent::StateBuffer::Bf16(buffer) => {
+            $crate::tile::recurrent::FloatBuffer::Bf16(buffer) => {
                 let $buffer = $crate::tile::projection::retyped_bf16(buffer);
                 let $tensor = $bind?;
                 let $dtype = String::from(<cutile::half::bf16 as cuda_core::DType>::DTYPE.as_str());
@@ -33,7 +33,7 @@ mod slot_recurrent_kernels;
 
 pub use contract::{SCAN_COLUMNS, TileRecurrent, WIDE_SCAN_COLUMNS, WIDE_SCAN_VALUE_HEADS};
 pub use conv_prefill_kernels::kernels as conv_prefill;
-pub(super) use infer_cuda_kernels::contract::kernels::StateBuffer;
+pub(super) use infer_cuda_kernels::contract::buffer::FloatBuffer;
 pub use pool::{TileRecurrentPool, pack_parameters};
 pub use recurrent_checkpoint_kernels::checkpoint as recurrent_checkpoint;
 pub use recurrent_chunk_kernels::kernels as recurrent_chunk;

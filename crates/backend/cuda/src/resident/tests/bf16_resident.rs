@@ -1,5 +1,6 @@
 //! End-to-end resident BF16 GPU fixtures covering bridged FP8 projections, pooled FP8 KV
-//! verification, GDN recurrent verification, device-side greedy readout, and sparse attention.
+//! verification, GDN recurrent verification, device-side greedy readout, sparse attention, and
+//! routed experts between hyper-connection streams.
 use crate::AttentionProfile;
 use crate::RecurrentProfile;
 use crate::constants::{CONV_KERNEL_SIZE, KV_BLOCK_TOKENS, METADATA_FIELDS};
@@ -15,6 +16,7 @@ use crate::resident::batch::States;
 use crate::resident::batch_projection;
 use crate::resident::buffers::buffer;
 use crate::resident::capture::{Capture, CaptureMode};
+use crate::resident::moe::{ExpertBank, ExpertStorage};
 use crate::resident::narrow_kv::NarrowCaches;
 use crate::resident::slot_batch::SlotPool;
 use crate::resident::{
@@ -24,8 +26,8 @@ use crate::resident::{
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use infer_core::{Error, OpId, Result, TensorId};
 use infer_ir::{
-    DType, DataflowGraph, DeviceTimingMode, SparseAttention, StateKind, TensorNode, TensorOp,
-    TensorSpec, TensorStorage, ValueHeadOrder,
+    DType, DataflowGraph, DeviceTimingMode, RouteScoring, SparseAttention, StateKind, TensorNode,
+    TensorOp, TensorSpec, TensorStorage, ValueHeadOrder,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -53,6 +55,12 @@ const GDN_KEY_HEADS: usize = 2;
 const GDN_VALUE_HEADS: usize = 4;
 const GDN_HEAD_DIM: usize = 16;
 const GDN_QKV_WIDTH: usize = (2 * GDN_KEY_HEADS + GDN_VALUE_HEADS) * GDN_HEAD_DIM;
+const STREAMS: usize = 2;
+const EXPERTS: usize = 4;
+const ACTIVE_EXPERTS: usize = 2;
+const EXPERT_WIDTH: usize = 32;
+/// Columns one E4M3 scale byte covers in an NVFP4 expert row.
+const NVFP4_SCALE_COLUMNS: usize = 16;
 const ARENA_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 const FP8_REL_TOL: f32 = 0.02;
 const FP8_KV_REL_TOL: f32 = 0.03;
@@ -566,7 +574,7 @@ fn bf16_pooled_verify_shared_fp8_kv_matches_f32() -> Result<()> {
         KV_CAPACITY,
         HIDDEN_DIM,
         (VOCAB_SIZE, VERIFY_WIDTH),
-        Some(KV_BLOCK_TOKENS),
+        Some(SLOT_WIDTH * KV_BLOCK_TOKENS),
     )?;
     let mut bf16_pool = SlotPool::new(
         &device,
@@ -576,8 +584,14 @@ fn bf16_pooled_verify_shared_fp8_kv_matches_f32() -> Result<()> {
         KV_CAPACITY,
         HIDDEN_DIM,
         (VOCAB_SIZE, VERIFY_WIDTH),
-        Some(KV_BLOCK_TOKENS),
+        Some(SLOT_WIDTH * KV_BLOCK_TOKENS),
     )?;
+    // Paged KV has no rows until a slot leases pages; unleased slots would share page zero.
+    for pool in [&mut f32_pool, &mut bf16_pool] {
+        for slot in 0..SLOT_WIDTH {
+            assert!(pool.assign(slot, KV_CAPACITY, &device)?);
+        }
+    }
     let lanes = [
         (0usize, 0usize, 1u32, 0usize, 0usize),
         (0, 1, 2, 1, 1),
@@ -1207,5 +1221,231 @@ fn bf16_sparse_attention_single_and_pooled_verify_match_f32() -> Result<()> {
         BF16_REL_TOL,
         "sparse verify slot1",
     );
+    Ok(())
+}
+
+/// Appends nodes whose output is a new activation; weights and activations share one id sequence.
+#[derive(Default)]
+struct GraphBuilder {
+    graph: DataflowGraph,
+    next: u64,
+}
+
+impl GraphBuilder {
+    const fn id(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+
+    fn act(&mut self, len: usize) -> Result<TensorId> {
+        let id = self.id();
+        push_act(&mut self.graph, id, len)
+    }
+
+    fn weight(&mut self, shape: [usize; 2]) -> Result<TensorId> {
+        let id = self.id();
+        push_weight(&mut self.graph, id, shape.to_vec(), &format!("weight{id}"))
+    }
+
+    fn node(&mut self, op: TensorOp, inputs: Vec<TensorId>, len: usize) -> Result<TensorId> {
+        let output = self.act(len)?;
+        let id = self.id();
+        push_node(&mut self.graph, id, op, inputs, vec![output], vec![])?;
+        Ok(output)
+    }
+
+    fn linear(&mut self, x: TensorId, rows: usize) -> Result<TensorId> {
+        let weight = self.weight([rows, HIDDEN_DIM])?;
+        self.node(TensorOp::Linear, vec![x, weight], rows)
+    }
+
+    /// One routed projection and the bank its first weight names.
+    fn experts(&mut self, x: TensorId, routes: TensorId, per_expert: bool) -> Result<TensorId> {
+        let (input, output) = if per_expert {
+            (EXPERT_WIDTH, HIDDEN_DIM)
+        } else {
+            (HIDDEN_DIM, EXPERT_WIDTH)
+        };
+        let mut inputs = vec![x, routes];
+        for _ in 0..EXPERTS {
+            inputs.push(self.weight([output, input])?);
+        }
+        let op = TensorOp::ExpertLinear {
+            experts: EXPERTS,
+            active: ACTIVE_EXPERTS,
+            input,
+            output,
+            routed_input: per_expert,
+        };
+        self.node(op, inputs, ACTIVE_EXPERTS * output)
+    }
+}
+
+/// One hyper-connection block around a routed and a shared expert, as the Qwen4 decoder has it.
+fn expert_stream_graph() -> Result<DataflowGraph> {
+    let mut b = GraphBuilder::default();
+    let streams = STREAMS;
+    let mean = || TensorOp::StreamGateMean { streams };
+    let input = b.act(HIDDEN_DIM)?;
+    let total = STREAMS * HIDDEN_DIM;
+    let residual = b.node(TensorOp::StreamBroadcast { streams }, vec![input], total)?;
+    let gamma = b.weight([1, total])?;
+    let norm = TensorOp::GroupedRmsNorm {
+        streams,
+        head_dim: HIDDEN_DIM,
+        epsilon: SPARSE_NORM_EPS,
+        offset: 0.0,
+    };
+    let normed = b.node(norm, vec![residual, gamma], total)?;
+    let mixed = b.node(mean(), vec![normed, normed], HIDDEN_DIM)?;
+    let scores = b.linear(mixed, EXPERTS)?;
+    let shared = b.linear(mixed, HIDDEN_DIM)?;
+    let scalar = b.linear(mixed, 1)?;
+    let inject = b.linear(mixed, STREAMS)?;
+    let route = TensorOp::MoeRoute {
+        experts: EXPERTS,
+        active: ACTIVE_EXPERTS,
+        normalize: true,
+        scoring: RouteScoring::Softmax,
+    };
+    let routes = b.node(route, vec![scores], 2 * ACTIVE_EXPERTS)?;
+    let gate = b.experts(mixed, routes, false)?;
+    let up = b.experts(mixed, routes, false)?;
+    let width = ACTIVE_EXPERTS * EXPERT_WIDTH;
+    let gate = b.node(TensorOp::Silu, vec![gate], width)?;
+    let product = b.node(TensorOp::Multiply, vec![gate, up], width)?;
+    let down = b.experts(product, routes, true)?;
+    let combine = TensorOp::MoeCombine {
+        active: ACTIVE_EXPERTS,
+        hidden: HIDDEN_DIM,
+    };
+    let combined = b.node(combine, vec![down, routes], HIDDEN_DIM)?;
+    let scalar = b.node(TensorOp::Sigmoid, vec![scalar], 1)?;
+    let shared = b.node(TensorOp::Scale, vec![shared, scalar], HIDDEN_DIM)?;
+    let block = b.node(TensorOp::Add, vec![combined, shared], HIDDEN_DIM)?;
+    let scatter = TensorOp::StreamScatterAdd { streams };
+    let output = b.node(scatter, vec![residual, block, inject], total)?;
+    let hidden = b.node(mean(), vec![output, output], HIDDEN_DIM)?;
+    let logits = b.linear(hidden, VOCAB_SIZE)?;
+    let mut graph = b.graph;
+    graph.input = Some(input);
+    graph.hidden = Some(hidden);
+    graph.logits = Some(logits);
+    graph.plan_lifetimes()?;
+    Ok(graph)
+}
+
+fn nvfp4_bank(device: &CudaDevice, rows: usize, columns: usize, salt: usize) -> Result<ExpertBank> {
+    let elements = EXPERTS * rows * columns;
+    let codes = (0..elements / 2)
+        .map(|i| u8::try_from((i * 37 + salt * 13) % 256).unwrap_or(0))
+        .collect();
+    // E4M3 bytes around 1.0, so a block's codes keep their magnitude.
+    let scales = (0..elements / NVFP4_SCALE_COLUMNS)
+        .map(|i| u8::try_from(52 + (i + salt) % 8).unwrap_or(0))
+        .collect();
+    Ok(ExpertBank {
+        projection: ExpertStorage::Nvfp4 {
+            codes: device.runtime().upload(codes)?,
+            scales: device.runtime().upload(scales)?,
+            factors: device.runtime().upload(vec![0.125f32; EXPERTS])?,
+        },
+        experts: EXPERTS,
+        rows,
+        columns,
+        quantized_inputs: false,
+    })
+}
+
+fn expert_stream_weights(
+    device: &CudaDevice,
+    graph: &DataflowGraph,
+    dtype: ActivationDtype,
+) -> Result<ProgramWeights> {
+    let mut weights = base_weights(dtype, AttentionProfile::Bf16, SLOT_WIDTH);
+    for (salt, node) in graph.nodes.iter().enumerate() {
+        match node.op {
+            TensorOp::Linear => {
+                let rows = graph
+                    .tensors
+                    .iter()
+                    .find(|tensor| tensor.id == node.inputs[1])
+                    .map_or(0, |tensor| tensor.shape[0]);
+                let weight = upload_dense(device, rows, HIDDEN_DIM, salt)?;
+                weights
+                    .projections
+                    .insert(node.inputs[1], ProjectionWeight::Dense(weight));
+            }
+            TensorOp::GroupedRmsNorm { .. } => {
+                let gamma = vec![1.0f32; STREAMS * HIDDEN_DIM];
+                weights
+                    .constants
+                    .insert(node.inputs[1], device.runtime().upload(gamma)?);
+            }
+            TensorOp::ExpertLinear { input, output, .. } => {
+                let bank = nvfp4_bank(device, output, input, salt)?;
+                weights.expert_banks.insert(node.inputs[2], bank);
+            }
+            _ => {}
+        }
+    }
+    Ok(weights)
+}
+
+/// Capture `graph` over a fresh arena, whole runs at a time when `fused`, and read its logits.
+fn run_expert_streams(
+    device: &CudaDevice,
+    graph: &DataflowGraph,
+    dtype: ActivationDtype,
+    fused: bool,
+) -> Result<Vec<f32>> {
+    let weights = expert_stream_weights(device, graph, dtype)?;
+    let resolved = ActivationDtype::resolve(graph, &weights, AttentionProfile::Bf16, None);
+    assert_eq!(resolved, ActivationDtype::Bf16, "the graph has a BF16 form");
+    let mut arena = ActivationArena::new_with_dtype(device, graph, ARENA_BUDGET_BYTES, dtype)?;
+    let bridge = ActivationArena::bridge_elements_for(graph, &weights, dtype, 1)?;
+    arena.allocate_bridge(device, bridge)?;
+    let input = graph.input.ok_or_else(|| Error::invalid("graph input"))?;
+    let logits = graph.logits.ok_or_else(|| Error::invalid("graph logits"))?;
+    let values = synth_bf16(HIDDEN_DIM, 5);
+    let wide = values.iter().map(|value| value.to_f32()).collect();
+    let (narrow, wide) = (
+        device.runtime().upload(values)?,
+        device.runtime().upload(wide)?,
+    );
+    device.runtime().enqueue(|transfers| match dtype {
+        ActivationDtype::F32 => transfers.copy(arena.activation(input)?, wide.buffer()),
+        ActivationDtype::Bf16 => {
+            transfers.copy(arena.activation_bf16(input)?, narrow.bf16_buffer())
+        }
+    })?;
+    if fused {
+        return run_fp8_single(device, graph, &mut arena, &weights, logits);
+    }
+    // One node per graph has no neighbour to fuse with.
+    for node in &graph.nodes {
+        let single = DataflowGraph {
+            nodes: vec![node.clone()],
+            ..graph.clone()
+        };
+        run_fp8_single(device, &single, &mut arena, &weights, logits)?;
+    }
+    device.read_buffer(arena.activation(logits)?)
+}
+
+#[test]
+#[ignore = "cuda-device: requires an NVIDIA GPU; run under tools/bench/safe-run.sh"]
+fn bf16_expert_streams_match_f32_fused_and_node_by_node() -> Result<()> {
+    let device = CudaDevice::new(0)?;
+    let graph = expert_stream_graph()?;
+    let want = run_expert_streams(&device, &graph, ActivationDtype::F32, false)?;
+    for (dtype, fused, label) in [
+        (ActivationDtype::F32, true, "F32 fused"),
+        (ActivationDtype::Bf16, false, "BF16 node by node"),
+        (ActivationDtype::Bf16, true, "BF16 fused"),
+    ] {
+        let got = run_expert_streams(&device, &graph, dtype, fused)?;
+        check_same_vectors(&got, &want, BF16_REL_TOL, label);
+    }
     Ok(())
 }

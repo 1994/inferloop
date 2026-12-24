@@ -9,7 +9,7 @@ use crate::resident::{
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{
     Bf16, Buffer, ConvBf16Buffers, ConvBuffers, ConvKernel, DeltaBf16Buffers, DeltaBuffers,
-    DeltaStepPlan, StateBuffer,
+    DeltaStepPlan, FloatBuffer,
 };
 use infer_ir::{TensorNode, TensorOp};
 #[cfg(test)]
@@ -219,7 +219,7 @@ impl Capture<'_> {
         node: &TensorNode,
         plan: &DeltaStepPlan,
         output: Buffer<'_, f32>,
-        state: StateBuffer<'_>,
+        state: FloatBuffer<'_>,
     ) -> Result<()> {
         self.weights
             .kernels
@@ -246,7 +246,7 @@ impl Capture<'_> {
         node: &TensorNode,
         plan: &DeltaStepPlan,
         output: Buffer<'_, Bf16>,
-        state: StateBuffer<'_>,
+        state: FloatBuffer<'_>,
     ) -> Result<()> {
         self.weights
             .kernels

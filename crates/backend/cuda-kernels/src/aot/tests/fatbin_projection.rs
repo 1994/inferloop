@@ -746,6 +746,51 @@ fn fatbin_projection_dense_skinny_matches_reference() {
     );
 }
 
+/// The BF16 form of the many-row projection with at most eight outputs, past the rows the
+/// matrix-vector kernels take, against an F64 reference over the same BF16 inputs.
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_projection_dense_skinny_bf16_matches_reference() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    for (rows, outputs, cols) in [(37, 4, 8192), (128, 1, 2048), (300, 8, 260)] {
+        let x: Vec<bf16> = skinny_input(rows, cols)
+            .into_iter()
+            .map(bf16::from_f32)
+            .collect();
+        let w = skinny_weight(outputs, cols);
+        let d_x = device.upload(x.clone()).expect("x");
+        let d_w = device.upload(w.clone()).expect("w");
+        let d_out = device
+            .upload(vec![bf16::from_f32(f32::NAN); rows * outputs])
+            .expect("out");
+        run_graph(&device, |rec| {
+            let plan = DenseRowsPlan {
+                kernel: DenseKernel::Native,
+                rows,
+                outputs,
+                columns: cols,
+            };
+            let (out, x) = (d_out.bf16_buffer(), d_x.bf16_buffer());
+            proj.dense_bf16(rec, &plan, out, x, d_w.bf16_buffer())
+        })
+        .expect("skinny bf16");
+        let got = device.read(&d_out).expect("read");
+        for (index, value) in got.iter().enumerate() {
+            let (r, o) = (index / outputs, index % outputs);
+            let want: f64 = (0..cols)
+                .map(|c| f64::from(x[r * cols + c].to_f32()) * f64::from(w[o * cols + c].to_f32()))
+                .sum();
+            // Half a BF16 unit in the last place, plus the F32 accumulation.
+            let limit = want.abs().mul_add(1.0 / 256.0, 1e-3);
+            assert!(
+                (f64::from(value.to_f32()) - want).abs() <= limit,
+                "skinny bf16 {rows}x{outputs}x{cols} at {index}: {value:?} vs {want}"
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_projection_dense_segments_parity() {
@@ -813,10 +858,10 @@ fn fatbin_projection_dense_segments_parity() {
         assert!(proj.dense_hc_up_gate(
             rec,
             2,
-            d_hc_out.buffer(),
-            d_x2.buffer(),
+            d_hc_out.buffer().into(),
+            d_x2.buffer().into(),
             d_hc_w.bf16_buffer(),
-            d_hc_xn.buffer(),
+            d_hc_xn.buffer().into(),
             streams,
         )?);
         Ok(())

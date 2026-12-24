@@ -478,10 +478,10 @@ fn check_hc_up_gate(
             .dense_hc_up_gate(
                 scope,
                 rows,
-                buffer(&out_dev)?,
-                buffer(&lo_dev)?,
+                buffer(&out_dev)?.into(),
+                buffer(&lo_dev)?.into(),
                 buffer(weight)?,
-                buffer(&xn_dev)?,
+                buffer(&xn_dev)?.into(),
                 streams,
             )
             .map_err(error)?

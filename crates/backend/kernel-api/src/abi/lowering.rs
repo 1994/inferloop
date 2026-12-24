@@ -593,6 +593,11 @@ impl NodeArgs {
                     "gated add scatter has no fused kernel lowering",
                 ));
             }
+            FusedRun::ScatterNorm(_) => {
+                return Err(Error::unsupported(
+                    "scatter norm has no fused kernel lowering",
+                ));
+            }
             FusedRun::ScaledSilu(_) | FusedRun::ScaleSplitSilu(_) | FusedRun::ScalePairSilu(_) => {
                 return Err(Error::unsupported(
                     "scaled silu has no fused kernel lowering",

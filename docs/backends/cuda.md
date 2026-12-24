@@ -67,6 +67,7 @@ host 只看到 `(family, contract)`；矩阵在构造期解析成 `Kernels`，�
 - 仅面向 CUDA 的共享设备原语统一放在 `crates/backend/cuda-kernels/kernels/common/`（`namespace infer_cuda`，以 `#pragma once` 保护，构建时对全部目标架构做零 spill 编译检查，不额外嵌入 fatbin）：
   - `reduce.cuh`：满 warp XOR butterfly 归约（`16 -> 8 -> 4 -> 2 -> 1`，全 32 lane 参与，顺序固定且对所有 lane 按位一致），含 `warp_sum` / `warp_max` / `block_sum` / `block_max` 及循环可复用的 `block_sum_reusable`。
   - `convert.cuh`：BF16/FP16/FP8 E4M3/FP4 E2M1 转换与打包，显式区分 IEEE E4M3FN qNaN（`fp8_e4m3_to_f32`、`fp8x2_to_f32x2`、`fp8_e4m3_to_f32_sw`）、饱和 `±448`（`fp8_e4m3_to_f32_sat`）与扩展有限 `±480`（`fp8_e4m3_to_f32_ext`、`fp8x2_to_f32x2_ext`）语义；编码使用 RN-ties-to-even `satfinite`。兼容 CUDA 12.4+，不依赖 `<cuda_fp4.h>`。
+  - `activation.cuh`：F32 / BF16 激活的 `load_act`、`store_act`、`load_quad`、`store_quad` 重载。按元素类型写成模板的 kernel 用它读写激活，累加始终在 F32。
   - `math.cuh`：与既有算子族求值顺序一致的 `sigmoid_f`、`silu_f`、`silu_f32`、`safe_exp2`。
   - `canonical_fp8.cuh`：供 4 组 `STRICT` canonical FP8 SIMT attention 内核共用的 `canonical_exp`、`widen_pair`、`paired_half`、`add_pair`、`weighted_value`、`key_layout`、`dot_eight`。
   - `mma.cuh`：按最低 SM 能力精确门控的 `smem_u32`、`paged_kv_row`、`cp.async`、`ldmatrix`、`mma.sync`（SM80+ BF16/FP16、SM89+ FP8）及 SM90a（`__CUDA_ARCH_FEAT_SM90_ALL`）`wgmma` 与 128B swizzle 描述符辅助。
@@ -74,7 +75,20 @@ host 只看到 `(family, contract)`；矩阵在构造期解析成 `Kernels`，�
 - CUDA 静态门禁（`tools/cuda/check_cuda_lint.py` + `tools/cuda/cuda-lint-baseline.json`）以只降不升的基线约束五项规则：禁止 kernel 文件定义与 `kernels/common/` 同名的 `__device__` 辅助函数、禁止跨文件重复定义 `__device__` 辅助函数、单文件上限 600 行（大算子族按职责与算法域拆成语义化 `.cuh` 子模块，并由薄 `.cu` 编译单元按域编入独立 fatbin）、禁止 `_\d+\.cuh$` 数字分片文件名、单函数（`__device__` / `__global__`）上限 150 行。消减或拆分后通过 `--shrink-baseline` 收紧基线，工具拒绝任何新增或增长。
 - 驱动 PTX JIT 版本有限的环境只接受 SASS cubin。
 
-## 12.5 改动入口
+## 12.5 激活精度
+
+`ActivationDtype::resolve` 在加载期按图与权重一次选定激活 arena 的元素类型：所有投影权重都是稠密 BF16、且每个算子都有 BF16 形式时用 BF16，否则整张图用 F32。常量、循环状态与归一化权重不随它改变。
+
+BF16 arena 里仍有一部分槽是 F32，由 `ActivationArena::wide_tensors` 从图推出，不按模型列举：
+
+- logits；
+- 专家算子之间传递的张量：路由分数、路由表（专家编号与权重写在同一行，编号不能舍入）、各专家投影及其门控乘积。
+
+跨越这条边界的只有专家块的输入与合并后的输出：输入在录制时加宽到 arena 的桥接缓冲，输出合并后再收窄。桥接缓冲由 `bridge_elements_for` 按图报价，捕获前分配，捕获期间不再分配。
+
+算子契约用 `FloatBuffer` 接收激活，同一次录制里的激活必须是同一种元素类型，混用会报错；AOT 实现按元素类型选对应入口。新增算子要进入 BF16 图，需要同时提供 BF16 入口并加入 `resolve` 的列表。
+
+## 12.6 改动入口
 
 | 要做的事 | 改这里 | 不要做 |
 |---|---|---|

@@ -67,12 +67,9 @@ __device__ __forceinline__ bool ple_select_row(
     return true;
 }
 
-}  // namespace
-
-extern "C" {
-
-__global__ void ple_gate(
-    float* out, const float* key, const float* query, const float* value,
+template <typename T>
+__device__ __forceinline__ void ple_gate_impl(
+    T* out, const T* key, const T* query, const T* value,
     int rows, int streams, int hidden) {
     await_predecessor();
     __shared__ float shared[MAX_WARPS];
@@ -81,13 +78,13 @@ __global__ void ple_gate(
         return;
     }
     const int row = group / streams;
-    const float* k = key + static_cast<int64_t>(group) * hidden;
-    const float* q = query + static_cast<int64_t>(group) * hidden;
-    const float* v = value + static_cast<int64_t>(row) * hidden;
-    float* dst = out + static_cast<int64_t>(group) * hidden;
+    const T* k = key + static_cast<int64_t>(group) * hidden;
+    const T* q = query + static_cast<int64_t>(group) * hidden;
+    const T* v = value + static_cast<int64_t>(row) * hidden;
+    T* dst = out + static_cast<int64_t>(group) * hidden;
     float dot = 0.0f;
     for (int d = threadIdx.x; d < hidden; d += blockDim.x) {
-        dot += k[d] * q[d];
+        dot += load_act(k[d]) * load_act(q[d]);
     }
     const float total = block_sum(dot, shared);
     const float s = total * rsqrtf(static_cast<float>(hidden));
@@ -95,12 +92,13 @@ __global__ void ple_gate(
     const float mag = sqrtf(fmaxf(fabsf(s), PLE_GATE_CLAMP));
     const float gate = sigmoid_f(sgn * mag);
     for (int d = threadIdx.x; d < hidden; d += blockDim.x) {
-        dst[d] = v[d] * gate;
+        store_act(dst + d, load_act(v[d]) * gate);
     }
 }
 
-__global__ void ple_dilated_conv_lanes(
-    float* out, float* state, const float* x, const float* weight, const int* meta,
+template <typename T>
+__device__ __forceinline__ void ple_dilated_conv_lanes_impl(
+    T* out, float* state, const T* x, const float* weight, const int* meta,
     int lanes, int channels, int kernel, int dilation, int check_active) {
     await_predecessor();
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -115,13 +113,13 @@ __global__ void ple_dilated_conv_lanes(
     const int hist = (kernel - 1) * dilation;
     float* past = state + (static_cast<int64_t>(lane) * channels + ch) * hist;
     const float* w = weight + static_cast<int64_t>(ch) * kernel;
-    const float cur = x[idx];
+    const float cur = load_act(x[idx]);
     float sum = 0.0f;
     for (int k = 0; k < kernel - 1; ++k) {
         sum += past[k * dilation] * w[k];
     }
     sum += cur * w[kernel - 1];
-    out[idx] = silu_f(sum);
+    store_act(out + idx, silu_f(sum));
     for (int h = 0; h < hist - 1; ++h) {
         past[h] = past[h + 1];
     }
@@ -130,8 +128,9 @@ __global__ void ple_dilated_conv_lanes(
     }
 }
 
-__global__ void ple_dilated_conv_prefill(
-    float* out, float* state, const float* x, const float* weight, const int* meta,
+template <typename T>
+__device__ __forceinline__ void ple_dilated_conv_prefill_impl(
+    T* out, float* state, const T* x, const float* weight, const int* meta,
     int channels, int kernel, int dilation) {
     await_predecessor();
     const int ch = blockIdx.x * blockDim.x + threadIdx.x;
@@ -151,13 +150,13 @@ __global__ void ple_dilated_conv_prefill(
         hbuf[h] = past[h];
     }
     for (int t = 0; t < active_rows; ++t) {
-        const float cur = x[static_cast<int64_t>(t) * channels + ch];
+        const float cur = load_act(x[static_cast<int64_t>(t) * channels + ch]);
         float sum = 0.0f;
         for (int k = 0; k < kernel - 1; ++k) {
             sum += hbuf[k * dilation] * w[k];
         }
         sum += cur * w[kernel - 1];
-        out[static_cast<int64_t>(t) * channels + ch] = silu_f(sum);
+        store_act(out + static_cast<int64_t>(t) * channels + ch, silu_f(sum));
         for (int h = 0; h < hist - 1; ++h) {
             hbuf[h] = hbuf[h + 1];
         }
@@ -168,6 +167,48 @@ __global__ void ple_dilated_conv_prefill(
     for (int h = 0; h < hist; ++h) {
         past[h] = hbuf[h];
     }
+}
+
+}  // namespace
+
+extern "C" {
+
+__global__ void ple_gate(
+    float* out, const float* key, const float* query, const float* value, int rows, int streams,
+    int hidden) {
+    ple_gate_impl(out, key, query, value, rows, streams, hidden);
+}
+
+__global__ void ple_gate_bf16(
+    uint16_t* out, const uint16_t* key, const uint16_t* query, const uint16_t* value, int rows,
+    int streams, int hidden) {
+    ple_gate_impl(out, key, query, value, rows, streams, hidden);
+}
+
+__global__ void ple_dilated_conv_lanes(
+    float* out, float* state, const float* x, const float* weight, const int* meta, int lanes,
+    int channels, int kernel, int dilation, int check_active) {
+    ple_dilated_conv_lanes_impl(
+        out, state, x, weight, meta, lanes, channels, kernel, dilation, check_active);
+}
+
+__global__ void ple_dilated_conv_lanes_bf16(
+    uint16_t* out, float* state, const uint16_t* x, const float* weight, const int* meta,
+    int lanes, int channels, int kernel, int dilation, int check_active) {
+    ple_dilated_conv_lanes_impl(
+        out, state, x, weight, meta, lanes, channels, kernel, dilation, check_active);
+}
+
+__global__ void ple_dilated_conv_prefill(
+    float* out, float* state, const float* x, const float* weight, const int* meta,
+    int channels, int kernel, int dilation) {
+    ple_dilated_conv_prefill_impl(out, state, x, weight, meta, channels, kernel, dilation);
+}
+
+__global__ void ple_dilated_conv_prefill_bf16(
+    uint16_t* out, float* state, const uint16_t* x, const float* weight, const int* meta,
+    int channels, int kernel, int dilation) {
+    ple_dilated_conv_prefill_impl(out, state, x, weight, meta, channels, kernel, dilation);
 }
 
 __global__ void ple_gather_fp8(

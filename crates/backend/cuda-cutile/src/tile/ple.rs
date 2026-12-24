@@ -3,7 +3,7 @@
 use crate::tile::runtime::Argument;
 use crate::tile::stream_residual::{THREADS, grid, idx, record, row_threads};
 use infer_core::{Error, Result};
-use infer_cuda_kernels::contract::buffer::Buffer;
+use infer_cuda_kernels::contract::buffer::{Buffer, FloatBuffer};
 use infer_cuda_kernels::contract::ple::{
     DilatedConvPlan, MAX_PLE_CONV_HISTORY, PleGatherFormat, PleGatherPlan, PleOps,
 };
@@ -32,12 +32,13 @@ impl PleOps for TilePle {
     fn ple_gate(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        key: Buffer<'_, f32>,
-        query: Buffer<'_, f32>,
-        value: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        key: FloatBuffer<'_>,
+        query: FloatBuffer<'_>,
+        value: FloatBuffer<'_>,
         shape: StreamShape,
     ) -> Result<()> {
+        let [out, key, query, value] = FloatBuffer::all_f32([out, key, query, value])?;
         let StreamShape {
             rows,
             streams,
@@ -78,15 +79,16 @@ impl PleOps for TilePle {
     fn ple_dilated_conv_lanes(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
         state: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
+        x: FloatBuffer<'_>,
         weight: Buffer<'_, f32>,
         metadata: Buffer<'_, i32>,
         lanes: usize,
         plan: DilatedConvPlan,
         check_active: bool,
     ) -> Result<()> {
+        let [out, x] = FloatBuffer::all_f32([out, x])?;
         let DilatedConvPlan {
             channels,
             kernel,
@@ -131,13 +133,14 @@ impl PleOps for TilePle {
     fn ple_dilated_conv_prefill(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
         state: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
+        x: FloatBuffer<'_>,
         weight: Buffer<'_, f32>,
         metadata: Buffer<'_, i32>,
         plan: DilatedConvPlan,
     ) -> Result<()> {
+        let [out, x] = FloatBuffer::all_f32([out, x])?;
         let DilatedConvPlan {
             channels,
             kernel,
