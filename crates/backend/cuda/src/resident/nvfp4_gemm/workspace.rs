@@ -1,6 +1,8 @@
 //! Per-program activation quantization buffers, retained as long as captured graphs.
 mod preparation;
 mod vendor_fp4;
+pub use vendor_fp4::{MlpExtents, MlpScales};
+
 use super::super::buffers::{RowMajor, buffer};
 use super::super::capture::error as capture_error;
 use super::quant_reuse::{CaptureQuantReuse, QuantKey, QuantKind, QuantPairRole};
@@ -109,6 +111,8 @@ pub struct Workspace {
     /// Lt handle, descriptors and original weight allocations outlive every program capture.
     vendor_fp8: vendor_fp8::Support,
     vendor_fp4: nvfp4::Support,
+    /// Tiled block scales of one library FP4 projection, rewritten by every one of them.
+    fp4_scale_tiles: Option<Allocation<f8e4m3fn>>,
     /// Explicit diagnostic override; production automatic choices still require exact gates.
     vendor_diagnostic: bool,
     /// Keyed by `(rows, columns, scale_columns)`: per-channel and block-scaled FP8 share an
@@ -326,8 +330,7 @@ impl Workspace {
         delegated_dense: bool,
     ) -> Result<Self> {
         let vendor_fp8 = vendor_fp8::Support::new_with(device, true);
-        let vendor_fp4 =
-            nvfp4::Support::new(&vendor_fp8, &weights.resident_tuning, weights.autotune);
+        let vendor_fp4 = nvfp4::Support::new(&vendor_fp8);
         let mut workspace = Self {
             quant_reuse: CaptureQuantReuse::default(),
             norm_maximum: None,
@@ -342,6 +345,7 @@ impl Workspace {
             fp8_strategies: BTreeMap::new(),
             vendor_fp8,
             vendor_fp4,
+            fp4_scale_tiles: None,
             vendor_diagnostic: vendor_diagnostic_enabled(),
             dense_split_scratch: None,
             expert_routes: None,
@@ -512,8 +516,6 @@ impl Workspace {
         input: Buffer<'_, f32>,
         (rows, columns, hidden): (usize, usize, usize),
     ) -> Result<()> {
-        let pointer = input.address();
-        let pending = self.norm_fp4.take();
         let (ProjectionWeight::Fp4(..), ProjectionWeight::Fp4(..)) = (gate, up) else {
             return Err(capture::error("fused SwiGLU weights"));
         };
@@ -533,38 +535,11 @@ impl Workspace {
         if !self.gate_up_swiglu_ready(rows, columns, hidden) {
             return Err(capture::error("fused SwiGLU geometry"));
         }
-        // Both writes replace shared quantization buffers; no reuse permit may span them.
-        self.quant_reuse.clear();
+        self.quantize_swiglu_input((contract, scope), input, input_scale, (rows, columns))?;
         let missing = || capture::error("FP4 quantization workspace missing");
         let (q, qs) = self.buffers.get(&(rows, columns)).ok_or_else(missing)?;
         let (codes, code_scales) = self.buffers.get(&(rows, hidden)).ok_or_else(missing)?;
         let (q, qs) = (q.operand(), qs.operand());
-        let ready = pending.is_some_and(|pending| {
-            pending.binding
-                == norm_fp4::Binding {
-                    pointer,
-                    rows,
-                    columns,
-                    scale_bits: input_scale.to_bits(),
-                    codes: q.address(),
-                    scales: qs.address(),
-                }
-        });
-        #[cfg(test)]
-        norm_fp4::record_consumption(ready);
-        if !ready {
-            contract
-                .projection
-                .quantize_fp4(
-                    scope,
-                    &fp4_quant_plan(rows, columns),
-                    q,
-                    qs,
-                    input,
-                    input_scale,
-                )
-                .map_err(capture_error)?;
-        }
         swiglu::record(
             (contract, scope),
             config,
@@ -628,7 +603,6 @@ impl Workspace {
         (rows, columns, hidden): (usize, usize, usize),
         active_rows: Option<Buffer<'_, i32>>,
     ) -> Result<()> {
-        let pending = self.norm_fp4.take();
         let (ProjectionWeight::Fp4(_, _, gate_global), ProjectionWeight::Fp4(_, _, up_global)) =
             (gate, up)
         else {
@@ -637,37 +611,11 @@ impl Workspace {
         if !self.fp4_swiglu_ready(gate, up, rows, columns, hidden) {
             return Err(capture::error("native fused SwiGLU geometry"));
         }
-        self.quant_reuse.clear();
+        self.quantize_swiglu_input((contract, scope), input, input_scale, (rows, columns))?;
         let missing = || capture::error("FP4 quantization workspace missing");
         let (q, qs) = self.buffers.get(&(rows, columns)).ok_or_else(missing)?;
         let (codes, code_scales) = self.buffers.get(&(rows, hidden)).ok_or_else(missing)?;
         let (q, qs) = (q.operand(), qs.operand());
-        let ready = pending.is_some_and(|pending| {
-            pending.binding
-                == norm_fp4::Binding {
-                    pointer: input.address(),
-                    rows,
-                    columns,
-                    scale_bits: input_scale.to_bits(),
-                    codes: q.address(),
-                    scales: qs.address(),
-                }
-        });
-        #[cfg(test)]
-        norm_fp4::record_consumption(ready);
-        if !ready {
-            contract
-                .projection
-                .quantize_fp4(
-                    scope,
-                    &fp4_quant_plan(rows, columns),
-                    q,
-                    qs,
-                    input,
-                    input_scale,
-                )
-                .map_err(capture_error)?;
-        }
         contract
             .projection
             .gemm_fp4_mma_swiglu(

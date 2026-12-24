@@ -33,6 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::ActivationDtype;
 use super::arena::SlotMemory;
 use super::nvfp4_gemm;
+use super::nvfp4_gemm::{MlpExtents, MlpScales};
 use super::program;
 use crate::tuning::prefill::{narrow_dense_layout, vendor_dense};
 use infer_core::{Result, TensorId};
@@ -159,48 +160,38 @@ pub(super) struct MlpPlan {
     fused_downs: BTreeSet<usize>,
     native_swiglu: BTreeMap<usize, FusedMlp>,
     native_swiglu_downs: BTreeSet<usize>,
+    /// Arena slot both BF16 products of a `native_swiglu` entry use when the library runs it.
+    library: BTreeMap<usize, usize>,
+    library_downs: BTreeSet<usize>,
     multi_linear: BTreeMap<usize, MultiLinear>,
     absorbed: BTreeSet<usize>,
     results: [Option<TensorId>; 2],
 }
 
 impl MlpPlan {
-    /// Warm and screen only down nodes whose F32 product this exact plan never materializes.
-    pub(super) fn prepare_vendor(
-        &self,
+    /// Move the fused MLPs the library runs onto it. Asks the library for algorithms, so it must
+    /// run before capture.
+    pub(super) fn prepare_library(
+        &mut self,
         device: &CudaDevice,
         graph: &infer_ir::DataflowGraph,
         weights: &ProgramWeights,
         arena: &super::ActivationArena,
         nvfp4: &mut nvfp4_gemm::Workspace,
     ) -> Result<()> {
-        if weights.fusion.is_some() || !weights.attention_profile.is_bf16() {
+        if !weights.attention_profile.is_bf16() {
             return Ok(());
         }
-        let rows = arena.lanes();
-        for &index in &self.fused_downs {
-            let node = &graph.nodes[index];
-            let Some(program::ActivationQuantization::Fp4(scale)) =
-                weights.activation_quantization(node.inputs[1])
+        for (&first, &nodes) in &self.native_swiglu {
+            let (gate, _, down) = nodes;
+            let Some(products) = exclusive_products(graph, arena, &self.swiglu, first, nodes)?
             else {
                 continue;
             };
-            let weight = weights
-                .projections
-                .get(&node.inputs[1])
-                .ok_or_else(|| error("fused down vendor weight"))?;
-            let columns = arena.get(node.inputs[0]).map_err(error)?.len() / rows;
-            let Some((input, output)) = down_operands(arena, node)? else {
-                continue;
-            };
-            nvfp4.prepare_vendor_down(
-                device,
-                weight,
-                scale,
-                (arena, input),
-                arena.buffer(output).map_err(error)?,
-                (rows, columns),
-            )?;
+            if nvfp4.prepare_library_mlp(device, mlp_extents(arena, &graph.nodes, gate, down)?)? {
+                self.library.insert(first, products);
+                self.library_downs.insert(down);
+            }
         }
         Ok(())
     }
@@ -249,6 +240,8 @@ impl MlpPlan {
             fused_downs,
             native_swiglu,
             native_swiglu_downs,
+            library: BTreeMap::new(),
+            library_downs: BTreeSet::new(),
             multi_linear,
             absorbed,
             results: [graph.hidden, graph.logits],
@@ -383,12 +376,27 @@ impl MlpPlan {
         }
         if let Some(&(gate, up, down)) = self.native_swiglu.get(&index) {
             let projections = (&nodes[gate], &nodes[up], &nodes[down]);
+            if let Some(&products) = self.library.get(&index) {
+                record_library_mlp(
+                    scope,
+                    projections,
+                    (arena, products),
+                    weights,
+                    nvfp4,
+                    mlp_extents(arena, nodes, gate, down)?,
+                )?;
+                return Ok(true);
+            }
             record_native_swiglu_mlp(scope, projections, arena, weights, nvfp4, active_rows)?;
             return Ok(true);
         }
         let node = &nodes[index];
         if self.fused_downs.contains(&index) {
             record_fused_down(scope, node, arena, weights, nvfp4)?;
+            return Ok(true);
+        }
+        if self.library_downs.contains(&index) {
+            record_library_down(scope, node, arena, weights, nvfp4)?;
             return Ok(true);
         }
         if self.native_swiglu_downs.contains(&index) {
@@ -852,6 +860,103 @@ fn native_swiglu_plan(
     plan
 }
 
+/// Extents of the gated MLP whose gate and down projections are these nodes.
+fn mlp_extents(
+    arena: &super::ActivationArena,
+    nodes: &[TensorNode],
+    gate: usize,
+    down: usize,
+) -> Result<MlpExtents> {
+    let rows = arena.lanes();
+    let width = |id| Ok(arena.get(id).map_err(error)?.len() / rows);
+    Ok(MlpExtents {
+        rows,
+        columns: width(nodes[gate].inputs[0])?,
+        hidden: width(nodes[gate].outputs[0])?,
+        outputs: width(nodes[down].outputs[0])?,
+    })
+}
+
+/// The arena slot of the MLP's first projection when only this MLP can hold it from there to its
+/// down projection. No node of a fused MLP writes its F32 value, so the slot is free scratch.
+fn exclusive_products(
+    graph: &infer_ir::DataflowGraph,
+    arena: &super::ActivationArena,
+    swiglu: &BTreeMap<usize, Swiglu>,
+    first: usize,
+    (gate, up, down): FusedMlp,
+) -> Result<Option<usize>> {
+    let Some(&(silu, multiply, ..)) = swiglu.get(&down) else {
+        return Ok(None);
+    };
+    let node = &graph.nodes[first];
+    let slot = arena.slot(node.outputs[0]).map_err(error)?;
+    // A node outside the MLP could own the slot after the first product's last reader.
+    let exclusive = (first..down).all(|index| [gate, up, silu, multiply].contains(&index))
+        && slot != arena.slot(node.inputs[0]).map_err(error)?
+        && arena.memory(slot).map_err(error)?.dtype() == ActivationDtype::F32;
+    Ok(exclusive.then_some(slot))
+}
+
+fn fp4_projection<'a>(
+    weights: &'a ProgramWeights,
+    node: &TensorNode,
+) -> Result<(&'a ProjectionWeight, f32)> {
+    match (
+        weights.projections.get(&node.inputs[1]),
+        weights.activation_quantization(node.inputs[1]),
+    ) {
+        (Some(weight), Some(program::ActivationQuantization::Fp4(scale))) => Ok((weight, scale)),
+        _ => Err(error("library MLP projection")),
+    }
+}
+
+/// Record the gate and up projections of a library MLP and the down projection's codes.
+fn record_library_mlp(
+    scope: &Recording<'_>,
+    (gate, up, down): (&TensorNode, &TensorNode, &TensorNode),
+    (arena, products): (&super::ActivationArena, usize),
+    weights: &ProgramWeights,
+    nvfp4: &mut nvfp4_gemm::Workspace,
+    extents: MlpExtents,
+) -> Result<()> {
+    let (gate_weight, input_scale) = fp4_projection(weights, gate)?;
+    let (up_weight, _) = fp4_projection(weights, up)?;
+    let (_, down_scale) = fp4_projection(weights, down)?;
+    nvfp4.record_library_swiglu(
+        (&weights.kernels, scope),
+        [gate_weight, up_weight],
+        MlpScales {
+            input: input_scale,
+            down: down_scale,
+        },
+        arena.activation(gate.inputs[0]).map_err(error)?,
+        &arena.memory(products).map_err(error)?,
+        extents,
+    )
+}
+
+/// Record the down projection of a library MLP from its prepared codes.
+fn record_library_down(
+    scope: &Recording<'_>,
+    node: &TensorNode,
+    arena: &super::ActivationArena,
+    weights: &ProgramWeights,
+    nvfp4: &nvfp4_gemm::Workspace,
+) -> Result<()> {
+    let (weight, scale) = fp4_projection(weights, node)?;
+    let width = arena.lanes();
+    let hidden = arena.get(node.inputs[0]).map_err(error)?.len() / width;
+    let output = arena.activation(node.outputs[0]).map_err(error)?;
+    nvfp4.record_library_down(
+        scope,
+        weight,
+        scale,
+        RowMajor::new(output, width, output.len() / width)?,
+        hidden,
+    )
+}
+
 /// Record a [`native_swiglu_plan`] gate/up pass into the down projection's FP4 buffers.
 fn record_native_swiglu_mlp(
     scope: &Recording<'_>,
@@ -966,20 +1071,6 @@ fn record_fused_down(
         .ok_or_else(|| error("prefill projection"))?;
     let width = arena.lanes();
     let columns = arena.get(node.inputs[0]).map_err(error)?.len() / width;
-    if let Some((input, output)) = down_operands(arena, node)? {
-        let output = arena.buffer(output).map_err(error)?;
-        let output = RowMajor::new(output, width, output.len() / width)?;
-        if nvfp4.record_vendor_down(scope, weight, scale, (arena, input), output, columns)? {
-            return Ok(());
-        }
-        return nvfp4.record_prequantized(
-            (&weights.kernels, scope),
-            weight,
-            scale,
-            output,
-            columns,
-        );
-    }
     let output = arena.activation(node.outputs[0]).map_err(error)?;
     nvfp4.record_prequantized(
         (&weights.kernels, scope),
@@ -1697,17 +1788,6 @@ pub fn with_dense_reference<T>(run: impl FnOnce() -> T) -> T {
     let value = run();
     drop(restore);
     value
-}
-
-/// The input and output slots of a fused down projection, or `None` when the
-/// last-consumer arena gave them one slot: the vendor pack needs two disjoint slots.
-fn down_operands(
-    arena: &super::ActivationArena,
-    node: &TensorNode,
-) -> Result<Option<(usize, usize)>> {
-    let input = arena.slot(node.inputs[0]).map_err(error)?;
-    let output = arena.slot(node.outputs[0]).map_err(error)?;
-    Ok((input != output).then_some((input, output)))
 }
 
 #[cfg(test)]

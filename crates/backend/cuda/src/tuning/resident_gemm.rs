@@ -17,7 +17,6 @@ use crate::constants::FP4_MMA_MIN_ROWS;
 use crate::constants::NVFP4_GROUP_SIZE;
 use crate::constants::NVFP4_QUANT_CODES_TILE;
 use crate::constants::NVFP4_QUANT_SCALES_TILE;
-use crate::device::vendor_fp8::nvfp4::ModelCache;
 use crate::kernel_source::identity;
 use crate::kernel_source::jit::JitOptions;
 use crate::kernel_source::runtime::{Allocation, Graph, Watch};
@@ -107,8 +106,6 @@ const HARDWARE_VALIDATION_BUDGET: Duration = Duration::from_secs(600);
 /// The allowance starts at the first new resident search, after weight binding.
 /// Cache identities and mandatory real-weight proofs remain available after it expires.
 pub struct ResidentTuningSession {
-    /// Immutable-weight Lt proofs shared across this model's serving states.
-    pub(crate) vendor_fp4: Arc<ModelCache>,
     projection_budget: Mutex<SearchBudget>,
     greedy_started: OnceLock<Instant>,
     norm_started: OnceLock<Instant>,
@@ -122,7 +119,6 @@ pub struct ResidentTuningSession {
 impl Default for ResidentTuningSession {
     fn default() -> Self {
         Self {
-            vendor_fp4: Arc::new(ModelCache::default()),
             projection_budget: Mutex::new(SearchBudget::default()),
             greedy_started: OnceLock::new(),
             norm_started: OnceLock::new(),

@@ -10,7 +10,6 @@ mod jit_identity;
 pub(crate) mod legacy_gemv;
 pub(crate) mod measure;
 pub(crate) mod memory;
-pub mod nvfp4_lt;
 pub mod pool_dense;
 pub(crate) mod prefill;
 pub mod preparation;

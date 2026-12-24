@@ -268,21 +268,20 @@ pub trait Projection: Send + Sync {
         Err(unsupported("Projection::channel_scale"))
     }
 
-    /// Swizzle the weight then input block scales of `plan` into `out`, rows of
-    /// `columns / 16 * 128` bytes, in the vendor's block layout.
+    /// Copy FP4 block `scales` into `out` in cuBLASLt's tiled layout, zero past the last row.
+    /// `out` holds [`Fp4ScalePlan::tiled_bytes`].
     /// # Errors
-    /// Fails when the plan does not tile into whole blocks, a buffer disagrees with it, or the
+    /// Fails when the groups do not fill whole tiles, a buffer disagrees with the plan, or the
     /// launch is rejected.
-    fn swizzle_fp4_scales(
+    fn tile_fp4_scales(
         &self,
         recording: &Recording<'_>,
         plan: &Fp4ScalePlan,
         out: Buffer<'_, Fp8>,
-        weight: Buffer<'_, Fp8>,
-        input: Buffer<'_, Fp8>,
+        scales: Buffer<'_, Fp8>,
     ) -> Result<()> {
-        let _ = (recording, plan, out, weight, input);
-        Err(unsupported("Projection::swizzle_fp4_scales"))
+        let _ = (recording, plan, out, scales);
+        Err(unsupported("Projection::tile_fp4_scales"))
     }
 
     /// BF16 projection by the kernel the plan names.
@@ -521,6 +520,22 @@ pub trait Projection: Send + Sync {
     ) -> Result<()> {
         let _ = (recording, plan, codes, scales, inputs, scale);
         Err(unsupported("Projection::quantize_swiglu"))
+    }
+
+    /// [`Self::quantize_swiglu`] of BF16 gate and up factors.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn quantize_swiglu_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &Fp4QuantPlan,
+        codes: Buffer<'_, Fp4Pair>,
+        scales: Buffer<'_, Fp8>,
+        inputs: (Buffer<'_, Bf16>, Buffer<'_, Bf16>),
+        scale: f32,
+    ) -> Result<()> {
+        let _ = (recording, plan, codes, scales, inputs, scale);
+        Err(unsupported("Projection::quantize_swiglu_bf16"))
     }
 
     /// W4A4 GEMM over prepared activation codes.

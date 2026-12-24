@@ -1,6 +1,6 @@
 use crate::aot::identity::{
     AttentionShape, DenseSearch, Fp4Search, SwigluSearch, attention_candidates, dense_candidates,
-    dense_prompt_candidates, exact_recurrence, fp4_candidates, fp4_scale_swizzle, fp8_candidates,
+    dense_prompt_candidates, exact_recurrence, fp4_candidates, fp8_candidates,
     gated_norm_candidates, greedy_reductions, recurrent_wy, swiglu_candidates,
 };
 use crate::aot::jit::validate_dependent_launch;
@@ -378,54 +378,112 @@ fn fatbin_projection_pack_and_scale_parity() {
 
 #[test]
 #[ignore = "cuda-device: requires a CUDA device"]
-fn fatbin_projection_swizzle_parity() {
+fn tiled_scales_follow_the_library_layout_and_pad_with_zeros() {
     let (device, _) = Device::open(0).expect("CUDA device");
     let proj = kernels(0).projection;
-    let sw_plan = Fp4ScalePlan {
-        rows: 128,
-        outputs: 128,
-        columns: 64,
-    };
-    let groups = sw_plan.columns / 16;
-    let w_sc: Vec<f8e4m3fn> = (0..128 * groups)
-        .map(|i| f8e4m3fn::from_bits(u8::try_from((i * 3 + 7) % 120).expect("fp8")))
-        .collect();
-    let i_sc: Vec<f8e4m3fn> = (0..128 * groups)
-        .map(|i| f8e4m3fn::from_bits(u8::try_from((i * 5 + 1) % 120).expect("fp8")))
-        .collect();
-    let w_scale_dev = device.upload(w_sc.clone()).expect("ws");
-    let in_scale_dev = device.upload(i_sc.clone()).expect("is");
-    let d_sw_out = device
-        .zeros::<f8e4m3fn>((sw_plan.rows + sw_plan.outputs) * groups)
-        .expect("sw");
-    run_graph(&device, |rec| {
-        proj.swizzle_fp4_scales(
-            rec,
-            &sw_plan,
-            d_sw_out.operand(),
-            w_scale_dev.operand(),
-            in_scale_dev.operand(),
-        )
-    })
-    .expect("swizzle");
-    let got_sw: Vec<u8> = device
-        .read(&d_sw_out)
-        .expect("sw")
-        .into_iter()
-        .map(f8e4m3fn::to_bits)
-        .collect();
-    let mut exp_sw = vec![0u8; 1024];
-    for blk in 0..2 {
-        let src = if blk == 0 { &w_sc } else { &i_sc };
-        for a in 0..32 {
-            for b in 0..4 {
-                for c in 0..4 {
-                    exp_sw[blk * 512 + a * 16 + b * 4 + c] = src[(b * 32 + a) * 4 + c].to_bits();
-                }
-            }
+    for rows in [16, 128, 200] {
+        let plan = Fp4ScalePlan { rows, groups: 8 };
+        let scales: Vec<f8e4m3fn> = (0..rows * plan.groups)
+            .map(|i| f8e4m3fn::from_bits(u8::try_from((i * 3 + 7) % 120).expect("fp8")))
+            .collect();
+        let tiled = plan.tiled_bytes().expect("whole tiles");
+        // Stale bytes past the last row must not survive.
+        let out = device
+            .upload(vec![f8e4m3fn::from_bits(0x55); tiled])
+            .expect("tiles");
+        let source = device.upload(scales.clone()).expect("scales");
+        run_graph(&device, |rec| {
+            proj.tile_fp4_scales(rec, &plan, out.operand(), source.operand())
+        })
+        .expect("tile scales");
+        let got = device.read(&out).expect("tiles");
+        for (offset, value) in got.into_iter().enumerate() {
+            // cuBLASLt: `(row % 32) * 16 + (row / 32) * 4 + group` inside a 128 x 4 tile.
+            let (tile, inside) = (offset / 512, offset % 512);
+            let row = tile / 2 * 128 + (inside % 16) / 4 * 32 + inside / 16;
+            let group = tile % 2 * 4 + inside % 4;
+            let want = if row < rows {
+                scales[row * plan.groups + group].to_bits()
+            } else {
+                0
+            };
+            assert_eq!(
+                value.to_bits(),
+                want,
+                "rows {rows}: row {row} group {group}"
+            );
         }
     }
-    assert_eq!(got_sw, exp_sw, "swizzle_fp4_scales");
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn bf16_swiglu_codes_match_the_f32_quantizer() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    // The width leaves the last block partly empty.
+    let (rows, columns) = (3, 1104);
+    let factor = |salt: usize| -> Vec<bf16> {
+        (0..rows * columns)
+            .map(|i| bf16::from_f32(((i * 37 + salt) % 201) as f32 / 40.0 - 2.5))
+            .collect()
+    };
+    let (gate, up) = (factor(5), factor(83));
+    let wide = |values: &[bf16]| {
+        device
+            .upload(values.iter().map(|v| v.to_f32()).collect::<Vec<f32>>())
+            .expect("factor")
+    };
+    let (gate_f32, up_f32) = (wide(&gate), wide(&up));
+    let (gate, up) = (
+        device.upload(gate).expect("gate"),
+        device.upload(up).expect("up"),
+    );
+    let plan = Fp4QuantPlan {
+        kind: Fp4QuantKind::Whole,
+        rows,
+        columns,
+        codes_tile: [1, columns / 2],
+        scales_tile: [1, columns / 16],
+    };
+    let outputs = || {
+        (
+            device
+                .zeros::<f4e2m1fnx2>(rows * columns / 2)
+                .expect("codes"),
+            device
+                .zeros::<f8e4m3fn>(rows * columns / 16)
+                .expect("scales"),
+        )
+    };
+    let (want, got) = (outputs(), outputs());
+    run_graph(&device, |rec| {
+        proj.quantize_swiglu(
+            rec,
+            &plan,
+            want.0.operand(),
+            want.1.operand(),
+            (gate_f32.operand(), up_f32.operand()),
+            1.5,
+        )?;
+        proj.quantize_swiglu_bf16(
+            rec,
+            &plan,
+            got.0.operand(),
+            got.1.operand(),
+            (gate.operand(), up.operand()),
+            1.5,
+        )
+    })
+    .expect("quantize");
+    assert_eq!(
+        device.read(&got.0).expect("codes"),
+        device.read(&want.0).expect("codes")
+    );
+    assert_eq!(
+        device.read(&got.1).expect("scales"),
+        device.read(&want.1).expect("scales")
+    );
 }
 
 #[test]
@@ -3122,14 +3180,6 @@ fn fatbin_projection_identity_and_jit_parity() {
         blocks: 4,
     };
     assert!(digest(&greedy_reductions(&device, &greedy_p).expect("gr")));
-    let sw_p = Fp4ScalePlan {
-        rows: 128,
-        outputs: 128,
-        columns: 64,
-    };
-    assert!(digest(
-        &fp4_scale_swizzle(&device, &sw_p, 1024).expect("sw")
-    ));
     if !matches!(
         arch,
         Arch::Sm70 | Arch::Sm75 | Arch::Sm80 | Arch::Sm86 | Arch::Sm89

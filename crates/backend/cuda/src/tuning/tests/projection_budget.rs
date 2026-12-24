@@ -51,7 +51,7 @@ fn late_width_adds_its_work_without_restarting_elapsed_time() -> Result<()> {
     budget.plan(ProjectionKind::Fp4, [64, 128, 512], 3)?;
     let elapsed = budget.allowance();
     assert!(!budget.permits(elapsed));
-    budget.plan(ProjectionKind::Fp4Lt, [1024, 128, 512], 2)?;
+    budget.plan(ProjectionKind::Swiglu, [1024, 128, 512], 2)?;
     assert!(budget.permits(elapsed));
     assert!(!budget.permits(budget.allowance()));
     assert_eq!(budget.snapshot().pending.len(), 2);

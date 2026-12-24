@@ -1476,8 +1476,8 @@ impl CaptureContext<'_> {
     fn capture_bucket(&mut self, arena: &mut ActivationArena) -> Result<Graph> {
         let quant_plan = QuantPairPlan::new(self.graph, self.weights);
         let dense = DensePlan::new(self.graph, self.graph.logits);
-        let mlp = MlpPlan::new(self.graph, self.weights, (arena.lanes(), &*self.nvfp4));
-        mlp.prepare_vendor(self.device, self.graph, self.weights, arena, self.nvfp4)
+        let mut mlp = MlpPlan::new(self.graph, self.weights, (arena.lanes(), &*self.nvfp4));
+        mlp.prepare_library(self.device, self.graph, self.weights, arena, self.nvfp4)
             .map_err(device_error)?;
         self.nvfp4.begin_quant_capture();
         self.delegated.clear_narrow_cache();

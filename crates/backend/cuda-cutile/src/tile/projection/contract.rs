@@ -1691,54 +1691,6 @@ impl Projection for TileProjection {
         Ok(())
     }
 
-    fn swizzle_fp4_scales(
-        &self,
-        recording: &Recording<'_>,
-        plan: &Fp4ScalePlan,
-        out: Buffer<'_, Fp8>,
-        weight: Buffer<'_, Fp8>,
-        input: Buffer<'_, Fp8>,
-    ) -> Result<()> {
-        let launch = swizzle(plan)?;
-        let out_rows = out.len() / launch.row;
-        if out.len() != out_rows * launch.row
-            || out.len() < (plan.rows + plan.outputs) * launch.groups
-        {
-            return Err(Error::invalid("FP4 scale swizzle: destination rows"));
-        }
-        let scope = capture_scope(recording)?;
-        let mut out = self.matrix(
-            recording,
-            retyped_fp8(out),
-            "swizzled scales",
-            (out_rows, launch.row),
-        )?;
-        let weight = self.matrix(
-            recording,
-            retyped_fp8(weight),
-            "weight scales",
-            (plan.outputs, launch.groups),
-        )?;
-        let input = self.matrix(
-            recording,
-            retyped_fp8(input),
-            "input scales",
-            (plan.rows, launch.groups),
-        )?;
-        scope
-            .record(
-                entries::pack_pair(
-                    (&mut out).partition_prefix([1, BLOCK_BYTES]),
-                    &weight,
-                    &input,
-                )
-                .generics(launch.generics)
-                .grid(launch.grid),
-            )
-            .map_err(backend_error)?;
-        Ok(())
-    }
-
     fn channel_scale(
         &self,
         recording: &Recording<'_>,
