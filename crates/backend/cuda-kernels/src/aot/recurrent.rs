@@ -37,8 +37,11 @@ const WARP_THREADS: u32 = 32;
 const CHUNK_PREPARE_THREADS: u32 = 128;
 /// BF16 columns the chunk kernels load at once; `dim` is a multiple.
 const CHUNK_WORD: usize = 8;
+<<<<<<< HEAD
 /// Alignment of the sixteen-byte loads the chunk kernels read their rows with.
 const CHUNK_LOAD_ALIGN: u64 = 16;
+=======
+>>>>>>> origin/main
 const CHUNK_SCAN_WARPS: usize = 8;
 const CHUNK_SCAN_THREADS: u32 = 256;
 /// Value-head dimension specialized by the BF16 tensor-core chunk scan kernel.
