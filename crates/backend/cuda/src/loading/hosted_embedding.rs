@@ -1,5 +1,5 @@
 //! The loaded model's token embedding, and moving it to host RAM.
-use super::LoadedModel;
+use super::{LoadedBlockDraft, LoadedModel};
 use crate::kernel_source::runtime::{Allocation, bf16};
 use infer_core::{Error, Result};
 use infer_ir::TensorOp;
@@ -66,7 +66,7 @@ impl LoadedModel {
             .block_draft
             .take()
             .map(|draft| draft.with_embedding(hosted));
-        self.draft_quote = self.block_draft.as_ref().map(|draft| draft.quote());
+        self.draft_quote = self.block_draft.as_ref().map(LoadedBlockDraft::quote);
         Ok(self
             .device
             .allocatable_memory_bytes()?
