@@ -6,12 +6,13 @@ use infer_ir::{
 
 /// Append the draft's fused tap feature to a lowered decoder graph.
 ///
-/// `x_L` is the residual stream once layer `L` returns, and `W_i` is the `i`-th `[hidden, hidden]`
+/// `x_L` is the stream layer `L` hands to its successor: its residual sum or, for parallel
+/// streams, what the next learned mixer makes of them. `W_i` is the `i`-th `[hidden, hidden]`
 /// column block of the draft's fusion projection, bound to [`tap_projection_slot`]. The appended
 /// nodes compute `Σ_i W_i · x_{taps[i]}`, which is the draft's `fc(concat(x_taps))` without
 /// materializing the concatenation: only one running sum stays alive across the graph instead of
-/// every tapped row. Each projection is recorded right after the layer it reads, so the tapped
-/// stream does not outlive its layer.
+/// every tapped row. Each projection is recorded at the end of the layer that produces its input,
+/// so the tapped stream does not outlive that layer.
 ///
 /// # Errors
 /// Rejects an empty or unordered tap list, a tap without a layer, a layer whose last node is not
@@ -51,13 +52,11 @@ pub fn attach_tap_projection(
     // is threaded front to back afterwards.
     let mut insertions = Vec::with_capacity(taps.len());
     for (index, &layer) in taps.iter().enumerate() {
-        let position = graph
-            .nodes
-            .iter()
-            .rposition(|node| node.layer == Some(layer))
-            .ok_or_else(|| Error::invalid(format!("draft tap {layer} has no target layer")))?;
-        let node = graph.nodes[position].clone();
-        let (stream, mut nodes) = tap_input(graph, &mut allocate, layer, &node, hidden)?;
+        let TapInput {
+            stream,
+            recorded_after,
+        } = tap_input(graph, layer, hidden)?;
+        let mut nodes = Vec::with_capacity(2);
         let weight = TensorId::new(allocate()?)?;
         graph.tensors.push(TensorSpec {
             id: weight,
@@ -91,7 +90,7 @@ pub fn attach_tap_projection(
                 total
             }
         });
-        insertions.push((position + 1, nodes));
+        insertions.push((recorded_after + 1, nodes));
     }
     for (position, nodes) in insertions.into_iter().rev() {
         graph.nodes.splice(position..position, nodes);
@@ -100,81 +99,63 @@ pub fn attach_tap_projection(
     graph.plan_lifetimes()
 }
 
-/// Extract a `[hidden]` tap tensor from `node`, collapsing multi-stream hyper-connection
-/// residuals by averaging their parallel streams.
-fn tap_input(
-    graph: &mut DataflowGraph,
-    allocate: &mut impl FnMut() -> Result<u64>,
-    layer: usize,
-    node: &TensorNode,
-    hidden: usize,
-) -> Result<(TensorId, Vec<TensorNode>)> {
-    let output = match (&node.op, node.outputs.as_slice()) {
-        (TensorOp::Add | TensorOp::MediaFeature { .. }, [output]) => {
-            check_width(graph, *output, hidden, layer)?;
-            return Ok((*output, Vec::new()));
-        }
-        (TensorOp::StreamScatterAdd { streams }, [output]) if *streams >= 1 => {
-            let hc_dim = streams
+/// Where a tap reads: the `[hidden]` stream, and the node its projection is recorded after.
+struct TapInput {
+    stream: TensorId,
+    recorded_after: usize,
+}
+
+/// The stream a draft reads for target `layer`: what the next layer computes on.
+///
+/// A plain residual layer hands its sum over unchanged, so that is the sum itself. A
+/// hyper-connection layer returns several parallel streams, and the next consumer (the following
+/// layer's mixer, or the output mixer after the last layer) reads them through its own learned
+/// gates. Drafts are trained on that mixed stream, which an average of the streams does not
+/// approximate.
+fn tap_input(graph: &DataflowGraph, layer: usize, hidden: usize) -> Result<TapInput> {
+    let last_of = |layer| {
+        graph
+            .nodes
+            .iter()
+            .rposition(|node| node.layer == Some(layer))
+    };
+    let end = last_of(layer)
+        .ok_or_else(|| Error::invalid(format!("draft tap {layer} has no target layer")))?;
+    let node = &graph.nodes[end];
+    let residual = || Error::invalid(format!("target layer {layer} does not end in a residual"));
+    let &[output] = node.outputs.as_slice() else {
+        return Err(residual());
+    };
+    let tap = match node.op {
+        TensorOp::Add | TensorOp::MediaFeature { .. } => TapInput {
+            stream: output,
+            recorded_after: end,
+        },
+        TensorOp::StreamScatterAdd { streams } => {
+            let width = streams
                 .checked_mul(hidden)
                 .ok_or_else(|| Error::invalid("hyper-connection tap width overflow"))?;
-            check_width(graph, *output, hc_dim, layer)?;
-            if *streams == 1 {
-                return Ok((*output, Vec::new()));
+            check_width(graph, output, width, layer)?;
+            let mix = graph.nodes[end..]
+                .iter()
+                .position(|node| matches!(node.op, TensorOp::StreamGateMean { .. }))
+                .map(|offset| end + offset)
+                .ok_or_else(|| {
+                    Error::invalid(format!("nothing mixes the streams of layer {layer}"))
+                })?;
+            let &[stream] = graph.nodes[mix].outputs.as_slice() else {
+                return Err(residual());
+            };
+            TapInput {
+                stream,
+                // Recording inside the next layer would split the launches it fuses.
+                recorded_after: graph.nodes[mix].layer.and_then(last_of).unwrap_or(mix),
             }
-            (*output, *streams)
         }
-        _ => {
-            return Err(Error::invalid(format!(
-                "target layer {layer} does not end in a residual"
-            )));
-        }
+        _ => return Err(residual()),
     };
-    let (stream_tensor, streams) = output;
-    let mut parts = Vec::with_capacity(streams);
-    for _ in 0..streams {
-        parts.push(activation(graph, allocate()?, hidden)?);
-    }
-    let mut nodes = Vec::with_capacity(streams + 1);
-    nodes.push(TensorNode {
-        id: OpId::new(allocate()?)?,
-        layer: Some(layer),
-        op: TensorOp::Split {
-            widths: vec![hidden; streams],
-            heads: 1,
-        },
-        inputs: vec![stream_tensor],
-        outputs: parts.clone(),
-        states: vec![],
-    });
-    let mut acc = parts[0];
-    for &part in &parts[1..] {
-        let next = activation(graph, allocate()?, hidden)?;
-        nodes.push(TensorNode {
-            id: OpId::new(allocate()?)?,
-            layer: Some(layer),
-            op: TensorOp::Add,
-            inputs: vec![acc, part],
-            outputs: vec![next],
-            states: vec![],
-        });
-        acc = next;
-    }
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "hyper-connection stream count is a small integer (typically 4)"
-    )]
-    let scale = 1.0_f32 / (streams as f32);
-    let mean = activation(graph, allocate()?, hidden)?;
-    nodes.push(TensorNode {
-        id: OpId::new(allocate()?)?,
-        layer: Some(layer),
-        op: TensorOp::ScaleConst { scale },
-        inputs: vec![acc],
-        outputs: vec![mean],
-        states: vec![],
-    });
-    Ok((mean, nodes))
+    check_width(graph, tap.stream, hidden, layer)?;
+    Ok(tap)
 }
 
 fn check_width(graph: &DataflowGraph, id: TensorId, width: usize, layer: usize) -> Result<()> {

@@ -8,7 +8,7 @@ use super::attention_decode;
 use super::batch;
 use super::batch::{BatchBuilder, States};
 use super::narrow_kv::NarrowCaches;
-use super::nvfp4_gemm;
+use super::nvfp4_gemm::{self, scale_tile_bytes};
 use super::planning::metadata;
 use super::planning::profile;
 use super::planning::prompt_scratch::{Partials, PromptScratch};
@@ -83,6 +83,10 @@ pub fn required_bytes(
             widest,
         )?;
         shared += widest * hidden * size_of::<f32>();
+        // Wider than the worker's tiles, whose graphs keep the ones they recorded.
+        bytes = bytes
+            .checked_add(scale_tile_bytes(graph, weights, widest)?)
+            .ok_or_else(overflow)?;
     }
     bytes
         .checked_add(u64::try_from(shared).map_err(device_error)?)

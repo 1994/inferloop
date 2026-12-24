@@ -72,6 +72,14 @@ pub struct PleShardSlice {
     pub rows: usize,
 }
 
+/// Where a run of table bytes lies on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PleFileRange {
+    pub path: PathBuf,
+    pub offset: usize,
+    pub byte_len: usize,
+}
+
 /// Mapped slice of one Safetensors PLE shard; multiple shards in the same file share one `Mmap`.
 struct MappedPleShard {
     mmap: Arc<Mmap>,
@@ -112,6 +120,8 @@ struct PleHostTableInner {
     head_dim: usize,
     scale: f32,
     backing: TableBacking,
+    /// The file ranges behind the backing, in row order; empty for an in-memory table.
+    files: Vec<PleFileRange>,
 }
 
 impl fmt::Debug for PleHostTable {
@@ -297,6 +307,11 @@ impl PleHostTable {
                     dtype: info.dtype,
                     row_bytes,
                 },
+                files: vec![PleFileRange {
+                    path: path.to_path_buf(),
+                    offset,
+                    byte_len,
+                }],
             }),
         })
     }
@@ -380,6 +395,14 @@ impl PleHostTable {
                 head_dim,
                 scale,
                 backing: TableBacking::MappedShards { shards, dtype },
+                files: slices
+                    .iter()
+                    .map(|slice| PleFileRange {
+                        path: slice.path.clone(),
+                        offset: slice.offset,
+                        byte_len: slice.byte_len,
+                    })
+                    .collect(),
             }),
         })
     }
@@ -400,6 +423,7 @@ impl PleHostTable {
                 head_dim,
                 scale: 1.0,
                 backing: TableBacking::OwnedF32(data),
+                files: Vec::new(),
             }),
         })
     }
@@ -455,6 +479,12 @@ impl PleHostTable {
             }
             TableBacking::OwnedF32(data) => data.len() * size_of::<f32>(),
         }
+    }
+
+    /// The file ranges the table is mapped from, in row order; empty for an in-memory table.
+    #[must_use]
+    pub fn file_ranges(&self) -> &[PleFileRange] {
+        &self.inner.files
     }
 
     /// Stream the raw table bytes in bounded chunks of at most `chunk_bytes` without copying the

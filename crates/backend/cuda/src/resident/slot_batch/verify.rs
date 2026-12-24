@@ -703,8 +703,13 @@ impl BatchBuilder<'_> {
         let hardware = ValueDevice::new(self.device)?;
         let mode = self.verification_mode();
         let quant_plan = nvfp4_gemm::QuantPairPlan::new(self.graph, self.weights);
-        let mlp =
-            prefill_projection::MlpPlan::new(self.graph, self.weights, (arena.lanes(), self.nvfp4));
+        let mut mlp = prefill_projection::MlpPlan::new(
+            self.graph,
+            self.weights,
+            (arena.lanes(), &*self.nvfp4),
+        );
+        mlp.prepare_library(self.device, self.graph, self.weights, arena, self.nvfp4)
+            .map_err(device_error)?;
         self.nvfp4.begin_quant_capture();
         let result = self.device.tile().capture(|scope| {
             let mut covered = 0usize;

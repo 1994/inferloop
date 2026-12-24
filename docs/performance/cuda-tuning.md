@@ -28,6 +28,7 @@ GEMM 新搜索在每次模型加载共享约 30 秒软预算，attention、recur
 能由设备与模型属性推导的量用公式计算：
 
 - **默认并发** = min(N_mem, N_knee)。N_mem 用完整 serving 报价（目标 / 草稿池、worker、slot home、workspace、KV、驱动 headroom）求最大可资助宽度；N_knee 用实际线性图的权重 / scale 字节、参数量、计算格式与设备 SM / 时钟 / 带宽估算计算与带宽的拐点。同精度时 N_knee 退化为 `(峰值算力 / 带宽) × (权重字节 / 参数量) / (2 × 每序列验证行数)`，只用 dense 吞吐与实际 F32 累加格式。SM 数、时钟与带宽来自驱动，不按显卡型号匹配。显式 CLI 并发上限绕过 roofline，但仍受显存与协议容量限制。
+- **词表 embedding 的位置** 由报价决定：显存资助的槽数低于目标、而让出 embedding 能资助更多时，建执行器之前就把它移到锁页主机内存；否则留在显存。主机无法锁页时保持原位并减少槽数。日志为 `token embedding moved to host RAM to fund more slots`。
 - **KV 报价** 按实际 prompt 加最大输出长度逐页取整；空闲池每槽只保底一个 prompt 块；池槽位容量等于模型上下文，草稿 KV 与目标一样按页租用。
 - **GDN value 切分** 读取设备 SM / warp 数与节点的头数、维度、槽数，在每个分块不宽于一个 warp 的约束内选择最接近一条 SM wave 的合法网格。
 - **稠密投影识别** 从图声明的输入与权重维度识别同层、同输入的投影对，不匹配固定模型维度。

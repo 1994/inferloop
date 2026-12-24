@@ -546,7 +546,7 @@ impl CudaExecutor {
         if !all_plain_greedy && logits.len() != active_readouts.saturating_mul(vocab) {
             return Err(Error::invariant("ragged logits readout length mismatch"));
         }
-        let inside = self.snapshots_inside_chunk();
+        let inside = self.keeps_rows_inside_replay();
         let mut readout_cursor = 0usize;
         for item in selected {
             let task = &tasks[item.task_index];

@@ -165,6 +165,18 @@ impl Projection for AotProjection {
         Err(not_compiled("quantize_swiglu"))
     }
 
+    fn quantize_swiglu_bf16(
+        &self,
+        _recording: &Recording<'_>,
+        _plan: &Fp4QuantPlan,
+        _codes: Buffer<'_, Fp4Pair>,
+        _scales: Buffer<'_, Fp8>,
+        _inputs: (Buffer<'_, Bf16>, Buffer<'_, Bf16>),
+        _scale: f32,
+    ) -> Result<()> {
+        Err(not_compiled("quantize_swiglu_bf16"))
+    }
+
     fn gemm_fp4(
         &self,
         _recording: &Recording<'_>,
@@ -290,15 +302,14 @@ impl Projection for AotProjection {
         Err(not_compiled("pack_three"))
     }
 
-    fn swizzle_fp4_scales(
+    fn tile_fp4_scales(
         &self,
         _recording: &Recording<'_>,
         _plan: &Fp4ScalePlan,
         _out: Buffer<'_, Fp8>,
-        _weight: Buffer<'_, Fp8>,
-        _input: Buffer<'_, Fp8>,
+        _scales: Buffer<'_, Fp8>,
     ) -> Result<()> {
-        Err(not_compiled("swizzle_fp4_scales"))
+        Err(not_compiled("tile_fp4_scales"))
     }
 
     fn channel_scale(

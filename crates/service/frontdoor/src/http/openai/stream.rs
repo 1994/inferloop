@@ -324,7 +324,11 @@ impl Stream {
                 .parser
                 .take()
                 .ok_or_else(|| Error::invariant("stream parser missing"))?;
-            self.parser = Some(parser.with_open_reasoning(open.load(Ordering::Acquire)));
+            let open = open.load(Ordering::Acquire);
+            // The prompt is rendered after the stream is built, so only now is it known whether the
+            // template opened a reasoning region by its own default.
+            self.parse |= open && self.chat;
+            self.parser = Some(parser.with_open_reasoning(open));
         }
         match event {
             EngineOutput::Token { token, .. } => {

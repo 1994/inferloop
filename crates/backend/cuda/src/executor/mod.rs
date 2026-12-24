@@ -10,6 +10,7 @@ mod drafter;
 pub(crate) use drafter::{LoadedBlockDraft, LoadedSelfDraft};
 mod drafting;
 mod execution;
+mod hosted_embedding;
 mod owner;
 mod ragged;
 mod submission;
@@ -21,6 +22,7 @@ mod pool;
 pub mod prefix;
 mod prefix_state;
 pub(crate) mod profiling;
+mod prompt_cut;
 mod provider;
 mod sample_rows;
 use crate::constants::KV_BLOCK_TOKENS;
@@ -272,15 +274,27 @@ impl CudaExecutor {
                 .private(self.maximum_states, self.roofline_bound)
     }
 
-    /// Whether a prompt chunk may run through its prefix boundary and leave the rows before it
-    /// as the snapshot: every target state is positional and no draft carries state past it.
+    /// Whether the engine may hand over a prompt chunk that runs through its prefix boundary.
+    ///
+    /// Positional state keeps the rows before the boundary. With a draft the executor replays
+    /// the chunk in two parts within the step. Without one, the short rest of a recurrent
+    /// model's prompt shares the next mixed step with the decodes, which costs less than its
+    /// own replay, so the engine ends the chunk at the boundary.
     #[must_use]
     pub fn snapshots_inside_chunk(&self) -> bool {
-        matches!(self.drafter, drafter::Drafter::None)
-            && self.loaded.draft_graph().is_none()
-            && !self.loaded.is_encoder()
-            && positional_states(self.loaded.graph())
+        !self.loaded.is_encoder() && (self.drafts() || positional_states(self.loaded.graph()))
     }
+
+    /// Whether a snapshot can keep the rows before a boundary inside one graph replay: every
+    /// target state is positional and no draft carries state past it.
+    pub(super) fn keeps_rows_inside_replay(&self) -> bool {
+        !self.drafts() && !self.loaded.is_encoder() && positional_states(self.loaded.graph())
+    }
+
+    fn drafts(&self) -> bool {
+        !matches!(self.drafter, drafter::Drafter::None) || self.loaded.draft_graph().is_some()
+    }
+
     /// Prefix cache occupancy and hit counters, for observability.
     #[must_use]
     pub fn prefix_inspection(&self) -> (u64, u64, u64, usize) {
@@ -360,7 +374,7 @@ impl CudaExecutor {
         Self::with_roofline(loaded, state_budget, maximum_states, roofline)
     }
     fn with_roofline(
-        loaded: LoadedModel,
+        mut loaded: LoadedModel,
         state_budget: u64,
         maximum_states: usize,
         roofline_bound: Option<usize>,
@@ -379,6 +393,12 @@ impl CudaExecutor {
             // that request before it is submitted instead of quarantining the engine.
             media_prefill: false,
         };
+        let state_budget = hosted_embedding::fund_slots(
+            &mut loaded,
+            state_budget,
+            maximum_states,
+            roofline_bound,
+        )?;
         // Rings are sequence state the engine owns outright: fund them before admission.
         let (drafter, state_budget) =
             drafter::Drafter::from_loaded(&loaded, maximum_states, state_budget)?;

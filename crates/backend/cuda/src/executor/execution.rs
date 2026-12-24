@@ -2,6 +2,7 @@ use super::drafter::{DraftModelEngine, DraftRingSnapshot, DraftVerifiedRows, Dra
 use super::prefix_state::{DraftSnapshot, ProgramSnapshot};
 use super::profiling;
 use super::profiling::{CaptureDisposition, CaptureOutcome, ExecutionPhase};
+use super::prompt_cut::CutTasks;
 use super::sample_rows;
 pub(super) use super::{
     CachedMedia, CudaExecutor, ModelOutput, Sequence, SlotLease, Speculation, is_compact_readout,
@@ -70,6 +71,8 @@ pub(super) fn reusable_prefix(
     let covered = match task.publish_prefix {
         Some(boundary) if boundary == end => boundary,
         Some(boundary) if boundary < end && inside && state.speculation.is_none() => boundary,
+        // The part of a split chunk past its boundary, whose snapshot the first part took.
+        Some(boundary) if boundary < end && !inside => return None,
         _ if end.is_multiple_of(prefix::PREFIX_GRANULARITY) => end,
         _ => return None,
     };
@@ -291,6 +294,50 @@ pub(super) struct PoolPlan {
     pub(super) memory_bound: usize,
 }
 
+/// The widest pool of at most `maximum` slots of `capacity` tokens that `envelope` funds.
+pub(super) fn widest_funded(
+    loaded: &LoadedModel,
+    pooling: DraftPooling,
+    (capacity, maximum): (usize, usize),
+    envelope: u64,
+    request_tokens: usize,
+) -> Result<Option<PoolPlan>> {
+    let configured = loaded.pooled_prompt_width();
+    // Preserve wide-prompt throughput: at most one halving, and never cross the
+    // established 1024-row worker floor. Deeper shrinking saves memory but adds replays.
+    let minimum_prompt = (configured / 2).max(WIDER_PREFILL_LANES).min(configured);
+    let minimum = pooling.minimum_pool_width();
+    // Funded widths snap to a ladder: free memory differs between the tuning worker and the
+    // server, and every distinct width is a distinct set of measured shapes. Below one step
+    // and at the requested maximum the exact width is kept.
+    let ladder = move |width: &usize| {
+        *width == maximum || *width < POOL_WIDTH_STEP || width.is_multiple_of(POOL_WIDTH_STEP)
+    };
+    for width in (minimum..=maximum).rev().filter(ladder) {
+        let mut prompt_width = configured;
+        loop {
+            if let Some(quote) = loaded.funded_pooled_serving(
+                width,
+                capacity,
+                paged_tokens(width, capacity),
+                request_tokens,
+                prompt_width,
+                envelope,
+            )? {
+                return Ok(Some(PoolPlan {
+                    quote,
+                    memory_bound: width,
+                }));
+            }
+            if prompt_width <= minimum_prompt {
+                break;
+            }
+            prompt_width = (prompt_width / 2).max(minimum_prompt);
+        }
+    }
+    Ok(None)
+}
+
 /// Prefix snapshot queued during step execution with its follower-attach pin and session intent.
 pub(super) struct PendingSnapshot {
     pub(super) snapshot: prefix::CachedPrefix,
@@ -305,7 +352,14 @@ impl CudaExecutor {
             return runner.run_batch(tasks, &mut self.encoder_states).await;
         }
         let mut snapshots: Vec<PendingSnapshot> = Vec::new();
-        let result = self.run_grouped(tasks, &mut snapshots).await;
+        let result = if self.keeps_rows_inside_replay() {
+            self.run_grouped(tasks, &mut snapshots).await
+        } else {
+            let cut = CutTasks::new(tasks);
+            self.run_grouped(&cut.tasks, &mut snapshots)
+                .await
+                .map(|outputs| cut.outputs(outputs))
+        };
         let step_snapshot_bytes = snapshots.iter().fold(0_u64, |sum, pending| {
             sum.saturating_add(pending.snapshot.bytes)
         });
@@ -433,13 +487,10 @@ impl CudaExecutor {
                 index += 1;
                 continue;
             }
-            let mut end = index + 1;
-            while end < tasks.len() && outputs[end].is_none() && eligible[end] {
-                end += 1;
-            }
-            self.run_segment(tasks, index..end, &mut outputs, snapshots)
+            let segment = pending_run(index, &eligible, &outputs);
+            index = segment.end;
+            self.run_segment(tasks, segment, &mut outputs, snapshots)
                 .await?;
-            index = end;
         }
         outputs
             .into_iter()
@@ -867,40 +918,13 @@ impl CudaExecutor {
         envelope: u64,
         request_tokens: usize,
     ) -> Result<Option<PoolPlan>> {
-        let configured = self.loaded.pooled_prompt_width();
-        // Preserve wide-prompt throughput: at most one halving, and never cross the
-        // established 1024-row worker floor. Deeper shrinking saves memory but adds replays.
-        let minimum_prompt = (configured / 2).max(WIDER_PREFILL_LANES).min(configured);
-        let minimum = self.draft_pooling().minimum_pool_width();
-        // Funded widths snap to a ladder: free memory differs between the tuning worker and the
-        // server, and every distinct width is a distinct set of measured shapes. Below one step
-        // and at the requested maximum the exact width is kept.
-        let ladder = move |width: &usize| {
-            *width == maximum || *width < POOL_WIDTH_STEP || width.is_multiple_of(POOL_WIDTH_STEP)
-        };
-        for width in (minimum..=maximum).rev().filter(ladder) {
-            let mut prompt_width = configured;
-            loop {
-                if let Some(quote) = self.loaded.funded_pooled_serving(
-                    width,
-                    capacity,
-                    paged_tokens(width, capacity),
-                    request_tokens,
-                    prompt_width,
-                    envelope,
-                )? {
-                    return Ok(Some(PoolPlan {
-                        quote,
-                        memory_bound: width,
-                    }));
-                }
-                if prompt_width <= minimum_prompt {
-                    break;
-                }
-                prompt_width = (prompt_width / 2).max(minimum_prompt);
-            }
-        }
-        Ok(None)
+        widest_funded(
+            &self.loaded,
+            self.draft_pooling(),
+            (capacity, maximum),
+            envelope,
+            request_tokens,
+        )
     }
 
     /// Capture each slot's resident target and draft programs. A slot without them still
@@ -1106,7 +1130,7 @@ impl CudaExecutor {
             burst.run_async(device, &lanes),
         )
         .await?;
-        let inside = self.snapshots_inside_chunk();
+        let inside = self.keeps_rows_inside_replay();
         for ((&(index, slot), lane), logits) in selected.iter().zip(&lanes).zip(logits) {
             let task = &tasks[index];
             let state = self
@@ -1388,7 +1412,7 @@ impl CudaExecutor {
         outputs: &mut [Option<TaskOutput>],
         snapshots: &mut Vec<PendingSnapshot>,
     ) -> Result<()> {
-        let inside = self.snapshots_inside_chunk();
+        let inside = self.keeps_rows_inside_replay();
         let task = &tasks[index];
         let state = self
             .states
@@ -1466,6 +1490,21 @@ impl CudaExecutor {
         });
         Ok(())
     }
+}
+
+/// The consecutive pooled decodes starting at `start` that still lack an output. A mixed step may
+/// have completed tasks in the middle of a run, and running one twice would move its cursor twice.
+pub(super) fn pending_run<T>(
+    start: usize,
+    eligible: &[bool],
+    outputs: &[Option<T>],
+) -> Range<usize> {
+    let length = eligible[start..]
+        .iter()
+        .zip(&outputs[start..])
+        .take_while(|(eligible, output)| **eligible && output.is_none())
+        .count();
+    start..start + length
 }
 
 /// Positions a task writes through its slot: a decode step's verify lanes, or a prompt

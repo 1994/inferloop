@@ -1,33 +1,12 @@
-//! Complete model output/state comparison plus qualification reuse across serving states.
+//! Complete model output and state comparisons over a real NVFP4 checkpoint.
 use super::super::{LoadOptions, LoadedModel};
 use super::quant_reuse_model::{outputs, program_states};
-use crate::tuning::resident_gemm::ResidentTuningSession;
-use crate::{
-    AttentionProfile,
-    device::{CudaDevice, vendor_fp8::nvfp4},
-    mlp::ProjectionWeight,
-    resident::DeviceProgram,
-};
+use crate::{AttentionProfile, device::CudaDevice, mlp::ProjectionWeight, resident::DeviceProgram};
 use infer_core::{Error, ModelId, Result};
 use infer_model_providers::default_registry;
 use infer_spi::media::MediaLimits;
-use std::{env::var, fs::read, sync::Arc};
+use std::{env::var, fs::read};
 
-#[test]
-#[ignore = "cuda-model: requires CUDA, 27B checkpoint and frozen 1025-token INFER_TEST_TOKENS; safe-run"]
-fn vendor_fp4_preserves_checkpoint_model_bits() -> Result<()> {
-    checkpoint_bits(AttentionProfile::Bf16, 1024, 64)
-}
-#[test]
-#[ignore = "cuda-model: requires CUDA, 27B checkpoint and frozen 1025-token INFER_TEST_TOKENS; safe-run"]
-fn vendor_fp4_keeps_canonical_checkpoint_bits() -> Result<()> {
-    checkpoint_bits(AttentionProfile::Canonical, 2048, 64)
-}
-#[test]
-#[ignore = "cuda-model: requires CUDA, 27B checkpoint and frozen 1025-token INFER_TEST_TOKENS; safe-run"]
-fn vendor_fp4_preserves_wide_bf16_checkpoint_bits() -> Result<()> {
-    checkpoint_bits(AttentionProfile::Bf16, 2048, 64)
-}
 fn loaded_model(
     profile: AttentionProfile,
     width: usize,
@@ -60,36 +39,6 @@ fn loaded_model(
     loaded.weights.narrow_prefill_width = narrow;
     Ok((loaded, tokens))
 }
-fn checkpoint_bits(profile: AttentionProfile, width: usize, narrow: usize) -> Result<()> {
-    let (loaded, tokens) = loaded_model(profile, width, narrow)?;
-    let before = nvfp4::captures();
-    let mut candidate = loaded.sequence(2048)?;
-    let captured = nvfp4::captures();
-    if profile.is_bf16() {
-        assert!(captured > before, "vendor path must actually be captured");
-    } else {
-        assert_eq!(captured, before, "canonical retains native FP4");
-    }
-    let mut reference = nvfp4::with_native(|| loaded.sequence(2048))?;
-    assert_eq!(
-        nvfp4::captures(),
-        captured,
-        "reference must retain native FP4"
-    );
-    compare_programs(
-        &loaded,
-        &mut candidate,
-        &mut reference,
-        &tokens,
-        width,
-        &[1025, 65, 1],
-    )?;
-    println!(
-        "complete vendor/native checkpoint bits passed; captures={}",
-        captured - before
-    );
-    Ok(())
-}
 fn compare_programs(
     loaded: &LoadedModel,
     a: &mut DeviceProgram,
@@ -121,47 +70,6 @@ fn compare_programs(
     }
     Ok(())
 }
-#[test]
-#[ignore = "cuda-model: requires CUDA, 27B checkpoint and frozen 1025-token INFER_TEST_TOKENS; safe-run"]
-fn vendor_fp4_reuses_model_session_qualifications() -> Result<()> {
-    let (mut loaded, tokens) = loaded_model(AttentionProfile::Bf16, 1024, 64)?;
-    let before = nvfp4::confirmations();
-    let mut first = loaded.sequence(2048)?;
-    let confirmed = nvfp4::confirmations();
-    assert!(
-        confirmed - before <= 1,
-        "at most one fresh performance confirmation per geometry"
-    );
-    let captured = nvfp4::captures();
-    loaded.weights.autotune = false;
-    loaded.weights.resident_tuning = Arc::new(ResidentTuningSession::with_store(
-        loaded.weights.resident_tuning.store().clone(),
-    ));
-    let mut second = loaded.sequence(2048)?;
-    assert_eq!(
-        nvfp4::confirmations(),
-        confirmed,
-        "same model must reuse its qualifications"
-    );
-    assert!(
-        nvfp4::captures() > captured,
-        "cached state must still capture and execute vendor FP4"
-    );
-    compare_programs(
-        &loaded,
-        &mut first,
-        &mut second,
-        &tokens,
-        1024,
-        &[1025, 65, 1],
-    )?;
-    println!(
-        "model-session qualifications reused; confirmations={}",
-        confirmed - before
-    );
-    Ok(())
-}
-
 #[test]
 #[ignore = "cuda-model: requires CUDA, actual checkpoint and frozen prompt; safe-run"]
 fn fused_prompt_excludes_standalone_gate_up_tuning() -> Result<()> {

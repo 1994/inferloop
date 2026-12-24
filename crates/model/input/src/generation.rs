@@ -31,7 +31,8 @@ pub struct GenerationDefaults {
 #[derive(Debug, Clone, Serialize)]
 pub struct ResolvedGeneration {
     pub sampling: Sampling,
-    pub enable_thinking: bool,
+    /// Mode the request or the model profile chose; `None` leaves it to the chat template.
+    pub enable_thinking: Option<bool>,
     pub sources: BTreeMap<String, String>,
 }
 
@@ -56,15 +57,13 @@ impl GenerationDefaults {
     pub fn resolve(&self, options: &SamplingOverrides) -> Result<ResolvedGeneration> {
         let mut sampling = self.base.clone();
         let mut sources = self.sources.clone();
-        let thinking = options
-            .enable_thinking
-            .unwrap_or(self.policy.enable_thinking);
+        let thinking = options.enable_thinking.or(self.policy.enable_thinking);
         // A request can enable sampling even if the package defaults to greedy. Preserve the
         // model-mode penalty defaults when a sampled package is overridden to temperature zero.
         let sampling_active = sampling.temperature != 0.0
             || options.do_sample == Some(true)
             || options.temperature.is_some_and(|value| value != 0.0);
-        if !thinking
+        if thinking == Some(false)
             && let Some(preset) = &self.policy.non_thinking
             && (sampling_active || preset.greedy == GreedyPreset::Apply)
         {
@@ -114,10 +113,10 @@ impl GenerationDefaults {
         sampling.validate()?;
         sources.insert(
             "enable_thinking".into(),
-            if options.enable_thinking.is_some() {
-                "request override"
-            } else {
-                "model profile default"
+            match (options.enable_thinking, thinking) {
+                (Some(_), _) => "request override",
+                (None, Some(_)) => "model profile default",
+                (None, None) => "chat template default",
             }
             .into(),
         );

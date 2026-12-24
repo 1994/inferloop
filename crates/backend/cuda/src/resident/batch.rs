@@ -632,7 +632,10 @@ impl BatchBuilder<'_> {
         let (lane_states, lane_fp8) = states;
         let width = lane_states.len();
         let quant_plan = nvfp4_gemm::QuantPairPlan::new(self.graph, self.weights);
-        let mlp = prefill_projection::MlpPlan::new(self.graph, self.weights, (width, self.nvfp4));
+        let mut mlp =
+            prefill_projection::MlpPlan::new(self.graph, self.weights, (width, &*self.nvfp4));
+        mlp.prepare_library(self.device, self.graph, self.weights, arena, self.nvfp4)
+            .map_err(device_error)?;
         self.nvfp4.begin_quant_capture();
         if let Some(delegated) = self.delegated.as_deref_mut() {
             delegated.clear_narrow_cache();
@@ -1721,12 +1724,12 @@ impl BatchBuilder<'_> {
             .then(|| prefill_demand::StateDemand::new(self.graph));
         let quant_plan = nvfp4_gemm::QuantPairPlan::new(self.graph, self.weights);
         let dense = DensePlan::new(self.graph, prompt_row.and(self.graph.logits));
-        let mlp = prefill_projection::MlpPlan::new(
+        let mut mlp = prefill_projection::MlpPlan::new(
             self.graph,
             self.weights,
             (arena.lanes(), &*self.nvfp4),
         );
-        mlp.prepare_vendor(self.device, self.graph, self.weights, arena, self.nvfp4)
+        mlp.prepare_library(self.device, self.graph, self.weights, arena, self.nvfp4)
             .map_err(device_error)?;
         self.nvfp4.begin_quant_capture();
         self.clear_narrow_cache();

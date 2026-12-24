@@ -103,3 +103,30 @@ fn shared_results_keep_byte_credit_and_wire_shape_until_last_reader() -> Result<
     assert!(pool.reserve(16).is_ok());
     Ok(())
 }
+#[test]
+fn cut_prompt_chunk_keeps_positions_and_reads_out_once() -> Result<()> {
+    let prompt: TokenBuffer = (0..100).collect();
+    let chunk = ExecutionInput::Prefill {
+        span: prompt.span(20..90)?,
+        readout: OutputReadout::Logits,
+    };
+    let Some([before, after]) = chunk.cut_prompt(64) else {
+        return Err(infer_core::Error::invariant("a boundary inside the chunk"));
+    };
+    assert_eq!(before.readout(), OutputReadout::None);
+    assert_eq!(after.readout(), OutputReadout::Logits);
+    let mut history: Vec<u32> = (0..20).collect();
+    before.commit(&mut history)?;
+    assert_eq!(history.len(), 64);
+    after.commit(&mut history)?;
+    assert_eq!(history, prompt[..90]);
+    for outside in [0, 20, 90, 95] {
+        assert!(chunk.cut_prompt(outside).is_none(), "boundary {outside}");
+    }
+    let decode = ExecutionInput::Decode {
+        position: 64,
+        token: 7,
+    };
+    assert!(decode.cut_prompt(64).is_none());
+    Ok(())
+}
