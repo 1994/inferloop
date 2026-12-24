@@ -425,7 +425,7 @@ fn bf16_swiglu_codes_match_the_f32_quantizer() {
     let (rows, columns) = (3, 1104);
     let factor = |salt: usize| -> Vec<bf16> {
         (0..rows * columns)
-            .map(|i| bf16::from_f32(((i * 37 + salt) % 201) as f32 / 40.0 - 2.5))
+            .map(|i| bf16::from_f32(idx_f32((i * 37 + salt) % 201) / 40.0 - 2.5))
             .collect()
     };
     let (gate, up) = (factor(5), factor(83));
