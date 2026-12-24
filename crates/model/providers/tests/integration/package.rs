@@ -566,9 +566,9 @@ const REASONING_TEMPLATE: &str = r#"{%- set ns = namespace(last_query_index=mess
 
 /// The part of the shipped Qwen4 template that picks a mode: thinking unless told otherwise. The
 /// last line tests the variable the way templates without a `default` filter do.
-const ADAPTIVE_TEMPLATE: &str = r#"{%- set mode = enable_thinking | default(none) %}
+const ADAPTIVE_TEMPLATE: &str = r"{%- set mode = enable_thinking | default(none) %}
 {%- if mode is none %}{{- 'adaptive' }}{%- elif mode %}{{- 'on' }}{%- else %}{{- 'off' }}{%- endif %}
-{%- if enable_thinking %}{{- '+' }}{%- endif %}"#;
+{%- if enable_thinking %}{{- '+' }}{%- endif %}";
 
 #[test]
 fn a_mode_nobody_chose_is_left_to_the_chat_template() {
