@@ -216,10 +216,7 @@ __global__ void qsa_score_topk(
         const int phys = qsa_phys_block(table, b, kv_block, compress);
         const uint16_t* kp = k_pool + static_cast<int64_t>(phys) * idx_dim;
         if (idx_heads == 4) {
-            float d0 = 0.0f;
-            float d1 = 0.0f;
-            float d2 = 0.0f;
-            float d3 = 0.0f;
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
             for (int d = lane; d < idx_dim; d += WARP) {
                 const float kv = bf16_to_f32(kp[d]);
                 d0 += q_src[d] * kv;
