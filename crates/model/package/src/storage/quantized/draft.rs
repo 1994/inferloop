@@ -6,6 +6,7 @@ use crate::providers::dspine::{
     self, DSpineBridgeConfig, EXPECTED_METADATA_VERSION, MappedBridgeWeight, VERSION_METADATA_KEYS,
     clamp_window_to_target, declares_dspine, declares_dspine2, is_native_config, parse_dspine,
 };
+use crate::providers::solospec::is_solospec_dir;
 use crate::storage::gguf::{GgufPackage, GgufSlot};
 use crate::storage::source::TensorFiles;
 use crate::{ModelRegistry, PackageSource, TensorDtype};
@@ -75,10 +76,13 @@ impl QuantizedPackage {
         root: impl AsRef<Path>,
         lower_features: FeatureLowering,
     ) -> Result<()> {
-        if self.dflash2.is_some() {
-            return Err(Error::invalid("a block draft is already attached"));
+        if self.dflash2.is_some() || self.solospec.is_some() {
+            return Err(Error::invalid("a speculative draft is already attached"));
         }
         let root = root.as_ref();
+        if is_solospec_dir(root) {
+            return self.attach_solospec_package(root);
+        }
         if root
             .extension()
             .is_some_and(|extension| extension == "gguf")

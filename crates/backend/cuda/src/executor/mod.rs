@@ -7,7 +7,7 @@ mod capabilities;
 mod checkpoint;
 mod compaction;
 mod drafter;
-pub(crate) use drafter::LoadedBlockDraft;
+pub(crate) use drafter::{LoadedBlockDraft, LoadedSelfDraft};
 mod drafting;
 mod execution;
 mod hosted_embedding;

@@ -20,14 +20,15 @@ use crate::resident::DeviceProgram;
 use crate::resident::LaneReadout;
 use crate::resident::MediaRows;
 use crate::resident::prefill_burst::{self, PromptBurst, SEGMENT_ROWS};
+use crate::resident::self_draft::SelfDraftSlotInput;
 pub(super) use crate::resident::slot_batch::SlotPool;
 use infer_core::{Error, ErrorCode, Result, SessionId, StateId};
 use infer_ir::{
     ExecutionInput, ExecutionTask, MediaItem, MediaPixels, MediaPlan, OutputReadout, TaskOutput,
 };
 use infer_speculation::{
-    DraftPooling, LaneDecision, ProposalGate, SequenceSampler, StepTimingCalibrator, TargetChoices,
-    TargetDecisions, decide,
+    DraftPooling, DraftTree, LaneDecision, ProposalGate, SequenceSampler, StepTimingCalibrator,
+    TargetChoices, TargetDecisions, decide,
 };
 use infer_spi::media::media_plan_layout;
 use infer_spi::media::mrope::ROTARY_AXES;
@@ -477,7 +478,7 @@ impl CudaExecutor {
                 continue;
             }
             let mut end = index + 1;
-            while end < tasks.len() && eligible[end] {
+            while end < tasks.len() && outputs[end].is_none() && eligible[end] {
                 end += 1;
             }
             self.run_segment(tasks, index..end, &mut outputs, snapshots)
@@ -1065,6 +1066,7 @@ impl CudaExecutor {
         let selected: Vec<(usize, usize)> = tasks
             .iter()
             .enumerate()
+            .filter(|(index, _)| outputs[*index].is_none())
             .filter_map(|(index, task)| Some((index, self.burst_eligible(task)?)))
             .collect();
         let required = selected
@@ -1298,28 +1300,22 @@ impl CudaExecutor {
             .slots
             .as_mut()
             .ok_or_else(|| Error::invariant("CUDA slot pool"))?;
-        let mut participants: Vec<(usize, usize)> = Vec::new();
-        let mut unbound: Vec<usize> = Vec::new();
-        // Slot-resident sequences already hold their slot and wrote its state in place.
-        let mut homed: Vec<(usize, usize)> = Vec::new();
-        for index in segment {
-            let state = self
-                .states
-                .get(&tasks[index].state)
-                .ok_or_else(|| Error::invariant("validated CUDA state"))?;
-            match (&state.slot, state.home) {
-                (Some(lease), _) => participants.push((index, lease.slot)),
-                (None, Some(slot)) => homed.push((index, slot)),
-                (None, None) => unbound.push(index),
-            }
-        }
+        let (mut participants, homed, unbound) = partition_segment(&self.states, tasks, segment)?;
         // Slots lease pages as their sequences reach them, so every bound sequence first grows
         // to cover this step's rows.
-        let lanes = pool.verify().unwrap_or(1);
+        let lanes = pool
+            .verify()
+            .or_else(|| pool.self_draft_budget())
+            .unwrap_or(1);
         let device = self.loaded.device();
+        let self_draft_cap = pool.has_self_draft().then(|| pool.capacity());
         for &(index, slot) in participants.iter().chain(&homed) {
             let state = &self.states[&tasks[index].state];
-            let tokens = reach(&tasks[index], lanes, state.capacity);
+            let tokens = reach(
+                &tasks[index],
+                lanes,
+                self_draft_cap.unwrap_or(state.capacity),
+            );
             if !pool.grow(slot, tokens, device)?
                 || !self.drafter.grow_pages(slot, tokens, device)?
             {
@@ -1331,7 +1327,11 @@ impl CudaExecutor {
             (&self.states, tasks, &unbound),
             (participants.len() + homed.len(), lanes, device),
         )?;
-        let minimum = if pool.verify().is_some() { 1 } else { 2 };
+        let minimum = if pool.verify().is_some() || pool.has_self_draft() {
+            1
+        } else {
+            2
+        };
         if participants.is_empty() && homed.is_empty() && newly.len() < minimum {
             for (_, slot) in newly {
                 pool.release(slot);
@@ -1510,7 +1510,12 @@ fn lease_slots(
         let Some(slot) = pool.take_free() else {
             break;
         };
-        let tokens = reach(&tasks[index], lanes, states[&tasks[index].state].capacity);
+        let cap = if pool.has_self_draft() {
+            pool.capacity()
+        } else {
+            states[&tasks[index].state].capacity
+        };
+        let tokens = reach(&tasks[index], lanes, cap);
         let assigned = pool
             .assign(slot, tokens, device)
             .and_then(|assigned| Ok(assigned && drafter.assign_pages(slot, tokens, device)?));
@@ -1615,21 +1620,58 @@ const fn swap_worker(state: &mut Sequence, worker: &mut super::Worker) {
     }
 }
 
+type SlotPartition = (Vec<(usize, usize)>, Vec<(usize, usize)>, Vec<usize>);
+
+fn partition_segment(
+    states: &BTreeMap<StateId, Sequence>,
+    tasks: &[ExecutionTask],
+    segment: Range<usize>,
+) -> Result<SlotPartition> {
+    let mut participants = Vec::new();
+    let mut homed = Vec::new();
+    let mut unbound = Vec::new();
+    for index in segment {
+        let state = states
+            .get(&tasks[index].state)
+            .ok_or_else(|| Error::invariant("validated CUDA state"))?;
+        match (&state.slot, state.home) {
+            (Some(lease), _) => participants.push((index, lease.slot)),
+            (None, Some(slot)) => homed.push((index, slot)),
+            (None, None) => unbound.push(index),
+        }
+    }
+    Ok((participants, homed, unbound))
+}
+
+fn can_self_draft(
+    pool: &SlotPool,
+    states: &BTreeMap<StateId, Sequence>,
+    tasks: &[ExecutionTask],
+    participants: &[(usize, usize)],
+) -> bool {
+    let Some(budget) = pool.self_draft_budget() else {
+        return false;
+    };
+    participants.iter().all(|&(i, _)| tasks[i].plain_greedy)
+        && participants.iter().all(|&(i, _)| {
+            states.get(&tasks[i].state).is_some_and(|s| {
+                s.history.len() < s.capacity && s.history.len() + budget <= pool.capacity()
+            })
+        })
+}
+
 /// Physical KV positions a pool of `width` slots of `capacity` tokens shares.
 const fn paged_tokens(width: usize, capacity: usize) -> usize {
     width * capacity
 }
 
-async fn slot_replay(
-    (pool, drafter, timings): (&mut SlotPool, &mut Drafter, &mut StepTimingCalibrator),
+fn bind_new_slots(
+    pool: &mut SlotPool,
     states: &mut BTreeMap<StateId, Sequence>,
-    loaded: &LoadedModel,
     tasks: &[ExecutionTask],
-    participants: &[(usize, usize)],
     newly: &[(usize, usize)],
-    outputs: &mut [Option<TaskOutput>],
+    device: &CudaDevice,
 ) -> Result<()> {
-    let device = loaded.device();
     for &(index, slot) in newly {
         let state = states
             .get_mut(&tasks[index].state)
@@ -1660,6 +1702,20 @@ async fn slot_replay(
             batched: true,
         });
     }
+    Ok(())
+}
+
+async fn slot_replay(
+    (pool, drafter, timings): (&mut SlotPool, &mut Drafter, &mut StepTimingCalibrator),
+    states: &mut BTreeMap<StateId, Sequence>,
+    loaded: &LoadedModel,
+    tasks: &[ExecutionTask],
+    participants: &[(usize, usize)],
+    newly: &[(usize, usize)],
+    outputs: &mut [Option<TaskOutput>],
+) -> Result<()> {
+    let device = loaded.device();
+    bind_new_slots(pool, states, tasks, newly, device)?;
     if let Some(width) = pool.verify() {
         return slot_speculate(
             (pool, drafter, timings),
@@ -1671,6 +1727,9 @@ async fn slot_replay(
             width,
         )
         .await;
+    }
+    if can_self_draft(pool, states, tasks, participants) {
+        return slot_speculate_tree(pool, states, loaded, tasks, participants, outputs).await;
     }
     let step_start = Instant::now();
     let mut lanes = Vec::with_capacity(participants.len());
@@ -1909,6 +1968,67 @@ async fn slot_speculate(
         );
     }
     Ok(())
+}
+
+/// Execute one pooled two-pass self-drafting tree step across plain-greedy participants.
+async fn slot_speculate_tree(
+    pool: &mut SlotPool,
+    states: &mut BTreeMap<StateId, Sequence>,
+    loaded: &LoadedModel,
+    tasks: &[ExecutionTask],
+    participants: &[(usize, usize)],
+    outputs: &mut [Option<TaskOutput>],
+) -> Result<()> {
+    let device = loaded.device();
+    let mut inputs = Vec::with_capacity(participants.len());
+    for &(index, slot) in participants {
+        let state = states
+            .get(&tasks[index].state)
+            .ok_or_else(|| Error::invariant("self-draft slot state"))?;
+        let ExecutionInput::Decode { token, position } = tasks[index].tokens else {
+            return Err(Error::invariant("self-draft tree decode task"));
+        };
+        inputs.push(SelfDraftSlotInput {
+            slot,
+            root_token: token,
+            prefix_len: position,
+            rotary_base: state.rotary_at(position),
+        });
+    }
+    let out = pool.run_self_draft_step_async(device, &inputs).await?;
+    let mut owned_commits: Vec<(usize, Vec<usize>)> = Vec::with_capacity(participants.len());
+    for (&(index, slot), input) in participants.iter().zip(&inputs) {
+        let tree = DraftTree::new(
+            out.tokens[slot].clone(),
+            out.parents[slot].clone(),
+            out.depths[slot].clone(),
+        )?;
+        let (accepted_path, bonus) = tree.walk_greedy(&out.predictions[slot])?;
+        let accepted: Vec<u32> = accepted_path[1..].iter().map(|&n| tree.tokens[n]).collect();
+        let state = states
+            .get_mut(&tasks[index].state)
+            .ok_or_else(|| Error::invariant("self-draft slot state"))?;
+        state.history.push(input.root_token);
+        state.history.extend_from_slice(&accepted);
+        if let Some(lease) = &mut state.slot {
+            lease.position = state.history.len();
+        }
+        owned_commits.push((slot, accepted_path));
+        outputs[index] = Some(TaskOutput {
+            request: tasks[index].request,
+            output: ModelOutput {
+                next_token: Some(bonus),
+                logits: Vec::new(),
+                hidden: Vec::new(),
+                tokens: accepted,
+            },
+        });
+    }
+    let commit_refs: Vec<(usize, &[usize])> = owned_commits
+        .iter()
+        .map(|(slot, path)| (*slot, path.as_slice()))
+        .collect();
+    pool.commit_self_draft_many(device, &commit_refs)
 }
 
 /// Each participant's own draft chain, proposed one sequence at a time.

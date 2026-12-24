@@ -60,7 +60,7 @@ mod hosted_embedding;
 mod phase;
 mod ple;
 mod staging;
-use crate::executor::LoadedBlockDraft;
+use crate::executor::{LoadedBlockDraft, LoadedSelfDraft};
 use crate::kernel_source::runtime::Allocation;
 use crate::resident::encoder::EncoderWeights;
 use crate::resident::planning::draft_quote::DraftQuote;
@@ -218,6 +218,8 @@ pub struct LoadedModel {
     draft: Option<Draft>,
     /// Attached resident block-draft weights, shared by the executor's draft engine.
     block_draft: Option<LoadedBlockDraft>,
+    /// Attached resident two-pass self-draft weights (adapter overlay + tree scorer).
+    self_draft: Option<LoadedSelfDraft>,
     /// The draft's admission quote, read without naming its implementation.
     draft_quote: Option<Arc<dyn DraftQuote>>,
     /// Compiled physical state layout for admission and the KV page ledger.
@@ -466,6 +468,10 @@ impl LoadedModel {
         self.block_draft.as_ref()
     }
 
+    pub(crate) const fn self_draft(&self) -> Option<&LoadedSelfDraft> {
+        self.self_draft.as_ref()
+    }
+
     /// Resident bidirectional encoder weights, present for encoder models.
     pub(crate) const fn encoder(&self) -> Option<&Arc<EncoderWeights>> {
         self.encoder.as_ref()
@@ -650,7 +656,11 @@ impl LoadedModel {
         let (mut weights, mut draft, tuning) =
             bindings::load(&device, &profile, &mut package, &options, &padding)?;
         let block_draft = bind_block_draft(&device, &mut package, &weights)?;
-        let draft_quote = block_draft.as_ref().map(LoadedBlockDraft::quote);
+        let self_draft = bind_self_draft(&device, &mut package)?;
+        let draft_quote = block_draft
+            .as_ref()
+            .map(LoadedBlockDraft::quote)
+            .or_else(|| self_draft.as_ref().map(LoadedSelfDraft::quote));
         resolve_prompt_geometry(
             &package.graph,
             &profile,
@@ -691,6 +701,7 @@ impl LoadedModel {
             weights,
             draft,
             block_draft,
+            self_draft,
             draft_quote,
             state_recipe,
             encoder: None,
@@ -755,6 +766,7 @@ impl LoadedModel {
             weights,
             draft: None,
             block_draft: None,
+            self_draft: None,
             draft_quote: None,
             state_recipe,
             encoder: Some(encoder),
@@ -1238,7 +1250,7 @@ impl LoadedModel {
         kv_tokens: Option<usize>,
     ) -> Result<SlotPool> {
         self.validate_capacity(capacity)?;
-        SlotPool::new_with_block_bytes(
+        SlotPool::new_with_self_draft(
             &self.device,
             &self.graph,
             &self.weights,
@@ -1248,6 +1260,7 @@ impl LoadedModel {
             (self.model.vocab_size, self.speculation_width()),
             kv_tokens,
             Some(self.state_recipe.kv_block_bytes()?),
+            self.self_draft.as_ref().map(LoadedSelfDraft::weights),
         )
     }
 }
@@ -1277,6 +1290,24 @@ fn log_hardware_support(profile: &DeviceProfile, support: HardwareSupport) {
 /// # Errors
 /// Rejects a draft beside an MTP depth, and a draft block outside the verification widths.
 fn verify_with_draft(package: &QuantizedPackage, options: &mut LoadOptions) -> Result<()> {
+    if let Some(spec) = package.solospec.as_ref() {
+        if options.mtp_depth > 0 {
+            return Err(Error::invalid(
+                "an MTP depth and a self-draft adapter are exclusive",
+            ));
+        }
+        if spec.litetree.is_none() {
+            return Err(Error::unsupported(
+                "two-pass self-drafting requires a learned tree scorer head",
+            ));
+        }
+        if spec.mask_token_id.is_none() {
+            return Err(Error::invalid(
+                "self-draft package is missing a resolved mask token ID",
+            ));
+        }
+        return Ok(());
+    }
     let Some(block) = package.block_draft_width() else {
         return Ok(());
     };
@@ -1292,6 +1323,23 @@ fn verify_with_draft(package: &QuantizedPackage, options: &mut LoadOptions) -> R
     }
     options.verification_width = block;
     Ok(())
+}
+
+/// Upload the attached two-pass self-draft adapter and tree scorer head.
+fn bind_self_draft(
+    device: &CudaDevice,
+    package: &mut QuantizedPackage,
+) -> Result<Option<LoadedSelfDraft>> {
+    if package.solospec.is_none() {
+        return Ok(None);
+    }
+    let phase = phase::Phase::start("self_draft", "binding the self-draft adapter and head");
+    let Some(draft) = LoadedSelfDraft::load(device, package)? else {
+        return Ok(None);
+    };
+    phase.finish();
+    tracing::info!(target: "infer::load", bytes = draft.bytes(), budget = draft.tree_budget(), "self-draft bound");
+    Ok(Some(draft))
 }
 
 /// Upload the attached block draft, sharing the target's embedding and head.
