@@ -12,7 +12,7 @@ use infer_backend_cuda::tuning::resident_gemm::ResidentTuningSession;
 use infer_backend_cuda::tuning::{TuningStore, kernel_identity_dir_from, table_path_from};
 use infer_backend_cuda::{
     device::CudaDevice,
-    resident::{DeviceProgram, ProgramWeights, PromptScratchRegistry},
+    resident::{DeviceProgram, ProgramWeights, PromptBoundary, PromptScratchRegistry},
 };
 use infer_core::{Error, OpId, Result, TensorId};
 use infer_cuda_kernels::runtime::bf16;
@@ -69,6 +69,7 @@ fn empty_check_weights(device: &CudaDevice) -> ProgramWeights {
         batch_width: 3,
         prefill_width: 3,
         narrow_prefill_width: 0,
+        prompt_boundary: PromptBoundary::SplitsReplay,
         attention_profile: infer_backend_cuda::AttentionProfile::Canonical,
         recurrent_profile: infer_backend_cuda::RecurrentProfile::F32,
         activation_dtype: ActivationDtype::F32,

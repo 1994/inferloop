@@ -189,6 +189,40 @@ __device__ __forceinline__ void rec_conv_prefill_commit_impl(
     h2[c] = act_load(x, static_cast<int64_t>(count - 1) * channels + c);
 }
 
+// The history after the first `metadata[3]` rows of a prompt chunk, into `b0..b2`. It reads the
+// history before the chunk, so it runs ahead of the commit; zero rows store nothing.
+template <typename ActT>
+__device__ __forceinline__ void rec_conv_prefill_boundary_impl(
+    float* __restrict__ b0,
+    float* __restrict__ b1,
+    float* __restrict__ b2,
+    const float* __restrict__ h0,
+    const float* __restrict__ h1,
+    const float* __restrict__ h2,
+    const ActT* __restrict__ x,
+    const int* __restrict__ metadata,
+    int channels) {
+    const int c = static_cast<int>(blockIdx.x) * CONV_BLOCK + static_cast<int>(threadIdx.x);
+    if (c >= channels || metadata[3] <= 0) {
+        return;
+    }
+    const int first = max(0, -(metadata[0] + metadata[2]));
+    const int rows = max(metadata[3], first);
+    const float before[3] = {h0[c], h1[c], h2[c]};
+    float after[3];
+#pragma unroll
+    for (int tap = 0; tap < 3; ++tap) {
+        // Rows older than the chunk's first real row come from the stored history.
+        const int row = rows - 3 + tap;
+        after[tap] = row >= first
+            ? act_load(x, static_cast<int64_t>(row) * channels + c)
+            : before[3 + row - first];
+    }
+    b0[c] = after[0];
+    b1[c] = after[1];
+    b2[c] = after[2];
+}
+
 template <typename ActT>
 __device__ __forceinline__ void rec_conv_verify_lanes_impl(
     ActT* __restrict__ out,

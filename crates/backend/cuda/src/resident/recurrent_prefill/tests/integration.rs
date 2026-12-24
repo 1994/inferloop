@@ -9,7 +9,7 @@ use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::{
     device::CudaDevice,
     mlp::ProjectionWeight,
-    resident::{DeviceProgram, ProgramWeights, PromptScratchRegistry},
+    resident::{DeviceProgram, ProgramWeights, PromptBoundary, PromptScratchRegistry},
 };
 use cutile::half::bf16;
 use infer_core::{OpId, Result, TensorId};
@@ -69,6 +69,7 @@ fn fixture_at(
         narrow_prefill_width: 0,
         attention_profile: crate::AttentionProfile::Canonical,
         recurrent_profile: crate::RecurrentProfile::F32,
+        prompt_boundary: PromptBoundary::SplitsReplay,
         activation_dtype: ActivationDtype::F32,
         fusion: None,
         embeddings,

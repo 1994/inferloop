@@ -20,7 +20,8 @@ use crate::resident::capture::{Capture, CaptureMode};
 use crate::resident::narrow_kv::NarrowCaches;
 use crate::resident::shaped::{Shaped, StateTensor};
 use crate::resident::{
-    ActivationArena, NarrowElement, ProgramWeights, PromptScratchRegistry, nvfp4_gemm,
+    ActivationArena, NarrowElement, ProgramWeights, PromptBoundary, PromptScratchRegistry,
+    nvfp4_gemm,
 };
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use infer_cuda_kernels::contract::MAX_DENSE_SEGMENT_ROWS;
@@ -138,6 +139,7 @@ impl Fixture {
             fusion: None,
             attention_profile: AttentionProfile::Canonical,
             recurrent_profile: crate::RecurrentProfile::F32,
+            prompt_boundary: PromptBoundary::SplitsReplay,
             activation_dtype: ActivationDtype::F32,
             projections,
             input_scales: BTreeMap::new(),

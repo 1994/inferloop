@@ -129,6 +129,32 @@ __global__ void rec_conv_prefill_commit_bf16(
     rec_conv_prefill_commit_impl(h0, h1, h2, x, metadata, channels);
 }
 
+__global__ void rec_conv_prefill_boundary(
+    float* __restrict__ b0,
+    float* __restrict__ b1,
+    float* __restrict__ b2,
+    const float* __restrict__ h0,
+    const float* __restrict__ h1,
+    const float* __restrict__ h2,
+    const float* __restrict__ x,
+    const int* __restrict__ metadata,
+    int channels) {
+    rec_conv_prefill_boundary_impl(b0, b1, b2, h0, h1, h2, x, metadata, channels);
+}
+
+__global__ void rec_conv_prefill_boundary_bf16(
+    float* __restrict__ b0,
+    float* __restrict__ b1,
+    float* __restrict__ b2,
+    const float* __restrict__ h0,
+    const float* __restrict__ h1,
+    const float* __restrict__ h2,
+    const uint16_t* __restrict__ x,
+    const int* __restrict__ metadata,
+    int channels) {
+    rec_conv_prefill_boundary_impl(b0, b1, b2, h0, h1, h2, x, metadata, channels);
+}
+
 __global__ void rec_conv_verify_lanes(
     float* __restrict__ out,
     const float* __restrict__ x,

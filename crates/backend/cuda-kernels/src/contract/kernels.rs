@@ -2040,6 +2040,8 @@ pub struct ChunkBf16Buffers<'a> {
     pub betas: Buffer<'a, f32>,
     pub decays: Buffer<'a, f32>,
     pub state: FloatBuffer<'a>,
+    /// Where the state after the first `metadata[3]` tokens is stored as well, when present.
+    pub boundary: Option<FloatBuffer<'a>>,
     pub output: Buffer<'a, f32>,
     pub metadata: Buffer<'a, i32>,
 }
@@ -2202,6 +2204,8 @@ pub struct ChunkBuffers<'a> {
     pub betas: Buffer<'a, f32>,
     pub decays: Buffer<'a, f32>,
     pub state: FloatBuffer<'a>,
+    /// Where the state after the first `metadata[3]` tokens is stored as well, when present.
+    pub boundary: Option<FloatBuffer<'a>>,
     pub output: Buffer<'a, f32>,
     pub metadata: Buffer<'a, i32>,
 }
@@ -2704,6 +2708,12 @@ pub trait RecurrentPool: Send + Sync {
 
 /// Gated delta recurrence and its convolution.
 pub trait Recurrent: Send + Sync {
+    /// Whether [`Self::chunk`], its BF16 form and [`Self::conv_boundary`] store the state at a
+    /// boundary inside the chunk. Without it, `boundary` buffers must stay `None`.
+    fn stores_boundary(&self) -> bool {
+        false
+    }
+
     /// One token's recurrence.
     /// # Errors
     /// Fails when a buffer disagrees with the plan, or the launch is rejected.
@@ -2773,6 +2783,22 @@ pub trait Recurrent: Send + Sync {
     ) -> Result<bool> {
         let _ = (recording, kernel, channels, buffers, staged_input);
         Ok(false)
+    }
+
+    /// Store the history after the first `metadata[3]` rows of a prompt chunk in `boundary`,
+    /// reading the history before the chunk: record it ahead of [`ConvKernel::Prefill`].
+    /// # Errors
+    /// Fails when a buffer disagrees with the channels, or the launch is rejected.
+    fn conv_boundary(
+        &self,
+        recording: &Recording<'_>,
+        channels: usize,
+        [boundary, history]: [[Buffer<'_, f32>; CONV_HISTORY]; 2],
+        input: FloatBuffer<'_>,
+        metadata: Buffer<'_, i32>,
+    ) -> Result<()> {
+        let _ = (recording, channels, boundary, history, input, metadata);
+        Err(unsupported("Recurrent::conv_boundary"))
     }
 
     /// The chunked BF16 prompt rule.

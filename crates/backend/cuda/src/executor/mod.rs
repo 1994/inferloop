@@ -23,6 +23,7 @@ pub mod prefix;
 mod prefix_state;
 pub(crate) mod profiling;
 mod prompt_cut;
+use prompt_cut::PassedBoundary;
 mod provider;
 mod sample_rows;
 use crate::constants::KV_BLOCK_TOKENS;
@@ -150,6 +151,8 @@ struct Sequence {
     verification_priced: bool,
     /// Block-draft timeline of this sequence, when it speculates with the draft engine.
     draft: Option<DraftState>,
+    /// The prefix boundary the running prompt chunk passed, until its snapshot takes it.
+    passed: Option<PassedBoundary>,
 }
 /// Default break-even accepted candidates per step (in milli-tokens) for a pooled block-draft
 /// draft (`(draft + verify) / decode - 1`, `0.60` tokens/step).
@@ -276,8 +279,9 @@ impl CudaExecutor {
 
     /// Whether the engine may hand over a prompt chunk that runs through its prefix boundary.
     ///
-    /// Positional state keeps the rows before the boundary. With a draft the executor replays
-    /// the chunk in two parts within the step. Without one, the short rest of a recurrent
+    /// Positional state keeps the rows before the boundary. With a block draft the prompt graph
+    /// stores the recurrent state there while it passes; with another draft the executor
+    /// replays the chunk in two parts within the step. Without one, the short rest of a recurrent
     /// model's prompt shares the next mixed step with the decodes, which costs less than its
     /// own replay, so the engine ends the chunk at the boundary.
     #[must_use]

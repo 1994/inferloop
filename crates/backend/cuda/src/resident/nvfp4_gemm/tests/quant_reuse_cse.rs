@@ -13,7 +13,7 @@ use crate::{
     device::CudaDevice,
     loading::floats,
     mlp::ProjectionWeight,
-    resident::{ProgramWeights, PromptScratchRegistry},
+    resident::{ProgramWeights, PromptBoundary, PromptScratchRegistry},
 };
 use cutile::bench::BenchOptions;
 use cutile::bench::do_bench_paired;
@@ -158,6 +158,7 @@ fn fixture_weights() -> ProgramWeights {
         narrow_prefill_width: 64,
         attention_profile: crate::AttentionProfile::Canonical,
         recurrent_profile: crate::RecurrentProfile::F32,
+        prompt_boundary: PromptBoundary::SplitsReplay,
         activation_dtype: ActivationDtype::F32,
         chunked_recurrent: false,
         fusion: None,

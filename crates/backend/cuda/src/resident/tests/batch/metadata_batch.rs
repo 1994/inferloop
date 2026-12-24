@@ -52,6 +52,7 @@ fn stage(
         PromptOverrides {
             lanes: flags,
             rotary: None,
+            boundary: 0,
         },
     )
 }

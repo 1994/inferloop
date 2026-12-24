@@ -197,7 +197,7 @@ impl CudaExecutor {
                 self.loaded.draft_graph(),
             ) {
                 (Some(slot), Some(pool), Some(draft_graph)) => {
-                    let (states, fp8) = pool.export(slot, draft_covered, device)?;
+                    let (states, fp8) = pool.export(slot, draft_covered, None, device)?;
                     ProgramSnapshot::from_parts(states, fp8, draft_graph, draft_covered)?
                 }
                 (_, _, Some(draft_graph)) => block_on(ProgramSnapshot::capture_async(
@@ -257,7 +257,7 @@ impl CudaExecutor {
                     .slots
                     .as_ref()
                     .ok_or_else(|| Error::invariant("slot pool missing during checkpoint"))?;
-                let (states, fp8) = pool.export(slot, covered, device)?;
+                let (states, fp8) = pool.export(slot, covered, None, device)?;
                 ProgramSnapshot::from_parts(states, fp8, self.loaded.graph(), covered)?
             } else {
                 block_on(ProgramSnapshot::capture_async(

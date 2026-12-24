@@ -17,6 +17,10 @@ const GGML_Q8_0_BLOCK_BYTES: usize = 34;
 /// Bytes per GGML `IQ4_NL` block (`f16` scale + 16 packed nibble bytes).
 const GGML_IQ4_NL_BLOCK_BYTES: usize = 18;
 
+/// Metadata fields of a prompt chunk that names a state boundary:
+/// `[base, rows, state offset, boundary rows]`.
+pub(super) const BOUNDARY_META_LEN: usize = 4;
+
 /// Device-bound launcher for standalone PLE operators.
 pub struct FatbinPle {
     ordinal: usize,
@@ -182,6 +186,55 @@ impl PleOps for FatbinPle {
                 Argument::I32(idx(channels)?),
                 Argument::I32(idx(kernel)?),
                 Argument::I32(idx(dilation)?),
+            ],
+        )
+    }
+
+    fn ple_dilated_conv_boundary(
+        &self,
+        recording: &Recording<'_>,
+        [boundary, state]: [Buffer<'_, f32>; 2],
+        x: FloatBuffer<'_>,
+        metadata: Buffer<'_, i32>,
+        plan: DilatedConvPlan,
+    ) -> Result<()> {
+        let channels = plan.channels;
+        let hist = plan.kernel.saturating_sub(1) * plan.dilation;
+        if hist == 0
+            || hist > MAX_PLE_CONV_HISTORY
+            || !x.len().is_multiple_of(channels)
+            || state.len() < channels * hist
+            || boundary.len() < state.len()
+            || metadata.len() < BOUNDARY_META_LEN
+        {
+            return Err(Error::invalid(
+                "ple_dilated_conv_boundary operands disagree",
+            ));
+        }
+        let entry = entry(
+            [
+                "ple_dilated_conv_boundary",
+                "ple_dilated_conv_boundary_bf16",
+            ],
+            &[x],
+        )?;
+        recording.retain(boundary);
+        recording.retain(state);
+        recording.retain_float(x);
+        recording.retain(metadata);
+        record(
+            self.ordinal,
+            recording,
+            entry,
+            grid(channels * hist, THREADS as usize)?,
+            THREADS,
+            vec![
+                Argument::buffer(boundary),
+                Argument::buffer(state),
+                Argument::Address(x.address()),
+                Argument::buffer(metadata),
+                Argument::I32(idx(channels)?),
+                Argument::I32(idx(hist)?),
             ],
         )
     }

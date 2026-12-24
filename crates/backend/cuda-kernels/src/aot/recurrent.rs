@@ -4,6 +4,7 @@ use super::core_module::{
     CoreEntries, FatbinPart, ModuleCache, idx, load_cached_bundle, record_3d, u32_of,
 };
 use super::driver::Function;
+use super::ple::BOUNDARY_META_LEN;
 use super::runtime::{Argument, Device};
 use super::stream_residual::{gdn_conv_verify_lanes, gdn_conv_verify_lanes_bf16};
 use crate::contract::buffer::{Bf16, Buffer, FloatBuffer, Width};
@@ -45,7 +46,7 @@ const MIN_META_LEN: usize = 3;
 const MAX_WARP_DIM: usize = 512;
 const MAX_CHUNK: usize = 64;
 
-const CONV_ENTRIES: [&str; 23] = [
+const CONV_ENTRIES: [&str; 25] = [
     "rec_conv_step",
     "rec_conv_step_bf16",
     "rec_conv_checkpoint",
@@ -56,6 +57,8 @@ const CONV_ENTRIES: [&str; 23] = [
     "rec_conv_prefill_fwd_bf16",
     "rec_conv_prefill_commit",
     "rec_conv_prefill_commit_bf16",
+    "rec_conv_prefill_boundary",
+    "rec_conv_prefill_boundary_bf16",
     "rec_conv_verify_lanes",
     "rec_conv_verify_lanes_bf16",
     "rec_conv_verify_fused",
@@ -398,47 +401,6 @@ impl FatbinRecurrent {
         )
     }
 
-    fn retain_chunk_buffers(
-        recording: &Recording<'_>,
-        shape: RecurrentShape,
-        chunk: usize,
-        buffers: &ChunkBuffers<'_>,
-    ) -> Result<(Argument, i32)> {
-        let RecurrentShape {
-            key_heads: kh,
-            value_heads: vh,
-            dim,
-            lanes,
-            ..
-        } = shape;
-        let _ = buffers.queries.require("chunk queries", kh * lanes * dim)?;
-        let _ = buffers.keys.require("chunk keys", kh * lanes * dim)?;
-        let _ = buffers.u.require("chunk u", vh * lanes * dim)?;
-        let _ = buffers.w.require("chunk w", vh * lanes * dim)?;
-        let _ = buffers.p.require("chunk p", vh * lanes * chunk)?;
-        let _ = buffers.cumulative.require("chunk cumulative", vh * lanes)?;
-        let _ = buffers
-            .qkv
-            .require("chunk qkv", lanes * (2 * kh + vh) * dim)?;
-        let _ = buffers.betas.require("chunk betas", lanes * vh)?;
-        let _ = buffers.decays.require("chunk decays", lanes * vh)?;
-        let _ = buffers.output.require("chunk output", vh * lanes * dim)?;
-        require_min(buffers.metadata, "chunk metadata", MIN_META_LEN)?;
-        let state_info = state_arg(recording, buffers.state, "chunk state", vh * dim * dim)?;
-        recording.retain(buffers.queries);
-        recording.retain(buffers.keys);
-        recording.retain(buffers.u);
-        recording.retain(buffers.w);
-        recording.retain(buffers.p);
-        recording.retain(buffers.cumulative);
-        recording.retain(buffers.qkv);
-        recording.retain(buffers.betas);
-        recording.retain(buffers.decays);
-        recording.retain(buffers.output);
-        recording.retain(buffers.metadata);
-        Ok(state_info)
-    }
-
     fn record_conv_verify(
         &self,
         recording: &Recording<'_>,
@@ -494,6 +456,10 @@ impl FatbinRecurrent {
 }
 
 impl Recurrent for FatbinRecurrent {
+    fn stores_boundary(&self) -> bool {
+        true
+    }
+
     fn delta_step(
         &self,
         recording: &Recording<'_>,
@@ -670,6 +636,50 @@ impl Recurrent for FatbinRecurrent {
         )
     }
 
+    fn conv_boundary(
+        &self,
+        recording: &Recording<'_>,
+        channels: usize,
+        [boundary, history]: [[Buffer<'_, f32>; CONV_HISTORY]; 2],
+        input: FloatBuffer<'_>,
+        metadata: Buffer<'_, i32>,
+    ) -> Result<()> {
+        for tap in boundary.into_iter().chain(history) {
+            let _ = tap.require("conv boundary history", channels)?;
+            recording.retain(tap);
+        }
+        if channels == 0 || !input.len().is_multiple_of(channels) {
+            return Err(Error::invalid("conv boundary input"));
+        }
+        require_min(metadata, "conv boundary metadata", BOUNDARY_META_LEN)?;
+        recording.retain_float(input);
+        recording.retain(metadata);
+        let symbol = match input {
+            FloatBuffer::F32(_) => "rec_conv_prefill_boundary",
+            FloatBuffer::Bf16(_) => "rec_conv_prefill_boundary_bf16",
+        };
+        let function = recurrent_function(self.ordinal, symbol)?;
+        let blocks = u32_of(channels.div_ceil(CONV_THREADS as usize))?;
+        let mut arguments: Vec<_> = boundary
+            .into_iter()
+            .chain(history)
+            .map(Argument::buffer)
+            .collect();
+        arguments.extend([
+            Argument::Address(input.address()),
+            Argument::buffer(metadata),
+            Argument::I32(idx(channels)?),
+        ]);
+        record_3d(
+            recording,
+            &function,
+            (blocks, 1, 1),
+            CONV_THREADS,
+            false,
+            arguments,
+        )
+    }
+
     fn chunk(
         &self,
         recording: &Recording<'_>,
@@ -677,100 +687,25 @@ impl Recurrent for FatbinRecurrent {
         chunk: usize,
         buffers: ChunkBuffers<'_>,
     ) -> Result<()> {
-        let RecurrentShape {
-            key_heads: kh,
-            value_heads: vh,
-            key_run,
-            dim,
-            lanes,
-        } = shape;
-        if chunk == 0 || chunk > MAX_CHUNK || dim == 0 || dim > MAX_WARP_DIM || lanes == 0 {
-            return Err(Error::invalid("invalid chunked recurrent geometry"));
-        }
-        let (state_arg, is_bf16) = Self::retain_chunk_buffers(recording, shape, chunk, &buffers)?;
-        let norm_fn = recurrent_function(self.ordinal, "rec_chunk_normalize")?;
-        record_3d(
+        self.record_chunk_generic(
             recording,
-            &norm_fn,
-            (u32_of(kh)?, u32_of(lanes)?, 1),
-            WARP_THREADS,
-            false,
-            vec![
-                Argument::buffer(buffers.queries),
-                Argument::buffer(buffers.keys),
-                Argument::buffer(buffers.qkv),
-                Argument::buffer(buffers.metadata),
-                Argument::I32(idx(kh)?),
-                Argument::I32(idx(vh)?),
-                Argument::I32(idx(dim)?),
-                Argument::I32(idx(lanes)?),
-            ],
-        )?;
-        let num_chunks = lanes.div_ceil(chunk);
-        let prep_fn = recurrent_function(self.ordinal, "rec_chunk_prepare")?;
-        record_3d(
-            recording,
-            &prep_fn,
-            (u32_of(vh)?, u32_of(num_chunks)?, 1),
-            CHUNK_PREPARE_THREADS,
-            false,
-            vec![
-                Argument::buffer(buffers.u),
-                Argument::buffer(buffers.w),
-                Argument::buffer(buffers.p),
-                Argument::buffer(buffers.cumulative),
-                Argument::buffer(buffers.qkv),
-                Argument::buffer(buffers.queries),
-                Argument::buffer(buffers.keys),
-                Argument::buffer(buffers.betas),
-                Argument::buffer(buffers.decays),
-                Argument::buffer(buffers.metadata),
-                Argument::I32(idx(kh)?),
-                Argument::I32(idx(vh)?),
-                Argument::I32(idx(key_run)?),
-                Argument::I32(idx(dim)?),
-                Argument::I32(idx(lanes)?),
-                Argument::I32(idx(chunk)?),
-            ],
-        )?;
-        let (scan_name, scan_y_blocks, scan_threads) = if dim == MMA_CHUNK_DIM {
+            shape,
+            chunk,
             (
-                "rec_chunk_scan_mma",
-                dim.div_ceil(MMA_SCAN_V_TILE),
-                MMA_SCAN_THREADS,
-            )
-        } else {
-            (
-                "rec_chunk_scan",
-                dim.div_ceil(CHUNK_SCAN_WARPS),
-                CHUNK_SCAN_THREADS,
-            )
-        };
-        let scan_fn = recurrent_function(self.ordinal, scan_name)?;
-        record_3d(
-            recording,
-            &scan_fn,
-            (u32_of(vh)?, u32_of(scan_y_blocks)?, 1),
-            scan_threads,
-            false,
-            vec![
-                state_arg,
-                Argument::buffer(buffers.output),
-                Argument::buffer(buffers.u),
-                Argument::buffer(buffers.w),
-                Argument::buffer(buffers.queries),
-                Argument::buffer(buffers.keys),
-                Argument::buffer(buffers.p),
-                Argument::buffer(buffers.cumulative),
-                Argument::buffer(buffers.metadata),
-                Argument::I32(idx(kh)?),
-                Argument::I32(idx(vh)?),
-                Argument::I32(idx(key_run)?),
-                Argument::I32(idx(dim)?),
-                Argument::I32(idx(lanes)?),
-                Argument::I32(idx(chunk)?),
-                Argument::I32(is_bf16),
-            ],
+                buffers.queries,
+                buffers.keys,
+                buffers.u,
+                buffers.w,
+                buffers.p,
+                buffers.cumulative,
+                buffers.qkv,
+                buffers.betas,
+                buffers.decays,
+                (buffers.state, buffers.boundary),
+                buffers.output,
+                buffers.metadata,
+            ),
+            ("rec_chunk_normalize", "rec_chunk_prepare"),
         )
     }
 
@@ -1189,7 +1124,7 @@ impl Recurrent for FatbinRecurrent {
                 buffers.qkv,
                 buffers.betas,
                 buffers.decays,
-                buffers.state,
+                (buffers.state, buffers.boundary),
                 buffers.output,
                 buffers.metadata,
             ),
@@ -1432,6 +1367,27 @@ type GateRaw<'a, T> = (
     Buffer<'a, f32>,
     Buffer<'a, f32>,
 );
+
+/// The state, the optional boundary state (a null address when absent) and their BF16 flag.
+fn chunk_state_args(
+    recording: &Recording<'_>,
+    (state, boundary): (FloatBuffer<'_>, Option<FloatBuffer<'_>>),
+    metadata: Buffer<'_, i32>,
+    (heads, dim): (usize, usize),
+) -> Result<(Argument, Argument, i32)> {
+    let len = heads * dim * dim;
+    let (state, is_bf16) = state_arg(recording, state, "chunk state", len)?;
+    let Some(boundary) = boundary else {
+        return Ok((state, Argument::Address(0), is_bf16));
+    };
+    let (boundary, boundary_bf16) = state_arg(recording, boundary, "chunk boundary state", len)?;
+    if boundary_bf16 != is_bf16 || dim != MMA_CHUNK_DIM {
+        return Err(Error::invalid("chunk boundary state storage or width"));
+    }
+    require_min(metadata, "chunk boundary metadata", BOUNDARY_META_LEN)?;
+    Ok((state, boundary, is_bf16))
+}
+
 type ChunkRaw<'a, T> = (
     Buffer<'a, Bf16>,
     Buffer<'a, Bf16>,
@@ -1442,7 +1398,7 @@ type ChunkRaw<'a, T> = (
     Buffer<'a, T>,
     Buffer<'a, f32>,
     Buffer<'a, f32>,
-    FloatBuffer<'a>,
+    (FloatBuffer<'a>, Option<FloatBuffer<'a>>),
     Buffer<'a, f32>,
     Buffer<'a, i32>,
 );
@@ -1810,7 +1766,7 @@ impl FatbinRecurrent {
         let _ = decays.require("chunk decays", lanes * vh)?;
         let _ = output.require("chunk output", vh * lanes * dim)?;
         require_min(metadata, "chunk metadata", MIN_META_LEN)?;
-        let (state_arg, is_bf16) = state_arg(recording, state, "chunk state", vh * dim * dim)?;
+        let state = chunk_state_args(recording, state, metadata, (vh, dim))?;
         for buf in [queries, keys, u, w, p] {
             recording.retain(buf);
         }
@@ -1867,7 +1823,7 @@ impl FatbinRecurrent {
             recording,
             shape,
             chunk,
-            (state_arg, is_bf16),
+            state,
             (output, u, w, queries, keys, p, cumulative, metadata),
         )
     }
@@ -1877,7 +1833,7 @@ impl FatbinRecurrent {
         recording: &Recording<'_>,
         shape: RecurrentShape,
         chunk: usize,
-        (state_arg, is_bf16): (Argument, i32),
+        (state, boundary, is_bf16): (Argument, Argument, i32),
         (output, u, w, queries, keys, p, cumulative, metadata): ChunkScanArgs<'_>,
     ) -> Result<()> {
         let RecurrentShape {
@@ -1901,30 +1857,35 @@ impl FatbinRecurrent {
             )
         };
         let scan_fn = recurrent_function(self.ordinal, scan_name)?;
+        let mut arguments = vec![
+            state,
+            Argument::buffer(output),
+            Argument::buffer(u),
+            Argument::buffer(w),
+            Argument::buffer(queries),
+            Argument::buffer(keys),
+            Argument::buffer(p),
+            Argument::buffer(cumulative),
+            Argument::buffer(metadata),
+            Argument::I32(idx(kh)?),
+            Argument::I32(idx(vh)?),
+            Argument::I32(idx(key_run)?),
+            Argument::I32(idx(dim)?),
+            Argument::I32(idx(lanes)?),
+            Argument::I32(idx(chunk)?),
+            Argument::I32(is_bf16),
+        ];
+        // Only the tensor-core scan carries the state to a boundary inside a chunk.
+        if dim == MMA_CHUNK_DIM {
+            arguments.push(boundary);
+        }
         record_3d(
             recording,
             &scan_fn,
             (u32_of(vh)?, u32_of(scan_y_blocks)?, 1),
             scan_threads,
             false,
-            vec![
-                state_arg,
-                Argument::buffer(output),
-                Argument::buffer(u),
-                Argument::buffer(w),
-                Argument::buffer(queries),
-                Argument::buffer(keys),
-                Argument::buffer(p),
-                Argument::buffer(cumulative),
-                Argument::buffer(metadata),
-                Argument::I32(idx(kh)?),
-                Argument::I32(idx(vh)?),
-                Argument::I32(idx(key_run)?),
-                Argument::I32(idx(dim)?),
-                Argument::I32(idx(lanes)?),
-                Argument::I32(idx(chunk)?),
-                Argument::I32(is_bf16),
-            ],
+            arguments,
         )
     }
 

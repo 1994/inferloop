@@ -70,7 +70,7 @@ use crate::resident::planning::draft_quote::DraftQuote;
 use crate::tuning::machine_table_path;
 use crate::{
     device::CudaDevice,
-    resident::{DeviceProgram, ProgramWeights},
+    resident::{DeviceProgram, ProgramWeights, PromptBoundary},
     tuning::TuningReport,
 };
 use infer_core::{Error, ModelId, Result, enter_step};
@@ -657,6 +657,10 @@ impl LoadedModel {
         let (mut weights, mut draft, tuning) =
             bindings::load(&device, &profile, &mut package, &options, &padding)?;
         let block_draft = bind_block_draft(&device, &mut package, &weights)?;
+        // A block draft follows the prompt graph through a boundary, so the target must too.
+        if block_draft.is_some() {
+            weights.prompt_boundary = PromptBoundary::InsideGraph;
+        }
         let self_draft = bind_self_draft(&device, &mut package)?;
         let draft_quote = block_draft
             .as_ref()

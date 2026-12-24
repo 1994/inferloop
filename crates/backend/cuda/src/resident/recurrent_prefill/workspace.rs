@@ -8,7 +8,7 @@ use super::super::recurrent_lowering::{
 use super::super::shaped::StateTensor;
 use super::super::{buffers::buffer, capture::error};
 use super::{
-    ORDERED_BLOCK, ORDERED_DIM, ORDERED_WIDTHS,
+    ORDERED_BLOCK, ORDERED_DIM, ORDERED_WIDTHS, boundary,
     budget::{enabled, opted_in, ordered},
     prepared,
 };
@@ -21,7 +21,8 @@ use crate::{
 };
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{
-    DeltaBuffers, DeltaKernel, DeltaScanBf16Buffers, Recording, RecurrentShape,
+    Buffer, CONV_HISTORY, DeltaBuffers, DeltaKernel, DeltaScanBf16Buffers, DilatedConvPlan,
+    FloatBuffer, Recording, RecurrentShape,
 };
 use infer_ir::{DataflowGraph, TensorNode, TensorOp};
 use std::collections::BTreeMap;
@@ -33,6 +34,8 @@ pub struct Workspace {
     prepared: prepared::Buffers,
     wy_blocks: BTreeMap<TensorId, usize>,
     prefer_wy: bool,
+    /// State at a prefix boundary inside a chunk, shared by every rung that can store it.
+    boundary: Option<batch::States>,
 }
 impl Workspace {
     pub(crate) fn new(
@@ -111,7 +114,117 @@ impl Workspace {
             lanes,
             wy_blocks,
             prefer_wy: opted_in || !legacy_shapes,
+            boundary: None,
         })
+    }
+
+    /// Allocate storage for the state at a boundary inside a chunk, where the program wants it
+    /// and every recurrence of `graph` can store it.
+    /// # Errors
+    /// Reports a failed allocation.
+    pub(in crate::resident) fn allocating_boundary(
+        self,
+        device: &CudaDevice,
+        graph: &DataflowGraph,
+        weights: &ProgramWeights,
+    ) -> Result<Self> {
+        let boundary = boundary::covers(graph, weights, self.lanes)
+            .then(|| boundary::allocate(device, graph, weights))
+            .transpose()?;
+        Ok(Self { boundary, ..self })
+    }
+
+    /// Store boundary states where `wider`, the workspace of a wider prompt rung, does.
+    pub(in crate::resident) fn sharing_boundary(
+        self,
+        wider: &Self,
+        graph: &DataflowGraph,
+        weights: &ProgramWeights,
+    ) -> Self {
+        let boundary = wider
+            .boundary
+            .clone()
+            .filter(|_| boundary::covers(graph, weights, self.lanes));
+        Self { boundary, ..self }
+    }
+
+    pub(in crate::resident) const fn boundary(&self) -> Option<&batch::States> {
+        self.boundary.as_ref()
+    }
+
+    /// Record, ahead of convolution `node`, the store of its history at the chunk's boundary.
+    /// Other nodes, and graphs that store no boundary, record nothing.
+    /// # Errors
+    /// Reports missing states or a capture failure.
+    pub(in crate::resident) fn record_boundary_history(
+        &self,
+        scope: &Recording<'_>,
+        node: &TensorNode,
+        arena: &ActivationArena,
+        weights: &ProgramWeights,
+        states: &batch::States,
+        metadata: &Allocation<i32>,
+    ) -> Result<()> {
+        let Some(boundary) = &self.boundary else {
+            return Ok(());
+        };
+        if !matches!(
+            node.op,
+            TensorOp::Conv { .. } | TensorOp::DilatedConv { .. }
+        ) {
+            return Ok(());
+        }
+        let id = node.states[0];
+        let (stored, live) = boundary
+            .get(&id)
+            .zip(states.get(&id))
+            .ok_or_else(|| error("prompt boundary history"))?;
+        let slot = arena.slot(node.inputs[0]).map_err(error)?;
+        let input = arena.memory(slot).map_err(error)?;
+        let input: FloatBuffer<'_> = if input.dtype() == ActivationDtype::Bf16 {
+            input.buffer_bf16().map_err(error)?.into()
+        } else {
+            input.buffer().map_err(error)?.into()
+        };
+        let metadata = buffer(metadata)?;
+        match node.op {
+            TensorOp::Conv { channels, .. } => weights
+                .kernels
+                .recurrent
+                .conv_boundary(
+                    scope,
+                    channels,
+                    [history(stored)?, history(live)?],
+                    input,
+                    metadata,
+                )
+                .map_err(error),
+            TensorOp::DilatedConv {
+                channels,
+                kernel,
+                dilation,
+            } => {
+                let ([stored], [live]) = (stored.as_slice(), live.as_slice()) else {
+                    return Err(error("prompt boundary dilated layout"));
+                };
+                weights
+                    .kernels
+                    .ple
+                    .ple_dilated_conv_boundary(
+                        scope,
+                        [buffer(stored.f32()?)?, buffer(live.f32()?)?],
+                        input,
+                        metadata,
+                        DilatedConvPlan {
+                            channels,
+                            kernel,
+                            dilation,
+                        },
+                    )
+                    .map_err(error)
+            }
+            _ => Ok(()),
+        }
     }
     /// How node `node` of this prompt chunk lowers, or `None` when it is not a recurrence.
     /// # Errors
@@ -190,10 +303,11 @@ impl Workspace {
             value_dim,
             key_run,
         } = delta;
-        let state = states
-            .get(&node.states[0])
-            .and_then(|s| s.first())
-            .ok_or_else(|| error("chunk delta state"))?;
+        let state = delta_state(states, node)?;
+        let boundary = self.boundary.as_ref();
+        let boundary = boundary
+            .map(|states| delta_state(states, node))
+            .transpose()?;
         let scratch = self
             .buffers
             .get_mut(&(value_heads, value_dim))
@@ -223,7 +337,7 @@ impl Workspace {
             node,
             arena,
             weights,
-            state,
+            (state, boundary),
             scratch,
             self.prepared.get(&(key_heads, value_heads, key_dim)),
             metadata,
@@ -263,6 +377,22 @@ impl Workspace {
     }
 }
 
+/// The one state tensor of the gated-delta node `node` in `states`.
+fn delta_state<'a>(states: &'a batch::States, node: &TensorNode) -> Result<&'a StateTensor> {
+    states
+        .get(&node.states[0])
+        .and_then(|state| state.first())
+        .ok_or_else(|| error("chunk delta state"))
+}
+
+/// The history rows of one convolution state.
+fn history(tensors: &[StateTensor]) -> Result<[Buffer<'_, f32>; CONV_HISTORY]> {
+    let [h0, h1, h2] = tensors else {
+        return Err(error("prompt boundary convolution layout"));
+    };
+    Ok([buffer(h0.f32()?)?, buffer(h1.f32()?)?, buffer(h2.f32()?)?])
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Explicit graph state, IR inputs and capture geometry"
@@ -272,7 +402,7 @@ fn record_delta(
     node: &TensorNode,
     arena: &ActivationArena,
     weights: &ProgramWeights,
-    state: &StateTensor,
+    (state, boundary): (&StateTensor, Option<&StateTensor>),
     scratch: &Allocation<f32>,
     prepared: Option<&prepared::Inputs>,
     metadata: &Allocation<i32>,
@@ -314,7 +444,7 @@ fn record_delta(
                     arena.activation_bf16(node.inputs[2]).map_err(error)?,
                 ],
                 [decay.buffer(), bias.buffer()],
-                (state.buffer(), scratch),
+                ((state.buffer(), boundary.map(StateTensor::buffer)), scratch),
                 metadata,
                 (shape, block),
             )?;
@@ -329,7 +459,7 @@ fn record_delta(
                     decay.buffer(),
                     bias.buffer(),
                 ],
-                (state.buffer(), scratch),
+                ((state.buffer(), boundary.map(StateTensor::buffer)), scratch),
                 metadata,
                 (shape, block),
             )?;

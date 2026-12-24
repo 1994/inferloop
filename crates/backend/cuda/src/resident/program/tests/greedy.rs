@@ -10,7 +10,7 @@ use crate::resident::NarrowElement;
 use crate::resident::PromptScratchRegistry;
 use crate::resident::batch::BatchReadout;
 use crate::resident::planning::metadata::identity_table;
-use crate::resident::program::{DeviceProgram, ProgramWeights};
+use crate::resident::program::{DeviceProgram, ProgramWeights, PromptBoundary};
 use crate::resident::shaped::Shaped;
 use crate::strategy::default_tiling;
 use crate::tests::support::fixture_graph;
@@ -43,6 +43,7 @@ fn fixture_weights(device: &CudaDevice, width: usize) -> Result<ProgramWeights> 
         narrow_prefill_width: 0,
         attention_profile: crate::AttentionProfile::Canonical,
         recurrent_profile: crate::RecurrentProfile::F32,
+        prompt_boundary: PromptBoundary::SplitsReplay,
         activation_dtype: ActivationDtype::F32,
         kv_scales: BTreeMap::new(),
         kv_element: NarrowElement::default(),

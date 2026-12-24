@@ -1,9 +1,9 @@
 use super::fixture_weights;
-use crate::resident::ProgramGeometry;
-use crate::resident::recurrent_prefill::required_bytes;
+use crate::resident::recurrent_prefill::{boundary_bytes, required_bytes};
+use crate::resident::{ProgramGeometry, PromptBoundary};
 use infer_core::{OpId, Result, TensorId};
 use infer_ir::ValueHeadOrder;
-use infer_ir::{DataflowGraph, TensorNode, TensorOp};
+use infer_ir::{DType, DataflowGraph, StateKind, TensorNode, TensorOp, TensorSpec, TensorStorage};
 
 fn graph() -> DataflowGraph {
     DataflowGraph {
@@ -168,5 +168,28 @@ fn quantized_default_prices_only_exact_ordered_recurrent_shapes() -> Result<()> 
         required_bytes(&mixed, &weights, 64)?,
         48 * 128 * 64 * 4 + preparation_bytes(16, 64)
     );
+    Ok(())
+}
+
+#[test]
+fn admission_counts_the_boundary_state_a_prompt_graph_stores() -> Result<()> {
+    let mut graph = graph();
+    graph.nodes[0].states = vec![TensorId::ONE];
+    graph.tensors.push(TensorSpec {
+        id: TensorId::ONE,
+        dtype: DType::F32,
+        shape: vec![48, 128, 128],
+        storage: TensorStorage::State {
+            layer: 0,
+            kind: StateKind::LinearAttention,
+        },
+    });
+    let mut weights = fixture_weights();
+    weights.chunked_recurrent = true;
+    assert_eq!(boundary_bytes(&graph, &weights, 256)?, 0);
+    weights.prompt_boundary = PromptBoundary::InsideGraph;
+    assert_eq!(boundary_bytes(&graph, &weights, 256)?, 48 * 128 * 128 * 4);
+    // The scalar rule of a narrow graph stores no boundary, so its prompts split there.
+    assert_eq!(boundary_bytes(&graph, &weights, 16)?, 0);
     Ok(())
 }

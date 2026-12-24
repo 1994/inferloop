@@ -540,6 +540,9 @@ impl Recurrent for TileRecurrent {
         chunk: usize,
         buffers: ChunkBuffers<'_>,
     ) -> Result<()> {
+        if buffers.boundary.is_some() {
+            return Err(Error::unsupported("a boundary state inside a cuTile chunk"));
+        }
         let scope = capture_scope(recording)?;
         let RecurrentShape {
             key_heads: kh,

@@ -26,6 +26,9 @@ pub(super) const CHUNK: usize = 64;
 #[cfg(feature = "cuda-tile")]
 pub(super) use crate::kernel_source::tile::recurrent::recurrent_chunk as kernels;
 
+/// A recurrent state and where the state at a boundary inside the chunk goes, if anywhere.
+pub(super) type BoundaryState<'a> = (FloatBuffer<'a>, Option<FloatBuffer<'a>>);
+
 /// Scratch for one prompt width.
 pub(super) struct Scratch {
     u: Allocation<bf16>,
@@ -80,7 +83,7 @@ pub(super) fn record_bf16(
     shape: RecurrentShape,
     qkv: Buffer<'_, Bf16>,
     [betas, decays, output]: [Buffer<'_, f32>; CHUNK_F32_OPERANDS],
-    (state, metadata): (FloatBuffer<'_>, Buffer<'_, i32>),
+    ((state, boundary), metadata): (BoundaryState<'_>, Buffer<'_, i32>),
 ) -> Result<()> {
     recurrent
         .chunk_bf16(
@@ -98,6 +101,7 @@ pub(super) fn record_bf16(
                 betas,
                 decays,
                 state,
+                boundary,
                 output,
                 metadata,
             },
@@ -112,7 +116,7 @@ pub(super) fn record(
     scratch: &Scratch,
     shape: RecurrentShape,
     [qkv, betas, decays, output]: [Buffer<'_, f32>; CHUNK_OPERANDS],
-    state: FloatBuffer<'_>,
+    (state, boundary): BoundaryState<'_>,
     metadata: Buffer<'_, i32>,
 ) -> Result<()> {
     recurrent
@@ -131,6 +135,7 @@ pub(super) fn record(
                 betas,
                 decays,
                 state,
+                boundary,
                 output,
                 metadata,
             },

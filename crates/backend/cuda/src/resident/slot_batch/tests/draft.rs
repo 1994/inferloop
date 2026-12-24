@@ -5,7 +5,7 @@ use crate::mlp::Matrix;
 use crate::mlp::ProjectionWeight;
 use crate::resident::attention_lanes;
 use crate::resident::{ActivationDtype, NarrowElement};
-use crate::resident::{DeviceProgram, FusionWeights, PromptScratchRegistry};
+use crate::resident::{DeviceProgram, FusionWeights, PromptBoundary, PromptScratchRegistry};
 use crate::strategy::default_tiling;
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use cutile::half::bf16;
@@ -104,6 +104,7 @@ fn fixture(device: &CudaDevice) -> Result<(DataflowGraph, ProgramWeights)> {
         narrow_prefill_width: 0,
         attention_profile: crate::AttentionProfile::Canonical,
         recurrent_profile: crate::RecurrentProfile::F32,
+        prompt_boundary: PromptBoundary::SplitsReplay,
         activation_dtype: ActivationDtype::F32,
         fusion: Some(FusionWeights {
             projection: ProjectionWeight::Dense(Matrix::upload(

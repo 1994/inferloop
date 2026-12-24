@@ -14,7 +14,7 @@ use crate::{
     device::CudaDevice,
     mlp::ProjectionWeight,
     resident::{
-        ActivationArena, ProgramWeights, PromptScratchRegistry, prefill_gemm::gemm,
+        ActivationArena, ProgramWeights, PromptBoundary, PromptScratchRegistry, prefill_gemm::gemm,
         prefill_projection,
     },
     tuning::{median, resident_gemm::ResidentTuningSession},
@@ -124,6 +124,7 @@ impl Fixture {
             fusion: None,
             attention_profile: AttentionProfile::Canonical,
             recurrent_profile: crate::RecurrentProfile::F32,
+            prompt_boundary: PromptBoundary::SplitsReplay,
             activation_dtype: ActivationDtype::F32,
             projections,
             input_scales: BTreeMap::new(),

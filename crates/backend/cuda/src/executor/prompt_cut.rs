@@ -1,14 +1,26 @@
 //! Prompt chunks that run past the position of their prefix snapshot.
 //!
-//! Recurrent state cannot be taken back to an earlier position, so its snapshot is the state at
-//! the end of a graph replay. The engine still hands over the whole chunk, and the executor
-//! replays it in two parts within one step: up to the boundary, then the rest. Ending the step
-//! at the boundary instead would put a pooled decode step between the parts, which costs almost
-//! a full batch's time while the prompt's own slot is still empty.
+//! Recurrent state cannot be taken back to an earlier position, so its snapshot is the state as
+//! a graph replay left it there. A prompt graph that stores the state at a boundary inside its
+//! chunk ([`PassedBoundary`]) replays the chunk whole. Otherwise the executor replays it in two
+//! parts within one step: up to the boundary, then the rest. Ending the step at the boundary
+//! instead would put a pooled decode step between the parts, which costs almost a full batch's
+//! time while the prompt's own slot is still empty.
+use super::drafter::DraftRingSnapshot;
+use super::prefix_state::States;
 use infer_ir::{ExecutionInput, ExecutionTask, OutputReadout, TaskOutput};
 use std::borrow::Cow;
 
-/// One step's tasks with every chunk split at a boundary inside it.
+/// What a prompt chunk replayed past `covered` left of the sequence as it was there. The states
+/// view the prompt scratch, so the snapshot copies them before another prompt replays.
+pub(super) struct PassedBoundary {
+    pub covered: usize,
+    pub states: States,
+    pub ring: DraftRingSnapshot,
+}
+
+/// One step's tasks with every chunk split at a boundary inside it, except where `passes` says
+/// that the prompt graph stores the state there.
 pub(super) struct CutTasks<'a> {
     pub tasks: Cow<'a, [ExecutionTask]>,
     /// Whether each task's output belongs to the step; the part before a boundary has none.
@@ -17,7 +29,8 @@ pub(super) struct CutTasks<'a> {
 }
 
 impl<'a> CutTasks<'a> {
-    pub(super) fn new(tasks: &'a [ExecutionTask]) -> Self {
+    pub(super) fn new(tasks: &'a [ExecutionTask], passes: impl Fn(&ExecutionTask) -> bool) -> Self {
+        let cut = |task: &ExecutionTask| cut(task).filter(|_| !passes(task));
         if !tasks.iter().any(|task| cut(task).is_some()) {
             return Self {
                 tasks: Cow::Borrowed(tasks),

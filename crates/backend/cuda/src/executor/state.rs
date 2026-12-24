@@ -295,6 +295,7 @@ impl CudaExecutor {
             id,
             Sequence {
                 draft,
+                passed: None,
                 home: None,
                 program,
                 speculation,
@@ -476,6 +477,7 @@ impl CudaExecutor {
         state.prepare_verification(&self.loaded)?;
         state.history.clear();
         state.hidden.clear();
+        state.passed = None;
         state.media = None;
         state.rotary_base = 0;
         state.media_prompt_len = 0;
@@ -543,6 +545,7 @@ impl CudaExecutor {
                 ),
                 state,
                 (slot, covered, SnapshotPositions::after(covered)),
+                None,
             ),
             None => Ok(
                 match export_draft_ring(device, self.drafter.model_ref(), state, covered) {
@@ -749,6 +752,7 @@ impl CudaExecutor {
             id,
             Sequence {
                 draft,
+                passed: None,
                 home: Some(slot),
                 program: home.program,
                 speculation: home

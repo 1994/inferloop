@@ -8,7 +8,9 @@ use crate::resident::{ActivationDtype, NarrowElement};
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::{
     mlp::ProjectionWeight,
-    resident::{DeviceProgram, ProgramWeights, PromptScratchRegistry, slot_batch::SlotPool},
+    resident::{
+        DeviceProgram, ProgramWeights, PromptBoundary, PromptScratchRegistry, slot_batch::SlotPool,
+    },
 };
 use cutile::half::bf16;
 use cutile::jit_cache::enable_default;
@@ -120,6 +122,7 @@ fn fixture(device: &CudaDevice) -> Result<(DataflowGraph, ProgramWeights)> {
         narrow_prefill_width: 0,
         attention_profile: crate::AttentionProfile::Canonical,
         recurrent_profile: crate::RecurrentProfile::F32,
+        prompt_boundary: PromptBoundary::SplitsReplay,
         activation_dtype: ActivationDtype::F32,
         fusion: None,
         kv_scales: BTreeMap::new(),
