@@ -68,9 +68,11 @@ impl HostShelf {
     #[must_use]
     pub fn new(device: &Device, budget: u64) -> Self {
         let blocks = usize::try_from(budget / BLOCK_BYTES as u64).unwrap_or(usize::MAX);
+        // A refusal means the host is at its limit: give everything back.
         let free: Vec<_> = (0..blocks)
-            .map_while(|_| device.driver.pinned(BLOCK_BYTES).ok())
-            .collect();
+            .map(|_| device.driver.pinned(BLOCK_BYTES))
+            .collect::<Result<_>>()
+            .unwrap_or_default();
         Self {
             device: device.clone(),
             free: Arc::new(Mutex::new(free)),

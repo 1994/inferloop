@@ -31,14 +31,6 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn available_memory_is_read_from_its_own_line() {
-    let info = "MemTotal:       65536 kB\nMemFree:            7 kB\nMemAvailable:   1024 kB\n";
-    assert_eq!(meminfo_available(info), Some(1024 * 1024));
-    assert_eq!(meminfo_available("MemTotal: 65536 kB\n"), None);
-    assert_eq!(meminfo_available("MemAvailable: many kB\n"), None);
-}
-
-#[test]
 fn every_range_is_read_unless_the_read_is_stopped() {
     let fixture = Fixture::new("ranges");
     let ranges = fixture.ranges();

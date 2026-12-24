@@ -421,7 +421,10 @@ impl CudaExecutor {
             // Whole KV blocks: requested prefix boundaries publish between the regular cadence.
             KV_BLOCK_TOKENS,
             hot_prefix_bytes,
-            cold_prefix_bytes,
+            (
+                cold_prefix_bytes,
+                prefix::pinned_bytes(&loaded, cold_prefix_bytes),
+            ),
         )?;
         let encoder_runner = loaded
             .encoder()

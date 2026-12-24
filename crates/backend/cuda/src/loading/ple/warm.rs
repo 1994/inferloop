@@ -1,8 +1,9 @@
 //! Background read of a host-mapped table into the page cache.
 use crate::constants::MIB;
+use crate::device::host_memory::available_bytes;
 use infer_core::{Error, ErrorCode, Result};
 use infer_models::PleFileRange;
-use std::fs::{File, read_to_string};
+use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
@@ -13,10 +14,6 @@ use std::thread::{Builder, JoinHandle};
 const WARM_CHUNK_BYTES: usize = MIB;
 /// The table may take at most this fraction (`1 / 2`) of the memory the host can still give.
 const AVAILABLE_DIVISOR: usize = 2;
-/// Unit of the values in `/proc/meminfo`.
-const KIB: usize = 1024;
-/// Memory limit of the control group this process sees as its root, which is a container's own.
-const CGROUP_LIMIT: &str = "/sys/fs/cgroup/memory.max";
 
 /// Reads a mapped table's files once, front to back, on its own thread.
 ///
@@ -95,25 +92,6 @@ fn read_through(files: &[PleFileRange], stop: &AtomicBool) -> io::Result<usize> 
         }
     }
     Ok(covered)
-}
-
-/// Memory this process can still take without swapping, within its container's limit if any.
-fn available_bytes() -> Option<usize> {
-    let host = meminfo_available(&read_to_string("/proc/meminfo").ok()?)?;
-    // No limit reads as `max`, and a host without control groups has no such file.
-    let limit = read_to_string(CGROUP_LIMIT)
-        .ok()
-        .and_then(|limit| limit.trim().parse().ok());
-    Some(limit.map_or(host, |limit| host.min(limit)))
-}
-
-/// The `MemAvailable` line of `/proc/meminfo`, in bytes.
-fn meminfo_available(meminfo: &str) -> Option<usize> {
-    let line = meminfo
-        .lines()
-        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
-    let kib: usize = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
-    kib.checked_mul(KIB)
 }
 
 #[cfg(test)]

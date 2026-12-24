@@ -177,6 +177,7 @@ pub(crate) mod asynchronous;
 pub(crate) mod image_preprocess;
 pub use image_preprocess::{ImageBatch, Processor as CudaImageProcessor};
 pub(crate) mod device_timer;
+pub(crate) mod host_memory;
 mod primitives;
 use primitives::device_properties;
 pub use primitives::{CudaBuffer, CudaFence};

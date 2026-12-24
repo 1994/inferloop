@@ -6,7 +6,9 @@ use super::{
         DraftSnapshot, HostDraftSnapshot, HostProgramSnapshot, HostSink, ProgramSnapshot,
     },
 };
+use crate::device::host_memory::{available_bytes, pinned_ahead};
 use crate::kernel_source::runtime::HostShelf;
+use crate::loading::LoadedModel;
 use crate::{constants::MTP_KV_OFFSET, device::CudaDevice, resident::slot_batch::SlotPool};
 use infer_core::{Error, ErrorCode, Result, SessionId};
 use infer_state::cache::{
@@ -39,6 +41,15 @@ pub(super) const fn host_prefix_cache_bytes(hot_budget: u64, state_budget: u64) 
     } else {
         derived
     }
+}
+
+/// How much of a `cold_budget` tier to page-lock while loading. An encoder keeps no prefixes, and
+/// unified memory is the device's own budget.
+pub(super) fn pinned_bytes(loaded: &LoadedModel, cold_budget: u64) -> u64 {
+    if loaded.is_encoder() || loaded.device().properties().unified_memory {
+        return 0;
+    }
+    pinned_ahead(cold_budget, available_bytes())
 }
 
 pub struct Snapshot {
@@ -199,7 +210,8 @@ pub struct PrefixStore {
 }
 
 impl PrefixStore {
-    /// Construct a CUDA tiered prefix store with device hot budget and host cold budget.
+    /// Construct a CUDA tiered prefix store with device hot budget and host cold budget, of which
+    /// `pinned_ahead` bytes are page-locked now.
     ///
     /// # Errors
     /// Propagates cache budget/namespace validation errors.
@@ -208,7 +220,7 @@ impl PrefixStore {
         binding: &[u8],
         block_size: usize,
         hot_budget: u64,
-        cold_budget: u64,
+        (cold_budget, pinned_ahead): (u64, u64),
     ) -> Result<Self> {
         let cache = TieredPrefixCache::with_policy(
             binding,
@@ -219,7 +231,7 @@ impl PrefixStore {
         )?;
         Ok(Self {
             cache,
-            shelf: HostShelf::new(device.tile(), cold_budget),
+            shelf: HostShelf::new(device.tile(), pinned_ahead),
         })
     }
 
