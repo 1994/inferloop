@@ -86,6 +86,8 @@ fn pooled_vendor_bytes(g: &Geometry, slots: usize) -> Result<u64> {
         (rows, g.intermediate),
         (rows, conv),
         (rows, g.rank),
+        // The target's head: a dense one runs through the vendor too.
+        (rows, g.vocabulary),
     ];
     if let Some(ds) = g.spine {
         let steps = g.block.checked_sub(ANCHOR_TOKENS).ok_or_else(overflow)?;

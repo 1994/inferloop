@@ -499,7 +499,8 @@ pub(super) fn record_slots(
 /// stages tiles and splits long reductions while the native row kernels reload every activation
 /// row per weight tile. A BF16 arena hands its activations over as they are; F32 activations
 /// narrow to BF16 first (the native wide tiles round them the same way), in whole narrow
-/// granules. The head never qualifies: candidate lanes must not change its reduction policy.
+/// granules. The head of an F32 arena never qualifies: candidate lanes must not change its
+/// reduction policy. A BF16 arena promises no such policy, and its head is the widest product.
 /// Capture, warmup, the pool quote and load-time tuning all decide through this one predicate.
 pub(super) fn verify_vendor_extents(
     graph: &DataflowGraph,
@@ -514,7 +515,7 @@ pub(super) fn verify_vendor_extents(
     let narrows = weights.activation_dtype == ActivationDtype::F32;
     if node.op != TensorOp::Linear
         || lanes <= MAX_DENSE_SEGMENT_ROWS
-        || node.outputs.first() == graph.logits.as_ref()
+        || (narrows && node.outputs.first() == graph.logits.as_ref())
         || weights.constants.contains_key(node.inputs.first()?)
     {
         return None;

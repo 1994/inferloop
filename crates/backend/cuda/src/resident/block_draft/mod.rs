@@ -39,7 +39,6 @@ use infer_ir::KvCacheEncoding;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::ptr;
 use std::sync::Arc;
 #[cfg(test)]
 use weights::SpineGeometry;
@@ -1158,9 +1157,7 @@ fn record_gemm(
     out: Buffer<'_, f32>,
     (rows, columns): (usize, usize),
 ) -> Result<()> {
-    if let Some(dense) = weight.dense()
-        && !ptr::eq(weight, r.head)
-    {
+    if let Some(dense) = weight.dense() {
         let outputs = out.len() / rows;
         match &r.vendor {
             Vendor::Collect(shapes) => {
