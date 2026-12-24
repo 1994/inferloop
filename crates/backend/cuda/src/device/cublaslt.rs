@@ -492,8 +492,7 @@ impl Support {
             scratch.operand(),
             tensor_buffer(weight)?,
             out.operand(),
-            DATATYPE_F32,
-            &[false],
+            (DATATYPE_F32, &[false]),
         )
     }
 
@@ -536,8 +535,7 @@ impl Support {
             activations.operand(),
             tensor_buffer(weight)?,
             out.operand(),
-            out_datatype,
-            &[false],
+            (out_datatype, &[false]),
         )
     }
 
@@ -552,8 +550,7 @@ impl Support {
         activations: Buffer<'_, Bf16>,
         weight: Buffer<'_, Bf16>,
         out: Buffer<'_, O>,
-        out_datatype: i32,
-        accumulates: &[bool],
+        (out_datatype, accumulates): (i32, &[bool]),
     ) -> Result<()> {
         let Ok(product) = Product::checked([m, n, k], activations, weight, out) else {
             return Ok(());
@@ -600,8 +597,7 @@ impl Support {
                 activations.operand(),
                 weight,
                 out.operand(),
-                DATATYPE_F32,
-                &[false, true],
+                (DATATYPE_F32, &[false, true]),
             )
         } else {
             let out = runtime
@@ -613,8 +609,7 @@ impl Support {
                 activations.operand(),
                 weight,
                 out.operand(),
-                DATATYPE_BF16,
-                &[false, true],
+                (DATATYPE_BF16, &[false, true]),
             )
         }
     }
