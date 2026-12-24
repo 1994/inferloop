@@ -64,7 +64,8 @@ pub struct Cli {
     /// With both execution options omitted, CUDA may select a validated fast profile.
     #[arg(long, global = true, value_name = "COUNT|auto")]
     pub(super) num_speculative_tokens: Option<backend::SpeculativeTokens>,
-    /// Separate `DFlash2` draft package to speculate with (CUDA); replaces the MTP head.
+    /// Separate `DFlash2` or `DSpine` draft package to speculate with (CUDA); replaces the MTP head.
+    /// With a `DSpine` draft, `--num-speculative-tokens N` narrows its served block size to `N + 1`.
     #[arg(long, global = true, value_name = "PATH")]
     pub(super) draft_model: Option<PathBuf>,
     /// Device time measured per step and served raw at `/native/v1/device/timelines`: `graph`

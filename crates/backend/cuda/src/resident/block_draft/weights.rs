@@ -3,7 +3,7 @@ use crate::device::CudaDevice;
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::bf16;
 use crate::loading::floats;
-use crate::mlp::ProjectionWeight;
+use crate::mlp::{Matrix, ProjectionWeight};
 use infer_core::{Error, Result};
 use infer_ir::{DataflowGraph, TensorOp};
 use infer_models::{
@@ -72,6 +72,8 @@ pub struct Layer {
     pub down: ProjectionWeight,
 }
 
+/// Read budget for building the last-write transpose and Gram factor matrices.
+const LAST_WRITE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 /// `AdjacentCausalInjection` bridge weights for `spine-draft` block-causal drafting.
 pub struct SpineWeights {
     pub codebook: Allocation<bf16>,
@@ -81,6 +83,10 @@ pub struct SpineWeights {
     pub receiver_gate: ProjectionWeight,
     pub predecessor_gate: ProjectionWeight,
     pub gate_bias: Allocation<f32>,
+    /// Transpose `[message_dim, hidden]` of `writes[last]` for factorized refinement.
+    pub last_write_t: ProjectionWeight,
+    /// Symmetric Gram matrix `[message_dim, message_dim]` (`W_last^T W_last`).
+    pub last_write_gram: ProjectionWeight,
 }
 
 /// Selector and path-scoring weights for one speculative draft variant.
@@ -171,9 +177,9 @@ impl DraftWeights {
             }
         };
         let (embedding, head) = shared_target(&source.package.graph, target)?;
-        if geometry.spine.is_some() && head.dense().is_none() {
+        if geometry.spine.is_some() && head.draft_weight().is_err() {
             return Err(Error::unsupported(
-                "spine-draft requires a dense BF16 target lm_head",
+                "spine-draft requires a BF16 or FP8 target lm_head",
             ));
         }
         Ok(Self {
@@ -207,6 +213,8 @@ impl DraftWeights {
                         + projection(&ds.message)
                         + projection(&ds.receiver_gate)
                         + projection(&ds.predecessor_gate)
+                        + projection(&ds.last_write_t)
+                        + projection(&ds.last_write_gram)
                         + ds.readouts.iter().map(projection).sum::<u64>()
                         + ds.writes.iter().map(projection).sum::<u64>()
                 }
@@ -354,6 +362,56 @@ impl Source<'_> {
         self.device.runtime().upload(values)
     }
 
+    fn spine_factors(&mut self, last_layer: usize) -> Result<(ProjectionWeight, ProjectionWeight)> {
+        let weight = self
+            .weight(&format!("injection.writes.{last_layer}.weight"))?
+            .data()
+            .clone();
+        if weight.bytes > LAST_WRITE_MAX_BYTES {
+            return Err(Error::invalid("spine-draft last write exceeds read budget"));
+        }
+        let &[hidden, msg_dim] = weight.shape.as_slice() else {
+            return Err(Error::invalid("spine-draft last write must be rank 2"));
+        };
+        let values = floats(self.package, &weight)?;
+        let mut transposed_f32 = vec![0.0_f32; msg_dim * hidden];
+        let mut transposed_bf16 = vec![bf16::from_f32(0.0); msg_dim * hidden];
+        for h in 0..hidden {
+            let src = &values[h * msg_dim..(h + 1) * msg_dim];
+            for r in 0..msg_dim {
+                let v = bf16::from_f32(src[r]);
+                transposed_bf16[r * hidden + h] = v;
+                transposed_f32[r * hidden + h] = v.to_f32();
+            }
+        }
+        let mut gram = vec![bf16::from_f32(0.0); msg_dim * msg_dim];
+        for i in 0..msg_dim {
+            let row_i = &transposed_f32[i * hidden..(i + 1) * hidden];
+            for j in i..msg_dim {
+                let row_j = &transposed_f32[j * hidden..(j + 1) * hidden];
+                let mut acc = 0.0_f64;
+                for h in 0..hidden {
+                    acc = f64::mul_add(f64::from(row_i[h]), f64::from(row_j[h]), acc);
+                }
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "Gram matrix entries are computed in F64 and stored in BF16 for projection"
+                )]
+                let val = bf16::from_f32(acc as f32);
+                gram[i * msg_dim + j] = val;
+                gram[j * msg_dim + i] = val;
+            }
+        }
+        Ok((
+            ProjectionWeight::Dense(Matrix::upload(
+                self.device,
+                transposed_bf16,
+                &[msg_dim, hidden],
+            )?),
+            ProjectionWeight::Dense(Matrix::upload(self.device, gram, &[msg_dim, msg_dim])?),
+        ))
+    }
+
     fn spine_selector(&mut self, layers: usize) -> Result<SpineWeights> {
         let readouts = (0..layers)
             .map(|layer| self.projection(&format!("injection.readouts.{layer}.weight")))
@@ -361,6 +419,7 @@ impl Source<'_> {
         let writes = (0..layers)
             .map(|layer| self.projection(&format!("injection.writes.{layer}.weight")))
             .collect::<Result<_>>()?;
+        let (last_write_t, last_write_gram) = self.spine_factors(layers - 1)?;
         Ok(SpineWeights {
             codebook: self.codebook("transfer_codebook", true)?,
             readouts,
@@ -369,6 +428,8 @@ impl Source<'_> {
             receiver_gate: self.projection("injection.receiver_gate.weight")?,
             predecessor_gate: self.projection("injection.predecessor_gate.weight")?,
             gate_bias: self.vector("injection.gate_bias")?,
+            last_write_t,
+            last_write_gram,
         })
     }
 

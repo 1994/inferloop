@@ -121,6 +121,17 @@ fn load_once(
         preflight_and_report(path, &device, budget, limit, memory_bytes, selection, auto)?;
     if let Some(draft) = &selection.draft_model {
         attach_draft(default_registry()?, &mut package, draft)?;
+        if let Some(super::SpeculativeTokens::Depth(depth)) = selection.num_speculative_tokens {
+            if depth == 0 {
+                return Err(Error::invalid(
+                    "--num-speculative-tokens 0 cannot be combined with --draft-model",
+                ));
+            }
+            let block_size = depth
+                .checked_add(1)
+                .ok_or_else(|| Error::invalid("draft block size overflow"))?;
+            package.set_draft_block_size(block_size)?;
+        }
     }
     let loaded = LoadedModel::open_package(
         device,
