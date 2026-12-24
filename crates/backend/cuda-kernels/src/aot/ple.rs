@@ -1,8 +1,8 @@
 //! Device-bound launcher for standalone PLE kernels (`ple_gate`, `ple_dilated_conv_*`,
 //! `ple_gather_*`) backed by the shared `hyper-ops` PTX module.
 use super::runtime::Argument;
-use super::stream_residual::{THREADS, grid, idx, record, row_threads};
-use crate::contract::buffer::Buffer;
+use super::stream_residual::{THREADS, entry, grid, idx, record, row_threads};
+use crate::contract::buffer::{Buffer, FloatBuffer};
 use crate::contract::ple::{
     DilatedConvPlan, MAX_PLE_CONV_HISTORY, PleGatherFormat, PleGatherPlan, PleOps,
 };
@@ -32,10 +32,10 @@ impl PleOps for FatbinPle {
     fn ple_gate(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        key: Buffer<'_, f32>,
-        query: Buffer<'_, f32>,
-        value: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        key: FloatBuffer<'_>,
+        query: FloatBuffer<'_>,
+        value: FloatBuffer<'_>,
         shape: StreamShape,
     ) -> Result<()> {
         let StreamShape {
@@ -51,23 +51,24 @@ impl PleOps for FatbinPle {
         {
             return Err(Error::invalid("ple_gate buffer lengths disagree"));
         }
-        recording.retain(out);
-        recording.retain(key);
-        recording.retain(query);
-        recording.retain(value);
+        let entry = entry(["ple_gate", "ple_gate_bf16"], &[out, key, query, value])?;
+        recording.retain_float(out);
+        recording.retain_float(key);
+        recording.retain_float(query);
+        recording.retain_float(value);
         let groups =
             u32::try_from(rows * streams).map_err(|_| Error::invalid("ple_gate grid overflow"))?;
         record(
             self.ordinal,
             recording,
-            "ple_gate",
+            entry,
             groups,
             row_threads(hidden),
             vec![
-                Argument::buffer(out),
-                Argument::buffer(key),
-                Argument::buffer(query),
-                Argument::buffer(value),
+                Argument::Address(out.address()),
+                Argument::Address(key.address()),
+                Argument::Address(query.address()),
+                Argument::Address(value.address()),
                 Argument::I32(idx(rows)?),
                 Argument::I32(idx(streams)?),
                 Argument::I32(idx(hidden)?),
@@ -78,9 +79,9 @@ impl PleOps for FatbinPle {
     fn ple_dilated_conv_lanes(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
         state: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
+        x: FloatBuffer<'_>,
         weight: Buffer<'_, f32>,
         metadata: Buffer<'_, i32>,
         lanes: usize,
@@ -102,21 +103,25 @@ impl PleOps for FatbinPle {
         {
             return Err(Error::invalid("ple_dilated_conv_lanes operands disagree"));
         }
-        recording.retain(out);
+        let entry = entry(
+            ["ple_dilated_conv_lanes", "ple_dilated_conv_lanes_bf16"],
+            &[out, x],
+        )?;
+        recording.retain_float(out);
         recording.retain(state);
-        recording.retain(x);
+        recording.retain_float(x);
         recording.retain(weight);
         recording.retain(metadata);
         record(
             self.ordinal,
             recording,
-            "ple_dilated_conv_lanes",
+            entry,
             grid(lanes * channels, THREADS as usize)?,
             THREADS,
             vec![
-                Argument::buffer(out),
+                Argument::Address(out.address()),
                 Argument::buffer(state),
-                Argument::buffer(x),
+                Argument::Address(x.address()),
                 Argument::buffer(weight),
                 Argument::buffer(metadata),
                 Argument::I32(idx(lanes)?),
@@ -131,9 +136,9 @@ impl PleOps for FatbinPle {
     fn ple_dilated_conv_prefill(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
         state: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
+        x: FloatBuffer<'_>,
         weight: Buffer<'_, f32>,
         metadata: Buffer<'_, i32>,
         plan: DilatedConvPlan,
@@ -153,21 +158,25 @@ impl PleOps for FatbinPle {
         {
             return Err(Error::invalid("ple_dilated_conv_prefill operands disagree"));
         }
-        recording.retain(out);
+        let entry = entry(
+            ["ple_dilated_conv_prefill", "ple_dilated_conv_prefill_bf16"],
+            &[out, x],
+        )?;
+        recording.retain_float(out);
         recording.retain(state);
-        recording.retain(x);
+        recording.retain_float(x);
         recording.retain(weight);
         recording.retain(metadata);
         record(
             self.ordinal,
             recording,
-            "ple_dilated_conv_prefill",
+            entry,
             grid(channels, THREADS as usize)?,
             THREADS,
             vec![
-                Argument::buffer(out),
+                Argument::Address(out.address()),
                 Argument::buffer(state),
-                Argument::buffer(x),
+                Argument::Address(x.address()),
                 Argument::buffer(weight),
                 Argument::buffer(metadata),
                 Argument::I32(idx(channels)?),

@@ -4,12 +4,15 @@
 #include <math.h>
 #include <mma.h>
 #include <stdint.h>
+#include "common/activation.cuh"
 #include "common/convert.cuh"
 #include "common/reduce.cuh"
 #include "proj_common.cuh"
 
 namespace {
 
+using infer_cuda::load_quad;
+using infer_cuda::store_act;
 using infer_cuda::warp_sum;
 using infer_cuda::warp_max;
 using infer_cuda::fp8_e4m3_to_f32_sw;

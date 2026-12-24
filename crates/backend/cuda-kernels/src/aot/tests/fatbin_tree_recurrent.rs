@@ -1,8 +1,8 @@
 use crate::aot::kernels;
 use crate::aot::runtime::{Allocation, Device};
+use crate::contract::buffer::FloatBuffer;
 use crate::contract::kernels::{
-    StateBuffer, TreeConvCommit, TreeConvPlan, TreeConvVerify, TreeDeltaCommit, TreeDeltaPlan,
-    TreeDeltaVerify,
+    TreeConvCommit, TreeConvPlan, TreeConvVerify, TreeDeltaCommit, TreeDeltaPlan, TreeDeltaVerify,
 };
 use crate::contract::recording::Recording;
 use infer_core::Result;
@@ -272,7 +272,7 @@ fn verify_delta_tree(
             delta_plan,
             TreeDeltaVerify {
                 out: d_delta_out.buffer(),
-                state: StateBuffer::F32(d_state.buffer()),
+                state: FloatBuffer::F32(d_state.buffer()),
                 qkv: d_qkv.buffer(),
                 beta: d_beta.buffer(),
                 alpha: d_alpha.buffer(),
@@ -285,7 +285,7 @@ fn verify_delta_tree(
             rec,
             delta_plan,
             TreeDeltaCommit {
-                state: StateBuffer::F32(d_state.buffer()),
+                state: FloatBuffer::F32(d_state.buffer()),
                 qkv: d_qkv.buffer(),
                 beta: d_beta.buffer(),
                 alpha: d_alpha.buffer(),

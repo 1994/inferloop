@@ -273,3 +273,93 @@ pub(super) fn span(address: u64, len: usize, width: usize) -> Option<Range<u64>>
 pub(super) const fn disjoint(a: Option<Range<u64>>, b: Option<Range<u64>>) -> bool {
     matches!((a, b), (Some(a), Some(b)) if a.end <= b.start || b.end <= a.start)
 }
+
+/// Activations or recurrent state in the element type their owner chose. Kernels compute in F32
+/// whatever the storage: BF16 widens exactly on load and rounds to nearest even on store.
+#[derive(Clone, Copy, Debug)]
+pub enum FloatBuffer<'a> {
+    F32(Buffer<'a, f32>),
+    Bf16(Buffer<'a, Bf16>),
+}
+
+impl<'a> FloatBuffer<'a> {
+    /// Elements of the buffer.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        match self {
+            Self::F32(buffer) => buffer.len(),
+            Self::Bf16(buffer) => buffer.len(),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Device address of the first element.
+    #[must_use]
+    pub const fn address(&self) -> u64 {
+        match self {
+            Self::F32(buffer) => buffer.address(),
+            Self::Bf16(buffer) => buffer.address(),
+        }
+    }
+
+    /// The F32 buffer, for a kernel that only implements F32 storage.
+    #[must_use]
+    pub const fn as_f32(&self) -> Option<Buffer<'a, f32>> {
+        match self {
+            Self::F32(buffer) => Some(*buffer),
+            Self::Bf16(_) => None,
+        }
+    }
+
+    /// The F32 buffer of an operand whose kernel has no BF16 entry.
+    /// # Errors
+    /// Reports a BF16 buffer as unsupported.
+    pub fn f32(self) -> Result<Buffer<'a, f32>> {
+        self.as_f32()
+            .ok_or_else(|| Error::unsupported("this kernel takes F32 activations only"))
+    }
+
+    /// [`Self::f32`] of every operand of one launch.
+    /// # Errors
+    /// Reports a BF16 operand as unsupported.
+    pub fn all_f32<const N: usize>(operands: [Self; N]) -> Result<[Buffer<'a, f32>; N]> {
+        let first = operands
+            .first()
+            .ok_or_else(|| Error::invalid("a launch without operands"))?;
+        let mut views = [first.f32()?; N];
+        for (view, operand) in views.iter_mut().zip(operands) {
+            *view = operand.f32()?;
+        }
+        Ok(views)
+    }
+
+    /// Whether every operand is BF16.
+    /// # Errors
+    /// Rejects operands of different element types, which no kernel entry serves.
+    pub fn all_bf16(operands: &[Self]) -> Result<bool> {
+        let narrow = operands
+            .iter()
+            .filter(|operand| matches!(operand, Self::Bf16(_)))
+            .count();
+        if narrow != 0 && narrow != operands.len() {
+            return Err(Error::invalid("activation operands mix element types"));
+        }
+        Ok(narrow != 0)
+    }
+}
+
+impl<'a> From<Buffer<'a, f32>> for FloatBuffer<'a> {
+    fn from(buffer: Buffer<'a, f32>) -> Self {
+        Self::F32(buffer)
+    }
+}
+
+impl<'a> From<Buffer<'a, Bf16>> for FloatBuffer<'a> {
+    fn from(buffer: Buffer<'a, Bf16>) -> Self {
+        Self::Bf16(buffer)
+    }
+}

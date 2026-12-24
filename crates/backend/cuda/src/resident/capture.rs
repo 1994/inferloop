@@ -40,9 +40,9 @@ use infer_core::Error;
 use infer_core::Result;
 use infer_core::TensorId;
 use infer_cuda_kernels::contract::{
-    Bf16, BinaryOp, Buffer, DenseKernel, DenseRowsPlan, EmbeddingPlan, FusionNormBuffers,
-    FusionNormPlan, FusionShape, Kernels, NormBf16Buffers, NormBuffers, NormPlan,
-    ProductBf16Buffers, ProductBuffers, Recording, SplitPlan, UnaryOp,
+    Bf16, BinaryOp, Buffer, DenseKernel, DenseRowsPlan, EmbeddingPlan, FloatBuffer,
+    FusionNormBuffers, FusionNormPlan, FusionShape, Kernels, NormBf16Buffers, NormBuffers,
+    NormPlan, ProductBf16Buffers, ProductBuffers, Recording, SplitPlan, UnaryOp,
 };
 use infer_ir::{DataflowGraph, FusedRun, GateActivation, GatedProduct, TensorNode, TensorOp};
 use std::fmt::Display;
@@ -206,6 +206,33 @@ impl Capture<'_> {
 
     pub(super) fn input_buffer_bf16(&self, id: TensorId) -> Result<Buffer<'_, Bf16>> {
         Self::resolve_input_bf16(self.arena, self.mode, id)
+    }
+
+    /// An activation or weight constant as a kernel operand in the element type it is kept in.
+    pub(super) fn input_float(&self, id: TensorId) -> Result<FloatBuffer<'_>> {
+        if !self.weights.constants.contains_key(&id)
+            && self.arena.get(id).map_err(error)?.dtype() == ActivationDtype::Bf16
+        {
+            return self.input_buffer_bf16(id).map(FloatBuffer::from);
+        }
+        self.input_buffer(id).map(FloatBuffer::from)
+    }
+
+    /// The F32 view of `id` for a kernel that has no BF16 form of the operand. A BF16 activation
+    /// widens into the arena's bridge, which stays valid until the next bridged operator records.
+    pub(super) fn widened_input(&self, id: TensorId) -> Result<Buffer<'_, f32>> {
+        match self.input_float(id)? {
+            FloatBuffer::F32(input) => Ok(input),
+            FloatBuffer::Bf16(input) => {
+                let [widened] = self.arena.bridge_slices([input.len()])?;
+                self.weights
+                    .kernels
+                    .state
+                    .widen_bf16(self.scope, widened, input)
+                    .map_err(error)?;
+                Ok(widened)
+            }
+        }
     }
 
     pub fn record(&mut self, node: &TensorNode) -> Result<()> {
@@ -574,7 +601,7 @@ impl Capture<'_> {
                     self.scope,
                     output.buffer_bf16().map_err(error)?,
                     self.input_buffer_bf16(node.inputs[0])?,
-                    self.input_buffer(node.inputs[1])?,
+                    self.widened_input(node.inputs[1])?,
                 )
                 .map_err(error);
         }

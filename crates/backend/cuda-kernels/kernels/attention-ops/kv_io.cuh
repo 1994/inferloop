@@ -1,6 +1,7 @@
 // Shared KV cache format codes, load/store, staging, and warp attention helpers.
 #pragma once
 
+#include "common/activation.cuh"
 #include "common/convert.cuh"
 #include "common/reduce.cuh"
 
@@ -388,11 +389,7 @@ __device__ __forceinline__ void warp_attn_shared_tile(
     sum_exp = tile_sum;
 }
 
-__device__ __forceinline__ float load_act(float value) { return value; }
-__device__ __forceinline__ float load_act(__nv_bfloat16 value) { return __bfloat162float(value); }
-__device__ __forceinline__ void store_act(float* out, float value) { *out = value; }
-__device__ __forceinline__ void store_act(__nv_bfloat16* out, float value) {
-    *out = __float2bfloat16(value);
-}
+using infer_cuda::load_act;
+using infer_cuda::store_act;
 
 }  // namespace attn_ops

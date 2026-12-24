@@ -927,8 +927,9 @@ impl BatchBuilder<'_> {
             return Ok(());
         };
         // F32 activations narrow into a BF16 scratch the warm allocates; a BF16 arena's
-        // projections (every one but the head, which never qualifies) write BF16.
+        // projections write BF16, except into the tensors it keeps F32.
         let narrows = self.weights.activation_dtype == ActivationDtype::F32;
+        let wide = ActivationArena::wide_projections(self.graph);
         let mut shapes = BTreeSet::new();
         for node in &self.graph.nodes {
             let Some((_, outputs, columns)) =
@@ -944,11 +945,14 @@ impl BatchBuilder<'_> {
             else {
                 continue;
             };
-            if !shapes.insert((outputs, columns)) {
+            let widens = !narrows && node.inputs.get(1).is_some_and(|id| wide.contains(id));
+            if !shapes.insert((outputs, columns, widens)) {
                 continue;
             }
             if narrows {
                 vendor.warm(lanes, dense, outputs, columns)?;
+            } else if widens {
+                vendor.warm_bf16_f32(lanes, dense, outputs, columns)?;
             } else {
                 vendor.warm_bf16(lanes, dense, outputs, columns)?;
             }

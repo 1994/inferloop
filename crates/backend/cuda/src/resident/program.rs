@@ -2331,13 +2331,7 @@ fn warm_delegated(
     }
     let bf16_out = weights.activation_dtype == ActivationDtype::Bf16;
     let skip_weight = logits_only_weight(graph, weights);
-    // A BF16 arena keeps the logits F32, so the head's weight also records an F32-output GEMM.
-    let head_weight = graph
-        .nodes
-        .iter()
-        .find(|node| node.outputs.first() == graph.logits.as_ref())
-        .and_then(|node| node.inputs.get(1))
-        .copied();
+    let wide = ActivationArena::wide_projections(graph);
     // The fused draft projection is bound outside `projections` but prompt chunks record it too.
     let fusion = weights
         .fusion
@@ -2353,14 +2347,14 @@ fn warm_delegated(
             continue;
         };
         let [rows, columns] = dense.shape();
-        let head = bf16_out && id.is_some() && id == head_weight;
+        let wide = id.is_some_and(|id| wide.contains(&id));
         for width in geometry.widths() {
             // A shape that fails to warm is planned again, and its error surfaces, at capture.
             let warmed = if bf16_out {
                 delegated
                     .warm_bf16(width, dense, rows, columns)
                     .and_then(|()| {
-                        if head {
+                        if wide {
                             delegated.warm_bf16_f32(width, dense, rows, columns)
                         } else {
                             Ok(())
