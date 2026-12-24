@@ -29,7 +29,8 @@
 
 ## 推测解码
 
-- DFlash2 的完整资源报价与状态回滚接入公共协议；按请求 / 轮次选择 provider。
+- DFlash2 / DSpine 的完整资源报价与状态回滚接入公共协议；按请求 / 轮次选择 provider。
+- DSpine2（`Qwen4DSpine2DraftModel`）：共享目标 QSA KV 与 GDN 状态读取、零草稿 KV 环、`QSP-Bridge` 与 `CausalTailCorrector`，接入现有 `DraftStrategy` 与共享状态边界。
 - 树形验证、从上下文复制起草（copy-from-context）、随机采样推测：前提分别是线性验证器稳定、布局与状态能力齐备、能导出实际提议分布。
 - 同轮组合必须优于使用相同回滚策略的最佳单 provider。
 - 普通 decode 的 output-only 与跨轮延迟 flush 会成为持久的序列状态，需要扩展 recipe、导出与前缀恢复契约。

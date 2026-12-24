@@ -85,10 +85,10 @@ pub const PREFILL_SPLIT_K: usize = 4;
 /// Candidates verified by the fused shared-weight GEMV.
 pub const FUSED_VERIFY_LANES: usize = 3;
 /// Maximum draft candidates accepted by the verification graph builder.
-pub const MAX_VERIFICATION_WIDTH: usize = 9;
+pub const MAX_VERIFICATION_WIDTH: usize = 16;
 /// Maximum speculative draft depth accepted when loading an MTP model. The verify batch
 /// carries the submitted token plus every candidate, so the depth is bounded by its width.
-pub const MAX_MTP_DEPTH: usize = MAX_VERIFICATION_WIDTH - 1;
+pub const MAX_MTP_DEPTH: usize = 8;
 /// Target positions the MTP draft's KV cache lags behind, matching the draft head's
 /// `kv_offset`: the draft attends to the position before the token it consumes.
 pub const MTP_KV_OFFSET: usize = 1;
