@@ -534,3 +534,23 @@ fn releasing_unused_memory_returns_it_to_the_driver() -> Result<()> {
     assert_eq!(device.pool_reclaimable_bytes()?, 0);
     Ok(())
 }
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn memory_moved_to_the_host_is_read_in_place() -> Result<()> {
+    let (device, _) = Device::open(0)?;
+    let values: Vec<u32> = (0..).take(PARKED_ELEMENTS).collect();
+    let source = device.upload(values.clone())?;
+    let part = source.slice(1..PARKED_ELEMENTS)?;
+    let hosted = device.to_host(&part)?;
+    drop((source, part));
+    let copy = device.zeros::<u32>(hosted.len())?;
+    let graph = device.capture(|recording| recording.copy(copy.operand(), hosted.operand()))?;
+    device.submit(&graph)?;
+    assert_eq!(device.read(&copy)?, values[1..]);
+    assert!(
+        device.to_host(&hosted).is_err(),
+        "it is in host RAM already"
+    );
+    Ok(())
+}
