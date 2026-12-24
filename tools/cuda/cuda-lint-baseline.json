@@ -31,6 +31,6 @@
     "projection-ops/fp8_mma_loops.cuh::fp8_mma_fast_loop": 190,
     "recurrent-ops/chunk_prepare.cuh::rec_chunk_prepare_impl": 287,
     "recurrent-ops/chunk_scan.cuh::rec_chunk_scan": 192,
-    "recurrent-ops/chunk_scan.cuh::rec_chunk_scan_mma": 326
+    "recurrent-ops/chunk_scan.cuh::rec_chunk_scan_mma": 312
   }
 }
