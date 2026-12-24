@@ -58,11 +58,8 @@ const FP4_PROJECT: &str = "expert_prompt_w4a4";
 const FP4_COMBINE: &str = "expert_combine_routes_bf16";
 /// Adjacent columns one combine thread sums; the staged rows are a multiple.
 const FP4_COMBINE_COLUMNS: usize = 2;
-<<<<<<< HEAD
 /// Alignment of the pair of `f32` columns one combine thread stores.
 const FP4_COMBINE_ALIGN: u64 = 8;
-=======
->>>>>>> origin/main
 const FP4_QUANTIZE: &str = "expert_quantize_nvfp4_rows";
 /// Dynamic shared memory of the W4A4 `SwiGLU` kernel (`PROMPT_FP4_SWIGLU_SMEM`).
 const FP4_SWIGLU_SMEM: u32 = 62_208;
