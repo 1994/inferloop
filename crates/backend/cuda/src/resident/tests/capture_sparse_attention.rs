@@ -225,7 +225,6 @@ impl GpuFixture {
             // Non-identity page permutation verifies paged addressing for both KV and k_pool.
             table: runtime.upload(vec![3_i32, 1, 0, 2])?,
             k_raw_ring: runtime.zeros(QSA_RAW_RING_SLOTS * IDX_DIM)?,
-            second_ring: None,
             k_pool: runtime.zeros(total_pages * blocks_per_page * IDX_DIM)?,
             k_norm_weight: runtime.upload(k_norm_weight.to_vec())?,
             selected_blocks: runtime.zeros(PREFILL_LEN * TOP_BLOCKS)?,
