@@ -81,28 +81,31 @@ __device__ __forceinline__ void rec_delta_tree_verify_impl(
     float dec_mine = 1.0f;
     float diff_mine = 0.0f;
 
+    float cur_s[MAX_K_CHUNKS];
     for (int node = 0; node < nodes; ++node) {
-        uint32_t anc_mask = 0u;
-        for (int p = p_row[node]; p >= 0; p = p_row[p]) {
-            anc_mask |= (1u << p);
-        }
-        float cur_s[MAX_K_CHUNKS];
-        for (int i = 0; i < k_chunks; ++i) {
-            cur_s[i] = s0_reg[i];
-        }
-        // Replay ancestors strictly root-to-parent (topological order: `parents[i] < i`).
-        while (anc_mask != 0u) {
-            const int a = __ffs(static_cast<int>(anc_mask)) - 1;
-            anc_mask &= (anc_mask - 1u);
-            const float dec_a = __shfl_sync(0xffffffffu, dec_mine, a);
-            const float diff_a = __shfl_sync(0xffffffffu, diff_mine, a);
-            const int64_t a_base = (slot_nodes + a) * qkv_stride;
-            float k_a[MAX_K_CHUNKS];
-            tree_load_k_norm(qkv + (a_base + kh + key) * dim, dim, tid, k_a);
+        const int parent = p_row[node];
+        if (node == 0 || parent != node - 1) {
+            uint32_t anc_mask = 0u;
+            for (int p = parent; p >= 0; p = p_row[p]) {
+                anc_mask |= (1u << p);
+            }
             for (int i = 0; i < k_chunks; ++i) {
-                const int d = i * WARP_SIZE + tid;
-                if (d < dim) {
-                    cur_s[i] = cur_s[i] * dec_a + k_a[i] * diff_a;
+                cur_s[i] = s0_reg[i];
+            }
+            // Replay ancestors strictly root-to-parent (topological order: `parents[i] < i`).
+            while (anc_mask != 0u) {
+                const int a = __ffs(static_cast<int>(anc_mask)) - 1;
+                anc_mask &= (anc_mask - 1u);
+                const float dec_a = __shfl_sync(0xffffffffu, dec_mine, a);
+                const float diff_a = __shfl_sync(0xffffffffu, diff_mine, a);
+                const int64_t a_base = (slot_nodes + a) * qkv_stride;
+                float k_a[MAX_K_CHUNKS];
+                tree_load_k_norm(qkv + (a_base + kh + key) * dim, dim, tid, k_a);
+                for (int i = 0; i < k_chunks; ++i) {
+                    const int d = i * WARP_SIZE + tid;
+                    if (d < dim) {
+                        cur_s[i] = cur_s[i] * dec_a + k_a[i] * diff_a;
+                    }
                 }
             }
         }

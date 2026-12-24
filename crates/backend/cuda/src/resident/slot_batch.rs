@@ -118,8 +118,9 @@ fn pool_workspace(
     widths.dedup();
     let mut workspace = nvfp4_gemm::Workspace::pool(device, graph, weights, &widths)?;
     let priced = verify >= 2 && graph.features.is_some();
+    let uses_vendor = verify >= 2 || self_draft.is_some();
     for &rows in &widths[1..] {
-        workspace.prepare_pool_rows(device, graph, weights, rows, (priced, verify >= 2))?;
+        workspace.prepare_pool_rows(device, graph, weights, rows, (priced, uses_vendor))?;
     }
     Ok(workspace)
 }
@@ -875,8 +876,11 @@ impl SlotPool {
         external: &Allocation<f32>,
         lane_external: &[Allocation<f32>],
         lane_fusion: &mut [Option<program::FusionWorkspace>],
-        nvfp4: &mut nvfp4_gemm::Workspace,
-        attention: &mut attention_decode::Workspace,
+        (nvfp4, attention, vendor): (
+            &mut nvfp4_gemm::Workspace,
+            &mut attention_decode::Workspace,
+            &mut Support,
+        ),
         (width, capacity, vocabulary): (usize, usize, usize),
     ) -> Result<SelfDraftGraphs> {
         let Some(sd_w) = self_draft_weights else {
@@ -905,6 +909,7 @@ impl SlotPool {
                 lane_fusion,
                 nvfp4,
                 attention,
+                vendor,
                 capacity,
                 vocab: vocabulary,
             };
@@ -926,6 +931,7 @@ impl SlotPool {
             lane_fusion,
             nvfp4,
             attention,
+            vendor,
             capacity,
             vocab: vocabulary,
         };
@@ -998,8 +1004,7 @@ impl SlotPool {
             external,
             lane_external,
             lane_fusion,
-            nvfp4,
-            attention,
+            (nvfp4, attention, vendor),
             (width, capacity, vocabulary),
         )?;
         Ok((base, self_draft))

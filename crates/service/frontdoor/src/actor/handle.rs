@@ -16,7 +16,7 @@ use std::{time::Duration, time::Instant};
 use tokio::time::timeout;
 
 /// Capacity of the output channel carrying each accepted request's engine events.
-const OUTPUT_CHANNEL_CAPACITY: usize = 16;
+const OUTPUT_CHANNEL_CAPACITY: usize = 64;
 /// Staging budget reserved for a metrics observation response, in bytes.
 const METRICS_RESPONSE_BUDGET_BYTES: usize = 64 << 10;
 /// Staging budget reserved for a diagnostics observation response, in bytes.

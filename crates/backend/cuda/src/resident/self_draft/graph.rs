@@ -3,6 +3,7 @@ use super::buffers::{LoraScratch, SelfDraftBuffers, TREE_OUT_ARRAYS};
 use super::scorer::{TreeScorer, TreeScorerInputs};
 use super::weights::{AdapterOverlay, OverlayBuffers, SelfDraftWeights};
 use crate::constants::{KV_BLOCK_TOKENS, METADATA_FIELDS};
+use crate::device::cublaslt::Support;
 use crate::device::{CudaDevice, ReadbackSource, Readbacks, device_error};
 use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::resident::batch::{self, Dispatch32, States, readout_graph, take_readout, take_result};
@@ -11,7 +12,9 @@ use crate::resident::capture::{Capture, CaptureMode, error};
 use crate::resident::narrow_kv::NarrowCaches;
 use crate::resident::readout::exact_lm_head::matches_hidden_lm_head;
 use crate::resident::readout::token_readout::TokenReadout;
-use crate::resident::{ActivationArena, ProgramWeights, batch_projection, nvfp4_gemm, program};
+use crate::resident::{
+    ActivationArena, ActivationDtype, ProgramWeights, batch_projection, nvfp4_gemm, program,
+};
 use crate::resident::{attention_decode, slot_batch::rope};
 use infer_core::{Error, OpId, Result, TensorId};
 use infer_cuda_kernels::contract::{
@@ -21,6 +24,7 @@ use infer_cuda_kernels::contract::{
     TreeDeltaPlan, TreeDeltaVerify, TreeKvCompactBuffers, TreeKvCompactPlan,
 };
 use infer_ir::{DataflowGraph, TensorNode, TensorOp};
+use std::collections::BTreeSet;
 use std::slice::from_ref;
 
 /// Slot index of the reserved fourth field in per-lane metadata records.
@@ -62,6 +66,7 @@ pub(in crate::resident) struct SelfDraftPoolRefs<'a> {
     pub(in crate::resident) lane_fusion: &'a mut [Option<program::FusionWorkspace>],
     pub(in crate::resident) nvfp4: &'a mut nvfp4_gemm::Workspace,
     pub(in crate::resident) attention: &'a mut attention_decode::Workspace,
+    pub(in crate::resident) vendor: &'a mut Support,
     pub(in crate::resident) capacity: usize,
     pub(in crate::resident) vocab: usize,
 }
@@ -599,13 +604,20 @@ fn capture_pass(
             }
             match node.op {
                 TensorOp::Linear => {
+                    let vendor = batch_projection::verify_vendor_extents(
+                        refs.graph,
+                        refs.weights,
+                        node,
+                        lanes,
+                    )
+                    .and(Some(&mut *refs.vendor));
                     batch_projection::record_slots(
                         scope,
                         node,
                         arena,
                         refs.weights,
-                        (refs.nvfp4, None),
-                        Some(slots),
+                        (refs.nvfp4, vendor),
+                        None,
                     )?;
                     if matches!(pass, PassKind::Draft)
                         && let Some(target_key) = buffers.lora_targets.get(&node.inputs[1])
@@ -1028,6 +1040,37 @@ fn capture_verify_pair(
     Ok((verify_graph, verify_state_only, token_readout))
 }
 
+/// Run every dense projection shape a `lanes`-row self-draft graph may hand to the vendor GEMM
+/// once before capture: cuBLAS picks its algorithm on first sight, which capture forbids.
+fn warm_self_draft_vendor(refs: &mut SelfDraftPoolRefs<'_>, lanes: usize) -> Result<()> {
+    let narrows = refs.weights.activation_dtype == ActivationDtype::F32;
+    let mut shapes = BTreeSet::new();
+    for node in &refs.graph.nodes {
+        let Some((_, outputs, columns)) =
+            batch_projection::verify_vendor_extents(refs.graph, refs.weights, node, lanes)
+        else {
+            continue;
+        };
+        let Some(dense) = node
+            .inputs
+            .get(1)
+            .and_then(|id| refs.weights.projections.get(id))
+            .and_then(|projection| projection.dense())
+        else {
+            continue;
+        };
+        if !shapes.insert((outputs, columns)) {
+            continue;
+        }
+        if narrows {
+            refs.vendor.warm(lanes, dense, outputs, columns)?;
+        } else {
+            refs.vendor.warm_bf16(lanes, dense, outputs, columns)?;
+        }
+    }
+    Ok(())
+}
+
 impl SelfDraftGraph {
     /// Allocate the shared arena, buffers, and capture Pass-1, Pass-2, and commit graphs.
     pub(in crate::resident) fn build(
@@ -1062,6 +1105,7 @@ impl SelfDraftGraph {
             .map(|(id, out)| (&arena, *id, out))
             .collect();
         let verify_readout = readout_graph(device, refs.weights, &readout_refs)?;
+        warm_self_draft_vendor(refs, lanes)?;
         let draft_graph = capture_pass(
             device,
             refs,

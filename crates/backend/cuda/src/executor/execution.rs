@@ -434,7 +434,7 @@ impl CudaExecutor {
                 continue;
             }
             let mut end = index + 1;
-            while end < tasks.len() && eligible[end] {
+            while end < tasks.len() && outputs[end].is_none() && eligible[end] {
                 end += 1;
             }
             self.run_segment(tasks, index..end, &mut outputs, snapshots)
@@ -1049,7 +1049,13 @@ impl CudaExecutor {
         let selected: Vec<(usize, usize)> = tasks
             .iter()
             .enumerate()
-            .filter_map(|(index, task)| Some((index, self.burst_eligible(task)?)))
+            .filter_map(|(index, task)| {
+                outputs[index]
+                    .is_none()
+                    .then(|| self.burst_eligible(task))
+                    .flatten()
+                    .map(|slot| (index, slot))
+            })
             .collect();
         let required = selected
             .iter()
