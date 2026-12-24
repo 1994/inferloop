@@ -8,6 +8,9 @@ use crate::constants::CONV_KERNEL_SIZE;
 use infer_core::Result;
 use infer_ir::TensorOp;
 
+/// Channels the prompt convolution loads at once; other widths record one step per row.
+const CONV_CHANNEL_WORD: usize = 4;
+
 /// The geometry of a gated delta recurrence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Delta {
@@ -148,7 +151,13 @@ pub(super) fn lower(recurrence: Recurrence, mode: Mode) -> Lowering {
         (Mode::Prompt(chunk), _) if chunk.pinned == Pinned::Rows || !chunk.dynamic => {
             Lowering::Rows
         }
-        (Mode::Prompt(_), Recurrence::Conv { .. }) => Lowering::ConvPrefill,
+        (Mode::Prompt(_), Recurrence::Conv { channels }) => {
+            if channels.is_multiple_of(CONV_CHANNEL_WORD) {
+                Lowering::ConvPrefill
+            } else {
+                Lowering::Rows
+            }
+        }
         (Mode::Prompt(chunk), Recurrence::Delta(delta)) => {
             if chunk.pinned == Pinned::RowsDelta
                 || !chunk.scratch

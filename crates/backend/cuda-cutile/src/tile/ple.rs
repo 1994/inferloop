@@ -5,7 +5,8 @@ use crate::tile::stream_residual::{THREADS, grid, idx, record, row_threads};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::buffer::{Buffer, FloatBuffer};
 use infer_cuda_kernels::contract::ple::{
-    DilatedConvPlan, MAX_PLE_CONV_HISTORY, PleGatherFormat, PleGatherPlan, PleOps,
+    DilatedConvPlan, MAX_PLE_CONV_HISTORY, PLE_CHANNEL_WORD, PLE_CONV_ROWS, PleGatherFormat,
+    PleGatherPlan, PleOps,
 };
 use infer_cuda_kernels::contract::recording::Recording;
 use infer_cuda_kernels::contract::stream_residual::StreamShape;
@@ -149,13 +150,16 @@ impl PleOps for TilePle {
         let hist = kernel.saturating_sub(1) * dilation;
         if hist == 0
             || hist > MAX_PLE_CONV_HISTORY
+            || !plan.fits_prefill()
             || out.len() != x.len()
+            || out.address() == x.address()
             || !x.len().is_multiple_of(channels)
             || weight.len() != channels * kernel
             || state.len() < channels * hist
         {
             return Err(Error::invalid("ple_dilated_conv_prefill operands disagree"));
         }
+        let rows = x.len() / channels;
         recording.retain(out);
         recording.retain(state);
         recording.retain(x);
@@ -165,7 +169,10 @@ impl PleOps for TilePle {
             self.ordinal,
             recording,
             "ple_dilated_conv_prefill",
-            grid(channels, THREADS as usize)?,
+            grid(
+                rows.div_ceil(PLE_CONV_ROWS) * (channels / PLE_CHANNEL_WORD),
+                THREADS as usize,
+            )?,
             THREADS,
             vec![
                 Argument::buffer(out),
@@ -176,6 +183,20 @@ impl PleOps for TilePle {
                 Argument::I32(idx(channels)?),
                 Argument::I32(idx(kernel)?),
                 Argument::I32(idx(dilation)?),
+            ],
+        )?;
+        record(
+            self.ordinal,
+            recording,
+            "ple_dilated_conv_commit",
+            grid(channels, THREADS as usize)?,
+            THREADS,
+            vec![
+                Argument::buffer(state),
+                Argument::buffer(x),
+                Argument::buffer(metadata),
+                Argument::I32(idx(channels)?),
+                Argument::I32(idx(hist)?),
             ],
         )
     }

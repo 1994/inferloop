@@ -88,6 +88,8 @@ fn decode_steps_one_lane_and_the_pooled_graph_advances_every_lane() {
 fn a_prompt_chunk_keeps_state_across_rows_only_for_dynamic_inputs_it_prepared() {
     let conv = Recurrence::Conv { channels: 8 };
     assert_eq!(lower(conv, Mode::Prompt(CHUNK)), Lowering::ConvPrefill);
+    let odd = Recurrence::Conv { channels: 6 };
+    assert_eq!(lower(odd, Mode::Prompt(CHUNK)), Lowering::Rows);
     let delta = Recurrence::Delta(DELTA);
     assert_eq!(
         lower(delta, Mode::Prompt(CHUNK)),

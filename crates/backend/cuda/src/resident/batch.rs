@@ -1855,7 +1855,9 @@ impl BatchBuilder<'_> {
         };
         // A constant data input and the graph's logits hold one row, not the chunk's.
         let single_row = |member: usize| {
-            let node = &self.graph.nodes[member];
+            let Some(node) = self.graph.nodes.get(member) else {
+                return true;
+            };
             node.outputs.iter().any(|id| Some(*id) == self.graph.logits)
                 || node
                     .inputs
