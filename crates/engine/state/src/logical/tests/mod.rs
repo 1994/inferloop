@@ -48,6 +48,9 @@ fn shared_prefix_survives_owner_and_cache_release() {
         .reserve(req(2), StateKind::AttentionKv, 8, Some(&prefix()))
         .unwrap();
     m.check_invariants().unwrap();
+    // Two pages each, one of them shared, plus the cached prefix's own reference to it.
+    assert_eq!(m.snapshot().allocated_pages, 3);
+    assert_eq!(m.snapshot().references, 5);
     m.release(s).unwrap();
     assert!(m.evict_prefix(&prefix()));
     m.check_invariants().unwrap();
@@ -55,6 +58,7 @@ fn shared_prefix_survives_owner_and_cache_release() {
     m.release(t).unwrap();
     m.check_invariants().unwrap();
     assert_eq!(m.snapshot().allocated_pages, 0);
+    assert_eq!(m.snapshot().references, 0);
 }
 #[test]
 fn long_reserve_cancel_sequence_has_no_leak() {

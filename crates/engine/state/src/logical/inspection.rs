@@ -28,15 +28,19 @@ impl SequenceStates {
     pub fn states(&self) -> impl Iterator<Item = (StateId, &SequenceState)> {
         self.sequences.iter().map(|(id, s)| (*id, s))
     }
+    /// Counters for inspection, which every HTTP request asks for. References are counted from
+    /// their owners, because walking the page ledger visits a slot for every page it could track.
     #[must_use]
     pub fn snapshot(&self) -> StateSnapshot {
+        let owned = self.sequences.values().map(|state| &state.pages);
+        let cached = self.prefixes.iter().map(|(_, pages)| pages);
         StateSnapshot {
             total_pages: self.total_pages,
             allocated_pages: self.pages.len(),
             free_pages: self.total_pages.saturating_sub(self.pages.len()),
             sequence_count: self.sequences.len(),
             cached_prefix_count: self.prefixes.len(),
-            references: self.pages.values().map(|p| p.references).sum(),
+            references: owned.chain(cached).map(Vec::len).sum(),
         }
     }
     /// # Errors

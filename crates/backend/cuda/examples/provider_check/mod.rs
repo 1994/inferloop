@@ -292,7 +292,7 @@ fn prompt(assets: &TextAssets) -> infer_core::Result<Vec<u32>> {
     let prompt = assets.encode_chat(
         &[ChatMessage::new("user", "只输出17乘23的结果。")],
         &ChatOptions {
-            enable_thinking: false,
+            enable_thinking: Some(false),
             ..Default::default()
         },
     )?;
