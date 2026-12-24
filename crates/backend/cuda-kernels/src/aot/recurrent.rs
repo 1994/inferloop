@@ -45,7 +45,7 @@ const MIN_META_LEN: usize = 3;
 const MAX_WARP_DIM: usize = 512;
 const MAX_CHUNK: usize = 64;
 
-const CONV_ENTRIES: [&str; 19] = [
+const CONV_ENTRIES: [&str; 23] = [
     "rec_conv_step",
     "rec_conv_step_bf16",
     "rec_conv_checkpoint",
@@ -65,9 +65,13 @@ const CONV_ENTRIES: [&str; 19] = [
     "rec_conv_ragged",
     "rec_conv_ragged_bf16",
     "rec_pack_parameters",
+    "rec_conv_tree_verify",
+    "rec_conv_tree_verify_bf16",
+    "rec_conv_tree_commit",
+    "rec_conv_tree_commit_bf16",
 ];
 
-const DELTA_ENTRIES: [&str; 20] = [
+const DELTA_ENTRIES: [&str; 24] = [
     "rec_delta_step",
     "rec_delta_step_bf16",
     "rec_normalize",
@@ -88,6 +92,10 @@ const DELTA_ENTRIES: [&str; 20] = [
     "rec_delta_commit_pool",
     "rec_delta_ragged",
     "rec_delta_ragged_bf16",
+    "rec_delta_tree_verify",
+    "rec_delta_tree_verify_bf16",
+    "rec_delta_tree_commit",
+    "rec_delta_tree_commit_bf16",
 ];
 
 const CHUNK_ENTRIES: [&str; 6] = [
