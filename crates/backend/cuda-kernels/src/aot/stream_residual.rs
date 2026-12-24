@@ -44,11 +44,11 @@ const WARP: u32 = 32;
 /// Maximum reduction block width (32 warps).
 const MAX_ROW_THREADS: u32 = 1024;
 /// Vector lane width for `float4` elementwise stream-residual kernels.
-const VEC4: usize = 4;
+pub(super) const VEC4: usize = 4;
 /// Four-element groups each row norm thread holds (`HC_NORM_QUADS` in `hc.cuh`).
 const ROW_NORM_QUADS: usize = 2;
 /// Every entry point of `hyper-ops`.
-const ENTRIES: [&str; 55] = [
+const ENTRIES: [&str; 57] = [
     "hc_scale_const",
     "hc_scale_const_bf16",
     "hc_stream_broadcast",
@@ -79,6 +79,8 @@ const ENTRIES: [&str; 55] = [
     "ple_dilated_conv_boundary_bf16",
     "ple_dilated_conv_prefill",
     "ple_dilated_conv_prefill_bf16",
+    "ple_dilated_conv_commit",
+    "ple_dilated_conv_commit_bf16",
     "ple_gather_fp8",
     "ple_gather_bf16",
     "ple_gather_f16",
@@ -594,15 +596,19 @@ impl StreamResidualOps for FatbinStreamResidual {
         recording.retain_float(x);
         recording.retain(weight);
         recording.retain_float(gate);
-        let threads = if head_dim.is_multiple_of(VEC4) {
-            row_threads(head_dim / VEC4)
+        let quads = head_dim.div_ceil(VEC4);
+        let (heads_per_block, threads) = if !head_dim.is_multiple_of(VEC4) {
+            (1, row_threads(head_dim))
+        } else if quads <= WARP as usize {
+            // One warp normalizes a head, so a block takes as many heads as it has warps.
+            ((THREADS / WARP) as usize, THREADS)
         } else {
-            row_threads(head_dim)
+            (1, row_threads(quads))
         };
         self.record(
             recording,
             entry,
-            grid(rows * heads, 1)?,
+            grid(rows * heads, heads_per_block)?,
             threads,
             vec![
                 Argument::Address(out.address()),

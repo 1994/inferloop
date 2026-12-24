@@ -6,6 +6,8 @@ namespace {
 constexpr int WARP = 32;
 constexpr int MAX_WARPS = 32;
 constexpr int MAX_PLE_HIST = 24;
+constexpr int MAX_PLE_TAPS = 8;
+constexpr int PLE_CONV_ROWS = 8;
 constexpr float PLE_GATE_CLAMP = 1e-6f;
 constexpr uint32_t PLE_INACTIVE_ROW = 0xffffffffu;
 constexpr int GGML_BLOCK_ELEMS = 32;
@@ -128,44 +130,74 @@ __device__ __forceinline__ void ple_dilated_conv_lanes_impl(
     }
 }
 
+// Each thread convolves four channels over `PLE_CONV_ROWS` rows of a prompt chunk. It only reads
+// the history, which `ple_dilated_conv_commit` advances afterwards; `out` must not alias `x`.
 template <typename T>
 __device__ __forceinline__ void ple_dilated_conv_prefill_impl(
-    T* out, float* state, const T* x, const float* weight, const int* meta,
+    T* out, const float* state, const T* x, const float* weight, const int* meta,
     int channels, int kernel, int dilation) {
     await_predecessor();
-    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
-    if (ch >= channels) {
-        return;
-    }
+    const int quads = channels >> 2;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int q = idx % quads;
+    const int row0 = idx / quads * PLE_CONV_ROWS;
     const int active_rows = meta[1];
-    const int state_offset = meta[2];
     const int hist = (kernel - 1) * dilation;
-    if (active_rows <= 0 || hist > MAX_PLE_HIST) {
+    if (row0 >= active_rows || kernel > MAX_PLE_TAPS) {
         return;
     }
-    float* past = state + (static_cast<int64_t>(state_offset) * channels + ch) * hist;
-    const float* w = weight + static_cast<int64_t>(ch) * kernel;
-    float hbuf[MAX_PLE_HIST];
-    for (int h = 0; h < hist; ++h) {
-        hbuf[h] = past[h];
-    }
-    for (int t = 0; t < active_rows; ++t) {
-        const float cur = load_act(x[static_cast<int64_t>(t) * channels + ch]);
-        float sum = 0.0f;
-        for (int k = 0; k < kernel - 1; ++k) {
-            sum += hbuf[k * dilation] * w[k];
-        }
-        sum += cur * w[kernel - 1];
-        store_act(out + static_cast<int64_t>(t) * channels + ch, silu_f(sum));
-        for (int h = 0; h < hist - 1; ++h) {
-            hbuf[h] = hbuf[h + 1];
-        }
-        if (hist > 0) {
-            hbuf[hist - 1] = cur;
+    const float* past = state + (static_cast<int64_t>(meta[2]) * channels + q * 4) * hist;
+    const float* w = weight + static_cast<int64_t>(q) * 4 * kernel;
+    float4 taps[MAX_PLE_TAPS];
+#pragma unroll
+    for (int k = 0; k < MAX_PLE_TAPS; ++k) {
+        if (k < kernel) {
+            taps[k] = make_float4(w[k], w[kernel + k], w[2 * kernel + k], w[3 * kernel + k]);
         }
     }
+    for (int row = row0; row < row0 + PLE_CONV_ROWS && row < active_rows; ++row) {
+        float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (int k = 0; k < MAX_PLE_TAPS; ++k) {
+            if (k >= kernel) {
+                break;
+            }
+            const int source = row - hist + k * dilation;
+            float4 v;
+            if (source >= 0) {
+                v = load_quad(x, static_cast<int64_t>(source) * quads + q);
+            } else {
+                const float* h = past + source + hist;
+                v = make_float4(h[0], h[hist], h[2 * hist], h[3 * hist]);
+            }
+            sum = make_float4(sum.x + v.x * taps[k].x, sum.y + v.y * taps[k].y,
+                              sum.z + v.z * taps[k].z, sum.w + v.w * taps[k].w);
+        }
+        store_quad(out, static_cast<int64_t>(row) * quads + q,
+                   make_float4(silu_f(sum.x), silu_f(sum.y), silu_f(sum.z), silu_f(sum.w)));
+    }
+}
+
+// Advance the history past the active rows of a prompt chunk. One thread owns a channel and reads
+// its new history before it writes any of it.
+template <typename T>
+__device__ __forceinline__ void ple_dilated_conv_commit_impl(
+    float* state, const T* x, const int* meta, int channels, int hist) {
+    await_predecessor();
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    const int rows = meta[1];
+    if (ch >= channels || rows <= 0 || hist > MAX_PLE_HIST) {
+        return;
+    }
+    float* past = state + (static_cast<int64_t>(meta[2]) * channels + ch) * hist;
+    float next[MAX_PLE_HIST];
     for (int h = 0; h < hist; ++h) {
-        past[h] = hbuf[h];
+        const int row = rows - hist + h;
+        next[h] = row >= 0 ? load_act(x[static_cast<int64_t>(row) * channels + ch])
+                           : past[row + hist];
+    }
+    for (int h = 0; h < hist; ++h) {
+        past[h] = next[h];
     }
 }
 
@@ -230,15 +262,25 @@ __global__ void ple_dilated_conv_lanes_bf16(
 }
 
 __global__ void ple_dilated_conv_prefill(
-    float* out, float* state, const float* x, const float* weight, const int* meta,
+    float* out, const float* state, const float* x, const float* weight, const int* meta,
     int channels, int kernel, int dilation) {
     ple_dilated_conv_prefill_impl(out, state, x, weight, meta, channels, kernel, dilation);
 }
 
 __global__ void ple_dilated_conv_prefill_bf16(
-    uint16_t* out, float* state, const uint16_t* x, const float* weight, const int* meta,
+    uint16_t* out, const float* state, const uint16_t* x, const float* weight, const int* meta,
     int channels, int kernel, int dilation) {
     ple_dilated_conv_prefill_impl(out, state, x, weight, meta, channels, kernel, dilation);
+}
+
+__global__ void ple_dilated_conv_commit(
+    float* state, const float* x, const int* meta, int channels, int hist) {
+    ple_dilated_conv_commit_impl(state, x, meta, channels, hist);
+}
+
+__global__ void ple_dilated_conv_commit_bf16(
+    float* state, const uint16_t* x, const int* meta, int channels, int hist) {
+    ple_dilated_conv_commit_impl(state, x, meta, channels, hist);
 }
 
 __global__ void ple_gather_fp8(

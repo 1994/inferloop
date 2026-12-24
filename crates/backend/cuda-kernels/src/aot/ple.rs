@@ -1,7 +1,7 @@
 //! Device-bound launcher for standalone PLE kernels (`ple_gate`, `ple_dilated_conv_*`,
 //! `ple_gather_*`) backed by the shared `hyper-ops` PTX module.
 use super::runtime::Argument;
-use super::stream_residual::{THREADS, entry, grid, idx, record, row_threads};
+use super::stream_residual::{THREADS, VEC4, entry, grid, idx, record, row_threads};
 use crate::contract::buffer::{Buffer, FloatBuffer};
 use crate::contract::ple::{
     DilatedConvPlan, MAX_PLE_CONV_HISTORY, PleGatherFormat, PleGatherPlan, PleOps,
@@ -16,6 +16,11 @@ const GGML_BLOCK_ELEMS: usize = 32;
 const GGML_Q8_0_BLOCK_BYTES: usize = 34;
 /// Bytes per GGML `IQ4_NL` block (`f16` scale + 16 packed nibble bytes).
 const GGML_IQ4_NL_BLOCK_BYTES: usize = 18;
+
+/// Rows one thread of the prompt convolution covers (`PLE_CONV_ROWS` in `ple.cuh`).
+const PLE_CONV_ROWS: usize = 8;
+/// Most taps the prompt convolution holds in registers (`MAX_PLE_TAPS` in `ple.cuh`).
+const MAX_PLE_TAPS: usize = 8;
 
 /// Metadata fields of a prompt chunk that names a state boundary:
 /// `[base, rows, state offset, boundary rows]`.
@@ -155,13 +160,21 @@ impl PleOps for FatbinPle {
         let hist = kernel.saturating_sub(1) * dilation;
         if hist == 0
             || hist > MAX_PLE_CONV_HISTORY
+            || kernel > MAX_PLE_TAPS
+            || !channels.is_multiple_of(VEC4)
             || out.len() != x.len()
+            || out.address() == x.address()
             || !x.len().is_multiple_of(channels)
             || weight.len() != channels * kernel
             || state.len() < channels * hist
         {
             return Err(Error::invalid("ple_dilated_conv_prefill operands disagree"));
         }
+        let rows = x.len() / channels;
+        let commit = entry(
+            ["ple_dilated_conv_commit", "ple_dilated_conv_commit_bf16"],
+            &[x],
+        )?;
         let entry = entry(
             ["ple_dilated_conv_prefill", "ple_dilated_conv_prefill_bf16"],
             &[out, x],
@@ -175,7 +188,10 @@ impl PleOps for FatbinPle {
             self.ordinal,
             recording,
             entry,
-            grid(channels, THREADS as usize)?,
+            grid(
+                rows.div_ceil(PLE_CONV_ROWS) * (channels / VEC4),
+                THREADS as usize,
+            )?,
             THREADS,
             vec![
                 Argument::Address(out.address()),
@@ -186,6 +202,20 @@ impl PleOps for FatbinPle {
                 Argument::I32(idx(channels)?),
                 Argument::I32(idx(kernel)?),
                 Argument::I32(idx(dilation)?),
+            ],
+        )?;
+        record(
+            self.ordinal,
+            recording,
+            commit,
+            grid(channels, THREADS as usize)?,
+            THREADS,
+            vec![
+                Argument::buffer(state),
+                Argument::Address(x.address()),
+                Argument::buffer(metadata),
+                Argument::I32(idx(channels)?),
+                Argument::I32(idx(hist)?),
             ],
         )
     }

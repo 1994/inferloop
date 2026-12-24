@@ -172,6 +172,9 @@ fn verify_conv_ckpt(
 }
 
 fn verify_conv_prefill(device: &Device, channels: usize, w_dev: &Allocation<f32>, w_host: &[f32]) {
+    // More rows than one thread covers, a skipped first row and one row past the active count.
+    const LANES: usize = 20;
+    const ACTIVE: usize = LANES - 1;
     let rec_family = &kernels(0).recurrent;
     let h_devs = verify_conv_ckpt(device, channels, w_dev, w_host);
     let mut ref_hist = [
@@ -179,13 +182,20 @@ fn verify_conv_prefill(device: &Device, channels: usize, w_dev: &Allocation<f32>
         device.read(&h_devs[1]).expect("h1"),
         device.read(&h_devs[2]).expect("h2"),
     ];
-    let lanes = 4usize;
+    let lanes = LANES;
     let x_pref: Vec<f32> = (0..lanes * channels)
-        .map(|i| idx_f32(i).mul_add(0.04, -0.3))
+        .map(|i| idx_f32(i % 97).mul_add(0.04, -0.3))
         .collect();
     let x_pref_dev = device.upload(x_pref.clone()).expect("xp");
     let out_pref = device.zeros::<f32>(lanes * channels).expect("op");
-    let meta_pref = device.upload(vec![0i32, 3, -1, 0]).expect("mp");
+    let meta_pref = device
+        .upload(vec![
+            0i32,
+            i32::try_from(ACTIVE).expect("active rows"),
+            -1,
+            0,
+        ])
+        .expect("mp");
     run_graph(device, |rec| {
         rec_family.conv(
             rec,
@@ -202,7 +212,7 @@ fn verify_conv_prefill(device: &Device, channels: usize, w_dev: &Allocation<f32>
     })
     .expect("conv_prefill");
     let mut ref_pref = vec![0.0f32; lanes * channels];
-    for lane in 1..3 {
+    for lane in 1..ACTIVE {
         let row_out = scalar_conv_step(
             &mut ref_hist,
             &x_pref[lane * channels..(lane + 1) * channels],

@@ -295,6 +295,30 @@ __device__ __forceinline__ void hc_gated_rms_norm_sigmoid_impl(
     T* out, const T* x, const float* w, const T* z, int rows, int heads, int head_dim,
     float eps) {
     await_predecessor();
+    if ((head_dim & 3) == 0 && head_dim <= WARP * 4) {
+        // One warp holds a whole head in registers.
+        const int vecs = head_dim >> 2;
+        const int lane = threadIdx.x % WARP;
+        const int head = blockIdx.x * (blockDim.x / WARP) + threadIdx.x / WARP;
+        if (head >= rows * heads) {
+            return;
+        }
+        const int64_t at = static_cast<int64_t>(head) * vecs + lane;
+        const bool live = lane < vecs;
+        const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const float4 v = live ? load_quad(x, at) : zero;
+        const float4 zv = live ? load_quad(z, at) : zero;
+        const float total = warp_sum(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w);
+        const float scale = rsqrtf(total / static_cast<float>(head_dim) + eps);
+        if (live) {
+            const float4 g = reinterpret_cast<const float4*>(w)[lane];
+            store_quad(out, at, make_float4(((v.x * scale) * g.x) * sigmoid_f(zv.x),
+                                            ((v.y * scale) * g.y) * sigmoid_f(zv.y),
+                                            ((v.z * scale) * g.z) * sigmoid_f(zv.z),
+                                            ((v.w * scale) * g.w) * sigmoid_f(zv.w)));
+        }
+        return;
+    }
     __shared__ float shared[MAX_WARPS];
     const int group = blockIdx.x;
     if (group >= rows * heads) {

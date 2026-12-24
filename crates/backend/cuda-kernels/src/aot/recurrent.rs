@@ -29,6 +29,10 @@ const RECURRENT_CHUNK_FATBIN: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/recurrent-chunk.fatbin"));
 const CONV_TAPS: usize = 4;
 const CONV_THREADS: u32 = 128;
+/// Rows one thread of the prompt convolution covers (`CONV_FWD_ROWS` in `state_io.cuh`).
+const CONV_FWD_ROWS: usize = 8;
+/// Channels one thread of the prompt convolution covers.
+const CONV_FWD_CHANNELS: usize = 4;
 const WARP_THREADS: u32 = 32;
 const CHUNK_PREPARE_THREADS: u32 = 128;
 /// BF16 columns the chunk kernels load at once; `dim` is a multiple.
@@ -241,6 +245,20 @@ pub struct FatbinRecurrent {
     ordinal: usize,
 }
 
+/// Blocks of the prompt convolution over `lanes` rows of `channels`.
+fn conv_forward_grid(lanes: usize, channels: usize) -> Result<(u32, u32, u32)> {
+    if !channels.is_multiple_of(CONV_FWD_CHANNELS) {
+        return Err(Error::invalid(
+            "prompt convolution channels must be a multiple of four",
+        ));
+    }
+    Ok((
+        u32_of(lanes.div_ceil(CONV_FWD_ROWS))?,
+        u32_of((channels / CONV_FWD_CHANNELS).div_ceil(CONV_THREADS as usize))?,
+        1,
+    ))
+}
+
 impl FatbinRecurrent {
     /// Build the recurrent family wrapper for `ordinal`.
     #[must_use]
@@ -370,7 +388,7 @@ impl FatbinRecurrent {
         record_3d(
             recording,
             &fwd,
-            (u32_of(lanes)?, c_blocks, 1),
+            conv_forward_grid(lanes, channels)?,
             CONV_THREADS,
             false,
             vec![
@@ -1663,7 +1681,7 @@ impl FatbinRecurrent {
         record_3d(
             recording,
             &fwd,
-            (u32_of(lanes)?, c_blocks, 1),
+            conv_forward_grid(lanes, channels)?,
             CONV_THREADS,
             false,
             vec![
