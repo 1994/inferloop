@@ -1,4 +1,4 @@
-use super::{SelectedBackend, Selection, SpeculativeTokens, speculation};
+use super::{QuantizeProjections, SelectedBackend, Selection, SpeculativeTokens, speculation};
 use crate::constants::DEFAULT_KV_PAGE_TOKENS;
 use crate::constants::DEFAULT_STAGING_MIB;
 use crate::constants::MIB;
@@ -34,6 +34,11 @@ pub fn load(path: &Path, memory_bytes: u64, selection: &Selection) -> Result<Sel
     if selection.draft_model.is_some() {
         return Err(Error::unsupported(
             "a separate draft model requires the CUDA resident backend",
+        ));
+    }
+    if selection.quantize_projections != QuantizeProjections::Off {
+        return Err(Error::unsupported(
+            "--quantize-projections requires the CUDA backend",
         ));
     }
     let mut package =

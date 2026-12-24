@@ -22,6 +22,7 @@ fn sample_cuda_selection() -> Selection {
         draft_model: None,
         attention_profile: None,
         kv_cache_dtype: None,
+        quantize_projections: super::super::QuantizeProjections::Off,
         gpu_memory_utilization: 0.9,
         autotune: true,
         device_timing: DeviceTimingMode::Off,

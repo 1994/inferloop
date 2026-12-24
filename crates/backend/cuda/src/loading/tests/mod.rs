@@ -88,6 +88,7 @@ mod pool_greedy_lifecycle;
 mod prefill_demand_model;
 #[cfg(feature = "cuda-tile")]
 mod prefill_width;
+mod projection_quantization;
 mod prompt_width_bucket;
 mod quant_reuse_model;
 mod shape_ab;
