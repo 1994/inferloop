@@ -174,8 +174,11 @@ impl Capture<'_> {
                 )?;
             }
             FusedRun::ScalePairSilu(run) => {
-                if self.arena.slot(run.silu_output).map_err(error)?
-                    == self.arena.slot(run.pair_output).map_err(error)?
+                // The launch reads `input` while other blocks write `pair_output`.
+                let pair = self.arena.slot(run.pair_output).map_err(error)?;
+                if self.arena.slot(run.silu_output).map_err(error)? == pair
+                    || (!self.weights.constants.contains_key(&run.input)
+                        && self.arena.slot(run.input).map_err(error)? == pair)
                     || (!self.weights.constants.contains_key(&run.second_input)
                         && self.arena.slot(run.silu_output).map_err(error)?
                             == self.arena.slot(run.second_input).map_err(error)?)

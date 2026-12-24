@@ -1791,6 +1791,7 @@ fn warm_delegated(
                 .find(|node| node.op == TensorOp::Linear && node.outputs.contains(&logits_id))
         })
         .and_then(|node| node.inputs.get(1).copied());
+    let wide = ActivationArena::wide_projections(graph);
     for (id, weight) in &weights.projections {
         if Some(*id) == logits_weight {
             continue;
@@ -1800,7 +1801,9 @@ fn warm_delegated(
         };
         let [rows, columns] = dense.shape();
         for &width in buckets {
-            let warmed = if bf16_out {
+            let warmed = if bf16_out && wide.contains(id) {
+                delegated.warm_bf16_f32(width, dense, rows, columns)
+            } else if bf16_out {
                 delegated.warm_bf16(width, dense, rows, columns)
             } else {
                 delegated.warm(width, dense, rows, columns)

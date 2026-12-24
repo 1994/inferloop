@@ -207,6 +207,18 @@ impl ActivationArena {
         wide
     }
 
+    /// Weights of the projections whose output stays F32 in a BF16 arena: the head and routers.
+    pub(super) fn wide_projections(graph: &DataflowGraph) -> BTreeSet<TensorId> {
+        let wide = Self::wide_tensors(graph);
+        graph
+            .nodes
+            .iter()
+            .filter(|node| node.op == TensorOp::Linear)
+            .filter(|node| node.outputs.iter().any(|id| wide.contains(id)))
+            .filter_map(|node| node.inputs.get(1).copied())
+            .collect()
+    }
+
     /// Slots after last-consumer reuse at `lanes` rows, with the tensor-to-slot mapping. The
     /// `single` tensor holds one row, and it and a BF16 arena's logits get slots nothing shares.
     fn planned_layout(
