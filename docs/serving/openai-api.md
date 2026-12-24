@@ -43,6 +43,7 @@
 - Chat / Completions：`data:` JSON chunk，以 `data: [DONE]` 结束；`stream_options.include_usage` 在终末 chunk 后追加 usage chunk。
 - Responses：typed SSE，每个事件带同名 `event:` 行与递增 `sequence_number`，没有 `[DONE]`；失败时先发 `error` 再发 `response.failed`。
 - 已发布的 id、index 与参数前缀不会回写。JSON 方言在名称确定后直接追加已扫描的参数字节；function 方言在每个参数闭合时追加对应 JSON 字段。content、reasoning 与每个调用的 arguments 分别拼接后与完整返回相同；usage 按引擎提交的 token 计数。
+- thinking 的取值依次来自请求的 `enable_thinking`、模型 profile、聊天模板。前两者都没有指定时不向模板传这个变量，由模板自己的默认决定；回复中的 reasoning 仍会与 content 分开。
 - 文本流式要求 byte-level decoder，否则分段解码与整体解码不一致，这类包请求 `stream=true` 返回 501。
 
 ## 19.5 Responses 子集
