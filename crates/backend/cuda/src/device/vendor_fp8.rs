@@ -59,7 +59,7 @@ const HEURISTIC_COUNT: usize = 8;
 const ALGO_WORDS: usize = 8;
 const HEURISTIC_RESERVED: usize = 4;
 const MATRIX_LAYOUTS: usize = 4;
-pub(crate) const GEMM_RANK: usize = 3;
+pub const GEMM_RANK: usize = 3;
 /// Device pointers of one GEMM: input, weight and output.
 const GEMM_OPERANDS: usize = 3;
 
