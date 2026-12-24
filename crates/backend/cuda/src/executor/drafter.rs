@@ -66,6 +66,14 @@ impl LoadedBlockDraft {
         self.0.bytes()
     }
 
+    /// The same draft reading the target's token embedding from `embedding`.
+    #[must_use]
+    pub fn with_embedding(&self, embedding: Allocation<bf16>) -> Self {
+        let mut weights = DraftWeights::clone(&self.0);
+        weights.embedding = embedding;
+        Self(Arc::new(weights))
+    }
+
     const fn weights(&self) -> &Arc<DraftWeights> {
         &self.0
     }
@@ -315,6 +323,17 @@ impl Drafter {
     /// Lease one block-draft ring cursor when a draft model is loaded and has a free ring.
     pub(super) fn acquire_cursor(&mut self) -> Option<DraftCursor> {
         self.model().and_then(Engine::acquire)
+    }
+
+    /// How the draft `loaded` carries runs beside the slot pool, before its engine exists.
+    pub(super) const fn pooling_of(loaded: &LoadedModel) -> DraftPooling {
+        if loaded.block_draft().is_some() {
+            BlockDraftStrategy::POOLING
+        } else if loaded.mtp_depth() > 0 {
+            MtpHeadStrategy::POOLING
+        } else {
+            NoDraftStrategy::POOLING
+        }
     }
 
     /// How this draft runs beside the slot pool; the pool policy that differs by draft

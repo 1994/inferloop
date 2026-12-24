@@ -51,11 +51,13 @@ pub struct Geometry {
 
 /// One dynamic two-tap convolution: the base kernel `[side * tap, channels]` and the
 /// projection producing its per-row group coefficients.
+#[derive(Clone)]
 pub struct Convolution {
     pub base: Allocation<f32>,
     pub projection: ProjectionWeight,
 }
 
+#[derive(Clone)]
 pub struct Layer {
     pub input_norm: Allocation<f32>,
     pub post_norm: Allocation<f32>,
@@ -73,6 +75,7 @@ pub struct Layer {
 }
 
 /// `AdjacentCausalInjection` bridge weights for `spine-draft` block-causal drafting.
+#[derive(Clone)]
 pub struct SpineWeights {
     pub codebook: Allocation<bf16>,
     pub readouts: Vec<ProjectionWeight>,
@@ -84,6 +87,7 @@ pub struct SpineWeights {
 }
 
 /// Selector and path-scoring weights for one speculative draft variant.
+#[derive(Clone)]
 pub enum DraftSelector {
     Block {
         selector: Box<ProjectionWeight>,
@@ -93,6 +97,7 @@ pub enum DraftSelector {
     Spine(Box<SpineWeights>),
 }
 
+#[derive(Clone)]
 pub struct DraftWeights {
     pub geometry: Geometry,
     pub layers: Vec<Layer>,

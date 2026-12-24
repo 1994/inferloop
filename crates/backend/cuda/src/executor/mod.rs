@@ -10,6 +10,7 @@ mod drafter;
 pub(crate) use drafter::LoadedBlockDraft;
 mod drafting;
 mod execution;
+mod hosted_embedding;
 mod owner;
 mod ragged;
 mod submission;
@@ -360,7 +361,7 @@ impl CudaExecutor {
         Self::with_roofline(loaded, state_budget, maximum_states, roofline)
     }
     fn with_roofline(
-        loaded: LoadedModel,
+        mut loaded: LoadedModel,
         state_budget: u64,
         maximum_states: usize,
         roofline_bound: Option<usize>,
@@ -379,6 +380,12 @@ impl CudaExecutor {
             // that request before it is submitted instead of quarantining the engine.
             media_prefill: false,
         };
+        let state_budget = hosted_embedding::fund_slots(
+            &mut loaded,
+            state_budget,
+            maximum_states,
+            roofline_bound,
+        )?;
         // Rings are sequence state the engine owns outright: fund them before admission.
         let (drafter, state_budget) =
             drafter::Drafter::from_loaded(&loaded, maximum_states, state_budget)?;
