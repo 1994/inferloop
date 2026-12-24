@@ -80,6 +80,47 @@ struct SparseQsaAlloc {
     query_heads: usize,
 }
 
+/// Element counts of one [`SparseQsaAlloc`].
+struct SparseQsaExtents {
+    queries: usize,
+    indices: usize,
+    partial_heads: usize,
+    partials: usize,
+}
+
+impl SparseQsaExtents {
+    fn new(rows: usize, query_heads: usize, topk_tokens: usize) -> Result<Self> {
+        let head_dim = catalog::HEAD_DIM_256;
+        let q_elems = rows
+            .checked_mul(query_heads)
+            .and_then(|n| n.checked_mul(head_dim))
+            .ok_or_else(|| Error::invalid("QSA Q scratch overflow"))?;
+        let idx_elems = rows
+            .checked_mul(topk_tokens + 1)
+            .ok_or_else(|| Error::invalid("QSA indices scratch overflow"))?;
+        let partial_heads = QSA_MAX_SPLITS
+            .checked_mul(rows)
+            .and_then(|n| n.checked_mul(query_heads))
+            .ok_or_else(|| Error::invalid("QSA partial LSE scratch overflow"))?;
+        let partials = partial_heads
+            .checked_mul(head_dim)
+            .ok_or_else(|| Error::invalid("QSA partial out scratch overflow"))?;
+        Ok(Self {
+            queries: q_elems,
+            indices: idx_elems,
+            partial_heads,
+            partials,
+        })
+    }
+
+    /// Device bytes of the allocation, whose request table holds one word per row.
+    const fn bytes(&self, rows: usize) -> usize {
+        self.queries * size_of::<bf16>()
+            + (self.indices + rows) * size_of::<i32>()
+            + (self.partials + self.partial_heads) * size_of::<f32>()
+    }
+}
+
 impl SparseQsaAlloc {
     fn new(
         device: &CudaDevice,
@@ -88,30 +129,15 @@ impl SparseQsaAlloc {
         topk_tokens: usize,
     ) -> Result<Self> {
         let runtime = device.runtime();
-        let head_dim = catalog::HEAD_DIM_256;
-        let max_splits = QSA_MAX_SPLITS;
-        let q_elems = rows
-            .checked_mul(query_heads)
-            .and_then(|n| n.checked_mul(head_dim))
-            .ok_or_else(|| Error::invalid("QSA Q scratch overflow"))?;
-        let idx_elems = rows
-            .checked_mul(topk_tokens + 1)
-            .ok_or_else(|| Error::invalid("QSA indices scratch overflow"))?;
-        let partial_heads = max_splits
-            .checked_mul(rows)
-            .and_then(|n| n.checked_mul(query_heads))
-            .ok_or_else(|| Error::invalid("QSA partial LSE scratch overflow"))?;
-        let partial_elems = partial_heads
-            .checked_mul(head_dim)
-            .ok_or_else(|| Error::invalid("QSA partial out scratch overflow"))?;
+        let extents = SparseQsaExtents::new(rows, query_heads, topk_tokens)?;
         Ok(Self {
-            q_bf16: runtime.zeros(q_elems)?,
-            indices: runtime.zeros(idx_elems)?,
+            q_bf16: runtime.zeros(extents.queries)?,
+            indices: runtime.zeros(extents.indices)?,
             token_to_req: runtime.zeros(rows)?,
-            partial_out: runtime.zeros(partial_elems)?,
-            partial_lse: runtime.zeros(partial_heads)?,
+            partial_out: runtime.zeros(extents.partials)?,
+            partial_lse: runtime.zeros(extents.partial_heads)?,
             topk_tokens,
-            max_splits,
+            max_splits: QSA_MAX_SPLITS,
             query_heads,
         })
     }
@@ -201,6 +227,30 @@ fn max_sparse_spec(graph: &DataflowGraph) -> Option<SparseSpec> {
         qsa_query_heads,
         qsa_topk_tokens,
     })
+}
+
+/// Device bytes of the sparse attention scratch of `graph` over `rows` concurrent rows, zero
+/// without a sparse node. Counts the `FlashInfer` partials whether or not the device runs them.
+/// # Errors
+/// Reports size overflow.
+pub(crate) fn sparse_scratch_bytes(graph: &DataflowGraph, rows: usize) -> Result<usize> {
+    let Some(spec) = max_sparse_spec(graph) else {
+        return Ok(0);
+    };
+    let rows = rows.max(1);
+    let selection = spec
+        .top_blocks
+        .checked_add(1)
+        .and_then(|words| words.checked_mul(rows))
+        .and_then(|words| words.checked_mul(size_of::<i32>()))
+        .ok_or_else(|| Error::invalid("sparse attention scratch overflow"))?;
+    if spec.qsa_query_heads == 0 {
+        return Ok(selection);
+    }
+    SparseQsaExtents::new(rows, spec.qsa_query_heads, spec.qsa_topk_tokens)?
+        .bytes(rows)
+        .checked_add(selection)
+        .ok_or_else(|| Error::invalid("sparse attention scratch overflow"))
 }
 
 pub struct Workspace {
