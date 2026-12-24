@@ -17,7 +17,6 @@ mod capture;
 mod capture_checkpoint;
 #[cfg(feature = "cuda-tile")]
 mod capture_rope_cell;
-#[cfg(all(test, feature = "cuda-tile"))]
 mod capture_sparse_attention;
 #[cfg(feature = "cuda-tile")]
 mod capture_state_cell;

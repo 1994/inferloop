@@ -8,13 +8,13 @@ use crate::resident::{
     buffers::{buffer, kv_cache},
     capture::sparse_attention::sparse_plan,
     capture::{Capture, CaptureMode, error},
-    narrow_kv::{NarrowCaches, NarrowState},
+    narrow_kv::NarrowCaches,
     shaped::StateTensor,
 };
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{
-    AppendBf16Buffers, AppendBuffers, Attention, Bf16, Buffer, KvCache, LanesAppendPlan, Recording,
-    SparseAttentionBuffers,
+    AppendBf16Buffers, AppendBuffers, Bf16, Buffer, KvCache, LanesAppendPlan, Recording,
+    SparseAttentionBuffers, Width,
 };
 use infer_ir::{TensorNode, TensorOp};
 
@@ -35,7 +35,7 @@ pub(in crate::resident) struct SharedIndex {
 }
 
 /// The rows, slot by slot, that launch `part` of equally sized launches reads.
-fn part_of<T: Copy>(rows: Buffer<'_, T>, part: usize, parts: usize) -> Result<Buffer<'_, T>> {
+fn part_of<T: Width>(rows: Buffer<'_, T>, part: usize, parts: usize) -> Result<Buffer<'_, T>> {
     let len = rows.len() / parts;
     rows.slice(part * len..(part + 1) * len).map_err(error)
 }
