@@ -1,7 +1,7 @@
 //! Per-program activation quantization buffers, retained as long as captured graphs.
 mod preparation;
 mod vendor_fp4;
-pub use vendor_fp4::{MlpExtents, MlpScales};
+pub use vendor_fp4::{MlpExtents, MlpScales, scale_tile_bytes};
 
 use super::super::buffers::{RowMajor, buffer};
 use super::super::capture::error as capture_error;

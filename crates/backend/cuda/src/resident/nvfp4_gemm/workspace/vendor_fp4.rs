@@ -6,11 +6,14 @@ use crate::device::vendor_fp8::nvfp4::{
 };
 use crate::kernel_source::runtime::{Allocation, bf16, f8e4m3fn};
 use crate::mlp::ProjectionWeight;
+use crate::resident::ProgramWeights;
 use crate::resident::arena::SlotMemory;
 use crate::resident::buffers::RowMajor;
 use crate::resident::capture::error;
-use infer_core::Result;
+use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{Buffer, Kernels, Recording};
+use infer_ir::{DataflowGraph, TensorOp};
+use std::collections::BTreeMap;
 
 /// Extents of one gated MLP over `rows` token rows.
 #[derive(Clone, Copy, Debug)]
@@ -28,11 +31,43 @@ pub struct MlpScales {
     pub down: f32,
 }
 
+/// Bytes of the scale tiles a workspace holds for graphs of at most `rows` rows.
+/// # Errors
+/// Fails when a projection's tensor is missing or an extent overflows.
+pub fn scale_tile_bytes(
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+    rows: usize,
+) -> Result<u64> {
+    if !weights.attention_profile.is_bf16() {
+        return Ok(0);
+    }
+    let extents = graph
+        .tensors
+        .iter()
+        .map(|tensor| Ok((tensor.id, tensor.elements()?)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    let extent = |id| {
+        extents
+            .get(id)
+            .copied()
+            .ok_or_else(|| Error::invariant("projection tensor budget"))
+    };
+    let mut widest = 0;
+    for node in &graph.nodes {
+        if node.op == TensorOp::Linear && weights.input_scales.contains_key(&node.inputs[1]) {
+            let shape = [rows, extent(&node.outputs[0])?, extent(&node.inputs[0])?];
+            widest = widest.max(tiled_bytes(shape).unwrap_or_default());
+        }
+    }
+    u64::try_from(widest).map_err(|_| Error::invalid("FP4 scale tile budget"))
+}
+
 impl Workspace {
     /// Whether the library runs every projection of a gated MLP. Asks it for the algorithms and
     /// reserves the scale tiles, so it must run before capture.
     /// # Errors
-    /// Fails when the library rejects a descriptor or the tiles cannot be allocated.
+    /// Fails when the tiles cannot be allocated.
     pub(crate) fn prepare_library_mlp(
         &mut self,
         device: &CudaDevice,
@@ -49,12 +84,19 @@ impl Workspace {
             return Ok(false);
         }
         let (wide, down) = ([rows, hidden, columns], [rows, outputs, hidden]);
-        if !self.vendor_fp4.prepare(wide, ProductType::Bf16)?
-            || !self.vendor_fp4.prepare(down, ProductType::F32)?
+        if !self.vendor_fp4.prepare(wide, ProductType::Bf16)
+            || !self.vendor_fp4.prepare(down, ProductType::F32)
         {
             return Ok(false);
         }
-        let need = tiled_bytes(wide).max(tiled_bytes(down)).unwrap_or_default();
+        // Every captured graph keeps the tiles it recorded, so size them once for the widest one.
+        let widest = self
+            .buffers
+            .keys()
+            .fold(rows, |widest, &(rows, _)| widest.max(rows));
+        let need = tiled_bytes([widest, hidden, columns])
+            .max(tiled_bytes([widest, outputs, hidden]))
+            .unwrap_or_default();
         if self
             .fp4_scale_tiles
             .as_ref()

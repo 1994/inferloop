@@ -88,7 +88,7 @@ fn check(device: &CudaDevice, extents: [usize; 3], kind: ProductType) -> TestRes
     let half = runtime.zeros::<bf16>(m * n)?;
     let mut support = Support::new(&vendor_fp8::Support::new_with(device, true));
     assert!(
-        support.prepare(extents, kind)?,
+        support.prepare(extents, kind),
         "library algorithm for {extents:?}"
     );
     let graph = device.tile().capture(|scope| {

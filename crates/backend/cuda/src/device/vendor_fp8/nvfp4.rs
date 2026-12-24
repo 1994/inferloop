@@ -14,6 +14,7 @@ use infer_core::{Error, ErrorCode, Result};
 use infer_cuda_kernels::contract::{
     Bf16, Buffer, Foreign, Fp4Pair, Fp4ScalePlan, Fp8, Kernels, Owner, Recording,
 };
+use infer_ir::DType;
 use std::{collections::BTreeMap, ffi::c_void, ptr::null_mut, sync::Arc};
 
 /// CUDA 13 `library_types.h`: BF16.
@@ -28,7 +29,7 @@ const CODES_PER_BYTE: usize = 2;
 /// launch sets the real addresses.
 const QUERY_SCALES: u64 = ALIGNMENT as u64;
 /// Byte alignment the library's plans assume of every operand, including the product.
-pub(crate) const PRODUCT_ALIGNMENT: usize = ALIGNMENT as usize;
+pub const PRODUCT_ALIGNMENT: usize = ALIGNMENT as usize;
 
 /// Element type a projection writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -122,35 +123,36 @@ pub struct Support {
 impl Support {
     pub(crate) fn new(shared: &super::Support) -> Self {
         Self {
-            context: shared.context.clone(),
+            context: shared.context.clone().filter(|context| {
+                let target = context.device.target();
+                target.supports_compute(DType::Fp4E2M1)
+            }),
             plans: BTreeMap::new(),
             kernels: Arc::clone(&shared.kernels),
         }
     }
 
-    /// Whether the library runs `[m, n, k]` with this product type, asking it on first use.
-    /// # Errors
-    /// Fails when the library rejects a descriptor or its handle lock is poisoned.
-    pub(crate) fn prepare(
-        &mut self,
-        extents: [usize; GEMM_RANK],
-        product: ProductType,
-    ) -> Result<bool> {
+    /// Whether the library runs `[m, n, k]` with this product type, asking it on first use. A
+    /// library too old for FP4 descriptors rejects them, which counts as no.
+    pub(crate) fn prepare(&mut self, extents: [usize; GEMM_RANK], product: ProductType) -> bool {
         let Some(context) = &self.context else {
-            return Ok(false);
+            return false;
         };
         let [m, n, k] = extents;
         if m == 0 || n == 0 || k == 0 || tiled_bytes(extents).is_none() {
-            return Ok(false);
+            return false;
         }
         let key = (Shape { m, n, k }, product);
         if let Some(plan) = self.plans.get(&key) {
-            return Ok(plan.is_some());
+            return plan.is_some();
         }
-        let plan = algorithm(context, key)?;
+        let plan = algorithm(context, key).unwrap_or_else(|error| {
+            tracing::warn!(target: "infer::cuda", %error, "cuBLASLt rejected an FP4 projection");
+            None
+        });
         let offered = plan.is_some();
         self.plans.insert(key, plan);
-        Ok(offered)
+        offered
     }
 
     /// Record a prepared shape; `false` records nothing.

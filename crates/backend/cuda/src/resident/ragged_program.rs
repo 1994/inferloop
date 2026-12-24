@@ -13,7 +13,7 @@ use super::buffers::{RowMajor, buffer};
 use super::capture::{Capture, CaptureMode, error};
 use super::narrow_kv::{NarrowCaches, NarrowElement};
 use super::norm_rope;
-use super::nvfp4_gemm::{self, QuantPairPlan};
+use super::nvfp4_gemm::{self, QuantPairPlan, scale_tile_bytes};
 use super::planning::prompt_scratch::Partials;
 use super::prefill_projection::{self, DensePlan, MlpPlan, record_fused_norm};
 use super::program::{ActivationQuantization, ProgramWeights};
@@ -1901,6 +1901,7 @@ impl RaggedProgram {
             descriptors,
             bucket_headroom,
             readout_headroom,
+            scale_tile_bytes(graph, weights, layout.max_bucket)?,
             RAGGED_WORKSPACE_RESERVE_BYTES,
         ]
         .into_iter()
