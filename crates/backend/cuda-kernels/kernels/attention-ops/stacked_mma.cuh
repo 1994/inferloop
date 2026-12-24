@@ -109,6 +109,9 @@ template <int DIM, int FMT>
 struct NarrowWords {
     static constexpr int VALUES = FMT == FMT_NVFP4 && DIM >= 256 ? 32 : 16;
     static constexpr int CHUNKS = VALUES / STACKED_CHUNK;
+    // Loads a thread keeps in flight per cache. A second one
+    // spills NVFP4 at d128, whose entries are held to 128 registers.
+    static constexpr int IN_FLIGHT = FMT == FMT_NVFP4 && DIM < 256 ? 1 : 2;
     uint32_t codes[4];
     uint32_t scales;
 
@@ -169,9 +172,6 @@ struct NarrowWords {
     }
 };
 
-// Loads a thread keeps in flight per cache while staging a narrow tile.
-constexpr int STACKED_LOADS = 2;
-
 // Stage K and V rows `[t0, t0 + KEYS)` of `kv_head` into stage buffers as BF16; keys outside
 // `[k_lo, k_hi]` are zero-filled so masked weights never multiply stale values. BF16 pages copy
 // asynchronously; FP8 and NVFP4 pages decode through registers (both convert to BF16 exactly)
@@ -205,13 +205,14 @@ __device__ __forceinline__ void stacked_stage(
         }
     } else {
         using Words = NarrowWords<DIM, FMT>;
+        constexpr int LOADS = Words::IN_FLIGHT;
         constexpr int PER_ROW = DIM / Words::VALUES;
         constexpr int ITEMS = S::KEYS * PER_ROW;
-        for (int idx = static_cast<int>(threadIdx.x); idx < ITEMS; idx += threads * STACKED_LOADS) {
-            Words k_words[STACKED_LOADS];
-            Words v_words[STACKED_LOADS];
+        for (int idx = static_cast<int>(threadIdx.x); idx < ITEMS; idx += threads * LOADS) {
+            Words k_words[LOADS];
+            Words v_words[LOADS];
             #pragma unroll
-            for (int n = 0; n < STACKED_LOADS; ++n) {
+            for (int n = 0; n < LOADS; ++n) {
                 const int item = idx + n * threads;
                 const int t = item / PER_ROW;
                 if (item < ITEMS && t0 + t >= k_lo && t0 + t <= k_hi) {
@@ -225,7 +226,7 @@ __device__ __forceinline__ void stacked_stage(
                 }
             }
             #pragma unroll
-            for (int n = 0; n < STACKED_LOADS; ++n) {
+            for (int n = 0; n < LOADS; ++n) {
                 const int item = idx + n * threads;
                 if (item < ITEMS) {
                     const int at = item / PER_ROW * S::STRIDE + item % PER_ROW * Words::VALUES;
