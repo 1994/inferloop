@@ -6,7 +6,8 @@ use infer_ir::{
 
 /// Append the draft's fused tap feature to a lowered decoder graph.
 ///
-/// `x_L` is the stream layer `L` hands to its successor (see [`tap_input`]), and `W_i` is the `i`-th `[hidden, hidden]`
+/// `x_L` is the stream layer `L` hands to its successor: its residual sum, or for parallel streams what the next learned
+/// mixer makes of them, and `W_i` is the `i`-th `[hidden, hidden]`
 /// column block of the draft's fusion projection, bound to [`tap_projection_slot`]. The appended
 /// nodes compute `Σ_i W_i · x_{taps[i]}`, which is the draft's `fc(concat(x_taps))` without
 /// materializing the concatenation: only one running sum stays alive across the graph instead of
