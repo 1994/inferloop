@@ -2914,8 +2914,8 @@ impl BatchGraph {
             &self.profile
         };
         if sources.iter().all(Option::is_none) && profile.is_none() {
-            // The host reads nothing, but a draft on the device reads every chunk's features.
-            match self.readout.as_ref().filter(|_| self.features.is_some()) {
+            // The host reads nothing, but a draft on the device reads every chunk's widened rows.
+            match self.readout.as_ref() {
                 Some(widen) => {
                     device.tile().submit(graph)?;
                     device.tile().run(widen.launch()).await?;
