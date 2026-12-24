@@ -43,8 +43,8 @@ impl LoadedModel {
             .map_or(Ok(0), |draft| draft.fixed_bytes(rings))
     }
 
-    /// Move the token embedding, which the drafts share, to host RAM and return its size, the device
-    /// bytes that freed. Call before any graph captures its address.
+    /// Move the token embedding, which the drafts share, to host RAM and return the device bytes that
+    /// freed: none while a program built earlier still holds the device copy.
     /// # Errors
     /// Fails without a movable table, when the host cannot page-lock it, or on device failures;
     /// the model then still reads the device copy.
@@ -52,7 +52,7 @@ impl LoadedModel {
         let table = self
             .movable_embedding()
             .ok_or_else(|| Error::invalid("the model has no movable token embedding"))?;
-        let freed = table_bytes(table);
+        let (bytes, device_copy) = (table_bytes(table), table.watch());
         let hosted = self.device.runtime().to_host(table)?;
         let shared = table.identity();
         let draft = self.draft.as_mut().map(|draft| &mut draft.weights);
@@ -70,7 +70,7 @@ impl LoadedModel {
             .take()
             .map(|draft| draft.with_embedding(hosted));
         self.draft_quote = self.block_draft.as_ref().map(LoadedBlockDraft::quote);
-        Ok(freed)
+        Ok(if device_copy.is_live() { 0 } else { bytes })
     }
 }
 

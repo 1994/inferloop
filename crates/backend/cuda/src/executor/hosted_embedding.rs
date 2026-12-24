@@ -5,7 +5,7 @@
 //! several resident sequences.
 use super::drafter::Drafter;
 use super::execution::{pooled_envelope, widest_funded};
-use super::state::physical_available;
+use super::state::physical_after_release;
 use crate::constants::MAX_POOL_SLOTS;
 use crate::loading::LoadedModel;
 use infer_core::{ErrorCode, Result};
@@ -29,9 +29,9 @@ pub(super) fn fund_slots(
     let wanted = pooling
         .pool_roofline(roofline)
         .map_or(maximum, |bound| bound.min(maximum));
-    let physical = physical_available(loaded)?;
     let funded = |extra: u64| {
-        let funding = (budget.saturating_add(extra), physical.saturating_add(extra));
+        let physical = physical_after_release(loaded, extra)?;
+        let funding = (budget.saturating_add(extra), physical);
         funded_slots(loaded, funding, maximum_states).map(|slots| slots.min(wanted))
     };
     let slots = funded(0)?;

@@ -839,8 +839,16 @@ pub(super) fn private_funding(
 /// # Errors
 /// Returns the driver's failure to report it.
 pub(super) fn physical_available(loaded: &LoadedModel) -> Result<u64> {
+    physical_after_release(loaded, 0)
+}
+
+/// [`physical_available`] once `released` more device bytes are free.
+/// # Errors
+/// Returns the driver's failure to report it.
+pub(super) fn physical_after_release(loaded: &LoadedModel, released: u64) -> Result<u64> {
     Ok(loaded
         .device()
         .allocatable_memory_bytes()?
+        .saturating_add(released)
         .saturating_sub(loaded.profile().device_headroom_bytes()))
 }
