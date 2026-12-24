@@ -1,6 +1,6 @@
 //! Capture-time split-KV planning and reusable scratch, independent of model identity.
 
-use crate::constants::KV_BLOCK_TOKENS;
+use crate::constants::{F32_BYTES, KV_BLOCK_TOKENS};
 use crate::device::{CudaDevice, DeviceProfile};
 use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::resident::attention_lowering::Prepared;
@@ -96,8 +96,9 @@ impl SparseQsaExtents {
             .checked_mul(query_heads)
             .and_then(|n| n.checked_mul(head_dim))
             .ok_or_else(|| Error::invalid("QSA Q scratch overflow"))?;
-        let idx_elems = rows
-            .checked_mul(topk_tokens + 1)
+        let idx_elems = topk_tokens
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(rows))
             .ok_or_else(|| Error::invalid("QSA indices scratch overflow"))?;
         let partial_heads = qsa_partial_rows(multiprocessors, rows, spec.qsa_kv_heads)
             .checked_mul(query_heads)
@@ -113,11 +114,16 @@ impl SparseQsaExtents {
         })
     }
 
-    /// Device bytes of the allocation, whose request table holds one word per row.
-    const fn bytes(&self, rows: usize) -> usize {
-        self.queries * size_of::<bf16>()
-            + (self.indices + rows) * size_of::<i32>()
-            + (self.partials + self.partial_heads) * size_of::<f32>()
+    /// Device bytes of the allocation, whose request table holds one word per row, or `None` on
+    /// overflow.
+    fn bytes(&self, rows: usize) -> Option<usize> {
+        let queries = self.queries.checked_mul(size_of::<bf16>())?;
+        let words = self
+            .indices
+            .checked_add(rows)?
+            .checked_add(self.partials)?
+            .checked_add(self.partial_heads)?;
+        words.checked_mul(F32_BYTES)?.checked_add(queries)
     }
 }
 
@@ -214,7 +220,8 @@ fn max_sparse_spec(graph: &DataflowGraph) -> Option<SparseSpec> {
         if head_dim == catalog::HEAD_DIM_256 && node_top > 0 {
             qsa_query_heads = qsa_query_heads.max(query_heads);
             qsa_kv_heads = qsa_kv_heads.min(kv_heads);
-            qsa_topk_tokens = qsa_topk_tokens.max(node_top * compress + compress);
+            qsa_topk_tokens =
+                qsa_topk_tokens.max(node_top.saturating_mul(compress).saturating_add(compress));
         }
     }
     (top_blocks > 0).then_some(SparseSpec {
@@ -251,7 +258,7 @@ pub fn sparse_scratch_bytes(
         .map_err(|_| Error::invalid("CUDA multiprocessor count"))?;
     SparseQsaExtents::new(rows, spec, multiprocessors)?
         .bytes(rows)
-        .checked_add(selection)
+        .and_then(|bytes| bytes.checked_add(selection))
         .ok_or_else(|| Error::invalid("sparse attention scratch overflow"))
 }
 

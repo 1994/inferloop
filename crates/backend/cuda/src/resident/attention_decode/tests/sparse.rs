@@ -8,7 +8,7 @@ use infer_ir::{DataflowGraph, SparseAttention, TensorNode, TensorOp};
 fn sparse_graph() -> Result<DataflowGraph> {
     let mut graph = DataflowGraph::default();
     graph.nodes.push(TensorNode {
-        id: OpId::new(0)?,
+        id: OpId::new(1)?,
         layer: Some(0),
         op: TensorOp::Attention {
             query_heads: 1,
