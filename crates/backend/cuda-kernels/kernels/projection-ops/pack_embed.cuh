@@ -81,33 +81,25 @@ extern "C" __global__ void proj_channel_scale(
     }
 }
 
-extern "C" __global__ void proj_swizzle_fp4_scales(
+// Tile `[rows, groups]` block scales for cuBLASLt: 128 rows by 4 groups to a tile, tiles in row
+// order. Rows past the end of the last tile are zero, as the library requires.
+extern "C" __global__ void proj_tile_fp4_scales(
     uint8_t* out,
-    const uint8_t* weight_scales,
-    const uint8_t* input_scales,
+    const uint8_t* scales,
     int rows,
-    int outputs,
     int groups
 ) {
-    const int r_blk = blockIdx.x;
-    const int g_blk = blockIdx.y;
-    const int weight_blocks = outputs / SWIZZLE_ROWS;
-    const int src_row_base = (r_blk < weight_blocks) ? (r_blk * SWIZZLE_ROWS)
-                                                     : ((r_blk - weight_blocks) * SWIZZLE_ROWS);
-    const uint8_t* src = (r_blk < weight_blocks) ? weight_scales : input_scales;
-    const int col_base = g_blk * SWIZZLE_GROUPS;
-    const int tid = threadIdx.x;
-    const int dst_row_stride = groups * SWIZZLE_ROWS;
-    const size_t tile_base =
-        static_cast<size_t>(r_blk) * dst_row_stride + static_cast<size_t>(g_blk) * 512;
-    for (int i = tid; i < 512; i += blockDim.x) {
-        const int a = i / 16;          // 0..32 (row within 32)
-        const int rem = i % 16;
-        const int b = rem / 4;         // 0..4 (group-of-32 block)
-        const int c = rem % 4;         // 0..4 (col in group tile)
-        const int src_row = src_row_base + b * 32 + a;
-        const int src_col = col_base + c;
-        out[tile_base + i] = src[static_cast<size_t>(src_row) * groups + src_col];
+    constexpr int TILE_BYTES = SWIZZLE_ROWS * SWIZZLE_GROUPS;
+    constexpr int STRIPE_ROWS = SWIZZLE_ROWS / SWIZZLE_GROUPS;
+    const size_t tile = static_cast<size_t>(blockIdx.x) * SWIZZLE_ROWS * groups
+        + static_cast<size_t>(blockIdx.y) * TILE_BYTES;
+    // A thread moves the four neighbouring groups of one row at once.
+    for (int i = threadIdx.x; i < TILE_BYTES / SWIZZLE_GROUPS; i += blockDim.x) {
+        const int stripe = i % SWIZZLE_GROUPS;
+        const int row = blockIdx.x * SWIZZLE_ROWS + stripe * STRIPE_ROWS + i / SWIZZLE_GROUPS;
+        const size_t from = static_cast<size_t>(row) * groups + blockIdx.y * SWIZZLE_GROUPS;
+        *reinterpret_cast<uint32_t*>(out + tile + i * SWIZZLE_GROUPS) =
+            row < rows ? *reinterpret_cast<const uint32_t*>(scales + from) : 0u;
     }
 }
 

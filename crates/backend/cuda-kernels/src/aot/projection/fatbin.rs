@@ -37,14 +37,14 @@ const PROJECTION_FP8_FATBIN: &[u8] =
 const PROJECTION_FP4_FATBIN: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/projection-fp4.fatbin"));
 
-const DENSE_ENTRIES: [&str; 34] = [
+const DENSE_ENTRIES: [&str; 35] = [
     "proj_pack_row",
     "proj_unpack_row",
     "proj_pack_three",
     "proj_unpack_three",
     "proj_narrow_bf16",
     "proj_channel_scale",
-    "proj_swizzle_fp4_scales",
+    "proj_tile_fp4_scales",
     "proj_embedding",
     "proj_embedding_batch",
     "proj_embedding_bf16",
@@ -58,6 +58,7 @@ const DENSE_ENTRIES: [&str; 34] = [
     "proj_update_rotary",
     "proj_quantize_fp4",
     "proj_quantize_swiglu",
+    "proj_quantize_swiglu_bf16",
     "proj_quantize_fp8_row",
     "proj_quantize_fp8_block",
     "proj_quantize_swiglu_fp8_block",
@@ -259,9 +260,8 @@ const fn fp4_mma_dispatch(rows: usize, outputs: usize) -> (&'static str, usize, 
 }
 const FP4_GROUP: usize = 16;
 const PAIR_DIVISOR: usize = 2;
-const SWIZZLE_ROW_BLOCK: usize = 128;
-const SWIZZLE_GROUP_BLOCK: usize = 4;
-const SWIZZLE_BLOCK_BYTES: usize = SWIZZLE_ROW_BLOCK * SWIZZLE_GROUP_BLOCK;
+/// Columns one block of the BF16 `SwiGLU` quantizer walks, four per thread.
+const SWIGLU_BLOCK_COLUMNS: usize = 1024;
 const EMBEDDING_META_MIN: usize = 4;
 const ROTARY_META_MIN: usize = 8;
 const LAST_ROW_COUNT_OFFSET: usize = 1;
@@ -296,6 +296,8 @@ const SKINNY_ROWS: usize = 1;
 const SKINNY_THREADS: u32 = 256;
 /// Input columns per vector read of the skinny projection.
 const SKINNY_VECTOR: usize = 4;
+/// Bytes the scale tiler moves at once: the scales of four groups.
+const FP4_SCALE_WORD: u64 = 4;
 /// Byte alignment of the skinny projection's float4 input and four-element weight reads.
 const SKINNY_INPUT_ALIGN: u64 = 16;
 const SKINNY_WEIGHT_ALIGN: u64 = 8;
@@ -1854,44 +1856,30 @@ impl Projection for FatbinProjection {
         )
     }
 
-    fn swizzle_fp4_scales(
+    fn feeds_library_fp4(&self) -> bool {
+        true
+    }
+
+    fn tile_fp4_scales(
         &self,
         recording: &Recording<'_>,
         plan: &Fp4ScalePlan,
         out: Buffer<'_, Fp8>,
-        weight: Buffer<'_, Fp8>,
-        input: Buffer<'_, Fp8>,
+        scales: Buffer<'_, Fp8>,
     ) -> Result<()> {
-        let Fp4ScalePlan {
-            rows,
-            outputs,
-            columns,
-        } = *plan;
-        let groups = columns / FP4_GROUP;
-        if rows == 0
-            || outputs == 0
-            || !rows.is_multiple_of(SWIZZLE_ROW_BLOCK)
-            || !outputs.is_multiple_of(SWIZZLE_ROW_BLOCK)
-            || !columns.is_multiple_of(FP4_GROUP * SWIZZLE_GROUP_BLOCK)
-        {
-            return Err(Error::invalid("FP4 scale swizzle: partial SDK block"));
+        let tiled = plan
+            .tiled_bytes()
+            .ok_or_else(|| Error::invalid("FP4 scales do not fill whole tiles"))?;
+        let _ = out.require("tiled FP4 scales", tiled)?;
+        let _ = scales.require("FP4 scales", plan.rows * plan.groups)?;
+        if !(out.address() | scales.address()).is_multiple_of(FP4_SCALE_WORD) {
+            return Err(Error::invalid("FP4 scale tile alignment"));
         }
-        let dst_row = groups * SWIZZLE_ROW_BLOCK;
-        let out_rows = out.len() / dst_row;
-        if out.len() != out_rows * dst_row
-            || out.len() < (rows + outputs) * groups
-            || SWIZZLE_BLOCK_BYTES == 0
-        {
-            return Err(Error::invalid("FP4 scale swizzle: destination rows"));
-        }
-        let _ = weight.require("weight scales", outputs * groups)?;
-        let _ = input.require("input scales", rows * groups)?;
         recording.retain(out);
-        recording.retain(weight);
-        recording.retain(input);
-        let func = proj_function(self.ordinal, "proj_swizzle_fp4_scales")?;
-        let gx = u32_of((outputs + rows) / SWIZZLE_ROW_BLOCK)?;
-        let gy = u32_of(groups / SWIZZLE_GROUP_BLOCK)?;
+        recording.retain(scales);
+        let func = proj_function(self.ordinal, "proj_tile_fp4_scales")?;
+        let gx = u32_of(plan.rows.div_ceil(Fp4ScalePlan::TILE_ROWS))?;
+        let gy = u32_of(plan.groups / Fp4ScalePlan::TILE_GROUPS)?;
         record_3d(
             recording,
             &func,
@@ -1900,11 +1888,9 @@ impl Projection for FatbinProjection {
             false,
             vec![
                 Argument::buffer(out),
-                Argument::buffer(weight),
-                Argument::buffer(input),
-                Argument::I32(idx(rows)?),
-                Argument::I32(idx(outputs)?),
-                Argument::I32(idx(groups)?),
+                Argument::buffer(scales),
+                Argument::I32(idx(plan.rows)?),
+                Argument::I32(idx(plan.groups)?),
             ],
         )
     }
@@ -2583,6 +2569,51 @@ impl Projection for FatbinProjection {
                 Argument::F32(scale),
                 Argument::I32(idx(rows)?),
                 Argument::I32(idx(columns)?),
+            ],
+        )
+    }
+
+    fn quantize_swiglu_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &Fp4QuantPlan,
+        codes: Buffer<'_, Fp4Pair>,
+        scales: Buffer<'_, Fp8>,
+        inputs: (Buffer<'_, Bf16>, Buffer<'_, Bf16>),
+        scale: f32,
+    ) -> Result<()> {
+        let Fp4QuantPlan { rows, columns, .. } = *plan;
+        if rows == 0 || columns == 0 || !columns.is_multiple_of(FP4_GROUP) {
+            return Err(Error::invalid("SwiGLU quantize dimensions"));
+        }
+        let _ = codes.require("FP4 codes", rows * (columns / PAIR_DIVISOR))?;
+        let _ = scales.require("FP4 scales", rows * (columns / FP4_GROUP))?;
+        let _ = inputs.0.require("gate", rows * columns)?;
+        let _ = inputs.1.require("up", rows * columns)?;
+        recording.retain(codes);
+        recording.retain(scales);
+        recording.retain(inputs.0);
+        recording.retain(inputs.1);
+        let func = proj_function(self.ordinal, "proj_quantize_swiglu_bf16")?;
+        record_3d(
+            recording,
+            &func,
+            (
+                u32_of(columns.div_ceil(SWIGLU_BLOCK_COLUMNS))?,
+                u32_of(rows)?,
+                1,
+            ),
+            THREADS_1D,
+            false,
+            vec![
+                Argument::buffer(codes),
+                Argument::buffer(scales),
+                Argument::buffer(inputs.0),
+                Argument::buffer(inputs.1),
+                Argument::F32(scale),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(columns)?),
+                Argument::I32(idx(SWIGLU_BLOCK_COLUMNS)?),
             ],
         )
     }

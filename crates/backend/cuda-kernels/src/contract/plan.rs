@@ -363,13 +363,30 @@ pub enum Fp4QuantKind {
     RowGroups { rows: usize },
 }
 
-/// An FP4 projection `[rows, columns] x [outputs, columns]` whose FP8 block scales a vendor
-/// GEMM reads in 128-row by four-group blocks, weight scales first.
+/// FP4 block scales `[rows, groups]`, one per sixteen values of a matrix row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fp4ScalePlan {
     pub rows: usize,
-    pub outputs: usize,
-    pub columns: usize,
+    pub groups: usize,
+}
+
+impl Fp4ScalePlan {
+    /// Matrix rows of one library tile.
+    pub const TILE_ROWS: usize = 128;
+    /// Scales per row of one library tile.
+    pub const TILE_GROUPS: usize = 4;
+
+    /// Bytes the tiled scales occupy, partial tiles included. `None` when the groups do not fill
+    /// whole tiles or the extent overflows.
+    #[must_use]
+    pub fn tiled_bytes(&self) -> Option<usize> {
+        if self.rows == 0 || self.groups == 0 || !self.groups.is_multiple_of(Self::TILE_GROUPS) {
+            return None;
+        }
+        self.rows
+            .checked_next_multiple_of(Self::TILE_ROWS)?
+            .checked_mul(self.groups)
+    }
 }
 
 /// FP4 activation quantization of `[rows, columns]` into codes and block scales.

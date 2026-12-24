@@ -5,7 +5,9 @@ use crate::kernel_source::jit;
 use crate::kernel_source::kernels;
 use crate::kernel_source::ops::dense_matvec;
 use crate::kernel_source::runtime::DeviceCopy;
-use crate::kernel_source::runtime::{Allocation, DType, Device as Runtime, Element, Transfers};
+#[cfg(test)]
+use crate::kernel_source::runtime::Element;
+use crate::kernel_source::runtime::{Allocation, DType, Device as Runtime, Transfers};
 use crate::kernel_source::runtime::{
     Attribute, combined_attention_image, cutlass_fmha_image, cutlass_fmha_sm90a_image,
     driver_version, flashinfer_fa3_sm90a_image, flashinfer_prefill_image, flashinfer_qsa_image,
@@ -458,6 +460,7 @@ impl CudaDevice {
     ///
     /// # Errors
     /// Returns a backend error when the device is unbound or the copy fails.
+    #[cfg(test)]
     pub(crate) fn read_buffer<T: DType + Element>(
         &self,
         buffer: Buffer<'_, T::Marker>,

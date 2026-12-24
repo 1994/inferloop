@@ -5,8 +5,14 @@ use super::{launch_split, partial_rows};
 /// pool's scratch.
 #[test]
 fn every_launch_fits_the_pool_scratch() {
-    // 27B DFlash2 (24/4, d256, 8 lanes), 2B MTP (8/2, d256, 3 lanes) and a d128 draft-like head.
-    let shapes = [(24, 4, 256, 8), (8, 2, 256, 3), (32, 8, 128, 4)];
+    // 27B DFlash2 (24/4, d256, 8 lanes), its plain decode, 2B MTP (8/2, d256, 3 lanes) and a d128
+    // draft-like head.
+    let shapes = [
+        (24, 4, 256, 8),
+        (24, 4, 256, 1),
+        (8, 2, 256, 3),
+        (32, 8, 128, 4),
+    ];
     for multiprocessors in [132, 170] {
         for (heads, kv_heads, dim, table_group) in shapes {
             for slots in 1..=16 {

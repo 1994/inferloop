@@ -122,6 +122,7 @@ fn pool_workspace(
     for &rows in &widths[1..] {
         workspace.prepare_pool_rows(device, graph, weights, rows, (priced, uses_vendor))?;
     }
+    workspace.limit_library_rows(lanes);
     Ok(workspace)
 }
 

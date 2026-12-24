@@ -15,7 +15,6 @@ const CACHE_STATES: u32 = 2;
 pub enum ProjectionKind {
     Fp4,
     Fp8,
-    Fp4Lt,
     Swiglu,
     PoolDense {
         output_tile: usize,
