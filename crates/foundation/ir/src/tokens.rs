@@ -85,6 +85,22 @@ pub struct TokenSpan {
     range: Range<usize>,
     offset: usize,
 }
+impl TokenSpan {
+    /// The tokens before and from global `position`, sharing storage. `None` unless both are
+    /// non-empty.
+    #[must_use]
+    pub fn split_at(&self, position: usize) -> Option<(Self, Self)> {
+        let Range { start, end } = self.range;
+        (start < position && position < end).then(|| {
+            let part = |range| Self {
+                storage: self.storage.clone(),
+                range,
+                offset: self.offset,
+            };
+            (part(start..position), part(position..end))
+        })
+    }
+}
 impl Deref for TokenSpan {
     type Target = [u32];
     fn deref(&self) -> &[u32] {
@@ -118,6 +134,25 @@ impl From<Vec<u32>> for ExecutionInput {
     }
 }
 impl ExecutionInput {
+    /// Split a prompt chunk at `boundary` into the part before it, which reads nothing out, and
+    /// the rest. `None` unless the boundary lies strictly inside a prompt chunk.
+    #[must_use]
+    pub fn cut_prompt(&self, boundary: usize) -> Option<[Self; 2]> {
+        let Self::Prefill { span, readout } = self else {
+            return None;
+        };
+        let (before, after) = span.split_at(boundary)?;
+        Some([
+            Self::Prefill {
+                span: before,
+                readout: OutputReadout::None,
+            },
+            Self::Prefill {
+                span: after,
+                readout: *readout,
+            },
+        ])
+    }
     /// # Errors
     /// Materializes a full prefix only on the cold decode cache-publication path.
     pub fn prefix<'a>(&'a self, history: &'a [u32], end: usize) -> Result<Cow<'a, [u32]>> {
