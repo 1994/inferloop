@@ -2,6 +2,7 @@ use super::drafter::{DraftModelEngine, DraftRingSnapshot, DraftVerifiedRows, Dra
 use super::prefix_state::{DraftSnapshot, ProgramSnapshot};
 use super::profiling;
 use super::profiling::{CaptureDisposition, CaptureOutcome, ExecutionPhase};
+use super::prompt_cut::CutTasks;
 use super::sample_rows;
 pub(super) use super::{
     CachedMedia, CudaExecutor, ModelOutput, Sequence, SlotLease, Speculation, is_compact_readout,
@@ -305,7 +306,14 @@ impl CudaExecutor {
             return runner.run_batch(tasks, &mut self.encoder_states).await;
         }
         let mut snapshots: Vec<PendingSnapshot> = Vec::new();
-        let result = self.run_grouped(tasks, &mut snapshots).await;
+        let result = if self.keeps_rows_inside_replay() {
+            self.run_grouped(tasks, &mut snapshots).await
+        } else {
+            let cut = CutTasks::new(tasks);
+            self.run_grouped(&cut.tasks, &mut snapshots)
+                .await
+                .map(|outputs| cut.outputs(outputs))
+        };
         let step_snapshot_bytes = snapshots.iter().fold(0_u64, |sum, pending| {
             sum.saturating_add(pending.snapshot.bytes)
         });
@@ -1106,7 +1114,7 @@ impl CudaExecutor {
             burst.run_async(device, &lanes),
         )
         .await?;
-        let inside = self.snapshots_inside_chunk();
+        let inside = self.keeps_rows_inside_replay();
         for ((&(index, slot), lane), logits) in selected.iter().zip(&lanes).zip(logits) {
             let task = &tasks[index];
             let state = self
@@ -1388,7 +1396,7 @@ impl CudaExecutor {
         outputs: &mut [Option<TaskOutput>],
         snapshots: &mut Vec<PendingSnapshot>,
     ) -> Result<()> {
-        let inside = self.snapshots_inside_chunk();
+        let inside = self.keeps_rows_inside_replay();
         let task = &tasks[index];
         let state = self
             .states
