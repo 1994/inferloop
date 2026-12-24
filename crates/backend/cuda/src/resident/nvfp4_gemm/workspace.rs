@@ -113,6 +113,8 @@ pub struct Workspace {
     vendor_fp4: nvfp4::Support,
     /// Tiled block scales of one library FP4 projection, rewritten by every one of them.
     fp4_scale_tiles: Option<Allocation<f8e4m3fn>>,
+    /// Rows of the widest graph that runs library FP4 projections; sizes the scale tiles.
+    library_rows: usize,
     /// Explicit diagnostic override; production automatic choices still require exact gates.
     vendor_diagnostic: bool,
     /// Keyed by `(rows, columns, scale_columns)`: per-channel and block-scaled FP8 share an
@@ -284,7 +286,14 @@ impl Workspace {
         weights: &ProgramWeights,
         width: usize,
     ) -> Result<()> {
+        self.library_rows = self.library_rows.max(width);
         self.extend(device, graph, weights, &[width])
+    }
+
+    /// Exclude widths above `rows` from the library's scale tiles: the graphs that use them run
+    /// no library FP4 projection.
+    pub(crate) const fn limit_library_rows(&mut self, rows: usize) {
+        self.library_rows = rows;
     }
 
     /// Scratch buffer for deterministic multi-row BF16 MMA Split-K partials, when allocated.
@@ -346,6 +355,7 @@ impl Workspace {
             vendor_fp8,
             vendor_fp4,
             fp4_scale_tiles: None,
+            library_rows: widths.iter().copied().max().unwrap_or_default(),
             vendor_diagnostic: vendor_diagnostic_enabled(),
             dense_split_scratch: None,
             expert_routes: None,

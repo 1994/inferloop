@@ -296,6 +296,8 @@ const SKINNY_ROWS: usize = 1;
 const SKINNY_THREADS: u32 = 256;
 /// Input columns per vector read of the skinny projection.
 const SKINNY_VECTOR: usize = 4;
+/// Bytes the scale tiler moves at once: the scales of four groups.
+const FP4_SCALE_WORD: u64 = 4;
 /// Byte alignment of the skinny projection's float4 input and four-element weight reads.
 const SKINNY_INPUT_ALIGN: u64 = 16;
 const SKINNY_WEIGHT_ALIGN: u64 = 8;
@@ -1854,6 +1856,10 @@ impl Projection for FatbinProjection {
         )
     }
 
+    fn feeds_library_fp4(&self) -> bool {
+        true
+    }
+
     fn tile_fp4_scales(
         &self,
         recording: &Recording<'_>,
@@ -1866,6 +1872,9 @@ impl Projection for FatbinProjection {
             .ok_or_else(|| Error::invalid("FP4 scales do not fill whole tiles"))?;
         let _ = out.require("tiled FP4 scales", tiled)?;
         let _ = scales.require("FP4 scales", plan.rows * plan.groups)?;
+        if !(out.address() | scales.address()).is_multiple_of(FP4_SCALE_WORD) {
+            return Err(Error::invalid("FP4 scale tile alignment"));
+        }
         recording.retain(out);
         recording.retain(scales);
         let func = proj_function(self.ordinal, "proj_tile_fp4_scales")?;

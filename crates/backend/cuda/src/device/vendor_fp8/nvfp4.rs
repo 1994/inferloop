@@ -126,6 +126,7 @@ impl Support {
             context: shared.context.clone().filter(|context| {
                 let target = context.device.target();
                 target.supports_compute(DType::Fp4E2M1)
+                    && shared.kernels.projection.feeds_library_fp4()
             }),
             plans: BTreeMap::new(),
             kernels: Arc::clone(&shared.kernels),

@@ -188,7 +188,9 @@ impl MlpPlan {
             else {
                 continue;
             };
-            if nvfp4.prepare_library_mlp(device, mlp_extents(arena, &graph.nodes, gate, down)?)? {
+            let extents = mlp_extents(arena, &graph.nodes, gate, down)?;
+            if nvfp4.prepare_library_mlp(extents) {
+                nvfp4.reserve_scale_tiles(device, graph, weights, extents.rows)?;
                 self.library.insert(first, products);
                 self.library_downs.insert(down);
             }

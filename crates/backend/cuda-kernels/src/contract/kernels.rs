@@ -268,6 +268,12 @@ pub trait Projection: Send + Sync {
         Err(unsupported("Projection::channel_scale"))
     }
 
+    /// Whether this source records the launches a library FP4 projection needs beside it:
+    /// [`Self::tile_fp4_scales`] and the BF16 `SwiGLU` quantizer.
+    fn feeds_library_fp4(&self) -> bool {
+        false
+    }
+
     /// Copy FP4 block `scales` into `out` in cuBLASLt's tiled layout, zero past the last row.
     /// `out` holds [`Fp4ScalePlan::tiled_bytes`].
     /// # Errors

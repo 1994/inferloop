@@ -65,15 +65,9 @@ pub fn scale_tile_bytes(
 }
 
 impl Workspace {
-    /// Whether the library runs every projection of a gated MLP. Asks it for the algorithms and
-    /// reserves the scale tiles, so it must run before capture.
-    /// # Errors
-    /// Fails when the tiles cannot be allocated.
-    pub(crate) fn prepare_library_mlp(
-        &mut self,
-        device: &CudaDevice,
-        extents: MlpExtents,
-    ) -> Result<bool> {
+    /// Whether the library runs every projection of a gated MLP. Asks it for the algorithms, so it
+    /// must run before capture.
+    pub(crate) fn prepare_library_mlp(&mut self, extents: MlpExtents) -> bool {
         let MlpExtents {
             rows,
             columns,
@@ -81,23 +75,30 @@ impl Workspace {
             outputs,
         } = extents;
         // The up product starts where the gate product ends, and the library wants it aligned.
-        if !(rows * hidden * size_of::<bf16>()).is_multiple_of(PRODUCT_ALIGNMENT) {
-            return Ok(false);
-        }
-        let (wide, down) = ([rows, hidden, columns], [rows, outputs, hidden]);
-        if !self.vendor_fp4.prepare(wide, ProductType::Bf16)
-            || !self.vendor_fp4.prepare(down, ProductType::F32)
-        {
-            return Ok(false);
-        }
-        // Every captured graph keeps the tiles it recorded, so size them once for the widest one.
-        let widest = self
-            .buffers
-            .keys()
-            .fold(rows, |widest, &(rows, _)| widest.max(rows));
-        let need = tiled_bytes([widest, hidden, columns])
-            .max(tiled_bytes([widest, outputs, hidden]))
-            .unwrap_or_default();
+        (rows * hidden * size_of::<bf16>()).is_multiple_of(PRODUCT_ALIGNMENT)
+            && self
+                .vendor_fp4
+                .prepare([rows, hidden, columns], ProductType::Bf16)
+            && self
+                .vendor_fp4
+                .prepare([rows, outputs, hidden], ProductType::F32)
+    }
+
+    /// Hold scale tiles for every library projection of graphs up to `rows` rows. Captured graphs
+    /// keep the tiles they recorded, so this sizes them for the widest graph and projection at
+    /// once: [`scale_tile_bytes`].
+    /// # Errors
+    /// Fails when the tiles cannot be allocated.
+    pub(crate) fn reserve_scale_tiles(
+        &mut self,
+        device: &CudaDevice,
+        graph: &DataflowGraph,
+        weights: &ProgramWeights,
+        rows: usize,
+    ) -> Result<()> {
+        self.library_rows = self.library_rows.max(rows);
+        let need = usize::try_from(scale_tile_bytes(graph, weights, self.library_rows)?)
+            .map_err(|_| Error::invalid("FP4 scale tile extent"))?;
         if self
             .fp4_scale_tiles
             .as_ref()
@@ -105,7 +106,7 @@ impl Workspace {
         {
             self.fp4_scale_tiles = Some(device.tile().zeros::<f8e4m3fn>(need)?);
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Record the gate and up projections of a prepared MLP and the quantizer that turns
