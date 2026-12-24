@@ -336,8 +336,8 @@ if args.qwen_text_package:
         messages = Path(args.output, f"messages-{index}.json")
         messages.write_text(json.dumps(case["messages"], ensure_ascii=False))
         thinking = f"--enable-thinking={str(case['enable_thinking']).lower()}"
-        command = ["tokenize", "--package", args.qwen_text_package, "--messages", messages, thinking]
-        actual = run(f"qwen-text-{index}", *command)
+        command = ["tokenize", "--package", args.qwen_text_package, "--messages", messages]
+        actual = run(f"qwen-text-{index}", *command, thinking)
         assert actual["rendered"] == case["rendered"] and actual["tokens"] == case["tokens"]
     summary["qwen_text"] = {"official_cases": 2, "rendered_and_token_parity": True}
 
