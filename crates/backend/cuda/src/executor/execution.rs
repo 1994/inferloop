@@ -119,6 +119,18 @@ pub(super) const fn draft_ingest_skip(position: usize, count: usize, ingest_from
     if end < count { end } else { count }
 }
 
+/// The position whose draft ring window a chunk ending at `chunk_end` still has to fill: a
+/// snapshot boundary in a later chunk copies the ring there, before the prompt's own end.
+pub(super) fn draft_window_end(
+    boundary: Option<usize>,
+    chunk_end: usize,
+    total_end: usize,
+) -> usize {
+    boundary
+        .filter(|&boundary| boundary > chunk_end)
+        .map_or(total_end, |boundary| boundary.min(total_end))
+}
+
 /// Export the sequence's block-draft context ring before any async prefix capture so `&Engine` is
 /// never held across `.await`.
 pub(super) fn export_draft_ring(
@@ -2263,6 +2275,7 @@ impl Sequence {
         loaded: &LoadedModel,
         mut engine: Option<&mut DraftModelEngine>,
     ) -> Result<ModelOutput> {
+        self.passed = None;
         if let Some(plan) = task.media.as_ref() {
             return self.run_media(task, plan, loaded).await;
         }
@@ -2289,7 +2302,6 @@ impl Sequence {
             && self.draft.as_ref().is_some_and(|draft| !draft.stale);
         let publish = task.publish_prefix.filter(|_| ingest);
         let total_end = self.history.len() + tokens.len();
-        self.passed = None;
         while offset < tokens.len() {
             let count = self.chunk_len(tokens.len() - offset);
             let position = self.history.len() + offset;
@@ -2340,7 +2352,10 @@ impl Sequence {
                     engine.as_deref_mut(),
                     loaded.device(),
                     (position, count),
-                    (boundary, total_end),
+                    (
+                        boundary,
+                        draft_window_end(publish, position + count, total_end),
+                    ),
                 )
                 .await?;
             } else if let Some(draft) = self.draft.as_mut() {
@@ -2423,7 +2438,7 @@ impl Sequence {
         mut engine: Option<&mut DraftModelEngine>,
         device: &CudaDevice,
         (position, count): (usize, usize),
-        (boundary, total_end): (usize, usize),
+        (boundary, window_end): (usize, usize),
     ) -> Result<()> {
         if boundary > 0 {
             let covered = position + boundary;
@@ -2456,7 +2471,7 @@ impl Sequence {
             device,
             (position, count),
             boundary..count,
-            total_end,
+            window_end,
         )
         .await
     }

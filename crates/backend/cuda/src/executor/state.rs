@@ -477,6 +477,7 @@ impl CudaExecutor {
         state.prepare_verification(&self.loaded)?;
         state.history.clear();
         state.hidden.clear();
+        state.passed = None;
         state.media = None;
         state.rotary_base = 0;
         state.media_prompt_len = 0;
