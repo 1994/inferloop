@@ -1,4 +1,5 @@
 //! Derive cold-start service limits from the loaded graph and backend contracts.
+use infer_core::map::MAX_MAP_CAPACITY;
 use infer_core::{ProgramId, Result};
 use infer_ir::{BackboneKind, BackendKind, ModelIr, PrecisionPlan};
 use infer_kernel_api::KernelRegistry;
@@ -97,12 +98,25 @@ pub fn derive_config(
         config.resource_timeout_us = config.resource_timeout_us.max(CUDA_RESOURCE_TIMEOUT_US);
     }
     if let Some(cache) = backend.kv_cache() {
-        config.num_gpu_blocks = cache.total_blocks.max(1);
+        config.num_gpu_blocks = logical_pages(cache.total_blocks);
         // The engine's logical pages mirror the backend's physical blocks one for one; keeping
         // a different page size would silently re-denominate every page-based limit.
         config.block_size = cache.block_size.max(1);
     }
     config.validate()
+}
+
+/// Logical pages to track for a backend whose sequences could address `blocks` in all.
+///
+/// Many sequences at a long model context address far more pages than the device holds, and more
+/// than the fixed ledger can. The ledger's limit is still tens of millions of resident tokens, so
+/// stopping there defers no request that device memory would have admitted.
+pub(super) fn logical_pages(blocks: usize) -> usize {
+    if blocks > MAX_MAP_CAPACITY {
+        tracing::info!(target: "infer::load", blocks, limit = MAX_MAP_CAPACITY,
+            "tracking fewer logical pages than the sequences could address");
+    }
+    blocks.clamp(1, MAX_MAP_CAPACITY)
 }
 
 /// Keep one fixed-width prompt replay whole beside the round's ready decode requests.
