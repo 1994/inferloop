@@ -4,8 +4,8 @@ use infer_core::{OpId, Result, TensorId};
 use infer_ir::{
     AttentionInputKind, DType, DataflowGraph, DenseGroup, DepthMixNorm, ExpertDownCombine,
     FusedRun, GateActivation, GatedAddScatter, GatedProduct, NormGroup, RouteScoring,
-    ScalePairSilu, ScaleSplitSilu, ScaledSilu, ScatterBlock, ScatterNorm, SigmoidGatedNorm,
-    StateKind, StreamGateProjection, TensorNode, TensorOp, TensorSpec, TensorStorage,
+    ScalePairSilu, ScaleSplitSilu, ScaledSilu, ScatterNorm, SigmoidGatedNorm, StateKind,
+    StreamGateProjection, TensorNode, TensorOp, TensorSpec, TensorStorage,
 };
 
 const WIDTH: usize = 16;
@@ -1133,11 +1133,8 @@ fn a_scatter_fuses_with_the_norm_of_its_result() -> Result<()> {
         assert_eq!(
             run,
             Some(FusedRun::ScatterNorm(ScatterNorm {
-                block: if gated {
-                    ScatterBlock::Gated { gate, shared, moe }
-                } else {
-                    ScatterBlock::Plain(moe)
-                },
+                block: moe,
+                shared: gated.then_some((shared, gate)),
                 residual,
                 inject,
                 weight,

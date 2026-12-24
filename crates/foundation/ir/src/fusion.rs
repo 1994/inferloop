@@ -239,24 +239,15 @@ pub struct GatedAddScatter {
     pub streams: usize,
 }
 
-/// What a [`ScatterNorm`] run adds to every residual stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ScatterBlock {
-    /// One block output.
-    Plain(TensorId),
-    /// `moe + sigmoid(gate) * shared`, as in [`GatedAddScatter`].
-    Gated {
-        gate: TensorId,
-        shared: TensorId,
-        moe: TensorId,
-    },
-}
-
 /// `StreamScatterAdd(residual, block, inject)` and the `GroupedRmsNorm` that opens the next
 /// hyper-connection. Later nodes read both the updated residual and its normalized form.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ScatterNorm {
-    pub block: ScatterBlock,
+    /// The block output every residual stream receives.
+    pub block: TensorId,
+    /// A second output and its gate: the block is then `block + sigmoid(gate) * output`, as in
+    /// [`GatedAddScatter`].
+    pub shared: Option<(TensorId, TensorId)>,
     pub residual: TensorId,
     pub inject: TensorId,
     pub weight: TensorId,
@@ -333,9 +324,9 @@ impl FusedRun {
                 SCALED_SILU_NODES
             }
             Self::GatedAddScatter(_) => GATED_ADD_SCATTER_NODES,
-            Self::ScatterNorm(run) => match run.block {
-                ScatterBlock::Plain(_) => SCATTER_NORM_NODES,
-                ScatterBlock::Gated { .. } => GATED_ADD_SCATTER_NODES + 1,
+            Self::ScatterNorm(run) => match run.shared {
+                None => SCATTER_NORM_NODES,
+                Some(_) => GATED_ADD_SCATTER_NODES + 1,
             },
             Self::ScaleSplitSilu(_) | Self::ScalePairSilu(_) => SCALE_SILU_NODES,
             Self::ExpertDownCombine(_) => 2,
@@ -374,11 +365,12 @@ impl FusedRun {
                 vec![run.gate, run.shared, run.moe, run.residual, run.inject]
             }
             Self::ScatterNorm(run) => {
-                let mut inputs = match run.block {
-                    ScatterBlock::Plain(block) => vec![block],
-                    ScatterBlock::Gated { gate, shared, moe } => vec![gate, shared, moe],
-                };
-                inputs.extend([run.residual, run.inject, run.weight]);
+                let mut inputs = vec![run.block, run.residual, run.inject, run.weight];
+                inputs.extend(
+                    run.shared
+                        .iter()
+                        .flat_map(|&pair| <[TensorId; 2]>::from(pair)),
+                );
                 inputs
             }
             Self::ScaledSilu(run) => vec![run.input],
@@ -1030,19 +1022,13 @@ impl FusedRun {
     }
 
     fn scatter_norm(graph: &DataflowGraph, index: usize) -> Option<ScatterNorm> {
-        let (block, scatter) = match Self::gated_add_scatter(graph, index) {
+        let (block, shared, scatter) = match Self::gated_add_scatter(graph, index) {
             Some(run) => (
-                ScatterBlock::Gated {
-                    gate: run.gate,
-                    shared: run.shared,
-                    moe: run.moe,
-                },
+                run.moe,
+                Some((run.shared, run.gate)),
                 index + GATED_ADD_SCATTER_NODES - 1,
             ),
-            None => (
-                ScatterBlock::Plain(*graph.nodes.get(index)?.inputs.get(1)?),
-                index,
-            ),
+            None => (*graph.nodes.get(index)?.inputs.get(1)?, None, index),
         };
         let [scatter, norm] = graph.nodes.get(scatter..scatter + SCATTER_NORM_NODES)? else {
             return None;
@@ -1070,6 +1056,7 @@ impl FusedRun {
         };
         (groups == streams && normed == updated).then_some(ScatterNorm {
             block,
+            shared,
             residual,
             inject,
             weight,

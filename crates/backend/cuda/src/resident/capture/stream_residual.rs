@@ -8,8 +8,7 @@ use infer_cuda_kernels::contract::{
     FloatBuffer, MAX_DENSE_SEGMENT_ROWS, ScatterNormBuffers, StreamShape,
 };
 use infer_ir::{
-    DataflowGraph, FusedRun, GateActivation, GatedProduct, ScatterBlock, ScatterNorm, TensorNode,
-    TensorOp,
+    DataflowGraph, FusedRun, GateActivation, GatedProduct, ScatterNorm, TensorNode, TensorOp,
 };
 
 /// Nodes covered by the 2-node `[ScaleConst, Silu]` output gate.
@@ -225,12 +224,8 @@ impl Capture<'_> {
     /// input that the launch reads for more than one stream.
     fn try_record_scatter_norm(&self, run: &ScatterNorm) -> Result<bool> {
         let rows = self.hc_rows();
-        let (block, shared) = match run.block {
-            ScatterBlock::Plain(block) => (block, None),
-            ScatterBlock::Gated { gate, shared, moe } => (moe, Some((shared, gate))),
-        };
-        let mut spread = vec![block, run.inject];
-        spread.extend(shared.iter().flat_map(|&(out, gate)| [out, gate]));
+        let mut spread = vec![run.block, run.inject];
+        spread.extend(run.shared.iter().flat_map(|&pair| <[_; 2]>::from(pair)));
         for output in [run.updated, run.normalized] {
             let slot = self.arena.slot(output).map_err(error)?;
             for input in &spread {
@@ -241,7 +236,8 @@ impl Capture<'_> {
                 }
             }
         }
-        let shared = shared
+        let shared = run
+            .shared
             .map(|(out, gate)| Ok::<_, Error>((self.input_float(out)?, self.input_float(gate)?)))
             .transpose()?;
         self.weights
@@ -253,7 +249,7 @@ impl Capture<'_> {
                     updated: self.arena.float(run.updated).map_err(error)?,
                     normalized: self.arena.float(run.normalized).map_err(error)?,
                     residual: self.input_float(run.residual)?,
-                    block: self.input_float(block)?,
+                    block: self.input_float(run.block)?,
                     shared,
                     inject: self.input_float(run.inject)?,
                     weight: self.input_buffer(run.weight)?,
