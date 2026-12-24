@@ -35,6 +35,7 @@ pub(super) struct Prepared {
     pub(super) top_p: f32,
     pub(super) chat: bool,
     pub(super) policy: ToolPolicy,
+    /// Whether the reply may carry reasoning to split out; see `TextAssets::may_reason`.
     pub(super) enable_thinking: bool,
     pub(super) reasoning_open: Arc<AtomicBool>,
     pub(super) dialect: infer_model_input::ToolDialect,
@@ -51,7 +52,7 @@ struct Encoding {
     image_options: Option<crate::ImageProcessingOptions>,
     prompt: Option<String>,
     tools: Option<OpaqueJson>,
-    enable_thinking: bool,
+    enable_thinking: Option<bool>,
     reasoning_open: Arc<AtomicBool>,
     count: Arc<AtomicUsize>,
     id: RequestId,
@@ -87,7 +88,7 @@ impl Encoding {
                 },
             )?;
             self.reasoning_open.store(
-                self.enable_thinking
+                self.enable_thinking != Some(false)
                     && infer_model_input::OutputStreamParser::prompt_opens_reasoning(&rendered),
                 Ordering::Release,
             );
@@ -120,11 +121,12 @@ impl Encoding {
             .constraint
             .as_ref()
             .map(|spec| {
+                let open = self.reasoning_open.load(Ordering::Acquire);
                 self.assets.tool_constraint(
                     spec,
                     &self.sampling,
-                    self.enable_thinking,
-                    self.reasoning_open.load(Ordering::Acquire),
+                    open || self.assets.may_reason(self.enable_thinking),
+                    open,
                     self.vocabulary,
                 )
             })
@@ -313,7 +315,7 @@ pub(super) async fn prepare(
         top_p,
         chat,
         policy,
-        enable_thinking,
+        enable_thinking: state.assets.may_reason(enable_thinking),
         reasoning_open,
         dialect: state.assets.tool_dialect(),
     })
@@ -640,7 +642,7 @@ pub(super) fn parse_reply(
 ) -> infer_core::Result<infer_model_input::ParsedOutput> {
     // A dialect that marks its regions with special tokens is always parsed: unparsed, its
     // markers would reach the content.
-    if policy.parses() || enable_thinking || dialect.keeps_special_tokens() {
+    if policy.parses() || enable_thinking || reasoning_open || dialect.keeps_special_tokens() {
         let mut parser =
             infer_model_input::OutputStreamParser::new(dialect, policy.declared().cloned())
                 .with_tools(policy.parses())

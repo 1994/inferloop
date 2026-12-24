@@ -34,8 +34,9 @@ pub struct GenerationPreset {
 /// Generation defaults declared by a model provider at package load time.
 #[derive(Debug, Clone, Default)]
 pub struct GenerationPolicy {
-    /// Default mode passed to the package chat template.
-    pub enable_thinking: bool,
+    /// Default mode passed to the package chat template, or `None` to leave it undefined there, so
+    /// the template's own default applies.
+    pub enable_thinking: Option<bool>,
     /// Sampling fallback when the generation configuration does not specify `do_sample`.
     pub sample_by_default: bool,
     /// Sampling fallbacks, applied before fields from the model package.

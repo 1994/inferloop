@@ -110,19 +110,18 @@ pub(super) async fn text_infer(
                 context.check()?;
                 let mut overrides = request.sampling;
                 if let Some(options) = &request.options {
-                    overrides.enable_thinking = Some(options.enable_thinking);
+                    overrides.enable_thinking =
+                        options.enable_thinking.or(overrides.enable_thinking);
                 }
                 let resolved = if request.messages.is_some() && request.prompt.is_none() {
                     assets.resolve_chat_generation(&overrides)?
                 } else {
                     assets.generation.resolve(&overrides)?
                 };
-                let options = request
-                    .options
-                    .unwrap_or_else(|| infer_model_input::ChatOptions {
-                        enable_thinking: resolved.enable_thinking,
-                        ..Default::default()
-                    });
+                let options = infer_model_input::ChatOptions {
+                    enable_thinking: resolved.enable_thinking,
+                    ..request.options.unwrap_or_default()
+                };
                 let tokens = match (request.prompt, request.messages) {
                     (Some(prompt), None) => assets.encode(&prompt, true)?,
                     (None, Some(messages)) => assets.encode_chat(&messages, &options)?,
