@@ -7,7 +7,7 @@ use super::super::runtime::{Argument, LaunchSpec};
 use super::{Bf16Merge, FatbinAttention, META_STRIDE, attention_entries, retain_kv};
 use crate::contract::attention::{
     DecodeBf16Buffers, DecodeBuffers, KvCache, LanesDecodePlan, Partials, STACKED_MMA_ROWS,
-    stacked_mma_serves, stacks_lanes,
+    stacked_mma_serves, stacked_mma_tile_keys, stacks_lanes,
 };
 use crate::contract::draft::{DraftAttention, DraftContextSplit};
 use crate::contract::recording::Recording;
@@ -23,29 +23,13 @@ const WARP_THREADS: usize = 32;
 const SHARED_PAD: usize = 8;
 /// K/V pipeline stages, matching `STACKED_STAGES`.
 const STAGES: usize = 2;
-/// Head width from which the kernel stages 16 keys per tile instead of 32.
-const WIDE_DIM: usize = 256;
-/// Keys per K/V tile below [`WIDE_DIM`].
-const NARROW_TILE_KEYS: usize = 32;
-/// Keys per K/V tile at [`WIDE_DIM`].
-const WIDE_TILE_KEYS: usize = 16;
-
-/// Keys per K/V tile at head width `dim`.
-const fn tile_keys(dim: usize) -> usize {
-    if dim >= WIDE_DIM {
-        WIDE_TILE_KEYS
-    } else {
-        NARROW_TILE_KEYS
-    }
-}
-
 /// Warps and dynamic shared bytes of a CTA stacking `rows` query rows of width `dim`.
 pub(super) fn launch_shape(rows: usize, dim: usize) -> Result<(u32, u32)> {
     if rows == 0 || rows > STACKED_MMA_ROWS {
         return Err(Error::invalid("stacked attention rows out of range"));
     }
     let tiles = rows.div_ceil(TILE_ROWS);
-    let keys = tile_keys(dim);
+    let keys = stacked_mma_tile_keys(dim);
     let stride = (dim + SHARED_PAD) * size_of::<u16>();
     let bytes = (tiles * TILE_ROWS + STAGES * 2 * keys) * stride;
     Ok((u32_of(tiles * WARP_THREADS)?, u32_of(bytes)?))
@@ -142,9 +126,6 @@ impl FatbinAttention {
             || !plan.lanes.is_multiple_of(plan.table_group)
             || plan.lanes / plan.table_group > plan.table_rows
             || (cache.dim, cache.groups) != (decode.dim, decode.kv_heads)
-            || decode.block == 0
-            // The kernel resolves one page per staged tile.
-            || !decode.block.is_multiple_of(tile_keys(decode.dim))
         {
             return Err(Error::invalid("stacked attention plan invalid"));
         }
