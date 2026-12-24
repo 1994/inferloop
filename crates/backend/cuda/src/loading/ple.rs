@@ -18,6 +18,9 @@ use infer_cuda_kernels::contract::{PleGatherFormat, PleGatherPlan};
 use infer_ir::{MAX_PLE_NGRAM, PleNgram};
 use infer_models::{PleDeviceFormat, PleHostTable};
 use std::iter::successors;
+use warm::TableWarmer;
+
+mod warm;
 
 /// Sentinel row index instructing the device gather kernel to zero-fill an inactive lane.
 pub(super) const PLE_INACTIVE_ROW: u32 = u32::MAX;
@@ -206,6 +209,8 @@ enum PleStorage {
 pub struct PleUploader {
     ple: PleNgram,
     storage: PleStorage,
+    /// Reads a host table into the page cache while the server starts taking requests.
+    _warmer: Option<TableWarmer>,
 }
 
 impl PleUploader {
@@ -254,6 +259,7 @@ impl PleUploader {
                     return Ok(Self {
                         ple,
                         storage: PleStorage::Device(Box::new(dev)),
+                        _warmer: None,
                     });
                 }
                 Err(error) => {
@@ -280,10 +286,17 @@ impl PleUploader {
                 .ok()
         });
         let device_decode = window.is_some();
+        let files = table.file_ranges().to_vec();
         let storage = match window {
             Some(window) => PleStorage::Device(Box::new(window)),
             None => PleStorage::Host(HostPle::new(device, &ple, table, rows)?),
         };
+        let warmer = TableWarmer::start(&files)
+            .inspect_err(|error| {
+                tracing::warn!(target: "infer::load", %error, "PLE table is not warmed");
+            })
+            .ok()
+            .flatten();
         tracing::info!(
             target: "infer::load",
             ple_residency = PleResidency::HostMmap.label(),
@@ -292,9 +305,14 @@ impl PleUploader {
             allocatable_vram_bytes = allocatable_vram,
             reserve_bytes,
             device_decode,
+            warming = warmer.is_some(),
             "PLE table kept on host mmap"
         );
-        Ok(Self { ple, storage })
+        Ok(Self {
+            ple,
+            storage,
+            _warmer: warmer,
+        })
     }
 
     /// Active residency mode chosen at load time.
