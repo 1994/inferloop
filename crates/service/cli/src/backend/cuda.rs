@@ -122,37 +122,7 @@ fn load_once(
     let budget = LoadBudget { limit, free, total };
     let (summary, mut package) =
         preflight_and_report(path, &device, budget, limit, memory_bytes, selection, auto)?;
-    if let Some(draft) = &selection.draft_model {
-        attach_draft(default_registry()?, &mut package, draft)?;
-        if let Some(super::SpeculativeTokens::Depth(depth)) = selection.num_speculative_tokens {
-            if depth == 0 {
-                return Err(Error::invalid(
-                    "--num-speculative-tokens 0 cannot be combined with --draft-model",
-                ));
-            }
-            let block_size = depth
-                .checked_add(1)
-                .ok_or_else(|| Error::invalid("draft block size overflow"))?;
-            package.set_draft_block_size(block_size)?;
-        }
-        if let Some(spec) = package.solospec.as_mut()
-            && spec.mask_token_id.is_none()
-        {
-            let primary = path.join("tokenizer.json");
-            let tok_path = if primary.is_file() {
-                primary
-            } else {
-                path.join("tokenizer-compat").join("tokenizer.json")
-            };
-            let raw = fs::read(&tok_path).map_err(|err| {
-                Error::invalid(format!(
-                    "failed to read {} for SoloSpec mask token: {err}",
-                    tok_path.display()
-                ))
-            })?;
-            spec.mask_token_id = Some(resolve_solospec_token_id(&raw, SOLOSPEC_MASK_TOKEN)?);
-        }
-    }
+    attach_selected_draft(path, selection, &mut package)?;
     let loaded = LoadedModel::open_package(
         device,
         package,
@@ -207,6 +177,46 @@ fn load_once(
     )
     .map_err(|error| load_failure(&error, budget, selection))?;
     Ok(SelectedBackend::Cuda(Box::new(backend)))
+}
+
+fn attach_selected_draft(
+    path: &Path,
+    selection: &Selection,
+    package: &mut QuantizedPackage,
+) -> Result<()> {
+    let Some(draft) = &selection.draft_model else {
+        return Ok(());
+    };
+    attach_draft(default_registry()?, package, draft)?;
+    if let Some(super::SpeculativeTokens::Depth(depth)) = selection.num_speculative_tokens {
+        if depth == 0 {
+            return Err(Error::invalid(
+                "--num-speculative-tokens 0 cannot be combined with --draft-model",
+            ));
+        }
+        let block_size = depth
+            .checked_add(1)
+            .ok_or_else(|| Error::invalid("draft block size overflow"))?;
+        package.set_draft_block_size(block_size)?;
+    }
+    if let Some(spec) = package.solospec.as_mut()
+        && spec.mask_token_id.is_none()
+    {
+        let primary = path.join("tokenizer.json");
+        let tok_path = if primary.is_file() {
+            primary
+        } else {
+            path.join("tokenizer-compat").join("tokenizer.json")
+        };
+        let raw = fs::read(&tok_path).map_err(|err| {
+            Error::invalid(format!(
+                "failed to read {} for SoloSpec mask token: {err}",
+                tok_path.display()
+            ))
+        })?;
+        spec.mask_token_id = Some(resolve_solospec_token_id(&raw, SOLOSPEC_MASK_TOKEN)?);
+    }
+    Ok(())
 }
 
 fn preflight_and_report(
