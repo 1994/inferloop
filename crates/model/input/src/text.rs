@@ -103,7 +103,8 @@ struct TemplateContext<'a> {
     special: &'a BTreeMap<String, serde_json::Value>,
     messages: Vec<TemplateMessage<'a>>,
     add_generation_prompt: bool,
-    enable_thinking: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enable_thinking: Option<bool>,
     tools: Option<&'a serde_json::Value>,
 }
 
@@ -142,7 +143,9 @@ fn template_messages(messages: &[ChatMessage]) -> Result<Vec<TemplateMessage<'_>
 /// Pre-compile a package's Jinja chat template once at load time.
 fn compile_chat_template(template: &str) -> StdResult<Environment<'static>, String> {
     let mut env = Environment::new();
-    env.set_undefined_behavior(UndefinedBehavior::Strict);
+    // Published templates are written against Jinja's default, where an omitted variable such as
+    // `enable_thinking` is false, compares unequal to everything, and prints as nothing.
+    env.set_undefined_behavior(UndefinedBehavior::Lenient);
     env.set_fuel(Some(TEMPLATE_FUEL));
     env.set_unknown_method_callback(unknown_method_callback);
     env.add_function(
@@ -163,14 +166,15 @@ fn compile_chat_template(template: &str) -> StdResult<Environment<'static>, Stri
 #[serde(default, deny_unknown_fields)]
 pub struct ChatOptions {
     pub add_generation_prompt: bool,
-    pub enable_thinking: bool,
+    /// Mode the template sees; `None` leaves the variable undefined, so its own default applies.
+    pub enable_thinking: Option<bool>,
     pub tools: Option<serde_json::Value>,
 }
 impl Default for ChatOptions {
     fn default() -> Self {
         Self {
             add_generation_prompt: true,
-            enable_thinking: false,
+            enable_thinking: None,
             tools: None,
         }
     }
@@ -185,6 +189,8 @@ pub struct TextAssets {
     pub generation: crate::GenerationDefaults,
     /// Tool-call dialect this package's template asks the model to emit.
     tool_dialect: ToolDialect,
+    /// Whether the template lets a request switch reasoning, so its default may be to reason.
+    template_switches_reasoning: bool,
     /// Whether the tokenizer's decoder can be applied to a token sub-list independently.
     streaming_decode: bool,
     tool_supported: bool,
@@ -269,6 +275,10 @@ impl TextAssets {
             .chat_template
             .as_deref()
             .map_or(ToolDialect::JsonBlock, ToolDialect::detect);
+        let template_switches_reasoning = raw
+            .chat_template
+            .as_deref()
+            .is_some_and(|template| template.contains("enable_thinking"));
         let template = raw.chat_template.as_deref().map(compile_chat_template);
         // Word-piece style decoders insert a separator between consecutive tokens, so decoding
         // pieces independently loses it. Only byte-level concatenation is decomposable.
@@ -282,6 +292,7 @@ impl TextAssets {
             fingerprint: lower_hex(&hash.finalize()),
             max_tokens: raw.max_tokens,
             tool_dialect,
+            template_switches_reasoning,
             streaming_decode,
             tool_supported,
         })
@@ -290,6 +301,15 @@ impl TextAssets {
     #[must_use]
     pub const fn supports_tool_calls(&self) -> bool {
         self.tool_supported
+    }
+    /// Whether a reply may carry reasoning: as chosen, or when nobody chose, whether the template
+    /// has a mode that could turn it on.
+    #[must_use]
+    pub const fn may_reason(&self, chosen: Option<bool>) -> bool {
+        match chosen {
+            Some(enabled) => enabled,
+            None => self.template_switches_reasoning,
+        }
     }
     /// Tool-call dialect bound to this package's template.
     #[must_use]

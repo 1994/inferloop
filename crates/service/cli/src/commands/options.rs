@@ -183,8 +183,9 @@ pub struct TokenizeOptions {
     pub text: Option<String>,
     #[arg(long, conflicts_with = "text")]
     pub messages: Option<PathBuf>,
-    #[arg(long, default_value_t = false)]
-    pub enable_thinking: bool,
+    /// Thinking mode passed to the chat template; omitted, the template's own default applies.
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    pub enable_thinking: Option<bool>,
 }
 #[derive(clap::Args)]
 pub struct TuningOptions {

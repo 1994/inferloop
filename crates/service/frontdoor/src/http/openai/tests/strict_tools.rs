@@ -2,6 +2,12 @@ use super::*;
 use std::fs::remove_dir_all;
 
 fn strict_fixture(text: &str) -> (RuntimeHandle, Arc<infer_model_input::TextAssets>) {
+    templated_fixture(text, "{# <tool_call> name arguments #}x")
+}
+fn templated_fixture(
+    text: &str,
+    template: &str,
+) -> (RuntimeHandle, Arc<infer_model_input::TextAssets>) {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let package = temp_dir().join(format!(
         "infer-strict-{}-{}",
@@ -27,14 +33,10 @@ fn strict_fixture(text: &str) -> (RuntimeHandle, Arc<infer_model_input::TextAsse
         "normalizer":null,"pre_tokenizer":byte_level,"post_processor":null,"decoder":byte_level,
         "model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"vocab":vocab,"merges":[]}
     })).unwrap()).unwrap();
-    write(
-        package.join("chat_template.jinja"),
-        "{# <tool_call> name arguments #}x",
-    )
-    .unwrap();
+    write(package.join("chat_template.jinja"), template).unwrap();
     write(
         package.join("generation_config.json"),
-        r#"{"eos_token_id":95,"temperature":0.0,"enable_thinking":false}"#,
+        r#"{"eos_token_id":95,"temperature":0.0}"#,
     )
     .unwrap();
     let mut model = support::model(ModelId::ONE);
@@ -277,4 +279,40 @@ async fn responses_map_reasoning_text_to_a_reasoning_item() {
     assert_eq!(completed["output"][0]["type"], "reasoning");
     assert_eq!(completed["output"][1]["type"], "message");
     handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_template_that_reasons_by_default_keeps_reasoning_out_of_the_content() {
+    // One template opens the region in the prompt; the other leaves it to the model.
+    let opens = "x{% if enable_thinking | default(true) %}<think>{% endif %}";
+    let leaves = "x{% if enable_thinking is defined and not enable_thinking %}off{% endif %}";
+    for (template, text) in [
+        (opens, "weigh it</think>Yes."),
+        (leaves, "<think>weigh it</think>Yes."),
+    ] {
+        let (handle, assets) = templated_fixture(text, template);
+        let app = FrontdoorServer::new(handle.clone())
+            .with_text(assets)
+            .into_router();
+        let mut payload = json!({"model":"1","messages":[{"role":"user","content":"x"}],
+            "max_tokens":128,"temperature":0.0,"stream":false});
+        let (status, body) = call(app.clone(), "/v1/chat/completions", Some(payload.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let message = &body["choices"][0]["message"];
+        assert_eq!(message["reasoning_content"], "weigh it", "{body}");
+        assert_eq!(message["content"], "Yes.", "{body}");
+
+        payload["stream"] = json!(true);
+        let (status, body) = call_stream(app, "/v1/chat/completions", payload).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let joined = |field: &str| -> String {
+            stream_data(&body)
+                .iter()
+                .filter_map(|event| event["choices"][0]["delta"][field].as_str())
+                .collect()
+        };
+        assert_eq!(joined("reasoning_content"), "weigh it", "{body}");
+        assert_eq!(joined("content"), "Yes.", "{body}");
+        handle.shutdown().await.unwrap();
+    }
 }
