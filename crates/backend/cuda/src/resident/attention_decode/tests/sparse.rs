@@ -4,10 +4,10 @@ use infer_core::{OpId, Result};
 use infer_ir::{DataflowGraph, SparseAttention, TensorNode, TensorOp};
 
 /// One head of 256 columns attending two blocks of 32 tokens.
-fn sparse_graph() -> DataflowGraph {
+fn sparse_graph() -> Result<DataflowGraph> {
     let mut graph = DataflowGraph::default();
     graph.nodes.push(TensorNode {
-        id: OpId::new(0),
+        id: OpId::new(0)?,
         layer: Some(0),
         op: TensorOp::Attention {
             query_heads: 1,
@@ -34,12 +34,12 @@ fn sparse_graph() -> DataflowGraph {
         outputs: Vec::new(),
         states: Vec::new(),
     });
-    graph
+    Ok(graph)
 }
 
 #[test]
 fn sparse_scratch_is_priced_for_every_prompt_row() -> Result<()> {
-    let graph = sparse_graph();
+    let graph = sparse_graph()?;
     // Two rows: selected blocks and counts, queries, indices, request ids, then the partials of
     // 16 splits.
     let selection = (2 * 2 + 2) * 4;

@@ -8,7 +8,7 @@ pub(super) mod pooled;
 mod workspace;
 pub use workspace::VERIFY_LANES;
 pub use workspace::Workspace;
-pub(crate) use workspace::sparse_scratch_bytes;
+pub use workspace::sparse_scratch_bytes;
 
 #[cfg(test)]
 pub mod tests;

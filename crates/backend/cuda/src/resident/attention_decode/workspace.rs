@@ -233,7 +233,7 @@ fn max_sparse_spec(graph: &DataflowGraph) -> Option<SparseSpec> {
 /// without a sparse node. Counts the `FlashInfer` partials whether or not the device runs them.
 /// # Errors
 /// Reports size overflow.
-pub(crate) fn sparse_scratch_bytes(graph: &DataflowGraph, rows: usize) -> Result<usize> {
+pub fn sparse_scratch_bytes(graph: &DataflowGraph, rows: usize) -> Result<usize> {
     let Some(spec) = max_sparse_spec(graph) else {
         return Ok(0);
     };
