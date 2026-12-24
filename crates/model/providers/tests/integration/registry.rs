@@ -84,7 +84,7 @@ fn text_assets_use_the_selected_provider_generation_policy() {
         .generation
         .resolve(&SamplingOverrides::default())
         .unwrap();
-    assert!(default.enable_thinking == Some(true));
+    assert_eq!(default.enable_thinking, Some(true));
     assert_eq!(default.sampling.temperature, 0.9);
     let direct = assets
         .generation

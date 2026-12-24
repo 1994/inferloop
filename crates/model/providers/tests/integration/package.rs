@@ -428,7 +428,7 @@ fn qwen3_hybrid_generation_resolves_the_mode_and_request_overrides() {
     .unwrap();
     let defaults = open_generation_defaults(&root).unwrap();
     let thinking = defaults.resolve(&SamplingOverrides::default()).unwrap();
-    assert!(thinking.enable_thinking == Some(true));
+    assert_eq!(thinking.enable_thinking, Some(true));
     assert_eq!(thinking.sampling.temperature, 0.6);
     assert_eq!(thinking.sampling.top_p, 0.95);
     assert_eq!(thinking.sampling.top_k, Some(20));
@@ -459,7 +459,7 @@ fn qwen3_hybrid_generation_resolves_the_mode_and_request_overrides() {
         .unwrap()
         .resolve(&SamplingOverrides::default())
         .unwrap();
-    assert!(fallback.enable_thinking == Some(true));
+    assert_eq!(fallback.enable_thinking, Some(true));
     assert_eq!(fallback.sampling.temperature, 0.6);
     assert_eq!(fallback.sampling.top_p, 0.95);
     assert_eq!(fallback.sampling.top_k, Some(20));
@@ -519,7 +519,7 @@ fn qwen38_fallback_respects_package_values_and_explicit_greedy() {
     .unwrap();
     let defaults = open_generation_defaults(&root).unwrap();
     let thinking = defaults.resolve(&SamplingOverrides::default()).unwrap();
-    assert!(thinking.enable_thinking == Some(true));
+    assert_eq!(thinking.enable_thinking, Some(true));
     assert_eq!(thinking.sampling.temperature, 1.3);
     assert_eq!(thinking.sampling.top_k, None);
     assert_eq!(thinking.sampling.top_p, 0.95);

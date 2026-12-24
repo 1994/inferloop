@@ -18,7 +18,7 @@ fn mode_defaults_and_explicit_zero_overrides_are_distinct() -> Result<()> {
         QwenProvider.generation_policy(b"{}", Some("---\nbase_model:\n- Qwen/Qwen3.8-27B\n---"))?;
     let defaults = GenerationDefaults::new(base.clone(), policy.clone(), BTreeMap::new());
     let thinking = defaults.resolve(&SamplingOverrides::default())?;
-    assert!(thinking.enable_thinking == Some(true));
+    assert_eq!(thinking.enable_thinking, Some(true));
     assert_eq!(thinking.sampling.temperature, 1.0);
     let overrides = SamplingOverrides {
         enable_thinking: Some(false),
@@ -121,7 +121,7 @@ fn qwen_generation_policy_is_shared_across_family_sizes() {
     for name in ["0.6B", "8B", "9B", "30B-A3B"] {
         let card = format!("---\nbase_model:\n- Qwen/Qwen3-{name}-Base\n---\n# Qwen3-{name}\n");
         let policy = QwenProvider.generation_policy(b"{}", Some(&card)).unwrap();
-        assert!(policy.enable_thinking == Some(true), "{name}");
+        assert_eq!(policy.enable_thinking, Some(true), "{name}");
         assert_eq!(policy.non_thinking.unwrap().temperature, Some(0.7));
         let derivative = format!("---\nbase_model:\n- Qwen/Qwen3-{name}\n---\n");
         assert_eq!(
@@ -138,7 +138,7 @@ fn qwen_generation_policy_is_shared_across_family_sizes() {
             format!("---\nlibrary_name: transformers\n---\n# Qwen3.8-{name}\n"),
         ] {
             let policy = QwenProvider.generation_policy(b"{}", Some(&card)).unwrap();
-            assert!(policy.enable_thinking == Some(true), "{name}");
+            assert_eq!(policy.enable_thinking, Some(true), "{name}");
             assert_eq!(policy.non_thinking.unwrap().presence_penalty, Some(1.5));
         }
     }
@@ -169,7 +169,7 @@ fn qwen_quantized_card_accepts_scalar_base_model() -> Result<()> {
     for name in ["Qwen3.8-27B", "Qwen3-8B"] {
         let card = format!("---\nbase_model: Qwen/{name}\n---\n# Quantized model\n");
         let policy = QwenProvider.generation_policy(b"{}", Some(&card))?;
-        assert!(policy.enable_thinking == Some(true), "{name}");
+        assert_eq!(policy.enable_thinking, Some(true), "{name}");
     }
     Ok(())
 }
