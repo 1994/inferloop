@@ -13,6 +13,8 @@ use std::slice::from_ref;
 
 const LOGIT_TOLERANCE: f32 = 2.0e-2;
 const FOLLOW_UP_DECODES: usize = 3;
+/// A context whose KV pages alone exceed one ragged graph's page budget.
+const UNPACKABLE_PROMPT: usize = 1100;
 
 struct ScenarioTrace {
     l0: Vec<f32>,
@@ -217,6 +219,68 @@ fn executor_ragged_mixed_prefill_and_decode_matches_serial() -> Result<()> {
     assert_eq!(greedy_out[1].1, [] as [f32; 0]);
     for i in 0..2 {
         backend.release_state(state(i)?)?;
+    }
+    Ok(())
+}
+
+/// A decode too long for the ragged graph stays behind while the tasks after it run mixed. The
+/// pooled segment that picks it up must not run those tasks a second time.
+#[test]
+#[ignore = "cuda-model: requires CUDA device and INFER_TEST_MODEL"]
+fn pooled_segment_skips_tasks_the_ragged_wave_completed() -> Result<()> {
+    let mut backend = fixture()?;
+    assert!(
+        backend.ragged.is_some(),
+        "fixture pool did not capture a RaggedProgram"
+    );
+    let prompts = [
+        TokenBuffer::from(prompt(0, UNPACKABLE_PROMPT)),
+        TokenBuffer::from(prompt(1, 31)),
+        TokenBuffer::from(prompt(2, 19)),
+    ];
+    let mut steps = Vec::new();
+    for mixed in [false, true] {
+        for index in 0..prompts.len() {
+            backend.reserve_state_for(
+                state(index)?,
+                2 * UNPACKABLE_PROMPT,
+                OutputReadout::Logits,
+            )?;
+        }
+        let mut decodes = Vec::new();
+        for (index, buffer) in prompts.iter().take(2).enumerate() {
+            let prefill = prefill_task(state(index)?, buffer, false)?;
+            let first = argmax(&run(&mut backend, from_ref(&prefill))?[0].1)?;
+            decodes.push(decode_task(state(index)?, first, buffer.len(), 1));
+        }
+        let [long, short] = decodes
+            .try_into()
+            .map_err(|_| Error::invariant("two decoding sequences"))?;
+        let tasks = [long, short, prefill_task(state(2)?, &prompts[2], false)?];
+        let outputs = if mixed {
+            run(&mut backend, &tasks)?
+        } else {
+            let mut serial = Vec::new();
+            for task in &tasks {
+                serial.extend(run(&mut backend, from_ref(task))?);
+            }
+            serial
+        };
+        for (index, (task, buffer)) in tasks.iter().zip(&prompts).enumerate() {
+            let expected = buffer.len() + usize::from(index < 2);
+            assert_eq!(
+                backend.states[&task.state].history.len(),
+                expected,
+                "mixed={mixed} task {index} advanced its cursor once"
+            );
+        }
+        for index in 0..prompts.len() {
+            backend.release_state(state(index)?)?;
+        }
+        steps.push(outputs);
+    }
+    for (index, (actual, expected)) in steps[1].iter().zip(&steps[0]).enumerate() {
+        assert_close(&actual.1, &expected.1, &format!("mixed step task {index}"));
     }
     Ok(())
 }
