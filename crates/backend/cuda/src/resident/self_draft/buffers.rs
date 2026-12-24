@@ -3,7 +3,7 @@ use super::scorer::TreeScorerScratch;
 use super::weights::{AdapterOverlay, SelfDraftWeights};
 use crate::constants::{GDN_PROJECTED_INPUTS, METADATA_FIELDS};
 use crate::device::{CudaDevice, PinnedUpload, device_error};
-use crate::kernel_source::runtime::Allocation;
+use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::resident::slot_batch::states::{RecurrentParameters, prepare_parameters};
 use crate::resident::{ActivationArena, ProgramWeights};
 use infer_core::{Error, Result, TensorId};
@@ -15,13 +15,15 @@ use std::collections::BTreeMap;
 /// `depths`).
 pub(super) const TREE_OUT_ARRAYS: usize = 3;
 
-/// Non-aliasing F32 scratch buffers for one `LoRA` overlay launch.
+/// Non-aliasing scratch buffers for one `LoRA` overlay launch.
 pub(super) struct LoraScratch {
     pub(super) input: Allocation<f32>,
     pub(super) base: Allocation<f32>,
     pub(super) output: Allocation<f32>,
     pub(super) mid: Allocation<f32>,
     pub(super) delta: Allocation<f32>,
+    pub(super) input_bf16: Allocation<bf16>,
+    pub(super) mid_bf16: Allocation<bf16>,
 }
 
 /// Pass-2 recurrent staging buffers read by the snapshot-free tree commit graph.
@@ -122,6 +124,8 @@ fn allocate_lora_scratch(
         output: rt.zeros::<f32>(out_elems)?,
         mid: rt.zeros::<f32>(mid_elems)?,
         delta: rt.zeros::<f32>(out_elems)?,
+        input_bf16: rt.zeros::<bf16>(in_elems)?,
+        mid_bf16: rt.zeros::<bf16>(mid_elems)?,
     }))
 }
 

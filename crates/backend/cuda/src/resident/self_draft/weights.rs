@@ -268,6 +268,11 @@ impl AdapterOverlay {
         self.layers.get(target_key)
     }
 
+    /// Iterate over all uploaded `(target_key, pair)` entries.
+    pub fn iter_pairs(&self) -> impl Iterator<Item = (&str, &AdapterLayerPair)> {
+        self.layers.iter().map(|(k, v)| (k.as_str(), v))
+    }
+
     /// Total device bytes held by uploaded adapter weights.
     #[must_use]
     pub const fn bytes(&self) -> u64 {
@@ -771,10 +776,18 @@ fn per_slot_lora_bytes(
         )
         .and_then(|n| n.checked_add(adapter.rank as u64))
         .ok_or_else(|| Error::invalid("self-draft lora quote overflow"))?;
-    per_lane
+    let f32_bytes = per_lane
         .checked_mul(budget as u64)
         .and_then(|n| n.checked_mul(F32_BYTES as u64))
-        .ok_or_else(|| Error::invalid("self-draft lora byte quote overflow"))
+        .ok_or_else(|| Error::invalid("self-draft lora byte quote overflow"))?;
+    let bf16_bytes = (max_in as u64)
+        .checked_add(adapter.rank as u64)
+        .and_then(|n| n.checked_mul(budget as u64))
+        .and_then(|n| n.checked_mul(size_of::<bf16>() as u64))
+        .ok_or_else(|| Error::invalid("self-draft lora bf16 quote overflow"))?;
+    f32_bytes
+        .checked_add(bf16_bytes)
+        .ok_or_else(|| Error::invalid("self-draft lora total quote overflow"))
 }
 
 fn compute_per_slot_graph_bytes(

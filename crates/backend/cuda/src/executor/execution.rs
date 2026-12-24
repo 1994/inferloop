@@ -1291,9 +1291,16 @@ impl CudaExecutor {
             .or_else(|| pool.self_draft_budget())
             .unwrap_or(1);
         let device = self.loaded.device();
+        let reach_cap = |state_cap: usize| {
+            if pool.has_self_draft() {
+                pool.capacity()
+            } else {
+                state_cap
+            }
+        };
         for &(index, slot) in participants.iter().chain(&homed) {
             let state = &self.states[&tasks[index].state];
-            let tokens = reach(&tasks[index], lanes, state.capacity);
+            let tokens = reach(&tasks[index], lanes, reach_cap(state.capacity));
             if !pool.grow(slot, tokens, device)?
                 || !self.drafter.grow_pages(slot, tokens, device)?
             {
@@ -1488,7 +1495,12 @@ fn lease_slots(
         let Some(slot) = pool.take_free() else {
             break;
         };
-        let tokens = reach(&tasks[index], lanes, states[&tasks[index].state].capacity);
+        let cap = if pool.has_self_draft() {
+            pool.capacity()
+        } else {
+            states[&tasks[index].state].capacity
+        };
+        let tokens = reach(&tasks[index], lanes, cap);
         let assigned = pool
             .assign(slot, tokens, device)
             .and_then(|assigned| Ok(assigned && drafter.assign_pages(slot, tokens, device)?));
@@ -1627,9 +1639,9 @@ fn can_self_draft(
     };
     participants.iter().all(|&(i, _)| tasks[i].plain_greedy)
         && participants.iter().all(|&(i, _)| {
-            states
-                .get(&tasks[i].state)
-                .is_some_and(|s| s.history.len() + budget <= s.capacity)
+            states.get(&tasks[i].state).is_some_and(|s| {
+                s.history.len() < s.capacity && s.history.len() + budget <= pool.capacity()
+            })
         })
 }
 

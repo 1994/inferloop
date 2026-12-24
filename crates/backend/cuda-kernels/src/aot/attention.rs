@@ -33,6 +33,9 @@ const THREADS: u32 = 256;
 const WARP_THREADS: u32 = 32;
 const FAST_SPLIT_THREADS: u32 = 128;
 const FAST_SPLIT_MAX_GROUP: usize = 4;
+/// Queries sharing staged KV per `attn_tree_decode` block (`TREE_ATTN_WARPS`), one warp each.
+const TREE_ATTN_WARPS: usize = 4;
+const TREE_ATTN_THREADS: u32 = 128;
 const FAST_SPLIT_DIM_128: usize = 128;
 const FAST_SPLIT_DIM_256: usize = 256;
 const MAX_CTA_WARPS: usize = 8;
@@ -1952,11 +1955,13 @@ impl FatbinAttention {
         recording.retain(ancestor_masks);
         let entries = attention_entries(self.ordinal)?;
         let func = entries.function(for_format(entry, fmt)?)?;
+        let group = d.heads / d.kv_heads;
+        let q_blocks = (plan.nodes * group).div_ceil(TREE_ATTN_WARPS);
         record_3d(
             recording,
             func,
-            (u32_of(rows)?, u32_of(d.heads)?, 1),
-            WARP_THREADS,
+            (u32_of(plan.slots * d.kv_heads)?, u32_of(q_blocks)?, 1),
+            TREE_ATTN_THREADS,
             false,
             vec![
                 output,

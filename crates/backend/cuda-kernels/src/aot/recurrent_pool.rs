@@ -27,6 +27,9 @@ const TREE_MAX_NODES: usize = 32;
 /// State columns of one `rec_delta_commit_fused` or `rec_delta_commit_pool` block
 /// (`COMMIT_COLS`), one warp each.
 const COMMIT_COLUMNS: usize = 8;
+/// State columns per `rec_delta_tree_verify` block (`TREE_DELTA_WARPS`), one warp each.
+const TREE_DELTA_WARPS: usize = 8;
+const TREE_DELTA_THREADS: u32 = 256;
 
 /// Pool-wide and fused speculative recurrent kernels backed by `recurrent-ops.fatbin`.
 pub struct FatbinRecurrentPool {
@@ -941,8 +944,12 @@ impl FatbinRecurrentPool {
         record_3d(
             recording,
             &func,
-            (u32_of(plan.slots * plan.value_heads)?, u32_of(plan.dim)?, 1),
-            WARP_THREADS,
+            (
+                u32_of(plan.slots * plan.value_heads)?,
+                u32_of(plan.dim.div_ceil(TREE_DELTA_WARPS))?,
+                1,
+            ),
+            TREE_DELTA_THREADS,
             false,
             vec![
                 Argument::buffer(buffers.out),
@@ -1016,8 +1023,12 @@ impl FatbinRecurrentPool {
         record_3d(
             recording,
             &func,
-            (u32_of(plan.slots * plan.value_heads)?, u32_of(plan.dim)?, 1),
-            WARP_THREADS,
+            (
+                u32_of(plan.slots * plan.value_heads)?,
+                u32_of(plan.dim.div_ceil(TREE_DELTA_WARPS))?,
+                1,
+            ),
+            TREE_DELTA_THREADS,
             false,
             vec![
                 state_info.0,

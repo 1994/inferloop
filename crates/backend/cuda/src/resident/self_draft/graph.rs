@@ -13,15 +13,16 @@ use crate::resident::narrow_kv::NarrowCaches;
 use crate::resident::readout::exact_lm_head::matches_hidden_lm_head;
 use crate::resident::readout::token_readout::TokenReadout;
 use crate::resident::{
-    ActivationArena, ActivationDtype, ProgramWeights, batch_projection, nvfp4_gemm, program,
+    ActivationArena, ActivationDtype, ProgramWeights, batch_projection, nvfp4_gemm,
+    prefill_projection, program,
 };
 use crate::resident::{attention_decode, slot_batch::rope};
 use infer_core::{Error, OpId, Result, TensorId};
 use infer_cuda_kernels::contract::{
     AppendBf16Buffers, AppendBuffers, DecodePlan, DraftTreeLogSoftmaxTopK, DraftTreePrepareVerify,
-    KvCache, LMHEAD_MAX_BATCH_ROWS, LanesAppendPlan, Recording, TreeConvCommit, TreeConvPlan,
-    TreeConvVerify, TreeDecodeBf16Buffers, TreeDecodeBuffers, TreeDecodePlan, TreeDeltaCommit,
-    TreeDeltaPlan, TreeDeltaVerify, TreeKvCompactBuffers, TreeKvCompactPlan,
+    KvCache, LMHEAD_MAX_BATCH_ROWS, LanesAppendPlan, NARROW_GRANULE, Recording, TreeConvCommit,
+    TreeConvPlan, TreeConvVerify, TreeDecodeBf16Buffers, TreeDecodeBuffers, TreeDecodePlan,
+    TreeDeltaCommit, TreeDeltaPlan, TreeDeltaVerify, TreeKvCompactBuffers, TreeKvCompactPlan,
 };
 use infer_ir::{DataflowGraph, TensorNode, TensorOp};
 use std::collections::BTreeSet;
@@ -164,6 +165,7 @@ fn record_lora_overlay(
     adapter: &AdapterOverlay,
     target_key: &str,
     lora: &LoraScratch,
+    vendor: &Support,
     lanes: usize,
 ) -> Result<()> {
     let Some(pair) = adapter.get(target_key) else {
@@ -172,52 +174,137 @@ fn record_lora_overlay(
     let in_len = lanes * pair.in_dim;
     let out_len = lanes * pair.out_dim;
     let mid_len = lanes * adapter.rank;
+    let proj_k = &device.kernels().projection;
+    let mid_bf16 = lora
+        .mid_bf16
+        .bf16_buffer()
+        .slice(0..mid_len)
+        .map_err(error)?;
+    if arena.activation_bf16(node.outputs[0]).is_ok() {
+        let src_in = arena.activation_bf16(node.inputs[0]).map_err(error)?;
+        let dst_out = arena.activation_bf16(node.outputs[0]).map_err(error)?;
+        let ran_a = vendor.record_bf16_gemm(
+            scope,
+            src_in,
+            pair.a.bf16_buffer(),
+            mid_bf16,
+            (lanes, adapter.rank, pair.in_dim),
+            false,
+        )?;
+        if ran_a
+            && vendor.record_bf16_gemm(
+                scope,
+                mid_bf16,
+                pair.b.bf16_buffer(),
+                dst_out,
+                (lanes, pair.out_dim, adapter.rank),
+                true,
+            )?
+        {
+            return Ok(());
+        }
+        return record_lora_overlay_f32_fallback(
+            device,
+            scope,
+            node,
+            arena,
+            adapter,
+            target_key,
+            lora,
+            (lanes, in_len, out_len, mid_len),
+        );
+    }
+    let src_in = arena.activation(node.inputs[0]).map_err(error)?;
+    let dst_out = arena.activation(node.outputs[0]).map_err(error)?;
+    if in_len.is_multiple_of(NARROW_GRANULE) {
+        let in_bf16 = lora
+            .input_bf16
+            .bf16_buffer()
+            .slice(0..in_len)
+            .map_err(error)?;
+        proj_k.narrow_bf16(scope, in_bf16, src_in).map_err(error)?;
+        let ran_a = vendor.record_bf16_gemm(
+            scope,
+            in_bf16,
+            pair.a.bf16_buffer(),
+            mid_bf16,
+            (lanes, adapter.rank, pair.in_dim),
+            false,
+        )?;
+        if ran_a
+            && vendor.record_bf16_f32_gemm(
+                scope,
+                mid_bf16,
+                pair.b.bf16_buffer(),
+                dst_out,
+                (lanes, pair.out_dim, adapter.rank),
+                true,
+            )?
+        {
+            return Ok(());
+        }
+    }
+    let base_f32 = buffer(&lora.base)?.slice(0..out_len).map_err(error)?;
+    let mid_f32 = buffer(&lora.mid)?.slice(0..mid_len).map_err(error)?;
+    let delta_f32 = buffer(&lora.delta)?.slice(0..out_len).map_err(error)?;
+    scope.copy(base_f32, dst_out).map_err(error)?;
+    let _ = adapter.record_overlay_f32(
+        device,
+        scope,
+        target_key,
+        lanes,
+        OverlayBuffers {
+            input: src_in,
+            base_out: base_f32,
+            out: dst_out,
+            mid_scratch: mid_f32,
+            delta_scratch: delta_f32,
+        },
+    )?;
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "BF16 arena fallback when cuBLAS is unavailable for a LoRA pair"
+)]
+fn record_lora_overlay_f32_fallback(
+    device: &CudaDevice,
+    scope: &Recording<'_>,
+    node: &TensorNode,
+    arena: &ActivationArena,
+    adapter: &AdapterOverlay,
+    target_key: &str,
+    lora: &LoraScratch,
+    (lanes, in_len, out_len, mid_len): (usize, usize, usize, usize),
+) -> Result<()> {
     let state_k = &device.kernels().state;
     let proj_k = &device.kernels().projection;
+    let src_in = arena.activation_bf16(node.inputs[0]).map_err(error)?;
+    let dst_out = arena.activation_bf16(node.outputs[0]).map_err(error)?;
     let in_f32 = buffer(&lora.input)?.slice(0..in_len).map_err(error)?;
     let base_f32 = buffer(&lora.base)?.slice(0..out_len).map_err(error)?;
     let out_f32 = buffer(&lora.output)?.slice(0..out_len).map_err(error)?;
     let mid_f32 = buffer(&lora.mid)?.slice(0..mid_len).map_err(error)?;
     let delta_f32 = buffer(&lora.delta)?.slice(0..out_len).map_err(error)?;
-    if arena.activation_bf16(node.outputs[0]).is_ok() {
-        let src_in = arena.activation_bf16(node.inputs[0]).map_err(error)?;
-        let dst_out = arena.activation_bf16(node.outputs[0]).map_err(error)?;
-        state_k.widen_bf16(scope, in_f32, src_in).map_err(error)?;
-        state_k
-            .widen_bf16(scope, base_f32, dst_out)
-            .map_err(error)?;
-        let _ = adapter.record_overlay_f32(
-            device,
-            scope,
-            target_key,
-            lanes,
-            OverlayBuffers {
-                input: in_f32,
-                base_out: base_f32,
-                out: out_f32,
-                mid_scratch: mid_f32,
-                delta_scratch: delta_f32,
-            },
-        )?;
-        proj_k.narrow_bf16(scope, dst_out, out_f32).map_err(error)?;
-    } else {
-        let src_in = arena.activation(node.inputs[0]).map_err(error)?;
-        let dst_out = arena.activation(node.outputs[0]).map_err(error)?;
-        scope.copy(base_f32, dst_out).map_err(error)?;
-        let _ = adapter.record_overlay_f32(
-            device,
-            scope,
-            target_key,
-            lanes,
-            OverlayBuffers {
-                input: src_in,
-                base_out: base_f32,
-                out: dst_out,
-                mid_scratch: mid_f32,
-                delta_scratch: delta_f32,
-            },
-        )?;
-    }
+    state_k.widen_bf16(scope, in_f32, src_in).map_err(error)?;
+    state_k
+        .widen_bf16(scope, base_f32, dst_out)
+        .map_err(error)?;
+    let _ = adapter.record_overlay_f32(
+        device,
+        scope,
+        target_key,
+        lanes,
+        OverlayBuffers {
+            input: in_f32,
+            base_out: base_f32,
+            out: out_f32,
+            mid_scratch: mid_f32,
+            delta_scratch: delta_f32,
+        },
+    )?;
+    proj_k.narrow_bf16(scope, dst_out, out_f32).map_err(error)?;
     Ok(())
 }
 
@@ -578,6 +665,82 @@ fn record_other_node(
     }
 }
 
+fn mlp_plan_for_pass(
+    refs: &SelfDraftPoolRefs<'_>,
+    buffers: &SelfDraftBuffers,
+    lanes: usize,
+    pass: PassKind,
+) -> Option<prefill_projection::MlpPlan> {
+    let mlp = prefill_projection::MlpPlan::new(refs.graph, refs.weights, (lanes, refs.nvfp4));
+    if matches!(pass, PassKind::Draft)
+        && refs.graph.nodes.iter().enumerate().any(|(i, n)| {
+            n.op == TensorOp::Linear
+                && mlp.absorbs(i)
+                && buffers.lora_targets.contains_key(&n.inputs[1])
+        })
+    {
+        return None;
+    }
+    Some(mlp)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Records one linear node (with optional fused MLP and Pass-1 LoRA overlay)"
+)]
+fn record_pass_linear(
+    device: &CudaDevice,
+    scope: &Recording<'_>,
+    (index, node): (usize, &TensorNode),
+    arena: &ActivationArena,
+    refs: &mut SelfDraftPoolRefs<'_>,
+    buffers: &SelfDraftBuffers,
+    mlp: Option<&prefill_projection::MlpPlan>,
+    (pass, lanes): (PassKind, usize),
+) -> Result<()> {
+    let fused = if let Some(plan) = mlp {
+        plan.record(
+            scope,
+            (index, &refs.graph.nodes),
+            arena,
+            refs.weights,
+            refs.nvfp4,
+            None,
+        )?
+    } else {
+        false
+    };
+    if !fused {
+        let vendor = batch_projection::verify_vendor_extents(refs.graph, refs.weights, node, lanes)
+            .and(Some(&mut *refs.vendor));
+        batch_projection::record_slots(
+            scope,
+            node,
+            arena,
+            refs.weights,
+            (refs.nvfp4, vendor),
+            None,
+        )?;
+    }
+    if matches!(pass, PassKind::Draft)
+        && let Some(target_key) = buffers.lora_targets.get(&node.inputs[1])
+        && let Some(lora) = buffers.lora.as_ref()
+    {
+        record_lora_overlay(
+            device,
+            scope,
+            node,
+            arena,
+            &refs.draft.adapter,
+            target_key,
+            lora,
+            refs.vendor,
+            lanes,
+        )?;
+    }
+    Ok(())
+}
+
 fn capture_pass(
     device: &CudaDevice,
     refs: &mut SelfDraftPoolRefs<'_>,
@@ -591,8 +754,15 @@ fn capture_pass(
         PassKind::Verify { .. } => &buffers.verify_metadata,
     };
     let stage = matches!(pass, PassKind::Verify { .. });
-    device.tile().capture(|scope| {
+    let quant_plan = nvfp4_gemm::QuantPairPlan::new(refs.graph, refs.weights);
+    let mlp = mlp_plan_for_pass(refs, buffers, lanes, pass);
+    refs.nvfp4.begin_quant_capture();
+    let result = device.tile().capture(|scope| {
         for (index, node) in refs.graph.nodes.iter().enumerate() {
+            if mlp.as_ref().is_some_and(|plan| plan.absorbs(index)) {
+                continue;
+            }
+            refs.nvfp4.enter_quant_node(index, quant_plan.role(index));
             if matches!(
                 pass,
                 PassKind::Verify {
@@ -600,41 +770,20 @@ fn capture_pass(
                 }
             ) && node.outputs.iter().any(|id| Some(*id) == refs.graph.logits)
             {
+                refs.nvfp4.clear_quant_reuse();
                 continue;
             }
             match node.op {
-                TensorOp::Linear => {
-                    let vendor = batch_projection::verify_vendor_extents(
-                        refs.graph,
-                        refs.weights,
-                        node,
-                        lanes,
-                    )
-                    .and(Some(&mut *refs.vendor));
-                    batch_projection::record_slots(
-                        scope,
-                        node,
-                        arena,
-                        refs.weights,
-                        (refs.nvfp4, vendor),
-                        None,
-                    )?;
-                    if matches!(pass, PassKind::Draft)
-                        && let Some(target_key) = buffers.lora_targets.get(&node.inputs[1])
-                        && let Some(lora) = buffers.lora.as_ref()
-                    {
-                        record_lora_overlay(
-                            device,
-                            scope,
-                            node,
-                            arena,
-                            &refs.draft.adapter,
-                            target_key,
-                            lora,
-                            lanes,
-                        )?;
-                    }
-                }
+                TensorOp::Linear => record_pass_linear(
+                    device,
+                    scope,
+                    (index, node),
+                    arena,
+                    refs,
+                    buffers,
+                    mlp.as_ref(),
+                    (pass, lanes),
+                )?,
                 TensorOp::Rope { .. } => {
                     let _ = rope::record(scope, node, arena, refs.weights, metadata)?;
                 }
@@ -672,7 +821,9 @@ fn capture_pass(
             }
         }
         Ok(())
-    })
+    });
+    refs.nvfp4.end_quant_capture();
+    result
 }
 
 fn record_draft_tail(
@@ -1066,6 +1217,23 @@ fn warm_self_draft_vendor(refs: &mut SelfDraftPoolRefs<'_>, lanes: usize) -> Res
             refs.vendor.warm(lanes, dense, outputs, columns)?;
         } else {
             refs.vendor.warm_bf16(lanes, dense, outputs, columns)?;
+        }
+    }
+    let rank = refs.draft.adapter.rank;
+    let mut lora_shapes = BTreeSet::new();
+    for (_, pair) in refs.draft.adapter.iter_pairs() {
+        if lora_shapes.insert((pair.in_dim, rank, false)) {
+            refs.vendor
+                .warm_bf16_buffer(lanes, pair.a.bf16_buffer(), rank, pair.in_dim, false)?;
+        }
+        if lora_shapes.insert((rank, pair.out_dim, narrows)) {
+            refs.vendor.warm_bf16_buffer(
+                lanes,
+                pair.b.bf16_buffer(),
+                pair.out_dim,
+                rank,
+                narrows,
+            )?;
         }
     }
     Ok(())
