@@ -1505,10 +1505,7 @@ fn select_prompt_width(
             // A draft that prefills the prompt itself retains its own prompt workspace beside the
             // target's. Keep that pair on the joint 1024-row rung so long private states remain
             // fundable; a block draft reads the target's taps and owns no prompt graph.
-            if draft_prompts
-                && weights.attention_profile.is_bf16()
-                && wide > WIDER_PREFILL_LANES
-            {
+            if draft_prompts && weights.attention_profile.is_bf16() && wide > WIDER_PREFILL_LANES {
                 continue;
             }
             let needed = prompt_logits::required_bytes(graph, weights, wide)?;
