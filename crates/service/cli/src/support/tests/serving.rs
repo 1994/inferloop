@@ -1,4 +1,5 @@
 use super::super::serving::*;
+use infer_core::map::BoundedMap;
 use infer_runtime::RuntimeConfig;
 
 #[test]
@@ -105,4 +106,18 @@ fn a_fully_funded_pool_does_not_shrink_the_program_workspace_limit() {
     assert_eq!(program_workspace_limit(Some(1000), Some(0), 9), 1000);
     assert_eq!(program_workspace_limit(None, Some(5), 9), 5);
     assert_eq!(program_workspace_limit(None, None, 9), 9);
+}
+
+/// 62 sequences at a million-token context address about two million 32-token pages, which the
+/// page ledger refused, so the model could not load (#529).
+#[test]
+fn a_long_context_model_gets_a_ledger_that_can_be_built() {
+    let addressable = 62 * (1_048_576 / 32);
+    assert!(BoundedMap::<usize, ()>::new(addressable).is_err());
+    let pages = logical_pages(addressable);
+    assert!(BoundedMap::<usize, ()>::new(pages).is_ok());
+    // One sequence's whole context still fits, and smaller pools are tracked exactly.
+    assert!(pages >= 1_048_576 / 32);
+    assert_eq!(logical_pages(5000), 5000);
+    assert_eq!(logical_pages(0), 1);
 }
