@@ -28,6 +28,7 @@
 #include <limits.h>
 #include <math.h>
 #include <cstdint>
+#include "common/activation.cuh"
 #include "common/convert.cuh"
 #include "common/math.cuh"
 #include "common/mma.cuh"
@@ -42,6 +43,9 @@ using infer_cuda::fp8_e4m3_to_f32_sw;
 using infer_cuda::fp8x2_to_f32x2;
 using infer_cuda::pack_f162;
 using infer_cuda::sigmoid_f;
+using infer_cuda::load_act;
+using infer_cuda::load_quad;
+using infer_cuda::store_act;
 
 }  // namespace
 #include "gemv_core.cuh"

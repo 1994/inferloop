@@ -6,12 +6,12 @@ use super::core_module::{
 use super::driver::Function;
 use super::runtime::{Argument, Device};
 use super::stream_residual::{gdn_conv_verify_lanes, gdn_conv_verify_lanes_bf16};
-use crate::contract::buffer::{Bf16, Buffer, Width};
+use crate::contract::buffer::{Bf16, Buffer, FloatBuffer, Width};
 use crate::contract::kernels::{
     CONV_HISTORY, ChunkBf16Buffers, ChunkBuffers, ConvBf16Buffers, ConvBuffers, DeltaBf16Buffers,
     DeltaBuffers, DeltaScanBf16Buffers, GateBf16Buffers, GateBuffers, PreparedDeltaBf16Buffers,
     PreparedDeltaBuffers, RaggedConvBf16Buffers, RaggedConvBuffers, RaggedDeltaBf16Buffers,
-    RaggedDeltaBuffers, Recurrent, StateBuffer,
+    RaggedDeltaBuffers, Recurrent,
 };
 use crate::contract::plan::{
     ConvKernel, DeltaKernel, DeltaStepPlan, RaggedConvPlan, RaggedDeltaPlan, RecurrentShape,
@@ -150,17 +150,17 @@ pub(super) fn require_min(buf: Buffer<'_, i32>, name: &str, min: usize) -> Resul
 
 pub(super) fn state_arg(
     recording: &Recording<'_>,
-    state: StateBuffer<'_>,
+    state: FloatBuffer<'_>,
     name: &str,
     expected: usize,
 ) -> Result<(Argument, i32)> {
     match state {
-        StateBuffer::F32(buf) => {
+        FloatBuffer::F32(buf) => {
             let checked = buf.require(name, expected)?;
             recording.retain(checked);
             Ok((Argument::buffer(checked), 0))
         }
-        StateBuffer::Bf16(buf) => {
+        FloatBuffer::Bf16(buf) => {
             let checked = buf.require(name, expected)?;
             recording.retain(checked);
             Ok((Argument::buffer(checked), 1))
@@ -170,17 +170,17 @@ pub(super) fn state_arg(
 
 fn snapshot_arg(
     recording: &Recording<'_>,
-    state: StateBuffer<'_>,
-    snapshot: StateBuffer<'_>,
+    state: FloatBuffer<'_>,
+    snapshot: FloatBuffer<'_>,
     expected: usize,
 ) -> Result<Argument> {
     match (state, snapshot) {
-        (StateBuffer::F32(_), StateBuffer::F32(buf)) => {
+        (FloatBuffer::F32(_), FloatBuffer::F32(buf)) => {
             let checked = buf.require("delta snapshot", expected)?;
             recording.retain(checked);
             Ok(Argument::buffer(checked))
         }
-        (StateBuffer::Bf16(_), StateBuffer::Bf16(buf)) => {
+        (FloatBuffer::Bf16(_), FloatBuffer::Bf16(buf)) => {
             let checked = buf.require("delta snapshot", expected)?;
             recording.retain(checked);
             Ok(Argument::buffer(checked))
@@ -247,7 +247,7 @@ impl FatbinRecurrent {
         &self,
         recording: &Recording<'_>,
         plan: &DeltaStepPlan,
-        snapshot: Option<StateBuffer<'_>>,
+        snapshot: Option<FloatBuffer<'_>>,
         buffers: DeltaBuffers<'_>,
     ) -> Result<()> {
         let DeltaStepPlan {
@@ -507,7 +507,7 @@ impl Recurrent for FatbinRecurrent {
         &self,
         recording: &Recording<'_>,
         plan: &DeltaStepPlan,
-        snapshot: StateBuffer<'_>,
+        snapshot: FloatBuffer<'_>,
         buffers: DeltaBuffers<'_>,
     ) -> Result<()> {
         if plan.lanes.is_some() {
@@ -1021,7 +1021,7 @@ impl Recurrent for FatbinRecurrent {
         &self,
         recording: &Recording<'_>,
         plan: &DeltaStepPlan,
-        snapshot: StateBuffer<'_>,
+        snapshot: FloatBuffer<'_>,
         buffers: DeltaBf16Buffers<'_>,
     ) -> Result<()> {
         if plan.lanes.is_some() {
@@ -1396,7 +1396,7 @@ type ConvCheckpointRaw<'a, T> = (
     Buffer<'a, i32>,
 );
 type DeltaStepRaw<'a, T> = (
-    StateBuffer<'a>,
+    FloatBuffer<'a>,
     Buffer<'a, T>,
     Buffer<'a, T>,
     Buffer<'a, T>,
@@ -1406,7 +1406,7 @@ type DeltaStepRaw<'a, T> = (
     Buffer<'a, i32>,
 );
 type DeltaPreparedRaw<'a, T, O> = (
-    StateBuffer<'a>,
+    FloatBuffer<'a>,
     Buffer<'a, O>,
     Buffer<'a, T>,
     Buffer<'a, f32>,
@@ -1415,7 +1415,7 @@ type DeltaPreparedRaw<'a, T, O> = (
     Buffer<'a, i32>,
 );
 type DeltaScanRaw<'a, T, O> = (
-    StateBuffer<'a>,
+    FloatBuffer<'a>,
     Buffer<'a, O>,
     Buffer<'a, T>,
     Buffer<'a, T>,
@@ -1442,7 +1442,7 @@ type ChunkRaw<'a, T> = (
     Buffer<'a, T>,
     Buffer<'a, f32>,
     Buffer<'a, f32>,
-    StateBuffer<'a>,
+    FloatBuffer<'a>,
     Buffer<'a, f32>,
     Buffer<'a, i32>,
 );
@@ -1538,7 +1538,7 @@ impl FatbinRecurrent {
         &self,
         recording: &Recording<'_>,
         plan: &DeltaStepPlan,
-        snapshot: Option<StateBuffer<'_>>,
+        snapshot: Option<FloatBuffer<'_>>,
         (state, output, qkv, beta, alpha, decay, bias, metadata): DeltaStepRaw<'_, T>,
         symbol: &'static str,
     ) -> Result<()> {
@@ -2252,7 +2252,7 @@ impl FatbinRecurrent {
         plan: &RaggedDeltaPlan,
         (out, state, qkv, beta, alpha): (
             Buffer<'_, T>,
-            StateBuffer<'_>,
+            FloatBuffer<'_>,
             Buffer<'_, T>,
             Buffer<'_, T>,
             Buffer<'_, T>,

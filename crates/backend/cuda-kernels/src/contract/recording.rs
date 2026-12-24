@@ -3,8 +3,8 @@
 //! The resident graph captures launches once and replays them, so a family method records and never
 //! waits. The forms differ only in how an implementation reaches the capture: cuTile records
 //! through an abstract [`CaptureScope`], while a driver launch goes to a stream in capture mode.
-use crate::contract::buffer::Buffer;
 use crate::contract::buffer::Owner;
+use crate::contract::buffer::{Buffer, FloatBuffer};
 use infer_core::{Error, Result};
 use std::any::TypeId;
 use std::cell::RefCell;
@@ -97,6 +97,14 @@ impl Recording<'_> {
     pub fn retain<T>(&self, buffer: Buffer<'_, T>) {
         if let (Some(owners), Some(owner)) = (self.owners(), buffer.owner()) {
             owners.borrow_mut().push(Arc::clone(owner));
+        }
+    }
+
+    /// [`Self::retain`] of a buffer in either float element type.
+    pub fn retain_float(&self, buffer: FloatBuffer<'_>) {
+        match buffer {
+            FloatBuffer::F32(buffer) => self.retain(buffer),
+            FloatBuffer::Bf16(buffer) => self.retain(buffer),
         }
     }
 

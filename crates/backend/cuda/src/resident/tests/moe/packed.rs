@@ -671,9 +671,9 @@ fn fused_stream_residual_kernels_match_reference() -> Result<()> {
             .stream_residual
             .scale_split_silu(
                 scope,
-                buffer(&silu_dev)?,
-                Some(buffer(&tail_dev)?),
-                buffer(&hx_dev)?,
+                buffer(&silu_dev)?.into(),
+                Some(buffer(&tail_dev)?.into()),
+                buffer(&hx_dev)?.into(),
                 scale,
                 rows,
                 total_w,
@@ -684,12 +684,12 @@ fn fused_stream_residual_kernels_match_reference() -> Result<()> {
             .stream_residual
             .gated_add_scatter(
                 scope,
-                buffer(&scat_dev)?,
-                buffer(&res_dev)?,
-                buffer(&moe_dev)?,
-                buffer(&shexp_dev)?,
-                buffer(&sgate_dev)?,
-                buffer(&inj_dev)?,
+                buffer(&scat_dev)?.into(),
+                buffer(&res_dev)?.into(),
+                buffer(&moe_dev)?.into(),
+                buffer(&shexp_dev)?.into(),
+                buffer(&sgate_dev)?.into(),
+                buffer(&inj_dev)?.into(),
                 StreamShape {
                     rows,
                     streams,

@@ -1502,6 +1502,15 @@ impl SlotPool {
         }))
     }
 
+    /// Rejects a paged slot that leased no pages: its table still names page zero, so its rows
+    /// would land in another slot's KV.
+    fn require_leased_pages(&self, mut slots: impl Iterator<Item = usize>) -> Result<()> {
+        if slots.any(|slot| self.slot_owned_pages(slot).is_some_and(<[i32]>::is_empty)) {
+            return Err(Error::invariant("slot replay without leased KV pages"));
+        }
+        Ok(())
+    }
+
     /// Physical page IDs currently owned by `slot`, or `None` when unpaged or out of range.
     #[must_use]
     pub(crate) fn slot_owned_pages(&self, slot: usize) -> Option<&[i32]> {
@@ -2685,6 +2694,7 @@ impl SlotPool {
         lanes: &[SlotVerifyLane],
         readout: LaneReadout<'_>,
     ) -> Result<batch::BatchReadout> {
+        self.require_leased_pages(lanes.iter().map(|&(slot, ..)| slot))?;
         self.wait_pending_commits(device)?;
         let full = self
             .verify

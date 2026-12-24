@@ -283,11 +283,13 @@ extern "C" __global__ void __launch_bounds__(THREADS) dense_mma_reduce_bf16(
     }
 }
 
-// Fused hyper-connection `up` BF16 projection + `stream_gate_mean` for `M = 1` (bit-exact).
-extern "C" __global__ void __launch_bounds__(THREADS) dense_gemv_hc_up_gate(
-    float* __restrict__ out, const float* __restrict__ lo, const __nv_bfloat16* __restrict__ weight,
-    const float* __restrict__ xn, int hidden, int columns, int streams) {
-    await_predecessor();
+namespace {
+
+// Fused hyper-connection `up` BF16 projection + `stream_gate_mean` for `M = 1`.
+template <typename T>
+__device__ __forceinline__ void project_hc_up_gate(
+    T* __restrict__ out, const T* __restrict__ lo, const __nv_bfloat16* __restrict__ weight,
+    const T* __restrict__ xn, int hidden, int columns, int streams) {
     const int warp = static_cast<int>(threadIdx.x) / WARP;
     const int lane = static_cast<int>(threadIdx.x) % WARP;
     const int d = static_cast<int>(blockIdx.x) * WARPS + warp;
@@ -295,30 +297,31 @@ extern "C" __global__ void __launch_bounds__(THREADS) dense_gemv_hc_up_gate(
         return;
     }
     const int vectors = columns / VECTOR;
+    // Walk the streams by pointer: one address each stays live instead of a product per stream.
+    const uint4* w_ptr =
+        reinterpret_cast<const uint4*>(weight + static_cast<int64_t>(d) * columns);
+    const int64_t stream_vectors = static_cast<int64_t>(hidden) * vectors;
+    const T* x = xn + d;
     float acc = 0.0f;
     if (vectors == WARP) {
-        const float4 low = *reinterpret_cast<const float4*>(lo + lane * VECTOR);
-        const float4 high = *reinterpret_cast<const float4*>(lo + lane * VECTOR + 4);
-        for (int s = 0; s < streams; ++s) {
-            const uint4* w_ptr = reinterpret_cast<const uint4*>(
-                weight + (static_cast<int64_t>(s) * hidden + d) * columns);
+        const float4 low = load_quad(lo, 2 * lane);
+        const float4 high = load_quad(lo, 2 * lane + 1);
+        for (int s = 0; s < streams; ++s, w_ptr += stream_vectors, x += hidden) {
             float g = dot8(__ldcs(w_ptr + lane), low, high, 0.0f);
 #pragma unroll
             for (int offset = WARP / 2; offset > 0; offset /= 2) {
                 g += __shfl_xor_sync(0xffffffffu, g, offset);
             }
             if (lane == 0) {
-                acc += xn[static_cast<int64_t>(s) * hidden + d] * sigmoid_f(g);
+                acc += load_act(*x) * sigmoid_f(g);
             }
         }
     } else {
-        for (int s = 0; s < streams; ++s) {
-            const uint4* w_ptr = reinterpret_cast<const uint4*>(
-                weight + (static_cast<int64_t>(s) * hidden + d) * columns);
+        for (int s = 0; s < streams; ++s, w_ptr += stream_vectors, x += hidden) {
             float g = 0.0f;
             for (int v = lane; v < vectors; v += WARP) {
-                const float4 low = *reinterpret_cast<const float4*>(lo + v * VECTOR);
-                const float4 high = *reinterpret_cast<const float4*>(lo + v * VECTOR + 4);
+                const float4 low = load_quad(lo, 2 * v);
+                const float4 high = load_quad(lo, 2 * v + 1);
                 g = dot8(__ldcs(w_ptr + v), low, high, g);
             }
 #pragma unroll
@@ -326,28 +329,66 @@ extern "C" __global__ void __launch_bounds__(THREADS) dense_gemv_hc_up_gate(
                 g += __shfl_xor_sync(0xffffffffu, g, offset);
             }
             if (lane == 0) {
-                acc += xn[static_cast<int64_t>(s) * hidden + d] * sigmoid_f(g);
+                acc += load_act(*x) * sigmoid_f(g);
             }
         }
     }
     if (lane == 0) {
-        out[d] = acc / static_cast<float>(streams);
+        store_act(out + d, acc / static_cast<float>(streams));
     }
+}
+
+}  // namespace
+
+extern "C" __global__ void __launch_bounds__(THREADS, 4) dense_gemv_hc_up_gate(
+    float* __restrict__ out, const float* __restrict__ lo,
+    const __nv_bfloat16* __restrict__ weight, const float* __restrict__ xn,
+    int hidden, int columns, int streams) {
+    await_predecessor();
+    project_hc_up_gate(out, lo, weight, xn, hidden, columns, streams);
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS, 4) dense_gemv_hc_up_gate_bf16(
+    uint16_t* __restrict__ out, const uint16_t* __restrict__ lo,
+    const __nv_bfloat16* __restrict__ weight, const uint16_t* __restrict__ xn,
+    int hidden, int columns, int streams) {
+    await_predecessor();
+    project_hc_up_gate(out, lo, weight, xn, hidden, columns, streams);
 }
 
 // Fused hyper-connection `up` BF16 MMA projection + `stream_gate_mean` for `2 <= M <= 16`.
 extern "C" __global__ void __launch_bounds__(THREADS) dense_mma_hc_up_gate_rows8(
-    float* __restrict__ out, const float* __restrict__ lo, const __nv_bfloat16* __restrict__ weight,
-    const float* __restrict__ xn, int batch_rows, int hidden, int columns, int streams) {
+    float* __restrict__ out, const float* __restrict__ lo,
+    const __nv_bfloat16* __restrict__ weight, const float* __restrict__ xn,
+    int batch_rows, int hidden, int columns, int streams) {
     await_predecessor();
-    project_mma_hc_up_gate_rows<MAX_BATCH_ROWS_8>(out, lo, weight, xn, batch_rows, hidden, columns,
-                                                  streams);
+    project_mma_hc_up_gate_rows<MAX_BATCH_ROWS_8>(
+        out, lo, weight, xn, batch_rows, hidden, columns, streams);
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS) dense_mma_hc_up_gate_rows8_bf16(
+    uint16_t* __restrict__ out, const uint16_t* __restrict__ lo,
+    const __nv_bfloat16* __restrict__ weight, const uint16_t* __restrict__ xn,
+    int batch_rows, int hidden, int columns, int streams) {
+    await_predecessor();
+    project_mma_hc_up_gate_rows<MAX_BATCH_ROWS_8>(
+        out, lo, weight, xn, batch_rows, hidden, columns, streams);
 }
 
 extern "C" __global__ void __launch_bounds__(THREADS, 4) dense_mma_hc_up_gate_rows16(
-    float* __restrict__ out, const float* __restrict__ lo, const __nv_bfloat16* __restrict__ weight,
-    const float* __restrict__ xn, int batch_rows, int hidden, int columns, int streams) {
+    float* __restrict__ out, const float* __restrict__ lo,
+    const __nv_bfloat16* __restrict__ weight, const float* __restrict__ xn,
+    int batch_rows, int hidden, int columns, int streams) {
     await_predecessor();
-    project_mma_hc_up_gate_rows<MAX_BATCH_ROWS_16>(out, lo, weight, xn, batch_rows, hidden, columns,
-                                                   streams);
+    project_mma_hc_up_gate_rows<MAX_BATCH_ROWS_16>(
+        out, lo, weight, xn, batch_rows, hidden, columns, streams);
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS, 4) dense_mma_hc_up_gate_rows16_bf16(
+    uint16_t* __restrict__ out, const uint16_t* __restrict__ lo,
+    const __nv_bfloat16* __restrict__ weight, const uint16_t* __restrict__ xn,
+    int batch_rows, int hidden, int columns, int streams) {
+    await_predecessor();
+    project_mma_hc_up_gate_rows<MAX_BATCH_ROWS_16>(
+        out, lo, weight, xn, batch_rows, hidden, columns, streams);
 }

@@ -1,5 +1,5 @@
 //! Kernel contract for standalone Engram / per-layer n-gram embedding (PLE) operators.
-use crate::contract::buffer::Buffer;
+use crate::contract::buffer::{Buffer, FloatBuffer};
 use crate::contract::recording::Recording;
 use crate::contract::stream_residual::StreamShape;
 use infer_core::{Error, Result};
@@ -54,10 +54,10 @@ pub trait PleOps: Send + Sync {
     fn ple_gate(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        key: Buffer<'_, f32>,
-        query: Buffer<'_, f32>,
-        value: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        key: FloatBuffer<'_>,
+        query: FloatBuffer<'_>,
+        value: FloatBuffer<'_>,
         shape: StreamShape,
     ) -> Result<()> {
         let _ = (recording, out, key, query, value, shape);
@@ -74,9 +74,9 @@ pub trait PleOps: Send + Sync {
     fn ple_dilated_conv_lanes(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
         state: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
+        x: FloatBuffer<'_>,
         weight: Buffer<'_, f32>,
         metadata: Buffer<'_, i32>,
         lanes: usize,
@@ -107,9 +107,9 @@ pub trait PleOps: Send + Sync {
     fn ple_dilated_conv_prefill(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
         state: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
+        x: FloatBuffer<'_>,
         weight: Buffer<'_, f32>,
         metadata: Buffer<'_, i32>,
         plan: DilatedConvPlan,

@@ -17,7 +17,7 @@ use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::bf16;
 use infer_core::Result;
 use infer_cuda_kernels::contract::{
-    Bf16, Buffer, ChunkBf16Buffers, ChunkBuffers, Recording, Recurrent, RecurrentShape, StateBuffer,
+    Bf16, Buffer, ChunkBf16Buffers, ChunkBuffers, FloatBuffer, Recording, Recurrent, RecurrentShape,
 };
 
 /// Tokens per chunk.
@@ -80,7 +80,7 @@ pub(super) fn record_bf16(
     shape: RecurrentShape,
     qkv: Buffer<'_, Bf16>,
     [betas, decays, output]: [Buffer<'_, f32>; CHUNK_F32_OPERANDS],
-    (state, metadata): (StateBuffer<'_>, Buffer<'_, i32>),
+    (state, metadata): (FloatBuffer<'_>, Buffer<'_, i32>),
 ) -> Result<()> {
     recurrent
         .chunk_bf16(
@@ -112,7 +112,7 @@ pub(super) fn record(
     scratch: &Scratch,
     shape: RecurrentShape,
     [qkv, betas, decays, output]: [Buffer<'_, f32>; CHUNK_OPERANDS],
-    state: StateBuffer<'_>,
+    state: FloatBuffer<'_>,
     metadata: Buffer<'_, i32>,
 ) -> Result<()> {
     recurrent

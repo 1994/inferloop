@@ -1195,6 +1195,7 @@ fn capture_verify_pair(
 /// once before capture: cuBLAS picks its algorithm on first sight, which capture forbids.
 fn warm_self_draft_vendor(refs: &mut SelfDraftPoolRefs<'_>, lanes: usize) -> Result<()> {
     let narrows = refs.weights.activation_dtype == ActivationDtype::F32;
+    let wide = ActivationArena::wide_projections(refs.graph);
     let mut shapes = BTreeSet::new();
     for node in &refs.graph.nodes {
         let Some((_, outputs, columns)) =
@@ -1210,11 +1211,14 @@ fn warm_self_draft_vendor(refs: &mut SelfDraftPoolRefs<'_>, lanes: usize) -> Res
         else {
             continue;
         };
-        if !shapes.insert((outputs, columns)) {
+        let widens = !narrows && node.inputs.get(1).is_some_and(|id| wide.contains(id));
+        if !shapes.insert((outputs, columns, widens)) {
             continue;
         }
         if narrows {
             refs.vendor.warm(lanes, dense, outputs, columns)?;
+        } else if widens {
+            refs.vendor.warm_bf16_f32(lanes, dense, outputs, columns)?;
         } else {
             refs.vendor.warm_bf16(lanes, dense, outputs, columns)?;
         }

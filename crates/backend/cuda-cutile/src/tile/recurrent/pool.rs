@@ -6,10 +6,10 @@ use crate::tile::{backend_error, borrowed, capture_scope};
 use cuda_core::DType;
 use cutile::prelude::*;
 use infer_core::Result;
-use infer_cuda_kernels::contract::buffer::Buffer;
+use infer_cuda_kernels::contract::buffer::{Buffer, FloatBuffer};
 use infer_cuda_kernels::contract::kernels::{
     CONV_HISTORY, DELTA_STAGED_INPUTS, FusedConvBuffers, FusedDeltaBuffers, LaneBuffers,
-    PoolDeltaBuffers, RecurrentPool, ReplayBuffers, StateBuffer,
+    PoolDeltaBuffers, RecurrentPool, ReplayBuffers,
 };
 use infer_cuda_kernels::contract::plan::{DeltaStepPlan, PoolConvPlan, PoolDeltaPlan};
 use infer_cuda_kernels::contract::recording::Recording;
@@ -407,7 +407,7 @@ impl RecurrentPool for TileRecurrentPool {
         &self,
         recording: &Recording<'_>,
         plan: &PoolDeltaPlan,
-        state: StateBuffer<'_>,
+        state: FloatBuffer<'_>,
         replay: ReplayBuffers<'_>,
     ) -> Result<bool> {
         stream_residual::gdn_replay_flush(self.ordinal, recording, plan, state, &replay)

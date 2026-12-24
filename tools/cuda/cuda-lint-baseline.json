@@ -15,7 +15,7 @@
     "core-ops/moe_fallback.cuh::core_moe_route": 166,
     "core-ops/norm_quant.cuh::core_norm_fp4": 164,
     "cutlass-fmha-sm90a/cutlass_fmha_sm90a.cu::cutlass_fmha_sm90a_impl": 306,
-    "dense-gemv/gemv_hc_mma.cuh::project_mma_hc_up_gate_rows": 306,
+    "dense-gemv/gemv_hc_mma.cuh::project_mma_hc_up_gate_rows": 294,
     "dense-gemv/gemv_mma.cuh::project_mma_rows": 258,
     "encoder-ops/bidir_attn.cuh::bidir_attn_d512_impl": 260,
     "encoder-ops/bidir_attn.cuh::bidir_attn_full_d_impl": 222,

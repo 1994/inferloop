@@ -11,7 +11,7 @@ use cutile::half::{bf16, f16};
 use cutile::prelude::*;
 use cutile::tile_kernel::CompileOptions;
 use infer_core::{Error, Result};
-use infer_cuda_kernels::contract::buffer::{Bf16, Buffer, F16, Fp4Pair, Fp8};
+use infer_cuda_kernels::contract::buffer::{Bf16, Buffer, F16, FloatBuffer, Fp4Pair, Fp8};
 use infer_cuda_kernels::contract::grouped_int::{
     CodePacking, GROUPED_INT_GEMM_ROWS, GROUPED_INT_TILE_ROWS, GroupedIntLayout, GroupedIntPlan,
     GroupedIntWeight,
@@ -760,12 +760,13 @@ impl Projection for TileProjection {
         &self,
         recording: &Recording<'_>,
         rows: usize,
-        out: Buffer<'_, f32>,
-        lo: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        lo: FloatBuffer<'_>,
         weight: Buffer<'_, Bf16>,
-        xn: Buffer<'_, f32>,
+        xn: FloatBuffer<'_>,
         streams: usize,
     ) -> Result<bool> {
+        let [out, lo, xn] = FloatBuffer::all_f32([out, lo, xn])?;
         dense_gemv::project_hc_up_gate(self.ordinal, recording, rows, out, lo, weight, xn, streams)
     }
 

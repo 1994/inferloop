@@ -38,7 +38,7 @@ pub use block_residual::{
     MAX_MIX_QUERIES, MAX_SHORT_CONVS, MAX_UNIT_NORM_SOURCES, MixNorm, Positions, Rows,
     SHORT_CONV_TAPS, ShortConv, ShortConvOperands,
 };
-pub use buffer::{Bf16, Buffer, F16, Fp4Pair, Fp8, NvFp4Kv, Owner, Width};
+pub use buffer::{Bf16, Buffer, F16, FloatBuffer, Fp4Pair, Fp8, NvFp4Kv, Owner, Width};
 pub use draft::{
     DRAFT_KEY_TILE, DRAFT_ROW_TILE, Draft, DraftAddNorm, DraftAttention, DraftCausalWalk,
     DraftContextSplit, DraftConv, DraftGatedMsg, DraftGatherExactPred, DraftL2ScaleNorm, DraftNorm,
@@ -71,8 +71,8 @@ pub use kernels::{
     ProductBuffers, Projection, REPLAY_CURSOR_FIELDS, RaggedConvBf16Buffers, RaggedConvBuffers,
     RaggedDeltaBf16Buffers, RaggedDeltaBuffers, Recurrent, RecurrentPool, ReplayBuffers, Rope,
     RopeBf16Buffers, RopeBuffers, RouteCompaction, Sampling, SegmentBf16Input, SegmentInput,
-    SegmentWeight, State, StateBuffer, TreeConvCommit, TreeConvPlan, TreeConvVerify,
-    TreeDeltaCommit, TreeDeltaPlan, TreeDeltaVerify, WeightRef,
+    SegmentWeight, State, TreeConvCommit, TreeConvPlan, TreeConvVerify, TreeDeltaCommit,
+    TreeDeltaPlan, TreeDeltaVerify, WeightRef,
 };
 pub use plan::{
     BinaryOp, ConvKernel, DeltaKernel, DeltaStepPlan, DenseKernel, DenseRowsPlan, DownPlan,
@@ -88,8 +88,8 @@ pub use ple::{DilatedConvPlan, MAX_PLE_CONV_HISTORY, PleGatherFormat, PleGatherP
 pub use recording::{Foreign, Recording};
 pub use stream_residual::{
     QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM, QSA_MAX_SPLITS, QSA_MAX_TOP_BLOCKS, QSA_RAW_RING_SLOTS,
-    SparseAttentionBuffers, SparseAttentionPlan, SparseQsaScratch, StreamResidualOps, StreamShape,
-    qsa_partial_rows, qsa_splits,
+    ScatterNormBuffers, SparseAttentionBuffers, SparseAttentionPlan, SparseQsaScratch,
+    StreamResidualOps, StreamShape, qsa_partial_rows, qsa_splits,
 };
 pub use target::Arch;
 pub use vision::{Gelu, Pack, PositionTaps, Vision, VisionDense, VisionNorm, VisionRope};

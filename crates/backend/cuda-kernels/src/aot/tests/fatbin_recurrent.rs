@@ -1,12 +1,13 @@
 use crate::aot::kernels;
 use crate::aot::ops::pack_parameters;
 use crate::aot::runtime::{Allocation, Device, bf16};
+use crate::contract::buffer::FloatBuffer;
 use crate::contract::kernels::{
     ChunkBf16Buffers, ChunkBuffers, ConvBf16Buffers, ConvBuffers, DeltaBuffers,
     DeltaScanBf16Buffers, FusedConvBf16Buffers, FusedConvBuffers, FusedDeltaBuffers,
     GateBf16Buffers, GateBuffers, PoolDeltaBf16Buffers, PoolDeltaBuffers, PreparedDeltaBuffers,
     RaggedConvBf16Buffers, RaggedConvBuffers, RaggedDeltaBf16Buffers, RaggedDeltaBuffers,
-    Recurrent, RecurrentPool, StateBuffer,
+    Recurrent, RecurrentPool,
 };
 use crate::contract::plan::{
     ConvKernel, DeltaKernel, DeltaStepPlan, PoolConvPlan, PoolDeltaPlan, RaggedConvPlan,
@@ -395,11 +396,11 @@ fn select_state<'a>(
     bf16_state: bool,
     f_alloc: &'a Allocation<f32>,
     b_alloc: &'a Allocation<bf16>,
-) -> StateBuffer<'a> {
+) -> FloatBuffer<'a> {
     if bf16_state {
-        StateBuffer::Bf16(b_alloc.bf16_buffer())
+        FloatBuffer::Bf16(b_alloc.bf16_buffer())
     } else {
-        StateBuffer::F32(f_alloc.buffer())
+        FloatBuffer::F32(f_alloc.buffer())
     }
 }
 
@@ -869,7 +870,7 @@ fn verify_pool_dim(device: &Device, dim: usize) {
     };
     run_graph(device, |rec| {
         let bufs = PoolDeltaBuffers {
-            state: StateBuffer::F32(state_dev.buffer()),
+            state: FloatBuffer::F32(state_dev.buffer()),
             qkv: qkv_dev.buffer(),
             beta: beta_dev.buffer(),
             alpha: alpha_dev.buffer(),
@@ -939,9 +940,9 @@ fn verify_fused_delta_slot(device: &Device) {
         rec_family.delta_checkpoint(
             rec,
             &step_plan,
-            StateBuffer::F32(snap_dev.buffer()),
+            FloatBuffer::F32(snap_dev.buffer()),
             DeltaBuffers {
-                state: StateBuffer::F32(state_dev.buffer()),
+                state: FloatBuffer::F32(state_dev.buffer()),
                 output: o_arr[0].buffer(),
                 qkv: q_arr[0].buffer(),
                 beta: b_arr[0].buffer(),
@@ -952,7 +953,7 @@ fn verify_fused_delta_slot(device: &Device) {
             },
         )?;
         let fused_bufs = FusedDeltaBuffers {
-            state: StateBuffer::F32(state_dev.buffer()),
+            state: FloatBuffer::F32(state_dev.buffer()),
             qkv: [q_arr[0].buffer(), q_arr[1].buffer(), q_arr[2].buffer()],
             beta: [b_arr[0].buffer(), b_arr[1].buffer(), b_arr[2].buffer()],
             alpha: [a_arr[0].buffer(), a_arr[1].buffer(), a_arr[2].buffer()],
@@ -1127,7 +1128,7 @@ fn fatbin_recurrent_chunk_handles_zero_decay_underflow() {
                 qkv: qkv_dev.buffer(),
                 betas: g_betas.buffer(),
                 decays: g_decays.buffer(),
-                state: StateBuffer::F32(st_f.buffer()),
+                state: FloatBuffer::F32(st_f.buffer()),
                 output: out_chunk.buffer(),
                 metadata: meta_dev.buffer(),
             },
@@ -1448,7 +1449,7 @@ fn check_bf16_delta_staged(
             &plan,
             d_out.bf16_buffer(),
             PoolDeltaBf16Buffers {
-                state: StateBuffer::F32(st_dev.buffer()),
+                state: FloatBuffer::F32(st_dev.buffer()),
                 qkv: qkv_dev.bf16_buffer(),
                 beta: beta_dev.bf16_buffer(),
                 alpha: alpha_dev.bf16_buffer(),
@@ -1538,7 +1539,7 @@ fn check_bf16_chunk_vs_scan(device: &Device, rec: &dyn Recurrent) {
                 qkv: c_qkv.bf16_buffer(),
                 betas: g_b.buffer(),
                 decays: g_d.buffer(),
-                state: StateBuffer::F32(st_chunk.buffer()),
+                state: FloatBuffer::F32(st_chunk.buffer()),
                 output: c_scr.buffer(),
                 metadata: chunk_meta.buffer(),
             },
@@ -1550,7 +1551,7 @@ fn check_bf16_chunk_vs_scan(device: &Device, rec: &dyn Recurrent) {
             c_shape,
             dim,
             DeltaScanBf16Buffers {
-                state: StateBuffer::F32(st_scan.buffer()),
+                state: FloatBuffer::F32(st_scan.buffer()),
                 output: s_scr.buffer(),
                 qkv: c_qkv.bf16_buffer(),
                 beta: c_beta.bf16_buffer(),
@@ -1899,9 +1900,9 @@ fn launch_delta_ragged(
         )
         .expect("st_bf16");
     let state_buf = if use_bf16_state {
-        StateBuffer::Bf16(state_bf16.bf16_buffer())
+        FloatBuffer::Bf16(state_bf16.bf16_buffer())
     } else {
-        StateBuffer::F32(state_f32.buffer())
+        FloatBuffer::F32(state_f32.buffer())
     };
     let actual_out = if use_bf16_act {
         let to_bf16 =
