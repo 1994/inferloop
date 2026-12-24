@@ -1016,6 +1016,19 @@ impl BatchBuilder<'_> {
         Ok(arena)
     }
 
+    /// The exactly pruned head a `lanes`-row graph reads its tokens through, if it may use one.
+    fn pruned_head(&self, lanes: usize, profiled: bool) -> Option<Arc<ExactLmHeadIndex>> {
+        self.weights
+            .exact_lm_head
+            .as_ref()
+            .filter(|index| {
+                !profiled
+                    && lanes <= LMHEAD_MAX_BATCH_ROWS
+                    && matches_hidden_lm_head(self.graph, index)
+            })
+            .cloned()
+    }
+
     /// [`Self::build_slot_verify`] over the pool's first `lane_states.len()` slots, whose
     /// contiguous state families `roots` cover exactly those slots. A narrower graph over the
     /// low slots of a pool replays fewer lanes when only those slots are busy, and stages its
@@ -1075,16 +1088,7 @@ impl BatchBuilder<'_> {
         let lead = part(self, sections.lead)?;
         let opening = part(self, sections.opening)?;
         let graph = capture(self, LogitsCapture::Include, sections.body)?;
-        let exact_lm_head = self
-            .weights
-            .exact_lm_head
-            .as_ref()
-            .filter(|index| {
-                !profiled
-                    && lanes <= LMHEAD_MAX_BATCH_ROWS
-                    && matches_hidden_lm_head(self.graph, index)
-            })
-            .cloned();
+        let exact_lm_head = self.pruned_head(lanes, profiled);
         let state_only = if exact_lm_head.is_some() {
             Some(capture(self, LogitsCapture::Skip, sections.body)?)
         } else {
