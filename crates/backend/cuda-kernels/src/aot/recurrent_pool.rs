@@ -1023,12 +1023,8 @@ impl FatbinRecurrentPool {
         record_3d(
             recording,
             &func,
-            (
-                u32_of(plan.slots * plan.value_heads)?,
-                u32_of(plan.dim.div_ceil(TREE_DELTA_WARPS))?,
-                1,
-            ),
-            TREE_DELTA_THREADS,
+            (u32_of(plan.slots * plan.value_heads)?, u32_of(plan.dim)?, 1),
+            WARP_THREADS,
             false,
             vec![
                 state_info.0,
