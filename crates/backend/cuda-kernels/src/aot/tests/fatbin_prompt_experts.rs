@@ -41,12 +41,14 @@ enum Table {
 const TOKENS_K64: [usize; 2] = [300, 1100];
 /// From the narrowest batch the sorted path takes (`tokens * active == experts`), through 8-pair
 /// narrow tables (16 tokens with partial tiles; 200 with experts over a full and a partial tile),
-/// to wide tables whose experts hold several whole and partial 32-pair tiles.
-const TOKENS: [(usize, Table); 4] = [
+/// to wide tables whose experts hold several whole and partial 32-pair tiles, and at 2400 more
+/// pairs than the 128 one W4A4 block computes.
+const TOKENS: [(usize, Table); 5] = [
     (16, Table::Narrow),
     (200, Table::Narrow),
     (300, Table::Wide),
     (1100, Table::Wide),
+    (2400, Table::Wide),
 ];
 /// Columns of one W4A4 step: wide tables run W4A4 when `input` is a multiple.
 const FP4_STEP: usize = 128;

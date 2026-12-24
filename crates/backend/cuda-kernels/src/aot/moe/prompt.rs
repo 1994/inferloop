@@ -57,9 +57,9 @@ const FP4_SWIGLU: &str = "expert_prompt_swiglu_w4a4";
 const FP4_PROJECT: &str = "expert_prompt_w4a4";
 const FP4_QUANTIZE: &str = "expert_quantize_nvfp4_rows";
 /// Dynamic shared memory of the W4A4 `SwiGLU` kernel (`PROMPT_FP4_SWIGLU_SMEM`).
-const FP4_SWIGLU_SMEM: u32 = 62_208;
+const FP4_SWIGLU_SMEM: u32 = 82_944;
 /// Dynamic shared memory of the W4A4 projection kernel (`PROMPT_FP4_PROJECT_SMEM`).
-const FP4_PROJECT_SMEM: u32 = 34_560;
+const FP4_PROJECT_SMEM: u32 = 55_296;
 /// Input columns of one W4A4 step (`FP4_STEP`); W4A4 needs `input` a multiple.
 const FP4_STEP: usize = 128;
 /// How many times as many narrow tiles as wide ones a batch may take and still run narrow: a
@@ -171,6 +171,7 @@ pub(super) fn dynamic_shared_limit(name: &str) -> u32 {
         WIDE_SWIGLU => WIDE_SWIGLU_SMEM,
         WIDE_SWIGLU_K64 => WIDE_SWIGLU_K64_SMEM,
         FP4_SWIGLU => FP4_SWIGLU_SMEM,
+        FP4_PROJECT => FP4_PROJECT_SMEM,
         _ => 0,
     }
 }

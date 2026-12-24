@@ -4,9 +4,10 @@
 // (`mma.m16n8k64.kind::mxf4nvf4`), accumulating in F32.
 //
 // Each block computes 128 weight rows of one expert (16 per warp, the MMA's A operand) against
-// the tile's 32 pairs (four `n8` B operands) in 128-column steps. Tiles are indexed on x and
-// weight row blocks on y, so the tiles of one expert, adjacent in the table, read its weights
-// while they are still in L2.
+// up to `FP4_TILE_PAIRS` pairs (`n8` B operands) in 128-column steps. An expert's weights are read
+// once per block, so a block takes the run of table tiles its pairs span instead of one: grid x
+// indexes the table, and only the first tile of a run computes. Weight row blocks are on y, so the
+// blocks of one expert read its weights while they are still in L2.
 #pragma once
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
@@ -24,6 +25,11 @@ constexpr int FP4_STEP_SCALES = FP4_STEP / NVFP4_GROUP;
 // 16-byte code chunks per row of one step.
 constexpr int FP4_STEP_CHUNKS = FP4_STEP_BYTES / 16;
 constexpr int FP4_STAGES = 3;
+// Pairs one block computes: a run of whole table tiles, which are consecutive within an expert.
+constexpr int FP4_TILE_PAIRS = 128;
+static_assert(FP4_TILE_PAIRS % PROMPT_TILE_PAIRS == 0, "a block takes whole table tiles");
+// 16-byte activation chunks one thread copies per step.
+constexpr int FP4_THREAD_CHUNKS = FP4_TILE_PAIRS * FP4_STEP_CHUNKS / PROMPT_THREADS;
 // Largest E2M1 magnitude times the largest E4M3 scale: a row's absolute maximum maps here.
 constexpr float FP4_ROW_RANGE = 6.0f * 448.0f;
 constexpr float FP4_CODE_MAX = 6.0f;
@@ -34,8 +40,8 @@ template <int MATS>
 struct Fp4Stage {
     uint8_t w[MATS][PROMPT_TILE_ROWS * FP4_STEP_BYTES];
     uint8_t ws[MATS][PROMPT_TILE_ROWS * FP4_STEP_SCALES];
-    uint8_t a[PROMPT_TILE_PAIRS * FP4_STEP_BYTES];
-    uint8_t as[PROMPT_TILE_PAIRS * FP4_STEP_SCALES];
+    uint8_t a[FP4_TILE_PAIRS * FP4_STEP_BYTES];
+    uint8_t as[FP4_TILE_PAIRS * FP4_STEP_SCALES];
 };
 
 // Byte offset of 16-byte chunk `chunk` of row `row`, swizzled so `ldmatrix` rows hit distinct
@@ -61,12 +67,17 @@ __device__ __forceinline__ void mma_fp4_m16n8k64(
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
 }
 
-// Issue one step's weight and activation copies into `stage`. `a_codes`/`a_scales` are this
-// thread's activation row (nullptr past the tile's pairs, which zero-fill).
+// The activation rows a thread copies chunks of; nullptr past the tile's pairs, which zero-fill.
+struct Fp4Rows {
+    const uint8_t* codes[FP4_THREAD_CHUNKS];
+    const uint8_t* scales[FP4_THREAD_CHUNKS];
+};
+
+// Issue one step's weight and activation copies into `stage`.
 template <int MATS>
 __device__ __forceinline__ void fp4_issue(
     Fp4Stage<MATS>& stage, const PromptBank (&banks)[MATS], int64_t first_cell, int input,
-    int step, const uint8_t* a_codes, const uint8_t* a_scales, int thread) {
+    int step, const Fp4Rows& source, int thread) {
     const int half = input / 2;
     const int groups = input / NVFP4_GROUP;
 #pragma unroll
@@ -86,57 +97,62 @@ __device__ __forceinline__ void fp4_issue(
             cp_async_8(infer_cuda::smem_u32(&stage.ws[m][thread * FP4_STEP_SCALES]), src, true);
         }
     }
-    if (thread < PROMPT_TILE_PAIRS * FP4_STEP_CHUNKS) {
-        const int slot = thread / FP4_STEP_CHUNKS;
-        const int chunk = thread % FP4_STEP_CHUNKS;
-        const bool live = a_codes != nullptr;
+#pragma unroll
+    for (int i = 0; i < FP4_THREAD_CHUNKS; ++i) {
+        const int c = thread + i * PROMPT_THREADS;
+        const int slot = c / FP4_STEP_CHUNKS;
+        const int chunk = c % FP4_STEP_CHUNKS;
+        const bool live = source.codes[i] != nullptr;
         infer_cuda::cp_async_cg_16(
             infer_cuda::smem_u32(&stage.a[fp4_chunk_at(slot, chunk)]),
-            live ? a_codes + step * FP4_STEP_BYTES + chunk * 16 : nullptr, live);
+            live ? source.codes[i] + step * FP4_STEP_BYTES + chunk * 16 : nullptr, live);
         if (chunk == 0) {
             cp_async_8(
                 infer_cuda::smem_u32(&stage.as[slot * FP4_STEP_SCALES]),
-                live ? a_scales + step * FP4_STEP_SCALES : nullptr, live);
+                live ? source.scales[i] + step * FP4_STEP_SCALES : nullptr, live);
         }
     }
 }
 
-// Accumulate one staged step: two 64-column MMA steps of this warp's 16 rows against the tile's
-// four column tiles.
+// Accumulate one staged step: two 64-column MMA steps of this warp's 16 rows against the
+// `n8` column tiles that hold its `live` pairs.
 template <int MATS>
 __device__ __forceinline__ void fp4_accumulate(
-    float (&acc)[MATS][PROMPT_TILE_PAIRS / MMA_N][4], const Fp4Stage<MATS>& stage, int warp,
+    float (&acc)[MATS][FP4_TILE_PAIRS / MMA_N][4], const Fp4Stage<MATS>& stage, int live, int warp,
     int lane) {
-    constexpr int NT = PROMPT_TILE_PAIRS / MMA_N;
+    constexpr int NT = FP4_TILE_PAIRS / MMA_N;
     const int g = lane / 4;
     const int t = lane % 4;
 #pragma unroll
     for (int half_step = 0; half_step < 2; ++half_step) {
-        uint32_t b0[NT];
-        uint32_t b1[NT];
-        uint32_t sfb[NT];
-#pragma unroll
-        for (int nt = 0; nt < NT; ++nt) {
-            const int row = nt * MMA_N + lane % 8;
-            const int chunk = half_step * 2 + (lane / 8) % 2;
-            infer_cuda::ldmatrix_x2(b0[nt], b1[nt], infer_cuda::smem_u32(&stage.a[fp4_chunk_at(row, chunk)]));
-            sfb[nt] = t == 0 ? *reinterpret_cast<const uint32_t*>(
-                                   &stage.as[(nt * MMA_N + g) * FP4_STEP_SCALES + half_step * 4])
-                             : 0u;
-        }
+        uint32_t a[MATS][4];
+        uint32_t sfa[MATS];
 #pragma unroll
         for (int m = 0; m < MATS; ++m) {
             const int row = warp * MMA_M + lane % MMA_M;
             const int chunk = half_step * 2 + (lane / MMA_M) % 2;
-            uint32_t a[4];
-            infer_cuda::ldmatrix_x4(a, infer_cuda::smem_u32(&stage.w[m][fp4_chunk_at(row, chunk)]));
+            infer_cuda::ldmatrix_x4(a[m], infer_cuda::smem_u32(&stage.w[m][fp4_chunk_at(row, chunk)]));
             const int scale_row = warp * MMA_M + g + t * MMA_N;
-            const uint32_t sfa = t < 2 ? *reinterpret_cast<const uint32_t*>(
-                                             &stage.ws[m][scale_row * FP4_STEP_SCALES + half_step * 4])
-                                       : 0u;
+            sfa[m] = t < 2 ? *reinterpret_cast<const uint32_t*>(
+                                 &stage.ws[m][scale_row * FP4_STEP_SCALES + half_step * 4])
+                           : 0u;
+        }
 #pragma unroll
-            for (int nt = 0; nt < NT; ++nt) {
-                mma_fp4_m16n8k64(acc[m][nt], a, b0[nt], b1[nt], sfa, sfb[nt]);
+        for (int nt = 0; nt < NT; ++nt) {
+            if (nt * MMA_N >= live) {
+                break;
+            }
+            uint32_t b0;
+            uint32_t b1;
+            const int row = nt * MMA_N + lane % 8;
+            const int chunk = half_step * 2 + (lane / 8) % 2;
+            infer_cuda::ldmatrix_x2(b0, b1, infer_cuda::smem_u32(&stage.a[fp4_chunk_at(row, chunk)]));
+            const uint32_t sfb = t == 0 ? *reinterpret_cast<const uint32_t*>(
+                                              &stage.as[(nt * MMA_N + g) * FP4_STEP_SCALES + half_step * 4])
+                                        : 0u;
+#pragma unroll
+            for (int m = 0; m < MATS; ++m) {
+                mma_fp4_m16n8k64(acc[m][nt], a[m], b0, b1, sfa[m], sfb);
             }
         }
     }
@@ -153,13 +169,19 @@ __device__ __forceinline__ void fp4_tile(
     const PromptBank (&banks)[MATS], const float* const (&factors)[MATS], int active, int rows,
     int input, int routed, int experts, int max_tiles) {
 #if EXPERT_FP4_MMA
-    constexpr int NT = PROMPT_TILE_PAIRS / MMA_N;
+    constexpr int NT = FP4_TILE_PAIRS / MMA_N;
     wait_predecessor();
     PromptTile tile;
     if (!prompt_tile_at(meta, experts, max_tiles, PROMPT_TILE_PAIRS, static_cast<int>(blockIdx.x), tile)) {
         release_dependents();
         return;
     }
+    // `tile` is one table tile: widen it to its run, which the run's first tile computes.
+    if ((tile.start - meta[1 + tile.expert]) % FP4_TILE_PAIRS != 0) {
+        release_dependents();
+        return;
+    }
+    tile.live = min(meta[1 + tile.expert + 1] - tile.start, FP4_TILE_PAIRS);
     extern __shared__ __align__(16) uint8_t fp4_smem[];
     auto* stages = reinterpret_cast<Fp4Stage<MATS>*>(fp4_smem);
     const int thread = static_cast<int>(threadIdx.x);
@@ -168,15 +190,17 @@ __device__ __forceinline__ void fp4_tile(
     const int first_row = static_cast<int>(blockIdx.y) * PROMPT_TILE_ROWS;
     const int64_t first_cell = static_cast<int64_t>(tile.expert) * rows + first_row;
     const int* sorted = meta + prompt_tiles_at(experts) + 2 * max_tiles;
-    const uint8_t* a_codes = nullptr;
-    const uint8_t* a_scales = nullptr;
-    if (thread < PROMPT_TILE_PAIRS * FP4_STEP_CHUNKS) {
-        const int slot = thread / FP4_STEP_CHUNKS;
+    Fp4Rows source;
+#pragma unroll
+    for (int i = 0; i < FP4_THREAD_CHUNKS; ++i) {
+        const int slot = (thread + i * PROMPT_THREADS) / FP4_STEP_CHUNKS;
+        source.codes[i] = nullptr;
+        source.scales[i] = nullptr;
         if (slot < tile.live) {
             const int pair = sorted[tile.start + slot];
             const int64_t row = routed ? pair : pair / active;
-            a_codes = codes + row * (input / 2);
-            a_scales = scales + row * (input / NVFP4_GROUP);
+            source.codes[i] = codes + row * (input / 2);
+            source.scales[i] = scales + row * (input / NVFP4_GROUP);
         }
     }
     float acc[MATS][NT][4];
@@ -191,7 +215,7 @@ __device__ __forceinline__ void fp4_tile(
 #pragma unroll
     for (int s = 0; s < FP4_STAGES - 1; ++s) {
         if (s < steps) {
-            fp4_issue<MATS>(stages[s], banks, first_cell, input, s, a_codes, a_scales, thread);
+            fp4_issue<MATS>(stages[s], banks, first_cell, input, s, source, thread);
         }
         infer_cuda::cp_async_commit();
     }
@@ -201,11 +225,11 @@ __device__ __forceinline__ void fp4_tile(
         // The stage refilled here was read in the previous step, which the barrier above closed.
         const int next = step + FP4_STAGES - 1;
         if (next < steps) {
-            fp4_issue<MATS>(stages[next % FP4_STAGES], banks, first_cell, input, next, a_codes,
-                            a_scales, thread);
+            fp4_issue<MATS>(stages[next % FP4_STAGES], banks, first_cell, input, next, source,
+                            thread);
         }
         infer_cuda::cp_async_commit();
-        fp4_accumulate<MATS>(acc, stages[step % FP4_STAGES], warp, lane);
+        fp4_accumulate<MATS>(acc, stages[step % FP4_STAGES], tile.live, warp, lane);
     }
     release_dependents();
     float factor[MATS];
@@ -296,7 +320,7 @@ __global__ void __launch_bounds__(PROMPT_THREADS) expert_quantize_nvfp4_rows(
 // `(max_tiles, rows / 128)`, `PROMPT_FP4_SWIGLU_SMEM` bytes of dynamic shared memory; requires
 // `rows % 128 == 0`, `input % 128 == 0` and an SM120 FP4 tensor core (traps elsewhere).
 constexpr int PROMPT_FP4_SWIGLU_SMEM = FP4_STAGES * sizeof(Fp4Stage<2>);
-static_assert(PROMPT_FP4_SWIGLU_SMEM == 62208, "host FP4_SWIGLU_SMEM mirrors this");
+static_assert(PROMPT_FP4_SWIGLU_SMEM == 82944, "host FP4_SWIGLU_SMEM mirrors this");
 
 __global__ void __launch_bounds__(PROMPT_THREADS, 1) expert_prompt_swiglu_w4a4(
     float* __restrict__ out, const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
@@ -315,7 +339,7 @@ __global__ void __launch_bounds__(PROMPT_THREADS, 1) expert_prompt_swiglu_w4a4(
 // W4A4 single projection into `out[pair, rows]`, as `expert_prompt_swiglu_w4a4` with one bank
 // (`PROMPT_FP4_PROJECT_SMEM` bytes).
 constexpr int PROMPT_FP4_PROJECT_SMEM = FP4_STAGES * sizeof(Fp4Stage<1>);
-static_assert(PROMPT_FP4_PROJECT_SMEM == 34560, "host FP4_PROJECT_SMEM mirrors this");
+static_assert(PROMPT_FP4_PROJECT_SMEM == 55296, "host FP4_PROJECT_SMEM mirrors this");
 
 __global__ void __launch_bounds__(PROMPT_THREADS, 1) expert_prompt_w4a4(
     float* __restrict__ out, const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
