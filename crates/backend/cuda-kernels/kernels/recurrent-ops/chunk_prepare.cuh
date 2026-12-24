@@ -50,6 +50,10 @@ __device__ __forceinline__ void rec_chunk_normalize_impl(
     }
 }
 
+// Values a thread requests from global memory before it uses the first. Using each one as it is
+// loaded would cost a full memory latency per value.
+constexpr int PREPARE_BATCH = 16;
+
 template <typename ActT>
 __device__ __forceinline__ void rec_chunk_prepare_impl(
     uint16_t* __restrict__ u,
@@ -133,17 +137,24 @@ __device__ __forceinline__ void rec_chunk_prepare_impl(
         #pragma unroll 1
         for (int d_beg = 0; d_beg < dim; d_beg += PREP_D_SLICE) {
             const int total = MAX_CHUNK * PREP_D_SLICE;
-            for (int idx = tid; idx < total; idx += CHUNK_PREPARE_THREADS) {
-                const int r = idx / PREP_D_SLICE;
-                const int dc = idx % PREP_D_SLICE;
-                const int d = d_beg + dc;
-                if (r < c_len && d < dim) {
+            for (int beg = tid; beg < total; beg += PREPARE_BATCH * CHUNK_PREPARE_THREADS) {
+                uint16_t q_vals[PREPARE_BATCH];
+                uint16_t k_vals[PREPARE_BATCH];
+                #pragma unroll
+                for (int n = 0; n < PREPARE_BATCH; ++n) {
+                    const int idx = beg + n * CHUNK_PREPARE_THREADS;
+                    const int r = idx / PREP_D_SLICE;
+                    const int d = d_beg + idx % PREP_D_SLICE;
+                    const bool inside = r < c_len && d < dim;
                     const int64_t off = (static_cast<int64_t>(key) * lanes + row_beg + r) * dim + d;
-                    work.qk.q[r][dc] = queries[off];
-                    work.qk.k[r][dc] = keys[off];
-                } else {
-                    work.qk.q[r][dc] = 0;
-                    work.qk.k[r][dc] = 0;
+                    q_vals[n] = inside ? queries[off] : 0;
+                    k_vals[n] = inside ? keys[off] : 0;
+                }
+                #pragma unroll
+                for (int n = 0; n < PREPARE_BATCH; ++n) {
+                    const int idx = beg + n * CHUNK_PREPARE_THREADS;
+                    work.qk.q[idx / PREP_D_SLICE][idx % PREP_D_SLICE] = q_vals[n];
+                    work.qk.k[idx / PREP_D_SLICE][idx % PREP_D_SLICE] = k_vals[n];
                 }
             }
             __syncthreads();
@@ -292,17 +303,27 @@ __device__ __forceinline__ void rec_chunk_prepare_impl(
     __syncthreads();
 
     float* col = work.col[tid];
-    // Each pass first stages every row's right-hand side with independent loads, then runs the
+    // Each pass first stages every row's right-hand side in batches of loads, then runs the
     // forward substitution in place, so the dependent chain reads only shared memory and keeps
     // the sequential row and column order of the exact solve.
     for (int d = tid; d < dim; d += CHUNK_PREPARE_THREADS) {
-        for (int i = 0; i < c_len; ++i) {
-            const int lane_i = row_beg + i;
-            const bool active = (lane_i < count) && (base + lane_i + offset >= 0);
-            const float v_raw =
-                active ? act_load(qkv, (static_cast<int64_t>(lane_i) * qkv_stride + 2 * kh + head) * dim + d)
-                       : 0.0f;
-            col[i] = s_b[i] * v_raw;
+        for (int beg = 0; beg < c_len; beg += PREPARE_BATCH) {
+            float vals[PREPARE_BATCH];
+            #pragma unroll
+            for (int n = 0; n < PREPARE_BATCH; ++n) {
+                const int lane_i = row_beg + beg + n;
+                const bool active =
+                    beg + n < c_len && (lane_i < count) && (base + lane_i + offset >= 0);
+                vals[n] =
+                    active ? act_load(qkv, (static_cast<int64_t>(lane_i) * qkv_stride + 2 * kh + head) * dim + d)
+                           : 0.0f;
+            }
+            #pragma unroll
+            for (int n = 0; n < PREPARE_BATCH; ++n) {
+                if (beg + n < c_len) {
+                    col[beg + n] = s_b[beg + n] * vals[n];
+                }
+            }
         }
         for (int i = 0; i < c_len; ++i) {
             float u_val = col[i];
@@ -318,11 +339,21 @@ __device__ __forceinline__ void rec_chunk_prepare_impl(
         }
     }
     for (int d = tid; d < dim; d += CHUNK_PREPARE_THREADS) {
-        for (int i = 0; i < c_len; ++i) {
-            const int lane_i = row_beg + i;
-            const float k_raw =
-                bf16_load(keys, (static_cast<int64_t>(key) * lanes + lane_i) * dim + d);
-            col[i] = s_b[i] * s_exp_g[i] * k_raw;
+        for (int beg = 0; beg < c_len; beg += PREPARE_BATCH) {
+            float vals[PREPARE_BATCH];
+            #pragma unroll
+            for (int n = 0; n < PREPARE_BATCH; ++n) {
+                const int lane_i = row_beg + beg + n;
+                vals[n] = beg + n < c_len
+                    ? bf16_load(keys, (static_cast<int64_t>(key) * lanes + lane_i) * dim + d)
+                    : 0.0f;
+            }
+            #pragma unroll
+            for (int n = 0; n < PREPARE_BATCH; ++n) {
+                if (beg + n < c_len) {
+                    col[beg + n] = s_b[beg + n] * s_exp_g[beg + n] * vals[n];
+                }
+            }
         }
         for (int i = 0; i < c_len; ++i) {
             float w_val = col[i];
