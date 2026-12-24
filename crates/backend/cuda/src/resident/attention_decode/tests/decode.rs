@@ -699,6 +699,7 @@ fn run_bf16_decode_suite(
                 per_lane: false,
                 table_rows: 1,
                 table_group: 1,
+                stacked: false,
             },
             partials,
             decode_buf(out_lanes.operand(), bf16_cache),

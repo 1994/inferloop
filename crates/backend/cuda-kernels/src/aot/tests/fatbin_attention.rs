@@ -507,6 +507,7 @@ fn verify_decode_lanes(
                 per_lane: false,
                 table_rows: 1,
                 table_group: 2,
+                stacked: false,
             },
             Partials {
                 numerator: lane_num.buffer(),
@@ -1196,12 +1197,11 @@ fn lanes_bf16_verify_gqa4_dim256_matches_scalar_reference() {
 
     let (device, _) = Device::open(0).expect("open CUDA device 0");
     let attn = &*kernels(0).attention;
-    let key_cache = device
-        .zeros::<bf16>(KV_HEADS * PAGES * BLOCK_CAP * DIM)
-        .expect("bkc");
-    let val_cache = device
-        .zeros::<bf16>(KV_HEADS * PAGES * BLOCK_CAP * DIM)
-        .expect("bvc");
+    let pages = || {
+        let elements = KV_HEADS * PAGES * BLOCK_CAP * DIM;
+        device.zeros::<bf16>(elements).expect("KV pages")
+    };
+    let (key_cache, val_cache) = (pages(), pages());
     let cache = KvCache {
         buffers: KvBuffers::Bf16 {
             keys: key_cache.operand(),
@@ -1266,6 +1266,7 @@ fn lanes_bf16_verify_gqa4_dim256_matches_scalar_reference() {
                 per_lane: false,
                 table_rows: SLOTS,
                 table_group: VERIFY_LANES,
+                stacked: false,
             },
             Partials {
                 numerator: lane_num.buffer(),

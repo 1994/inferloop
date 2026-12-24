@@ -229,8 +229,8 @@ impl Case {
         let mut metadata = vec![0_i32; self.lanes() * META];
         for (s, &base) in self.bases.iter().enumerate() {
             for c in 0..self.group {
-                // The last candidate of every sequence is inactive, like a short draft.
-                let pos = if base < 0 || c + 1 == self.group {
+                // The last of several candidates is inactive, like a short draft.
+                let pos = if base < 0 || (self.group > 1 && c + 1 == self.group) {
                     -1
                 } else {
                     base + i32::try_from(c).expect("candidate")
@@ -294,6 +294,7 @@ impl Case {
             per_lane: false,
             table_rows: self.bases.len(),
             table_group: self.group,
+            stacked: true,
         };
         // Sized for the stacked layout only: one row per query head, so the per-lane kernel's
         // padded rows would not fit and a pass proves the stacked kernel ran.
@@ -485,6 +486,42 @@ fn stacked_verify_matches_scalar_reference() {
     }
 }
 
+/// Plain batched decode: one lane per sequence, over the narrow caches.
+#[test]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
+fn stacked_decode_matches_scalar_reference() {
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let cases = [
+        Case {
+            heads: 24,
+            kv_heads: 4,
+            dim: 256,
+            group: 1,
+            bases: &[400, -1, 0, 33],
+            window: 0,
+            parts: 8,
+            bf16_io: false,
+            encoding: KvCacheEncoding::NvFp4,
+        },
+        Case {
+            heads: 8,
+            kv_heads: 2,
+            dim: 256,
+            group: 1,
+            bases: &[17, 260],
+            window: 100,
+            parts: 4,
+            bf16_io: true,
+            encoding: KvCacheEncoding::Fp8E4m3,
+        },
+    ];
+    for case in &cases {
+        let (fixture, stored) = case.fixture();
+        let got = case.run(&device, &fixture, stored);
+        case.check(&fixture, &got);
+    }
+}
+
 /// One block-draft attention: `block` rows per slot over a ring of `ring_rows` keys per slot.
 struct DraftCase {
     kv_heads: usize,
@@ -544,6 +581,7 @@ impl DraftCase {
         let numerator = device.zeros::<f32>(partial_rows * dim).expect("numerator");
         let maxima = device.zeros::<f32>(partial_rows).expect("maxima");
         let sums = device.zeros::<f32>(partial_rows).expect("sums");
+        // Loading the kernel modules would invalidate a capture, so do it before one starts.
         let draft = kernels(0).draft;
         run_graph(device, |rec| {
             draft.attend(

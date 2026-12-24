@@ -204,7 +204,7 @@ fn a_prompt_opened_reasoning_region_is_not_assistant_content() {
             "weigh the options</think>\n\nThe answer is 17.",
             ToolDialect::FunctionParameters,
             &ToolPolicy::Disabled,
-            true,
+            false,
             "stop",
             true,
         )

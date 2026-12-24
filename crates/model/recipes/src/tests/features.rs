@@ -5,7 +5,7 @@ use infer_ir::{
     BackboneKind, FeedForward, Head, HyperConnection, Mixer, Modality, ModelIr, PleNgram,
     PositionSpec, Rotary, Topology,
 };
-use infer_ir::{DataflowGraph, TensorOp, TensorStorage};
+use infer_ir::{DataflowGraph, TensorOp, TensorStorage, tap_projection_slot};
 
 fn model(layers: usize) -> ModelIr {
     ModelIr {
@@ -189,7 +189,7 @@ fn a_tap_reads_the_stream_after_its_media_feature() {
 }
 
 #[test]
-fn hyper_connection_tap_averages_parallel_streams_before_projecting() {
+fn a_hyper_connection_tap_reads_what_the_next_mixer_makes_of_the_streams() {
     let mut hc = model(3);
     hc.topology = Some(Topology::HyperConnection(HyperConnection {
         streams: 4,
@@ -198,43 +198,35 @@ fn hyper_connection_tap_averages_parallel_streams_before_projecting() {
         fused_linear_projections: true,
         sparse_attention_budget: None,
     }));
-    let mut graph = hyper_connection::lower(&hc).unwrap();
-    let scatter = graph
+    let plain = hyper_connection::lower(&hc).unwrap();
+    let mixes: Vec<_> = plain
         .nodes
         .iter()
-        .rfind(|node| node.layer == Some(1))
-        .unwrap()
-        .outputs[0];
+        .filter(|node| matches!(node.op, TensorOp::StreamGateMean { .. }))
+        .map(|node| node.outputs[0])
+        .collect();
+    // Two mixers per layer, before its mixer and its feed-forward, then the output mixer.
+    let &[_, _, _, _, third_layer_input, _, output] = mixes.as_slice() else {
+        panic!("unexpected mixer count {}", mixes.len());
+    };
+
+    let mut graph = plain.clone();
     attach_tap_projection(&mut graph, &[1, 2], 8).unwrap();
     graph.validate().unwrap();
-    let split = graph
-        .nodes
-        .iter()
-        .find(|node| {
-            node.layer == Some(1)
-                && matches!(&node.op, TensorOp::Split { widths, heads: 1 } if widths == &[8, 8, 8, 8])
-                && node.inputs == [scatter]
-        })
-        .expect("hyper-connection tap splits parallel streams");
-    assert_eq!(split.outputs.len(), 4);
-    let scale = graph
-        .nodes
-        .iter()
-        .rfind(|node| {
-            node.layer == Some(1)
-                && matches!(node.op, TensorOp::ScaleConst { scale } if (scale - 0.25).abs() < 1e-6)
-        })
-        .expect("hyper-connection tap averages parallel streams");
-    assert!(graph.nodes.iter().any(|node| node.layer == Some(1)
-        && node.op == TensorOp::Linear
-        && node.inputs[0] == scale.outputs[0]));
-    let features = graph.features.unwrap();
-    let lifetime = graph
-        .lifetimes
-        .iter()
-        .find(|lifetime| lifetime.tensor == features)
-        .unwrap();
-    assert_eq!(lifetime.last_node, graph.nodes.len());
+    let tapped = [0, 1].map(|index| {
+        let slot = tap_projection_slot(index);
+        let weight = graph
+            .tensors
+            .iter()
+            .find(|tensor| matches!(&tensor.storage, TensorStorage::Weight { slot: bound } if *bound == slot))
+            .unwrap()
+            .id;
+        let projection = graph.nodes.iter().find(|node| node.inputs.contains(&weight));
+        projection.unwrap().inputs[0]
+    });
+    assert_eq!(tapped, [third_layer_input, output]);
+    // Two projections and one sum: the streams themselves need no extra work.
+    assert_eq!(graph.nodes.len(), plain.nodes.len() + 3);
 }
 
 #[test]

@@ -1,4 +1,5 @@
 //! Device memory parked in host RAM and brought back, without waiting on either side.
+use super::hosted::Memory;
 use super::{Allocation, DType, Device, driver};
 use infer_core::{Error, Result};
 use std::marker::PhantomData;
@@ -117,7 +118,7 @@ impl Packer<'_> {
             let bytes = (total - done).min(BLOCK_BYTES - offset);
             self.shelf.device.driver.bulk_read(
                 (block.memory()?, offset),
-                (&source.memory, start + done),
+                (source.memory.device()?, start + done),
                 bytes,
             )?;
             parts.push(Part {
@@ -153,6 +154,10 @@ impl<T: DType> Parked<T> {
             )?;
             done += part.bytes;
         }
-        Ok(Allocation::whole(memory, device.ordinal, self.len))
+        Ok(Allocation::whole(
+            Memory::Device(memory),
+            device.ordinal,
+            self.len,
+        ))
     }
 }

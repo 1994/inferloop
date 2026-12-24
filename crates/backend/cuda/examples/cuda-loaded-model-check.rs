@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     let input = assets.encode_chat(
         &[ChatMessage::new("user", "只输出17乘23的结果。")],
         &ChatOptions {
-            enable_thinking: false,
+            enable_thinking: Some(false),
             ..Default::default()
         },
     )?;

@@ -1493,12 +1493,7 @@ impl Attention for FatbinAttention {
         partials: Partials<'_>,
         buffers: DecodeBf16Buffers<'_>,
     ) -> Result<()> {
-        if stacks_lanes(
-            &plan.decode,
-            plan.table_group,
-            plan.per_lane,
-            buffers.cache.buffers.encoding(),
-        ) {
+        if plan.stacked {
             return self.record_stacked_lanes(recording, plan, partials, &StackedIo::Bf16(buffers));
         }
         self.record_split_partial_and_merge_bf16(
@@ -1582,12 +1577,7 @@ impl Attention for FatbinAttention {
         partials: Partials<'_>,
         buffers: DecodeBuffers<'_>,
     ) -> Result<()> {
-        if stacks_lanes(
-            &plan.decode,
-            plan.table_group,
-            plan.per_lane,
-            buffers.cache.buffers.encoding(),
-        ) {
+        if plan.stacked {
             return self.record_stacked_lanes(recording, plan, partials, &StackedIo::F32(buffers));
         }
         self.record_split_partial_and_merge(

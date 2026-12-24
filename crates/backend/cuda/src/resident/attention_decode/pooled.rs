@@ -6,7 +6,7 @@ use crate::device::{CudaDevice, DeviceProfile, device_error};
 use crate::kernel_source::runtime::Allocation;
 use crate::resident::buffers::buffer;
 use crate::resident::{ProgramWeights, capture::error};
-use crate::tuning::attention::decode::{grouped_parts_for, partitions};
+use crate::tuning::attention::decode::{lanes_parts_for, partitions};
 use infer_core::{Error, OpId, Result};
 use infer_cuda_kernels::contract::{
     Attention, Buffer, KvBuffers, Partials, PooledAppendBuffers, PooledDecodeBuffers, PooledPlan,
@@ -162,8 +162,8 @@ fn blueprints(
         {
             continue;
         }
-        let Some(parts) = grouped_parts_for(query_heads, kv_heads, sms, slots.min(MAX_BATCH))
-        else {
+        // The pooled CTAs stage small KV tiles behind barriers like the per-lane ones do.
+        let Some(parts) = lanes_parts_for(query_heads, kv_heads, sms, slots.min(MAX_BATCH)) else {
             continue;
         };
         if query_heads / kv_heads > STACKED_LANE_ROWS {

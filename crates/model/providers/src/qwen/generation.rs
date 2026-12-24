@@ -105,7 +105,7 @@ enum QwenVariant {
 fn preset(variant: QwenVariant) -> GenerationPolicy {
     let qwen38 = variant == QwenVariant::Qwen38;
     GenerationPolicy {
-        enable_thinking: true,
+        enable_thinking: Some(true),
         sample_by_default: true,
         sampling_defaults: Some(GenerationPreset {
             temperature: Some(if qwen38 {

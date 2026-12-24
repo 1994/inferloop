@@ -1,9 +1,58 @@
 // Chunked WY recurrence MMA and scalar state scan kernels.
 #pragma once
 
+namespace {
+
+constexpr int SCAN_MMA_THREADS = 128;
+constexpr int SCAN_MMA_DIM = 128;
+
+// Stage one 64-row block of `[c_len, 128]` BF16 values in shared memory, each row scaled when
+// `scale` is given. A thread issues all its global loads before it uses the first, so the block
+// costs one memory latency instead of one per load.
+__device__ __forceinline__ void stage_chunk_rows(
+    uint16_t (*dst)[136],
+    const uint16_t* __restrict__ src,
+    int64_t row_base,
+    int c_len,
+    int tid,
+    const float* scale) {
+    constexpr int WORDS = SCAN_MMA_DIM / 8;
+    constexpr int LOADS = MAX_CHUNK * WORDS / SCAN_MMA_THREADS;
+    uint4 vals[LOADS];
+#pragma unroll
+    for (int n = 0; n < LOADS; ++n) {
+        const int idx = n * SCAN_MMA_THREADS + tid;
+        const int r = idx / WORDS;
+        const int d8 = (idx % WORDS) * 8;
+        vals[n] = make_uint4(0, 0, 0, 0);
+        if (r < c_len) {
+            vals[n] = *reinterpret_cast<const uint4*>(&src[(row_base + r) * SCAN_MMA_DIM + d8]);
+        }
+    }
+#pragma unroll
+    for (int n = 0; n < LOADS; ++n) {
+        const int idx = n * SCAN_MMA_THREADS + tid;
+        const int r = idx / WORDS;
+        const int d8 = (idx % WORDS) * 8;
+        if (scale != nullptr && r < c_len) {
+            const float factor = scale[r];
+            uint32_t* words = reinterpret_cast<uint32_t*>(&vals[n]);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&words[k]));
+                words[k] = pack_bf16x2(f2.x * factor, f2.y * factor);
+            }
+        }
+        *reinterpret_cast<uint4*>(&dst[r][d8]) = vals[n];
+    }
+}
+
+}  // namespace
+
 extern "C" {
 
-__global__ void __launch_bounds__(128, 2) rec_chunk_scan_mma(
+// Three blocks fit one SM, so the 384 blocks of a 48-head model run in one wave on current cards.
+__global__ void __launch_bounds__(128, 3) rec_chunk_scan_mma(
     void* __restrict__ state,
     float* __restrict__ out,
     const uint16_t* __restrict__ u,
@@ -21,9 +70,11 @@ __global__ void __launch_bounds__(128, 2) rec_chunk_scan_mma(
     int chunk,
     int state_is_bf16) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr int MMA_DIM = 128;
+    constexpr int MMA_DIM = SCAN_MMA_DIM;
     constexpr int V_TILE = 16;
-    constexpr int SCAN_THREADS = 128;
+    constexpr int SCAN_THREADS = SCAN_MMA_THREADS;
+    // Entries of P a thread loads before it stores the first.
+    constexpr int P_BATCH = 16;
     const int head = static_cast<int>(blockIdx.x);
     const int v_beg = static_cast<int>(blockIdx.y) * V_TILE;
     if (head >= vh || v_beg >= dim || dim != MMA_DIM) {
@@ -89,20 +140,24 @@ __global__ void __launch_bounds__(128, 2) rec_chunk_scan_mma(
             store_bf16x2(&s_state_bf16[k_lo][vc], s_reg[kb][0], s_reg[kb][1]);
             store_bf16x2(&s_state_bf16[k_hi][vc], s_reg[kb][2], s_reg[kb][3]);
         }
-        for (int idx = tid; idx < MAX_CHUNK * (MMA_DIM / 8); idx += SCAN_THREADS) {
-            const int r = idx / (MMA_DIM / 8);
-            const int d8 = (idx % (MMA_DIM / 8)) * 8;
-            uint4 vals = make_uint4(0, 0, 0, 0);
-            if (r < c_len) {
-                const int64_t w_off = (static_cast<int64_t>(head) * lanes + row_beg + r) * MMA_DIM + d8;
-                vals = *reinterpret_cast<const uint4*>(&w[w_off]);
-            }
-            *reinterpret_cast<uint4*>(&u_mat.mat[r][d8]) = vals;
-        }
+        stage_chunk_rows(u_mat.mat, w, static_cast<int64_t>(head) * lanes + row_beg, c_len, tid, nullptr);
         __syncthreads();
 
-        // Phase A: U - W * S_0 -> s_upd[MAX_CHUNK][16] (BF16).
+        // Phase A: U - W * S_0 -> s_upd[MAX_CHUNK][16] (BF16). U is requested before the products
+        // so that its memory latency passes behind them.
         const int m_blocks = (c_len + 15) / 16;
+        __nv_bfloat162 u_raw[MAX_CHUNK / 16][2] = {};
+        if (kw == 1) {
+#pragma unroll
+            for (int half = 0; half < MAX_CHUNK / 8; ++half) {
+                const int r = half * 8 + group;
+                if (r < c_len) {
+                    const int64_t u_off = (static_cast<int64_t>(head) * lanes + row_beg + r) * MMA_DIM + v_beg;
+                    u_raw[half / 2][half % 2] =
+                        *reinterpret_cast<const __nv_bfloat162*>(&u[u_off + vw * 8 + col_pair]);
+                }
+            }
+        }
         float acc_w[4][4] = {};
         for (int mb = 0; mb < m_blocks; ++mb) {
 #pragma unroll
@@ -137,15 +192,15 @@ __global__ void __launch_bounds__(128, 2) rec_chunk_scan_mma(
                 const int r1 = r0 + 8;
                 const int vc = vw * 8 + col_pair;
                 if (r0 < c_len) {
-                    const int64_t u_off = (static_cast<int64_t>(head) * lanes + row_beg + r0) * MMA_DIM + v_beg + vc;
-                    const float u0 = bf16_load(u, u_off) - (s_partial[r0][vc] + acc_w[mb][0]);
-                    const float u1 = bf16_load(u, u_off + 1) - (s_partial[r0][vc + 1] + acc_w[mb][1]);
+                    const float2 raw = __bfloat1622float2(u_raw[mb][0]);
+                    const float u0 = raw.x - (s_partial[r0][vc] + acc_w[mb][0]);
+                    const float u1 = raw.y - (s_partial[r0][vc + 1] + acc_w[mb][1]);
                     store_bf16x2(&s_upd[r0][vc], u0, u1);
                 }
                 if (r1 < c_len) {
-                    const int64_t u_off = (static_cast<int64_t>(head) * lanes + row_beg + r1) * MMA_DIM + v_beg + vc;
-                    const float u2 = bf16_load(u, u_off) - (s_partial[r1][vc] + acc_w[mb][2]);
-                    const float u3 = bf16_load(u, u_off + 1) - (s_partial[r1][vc + 1] + acc_w[mb][3]);
+                    const float2 raw = __bfloat1622float2(u_raw[mb][1]);
+                    const float u2 = raw.x - (s_partial[r1][vc] + acc_w[mb][2]);
+                    const float u3 = raw.y - (s_partial[r1][vc + 1] + acc_w[mb][3]);
                     store_bf16x2(&s_upd[r1][vc], u2, u3);
                 }
             }
@@ -159,24 +214,7 @@ __global__ void __launch_bounds__(128, 2) rec_chunk_scan_mma(
         }
 
         // Phase B1: Stage exp(g) * Q and multiply by S_0 -> s_partial[MAX_CHUNK][16].
-        for (int idx = tid; idx < MAX_CHUNK * (MMA_DIM / 8); idx += SCAN_THREADS) {
-            const int r = idx / (MMA_DIM / 8);
-            const int d8 = (idx % (MMA_DIM / 8)) * 8;
-            if (r < c_len) {
-                const int64_t q_off = (static_cast<int64_t>(key) * lanes + row_beg + r) * MMA_DIM + d8;
-                const uint4 qv = *reinterpret_cast<const uint4*>(&queries[q_off]);
-                const float scale = s_exp_g[r];
-                const __nv_bfloat162* src2 = reinterpret_cast<const __nv_bfloat162*>(&qv);
-                uint32_t* dst2 = reinterpret_cast<uint32_t*>(&u_mat.mat[r][d8]);
-#pragma unroll
-                for (int k2 = 0; k2 < 4; ++k2) {
-                    const float2 f2 = __bfloat1622float2(src2[k2]);
-                    dst2[k2] = pack_bf16x2(f2.x * scale, f2.y * scale);
-                }
-            } else {
-                *reinterpret_cast<uint4*>(&u_mat.mat[r][d8]) = make_uint4(0, 0, 0, 0);
-            }
-        }
+        stage_chunk_rows(u_mat.mat, queries, static_cast<int64_t>(key) * lanes + row_beg, c_len, tid, s_exp_g);
         __syncthreads();
 
         float acc_q[4][4] = {};
@@ -225,12 +263,22 @@ __global__ void __launch_bounds__(128, 2) rec_chunk_scan_mma(
         __syncthreads();
 
         // Phase B2: Stage P[c_len, c_len] into u_mat.p and add P * s_upd -> out.
-        for (int idx = tid; idx < MAX_CHUNK * MAX_CHUNK; idx += SCAN_THREADS) {
-            const int r = idx / MAX_CHUNK;
-            const int j = idx % MAX_CHUNK;
-            u_mat.p[r][j] = (r < c_len && j < c_len)
-                ? p[(static_cast<int64_t>(head) * lanes + row_beg + r) * chunk + j]
-                : 0;
+        for (int beg = tid; beg < MAX_CHUNK * MAX_CHUNK; beg += P_BATCH * SCAN_THREADS) {
+            uint16_t vals[P_BATCH];
+#pragma unroll
+            for (int n = 0; n < P_BATCH; ++n) {
+                const int r = (beg + n * SCAN_THREADS) / MAX_CHUNK;
+                const int j = (beg + n * SCAN_THREADS) % MAX_CHUNK;
+                vals[n] = (r < c_len && j < c_len)
+                    ? p[(static_cast<int64_t>(head) * lanes + row_beg + r) * chunk + j]
+                    : 0;
+            }
+#pragma unroll
+            for (int n = 0; n < P_BATCH; ++n) {
+                const int r = (beg + n * SCAN_THREADS) / MAX_CHUNK;
+                const int j = (beg + n * SCAN_THREADS) % MAX_CHUNK;
+                u_mat.p[r][j] = vals[n];
+            }
         }
         __syncthreads();
         if (warp < m_blocks) {
@@ -275,24 +323,7 @@ __global__ void __launch_bounds__(128, 2) rec_chunk_scan_mma(
                 s_reg[kb][e] *= decay_last;
             }
         }
-        for (int idx = tid; idx < MAX_CHUNK * (MMA_DIM / 8); idx += SCAN_THREADS) {
-            const int r = idx / (MMA_DIM / 8);
-            const int d8 = (idx % (MMA_DIM / 8)) * 8;
-            if (r < c_len) {
-                const int64_t k_off = (static_cast<int64_t>(key) * lanes + row_beg + r) * MMA_DIM + d8;
-                const uint4 kv = *reinterpret_cast<const uint4*>(&keys[k_off]);
-                const float scale = s_exp_decay[r];
-                const __nv_bfloat162* src2 = reinterpret_cast<const __nv_bfloat162*>(&kv);
-                uint32_t* dst2 = reinterpret_cast<uint32_t*>(&u_mat.mat[r][d8]);
-#pragma unroll
-                for (int k2 = 0; k2 < 4; ++k2) {
-                    const float2 f2 = __bfloat1622float2(src2[k2]);
-                    dst2[k2] = pack_bf16x2(f2.x * scale, f2.y * scale);
-                }
-            } else {
-                *reinterpret_cast<uint4*>(&u_mat.mat[r][d8]) = make_uint4(0, 0, 0, 0);
-            }
-        }
+        stage_chunk_rows(u_mat.mat, keys, static_cast<int64_t>(key) * lanes + row_beg, c_len, tid, s_exp_decay);
         __syncthreads();
 
         const int k_iters = (c_len + 15) / 16;

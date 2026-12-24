@@ -485,6 +485,15 @@ impl Device {
         Staging::new(&self.stream, elements, depth)
     }
 
+    /// Unavailable here: these allocations always live on the device.
+    /// # Errors
+    /// Always reports the operation unsupported.
+    pub fn to_host<T: DType>(&self, _source: &Allocation<T>) -> Result<Allocation<T>> {
+        Err(Error::unsupported(
+            "host-resident memory in the cuTile build",
+        ))
+    }
+
     /// Wait for the device and return finished transfers' memory to the pool. The pool keeps it:
     /// its bindings offer no trim, so only [`Self::pool_reclaimable_bytes`] shows the memory.
     /// # Errors
