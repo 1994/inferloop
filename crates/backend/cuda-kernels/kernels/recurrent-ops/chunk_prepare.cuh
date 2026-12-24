@@ -168,73 +168,33 @@ __device__ __forceinline__ void rec_chunk_prepare_impl(
             }
             __syncthreads();
         }
-        const int group = lane >> 2;
         const int col_pair = (lane & 3) * 2;
-        const int i_lo = warp * 16 + group;
-        const int i_hi = i_lo + 8;
-        const int total_nt = (chunk + 7) / 8;
         #pragma unroll
-        for (int nt = 0; nt < MAX_PREP_NT; ++nt) {
-            if (nt < total_nt) {
-                const int j0 = nt * 8 + col_pair;
-                const int j1 = j0 + 1;
-                const bool emit_nt = nt <= (warp * 2 + 1);
-                if (i_lo < c_len) {
-                    const float g_i = s_g[i_lo];
-                    const float b_i = s_b[i_lo];
-                    const int a_row = i_lo * (i_lo - 1) / 2;
-                    const int64_t p_base = (static_cast<int64_t>(head) * lanes + row_beg + i_lo) * chunk;
-                    if (j0 < chunk) {
-                        float p0 = 0.0f;
-                        if (emit_nt && j0 <= i_lo) {
-                            const float rel = expf(g_i - s_g[j0]);
-                            if (i_lo > j0) {
-                                s_a[a_row + j0] = acc_kk[nt][0] * rel * b_i;
-                            }
-                            p0 = acc_qk[nt][0] * rel;
+        for (int half = 0; half < 2; ++half) {
+            const int i = warp * 16 + half * 8 + (lane >> 2);
+            if (i >= c_len) {
+                continue;
+            }
+            const int64_t p_base = (static_cast<int64_t>(head) * lanes + row_beg + i) * chunk;
+            const float gate = s_b[i];
+            #pragma unroll
+            for (int nt = 0; nt < MAX_PREP_NT; ++nt) {
+                const int j = nt * 8 + col_pair;
+                if (j >= chunk) {
+                    continue;
+                }
+                float product[2] = {};
+                #pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    if (j + e <= i) {
+                        const float rel = expf(s_g[i] - s_g[j + e]);
+                        if (j + e < i) {
+                            s_a[i * (i - 1) / 2 + j + e] = acc_kk[nt][half * 2 + e] * rel * gate;
                         }
-                        bf16_store(p, p_base + j0, p0);
-                    }
-                    if (j1 < chunk) {
-                        float p1 = 0.0f;
-                        if (emit_nt && j1 <= i_lo) {
-                            const float rel = expf(g_i - s_g[j1]);
-                            if (i_lo > j1) {
-                                s_a[a_row + j1] = acc_kk[nt][1] * rel * b_i;
-                            }
-                            p1 = acc_qk[nt][1] * rel;
-                        }
-                        bf16_store(p, p_base + j1, p1);
+                        product[e] = acc_qk[nt][half * 2 + e] * rel;
                     }
                 }
-                if (i_hi < c_len) {
-                    const float g_i = s_g[i_hi];
-                    const float b_i = s_b[i_hi];
-                    const int a_row = i_hi * (i_hi - 1) / 2;
-                    const int64_t p_base = (static_cast<int64_t>(head) * lanes + row_beg + i_hi) * chunk;
-                    if (j0 < chunk) {
-                        float p2 = 0.0f;
-                        if (emit_nt && j0 <= i_hi) {
-                            const float rel = expf(g_i - s_g[j0]);
-                            if (i_hi > j0) {
-                                s_a[a_row + j0] = acc_kk[nt][2] * rel * b_i;
-                            }
-                            p2 = acc_qk[nt][2] * rel;
-                        }
-                        bf16_store(p, p_base + j0, p2);
-                    }
-                    if (j1 < chunk) {
-                        float p3 = 0.0f;
-                        if (emit_nt && j1 <= i_hi) {
-                            const float rel = expf(g_i - s_g[j1]);
-                            if (i_hi > j1) {
-                                s_a[a_row + j1] = acc_kk[nt][3] * rel * b_i;
-                            }
-                            p3 = acc_qk[nt][3] * rel;
-                        }
-                        bf16_store(p, p_base + j1, p3);
-                    }
-                }
+                store_bf16x2(&p[p_base + j], product[0], product[1]);
             }
         }
     }

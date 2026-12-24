@@ -30,8 +30,6 @@ __global__ void __launch_bounds__(128, 3) rec_chunk_scan_mma(
     constexpr int MMA_DIM = SCAN_MMA_DIM;
     constexpr int V_TILE = 16;
     constexpr int SCAN_THREADS = SCAN_MMA_THREADS;
-    // Entries of P a thread loads before it stores the first.
-    constexpr int P_BATCH = 16;
     const int head = static_cast<int>(blockIdx.x);
     const int v_beg = static_cast<int>(blockIdx.y) * V_TILE;
     if (head >= vh || v_beg >= dim || dim != MMA_DIM) {
@@ -77,58 +75,55 @@ __global__ void __launch_bounds__(128, 3) rec_chunk_scan_mma(
     __shared__ float s_partial[MAX_CHUNK][V_TILE];
     __shared__ uint16_t s_upd[MAX_CHUNK][24];
 
+    // W, Q and K take turns in one set of registers, each requested when the one before it is
+    // staged, so their memory latency passes behind the products in between.
+    const int64_t head_rows = static_cast<int64_t>(head) * lanes;
+    const int64_t key_rows = static_cast<int64_t>(key) * lanes;
+    StagedRows turn_rows;
+    StagedProducts p_rows;
+    StagedUpdates updates;
+    const int u_column = kw == 1 ? v_beg + vw * 8 + col_pair : -1;
+    auto rows_of = [&](int c_idx) {
+        return c_idx < active_chunks ? min(chunk, lanes - c_idx * chunk) : 0;
+    };
+    float gate = 0.0f;
+    if (tid < rows_of(0)) {
+        gate = cumulative[head_rows + tid];
+    }
+    turn_rows.request_rows(w, head_rows, rows_of(0), tid);
+
     for (int c_idx = 0; c_idx < active_chunks; ++c_idx) {
         const int row_beg = c_idx * chunk;
-        const int c_len = min(chunk, lanes - row_beg);
+        const int c_len = rows_of(c_idx);
+        const int next_beg = row_beg + chunk;
+        const int next_len = rows_of(c_idx + 1);
         if (tid < c_len) {
-            s_g[tid] = cumulative[static_cast<int64_t>(head) * lanes + row_beg + tid];
+            s_g[tid] = gate;
         }
-        __syncthreads();
         if (tid < c_len) {
-            s_exp_g[tid] = expf(s_g[tid]);
+            s_exp_g[tid] = expf(gate);
         }
 
         // Pack S_0 into shared BF16 while staging W for Phase A.
+        uint16_t (*const s_pack)[24] = s_state_bf16 + tile.key_row(0);
+        const int pack_col = vw * 8 + col_pair;
 #pragma unroll
         for (int kb = 0; kb < 4; ++kb) {
-            const int k_lo = kw * 64 + kb * 16 + group;
-            const int k_hi = k_lo + 8;
-            const int vc = vw * 8 + col_pair;
-            store_bf16x2(&s_state_bf16[k_lo][vc], s_reg[kb][0], s_reg[kb][1]);
-            store_bf16x2(&s_state_bf16[k_hi][vc], s_reg[kb][2], s_reg[kb][3]);
+            store_bf16x2(&s_pack[kb * 16][pack_col], s_reg[kb][0], s_reg[kb][1]);
+            store_bf16x2(&s_pack[kb * 16 + 8][pack_col], s_reg[kb][2], s_reg[kb][3]);
         }
-        stage_chunk_rows(u_mat.mat, w, static_cast<int64_t>(head) * lanes + row_beg, c_len, tid, nullptr);
+        turn_rows.stage_rows(u_mat.mat, c_len, tid, nullptr);
+        turn_rows.request_rows(queries, key_rows + row_beg, c_len, tid);
+        updates.request_updates(u, head_rows + row_beg, c_len, lane, u_column);
         __syncthreads();
 
-        // Phase A: U - W * S_0 -> s_upd[MAX_CHUNK][16] (BF16). U is requested before the products
-        // so that its memory latency passes behind them.
+        // Phase A: U - W * S_0 -> s_upd[MAX_CHUNK][16] (BF16).
         const int m_blocks = (c_len + 15) / 16;
-        __nv_bfloat162 u_raw[MAX_CHUNK / 16][2] = {};
-        if (kw == 1) {
-#pragma unroll
-            for (int half = 0; half < MAX_CHUNK / 8; ++half) {
-                const int r = half * 8 + group;
-                if (r < c_len) {
-                    const int64_t u_off = (static_cast<int64_t>(head) * lanes + row_beg + r) * MMA_DIM + v_beg;
-                    u_raw[half / 2][half % 2] =
-                        *reinterpret_cast<const __nv_bfloat162*>(&u[u_off + vw * 8 + col_pair]);
-                }
-            }
-        }
         float acc_w[4][4] = {};
-        for (int mb = 0; mb < m_blocks; ++mb) {
-#pragma unroll
-            for (int kb = 0; kb < 4; ++kb) {
-                const int k_off = kw * 64 + kb * 16;
-                uint32_t a[4];
-                uint32_t b[2];
-                ldmatrix_x4(a, cvta_shared_u32(&u_mat.mat[mb * 16 + (lane & 15)][k_off + ((lane >> 4) * 8)]));
-                ldmatrix_x2_trans(b, cvta_shared_u32(&s_state_bf16[k_off + (lane & 15)][vw * 8]));
-                mma_bf16_m16n8k16(acc_w[mb], a, b);
-            }
-        }
+        multiply_state(acc_w, u_mat.mat, s_state_bf16, m_blocks, lane, tile);
         if (kw == 0) {
-            for (int mb = 0; mb < m_blocks; ++mb) {
+#pragma unroll
+            for (int mb = 0; mb < MAX_CHUNK / 16; ++mb) {
                 const int r0 = mb * 16 + group;
                 const int r1 = r0 + 8;
                 const int vc = vw * 8 + col_pair;
@@ -144,18 +139,19 @@ __global__ void __launch_bounds__(128, 3) rec_chunk_scan_mma(
         }
         __syncthreads();
         if (kw == 1) {
-            for (int mb = 0; mb < m_blocks; ++mb) {
+#pragma unroll
+            for (int mb = 0; mb < MAX_CHUNK / 16; ++mb) {
                 const int r0 = mb * 16 + group;
                 const int r1 = r0 + 8;
                 const int vc = vw * 8 + col_pair;
                 if (r0 < c_len) {
-                    const float2 raw = __bfloat1622float2(u_raw[mb][0]);
+                    const float2 raw = __bfloat1622float2(updates.u[mb][0]);
                     const float u0 = raw.x - (s_partial[r0][vc] + acc_w[mb][0]);
                     const float u1 = raw.y - (s_partial[r0][vc + 1] + acc_w[mb][1]);
                     store_bf16x2(&s_upd[r0][vc], u0, u1);
                 }
                 if (r1 < c_len) {
-                    const float2 raw = __bfloat1622float2(u_raw[mb][1]);
+                    const float2 raw = __bfloat1622float2(updates.u[mb][1]);
                     const float u2 = raw.x - (s_partial[r1][vc] + acc_w[mb][2]);
                     const float u3 = raw.y - (s_partial[r1][vc + 1] + acc_w[mb][3]);
                     store_bf16x2(&s_upd[r1][vc], u2, u3);
@@ -171,23 +167,16 @@ __global__ void __launch_bounds__(128, 3) rec_chunk_scan_mma(
         }
 
         // Phase B1: Stage exp(g) * Q and multiply by S_0 -> s_partial[MAX_CHUNK][16].
-        stage_chunk_rows(u_mat.mat, queries, static_cast<int64_t>(key) * lanes + row_beg, c_len, tid, s_exp_g);
+        turn_rows.stage_rows(u_mat.mat, c_len, tid, s_exp_g);
+        turn_rows.request_rows(keys, key_rows + row_beg, c_len, tid);
         __syncthreads();
 
         float acc_q[4][4] = {};
-        for (int mb = 0; mb < m_blocks; ++mb) {
-#pragma unroll
-            for (int kb = 0; kb < 4; ++kb) {
-                const int k_off = kw * 64 + kb * 16;
-                uint32_t a[4];
-                uint32_t b[2];
-                ldmatrix_x4(a, cvta_shared_u32(&u_mat.mat[mb * 16 + (lane & 15)][k_off + ((lane >> 4) * 8)]));
-                ldmatrix_x2_trans(b, cvta_shared_u32(&s_state_bf16[k_off + (lane & 15)][vw * 8]));
-                mma_bf16_m16n8k16(acc_q[mb], a, b);
-            }
-        }
+        multiply_state(acc_q, u_mat.mat, s_state_bf16, m_blocks, lane, tile);
+        p_rows.request_products(p, head_rows + row_beg, c_len, chunk, tid);
         if (kw == 0) {
-            for (int mb = 0; mb < m_blocks; ++mb) {
+#pragma unroll
+            for (int mb = 0; mb < MAX_CHUNK / 16; ++mb) {
                 const int r0 = mb * 16 + group;
                 const int r1 = r0 + 8;
                 const int vc = vw * 8 + col_pair;
@@ -203,7 +192,8 @@ __global__ void __launch_bounds__(128, 3) rec_chunk_scan_mma(
         }
         __syncthreads();
         if (kw == 1) {
-            for (int mb = 0; mb < m_blocks; ++mb) {
+#pragma unroll
+            for (int mb = 0; mb < MAX_CHUNK / 16; ++mb) {
                 const int r0 = mb * 16 + group;
                 const int r1 = r0 + 8;
                 const int vc = vw * 8 + col_pair;
@@ -220,23 +210,7 @@ __global__ void __launch_bounds__(128, 3) rec_chunk_scan_mma(
         __syncthreads();
 
         // Phase B2: Stage P[c_len, c_len] into u_mat.p and add P * s_upd -> out.
-        for (int beg = tid; beg < MAX_CHUNK * MAX_CHUNK; beg += P_BATCH * SCAN_THREADS) {
-            uint16_t vals[P_BATCH];
-#pragma unroll
-            for (int n = 0; n < P_BATCH; ++n) {
-                const int r = (beg + n * SCAN_THREADS) / MAX_CHUNK;
-                const int j = (beg + n * SCAN_THREADS) % MAX_CHUNK;
-                vals[n] = (r < c_len && j < c_len)
-                    ? p[(static_cast<int64_t>(head) * lanes + row_beg + r) * chunk + j]
-                    : 0;
-            }
-#pragma unroll
-            for (int n = 0; n < P_BATCH; ++n) {
-                const int r = (beg + n * SCAN_THREADS) / MAX_CHUNK;
-                const int j = (beg + n * SCAN_THREADS) % MAX_CHUNK;
-                u_mat.p[r][j] = vals[n];
-            }
-        }
+        p_rows.stage_products(u_mat.p, c_len, tid);
         __syncthreads();
         if (warp < m_blocks) {
             const int r_beg = warp * 16;
@@ -254,25 +228,23 @@ __global__ void __launch_bounds__(128, 3) rec_chunk_scan_mma(
             }
             const int r0 = r_beg + group;
             const int r1 = r0 + 8;
+            float* const row_out = out + (head_rows + row_beg + r0) * MMA_DIM + v_beg + col_pair;
 #pragma unroll
             for (int nb = 0; nb < 2; ++nb) {
                 const int vc = nb * 8 + col_pair;
                 if (r0 < c_len) {
-                    const int64_t o_off = (static_cast<int64_t>(head) * lanes + row_beg + r0) * MMA_DIM + v_beg + vc;
-                    out[o_off] = s_partial[r0][vc] + acc_p[nb][0];
-                    out[o_off + 1] = s_partial[r0][vc + 1] + acc_p[nb][1];
+                    *reinterpret_cast<float2*>(row_out + nb * 8) = make_float2(
+                        s_partial[r0][vc] + acc_p[nb][0], s_partial[r0][vc + 1] + acc_p[nb][1]);
                 }
                 if (r1 < c_len) {
-                    const int64_t o_off = (static_cast<int64_t>(head) * lanes + row_beg + r1) * MMA_DIM + v_beg + vc;
-                    out[o_off] = s_partial[r1][vc] + acc_p[nb][2];
-                    out[o_off + 1] = s_partial[r1][vc + 1] + acc_p[nb][3];
+                    *reinterpret_cast<float2*>(row_out + 8 * MMA_DIM + nb * 8) = make_float2(
+                        s_partial[r1][vc] + acc_p[nb][2], s_partial[r1][vc + 1] + acc_p[nb][3]);
                 }
             }
         }
         __syncthreads();
 
         // Phase C: carry the state past the chunk, and first to a boundary inside it.
-        const int64_t key_base = static_cast<int64_t>(key) * lanes + row_beg;
         if (boundary_rows > row_beg && boundary_rows <= row_beg + c_len) {
             float s_boundary[4][4];
 #pragma unroll
@@ -283,13 +255,16 @@ __global__ void __launch_bounds__(128, 3) rec_chunk_scan_mma(
                 }
             }
             advance_state(
-                s_boundary, u_mat.mat, s_upd, s_exp_decay, s_g, keys, key_base,
+                s_boundary, u_mat.mat, s_upd, s_exp_decay, s_g, turn_rows,
                 boundary_rows - row_beg, tid, tile);
             tile.store_state(boundary, s_boundary, state_is_bf16);
             __syncthreads();
         }
-        advance_state(
-            s_reg, u_mat.mat, s_upd, s_exp_decay, s_g, keys, key_base, c_len, tid, tile);
+        advance_state(s_reg, u_mat.mat, s_upd, s_exp_decay, s_g, turn_rows, c_len, tid, tile);
+        turn_rows.request_rows(w, head_rows + next_beg, next_len, tid);
+        if (tid < next_len) {
+            gate = cumulative[head_rows + next_beg + tid];
+        }
         __syncthreads();
     }
 

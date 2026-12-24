@@ -827,6 +827,7 @@ fn validate_qsa_plan(
     buffers: &SparseAttentionBuffers<'_>,
 ) -> Result<()> {
     let valid_dims = plan.rows > 0
+        && plan.groups_rows()
         && plan.query_heads > 0
         && plan.kv_heads > 0
         && plan.query_heads.is_multiple_of(plan.kv_heads)
@@ -851,7 +852,8 @@ fn validate_qsa_plan(
         || buffers.q_idx.len() != plan.rows * plan.idx_heads * plan.idx_dim
         || buffers.k_idx_raw.len() != plan.rows * plan.idx_dim
         || buffers.k_norm_weight.len() != plan.idx_dim
-        || buffers.k_raw_ring.len() != QSA_RAW_RING_SLOTS * plan.idx_dim
+        || buffers.k_raw_ring.len() != plan.groups * QSA_RAW_RING_SLOTS * plan.idx_dim
+        || !buffers.table.len().is_multiple_of(plan.groups)
         || buffers.selected_blocks.len() < plan.rows * plan.top_blocks
         || buffers.selected_counts.len() < plan.rows
         || buffers.metadata.len() < SparseAttentionBuffers::metadata_len(&plan)
@@ -944,6 +946,8 @@ impl FatbinStreamResidual {
                 Argument::F32(plan.rope_theta),
                 Argument::F32(plan.norm_eps),
                 Argument::F32(plan.norm_offset),
+                Argument::I32(idx(plan.group_rows())?),
+                Argument::I32(idx(buffers.table_width(&plan))?),
             ])
         };
         if plan.rule == 0 {
@@ -956,7 +960,7 @@ impl FatbinStreamResidual {
                 threads,
                 make_args(0)?,
             )?;
-            if plan.rows > 1 {
+            if plan.group_rows() > 1 {
                 self.record(
                     recording,
                     "qsa_update_kpool",
@@ -1007,6 +1011,8 @@ impl FatbinStreamResidual {
                 Argument::I32(idx(plan.compress_ratio)?),
                 Argument::I32(idx(plan.top_blocks)?),
                 Argument::I32(idx(plan.kv_block)?),
+                Argument::I32(idx(plan.group_rows())?),
+                Argument::I32(idx(buffers.table_width(&plan))?),
             ],
         )
     }
@@ -1084,6 +1090,8 @@ impl FatbinStreamResidual {
                 Argument::F32(plan.attn_scale),
                 Argument::F32(buffers.cache.scales[0]),
                 Argument::F32(buffers.cache.scales[1]),
+                Argument::I32(idx(plan.group_rows())?),
+                Argument::I32(idx(buffers.table_width(&plan))?),
             ],
         )
     }
@@ -1150,6 +1158,7 @@ fn record_flashinfer_qsa(
             Argument::I32(idx(plan.compress_ratio)?),
             Argument::I32(idx(plan.top_blocks)?),
             Argument::I32(idx(qsa.topk_tokens)?),
+            Argument::I32(idx(plan.group_rows())?),
         ],
     )
     .record(recording, Vec::new())?;
@@ -1293,7 +1302,7 @@ fn encode_qsa_params(
         0,
         0,
         i64_of(qsa.topk_tokens + 1)?,
-        i64_of(buffers.table.len())?,
+        i64_of(buffers.table_width(&plan))?,
         0,
         0,
     ] {
@@ -1303,10 +1312,10 @@ fn encode_qsa_params(
     out.extend_from_slice(&buffers.cache.scales[1].to_le_bytes());
     for scalar in [
         idx(plan.rows)?,
-        1,
+        idx(plan.groups)?,
         idx(cache_rows / plan.kv_block)?,
         idx(plan.kv_block)?,
-        idx(buffers.table.len())?,
+        idx(buffers.table_width(&plan))?,
         idx(qsa.topk_tokens)?,
         idx(plan.query_heads / plan.kv_heads)?,
         idx(plan.query_heads)?,

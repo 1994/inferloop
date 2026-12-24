@@ -707,7 +707,7 @@ impl BatchBuilder<'_> {
             (scope, node, arena),
             (lane_states, lane_fp8),
             (metadata, batch.metadata),
-            verify,
+            (verify, batch.roots),
         )? {
             return Ok(());
         }

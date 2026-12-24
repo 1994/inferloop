@@ -24,7 +24,8 @@ pub(in crate::resident) struct SlotStates {
     lanes: Vec<States>,
     pub(in crate::resident) roots: States,
     families: BTreeMap<TensorId, Vec<Family>>,
-    /// Shared paged sparse-index key pools appended as tensor `[1]` of each slot's sparse state.
+    /// Shared paged sparse-index key pools appended as tensor `[1]` of each slot's sparse state and
+    /// of its root.
     shared_sparse: BTreeMap<TensorId, StateTensor>,
 }
 
@@ -97,6 +98,7 @@ impl SlotStates {
                     for lane in &mut result.lanes {
                         lane.entry(id).or_default().push(pool.clone());
                     }
+                    owners.push(pool.clone());
                     continue;
                 }
                 let shape = item.shape;
@@ -147,6 +149,9 @@ impl SlotStates {
                         .memory
                         .view(0..slots * family.lane_elements(), shape)?,
                 );
+            }
+            if let Some(pool) = self.shared_sparse.get(id) {
+                views.push(pool.clone());
             }
             roots.insert(*id, views);
         }

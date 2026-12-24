@@ -21,7 +21,7 @@ type WidenedSparse<'a> = (
     Option<Buffer<'a, Bf16>>,
 );
 
-/// Build a [`SparseAttentionPlan`] from a sparse attention op, row rule, and row count.
+/// Build a [`SparseAttentionPlan`] over `rows` rows split evenly between `groups` sequences.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
@@ -30,7 +30,7 @@ type WidenedSparse<'a> = (
 pub(in crate::resident) fn sparse_plan(
     op: &TensorOp,
     rule: usize,
-    rows: usize,
+    (rows, groups): (usize, usize),
 ) -> Result<SparseAttentionPlan> {
     let TensorOp::Attention {
         query_heads,
@@ -48,6 +48,7 @@ pub(in crate::resident) fn sparse_plan(
     Ok(SparseAttentionPlan {
         rule,
         rows,
+        groups,
         query_heads,
         kv_heads,
         head_dim,
@@ -133,7 +134,7 @@ impl Capture<'_> {
         let plan = sparse_plan(
             &node.op,
             usize::from(matches!(rows, Rows::Prefill)),
-            row_count,
+            (row_count, 1),
         )?;
         let sparse_id = *node
             .states
