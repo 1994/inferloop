@@ -24,6 +24,9 @@ const TYPE_FP4: i32 = 33;
 const VEC16_UE4M3: i32 = 1;
 /// Packed E2M1 values per stored byte.
 const CODES_PER_BYTE: usize = 2;
+/// Scale address the algorithm query sees. The query refuses a null one but never reads it; a
+/// launch sets the real addresses.
+const QUERY_SCALES: u64 = ALIGNMENT as u64;
 
 /// Element type a projection writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -234,6 +237,9 @@ fn algorithm(context: &Context, (shape, product): PlanKey) -> Result<Option<Arc<
     set(api, owned.desc, TRANSB, OP_N)?;
     set(api, owned.desc, A_SCALE_MODE, VEC16_UE4M3)?;
     set(api, owned.desc, B_SCALE_MODE, VEC16_UE4M3)?;
+    for attribute in [A_SCALE_POINTER, B_SCALE_POINTER] {
+        set(api, owned.desc, attribute, QUERY_SCALES as *const c_void)?;
+    }
     let product = match product {
         ProductType::F32 => TYPE_F32,
         ProductType::Bf16 => TYPE_BF16,
