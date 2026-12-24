@@ -1049,13 +1049,8 @@ impl CudaExecutor {
         let selected: Vec<(usize, usize)> = tasks
             .iter()
             .enumerate()
-            .filter_map(|(index, task)| {
-                outputs[index]
-                    .is_none()
-                    .then(|| self.burst_eligible(task))
-                    .flatten()
-                    .map(|slot| (index, slot))
-            })
+            .filter(|(index, _)| outputs[*index].is_none())
+            .filter_map(|(index, task)| Some((index, self.burst_eligible(task)?)))
             .collect();
         let required = selected
             .iter()
