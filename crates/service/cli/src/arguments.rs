@@ -84,6 +84,11 @@ pub struct Cli {
     /// else `bf16`) and `f32` on Metal. A backend that cannot store it fails to load.
     #[arg(long, global = true, value_name = "DTYPE")]
     pub(super) kv_cache_dtype: Option<infer_ir::KvCacheEncoding>,
+    /// Re-encode the large projections a checkpoint keeps in floating point while loading (CUDA).
+    /// Faster and half the memory, but it changes the model's numerics; off by default. Weights
+    /// the checkpoint already quantized are not touched.
+    #[arg(long, global = true, value_enum, default_value = "off")]
+    pub(super) quantize_projections: backend::QuantizeProjections,
     /// Per-prompt multimodal item limits as JSON, as in vLLM (for example
     /// `{"image":1,"video":1}`). All-zero limits serve text only and skip loading the vision
     /// tower; media inputs are then rejected.

@@ -13,6 +13,8 @@ mod speculation;
 use infer_backend_cuda::device::CudaDevice;
 #[cfg(cuda_backend)]
 use infer_backend_cuda::executor::CudaBackend;
+#[cfg(cuda_backend)]
+use infer_backend_cuda::loading::ProjectionQuantization;
 #[cfg(any(test, native_backend))]
 use infer_core::{Error, Result};
 use infer_spi::media::MediaLimits;
@@ -49,11 +51,24 @@ impl FromStr for SpeculativeTokens {
         }
     }
 }
-/// Explicit target attention numerical profile.
-///
-/// `Canonical` retains F32 attention. The omitted-option resolver pairs `Bf16` with MTP
-/// on supported native-FP4/FP8-KV packages; its initial context remains canonical.
-/// `Fp16` remains an explicit experimental override.
+/// `--quantize-projections`: how a load re-encodes floating-point projections.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum QuantizeProjections {
+    /// Keep the checkpoint's own encoding.
+    #[default]
+    Off,
+    /// FP8 with one scale per output channel; inputs are quantized per token.
+    Fp8,
+}
+#[cfg(cuda_backend)]
+impl From<QuantizeProjections> for ProjectionQuantization {
+    fn from(value: QuantizeProjections) -> Self {
+        match value {
+            QuantizeProjections::Off => Self::Stored,
+            QuantizeProjections::Fp8 => Self::Fp8,
+        }
+    }
+}
 /// `--device-timing`: how much device time a backend measures.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum DeviceTiming {
@@ -71,6 +86,11 @@ impl From<DeviceTiming> for infer_ir::DeviceTimingMode {
         }
     }
 }
+/// Explicit target attention numerical profile.
+///
+/// `Canonical` retains F32 attention. The omitted-option resolver pairs `Bf16` with MTP
+/// on supported native-FP4/FP8-KV packages; its initial context remains canonical.
+/// `Fp16` remains an explicit experimental override.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum CudaAttentionProfile {
     #[default]
@@ -198,6 +218,8 @@ pub struct Selection {
     pub attention_profile: Option<CudaAttentionProfile>,
     /// KV cache storage (`--kv-cache-dtype`); `None` follows the package.
     pub kv_cache_dtype: Option<infer_ir::KvCacheEncoding>,
+    /// Lossy load-time encoding of floating-point projections (`--quantize-projections`).
+    pub quantize_projections: QuantizeProjections,
     pub gpu_memory_utilization: f64,
     /// Measure uncovered geometries; both modes reuse validated cached choices.
     pub autotune: bool,

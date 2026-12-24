@@ -15,6 +15,7 @@ pub(crate) mod grouped_int_tiled;
 pub use grouped_int_tiled::GroupedIntTiled;
 mod kv_policy;
 mod kv_scales;
+mod projection_quantization;
 mod weights;
 use crate::constants::FUSED_VERIFY_LANES;
 use crate::constants::MAX_MTP_DEPTH;
@@ -47,6 +48,7 @@ use infer_cuda_kernels::contract::target::HardwareSupport;
 use infer_spi::media::vision::position_taps;
 pub use kv_policy::resolve as resolve_kv_cache;
 pub use kv_scales::load as load_kv_scales;
+pub use projection_quantization::ProjectionQuantization;
 pub use tower::LoadedTower;
 mod bindings;
 use crate::diagnostics::DiagnosticsConfig;
@@ -93,6 +95,8 @@ pub struct LoadOptions {
     pub verification_width: usize,
     /// KV storage; `None` resolves through [`resolve_kv_cache`].
     pub kv_cache: Option<KvCacheEncoding>,
+    /// Storage of projections the checkpoint keeps in floating point.
+    pub projections: ProjectionQuantization,
     pub mtp_depth: usize,
     /// Measure GEMV tiles for geometries the local or shipped tables do not cover. On by default:
     /// tile size is a property of the machine, so the first load measures and caches its winners
@@ -142,6 +146,7 @@ impl Default for LoadOptions {
             prefill_width: 1,
             verification_width: 0,
             kv_cache: None,
+            projections: ProjectionQuantization::Stored,
             mtp_depth: 0,
             autotune: true,
             chunked_recurrent: false,

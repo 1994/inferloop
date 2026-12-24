@@ -282,6 +282,7 @@ fn build_load_options(
         attention_profile: summary.attention_profile.into(),
         media: selection.media_limits,
         kv_cache: selection.kv_cache_dtype,
+        projections: selection.quantize_projections.into(),
         diagnostics: DiagnosticsConfig::from_lookup(var_os),
         tuning_table: table_path_from(var_os),
         ..LoadOptions::default()
