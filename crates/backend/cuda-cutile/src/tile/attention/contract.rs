@@ -885,6 +885,11 @@ impl Attention for TileAttention {
         partials: Partials<'_>,
         buffers: DecodeBuffers<'_>,
     ) -> Result<()> {
+        if plan.stacked {
+            return Err(Error::unsupported(
+                "cuTile pooled decode has no stacked tensor-core kernel",
+            ));
+        }
         typed!(read self, recording, buffers.cache, decode_pool(plan, partials, buffers))
     }
 
