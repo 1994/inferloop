@@ -9,7 +9,10 @@ use crate::{
     loading::LoadedModel,
     resident::{
         ProgramWeights,
-        block_draft::{Cursor, DraftWeights, Engine, HostRingSnapshot, RingSnapshot, VerifiedRows},
+        block_draft::{
+            BlockRequest, Cursor, DraftWeights, Engine, HostRingSnapshot, RingSnapshot,
+            VerifiedRows,
+        },
         planning::draft_quote::DraftQuote,
         self_draft::SelfDraftWeights,
         slot_batch::SlotPool,
@@ -265,14 +268,18 @@ impl DraftStrategy for BlockDraftStrategy {
     fn settle(
         &mut self,
         target: &SlotPool,
-        _: &mut BTreeMap<StateId, Sequence>,
+        states: &mut BTreeMap<StateId, Sequence>,
         device: &CudaDevice,
         verified: &Verified<'_>,
     ) -> Result<()> {
-        if self.engine.attached() && !verified.features.is_empty() {
-            return self
-                .engine
-                .ingest_verified(device, verified.features, target.verified_slots());
+        if !self.engine.attached() || verified.features.is_empty() {
+            return Ok(());
+        }
+        self.engine
+            .ingest_verified(device, verified.features, target.verified_slots())?;
+        if verified.proposed {
+            let requests = next_blocks(states, verified)?;
+            self.engine.propose_ahead(device, requests)?;
         }
         Ok(())
     }
@@ -327,6 +334,8 @@ pub(super) struct Verified<'a> {
     pub(super) features: &'a [VerifiedRows],
     /// The proposal deferred its timeline rebuild to this point.
     pub(super) settles_after: bool,
+    /// Whether any chain of the step held drafted tokens.
+    pub(super) proposed: bool,
 }
 
 /// Candidate chains for one pooled verify step: each starts with the submitted token.
@@ -598,6 +607,39 @@ impl Drafter {
             Self::SelfDraft(strategy) => strategy.settle(target, states, device, verified),
         }
     }
+}
+
+/// The blocks the sequences of a verified step ask for if each of them continues.
+fn next_blocks(
+    states: &BTreeMap<StateId, Sequence>,
+    verified: &Verified<'_>,
+) -> Result<Vec<BlockRequest>> {
+    let mut requests = Vec::with_capacity(verified.participants.len());
+    for &(index, slot) in verified.participants {
+        let task = &verified.tasks[index];
+        let state = states
+            .get(&task.state)
+            .ok_or_else(|| Error::invariant("pooled draft state"))?;
+        let next = verified.outputs[index]
+            .as_ref()
+            .and_then(|output| output.output.next_token);
+        let (Some(token), Some(draft)) = (next, &state.draft) else {
+            continue;
+        };
+        let position = state.history.len();
+        let candidates = ProposalGate {
+            depth: usize::MAX,
+            lanes: verified.width,
+            position,
+            capacity: state.capacity,
+            aligned: !draft.stale && draft.cursor.context == position,
+        }
+        .candidates(task.sampling.as_ref());
+        if candidates > 0 {
+            requests.push((slot, draft.cursor.ring, token, position));
+        }
+    }
+    Ok(requests)
 }
 
 /// One draft-model block per eligible participant: the submitted token followed by the draft's

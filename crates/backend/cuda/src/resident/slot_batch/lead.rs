@@ -25,6 +25,29 @@ pub(super) fn lead_nodes(graph: &DataflowGraph) -> Option<usize> {
     (reader > embed + 1 && !(0..reader).any(spans)).then_some(reader)
 }
 
+/// Share of a graph's nodes the driver launches first: enough work to cover the launch of the rest.
+const OPENING_SHARE: usize = 8;
+/// Nodes below which a graph launches fast enough to stay whole.
+const MIN_SPLIT_NODES: usize = 128;
+
+/// Where the opening of `graph` from node `start` ends: at the first stateful node past the
+/// opening's share. The projections around such a node never fuse across it.
+pub(super) fn opening_end(graph: &DataflowGraph, start: usize) -> Option<usize> {
+    let nodes = graph.nodes.len().checked_sub(start)?;
+    if nodes < MIN_SPLIT_NODES {
+        return None;
+    }
+    let from = start + nodes / OPENING_SHARE;
+    let end = from
+        + graph.nodes[from..].iter().position(|node| {
+            matches!(node.op, TensorOp::Attention { .. } | TensorOp::Delta { .. })
+        })?;
+    let spans = |index: usize| {
+        FusedRun::at(graph, index).is_some_and(|run| index.saturating_add(run.nodes()) > end)
+    };
+    (!(start..end).any(spans)).then_some(end)
+}
+
 /// Whether `op` publishes the n-gram embedding rows.
 pub(super) const fn is_embedding(op: &TensorOp) -> bool {
     matches!(op, TensorOp::PleEmbed { .. })

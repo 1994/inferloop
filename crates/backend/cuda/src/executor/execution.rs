@@ -2038,6 +2038,7 @@ async fn slot_speculate(
             width,
             features: &verified,
             settles_after,
+            proposed: any_proposed,
         },
     )?;
     if let &[(index, _)] = participants {
