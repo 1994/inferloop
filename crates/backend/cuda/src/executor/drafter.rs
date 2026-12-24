@@ -499,11 +499,11 @@ impl Drafter {
         }
     }
 
-    /// Mutable draft pool handle or read-only draft model handle for prefix restoration.
-    pub(super) fn prefix_handles(&mut self) -> (Option<&mut SlotPool>, Option<&Engine>) {
+    /// Draft pool handle or draft model handle for prefix restoration.
+    pub(super) fn prefix_handles(&mut self) -> (Option<&mut SlotPool>, Option<&mut Engine>) {
         match self {
             Self::Head(strategy) => (strategy.pool.as_deref_mut(), None),
-            Self::Model(strategy) => (None, Some(&*strategy.engine)),
+            Self::Model(strategy) => (None, Some(&mut *strategy.engine)),
             Self::None | Self::SelfDraft(_) => (None, None),
         }
     }

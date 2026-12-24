@@ -192,7 +192,7 @@ impl CudaExecutor {
             let (draft_pool, draft_model) = self.drafter.prefix_handles();
             (Some((target, draft_pool)), draft_model)
         } else {
-            (None, self.drafter.model_ref())
+            (None, self.drafter.prefix_handles().1)
         };
         let mut restore = Restore {
             device: self.loaded.device(),
