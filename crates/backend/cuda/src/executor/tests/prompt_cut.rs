@@ -64,7 +64,7 @@ fn only_a_chunk_past_its_boundary_is_split() -> Result<()> {
         [
             (1, 0..96, Some(96), OutputReadout::Logits),
             (2, 0..96, Some(96), OutputReadout::None),
-            (2, 96..100, None, OutputReadout::Logits),
+            (2, 96..100, Some(96), OutputReadout::Logits),
             (3, 0..100, None, OutputReadout::Logits),
         ]
     );
@@ -74,6 +74,22 @@ fn only_a_chunk_past_its_boundary_is_split() -> Result<()> {
         .map(|task| task.output.next_token)
         .collect();
     assert_eq!(kept, [Some(0), Some(2), Some(3)]);
+    Ok(())
+}
+
+#[test]
+fn a_full_readout_is_never_split() -> Result<()> {
+    let mut whole = prefill(1, 0..100, Some(96))?;
+    if let ExecutionInput::Prefill { readout, .. } = &mut whole.tokens {
+        *readout = OutputReadout::Full;
+    }
+    let tasks = [whole, prefill(2, 0..100, Some(96))?];
+    let ends: Vec<_> = CutTasks::new(&tasks)
+        .tasks
+        .iter()
+        .map(|task| (task.state.get(), task.tokens.len()))
+        .collect();
+    assert_eq!(ends, [(1, 100), (2, 96), (2, 100)]);
     Ok(())
 }
 

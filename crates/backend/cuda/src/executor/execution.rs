@@ -71,6 +71,8 @@ pub(super) fn reusable_prefix(
     let covered = match task.publish_prefix {
         Some(boundary) if boundary == end => boundary,
         Some(boundary) if boundary < end && inside && state.speculation.is_none() => boundary,
+        // The part of a split chunk past its boundary, whose snapshot the first part took.
+        Some(boundary) if boundary < end && !inside => return None,
         _ if end.is_multiple_of(prefix::PREFIX_GRANULARITY) => end,
         _ => return None,
     };

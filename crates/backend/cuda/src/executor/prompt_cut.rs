@@ -5,7 +5,7 @@
 //! replays it in two parts within one step: up to the boundary, then the rest. Ending the step
 //! at the boundary instead would put a pooled decode step between the parts, which costs almost
 //! a full batch's time while the prompt's own slot is still empty.
-use infer_ir::{ExecutionTask, OutputReadout, TaskOutput};
+use infer_ir::{ExecutionInput, ExecutionTask, OutputReadout, TaskOutput};
 use std::borrow::Cow;
 
 /// One step's tasks with every chunk split at a boundary inside it.
@@ -18,7 +18,7 @@ pub(super) struct CutTasks<'a> {
 
 impl<'a> CutTasks<'a> {
     pub(super) fn new(tasks: &'a [ExecutionTask]) -> Self {
-        if !tasks.iter().any(runs_past_boundary) {
+        if !tasks.iter().any(|task| cut(task).is_some()) {
             return Self {
                 tasks: Cow::Borrowed(tasks),
                 ends: Vec::new(),
@@ -27,10 +27,7 @@ impl<'a> CutTasks<'a> {
         let mut parts = Vec::with_capacity(tasks.len() + 1);
         let mut ends = Vec::with_capacity(tasks.len() + 1);
         for task in tasks {
-            let cut = task
-                .publish_prefix
-                .and_then(|boundary| task.tokens.cut_prompt(boundary));
-            let Some([before, after]) = cut else {
+            let Some([before, after]) = cut(task) else {
                 parts.push(task.clone());
                 ends.push(true);
                 continue;
@@ -40,9 +37,10 @@ impl<'a> CutTasks<'a> {
                 ..task.clone()
             });
             ends.push(false);
+            // The boundary stays named, so the part past it takes no snapshot that would retire
+            // the one other requests wait for.
             parts.push(ExecutionTask {
                 tokens: after,
-                publish_prefix: None,
                 ..task.clone()
             });
             ends.push(true);
@@ -66,9 +64,10 @@ impl<'a> CutTasks<'a> {
     }
 }
 
-fn runs_past_boundary(task: &ExecutionTask) -> bool {
-    task.tokens.readout() != OutputReadout::Full
-        && task
-            .publish_prefix
-            .is_some_and(|boundary| boundary < task.tokens.len())
+/// The parts of a chunk that runs past its boundary. A full readout is never snapshotted.
+fn cut(task: &ExecutionTask) -> Option<[ExecutionInput; 2]> {
+    if task.tokens.readout() == OutputReadout::Full {
+        return None;
+    }
+    task.tokens.cut_prompt(task.publish_prefix?)
 }
