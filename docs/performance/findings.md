@@ -29,6 +29,7 @@
 - **不要逐行发 GEMV。** 把 prompt 行块逐行交给 GEMV 会把整份权重读 `rows` 次，量化模型的 prefill 因此慢一个数量级；行块必须走矩阵 kernel。不足整块的尾部走谓词化 load / store 时可能比满块还慢，需要专门的窄档。
 - **prompt GEMM 的 tile 随行数分档。** 128 行 tile 让 256 行 chunk 变成两个 CTA，减少同一权重 tile 的重复读取；但不能把 decode 与验证也换成宽 tile（decode 会明显变慢）。宽窄档由自动调优在具体形状上选择。
 - **多档 prompt 图。** 在宽、窄图之间再捕获几档减半宽度的图，每块 prompt 在能容纳它的最窄图上重放；各档共享最宽档的 arena，只各自分配循环 workspace。短 prompt 的 prefill 因此显著缩短，KV 容量不变。
+- **prompt 图的宽度决定拆块次数，每块有一份与行数无关的固定成本。** 35B-A3B 的一块约为 16 ms 固定成本加每 1000 行约 48 ms，1.8K prompt 在 1024 行上限下要拆成四块；宽度上限提到 2048 行后只剩一块加一段窄尾，C16 吞吐约升 11%，TTFT 约降 20%，27B 的 C16 TTFT 约降 27% 而吞吐持平。只有自己也要跑 prompt 的 MTP draft 才需要为第二份 prompt workspace 让出宽度，块 draft 复用目标模型的特征，不受此限。
 - **混合模型的 prefix 边界会切出一段窄尾。** GDN 状态不能按位置回取，CUDA 只在 chunk 末尾取 prefix 快照；聊天请求的 prefix 断点向下取整到整页后，剩下的十几个 token 要单独重放一次窄 prompt 图。2B 上这次重放约 5.9 ms，占一个 1.8K prompt prefill 的约 12%。消除它需要 chunk scan 在块内导出边界处的状态，而不是换 chunk 宽度。
 - **GDN chunk prepare 在单个 wave 内的耗时与 prompt chunk 宽度无关。** 每个 CTA 处理一个 64 行 GDN 块，门控前缀与前向代换都是串行依赖链，所以 256 行与 1024 行 prompt chunk 的单次耗时几乎相同。各行并行加载门控与 log 衰减（只把累加留给一个线程），每趟代换前先用独立加载暂存右端项再原地代换，算术与求和顺序不变、输出逐位一致，单次从约 76 µs 降到约 64 µs。
 - **逐行分派的算子在 prompt 图里按行数放大 launch。** 一个只有逐行实现的算子会在 1024 行的 prompt chunk 里录成 1024 次微小 launch；共享专家的门控缩放（每行一个标量）就曾因此每层约 0.8 ms，占 35B-A3B 一个 prompt chunk 的约 15%。逐元素与逐行广播的算子都应走一次覆盖全部行的批量 kernel；按算子汇总图 profile 的段耗时，找“单次很小、次数乘以行数”的项。
