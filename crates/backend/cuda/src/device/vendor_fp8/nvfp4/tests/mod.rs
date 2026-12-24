@@ -82,7 +82,8 @@ fn check(device: &CudaDevice, extents: [usize; 3], kind: ProductType) -> TestRes
         Matrix::upload(device, weights.scales(), &[n, k / 16])?,
         WEIGHT_SCALE,
     );
-    let tiles = runtime.zeros::<f8e4m3fn>(tiled_bytes(extents).ok_or("scale tiles")?)?;
+    // Twice what this shape needs, as when a wider projection sized the shared tiles.
+    let tiles = runtime.zeros::<f8e4m3fn>(2 * tiled_bytes(extents).ok_or("scale tiles")?)?;
     let single = runtime.zeros::<f32>(m * n)?;
     let half = runtime.zeros::<bf16>(m * n)?;
     let mut support = Support::new(&vendor_fp8::Support::new_with(device, true));

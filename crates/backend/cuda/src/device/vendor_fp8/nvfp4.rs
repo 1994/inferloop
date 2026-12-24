@@ -27,6 +27,8 @@ const CODES_PER_BYTE: usize = 2;
 /// Scale address the algorithm query sees. The query refuses a null one but never reads it; a
 /// launch sets the real addresses.
 const QUERY_SCALES: u64 = ALIGNMENT as u64;
+/// Byte alignment the library's plans assume of every operand, including the product.
+pub(crate) const PRODUCT_ALIGNMENT: usize = ALIGNMENT as usize;
 
 /// Element type a projection writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -176,8 +178,13 @@ impl Support {
         }
         let plans = scale_plans(gemm.extents).ok_or_else(|| error("FP4 scale extents"))?;
         let split = tiled(&plans[0]).ok_or_else(|| error("FP4 weight scale tiles"))?;
-        let weight_tiles = gemm.tiles.slice(0..split)?;
-        let input_tiles = gemm.tiles.slice(split..gemm.tiles.len())?;
+        // The tiles are shared by projections of several shapes, so each launch takes its own part.
+        let bytes = |plan: &Fp4ScalePlan| {
+            plan.tiled_bytes()
+                .ok_or_else(|| error("FP4 scale tile extents"))
+        };
+        let weight_tiles = gemm.tiles.slice(0..bytes(&plans[0])?)?;
+        let input_tiles = gemm.tiles.slice(split..split + bytes(&plans[1])?)?;
         for (plan, out, scales) in [
             (&plans[0], weight_tiles, weight_scales),
             (&plans[1], input_tiles, gemm.scales),

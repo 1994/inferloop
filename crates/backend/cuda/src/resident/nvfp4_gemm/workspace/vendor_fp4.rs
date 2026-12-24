@@ -1,7 +1,9 @@
 //! Gated MLPs run as three cuBLASLt NVFP4 projections and one quantizer.
 use super::{Workspace, fp4_quant_plan, norm_fp4};
 use crate::device::CudaDevice;
-use crate::device::vendor_fp8::nvfp4::{Gemm, Product, ProductType, tiled_bytes};
+use crate::device::vendor_fp8::nvfp4::{
+    Gemm, PRODUCT_ALIGNMENT, Product, ProductType, tiled_bytes,
+};
 use crate::kernel_source::runtime::{Allocation, bf16, f8e4m3fn};
 use crate::mlp::ProjectionWeight;
 use crate::resident::arena::SlotMemory;
@@ -42,6 +44,10 @@ impl Workspace {
             hidden,
             outputs,
         } = extents;
+        // The up product starts where the gate product ends, and the library wants it aligned.
+        if !(rows * hidden * size_of::<bf16>()).is_multiple_of(PRODUCT_ALIGNMENT) {
+            return Ok(false);
+        }
         let (wide, down) = ([rows, hidden, columns], [rows, outputs, hidden]);
         if !self.vendor_fp4.prepare(wide, ProductType::Bf16)?
             || !self.vendor_fp4.prepare(down, ProductType::F32)?
