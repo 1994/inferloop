@@ -2614,7 +2614,7 @@ impl SlotPool {
         lanes: &[SlotVerifyLane],
     ) -> Result<BatchOutput> {
         Ok(self
-            .run_verify_readout_async(device, lanes, LaneReadout::Host, || Ok(()))
+            .run_verify_readout_async(device, lanes, LaneReadout::Host)
             .await?
             .rows)
     }
@@ -2627,45 +2627,55 @@ impl SlotPool {
         lanes: &[SlotVerifyLane],
         readout: LaneReadout<'_>,
     ) -> Result<batch::BatchReadout> {
-        block_on(self.run_verify_readout_async(device, lanes, readout, || Ok(())))
+        block_on(self.run_verify_readout_async(device, lanes, readout))
     }
 
-    /// Verify `lanes`. `stage` uploads their n-gram embedding rows, if the target reads any; it
-    /// runs while the device already works on the layers before them.
+    /// Start verifying `lanes` before their n-gram embedding rows are uploaded; running the same
+    /// lanes finishes the round.
+    /// # Errors
+    /// Fails as [`SlotVerifyGraph::begin`] does, or without a verify graph.
+    pub(crate) fn begin_verify(
+        &mut self,
+        device: &CudaDevice,
+        lanes: &[SlotVerifyLane],
+    ) -> Result<()> {
+        self.wait_pending_commits(device)?;
+        let limits = (self.capacity, self.vocabulary);
+        let full = self
+            .verify
+            .as_mut()
+            .ok_or_else(|| Error::invalid("slot pool has no verify graph"))?;
+        let busy = busy_slots(lanes);
+        match self.narrow.iter_mut().find(|graph| graph.slots >= busy) {
+            Some(graph) => {
+                graph.sync_from(full);
+                graph.begin(device, lanes, limits)
+            }
+            None => full.begin(device, lanes, limits),
+        }
+    }
+
     pub(crate) async fn run_verify_readout_async(
         &mut self,
         device: &CudaDevice,
         lanes: &[SlotVerifyLane],
         readout: LaneReadout<'_>,
-        stage: impl FnOnce() -> Result<()>,
     ) -> Result<batch::BatchReadout> {
         self.wait_pending_commits(device)?;
         let full = self
             .verify
             .as_mut()
             .ok_or_else(|| Error::invalid("slot pool has no verify graph"))?;
-        let busy = lanes.iter().map(|&(slot, ..)| slot + 1).max().unwrap_or(0);
+        let busy = busy_slots(lanes);
         self.active_verify = self.narrow.iter().position(|graph| graph.slots >= busy);
         let Some(graph) = self.active_verify.map(|index| &mut self.narrow[index]) else {
             return full
-                .run_verify_readout_async(
-                    device,
-                    lanes,
-                    (self.capacity, self.vocabulary),
-                    readout,
-                    stage,
-                )
+                .run_verify_readout_async(device, lanes, (self.capacity, self.vocabulary), readout)
                 .await;
         };
         graph.sync_from(full);
         let readout = graph
-            .run_verify_readout_async(
-                device,
-                lanes,
-                (self.capacity, self.vocabulary),
-                readout,
-                stage,
-            )
+            .run_verify_readout_async(device, lanes, (self.capacity, self.vocabulary), readout)
             .await;
         full.sync_from(graph);
         readout
@@ -3018,6 +3028,11 @@ impl SlotPool {
         }
         Ok(())
     }
+}
+
+/// Slots a verify graph must cover to run `lanes`.
+fn busy_slots(lanes: &[SlotVerifyLane]) -> usize {
+    lanes.iter().map(|&(slot, ..)| slot + 1).max().unwrap_or(0)
 }
 
 impl Drop for SlotPool {

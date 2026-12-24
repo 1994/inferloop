@@ -1925,6 +1925,9 @@ async fn slot_speculate(
     };
     let any_proposed = candidates.iter().any(|chain| chain.len() > 1);
     let lanes = prepare_verify_lanes(loaded, states, tasks, participants, &candidates)?;
+    // The device starts on the layers before the n-gram rows while the host looks the rows up.
+    pool.begin_verify(device, &lanes)?;
+    stage_verify_rows(loaded, states, tasks, participants, &candidates, width)?;
     let plain_greedy = participants
         .iter()
         .all(|&(index, _)| tasks[index].plain_greedy);
@@ -1939,10 +1942,8 @@ async fn slot_speculate(
         (false, None) => LaneReadout::Host,
     };
     let mut readout = profiling::phase_async(ExecutionPhase::Verify, async {
-        pool.run_verify_readout_async(device, &lanes, verify_readout, || {
-            stage_verify_rows(loaded, states, tasks, participants, &candidates, width)
-        })
-        .await
+        pool.run_verify_readout_async(device, &lanes, verify_readout)
+            .await
     })
     .await?;
     let rows = &mut readout.rows;

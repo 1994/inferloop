@@ -119,6 +119,8 @@ pub(in crate::resident) struct SlotVerifyGraph {
     /// Host-side state position each slot's next replay continues at.
     cursors: Vec<usize>,
     pending: Vec<usize>,
+    /// Lanes of the round whose lead graph was launched and whose rest was not.
+    begun: Option<Vec<VerifyMetadata>>,
     /// Optional in-graph boundary events (the load's graph profile); declared after
     /// the graph so its executable is destroyed before the events it records.
     profile: Option<profile::SlotProfile>,
@@ -1083,6 +1085,7 @@ impl BatchBuilder<'_> {
             verify,
             cursors: vec![0; slots],
             pending: vec![0; slots],
+            begun: None,
             profile,
             recurrent,
             _checkpoints: checkpoints,
@@ -1100,8 +1103,7 @@ impl SlotVerifyGraph {
     /// `readout` selects the device decisions; a graph without the requested readout reads
     /// every lane's logits for the host instead.
     ///
-    /// `stage` uploads the n-gram embedding rows of `lanes`. It runs once, after the layers that
-    /// do not read them have been launched.
+    /// A round [`Self::begin`] started continues; otherwise this starts it.
     /// # Errors
     /// Rejects unknown slots, duplicate lanes, out-of-vocabulary tokens, cursors without
     /// room for the whole chain, positions out of capacity, more sample rows than lanes and
@@ -1142,7 +1144,6 @@ impl SlotVerifyGraph {
         lanes: &[SlotVerifyLane],
         (capacity, vocabulary): (usize, usize),
         readout: LaneReadout<'_>,
-        stage: impl FnOnce() -> Result<()>,
     ) -> Result<BatchReadout> {
         let device_tokens =
             matches!(readout, LaneReadout::PlainGreedy) && self.token_readout.is_some();
@@ -1150,23 +1151,16 @@ impl SlotVerifyGraph {
             LaneReadout::Sample(rows) if self.sample_readout.is_some() => Some(rows),
             LaneReadout::Host | LaneReadout::PlainGreedy | LaneReadout::Sample(_) => None,
         };
-        if self.pending.iter().any(|&count| count != 0) {
-            return Err(Error::invalid("uncommitted slot verification"));
-        }
-        self.wait_commit(device)?;
         let per_lane = verify_lanes(lanes, &self.cursors, self.verify, capacity, vocabulary)?;
+        match self.begun.take() {
+            Some(begun) if begun == per_lane => {}
+            Some(_) => return Err(Error::invariant("slot verification began other lanes")),
+            None => self.launch_lead(device, &per_lane)?,
+        }
         let total = self.slots * self.verify;
-        self.upload_metadata(device, &per_lane)?;
         if let (Some(rows), Some(sample)) = (sample_rows, self.sample_readout.as_mut()) {
             sample.upload(device, rows, |lane| per_lane[lane].is_some())?;
         }
-        if let Some(replay) = self.recurrent.replay.as_mut() {
-            replay.begin_round(device, self.verify)?;
-        }
-        if let Some(lead) = &self.lead {
-            device.runtime().submit(lead)?;
-        }
-        stage()?;
         let hidden_size = self.hidden.len() / total;
         let vocabulary = self.logits.len() / total;
         let mut sources = Vec::with_capacity(2 * total);
@@ -1228,6 +1222,38 @@ impl SlotVerifyGraph {
             })
             .collect::<Result<_>>()
             .map(BatchReadout::host)
+    }
+
+    /// Start a round over `lanes`: the device works on the layers that need no n-gram embedding
+    /// rows, while the caller uploads those rows. Running the same lanes finishes the round.
+    /// # Errors
+    /// Rejects the lanes a run rejects and fails as uploads and launches do.
+    pub(in crate::resident) fn begin(
+        &mut self,
+        device: &CudaDevice,
+        lanes: &[SlotVerifyLane],
+        (capacity, vocabulary): (usize, usize),
+    ) -> Result<()> {
+        let per_lane = verify_lanes(lanes, &self.cursors, self.verify, capacity, vocabulary)?;
+        self.begun = None;
+        self.launch_lead(device, &per_lane)?;
+        self.begun = Some(per_lane);
+        Ok(())
+    }
+
+    /// Upload the round's inputs and launch the lead graph, when there is one.
+    fn launch_lead(&mut self, device: &CudaDevice, per_lane: &[VerifyMetadata]) -> Result<()> {
+        if self.pending.iter().any(|&count| count != 0) {
+            return Err(Error::invalid("uncommitted slot verification"));
+        }
+        self.wait_commit(device)?;
+        self.upload_metadata(device, per_lane)?;
+        if let Some(replay) = self.recurrent.replay.as_mut() {
+            replay.begin_round(device, self.verify)?;
+        }
+        self.lead
+            .as_ref()
+            .map_or(Ok(()), |lead| device.runtime().submit(lead))
     }
 
     /// Enqueue each lane's token, rotary position and state position, masking inactive lanes.
