@@ -42,7 +42,7 @@ pub use storage::loader::{
 pub use storage::memory::{MemoryEstimate, memory_estimate};
 pub use storage::mlx::MlxLayout;
 pub use storage::package::{ModelPackage, PackageManifest, WeightBinding, package_path};
-pub use storage::ple::{PleDeviceFormat, PleHostTable, PleShardSlice};
+pub use storage::ple::{PleDeviceFormat, PleFileRange, PleHostTable, PleShardSlice};
 pub use storage::quantized::{
     DFlash2Package, DeviceWeight, FeatureLowering, QuantizedPackage, SoloSpecLoraPair,
     SoloSpecPackage, WeightEncoding, WeightSource, WeightView,
