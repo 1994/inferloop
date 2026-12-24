@@ -416,7 +416,7 @@ const PARKED_ELEMENTS: usize = 3 * 1024 * 1024 + 7;
 #[ignore = "cuda-device: requires a CUDA device"]
 fn parking_and_restoring_never_wait_for_a_busy_device() -> Result<()> {
     let (device, _) = Device::open(0)?;
-    let shelf = HostShelf::new(&device);
+    let shelf = HostShelf::new(&device, 0);
     let values: Vec<u32> = (0..).take(PARKED_ELEMENTS).collect();
     let uploaded = device.upload(values.clone())?;
     let small = device.upload(vec![5u32, 6, 7])?;
@@ -444,7 +444,7 @@ fn parking_and_restoring_never_wait_for_a_busy_device() -> Result<()> {
 #[ignore = "cuda-device: requires a CUDA device"]
 fn a_block_given_back_with_copies_queued_can_be_refilled() -> Result<()> {
     let (device, _) = Device::open(0)?;
-    let shelf = HostShelf::new(&device);
+    let shelf = HostShelf::new(&device, 0);
     let sources = [vec![1u32; 4], vec![2; 4], vec![3; 4]];
     let uploaded = sources
         .iter()
@@ -462,6 +462,27 @@ fn a_block_given_back_with_copies_queued_can_be_refilled() -> Result<()> {
     for (memory, values) in restored.iter().zip(&sources) {
         assert_eq!(&device.read(memory)?, values);
     }
+    Ok(())
+}
+
+/// Budget of a shelf that holds two blocks.
+const TWO_BLOCKS: u64 = 8 * 1024 * 1024;
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn a_shelf_pins_its_budget_ahead_and_the_rest_on_demand() -> Result<()> {
+    let (device, _) = Device::open(0)?;
+    let shelf = HostShelf::new(&device, TWO_BLOCKS);
+    assert_eq!(shelf.ready()?, 2);
+    let values: Vec<u32> = (0..).take(PARKED_ELEMENTS).collect();
+    let uploaded = device.upload(values.clone())?;
+    // Four blocks: the two in stock, and two pinned past the budget.
+    let parked = shelf.pack().park(&uploaded)?;
+    assert_eq!(shelf.ready()?, 0);
+    let restored = parked.restore(&device)?;
+    drop(parked);
+    assert_eq!(shelf.ready()?, 4);
+    assert_eq!(device.read(&restored)?, values);
     Ok(())
 }
 
