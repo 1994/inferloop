@@ -556,8 +556,10 @@ impl DraftCase {
         let numerator = device.zeros::<f32>(partial_rows * dim).expect("numerator");
         let maxima = device.zeros::<f32>(partial_rows).expect("maxima");
         let sums = device.zeros::<f32>(partial_rows).expect("sums");
+        // Loading the kernel modules would invalidate a capture, so do it before one starts.
+        let draft = kernels(0).draft;
         run_graph(device, |rec| {
-            kernels(0).draft.attend(
+            draft.attend(
                 rec,
                 DraftAttention {
                     out: out.buffer(),
