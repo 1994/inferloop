@@ -33,6 +33,18 @@ impl<T: DType> Shaped<T> {
         Ok(Self { memory, dims })
     }
 
+    /// Zeroed memory of `dims` for a copy that comes and goes while requests run: neither making
+    /// nor dropping it waits for the device.
+    /// # Errors
+    /// Reports a size overflow or a failed allocation.
+    pub fn zeros_ordered(device: &CudaDevice, dims: Vec<usize>) -> Result<Self> {
+        let len = dims
+            .iter()
+            .try_fold(1usize, |all, &dim| all.checked_mul(dim))
+            .ok_or_else(|| Error::invalid("state size overflow"))?;
+        Self::new(device.runtime().zeros_ordered(len)?, dims)
+    }
+
     /// Zeroed memory of `dims`.
     /// # Errors
     /// Reports a size overflow or a failed allocation.
@@ -151,6 +163,20 @@ impl StateTensor {
     /// Reports a failed allocation.
     pub fn zeros_like(&self, device: &CudaDevice) -> Result<Self> {
         Self::zeros(device, self.dims().to_vec(), self.profile())
+    }
+
+    /// A queued copy of this tensor in memory of its own, made and dropped without waiting for
+    /// the device.
+    /// # Errors
+    /// Reports a failed allocation or a copy the driver does not enqueue.
+    pub fn duplicate(&self, device: &CudaDevice) -> Result<Self> {
+        let dims = self.dims().to_vec();
+        let copy = match self {
+            Self::F32(_) => Self::F32(Shaped::zeros_ordered(device, dims)?),
+            Self::Bf16(_) => Self::Bf16(Shaped::zeros_ordered(device, dims)?),
+        };
+        copy.copy_from(device, self)?;
+        Ok(copy)
     }
 
     /// The storage this tensor holds.

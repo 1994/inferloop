@@ -1,5 +1,7 @@
 //! Quiesced CUDA execution-state checkpoint capture, validation, and restore.
-use super::prefix_state::{HostProgramSnapshot, ProgramSnapshot, SerializedProgramSnapshot};
+use super::prefix_state::{
+    HostProgramSnapshot, HostSink, ProgramSnapshot, SerializedProgramSnapshot,
+};
 use super::{CudaExecutor, Sequence};
 use crate::constants::MTP_KV_OFFSET;
 use crate::device::asynchronous::block_on;
@@ -211,7 +213,7 @@ impl CudaExecutor {
                 }
             };
             let host = snap
-                .to_host(device, None)?
+                .to_host(&mut HostSink::Readable(device.tile()), None)?
                 .ok_or_else(|| Error::invariant("draft checkpoint host export unavailable"))?;
             Some(host.to_serialized()?)
         };
@@ -266,7 +268,7 @@ impl CudaExecutor {
                 ))?
             };
             let host = snap
-                .to_host(device, None)?
+                .to_host(&mut HostSink::Readable(device.tile()), None)?
                 .ok_or_else(|| Error::invariant("checkpoint host export unavailable"))?;
             Some(host.to_serialized()?)
         };

@@ -24,6 +24,8 @@ use std::slice;
 use std::sync::Arc;
 use std::sync::{OnceLock, RwLock, TryLockError};
 
+mod ordered;
+
 /// `CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT`.
 const ATTRIBUTE_MULTIPROCESSOR_COUNT: i32 = 16;
 /// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR`.
@@ -196,6 +198,7 @@ struct Driver {
     mem_alloc_host: MemAllocHost,
     mem_free_host: MemFreeHost,
     launch_host_func: LaunchHostFunc,
+    ordered: ordered::Calls,
 }
 
 impl Driver {
@@ -249,6 +252,7 @@ impl Driver {
             mem_alloc_host: symbol(&library, b"cuMemAllocHost_v2\0")?,
             mem_free_host: symbol(&library, b"cuMemFreeHost\0")?,
             launch_host_func: symbol(&library, b"cuLaunchHostFunc\0")?,
+            ordered: ordered::Calls::load(&library)?,
             _library: library,
         })
     }
@@ -296,6 +300,8 @@ struct Session {
     /// become a graph node that frees its closure on every replay, so queuing one only proceeds
     /// under a read share.
     capture_gate: RwLock<()>,
+    /// Stream-ordered memory and the stream bulk host copies run on.
+    ordered: ordered::Ordered,
 }
 
 impl Session {
@@ -321,6 +327,7 @@ impl Drop for Session {
             // SAFETY: the stream was created by this session and is destroyed once.
             let _ = unsafe { (self.driver.stream_destroy)(self.stream) };
         }
+        self.ordered.destroy(&self.driver);
         // SAFETY: the primary context was retained by this session and is released once.
         let _ = unsafe { (self.driver.primary_ctx_release)(self.handle) };
     }
@@ -359,6 +366,7 @@ impl Device {
             context,
             stream: ptr::null_mut(),
             capture_gate: RwLock::new(()),
+            ordered: ordered::Ordered::absent(),
         };
         session.bind()?;
         let mut stream = ptr::null_mut();
@@ -366,6 +374,7 @@ impl Device {
         let status = unsafe { (session.driver.stream_create)(&raw mut stream, 0) };
         session.driver.check(status)?;
         session.stream = stream;
+        session.ordered.create(&session.driver, handle)?;
         Ok(Self {
             session: Arc::new(session),
             ordinal,
@@ -459,6 +468,8 @@ impl Device {
         // SAFETY: the stream entered capture mode above; `graph` is writable.
         let status = unsafe { (session.driver.end_capture)(session.stream, &raw mut graph) };
         drop(capturing);
+        // Buffers dropped during the capture could not be freed on a capturing stream.
+        session.free_deferred();
         // A failed capture may still return a graph; `Graph` owns and destroys it either way.
         let mut owned = Graph {
             session: Arc::clone(session),
@@ -481,13 +492,21 @@ impl Device {
     pub fn alloc(&self, bytes: usize) -> Result<Buffer> {
         self.session.bind()?;
         let mut pointer: CuDeviceptr = 0;
-        // SAFETY: `pointer` is writable and only read after a successful call.
-        let status = unsafe { (self.session.driver.mem_alloc)(&raw mut pointer, bytes) };
+        let mut allocate = || {
+            // SAFETY: `pointer` is writable and only read after a successful call.
+            unsafe { (self.session.driver.mem_alloc)(&raw mut pointer, bytes) }
+        };
+        let mut status = allocate();
+        if status == CUDA_ERROR_OUT_OF_MEMORY && self.session.release_unused()? {
+            // Memory dropped by stream-ordered buffers belonged to their pool until now.
+            status = allocate();
+        }
         self.session.driver.check(status)?;
         Ok(Buffer {
             session: Arc::clone(&self.session),
             pointer,
             bytes,
+            ordered: false,
         })
     }
 
@@ -730,7 +749,14 @@ impl Device {
         let bytes = bytes.max(1);
         // SAFETY: `pointer` is writable and the context is current; ownership moves into `Pinned`.
         let status = unsafe { (self.session.driver.mem_alloc_host)(&raw mut pointer, bytes) };
-        self.session.driver.check(status)?;
+        self.session.driver.check(status).map_err(|error| {
+            // Whatever the driver reports, such as an operating system limit on locked memory,
+            // the host has no room for the pages; the device is fine.
+            Error::new(
+                ErrorCode::Capacity,
+                format!("cannot page-lock {bytes} bytes of host memory: {error}"),
+            )
+        })?;
         // SAFETY: the driver just allocated `bytes` writable host bytes at `pointer`.
         unsafe { ptr::write_bytes(pointer.cast::<u8>(), 0, bytes) };
         Ok(Pinned {
@@ -892,11 +918,13 @@ impl Drop for Graph {
     }
 }
 
-/// Owned device allocation; dropping it waits for queued work before freeing.
+/// Owned device allocation. Dropping it waits for queued work before freeing, unless it was
+/// allocated in stream order: then the free is queued behind that work instead.
 pub struct Buffer {
     session: Arc<Session>,
     pointer: CuDeviceptr,
     bytes: usize,
+    ordered: bool,
 }
 
 impl Buffer {
@@ -915,6 +943,10 @@ impl Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
+        if self.ordered {
+            self.free_in_order();
+            return;
+        }
         // A queued launch may still read this allocation, so drain before freeing.
         let _ = self.session.synchronize();
         // SAFETY: the allocation was created by this session and is freed once.
@@ -1266,8 +1298,11 @@ impl Pinned {
 
 impl Drop for Pinned {
     fn drop(&mut self) {
-        // A queued copy may still use this memory, so drain before freeing.
-        let _ = self.session.synchronize();
+        // A queued copy may still use this memory, so drain both streams before freeing. On a
+        // failed device it leaks instead: the device may still write to it.
+        if self.session.synchronize().is_err() || self.session.synchronize_bulk().is_err() {
+            return;
+        }
         // SAFETY: the memory was allocated by this object and is freed once.
         let _ = unsafe { (self.session.driver.mem_free_host)(self.pointer) };
     }

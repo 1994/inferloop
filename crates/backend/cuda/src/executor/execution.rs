@@ -370,13 +370,17 @@ impl CudaExecutor {
             .loaded
             .pending_prompt_scratch_bytes(true)?
             .saturating_add(step_snapshot_bytes);
+        // Snapshots free their memory in stream order, and freed memory counts as available at
+        // once. Only temporaries of page gathers are held until those copies ran.
         let device = self.loaded.device();
-        device.reclaim_barrier()?;
+        device.tile().reap()?;
         while self.prefix.bytes() > 0 && self.physical_available()? < floor {
-            let evicted = self.prefix.evict_hot(device, self.slots.as_mut());
-            // A failed demotion may still have dropped an entry: reap before rechecking.
-            device.reclaim_barrier()?;
-            if !evicted {
+            // The kernel stream holds nothing but those gathers here, so this wait is short; it
+            // does not cover the copies to the host.
+            device.tile().drain_stream()?;
+            if self.physical_available()? >= floor
+                || !self.prefix.evict_hot(device, self.slots.as_mut())
+            {
                 break;
             }
         }
