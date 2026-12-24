@@ -186,7 +186,6 @@ fn upload_i32(device: &CudaDevice, dst: &Allocation<i32>, data: &[i32]) -> Resul
 struct GpuFixture {
     table: Allocation<i32>,
     k_raw_ring: Allocation<f32>,
-    second_ring: None,
     k_pool: Allocation<bf16>,
     k_norm_weight: Allocation<f32>,
     selected_blocks: Allocation<i32>,

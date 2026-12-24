@@ -913,7 +913,7 @@ impl FatbinStreamResidual {
     ) -> Result<()> {
         let threads = row_threads(plan.idx_dim);
         // Packed sequences update their own state one after the other, each as a plain chunk.
-        let rule = if plan.rule == 0 { 0 } else { 1 };
+        let rule = i32::from(plan.rule != 0);
         let table = buffers.table.len() / plan.sequences();
         let make_args = |(part, ring): (usize, Buffer<'_, f32>), phase: i32| -> Result<_> {
             let record = part * QSA_METADATA_FIELDS;
