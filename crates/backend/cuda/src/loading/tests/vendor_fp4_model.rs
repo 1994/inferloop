@@ -1,12 +1,11 @@
 //! Complete model output and state comparisons over a real NVFP4 checkpoint.
 use super::super::{LoadOptions, LoadedModel};
 use super::quant_reuse_model::{outputs, program_states};
-use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::{AttentionProfile, device::CudaDevice, mlp::ProjectionWeight, resident::DeviceProgram};
 use infer_core::{Error, ModelId, Result};
 use infer_model_providers::default_registry;
 use infer_spi::media::MediaLimits;
-use std::{env::var, fs::read, sync::Arc};
+use std::{env::var, fs::read};
 
 fn loaded_model(
     profile: AttentionProfile,

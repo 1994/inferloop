@@ -458,6 +458,7 @@ impl CudaDevice {
     ///
     /// # Errors
     /// Returns a backend error when the device is unbound or the copy fails.
+    #[cfg(test)]
     pub(crate) fn read_buffer<T: DType + Element>(
         &self,
         buffer: Buffer<'_, T::Marker>,

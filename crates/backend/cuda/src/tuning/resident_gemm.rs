@@ -721,17 +721,7 @@ pub(crate) fn select(
     }
 }
 
-/// Current native comparison identity, shared by optional FP4 library qualifications.
-pub(crate) fn cache_key(device: &CudaDevice, shape: [usize; GEMM_RANK]) -> Result<ResidentGemmKey> {
-    let hw = HardwareContext::for_device(device)?;
-    Ok(key_with_hardware(
-        &hw,
-        kernel_fingerprint(device, shape)?,
-        shape,
-    ))
-}
-
-/// The protocol of the native NVFP4 projection search, which FP4 Lt qualifications extend.
+/// The protocol of the native NVFP4 projection search.
 pub(crate) fn native_protocol() -> String {
     gemm_protocol(KERNEL_SCHEMA, ACTIVATION_MODE)
 }

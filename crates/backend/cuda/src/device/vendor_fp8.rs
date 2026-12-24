@@ -321,7 +321,6 @@ struct Context {
     handle: Handle,
     ordinal: usize,
     stream: Stream,
-    primary: usize,
     calls: Mutex<()>,
     #[cfg(test)]
     heuristic_queries: AtomicUsize,
@@ -364,7 +363,6 @@ fn context(device: &CudaDevice) -> Option<Arc<Context>> {
     let api = api()?;
     device.tile().bind_to_thread().ok()?;
     let stream = device.tile().raw_stream();
-    let primary = device.tile().context_identity().ok()?;
     let mut handle = null_mut();
     // SAFETY: The SDK call uses live lifetime-owned handles and pointers with the declared header ABI.
     if unsafe { (api.create)(&raw mut handle) } != SUCCESS {
@@ -376,7 +374,6 @@ fn context(device: &CudaDevice) -> Option<Arc<Context>> {
         handle,
         ordinal: device.ordinal(),
         stream,
-        primary,
         calls: Mutex::new(()),
         #[cfg(test)]
         heuristic_queries: AtomicUsize::new(0),

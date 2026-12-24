@@ -144,7 +144,7 @@ fn check(device: &CudaDevice, extents: [usize; 3], kind: ProductType) -> TestRes
             });
             let actual = got[row * n + column];
             assert!(
-                (actual - want).abs() <= tolerance * want.abs() + 1e-6 * scale,
+                (actual - want).abs() <= tolerance.mul_add(want.abs(), 1e-6 * scale),
                 "{extents:?} {kind:?}: row {row} output {column}: {actual} vs {want}"
             );
         }
