@@ -219,7 +219,7 @@ impl PrefixStore {
         )?;
         Ok(Self {
             cache,
-            shelf: HostShelf::new(device.tile()),
+            shelf: HostShelf::new(device.tile(), cold_budget),
         })
     }
 
