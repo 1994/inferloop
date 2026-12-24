@@ -424,8 +424,8 @@ pub struct LanesDecodePlan {
     pub table_group: usize,
 }
 
-/// Most query rows one stacked tensor-core split-KV CTA holds: four `m16` tiles.
-pub const STACKED_MMA_ROWS: usize = 64;
+/// Most query rows one stacked tensor-core split-KV CTA holds: six `m16` tiles.
+pub const STACKED_MMA_ROWS: usize = 96;
 /// Head dimensions the stacked tensor-core split-KV kernels instantiate.
 pub const STACKED_MMA_HEAD_DIMS: [usize; 2] = [128, 256];
 

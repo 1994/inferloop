@@ -261,6 +261,55 @@ pub struct DraftRefineScores<'a> {
     pub rms_eps: f32,
 }
 
+/// Fuse residual addition (`raw = residual + delta`) and unweighted RMS normalization.
+#[derive(Clone, Copy, Debug)]
+pub struct DraftPrepareRead<'a> {
+    pub raw: Buffer<'a, f32>,
+    pub normed: Buffer<'a, f32>,
+    pub residual: Buffer<'a, f32>,
+    pub delta: Buffer<'a, f32>,
+    pub rows: usize,
+    pub dim: usize,
+    pub eps: f32,
+}
+
+/// Gather normalized candidate head rows once per `(slot, step, ck)` and compute base dot scores
+/// plus raw squared norms and RMS values for non-anchor rows.
+#[derive(Clone, Copy, Debug)]
+pub struct DraftCandBase<'a> {
+    pub head_cand_norm: Buffer<'a, f32>,
+    pub base_scores: Buffer<'a, f32>,
+    pub raw_sq: Buffer<'a, f32>,
+    pub raw_rms: Buffer<'a, f32>,
+    pub pre_final: Buffer<'a, f32>,
+    pub norm_w: Buffer<'a, f32>,
+    pub lm_head: DraftWeight<'a>,
+    pub candidates: Buffer<'a, i32>,
+    pub slots: usize,
+    pub block: usize,
+    pub top_k: usize,
+    pub hidden: usize,
+}
+
+/// Combine factorized transition dot products into normalized pairwise candidate scores.
+#[derive(Clone, Copy, Debug)]
+pub struct DraftFactorScores<'a> {
+    pub scores: Buffer<'a, f32>,
+    pub base_scores: Buffer<'a, f32>,
+    pub raw_sq: Buffer<'a, f32>,
+    pub raw_rms: Buffer<'a, f32>,
+    pub xw: Buffer<'a, f32>,
+    pub tg: Buffer<'a, f32>,
+    pub mg: Buffer<'a, f32>,
+    pub gated: Buffer<'a, f32>,
+    pub slots: usize,
+    pub block: usize,
+    pub top_k: usize,
+    pub hidden: usize,
+    pub msg_dim: usize,
+    pub rms_eps: f32,
+}
+
 /// Greedily walk transition scores left-to-right across positions `1..block`.
 #[derive(Clone, Copy, Debug)]
 pub struct DraftCausalWalk<'a> {
@@ -450,6 +499,30 @@ pub trait Draft: Send + Sync {
     fn refine_scores(&self, recording: &Recording<'_>, op: DraftRefineScores<'_>) -> Result<()> {
         let _ = (recording, op);
         Err(unsupported("Draft::refine_scores"))
+    }
+
+    /// Fuse residual addition and unweighted RMS normalization.
+    /// # Errors
+    /// See the trait.
+    fn prepare_read(&self, recording: &Recording<'_>, op: DraftPrepareRead<'_>) -> Result<()> {
+        let _ = (recording, op);
+        Err(unsupported("Draft::prepare_read"))
+    }
+
+    /// Gather normalized candidate head rows once per candidate and compute base scores.
+    /// # Errors
+    /// See the trait.
+    fn cand_base(&self, recording: &Recording<'_>, op: DraftCandBase<'_>) -> Result<()> {
+        let _ = (recording, op);
+        Err(unsupported("Draft::cand_base"))
+    }
+
+    /// Compute normalized pairwise transition scores from factorized projections.
+    /// # Errors
+    /// See the trait.
+    fn factor_scores(&self, recording: &Recording<'_>, op: DraftFactorScores<'_>) -> Result<()> {
+        let _ = (recording, op);
+        Err(unsupported("Draft::factor_scores"))
     }
 
     /// Greedily decode causal block tokens from pairwise transition scores.

@@ -119,24 +119,29 @@ __device__ __forceinline__ void stacked_stage(
             stacked_cp_async(smem_u32(k_dst), static_cast<const __nv_bfloat16*>(keys) + off, valid);
             stacked_cp_async(smem_u32(v_dst), static_cast<const __nv_bfloat16*>(values) + off, valid);
         } else {
-            float k_vals[STACKED_CHUNK];
-            float v_vals[STACKED_CHUNK];
+            float vals[STACKED_CHUNK];
             if (valid) {
-                kv_load_vec_t<FMT, STACKED_CHUNK>(keys, off, DIM, k_vals);
-                kv_load_vec_t<FMT, STACKED_CHUNK>(values, off, DIM, v_vals);
+                kv_load_vec_t<FMT, STACKED_CHUNK>(keys, off, DIM, vals);
             } else {
 #pragma unroll
                 for (int e = 0; e < STACKED_CHUNK; ++e) {
-                    k_vals[e] = 0.0f;
-                    v_vals[e] = 0.0f;
+                    vals[e] = 0.0f;
                 }
             }
             *reinterpret_cast<uint4*>(k_dst) = make_uint4(
-                infer_cuda::pack_bf16x2(k_vals[0], k_vals[1]), infer_cuda::pack_bf16x2(k_vals[2], k_vals[3]),
-                infer_cuda::pack_bf16x2(k_vals[4], k_vals[5]), infer_cuda::pack_bf16x2(k_vals[6], k_vals[7]));
+                infer_cuda::pack_bf16x2(vals[0], vals[1]), infer_cuda::pack_bf16x2(vals[2], vals[3]),
+                infer_cuda::pack_bf16x2(vals[4], vals[5]), infer_cuda::pack_bf16x2(vals[6], vals[7]));
+            if (valid) {
+                kv_load_vec_t<FMT, STACKED_CHUNK>(values, off, DIM, vals);
+            } else {
+#pragma unroll
+                for (int e = 0; e < STACKED_CHUNK; ++e) {
+                    vals[e] = 0.0f;
+                }
+            }
             *reinterpret_cast<uint4*>(v_dst) = make_uint4(
-                infer_cuda::pack_bf16x2(v_vals[0], v_vals[1]), infer_cuda::pack_bf16x2(v_vals[2], v_vals[3]),
-                infer_cuda::pack_bf16x2(v_vals[4], v_vals[5]), infer_cuda::pack_bf16x2(v_vals[6], v_vals[7]));
+                infer_cuda::pack_bf16x2(vals[0], vals[1]), infer_cuda::pack_bf16x2(vals[2], vals[3]),
+                infer_cuda::pack_bf16x2(vals[4], vals[5]), infer_cuda::pack_bf16x2(vals[6], vals[7]));
         }
     }
 }

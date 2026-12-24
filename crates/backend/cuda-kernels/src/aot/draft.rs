@@ -4,15 +4,16 @@ use super::attention::record_stacked_draft;
 use super::core_module::{
     CoreEntries, ModuleCache, core_entries, idx, load_cached, record_3d, record_kernel, u32_of,
 };
+use super::driver::Function;
 use super::runtime::Argument;
 use super::stream_residual::draft_select_walk;
 use crate::contract::attention::stacked_mma_serves;
 use crate::contract::buffer::{Bf16, Buffer, Fp8};
 use crate::contract::draft::{
-    DRAFT_ROW_TILE, Draft, DraftAddNorm, DraftAttention, DraftCausalWalk, DraftConv, DraftGatedMsg,
-    DraftGatherExactPred, DraftL2ScaleNorm, DraftNorm, DraftPlainRmsNorm, DraftPreparePred,
-    DraftProjection, DraftRefineScores, DraftRingStore, DraftRmsResidual, DraftRope, DraftSplit,
-    DraftTop, DraftWalk, DraftWeight,
+    DRAFT_ROW_TILE, Draft, DraftAddNorm, DraftAttention, DraftCandBase, DraftCausalWalk, DraftConv,
+    DraftFactorScores, DraftGatedMsg, DraftGatherExactPred, DraftL2ScaleNorm, DraftNorm,
+    DraftPlainRmsNorm, DraftPreparePred, DraftPrepareRead, DraftProjection, DraftRefineScores,
+    DraftRingStore, DraftRmsResidual, DraftRope, DraftSplit, DraftTop, DraftWalk, DraftWeight,
 };
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
@@ -51,7 +52,7 @@ const ENTRIES: [&str; 15] = [
     "draft_top_partial",
 ];
 
-const EXTRA_ENTRIES: [&str; 10] = [
+const EXTRA_ENTRIES: [&str; 14] = [
     "draft_top_finish",
     "draft_select_walk",
     "draft_l2_scale_norm",
@@ -62,10 +63,14 @@ const EXTRA_ENTRIES: [&str; 10] = [
     "draft_spine_gather_exact_pred",
     "draft_spine_refine_scores",
     "draft_spine_walk",
+    "draft_spine_prepare_read",
+    "draft_spine_cand_base",
+    "draft_spine_cand_base_fp8",
+    "draft_spine_factor_scores",
 ];
 
 fn draft_entries(ordinal: usize) -> Result<Arc<CoreEntries>> {
-    static ALL_ENTRIES: [&str; 25] = [
+    static ALL_ENTRIES: [&str; 29] = [
         ENTRIES[0],
         ENTRIES[1],
         ENTRIES[2],
@@ -91,6 +96,10 @@ fn draft_entries(ordinal: usize) -> Result<Arc<CoreEntries>> {
         EXTRA_ENTRIES[7],
         EXTRA_ENTRIES[8],
         EXTRA_ENTRIES[9],
+        EXTRA_ENTRIES[10],
+        EXTRA_ENTRIES[11],
+        EXTRA_ENTRIES[12],
+        EXTRA_ENTRIES[13],
     ];
     static LOADED: ModuleCache = OnceLock::new();
     load_cached(&LOADED, ordinal, "draft-ops", DRAFT_FATBIN, &ALL_ENTRIES)
@@ -99,6 +108,62 @@ fn draft_entries(ordinal: usize) -> Result<Arc<CoreEntries>> {
 /// Preload `draft-ops` fatbin entries on `ordinal` outside stream capture.
 pub(super) fn preload(ordinal: usize) {
     let _ = draft_entries(ordinal);
+}
+
+fn cand_base_head<'a>(
+    recording: &Recording<'_>,
+    entries: &'a CoreEntries,
+    lm_head: DraftWeight<'_>,
+    hidden: usize,
+    args: &mut Vec<Argument>,
+) -> Result<&'a Arc<Function>> {
+    match lm_head {
+        DraftWeight::Dense(weight) => {
+            if weight.is_empty() || !weight.len().is_multiple_of(hidden) {
+                return Err(Error::invalid("draft cand_base lm_head geometry invalid"));
+            }
+            recording.retain(weight);
+            args.push(Argument::buffer(weight));
+            entries.function("draft_spine_cand_base")
+        }
+        DraftWeight::Fp8 { weight, scales } => {
+            if weight.is_empty() || !weight.len().is_multiple_of(hidden) {
+                return Err(Error::invalid("draft cand_base lm_head geometry invalid"));
+            }
+            let vocab = weight.len() / hidden;
+            let _ = scales.require("draft cand_base lm_head scales", vocab)?;
+            recording.retain(weight);
+            recording.retain(scales);
+            args.push(Argument::buffer(weight));
+            args.push(Argument::buffer(scales));
+            entries.function("draft_spine_cand_base_fp8")
+        }
+        DraftWeight::Fp8Block {
+            weight,
+            scales,
+            scale_columns,
+        } => {
+            if scale_columns == 0
+                || !hidden.is_multiple_of(scale_columns)
+                || weight.is_empty()
+                || !weight.len().is_multiple_of(hidden)
+            {
+                return Err(Error::invalid(
+                    "draft cand_base FP8 block lm_head geometry invalid",
+                ));
+            }
+            let vocab = weight.len() / hidden;
+            let _ = scales.require(
+                "draft cand_base lm_head block scales",
+                vocab * scale_columns,
+            )?;
+            recording.retain(weight);
+            recording.retain(scales);
+            args.push(Argument::buffer(weight));
+            args.push(Argument::buffer(scales));
+            entries.function("draft_spine_cand_base_fp8")
+        }
+    }
 }
 
 /// Block-draft kernels backed by `draft-ops.fatbin`, `core-ops.fatbin`, and `hyper-ops.fatbin`.
@@ -1145,6 +1210,163 @@ impl Draft for FatbinDraft {
                 Argument::I32(idx(op.block)?),
                 Argument::I32(idx(op.top_k)?),
                 Argument::I32(idx(op.hidden)?),
+                Argument::F32(op.rms_eps),
+            ],
+        )
+    }
+
+    fn prepare_read(&self, recording: &Recording<'_>, op: DraftPrepareRead<'_>) -> Result<()> {
+        if op.rows == 0 || op.dim == 0 {
+            return Err(Error::invalid(
+                "draft prepare_read extents must be positive",
+            ));
+        }
+        let len = op.rows * op.dim;
+        let _ = op.raw.require("draft prepare_read raw", len)?;
+        let _ = op.normed.require("draft prepare_read normed", len)?;
+        let _ = op.residual.require("draft prepare_read residual", len)?;
+        let _ = op.delta.require("draft prepare_read delta", len)?;
+        recording.retain(op.raw);
+        recording.retain(op.normed);
+        recording.retain(op.residual);
+        recording.retain(op.delta);
+        let entries = draft_entries(self.ordinal)?;
+        let function = entries.function("draft_spine_prepare_read")?;
+        record_3d(
+            recording,
+            function,
+            (u32_of(op.rows)?, 1, 1),
+            THREADS,
+            false,
+            vec![
+                Argument::buffer(op.raw),
+                Argument::buffer(op.normed),
+                Argument::buffer(op.residual),
+                Argument::buffer(op.delta),
+                Argument::I32(idx(op.rows)?),
+                Argument::I32(idx(op.dim)?),
+                Argument::F32(op.eps),
+            ],
+        )
+    }
+
+    fn cand_base(&self, recording: &Recording<'_>, op: DraftCandBase<'_>) -> Result<()> {
+        if op.slots == 0 || op.block < 2 || op.top_k == 0 || op.hidden == 0 {
+            return Err(Error::invalid("draft cand_base geometry invalid"));
+        }
+        let step_rows = op.slots * (op.block - 1);
+        let rows = step_rows * op.top_k;
+        let _ = op
+            .head_cand_norm
+            .require("draft cand_base head_cand_norm", rows * op.hidden)?;
+        let _ = op
+            .base_scores
+            .require("draft cand_base base_scores", rows)?;
+        let _ = op.raw_sq.require("draft cand_base raw_sq", step_rows)?;
+        let _ = op.raw_rms.require("draft cand_base raw_rms", step_rows)?;
+        let _ = op
+            .pre_final
+            .require("draft cand_base pre_final", op.slots * op.block * op.hidden)?;
+        let _ = op.norm_w.require("draft cand_base norm_w", op.hidden)?;
+        let _ = op
+            .candidates
+            .require("draft cand_base candidates", op.slots * op.block * op.top_k)?;
+        recording.retain(op.head_cand_norm);
+        recording.retain(op.base_scores);
+        recording.retain(op.raw_sq);
+        recording.retain(op.raw_rms);
+        recording.retain(op.pre_final);
+        recording.retain(op.norm_w);
+        recording.retain(op.candidates);
+        let entries = draft_entries(self.ordinal)?;
+        let mut args = vec![
+            Argument::buffer(op.head_cand_norm),
+            Argument::buffer(op.base_scores),
+            Argument::buffer(op.raw_sq),
+            Argument::buffer(op.raw_rms),
+            Argument::buffer(op.pre_final),
+            Argument::buffer(op.norm_w),
+        ];
+        let function = cand_base_head(recording, &entries, op.lm_head, op.hidden, &mut args)?;
+        let scale_columns = match op.lm_head {
+            DraftWeight::Dense(_) => None,
+            DraftWeight::Fp8 { .. } => Some(0),
+            DraftWeight::Fp8Block { scale_columns, .. } => Some(idx(scale_columns)?),
+        };
+        args.extend([
+            Argument::buffer(op.candidates),
+            Argument::I32(idx(op.slots)?),
+            Argument::I32(idx(op.block)?),
+            Argument::I32(idx(op.top_k)?),
+            Argument::I32(idx(op.hidden)?),
+        ]);
+        if let Some(cols) = scale_columns {
+            args.push(Argument::I32(cols));
+        }
+        record_3d(
+            recording,
+            function,
+            (u32_of(rows)?, 1, 1),
+            THREADS,
+            false,
+            args,
+        )
+    }
+
+    fn factor_scores(&self, recording: &Recording<'_>, op: DraftFactorScores<'_>) -> Result<()> {
+        if op.slots == 0 || op.block < 2 || op.top_k == 0 || op.hidden == 0 || op.msg_dim == 0 {
+            return Err(Error::invalid("draft factor_scores geometry invalid"));
+        }
+        let step_rows = op.slots * (op.block - 1);
+        let rows = step_rows * op.top_k;
+        let _ = op
+            .scores
+            .require("draft factor_scores scores", rows * op.top_k)?;
+        let _ = op
+            .base_scores
+            .require("draft factor_scores base_scores", rows)?;
+        let _ = op.raw_sq.require("draft factor_scores raw_sq", step_rows)?;
+        let _ = op
+            .raw_rms
+            .require("draft factor_scores raw_rms", step_rows)?;
+        let _ = op
+            .xw
+            .require("draft factor_scores xw", op.slots * op.block * op.msg_dim)?;
+        let _ = op.tg.require("draft factor_scores tg", rows * op.msg_dim)?;
+        let _ = op.mg.require("draft factor_scores mg", rows * op.msg_dim)?;
+        let _ = op
+            .gated
+            .require("draft factor_scores gated", rows * op.msg_dim)?;
+        recording.retain(op.scores);
+        recording.retain(op.base_scores);
+        recording.retain(op.raw_sq);
+        recording.retain(op.raw_rms);
+        recording.retain(op.xw);
+        recording.retain(op.tg);
+        recording.retain(op.mg);
+        recording.retain(op.gated);
+        let entries = draft_entries(self.ordinal)?;
+        let function = entries.function("draft_spine_factor_scores")?;
+        record_3d(
+            recording,
+            function,
+            (u32_of(rows)?, 1, 1),
+            THREADS,
+            false,
+            vec![
+                Argument::buffer(op.scores),
+                Argument::buffer(op.base_scores),
+                Argument::buffer(op.raw_sq),
+                Argument::buffer(op.raw_rms),
+                Argument::buffer(op.xw),
+                Argument::buffer(op.tg),
+                Argument::buffer(op.mg),
+                Argument::buffer(op.gated),
+                Argument::I32(idx(op.slots)?),
+                Argument::I32(idx(op.block)?),
+                Argument::I32(idx(op.top_k)?),
+                Argument::I32(idx(op.hidden)?),
+                Argument::I32(idx(op.msg_dim)?),
                 Argument::F32(op.rms_eps),
             ],
         )

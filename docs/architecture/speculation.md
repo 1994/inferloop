@@ -4,7 +4,7 @@
 
 ## 9.1 三层分工
 
-MTP（模型内置的多 token 预测头）和 DFlash2（独立草稿模型）各自包含“模型结构”和“推测策略”两部分：
+MTP（模型内置的多 token 预测头）与独立块草稿模型（DFlash2、DSpine）各自包含“模型结构”和“推测策略”两部分：
 
 - **模型 provider** 描述权重绑定、拓扑、mask、特征抽头（target taps）与 selector 数学，产出草稿图（`draft_graph`）。
 - **算法语义** 描述候选预算、提议条件、采样与接受规则、追赶需求与组合策略。它位于与设备无关的 `infer-speculation` 与 `infer-workloads`。
@@ -14,11 +14,12 @@ MTP（模型内置的多 token 预测头）和 DFlash2（独立草稿模型）�
 |---|---|---|
 | MTP | 内置 head 的绑定与图；短链提议、hidden 条件与位置映射；接受与追赶语义 | head forward、设备候选与采样、验证批处理、KV 更新、图与融合 |
 | DFlash2 | 独立草稿包与图；block mask、target taps、selector、候选与特征生命周期 | 特征捕获、动态卷积、非因果 attention、selector / top-k、验证执行 |
+| DSpine | 独立草稿包与图（兼容原生 `selected_prefix_code_bridge` 与 Speculators 配置）；block mask、target taps、相邻因果注入桥与末层精确转移细化 | 特征捕获、因果 block attention、相邻因果注入、因子化末层候选细化与因果 walk、验证执行 |
 | 状态重放 | 接受前缀回滚契约、能力与资源描述 | 算子专属的记录布局、Record / Fold、历史 gather、同步 |
 
 公共算法实现只依赖共有 IR / SPI 和模型描述，不反向依赖具体后端。设备要求按算子、dtype、状态布局和精度表达，能力选择不以“后端是 CUDA”代替能力匹配。把策略放在公共层并不要求把数值热路径搬到 CPU：provider 在冷路径输出声明式阶段、依赖和状态需求，后端把它们编译成常驻计算与设备判定。
 
-`infer-speculation` 持有提议门控与预算（`draft_budget`、`draft_may_propose`）、接受前缀判定（`accepted_prefix`）、序列采样时间线、拒绝采样与草稿池策略；MTP 与 DFlash2 共用这些规则。接受策略是类型而不是字符串。新增一种草稿不需要修改执行器的策略分支。
+`infer-speculation` 持有提议门控与预算（`draft_budget`、`draft_may_propose`）、接受前缀判定（`accepted_prefix`）、序列采样时间线、拒绝采样与草稿池策略；MTP、DFlash2 与 DSpine 共用这些规则。接受策略是类型而不是字符串。新增一种草稿不需要修改执行器的策略分支。
 
 命中率低于盈亏点的序列会暂停提议一段时间（`AdaptiveSpeculation` 的冷却），独自解码时省下草稿和更宽的验证。多条序列共用一步草稿时，整批只运行一遍，暂停其中一条不省时间，只会少产出 token；所以只要批内还有未暂停的序列，暂停的序列就按不超过它们的深度一起提议（`settle_shared`），全部暂停时才跳过草稿。逐条串行执行草稿的路径不适用这条规则。
 
@@ -53,7 +54,7 @@ MTP（模型内置的多 token 预测头）和 DFlash2（独立草稿模型）�
 - 每个 provider 的草稿状态覆盖位置；
 - 每种目标特征的有效位置范围。
 
-MTP 草稿与目标之间的一 token 错位由 provider 的状态 recipe 声明；DFlash2 的特征历史、block 与草稿 KV 使用自己的位置映射，公共协调器不写死偏移。
+MTP 草稿与目标之间的一 token 错位由 provider 的状态 recipe 声明；DFlash2 与 DSpine 的特征历史、block 与草稿 KV 使用自己的位置映射，公共协调器不写死偏移。
 
 ## 9.4 回滚与草稿追赶
 
@@ -96,7 +97,7 @@ S_h x = Ā (S₀ x) + Σ_j w_j u_j (k_jᵀ x)
 
 ## 9.6 组合与选择
 
-MTP、DFlash2 与状态重放是互补的：前两者改变候选如何生成，后者改变目标 recurrent 状态如何记录与提交。候选进入共同的目标验证器后，可以使用同一个回滚计划，兼容性取决于目标的状态算子、精度、验证布局与资源，而不是提议算法的名字。
+MTP、DFlash2、DSpine 与状态重放是互补的：前三者改变候选如何生成，后者改变目标 recurrent 状态如何记录与提交。候选进入共同的目标验证器后，可以使用同一个回滚计划，兼容性取决于目标的状态算子、精度、验证布局与资源，而不是提议算法的名字。
 
 - **按请求或按轮次选择**：同一时刻只有一个 provider 产生候选；切换时计入草稿重建成本。
 - **同轮组合**：多个 provider 的候选合成一个验证批，验证器只提交一条权威路径。它必须优于同负载下使用相同回滚策略的最佳单 provider，而不仅是优于关闭推测。
