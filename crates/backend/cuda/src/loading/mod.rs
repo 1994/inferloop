@@ -56,6 +56,7 @@ pub(crate) use budget::PooledServingQuote;
 pub(crate) use budget::kv_block_bytes;
 mod experts;
 mod head_padding;
+mod hosted_embedding;
 mod phase;
 mod ple;
 mod staging;

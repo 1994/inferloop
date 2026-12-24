@@ -291,6 +291,50 @@ pub(super) struct PoolPlan {
     pub(super) memory_bound: usize,
 }
 
+/// The widest pool of at most `maximum` slots of `capacity` tokens that `envelope` funds.
+pub(super) fn widest_funded(
+    loaded: &LoadedModel,
+    pooling: DraftPooling,
+    (capacity, maximum): (usize, usize),
+    envelope: u64,
+    request_tokens: usize,
+) -> Result<Option<PoolPlan>> {
+    let configured = loaded.pooled_prompt_width();
+    // Preserve wide-prompt throughput: at most one halving, and never cross the
+    // established 1024-row worker floor. Deeper shrinking saves memory but adds replays.
+    let minimum_prompt = (configured / 2).max(WIDER_PREFILL_LANES).min(configured);
+    let minimum = pooling.minimum_pool_width();
+    // Funded widths snap to a ladder: free memory differs between the tuning worker and the
+    // server, and every distinct width is a distinct set of measured shapes. Below one step
+    // and at the requested maximum the exact width is kept.
+    let ladder = move |width: &usize| {
+        *width == maximum || *width < POOL_WIDTH_STEP || width.is_multiple_of(POOL_WIDTH_STEP)
+    };
+    for width in (minimum..=maximum).rev().filter(ladder) {
+        let mut prompt_width = configured;
+        loop {
+            if let Some(quote) = loaded.funded_pooled_serving(
+                width,
+                capacity,
+                paged_tokens(width, capacity),
+                request_tokens,
+                prompt_width,
+                envelope,
+            )? {
+                return Ok(Some(PoolPlan {
+                    quote,
+                    memory_bound: width,
+                }));
+            }
+            if prompt_width <= minimum_prompt {
+                break;
+            }
+            prompt_width = (prompt_width / 2).max(minimum_prompt);
+        }
+    }
+    Ok(None)
+}
+
 /// Prefix snapshot queued during step execution with its follower-attach pin and session intent.
 pub(super) struct PendingSnapshot {
     pub(super) snapshot: prefix::CachedPrefix,
@@ -867,40 +911,13 @@ impl CudaExecutor {
         envelope: u64,
         request_tokens: usize,
     ) -> Result<Option<PoolPlan>> {
-        let configured = self.loaded.pooled_prompt_width();
-        // Preserve wide-prompt throughput: at most one halving, and never cross the
-        // established 1024-row worker floor. Deeper shrinking saves memory but adds replays.
-        let minimum_prompt = (configured / 2).max(WIDER_PREFILL_LANES).min(configured);
-        let minimum = self.draft_pooling().minimum_pool_width();
-        // Funded widths snap to a ladder: free memory differs between the tuning worker and the
-        // server, and every distinct width is a distinct set of measured shapes. Below one step
-        // and at the requested maximum the exact width is kept.
-        let ladder = move |width: &usize| {
-            *width == maximum || *width < POOL_WIDTH_STEP || width.is_multiple_of(POOL_WIDTH_STEP)
-        };
-        for width in (minimum..=maximum).rev().filter(ladder) {
-            let mut prompt_width = configured;
-            loop {
-                if let Some(quote) = self.loaded.funded_pooled_serving(
-                    width,
-                    capacity,
-                    paged_tokens(width, capacity),
-                    request_tokens,
-                    prompt_width,
-                    envelope,
-                )? {
-                    return Ok(Some(PoolPlan {
-                        quote,
-                        memory_bound: width,
-                    }));
-                }
-                if prompt_width <= minimum_prompt {
-                    break;
-                }
-                prompt_width = (prompt_width / 2).max(minimum_prompt);
-            }
-        }
-        Ok(None)
+        widest_funded(
+            &self.loaded,
+            self.draft_pooling(),
+            (capacity, maximum),
+            envelope,
+            request_tokens,
+        )
     }
 
     /// Capture each slot's resident target and draft programs. A slot without them still
