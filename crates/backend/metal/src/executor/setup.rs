@@ -1,4 +1,5 @@
 //! Setup responsibilities.
+use super::block_draft::MetalBlockDraft;
 use super::speculation::MetalMtpDraft;
 use super::{MetalBackend, loading};
 use infer_core::{Error, ErrorCode, Result};
@@ -21,6 +22,14 @@ impl MetalBackend {
             .map(MetalMtpDraft::fresh)
             .transpose()?
             .map(Box::new);
+        let block_draft = self
+            .executor
+            .backend
+            .block_draft
+            .as_deref()
+            .map(|draft| MetalBlockDraft::fresh(draft, &self.executor.device))
+            .transpose()?
+            .map(Box::new);
         Self::assemble(
             self.executor.model.clone(),
             self.executor.graph.clone(),
@@ -36,6 +45,7 @@ impl MetalBackend {
             loading::BackendAttachments {
                 ple_table: self.executor.backend.ple_table.clone(),
                 mtp,
+                block_draft,
                 vision: self.executor.backend.vision.clone(),
                 imported: self.executor.backend.imported.clone(),
                 mrope_axes: self.executor.backend.mrope_axes.clone(),

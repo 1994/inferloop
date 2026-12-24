@@ -8,6 +8,7 @@ pub mod gguf;
 use infer_core::{Error, Result};
 use infer_ir::{BackboneKind, ModelIr, Operation};
 use serde::Deserialize;
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The architecture string the official draft declares in its configuration.
@@ -96,6 +97,88 @@ pub struct DFlash2Rope {
     pub rope_theta: f64,
 }
 
+/// Inner decoder geometry of a Speculators-format `DFlash2` checkpoint.
+#[derive(Debug, Clone, Deserialize)]
+struct SpeculatorsLayerConfig {
+    hidden_size: usize,
+    intermediate_size: usize,
+    #[serde(default)]
+    vocab_size: Option<usize>,
+    num_hidden_layers: usize,
+    num_attention_heads: usize,
+    num_key_value_heads: usize,
+    head_dim: usize,
+    sliding_window: usize,
+    #[serde(default)]
+    tie_word_embeddings: bool,
+    #[serde(default)]
+    eos_token_id: Option<usize>,
+    #[serde(default)]
+    pad_token_id: Option<usize>,
+    #[serde(default = "default_norm_epsilon")]
+    rms_norm_eps: f64,
+    #[serde(default)]
+    rope_parameters: Option<DFlash2Rope>,
+}
+
+/// Speculators-exported `DFlash2` checkpoint configuration.
+#[derive(Debug, Clone, Deserialize)]
+struct SpeculatorsDFlash2Config {
+    architectures: Vec<String>,
+    block_size: usize,
+    conv_group_size: usize,
+    conv_kernel_size: usize,
+    selector_rank: usize,
+    selector_top_k: usize,
+    #[serde(default)]
+    mask_token_id: Option<usize>,
+    aux_hidden_state_layer_ids: Vec<usize>,
+    #[serde(default)]
+    draft_vocab_size: Option<usize>,
+    #[serde(default)]
+    tie_word_embeddings: bool,
+    #[serde(default)]
+    sliding_window_non_causal: Option<bool>,
+    transformer_layer_config: SpeculatorsLayerConfig,
+}
+
+impl SpeculatorsDFlash2Config {
+    fn into_config(self) -> Result<DFlash2Config> {
+        let layer = self.transformer_layer_config;
+        let vocab_size = layer
+            .vocab_size
+            .or(self.draft_vocab_size)
+            .ok_or_else(|| Error::invalid("draft configuration is missing vocab_size"))?;
+        Ok(DFlash2Config {
+            architectures: self.architectures,
+            hidden_size: layer.hidden_size,
+            intermediate_size: layer.intermediate_size,
+            vocab_size,
+            num_hidden_layers: layer.num_hidden_layers,
+            num_attention_heads: layer.num_attention_heads,
+            num_key_value_heads: layer.num_key_value_heads,
+            head_dim: layer.head_dim,
+            sliding_window: layer.sliding_window,
+            num_target_layers: None,
+            is_causal: !self.sliding_window_non_causal.unwrap_or(true),
+            tie_word_embeddings: self.tie_word_embeddings || layer.tie_word_embeddings,
+            eos_token_id: layer.eos_token_id,
+            pad_token_id: layer.pad_token_id,
+            rms_norm_eps: layer.rms_norm_eps,
+            rope_parameters: layer.rope_parameters,
+            dflash_config: DFlash2DraftConfig {
+                block_size: self.block_size,
+                conv_group_size: self.conv_group_size,
+                conv_kernel_size: self.conv_kernel_size,
+                selector_rank: self.selector_rank,
+                selector_top_k: self.selector_top_k,
+                mask_token_id: self.mask_token_id,
+                target_layer_ids: self.aux_hidden_state_layer_ids,
+            },
+        })
+    }
+}
+
 /// Epsilon the reference applies when a configuration omits `rms_norm_eps`.
 const DEFAULT_NORM_EPSILON: f64 = 1e-6;
 /// Rotary base the reference applies when a configuration omits `rope_theta`.
@@ -105,12 +188,33 @@ const fn default_norm_epsilon() -> f64 {
     DEFAULT_NORM_EPSILON
 }
 
+fn is_speculators_dflash2(raw: &Value) -> bool {
+    raw.get("speculators_model_type").and_then(Value::as_str) == Some("dflash2")
+        || (raw
+            .get("transformer_layer_config")
+            .is_some_and(Value::is_object)
+            && raw
+                .get("aux_hidden_state_layer_ids")
+                .is_some_and(Value::is_array))
+}
+
 impl DFlash2Config {
     /// # Errors
     /// Rejects bytes that are not this draft's configuration, or that declare another architecture.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let config: Self = serde_json::from_slice(bytes)
+        let value: Value = serde_json::from_slice(bytes)
             .map_err(|error| Error::invalid(format!("draft configuration is invalid: {error}")))?;
+        let config: Self = if is_speculators_dflash2(&value) {
+            let exported: SpeculatorsDFlash2Config =
+                serde_json::from_value(value).map_err(|error| {
+                    Error::invalid(format!("draft configuration is invalid: {error}"))
+                })?;
+            exported.into_config()?
+        } else {
+            serde_json::from_value(value).map_err(|error| {
+                Error::invalid(format!("draft configuration is invalid: {error}"))
+            })?
+        };
         check_declared_architecture(&config.architectures)?;
         Ok(config)
     }

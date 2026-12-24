@@ -1,3 +1,4 @@
+mod block_draft;
 mod checkpoint;
 mod chunking;
 mod completion;
@@ -170,6 +171,8 @@ pub struct MetalStepBackend {
     hazards: hazards::Hazards,
     /// Optional 1-layer multi-token prediction draft head sharing target embeddings and head.
     mtp: Option<Box<speculation::MetalMtpDraft>>,
+    /// Optional convolution-based block draft sharing target embeddings and head.
+    block_draft: Option<Box<block_draft::MetalBlockDraft>>,
     /// Optional graph-driven vision encoder tower (shared across `fresh()` clones).
     vision: Option<Arc<vision::MetalVisionTower>>,
     /// Imported model metadata for laying out multimodal prompts.

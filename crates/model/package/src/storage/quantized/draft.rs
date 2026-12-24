@@ -49,6 +49,28 @@ pub struct DFlash2Package {
     pub weights: BTreeMap<String, DeviceWeight>,
 }
 
+/// Model-neutral view of an attached block draft for backends that bind weights directly.
+pub struct BlockDraftSpec {
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub vocab_size: usize,
+    pub layers: usize,
+    pub block_size: usize,
+    pub sliding_window: usize,
+    pub selector_rank: usize,
+    pub selector_top_k: usize,
+    pub conv_group_size: usize,
+    pub mask_token_id: usize,
+    pub norm_epsilon: f64,
+    pub rope_theta: f64,
+    pub is_causal: bool,
+    pub has_bridge: bool,
+    pub weights: BTreeMap<String, DeviceWeight>,
+}
+
 impl DFlash2Package {
     /// Whether this attached draft uses `DSpine` causal adjacent injection instead of convolutions.
     #[must_use]
@@ -58,6 +80,41 @@ impl DFlash2Package {
 }
 
 impl QuantizedPackage {
+    /// Returns a model-neutral snapshot of the attached block draft, if any.
+    ///
+    /// # Errors
+    /// Rejects a draft that does not declare a mask token id.
+    pub fn block_draft_spec(&self) -> Result<Option<BlockDraftSpec>> {
+        let Some(draft) = &self.dflash2 else {
+            return Ok(None);
+        };
+        let config = &draft.config;
+        let dc = &config.dflash_config;
+        let mask_token_id = dc
+            .mask_token_id
+            .ok_or_else(|| Error::invalid("draft has no mask token"))?;
+        Ok(Some(BlockDraftSpec {
+            hidden_size: config.hidden_size,
+            intermediate_size: config.intermediate_size,
+            heads: config.num_attention_heads,
+            kv_heads: config.num_key_value_heads,
+            head_dim: config.head_dim,
+            vocab_size: config.vocab_size,
+            layers: config.num_hidden_layers,
+            block_size: dc.block_size,
+            sliding_window: config.sliding_window,
+            selector_rank: dc.selector_rank,
+            selector_top_k: dc.selector_top_k,
+            conv_group_size: dc.conv_group_size,
+            mask_token_id,
+            norm_epsilon: config.rms_norm_eps,
+            rope_theta: config.rope_theta(),
+            is_causal: config.is_causal,
+            has_bridge: draft.is_dspine(),
+            weights: draft.weights.clone(),
+        }))
+    }
+
     /// Attach either a `DFlash2` or `DSpine` block draft stored at `root`, opened with
     /// `registry`.
     ///
@@ -141,9 +198,16 @@ impl QuantizedPackage {
         self.check_draft(&config)?;
         let block = fp8_block(&value["quantization_config"])?;
         let sources = self.read_draft_sources(source)?;
+        let speculators = value
+            .get("speculators_model_type")
+            .and_then(serde_json::Value::as_str)
+            == Some("dflash2");
         let mut weights = BTreeMap::new();
         for (name, weight_source) in &sources {
             if SCALE_SUFFIXES.iter().any(|suffix| name.ends_with(suffix)) {
+                continue;
+            }
+            if speculators && matches!(name.as_str(), "embed_tokens.weight" | "lm_head.weight") {
                 continue;
             }
             weights.insert(name.clone(), bind(name, weight_source, &sources, block)?);

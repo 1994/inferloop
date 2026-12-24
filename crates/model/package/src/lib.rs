@@ -44,8 +44,8 @@ pub use storage::mlx::MlxLayout;
 pub use storage::package::{ModelPackage, PackageManifest, WeightBinding, package_path};
 pub use storage::ple::{PleDeviceFormat, PleFileRange, PleHostTable, PleShardSlice};
 pub use storage::quantized::{
-    DFlash2Package, DeviceWeight, FeatureLowering, QuantizedPackage, SoloSpecLoraPair,
-    SoloSpecPackage, WeightEncoding, WeightSource, WeightView,
+    BlockDraftSpec, DFlash2Package, DeviceWeight, FeatureLowering, QuantizedPackage,
+    SoloSpecLoraPair, SoloSpecPackage, WeightEncoding, WeightSource, WeightView,
 };
 pub use storage::safetensors::{
     SafetensorsFile, TensorDtype, TensorHeader, convert_float_bytes, validate_float_bytes,

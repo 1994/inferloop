@@ -18,7 +18,7 @@ mod mlx;
 mod modelopt;
 mod ple;
 mod solospec;
-pub use draft::{DFlash2Package, FeatureLowering};
+pub use draft::{BlockDraftSpec, DFlash2Package, FeatureLowering};
 pub use solospec::{SoloSpecLoraPair, SoloSpecPackage};
 
 /// Values sharing one E4M3 block scale in an NVFP4 weight.

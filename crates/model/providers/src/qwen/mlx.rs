@@ -18,6 +18,15 @@ pub static QWEN35_MLX: MlxLayout = MlxLayout {
     stacked_experts: None,
 };
 
+/// `mlx_lm.models.qwen3`: dense Transformers names with no renames or shifted norms.
+pub static QWEN3_MLX: MlxLayout = MlxLayout {
+    model_type: "qwen3",
+    renames: &[],
+    root: "",
+    plus_one_norms: &[],
+    stacked_experts: None,
+};
+
 /// `mlx_lm.models.qwen3_moe`: Transformers names, with each layer's routed experts stacked into
 /// `mlp.switch_mlp.{gate,up,down}_proj` banks.
 pub static QWEN3_MOE_MLX: MlxLayout = MlxLayout {
