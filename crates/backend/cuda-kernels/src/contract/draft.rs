@@ -322,6 +322,114 @@ pub struct DraftCausalWalk<'a> {
     pub top_k: usize,
 }
 
+/// RMS-normalize hidden rows and compute residual `none` log-mass from top-`K` log-probs.
+#[derive(Clone, Copy, Debug)]
+pub struct DraftTreeRmsTail<'a> {
+    pub norm_out: Buffer<'a, f32>,
+    pub none_out: Buffer<'a, f32>,
+    pub hidden: Buffer<'a, f32>,
+    pub log_probs: Buffer<'a, f32>,
+    pub depth: usize,
+    pub hidden_dim: usize,
+    pub candidates: usize,
+}
+
+/// Row-wise `LayerNorm` without affine weights for the learned tree head.
+#[derive(Clone, Copy, Debug)]
+pub struct DraftTreeLayerNorm<'a> {
+    pub out: Buffer<'a, f32>,
+    pub input: Buffer<'a, f32>,
+    pub depth: usize,
+    pub dim: usize,
+}
+
+/// Score the `[depth, candidates + 1, candidates]` lattice on device.
+#[derive(Clone, Copy, Debug)]
+pub struct DraftTreeScoreLattice<'a> {
+    pub out: Buffer<'a, f32>,
+    pub ids: Buffer<'a, i32>,
+    pub log_probs: Buffer<'a, f32>,
+    pub root: Buffer<'a, i32>,
+    pub none_log: Buffer<'a, f32>,
+    pub hp: Buffer<'a, f32>,
+    pub mixed: Buffer<'a, f32>,
+    pub hidden_feats: Buffer<'a, f32>,
+    pub unary: Buffer<'a, f32>,
+    pub child_emb: Buffer<'a, f32>,
+    pub parent_emb: Buffer<'a, f32>,
+    pub mlp0_w: Buffer<'a, f32>,
+    pub mlp0_b: Buffer<'a, f32>,
+    pub mlp2_w: Buffer<'a, f32>,
+    pub mlp2_b: Buffer<'a, f32>,
+    pub q_rank: Buffer<'a, f32>,
+    pub log_a: Buffer<'a, f32>,
+    pub t_bias: Buffer<'a, f32>,
+    pub eq_w: Buffer<'a, f32>,
+    pub bn_w: Buffer<'a, f32>,
+    pub g_w: Buffer<'a, f32>,
+    pub gh_w: Buffer<'a, f32>,
+    pub depth: usize,
+    pub candidates: usize,
+    pub proj_rank: usize,
+    pub mlp_hidden: usize,
+    pub hidden_feats_dim: usize,
+}
+
+/// Sort each `(row, slot)` lattice slice descending with deterministic candidate tie-break.
+#[derive(Clone, Copy, Debug)]
+pub struct DraftTreeSortLattice<'a> {
+    pub out_ranks: Buffer<'a, i32>,
+    pub out_scores: Buffer<'a, f32>,
+    pub scores: Buffer<'a, f32>,
+    pub depth: usize,
+    pub candidates: usize,
+}
+
+/// Build the best-first verification tree from a sorted score lattice.
+#[derive(Clone, Copy, Debug)]
+pub struct DraftTreeBuildBestFirst<'a> {
+    pub out_tokens: Buffer<'a, i32>,
+    pub out_parents: Buffer<'a, i32>,
+    pub out_depths: Buffer<'a, i32>,
+    pub srank: Buffer<'a, i32>,
+    pub sscore: Buffer<'a, f32>,
+    pub ids: Buffer<'a, i32>,
+    pub seed: Buffer<'a, i32>,
+    pub rows: usize,
+    pub candidates: usize,
+    pub budget: usize,
+}
+
+/// Mask `mask_token_id`, compute row-wise `log_softmax`, and extract top-`K` `(id, log_prob)`
+/// pairs for each draft position `1..budget` of every active slot.
+#[derive(Clone, Copy, Debug)]
+pub struct DraftTreeLogSoftmaxTopK<'a> {
+    pub out_ids: Buffer<'a, i32>,
+    pub out_log_probs: Buffer<'a, f32>,
+    pub logits: Buffer<'a, f32>,
+    pub prefix_lens: Buffer<'a, i32>,
+    pub slots: usize,
+    pub depth: usize,
+    pub budget: usize,
+    pub vocab: usize,
+    pub candidates: usize,
+    pub mask_token_id: i32,
+}
+
+/// Build 32-bit ancestor masks and Pass-2 verification metadata from a drafted tree.
+#[derive(Clone, Copy, Debug)]
+pub struct DraftTreePrepareVerify<'a> {
+    pub out_ancestor_masks: Buffer<'a, i32>,
+    pub out_verify_metadata: Buffer<'a, i32>,
+    pub tree_tokens: Buffer<'a, i32>,
+    pub tree_parents: Buffer<'a, i32>,
+    pub tree_depths: Buffer<'a, i32>,
+    pub prefix_lens: Buffer<'a, i32>,
+    pub rotary_bases: Buffer<'a, i32>,
+    pub slots: usize,
+    pub budget: usize,
+}
+
 /// Block-draft kernels. Every method records and never waits.
 ///
 /// # Errors of every method
@@ -531,6 +639,82 @@ pub trait Draft: Send + Sync {
     fn causal_walk(&self, recording: &Recording<'_>, op: DraftCausalWalk<'_>) -> Result<()> {
         let _ = (recording, op);
         Err(unsupported("Draft::causal_walk"))
+    }
+
+    /// RMS-normalize hidden rows and compute residual `none` log-mass.
+    /// # Errors
+    /// See the trait.
+    fn tree_rms_tail(&self, recording: &Recording<'_>, op: DraftTreeRmsTail<'_>) -> Result<()> {
+        let _ = (recording, op);
+        Err(unsupported("Draft::tree_rms_tail"))
+    }
+
+    /// Apply unweighted row-wise `LayerNorm`.
+    /// # Errors
+    /// See the trait.
+    fn tree_layer_norm(&self, recording: &Recording<'_>, op: DraftTreeLayerNorm<'_>) -> Result<()> {
+        let _ = (recording, op);
+        Err(unsupported("Draft::tree_layer_norm"))
+    }
+
+    /// Score the `[depth, candidates + 1, candidates]` draft-tree lattice.
+    /// # Errors
+    /// See the trait.
+    fn tree_score_lattice(
+        &self,
+        recording: &Recording<'_>,
+        op: DraftTreeScoreLattice<'_>,
+    ) -> Result<()> {
+        let _ = (recording, op);
+        Err(unsupported("Draft::tree_score_lattice"))
+    }
+
+    /// Sort each `(row, slot)` lattice row descending with deterministic tie-breaking.
+    /// # Errors
+    /// See the trait.
+    fn tree_sort_lattice(
+        &self,
+        recording: &Recording<'_>,
+        op: DraftTreeSortLattice<'_>,
+    ) -> Result<()> {
+        let _ = (recording, op);
+        Err(unsupported("Draft::tree_sort_lattice"))
+    }
+
+    /// Construct the best-first verification tree from a sorted score lattice.
+    /// # Errors
+    /// See the trait.
+    fn tree_build_best_first(
+        &self,
+        recording: &Recording<'_>,
+        op: DraftTreeBuildBestFirst<'_>,
+    ) -> Result<()> {
+        let _ = (recording, op);
+        Err(unsupported("Draft::tree_build_best_first"))
+    }
+
+    /// Extract masked `log_softmax` top-`K` `(id, log_prob)` rows for each draft step.
+    /// # Errors
+    /// See the trait.
+    fn tree_log_softmax_topk(
+        &self,
+        recording: &Recording<'_>,
+        op: DraftTreeLogSoftmaxTopK<'_>,
+    ) -> Result<()> {
+        let _ = (recording, op);
+        Err(unsupported("Draft::tree_log_softmax_topk"))
+    }
+
+    /// Build 32-bit ancestor masks and Pass-2 metadata for each active slot's draft tree.
+    /// # Errors
+    /// See the trait.
+    fn tree_prepare_verify(
+        &self,
+        recording: &Recording<'_>,
+        op: DraftTreePrepareVerify<'_>,
+    ) -> Result<()> {
+        let _ = (recording, op);
+        Err(unsupported("Draft::tree_prepare_verify"))
     }
 }
 
