@@ -124,6 +124,15 @@ impl FusionWorkspace {
     }
 }
 
+/// How a prompt replay serves a prefix snapshot that ends inside its chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptBoundary {
+    /// The executor ends one replay at the boundary and starts another after it.
+    SplitsReplay,
+    /// Prompt graphs store the recurrent state at the boundary while they pass it.
+    InsideGraph,
+}
+
 pub struct ProgramWeights {
     /// This device's kernels, selected once at load.
     pub kernels: Arc<Kernels>,
@@ -148,9 +157,7 @@ pub struct ProgramWeights {
     pub attention_profile: crate::AttentionProfile,
     /// Storage of this program's gated-delta states, resolved once at load.
     pub recurrent_profile: RecurrentProfile,
-    /// Whether prompt graphs store the recurrent state at a prefix boundary inside a chunk, for
-    /// an executor that snapshots there without splitting the chunk.
-    pub stores_prompt_boundary: bool,
+    pub prompt_boundary: PromptBoundary,
     /// Element dtype of non-logits activation arena slots, resolved once at load.
     pub activation_dtype: ActivationDtype,
     pub projections: BTreeMap<TensorId, ProjectionWeight>,

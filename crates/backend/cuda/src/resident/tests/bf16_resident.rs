@@ -20,8 +20,8 @@ use crate::resident::moe::{ExpertBank, ExpertStorage};
 use crate::resident::narrow_kv::NarrowCaches;
 use crate::resident::slot_batch::SlotPool;
 use crate::resident::{
-    ActivationArena, DeviceProgram, NarrowElement, ProgramWeights, PromptScratchRegistry,
-    nvfp4_gemm,
+    ActivationArena, DeviceProgram, NarrowElement, ProgramWeights, PromptBoundary,
+    PromptScratchRegistry, nvfp4_gemm,
 };
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use infer_core::{Error, OpId, Result, TensorId};
@@ -146,7 +146,7 @@ fn base_weights(
         narrow_prefill_width: 0,
         attention_profile,
         recurrent_profile: RecurrentProfile::F32,
-        stores_prompt_boundary: false,
+        prompt_boundary: PromptBoundary::SplitsReplay,
         activation_dtype,
         fusion: None,
         kv_scales: BTreeMap::new(),

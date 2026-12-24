@@ -25,9 +25,9 @@ const SHAPE: RecurrentShape = RecurrentShape {
 fn wave(len: usize, modulus: usize, scale: f32) -> Vec<f32> {
     (0..len)
         .map(|i| {
-            let step = u16::try_from((i * 29) % modulus).expect("small modulus");
-            (f32::from(step) - 0.5 * f32::from(u16::try_from(modulus).expect("small modulus")))
-                * scale
+            let step = i32::try_from((i * 58) % (2 * modulus)).expect("small modulus");
+            let centre = i32::try_from(modulus).expect("small modulus");
+            f32::from(i16::try_from(step - centre).expect("small modulus")) * 0.5 * scale
         })
         .collect()
 }

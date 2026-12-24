@@ -303,19 +303,10 @@ impl Workspace {
             value_dim,
             key_run,
         } = delta;
-        let state = states
-            .get(&node.states[0])
-            .and_then(|s| s.first())
-            .ok_or_else(|| error("chunk delta state"))?;
-        let boundary = self
-            .boundary
-            .as_ref()
-            .map(|states| {
-                states
-                    .get(&node.states[0])
-                    .and_then(|state| state.first())
-                    .ok_or_else(|| error("chunk delta boundary state"))
-            })
+        let state = delta_state(states, node)?;
+        let boundary = self.boundary.as_ref();
+        let boundary = boundary
+            .map(|states| delta_state(states, node))
             .transpose()?;
         let scratch = self
             .buffers
@@ -384,6 +375,14 @@ impl Workspace {
             )
             .map_err(error)
     }
+}
+
+/// The one state tensor of the gated-delta node `node` in `states`.
+fn delta_state<'a>(states: &'a batch::States, node: &TensorNode) -> Result<&'a StateTensor> {
+    states
+        .get(&node.states[0])
+        .and_then(|state| state.first())
+        .ok_or_else(|| error("chunk delta state"))
 }
 
 /// The history rows of one convolution state.

@@ -17,7 +17,7 @@ use crate::tests::support::fixture_graph;
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::{
     device::DeviceProfile,
-    resident::{ProgramGeometry, ProgramWeights},
+    resident::{ProgramGeometry, ProgramWeights, PromptBoundary},
 };
 use cutile::half::bf16;
 use infer_core::{Error, Result};
@@ -44,7 +44,7 @@ fn fixture_weights() -> ProgramWeights {
         fusion: None,
         attention_profile: crate::AttentionProfile::Canonical,
         recurrent_profile: crate::RecurrentProfile::F32,
-        stores_prompt_boundary: false,
+        prompt_boundary: PromptBoundary::SplitsReplay,
         activation_dtype: ActivationDtype::F32,
         projections: BTreeMap::new(),
         fp8_inputs: BTreeSet::new(),

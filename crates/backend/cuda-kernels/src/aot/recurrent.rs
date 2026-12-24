@@ -456,6 +456,10 @@ impl FatbinRecurrent {
 }
 
 impl Recurrent for FatbinRecurrent {
+    fn stores_boundary(&self) -> bool {
+        true
+    }
+
     fn delta_step(
         &self,
         recording: &Recording<'_>,

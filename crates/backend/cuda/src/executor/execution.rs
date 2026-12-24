@@ -1159,10 +1159,8 @@ impl CudaExecutor {
         let inside = self.keeps_rows_inside_replay();
         for ((&(index, slot), lane), logits) in selected.iter().zip(&lanes).zip(logits) {
             let task = &tasks[index];
-            let state = self
-                .states
-                .get_mut(&task.state)
-                .ok_or_else(|| Error::invariant("validated CUDA state"))?;
+            let state = self.states.get_mut(&task.state);
+            let state = state.ok_or_else(|| Error::invariant("validated CUDA state"))?;
             state.program.note_burst(lane.position + lane.tokens.len());
             task.tokens.commit(&mut state.history)?;
             let output = state.output(task.tokens.readout(), None, logits);
@@ -2272,6 +2270,7 @@ impl Sequence {
             && !matches!(task.tokens, ExecutionInput::Decode { .. })
             && self.program.prefill_width() >= PREFILL_LANES
             && self.draft.as_ref().is_some_and(|draft| !draft.stale);
+        let publish = task.publish_prefix.filter(|_| ingest);
         let total_end = self.history.len() + tokens.len();
         self.passed = None;
         while offset < tokens.len() {
@@ -2287,23 +2286,15 @@ impl Sequence {
             let read_logits = last && readout != OutputReadout::None;
             let device_prime = speculate && self.primes_on_device(count);
             let read_hidden = self.readout == OutputReadout::Full || (speculate && !device_prime);
-            let boundary = if ingest {
-                self.boundary_rows(task.publish_prefix, (position, count), total_end)
-            } else {
-                0
-            };
+            let boundary = self.boundary_rows(publish, (position, count), total_end);
             let results = if count > 1 || ingest {
-                profiling::phase_async(ExecutionPhase::PrefillChunk, async {
-                    self.program
-                        .prefill_boundary_async(
-                            &tokens[offset..offset + count],
-                            position,
-                            (read_logits, read_hidden),
-                            boundary,
-                        )
-                        .await
-                })
-                .await?
+                let replay = self.program.prefill_boundary_async(
+                    &tokens[offset..offset + count],
+                    position,
+                    (read_logits, read_hidden),
+                    boundary,
+                );
+                profiling::phase_async(ExecutionPhase::PrefillChunk, replay).await?
             } else if read_logits
                 && task.plain_greedy
                 && readout == OutputReadout::Logits

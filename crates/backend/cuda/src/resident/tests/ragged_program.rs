@@ -17,7 +17,7 @@ use crate::resident::ragged_program::{
     check_eligible, readout_rungs,
 };
 use crate::resident::slot_batch::states::SlotStates;
-use crate::resident::{DeviceProgram, ProgramWeights, PromptScratchRegistry};
+use crate::resident::{DeviceProgram, ProgramWeights, PromptBoundary, PromptScratchRegistry};
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::{AttentionProfile, RecurrentProfile};
 use infer_core::{Error, ErrorCode, OpId, Result, TensorId};
@@ -132,7 +132,7 @@ fn base_weights(activation_dtype: ActivationDtype, kv_element: NarrowElement) ->
         narrow_prefill_width: 0,
         attention_profile: AttentionProfile::Canonical,
         recurrent_profile: RecurrentProfile::F32,
-        stores_prompt_boundary: false,
+        prompt_boundary: PromptBoundary::SplitsReplay,
         activation_dtype,
         fusion: None,
         kv_scales: BTreeMap::new(),

@@ -101,3 +101,22 @@ fn a_step_without_an_inner_boundary_borrows_its_tasks() -> Result<()> {
     assert_eq!(cut.outputs(vec![output(4), output(5)]).len(), 2);
     Ok(())
 }
+
+#[test]
+fn a_chunk_that_stores_its_boundary_stays_whole() -> Result<()> {
+    let tasks = [prefill(1, 0..100, Some(96))?, prefill(2, 0..100, Some(96))?];
+    let cut = CutTasks::new(&tasks, |task| task.state.get() == 1);
+    let parts: Vec<_> = cut
+        .tasks
+        .iter()
+        .map(|task| (task.state.get(), task.tokens.len()))
+        .collect();
+    assert_eq!(parts, [(1, 100), (2, 96), (2, 100)]);
+    let kept: Vec<_> = cut
+        .outputs((0..3).map(output).collect())
+        .into_iter()
+        .map(|task| task.output.next_token)
+        .collect();
+    assert_eq!(kept, [Some(0), Some(2)]);
+    Ok(())
+}

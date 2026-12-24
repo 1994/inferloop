@@ -2708,6 +2708,12 @@ pub trait RecurrentPool: Send + Sync {
 
 /// Gated delta recurrence and its convolution.
 pub trait Recurrent: Send + Sync {
+    /// Whether [`Self::chunk`], its BF16 form and [`Self::conv_boundary`] store the state at a
+    /// boundary inside the chunk. Without it, `boundary` buffers must stay `None`.
+    fn stores_boundary(&self) -> bool {
+        false
+    }
+
     /// One token's recurrence.
     /// # Errors
     /// Fails when a buffer disagrees with the plan, or the launch is rejected.

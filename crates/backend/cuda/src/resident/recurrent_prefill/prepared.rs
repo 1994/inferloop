@@ -9,8 +9,8 @@ use crate::kernel_source::runtime::Allocation;
 use crate::{device::CudaDevice, resident::ProgramWeights};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
-    Bf16, Buffer, FloatBuffer, GateBf16Buffers, GateBuffers, PreparedDeltaBf16Buffers,
-    PreparedDeltaBuffers, Recording, Recurrent, RecurrentShape,
+    Bf16, Buffer, GateBf16Buffers, GateBuffers, PreparedDeltaBf16Buffers, PreparedDeltaBuffers,
+    Recording, Recurrent, RecurrentShape,
 };
 use infer_ir::{DataflowGraph, TensorOp};
 use std::collections::{BTreeMap, BTreeSet};

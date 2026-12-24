@@ -14,7 +14,7 @@ use super::super::shaped::StateTensor;
 use super::{budget::ordered, chunk};
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::CudaDevice;
-use crate::resident::ProgramWeights;
+use crate::resident::{ProgramWeights, PromptBoundary};
 use infer_core::{Error, Result, TensorId};
 use infer_ir::{DataflowGraph, TensorOp, TensorSpec};
 use std::collections::BTreeSet;
@@ -31,7 +31,9 @@ pub(in crate::resident) fn covers(
     weights: &ProgramWeights,
     lanes: usize,
 ) -> bool {
-    if !weights.stores_prompt_boundary {
+    if weights.prompt_boundary == PromptBoundary::SplitsReplay
+        || !weights.kernels.recurrent.stores_boundary()
+    {
         return false;
     }
     let recurrent: BTreeSet<TensorId> = recurrent_states(graph).map(|spec| spec.id).collect();
