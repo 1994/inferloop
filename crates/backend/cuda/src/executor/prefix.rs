@@ -11,6 +11,7 @@ use crate::kernel_source::runtime::HostShelf;
 use crate::loading::LoadedModel;
 use crate::{constants::MTP_KV_OFFSET, device::CudaDevice, resident::slot_batch::SlotPool};
 use infer_core::{Error, ErrorCode, Result, SessionId};
+use infer_gpu_api::Device;
 use infer_state::cache::{
     ColdRestore, PrefixCache as SharedPrefixCache, PrefixDemote, PrefixReuse, PrefixSnapshot,
     PrefixTier, SnapshotScan, TieredPrefixCache,
