@@ -15,6 +15,7 @@ pub(crate) mod grouped_int_tiled;
 pub use grouped_int_tiled::GroupedIntTiled;
 mod kv_policy;
 mod kv_scales;
+mod projection_quantization;
 mod weights;
 use crate::constants::FUSED_VERIFY_LANES;
 use crate::constants::MAX_MTP_DEPTH;
@@ -47,6 +48,7 @@ use infer_cuda_kernels::contract::target::HardwareSupport;
 use infer_spi::media::vision::position_taps;
 pub use kv_policy::resolve as resolve_kv_cache;
 pub use kv_scales::load as load_kv_scales;
+pub use projection_quantization::ProjectionQuantization;
 pub use tower::LoadedTower;
 mod bindings;
 use crate::diagnostics::DiagnosticsConfig;
@@ -93,6 +95,8 @@ pub struct LoadOptions {
     pub verification_width: usize,
     /// KV storage; `None` resolves through [`resolve_kv_cache`].
     pub kv_cache: Option<KvCacheEncoding>,
+    /// Storage of projections the checkpoint keeps in floating point.
+    pub projections: ProjectionQuantization,
     pub mtp_depth: usize,
     /// Measure GEMV tiles for geometries the local or shipped tables do not cover. On by default:
     /// tile size is a property of the machine, so the first load measures and caches its winners
@@ -142,6 +146,7 @@ impl Default for LoadOptions {
             prefill_width: 1,
             verification_width: 0,
             kv_cache: None,
+            projections: ProjectionQuantization::Stored,
             mtp_depth: 0,
             autotune: true,
             chunked_recurrent: false,
@@ -631,11 +636,7 @@ impl LoadedModel {
         let profile = device.profile()?.clone();
         log_hardware_support(&profile, device.target().hardware_support());
         if package.imported.model.backbone == BackboneKind::Encoder {
-            if package.block_draft_width().is_some() {
-                return Err(Error::unsupported(
-                    "an encoder does not decode, so it cannot verify a speculative draft",
-                ));
-            }
+            check_encoder(&package, &options)?;
             return Self::open_encoder(device, profile, package, &options);
         }
         let prep_phase = phase::Phase::start("prepare_graph", "lowering and padding model graph");
@@ -1283,6 +1284,21 @@ fn log_hardware_support(profile: &DeviceProfile, support: HardwareSupport) {
         has_roofline_rates = support.tensor_rates.is_some(),
         "CUDA hardware capability matrix"
     );
+}
+
+/// Rejects load options that an encoder cannot honor.
+fn check_encoder(package: &QuantizedPackage, options: &LoadOptions) -> Result<()> {
+    if package.block_draft_width().is_some() {
+        return Err(Error::unsupported(
+            "an encoder does not decode, so it cannot verify a speculative draft",
+        ));
+    }
+    if options.projections != ProjectionQuantization::Stored {
+        return Err(Error::unsupported(
+            "an encoder keeps its checkpoint's projection encoding",
+        ));
+    }
+    Ok(())
 }
 
 /// Verify with the block width of the draft attached to `package`, if any.
