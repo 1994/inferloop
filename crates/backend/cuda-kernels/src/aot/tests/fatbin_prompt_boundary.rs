@@ -3,7 +3,7 @@
 use crate::aot::kernels;
 use crate::aot::runtime::{Allocation, Device, bf16};
 use crate::contract::buffer::FloatBuffer;
-use crate::contract::kernels::{CONV_HISTORY, ChunkBuffers, ConvBuffers, GateBuffers};
+use crate::contract::kernels::{CONV_HISTORY, ChunkBuffers, ConvBuffers, GateBuffers, Kernels};
 use crate::contract::plan::{ConvKernel, RecurrentShape};
 use crate::contract::ple::DilatedConvPlan;
 use crate::contract::recording::Recording;
@@ -32,8 +32,10 @@ fn wave(len: usize, modulus: usize, scale: f32) -> Vec<f32> {
         .collect()
 }
 
-fn run(device: &Device, record: impl FnOnce(&Recording<'_>) -> Result<()>) -> Result<()> {
-    let graph = device.capture(record)?;
+fn run(device: &Device, record: impl FnOnce(&Recording<'_>, &Kernels) -> Result<()>) -> Result<()> {
+    // Loading a module during a capture is unsupported.
+    let kernels = kernels(0);
+    let graph = device.capture(|recording| record(recording, &kernels))?;
     device.submit(&graph)?;
     device.synchronize()
 }
@@ -73,8 +75,8 @@ impl Delta {
             device.zeros(LANES * value_heads)?,
             device.zeros(LANES * value_heads)?,
         );
-        run(device, |recording| {
-            kernels(0).recurrent.gates(
+        run(device, |recording, kernels| {
+            kernels.recurrent.gates(
                 recording,
                 SHAPE,
                 GateBuffers {
@@ -114,8 +116,8 @@ impl Delta {
     ) -> Result<()> {
         let metadata = metadata(device, rows, boundary.map_or(0, |(at, _)| at))?;
         let [queries, keys, u, w, p] = self.halves.each_ref().map(Allocation::bf16_buffer);
-        run(device, |recording| {
-            kernels(0).recurrent.chunk(
+        run(device, |recording, kernels| {
+            kernels.recurrent.chunk(
                 recording,
                 SHAPE,
                 CHUNK,
@@ -217,8 +219,8 @@ fn convolution_boundary_equals_a_chunk_that_ends_there() -> Result<()> {
     for rows in [1, 2, 3, 64, COUNT] {
         let (history, boundary, ended) = (taps(0)?, taps(30)?, taps(0)?);
         let (at, end) = (metadata(&device, COUNT, rows)?, metadata(&device, rows, 0)?);
-        run(&device, |recording| {
-            let rec = &kernels(0).recurrent;
+        run(&device, |recording, kernels| {
+            let rec = &kernels.recurrent;
             let history = [0, 1, 2].map(|tap| history[tap].buffer());
             rec.conv_boundary(
                 recording,
@@ -271,8 +273,8 @@ fn dilated_convolution_boundary_equals_a_chunk_that_ends_there() -> Result<()> {
         let (state, ended) = (device.upload(start.clone())?, device.upload(start.clone())?);
         let boundary = device.zeros::<f32>(start.len())?;
         let (at, end) = (metadata(&device, COUNT, rows)?, metadata(&device, rows, 0)?);
-        run(&device, |recording| {
-            let ple = &kernels(0).ple;
+        run(&device, |recording, kernels| {
+            let ple = &kernels.ple;
             let x = FloatBuffer::F32(input.buffer());
             ple.ple_dilated_conv_boundary(
                 recording,
