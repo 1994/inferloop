@@ -12,6 +12,7 @@ use crate::contract::buffer::{Bf16, Buffer, F16, Fp4Pair, Fp8, Owner, Width};
 use crate::contract::recording::{Foreign, Recording};
 use crate::contract::target::Arch;
 use completion::{Submitted, enqueue_graph};
+use hosted::Memory;
 use infer_core::{Error, ErrorCode, Result};
 use std::any::Any;
 use std::ffi::c_void;
@@ -26,6 +27,7 @@ use std::sync::{Arc, Mutex, Weak};
 mod completion;
 mod events;
 mod handles;
+mod hosted;
 mod launch;
 mod operation;
 mod parking;
@@ -146,9 +148,10 @@ impl Element for f8e4m3fn {
     type Marker = Fp8;
 }
 
-/// Device memory the host owns; clones share it.
+/// Memory kernels address and the host owns; clones share it. It lives on the device unless
+/// [`Device::to_host`] made it.
 pub struct Allocation<T: DType> {
-    memory: Arc<driver::Buffer>,
+    memory: Arc<Memory>,
     /// Shares `memory`, typed as the contract's owner, so buffers can name it.
     owner: Owner,
     device: usize,
@@ -172,7 +175,7 @@ impl<T: DType> Clone for Allocation<T> {
 }
 
 impl<T: DType> Allocation<T> {
-    fn whole(memory: driver::Buffer, device: usize, len: usize) -> Self {
+    fn whole(memory: Memory, device: usize, len: usize) -> Self {
         let memory = Arc::new(memory);
         let owner: Owner = Arc::clone(&memory) as Arc<dyn Any + Send + Sync>;
         Self {
@@ -370,7 +373,7 @@ impl Device {
             .ok_or_else(|| Error::invalid("allocation size overflow"))?;
         // A zero-length allocation still names an address, as the cuTile build's does.
         let memory = self.reserve(bytes, driver::Device::alloc)?;
-        Ok(Allocation::whole(memory, self.ordinal, len))
+        Ok(Allocation::whole(Memory::Device(memory), self.ordinal, len))
     }
 
     /// `len` zeroed elements, complete when this returns.
@@ -396,7 +399,7 @@ impl Device {
             .checked_mul(size_of::<T>())
             .ok_or_else(|| Error::invalid("allocation size overflow"))?;
         let memory = self.reserve(bytes, driver::Device::alloc_ordered)?;
-        let allocation = Allocation::whole(memory, self.ordinal, len);
+        let allocation = Allocation::whole(Memory::Device(memory), self.ordinal, len);
         self.zero(&allocation)?;
         Ok(allocation)
     }
