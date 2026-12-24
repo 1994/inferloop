@@ -25,6 +25,9 @@ use std::sync::{Arc, OnceLock};
 const DRAFT_FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/draft-ops.fatbin"));
 const THREADS: u32 = 256;
 const WARP_THREADS: u32 = 32;
+/// Vocabulary columns one candidate launch block holds in registers (`TOP_THREAD_COLUMNS` in
+/// `attention.cuh` times its threads).
+const TOP_SEGMENT_COLUMNS: usize = 2048;
 const MMA_SMALL_M: usize = 32;
 const MMA_SMALL_N: usize = 64;
 const MMA_SMALL_THREADS: u32 = 128;
@@ -913,6 +916,11 @@ impl Draft for FatbinDraft {
     fn top_candidates(&self, recording: &Recording<'_>, top: DraftTop<'_>) -> Result<()> {
         if top.rows == 0 || top.vocabulary == 0 || top.top_block == 0 || top.top_k == 0 {
             return Err(Error::invalid("draft top extents must be positive"));
+        }
+        if top.top_block > TOP_SEGMENT_COLUMNS {
+            return Err(Error::unsupported(
+                "draft top segment wider than its kernel holds",
+            ));
         }
         let blocks = top.vocabulary.div_ceil(top.top_block);
         let merged = blocks * top.top_k;

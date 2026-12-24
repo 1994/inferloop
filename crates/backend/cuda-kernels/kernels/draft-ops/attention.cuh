@@ -1,6 +1,37 @@
 // DFlash2 add-norm, embed, conv, RoPE, ring store, block attention, and top-k kernels.
 #pragma once
 
+namespace {
+
+// Columns of a candidate segment one thread holds in registers.
+constexpr int TOP_THREAD_COLUMNS = 8;
+// Logits at or below this are never candidates; NaN is not either.
+constexpr float TOP_FLOOR = -3.0e38f;
+constexpr uint32_t TOP_SIGN = 0x80000000u;
+constexpr uint32_t TOP_NO_ID = 0x7fffffffu;
+
+// A key that orders by value, then by lower id, as an unsigned integer. Zero is no candidate.
+__device__ __forceinline__ uint64_t top_key(float value, int id) {
+    if (!(value > TOP_FLOOR)) {
+        return 0;
+    }
+    const uint32_t bits = __float_as_uint(value + 0.0f);
+    const uint32_t ordered = (bits & TOP_SIGN) != 0 ? ~bits : (bits | TOP_SIGN);
+    return (static_cast<uint64_t>(ordered) << 32) | (TOP_NO_ID - static_cast<uint32_t>(id));
+}
+
+__device__ __forceinline__ float top_key_value(uint64_t key) {
+    const uint32_t ordered = static_cast<uint32_t>(key >> 32);
+    const uint32_t bits = (ordered & TOP_SIGN) != 0 ? (ordered ^ TOP_SIGN) : ~ordered;
+    return key == 0 ? TOP_FLOOR : __uint_as_float(bits);
+}
+
+__device__ __forceinline__ int top_key_id(uint64_t key) {
+    return static_cast<int>(TOP_NO_ID - static_cast<uint32_t>(key));
+}
+
+}  // namespace
+
 extern "C" {
 
 __global__ void draft_add_norm(
@@ -222,6 +253,10 @@ __global__ void draft_block_attention(
     }
 }
 
+// The `top_k` best columns of one `top_block`-column segment of a row, best first, lower ids first
+// among equals. Each thread holds its columns as sort keys in registers, so a pick is a reduction
+// over the block instead of another pass over the segment. A segment spans at most
+// `TOP_THREAD_COLUMNS` columns per thread.
 __global__ void draft_top_partial(
     float* __restrict__ partial_values,
     int* __restrict__ partial_ids,
@@ -231,8 +266,8 @@ __global__ void draft_top_partial(
     int top_block,
     int top_k,
     int blocks) {
-    __shared__ float s_val[WARPS_PER_BLOCK];
-    __shared__ int s_id[WARPS_PER_BLOCK];
+    // Picks alternate between the two rows, so one barrier per pick orders writes and reads.
+    __shared__ uint64_t s_best[2][WARPS_PER_BLOCK];
 
     const int row = static_cast<int>(blockIdx.x);
     const int blk = static_cast<int>(blockIdx.y);
@@ -243,62 +278,43 @@ __global__ void draft_top_partial(
     const int end = min(vocab, start + top_block);
     const float* row_logits = logits + static_cast<int64_t>(row) * vocab;
     const int64_t out_base = (static_cast<int64_t>(row) * blocks + blk) * top_k;
-
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid / WARP_SIZE;
     const int lane = tid % WARP_SIZE;
 
+    uint64_t keys[TOP_THREAD_COLUMNS];
+#pragma unroll
+    for (int i = 0; i < TOP_THREAD_COLUMNS; ++i) {
+        const int col = start + tid + i * static_cast<int>(blockDim.x);
+        keys[i] = (col < end) ? top_key(row_logits[col], col) : 0;
+    }
     for (int k = 0; k < top_k; ++k) {
-        float best_val = -3.0e38f;
-        int best_id = 0x7fffffff;
-        for (int col = start + tid; col < end; col += static_cast<int>(blockDim.x)) {
-            bool used = false;
-            for (int prev = 0; prev < k; ++prev) {
-                if (partial_ids[out_base + prev] == col) {
-                    used = true;
-                    break;
-                }
-            }
-            if (!used) {
-                const float v = row_logits[col];
-                if (v > best_val || (v == best_val && col < best_id)) {
-                    best_val = v;
-                    best_id = col;
-                }
-            }
+        uint64_t best = 0;
+#pragma unroll
+        for (int i = 0; i < TOP_THREAD_COLUMNS; ++i) {
+            best = max(best, keys[i]);
         }
 #pragma unroll
         for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, best_val, offset);
-            const int oi = __shfl_xor_sync(0xffffffffu, best_id, offset);
-            if (ov > best_val || (ov == best_val && oi < best_id)) {
-                best_val = ov;
-                best_id = oi;
-            }
+            best = max(best, __shfl_xor_sync(0xffffffffu, best, offset));
         }
         if (lane == 0) {
-            s_val[warp] = best_val;
-            s_id[warp] = best_id;
+            s_best[k & 1][warp] = best;
         }
         __syncthreads();
-        if (warp == 0) {
-            float wb = (lane < WARPS_PER_BLOCK) ? s_val[lane] : -3.0e38f;
-            int wi = (lane < WARPS_PER_BLOCK) ? s_id[lane] : 0x7fffffff;
+        best = (lane < WARPS_PER_BLOCK) ? s_best[k & 1][lane] : 0;
 #pragma unroll
-            for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
-                const float ov = __shfl_xor_sync(0xffffffffu, wb, offset);
-                const int oi = __shfl_xor_sync(0xffffffffu, wi, offset);
-                if (ov > wb || (ov == wb && oi < wi)) {
-                    wb = ov;
-                    wi = oi;
-                }
-            }
-            if (lane == 0) {
-                partial_values[out_base + k] = wb;
-                partial_ids[out_base + k] = wi;
-            }
+        for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+            best = max(best, __shfl_xor_sync(0xffffffffu, best, offset));
         }
-        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < TOP_THREAD_COLUMNS; ++i) {
+            keys[i] = (keys[i] == best) ? 0 : keys[i];
+        }
+        if (tid == 0) {
+            partial_values[out_base + k] = top_key_value(best);
+            partial_ids[out_base + k] = top_key_id(best);
+        }
     }
 }
 
