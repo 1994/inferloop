@@ -91,6 +91,9 @@ pub struct SparseQsaScratch<'a> {
     pub q_bf16: Buffer<'a, Bf16>,
     pub indices: Buffer<'a, i32>,
     pub token_to_req: Buffer<'a, i32>,
+    /// Lengths of the causal launch that serves a chunk whose rows select their whole prefix,
+    /// `FLASHINFER_HEADER_WORDS` long.
+    pub causal_header: Buffer<'a, i32>,
     pub partial_out: Buffer<'a, f32>,
     pub partial_lse: Buffer<'a, f32>,
     pub topk_tokens: usize,

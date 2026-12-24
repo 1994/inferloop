@@ -105,6 +105,8 @@ __device__ __forceinline__ void rec_conv_lanes_impl(
     h2[idx] = cur;
 }
 
+// Each thread convolves four channels over `CONV_FWD_ROWS` rows, so it reads its taps once and
+// each input row once.
 template <typename ActT>
 __device__ __forceinline__ void rec_conv_prefill_fwd_impl(
     ActT* __restrict__ out,
@@ -116,43 +118,53 @@ __device__ __forceinline__ void rec_conv_prefill_fwd_impl(
     const int* __restrict__ metadata,
     int lanes,
     int channels) {
-    const int lane = static_cast<int>(blockIdx.x);
-    const int c = static_cast<int>(blockIdx.y) * CONV_BLOCK + static_cast<int>(threadIdx.x);
-    if (lane >= lanes || c >= channels) {
+    constexpr int PAST = CONV_TAPS - 1;
+    const int quads = channels >> 2;
+    const int row0 = static_cast<int>(blockIdx.x) * CONV_FWD_ROWS;
+    const int q = static_cast<int>(blockIdx.y) * CONV_BLOCK + static_cast<int>(threadIdx.x);
+    if (row0 >= lanes || q >= quads) {
         return;
     }
-    const int base = metadata[0];
+    const int start = metadata[0] + metadata[2];
     const int count = metadata[1];
-    const int offset = metadata[2];
-    const int first = (base + offset < 0) ? (-(base + offset)) : 0;
-    const int64_t out_idx = static_cast<int64_t>(lane) * channels + c;
-    if (lane < first || lane >= count) {
-        act_store(out, out_idx, 0.0f);
-        return;
+    const int first = start < 0 ? -start : 0;
+    const float* const history[PAST] = {h0, h1, h2};
+    float4 rows[PAST + CONV_FWD_ROWS];
+#pragma unroll
+    for (int slot = 0; slot < PAST + CONV_FWD_ROWS; ++slot) {
+        const int row = row0 + slot - PAST;
+        rows[slot] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (row >= first && row < count && row < lanes) {
+            rows[slot] = load_quad(x, static_cast<int64_t>(row) * quads + q);
+        } else if (row < first && row >= first - PAST) {
+            rows[slot] = load_quad(history[row - first + PAST], q);
+        }
     }
-    float oldest = h0[c];
-    float middle = h1[c];
-    float newest = h2[c];
-    if (lane >= first + 3) {
-        oldest = act_load(x, static_cast<int64_t>(lane - 3) * channels + c);
-    } else if (lane == first + 2) {
-        oldest = newest;
-    } else if (lane == first + 1) {
-        oldest = middle;
+    float4 taps[4];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        taps[c] = load_quad(w, static_cast<int64_t>(q) * 4 + c);
     }
-    if (lane >= first + 2) {
-        middle = act_load(x, static_cast<int64_t>(lane - 2) * channels + c);
-    } else if (lane == first + 1) {
-        middle = newest;
+#pragma unroll
+    for (int slot = 0; slot < CONV_FWD_ROWS; ++slot) {
+        const int row = row0 + slot;
+        if (row >= lanes) {
+            break;
+        }
+        float4 result = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (row >= first && row < count) {
+            const float4 a = rows[slot];
+            const float4 b = rows[slot + 1];
+            const float4 c = rows[slot + 2];
+            const float4 d = rows[slot + 3];
+            result = make_float4(
+                silu_f32(a.x * taps[0].x + b.x * taps[0].y + c.x * taps[0].z + d.x * taps[0].w),
+                silu_f32(a.y * taps[1].x + b.y * taps[1].y + c.y * taps[1].z + d.y * taps[1].w),
+                silu_f32(a.z * taps[2].x + b.z * taps[2].y + c.z * taps[2].z + d.z * taps[2].w),
+                silu_f32(a.w * taps[3].x + b.w * taps[3].y + c.w * taps[3].z + d.w * taps[3].w));
+        }
+        store_quad(out, static_cast<int64_t>(row) * quads + q, result);
     }
-    if (lane >= first + 1) {
-        newest = act_load(x, static_cast<int64_t>(lane - 1) * channels + c);
-    }
-    const float cur = act_load(x, out_idx);
-    const int64_t w_base = static_cast<int64_t>(c) * CONV_TAPS;
-    const float val = oldest * w[w_base] + middle * w[w_base + 1] +
-                      newest * w[w_base + 2] + cur * w[w_base + 3];
-    act_store(out, out_idx, silu_f32(val));
 }
 
 template <typename ActT>

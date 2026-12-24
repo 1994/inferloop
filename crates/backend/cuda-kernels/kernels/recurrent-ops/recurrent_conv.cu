@@ -3,12 +3,15 @@
 #include <math.h>
 #include <stdint.h>
 
+#include "common/activation.cuh"
 #include "common/math.cuh"
 #include "state_io.cuh"
 
 namespace {
 
+using infer_cuda::load_quad;
 using infer_cuda::silu_f32;
+using infer_cuda::store_quad;
 using namespace rec_ops;
 
 }  // namespace

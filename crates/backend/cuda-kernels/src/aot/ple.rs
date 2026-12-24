@@ -4,7 +4,8 @@ use super::runtime::Argument;
 use super::stream_residual::{THREADS, entry, grid, idx, record, row_threads};
 use crate::contract::buffer::{Buffer, FloatBuffer};
 use crate::contract::ple::{
-    DilatedConvPlan, MAX_PLE_CONV_HISTORY, PleGatherFormat, PleGatherPlan, PleOps,
+    DilatedConvPlan, MAX_PLE_CONV_HISTORY, PLE_CHANNEL_WORD, PLE_CONV_ROWS, PleGatherFormat,
+    PleGatherPlan, PleOps,
 };
 use crate::contract::recording::Recording;
 use crate::contract::stream_residual::StreamShape;
@@ -155,13 +156,20 @@ impl PleOps for FatbinPle {
         let hist = kernel.saturating_sub(1) * dilation;
         if hist == 0
             || hist > MAX_PLE_CONV_HISTORY
+            || !plan.fits_prefill()
             || out.len() != x.len()
+            || out.address() == x.address()
             || !x.len().is_multiple_of(channels)
             || weight.len() != channels * kernel
             || state.len() < channels * hist
         {
             return Err(Error::invalid("ple_dilated_conv_prefill operands disagree"));
         }
+        let rows = x.len() / channels;
+        let commit = entry(
+            ["ple_dilated_conv_commit", "ple_dilated_conv_commit_bf16"],
+            &[x],
+        )?;
         let entry = entry(
             ["ple_dilated_conv_prefill", "ple_dilated_conv_prefill_bf16"],
             &[out, x],
@@ -175,7 +183,10 @@ impl PleOps for FatbinPle {
             self.ordinal,
             recording,
             entry,
-            grid(channels, THREADS as usize)?,
+            grid(
+                rows.div_ceil(PLE_CONV_ROWS) * (channels / PLE_CHANNEL_WORD),
+                THREADS as usize,
+            )?,
             THREADS,
             vec![
                 Argument::Address(out.address()),
@@ -186,6 +197,20 @@ impl PleOps for FatbinPle {
                 Argument::I32(idx(channels)?),
                 Argument::I32(idx(kernel)?),
                 Argument::I32(idx(dilation)?),
+            ],
+        )?;
+        record(
+            self.ordinal,
+            recording,
+            commit,
+            grid(channels, THREADS as usize)?,
+            THREADS,
+            vec![
+                Argument::buffer(state),
+                Argument::Address(x.address()),
+                Argument::buffer(metadata),
+                Argument::I32(idx(channels)?),
+                Argument::I32(idx(hist)?),
             ],
         )
     }

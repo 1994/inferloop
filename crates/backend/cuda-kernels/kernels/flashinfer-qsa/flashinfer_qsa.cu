@@ -31,10 +31,22 @@ static_assert(offsetof(qsa::Params, num_splits) == 236);
 // QSA kernels). Rule-1 metadata is one `[base, count, offset, _]` record for contiguous rows.
 constexpr int QSA_METADATA_FIELDS = 4;
 constexpr int QSA_POSITION_FIELD = 2;
+// Tokens per KV page, the page size of the causal launch.
+constexpr int QSA_KV_BLOCK = 32;
 
 __device__ __forceinline__ int qsa_row_pos(const int* metadata, int rule, int row) {
     return (rule == 0) ? metadata[row * QSA_METADATA_FIELDS + QSA_POSITION_FIELD]
                        : (metadata[0] + metadata[2] + row);
+}
+
+// Whether every active row of a contiguous chunk selects its whole prefix, which makes the chunk
+// plain causal attention: the last row's complete blocks fit the budget.
+__device__ __forceinline__ bool qsa_chunk_is_causal(
+    const int* metadata, int rule, int window, int compress, int top_blocks) {
+    const int start = metadata[0] + metadata[2];
+    const int rows = metadata[1];
+    return rule != 0 && window <= 0 && rows > 0 && start >= 0 &&
+           (start + rows) / compress <= top_blocks;
 }
 
 }  // namespace
@@ -50,6 +62,7 @@ __global__ void fi_qsa_prepare_input(
     __nv_bfloat16* __restrict__ q_bf16,
     int32_t* __restrict__ indices,
     int32_t* __restrict__ token_to_req,
+    int32_t* __restrict__ causal_header,
     const float* __restrict__ q_f32,
     const int32_t* __restrict__ selected_blocks,
     const int32_t* __restrict__ selected_counts,
@@ -78,6 +91,29 @@ __global__ void fi_qsa_prepare_input(
     }
 
     int32_t* dst_idx = indices + static_cast<int64_t>(row) * (topk_tokens + 1);
+    if (causal_header != nullptr) {
+        // The causal launch reads its lengths from this header; zero rows make it return at once.
+        // A causal chunk leaves its sparse rows empty instead.
+        const bool causal = qsa_chunk_is_causal(metadata, rule, window, compress, top_blocks);
+        if (row == 0 && tid == 0) {
+            const int count = causal ? min(rows, metadata[1]) : 0;
+            const int end = causal ? metadata[0] + metadata[2] + count : 0;
+            causal_header[0] = count;
+            causal_header[1] = end;
+            causal_header[2] = 0;
+            causal_header[3] = count;
+            causal_header[4] = 0;
+            causal_header[5] = (end + QSA_KV_BLOCK - 1) / QSA_KV_BLOCK;
+            causal_header[6] = end > 0 ? (end - 1) % QSA_KV_BLOCK + 1 : 0;
+            causal_header[7] = end;
+        }
+        if (causal) {
+            if (tid == 0) {
+                dst_idx[topk_tokens] = 0;
+            }
+            return;
+        }
+    }
     const int pos = qsa_row_pos(metadata, rule, row);
     if (pos < 0 || (rule != 0 && row >= metadata[1])) {
         if (tid == 0) {
@@ -123,10 +159,14 @@ __global__ void fi_qsa_merge_f32(
     const float* __restrict__ partial_out,
     const float* __restrict__ partial_lse,
     const int32_t* __restrict__ metadata,
+    const int32_t* __restrict__ causal_header,
     int rule,
     int rows,
     int num_qo_heads,
     int num_splits) {
+    if (causal_header != nullptr && causal_header[0] > 0) {
+        return;
+    }
     const int row = static_cast<int>(blockIdx.x);
     const int head = static_cast<int>(blockIdx.y);
     if (row >= rows || head >= num_qo_heads) {
@@ -165,6 +205,29 @@ __global__ void fi_qsa_merge_f32(
         }
     }
     dst[tid] = (denom > 0.0f) ? (acc / denom) : 0.0f;
+}
+
+// Widen a causal chunk's BF16 output into F32 `[rows, elems / rows]`, zeroing inactive rows. A
+// chunk the sparse launch served has an empty header and is left alone.
+__global__ void fi_qsa_finish_causal(
+    float4* __restrict__ out,
+    const uint2* __restrict__ causal,
+    const int32_t* __restrict__ causal_header,
+    int rows,
+    int row_elems) {
+    const int count = causal_header[0];
+    const int quads = row_elems / 4;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (count <= 0 || idx >= static_cast<int64_t>(rows) * quads) {
+        return;
+    }
+    if (idx >= static_cast<int64_t>(count) * quads) {
+        out[idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+    const uint2 v = causal[idx];
+    out[idx] = make_float4(__uint_as_float(v.x << 16), __uint_as_float(v.x & 0xffff0000u),
+                           __uint_as_float(v.y << 16), __uint_as_float(v.y & 0xffff0000u));
 }
 
 }  // extern "C"

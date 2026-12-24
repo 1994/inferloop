@@ -3,7 +3,7 @@ use super::fatbin::{LoadedFatbin, MIN_SM75, MIN_SM80, embedded};
 use super::runtime::{Argument, Function, LaunchSpec};
 use crate::contract::attention::KvBuffers;
 use crate::contract::buffer::{Bf16, Buffer, FloatBuffer, Width};
-use crate::contract::catalog::QSA_HEAD_DIM;
+use crate::contract::catalog::{FLASHINFER_HEADER_WORDS, QSA_HEAD_DIM};
 use crate::contract::draft::DraftWalk;
 use crate::contract::kernels::{
     CONV_HISTORY, ConvBf16Buffers, ConvBuffers, DELTA_STAGED_INPUTS, PoolDeltaBf16Buffers,
@@ -35,6 +35,14 @@ const QSA_SMEM_BF16_BYTES: u32 = 75_264;
 const QSA_TILE_TOKENS_FP8: usize = 64;
 const QSA_TILE_TOKENS_BF16: usize = 32;
 const QSA_PARAMS_BYTES: usize = 240;
+/// Shared memory, query tile and block shape of the paged causal prefill at head dim 256.
+const QSA_CAUSAL_SMEM_BYTES: u32 = 65_536;
+const QSA_CAUSAL_TILE_Q: usize = 64;
+const QSA_CAUSAL_THREADS: (u32, u32, u32) = (32, 4, 1);
+/// Tokens per KV page the causal prefill is compiled for.
+const QSA_CAUSAL_PAGE: usize = 32;
+/// Window argument of a launch without a sliding window.
+const QSA_NO_WINDOW: i32 = -1;
 const QSA_FP8_SYMBOL: &str = "_ZN10flashinfer16qsa_sparse_paged26SparsePagedAttentionKernelILNS0_8KvFormatE1EEEvNS0_6ParamsE";
 const QSA_BF16_SYMBOL: &str = "_ZN10flashinfer16qsa_sparse_paged26SparsePagedAttentionKernelILNS0_8KvFormatE2EEEvNS0_6ParamsE";
 /// Threads per block for elementwise launches.
@@ -44,11 +52,11 @@ const WARP: u32 = 32;
 /// Maximum reduction block width (32 warps).
 const MAX_ROW_THREADS: u32 = 1024;
 /// Vector lane width for `float4` elementwise stream-residual kernels.
-const VEC4: usize = 4;
+pub(super) const VEC4: usize = 4;
 /// Four-element groups each row norm thread holds (`HC_NORM_QUADS` in `hc.cuh`).
 const ROW_NORM_QUADS: usize = 2;
 /// Every entry point of `hyper-ops`.
-const ENTRIES: [&str; 55] = [
+const ENTRIES: [&str; 57] = [
     "hc_scale_const",
     "hc_scale_const_bf16",
     "hc_stream_broadcast",
@@ -79,6 +87,8 @@ const ENTRIES: [&str; 55] = [
     "ple_dilated_conv_boundary_bf16",
     "ple_dilated_conv_prefill",
     "ple_dilated_conv_prefill_bf16",
+    "ple_dilated_conv_commit",
+    "ple_dilated_conv_commit_bf16",
     "ple_gather_fp8",
     "ple_gather_bf16",
     "ple_gather_f16",
@@ -161,6 +171,9 @@ struct QsaEntries {
     fp8: Arc<Function>,
     bf16: Arc<Function>,
     merge: Arc<Function>,
+    finish_causal: Arc<Function>,
+    /// `FlashInfer`'s paged causal prefill, for chunks whose rows select their whole prefix.
+    causal: Arc<Function>,
     multiprocessors: usize,
 }
 
@@ -168,11 +181,23 @@ fn load_qsa_module(ordinal: usize) -> Result<Option<Arc<QsaEntries>>> {
     let Some(module) = LoadedFatbin::load(ordinal, "flashinfer-qsa", MIN_SM80, QSA_FATBIN)? else {
         return Ok(None);
     };
+    let Some(prefill) = LoadedFatbin::load(
+        ordinal,
+        "flashinfer-prefill",
+        MIN_SM80,
+        embedded::FLASHINFER_PREFILL,
+    )?
+    else {
+        return Ok(None);
+    };
     Ok(Some(Arc::new(QsaEntries {
         prepare: module.function("fi_qsa_prepare_input")?,
         fp8: module.function_with_shared_memory(QSA_FP8_SYMBOL, QSA_SMEM_FP8_BYTES)?,
         bf16: module.function_with_shared_memory(QSA_BF16_SYMBOL, QSA_SMEM_BF16_BYTES)?,
         merge: module.function("fi_qsa_merge_f32")?,
+        finish_causal: module.function("fi_qsa_finish_causal")?,
+        causal: prefill
+            .function_with_shared_memory("fi_prefill_paged_bf16_d256", QSA_CAUSAL_SMEM_BYTES)?,
         multiprocessors: module.multiprocessors(),
     })))
 }
@@ -594,15 +619,19 @@ impl StreamResidualOps for FatbinStreamResidual {
         recording.retain_float(x);
         recording.retain(weight);
         recording.retain_float(gate);
-        let threads = if head_dim.is_multiple_of(VEC4) {
-            row_threads(head_dim / VEC4)
+        let quads = head_dim.div_ceil(VEC4);
+        let (heads_per_block, threads) = if !head_dim.is_multiple_of(VEC4) {
+            (1, row_threads(head_dim))
+        } else if quads <= WARP as usize {
+            // One warp normalizes a head, so a block takes as many heads as it has warps.
+            ((THREADS / WARP) as usize, THREADS)
         } else {
-            row_threads(head_dim)
+            (1, row_threads(quads))
         };
         self.record(
             recording,
             entry,
-            grid(rows * heads, 1)?,
+            grid(rows * heads, heads_per_block)?,
             threads,
             vec![
                 Argument::Address(out.address()),
@@ -837,7 +866,8 @@ fn validate_qsa_plan(
         && (qsa.topk_tokens < plan.top_blocks * plan.compress_ratio + plan.compress_ratio
             || qsa.q_bf16.len() < q_len
             || qsa.indices.len() < plan.rows * (qsa.topk_tokens + 1)
-            || qsa.token_to_req.len() < plan.rows)
+            || qsa.token_to_req.len() < plan.rows
+            || qsa.causal_header.len() < FLASHINFER_HEADER_WORDS)
     {
         return Err(Error::invalid("FlashInfer QSA scratch lengths disagree"));
     }
@@ -882,6 +912,7 @@ fn retain_qsa_buffers(recording: &Recording<'_>, buffers: &SparseAttentionBuffer
         recording.retain(qsa.q_bf16);
         recording.retain(qsa.indices);
         recording.retain(qsa.token_to_req);
+        recording.retain(qsa.causal_header);
         recording.retain(qsa.partial_out);
         recording.retain(qsa.partial_lse);
     }
@@ -1092,6 +1123,12 @@ fn record_flashinfer_qsa(
     if !qsa.holds(&plan, num_splits) {
         return Err(Error::invalid("FlashInfer QSA partials are too small"));
     }
+    let causal = serves_causal(plan, buffers);
+    let causal_header = if causal {
+        qsa.causal_header.address()
+    } else {
+        0
+    };
     LaunchSpec::new(
         Arc::clone(&entries.prepare),
         (u32_of(plan.rows)?, 1, 1),
@@ -1100,6 +1137,7 @@ fn record_flashinfer_qsa(
             Argument::buffer(qsa.q_bf16),
             Argument::buffer(qsa.indices),
             Argument::buffer(qsa.token_to_req),
+            Argument::Address(causal_header),
             Argument::buffer(buffers.query),
             Argument::buffer(buffers.selected_blocks),
             Argument::buffer(buffers.selected_counts),
@@ -1140,10 +1178,78 @@ fn record_flashinfer_qsa(
             Argument::buffer(qsa.partial_out),
             Argument::buffer(qsa.partial_lse),
             Argument::buffer(buffers.metadata),
+            Argument::Address(causal_header),
             Argument::I32(idx(plan.rule)?),
             Argument::I32(idx(plan.rows)?),
             Argument::I32(idx(plan.query_heads)?),
             Argument::I32(idx(num_splits)?),
+        ],
+    )
+    .record(recording, Vec::new())?;
+    if causal {
+        record_causal_qsa(recording, plan, buffers, qsa, cache_rows, entries)?;
+    }
+    Ok(())
+}
+
+/// Whether a step also records the causal launch: a contiguous chunk over a BF16 cache without a
+/// window. The chunk's metadata then picks the causal or the sparse launch at run time.
+fn serves_causal(plan: SparseAttentionPlan, buffers: &SparseAttentionBuffers<'_>) -> bool {
+    plan.rule != 0
+        && plan.window == 0
+        && plan.kv_block == QSA_CAUSAL_PAGE
+        && matches!(buffers.cache.buffers, KvBuffers::Bf16 { .. })
+        && buffers
+            .cache
+            .scales
+            .iter()
+            .all(|scale| scale.to_bits() == 1.0f32.to_bits())
+}
+
+/// Attend a chunk whose rows select their whole prefix as causal attention, whose query tiles
+/// share their K/V reads. The output stages in the sparse partials, idle for such a chunk.
+fn record_causal_qsa(
+    recording: &Recording<'_>,
+    plan: SparseAttentionPlan,
+    buffers: &SparseAttentionBuffers<'_>,
+    qsa: &SparseQsaScratch<'_>,
+    cache_rows: usize,
+    entries: &QsaEntries,
+) -> Result<()> {
+    let u32_of = |v: usize| u32::try_from(v).map_err(|_| Error::invalid("qsa grid overflow"));
+    let [keys, values] = buffers.cache.buffers.addresses();
+    let tiles = (plan.rows * (plan.query_heads / plan.kv_heads)).div_ceil(QSA_CAUSAL_TILE_Q);
+    LaunchSpec::new(
+        Arc::clone(&entries.causal),
+        (u32_of(tiles)?, 1, u32_of(plan.kv_heads)?),
+        QSA_CAUSAL_THREADS,
+        vec![
+            Argument::buffer(qsa.q_bf16),
+            Argument::Address(keys),
+            Argument::Address(values),
+            Argument::buffer(buffers.table),
+            Argument::buffer(qsa.partial_out),
+            Argument::buffer(qsa.causal_header),
+            Argument::U32(u32_of(cache_rows)?),
+            Argument::I32(idx(plan.query_heads)?),
+            Argument::I32(idx(plan.kv_heads)?),
+            Argument::I32(QSA_NO_WINDOW),
+            Argument::F32(plan.attn_scale),
+        ],
+    )
+    .with_shared_mem(QSA_CAUSAL_SMEM_BYTES)
+    .record(recording, Vec::new())?;
+    let row_elems = plan.query_heads * plan.head_dim;
+    LaunchSpec::new(
+        Arc::clone(&entries.finish_causal),
+        (grid(plan.rows * row_elems / VEC4, THREADS as usize)?, 1, 1),
+        (THREADS, 1, 1),
+        vec![
+            Argument::buffer(buffers.out),
+            Argument::buffer(qsa.partial_out),
+            Argument::buffer(qsa.causal_header),
+            Argument::I32(idx(plan.rows)?),
+            Argument::I32(idx(row_elems)?),
         ],
     )
     .record(recording, Vec::new())

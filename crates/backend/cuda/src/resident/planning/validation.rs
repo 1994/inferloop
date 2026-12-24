@@ -4,9 +4,9 @@ use crate::resident::moe;
 use crate::resident::recurrent_lowering::Recurrence;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
-    GATED_UPDATE_OPERANDS, MAX_DEPTH_SOURCES, MAX_EXPERTS, MAX_EXTENT, MAX_HEAD_DIM,
-    MAX_PLE_CONV_HISTORY, MAX_UNIT_NORM_SOURCES, QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM,
-    QSA_MAX_TOP_BLOCKS, SHORT_CONV_TAPS,
+    DilatedConvPlan, GATED_UPDATE_OPERANDS, MAX_DEPTH_SOURCES, MAX_EXPERTS, MAX_EXTENT,
+    MAX_HEAD_DIM, MAX_UNIT_NORM_SOURCES, QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM, QSA_MAX_TOP_BLOCKS,
+    SHORT_CONV_TAPS,
 };
 use infer_ir::{DataflowGraph, RouteScoring, TensorNode, TensorOp, TensorStorage};
 use std::collections::BTreeMap;
@@ -114,13 +114,15 @@ pub(in crate::resident) fn check_kernel_geometry(op: &TensorOp) -> Result<()> {
             channels,
             kernel,
             dilation,
-        } if channels == 0
-            || kernel < 2
-            || dilation == 0
-            || (kernel - 1) * dilation > MAX_PLE_CONV_HISTORY =>
+        } if !(DilatedConvPlan {
+            channels,
+            kernel,
+            dilation,
+        })
+        .fits_prefill() =>
         {
             Err(Error::unsupported(format!(
-                "CUDA dilated convolution history must be in 1..={MAX_PLE_CONV_HISTORY}"
+                "CUDA dilated convolution of {channels} channels, kernel {kernel}, dilation {dilation}"
             )))
         }
         TensorOp::Conv { .. } | TensorOp::Delta { .. } => {

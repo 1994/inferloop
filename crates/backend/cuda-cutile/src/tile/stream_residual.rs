@@ -50,8 +50,10 @@ const WARP: u32 = 32;
 const MAX_ROW_THREADS: u32 = 1024;
 /// Vector lane width for `float4` elementwise stream-residual kernels.
 const VEC4: usize = 4;
+/// The null length header with which the shared QSA kernels attend every chunk sparsely.
+const NO_CAUSAL_HEADER: Argument = Argument::Address(0);
 /// Every entry point of `hyper-ops`.
-const ENTRIES: [&str; 33] = [
+const ENTRIES: [&str; 34] = [
     "hc_scale_const",
     "hc_stream_broadcast",
     "hc_grouped_rms_norm",
@@ -65,6 +67,7 @@ const ENTRIES: [&str; 33] = [
     "ple_gate",
     "ple_dilated_conv_lanes",
     "ple_dilated_conv_prefill",
+    "ple_dilated_conv_commit",
     "ple_gather_fp8",
     "ple_gather_bf16",
     "ple_gather_f16",
@@ -1037,6 +1040,7 @@ fn record_flashinfer_qsa(
                 Argument::buffer(qsa.q_bf16),
                 Argument::buffer(qsa.indices),
                 Argument::buffer(qsa.token_to_req),
+                NO_CAUSAL_HEADER,
                 Argument::buffer(buffers.query),
                 Argument::buffer(buffers.selected_blocks),
                 Argument::buffer(buffers.selected_counts),
@@ -1083,6 +1087,7 @@ fn record_flashinfer_qsa(
                 Argument::buffer(qsa.partial_out),
                 Argument::buffer(qsa.partial_lse),
                 Argument::buffer(buffers.metadata),
+                NO_CAUSAL_HEADER,
                 Argument::I32(idx(plan.rule)?),
                 Argument::I32(idx(plan.rows)?),
                 Argument::I32(idx(plan.query_heads)?),

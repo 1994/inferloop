@@ -9,6 +9,7 @@ namespace rec_ops {
 inline constexpr int WARP_SIZE = 32;
 inline constexpr int CONV_BLOCK = 128;
 inline constexpr int CONV_TAPS = 4;
+inline constexpr int CONV_FWD_ROWS = 8;
 inline constexpr int MAX_K_CHUNKS = 16;  // Up to dim = 512 per warp.
 inline constexpr int MAX_CHUNK = 64;
 inline constexpr int CHUNK_PREPARE_WARPS = 4;

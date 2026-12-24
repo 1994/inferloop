@@ -351,6 +351,7 @@ fn ple_operators_match_the_scalar_reference() {
         let prompt = vec![0, i32::try_from(ROWS).expect("rows"), 0, 0];
         let metadata = bench.device.upload(prompt).expect("metadata");
         let convolved = bench.zeros(ROWS * channels);
+        let continued = bench.zeros(ROWS * channels);
         bench.run(|recording, kernels| {
             kernels.ple.ple_gate(
                 recording,
@@ -363,6 +364,16 @@ fn ple_operators_match_the_scalar_reference() {
             kernels.ple.ple_dilated_conv_prefill(
                 recording,
                 convolved.buffer(),
+                state.buffer(),
+                d_x.buffer(),
+                d_weight.buffer(),
+                metadata.buffer(),
+                PLAN,
+            )?;
+            // The same rows again, now behind the history the first chunk committed.
+            kernels.ple.ple_dilated_conv_prefill(
+                recording,
+                continued.buffer(),
                 state.buffer(),
                 d_x.buffer(),
                 d_weight.buffer(),
@@ -386,20 +397,24 @@ fn ple_operators_match_the_scalar_reference() {
             })
             .collect();
         bench.check(&gated, &expected, "ple gate");
-        let expected: Vec<f32> = (0..ROWS * channels)
+        let twice: Vec<f32> = x.iter().chain(&x).copied().collect();
+        let expected: Vec<f32> = (0..twice.len())
             .map(|i| {
                 let (row, channel) = (i / channels, i % channels);
                 let sum = (0..PLAN.kernel)
                     .filter_map(|tap| {
                         let back = (PLAN.kernel - 1 - tap) * PLAN.dilation;
                         let source = row.checked_sub(back)?;
-                        Some(x[source * channels + channel] * weight[channel * PLAN.kernel + tap])
+                        let value = twice[source * channels + channel];
+                        Some(value * weight[channel * PLAN.kernel + tap])
                     })
                     .sum();
                 silu(sum)
             })
             .collect();
-        bench.check(&convolved, &expected, "dilated convolution");
+        let (first, second) = expected.split_at(x.len());
+        bench.check(&convolved, first, "dilated convolution");
+        bench.check(&continued, second, "continued dilated convolution");
     });
 }
 

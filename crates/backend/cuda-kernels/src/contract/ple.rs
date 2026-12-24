@@ -6,6 +6,12 @@ use infer_core::{Error, Result};
 
 /// Maximum PLE dilated convolution history length supported by the device kernel.
 pub const MAX_PLE_CONV_HISTORY: usize = 24;
+/// Most taps the prompt convolution holds in registers (`MAX_PLE_TAPS` in `ple.cuh`).
+const MAX_PLE_TAPS: usize = 8;
+/// Channels one thread of the prompt convolution covers.
+pub const PLE_CHANNEL_WORD: usize = 4;
+/// Rows one thread of the prompt convolution covers (`PLE_CONV_ROWS` in `ple.cuh`).
+pub const PLE_CONV_ROWS: usize = 8;
 
 /// Geometry of a dilated depthwise 1-D convolution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,6 +19,20 @@ pub struct DilatedConvPlan {
     pub channels: usize,
     pub kernel: usize,
     pub dilation: usize,
+}
+
+impl DilatedConvPlan {
+    /// Whether the prompt kernels address this geometry: they load channels four at a time,
+    /// hold one tap per register and keep a bounded history.
+    #[must_use]
+    pub const fn fits_prefill(&self) -> bool {
+        self.channels > 0
+            && self.channels.is_multiple_of(PLE_CHANNEL_WORD)
+            && self.kernel >= 2
+            && self.kernel <= MAX_PLE_TAPS
+            && self.dilation > 0
+            && self.dilation <= MAX_PLE_CONV_HISTORY / (self.kernel - 1)
+    }
 }
 
 /// Raw storage encoding of a VRAM-resident PLE embedding table.

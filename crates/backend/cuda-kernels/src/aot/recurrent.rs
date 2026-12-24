@@ -29,10 +29,16 @@ const RECURRENT_CHUNK_FATBIN: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/recurrent-chunk.fatbin"));
 const CONV_TAPS: usize = 4;
 const CONV_THREADS: u32 = 128;
+/// Rows one thread of the prompt convolution covers (`CONV_FWD_ROWS` in `state_io.cuh`).
+const CONV_FWD_ROWS: usize = 8;
+/// Channels one thread of the prompt convolution covers.
+const CONV_FWD_CHANNELS: usize = 4;
 const WARP_THREADS: u32 = 32;
 const CHUNK_PREPARE_THREADS: u32 = 128;
 /// BF16 columns the chunk kernels load at once; `dim` is a multiple.
 const CHUNK_WORD: usize = 8;
+/// Alignment of the sixteen-byte loads the chunk kernels read their rows with.
+const CHUNK_LOAD_ALIGN: u64 = 16;
 const CHUNK_SCAN_WARPS: usize = 8;
 const CHUNK_SCAN_THREADS: u32 = 256;
 /// Value-head dimension specialized by the BF16 tensor-core chunk scan kernel.
@@ -241,6 +247,20 @@ pub struct FatbinRecurrent {
     ordinal: usize,
 }
 
+/// Blocks of the prompt convolution over `lanes` rows of `channels`.
+fn conv_forward_grid(lanes: usize, channels: usize) -> Result<(u32, u32, u32)> {
+    if !channels.is_multiple_of(CONV_FWD_CHANNELS) {
+        return Err(Error::invalid(
+            "prompt convolution channels must be a multiple of four",
+        ));
+    }
+    Ok((
+        u32_of(lanes.div_ceil(CONV_FWD_ROWS))?,
+        u32_of((channels / CONV_FWD_CHANNELS).div_ceil(CONV_THREADS as usize))?,
+        1,
+    ))
+}
+
 impl FatbinRecurrent {
     /// Build the recurrent family wrapper for `ordinal`.
     #[must_use]
@@ -370,7 +390,7 @@ impl FatbinRecurrent {
         record_3d(
             recording,
             &fwd,
-            (u32_of(lanes)?, c_blocks, 1),
+            conv_forward_grid(lanes, channels)?,
             CONV_THREADS,
             false,
             vec![
@@ -1663,7 +1683,7 @@ impl FatbinRecurrent {
         record_3d(
             recording,
             &fwd,
-            (u32_of(lanes)?, c_blocks, 1),
+            conv_forward_grid(lanes, channels)?,
             CONV_THREADS,
             false,
             vec![
@@ -1767,6 +1787,12 @@ impl FatbinRecurrent {
         let _ = keys.require("chunk keys", kh * lanes * dim)?;
         let _ = u.require("chunk u", vh * lanes * dim)?;
         let _ = w.require("chunk w", vh * lanes * dim)?;
+        if [queries.address(), keys.address(), qkv.address()]
+            .iter()
+            .any(|address| !address.is_multiple_of(CHUNK_LOAD_ALIGN))
+        {
+            return Err(Error::invalid("chunked recurrent operands are misaligned"));
+        }
         let _ = p.require("chunk p", vh * lanes * chunk)?;
         let _ = cumulative.require("chunk cumulative", vh * lanes)?;
         let _ = qkv.require("chunk qkv", lanes * (2 * kh + vh) * dim)?;
