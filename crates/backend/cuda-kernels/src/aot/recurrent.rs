@@ -1787,9 +1787,15 @@ impl FatbinRecurrent {
         let _ = keys.require("chunk keys", kh * lanes * dim)?;
         let _ = u.require("chunk u", vh * lanes * dim)?;
         let _ = w.require("chunk w", vh * lanes * dim)?;
-        if [queries.address(), keys.address(), qkv.address()]
-            .iter()
-            .any(|address| !address.is_multiple_of(CHUNK_LOAD_ALIGN))
+        if [
+            queries.address(),
+            keys.address(),
+            qkv.address(),
+            w.address(),
+            p.address(),
+        ]
+        .iter()
+        .any(|address| !address.is_multiple_of(CHUNK_LOAD_ALIGN))
         {
             return Err(Error::invalid("chunked recurrent operands are misaligned"));
         }
