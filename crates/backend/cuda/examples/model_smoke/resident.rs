@@ -3,7 +3,7 @@ use super::Model;
 use infer_backend_cuda::diagnostics::GraphProfileScope;
 use infer_backend_cuda::loading::load_kv_scales;
 use infer_backend_cuda::resident::{
-    ActivationDtype, DeviceProgram, FusionWeights, NarrowElement, ProgramWeights,
+    ActivationDtype, DeviceProgram, FusionWeights, NarrowElement, ProgramWeights, PromptBoundary,
     PromptScratchRegistry,
 };
 use infer_backend_cuda::strategy::default_tiling;
@@ -44,6 +44,7 @@ pub fn prepare(
         batch_width: model.verify_width,
         prefill_width: model.prefill_width,
         narrow_prefill_width: 0,
+        prompt_boundary: PromptBoundary::SplitsReplay,
         attention_profile: infer_backend_cuda::AttentionProfile::Canonical,
         recurrent_profile: infer_backend_cuda::RecurrentProfile::F32,
         activation_dtype: ActivationDtype::F32,

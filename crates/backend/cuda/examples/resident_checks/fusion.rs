@@ -7,7 +7,9 @@ use infer_backend_cuda::tuning::{TuningStore, table_path_from};
 use infer_backend_cuda::{
     device::CudaDevice,
     mlp::ProjectionWeight,
-    resident::{DeviceProgram, FusionWeights, ProgramWeights, PromptScratchRegistry},
+    resident::{
+        DeviceProgram, FusionWeights, ProgramWeights, PromptBoundary, PromptScratchRegistry,
+    },
 };
 use infer_core::{Error, OpId, Result, TensorId};
 use infer_cuda_kernels::runtime::bf16;
@@ -112,6 +114,7 @@ fn weights(device: &CudaDevice, d: usize, id: TensorId) -> Result<ProgramWeights
         batch_width: 0,
         prefill_width: 1,
         narrow_prefill_width: 0,
+        prompt_boundary: PromptBoundary::SplitsReplay,
         attention_profile: infer_backend_cuda::AttentionProfile::Canonical,
         recurrent_profile: infer_backend_cuda::RecurrentProfile::F32,
         activation_dtype: ActivationDtype::F32,
