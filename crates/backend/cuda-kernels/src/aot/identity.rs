@@ -6,7 +6,7 @@
 //! against other kernel binaries never matches, while a change to an unrelated fatbin keeps it.
 //! Without `fatbin`, each reports unsupported.
 use super::runtime::{DType, Device};
-use crate::contract::{Fp4ScalePlan, GEMM_RANK, GreedyPlan, RECURRENT_RANK};
+use crate::contract::{GEMM_RANK, GreedyPlan, RECURRENT_RANK};
 use infer_core::{Error, Result};
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 use sha2::{Digest, Sha256};
@@ -338,24 +338,5 @@ pub fn greedy_reductions(_device: &Device, plan: &GreedyPlan) -> Result<String> 
     {
         let _ = plan;
         unsupported("greedy_reductions")
-    }
-}
-
-/// The FP4 scale swizzle a vendor FP4 GEMM consumes, into an `out_len`-byte destination.
-/// # Errors
-/// Fails when `fatbin` is unavailable on this build.
-pub fn fp4_scale_swizzle(_device: &Device, plan: &Fp4ScalePlan, out_len: usize) -> Result<String> {
-    #[cfg(all(feature = "fatbin", target_os = "linux"))]
-    {
-        let binaries = binaries(PROJECTION)?;
-        Ok(format!(
-            "{binaries}:fp4_scale_swizzle:{}:{}:{}:{out_len}",
-            plan.rows, plan.outputs, plan.columns
-        ))
-    }
-    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
-    {
-        let _ = (plan, out_len);
-        unsupported("fp4_scale_swizzle")
     }
 }

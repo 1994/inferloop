@@ -766,30 +766,3 @@ pub fn greedy_reductions(device: &Device, plan: &GreedyPlan) -> Result<String> {
         .map_err(backend_error)?;
     Ok(format!("{first}:{second}"))
 }
-
-/// The FP4 scale swizzle a vendor FP4 GEMM consumes, into an `out_len`-byte destination.
-/// # Errors
-/// Reports a plan that does not tile, or a failed lowering.
-pub fn fp4_scale_swizzle(device: &Device, plan: &Fp4ScalePlan, out_len: usize) -> Result<String> {
-    let stream = device.stream();
-    let launch = swizzle(plan)?;
-    let mut out = api::meta::<f8e4m3fn>(&[out_len / launch.row, launch.row])
-        .sync_on(stream)
-        .map_err(backend_error)?;
-    let weight = api::meta::<f8e4m3fn>(&[plan.outputs, launch.groups])
-        .sync_on(stream)
-        .map_err(backend_error)?;
-    let input = api::meta::<f8e4m3fn>(&[plan.rows, launch.groups])
-        .sync_on(stream)
-        .map_err(backend_error)?;
-    entries::pack_pair(
-        (&mut out).partition_prefix([1, BLOCK_BYTES]),
-        &weight,
-        &input,
-    )
-    .generics(launch.generics)
-    .grid(launch.grid)
-    .specialize_on(stream)
-    .and_then(|specialization| identities::resolve(&specialization))
-    .map_err(backend_error)
-}

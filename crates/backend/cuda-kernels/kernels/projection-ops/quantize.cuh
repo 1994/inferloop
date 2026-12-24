@@ -53,6 +53,40 @@ extern "C" __global__ void proj_quantize_swiglu(
     );
 }
 
+// `proj_quantize_swiglu` over BF16 factors. A block walks one row in steps of its own width, so a
+// thread quantizes `columns_per_block / blockDim.x` values.
+extern "C" __global__ void proj_quantize_swiglu_bf16(
+    uint8_t* codes,
+    uint8_t* scales,
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* up,
+    float input_global,
+    int rows,
+    int cols,
+    int columns_per_block
+) {
+    const int row = blockIdx.y;
+    const int groups = cols / FP4_GROUP;
+    const int lane = threadIdx.x & (WARP_SIZE - 1);
+    const size_t row_base = static_cast<size_t>(row) * cols;
+    const size_t row_base_code = static_cast<size_t>(row) * (cols / 2);
+    const size_t row_base_scale = static_cast<size_t>(row) * groups;
+    const int first = blockIdx.x * columns_per_block;
+    for (int step = 0; step < columns_per_block; step += blockDim.x) {
+        const int col = first + step + threadIdx.x;
+        const bool valid = row < rows && col < cols;
+        float val = 0.0f;
+        if (valid) {
+            const float g = __bfloat162float(gate[row_base + col]);
+            val = (g / (1.0f + expf(-g))) * __bfloat162float(up[row_base + col]);
+        }
+        quantize_fp4_group_lane(
+            val, input_global, lane, valid, codes, scales, row_base_code, row_base_scale,
+            col / FP4_GROUP
+        );
+    }
+}
+
 extern "C" __global__ void proj_quantize_fp8_row(
     uint8_t* codes,
     float* scales,

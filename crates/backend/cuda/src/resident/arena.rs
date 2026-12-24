@@ -1,14 +1,11 @@
 use crate::AttentionProfile;
 use crate::constants::CONV_KERNEL_SIZE;
 use crate::constants::F32_BYTES;
-use crate::constants::NVFP4_GROUP_SIZE;
 use crate::device::CudaDevice;
-use crate::device::vendor_fp8::nvfp4::SCALE_ROWS;
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::bf16;
-use crate::kernel_source::runtime::f8e4m3fn;
 use infer_core::{Error, Result, TensorId};
-use infer_cuda_kernels::contract::{Bf16, Buffer, Fp8};
+use infer_cuda_kernels::contract::{Bf16, Buffer};
 use infer_ir::{DataflowGraph, TensorOp};
 use std::collections::BTreeMap;
 use std::mem::size_of;
@@ -906,50 +903,5 @@ impl Slot {
             offset: self.offset,
             len: self.len,
         }
-    }
-}
-
-/// Float and byte views of an unused fused FP4 product, both holding the arena's memory: the
-/// probe writes the floats, then scale packing reuses the bytes, ordered on the owning stream.
-pub(super) struct Fp4Scratch {
-    floats: Allocation<f32>,
-    bytes: Allocation<f8e4m3fn>,
-}
-
-impl Fp4Scratch {
-    /// The product as `[rows, columns]` floats.
-    pub(super) fn floats(&self) -> Buffer<'_, f32> {
-        self.floats.operand()
-    }
-
-    /// The product's bytes, `[rows / 2, groups * 128]` rows of the FP4 scale layout.
-    pub(super) fn bytes(&self) -> Buffer<'_, Fp8> {
-        self.bytes.operand()
-    }
-
-    /// Views of arena slot `slot` as a `[rows, columns]` product; `None` when the product's
-    /// geometry does not fit the FP4 scale layout.
-    /// # Errors
-    /// Rejects an unknown slot and overflowing geometry.
-    pub(super) fn new(
-        arena: &ActivationArena,
-        slot: usize,
-        rows: usize,
-        columns: usize,
-    ) -> Result<Option<Self>> {
-        let elements = rows
-            .checked_mul(columns)
-            .ok_or_else(|| Error::invalid("FP4 product overflow"))?;
-        if rows == 0
-            || columns == 0
-            || !rows.is_multiple_of(SCALE_ROWS)
-            || !columns.is_multiple_of(NVFP4_GROUP_SIZE)
-            || arena.buffer(slot)?.len() != elements
-        {
-            return Ok(None);
-        }
-        let floats = arena.memory(slot)?.allocation()?;
-        let bytes = floats.reinterpret()?;
-        Ok(Some(Self { floats, bytes }))
     }
 }

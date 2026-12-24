@@ -10,7 +10,6 @@ mod jit_identity;
 pub(crate) mod legacy_gemv;
 pub(crate) mod measure;
 pub(crate) mod memory;
-pub mod nvfp4_lt;
 pub mod pool_dense;
 pub(crate) mod prefill;
 pub mod preparation;
@@ -31,10 +30,7 @@ pub use store::{
 };
 
 pub(crate) use legacy_gemv::select_tiling;
-pub(crate) use measure::{
-    MAX_REPS, MIN_CONFIRM_SPEEDUP, MIN_REPS, REP_MS, WARMUP_MS, measure_canary, measure_graphs,
-    median,
-};
+pub(crate) use measure::{MAX_REPS, MIN_CONFIRM_SPEEDUP, MIN_REPS, REP_MS, WARMUP_MS, median};
 pub(crate) use store::{TilingSource, resolve_table, update_table};
 
 #[cfg(test)]

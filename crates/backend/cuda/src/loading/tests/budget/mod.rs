@@ -153,6 +153,13 @@ fn admission_charges_shared_projection_geometry_once() -> Result<()> {
         projection_workspace(&graph, &weights, ProgramGeometry::new(&weights, false))?,
         (128 / 2 + 128 / 16) * (1 + 32)
     );
+    // The BF16 profile runs NVFP4 projections on cuBLASLt, whose tiled scales pad 256 output rows
+    // and 32 prompt rows to whole 128-row tiles of 128 / 16 groups. One pair serves every layer.
+    weights.attention_profile = crate::AttentionProfile::Bf16;
+    assert_eq!(
+        projection_workspace(&graph, &weights, ProgramGeometry::new(&weights, false))?,
+        (128 / 2 + 128 / 16) * (1 + 32) + (256 + 128) * (128 / 16)
+    );
     Ok(())
 }
 

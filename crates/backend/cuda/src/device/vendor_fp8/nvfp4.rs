@@ -1,703 +1,373 @@
-//! Zero-workspace FP4 Lt candidates for sole-consumer fused-down scratch.
-//! Shape decisions and full-output exact proofs are made before graph capture.
+//! cuBLASLt NVFP4 projections, the default wherever the library offers an algorithm.
+//!
+//! [`Support::prepare`] asks the library for one before capture; [`Support::record`] launches only
+//! shapes that have been prepared, so a capture never queries the library.
+use super::{A_SCALE_MODE, A_SCALE_POINTER, B_SCALE_MODE, B_SCALE_POINTER};
 use super::{
     ALIGNMENT, COMPUTE_F32, Context, Descriptors, GEMM_RANK, MATRIX_LAYOUTS, OP_N, OP_T, Prepared,
     Shape, TRANSA, TRANSB, TYPE_F32, error, heuristic_candidates, owners, same_context, set,
     status,
 };
-use super::{LibraryIdentity, algorithm_config};
 use crate::constants::NVFP4_GROUP_SIZE;
-use crate::kernel_source::identity;
-use crate::kernel_source::runtime::{Allocation, Graph};
-use crate::kernel_source::runtime::{f4e2m1fnx2, f8e4m3fn};
 use crate::mlp::ProjectionWeight;
-use crate::resident::buffers::RowMajor;
-use crate::tuning::nvfp4_lt as cache;
-use crate::tuning::projection_budget::ProjectionKind;
-use crate::tuning::resident_gemm::{self, GemmConfig, ResidentTuningSession};
-use infer_core::ErrorCode;
-use infer_core::Result;
+use infer_core::{Error, ErrorCode, Result};
 use infer_cuda_kernels::contract::{
-    Buffer, Foreign, Fp4Pair, Fp4ScalePlan, Fp8, Kernels, Owner, Recording,
+    Bf16, Buffer, Foreign, Fp4Pair, Fp4ScalePlan, Fp8, Kernels, Owner, Recording,
 };
-#[cfg(test)]
-use std::{
-    cell::Cell,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use infer_ir::DType;
 use std::{collections::BTreeMap, ffi::c_void, ptr::null_mut, sync::Arc};
-mod memo;
-mod timing;
-pub use memo::ModelCache;
+
+/// CUDA 13 `library_types.h`: BF16.
+const TYPE_BF16: i32 = 14;
 /// CUDA 13 `library_types.h`: packed E2M1 pairs.
 const TYPE_FP4: i32 = 33;
 /// CUDA 13 cublasLt.h: one UE4M3 scale per sixteen elements.
 const VEC16_UE4M3: i32 = 1;
-/// SDK descriptor attribute for the A scale device pointer.
-const A_SCALE_POINTER: i32 = 17;
-/// SDK descriptor attribute for the B scale device pointer.
-const B_SCALE_POINTER: i32 = 18;
-/// SDK descriptor attribute for the A scale mode.
-const A_SCALE_MODE: i32 = 31;
-/// SDK descriptor attribute for the B scale mode.
-const B_SCALE_MODE: i32 = 32;
 /// Packed E2M1 values per stored byte.
 const CODES_PER_BYTE: usize = 2;
-/// Contiguous rows within one SDK scale block.
-pub const SCALE_ROWS: usize = 128;
-/// K groups within one SDK scale block.
-const SCALE_GROUPS: usize = 4;
-/// Device operands of one FP4 GEMM: activation codes and scales, weight codes and scales,
-/// output and scratch.
-const FP4_OPERANDS: usize = 6;
-type PlanKey = (Shape, u64);
-type ProofKey = (PlanKey, u64, u64, u32, u32);
-type WeightOwners = (Allocation<f4e2m1fnx2>, Allocation<f8e4m3fn>);
+/// Scale address the algorithm query sees. The query refuses a null one but never reads it; a
+/// launch sets the real addresses.
+const QUERY_SCALES: u64 = ALIGNMENT as u64;
+/// Byte alignment the library's plans assume of every operand, including the product.
+pub const PRODUCT_ALIGNMENT: usize = ALIGNMENT as usize;
 
-pub struct Operands<'a> {
-    pub(crate) weight: &'a ProjectionWeight,
-    pub(crate) scale: f32,
-    pub(crate) q: Buffer<'a, Fp4Pair>,
-    pub(crate) qs: Buffer<'a, Fp8>,
-    /// Bytes of the unused F32 product, which the scale swizzle overwrites.
-    pub(crate) scratch: Buffer<'a, Fp8>,
-    pub(crate) output: Buffer<'a, f32>,
+/// Element type a projection writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ProductType {
+    F32,
+    Bf16,
+}
+
+/// Row-major `[m, n]` destination of a projection.
+#[derive(Clone, Copy)]
+pub enum Product<'a> {
+    F32(Buffer<'a, f32>),
+    Bf16(Buffer<'a, Bf16>),
+}
+
+impl<'a> Product<'a> {
+    const fn kind(self) -> ProductType {
+        match self {
+            Self::F32(_) => ProductType::F32,
+            Self::Bf16(_) => ProductType::Bf16,
+        }
+    }
+
+    const fn address(self) -> u64 {
+        match self {
+            Self::F32(buffer) => buffer.address(),
+            Self::Bf16(buffer) => buffer.address(),
+        }
+    }
+
+    const fn len(self) -> usize {
+        match self {
+            Self::F32(buffer) => buffer.len(),
+            Self::Bf16(buffer) => buffer.len(),
+        }
+    }
+
+    const fn owner(self) -> Option<&'a Owner> {
+        match self {
+            Self::F32(buffer) => buffer.owner(),
+            Self::Bf16(buffer) => buffer.owner(),
+        }
+    }
+}
+
+/// `product[m, n] = input[m, k] x weight[n, k]^T` over FP4 codes and block scales.
+pub struct Gemm<'a> {
+    pub weight: &'a ProjectionWeight,
+    /// Global scale the activation codes were quantized with.
+    pub scale: f32,
+    pub codes: Buffer<'a, Fp4Pair>,
+    pub scales: Buffer<'a, Fp8>,
+    /// Holds both operands' tiled scales during the launch: [`tiled_bytes`].
+    pub tiles: Buffer<'a, Fp8>,
+    pub product: Product<'a>,
     /// `[m, n, k]`, with `k` counting FP4 codes.
-    pub(crate) extents: [usize; GEMM_RANK],
-}
-impl<'a> Operands<'a> {
-    /// The weight codes and scales with the weight's global scale; `None` for other encodings.
-    fn weights(&self) -> Option<(Buffer<'a, Fp4Pair>, Buffer<'a, Fp8>, f32)> {
-        let ProjectionWeight::Fp4(w, s, global) = self.weight else {
-            return None;
-        };
-        Some((w.allocation().operand(), s.allocation().operand(), *global))
-    }
-    fn shape(&self) -> Result<Option<Shape>> {
-        let Some((weight, scales, global)) = self.weights() else {
-            return Ok(None);
-        };
-        let [m, n, k] = self.extents;
-        if m == 0
-            || n == 0
-            || !m.is_multiple_of(SCALE_ROWS)
-            || !n.is_multiple_of(SCALE_ROWS)
-            || k == 0
-            || !k.is_multiple_of(NVFP4_GROUP_SIZE * SCALE_GROUPS)
-        {
-            return Ok(None);
-        }
-        let elements = |rows: usize, columns: usize| {
-            rows.checked_mul(columns)
-                .ok_or_else(|| error("FP4 extent overflow"))
-        };
-        let (half, groups) = (k / CODES_PER_BYTE, k / NVFP4_GROUP_SIZE);
-        // Both operands' swizzled scales fill the head of the product's bytes.
-        let packed = elements(m + n, groups)?;
-        if self.q.len() != elements(m, half)?
-            || self.qs.len() != elements(m, groups)?
-            || weight.len() != elements(n, half)?
-            || scales.len() != elements(n, groups)?
-            || self.output.len() != elements(m, n)?
-            || self.scratch.len() != elements(m / CODES_PER_BYTE, groups * SCALE_ROWS)?
-            || packed > self.scratch.len()
-            || !self.scale.is_finite()
-            || self.scale <= 0.0
-            || !global.is_finite()
-            || global <= 0.0
-            || !(1.0 / (self.scale * global)).is_finite()
-        {
-            return Ok(None);
-        }
-        let disjoint = self.scratch.disjoint(self.q)
-            && self.scratch.disjoint(self.qs)
-            && self.scratch.disjoint(weight)
-            && self.scratch.disjoint(scales)
-            && self.scratch.disjoint(self.output);
-        let aligned = self
-            .addresses()
-            .into_iter()
-            .flatten()
-            .all(|pointer| pointer.is_multiple_of(u64::from(ALIGNMENT)));
-        Ok((disjoint && aligned).then_some(Shape { m, n, k }))
-    }
-    /// Device addresses of every operand: activation codes and scales, weight codes and scales,
-    /// output and scratch.
-    fn addresses(&self) -> Option<[u64; FP4_OPERANDS]> {
-        let (weight, scales, _) = self.weights()?;
-        Some([
-            self.q.address(),
-            self.qs.address(),
-            weight.address(),
-            scales.address(),
-            self.output.address(),
-            self.scratch.address(),
-        ])
-    }
-    fn proof(&self, shape: Shape) -> ProofKey {
-        let (pointer, scales, global) = self.weights().map_or((0, 0, 0), |(w, s, g)| {
-            (w.address(), s.address(), g.to_bits())
-        });
-        (
-            (shape, self.scratch.address()),
-            pointer,
-            scales,
-            global,
-            self.scale.to_bits(),
-        )
-    }
+    pub extents: [usize; GEMM_RANK],
 }
 
-/// Metadata-only admission. The caller initializes a numerical probe only after this is issued.
-pub struct Candidate {
-    context: Arc<Context>,
-    prepared: Arc<Prepared>,
-    shape: Shape,
-    proof: ProofKey,
-    native: GemmConfig,
-    key: memo::DecisionKey,
-    disk: Option<cache::Key>,
-    timed: Option<bool>,
-    numerical: Option<bool>,
-}
-impl Candidate {
-    pub(crate) const fn needs_probe(&self) -> bool {
-        self.numerical.is_none()
-    }
-}
-enum Qualification {
-    Cached,
-    Search(Box<cache::Key>),
-    Native,
+/// Bytes of tiled weight and input scales the library reads for `[m, n, k]`; `None` when the
+/// extents do not fill whole tiles along `k`.
+#[must_use]
+pub fn tiled_bytes([m, n, k]: [usize; GEMM_RANK]) -> Option<usize> {
+    let [weight, input] = scale_plans([m, n, k])?;
+    tiled(&weight)?.checked_add(tiled(&input)?)
 }
 
-/// Shares the already funded FP8 Lt handle; only host metadata and Arc owners are added.
+/// Scale plans of the weight and the input.
+fn scale_plans([m, n, k]: [usize; GEMM_RANK]) -> Option<[Fp4ScalePlan; 2]> {
+    k.is_multiple_of(NVFP4_GROUP_SIZE).then(|| {
+        let groups = k / NVFP4_GROUP_SIZE;
+        [n, m].map(|rows| Fp4ScalePlan { rows, groups })
+    })
+}
+
+/// Tiled extent rounded so that what follows it stays aligned.
+fn tiled(plan: &Fp4ScalePlan) -> Option<usize> {
+    plan.tiled_bytes()?
+        .checked_next_multiple_of(usize::try_from(ALIGNMENT).ok()?)
+}
+
+type PlanKey = (Shape, ProductType);
+
+/// Algorithms the library offered, by shape. `None` records a shape it does not support.
 pub struct Support {
-    session: Arc<ResidentTuningSession>,
-    autotune: bool,
-    library: Option<LibraryIdentity>,
-    model: Arc<ModelCache>,
     context: Option<Arc<Context>>,
     plans: BTreeMap<PlanKey, Option<Arc<Prepared>>>,
-    proofs: BTreeMap<ProofKey, bool>,
-    weights: BTreeMap<(u64, u64), WeightOwners>,
-    /// The scale swizzle every Lt FP4 node consumes.
     kernels: Arc<Kernels>,
 }
+
 impl Support {
-    pub(crate) fn new(
-        shared: &super::Support,
-        session: &Arc<ResidentTuningSession>,
-        autotune: bool,
-    ) -> Self {
-        let context = shared.context.clone();
-        #[cfg(test)]
-        let context = (!NATIVE_ONLY.with(Cell::get)).then_some(context).flatten();
+    pub(crate) fn new(shared: &super::Support) -> Self {
         Self {
-            model: Arc::clone(&session.vendor_fp4),
-            session: Arc::clone(session),
-            autotune,
-            library: shared.library_identity(),
-            context,
+            context: shared.context.clone().filter(|context| {
+                let target = context.device.target();
+                target.supports_compute(DType::Fp4E2M1)
+                    && shared.kernels.projection.feeds_library_fp4()
+            }),
             plans: BTreeMap::new(),
-            proofs: BTreeMap::new(),
-            weights: BTreeMap::new(),
             kernels: Arc::clone(&shared.kernels),
         }
     }
-    pub(crate) const fn enabled(&self) -> bool {
-        self.context.is_some()
-    }
-    pub(crate) fn known(&self, op: &Operands<'_>) -> Result<Option<bool>> {
-        if self.context.is_none() {
-            return Ok(Some(false));
-        }
-        let Some(shape) = op.shape()? else {
-            return Ok(Some(false));
-        };
-        let proof = op.proof(shape);
-        if let Some(&accepted) = self.proofs.get(&proof) {
-            return Ok(Some(accepted));
-        }
-        if self.plans.get(&proof.0).is_some_and(Option::is_none) {
-            return Ok(Some(false));
-        }
-        Ok(None)
-    }
-    pub(crate) fn candidate(
-        &mut self,
-        op: &Operands<'_>,
-        native: GemmConfig,
-    ) -> Result<Option<Candidate>> {
-        let Some(context) = self.context.clone() else {
-            return Ok(None);
-        };
-        let Some(shape) = op.shape()? else {
-            return Ok(None);
-        };
-        let proof = op.proof(shape);
-        if self.plans.get(&proof.0).is_some_and(Option::is_none) {
-            return Ok(None);
-        }
-        context
-            .device
-            .reclaim_barrier()
-            .map_err(|e| error(e.to_string()))?;
-        let Some(addresses) = op.addresses() else {
-            return Ok(None);
-        };
-        for pointer in addresses {
-            same_context(&context, pointer)?;
-        }
-        let planned = self.plans.get(&proof.0).cloned().flatten();
-        let Some(prepared) = planned.or_else(|| match make_candidate(&context, shape, op.scratch) {
-            Ok(candidate) => candidate,
-            Err(reason) => {
-                tracing::warn!(target:"infer::tuning",?shape,%reason,"vendor FP4 metadata unavailable; retain native");
-                None
-            }
-        }) else {
-            self.plans.insert(proof.0, None);
-            return Ok(None);
-        };
-        let key = memo::key(&context, &prepared, shape, native);
-        let (mut timed, numerical) = self.model.qualification(key, op)?;
-        if timed == Some(false) || numerical == Some(false) {
-            return Ok(None);
-        }
-        let disk = if timed.is_none() {
-            match self.qualification(&context, op, &prepared, shape, native) {
-                Qualification::Cached => {
-                    timed = Some(self.model.save_timing(key, true)?);
-                    None
-                }
-                Qualification::Search(key) => Some(*key),
-                Qualification::Native => {
-                    self.plans.insert(proof.0, None);
-                    return Ok(None);
-                }
-            }
-        } else {
-            None
-        };
-        Ok(Some(Candidate {
-            context,
-            prepared,
-            shape,
-            proof,
-            native,
-            key,
-            disk,
-            timed,
-            numerical,
-        }))
-    }
-    fn qualification(
-        &self,
-        context: &Context,
-        op: &Operands<'_>,
-        prepared: &Prepared,
-        shape: Shape,
-        native: GemmConfig,
-    ) -> Qualification {
-        let Some(library) = self.library else {
-            return Qualification::Native;
-        };
-        let key = match disk_key(context, op, prepared, shape, native, library) {
-            Ok(key) => key,
-            Err(reason) => {
-                tracing::warn!(target:"infer::tuning",?shape,%reason,"vendor FP4 qualification identity unavailable");
-                return Qualification::Native;
-            }
-        };
-        self.key_qualification(shape, key)
-    }
 
-    fn key_qualification(&self, shape: Shape, key: cache::Key) -> Qualification {
-        if let Err(reason) = self.session.plan_projection(
-            ProjectionKind::Fp4Lt,
-            [shape.m, shape.n, shape.k],
-            timing::SEARCH_TRIALS,
-        ) {
-            tracing::warn!(target:"infer::tuning",%reason,"vendor FP4 workload unavailable");
-            return Qualification::Native;
-        }
-        let path = self.session.store().path();
-        match cache::cached(path, &key) {
-            Ok(true) => {
-                tracing::debug!(target:"infer::tuning",?shape,source="table-cache","vendor FP4 qualification selected");
-                Qualification::Cached
-            }
-            Ok(false) if self.autotune && self.session.permits_search() => {
-                Qualification::Search(Box::new(key))
-            }
-            Ok(false) => Qualification::Native,
-            Err(reason) => {
-                tracing::warn!(target:"infer::tuning",?shape,%reason,"vendor FP4 cache rejected");
-                Qualification::Native
-            }
-        }
-    }
-    pub(crate) fn prepare(&mut self, op: &Operands<'_>, candidate: Candidate) -> Result<bool> {
-        let Candidate {
-            context,
-            prepared,
-            shape,
-            proof,
-            native,
-            key,
-            disk,
-            timed,
-            numerical,
-        } = candidate;
-        if op.shape()? != Some(shape) || op.proof(shape) != proof {
-            return Err(error("vendor FP4 preparation operands changed"));
-        }
-        let cached = self.plans.get(&proof.0).cloned().flatten();
-        let graph = if cached.is_none() || numerical.is_none() {
-            Some(capture(&context, op, native, Some(&prepared), shape)?)
-        } else {
-            None
-        };
-        if numerical.is_none() {
-            let baseline = capture(&context, op, native, None, shape)?;
-            let graph = graph
-                .as_ref()
-                .ok_or_else(|| error("FP4 proof candidate missing"))?;
-            if !exact(&context, &baseline, graph, op.output)? {
-                self.session
-                    .complete_projection(ProjectionKind::Fp4Lt, [shape.m, shape.n, shape.k])
-                    .map_err(|e| error(e.to_string()))?;
-                self.model.save_numerical(key, op, false)?;
-                self.proofs.insert(proof, false);
-                return Ok(false);
-            }
-            if timed.is_none() {
-                let _search = self
-                    .session
-                    .projection_search()
-                    .map_err(|e| error(e.to_string()))?;
-                if !self.session.permits_search() {
-                    return Ok(false);
-                }
-                let fresh_a = capture(&context, op, native, None, shape)?;
-                let fresh_b = capture(&context, op, native, Some(&prepared), shape)?;
-                let Some(trials) =
-                    timing::confirm(&context.device, &baseline, graph, &fresh_a, &fresh_b, shape)?
-                else {
-                    self.session
-                        .complete_projection(ProjectionKind::Fp4Lt, [shape.m, shape.n, shape.k])
-                        .map_err(|e| error(e.to_string()))?;
-                    self.model.save_timing(key, false)?;
-                    self.plans.insert(proof.0, None);
-                    return Ok(false);
-                };
-                if !self.model.save_timing(key, true)? {
-                    return Ok(false);
-                }
-                if let Some(key) = disk {
-                    let path = self.session.store().path();
-                    let saved = cache::save(path, &cache::Entry { key, trials });
-                    tracing::debug!(target:"infer::tuning",?shape,saved,"vendor FP4 qualification recorded");
-                }
-            }
-            self.model.save_numerical(key, op, true)?;
-        } else if let Some(graph) = &graph {
-            context.device.tile().sync(graph.launch())?;
-        }
-        let ProjectionWeight::Fp4(w, s, _) = op.weight else {
-            return Ok(false);
-        };
-        self.session
-            .complete_projection(ProjectionKind::Fp4Lt, [shape.m, shape.n, shape.k])
-            .map_err(|e| error(e.to_string()))?;
-        self.plans.insert(proof.0, Some(prepared));
-        self.proofs.insert(proof, true);
-        self.weights
-            .entry((proof.1, proof.2))
-            .or_insert_with(|| (w.allocation().clone(), s.allocation().clone()));
-        tracing::debug!(target:"infer::tuning",?shape,cached_proof=numerical.is_some(),
-            "vendor FP4 complete exact proof accepted");
-        Ok(true)
-    }
-    /// False records nothing. Errors after append abort the containing capture.
-    pub(crate) fn record(&self, scope: &Recording<'_>, op: &Operands<'_>) -> Result<bool> {
+    /// Whether the library runs `[m, n, k]` with this product type, asking it on first use. A
+    /// library too old for FP4 descriptors rejects them, which counts as no.
+    pub(crate) fn prepare(&mut self, extents: [usize; GEMM_RANK], product: ProductType) -> bool {
         let Some(context) = &self.context else {
-            return Ok(false);
+            return false;
         };
-        let Some(shape) = op.shape()? else {
-            return Ok(false);
-        };
-        let proof = op.proof(shape);
-        if self.proofs.get(&proof) != Some(&true) {
-            return Ok(false);
+        let [m, n, k] = extents;
+        if m == 0 || n == 0 || k == 0 || tiled_bytes(extents).is_none() {
+            return false;
         }
-        let Some(Some(prepared)) = self.plans.get(&proof.0) else {
-            return Ok(false);
-        };
-        let Some(addresses) = op.addresses() else {
-            return Ok(false);
-        };
-        for pointer in addresses {
-            same_context(context, pointer)?;
+        let key = (Shape { m, n, k }, product);
+        if let Some(plan) = self.plans.get(&key) {
+            return plan.is_some();
         }
-        append((&self.kernels, scope), context, prepared, op, shape)?;
-        #[cfg(test)]
-        CAPTURES.fetch_add(1, Ordering::Relaxed);
+        let plan = algorithm(context, key).unwrap_or_else(|error| {
+            tracing::warn!(target: "infer::cuda", %error, "cuBLASLt rejected an FP4 projection");
+            None
+        });
+        let offered = plan.is_some();
+        self.plans.insert(key, plan);
+        offered
+    }
+
+    /// Record a prepared shape; `false` records nothing.
+    /// # Errors
+    /// Fails when a buffer disagrees with the extents or recording a node fails, which aborts
+    /// the containing capture.
+    pub(crate) fn record(&self, scope: &Recording<'_>, gemm: &Gemm<'_>) -> Result<bool> {
+        let [m, n, k] = gemm.extents;
+        let key = (Shape { m, n, k }, gemm.product.kind());
+        let (Some(context), Some(Some(prepared))) = (&self.context, self.plans.get(&key)) else {
+            return Ok(false);
+        };
+        let ProjectionWeight::Fp4(weight, weight_scales, global) = gemm.weight else {
+            return Err(error("FP4 projection weight"));
+        };
+        let (weight, weight_scales) = (
+            weight.allocation().operand(),
+            weight_scales.allocation().operand(),
+        );
+        let half = k / CODES_PER_BYTE;
+        let _ = gemm.codes.require("FP4 activation codes", m * half)?;
+        let _ = weight.require("FP4 weight codes", n * half)?;
+        if gemm.product.len() != m * n {
+            return Err(error("FP4 product extent"));
+        }
+        let plans = scale_plans(gemm.extents).ok_or_else(|| error("FP4 scale extents"))?;
+        let split = tiled(&plans[0]).ok_or_else(|| error("FP4 weight scale tiles"))?;
+        // The tiles are shared by projections of several shapes, so each launch takes its own part.
+        let bytes = |plan: &Fp4ScalePlan| {
+            plan.tiled_bytes()
+                .ok_or_else(|| error("FP4 scale tile extents"))
+        };
+        let weight_tiles = gemm.tiles.slice(0..bytes(&plans[0])?)?;
+        let input_tiles = gemm.tiles.slice(split..split + bytes(&plans[1])?)?;
+        for (plan, out, scales) in [
+            (&plans[0], weight_tiles, weight_scales),
+            (&plans[1], input_tiles, gemm.scales),
+        ] {
+            self.kernels
+                .projection
+                .tile_fp4_scales(scope, plan, out, scales)?;
+        }
+        let node = Node {
+            context: Arc::clone(context),
+            prepared: Arc::clone(prepared),
+            weight: weight.address(),
+            input: gemm.codes.address(),
+            product: gemm.product.address(),
+            scales: [weight_tiles.address(), input_tiles.address()],
+            alpha: 1.0 / (global * gemm.scale),
+        };
+        if !node.usable()? {
+            return Err(error("FP4 projection operand alignment or scale"));
+        }
+        // The library's node keeps no owner, so the graph holds everything it reads.
+        let mut keep = owners([
+            gemm.codes.owner(),
+            weight.owner(),
+            gemm.tiles.owner(),
+            gemm.product.owner(),
+        ]);
+        let handles: [Owner; 2] = [context.clone(), prepared.clone()];
+        keep.extend(handles);
+        scope.foreign(node, keep)?;
         Ok(true)
     }
-}
-
-/// The scale swizzle of one FP4 projection, weight scales first.
-const fn scale_plan(shape: Shape) -> Fp4ScalePlan {
-    Fp4ScalePlan {
-        rows: shape.m,
-        outputs: shape.n,
-        columns: shape.k,
-    }
-}
-
-fn disk_key(
-    context: &Context,
-    op: &Operands<'_>,
-    prepared: &Prepared,
-    shape: Shape,
-    native: GemmConfig,
-    library: LibraryIdentity,
-) -> Result<cache::Key> {
-    if !matches!(op.weight, ProjectionWeight::Fp4(..)) {
-        return Err(error("FP4 weight identity"));
-    }
-    let pack_fingerprint =
-        identity::fp4_scale_swizzle(context.device.tile(), &scale_plan(shape), op.scratch.len())
-            .map_err(|e| error(e.to_string()))?;
-    Ok(cache::Key {
-        native: resident_gemm::cache_key(&context.device, [shape.m, shape.n, shape.k])
-            .map_err(|e| error(e.to_string()))?,
-        baseline: native,
-        library,
-        algorithm: algorithm_config(context.api, &prepared.algo)?,
-        pack_fingerprint,
-        schema: cache::SCHEMA.into(),
-    })
-}
-
-fn exact(
-    context: &Context,
-    baseline: &Graph,
-    candidate: &Graph,
-    out: Buffer<'_, f32>,
-) -> Result<bool> {
-    context.device.tile().sync(baseline.launch())?;
-    let expected = context
-        .device
-        .read_buffer::<f32>(out)
-        .map_err(|e| error(e.to_string()))?;
-    context.device.tile().sync(candidate.launch())?;
-    let actual = context
-        .device
-        .read_buffer::<f32>(out)
-        .map_err(|e| error(e.to_string()))?;
-    Ok(expected.len() == actual.len()
-        && expected
-            .iter()
-            .zip(&actual)
-            .all(|(a, b)| a.is_finite() && b.is_finite() && a.to_bits() == b.to_bits()))
-}
-
-fn capture(
-    context: &Arc<Context>,
-    op: &Operands<'_>,
-    native: GemmConfig,
-    prepared: Option<&Arc<Prepared>>,
-    shape: Shape,
-) -> Result<Graph> {
-    let kernels = context.device.kernels();
-    context.device.tile().capture(|scope| {
-        prepared.map_or_else(
-            || {
-                native.record(
-                    (&kernels, scope),
-                    (op.weight, op.scale),
-                    (op.q, op.qs),
-                    RowMajor::new(op.output, shape.m, shape.n)?,
-                    shape.k,
-                )
-            },
-            |prepared| append((&kernels, scope), context, prepared, op, shape),
-        )
-    })
-}
-fn append(
-    (kernels, scope): (&Kernels, &Recording<'_>),
-    context: &Arc<Context>,
-    prepared: &Arc<Prepared>,
-    op: &Operands<'_>,
-    shape: Shape,
-) -> Result<()> {
-    let Some((weight, scales, global)) = op.weights() else {
-        return Err(error("FP4 weight"));
-    };
-    kernels
-        .projection
-        .swizzle_fp4_scales(scope, &scale_plan(shape), op.scratch, scales, op.qs)
-        .map_err(|e| error(e.to_string()))?;
-    // The Lt node is consumed during capture, so the graph holds what it reads instead.
-    let mut keep = owners([
-        op.q.owner(),
-        op.qs.owner(),
-        weight.owner(),
-        scales.owner(),
-        op.output.owner(),
-        op.scratch.owner(),
-    ]);
-    let handles: [Owner; 2] = [context.clone(), prepared.clone()];
-    keep.extend(handles);
-    scope
-        .foreign(
-            Fp4Node {
-                context: context.clone(),
-                prepared: prepared.clone(),
-                input: op.q,
-                weight,
-                output: op.output,
-                scratch: op.scratch,
-                alpha: 1.0 / (global * op.scale),
-            },
-            keep,
-        )
-        .map_err(|e| error(e.to_string()))?;
-    Ok(())
 }
 
 #[expect(
     unsafe_code,
-    reason = "Owned descriptors use the documented CUDA 13 FP4/F32 and scale-pointer ABI"
+    reason = "Owned descriptors use the documented CUDA 13 FP4 layout and scale-mode ABI"
 )]
-fn make_candidate(
-    context: &Context,
-    shape: Shape,
-    scratch: Buffer<'_, Fp8>,
-) -> Result<Option<Arc<Prepared>>> {
+fn algorithm(context: &Context, (shape, product): PlanKey) -> Result<Option<Arc<Prepared>>> {
     let api = context.api;
     let _guard = context
         .calls
         .lock()
         .map_err(|_| error("vendor FP4 heuristic mutex"))?;
-    let mut d = Descriptors {
+    let mut owned = Descriptors {
         api,
         desc: null_mut(),
         layouts: [null_mut(); MATRIX_LAYOUTS],
     };
-    // SAFETY: Handles are uniquely owned by d and its Drop cleans up partial construction.
     status(
-        // SAFETY: d uniquely owns the output handle slot and cleans up partial construction.
-        unsafe { (api.desc_create)(&raw mut d.desc, COMPUTE_F32, TYPE_F32) },
+        // SAFETY: `owned` uniquely holds the output handle slot and its Drop cleans up partial
+        // construction.
+        unsafe { (api.desc_create)(&raw mut owned.desc, COMPUTE_F32, TYPE_F32) },
         "FP4 descriptor",
     )?;
-    set(api, d.desc, TRANSA, OP_T)?;
-    set(api, d.desc, TRANSB, OP_N)?;
-    set(api, d.desc, A_SCALE_MODE, VEC16_UE4M3)?;
-    set(api, d.desc, B_SCALE_MODE, VEC16_UE4M3)?;
-    let input_offset = shape
-        .n
-        .checked_mul(shape.k / NVFP4_GROUP_SIZE)
-        .ok_or_else(|| error("FP4 SF offset"))?;
-    let weight_pointer = scratch.address();
-    let input_pointer = weight_pointer
-        .checked_add(u64::try_from(input_offset).map_err(|e| error(e.to_string()))?)
-        .ok_or_else(|| error("FP4 SF pointer overflow"))?;
-    set(
-        api,
-        d.desc,
-        A_SCALE_POINTER,
-        weight_pointer as *const c_void,
-    )?;
-    set(api, d.desc, B_SCALE_POINTER, input_pointer as *const c_void)?;
-    for (i, (dtype, r, c, ld)) in [
-        (TYPE_FP4, shape.k, shape.n, shape.k),
-        (TYPE_FP4, shape.k, shape.m, shape.k),
-        (TYPE_F32, shape.n, shape.m, shape.n),
-        (TYPE_F32, shape.n, shape.m, shape.n),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        // SAFETY: Checked dimensions describe complete contiguous operands validated by Operands::shape.
+    set(api, owned.desc, TRANSA, OP_T)?;
+    set(api, owned.desc, TRANSB, OP_N)?;
+    set(api, owned.desc, A_SCALE_MODE, VEC16_UE4M3)?;
+    set(api, owned.desc, B_SCALE_MODE, VEC16_UE4M3)?;
+    for attribute in [A_SCALE_POINTER, B_SCALE_POINTER] {
+        set(api, owned.desc, attribute, QUERY_SCALES as *const c_void)?;
+    }
+    let product = match product {
+        ProductType::F32 => TYPE_F32,
+        ProductType::Bf16 => TYPE_BF16,
+    };
+    let Shape { m, n, k } = shape;
+    for (layout, (dtype, rows, columns)) in owned.layouts.iter_mut().zip([
+        (TYPE_FP4, k, n),
+        (TYPE_FP4, k, m),
+        (product, n, m),
+        (product, n, m),
+    ]) {
+        let [rows, columns] = [rows, columns]
+            .map(|extent| u64::try_from(extent).map_err(|_| error("FP4 layout extent")));
+        let rows = rows?;
         status(
-            // SAFETY: Checked extents and exact SDK types match the complete live allocations.
+            // SAFETY: Each slot is uniquely held by `owned` and written once by a creation call.
             unsafe {
-                (api.layout_create)(
-                    &raw mut d.layouts[i],
-                    dtype,
-                    u64::try_from(r).map_err(|e| error(e.to_string()))?,
-                    u64::try_from(c).map_err(|e| error(e.to_string()))?,
-                    i64::try_from(ld).map_err(|e| error(e.to_string()))?,
-                )
+                (api.layout_create)(&raw mut *layout, dtype, rows, columns?, rows.cast_signed())
             },
             "FP4 layout",
         )?;
     }
-    let d = Arc::new(d);
-    Ok(heuristic_candidates(context, &d)?
+    let owned = Arc::new(owned);
+    let offered = heuristic_candidates(context, &owned)?
         .into_iter()
-        .find(|r| r.state == 0 && r.workspace == 0)
-        .map(|r| {
-            Arc::new(Prepared {
-                descriptors: d,
-                algo: r.algo,
-                workspace: 0,
-            })
-        }))
+        .find(|candidate| candidate.state == 0 && candidate.workspace == 0);
+    if offered.is_none() {
+        tracing::debug!(target: "infer::tuning", ?shape, "cuBLASLt offers no FP4 algorithm");
+    }
+    Ok(offered.map(|candidate| {
+        Arc::new(Prepared {
+            descriptors: owned,
+            algo: candidate.algo,
+            workspace: 0,
+        })
+    }))
 }
-struct Fp4Node<'a> {
+
+/// One captured library launch.
+struct Node {
     context: Arc<Context>,
     prepared: Arc<Prepared>,
-    input: Buffer<'a, Fp4Pair>,
-    weight: Buffer<'a, Fp4Pair>,
-    output: Buffer<'a, f32>,
-    scratch: Buffer<'a, Fp8>,
+    weight: u64,
+    input: u64,
+    product: u64,
+    scales: [u64; 2],
     alpha: f32,
 }
-impl Foreign for Fp4Node<'_> {
-    fn enqueue(self, stream: *mut c_void) -> Result<()> {
-        self.matmul(stream)
-            .map_err(|error| infer_core::Error::new(ErrorCode::Backend, error.to_string()))
+
+impl Node {
+    fn usable(&self) -> Result<bool> {
+        let [weight_scales, input_scales] = self.scales;
+        for pointer in [
+            self.weight,
+            self.input,
+            self.product,
+            weight_scales,
+            input_scales,
+        ] {
+            same_context(&self.context, pointer)?;
+            if !pointer.is_multiple_of(u64::from(ALIGNMENT)) {
+                return Ok(false);
+            }
+        }
+        Ok(self.alpha.is_finite() && self.alpha > 0.0)
     }
 }
+
+impl Foreign for Node {
+    fn enqueue(self, stream: *mut c_void) -> Result<()> {
+        self.matmul(stream)
+            .map_err(|error| Error::new(ErrorCode::Backend, error.to_string()))
+    }
+}
+
 #[expect(
     unsafe_code,
-    reason = "Validated live FP4/F32 operands, owned immutable descriptors and serialized zero-workspace Lt capture"
+    reason = "Validated live FP4 operands, owned descriptors and serialized zero-workspace Lt capture"
 )]
-impl Fp4Node<'_> {
+impl Node {
     fn matmul(&self, stream: *mut c_void) -> Result<()> {
         if stream != self.context.stream.cast() {
             return Err(error("vendor FP4 stream mismatch"));
         }
-        same_context(&self.context, self.scratch.address())?;
         let _guard = self
             .context
             .calls
             .lock()
             .map_err(|_| error("vendor FP4 handle mutex"))?;
+        for (attribute, pointer) in [A_SCALE_POINTER, B_SCALE_POINTER]
+            .into_iter()
+            .zip(self.scales)
+        {
+            set(
+                self.context.api,
+                self.prepared.desc,
+                attribute,
+                pointer as *const c_void,
+            )?;
+        }
         let beta = 0.0_f32;
-        // SAFETY: prepare checks context, shape, exact output and zero workspace; operands and
-        // scratch outlive every replay, held by the graph's owners or by the program and arena.
-        // Lt copies these host scalars into capture.
         status(
+            // SAFETY: `Support::record` checked every extent, the context and the alignment. The
+            // graph's owners keep operands and descriptors alive through every replay, and the
+            // library copies the host scalars and scale pointers while capturing.
             unsafe {
                 (self.context.api.matmul)(
                     self.context.handle,
                     self.prepared.desc,
                     (&raw const self.alpha).cast(),
-                    self.weight.address() as *const c_void,
+                    self.weight as *const c_void,
                     self.prepared.layouts[0],
-                    self.input.address() as *const c_void,
+                    self.input as *const c_void,
                     self.prepared.layouts[1],
                     (&raw const beta).cast(),
-                    self.output.address() as *const c_void,
+                    self.product as *const c_void,
                     self.prepared.layouts[2],
-                    self.output.address() as *mut c_void,
+                    self.product as *mut c_void,
                     self.prepared.layouts[3],
                     &raw const self.prepared.algo,
                     null_mut(),
@@ -711,34 +381,4 @@ impl Fp4Node<'_> {
 }
 
 #[cfg(test)]
-thread_local! {
-    static NATIVE_ONLY: Cell<bool> = const {Cell::new(false)};
-}
-#[cfg(test)]
-static CAPTURES: AtomicUsize = AtomicUsize::new(0);
-#[cfg(test)]
-pub fn captures() -> usize {
-    CAPTURES.load(Ordering::Relaxed)
-}
-#[cfg(test)]
-pub fn with_native<T>(run: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            NATIVE_ONLY.with(|flag| flag.set(self.0));
-        }
-    }
-    let _restore = Restore(NATIVE_ONLY.with(|flag| flag.replace(true)));
-    run()
-}
-
-#[cfg(test)]
-static CONFIRMATIONS: AtomicUsize = AtomicUsize::new(0);
-#[cfg(test)]
-pub fn confirmations() -> usize {
-    CONFIRMATIONS.load(Ordering::Relaxed)
-}
-
-#[cfg(test)]
-#[cfg(feature = "cuda-tile")]
 mod tests;

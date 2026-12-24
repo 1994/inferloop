@@ -14,6 +14,7 @@ use crate::resident::arena::ActivationArena;
 use crate::resident::attention_mma::node_eligible;
 use crate::resident::fusion_batch;
 use crate::resident::fusion_batch::required_bytes;
+use crate::resident::nvfp4_gemm::scale_tile_bytes;
 use crate::resident::planning::capacity::for_model;
 use crate::resident::readout::greedy::TILE_SEARCH;
 use crate::resident::readout::prompt_logits;
@@ -1406,7 +1407,8 @@ pub(super) fn projection_workspace(
             )?;
         }
     }
-    Ok(bytes)
+    let widest = geometry.widths().into_iter().max().unwrap_or_default();
+    add(bytes, scale_tile_bytes(graph, weights, widest)?)
 }
 fn mul(a: u64, b: u64) -> Result<u64> {
     a.checked_mul(b)
