@@ -133,20 +133,13 @@ __device__ __forceinline__ void rec_chunk_prepare_impl(
         float acc_qk[MAX_PREP_NT][4] = {};
         #pragma unroll 1
         for (int d_beg = 0; d_beg < dim; d_beg += PREP_D_SLICE) {
-            const int total = MAX_CHUNK * PREP_D_SLICE;
-            for (int idx = tid; idx < total; idx += CHUNK_PREPARE_THREADS) {
-                const int r = idx / PREP_D_SLICE;
-                const int dc = idx % PREP_D_SLICE;
-                const int d = d_beg + dc;
-                if (r < c_len && d < dim) {
-                    const int64_t off = (static_cast<int64_t>(key) * lanes + row_beg + r) * dim + d;
-                    work.rows[0][r][dc] = queries[off];
-                    work.rows[1][r][dc] = keys[off];
-                } else {
-                    work.rows[0][r][dc] = 0;
-                    work.rows[1][r][dc] = 0;
-                }
-            }
+            const int64_t off = (static_cast<int64_t>(key) * lanes + row_beg) * dim + d_beg;
+            SliceLoads q_rows;
+            SliceLoads k_rows;
+            q_rows.issue(queries + off, dim, dim - d_beg, 0, c_len, tid);
+            k_rows.issue(keys + off, dim, dim - d_beg, 0, c_len, tid);
+            q_rows.stage(work.rows[0], tid);
+            k_rows.stage(work.rows[1], tid);
             __syncthreads();
             const int i_beg = warp * 16;
             if (i_beg < c_len) {
@@ -253,20 +246,18 @@ __device__ __forceinline__ void rec_chunk_prepare_impl(
 
     const int64_t first = (static_cast<int64_t>(head) * lanes + row_beg) * dim;
     const int64_t key_first = (static_cast<int64_t>(key) * lanes + row_beg) * dim;
+    const ActT* values = qkv + (static_cast<int64_t>(row_beg) * qkv_stride + 2 * kh + head) * dim;
+    const int v_beg = max(0, -(base + row_beg + offset));
+    const int v_end = min(c_len, count - row_beg);
     #pragma unroll 1
     for (int d_beg = 0; d_beg < dim; d_beg += SOLVE_SLICE) {
-        for (int idx = tid; idx < MAX_CHUNK * SOLVE_SLICE; idx += CHUNK_PREPARE_THREADS) {
-            const int r = idx / SOLVE_SLICE;
-            const int dc = idx % SOLVE_SLICE;
-            const int d = d_beg + dc;
-            const int lane_r = row_beg + r;
-            const bool stored = r < c_len && d < dim;
-            const bool active = stored && lane_r < count && base + lane_r + offset >= 0;
-            const float value =
-                active ? act_load(qkv, (static_cast<int64_t>(lane_r) * qkv_stride + 2 * kh + head) * dim + d) : 0.0f;
-            bf16_store(work.rows[0][r], dc, value);
-            work.rows[1][r][dc] = stored ? keys[key_first + static_cast<int64_t>(r) * dim + d] : 0;
-        }
+        SliceLoads v_rows;
+        SliceLoads k_rows;
+        v_rows.issue(
+            values + d_beg, static_cast<int64_t>(qkv_stride) * dim, dim - d_beg, v_beg, v_end, tid);
+        k_rows.issue(keys + key_first + d_beg, dim, dim - d_beg, 0, c_len, tid);
+        v_rows.stage(work.rows[0], tid);
+        k_rows.stage(work.rows[1], tid);
         __syncthreads();
         solve_apply(u + first, s_solve.inverse[0], work.rows[0], s_b, c_len, d_beg, dim, tid);
         solve_apply(w + first, s_solve.inverse[1], work.rows[1], s_wg, c_len, d_beg, dim, tid);

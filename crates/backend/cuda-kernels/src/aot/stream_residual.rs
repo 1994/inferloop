@@ -45,8 +45,8 @@ const WARP: u32 = 32;
 const MAX_ROW_THREADS: u32 = 1024;
 /// Vector lane width for `float4` elementwise stream-residual kernels.
 const VEC4: usize = 4;
-/// Four-element groups each `hc_scatter_norm` thread holds (`HC_NORM_QUADS` in `hc.cuh`).
-const SCATTER_NORM_QUADS: usize = 2;
+/// Four-element groups each row norm thread holds (`HC_NORM_QUADS` in `hc.cuh`).
+const ROW_NORM_QUADS: usize = 2;
 /// Every entry point of `hyper-ops`.
 const ENTRIES: [&str; 55] = [
     "hc_scale_const",
@@ -355,7 +355,8 @@ impl StreamResidualOps for FatbinStreamResidual {
             recording,
             entry,
             groups,
-            row_threads(head_dim),
+            // A thread holds its elements in registers; narrow blocks leave room for more per SM.
+            row_threads(head_dim.div_ceil(VEC4 * ROW_NORM_QUADS)),
             vec![
                 Argument::Address(out.address()),
                 Argument::Address(x.address()),
@@ -719,7 +720,7 @@ impl StreamResidualOps for FatbinStreamResidual {
             width: hidden,
         } = shape;
         let threads = hidden
-            .div_ceil(VEC4 * SCATTER_NORM_QUADS)
+            .div_ceil(VEC4 * ROW_NORM_QUADS)
             .next_multiple_of(WARP as usize);
         if !hidden.is_multiple_of(VEC4) || threads > MAX_ROW_THREADS as usize {
             return Ok(false);

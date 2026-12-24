@@ -63,7 +63,9 @@ use infer_cuda_kernels::contract::{DecodePlan, VerifyDecodeBf16Buffers, VerifyDe
 use infer_cuda_kernels::contract::{
     EmbeddingBatchPlan, LMHEAD_MAX_BATCH_ROWS, LastRowsKind, LastRowsPlan, Recording,
 };
-use infer_ir::{DataflowGraph, RouteScoring, StateKind, TensorNode, TensorOp, TensorStorage};
+use infer_ir::{
+    DataflowGraph, FusedRun, RouteScoring, StateKind, TensorNode, TensorOp, TensorStorage,
+};
 use infer_kernel_api::abi::SampleRow;
 use infer_speculation::LaneDecision;
 use infer_spi::media::mrope::ROTARY_AXES;
@@ -92,6 +94,9 @@ impl BatchReadout {
         }
     }
 }
+
+/// Leading nodes of a routed-expert run whose quantized-activation roles rule the run out.
+const ROUTED_RUN_ROLES: usize = 2;
 
 /// How a slot replay's readout decides its lanes' tokens.
 #[derive(Clone, Copy)]
@@ -1763,12 +1768,12 @@ impl BatchBuilder<'_> {
                 if self.skip_quant(&quant_plan, index, skip) {
                     continue;
                 }
-                // A profiled graph keeps one boundary per node, so it records experts per node.
+                // A profiled graph keeps one boundary per node, so it records these per node.
                 if boundaries.is_none() {
-                    let covered = self.record_prompt_moe_run(
+                    let covered = self.record_prompt_row_run(
                         scope,
                         arena,
-                        (&quant_plan, index),
+                        (&quant_plan, &mlp, index),
                         metadata_batch,
                     )?;
                     if covered > 0 {
@@ -1825,25 +1830,37 @@ impl BatchBuilder<'_> {
         result.map_err(device_error)
     }
 
-    /// Record the fused routed-expert run that opens at `index` over every prompt row; return how
-    /// many nodes it covered. The run neither takes nor feeds a quantized-activation role.
-    fn record_prompt_moe_run(
+    /// Record the fused routed-expert or stream-residual run that opens at `index` over every
+    /// prompt row; return how many nodes it covered. The run neither takes nor feeds a
+    /// quantized-activation role, and holds no node of a planned MLP.
+    fn record_prompt_row_run(
         &mut self,
         scope: &Recording<'_>,
         arena: &mut ActivationArena,
-        (quant_plan, index): (&nvfp4_gemm::QuantPairPlan, usize),
+        (quant_plan, mlp, index): (
+            &nvfp4_gemm::QuantPairPlan,
+            &prefill_projection::MlpPlan,
+            usize,
+        ),
         metadata: &Allocation<i32>,
     ) -> Result<usize> {
-        if !matches!(
+        let experts = matches!(
             self.graph.nodes[index].op,
             TensorOp::MoeRoute { .. } | TensorOp::ExpertLinear { .. }
-        ) || quant_plan.role(index).is_some()
-            || quant_plan.role(index + 1).is_some()
+        );
+        let nodes = if experts {
+            ROUTED_RUN_ROLES
+        } else {
+            FusedRun::at(self.graph, index).map_or(0, |run| run.nodes())
+        };
+        if nodes == 0
+            || (index..index + nodes)
+                .any(|member| quant_plan.role(member).is_some() || mlp.absorbs(member))
         {
             return Ok(0);
         }
         let mut no_fusion = None;
-        let covered = Capture {
+        let capture = Capture {
             device: self.device,
             scope,
             arena,
@@ -1858,8 +1875,12 @@ impl BatchBuilder<'_> {
             capacity: self.capacity,
             fusion: &mut no_fusion,
             mode: CaptureMode::Batched,
-        }
-        .record_moe_fused_run(self.graph, index)?;
+        };
+        let covered = if experts {
+            capture.record_moe_fused_run(self.graph, index)?
+        } else {
+            capture.record_hc_fused_run(self.graph, index)?
+        };
         if covered == 0 {
             return Ok(0);
         }

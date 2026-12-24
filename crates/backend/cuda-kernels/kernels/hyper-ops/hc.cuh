@@ -24,6 +24,9 @@ __device__ __forceinline__ void hc_stream_broadcast_impl(T* out, const T* x, int
     }
 }
 
+// Four-element groups each thread of a row norm keeps in registers.
+constexpr int HC_NORM_QUADS = 2;
+
 template <typename T>
 __device__ __forceinline__ void hc_grouped_rms_norm_impl(
     T* out, const T* x, const float* w, int rows, int streams, int head_dim, float eps) {
@@ -38,20 +41,29 @@ __device__ __forceinline__ void hc_grouped_rms_norm_impl(
     T* dst = out + static_cast<int64_t>(group) * head_dim;
     const float* gamma = w + static_cast<int64_t>(stream) * head_dim;
     float sum_sq = 0.0f;
-    if ((head_dim & 3) == 0) {
-        const int vecs = head_dim >> 2;
-        for (int i = threadIdx.x; i < vecs; i += blockDim.x) {
-            const float4 v = load_quad(src, i);
-            sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    const int vecs = head_dim >> 2;
+    // The usual case keeps the row in registers, so it is read once.
+    if ((head_dim & 3) == 0 && vecs <= HC_NORM_QUADS * static_cast<int>(blockDim.x)) {
+        float4 kept[HC_NORM_QUADS];
+#pragma unroll
+        for (int slot = 0; slot < HC_NORM_QUADS; ++slot) {
+            const int v = threadIdx.x + slot * blockDim.x;
+            kept[slot] = v < vecs ? load_quad(src, v) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const float4 u = kept[slot];
+            sum_sq += u.x * u.x + u.y * u.y + u.z * u.z + u.w * u.w;
         }
         const float total_sq = block_sum(sum_sq, shared);
         const float inv_rms = rsqrtf(total_sq / static_cast<float>(head_dim) + eps);
-        const float4* g4 = reinterpret_cast<const float4*>(gamma);
-        for (int i = threadIdx.x; i < vecs; i += blockDim.x) {
-            const float4 v = load_quad(src, i);
-            const float4 g = g4[i];
-            store_quad(dst, i, make_float4((v.x * inv_rms) * g.x, (v.y * inv_rms) * g.y,
-                                           (v.z * inv_rms) * g.z, (v.w * inv_rms) * g.w));
+#pragma unroll
+        for (int slot = 0; slot < HC_NORM_QUADS; ++slot) {
+            const int v = threadIdx.x + slot * blockDim.x;
+            if (v >= vecs) {
+                break;
+            }
+            const float4 u = kept[slot];
+            const float4 g = reinterpret_cast<const float4*>(gamma)[v];
+            store_quad(dst, v, make_float4((u.x * inv_rms) * g.x, (u.y * inv_rms) * g.y,
+                                           (u.z * inv_rms) * g.z, (u.w * inv_rms) * g.w));
         }
         return;
     }
@@ -200,9 +212,6 @@ __device__ __forceinline__ void hc_gated_add_scatter_impl(
         out + idx,
         load_act(res[idx]) + w * (load_act(moe_out[off]) + sg * load_act(shexp_out[off])));
 }
-
-// Elements each thread of `hc_scatter_norm` keeps between its two passes, in groups of four.
-constexpr int HC_NORM_QUADS = 2;
 
 // Fused stream scatter add + grouped RMS norm of the updated residual. One block owns one stream of
 // one row and keeps the updated values in registers, so the residual is read once. The norm uses

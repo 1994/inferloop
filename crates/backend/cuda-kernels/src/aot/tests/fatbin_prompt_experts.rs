@@ -58,6 +58,9 @@ const E2M1: [f64; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
 /// Relative to each output's peak magnitude: F32 accumulation over `INPUT` products.
 const TOLERANCE: f64 = 1e-4;
 
+/// Largest relative error of rounding to BF16, whose significand has eight bits.
+const BF16_ROUNDOFF: f64 = 1.0 / 256.0;
+
 fn small(index: usize) -> f32 {
     f32::from(u16::try_from(index).expect("small test value"))
 }
@@ -172,15 +175,17 @@ fn routes(tokens: usize) -> Vec<(Option<usize>, f32)> {
         .collect()
 }
 
-fn check_close(label: &str, actual: &[f32], expected: &[Option<f64>]) {
+/// Compare within `TOLERANCE` of the peak, plus each value's own `rounding` bound when given.
+fn check_close(label: &str, actual: &[f32], expected: &[Option<f64>], rounding: Option<&[f64]>) {
     let peak = expected
         .iter()
         .flatten()
         .fold(1.0f64, |p, v| p.max(v.abs()));
     for (index, (&got, want)) in actual.iter().zip(expected).enumerate() {
         if let Some(want) = want {
+            let bound = rounding.map_or(0.0, |bounds| bounds[index]);
             assert!(
-                (f64::from(got) - want).abs() <= TOLERANCE * peak,
+                (f64::from(got) - want).abs() <= TOLERANCE.mul_add(peak, bound),
                 "{label} mismatch at {index}: {got} vs {want} (peak {peak})"
             );
         }
@@ -272,6 +277,8 @@ fn check_tokens(
     let rxa = activations(&rx, input, w4a4);
     let mut want_swiglu = Vec::with_capacity(tokens * ACTIVE * ROWS);
     let mut want_out = vec![Some(0.0f64); tokens * ROWS];
+    // W4A4 stages each pair as BF16, which rounds it once before the F32 combine.
+    let mut rounding = vec![0.0f64; tokens * ROWS];
     for (pair, &(id, weight)) in routed.iter().enumerate() {
         let token = pair / ACTIVE;
         for row in 0..ROWS {
@@ -286,17 +293,20 @@ fn check_tokens(
             let d = gate.dot(expert, row, &rxa[pair * input..(pair + 1) * input]);
             let slot = &mut want_out[token * ROWS + row];
             *slot = slot.map(|sum| f64::from(weight).mul_add(d, sum));
+            rounding[token * ROWS + row] += (f64::from(weight) * d).abs() * BF16_ROUNDOFF;
         }
     }
     check_close(
         &format!("swiglu t{tokens} w4a4={w4a4}"),
         &device.read(&d_swiglu).expect("read"),
         &want_swiglu,
+        None,
     );
     check_close(
         &format!("combine t{tokens} w4a4={w4a4}"),
         &device.read(&d_out).expect("read"),
         &want_out,
+        w4a4.then_some(rounding.as_slice()),
     );
 }
 
