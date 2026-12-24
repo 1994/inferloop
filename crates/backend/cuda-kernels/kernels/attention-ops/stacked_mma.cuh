@@ -66,12 +66,19 @@ struct StackedRow {
     int64_t partial;
 };
 
-// Paged KV: key `k` of the sequence lives at page `table[k / block]`, row `k % block`.
+// Where the keys of one staged tile live: key `first + t` at row `row(t)` of its KV head.
+//
+// Paged KV: key `k` of the sequence lives at page `table[k / block]`, row `k % block`. Tiles start
+// at multiples of their size and `block` is a multiple of it, so one table read serves a tile.
 struct PagedKeys {
     const int* row_table;
     int block;
-    __device__ __forceinline__ int row(int key) const {
-        return row_table[key / block] * block + key % block;
+    struct Tile {
+        int start;
+        __device__ __forceinline__ int row(int t) const { return start + t; }
+    };
+    __device__ __forceinline__ Tile tile(int first) const {
+        return Tile{row_table[first / block] * block + first % block};
     }
 };
 
@@ -79,7 +86,13 @@ struct PagedKeys {
 struct RingKeys {
     int base;
     int rows;
-    __device__ __forceinline__ int row(int key) const { return base + key % rows; }
+    struct Tile {
+        int base;
+        int rows;
+        int first;
+        __device__ __forceinline__ int row(int t) const { return base + (first + t) % rows; }
+    };
+    __device__ __forceinline__ Tile tile(int first) const { return Tile{base, rows, first}; }
 };
 
 template <typename ActT>
@@ -89,10 +102,82 @@ __device__ __forceinline__ __nv_bfloat16 to_bf16(float value) { return __float2b
 template <>
 __device__ __forceinline__ __nv_bfloat16 to_bf16(__nv_bfloat16 value) { return value; }
 
+// The stored form of consecutive values of one narrow KV row: the widest naturally aligned load the
+// row stride allows. NVFP4 rows are `dim / 2` code bytes then `dim / 16` block scales, a multiple of
+// 16 bytes at d256 but only of 8 at d128.
+template <int DIM, int FMT>
+struct NarrowWords {
+    static constexpr int VALUES = FMT == FMT_NVFP4 && DIM >= 256 ? 32 : 16;
+    static constexpr int CHUNKS = VALUES / STACKED_CHUNK;
+    uint32_t codes[4];
+    uint32_t scales;
+
+    __device__ __forceinline__ void clear() {
+        codes[0] = codes[1] = codes[2] = codes[3] = scales = 0u;
+    }
+
+    __device__ __forceinline__ void load(const void* base, int64_t row, int col) {
+        if constexpr (FMT == FMT_NVFP4) {
+            const uint8_t* bytes = static_cast<const uint8_t*>(base) + row * infer_nvfp4_row_bytes(DIM);
+            const uint8_t* block_scales = bytes + DIM / 2 + col / INFER_NVFP4_BLOCK;
+            if constexpr (VALUES == 32) {
+                const uint4 raw = __ldg(reinterpret_cast<const uint4*>(bytes + col / 2));
+                codes[0] = raw.x;
+                codes[1] = raw.y;
+                codes[2] = raw.z;
+                codes[3] = raw.w;
+                scales = __ldg(reinterpret_cast<const uint16_t*>(block_scales));
+            } else {
+                const uint2 raw = __ldg(reinterpret_cast<const uint2*>(bytes + col / 2));
+                codes[0] = raw.x;
+                codes[1] = raw.y;
+                scales = __ldg(block_scales);
+            }
+        } else {
+            const uint4 raw = __ldg(reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(base) + row * DIM + col));
+            codes[0] = raw.x;
+            codes[1] = raw.y;
+            codes[2] = raw.z;
+            codes[3] = raw.w;
+        }
+    }
+
+    // Write the values as BF16, which holds both formats exactly.
+    __device__ __forceinline__ void store(__nv_bfloat16* dst) const {
+#pragma unroll
+        for (int c = 0; c < CHUNKS; ++c) {
+            uint32_t out[4];
+            if constexpr (FMT == FMT_NVFP4) {
+                const float half_scale =
+                    infer_ue4m3_value(static_cast<uint8_t>(scales >> (c / 2 * 8))) * 0.5f;
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    out[e] = infer_cuda::pack_bf16x2(
+                        infer_e2m1_value(codes[c] >> (e * 2 * INFER_NIBBLE_BITS), half_scale),
+                        infer_e2m1_value(codes[c] >> ((e * 2 + 1) * INFER_NIBBLE_BITS), half_scale));
+                }
+            } else {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const float2 pair =
+                        fp8x2_fast_to_f32x2(static_cast<uint16_t>(codes[c * 2 + e / 2] >> (e % 2 * 16)));
+                    out[e] = infer_cuda::pack_bf16x2(pair.x, pair.y);
+                }
+            }
+            *reinterpret_cast<uint4*>(dst + c * STACKED_CHUNK) = make_uint4(out[0], out[1], out[2], out[3]);
+        }
+    }
+};
+
+// Loads a thread keeps in flight per cache while staging a narrow tile.
+constexpr int STACKED_LOADS = 2;
+
 // Stage K and V rows `[t0, t0 + KEYS)` of `kv_head` into stage buffers as BF16; keys outside
 // `[k_lo, k_hi]` are zero-filled so masked weights never multiply stale values. BF16 pages copy
 // asynchronously; FP8 and NVFP4 pages decode through registers (both convert to BF16 exactly)
-// and leave their per-tensor scales to the caller.
+// and leave their per-tensor scales to the caller. A register load stalls its thread for the memory
+// latency, so each covers as many values as alignment allows and several are issued before the first
+// is decoded.
 template <int DIM, int FMT, typename Keys>
 __device__ __forceinline__ void stacked_stage(
     __nv_bfloat16* s_k,
@@ -105,38 +190,49 @@ __device__ __forceinline__ void stacked_stage(
     int k_lo,
     int k_hi) {
     using S = StackedShape<DIM>;
-    constexpr int CHUNKS = DIM / STACKED_CHUNK;
     const int threads = static_cast<int>(blockDim.x);
-    for (int idx = static_cast<int>(threadIdx.x); idx < S::KEYS * CHUNKS; idx += threads) {
-        const int t = idx / CHUNKS;
-        const int col = (idx % CHUNKS) * STACKED_CHUNK;
-        const int key = t0 + t;
-        const bool valid = key >= k_lo && key <= k_hi;
-        const int64_t off = valid ? (head_base + addr.row(key)) * DIM + col : 0;
-        __nv_bfloat16* k_dst = s_k + t * S::STRIDE + col;
-        __nv_bfloat16* v_dst = s_v + t * S::STRIDE + col;
-        if constexpr (FMT == FMT_BF16) {
-            stacked_cp_async(smem_u32(k_dst), static_cast<const __nv_bfloat16*>(keys) + off, valid);
-            stacked_cp_async(smem_u32(v_dst), static_cast<const __nv_bfloat16*>(values) + off, valid);
-        } else {
-            float k_vals[STACKED_CHUNK];
-            float v_vals[STACKED_CHUNK];
-            if (valid) {
-                kv_load_vec_t<FMT, STACKED_CHUNK>(keys, off, DIM, k_vals);
-                kv_load_vec_t<FMT, STACKED_CHUNK>(values, off, DIM, v_vals);
-            } else {
-#pragma unroll
-                for (int e = 0; e < STACKED_CHUNK; ++e) {
-                    k_vals[e] = 0.0f;
-                    v_vals[e] = 0.0f;
+    const auto tile = addr.tile(t0);
+    if constexpr (FMT == FMT_BF16) {
+        constexpr int CHUNKS = DIM / STACKED_CHUNK;
+        for (int idx = static_cast<int>(threadIdx.x); idx < S::KEYS * CHUNKS; idx += threads) {
+            const int t = idx / CHUNKS;
+            const int col = (idx % CHUNKS) * STACKED_CHUNK;
+            const bool valid = t0 + t >= k_lo && t0 + t <= k_hi;
+            const int64_t off = valid ? (head_base + tile.row(t)) * DIM + col : 0;
+            const int at = t * S::STRIDE + col;
+            stacked_cp_async(smem_u32(s_k + at), static_cast<const __nv_bfloat16*>(keys) + off, valid);
+            stacked_cp_async(smem_u32(s_v + at), static_cast<const __nv_bfloat16*>(values) + off, valid);
+        }
+    } else {
+        using Words = NarrowWords<DIM, FMT>;
+        constexpr int PER_ROW = DIM / Words::VALUES;
+        constexpr int ITEMS = S::KEYS * PER_ROW;
+        for (int idx = static_cast<int>(threadIdx.x); idx < ITEMS; idx += threads * STACKED_LOADS) {
+            Words k_words[STACKED_LOADS];
+            Words v_words[STACKED_LOADS];
+            #pragma unroll
+            for (int n = 0; n < STACKED_LOADS; ++n) {
+                const int item = idx + n * threads;
+                const int t = item / PER_ROW;
+                if (item < ITEMS && t0 + t >= k_lo && t0 + t <= k_hi) {
+                    const int64_t row = head_base + tile.row(t);
+                    const int col = item % PER_ROW * Words::VALUES;
+                    k_words[n].load(keys, row, col);
+                    v_words[n].load(values, row, col);
+                } else {
+                    k_words[n].clear();
+                    v_words[n].clear();
                 }
             }
-            *reinterpret_cast<uint4*>(k_dst) = make_uint4(
-                infer_cuda::pack_bf16x2(k_vals[0], k_vals[1]), infer_cuda::pack_bf16x2(k_vals[2], k_vals[3]),
-                infer_cuda::pack_bf16x2(k_vals[4], k_vals[5]), infer_cuda::pack_bf16x2(k_vals[6], k_vals[7]));
-            *reinterpret_cast<uint4*>(v_dst) = make_uint4(
-                infer_cuda::pack_bf16x2(v_vals[0], v_vals[1]), infer_cuda::pack_bf16x2(v_vals[2], v_vals[3]),
-                infer_cuda::pack_bf16x2(v_vals[4], v_vals[5]), infer_cuda::pack_bf16x2(v_vals[6], v_vals[7]));
+            #pragma unroll
+            for (int n = 0; n < STACKED_LOADS; ++n) {
+                const int item = idx + n * threads;
+                if (item < ITEMS) {
+                    const int at = item / PER_ROW * S::STRIDE + item % PER_ROW * Words::VALUES;
+                    k_words[n].store(s_k + at);
+                    v_words[n].store(s_v + at);
+                }
+            }
         }
     }
 }
