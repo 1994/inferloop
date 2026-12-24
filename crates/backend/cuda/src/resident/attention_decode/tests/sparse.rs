@@ -58,13 +58,15 @@ fn sparse_scratch_is_priced_for_every_prompt_row() -> Result<()> {
     // Split partials: eight blocks fill the device, so two rows keep ten partial rows, and a
     // wide prompt keeps two splits of each row.
     let partial = (256 + 1) * 4;
+    // The causal launch's length header, eight words whatever the rows.
+    let header = 8 * 4;
     assert_eq!(
         sparse_scratch_bytes(&graph, 2, &profile)?,
-        2 * row + 10 * partial
+        2 * row + 10 * partial + header
     );
     assert_eq!(
         sparse_scratch_bytes(&graph, 2048, &profile)?,
-        2048 * (row + 2 * partial)
+        2048 * (row + 2 * partial) + header
     );
     assert_eq!(
         sparse_scratch_bytes(&DataflowGraph::default(), 2048, &profile)?,
