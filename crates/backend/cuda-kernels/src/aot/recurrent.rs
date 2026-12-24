@@ -31,6 +31,8 @@ const CONV_TAPS: usize = 4;
 const CONV_THREADS: u32 = 128;
 const WARP_THREADS: u32 = 32;
 const CHUNK_PREPARE_THREADS: u32 = 128;
+/// BF16 columns the chunk kernels load at once; `dim` is a multiple.
+const CHUNK_WORD: usize = 8;
 const CHUNK_SCAN_WARPS: usize = 8;
 const CHUNK_SCAN_THREADS: u32 = 256;
 /// Value-head dimension specialized by the BF16 tensor-core chunk scan kernel.
@@ -1752,7 +1754,13 @@ impl FatbinRecurrent {
             dim,
             lanes,
         } = shape;
-        if chunk == 0 || chunk > MAX_CHUNK || dim == 0 || dim > MAX_WARP_DIM || lanes == 0 {
+        if chunk == 0
+            || chunk > MAX_CHUNK
+            || dim == 0
+            || dim > MAX_WARP_DIM
+            || !dim.is_multiple_of(CHUNK_WORD)
+            || lanes == 0
+        {
             return Err(Error::invalid("invalid chunked recurrent geometry"));
         }
         let _ = queries.require("chunk queries", kh * lanes * dim)?;

@@ -22,9 +22,54 @@ union SolveMatrix {
 };
 
 // Two BF16 row slices, or the columns of the inverse while they are solved.
-union SolveWork {
+union __align__(16) SolveWork {
     uint16_t rows[2][MAX_CHUNK][SOLVE_STRIDE];
     float column[MAX_CHUNK][MAX_CHUNK + 1];
+};
+
+inline constexpr int SOLVE_WORDS = SOLVE_SLICE / 8;
+inline constexpr int SOLVE_LOADS = MAX_CHUNK * SOLVE_WORDS / CHUNK_PREPARE_THREADS;
+
+__device__ __forceinline__ uint4 load_word(const uint16_t* src) {
+    return *reinterpret_cast<const uint4*>(src);
+}
+
+__device__ __forceinline__ uint4 load_word(const float* src) {
+    const float4 lo = reinterpret_cast<const float4*>(src)[0];
+    const float4 hi = reinterpret_cast<const float4*>(src)[1];
+    return make_uint4(infer_cuda::pack_bf16x2(lo.x, lo.y), infer_cuda::pack_bf16x2(lo.z, lo.w),
+                      infer_cuda::pack_bf16x2(hi.x, hi.y), infer_cuda::pack_bf16x2(hi.z, hi.w));
+}
+
+// One thread's share of a `[MAX_CHUNK, SOLVE_SLICE]` BF16 slice. `issue` starts every global load
+// and `stage` is the first to wait, so a slice costs one memory latency instead of one per load.
+struct SliceLoads {
+    uint4 words[SOLVE_LOADS];
+
+    // Rows outside `[first, last)` and columns from `width` on read as zero; row `r` starts at
+    // `src + r * stride`. `width` is a multiple of eight.
+    template <typename T>
+    __device__ __forceinline__ void issue(
+        const T* __restrict__ src, int64_t stride, int width, int first, int last, int tid) {
+        #pragma unroll
+        for (int n = 0; n < SOLVE_LOADS; ++n) {
+            const int idx = n * CHUNK_PREPARE_THREADS + tid;
+            const int r = idx / SOLVE_WORDS;
+            const int column = (idx % SOLVE_WORDS) * 8;
+            words[n] = make_uint4(0, 0, 0, 0);
+            if (r >= first && r < last && column < width) {
+                words[n] = load_word(src + r * stride + column);
+            }
+        }
+    }
+
+    __device__ __forceinline__ void stage(uint16_t (*dst)[SOLVE_STRIDE], int tid) const {
+        #pragma unroll
+        for (int n = 0; n < SOLVE_LOADS; ++n) {
+            const int idx = n * CHUNK_PREPARE_THREADS + tid;
+            *reinterpret_cast<uint4*>(&dst[idx / SOLVE_WORDS][(idx % SOLVE_WORDS) * 8]) = words[n];
+        }
+    }
 };
 
 // Replace `m.a` by the strict lower triangles of `L^-1 diag(b)` and `L^-1 diag(b * exp_g)`. The

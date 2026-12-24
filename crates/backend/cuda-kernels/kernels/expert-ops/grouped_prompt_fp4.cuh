@@ -143,12 +143,18 @@ __device__ __forceinline__ void fp4_accumulate(
 }
 #endif
 
+__device__ __forceinline__ void store_pair(float* out, float value) { *out = value; }
+
+__device__ __forceinline__ void store_pair(uint16_t* out, float value) {
+    *out = infer_cuda::f32_to_bf16(value);
+}
+
 // Run one W4A4 tile: `MATS` weight matrices against the tile's quantized activations, then
 // write `out[pair, rows]`, through SwiGLU of gate and up when `MATS == 2`. Activation row of a
 // pair: `routed ? pair : pair / active`; its F32 row scale multiplies with the expert factors.
-template <int MATS>
+template <int MATS, typename Out>
 __device__ __forceinline__ void fp4_tile(
-    float* __restrict__ out, const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
+    Out* __restrict__ out, const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
     const float* __restrict__ row_scales, const int* __restrict__ meta,
     const PromptBank (&banks)[MATS], const float* const (&factors)[MATS], int active, int rows,
     int input, int routed, int experts, int max_tiles) {
@@ -226,7 +232,7 @@ __device__ __forceinline__ void fp4_tile(
                 if constexpr (MATS == 2) {
                     value = silu_f32(value) * (acc[1][nt][i] * (factor[1] * row_scale));
                 }
-                out[static_cast<int64_t>(pair) * rows + row] = value;
+                store_pair(out + static_cast<int64_t>(pair) * rows + row, value);
             }
         }
     }
@@ -312,13 +318,13 @@ __global__ void __launch_bounds__(PROMPT_THREADS, 1) expert_prompt_swiglu_w4a4(
                 experts, max_tiles);
 }
 
-// W4A4 single projection into `out[pair, rows]`, as `expert_prompt_swiglu_w4a4` with one bank
+// W4A4 single projection into BF16 `out[pair, rows]`, as `expert_prompt_swiglu_w4a4` with one bank
 // (`PROMPT_FP4_PROJECT_SMEM` bytes).
 constexpr int PROMPT_FP4_PROJECT_SMEM = FP4_STAGES * sizeof(Fp4Stage<1>);
 static_assert(PROMPT_FP4_PROJECT_SMEM == 34560, "host FP4_PROJECT_SMEM mirrors this");
 
 __global__ void __launch_bounds__(PROMPT_THREADS, 1) expert_prompt_w4a4(
-    float* __restrict__ out, const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
+    uint16_t* __restrict__ out, const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
     const float* __restrict__ row_scales, const int* __restrict__ meta,
     const uint8_t* __restrict__ weight_codes, const uint8_t* __restrict__ weight_scales,
     const float* __restrict__ factors,

@@ -551,4 +551,35 @@ __global__ void __launch_bounds__(256) expert_combine_routes(
     out[idx] = acc;
 }
 
+// `expert_combine_routes` over BF16 pair outputs, two adjacent columns per thread. Halving the
+// staged pairs halves a prompt layer's largest write and read. Requires an even `rows`.
+__global__ void __launch_bounds__(256) expert_combine_routes_bf16(
+    float* __restrict__ out, const uint16_t* __restrict__ scratch,
+    const float* __restrict__ routes, int tokens, int active, int rows) {
+    await_predecessor();
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int halves = rows / 2;
+    if (idx >= static_cast<int64_t>(tokens) * halves) {
+        return;
+    }
+    const int token = static_cast<int>(idx / halves);
+    const int half = static_cast<int>(idx % halves);
+    const float* ids = routes + static_cast<int64_t>(token) * active * 2;
+    const float* weights = ids + active;
+    const uint32_t* staged = reinterpret_cast<const uint32_t*>(scratch);
+    const int64_t base = static_cast<int64_t>(token) * active * halves + half;
+    float2 acc = make_float2(0.0f, 0.0f);
+    // A route naming no expert has no staged output, so its slot is skipped.
+#pragma unroll 8
+    for (int rank = 0; rank < active; ++rank) {
+        const uint32_t bits = staged[base + static_cast<int64_t>(rank) * halves];
+        const float weight = __ldg(ids + rank) >= 0.0f ? __ldg(weights + rank) : 0.0f;
+        if (weight != 0.0f) {
+            acc.x = fmaf(weight, __uint_as_float(bits << 16u), acc.x);
+            acc.y = fmaf(weight, __uint_as_float(bits & 0xFFFF0000u), acc.y);
+        }
+    }
+    reinterpret_cast<float2*>(out)[idx] = acc;
+}
+
 }  // extern "C"

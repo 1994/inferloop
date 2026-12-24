@@ -52,7 +52,7 @@ const FP4_MMA_PROBE: &str = "expert_fp4_mma_probe";
 /// Bytes of the probe's one `u32` answer.
 const PROBE_BYTES: usize = 4;
 
-const ENTRIES: [&str; 54] = [
+const ENTRIES: [&str; 55] = [
     "expert_nvfp4",
     "expert_mxfp8",
     "expert_fp8_channel",
@@ -95,6 +95,7 @@ const ENTRIES: [&str; 54] = [
     "expert_grouped_down_nvfp4",
     "expert_grouped_down_nvfp4_256",
     "expert_combine_routes",
+    "expert_combine_routes_bf16",
     "expert_sort_routes",
     "expert_prompt_swiglu_nvfp4",
     "expert_prompt_swiglu_nvfp4_k64",

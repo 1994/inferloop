@@ -55,6 +55,9 @@ const WIDE_SWIGLU_K64: &str = "expert_prompt_swiglu_nvfp4_k64";
 const NARROW_SWIGLU: &str = "expert_prompt_swiglu_nvfp4_narrow";
 const FP4_SWIGLU: &str = "expert_prompt_swiglu_w4a4";
 const FP4_PROJECT: &str = "expert_prompt_w4a4";
+const FP4_COMBINE: &str = "expert_combine_routes_bf16";
+/// Adjacent columns one combine thread sums; the staged rows are a multiple.
+const FP4_COMBINE_COLUMNS: usize = 2;
 const FP4_QUANTIZE: &str = "expert_quantize_nvfp4_rows";
 /// Dynamic shared memory of the W4A4 `SwiGLU` kernel (`PROMPT_FP4_SWIGLU_SMEM`).
 const FP4_SWIGLU_SMEM: u32 = 62_208;
@@ -533,7 +536,13 @@ pub(super) fn down_combine(
         return Err(Error::invalid("prompt expert down operands"));
     }
     let grid = table.grid(plan.rows)?;
-    let combine_grid = u32::try_from(out_len.div_ceil(THREADS as usize))
+    // The W4A4 kernel stages BF16 pairs, which the combine reads two columns per thread.
+    let (combine_entry, columns) = if fp4.is_some() {
+        (FP4_COMBINE, FP4_COMBINE_COLUMNS)
+    } else {
+        ("expert_combine_routes", 1)
+    };
+    let combine_grid = u32::try_from(out_len.div_ceil(columns * THREADS as usize))
         .map_err(|_| Error::invalid("prompt expert combine grid"))?;
     let mut launches = Launches::new(recording, entries);
     if compaction == RouteCompaction::Compact {
@@ -569,12 +578,7 @@ pub(super) fn down_combine(
     ];
     launches.retain(out);
     launches.retain(routes);
-    launches.push(
-        ("expert_combine_routes", 0),
-        (combine_grid, 1),
-        THREADS,
-        combine,
-    )?;
+    launches.push((combine_entry, 0), (combine_grid, 1), THREADS, combine)?;
     launches.record()?;
     Ok(true)
 }
