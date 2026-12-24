@@ -5,6 +5,7 @@
 //! several resident sequences.
 use super::drafter::Drafter;
 use super::execution::{pooled_envelope, widest_funded};
+use super::state::physical_available;
 use crate::constants::MAX_POOL_SLOTS;
 use crate::loading::LoadedModel;
 use infer_core::{ErrorCode, Result};
@@ -28,11 +29,16 @@ pub(super) fn fund_slots(
     let wanted = pooling
         .pool_roofline(roofline)
         .map_or(maximum, |bound| bound.min(maximum));
-    let slots = funded_slots(loaded, budget, wanted, maximum_states)?;
+    let physical = physical_available(loaded)?;
+    let funded = |extra: u64| {
+        let funding = (budget.saturating_add(extra), physical.saturating_add(extra));
+        funded_slots(loaded, funding, maximum_states).map(|slots| slots.min(wanted))
+    };
+    let slots = funded(0)?;
     if slots >= wanted {
         return Ok(budget);
     }
-    let widened = funded_slots(loaded, budget.saturating_add(table), wanted, maximum_states)?;
+    let widened = funded(table)?;
     if widened <= slots {
         return Ok(budget);
     }
@@ -51,18 +57,23 @@ pub(super) fn fund_slots(
     }
 }
 
-/// Slots `budget` funds beside the rings a draft engine reserves for `maximum_states` sequences.
+/// Slots the pool planner would fund from `budget`, of which `physical` bytes are free, after a
+/// draft engine reserved its rings for `maximum_states` sequences.
 fn funded_slots(
     loaded: &LoadedModel,
-    budget: u64,
-    wanted: usize,
+    (budget, physical): (u64, u64),
     maximum_states: usize,
 ) -> Result<usize> {
-    let Some(state) = budget.checked_sub(loaded.draft_ring_bytes(maximum_states)?) else {
+    let rings = loaded.draft_ring_bytes(maximum_states)?;
+    if budget <= rings {
         return Ok(0);
-    };
-    let envelope = pooled_envelope(u64::MAX, state, 0, loaded.shared_scratch_bytes()?);
-    let slots = (loaded.model().max_sequence, wanted);
+    }
+    let scratch = loaded.shared_scratch_bytes()?;
+    let envelope = pooled_envelope(physical.saturating_sub(rings), budget - rings, 0, scratch);
+    let slots = (
+        loaded.model().max_sequence,
+        maximum_states.min(MAX_POOL_SLOTS),
+    );
     let plan = widest_funded(loaded, Drafter::pooling_of(loaded), slots, envelope, 0)?;
     Ok(plan.map_or(0, |plan| plan.quote.width))
 }

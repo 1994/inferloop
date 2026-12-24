@@ -4,6 +4,7 @@ use super::execution::{
 use super::{CudaExecutor, Sequence};
 use crate::constants::MTP_KV_OFFSET;
 use crate::device::asynchronous::block_on;
+use crate::loading::LoadedModel;
 use crate::resident::DeviceProgram;
 use crate::resident::encoder::EncoderState;
 use infer_core::{Error, ErrorCode, Result, SessionId, StateId};
@@ -59,11 +60,7 @@ impl CudaExecutor {
         self.loaded.diagnostics().execution_profile.as_deref()
     }
     pub(super) fn physical_available(&self) -> Result<u64> {
-        Ok(self
-            .loaded
-            .device()
-            .allocatable_memory_bytes()?
-            .saturating_sub(self.loaded.profile().device_headroom_bytes()))
+        physical_available(&self.loaded)
     }
     /// Prefill width the state's captured program will use.
     ///
@@ -836,4 +833,14 @@ pub(super) fn private_funding(
         budget.saturating_sub(active).min(headroom),
         budget.min(active.saturating_add(headroom)),
     )
+}
+
+/// Device memory state may use, beside the headroom the device profile keeps free.
+/// # Errors
+/// Returns the driver's failure to report it.
+pub(super) fn physical_available(loaded: &LoadedModel) -> Result<u64> {
+    Ok(loaded
+        .device()
+        .allocatable_memory_bytes()?
+        .saturating_sub(loaded.profile().device_headroom_bytes()))
 }

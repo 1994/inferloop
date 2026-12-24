@@ -2,6 +2,7 @@
 use super::{LoadedBlockDraft, LoadedModel};
 use crate::kernel_source::runtime::{Allocation, bf16};
 use infer_core::{Error, Result};
+use infer_gpu_api::Device;
 use infer_ir::TensorOp;
 use std::mem::size_of;
 
@@ -24,11 +25,13 @@ impl LoadedModel {
         (!tied).then_some(table)
     }
 
-    /// Device bytes [`Self::move_embedding_to_host`] would free.
+    /// Device bytes [`Self::move_embedding_to_host`] would free: none where the device has no
+    /// memory of its own.
     pub(crate) fn movable_embedding_bytes(&self) -> u64 {
-        self.movable_embedding().map_or(0, |table| {
-            u64::try_from(table.len().saturating_mul(size_of::<bf16>())).unwrap_or(0)
-        })
+        if self.device.properties().unified_memory {
+            return 0;
+        }
+        self.movable_embedding().map_or(0, table_bytes)
     }
 
     /// Bytes the attached block draft's engine reserves for `rings` resident sequences.
@@ -40,8 +43,8 @@ impl LoadedModel {
             .map_or(Ok(0), |draft| draft.fixed_bytes(rings))
     }
 
-    /// Move the token embedding, which the drafts share, to host RAM and return the device bytes
-    /// that freed. Call before any graph captures its address.
+    /// Move the token embedding, which the drafts share, to host RAM and return its size, the device
+    /// bytes that freed. Call before any graph captures its address.
     /// # Errors
     /// Fails without a movable table, when the host cannot page-lock it, or on device failures;
     /// the model then still reads the device copy.
@@ -49,7 +52,7 @@ impl LoadedModel {
         let table = self
             .movable_embedding()
             .ok_or_else(|| Error::invalid("the model has no movable token embedding"))?;
-        let before = self.device.allocatable_memory_bytes()?;
+        let freed = table_bytes(table);
         let hosted = self.device.runtime().to_host(table)?;
         let shared = table.identity();
         let draft = self.draft.as_mut().map(|draft| &mut draft.weights);
@@ -67,9 +70,10 @@ impl LoadedModel {
             .take()
             .map(|draft| draft.with_embedding(hosted));
         self.draft_quote = self.block_draft.as_ref().map(LoadedBlockDraft::quote);
-        Ok(self
-            .device
-            .allocatable_memory_bytes()?
-            .saturating_sub(before))
+        Ok(freed)
     }
+}
+
+fn table_bytes(table: &Allocation<bf16>) -> u64 {
+    u64::try_from(table.len().saturating_mul(size_of::<bf16>())).unwrap_or(0)
 }
