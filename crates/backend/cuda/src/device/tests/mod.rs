@@ -39,6 +39,7 @@ mod copy_runs;
 mod cublaslt;
 mod device_primitives;
 mod device_timer;
+mod host_memory;
 mod step_clock;
 #[cfg(feature = "cuda-tile")]
 mod tensors;

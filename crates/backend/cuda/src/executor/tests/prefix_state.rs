@@ -159,7 +159,7 @@ fn bf16_prefix_snapshot_round_trips_through_device_and_host_tier() -> Result<()>
         bytes,
         pages: false,
     };
-    let shelf = HostShelf::new(device.tile());
+    let shelf = HostShelf::new(device.tile(), 0);
     let host = snapshot
         .to_host(&mut HostSink::Parked(shelf.pack()), None)?
         .expect("unpaged snapshot converts to host tier");

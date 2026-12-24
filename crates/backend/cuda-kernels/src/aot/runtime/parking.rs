@@ -60,12 +60,34 @@ pub struct Parked<T> {
 }
 
 impl HostShelf {
+    /// A shelf with `budget` bytes of blocks pinned ahead of use.
+    ///
+    /// Page-locking a block takes about as long as copying several, and the thread that parks
+    /// is the one that feeds the device, so it is paid while loading. Past the budget, or when
+    /// the host refuses to lock that much, blocks are pinned as they are needed.
     #[must_use]
-    pub fn new(device: &Device) -> Self {
+    pub fn new(device: &Device, budget: u64) -> Self {
+        let blocks = usize::try_from(budget / BLOCK_BYTES as u64).unwrap_or(usize::MAX);
+        // A refusal means the host is at its limit: give everything back.
+        let free: Vec<_> = (0..blocks)
+            .map(|_| device.driver.pinned(BLOCK_BYTES))
+            .collect::<Result<_>>()
+            .unwrap_or_default();
         Self {
             device: device.clone(),
-            free: Arc::default(),
+            free: Arc::new(Mutex::new(free)),
         }
+    }
+
+    /// Blocks ready for use.
+    /// # Errors
+    /// Fails when the block list is poisoned.
+    #[cfg(test)]
+    pub(super) fn ready(&self) -> Result<usize> {
+        let free = self.free.lock();
+        Ok(free
+            .map_err(|_| Error::invariant("host block list poisoned"))?
+            .len())
     }
 
     /// Start parking allocations that will be dropped together; they share blocks.

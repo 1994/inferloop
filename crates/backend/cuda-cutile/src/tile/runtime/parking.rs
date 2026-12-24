@@ -9,8 +9,9 @@ pub struct HostShelf {
 }
 
 impl HostShelf {
+    /// The budget is the default build's; plain vectors need no preparation.
     #[must_use]
-    pub fn new(device: &Device) -> Self {
+    pub fn new(device: &Device, _budget: u64) -> Self {
         Self {
             device: device.clone(),
         }
