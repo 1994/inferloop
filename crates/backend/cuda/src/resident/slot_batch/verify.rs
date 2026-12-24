@@ -1,6 +1,7 @@
 //! Cross-sequence target verification with per-slot recurrent rollback.
 use super::commit::CapturedCommit;
 use super::convolution;
+use super::lead::{is_embedding, lead_nodes};
 use super::recurrent;
 use super::recurrent::ValueDevice;
 use super::replay::{self, ReplayLog, ReplayRings};
@@ -80,6 +81,9 @@ fn slot_verify_readout(
 }
 
 pub(in crate::resident) struct SlotVerifyGraph {
+    /// The layers that run while the host looks up the n-gram embedding rows, when the target
+    /// reads such rows; the graphs below then continue after them.
+    lead: Option<Graph>,
     graph: Graph,
     readout: Option<Graph>,
     /// Body-only verification graph skipping BF16 `lm_head` when exact INT8-pruned `token_readout`
@@ -133,6 +137,27 @@ pub(in crate::resident) struct SlotVerifyGraph {
 enum LogitsCapture {
     Include,
     Skip,
+}
+
+/// The part of the target one verification capture records.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Section {
+    Whole,
+    /// The nodes before this one, without the n-gram embedding rows.
+    Before(usize),
+    /// The n-gram embedding rows and every node from this one on.
+    From(usize),
+}
+
+impl Section {
+    /// Whether this section records node `index`, which publishes embedding rows if `embedding`.
+    const fn holds(self, index: usize, embedding: bool) -> bool {
+        match self {
+            Self::Whole => true,
+            Self::Before(end) => index < end && !embedding,
+            Self::From(start) => index >= start || embedding,
+        }
+    }
 }
 
 /// Commit and rollback graphs captured alongside a pooled verification graph.
@@ -696,7 +721,7 @@ impl BatchBuilder<'_> {
             Option<&ReplayRings>,
         ),
         profile: &mut Option<profile::SlotProfile>,
-        logits_capture: LogitsCapture,
+        (logits_capture, section): (LogitsCapture, Section),
     ) -> Result<Graph> {
         let (verify, metadata, batch) = geometry;
         let fused = fused_recurrent(self.graph, verify);
@@ -718,6 +743,7 @@ impl BatchBuilder<'_> {
                 if skip_through.is_some_and(|until| index <= until)
                     || mlp.absorbs(index)
                     || index < covered
+                    || !section.holds(index, is_embedding(&node.op))
                 {
                     continue;
                 }
@@ -986,33 +1012,36 @@ impl BatchBuilder<'_> {
         };
         // Field borrows: the rings stay shared while the staging is recorded into.
         let rings = recurrent.replay.as_ref().map(|log| &log.rings);
-        let graph = self.capture_slot_verify(
-            (lane_states, lane_fp8),
-            (verify, &metadata, &batch),
-            &mut arena,
-            (&mut checkpoints, &mut recurrent.staging, rings),
-            &mut profile,
-            LogitsCapture::Include,
-        )?;
-        let exact_lm_head = self
-            .weights
-            .exact_lm_head
-            .as_ref()
-            .filter(|index| {
-                profile.is_none()
-                    && lanes <= LMHEAD_MAX_BATCH_ROWS
-                    && matches_hidden_lm_head(self.graph, index)
-            })
-            .cloned();
-        let state_only = if exact_lm_head.is_some() {
-            Some(self.capture_slot_verify(
+        // A profiled graph stays whole: its timeline has one start.
+        let profiled = profile.is_some();
+        let split = lead_nodes(self.graph).filter(|_| !profiled);
+        let section = split.map_or(Section::Whole, Section::From);
+        let mut capture = |builder: &mut Self, logits, section| {
+            builder.capture_slot_verify(
                 (lane_states, lane_fp8),
                 (verify, &metadata, &batch),
                 &mut arena,
                 (&mut checkpoints, &mut recurrent.staging, rings),
                 &mut profile,
-                LogitsCapture::Skip,
-            )?)
+                (logits, section),
+            )
+        };
+        let lead = split
+            .map(|end| capture(self, LogitsCapture::Skip, Section::Before(end)))
+            .transpose()?;
+        let graph = capture(self, LogitsCapture::Include, section)?;
+        let exact_lm_head = self
+            .weights
+            .exact_lm_head
+            .as_ref()
+            .filter(|index| {
+                !profiled
+                    && lanes <= LMHEAD_MAX_BATCH_ROWS
+                    && matches_hidden_lm_head(self.graph, index)
+            })
+            .cloned();
+        let state_only = if exact_lm_head.is_some() {
+            Some(capture(self, LogitsCapture::Skip, section)?)
         } else {
             None
         };
@@ -1035,6 +1064,7 @@ impl BatchBuilder<'_> {
         Ok(SlotVerifyGraph {
             token_readout,
             sample_readout,
+            lead,
             graph,
             readout,
             state_only,
@@ -1069,6 +1099,9 @@ impl SlotVerifyGraph {
     ///
     /// `readout` selects the device decisions; a graph without the requested readout reads
     /// every lane's logits for the host instead.
+    ///
+    /// `stage` uploads the n-gram embedding rows of `lanes`. It runs once, after the layers that
+    /// do not read them have been launched.
     /// # Errors
     /// Rejects unknown slots, duplicate lanes, out-of-vocabulary tokens, cursors without
     /// room for the whole chain, positions out of capacity, more sample rows than lanes and
@@ -1109,6 +1142,7 @@ impl SlotVerifyGraph {
         lanes: &[SlotVerifyLane],
         (capacity, vocabulary): (usize, usize),
         readout: LaneReadout<'_>,
+        stage: impl FnOnce() -> Result<()>,
     ) -> Result<BatchReadout> {
         let device_tokens =
             matches!(readout, LaneReadout::PlainGreedy) && self.token_readout.is_some();
@@ -1129,6 +1163,10 @@ impl SlotVerifyGraph {
         if let Some(replay) = self.recurrent.replay.as_mut() {
             replay.begin_round(device, self.verify)?;
         }
+        if let Some(lead) = &self.lead {
+            device.runtime().submit(lead)?;
+        }
+        stage()?;
         let hidden_size = self.hidden.len() / total;
         let vocabulary = self.logits.len() / total;
         let mut sources = Vec::with_capacity(2 * total);

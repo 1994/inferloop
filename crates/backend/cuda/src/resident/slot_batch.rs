@@ -4,6 +4,7 @@
 //! through a single graph replay per step.
 mod commit;
 pub(in crate::resident) mod convolution;
+mod lead;
 pub(in crate::resident) mod recurrent;
 pub(in crate::resident) mod replay;
 pub(in crate::resident) mod rope;
@@ -2613,7 +2614,7 @@ impl SlotPool {
         lanes: &[SlotVerifyLane],
     ) -> Result<BatchOutput> {
         Ok(self
-            .run_verify_readout_async(device, lanes, LaneReadout::Host)
+            .run_verify_readout_async(device, lanes, LaneReadout::Host, || Ok(()))
             .await?
             .rows)
     }
@@ -2626,14 +2627,17 @@ impl SlotPool {
         lanes: &[SlotVerifyLane],
         readout: LaneReadout<'_>,
     ) -> Result<batch::BatchReadout> {
-        block_on(self.run_verify_readout_async(device, lanes, readout))
+        block_on(self.run_verify_readout_async(device, lanes, readout, || Ok(())))
     }
 
+    /// Verify `lanes`. `stage` uploads their n-gram embedding rows, if the target reads any; it
+    /// runs while the device already works on the layers before them.
     pub(crate) async fn run_verify_readout_async(
         &mut self,
         device: &CudaDevice,
         lanes: &[SlotVerifyLane],
         readout: LaneReadout<'_>,
+        stage: impl FnOnce() -> Result<()>,
     ) -> Result<batch::BatchReadout> {
         self.wait_pending_commits(device)?;
         let full = self
@@ -2644,12 +2648,24 @@ impl SlotPool {
         self.active_verify = self.narrow.iter().position(|graph| graph.slots >= busy);
         let Some(graph) = self.active_verify.map(|index| &mut self.narrow[index]) else {
             return full
-                .run_verify_readout_async(device, lanes, (self.capacity, self.vocabulary), readout)
+                .run_verify_readout_async(
+                    device,
+                    lanes,
+                    (self.capacity, self.vocabulary),
+                    readout,
+                    stage,
+                )
                 .await;
         };
         graph.sync_from(full);
         let readout = graph
-            .run_verify_readout_async(device, lanes, (self.capacity, self.vocabulary), readout)
+            .run_verify_readout_async(
+                device,
+                lanes,
+                (self.capacity, self.vocabulary),
+                readout,
+                stage,
+            )
             .await;
         full.sync_from(graph);
         readout

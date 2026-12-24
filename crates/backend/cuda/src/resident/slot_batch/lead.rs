@@ -1,0 +1,29 @@
+//! Where a verification can start before its n-gram embedding rows are known.
+//!
+//! The rows of a table in host RAM are looked up once the draft tokens are known, but only one
+//! layer reads them. The layers before it run on the device during the lookup.
+use infer_ir::{DataflowGraph, FusedRun, TensorOp};
+
+/// Nodes at the front of `graph` that do not depend on its n-gram embedding rows, counting the
+/// embedding node itself; `None` when the graph has no such rows, reads them at once, or fuses
+/// across the first reader.
+pub(super) fn lead_nodes(graph: &DataflowGraph) -> Option<usize> {
+    let embed = graph.nodes.iter().position(|node| is_embedding(&node.op))?;
+    let rows = &graph.nodes[embed].outputs;
+    let reader = graph
+        .nodes
+        .iter()
+        .position(|node| node.inputs.iter().any(|input| rows.contains(input)))?;
+    let spans = |index: usize| {
+        FusedRun::at(graph, index).is_some_and(|run| index.saturating_add(run.nodes()) > reader)
+    };
+    (reader > embed + 1 && !(0..reader).any(spans)).then_some(reader)
+}
+
+/// Whether `op` publishes the n-gram embedding rows.
+pub(super) const fn is_embedding(op: &TensorOp) -> bool {
+    matches!(op, TensorOp::PleEmbed { .. })
+}
+
+#[cfg(test)]
+mod tests;

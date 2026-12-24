@@ -1862,30 +1862,41 @@ fn prepare_verify_lanes(
     tasks: &[ExecutionTask],
     participants: &[(usize, usize)],
     candidates: &[Vec<u32>],
-    width: usize,
 ) -> Result<Vec<VerifyLane>> {
-    let mut lanes = Vec::new();
-    let mut ple_entries = Vec::with_capacity(if loaded.has_ple() {
-        participants.len()
-    } else {
-        0
-    });
+    let mut lanes = Vec::with_capacity(candidates.iter().map(Vec::len).sum());
     for (&(index, slot), chain) in participants.iter().zip(candidates) {
         let state = &states[&tasks[index].state];
         let position = state.history.len();
         loaded.check_sparse_budget(position + chain.len())?;
-        if loaded.has_ple() {
-            ple_entries.push((slot, state.history.as_slice(), chain.as_slice()));
-        }
         for (offset, &token) in chain.iter().enumerate() {
             let cursor = position + offset;
             lanes.push((slot, offset, token, state.rotary_at(cursor), cursor));
         }
     }
-    if !ple_entries.is_empty() {
-        loaded.upload_ple_verify_lanes(width, &ple_entries)?;
-    }
     Ok(lanes)
+}
+
+/// Upload the n-gram embedding rows every candidate chain reads, if the target has any.
+fn stage_verify_rows(
+    loaded: &LoadedModel,
+    states: &BTreeMap<StateId, Sequence>,
+    tasks: &[ExecutionTask],
+    participants: &[(usize, usize)],
+    candidates: &[Vec<u32>],
+    width: usize,
+) -> Result<()> {
+    if !loaded.has_ple() || participants.is_empty() {
+        return Ok(());
+    }
+    let entries: Vec<_> = participants
+        .iter()
+        .zip(candidates)
+        .map(|(&(index, slot), chain)| {
+            let history = states[&tasks[index].state].history.as_slice();
+            (slot, history, chain.as_slice())
+        })
+        .collect();
+    loaded.upload_ple_verify_lanes(width, &entries)
 }
 
 /// Batch compatible drafts, then verify all candidate chains in one target replay.
@@ -1913,7 +1924,7 @@ async fn slot_speculate(
         None => serial_candidates(states, tasks, participants, width).await?,
     };
     let any_proposed = candidates.iter().any(|chain| chain.len() > 1);
-    let lanes = prepare_verify_lanes(loaded, states, tasks, participants, &candidates, width)?;
+    let lanes = prepare_verify_lanes(loaded, states, tasks, participants, &candidates)?;
     let plain_greedy = participants
         .iter()
         .all(|&(index, _)| tasks[index].plain_greedy);
@@ -1928,8 +1939,10 @@ async fn slot_speculate(
         (false, None) => LaneReadout::Host,
     };
     let mut readout = profiling::phase_async(ExecutionPhase::Verify, async {
-        pool.run_verify_readout_async(device, &lanes, verify_readout)
-            .await
+        pool.run_verify_readout_async(device, &lanes, verify_readout, || {
+            stage_verify_rows(loaded, states, tasks, participants, &candidates, width)
+        })
+        .await
     })
     .await?;
     let rows = &mut readout.rows;
