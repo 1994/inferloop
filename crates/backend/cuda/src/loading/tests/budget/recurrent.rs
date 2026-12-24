@@ -181,7 +181,7 @@ fn admission_counts_the_boundary_state_a_prompt_graph_stores() -> Result<()> {
         shape: vec![48, 128, 128],
         storage: TensorStorage::State {
             layer: 0,
-            kind: StateKind::Delta,
+            kind: StateKind::LinearAttention,
         },
     });
     let mut weights = fixture_weights();
