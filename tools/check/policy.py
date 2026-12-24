@@ -227,6 +227,7 @@ UNSAFE_LOW_LEVEL_LAYERS = (
     "tools/bench/cpu/src/allocator.rs",
     # Unified CUDA AOT driver/runtime/contract layer.
     "crates/backend/cuda-kernels/src/aot/driver.rs",
+    "crates/backend/cuda-kernels/src/aot/driver/ordered.rs",
     "crates/backend/cuda-kernels/src/aot/runtime.rs",
     "crates/backend/cuda-kernels/src/aot/runtime/",
     "crates/backend/cuda-kernels/src/contract/buffer.rs",
@@ -266,6 +267,10 @@ UNSAFE_BUDGET = {
     # Unified CUDA AOT driver/runtime/contract layer.
     # Includes `cuLaunchHostFunc`, the only way to wake a fence owner on completion.
     "crates/backend/cuda-kernels/src/aot/driver.rs": 128,
+    # Tracked by #684: stream-ordered pool memory and the bulk-copy stream, the only driver calls
+    # that allocate, copy and free without waiting for the device. Remove this entry and the
+    # file's other two entries if snapshots stop using them.
+    "crates/backend/cuda-kernels/src/aot/driver/ordered.rs": 27,
     "crates/backend/cuda-kernels/src/aot/runtime.rs": 13,
     "crates/backend/cuda-kernels/src/aot/runtime/events.rs": 1,
     "crates/backend/cuda-kernels/src/aot/runtime/handles.rs": 2,
@@ -318,6 +323,7 @@ UNSAFE_BUDGET = {
 
 CUDA_KERNELS_UNSAFE_ALLOWED = (
     "crates/backend/cuda-kernels/src/aot/driver.rs",
+    "crates/backend/cuda-kernels/src/aot/driver/ordered.rs",
     "crates/backend/cuda-kernels/src/aot/runtime.rs",
     "crates/backend/cuda-kernels/src/aot/runtime/",
     "crates/backend/cuda-kernels/src/contract/buffer.rs",

@@ -2,8 +2,11 @@
 use super::{
     Sequence,
     drafter::{DraftModelEngine, DraftRingSnapshot, HostDraftRingSnapshot},
-    prefix_state::{DraftSnapshot, HostDraftSnapshot, HostProgramSnapshot, ProgramSnapshot},
+    prefix_state::{
+        DraftSnapshot, HostDraftSnapshot, HostProgramSnapshot, HostSink, ProgramSnapshot,
+    },
 };
+use crate::kernel_source::runtime::HostShelf;
 use crate::{constants::MTP_KV_OFFSET, device::CudaDevice, resident::slot_batch::SlotPool};
 use infer_core::{Error, ErrorCode, Result, SessionId};
 use infer_state::cache::{
@@ -77,9 +80,11 @@ pub type CachedPrefix = PrefixSnapshot<Snapshot>;
 pub type PrefixCache = SharedPrefixCache<Snapshot, SnapshotScan>;
 
 /// CUDA demoter that copies evicted GPU snapshots (including page-backed slot prefixes when
-/// the owning slot pool is provided) into host RAM.
+/// the owning slot pool is provided) into host RAM. It queues the copies and returns: they run
+/// beside the next step's kernels, and the snapshot's device memory is freed behind them.
 struct HostDemoter<'a> {
     device: &'a CudaDevice,
+    shelf: &'a HostShelf,
     slots: Option<&'a mut SlotPool>,
 }
 
@@ -132,6 +137,7 @@ impl PrefixDemote<Snapshot, HostSnapshot> for HostDemoter<'_> {
     ) -> StdResult<Option<(HostSnapshot, u64)>, Error> {
         let device = self.device;
         let token_count = tokens.len();
+        let mut sink = HostSink::Parked(self.shelf.pack());
         let published_kv = if hot.target.pages() {
             match self.slots.as_deref_mut() {
                 Some(pool) => {
@@ -144,15 +150,15 @@ impl PrefixDemote<Snapshot, HostSnapshot> for HostDemoter<'_> {
         } else {
             None
         };
-        let Some(target) =
-            handle_demote_result(hot.target.to_host(device, published_kv.as_ref()), |error| {
-                on_demote_capacity(device, token_count, error)
-            })?
+        let Some(target) = handle_demote_result(
+            hot.target.to_host(&mut sink, published_kv.as_ref()),
+            |error| on_demote_capacity(device, token_count, error),
+        )?
         else {
             return Ok(None);
         };
         let draft = match hot.draft {
-            Some(draft) => match handle_demote_result(draft.to_host(device), |error| {
+            Some(draft) => match handle_demote_result(draft.to_host(&mut sink), |error| {
                 on_demote_capacity(device, token_count, error)
             })? {
                 Some(demoted) => Some(demoted),
@@ -161,7 +167,7 @@ impl PrefixDemote<Snapshot, HostSnapshot> for HostDemoter<'_> {
             None => None,
         };
         let ring = match hot.ring.as_ref() {
-            Some(ring) => match handle_demote_result(ring.to_host(device).map(Some), |error| {
+            Some(ring) => match handle_demote_result(sink.park_ring(ring).map(Some), |error| {
                 on_demote_capacity(device, token_count, error)
             })? {
                 Some(demoted) => Some(demoted),
@@ -188,6 +194,8 @@ impl PrefixDemote<Snapshot, HostSnapshot> for HostDemoter<'_> {
 /// Two-tier CUDA prefix store backed by the platform [`TieredPrefixCache`].
 pub struct PrefixStore {
     cache: TieredPrefixCache<Snapshot, HostSnapshot, SnapshotScan>,
+    /// Host memory of the cold tier.
+    shelf: HostShelf,
 }
 
 impl PrefixStore {
@@ -196,6 +204,7 @@ impl PrefixStore {
     /// # Errors
     /// Propagates cache budget/namespace validation errors.
     pub fn new(
+        device: &CudaDevice,
         binding: &[u8],
         block_size: usize,
         hot_budget: u64,
@@ -208,7 +217,10 @@ impl PrefixStore {
             (cold_budget, usize::MAX),
             SnapshotScan,
         )?;
-        Ok(Self { cache })
+        Ok(Self {
+            cache,
+            shelf: HostShelf::new(device.tile()),
+        })
     }
 
     #[must_use]
@@ -287,7 +299,11 @@ impl PrefixStore {
         session: Option<SessionId>,
     ) -> Result<()> {
         let before_demotions = self.cache.demotions;
-        let mut demoter = HostDemoter { device, slots };
+        let mut demoter = HostDemoter {
+            device,
+            shelf: &self.shelf,
+            slots,
+        };
         let _ = self
             .cache
             .publish_with_session(snapshot, session, &mut demoter)?;
@@ -316,7 +332,11 @@ impl PrefixStore {
         session: Option<SessionId>,
     ) -> Result<()> {
         let before_demotions = self.cache.demotions;
-        let mut demoter = HostDemoter { device, slots };
+        let mut demoter = HostDemoter {
+            device,
+            shelf: &self.shelf,
+            slots,
+        };
         let _ = self
             .cache
             .publish_pinned_with_session(snapshot, session, &mut demoter)?;
@@ -336,7 +356,11 @@ impl PrefixStore {
     /// Reclaim one hot-tier snapshot from VRAM, demoting it to host RAM if supported. Whether a
     /// snapshot left the hot tier; a failed demotion drops it, which frees its memory as well.
     pub fn evict_hot(&mut self, device: &CudaDevice, slots: Option<&mut SlotPool>) -> bool {
-        let mut demoter = HostDemoter { device, slots };
+        let mut demoter = HostDemoter {
+            device,
+            shelf: &self.shelf,
+            slots,
+        };
         match self.cache.evict_hot_with(&mut demoter) {
             Ok(reclaimed) => reclaimed,
             Err(error) => {

@@ -12,7 +12,7 @@ mod head;
 mod spine;
 mod weights;
 use crate::kernel_source::kernels as tile_kernels;
-use crate::kernel_source::runtime::{Allocation, Graph};
+use crate::kernel_source::runtime::{Allocation, Graph, Packer, Parked};
 use infer_cuda_kernels::contract::{
     Buffer, DRAFT_KEY_TILE as KEY_TILE, DRAFT_ROW_TILE as ROW_TILE, DenseSegment, Draft,
     DraftAddNorm, DraftAttention, DraftContextSplit, DraftConv, DraftNorm, DraftProjection,
@@ -142,18 +142,17 @@ impl RingSnapshot {
         self.context
     }
 
-    /// Demote this device-resident ring snapshot into host memory so VRAM can be reclaimed
-    /// without discarding the draft context.
+    /// Park this device-resident ring snapshot in host memory so VRAM can be reclaimed without
+    /// discarding the draft context. Queues the copies without waiting for them.
     ///
     /// # Errors
-    /// Propagates device-to-host transfer failures.
-    pub fn to_host(&self, device: &CudaDevice) -> Result<HostRingSnapshot> {
-        let runtime = device.runtime();
+    /// Propagates host allocation failures and copies the driver does not enqueue.
+    pub fn to_host(&self, packer: &mut Packer<'_>) -> Result<HostRingSnapshot> {
         let mut keys = Vec::with_capacity(self.keys.len());
         let mut values = Vec::with_capacity(self.values.len());
         for (layer_k, layer_v) in self.keys.iter().zip(&self.values) {
-            keys.push(runtime.read(layer_k)?);
-            values.push(runtime.read(layer_v)?);
+            keys.push(packer.park(layer_k)?);
+            values.push(packer.park(layer_v)?);
         }
         Ok(HostRingSnapshot {
             keys,
@@ -170,8 +169,8 @@ impl RingSnapshot {
 
 /// Host-resident snapshot of one sequence's `block-draft` context ring for tiered prefix offload.
 pub struct HostRingSnapshot {
-    keys: Vec<Vec<bf16>>,
-    values: Vec<Vec<bf16>>,
+    keys: Vec<Parked<bf16>>,
+    values: Vec<Parked<bf16>>,
     rows: usize,
     context: usize,
     kv_heads: usize,
@@ -197,8 +196,8 @@ impl HostRingSnapshot {
         let mut keys = Vec::with_capacity(self.keys.len());
         let mut values = Vec::with_capacity(self.values.len());
         for (layer_k, layer_v) in self.keys.iter().zip(&self.values) {
-            keys.push(runtime.upload(layer_k.clone())?);
-            values.push(runtime.upload(layer_v.clone())?);
+            keys.push(layer_k.restore(&runtime)?);
+            values.push(layer_v.restore(&runtime)?);
         }
         Ok(RingSnapshot {
             keys,
@@ -461,19 +460,20 @@ impl Engine {
                     (dst_off, src_off, row_elems)
                 })
                 .collect();
-            let shape = [geometry.kv_heads, rows, geometry.head_dim];
+            let elements = geometry
+                .kv_heads
+                .checked_mul(rows)
+                .and_then(|n| n.checked_mul(geometry.head_dim))
+                .ok_or_else(|| Error::invalid("block-draft ring snapshot byte overflow"))?;
             let layer_bytes = u64::try_from(
-                geometry
-                    .kv_heads
-                    .checked_mul(rows)
-                    .and_then(|n| n.checked_mul(geometry.head_dim))
-                    .and_then(|n| n.checked_mul(size_of::<bf16>()))
+                elements
+                    .checked_mul(size_of::<bf16>())
                     .ok_or_else(|| Error::invalid("block-draft ring snapshot byte overflow"))?,
             )
             .map_err(|_| Error::invalid("block-draft ring snapshot byte overflow"))?;
             for (src_k, src_v) in self.rings.keys.iter().zip(&self.rings.values) {
-                let dst_k = zeros::<bf16>(device, &shape)?;
-                let dst_v = zeros::<bf16>(device, &shape)?;
+                let dst_k = device.runtime().zeros_ordered::<bf16>(elements)?;
+                let dst_v = device.runtime().zeros_ordered::<bf16>(elements)?;
                 device.copy_d2d_runs(&dst_k, src_k, runs.iter().copied())?;
                 device.copy_d2d_runs(&dst_v, src_v, runs.iter().copied())?;
                 bytes = bytes
