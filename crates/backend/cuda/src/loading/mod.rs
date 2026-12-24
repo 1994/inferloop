@@ -636,11 +636,7 @@ impl LoadedModel {
         let profile = device.profile()?.clone();
         log_hardware_support(&profile, device.target().hardware_support());
         if package.imported.model.backbone == BackboneKind::Encoder {
-            if package.block_draft_width().is_some() {
-                return Err(Error::unsupported(
-                    "an encoder does not decode, so it cannot verify a speculative draft",
-                ));
-            }
+            check_encoder(&package, &options)?;
             return Self::open_encoder(device, profile, package, &options);
         }
         let prep_phase = phase::Phase::start("prepare_graph", "lowering and padding model graph");
@@ -1292,6 +1288,21 @@ fn log_hardware_support(profile: &DeviceProfile, support: HardwareSupport) {
         has_roofline_rates = support.tensor_rates.is_some(),
         "CUDA hardware capability matrix"
     );
+}
+
+/// Rejects load options that an encoder cannot honor.
+fn check_encoder(package: &QuantizedPackage, options: &LoadOptions) -> Result<()> {
+    if package.block_draft_width().is_some() {
+        return Err(Error::unsupported(
+            "an encoder does not decode, so it cannot verify a speculative draft",
+        ));
+    }
+    if options.projections != ProjectionQuantization::Stored {
+        return Err(Error::unsupported(
+            "an encoder keeps its checkpoint's projection encoding",
+        ));
+    }
+    Ok(())
 }
 
 /// Verify with the block width of the draft attached to `package`, if any.
