@@ -1,13 +1,14 @@
-//! `spine-draft` block-causal adjacent injection and transition-refinement graph recording.
+//! `spine-draft` block-causal adjacent injection and factorized transition-refinement graph
+//! recording.
 use super::weights::{DraftWeights, SpineGeometry, SpineWeights};
 use super::{ProposeBuffers, Recorder, buffer, error, record_gemm, try_record_dense_group, zeros};
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::Allocation;
-use infer_core::{Error, Result};
+use infer_core::Result;
 use infer_cuda_kernels::contract::Buffer;
 use infer_cuda_kernels::contract::draft::{
-    DraftCausalWalk, DraftGatedMsg, DraftGatherExactPred, DraftL2ScaleNorm, DraftPlainRmsNorm,
-    DraftPreparePred, DraftRefineScores, DraftRmsResidual,
+    DraftCandBase, DraftCausalWalk, DraftFactorScores, DraftGatedMsg, DraftGatherExactPred,
+    DraftL2ScaleNorm, DraftPreparePred, DraftRmsResidual,
 };
 
 /// Offset inside a causal block pointing to the first predicted draft position (`step = 1`).
@@ -15,8 +16,8 @@ const FIRST_PRED_OFFSET: usize = 1;
 /// In-block injection uses a 1:1 target-to-predecessor gate broadcast ratio.
 const BLOCK_GATE_REPEAT: usize = 1;
 
-/// Device scratch buffers specific to `spine-draft` adjacent causal injection and last-write
-/// transition refinement.
+/// Device scratch buffers specific to `spine-draft` adjacent causal injection and factorized
+/// last-write transition refinement.
 pub(super) struct SpineProposeBuffers {
     pub(super) final_pre: Allocation<f32>,
     pub(super) pre_rms: Allocation<f32>,
@@ -28,7 +29,16 @@ pub(super) struct SpineProposeBuffers {
     pub(super) pred_gate: Allocation<f32>,
     pub(super) msg: Allocation<f32>,
     pub(super) gated: Allocation<f32>,
-    pub(super) write_delta: Allocation<f32>,
+    /// Shared scratch: prefix `[0..step_rows * hidden]` holds per-layer `write_out` during
+    /// injection; the full `[exact_rows, hidden]` holds normalized candidate `lm_head` rows during
+    /// factorized transition refinement.
+    pub(super) head_cand_norm: Allocation<f32>,
+    pub(super) raw_sq: Allocation<f32>,
+    pub(super) raw_rms: Allocation<f32>,
+    pub(super) base_scores: Allocation<f32>,
+    pub(super) xw: Allocation<f32>,
+    pub(super) tg: Allocation<f32>,
+    pub(super) mg: Allocation<f32>,
     pub(super) scores: Allocation<f32>,
 }
 
@@ -54,7 +64,13 @@ impl SpineProposeBuffers {
             pred_gate: f(&[exact_rows, ds.message_dim])?,
             msg: f(&[exact_rows, ds.message_dim])?,
             gated: f(&[exact_rows, ds.message_dim])?,
-            write_delta: f(&[exact_rows, hidden])?,
+            head_cand_norm: f(&[exact_rows, hidden])?,
+            raw_sq: f(&[step_rows])?,
+            raw_rms: f(&[step_rows])?,
+            base_scores: f(&[step_rows, top_k])?,
+            xw: f(&[rows, ds.message_dim])?,
+            tg: f(&[exact_rows, ds.message_dim])?,
+            mg: f(&[exact_rows, ds.message_dim])?,
             scores: f(&[exact_rows, top_k])?,
         })
     }
@@ -72,7 +88,13 @@ impl SpineProposeBuffers {
             &self.pred_gate,
             &self.msg,
             &self.gated,
-            &self.write_delta,
+            &self.head_cand_norm,
+            &self.raw_sq,
+            &self.raw_rms,
+            &self.base_scores,
+            &self.xw,
+            &self.tg,
+            &self.mg,
             &self.scores,
         ]
         .into_iter()
@@ -125,7 +147,6 @@ fn project_injection_features(
 ) -> Result<()> {
     let g = weights.geometry;
     let scale_num = transfer_scale(ds_geom.transfer_dim);
-    let pre = buffer(&ds_bufs.final_pre)?;
     let pre_rms = buffer(&ds_bufs.pre_rms)?;
     let pred_feat = buffer(&ds_bufs.pred_feat)?;
     let pred_norm = buffer(&ds_bufs.pred_norm)?;
@@ -133,18 +154,6 @@ fn project_injection_features(
     let recv_gate = buffer(&ds_bufs.recv_gate)?;
     let scratch = w.mma_scratch.as_ref().map(buffer).transpose()?;
 
-    r.draft
-        .plain_rms_norm(
-            r.recording,
-            DraftPlainRmsNorm {
-                out: pre_rms,
-                input: pre,
-                rows: w.rows,
-                dim: g.hidden,
-                eps: ds_geom.transfer_eps,
-            },
-        )
-        .map_err(error)?;
     if !try_record_dense_group(
         r,
         pre_rms,
@@ -206,8 +215,9 @@ fn project_injection_features(
     Ok(())
 }
 
-/// Record one `AdjacentCausalInjection` update for `layer_idx`: reads `ds_bufs.final_pre`,
-/// leaves updated `recv_gate` in `ds_bufs.recv_gate`, and writes injected hidden states to `next`.
+/// Record one `AdjacentCausalInjection` update for `layer_idx`: expects `ds_bufs.final_pre` and
+/// `ds_bufs.pre_rms` already populated by `prepare_read`, leaves updated `recv_gate` in
+/// `ds_bufs.recv_gate`, and writes injected hidden states to `next`.
 pub(super) fn record_injection(
     r: &Recorder<'_>,
     weights: &DraftWeights,
@@ -243,7 +253,7 @@ pub(super) fn record_injection(
     let gated = buffer(&ds_bufs.gated)?
         .slice(0..message_elems)
         .map_err(error)?;
-    let write_out = buffer(&ds_bufs.write_delta)?
+    let write_out = buffer(&ds_bufs.head_cand_norm)?
         .slice(0..hidden_elems)
         .map_err(error)?;
 
@@ -303,7 +313,7 @@ pub(super) fn record_injection(
         .map_err(error)
 }
 
-fn refine_transition_deltas(
+fn record_factor_projections(
     r: &Recorder<'_>,
     weights: &DraftWeights,
     w: &ProposeBuffers,
@@ -315,15 +325,47 @@ fn refine_transition_deltas(
     let steps = g.block - FIRST_PRED_OFFSET;
     let exact_rows = w.slots * steps * g.top_k;
     let scale_num = transfer_scale(ds_geom.transfer_dim);
-    let last_layer = weights.layers.len() - FIRST_PRED_OFFSET;
     let candidates = buffer(&w.candidates)?;
     let exact_pred = buffer(&ds_bufs.exact_pred)?;
     let pred_gate = buffer(&ds_bufs.pred_gate)?;
     let msg = buffer(&ds_bufs.msg)?;
     let gated = buffer(&ds_bufs.gated)?;
-    let write_delta = buffer(&ds_bufs.write_delta)?;
+    let head_cand_norm = buffer(&ds_bufs.head_cand_norm)?;
+    let xw = buffer(&ds_bufs.xw)?;
+    let tg = buffer(&ds_bufs.tg)?;
+    let mg = buffer(&ds_bufs.mg)?;
     let scratch = w.mma_scratch.as_ref().map(buffer).transpose()?;
 
+    if !try_record_dense_group(
+        r,
+        buffer(&ds_bufs.final_pre)?,
+        &[(&ds.last_write_t, xw)],
+        w.rows,
+        scratch,
+    )? {
+        record_gemm(
+            r,
+            &ds.last_write_t,
+            buffer(&ds_bufs.final_pre)?,
+            xw,
+            (w.rows, g.hidden),
+        )?;
+    }
+    if !try_record_dense_group(
+        r,
+        head_cand_norm,
+        &[(&ds.last_write_t, tg)],
+        exact_rows,
+        scratch,
+    )? {
+        record_gemm(
+            r,
+            &ds.last_write_t,
+            head_cand_norm,
+            tg,
+            (exact_rows, g.hidden),
+        )?;
+    }
     r.draft
         .gather_exact_pred(
             r.recording,
@@ -366,25 +408,20 @@ fn refine_transition_deltas(
             },
         )
         .map_err(error)?;
-    if !try_record_dense_group(
-        r,
-        gated,
-        &[(&ds.writes[last_layer], write_delta)],
-        exact_rows,
-        scratch,
-    )? {
+    if !try_record_dense_group(r, gated, &[(&ds.last_write_gram, mg)], exact_rows, scratch)? {
         record_gemm(
             r,
-            &ds.writes[last_layer],
+            &ds.last_write_gram,
             gated,
-            write_delta,
+            mg,
             (exact_rows, ds_geom.message_dim),
         )?;
     }
     Ok(())
 }
 
-/// Run last-write candidate refinement and greedy causal token walk after top-K selection.
+/// Run factorized last-write candidate refinement and greedy causal token walk after top-K
+/// selection, reading each candidate row from `lm_head` once instead of `top_k` times.
 pub(super) fn record_candidates(
     r: &Recorder<'_>,
     weights: &DraftWeights,
@@ -396,26 +433,45 @@ pub(super) fn record_candidates(
     let g = weights.geometry;
     let candidates = buffer(&w.candidates)?;
     let scores = buffer(&ds_bufs.scores)?;
-    let lm_head = weights
-        .head
-        .dense()
-        .ok_or_else(|| Error::unsupported("spine-draft requires a dense BF16 target lm_head"))?;
+    let lm_head = weights.head.draft_weight()?;
 
-    refine_transition_deltas(r, weights, w, (ds, ds_geom), ds_bufs, anchors)?;
     r.draft
-        .refine_scores(
+        .cand_base(
             r.recording,
-            DraftRefineScores {
-                scores,
+            DraftCandBase {
+                head_cand_norm: buffer(&ds_bufs.head_cand_norm)?,
+                base_scores: buffer(&ds_bufs.base_scores)?,
+                raw_sq: buffer(&ds_bufs.raw_sq)?,
+                raw_rms: buffer(&ds_bufs.raw_rms)?,
                 pre_final: buffer(&ds_bufs.final_pre)?,
-                delta: buffer(&ds_bufs.write_delta)?,
                 norm_w: buffer(&weights.norm)?,
-                lm_head: buffer(lm_head.allocation())?,
+                lm_head,
                 candidates,
                 slots: w.slots,
                 block: g.block,
                 top_k: g.top_k,
                 hidden: g.hidden,
+            },
+        )
+        .map_err(error)?;
+    record_factor_projections(r, weights, w, (ds, ds_geom), ds_bufs, anchors)?;
+    r.draft
+        .factor_scores(
+            r.recording,
+            DraftFactorScores {
+                scores,
+                base_scores: buffer(&ds_bufs.base_scores)?,
+                raw_sq: buffer(&ds_bufs.raw_sq)?,
+                raw_rms: buffer(&ds_bufs.raw_rms)?,
+                xw: buffer(&ds_bufs.xw)?,
+                tg: buffer(&ds_bufs.tg)?,
+                mg: buffer(&ds_bufs.mg)?,
+                gated: buffer(&ds_bufs.gated)?,
+                slots: w.slots,
+                block: g.block,
+                top_k: g.top_k,
+                hidden: g.hidden,
+                msg_dim: ds_geom.message_dim,
                 rms_eps: g.epsilon,
             },
         )

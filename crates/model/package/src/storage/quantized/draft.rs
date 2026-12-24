@@ -3,7 +3,8 @@ use super::{DeviceWeight, QuantizedPackage, WeightSource, WeightView};
 use crate::providers::dflash2::DFlash2Config;
 use crate::providers::dflash2::gguf::ARCH as DFLASH2_GGUF;
 use crate::providers::dspine::{
-    self, DSpineBridgeConfig, MappedBridgeWeight, declares_dspine, parse_dspine,
+    self, DSpineBridgeConfig, EXPECTED_METADATA_VERSION, MappedBridgeWeight, VERSION_METADATA_KEYS,
+    clamp_window_to_target, declares_dspine, declares_dspine2, is_native_config, parse_dspine,
 };
 use crate::storage::gguf::{GgufPackage, GgufSlot};
 use crate::storage::source::TensorFiles;
@@ -21,6 +22,15 @@ pub type FeatureLowering = fn(&mut DataflowGraph, &[usize], usize) -> Result<()>
 const SHARD_PREFIX: &str = "draft/";
 /// Weight block a vLLM `fp8` draft declares when its configuration omits `weight_block_size`.
 const DEFAULT_FP8_BLOCK: [usize; 2] = [128, 128];
+/// Read budget for validating the terminal-disabled zero projection tensor.
+const TERMINAL_PROJECTION_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Byte width of one scalar `I64` metadata version marker.
+const METADATA_VERSION_BYTES: u64 = 8;
+/// Byte width of one `F32` element.
+const F32_BYTE_WIDTH: usize = size_of::<f32>();
+/// Magnitude mask ignoring the sign bit in IEEE-754 `F16`/`BF16` encodings.
+const FLOAT16_MAGNITUDE_MASK: u16 = 0x7fff;
+
 /// Tensor-name suffixes that carry scales or calibration, never weights of their own.
 const SCALE_SUFFIXES: [&str; 5] = [
     ".weight_scale",
@@ -79,6 +89,11 @@ impl QuantizedPackage {
         let raw = source.require_config()?;
         let value: serde_json::Value =
             serde_json::from_slice(raw).map_err(|e| Error::invalid(e.to_string()))?;
+        if declares_dspine2(&value) {
+            return Err(Error::unsupported(
+                "DSpine2 (Qwen4DSpine2DraftModel) shared-target-state drafting is not yet implemented",
+            ));
+        }
         if declares_dspine(&value) {
             return self.attach_dspine_source(&source, raw, &value, lower_features);
         }
@@ -143,16 +158,65 @@ impl QuantizedPackage {
         value: &serde_json::Value,
         lower_features: FeatureLowering,
     ) -> Result<()> {
-        let (config, bridge) = parse_dspine(raw)?;
+        let (mut config, bridge) = parse_dspine(raw)?;
+        clamp_window_to_target(&mut config, self.imported.model.max_sequence);
         self.check_draft(&config)?;
         let block = fp8_block(&value["quantization_config"])?;
         let sources = self.read_draft_sources(source)?;
+        if is_native_config(value) {
+            self.validate_dspine_metadata(&sources, &bridge)?;
+        }
         let weights = map_dspine_weights(&sources, block, config.num_hidden_layers, &bridge)?;
         let fc = weights
             .get("fc.weight")
             .ok_or_else(|| Error::invalid("DSpine package is missing fc.weight"))?;
         let taps = column_blocks(fc, config.hidden_size, config.geometry().target_taps.len())?;
         self.bind_draft(config, Some(bridge), weights, taps, lower_features)
+    }
+
+    fn validate_dspine_metadata(
+        &mut self,
+        sources: &BTreeMap<String, WeightSource>,
+        bridge: &DSpineBridgeConfig,
+    ) -> Result<()> {
+        for key in VERSION_METADATA_KEYS {
+            let meta = sources
+                .get(key)
+                .ok_or_else(|| Error::invalid(format!("DSpine package is missing {key}")))?;
+            if meta.dtype != TensorDtype::I64
+                || !meta.shape.is_empty()
+                || meta.bytes != METADATA_VERSION_BYTES
+            {
+                return Err(Error::invalid(format!(
+                    "DSpine metadata tensor {key} must be a scalar I64"
+                )));
+            }
+            let bytes = self.read(meta, METADATA_VERSION_BYTES)?;
+            let raw: [u8; size_of::<i64>()] = bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::invalid(format!("DSpine metadata tensor {key} truncated")))?;
+            let version = i64::from_le_bytes(raw);
+            if version != EXPECTED_METADATA_VERSION {
+                return Err(Error::invalid(format!(
+                    "unsupported DSpine {key}: expected {EXPECTED_METADATA_VERSION}, got {version}"
+                )));
+            }
+        }
+        let out_key = "selected_prefix_bridge.out.weight";
+        let out = sources
+            .get(out_key)
+            .ok_or_else(|| Error::invalid(format!("DSpine package is missing {out_key}")))?;
+        if out.shape != [bridge.transfer_dim, bridge.message_dim] || !out.dtype.is_host_float() {
+            return Err(Error::invalid("DSpine terminal projection shape mismatch"));
+        }
+        let bytes = self.read(out, TERMINAL_PROJECTION_MAX_BYTES)?;
+        if !all_float_elements_zero(out.dtype, &bytes) {
+            return Err(Error::invalid(
+                "terminal-disabled DSpine checkpoint contains a nonzero terminal projection",
+            ));
+        }
+        Ok(())
     }
 
     /// Check that `config` is a `DFlash2` draft this target can carry.
@@ -326,6 +390,22 @@ fn dense_source(name: &str, slot: &GgufSlot) -> Result<WeightSource> {
     })
 }
 
+fn all_float_elements_zero(dtype: TensorDtype, bytes: &[u8]) -> bool {
+    match dtype {
+        TensorDtype::F32 => bytes
+            .as_chunks::<F32_BYTE_WIDTH>()
+            .0
+            .iter()
+            .all(|chunk| f32::from_le_bytes(*chunk) == 0.0),
+        TensorDtype::BF16 | TensorDtype::F16 => bytes
+            .as_chunks::<{ size_of::<u16>() }>()
+            .0
+            .iter()
+            .all(|chunk| (u16::from_le_bytes(*chunk) & FLOAT16_MAGNITUDE_MASK) == 0),
+        _ => false,
+    }
+}
+
 fn slice_bridge_stack(
     source: &WeightSource,
     prefix: &str,
@@ -355,8 +435,8 @@ fn slice_bridge_stack(
         let offset = (idx as u64)
             .checked_mul(slice_elems)
             .ok_or_else(|| Error::invalid("DSpine slice offset overflow"))?;
+        let slot = format!("{prefix}.{idx}.{suffix}");
         let layer_source = WeightSource {
-            name: format!("{prefix}.{idx}.{suffix}"),
             shape: vec![*rows, *cols],
             bytes: slice_bytes,
             view: Some(WeightView {
@@ -367,15 +447,12 @@ fn slice_bridge_stack(
             }),
             ..source.clone()
         };
-        entries.push((
-            layer_source.name.clone(),
-            DeviceWeight::Float { data: layer_source },
-        ));
+        entries.push((slot, DeviceWeight::Float { data: layer_source }));
     }
     Ok(entries)
 }
 
-fn map_dspine_weights(
+pub(super) fn map_dspine_weights(
     sources: &BTreeMap<String, WeightSource>,
     block: Option<[usize; 2]>,
     num_layers: usize,

@@ -442,6 +442,18 @@ fn stacked_verify_matches_scalar_reference() {
             bf16_io: true,
             encoding: KvCacheEncoding::Fp8E4m3,
         },
+        // A full 96-row CTA at d256 (e.g., 16-wide verification x 6 query heads/KV head).
+        Case {
+            heads: 24,
+            kv_heads: 4,
+            dim: 256,
+            group: 16,
+            bases: &[256],
+            window: 0,
+            parts: 8,
+            bf16_io: true,
+            encoding: KvCacheEncoding::NvFp4,
+        },
         // A full 64-row CTA at d128 with a sliding window.
         Case {
             heads: 16,
