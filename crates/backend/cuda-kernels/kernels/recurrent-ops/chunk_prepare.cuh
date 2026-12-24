@@ -1,6 +1,8 @@
 // Chunked WY recurrence normalize and prepare implementations and entries.
 #pragma once
 
+#include "chunk_solve.cuh"
+
 namespace {
 
 template <typename ActT>
@@ -68,6 +70,7 @@ __device__ __forceinline__ void rec_chunk_prepare_impl(
     int dim,
     int lanes,
     int chunk) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int head = static_cast<int>(blockIdx.x);
     const int c_idx = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
@@ -79,6 +82,10 @@ __device__ __forceinline__ void rec_chunk_prepare_impl(
     }
     const int base = metadata[0];
     const int count = metadata[1];
+    // The scan stops at the last chunk with a token.
+    if (row_beg >= count) {
+        return;
+    }
     const int offset = metadata[2];
     const int key = (head / key_run) % kh;
     const int qkv_stride = 2 * kh + vh;
@@ -114,17 +121,11 @@ __device__ __forceinline__ void rec_chunk_prepare_impl(
     }
     __syncthreads();
 
-    __shared__ float s_a[MAX_CHUNK * (MAX_CHUNK - 1) / 2];
-    __shared__ union {
-        struct {
-            uint16_t q[MAX_CHUNK][72];
-            uint16_t k[MAX_CHUNK][72];
-        } qk;
-        // Exact unit-lower-triangular forward substitution workspace (~33.3 KiB).
-        float col[CHUNK_PREPARE_THREADS][MAX_CHUNK + 1];
-    } work;
+    __shared__ SolveMatrix s_solve;
+    __shared__ SolveWork work;
+    float* const s_a = s_solve.a;
+    __shared__ float s_wg[MAX_CHUNK];
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     {
         constexpr int PREP_D_SLICE = 64;
         constexpr int MAX_PREP_NT = MAX_CHUNK / 8;
@@ -139,11 +140,11 @@ __device__ __forceinline__ void rec_chunk_prepare_impl(
                 const int d = d_beg + dc;
                 if (r < c_len && d < dim) {
                     const int64_t off = (static_cast<int64_t>(key) * lanes + row_beg + r) * dim + d;
-                    work.qk.q[r][dc] = queries[off];
-                    work.qk.k[r][dc] = keys[off];
+                    work.rows[0][r][dc] = queries[off];
+                    work.rows[1][r][dc] = keys[off];
                 } else {
-                    work.qk.q[r][dc] = 0;
-                    work.qk.k[r][dc] = 0;
+                    work.rows[0][r][dc] = 0;
+                    work.rows[1][r][dc] = 0;
                 }
             }
             __syncthreads();
@@ -157,15 +158,15 @@ __device__ __forceinline__ void rec_chunk_prepare_impl(
                     uint32_t a_q[4];
                     const int sm_r = i_beg + (lane & 15);
                     const int sm_c = ks + ((lane >> 4) * 8);
-                    ldmatrix_x4(a_k, cvta_shared_u32(&work.qk.k[sm_r][sm_c]));
-                    ldmatrix_x4(a_q, cvta_shared_u32(&work.qk.q[sm_r][sm_c]));
+                    ldmatrix_x4(a_k, cvta_shared_u32(&work.rows[1][sm_r][sm_c]));
+                    ldmatrix_x4(a_q, cvta_shared_u32(&work.rows[0][sm_r][sm_c]));
                     #pragma unroll
                     for (int nt = 0; nt < MAX_PREP_NT; ++nt) {
                         if (nt < num_nt) {
                             uint32_t b_k[2];
                             const int b_r = nt * 8 + (lane & 7);
                             const int b_c = ks + (((lane >> 3) & 1) * 8);
-                            ldmatrix_x2(b_k, cvta_shared_u32(&work.qk.k[b_r][b_c]));
+                            ldmatrix_x2(b_k, cvta_shared_u32(&work.rows[1][b_r][b_c]));
                             mma_bf16_m16n8k16(acc_kk[nt], a_k, b_k);
                             mma_bf16_m16n8k16(acc_qk[nt], a_q, b_k);
                         }
@@ -244,98 +245,34 @@ __device__ __forceinline__ void rec_chunk_prepare_impl(
             }
         }
     }
-#else
-    {
-        const int k_chunks = (dim + WARP_SIZE - 1) / WARP_SIZE;
-        for (int i = warp; i < c_len; i += CHUNK_PREPARE_WARPS) {
-            const int lane_i = row_beg + i;
-            const int64_t qi_off = (static_cast<int64_t>(key) * lanes + lane_i) * dim;
-            float q_i[MAX_K_CHUNKS];
-            float k_i[MAX_K_CHUNKS];
-            for (int kc = 0; kc < k_chunks; ++kc) {
-                const int d = kc * WARP_SIZE + lane;
-                q_i[kc] = (d < dim) ? bf16_load(queries, qi_off + d) : 0.0f;
-                k_i[kc] = (d < dim) ? bf16_load(keys, qi_off + d) : 0.0f;
-            }
-            const int a_row = i * (i - 1) / 2;
-            for (int j = 0; j <= i; ++j) {
-                const int lane_j = row_beg + j;
-                const int64_t kj_off = (static_cast<int64_t>(key) * lanes + lane_j) * dim;
-                float kk_dot = 0.0f;
-                float qk_dot = 0.0f;
-                for (int kc = 0; kc < k_chunks; ++kc) {
-                    const int d = kc * WARP_SIZE + lane;
-                    if (d < dim) {
-                        const float kj = bf16_load(keys, kj_off + d);
-                        kk_dot += k_i[kc] * kj;
-                        qk_dot += q_i[kc] * kj;
-                    }
-                }
-                kk_dot = warp_sum(kk_dot);
-                qk_dot = warp_sum(qk_dot);
-                if (lane == 0) {
-                    const float rel = expf(s_g[i] - s_g[j]);
-                    if (i > j) {
-                        s_a[a_row + j] = kk_dot * rel * s_b[i];
-                    }
-                    const int64_t p_off = (static_cast<int64_t>(head) * lanes + lane_i) * chunk + j;
-                    bf16_store(p, p_off, qk_dot * rel);
-                }
-            }
-            const int64_t p_row = (static_cast<int64_t>(head) * lanes + lane_i) * chunk;
-            for (int j = i + 1 + lane; j < chunk; j += WARP_SIZE) {
-                p[p_row + j] = 0;
-            }
+    __syncthreads();
+    if (tid < c_len) {
+        s_wg[tid] = s_b[tid] * s_exp_g[tid];
+    }
+    solve_invert(s_solve, work, s_b, s_exp_g, c_len, tid);
+
+    const int64_t first = (static_cast<int64_t>(head) * lanes + row_beg) * dim;
+    const int64_t key_first = (static_cast<int64_t>(key) * lanes + row_beg) * dim;
+    #pragma unroll 1
+    for (int d_beg = 0; d_beg < dim; d_beg += SOLVE_SLICE) {
+        for (int idx = tid; idx < MAX_CHUNK * SOLVE_SLICE; idx += CHUNK_PREPARE_THREADS) {
+            const int r = idx / SOLVE_SLICE;
+            const int dc = idx % SOLVE_SLICE;
+            const int d = d_beg + dc;
+            const int lane_r = row_beg + r;
+            const bool stored = r < c_len && d < dim;
+            const bool active = stored && lane_r < count && base + lane_r + offset >= 0;
+            const float value =
+                active ? act_load(qkv, (static_cast<int64_t>(lane_r) * qkv_stride + 2 * kh + head) * dim + d) : 0.0f;
+            bf16_store(work.rows[0][r], dc, value);
+            work.rows[1][r][dc] = stored ? keys[key_first + static_cast<int64_t>(r) * dim + d] : 0;
         }
+        __syncthreads();
+        solve_apply(u + first, s_solve.inverse[0], work.rows[0], s_b, c_len, d_beg, dim, tid);
+        solve_apply(w + first, s_solve.inverse[1], work.rows[1], s_wg, c_len, d_beg, dim, tid);
+        __syncthreads();
     }
 #endif
-    __syncthreads();
-
-    float* col = work.col[tid];
-    // Each pass first stages every row's right-hand side with independent loads, then runs the
-    // forward substitution in place, so the dependent chain reads only shared memory and keeps
-    // the sequential row and column order of the exact solve.
-    for (int d = tid; d < dim; d += CHUNK_PREPARE_THREADS) {
-        for (int i = 0; i < c_len; ++i) {
-            const int lane_i = row_beg + i;
-            const bool active = (lane_i < count) && (base + lane_i + offset >= 0);
-            const float v_raw =
-                active ? act_load(qkv, (static_cast<int64_t>(lane_i) * qkv_stride + 2 * kh + head) * dim + d)
-                       : 0.0f;
-            col[i] = s_b[i] * v_raw;
-        }
-        for (int i = 0; i < c_len; ++i) {
-            float u_val = col[i];
-            const int a_row = i * (i - 1) / 2;
-            // Unrolled so the shared loads run ahead of the sequential FMA chain.
-            #pragma unroll 8
-            for (int j = 0; j < i; ++j) {
-                u_val -= s_a[a_row + j] * col[j];
-            }
-            col[i] = u_val;
-            const int64_t dst = (static_cast<int64_t>(head) * lanes + row_beg + i) * dim + d;
-            bf16_store(u, dst, u_val);
-        }
-    }
-    for (int d = tid; d < dim; d += CHUNK_PREPARE_THREADS) {
-        for (int i = 0; i < c_len; ++i) {
-            const int lane_i = row_beg + i;
-            const float k_raw =
-                bf16_load(keys, (static_cast<int64_t>(key) * lanes + lane_i) * dim + d);
-            col[i] = s_b[i] * s_exp_g[i] * k_raw;
-        }
-        for (int i = 0; i < c_len; ++i) {
-            float w_val = col[i];
-            const int a_row = i * (i - 1) / 2;
-            #pragma unroll 8
-            for (int j = 0; j < i; ++j) {
-                w_val -= s_a[a_row + j] * col[j];
-            }
-            col[i] = w_val;
-            const int64_t dst = (static_cast<int64_t>(head) * lanes + row_beg + i) * dim + d;
-            bf16_store(w, dst, w_val);
-        }
-    }
 }
 
 }  // namespace
