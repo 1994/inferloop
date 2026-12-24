@@ -422,7 +422,7 @@ fn verify_chunk_path(
     meta_dev: &Allocation<i32>,
     ref_scan: &[f32],
 ) {
-    const CHUNK: usize = 4;
+    const CHUNK: usize = 8;
     let rec_family = &kernels(0).recurrent;
     let [qkv_dev, g_betas, g_decays] = inputs;
     let (kh, vh, dim, lanes) = (shape.key_heads, shape.value_heads, shape.dim, shape.lanes);

@@ -6,46 +6,109 @@ namespace {
 constexpr int SCAN_MMA_THREADS = 128;
 constexpr int SCAN_MMA_DIM = 128;
 
-// Stage one 64-row block of `[c_len, 128]` BF16 values in shared memory, each row scaled when
-// `scale` is given. A thread issues all its global loads before it uses the first, so the block
-// costs one memory latency instead of one per load.
-__device__ __forceinline__ void stage_chunk_rows(
-    uint16_t (*dst)[136],
-    const uint16_t* __restrict__ src,
-    int64_t row_base,
-    int c_len,
-    int tid,
-    const float* scale) {
-    constexpr int WORDS = SCAN_MMA_DIM / 8;
-    constexpr int LOADS = MAX_CHUNK * WORDS / SCAN_MMA_THREADS;
+// One thread's share of a 64-row block of `[rows, 128]` BF16 values on its way to shared memory.
+// Issuing the loads a chunk ahead lets their memory latency pass behind the products in between.
+struct StagedRows {
+    static constexpr int WORDS = SCAN_MMA_DIM / 8;
+    static constexpr int LOADS = MAX_CHUNK * WORDS / SCAN_MMA_THREADS;
     uint4 vals[LOADS];
+
+    __device__ __forceinline__ void request_rows(
+        const uint16_t* __restrict__ src, int64_t row_base, int rows, int tid) {
+        // One base address per thread; its loads sit whole rows apart at constant offsets.
+        const uint16_t* const base = src + (row_base * WORDS + tid) * 8;
 #pragma unroll
-    for (int n = 0; n < LOADS; ++n) {
-        const int idx = n * SCAN_MMA_THREADS + tid;
-        const int r = idx / WORDS;
-        const int d8 = (idx % WORDS) * 8;
-        vals[n] = make_uint4(0, 0, 0, 0);
-        if (r < c_len) {
-            vals[n] = *reinterpret_cast<const uint4*>(&src[(row_base + r) * SCAN_MMA_DIM + d8]);
-        }
-    }
-#pragma unroll
-    for (int n = 0; n < LOADS; ++n) {
-        const int idx = n * SCAN_MMA_THREADS + tid;
-        const int r = idx / WORDS;
-        const int d8 = (idx % WORDS) * 8;
-        if (scale != nullptr && r < c_len) {
-            const float factor = scale[r];
-            uint32_t* words = reinterpret_cast<uint32_t*>(&vals[n]);
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&words[k]));
-                words[k] = pack_bf16x2(f2.x * factor, f2.y * factor);
+        for (int n = 0; n < LOADS; ++n) {
+            if (n * (SCAN_MMA_THREADS / WORDS) + tid / WORDS < rows) {
+                vals[n] = *reinterpret_cast<const uint4*>(base + n * SCAN_MMA_THREADS * 8);
             }
         }
-        *reinterpret_cast<uint4*>(&dst[r][d8]) = vals[n];
     }
-}
+
+    // Store the first `rows` rows, each scaled when `scale` is given, and zero the others.
+    __device__ __forceinline__ void stage_rows(
+        uint16_t (*dst)[136], int rows, int tid, const float* scale) const {
+#pragma unroll
+        for (int n = 0; n < LOADS; ++n) {
+            const int idx = n * SCAN_MMA_THREADS + tid;
+            const int r = idx / WORDS;
+            uint4 word = r < rows ? vals[n] : make_uint4(0, 0, 0, 0);
+            if (scale != nullptr && r < rows) {
+                const float factor = scale[r];
+                uint32_t* pairs = reinterpret_cast<uint32_t*>(&word);
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const float2 f2 =
+                        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pairs[k]));
+                    pairs[k] = pack_bf16x2(f2.x * factor, f2.y * factor);
+                }
+            }
+            *reinterpret_cast<uint4*>(&dst[r][(idx % WORDS) * 8]) = word;
+        }
+    }
+};
+
+// One thread's share of a chunk's `[rows, rows]` product matrix, whose rows are `chunk` apart.
+struct StagedProducts {
+    static constexpr int WORDS = MAX_CHUNK / 8;
+    static constexpr int LOADS = MAX_CHUNK * WORDS / SCAN_MMA_THREADS;
+    uint4 vals[LOADS];
+
+    __device__ __forceinline__ void request_products(
+        const uint16_t* __restrict__ src, int64_t row_base, int rows, int chunk, int tid) {
+        const int j = (tid % WORDS) * 8;
+        const uint16_t* const base = src + (row_base + tid / WORDS) * chunk + j;
+#pragma unroll
+        for (int n = 0; n < LOADS; ++n) {
+            const int down = n * (SCAN_MMA_THREADS / WORDS);
+            if (down + tid / WORDS < rows && j < rows) {
+                vals[n] = *reinterpret_cast<const uint4*>(base + down * chunk);
+            }
+        }
+    }
+
+    __device__ __forceinline__ void stage_products(uint16_t (*dst)[72], int rows, int tid) const {
+#pragma unroll
+        for (int n = 0; n < LOADS; ++n) {
+            const int idx = n * SCAN_MMA_THREADS + tid;
+            const int r = idx / WORDS;
+            const int j = (idx % WORDS) * 8;
+            uint4 word = r < rows && j < rows ? vals[n] : make_uint4(0, 0, 0, 0);
+            uint16_t* columns = reinterpret_cast<uint16_t*>(&word);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                if (j + k >= rows) {
+                    columns[k] = 0;
+                }
+            }
+            *reinterpret_cast<uint4*>(&dst[r][j]) = word;
+        }
+    }
+};
+
+// One thread's share of a chunk's `U`; a warp that needs none passes a negative `column`.
+struct StagedUpdates {
+    __nv_bfloat162 u[MAX_CHUNK / 16][2];
+
+    __device__ __forceinline__ void request_updates(
+        const uint16_t* __restrict__ src,
+        int64_t row_base,
+        int rows,
+        int lane,
+        int column) {
+        if (column < 0) {
+            return;
+        }
+        const uint16_t* const base = src + (row_base + (lane >> 2)) * SCAN_MMA_DIM + column;
+#pragma unroll
+        for (int half = 0; half < MAX_CHUNK / 8; ++half) {
+            if (half * 8 + (lane >> 2) < rows) {
+                u[half / 2][half % 2] =
+                    *reinterpret_cast<const __nv_bfloat162*>(base + half * 8 * SCAN_MMA_DIM);
+            }
+        }
+    }
+};
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 // Where one thread's part of a `[128, 16]` state tile sits: warp `(kw, vw)` holds 64 key rows by
@@ -75,6 +138,32 @@ struct StateTile {
     }
 };
 
+// Add this warp's half of `mat * S_0` for the first `blocks` 16-row blocks of a chunk. The
+// constant trip counts keep `acc` in registers instead of on the stack.
+__device__ __forceinline__ void multiply_state(
+    float (*acc)[4],
+    const uint16_t (*mat)[136],
+    const uint16_t (*state)[24],
+    int blocks,
+    int lane,
+    const StateTile& tile) {
+#pragma unroll
+    for (int mb = 0; mb < MAX_CHUNK / 16; ++mb) {
+        if (mb >= blocks) {
+            continue;
+        }
+#pragma unroll
+        for (int kb = 0; kb < 4; ++kb) {
+            const int k_off = tile.kw * 64 + kb * 16;
+            uint32_t a[4];
+            uint32_t b[2];
+            ldmatrix_x4(a, cvta_shared_u32(&mat[mb * 16 + (lane & 15)][k_off + (lane >> 4) * 8]));
+            ldmatrix_x2_trans(b, cvta_shared_u32(&state[k_off + (lane & 15)][tile.vw * 8]));
+            mma_bf16_m16n8k16(acc[mb], a, b);
+        }
+    }
+}
+
 // Advance `reg` from the state before a chunk to the state after its first `rows` tokens:
 // S_rows = exp(g_last) * S_0 + sum_{i < rows} (exp(g_last - g_i) * K_i) * upd_i, where g_last is
 // g_{rows - 1}. The updates of a row depend on no later row, so any prefix of the chunk is exact.
@@ -85,8 +174,7 @@ __device__ __forceinline__ void advance_state(
     const uint16_t (*upd)[24],
     float* exp_decay,
     const float* g,
-    const uint16_t* __restrict__ keys,
-    int64_t row_base,
+    const StagedRows& keys,
     int rows,
     int tid,
     const StateTile& tile) {
@@ -104,7 +192,7 @@ __device__ __forceinline__ void advance_state(
         }
     }
     __syncthreads();
-    stage_chunk_rows(mat, keys, row_base, rows, tid, exp_decay);
+    keys.stage_rows(mat, rows, tid, exp_decay);
     __syncthreads();
     const int k_iters = (rows + 15) / 16;
     for (int ib = 0; ib < k_iters; ++ib) {

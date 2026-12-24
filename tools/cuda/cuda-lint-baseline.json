@@ -29,8 +29,8 @@
     "projection-ops/fp8_gemv.cuh::fp8_gemv_impl": 191,
     "projection-ops/fp8_mma_entries.cuh::fp8_mma_gemm_impl": 270,
     "projection-ops/fp8_mma_loops.cuh::fp8_mma_fast_loop": 190,
-    "recurrent-ops/chunk_prepare.cuh::rec_chunk_prepare_impl": 213,
+    "recurrent-ops/chunk_prepare.cuh::rec_chunk_prepare_impl": 173,
     "recurrent-ops/chunk_scan.cuh::rec_chunk_scan": 192,
-    "recurrent-ops/chunk_scan.cuh::rec_chunk_scan_mma": 312
+    "recurrent-ops/chunk_scan.cuh::rec_chunk_scan_mma": 287
   }
 }
