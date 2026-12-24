@@ -35,7 +35,7 @@ const CONV_FWD_ROWS: usize = 8;
 const CONV_FWD_CHANNELS: usize = 4;
 const WARP_THREADS: u32 = 32;
 const CHUNK_PREPARE_THREADS: u32 = 128;
-/// BF16 columns the chunk kernels load at once; `dim` is a multiple.
+/// BF16 columns the chunk kernels load at once; `dim` and the chunk are multiples.
 const CHUNK_WORD: usize = 8;
 /// Alignment of the sixteen-byte loads the chunk kernels read their rows with.
 const CHUNK_LOAD_ALIGN: u64 = 16;
@@ -1776,6 +1776,7 @@ impl FatbinRecurrent {
         } = shape;
         if chunk == 0
             || chunk > MAX_CHUNK
+            || !chunk.is_multiple_of(CHUNK_WORD)
             || dim == 0
             || dim > MAX_WARP_DIM
             || !dim.is_multiple_of(CHUNK_WORD)
@@ -1793,6 +1794,8 @@ impl FatbinRecurrent {
             qkv.address(),
             w.address(),
             p.address(),
+            u.address(),
+            output.address(),
         ]
         .iter()
         .any(|address| !address.is_multiple_of(CHUNK_LOAD_ALIGN))
