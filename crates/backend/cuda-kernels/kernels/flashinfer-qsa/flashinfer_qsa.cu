@@ -74,14 +74,15 @@ __global__ void fi_qsa_prepare_input(
     int window,
     int compress,
     int top_blocks,
-    int topk_tokens) {
+    int topk_tokens,
+    int group_rows) {
     const int row = static_cast<int>(blockIdx.x);
     if (row >= rows) {
         return;
     }
     const int tid = static_cast<int>(threadIdx.x);
     if (tid == 0) {
-        token_to_req[row] = 0;
+        token_to_req[row] = row / group_rows;
     }
     const int row_q_elems = query_heads * head_dim;
     const float* q_src = q_f32 + static_cast<int64_t>(row) * row_q_elems;

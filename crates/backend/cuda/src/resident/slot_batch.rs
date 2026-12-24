@@ -8,6 +8,7 @@ mod lead;
 pub(in crate::resident) mod recurrent;
 pub(in crate::resident) mod replay;
 pub(in crate::resident) mod rope;
+pub(in crate::resident) mod sparse;
 pub(in crate::resident) mod states;
 pub(in crate::resident) mod verify;
 mod verify_attention;
@@ -164,6 +165,13 @@ pub(super) const fn batched_lanes(width: usize, verify: usize, paged_kv: bool) -
         VERIFY_LANES if paged_kv => None,
         _ => width.checked_mul(verify),
     }
+}
+
+/// Rows of the pool's widest sparse attention launch: every candidate lane of every slot.
+fn sparse_rows(slots: usize, verify: usize) -> Result<usize> {
+    slots
+        .checked_mul(verify.max(1))
+        .ok_or_else(|| Error::invalid("pool sparse attention rows overflow"))
 }
 
 fn pool_uses_paged_kv(weights: &ProgramWeights) -> bool {
@@ -692,7 +700,11 @@ impl SlotPool {
             .transpose()?
             .unwrap_or(0);
         let lanes = lanes
-            .checked_add(attention_decode::sparse_scratch_bytes(graph, verify, profile)? as u64)
+            .checked_add(attention_decode::sparse_scratch_bytes(
+                graph,
+                sparse_rows(slots, verify)?,
+                profile,
+            )? as u64)
             .ok_or_else(|| Error::invalid("pool attention bytes overflow"))?;
         if verify < 2 {
             return Ok(lanes);
@@ -1159,9 +1171,9 @@ impl SlotPool {
         geometry: (usize, usize, usize),
         paged: bool,
     ) -> Result<attention_decode::Workspace> {
-        let (_, verify, capacity) = geometry;
+        let (slots, verify, capacity) = geometry;
         let mut attention = attention_decode::Workspace::new(device, graph, capacity)?;
-        attention.prepare_sparse(device, graph, verify.max(1))?;
+        attention.prepare_sparse(device, graph, sparse_rows(slots, verify)?)?;
         attention.prepare_pooled(device, graph, weights, geometry, paged)?;
         Ok(attention)
     }

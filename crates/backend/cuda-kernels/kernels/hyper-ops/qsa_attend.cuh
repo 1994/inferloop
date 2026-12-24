@@ -73,7 +73,9 @@ __device__ void qsa_attend_impl(
     int cache_rows,
     float attn_scale,
     float key_scale,
-    float value_scale) {
+    float value_scale,
+    int group_rows,
+    int table_width) {
     const int row = static_cast<int>(blockIdx.x) / query_heads;
     const int head = static_cast<int>(blockIdx.x) % query_heads;
     if (row >= rows) {
@@ -82,6 +84,7 @@ __device__ void qsa_attend_impl(
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid / WARP;
     const int lane = tid % WARP;
+    table += static_cast<int64_t>(row / group_rows) * table_width;
     const int pos = qsa_row_position(metadata, rule, row);
     if (pos < 0) {
         return;
@@ -220,12 +223,14 @@ __global__ void qsa_attend_f32(
     int cache_rows,
     float attn_scale,
     float key_scale,
-    float value_scale) {
+    float value_scale,
+    int group_rows,
+    int table_width) {
     await_predecessor();
     qsa_attend_impl<float, qsa_load_f32>(
         out, query, keys, values, selected_blocks, selected_counts, metadata, table, rule, rows,
         query_heads, kv_heads, head_dim, window, compress, top_blocks, kv_block, cache_rows,
-        attn_scale, key_scale, value_scale);
+        attn_scale, key_scale, value_scale, group_rows, table_width);
 }
 
 __global__ void qsa_attend_f16(
@@ -249,12 +254,14 @@ __global__ void qsa_attend_f16(
     int cache_rows,
     float attn_scale,
     float key_scale,
-    float value_scale) {
+    float value_scale,
+    int group_rows,
+    int table_width) {
     await_predecessor();
     qsa_attend_impl<uint16_t, qsa_load_f16>(
         out, query, keys, values, selected_blocks, selected_counts, metadata, table, rule, rows,
         query_heads, kv_heads, head_dim, window, compress, top_blocks, kv_block, cache_rows,
-        attn_scale, key_scale, value_scale);
+        attn_scale, key_scale, value_scale, group_rows, table_width);
 }
 
 __global__ void qsa_attend_bf16(
@@ -278,12 +285,14 @@ __global__ void qsa_attend_bf16(
     int cache_rows,
     float attn_scale,
     float key_scale,
-    float value_scale) {
+    float value_scale,
+    int group_rows,
+    int table_width) {
     await_predecessor();
     qsa_attend_impl<uint16_t, qsa_load_bf16>(
         out, query, keys, values, selected_blocks, selected_counts, metadata, table, rule, rows,
         query_heads, kv_heads, head_dim, window, compress, top_blocks, kv_block, cache_rows,
-        attn_scale, key_scale, value_scale);
+        attn_scale, key_scale, value_scale, group_rows, table_width);
 }
 
 __global__ void qsa_attend_fp8(
@@ -307,12 +316,14 @@ __global__ void qsa_attend_fp8(
     int cache_rows,
     float attn_scale,
     float key_scale,
-    float value_scale) {
+    float value_scale,
+    int group_rows,
+    int table_width) {
     await_predecessor();
     qsa_attend_impl<uint8_t, qsa_load_fp8>(
         out, query, keys, values, selected_blocks, selected_counts, metadata, table, rule, rows,
         query_heads, kv_heads, head_dim, window, compress, top_blocks, kv_block, cache_rows,
-        attn_scale, key_scale, value_scale);
+        attn_scale, key_scale, value_scale, group_rows, table_width);
 }
 
 }  // extern "C"

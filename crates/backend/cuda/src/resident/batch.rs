@@ -25,7 +25,7 @@ use super::readout::token_readout;
 use super::recurrent_lowering::Lowering as RecurrentLowering;
 use super::recurrent_prefill;
 use super::shaped::StateTensor;
-use super::slot_batch::rope;
+use super::slot_batch::{rope, sparse::shared_index};
 #[cfg(test)]
 use super::tests::prefill_demand;
 use super::{
@@ -596,6 +596,17 @@ impl BatchBuilder<'_> {
         }
         if self.record_lanes_node(scope, node, arena, lane_fp8, metadata_owner)? {
             return Ok(());
+        }
+        // Pooled roots are bound with the pool's table; narrower graphs keep one launch per lane.
+        if self.table_root.is_some()
+            && let Some(index) = shared_index(node, (lane_states, lane_fp8), self.states)
+        {
+            return self.record_slots_sparse(
+                (scope, node, arena),
+                (lane_states, lane_fp8),
+                (metadata, metadata_owner),
+                (1, Some(index)),
+            );
         }
         match dispatch32(node, self.weights) {
             Dispatch32::Linear => Err(error("slot decode linear dispatch")),
