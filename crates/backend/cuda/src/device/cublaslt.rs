@@ -256,7 +256,12 @@ fn build(device: &CudaDevice) -> Option<Context> {
     unsafe_code,
     reason = "Audited launch: the operands are live device tensors whose extents the caller checked against each other"
 )]
-unsafe fn launch(context: &Context, product: &Product, out_type: i32) -> StdResult<(), i32> {
+unsafe fn launch(
+    context: &Context,
+    product: &Product,
+    out_type: i32,
+    accumulate: bool,
+) -> StdResult<(), i32> {
     let Some(api) = api() else {
         return Err(-1);
     };
@@ -272,7 +277,11 @@ unsafe fn launch(context: &Context, product: &Product, out_type: i32) -> StdResu
     // caller's live buffers, and the handle's stream belongs to the same device.
     unsafe {
         let alpha = context.alpha.buffer().address() as *const c_void;
-        let beta = context.beta.buffer().address() as *const c_void;
+        let beta = if accumulate {
+            context.alpha.buffer().address()
+        } else {
+            context.beta.buffer().address()
+        } as *const c_void;
         // `out` is row-major `[m, n]`, which is column-major `[n, m]` with `ld = n`, so cuBLAS
         // computes the transposed product: `op(A) = weights`, `op(B) = activations`.
         let status = (api.gemm)(
@@ -366,7 +375,7 @@ pub fn gemm_bf16(
         .ok_or_else(|| Error::invalid("cuBLAS handle unavailable for this device"))?;
     let product = Product::new(extents, activations, weights, out)?;
     // SAFETY: the three buffers are live for the call and their extents were just checked.
-    let status = unsafe { launch(&context, &product, DATATYPE_F32) };
+    let status = unsafe { launch(&context, &product, DATATYPE_F32, false) };
     status.map_err(|code| Error::new(ErrorCode::Backend, format!("cublasGemmEx status {code}")))
 }
 
@@ -390,7 +399,7 @@ pub fn gemm_bf16_out(
         .ok_or_else(|| Error::invalid("cuBLAS handle unavailable for this device"))?;
     let product = Product::checked(extents, activations, weights, out)?;
     // SAFETY: the three buffers are live for the call and their extents were just checked.
-    let status = unsafe { launch(&context, &product, DATATYPE_BF16) };
+    let status = unsafe { launch(&context, &product, DATATYPE_BF16, false) };
     status.map_err(|code| Error::new(ErrorCode::Backend, format!("cublasGemmEx status {code}")))
 }
 
@@ -481,9 +490,9 @@ impl Support {
             &context,
             [m, n, k],
             scratch.operand(),
-            weight,
+            tensor_buffer(weight)?,
             out.operand(),
-            DATATYPE_F32,
+            (DATATYPE_F32, &[false]),
         )
     }
 
@@ -524,9 +533,9 @@ impl Support {
             &context,
             [m, n, k],
             activations.operand(),
-            weight,
+            tensor_buffer(weight)?,
             out.operand(),
-            out_datatype,
+            (out_datatype, &[false]),
         )
     }
 
@@ -539,22 +548,70 @@ impl Support {
         context: &Arc<Context>,
         [m, n, k]: [usize; GEMM_OPERANDS],
         activations: Buffer<'_, Bf16>,
-        weight: &Matrix<bf16>,
+        weight: Buffer<'_, Bf16>,
         out: Buffer<'_, O>,
-        out_datatype: i32,
+        (out_datatype, accumulates): (i32, &[bool]),
     ) -> Result<()> {
-        let Ok(product) = Product::checked([m, n, k], activations, tensor_buffer(weight)?, out)
-        else {
+        let Ok(product) = Product::checked([m, n, k], activations, weight, out) else {
             return Ok(());
         };
-        // SAFETY: the operands are live allocations whose extents were checked, and the stream
-        // belongs to this device.
-        let status = unsafe { launch(context, &product, out_datatype) };
-        status.map_err(|code| device_error(format!("cublasGemmEx warmup status {code}")))?;
+        for &accumulate in accumulates {
+            // SAFETY: the operands are live allocations whose extents were checked, and the stream
+            // belongs to this device.
+            let status = unsafe { launch(context, &product, out_datatype, accumulate) };
+            status.map_err(|code| device_error(format!("cublasGemmEx warmup status {code}")))?;
+        }
         self.device
             .reclaim_barrier()
             .map_err(|error| device_error(error.to_string()))?;
         Ok(())
+    }
+
+    /// Warm cuBLAS for an arbitrary raw BF16 weight buffer (both `beta = 0` and `beta = 1`)
+    /// without gating on `vendor_dense`, e.g., for low-rank adapter projections.
+    ///
+    /// # Errors
+    /// Propagates driver or cuBLAS warmup failures.
+    pub fn warm_bf16_buffer(
+        &self,
+        m: usize,
+        weight: Buffer<'_, Bf16>,
+        n: usize,
+        k: usize,
+        out_f32: bool,
+    ) -> Result<()> {
+        let Some(context) = self.context.clone() else {
+            return Ok(());
+        };
+        let runtime = self.device.runtime();
+        let activations = runtime
+            .zeros::<bf16>(m.saturating_mul(k))
+            .map_err(internal)?;
+        if out_f32 {
+            let out = runtime
+                .zeros::<f32>(m.saturating_mul(n))
+                .map_err(internal)?;
+            self.warm_launch(
+                &context,
+                [m, n, k],
+                activations.operand(),
+                weight,
+                out.operand(),
+                (DATATYPE_F32, &[false, true]),
+            )
+        } else {
+            let out = runtime
+                .zeros::<bf16>(m.saturating_mul(n))
+                .map_err(internal)?;
+            self.warm_launch(
+                &context,
+                [m, n, k],
+                activations.operand(),
+                weight,
+                out.operand(),
+                (DATATYPE_BF16, &[false, true]),
+            )
+        }
     }
 
     /// Record `out[m, n] = input[m, k] * weight[n, k]^T` through cuBLAS when the shape is one the
@@ -646,6 +703,86 @@ impl Support {
         self.record_dense_bf16_typed(scope, input, weight, out, extents, DATATYPE_F32)
     }
 
+    /// Record `out[m, n] = input[m, k] * weight[n, k]^T` (or accumulate when `accumulate`) for
+    /// raw BF16 operands without gating on `vendor_dense`.
+    ///
+    /// # Errors
+    /// Propagates extent or recording failures.
+    pub fn record_bf16_gemm(
+        &self,
+        scope: &Recording<'_>,
+        input: Buffer<'_, Bf16>,
+        weight: Buffer<'_, Bf16>,
+        out: Buffer<'_, Bf16>,
+        extents: (usize, usize, usize),
+        accumulate: bool,
+    ) -> Result<bool> {
+        self.record_raw_bf16_typed(
+            scope,
+            input,
+            weight,
+            out,
+            extents,
+            DATATYPE_BF16,
+            accumulate,
+        )
+    }
+
+    /// Record `out[m, n] = input[m, k] * weight[n, k]^T` (or accumulate when `accumulate`) for
+    /// BF16 inputs and F32 output without gating on `vendor_dense`.
+    ///
+    /// # Errors
+    /// Propagates extent or recording failures.
+    pub fn record_bf16_f32_gemm(
+        &self,
+        scope: &Recording<'_>,
+        input: Buffer<'_, Bf16>,
+        weight: Buffer<'_, Bf16>,
+        out: Buffer<'_, f32>,
+        extents: (usize, usize, usize),
+        accumulate: bool,
+    ) -> Result<bool> {
+        self.record_raw_bf16_typed(scope, input, weight, out, extents, DATATYPE_F32, accumulate)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Forwards recording, operands, extents, dtype, and accumulate flag"
+    )]
+    fn record_raw_bf16_typed<O>(
+        &self,
+        scope: &Recording<'_>,
+        input: Buffer<'_, Bf16>,
+        weight: Buffer<'_, Bf16>,
+        out: Buffer<'_, O>,
+        (m, n, k): (usize, usize, usize),
+        out_datatype: i32,
+        accumulate: bool,
+    ) -> Result<bool> {
+        let Some(context) = self.context.clone() else {
+            return Ok(false);
+        };
+        if Some(input.len()) != m.checked_mul(k) || Some(out.len()) != m.checked_mul(n) {
+            return Ok(false);
+        }
+        let product = Product::checked([m, n, k], input, weight, out).map_err(internal)?;
+        let op = GemmBf16 {
+            context,
+            product,
+            out_datatype,
+            accumulate,
+        };
+        let keep = [input.owner(), weight.owner(), out.owner()]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect::<Vec<Owner>>();
+        scope
+            .foreign(op, keep)
+            .map_err(|error| device_error(error.to_string()))?;
+        Ok(true)
+    }
+
     fn record_dense_bf16_typed<O>(
         &self,
         scope: &Recording<'_>,
@@ -670,6 +807,7 @@ impl Support {
             context,
             product,
             out_datatype,
+            accumulate: false,
         };
         let keep = [input.owner(), weight.owner(), out.owner()]
             .into_iter()
@@ -709,6 +847,7 @@ pub struct GemmBf16 {
     context: Arc<Context>,
     product: Product,
     out_datatype: i32,
+    accumulate: bool,
 }
 
 impl GemmBf16 {
@@ -727,6 +866,7 @@ impl GemmBf16 {
             context,
             product: Product::new(extents, activations, weights, out)?,
             out_datatype: DATATYPE_F32,
+            accumulate: false,
         })
     }
 }
@@ -748,7 +888,14 @@ impl Foreign for GemmBf16 {
         }
         // SAFETY: the operand extents were checked in `new`, the recording keeps them alive, and
         // the stream matches the one the handle was created for.
-        let status = unsafe { launch(&self.context, &self.product, self.out_datatype) };
+        let status = unsafe {
+            launch(
+                &self.context,
+                &self.product,
+                self.out_datatype,
+                self.accumulate,
+            )
+        };
         status.map_err(|code| Error::new(ErrorCode::Backend, format!("cublasGemmEx status {code}")))
     }
 }

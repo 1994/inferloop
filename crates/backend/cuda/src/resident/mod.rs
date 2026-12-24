@@ -41,6 +41,7 @@ mod recurrent;
 mod recurrent_checkpoint;
 mod recurrent_lowering;
 pub(crate) mod recurrent_prefill;
+pub(crate) mod self_draft;
 pub(crate) mod shaped;
 pub(crate) mod slot_batch;
 mod small_gemm;

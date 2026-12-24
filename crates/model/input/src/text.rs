@@ -143,8 +143,9 @@ fn template_messages(messages: &[ChatMessage]) -> Result<Vec<TemplateMessage<'_>
 /// Pre-compile a package's Jinja chat template once at load time.
 fn compile_chat_template(template: &str) -> StdResult<Environment<'static>, String> {
     let mut env = Environment::new();
-    // Templates test optional variables such as `enable_thinking` for truth without defining them.
-    env.set_undefined_behavior(UndefinedBehavior::SemiStrict);
+    // Published templates are written against Jinja's default, where an omitted variable such as
+    // `enable_thinking` is false, compares unequal to everything, and prints as nothing.
+    env.set_undefined_behavior(UndefinedBehavior::Lenient);
     env.set_fuel(Some(TEMPLATE_FUEL));
     env.set_unknown_method_callback(unknown_method_callback);
     env.add_function(
