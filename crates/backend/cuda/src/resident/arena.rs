@@ -1,14 +1,11 @@
 use crate::AttentionProfile;
 use crate::constants::CONV_KERNEL_SIZE;
 use crate::constants::F32_BYTES;
-use crate::constants::NVFP4_GROUP_SIZE;
 use crate::device::CudaDevice;
-use crate::device::vendor_fp8::nvfp4::SCALE_ROWS;
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::bf16;
-use crate::kernel_source::runtime::f8e4m3fn;
 use infer_core::{Error, Result, TensorId};
-use infer_cuda_kernels::contract::{Bf16, Buffer, Fp8};
+use infer_cuda_kernels::contract::{Bf16, Buffer};
 use infer_ir::{DataflowGraph, TensorOp};
 use std::collections::BTreeMap;
 use std::mem::size_of;

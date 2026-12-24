@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt::Display;
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 pub use swiglu::Entry as SwigluEntry;

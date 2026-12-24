@@ -164,9 +164,7 @@ impl Workspace {
             let trials = match projection.kind {
                 ProjectionKind::Fp4 => resident_gemm::search_trials(projection.shape),
                 ProjectionKind::Fp8 => fp8_gemm::search_trials(projection.shape),
-                ProjectionKind::Fp4Lt
-                | ProjectionKind::Swiglu
-                | ProjectionKind::PoolDense { .. } => {
+                ProjectionKind::Swiglu | ProjectionKind::PoolDense { .. } => {
                     return Err(Error::invariant("standalone projection kind"));
                 }
             };
