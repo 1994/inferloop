@@ -260,7 +260,7 @@ const fn fp4_mma_dispatch(rows: usize, outputs: usize) -> (&'static str, usize, 
 }
 const FP4_GROUP: usize = 16;
 const PAIR_DIVISOR: usize = 2;
-/// Columns one block of the BF16 SwiGLU quantizer walks, four per thread.
+/// Columns one block of the BF16 `SwiGLU` quantizer walks, four per thread.
 const SWIGLU_BLOCK_COLUMNS: usize = 1024;
 const EMBEDDING_META_MIN: usize = 4;
 const ROTARY_META_MIN: usize = 8;
