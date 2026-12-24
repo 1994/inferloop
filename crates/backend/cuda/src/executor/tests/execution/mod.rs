@@ -6,3 +6,4 @@ mod ragged;
 mod reused_state;
 #[cfg(feature = "cuda-tile")]
 mod runtime;
+mod segments;

@@ -477,13 +477,10 @@ impl CudaExecutor {
                 index += 1;
                 continue;
             }
-            let mut end = index + 1;
-            while end < tasks.len() && outputs[end].is_none() && eligible[end] {
-                end += 1;
-            }
-            self.run_segment(tasks, index..end, &mut outputs, snapshots)
+            let segment = pending_run(index, &eligible, &outputs);
+            index = segment.end;
+            self.run_segment(tasks, segment, &mut outputs, snapshots)
                 .await?;
-            index = end;
         }
         outputs
             .into_iter()
@@ -1483,6 +1480,21 @@ impl CudaExecutor {
         });
         Ok(())
     }
+}
+
+/// The consecutive pooled decodes starting at `start` that still lack an output. A mixed step may
+/// have completed tasks in the middle of a run, and running one twice would move its cursor twice.
+pub(super) fn pending_run<T>(
+    start: usize,
+    eligible: &[bool],
+    outputs: &[Option<T>],
+) -> Range<usize> {
+    let length = eligible[start..]
+        .iter()
+        .zip(&outputs[start..])
+        .take_while(|(eligible, output)| **eligible && output.is_none())
+        .count();
+    start..start + length
 }
 
 /// Positions a task writes through its slot: a decode step's verify lanes, or a prompt

@@ -422,12 +422,32 @@ pub struct LanesDecodePlan {
     pub table_rows: usize,
     /// Consecutive lanes that address one table row; see [`LanesAppendPlan::table_group`].
     pub table_group: usize,
+    /// Record one stacked tensor-core launch, which [`stacks_lanes`] must allow. It rounds the
+    /// queries to BF16, and `parts` and the partials follow its layout.
+    pub stacked: bool,
 }
 
 /// Most query rows one stacked tensor-core split-KV CTA holds: six `m16` tiles.
 pub const STACKED_MMA_ROWS: usize = 96;
 /// Head dimensions the stacked tensor-core split-KV kernels instantiate.
 pub const STACKED_MMA_HEAD_DIMS: [usize; 2] = [128, 256];
+
+/// Head width from which the stacked kernels stage 16 keys per tile instead of 32.
+pub const STACKED_MMA_WIDE_DIM: usize = 256;
+/// Keys per K/V tile below [`STACKED_MMA_WIDE_DIM`].
+const STACKED_MMA_NARROW_KEYS: usize = 32;
+/// Keys per K/V tile from [`STACKED_MMA_WIDE_DIM`] on.
+const STACKED_MMA_WIDE_KEYS: usize = 16;
+
+/// Keys the stacked tensor-core kernels stage per K/V tile at head width `dim`.
+#[must_use]
+pub const fn stacked_mma_tile_keys(dim: usize) -> usize {
+    if dim >= STACKED_MMA_WIDE_DIM {
+        STACKED_MMA_WIDE_KEYS
+    } else {
+        STACKED_MMA_NARROW_KEYS
+    }
+}
 
 /// KV encodings the stacked tensor-core kernels read: BF16 pages directly, FP8 and NVFP4 pages
 /// decoded to BF16 (exactly) as each tile stages.
@@ -451,9 +471,11 @@ pub fn stacked_mma_serves(rows: usize, dim: usize, encoding: KvCacheEncoding) ->
     STACKED_MMA_KV.contains(&encoding) && stacked_mma_shape(rows, dim)
 }
 
-/// Whether a lane-batched decode stacks each sequence's lanes into one tensor-core CTA per KV head.
+/// Whether a lane-batched decode can stack each sequence's lanes into one tensor-core CTA per KV
+/// head.
 ///
-/// The CTA holds the `table_group` lanes times the query group. It reads each sequence's pages
+/// The kernel looks up one page per staged tile, so a page must hold whole tiles
+/// ([`stacked_mma_tile_keys`]). The CTA holds the `table_group` lanes times the query group. It reads each sequence's pages
 /// once for all its lanes, so its context split is chosen per sequence rather than per lane.
 #[must_use]
 pub fn stacks_lanes(
@@ -463,9 +485,13 @@ pub fn stacks_lanes(
     encoding: KvCacheEncoding,
 ) -> bool {
     !per_lane
-        && table_group > 1
+        && table_group > 0
         && decode.kv_heads > 0
         && decode.heads.is_multiple_of(decode.kv_heads)
+        && decode.block > 0
+        && decode
+            .block
+            .is_multiple_of(stacked_mma_tile_keys(decode.dim))
         && stacked_mma_serves(
             table_group.saturating_mul(decode.heads / decode.kv_heads),
             decode.dim,
@@ -832,7 +858,7 @@ pub trait Attention: Send + Sync {
         Err(unsupported("Attention::decode_split_bf16"))
     }
 
-    /// Whether this source records a lane batch of `decode` as one stacked launch per sequence
+    /// Whether this source can record a lane batch of `decode` as one stacked launch per sequence
     /// (see the free [`stacks_lanes`]), whose partials keep one row per query head and whose
     /// split is per sequence. A source without the stacked kernel always splits per lane.
     fn stacks_lanes(
