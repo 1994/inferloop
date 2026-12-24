@@ -23,6 +23,7 @@ use infer_ir::{ExecutionInput, ExecutionTask, TaskOutput};
 use infer_models::QuantizedPackage;
 use infer_speculation::{DraftPooling, ProposalGate, SharedProposal, settle_shared};
 use std::collections::BTreeMap;
+use std::mem::take;
 use std::sync::Arc;
 
 /// Block-draft ring cursor owned by one speculating sequence.
@@ -230,12 +231,15 @@ impl DraftStrategy for MtpHeadStrategy {
 /// Separate block-draft model strategy (block-draft) backed by resident [`Engine`].
 pub(super) struct BlockDraftStrategy {
     engine: Box<Engine>,
+    /// Blocks the sequences of the running step ask for next, drafted once it has ended.
+    next: Vec<BlockRequest>,
 }
 
 impl BlockDraftStrategy {
     fn new(engine: Engine) -> Self {
         Self {
             engine: Box::new(engine),
+            next: Vec::new(),
         }
     }
 }
@@ -278,8 +282,7 @@ impl DraftStrategy for BlockDraftStrategy {
         self.engine
             .ingest_verified(device, verified.features, target.verified_slots())?;
         if verified.proposed {
-            let requests = next_blocks(states, verified)?;
-            self.engine.propose_ahead(device, requests)?;
+            self.next = next_blocks(states, verified)?;
         }
         Ok(())
     }
@@ -505,6 +508,23 @@ impl Drafter {
             Self::Head(strategy) => (strategy.pool.as_deref_mut(), None),
             Self::Model(strategy) => (None, Some(&mut *strategy.engine)),
             Self::None | Self::SelfDraft(_) => (None, None),
+        }
+    }
+
+    /// Start drafting what the step that just ended will be followed by. The caller has marked
+    /// the end of that step on the device already, so its results do not wait for this work. A
+    /// step that failed is followed by nothing.
+    /// # Errors
+    /// Reports CUDA failures.
+    pub(super) fn draft_ahead(&mut self, device: &CudaDevice, succeeded: bool) -> Result<()> {
+        let Self::Model(strategy) = self else {
+            return Ok(());
+        };
+        let next = take(&mut strategy.next);
+        if succeeded {
+            strategy.engine.propose_ahead(device, next)
+        } else {
+            Ok(())
         }
     }
 

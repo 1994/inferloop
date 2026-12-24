@@ -844,10 +844,10 @@ impl Engine {
         device: &CudaDevice,
         requests: Vec<BlockRequest>,
     ) -> Result<()> {
-        self.ahead = None;
         if requests.is_empty() {
             return Ok(());
         }
+        self.ahead = None;
         let slots = self.submit_blocks(device, &requests)?;
         self.ahead = Some(Ahead { slots, requests });
         Ok(())

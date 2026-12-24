@@ -10,8 +10,8 @@ use infer_core::Result;
 use infer_executor::CompletionTicket;
 use infer_ir::{DeviceTimingSample, ExecutionTask, TaskOutput};
 use std::{
-    future::Future,
-    pin::Pin,
+    future::{Future, poll_fn},
+    pin::{Pin, pin},
     sync::Arc,
     task::{Context, Poll, Waker},
 };
@@ -75,7 +75,16 @@ impl Submission {
                     .as_ref()
                     .is_some_and(|clock| clock.stop(executor.loaded.device()));
             // Detached restores and draft catch-up are part of the same completion.
-            let fence = executor.loaded.device().fence().await;
+            let device = executor.loaded.device().clone();
+            let mut fence = pin!(device.fence());
+            // The first poll marks the end of the step on the device. Work queued after it runs
+            // while the host takes the results and schedules the next step.
+            let marked = poll_fn(|context| Poll::Ready(fence.as_mut().poll(context))).await;
+            let ahead = executor.drafter.draft_ahead(&device, result.is_ok());
+            let fence = match marked {
+                Poll::Ready(fence) => fence,
+                Poll::Pending => fence.await,
+            };
             let fenced = fence.is_ok();
             let device_us = (clocked && fenced && result.is_ok())
                 .then(|| executor.clock.as_ref()?.elapsed_us())
@@ -85,7 +94,7 @@ impl Submission {
             let device_timing = timed(&step_timer, |timer, _| timer.sample())
                 .flatten()
                 .filter(|_| fenced && result.is_ok());
-            let result = result.and_then(|outputs| fence.map(|()| outputs));
+            let result = result.and_then(|outputs| fence.and(ahead).map(|()| outputs));
             if let Some(profile) = profile {
                 profile.finish(
                     &executor,

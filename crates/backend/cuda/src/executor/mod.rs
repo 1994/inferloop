@@ -518,9 +518,8 @@ impl Drop for CudaExecutor {
         reason = "Unknown CUDA completion requires retaining physical pool owners: graph row aliases do not own their allocations"
     )]
     fn drop(&mut self) {
-        if self.busy
-            && let Err(error) = self.loaded.device().drain()
-        {
+        // A draft started after the last step may still run.
+        if let Err(error) = self.loaded.device().drain() {
             tracing::error!(target: "infer::cuda", %error, "retaining CUDA flight storage after failed drop drain");
             // Graphs can retain non-owning row aliases. Keep their physical pools,
             // homes and sequence programs together if the driver cannot fence them.
