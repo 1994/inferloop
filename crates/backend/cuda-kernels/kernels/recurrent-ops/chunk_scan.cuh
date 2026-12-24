@@ -47,11 +47,88 @@ __device__ __forceinline__ void stage_chunk_rows(
     }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+// Where one thread's part of a `[128, 16]` state tile sits: warp `(kw, vw)` holds 64 key rows by
+// 8 value columns in the MMA D-fragment layout, so `reg[kb]` covers key rows `row(kb)` and
+// `row(kb) + 8` at two adjacent columns.
+struct StateTile {
+    int64_t base;
+    int kw;
+    int vw;
+    int group;
+    int col_pair;
+
+    __device__ __forceinline__ int row(int kb) const {
+        return kw * 64 + kb * 16 + group;
+    }
+
+    __device__ __forceinline__ void store(void* state, const float (*reg)[4], int is_bf16) const {
+#pragma unroll
+        for (int kb = 0; kb < 4; ++kb) {
+            const int64_t lo = base + static_cast<int64_t>(row(kb)) * SCAN_MMA_DIM + vw * 8 + col_pair;
+            const int64_t hi = lo + 8 * SCAN_MMA_DIM;
+            state_store(state, lo, reg[kb][0], is_bf16);
+            state_store(state, lo + 1, reg[kb][1], is_bf16);
+            state_store(state, hi, reg[kb][2], is_bf16);
+            state_store(state, hi + 1, reg[kb][3], is_bf16);
+        }
+    }
+};
+
+// Advance `reg` from the state before a chunk to the state after its first `rows` tokens:
+// S_rows = exp(g_last) * S_0 + sum_{i < rows} (exp(g_last - g_i) * K_i) * upd_i, where g_last is
+// g_{rows - 1}. The updates of a row depend on no later row, so any prefix of the chunk is exact.
+// `mat` and `exp_decay` are scratch; the caller synchronizes before it reuses them.
+__device__ __forceinline__ void advance_state(
+    float (*reg)[4],
+    uint16_t (*mat)[136],
+    const uint16_t (*upd)[24],
+    float* exp_decay,
+    const float* g,
+    const uint16_t* __restrict__ keys,
+    int64_t row_base,
+    int rows,
+    int tid,
+    const StateTile& tile) {
+    const int lane = tid & (WARP_SIZE - 1);
+    const float g_last = g[rows - 1];
+    if (tid < rows) {
+        exp_decay[tid] = expf(g_last - g[tid]);
+    }
+    const float decay_last = expf(g_last);
+#pragma unroll
+    for (int kb = 0; kb < 4; ++kb) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            reg[kb][e] *= decay_last;
+        }
+    }
+    __syncthreads();
+    stage_chunk_rows(mat, keys, row_base, rows, tid, exp_decay);
+    __syncthreads();
+    const int k_iters = (rows + 15) / 16;
+    for (int ib = 0; ib < k_iters; ++ib) {
+        uint32_t b[2];
+        ldmatrix_x2_trans(b, cvta_shared_u32(&upd[ib * 16 + (lane & 15)][tile.vw * 8]));
+        const int sm_i = ib * 16 + ((lane >> 4) * 8) + (lane & 7);
+#pragma unroll
+        for (int kb = 0; kb < 4; ++kb) {
+            const int sm_d = tile.kw * 64 + kb * 16 + (((lane >> 3) & 1) * 8);
+            uint32_t a[4];
+            ldmatrix_x4_trans(a, cvta_shared_u32(&mat[sm_i][sm_d]));
+            mma_bf16_m16n8k16(reg[kb], a, b);
+        }
+    }
+}
+#endif
+
 }  // namespace
 
 extern "C" {
 
 // Three blocks fit one SM, so the 384 blocks of a 48-head model run in one wave on current cards.
+// With `boundary`, the state after the first `metadata[3]` tokens is stored there as well; zero
+// stores none.
 __global__ void __launch_bounds__(128, 3) rec_chunk_scan_mma(
     void* __restrict__ state,
     float* __restrict__ out,
@@ -68,7 +145,8 @@ __global__ void __launch_bounds__(128, 3) rec_chunk_scan_mma(
     int dim,
     int lanes,
     int chunk,
-    int state_is_bf16) {
+    int state_is_bf16,
+    void* __restrict__ boundary) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int MMA_DIM = SCAN_MMA_DIM;
     constexpr int V_TILE = 16;
@@ -90,6 +168,8 @@ __global__ void __launch_bounds__(128, 3) rec_chunk_scan_mma(
     const int count = metadata[1];
     const int key = (head / key_run) % kh;
     const int64_t head_st_base = static_cast<int64_t>(head) * MMA_DIM * MMA_DIM + v_beg;
+    const int boundary_rows = boundary != nullptr ? metadata[3] : 0;
+    const StateTile tile{head_st_base, kw, vw, group, col_pair};
 
     // Warp (kw, vw) holds [64, 8] slice of state S in MMA D-fragment layout:
     // k_blk in 0..3 selects k = kw*64 + k_blk*16 + {group, group + 8}.
@@ -125,10 +205,8 @@ __global__ void __launch_bounds__(128, 3) rec_chunk_scan_mma(
             s_g[tid] = cumulative[static_cast<int64_t>(head) * lanes + row_beg + tid];
         }
         __syncthreads();
-        const float g_last = s_g[c_len - 1];
         if (tid < c_len) {
             s_exp_g[tid] = expf(s_g[tid]);
-            s_exp_decay[tid] = expf(g_last - s_g[tid]);
         }
 
         // Pack S_0 into shared BF16 while staging W for Phase A.
@@ -314,31 +392,25 @@ __global__ void __launch_bounds__(128, 3) rec_chunk_scan_mma(
         }
         __syncthreads();
 
-        // Phase C: S_next = exp(g_last) * S_0 + K_scaled^T * s_upd.
-        const float decay_last = expf(g_last);
-#pragma unroll
-        for (int kb = 0; kb < 4; ++kb) {
-#pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                s_reg[kb][e] *= decay_last;
-            }
-        }
-        stage_chunk_rows(u_mat.mat, keys, static_cast<int64_t>(key) * lanes + row_beg, c_len, tid, s_exp_decay);
-        __syncthreads();
-
-        const int k_iters = (c_len + 15) / 16;
-        for (int ib = 0; ib < k_iters; ++ib) {
-            uint32_t b[2];
-            ldmatrix_x2_trans(b, cvta_shared_u32(&s_upd[ib * 16 + (lane & 15)][vw * 8]));
-            const int sm_i = ib * 16 + ((lane >> 4) * 8) + (lane & 7);
+        // Phase C: carry the state past the chunk, and first to a boundary inside it.
+        const int64_t key_base = static_cast<int64_t>(key) * lanes + row_beg;
+        if (boundary_rows > row_beg && boundary_rows <= row_beg + c_len) {
+            float s_boundary[4][4];
 #pragma unroll
             for (int kb = 0; kb < 4; ++kb) {
-                const int sm_d = kw * 64 + kb * 16 + (((lane >> 3) & 1) * 8);
-                uint32_t a[4];
-                ldmatrix_x4_trans(a, cvta_shared_u32(&u_mat.mat[sm_i][sm_d]));
-                mma_bf16_m16n8k16(s_reg[kb], a, b);
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    s_boundary[kb][e] = s_reg[kb][e];
+                }
             }
+            advance_state(
+                s_boundary, u_mat.mat, s_upd, s_exp_decay, s_g, keys, key_base,
+                boundary_rows - row_beg, tid, tile);
+            tile.store(boundary, s_boundary, state_is_bf16);
+            __syncthreads();
         }
+        advance_state(
+            s_reg, u_mat.mat, s_upd, s_exp_decay, s_g, keys, key_base, c_len, tid, tile);
         __syncthreads();
     }
 
@@ -348,17 +420,7 @@ __global__ void __launch_bounds__(128, 3) rec_chunk_scan_mma(
             out[o_base + vc] = 0.0f;
         }
     }
-#pragma unroll
-    for (int kb = 0; kb < 4; ++kb) {
-        const int k_lo = kw * 64 + kb * 16 + group;
-        const int k_hi = k_lo + 8;
-        const int vc0 = vw * 8 + col_pair;
-        const int vc1 = vc0 + 1;
-        state_store(state, head_st_base + static_cast<int64_t>(k_lo) * MMA_DIM + vc0, s_reg[kb][0], state_is_bf16);
-        state_store(state, head_st_base + static_cast<int64_t>(k_lo) * MMA_DIM + vc1, s_reg[kb][1], state_is_bf16);
-        state_store(state, head_st_base + static_cast<int64_t>(k_hi) * MMA_DIM + vc0, s_reg[kb][2], state_is_bf16);
-        state_store(state, head_st_base + static_cast<int64_t>(k_hi) * MMA_DIM + vc1, s_reg[kb][3], state_is_bf16);
-    }
+    tile.store(state, s_reg, state_is_bf16);
 #else
     (void)state;
     (void)out;
@@ -376,6 +438,7 @@ __global__ void __launch_bounds__(128, 3) rec_chunk_scan_mma(
     (void)lanes;
     (void)chunk;
     (void)state_is_bf16;
+    (void)boundary;
 #endif
 }
 

@@ -148,6 +148,9 @@ pub struct ProgramWeights {
     pub attention_profile: crate::AttentionProfile,
     /// Storage of this program's gated-delta states, resolved once at load.
     pub recurrent_profile: RecurrentProfile,
+    /// Whether prompt graphs store the recurrent state at a prefix boundary inside a chunk, for
+    /// an executor that snapshots there without splitting the chunk.
+    pub stores_prompt_boundary: bool,
     /// Element dtype of non-logits activation arena slots, resolved once at load.
     pub activation_dtype: ActivationDtype,
     pub projections: BTreeMap<TensorId, ProjectionWeight>,
@@ -1640,7 +1643,35 @@ impl DeviceProgram {
         usize::try_from(offset.unsigned_abs()).map_err(device_error)
     }
 
-    /// Device hidden rows written by the prompt graph that runs a `lanes`-token chunk.
+    /// Whether the prompt graph of a `lanes`-token chunk can store the recurrent state at a
+    /// boundary inside it.
+    pub(crate) fn stores_boundary(&self, lanes: usize) -> bool {
+        self.prompt_for(lanes)
+            .is_some_and(|prompt| prompt.boundary_states().is_some())
+    }
+
+    /// The states the latest replay with a boundary stored, for a chunk of `lanes` tokens. They
+    /// view shared scratch: queue every copy before another prompt replays.
+    pub(crate) fn boundary_states(&self, lanes: usize) -> Option<&batch::States> {
+        self.prompt_for(lanes)
+            .and_then(batch::BatchGraph::boundary_states)
+    }
+
+    /// Whether a prompt of `count` tokens from `position` keeps its rows and recurrent state at
+    /// `boundary` when it replays without a cut there.
+    pub(crate) fn passes_boundary(&self, position: usize, count: usize, boundary: usize) -> bool {
+        let mut start = position;
+        let end = position.saturating_add(count);
+        while start < end {
+            let lanes = self.optimal_chunk_len(end - start);
+            if boundary > start && boundary <= start + lanes {
+                return self.stores_boundary(lanes);
+            }
+            start += lanes.max(1);
+        }
+        false
+    }
+
     /// Device draft features of the prompt graph a `lanes`-row chunk replays.
     pub(crate) fn prompt_features(&self, lanes: usize) -> Option<Allocation<f32>> {
         self.prompt_for(lanes)
@@ -1828,6 +1859,24 @@ impl DeviceProgram {
         read_logits: bool,
         read_hidden: bool,
     ) -> Result<super::BatchOutput> {
+        self.prefill_boundary_async(tokens, position, (read_logits, read_hidden), 0)
+            .await
+    }
+
+    /// Ingest a prompt chunk and store the recurrent state after its first `boundary` rows in
+    /// [`Self::boundary_states`]; zero stores none.
+    /// # Errors
+    /// As [`Self::prefill_batch`], and a boundary the chunk's graph cannot store.
+    pub(crate) async fn prefill_boundary_async(
+        &mut self,
+        tokens: &[u32],
+        position: usize,
+        (read_logits, read_hidden): (bool, bool),
+        boundary: usize,
+    ) -> Result<super::BatchOutput> {
+        if boundary > tokens.len() || (boundary > 0 && !self.stores_boundary(tokens.len())) {
+            return Err(Error::invalid("prompt boundary outside its chunk"));
+        }
         let width = self.prefill_width();
         if (self.batch.is_none() && self.prompts.is_empty())
             || tokens.is_empty()
@@ -1855,12 +1904,11 @@ impl DeviceProgram {
             .and_then(|index| self.prompts.get_mut(index))
             .or(self.batch.as_mut())
             .ok_or_else(|| Error::invariant("prefill batch graph"))?
-            .run_async(
+            .run_prompt_async(
                 &self.device,
-                tokens,
-                position,
-                Some(read_logits),
-                read_hidden,
+                (tokens, position),
+                (read_logits, read_hidden),
+                boundary,
             )
             .await?;
         let end = position
@@ -1959,6 +2007,7 @@ impl DeviceProgram {
                 batch::PromptOverrides {
                     lanes: &overrides,
                     rotary,
+                    boundary: 0,
                 },
             )
             .await?;
@@ -2435,6 +2484,17 @@ pub fn positional_states(graph: &DataflowGraph) -> bool {
         TensorStorage::State { kind, .. } => kind == StateKind::AttentionKv,
         _ => true,
     })
+}
+
+/// Whether `spec` is no state, or one whose rows before a KV-block boundary are its whole state
+/// there: KV by row, and a sparse index whose pending ring is empty at a block boundary.
+pub(super) const fn positional_state(spec: &TensorSpec) -> bool {
+    match spec.storage {
+        TensorStorage::State { kind, .. } => {
+            matches!(kind, StateKind::AttentionKv | StateKind::SparseIndex)
+        }
+        _ => true,
+    }
 }
 /// The graph's attention KV state tensors.
 pub fn attention_states(graph: &DataflowGraph) -> BTreeSet<TensorId> {

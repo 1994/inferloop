@@ -120,6 +120,7 @@ fn fixture(device: &CudaDevice) -> Result<(DataflowGraph, ProgramWeights)> {
         narrow_prefill_width: 0,
         attention_profile: crate::AttentionProfile::Canonical,
         recurrent_profile: crate::RecurrentProfile::F32,
+        stores_prompt_boundary: false,
         activation_dtype: ActivationDtype::F32,
         fusion: None,
         kv_scales: BTreeMap::new(),

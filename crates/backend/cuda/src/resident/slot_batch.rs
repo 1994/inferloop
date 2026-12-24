@@ -2351,7 +2351,9 @@ impl SlotPool {
     /// `[kv_heads, rows, head_dim]` gathered through the slot's blocks, conv/delta whole.
     ///
     /// The inverse of [`Self::bind`], so a slot-resident sequence's prompt prefix can be kept
-    /// as a snapshot and later bound into any slot or restored into a private program.
+    /// as a snapshot and later bound into any slot or restored into a private program. The slot
+    /// may already be past `rows`: `recurrent` then holds its recurrent state as it was there,
+    /// and positional state keeps those rows.
     /// # Errors
     /// Rejects unknown slots, prefixes beyond the slot's blocks, layout mismatches and driver
     /// allocation or copy failures.
@@ -2359,9 +2361,10 @@ impl SlotPool {
         &self,
         slot: usize,
         rows: usize,
+        recurrent: Option<&States>,
         device: &CudaDevice,
     ) -> Result<(States, NarrowCaches)> {
-        self.export_with(slot, rows, true, device)
+        self.export_with((slot, rows), true, recurrent, device)
     }
 
     /// [`Self::export`] without the paged KV, for a prefix whose pages stay published in the
@@ -2372,12 +2375,13 @@ impl SlotPool {
         &self,
         slot: usize,
         rows: usize,
+        recurrent: Option<&States>,
         device: &CudaDevice,
     ) -> Result<States> {
         if self.paging.is_none() {
             return Err(Error::invariant("unpaged export of an unpaged pool"));
         }
-        self.export_with(slot, rows, false, device)
+        self.export_with((slot, rows), false, recurrent, device)
             .map(|(states, _)| states)
     }
 
@@ -2404,9 +2408,9 @@ impl SlotPool {
 
     fn export_with(
         &self,
-        slot: usize,
-        rows: usize,
+        (slot, rows): (usize, usize),
         with_kv: bool,
+        recurrent: Option<&States>,
         device: &CudaDevice,
     ) -> Result<(States, NarrowCaches)> {
         if self
@@ -2419,7 +2423,7 @@ impl SlotPool {
             ));
         }
         self.wait_pending_commits(device)?;
-        let exported = self.export_queued(slot, rows, with_kv, device);
+        let exported = self.export_queued((slot, rows), with_kv, recurrent, device);
         // A partial export has queued copies into tensors it is about to drop; settle them first.
         if exported.is_err() {
             device.drain()?;
@@ -2429,9 +2433,9 @@ impl SlotPool {
 
     fn export_queued(
         &self,
-        slot: usize,
-        rows: usize,
+        (slot, rows): (usize, usize),
         with_kv: bool,
+        recurrent: Option<&States>,
         device: &CudaDevice,
     ) -> Result<(States, NarrowCaches)> {
         if slot >= self.width() || rows == 0 || rows > self.capacity {
@@ -2497,7 +2501,8 @@ impl SlotPool {
                     out.insert(*id, copies);
                 }
                 SlotCopy::Whole => {
-                    let tensors = states
+                    let tensors = recurrent
+                        .unwrap_or(states)
                         .get(id)
                         .ok_or_else(|| Error::invariant("slot export state"))?;
                     let copies = tensors

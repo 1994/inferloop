@@ -44,6 +44,7 @@ fn fixture_weights() -> ProgramWeights {
         fusion: None,
         attention_profile: crate::AttentionProfile::Canonical,
         recurrent_profile: crate::RecurrentProfile::F32,
+        stores_prompt_boundary: false,
         activation_dtype: ActivationDtype::F32,
         projections: BTreeMap::new(),
         fp8_inputs: BTreeSet::new(),

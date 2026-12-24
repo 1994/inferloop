@@ -124,6 +124,7 @@ impl Fixture {
             fusion: None,
             attention_profile: AttentionProfile::Canonical,
             recurrent_profile: crate::RecurrentProfile::F32,
+            stores_prompt_boundary: false,
             activation_dtype: ActivationDtype::F32,
             projections,
             input_scales: BTreeMap::new(),

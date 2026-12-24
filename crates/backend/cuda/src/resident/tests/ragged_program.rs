@@ -132,6 +132,7 @@ fn base_weights(activation_dtype: ActivationDtype, kv_element: NarrowElement) ->
         narrow_prefill_width: 0,
         attention_profile: AttentionProfile::Canonical,
         recurrent_profile: RecurrentProfile::F32,
+        stores_prompt_boundary: false,
         activation_dtype,
         fusion: None,
         kv_scales: BTreeMap::new(),

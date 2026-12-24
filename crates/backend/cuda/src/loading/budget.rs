@@ -18,7 +18,9 @@ use crate::resident::nvfp4_gemm::scale_tile_bytes;
 use crate::resident::planning::capacity::for_model;
 use crate::resident::readout::greedy::TILE_SEARCH;
 use crate::resident::readout::prompt_logits;
-use crate::resident::recurrent_prefill::required_bytes as recurrent_prefill_required_bytes;
+use crate::resident::recurrent_prefill::{
+    boundary_bytes, required_bytes as recurrent_prefill_required_bytes,
+};
 use crate::resident::slot_batch::SlotPool;
 use crate::resident::slot_batch::narrow_widths;
 use crate::resident::sparse_scratch_bytes;
@@ -1228,6 +1230,7 @@ fn width_scratch_bytes(
         )?;
         bytes = add(bytes, required_bytes(weights, width, profile))?;
         bytes = add(bytes, prompt_partials_bytes(graph, weights, width)?)?;
+        bytes = add(bytes, boundary_bytes(graph, weights, width)?)?;
     }
     Ok(bytes)
 }

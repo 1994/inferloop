@@ -10,10 +10,12 @@ pub(super) const ORDERED_BLOCK: usize = 16;
 /// Prompt capture widths covered by exact fixture and checkpoint comparisons.
 pub(super) const ORDERED_WIDTHS: [usize; 5] = [64, 256, 512, 1024, 2048];
 
+mod boundary;
 mod budget;
 mod chunk;
 mod prepared;
 mod workspace;
+pub use boundary::boundary_bytes;
 pub use budget::required_bytes;
 pub(super) use budget::{enabled as delta_chunk_enabled, ordered as delta_chunk_ordered};
 #[cfg(test)]

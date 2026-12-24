@@ -1,7 +1,8 @@
 //! Per-token/head F32 normalization and gating shared across independent state columns.
 use super::super::buffers::Operand;
 use super::super::{buffers::buffer, capture::error};
-use super::{ORDERED_DIM, ORDERED_WIDTHS, chunk};
+use super::chunk::{self, BoundaryState};
+use super::{ORDERED_DIM, ORDERED_WIDTHS};
 use crate::constants::F32_BYTES;
 use crate::constants::GDN_PROJECTED_INPUTS;
 use crate::kernel_source::runtime::Allocation;
@@ -121,7 +122,7 @@ impl Inputs {
         (scope, recurrent): (&Recording<'_>, &dyn Recurrent),
         [qkv_storage, beta, alpha]: [Buffer<'_, Bf16>; GDN_PROJECTED_INPUTS],
         [a_log, bias]: [Buffer<'_, f32>; DELTA_WEIGHT_BINDINGS],
-        (state, output): (FloatBuffer<'_>, &O),
+        ((state, boundary), output): (BoundaryState<'_>, &O),
         metadata: &Allocation<i32>,
         (shape, block): (RecurrentShape, usize),
     ) -> Result<()> {
@@ -152,7 +153,7 @@ impl Inputs {
                 shape,
                 qkv_storage,
                 [buffer(&self.betas)?, buffer(&self.decays)?, buffer(output)?],
-                (state, buffer(metadata)?),
+                ((state, boundary), buffer(metadata)?),
             );
         }
         recurrent
@@ -178,7 +179,7 @@ impl Inputs {
         scope: &Recording<'_>,
         recurrent: &dyn Recurrent,
         [qkv_storage, beta, alpha, a_log, bias]: [Buffer<'_, f32>; INPUT_BINDINGS],
-        (state, output): (FloatBuffer<'_>, &O),
+        ((state, boundary), output): (BoundaryState<'_>, &O),
         metadata: &Allocation<i32>,
         (shape, block): (RecurrentShape, usize),
     ) -> Result<()> {
@@ -214,7 +215,7 @@ impl Inputs {
                     buffer(&self.decays)?,
                     buffer(output)?,
                 ],
-                state,
+                (state, boundary),
                 buffer(metadata)?,
             );
         }

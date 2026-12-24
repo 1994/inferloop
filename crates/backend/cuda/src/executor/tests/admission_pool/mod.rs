@@ -401,7 +401,7 @@ fn draft_rows(backend: &CudaExecutor, slot: usize, rows: usize) -> Result<Vec<Ve
         return Ok(Vec::new());
     };
     let device = backend.loaded.device();
-    let (_, caches) = pool.export(slot, rows, device)?;
+    let (_, caches) = pool.export(slot, rows, None, device)?;
     device.drain()?;
     let mut bits = Vec::new();
     for cache in caches.values() {

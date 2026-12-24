@@ -118,6 +118,22 @@ pub trait PleOps: Send + Sync {
         Err(unsupported("PleOps::ple_dilated_conv_prefill"))
     }
 
+    /// Store the history after the first `metadata[3]` rows of a prompt chunk in `boundary`,
+    /// reading the history before the chunk: record it ahead of the prompt convolution.
+    /// # Errors
+    /// Fails when buffer extents disagree or the launch is rejected.
+    fn ple_dilated_conv_boundary(
+        &self,
+        recording: &Recording<'_>,
+        [boundary, state]: [Buffer<'_, f32>; 2],
+        x: FloatBuffer<'_>,
+        metadata: Buffer<'_, i32>,
+        plan: DilatedConvPlan,
+    ) -> Result<()> {
+        let _ = (recording, boundary, state, x, metadata, plan);
+        Err(unsupported("PleOps::ple_dilated_conv_boundary"))
+    }
+
     /// Gather and dequantize up to `plan.max_count` rows from a VRAM-resident PLE `table` into
     /// `out`, reading the active count from `indices[0]` and row IDs from `indices[1..]`.
     /// # Errors

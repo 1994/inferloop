@@ -46,7 +46,7 @@ fn only_a_chunk_past_its_boundary_is_split() -> Result<()> {
         prefill(2, 0..100, Some(96))?,
         prefill(3, 0..100, None)?,
     ];
-    let cut = CutTasks::new(&tasks);
+    let cut = CutTasks::new(&tasks, |_| false);
     let parts: Vec<_> = cut
         .tasks
         .iter()
@@ -84,7 +84,7 @@ fn a_full_readout_is_never_split() -> Result<()> {
         *readout = OutputReadout::Full;
     }
     let tasks = [whole, prefill(2, 0..100, Some(96))?];
-    let ends: Vec<_> = CutTasks::new(&tasks)
+    let ends: Vec<_> = CutTasks::new(&tasks, |_| false)
         .tasks
         .iter()
         .map(|task| (task.state.get(), task.tokens.len()))
@@ -96,7 +96,7 @@ fn a_full_readout_is_never_split() -> Result<()> {
 #[test]
 fn a_step_without_an_inner_boundary_borrows_its_tasks() -> Result<()> {
     let tasks = [prefill(1, 0..96, Some(96))?, prefill(2, 0..100, None)?];
-    let cut = CutTasks::new(&tasks);
+    let cut = CutTasks::new(&tasks, |_| false);
     assert_eq!(cut.tasks.as_ptr(), tasks.as_ptr());
     assert_eq!(cut.outputs(vec![output(4), output(5)]).len(), 2);
     Ok(())

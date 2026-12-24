@@ -112,6 +112,8 @@ pub(super) struct PromptOverrides<'a> {
     pub lanes: &'a [bool],
     /// Absolute per-lane `(t, h, w)`; absent means `[position + lane; 3]`.
     pub rotary: Option<&'a [[usize; ROTARY_AXES]]>,
+    /// Leading rows after which the graph stores the recurrent state; zero stores none.
+    pub boundary: usize,
 }
 
 /// Per-lane metadata plus the batched owner, the shared prompt sidecar and rotary table.
@@ -190,6 +192,8 @@ pub(super) struct BatchGraph {
     _fusion: Option<fusion_batch::Workspace>,
     /// Shared prompt scratch the prompt graphs captured against.
     _prompt_scratch: Option<Arc<Mutex<PromptScratch>>>,
+    /// The scratch's boundary states, when these graphs store them.
+    boundary: Option<States>,
     metadata: Vec<Allocation<i32>>,
     /// Owner of the batched metadata rows when the prompt graph uses one allocation.
     metadata_owner: Option<Allocation<i32>>,
@@ -881,6 +885,7 @@ impl BatchBuilder<'_> {
             _recurrent: recurrent_prefill::Workspace::default(),
             _fusion: None,
             _prompt_scratch: None,
+            boundary: None,
             prefill_info: None,
             prefill_rotary: None,
             metadata,
@@ -1018,6 +1023,7 @@ impl BatchBuilder<'_> {
         } else {
             None
         };
+        let boundary = shared.recurrent.boundary().cloned();
         let captures = self.capture_prompt_readouts(
             &mut arena,
             (
@@ -1068,6 +1074,7 @@ impl BatchBuilder<'_> {
             _recurrent: recurrent_prefill::Workspace::default(),
             _fusion: None,
             _prompt_scratch: Some(Arc::clone(&scratch)),
+            boundary,
             prefill_info: Some(prefill_info),
             prefill_rotary,
             metadata,
@@ -1186,6 +1193,15 @@ impl BatchBuilder<'_> {
     ) -> Result<PromptScratch> {
         let recurrent =
             recurrent_prefill::Workspace::new(self.device, self.graph, self.weights, self.width)?;
+        let recurrent = match wider {
+            Some(wider) => {
+                let owner = wider
+                    .lock()
+                    .map_err(|_| Error::invariant("prompt scratch poisoned"))?;
+                recurrent.sharing_boundary(&owner.recurrent, self.graph, self.weights)
+            }
+            None => recurrent.allocating_boundary(self.device, self.graph, self.weights)?,
+        };
         // A ladder rung views the widest scratch, captured first, rather than allocating.
         if let Some(wider) = wider {
             return self.narrowed_scratch(wider, recurrent);
@@ -2154,6 +2170,14 @@ impl BatchBuilder<'_> {
         {
             return Ok(());
         }
+        recurrent.record_boundary_history(
+            scope,
+            node,
+            arena,
+            self.weights,
+            self.states,
+            prefill_info,
+        )?;
         if let Some(lowered) = recurrent.lowering(node, self.weights)?
             && lowered.1 != RecurrentLowering::Rows
         {
@@ -2544,6 +2568,40 @@ impl BatchGraph {
         self.features.clone()
     }
 
+    /// The storage of the recurrent state at a chunk's boundary, when these graphs store it.
+    pub(crate) const fn boundary_states(&self) -> Option<&States> {
+        self.boundary.as_ref()
+    }
+
+    /// Replay one prompt chunk, storing the recurrent state after its first `boundary` rows.
+    pub(crate) async fn run_prompt_async(
+        &mut self,
+        device: &CudaDevice,
+        (tokens, position): (&[u32], usize),
+        (read_logits, read_hidden): (bool, bool),
+        boundary: usize,
+    ) -> Result<BatchOutput> {
+        if boundary == 0 {
+            return self
+                .run_async(device, tokens, position, Some(read_logits), read_hidden)
+                .await;
+        }
+        let overrides = PromptOverrides {
+            lanes: &[],
+            rotary: None,
+            boundary,
+        };
+        self.run32_async(
+            device,
+            tokens,
+            position,
+            Some(read_logits),
+            read_hidden,
+            overrides,
+        )
+        .await
+    }
+
     pub(crate) async fn run_async(
         &mut self,
         device: &CudaDevice,
@@ -2578,6 +2636,7 @@ impl BatchGraph {
                     PromptOverrides {
                         lanes: &[],
                         rotary: None,
+                        boundary: 0,
                     },
                 )
                 .await
@@ -2603,6 +2662,7 @@ impl BatchGraph {
             PromptOverrides {
                 lanes: &[],
                 rotary: None,
+                boundary: 0,
             },
         )?;
         if prefill.is_some() {
@@ -2886,7 +2946,7 @@ impl BatchGraph {
                 i32::try_from(position).map_err(device_error)?,
                 i32::try_from(tokens.len()).map_err(device_error)?,
                 self.state_offset,
-                0,
+                i32::try_from(overrides.boundary).map_err(device_error)?,
             ],
         )?;
         let hidden_dim = self.hidden[0].len() / self.width;

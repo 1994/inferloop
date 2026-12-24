@@ -169,6 +169,26 @@ __device__ __forceinline__ void ple_dilated_conv_prefill_impl(
     }
 }
 
+// The history after the first `meta[3]` rows of a prompt chunk, into `boundary`. It reads the
+// history before the chunk, so it runs ahead of the convolution; zero rows store nothing.
+template <typename T>
+__device__ __forceinline__ void ple_dilated_conv_boundary_impl(
+    float* boundary, const float* state, const T* x, const int* meta, int channels, int hist) {
+    await_predecessor();
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int rows = meta[3];
+    if (idx >= channels * hist || rows <= 0) {
+        return;
+    }
+    const int ch = idx / hist;
+    const int h = idx % hist;
+    const int row = rows - hist + h;
+    const int64_t past = (static_cast<int64_t>(meta[2]) * channels + ch) * hist;
+    boundary[past + h] = row >= 0
+        ? load_act(x[static_cast<int64_t>(row) * channels + ch])
+        : state[past + row + hist];
+}
+
 }  // namespace
 
 extern "C" {
@@ -183,6 +203,16 @@ __global__ void ple_gate_bf16(
     uint16_t* out, const uint16_t* key, const uint16_t* query, const uint16_t* value, int rows,
     int streams, int hidden) {
     ple_gate_impl(out, key, query, value, rows, streams, hidden);
+}
+
+__global__ void ple_dilated_conv_boundary(
+    float* boundary, const float* state, const float* x, const int* meta, int channels, int hist) {
+    ple_dilated_conv_boundary_impl(boundary, state, x, meta, channels, hist);
+}
+
+__global__ void ple_dilated_conv_boundary_bf16(
+    float* boundary, const float* state, const uint16_t* x, const int* meta, int channels, int hist) {
+    ple_dilated_conv_boundary_impl(boundary, state, x, meta, channels, hist);
 }
 
 __global__ void ple_dilated_conv_lanes(

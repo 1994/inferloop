@@ -612,6 +612,7 @@ impl CudaExecutor {
                         ),
                         state,
                         (item.slot, covered, SnapshotPositions::chunk(state, covered)),
+                        None,
                     )?
                 {
                     snapshots.push(PendingSnapshot {

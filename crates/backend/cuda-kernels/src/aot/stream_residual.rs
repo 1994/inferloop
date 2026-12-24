@@ -48,7 +48,7 @@ const VEC4: usize = 4;
 /// Four-element groups each `hc_scatter_norm` thread holds (`HC_NORM_QUADS` in `hc.cuh`).
 const SCATTER_NORM_QUADS: usize = 2;
 /// Every entry point of `hyper-ops`.
-const ENTRIES: [&str; 53] = [
+const ENTRIES: [&str; 55] = [
     "hc_scale_const",
     "hc_scale_const_bf16",
     "hc_stream_broadcast",
@@ -75,6 +75,8 @@ const ENTRIES: [&str; 53] = [
     "ple_gate_bf16",
     "ple_dilated_conv_lanes",
     "ple_dilated_conv_lanes_bf16",
+    "ple_dilated_conv_boundary",
+    "ple_dilated_conv_boundary_bf16",
     "ple_dilated_conv_prefill",
     "ple_dilated_conv_prefill_bf16",
     "ple_gather_fp8",

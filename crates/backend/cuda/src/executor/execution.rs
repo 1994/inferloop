@@ -2,7 +2,7 @@ use super::drafter::{DraftModelEngine, DraftRingSnapshot, DraftVerifiedRows, Dra
 use super::prefix_state::{DraftSnapshot, ProgramSnapshot};
 use super::profiling;
 use super::profiling::{CaptureDisposition, CaptureOutcome, ExecutionPhase};
-use super::prompt_cut::CutTasks;
+use super::prompt_cut::{CutTasks, PassedBoundary};
 use super::sample_rows;
 pub(super) use super::{
     CachedMedia, CudaExecutor, ModelOutput, Sequence, SlotLease, Speculation, is_compact_readout,
@@ -221,6 +221,7 @@ pub(super) fn slot_prefix(
     ),
     state: &Sequence,
     (slot, covered, positions): (usize, usize, SnapshotPositions),
+    passed: Option<PassedBoundary>,
 ) -> Result<Option<prefix::CachedPrefix>> {
     let position = positions.target;
     let built = (|| -> Result<Option<prefix::CachedPrefix>> {
@@ -229,18 +230,19 @@ pub(super) fn slot_prefix(
         };
         // Snapshots read the checkpoint, so committed replay records fold into it first.
         target_pool.settle(slot, device)?;
+        let recurrent = passed.as_ref().map(|passed| &passed.states);
         // A paged pool keeps the prefix's KV in its pages; only unpaged state is copied out.
         let target = if target_pool.publish_pages(slot, &state.history[..covered])? {
-            let states = target_pool.export_unpaged(slot, covered, device)?;
+            let states = target_pool.export_unpaged(slot, covered, recurrent, device)?;
             ProgramSnapshot::with_pages(states, loaded.graph(), position)?
         } else {
-            let (states, fp8) = target_pool.export(slot, covered, device)?;
+            let (states, fp8) = target_pool.export(slot, covered, recurrent, device)?;
             ProgramSnapshot::from_parts(states, fp8, loaded.graph(), position)?
         };
         let draft = match (&state.speculation, draft_pool, loaded.draft_graph()) {
             (Some(spec), Some(draft_pool), Some(draft_graph)) => {
                 let rows = covered.saturating_sub(MTP_KV_OFFSET);
-                let (states, fp8) = draft_pool.export(slot, rows, device)?;
+                let (states, fp8) = draft_pool.export(slot, rows, None, device)?;
                 Some(DraftSnapshot {
                     program: ProgramSnapshot::from_parts(
                         states,
@@ -255,6 +257,7 @@ pub(super) fn slot_prefix(
             (None, _, _) => None,
         };
         let ring = match (&state.draft, draft_model) {
+            (Some(_), _) if passed.is_some() => passed.map(|passed| passed.ring),
             (Some(draft), Some(engine)) if !draft.stale && draft.cursor.context == covered => {
                 Some(engine.export_ring(device, &draft.cursor)?)
             }
@@ -346,6 +349,29 @@ pub(super) struct PendingSnapshot {
 }
 
 impl CudaExecutor {
+    /// Whether `task`'s chunk can run through its snapshot boundary in one replay: the prompt
+    /// worker's graph stores the recurrent state there and the block draft follows the prompt
+    /// from the graph's feature rows, so its ring can be copied between the two parts.
+    fn passes_boundary(&self, task: &ExecutionTask) -> bool {
+        let (Some(boundary), Some(state), Some(worker)) = (
+            task.publish_prefix,
+            self.states.get(&task.state),
+            self.worker.as_ref(),
+        ) else {
+            return false;
+        };
+        let position = state.history.len();
+        task.media.is_none()
+            && state.home.is_some()
+            && state.speculation.is_none()
+            && state.draft.as_ref().is_some_and(|draft| !draft.stale)
+            && task.tokens.delta(position).is_ok_and(|tokens| {
+                worker
+                    .program
+                    .passes_boundary(position, tokens.len(), boundary)
+            })
+    }
+
     pub(super) async fn execute(&mut self, tasks: &[ExecutionTask]) -> Result<Vec<TaskOutput>> {
         self.busy = true;
         if let Some(runner) = self.encoder_runner.as_mut() {
@@ -355,7 +381,7 @@ impl CudaExecutor {
         let result = if self.keeps_rows_inside_replay() {
             self.run_grouped(tasks, &mut snapshots).await
         } else {
-            let cut = CutTasks::new(tasks);
+            let cut = CutTasks::new(tasks, |task| self.passes_boundary(task));
             self.run_grouped(&cut.tasks, &mut snapshots)
                 .await
                 .map(|outputs| cut.outputs(outputs))
@@ -1151,6 +1177,7 @@ impl CudaExecutor {
                     ),
                     state,
                     (slot, covered, SnapshotPositions::chunk(state, covered)),
+                    None,
                 )?
             {
                 snapshots.push(PendingSnapshot {
@@ -1442,6 +1469,11 @@ impl CudaExecutor {
             Some(worker) if wide => run_on_worker(state, worker, task, &self.loaded, draft).await?,
             _ => state.run(task, &self.loaded, draft).await?,
         };
+        let passed = state.passed.take();
+        let inside = inside
+            || passed
+                .as_ref()
+                .is_some_and(|passed| task.publish_prefix == Some(passed.covered));
         let snapshot = match (reusable_prefix(state, task, inside), state.home) {
             (Some(covered), Some(slot)) => slot_prefix(
                 self.loaded.device(),
@@ -1453,6 +1485,7 @@ impl CudaExecutor {
                 ),
                 state,
                 (slot, covered, SnapshotPositions::chunk(state, covered)),
+                passed.filter(|passed| passed.covered == covered),
             )?,
             (Some(covered), None) => match export_draft_ring(
                 self.loaded.device(),
@@ -2240,6 +2273,7 @@ impl Sequence {
             && self.program.prefill_width() >= PREFILL_LANES
             && self.draft.as_ref().is_some_and(|draft| !draft.stale);
         let total_end = self.history.len() + tokens.len();
+        self.passed = None;
         while offset < tokens.len() {
             let count = self.chunk_len(tokens.len() - offset);
             let position = self.history.len() + offset;
@@ -2253,14 +2287,19 @@ impl Sequence {
             let read_logits = last && readout != OutputReadout::None;
             let device_prime = speculate && self.primes_on_device(count);
             let read_hidden = self.readout == OutputReadout::Full || (speculate && !device_prime);
+            let boundary = if ingest {
+                self.boundary_rows(task.publish_prefix, (position, count), total_end)
+            } else {
+                0
+            };
             let results = if count > 1 || ingest {
                 profiling::phase_async(ExecutionPhase::PrefillChunk, async {
                     self.program
-                        .prefill_batch_readout_async(
+                        .prefill_boundary_async(
                             &tokens[offset..offset + count],
                             position,
-                            read_logits,
-                            read_hidden,
+                            (read_logits, read_hidden),
+                            boundary,
                         )
                         .await
                 })
@@ -2293,7 +2332,7 @@ impl Sequence {
                     engine.as_deref_mut(),
                     loaded.device(),
                     (position, count),
-                    total_end,
+                    (boundary, total_end),
                 )
                 .await?;
             } else if let Some(draft) = self.draft.as_mut() {
@@ -2352,19 +2391,82 @@ impl Sequence {
         Ok(())
     }
 
-    /// Turn the prompt graph's feature rows of the chunk just replayed into draft context,
-    /// skipping leading tokens outside the draft ring's sliding window (`total_end - ring`).
+    /// Leading rows of the chunk `[position, position + count)` that end at the snapshot
+    /// boundary, when the prompt runs on past it and the chunk's graph can store the state
+    /// there; else zero.
+    fn boundary_rows(
+        &self,
+        boundary: Option<usize>,
+        (position, count): (usize, usize),
+        total_end: usize,
+    ) -> usize {
+        boundary
+            .filter(|&boundary| boundary < total_end)
+            .and_then(|boundary| boundary.checked_sub(position))
+            .filter(|&rows| rows <= count && self.program.stores_boundary(count))
+            .unwrap_or(0)
+    }
+
+    /// Turn the prompt graph's feature rows of the chunk just replayed into draft context. With
+    /// a snapshot boundary after `boundary` rows, the ring is copied out between the rows before
+    /// and past it, together with the recurrent state the graph stored there.
     async fn ingest_chunk(
+        &mut self,
+        mut engine: Option<&mut DraftModelEngine>,
+        device: &CudaDevice,
+        (position, count): (usize, usize),
+        (boundary, total_end): (usize, usize),
+    ) -> Result<()> {
+        if boundary > 0 {
+            let covered = position + boundary;
+            self.ingest_rows(
+                engine.as_deref_mut(),
+                device,
+                (position, count),
+                0..boundary,
+                covered,
+            )
+            .await?;
+            self.passed = self
+                .program
+                .boundary_states(count)
+                .cloned()
+                .zip(self.draft.as_ref().filter(|draft| !draft.stale))
+                .zip(engine.as_deref())
+                // A ring that cannot be copied only costs the snapshot.
+                .and_then(|((states, draft), engine)| {
+                    let ring = engine.export_ring(device, &draft.cursor).ok()?;
+                    Some(PassedBoundary {
+                        covered,
+                        states,
+                        ring,
+                    })
+                });
+        }
+        self.ingest_rows(
+            engine,
+            device,
+            (position, count),
+            boundary..count,
+            total_end,
+        )
+        .await
+    }
+
+    /// Ingest `rows` of the chunk at `position`, skipping leading tokens outside the draft
+    /// ring's sliding window before `end`.
+    async fn ingest_rows(
         &mut self,
         engine: Option<&mut DraftModelEngine>,
         device: &CudaDevice,
         (position, count): (usize, usize),
-        total_end: usize,
+        rows: Range<usize>,
+        end: usize,
     ) -> Result<()> {
         let Some(draft) = self.draft.as_mut() else {
             return Ok(());
         };
-        if draft.stale || draft.cursor.context != position {
+        if draft.stale || draft.cursor.context != position + rows.start {
             draft.stale = true;
             return Ok(());
         }
@@ -2372,10 +2474,10 @@ impl Sequence {
             draft.stale = true;
             return Ok(());
         };
-        let ingest_from = total_end.saturating_sub(engine.ring_capacity());
-        let skip = draft_ingest_skip(position, count, ingest_from);
-        if skip == count {
-            draft.cursor.context = position + count;
+        let ingest_from = end.saturating_sub(engine.ring_capacity());
+        let skip = draft_ingest_skip(position, rows.end, ingest_from).max(rows.start);
+        if skip == rows.end {
+            draft.cursor.context = position + rows.end;
             return Ok(());
         }
         let Some(features) = self.program.prompt_features(count) else {
@@ -2387,7 +2489,7 @@ impl Sequence {
             engine.ingest_prompt_slice(
                 device,
                 &features,
-                (skip, count),
+                (skip, rows.end),
                 &mut draft.cursor,
                 position,
             ),

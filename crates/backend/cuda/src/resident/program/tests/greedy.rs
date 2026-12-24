@@ -43,6 +43,7 @@ fn fixture_weights(device: &CudaDevice, width: usize) -> Result<ProgramWeights> 
         narrow_prefill_width: 0,
         attention_profile: crate::AttentionProfile::Canonical,
         recurrent_profile: crate::RecurrentProfile::F32,
+        stores_prompt_boundary: false,
         activation_dtype: ActivationDtype::F32,
         kv_scales: BTreeMap::new(),
         kv_element: NarrowElement::default(),
