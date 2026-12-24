@@ -330,6 +330,24 @@ impl BatchBuilder<'_> {
         Ok(true)
     }
 
+    /// Whether a decode over `cache` records one stacked launch. The stacked kernel rounds queries
+    /// to BF16: candidates of one sequence always share its pages through it, while a lane of its
+    /// own takes it only under a profile that rounds anyway.
+    fn stacks(
+        &self,
+        decode: &DecodePlan,
+        (table_group, per_lane): (usize, bool),
+        cache: KvCache<'_>,
+    ) -> bool {
+        (table_group > 1 || self.weights.attention_profile.is_bf16())
+            && self.weights.kernels.attention.stacks_lanes(
+                decode,
+                table_group,
+                per_lane,
+                cache.buffers.encoding(),
+            )
+    }
+
     /// Record the lane-batched append and decode over `cache`; `per_lane` when the cache holds
     /// one row per lane of a pooled root rather than pages every lane shares.
     fn record_lanes(
@@ -367,10 +385,7 @@ impl BatchBuilder<'_> {
             block: KV_BLOCK_TOKENS,
         };
         let attention = &self.weights.kernels.attention;
-        // The stacked kernel rounds queries to BF16. Candidates of one sequence always share its
-        // pages through it; a lane of its own takes it only under a profile that rounds anyway.
-        let stacked = (table_group > 1 || self.weights.attention_profile.is_bf16())
-            && attention.stacks_lanes(&decode, table_group, per_lane, cache.buffers.encoding());
+        let stacked = self.stacks(&decode, (table_group, per_lane), cache);
         let (work, parts, rows) = self
             .lanes_attention
             .as_deref()
