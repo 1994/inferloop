@@ -14,9 +14,6 @@ inline constexpr int MAX_K_CHUNKS = 16;  // Up to dim = 512 per warp.
 inline constexpr int MAX_CHUNK = 64;
 inline constexpr int CHUNK_PREPARE_WARPS = 4;
 inline constexpr int CHUNK_PREPARE_THREADS = CHUNK_PREPARE_WARPS * WARP_SIZE;
-// Prepare blocks one SM should hold. The driver sizes an SM's shared memory from the launch
-// bounds, and a block mostly waits, so a low bound leaves most of the SM idle.
-inline constexpr int CHUNK_PREPARE_BLOCKS = 4;
 inline constexpr int CHUNK_SCAN_WARPS = 8;
 inline constexpr int CHUNK_SCAN_THREADS = CHUNK_SCAN_WARPS * WARP_SIZE;
 inline constexpr int CHUNK_SCAN_TILE_FLOATS = 2048;

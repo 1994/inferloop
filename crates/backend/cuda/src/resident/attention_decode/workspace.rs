@@ -20,9 +20,9 @@ use crate::tuning::attention::vector_combined::select as vector_combined_select;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::catalog::{
     ATTENTION_VERIFY_GROUPED, COMBINED_ATTENTION_ARTIFACT, CUTLASS_FMHA_SM90A_ARTIFACT,
-    FLASHINFER_FA3_ARTIFACT, FLASHINFER_PREFILL_ARTIFACT, SHARED_ATTENTION_ARTIFACT,
-    SIMT_ATTENTION_ARTIFACT, SPARSE_ATTENTION_FLASHINFER_QSA, VECTOR_ATTENTION_ARTIFACT,
-    grouped_verify_geometry,
+    FLASHINFER_FA3_ARTIFACT, FLASHINFER_HEADER_WORDS, FLASHINFER_PREFILL_ARTIFACT,
+    SHARED_ATTENTION_ARTIFACT, SIMT_ATTENTION_ARTIFACT, SPARSE_ATTENTION_FLASHINFER_QSA,
+    VECTOR_ATTENTION_ARTIFACT, grouped_verify_geometry,
 };
 use infer_cuda_kernels::contract::{
     Attention, DecodeBf16Buffers, DecodeBuffers, DecodePlan, Partials as ContractPartials,
@@ -73,6 +73,7 @@ struct SparseQsaAlloc {
     q_bf16: Allocation<bf16>,
     indices: Allocation<i32>,
     token_to_req: Allocation<i32>,
+    causal_header: Allocation<i32>,
     partial_out: Allocation<f32>,
     partial_lse: Allocation<f32>,
     topk_tokens: usize,
@@ -114,13 +115,14 @@ impl SparseQsaExtents {
         })
     }
 
-    /// Device bytes of the allocation, whose request table holds one word per row, or `None` on
-    /// overflow.
+    /// Device bytes of the allocation, whose request table holds one word per row, with the causal
+    /// launch's header, or `None` on overflow.
     fn bytes(&self, rows: usize) -> Option<usize> {
         let queries = self.queries.checked_mul(size_of::<bf16>())?;
         let words = self
             .indices
             .checked_add(rows)?
+            .checked_add(FLASHINFER_HEADER_WORDS)?
             .checked_add(self.partials)?
             .checked_add(self.partial_heads)?;
         words.checked_mul(F32_BYTES)?.checked_add(queries)
@@ -137,6 +139,7 @@ impl SparseQsaAlloc {
             q_bf16: runtime.zeros(extents.queries)?,
             indices: runtime.zeros(extents.indices)?,
             token_to_req: runtime.zeros(rows)?,
+            causal_header: runtime.zeros(FLASHINFER_HEADER_WORDS)?,
             partial_out: runtime.zeros(extents.partials)?,
             partial_lse: runtime.zeros(extents.partial_heads)?,
             topk_tokens: spec.qsa_topk_tokens,
@@ -149,6 +152,7 @@ impl SparseQsaAlloc {
             q_bf16: buffer(&self.q_bf16)?,
             indices: buffer(&self.indices)?,
             token_to_req: buffer(&self.token_to_req)?,
+            causal_header: buffer(&self.causal_header)?,
             partial_out: buffer(&self.partial_out)?,
             partial_lse: buffer(&self.partial_lse)?,
             topk_tokens: self.topk_tokens,

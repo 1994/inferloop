@@ -37,6 +37,8 @@ const WARP_THREADS: u32 = 32;
 const CHUNK_PREPARE_THREADS: u32 = 128;
 /// BF16 columns the chunk kernels load at once; `dim` is a multiple.
 const CHUNK_WORD: usize = 8;
+/// Alignment of the sixteen-byte loads the chunk kernels read their rows with.
+const CHUNK_LOAD_ALIGN: u64 = 16;
 const CHUNK_SCAN_WARPS: usize = 8;
 const CHUNK_SCAN_THREADS: u32 = 256;
 /// Value-head dimension specialized by the BF16 tensor-core chunk scan kernel.
@@ -1785,6 +1787,12 @@ impl FatbinRecurrent {
         let _ = keys.require("chunk keys", kh * lanes * dim)?;
         let _ = u.require("chunk u", vh * lanes * dim)?;
         let _ = w.require("chunk w", vh * lanes * dim)?;
+        if [queries.address(), keys.address(), qkv.address()]
+            .iter()
+            .any(|address| !address.is_multiple_of(CHUNK_LOAD_ALIGN))
+        {
+            return Err(Error::invalid("chunked recurrent operands are misaligned"));
+        }
         let _ = p.require("chunk p", vh * lanes * chunk)?;
         let _ = cumulative.require("chunk cumulative", vh * lanes)?;
         let _ = qkv.require("chunk qkv", lanes * (2 * kh + vh) * dim)?;

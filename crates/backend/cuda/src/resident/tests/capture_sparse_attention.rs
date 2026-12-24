@@ -5,7 +5,9 @@ use crate::resident::buffers::{buffer, kv_cache};
 use crate::resident::narrow_kv::{KvLayout, KvState, NarrowState};
 use crate::resident::shaped::{Shaped, StateTensor};
 use infer_core::{Error, Result};
-use infer_cuda_kernels::contract::catalog::SPARSE_ATTENTION_FLASHINFER_QSA;
+use infer_cuda_kernels::contract::catalog::{
+    FLASHINFER_HEADER_WORDS, SPARSE_ATTENTION_FLASHINFER_QSA,
+};
 use infer_cuda_kernels::contract::{
     AppendBuffers, Buffer, KvCache, PrefillAppendPlan, QSA_MAX_SPLITS, QSA_RAW_RING_SLOTS,
     SparseAttentionBuffers, SparseAttentionPlan, SparseQsaScratch,
@@ -417,7 +419,9 @@ const FI_Q_HEADS: usize = 16;
 const FI_KV_HEADS: usize = 2;
 const FI_HEAD_DIM: usize = 256;
 const FI_Q_ROW_ELEMS: usize = FI_Q_HEADS * FI_HEAD_DIM;
-const FI_TOPK_TOKENS: usize = TOP_BLOCKS * COMPRESS_RATIO + COMPRESS_RATIO;
+const FI_TOPK_TOKENS: usize = PREFILL_LEN + COMPRESS_RATIO;
+/// Blocks of the whole prompt: a budget this large makes every prompt row plain causal attention.
+const ALL_BLOCKS: usize = PREFILL_LEN / COMPRESS_RATIO;
 /// Candidate rows of one verification step: the last positions of the prefilled prompt.
 const VERIFY_ROWS: usize = 8;
 const VERIFY_START: usize = PREFILL_LEN - VERIFY_ROWS;
@@ -430,6 +434,7 @@ struct Dim256Inputs<'a> {
     idx_query: &'a [f32],
     idx_keys: &'a [f32],
     k_norm_weight: &'a [f32],
+    top_blocks: usize,
 }
 
 /// Tensor-Core QSA scratch sized for every row of the prompt.
@@ -437,6 +442,7 @@ struct QsaScratchAlloc {
     q_bf16: Allocation<bf16>,
     indices: Allocation<i32>,
     token_to_req: Allocation<i32>,
+    causal_header: Allocation<i32>,
     partial_out: Allocation<f32>,
     partial_lse: Allocation<f32>,
 }
@@ -448,6 +454,7 @@ impl QsaScratchAlloc {
             q_bf16: runtime.zeros(PREFILL_LEN * FI_Q_ROW_ELEMS)?,
             indices: runtime.zeros(PREFILL_LEN * (FI_TOPK_TOKENS + 1))?,
             token_to_req: runtime.zeros(PREFILL_LEN)?,
+            causal_header: runtime.zeros(FLASHINFER_HEADER_WORDS)?,
             partial_out: runtime.zeros(QSA_MAX_SPLITS * PREFILL_LEN * FI_Q_ROW_ELEMS)?,
             partial_lse: runtime.zeros(QSA_MAX_SPLITS * PREFILL_LEN * FI_Q_HEADS)?,
         })
@@ -458,6 +465,7 @@ impl QsaScratchAlloc {
             q_bf16: buffer(&self.q_bf16)?,
             indices: buffer(&self.indices)?,
             token_to_req: buffer(&self.token_to_req)?,
+            causal_header: buffer(&self.causal_header)?,
             partial_out: buffer(&self.partial_out)?,
             partial_lse: buffer(&self.partial_lse)?,
             topk_tokens: FI_TOPK_TOKENS,
@@ -465,8 +473,9 @@ impl QsaScratchAlloc {
     }
 }
 
-fn dim256_plan(rule: usize, rows: usize) -> SparseAttentionPlan {
+fn dim256_plan(rule: usize, rows: usize, top_blocks: usize) -> SparseAttentionPlan {
     let mut plan = plan_for(rule, rows);
+    plan.top_blocks = top_blocks;
     plan.query_heads = FI_Q_HEADS;
     plan.kv_heads = FI_KV_HEADS;
     plan.head_dim = FI_HEAD_DIM;
@@ -527,7 +536,7 @@ fn run_dim256_qsa_case(
     let k_pool: Allocation<bf16> =
         runtime.zeros((CAPACITY / KV_BLOCK_TOKENS) * blocks_per_page * IDX_DIM)?;
     let k_norm_buf = runtime.upload(inputs.k_norm_weight.to_vec())?;
-    let selected_blocks: Allocation<i32> = runtime.zeros(PREFILL_LEN * TOP_BLOCKS)?;
+    let selected_blocks: Allocation<i32> = runtime.zeros(PREFILL_LEN * inputs.top_blocks)?;
     let selected_counts: Allocation<i32> = runtime.zeros(PREFILL_LEN)?;
     let q = runtime.upload(inputs.query.to_vec())?;
     let k = runtime.upload(inputs.keys.to_vec())?;
@@ -580,12 +589,12 @@ fn run_dim256_qsa_case(
             )
         };
         step(
-            dim256_plan(1, PREFILL_LEN),
+            dim256_plan(1, PREFILL_LEN, inputs.top_blocks),
             (buffer(&out)?, buffer(&q)?, buffer(&qi)?, buffer(&kr)?),
             buffer(&meta)?,
         )?;
         step(
-            dim256_plan(0, VERIFY_ROWS),
+            dim256_plan(0, VERIFY_ROWS, inputs.top_blocks),
             (
                 buffer(&verify_out)?,
                 verify_rows(&q, FI_Q_ROW_ELEMS)?,
@@ -616,18 +625,21 @@ fn flashinfer_qsa_matches_simt_across_fp8_and_bf16_at_head_dim_256() -> Result<(
     let idx_query = synth(PREFILL_LEN * IDX_HEADS * IDX_DIM, 404);
     let idx_keys = synth(PREFILL_LEN * IDX_DIM, 505);
     let k_norm_weight = synth(IDX_DIM, 606);
-    let inputs = Dim256Inputs {
-        query: &query,
-        keys: &keys,
-        values: &values,
-        idx_query: &idx_query,
-        idx_keys: &idx_keys,
-        k_norm_weight: &k_norm_weight,
-    };
-    for mode in [
-        (KvMode::Fp8, [1.5_f32 / 448.0, 1.25 / 448.0]),
-        (KvMode::Bf16, [1.0, 1.0]),
+    // The last case selects the whole prefix, which BF16 caches attend as causal attention.
+    for (mode, top_blocks) in [
+        ((KvMode::Fp8, [1.5_f32 / 448.0, 1.25 / 448.0]), TOP_BLOCKS),
+        ((KvMode::Bf16, [1.0, 1.0]), TOP_BLOCKS),
+        ((KvMode::Bf16, [1.0, 1.0]), ALL_BLOCKS),
     ] {
+        let inputs = Dim256Inputs {
+            query: &query,
+            keys: &keys,
+            values: &values,
+            idx_query: &idx_query,
+            idx_keys: &idx_keys,
+            k_norm_weight: &k_norm_weight,
+            top_blocks,
+        };
         let simt = run_dim256_qsa_case(&device, mode, false, &inputs)?;
         let fi = run_dim256_qsa_case(&device, mode, true, &inputs)?;
         for (step, simt, fi) in [("prefill", &simt.0, &fi.0), ("verify", &simt.1, &fi.1)] {
@@ -641,7 +653,7 @@ fn flashinfer_qsa_matches_simt_across_fp8_and_bf16_at_head_dim_256() -> Result<(
                 worst = worst.max(diff);
                 assert!(
                     diff <= FI_TOL,
-                    "{step} mode={:?} idx={idx}: simt={a}, flashinfer={b}, diff={diff} > {FI_TOL}",
+                    "{step} mode={:?} blocks={top_blocks} idx={idx}: simt={a}, flashinfer={b}, diff={diff} > {FI_TOL}",
                     mode.0
                 );
             }
@@ -654,7 +666,7 @@ fn flashinfer_qsa_matches_simt_across_fp8_and_bf16_at_head_dim_256() -> Result<(
                 assert!(inactive.iter().all(|&a| a == 0.0), "inactive lane attended");
             }
             eprintln!(
-                "FlashInfer QSA {step} {:?} max diff vs SIMT: {worst:.6}",
+                "FlashInfer QSA {step} {:?} blocks={top_blocks} max diff vs SIMT: {worst:.6}",
                 mode.0
             );
         }

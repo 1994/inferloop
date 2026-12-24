@@ -352,7 +352,7 @@ fn verify_conv_pool_ops(device: &Device, channels: usize) {
 #[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_recurrent_conv_variants() {
     let (device, _) = Device::open(0).expect("open CUDA device 0");
-    let ch = 6usize;
+    let ch = 8usize;
     let w_host: Vec<f32> = (0..ch * 4)
         .map(|i| idx_f32(i).mul_add(0.07, -0.3))
         .collect();

@@ -294,7 +294,7 @@ __global__ void rec_chunk_normalize_bf16(
     rec_chunk_normalize_impl(queries, keys, qkv, metadata, kh, vh, dim, lanes);
 }
 
-__global__ void __launch_bounds__(CHUNK_PREPARE_THREADS, CHUNK_PREPARE_BLOCKS) rec_chunk_prepare(
+__global__ void __launch_bounds__(CHUNK_PREPARE_THREADS, 2) rec_chunk_prepare(
     uint16_t* __restrict__ u,
     uint16_t* __restrict__ w,
     uint16_t* __restrict__ p,
@@ -314,7 +314,7 @@ __global__ void __launch_bounds__(CHUNK_PREPARE_THREADS, CHUNK_PREPARE_BLOCKS) r
     rec_chunk_prepare_impl(u, w, p, cumulative, qkv, queries, keys, betas, decays, metadata, kh, vh, key_run, dim, lanes, chunk);
 }
 
-__global__ void __launch_bounds__(CHUNK_PREPARE_THREADS, CHUNK_PREPARE_BLOCKS) rec_chunk_prepare_bf16(
+__global__ void __launch_bounds__(CHUNK_PREPARE_THREADS, 2) rec_chunk_prepare_bf16(
     uint16_t* __restrict__ u,
     uint16_t* __restrict__ w,
     uint16_t* __restrict__ p,

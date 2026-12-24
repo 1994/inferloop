@@ -1853,9 +1853,19 @@ impl BatchBuilder<'_> {
         } else {
             FusedRun::at(self.graph, index).map_or(0, |run| run.nodes())
         };
+        // A constant data input and the graph's logits hold one row, not the chunk's.
+        let single_row = |member: usize| {
+            let node = &self.graph.nodes[member];
+            node.outputs.iter().any(|id| Some(*id) == self.graph.logits)
+                || node
+                    .inputs
+                    .first()
+                    .is_some_and(|id| self.weights.constants.contains_key(id))
+        };
         if nodes == 0
-            || (index..index + nodes)
-                .any(|member| quant_plan.role(member).is_some() || mlp.absorbs(member))
+            || (index..index + nodes).any(|member| {
+                quant_plan.role(member).is_some() || mlp.absorbs(member) || single_row(member)
+            })
         {
             return Ok(0);
         }

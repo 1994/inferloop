@@ -24,9 +24,6 @@ constexpr int FP4_STEP_SCALES = FP4_STEP / NVFP4_GROUP;
 // 16-byte code chunks per row of one step.
 constexpr int FP4_STEP_CHUNKS = FP4_STEP_BYTES / 16;
 constexpr int FP4_STAGES = 3;
-// Blocks one SM should hold; the driver sizes the SM's shared memory from the launch bounds.
-constexpr int FP4_SWIGLU_BLOCKS = 3;
-constexpr int FP4_PROJECT_BLOCKS = 4;
 // Largest E2M1 magnitude times the largest E4M3 scale: a row's absolute maximum maps here.
 constexpr float FP4_ROW_RANGE = 6.0f * 448.0f;
 constexpr float FP4_CODE_MAX = 6.0f;
@@ -307,7 +304,7 @@ __global__ void __launch_bounds__(PROMPT_THREADS) expert_quantize_nvfp4_rows(
 constexpr int PROMPT_FP4_SWIGLU_SMEM = FP4_STAGES * sizeof(Fp4Stage<2>);
 static_assert(PROMPT_FP4_SWIGLU_SMEM == 62208, "host FP4_SWIGLU_SMEM mirrors this");
 
-__global__ void __launch_bounds__(PROMPT_THREADS, FP4_SWIGLU_BLOCKS) expert_prompt_swiglu_w4a4(
+__global__ void __launch_bounds__(PROMPT_THREADS, 1) expert_prompt_swiglu_w4a4(
     float* __restrict__ out, const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
     const float* __restrict__ row_scales, const int* __restrict__ meta,
     const uint8_t* __restrict__ gate_codes, const uint8_t* __restrict__ gate_scales,
@@ -326,7 +323,7 @@ __global__ void __launch_bounds__(PROMPT_THREADS, FP4_SWIGLU_BLOCKS) expert_prom
 constexpr int PROMPT_FP4_PROJECT_SMEM = FP4_STAGES * sizeof(Fp4Stage<1>);
 static_assert(PROMPT_FP4_PROJECT_SMEM == 34560, "host FP4_PROJECT_SMEM mirrors this");
 
-__global__ void __launch_bounds__(PROMPT_THREADS, FP4_PROJECT_BLOCKS) expert_prompt_w4a4(
+__global__ void __launch_bounds__(PROMPT_THREADS, 1) expert_prompt_w4a4(
     uint16_t* __restrict__ out, const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
     const float* __restrict__ row_scales, const int* __restrict__ meta,
     const uint8_t* __restrict__ weight_codes, const uint8_t* __restrict__ weight_scales,
