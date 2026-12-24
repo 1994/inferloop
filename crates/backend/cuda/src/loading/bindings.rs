@@ -3,7 +3,8 @@ use super::head_padding::{HeadPadding, Pad, rotary_frequencies};
 use super::kv_scales;
 use super::phase::{self, LoadProgress};
 use super::staging::{WeightStager, drain_on_err, visit_source_bytes};
-use super::{Draft, LoadOptions, floats};
+use super::weights::STAGING;
+use super::{Draft, LoadOptions, ProjectionQuantization, floats};
 use crate::constants::E2M1_MAX;
 use crate::constants::FUSED_VERIFY_LANES;
 use crate::constants::GIB;
@@ -57,13 +58,16 @@ pub(super) fn load(
     };
     let mut weights = empty_weights(device, options);
     bind_tensors(
-        device,
-        profile,
         package,
-        &tuning_source,
-        &mut tuning,
-        &mut weights,
-        padding,
+        &mut BindingTargets {
+            device,
+            profile,
+            tuning_source: &tuning_source,
+            tuning: &mut tuning,
+            weights: &mut weights,
+            padding,
+            projections: options.projections,
+        },
     )?;
     weights.exact_lm_head = ExactLmHeadIndex::try_build(device, &package.graph, &weights)?;
     add_rope(
@@ -224,6 +228,7 @@ struct BindingTargets<'a> {
     tuning: &'a mut TuningReport,
     weights: &'a mut ProgramWeights,
     padding: &'a HeadPadding,
+    projections: ProjectionQuantization,
 }
 
 fn non_bank_weight_totals(
@@ -252,18 +257,10 @@ fn non_bank_weight_totals(
 }
 
 /// Bind every graph weight: projections choose a tile, embeddings and constants get uploaded.
-fn bind_tensors(
-    device: &CudaDevice,
-    profile: &DeviceProfile,
-    package: &mut QuantizedPackage,
-    tuning_source: &TilingSource<'_>,
-    tuning: &mut TuningReport,
-    weights: &mut ProgramWeights,
-    padding: &HeadPadding,
-) -> Result<()> {
-    let mut stager = WeightStager::new(device)?;
-    let (banks, bank_ids) = experts::load(device, package, &mut stager)?;
-    weights.expert_banks = banks;
+fn bind_tensors(package: &mut QuantizedPackage, targets: &mut BindingTargets<'_>) -> Result<()> {
+    let mut stager = WeightStager::new(targets.device)?;
+    let (banks, bank_ids) = experts::load(targets.device, package, &mut stager)?;
+    targets.weights.expert_banks = banks;
     let (total, total_bytes) = non_bank_weight_totals(package, &bank_ids)?;
     let mut progress = LoadProgress::start(
         "weights",
@@ -271,15 +268,7 @@ fn bind_tensors(
         total,
         total_bytes,
     );
-    let mut targets = BindingTargets {
-        device,
-        profile,
-        tuning_source,
-        tuning,
-        weights,
-        padding,
-    };
-    bind_non_bank_tensors(package, &mut targets, &bank_ids, &mut stager, &mut progress)?;
+    bind_non_bank_tensors(package, targets, &bank_ids, &mut stager, &mut progress)?;
     stager.finish()?;
     progress.finish();
     Ok(())
@@ -409,7 +398,21 @@ fn bind_projection_tensor(
     pad: Option<&Pad>,
     is_tied_embedding: bool,
 ) -> Result<()> {
+    // The embedding lookup reads a tied head's own rows, so that table keeps its encoding.
+    let reencoded = pad.is_none()
+        && !is_tied_embedding
+        && source.data().bytes <= STAGING
+        && targets
+            .projections
+            .reencodes(source.encoding(), &source.shape());
     let projection = match pad {
+        None if reencoded => {
+            let values = floats(package, source.data())?;
+            let encoded = ProjectionWeight::quantize_fp8(targets.device, &values, shape)?;
+            targets.weights.fp8_inputs.insert(tensor_id);
+            progress.advance_bytes(source.data().bytes);
+            encoded
+        }
         Some(pad) => {
             let loaded =
                 ProjectionWeight::load_padded(targets.device, package, source, pad, shape)?;
