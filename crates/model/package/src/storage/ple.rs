@@ -164,6 +164,16 @@ fn map_ple_file(file: &File) -> Result<Mmap> {
     Ok(mmap)
 }
 
+#[cfg(target_os = "linux")]
+fn populate(mmap: &Mmap, offset: usize, len: usize) -> bool {
+    mmap.advise_range(Advice::PopulateRead, offset, len).is_ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn populate(_: &Mmap, _: usize, _: usize) -> bool {
+    false
+}
+
 /// Temporarily switches `MADV_SEQUENTIAL` while streaming raw PLE tables, restoring `MADV_RANDOM`
 /// on drop so host-mmap lookups still avoid unnecessary readahead.
 #[cfg(unix)]
@@ -485,6 +495,33 @@ impl PleHostTable {
     #[must_use]
     pub fn file_ranges(&self) -> &[PleFileRange] {
         &self.inner.files
+    }
+
+    /// Map the pages of `len` bytes at `start` of file range `range`, reading any the host does not
+    /// hold, and return whether it did.
+    ///
+    /// Lookups touch random pages, and the first touch of a page faults even when the page cache
+    /// holds it. Those faults cost far more than the row copies themselves. A host that cannot map
+    /// ahead leaves lookups correct but slow.
+    #[must_use]
+    pub fn map_ahead(&self, range: usize, start: usize, len: usize) -> bool {
+        let (mmap, offset, byte_len) = match &self.inner.backing {
+            TableBacking::Mapped {
+                mmap,
+                offset,
+                byte_len,
+                ..
+            } if range == 0 => (mmap, *offset, *byte_len),
+            TableBacking::MappedShards { shards, .. } => match shards.get(range) {
+                Some(shard) => (&*shard.mmap, shard.offset, shard.byte_len),
+                None => return false,
+            },
+            TableBacking::Mapped { .. } | TableBacking::OwnedF32(_) => return false,
+        };
+        if start.checked_add(len).is_none_or(|end| end > byte_len) {
+            return false;
+        }
+        populate(mmap, offset + start, len)
     }
 
     /// Stream the raw table bytes in bounded chunks of at most `chunk_bytes` without copying the

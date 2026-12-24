@@ -9,7 +9,7 @@
     "backend/cuda": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 751,
+      "src_near": 753,
       "tests": 0
     },
     "backend/cuda-cutile": {
@@ -270,7 +270,7 @@
   "gated": {
     "feature = \"cuda\"": 1,
     "feature = \"cuda-tile\"": 23,
-    "target_os = \"linux\"": 6,
+    "target_os = \"linux\"": 7,
     "target_os = \"macos\"": 1
   },
   "ignored_categories": {
@@ -301,11 +301,11 @@
     }
   ],
   "totals": {
-    "all": 2322,
+    "all": 2324,
     "benches": 0,
-    "src": 1734,
+    "src": 1736,
     "src_inline": 0,
-    "src_near": 1734,
+    "src_near": 1736,
     "tests": 588
   }
 }

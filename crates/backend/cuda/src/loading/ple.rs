@@ -286,12 +286,12 @@ impl PleUploader {
                 .ok()
         });
         let device_decode = window.is_some();
-        let files = table.file_ranges().to_vec();
+        let mapped = table.clone();
         let storage = match window {
             Some(window) => PleStorage::Device(Box::new(window)),
             None => PleStorage::Host(HostPle::new(device, &ple, table, rows)?),
         };
-        let warmer = TableWarmer::start(&files)
+        let warmer = TableWarmer::start(&mapped)
             .inspect_err(|error| {
                 tracing::warn!(target: "infer::load", %error, "PLE table is not warmed");
             })

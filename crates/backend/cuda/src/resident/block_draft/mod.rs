@@ -367,6 +367,11 @@ impl Ahead {
         self.requests.contains(request)
     }
 
+    /// Drop the request drafted from `ring`: its rows no longer hold the sequence the pass read.
+    fn forget(&mut self, ring: usize) {
+        self.requests.retain(|&(_, drafted, ..)| drafted != ring);
+    }
+
     /// Whether so few of `requests` were not foreseen that they go without a draft for one step.
     fn serves(&self, requests: &[BlockRequest]) -> bool {
         let missed = requests
@@ -449,11 +454,15 @@ impl Engine {
     /// Lease a ring to a new sequence, if one is free.
     pub fn acquire(&mut self) -> Option<Cursor> {
         let ring = self.rings.free.pop()?;
-        // A pass drafted ahead read the ring's previous sequence.
-        if let Some(ahead) = &mut self.ahead {
-            ahead.requests.retain(|&(_, drafted, ..)| drafted != ring);
-        }
+        self.forget_ahead(ring);
         Some(Cursor { ring, context: 0 })
+    }
+
+    /// Drop what a pass drafted ahead from `ring`, whose rows are about to change.
+    fn forget_ahead(&mut self, ring: usize) {
+        if let Some(ahead) = &mut self.ahead {
+            ahead.forget(ring);
+        }
     }
 
     /// Return a sequence's ring.
@@ -530,7 +539,7 @@ impl Engine {
     /// # Errors
     /// Rejects incompatible ring geometry or a device copy failure.
     pub fn restore_ring(
-        &self,
+        &mut self,
         device: &CudaDevice,
         cursor: &mut Cursor,
         snapshot: &RingSnapshot,
@@ -546,6 +555,7 @@ impl Engine {
                 "block-draft ring snapshot geometry mismatch",
             ));
         }
+        self.forget_ahead(cursor.ring);
         if snapshot.rows > 0 {
             if snapshot.keys.len() != self.rings.keys.len()
                 || snapshot.values.len() != self.rings.values.len()
@@ -685,6 +695,7 @@ impl Engine {
         if skip > rows || features.len() < rows * hidden || cursor.ring >= self.rings.count {
             return Err(Error::invalid("block-draft prompt ingestion rows"));
         }
+        self.forget_ahead(cursor.ring);
         if skip == rows {
             cursor.context = cursor.context.max(position + rows);
             return Ok(());

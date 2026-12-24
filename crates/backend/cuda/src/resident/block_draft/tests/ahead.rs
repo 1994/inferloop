@@ -33,3 +33,12 @@ fn a_block_from_another_token_or_position_is_drafted_anew() {
     assert!(!pass.serves(&[(0, 0, 8, 100)]));
     assert!(!pass.serves(&[(0, 0, 7, 101)]));
 }
+
+#[test]
+fn a_ring_filled_by_another_prompt_loses_its_block() {
+    // The new prompt may end at the same position and token as the old one.
+    let mut pass = ahead(requests(2));
+    pass.forget(1);
+    assert!(pass.drafted(&requests(2)[0]));
+    assert!(!pass.drafted(&requests(2)[1]));
+}
