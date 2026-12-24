@@ -267,6 +267,20 @@ impl<T: KvStore> KvState<T> {
         })
     }
 
+    /// [`Self::zeros`] for a copy that comes and goes while requests run: neither making nor
+    /// dropping it waits for the device.
+    /// # Errors
+    /// As [`Self::zeros`].
+    pub fn zeros_ordered(device: &CudaDevice, layout: KvLayout) -> Result<Self> {
+        let runtime = device.runtime();
+        let len = layout.stored_len(T::ENCODING)?;
+        Ok(Self {
+            keys: runtime.zeros_ordered(len)?,
+            values: runtime.zeros_ordered(len)?,
+            layout,
+        })
+    }
+
     /// `[heads, rows, row]` of each buffer, `row` counting its elements.
     /// # Errors
     /// As [`KvLayout::stored`].

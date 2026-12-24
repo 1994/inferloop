@@ -12,7 +12,7 @@ use crate::contract::buffer::{Bf16, Buffer, F16, Fp4Pair, Fp8, Owner, Width};
 use crate::contract::recording::{Foreign, Recording};
 use crate::contract::target::Arch;
 use completion::{Submitted, enqueue_graph};
-use infer_core::{Error, Result};
+use infer_core::{Error, ErrorCode, Result};
 use std::any::Any;
 use std::ffi::c_void;
 use std::future::{Future, ready};
@@ -28,6 +28,7 @@ mod events;
 mod handles;
 mod launch;
 mod operation;
+mod parking;
 mod readback;
 mod staging;
 mod timing;
@@ -44,6 +45,7 @@ pub use handles::{
 };
 pub use launch::{Argument, KernelLaunch, LaunchSpec};
 pub use operation::{Operation, Pending};
+pub use parking::{HostShelf, Packer, Parked};
 pub use readback::{Copies, Flight, Pinned, Readback};
 pub use staging::Staging;
 pub use timing::{Samples, Timing};
@@ -367,7 +369,7 @@ impl Device {
             .checked_mul(size_of::<T>())
             .ok_or_else(|| Error::invalid("allocation size overflow"))?;
         // A zero-length allocation still names an address, as the cuTile build's does.
-        let memory = self.driver.alloc(bytes.max(1))?;
+        let memory = self.reserve(bytes, driver::Device::alloc)?;
         Ok(Allocation::whole(memory, self.ordinal, len))
     }
 
@@ -382,6 +384,20 @@ impl Device {
                 .zero(allocation.address(), len * size_of::<T>())?;
         }
         self.driver.synchronize()?;
+        Ok(allocation)
+    }
+
+    /// `len` zeroed elements that are allocated and freed in stream order: neither this nor
+    /// dropping them waits for the device. For memory that comes and goes while requests run.
+    /// # Errors
+    /// Reports a failed allocation.
+    pub fn zeros_ordered<T: DType>(&self, len: usize) -> Result<Allocation<T>> {
+        let bytes = len
+            .checked_mul(size_of::<T>())
+            .ok_or_else(|| Error::invalid("allocation size overflow"))?;
+        let memory = self.reserve(bytes, driver::Device::alloc_ordered)?;
+        let allocation = Allocation::whole(memory, self.ordinal, len);
+        self.zero(&allocation)?;
         Ok(allocation)
     }
 
@@ -567,6 +583,34 @@ impl Device {
         transfer::enqueue(&self.inflight, self, work)
     }
 
+    /// Allocate at least one byte with `alloc`. A refusal is retried once after waiting for the
+    /// transfers whose operands were dropped but are still held for them.
+    fn reserve(
+        &self,
+        bytes: usize,
+        alloc: impl Fn(&driver::Device, usize) -> Result<driver::Buffer>,
+    ) -> Result<driver::Buffer> {
+        let bytes = bytes.max(1);
+        match alloc(&self.driver, bytes) {
+            Err(error)
+                if error.code == ErrorCode::Capacity && transfer::pending(&self.inflight)? =>
+            {
+                self.drain_stream()?;
+                alloc(&self.driver, bytes)
+            }
+            outcome => outcome,
+        }
+    }
+
+    /// Return memory no allocation uses to the driver, for callers that allocate outside this
+    /// runtime, such as graph instantiation and vendor libraries. Waits for the device.
+    /// # Errors
+    /// Returns device failures.
+    pub fn release_unused(&self) -> Result<()> {
+        self.drain_stream()?;
+        self.driver.release_unused()
+    }
+
     /// Release any transfer owners whose stream batch has already completed.
     /// # Errors
     /// Returns driver event-query errors or a poisoned queue error.
@@ -588,16 +632,12 @@ impl Device {
         self.driver.memory_info()
     }
 
-    /// Memory an allocation pool holds but no allocation uses: none, since this runtime allocates
-    /// from the driver directly.
+    /// Bytes the stream-ordered pool holds but no allocation uses. An ordinary allocation that
+    /// finds no driver memory gets them.
     /// # Errors
-    /// Never fails; the signature matches the cuTile build's.
-    #[expect(
-        clippy::missing_const_for_fn,
-        reason = "Not const in the cuTile build, so host callers compile under either source"
-    )]
+    /// Returns the driver's failure.
     pub fn pool_reclaimable_bytes(&self) -> Result<u64> {
-        Ok(0)
+        self.driver.unused_ordered_bytes()
     }
 
     /// The device's marketing name.
