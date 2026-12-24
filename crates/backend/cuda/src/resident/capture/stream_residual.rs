@@ -2,13 +2,15 @@
 use super::{Capture, CaptureMode, error};
 #[cfg(test)]
 use crate::resident::small_gemm;
-use crate::resident::{
-    arena::{ActivationDtype, SlotMemory},
-    buffers::buffer,
+use crate::resident::{arena::SlotMemory, buffers::buffer};
+use infer_core::{Error, Result};
+use infer_cuda_kernels::contract::{
+    FloatBuffer, MAX_DENSE_SEGMENT_ROWS, ScatterNormBuffers, StreamShape,
 };
-use infer_core::Result;
-use infer_cuda_kernels::contract::{Buffer, MAX_DENSE_SEGMENT_ROWS, StreamShape};
-use infer_ir::{DataflowGraph, FusedRun, GateActivation, GatedProduct, TensorNode, TensorOp};
+use infer_ir::{
+    DataflowGraph, FusedRun, GateActivation, GatedProduct, ScatterBlock, ScatterNorm, TensorNode,
+    TensorOp,
+};
 
 /// Nodes covered by the 2-node `[ScaleConst, Silu]` output gate.
 const SCALED_SILU_NODES: usize = 2;
@@ -41,7 +43,7 @@ impl Capture<'_> {
             }
             _ => false,
         };
-        if !enabled || self.arena.dtype() == ActivationDtype::Bf16 {
+        if !enabled {
             return Ok(0);
         }
         let Some(fused @ FusedRun::StreamGateProjection(run)) = FusedRun::at(graph, index) else {
@@ -68,9 +70,9 @@ impl Capture<'_> {
         {
             return Ok(0);
         }
-        let out = self.arena.activation(run.output).map_err(error)?;
-        let lo = self.arena.activation(run.input).map_err(error)?;
-        let xn = self.input_buffer(run.residual)?;
+        let out = self.arena.float(run.output).map_err(error)?;
+        let lo = self.arena.float(run.input).map_err(error)?;
+        let xn = self.input_float(run.residual)?;
         let recorded = self
             .weights
             .kernels
@@ -94,8 +96,7 @@ impl Capture<'_> {
                 | CaptureMode::Pooled
                 | CaptureMode::Batched
                 | CaptureMode::Verification { .. }
-        ) || self.arena.dtype() == ActivationDtype::Bf16
-        {
+        ) {
             return Ok(0);
         }
         let Some(fused) = FusedRun::at(graph, index) else {
@@ -106,6 +107,13 @@ impl Capture<'_> {
                 self.try_record_hc_scale_split_silu(&fused)
             }
             FusedRun::SigmoidGatedNorm(_) => self.try_record_gated_rms_norm_sigmoid(&fused),
+            FusedRun::ScatterNorm(run) => {
+                if self.try_record_scatter_norm(run)? {
+                    return Ok(fused.nodes());
+                }
+                FusedRun::gated_add_scatter_at(graph, index)
+                    .map_or(Ok(0), |gated| self.try_record_hc_gated_add_scatter(&gated))
+            }
             FusedRun::GatedAddScatter(_) => self.try_record_hc_gated_add_scatter(&fused),
             FusedRun::GatedProduct(_) => self.try_record_sigmoid_mul(&fused),
             _ => Ok(0),
@@ -118,9 +126,9 @@ impl Capture<'_> {
     )]
     fn scale_split_silu(
         &self,
-        out_a: Buffer<'_, f32>,
-        out_b: Option<Buffer<'_, f32>>,
-        x: Buffer<'_, f32>,
+        out_a: FloatBuffer<'_>,
+        out_b: Option<FloatBuffer<'_>>,
+        x: FloatBuffer<'_>,
         scale: f32,
         rows: usize,
         total_width: usize,
@@ -146,16 +154,16 @@ impl Capture<'_> {
         let rows = self.hc_rows();
         match fused {
             FusedRun::ScaledSilu(run) => {
-                let x = self.input_buffer(run.input)?;
+                let x = self.input_float(run.input)?;
                 let total_width = x.len() / rows;
-                let out_a = self.arena.activation(run.output).map_err(error)?;
+                let out_a = self.arena.float(run.output).map_err(error)?;
                 self.scale_split_silu(out_a, None, x, run.scale, rows, total_width, total_width)?;
             }
             FusedRun::ScaleSplitSilu(run) => {
-                let x = self.input_buffer(run.input)?;
+                let x = self.input_float(run.input)?;
                 let total_width = x.len() / rows;
-                let out_a = self.arena.activation(run.silu_output).map_err(error)?;
-                let out_b = self.arena.activation(run.split_output).map_err(error)?;
+                let out_a = self.arena.float(run.silu_output).map_err(error)?;
+                let out_b = self.arena.float(run.split_output).map_err(error)?;
                 self.scale_split_silu(
                     out_a,
                     Some(out_b),
@@ -173,9 +181,9 @@ impl Capture<'_> {
                         && self.arena.slot(run.silu_output).map_err(error)?
                             == self.arena.slot(run.second_input).map_err(error)?)
                 {
-                    let x = self.input_buffer(run.input)?;
+                    let x = self.input_float(run.input)?;
                     let total_width = x.len() / rows;
-                    let out_a = self.arena.activation(run.silu_output).map_err(error)?;
+                    let out_a = self.arena.float(run.silu_output).map_err(error)?;
                     self.scale_split_silu(
                         out_a,
                         None,
@@ -187,11 +195,11 @@ impl Capture<'_> {
                     )?;
                     return Ok(SCALED_SILU_NODES);
                 }
-                let x = self.input_buffer(run.input)?;
+                let x = self.input_float(run.input)?;
                 let total_width = x.len() / rows;
-                let out_a = self.arena.activation(run.silu_output).map_err(error)?;
-                let out_b = self.arena.activation(run.pair_output).map_err(error)?;
-                let x_b = self.input_buffer(run.second_input)?;
+                let out_a = self.arena.float(run.silu_output).map_err(error)?;
+                let out_b = self.arena.float(run.pair_output).map_err(error)?;
+                let x_b = self.input_float(run.second_input)?;
                 self.weights
                     .kernels
                     .stream_residual
@@ -213,17 +221,64 @@ impl Capture<'_> {
         Ok(fused.nodes())
     }
 
+    /// Record the scatter and the next norm as one launch, unless an output shares storage with an
+    /// input that the launch reads for more than one stream.
+    fn try_record_scatter_norm(&self, run: &ScatterNorm) -> Result<bool> {
+        let rows = self.hc_rows();
+        let (block, shared) = match run.block {
+            ScatterBlock::Plain(block) => (block, None),
+            ScatterBlock::Gated { gate, shared, moe } => (moe, Some((shared, gate))),
+        };
+        let mut spread = vec![block, run.inject];
+        spread.extend(shared.iter().flat_map(|&(out, gate)| [out, gate]));
+        for output in [run.updated, run.normalized] {
+            let slot = self.arena.slot(output).map_err(error)?;
+            for input in &spread {
+                if !self.weights.constants.contains_key(input)
+                    && self.arena.slot(*input).map_err(error)? == slot
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        let shared = shared
+            .map(|(out, gate)| Ok::<_, Error>((self.input_float(out)?, self.input_float(gate)?)))
+            .transpose()?;
+        self.weights
+            .kernels
+            .stream_residual
+            .scatter_norm(
+                self.scope,
+                ScatterNormBuffers {
+                    updated: self.arena.float(run.updated).map_err(error)?,
+                    normalized: self.arena.float(run.normalized).map_err(error)?,
+                    residual: self.input_float(run.residual)?,
+                    block: self.input_float(block)?,
+                    shared,
+                    inject: self.input_float(run.inject)?,
+                    weight: self.input_buffer(run.weight)?,
+                },
+                StreamShape {
+                    rows,
+                    streams: run.streams,
+                    width: run.head_dim,
+                },
+                run.epsilon,
+            )
+            .map_err(error)
+    }
+
     fn try_record_hc_gated_add_scatter(&self, fused: &FusedRun) -> Result<usize> {
         let FusedRun::GatedAddScatter(run) = fused else {
             return Ok(0);
         };
         let rows = self.hc_rows();
-        let moe_out = self.input_buffer(run.moe)?;
-        let shexp_out = self.input_buffer(run.shared)?;
-        let shexp_gate = self.input_buffer(run.gate)?;
-        let residual = self.input_buffer(run.residual)?;
-        let inject = self.input_buffer(run.inject)?;
-        let out = self.arena.activation(run.output).map_err(error)?;
+        let moe_out = self.input_float(run.moe)?;
+        let shexp_out = self.input_float(run.shared)?;
+        let shexp_gate = self.input_float(run.gate)?;
+        let residual = self.input_float(run.residual)?;
+        let inject = self.input_float(run.inject)?;
+        let out = self.arena.float(run.output).map_err(error)?;
         let hidden = moe_out.len() / rows;
         self.weights
             .kernels
@@ -251,10 +306,10 @@ impl Capture<'_> {
             return Ok(0);
         };
         let rows = self.hc_rows();
-        let x = self.input_buffer(gated.input)?;
+        let x = self.input_float(gated.input)?;
         let weight = self.input_buffer(gated.weight)?;
-        let gate = self.input_buffer(gated.gate)?;
-        let out = self.arena.activation(gated.output).map_err(error)?;
+        let gate = self.input_float(gated.gate)?;
+        let out = self.arena.float(gated.output).map_err(error)?;
         let width = x.len() / rows;
         let head_dim = gated.head_dim;
         if !width.is_multiple_of(head_dim) || weight.len() != head_dim {
@@ -294,9 +349,9 @@ impl Capture<'_> {
         else {
             return Ok(0);
         };
-        let out = self.arena.activation(output).map_err(error)?;
-        let x = self.input_buffer(value)?;
-        let gate = self.input_buffer(gate)?;
+        let out = self.arena.float(output).map_err(error)?;
+        let x = self.input_float(value)?;
+        let gate = self.input_float(gate)?;
         if out.len() != x.len() || out.len() != gate.len() {
             return Ok(0);
         }
@@ -315,7 +370,7 @@ impl Capture<'_> {
         output: &SlotMemory,
     ) -> Result<()> {
         let kernels = &*self.weights.kernels.stream_residual;
-        let out = buffer(output)?;
+        let out = output.float().map_err(error)?;
         let rows = self.hc_rows();
         let shape = |streams, width| StreamShape {
             rows,
@@ -325,11 +380,11 @@ impl Capture<'_> {
         match node.op {
             TensorOp::ScaleConst { scale } => {
                 kernels
-                    .scale_const(self.scope, out, self.input_buffer(node.inputs[0])?, scale)
+                    .scale_const(self.scope, out, self.input_float(node.inputs[0])?, scale)
                     .map_err(error)?;
             }
             TensorOp::StreamBroadcast { streams } => {
-                let x = self.input_buffer(node.inputs[0])?;
+                let x = self.input_float(node.inputs[0])?;
                 kernels
                     .stream_broadcast(self.scope, out, x, shape(streams, x.len() / rows))
                     .map_err(error)?;
@@ -344,7 +399,7 @@ impl Capture<'_> {
                     .grouped_rms_norm(
                         self.scope,
                         out,
-                        self.input_buffer(node.inputs[0])?,
+                        self.input_float(node.inputs[0])?,
                         self.input_buffer(node.inputs[1])?,
                         shape(streams, head_dim),
                         epsilon,
@@ -356,21 +411,21 @@ impl Capture<'_> {
                     .stream_gate_mean(
                         self.scope,
                         out,
-                        self.input_buffer(node.inputs[0])?,
-                        self.input_buffer(node.inputs[1])?,
+                        self.input_float(node.inputs[0])?,
+                        self.input_float(node.inputs[1])?,
                         shape(streams, out.len() / rows),
                     )
                     .map_err(error)?;
             }
             TensorOp::StreamScatterAdd { streams } => {
-                let block_out = self.input_buffer(node.inputs[1])?;
+                let block_out = self.input_float(node.inputs[1])?;
                 kernels
                     .stream_scatter_add(
                         self.scope,
                         out,
-                        self.input_buffer(node.inputs[0])?,
+                        self.input_float(node.inputs[0])?,
                         block_out,
-                        self.input_buffer(node.inputs[2])?,
+                        self.input_float(node.inputs[2])?,
                         shape(streams, block_out.len() / rows),
                     )
                     .map_err(error)?;

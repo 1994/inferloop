@@ -2,7 +2,10 @@ use crate::device::CudaDevice;
 use crate::resident::arena::{ActivationArena, ActivationDtype};
 use crate::resident::batch::take_readout;
 use infer_core::{OpId, Result, TensorId};
-use infer_ir::{DType, DataflowGraph, TensorNode, TensorOp, TensorSpec, TensorStorage};
+use infer_ir::{
+    DType, DataflowGraph, RouteScoring, TensorNode, TensorOp, TensorSpec, TensorStorage,
+};
+use std::collections::BTreeSet;
 
 fn fixture_graph(width: usize) -> Result<DataflowGraph> {
     let embedding = TensorId::ONE;
@@ -112,5 +115,72 @@ fn bf16_hidden_readout_gets_private_f32_allocation() -> Result<()> {
     let logits_out = take_readout(&device, &arena, Some(logits), &mut entries)?;
     assert_eq!(logits_out.len(), 128);
     assert_eq!(entries.len(), 1, "F32 logits need no widen scratch");
+    Ok(())
+}
+
+/// Tensors of a gated expert block: `input` feeds the scores, two expert projections and their
+/// gate; the down projection's per-expert rows combine into `output`.
+fn expert_graph() -> Result<DataflowGraph> {
+    let id = TensorId::new;
+    let expert = |routed_input| TensorOp::ExpertLinear {
+        experts: 4,
+        active: 2,
+        input: 8,
+        output: 8,
+        routed_input,
+    };
+    let route = TensorOp::MoeRoute {
+        experts: 4,
+        active: 2,
+        normalize: true,
+        scoring: RouteScoring::Softmax,
+    };
+    let combine = TensorOp::MoeCombine {
+        active: 2,
+        hidden: 8,
+    };
+    let steps = [
+        (TensorOp::Linear, vec![1, 20], 2),
+        (route, vec![2], 3),
+        (expert(false), vec![1, 3, 21], 4),
+        (expert(false), vec![1, 3, 22], 5),
+        (TensorOp::Silu, vec![4], 6),
+        (TensorOp::Multiply, vec![6, 5], 7),
+        (expert(true), vec![7, 3, 23], 8),
+        (combine, vec![8, 3], 9),
+        (TensorOp::Silu, vec![9], 10),
+        (TensorOp::Linear, vec![10, 24], 11),
+    ];
+    let nodes = steps
+        .into_iter()
+        .zip(1..)
+        .map(|((op, inputs, output), node)| {
+            Ok(TensorNode {
+                id: OpId::new(node)?,
+                layer: None,
+                op,
+                inputs: inputs.into_iter().map(id).collect::<Result<_>>()?,
+                outputs: vec![id(output)?],
+                states: vec![],
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(DataflowGraph {
+        nodes,
+        logits: Some(id(11)?),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn bf16_arena_keeps_only_the_expert_island_and_logits_wide() -> Result<()> {
+    let wide = ActivationArena::wide_tensors(&expert_graph()?);
+    // Scores, routes, everything between the expert projections, and the logits. The block's
+    // input, its combined output and the SiLU after it are ordinary activations.
+    let expected = [2, 3, 4, 5, 6, 7, 8, 11]
+        .into_iter()
+        .map(TensorId::new)
+        .collect::<Result<BTreeSet<_>>>()?;
+    assert_eq!(wide, expected);
     Ok(())
 }

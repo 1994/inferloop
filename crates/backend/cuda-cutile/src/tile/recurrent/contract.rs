@@ -10,10 +10,10 @@ use cuda_core::DType;
 use cutile::half::bf16;
 use cutile::prelude::*;
 use infer_core::{Error, Result};
-use infer_cuda_kernels::contract::buffer::{Bf16, Buffer};
+use infer_cuda_kernels::contract::buffer::{Bf16, Buffer, FloatBuffer};
 use infer_cuda_kernels::contract::kernels::{
     CONV_HISTORY, ChunkBuffers, ConvBuffers, DeltaBuffers, GateBuffers, PreparedDeltaBuffers,
-    Recurrent, StateBuffer,
+    Recurrent,
 };
 use infer_cuda_kernels::contract::plan::{ConvKernel, DeltaKernel, DeltaStepPlan, RecurrentShape};
 use infer_cuda_kernels::contract::recording::Recording;
@@ -83,20 +83,20 @@ impl TileRecurrent {
 
 /// Storage types of a delta state, so a second state operand binds at the first one's type.
 trait StateStorage: DType {
-    fn select(state: StateBuffer<'_>) -> Option<Buffer<'_, Self>>;
+    fn select(state: FloatBuffer<'_>) -> Option<Buffer<'_, Self>>;
 }
 
 impl StateStorage for f32 {
-    fn select(state: StateBuffer<'_>) -> Option<Buffer<'_, Self>> {
+    fn select(state: FloatBuffer<'_>) -> Option<Buffer<'_, Self>> {
         state.as_f32()
     }
 }
 
 impl StateStorage for bf16 {
-    fn select(state: StateBuffer<'_>) -> Option<Buffer<'_, Self>> {
+    fn select(state: FloatBuffer<'_>) -> Option<Buffer<'_, Self>> {
         match state {
-            StateBuffer::Bf16(buffer) => Some(retyped_bf16(buffer)),
-            StateBuffer::F32(_) => None,
+            FloatBuffer::Bf16(buffer) => Some(retyped_bf16(buffer)),
+            FloatBuffer::F32(_) => None,
         }
     }
 }
@@ -104,7 +104,7 @@ impl StateStorage for bf16 {
 /// `other` at the storage type of `state`, which a launch binds both at.
 fn same_storage<'a, T: StateStorage>(
     _state: &Tensor<T>,
-    other: StateBuffer<'a>,
+    other: FloatBuffer<'a>,
 ) -> Result<Buffer<'a, T>> {
     T::select(other)
         .ok_or_else(|| Error::invalid("a state snapshot must share the state's storage"))
@@ -280,7 +280,7 @@ impl Recurrent for TileRecurrent {
         &self,
         recording: &Recording<'_>,
         plan: &DeltaStepPlan,
-        snapshot: StateBuffer<'_>,
+        snapshot: FloatBuffer<'_>,
         buffers: DeltaBuffers<'_>,
     ) -> Result<()> {
         let scope = capture_scope(recording)?;

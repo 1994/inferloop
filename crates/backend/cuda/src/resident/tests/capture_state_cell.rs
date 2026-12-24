@@ -10,7 +10,7 @@ use acceptance::{CONV_WIDTH, Conv, Delta};
 use cutile::prelude::*;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
-    Buffer, ConvBuffers, ConvKernel, DeltaBuffers, DeltaStepPlan, StateBuffer,
+    Buffer, ConvBuffers, ConvKernel, DeltaBuffers, DeltaStepPlan, FloatBuffer,
 };
 use std::time::Instant;
 
@@ -87,7 +87,7 @@ fn run_delta<T, R>(
 ) -> Result<R>
 where
     T: DType + Element,
-    for<'a> Buffer<'a, T::Marker>: Into<StateBuffer<'a>>,
+    for<'a> Buffer<'a, T::Marker>: Into<FloatBuffer<'a>>,
 {
     let (heads, dim) = (case.value_heads, case.dim);
     let qkv = case.qkv();

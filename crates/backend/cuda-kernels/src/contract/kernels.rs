@@ -7,7 +7,7 @@ use super::encoder::Encoder;
 use super::ple::PleOps;
 use super::stream_residual::StreamResidualOps;
 use super::vision::Vision;
-use crate::contract::buffer::{Bf16, Buffer, Fp4Pair, Fp8, Width};
+use crate::contract::buffer::{Bf16, Buffer, FloatBuffer, Fp4Pair, Fp8, Width};
 use crate::contract::grouped_int::{
     CodePacking, GROUPED_INT_TILE_ROWS, GroupedIntPlan, GroupedIntWeight,
 };
@@ -169,10 +169,10 @@ pub trait Projection: Send + Sync {
         &self,
         recording: &Recording<'_>,
         rows: usize,
-        out: Buffer<'_, f32>,
-        lo: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        lo: FloatBuffer<'_>,
         weight: Buffer<'_, Bf16>,
-        xn: Buffer<'_, f32>,
+        xn: FloatBuffer<'_>,
         streams: usize,
     ) -> Result<bool> {
         let _ = (recording, rows, out, lo, weight, xn, streams);
@@ -2021,51 +2021,6 @@ pub trait Sampling: Send + Sync {
     }
 }
 
-/// A gated delta state: `[heads, dim, dim]` per slot. Kernels compute in F32 whatever the storage;
-/// a BF16 state is widened on load and rounded to nearest even on store.
-#[derive(Clone, Copy, Debug)]
-pub enum StateBuffer<'a> {
-    F32(Buffer<'a, f32>),
-    Bf16(Buffer<'a, Bf16>),
-}
-
-impl<'a> StateBuffer<'a> {
-    /// Elements of the state.
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        match self {
-            Self::F32(buffer) => buffer.len(),
-            Self::Bf16(buffer) => buffer.len(),
-        }
-    }
-
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// The F32 buffer, for a kernel that only implements F32 storage.
-    #[must_use]
-    pub const fn as_f32(&self) -> Option<Buffer<'a, f32>> {
-        match self {
-            Self::F32(buffer) => Some(*buffer),
-            Self::Bf16(_) => None,
-        }
-    }
-}
-
-impl<'a> From<Buffer<'a, f32>> for StateBuffer<'a> {
-    fn from(buffer: Buffer<'a, f32>) -> Self {
-        Self::F32(buffer)
-    }
-}
-
-impl<'a> From<Buffer<'a, Bf16>> for StateBuffer<'a> {
-    fn from(buffer: Buffer<'a, Bf16>) -> Self {
-        Self::Bf16(buffer)
-    }
-}
-
 /// Recurrent inputs staged per delta node for accepted-prefix commit (`qkv`, `beta`, `alpha`).
 pub const DELTA_STAGED_INPUTS: usize = 3;
 
@@ -2084,7 +2039,7 @@ pub struct ChunkBf16Buffers<'a> {
     pub qkv: Buffer<'a, Bf16>,
     pub betas: Buffer<'a, f32>,
     pub decays: Buffer<'a, f32>,
-    pub state: StateBuffer<'a>,
+    pub state: FloatBuffer<'a>,
     pub output: Buffer<'a, f32>,
     pub metadata: Buffer<'a, i32>,
 }
@@ -2092,7 +2047,7 @@ pub struct ChunkBf16Buffers<'a> {
 /// Operands of a recurrence that derives its gates per token, BF16 activations.
 #[derive(Clone, Copy)]
 pub struct DeltaBf16Buffers<'a> {
-    pub state: StateBuffer<'a>,
+    pub state: FloatBuffer<'a>,
     pub output: Buffer<'a, Bf16>,
     pub qkv: Buffer<'a, Bf16>,
     pub beta: Buffer<'a, Bf16>,
@@ -2105,7 +2060,7 @@ pub struct DeltaBf16Buffers<'a> {
 /// Operands of a recurrence over precomputed normalization and gates, BF16 QKV input and F32 scratch output.
 #[derive(Clone, Copy)]
 pub struct PreparedDeltaBf16Buffers<'a> {
-    pub state: StateBuffer<'a>,
+    pub state: FloatBuffer<'a>,
     pub output: Buffer<'a, f32>,
     pub qkv: Buffer<'a, Bf16>,
     pub normalized: Buffer<'a, f32>,
@@ -2117,7 +2072,7 @@ pub struct PreparedDeltaBf16Buffers<'a> {
 /// Operands of a prefill delta scan with BF16 activation inputs and F32 head-major scratch output.
 #[derive(Clone, Copy)]
 pub struct DeltaScanBf16Buffers<'a> {
-    pub state: StateBuffer<'a>,
+    pub state: FloatBuffer<'a>,
     pub output: Buffer<'a, f32>,
     pub qkv: Buffer<'a, Bf16>,
     pub beta: Buffer<'a, Bf16>,
@@ -2176,7 +2131,7 @@ pub struct RaggedConvBf16Buffers<'a> {
 #[derive(Clone, Copy)]
 pub struct RaggedDeltaBuffers<'a> {
     pub out: Buffer<'a, f32>,
-    pub state: StateBuffer<'a>,
+    pub state: FloatBuffer<'a>,
     pub qkv: Buffer<'a, f32>,
     pub beta: Buffer<'a, f32>,
     pub alpha: Buffer<'a, f32>,
@@ -2191,7 +2146,7 @@ pub struct RaggedDeltaBuffers<'a> {
 #[derive(Clone, Copy)]
 pub struct RaggedDeltaBf16Buffers<'a> {
     pub out: Buffer<'a, Bf16>,
-    pub state: StateBuffer<'a>,
+    pub state: FloatBuffer<'a>,
     pub qkv: Buffer<'a, Bf16>,
     pub beta: Buffer<'a, Bf16>,
     pub alpha: Buffer<'a, Bf16>,
@@ -2214,7 +2169,7 @@ pub struct FusedConvBf16Buffers<'a> {
 /// Operands of the fused single-slot delta verification with BF16 activations.
 #[derive(Clone, Copy)]
 pub struct FusedDeltaBf16Buffers<'a> {
-    pub state: StateBuffer<'a>,
+    pub state: FloatBuffer<'a>,
     pub qkv: LaneBuffers<'a, Bf16>,
     pub beta: LaneBuffers<'a, Bf16>,
     pub alpha: LaneBuffers<'a, Bf16>,
@@ -2226,7 +2181,7 @@ pub struct FusedDeltaBf16Buffers<'a> {
 /// Operands of pool-wide delta verification with BF16 activations.
 #[derive(Clone, Copy)]
 pub struct PoolDeltaBf16Buffers<'a> {
-    pub state: StateBuffer<'a>,
+    pub state: FloatBuffer<'a>,
     pub qkv: Buffer<'a, Bf16>,
     pub beta: Buffer<'a, Bf16>,
     pub alpha: Buffer<'a, Bf16>,
@@ -2246,7 +2201,7 @@ pub struct ChunkBuffers<'a> {
     pub qkv: Buffer<'a, f32>,
     pub betas: Buffer<'a, f32>,
     pub decays: Buffer<'a, f32>,
-    pub state: StateBuffer<'a>,
+    pub state: FloatBuffer<'a>,
     pub output: Buffer<'a, f32>,
     pub metadata: Buffer<'a, i32>,
 }
@@ -2254,7 +2209,7 @@ pub struct ChunkBuffers<'a> {
 /// Operands of a recurrence that derives its gates per token.
 #[derive(Clone, Copy)]
 pub struct DeltaBuffers<'a> {
-    pub state: StateBuffer<'a>,
+    pub state: FloatBuffer<'a>,
     pub output: Buffer<'a, f32>,
     pub qkv: Buffer<'a, f32>,
     pub beta: Buffer<'a, f32>,
@@ -2267,7 +2222,7 @@ pub struct DeltaBuffers<'a> {
 /// Operands of the recurrence over precomputed normalization and gates.
 #[derive(Clone, Copy)]
 pub struct PreparedDeltaBuffers<'a> {
-    pub state: StateBuffer<'a>,
+    pub state: FloatBuffer<'a>,
     pub output: Buffer<'a, f32>,
     pub qkv: Buffer<'a, f32>,
     pub normalized: Buffer<'a, f32>,
@@ -2315,7 +2270,7 @@ pub struct FusedConvBuffers<'a> {
 /// Operands of the fused single-slot delta verification and commit.
 #[derive(Clone, Copy)]
 pub struct FusedDeltaBuffers<'a> {
-    pub state: StateBuffer<'a>,
+    pub state: FloatBuffer<'a>,
     pub qkv: LaneBuffers<'a, f32>,
     pub beta: LaneBuffers<'a, f32>,
     pub alpha: LaneBuffers<'a, f32>,
@@ -2327,7 +2282,7 @@ pub struct FusedDeltaBuffers<'a> {
 /// Operands of pool-wide delta verification or commit.
 #[derive(Clone, Copy)]
 pub struct PoolDeltaBuffers<'a> {
-    pub state: StateBuffer<'a>,
+    pub state: FloatBuffer<'a>,
     pub qkv: Buffer<'a, f32>,
     pub beta: Buffer<'a, f32>,
     pub alpha: Buffer<'a, f32>,
@@ -2397,7 +2352,7 @@ pub struct TreeConvCommit<'a, T: Width> {
 #[derive(Clone, Copy, Debug)]
 pub struct TreeDeltaVerify<'a, T: Width> {
     pub out: Buffer<'a, T>,
-    pub state: StateBuffer<'a>,
+    pub state: FloatBuffer<'a>,
     pub qkv: Buffer<'a, T>,
     pub beta: Buffer<'a, T>,
     pub alpha: Buffer<'a, T>,
@@ -2409,7 +2364,7 @@ pub struct TreeDeltaVerify<'a, T: Width> {
 /// Buffers for committing an accepted tree branch into gated-delta state.
 #[derive(Clone, Copy, Debug)]
 pub struct TreeDeltaCommit<'a, T: Width> {
-    pub state: StateBuffer<'a>,
+    pub state: FloatBuffer<'a>,
     pub qkv: Buffer<'a, T>,
     pub beta: Buffer<'a, T>,
     pub alpha: Buffer<'a, T>,
@@ -2533,7 +2488,7 @@ pub trait RecurrentPool: Send + Sync {
         &self,
         recording: &Recording<'_>,
         plan: &PoolDeltaPlan,
-        state: StateBuffer<'_>,
+        state: FloatBuffer<'_>,
         replay: ReplayBuffers<'_>,
     ) -> Result<bool> {
         let _ = (recording, plan, state, replay);
@@ -2769,7 +2724,7 @@ pub trait Recurrent: Send + Sync {
         &self,
         recording: &Recording<'_>,
         plan: &DeltaStepPlan,
-        snapshot: StateBuffer<'_>,
+        snapshot: FloatBuffer<'_>,
         buffers: DeltaBuffers<'_>,
     ) -> Result<()> {
         let _ = (recording, plan, snapshot, buffers);
@@ -2924,7 +2879,7 @@ pub trait Recurrent: Send + Sync {
         &self,
         recording: &Recording<'_>,
         plan: &DeltaStepPlan,
-        snapshot: StateBuffer<'_>,
+        snapshot: FloatBuffer<'_>,
         buffers: DeltaBf16Buffers<'_>,
     ) -> Result<()> {
         let _ = (recording, plan, snapshot, buffers);

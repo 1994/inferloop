@@ -5,15 +5,26 @@ use crate::device::CudaDevice;
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::bf16;
 use infer_core::{Error, Result, TensorId};
-use infer_cuda_kernels::contract::{Bf16, Buffer};
-use infer_ir::{DataflowGraph, TensorOp};
-use std::collections::BTreeMap;
+use infer_cuda_kernels::contract::{Bf16, Buffer, FloatBuffer};
+use infer_ir::{DataflowGraph, RouteScoring, TensorOp};
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
 
-/// Slot layout of one graph: `last_node` and element count per reused slot.
-type ArenaLayout = (Vec<(usize, usize)>, BTreeMap<TensorId, usize>);
-/// Sizes, tensor-to-slot map, and isolated logits slot of a planned arena.
-type PlannedArena = (Vec<usize>, BTreeMap<TensorId, usize>, Option<usize>);
+/// One reused slot while a graph's lifetimes are walked.
+struct LiveSlot {
+    last_node: usize,
+    elements: usize,
+    dtype: ActivationDtype,
+}
+
+/// One slot of a planned arena over all its lanes.
+struct PlannedSlot {
+    elements: usize,
+    dtype: ActivationDtype,
+}
+
+/// Slots of a planned arena and the slot of every tensor.
+type PlannedArena = (Vec<PlannedSlot>, BTreeMap<TensorId, usize>);
 
 /// Element storage of an activation arena.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,9 +82,25 @@ impl ActivationDtype {
                 sinks: false,
                 ..
             }
-            | TensorOp::Split { .. } => true,
-            // The BF16 scale reads its scalars as F32, which only a constant gate provides.
-            TensorOp::Scale => weights.constants.contains_key(&node.inputs[1]),
+            | TensorOp::Split { .. }
+            | TensorOp::Scale
+            | TensorOp::ScaleConst { .. }
+            | TensorOp::StreamBroadcast { .. }
+            | TensorOp::GroupedRmsNorm { .. }
+            | TensorOp::StreamGateMean { .. }
+            | TensorOp::StreamScatterAdd { .. }
+            | TensorOp::PleEmbed { .. }
+            | TensorOp::PleGate { .. }
+            | TensorOp::DilatedConv { .. }
+            | TensorOp::ExpertLinear { .. }
+            | TensorOp::MoeCombine { .. } => true,
+            // Softmax routing reads the F32 scores a projection writes for it.
+            TensorOp::MoeRoute {
+                scoring: RouteScoring::Softmax,
+                ..
+            } => graph.nodes.iter().any(|producer| {
+                producer.op == TensorOp::Linear && producer.outputs.first() == node.inputs.first()
+            }),
             _ => false,
         });
         if all_supported { Self::Bf16 } else { Self::F32 }
@@ -156,53 +183,98 @@ impl ActivationArena {
         Self::plan(device, graph, lanes, byte_budget, true, dtype)
     }
 
-    /// Slot layout after last-consumer reuse, with the tensor-to-slot mapping. A `single`
-    /// tensor gets a private slot that is never shared.
-    fn layout(graph: &DataflowGraph, single: Option<TensorId>) -> Result<ArenaLayout> {
-        let mut planned = graph.clone();
-        planned.plan_lifetimes()?;
-        let mut slots: Vec<(usize, usize)> = Vec::new();
-        let mut indices = BTreeMap::new();
-        for lifetime in &planned.lifetimes {
-            if Some(lifetime.tensor) == single {
-                slots.push((usize::MAX, lifetime.elements));
-                indices.insert(lifetime.tensor, slots.len() - 1);
-                continue;
+    /// Activations a BF16 arena keeps in F32: the logits, and what the expert operators hand each
+    /// other. Routes carry expert indices next to their weights, and the expert kernels take and
+    /// produce F32; only the island's input and its combined output cross to BF16.
+    pub(super) fn wide_tensors(graph: &DataflowGraph) -> BTreeSet<TensorId> {
+        let mut wide: BTreeSet<TensorId> = graph.logits.into_iter().collect();
+        for node in &graph.nodes {
+            let inside = match node.op {
+                TensorOp::MoeRoute { .. } => {
+                    wide.extend(node.inputs.first());
+                    true
+                }
+                TensorOp::ExpertLinear { .. } => true,
+                TensorOp::Silu | TensorOp::Sigmoid | TensorOp::Multiply => {
+                    node.inputs.iter().all(|id| wide.contains(id))
+                }
+                _ => false,
+            };
+            if inside {
+                wide.extend(&node.outputs);
             }
-            let slot = slots
-                .iter()
-                .position(|(last, size)| *last < lifetime.first_node && *size == lifetime.elements)
-                .unwrap_or_else(|| {
-                    slots.push((0, lifetime.elements));
-                    slots.len() - 1
-                });
-            slots[slot].0 = lifetime.last_node;
-            indices.insert(lifetime.tensor, slot);
         }
-        Ok((slots, indices))
+        wide
     }
 
-    /// Elements of every slot at `lanes` rows; the `single` tensor's slot holds one row.
-    fn sizes(
+    /// Slots after last-consumer reuse at `lanes` rows, with the tensor-to-slot mapping. The
+    /// `single` tensor holds one row, and it and a BF16 arena's logits get slots nothing shares.
+    fn planned_layout(
         graph: &DataflowGraph,
         lanes: usize,
         single: Option<TensorId>,
-    ) -> Result<(Vec<usize>, BTreeMap<TensorId, usize>)> {
-        let (slots, indices) = Self::layout(graph, single)?;
-        let single_slot = single.and_then(|id| indices.get(&id).copied());
-        let sizes = slots
-            .iter()
+        dtype: ActivationDtype,
+    ) -> Result<PlannedArena> {
+        let mut planned = graph.clone();
+        planned.plan_lifetimes()?;
+        let wide = match dtype {
+            ActivationDtype::F32 => BTreeSet::new(),
+            ActivationDtype::Bf16 => Self::wide_tensors(graph),
+        };
+        let private =
+            |id| Some(id) == single || (dtype == ActivationDtype::Bf16 && Some(id) == graph.logits);
+        let mut slots: Vec<LiveSlot> = Vec::new();
+        let mut indices = BTreeMap::new();
+        let mut single_slot = None;
+        for lifetime in &planned.lifetimes {
+            let element = if wide.contains(&lifetime.tensor) {
+                ActivationDtype::F32
+            } else {
+                dtype
+            };
+            let private = private(lifetime.tensor);
+            let reusable = (!private)
+                .then(|| {
+                    slots.iter().position(|slot| {
+                        slot.last_node < lifetime.first_node
+                            && (slot.elements, slot.dtype) == (lifetime.elements, element)
+                    })
+                })
+                .flatten();
+            let slot = reusable.unwrap_or_else(|| {
+                slots.push(LiveSlot {
+                    last_node: 0,
+                    elements: lifetime.elements,
+                    dtype: element,
+                });
+                slots.len() - 1
+            });
+            slots[slot].last_node = if private {
+                usize::MAX
+            } else {
+                lifetime.last_node
+            };
+            if Some(lifetime.tensor) == single {
+                single_slot = Some(slot);
+            }
+            indices.insert(lifetime.tensor, slot);
+        }
+        let slots = slots
+            .into_iter()
             .enumerate()
-            .map(|(index, (_, size))| {
-                if Some(index) == single_slot {
-                    Some(*size)
-                } else {
-                    size.checked_mul(lanes)
-                }
+            .map(|(index, slot)| {
+                let rows = if Some(index) == single_slot { 1 } else { lanes };
+                let elements = slot
+                    .elements
+                    .checked_mul(rows)
+                    .ok_or_else(|| Error::invalid("activation size overflow"))?;
+                Ok(PlannedSlot {
+                    elements,
+                    dtype: slot.dtype,
+                })
             })
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| Error::invalid("activation size overflow"))?;
-        Ok((sizes, indices))
+            .collect::<Result<_>>()?;
+        Ok((slots, indices))
     }
 
     /// Device bytes this graph's activations occupy at `lanes` rows, without allocating.
@@ -241,45 +313,11 @@ impl ActivationArena {
         Self::bytes_for(graph, lanes, graph.logits, dtype)
     }
 
-    fn planned_layout(
-        graph: &DataflowGraph,
-        lanes: usize,
-        single: Option<TensorId>,
-        dtype: ActivationDtype,
-    ) -> Result<PlannedArena> {
-        let isolate_logits = dtype == ActivationDtype::Bf16 && graph.logits.is_some();
-        let (mut sizes, indices) = Self::sizes(
-            graph,
-            lanes,
-            if isolate_logits { graph.logits } else { single },
-        )?;
-        let logits_slot = graph.logits.and_then(|id| indices.get(&id).copied());
-        if isolate_logits
-            && single.is_none()
-            && let Some(slot) = logits_slot.and_then(|slot| sizes.get_mut(slot))
-        {
-            *slot = slot
-                .checked_mul(lanes)
-                .ok_or_else(|| Error::invalid("activation size overflow"))?;
-        }
-        Ok((sizes, indices, logits_slot))
-    }
-
-    fn planned_bytes(
-        sizes: &[usize],
-        logits_slot: Option<usize>,
-        dtype: ActivationDtype,
-    ) -> Result<usize> {
-        sizes
+    fn planned_bytes(slots: &[PlannedSlot]) -> Result<usize> {
+        slots
             .iter()
-            .enumerate()
-            .try_fold(0usize, |sum, (slot, size)| {
-                let bytes = if dtype == ActivationDtype::Bf16 && Some(slot) == logits_slot {
-                    F32_BYTES
-                } else {
-                    dtype.bytes_per_element()
-                };
-                sum.checked_add(size.checked_mul(bytes)?)
+            .try_fold(0usize, |sum, slot| {
+                sum.checked_add(slot.elements.checked_mul(slot.dtype.bytes_per_element())?)
             })
             .ok_or_else(|| Error::invalid("activation size overflow"))
     }
@@ -290,8 +328,7 @@ impl ActivationArena {
         single: Option<TensorId>,
         dtype: ActivationDtype,
     ) -> Result<usize> {
-        let (sizes, _, logits_slot) = Self::planned_layout(graph, lanes, single, dtype)?;
-        Self::planned_bytes(&sizes, logits_slot, dtype)
+        Self::planned_bytes(&Self::planned_layout(graph, lanes, single, dtype)?.0)
     }
 
     /// One lane of this batched arena as a single-row arena whose slots are that lane's rows,
@@ -353,15 +390,16 @@ impl ActivationArena {
         lanes: usize,
         single: Option<TensorId>,
     ) -> Result<Self> {
-        let (sizes, indices, _) = Self::planned_layout(graph, lanes, single, self.dtype)?;
+        let (planned, indices) = Self::planned_layout(graph, lanes, single, self.dtype)?;
         if lanes == 0 || lanes > self.lanes || indices != self.indices {
             return Err(Error::invalid("narrowed arena layout"));
         }
         let slots = self
             .slots
             .iter()
-            .zip(&sizes)
-            .map(|(slot, &size)| {
+            .zip(&planned)
+            .map(|(slot, planned)| {
+                let size = planned.elements;
                 if size > slot.len {
                     return Err(Error::invalid("narrowed arena slot"));
                 }
@@ -391,15 +429,16 @@ impl ActivationArena {
         start: usize,
         single: Option<TensorId>,
     ) -> Result<Self> {
-        let (sizes, indices, _) = Self::planned_layout(graph, rows, single, self.dtype)?;
+        let (planned, indices) = Self::planned_layout(graph, rows, single, self.dtype)?;
         if rows == 0 || start + rows > self.lanes || indices != self.indices {
             return Err(Error::invalid("arena segment layout"));
         }
         let slots = self
             .slots
             .iter()
-            .zip(&sizes)
-            .map(|(slot, &size)| {
+            .zip(&planned)
+            .map(|(slot, planned)| {
+                let size = planned.elements;
                 let offset = if size == slot.len {
                     0
                 } else {
@@ -481,19 +520,17 @@ impl ActivationArena {
         batched: bool,
         dtype: ActivationDtype,
     ) -> Result<Self> {
-        let (sizes, indices, logits_slot) = Self::planned_layout(graph, lanes, single, dtype)?;
-        let bytes = Self::planned_bytes(sizes.as_slice(), logits_slot, dtype)?;
-        if bytes > byte_budget {
+        let (planned, indices) = Self::planned_layout(graph, lanes, single, dtype)?;
+        if Self::planned_bytes(&planned)? > byte_budget {
             return Err(Error::invalid("device activation budget exceeded"));
         }
-        let mut slots = Vec::with_capacity(sizes.len());
-        for (index, size) in sizes.into_iter().enumerate() {
-            let storage = if dtype == ActivationDtype::Bf16 && logits_slot != Some(index) {
-                SlotStorage::Bf16(device.tile().zeros::<bf16>(size)?)
-            } else {
-                SlotStorage::F32(device.tile().zeros::<f32>(size)?)
+        let mut slots = Vec::with_capacity(planned.len());
+        for PlannedSlot { elements, dtype } in planned {
+            let storage = match dtype {
+                ActivationDtype::F32 => SlotStorage::F32(device.tile().zeros::<f32>(elements)?),
+                ActivationDtype::Bf16 => SlotStorage::Bf16(device.tile().zeros::<bf16>(elements)?),
             };
-            slots.push(Slot::new(storage, 0, size)?);
+            slots.push(Slot::new(storage, 0, elements)?);
         }
         Ok(Self {
             indices,
@@ -529,9 +566,17 @@ impl ActivationArena {
                 .copied()
                 .ok_or_else(|| Error::invalid("missing bridge tensor size"))
         };
+        let wide = Self::wide_tensors(graph);
         let mut peak = 0usize;
         for node in &graph.nodes {
             let needed = match &node.op {
+                TensorOp::ExpertLinear { .. } if !wide.contains(&node.inputs[0]) => {
+                    row_elems(node.inputs[0])?
+                }
+                TensorOp::MoeCombine { .. } => row_elems(node.outputs[0])?,
+                TensorOp::Scale if !weights.constants.contains_key(&node.inputs[1]) => {
+                    row_elems(node.inputs[1])?
+                }
                 TensorOp::Linear => {
                     let non_dense = node
                         .inputs
@@ -652,7 +697,7 @@ impl ActivationArena {
             .ok_or_else(|| Error::invalid("BF16 bridge byte overflow"))
     }
 
-    /// Element dtype of non-logits slots in this arena.
+    /// Element dtype of this arena's slots, apart from the [`Self::wide_tensors`] of a BF16 one.
     #[must_use]
     pub(crate) const fn dtype(&self) -> ActivationDtype {
         self.dtype
@@ -694,6 +739,13 @@ impl ActivationArena {
     /// Rejects tensors which are not graph activations.
     pub(crate) fn activation(&self, id: TensorId) -> Result<Buffer<'_, f32>> {
         self.buffer(self.slot(id)?)
+    }
+
+    /// Activation `id` in the element type its slot keeps.
+    /// # Errors
+    /// Rejects tensors which are not graph activations.
+    pub(crate) fn float(&self, id: TensorId) -> Result<FloatBuffer<'_>> {
+        self.at(self.slot(id)?)?.float()
     }
 
     /// Activation `id` as a BF16 kernel operand.
@@ -748,6 +800,16 @@ impl SlotMemory {
     pub(crate) fn buffer(&self) -> Result<Buffer<'_, f32>> {
         let memory = self.memory.f32()?;
         memory.buffer().slice(self.offset..self.offset + self.len)
+    }
+
+    /// The memory as a kernel operand in the element type it holds.
+    /// # Errors
+    /// As [`Self::buffer`].
+    pub(crate) fn float(&self) -> Result<FloatBuffer<'_>> {
+        match self.dtype() {
+            ActivationDtype::F32 => self.buffer().map(FloatBuffer::from),
+            ActivationDtype::Bf16 => self.buffer_bf16().map(FloatBuffer::from),
+        }
     }
 
     /// Element dtype of this slot.
@@ -895,6 +957,13 @@ impl Slot {
         memory
             .bf16_buffer()
             .slice(self.offset..self.offset + self.len)
+    }
+
+    fn float(&self) -> Result<FloatBuffer<'_>> {
+        match self.memory.dtype() {
+            ActivationDtype::F32 => self.buffer().map(FloatBuffer::from),
+            ActivationDtype::Bf16 => self.buffer_bf16().map(FloatBuffer::from),
+        }
     }
 
     fn memory(&self) -> SlotMemory {

@@ -3,8 +3,9 @@
 use crate::aot::kernels;
 use crate::aot::ops::pack_parameters;
 use crate::aot::runtime::{Allocation, Device, bf16};
+use crate::contract::buffer::FloatBuffer;
 use crate::contract::kernels::{
-    PoolDeltaBf16Buffers, PoolDeltaBuffers, REPLAY_CURSOR_FIELDS, ReplayBuffers, StateBuffer,
+    PoolDeltaBf16Buffers, PoolDeltaBuffers, REPLAY_CURSOR_FIELDS, ReplayBuffers,
 };
 use crate::contract::plan::PoolDeltaPlan;
 use crate::contract::recording::Recording;
@@ -274,11 +275,11 @@ impl Fixture {
         }
     }
 
-    fn state(&self) -> StateBuffer<'_> {
+    fn state(&self) -> FloatBuffer<'_> {
         if self.bf16_state {
-            StateBuffer::Bf16(self.state_bf16.bf16_buffer())
+            FloatBuffer::Bf16(self.state_bf16.bf16_buffer())
         } else {
-            StateBuffer::F32(self.state_f32.buffer())
+            FloatBuffer::F32(self.state_f32.buffer())
         }
     }
 

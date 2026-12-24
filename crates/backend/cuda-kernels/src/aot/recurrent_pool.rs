@@ -7,12 +7,12 @@ use super::stream_residual::{
     gdn_delta_verify_lanes, gdn_delta_verify_lanes_bf16, gdn_delta_verify_replay,
     gdn_delta_verify_replay_bf16, gdn_replay_flush,
 };
-use crate::contract::buffer::{Bf16, Buffer, Width};
+use crate::contract::buffer::{Bf16, Buffer, FloatBuffer, Width};
 use crate::contract::kernels::{
     CONV_HISTORY, DELTA_STAGED_INPUTS, FusedConvBf16Buffers, FusedConvBuffers,
     FusedDeltaBf16Buffers, FusedDeltaBuffers, LaneBuffers, PoolDeltaBf16Buffers, PoolDeltaBuffers,
-    RecurrentPool, ReplayBuffers, StateBuffer, TreeConvCommit, TreeConvPlan, TreeConvVerify,
-    TreeDeltaCommit, TreeDeltaPlan, TreeDeltaVerify,
+    RecurrentPool, ReplayBuffers, TreeConvCommit, TreeConvPlan, TreeConvVerify, TreeDeltaCommit,
+    TreeDeltaPlan, TreeDeltaVerify,
 };
 use crate::contract::plan::{DeltaStepPlan, PoolConvPlan, PoolDeltaPlan};
 use crate::contract::recording::Recording;
@@ -409,7 +409,7 @@ impl RecurrentPool for FatbinRecurrentPool {
         &self,
         recording: &Recording<'_>,
         plan: &PoolDeltaPlan,
-        state: StateBuffer<'_>,
+        state: FloatBuffer<'_>,
         replay: ReplayBuffers<'_>,
     ) -> Result<bool> {
         gdn_replay_flush(self.ordinal, recording, plan, state, &replay)
@@ -1050,7 +1050,7 @@ impl FatbinRecurrentPool {
     fn retain_fused_delta_generic<T: Width>(
         recording: &Recording<'_>,
         plan: &DeltaStepPlan,
-        state: StateBuffer<'_>,
+        state: FloatBuffer<'_>,
         (qkv, beta, alpha): (LaneBuffers<'_, T>, LaneBuffers<'_, T>, LaneBuffers<'_, T>),
         (decay, bias, metadata): (Buffer<'_, f32>, Buffer<'_, f32>, LaneBuffers<'_, i32>),
     ) -> Result<(Argument, i32)> {
@@ -1091,7 +1091,7 @@ impl FatbinRecurrentPool {
     fn retain_pool_delta_generic<T: Width>(
         recording: &Recording<'_>,
         plan: &PoolDeltaPlan,
-        state: StateBuffer<'_>,
+        state: FloatBuffer<'_>,
         (qkv, beta, alpha): (Buffer<'_, T>, Buffer<'_, T>, Buffer<'_, T>),
         (parameters, metadata): (Buffer<'_, f32>, Buffer<'_, i32>),
     ) -> Result<(Argument, i32)> {

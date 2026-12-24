@@ -3,7 +3,7 @@ use super::{Capture, CaptureMode, error};
 use crate::constants::{MAX_POOL_SLOTS, MAX_VERIFICATION_WIDTH};
 use crate::resident::{arena::SlotMemory, buffers::buffer, shaped::StateTensor};
 use infer_core::{Error, Result, TensorId};
-use infer_cuda_kernels::contract::{DilatedConvPlan, StreamShape};
+use infer_cuda_kernels::contract::{DilatedConvPlan, FloatBuffer, StreamShape};
 use infer_ir::{TensorNode, TensorOp};
 
 /// Rows one full pooled verification batch stages: every slot's verification lanes.
@@ -31,7 +31,7 @@ impl Capture<'_> {
 
     /// Record a stateless PLE operator (`PleEmbed` or `PleGate`) into `output`.
     pub(super) fn record_ple(&self, node: &TensorNode, output: &SlotMemory) -> Result<()> {
-        let out = buffer(output)?;
+        let out = output.float().map_err(error)?;
         let rows = self.ple_rows();
         match node.op {
             TensorOp::PleEmbed { width } => {
@@ -48,11 +48,12 @@ impl Capture<'_> {
                     .operand()
                     .slice(offset_elems..offset_elems + len)
                     .map_err(error)?;
-                self.weights
-                    .kernels
-                    .state
-                    .copy(self.scope, out, src)
-                    .map_err(error)?;
+                let kernels = &self.weights.kernels;
+                match out {
+                    FloatBuffer::F32(out) => kernels.state.copy(self.scope, out, src),
+                    FloatBuffer::Bf16(out) => kernels.projection.narrow_bf16(self.scope, out, src),
+                }
+                .map_err(error)?;
             }
             TensorOp::PleGate { streams, hidden } => {
                 self.weights
@@ -61,9 +62,9 @@ impl Capture<'_> {
                     .ple_gate(
                         self.scope,
                         out,
-                        self.input_buffer(node.inputs[0])?,
-                        self.input_buffer(node.inputs[1])?,
-                        self.input_buffer(node.inputs[2])?,
+                        self.input_float(node.inputs[0])?,
+                        self.input_float(node.inputs[1])?,
+                        self.input_float(node.inputs[2])?,
                         StreamShape {
                             rows,
                             streams,
@@ -103,8 +104,8 @@ impl Capture<'_> {
             .and_then(|v| v.first())
             .ok_or_else(|| error("missing dilated conv state"))?;
         let state_buf = state.f32()?;
-        let out = buffer(output)?;
-        let x = self.input_buffer(node.inputs[0])?;
+        let out = output.float().map_err(error)?;
+        let x = self.input_float(node.inputs[0])?;
         let weight = self.input_buffer(node.inputs[1])?;
         let kernels = &*self.weights.kernels.ple;
         match self.mode {

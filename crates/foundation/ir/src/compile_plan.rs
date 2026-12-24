@@ -3,7 +3,7 @@ use crate::fusion::{AttentionInputs, ExpertSwiGLU, RouteExpertSwiGLU};
 pub use crate::fusion::{NormRope, NormRopePair};
 use crate::{
     DepthMixNorm, ExpertDownCombine, GatedAddScatter, GatedProduct, PrecisionPlan, ScalePairSilu,
-    ScaleSplitSilu, ScaledSilu, SigmoidGatedNorm, StreamGateProjection,
+    ScaleSplitSilu, ScaledSilu, ScatterNorm, SigmoidGatedNorm, StreamGateProjection,
 };
 use infer_core::TensorId;
 use serde::{Deserialize, Serialize};
@@ -87,6 +87,7 @@ pub enum FusedRegionKind {
     StreamGateProjection(StreamGateProjection),
     DepthMixNorm(DepthMixNorm),
     GatedAddScatter(GatedAddScatter),
+    ScatterNorm(ScatterNorm),
     ScaledSilu(ScaledSilu),
     ScaleSplitSilu(ScaleSplitSilu),
     ScalePairSilu(ScalePairSilu),
@@ -121,6 +122,7 @@ impl FusedRegion {
             FusedRegionKind::StreamGateProjection(_) => "stream_gate_projection",
             FusedRegionKind::DepthMixNorm(_) => "depth_mix_norm",
             FusedRegionKind::GatedAddScatter(_) => "gated_add_scatter",
+            FusedRegionKind::ScatterNorm(_) => "scatter_norm",
             FusedRegionKind::ScaledSilu(_) => "scaled_silu",
             FusedRegionKind::ScaleSplitSilu(_) => "scale_split_silu",
             FusedRegionKind::ScalePairSilu(_) => "scale_pair_silu",

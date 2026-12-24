@@ -2914,7 +2914,14 @@ impl BatchGraph {
             &self.profile
         };
         if sources.iter().all(Option::is_none) && profile.is_none() {
-            device.tile().run(graph.launch()).await?;
+            // The host reads nothing, but a draft on the device reads every chunk's features.
+            match self.readout.as_ref().filter(|_| self.features.is_some()) {
+                Some(widen) => {
+                    device.tile().submit(graph)?;
+                    device.tile().run(widen.launch()).await?;
+                }
+                None => device.tile().run(graph.launch()).await?,
+            }
             return Ok(vec![(Vec::new(), Vec::new()); tokens.len()]);
         }
         let rows = self

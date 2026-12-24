@@ -1,13 +1,13 @@
 //! Device-resident routing and selected-expert projections.
-use super::arena::{ActivationDtype, SlotMemory};
+use super::arena::SlotMemory;
 use super::buffers::buffer;
 use super::capture::{Capture, CaptureMode, error};
 use crate::kernel_source::runtime::Allocation;
 use crate::mlp::ProjectionWeight;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
-    Buffer, ExpertPlan, ExpertStaging, ExpertSwigluRecorded, ExpertWeight, Nvfp4Inputs, Owner,
-    RouteCompaction, RoutePlan,
+    Buffer, ExpertPlan, ExpertStaging, ExpertSwigluRecorded, ExpertWeight, FloatBuffer,
+    Nvfp4Inputs, Owner, RouteCompaction, RoutePlan,
 };
 use infer_ir::{DataflowGraph, FusedRun, GroupedIntFormat, RouteScoring, TensorNode, TensorOp};
 use std::collections::BTreeMap;
@@ -144,18 +144,19 @@ impl Capture<'_> {
                     self.input_buffer(node.inputs[0])?,
                 )
                 .map_err(error),
-            TensorOp::MoeCombine { active, hidden } => self
-                .weights
-                .kernels
-                .moe
-                .combine(
-                    self.scope,
-                    (active, hidden),
-                    buffer(output)?,
-                    self.input_buffer(node.inputs[0])?,
-                    self.input_buffer(node.inputs[1])?,
-                )
-                .map_err(error),
+            TensorOp::MoeCombine { active, hidden } => {
+                let combined = self.input_buffer(node.inputs[0])?;
+                let routes = self.input_buffer(node.inputs[1])?;
+                self.leave_expert_island(output, |out| {
+                    self.weights
+                        .kernels
+                        .moe
+                        .combine(self.scope, (active, hidden), out, combined, routes)
+                        .map(|()| true)
+                        .map_err(error)
+                })
+                .map(|_| ())
+            }
             TensorOp::ExpertLinear {
                 experts: _,
                 active,
@@ -166,6 +167,30 @@ impl Capture<'_> {
             _ => Err(error("MoE capture operation")),
         }
     }
+    /// Record the operator whose combined F32 output leaves the expert kernels through
+    /// `output`, narrowing it when that slot is BF16. `record` reports whether it recorded.
+    fn leave_expert_island(
+        &self,
+        output: &SlotMemory,
+        record: impl FnOnce(Buffer<'_, f32>) -> Result<bool>,
+    ) -> Result<bool> {
+        match output.float().map_err(error)? {
+            FloatBuffer::F32(out) => record(out),
+            FloatBuffer::Bf16(out) => {
+                let [combined] = self.arena.bridge_slices([out.len()])?;
+                let recorded = record(combined)?;
+                if recorded {
+                    self.weights
+                        .kernels
+                        .projection
+                        .narrow_bf16(self.scope, out, combined)
+                        .map_err(error)?;
+                }
+                Ok(recorded)
+            }
+        }
+    }
+
     /// Try recording a fused packed-MoE run opening at `index`: optionally starting with
     /// `Route` fused with unique-expert compaction when followed immediately by grouped NVFP4
     /// `[ExpertLinear(gate), ExpertLinear(up), Silu, Multiply]` (4 nodes) and optionally
@@ -181,8 +206,7 @@ impl Capture<'_> {
                 | CaptureMode::Pooled
                 | CaptureMode::Batched
                 | CaptureMode::Verification { .. }
-        ) || self.arena.dtype() == ActivationDtype::Bf16
-        {
+        ) {
             return Ok(0);
         }
         let Some(fused) = FusedRun::at(graph, index) else {
@@ -288,7 +312,7 @@ impl Capture<'_> {
             routed_input: run.routed_input,
         };
         let out = self.arena.activation(run.output).map_err(error)?;
-        let x = self.input_buffer(run.input)?;
+        let x = self.widened_input(run.input)?;
         let routes = self.input_buffer(run.routes)?;
         let scratch = self.nvfp4.expert_scratch()?;
         let outcome = self
@@ -336,7 +360,7 @@ impl Capture<'_> {
             input: run.expert_input,
             routed_input: true,
         };
-        let out = self.arena.activation(run.output).map_err(error)?;
+        let output = self.arena.get(run.output).map_err(error)?;
         let x = self.input_buffer(run.input)?;
         let routes = self.input_buffer(run.routes)?;
         let staging = ExpertStaging {
@@ -349,19 +373,20 @@ impl Capture<'_> {
             }
             _ => RouteCompaction::Compact,
         };
-        let recorded = self
-            .weights
-            .kernels
-            .moe
-            .experts_down_combine(
-                self.scope,
-                &plan,
-                (out, x, routes),
-                weight,
-                staging,
-                compaction,
-            )
-            .map_err(error)?;
+        let recorded = self.leave_expert_island(&output, |out| {
+            self.weights
+                .kernels
+                .moe
+                .experts_down_combine(
+                    self.scope,
+                    &plan,
+                    (out, x, routes),
+                    weight,
+                    staging,
+                    compaction,
+                )
+                .map_err(error)
+        })?;
         Ok(if recorded { fused.nodes() } else { 0 })
     }
 
@@ -402,7 +427,7 @@ impl Capture<'_> {
                     routed_input,
                 },
                 buffer(output)?,
-                self.input_buffer(node.inputs[0])?,
+                self.widened_input(node.inputs[0])?,
                 self.input_buffer(node.inputs[1])?,
                 weight,
             )

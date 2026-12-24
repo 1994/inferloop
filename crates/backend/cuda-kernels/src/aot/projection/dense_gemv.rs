@@ -6,7 +6,7 @@ use super::super::core_module::record_3d;
 use super::super::driver::Function;
 use super::super::fatbin::{LoadedFatbin, MIN_SM80, embedded};
 use super::super::runtime::Argument;
-use crate::contract::buffer::{Bf16, Buffer};
+use crate::contract::buffer::{Bf16, Buffer, FloatBuffer};
 use crate::contract::grouped_int::{GROUPED_INT_TILE_ROWS, GroupedIntLayout};
 use crate::contract::kernels::{
     DenseBf16Segment, DenseSegment, LMHEAD_MAX_BATCH_ROWS, LMHEAD_MAX_SURVIVORS, LMHEAD_MAX_TOPK,
@@ -128,9 +128,9 @@ struct ExtraEntries {
     mma_sk_bf16: [Arc<Function>; MMA_BF16_BUCKETS],
     mma_sk_lb_bf16: [Arc<Function>; MMA_BF16_BUCKETS],
     mma_reduce_bf16: Arc<Function>,
-    hc_up_gate: Arc<Function>,
-    mma_hc_up_gate_rows8: Arc<Function>,
-    mma_hc_up_gate_rows16: Arc<Function>,
+    hc_up_gate: [Arc<Function>; 2],
+    mma_hc_up_gate_rows8: [Arc<Function>; 2],
+    mma_hc_up_gate_rows16: [Arc<Function>; 2],
     lmhead_quantize_int8: Arc<Function>,
     lmhead_prepare_x: Arc<Function>,
     lmhead_jmeans_int8_scan1: Arc<Function>,
@@ -202,9 +202,18 @@ fn load(ordinal: usize) -> Result<Option<Arc<Entries>>> {
         mma_sk_bf16: bf16_bucket_functions(&fetch, "_sk")?,
         mma_sk_lb_bf16: bf16_bucket_functions(&fetch, "_sk_lb")?,
         mma_reduce_bf16: fetch("dense_mma_reduce_bf16")?,
-        hc_up_gate: fetch("dense_gemv_hc_up_gate")?,
-        mma_hc_up_gate_rows8: fetch("dense_mma_hc_up_gate_rows8")?,
-        mma_hc_up_gate_rows16: fetch("dense_mma_hc_up_gate_rows16")?,
+        hc_up_gate: [
+            fetch("dense_gemv_hc_up_gate")?,
+            fetch("dense_gemv_hc_up_gate_bf16")?,
+        ],
+        mma_hc_up_gate_rows8: [
+            fetch("dense_mma_hc_up_gate_rows8")?,
+            fetch("dense_mma_hc_up_gate_rows8_bf16")?,
+        ],
+        mma_hc_up_gate_rows16: [
+            fetch("dense_mma_hc_up_gate_rows16")?,
+            fetch("dense_mma_hc_up_gate_rows16_bf16")?,
+        ],
         lmhead_quantize_int8: fetch("lmhead_quantize_int8")?,
         lmhead_prepare_x: fetch("lmhead_prepare_x")?,
         lmhead_jmeans_int8_scan1: fetch("lmhead_jmeans_int8_scan1")?,
@@ -1283,10 +1292,10 @@ pub(super) fn project_hc_up_gate(
     ordinal: usize,
     recording: &Recording<'_>,
     rows: usize,
-    out: Buffer<'_, f32>,
-    lo: Buffer<'_, f32>,
+    out: FloatBuffer<'_>,
+    lo: FloatBuffer<'_>,
     weight: Buffer<'_, Bf16>,
-    xn: Buffer<'_, f32>,
+    xn: FloatBuffer<'_>,
     streams: usize,
 ) -> Result<bool> {
     if !(1..=MAX_DENSE_SEGMENT_ROWS).contains(&rows)
@@ -1318,24 +1327,25 @@ pub(super) fn project_hc_up_gate(
     {
         return Ok(false);
     }
+    let element = usize::from(FloatBuffer::all_bf16(&[out, lo, xn])?);
     let Some(entries) = entries(ordinal)? else {
         return Ok(false);
     };
-    recording.retain(out);
-    recording.retain(lo);
+    recording.retain_float(out);
+    recording.retain_float(lo);
     recording.retain(weight);
-    recording.retain(xn);
+    recording.retain_float(xn);
     let (function, grid, arguments) = if rows == 1 {
         let grid =
             u32::try_from(hidden.div_ceil(WARPS)).map_err(|_| Error::invalid("hc up-gate grid"))?;
         (
-            &entries.extra.hc_up_gate,
+            &entries.extra.hc_up_gate[element],
             grid,
             vec![
-                Argument::buffer(out),
-                Argument::buffer(lo),
+                Argument::Address(out.address()),
+                Argument::Address(lo.address()),
                 Argument::buffer(weight),
-                Argument::buffer(xn),
+                Argument::Address(xn.address()),
                 Argument::I32(extent_i32(hidden)?),
                 Argument::I32(extent_i32(columns)?),
                 Argument::I32(extent_i32(streams)?),
@@ -1343,9 +1353,9 @@ pub(super) fn project_hc_up_gate(
         )
     } else {
         let function = if rows <= ROWS_BUCKET_8 {
-            &entries.extra.mma_hc_up_gate_rows8
+            &entries.extra.mma_hc_up_gate_rows8[element]
         } else {
-            &entries.extra.mma_hc_up_gate_rows16
+            &entries.extra.mma_hc_up_gate_rows16[element]
         };
         let grid =
             u32::try_from(hidden.div_ceil(MMA_M)).map_err(|_| Error::invalid("hc up-gate grid"))?;
@@ -1353,10 +1363,10 @@ pub(super) fn project_hc_up_gate(
             function,
             grid,
             vec![
-                Argument::buffer(out),
-                Argument::buffer(lo),
+                Argument::Address(out.address()),
+                Argument::Address(lo.address()),
                 Argument::buffer(weight),
-                Argument::buffer(xn),
+                Argument::Address(xn.address()),
                 Argument::I32(extent_i32(rows)?),
                 Argument::I32(extent_i32(hidden)?),
                 Argument::I32(extent_i32(columns)?),

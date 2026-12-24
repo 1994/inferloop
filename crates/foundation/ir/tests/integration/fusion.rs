@@ -4,8 +4,8 @@ use infer_core::{OpId, Result, TensorId};
 use infer_ir::{
     AttentionInputKind, DType, DataflowGraph, DenseGroup, DepthMixNorm, ExpertDownCombine,
     FusedRun, GateActivation, GatedAddScatter, GatedProduct, NormGroup, RouteScoring,
-    ScalePairSilu, ScaleSplitSilu, ScaledSilu, SigmoidGatedNorm, StateKind, StreamGateProjection,
-    TensorNode, TensorOp, TensorSpec, TensorStorage,
+    ScalePairSilu, ScaleSplitSilu, ScaledSilu, ScatterBlock, ScatterNorm, SigmoidGatedNorm,
+    StateKind, StreamGateProjection, TensorNode, TensorOp, TensorSpec, TensorStorage,
 };
 
 const WIDTH: usize = 16;
@@ -1088,5 +1088,71 @@ fn independent_stateful_short_convs_are_batched() -> Result<()> {
     };
     assert_eq!(run.outputs, vec![first, second]);
     assert_eq!(FusedRun::at(&graph, 0).map(|run| run.nodes()), Some(2));
+    Ok(())
+}
+
+/// A scatter joins the norm that opens the next hyper-connection, whatever reads the updated
+/// residual later, and the narrower gated scatter stays available on its own.
+#[test]
+fn a_scatter_fuses_with_the_norm_of_its_result() -> Result<()> {
+    let streams = 2;
+    let norm = TensorOp::GroupedRmsNorm {
+        streams,
+        head_dim: WIDTH / streams,
+        epsilon: 1e-6,
+        offset: 0.0,
+    };
+    for gated in [false, true] {
+        let mut graph = Graph::default();
+        let (gate, shared, moe) = (
+            graph.input(WIDTH)?,
+            graph.input(WIDTH)?,
+            graph.input(WIDTH)?,
+        );
+        let (residual, inject, weight) = (
+            graph.input(WIDTH)?,
+            graph.input(WIDTH)?,
+            graph.input(WIDTH)?,
+        );
+        let block = if gated {
+            let sig = graph.node(TensorOp::Sigmoid, &[gate], WIDTH)?;
+            let scaled = graph.node(TensorOp::Scale, &[shared, sig], WIDTH)?;
+            graph.node(TensorOp::Add, &[moe, scaled], WIDTH)?
+        } else {
+            moe
+        };
+        let updated = graph.node(
+            TensorOp::StreamScatterAdd { streams },
+            &[residual, block, inject],
+            WIDTH,
+        )?;
+        let normalized = graph.node(norm.clone(), &[updated, weight], WIDTH)?;
+        let output = graph.node(TensorOp::Add, &[normalized, updated], WIDTH)?;
+        let graph = graph.finish(output)?;
+        let run = FusedRun::at(&graph, 0);
+        assert_eq!(
+            run,
+            Some(FusedRun::ScatterNorm(ScatterNorm {
+                block: if gated {
+                    ScatterBlock::Gated { gate, shared, moe }
+                } else {
+                    ScatterBlock::Plain(moe)
+                },
+                residual,
+                inject,
+                weight,
+                updated,
+                normalized,
+                streams,
+                head_dim: WIDTH / streams,
+                epsilon: 1e-6,
+            }))
+        );
+        assert_eq!(
+            run.map(|run| (run.nodes(), run.outputs())),
+            Some((if gated { 5 } else { 2 }, vec![updated, normalized]))
+        );
+        assert_eq!(FusedRun::gated_add_scatter_at(&graph, 0).is_some(), gated);
+    }
     Ok(())
 }

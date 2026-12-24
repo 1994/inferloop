@@ -8,11 +8,10 @@ use crate::tile::runtime::{Argument, Function, KernelLaunch};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::aot::fatbin::embedded;
 use infer_cuda_kernels::contract::attention::KvBuffers;
-use infer_cuda_kernels::contract::buffer::{Buffer, Owner};
+use infer_cuda_kernels::contract::buffer::{Buffer, FloatBuffer, Owner};
 use infer_cuda_kernels::contract::draft::DraftWalk;
 use infer_cuda_kernels::contract::kernels::{
     ConvBuffers, DELTA_STAGED_INPUTS, PoolDeltaBuffers, REPLAY_CURSOR_FIELDS, ReplayBuffers,
-    StateBuffer,
 };
 use infer_cuda_kernels::contract::plan::PoolDeltaPlan;
 use infer_cuda_kernels::contract::recording::{Foreign, Recording};
@@ -296,10 +295,11 @@ impl StreamResidualOps for TileStreamResidual {
     fn scale_const(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        x: FloatBuffer<'_>,
         scale: f32,
     ) -> Result<()> {
+        let [out, x] = FloatBuffer::all_f32([out, x])?;
         if out.len() != x.len() {
             return Err(Error::invalid("scale_const buffer lengths disagree"));
         }
@@ -322,10 +322,11 @@ impl StreamResidualOps for TileStreamResidual {
     fn stream_broadcast(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        x: FloatBuffer<'_>,
         shape: StreamShape,
     ) -> Result<()> {
+        let [out, x] = FloatBuffer::all_f32([out, x])?;
         let StreamShape {
             rows,
             streams,
@@ -355,12 +356,13 @@ impl StreamResidualOps for TileStreamResidual {
     fn grouped_rms_norm(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        x: FloatBuffer<'_>,
         weight: Buffer<'_, f32>,
         shape: StreamShape,
         epsilon: f32,
     ) -> Result<()> {
+        let [out, x] = FloatBuffer::all_f32([out, x])?;
         let StreamShape {
             rows,
             streams,
@@ -395,11 +397,12 @@ impl StreamResidualOps for TileStreamResidual {
     fn stream_gate_mean(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        xn: Buffer<'_, f32>,
-        gate: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        xn: FloatBuffer<'_>,
+        gate: FloatBuffer<'_>,
         shape: StreamShape,
     ) -> Result<()> {
+        let [out, xn, gate] = FloatBuffer::all_f32([out, xn, gate])?;
         let StreamShape {
             rows,
             streams,
@@ -437,12 +440,14 @@ impl StreamResidualOps for TileStreamResidual {
     fn stream_scatter_add(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        residual: Buffer<'_, f32>,
-        block_out: Buffer<'_, f32>,
-        inject: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        residual: FloatBuffer<'_>,
+        block_out: FloatBuffer<'_>,
+        inject: FloatBuffer<'_>,
         shape: StreamShape,
     ) -> Result<()> {
+        let [out, residual, block_out, inject] =
+            FloatBuffer::all_f32([out, residual, block_out, inject])?;
         let StreamShape {
             rows,
             streams,
@@ -485,14 +490,16 @@ impl StreamResidualOps for TileStreamResidual {
     fn scale_split_silu(
         &self,
         recording: &Recording<'_>,
-        out_a: Buffer<'_, f32>,
-        out_b: Option<Buffer<'_, f32>>,
-        x: Buffer<'_, f32>,
+        out_a: FloatBuffer<'_>,
+        out_b: Option<FloatBuffer<'_>>,
+        x: FloatBuffer<'_>,
         scale: f32,
         rows: usize,
         total_width: usize,
         split_a: usize,
     ) -> Result<()> {
+        let [out_a, x] = FloatBuffer::all_f32([out_a, x])?;
+        let out_b = out_b.map(FloatBuffer::f32).transpose()?;
         let total = rows * total_width;
         let split_b = total_width.saturating_sub(split_a);
         if split_a > total_width
@@ -529,15 +536,16 @@ impl StreamResidualOps for TileStreamResidual {
     fn scale_pair_silu(
         &self,
         recording: &Recording<'_>,
-        out_a: Buffer<'_, f32>,
-        out_b: Buffer<'_, f32>,
-        x_a: Buffer<'_, f32>,
-        x_b: Buffer<'_, f32>,
+        out_a: FloatBuffer<'_>,
+        out_b: FloatBuffer<'_>,
+        x_a: FloatBuffer<'_>,
+        x_b: FloatBuffer<'_>,
         scale: f32,
         rows: usize,
         width_a: usize,
         width_b: usize,
     ) -> Result<()> {
+        let [out_a, out_b, x_a, x_b] = FloatBuffer::all_f32([out_a, out_b, x_a, x_b])?;
         if out_a.len() != rows * width_a
             || x_a.len() != rows * width_a
             || out_b.len() != rows * width_b
@@ -571,13 +579,14 @@ impl StreamResidualOps for TileStreamResidual {
     fn gated_rms_norm_sigmoid(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        x: FloatBuffer<'_>,
         weight: Buffer<'_, f32>,
-        gate: Buffer<'_, f32>,
+        gate: FloatBuffer<'_>,
         shape: StreamShape,
         epsilon: f32,
     ) -> Result<()> {
+        let [out, x, gate] = FloatBuffer::all_f32([out, x, gate])?;
         let StreamShape {
             rows,
             streams: heads,
@@ -620,10 +629,11 @@ impl StreamResidualOps for TileStreamResidual {
     fn sigmoid_mul(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
-        gate: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        x: FloatBuffer<'_>,
+        gate: FloatBuffer<'_>,
     ) -> Result<()> {
+        let [out, x, gate] = FloatBuffer::all_f32([out, x, gate])?;
         let n = out.len();
         if x.len() != n || gate.len() != n {
             return Err(Error::invalid("sigmoid_mul buffer lengths disagree"));
@@ -649,14 +659,16 @@ impl StreamResidualOps for TileStreamResidual {
     fn gated_add_scatter(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        residual: Buffer<'_, f32>,
-        moe_out: Buffer<'_, f32>,
-        shexp_out: Buffer<'_, f32>,
-        shexp_gate: Buffer<'_, f32>,
-        inject: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        residual: FloatBuffer<'_>,
+        moe_out: FloatBuffer<'_>,
+        shexp_out: FloatBuffer<'_>,
+        shexp_gate: FloatBuffer<'_>,
+        inject: FloatBuffer<'_>,
         shape: StreamShape,
     ) -> Result<()> {
+        let [out, residual, moe_out, shexp_out, shexp_gate, inject] =
+            FloatBuffer::all_f32([out, residual, moe_out, shexp_out, shexp_gate, inject])?;
         let StreamShape {
             rows,
             streams,
@@ -1257,11 +1269,11 @@ pub(in crate::tile) fn gdn_delta_verify_lanes(
         return Ok(false);
     };
     let (name, state_arg) = match buffers.state {
-        StateBuffer::Bf16(state) => {
+        FloatBuffer::Bf16(state) => {
             recording.retain(state);
             ("gdn_delta_verify_lanes_bf16", Argument::buffer(state))
         }
-        StateBuffer::F32(state) => {
+        FloatBuffer::F32(state) => {
             recording.retain(state);
             ("gdn_delta_verify_lanes_f32", Argument::buffer(state))
         }
@@ -1391,11 +1403,11 @@ pub(in crate::tile) fn gdn_delta_verify_replay(
         return Ok(false);
     };
     let (name, state_arg) = match buffers.state {
-        StateBuffer::Bf16(state) => {
+        FloatBuffer::Bf16(state) => {
             recording.retain(state);
             ("gdn_delta_verify_replay_bf16", Argument::buffer(state))
         }
-        StateBuffer::F32(state) => {
+        FloatBuffer::F32(state) => {
             recording.retain(state);
             ("gdn_delta_verify_replay_f32", Argument::buffer(state))
         }
@@ -1447,7 +1459,7 @@ pub(in crate::tile) fn gdn_replay_flush(
     ordinal: usize,
     recording: &Recording<'_>,
     plan: &PoolDeltaPlan,
-    state: StateBuffer<'_>,
+    state: FloatBuffer<'_>,
     replay: &ReplayBuffers<'_>,
 ) -> Result<bool> {
     if !gdn_supported(plan) {
@@ -1458,11 +1470,11 @@ pub(in crate::tile) fn gdn_replay_flush(
         return Ok(false);
     };
     let (name, state_arg) = match state {
-        StateBuffer::Bf16(state) => {
+        FloatBuffer::Bf16(state) => {
             recording.retain(state);
             ("gdn_replay_flush_bf16", Argument::buffer(state))
         }
-        StateBuffer::F32(state) => {
+        FloatBuffer::F32(state) => {
             recording.retain(state);
             ("gdn_replay_flush_f32", Argument::buffer(state))
         }

@@ -2,17 +2,17 @@
 use super::fatbin::{LoadedFatbin, MIN_SM75, MIN_SM80, embedded};
 use super::runtime::{Argument, Function, LaunchSpec};
 use crate::contract::attention::KvBuffers;
-use crate::contract::buffer::{Bf16, Buffer, Width};
+use crate::contract::buffer::{Bf16, Buffer, FloatBuffer, Width};
 use crate::contract::catalog::QSA_HEAD_DIM;
 use crate::contract::draft::DraftWalk;
 use crate::contract::kernels::{
     CONV_HISTORY, ConvBf16Buffers, ConvBuffers, DELTA_STAGED_INPUTS, PoolDeltaBf16Buffers,
-    PoolDeltaBuffers, REPLAY_CURSOR_FIELDS, ReplayBuffers, StateBuffer,
+    PoolDeltaBuffers, REPLAY_CURSOR_FIELDS, ReplayBuffers,
 };
 use crate::contract::plan::PoolDeltaPlan;
 use crate::contract::recording::Recording;
 use crate::contract::stream_residual::{
-    QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM, QSA_MAX_TOP_BLOCKS, QSA_RAW_RING_SLOTS,
+    QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM, QSA_MAX_TOP_BLOCKS, QSA_RAW_RING_SLOTS, ScatterNormBuffers,
     SparseAttentionBuffers, SparseAttentionPlan, SparseQsaScratch, StreamResidualOps, StreamShape,
     qsa_splits,
 };
@@ -45,21 +45,38 @@ const WARP: u32 = 32;
 const MAX_ROW_THREADS: u32 = 1024;
 /// Vector lane width for `float4` elementwise stream-residual kernels.
 const VEC4: usize = 4;
+/// Four-element groups each `hc_scatter_norm` thread holds (`HC_NORM_QUADS` in `hc.cuh`).
+const SCATTER_NORM_QUADS: usize = 2;
 /// Every entry point of `hyper-ops`.
-const ENTRIES: [&str; 38] = [
+const ENTRIES: [&str; 53] = [
     "hc_scale_const",
+    "hc_scale_const_bf16",
     "hc_stream_broadcast",
+    "hc_stream_broadcast_bf16",
     "hc_grouped_rms_norm",
+    "hc_grouped_rms_norm_bf16",
     "hc_stream_gate_mean",
+    "hc_stream_gate_mean_bf16",
     "hc_stream_scatter_add",
+    "hc_stream_scatter_add_bf16",
     "hc_scale_split_silu",
+    "hc_scale_split_silu_bf16",
     "hc_scale_pair_silu",
+    "hc_scale_pair_silu_bf16",
     "hc_gated_rms_norm_sigmoid",
+    "hc_gated_rms_norm_sigmoid_bf16",
     "hc_sigmoid_mul",
+    "hc_sigmoid_mul_bf16",
     "hc_gated_add_scatter",
+    "hc_gated_add_scatter_bf16",
+    "hc_scatter_norm",
+    "hc_scatter_norm_bf16",
     "ple_gate",
+    "ple_gate_bf16",
     "ple_dilated_conv_lanes",
+    "ple_dilated_conv_lanes_bf16",
     "ple_dilated_conv_prefill",
+    "ple_dilated_conv_prefill_bf16",
     "ple_gather_fp8",
     "ple_gather_bf16",
     "ple_gather_f16",
@@ -210,6 +227,14 @@ pub(super) fn record(
         .record(recording, Vec::new())
 }
 
+/// The `[F32, BF16]` entry that serves the element type every activation operand shares.
+pub(super) fn entry(
+    names: [&'static str; 2],
+    operands: &[FloatBuffer<'_>],
+) -> Result<&'static str> {
+    Ok(names[usize::from(FloatBuffer::all_bf16(operands)?)])
+}
+
 /// Device-bound launcher for the stream-residual entries of the `hyper-ops` PTX module.
 pub struct FatbinStreamResidual {
     ordinal: usize,
@@ -236,23 +261,24 @@ impl StreamResidualOps for FatbinStreamResidual {
     fn scale_const(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        x: FloatBuffer<'_>,
         scale: f32,
     ) -> Result<()> {
         if out.len() != x.len() {
             return Err(Error::invalid("scale_const buffer lengths disagree"));
         }
-        recording.retain(out);
-        recording.retain(x);
+        let entry = entry(["hc_scale_const", "hc_scale_const_bf16"], &[out, x])?;
+        recording.retain_float(out);
+        recording.retain_float(x);
         self.record(
             recording,
-            "hc_scale_const",
+            entry,
             grid(out.len(), THREADS as usize)?,
             THREADS,
             vec![
-                Argument::buffer(out),
-                Argument::buffer(x),
+                Argument::Address(out.address()),
+                Argument::Address(x.address()),
                 Argument::F32(scale),
                 Argument::I32(idx(out.len())?),
             ],
@@ -262,8 +288,8 @@ impl StreamResidualOps for FatbinStreamResidual {
     fn stream_broadcast(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        x: FloatBuffer<'_>,
         shape: StreamShape,
     ) -> Result<()> {
         let StreamShape {
@@ -275,16 +301,20 @@ impl StreamResidualOps for FatbinStreamResidual {
         if x.len() != rows * hidden || out.len() != total {
             return Err(Error::invalid("stream_broadcast buffer lengths disagree"));
         }
-        recording.retain(out);
-        recording.retain(x);
+        let entry = entry(
+            ["hc_stream_broadcast", "hc_stream_broadcast_bf16"],
+            &[out, x],
+        )?;
+        recording.retain_float(out);
+        recording.retain_float(x);
         self.record(
             recording,
-            "hc_stream_broadcast",
+            entry,
             grid(total, THREADS as usize)?,
             THREADS,
             vec![
-                Argument::buffer(out),
-                Argument::buffer(x),
+                Argument::Address(out.address()),
+                Argument::Address(x.address()),
                 Argument::I32(idx(rows)?),
                 Argument::I32(idx(streams)?),
                 Argument::I32(idx(hidden)?),
@@ -295,8 +325,8 @@ impl StreamResidualOps for FatbinStreamResidual {
     fn grouped_rms_norm(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        x: FloatBuffer<'_>,
         weight: Buffer<'_, f32>,
         shape: StreamShape,
         epsilon: f32,
@@ -310,19 +340,23 @@ impl StreamResidualOps for FatbinStreamResidual {
         if out.len() != total || x.len() != total || weight.len() != streams * head_dim {
             return Err(Error::invalid("grouped_rms_norm buffer lengths disagree"));
         }
-        recording.retain(out);
-        recording.retain(x);
+        let entry = entry(
+            ["hc_grouped_rms_norm", "hc_grouped_rms_norm_bf16"],
+            &[out, x],
+        )?;
+        recording.retain_float(out);
+        recording.retain_float(x);
         recording.retain(weight);
         let groups = u32::try_from(rows * streams)
             .map_err(|_| Error::invalid("grouped_rms_norm grid overflow"))?;
         self.record(
             recording,
-            "hc_grouped_rms_norm",
+            entry,
             groups,
             row_threads(head_dim),
             vec![
-                Argument::buffer(out),
-                Argument::buffer(x),
+                Argument::Address(out.address()),
+                Argument::Address(x.address()),
                 Argument::buffer(weight),
                 Argument::I32(idx(rows)?),
                 Argument::I32(idx(streams)?),
@@ -335,9 +369,9 @@ impl StreamResidualOps for FatbinStreamResidual {
     fn stream_gate_mean(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        xn: Buffer<'_, f32>,
-        gate: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        xn: FloatBuffer<'_>,
+        gate: FloatBuffer<'_>,
         shape: StreamShape,
     ) -> Result<()> {
         let StreamShape {
@@ -350,9 +384,13 @@ impl StreamResidualOps for FatbinStreamResidual {
         if xn.len() != total_in || gate.len() != total_in || out.len() != total_out {
             return Err(Error::invalid("stream_gate_mean buffer lengths disagree"));
         }
-        recording.retain(out);
-        recording.retain(xn);
-        recording.retain(gate);
+        let entry = entry(
+            ["hc_stream_gate_mean", "hc_stream_gate_mean_bf16"],
+            &[out, xn, gate],
+        )?;
+        recording.retain_float(out);
+        recording.retain_float(xn);
+        recording.retain_float(gate);
         let work = if hidden.is_multiple_of(VEC4) {
             rows * (hidden / VEC4)
         } else {
@@ -360,13 +398,13 @@ impl StreamResidualOps for FatbinStreamResidual {
         };
         self.record(
             recording,
-            "hc_stream_gate_mean",
+            entry,
             grid(work, THREADS as usize)?,
             THREADS,
             vec![
-                Argument::buffer(out),
-                Argument::buffer(xn),
-                Argument::buffer(gate),
+                Argument::Address(out.address()),
+                Argument::Address(xn.address()),
+                Argument::Address(gate.address()),
                 Argument::I32(idx(rows)?),
                 Argument::I32(idx(streams)?),
                 Argument::I32(idx(hidden)?),
@@ -377,10 +415,10 @@ impl StreamResidualOps for FatbinStreamResidual {
     fn stream_scatter_add(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        residual: Buffer<'_, f32>,
-        block_out: Buffer<'_, f32>,
-        inject: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        residual: FloatBuffer<'_>,
+        block_out: FloatBuffer<'_>,
+        inject: FloatBuffer<'_>,
         shape: StreamShape,
     ) -> Result<()> {
         let StreamShape {
@@ -396,10 +434,14 @@ impl StreamResidualOps for FatbinStreamResidual {
         {
             return Err(Error::invalid("stream_scatter_add buffer lengths disagree"));
         }
-        recording.retain(out);
-        recording.retain(residual);
-        recording.retain(block_out);
-        recording.retain(inject);
+        let entry = entry(
+            ["hc_stream_scatter_add", "hc_stream_scatter_add_bf16"],
+            &[out, residual, block_out, inject],
+        )?;
+        recording.retain_float(out);
+        recording.retain_float(residual);
+        recording.retain_float(block_out);
+        recording.retain_float(inject);
         let work = if hidden.is_multiple_of(VEC4) {
             rows * streams * (hidden / VEC4)
         } else {
@@ -407,14 +449,14 @@ impl StreamResidualOps for FatbinStreamResidual {
         };
         self.record(
             recording,
-            "hc_stream_scatter_add",
+            entry,
             grid(work, THREADS as usize)?,
             THREADS,
             vec![
-                Argument::buffer(out),
-                Argument::buffer(residual),
-                Argument::buffer(block_out),
-                Argument::buffer(inject),
+                Argument::Address(out.address()),
+                Argument::Address(residual.address()),
+                Argument::Address(block_out.address()),
+                Argument::Address(inject.address()),
                 Argument::I32(idx(rows)?),
                 Argument::I32(idx(streams)?),
                 Argument::I32(idx(hidden)?),
@@ -425,9 +467,9 @@ impl StreamResidualOps for FatbinStreamResidual {
     fn scale_split_silu(
         &self,
         recording: &Recording<'_>,
-        out_a: Buffer<'_, f32>,
-        out_b: Option<Buffer<'_, f32>>,
-        x: Buffer<'_, f32>,
+        out_a: FloatBuffer<'_>,
+        out_b: Option<FloatBuffer<'_>>,
+        x: FloatBuffer<'_>,
         scale: f32,
         rows: usize,
         total_width: usize,
@@ -443,21 +485,25 @@ impl StreamResidualOps for FatbinStreamResidual {
         {
             return Err(Error::invalid("scale_split_silu buffer lengths disagree"));
         }
-        recording.retain(out_a);
-        recording.retain(x);
+        let entry = entry(
+            ["hc_scale_split_silu", "hc_scale_split_silu_bf16"],
+            &[out_a, out_b.unwrap_or(out_a), x],
+        )?;
+        recording.retain_float(out_a);
+        recording.retain_float(x);
         let out_b_addr = out_b.map_or(0, |b| {
-            recording.retain(b);
+            recording.retain_float(b);
             b.address()
         });
         self.record(
             recording,
-            "hc_scale_split_silu",
+            entry,
             grid(total, THREADS as usize)?,
             THREADS,
             vec![
-                Argument::buffer(out_a),
+                Argument::Address(out_a.address()),
                 Argument::Address(out_b_addr),
-                Argument::buffer(x),
+                Argument::Address(x.address()),
                 Argument::F32(scale),
                 Argument::I32(idx(rows)?),
                 Argument::I32(idx(total_width)?),
@@ -469,10 +515,10 @@ impl StreamResidualOps for FatbinStreamResidual {
     fn scale_pair_silu(
         &self,
         recording: &Recording<'_>,
-        out_a: Buffer<'_, f32>,
-        out_b: Buffer<'_, f32>,
-        x_a: Buffer<'_, f32>,
-        x_b: Buffer<'_, f32>,
+        out_a: FloatBuffer<'_>,
+        out_b: FloatBuffer<'_>,
+        x_a: FloatBuffer<'_>,
+        x_b: FloatBuffer<'_>,
         scale: f32,
         rows: usize,
         width_a: usize,
@@ -485,21 +531,25 @@ impl StreamResidualOps for FatbinStreamResidual {
         {
             return Err(Error::invalid("scale_pair_silu buffer lengths disagree"));
         }
-        recording.retain(out_a);
-        recording.retain(out_b);
-        recording.retain(x_a);
-        recording.retain(x_b);
+        let entry = entry(
+            ["hc_scale_pair_silu", "hc_scale_pair_silu_bf16"],
+            &[out_a, out_b, x_a, x_b],
+        )?;
+        recording.retain_float(out_a);
+        recording.retain_float(out_b);
+        recording.retain_float(x_a);
+        recording.retain_float(x_b);
         let total = rows * (width_a + width_b);
         self.record(
             recording,
-            "hc_scale_pair_silu",
+            entry,
             grid(total, THREADS as usize)?,
             THREADS,
             vec![
-                Argument::buffer(out_a),
-                Argument::buffer(out_b),
-                Argument::buffer(x_a),
-                Argument::buffer(x_b),
+                Argument::Address(out_a.address()),
+                Argument::Address(out_b.address()),
+                Argument::Address(x_a.address()),
+                Argument::Address(x_b.address()),
                 Argument::F32(scale),
                 Argument::I32(idx(rows)?),
                 Argument::I32(idx(width_a)?),
@@ -511,10 +561,10 @@ impl StreamResidualOps for FatbinStreamResidual {
     fn gated_rms_norm_sigmoid(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        x: FloatBuffer<'_>,
         weight: Buffer<'_, f32>,
-        gate: Buffer<'_, f32>,
+        gate: FloatBuffer<'_>,
         shape: StreamShape,
         epsilon: f32,
     ) -> Result<()> {
@@ -530,10 +580,17 @@ impl StreamResidualOps for FatbinStreamResidual {
                 "gated_rms_norm_sigmoid buffer lengths disagree",
             ));
         }
-        recording.retain(out);
-        recording.retain(x);
+        let entry = entry(
+            [
+                "hc_gated_rms_norm_sigmoid",
+                "hc_gated_rms_norm_sigmoid_bf16",
+            ],
+            &[out, x, gate],
+        )?;
+        recording.retain_float(out);
+        recording.retain_float(x);
         recording.retain(weight);
-        recording.retain(gate);
+        recording.retain_float(gate);
         let threads = if head_dim.is_multiple_of(VEC4) {
             row_threads(head_dim / VEC4)
         } else {
@@ -541,14 +598,14 @@ impl StreamResidualOps for FatbinStreamResidual {
         };
         self.record(
             recording,
-            "hc_gated_rms_norm_sigmoid",
+            entry,
             grid(rows * heads, 1)?,
             threads,
             vec![
-                Argument::buffer(out),
-                Argument::buffer(x),
+                Argument::Address(out.address()),
+                Argument::Address(x.address()),
                 Argument::buffer(weight),
-                Argument::buffer(gate),
+                Argument::Address(gate.address()),
                 Argument::I32(idx(rows)?),
                 Argument::I32(idx(heads)?),
                 Argument::I32(idx(head_dim)?),
@@ -560,27 +617,28 @@ impl StreamResidualOps for FatbinStreamResidual {
     fn sigmoid_mul(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        x: Buffer<'_, f32>,
-        gate: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        x: FloatBuffer<'_>,
+        gate: FloatBuffer<'_>,
     ) -> Result<()> {
         let n = out.len();
         if x.len() != n || gate.len() != n {
             return Err(Error::invalid("sigmoid_mul buffer lengths disagree"));
         }
-        recording.retain(out);
-        recording.retain(x);
-        recording.retain(gate);
+        let entry = entry(["hc_sigmoid_mul", "hc_sigmoid_mul_bf16"], &[out, x, gate])?;
+        recording.retain_float(out);
+        recording.retain_float(x);
+        recording.retain_float(gate);
         let work = if n.is_multiple_of(VEC4) { n / VEC4 } else { n };
         self.record(
             recording,
-            "hc_sigmoid_mul",
+            entry,
             grid(work, THREADS as usize)?,
             THREADS,
             vec![
-                Argument::buffer(out),
-                Argument::buffer(x),
-                Argument::buffer(gate),
+                Argument::Address(out.address()),
+                Argument::Address(x.address()),
+                Argument::Address(gate.address()),
                 Argument::I32(idx(n)?),
             ],
         )
@@ -589,12 +647,12 @@ impl StreamResidualOps for FatbinStreamResidual {
     fn gated_add_scatter(
         &self,
         recording: &Recording<'_>,
-        out: Buffer<'_, f32>,
-        residual: Buffer<'_, f32>,
-        moe_out: Buffer<'_, f32>,
-        shexp_out: Buffer<'_, f32>,
-        shexp_gate: Buffer<'_, f32>,
-        inject: Buffer<'_, f32>,
+        out: FloatBuffer<'_>,
+        residual: FloatBuffer<'_>,
+        moe_out: FloatBuffer<'_>,
+        shexp_out: FloatBuffer<'_>,
+        shexp_gate: FloatBuffer<'_>,
+        inject: FloatBuffer<'_>,
         shape: StreamShape,
     ) -> Result<()> {
         let StreamShape {
@@ -612,12 +670,16 @@ impl StreamResidualOps for FatbinStreamResidual {
         {
             return Err(Error::invalid("gated_add_scatter buffer lengths disagree"));
         }
-        recording.retain(out);
-        recording.retain(residual);
-        recording.retain(moe_out);
-        recording.retain(shexp_out);
-        recording.retain(shexp_gate);
-        recording.retain(inject);
+        let entry = entry(
+            ["hc_gated_add_scatter", "hc_gated_add_scatter_bf16"],
+            &[out, residual, moe_out, shexp_out, shexp_gate, inject],
+        )?;
+        recording.retain_float(out);
+        recording.retain_float(residual);
+        recording.retain_float(moe_out);
+        recording.retain_float(shexp_out);
+        recording.retain_float(shexp_gate);
+        recording.retain_float(inject);
         let work = if hidden.is_multiple_of(VEC4) {
             rows * streams * (hidden / VEC4)
         } else {
@@ -625,21 +687,93 @@ impl StreamResidualOps for FatbinStreamResidual {
         };
         self.record(
             recording,
-            "hc_gated_add_scatter",
+            entry,
             grid(work, THREADS as usize)?,
             THREADS,
             vec![
-                Argument::buffer(out),
-                Argument::buffer(residual),
-                Argument::buffer(moe_out),
-                Argument::buffer(shexp_out),
-                Argument::buffer(shexp_gate),
-                Argument::buffer(inject),
+                Argument::Address(out.address()),
+                Argument::Address(residual.address()),
+                Argument::Address(moe_out.address()),
+                Argument::Address(shexp_out.address()),
+                Argument::Address(shexp_gate.address()),
+                Argument::Address(inject.address()),
                 Argument::I32(idx(rows)?),
                 Argument::I32(idx(streams)?),
                 Argument::I32(idx(hidden)?),
             ],
         )
+    }
+
+    fn scatter_norm(
+        &self,
+        recording: &Recording<'_>,
+        buffers: ScatterNormBuffers<'_>,
+        shape: StreamShape,
+        epsilon: f32,
+    ) -> Result<bool> {
+        let StreamShape {
+            rows,
+            streams,
+            width: hidden,
+        } = shape;
+        let threads = hidden
+            .div_ceil(VEC4 * SCATTER_NORM_QUADS)
+            .next_multiple_of(WARP as usize);
+        if !hidden.is_multiple_of(VEC4) || threads > MAX_ROW_THREADS as usize {
+            return Ok(false);
+        }
+        let ScatterNormBuffers {
+            updated,
+            normalized,
+            residual,
+            block,
+            shared,
+            inject,
+            weight,
+        } = buffers;
+        let groups = rows * streams;
+        if [updated, normalized, residual]
+            .iter()
+            .any(|buffer| buffer.len() != groups * hidden)
+            || block.len() != rows * hidden
+            || shared.is_some_and(|(out, gate)| out.len() != rows * hidden || gate.len() != rows)
+            || inject.len() != groups
+            || weight.len() != streams * hidden
+        {
+            return Err(Error::invalid("scatter_norm buffer lengths disagree"));
+        }
+        let mut floats = vec![updated, normalized, residual, block, inject];
+        floats.extend(shared.iter().flat_map(|&pair| <[_; 2]>::from(pair)));
+        let entry = entry(["hc_scatter_norm", "hc_scatter_norm_bf16"], &floats)?;
+        for buffer in floats {
+            recording.retain_float(buffer);
+        }
+        recording.retain(weight);
+        let address = |buffer: FloatBuffer<'_>| Argument::Address(buffer.address());
+        let (shared_out, shared_gate) = shared.map_or(
+            (Argument::Address(0), Argument::Address(0)),
+            |(out, gate)| (address(out), address(gate)),
+        );
+        self.record(
+            recording,
+            entry,
+            u32::try_from(groups).map_err(|_| Error::invalid("scatter_norm grid overflow"))?,
+            u32::try_from(threads).map_err(|_| Error::invalid("scatter_norm block overflow"))?,
+            vec![
+                address(updated),
+                address(normalized),
+                address(residual),
+                address(block),
+                shared_out,
+                shared_gate,
+                address(inject),
+                Argument::buffer(weight),
+                Argument::I32(idx(streams)?),
+                Argument::I32(idx(hidden)?),
+                Argument::F32(epsilon),
+            ],
+        )?;
+        Ok(true)
     }
 
     fn sparse_attention(
@@ -1239,7 +1373,7 @@ fn gdn_delta_verify_lanes_generic<T: Width>(
     recording: &Recording<'_>,
     plan: &PoolDeltaPlan,
     output: Buffer<'_, T>,
-    state: StateBuffer<'_>,
+    state: FloatBuffer<'_>,
     (qkv, beta, alpha): (Buffer<'_, T>, Buffer<'_, T>, Buffer<'_, T>),
     (parameters, metadata): (Buffer<'_, f32>, Buffer<'_, i32>),
     staged: Option<[Buffer<'_, f32>; DELTA_STAGED_INPUTS]>,
@@ -1257,11 +1391,11 @@ fn gdn_delta_verify_lanes_generic<T: Width>(
         return Ok(false);
     };
     let (name, state_arg) = match state {
-        StateBuffer::Bf16(state) => {
+        FloatBuffer::Bf16(state) => {
             recording.retain(state);
             (symbols.0, Argument::buffer(state))
         }
-        StateBuffer::F32(state) => {
+        FloatBuffer::F32(state) => {
             recording.retain(state);
             (symbols.1, Argument::buffer(state))
         }
@@ -1429,7 +1563,7 @@ fn gdn_delta_verify_replay_generic<T: Width>(
     recording: &Recording<'_>,
     plan: &PoolDeltaPlan,
     output: Buffer<'_, T>,
-    state: StateBuffer<'_>,
+    state: FloatBuffer<'_>,
     (qkv, beta, alpha): (Buffer<'_, T>, Buffer<'_, T>, Buffer<'_, T>),
     (parameters, metadata): (Buffer<'_, f32>, Buffer<'_, i32>),
     replay: &ReplayBuffers<'_>,
@@ -1443,11 +1577,11 @@ fn gdn_delta_verify_replay_generic<T: Width>(
         return Ok(false);
     };
     let (name, state_arg) = match state {
-        StateBuffer::Bf16(state) => {
+        FloatBuffer::Bf16(state) => {
             recording.retain(state);
             (symbols.0, Argument::buffer(state))
         }
-        StateBuffer::F32(state) => {
+        FloatBuffer::F32(state) => {
             recording.retain(state);
             (symbols.1, Argument::buffer(state))
         }
@@ -1543,7 +1677,7 @@ pub(in crate::aot) fn gdn_replay_flush(
     ordinal: usize,
     recording: &Recording<'_>,
     plan: &PoolDeltaPlan,
-    state: StateBuffer<'_>,
+    state: FloatBuffer<'_>,
     replay: &ReplayBuffers<'_>,
 ) -> Result<bool> {
     if !gdn_supported(plan) {
@@ -1554,11 +1688,11 @@ pub(in crate::aot) fn gdn_replay_flush(
         return Ok(false);
     };
     let (name, state_arg) = match state {
-        StateBuffer::Bf16(state) => {
+        FloatBuffer::Bf16(state) => {
             recording.retain(state);
             ("gdn_replay_flush_bf16", Argument::buffer(state))
         }
-        StateBuffer::F32(state) => {
+        FloatBuffer::F32(state) => {
             recording.retain(state);
             ("gdn_replay_flush_f32", Argument::buffer(state))
         }
