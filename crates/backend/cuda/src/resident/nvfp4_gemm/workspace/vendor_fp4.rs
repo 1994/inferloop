@@ -1,6 +1,7 @@
 //! Gated MLPs run as three cuBLASLt NVFP4 projections and one quantizer.
 use super::{Workspace, fp4_quant_plan, norm_fp4};
 use crate::device::CudaDevice;
+use crate::device::vendor_fp8::GEMM_RANK;
 use crate::device::vendor_fp8::nvfp4::{
     Gemm, PRODUCT_ALIGNMENT, Product, ProductType, tiled_bytes,
 };
@@ -178,7 +179,7 @@ impl Workspace {
         scope: &Recording<'_>,
         (weight, scale): (&ProjectionWeight, f32),
         product: Product<'_>,
-        extents: [usize; 3],
+        extents: [usize; GEMM_RANK],
     ) -> Result<()> {
         let [rows, _, columns] = extents;
         let (codes, scales) = self
