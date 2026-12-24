@@ -1,6 +1,6 @@
 use infer_models::WeightEncoding;
 
-/// Smallest side of a projection worth re-encoding. Narrower ones (hyper-connection mixes,
+/// Smallest side of a projection worth re-encoding. Narrower ones (residual-stream mixes,
 /// routers, adapters) hold few of the bytes and feed gates, where the coarser codes cost accuracy.
 const MIN_QUANTIZED_SIDE: usize = 512;
 

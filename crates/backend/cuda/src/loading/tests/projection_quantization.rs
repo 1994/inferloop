@@ -7,7 +7,7 @@ fn only_large_floating_point_projections_change_encoding() {
     let float = WeightEncoding::Float;
     assert!(fp8.reencodes(float, &[8192, 2048]));
     assert!(fp8.reencodes(float, &[2048, 512]));
-    // Hyper-connection mixes and routers drive gates.
+    // Residual-stream mixes and routers drive gates.
     assert!(!fp8.reencodes(float, &[256, 8192]));
     assert!(!fp8.reencodes(float, &[8192, 256]));
     assert!(!fp8.reencodes(float, &[]));
