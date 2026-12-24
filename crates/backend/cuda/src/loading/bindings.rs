@@ -3,6 +3,7 @@ use super::head_padding::{HeadPadding, Pad, rotary_frequencies};
 use super::kv_scales;
 use super::phase::{self, LoadProgress};
 use super::staging::{WeightStager, drain_on_err, visit_source_bytes};
+use super::weights::STAGING;
 use super::{Draft, LoadOptions, ProjectionQuantization, floats};
 use crate::constants::E2M1_MAX;
 use crate::constants::FUSED_VERIFY_LANES;
@@ -397,7 +398,10 @@ fn bind_projection_tensor(
     pad: Option<&Pad>,
     is_tied_embedding: bool,
 ) -> Result<()> {
+    // The embedding lookup reads a tied head's own rows, so that table keeps its encoding.
     let reencoded = pad.is_none()
+        && !is_tied_embedding
+        && source.data().bytes <= STAGING
         && targets
             .projections
             .reencodes(source.encoding(), &source.shape());

@@ -23,7 +23,7 @@ use infer_models::{
 
 /// Host-copy limit for one weight that must be materialized on the host (gathered or GGUF views,
 /// float conversion). Contiguous tensors streamed from the file mapping are not bounded by it.
-const STAGING: u64 = 2 * 1024 * 1024 * 1024;
+pub(super) const STAGING: u64 = 2 * 1024 * 1024 * 1024;
 /// Decoded BF16 byte budget for one NVFP4 projection falling back to host decoding.
 const NVFP4_DECODE_BUDGET: usize = GIB;
 
