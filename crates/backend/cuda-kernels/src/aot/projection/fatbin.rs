@@ -37,7 +37,7 @@ const PROJECTION_FP8_FATBIN: &[u8] =
 const PROJECTION_FP4_FATBIN: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/projection-fp4.fatbin"));
 
-const DENSE_ENTRIES: [&str; 34] = [
+const DENSE_ENTRIES: [&str; 35] = [
     "proj_pack_row",
     "proj_unpack_row",
     "proj_pack_three",
