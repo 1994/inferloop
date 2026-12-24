@@ -690,6 +690,9 @@ impl SlotPool {
             })
             .transpose()?
             .unwrap_or(0);
+        let lanes = lanes
+            .checked_add(attention_decode::sparse_scratch_bytes(graph, verify, profile)? as u64)
+            .ok_or_else(|| Error::invalid("pool attention bytes overflow"))?;
         if verify < 2 {
             return Ok(lanes);
         }

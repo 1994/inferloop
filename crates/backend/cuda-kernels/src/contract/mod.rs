@@ -89,6 +89,7 @@ pub use recording::{Foreign, Recording};
 pub use stream_residual::{
     QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM, QSA_MAX_SPLITS, QSA_MAX_TOP_BLOCKS, QSA_RAW_RING_SLOTS,
     SparseAttentionBuffers, SparseAttentionPlan, SparseQsaScratch, StreamResidualOps, StreamShape,
+    qsa_partial_rows, qsa_splits,
 };
 pub use target::Arch;
 pub use vision::{Gelu, Pack, PositionTaps, Vision, VisionDense, VisionNorm, VisionRope};

@@ -1,7 +1,7 @@
 //! Capture-time split-KV planning and reusable scratch, independent of model identity.
 
-use crate::constants::KV_BLOCK_TOKENS;
-use crate::device::CudaDevice;
+use crate::constants::{F32_BYTES, KV_BLOCK_TOKENS};
+use crate::device::{CudaDevice, DeviceProfile};
 use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::resident::attention_lowering::Prepared;
 use crate::resident::buffers::buffer;
@@ -26,8 +26,8 @@ use infer_cuda_kernels::contract::catalog::{
 };
 use infer_cuda_kernels::contract::{
     Attention, DecodeBf16Buffers, DecodeBuffers, DecodePlan, Partials as ContractPartials,
-    QSA_MAX_SPLITS, Recording, SparseQsaScratch, SplitDecodePlan, VerifyDecodeBf16Buffers,
-    VerifyDecodeBuffers,
+    Recording, SparseQsaScratch, SplitDecodePlan, VerifyDecodeBf16Buffers, VerifyDecodeBuffers,
+    qsa_partial_rows,
 };
 use infer_ir::{DataflowGraph, TensorOp};
 use std::collections::BTreeMap;
@@ -76,43 +76,71 @@ struct SparseQsaAlloc {
     partial_out: Allocation<f32>,
     partial_lse: Allocation<f32>,
     topk_tokens: usize,
-    max_splits: usize,
     query_heads: usize,
 }
 
-impl SparseQsaAlloc {
-    fn new(
-        device: &CudaDevice,
-        rows: usize,
-        query_heads: usize,
-        topk_tokens: usize,
-    ) -> Result<Self> {
-        let runtime = device.runtime();
+/// Element counts of one [`SparseQsaAlloc`].
+struct SparseQsaExtents {
+    queries: usize,
+    indices: usize,
+    partial_heads: usize,
+    partials: usize,
+}
+
+impl SparseQsaExtents {
+    fn new(rows: usize, spec: SparseSpec, multiprocessors: usize) -> Result<Self> {
+        let query_heads = spec.qsa_query_heads;
+        let topk_tokens = spec.qsa_topk_tokens;
         let head_dim = catalog::HEAD_DIM_256;
-        let max_splits = QSA_MAX_SPLITS;
         let q_elems = rows
             .checked_mul(query_heads)
             .and_then(|n| n.checked_mul(head_dim))
             .ok_or_else(|| Error::invalid("QSA Q scratch overflow"))?;
-        let idx_elems = rows
-            .checked_mul(topk_tokens + 1)
+        let idx_elems = topk_tokens
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(rows))
             .ok_or_else(|| Error::invalid("QSA indices scratch overflow"))?;
-        let partial_heads = max_splits
-            .checked_mul(rows)
-            .and_then(|n| n.checked_mul(query_heads))
+        let partial_heads = qsa_partial_rows(multiprocessors, rows, spec.qsa_kv_heads)
+            .checked_mul(query_heads)
             .ok_or_else(|| Error::invalid("QSA partial LSE scratch overflow"))?;
-        let partial_elems = partial_heads
+        let partials = partial_heads
             .checked_mul(head_dim)
             .ok_or_else(|| Error::invalid("QSA partial out scratch overflow"))?;
         Ok(Self {
-            q_bf16: runtime.zeros(q_elems)?,
-            indices: runtime.zeros(idx_elems)?,
+            queries: q_elems,
+            indices: idx_elems,
+            partial_heads,
+            partials,
+        })
+    }
+
+    /// Device bytes of the allocation, whose request table holds one word per row, or `None` on
+    /// overflow.
+    fn bytes(&self, rows: usize) -> Option<usize> {
+        let queries = self.queries.checked_mul(size_of::<bf16>())?;
+        let words = self
+            .indices
+            .checked_add(rows)?
+            .checked_add(self.partials)?
+            .checked_add(self.partial_heads)?;
+        words.checked_mul(F32_BYTES)?.checked_add(queries)
+    }
+}
+
+impl SparseQsaAlloc {
+    fn new(device: &CudaDevice, rows: usize, spec: SparseSpec) -> Result<Self> {
+        let runtime = device.runtime();
+        let multiprocessors = usize::try_from(device.profile()?.multiprocessors)
+            .map_err(|_| Error::invalid("CUDA multiprocessor count"))?;
+        let extents = SparseQsaExtents::new(rows, spec, multiprocessors)?;
+        Ok(Self {
+            q_bf16: runtime.zeros(extents.queries)?,
+            indices: runtime.zeros(extents.indices)?,
             token_to_req: runtime.zeros(rows)?,
-            partial_out: runtime.zeros(partial_elems)?,
-            partial_lse: runtime.zeros(partial_heads)?,
-            topk_tokens,
-            max_splits,
-            query_heads,
+            partial_out: runtime.zeros(extents.partials)?,
+            partial_lse: runtime.zeros(extents.partial_heads)?,
+            topk_tokens: spec.qsa_topk_tokens,
+            query_heads: spec.qsa_query_heads,
         })
     }
 
@@ -124,7 +152,6 @@ impl SparseQsaAlloc {
             partial_out: buffer(&self.partial_out)?,
             partial_lse: buffer(&self.partial_lse)?,
             topk_tokens: self.topk_tokens,
-            max_splits: self.max_splits,
         })
     }
 }
@@ -133,6 +160,8 @@ impl SparseQsaAlloc {
 struct SparseSpec {
     top_blocks: usize,
     qsa_query_heads: usize,
+    /// Fewest KV heads of a Tensor-Core node, whose launches split the KV most.
+    qsa_kv_heads: usize,
     qsa_topk_tokens: usize,
 }
 
@@ -154,12 +183,7 @@ impl SparseScratch {
         let qsa_enabled = spec.qsa_query_heads > 0
             && SPARSE_ATTENTION_FLASHINFER_QSA.runs_on(&device.cell_target());
         let qsa = if qsa_enabled {
-            Some(SparseQsaAlloc::new(
-                device,
-                rows,
-                spec.qsa_query_heads,
-                spec.qsa_topk_tokens,
-            )?)
+            Some(SparseQsaAlloc::new(device, rows, spec)?)
         } else {
             None
         };
@@ -177,10 +201,12 @@ impl SparseScratch {
 fn max_sparse_spec(graph: &DataflowGraph) -> Option<SparseSpec> {
     let mut top_blocks = 0usize;
     let mut qsa_query_heads = 0usize;
+    let mut qsa_kv_heads = usize::MAX;
     let mut qsa_topk_tokens = 0usize;
     for node in &graph.nodes {
         let TensorOp::Attention {
             query_heads,
+            kv_heads,
             head_dim,
             sparse: Some(sparse),
             ..
@@ -193,14 +219,47 @@ fn max_sparse_spec(graph: &DataflowGraph) -> Option<SparseSpec> {
         top_blocks = top_blocks.max(node_top);
         if head_dim == catalog::HEAD_DIM_256 && node_top > 0 {
             qsa_query_heads = qsa_query_heads.max(query_heads);
-            qsa_topk_tokens = qsa_topk_tokens.max(node_top * compress + compress);
+            qsa_kv_heads = qsa_kv_heads.min(kv_heads);
+            qsa_topk_tokens =
+                qsa_topk_tokens.max(node_top.saturating_mul(compress).saturating_add(compress));
         }
     }
     (top_blocks > 0).then_some(SparseSpec {
         top_blocks,
         qsa_query_heads,
+        qsa_kv_heads,
         qsa_topk_tokens,
     })
+}
+
+/// Device bytes of the sparse attention scratch of `graph` over `rows` concurrent rows, zero
+/// without a sparse node. Counts the `FlashInfer` partials whether or not the device runs them.
+/// # Errors
+/// Reports size overflow.
+pub fn sparse_scratch_bytes(
+    graph: &DataflowGraph,
+    rows: usize,
+    profile: &DeviceProfile,
+) -> Result<usize> {
+    let Some(spec) = max_sparse_spec(graph) else {
+        return Ok(0);
+    };
+    let rows = rows.max(1);
+    let selection = spec
+        .top_blocks
+        .checked_add(1)
+        .and_then(|words| words.checked_mul(rows))
+        .and_then(|words| words.checked_mul(size_of::<i32>()))
+        .ok_or_else(|| Error::invalid("sparse attention scratch overflow"))?;
+    if spec.qsa_query_heads == 0 {
+        return Ok(selection);
+    }
+    let multiprocessors = usize::try_from(profile.multiprocessors)
+        .map_err(|_| Error::invalid("CUDA multiprocessor count"))?;
+    SparseQsaExtents::new(rows, spec, multiprocessors)?
+        .bytes(rows)
+        .and_then(|bytes| bytes.checked_add(selection))
+        .ok_or_else(|| Error::invalid("sparse attention scratch overflow"))
 }
 
 pub struct Workspace {

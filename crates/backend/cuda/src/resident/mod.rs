@@ -5,6 +5,7 @@ pub use batch::BatchOutput;
 pub(crate) use batch::{BatchReadout, LaneReadout};
 mod attention;
 mod attention_decode;
+pub(crate) use attention_decode::sparse_scratch_bytes;
 pub(crate) mod attention_lanes;
 pub(crate) mod attention_mma;
 pub(crate) mod attention_oxide;

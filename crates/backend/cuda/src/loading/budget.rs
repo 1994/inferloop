@@ -21,6 +21,7 @@ use crate::resident::readout::prompt_logits;
 use crate::resident::recurrent_prefill::required_bytes as recurrent_prefill_required_bytes;
 use crate::resident::slot_batch::SlotPool;
 use crate::resident::slot_batch::narrow_widths;
+use crate::resident::sparse_scratch_bytes;
 use crate::resident::spec_profile;
 use crate::{
     device::DeviceProfile,
@@ -1145,6 +1146,10 @@ pub(super) fn program_price(
     let max_prompt = geometry.prompts.into_iter().max().unwrap_or(0);
     let scratch = attention_scratch(graph, weights, &profile.architecture, max_prompt)?;
     bytes = add(bytes, scratch.fixed_bytes)?;
+    bytes = add(
+        bytes,
+        sparse_scratch_bytes(graph, max_prompt, profile)? as u64,
+    )?;
     per_token = add(per_token, scratch.per_token_bytes)?;
     // Activations live in a reuse arena sized by the peak live set, not by the sum of every
     // tensor in the graph; charge what the arena will actually allocate. Prompt arenas and the

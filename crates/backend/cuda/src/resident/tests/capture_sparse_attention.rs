@@ -461,7 +461,6 @@ impl QsaScratchAlloc {
             partial_out: buffer(&self.partial_out)?,
             partial_lse: buffer(&self.partial_lse)?,
             topk_tokens: FI_TOPK_TOKENS,
-            max_splits: QSA_MAX_SPLITS,
         })
     }
 }
