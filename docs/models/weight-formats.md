@@ -63,7 +63,7 @@ safetensors 的 NVFP4 专家（modelopt）是否还按 NVFP4 激活校准，由 
 
 ### 加载时改用 FP8
 
-`--quantize-projections fp8`（CUDA）把 checkpoint 以浮点保存、且较短边不小于 512 的投影在加载时重新编码为按输出通道缩放的 FP8，输入逐 token 量化。它会改变数值，换来更少的权重读取与 FP8 张量核，默认 `off`，由部署者选择。checkpoint 已经量化的权重不受影响；超连接混合、路由器等窄投影保持原样，它们字节占比小而驱动门控，对粗码最敏感。规则只有一处：`loading::ProjectionQuantization`。
+`--quantize-projections fp8`（CUDA）把 checkpoint 以浮点保存、且较短边不小于 512 的投影在加载时重新编码为按输出通道缩放的 FP8，输入逐 token 量化。它会改变数值，换来更少的权重读取与 FP8 张量核，默认 `off`，由部署者选择。checkpoint 已经量化的权重、与词表共享的输出头、按 head 宽度补齐的投影和超过主机暂存上限（2 GiB）的单个权重保持原样，编码器模型拒绝这个选项；加载前的容量检查仍按 checkpoint 自身的字节数计算；超连接混合、路由器等窄投影保持原样，它们字节占比小而驱动门控，对粗码最敏感。规则只有一处：`loading::ProjectionQuantization`。
 
 ## 17.4 MLX
 
