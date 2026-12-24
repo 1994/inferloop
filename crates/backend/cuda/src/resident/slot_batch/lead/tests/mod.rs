@@ -43,14 +43,21 @@ fn the_lead_ends_at_the_first_reader_of_the_rows() -> Result<()> {
 }
 
 #[test]
-fn a_graph_without_rows_or_layers_before_them_stays_whole() -> Result<()> {
+fn a_graph_without_one_source_of_rows_or_layers_before_them_stays_whole() -> Result<()> {
     let without = graph(&[(TensorOp::Embedding, &[1], 2), (TensorOp::Silu, &[2], 4)])?;
     let at_once = graph(&[
         (TensorOp::Embedding, &[1], 2),
         (ROWS, &[], 3),
         (TensorOp::Add, &[2, 3], 4),
     ])?;
+    let twice = graph(&[
+        (ROWS, &[], 2),
+        (ROWS, &[], 3),
+        (TensorOp::Silu, &[1], 4),
+        (TensorOp::Add, &[4, 2], 5),
+    ])?;
     assert_eq!(lead_nodes(&without), None);
+    assert_eq!(lead_nodes(&twice), None);
     assert_eq!(lead_nodes(&at_once), None);
     Ok(())
 }

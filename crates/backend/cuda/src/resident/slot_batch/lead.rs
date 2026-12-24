@@ -5,10 +5,15 @@
 use infer_ir::{DataflowGraph, FusedRun, TensorOp};
 
 /// Nodes at the front of `graph` that do not depend on its n-gram embedding rows, counting the
-/// embedding node itself; `None` when the graph has no such rows, reads them at once, or fuses
-/// across the first reader.
+/// embedding node itself; `None` when the graph has no single node that provides such rows, reads
+/// them at once, or fuses across the first reader.
 pub(super) fn lead_nodes(graph: &DataflowGraph) -> Option<usize> {
-    let embed = graph.nodes.iter().position(|node| is_embedding(&node.op))?;
+    let mut embeddings = (0..)
+        .zip(&graph.nodes)
+        .filter(|(_, node)| is_embedding(&node.op));
+    let (Some((embed, _)), None) = (embeddings.next(), embeddings.next()) else {
+        return None;
+    };
     let rows = &graph.nodes[embed].outputs;
     let reader = graph
         .nodes

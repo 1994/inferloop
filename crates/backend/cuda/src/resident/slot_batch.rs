@@ -2641,18 +2641,42 @@ impl SlotPool {
     ) -> Result<()> {
         self.wait_pending_commits(device)?;
         let limits = (self.capacity, self.vocabulary);
+        self.on_verify_graph(busy_slots(lanes), |graph| {
+            graph.begin(device, lanes, limits)
+        })
+    }
+
+    /// Finish a round [`Self::begin_verify`] started whose embedding rows never arrived. Folding
+    /// the recurrent records spans every layer, so the slots outside the round need the rest of
+    /// the layers to run; the round's own sequences are lost.
+    /// # Errors
+    /// Fails as launches do.
+    pub(crate) fn abandon_verify(
+        &mut self,
+        device: &CudaDevice,
+        lanes: &[SlotVerifyLane],
+    ) -> Result<()> {
+        self.on_verify_graph(busy_slots(lanes), |graph| graph.abandon(device))
+    }
+
+    /// Run `step` on the narrowest graph covering `busy` slots, keeping the full graph's cursors
+    /// the timeline of record.
+    fn on_verify_graph(
+        &mut self,
+        busy: usize,
+        step: impl FnOnce(&mut SlotVerifyGraph) -> Result<()>,
+    ) -> Result<()> {
         let full = self
             .verify
             .as_mut()
             .ok_or_else(|| Error::invalid("slot pool has no verify graph"))?;
-        let busy = busy_slots(lanes);
-        match self.narrow.iter_mut().find(|graph| graph.slots >= busy) {
-            Some(graph) => {
-                graph.sync_from(full);
-                graph.begin(device, lanes, limits)
-            }
-            None => full.begin(device, lanes, limits),
-        }
+        let Some(graph) = self.narrow.iter_mut().find(|graph| graph.slots >= busy) else {
+            return step(full);
+        };
+        graph.sync_from(full);
+        let result = step(graph);
+        full.sync_from(graph);
+        result
     }
 
     pub(crate) async fn run_verify_readout_async(

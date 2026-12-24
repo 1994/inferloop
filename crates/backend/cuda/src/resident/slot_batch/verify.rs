@@ -1225,7 +1225,8 @@ impl SlotVerifyGraph {
     }
 
     /// Start a round over `lanes`: the device works on the layers that need no n-gram embedding
-    /// rows, while the caller uploads those rows. Running the same lanes finishes the round.
+    /// rows, while the caller uploads those rows. Running the same lanes finishes the round. A
+    /// target that reads no such rows starts when it runs.
     /// # Errors
     /// Rejects the lanes a run rejects and fails as uploads and launches do.
     pub(in crate::resident) fn begin(
@@ -1234,11 +1235,23 @@ impl SlotVerifyGraph {
         lanes: &[SlotVerifyLane],
         (capacity, vocabulary): (usize, usize),
     ) -> Result<()> {
-        let per_lane = verify_lanes(lanes, &self.cursors, self.verify, capacity, vocabulary)?;
         self.begun = None;
+        if self.lead.is_none() {
+            return Ok(());
+        }
+        let per_lane = verify_lanes(lanes, &self.cursors, self.verify, capacity, vocabulary)?;
         self.launch_lead(device, &per_lane)?;
         self.begun = Some(per_lane);
         Ok(())
+    }
+
+    /// Launch the rest of a round that [`Self::begin`] started, without reading it.
+    /// # Errors
+    /// Returns the driver error when the launch cannot be enqueued.
+    pub(in crate::resident) fn abandon(&mut self, device: &CudaDevice) -> Result<()> {
+        self.begun
+            .take()
+            .map_or(Ok(()), |_| device.runtime().submit(&self.graph))
     }
 
     /// Upload the round's inputs and launch the lead graph, when there is one.

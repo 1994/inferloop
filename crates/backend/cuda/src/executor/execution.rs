@@ -1925,9 +1925,6 @@ async fn slot_speculate(
     };
     let any_proposed = candidates.iter().any(|chain| chain.len() > 1);
     let lanes = prepare_verify_lanes(loaded, states, tasks, participants, &candidates)?;
-    // The device starts on the layers before the n-gram rows while the host looks the rows up.
-    pool.begin_verify(device, &lanes)?;
-    stage_verify_rows(loaded, states, tasks, participants, &candidates, width)?;
     let plain_greedy = participants
         .iter()
         .all(|&(index, _)| tasks[index].plain_greedy);
@@ -1936,6 +1933,12 @@ async fn slot_speculate(
     } else {
         sample_rows::verify(states, tasks, participants, &candidates, width)?
     };
+    // The device starts on the layers before the n-gram rows while the host looks the rows up.
+    pool.begin_verify(device, &lanes)?;
+    if let Err(error) = stage_verify_rows(loaded, states, tasks, participants, &candidates, width) {
+        pool.abandon_verify(device, &lanes)?;
+        return Err(error);
+    }
     let verify_readout = match (plain_greedy, sample_rows.as_deref()) {
         (true, _) => LaneReadout::PlainGreedy,
         (false, Some(rows)) => LaneReadout::Sample(rows),
