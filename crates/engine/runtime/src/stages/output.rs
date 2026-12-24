@@ -27,7 +27,7 @@ pub struct OutputAcknowledgement {
     pub elapsed_us: u64,
 }
 /// Decided tokens a step may carry: the sampled token plus any accepted speculative prefix.
-pub const DECIDED_TOKEN_CAPACITY: usize = 16;
+pub const DECIDED_TOKEN_CAPACITY: usize = 32;
 
 /// Tokens decided by one step, held inline.
 ///

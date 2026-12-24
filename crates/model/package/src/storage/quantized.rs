@@ -17,7 +17,9 @@ mod hyper_connection;
 mod mlx;
 mod modelopt;
 mod ple;
+mod solospec;
 pub use draft::{DFlash2Package, FeatureLowering};
+pub use solospec::{SoloSpecLoraPair, SoloSpecPackage};
 
 /// Values sharing one E4M3 block scale in an NVFP4 weight.
 const NVFP4_GROUP_SIZE: usize = 16;
@@ -299,6 +301,8 @@ pub struct QuantizedPackage {
     pub mtp: BTreeMap<String, DeviceWeight>,
     /// Attached `DFlash2` draft, bound against this target by [`Self::attach_draft`].
     pub dflash2: Option<DFlash2Package>,
+    /// Attached `SoloSpec` two-pass `LoRA` adapter and optional `LiteTree` scorer head.
+    pub solospec: Option<SoloSpecPackage>,
     /// Host-resident per-layer n-gram embedding table (Engram / PLE), kept memory-mapped on the host.
     pub ple_table: Option<PleHostTable>,
     /// KV storage declared by the checkpoint, separate from weight encoding.
@@ -464,6 +468,7 @@ impl QuantizedPackage {
             weights: BTreeMap::new(),
             mtp: BTreeMap::new(),
             dflash2: None,
+            solospec: None,
             ple_table: None,
             kv_cache_dtype: declared_kv_dtype(&value["quantization_config"]["kv_cache_scheme"])?,
             checkpoint_dtype: checkpoint_dtype(&value),
@@ -505,6 +510,7 @@ impl QuantizedPackage {
             weights: BTreeMap::new(),
             mtp: BTreeMap::new(),
             dflash2: None,
+            solospec: None,
             ple_table: None,
             kv_cache_dtype: None,
             checkpoint_dtype: checkpoint_dtype(value),
@@ -555,6 +561,7 @@ impl QuantizedPackage {
             weights: BTreeMap::new(),
             mtp: BTreeMap::new(),
             dflash2: None,
+            solospec: None,
             ple_table: None,
             // A GGUF file stores no KV encoding; half precision is the GGML runtimes' default.
             kv_cache_dtype: Some(TensorDtype::F16),
