@@ -419,29 +419,6 @@ fn stacked_verify_matches_scalar_reference() {
             bf16_io: true,
             encoding: KvCacheEncoding::Bf16,
         },
-        // Plain batched decode: one lane per sequence, over NVFP4 and FP8 caches.
-        Case {
-            heads: 24,
-            kv_heads: 4,
-            dim: 256,
-            group: 1,
-            bases: &[400, -1, 0, 33],
-            window: 0,
-            parts: 8,
-            bf16_io: false,
-            encoding: KvCacheEncoding::NvFp4,
-        },
-        Case {
-            heads: 8,
-            kv_heads: 2,
-            dim: 256,
-            group: 1,
-            bases: &[17, 260],
-            window: 100,
-            parts: 4,
-            bf16_io: true,
-            encoding: KvCacheEncoding::Fp8E4m3,
-        },
         // A full 96-row CTA at d256 (e.g., 16-wide verification x 6 query heads/KV head).
         Case {
             heads: 24,
@@ -499,6 +476,42 @@ fn stacked_verify_matches_scalar_reference() {
             window: 70,
             parts: 4,
             bf16_io: false,
+            encoding: KvCacheEncoding::Fp8E4m3,
+        },
+    ];
+    for case in &cases {
+        let (fixture, stored) = case.fixture();
+        let got = case.run(&device, &fixture, stored);
+        case.check(&fixture, &got);
+    }
+}
+
+/// Plain batched decode: one lane per sequence, over the narrow caches.
+#[test]
+#[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
+fn stacked_decode_matches_scalar_reference() {
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let cases = [
+        Case {
+            heads: 24,
+            kv_heads: 4,
+            dim: 256,
+            group: 1,
+            bases: &[400, -1, 0, 33],
+            window: 0,
+            parts: 8,
+            bf16_io: false,
+            encoding: KvCacheEncoding::NvFp4,
+        },
+        Case {
+            heads: 8,
+            kv_heads: 2,
+            dim: 256,
+            group: 1,
+            bases: &[17, 260],
+            window: 100,
+            parts: 4,
+            bf16_io: true,
             encoding: KvCacheEncoding::Fp8E4m3,
         },
     ];
