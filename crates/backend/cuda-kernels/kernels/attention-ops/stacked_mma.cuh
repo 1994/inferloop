@@ -109,9 +109,9 @@ template <int DIM, int FMT>
 struct NarrowWords {
     static constexpr int VALUES = FMT == FMT_NVFP4 && DIM >= 256 ? 32 : 16;
     static constexpr int CHUNKS = VALUES / STACKED_CHUNK;
-    // Loads a thread keeps in flight per cache. A second one
-    // spills NVFP4 at d128, whose entries are held to 128 registers.
-    static constexpr int IN_FLIGHT = FMT == FMT_NVFP4 && DIM < 256 ? 1 : 2;
+    // Loads a thread keeps in flight per cache. The d128 entries are held to 128 registers, where a
+    // second one spills.
+    static constexpr int IN_FLIGHT = DIM >= 256 ? 2 : 1;
     uint32_t codes[4];
     uint32_t scales;
 
