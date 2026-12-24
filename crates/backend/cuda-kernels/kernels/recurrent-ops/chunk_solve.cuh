@@ -72,17 +72,20 @@ struct SliceLoads {
     }
 };
 
-// Replace `m.a` by the strict lower triangles of `L^-1 diag(b)` and `L^-1 diag(b * exp_g)`. The
-// diagonals stay outside: they are the gates themselves, applied in F32 by `solve_apply`.
-__device__ __forceinline__ void solve_invert(
-    SolveMatrix& m, SolveWork& work, const float* b, const float* exp_g, int c_len, int tid) {
+inline constexpr int SOLVE_LEAF = 16;
+
+// Fill `work.column[c][i]`, `c <= i < c_len`, with the inverse of `I + m.a`. The 16-wide diagonal
+// blocks are solved side by side, then `X21 = -X22 * (L21 * X11)` joins neighbours twice, so the
+// longest dependent chain is about a third of a column-by-column solve of 64 rows.
+__device__ __forceinline__ void invert_unit_lower(
+    const SolveMatrix& m, SolveWork& work, int c_len, int tid) {
     if (tid < c_len) {
         float* x = work.column[tid];
         x[tid] = 1.0f;
-        for (int i = tid + 1; i < c_len; ++i) {
+        const int end = min((tid / SOLVE_LEAF + 1) * SOLVE_LEAF, c_len);
+        for (int i = tid + 1; i < end; ++i) {
             const float* row = &m.a[i * (i - 1) / 2];
             float sum = 0.0f;
-            #pragma unroll 8
             for (int j = tid; j < i; ++j) {
                 sum -= row[j] * x[j];
             }
@@ -90,6 +93,47 @@ __device__ __forceinline__ void solve_invert(
         }
     }
     __syncthreads();
+    #pragma unroll
+    for (int half = SOLVE_LEAF; half < MAX_CHUNK; half *= 2) {
+        const int entries = MAX_CHUNK / 2 * half;
+        // `L21 * X11` waits in the unused upper triangle, one row of it per column of `work`.
+        for (int idx = tid; idx < entries; idx += CHUNK_PREPARE_THREADS) {
+            const int base = idx / (half * half) * 2 * half;
+            const int i = base + half + idx / half % half;
+            const int c = base + idx % half;
+            if (i < c_len) {
+                const float* row = &m.a[i * (i - 1) / 2];
+                float sum = 0.0f;
+                #pragma unroll 4
+                for (int k = c; k < base + half; ++k) {
+                    sum += row[k] * work.column[c][k];
+                }
+                work.column[i][c] = sum;
+            }
+        }
+        __syncthreads();
+        for (int idx = tid; idx < entries; idx += CHUNK_PREPARE_THREADS) {
+            const int base = idx / (half * half) * 2 * half;
+            const int i = base + half + idx / half % half;
+            const int c = base + idx % half;
+            if (i < c_len) {
+                float sum = 0.0f;
+                #pragma unroll 4
+                for (int k = base + half; k <= i; ++k) {
+                    sum -= work.column[k][i] * work.column[k][c];
+                }
+                work.column[c][i] = sum;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Replace `m.a` by the strict lower triangles of `L^-1 diag(b)` and `L^-1 diag(b * exp_g)`. The
+// diagonals stay outside: they are the gates themselves, applied in F32 by `solve_apply`.
+__device__ __forceinline__ void solve_invert(
+    SolveMatrix& m, SolveWork& work, const float* b, const float* exp_g, int c_len, int tid) {
+    invert_unit_lower(m, work, c_len, tid);
     const int side = tid / MAX_CHUNK;
     const int c = tid % MAX_CHUNK;
     const float gate = c < c_len ? (side == 0 ? b[c] : b[c] * exp_g[c]) : 0.0f;
@@ -135,13 +179,14 @@ __device__ __forceinline__ void solve_apply(
         }
         #pragma unroll
         for (int n = 0; n < SOLVE_SLICE / 8; ++n) {
-            #pragma unroll
-            for (int pair = 0; pair < 2; ++pair) {
-                const int col = n * 8 + (lane & 3) * 2 + pair;
-                if (d_beg + col < dim) {
-                    const float own = gate[r] * bf16_load(rows[r], col);
-                    bf16_store(out, static_cast<int64_t>(r) * dim + d_beg + col, acc[n][half * 2 + pair] + own);
-                }
+            const int col = n * 8 + (lane & 3) * 2;
+            if (d_beg + col < dim) {
+                const float2 own = __bfloat1622float2(
+                    *reinterpret_cast<const __nv_bfloat162*>(&rows[r][col]));
+                store_bf16x2(
+                    &out[static_cast<int64_t>(r) * dim + d_beg + col],
+                    acc[n][half * 2] + gate[r] * own.x,
+                    acc[n][half * 2 + 1] + gate[r] * own.y);
             }
         }
     }
