@@ -107,6 +107,7 @@ __global__ void qsa_update_kpool(
     if (first >= count) {
         return;
     }
+    k_raw_in = infer_cuda::prompt_chunk_rows(k_raw_in, metadata, idx_dim);
     const int base_off = base + offset;
     const int start_pos = base_off + first;
     const int end_pos = base_off + count;
@@ -152,7 +153,7 @@ __global__ void qsa_score_topk(
     int idx_dim,
     int compress,
     int top_blocks,
-    int kv_block) {
+    int kv_block, int table_stride) {
     await_predecessor();
     const int row = static_cast<int>(blockIdx.x);
     if (row >= rows) {
@@ -162,7 +163,7 @@ __global__ void qsa_score_topk(
     const int warp = tid / WARP;
     const int lane = tid % WARP;
     const int num_warps = static_cast<int>(blockDim.x) / WARP;
-    const int pos = qsa_row_position(metadata, rule, row);
+    const int pos = qsa_row_state(metadata, rule, row, table_stride, table);
     if (pos < 0) {
         if (tid == 0) {
             selected_counts[row] = 0;

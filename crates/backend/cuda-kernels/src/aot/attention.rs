@@ -3,6 +3,7 @@
 use super::core_module::{
     CoreEntries, FatbinPart, ModuleCache, idx, load_cached_bundle, record_3d, u32_of,
 };
+use super::ple::PROMPT_CHUNK_FIELDS;
 use super::runtime::Argument;
 use crate::contract::attention::{
     AppendBf16Buffers, AppendBuffers, Attention, DecodeBf16Buffers, DecodeBuffers, DecodePlan,
@@ -959,6 +960,9 @@ impl Attention for FatbinAttention {
         let _ = buffers
             .values
             .require("append prefill values", plan.lanes * kv_heads * dim)?;
+        let _ = buffers
+            .metadata
+            .require("append prefill metadata", PROMPT_CHUNK_FIELDS)?;
         let (keys_arg, values_arg, fmt, capacity) = retain_kv(recording, buffers.cache)?;
         recording.retain(buffers.keys);
         recording.retain(buffers.values);
@@ -1009,6 +1013,9 @@ impl Attention for FatbinAttention {
         let _ = buffers
             .values
             .require("append bf16 prefill values", plan.lanes * kv_heads * dim)?;
+        let _ = buffers
+            .metadata
+            .require("append bf16 prefill metadata", PROMPT_CHUNK_FIELDS)?;
         let (keys_arg, values_arg, fmt, capacity) = retain_kv(recording, buffers.cache)?;
         recording.retain(buffers.keys);
         recording.retain(buffers.values);

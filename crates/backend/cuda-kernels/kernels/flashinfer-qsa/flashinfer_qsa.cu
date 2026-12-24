@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <type_traits>
 
+#include "common/prompt_chunk.cuh"
 #include <flashinfer/attention/qsa_sparse_paged.cuh>
 
 namespace {
@@ -29,12 +30,19 @@ static_assert(offsetof(qsa::Params, num_splits) == 236);
 
 // Rule-0 metadata holds one record per row; the row's position sits in field 2 (as in the SIMT
 // QSA kernels). Rule-1 metadata is one `[base, count, offset, _]` record for contiguous rows.
+// Rule 2 packs two sequences: two such records, and one block table per sequence.
 constexpr int QSA_METADATA_FIELDS = 4;
 constexpr int QSA_POSITION_FIELD = 2;
+constexpr int QSA_RULE_PAIR = 2;
 
 __device__ __forceinline__ int qsa_row_pos(const int* metadata, int rule, int row) {
-    return (rule == 0) ? metadata[row * QSA_METADATA_FIELDS + QSA_POSITION_FIELD]
-                       : (metadata[0] + metadata[2] + row);
+    if (rule == 0) {
+        return metadata[row * QSA_METADATA_FIELDS + QSA_POSITION_FIELD];
+    }
+    if (rule == QSA_RULE_PAIR) {
+        return infer_cuda::prompt_pair_row(metadata, row).position;
+    }
+    return row < metadata[1] ? metadata[0] + metadata[2] + row : -1;
 }
 
 }  // namespace
@@ -68,7 +76,8 @@ __global__ void fi_qsa_prepare_input(
     }
     const int tid = static_cast<int>(threadIdx.x);
     if (tid == 0) {
-        token_to_req[row] = 0;
+        token_to_req[row] =
+            rule == QSA_RULE_PAIR ? infer_cuda::prompt_pair_row(metadata, row).part : 0;
     }
     const int row_q_elems = query_heads * head_dim;
     const float* q_src = q_f32 + static_cast<int64_t>(row) * row_q_elems;
@@ -79,7 +88,7 @@ __global__ void fi_qsa_prepare_input(
 
     int32_t* dst_idx = indices + static_cast<int64_t>(row) * (topk_tokens + 1);
     const int pos = qsa_row_pos(metadata, rule, row);
-    if (pos < 0 || (rule != 0 && row >= metadata[1])) {
+    if (pos < 0) {
         if (tid == 0) {
             dst_idx[topk_tokens] = 0;
         }
@@ -136,7 +145,7 @@ __global__ void fi_qsa_merge_f32(
     const int64_t row_head = static_cast<int64_t>(row) * num_qo_heads + head;
     float* dst = out + row_head * qsa::kHeadDim;
     const int pos = qsa_row_pos(metadata, rule, row);
-    if (pos < 0 || (rule != 0 && row >= metadata[1])) {
+    if (pos < 0) {
         dst[tid] = 0.0f;
         return;
     }

@@ -12,13 +12,14 @@ use crate::contract::kernels::{
 use crate::contract::plan::PoolDeltaPlan;
 use crate::contract::recording::Recording;
 use crate::contract::stream_residual::{
-    QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM, QSA_MAX_TOP_BLOCKS, QSA_RAW_RING_SLOTS, ScatterNormBuffers,
-    SparseAttentionBuffers, SparseAttentionPlan, SparseQsaScratch, StreamResidualOps, StreamShape,
-    qsa_splits,
+    QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM, QSA_MAX_TOP_BLOCKS, QSA_METADATA_FIELDS, QSA_PAIR_RULE,
+    QSA_RAW_RING_SLOTS, ScatterNormBuffers, SparseAttentionBuffers, SparseAttentionPlan,
+    SparseQsaScratch, StreamResidualOps, StreamShape, qsa_splits,
 };
 use infer_core::{Error, Result};
 use std::collections::BTreeMap;
 use std::f32::consts::LOG2_E;
+use std::iter::once;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Multi-architecture CUDA fatbin (`SM_75+` native SASS cubins + PTX fallback) built from
@@ -811,7 +812,7 @@ fn validate_qsa_plan(
         && plan.top_blocks > 0
         && plan.top_blocks <= QSA_MAX_TOP_BLOCKS
         && plan.rotary_dim <= plan.idx_dim
-        && plan.rule <= 1;
+        && plan.rule <= QSA_PAIR_RULE;
     if !valid_dims {
         return Err(Error::unsupported("unsupported sparse attention geometry"));
     }
@@ -826,8 +827,22 @@ fn validate_qsa_plan(
         || buffers.selected_counts.len() < plan.rows
         || buffers.metadata.len() < SparseAttentionBuffers::metadata_len(&plan)
         || buffers.cache.rows().is_none()
+        || !buffers.table.len().is_multiple_of(plan.sequences())
     {
         return Err(Error::invalid("sparse attention buffer lengths disagree"));
+    }
+    let pair = plan.rule == QSA_PAIR_RULE;
+    if pair != buffers.second_ring.is_some()
+        || buffers
+            .second_ring
+            .is_some_and(|ring| ring.len() != buffers.k_raw_ring.len())
+    {
+        return Err(Error::invalid("sparse attention ring per packed sequence"));
+    }
+    if pair && !buffers.tensor_core_qsa(&plan) {
+        return Err(Error::unsupported(
+            "packed prompts attend through Tensor-Core QSA only",
+        ));
     }
     // Scratch is checked only for a step that takes the Tensor-Core path: one workspace
     // serves every sparse layer, including those the SIMT kernels attend.
@@ -872,6 +887,9 @@ fn retain_qsa_buffers(recording: &Recording<'_>, buffers: &SparseAttentionBuffer
     recording.retain(buffers.k_idx_raw);
     recording.retain(buffers.k_norm_weight);
     recording.retain(buffers.k_raw_ring);
+    if let Some(ring) = buffers.second_ring {
+        recording.retain(ring);
+    }
     recording.retain(buffers.k_pool);
     recording.retain(buffers.selected_blocks);
     recording.retain(buffers.selected_counts);
@@ -894,15 +912,19 @@ impl FatbinStreamResidual {
         buffers: &SparseAttentionBuffers<'_>,
     ) -> Result<()> {
         let threads = row_threads(plan.idx_dim);
-        let make_args = |phase: i32| -> Result<Vec<Argument>> {
+        // Packed sequences update their own state one after the other, each as a plain chunk.
+        let rule = if plan.rule == 0 { 0 } else { 1 };
+        let table = buffers.table.len() / plan.sequences();
+        let make_args = |(part, ring): (usize, Buffer<'_, f32>), phase: i32| -> Result<_> {
+            let record = part * QSA_METADATA_FIELDS;
             Ok(vec![
-                Argument::buffer(buffers.k_raw_ring),
+                Argument::buffer(ring),
                 Argument::buffer(buffers.k_pool),
                 Argument::buffer(buffers.k_idx_raw),
                 Argument::buffer(buffers.k_norm_weight),
-                Argument::buffer(buffers.metadata),
-                Argument::buffer(buffers.table),
-                Argument::I32(idx(plan.rule)?),
+                Argument::buffer(buffers.metadata.slice(record..buffers.metadata.len())?),
+                Argument::buffer(buffers.table.slice(part * table..(part + 1) * table)?),
+                Argument::I32(rule),
                 Argument::I32(phase),
                 Argument::I32(idx(plan.rows)?),
                 Argument::I32(idx(plan.idx_dim)?),
@@ -915,6 +937,7 @@ impl FatbinStreamResidual {
             ])
         };
         if plan.rule == 0 {
+            let first = (0, buffers.k_raw_ring);
             let blocks =
                 u32::try_from(plan.rows).map_err(|_| Error::invalid("qsa grid overflow"))?;
             self.record(
@@ -922,7 +945,7 @@ impl FatbinStreamResidual {
                 "qsa_update_kpool",
                 blocks,
                 threads,
-                make_args(0)?,
+                make_args(first, 0)?,
             )?;
             if plan.rows > 1 {
                 self.record(
@@ -930,7 +953,7 @@ impl FatbinStreamResidual {
                     "qsa_update_kpool",
                     blocks,
                     threads,
-                    make_args(1)?,
+                    make_args(first, 1)?,
                 )?;
             }
             return Ok(());
@@ -939,14 +962,14 @@ impl FatbinStreamResidual {
         // `rows / compress_ratio + 1` blocks). Phase 1: write the trailing incomplete tail.
         let max_blocks = plan.rows / plan.compress_ratio + 1;
         let blocks = u32::try_from(max_blocks).map_err(|_| Error::invalid("qsa grid overflow"))?;
-        self.record(
-            recording,
-            "qsa_update_kpool",
-            blocks,
-            threads,
-            make_args(0)?,
-        )?;
-        self.record(recording, "qsa_update_kpool", 1, threads, make_args(1)?)
+        let rings = once(buffers.k_raw_ring).chain(buffers.second_ring);
+        for sequence in rings.enumerate() {
+            for (phase, blocks) in [(0, blocks), (1, 1)] {
+                let args = make_args(sequence, phase)?;
+                self.record(recording, "qsa_update_kpool", blocks, threads, args)?;
+            }
+        }
+        Ok(())
     }
 
     fn record_qsa_score(
@@ -975,6 +998,7 @@ impl FatbinStreamResidual {
                 Argument::I32(idx(plan.compress_ratio)?),
                 Argument::I32(idx(plan.top_blocks)?),
                 Argument::I32(idx(plan.kv_block)?),
+                Argument::I32(idx(buffers.table.len() / plan.sequences())?),
             ],
         )
     }
@@ -1159,6 +1183,7 @@ fn encode_qsa_params(
 ) -> Result<Vec<u8>> {
     let i64_of = |v: usize| i64::try_from(v).map_err(|_| Error::invalid("qsa stride overflow"));
     let [k_addr, v_addr] = buffers.cache.buffers.addresses();
+    let table_width = buffers.table.len() / plan.sequences();
     let mut out = Vec::with_capacity(QSA_PARAMS_BYTES);
     for word in [
         qsa.q_bf16.address(),
@@ -1186,7 +1211,7 @@ fn encode_qsa_params(
         0,
         0,
         i64_of(qsa.topk_tokens + 1)?,
-        i64_of(buffers.table.len())?,
+        i64_of(table_width)?,
         0,
         0,
     ] {
@@ -1196,10 +1221,10 @@ fn encode_qsa_params(
     out.extend_from_slice(&buffers.cache.scales[1].to_le_bytes());
     for scalar in [
         idx(plan.rows)?,
-        1,
+        idx(plan.sequences())?,
         idx(cache_rows / plan.kv_block)?,
         idx(plan.kv_block)?,
-        idx(buffers.table.len())?,
+        idx(table_width)?,
         idx(qsa.topk_tokens)?,
         idx(plan.query_heads / plan.kv_heads)?,
         idx(plan.query_heads)?,

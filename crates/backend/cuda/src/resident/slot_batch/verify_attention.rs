@@ -192,6 +192,7 @@ impl BatchBuilder<'_> {
                 k_idx_raw: slice_buf(raw_index_keys, slot, strides.2)?,
                 k_norm_weight,
                 k_raw_ring: buffer(k_raw_ring.f32()?)?,
+                second_ring: None,
                 k_pool: buffer(k_pool.bf16()?)?,
                 selected_blocks: buffer(selected_blocks)?,
                 selected_counts: buffer(selected_counts)?,

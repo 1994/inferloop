@@ -171,6 +171,7 @@ impl Capture<'_> {
             k_idx_raw: k_idx_buf,
             k_norm_weight,
             k_raw_ring: buffer(k_raw_ring.f32()?)?,
+            second_ring: None,
             k_pool: buffer(k_pool.bf16()?)?,
             selected_blocks: buffer(selected_blocks)?,
             selected_counts: buffer(selected_counts)?,

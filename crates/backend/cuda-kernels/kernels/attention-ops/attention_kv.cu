@@ -7,6 +7,7 @@
 
 #include "infer_kv_nvfp4.h"
 #include "common/convert.cuh"
+#include "common/prompt_chunk.cuh"
 #include "common/reduce.cuh"
 #include "kv_io.cuh"
 

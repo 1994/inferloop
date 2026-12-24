@@ -48,10 +48,15 @@ pub fn qsa_partial_rows(multiprocessors: usize, rows: usize, kv_heads: usize) ->
 /// position in field 2), the single contiguous-run record under rule 1.
 pub const QSA_METADATA_FIELDS: usize = 4;
 
+/// Row rule of two sequences packed in one prompt graph: one metadata record, block table and raw
+/// key ring each. Only Tensor-Core QSA serves it.
+pub const QSA_PAIR_RULE: usize = 2;
+
 /// Geometry and numeric contract for one block-pooled sparse attention step.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SparseAttentionPlan {
-    /// Row-position metadata rule: `0` for per-lane decode/verify, `1` for contiguous prefill.
+    /// Row-position metadata rule: `0` for per-lane decode/verify, `1` for contiguous prefill,
+    /// [`QSA_PAIR_RULE`] for two sequences packed in one prompt graph.
     pub rule: usize,
     /// Query lanes in this capture.
     pub rows: usize,
@@ -83,6 +88,14 @@ pub struct SparseAttentionPlan {
     pub norm_eps: f32,
     /// Additive `RMSNorm` weight offset (`1.0` zero-centered, `0.0` pre-folded).
     pub norm_offset: f32,
+}
+
+impl SparseAttentionPlan {
+    /// Sequences whose block tables a step of this plan reads.
+    #[must_use]
+    pub const fn sequences(&self) -> usize {
+        if self.rule == QSA_PAIR_RULE { 2 } else { 1 }
+    }
 }
 
 /// Scratch buffers for `FlashInfer` Tensor-Core QSA (`head_dim == 256`, `Fp8`/`Bf16` KV).
@@ -117,10 +130,13 @@ pub struct SparseAttentionBuffers<'a> {
     pub k_idx_raw: Buffer<'a, f32>,
     pub k_norm_weight: Buffer<'a, f32>,
     pub k_raw_ring: Buffer<'a, f32>,
+    /// The second sequence's ring under [`QSA_PAIR_RULE`].
+    pub second_ring: Option<Buffer<'a, f32>>,
     pub k_pool: Buffer<'a, Bf16>,
     pub selected_blocks: Buffer<'a, i32>,
     pub selected_counts: Buffer<'a, i32>,
     pub metadata: Buffer<'a, i32>,
+    /// The block table; under [`QSA_PAIR_RULE`] both sequences' tables, one after the other.
     pub table: Buffer<'a, i32>,
     pub flashinfer_qsa: Option<SparseQsaScratch<'a>>,
 }
@@ -144,13 +160,14 @@ impl SparseAttentionBuffers<'_> {
             })
     }
 
-    /// `i32` metadata a step of `plan` reads: one record per row under rule 0, one otherwise.
+    /// `i32` metadata a step of `plan` reads: one record per row under rule 0, otherwise one per
+    /// sequence.
     #[must_use]
     pub const fn metadata_len(plan: &SparseAttentionPlan) -> usize {
         if plan.rule == 0 {
             plan.rows.saturating_mul(QSA_METADATA_FIELDS)
         } else {
-            QSA_METADATA_FIELDS
+            plan.sequences() * QSA_METADATA_FIELDS
         }
     }
 }

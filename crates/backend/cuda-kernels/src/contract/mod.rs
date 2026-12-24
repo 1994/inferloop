@@ -87,9 +87,9 @@ pub use plan::{
 pub use ple::{DilatedConvPlan, MAX_PLE_CONV_HISTORY, PleGatherFormat, PleGatherPlan, PleOps};
 pub use recording::{Foreign, Recording};
 pub use stream_residual::{
-    QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM, QSA_MAX_SPLITS, QSA_MAX_TOP_BLOCKS, QSA_RAW_RING_SLOTS,
-    ScatterNormBuffers, SparseAttentionBuffers, SparseAttentionPlan, SparseQsaScratch,
-    StreamResidualOps, StreamShape, qsa_partial_rows, qsa_splits,
+    QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM, QSA_MAX_SPLITS, QSA_MAX_TOP_BLOCKS, QSA_PAIR_RULE,
+    QSA_RAW_RING_SLOTS, ScatterNormBuffers, SparseAttentionBuffers, SparseAttentionPlan,
+    SparseQsaScratch, StreamResidualOps, StreamShape, qsa_partial_rows, qsa_splits,
 };
 pub use target::Arch;
 pub use vision::{Gelu, Pack, PositionTaps, Vision, VisionDense, VisionNorm, VisionRope};

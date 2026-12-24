@@ -5,6 +5,8 @@ namespace {
 
 constexpr int QSA_METADATA_FIELDS = 4;
 constexpr int QSA_POSITION_FIELD = 2;
+// Two sequences packed in one prompt graph, with one metadata record and one block table each.
+constexpr int QSA_RULE_PAIR = 2;
 constexpr int QSA_RAW_RING_SLOTS = 32;
 constexpr int QSA_RAW_RING_MASK = QSA_RAW_RING_SLOTS - 1;
 constexpr int QSA_MAX_IDX_DIM = 256;
@@ -17,11 +19,26 @@ __device__ __forceinline__ int qsa_row_position(const int* metadata, int rule, i
     if (rule == 0) {
         return metadata[row * QSA_METADATA_FIELDS + QSA_POSITION_FIELD];
     }
+    if (rule == QSA_RULE_PAIR) {
+        return infer_cuda::prompt_pair_row(metadata, row).position;
+    }
     const int base = metadata[0];
     const int count = metadata[1];
     const int offset = metadata[2];
     const int first = base + offset < 0 ? -(base + offset) : 0;
     return (row >= first && row < count) ? (base + row + offset) : -1;
+}
+
+// A row's position; `table` moves to the block table of the sequence the row belongs to.
+__device__ __forceinline__ int qsa_row_state(
+    const int* metadata, int rule, int row, int table_stride,
+    const int* __restrict__& table) {
+    if (rule == QSA_RULE_PAIR) {
+        const infer_cuda::PromptPairRow found = infer_cuda::prompt_pair_row(metadata, row);
+        table += found.part * table_stride;
+        return found.position;
+    }
+    return qsa_row_position(metadata, rule, row);
 }
 
 __device__ __forceinline__ int qsa_phys_block(

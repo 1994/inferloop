@@ -93,6 +93,8 @@ __device__ __forceinline__ void attn_append_prefill_impl(
         return;
     }
     const int total = active_lanes * kv_heads * dim;
+    k_in = infer_cuda::prompt_chunk_rows(k_in, metadata, kv_heads * dim);
+    v_in = infer_cuda::prompt_chunk_rows(v_in, metadata, kv_heads * dim);
     const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
     if (idx >= total) {
         return;
@@ -136,6 +138,8 @@ __device__ __forceinline__ void attn_append_prefill_bf16_impl(
         return;
     }
     const int total = active_lanes * kv_heads * dim;
+    k_in = infer_cuda::prompt_chunk_rows(k_in, metadata, kv_heads * dim);
+    v_in = infer_cuda::prompt_chunk_rows(v_in, metadata, kv_heads * dim);
     const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
     if (idx >= total) {
         return;
