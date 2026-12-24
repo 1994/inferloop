@@ -3,12 +3,14 @@
 #include <math.h>
 #include <stdint.h>
 
+#include "common/prompt_chunk.cuh"
 #include "common/reduce.cuh"
 #include "state_io.cuh"
 
 namespace {
 
 using infer_cuda::warp_sum;
+using infer_cuda::prompt_chunk_first;
 using namespace rec_ops;
 
 }  // namespace

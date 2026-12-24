@@ -361,6 +361,7 @@ impl Workspace {
                     out_shape,
                     out_memory.buffer_bf16().map_err(error)?,
                     buffer(&*scratch)?,
+                    buffer(metadata)?,
                 )
                 .map_err(error);
         }
@@ -372,6 +373,7 @@ impl Workspace {
                 out_shape,
                 out_memory.buffer().map_err(error)?,
                 buffer(&*scratch)?,
+                buffer(metadata)?,
             )
             .map_err(error)
     }

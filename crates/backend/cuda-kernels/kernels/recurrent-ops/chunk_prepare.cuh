@@ -38,6 +38,7 @@ __device__ __forceinline__ void rec_chunk_normalize_impl(
         return;
     }
     const int qkv_stride = 2 * kh + vh;
+    qkv = prompt_chunk_rows(qkv, metadata, qkv_stride * dim);
     const ActT* q_src = qkv + (static_cast<int64_t>(row) * qkv_stride + key) * dim;
     const ActT* k_src = qkv + (static_cast<int64_t>(row) * qkv_stride + kh + key) * dim;
     float q_reg[MAX_K_CHUNKS];
@@ -320,7 +321,7 @@ __global__ void __launch_bounds__(CHUNK_PREPARE_THREADS, 2) rec_chunk_prepare(
     int dim,
     int lanes,
     int chunk) {
-    rec_chunk_prepare_impl(u, w, p, cumulative, qkv, queries, keys, betas, decays, metadata, kh, vh, key_run, dim, lanes, chunk);
+    rec_chunk_prepare_impl(u, w, p, cumulative, prompt_chunk_rows(qkv, metadata, (2 * kh + vh) * dim), queries, keys, prompt_chunk_rows(betas, metadata, vh), prompt_chunk_rows(decays, metadata, vh), metadata, kh, vh, key_run, dim, lanes, chunk);
 }
 
 __global__ void __launch_bounds__(CHUNK_PREPARE_THREADS, 2) rec_chunk_prepare_bf16(
@@ -340,7 +341,7 @@ __global__ void __launch_bounds__(CHUNK_PREPARE_THREADS, 2) rec_chunk_prepare_bf
     int dim,
     int lanes,
     int chunk) {
-    rec_chunk_prepare_impl(u, w, p, cumulative, qkv, queries, keys, betas, decays, metadata, kh, vh, key_run, dim, lanes, chunk);
+    rec_chunk_prepare_impl(u, w, p, cumulative, prompt_chunk_rows(qkv, metadata, (2 * kh + vh) * dim), queries, keys, prompt_chunk_rows(betas, metadata, vh), prompt_chunk_rows(decays, metadata, vh), metadata, kh, vh, key_run, dim, lanes, chunk);
 }
 
 }  // extern "C"

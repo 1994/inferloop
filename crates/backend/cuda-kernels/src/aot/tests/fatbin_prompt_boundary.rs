@@ -40,10 +40,25 @@ fn run(device: &Device, record: impl FnOnce(&Recording<'_>, &Kernels) -> Result<
     device.synchronize()
 }
 
-/// `[base, rows, state offset, boundary rows]`.
+/// `[base, rows, state offset, first graph row << 16 | boundary rows]`.
 fn metadata(device: &Device, rows: usize, boundary: usize) -> Result<Allocation<i32>> {
-    let fields = [0, rows, 0, boundary].map(|field| i32::try_from(field).expect("small chunk"));
+    placed(device, (0, rows), boundary)
+}
+
+/// Metadata of `rows` tokens whose first one sits in graph row `first`.
+fn placed(
+    device: &Device,
+    (first, rows): (usize, usize),
+    boundary: usize,
+) -> Result<Allocation<i32>> {
+    let fields = [0, rows, 0, first << 16 | boundary]
+        .map(|field| i32::try_from(field).expect("small chunk"));
     device.upload(fields.to_vec())
+}
+
+/// `LANES` rows of `width` values, starting `skip` rows into one common sequence of rows.
+fn rows_after(skip: usize, width: usize, modulus: usize, scale: f32) -> Vec<f32> {
+    wave((skip + LANES) * width, modulus, scale).split_off(skip * width)
 }
 
 fn nonzero(values: &[f32]) -> bool {
@@ -61,13 +76,18 @@ struct Delta {
 
 impl Delta {
     fn new(device: &Device) -> Result<Self> {
+        Self::skipping(device, 0)
+    }
+
+    /// The same inputs without their first `skip` rows.
+    fn skipping(device: &Device, skip: usize) -> Result<Self> {
         let RecurrentShape {
             key_heads,
             value_heads,
             dim,
             ..
         } = SHAPE;
-        let gate = |modulus, scale| device.upload(wave(LANES * value_heads, modulus, scale));
+        let gate = |modulus, scale| device.upload(rows_after(skip, value_heads, modulus, scale));
         let (beta, alpha) = (gate(41, 0.03)?, gate(31, 0.04)?);
         let head = |scale| device.upload(wave(value_heads, 7, scale));
         let (decay, bias) = (head(0.1)?, head(0.05)?);
@@ -91,7 +111,12 @@ impl Delta {
         })?;
         let (keys, values) = (key_heads * LANES, value_heads * LANES);
         Ok(Self {
-            qkv: device.upload(wave(LANES * (2 * key_heads + value_heads) * dim, 97, 0.01))?,
+            qkv: device.upload(rows_after(
+                skip,
+                (2 * key_heads + value_heads) * dim,
+                97,
+                0.01,
+            ))?,
             betas,
             decays,
             halves: [
@@ -114,7 +139,18 @@ impl Delta {
         boundary: Option<(usize, FloatBuffer<'_>)>,
         rows: usize,
     ) -> Result<()> {
-        let metadata = metadata(device, rows, boundary.map_or(0, |(at, _)| at))?;
+        self.chunk_at(device, state, boundary, (0, rows))
+    }
+
+    /// Run the `rows` tokens from graph row `first` over `state`.
+    fn chunk_at(
+        &self,
+        device: &Device,
+        state: FloatBuffer<'_>,
+        boundary: Option<(usize, FloatBuffer<'_>)>,
+        rows: (usize, usize),
+    ) -> Result<()> {
+        let metadata = placed(device, rows, boundary.map_or(0, |(at, _)| at))?;
         let [queries, keys, u, w, p] = self.halves.each_ref().map(Allocation::bf16_buffer);
         run(device, |recording, kernels| {
             kernels.recurrent.chunk(
@@ -301,6 +337,155 @@ fn dilated_convolution_boundary_equals_a_chunk_that_ends_there() -> Result<()> {
             device.read(&ended)?,
             "boundary {rows}"
         );
+    }
+    Ok(())
+}
+
+/// Rows a graph gives to the sequence before the one under test.
+const FIRST: usize = 64;
+/// What the other sequence's rows hold before the launch.
+const UNTOUCHED: f32 = 7.0;
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn delta_chunk_matches_wherever_its_rows_start() -> Result<()> {
+    const ROWS: usize = 100;
+    const BOUNDARY: usize = 80;
+    let width = SHAPE.value_heads * SHAPE.dim;
+    let elements = width * SHAPE.dim;
+    let (device, _) = Device::open(0)?;
+    let start = wave(elements, 53, 0.002);
+    let run_at = |delta: &Delta, first: usize| -> Result<[Vec<f32>; 3]> {
+        let (state, boundary) = (device.upload(start.clone())?, device.zeros(elements)?);
+        let output = device.upload(vec![UNTOUCHED; LANES * width])?;
+        let target = Some((BOUNDARY, FloatBuffer::F32(boundary.buffer())));
+        let state_buffer = FloatBuffer::F32(state.buffer());
+        delta.chunk_at(&device, state_buffer, target, (first, ROWS))?;
+        let metadata = placed(&device, (first, ROWS), 0)?;
+        run(&device, |recording, kernels| {
+            let scratch = delta.output.buffer();
+            let recurrent = &kernels.recurrent;
+            recurrent.transpose(
+                recording,
+                SHAPE,
+                output.buffer(),
+                scratch,
+                metadata.buffer(),
+            )
+        })?;
+        Ok([
+            device.read(&state)?,
+            device.read(&boundary)?,
+            device.read(&output)?,
+        ])
+    };
+    let [state, boundary, rows] = run_at(&Delta::skipping(&device, FIRST)?, 0)?;
+    let [moved, moved_boundary, moved_rows] = run_at(&Delta::new(&device)?, FIRST)?;
+    assert!(nonzero(&boundary) && state != boundary);
+    assert_eq!(moved, state);
+    assert_eq!(moved_boundary, boundary);
+    let (before, after) = moved_rows.split_at(FIRST * width);
+    assert!(before.iter().all(|&value| value == UNTOUCHED));
+    assert_eq!(after[..ROWS * width], rows[..ROWS * width]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn convolution_matches_wherever_its_rows_start() -> Result<()> {
+    const CHANNELS: usize = 200;
+    let (device, _) = Device::open(0)?;
+    let weight = device.upload(wave(CHANNELS * (CONV_HISTORY + 1), 11, 0.1))?;
+    let run_at = |first: usize, rows: usize| -> Result<Vec<Vec<f32>>> {
+        let input = device.upload(rows_after(FIRST - first, CHANNELS, 89, 0.02))?;
+        let output = device.upload(vec![UNTOUCHED; LANES * CHANNELS])?;
+        let taps: Vec<_> = (0..2 * CONV_HISTORY)
+            .map(|tap| device.upload(wave(CHANNELS, 17 + tap, 0.1)))
+            .collect::<Result<_>>()?;
+        let metadata = placed(&device, (first, rows), rows.div_ceil(2))?;
+        run(&device, |recording, kernels| {
+            let history = [0, 1, 2].map(|tap| taps[tap].buffer());
+            let boundary = [3, 4, 5].map(|tap| taps[tap].buffer());
+            let x = FloatBuffer::F32(input.buffer());
+            let rec = &kernels.recurrent;
+            rec.conv_boundary(
+                recording,
+                CHANNELS,
+                [boundary, history],
+                x,
+                metadata.buffer(),
+            )?;
+            rec.conv(
+                recording,
+                ConvKernel::Prefill { lanes: LANES },
+                CHANNELS,
+                ConvBuffers {
+                    output: output.buffer(),
+                    history,
+                    input: input.buffer(),
+                    weight: weight.buffer(),
+                    metadata: metadata.buffer(),
+                },
+            )
+        })?;
+        let mut read = taps
+            .iter()
+            .map(|tap| device.read(tap))
+            .collect::<Result<Vec<_>>>()?;
+        let mut output = device.read(&output)?;
+        let rest = output.split_off(first * CHANNELS);
+        assert!(output.iter().all(|&value| value == UNTOUCHED));
+        read.push(rest[..rows * CHANNELS].to_vec());
+        Ok(read)
+    };
+    for rows in [1, 2, 3, 100, LANES - FIRST] {
+        assert_eq!(run_at(FIRST, rows)?, run_at(0, rows)?, "{rows} rows");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn dilated_convolution_matches_wherever_its_rows_start() -> Result<()> {
+    const PLAN: DilatedConvPlan = DilatedConvPlan {
+        channels: 96,
+        kernel: 4,
+        dilation: 2,
+    };
+    const HISTORY: usize = (PLAN.kernel - 1) * PLAN.dilation;
+    let (device, _) = Device::open(0)?;
+    let weight = device.upload(wave(PLAN.channels * PLAN.kernel, 11, 0.1))?;
+    let run_at = |first: usize, rows: usize| -> Result<[Vec<f32>; 3]> {
+        let input = device.upload(rows_after(FIRST - first, PLAN.channels, 89, 0.02))?;
+        let output = device.upload(vec![UNTOUCHED; LANES * PLAN.channels])?;
+        let state = device.upload(wave(PLAN.channels * HISTORY, 19, 0.1))?;
+        let boundary = device.zeros::<f32>(PLAN.channels * HISTORY)?;
+        let metadata = placed(&device, (first, rows), rows.div_ceil(2))?;
+        run(&device, |recording, kernels| {
+            let (ple, x) = (&kernels.ple, FloatBuffer::F32(input.buffer()));
+            let states = [boundary.buffer(), state.buffer()];
+            ple.ple_dilated_conv_boundary(recording, states, x, metadata.buffer(), PLAN)?;
+            ple.ple_dilated_conv_prefill(
+                recording,
+                FloatBuffer::F32(output.buffer()),
+                state.buffer(),
+                x,
+                weight.buffer(),
+                metadata.buffer(),
+                PLAN,
+            )
+        })?;
+        let mut output = device.read(&output)?;
+        let rest = output.split_off(first * PLAN.channels);
+        assert!(output.iter().all(|&value| value == UNTOUCHED));
+        Ok([
+            device.read(&state)?,
+            device.read(&boundary)?,
+            rest[..rows * PLAN.channels].to_vec(),
+        ])
+    };
+    for rows in [1, HISTORY, 100, LANES - FIRST] {
+        assert_eq!(run_at(FIRST, rows)?, run_at(0, rows)?, "{rows} rows");
     }
     Ok(())
 }

@@ -6,7 +6,7 @@
 extern "C" {
 
 // Three blocks fit one SM, so the 384 blocks of a 48-head model run in one wave on current cards.
-// With `boundary`, the state after the first `metadata[3]` tokens is stored there as well; zero
+// With `boundary`, the state after the first `prompt_chunk_boundary` tokens is stored there as well; zero
 // stores none.
 __global__ void __launch_bounds__(128, 3) rec_chunk_scan_mma(
     void* __restrict__ state,
@@ -47,7 +47,7 @@ __global__ void __launch_bounds__(128, 3) rec_chunk_scan_mma(
     const int count = metadata[1];
     const int key = (head / key_run) % kh;
     const int64_t head_st_base = static_cast<int64_t>(head) * MMA_DIM * MMA_DIM + v_beg;
-    const int boundary_rows = boundary != nullptr ? metadata[3] : 0;
+    const int boundary_rows = boundary != nullptr ? prompt_chunk_boundary(metadata) : 0;
     const StateTile tile{head_st_base, kw, vw, group, col_pair};
 
     // Warp (kw, vw) holds [64, 8] slice of state S in MMA D-fragment layout:

@@ -2871,7 +2871,8 @@ pub trait Recurrent: Send + Sync {
         Err(unsupported("Recurrent::delta"))
     }
 
-    /// Reorder head-major scratch into lane-major output.
+    /// Reorder head-major scratch into lane-major output, from the graph row `metadata` places the
+    /// sequence's first token in.
     /// # Errors
     /// Fails when a buffer disagrees with the shape, or the launch is rejected.
     fn transpose(
@@ -2880,8 +2881,9 @@ pub trait Recurrent: Send + Sync {
         shape: RecurrentShape,
         output: Buffer<'_, f32>,
         scratch: Buffer<'_, f32>,
+        metadata: Buffer<'_, i32>,
     ) -> Result<()> {
-        let _ = (recording, shape, output, scratch);
+        let _ = (recording, shape, output, scratch, metadata);
         Err(unsupported("Recurrent::transpose"))
     }
 
@@ -3025,7 +3027,8 @@ pub trait Recurrent: Send + Sync {
         Err(unsupported("Recurrent::delta_bf16"))
     }
 
-    /// Reorder head-major F32 scratch into lane-major BF16 output.
+    /// Reorder head-major F32 scratch into lane-major BF16 output, from the graph row `metadata`
+    /// places the sequence's first token in.
     /// # Errors
     /// Fails when a buffer disagrees with the shape, or the launch is rejected.
     fn transpose_bf16(
@@ -3034,8 +3037,9 @@ pub trait Recurrent: Send + Sync {
         shape: RecurrentShape,
         output: Buffer<'_, Bf16>,
         scratch: Buffer<'_, f32>,
+        metadata: Buffer<'_, i32>,
     ) -> Result<()> {
-        let _ = (recording, shape, output, scratch);
+        let _ = (recording, shape, output, scratch, metadata);
         Err(unsupported("Recurrent::transpose_bf16"))
     }
 

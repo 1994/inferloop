@@ -17,9 +17,9 @@ const GGML_Q8_0_BLOCK_BYTES: usize = 34;
 /// Bytes per GGML `IQ4_NL` block (`f16` scale + 16 packed nibble bytes).
 const GGML_IQ4_NL_BLOCK_BYTES: usize = 18;
 
-/// Metadata fields of a prompt chunk that names a state boundary:
-/// `[base, rows, state offset, boundary rows]`.
-pub(super) const BOUNDARY_META_LEN: usize = 4;
+/// Metadata fields of a prompt chunk: `[base, rows, state offset, packed]`, where the last field
+/// holds the first graph row in its high half and the boundary rows in its low half.
+pub(super) const PROMPT_CHUNK_FIELDS: usize = 4;
 
 /// Device-bound launcher for standalone PLE operators.
 pub struct FatbinPle {
@@ -159,6 +159,7 @@ impl PleOps for FatbinPle {
             || !x.len().is_multiple_of(channels)
             || weight.len() != channels * kernel
             || state.len() < channels * hist
+            || metadata.len() < PROMPT_CHUNK_FIELDS
         {
             return Err(Error::invalid("ple_dilated_conv_prefill operands disagree"));
         }
@@ -205,7 +206,7 @@ impl PleOps for FatbinPle {
             || !x.len().is_multiple_of(channels)
             || state.len() < channels * hist
             || boundary.len() < state.len()
-            || metadata.len() < BOUNDARY_META_LEN
+            || metadata.len() < PROMPT_CHUNK_FIELDS
         {
             return Err(Error::invalid(
                 "ple_dilated_conv_boundary operands disagree",

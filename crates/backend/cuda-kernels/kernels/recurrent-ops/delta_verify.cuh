@@ -7,20 +7,22 @@ template <typename ActT>
 __device__ __forceinline__ void rec_transpose_impl(
     ActT* __restrict__ out,
     const float* __restrict__ scratch,
+    const int* __restrict__ metadata,
     int lanes,
     int vh,
     int dim) {
+    const int64_t first = static_cast<int64_t>(prompt_chunk_first(metadata)) * vh * dim;
     const int64_t total = static_cast<int64_t>(lanes) * vh * dim;
     const int64_t idx =
         static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) + threadIdx.x;
-    if (idx >= total) {
+    if (first + idx >= total) {
         return;
     }
     const int d = static_cast<int>(idx % dim);
     const int64_t lh = idx / dim;
     const int head = static_cast<int>(lh % vh);
     const int lane = static_cast<int>(lh / vh);
-    act_store(out, idx, scratch[(static_cast<int64_t>(head) * lanes + lane) * dim + d]);
+    act_store(out, first + idx, scratch[(static_cast<int64_t>(head) * lanes + lane) * dim + d]);
 }
 
 template <typename ActT>
@@ -162,19 +164,21 @@ extern "C" {
 __global__ void rec_transpose(
     float* __restrict__ out,
     const float* __restrict__ scratch,
+    const int* __restrict__ metadata,
     int lanes,
     int vh,
     int dim) {
-    rec_transpose_impl(out, scratch, lanes, vh, dim);
+    rec_transpose_impl(out, scratch, metadata, lanes, vh, dim);
 }
 
 __global__ void rec_transpose_bf16(
     uint16_t* __restrict__ out,
     const float* __restrict__ scratch,
+    const int* __restrict__ metadata,
     int lanes,
     int vh,
     int dim) {
-    rec_transpose_impl(out, scratch, lanes, vh, dim);
+    rec_transpose_impl(out, scratch, metadata, lanes, vh, dim);
 }
 
 __global__ void rec_delta_verify_fused(

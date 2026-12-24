@@ -544,7 +544,13 @@ fn verify_delta_prepared_and_scan(
                 metadata: devs.meta.buffer(),
             },
         )?;
-        rec_family.transpose(rec, shape, out_trans.buffer(), out_scan.buffer())
+        rec_family.transpose(
+            rec,
+            shape,
+            out_trans.buffer(),
+            out_scan.buffer(),
+            devs.meta.buffer(),
+        )
     })
     .expect("delta + prepared + transpose");
     let tol = if bf16_state { TOL_BF16 } else { TOL_F32 };
@@ -1548,7 +1554,13 @@ fn check_bf16_chunk_vs_scan(device: &Device, rec: &dyn Recurrent) {
                 metadata: chunk_meta.buffer(),
             },
         )?;
-        rec.transpose_bf16(scope, c_shape, c_out.bf16_buffer(), c_scr.buffer())?;
+        rec.transpose_bf16(
+            scope,
+            c_shape,
+            c_out.bf16_buffer(),
+            c_scr.buffer(),
+            chunk_meta.buffer(),
+        )?;
         rec.delta_bf16(
             scope,
             DeltaKernel::Scan,
@@ -1565,7 +1577,13 @@ fn check_bf16_chunk_vs_scan(device: &Device, rec: &dyn Recurrent) {
                 metadata: chunk_meta.buffer(),
             },
         )?;
-        rec.transpose_bf16(scope, c_shape, s_out.bf16_buffer(), s_scr.buffer())
+        rec.transpose_bf16(
+            scope,
+            c_shape,
+            s_out.bf16_buffer(),
+            s_scr.buffer(),
+            chunk_meta.buffer(),
+        )
     })
     .expect("chunk_and_scan_bf16");
     let c_host = bf16_to_f32(&device.read(&c_out).expect("read c_out"));

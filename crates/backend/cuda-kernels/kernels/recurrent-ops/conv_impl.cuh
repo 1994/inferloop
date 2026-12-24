@@ -118,9 +118,11 @@ __device__ __forceinline__ void rec_conv_prefill_fwd_impl(
     int channels) {
     const int lane = static_cast<int>(blockIdx.x);
     const int c = static_cast<int>(blockIdx.y) * CONV_BLOCK + static_cast<int>(threadIdx.x);
-    if (lane >= lanes || c >= channels) {
+    if (prompt_chunk_first(metadata) + lane >= lanes || c >= channels) {
         return;
     }
+    x = prompt_chunk_rows(x, metadata, channels);
+    out = prompt_chunk_rows(out, metadata, channels);
     const int base = metadata[0];
     const int count = metadata[1];
     const int offset = metadata[2];
@@ -174,6 +176,7 @@ __device__ __forceinline__ void rec_conv_prefill_commit_impl(
     if (count <= first) {
         return;
     }
+    x = prompt_chunk_rows(x, metadata, channels);
     float oldest = h1[c];
     float middle = h2[c];
     if (count - first >= 3) {
@@ -189,7 +192,7 @@ __device__ __forceinline__ void rec_conv_prefill_commit_impl(
     h2[c] = act_load(x, static_cast<int64_t>(count - 1) * channels + c);
 }
 
-// The history after the first `metadata[3]` rows of a prompt chunk, into `b0..b2`. It reads the
+// The history after the first `prompt_chunk_boundary` rows of a prompt chunk, into `b0..b2`. It reads the
 // history before the chunk, so it runs ahead of the commit; zero rows store nothing.
 template <typename ActT>
 __device__ __forceinline__ void rec_conv_prefill_boundary_impl(
@@ -203,11 +206,13 @@ __device__ __forceinline__ void rec_conv_prefill_boundary_impl(
     const int* __restrict__ metadata,
     int channels) {
     const int c = static_cast<int>(blockIdx.x) * CONV_BLOCK + static_cast<int>(threadIdx.x);
-    if (c >= channels || metadata[3] <= 0) {
+    const int boundary = prompt_chunk_boundary(metadata);
+    if (c >= channels || boundary <= 0) {
         return;
     }
+    x = prompt_chunk_rows(x, metadata, channels);
     const int first = max(0, -(metadata[0] + metadata[2]));
-    const int rows = max(metadata[3], first);
+    const int rows = max(boundary, first);
     const float before[3] = {h0[c], h1[c], h2[c]};
     float after[3];
 #pragma unroll

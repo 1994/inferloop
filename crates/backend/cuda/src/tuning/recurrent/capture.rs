@@ -62,9 +62,13 @@ impl Captured {
                     metadata: metadata.operand(),
                 },
             )?;
-            contract
-                .recurrent
-                .transpose(recording, shape, output.operand(), scratch.operand())
+            contract.recurrent.transpose(
+                recording,
+                shape,
+                output.operand(),
+                scratch.operand(),
+                metadata.operand(),
+            )
         })?;
         Ok(Self {
             graph,

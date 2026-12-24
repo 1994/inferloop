@@ -4,11 +4,15 @@
 #include <stdint.h>
 
 #include "common/math.cuh"
+#include "common/prompt_chunk.cuh"
 #include "state_io.cuh"
 
 namespace {
 
 using infer_cuda::silu_f32;
+using infer_cuda::prompt_chunk_boundary;
+using infer_cuda::prompt_chunk_first;
+using infer_cuda::prompt_chunk_rows;
 using namespace rec_ops;
 
 }  // namespace

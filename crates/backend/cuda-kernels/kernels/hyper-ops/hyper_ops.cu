@@ -5,6 +5,7 @@
 #include "common/convert.cuh"
 #include "common/math.cuh"
 #include "common/pdl.cuh"
+#include "common/prompt_chunk.cuh"
 #include "common/reduce.cuh"
 
 namespace {

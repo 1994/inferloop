@@ -4,7 +4,7 @@ use super::core_module::{
     CoreEntries, FatbinPart, ModuleCache, idx, load_cached_bundle, record_3d, u32_of,
 };
 use super::driver::Function;
-use super::ple::BOUNDARY_META_LEN;
+use super::ple::PROMPT_CHUNK_FIELDS;
 use super::runtime::{Argument, Device};
 use super::stream_residual::{gdn_conv_verify_lanes, gdn_conv_verify_lanes_bf16};
 use crate::contract::buffer::{Bf16, Buffer, FloatBuffer, Width};
@@ -361,7 +361,11 @@ impl FatbinRecurrent {
         buffers: ConvBuffers<'_>,
     ) -> Result<()> {
         Self::retain_conv_common(recording, channels, channels, lanes * channels, &buffers)?;
-        require_min(buffers.metadata, "conv prefill metadata", MIN_META_LEN)?;
+        require_min(
+            buffers.metadata,
+            "conv prefill metadata",
+            PROMPT_CHUNK_FIELDS,
+        )?;
         let [h0, h1, h2] = buffers.history;
         let c_blocks = u32_of(channels.div_ceil(CONV_THREADS as usize))?;
         let fwd = recurrent_function(self.ordinal, "rec_conv_prefill_fwd")?;
@@ -651,7 +655,7 @@ impl Recurrent for FatbinRecurrent {
         if channels == 0 || !input.len().is_multiple_of(channels) {
             return Err(Error::invalid("conv boundary input"));
         }
-        require_min(metadata, "conv boundary metadata", BOUNDARY_META_LEN)?;
+        require_min(metadata, "conv boundary metadata", PROMPT_CHUNK_FIELDS)?;
         recording.retain_float(input);
         recording.retain(metadata);
         let symbol = match input {
@@ -924,8 +928,15 @@ impl Recurrent for FatbinRecurrent {
         shape: RecurrentShape,
         output: Buffer<'_, f32>,
         scratch: Buffer<'_, f32>,
+        metadata: Buffer<'_, i32>,
     ) -> Result<()> {
-        self.record_transpose_generic(recording, shape, output, scratch, "rec_transpose")
+        self.record_transpose_generic(
+            recording,
+            shape,
+            output,
+            (scratch, metadata),
+            "rec_transpose",
+        )
     }
 
     fn delta_step_bf16(
@@ -1217,8 +1228,15 @@ impl Recurrent for FatbinRecurrent {
         shape: RecurrentShape,
         output: Buffer<'_, Bf16>,
         scratch: Buffer<'_, f32>,
+        metadata: Buffer<'_, i32>,
     ) -> Result<()> {
-        self.record_transpose_generic(recording, shape, output, scratch, "rec_transpose_bf16")
+        self.record_transpose_generic(
+            recording,
+            shape,
+            output,
+            (scratch, metadata),
+            "rec_transpose_bf16",
+        )
     }
 
     fn conv_ragged(
@@ -1384,7 +1402,7 @@ fn chunk_state_args(
     if boundary_bf16 != is_bf16 || dim != MMA_CHUNK_DIM {
         return Err(Error::invalid("chunk boundary state storage or width"));
     }
-    require_min(metadata, "chunk boundary metadata", BOUNDARY_META_LEN)?;
+    require_min(metadata, "chunk boundary metadata", PROMPT_CHUNK_FIELDS)?;
     Ok((state, boundary, is_bf16))
 }
 
@@ -1654,7 +1672,7 @@ impl FatbinRecurrent {
             lanes * channels,
             (output, input, history, weight, metadata),
         )?;
-        require_min(metadata, "conv prefill metadata", MIN_META_LEN)?;
+        require_min(metadata, "conv prefill metadata", PROMPT_CHUNK_FIELDS)?;
         let [h0, h1, h2] = history;
         let c_blocks = u32_of(channels.div_ceil(CONV_THREADS as usize))?;
         let fwd = recurrent_function(self.ordinal, fwd_sym)?;
@@ -1765,7 +1783,7 @@ impl FatbinRecurrent {
         let _ = betas.require("chunk betas", lanes * vh)?;
         let _ = decays.require("chunk decays", lanes * vh)?;
         let _ = output.require("chunk output", vh * lanes * dim)?;
-        require_min(metadata, "chunk metadata", MIN_META_LEN)?;
+        require_min(metadata, "chunk metadata", PROMPT_CHUNK_FIELDS)?;
         let state = chunk_state_args(recording, state, metadata, (vh, dim))?;
         for buf in [queries, keys, u, w, p] {
             recording.retain(buf);
@@ -2087,7 +2105,7 @@ impl FatbinRecurrent {
         recording: &Recording<'_>,
         shape: RecurrentShape,
         output: Buffer<'_, T>,
-        scratch: Buffer<'_, f32>,
+        (scratch, metadata): (Buffer<'_, f32>, Buffer<'_, i32>),
         symbol: &'static str,
     ) -> Result<()> {
         let RecurrentShape {
@@ -2099,11 +2117,13 @@ impl FatbinRecurrent {
         let total = lanes * vh * dim;
         let _ = output.require("output", total)?;
         let _ = scratch.require("scratch", total)?;
+        let _ = metadata.require("metadata", PROMPT_CHUNK_FIELDS)?;
         if total == 0 {
             return Ok(());
         }
         recording.retain(output);
         recording.retain(scratch);
+        recording.retain(metadata);
         let func = recurrent_function(self.ordinal, symbol)?;
         record_3d(
             recording,
@@ -2114,6 +2134,7 @@ impl FatbinRecurrent {
             vec![
                 Argument::buffer(output),
                 Argument::buffer(scratch),
+                Argument::buffer(metadata),
                 Argument::I32(idx(lanes)?),
                 Argument::I32(idx(vh)?),
                 Argument::I32(idx(dim)?),

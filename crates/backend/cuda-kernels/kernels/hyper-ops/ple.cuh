@@ -143,6 +143,8 @@ __device__ __forceinline__ void ple_dilated_conv_prefill_impl(
     if (active_rows <= 0 || hist > MAX_PLE_HIST) {
         return;
     }
+    x = infer_cuda::prompt_chunk_rows(x, meta, channels);
+    out = infer_cuda::prompt_chunk_rows(out, meta, channels);
     float* past = state + (static_cast<int64_t>(state_offset) * channels + ch) * hist;
     const float* w = weight + static_cast<int64_t>(ch) * kernel;
     float hbuf[MAX_PLE_HIST];
@@ -169,14 +171,15 @@ __device__ __forceinline__ void ple_dilated_conv_prefill_impl(
     }
 }
 
-// The history after the first `meta[3]` rows of a prompt chunk, into `boundary`. It reads the
+// The history after the first `prompt_chunk_boundary` rows of a prompt chunk, into `boundary`. It reads the
 // history before the chunk, so it runs ahead of the convolution; zero rows store nothing.
 template <typename T>
 __device__ __forceinline__ void ple_dilated_conv_boundary_impl(
     float* boundary, const float* state, const T* x, const int* meta, int channels, int hist) {
     await_predecessor();
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int rows = meta[3];
+    const int rows = infer_cuda::prompt_chunk_boundary(meta);
+    x = infer_cuda::prompt_chunk_rows(x, meta, channels);
     if (idx >= channels * hist || rows <= 0) {
         return;
     }

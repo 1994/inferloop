@@ -832,6 +832,8 @@ impl Recurrent for TileRecurrent {
         shape: RecurrentShape,
         output: Buffer<'_, f32>,
         scratch: Buffer<'_, f32>,
+        // Sequences start in row 0 here; only the fatbin kernels place them elsewhere.
+        _metadata: Buffer<'_, i32>,
     ) -> Result<()> {
         let scope = capture_scope(recording)?;
         let RecurrentShape {

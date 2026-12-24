@@ -6,6 +6,7 @@
 #include "common/math.cuh"
 #include "common/mma.cuh"
 #include "common/pdl.cuh"
+#include "common/prompt_chunk.cuh"
 #include "common/reduce.cuh"
 
 extern "C" __global__ void _infer_common_headers_smoke(
