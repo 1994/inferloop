@@ -575,7 +575,7 @@ fn bf16_pooled_verify_shared_fp8_kv_matches_f32() -> Result<()> {
         KV_CAPACITY,
         HIDDEN_DIM,
         (VOCAB_SIZE, VERIFY_WIDTH),
-        Some(KV_BLOCK_TOKENS),
+        Some(SLOT_WIDTH * KV_BLOCK_TOKENS),
     )?;
     let mut bf16_pool = SlotPool::new(
         &device,
@@ -585,7 +585,7 @@ fn bf16_pooled_verify_shared_fp8_kv_matches_f32() -> Result<()> {
         KV_CAPACITY,
         HIDDEN_DIM,
         (VOCAB_SIZE, VERIFY_WIDTH),
-        Some(KV_BLOCK_TOKENS),
+        Some(SLOT_WIDTH * KV_BLOCK_TOKENS),
     )?;
     // Paged KV has no rows until a slot leases pages; unleased slots would share page zero.
     for pool in [&mut f32_pool, &mut bf16_pool] {
