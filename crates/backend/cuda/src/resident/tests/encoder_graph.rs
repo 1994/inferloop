@@ -431,50 +431,62 @@ fn vision_ops_reference(
 ) -> Vec<f64> {
     let width = heads * hd;
     let half = hd / 2;
-    let x: Vec<Vec<f64>> = input
+    let input_rows: Vec<Vec<f64>> = input
         .chunks(width)
-        .map(|r| r.iter().map(|v| f64::from(*v)).collect())
+        .map(|row| row.iter().map(|val| f64::from(*val)).collect())
         .collect();
-    let qkv = Reference(weights).linear("qkv", &x, width * 3);
-    let mut q = vec![vec![0.0f64; width]; rows];
-    let mut k = vec![vec![0.0f64; width]; rows];
-    let mut v = vec![vec![0.0f64; width]; rows];
-    for r in 0..rows {
-        for h in 0..heads {
-            let dst = h * hd;
+    let qkv = Reference(weights).linear("qkv", &input_rows, width * 3);
+    let mut query = vec![vec![0.0f64; width]; rows];
+    let mut key = vec![vec![0.0f64; width]; rows];
+    let mut value = vec![vec![0.0f64; width]; rows];
+    for row in 0..rows {
+        for head in 0..heads {
+            let dst = head * hd;
             for lane in 0..half {
-                let cs = f64::from(cos[r * half + lane]);
-                let sn = f64::from(sin[r * half + lane]);
-                let (q0, q1) = (qkv[r][dst + lane], qkv[r][dst + lane + half]);
+                let cs = f64::from(cos[row * half + lane]);
+                let sn = f64::from(sin[row * half + lane]);
+                let (q0, q1) = (qkv[row][dst + lane], qkv[row][dst + lane + half]);
                 let (k0, k1) = (
-                    qkv[r][width + dst + lane],
-                    qkv[r][width + dst + lane + half],
+                    qkv[row][width + dst + lane],
+                    qkv[row][width + dst + lane + half],
                 );
-                q[r][dst + lane] = q0.mul_add(cs, -(q1 * sn));
-                q[r][dst + lane + half] = q1.mul_add(cs, q0 * sn);
-                k[r][dst + lane] = k0.mul_add(cs, -(k1 * sn));
-                k[r][dst + lane + half] = k1.mul_add(cs, k0 * sn);
-                v[r][dst + lane] = qkv[r][2 * width + dst + lane];
-                v[r][dst + lane + half] = qkv[r][2 * width + dst + lane + half];
+                query[row][dst + lane] = q0.mul_add(cs, -(q1 * sn));
+                query[row][dst + lane + half] = q1.mul_add(cs, q0 * sn);
+                key[row][dst + lane] = k0.mul_add(cs, -(k1 * sn));
+                key[row][dst + lane + half] = k1.mul_add(cs, k0 * sn);
+                value[row][dst + lane] = qkv[row][2 * width + dst + lane];
+                value[row][dst + lane + half] = qkv[row][2 * width + dst + lane + half];
             }
         }
     }
     let scale = (hd as f64).sqrt().recip();
     let mut out = Vec::with_capacity(rows * width);
-    for i in 0..rows {
-        for h in 0..heads {
-            let span = h * hd..(h + 1) * hd;
-            let scores: Vec<f64> = (0..rows)
-                .map(|j| span.clone().map(|d| q[i][d] * k[j][d]).sum::<f64>() * scale)
+    for query_row in &query {
+        for head in 0..heads {
+            let span = head * hd..(head + 1) * hd;
+            let scores: Vec<f64> = key
+                .iter()
+                .map(|key_row| {
+                    span.clone()
+                        .map(|dim| query_row[dim] * key_row[dim])
+                        .sum::<f64>()
+                        * scale
+                })
                 .collect();
             let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             let ws: Vec<f64> = scores.iter().map(|s| (s - top).exp()).collect();
             let denom: f64 = ws.iter().sum();
-            for d in span {
-                let a = (0..rows).zip(&ws).map(|(j, w)| w * v[j][d]).sum::<f64>() / denom;
-                let inner = 0.797_884_560_802_865_4_f64 * (0.044_715_f64 * a * a).mul_add(a, a);
-                let g = 0.5 * a * (1.0 + inner.tanh());
-                out.push(g / (1.0 + (-g).exp()));
+            for dim in span {
+                let attended = value
+                    .iter()
+                    .zip(&ws)
+                    .map(|(val_row, weight)| weight * val_row[dim])
+                    .sum::<f64>()
+                    / denom;
+                let inner = 0.797_884_560_802_865_4_f64
+                    * (0.044_715_f64 * attended * attended).mul_add(attended, attended);
+                let gelu_val = 0.5 * attended * (1.0 + inner.tanh());
+                out.push(gelu_val / (1.0 + (-gelu_val).exp()));
             }
         }
     }
