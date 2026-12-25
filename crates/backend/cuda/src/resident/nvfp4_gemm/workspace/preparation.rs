@@ -212,18 +212,19 @@ impl Workspace {
         if rows <= 1 {
             return Ok(());
         }
-        self.prepare_pool_rows(device, graph, weights, rows, false)
+        self.prepare_pool_rows(device, graph, weights, rows, (false, false))
     }
 
     /// Search one pool graph's row count, including the one-lane rung a lone request replays.
-    /// Projections a pooled graph hands to the vendor GEMM need no search.
+    /// `delegates` marks the rows of a graph that hands projections to the vendor GEMM; those need
+    /// no search.
     pub(crate) fn prepare_pool_rows(
         &mut self,
         device: &CudaDevice,
         graph: &DataflowGraph,
         weights: &ProgramWeights,
         rows: usize,
-        priced: bool,
+        (priced, delegates): (bool, bool),
     ) -> Result<()> {
         let mut projections = Vec::new();
         for node in &graph.nodes {
@@ -243,7 +244,7 @@ impl Workspace {
                 elements(graph, node.inputs[0])?,
             ];
             if !pool_dense_eligible(shape, priced)
-                || pool_vendor_extents(graph, weights, node, rows).is_some()
+                || (delegates && pool_vendor_extents(graph, weights, node, rows).is_some())
             {
                 continue;
             }
