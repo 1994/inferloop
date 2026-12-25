@@ -473,6 +473,7 @@ impl SpeechSynthesizer {
             request_id: job.request_id,
             groups: self.meta.num_code_groups,
             event_tx: &job.event_tx,
+            cancel,
             frame_codes: Vec::with_capacity(
                 STEADY_VOCODER_CHUNK_FRAMES * self.meta.num_code_groups,
             ),
@@ -863,6 +864,7 @@ struct AudioEmitter<'a> {
     request_id: RequestId,
     groups: usize,
     event_tx: &'a mpsc::Sender<EngineEvent>,
+    cancel: &'a AtomicBool,
     frame_codes: Vec<u32>,
     queued_frames: usize,
     first_flushed: bool,
@@ -912,6 +914,9 @@ impl AudioEmitter<'_> {
         let emit_samples = full_frames * TALKER_FRAME_SAMPLES_24K;
         let mut cursor = 0usize;
         while cursor < emit_samples {
+            if self.cancel.load(Ordering::Acquire) {
+                return Ok(());
+            }
             let chunk = self.pcm_remainder[cursor..cursor + TALKER_FRAME_SAMPLES_24K].to_vec();
             cursor += TALKER_FRAME_SAMPLES_24K;
             if self

@@ -617,10 +617,12 @@ impl RealtimeSession {
                 text: text.clone(),
             });
         }
-        effects.events.push(ServerEvent::TranscriptDelta {
-            reply_id: reply_id.get(),
-            delta: text,
-        });
+        if !text.is_empty() {
+            effects.events.push(ServerEvent::TranscriptDelta {
+                reply_id: reply_id.get(),
+                delta: text,
+            });
+        }
     }
 
     fn handle_audio_frame(
