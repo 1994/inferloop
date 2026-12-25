@@ -41,12 +41,14 @@ pub fn init() {
             .with_target(true)
             .with_ansi(color)
             .with_filter(PostStartupFilter::new(startup_done));
-        let _ = registry()
+        let installed = registry()
             .with(startup)
             .with(runtime)
             .with(step_layer())
             .try_init();
-        log::set_max_level(log::LevelFilter::Info);
+        if installed.is_ok() {
+            log::set_max_level(log::LevelFilter::Info);
+        }
         return;
     }
     let filter = EnvFilter::try_from_env("INFER_LOG")
@@ -58,8 +60,10 @@ pub fn init() {
         .with_target(true)
         .with_ansi(stderr().is_terminal())
         .with_filter(filter);
-    let _ = registry().with(log).with(step_layer()).try_init();
-    log::set_max_level(dependencies);
+    let installed = registry().with(log).with(step_layer()).try_init();
+    if installed.is_ok() {
+        log::set_max_level(dependencies);
+    }
 }
 
 /// Level up to which dependencies using the `log` facade build their records.
