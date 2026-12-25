@@ -26,7 +26,10 @@ const TILE_PLACEHOLDER: [usize; 2] = [32, 64];
 const VERIFY_M: usize = 128;
 const VERIFY_N: usize = 256;
 const VERIFY_K: usize = 256;
-const VERIFY_ABS_TOLERANCE: f32 = 1.0e-2;
+/// Largest difference between the two products, as a share of the largest output. Hopper's FP8
+/// tensor cores accumulate with about 14 bits, so two correct products differ by the order of
+/// their sums; a wrong layout or scale differs by a large part of the output.
+const VERIFY_RELATIVE_TOLERANCE: f32 = 1.0 / 256.0;
 const VERIFY_MIN_SIGNAL: f32 = 0.1;
 
 const FP8_SIGN_MASK: u8 = 0x80;
@@ -390,7 +393,7 @@ fn verify_block_fp8_on_device(
         d_w.operand().address(),
         d_out_lt.buffer().address(),
     ];
-    let Some(max_abs_err) = run_verify_comparison(
+    let Some((max_abs_err, max_abs_ref)) = run_verify_comparison(
         context,
         device,
         kernels,
@@ -413,12 +416,14 @@ fn verify_block_fp8_on_device(
         return Ok(false);
     };
 
-    let ok = max_abs_err <= VERIFY_ABS_TOLERANCE;
+    let tolerance = VERIFY_RELATIVE_TOLERANCE * max_abs_ref;
+    let ok = max_abs_err <= tolerance;
     if ok {
         tracing::info!(
             target: "infer::cuda",
             ordinal = device.ordinal(),
             max_abs_err,
+            tolerance,
             "verified cuBLASLt BLK128x128_32F x VEC128_32F block FP8 GEMM"
         );
     } else {
@@ -426,7 +431,7 @@ fn verify_block_fp8_on_device(
             target: "infer::cuda",
             ordinal = device.ordinal(),
             max_abs_err,
-            tolerance = VERIFY_ABS_TOLERANCE,
+            tolerance,
             "cuBLASLt block FP8 GEMM failed self-verification; falling back to native MMA"
         );
     }
@@ -509,7 +514,7 @@ fn run_verify_comparison(
     scale_ptrs: [u64; 2],
     buffers: VerifyBuffers<'_>,
     w_scale_stride: usize,
-) -> Result<Option<f32>> {
+) -> Result<Option<(f32, f32)>> {
     let VerifyBuffers {
         x: d_x,
         w: d_w,
@@ -568,7 +573,7 @@ fn run_verify_comparison(
     let mut max_abs_ref = 0.0_f32;
     for (&actual, &expected) in got_lt.iter().zip(&got_ref) {
         if !actual.is_finite() || !expected.is_finite() {
-            return Ok(Some(f32::INFINITY));
+            return Ok(Some((f32::INFINITY, max_abs_ref)));
         }
         max_abs_err = max_abs_err.max((actual - expected).abs());
         max_abs_ref = max_abs_ref.max(expected.abs());
@@ -576,5 +581,5 @@ fn run_verify_comparison(
     if max_abs_ref < VERIFY_MIN_SIGNAL {
         return Ok(None);
     }
-    Ok(Some(max_abs_err))
+    Ok(Some((max_abs_err, max_abs_ref)))
 }

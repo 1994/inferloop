@@ -2,41 +2,28 @@
 use super::catalog;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::{
-    Argument, Function, LaunchSpec, Module, cutlass_fmha_sm90a_image, flashinfer_fa3_sm90a_image,
+    Argument, Function, LaunchSpec, Module, cutlass_fmha_sm90a_image, encode_tensor_map,
+    flashinfer_fa3_sm90a_image,
 };
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::catalog::{
     ATTENTION_PREFILL_CUTLASS_FMHA_SM90A, ATTENTION_PREFILL_FA3_BF16,
 };
+use infer_cuda_kernels::contract::fa3::{Fa3Kernel, Fa3Operands, Fa3Precision};
 use std::sync::Arc;
 
-/// Paged KV block sizes supported by Hopper `sm_90a` FA3 kernels.
-const PAGE_16: usize = 16;
-const PAGE_32: usize = 32;
 /// Head dimensions instantiated by Hopper `sm_90a` CUTLASS FMHA kernels.
 const HEAD_DIM_192: usize = 192;
-/// Warpgroup thread count for FA3 (`1` warpgroup = `128` threads).
-pub const FA3_THREADS: u32 = 128;
-/// Query tile rows per FA3 CTA.
-pub const FA3_CTA_Q: u32 = 64;
 /// Cooperative thread count for CUTLASS FMHA `sm_90a` (`2` warpgroups = `256` threads).
 pub const CUTLASS_THREADS: u32 = 256;
 /// Query tile rows per CUTLASS FMHA `sm_90a` CTA.
 pub const CUTLASS_CTA_Q: u32 = 128;
 
-/// Loaded Hopper `sm_90a` FA3 paged prefill kernels (`page_size = 16` and `32`).
+/// `FlashInfer`'s FA3 paged prefill kernels, each with the function loaded for it.
 #[derive(Clone)]
 pub struct Fa3Kernels {
-    bf16_d64_p16: Arc<Function>,
-    bf16_d64_p32: Arc<Function>,
-    bf16_d128_p16: Arc<Function>,
-    bf16_d128_p32: Arc<Function>,
-    bf16_d256_p16: Arc<Function>,
-    bf16_d256_p32: Arc<Function>,
-    fp8_d128_p16: Arc<Function>,
-    fp8_d128_p32: Arc<Function>,
-    fp8_d256_p16: Arc<Function>,
-    fp8_d256_p32: Arc<Function>,
+    kernels: Vec<(Fa3Kernel, Arc<Function>)>,
+    multiprocessors: u32,
 }
 
 /// Loaded Hopper `sm_90a` CUTLASS FMHA kernels for `(64,64)`, `(128,128)`, and `(192,128)`.
@@ -72,6 +59,15 @@ fn load_fn(module: &Module, name: &str, smem_bytes: u32) -> Result<Arc<Function>
         .map_err(device_error)
 }
 
+/// Every precision and head dimension FA3 is instantiated for.
+const FA3_SHAPES: [(Fa3Precision, usize); 5] = [
+    (Fa3Precision::Bf16, catalog::HEAD_DIM_64),
+    (Fa3Precision::Bf16, catalog::HEAD_DIM_128),
+    (Fa3Precision::Bf16, catalog::HEAD_DIM_256),
+    (Fa3Precision::Fp8, catalog::HEAD_DIM_128),
+    (Fa3Precision::Fp8, catalog::HEAD_DIM_256),
+];
+
 impl Fa3Kernels {
     /// Load the `sm_90a` FA3 fatbin when running on Hopper (`sm_90`).
     ///
@@ -85,110 +81,76 @@ impl Fa3Kernels {
             return Ok(None);
         };
         let module = device.tile().load_image(image).map_err(device_error)?;
+        let kernels = FA3_SHAPES
+            .into_iter()
+            .flat_map(|(precision, dim)| [(precision, dim, false), (precision, dim, true)])
+            .filter_map(|(precision, dim, windowed)| Fa3Kernel::new(precision, dim, windowed))
+            .map(|kernel| {
+                let function = load_fn(&module, &kernel.symbol(), kernel.shared_memory())?;
+                Ok((kernel, function))
+            })
+            .collect::<Result<_>>()?;
         Ok(Some(Self {
-            bf16_d64_p16: load_fn(
-                &module,
-                "fa3_sm90a_prefill_paged_bf16_d64_p16",
-                catalog::FA3_BF16_SMEM_D64,
-            )?,
-            bf16_d64_p32: load_fn(
-                &module,
-                "fa3_sm90a_prefill_paged_bf16_d64_p32",
-                catalog::FA3_BF16_SMEM_D64,
-            )?,
-            bf16_d128_p16: load_fn(
-                &module,
-                "fa3_sm90a_prefill_paged_bf16_d128_p16",
-                catalog::FA3_BF16_SMEM_D128,
-            )?,
-            bf16_d128_p32: load_fn(
-                &module,
-                "fa3_sm90a_prefill_paged_bf16_d128_p32",
-                catalog::FA3_BF16_SMEM_D128,
-            )?,
-            bf16_d256_p16: load_fn(
-                &module,
-                "fa3_sm90a_prefill_paged_bf16_d256_p16",
-                catalog::FA3_BF16_SMEM_D256,
-            )?,
-            bf16_d256_p32: load_fn(
-                &module,
-                "fa3_sm90a_prefill_paged_bf16_d256_p32",
-                catalog::FA3_BF16_SMEM_D256,
-            )?,
-            fp8_d128_p16: load_fn(
-                &module,
-                "fa3_sm90a_prefill_paged_fp8_d128_p16",
-                catalog::FA3_FP8_SMEM_D128,
-            )?,
-            fp8_d128_p32: load_fn(
-                &module,
-                "fa3_sm90a_prefill_paged_fp8_d128_p32",
-                catalog::FA3_FP8_SMEM_D128,
-            )?,
-            fp8_d256_p16: load_fn(
-                &module,
-                "fa3_sm90a_prefill_paged_fp8_d256_p16",
-                catalog::FA3_FP8_SMEM_D256,
-            )?,
-            fp8_d256_p32: load_fn(
-                &module,
-                "fa3_sm90a_prefill_paged_fp8_d256_p32",
-                catalog::FA3_FP8_SMEM_D256,
-            )?,
+            kernels,
+            multiprocessors: device.profile()?.multiprocessors,
         }))
     }
 
-    /// Build a BF16 FA3 `LaunchSpec` for `dim` in `{64, 128, 256}` and `page_size` in `{16, 32}`.
+    /// Build the launch of upstream's paged prefill at head dimension `dim` over pages of
+    /// the catalog's KV page size. Call it while the recording that takes the launch is open: encoding
+    /// the query copy needs the device context.
     ///
     /// # Errors
-    /// Rejects unsupported `(dim, page_size)` or invalid head counts.
-    pub fn build_bf16_launch(
+    /// Rejects dimensions no kernel covers, invalid head counts, or a failed encoding.
+    pub fn build_launch(
         &self,
         stream: usize,
+        precision: Fa3Precision,
         dim: usize,
-        page_size: usize,
         args: PagedLaunchArgs,
     ) -> Result<LaunchSpec> {
-        let (func, smem) = match (dim, page_size) {
-            (catalog::HEAD_DIM_64, PAGE_16) => (&self.bf16_d64_p16, catalog::FA3_BF16_SMEM_D64),
-            (catalog::HEAD_DIM_64, PAGE_32) => (&self.bf16_d64_p32, catalog::FA3_BF16_SMEM_D64),
-            (catalog::HEAD_DIM_128, PAGE_16) => (&self.bf16_d128_p16, catalog::FA3_BF16_SMEM_D128),
-            (catalog::HEAD_DIM_128, PAGE_32) => (&self.bf16_d128_p32, catalog::FA3_BF16_SMEM_D128),
-            (catalog::HEAD_DIM_256, PAGE_16) => (&self.bf16_d256_p16, catalog::FA3_BF16_SMEM_D256),
-            (catalog::HEAD_DIM_256, PAGE_32) => (&self.bf16_d256_p32, catalog::FA3_BF16_SMEM_D256),
-            _ => {
-                return Err(Error::unsupported(format!(
-                    "FA3 BF16 does not support dim={dim}, page_size={page_size}"
-                )));
-            }
+        let wanted = Fa3Kernel::new(precision, dim, args.window_left >= 0);
+        let (kernel, function) = self
+            .kernels
+            .iter()
+            .find(|(kernel, _)| Some(*kernel) == wanted)
+            .ok_or_else(|| Error::unsupported(format!("no FA3 {precision:?} kernel for {dim}")))?;
+        let (heads, kv_heads) = args.head_counts()?;
+        let operands = Fa3Operands {
+            query: args.q_ptr,
+            keys: args.k_ptr,
+            values: args.v_ptr,
+            pages: args.page_table_ptr,
+            output: args.o_ptr,
+            lse: 0,
+            used: args.used_ptr,
+            lanes: args.lanes,
+            heads,
+            kv_heads,
+            capacity: args.capacity,
+            window_left: args.window_left,
+            sm_scale: args.sm_scale,
         };
-        build_spec(func, FA3_CTA_Q, FA3_THREADS, smem, stream, args)
+        let descriptor = encode_tensor_map(&kernel.query_map(&operands))?;
+        let grid = kernel.grid(self.multiprocessors, args.lanes, heads);
+        let launch = LaunchSpec::grid_1d(Arc::clone(function), grid, kernel.threads(), Vec::new())
+            .pinned_to_stream(stream)
+            .with_shared_mem(kernel.shared_memory());
+        Ok(kernel
+            .parameters(&operands, &descriptor)
+            .into_iter()
+            .fold(launch, LaunchSpec::with_struct_argument))
     }
+}
 
-    /// Build an FP8 FA3 `LaunchSpec` for `dim` in `{128, 256}` and `page_size` in `{16, 32}`.
-    ///
-    /// # Errors
-    /// Rejects unsupported `(dim, page_size)` or invalid head counts.
-    pub fn build_fp8_launch(
-        &self,
-        stream: usize,
-        dim: usize,
-        page_size: usize,
-        args: PagedLaunchArgs,
-    ) -> Result<LaunchSpec> {
-        let (func, smem) = match (dim, page_size) {
-            (catalog::HEAD_DIM_128, PAGE_16) => (&self.fp8_d128_p16, catalog::FA3_FP8_SMEM_D128),
-            (catalog::HEAD_DIM_128, PAGE_32) => (&self.fp8_d128_p32, catalog::FA3_FP8_SMEM_D128),
-            (catalog::HEAD_DIM_256, PAGE_16) => (&self.fp8_d256_p16, catalog::FA3_FP8_SMEM_D256),
-            (catalog::HEAD_DIM_256, PAGE_32) => (&self.fp8_d256_p32, catalog::FA3_FP8_SMEM_D256),
-            _ => {
-                return Err(Error::unsupported(format!(
-                    "FA3 FP8 does not support dim={dim}, page_size={page_size}"
-                )));
-            }
-        };
-        build_spec(func, FA3_CTA_Q, FA3_THREADS, smem, stream, args)
+impl PagedLaunchArgs {
+    /// Query and KV head counts, with every KV head serving a whole group of query heads.
+    fn head_counts(&self) -> Result<(u32, u32)> {
+        if self.heads <= 0 || self.kv_heads <= 0 || self.heads % self.kv_heads != 0 {
+            return Err(Error::invalid("invalid Hopper attention head counts"));
+        }
+        let convert = |value| u32::try_from(value).map_err(|_| Error::invalid("head count"));
+        Ok((convert(self.heads)?, convert(self.kv_heads)?))
     }
 }
 
@@ -266,13 +228,12 @@ fn build_spec(
     stream: usize,
     args: PagedLaunchArgs,
 ) -> Result<LaunchSpec> {
-    if args.heads <= 0 || args.kv_heads <= 0 || args.heads % args.kv_heads != 0 {
-        return Err(Error::invalid("invalid Hopper attention head counts"));
-    }
-    let group_size = u32::try_from(args.heads / args.kv_heads)
-        .map_err(|_| Error::invalid("group size overflow"))?;
-    let grid_z = u32::try_from(args.kv_heads).map_err(|_| Error::invalid("kv_heads overflow"))?;
-    let grid_x = args.lanes.saturating_mul(group_size).div_ceil(cta_q).max(1);
+    let (heads, grid_z) = args.head_counts()?;
+    let grid_x = args
+        .lanes
+        .saturating_mul(heads / grid_z)
+        .div_ceil(cta_q)
+        .max(1);
     Ok(LaunchSpec::new(
         Arc::clone(func),
         (grid_x, 1, grid_z),

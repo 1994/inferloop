@@ -27,7 +27,7 @@ Runtime 通过静态的 `BackendProvider` 协调资源与 ticket。设备 buffer
 
 ### Kernel 目录
 
-同一个算子可以有多个实现：项目自己的 AOT / cuTile kernel、cuBLAS / cuBLASLt、FlashInfer、CUTLASS，以后还有 FA3 等外部库。每个实现在后端的目录里声明为一个 **cell**（`infer_ir::kernel_catalog::KernelCell`），能力报告、兼容性摘要、诊断与实现的合格判断都只读这些声明，接入一个实现就是声明一个 cell，而不是在各个消费方加分支。
+同一个算子可以有多个实现：项目自己的 AOT / cuTile kernel、cuBLAS / cuBLASLt、FlashInfer（含 Hopper 上的 FA3）、CUTLASS 等外部库。每个实现在后端的目录里声明为一个 **cell**（`infer_ir::kernel_catalog::KernelCell`），能力报告、兼容性摘要、诊断与实现的合格判断都只读这些声明，接入一个实现就是声明一个 cell，而不是在各个消费方加分支。
 
 | 声明 | 内容 |
 |---|---|

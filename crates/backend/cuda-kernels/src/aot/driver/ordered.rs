@@ -3,8 +3,8 @@
 //! Neither an allocation nor a free here waits for the device. Bulk copies run on their own
 //! stream, so kernels keep running beside them; events order the two streams.
 use super::{
-    Buffer, CuDevice, CuDeviceptr, CuEvent, CuResult, CuStream, Device, Driver,
-    EVENT_DISABLE_TIMING, Library, Pinned, RECORD_DEFAULT, Session, symbol,
+    Buffer, CUDA_ERROR_OUT_OF_MEMORY, CuDevice, CuDeviceptr, CuEvent, CuResult, CuStream, Device,
+    Driver, EVENT_DISABLE_TIMING, Library, Pinned, RECORD_DEFAULT, Session, symbol,
 };
 use infer_core::{Error, Result};
 use std::ffi::c_void;
@@ -220,15 +220,20 @@ impl Session {
     /// can only give a block back once its queued free has run. `false` while a stream captures,
     /// which waiting would break.
     pub(super) fn release_unused(&self) -> Result<bool> {
-        let Ok(_idle) = self.outside_capture() else {
+        let Ok(idle) = self.outside_capture() else {
             return Ok(false);
         };
+        self.trim(&idle)?;
+        Ok(true)
+    }
+
+    /// [`Self::release_unused`] under the guard that keeps a capture from starting.
+    fn trim(&self, _idle: &RwLockReadGuard<'_, ()>) -> Result<()> {
         self.synchronize()?;
         self.synchronize_bulk()?;
         // SAFETY: the pool belongs to this session.
         let status = unsafe { (self.driver.ordered.pool_trim)(self.ordered.pool, 0) };
-        self.driver.check(status)?;
-        Ok(true)
+        self.driver.check(status)
     }
 
     /// Free the blocks dropped during the capture that just ended.
@@ -304,18 +309,26 @@ impl Device {
     /// # Errors
     /// Fails when the device has no room for the allocation, or while its stream captures.
     pub fn alloc_ordered(&self, bytes: usize) -> Result<Buffer> {
-        let _idle = self.session.outside_capture()?;
+        let idle = self.session.outside_capture()?;
         self.session.bind()?;
         let mut pointer: CuDeviceptr = 0;
-        // SAFETY: `pointer` is writable; the pool and stream belong to this session.
-        let status = unsafe {
-            (self.session.driver.ordered.pool_alloc)(
-                &raw mut pointer,
-                bytes,
-                self.session.ordered.pool,
-                self.session.stream,
-            )
+        let mut allocate = || {
+            // SAFETY: `pointer` is writable; the pool and stream belong to this session.
+            unsafe {
+                (self.session.driver.ordered.pool_alloc)(
+                    &raw mut pointer,
+                    bytes,
+                    self.session.ordered.pool,
+                    self.session.stream,
+                )
+            }
         };
+        let mut status = allocate();
+        if status == CUDA_ERROR_OUT_OF_MEMORY {
+            self.session.trim(&idle)?;
+            // The pool's unused blocks were too small or still waiting for their queued free.
+            status = allocate();
+        }
         self.session.driver.check(status)?;
         Ok(Buffer {
             session: Arc::clone(&self.session),
