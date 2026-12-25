@@ -1,5 +1,5 @@
 //! External rows reach their lanes whichever subset of them a step supplies.
-use super::super::external::ExternalRows;
+use super::ExternalRows;
 use crate::device::CudaDevice;
 use std::error::Error;
 use std::result::Result;

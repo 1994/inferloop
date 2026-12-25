@@ -140,3 +140,6 @@ impl ExternalRows {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;
