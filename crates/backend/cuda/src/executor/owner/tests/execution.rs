@@ -223,6 +223,7 @@ pub(super) fn drive(
         let executor = backend.ready.as_deref_mut().unwrap();
         executor.check_tasks(program, &plan, tasks)?;
         let result = block_on(executor.execute(tasks));
+        executor.follow(tasks, result.is_ok())?;
         block_on(executor.loaded.device().fence())?;
         executor.busy = false;
         backend.view.refresh(executor)?;

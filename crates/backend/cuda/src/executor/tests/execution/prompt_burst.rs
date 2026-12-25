@@ -68,6 +68,7 @@ fn state(index: usize) -> Result<StateId> {
 fn run(backend: &mut CudaExecutor, tasks: &[ExecutionTask]) -> Result<Vec<Vec<f32>>> {
     backend.prepare_execution()?;
     let result = block_on(backend.execute(tasks));
+    backend.follow(tasks, result.is_ok())?;
     let fence = block_on(backend.loaded.device().fence());
     backend.busy = false;
     fence?;

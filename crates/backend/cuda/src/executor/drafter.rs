@@ -202,6 +202,7 @@ impl DraftStrategy for MtpHeadStrategy {
 
     fn detach(&mut self) {
         drop(self.pool.take());
+        self.catch_up.clear();
     }
 
     fn settles_after_verify(&self) -> bool {

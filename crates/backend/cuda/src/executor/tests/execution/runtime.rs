@@ -206,6 +206,7 @@ fn run_media_position_tasks(
     use crate::device::asynchronous::block_on;
     executor.prepare_execution()?;
     let outputs = block_on(executor.execute(tasks));
+    executor.follow(tasks, outputs.is_ok())?;
     let fence = block_on(executor.loaded.device().fence());
     executor.busy = false;
     fence?;
