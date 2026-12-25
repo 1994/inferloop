@@ -31,7 +31,7 @@ const DEFAULT_MAX_TALKER_PREFILL: usize = 512;
 const DEFAULT_MAX_SPEECH_FRAMES: usize = 600;
 const TALKER_KV_HEADROOM: usize = 16;
 const ASSISTANT_HEADER_TOKENS: usize = 3;
-const FIRST_VOCODER_CHUNK_FRAMES: usize = 1;
+const FIRST_VOCODER_CHUNK_FRAMES: usize = 2;
 const STEADY_VOCODER_CHUNK_FRAMES: usize = 4;
 const SPEECH_JOB_QUEUE_CAPACITY: usize = 8;
 const DEFAULT_SUPPRESS_TAIL_TOKENS: usize = 1024;
@@ -236,43 +236,108 @@ enum SpeechBackend {
 impl SpeechBackend {
     fn open(device_index: usize, talker_dir: &Path, code2wav_dir: &Path) -> Result<Self> {
         #[cfg(cuda_backend)]
-        {
+        let mut backend = {
             let talker = CudaTalker::open_dir(device_index, talker_dir, "")?;
             let vocoder = CudaVocoder::open_dir(device_index, code2wav_dir)?;
             let t_state =
                 talker.new_state(1, DEFAULT_MAX_TALKER_PREFILL, DEFAULT_MAX_TALKER_SEQ)?;
             let v_state = vocoder.new_state(STEADY_VOCODER_CHUNK_FRAMES)?;
-            Ok(Self::Cuda {
+            Self::Cuda {
                 talker,
                 vocoder,
                 t_state,
                 v_state,
                 t_max_rows: DEFAULT_MAX_TALKER_PREFILL,
                 t_max_seq: DEFAULT_MAX_TALKER_SEQ,
-            })
-        }
+            }
+        };
         #[cfg(all(not(cuda_backend), metal_backend))]
-        {
+        let mut backend = {
             let _ = device_index;
             let talker = MetalTalker::open_dir(talker_dir, "")?;
             let vocoder = MetalVocoder::open_dir(code2wav_dir)?;
             let t_state = talker.new_state(DEFAULT_MAX_TALKER_PREFILL, DEFAULT_MAX_TALKER_SEQ)?;
             let v_state = vocoder.new_state(STEADY_VOCODER_CHUNK_FRAMES)?;
-            Ok(Self::Metal {
+            Self::Metal {
                 talker,
                 vocoder,
                 t_state,
                 v_state,
                 t_max_rows: DEFAULT_MAX_TALKER_PREFILL,
                 t_max_seq: DEFAULT_MAX_TALKER_SEQ,
-            })
-        }
+            }
+        };
         #[cfg(all(not(cuda_backend), not(metal_backend)))]
         {
             let _ = (device_index, talker_dir, code2wav_dir);
-            Err(Error::unsupported(
+            return Err(Error::unsupported(
                 "omni speech synthesis requires CUDA or Metal backend",
-            ))
+            ));
+        }
+        #[cfg(any(cuda_backend, metal_backend))]
+        {
+            backend.warmup()?;
+            Ok(backend)
+        }
+    }
+
+    #[cfg(any(cuda_backend, metal_backend))]
+    fn warmup(&mut self) -> Result<()> {
+        match self {
+            #[cfg(cuda_backend)]
+            Self::Cuda {
+                talker,
+                vocoder,
+                t_state,
+                v_state,
+                ..
+            } => {
+                let hidden = talker.config().hidden_size;
+                let groups = talker.config().num_code_groups;
+                let zero_emb = vec![0.0_f32; hidden];
+                let _ = talker.prefill(t_state, &zero_emb, &[[0, 0, 0]])?;
+                let _ = talker.step_frame_batched(
+                    t_state,
+                    1,
+                    &zero_emb,
+                    FrameSampling::greedy(0, 0, 0),
+                    false,
+                )?;
+                let mut pcm = Vec::new();
+                for chunk in [FIRST_VOCODER_CHUNK_FRAMES, STEADY_VOCODER_CHUNK_FRAMES] {
+                    let codes = vec![0_u32; chunk * groups];
+                    pcm.clear();
+                    vocoder.decode_pcm16_into(v_state, &codes, chunk, &mut pcm)?;
+                }
+                vocoder.reset_state(v_state)?;
+                Ok(())
+            }
+            #[cfg(metal_backend)]
+            Self::Metal {
+                talker,
+                vocoder,
+                t_state,
+                v_state,
+                ..
+            } => {
+                let hidden = talker.config().hidden_size;
+                let groups = talker.config().num_code_groups;
+                let zero_emb = vec![0.0_f32; hidden];
+                let (last_h, _) = talker.prefill(t_state, &zero_emb, &[[0, 0, 0]])?;
+                let (_, next_emb) = talker.predict_codes_and_next_embed(
+                    t_state,
+                    &last_h,
+                    0,
+                    &zero_emb,
+                    |_, _| Ok(0),
+                )?;
+                let _ = talker.decode_step(t_state, &next_emb, &[[1, 1, 1]])?;
+                let mut pcm = Vec::new();
+                let codes = vec![0_u32; FIRST_VOCODER_CHUNK_FRAMES * groups];
+                vocoder.decode_pcm16_into(v_state, &codes, FIRST_VOCODER_CHUNK_FRAMES, &mut pcm)?;
+                v_state.reset()?;
+                Ok(())
+            }
         }
     }
 
@@ -375,7 +440,11 @@ impl SpeechSynthesizer {
             codec_think_bos_id: self.meta.codec_think_bos_id,
             codec_think_eos_id: self.meta.codec_think_eos_id,
         };
-        let user_len = job.user_prompt_tokens.len();
+        let user_tokens = job
+            .user_prompt_tokens
+            .strip_suffix(&self.special.assistant_header)
+            .unwrap_or(&job.user_prompt_tokens);
+        let user_len = user_tokens.len();
         let user_pos: Vec<usize> = (0..user_len).collect();
         let user_mask = vec![false; user_len];
         let mut assistant_tokens = Vec::with_capacity(self.special.assistant_header.len() + 1);
@@ -391,11 +460,8 @@ impl SpeechSynthesizer {
                 user_pos_3d: None,
             },
         )?;
-        let (prefill_embeds, pos_3d) = self.build_prefill_embeds(
-            &plan.prefill_rows,
-            &job.user_prompt_tokens,
-            &assistant_tokens,
-        )?;
+        let (prefill_embeds, pos_3d) =
+            self.build_prefill_embeds(&plan.prefill_rows, user_tokens, &assistant_tokens)?;
         let suppress_tail = self
             .backend
             .vocab_size()

@@ -111,24 +111,42 @@ impl CudaExecutor {
         !self.home_eligible(capacity, readout, allow_speculation)
     }
 
+    /// Whether a resident slot pool is incompatible with an incoming reservation.
+    pub(super) const fn pool_incompatible_for_reservation(
+        allow_home: bool,
+        compact_readout: bool,
+        pool_admits: bool,
+    ) -> bool {
+        !allow_home || !compact_readout || !pool_admits
+    }
+
     /// Release a prewarmed pool only when no live sequence relies on it, the request
     /// cannot use it, and ordinary cache reclamation cannot satisfy the quote.
     pub(super) fn prepare_reservation_for(
         &mut self,
         capacity: usize,
         readout: OutputReadout,
+        allow_home: bool,
+        media_bytes: u64,
     ) -> Result<()> {
         let Some(pool) = &self.slots else {
             return Ok(());
         };
         if !self.states.is_empty()
-            || (super::is_compact_readout(readout) && pool.admits(capacity))
+            || !Self::pool_incompatible_for_reservation(
+                allow_home,
+                super::is_compact_readout(readout),
+                pool.admits(capacity),
+            )
             || pool.free_slots() != pool.width()
             || !self.drafter.idle()
         {
             return Ok(());
         }
-        let needed = self.reservation_budget(capacity, readout, true)?;
+        let needed = self
+            .reservation_budget(capacity, readout, true)?
+            .checked_add(media_bytes)
+            .ok_or_else(|| Error::invalid("media reservation footprint overflow"))?;
         let scratch = self.loaded.pending_prompt_scratch_bytes(true)?;
         let reclaimable = self
             .pool
@@ -239,13 +257,13 @@ impl CudaExecutor {
         if allow_home {
             self.resolve_request_pool(id, capacity, readout)?;
         }
-        self.prepare_reservation_for(capacity, readout)?;
+        let media_bytes = self.media_footprint(media)?;
+        self.prepare_reservation_for(capacity, readout, allow_home, media_bytes)?;
         if allow_home && self.reserve_home(id, capacity, readout, allow_speculation)? {
             return Ok(());
         }
         let private_verification =
             !allow_home || self.private_verification_for(capacity, readout, allow_speculation);
-        let media_bytes = self.media_footprint(media)?;
         let budget = self
             .reservation_budget(capacity, readout, private_verification)?
             .checked_add(media_bytes)
