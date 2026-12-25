@@ -342,7 +342,7 @@ impl CudaVocoder {
         let codes_dst = slice_u32(&state.codes_buf, expected_codes)?;
         rt.enqueue(|t| t.upload(&mut state.codes_staging, codes_dst, codes))
             .map_err(device_error)?;
-        let out_samples = self.run_pipeline(state, &state.codes_buf, frames)?;
+        let out_samples = self.run_pipeline(state, frames)?;
         if out_samples > 0 {
             let out_slice = slice_f32(&state.out_buf, out_samples)?;
             let host = self
@@ -411,12 +411,7 @@ impl CudaVocoder {
         Ok(all)
     }
 
-    fn run_pipeline(
-        &self,
-        state: &mut CudaVocoderState,
-        codes_dev: &Allocation<u32>,
-        frames: usize,
-    ) -> Result<usize> {
+    fn run_pipeline(&self, state: &mut CudaVocoderState, frames: usize) -> Result<usize> {
         let stream = self.device.tile().stream_id();
         let mut hist_idx = 0usize;
         let mut prev_idx = 0usize;
@@ -424,7 +419,7 @@ impl CudaVocoder {
         // 1. Codebook embedding mean -> act_a.
         self.launchers.codebook_embed_mean(
             stream,
-            codes_dev.operand(),
+            state.codes_buf.operand(),
             self.weights.code_embedding.operand(),
             slice_f32(&state.act_a, frames * h)?,
             frames,

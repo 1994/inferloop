@@ -1,7 +1,7 @@
 //! Slot-indexed prefill, zero-allocation text projection, and CUDA-Graph-captured batched steps.
 use super::stream::{
-    CudaTalker, CudaTalkerState, FrameSampling, GemmShape, MROPE_AXES, slice_bf16, slice_f32,
-    slice_f32_off, slice_u32, slice_u32_off, to_u32,
+    CudaTalker, CudaTalkerState, FrameSampling, GemmShape, MROPE_AXES, slice_f32, slice_f32_off,
+    slice_u32, slice_u32_off, to_u32,
 };
 use super::weights::{CpLayerWeights, TalkerLayerWeights};
 use crate::device::device_error;
@@ -215,8 +215,6 @@ impl CudaTalker {
         rows: usize,
     ) -> Result<()> {
         let c = &self.config;
-        let h = c.hidden_size;
-        let q_w = c.query_heads * c.head_dim;
         let kv_w = c.kv_heads * c.head_dim;
         let cache_stride = state.max_seq * kv_w;
         #[expect(
