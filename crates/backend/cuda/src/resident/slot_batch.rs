@@ -121,7 +121,7 @@ fn pool_workspace(
     let mut workspace = nvfp4_gemm::Workspace::pool(device, graph, weights, &widths)?;
     let priced = verify >= 2 && graph.features.is_some();
     for &rows in &widths[1..] {
-        workspace.prepare_pool_rows(device, graph, weights, rows, priced)?;
+        workspace.prepare_pool_rows(device, graph, weights, rows, (priced, true))?;
     }
     workspace.limit_library_rows(lanes);
     Ok(workspace)
@@ -966,7 +966,7 @@ impl SlotPool {
         (states, fp8, tables): (&mut SlotStates, &mut [NarrowCaches], &Tables),
         (external, (lane_rows, lane_external), lane_fusion): (
             &Allocation<f32>,
-            (&Allocation<f32>, &mut Vec<Allocation<f32>>),
+            &mut LaneRows,
             &mut Vec<Option<program::FusionWorkspace>>,
         ),
         (nvfp4, attention, lanes_attention, vendor): (
@@ -1065,7 +1065,7 @@ impl SlotPool {
         let base_lanes = if verify >= 2 { width * verify } else { width };
         let sd_geom = self_draft_weights.map(|w| (width, w.tree_budget));
         let lanes = sd_geom.map_or(base_lanes, |(s, b)| base_lanes.max(s * b));
-        let (external, (lane_rows, mut lane_external), pinned_external, mut lane_fusion) =
+        let (external, mut lane_rows, pinned_external, mut lane_fusion) =
             Self::lane_inputs(device, weights.fusion.is_some(), lanes, hidden)?;
         let mut attention = Self::pool_attention(
             device,
@@ -1094,11 +1094,7 @@ impl SlotPool {
             weights,
             (width, capacity, vocabulary, verify),
             (&mut states, &mut fp8, &tables),
-            (
-                &external,
-                (&lane_rows, &mut lane_external),
-                &mut lane_fusion,
-            ),
+            (&external, &mut lane_rows, &mut lane_fusion),
             (
                 &mut nvfp4,
                 &mut attention,
@@ -1137,7 +1133,7 @@ impl SlotPool {
             _nvfp4: nvfp4,
             _attention: attention,
             _lanes_attention: lanes_attention,
-            lane_external,
+            lane_external: lane_rows.1,
             external_uploaded: vec![false; lanes],
             pinned_external,
             _lane_fusion: lane_fusion,

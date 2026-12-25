@@ -379,10 +379,10 @@ pub(super) fn warm(builder: &mut BatchBuilder<'_>, rows: usize) -> Result<()> {
         return Ok(());
     };
     let [hidden, columns] = weight.shape();
-    match vendor(builder) {
-        Some(vendor) => vendor.warm(rows, weight, hidden, columns),
-        None => Ok(()),
+    if let Some(vendor) = vendor(builder) {
+        vendor.warm(rows, weight, hidden, columns)?;
     }
+    Ok(())
 }
 
 /// Gather every embedding row, normalize every embedding and external hidden
