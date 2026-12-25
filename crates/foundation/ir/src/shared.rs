@@ -19,15 +19,6 @@ impl<T> Shared<T> {
     }
 }
 
-impl<T: PartialEq> Shared<T> {
-    /// Become a clone of `other` when both hold equal values, so later comparisons are free.
-    pub fn unify(&mut self, other: &Self) {
-        if self == other {
-            self.clone_from(other);
-        }
-    }
-}
-
 /// Cloning shares the value, whatever it is.
 impl<T> Clone for Shared<T> {
     fn clone(&self) -> Self {

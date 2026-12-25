@@ -18,17 +18,14 @@ fn clones_compare_without_reading_the_value() {
     let reads = Cell::new(0);
     let first = Shared::from(Costly(7, &reads));
     let mut equal = Shared::from(Costly(7, &reads));
-    let mut other = Shared::from(Costly(8, &reads));
+    let other = Shared::from(Costly(8, &reads));
     assert!(first == first.clone());
     assert_eq!(reads.get(), 0);
     assert!(first == equal && first != other);
     assert_eq!(reads.get(), 2);
-    equal.unify(&first);
-    other.unify(&first);
-    reads.set(0);
+    equal = first.clone();
     assert!(first == equal);
-    assert_eq!(reads.get(), 0);
-    assert!(first != other, "unequal values stay apart");
+    assert_eq!(reads.get(), 2);
 }
 
 #[test]

@@ -501,18 +501,14 @@ impl CudaExecutor {
     /// # Errors
     /// Rejects invalid lowering, unavailable kernels or insufficient workspace.
     pub fn compile(&self, id: ProgramId) -> Result<ExecutionProgram> {
-        let mut program = compile_resident_program(
+        compile_resident_program(
             self.model(),
             self.loaded.graph(),
             &self.capabilities,
             &self.loaded.inferred_precision(),
             self.budget,
             id,
-        )?;
-        // Every submission is checked against the bound parts; sharing them makes that free.
-        program.dataflow.unify(&self.dataflow);
-        program.operations.unify(&self.operations);
-        Ok(program)
+        )
     }
     fn idle(&self) -> Result<()> {
         if let Some(error) = &self.fatal {

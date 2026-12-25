@@ -8,6 +8,18 @@ use infer_ir::{
 use std::ptr;
 
 impl CudaExecutor {
+    /// Hold the parts of a `program` that [`Self::check_tasks`] found equal to the bound one.
+    ///
+    /// The engine compiles its own program, so the first step compares two graphs. The steps after
+    /// it name the parts held here, which compare by identity.
+    pub(super) fn adopt_program(&mut self, program: &ExecutionProgram) {
+        if !self.dataflow.same(&program.dataflow) {
+            self.dataflow = program.dataflow.clone();
+        }
+        if !self.operations.same(&program.operations) {
+            self.operations = program.operations.clone();
+        }
+    }
     pub(super) fn check_program(&self, model: &ModelIr, p: &ExecutionProgram) -> Result<()> {
         check_program(
             (
