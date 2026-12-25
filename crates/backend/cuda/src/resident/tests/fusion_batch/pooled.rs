@@ -12,7 +12,7 @@ use std::env::var;
 
 /// How much farther from the row reference the batched fusion may land than the row reference
 /// itself lands when its hidden input is rounded to BF16, which is the rounding batching adds.
-const TOLERANCE: f64 = 1.5;
+const TOLERANCE: f64 = 1.25;
 
 #[test]
 #[ignore = "cuda-model: requires CUDA and INFER_TEST_MODEL; run release inside safe-run"]
@@ -70,6 +70,8 @@ fn compare_pool(loaded: &LoadedModel, width: usize) -> Result<()> {
     );
     let mut noisy = with_row_reference(|| loaded.draft_slot_pool(width, 64, None))?
         .ok_or_else(|| Error::invariant("checkpoint reference pool missing"))?;
+    // One row's distance is as good as random, so the mean over the pool is what must agree.
+    let (mut batched, mut rounded) = (0.0, 0.0);
     for round in 0..4 {
         let mut active: Vec<_> = (0..width)
             .filter(|slot| round != 1 || slot % 2 == 0)
@@ -87,15 +89,7 @@ fn compare_pool(loaded: &LoadedModel, width: usize) -> Result<()> {
         }
         let external: Vec<_> = active
             .iter()
-            .map(|&slot| {
-                (0..hidden)
-                    .map(|index| {
-                        (f32::from(u16::try_from((index + slot * 7 + round * 11) % 43).unwrap())
-                            - 21.0)
-                            / 37.0
-                    })
-                    .collect::<Vec<_>>()
-            })
+            .map(|&slot| external_row(hidden, slot, round))
             .collect();
         let lanes: Vec<_> = active
             .iter()
@@ -115,28 +109,38 @@ fn compare_pool(loaded: &LoadedModel, width: usize) -> Result<()> {
             candidate.run_external_readout(loaded.device(), &lanes, &external, read_logits)?;
         let expected =
             reference.run_external_readout(loaded.device(), &lanes, &external, read_logits)?;
-        let rounded: Vec<Vec<f32>> = external
+        let bf16_rows: Vec<Vec<f32>> = external
             .iter()
             .map(|row| row.iter().map(|v| bf16::from_f32(*v).to_f32()).collect())
             .collect();
-        let rounded: Vec<_> = rounded.iter().map(Vec::as_slice).collect();
-        let floor = noisy.run_external_readout(loaded.device(), &lanes, &rounded, read_logits)?;
+        let bf16_rows: Vec<_> = bf16_rows.iter().map(Vec::as_slice).collect();
+        let floor = noisy.run_external_readout(loaded.device(), &lanes, &bf16_rows, read_logits)?;
         assert_eq!(actual.len(), expected.len());
         for ((actual, floor), expected) in actual.iter().zip(&floor).zip(&expected) {
             for (actual, floor, expected) in [
                 (&actual.0, &floor.0, &expected.0),
                 (&actual.1, &floor.1, &expected.1),
             ] {
-                let (batched, rounded) = (distance(actual, expected), distance(floor, expected));
-                assert!(
-                    batched <= TOLERANCE * rounded,
-                    "width {width} round {round}: {batched} against {rounded}"
-                );
+                batched += distance(actual, expected);
+                rounded += distance(floor, expected);
             }
         }
         assert_eq!(candidate.cursors(), reference.cursors());
     }
+    assert!(
+        batched <= TOLERANCE * rounded,
+        "width {width}: {batched} against {rounded}"
+    );
     Ok(())
+}
+
+/// A repeatable external hidden row, different per slot and round.
+fn external_row(hidden: usize, slot: usize, round: usize) -> Vec<f32> {
+    (0..hidden)
+        .map(|index| {
+            (f32::from(u16::try_from((index + slot * 7 + round * 11) % 43).unwrap()) - 21.0) / 37.0
+        })
+        .collect()
 }
 
 /// Relative L2 distance of `actual` from `expected`; zero for the empty rows of a pass that read
