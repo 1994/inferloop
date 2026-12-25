@@ -17,6 +17,9 @@ use infer_cuda_kernels::contract::Buffer;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+/// F32 copies of activation readouts, by the tensor they copy.
+type Readouts = BTreeMap<TensorId, Allocation<f32>>;
+
 /// NVFP4 split-K partials the prompt GEMMs accumulate into: one `[PREFILL_SPLIT_K * lanes, rows]`
 /// window per projection output width. A narrower prompt rung shares a wider rung's memory and
 /// addresses only its leading windows.
@@ -85,7 +88,7 @@ pub(in crate::resident) struct PromptScratch {
     pub(in crate::resident) fusion: Option<fusion_batch::Workspace>,
     /// F32 copies of the readouts a BF16 arena holds, for the widest graph; narrower graphs view
     /// their leading rows.
-    pub(in crate::resident) readouts: BTreeMap<TensorId, Allocation<f32>>,
+    pub(in crate::resident) readouts: Readouts,
     /// The wider scratch whose storage this one's arena, partials and fusion rows view; kept
     /// alive with them and declared last so the views drop first.
     _wider: Option<Arc<Mutex<Self>>>,
@@ -141,7 +144,7 @@ impl PromptScratch {
             ActivationArena,
             Option<Allocation<f32>>,
             Partials,
-            BTreeMap<TensorId, Allocation<f32>>,
+            Readouts,
         ),
         recurrent: recurrent_prefill::Workspace,
         fusion: Option<fusion_batch::Workspace>,
