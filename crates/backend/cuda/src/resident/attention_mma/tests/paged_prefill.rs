@@ -8,7 +8,7 @@ use crate::resident::buffers::{buffer, kv_cache};
 use crate::resident::ragged_batch::{
     PackedRaggedBuffers, RaggedGeometry, SegmentInput, SegmentRole, pack_into,
 };
-use infer_core::Result;
+use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{DecodeBf16Buffers, DecodeBuffers, KvBuffers, KvCache};
 
 #[derive(Clone, Copy)]
@@ -150,6 +150,14 @@ fn assert_parity(dim: usize, paged: &[f32], legacy: &[f32], expected: &[f64]) {
     );
 }
 
+/// What serving runs on this architecture: FA3 on Hopper, FA2 elsewhere.
+fn settled(device: &CudaDevice) -> Result<Variant> {
+    Variant::contenders(&device.profile()?.architecture)
+        .first()
+        .copied()
+        .ok_or_else(|| Error::unsupported("no FlashInfer prefill on this architecture"))
+}
+
 fn verify_direct_bf16(device: &CudaDevice, support: &Support, case: Case) -> Result<()> {
     let q_host: Vec<f32> = (0..case.lanes * case.heads * case.dim)
         .map(|i| deterministic_value(i + 3, 0.05))
@@ -191,7 +199,7 @@ fn verify_direct_bf16(device: &CudaDevice, support: &Support, case: Case) -> Res
             },
             geometry,
             case.window,
-            Variant::FlashInfer,
+            settled(device)?,
         )
     })?;
     device.tile().sync(graph.launch())?;
@@ -265,7 +273,7 @@ fn verify_case(device: &CudaDevice, case: Case) -> Result<()> {
             },
             geometry,
             case.window,
-            Variant::FlashInfer,
+            settled(device)?,
         )
     })?;
     device.tile().sync(paged_graph.launch())?;
@@ -284,7 +292,7 @@ fn verify_case(device: &CudaDevice, case: Case) -> Result<()> {
             },
             geometry,
             case.window,
-            Variant::FlashInfer,
+            settled(device)?,
         )
     })?;
     device.tile().sync(legacy_graph.launch())?;
@@ -522,7 +530,7 @@ fn verify_fp8_case(device: &CudaDevice, case: Case, scales: [f32; 2]) -> Result<
             },
             geometry,
             case.window,
-            Variant::FlashInfer,
+            settled(device)?,
         )
     })?;
     device.tile().sync(paged_graph.launch())?;
@@ -540,7 +548,7 @@ fn verify_fp8_case(device: &CudaDevice, case: Case, scales: [f32; 2]) -> Result<
             },
             geometry,
             case.window,
-            Variant::FlashInfer,
+            settled(device)?,
         )
     })?;
     device.tile().sync(legacy_graph.launch())?;
@@ -765,7 +773,7 @@ fn verify_nvfp4_case(device: &CudaDevice, case: Case, globals: [f32; 2]) -> Resu
             },
             geometry,
             case.window,
-            Variant::FlashInfer,
+            settled(device)?,
         )
     })?;
     device.tile().sync(graph.launch())?;

@@ -36,7 +36,7 @@ mod staging;
 mod timing;
 mod transfer;
 
-pub use super::driver::Function;
+pub use super::driver::{Function, encode_tensor_map};
 pub use events::{SubmissionFence, SyncEvent, record_event, timing_event};
 pub use half::{bf16, f16};
 pub use handles::{

@@ -1,30 +1,21 @@
-// Hopper sm_90a Warpgroup MMA (FA3-style) paged prefill attention.
-// Pure driver-only kernel: zero libcudart, zero FP64, zero register spills.
+// Official FlashInfer FlashAttention-3 paged prefill for `sm_90a`.
+//
+// The kernels, main loops, epilogues and softmax updaters are the vendored upstream templates,
+// instantiated unmodified with the tile sizes upstream's paged dispatch picks. This file adds what
+// upstream's host plan provides in a CUDA-runtime build: a tile scheduler that reads the lengths a
+// captured graph only learns at replay, and the checked layout of the by-value launch parameters.
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <stdint.h>
-#include "common/convert.cuh"
-#include "common/math.cuh"
-#include "common/mma.cuh"
 
-namespace {
+#include "flashinfer-prefill/fastdiv.cuh"
+#include "cutlass_subset.cuh"
 
-using infer_cuda::smem_u32;
-using infer_cuda::make_desc_sw128;
-using infer_cuda::sw128_off;
-using infer_cuda::cp_async_cg_16;
-using infer_cuda::cp_async_commit;
-using infer_cuda::cp_async_wait;
-using infer_cuda::wgmma_fence;
-using infer_cuda::wgmma_commit;
-using infer_cuda::wgmma_wait;
-using infer_cuda::wgmma_bf16_ss;
-using infer_cuda::wgmma_bf16_rs_mn;
-using infer_cuda::pack_bf16x2;
-using infer_cuda::safe_exp2;
-using infer_cuda::paged_kv_row;
+#include <flashinfer/attention/hopper/prefill_sm90.cuh>
+#include <flashinfer/attention/hopper/quantization/prefill_sm90.cuh>
+#include <flashinfer/attention/hopper/variants.cuh>
 
-}  // namespace
-#include "bf16_paged.cuh"
-#include "fp8_paged.cuh"
+#include "scheduler.cuh"
+#include "entries.cuh"
+#include "params.cuh"

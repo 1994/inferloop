@@ -25,6 +25,9 @@ use std::sync::Arc;
 use std::sync::{OnceLock, RwLock, TryLockError};
 
 mod ordered;
+mod tensor_map;
+
+pub use tensor_map::encode_tensor_map;
 
 /// `CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT`.
 const ATTRIBUTE_MULTIPROCESSOR_COUNT: i32 = 16;
@@ -176,6 +179,7 @@ struct Driver {
     occupancy_max_active_blocks: OccupancyMaxActiveBlocks,
     launch: Launch,
     launch_ex: Option<LaunchEx>,
+    tensor_map_encode: Option<tensor_map::Encode>,
     device_attribute: DeviceAttribute,
     begin_capture: BeginCapture,
     end_capture: EndCapture,
@@ -230,6 +234,7 @@ impl Driver {
             )?,
             launch: symbol(&library, b"cuLaunchKernel\0")?,
             launch_ex: optional_symbol(&library, b"cuLaunchKernelEx\0"),
+            tensor_map_encode: optional_symbol(&library, b"cuTensorMapEncodeTiled\0"),
             device_attribute: symbol(&library, b"cuDeviceGetAttribute\0")?,
             begin_capture: symbol(&library, b"cuStreamBeginCapture_v2\0")?,
             end_capture: symbol(&library, b"cuStreamEndCapture\0")?,

@@ -315,7 +315,7 @@ endfunction()
 function(infer_add_fatbin)
     cmake_parse_arguments(ARG
         "SM90_PTX;ONLY_SM90A;INCLUDE_KERNEL_API;FLASHINFER;CUTLASS"
-        "NAME;SOURCE;MIN_SM;FP_MODE"
+        "NAME;SOURCE;MIN_SM;FP_MODE;SPILL_BYTES"
         ""
         ${ARGN}
     )
@@ -351,6 +351,9 @@ function(infer_add_fatbin)
         list(APPEND _flags "-Xptxas=-v,--warn-on-spills" "${_infer_host_strict_flag}")
     else()
         message(FATAL_ERROR "Unknown FP_MODE `${ARG_FP_MODE}` for ${ARG_NAME}")
+    endif()
+    if(ARG_SPILL_BYTES)
+        set(_target_spill_limit "${ARG_SPILL_BYTES}")
     endif()
 
     # Vendored third-party headers are system includes: their warnings are upstream's.
@@ -443,7 +446,8 @@ infer_add_fatbin(NAME flashinfer-qsa SOURCE "flashinfer-qsa/flashinfer_qsa.cu" M
 
 infer_add_fatbin(NAME cutlass-fmha SOURCE "cutlass-fmha/cutlass_fmha.cu" MIN_SM 80 FP_MODE PROD CUTLASS)
 
-infer_add_fatbin(NAME flashinfer-fa3-sm90a SOURCE "flashinfer-fa3/flashinfer_fa3_sm90a.cu" MIN_SM 90 FP_MODE PROD ONLY_SM90A)
+# Upstream's own `d128` kernels hold four 4B values on the stack, with upstream's scheduler as well.
+infer_add_fatbin(NAME flashinfer-fa3-sm90a SOURCE "flashinfer-fa3/flashinfer_fa3_sm90a.cu" MIN_SM 90 FP_MODE FAST_MATH SPILL_BYTES 16 ONLY_SM90A FLASHINFER CUTLASS)
 infer_add_fatbin(NAME cutlass-fmha-sm90a SOURCE "cutlass-fmha-sm90a/cutlass_fmha_sm90a.cu" MIN_SM 90 FP_MODE PROD ONLY_SM90A CUTLASS)
 
 # Compile-check all shared CUDA device headers across target architectures without embedding an

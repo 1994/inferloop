@@ -36,7 +36,7 @@ class Library:
     name: str
     url: str
     # Wrapper sources under `kernels/` whose includes are the closure roots.
-    wrapper_glob: str
+    wrapper_globs: tuple[str, ...]
     # Upstream paths a sparse checkout needs.
     sparse_paths: tuple[str, ...]
     # Vendored directories `#include` targets resolve against, in search order.
@@ -48,6 +48,8 @@ class Library:
     extra_roots: tuple[str, ...] = ()
     # Conditionally included headers whose inclusion depends on disabled macros.
     optional: frozenset[str] = frozenset()
+    # Quoted include prefixes that name another vendored library or the CUDA Toolkit.
+    foreign: tuple[str, ...] = ()
 
     @property
     def include_roots(self) -> tuple[str, ...]:
@@ -63,28 +65,33 @@ class Library:
     def dest(self) -> Path:
         return THIRD_PARTY_ROOT / self.name
 
+    def wrappers(self, kernels_root: Path) -> list[Path]:
+        return sorted({p for glob in self.wrapper_globs for p in kernels_root.glob(glob)})
+
 
 CUTLASS_FMHA_DIR = "examples/41_fused_multi_head_attention"
 LIBRARIES = {
     "flashinfer": Library(
         name="flashinfer",
         url="https://github.com/flashinfer-ai/flashinfer.git",
-        wrapper_glob="flashinfer-*/*.cu",
+        wrapper_globs=("flashinfer-*/*.cu",),
         sparse_paths=("LICENSE", "include/flashinfer"),
         include_dirs=("include",),
         owned=("include/flashinfer/",),
         license="LICENSE",
         extra_roots=("include/flashinfer/attention/decode.cuh",),
         optional=frozenset({"include/flashinfer/fp16.h"}),
+        foreign=("cute/", "cutlass/"),
     ),
     "cutlass": Library(
         name="cutlass",
         url="https://github.com/NVIDIA/cutlass.git",
-        wrapper_glob="cutlass-*/*.cu",
+        wrapper_globs=("cutlass-*/*.cu", "flashinfer-fa3/cutlass_subset.cuh"),
         sparse_paths=("LICENSE.txt", "include/cutlass", "include/cute", CUTLASS_FMHA_DIR),
         include_dirs=("include", CUTLASS_FMHA_DIR),
         owned=("include/cutlass/", "include/cute/", f"{CUTLASS_FMHA_DIR}/"),
         license="LICENSE.txt",
+        foreign=("cuda",),
     ),
 }
 
@@ -109,6 +116,8 @@ def resolve_include(library: Library, root: Path, parent: str | None, kind: str,
     for candidate in owned:
         if (root / candidate).is_file():
             return candidate
+    if library.foreign and target.startswith(library.foreign):
+        return None
     required = target.startswith(library.include_roots) or (kind == '"' and bool(owned))
     if required and not any(c in library.optional for c in owned):
         raise FileNotFoundError(
@@ -123,7 +132,7 @@ def wrapper_include_roots(
     """Collect the vendored headers the library's wrappers include, resolved against `root`."""
     roots = set(library.extra_roots)
     if kernels_root.is_dir():
-        for cu_path in sorted(kernels_root.glob(library.wrapper_glob)):
+        for cu_path in library.wrappers(kernels_root):
             text = cu_path.read_text(errors="ignore")
             for kind, target in INCLUDE_RE.findall(text):
                 if kind == '"' and (
@@ -324,9 +333,9 @@ def compile_check(library: Library, kernels_root: Path = KERNELS_ROOT) -> list[s
     """Smoke-compile the library's `.cu` wrappers against its vendored headers with local `nvcc`."""
     nvcc = find_nvcc()
     includes = [arg for d in library.include_dirs for arg in ("-I", str(library.dest / d))]
-    wrappers = sorted(kernels_root.glob(library.wrapper_glob))
+    wrappers = [p for p in library.wrappers(kernels_root) if p.suffix == ".cu"]
     if not wrappers:
-        raise FileNotFoundError(f"no {library.name} wrapper matches `{library.wrapper_glob}`")
+        raise FileNotFoundError(f"no {library.name} wrapper matches {library.wrapper_globs}")
     compiled: list[str] = []
     with tempfile.TemporaryDirectory() as tmp:
         for cu_path in wrappers:
