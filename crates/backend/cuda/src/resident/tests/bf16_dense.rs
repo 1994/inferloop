@@ -237,11 +237,7 @@ fn bf16_verify_vendor_projection_matches_reference() -> TestResult {
         batch_projection::verify_vendor_extents(&fixture.graph, &fixture.weights, node, lanes)
     };
     assert_eq!(extents(hidden, lanes), Some((lanes, rows, columns)));
-    assert_eq!(
-        extents(head, lanes),
-        None,
-        "the head keeps its reduction policy"
-    );
+    assert!(extents(head, lanes).is_some(), "a BF16 head is delegated");
     assert_eq!(extents(hidden, MAX_DENSE_SEGMENT_ROWS), None);
     let dense = fixture.weights.projections[&id(2)]
         .dense()

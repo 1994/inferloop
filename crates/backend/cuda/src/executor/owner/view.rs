@@ -86,7 +86,7 @@ impl View {
         self.pool = executor.pool_inspection();
         self.prefix = executor.prefix_inspection();
         self.multimodal = executor.loaded.encodes_media();
-        self.profile = executor.execution_profile();
+        executor.refresh_execution_profile(&mut self.profile);
         self.refresh_states(executor)
     }
     /// Refresh only step-mutable inspection fields after a completed execution step.

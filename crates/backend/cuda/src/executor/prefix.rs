@@ -414,7 +414,7 @@ pub(super) struct Restore<'a> {
     /// The target and draft slot pools a slot-resident sequence binds the snapshot into.
     pub pools: Option<(&'a mut SlotPool, Option<&'a mut SlotPool>)>,
     /// The pooled block-draft model whose ring receives [`Snapshot::ring`].
-    pub draft_model: Option<&'a DraftModelEngine>,
+    pub draft_model: Option<&'a mut DraftModelEngine>,
     /// Set when the slot's pools could not lease the rows a copied snapshot restores: the hook
     /// then failed before restoring anything, and the prompt prefills instead.
     pub pages_exhausted: bool,
@@ -535,6 +535,7 @@ impl PrefixReuse<Snapshot> for Restore<'_> {
             if let (Some(draft), Some(ring_snapshot)) = (&mut self.sequence.draft, &snapshot.ring) {
                 let engine = self
                     .draft_model
+                    .as_deref_mut()
                     .ok_or_else(|| Error::invariant("prefix restore missing draft model"))?;
                 engine.restore_ring(self.device, &mut draft.cursor, ring_snapshot)?;
                 draft.stale = false;

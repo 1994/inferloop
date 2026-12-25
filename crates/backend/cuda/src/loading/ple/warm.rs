@@ -1,8 +1,8 @@
-//! Background read of a host-mapped table into the page cache.
+//! Background read and mapping of a host table, so lookups neither wait for the disk nor fault.
 use crate::constants::MIB;
 use crate::device::host_memory::available_bytes;
 use infer_core::{Error, ErrorCode, Result};
-use infer_models::PleFileRange;
+use infer_models::PleHostTable;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
@@ -20,7 +20,9 @@ const AVAILABLE_DIVISOR: usize = 2;
 /// Loading reads every weight file, which pushes the table's pages out of the page cache. A step
 /// then waits for the disk on each cold n-gram row while the GPU idles. The pages stay
 /// reclaimable, so this costs no memory the host needs elsewhere. It reads through its own file
-/// handles, so the mapping keeps the random-access advice that concurrent lookups rely on.
+/// handles, so the mapping keeps the random-access advice that concurrent lookups rely on. Each
+/// chunk is then mapped: a cached page still faults on its first touch, which costs a step of
+/// about a thousand random rows more than a millisecond.
 /// Dropping the value stops the read.
 pub(super) struct TableWarmer {
     stop: Arc<AtomicBool>,
@@ -28,21 +30,21 @@ pub(super) struct TableWarmer {
 }
 
 impl TableWarmer {
-    /// Start reading `files`, or return `None` for an in-memory table and for one that would crowd
-    /// the host's memory.
+    /// Start reading the files of `table`, or return `None` for an in-memory table and for one
+    /// that would crowd the host's memory.
     /// # Errors
     /// Fails when the host refuses another thread.
-    pub(super) fn start(files: &[PleFileRange]) -> Result<Option<Self>> {
-        let bytes: usize = files.iter().map(|range| range.byte_len).sum();
+    pub(super) fn start(table: &PleHostTable) -> Result<Option<Self>> {
+        let bytes: usize = table.file_ranges().iter().map(|range| range.byte_len).sum();
         if bytes == 0 || available_bytes().is_none_or(|free| free / AVAILABLE_DIVISOR < bytes) {
             return Ok(None);
         }
         let stop = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&stop);
-        let files = files.to_vec();
+        let table = table.clone();
         let thread = Builder::new()
             .name("infer-ple-warm".into())
-            .spawn(move || match read_through(&files, &cancelled) {
+            .spawn(move || match read_through(&table, &cancelled) {
                 Ok(bytes) => {
                     tracing::info!(target: "infer::load", bytes, "PLE table read into page cache");
                 }
@@ -73,11 +75,12 @@ impl Drop for TableWarmer {
     }
 }
 
-/// Read `files` until `stop` is set, and return how many bytes that covered.
-fn read_through(files: &[PleFileRange], stop: &AtomicBool) -> io::Result<usize> {
+/// Read and map the files of `table` until `stop` is set, and return how many bytes that covered.
+fn read_through(table: &PleHostTable, stop: &AtomicBool) -> io::Result<usize> {
     let mut chunk = vec![0; WARM_CHUNK_BYTES];
     let mut covered = 0;
-    for range in files {
+    let mut mapping = true;
+    for (index, range) in table.file_ranges().iter().enumerate() {
         let file = File::open(&range.path)?;
         let mut done = 0;
         while done < range.byte_len {
@@ -87,6 +90,8 @@ fn read_through(files: &[PleFileRange], stop: &AtomicBool) -> io::Result<usize> 
             let want = (range.byte_len - done).min(chunk.len());
             let at = u64::try_from(range.offset + done).map_err(io::Error::other)?;
             file.read_exact_at(&mut chunk[..want], at)?;
+            // A host that cannot map ahead refuses the first chunk; the read alone still helps.
+            mapping = mapping && table.map_ahead(index, done, want);
             done += want;
             covered += want;
         }

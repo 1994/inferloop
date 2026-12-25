@@ -1,7 +1,7 @@
 //! Cross-sequence target verification with per-slot recurrent rollback.
 use super::commit::CapturedCommit;
 use super::convolution;
-use super::lead::{is_embedding, lead_nodes};
+use super::lead::{is_embedding, lead_nodes, opening_end};
 use super::recurrent;
 use super::recurrent::ValueDevice;
 use super::replay::{self, ReplayLog, ReplayRings};
@@ -84,6 +84,9 @@ pub(in crate::resident) struct SlotVerifyGraph {
     /// The layers that run while the host looks up the n-gram embedding rows, when the target
     /// reads such rows; the graphs below then continue after them.
     lead: Option<Graph>,
+    /// The first layers of what follows the lead: they run while the driver launches the graphs
+    /// below, whose launch takes longer the more kernels they hold.
+    opening: Option<Graph>,
     graph: Graph,
     readout: Option<Graph>,
     /// Body-only verification graph skipping BF16 `lm_head` when exact INT8-pruned `token_readout`
@@ -143,21 +146,54 @@ enum LogitsCapture {
 
 /// The part of the target one verification capture records.
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum Section {
-    Whole,
-    /// The nodes before this one, without the n-gram embedding rows.
-    Before(usize),
-    /// The n-gram embedding rows and every node from this one on.
-    From(usize),
+struct Section {
+    start: usize,
+    end: usize,
+    /// Whether it publishes the n-gram embedding rows, wherever their node stands.
+    embeds: bool,
 }
 
 impl Section {
     /// Whether this section records node `index`, which publishes embedding rows if `embedding`.
     const fn holds(self, index: usize, embedding: bool) -> bool {
-        match self {
-            Self::Whole => true,
-            Self::Before(end) => index < end && !embedding,
-            Self::From(start) => index >= start || embedding,
+        if embedding {
+            self.embeds
+        } else {
+            index >= self.start && index < self.end
+        }
+    }
+}
+
+/// The consecutive parts one verification launches.
+struct Sections {
+    lead: Option<Section>,
+    opening: Option<Section>,
+    body: Section,
+}
+
+impl Sections {
+    /// Split `graph`, unless its timeline is `profiled` and needs one start.
+    fn of(graph: &DataflowGraph, profiled: bool) -> Self {
+        let end = graph.nodes.len();
+        let lead = lead_nodes(graph).filter(|_| !profiled);
+        let start = lead.unwrap_or(0);
+        let opening = opening_end(graph, start).filter(|_| !profiled);
+        Self {
+            lead: lead.map(|end| Section {
+                start: 0,
+                end,
+                embeds: false,
+            }),
+            opening: opening.map(|end| Section {
+                start,
+                end,
+                embeds: true,
+            }),
+            body: Section {
+                start: opening.unwrap_or(start),
+                end,
+                embeds: opening.is_none(),
+            },
         }
     }
 }
@@ -980,6 +1016,19 @@ impl BatchBuilder<'_> {
         Ok(arena)
     }
 
+    /// The exactly pruned head a `lanes`-row graph reads its tokens through, if it may use one.
+    fn pruned_head(&self, lanes: usize, profiled: bool) -> Option<Arc<ExactLmHeadIndex>> {
+        self.weights
+            .exact_lm_head
+            .as_ref()
+            .filter(|index| {
+                !profiled
+                    && lanes <= LMHEAD_MAX_BATCH_ROWS
+                    && matches_hidden_lm_head(self.graph, index)
+            })
+            .cloned()
+    }
+
     /// [`Self::build_slot_verify`] over the pool's first `lane_states.len()` slots, whose
     /// contiguous state families `roots` cover exactly those slots. A narrower graph over the
     /// low slots of a pool replays fewer lanes when only those slots are busy, and stages its
@@ -1020,8 +1069,7 @@ impl BatchBuilder<'_> {
         let rings = recurrent.replay.as_ref().map(|log| &log.rings);
         // A profiled graph stays whole: its timeline has one start.
         let profiled = profile.is_some();
-        let split = lead_nodes(self.graph).filter(|_| !profiled);
-        let section = split.map_or(Section::Whole, Section::From);
+        let sections = Sections::of(self.graph, profiled);
         let mut capture = |builder: &mut Self, logits, section| {
             builder.capture_slot_verify(
                 (lane_states, lane_fp8),
@@ -1032,22 +1080,17 @@ impl BatchBuilder<'_> {
                 (logits, section),
             )
         };
-        let lead = split
-            .map(|end| capture(self, LogitsCapture::Skip, Section::Before(end)))
-            .transpose()?;
-        let graph = capture(self, LogitsCapture::Include, section)?;
-        let exact_lm_head = self
-            .weights
-            .exact_lm_head
-            .as_ref()
-            .filter(|index| {
-                !profiled
-                    && lanes <= LMHEAD_MAX_BATCH_ROWS
-                    && matches_hidden_lm_head(self.graph, index)
-            })
-            .cloned();
+        let mut part = |builder: &mut Self, section: Option<Section>| {
+            section
+                .map(|section| capture(builder, LogitsCapture::Skip, section))
+                .transpose()
+        };
+        let lead = part(self, sections.lead)?;
+        let opening = part(self, sections.opening)?;
+        let graph = capture(self, LogitsCapture::Include, sections.body)?;
+        let exact_lm_head = self.pruned_head(lanes, profiled);
         let state_only = if exact_lm_head.is_some() {
-            Some(capture(self, LogitsCapture::Skip, section)?)
+            Some(capture(self, LogitsCapture::Skip, sections.body)?)
         } else {
             None
         };
@@ -1071,6 +1114,7 @@ impl BatchBuilder<'_> {
             token_readout,
             sample_readout,
             lead,
+            opening,
             graph,
             readout,
             state_only,
@@ -1179,6 +1223,9 @@ impl SlotVerifyGraph {
                     .then(|| ReadbackSource::slice(&self.logits, lane * vocabulary, vocabulary)),
             );
         }
+        if let Some(opening) = &self.opening {
+            device.runtime().submit(opening)?;
+        }
         if let Some(rows) = sample_rows {
             return self
                 .sample_verify(device, &sources, (lanes, rows), &per_lane)
@@ -1253,9 +1300,13 @@ impl SlotVerifyGraph {
     /// # Errors
     /// Returns the driver error when the launch cannot be enqueued.
     pub(in crate::resident) fn abandon(&mut self, device: &CudaDevice) -> Result<()> {
-        self.begun
-            .take()
-            .map_or(Ok(()), |_| device.runtime().submit(&self.graph))
+        if self.begun.take().is_none() {
+            return Ok(());
+        }
+        self.opening
+            .iter()
+            .chain([&self.graph])
+            .try_for_each(|graph| device.runtime().submit(graph))
     }
 
     /// Upload the round's inputs and launch the lead graph, when there is one.

@@ -806,10 +806,16 @@ fn compute_per_slot_graph_bytes(
         Some(h) => checked_scale_u64(h, budget, F32_BYTES)?,
         None => 0,
     };
+    // The vendor GEMM warms the head on a scratch output of its own.
+    let head = match graph.logits.and_then(|id| elems.get(&id).copied()) {
+        Some(vocabulary) => checked_scale_u64(vocabulary, budget, F32_BYTES)?,
+        None => 0,
+    };
     arena
         .checked_add(recurrent)
         .and_then(|n| n.checked_add(lora))
         .and_then(|n| n.checked_add(readout))
+        .and_then(|n| n.checked_add(head))
         .ok_or_else(|| Error::invalid("self-draft per-slot graph quote overflow"))
 }
 

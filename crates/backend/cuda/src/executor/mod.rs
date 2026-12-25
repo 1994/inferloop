@@ -327,13 +327,23 @@ impl CudaExecutor {
     pub fn execution_profile(&self) -> infer_ir::ExecutionProfileInspection {
         let mut profile = self.loaded.execution_profile();
         profile.compile_report.clone_from(&self.compile_report);
+        self.refresh_execution_profile(&mut profile);
+        profile
+    }
+
+    /// Update what serving changes in `profile`. The rest audits every layer of the loaded
+    /// graphs, which is fixed once they are loaded and too slow to repeat between steps.
+    pub(super) fn refresh_execution_profile(
+        &self,
+        profile: &mut infer_ir::ExecutionProfileInspection,
+    ) {
         if self.loaded.is_encoder() {
             profile.concurrency = Some(infer_ir::ConcurrencyInspection {
                 memory_bound: self.maximum_states,
                 roofline_bound: None,
                 selected: self.maximum_states,
             });
-            return profile;
+            return;
         }
         // Only the roofline that sized the pool is a bound: a pooled draft's pool ignores it, and
         // reporting it anyway would show a selected width above its own bound.
@@ -349,7 +359,6 @@ impl CudaExecutor {
             .worker
             .as_ref()
             .map(|worker| worker.program.prefill_width());
-        profile
     }
 
     /// # Errors
@@ -518,9 +527,8 @@ impl Drop for CudaExecutor {
         reason = "Unknown CUDA completion requires retaining physical pool owners: graph row aliases do not own their allocations"
     )]
     fn drop(&mut self) {
-        if self.busy
-            && let Err(error) = self.loaded.device().drain()
-        {
+        // A draft started after the last step may still run.
+        if let Err(error) = self.loaded.device().drain() {
             tracing::error!(target: "infer::cuda", %error, "retaining CUDA flight storage after failed drop drain");
             // Graphs can retain non-owning row aliases. Keep their physical pools,
             // homes and sequence programs together if the driver cannot fence them.

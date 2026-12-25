@@ -1195,6 +1195,66 @@ fn fatbin_draft_ops() {
     assert_eq!(device.read(&d_tokens).expect("read walk"), vec![0, 1, 3]);
 }
 
+/// The best `k` columns of `row`, best first, lower columns first among equals.
+fn host_top(row: &[f32], k: usize) -> (Vec<f32>, Vec<i32>) {
+    let mut order: Vec<usize> = (0..row.len()).filter(|&i| !row[i].is_nan()).collect();
+    order.sort_by(|&a, &b| row[b].total_cmp(&row[a]).then(a.cmp(&b)));
+    order.truncate(k);
+    let ids = order.iter().map(|&i| i32::try_from(i).expect("id"));
+    (order.iter().map(|&i| row[i]).collect(), ids.collect())
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn draft_top_candidates_match_a_host_sort_with_ties_and_a_short_tail() {
+    const ROWS: usize = 3;
+    const TOP_K: usize = 16;
+    const TOP_BLOCK: usize = 2048;
+    const VOCAB: usize = 2 * TOP_BLOCK + 37;
+
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let draft = &kernels(0).draft;
+    let segments = VOCAB.div_ceil(TOP_BLOCK);
+    let logits: Vec<f32> = (0..ROWS * VOCAB)
+        .map(|i| match i {
+            100 => f32::NAN,
+            // Few distinct values, both signs: every row's candidates hold ties.
+            _ => idx_f32((i * 7919 + 13) % 1009).mul_add(0.25, -200.0),
+        })
+        .collect();
+    let d_logits = device.upload(logits.clone()).expect("logits");
+    let partials = ROWS * segments * TOP_K;
+    let d_values = device.zeros::<f32>(partials).expect("partial values");
+    let d_ids = device.zeros::<i32>(partials).expect("partial ids");
+    let d_unary = device.zeros::<f32>(ROWS * TOP_K).expect("unary");
+    let d_candidates = device.zeros::<i32>(ROWS * TOP_K).expect("candidates");
+    run_graph(&device, |rec| {
+        draft.top_candidates(
+            rec,
+            DraftTop {
+                partial_values: d_values.buffer(),
+                partial_ids: d_ids.buffer(),
+                unary: d_unary.buffer(),
+                candidates: d_candidates.buffer(),
+                logits: d_logits.buffer(),
+                rows: ROWS,
+                vocabulary: VOCAB,
+                top_block: TOP_BLOCK,
+                top_k: TOP_K,
+            },
+        )
+    })
+    .expect("draft top");
+    let values = device.read(&d_unary).expect("read unary");
+    let ids = device.read(&d_candidates).expect("read candidates");
+    for (row, logits) in logits.as_chunks::<VOCAB>().0.iter().enumerate() {
+        let (want_values, want_ids) = host_top(logits, TOP_K);
+        let range = row * TOP_K..(row + 1) * TOP_K;
+        assert_eq!(&ids[range.clone()], &want_ids[..], "row {row}");
+        assert_eq!(&values[range], &want_values[..], "row {row}");
+    }
+}
+
 struct DraftMmaInputs {
     x: Vec<f32>,
     weight_bf16: Vec<bf16>,

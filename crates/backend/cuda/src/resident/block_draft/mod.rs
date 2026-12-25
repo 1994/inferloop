@@ -39,7 +39,6 @@ use infer_ir::KvCacheEncoding;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::ptr;
 use std::sync::Arc;
 #[cfg(test)]
 use weights::SpineGeometry;
@@ -352,6 +351,37 @@ struct Pooled {
     verified: VerifiedIngest,
 }
 
+/// Requests per one a pass did not foresee, below which drafting them all anew pays. A pass costs
+/// about a tenth of a step, and a sequence left without a draft loses most of its step.
+const FORESEEN_REQUESTS: usize = 6;
+
+/// A drafting pass submitted before its step was scheduled.
+struct Ahead {
+    /// Slots of the graph that runs it.
+    slots: usize,
+    requests: Vec<BlockRequest>,
+}
+
+impl Ahead {
+    fn drafted(&self, request: &BlockRequest) -> bool {
+        self.requests.contains(request)
+    }
+
+    /// Drop the request drafted from `ring`: its rows no longer hold the sequence the pass read.
+    fn forget(&mut self, ring: usize) {
+        self.requests.retain(|&(_, drafted, ..)| drafted != ring);
+    }
+
+    /// Whether so few of `requests` were not foreseen that they go without a draft for one step.
+    fn serves(&self, requests: &[BlockRequest]) -> bool {
+        let missed = requests
+            .iter()
+            .filter(|request| !self.drafted(request))
+            .count();
+        missed * FORESEEN_REQUESTS < requests.len()
+    }
+}
+
 /// Draft state shared by every sequence of one executor.
 pub struct Engine {
     /// Verified blocks and the tokens they committed, for the acceptance-length report.
@@ -360,6 +390,8 @@ pub struct Engine {
     // Graphs drop before the buffers and rings their kernels reference.
     /// One proposal and ingestion pair per pooled verify graph, narrowest first.
     pooled: Vec<Pooled>,
+    /// The pass drafting for a step not scheduled yet.
+    ahead: Option<Ahead>,
     prompt: PromptIngest,
     rings: Rings,
     weights: Arc<DraftWeights>,
@@ -410,6 +442,7 @@ impl Engine {
             verified_blocks: 0,
             committed_tokens: 0,
             pooled: Vec::new(),
+            ahead: None,
             prompt,
             rings,
             weights,
@@ -420,10 +453,16 @@ impl Engine {
 
     /// Lease a ring to a new sequence, if one is free.
     pub fn acquire(&mut self) -> Option<Cursor> {
-        self.rings
-            .free
-            .pop()
-            .map(|ring| Cursor { ring, context: 0 })
+        let ring = self.rings.free.pop()?;
+        self.forget_ahead(ring);
+        Some(Cursor { ring, context: 0 })
+    }
+
+    /// Drop what a pass drafted ahead from `ring`, whose rows are about to change.
+    fn forget_ahead(&mut self, ring: usize) {
+        if let Some(ahead) = &mut self.ahead {
+            ahead.forget(ring);
+        }
     }
 
     /// Return a sequence's ring.
@@ -500,7 +539,7 @@ impl Engine {
     /// # Errors
     /// Rejects incompatible ring geometry or a device copy failure.
     pub fn restore_ring(
-        &self,
+        &mut self,
         device: &CudaDevice,
         cursor: &mut Cursor,
         snapshot: &RingSnapshot,
@@ -516,6 +555,7 @@ impl Engine {
                 "block-draft ring snapshot geometry mismatch",
             ));
         }
+        self.forget_ahead(cursor.ring);
         if snapshot.rows > 0 {
             if snapshot.keys.len() != self.rings.keys.len()
                 || snapshot.values.len() != self.rings.values.len()
@@ -622,6 +662,7 @@ impl Engine {
 
     /// Drop the pooled graphs and the vendor scratch only they read; the pool is going away.
     pub fn detach_pool(&mut self) {
+        self.ahead = None;
         self.pooled.clear();
         // The prompt graph keeps its own scratch alive; the next pool warms its widths afresh.
         let _released = self.vendor.get_mut().release_scratch();
@@ -654,6 +695,7 @@ impl Engine {
         if skip > rows || features.len() < rows * hidden || cursor.ring >= self.rings.count {
             return Err(Error::invalid("block-draft prompt ingestion rows"));
         }
+        self.forget_ahead(cursor.ring);
         if skip == rows {
             cursor.context = cursor.context.max(position + rows);
             return Ok(());
@@ -746,7 +788,8 @@ impl Engine {
     }
 
     /// Propose one block per request; returns the `block - 1` proposed tokens of each, in
-    /// request order.
+    /// request order. A request that a pass started by [`Self::propose_ahead`] did not foresee
+    /// may get no tokens.
     /// # Errors
     /// Rejects an unattached pool, duplicate or out-of-range slots and reports CUDA failures.
     pub async fn propose(
@@ -754,6 +797,64 @@ impl Engine {
         device: &CudaDevice,
         requests: &[BlockRequest],
     ) -> Result<Vec<Vec<u32>>> {
+        let ahead = self.ahead.take().filter(|ahead| ahead.serves(requests));
+        let slots = match &ahead {
+            Some(ahead) => ahead.slots,
+            None => self.submit_blocks(device, requests)?,
+        };
+        let propose = &mut self
+            .pooled
+            .iter_mut()
+            .find(|graphs| graphs.slots == slots)
+            .ok_or_else(|| Error::invariant("block-draft graph of a submitted block"))?
+            .propose;
+        let tokens = device
+            .read_allocation(&propose.buffers.tokens, &mut propose.readbacks)
+            .await?;
+        let Geometry {
+            block, vocabulary, ..
+        } = self.weights.geometry;
+        requests
+            .iter()
+            .map(|request| {
+                if ahead.as_ref().is_some_and(|ahead| !ahead.drafted(request)) {
+                    return Ok(Vec::new());
+                }
+                let slot = request.0;
+                tokens[slot * block + 1..(slot + 1) * block]
+                    .iter()
+                    .map(|&token| {
+                        u32::try_from(token)
+                            .ok()
+                            .filter(|&token| (token as usize) < vocabulary)
+                            .ok_or_else(|| Error::invariant("block-draft proposed token"))
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Start drafting the blocks the next step is expected to ask for, so the device works
+    /// through the host's scheduling between two steps. [`Self::propose`] takes the result when
+    /// it fits the requests that do arrive and drafts anew otherwise.
+    /// # Errors
+    /// As [`Self::propose`].
+    pub fn propose_ahead(
+        &mut self,
+        device: &CudaDevice,
+        requests: Vec<BlockRequest>,
+    ) -> Result<()> {
+        if requests.is_empty() {
+            return Ok(());
+        }
+        self.ahead = None;
+        let slots = self.submit_blocks(device, &requests)?;
+        self.ahead = Some(Ahead { slots, requests });
+        Ok(())
+    }
+
+    /// Submit one drafting pass; returns the slot count of the graph that runs it.
+    fn submit_blocks(&mut self, device: &CudaDevice, requests: &[BlockRequest]) -> Result<usize> {
         let geometry = self.weights.geometry;
         let busy = requests
             .iter()
@@ -804,23 +905,7 @@ impl Engine {
             .uploads
             .copy(device, &propose.buffers.meta, upload)?;
         device.tile().submit(&propose.graph)?;
-        let tokens = device
-            .read_allocation(&propose.buffers.tokens, &mut propose.readbacks)
-            .await?;
-        requests
-            .iter()
-            .map(|&(slot, ..)| {
-                tokens[slot * block + 1..(slot + 1) * block]
-                    .iter()
-                    .map(|&token| {
-                        u32::try_from(token)
-                            .ok()
-                            .filter(|&token| (token as usize) < geometry.vocabulary)
-                            .ok_or_else(|| Error::invariant("block-draft proposed token"))
-                    })
-                    .collect()
-            })
-            .collect()
+        Ok(slots)
     }
 }
 
@@ -1083,9 +1168,7 @@ fn record_gemm(
     out: Buffer<'_, f32>,
     (rows, columns): (usize, usize),
 ) -> Result<()> {
-    if let Some(dense) = weight.dense()
-        && !ptr::eq(weight, r.head)
-    {
+    if let Some(dense) = weight.dense() {
         let outputs = out.len() / rows;
         match &r.vendor {
             Vendor::Collect(shapes) => {
