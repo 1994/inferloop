@@ -1,10 +1,11 @@
 //! Batch draft steps across sequences, then return state to each request for verification.
+use super::drafter::Verified;
 use super::{Sequence, sample_rows};
-use crate::resident::{BatchReadout, LaneReadout};
+use crate::resident::{BatchReadout, LaneReadout, SlotLane};
 use crate::{device::CudaDevice, resident::slot_batch::SlotPool};
 use infer_core::{Error, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask};
-use infer_speculation::{AdaptiveSpeculation, ProposalGate, SharedProposal, settle_shared};
+use infer_speculation::{ProposalGate, SharedProposal, settle_shared};
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -148,7 +149,7 @@ fn bind(
         let paused = !spec.adaptive.should_propose();
         let base = gate(state, width).map_or(0, |gate| gate.candidates(task.sampling.as_ref()));
         proposals.push(SharedProposal {
-            candidates: AdaptiveSpeculation::batch_depth(base, participants.len()),
+            candidates: base,
             paused,
         });
     }
@@ -237,68 +238,104 @@ fn gate(state: &Sequence, width: usize) -> Option<ProposalGate> {
     })
 }
 
-/// Restore accepted draft timelines using target hidden rows, including full acceptance.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors the pooled execution transaction"
-)]
-pub(super) fn catch_up(
-    pool: &mut SlotPool,
-    states: &mut BTreeMap<StateId, Sequence>,
-    device: &CudaDevice,
-    tasks: &[ExecutionTask],
-    participants: &[(usize, usize)],
-    outputs: &[Option<infer_ir::TaskOutput>],
-    rows: &[(Vec<f32>, Vec<f32>)],
-    width: usize,
-) -> Result<()> {
-    let mut plans = Vec::with_capacity(participants.len());
-    for &(index, slot) in participants {
-        let ExecutionInput::Decode { position, .. } = tasks[index].tokens else {
-            return Err(Error::invariant("draft catch-up decode"));
-        };
-        let accepted = &outputs[index]
-            .as_ref()
-            .ok_or_else(|| Error::invariant("draft catch-up output"))?
-            .output
-            .tokens;
-        // Proposal KV beyond the submitted token was conditioned on draft hidden
-        // rows. Acceptance validates tokens, not those hidden rows: refresh all of it.
-        pool.rewind_external(slot, position)?;
-        plans.push((index, slot, position, accepted.len()));
+/// What a verified step leaves for the draft heads to take in: each accepted token with the
+/// target hidden row before it. Kept apart from the step so the passes can run after its results
+/// are on their way; the buffers are reused from step to step.
+#[derive(Default)]
+pub(super) struct CatchUp {
+    /// The pass each lane belongs to, counted from the submitted token, and the lane.
+    lanes: Vec<(usize, SlotLane)>,
+    /// One target hidden row per lane, in lane order.
+    hidden: Vec<f32>,
+    /// Every verified sequence, its slot and its submitted position, also when the step accepted
+    /// nothing: its head still returns to that position.
+    sequences: Vec<(StateId, usize, usize)>,
+}
+
+impl CatchUp {
+    /// Forget everything recorded, keeping the storage.
+    pub(super) fn clear(&mut self) {
+        self.lanes.clear();
+        self.hidden.clear();
+        self.sequences.clear();
     }
-    let steps = plans.iter().map(|p| p.3).max().unwrap_or(0);
-    for step in 0..steps {
-        let mut lanes = Vec::new();
-        let mut hidden = Vec::new();
-        for &(index, slot, position, count) in &plans {
-            let offset = step;
-            if offset >= count {
-                continue;
-            }
-            let accepted = &outputs[index]
+
+    /// Record the accepted tokens of a verified step, including full acceptance.
+    /// # Errors
+    /// Rejects tasks without an output or a verified row.
+    pub(super) fn record(&mut self, verified: &Verified<'_>) -> Result<()> {
+        for &(index, slot) in verified.participants {
+            let task = &verified.tasks[index];
+            let ExecutionInput::Decode { position, .. } = task.tokens else {
+                return Err(Error::invariant("draft catch-up decode"));
+            };
+            let accepted = &verified.outputs[index]
                 .as_ref()
                 .ok_or_else(|| Error::invariant("draft catch-up output"))?
                 .output
                 .tokens;
-            lanes.push((
-                slot,
-                accepted[offset],
-                position + offset + 1,
-                position + offset,
-            ));
-            hidden.push(rows[slot * width + offset].0.as_slice());
+            for (offset, &token) in accepted.iter().enumerate() {
+                let (row, _) = verified
+                    .rows
+                    .get(slot * verified.width + offset)
+                    .ok_or_else(|| Error::invariant("draft catch-up row"))?;
+                let at = position + offset;
+                self.lanes.push((offset, (slot, token, at + 1, at)));
+                self.hidden.extend_from_slice(row);
+            }
+            self.sequences.push((task.state, slot, position));
         }
-        pool.run_external_detached(device, &lanes, &hidden)?;
+        Ok(())
     }
-    for &(index, slot) in participants {
-        let spec = states
-            .get_mut(&tasks[index].state)
-            .and_then(|state| state.speculation.as_mut())
-            .ok_or_else(|| Error::invariant("draft catch-up state"))?;
-        pool.export_attention(slot, &mut spec.program, device)?;
+
+    /// Replay the recorded tokens through the pooled heads and forget them.
+    ///
+    /// Proposal KV beyond the submitted token was conditioned on draft hidden rows. Acceptance
+    /// validates tokens, not those hidden rows, so all of it is refreshed.
+    /// # Errors
+    /// Rejects unknown slots or states and reports CUDA failures.
+    pub(super) fn run(
+        &mut self,
+        pool: &mut SlotPool,
+        states: &mut BTreeMap<StateId, Sequence>,
+        device: &CudaDevice,
+    ) -> Result<()> {
+        let replayed = self.replay(pool, states, device);
+        // A failed replay is not retried: its sequences are poisoned and may be gone next step.
+        self.clear();
+        replayed
     }
-    Ok(())
+
+    fn replay(
+        &self,
+        pool: &mut SlotPool,
+        states: &mut BTreeMap<StateId, Sequence>,
+        device: &CudaDevice,
+    ) -> Result<()> {
+        let width = self.hidden.len() / self.lanes.len().max(1);
+        for &(_, slot, position) in &self.sequences {
+            pool.rewind_external(slot, position)?;
+        }
+        let passes = self.lanes.iter().map(|&(pass, _)| pass + 1).max();
+        for pass in 0..passes.unwrap_or(0) {
+            let (lanes, hidden): (Vec<_>, Vec<_>) = self
+                .lanes
+                .iter()
+                .zip(self.hidden.chunks(width.max(1)))
+                .filter(|((of, _), _)| *of == pass)
+                .map(|(&(_, lane), row)| (lane, row))
+                .unzip();
+            pool.run_external_detached(device, &lanes, &hidden)?;
+        }
+        for &(state, slot, _) in &self.sequences {
+            let spec = states
+                .get_mut(&state)
+                .and_then(|state| state.speculation.as_mut())
+                .ok_or_else(|| Error::invariant("draft catch-up state"))?;
+            pool.export_attention(slot, &mut spec.program, device)?;
+        }
+        Ok(())
+    }
 }
 
 /// The lane that feeds participant `i`'s submitted token to its head.

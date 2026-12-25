@@ -2,6 +2,7 @@ use super::experts;
 use super::head_padding::{HeadPadding, Pad, rotary_frequencies};
 use super::kv_scales;
 use super::phase::{self, LoadProgress};
+use super::ple::effective_vram_budget;
 use super::staging::{WeightStager, drain_on_err, visit_source_bytes};
 use super::weights::STAGING;
 use super::{Draft, LoadOptions, ProjectionQuantization, floats};
@@ -41,6 +42,7 @@ pub(super) fn load(
     options: &LoadOptions,
     padding: &HeadPadding,
 ) -> Result<(ProgramWeights, Option<Draft>, TuningReport)> {
+    let free_before = device.allocatable_memory_bytes()?;
     let path = options.tuning_table.clone();
     let mut tuning = TuningReport::default();
     let table = match resolve_table(path.as_deref()) {
@@ -110,11 +112,18 @@ pub(super) fn load(
     );
     let draft = if options.mtp_depth > 0 {
         let draft_phase = phase::Phase::start("draft", "binding the MTP draft head");
+        let free = device.allocatable_memory_bytes()?;
+        let left = effective_vram_budget(
+            options.memory_budget,
+            free_before.saturating_sub(free),
+            0,
+            free,
+        );
         let draft = draft(
             device,
             profile,
             package,
-            &weights,
+            (&weights, left),
             &tuning_source,
             &mut tuning,
         )?;
@@ -485,7 +494,7 @@ fn draft(
     device: &CudaDevice,
     profile: &DeviceProfile,
     package: &mut QuantizedPackage,
-    target: &ProgramWeights,
+    (target, left): (&ProgramWeights, u64),
     source: &TilingSource<'_>,
     report: &mut TuningReport,
 ) -> Result<Draft> {
@@ -507,7 +516,15 @@ fn draft(
         return Err(Error::unsupported("MTP requires exactly one MTP layer"));
     }
     let (block, graph) = package.provider.draft_graph(&package.imported.model)?;
-    let mut weights = draft_weights(device, profile, package, target, &graph, source, report)?;
+    let mut weights = draft_weights(
+        device,
+        profile,
+        package,
+        (target, left),
+        &graph,
+        source,
+        report,
+    )?;
     add_rope(
         device,
         &graph,
@@ -523,6 +540,10 @@ fn draft(
         state_recipe,
     })
 }
+
+/// Share (`1/32`) of the memory left after the target's weights that a draft's own copy of the
+/// vocabulary head may take.
+const DRAFT_HEAD_MEMORY_DIVISOR: u64 = 32;
 
 /// Load one draft projection. BF16 draft projections are re-encoded as FP8 channels with
 /// per-token activations, which halves the bytes each proposal step streams; the target still
@@ -593,7 +614,7 @@ fn draft_weights(
     device: &CudaDevice,
     profile: &DeviceProfile,
     package: &mut QuantizedPackage,
-    target: &ProgramWeights,
+    (target, left): (&ProgramWeights, u64),
     graph: &DataflowGraph,
     tiling_source: &TilingSource<'_>,
     report: &mut TuningReport,
@@ -664,21 +685,24 @@ fn draft_weights(
                 .ok_or_else(|| Error::invalid("missing MTP target embedding"))?;
             weights.embeddings.insert(tensor.id, embedding);
             // A tied head reads the embedding as its output projection too.
-            if linear_inputs.contains(&tensor.id) {
-                share_projection(target, id, tensor.id, &mut weights)?;
+            if !linear_inputs.contains(&tensor.id) {
+                continue;
             }
-            continue;
         }
-        if slot == "lm_head.weight" {
+        let source = if matches!(slot.as_str(), "embed_tokens.weight" | "lm_head.weight") {
             let id = weight_id(&package.graph, slot)?;
-            share_projection(target, id, tensor.id, &mut weights)?;
-            continue;
-        }
-        let source = package
-            .mtp
-            .get(&format!("{}{slot}", plan.prefix))
-            .cloned()
-            .ok_or_else(|| Error::invalid("missing MTP binding"))?;
+            let Some(source) = copied_head(package, (target, id), slot, left)? else {
+                share_projection(target, id, tensor.id, &mut weights)?;
+                continue;
+            };
+            source
+        } else {
+            package
+                .mtp
+                .get(&format!("{}{slot}", plan.prefix))
+                .cloned()
+                .ok_or_else(|| Error::invalid("missing MTP binding"))?
+        };
         if source.shape() != tensor.shape {
             return Err(Error::invalid("MTP weight shapes"));
         }
@@ -697,6 +721,40 @@ fn draft_weights(
         }
     }
     Ok(weights)
+}
+
+/// The target's vocabulary head `slot` when the draft binds an FP8 copy of it instead of the
+/// target's own weight.
+///
+/// Every proposal step reads the whole head, which takes most of the step on a small model, and
+/// FP8 halves those bytes. The copy costs one byte per element, so only a head that is small
+/// beside the `left` bytes that the load may still use is copied, and only when the target reads
+/// it in floating point itself.
+fn copied_head(
+    package: &QuantizedPackage,
+    (target, id): (&ProgramWeights, TensorId),
+    slot: &str,
+    left: u64,
+) -> Result<Option<DeviceWeight>> {
+    if target
+        .projections
+        .get(&id)
+        .is_none_or(|head| head.dense().is_none())
+    {
+        return Ok(None);
+    }
+    let Some(source) = package.weights.get(slot) else {
+        return Ok(None);
+    };
+    if source.encoding() != infer_models::WeightEncoding::Float || source.data().bytes > STAGING {
+        return Ok(None);
+    }
+    let copy = source
+        .shape()
+        .iter()
+        .try_fold(1_usize, |bytes, &extent| bytes.checked_mul(extent))
+        .ok_or_else(|| Error::invalid("MTP head shape"))? as u64;
+    Ok((copy <= left / DRAFT_HEAD_MEMORY_DIVISOR).then(|| source.clone()))
 }
 
 /// Bind draft tensor `draft` to the target's projection `target_id`, with its tiling and input

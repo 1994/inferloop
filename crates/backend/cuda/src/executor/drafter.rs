@@ -2,7 +2,7 @@
 //! verifies them on the target, then lets it settle what the target accepted; the step itself
 //! does not know which draft is loaded.
 use super::Sequence;
-use super::drafting;
+use super::drafting::{self, CatchUp};
 use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::{
     device::CudaDevice,
@@ -172,11 +172,16 @@ impl DraftStrategy for NoDraftStrategy {
 /// Multi-token prediction head strategy backed by a side [`SlotPool`].
 pub(super) struct MtpHeadStrategy {
     pool: Option<Box<SlotPool>>,
+    /// Accepted tokens the heads take in once the running step has ended.
+    catch_up: CatchUp,
 }
 
 impl MtpHeadStrategy {
-    const fn new() -> Self {
-        Self { pool: None }
+    fn new() -> Self {
+        Self {
+            pool: None,
+            catch_up: CatchUp::default(),
+        }
     }
 }
 
@@ -197,6 +202,7 @@ impl DraftStrategy for MtpHeadStrategy {
 
     fn detach(&mut self) {
         drop(self.pool.take());
+        self.catch_up.clear();
     }
 
     fn settles_after_verify(&self) -> bool {
@@ -206,23 +212,12 @@ impl DraftStrategy for MtpHeadStrategy {
     fn settle(
         &mut self,
         _: &SlotPool,
-        states: &mut BTreeMap<StateId, Sequence>,
-        device: &CudaDevice,
+        _: &mut BTreeMap<StateId, Sequence>,
+        _: &CudaDevice,
         verified: &Verified<'_>,
     ) -> Result<()> {
-        if let Some(pool) = self.pool.as_deref_mut()
-            && verified.settles_after
-        {
-            return drafting::catch_up(
-                pool,
-                states,
-                device,
-                verified.tasks,
-                verified.participants,
-                verified.outputs,
-                verified.rows,
-                verified.width,
-            );
+        if self.pool.is_some() && verified.settles_after {
+            self.catch_up.record(verified)?;
         }
         Ok(())
     }
@@ -511,20 +506,35 @@ impl Drafter {
         }
     }
 
-    /// Start drafting what the step that just ended will be followed by. The caller has marked
-    /// the end of that step on the device already, so its results do not wait for this work. A
-    /// step that failed is followed by nothing.
+    /// Run the draft work that follows the step that just ended: a head takes in the accepted
+    /// tokens, a block draft starts the next proposal. The caller has marked the end of that
+    /// step on the device already, so its results do not wait for this work. A step that failed
+    /// is followed by nothing.
     /// # Errors
     /// Reports CUDA failures.
-    pub(super) fn draft_ahead(&mut self, device: &CudaDevice, succeeded: bool) -> Result<()> {
-        let Self::Model(strategy) = self else {
-            return Ok(());
-        };
-        let next = take(&mut strategy.next);
-        if succeeded {
-            strategy.engine.propose_ahead(device, next)
-        } else {
-            Ok(())
+    pub(super) fn follow(
+        &mut self,
+        states: &mut BTreeMap<StateId, Sequence>,
+        device: &CudaDevice,
+        succeeded: bool,
+    ) -> Result<()> {
+        match self {
+            Self::Head(strategy) => match strategy.pool.as_deref_mut() {
+                Some(pool) if succeeded => strategy.catch_up.run(pool, states, device),
+                _ => {
+                    strategy.catch_up.clear();
+                    Ok(())
+                }
+            },
+            Self::Model(strategy) => {
+                let next = take(&mut strategy.next);
+                if succeeded {
+                    strategy.engine.propose_ahead(device, next)
+                } else {
+                    Ok(())
+                }
+            }
+            Self::None | Self::SelfDraft(_) => Ok(()),
         }
     }
 

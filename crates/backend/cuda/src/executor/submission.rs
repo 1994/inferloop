@@ -80,10 +80,17 @@ impl Submission {
             // The first poll marks the end of the step on the device. Work queued after it runs
             // while the host takes the results and schedules the next step.
             let marked = poll_fn(|context| Poll::Ready(fence.as_mut().poll(context))).await;
-            let ahead = executor.drafter.draft_ahead(&device, result.is_ok());
+            let ended = result.is_ok() && !matches!(marked, Poll::Ready(Err(_)));
+            let followed = executor.follow(&tasks, ended);
             let fence = match marked {
                 Poll::Ready(fence) => fence,
                 Poll::Pending => fence.await,
+            };
+            // Failed follow-up work may have queued some of its passes after the first fence.
+            let fence = if fence.is_ok() && followed.is_err() {
+                device.fence().await
+            } else {
+                fence
             };
             let fenced = fence.is_ok();
             let device_us = (clocked && fenced && result.is_ok())
@@ -94,7 +101,7 @@ impl Submission {
             let device_timing = timed(&step_timer, |timer, _| timer.sample())
                 .flatten()
                 .filter(|_| fenced && result.is_ok());
-            let result = result.and_then(|outputs| fence.and(ahead).map(|()| outputs));
+            let result = result.and_then(|outputs| fence.and(followed).map(|()| outputs));
             if let Some(profile) = profile {
                 profile.finish(
                     &executor,

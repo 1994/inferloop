@@ -2,7 +2,7 @@
 pub(crate) mod arena;
 mod batch;
 pub use batch::BatchOutput;
-pub(crate) use batch::{BatchReadout, LaneReadout};
+pub(crate) use batch::{BatchReadout, LaneReadout, SlotLane};
 mod attention;
 mod attention_decode;
 pub(crate) use attention_decode::sparse_scratch_bytes;
