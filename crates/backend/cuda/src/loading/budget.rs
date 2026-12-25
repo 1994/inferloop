@@ -10,6 +10,7 @@ use crate::constants::PREFILL_LANES;
 use crate::constants::PREFILL_SPLIT_K;
 use crate::kernel_source::runtime::bf16;
 use crate::mlp::ProjectionWeight;
+use crate::resident::ActivationDtype;
 use crate::resident::arena::ActivationArena;
 use crate::resident::attention_mma::node_eligible;
 use crate::resident::fusion_batch;

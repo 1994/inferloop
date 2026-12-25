@@ -144,7 +144,7 @@ impl CudaExecutor {
             return Ok(None);
         };
         let attn = self.loaded.ragged_eligible(&binding)?;
-        let remaining = self.physical_available().map_or(0, |free| {
+        let remaining = self.allocatable().map_or(0, |free| {
             envelope.saturating_sub(baseline.saturating_sub(free))
         });
         let worker_rows = self
@@ -165,7 +165,7 @@ impl CudaExecutor {
     }
 
     fn within_envelope(&self, baseline: u64, envelope: u64) -> bool {
-        self.physical_available()
+        self.allocatable()
             .is_ok_and(|free| baseline.saturating_sub(free) <= envelope)
     }
 

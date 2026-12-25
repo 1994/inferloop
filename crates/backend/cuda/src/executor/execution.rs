@@ -725,12 +725,7 @@ impl CudaExecutor {
             // driver modules resident even after their tensor owners are reclaimed.
             let allocated = self
                 .capture_pool_plan(attempt, capacity, (baseline, envelope), &plan)
-                .and_then(|()| {
-                    self.loaded
-                        .device()
-                        .allocatable_memory_bytes()
-                        .map(|free| baseline.saturating_sub(free))
-                });
+                .and_then(|()| self.allocatable().map(|free| baseline.saturating_sub(free)));
             if let Ok(allocated_bytes) = allocated
                 && allocated_bytes <= envelope
             {
@@ -1069,8 +1064,7 @@ impl CudaExecutor {
         }
         let capacity = pool.capacity();
         let width = pool.width();
-        let free = self.loaded.device().allocatable_memory_bytes();
-        let remaining = free.map_or(0, |free| {
+        let remaining = self.allocatable().map_or(0, |free| {
             envelope.saturating_sub(baseline.saturating_sub(free))
         });
         let mut programs: Vec<&mut DeviceProgram> = self
@@ -1099,8 +1093,10 @@ impl CudaExecutor {
         let bursts = capture_bursts(&self.loaded, capacity, &mut programs, worker, &rungs);
         worker.bursts = bursts;
         // An estimate can miss capture overhead; the serving pool must not pay for that.
-        let free = self.loaded.device().allocatable_memory_bytes();
-        if free.is_ok_and(|free| baseline.saturating_sub(free) > envelope) {
+        if self
+            .allocatable()
+            .is_ok_and(|free| baseline.saturating_sub(free) > envelope)
+        {
             tracing::info!(target: "infer::executor", envelope,
                 "multi-sequence prompt graphs exceeded the envelope; prompts replay on the worker");
             worker.bursts.clear();

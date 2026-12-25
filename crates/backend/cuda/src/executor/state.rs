@@ -62,6 +62,14 @@ impl CudaExecutor {
     pub(super) fn physical_available(&self) -> Result<u64> {
         physical_available(&self.loaded)
     }
+
+    /// Free device bytes with the headroom still in them. The difference of two readings is what
+    /// was allocated in between, even when that reached into the headroom.
+    /// # Errors
+    /// Returns the driver's failure to report it.
+    pub(super) fn allocatable(&self) -> Result<u64> {
+        self.loaded.device().allocatable_memory_bytes()
+    }
     /// Prefill width the state's captured program will use.
     ///
     /// A pooled state must keep its wide prefill path: silently downgrading chunked prefill to

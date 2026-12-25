@@ -65,7 +65,7 @@ impl CudaExecutor {
         let scratch = self.loaded.shared_scratch_bytes()?;
         let physical = self.physical_available()?;
         // Without the device headroom taken off, so that a capture reaching into it shows.
-        let allocatable = self.loaded.device().allocatable_memory_bytes()?;
+        let allocatable = self.allocatable()?;
         Ok((
             pooled_envelope(physical, self.budget, self.active_budget()?, scratch),
             allocatable,
