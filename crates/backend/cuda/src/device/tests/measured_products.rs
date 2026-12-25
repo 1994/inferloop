@@ -31,7 +31,7 @@ fn a_measured_algorithm_computes_the_product() -> Result<(), Box<dyn Error>> {
     let dense = Matrix::upload(&device, weight.clone(), &[outputs, COLUMNS])?;
     let activations = device.runtime().upload(input.clone())?;
     let out = device.runtime().zeros::<f32>(ROWS * outputs)?;
-    let vendor = Support::new(&device).measuring(true);
+    let vendor = Support::new(&device).measuring();
     vendor.warm_bf16_f32(ROWS, &dense, outputs, COLUMNS)?;
     let graph = device.tile().capture(|scope| {
         let recorded = vendor.record_dense_bf16_f32(

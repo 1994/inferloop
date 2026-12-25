@@ -1069,7 +1069,9 @@ impl SlotPool {
             sd_geom,
         )?;
         let mut lanes_attention = lanes_workspace(device, graph, weights, width, verify)?;
-        let mut vendor = Support::new(device).measuring(weights.autotune);
+        // The library's algorithm handles last only as long as the process, so the serving process
+        // times them itself instead of reading a choice the preparation run stored.
+        let mut vendor = Support::new(device).measuring();
         let (
             (decode, verify_graph, decode_narrow, narrow, narrow_roots),
             (self_draft, narrow_self_draft, narrow_sd_roots),
