@@ -21,6 +21,8 @@ use cuda_core::sys::{
     cuDeviceGetAttribute, cuDriverGetVersion, cuMemGetInfo_v2, cudaError_enum_CUDA_SUCCESS,
 };
 use infer_core::Result;
+use infer_cuda_kernels::aot::runtime as driver_source;
+use infer_cuda_kernels::contract::fa3::{TENSOR_MAP_WORDS, TensorMap};
 use std::sync::Arc;
 
 /// A device attribute the host reads.
@@ -136,6 +138,14 @@ pub fn driver_version() -> Result<u32> {
     // SAFETY: `version` is a live output; the query needs no current context.
     driver(unsafe { cuDriverGetVersion(&raw mut version) })?;
     u32::try_from(version).map_err(backend_error)
+}
+
+/// Encode `map` for a kernel to take by value. The calling thread's CUDA context must be current,
+/// as it is while a recording is open.
+/// # Errors
+/// Fails when the driver predates tensor maps or rejects the shape.
+pub fn encode_tensor_map(map: &TensorMap) -> Result<[u64; TENSOR_MAP_WORDS]> {
+    driver_source::encode_tensor_map(map)
 }
 
 fn driver(status: CUresult) -> Result<()> {

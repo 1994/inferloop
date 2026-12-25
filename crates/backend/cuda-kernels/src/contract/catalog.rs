@@ -24,8 +24,6 @@ pub const FLASHINFER_PREFILL_ARTIFACT: &str = "flashinfer-prefill";
 pub const FLASHINFER_FA3_ARTIFACT: &str = "flashinfer-fa3-sm90a";
 /// Name of the Hopper `sm_90a` build artifact holding the CUTLASS WGMMA FMHA kernels.
 pub const CUTLASS_FMHA_SM90A_ARTIFACT: &str = "cutlass-fmha-sm90a";
-/// Paged KV block sizes supported by the Hopper `sm_90a` FA3 prefill kernels.
-pub const FA3_PAGE_TOKENS: &[usize] = &[16, 32];
 /// Head dimensions instantiated by the Hopper `sm_90a` FA3 BF16 prefill kernels.
 pub const FA3_BF16_HEAD_DIMS: &[usize] = &[64, 128, 256];
 /// Head dimensions instantiated by the Hopper `sm_90a` FA3 FP8 prefill kernels.
@@ -331,14 +329,14 @@ pub const PROJECTION_NVFP4_GEMV: KernelCell = KernelCell::new(
 const FA3_BF16_GEOMETRY: CellGeometry = CellGeometry {
     head_dims: DimSet::OneOf(FA3_BF16_HEAD_DIMS),
     lanes: DimSet::MultipleOf(FLASHINFER_LANE_MULTIPLE),
-    page_tokens: DimSet::OneOf(FA3_PAGE_TOKENS),
+    page_tokens: PAGED,
     ..CellGeometry::ANY
 };
 
 const FA3_FP8_GEOMETRY: CellGeometry = CellGeometry {
     head_dims: DimSet::OneOf(FA3_FP8_HEAD_DIMS),
     lanes: DimSet::MultipleOf(FLASHINFER_LANE_MULTIPLE),
-    page_tokens: DimSet::OneOf(FA3_PAGE_TOKENS),
+    page_tokens: PAGED,
     ..CellGeometry::ANY
 };
 
@@ -353,7 +351,7 @@ pub const ATTENTION_PREFILL_FA3_BF16: KernelCell = KernelCell::new(
     CellId::new("attention.prefill.fa3_sm90a_bf16"),
     CellFamily::ATTENTION,
     KernelFramework::FlashInfer,
-    "fa3_sm90a_prefill (WGMMA BF16 paged)",
+    "PrefillWithKVCacheKernel (FA3 BF16 paged)",
     cuda(CudaCellRequirements::specialized(SM90A, CUDA_12_0)),
 )
 .serves(PREFILL, BF16)
@@ -366,7 +364,7 @@ pub const ATTENTION_PREFILL_FA3_FP8: KernelCell = KernelCell::new(
     CellId::new("attention.prefill.fa3_sm90a_fp8"),
     CellFamily::ATTENTION,
     KernelFramework::FlashInfer,
-    "fa3_sm90a_prefill (WGMMA FP8 paged)",
+    "FP8PrefillWithKVCacheKernel (FA3 FP8 paged)",
     cuda(CudaCellRequirements::specialized(SM90A, CUDA_12_0)),
 )
 .serves(PREFILL, BF16)

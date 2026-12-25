@@ -55,6 +55,7 @@
 - **声明了 NVFP4 激活的专家库，在 prompt 宽度改走 W4A4。** 排序后的宽 tile gate+up 已到 BF16 张量核峰值（约 200 TFLOPS），路由专家仍占 35B-A3B prompt 图约三分之一。checkpoint 按 W4A4 校准（modelopt 专家带 `input_scale`）时，每层先把输入行量化成 NVFP4（每行动态 scale，约 10 µs），再用 SM120 的 `mma.sync` FP4 张量核做 gate+up 与 down，专家部分快约 2 倍，1.8K prompt 的 TTFT 约降 8%；16 路验证批次同样走宽 tile，C16 的 decode 步约快 15%。GSM8K 正确率不降。只声明 FP4 权重的库保持 BF16 激活，decode 的单行路径不变。
 - **长前缀之后的 prefill 吞吐**是多轮 agent 的主要剩余成本，应单独 profile。
 - **外部 attention 库是候选，不是默认。** CUTLASS FMHA（SM80 `mma.sync` 前向）在 SM120 的 d64 视觉编码 attention 上冷缓存快约 1.2 倍、热缓存慢约 15%，达不到冷热两种状态都要胜出的确认门，原生 FA2 tile 保持选中。它留在编码器调优的候选里，由每张卡实测决定，不按库名推定更快。
+- **库 kernel 的操作数布局要由主机测试固定。** KV 按 `[KV 头][容量][维度]` 存放；Hopper 的注意力 kernel 曾按 `[行][KV 头][维度]` 寻址，本地没有 Hopper 卡，只有加载时的数值校验能发现，而校验失败后 prompt 静默退回慢几倍的标量 kernel，看上去只是“这张卡很慢”。新 kernel 的步长要在不需要设备的测试里核对；校验失败时先换用另一个通过校验的张量核 kernel，并留下告警。
 
 ## 29.4 精度路线
 

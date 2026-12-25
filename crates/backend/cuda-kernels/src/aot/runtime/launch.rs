@@ -196,7 +196,7 @@ pub struct LaunchSpec {
     threads: (u32, u32, u32),
     shared_mem_bytes: u32,
     arguments: Vec<Argument>,
-    struct_arg: Option<Vec<u8>>,
+    struct_args: Vec<Vec<u8>>,
     dependent: bool,
 }
 
@@ -216,7 +216,7 @@ impl LaunchSpec {
             threads,
             shared_mem_bytes: 0,
             arguments,
-            struct_arg: None,
+            struct_args: Vec::new(),
             dependent: false,
         }
     }
@@ -246,10 +246,10 @@ impl LaunchSpec {
         self
     }
 
-    /// Append a by-value struct parameter blob to the kernel argument list.
+    /// Append a by-value struct parameter after `arguments` and the structs appended before it.
     #[must_use]
     pub fn with_struct_argument(mut self, bytes: Vec<u8>) -> Self {
-        self.struct_arg = Some(bytes);
+        self.struct_args.push(bytes);
         self
     }
 
@@ -283,7 +283,7 @@ impl LaunchSpec {
                 .with_grid_3d(self.grid)
                 .with_threads_3d(self.threads)
                 .with_shared_mem(self.shared_mem_bytes);
-        if let Some(bytes) = self.struct_arg {
+        for bytes in self.struct_args {
             // SAFETY: struct parameter bytes match the kernel ABI's by-value parameter size/layout.
             launch = unsafe { launch.with_struct_argument(&bytes) };
         }

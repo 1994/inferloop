@@ -189,11 +189,39 @@ pub(super) fn memo() -> &'static Memo {
     static MEMO: OnceLock<Memo> = OnceLock::new();
     MEMO.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
-/// Keys whose search failed, numerically or on the device. Graph capture resolves the same key
-/// without searching and must keep the baseline instead of the unmeasured default.
-fn refused() -> &'static Mutex<BTreeSet<Key>> {
-    static REFUSED: OnceLock<Mutex<BTreeSet<Key>>> = OnceLock::new();
-    REFUSED.get_or_init(|| Mutex::new(BTreeSet::new()))
+/// Keys whose search failed, numerically or on the device, with the choice that serves them.
+/// Graph capture resolves the same key without searching and must keep that choice instead of the
+/// unmeasured default.
+fn refused() -> &'static Mutex<BTreeMap<Key, Choice>> {
+    static REFUSED: OnceLock<Mutex<BTreeMap<Key, Choice>>> = OnceLock::new();
+    REFUSED.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+/// The tensor-core kernel that stands in for a settled one that failed its search: the portable
+/// `FlashInfer` prefill where its own numerics hold on `shape`, which is still several times
+/// faster than the scalar baseline.
+fn stand_in(device: &CudaDevice, shape: Shape) -> Result<Option<Choice>> {
+    let architecture = &device.profile()?.architecture;
+    let variant = Variant::FlashInfer;
+    if Variant::contenders(architecture).contains(&variant)
+        || !Variant::candidates(architecture).contains(&variant)
+        || !variant.supports_geometry(shape.dim)
+    {
+        return Ok(None);
+    }
+    let choice = Choice::Mma { variant };
+    verified_error(device, shape, choice)?;
+    Ok(Some(choice))
+}
+/// Largest deviation of `choice` from the F64 reference over every fixture.
+/// # Errors
+/// Rejects a deviation past the shape's tolerance and returns device failures.
+fn verified_error(device: &CudaDevice, shape: Shape, choice: Choice) -> Result<f64> {
+    let limit = max_error_for(&device.profile()?.architecture, shape.dim);
+    (0..reference::FIXTURES).try_fold(0.0_f64, |largest, index| {
+        let fixture = Fixture::mma(shape, index)?;
+        let candidate = Captured::new(device, &fixture, choice)?;
+        Ok(largest.max(candidate.verify_mma(device, &fixture, limit)?))
+    })
 }
 /// Cold searches run at model loading, before request resource acknowledgement deadlines.
 /// Request capture may only reuse completed, artifact-scoped choices.
@@ -370,12 +398,12 @@ fn resolve(
     {
         return Ok(entry.selected);
     }
-    if refused()
+    if let Some(&choice) = refused()
         .lock()
         .map_err(|_| Error::invariant("MMA refusals poisoned"))?
-        .contains(&key)
+        .get(&key)
     {
-        return Ok(baseline);
+        return Ok(choice);
     }
     let path = session.store().path();
     let table = if key.is_persistable() {
@@ -416,11 +444,15 @@ fn resolve(
         Ok(Some(entry)) => entry,
         Ok(None) => return Ok(untuned()),
         Err(error) => {
+            let stand_in = stand_in(device, shape).ok().flatten();
             refused()
                 .lock()
                 .map_err(|_| Error::invariant("MMA refusals poisoned"))?
-                .insert(key);
-            return Err(error);
+                .insert(key, stand_in.unwrap_or(baseline));
+            let choice = stand_in.ok_or_else(|| error.clone())?;
+            tracing::warn!(target:"infer::tuning",?shape,?choice,%error,
+                "the settled prefill attention kernel failed its check; another tensor-core kernel serves instead");
+            return Ok(choice);
         }
     };
     let cached = key.is_persistable() && search::put(path, FAMILY, &key, &entry);
