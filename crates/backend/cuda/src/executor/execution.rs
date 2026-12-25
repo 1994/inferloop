@@ -493,6 +493,15 @@ impl CudaExecutor {
             .loaded
             .pending_prompt_scratch_bytes(true)?
             .saturating_add(step_snapshot_bytes);
+        self.free_prefix_memory(floor).map(drop)
+    }
+
+    /// Demote device prefix snapshots to host RAM until `floor` bytes are available. Whether
+    /// they are.
+    ///
+    /// # Errors
+    /// Propagates device memory queries and reclaim failures.
+    pub(super) fn free_prefix_memory(&mut self, floor: u64) -> Result<bool> {
         // Snapshots free their memory in stream order, and freed memory counts as available at
         // once. Only temporaries of page gathers are held until those copies ran.
         let device = self.loaded.device();
@@ -507,7 +516,7 @@ impl CudaExecutor {
                 break;
             }
         }
-        Ok(())
+        Ok(self.physical_available()? >= floor)
     }
 
     pub(super) fn prepare_execution(&mut self) -> Result<()> {
