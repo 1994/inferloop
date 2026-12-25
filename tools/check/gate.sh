@@ -3,6 +3,10 @@
 set -eu
 cd "$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 
+# Full-workspace gate passes otherwise dump gigabytes of one-shot `target/debug/incremental`
+# caches; callers can still opt back in with `CARGO_INCREMENTAL=1`.
+export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+
 # `check-rust` in one run; CI runs the three parts as parallel jobs.
 rust_checks() {
     rust_lint_checks

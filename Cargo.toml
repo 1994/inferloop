@@ -257,6 +257,12 @@ opt-level = 2
 lto = false
 codegen-units = 16
 
+# Development builds rarely run under a debugger; drop DWARF debuginfo so multi-worktree
+# `target/debug` directories stay small and link faster (panic file:line still comes from
+# `Location`). Opt back in per run with `CARGO_PROFILE_DEV_DEBUG=line-tables-only` or `2`.
+[profile.dev]
+debug = false
+
 # cuTile's build script turns Cargo's DEBUG into device debug for every JIT kernel, and device
 # debug (tileiras -O0) builds TMA descriptors on the device. In prompt graph replay that write
 # hits an unmapped driver workspace (CUDA 700, #249), so dev and test builds keep the optimized
