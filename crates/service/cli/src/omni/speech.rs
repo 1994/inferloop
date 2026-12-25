@@ -1,11 +1,11 @@
 //! Streaming speech synthesis worker backing `/v1/omni/sessions` on CUDA and Metal.
 use super::embeddings::EmbedTable;
 #[cfg(cuda_backend)]
-use infer_backend_cuda::resident::talker::{CudaTalker, FrameSampling};
+use infer_backend_cuda::resident::talker::{CudaTalker, CudaTalkerState, FrameSampling};
 #[cfg(cuda_backend)]
-use infer_backend_cuda::resident::vocoder::CudaVocoder;
+use infer_backend_cuda::resident::vocoder::{CudaVocoder, CudaVocoderState};
 #[cfg(metal_backend)]
-use infer_backend_metal::{MetalTalker, MetalVocoder};
+use infer_backend_metal::{MetalTalker, MetalTalkerState, MetalVocoder, MetalVocoderState};
 use infer_core::{Error, RequestId, Result};
 use infer_model_input::TextAssets;
 #[cfg(metal_backend)]
@@ -26,12 +26,12 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
 
 const TALKER_CONFIG_FILE: &str = "config.json";
-const DEFAULT_MAX_TALKER_SEQ: usize = 2048;
-const DEFAULT_MAX_TALKER_PREFILL: usize = 1024;
+const DEFAULT_MAX_TALKER_SEQ: usize = 1024;
+const DEFAULT_MAX_TALKER_PREFILL: usize = 512;
 const DEFAULT_MAX_SPEECH_FRAMES: usize = 600;
 const TALKER_KV_HEADROOM: usize = 16;
 const ASSISTANT_HEADER_TOKENS: usize = 3;
-const FIRST_VOCODER_CHUNK_FRAMES: usize = 2;
+const FIRST_VOCODER_CHUNK_FRAMES: usize = 1;
 const STEADY_VOCODER_CHUNK_FRAMES: usize = 4;
 const SPEECH_JOB_QUEUE_CAPACITY: usize = 8;
 const DEFAULT_SUPPRESS_TAIL_TOKENS: usize = 1024;
@@ -156,10 +156,9 @@ impl SpeechWorker {
         thinker_dir: &Path,
         talker_dir: &Path,
         code2wav_dir: &Path,
-        assets: &TextAssets,
+        special: TextSpecialIds,
     ) -> Result<(Self, mpsc::Sender<SpeechJob>)> {
         let meta = TalkerMeta::from_dir(talker_dir)?;
-        let special = TextSpecialIds::resolve(assets)?;
         let thinker_embeds = EmbedTable::open_first(thinker_dir, THINKER_EMBED_CANDIDATES)?;
         let codec_embeds = EmbedTable::open_first(talker_dir, TALKER_CODEC_EMBED_CANDIDATES)?;
         if thinker_embeds.width() != meta.thinker_hidden_size {
@@ -169,7 +168,7 @@ impl SpeechWorker {
                 meta.thinker_hidden_size
             )));
         }
-        let synth = SpeechSynthesizer::open(
+        let mut synth = SpeechSynthesizer::open(
             device_index,
             talker_dir,
             code2wav_dir,
@@ -218,11 +217,19 @@ enum SpeechBackend {
     Cuda {
         talker: CudaTalker,
         vocoder: CudaVocoder,
+        t_state: CudaTalkerState,
+        v_state: CudaVocoderState,
+        t_max_rows: usize,
+        t_max_seq: usize,
     },
     #[cfg(metal_backend)]
     Metal {
         talker: MetalTalker,
         vocoder: MetalVocoder,
+        t_state: MetalTalkerState,
+        v_state: MetalVocoderState,
+        t_max_rows: usize,
+        t_max_seq: usize,
     },
 }
 
@@ -232,14 +239,33 @@ impl SpeechBackend {
         {
             let talker = CudaTalker::open_dir(device_index, talker_dir, "")?;
             let vocoder = CudaVocoder::open_dir(device_index, code2wav_dir)?;
-            Ok(Self::Cuda { talker, vocoder })
+            let t_state =
+                talker.new_state(1, DEFAULT_MAX_TALKER_PREFILL, DEFAULT_MAX_TALKER_SEQ)?;
+            let v_state = vocoder.new_state(STEADY_VOCODER_CHUNK_FRAMES)?;
+            Ok(Self::Cuda {
+                talker,
+                vocoder,
+                t_state,
+                v_state,
+                t_max_rows: DEFAULT_MAX_TALKER_PREFILL,
+                t_max_seq: DEFAULT_MAX_TALKER_SEQ,
+            })
         }
         #[cfg(all(not(cuda_backend), metal_backend))]
         {
             let _ = device_index;
             let talker = MetalTalker::open_dir(talker_dir, "")?;
             let vocoder = MetalVocoder::open_dir(code2wav_dir)?;
-            Ok(Self::Metal { talker, vocoder })
+            let t_state = talker.new_state(DEFAULT_MAX_TALKER_PREFILL, DEFAULT_MAX_TALKER_SEQ)?;
+            let v_state = vocoder.new_state(STEADY_VOCODER_CHUNK_FRAMES)?;
+            Ok(Self::Metal {
+                talker,
+                vocoder,
+                t_state,
+                v_state,
+                t_max_rows: DEFAULT_MAX_TALKER_PREFILL,
+                t_max_seq: DEFAULT_MAX_TALKER_SEQ,
+            })
         }
         #[cfg(all(not(cuda_backend), not(metal_backend)))]
         {
@@ -318,7 +344,7 @@ impl SpeechSynthesizer {
         })
     }
 
-    fn run_job(&self, mut job: SpeechJob, cancel: &AtomicBool) -> Result<()> {
+    fn run_job(&mut self, mut job: SpeechJob, cancel: &AtomicBool) -> Result<()> {
         let result = self.synthesize_inner(&mut job, cancel);
         let send_res = match &result {
             Ok(()) => Ok(()),
@@ -328,7 +354,7 @@ impl SpeechSynthesizer {
         result
     }
 
-    fn synthesize_inner(&self, job: &mut SpeechJob, cancel: &AtomicBool) -> Result<()> {
+    fn synthesize_inner(&mut self, job: &mut SpeechJob, cancel: &AtomicBool) -> Result<()> {
         let Some(first_text_tok) = job.token_rx.blocking_recv() else {
             return Ok(());
         };
@@ -465,42 +491,12 @@ impl SpeechSynthesizer {
         Ok((out, pos_3d))
     }
 
-    fn pop_trailing_embed(
-        &self,
-        token_rx: &mut mpsc::Receiver<u32>,
-        pending_text: &mut VecDeque<Vec<f32>>,
-        text_closed: &mut bool,
-        cancel: &AtomicBool,
-    ) -> Result<Option<Vec<f32>>> {
-        if pending_text.is_empty() && !*text_closed {
-            if cancel.load(Ordering::Acquire) {
-                return Ok(None);
-            }
-            if let Some(tok) = token_rx.blocking_recv() {
-                let raw = self.thinker_embeds.lookup_row(tok)?;
-                let proj = self.backend.project_text(&raw, 1)?;
-                pending_text.push_back(proj);
-            } else {
-                *text_closed = true;
-                if cancel.load(Ordering::Acquire) {
-                    return Ok(None);
-                }
-                pending_text.push_back(self.tts_eos_proj.clone());
-            }
-        }
-        Ok(Some(
-            pending_text
-                .pop_front()
-                .unwrap_or_else(|| self.tts_pad_proj.clone()),
-        ))
-    }
-
     #[expect(
         clippy::too_many_arguments,
         reason = "Explicit streaming synthesis loop operands"
     )]
     fn drive_stream(
-        &self,
+        &mut self,
         request_id: RequestId,
         prefill_embeds: &[f32],
         pos_3d: &[[u32; MROPE_AXES]],
@@ -524,162 +520,257 @@ impl SpeechSynthesizer {
             emitter,
             cancel,
         };
-        match &self.backend {
+        match &mut self.backend {
             #[cfg(cuda_backend)]
-            SpeechBackend::Cuda { talker, vocoder } => {
-                self.drive_cuda_stream(talker, vocoder, &mut ctx)
-            }
+            SpeechBackend::Cuda {
+                talker,
+                vocoder,
+                t_state,
+                v_state,
+                t_max_rows,
+                t_max_seq,
+            } => drive_cuda_inner(
+                talker,
+                vocoder,
+                t_state,
+                v_state,
+                t_max_rows,
+                t_max_seq,
+                &self.thinker_embeds,
+                &self.tts_pad_proj,
+                &self.tts_eos_proj,
+                self.meta.codec_eos_token_id,
+                &mut ctx,
+            ),
             #[cfg(metal_backend)]
-            SpeechBackend::Metal { talker, vocoder } => {
-                self.drive_metal_stream(talker, vocoder, &mut ctx)
-            }
+            SpeechBackend::Metal {
+                talker,
+                vocoder,
+                t_state,
+                v_state,
+                t_max_rows,
+                t_max_seq,
+            } => drive_metal_inner(
+                talker,
+                vocoder,
+                t_state,
+                v_state,
+                t_max_rows,
+                t_max_seq,
+                &self.thinker_embeds,
+                &self.tts_pad_proj,
+                &self.tts_eos_proj,
+                self.meta.codec_eos_token_id,
+                &mut ctx,
+            ),
         }
     }
+}
 
-    #[cfg(cuda_backend)]
-    fn drive_cuda_stream(
-        &self,
-        talker: &CudaTalker,
-        vocoder: &CudaVocoder,
-        ctx: &mut StreamLoop<'_, '_>,
-    ) -> Result<()> {
-        let mut t_state = talker.new_state(
-            1,
-            DEFAULT_MAX_TALKER_PREFILL.max(ctx.pos_3d.len() + TALKER_KV_HEADROOM),
-            DEFAULT_MAX_TALKER_SEQ
-                .max(ctx.pos_3d.len() + DEFAULT_MAX_SPEECH_FRAMES + TALKER_KV_HEADROOM),
-        )?;
-        let mut v_state = vocoder.new_state(STEADY_VOCODER_CHUNK_FRAMES)?;
-        let _ = talker.prefill(&mut t_state, ctx.prefill_embeds, ctx.pos_3d)?;
-        for frame in 0..DEFAULT_MAX_SPEECH_FRAMES {
-            if ctx.cancel.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            let Some(trailing) = self.pop_trailing_embed(
-                ctx.token_rx,
-                ctx.pending_text,
-                ctx.text_closed,
-                ctx.cancel,
-            )?
-            else {
-                return Ok(());
-            };
-            let frame_idx =
-                u64::try_from(frame).map_err(|_| Error::invalid("frame index overflow"))?;
-            let code0_top_k = u32::try_from(ctx.sampling_cfg.code0_top_k)
-                .map_err(|_| Error::invalid("code0_top_k overflow"))?;
-            let pred_top_k = u32::try_from(ctx.sampling_cfg.predictor_top_k)
-                .map_err(|_| Error::invalid("pred_top_k overflow"))?;
-            let sampling = FrameSampling {
-                suppress_tail: ctx.suppress_tail,
-                eos_id: self.meta.codec_eos_token_id,
-                code0_temperature: ctx.sampling_cfg.code0_temperature,
-                code0_top_k,
-                code0_top_p: ctx.sampling_cfg.code0_top_p,
-                code0_rep_penalty: ctx.sampling_cfg.code0_repetition_penalty,
-                pred_temperature: ctx.sampling_cfg.predictor_temperature,
-                pred_top_k,
-                pred_top_p: ctx.sampling_cfg.predictor_top_p,
-                greedy: ctx.sampling_cfg.greedy,
-                request_id_base: ctx.request_id.get(),
-                frame_idx,
-            };
-            let (codes, _) =
-                talker.step_frame_batched(&mut t_state, 1, &trailing, sampling, false)?;
-            let primary = codes
-                .first()
-                .copied()
-                .unwrap_or(self.meta.codec_eos_token_id);
-            if primary == self.meta.codec_eos_token_id {
-                break;
-            }
-            ctx.emitter.push_frame(&codes, |chunk, count, out| {
-                vocoder.decode_pcm16_into(&mut v_state, chunk, count, out)
-            })?;
-        }
-        if !ctx.cancel.load(Ordering::Acquire) {
-            ctx.emitter.flush_all(|chunk, count, out| {
-                vocoder.decode_pcm16_into(&mut v_state, chunk, count, out)
-            })?;
-        }
-        debug!(
-            request = ctx.request_id.get(),
-            "CUDA speech synthesis finished"
-        );
-        Ok(())
+#[cfg(cuda_backend)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Disjoint backend and synthesizer borrows"
+)]
+fn drive_cuda_inner(
+    talker: &CudaTalker,
+    vocoder: &CudaVocoder,
+    t_state: &mut CudaTalkerState,
+    v_state: &mut CudaVocoderState,
+    t_max_rows: &mut usize,
+    t_max_seq: &mut usize,
+    thinker_embeds: &EmbedTable,
+    tts_pad_proj: &[f32],
+    tts_eos_proj: &[f32],
+    eos_id: u32,
+    ctx: &mut StreamLoop<'_, '_>,
+) -> Result<()> {
+    let need_rows = ctx.pos_3d.len() + TALKER_KV_HEADROOM;
+    let need_seq = ctx.pos_3d.len() + DEFAULT_MAX_SPEECH_FRAMES + TALKER_KV_HEADROOM;
+    if need_rows > *t_max_rows || need_seq > *t_max_seq {
+        let new_rows = (*t_max_rows).max(need_rows);
+        let new_seq = (*t_max_seq).max(need_seq);
+        *t_state = talker.new_state(1, new_rows, new_seq)?;
+        *t_max_rows = new_rows;
+        *t_max_seq = new_seq;
     }
+    vocoder.reset_state(v_state)?;
+    let _ = talker.prefill(t_state, ctx.prefill_embeds, ctx.pos_3d)?;
+    for frame in 0..DEFAULT_MAX_SPEECH_FRAMES {
+        if ctx.cancel.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let Some(trailing) = pop_trailing_embed_with(
+            thinker_embeds,
+            tts_pad_proj,
+            tts_eos_proj,
+            |raw| talker.project_text(raw, 1),
+            ctx.token_rx,
+            ctx.pending_text,
+            ctx.text_closed,
+            ctx.cancel,
+        )?
+        else {
+            return Ok(());
+        };
+        let frame_idx = u64::try_from(frame).map_err(|_| Error::invalid("frame index overflow"))?;
+        let code0_top_k = u32::try_from(ctx.sampling_cfg.code0_top_k)
+            .map_err(|_| Error::invalid("code0_top_k overflow"))?;
+        let pred_top_k = u32::try_from(ctx.sampling_cfg.predictor_top_k)
+            .map_err(|_| Error::invalid("pred_top_k overflow"))?;
+        let sampling = FrameSampling {
+            suppress_tail: ctx.suppress_tail,
+            eos_id,
+            code0_temperature: ctx.sampling_cfg.code0_temperature,
+            code0_top_k,
+            code0_top_p: ctx.sampling_cfg.code0_top_p,
+            code0_rep_penalty: ctx.sampling_cfg.code0_repetition_penalty,
+            pred_temperature: ctx.sampling_cfg.predictor_temperature,
+            pred_top_k,
+            pred_top_p: ctx.sampling_cfg.predictor_top_p,
+            greedy: ctx.sampling_cfg.greedy,
+            request_id_base: ctx.request_id.get(),
+            frame_idx,
+        };
+        let (codes, _) = talker.step_frame_batched(t_state, 1, &trailing, sampling, false)?;
+        let primary = codes.first().copied().unwrap_or(eos_id);
+        if primary == eos_id {
+            break;
+        }
+        ctx.emitter.push_frame(&codes, |chunk, count, out| {
+            vocoder.decode_pcm16_into(v_state, chunk, count, out)
+        })?;
+    }
+    if !ctx.cancel.load(Ordering::Acquire) {
+        ctx.emitter
+            .flush_all(|chunk, count, out| vocoder.decode_pcm16_into(v_state, chunk, count, out))?;
+    }
+    debug!(
+        request = ctx.request_id.get(),
+        "CUDA speech synthesis finished"
+    );
+    Ok(())
+}
 
-    #[cfg(metal_backend)]
-    fn drive_metal_stream(
-        &self,
-        talker: &MetalTalker,
-        vocoder: &MetalVocoder,
-        ctx: &mut StreamLoop<'_, '_>,
-    ) -> Result<()> {
-        let mut t_state = talker.new_state(
-            DEFAULT_MAX_TALKER_PREFILL.max(ctx.pos_3d.len() + TALKER_KV_HEADROOM),
-            DEFAULT_MAX_TALKER_SEQ
-                .max(ctx.pos_3d.len() + DEFAULT_MAX_SPEECH_FRAMES + TALKER_KV_HEADROOM),
-        )?;
-        let mut v_state = vocoder.new_state(STEADY_VOCODER_CHUNK_FRAMES)?;
-        let (mut last_h, mut logits0) =
-            talker.prefill(&mut t_state, ctx.prefill_embeds, ctx.pos_3d)?;
-        let mut sampler = TalkerSampler::new(*ctx.sampling_cfg);
-        let mut code0_history = Vec::new();
-        for frame in 0..DEFAULT_MAX_SPEECH_FRAMES {
-            if ctx.cancel.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            let frame_idx =
-                u64::try_from(frame).map_err(|_| Error::invalid("frame index overflow"))?;
-            let primary = sampler.sample_code0_into(
-                &logits0,
-                &code0_history,
-                ctx.request_id.get(),
-                frame_idx,
-            )?;
-            if primary == self.meta.codec_eos_token_id {
-                break;
-            }
-            code0_history.push(primary);
-            let Some(trailing) = self.pop_trailing_embed(
-                ctx.token_rx,
-                ctx.pending_text,
-                ctx.text_closed,
-                ctx.cancel,
-            )?
-            else {
-                return Ok(());
-            };
-            let (frame_codes, next_emb) = talker.predict_codes_and_next_embed(
-                &mut t_state,
-                &last_h,
-                primary,
-                &trailing,
-                |logits, group| {
-                    let group_u64 =
-                        u64::try_from(group).map_err(|_| Error::invalid("group index overflow"))?;
-                    sampler.sample_residual_into(logits, ctx.request_id.get(), frame_idx, group_u64)
-                },
-            )?;
-            ctx.emitter.push_frame(&frame_codes, |chunk, count, out| {
-                vocoder.decode_pcm16_into(&mut v_state, chunk, count, out)
-            })?;
-            let pos = u32::try_from(ctx.pos_3d.len() + frame)
-                .map_err(|_| Error::invalid("talker position overflow"))?;
-            (last_h, logits0) = talker.decode_step(&mut t_state, &next_emb, &[[pos, pos, pos]])?;
-        }
-        if !ctx.cancel.load(Ordering::Acquire) {
-            ctx.emitter.flush_all(|chunk, count, out| {
-                vocoder.decode_pcm16_into(&mut v_state, chunk, count, out)
-            })?;
-        }
-        debug!(
-            request = ctx.request_id.get(),
-            "Metal speech synthesis finished"
-        );
-        Ok(())
+#[cfg(metal_backend)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Disjoint backend and synthesizer borrows"
+)]
+fn drive_metal_inner(
+    talker: &MetalTalker,
+    vocoder: &MetalVocoder,
+    t_state: &mut MetalTalkerState,
+    v_state: &mut MetalVocoderState,
+    t_max_rows: &mut usize,
+    t_max_seq: &mut usize,
+    thinker_embeds: &EmbedTable,
+    tts_pad_proj: &[f32],
+    tts_eos_proj: &[f32],
+    eos_id: u32,
+    ctx: &mut StreamLoop<'_, '_>,
+) -> Result<()> {
+    let need_rows = ctx.pos_3d.len() + TALKER_KV_HEADROOM;
+    let need_seq = ctx.pos_3d.len() + DEFAULT_MAX_SPEECH_FRAMES + TALKER_KV_HEADROOM;
+    if need_rows > *t_max_rows || need_seq > *t_max_seq {
+        let new_rows = (*t_max_rows).max(need_rows);
+        let new_seq = (*t_max_seq).max(need_seq);
+        *t_state = talker.new_state(new_rows, new_seq)?;
+        *t_max_rows = new_rows;
+        *t_max_seq = new_seq;
     }
+    v_state.reset()?;
+    let (mut last_h, mut logits0) = talker.prefill(t_state, ctx.prefill_embeds, ctx.pos_3d)?;
+    let mut sampler = TalkerSampler::new(*ctx.sampling_cfg);
+    let mut code0_history = Vec::new();
+    for frame in 0..DEFAULT_MAX_SPEECH_FRAMES {
+        if ctx.cancel.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let frame_idx = u64::try_from(frame).map_err(|_| Error::invalid("frame index overflow"))?;
+        let primary =
+            sampler.sample_code0_into(&logits0, &code0_history, ctx.request_id.get(), frame_idx)?;
+        if primary == eos_id {
+            break;
+        }
+        code0_history.push(primary);
+        let Some(trailing) = pop_trailing_embed_with(
+            thinker_embeds,
+            tts_pad_proj,
+            tts_eos_proj,
+            |raw| talker.project_text(raw, 1),
+            ctx.token_rx,
+            ctx.pending_text,
+            ctx.text_closed,
+            ctx.cancel,
+        )?
+        else {
+            return Ok(());
+        };
+        let (frame_codes, next_emb) = talker.predict_codes_and_next_embed(
+            t_state,
+            &last_h,
+            primary,
+            &trailing,
+            |logits, group| {
+                let group_u64 =
+                    u64::try_from(group).map_err(|_| Error::invalid("group index overflow"))?;
+                sampler.sample_residual_into(logits, ctx.request_id.get(), frame_idx, group_u64)
+            },
+        )?;
+        ctx.emitter.push_frame(&frame_codes, |chunk, count, out| {
+            vocoder.decode_pcm16_into(v_state, chunk, count, out)
+        })?;
+        let pos = u32::try_from(ctx.pos_3d.len() + frame)
+            .map_err(|_| Error::invalid("talker position overflow"))?;
+        (last_h, logits0) = talker.decode_step(t_state, &next_emb, &[[pos, pos, pos]])?;
+    }
+    if !ctx.cancel.load(Ordering::Acquire) {
+        ctx.emitter
+            .flush_all(|chunk, count, out| vocoder.decode_pcm16_into(v_state, chunk, count, out))?;
+    }
+    debug!(
+        request = ctx.request_id.get(),
+        "Metal speech synthesis finished"
+    );
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Borrowed synthesizer state without double-borrow"
+)]
+fn pop_trailing_embed_with(
+    thinker_embeds: &EmbedTable,
+    tts_pad_proj: &[f32],
+    tts_eos_proj: &[f32],
+    project: impl FnOnce(&[f32]) -> Result<Vec<f32>>,
+    token_rx: &mut mpsc::Receiver<u32>,
+    pending_text: &mut VecDeque<Vec<f32>>,
+    text_closed: &mut bool,
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<f32>>> {
+    if pending_text.is_empty() && !*text_closed {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        if let Some(tok) = token_rx.blocking_recv() {
+            let raw = thinker_embeds.lookup_row(tok)?;
+            let proj = project(&raw)?;
+            pending_text.push_back(proj);
+        } else {
+            *text_closed = true;
+            if cancel.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            pending_text.push_back(tts_eos_proj.to_vec());
+        }
+    }
+    Ok(Some(
+        pending_text
+            .pop_front()
+            .unwrap_or_else(|| tts_pad_proj.to_vec()),
+    ))
 }
 
 struct StreamLoop<'a, 'b> {

@@ -117,6 +117,14 @@ impl CudaVocoder {
         })
     }
 
+    /// Reset carried streaming state buffers between independent requests.
+    ///
+    /// # Errors
+    /// Returns an error if zeroing the device state buffers fails.
+    pub fn reset_state(&self, state: &mut CudaVocoderState) -> Result<()> {
+        state.reset(&self.device)
+    }
+
     /// Measure candidate chunk lengths (`[1, 2, 4, 8]`) on a warmup stream and retain the
     /// fastest steady-state chunk size.
     ///

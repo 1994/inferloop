@@ -2,13 +2,13 @@
 mod embeddings;
 mod speech;
 
-use self::speech::{SpeechJob, SpeechWorker};
+pub use self::speech::{SpeechJob, SpeechWorker, TextSpecialIds};
 use infer_core::{Error, FinishReason, MediaId, RequestId, Result, SessionId};
 use infer_frontdoor::{MediaIngest, OmniSessionBackend, RuntimeHandle};
 use infer_ir::{
     CanonicalRequest, FinishedState, MediaInput, Qos, RequestInput, Sampling, Workload,
 };
-use infer_model_input::{MultimodalAssets, TextAssets};
+use infer_model_input::{MultimodalAssets, SamplingOverrides, TextAssets};
 use infer_realtime::{
     ConversationSnapshot, ConversationTurn, EngineEvent, GenerationOptions, ReplyId, SessionEngine,
 };
@@ -62,28 +62,22 @@ pub struct OmniSessions {
 }
 
 impl OmniSessions {
-    /// Load `talker` and `code2wav`, start the dedicated speech worker, and construct the backend.
-    ///
-    /// # Errors
-    /// Returns an error if speech components fail to load or the worker thread cannot start.
-    pub fn open(
-        device_index: usize,
+    /// Wrap an already-loaded [`SpeechWorker`] and construct the session backend.
+    #[must_use]
+    pub fn from_worker(
         handle: RuntimeHandle,
         assets: Arc<TextAssets>,
         media: Option<Arc<MediaIngest>>,
-        thinker_dir: &Path,
-        talker_dir: &Path,
-        code2wav_dir: &Path,
-    ) -> Result<Self> {
-        let (worker, speech_tx) =
-            SpeechWorker::start(device_index, thinker_dir, talker_dir, code2wav_dir, &assets)?;
-        Ok(Self {
+        worker: SpeechWorker,
+        speech_tx: mpsc::Sender<SpeechJob>,
+    ) -> Self {
+        Self {
             handle,
             assets,
             media,
             speech_tx,
             _speech_worker: Arc::new(worker),
-        })
+        }
     }
 }
 
@@ -404,6 +398,14 @@ async fn run_generate(
         .top_k
         .map(|k| usize::try_from(k).map_err(|_| Error::invalid("top_k exceeds usize")))
         .transpose()?;
+    let resolved = ctx.assets.resolve_chat_generation(&SamplingOverrides {
+        temperature: generation.temperature,
+        top_p: generation.top_p,
+        top_k,
+        seed: generation.seed,
+        ..SamplingOverrides::default()
+    })?;
+    let eos_tokens = resolved.sampling.eos_tokens.clone();
     let max_new_tokens = usize::try_from(generation.max_tokens)
         .map_err(|_| Error::invalid("max_tokens exceeds usize"))?;
     let req = CanonicalRequest {
@@ -416,13 +418,7 @@ async fn run_generate(
         },
         workload: Workload::Generate { max_new_tokens },
         qos: Qos::default(),
-        sampling: Sampling {
-            temperature: generation.temperature.unwrap_or(0.0),
-            top_p: generation.top_p.unwrap_or(1.0),
-            top_k,
-            seed: generation.seed.unwrap_or(0),
-            ..Sampling::default()
-        },
+        sampling: resolved.sampling,
         prefix_boundary: None,
         on_finish: FinishedState::Release,
         extensions: BTreeMap::new(),
@@ -443,8 +439,15 @@ async fn run_generate(
         .await
         .map_err(|_| Error::invalid("omni speech worker stopped"))?;
 
-    let finish_reason =
-        forward_thinker_stream(ctx, request_id, &mut stream, &token_tx, &cancel_flag).await?;
+    let finish_reason = forward_thinker_stream(
+        ctx,
+        request_id,
+        &mut stream,
+        &token_tx,
+        &eos_tokens,
+        &cancel_flag,
+    )
+    .await?;
     drop(token_tx);
     if let Ok(Err(err)) = speech_done_rx.await
         && !cancel_flag.load(Ordering::Acquire)
@@ -466,6 +469,7 @@ async fn forward_thinker_stream(
     request_id: RequestId,
     stream: &mut mpsc::Receiver<Result<EngineOutput>>,
     token_tx: &mpsc::Sender<u32>,
+    eos_tokens: &[u32],
     cancel_flag: &AtomicBool,
 ) -> Result<FinishReason> {
     let mut decoder = ctx.assets.reply_stream_decoder();
@@ -473,6 +477,9 @@ async fn forward_thinker_stream(
     while let Some(item) = stream.recv().await {
         match item? {
             EngineOutput::Token { token, .. } => {
+                if eos_tokens.contains(&token) {
+                    continue;
+                }
                 if let Ok(piece) = decoder.push(token)
                     && !piece.is_empty()
                 {
