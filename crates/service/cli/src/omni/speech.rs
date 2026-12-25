@@ -186,13 +186,13 @@ impl SpeechWorker {
                 .name("infer-omni-speech".to_owned())
                 .spawn(move || engine.run_loop(rx))
                 .map_err(|e| Error::invalid(format!("spawn speech worker thread: {e}")))?;
-            return Ok((
+            Ok((
                 Self {
                     tx: Some(tx),
                     handle: Some(handle),
                 },
                 sender,
-            ));
+            ))
         }
         #[cfg(not(cuda_backend))]
         let mut synth = SpeechSynthesizer::open(

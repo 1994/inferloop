@@ -67,6 +67,12 @@ fn suppress_tail_for(vocab_size: usize) -> usize {
         .min(DEFAULT_SUPPRESS_TAIL_TOKENS)
 }
 
+struct ReadySteps {
+    indices: Vec<usize>,
+    meta: Vec<(usize, u64, u64)>,
+    trailing: Vec<Vec<f32>>,
+}
+
 /// Pre-loaded CUDA speech engine, captured step graphs, and load-time measured EDF guard.
 pub(super) struct CudaBatchedEngine {
     talker: CudaTalker,
@@ -166,7 +172,7 @@ impl CudaBatchedEngine {
                 waiting.push_back(job);
             }
             evict_cancelled_waiting(&mut waiting);
-            self.evict_cancelled_active(&mut slots);
+            Self::evict_cancelled_active(&mut slots);
             self.try_admit_waiting(&mut waiting, &mut slots);
 
             if slots.iter().all(Option::is_none) {
@@ -185,7 +191,7 @@ impl CudaBatchedEngine {
                 Ok(n) => n,
                 Err(err) => {
                     warn!(error = %err, "batched CUDA speech step failed");
-                    self.fail_all_slots(&mut slots, &err);
+                    Self::fail_all_slots(&mut slots, &err);
                     continue;
                 }
             };
@@ -195,7 +201,7 @@ impl CudaBatchedEngine {
         }
     }
 
-    fn evict_cancelled_active(&mut self, slots: &mut [Option<ActiveSlot>; MAX_CUDA_SPEECH_SLOTS]) {
+    fn evict_cancelled_active(slots: &mut [Option<ActiveSlot>; MAX_CUDA_SPEECH_SLOTS]) {
         for slot in slots.iter_mut() {
             let cancelled = slot
                 .as_ref()
@@ -206,11 +212,7 @@ impl CudaBatchedEngine {
         }
     }
 
-    fn fail_all_slots(
-        &mut self,
-        slots: &mut [Option<ActiveSlot>; MAX_CUDA_SPEECH_SLOTS],
-        err: &Error,
-    ) {
+    fn fail_all_slots(slots: &mut [Option<ActiveSlot>; MAX_CUDA_SPEECH_SLOTS], err: &Error) {
         for slot in slots.iter_mut() {
             if let Some(active) = slot.take() {
                 let _ = active.done_tx.send(Err(err.clone()));
@@ -428,13 +430,14 @@ impl CudaBatchedEngine {
         raw_row: &mut [f32],
     ) -> Result<usize> {
         self.project_pending_tokens(slots, raw_batch, proj_batch, raw_row)?;
-        let (ready_indices, meta_ids, trailing_vecs) = self.collect_ready_steps(slots);
-        if ready_indices.is_empty() {
+        let ready = self.collect_ready_steps(slots);
+        if ready.indices.is_empty() {
             return Ok(0);
         }
-        let step_inputs: Vec<SlotStepInput<'_>> = meta_ids
+        let step_inputs: Vec<SlotStepInput<'_>> = ready
+            .meta
             .iter()
-            .zip(&trailing_vecs)
+            .zip(&ready.trailing)
             .map(|(&(slot, request_id, frame_idx), emb)| SlotStepInput {
                 slot,
                 request_id,
@@ -445,8 +448,8 @@ impl CudaBatchedEngine {
         let codes = self
             .talker
             .step_slots(&mut self.t_state, &step_inputs, self.sampling)?;
-        self.finish_stepped_slots(slots, &ready_indices, &codes)?;
-        Ok(ready_indices.len())
+        self.finish_stepped_slots(slots, &ready.indices, &codes)?;
+        Ok(ready.indices.len())
     }
 
     fn project_pending_tokens(
@@ -502,10 +505,10 @@ impl CudaBatchedEngine {
     fn collect_ready_steps(
         &self,
         slots: &mut [Option<ActiveSlot>; MAX_CUDA_SPEECH_SLOTS],
-    ) -> (Vec<usize>, Vec<(usize, u64, u64)>, Vec<Vec<f32>>) {
-        let mut ready_indices = Vec::with_capacity(MAX_CUDA_SPEECH_SLOTS);
-        let mut trailing_vecs: Vec<Vec<f32>> = Vec::with_capacity(MAX_CUDA_SPEECH_SLOTS);
-        let mut meta_ids: Vec<(usize, u64, u64)> = Vec::with_capacity(MAX_CUDA_SPEECH_SLOTS);
+    ) -> ReadySteps {
+        let mut indices = Vec::with_capacity(MAX_CUDA_SPEECH_SLOTS);
+        let mut trailing: Vec<Vec<f32>> = Vec::with_capacity(MAX_CUDA_SPEECH_SLOTS);
+        let mut meta: Vec<(usize, u64, u64)> = Vec::with_capacity(MAX_CUDA_SPEECH_SLOTS);
         for (slot_idx, slot) in slots.iter_mut().enumerate() {
             let Some(active) = slot.as_mut() else {
                 continue;
@@ -518,12 +521,16 @@ impl CudaBatchedEngine {
                 None
             };
             if let Some(emb) = next_emb {
-                ready_indices.push(slot_idx);
-                meta_ids.push((slot_idx, active.request_id.get(), active.frame_idx));
-                trailing_vecs.push(emb);
+                indices.push(slot_idx);
+                meta.push((slot_idx, active.request_id.get(), active.frame_idx));
+                trailing.push(emb);
             }
         }
-        (ready_indices, meta_ids, trailing_vecs)
+        ReadySteps {
+            indices,
+            meta,
+            trailing,
+        }
     }
 
     fn finish_stepped_slots(
