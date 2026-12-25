@@ -575,9 +575,16 @@ impl Support {
         for &accumulate in accumulates {
             launch_default(context, &product, out_datatype, accumulate)?;
         }
+        self.device
+            .reclaim_barrier()
+            .map_err(|error| device_error(error.to_string()))?;
         // Weights the cache holds gain a few microseconds at most, not worth the load time.
         let weight_bytes = n.saturating_mul(k).saturating_mul(size_of::<bf16>());
-        if self.measures && weight_bytes > self.device.profile()?.l2_cache_bytes as usize {
+        let key = ([m, n, k], out_datatype);
+        if self.measures
+            && weight_bytes > self.device.profile()?.l2_cache_bytes as usize
+            && context.choices.unsettled(key, product.pointers)
+        {
             let keep: Vec<Owner> = [activations.owner(), weight.owner(), out.owner()]
                 .into_iter()
                 .flatten()
@@ -593,16 +600,10 @@ impl Support {
                 .device
                 .tile()
                 .capture(|scope| scope.foreign(op, keep.clone()))?;
-            context.choices.settle(
-                &self.device,
-                ([m, n, k], out_datatype),
-                (product.pointers, &keep),
-                &default,
-            )?;
+            context
+                .choices
+                .settle(&self.device, key, (product.pointers, &keep), &default)?;
         }
-        self.device
-            .reclaim_barrier()
-            .map_err(|error| device_error(error.to_string()))?;
         Ok(())
     }
 

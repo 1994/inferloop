@@ -64,11 +64,22 @@ impl Choices {
         self.settled.lock().ok()?.get(&key)?.clone()
     }
 
+    /// Whether [`Self::settle`] would measure this product.
+    pub fn unsettled(&self, key: Key, pointers: [u64; GEMM_OPERANDS]) -> bool {
+        self.context.is_some()
+            && aligned(pointers)
+            && self
+                .settled
+                .lock()
+                .is_ok_and(|settled| !settled.contains_key(&key))
+    }
+
     /// Time the library's candidates against `default`, a graph of its own choice, once per
-    /// shape. `keep` owns the operands. Must run before a graph captures the shape.
+    /// shape. `keep` owns the operands. Must run before a graph captures the shape. A candidate
+    /// the device cannot run is passed over.
     ///
     /// # Errors
-    /// Reports descriptor, capture and measurement failures.
+    /// Reports operand and descriptor failures.
     pub fn settle(
         &self,
         device: &CudaDevice,
@@ -79,8 +90,7 @@ impl Choices {
         let Some(context) = &self.context else {
             return Ok(());
         };
-        let known = |settled: &HashMap<Key, _>| settled.contains_key(&key);
-        if !aligned(pointers) || self.settled.lock().map_or(true, |settled| known(&settled)) {
+        if !self.unsettled(key, pointers) {
             return Ok(());
         }
         for pointer in pointers {
@@ -105,11 +115,9 @@ impl Choices {
                     workspace: 0,
                 },
             });
-            let call = Launch(Arc::clone(&algorithm), pointers);
-            let graph = device
-                .tile()
-                .capture(|scope| scope.foreign(call, keep.to_vec()))?;
-            let times = measure_streaming(device, default, &graph)?;
+            let Ok(times) = time(device, (&algorithm, pointers, keep), default) else {
+                continue;
+            };
             if times.speedup >= MIN_SPEEDUP
                 && best
                     .as_ref()
@@ -130,10 +138,28 @@ impl Choices {
             );
         }
         if let Ok(mut settled) = self.settled.lock() {
-            settled.insert(key, best.map(|(_, algorithm)| algorithm));
+            // The first result stays: captured graphs use its descriptors.
+            settled
+                .entry(key)
+                .or_insert_with(|| best.map(|(_, algorithm)| algorithm));
         }
         Ok(())
     }
+}
+
+/// Paired times of `default` and `algorithm`. The first launch runs outside a capture, where the
+/// library may still load what the algorithm needs.
+fn time(
+    device: &CudaDevice,
+    (algorithm, pointers, keep): (&Arc<Algorithm>, [u64; GEMM_OPERANDS], &[Owner]),
+    default: &Graph,
+) -> Result<PairedTimes> {
+    algorithm.launch(pointers)?;
+    let call = Launch(Arc::clone(algorithm), pointers);
+    let graph = device
+        .tile()
+        .capture(|scope| scope.foreign(call, keep.to_vec()))?;
+    measure_streaming(device, default, &graph)
 }
 
 /// One recorded launch of an algorithm.
