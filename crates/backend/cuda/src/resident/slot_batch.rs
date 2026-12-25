@@ -84,17 +84,14 @@ pub fn narrow_widths(graph: &DataflowGraph, width: usize, verify: usize) -> Vec<
         .collect()
 }
 
-/// A single slot is useful for speculative verification or self-drafting; plain batching needs two.
-fn valid_pool_geometry(
+/// One slot is a pool too: it shares paged prefixes and the pooled kernels with every other width.
+const fn valid_pool_geometry(
     width: usize,
-    verify: usize,
-    self_draft: bool,
     capacity: usize,
     hidden: usize,
     vocabulary: usize,
 ) -> bool {
-    let minimum = if verify >= 2 || self_draft { 1 } else { 2 };
-    (minimum..=MAX_POOL_SLOTS).contains(&width) && capacity > 0 && hidden > 0 && vocabulary > 0
+    width >= 1 && width <= MAX_POOL_SLOTS && capacity > 0 && hidden > 0 && vocabulary > 0
 }
 
 /// NVFP4 workspace for every lane count the pool's graphs replay (including optional self-draft).
@@ -157,11 +154,11 @@ thread_local! {
 }
 
 /// Lanes of the pool's lane-batched attention: every slot of a decode pool, or every candidate
-/// lane of a verification width that does not use the pooled grouped kernel over paged pages.
-pub(super) const fn batched_lanes(width: usize, verify: usize, paged_kv: bool) -> Option<usize> {
+/// lane of a verification width, unless the `grouped` scalar kernel covers that width.
+pub(super) const fn batched_lanes(width: usize, verify: usize, grouped: bool) -> Option<usize> {
     match verify {
         0 | 1 => Some(width),
-        VERIFY_LANES if paged_kv => None,
+        VERIFY_LANES if grouped => None,
         _ => width.checked_mul(verify),
     }
 }
@@ -173,11 +170,15 @@ fn sparse_rows(slots: usize, verify: usize) -> Result<usize> {
         .ok_or_else(|| Error::invalid("pool sparse attention rows overflow"))
 }
 
-fn pool_uses_paged_kv(weights: &ProgramWeights) -> bool {
-    matches!(
-        weights.kv_element,
-        NarrowElement::Fp8 | NarrowElement::NvFp4
-    ) && !weights.kv_scales.is_empty()
+/// Whether three-lane verification runs only on the grouped kernel, which attends in F32: paged
+/// KV under a profile whose queries the stacked tensor-core kernel must not round.
+fn verifies_grouped(weights: &ProgramWeights) -> bool {
+    !weights.attention_profile.is_bf16()
+        && matches!(
+            weights.kv_element,
+            NarrowElement::Fp8 | NarrowElement::NvFp4
+        )
+        && !weights.kv_scales.is_empty()
 }
 
 /// Lane-batched attention scratch for [`batched_lanes`].
@@ -188,7 +189,7 @@ fn lanes_workspace(
     width: usize,
     verify: usize,
 ) -> Result<attention_lanes::Workspace> {
-    batched_lanes(width, verify, pool_uses_paged_kv(weights)).map_or_else(
+    batched_lanes(width, verify, verifies_grouped(weights)).map_or_else(
         || Ok(attention_lanes::Workspace::default()),
         |lanes| {
             attention_lanes::Workspace::new(device, graph, (lanes / verify.max(1), verify.max(1)))
@@ -204,14 +205,14 @@ fn build_pool_decode<'a>(
     narrow: &[usize],
     table_root: RowMajor<'a, i32>,
 ) -> Result<(SlotDecodeGraph, Vec<SlotDecodeGraph>)> {
-    // Narrow rungs stay per-lane: at one to four lanes the launch count is small, and their
-    // state views are prefixes the batch kernel cannot address directly.
+    // Narrow rungs keep one recurrent launch per lane, whose state views are prefixes the batch
+    // kernel cannot address. Paged KV is addressed through the same table rows at every width.
+    builder.table_root = lanes_enabled().then_some(table_root);
     let decode_narrow = build_narrow_decode(builder, states, fp8, narrow)?;
     // The full-width graph records one batched state kernel per node instead of one per lane;
     // its builder therefore holds the pooled state roots, not a lane.
     let (lane_states, roots) = states.parts();
     builder.states = roots;
-    builder.table_root = lanes_enabled().then_some(table_root);
     let decode = builder.build_slots(lane_states, fp8)?;
     Ok((decode, decode_narrow))
 }
@@ -675,7 +676,7 @@ impl SlotPool {
         profile: &DeviceProfile,
     ) -> Result<u64> {
         let (slots, verify, _) = geometry;
-        let lanes = batched_lanes(slots, verify, pool_uses_paged_kv(weights))
+        let lanes = batched_lanes(slots, verify, verifies_grouped(weights))
             .map(|lanes| {
                 attention_lanes::required_bytes(
                     graph,
@@ -1028,8 +1029,7 @@ impl SlotPool {
         self_draft_weights: Option<&Arc<SelfDraftWeights>>,
     ) -> Result<Self> {
         let capacity = capacity::padded(capacity)?;
-        let has_sd = self_draft_weights.is_some();
-        if !valid_pool_geometry(width, verify, has_sd, capacity, hidden, vocabulary) {
+        if !valid_pool_geometry(width, capacity, hidden, vocabulary) {
             return Err(Error::invalid("slot pool width, capacity or geometry"));
         }
         reject_fused_verification(weights, verify)?;

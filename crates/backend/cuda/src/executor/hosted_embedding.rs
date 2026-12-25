@@ -22,7 +22,7 @@ pub(super) fn fund_slots(
 ) -> Result<u64> {
     let pooling = Drafter::pooling_of(loaded);
     let table = loaded.movable_embedding_bytes();
-    if loaded.is_encoder() || table == 0 || pooling.private(maximum_states, roofline) {
+    if loaded.is_encoder() || table == 0 {
         return Ok(budget);
     }
     let maximum = maximum_states.min(MAX_POOL_SLOTS);
@@ -74,6 +74,6 @@ fn funded_slots(
         loaded.model().max_sequence,
         maximum_states.min(MAX_POOL_SLOTS),
     );
-    let plan = widest_funded(loaded, Drafter::pooling_of(loaded), slots, envelope, 0)?;
+    let plan = widest_funded(loaded, slots, envelope, 0)?;
     Ok(plan.map_or(0, |plan| plan.quote.width))
 }

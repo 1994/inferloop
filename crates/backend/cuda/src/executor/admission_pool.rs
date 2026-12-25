@@ -108,13 +108,6 @@ impl CudaExecutor {
 
     /// A pure quote bounds runtime resources; capture waits for actual request demand.
     pub(super) fn defer_request_pool(&mut self) -> Result<()> {
-        if self
-            .draft_pooling()
-            .private(self.maximum_states, self.roofline_bound)
-        {
-            self.warm_slot_pool();
-            return Ok(());
-        }
         let capacity = self.slot_capacity();
         let (envelope, _) = self.pool_funding()?;
         let maximum = self.maximum_states.min(MAX_POOL_SLOTS);
@@ -140,12 +133,7 @@ impl CudaExecutor {
         readout: OutputReadout,
     ) -> Result<()> {
         let capacity = self.slot_capacity();
-        if !super::is_compact_readout(readout)
-            || tokens > capacity
-            || self
-                .draft_pooling()
-                .private(self.maximum_states, self.roofline_bound)
-        {
+        if !super::is_compact_readout(readout) || tokens > capacity {
             return Ok(());
         }
         self.idle()?;

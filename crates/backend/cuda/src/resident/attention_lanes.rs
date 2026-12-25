@@ -316,10 +316,9 @@ impl BatchBuilder<'_> {
         if table_group > 1 {
             return Ok(false);
         }
-        let owned = self
-            .states
-            .get(&state)
-            .ok_or_else(|| error("pooled attention state"))?;
+        let Some(owned) = self.states.get(&state) else {
+            return Ok(false);
+        };
         let [keys, values] = owned.as_slice() else {
             return Err(error("pooled attention state layout"));
         };
@@ -328,6 +327,43 @@ impl BatchBuilder<'_> {
         let cache = kv_cache((keys, values), groups, head_dim, [1.0, 1.0])?;
         self.record_lanes(scope, node, arena, (cache, true), (metadata, table_group))?;
         Ok(true)
+    }
+
+    /// Whether every sequence's `verify` candidates attend in one stacked launch, which reads each
+    /// KV tile once for all of them. Only under a profile that rounds queries to BF16 anyway: the
+    /// exact profile keeps the grouped kernel where one covers the width.
+    pub(super) fn stacks_candidates(
+        &self,
+        node: &TensorNode,
+        caches: &[narrow_kv::NarrowCaches],
+        verify: usize,
+    ) -> bool {
+        let TensorOp::Attention {
+            query_heads,
+            kv_heads,
+            head_dim,
+            ..
+        } = node.op
+        else {
+            return false;
+        };
+        let decode = DecodePlan {
+            heads: query_heads,
+            kv_heads,
+            dim: head_dim,
+            window: 0,
+            block: KV_BLOCK_TOKENS,
+        };
+        let cache = node.states.first().and_then(|state| {
+            let scales = *self.weights.kv_scales.get(state)?;
+            Some(caches.first()?.get(state)?.cache(scales))
+        });
+        self.weights.attention_profile.is_bf16()
+            && self
+                .lanes_attention
+                .as_ref()
+                .is_some_and(|work| work.covers(query_heads, kv_heads, head_dim))
+            && cache.is_some_and(|cache| self.stacks(&decode, (verify, false), cache))
     }
 
     /// Whether a decode over `cache` records one stacked launch. The stacked kernel rounds queries

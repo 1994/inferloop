@@ -13,7 +13,8 @@
 ## 29.2 decode
 
 - **并行度不足是最常见的问题。** 每个 (行, head) 一个 warp 的 decode attention 只占满少数 SM，其余空闲，且耗时随上下文线性增长；一个 CTA 处理 16 输出行、沿 K 串行的 GEMV 在 2048 输出时不足一个 wave，只到 roofline 的 30% 左右。先把工作拆到至少一个 SM wave（按 KV 分块的 split、按行拆 tile 给多个 CTA），再谈指令优化。
-- **多候选验证要叠放读同一 KV 的查询行。** 推测验证中同一序列的多个候选 lane 读同一段 KV；按 lane 逐 key 的标量 split kernel 每两个 lane 就把整段 KV 重读一遍，长上下文下只到显存带宽的 1% 左右，验证 attention 成为单步的大头。把一个 KV 头上“候选 × 查询组”的所有行叠成 m16 张量核 tile、每个 CTA 只读一次 K/V 页（FP8 / NVFP4 在共享内存里解码成 BF16），27B DFlash2 在约 3 万 token 上下文的单路 TPOT 降到原来的三分之一到四分之一。草稿的块内 attention 同理，并且要沿上下文 split，不能让单个 CTA 串行扫完整段环形缓冲。
+- **多候选验证要叠放读同一 KV 的查询行。** 推测验证中同一序列的多个候选 lane 读同一段 KV；按 lane 逐 key 的标量 split kernel 每两个 lane 就把整段 KV 重读一遍，长上下文下只到显存带宽的 1% 左右，验证 attention 成为单步的大头。把一个 KV 头上“候选 × 查询组”的所有行叠成 m16 张量核 tile、每个 CTA 只读一次 K/V 页（FP8 / NVFP4 在共享内存里解码成 BF16），27B DFlash2 在约 3 万 token 上下文的单路 TPOT 降到原来的三分之一到四分之一。草稿的块内 attention 同理，并且要沿上下文 split，不能让单个 CTA 串行扫完整段环形缓冲。恰好三个候选（默认 MTP 深度 2）曾例外地走 F32 标量分组 kernel：27B 在 2 万 token 上下文时每层约 0.8 ms，而按带宽只需约 0.012 ms。查询本就舍入到 BF16 的 profile 在这个宽度上也走叠放的张量核 kernel，分组 kernel 只留给 canonical profile。
+- **一个槽位也用槽位池。** 单序列的私有程序逐 lane 读 KV，每 4096 个 prompt token 还要整份拷贝一次 KV 作前缀快照；槽位池按页共享前缀，也用得上池化的注意力 kernel。27B NVFP4 上同一请求在池中的 TPOT 比私有程序低约一成，首次见到的 1–2 万 token prompt 的 TTFT 低一到两成。私有程序只在显存付不起一个槽位的池时使用。
 - **split 数按实际启动宽度取，不按池宽。** 按最宽池计算的 split 数在只有一两个活跃 slot 时只启动很少的 CTA，长上下文 decode 随池变宽反而变慢；每个图按自己的宽度取 split，scratch 覆盖所有宽度中的最大值。
 - **向量化加载与多行复用。** 量化 GEMV 逐字节读 block 时带宽只有峰值的四分之一；128-bit（`uint4` / `float4`）合并加载、每次加载服务多行输出是主要手段。MoE 专家 kernel 直接从 E2M1 / E4M3 解码到 FP16 并用 128B 合并加载，可以接近显存带宽。
 - **小算子多就融合。** 每 token 数千个 graph 节点时，norm、softcap、clip、拼接、路由压缩等小 kernel 合计可达总时间的 15–20%。融合路由（softmax + top-k + 唯一专家压缩到单 CTA）、在验证 kernel 里直接写出提交所需的 staged 缓冲（消除 D2D 拷贝节点）、用单启动的确定性 split-K（尾块原子计数器 + 固定顺序归约）替代独立的 reduce 启动，都是有效的模式。
