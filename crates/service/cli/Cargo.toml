@@ -37,6 +37,7 @@ infer-storage.workspace = true
 infer-storage-sql.workspace = true
 infer-diagnose.workspace = true
 tokio.workspace = true
+log.workspace = true
 mimalloc.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

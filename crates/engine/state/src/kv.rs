@@ -34,6 +34,11 @@ pub struct KvCopy {
     pub source: BlockLease,
     pub destination: BlockLease,
 }
+/// Roles a page can have in one [`KvPages::inspect_with_pins`] pass, as mask bits.
+const ACTIVE: u8 = 1;
+const CACHED: u8 = 2;
+const PINNED: u8 = 4;
+
 /// Owns the physical page ledger, prefix namespace/index, cache references and eviction policy.
 ///
 /// Active sequence tables hold manager-issued leases. Backends own buffer storage and execute
@@ -314,31 +319,43 @@ impl<P: KvPrefix> KvPages<P> {
         active: impl Iterator<Item = &'a [BlockLease]>,
         pins: &[BlockLease],
     ) -> KvCacheInspection {
-        let active: BTreeSet<_> = active.flatten().map(|l| l.index).collect();
-        let cached: BTreeSet<_> = self
-            .prefixes
-            .values()
-            .flat_map(KvPrefix::blocks)
-            .map(|l| l.index)
-            .collect();
-        let shared = active
+        // One pass over a role mask per page: this runs once per execution step.
+        let mut roles = vec![0_u8; self.pool.capacity()];
+        let mut newly = |lease: &BlockLease, role: u8| {
+            roles.get_mut(lease.index as usize).and_then(|roles| {
+                let before = *roles;
+                *roles |= role;
+                (before & role == 0).then_some(before)
+            })
+        };
+        let pinned_blocks = pins
             .iter()
-            .filter(|index| self.pool.reference_count(**index).is_some_and(|n| n > 1))
+            .filter(|lease| newly(lease, PINNED).is_some())
             .count();
-        let pinned: BTreeSet<_> = pins.iter().map(|lease| lease.index).collect();
+        let (mut active_blocks, mut shared_blocks) = (0, 0);
+        for lease in active.flatten() {
+            if newly(lease, ACTIVE).is_some() {
+                active_blocks += 1;
+                let references = self.pool.reference_count(lease.index);
+                shared_blocks += usize::from(references.is_some_and(|count| count > 1));
+            }
+        }
+        let (mut cached_blocks, mut evictable) = (0, 0);
+        for lease in self.prefixes.values().flat_map(KvPrefix::blocks) {
+            if let Some(roles) = newly(lease, CACHED) {
+                cached_blocks += 1;
+                evictable += usize::from(roles == 0);
+            }
+        }
         KvCacheInspection {
-            pinned_blocks: pinned.len(),
+            pinned_blocks,
             block_size: self.config.block_size,
             total_blocks: self.pool.capacity(),
             free_blocks: self.pool.free_blocks(),
-            active_blocks: active.len(),
-            cached_blocks: cached.len(),
-            shared_blocks: shared,
-            available_blocks: self.pool.free_blocks()
-                + cached
-                    .difference(&active)
-                    .filter(|index| !pinned.contains(index))
-                    .count(),
+            active_blocks,
+            cached_blocks,
+            shared_blocks,
+            available_blocks: self.pool.free_blocks() + evictable,
             pool_bytes: self.config.bytes_per_block * self.pool.capacity() as u64,
             bytes_per_block: self.config.bytes_per_block,
             allocations: self.pool.allocations,
