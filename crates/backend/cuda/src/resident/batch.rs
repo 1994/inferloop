@@ -356,7 +356,7 @@ impl BatchBuilder<'_> {
     /// `states`/`fp8_states` are placeholders
     /// and stay untouched.
     /// # Errors
-    /// Rejects mismatched lane slices, a width outside `2..=MAX_POOL_SLOTS` or CUDA
+    /// Rejects mismatched lane slices, a width outside `1..=MAX_POOL_SLOTS` or CUDA
     /// capture failures.
     pub fn build_slots(
         &mut self,
@@ -364,8 +364,7 @@ impl BatchBuilder<'_> {
         lane_fp8: &mut [NarrowCaches],
     ) -> Result<SlotDecodeGraph> {
         let width = lane_states.len();
-        // A one-lane rung is valid: it replays exactly one busy slot, and the pool itself keeps
-        // the two-slot minimum that plain batching needs.
+        // One lane replays exactly one busy slot.
         if !(1..=MAX_POOL_SLOTS).contains(&width)
             || lane_fp8.len() != width
             || self.lane_external.len() < width

@@ -56,8 +56,9 @@ impl BatchBuilder<'_> {
     }
 
     /// Record an attention node of a verification graph in one launch over its candidates: the
-    /// grouped kernel for the width it covers, otherwise the lane-batched kernel with each
-    /// sequence's candidates on its page-table row. False leaves the node to one launch per lane.
+    /// stacked tensor-core kernel with each sequence's candidates on its page-table row, else the
+    /// grouped scalar kernel for the width it covers, else one lane-batched launch. False leaves
+    /// the node to one launch per lane.
     pub(super) fn record_pool_verify_attention(
         &mut self,
         (scope, node, arena): (&Recording<'_>, &TensorNode, &mut ActivationArena),
@@ -79,6 +80,11 @@ impl BatchBuilder<'_> {
                 (metadata, metadata_owner),
                 (verify, index),
             )?;
+            return Ok(true);
+        }
+        if self.stacks_candidates(node, caches, verify)
+            && self.record_lanes_attention(scope, node, arena, caches, (metadata_owner, verify))?
+        {
             return Ok(true);
         }
         if self.slot_verify_lowering(node, caches, verify) == Some(Lowering::Grouped) {

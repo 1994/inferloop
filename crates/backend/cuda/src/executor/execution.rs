@@ -328,13 +328,13 @@ pub(super) fn widest_funded(
     // Preserve wide-prompt throughput: at most one halving, and never cross the
     // established 1024-row worker floor. Deeper shrinking saves memory but adds replays.
     let minimum_prompt = (configured / 2).max(WIDER_PREFILL_LANES).min(configured);
-    let minimum = pooling.minimum_pool_width();
     // Funded widths snap to a ladder: free memory differs between the tuning worker and the
     // server, and every distinct width is a distinct set of measured shapes. Below one step
     // and at the requested maximum the exact width is kept.
     let ladder = move |width: &usize| {
         *width == maximum || *width < POOL_WIDTH_STEP || width.is_multiple_of(POOL_WIDTH_STEP)
     };
+    let minimum = pooling.minimum_pool_width(maximum);
     for width in (minimum..=maximum).rev().filter(ladder) {
         let mut prompt_width = configured;
         loop {
@@ -677,29 +677,18 @@ impl CudaExecutor {
         }
     }
 
-    /// Capture the decode slot pool at load time so the first concurrent requests batch
-    /// immediately — and so admission can price pooled sequences against a pool that
-    /// actually exists, instead of charging every early request for a private
-    /// verification graph the pool would discard on its first step.
-    /// Failure leaves the lazy first-step path in charge.
-    pub(super) fn warm_slot_pool(&mut self) {
-        self.warm_slot_pool_at(self.slot_capacity());
-    }
-
     /// Positions one slot can address: the model context. Capacity costs only block-table
     /// entries; KV pages are leased by actual length, so no request is too long to pool.
     pub(super) const fn slot_capacity(&self) -> usize {
         self.loaded.model().max_sequence
     }
 
-    pub(super) fn warm_slot_pool_at(&mut self, capacity: usize) {
-        self.warm_slot_pool_for(capacity, 0);
-    }
-
+    /// Capture the decode slot pool at load time so the first concurrent requests batch
+    /// immediately — and so admission can price pooled sequences against a pool that
+    /// actually exists, instead of charging every early request for a private
+    /// verification graph the pool would discard on its first step.
+    /// Failure leaves the lazy first-step path in charge.
     pub(super) fn warm_slot_pool_for(&mut self, capacity: usize, request_tokens: usize) {
-        if !self.draft_pooling().warms_pool(self.maximum_states) {
-            return;
-        }
         let maximum = self.maximum_states.min(MAX_POOL_SLOTS);
         let (envelope, baseline) = match self.pool_funding() {
             Ok(budget) => budget,
@@ -708,9 +697,6 @@ impl CudaExecutor {
                 return;
             }
         };
-        if self.serial_roofline(capacity, maximum, envelope) {
-            return;
-        }
         let mut funding = envelope;
         // Capture can materialize driver/graph storage absent from tensor quotes.
         // Retry against a smaller quote, never against a larger serving envelope.
@@ -784,20 +770,6 @@ impl CudaExecutor {
         }
         self.pool_envelope = self.pool_envelope.min(envelope);
         self.slots_disabled = true;
-    }
-
-    fn serial_roofline(&mut self, capacity: usize, maximum: usize, envelope: u64) -> bool {
-        if self.roofline_bound != Some(1) || !self.draft_pooling().serial_roofline() {
-            return false;
-        }
-        match self.memory_plan(capacity, maximum, envelope, 0) {
-            Ok(plan) => self.memory_bound = plan.map_or(1, |plan| plan.quote.width),
-            Err(error) => {
-                self.pool_failure_reason = Some(error.to_string());
-                tracing::warn!(target:"infer::executor",%error,"serial roofline memory quote unavailable");
-            }
-        }
-        true
     }
 
     /// Record and report why no slot pool was quoted at this attempt.
@@ -938,9 +910,15 @@ impl CudaExecutor {
             || !self.drafter.attached()
             || self.homes.iter().any(Option::is_none)
         {
+            let reason = self.pool_failure_reason.take();
             return Err(Error::new(
                 ErrorCode::Capacity,
-                "incomplete pooled CUDA serving capture",
+                format!(
+                    "incomplete pooled CUDA serving capture: {}",
+                    reason
+                        .as_deref()
+                        .unwrap_or("a slot has no resident program")
+                ),
             ));
         }
         Ok(())
@@ -1254,11 +1232,11 @@ impl CudaExecutor {
         maximum: usize,
         kv_tokens: usize,
     ) -> Result<SlotPool> {
-        let minimum = self.draft_pooling().minimum_pool_width();
         let mut last = Error::new(
             ErrorCode::Capacity,
             "could not construct pooled CUDA storage",
         );
+        let minimum = self.draft_pooling().minimum_pool_width(maximum);
         for width in (minimum..=maximum).rev() {
             loop {
                 match self.loaded.slot_pool(width, capacity, Some(kv_tokens)) {
@@ -1761,9 +1739,13 @@ fn can_self_draft(
         })
 }
 
-/// Physical KV positions a pool of `width` slots of `capacity` tokens shares.
-const fn paged_tokens(width: usize, capacity: usize) -> usize {
-    width * capacity
+/// Whole contexts a pool may page however few slots it has: pages no slot holds keep the
+/// prefixes of earlier requests, which one client returning to several conversations needs too.
+const CACHED_CONTEXTS: usize = 8;
+
+/// Most KV positions a pool of `width` slots of `capacity` tokens shares, memory permitting.
+fn paged_tokens(width: usize, capacity: usize) -> usize {
+    width.max(CACHED_CONTEXTS).saturating_mul(capacity)
 }
 
 fn bind_new_slots(

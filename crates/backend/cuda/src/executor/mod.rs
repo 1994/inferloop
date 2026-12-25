@@ -268,15 +268,25 @@ const fn prefix_cache_bytes(state_budget: u64) -> u64 {
 }
 
 impl CudaExecutor {
-    /// Whether decoder sequences run on the private single-sequence path by design, so no slot
-    /// pool is part of a complete serving plan: at most one resident sequence, or a roofline of
-    /// one, with a draft that does not need a pool. Encoders never pool and answer false.
+    /// Whether decoder sequences may run on the private single-sequence path when no slot pool
+    /// was funded: at most one resident sequence, or a roofline of one, with a draft that does
+    /// not need a pool. Encoders never pool and answer false.
     #[must_use]
     pub const fn serves_privately(&self) -> bool {
         !self.loaded.is_encoder()
             && self
                 .draft_pooling()
-                .private(self.maximum_states, self.roofline_bound)
+                .completes_privately(self.maximum_states, self.roofline_bound)
+    }
+
+    /// Whether serving may start before a slot pool is captured: see [`Self::serves_privately`],
+    /// or a funded pool waits for the first request.
+    #[must_use]
+    pub const fn starts_without_pool(&self) -> bool {
+        self.serves_privately()
+            || self.slots.is_none()
+                && self.pool_quote.is_some()
+                && self.pool_failure_reason.is_none()
     }
 
     /// Whether the engine may hand over a prompt chunk that runs through its prefix boundary.
@@ -370,7 +380,7 @@ impl CudaExecutor {
     pub fn new(loaded: LoadedModel, state_budget: u64, maximum_states: usize) -> Result<Self> {
         let mut backend = Self::with_roofline(loaded, state_budget, maximum_states, None)?;
         backend.pool_quote = None;
-        backend.warm_slot_pool();
+        backend.warm_slot_pool_for(backend.slot_capacity(), 0);
         Ok(backend)
     }
     pub(super) fn new_bounded(

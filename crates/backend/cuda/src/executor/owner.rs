@@ -80,11 +80,11 @@ impl CudaBackend {
     pub fn pool_inspection(&self) -> PoolInspection {
         self.view.pool.clone()
     }
-    /// Whether sequences run on the private single-sequence path by design, so a missing slot
-    /// pool does not leave the serving plan incomplete.
+    /// Whether serving may start before a slot pool is captured: sequences can all run privately,
+    /// or a funded pool waits for the first request.
     #[must_use]
-    pub const fn serves_privately(&self) -> bool {
-        self.view.serves_privately
+    pub const fn starts_without_pool(&self) -> bool {
+        self.view.starts_without_pool
     }
     /// # Errors
     /// Rejects unknown states.

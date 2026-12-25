@@ -3,7 +3,7 @@
     "backend/api": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 17,
+      "src_near": 18,
       "tests": 0
     },
     "backend/cuda": {
@@ -301,11 +301,11 @@
     }
   ],
   "totals": {
-    "all": 2385,
+    "all": 2386,
     "benches": 0,
-    "src": 1786,
+    "src": 1787,
     "src_inline": 0,
-    "src_near": 1786,
+    "src_near": 1787,
     "tests": 599
   }
 }

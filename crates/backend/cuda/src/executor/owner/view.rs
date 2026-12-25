@@ -35,7 +35,7 @@ pub(super) struct View {
     pub prefix: (u64, u64, u64, usize),
     pub multimodal: bool,
     pub snapshots_inside_chunk: bool,
-    pub serves_privately: bool,
+    pub starts_without_pool: bool,
     pub image_preprocessing: Option<Arc<dyn ImagePreprocessing>>,
     pub states: BTreeMap<StateId, StateView>,
 }
@@ -58,7 +58,7 @@ impl View {
             prefix: executor.prefix_inspection(),
             multimodal: executor.loaded.encodes_media(),
             snapshots_inside_chunk: executor.snapshots_inside_chunk(),
-            serves_privately: executor.serves_privately(),
+            starts_without_pool: executor.starts_without_pool(),
             image_preprocessing: executor
                 .loaded
                 .vision()

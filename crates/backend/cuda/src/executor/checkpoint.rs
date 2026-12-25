@@ -353,12 +353,27 @@ impl CudaExecutor {
             .get_mut(&id)
             .ok_or_else(|| Error::invariant("restored CUDA sequence missing"))?;
         let covered = saved.history.len();
+        let draft_covered = covered.saturating_sub(MTP_KV_OFFSET);
         if let Some(snap) = &target_snap {
             if let Some(slot) = sequence.home {
                 let pool = self
                     .slots
                     .as_mut()
                     .ok_or_else(|| Error::invariant("slot pool missing during restore"))?;
+                // Admission leased one page; the restored rows need all of theirs.
+                let draft_rows = if draft_snap.is_some() {
+                    draft_covered
+                } else {
+                    0
+                };
+                if !pool.grow(slot, covered, &device)?
+                    || !self.drafter.grow_pages(slot, draft_rows, &device)?
+                {
+                    return Err(Error::new(
+                        ErrorCode::Capacity,
+                        "slot pages for a restored checkpoint are exhausted",
+                    ));
+                }
                 snap.bind_slot(
                     &device,
                     pool,
@@ -374,7 +389,6 @@ impl CudaExecutor {
         }
         if let (Some(spec), Some(staged_draft)) = (&mut sequence.speculation, draft) {
             if let Some(snap) = &draft_snap {
-                let draft_covered = covered.saturating_sub(MTP_KV_OFFSET);
                 if let (Some(slot), Some(pool)) = (sequence.home, self.drafter.pool_mut()) {
                     snap.bind_slot(
                         &device,
@@ -452,6 +466,14 @@ impl CudaExecutor {
         }
         for entry in staged {
             if let Err(error) = self.apply_staged_sequence(entry) {
+                // A failed restore leaves no sequence behind, not even those already applied.
+                let applied: Vec<StateId> = self.states.keys().copied().collect();
+                for id in applied {
+                    if let Err(release) = self.release(id) {
+                        tracing::warn!(target: "infer::executor", %release,
+                            "a sequence of a failed restore was not released");
+                    }
+                }
                 let _ = self.loaded.device().drain();
                 if error.code == ErrorCode::Backend {
                     self.fatal = Some(error.clone());

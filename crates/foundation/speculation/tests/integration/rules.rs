@@ -121,17 +121,16 @@ fn a_pool_never_exceeds_the_roofline_reported_for_it() {
 }
 
 #[test]
-fn only_a_pooled_proposal_runs_a_one_slot_pool_without_the_private_shortcuts() {
+fn only_a_plan_of_one_sequence_is_complete_without_a_pool() {
     let (separate, pooled) = (DraftPooling::Separate, DraftPooling::Pooled);
-    assert_eq!(separate.minimum_pool_width(), 2);
-    assert_eq!(pooled.minimum_pool_width(), 1);
-    assert!(!separate.warms_pool(1));
-    assert!(separate.warms_pool(2));
-    assert!(pooled.warms_pool(1));
-    assert!(separate.serial_roofline() && separate.prompt_burst());
-    assert!(!pooled.serial_roofline() && !pooled.prompt_burst());
+    assert!(separate.prompt_burst() && !pooled.prompt_burst());
     assert!(pooled.requires_pool() && !separate.requires_pool());
-    assert!(separate.private(1, None) && separate.private(4, Some(1)));
-    assert!(!separate.private(4, None) && !separate.private(4, Some(2)));
-    assert!(!pooled.private(1, Some(1)));
+    assert!(separate.completes_privately(1, None) && separate.completes_privately(4, Some(1)));
+    assert!(!separate.completes_privately(4, None) && !separate.completes_privately(4, Some(2)));
+    assert!(!pooled.completes_privately(1, Some(1)));
+    assert_eq!(
+        [1, 2, 8].map(|states| separate.minimum_pool_width(states)),
+        [1, 2, 2]
+    );
+    assert_eq!(pooled.minimum_pool_width(8), 1);
 }

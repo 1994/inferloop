@@ -22,7 +22,7 @@ pub(super) fn fund_slots(
 ) -> Result<u64> {
     let pooling = Drafter::pooling_of(loaded);
     let table = loaded.movable_embedding_bytes();
-    if loaded.is_encoder() || table == 0 || pooling.private(maximum_states, roofline) {
+    if loaded.is_encoder() || table == 0 {
         return Ok(budget);
     }
     let maximum = maximum_states.min(MAX_POOL_SLOTS);

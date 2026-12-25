@@ -33,8 +33,9 @@ pub struct PoolDemand {
     pub tokens: usize,
     /// Tokens per page of the backend's KV layout.
     pub page_tokens: usize,
-    /// A separate draft model has no private proposal graph, so it always needs the pool.
-    pub requires_pool: bool,
+    /// The first request already funds the pool: its draft has no private proposal graph, or
+    /// only one sequence is ever live, so no second one would come to ask for it.
+    pub eager: bool,
     pub live: LiveStates,
     pub pool: Option<PoolFacts>,
     /// The pool has no leased slot and no live state, so it may be replaced.
@@ -59,24 +60,24 @@ pub type PoolRetry = Option<(StateId, usize)>;
 #[must_use]
 pub fn decide_pool(demand: &PoolDemand, retry: &mut PoolRetry) -> PoolAction {
     let tokens = demand.tokens;
-    let needed =
-        if demand.pool.is_some() || (demand.requires_pool && demand.live == LiveStates::Empty) {
-            tokens
-        } else {
-            match demand.live {
-                LiveStates::Empty => match retry.take() {
-                    Some((waiting, longest)) if waiting == demand.state => longest.max(tokens),
-                    _ => return PoolAction::Keep,
-                },
-                LiveStates::Solo { capacity } => {
-                    let longest = capacity.max(tokens);
-                    let waiting = retry.get_or_insert((demand.state, longest));
-                    waiting.1 = waiting.1.max(longest);
-                    return PoolAction::Wait;
-                }
-                LiveStates::Other => return PoolAction::Keep,
+    let needed = if demand.pool.is_some() {
+        tokens
+    } else {
+        match demand.live {
+            LiveStates::Empty => match retry.take() {
+                Some((waiting, longest)) if waiting == demand.state => longest.max(tokens),
+                _ if demand.eager => tokens,
+                _ => return PoolAction::Keep,
+            },
+            LiveStates::Solo { capacity } => {
+                let longest = capacity.max(tokens);
+                let waiting = retry.get_or_insert((demand.state, longest));
+                waiting.1 = waiting.1.max(longest);
+                return PoolAction::Wait;
             }
-        };
+            LiveStates::Other => return PoolAction::Keep,
+        }
+    };
     if !demand.idle {
         return PoolAction::Keep;
     }

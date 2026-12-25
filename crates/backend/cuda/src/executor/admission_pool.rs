@@ -108,13 +108,6 @@ impl CudaExecutor {
 
     /// A pure quote bounds runtime resources; capture waits for actual request demand.
     pub(super) fn defer_request_pool(&mut self) -> Result<()> {
-        if self
-            .draft_pooling()
-            .private(self.maximum_states, self.roofline_bound)
-        {
-            self.warm_slot_pool();
-            return Ok(());
-        }
         let capacity = self.slot_capacity();
         let (envelope, _) = self.pool_funding()?;
         let maximum = self.maximum_states.min(MAX_POOL_SLOTS);
@@ -140,12 +133,7 @@ impl CudaExecutor {
         readout: OutputReadout,
     ) -> Result<()> {
         let capacity = self.slot_capacity();
-        if !super::is_compact_readout(readout)
-            || tokens > capacity
-            || self
-                .draft_pooling()
-                .private(self.maximum_states, self.roofline_bound)
-        {
+        if !super::is_compact_readout(readout) || tokens > capacity {
             return Ok(());
         }
         self.idle()?;
@@ -213,6 +201,7 @@ impl CudaExecutor {
             // An oversized request-length demand failing to fund does not make smaller pools
             // infeasible; clear `slots_disabled` so later shorter requests can recapture.
             self.slots_disabled = false;
+            self.pool_failure_reason = None;
             if should_restore_baseline_pool(demand, requires_pool, private_within_budget) {
                 self.warm_slot_pool_for(capacity, 0);
             }
@@ -260,7 +249,11 @@ impl CudaExecutor {
             state,
             tokens,
             page_tokens: KV_BLOCK_TOKENS,
-            requires_pool: self.draft_pooling().requires_pool(),
+            eager: self.draft_pooling().requires_pool()
+                || self.serves_privately()
+                    // Media prompts retire the pool: recapturing it per text request would thrash.
+                    && !self.loaded.encodes_media()
+                    && self.pool_failure_reason.is_none(),
             live,
             pool: self.slots.as_ref().map(|pool| PoolFacts {
                 capacity: pool.capacity(),

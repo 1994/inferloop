@@ -12,7 +12,7 @@ fn demand(tokens: usize, live: LiveStates, pool: Option<PoolFacts>) -> PoolDeman
         state: id(1),
         tokens,
         page_tokens: PAGE,
-        requires_pool: false,
+        eager: false,
         live,
         pool,
         idle: true,
@@ -66,7 +66,7 @@ fn incompatible_private_states_keep_their_programs() {
 fn a_separate_draft_funds_the_pool_for_its_first_request() {
     let mut retry = None;
     let mut first = demand(100, LiveStates::Empty, None);
-    first.requires_pool = true;
+    first.eager = true;
     assert_eq!(
         decide_pool(&first, &mut retry),
         PoolAction::Fund { demand: 100 }
@@ -96,4 +96,22 @@ fn a_pool_short_of_pages_or_capacity_is_replaced_only_when_idle() {
     let mut busy = short;
     busy.idle = false;
     assert_eq!(decide_pool(&busy, &mut retry), PoolAction::Keep);
+}
+
+#[test]
+fn an_eager_first_request_funds_the_pool_for_the_longest_demand() {
+    let first = PoolDemand {
+        eager: true,
+        ..demand(100, LiveStates::Empty, None)
+    };
+    assert_eq!(
+        decide_pool(&first, &mut None),
+        PoolAction::Fund { demand: 100 }
+    );
+    let mut retry = Some((id(1), 500));
+    assert_eq!(
+        decide_pool(&first, &mut retry),
+        PoolAction::Fund { demand: 500 }
+    );
+    assert_eq!(retry, None);
 }
