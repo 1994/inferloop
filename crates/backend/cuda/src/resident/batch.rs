@@ -1852,7 +1852,7 @@ impl BatchBuilder<'_> {
         result.map_err(device_error)
     }
 
-    /// Record the fused routed-expert or stream-residual run that opens at `index` over every
+    /// Record the fused routed-expert, stream-residual or gated-product run that opens at `index` over every
     /// prompt row; return how many nodes it covered. The run neither takes nor feeds a
     /// quantized-activation role, and holds no node of a planned MLP.
     fn record_prompt_row_run(
@@ -1913,7 +1913,10 @@ impl BatchBuilder<'_> {
         let covered = if experts {
             capture.record_moe_fused_run(self.graph, index)?
         } else {
-            capture.record_hc_fused_run(self.graph, index)?
+            match capture.record_hc_fused_run(self.graph, index)? {
+                0 => capture.record_product_run(self.graph, index)?,
+                covered => covered,
+            }
         };
         if covered == 0 {
             return Ok(0);

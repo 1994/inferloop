@@ -427,11 +427,11 @@ pub struct Support {
 }
 
 impl Support {
-    /// Whether warmups time the library's algorithms for products over large weights; off until
-    /// asked for, since it adds to the load time.
+    /// Have warmups time the library's algorithms for products over large weights, which adds a
+    /// fraction of a second to the load.
     #[must_use]
-    pub const fn measuring(mut self, allowed: bool) -> Self {
-        self.measures = allowed;
+    pub const fn measuring(mut self) -> Self {
+        self.measures = true;
         self
     }
 
