@@ -888,6 +888,10 @@ impl CudaTalker {
         pos_dev: &Allocation<u32>,
         pos_base_off: usize,
     ) -> Result<()> {
+        let cp = &self.config.code_predictor;
+        let h = cp.hidden_size;
+        let rows = batch * rows_per_seq;
+        let q_w = cp.query_heads * cp.head_dim;
         self.run_cp_qkv_devpos(
             state,
             stream,
