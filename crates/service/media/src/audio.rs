@@ -315,7 +315,7 @@ fn resample_polyphase(
             if let Some(pos) = center.checked_add_signed(signed)
                 && pos < in_len
             {
-                acc += f64::from(samples[pos]) * w;
+                acc = f64::from(samples[pos]).mul_add(w, acc);
             }
         }
         #[expect(
@@ -337,7 +337,8 @@ fn build_phase_table(up: usize, half_len: usize, half_taps: usize, max_rate: usi
         for (tap_idx, slot) in row.iter_mut().enumerate() {
             let signed = isize::try_from(tap_idx).unwrap_or(isize::MAX)
                 - isize::try_from(half_taps).unwrap_or(isize::MAX);
-            let dist = (phase as isize) - signed * isize::try_from(up).unwrap_or(isize::MAX);
+            let dist = isize::try_from(phase).unwrap_or(isize::MAX)
+                - signed * isize::try_from(up).unwrap_or(isize::MAX);
             let w = kaiser_sinc(dist, half_len, max_rate, inv_i0_beta);
             *slot = w;
             sum += w;
@@ -372,13 +373,14 @@ fn resample_direct(
         let mut w_sum = 0.0_f64;
         let span = isize::try_from(half_taps).unwrap_or(isize::MAX);
         for signed in -span..=span {
-            let dist = (phase as isize) - signed * isize::try_from(up).unwrap_or(isize::MAX);
+            let dist = isize::try_from(phase).unwrap_or(isize::MAX)
+                - signed * isize::try_from(up).unwrap_or(isize::MAX);
             let w = kaiser_sinc(dist, half_len, max_rate, inv_i0_beta);
             w_sum += w;
             if let Some(pos) = center.checked_add_signed(signed)
                 && pos < in_len
             {
-                acc += f64::from(samples[pos]) * w;
+                acc = f64::from(samples[pos]).mul_add(w, acc);
             }
         }
         let val = if w_sum.abs() > 0.0 { acc / w_sum } else { 0.0 };
@@ -401,7 +403,7 @@ fn kaiser_sinc(dist: isize, half_len: usize, max_rate: usize, inv_i0_beta: f64) 
     if ratio.abs() >= 1.0 {
         return 0.0;
     }
-    let window = bessel_i0(KAISER_BETA * (1.0 - ratio * ratio).max(0.0).sqrt()) * inv_i0_beta;
+    let window = bessel_i0(KAISER_BETA * ratio.mul_add(-ratio, 1.0).max(0.0).sqrt()) * inv_i0_beta;
     let x = RESAMPLE_CUTOFF_SCALE * d / mr;
     let sinc = if x.abs() < BESSEL_EPS {
         1.0
