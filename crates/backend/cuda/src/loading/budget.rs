@@ -19,7 +19,7 @@ use crate::resident::planning::capacity::for_model;
 use crate::resident::readout::greedy::TILE_SEARCH;
 use crate::resident::readout::prompt_logits;
 use crate::resident::recurrent_prefill::{
-    boundary_bytes, required_bytes as recurrent_prefill_required_bytes,
+    boundary_bytes, ordered_width, required_bytes as recurrent_prefill_required_bytes,
 };
 use crate::resident::slot_batch::SlotPool;
 use crate::resident::slot_batch::narrow_widths;
@@ -758,11 +758,12 @@ pub(super) fn missing_prompt_scratch_bytes(
 ) -> Result<u64> {
     let mut bytes = 0;
     let widths = geometry.prompt_widths();
-    for (index, &width) in widths.iter().enumerate() {
+    let widest = widths.first().copied().unwrap_or(0);
+    for width in widths {
         if !weights.prompt_scratch.is_allocated(width)? {
             bytes = add(
                 bytes,
-                width_scratch_bytes(graph, weights, (width, index == 0), profile)?,
+                width_scratch_bytes(graph, weights, (width, widest), profile)?,
             )?;
         }
     }
@@ -1204,25 +1205,31 @@ pub(super) fn prompt_scratch_bytes(
     profile: &DeviceProfile,
 ) -> Result<u64> {
     let mut bytes = 0;
-    for (index, &width) in geometry.prompt_widths().iter().enumerate() {
+    let widths = geometry.prompt_widths();
+    let widest = widths.first().copied().unwrap_or(0);
+    for width in widths {
         bytes = add(
             bytes,
-            width_scratch_bytes(graph, weights, (width, index == 0), profile)?,
+            width_scratch_bytes(graph, weights, (width, widest), profile)?,
         )?;
     }
     Ok(bytes)
 }
 
 /// Scratch one prompt width allocates. Only the widest owns its arena, logits row, split
-/// partials and fusion rows; narrower rungs view them and add their recurrent workspace.
+/// partials and fusion rows; narrower rungs view them, and its recurrent workspace too when both
+/// widths run the recurrence in whole chunks.
 fn width_scratch_bytes(
     graph: &DataflowGraph,
     weights: &ProgramWeights,
-    (width, widest): (usize, bool),
+    (width, widest): (usize, usize),
     profile: &DeviceProfile,
 ) -> Result<u64> {
+    if width != widest && ordered_width(width) && ordered_width(widest) {
+        return Ok(0);
+    }
     let mut bytes = recurrent_prefill_required_bytes(graph, weights, width)?;
-    if widest {
+    if width == widest {
         let arena = prompt_logits::required_bytes(graph, weights, width)?;
         bytes = add(
             bytes,

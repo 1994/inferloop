@@ -607,7 +607,7 @@ fn moe_weights_keep_ordered_chunked_recurrent_scratch() -> Result<()> {
     let moe_bytes = required_bytes(&graph, &weights, 64)?;
     assert_eq!(moe_bytes, dense_bytes);
     assert!(moe_bytes > 0);
-    let ws = Workspace::new(&device, &graph, &weights, 64)?;
+    let ws = Workspace::new(&device, &graph, &weights, 64, None)?;
     let delta = graph
         .nodes
         .iter()
