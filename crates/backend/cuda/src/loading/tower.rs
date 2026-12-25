@@ -11,6 +11,7 @@ use infer_core::{Error, Result};
 use infer_ir::{MediaPlan, Modality, TensorSpec};
 use infer_models::{QuantizedPackage, TensorDtype};
 use infer_spi::EncoderTower;
+use std::time::Instant;
 
 /// Staging bound for one tower tensor read from the package.
 const STAGING_BYTES: u64 = 512 * 1024 * 1024;
@@ -69,13 +70,47 @@ impl LoadedTower {
         }
         tracing::info!(target: "infer::load", modality = ?modality, prefix = %prefix,
             "bound encoder tower");
-        Ok(Self {
+        let loaded = Self {
             modality,
             tower,
             stem,
             body,
             output,
-        })
+        };
+        loaded.warmup(device)?;
+        Ok(loaded)
+    }
+
+    /// Run one minimal chunk through the stem and body at load time so cuBLASLt handles, kernels,
+    /// and driver lazy setup do not stall the first media request.
+    fn warmup(&self, device: &CudaDevice) -> Result<()> {
+        let started = Instant::now();
+        let frames = self.tower.stem.chunk_frames;
+        let windows = self.tower.windows(frames)?;
+        let rows: usize = windows.iter().sum();
+        let features = vec![0.0_f32; self.tower.stem.height * frames];
+        let mut stem_workspace = StemWorkspace::default();
+        let mut workspace = EncoderGraph::workspace();
+        let input = self.body.input_rows(device, &mut workspace, rows)?;
+        let width = self.tower.stem.width;
+        let item_rows = self.tower.stem.rows(frames)?;
+        let out = input.slice(0..item_rows * width)?;
+        self.stem
+            .run(device, &mut stem_workspace, (&features, frames), out)?;
+        let _ = self.body.run(device, &mut workspace, &windows)?;
+        device.runtime().synchronize().map_err(device_error)?;
+        drop(stem_workspace);
+        drop(workspace);
+        let warmup_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        tracing::info!(
+            target: "infer::load",
+            modality = ?self.modality,
+            frames,
+            rows,
+            warmup_ms,
+            "warmed encoder tower"
+        );
+        Ok(())
     }
 
     /// Modality this tower encodes.

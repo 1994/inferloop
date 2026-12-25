@@ -12,6 +12,7 @@ fn entry(tokens: &[u32], bytes: u64) -> CachedPrefix {
             target: ProgramSnapshot::default(),
             draft: None,
             ring: None,
+            rotary_base: tokens.len(),
         },
         bytes,
     }
@@ -114,4 +115,19 @@ fn best_effort_prefix_demote_drops_capacity_oom_and_propagates_backend_fault() {
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::Backend);
     assert!(!fault_cleaned);
+}
+
+#[test]
+fn restored_rotary_distinguishes_media_shifted_and_1d_prefixes() {
+    let mut shifted = entry(&[1, 2, 3, 4], 16);
+    shifted.value.rotary_base = 12;
+    assert_eq!(
+        restored_rotary_pair(shifted.tokens.len(), shifted.value.rotary_base),
+        (12, 4)
+    );
+    let plain = entry(&[1, 2, 3, 4], 16);
+    assert_eq!(
+        restored_rotary_pair(plain.tokens.len(), plain.value.rotary_base),
+        (0, 0)
+    );
 }

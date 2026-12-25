@@ -59,6 +59,7 @@ pub(super) fn reusable_prefix(
     inside: bool,
 ) -> Option<usize> {
     if state.poisoned
+        || state.media.is_some()
         || !is_compact_readout(state.readout)
         || !matches!(
             task.tokens,
@@ -299,12 +300,14 @@ fn cached(
         .bytes
         .saturating_add(draft.as_ref().map_or(0, |d| d.program.bytes))
         .saturating_add(ring.as_ref().map_or(0, |r| r.bytes));
+    let rotary_base = state.rotary_at(covered);
     prefix::CachedPrefix {
         tokens: state.history[..covered].to_vec(),
         value: prefix::Snapshot {
             target,
             draft,
             ring,
+            rotary_base,
         },
         bytes,
     }
@@ -2712,6 +2715,8 @@ impl Sequence {
         let tensor = upload_rows(loaded, data)?;
         let features = if levels == 0 {
             None
+        } else if rows == 0 {
+            Some(loaded.device().runtime().zeros(levels * hidden)?)
         } else {
             Some(upload_rows(loaded, features.concat())?)
         };
@@ -2815,6 +2820,9 @@ impl Sequence {
     }
 
     fn chunk_len(&self, remaining: usize) -> usize {
+        if self.media_prompt_len != 0 && self.rotary_base != self.media_prompt_len {
+            return 1;
+        }
         let width = self.program.prefill_width();
         if width >= PREFILL_LANES {
             self.program.optimal_chunk_len(remaining)
