@@ -408,6 +408,15 @@ impl PrefixStore {
     }
 }
 
+/// Why a matching host snapshot was left alone: nothing was restored or uploaded.
+#[derive(Clone, Copy)]
+pub(super) enum Refusal {
+    /// The slot's pools could not lease the rows it covers.
+    Pages,
+    /// The device has less than this many bytes to spare for its upload.
+    Memory(u64),
+}
+
 pub(super) struct Restore<'a> {
     pub device: &'a CudaDevice,
     pub sequence: &'a mut Sequence,
@@ -415,15 +424,16 @@ pub(super) struct Restore<'a> {
     pub pools: Option<(&'a mut SlotPool, Option<&'a mut SlotPool>)>,
     /// The pooled block-draft model whose ring receives [`Snapshot::ring`].
     pub draft_model: Option<&'a mut DraftModelEngine>,
-    /// Set when the slot's pools could not lease the rows a copied snapshot restores: the hook
-    /// then failed before restoring anything, and the prompt prefills instead.
-    pub pages_exhausted: bool,
+    /// Device bytes an upload must leave free: they are promised to someone else.
+    pub reserved: u64,
+    /// Set when the hook failed before restoring anything; the prompt can prefill instead.
+    pub refusal: Option<Refusal>,
 }
 impl Restore<'_> {
     /// Lease the slot pages a copied (not page-backed) target or draft snapshot's rows land in,
     /// before anything is restored or uploaded.
     /// # Errors
-    /// A capacity error, with [`Self::pages_exhausted`] set, when the pools lack the pages: the
+    /// A capacity error, with [`Self::refusal`] set, when the pools lack the pages: the
     /// failed hook makes the cache count no hit and promote nothing.
     fn lease_copied_rows(
         &mut self,
@@ -443,10 +453,24 @@ impl Restore<'_> {
         if target_leased && draft_leased {
             return Ok(());
         }
-        self.pages_exhausted = true;
+        self.refusal = Some(Refusal::Pages);
         Err(Error::new(
             ErrorCode::Capacity,
             "slot pages for a restored prefix are exhausted",
+        ))
+    }
+
+    /// Check that the device can hold `bytes` more without taking memory promised to others.
+    /// # Errors
+    /// A capacity error, with [`Self::refusal`] set, when it cannot; or the device's failure.
+    fn spare(&mut self, bytes: u64) -> Result<()> {
+        if self.device.allocatable_memory_bytes()? >= self.reserved.saturating_add(bytes) {
+            return Ok(());
+        }
+        self.refusal = Some(Refusal::Memory(bytes));
+        Err(Error::new(
+            ErrorCode::Capacity,
+            "no device memory to spare for a restored prefix",
         ))
     }
 
@@ -585,13 +609,18 @@ impl PrefixTier<Snapshot, HostSnapshot> for Restore<'_> {
         tokens: &[u32],
         cold: &HostSnapshot,
     ) -> Result<ColdRestore<usize, Snapshot>> {
-        // A host snapshot restores by copy: lease its rows before uploading it.
+        // A host snapshot restores by copy: reserve what it needs before uploading it.
+        self.spare(cold.bytes)?;
         let matched = tokens.len();
         self.lease_copied_rows(
             (true, cold.draft.is_some()),
             (matched, matched.saturating_sub(MTP_KV_OFFSET)),
         )?;
-        let promoted = cold.to_device(self.device)?;
+        let promoted = cold.to_device(self.device).inspect_err(|error| {
+            if classify_best_effort_prefix_error(error) {
+                self.refusal = Some(Refusal::Memory(cold.bytes));
+            }
+        })?;
         let matched = self.reuse(tokens, &promoted)?;
         Ok(ColdRestore {
             output: matched,

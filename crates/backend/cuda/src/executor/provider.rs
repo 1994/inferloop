@@ -1,8 +1,13 @@
-use super::{CudaExecutor, prefix::Restore};
+use super::{
+    CudaExecutor,
+    prefix::{Refusal, Restore},
+};
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::resident::slot_batch::SlotPool;
 use infer_core::{Result, StateId};
-use infer_ir::{KvCacheInspection, OutputReadout, PageGrowth};
+use infer_ir::{KvCacheInspection, OutputReadout, PageGrowth, TokenBuffer};
+use std::result::Result as StdResult;
+
 impl CudaExecutor {
     pub(super) fn prepare_state_reservation(
         &mut self,
@@ -164,22 +169,46 @@ impl CudaExecutor {
     /// Restore a cached prompt prefix into `state` and report how many tokens it covered.
     ///
     /// Returns zero whenever the snapshot cannot be used verbatim (no match, non-logits readout,
-    /// unknown state), which makes the engine fall back to a full prefill.
+    /// unknown state) or restored safely, which makes the engine fall back to a full prefill.
     pub(super) fn reuse_prefix_shared(
         &mut self,
         state: StateId,
-        tokens: &infer_ir::TokenBuffer,
+        tokens: &TokenBuffer,
         maximum: usize,
     ) -> Result<usize> {
         self.idle()?;
         if self.loaded.is_encoder() {
             return Ok(0);
         }
+        let scratch = self.loaded.pending_prompt_scratch_bytes(true)?;
+        let refusal = match self.restore_prefix(state, tokens, maximum, scratch)? {
+            Ok(matched) => return Ok(matched),
+            Err(refusal) => refusal,
+        };
+        // Older prefixes make room for the one a request wants now.
+        if let Refusal::Memory(bytes) = refusal
+            && self.free_prefix_memory(scratch.saturating_add(bytes))?
+        {
+            let restored = self.restore_prefix(state, tokens, maximum, scratch)?;
+            return Ok(restored.unwrap_or(0));
+        }
+        Ok(0)
+    }
+
+    /// Restore the longest cached prefix, keeping `scratch` device bytes free beside the
+    /// headroom, or say why the match could not be restored.
+    fn restore_prefix(
+        &mut self,
+        state: StateId,
+        tokens: &TokenBuffer,
+        maximum: usize,
+        scratch: u64,
+    ) -> Result<StdResult<usize, Refusal>> {
         let Some(sequence) = self.states.get_mut(&state) else {
-            return Ok(0);
+            return Ok(Ok(0));
         };
         if !Restore::supports(sequence) {
-            return Ok(0);
+            return Ok(Ok(0));
         }
         let maximum = maximum.min(sequence.capacity);
         // A slot-resident sequence's pages are leased by the restore itself: a page-backed
@@ -187,7 +216,7 @@ impl CudaExecutor {
         // whole prompt first would reclaim the very pages a cached prefix holds.
         let (draft_pool, draft_model) = if sequence.home.is_some() {
             let Some(target) = self.slots.as_mut() else {
-                return Ok(0);
+                return Ok(Ok(0));
             };
             let (draft_pool, draft_model) = self.drafter.prefix_handles();
             (Some((target, draft_pool)), draft_model)
@@ -199,13 +228,12 @@ impl CudaExecutor {
             sequence,
             pools: draft_pool,
             draft_model,
-            pages_exhausted: false,
+            reserved: scratch.saturating_add(self.loaded.profile().device_headroom_bytes()),
+            refusal: None,
         };
         match self.prefix.reuse(tokens, maximum, &mut restore) {
-            Ok(matched) => Ok(matched.unwrap_or(0)),
-            // The slot could not lease the restored rows; the prompt prefills instead.
-            Err(_) if restore.pages_exhausted => Ok(0),
-            Err(error) => Err(error),
+            Ok(matched) => Ok(Ok(matched.unwrap_or(0))),
+            Err(error) => restore.refusal.map(Err).ok_or(error),
         }
     }
 
