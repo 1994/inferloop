@@ -1226,7 +1226,8 @@ fn record_prompt_dense_bf16(
     } else {
         0
     };
-    let [widened, out_f32] = arena.bridge_slices([input.len(), out_len])?;
+    // The output leads the bridge: a library GEMM accepts only an aligned one.
+    let [out_f32, widened] = arena.bridge_slices([out_len, input.len()])?;
     if out_len > 0
         && nvfp4.record_fp8_bf16(
             (&weights.kernels, scope),

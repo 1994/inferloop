@@ -1886,7 +1886,8 @@ impl Projection for FatbinProjection {
         column: Buffer<'_, f32>,
     ) -> Result<()> {
         let (rows, columns) = (row.len(), column.len());
-        if rows == 0 || columns == 0 || out.len() != rows * columns || raw.len() != out.len() {
+        let elements = rows.checked_mul(columns).unwrap_or(0);
+        if elements == 0 || out.len() != elements || raw.len() != elements {
             return Err(Error::invalid(
                 "BF16 channel scale: factors do not match the output",
             ));
@@ -2920,7 +2921,7 @@ impl Projection for FatbinProjection {
         input: Buffer<'_, Bf16>,
     ) -> Result<()> {
         let rows = scales.len();
-        let elements = rows * columns;
+        let elements = rows.checked_mul(columns).unwrap_or(0);
         if elements == 0 || codes.len() != elements || input.len() != elements {
             return Err(Error::invalid("FP8 quantize dimensions"));
         }

@@ -1067,6 +1067,22 @@ impl Support {
         self.record_prepared(recording, prepared, gemm, scales, None)
     }
 
+    /// Whether [`Self::record_config_bf16`] would record `gemm`, asked before its input is
+    /// quantized.
+    /// # Errors
+    /// Rejects extents that do not fit the library's shape type.
+    pub(crate) fn can_record_config(
+        &self,
+        config: AlgorithmConfig,
+        gemm: Gemm<'_>,
+    ) -> Result<bool> {
+        let Some(prepared) = self.algorithms.get(&(gemm.shape()?, config)) else {
+            return Ok(false);
+        };
+        let scratch = self.scratch.as_ref().map_or(0, |(_, len)| *len);
+        Ok(self.context.is_some() && gemm.aligned() && prepared.workspace <= scratch)
+    }
+
     /// As [`Self::record_config`], leaving the product in BF16 `narrowed`; `gemm.output` only holds
     /// the values the factors have yet to scale.
     pub(crate) fn record_config_bf16(

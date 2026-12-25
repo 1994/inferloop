@@ -99,6 +99,17 @@ impl Choice {
             Self::Lt(config) => config.id >= 0 && config.split_k >= 0,
         }
     }
+    /// Whether [`Self::record_bf16`] would record `gemm`.
+    pub(crate) fn can_record_bf16(
+        self,
+        support: &vendor_fp8::Support,
+        gemm: Gemm<'_>,
+    ) -> Result<bool> {
+        match self {
+            Self::Native(_) => Ok(false),
+            Self::Lt(config) => support.can_record_config(config, gemm),
+        }
+    }
     /// Record a library GEMM whose product goes to BF16 `narrowed`, with `gemm.output` as scratch.
     /// False means that this choice is not a library algorithm the shape was prepared for.
     pub(crate) fn record_bf16(

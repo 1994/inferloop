@@ -1421,8 +1421,7 @@ impl Workspace {
     /// Record a channel-scaled FP8 projection that reads and writes BF16 rows, without the F32
     /// copies [`Self::record_fp8_input_active`] needs. `raw` is scratch as large as `output`.
     ///
-    /// False means that this shape does not run on a library GEMM; whatever was recorded only
-    /// wrote the quantization workspace.
+    /// False means that this shape does not run on a library GEMM, and nothing was recorded.
     /// # Errors
     /// Fails when the workspace was not prepared for the shape, or a launch is rejected.
     pub(in crate::resident) fn record_fp8_bf16(
@@ -1453,16 +1452,19 @@ impl Workspace {
             .fp8
             .get(&(rows, columns, scale_columns))
             .ok_or_else(|| error("FP8 quantization workspace missing"))?;
-        contract
-            .projection
-            .quantize_fp8_rows_bf16(scope, columns, q.operand(), qs.operand(), input)
-            .map_err(error)?;
         let gemm = Gemm {
             input: q.operand(),
             weight: buffer(w)?,
             output: raw,
             extents: [rows, outputs, columns],
         };
+        if !choice.can_record_bf16(&self.vendor_fp8, gemm)? {
+            return Ok(false);
+        }
+        contract
+            .projection
+            .quantize_fp8_rows_bf16(scope, columns, q.operand(), qs.operand(), input)
+            .map_err(error)?;
         let scales = [qs.operand(), buffer(channel_scale)?];
         choice.record_bf16(scope, &self.vendor_fp8, gemm, scales, output)
     }

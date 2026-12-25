@@ -58,8 +58,10 @@ impl ActivationDtype {
         }
         if attention_profile == AttentionProfile::Canonical
             || weights.fusion.is_some()
-            || !weights.projections.values().all(|weight| {
-                weight.dense().is_some() || matches!(weight, ProjectionWeight::Fp8(..))
+            || !weights.projections.iter().all(|(id, weight)| {
+                weight.dense().is_some()
+                    || (matches!(weight, ProjectionWeight::Fp8(..))
+                        && weights.fp8_inputs.contains(id))
             })
         {
             return Self::F32;
