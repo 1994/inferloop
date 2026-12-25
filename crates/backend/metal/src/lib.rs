@@ -12,6 +12,11 @@ mod features;
 #[cfg(target_os = "macos")]
 mod shaders;
 #[cfg(target_os = "macos")]
+pub use executor::talker::{
+    CodePredictorConfig, MetalTalker, MetalTalkerConfig, MetalTalkerState, TalkerTensorMap,
+    load_safetensors_dir as load_talker_safetensors_dir,
+};
+#[cfg(target_os = "macos")]
 pub use executor::vocoder::{
     DEFAULT_CONVNEXT_EPS, MetalVocoder, MetalVocoderConfig, MetalVocoderState, VocoderTensorMap,
     load_safetensors_dir,

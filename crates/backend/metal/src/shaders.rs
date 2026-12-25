@@ -24,4 +24,5 @@ pub const SOURCES: &[&str] = &[
     include_str!("kernels/block_draft.metal"),
     include_str!("kernels/vocoder.metal"),
     include_str!("kernels/vocoder_attn.metal"),
+    include_str!("kernels/talker.metal"),
 ];

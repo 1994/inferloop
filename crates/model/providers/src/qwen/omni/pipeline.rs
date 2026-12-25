@@ -6,6 +6,7 @@ use infer_ir::{
     PositionSpec, PrecisionPlan, Rotary, Stage, StageKind, StateKind, StateRequirement, Tap,
     VocoderSpec,
 };
+use infer_model_recipes::talker::lower_talker_backbone;
 use infer_model_recipes::vocoder::{PreTransformerConfig, lower_pre_transformer};
 use serde::Deserialize;
 use std::num::NonZeroU64;
@@ -348,6 +349,11 @@ fn build_code2wav_stage(
         layout_dir(layout, CODE2WAV_DIR),
     )?
     .with_vocoder(vocoder)
+}
+
+/// Lower the talker `MoE` codec-generator backbone graph (external summed embedding input).
+pub(super) fn talker_stage_graph(stage: &Stage) -> Result<DataflowGraph> {
+    lower_talker_backbone(stage.model())
 }
 
 /// Lower the streaming code2wav stage's causal sliding-window pre-transformer graph.

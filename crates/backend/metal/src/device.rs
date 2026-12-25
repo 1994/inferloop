@@ -143,6 +143,14 @@ pub enum Pipeline {
     VocoderSwAttn,
     VocoderClampAudio,
     VocoderAddInPlace,
+    TalkerSiluInPlace,
+    TalkerQkNormRopeStoreKv,
+    TalkerGqaAttn,
+    TalkerMoeRouteTopk,
+    TalkerMoeGateUpSwiglu,
+    TalkerMoeDownCombine,
+    TalkerSigmoidScaleAdd,
+    TalkerEmbedLookupAdd,
     /// Appends a chunk's keys and values to a KV pool of this precision.
     KvAppend(KvElement),
     /// Paged attention over a KV pool of this precision.
@@ -274,6 +282,14 @@ impl Pipeline {
         Self::VocoderSwAttn,
         Self::VocoderClampAudio,
         Self::VocoderAddInPlace,
+        Self::TalkerSiluInPlace,
+        Self::TalkerQkNormRopeStoreKv,
+        Self::TalkerGqaAttn,
+        Self::TalkerMoeRouteTopk,
+        Self::TalkerMoeGateUpSwiglu,
+        Self::TalkerMoeDownCombine,
+        Self::TalkerSigmoidScaleAdd,
+        Self::TalkerEmbedLookupAdd,
     ];
     /// Every compiled entry point, in table order.
     fn all() -> impl Iterator<Item = Self> {
@@ -367,7 +383,11 @@ impl Pipeline {
             | Self::VocoderLinearBias
             | Self::VocoderRmsNorm
             | Self::VocoderLayerNorm
-            | Self::VocoderSwAttn => (Repeat::Row, Item::Threadgroup),
+            | Self::VocoderSwAttn
+            | Self::TalkerQkNormRopeStoreKv
+            | Self::TalkerGqaAttn
+            | Self::TalkerMoeGateUpSwiglu
+            | Self::TalkerMoeDownCombine => (Repeat::Row, Item::Threadgroup),
             Self::Embedding
             | Self::Linear
             | Self::LinearPrefill
@@ -408,7 +428,11 @@ impl Pipeline {
             | Self::VocoderSwiglu
             | Self::VocoderRopeStoreKv
             | Self::VocoderClampAudio
-            | Self::VocoderAddInPlace => (Repeat::Row, Item::Thread),
+            | Self::VocoderAddInPlace
+            | Self::TalkerSiluInPlace
+            | Self::TalkerMoeRouteTopk
+            | Self::TalkerSigmoidScaleAdd
+            | Self::TalkerEmbedLookupAdd => (Repeat::Row, Item::Thread),
         }
     }
     /// Whether every work item advances its run's token rows itself, so the grid grows with the
@@ -556,6 +580,14 @@ const fn vocoder_function(pipeline: Pipeline) -> &'static str {
         Pipeline::VocoderSwAttn => "vocoder_sw_attn",
         Pipeline::VocoderClampAudio => "vocoder_clamp_audio",
         Pipeline::VocoderAddInPlace => "vocoder_add_in_place",
+        Pipeline::TalkerSiluInPlace => "talker_silu_in_place",
+        Pipeline::TalkerQkNormRopeStoreKv => "talker_qk_norm_rope_store_kv",
+        Pipeline::TalkerGqaAttn => "talker_gqa_attn",
+        Pipeline::TalkerMoeRouteTopk => "talker_moe_route_topk",
+        Pipeline::TalkerMoeGateUpSwiglu => "talker_moe_expert_gate_up_swiglu",
+        Pipeline::TalkerMoeDownCombine => "talker_moe_expert_down_combine",
+        Pipeline::TalkerSigmoidScaleAdd => "talker_sigmoid_scale_add",
+        Pipeline::TalkerEmbedLookupAdd => "talker_embed_lookup_add",
         _ => "unsupported",
     }
 }

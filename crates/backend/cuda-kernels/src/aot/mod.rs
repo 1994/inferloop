@@ -45,6 +45,7 @@ mod sampling;
 mod state;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod stream_residual;
+pub mod talker;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod vision;
 pub mod vocoder;
