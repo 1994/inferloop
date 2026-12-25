@@ -128,6 +128,7 @@ impl Fixture {
             activation_dtype: ActivationDtype::F32,
             projections,
             input_scales: BTreeMap::new(),
+            reencoded_fp4: BTreeSet::new(),
             fp8_inputs: BTreeSet::new(),
             chunked_recurrent: false,
             expert_banks: BTreeMap::new(),

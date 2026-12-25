@@ -93,6 +93,7 @@ fn fixture_at(
         tiling: BTreeMap::new(),
         fp8_inputs: BTreeSet::new(),
         input_scales: BTreeMap::new(),
+        reencoded_fp4: BTreeSet::new(),
         rope_axes: BTreeMap::new(),
         rope_frequencies: BTreeMap::new(),
         ple_staging: None,

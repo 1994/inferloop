@@ -18,7 +18,8 @@ pub enum ProjectionQuantization {
     /// inputs per token.
     Fp8,
     /// Re-encode large projections as NVFP4, and quantize their inputs per block against one
-    /// fixed range; projections whose rows do not fill whole blocks become FP8.
+    /// fixed range. The output head, which drafts share, and projections whose rows do not fill
+    /// whole blocks become FP8.
     Nvfp4,
 }
 
@@ -30,6 +31,14 @@ pub(super) enum Reencoding {
 }
 
 impl ProjectionQuantization {
+    /// The encoding applied to the output head.
+    pub(super) const fn for_head(self) -> Self {
+        match self {
+            Self::Stored => Self::Stored,
+            Self::Fp8 | Self::Nvfp4 => Self::Fp8,
+        }
+    }
+
     /// What a projection of `shape` that the checkpoint stores as `encoding` is re-encoded as
     /// while loading; `None` keeps it.
     pub(super) fn reencoding(

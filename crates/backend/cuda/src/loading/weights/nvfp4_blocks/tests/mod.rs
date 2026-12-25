@@ -52,8 +52,12 @@ fn errors_stay_within_half_a_step_of_the_block_maximum() -> Result<()> {
 }
 
 #[test]
-fn zero_blocks_decode_to_zero() -> Result<()> {
-    let values = [0.0_f32; 32];
-    assert_eq!(decode(&encode(&values), 32)?, values);
+fn zero_and_negligible_matrices_decode_to_zero() -> Result<()> {
+    // Too small for a finite global scale: stored as zeros rather than NaN scales.
+    for largest in [0.0, 1.0e-37] {
+        let mut values = [0.0_f32; 32];
+        values[3] = largest;
+        assert_eq!(decode(&encode(&values), 32)?, [0.0; 32]);
+    }
     Ok(())
 }

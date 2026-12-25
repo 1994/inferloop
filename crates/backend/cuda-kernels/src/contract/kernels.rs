@@ -527,6 +527,22 @@ pub trait Projection: Send + Sync {
         Err(unsupported("Projection::quantize_fp4"))
     }
 
+    /// [`Self::quantize_fp4`] of BF16 activations.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn quantize_fp4_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &Fp4QuantPlan,
+        codes: Buffer<'_, Fp4Pair>,
+        scales: Buffer<'_, Fp8>,
+        input: Buffer<'_, Bf16>,
+        scale: f32,
+    ) -> Result<()> {
+        let _ = (recording, plan, codes, scales, input, scale);
+        Err(unsupported("Projection::quantize_fp4_bf16"))
+    }
+
     /// [`Self::quantize_fp4`] of `silu(gate) * up`, row groups only.
     /// # Errors
     /// Fails when a buffer disagrees with the plan, or the launch is rejected.

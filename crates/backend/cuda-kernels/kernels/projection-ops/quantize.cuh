@@ -1,10 +1,19 @@
 // FP4 and FP8 row/block/SwiGLU quantization kernels.
 #pragma once
 
-extern "C" __global__ void proj_quantize_fp4(
+__device__ __forceinline__ float as_float(float value) {
+    return value;
+}
+
+__device__ __forceinline__ float as_float(__nv_bfloat16 value) {
+    return __bfloat162float(value);
+}
+
+template <typename Element>
+__device__ __forceinline__ void quantize_fp4_whole(
     uint8_t* codes,
     uint8_t* scales,
-    const float* input,
+    const Element* input,
     float input_global,
     int rows,
     int cols
@@ -18,10 +27,32 @@ extern "C" __global__ void proj_quantize_fp4(
     const size_t row_base_code = static_cast<size_t>(row) * (cols / 2);
     const size_t row_base_scale = static_cast<size_t>(row) * groups;
     const int lane = threadIdx.x & (WARP_SIZE - 1);
-    const float val = valid ? input[row_base_in + col] : 0.0f;
+    const float val = valid ? as_float(input[row_base_in + col]) : 0.0f;
     quantize_fp4_group_lane(
         val, input_global, lane, valid, codes, scales, row_base_code, row_base_scale, group_idx
     );
+}
+
+extern "C" __global__ void proj_quantize_fp4(
+    uint8_t* codes,
+    uint8_t* scales,
+    const float* input,
+    float input_global,
+    int rows,
+    int cols
+) {
+    quantize_fp4_whole(codes, scales, input, input_global, rows, cols);
+}
+
+extern "C" __global__ void proj_quantize_fp4_bf16(
+    uint8_t* codes,
+    uint8_t* scales,
+    const __nv_bfloat16* input,
+    float input_global,
+    int rows,
+    int cols
+) {
+    quantize_fp4_whole(codes, scales, input, input_global, rows, cols);
 }
 
 extern "C" __global__ void proj_quantize_swiglu(
@@ -85,14 +116,6 @@ extern "C" __global__ void proj_quantize_swiglu_bf16(
             col / FP4_GROUP
         );
     }
-}
-
-__device__ __forceinline__ float as_float(float value) {
-    return value;
-}
-
-__device__ __forceinline__ float as_float(__nv_bfloat16 value) {
-    return __bfloat162float(value);
 }
 
 template <typename Element>

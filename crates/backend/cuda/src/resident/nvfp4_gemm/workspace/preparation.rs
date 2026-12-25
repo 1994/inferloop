@@ -179,6 +179,12 @@ impl Workspace {
                 swiglu::search_trials(projection.shape),
             )?;
         }
+        let fp4: Vec<_> = projections
+            .iter()
+            .filter(|projection| projection.kind == ProjectionKind::Fp4)
+            .map(|projection| projection.shape)
+            .collect();
+        self.prepare_library_bf16(device, graph, weights, &fp4)?;
         for projection in projections {
             let [rows, _, columns] = projection.shape;
             if projection.kind == ProjectionKind::Fp8 {

@@ -119,12 +119,11 @@ fn pool_workspace(
     }
     widths.sort_unstable();
     widths.dedup();
-    let mut workspace = nvfp4_gemm::Workspace::pool(device, graph, weights, &widths)?;
+    let mut workspace = nvfp4_gemm::Workspace::pool(device, graph, weights, &widths, lanes)?;
     let priced = verify >= 2 && graph.features.is_some();
     for &rows in &widths[1..] {
         workspace.prepare_pool_rows(device, graph, weights, rows, (priced, true))?;
     }
-    workspace.limit_library_rows(lanes);
     Ok(workspace)
 }
 

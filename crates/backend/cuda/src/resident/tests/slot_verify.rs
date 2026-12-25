@@ -131,6 +131,7 @@ fn fixture(device: &CudaDevice) -> Result<(DataflowGraph, ProgramWeights)> {
         embeddings: BTreeMap::from([(TensorId::ONE, embedding.allocation().clone())]),
         fp8_inputs: BTreeSet::new(),
         input_scales: BTreeMap::new(),
+        reencoded_fp4: BTreeSet::new(),
         projections: BTreeMap::from([(TensorId::new(6)?, ProjectionWeight::Dense(embedding))]),
         expert_banks: BTreeMap::new(),
         constants: BTreeMap::from([(TensorId::new(3)?, device.runtime().upload(vec![0.25; 128])?)]),

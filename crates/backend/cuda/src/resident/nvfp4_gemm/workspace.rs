@@ -18,7 +18,7 @@ use infer_cuda_kernels::contract::{
 
 use crate::device::vendor_fp8::{BlockGemm, Gemm};
 use crate::mlp::Matrix;
-use crate::resident::program::ProgramGeometry;
+use crate::resident::program::{ActivationQuantization, ProgramGeometry};
 use crate::tuning::fp8_gemm::Choice;
 use crate::tuning::fp8_gemm::WeightKey;
 use crate::tuning::resident_gemm::native_tile;
@@ -290,12 +290,6 @@ impl Workspace {
         self.extend(device, graph, weights, &[width])
     }
 
-    /// Exclude widths above `rows` from the library's scale tiles: the graphs that use them run
-    /// no library FP4 projection.
-    pub(crate) const fn limit_library_rows(&mut self, rows: usize) {
-        self.library_rows = rows;
-    }
-
     /// Scratch buffer for deterministic multi-row BF16 MMA Split-K partials, when allocated.
     pub(crate) fn dense_split_scratch(&self) -> Result<Option<Buffer<'_, f32>>> {
         self.dense_split_scratch.as_ref().map(buffer).transpose()
@@ -312,13 +306,19 @@ impl Workspace {
         })
     }
 
+    /// Workspace of a pool whose graphs run `widths` rows. Graphs wider than `library_rows` run no
+    /// library FP4 projection, so they get no scale tiles.
     pub(crate) fn pool(
         device: &CudaDevice,
         graph: &DataflowGraph,
         weights: &ProgramWeights,
         widths: &[usize],
+        library_rows: usize,
     ) -> Result<Self> {
-        Self::new_inner(device, graph, weights, widths, false, false)
+        let mut workspace = Self::new_inner(device, graph, weights, &[], false, false)?;
+        workspace.library_rows = library_rows;
+        workspace.extend(device, graph, weights, widths)?;
+        Ok(workspace)
     }
 
     pub(crate) fn new(
@@ -1418,6 +1418,31 @@ impl Workspace {
         result
     }
 
+    /// Record a quantized projection between BF16 rows on a library GEMM, without the F32 copies
+    /// the other paths need. `raw` is scratch as large as `output`.
+    ///
+    /// False means that no library GEMM runs this weight and shape, and nothing was recorded.
+    /// # Errors
+    /// Fails when the workspace was not prepared for the shape, or a launch is rejected.
+    pub(in crate::resident) fn record_library_bf16(
+        &mut self,
+        kernels: (&Kernels, &Recording<'_>),
+        (weight, activation): (&ProjectionWeight, Option<ActivationQuantization>),
+        input: (Buffer<'_, Bf16>, usize),
+        (output, raw): (Buffer<'_, Bf16>, Buffer<'_, f32>),
+        rows: usize,
+    ) -> Result<bool> {
+        match (weight, activation) {
+            (ProjectionWeight::Fp4(..), Some(ActivationQuantization::Fp4(scale))) => {
+                self.record_fp4_bf16(kernels, (weight, scale), input, output, rows)
+            }
+            (ProjectionWeight::Fp8(..), Some(ActivationQuantization::Fp8Token)) => {
+                self.record_fp8_bf16(kernels, weight, input, (output, raw), rows)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Record a channel-scaled FP8 projection that reads and writes BF16 rows, without the F32
     /// copies [`Self::record_fp8_input_active`] needs. `raw` is scratch as large as `output`.
     /// Sibling projections of one input share its codes.
@@ -1425,7 +1450,7 @@ impl Workspace {
     /// False means that this shape does not run on a library GEMM, and nothing was recorded.
     /// # Errors
     /// Fails when the workspace was not prepared for the shape, or a launch is rejected.
-    pub(in crate::resident) fn record_fp8_bf16(
+    fn record_fp8_bf16(
         &mut self,
         (contract, scope): (&Kernels, &Recording<'_>),
         weight: &ProjectionWeight,

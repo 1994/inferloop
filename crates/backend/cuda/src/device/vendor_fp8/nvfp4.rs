@@ -156,6 +156,16 @@ impl Support {
         offered
     }
 
+    /// Whether [`Self::record`] accepts `gemm`: its shape was prepared and its product and tiles
+    /// fit what the library asks of them.
+    pub(crate) fn can_record(&self, gemm: &Gemm<'_>) -> bool {
+        let [m, n, k] = gemm.extents;
+        let key = (Shape { m, n, k }, gemm.product.kind());
+        matches!(self.plans.get(&key), Some(Some(_)))
+            && gemm.product.address().is_multiple_of(u64::from(ALIGNMENT))
+            && tiled_bytes(gemm.extents).is_some_and(|bytes| bytes <= gemm.tiles.len())
+    }
+
     /// Record a prepared shape; `false` records nothing.
     /// # Errors
     /// Fails when a buffer disagrees with the extents or recording a node fails, which aborts

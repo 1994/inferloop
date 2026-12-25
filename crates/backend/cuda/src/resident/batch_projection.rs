@@ -309,9 +309,9 @@ fn record_slot_projection_bf16(
     // The output leads the bridge: a library GEMM accepts only an aligned one.
     let [out_f32, widened] = arena.bridge_slices([out_len, input.len()])?;
     if out_len > 0
-        && nvfp4.record_fp8_bf16(
+        && nvfp4.record_library_bf16(
             (&weights.kernels, scope),
-            weight,
+            (weight, weights.activation_quantization(node.inputs[1])),
             (input, columns),
             (output_memory.buffer_bf16().map_err(error)?, out_f32),
             lanes,

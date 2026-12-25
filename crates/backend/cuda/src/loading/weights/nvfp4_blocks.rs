@@ -4,15 +4,16 @@ use crate::constants::NVFP4_GROUP_SIZE;
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::{f4e2m1fnx2, f8e4m3fn};
 use crate::mlp::{Matrix, ProjectionWeight};
-use crate::nvfp4::{e2m1, e2m1_code, e4m3};
+use crate::nvfp4::{e2m1_code, e4m3};
 use infer_core::{Error, Result};
 
+/// Matrices whose largest magnitude is no more than this are stored as zeros: BF16 products with
+/// them vanish, and their global scale would overflow.
+const NEGLIGIBLE: f32 = 1.0e-30;
 /// Largest E2M1 magnitude.
 const E2M1_MAX: f32 = 6.0;
 /// Packed codes per byte.
 const CODES_PER_BYTE: usize = 2;
-/// Smaller block scales tried, in E4M3 steps: eight halve the scale.
-const SCALE_STEPS: u8 = 8;
 /// Bits one E2M1 code takes.
 const E2M1_BITS: u32 = 4;
 /// Largest activation magnitude an uncalibrated input is quantized without clipping. Projection
@@ -38,33 +39,11 @@ fn inverse(scale: u8, global: f32) -> f32 {
     if scale > 0.0 { global / scale } else { 0.0 }
 }
 
-/// Block scale with the least squared error, between the one that maps the block maximum to the
-/// largest code and [`SCALE_STEPS`] smaller ones, which clip it for finer steps below.
-fn best_scale(block: &[f32; NVFP4_GROUP_SIZE], global: f32) -> u8 {
-    let amax = block.iter().fold(0.0_f32, |acc, v| acc.max(v.abs()));
-    let top = e4m3_code((amax * global / E2M1_MAX).min(E4M3_MAX));
-    let error = |scale: u8| -> f32 {
-        let (factor, step) = (inverse(scale, global), e4m3(scale) / global);
-        block
-            .iter()
-            .map(|value| {
-                e2m1(e2m1_code(value * factor))
-                    .mul_add(-step, *value)
-                    .powi(2)
-            })
-            .sum()
-    };
-    (top.saturating_sub(SCALE_STEPS)..=top)
-        .map(|scale| (scale, error(scale)))
-        .min_by(|(_, left), (_, right)| left.total_cmp(right))
-        .map_or(top, |(scale, _)| scale)
-}
-
 /// Encode rows of whole blocks. The global scale maps the largest block maximum to the largest
 /// block scale.
 pub(super) fn encode(values: &[f32]) -> Blocks {
     let largest = values.iter().fold(0.0_f32, |acc, v| acc.max(v.abs()));
-    let global = if largest > 0.0 {
+    let global = if largest > NEGLIGIBLE {
         E4M3_MAX * E2M1_MAX / largest
     } else {
         1.0
@@ -72,7 +51,8 @@ pub(super) fn encode(values: &[f32]) -> Blocks {
     let mut codes = Vec::with_capacity(values.len() / CODES_PER_BYTE);
     let mut scales = Vec::with_capacity(values.len() / NVFP4_GROUP_SIZE);
     for block in values.as_chunks::<NVFP4_GROUP_SIZE>().0 {
-        let scale = best_scale(block, global);
+        let amax = block.iter().fold(0.0_f32, |acc, v| acc.max(v.abs()));
+        let scale = e4m3_code((amax * global / E2M1_MAX).min(E4M3_MAX));
         let factor = inverse(scale, global);
         scales.push(scale);
         codes.extend(

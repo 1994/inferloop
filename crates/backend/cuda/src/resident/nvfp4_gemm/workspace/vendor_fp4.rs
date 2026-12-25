@@ -1,5 +1,6 @@
 //! Gated MLPs run as three cuBLASLt NVFP4 projections and one quantizer.
-use super::{Workspace, fp4_quant_plan, norm_fp4};
+use super::super::QuantKind;
+use super::{Extent, Workspace, fp4_quant_plan, norm_fp4, operand_key};
 use crate::device::CudaDevice;
 use crate::device::vendor_fp8::GEMM_RANK;
 use crate::device::vendor_fp8::nvfp4::{
@@ -8,11 +9,11 @@ use crate::device::vendor_fp8::nvfp4::{
 use crate::kernel_source::runtime::{Allocation, bf16, f8e4m3fn};
 use crate::mlp::ProjectionWeight;
 use crate::resident::ProgramWeights;
-use crate::resident::arena::SlotMemory;
+use crate::resident::arena::{ActivationDtype, SlotMemory};
 use crate::resident::buffers::RowMajor;
 use crate::resident::capture::error;
 use infer_core::{Error, Result};
-use infer_cuda_kernels::contract::{Buffer, Kernels, Recording};
+use infer_cuda_kernels::contract::{Bf16, Buffer, Kernels, Recording};
 use infer_ir::{DataflowGraph, TensorOp};
 use std::collections::BTreeMap;
 
@@ -40,7 +41,7 @@ pub fn scale_tile_bytes(
     weights: &ProgramWeights,
     rows: usize,
 ) -> Result<u64> {
-    if !weights.attention_profile.is_bf16() {
+    if !weights.attention_profile.is_bf16() && weights.activation_dtype != ActivationDtype::Bf16 {
         return Ok(0);
     }
     let extents = graph
@@ -173,6 +174,85 @@ impl Workspace {
             Product::F32(output.buffer),
             [output.rows, output.columns, hidden],
         )
+    }
+
+    /// Ask the library for the BF16 projections of the prepared FP4 weights, and hold their scale
+    /// tiles, when the graph keeps BF16 activations. Must run before capture.
+    /// # Errors
+    /// Fails when the tiles cannot be allocated.
+    pub(super) fn prepare_library_bf16(
+        &mut self,
+        device: &CudaDevice,
+        graph: &DataflowGraph,
+        weights: &ProgramWeights,
+        shapes: &[[usize; GEMM_RANK]],
+    ) -> Result<()> {
+        if weights.activation_dtype != ActivationDtype::Bf16 {
+            return Ok(());
+        }
+        let mut widest = 0;
+        for &shape in shapes {
+            // Wider graphs run no library FP4 projection, and no budget holds tiles for them.
+            if shape[0] <= self.library_rows && self.vendor_fp4.prepare(shape, ProductType::Bf16) {
+                widest = widest.max(shape[0]);
+            }
+        }
+        if widest > 0 {
+            self.reserve_scale_tiles(device, graph, weights, widest)?;
+        }
+        Ok(())
+    }
+
+    /// Record an NVFP4 projection of `rows` BF16 rows straight into BF16 rows. Sibling
+    /// projections of one input share its codes.
+    ///
+    /// False means that the library does not run this shape, and nothing was recorded.
+    /// # Errors
+    /// Fails when the workspace was not prepared for the shape, or a launch is rejected.
+    pub(super) fn record_fp4_bf16(
+        &mut self,
+        (contract, scope): (&Kernels, &Recording<'_>),
+        (weight, scale): (&ProjectionWeight, f32),
+        (input, columns): (Buffer<'_, Bf16>, usize),
+        output: Buffer<'_, Bf16>,
+        rows: usize,
+    ) -> Result<bool> {
+        let (Some(tiles), Some((codes, scales))) = (
+            self.fp4_scale_tiles.as_ref(),
+            self.buffers.get(&(rows, columns)),
+        ) else {
+            return Ok(false);
+        };
+        let (codes, scales) = (codes.operand(), scales.operand());
+        let gemm = Gemm {
+            weight,
+            scale,
+            codes,
+            scales,
+            tiles: tiles.operand(),
+            product: Product::Bf16(output),
+            extents: [rows, output.len() / rows.max(1), columns],
+        };
+        if !self.vendor_fp4.can_record(&gemm) {
+            return Ok(false);
+        }
+        let extents = Extent::narrow(input).zip(Extent::narrow(output));
+        let kind = QuantKind::Fp4(scale.to_bits());
+        let key = extents.and_then(|extents| {
+            operand_key(extents, [rows, columns], kind, (codes, scales), false)
+        });
+        let (reuse, ticket) = self.quant_reuse.prepare(key);
+        let result = (|| {
+            if !reuse {
+                let plan = fp4_quant_plan(rows, columns);
+                contract
+                    .projection
+                    .quantize_fp4_bf16(scope, &plan, codes, scales, input, scale)?;
+            }
+            self.vendor_fp4.record(scope, &gemm)
+        })();
+        self.quant_reuse.finish(ticket, matches!(result, Ok(true)));
+        result
     }
 
     fn record_library_gemm(

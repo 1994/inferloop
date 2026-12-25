@@ -97,9 +97,7 @@ pub fn to_bf16(
     Ok(result)
 }
 
-/// Value of one E2M1 code.
-#[must_use]
-pub fn e2m1(code: u8) -> f32 {
+fn e2m1(code: u8) -> f32 {
     let magnitude = E2M1_MAGNITUDES[usize::from(code & E2M1_VALUE_MASK)];
     if code & E2M1_SIGN_MASK == 0 {
         magnitude

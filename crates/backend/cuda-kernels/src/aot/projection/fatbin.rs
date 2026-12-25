@@ -37,7 +37,7 @@ const PROJECTION_FP8_FATBIN: &[u8] =
 const PROJECTION_FP4_FATBIN: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/projection-fp4.fatbin"));
 
-const DENSE_ENTRIES: [&str; 38] = [
+const DENSE_ENTRIES: [&str; 39] = [
     "proj_pack_row",
     "proj_unpack_row",
     "proj_pack_three",
@@ -62,6 +62,7 @@ const DENSE_ENTRIES: [&str; 38] = [
     "proj_quantize_swiglu_bf16",
     "proj_quantize_fp8_row",
     "proj_quantize_fp8_row_bf16",
+    "proj_quantize_fp4_bf16",
     "proj_quantize_fp8_block",
     "proj_quantize_swiglu_fp8_block",
     "proj_dense_bf16",
@@ -630,13 +631,14 @@ fn launch_grouped_int_general(
     )
 }
 
-fn launch_quantize_fp4(
+/// `entry` reads elements of type `T`.
+fn launch_quantize_fp4<T>(
     ordinal: usize,
     recording: &Recording<'_>,
+    entry: &'static str,
     (rows, columns): (usize, usize),
-    codes: Buffer<'_, Fp4Pair>,
-    scales: Buffer<'_, Fp8>,
-    input: Buffer<'_, f32>,
+    (codes, scales): (Buffer<'_, Fp4Pair>, Buffer<'_, Fp8>),
+    input: Buffer<'_, T>,
     scale: f32,
 ) -> Result<()> {
     if rows == 0 || columns == 0 || !columns.is_multiple_of(FP4_GROUP) {
@@ -650,7 +652,7 @@ fn launch_quantize_fp4(
     recording.retain(input);
     let gx = u32_of(columns.div_ceil(THREADS_1D as usize))?;
     let gy = u32_of(rows)?;
-    let func = proj_function(ordinal, "proj_quantize_fp4")?;
+    let func = proj_function(ordinal, entry)?;
     record_3d(
         recording,
         &func,
@@ -2582,9 +2584,29 @@ impl Projection for FatbinProjection {
         launch_quantize_fp4(
             self.ordinal,
             recording,
+            "proj_quantize_fp4",
             (plan.rows, plan.columns),
-            codes,
-            scales,
+            (codes, scales),
+            input,
+            scale,
+        )
+    }
+
+    fn quantize_fp4_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &Fp4QuantPlan,
+        codes: Buffer<'_, Fp4Pair>,
+        scales: Buffer<'_, Fp8>,
+        input: Buffer<'_, Bf16>,
+        scale: f32,
+    ) -> Result<()> {
+        launch_quantize_fp4(
+            self.ordinal,
+            recording,
+            "proj_quantize_fp4_bf16",
+            (plan.rows, plan.columns),
+            (codes, scales),
             input,
             scale,
         )
