@@ -1872,14 +1872,19 @@ impl SlotPool {
         self.upload_table(slot, device)
     }
 
-    /// Device bytes of narrow KV [`Self::export_published_kv`] gathers for `tokens` positions.
+    /// Device bytes [`Self::export_published_kv`] gathers for `tokens` positions.
     pub(crate) fn gathered_bytes(&self, tokens: usize) -> u64 {
-        self.fp8.first().map_or(0, |caches| {
-            caches
-                .values()
-                .map(|cache| cache.bytes() / cache.layout().rows.max(1) as u64 * tokens as u64)
-                .sum()
-        })
+        let (Some(caches), Some(paging)) = (self.fp8.first(), self.paging.as_ref()) else {
+            return 0;
+        };
+        let rows = caches
+            .values()
+            .next()
+            .map_or(1, |cache| cache.layout().rows);
+        let narrow = caches.values().map(NarrowState::bytes);
+        let sparse = paging.shared_sparse.values().map(StateTensor::bytes);
+        let whole = narrow.chain(sparse).fold(0_u64, u64::saturating_add);
+        (whole / rows.max(1) as u64).saturating_mul(tokens as u64)
     }
 
     /// Gather published narrow KV pages for `tokens` into contiguous device buffers so a

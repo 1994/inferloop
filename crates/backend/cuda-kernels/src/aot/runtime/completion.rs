@@ -78,7 +78,7 @@ pub(super) fn enqueue_graph(
     if !graph.runs_on(&device.driver) {
         return Err(Error::invalid("graph replay on another stream"));
     }
-    graph.launch()?;
+    device.replay(&graph)?;
     retained.push(Box::new(graph));
     Ok(())
 }

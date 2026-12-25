@@ -666,7 +666,12 @@ impl CudaDevice {
     /// # Errors
     /// Returns a failed memory query or synchronization.
     pub(crate) fn keep_driver_memory(&self, headroom: u64) -> Result<()> {
-        if self.memory_info()?.0 >= headroom / 2 || self.pool_reclaimable_bytes()? == 0 {
+        if self.memory_info()?.0 >= headroom / 2 {
+            return Ok(());
+        }
+        // Sources of copies still in flight only count as unused once those are retired.
+        self.drain()?;
+        if self.pool_reclaimable_bytes()? == 0 {
             return Ok(());
         }
         self.reclaim_barrier()

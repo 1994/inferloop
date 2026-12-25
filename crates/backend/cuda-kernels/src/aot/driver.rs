@@ -897,17 +897,9 @@ impl Graph {
     /// Fails when the driver rejects the launch.
     pub fn launch(&self) -> Result<()> {
         self.session.bind()?;
-        let launch = || {
-            // SAFETY: the graph was instantiated by this session, and the addresses it recorded
-            // were promised valid for every replay by the `Projection` caller.
-            unsafe { (self.session.driver.graph_launch)(self.exec, self.session.stream) }
-        };
-        let mut status = launch();
-        if status == CUDA_ERROR_OUT_OF_MEMORY && self.session.release_unused()? {
-            // The driver takes a graph's own memory when it is launched, and cannot take what
-            // the stream-ordered pool holds. A refused launch has queued nothing.
-            status = launch();
-        }
+        // SAFETY: the graph was instantiated by this session, and the addresses it recorded were
+        // promised valid for every replay by the `Projection` caller.
+        let status = unsafe { (self.session.driver.graph_launch)(self.exec, self.session.stream) };
         self.session.driver.check(status)
     }
 }

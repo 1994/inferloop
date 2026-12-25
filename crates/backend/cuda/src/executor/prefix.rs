@@ -67,6 +67,17 @@ pub struct HostSnapshot {
     pub bytes: u64,
 }
 
+impl Snapshot {
+    /// Device bytes the snapshot owns; KV in published pages is not among them.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.target
+            .bytes
+            .saturating_add(self.draft.as_ref().map_or(0, |d| d.program.bytes))
+            .saturating_add(self.ring.as_ref().map_or(0, |r| r.bytes))
+    }
+}
+
 impl HostSnapshot {
     fn to_device(&self, device: &CudaDevice) -> Result<Snapshot> {
         let target = self.target.to_device(device)?;
@@ -104,12 +115,13 @@ struct HostDemoter<'a> {
 
 impl HostDemoter<'_> {
     /// Whether gathering the pages of a `tokens`-long prefix is worth its device memory: the host
-    /// tier can keep the copy, and it fits without the headroom kept for the driver. A victim is
-    /// evicted when memory is short, so a gather that does not fit would take the last of it.
-    fn can_gather(&self, pool: &SlotPool, tokens: usize) -> Result<bool> {
+    /// tier can keep the copy beside the snapshot's `unpaged` bytes, and it fits without the
+    /// headroom kept for the driver. A victim is evicted when memory is short, so a gather that
+    /// does not fit would take the last of it.
+    fn can_gather(&self, pool: &SlotPool, tokens: usize, unpaged: u64) -> Result<bool> {
         let bytes = pool.gathered_bytes(tokens);
         let headroom = self.device.profile()?.device_headroom_bytes();
-        Ok(bytes <= self.limit
+        Ok(bytes.saturating_add(unpaged) <= self.limit
             && self.device.allocatable_memory_bytes()? >= headroom.saturating_add(bytes))
     }
 }
@@ -166,7 +178,7 @@ impl PrefixDemote<Snapshot, HostSnapshot> for HostDemoter<'_> {
         let mut sink = HostSink::Parked(self.shelf.pack());
         if hot.target.pages()
             && let Some(pool) = self.slots.as_deref()
-            && !self.can_gather(pool, token_count)?
+            && !self.can_gather(pool, token_count, hot.bytes())?
         {
             return Ok(None);
         }
