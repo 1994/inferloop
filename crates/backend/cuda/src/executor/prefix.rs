@@ -626,10 +626,10 @@ impl PrefixReuse<Snapshot> for Restore<'_> {
 
 /// Return `(rotary_base, media_prompt_len)` to store on a sequence after restoring a snapshot.
 pub(super) const fn restored_rotary_pair(matched: usize, rotary_base: usize) -> (usize, usize) {
-    if rotary_base != matched {
-        (rotary_base, matched)
-    } else {
+    if rotary_base == matched {
         (0, 0)
+    } else {
+        (rotary_base, matched)
     }
 }
 
