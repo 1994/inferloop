@@ -79,7 +79,7 @@ fn cuda_hf_tiny_talker_greedy_parity() -> Result<()> {
 
     let prefill_pos: Vec<[u32; 3]> = (0..golden.prefill_embeds.len())
         .map(|i| {
-            let p = i as u32;
+            let p = u32::try_from(i).unwrap();
             [p, p, p]
         })
         .collect();
@@ -87,8 +87,8 @@ fn cuda_hf_tiny_talker_greedy_parity() -> Result<()> {
         talker.prefill(&mut state, &flatten(&golden.prefill_embeds), &prefill_pos)?;
 
     for step in 0..golden.codes.len() {
-        let lh_diff = max_abs_diff(&last_h, &golden.last_h[step]);
-        let l0_diff = max_abs_diff(&logits0, &golden.logits0[step]);
+        let hidden_diff = max_abs_diff(&last_h, &golden.last_h[step]);
+        let logits_diff = max_abs_diff(&logits0, &golden.logits0[step]);
         let trailing = if step < golden.trailing_hidden.len() {
             golden.trailing_hidden[step].as_slice()
         } else {
@@ -102,7 +102,7 @@ fn cuda_hf_tiny_talker_greedy_parity() -> Result<()> {
             true,
         )?;
         println!(
-            "CUDA tiny step {step}: lh_diff={lh_diff:.4e} l0_diff={l0_diff:.4e} got={codes:?} exp={:?}",
+            "CUDA tiny step {step}: hidden_diff={hidden_diff:.4e} logits_diff={logits_diff:.4e} got={codes:?} exp={:?}",
             golden.codes[step]
         );
         assert_eq!(codes, golden.codes[step], "step {step} codes mismatch");
@@ -123,9 +123,9 @@ fn cuda_real_30b_talker_latency_and_vocoder_sanity() -> Result<()> {
     let h = talker.config().hidden_size;
     let g = talker.config().num_code_groups;
     let prefill: Vec<f32> = (0..12 * h)
-        .map(|i| ((i % 97) as f32 - 48.0) * 0.002)
+        .map(|i| (f32::from(u8::try_from(i % 97).unwrap()) - 48.0) * 0.002)
         .collect();
-    let pos: Vec<[u32; 3]> = (0..12).map(|i| [i as u32; 3]).collect();
+    let pos: Vec<[u32; 3]> = (0_u32..12).map(|i| [i; 3]).collect();
 
     for batch in [1usize, 2, 4, 8] {
         let mut state = talker.new_state(batch, 16, 64)?;
@@ -143,7 +143,8 @@ fn cuda_real_30b_talker_latency_and_vocoder_sanity() -> Result<()> {
                 false,
             )?;
         }
-        let frames = 16usize;
+        const FRAMES: u32 = 16;
+        let frames = usize::try_from(FRAMES).unwrap();
         let t0 = Instant::now();
         let mut all_codes = Vec::with_capacity(frames * g);
         for f in 0..frames {
@@ -157,10 +158,11 @@ fn cuda_real_30b_talker_latency_and_vocoder_sanity() -> Result<()> {
             all_codes.extend_from_slice(&c[..g]);
         }
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let batch_u32 = u32::try_from(batch).unwrap();
         println!(
             "CUDA 30B talker batch={batch}: {frames} frames in {ms:.2} ms ({:.3} ms/step, {:.3} ms/frame-seq)",
-            ms / frames as f64,
-            ms / (frames * batch) as f64
+            ms / f64::from(FRAMES),
+            ms / f64::from(FRAMES * batch_u32)
         );
         if batch == 1 {
             println!("  sample frame 0 codes: {:?}", &all_codes[..g]);
@@ -191,11 +193,13 @@ fn cuda_real_30b_talker_latency_and_vocoder_sanity() -> Result<()> {
             let vocoder = CudaVocoder::load(voc_dev, voc_cfg, &voc_map)?;
             let wav = vocoder.decode_all(&voc_codes, 8)?;
             let finite = wav.iter().all(|s| s.is_finite());
-            let rms = (wav.iter().map(|s| s * s).sum::<f32>() / wav.len().max(1) as f32).sqrt();
+            let wav_len = f64::from(u32::try_from(wav.len().max(1)).unwrap());
+            let energy: f64 = wav.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+            let rms = (energy / wav_len).sqrt();
             println!(
                 "  W3->W4 e2e audio: {} samples ({:.3}s), finite={finite}, rms={rms:.5}",
                 wav.len(),
-                wav.len() as f64 / 24_000.0
+                wav_len / 24_000.0
             );
             assert!(finite && wav.len() > 10_000 && rms > 1e-4);
         }

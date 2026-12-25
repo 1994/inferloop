@@ -205,7 +205,7 @@ impl CudaTalker {
         let cp_max_seq = c.num_code_groups + 2;
         let (k_cache, v_cache) =
             alloc_kv_pair(&rt, c.layers, max_batch * max_seq * c.kv_heads * c.head_dim)?;
-        let (cp_k_cache, cp_v_cache) = alloc_kv_pair(
+        let (cp_keys, cp_values) = alloc_kv_pair(
             &rt,
             cp.layers,
             max_batch * cp_max_seq * cp.kv_heads * cp.head_dim,
@@ -222,8 +222,8 @@ impl CudaTalker {
             past_pos: 0,
             k_cache,
             v_cache,
-            cp_k_cache,
-            cp_v_cache,
+            cp_k_cache: cp_keys,
+            cp_v_cache: cp_values,
             act_a: zf(rows_cap * h.max(c.thinker_hidden_size))?,
             act_b: zf(rows_cap * h.max(inter_max))?,
             act_c: zf(rows_cap * q_max.max(h))?,
@@ -374,7 +374,7 @@ impl CudaTalker {
         trailing_embeds: &[f32],
         sampling: FrameSampling,
         read_logits_and_h: bool,
-    ) -> Result<(Vec<u32>, Option<(Vec<f32>, Vec<f32>)>)> {
+    ) -> Result<StepFrameOutput> {
         let h = self.config.hidden_size;
         let groups = self.config.num_code_groups;
         if batch == 0 || batch > state.max_batch || trailing_embeds.len() != batch * h {
@@ -387,52 +387,7 @@ impl CudaTalker {
         let rt = self.device.runtime();
         let trailing_dev = rt.upload(trailing_embeds.to_vec()).map_err(device_error)?;
 
-        // 1. Sample codebook 0 from state.logits_buf directly into codes_out_buf[0..batch].
-        self.t_ops.sample_code(
-            stream,
-            slice_f32(&state.logits_buf, batch * self.config.vocab_size)?,
-            slice_u32(&state.codes_out_buf, batch)?,
-            state.history_buf.operand(),
-            state.history_stride,
-            state.history_len,
-            SampleParams {
-                batch,
-                vocab: self.config.vocab_size,
-                suppress_tail: sampling.suppress_tail,
-                eos_id: sampling.eos_id,
-                temperature: sampling.code0_temperature,
-                top_k: sampling.code0_top_k,
-                top_p: sampling.code0_top_p,
-                rep_penalty: sampling.code0_rep_penalty,
-                greedy: sampling.greedy,
-                request_id_base: sampling.request_id_base,
-                frame_idx: sampling.frame_idx,
-                group_idx: 0,
-            },
-        )?;
-
-        // 2. Record code_0 into history_buf and look up codec_embedding(code_0) -> emb_sum_buf[b, h].
-        let code0_slice = slice_u32(&state.codes_out_buf, batch)?;
-        if state.history_len < state.history_stride {
-            self.t_ops.record_history(
-                stream,
-                code0_slice,
-                state.history_buf.operand(),
-                batch,
-                state.history_stride,
-                state.history_len,
-            )?;
-            state.history_len += 1;
-        }
-        self.t_ops.embed_lookup_add(
-            stream,
-            code0_slice,
-            self.weights.codec_embedding.operand(),
-            slice_f32(&state.emb_sum_buf, batch * h)?,
-            batch,
-            h,
-            false,
-        )?;
+        self.sample_code0_and_embed(state, stream, batch, sampling)?;
 
         // 3. Interleave [last_h[b], code0_emb[b]] -> cp_in_buf[batch, 2, h] directly on GPU.
         self.t_ops.interleave_pair(
@@ -478,20 +433,82 @@ impl CudaTalker {
         state.past_pos += 1;
 
         let extra = if read_logits_and_h {
-            let lh = rt
-                .read_buffer(slice_f32(&state.last_h_buf, batch * h)?)
-                .map_err(device_error)?;
-            let l0 = rt
-                .read_buffer(slice_f32(
-                    &state.logits_buf,
-                    batch * self.config.vocab_size,
-                )?)
-                .map_err(device_error)?;
-            Some((lh, l0))
+            Some(self.read_debug_state(state, batch)?)
         } else {
             None
         };
         Ok((codes_out, extra))
+    }
+
+    fn sample_code0_and_embed(
+        &self,
+        state: &mut CudaTalkerState,
+        stream: usize,
+        batch: usize,
+        sampling: FrameSampling,
+    ) -> Result<()> {
+        let h = self.config.hidden_size;
+        // 1. Sample codebook 0 from state.logits_buf directly into codes_out_buf[0..batch].
+        self.t_ops.sample_code(
+            stream,
+            slice_f32(&state.logits_buf, batch * self.config.vocab_size)?,
+            slice_u32(&state.codes_out_buf, batch)?,
+            state.history_buf.operand(),
+            state.history_stride,
+            state.history_len,
+            SampleParams {
+                batch,
+                vocab: self.config.vocab_size,
+                suppress_tail: sampling.suppress_tail,
+                eos_id: sampling.eos_id,
+                temperature: sampling.code0_temperature,
+                top_k: sampling.code0_top_k,
+                top_p: sampling.code0_top_p,
+                rep_penalty: sampling.code0_rep_penalty,
+                greedy: sampling.greedy,
+                request_id_base: sampling.request_id_base,
+                frame_idx: sampling.frame_idx,
+                group_idx: 0,
+            },
+        )?;
+
+        // 2. Record code_0 into history_buf and look up codec_embedding(code_0) -> emb_sum_buf[b, h].
+        let code0_slice = slice_u32(&state.codes_out_buf, batch)?;
+        if state.history_len < state.history_stride {
+            self.t_ops.record_history(
+                stream,
+                code0_slice,
+                state.history_buf.operand(),
+                batch,
+                state.history_stride,
+                state.history_len,
+            )?;
+            state.history_len += 1;
+        }
+        self.t_ops.embed_lookup_add(
+            stream,
+            code0_slice,
+            self.weights.codec_embedding.operand(),
+            slice_f32(&state.emb_sum_buf, batch * h)?,
+            batch,
+            h,
+            false,
+        )
+    }
+
+    fn read_debug_state(&self, state: &CudaTalkerState, batch: usize) -> Result<StepDebugState> {
+        let rt = self.device.runtime();
+        let h = self.config.hidden_size;
+        let last_hidden = rt
+            .read_buffer(slice_f32(&state.last_h_buf, batch * h)?)
+            .map_err(device_error)?;
+        let logits0 = rt
+            .read_buffer(slice_f32(
+                &state.logits_buf,
+                batch * self.config.vocab_size,
+            )?)
+            .map_err(device_error)?;
+        Ok((last_hidden, logits0))
     }
 
     fn predict_residual_groups(
@@ -841,7 +858,7 @@ impl CudaTalker {
         lw: &TalkerLayerWeights,
         rows: usize,
     ) -> Result<()> {
-        let (Some(sg_w), Some(su_w), Some(sd_w), Some(sg_s)) = (
+        let (Some(gate_w), Some(up_w), Some(down_w), Some(gate_scalar_w)) = (
             &lw.shared_gate,
             &lw.shared_up,
             &lw.shared_down,
@@ -852,9 +869,9 @@ impl CudaTalker {
         let h = self.config.hidden_size;
         let sh = self.config.shared_expert_intermediate_size;
         for (w, out, outputs) in [
-            (sg_s, &state.shared_gate_buf, 1),
-            (sg_w, &state.gate_buf, sh),
-            (su_w, &state.up_buf, sh),
+            (gate_scalar_w, &state.shared_gate_buf, 1),
+            (gate_w, &state.gate_buf, sh),
+            (up_w, &state.up_buf, sh),
         ] {
             self.run_linear(
                 stream,
@@ -880,7 +897,7 @@ impl CudaTalker {
         self.run_linear(
             stream,
             &state.gate_buf,
-            sd_w,
+            down_w,
             None,
             &state.act_b,
             &state.bf16_act,
@@ -926,14 +943,13 @@ impl CudaTalker {
                 )
             })
             .map_err(device_error)?;
-        let flat_pos: Vec<u32> = (0..batch)
-            .flat_map(|_| {
-                (0..rows_per_seq).flat_map(|r| {
-                    let p = (cp_past_pos + r) as u32;
-                    [p, p, p]
-                })
-            })
-            .collect();
+        let mut flat_pos = Vec::with_capacity(batch * rows_per_seq * MROPE_AXES);
+        for _ in 0..batch {
+            for r in 0..rows_per_seq {
+                let p = to_u32(cp_past_pos + r)?;
+                flat_pos.extend_from_slice(&[p, p, p]);
+            }
+        }
         let pos_dev = self
             .device
             .runtime()
@@ -1250,11 +1266,11 @@ impl CudaTalker {
     }
 }
 
-fn alloc_kv_pair(
-    rt: &Runtime,
-    layers: usize,
-    elems: usize,
-) -> Result<(Vec<Allocation<f32>>, Vec<Allocation<f32>>)> {
+type StepDebugState = (Vec<f32>, Vec<f32>);
+type StepFrameOutput = (Vec<u32>, Option<StepDebugState>);
+type KvCachePair = (Vec<Allocation<f32>>, Vec<Allocation<f32>>);
+
+fn alloc_kv_pair(rt: &Runtime, layers: usize, elems: usize) -> Result<KvCachePair> {
     let mut keys = Vec::with_capacity(layers);
     let mut values = Vec::with_capacity(layers);
     for _ in 0..layers {
