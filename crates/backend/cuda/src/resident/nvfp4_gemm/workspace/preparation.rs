@@ -212,11 +212,11 @@ impl Workspace {
         if rows <= 1 {
             return Ok(());
         }
-        self.prepare_pool_rows(device, graph, weights, rows, (false, false))
+        self.prepare_pool_rows(device, graph, weights, rows, false)
     }
 
     /// Search one pool graph's row count, including the one-lane rung a lone request replays.
-    /// `verify` marks a verify graph's rows, whose vendor-delegated projections need no search.
+    /// Projections a pooled graph hands to the vendor GEMM need no search.
     pub(crate) fn prepare_pool_rows(
         &mut self,
         device: &CudaDevice,
