@@ -120,9 +120,8 @@ fn pool_workspace(
     widths.dedup();
     let mut workspace = nvfp4_gemm::Workspace::pool(device, graph, weights, &widths)?;
     let priced = verify >= 2 && graph.features.is_some();
-    let uses_vendor = verify >= 2 || self_draft.is_some();
     for &rows in &widths[1..] {
-        workspace.prepare_pool_rows(device, graph, weights, rows, (priced, uses_vendor))?;
+        workspace.prepare_pool_rows(device, graph, weights, rows, priced)?;
     }
     workspace.limit_library_rows(lanes);
     Ok(workspace)
@@ -262,13 +261,16 @@ fn build_verify_graphs<'a>(
 const EXTERNAL_UPLOAD_RING: usize = MAX_VERIFICATION_WIDTH + 1;
 
 /// Per-lane external hidden rows and their pinned upload rings.
-type ExternalLanes = (Vec<Allocation<f32>>, Vec<Option<Staging<f32>>>);
+type ExternalLanes = (LaneRows, Vec<Option<Staging<f32>>>);
+
+/// Contiguous external hidden rows, whole and as one view per lane.
+type LaneRows = (Allocation<f32>, Vec<Allocation<f32>>);
 
 /// One pool's per-slot recurrent states, KV caches and KV position tables.
 /// The pool's external row, lane rows, pinned staging and fusion workspaces.
 type LaneInputs = (
     Allocation<f32>,
-    Vec<Allocation<f32>>,
+    LaneRows,
     Vec<Option<Staging<f32>>>,
     Vec<Option<program::FusionWorkspace>>,
 );
@@ -758,8 +760,7 @@ impl SlotPool {
             .ok_or_else(|| Error::invalid("pooled rollback overflow"))
     }
 
-    /// Device bytes the vendor GEMM of a `slots`-slot verify graph retains or briefly needs; zero
-    /// for a pool that runs neither a vendor verification width nor a tensor-core FP8 width.
+    /// Device bytes the vendor GEMMs of a `slots`-slot pooled graph retain or briefly need.
     pub(crate) fn vendor_bytes(
         graph: &DataflowGraph,
         weights: &ProgramWeights,
@@ -769,10 +770,7 @@ impl SlotPool {
         let lanes = slots.saturating_mul(verify.max(1));
         let warmup = batch_projection::fp8_warmup_bytes(graph, weights, slots)
             .max(batch_projection::fp8_warmup_bytes(graph, weights, lanes));
-        if verify < 2 {
-            return warmup;
-        }
-        batch_projection::verify_vendor_bytes(graph, weights, lanes).saturating_add(warmup)
+        batch_projection::pool_vendor_bytes(graph, weights, lanes).saturating_add(warmup)
     }
 
     /// Device staging or rollback storage used by the same recurrent policy as capture.
@@ -966,9 +964,9 @@ impl SlotPool {
         weights: &ProgramWeights,
         (width, capacity, vocabulary, verify): (usize, usize, usize, usize),
         (states, fp8, tables): (&mut SlotStates, &mut [NarrowCaches], &Tables),
-        (external, lane_external, lane_fusion): (
+        (external, (lane_rows, lane_external), lane_fusion): (
             &Allocation<f32>,
-            &mut Vec<Allocation<f32>>,
+            (&Allocation<f32>, &mut Vec<Allocation<f32>>),
             &mut Vec<Option<program::FusionWorkspace>>,
         ),
         (nvfp4, attention, lanes_attention, vendor): (
@@ -993,7 +991,7 @@ impl SlotPool {
                 fp8_states: &mut placeholder_fp8,
                 external,
                 lane_external,
-                lane_external_owner: None,
+                lane_external_owner: Some(lane_rows),
                 media_features: None,
                 lane_fusion,
                 tables: &tables.rows,
@@ -1002,7 +1000,7 @@ impl SlotPool {
                 table_root: None,
                 lanes_attention: None,
                 burst: None,
-                verify_vendor: Some(vendor),
+                pool_vendor: Some(vendor),
             };
             Self::build_pool_graphs(
                 &mut builder,
@@ -1067,7 +1065,7 @@ impl SlotPool {
         let base_lanes = if verify >= 2 { width * verify } else { width };
         let sd_geom = self_draft_weights.map(|w| (width, w.tree_budget));
         let lanes = sd_geom.map_or(base_lanes, |(s, b)| base_lanes.max(s * b));
-        let (external, mut lane_external, pinned_external, mut lane_fusion) =
+        let (external, (lane_rows, mut lane_external), pinned_external, mut lane_fusion) =
             Self::lane_inputs(device, weights.fusion.is_some(), lanes, hidden)?;
         let mut attention = Self::pool_attention(
             device,
@@ -1096,7 +1094,11 @@ impl SlotPool {
             weights,
             (width, capacity, vocabulary, verify),
             (&mut states, &mut fp8, &tables),
-            (&external, &mut lane_external, &mut lane_fusion),
+            (
+                &external,
+                (&lane_rows, &mut lane_external),
+                &mut lane_fusion,
+            ),
             (
                 &mut nvfp4,
                 &mut attention,
@@ -1278,9 +1280,11 @@ impl SlotPool {
         hidden: usize,
     ) -> Result<ExternalLanes> {
         let runtime = device.runtime();
-        let lane_external = (0..lanes)
-            .map(|_| runtime.zeros(hidden))
-            .collect::<Result<Vec<_>>>()?;
+        let elements = lanes
+            .checked_mul(hidden)
+            .ok_or_else(|| Error::invalid("external hidden rows overflow"))?;
+        let memory = runtime.zeros(elements)?;
+        let lane_external = memory.rows(lanes)?;
         let pinned_external = (0..lanes)
             .map(|_| {
                 external_hidden
@@ -1288,7 +1292,7 @@ impl SlotPool {
                     .transpose()
             })
             .collect::<Result<_>>()?;
-        Ok((lane_external, pinned_external))
+        Ok(((memory, lane_external), pinned_external))
     }
 
     /// Order `device`'s stream after any pending auxiliary recurrent commit across every verify

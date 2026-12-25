@@ -7,14 +7,12 @@ use super::{
     capture::{Capture, CaptureMode, error},
 };
 use crate::constants::AUX_KERNEL_TILE;
-use crate::constants::CB_DECODE_SLOTS;
 use crate::constants::METADATA_FIELDS;
-use crate::constants::PREFILL_LANES;
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::bf16;
 use crate::tuning::prefill::{delegate_dense, fused_draft};
 use crate::{
-    device::{CudaDevice, DeviceProfile},
+    device::{CudaDevice, DeviceProfile, cublaslt::Support},
     mlp::{Matrix, ProjectionWeight},
     strategy::LinearTiling,
 };
@@ -49,11 +47,6 @@ const fn valid_shape(shape: Option<[usize; 2]>) -> Option<[usize; 2]> {
     }
 }
 
-/// Pool captures (and the validated 27B 128-row prompt) use the dedicated four-row projection.
-pub(super) const fn pooled(width: usize) -> bool {
-    width >= 2 && width <= CB_DECODE_SLOTS
-}
-
 const fn is_legacy_27b_prompt(width: usize, [hidden, columns]: [usize; 2]) -> bool {
     width == ROWS && hidden == HIDDEN && columns == COLUMNS
 }
@@ -63,17 +56,18 @@ const fn legacy_rows_path(
     [hidden, columns]: [usize; 2],
     tiling: LinearTiling,
 ) -> bool {
-    (is_legacy_27b_prompt(width, [hidden, columns]) || pooled(width))
+    is_legacy_27b_prompt(width, [hidden, columns])
         && tiling.rows() == TILE[1]
         && tiling.columns() == DEPTH
         && hidden.is_multiple_of(TILE[1])
         && columns.is_multiple_of(DEPTH)
 }
 
+/// Several rows cost one launch per step instead of three per row, so every width above one takes
+/// it: prompt chunks and the draft graphs of a slot pool alike.
 const fn uses_wide_path(width: usize, [hidden, columns]: [usize; 2]) -> bool {
     !is_legacy_27b_prompt(width, [hidden, columns])
-        && width >= PREFILL_LANES
-        && width.is_multiple_of(PREFILL_LANES)
+        && width >= 2
         && delegate_dense(width, hidden, columns)
         && width.saturating_mul(columns).is_multiple_of(NARROW_GRANULE)
 }
@@ -359,7 +353,39 @@ pub(super) fn record(
     Ok(true)
 }
 
-/// Wide prompt chunk: gather every embedding row, normalize every embedding and external hidden
+/// The enabled vendor support of `builder`: prompt graphs carry the program's, pooled graphs the
+/// pool's.
+fn vendor<'a>(builder: &'a mut BatchBuilder<'_>) -> Option<&'a mut Support> {
+    let support = match &mut builder.delegated {
+        Some(delegated) => &mut **delegated,
+        None => builder.pool_vendor.as_deref_mut()?,
+    };
+    support.is_enabled().then_some(support)
+}
+
+/// Let the vendor GEMM see the fused projection of a `rows`-row pooled graph before capture.
+/// # Errors
+/// Reports allocation, driver and library failures.
+pub(super) fn warm(builder: &mut BatchBuilder<'_>, rows: usize) -> Result<()> {
+    if !batched(builder.weights, rows, builder.device.profile()?) {
+        return Ok(());
+    }
+    let weights = builder.weights;
+    let Some(weight) = weights
+        .fusion
+        .as_ref()
+        .and_then(|fusion| fusion.projection.dense())
+    else {
+        return Ok(());
+    };
+    let [hidden, columns] = weight.shape();
+    match vendor(builder) {
+        Some(vendor) => vendor.warm(rows, weight, hidden, columns),
+        None => Ok(()),
+    }
+}
+
+/// Gather every embedding row, normalize every embedding and external hidden
 /// row in one launch, then project the `[lanes, 2 * hidden]` input with one vendor GEMM.
 fn record_wide(
     builder: &mut BatchBuilder<'_>,
@@ -382,11 +408,7 @@ fn record_wide(
     if external.len() < lanes * hidden {
         return Err(error("fusion batch external rows"));
     }
-    if !builder
-        .delegated
-        .as_ref()
-        .is_some_and(|delegated| delegated.is_enabled())
-    {
+    if vendor(builder).is_none() {
         return Ok(false);
     }
     // The owner holds the widest prompt's rows; a narrower rung's grid reads its leading lanes.
@@ -409,9 +431,6 @@ fn record_wide(
         buffer(metadata_batch)?,
         hidden,
     )?;
-    let Some(delegated) = builder.delegated.as_deref_mut() else {
-        return Ok(false);
-    };
     // Each lane's `columns` input row is its normalized embedding then its normalized hidden row.
     let rows = workspace.input_rows(0..lanes)?;
     let external = buffer(external)?.slice(0..lanes * hidden).map_err(error)?;
@@ -436,13 +455,22 @@ fn record_wide(
         )
         .map_err(error)?;
     let output = arena.buffer(slot).map_err(error)?;
-    let recorded = delegated.record_dense(
-        (&builder.weights.kernels, scope),
+    let kernels = &builder.weights.kernels;
+    let Some(vendor) = vendor(builder) else {
+        return Ok(false);
+    };
+    // Every graph fills these rows itself, so none may reuse a narrowing another one recorded.
+    vendor.clear_narrow_cache();
+    let recorded = vendor.record_dense(
+        (kernels, scope),
         rows,
         weight,
         output,
         (lanes, hidden, columns),
     )?;
+    vendor.clear_narrow_cache();
+    #[cfg(test)]
+    CAPTURES.set(CAPTURES.get() + 1);
     if recorded {
         Ok(true)
     } else {

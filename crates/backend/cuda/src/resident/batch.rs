@@ -240,9 +240,9 @@ pub(super) struct BatchBuilder<'a> {
     pub weights: &'a ProgramWeights,
     pub nvfp4: &'a mut nvfp4_gemm::Workspace,
     pub delegated: Option<&'a mut Support>,
-    /// Vendor GEMMs for the dense projections of pooled verification wider than the multi-row
-    /// kernels' sweet spot; its shapes are warmed before each verify graph is captured.
-    pub verify_vendor: Option<&'a mut Support>,
+    /// Vendor GEMMs for the dense projections of pooled graphs wider than the multi-row kernels'
+    /// sweet spot; their shapes are warmed before each graph is captured.
+    pub pool_vendor: Option<&'a mut Support>,
     pub attention: &'a mut attention_decode::Workspace,
     pub states: &'a mut States,
     pub fp8_states: &'a mut NarrowCaches,
@@ -373,6 +373,8 @@ impl BatchBuilder<'_> {
         {
             return Err(Error::invalid("slot decode lanes"));
         }
+        self.warm_pool_vendor(width)?;
+        fusion_batch::warm(self, width)?;
         let mut arena = slot_arena(self.device, self.graph, self.weights, width)?;
         let (metadata_owner, metadata) = batched_metadata(self.device, width)?;
         let mut profile = profile::SlotProfile::for_weights(self.device, self.weights);
@@ -578,28 +580,28 @@ impl BatchBuilder<'_> {
         arena: &mut ActivationArena,
         (metadata, metadata_owner): (&[Allocation<i32>], &Allocation<i32>),
         (lane_states, lane_fp8): (&mut [States], &mut [NarrowCaches]),
-        fusable: bool,
     ) -> Result<()> {
         let width = lane_states.len();
         if node.op == TensorOp::Linear {
-            if fusable
-                && mlp.record(
-                    scope,
-                    (index, &self.graph.nodes),
-                    arena,
-                    self.weights,
-                    self.nvfp4,
-                    None,
-                )?
-            {
+            if mlp.record(
+                scope,
+                (index, &self.graph.nodes),
+                arena,
+                self.weights,
+                self.nvfp4,
+                None,
+            )? {
                 return Ok(());
             }
+            let vendor =
+                batch_projection::pool_vendor_extents(self.graph, self.weights, node, width)
+                    .and(self.pool_vendor.as_deref_mut());
             return batch_projection::record_slots(
                 scope,
                 node,
                 arena,
                 self.weights,
-                (self.nvfp4, None),
+                (self.nvfp4, vendor),
                 None,
             );
         }
@@ -675,7 +677,7 @@ impl BatchBuilder<'_> {
             let mut skip_through: Option<usize> = None;
             for (index, node) in self.graph.nodes.iter().enumerate() {
                 if skip_through.is_some_and(|until| index <= until)
-                    || (fusion.is_none() && mlp.absorbs(index))
+                    || mlp.absorbs(index)
                     || index < covered
                 {
                     continue;
@@ -685,21 +687,19 @@ impl BatchBuilder<'_> {
                     self.nvfp4.clear_quant_reuse();
                     continue;
                 }
-                if fusion.is_none() {
-                    let mut active_profile = if read_logits { profile.as_mut() } else { None };
-                    let (emitted, absorbed) = self.emit_slot_fused_norm(
-                        scope,
-                        (&mlp, index, node),
-                        arena,
-                        &mut active_profile,
-                    )?;
-                    if emitted {
-                        skip_through = absorbed;
-                        continue;
-                    }
+                let mut active_profile = if read_logits { profile.as_mut() } else { None };
+                let (emitted, absorbed) = self.emit_slot_fused_norm(
+                    scope,
+                    (&mlp, index, node),
+                    arena,
+                    &mut active_profile,
+                )?;
+                if emitted {
+                    skip_through = absorbed;
+                    continue;
                 }
-                // A profiled graph keeps one boundary per node; prompt fusion owns its nodes.
-                let fusable = fusion.is_none() && profile.is_none();
+                // A profiled graph keeps one boundary per node.
+                let fusable = profile.is_none();
                 covered = index
                     + self.record_slot_run(
                         scope,
@@ -732,7 +732,6 @@ impl BatchBuilder<'_> {
                     arena,
                     (metadata, metadata_owner),
                     (lane_states, lane_fp8),
-                    fusion.is_none(),
                 )?;
             }
             if read_logits && let Some(profile) = profile.as_mut() {

@@ -462,9 +462,9 @@ pub(super) fn record_slots(
     )? {
         return Ok(());
     }
-    // A caller passes the vendor only for a projection `verify_vendor_extents` admits.
+    // A caller passes the vendor only for a projection `pool_vendor_extents` admits.
     if let (Some(vendor), Some(dense)) = (vendor, weight.dense()) {
-        // Verify graphs keep no narrowed-input reuse across nodes, so every projection narrows
+        // Pooled graphs keep no narrowed-input reuse across nodes, so every projection narrows
         // its own input.
         vendor.clear_narrow_cache();
         let extents = (lanes, output.columns, columns);
@@ -492,7 +492,7 @@ pub(super) fn record_slots(
     )
 }
 
-/// The `(lanes, outputs, columns)` a pooled verify graph of `lanes` rows hands to the vendor GEMM
+/// The `(lanes, outputs, columns)` a pooled graph of `lanes` rows hands to the vendor GEMM
 /// for `node`, or `None` when the node keeps the native kernels.
 ///
 /// Only dense BF16 projections qualify, past the multi-row kernels' rows, where the vendor GEMM
@@ -502,7 +502,7 @@ pub(super) fn record_slots(
 /// granules. The head of an F32 arena never qualifies: candidate lanes must not change its
 /// reduction policy. A BF16 arena promises no such policy, and its head is the widest product.
 /// Capture, warmup, the pool quote and load-time tuning all decide through this one predicate.
-pub(super) fn verify_vendor_extents(
+pub(super) fn pool_vendor_extents(
     graph: &DataflowGraph,
     weights: &ProgramWeights,
     node: &TensorNode,
@@ -530,10 +530,10 @@ pub(super) fn verify_vendor_extents(
     .then_some((lanes, outputs, columns))
 }
 
-/// Device bytes the vendor path of a `lanes`-row pooled verify graph retains and briefly needs:
+/// Device bytes the vendor path of a `lanes`-row pooled graph retains and briefly needs:
 /// the BF16 narrowing scratch of each distinct F32 input extent, plus the largest warmup, which
 /// allocates a BF16 input (unless narrowing scratch serves it) and an F32-sized output.
-pub(super) fn verify_vendor_bytes(
+pub(super) fn pool_vendor_bytes(
     graph: &DataflowGraph,
     weights: &ProgramWeights,
     lanes: usize,
@@ -543,7 +543,7 @@ pub(super) fn verify_vendor_bytes(
     let mut inputs = BTreeSet::new();
     let mut warm_peak = 0u64;
     for node in &graph.nodes {
-        if let Some((rows, outputs, columns)) = verify_vendor_extents(graph, weights, node, lanes) {
+        if let Some((rows, outputs, columns)) = pool_vendor_extents(graph, weights, node, lanes) {
             let input = rows.saturating_mul(columns);
             let output = rows.saturating_mul(outputs).saturating_mul(F32_BYTES) as u64;
             let transient_input = if narrows {
