@@ -21,7 +21,7 @@
     "backend/cuda-kernels": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 180,
+      "src_near": 181,
       "tests": 0
     },
     "backend/executor": {
@@ -301,11 +301,11 @@
     }
   ],
   "totals": {
-    "all": 2379,
+    "all": 2380,
     "benches": 0,
-    "src": 1782,
+    "src": 1783,
     "src_inline": 0,
-    "src_near": 1782,
+    "src_near": 1783,
     "tests": 597
   }
 }

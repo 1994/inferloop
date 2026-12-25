@@ -79,15 +79,15 @@ __device__ __forceinline__ void load_coop_kv(
     const int* __restrict__ page_table,
     int kv_tile_start,
     int kv_len,
-    int num_kv_heads,
     int kv_head,
     int capacity) {
   constexpr int kChunks = HEAD_DIM / 64;
   constexpr int kVecsPerRow = kChunks * 8;
   constexpr int kTotalVecs = kCtaKv * kVecsPerRow;
   int tid = static_cast<int>(threadIdx.x);
-  int64_t head_stride = static_cast<int64_t>(HEAD_DIM);
-  int64_t row_stride = static_cast<int64_t>(num_kv_heads) * HEAD_DIM;
+  // The cache stores one KV head after another: [kv_heads][capacity][HEAD_DIM].
+  int64_t head_stride = static_cast<int64_t>(capacity) * HEAD_DIM;
+  int64_t row_stride = static_cast<int64_t>(HEAD_DIM);
   for (int idx = tid; idx < kTotalVecs; idx += kThreads) {
     int r = idx / kVecsPerRow;
     int col_vec = idx - r * kVecsPerRow;
@@ -208,9 +208,9 @@ __device__ void cutlass_fmha_sm90a_impl(
   cp_async_commit();
   int tile0_start = start_tile * kCtaKv;
   load_coop_kv<HEAD_DIM_QK>(
-      s_k_base, k_cache, page_table, tile0_start, kv_len, num_kv_heads, kv_head, capacity);
+      s_k_base, k_cache, page_table, tile0_start, kv_len, kv_head, capacity);
   load_coop_kv<HEAD_DIM_VO>(
-      s_v_base, v_cache, page_table, tile0_start, kv_len, num_kv_heads, kv_head, capacity);
+      s_v_base, v_cache, page_table, tile0_start, kv_len, kv_head, capacity);
   cp_async_commit();
 
   uint32_t s_q_wg = s_q_base + static_cast<uint32_t>(wg * kQkTileBytes);
@@ -241,10 +241,10 @@ __device__ void cutlass_fmha_sm90a_impl(
       int next_start = kv_start + kCtaKv;
       load_coop_kv<HEAD_DIM_QK>(
           s_k_base + static_cast<uint32_t>(next_stage * kQkTileBytes),
-          k_cache, page_table, next_start, kv_len, num_kv_heads, kv_head, capacity);
+          k_cache, page_table, next_start, kv_len, kv_head, capacity);
       load_coop_kv<HEAD_DIM_VO>(
           s_v_base + static_cast<uint32_t>(next_stage * kVoTileBytes),
-          v_cache, page_table, next_start, kv_len, num_kv_heads, kv_head, capacity);
+          v_cache, page_table, next_start, kv_len, kv_head, capacity);
       cp_async_commit();
       cp_async_wait<1>();
     } else {

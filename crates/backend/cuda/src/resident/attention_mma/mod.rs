@@ -38,7 +38,7 @@ const CTA_TILE_Q: u32 = 64;
 const PREFILL_WARPS_Q: u32 = 4;
 const WARP_THREADS: u32 = 32;
 /// Version of the `FlashInfer` host launch contract.
-const HOST_CONTRACT: &str = "flashinfer-prefill-launch-v3";
+const HOST_CONTRACT: &str = "flashinfer-prefill-launch-v4";
 /// Version of the F32-cache bridge contract.
 const F32_HOST_CONTRACT: &str = "flashinfer-prefill-f32-launch-v1";
 
@@ -943,7 +943,7 @@ impl Support {
         b: DecodeBuffers<'_>,
         shape: Geometry,
         window: i32,
-        variant: Variant,
+        mut variant: Variant,
     ) -> Result<()> {
         let (heads, kv_heads, dim, lanes, capacity) = shape;
         if !self.accepts(&b, shape, window) {
@@ -995,7 +995,10 @@ impl Support {
                 (window_left, sm_scale),
                 (pointers, b.cache.buffers.addresses()),
             )?,
-            _ => self.record_legacy_contiguous(&b, shape, rows, window_left, sm_scale, pointers)?,
+            _ => {
+                variant = Variant::FlashInfer;
+                self.record_legacy_contiguous(&b, shape, rows, window_left, sm_scale, pointers)?
+            }
         };
         if let Some(hopper_prefill) = self.maybe_replace_with_hopper(
             variant,

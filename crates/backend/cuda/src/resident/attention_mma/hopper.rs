@@ -127,6 +127,7 @@ impl Fa3Kernels {
             lanes: args.lanes,
             heads,
             kv_heads,
+            capacity: args.capacity,
             window_left: args.window_left,
             sm_scale: args.sm_scale,
         };

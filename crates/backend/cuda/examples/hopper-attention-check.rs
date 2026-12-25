@@ -19,6 +19,7 @@ mod bench {
     };
     use infer_cuda_kernels::contract::fa3::{Fa3Kernel, Fa3Operands, Fa3Precision};
     use infer_ir::kernel_catalog::CellTarget;
+    use std::f64::consts::LN_2;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -91,6 +92,17 @@ mod bench {
             Ok(Self::Fa3(kernel, function))
         }
 
+        /// Log-sum-exp in base e: upstream's FA3 writes it in base 2.
+        fn natural_lse(&self, lse: Vec<f32>) -> Vec<f64> {
+            let base = match self {
+                Self::Fa3(..) => LN_2,
+                Self::Cutlass(..) => 1.0,
+            };
+            lse.into_iter()
+                .map(|value| f64::from(value) * base)
+                .collect()
+        }
+
         fn launch(
             &self,
             device: &Device,
@@ -113,6 +125,7 @@ mod bench {
                         lanes,
                         heads,
                         kv_heads,
+                        capacity: u32_of(geom.capacity)?,
                         window_left: geom.window_left,
                         sm_scale,
                     };
@@ -267,7 +280,7 @@ mod bench {
             let kp_u = usize_of(kp)?;
             let page = usize_from_i32(table[kp_u / geom.page_size])?;
             let phys = page * geom.page_size + (kp_u % geom.page_size);
-            let k_off = (phys * geom.kv_heads + kvh) * geom.qk_dim;
+            let k_off = (kvh * geom.capacity + phys) * geom.qk_dim;
             let mut dot = 0.0_f64;
             for dim in 0..geom.qk_dim {
                 dot = query_row[dim].mul_add(key[k_off + dim], dot);
@@ -285,7 +298,7 @@ mod bench {
         for (&score, &phys) in scores.iter().zip(&rows) {
             let weight = (score - max_score).exp();
             sum_exp += weight;
-            let v_off = (phys * geom.kv_heads + kvh) * geom.vo_dim;
+            let v_off = (kvh * geom.capacity + phys) * geom.vo_dim;
             for dim in 0..geom.vo_dim {
                 out_row[dim] = weight.mul_add(value[v_off + dim], out_row[dim]);
             }
@@ -464,7 +477,7 @@ mod bench {
             .into_iter()
             .map(|val| f64::from(val.to_f32()))
             .collect();
-        let lse_out: Vec<f64> = device.read(&lse_dev)?.into_iter().map(f64::from).collect();
+        let lse_out = candidate.natural_lse(device.read(&lse_dev)?);
         verify_parity_result(
             name,
             max_err(&o_out, &ref_o),
@@ -541,7 +554,7 @@ mod bench {
             .into_iter()
             .map(|val| f64::from(val.to_f32()))
             .collect();
-        let lse_out: Vec<f64> = device.read(&lse_dev)?.into_iter().map(f64::from).collect();
+        let lse_out = candidate.natural_lse(device.read(&lse_dev)?);
         verify_parity_result(
             name,
             max_err(&o_out, &ref_o),

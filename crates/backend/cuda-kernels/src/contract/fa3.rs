@@ -86,7 +86,7 @@ pub struct Fa3Kernel {
 pub struct Fa3Operands {
     /// `[lanes][heads][head_dim]` queries.
     pub query: u64,
-    /// Key and value caches: `[row][kv_heads][head_dim]` in pages of [`KV_PAGE_TOKENS`] rows.
+    /// Key and value caches: `[kv_heads][capacity][head_dim]` in pages of [`KV_PAGE_TOKENS`] rows.
     pub keys: u64,
     pub values: u64,
     /// `i32` physical page of each logical page.
@@ -100,6 +100,8 @@ pub struct Fa3Operands {
     pub lanes: u32,
     pub heads: u32,
     pub kv_heads: u32,
+    /// Rows each KV head stores, a whole number of pages.
+    pub capacity: u32,
     /// Rows left of its own a query attends in a windowed kernel.
     pub window_left: i32,
     pub sm_scale: f32,
@@ -202,13 +204,13 @@ impl Fa3Kernel {
         descriptor: &[u64; TENSOR_MAP_WORDS],
     ) -> [Vec<u8>; LAUNCH_STRUCTS] {
         let dim = widen(self.head_dim);
-        let kv_stride = dim * u64::from(operands.kv_heads);
-        let page_stride = kv_stride * widen(KV_PAGE_TOKENS);
-        let query = Rows::new(operands.lanes, self.head_dim, operands.heads);
+        let head_stride = dim * u64::from(operands.capacity);
+        let page_stride = dim * widen(KV_PAGE_TOKENS);
+        let query = Rows::interleaved(operands.lanes, self.head_dim, operands.heads);
         let mut load = Struct::with_capacity(LOAD_BYTES);
         load.rows(&query);
         if self.precision == Fa3Precision::Bf16 {
-            let cache = Rows::new(0, self.head_dim, operands.kv_heads);
+            let cache = Rows::per_head(operands.capacity, self.head_dim, operands.kv_heads);
             load.rows(&cache).rows(&cache);
         }
         load.align(DESCRIPTOR_ALIGN);
@@ -227,12 +229,12 @@ impl Fa3Kernel {
                 .page_division(),
             Fa3Precision::Fp8 => load
                 .u64(operands.keys)
-                .u64(kv_stride)
                 .u64(dim)
+                .u64(head_stride)
                 .u64(page_stride)
                 .u64(operands.values)
-                .u64(kv_stride)
                 .u64(dim)
+                .u64(head_stride)
                 .u64(page_stride)
                 .u64(operands.pages)
                 .page_division()
@@ -267,19 +269,35 @@ fn narrow(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
 
-/// Upstream's `(row, column, head)` layout of a head-interleaved tensor.
+/// Upstream's `(row, column, head)` layout: extents, then the row and head strides.
 struct Rows {
     count: u32,
     head_dim: u32,
     heads: u32,
+    row_stride: u64,
+    head_stride: u64,
 }
 
 impl Rows {
-    fn new(rows: u32, head_dim: usize, heads: u32) -> Self {
+    /// `[rows][heads][head_dim]`.
+    fn interleaved(rows: u32, head_dim: usize, heads: u32) -> Self {
         Self {
             count: rows,
             head_dim: narrow(head_dim),
             heads,
+            row_stride: widen(head_dim) * u64::from(heads),
+            head_stride: widen(head_dim),
+        }
+    }
+
+    /// `[heads][rows][head_dim]`.
+    fn per_head(rows: u32, head_dim: usize, heads: u32) -> Self {
+        Self {
+            count: rows,
+            head_dim: narrow(head_dim),
+            heads,
+            row_stride: widen(head_dim),
+            head_stride: widen(head_dim) * u64::from(rows),
         }
     }
 }
@@ -324,12 +342,11 @@ impl Struct {
     }
 
     fn rows(&mut self, layout: &Rows) -> &mut Self {
-        let head_dim = u64::from(layout.head_dim);
         self.u32(layout.count)
             .u32(layout.head_dim)
             .u32(layout.heads)
-            .u64(head_dim * u64::from(layout.heads))
-            .u64(head_dim)
+            .u64(layout.row_stride)
+            .u64(layout.head_stride)
     }
 
     /// `flashinfer::uint_fastdiv` of the page size: divisor, shift, and its power-of-two flag.

@@ -8,6 +8,7 @@ const OUTPUT: u64 = 0x3000_0000;
 const LSE: u64 = 0x4000_0000;
 const PAGES: u64 = 0x5000_0000;
 const USED: u64 = 0x6000_0000;
+const CAPACITY: u32 = 4096;
 
 fn operands(heads: u32, kv_heads: u32, window_left: i32) -> Fa3Operands {
     Fa3Operands {
@@ -21,6 +22,7 @@ fn operands(heads: u32, kv_heads: u32, window_left: i32) -> Fa3Operands {
         lanes: 512,
         heads,
         kv_heads,
+        capacity: CAPACITY,
         window_left,
         sm_scale: 0.5,
     }
@@ -68,14 +70,14 @@ fn bf16_parameters_equal_the_bytes_upstream_builds() -> Result<()> {
         0x18,
         0xc00,
         0x80,
-        0x0000_0080_0000_0000,
+        0x0000_0080_0000_1000,
         0x8,
-        0x400,
         0x80,
-        0x0000_0080_0000_0000,
+        0x8_0000,
+        0x0000_0080_0000_1000,
         0x8,
-        0x400,
         0x80,
+        0x8_0000,
     ]);
     load[16..32].copy_from_slice(&descriptor);
     load[48..56].copy_from_slice(&[
@@ -83,8 +85,8 @@ fn bf16_parameters_equal_the_bytes_upstream_builds() -> Result<()> {
         0x2800_0000,
         0x5000_0000,
         0x64,
-        0x8000,
-        0x8000,
+        0x1000,
+        0x1000,
         0x0000_0005_0000_0020,
         0x3f00_0000_0000_0001,
     ]);
@@ -106,6 +108,22 @@ fn bf16_parameters_equal_the_bytes_upstream_builds() -> Result<()> {
     Ok(())
 }
 
+/// The cache is stored one KV head after another, as the paged `FlashInfer` prefill reads it.
+#[test]
+fn cache_strides_address_one_head_after_another() -> Result<()> {
+    let (heads, kv_heads, dim) = (24, 8, 256_u64);
+    let built =
+        kernel(Fa3Precision::Fp8, 256, false)?.parameters(&operands(heads, kv_heads, -1), &[0; 16]);
+    let load = words(&built[0]);
+    let [row, head, page] = [load[49], load[50], load[51]];
+    let address = |h: u64, p: u64, entry: u64| h * head + p * page + entry * row;
+    assert_eq!(address(0, 1, 0), 32 * dim);
+    assert_eq!(address(1, 0, 0), u64::from(CAPACITY) * dim);
+    let last = u64::from(CAPACITY) / 32 - 1;
+    assert_eq!(address(1, 0, 0), address(0, last, 31) + dim);
+    Ok(())
+}
+
 #[test]
 fn fp8_parameters_equal_the_bytes_upstream_builds() -> Result<()> {
     let descriptor = [7_u64; 16];
@@ -114,13 +132,13 @@ fn fp8_parameters_equal_the_bytes_upstream_builds() -> Result<()> {
     load[16..32].copy_from_slice(&descriptor);
     load[48..60].copy_from_slice(&[
         0x2000_0000,
-        0x200,
         0x100,
-        0x4000,
+        0x10_0000,
+        0x2000,
         0x2800_0000,
-        0x200,
         0x100,
-        0x4000,
+        0x10_0000,
+        0x2000,
         0x5000_0000,
         0x0000_0005_0000_0020,
         0xffff_ffff_0000_0001,
