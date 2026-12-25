@@ -1,0 +1,54 @@
+//! Restoring a prefix from host memory leaves the device's promised memory alone.
+use super::{chunk, fixture};
+use crate::constants::KV_BLOCK_TOKENS;
+use infer_core::{Error, Result, StateId};
+use infer_ir::{ExecutionInput, OutputReadout, TokenBuffer};
+
+const PROMPT: usize = 600;
+const CAPACITY: usize = 1024;
+/// Device bytes left over beside the ballast: less than any snapshot takes.
+const LEFT: u64 = 64 * 1024;
+
+/// A restore that finds no spare memory reports no match, so the prompt prefills; the same
+/// restore succeeds once the memory is back.
+#[test]
+#[ignore = "cuda-model: real CUDA/MTP2 checkpoint; run under safe-run with an explicit fixture"]
+fn a_host_prefix_is_restored_only_into_spare_memory() -> Result<()> {
+    let mut backend = fixture()?;
+    backend.capture_funded_pool();
+    let prompt = TokenBuffer::from((1000_u32..).take(PROMPT).collect::<Vec<u32>>());
+    let boundary = (PROMPT / KV_BLOCK_TOKENS - 1) * KV_BLOCK_TOKENS;
+    let (first, second) = (StateId::ONE, StateId::new(2)?);
+    backend.reserve_state_for(first, CAPACITY, OutputReadout::Logits)?;
+    let whole = ExecutionInput::Prefill {
+        span: prompt.span(0..PROMPT)?,
+        readout: OutputReadout::Logits,
+    };
+    chunk(&mut backend, first, whole, Some(boundary))?;
+    while backend
+        .prefix
+        .evict_hot(backend.loaded.device(), backend.slots.as_mut())
+    {}
+    assert!(backend.prefix.is_empty(), "the snapshot is in host memory");
+    backend.loaded.device().drain()?;
+
+    backend.reserve_state_for(second, CAPACITY, OutputReadout::Logits)?;
+    let spare = backend.physical_available()?.saturating_sub(LEFT);
+    let ballast =
+        backend.loaded.device().tile().zeros::<u8>(
+            usize::try_from(spare).map_err(|error| Error::invalid(error.to_string()))?,
+        )?;
+    let before = backend.allocatable()?;
+    assert_eq!(backend.reuse_prefix_shared(second, &prompt, PROMPT - 1)?, 0);
+    assert!(backend.allocatable()? >= before, "the refusal took memory");
+    drop(ballast);
+
+    assert_eq!(
+        backend.reuse_prefix_shared(second, &prompt, PROMPT - 1)?,
+        boundary
+    );
+    for state in [first, second] {
+        backend.release_state(state)?;
+    }
+    Ok(())
+}
