@@ -3,8 +3,10 @@ use super::head_padding::{HeadPadding, Pad, rotary_frequencies};
 use super::kv_scales;
 use super::phase::{self, LoadProgress};
 use super::ple::effective_vram_budget;
+use super::projection_quantization::Reencoding;
 use super::staging::{WeightStager, drain_on_err, visit_source_bytes};
 use super::weights::STAGING;
+use super::weights::nvfp4_blocks::UNCALIBRATED_INPUT_SCALE;
 use super::{Draft, LoadOptions, ProjectionQuantization, floats};
 use crate::constants::E2M1_MAX;
 use crate::constants::FUSED_VERIFY_LANES;
@@ -411,29 +413,43 @@ fn bind_projection_tensor(
     is_tied_embedding: bool,
 ) -> Result<()> {
     // The embedding lookup reads a tied head's own rows, so that table keeps its encoding.
-    let reencoded = pad.is_none()
-        && !is_tied_embedding
-        && source.data().bytes <= STAGING
-        && targets
+    let reencoding = if pad.is_none() && !is_tied_embedding && source.data().bytes <= STAGING {
+        targets
             .projections
-            .reencodes(source.encoding(), &source.shape());
-    let projection = match pad {
-        None if reencoded => {
+            .reencoding(source.encoding(), &source.shape())
+    } else {
+        None
+    };
+    let projection = match (pad, reencoding) {
+        (None, Some(encoding)) => {
             let values = floats(package, source.data())?;
-            let encoded = ProjectionWeight::quantize_fp8(targets.device, &values, shape)?;
-            targets.weights.fp8_inputs.insert(tensor_id);
+            let encoded = match encoding {
+                Reencoding::Fp8 => {
+                    targets.weights.fp8_inputs.insert(tensor_id);
+                    ProjectionWeight::quantize_fp8(targets.device, &values, shape)?
+                }
+                Reencoding::Nvfp4 => {
+                    targets
+                        .weights
+                        .input_scales
+                        .insert(tensor_id, UNCALIBRATED_INPUT_SCALE);
+                    ProjectionWeight::quantize_nvfp4(targets.device, &values, shape)?
+                }
+            };
             progress.advance_bytes(source.data().bytes);
             encoded
         }
-        Some(pad) => {
+        (Some(pad), _) => {
             let loaded =
                 ProjectionWeight::load_padded(targets.device, package, source, pad, shape)?;
             progress.advance_bytes(source.data().bytes);
             loaded
         }
-        None => ProjectionWeight::load_staged(targets.device, package, source, stager, &mut |n| {
-            progress.advance_bytes(n);
-        })?,
+        (None, None) => {
+            ProjectionWeight::load_staged(targets.device, package, source, stager, &mut |n| {
+                progress.advance_bytes(n);
+            })?
+        }
     };
     let finalize = (|| -> Result<()> {
         bind_activation(package, source, targets.weights, tensor_id)?;

@@ -97,7 +97,9 @@ pub fn to_bf16(
     Ok(result)
 }
 
-fn e2m1(code: u8) -> f32 {
+/// Value of one E2M1 code.
+#[must_use]
+pub fn e2m1(code: u8) -> f32 {
     let magnitude = E2M1_MAGNITUDES[usize::from(code & E2M1_VALUE_MASK)];
     if code & E2M1_SIGN_MASK == 0 {
         magnitude
@@ -106,7 +108,29 @@ fn e2m1(code: u8) -> f32 {
     }
 }
 
-fn e4m3(code: u8) -> f32 {
+/// Nearest E2M1 code of `value`, saturating, ties to the even code.
+#[must_use]
+pub fn e2m1_code(value: f32) -> u8 {
+    let magnitude = value.abs();
+    let code = E2M1_MAGNITUDES
+        .iter()
+        .zip(&E2M1_MAGNITUDES[1..])
+        .zip(0u8..)
+        .take_while(|((low, high), below)| {
+            let middle = f32::midpoint(**low, **high);
+            magnitude > middle || (magnitude >= middle && below % 2 == 1)
+        })
+        .fold(0, |code, _| code + 1);
+    if value.is_sign_negative() {
+        code | E2M1_SIGN_MASK
+    } else {
+        code
+    }
+}
+
+/// Value of one nonnegative E4M3 code.
+#[must_use]
+pub fn e4m3(code: u8) -> f32 {
     let exponent = code >> E4M3_EXPONENT_SHIFT;
     let fraction = f32::from(code & E4M3_FRACTION_MASK);
     if exponent == 0 {

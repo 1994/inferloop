@@ -59,6 +59,8 @@ pub enum QuantizeProjections {
     Off,
     /// FP8 with one scale per output channel; inputs are quantized per token.
     Fp8,
+    /// NVFP4 blocks of sixteen values; inputs are quantized the same way, uncalibrated.
+    Nvfp4,
 }
 #[cfg(cuda_backend)]
 impl From<QuantizeProjections> for ProjectionQuantization {
@@ -66,6 +68,7 @@ impl From<QuantizeProjections> for ProjectionQuantization {
         match value {
             QuantizeProjections::Off => Self::Stored,
             QuantizeProjections::Fp8 => Self::Fp8,
+            QuantizeProjections::Nvfp4 => Self::Nvfp4,
         }
     }
 }
