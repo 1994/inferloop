@@ -80,7 +80,10 @@ impl Submission {
             // The first poll marks the end of the step on the device. Work queued after it runs
             // while the host takes the results and schedules the next step.
             let marked = poll_fn(|context| Poll::Ready(fence.as_mut().poll(context))).await;
-            let ahead = executor.drafter.draft_ahead(&device, result.is_ok());
+            let CudaExecutor {
+                drafter, states, ..
+            } = &mut *executor;
+            let followed = drafter.follow(states, &device, result.is_ok());
             let fence = match marked {
                 Poll::Ready(fence) => fence,
                 Poll::Pending => fence.await,
@@ -94,7 +97,7 @@ impl Submission {
             let device_timing = timed(&step_timer, |timer, _| timer.sample())
                 .flatten()
                 .filter(|_| fenced && result.is_ok());
-            let result = result.and_then(|outputs| fence.and(ahead).map(|()| outputs));
+            let result = result.and_then(|outputs| fence.and(followed).map(|()| outputs));
             if let Some(profile) = profile {
                 profile.finish(
                     &executor,
