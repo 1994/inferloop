@@ -70,7 +70,7 @@ use crate::resident::planning::draft_quote::DraftQuote;
 use crate::tuning::machine_table_path;
 use crate::{
     device::CudaDevice,
-    resident::{DeviceProgram, ProgramWeights, PromptBoundary},
+    resident::{DeviceProgram, ProgramWeights, PromptBoundary, positional_states},
     tuning::TuningReport,
 };
 use infer_core::{Error, ModelId, Result, enter_step};
@@ -657,8 +657,13 @@ impl LoadedModel {
         let (mut weights, mut draft, tuning) =
             bindings::load(&device, &profile, &mut package, &options, &padding)?;
         let block_draft = bind_block_draft(&device, &mut package, &weights)?;
-        // A block draft follows the prompt graph through a boundary, so the target must too.
-        if block_draft.is_some() {
+        // A block draft copies its ring at a boundary the prompt graph passed, and a draft head
+        // whose states all hold a row per token keeps the rows before it.
+        if block_draft.is_some()
+            || draft
+                .as_ref()
+                .is_some_and(|draft| positional_states(&draft.graph))
+        {
             weights.prompt_boundary = PromptBoundary::InsideGraph;
         }
         let self_draft = bind_self_draft(&device, &mut package)?;
@@ -1480,6 +1485,10 @@ fn resolve_prompt_geometry(
     Ok(())
 }
 
+/// Fraction of the arena budget (`1/8`) the target's widest prompt arena may take when a draft
+/// head keeps a prompt workspace of its own.
+const WIDEST_DRAFTED_ARENA_DIVISOR: u64 = 8;
+
 /// Pick the prompt graph widths from the arena budget.
 ///
 /// A wider prompt graph is arithmetically identical to several narrower chunks: keys and values
@@ -1524,12 +1533,17 @@ fn select_prompt_width(
         ];
         for wide in rungs.into_iter().filter(|&wide| wide > selected) {
             // A draft that prefills the prompt itself retains its own prompt workspace beside the
-            // target's. Keep that pair on the joint 1024-row rung so long private states remain
-            // fundable; a block draft reads the target's taps and owns no prompt graph.
-            if draft_prompts && weights.attention_profile.is_bf16() && wide > WIDER_PREFILL_LANES {
+            // target's. Above the 1024-row rung that pair must stay a small part of the arena
+            // budget, so long private states remain fundable; a block draft reads the target's
+            // taps and owns no prompt graph.
+            let needed = prompt_logits::required_bytes(graph, weights, wide)?;
+            if draft_prompts
+                && weights.attention_profile.is_bf16()
+                && wide > WIDER_PREFILL_LANES
+                && needed as u64 > arena_budget / WIDEST_DRAFTED_ARENA_DIVISOR
+            {
                 continue;
             }
-            let needed = prompt_logits::required_bytes(graph, weights, wide)?;
             tracing::info!(
                 target: "infer::load",
                 width = wide,

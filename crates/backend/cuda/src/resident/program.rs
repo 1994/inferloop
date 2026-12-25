@@ -1769,6 +1769,27 @@ impl DeviceProgram {
         )
     }
 
+    /// Host copy of row `row` of the `count` target rows [`Self::prime_from_target_async`] just
+    /// primed this draft with. The row the next chunk starts from stays in place.
+    /// # Errors
+    /// Rejects a row outside the chunk, then reports CUDA failures.
+    pub(crate) async fn primed_row_async(
+        &mut self,
+        rows: &Allocation<f32>,
+        (row, count): (usize, usize),
+    ) -> Result<Vec<f32>> {
+        let hidden = self.external.len();
+        if row >= count || rows.len() < count * hidden {
+            return Err(Error::invalid("draft priming row"));
+        }
+        self.device
+            .copy_d2d_at(&self.prime_previous, rows, 0, row * hidden, hidden)?;
+        let copied = self.primed_hidden_async().await?;
+        self.device
+            .copy_d2d_at(&self.prime_previous, rows, 0, (count - 1) * hidden, hidden)?;
+        Ok(copied)
+    }
+
     /// Host copy of the hidden row the next device-primed chunk would start from.
     /// # Errors
     /// Reports CUDA readback failures.
