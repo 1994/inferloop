@@ -55,7 +55,8 @@ fn entries(ordinal: usize) -> Result<Arc<Entries>> {
     static LOADED: OnceLock<Mutex<BTreeMap<usize, Arc<Entries>>>> = OnceLock::new();
     let cache = LOADED.get_or_init(Mutex::default);
     let poisoned = || Error::invariant("vocoder kernel module cache poisoned");
-    if let Some(cached) = cache.lock().map_err(|_| poisoned())?.get(&ordinal).cloned() {
+    let cached = cache.lock().map_err(|_| poisoned())?.get(&ordinal).cloned();
+    if let Some(cached) = cached {
         return Ok(cached);
     }
     let module = LoadedFatbin::load(ordinal, "vocoder-ops", MIN_SM80, FATBIN)?
@@ -65,12 +66,13 @@ fn entries(ordinal: usize) -> Result<Arc<Entries>> {
         map.insert(name, module.function(name)?);
     }
     let loaded = Arc::new(Entries(map));
-    Ok(cache
+    let stored = cache
         .lock()
         .map_err(|_| poisoned())?
         .entry(ordinal)
         .or_insert(loaded)
-        .clone())
+        .clone();
+    Ok(stored)
 }
 
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
