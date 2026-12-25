@@ -23,6 +23,7 @@ fn query_copies_encode_to_the_descriptor_cutlass_builds() -> Result<()> {
         lanes: 512,
         heads: 24,
         kv_heads: 8,
+        capacity: 4096,
         window_left: 100,
         sm_scale: 0.5,
     });
