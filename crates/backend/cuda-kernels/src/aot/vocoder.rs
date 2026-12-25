@@ -122,6 +122,9 @@ impl VocoderLaunchers {
     }
 
     /// Multi-codebook embedding mean across `quantizers` groups of width `hidden`.
+    ///
+    /// # Errors
+    /// Returns an error when buffer lengths are insufficient or the kernel cannot be launched.
     #[expect(clippy::too_many_arguments, reason = "Explicit CUDA kernel operands")]
     pub fn codebook_embed_mean(
         &self,
@@ -156,6 +159,9 @@ impl VocoderLaunchers {
     }
 
     /// `out = x + y * bf16(scale[c])`.
+    ///
+    /// # Errors
+    /// Returns an error when buffer lengths are insufficient or the kernel cannot be launched.
     #[expect(clippy::too_many_arguments, reason = "Explicit CUDA kernel operands")]
     pub fn layer_scale_add(
         &self,
@@ -190,6 +196,9 @@ impl VocoderLaunchers {
     }
 
     /// `out = x + sin(x * a_pre)^2 * inv_b_pre`.
+    ///
+    /// # Errors
+    /// Returns an error when buffer lengths are insufficient or the kernel cannot be launched.
     #[expect(clippy::too_many_arguments, reason = "Explicit CUDA kernel operands")]
     pub fn snake_beta(
         &self,
@@ -224,6 +233,9 @@ impl VocoderLaunchers {
     }
 
     /// Depthwise causal Conv1d with BF16 weights/bias and F32 activations/history.
+    ///
+    /// # Errors
+    /// Returns an error when buffer lengths are insufficient or the kernel cannot be launched.
     #[expect(clippy::too_many_arguments, reason = "Explicit CUDA kernel operands")]
     pub fn causal_conv1d_dw(
         &self,
@@ -267,6 +279,9 @@ impl VocoderLaunchers {
     }
 
     /// Direct dense causal Conv1d for small output channel counts (e.g. final waveform `out_ch == 1`).
+    ///
+    /// # Errors
+    /// Returns an error when buffer lengths are insufficient or the kernel cannot be launched.
     #[expect(clippy::too_many_arguments, reason = "Explicit CUDA kernel operands")]
     pub fn causal_conv1d_dense(
         &self,
@@ -311,6 +326,9 @@ impl VocoderLaunchers {
     }
 
     /// Build `[frames, taps * in_channels]` BF16 im2col matrix from F32 history + input.
+    ///
+    /// # Errors
+    /// Returns an error when buffer lengths are insufficient or the kernel cannot be launched.
     #[expect(clippy::too_many_arguments, reason = "Explicit CUDA kernel operands")]
     pub fn im2col_bf16(
         &self,
@@ -348,6 +366,9 @@ impl VocoderLaunchers {
     }
 
     /// Pair `[cur, prev]` into `[out_frames, 2 * in_channels]` BF16 for causal TransConv(K=2*S).
+    ///
+    /// # Errors
+    /// Returns an error when buffer lengths are insufficient or the kernel cannot be launched.
     #[expect(clippy::too_many_arguments, reason = "Explicit CUDA kernel operands")]
     pub fn concat_prev_bf16(
         &self,
@@ -386,6 +407,9 @@ impl VocoderLaunchers {
     }
 
     /// Shift causal conv1d ring history `[hist_len, channels]` in place (race-free per channel).
+    ///
+    /// # Errors
+    /// Returns an error when buffer lengths are insufficient or the kernel cannot be launched.
     pub fn update_history(
         &self,
         stream: usize,
@@ -417,6 +441,9 @@ impl VocoderLaunchers {
     }
 
     /// Copy the last input frame of `x` into `prev`.
+    ///
+    /// # Errors
+    /// Returns an error when buffer lengths are insufficient or the kernel cannot be launched.
     pub fn save_prev(
         &self,
         stream: usize,
@@ -443,6 +470,9 @@ impl VocoderLaunchers {
     }
 
     /// Convert F32 activations to BF16 for Tensor Core cuBLAS GEMMs.
+    ///
+    /// # Errors
+    /// Returns an error when buffer lengths are insufficient or the kernel cannot be launched.
     pub fn f32_to_bf16(
         &self,
         stream: usize,
@@ -467,6 +497,9 @@ impl VocoderLaunchers {
     }
 
     /// In-place periodic BF16 bias add on F32 `[rows, cols]`.
+    ///
+    /// # Errors
+    /// Returns an error when buffer lengths are insufficient or the kernel cannot be launched.
     pub fn bias_add_bf16(
         &self,
         stream: usize,
@@ -499,7 +532,10 @@ impl VocoderLaunchers {
         .enqueue_on_stream_id(stream)
     }
 
-    /// RMSNorm over `[frames, width]` rows with BF16 scale.
+    /// `RMSNorm` over `[frames, width]` rows with BF16 scale.
+    ///
+    /// # Errors
+    /// Returns an error when buffer lengths are insufficient or the kernel cannot be launched.
     #[expect(clippy::too_many_arguments, reason = "Explicit CUDA kernel operands")]
     pub fn rmsnorm_bf16(
         &self,
@@ -531,7 +567,10 @@ impl VocoderLaunchers {
         .enqueue_on_stream_id(stream)
     }
 
-    /// LayerNorm over `[frames, width]` rows with BF16 affine scale and bias.
+    /// `LayerNorm` over `[frames, width]` rows with BF16 affine scale and bias.
+    ///
+    /// # Errors
+    /// Returns an error when buffer lengths are insufficient or the kernel cannot be launched.
     #[expect(clippy::too_many_arguments, reason = "Explicit CUDA kernel operands")]
     pub fn layernorm_bf16(
         &self,
@@ -567,6 +606,9 @@ impl VocoderLaunchers {
     }
 
     /// Exact GELU(erf) elementwise on F32.
+    ///
+    /// # Errors
+    /// Returns an error when buffer lengths are insufficient or the kernel cannot be launched.
     pub fn gelu_erf(
         &self,
         stream: usize,
@@ -590,7 +632,10 @@ impl VocoderLaunchers {
         .enqueue_on_stream_id(stream)
     }
 
-    /// SwiGLU elementwise: `out = silu(gate) * up`.
+    /// `SwiGLU` elementwise: `out = silu(gate) * up`.
+    ///
+    /// # Errors
+    /// Returns an error when buffer lengths are insufficient or the kernel cannot be launched.
     pub fn swiglu(
         &self,
         stream: usize,
@@ -617,7 +662,10 @@ impl VocoderLaunchers {
         .enqueue_on_stream_id(stream)
     }
 
-    /// Apply RoPE to `q` in place and write rotated `k` + `v` into sliding-window ring buffers.
+    /// Apply `RoPE` to `q` in place and write rotated `k` + `v` into sliding-window ring buffers.
+    ///
+    /// # Errors
+    /// Returns an error when dimensions overflow or the kernel cannot be launched.
     #[expect(clippy::too_many_arguments, reason = "Explicit CUDA kernel operands")]
     pub fn rope_store_kv(
         &self,
@@ -660,6 +708,9 @@ impl VocoderLaunchers {
     }
 
     /// Causal sliding-window GQA over flat ring buffers `[window, kv_heads, head_dim]`.
+    ///
+    /// # Errors
+    /// Returns an error when dimensions overflow or the kernel cannot be launched.
     #[expect(clippy::too_many_arguments, reason = "Explicit CUDA kernel operands")]
     pub fn sw_attn(
         &self,
@@ -699,6 +750,9 @@ impl VocoderLaunchers {
     }
 
     /// Clamp waveform samples into `[min_val, max_val]`.
+    ///
+    /// # Errors
+    /// Returns an error when buffer lengths are insufficient or the kernel cannot be launched.
     pub fn clamp_audio(
         &self,
         stream: usize,
@@ -727,6 +781,9 @@ impl VocoderLaunchers {
     }
 
     /// In-place residual add: `dst[i] += rhs[i]`.
+    ///
+    /// # Errors
+    /// Returns an error when buffer lengths are insufficient or the kernel cannot be launched.
     pub fn add_in_place(
         &self,
         stream: usize,
