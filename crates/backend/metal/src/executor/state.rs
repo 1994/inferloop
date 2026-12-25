@@ -1,4 +1,5 @@
 //! State responsibilities.
+use super::block_draft::MetalBlockDraft;
 use super::speculation::MetalMtpDraft;
 use super::vision::MetalVisionTower;
 use super::{MetalBackend, MetalDevice, MetalKernels, Sequence};
@@ -63,6 +64,9 @@ impl MetalBackend {
         if let Some(mtp) = self.executor.backend.mtp.as_mut() {
             mtp.fork_state(source, target, capacity)?;
         }
+        if let Some(draft) = self.executor.backend.block_draft.as_mut() {
+            draft.fork_state(&self.executor.device, source, target)?;
+        }
         Ok(())
     }
     pub(super) fn base_bytes(&self) -> Result<u64> {
@@ -82,6 +86,15 @@ impl MetalBackend {
                     .mtp
                     .as_deref()
                     .map_or(0, MetalMtpDraft::resident_bytes),
+            )
+        })
+        .and_then(|total| {
+            total.checked_add(
+                self.executor
+                    .backend
+                    .block_draft
+                    .as_deref()
+                    .map_or(0, MetalBlockDraft::resident_bytes),
             )
         })
         .and_then(|total| {

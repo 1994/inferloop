@@ -6,7 +6,8 @@ use crate::support::memory::utilization_bytes;
 use infer_backend_metal::{MetalBackend, MetalConfig};
 use infer_core::{Error, ModelId, Result};
 use infer_ir::{DeviceTimingConfig, KvCacheEncoding};
-use infer_model_providers::default_registry;
+use infer_model_providers::{attach_draft, default_registry};
+use infer_models::QuantizedPackage;
 use std::path::Path;
 
 pub fn available() -> bool {
@@ -31,25 +32,24 @@ pub fn load(path: &Path, memory_bytes: u64, selection: &Selection) -> Result<Sel
     } else {
         memory_bytes.min(share)
     };
-    if selection.draft_model.is_some() {
-        return Err(Error::unsupported(
-            "a separate draft model requires the CUDA resident backend",
-        ));
-    }
     if selection.quantize_projections != QuantizeProjections::Off {
         return Err(Error::unsupported(
             "--quantize-projections requires the CUDA backend",
         ));
     }
-    let mut package =
-        infer_models::QuantizedPackage::open_with(default_registry()?, path, ModelId::new(1)?)?;
-    let mtp_depth = speculation::resolve(
-        selection
-            .num_speculative_tokens
-            .unwrap_or(SpeculativeTokens::Auto),
-        selection.max_num_batched_tokens,
-        &package,
-    );
+    let mut package = QuantizedPackage::open_with(default_registry()?, path, ModelId::new(1)?)?;
+    let mtp_depth = if selection.draft_model.is_some() {
+        attach_selected_draft(selection, &mut package)?;
+        0
+    } else {
+        speculation::resolve(
+            selection
+                .num_speculative_tokens
+                .unwrap_or(SpeculativeTokens::Auto),
+            selection.max_num_batched_tokens,
+            &package,
+        )
+    };
     // The explicit `--kv-cache-dtype`, else the package's declaration, else F32: Metal has no
     // BF16 KV for the model-dtype default CUDA takes. The backend rejects FP8 and BF16.
     let kv_cache = match selection.kv_cache_dtype {
@@ -83,4 +83,28 @@ pub fn load(path: &Path, memory_bytes: u64, selection: &Selection) -> Result<Sel
             },
         )?,
     )))
+}
+
+fn attach_selected_draft(selection: &Selection, package: &mut QuantizedPackage) -> Result<()> {
+    let Some(draft) = &selection.draft_model else {
+        return Ok(());
+    };
+    attach_draft(default_registry()?, package, draft)?;
+    if package.solospec.is_some() {
+        return Err(Error::unsupported(
+            "SoloSpec self-drafting requires the CUDA resident backend",
+        ));
+    }
+    if let Some(SpeculativeTokens::Depth(depth)) = selection.num_speculative_tokens {
+        if depth == 0 {
+            return Err(Error::invalid(
+                "--num-speculative-tokens 0 cannot be combined with --draft-model",
+            ));
+        }
+        let block_size = depth
+            .checked_add(1)
+            .ok_or_else(|| Error::invalid("draft block size overflow"))?;
+        package.set_draft_block_size(block_size)?;
+    }
+    Ok(())
 }

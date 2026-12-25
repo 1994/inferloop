@@ -21,4 +21,5 @@ pub const SOURCES: &[&str] = &[
     include_str!("kernels/elementwise.metal"),
     include_str!("kernels/block_residual.metal"),
     include_str!("kernels/stream_residual.metal"),
+    include_str!("kernels/block_draft.metal"),
 ];

@@ -66,7 +66,7 @@ impl MetalBackend {
                 "Metal batch exceeds ticket metadata capacity",
             ));
         }
-        if self.executor.backend.mtp.is_some() {
+        if self.executor.backend.mtp.is_some() || self.executor.backend.block_draft.is_some() {
             self.prepare_submission(program, step, tasks)?;
             return self.submit_speculative(program, step, tasks);
         }

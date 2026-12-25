@@ -1,3 +1,4 @@
+use super::block_draft::MetalBlockDraft;
 use super::hazards::Hazards;
 use super::pass::StepTables;
 use super::speculation::MetalMtpDraft;
@@ -15,6 +16,7 @@ use std::sync::Arc;
 pub(super) struct BackendAttachments {
     pub ple_table: Option<PleHostTable>,
     pub mtp: Option<Box<MetalMtpDraft>>,
+    pub block_draft: Option<Box<MetalBlockDraft>>,
     pub vision: Option<Arc<MetalVisionTower>>,
     pub imported: Option<Arc<ImportedModel>>,
     pub mrope_axes: Option<Buffer>,
@@ -55,12 +57,15 @@ fn load_attachments(
 ) -> Result<BackendAttachments> {
     let ple_table = package.ple_table.take();
     let mtp = MetalMtpDraft::load(gpu, package, model, graph, resident, config)?.map(Box::new);
+    let block_draft =
+        MetalBlockDraft::load(gpu, package, model, graph, resident, config)?.map(Box::new);
     let vision = MetalVisionTower::load(gpu, package, config.upload_staging_bytes)?.map(Arc::new);
     let mrope_axes = build_mrope_axes(gpu, model, graph)?;
     let imported = vision.is_some().then(|| Arc::new(package.imported.clone()));
     Ok(BackendAttachments {
         ple_table,
         mtp,
+        block_draft,
         vision,
         imported,
         mrope_axes,
@@ -86,6 +91,14 @@ fn fixed_with_attachments<'a>(
             .as_deref()
             .map_or(0, MetalMtpDraft::resident_bytes),
     )
+    .and_then(|total| {
+        total.checked_add(
+            attachments
+                .block_draft
+                .as_deref()
+                .map_or(0, MetalBlockDraft::resident_bytes),
+        )
+    })
     .and_then(|total| {
         total.checked_add(
             attachments
@@ -120,6 +133,7 @@ fn build_step_backend(
     let BackendAttachments {
         ple_table,
         mtp,
+        block_draft,
         vision,
         imported,
         mrope_axes,
@@ -152,6 +166,7 @@ fn build_step_backend(
             compile_report: None,
             kernel_dispatches: Vec::new(),
             mtp,
+            block_draft,
             vision,
             imported,
             mrope_axes,

@@ -347,3 +347,192 @@ fn metal_mtp_matches_plain_greedy_stochastic_and_prefix_reuse() -> TestResult {
     assert_eq!(speculative.backend().inspect().allocated_bytes, 0);
     Ok(())
 }
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Builds a compact synthetic draft checkpoint for end-to-end Metal verification"
+)]
+fn synthetic_tensor(shape: Vec<usize>, seed: f32) -> infer_format::HostTensor {
+    let len: usize = shape.iter().product();
+    let data = (0..len)
+        .map(|i| ((i as f32 + seed) * 0.17).sin() * 0.25)
+        .collect();
+    infer_format::HostTensor { shape, data }
+}
+
+fn synthetic_ones(shape: Vec<usize>) -> infer_format::HostTensor {
+    let len: usize = shape.iter().product();
+    infer_format::HostTensor {
+        shape,
+        data: vec![1.0; len],
+    }
+}
+
+fn insert_draft_layer(tensors: &mut BTreeMap<String, infer_format::HostTensor>) {
+    for (suffix, shape, is_norm, seed) in [
+        ("input_layernorm.weight", vec![8], true, 0.0),
+        ("post_attention_layernorm.weight", vec![8], true, 0.0),
+        ("self_attn.q_norm.weight", vec![4], true, 0.0),
+        ("self_attn.k_norm.weight", vec![4], true, 0.0),
+        ("self_attn.q_proj.weight", vec![8, 8], false, 5.0),
+        ("self_attn.k_proj.weight", vec![4, 8], false, 6.0),
+        ("self_attn.v_proj.weight", vec![4, 8], false, 7.0),
+        ("self_attn.o_proj.weight", vec![8, 8], false, 8.0),
+        ("mlp.gate_proj.weight", vec![12, 8], false, 9.0),
+        ("mlp.up_proj.weight", vec![12, 8], false, 10.0),
+        ("mlp.down_proj.weight", vec![8, 12], false, 11.0),
+        (
+            "attention_conv.kernel_projection.weight",
+            vec![8, 8],
+            false,
+            12.0,
+        ),
+        ("attention_conv.base_kernel", vec![2, 2, 8], false, 13.0),
+        ("mlp_conv.kernel_projection.weight", vec![8, 8], false, 14.0),
+        ("mlp_conv.base_kernel", vec![2, 2, 8], false, 15.0),
+    ] {
+        tensors.insert(
+            format!("layers.0.{suffix}"),
+            if is_norm {
+                synthetic_ones(shape)
+            } else {
+                synthetic_tensor(shape, seed)
+            },
+        );
+    }
+}
+
+fn build_block_draft_checkpoint() -> TestResult<TempCheckpoint> {
+    use infer_models::write_safetensors;
+    let root = temp_dir().join(format!(
+        "infer-metal-block-draft-{}-{}",
+        process_id(),
+        NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+    ));
+    create_dir_all(&root)?;
+    let config = serde_json::json!({
+        "architectures": ["DFlash2DraftModel"],
+        "hidden_size": 8,
+        "intermediate_size": 12,
+        "vocab_size": 32,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 4,
+        "sliding_window": 16,
+        "num_target_layers": 2,
+        "is_causal": false,
+        "tie_word_embeddings": false,
+        "eos_token_id": 31,
+        "pad_token_id": null,
+        "rms_norm_eps": 1e-6,
+        "rope_parameters": { "rope_theta": 10000.0 },
+        "dflash_config": {
+            "block_size": 4,
+            "conv_group_size": 4,
+            "conv_kernel_size": 2,
+            "selector_rank": 4,
+            "selector_top_k": 4,
+            "mask_token_id": 0,
+            "target_layer_ids": [0, 1]
+        }
+    });
+    write(
+        root.join("config.json"),
+        serde_json::to_vec_pretty(&config)?,
+    )?;
+    let mut tensors = BTreeMap::new();
+    tensors.insert(
+        "candidate_selector.hidden_projection.weight".into(),
+        synthetic_tensor(vec![4, 8], 1.0),
+    );
+    tensors.insert(
+        "candidate_selector.predecessor_codebook".into(),
+        synthetic_tensor(vec![32, 4], 2.0),
+    );
+    tensors.insert(
+        "candidate_selector.successor_codebook".into(),
+        synthetic_tensor(vec![32, 4], 3.0),
+    );
+    tensors.insert("fc.weight".into(), synthetic_tensor(vec![8, 16], 4.0));
+    tensors.insert("hidden_norm.weight".into(), synthetic_ones(vec![8]));
+    tensors.insert("norm.weight".into(), synthetic_ones(vec![8]));
+    insert_draft_layer(&mut tensors);
+    write_safetensors(root.join("model.safetensors"), &tensors)?;
+    Ok(TempCheckpoint(root))
+}
+
+fn load_block_draft_engine(draft_dir: &Path) -> TestResult<Engine<MetalBackend>> {
+    let mut package =
+        QuantizedPackage::open_with(default_registry()?, source_model(), ModelId::ONE)?;
+    infer_model_providers::attach_draft(default_registry()?, &mut package, draft_dir)?;
+    let backend = MetalBackend::from_quantized(
+        &mut package,
+        MetalConfig {
+            memory_bytes: 256 * 1024 * 1024,
+            block_size: 2,
+            prefix_cache_bytes: 0,
+            prefill_chunk_tokens: 16,
+            explicit_prefill_chunk: true,
+            ..Default::default()
+        },
+    )?;
+    let model = backend.model().clone();
+    let mut kernels = KernelRegistry::default();
+    kernels.register(&MetalKernels)?;
+    Ok(Engine::new(
+        backend,
+        model,
+        PrecisionPlan::f32(),
+        &kernels,
+        RuntimeConfig {
+            max_num_batched_tokens: 16,
+            ..Default::default()
+        },
+    )?)
+}
+
+#[test]
+fn metal_block_draft_matches_plain_greedy_and_cleans_up_state() -> TestResult {
+    if !MetalBackend::available() {
+        return Ok(());
+    }
+    let draft = build_block_draft_checkpoint()?;
+    let mut plain = load_engine(&source_model(), 0, 16)?;
+    let mut speculative = load_block_draft_engine(&draft.0)?;
+    assert_eq!(
+        speculative.backend().speculation_capability().draft_depth,
+        3
+    );
+    assert_eq!(
+        speculative
+            .backend()
+            .execution_profile()
+            .map(|p| p.draft_depth),
+        Some(3)
+    );
+
+    let prompt = [1, 2, 3, 5, 8, 13];
+    let plain_tokens = run_request(
+        &mut plain,
+        make_request(1, &prompt, 12, Sampling::default())?,
+    )?;
+    let spec_tokens = run_request(
+        &mut speculative,
+        make_request(1, &prompt, 12, Sampling::default())?,
+    )?;
+    assert_eq!(spec_tokens.len(), 12);
+    assert_eq!(spec_tokens, plain_tokens);
+    assert_eq!(speculative.backend().inspect().allocated_bytes, 0);
+
+    // Penalized greedy triggers rejections + hybrid GDN snapshot/replay rollback.
+    let penalized = Sampling {
+        repetition_penalty: 1.5,
+        ..Sampling::default()
+    };
+    let plain_pen = run_request(&mut plain, make_request(2, &prompt, 12, penalized.clone())?)?;
+    let spec_pen = run_request(&mut speculative, make_request(2, &prompt, 12, penalized)?)?;
+    assert_eq!(spec_pen, plain_pen);
+    assert_eq!(speculative.backend().inspect().allocated_bytes, 0);
+    Ok(())
+}

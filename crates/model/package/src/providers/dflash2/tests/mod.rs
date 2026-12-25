@@ -293,7 +293,7 @@ fn a_configuration_for_another_architecture_does_not_parse() {
     assert!(DFlash2Config::parse(&bytes).is_err());
 }
 
-fn golden() -> serde_json::Value {
+fn golden() -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../examples/qwen3.8-27b-dflash2/fusion-golden.json");
     serde_json::from_slice(&read(path).unwrap()).unwrap()
@@ -355,7 +355,7 @@ fn the_fusion_projection_is_recorded_in_float32() {
     }));
 }
 
-fn selector_golden() -> serde_json::Value {
+fn selector_golden() -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../examples/qwen3.8-27b-dflash2/selector-golden.json");
     serde_json::from_slice(&read(path).unwrap()).unwrap()
@@ -415,7 +415,7 @@ fn the_conv_golden_matches_the_registered_contract() {
     let draft = &config.dflash_config;
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../examples/qwen3.8-27b-dflash2/conv-golden.json");
-    let golden: serde_json::Value = serde_json::from_slice(&read(path).unwrap()).unwrap();
+    let golden: Value = serde_json::from_slice(&read(path).unwrap()).unwrap();
 
     // The convolution's own parameters come from the configuration, not from the exporter.
     assert_eq!(
@@ -534,7 +534,7 @@ fn a_draft_block_never_exceeds_its_window() {
     assert!(draft.block_size <= draft.sliding_window);
 }
 
-fn target_config() -> serde_json::Value {
+fn target_config() -> Value {
     let path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/qwen3.8-27b/config.json");
     serde_json::from_slice(&read(path).unwrap()).unwrap()
@@ -688,4 +688,50 @@ fn the_released_draft_is_admitted_or_rejected_with_a_reason() {
     let too_small = quote.admit(quote.weights_bytes - 1, 1, 2048);
     assert_eq!(too_small.shortfall.first(), Some(&DraftCost::Weights));
     assert!(too_small.required_bytes > too_small.budget_bytes);
+}
+
+#[test]
+fn parses_speculators_exported_dflash2_config() {
+    let raw = br#"{
+        "architectures": ["DFlash2DraftModel"],
+        "aux_hidden_state_layer_ids": [1, 9, 17, 25, 33],
+        "block_size": 9,
+        "conv_group_size": 16,
+        "conv_kernel_size": 2,
+        "draft_vocab_size": 151936,
+        "mask_token_id": 151669,
+        "selector_rank": 256,
+        "selector_top_k": 16,
+        "sliding_window_non_causal": true,
+        "speculators_model_type": "dflash2",
+        "tie_word_embeddings": false,
+        "transformer_layer_config": {
+            "head_dim": 128,
+            "hidden_size": 2560,
+            "intermediate_size": 9728,
+            "num_attention_heads": 32,
+            "num_hidden_layers": 5,
+            "num_key_value_heads": 8,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": { "rope_theta": 1000000.0, "rope_type": "default" },
+            "sliding_window": 2048,
+            "vocab_size": 151936
+        }
+    }"#;
+    let parsed = DFlash2Config::parse(raw).unwrap();
+    assert_eq!(parsed.hidden_size, 2560);
+    assert_eq!(parsed.intermediate_size, 9728);
+    assert_eq!(parsed.vocab_size, 151_936);
+    assert_eq!(parsed.num_hidden_layers, 5);
+    assert_eq!(parsed.num_attention_heads, 32);
+    assert_eq!(parsed.num_key_value_heads, 8);
+    assert_eq!(parsed.head_dim, 128);
+    assert_eq!(parsed.sliding_window, 2048);
+    assert_eq!(parsed.num_target_layers, None);
+    assert!(!parsed.is_causal);
+    assert_eq!(parsed.dflash_config.block_size, 9);
+    assert_eq!(parsed.dflash_config.mask_token_id, Some(151_669));
+    assert_eq!(parsed.dflash_config.target_layer_ids, [1, 9, 17, 25, 33]);
+    assert_eq!(parsed.rope_theta(), 1_000_000.0);
+    parsed.geometry().validate().unwrap();
 }

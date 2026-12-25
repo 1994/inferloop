@@ -536,7 +536,7 @@ impl ModelFamily for QwenProvider {
         FormatSupport::Adapters(&[&gguf::QWEN3VL_MERGER])
     }
     fn mlx_architectures(&self) -> FormatSupport<MlxLayout> {
-        const LAYOUTS: &[&MlxLayout] = &[&mlx::QWEN35_MLX, &mlx::QWEN3_MOE_MLX];
+        const LAYOUTS: &[&MlxLayout] = &[&mlx::QWEN3_MLX, &mlx::QWEN35_MLX, &mlx::QWEN3_MOE_MLX];
         FormatSupport::Adapters(LAYOUTS)
     }
 }

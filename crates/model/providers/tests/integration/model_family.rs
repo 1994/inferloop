@@ -341,6 +341,12 @@ fn mlx_layouts_rename_restore_norms_and_locate_stacked_experts() -> Result<()> {
         None
     );
 
+    let dense = registry.mlx().architecture("qwen3")?;
+    let dense_name = "model.layers.0.self_attn.q_proj.weight";
+    assert_eq!(dense.stored_name(dense_name), dense_name);
+    assert_eq!(dense.transform(dense_name, 2), ValueTransform::Identity);
+    assert_eq!(dense.expert_bank(dense_name), None);
+
     let moe = registry.mlx().architecture("qwen3_moe")?;
     let canonical = "model.layers.1.mlp.experts.3.down_proj.weight";
     assert_eq!(moe.stored_name(canonical), canonical);

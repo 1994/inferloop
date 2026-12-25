@@ -56,7 +56,7 @@ impl BackendProvider for MetalBackend {
             prefill_width: self.executor.backend.config.prefill_chunk_tokens,
             pooled_prefill_width: None,
             batch_width: 1,
-            draft_depth: self.mtp_depth(),
+            draft_depth: self.draft_depth(),
             automatic_prefill: !self.executor.backend.config.explicit_prefill_chunk,
             arena_budget_bytes: self.executor.backend.scratch_bytes,
             attention_profile: String::new(),
@@ -138,7 +138,7 @@ impl BackendProvider for MetalBackend {
     }
     fn speculation_capability(&self) -> infer_ir::SpeculationCapability {
         infer_ir::SpeculationCapability {
-            draft_depth: self.mtp_depth(),
+            draft_depth: self.draft_depth(),
             greedy_only: false,
             media_prefill: false,
         }
@@ -157,7 +157,14 @@ impl BackendProvider for MetalBackend {
             }
             (None, _) => 0,
         };
+        let draft_ring = self
+            .executor
+            .backend
+            .block_draft
+            .as_deref()
+            .map_or(0, super::block_draft::MetalBlockDraft::ring_bytes);
         base.checked_add(media)
+            .and_then(|total| total.checked_add(draft_ring))
             .map(Some)
             .ok_or_else(|| Error::invalid("Metal state reservation overflow"))
     }
@@ -218,13 +225,16 @@ impl BackendProvider for MetalBackend {
 
     fn reserve_state(&mut self, id: StateId, request: StateReservation<'_>) -> Result<()> {
         self.provider_reserve_state_for(id, request.capacity_tokens, request.readout)?;
-        let depth = self.mtp_depth();
+        let depth = self.draft_depth();
         if let Some(sequence) = self.executor.arena.sequence_mut(id) {
             sequence.session = request.session;
             sequence.speculation = (depth > 0).then(|| SpeculationSession::new(depth));
         }
         if let Some(mtp) = self.executor.backend.mtp.as_mut() {
             mtp.reserve_state(id, request.capacity_tokens)?;
+        }
+        if let Some(draft) = self.executor.backend.block_draft.as_mut() {
+            draft.reserve_state(&self.executor.device, id)?;
         }
         Ok(())
     }
@@ -236,6 +246,9 @@ impl BackendProvider for MetalBackend {
         if let Some(mtp) = self.executor.backend.mtp.as_mut() {
             mtp.reset_state(id)?;
         }
+        if let Some(draft) = self.executor.backend.block_draft.as_mut() {
+            draft.reset_state(id);
+        }
         Ok(())
     }
 
@@ -245,6 +258,9 @@ impl BackendProvider for MetalBackend {
         self.executor.backend.media_rotary.remove(&id);
         if let Some(mtp) = self.executor.backend.mtp.as_mut() {
             mtp.release_state(id)?;
+        }
+        if let Some(draft) = self.executor.backend.block_draft.as_mut() {
+            draft.release_state(id);
         }
         Ok(())
     }

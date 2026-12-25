@@ -1,4 +1,5 @@
 //! Multi-token prediction (MTP) draft loading and speculative propose/verify execution on Metal.
+use super::block_draft::MetalBlockDraft;
 use super::forward::{linear, norm_groups};
 use super::loading::{
     BackendAttachments, ResidentWeights, affine_blocks, resident_size, storage_encoding,
@@ -542,7 +543,7 @@ fn draft_weight(package: &QuantizedPackage, prefix: &str, slot: &str) -> Result<
         .ok_or_else(|| Error::invalid(format!("missing MTP binding {prefix}{slot}")))
 }
 
-fn upload_f32_weight(
+pub(super) fn upload_f32_weight(
     gpu: &MetalDevice,
     package: &mut QuantizedPackage,
     weight: &DeviceWeight,
@@ -555,7 +556,7 @@ fn upload_f32_weight(
     upload_bytes(gpu, &converted, chunk, &mut digest)
 }
 
-fn upload_encoded_weight(
+pub(super) fn upload_encoded_weight(
     gpu: &MetalDevice,
     package: &mut QuantizedPackage,
     weight: &DeviceWeight,
@@ -576,7 +577,7 @@ fn upload_encoded_weight(
     upload_weight(gpu, package, weight.data(), chunk, &mut digest, &mut plan)
 }
 
-fn target_weight_id(graph: &DataflowGraph, slot: &str) -> Result<TensorId> {
+pub(super) fn target_weight_id(graph: &DataflowGraph, slot: &str) -> Result<TensorId> {
     graph
         .tensors
         .iter()
@@ -689,7 +690,7 @@ fn load_draft_weights(
     })
 }
 
-fn read_f32(buffer: &Buffer, count: usize) -> Result<Vec<f32>> {
+pub(super) fn read_f32(buffer: &Buffer, count: usize) -> Result<Vec<f32>> {
     let mut out = vec![0.0_f32; count];
     MetalDevice::read_into_idle(buffer, 0, &mut out)?;
     Ok(out)
@@ -699,6 +700,13 @@ struct RawTargetOutput {
     hidden: Vec<Vec<f32>>,
     logits: Vec<Vec<f32>>,
     dispatches: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FeatureAction {
+    None,
+    Ingest,
+    CopyVerified,
 }
 
 const fn decode_task(
@@ -738,12 +746,20 @@ fn argmax_token(logits: &[f32]) -> Result<u32> {
 }
 
 impl MetalBackend {
-    pub(super) fn mtp_depth(&self) -> usize {
+    pub(super) fn draft_depth(&self) -> usize {
         self.executor
             .backend
             .mtp
             .as_deref()
-            .map_or(0, MetalMtpDraft::depth)
+            .map(MetalMtpDraft::depth)
+            .or_else(|| {
+                self.executor
+                    .backend
+                    .block_draft
+                    .as_deref()
+                    .map(MetalBlockDraft::depth)
+            })
+            .unwrap_or(0)
     }
 
     pub(super) fn submit_speculative(
@@ -803,10 +819,17 @@ impl MetalBackend {
         };
         let _ = capacity;
         if candidates == 0 {
-            self.execute_plain_with_prime(program, step, task)
-        } else {
-            self.execute_speculative_decode(program, step, task, candidates, committed_len)
+            return self.execute_plain_with_prime(program, step, task);
         }
+        if let Some(draft) = self.executor.backend.block_draft.as_deref() {
+            let need = draft.depth();
+            let synced = draft.context_len(task.state) == committed_len;
+            if candidates < need || !synced {
+                return self.execute_plain_with_prime(program, step, task);
+            }
+            return self.execute_block_draft_decode(program, step, task, committed_len);
+        }
+        self.execute_speculative_decode(program, step, task, candidates, committed_len)
     }
 
     fn execute_plain_with_prime(
@@ -821,11 +844,22 @@ impl MetalBackend {
             let delta = task.tokens.delta(start)?.to_vec();
             (start, task.tokens.len(), delta)
         };
+        let block_synced = self
+            .executor
+            .backend
+            .block_draft
+            .as_deref()
+            .is_some_and(|draft| draft.context_len(task.state) == start);
+        let feature_action = if block_synced {
+            FeatureAction::Ingest
+        } else {
+            FeatureAction::None
+        };
         let RawTargetOutput {
             hidden: hidden_rows,
             logits: logit_rows,
             dispatches,
-        } = self.run_target_raw(program, step, task, start, end, false)?;
+        } = self.run_target_raw(program, step, task, start, end, false, feature_action)?;
         let hidden_width = self.executor.model.embedding_width();
         let (prev_hidden, draft_synced, want_greedy, readout) = {
             let seq = self
@@ -843,9 +877,15 @@ impl MetalBackend {
             let want_greedy = self.executor.graph.logits.is_some() && greedy_readout(task, seq);
             (prev, synced, want_greedy, task.tokens.readout())
         };
+        if block_synced
+            && let Some(seq) = self.executor.arena.sequence_mut(task.state)
+            && let Some(spec) = seq.speculation.as_mut()
+        {
+            spec.set_draft_position(end);
+        }
         // Prime MTP only when the draft cursor matches `start`; prefix-hit sequences fall back to
         // plain target execution instead of failing on a missing previous hidden state.
-        if draft_synced {
+        if !block_synced && draft_synced {
             if let Some(mtp) = self.executor.backend.mtp.as_mut() {
                 for pos in start.max(MTP_KV_OFFSET)..end {
                     let token = new_tokens[pos - start];
@@ -942,6 +982,7 @@ impl MetalBackend {
             committed_len,
             committed_len + chain.len(),
             true,
+            FeatureAction::None,
         )?;
         let (verdict, new_committed) = {
             let seq = self
@@ -1001,6 +1042,225 @@ impl MetalBackend {
         ))
     }
 
+    fn build_verify_task(
+        &self,
+        task: &ExecutionTask,
+        chain: &[u32],
+        committed_len: usize,
+    ) -> Result<(TokenBuffer, ExecutionTask)> {
+        let seq = self.sequence(task.state)?;
+        let mut tokens = Vec::with_capacity(seq.tokens.len() + chain.len());
+        tokens.extend_from_slice(&seq.tokens);
+        tokens.extend_from_slice(chain);
+        let buf = TokenBuffer::from(tokens);
+        let verify_task = ExecutionTask {
+            plain_greedy: task.plain_greedy,
+            publish_prefix: None,
+            request: task.request,
+            state: task.state,
+            tokens: ExecutionInput::Prefill {
+                span: buf.span(committed_len..buf.len())?,
+                readout: OutputReadout::Logits,
+            },
+            sampling: task.sampling.clone(),
+            generated_tokens: task.generated_tokens,
+            media: None,
+        };
+        Ok((buf, verify_task))
+    }
+
+    fn execute_block_draft_decode(
+        &mut self,
+        program: &ExecutionProgram,
+        step: &StepPlan,
+        task: &ExecutionTask,
+        committed_len: usize,
+    ) -> Result<(ModelOutput, usize, usize)> {
+        let ExecutionInput::Decode { token, .. } = task.tokens else {
+            return Err(Error::invariant("speculative decode task expected"));
+        };
+        let chain = {
+            let gpu = &self.executor.device;
+            let backend = &self.executor.backend;
+            let draft = backend
+                .block_draft
+                .as_deref()
+                .ok_or_else(|| Error::invariant("block draft missing"))?;
+            draft.propose(gpu, &backend.dummy, task.state, token, committed_len)?
+        };
+        let snapshot = self.snapshot_recurrent(task.state)?;
+        let (_verify_buf, verify_task) = self.build_verify_task(task, &chain, committed_len)?;
+        let RawTargetOutput {
+            logits: verify_logits,
+            dispatches: verify_dispatches,
+            ..
+        } = self.run_target_raw(
+            program,
+            step,
+            &verify_task,
+            committed_len,
+            committed_len + chain.len(),
+            true,
+            FeatureAction::CopyVerified,
+        )?;
+        let (verdict, new_committed) = {
+            let seq = self
+                .executor
+                .arena
+                .sequence_mut(task.state)
+                .ok_or_else(|| Error::invariant("speculative sequence missing"))?;
+            let spec = seq
+                .speculation
+                .as_mut()
+                .ok_or_else(|| Error::invariant("speculation session missing"))?;
+            let verdict = spec.settle(
+                task,
+                &mut seq.tokens,
+                &chain,
+                TargetDecisions::Host,
+                |idx| &verify_logits[idx],
+            )?;
+            let new_committed = committed_len_after_verify(committed_len, verdict.accepted.len());
+            (verdict, new_committed)
+        };
+        let rollback = unaccepted_tail(chain.len(), verdict.accepted.len());
+        let extra_dispatches = self.rollback_target_only(
+            program,
+            step,
+            &verify_task,
+            &chain,
+            &verdict.accepted,
+            &snapshot,
+            committed_len,
+            new_committed,
+            rollback,
+        )?;
+        let accepted_rows = 1 + verdict.accepted.len();
+        self.ingest_verified_block(task.state, committed_len, accepted_rows)?;
+        if let Some(seq) = self.executor.arena.sequence_mut(task.state)
+            && let Some(spec) = seq.speculation.as_mut()
+        {
+            spec.set_draft_position(new_committed);
+        }
+        let next_lane = verdict.next_lane();
+        let logits = if verdict.next_token.is_some() {
+            Vec::new()
+        } else {
+            verify_logits[next_lane].clone()
+        };
+        Ok((
+            ModelOutput {
+                next_token: verdict.next_token,
+                logits,
+                hidden: Vec::new(),
+                tokens: verdict.accepted,
+            },
+            accepted_rows,
+            1 + verify_dispatches + extra_dispatches,
+        ))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Rollback coordinates target KV truncation and optional recurrent replay"
+    )]
+    fn rollback_target_only(
+        &mut self,
+        program: &ExecutionProgram,
+        step: &StepPlan,
+        verify_task: &ExecutionTask,
+        chain: &[u32],
+        accepted: &[u32],
+        snapshot: &[(TensorId, Vec<u8>)],
+        committed_len: usize,
+        new_committed: usize,
+        rollback: usize,
+    ) -> Result<usize> {
+        let state = verify_task.state;
+        if rollback > 0 && !snapshot.is_empty() {
+            self.executor.arena.truncate_sequence_kv(
+                &self.executor.device,
+                state,
+                committed_len,
+            )?;
+            self.restore_recurrent(state, snapshot)?;
+            let replay_slice = &chain[..=accepted.len()];
+            let replay_tokens = {
+                let seq = self.sequence(state)?;
+                let mut tokens = Vec::with_capacity(seq.tokens.len() + replay_slice.len());
+                tokens.extend_from_slice(&seq.tokens);
+                tokens.extend_from_slice(replay_slice);
+                tokens
+            };
+            let replay_buf = TokenBuffer::from(replay_tokens);
+            let replay_task = ExecutionTask {
+                tokens: ExecutionInput::Prefill {
+                    span: replay_buf.span(committed_len..replay_buf.len())?,
+                    readout: OutputReadout::None,
+                },
+                ..verify_task.clone()
+            };
+            let dispatches = self
+                .run_target_raw(
+                    program,
+                    step,
+                    &replay_task,
+                    committed_len,
+                    new_committed,
+                    false,
+                    FeatureAction::None,
+                )?
+                .dispatches;
+            let seq = self
+                .executor
+                .arena
+                .sequence_mut(state)
+                .ok_or_else(|| Error::invariant("speculative sequence missing after replay"))?;
+            seq.tokens.extend_from_slice(replay_slice);
+            Ok(dispatches)
+        } else {
+            self.executor.arena.truncate_sequence_kv(
+                &self.executor.device,
+                state,
+                new_committed,
+            )?;
+            Ok(0)
+        }
+    }
+
+    fn ingest_verified_block(
+        &mut self,
+        state: StateId,
+        start_pos: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let gpu = &self.executor.device;
+        let command = gpu.queue.new_command_buffer().to_owned();
+        let backend = &mut self.executor.backend;
+        let draft = backend
+            .block_draft
+            .as_mut()
+            .ok_or_else(|| Error::invariant("block draft missing"))?;
+        let features = draft.verified_features().clone();
+        draft.encode_ingest(
+            gpu,
+            &command,
+            &backend.dummy,
+            state,
+            &features,
+            (start_pos, rows),
+        )?;
+        command.commit();
+        command.wait_until_completed();
+        if command.status() == metal::MTLCommandBufferStatus::Error {
+            return Err(Error::new(
+                ErrorCode::Backend,
+                "Metal block-draft verified ingest failed",
+            ));
+        }
+        Ok(())
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "Rollback coordinates target replay, draft KV refresh, and position bounds"
@@ -1050,6 +1310,7 @@ impl MetalBackend {
                     committed_len,
                     new_committed,
                     false,
+                    FeatureAction::None,
                 )?
                 .dispatches;
             let seq = self
@@ -1137,6 +1398,45 @@ impl MetalBackend {
         Ok((chain, dispatches))
     }
 
+    fn apply_feature_action(
+        &mut self,
+        command: &metal::CommandBufferRef,
+        state: StateId,
+        chunk_start: usize,
+        chunk_len: usize,
+        feature_action: FeatureAction,
+    ) -> Result<()> {
+        let Some(feat_id) = self.executor.graph.features else {
+            return Ok(());
+        };
+        let feat_slot = self.executor.backend.slots[&feat_id];
+        let gpu = &self.executor.device;
+        let backend = &mut self.executor.backend;
+        let Some(draft) = backend.block_draft.as_mut() else {
+            return Ok(());
+        };
+        let feat_buf = &backend.scratch[feat_slot];
+        match feature_action {
+            FeatureAction::Ingest => draft.encode_ingest(
+                gpu,
+                command,
+                &backend.dummy,
+                state,
+                feat_buf,
+                (chunk_start, chunk_len),
+            ),
+            FeatureAction::CopyVerified => {
+                let elems = chunk_len.min(draft.block_size()) * draft.hidden_size();
+                MetalDevice::copy_range(command, feat_buf, 0, draft.verified_features(), 0, elems)
+            }
+            FeatureAction::None => Ok(()),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Coordinates target pass execution, head readout, and optional draft feature ingestion"
+    )]
     fn run_target_raw(
         &mut self,
         program: &ExecutionProgram,
@@ -1145,6 +1445,7 @@ impl MetalBackend {
         start: usize,
         end: usize,
         all_heads: bool,
+        feature_action: FeatureAction,
     ) -> Result<RawTargetOutput> {
         let hidden_width = self.executor.model.embedding_width();
         let vocab_size = self.executor.model.vocab_size;
@@ -1154,8 +1455,16 @@ impl MetalBackend {
             .hidden
             .ok_or_else(|| Error::invariant("target hidden output missing"))?;
         let logits_id = self.executor.graph.logits;
-        let total = end - start;
-        let mut hidden_rows = Vec::with_capacity(total);
+        let read_hidden = self.executor.backend.mtp.is_some()
+            || matches!(
+                task.tokens.readout(),
+                OutputReadout::Full | OutputReadout::Pooled(_)
+            );
+        let mut hidden_rows = if read_hidden {
+            Vec::with_capacity(end - start)
+        } else {
+            Vec::new()
+        };
         let mut logit_rows = Vec::new();
         let mut dispatches = 0usize;
         let mut position = start;
@@ -1163,7 +1472,13 @@ impl MetalBackend {
             let chunk = if all_heads {
                 position..end
             } else {
-                self.next_chunk(position, end)
+                let mut next = self.next_chunk(position, end);
+                if feature_action == FeatureAction::Ingest
+                    && let Some(draft) = self.executor.backend.block_draft.as_deref()
+                {
+                    next.end = next.end.min(next.start + draft.ingest_capacity());
+                }
+                next
             };
             let chunk_len = chunk.len();
             let command = self.executor.device.queue.new_command_buffer().to_owned();
@@ -1185,6 +1500,13 @@ impl MetalBackend {
             } else {
                 self.encode_pass(&command, program, step, &[run])?
             };
+            self.apply_feature_action(
+                &command,
+                task.state,
+                chunk.start,
+                chunk_len,
+                feature_action,
+            )?;
             command.commit();
             command.wait_until_completed();
             if command.status() == metal::MTLCommandBufferStatus::Error {
@@ -1193,10 +1515,10 @@ impl MetalBackend {
                     "Metal speculative target command buffer failed",
                 ));
             }
-            let h_buf = &self.executor.backend.scratch[self.executor.backend.slots[&hidden_id]];
-            let flat_h = read_f32(h_buf, chunk_len * hidden_width)?;
-            for row in flat_h.chunks_exact(hidden_width) {
-                hidden_rows.push(row.to_vec());
+            if read_hidden {
+                let h_buf = &self.executor.backend.scratch[self.executor.backend.slots[&hidden_id]];
+                let flat_h = read_f32(h_buf, chunk_len * hidden_width)?;
+                hidden_rows.extend(flat_h.chunks_exact(hidden_width).map(<[f32]>::to_vec));
             }
             if let Some(lid) = logits_id
                 && (all_heads || chunk.end == end)
@@ -1204,9 +1526,7 @@ impl MetalBackend {
                 let l_buf = &self.executor.backend.scratch[self.executor.backend.slots[&lid]];
                 let rows = if all_heads { chunk_len } else { 1 };
                 let flat_l = read_f32(l_buf, rows * vocab_size)?;
-                for row in flat_l.chunks_exact(vocab_size) {
-                    logit_rows.push(row.to_vec());
-                }
+                logit_rows.extend(flat_l.chunks_exact(vocab_size).map(<[f32]>::to_vec));
             }
             position = chunk.end;
         }
