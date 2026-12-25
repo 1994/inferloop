@@ -11,6 +11,7 @@ use crate::kernel_source::vocoder::VocoderLaunchers;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::buffer::{Bf16, Buffer};
 use std::mem::take;
+use std::path::Path;
 use std::time::Instant;
 
 /// Default maximum chunk length (in codec frames) supported by reusable scratch buffers.
@@ -85,6 +86,16 @@ struct LinearShape {
 }
 
 impl CudaVocoder {
+    /// Open a CUDA device and load a streaming vocoder directly from a safetensors directory.
+    ///
+    /// # Errors
+    /// Returns an error if device opening, config parsing, safetensors reading, or upload fails.
+    pub fn open_dir(device_index: usize, dir: &Path) -> Result<Self> {
+        let device = CudaDevice::new(device_index)?;
+        let (config, weights) = super::load_safetensors_dir(dir)?;
+        Self::load(device, config, &weights)
+    }
+
     /// Load vocoder weights onto `device` from an in-memory safetensors map.
     ///
     /// # Errors

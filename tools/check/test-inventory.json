@@ -171,7 +171,7 @@
     "service/cli": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 57,
+      "src_near": 59,
       "tests": 3
     },
     "service/frontdoor": {
@@ -190,7 +190,7 @@
       "benches": 0,
       "src_inline": 0,
       "src_near": 0,
-      "tests": 12
+      "tests": 14
     },
     "service/spi": {
       "benches": 0,
@@ -301,11 +301,11 @@
     }
   ],
   "totals": {
-    "all": 2373,
+    "all": 2377,
     "benches": 0,
-    "src": 1776,
+    "src": 1778,
     "src_inline": 0,
-    "src_near": 1776,
-    "tests": 597
+    "src_near": 1778,
+    "tests": 599
   }
 }

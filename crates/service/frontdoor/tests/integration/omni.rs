@@ -636,58 +636,27 @@ async fn slow_reader_backpressure_isolates_to_its_own_session() -> Result<()> {
         }
     });
 
-    send_client_event(
-        &mut ok_ws,
-        &ClientEvent::InputText {
-            text: "healthy".to_owned(),
-        },
-    )
-    .await?;
-    assert_eq!(
-        recv_server_event(&mut ok_ws).await?,
-        ServerEvent::ResponseStarted { reply_id: 1 }
-    );
-    let ok_req = wait_for_op(&ok_sh, |ops| match ops.first() {
-        Some(RecordedOp::Generate { request_id, .. }) => Some(*request_id),
-        _ => None,
-    })
-    .await?;
-    ok_sh
-        .tx
-        .send(EngineEvent::TranscriptDelta {
-            request_id: ok_req,
-            token_id: 3,
-            text: "good".to_owned(),
-        })
-        .await
-        .unwrap();
-    ok_sh
-        .tx
-        .send(EngineEvent::TurnFinished {
-            request_id: ok_req,
-            reason: FinishReason::Completed,
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        recv_server_event(&mut ok_ws).await?,
-        ServerEvent::TranscriptDelta {
-            reply_id: 1,
-            delta: "good".to_owned(),
-        }
-    );
-    assert_eq!(
-        recv_server_event(&mut ok_ws).await?,
-        ServerEvent::ResponseDone {
-            reply_id: 1,
-            reason: ResponseDoneReason::Completed,
-        }
+    assert_healthy_turn_completes(&mut ok_ws, &ok_sh).await?;
+
+    // Slow reader must NOT be disconnected while backpressured; verify no ClientDisconnected cancel arrived.
+    let ops = slow_sh.ops.lock().unwrap().clone();
+    assert!(
+        ops.iter().all(|op| !matches!(
+            op,
+            RecordedOp::Cancel {
+                source: CancelSource::ClientDisconnected,
+                ..
+            }
+        )),
+        "slow reader was unexpectedly disconnected under backpressure: {ops:?}"
     );
 
+    // Control path (response.cancel) remains immediately serviceable under credit backpressure.
+    send_client_event(&mut slow_ws, &ClientEvent::ResponseCancel).await?;
     wait_for_op(&slow_sh, |ops| {
         ops.iter().find_map(|op| match op {
             RecordedOp::Cancel { request_id, source }
-                if *request_id == slow_req && *source == CancelSource::ClientDisconnected =>
+                if *request_id == slow_req && *source == CancelSource::Requested =>
             {
                 Some(())
             }
@@ -700,5 +669,60 @@ async fn slow_reader_backpressure_isolates_to_its_own_session() -> Result<()> {
     drop(slow_ws);
     server_task.abort();
     handle.shutdown().await?;
+    Ok(())
+}
+
+async fn assert_healthy_turn_completes<S>(ok_ws: &mut S, ok_sh: &SessionHandle) -> Result<()>
+where
+    S: StreamExt<Item = StdResult<WsMessage, WsError>> + SinkExt<WsMessage> + Unpin,
+    S::Error: ToString,
+{
+    send_client_event(
+        ok_ws,
+        &ClientEvent::InputText {
+            text: "healthy".to_owned(),
+        },
+    )
+    .await?;
+    assert_eq!(
+        recv_server_event(ok_ws).await?,
+        ServerEvent::ResponseStarted { reply_id: 1 }
+    );
+    let ok_req = wait_for_op(ok_sh, |ops| match ops.first() {
+        Some(RecordedOp::Generate { request_id, .. }) => Some(*request_id),
+        _ => None,
+    })
+    .await?;
+    ok_sh
+        .tx
+        .send(EngineEvent::TranscriptDelta {
+            request_id: ok_req,
+            token_id: 3,
+            text: "good".to_owned(),
+        })
+        .await
+        .map_err(|e| Error::invariant(e.to_string()))?;
+    ok_sh
+        .tx
+        .send(EngineEvent::TurnFinished {
+            request_id: ok_req,
+            reason: FinishReason::Completed,
+        })
+        .await
+        .map_err(|e| Error::invariant(e.to_string()))?;
+    assert_eq!(
+        recv_server_event(ok_ws).await?,
+        ServerEvent::TranscriptDelta {
+            reply_id: 1,
+            delta: "good".to_owned(),
+        }
+    );
+    assert_eq!(
+        recv_server_event(ok_ws).await?,
+        ServerEvent::ResponseDone {
+            reply_id: 1,
+            reason: ResponseDoneReason::Completed,
+        }
+    );
     Ok(())
 }

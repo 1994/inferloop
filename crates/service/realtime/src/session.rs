@@ -14,14 +14,19 @@ use std::sync::Arc;
 use tracing::{debug, info, warn};
 
 /// Narrow engine interface driven by [`RealtimeSession`].
+///
+/// Every method is called synchronously from the async session driver loop, so implementations
+/// **must** be non-blocking command enqueues and must never wait on device work, I/O, or channel
+/// capacity.
 pub trait SessionEngine {
-    /// Allocate a fresh monotonic request identifier.
+    /// Allocate a fresh monotonic request identifier without blocking.
     ///
     /// # Errors
     /// Returns an invariant error if request identities are exhausted.
     fn allocate_request_id(&mut self) -> Result<RequestId>;
 
-    /// Submit a prefill-only `Workload::Extend` request over complete 8 s audio windows.
+    /// Enqueue a prefill-only `Workload::Extend` request over complete 8 s audio windows without
+    /// blocking.
     ///
     /// # Errors
     /// Returns a scheduling, capacity, or lifecycle error if the engine rejects submission.
@@ -31,7 +36,8 @@ pub trait SessionEngine {
         snapshot: ConversationSnapshot,
     ) -> Result<()>;
 
-    /// Submit an assistant `Generate` turn producing interleaved text tokens and audio frames.
+    /// Enqueue an assistant `Generate` turn producing interleaved text tokens and audio frames
+    /// without blocking.
     ///
     /// # Errors
     /// Returns a scheduling, capacity, or lifecycle error if the engine rejects submission.
@@ -44,7 +50,8 @@ pub trait SessionEngine {
         generation: &GenerationOptions,
     ) -> Result<()>;
 
-    /// Cancel an active or queued `Extend` / `Generate` request.
+    /// Enqueue cancellation for an active or queued `Extend` / `Generate` request without
+    /// blocking.
     ///
     /// # Errors
     /// Returns an error if the cancellation command could not be delivered.
@@ -126,7 +133,7 @@ pub struct RealtimeSession {
     vad_events: Vec<VadEvent>,
     history: ConversationLog,
     next_reply_id: ReplyId,
-    in_flight_extend: Option<RequestId>,
+    in_flight_extends: Vec<RequestId>,
     pending_windows: Vec<Arc<[i16]>>,
     tail_samples: Vec<i16>,
     uncommitted_samples: usize,
@@ -157,7 +164,7 @@ impl RealtimeSession {
             vad_events: Vec::new(),
             history: ConversationLog::default(),
             next_reply_id: ReplyId::ONE,
-            in_flight_extend: None,
+            in_flight_extends: Vec::new(),
             pending_windows: Vec::new(),
             tail_samples: Vec::new(),
             uncommitted_samples: 0,
@@ -258,9 +265,7 @@ impl RealtimeSession {
         effects.clear();
         match event {
             EngineEvent::ExtendFinished { request_id } => {
-                if self.in_flight_extend == Some(request_id) {
-                    self.in_flight_extend = None;
-                }
+                self.in_flight_extends.retain(|id| *id != request_id);
             }
             EngineEvent::TranscriptDelta {
                 request_id,
@@ -276,7 +281,7 @@ impl RealtimeSession {
             EngineEvent::Error {
                 request_id,
                 message,
-            } => self.handle_engine_error(request_id, message, effects),
+            } => self.handle_engine_error(request_id, message, engine, effects)?,
         }
         Ok(())
     }
@@ -286,7 +291,7 @@ impl RealtimeSession {
     /// # Errors
     /// Propagates engine cancellation delivery failures.
     pub fn on_disconnect(&mut self, engine: &mut impl SessionEngine) -> Result<()> {
-        if let Some(extend_id) = self.in_flight_extend.take() {
+        for extend_id in take(&mut self.in_flight_extends) {
             engine.cancel(extend_id, CancelSource::ClientDisconnected)?;
         }
         match self.state {
@@ -428,15 +433,13 @@ impl RealtimeSession {
         if self.pending_windows.is_empty() {
             return Ok(());
         }
-        if let Some(prev_extend) = self.in_flight_extend.take() {
-            engine.cancel(prev_extend, CancelSource::Requested)?;
-        }
+        // Let earlier in-flight Extend requests complete so runtime prefix convergence reuses them.
         let request_id = engine.allocate_request_id()?;
         let snapshot = self
             .history
             .snapshot_with_audio_windows(&self.pending_windows);
         engine.submit_extend(request_id, snapshot)?;
-        self.in_flight_extend = Some(request_id);
+        self.in_flight_extends.push(request_id);
         debug!(
             session = %self.session_id,
             request_id = request_id.get(),
@@ -550,7 +553,6 @@ impl RealtimeSession {
             );
             return Ok(());
         }
-        self.cancel_in_flight_extend(engine)?;
         self.clear_uncommitted_audio();
         self.vad.reset();
         self.speech_active = false;
@@ -700,12 +702,17 @@ impl RealtimeSession {
         &mut self,
         request_id: RequestId,
         message: String,
+        engine: &mut impl SessionEngine,
         effects: &mut SessionEffects,
-    ) {
-        if self.in_flight_extend == Some(request_id) {
-            self.in_flight_extend = None;
+    ) -> Result<()> {
+        if let Some(pos) = self
+            .in_flight_extends
+            .iter()
+            .position(|id| *id == request_id)
+        {
+            self.in_flight_extends.swap_remove(pos);
             push_error(effects, ErrorCode::Backend, message);
-            return;
+            return Ok(());
         }
         let matches_active = matches!(
             self.state,
@@ -714,7 +721,7 @@ impl RealtimeSession {
                 if id == request_id
         );
         if !matches_active {
-            return;
+            return Ok(());
         }
         if let Some(active) = self.active_reply.take() {
             push_error(effects, ErrorCode::Backend, message);
@@ -724,7 +731,12 @@ impl RealtimeSession {
             });
         }
         self.state = SessionState::Listening;
-        self.pending_commit_after_interrupt = false;
+        if take(&mut self.pending_commit_after_interrupt) && self.uncommitted_samples > 0 {
+            self.commit_audio_turn(engine, effects)?;
+        } else if !self.pending_windows.is_empty() {
+            self.submit_extend_windows(engine)?;
+        }
+        Ok(())
     }
 
     fn commit_audio_turn(
@@ -740,7 +752,6 @@ impl RealtimeSession {
         if segments.is_empty() {
             return Ok(());
         }
-        self.cancel_in_flight_extend(engine)?;
         self.history.commit_user_audio(segments);
         self.start_generate(engine, effects)
     }
@@ -776,13 +787,6 @@ impl RealtimeSession {
         effects.events.push(ServerEvent::ResponseStarted {
             reply_id: reply_id.get(),
         });
-        Ok(())
-    }
-
-    fn cancel_in_flight_extend(&mut self, engine: &mut impl SessionEngine) -> Result<()> {
-        if let Some(extend_id) = self.in_flight_extend.take() {
-            engine.cancel(extend_id, CancelSource::Requested)?;
-        }
         Ok(())
     }
 
