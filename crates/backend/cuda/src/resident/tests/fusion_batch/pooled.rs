@@ -10,9 +10,9 @@ use infer_core::{Error, ModelId, Result};
 use infer_model_providers::default_registry;
 use std::env::var;
 
-/// Relative L2 distance the batched fusion may put between its results and the row reference:
-/// it rounds the projection input to BF16, which the reference does not.
-const TOLERANCE: f64 = 0.03;
+/// How much farther from the row reference the batched fusion may land than the row reference
+/// itself lands when its hidden input is rounded to BF16, which is the rounding batching adds.
+const TOLERANCE: f64 = 1.5;
 
 #[test]
 #[ignore = "cuda-model: requires CUDA and INFER_TEST_MODEL; run release inside safe-run"]
@@ -121,20 +121,27 @@ fn compare_pool(loaded: &LoadedModel, width: usize) -> Result<()> {
             .collect();
         let rounded: Vec<_> = rounded.iter().map(Vec::as_slice).collect();
         let floor = noisy.run_external_readout(loaded.device(), &lanes, &rounded, read_logits)?;
-        for ((a, _), (b, _)) in floor.iter().zip(&expected) {
-            close(a, b, "floor");
-        }
         assert_eq!(actual.len(), expected.len());
-        for ((a_hidden, a_logits), (b_hidden, b_logits)) in actual.iter().zip(&expected) {
-            close(a_hidden, b_hidden, "hidden");
-            close(a_logits, b_logits, "logits");
+        for ((actual, floor), expected) in actual.iter().zip(&floor).zip(&expected) {
+            for (actual, floor, expected) in [
+                (&actual.0, &floor.0, &expected.0),
+                (&actual.1, &floor.1, &expected.1),
+            ] {
+                let (batched, rounded) = (distance(actual, expected), distance(floor, expected));
+                assert!(
+                    batched <= TOLERANCE * rounded,
+                    "width {width} round {round}: {batched} against {rounded}"
+                );
+            }
         }
         assert_eq!(candidate.cursors(), reference.cursors());
     }
     Ok(())
 }
 
-fn close(actual: &[f32], expected: &[f32], what: &str) {
+/// Relative L2 distance of `actual` from `expected`; zero for the empty rows of a pass that read
+/// no logits.
+fn distance(actual: &[f32], expected: &[f32]) -> f64 {
     assert_eq!(actual.len(), expected.len());
     let norm = |values: &mut dyn Iterator<Item = f32>| {
         values
@@ -142,8 +149,6 @@ fn close(actual: &[f32], expected: &[f32], what: &str) {
             .sum::<f64>()
             .sqrt()
     };
-    let distance = norm(&mut actual.iter().zip(expected).map(|(a, b)| a - b))
-        / norm(&mut expected.iter().copied()).max(f64::MIN_POSITIVE);
-    println!("{what}: relative distance {distance}");
-    assert!(distance <= 100.0 * TOLERANCE);
+    norm(&mut actual.iter().zip(expected).map(|(a, b)| a - b))
+        / norm(&mut expected.iter().copied()).max(f64::MIN_POSITIVE)
 }
