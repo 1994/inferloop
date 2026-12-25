@@ -246,24 +246,8 @@ fn slot_batched_cuda_graph_matches_eager_single_slot() -> Result<()> {
     let mut exp_b = Vec::with_capacity(FRAMES);
     for f in 0..FRAMES {
         let f_u64 = u64::try_from(f).unwrap();
-        let samp_a = FrameSampling {
-            greedy: true,
-            code0_temperature: 0.0,
-            code0_top_k: 0,
-            code0_top_p: 1.0,
-            code0_rep_penalty: 1.05,
-            suppress_tail: SUPPRESS_TAIL,
-            eos_id: EOS_ID,
-            pred_temperature: 0.0,
-            pred_top_k: 0,
-            pred_top_p: 1.0,
-            request_id_base: REQ_A,
-            frame_idx: f_u64,
-        };
-        let samp_b = FrameSampling {
-            request_id_base: REQ_B,
-            ..samp_a
-        };
+        let samp_a = greedy_slot_sampling(SUPPRESS_TAIL, EOS_ID, REQ_A, f_u64);
+        let samp_b = greedy_slot_sampling(SUPPRESS_TAIL, EOS_ID, REQ_B, f_u64);
         let (ca, _) = talker.step_frame_batched(&mut ref_a, 1, &trail_a, samp_a, false)?;
         let (cb, _) = talker.step_frame_batched(&mut ref_b, 1, &trail_b, samp_b, false)?;
         exp_a.push(ca);
@@ -271,20 +255,7 @@ fn slot_batched_cuda_graph_matches_eager_single_slot() -> Result<()> {
     }
 
     let mut slot_state = talker.new_state(2, 16, 64)?;
-    let base_sampling = FrameSampling {
-        greedy: true,
-        code0_temperature: 0.0,
-        code0_top_k: 0,
-        code0_top_p: 1.0,
-        code0_rep_penalty: 1.05,
-        suppress_tail: SUPPRESS_TAIL,
-        eos_id: EOS_ID,
-        pred_temperature: 0.0,
-        pred_top_k: 0,
-        pred_top_p: 1.0,
-        request_id_base: 0,
-        frame_idx: 0,
-    };
+    let base_sampling = greedy_slot_sampling(SUPPRESS_TAIL, EOS_ID, 0, 0);
     talker.warm_step_graphs(&mut slot_state, &[1, 2], base_sampling)?;
     talker.prefill_slot(&mut slot_state, 0, &prefill_a, &pos_a)?;
     talker.prefill_slot(&mut slot_state, 1, &prefill_b, &pos_b)?;
@@ -316,4 +287,26 @@ fn slot_batched_cuda_graph_matches_eager_single_slot() -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn greedy_slot_sampling(
+    suppress_tail: usize,
+    eos_id: u32,
+    request_id_base: u64,
+    frame_idx: u64,
+) -> FrameSampling {
+    FrameSampling {
+        greedy: true,
+        code0_temperature: 0.0,
+        code0_top_k: 0,
+        code0_top_p: 1.0,
+        code0_rep_penalty: 1.05,
+        suppress_tail,
+        eos_id,
+        pred_temperature: 0.0,
+        pred_top_k: 0,
+        pred_top_p: 1.0,
+        request_id_base,
+        frame_idx,
+    }
 }

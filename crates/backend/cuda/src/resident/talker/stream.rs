@@ -23,7 +23,7 @@ use std::path::Path;
 pub(super) const MROPE_AXES: usize = 3;
 /// Maximum codec-0 history length tracked for device repetition penalty.
 const MAX_HISTORY_LEN: usize = 4096;
-/// Pinned host staging ring depth for asynchronous HtoD transfers.
+/// Pinned host staging ring depth for asynchronous `HtoD` transfers.
 const STAGING_DEPTH: usize = 2;
 
 /// Sampling policy passed to [`CudaTalker::step_frame_batched`].
@@ -249,21 +249,7 @@ impl CudaTalker {
         let max_bf16 = (rows_cap * h.max(q_max).max(inter_max).max(c.thinker_hidden_size)).max(1);
         let zf = |n: usize| rt.zeros::<f32>(n.max(1)).map_err(device_error);
         let zu = |n: usize| rt.zeros::<u32>(n.max(1)).map_err(device_error);
-        let mut cp_init_vec = Vec::with_capacity(max_batch * 2 * MROPE_AXES);
-        for _ in 0..max_batch {
-            cp_init_vec.extend_from_slice(&[0, 0, 0, 1, 1, 1]);
-        }
-        let step_groups = c.num_code_groups.saturating_sub(2);
-        let mut cp_steps_vec = Vec::with_capacity((step_groups * max_batch * MROPE_AXES).max(1));
-        for g in 1..c.num_code_groups.saturating_sub(1) {
-            let p = to_u32(g + 1)?;
-            for _ in 0..max_batch {
-                cp_steps_vec.extend_from_slice(&[p, p, p]);
-            }
-        }
-        if cp_steps_vec.is_empty() {
-            cp_steps_vec.push(0);
-        }
+        let (cp_init_vec, cp_steps_vec) = build_cp_positions(max_batch, c.num_code_groups)?;
         let resize_in = c.thinker_hidden_size;
         let resize_inter = c.intermediate_size;
         let meta_elems = STEP_META_ARRAYS * max_batch;
@@ -1396,4 +1382,23 @@ pub(super) fn slice_u32_off(
     len: usize,
 ) -> Result<Buffer<'_, u32>> {
     alloc.operand().slice(off..off + len).map_err(device_error)
+}
+
+fn build_cp_positions(max_batch: usize, num_code_groups: usize) -> Result<(Vec<u32>, Vec<u32>)> {
+    let mut cp_init_vec = Vec::with_capacity(max_batch * 2 * MROPE_AXES);
+    for _ in 0..max_batch {
+        cp_init_vec.extend_from_slice(&[0, 0, 0, 1, 1, 1]);
+    }
+    let step_groups = num_code_groups.saturating_sub(2);
+    let mut cp_steps_vec = Vec::with_capacity((step_groups * max_batch * MROPE_AXES).max(1));
+    for g in 1..num_code_groups.saturating_sub(1) {
+        let p = to_u32(g + 1)?;
+        for _ in 0..max_batch {
+            cp_steps_vec.extend_from_slice(&[p, p, p]);
+        }
+    }
+    if cp_steps_vec.is_empty() {
+        cp_steps_vec.push(0);
+    }
+    Ok((cp_init_vec, cp_steps_vec))
 }

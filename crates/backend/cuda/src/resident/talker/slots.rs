@@ -420,8 +420,8 @@ impl CudaTalker {
                 continue;
             }
             meta.fill(0);
-            for b in 0..tier {
-                meta[b] = to_u32(b)?;
+            for (b, slot) in meta.iter_mut().enumerate().take(tier) {
+                *slot = to_u32(b)?;
             }
             let trailing = vec![0.0_f32; tier * h];
             let meta_dst = slice_u32(&state.step_meta_u32, STEP_META_ARRAYS * state.max_batch)?;
@@ -535,9 +535,7 @@ impl CudaTalker {
         sampling: FrameSampling,
     ) -> Result<()> {
         let stream = self.device.tile().stream_id();
-        let c = &self.config;
-        let h = c.hidden_size;
-        let groups = c.num_code_groups;
+        let h = self.config.hidden_size;
         let stride = state.max_batch;
         let slot_ids = slice_u32_off(&state.step_meta_u32, META_SLOT_ID * stride, batch)?;
         let slot_past_pos = slice_u32_off(&state.step_meta_u32, META_PAST_POS * stride, batch)?;
@@ -547,6 +545,79 @@ impl CudaTalker {
         let frame_lo = slice_u32_off(&state.step_meta_u32, META_FRAME_LO * stride, batch)?;
         let frame_hi = slice_u32_off(&state.step_meta_u32, META_FRAME_HI * stride, batch)?;
 
+        self.gather_and_sample_code0_slots(
+            state,
+            stream,
+            batch,
+            sampling,
+            slot_ids,
+            slot_hist_lens,
+            req_lo,
+            req_hi,
+            frame_lo,
+            frame_hi,
+        )?;
+        self.run_cp_forward_devpos(
+            state,
+            stream,
+            batch,
+            2,
+            0,
+            &state.cp_in_buf,
+            0,
+            &state.cp_pos_init,
+            0,
+        )?;
+        self.predict_residual_groups_slots(
+            state,
+            stream,
+            batch,
+            sampling,
+            slot_ids,
+            slot_hist_lens,
+            req_lo,
+            req_hi,
+            frame_lo,
+            frame_hi,
+        )?;
+        self.v_ops.add_in_place(
+            stream,
+            slice_f32(&state.emb_sum_buf, batch * h)?,
+            slice_f32(&state.trailing_buf, batch * h)?,
+            batch * h,
+        )?;
+        self.t_ops.copy_last_row(
+            stream,
+            slice_f32(&state.emb_sum_buf, batch * h)?,
+            slice_f32(&state.act_a, batch * h)?,
+            1,
+            batch,
+            h,
+        )?;
+        self.run_talker_decode_slots(state, stream, batch, slot_ids, slot_past_pos)?;
+        self.scatter_step_outputs_slots(state, stream, batch, slot_ids)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Disjoint device metadata buffer slices for CUDA graph capture"
+    )]
+    fn gather_and_sample_code0_slots(
+        &self,
+        state: &CudaTalkerState,
+        stream: usize,
+        batch: usize,
+        sampling: FrameSampling,
+        slot_ids: Buffer<'_, u32>,
+        slot_hist_lens: Buffer<'_, u32>,
+        req_lo: Buffer<'_, u32>,
+        req_hi: Buffer<'_, u32>,
+        frame_lo: Buffer<'_, u32>,
+        frame_hi: Buffer<'_, u32>,
+    ) -> Result<()> {
+        let c = &self.config;
+        let h = c.hidden_size;
+        let stride = state.max_batch;
         self.t_ops.gather_rows(
             stream,
             slice_f32(&state.slot_last_h, stride * h)?,
@@ -563,7 +634,6 @@ impl CudaTalker {
             batch,
             c.vocab_size,
         )?;
-
         let code0_slice = slice_u32(&state.codes_out_buf, batch)?;
         self.t_ops.sample_code_slots(
             stream,
@@ -615,46 +685,19 @@ impl CudaTalker {
             slice_f32(&state.cp_in_buf, batch * 2 * h)?,
             batch,
             h,
-        )?;
-        self.run_cp_forward_devpos(
-            state,
-            stream,
-            batch,
-            2,
-            0,
-            &state.cp_in_buf,
-            0,
-            &state.cp_pos_init,
-            0,
-        )?;
-        self.predict_residual_groups_slots(
-            state,
-            stream,
-            batch,
-            sampling,
-            slot_ids,
-            slot_hist_lens,
-            req_lo,
-            req_hi,
-            frame_lo,
-            frame_hi,
-        )?;
+        )
+    }
 
-        self.v_ops.add_in_place(
-            stream,
-            slice_f32(&state.emb_sum_buf, batch * h)?,
-            slice_f32(&state.trailing_buf, batch * h)?,
-            batch * h,
-        )?;
-        self.t_ops.copy_last_row(
-            stream,
-            slice_f32(&state.emb_sum_buf, batch * h)?,
-            slice_f32(&state.act_a, batch * h)?,
-            1,
-            batch,
-            h,
-        )?;
-        self.run_talker_decode_slots(state, stream, batch, slot_ids, slot_past_pos)?;
+    fn scatter_step_outputs_slots(
+        &self,
+        state: &CudaTalkerState,
+        stream: usize,
+        batch: usize,
+        slot_ids: Buffer<'_, u32>,
+    ) -> Result<()> {
+        let c = &self.config;
+        let h = c.hidden_size;
+        let stride = state.max_batch;
         self.t_ops.scatter_rows(
             stream,
             slice_f32(&state.last_h_buf, batch * h)?,
@@ -670,9 +713,7 @@ impl CudaTalker {
             slice_f32(&state.slot_logits, stride * c.vocab_size)?,
             batch,
             c.vocab_size,
-        )?;
-        let _ = groups;
-        Ok(())
+        )
     }
 
     #[expect(
@@ -847,6 +888,77 @@ impl CudaTalker {
         pos_dev: &Allocation<u32>,
         pos_base_off: usize,
     ) -> Result<()> {
+        self.run_cp_qkv_devpos(
+            state,
+            stream,
+            lw,
+            layer,
+            batch,
+            rows_per_seq,
+            cp_past_pos,
+            pos_dev,
+            pos_base_off,
+        )?;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "Head dimensions are at most 128, exact in F32"
+        )]
+        let scale = (cp.head_dim as f32).sqrt().recip();
+        self.t_ops.gqa_attn(
+            stream,
+            slice_f32(&state.q_buf, rows * q_w)?,
+            state.cp_k_cache[layer].operand(),
+            state.cp_v_cache[layer].operand(),
+            slice_f32(&state.act_c, rows * q_w)?,
+            GqaAttnParams {
+                batch,
+                rows_per_seq,
+                past_pos: cp_past_pos,
+                q_heads: cp.query_heads,
+                kv_heads: cp.kv_heads,
+                head_dim: cp.head_dim,
+                max_seq: state.cp_max_seq,
+                scale,
+            },
+        )?;
+        self.run_linear(
+            stream,
+            &state.act_c,
+            &lw.o_proj,
+            None,
+            &state.act_b,
+            &state.bf16_act,
+            GemmShape {
+                rows,
+                inputs: q_w,
+                outputs: h,
+            },
+        )?;
+        self.v_ops.add_in_place(
+            stream,
+            slice_f32(&state.act_a, rows * h)?,
+            slice_f32(&state.act_b, rows * h)?,
+            rows * h,
+        )?;
+        self.run_cp_mlp(state, stream, lw, rows)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Explicit code predictor QKV operands for CUDA graph capture"
+    )]
+    fn run_cp_qkv_devpos(
+        &self,
+        state: &CudaTalkerState,
+        stream: usize,
+        lw: &CpLayerWeights,
+        layer: usize,
+        batch: usize,
+        rows_per_seq: usize,
+        cp_past_pos: usize,
+        pos_dev: &Allocation<u32>,
+        pos_base_off: usize,
+    ) -> Result<()> {
         let cp = &self.config.code_predictor;
         let h = cp.hidden_size;
         let rows = batch * rows_per_seq;
@@ -916,48 +1028,7 @@ impl CudaTalker {
                 },
             )?;
         }
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "Head dimensions are at most 128, exact in F32"
-        )]
-        let scale = (cp.head_dim as f32).sqrt().recip();
-        self.t_ops.gqa_attn(
-            stream,
-            slice_f32(&state.q_buf, rows * q_w)?,
-            state.cp_k_cache[layer].operand(),
-            state.cp_v_cache[layer].operand(),
-            slice_f32(&state.act_c, rows * q_w)?,
-            GqaAttnParams {
-                batch,
-                rows_per_seq,
-                past_pos: cp_past_pos,
-                q_heads: cp.query_heads,
-                kv_heads: cp.kv_heads,
-                head_dim: cp.head_dim,
-                max_seq: state.cp_max_seq,
-                scale,
-            },
-        )?;
-        self.run_linear(
-            stream,
-            &state.act_c,
-            &lw.o_proj,
-            None,
-            &state.act_b,
-            &state.bf16_act,
-            GemmShape {
-                rows,
-                inputs: q_w,
-                outputs: h,
-            },
-        )?;
-        self.v_ops.add_in_place(
-            stream,
-            slice_f32(&state.act_a, rows * h)?,
-            slice_f32(&state.act_b, rows * h)?,
-            rows * h,
-        )?;
-        self.run_cp_mlp(state, stream, lw, rows)
+        Ok(())
     }
 
     fn run_talker_decode_slots(
