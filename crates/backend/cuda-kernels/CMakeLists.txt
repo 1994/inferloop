@@ -430,6 +430,7 @@ infer_add_fatbin(NAME projection-fp8 SOURCE "projection-ops/projection_fp8.cu" M
 infer_add_fatbin(NAME projection-fp4 SOURCE "projection-ops/projection_fp4.cu" MIN_SM 80 FP_MODE PROD SM90_PTX)
 infer_add_fatbin(NAME encoder-ops SOURCE "encoder-ops/encoder_ops.cu" MIN_SM 80 FP_MODE PROD)
 infer_add_fatbin(NAME vocoder-ops SOURCE "vocoder-ops/vocoder_ops.cu" MIN_SM 80 FP_MODE PROD SM90_PTX)
+infer_add_fatbin(NAME talker-ops SOURCE "talker-ops/talker_ops.cu" MIN_SM 80 FP_MODE PROD SM90_PTX)
 
 infer_add_fatbin(NAME image-preprocess SOURCE "image-preprocess/preprocess_batch.cu" MIN_SM 75 FP_MODE STRICT)
 infer_add_fatbin(NAME simt-attention SOURCE "simt-attention/simt_attention.cu" MIN_SM 80 FP_MODE STRICT SM90_PTX)

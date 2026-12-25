@@ -11,6 +11,7 @@ mod image;
 mod image_resize;
 mod multimodal;
 mod prompt;
+pub mod talker;
 mod text;
 mod tool;
 mod video;

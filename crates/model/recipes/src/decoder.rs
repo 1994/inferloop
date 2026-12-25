@@ -48,6 +48,16 @@ impl Builder {
         self.graph.input = Some(input);
         self.finish_encoder(hidden)
     }
+    /// Close a graph that starts from external `input` rows and emits both `hidden` and `logits`.
+    pub(crate) fn finish_body_logits(
+        mut self,
+        input: TensorId,
+        hidden: TensorId,
+        logits: TensorId,
+    ) -> Result<DataflowGraph> {
+        self.graph.input = Some(input);
+        self.finish(hidden, logits)
+    }
     pub(crate) fn tensor(&mut self, shape: Vec<usize>, storage: TensorStorage) -> Result<TensorId> {
         let id = self.ids.allocate()?;
         self.graph.tensors.push(TensorSpec {
@@ -228,7 +238,7 @@ struct DeltaLayout {
 }
 
 impl Builder {
-    fn mixer(
+    pub(crate) fn mixer(
         &mut self,
         norm: TensorId,
         mixer: &Mixer,
@@ -646,7 +656,7 @@ impl Builder {
             model.hidden_size,
         )
     }
-    fn feed_forward(
+    pub(crate) fn feed_forward(
         &mut self,
         x: TensorId,
         prefix: &str,

@@ -15,6 +15,7 @@ mod setup;
 mod speculation;
 mod state;
 mod submission;
+pub mod talker;
 mod timing;
 mod vision;
 pub mod vocoder;
