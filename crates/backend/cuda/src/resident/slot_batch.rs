@@ -4,6 +4,7 @@
 //! through a single graph replay per step.
 mod commit;
 pub(in crate::resident) mod convolution;
+mod external;
 mod lead;
 pub(in crate::resident) mod recurrent;
 pub(in crate::resident) mod replay;
@@ -36,7 +37,6 @@ use super::{
 use crate::constants::F32_BYTES;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::constants::MAX_POOL_SLOTS;
-use crate::constants::MAX_VERIFICATION_WIDTH;
 use crate::device::PinnedUpload;
 #[cfg(test)]
 use crate::device::asynchronous::block_on;
@@ -44,9 +44,10 @@ use crate::device::copy_runs;
 use crate::device::cublaslt::Support;
 use crate::device::{CudaDevice, DeviceProfile, device_error};
 use crate::kernel_source::runtime::Allocation;
+use crate::kernel_source::runtime::Transfers;
 use crate::kernel_source::runtime::bf16;
-use crate::kernel_source::runtime::{Staging, Transfers};
 use crate::loading::kv_block_bytes;
+use external::ExternalRows;
 use infer_core::{Error, ErrorCode, Result, TensorId};
 use infer_cuda_kernels::contract::{Owner, VERIFY_LANES, Width};
 use infer_ir::KvCacheInspection;
@@ -256,22 +257,11 @@ fn build_verify_graphs<'a>(
     Ok((full, graphs, roots))
 }
 
-/// Pinned ring depth per external-hidden lane: one upload per draft or catch-up step,
-/// and a lane's chain between stream barriers never exceeds the maximum verify width.
-const EXTERNAL_UPLOAD_RING: usize = MAX_VERIFICATION_WIDTH + 1;
-
-/// Per-lane external hidden rows and their pinned upload rings.
-type ExternalLanes = (LaneRows, Vec<Option<Staging<f32>>>);
-
-/// Contiguous external hidden rows, whole and as one view per lane.
-type LaneRows = (Allocation<f32>, Vec<Allocation<f32>>);
-
 /// One pool's per-slot recurrent states, KV caches and KV position tables.
 /// The pool's external row, lane rows, pinned staging and fusion workspaces.
 type LaneInputs = (
     Allocation<f32>,
-    LaneRows,
-    Vec<Option<Staging<f32>>>,
+    ExternalRows,
     Vec<Option<program::FusionWorkspace>>,
 );
 type SlotStorage = (SlotStates, Fp8Slots, Tables);
@@ -666,12 +656,7 @@ pub struct SlotPool {
     _external: Allocation<f32>,
     _nvfp4: nvfp4_gemm::Workspace,
     _attention: attention_decode::Workspace,
-    lane_external: Vec<Allocation<f32>>,
-    /// Whether a lane's external hidden row was uploaded at least once.
-    external_uploaded: Vec<bool>,
-    /// Pinned staging feeding `lane_external`, present when decode takes external rows. It is as
-    /// deep as the longest unsynced upload chain (a draft catch-up), so uploads never wait.
-    pinned_external: Vec<Option<Staging<f32>>>,
+    external_rows: ExternalRows,
     _lane_fusion: Vec<Option<program::FusionWorkspace>>,
 }
 
@@ -964,9 +949,9 @@ impl SlotPool {
         weights: &ProgramWeights,
         (width, capacity, vocabulary, verify): (usize, usize, usize, usize),
         (states, fp8, tables): (&mut SlotStates, &mut [NarrowCaches], &Tables),
-        (external, (lane_rows, lane_external), lane_fusion): (
+        (external, external_rows, lane_fusion): (
             &Allocation<f32>,
-            &mut LaneRows,
+            &mut ExternalRows,
             &mut Vec<Option<program::FusionWorkspace>>,
         ),
         (nvfp4, attention, lanes_attention, vendor): (
@@ -990,8 +975,8 @@ impl SlotPool {
                 states: &mut placeholder_states,
                 fp8_states: &mut placeholder_fp8,
                 external,
-                lane_external,
-                lane_external_owner: Some(lane_rows),
+                lane_external: &mut external_rows.lanes,
+                lane_external_owner: Some(&external_rows.memory),
                 media_features: None,
                 lane_fusion,
                 tables: &tables.rows,
@@ -1017,7 +1002,7 @@ impl SlotPool {
             fp8,
             tables,
             external,
-            lane_external,
+            &external_rows.lanes,
             lane_fusion,
             (nvfp4, attention, vendor),
             (width, capacity, vocabulary),
@@ -1065,7 +1050,7 @@ impl SlotPool {
         let base_lanes = if verify >= 2 { width * verify } else { width };
         let sd_geom = self_draft_weights.map(|w| (width, w.tree_budget));
         let lanes = sd_geom.map_or(base_lanes, |(s, b)| base_lanes.max(s * b));
-        let (external, mut lane_rows, pinned_external, mut lane_fusion) =
+        let (external, mut external_rows, mut lane_fusion) =
             Self::lane_inputs(device, weights.fusion.is_some(), lanes, hidden)?;
         let mut attention = Self::pool_attention(
             device,
@@ -1094,7 +1079,7 @@ impl SlotPool {
             weights,
             (width, capacity, vocabulary, verify),
             (&mut states, &mut fp8, &tables),
-            (&external, &mut lane_rows, &mut lane_fusion),
+            (&external, &mut external_rows, &mut lane_fusion),
             (
                 &mut nvfp4,
                 &mut attention,
@@ -1133,9 +1118,7 @@ impl SlotPool {
             _nvfp4: nvfp4,
             _attention: attention,
             _lanes_attention: lanes_attention,
-            lane_external: lane_rows.1,
-            external_uploaded: vec![false; lanes],
-            pinned_external,
+            external_rows,
             _lane_fusion: lane_fusion,
         })
     }
@@ -1184,11 +1167,11 @@ impl SlotPool {
         hidden: usize,
     ) -> Result<LaneInputs> {
         let external = device.runtime().zeros(hidden)?;
-        let (lane_external, pinned_external) = Self::external_lanes(device, fused, lanes, hidden)?;
+        let external_rows = ExternalRows::allocate(device, fused, lanes, hidden)?;
         let lane_fusion = (0..lanes)
             .map(|_| program::FusionWorkspace::allocate(device, hidden, fused))
             .collect::<Result<_>>()?;
-        Ok((external, lane_external, pinned_external, lane_fusion))
+        Ok((external, external_rows, lane_fusion))
     }
 
     /// Allocate each slot's recurrent states and KV cache, checking the running total against
@@ -1263,32 +1246,6 @@ impl SlotPool {
                 memory,
             },
         ))
-    }
-
-    /// Per-lane external hidden rows plus, for an external-hidden pool, their pinned
-    /// upload rings. Uploads enqueue without a sync, so a ring slot must not be rewritten
-    /// while an earlier copy from it could still be in flight; the ring depth outlasts
-    /// the longest unsynced upload chain (a draft catch-up).
-    fn external_lanes(
-        device: &CudaDevice,
-        external_hidden: bool,
-        lanes: usize,
-        hidden: usize,
-    ) -> Result<ExternalLanes> {
-        let runtime = device.runtime();
-        let elements = lanes
-            .checked_mul(hidden)
-            .ok_or_else(|| Error::invalid("external hidden rows overflow"))?;
-        let memory = runtime.zeros(elements)?;
-        let lane_external = memory.rows(lanes)?;
-        let pinned_external = (0..lanes)
-            .map(|_| {
-                external_hidden
-                    .then(|| runtime.staging(hidden, EXTERNAL_UPLOAD_RING))
-                    .transpose()
-            })
-            .collect::<Result<_>>()?;
-        Ok(((memory, lane_external), pinned_external))
     }
 
     /// Order `device`'s stream after any pending auxiliary recurrent commit across every verify
@@ -1683,7 +1640,8 @@ impl SlotPool {
                 .ok_or_else(|| Error::invariant("slot relocation caches"))?;
             self.bind(to, &source, &fp8, rows, device)?;
         }
-        self.move_external(from, to, device)?;
+        let stride = self.external_rows.lanes.len() / self.width();
+        self.external_rows.relocate(device, (from, to, stride))?;
         self.set_slot_cursors(from, 0)?;
         self.set_slot_cursors(to, rows)?;
         Ok(())
@@ -1782,40 +1740,6 @@ impl SlotPool {
             .ok_or_else(|| Error::invariant("slot relocation paging"))?;
         paging.owned.swap(from, to);
         paging.leases.swap(from, to);
-        Ok(())
-    }
-
-    /// Copy the source slot's uploaded external hidden rows and move their pinned staging.
-    fn move_external(&mut self, from: usize, to: usize, device: &CudaDevice) -> Result<()> {
-        let lanes = self.lane_external.len();
-        if lanes == 0
-            || !lanes.is_multiple_of(self.width())
-            || self.external_uploaded.len() != lanes
-            || self.pinned_external.len() != lanes
-        {
-            return Err(Error::invariant("slot relocation external rows"));
-        }
-        let stride = lanes / self.width();
-        let mut copies = Vec::with_capacity(stride);
-        for offset in 0..stride {
-            let (src, dst) = (from * stride + offset, to * stride + offset);
-            if self.external_uploaded[src] {
-                copies.push((src, dst));
-            }
-        }
-        for (src, dst) in copies {
-            let (source, destination) = (
-                buffer(&self.lane_external[src]).map_err(device_error)?,
-                buffer(&self.lane_external[dst]).map_err(device_error)?,
-            );
-            device.enqueue(|transfers| transfers.copy(destination, source))?;
-        }
-        for offset in 0..stride {
-            let (src, dst) = (from * stride + offset, to * stride + offset);
-            self.external_uploaded[dst] = self.external_uploaded[src];
-            self.external_uploaded[src] = false;
-            self.pinned_external.swap(src, dst);
-        }
         Ok(())
     }
 
@@ -2562,7 +2486,7 @@ impl SlotPool {
             .is_some_and(|graph| graph.external_hidden)
             && lanes
                 .iter()
-                .any(|&(slot, ..)| !self.external_uploaded.get(slot).copied().unwrap_or(false))
+                .any(|&(slot, ..)| !self.external_rows.supplied(slot))
         {
             return Err(Error::invalid("draft lane has no external hidden input"));
         }

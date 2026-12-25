@@ -10,6 +10,7 @@ use crate::kernel_source::runtime::Graph;
 use crate::kernel_source::runtime::{Allocation, Pinned, Readback};
 use crate::kernel_source::runtime::{DType, DeviceCopy};
 use infer_core::{Error, ErrorCode, Result};
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 /// Total pinned bytes admitted across one batch of readback copies.
@@ -64,6 +65,34 @@ pub struct Readbacks<T: DType + DeviceCopy = f32> {
     owner: Arc<()>,
 }
 
+/// Neighbouring sources whose destinations are neighbours too, read by one copy: a launch per row
+/// costs more than moving the rows.
+struct Run<'a, T: DType + DeviceCopy> {
+    source: &'a Allocation<T>,
+    range: Range<usize>,
+    destination: &'a Buffer<T>,
+    at: usize,
+}
+
+impl<T: DType + DeviceCopy> Run<'_, T> {
+    fn continues(&self, next: &ReadbackSource<T>, (buffer, at): (&Buffer<T>, usize)) -> bool {
+        self.source.operand().address() == next.source.operand().address()
+            && self.source.len() == next.source.len()
+            && self.range.end == next.skip
+            && Arc::ptr_eq(self.destination, buffer)
+            && self.at + self.range.len() == at
+    }
+
+    fn readback(self) -> Result<Readback<T>> {
+        Readback::new(
+            self.source.clone(),
+            self.range,
+            Arc::clone(self.destination),
+            self.at,
+        )
+    }
+}
+
 impl<T: DType + DeviceCopy> Default for Readbacks<T> {
     fn default() -> Self {
         Self {
@@ -108,6 +137,7 @@ impl<T: DType + DeviceCopy> Readbacks<T> {
     fn copies(&self, sources: &[Option<ReadbackSource<T>>]) -> Result<Copies> {
         let mut copies = Copies::with_capacity(sources.len());
         let mut offset = 0;
+        let mut run: Option<Run<'_, T>> = None;
         for (index, source) in sources.iter().enumerate() {
             if let Some(source) = source {
                 let (buffer, destination_skip) = self.destination(index, offset)?;
@@ -115,14 +145,26 @@ impl<T: DType + DeviceCopy> Readbacks<T> {
                     .skip
                     .checked_add(source.len)
                     .ok_or_else(|| Error::invalid("pinned readback range out of bounds"))?;
-                copies.push(Readback::new(
-                    source.source.clone(),
-                    source.skip..end,
-                    Arc::clone(buffer),
-                    destination_skip,
-                )?);
                 offset += source.len;
+                if let Some(run) = &mut run
+                    && run.continues(source, (buffer, destination_skip))
+                {
+                    run.range.end = end;
+                    continue;
+                }
+                let next = Run {
+                    source: &source.source,
+                    range: source.skip..end,
+                    destination: buffer,
+                    at: destination_skip,
+                };
+                if let Some(run) = run.replace(next) {
+                    copies.push(run.readback()?);
+                }
             }
+        }
+        if let Some(run) = run {
+            copies.push(run.readback()?);
         }
         Ok(copies)
     }
@@ -295,29 +337,28 @@ fn source_bytes<T: DType + DeviceCopy>(
 
 impl Readbacks {
     fn prepared_rows(device: &CudaDevice, sources: &[Option<ReadbackSource>]) -> Result<Self> {
-        let mut owner = Self::default();
+        let owner = Self::default();
         let token_bytes = sources
             .len()
             .checked_mul(size_of::<i32>())
             .ok_or_else(|| Error::invalid("token staging overflow"))?;
         match owner.staging_bytes(device, sources) {
-            Ok(bytes) if bytes <= MAX_READBACK_STAGING_BYTES.saturating_sub(token_bytes) => {}
-            Ok(_) => return Self::bounded_arena(device, token_bytes),
+            Ok(bytes) => Self::packed(device, bytes, token_bytes),
             Err(error) if error.code == ErrorCode::Capacity => {
-                return Self::bounded_arena(device, token_bytes);
+                Self::packed(device, MAX_READBACK_STAGING_BYTES, token_bytes)
             }
-            Err(error) => return Err(error),
+            Err(error) => Err(error),
         }
-        owner.prepare(device, sources)?;
-        Ok(owner)
     }
 
-    fn bounded_arena(device: &CudaDevice, token_bytes: usize) -> Result<Self> {
-        // Large verify graphs cannot retain every possible logit row within the bound.
-        // A compact arena admits any active subset without allocating on lane changes.
+    /// One arena the read rows are packed into, whichever subset of them a step reads: rows that
+    /// neighbour on the device stay neighbours and share a copy. Large verify graphs cannot
+    /// retain every possible logit row within the bound.
+    fn packed(device: &CudaDevice, bytes: usize, token_bytes: usize) -> Result<Self> {
         let bytes = MAX_READBACK_STAGING_BYTES
             .checked_sub(token_bytes)
-            .ok_or_else(|| Error::invalid("token staging exceeds readback budget"))?;
+            .ok_or_else(|| Error::invalid("token staging exceeds readback budget"))?
+            .min(bytes);
         let mut owner = Self::allocated(device, bytes / size_of::<f32>())?;
         owner.arena = Some(
             owner

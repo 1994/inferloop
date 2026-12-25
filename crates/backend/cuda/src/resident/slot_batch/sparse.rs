@@ -333,7 +333,7 @@ impl BatchBuilder<'_> {
                 fp8_states: &mut caches[slot],
                 metadata: buffer(meta)?,
                 table: buffer(&self.tables[slot])?,
-                external: buffer(&self.lane_external[lane])?,
+                external: buffer(&self.external_rows.lanes[lane])?,
                 capacity: self.capacity,
                 fusion: &mut self.lane_fusion[lane],
                 mode: CaptureMode::Row(lane),

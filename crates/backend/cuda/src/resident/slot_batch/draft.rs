@@ -1,10 +1,9 @@
 //! Batched external-hidden execution and attention state transfer.
 use super::{BatchOutput, SlotCopy, SlotLane, SlotPool};
+use crate::device::CudaDevice;
 #[cfg(test)]
 use crate::device::asynchronous::block_on;
-use crate::device::{CudaDevice, device_error};
 use crate::resident::batch::{BatchReadout, LaneReadout};
-use crate::resident::buffers::buffer;
 use infer_core::{Error, Result};
 
 impl SlotPool {
@@ -29,28 +28,7 @@ impl SlotPool {
         graph.set_cursor(slot, position)
     }
 
-    /// Stage one lane's external hidden row through its pinned ring and enqueue the H2D copy;
-    /// ordering comes from the shared stream, and the ring waits only if it laps the device.
-    fn upload_external(&mut self, device: &CudaDevice, slot: usize, values: &[f32]) -> Result<()> {
-        let staging = self
-            .pinned_external
-            .get_mut(slot)
-            .and_then(Option::as_mut)
-            .ok_or_else(|| Error::invalid("external hidden staging"))?;
-        let row = self
-            .lane_external
-            .get(slot)
-            .ok_or_else(|| Error::invalid("external hidden slot"))?;
-        if values.len() != row.len() {
-            return Err(Error::invalid("external hidden shape"));
-        }
-        let row = buffer(row).map_err(device_error)?;
-        device.enqueue(|transfers| transfers.upload(staging, row, values))?;
-        self.external_uploaded[slot] = true;
-        Ok(())
-    }
-
-    /// Supply one external hidden row per active lane through the pinned rings.
+    /// Supply one external hidden row per active lane in one copy.
     fn upload_lanes(
         &mut self,
         device: &CudaDevice,
@@ -65,10 +43,9 @@ impl SlotPool {
         if !external || lanes.len() != hidden.len() {
             return Err(Error::invalid("external hidden lane count or graph"));
         }
-        for (&(slot, ..), values) in lanes.iter().zip(hidden) {
-            self.upload_external(device, slot, values)?;
-        }
-        Ok(())
+        let rows = lanes.iter().zip(hidden);
+        self.external_rows
+            .upload(device, rows.map(|(&(slot, ..), &values)| (slot, values)))
     }
 
     /// Supply one external hidden row per active lane, retaining upload owners for every
