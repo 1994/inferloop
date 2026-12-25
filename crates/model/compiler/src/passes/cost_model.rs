@@ -291,6 +291,8 @@ fn single_op_flops(
         | TensorOp::Delta { .. }
         | TensorOp::ShortConv { .. }
         | TensorOp::DilatedConv { .. }
+        | TensorOp::CausalConv1d { .. }
+        | TensorOp::CausalConvTranspose1d { .. }
         | TensorOp::Conv { .. } => out_elems.saturating_mul(SEQ_OP_FLOPS_PER_ELEM),
         TensorOp::Norm { .. }
         | TensorOp::GatedNorm { .. }

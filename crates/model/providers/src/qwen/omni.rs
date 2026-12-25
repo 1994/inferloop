@@ -9,7 +9,7 @@
 use self::audio::AudioConfig;
 use self::pipeline::{
     CODE2WAV_DIR, CODE2WAV_STAGE, Code2WavConfig, PipelineLayout, TALKER_DIR, TALKER_STAGE,
-    THINKER_STAGE, TalkerConfig, build_omni_pipeline,
+    THINKER_STAGE, TalkerConfig, build_omni_pipeline, code2wav_stage_graph,
 };
 use super::{
     Backbone, Family, QuantizationConfig, TextConfig, VisionConfig, generation, import_backbone,
@@ -264,9 +264,7 @@ impl ModelProvider for QwenOmniProvider {
                 "Qwen3-Omni talker stage recipe is not yet implemented",
             ))
         } else if stage.id() == CODE2WAV_STAGE {
-            Err(Error::unsupported(
-                "Qwen3-Omni code2wav stage recipe is not yet implemented",
-            ))
+            code2wav_stage_graph(stage)
         } else {
             Err(Error::invalid(format!(
                 "unknown Qwen3-Omni pipeline stage {}",

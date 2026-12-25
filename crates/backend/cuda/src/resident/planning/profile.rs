@@ -70,9 +70,11 @@ const fn variant_index(op: &TensorOp) -> u16 {
         TensorOp::ExpertLinear { .. } => TimingVariant::ExpertLinear,
         TensorOp::Attention { .. } => TimingVariant::Attention,
         TensorOp::Delta { .. } => TimingVariant::Delta,
-        TensorOp::Conv { .. } | TensorOp::ShortConv { .. } | TensorOp::DilatedConv { .. } => {
-            TimingVariant::Conv
-        }
+        TensorOp::Conv { .. }
+        | TensorOp::ShortConv { .. }
+        | TensorOp::DilatedConv { .. }
+        | TensorOp::CausalConv1d { .. }
+        | TensorOp::CausalConvTranspose1d { .. } => TimingVariant::Conv,
         TensorOp::Norm { .. }
         | TensorOp::GroupedRmsNorm { .. }
         | TensorOp::UnitNorm { .. }
@@ -86,7 +88,8 @@ const fn variant_index(op: &TensorOp) -> u16 {
         | TensorOp::GeluErf
         | TensorOp::Sigmoid
         | TensorOp::Softcap { .. }
-        | TensorOp::SoftcapGlu { .. } => TimingVariant::Activation,
+        | TensorOp::SoftcapGlu { .. }
+        | TensorOp::SnakeBeta { .. } => TimingVariant::Activation,
         TensorOp::Bias
         | TensorOp::Subtract
         | TensorOp::GatedUpdate

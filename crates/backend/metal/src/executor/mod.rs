@@ -17,6 +17,7 @@ mod state;
 mod submission;
 mod timing;
 mod vision;
+pub mod vocoder;
 use crate::constants::F32_BYTES_U64;
 use crate::constants::MIB;
 use crate::constants::MIB_U64;

@@ -296,6 +296,47 @@ typedef struct DilatedConvArgs {
   infer_u32 dilation;
   infer_u32 encodings;
 } DilatedConvArgs;
+typedef struct CausalConv1dArgs {
+  infer_u32 frames;
+  infer_u32 in_channels;
+  infer_u32 out_channels;
+  infer_u32 taps;
+  infer_u32 dilation;
+  infer_u32 groups;
+  infer_u32 has_bias;
+  infer_u32 encodings;
+} CausalConv1dArgs;
+typedef struct CausalConvTranspose1dArgs {
+  infer_u32 frames;
+  infer_u32 in_channels;
+  infer_u32 out_channels;
+  infer_u32 taps;
+  infer_u32 stride;
+  infer_u32 has_prev;
+  infer_u32 has_bias;
+  infer_u32 encodings;
+} CausalConvTranspose1dArgs;
+typedef struct SnakeBetaArgs {
+  infer_u32 frames;
+  infer_u32 channels;
+  float eps;
+  infer_u32 encodings;
+} SnakeBetaArgs;
+typedef struct CodebookEmbedArgs {
+  infer_u32 frames;
+  infer_u32 quantizers;
+  infer_u32 codebook_size;
+  infer_u32 hidden;
+} CodebookEmbedArgs;
+typedef struct LayerScaleAddArgs {
+  infer_u32 frames;
+  infer_u32 channels;
+} LayerScaleAddArgs;
+typedef struct ClampAudioArgs {
+  infer_u32 count;
+  float min_val;
+  float max_val;
+} ClampAudioArgs;
 typedef struct DraftAddNormArgs {
   infer_u32 width;
   float epsilon;

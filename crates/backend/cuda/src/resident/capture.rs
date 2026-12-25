@@ -528,6 +528,11 @@ impl Capture<'_> {
             | TensorOp::GeluErf
             | TensorOp::LayerNorm { .. }
             | TensorOp::Bias => return Err(encoder_only()),
+            TensorOp::CausalConv1d { .. }
+            | TensorOp::CausalConvTranspose1d { .. }
+            | TensorOp::SnakeBeta { .. } => {
+                return Err(error("vocoder operators run through CudaVocoder"));
+            }
         }
         Ok(())
     }

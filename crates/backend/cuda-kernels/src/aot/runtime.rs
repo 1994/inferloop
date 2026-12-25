@@ -405,7 +405,9 @@ impl Device {
     }
 
     /// Zero `allocation` on the stream, without waiting.
-    fn zero<T: DType>(&self, allocation: &Allocation<T>) -> Result<()> {
+    /// # Errors
+    /// Reports a driver memset failure.
+    pub fn zero<T: DType>(&self, allocation: &Allocation<T>) -> Result<()> {
         // SAFETY: the range is exactly the allocation's, which it keeps alive.
         unsafe {
             self.driver

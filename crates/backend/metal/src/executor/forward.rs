@@ -105,6 +105,16 @@ fn stream_and_ple_dispatch(args: &NodeArgs) -> Result<Vec<DispatchStep>> {
             vec![(Pipeline::PleGate, a.words().into(), a.streams, threads)]
         }
         NodeArgs::DilatedConv(a) => vec![(Pipeline::DilatedConv, a.words().into(), a.channels, 0)],
+        NodeArgs::CausalConv1d(a) => {
+            vec![(Pipeline::CausalConv1d, a.words().into(), a.out_channels, 0)]
+        }
+        NodeArgs::CausalConvTranspose1d(a) => vec![(
+            Pipeline::CausalConvTranspose1d,
+            a.words().into(),
+            a.out_channels,
+            0,
+        )],
+        NodeArgs::SnakeBeta(a) => vec![(Pipeline::SnakeBeta, a.words().into(), a.channels, 0)],
         _ => {
             return Err(Error::invariant(
                 "unexpected multi-stream residual or PLE dispatch",
@@ -500,7 +510,10 @@ impl MetalBackend {
             | NodeArgs::StreamScatterAdd(_)
             | NodeArgs::PleEmbed(_)
             | NodeArgs::PleGate(_)
-            | NodeArgs::DilatedConv(_) => stream_and_ple_dispatch(&args)?,
+            | NodeArgs::DilatedConv(_)
+            | NodeArgs::CausalConv1d(_)
+            | NodeArgs::CausalConvTranspose1d(_)
+            | NodeArgs::SnakeBeta(_) => stream_and_ple_dispatch(&args)?,
         })
     }
 

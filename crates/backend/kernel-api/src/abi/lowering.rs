@@ -1,12 +1,13 @@
 //! Lowering one dataflow node to its kernel parameter blocks.
 use super::{
-    AttentionArgs, BiasArgs, BidirectionalAttentionArgs, BinaryArgs, BinaryFunction, ConvArgs,
-    DeltaArgs, DepthMixArgs, DilatedConvArgs, EmbeddingArgs, ExpertLinearArgs, GatedNormArgs,
-    GatedProductArgs, GatedUpdateArgs, GroupedRmsNormArgs, HeadClipArgs, KvAppendArgs,
-    LayerNormArgs, LinearArgs, MediaFeatureArgs, MoeCombineArgs, MoeRouteArgs, NormArgs,
-    PleEmbedArgs, PleGateArgs, RopeArgs, ScaleArgs, ScaleConstArgs, ShortConvArgs, SoftcapArgs,
-    SoftcapGluArgs, SplitArgs, StorageEncoding, StreamBroadcastArgs, StreamGateMeanArgs,
-    StreamScatterAddArgs, UnaryArgs, UnaryFunction, UnitNormArgs,
+    AttentionArgs, BiasArgs, BidirectionalAttentionArgs, BinaryArgs, BinaryFunction,
+    CausalConv1dArgs, CausalConvTranspose1dArgs, ConvArgs, DeltaArgs, DepthMixArgs,
+    DilatedConvArgs, EmbeddingArgs, ExpertLinearArgs, GatedNormArgs, GatedProductArgs,
+    GatedUpdateArgs, GroupedRmsNormArgs, HeadClipArgs, KvAppendArgs, LayerNormArgs, LinearArgs,
+    MediaFeatureArgs, MoeCombineArgs, MoeRouteArgs, NormArgs, PleEmbedArgs, PleGateArgs, RopeArgs,
+    ScaleArgs, ScaleConstArgs, ShortConvArgs, SnakeBetaArgs, SoftcapArgs, SoftcapGluArgs,
+    SplitArgs, StorageEncoding, StreamBroadcastArgs, StreamGateMeanArgs, StreamScatterAddArgs,
+    UnaryArgs, UnaryFunction, UnitNormArgs,
 };
 
 /// The bound slot of an expert projection's bank (after the activation and the routes).
@@ -67,6 +68,9 @@ pub enum NodeArgs {
     PleEmbed(PleEmbedArgs),
     PleGate(PleGateArgs),
     DilatedConv(DilatedConvArgs),
+    CausalConv1d(CausalConv1dArgs),
+    CausalConvTranspose1d(CausalConvTranspose1dArgs),
+    SnakeBeta(SnakeBetaArgs),
     ShortConv(ShortConvArgs),
     /// One block per query, in output order. Binds the query weights and the address table of
     /// the sources.
@@ -188,6 +192,9 @@ impl NodeArgs {
             | TensorOp::PleEmbed { .. }
             | TensorOp::PleGate { .. }
             | TensorOp::DilatedConv { .. } => Self::stream_and_ple(node, specs, width, encodings)?,
+            TensorOp::CausalConv1d { .. }
+            | TensorOp::CausalConvTranspose1d { .. }
+            | TensorOp::SnakeBeta { .. } => Self::vocoder(node, encodings)?,
             TensorOp::ShortConv { .. }
             | TensorOp::DepthMix { .. }
             | TensorOp::HeadClip { .. }
@@ -225,6 +232,50 @@ impl NodeArgs {
             "no dense kernel ABI for {:?}",
             op.operation(false)
         )))
+    }
+
+    /// Lowers causal streaming audio vocoder operators.
+    fn vocoder(node: &TensorNode, encodings: u32) -> Result<Self> {
+        Ok(match &node.op {
+            TensorOp::CausalConv1d {
+                in_channels,
+                out_channels,
+                kernel,
+                dilation,
+                groups,
+            } => Self::CausalConv1d(CausalConv1dArgs {
+                frames: 1,
+                in_channels: word(*in_channels)?,
+                out_channels: word(*out_channels)?,
+                taps: word(*kernel)?,
+                dilation: word(*dilation)?,
+                groups: word(*groups)?,
+                has_bias: u32::from(node.inputs.len() > 2),
+                encodings,
+            }),
+            TensorOp::CausalConvTranspose1d {
+                in_channels,
+                out_channels,
+                kernel,
+                stride,
+            } => Self::CausalConvTranspose1d(CausalConvTranspose1dArgs {
+                frames: 1,
+                in_channels: word(*in_channels)?,
+                out_channels: word(*out_channels)?,
+                taps: word(*kernel)?,
+                stride: word(*stride)?,
+                has_prev: 0,
+                has_bias: u32::from(node.inputs.len() > 2),
+                encodings,
+            }),
+            TensorOp::SnakeBeta { channels, eps } => Self::SnakeBeta(SnakeBetaArgs {
+                frames: 1,
+                channels: word(*channels)?,
+                eps: *eps,
+                encodings,
+            }),
+            _ => return Err(Error::invariant("vocoder lowering mismatch")),
+        })
     }
 
     /// Lowers multi-stream residual and Engram/PLE operators.

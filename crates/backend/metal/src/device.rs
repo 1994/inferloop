@@ -121,6 +121,28 @@ pub enum Pipeline {
     DraftTopPartial,
     DraftTopFinish,
     DraftSelectWalk,
+    CausalConv1d,
+    CausalConvTranspose1d,
+    SnakeBeta,
+    VocoderCodebookEmbed,
+    VocoderLayerScaleAdd,
+    VocoderSnakeBeta,
+    VocoderCausalConv1dDw,
+    VocoderCausalConv1dDense,
+    VocoderIm2Col,
+    VocoderConcatPrev,
+    VocoderUpdateHistory,
+    VocoderCausalTransConv1d,
+    VocoderSavePrev,
+    VocoderLinearBias,
+    VocoderRmsNorm,
+    VocoderLayerNorm,
+    VocoderGeluErf,
+    VocoderSwiglu,
+    VocoderRopeStoreKv,
+    VocoderSwAttn,
+    VocoderClampAudio,
+    VocoderAddInPlace,
     /// Appends a chunk's keys and values to a KV pool of this precision.
     KvAppend(KvElement),
     /// Paged attention over a KV pool of this precision.
@@ -230,6 +252,28 @@ impl Pipeline {
         Self::DraftTopPartial,
         Self::DraftTopFinish,
         Self::DraftSelectWalk,
+        Self::CausalConv1d,
+        Self::CausalConvTranspose1d,
+        Self::SnakeBeta,
+        Self::VocoderCodebookEmbed,
+        Self::VocoderLayerScaleAdd,
+        Self::VocoderSnakeBeta,
+        Self::VocoderCausalConv1dDw,
+        Self::VocoderCausalConv1dDense,
+        Self::VocoderIm2Col,
+        Self::VocoderConcatPrev,
+        Self::VocoderUpdateHistory,
+        Self::VocoderCausalTransConv1d,
+        Self::VocoderSavePrev,
+        Self::VocoderLinearBias,
+        Self::VocoderRmsNorm,
+        Self::VocoderLayerNorm,
+        Self::VocoderGeluErf,
+        Self::VocoderSwiglu,
+        Self::VocoderRopeStoreKv,
+        Self::VocoderSwAttn,
+        Self::VocoderClampAudio,
+        Self::VocoderAddInPlace,
     ];
     /// Every compiled entry point, in table order.
     fn all() -> impl Iterator<Item = Self> {
@@ -286,7 +330,9 @@ impl Pipeline {
             | Self::PoolMean
             | Self::DilatedConv
             | Self::ShortConv
-            | Self::DraftSelectWalk => (Repeat::Run, Item::Thread),
+            | Self::DraftSelectWalk
+            | Self::CausalConv1d
+            | Self::CausalConvTranspose1d => (Repeat::Run, Item::Thread),
             Self::Delta => (Repeat::Run, Item::Threadgroup),
             Self::AttentionBlock(..) => (Repeat::Block, Item::Threadgroup),
             Self::LinearVectorF32
@@ -315,7 +361,13 @@ impl Pipeline {
             | Self::DraftAddNorm
             | Self::DraftBlockAttn
             | Self::DraftTopPartial
-            | Self::DraftTopFinish => (Repeat::Row, Item::Threadgroup),
+            | Self::DraftTopFinish
+            | Self::VocoderCausalConv1dDense
+            | Self::VocoderCausalTransConv1d
+            | Self::VocoderLinearBias
+            | Self::VocoderRmsNorm
+            | Self::VocoderLayerNorm
+            | Self::VocoderSwAttn => (Repeat::Row, Item::Threadgroup),
             Self::Embedding
             | Self::Linear
             | Self::LinearPrefill
@@ -342,7 +394,21 @@ impl Pipeline {
             | Self::PleEmbed
             | Self::DraftConv
             | Self::DraftRingStore
-            | Self::KvAppend(_) => (Repeat::Row, Item::Thread),
+            | Self::KvAppend(_)
+            | Self::SnakeBeta
+            | Self::VocoderCodebookEmbed
+            | Self::VocoderLayerScaleAdd
+            | Self::VocoderSnakeBeta
+            | Self::VocoderCausalConv1dDw
+            | Self::VocoderIm2Col
+            | Self::VocoderConcatPrev
+            | Self::VocoderUpdateHistory
+            | Self::VocoderSavePrev
+            | Self::VocoderGeluErf
+            | Self::VocoderSwiglu
+            | Self::VocoderRopeStoreKv
+            | Self::VocoderClampAudio
+            | Self::VocoderAddInPlace => (Repeat::Row, Item::Thread),
         }
     }
     /// Whether every work item advances its run's token rows itself, so the grid grows with the
@@ -461,7 +527,36 @@ impl Pipeline {
             Self::Softcap => "softcap",
             Self::SoftcapGlu => "softcap_glu",
             Self::GatedUpdate => "gated_update",
+            other => vocoder_function(other),
         })
+    }
+}
+
+const fn vocoder_function(pipeline: Pipeline) -> &'static str {
+    match pipeline {
+        Pipeline::CausalConv1d => "causal_conv1d",
+        Pipeline::CausalConvTranspose1d => "causal_conv_transpose1d",
+        Pipeline::SnakeBeta => "snake_beta",
+        Pipeline::VocoderCodebookEmbed => "vocoder_codebook_embed_mean",
+        Pipeline::VocoderLayerScaleAdd => "vocoder_layer_scale_add",
+        Pipeline::VocoderSnakeBeta => "vocoder_snake_beta",
+        Pipeline::VocoderCausalConv1dDw => "vocoder_causal_conv1d_dw",
+        Pipeline::VocoderCausalConv1dDense => "vocoder_causal_conv1d_dense",
+        Pipeline::VocoderIm2Col => "vocoder_im2col_f32",
+        Pipeline::VocoderConcatPrev => "vocoder_concat_prev_f32",
+        Pipeline::VocoderUpdateHistory => "vocoder_update_history",
+        Pipeline::VocoderCausalTransConv1d => "vocoder_causal_trans_conv1d",
+        Pipeline::VocoderSavePrev => "vocoder_save_prev",
+        Pipeline::VocoderLinearBias => "vocoder_linear_bias",
+        Pipeline::VocoderRmsNorm => "vocoder_rmsnorm",
+        Pipeline::VocoderLayerNorm => "vocoder_layernorm",
+        Pipeline::VocoderGeluErf => "vocoder_gelu_erf",
+        Pipeline::VocoderSwiglu => "vocoder_swiglu",
+        Pipeline::VocoderRopeStoreKv => "vocoder_rope_store_kv",
+        Pipeline::VocoderSwAttn => "vocoder_sw_attn",
+        Pipeline::VocoderClampAudio => "vocoder_clamp_audio",
+        Pipeline::VocoderAddInPlace => "vocoder_add_in_place",
+        _ => "unsupported",
     }
 }
 
@@ -1247,6 +1342,16 @@ impl MetalDevice {
         let command = self.queue.new_command_buffer();
         command.commit();
         command.wait_until_completed();
+    }
+    /// Borrow a compiled pipeline state for standalone backend executors.
+    ///
+    /// # Errors
+    /// Returns an invariant error if the pipeline is absent from the compiled table.
+    pub(crate) fn pipeline_state(&self, pipeline: Pipeline) -> Result<&ComputePipelineState> {
+        let slot = pipeline.slot()?;
+        self.pipelines
+            .get(slot)
+            .ok_or_else(|| Error::invariant("pipeline slot out of range"))
     }
 }
 

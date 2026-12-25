@@ -5,6 +5,7 @@ pub mod encoder;
 pub mod encoder_body;
 pub mod features;
 pub mod hyper_connection;
+pub mod vocoder;
 
 mod moe;
 mod ple;

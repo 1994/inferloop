@@ -58,6 +58,9 @@ impl KernelProvider for CudaKernels {
             Operation::PleEmbed,
             Operation::PleGate,
             Operation::DilatedConvolution,
+            Operation::CausalConv1d,
+            Operation::CausalConvTranspose1d,
+            Operation::SnakeBeta,
         ]
         .into_iter()
         .enumerate()
@@ -138,6 +141,9 @@ const fn lowering(operation: Operation) -> (&'static str, &'static str) {
         ),
         Operation::PleEmbed | Operation::PleGate | Operation::DilatedConvolution => {
             ("capture/ple.rs", "Capture::record_ple")
+        }
+        Operation::CausalConv1d | Operation::CausalConvTranspose1d | Operation::SnakeBeta => {
+            ("vocoder/stream.rs", "CudaVocoder::decode_chunk")
         }
     }
 }

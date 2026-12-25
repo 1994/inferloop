@@ -2,9 +2,11 @@
 use super::super::{Backbone, Family, TextConfig, WeightFormat, import_backbone};
 use infer_core::{Error, ModelId, Result, StageId};
 use infer_ir::{
-    BackboneKind, DType, FeedForward, Head, Link, Mixer, ModelIr, Pipeline, PositionSpec,
-    PrecisionPlan, Rotary, Stage, StageKind, StateKind, StateRequirement, Tap,
+    BackboneKind, DType, DataflowGraph, FeedForward, Head, Link, Mixer, ModelIr, Pipeline,
+    PositionSpec, PrecisionPlan, Rotary, Stage, StageKind, StateKind, StateRequirement, Tap,
+    VocoderSpec,
 };
+use infer_model_recipes::vocoder::{PreTransformerConfig, lower_pre_transformer};
 use serde::Deserialize;
 use std::num::NonZeroU64;
 
@@ -51,6 +53,12 @@ const DECODER_RESIDUAL_DILATIONS: [usize; 3] = [1, 3, 9];
 const ZERO_NORM_OFFSET: f32 = 0.0;
 /// Full rotary dimension fraction for 1D rotary embeddings.
 const FULL_ROTARY: f64 = 1.0;
+/// Default `SnakeBeta` epsilon matching Hugging Face `Qwen3OmniMoeSnakeBeta`.
+const SNAKE_EPS: f32 = 1e-9;
+/// Output waveform sample rate of the code2wav streaming vocoder.
+const AUDIO_SAMPLE_RATE_HZ: u32 = 24_000;
+/// Default `ConvTranspose1d` kernel multiplier for decoder upsampling stages.
+const DECODER_TRANSCONV_KERNEL_FACTOR: usize = 2;
 
 /// Checkpoint packaging layout for the three Qwen3-Omni stages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -313,6 +321,24 @@ fn build_code2wav_stage(
         topology: None,
         ple: None,
     };
+    let vocoder = VocoderSpec {
+        codebook_size: cfg.codebook_size,
+        semantic_codebook_size: cfg.semantic_codebook_size.unwrap_or(cfg.codebook_size),
+        num_quantizers: cfg.num_quantizers,
+        hidden_size: cfg.hidden_size,
+        decoder_dim: cfg.decoder_dim,
+        upsampling_ratios: cfg.upsampling_ratios.clone(),
+        upsample_rates: cfg.upsample_rates.clone(),
+        upsample_kernel_sizes: cfg
+            .upsample_rates
+            .iter()
+            .map(|r| r.saturating_mul(DECODER_TRANSCONV_KERNEL_FACTOR))
+            .collect(),
+        causal_conv_kernel: CAUSAL_CONV_KERNEL,
+        residual_dilations: DECODER_RESIDUAL_DILATIONS.to_vec(),
+        snake_eps: SNAKE_EPS,
+        sample_rate_hz: AUDIO_SAMPLE_RATE_HZ,
+    };
     Stage::new(
         CODE2WAV_STAGE,
         StageKind::Streaming { carried_bytes },
@@ -320,7 +346,46 @@ fn build_code2wav_stage(
         precision,
         layout_prefix(layout, COMBINED_CODE2WAV_STAGE_PREFIX),
         layout_dir(layout, CODE2WAV_DIR),
-    )
+    )?
+    .with_vocoder(vocoder)
+}
+
+/// Lower the streaming code2wav stage's causal sliding-window pre-transformer graph.
+pub(super) fn code2wav_stage_graph(stage: &Stage) -> Result<DataflowGraph> {
+    let model = stage.model();
+    let Some(Mixer::Attention {
+        query_heads,
+        kv_heads,
+        head_dim,
+        sliding_window: Some(sliding_window),
+        ..
+    }) = model.mixers.first()
+    else {
+        return Err(Error::invalid(
+            "code2wav stage must declare sliding-window attention mixers",
+        ));
+    };
+    let FeedForward::Dense { intermediate } = model.feed_forward else {
+        return Err(Error::invalid(
+            "code2wav stage must declare dense feed-forward layers",
+        ));
+    };
+    let rope_theta = model
+        .position
+        .rotary()
+        .ok_or_else(|| Error::invalid("code2wav stage must declare rotary position encoding"))?
+        .rope_theta;
+    lower_pre_transformer(&PreTransformerConfig {
+        layers: model.mixers.len(),
+        hidden_size: model.hidden_size,
+        intermediate_size: intermediate,
+        query_heads: *query_heads,
+        kv_heads: *kv_heads,
+        head_dim: *head_dim,
+        sliding_window: *sliding_window,
+        rms_norm_eps: model.norm_epsilon,
+        rope_theta,
+    })
 }
 
 fn validate_code2wav(cfg: &Code2WavConfig) -> Result<()> {

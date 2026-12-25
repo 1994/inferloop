@@ -2,6 +2,7 @@ use crate::encoder::execute as encoder_execute;
 use crate::hyper_connection::execute as hc_execute;
 use crate::mixing::execute as mixing_execute;
 use crate::moe::execute as moe_execute;
+use crate::vocoder::execute as vocoder_execute;
 use infer_core::{Error, Result};
 use infer_ir::{RelativeBias, TensorOp};
 use infer_state::physical::PhysicalTensor;
@@ -91,6 +92,9 @@ pub fn execute(
         | TensorOp::PleEmbed { .. }
         | TensorOp::PleGate { .. }
         | TensorOp::DilatedConv { .. } => hc_execute(op, inputs, state),
+        TensorOp::CausalConv1d { .. }
+        | TensorOp::CausalConvTranspose1d { .. }
+        | TensorOp::SnakeBeta { .. } => vocoder_execute(op, inputs, state),
         TensorOp::ShortConv { .. }
         | TensorOp::DepthMix { .. }
         | TensorOp::HeadClip { .. }

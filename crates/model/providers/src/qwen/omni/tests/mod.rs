@@ -569,7 +569,7 @@ fn incomplete_split_directory_is_rejected() {
 }
 
 #[test]
-fn stage_graph_lowers_thinker_and_marks_talker_and_code2wav_unsupported() -> Result<()> {
+fn stage_graph_lowers_thinker_and_code2wav_and_marks_talker_unsupported() -> Result<()> {
     let config = combined();
     let imported = QwenOmniProvider.import(ModelId::ONE, config.as_bytes())?;
     let pipeline = QwenOmniProvider.pipeline(&imported)?;
@@ -579,13 +579,14 @@ fn stage_graph_lowers_thinker_and_marks_talker_and_code2wav_unsupported() -> Res
             .hidden
             .is_some()
     );
-    for stage_id in [TALKER_STAGE, CODE2WAV_STAGE] {
-        let error = QwenOmniProvider
-            .stage_graph(pipeline.stage(stage_id).unwrap())
-            .err()
-            .map(|e| e.code);
-        assert_eq!(error, Some(ErrorCode::Unsupported));
-    }
+    let code2wav = pipeline.stage(CODE2WAV_STAGE).unwrap();
+    assert!(code2wav.vocoder().is_some());
+    assert!(QwenOmniProvider.stage_graph(code2wav)?.hidden.is_some());
+    let error = QwenOmniProvider
+        .stage_graph(pipeline.stage(TALKER_STAGE).unwrap())
+        .err()
+        .map(|e| e.code);
+    assert_eq!(error, Some(ErrorCode::Unsupported));
     Ok(())
 }
 

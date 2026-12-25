@@ -430,6 +430,53 @@ parameter_blocks! {
         dilation: u32,
         encodings: u32,
     }
+    /// Causal 1D convolution (dense or grouped/depthwise) over streaming frame chunks.
+    CausalConv1dArgs {
+        frames: u32,
+        in_channels: u32,
+        out_channels: u32,
+        taps: u32,
+        dilation: u32,
+        groups: u32,
+        has_bias: u32,
+        encodings: u32,
+    }
+    /// Causal 1D transposed convolution with `taps = stride` or `taps = 2 * stride`.
+    CausalConvTranspose1dArgs {
+        frames: u32,
+        in_channels: u32,
+        out_channels: u32,
+        taps: u32,
+        stride: u32,
+        has_prev: u32,
+        has_bias: u32,
+        encodings: u32,
+    }
+    /// Periodic `SnakeBeta` activation: `x + sin^2(x * exp(alpha)) / (exp(beta) + eps)`.
+    SnakeBetaArgs {
+        frames: u32,
+        channels: u32,
+        eps: f32,
+        encodings: u32,
+    }
+    /// Multi-codebook embedding mean across `quantizers` groups of width `hidden`.
+    CodebookEmbedArgs {
+        frames: u32,
+        quantizers: u32,
+        codebook_size: u32,
+        hidden: u32,
+    }
+    /// Residual addition with per-channel scale: `out[t, c] = x[t, c] + y[t, c] * scale[c]`.
+    LayerScaleAddArgs {
+        frames: u32,
+        channels: u32,
+    }
+    /// Clamp audio waveform samples to `[min_val, max_val]`.
+    ClampAudioArgs {
+        count: u32,
+        min_val: f32,
+        max_val: f32,
+    }
     /// Block-draft residual addition and `RMSNorm` into `state` (stream) and `out` (normed).
     DraftAddNormArgs {
         width: u32,

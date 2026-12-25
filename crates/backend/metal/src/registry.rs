@@ -51,6 +51,9 @@ impl KernelProvider for MetalKernels {
             Operation::Softcap,
             Operation::SoftcapGlu,
             Operation::GatedUpdate,
+            Operation::CausalConv1d,
+            Operation::CausalConvTranspose1d,
+            Operation::SnakeBeta,
         ]
         .into_iter()
         .enumerate()
@@ -106,6 +109,9 @@ const fn family(op: Operation) -> &'static str {
         }
         Operation::MoeRoute | Operation::ExpertMatMul | Operation::MoeCombine => "moe",
         Operation::DepthMix | Operation::HeadClip => "block_residual",
+        Operation::CausalConv1d | Operation::CausalConvTranspose1d | Operation::SnakeBeta => {
+            "vocoder"
+        }
         _ => "stream_residual",
     }
 }
@@ -141,6 +147,9 @@ pub const fn shader(op: Operation) -> &'static str {
         Operation::Softcap => "softcap",
         Operation::SoftcapGlu => "softcap_glu",
         Operation::GatedUpdate => "gated_update",
+        Operation::CausalConv1d => "causal_conv1d",
+        Operation::CausalConvTranspose1d => "causal_conv_transpose1d",
+        Operation::SnakeBeta => "snake_beta",
         _ => "unsupported",
     }
 }
