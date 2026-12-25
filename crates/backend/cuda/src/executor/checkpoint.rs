@@ -361,8 +361,13 @@ impl CudaExecutor {
                     .as_mut()
                     .ok_or_else(|| Error::invariant("slot pool missing during restore"))?;
                 // Admission leased one page; the restored rows need all of theirs.
+                let draft_rows = if draft_snap.is_some() {
+                    draft_covered
+                } else {
+                    0
+                };
                 if !pool.grow(slot, covered, &device)?
-                    || !self.drafter.grow_pages(slot, draft_covered, &device)?
+                    || !self.drafter.grow_pages(slot, draft_rows, &device)?
                 {
                     return Err(Error::new(
                         ErrorCode::Capacity,
@@ -460,13 +465,13 @@ impl CudaExecutor {
             self.release(id)?;
         }
         for entry in staged {
-            let id = entry.id;
             if let Err(error) = self.apply_staged_sequence(entry) {
-                if self.states.contains_key(&id)
-                    && let Err(release) = self.release(id)
-                {
-                    tracing::warn!(target: "infer::executor", %release,
-                        "a sequence whose restore failed was not released");
+                // A failed restore leaves no sequence behind, not even those already applied.
+                for id in self.states.keys().copied().collect::<Vec<_>>() {
+                    if let Err(release) = self.release(id) {
+                        tracing::warn!(target: "infer::executor", %release,
+                            "a sequence of a failed restore was not released");
+                    }
                 }
                 let _ = self.loaded.device().drain();
                 if error.code == ErrorCode::Backend {

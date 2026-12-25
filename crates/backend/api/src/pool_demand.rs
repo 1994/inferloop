@@ -60,12 +60,13 @@ pub type PoolRetry = Option<(StateId, usize)>;
 #[must_use]
 pub fn decide_pool(demand: &PoolDemand, retry: &mut PoolRetry) -> PoolAction {
     let tokens = demand.tokens;
-    let needed = if demand.pool.is_some() || (demand.eager && demand.live == LiveStates::Empty) {
+    let needed = if demand.pool.is_some() {
         tokens
     } else {
         match demand.live {
             LiveStates::Empty => match retry.take() {
                 Some((waiting, longest)) if waiting == demand.state => longest.max(tokens),
+                _ if demand.eager => tokens,
                 _ => return PoolAction::Keep,
             },
             LiveStates::Solo { capacity } => {

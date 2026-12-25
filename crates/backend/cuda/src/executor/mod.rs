@@ -283,7 +283,10 @@ impl CudaExecutor {
     /// or a funded pool waits for the first request.
     #[must_use]
     pub const fn starts_without_pool(&self) -> bool {
-        self.serves_privately() || self.slots.is_none() && self.pool_quote.is_some()
+        self.serves_privately()
+            || self.slots.is_none()
+                && self.pool_quote.is_some()
+                && self.pool_failure_reason.is_none()
     }
 
     /// Whether the engine may hand over a prompt chunk that runs through its prefix boundary.

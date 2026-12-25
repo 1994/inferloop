@@ -1745,7 +1745,7 @@ const CACHED_CONTEXTS: usize = 8;
 
 /// Most KV positions a pool of `width` slots of `capacity` tokens shares, memory permitting.
 fn paged_tokens(width: usize, capacity: usize) -> usize {
-    width.max(CACHED_CONTEXTS) * capacity
+    width.max(CACHED_CONTEXTS).saturating_mul(capacity)
 }
 
 fn bind_new_slots(

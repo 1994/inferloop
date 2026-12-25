@@ -201,6 +201,7 @@ impl CudaExecutor {
             // An oversized request-length demand failing to fund does not make smaller pools
             // infeasible; clear `slots_disabled` so later shorter requests can recapture.
             self.slots_disabled = false;
+            self.pool_failure_reason = None;
             if should_restore_baseline_pool(demand, requires_pool, private_within_budget) {
                 self.warm_slot_pool_for(capacity, 0);
             }
@@ -249,7 +250,10 @@ impl CudaExecutor {
             tokens,
             page_tokens: KV_BLOCK_TOKENS,
             eager: self.draft_pooling().requires_pool()
-                || self.serves_privately() && self.pool_failure_reason.is_none(),
+                || self.serves_privately()
+                    // Media prompts retire the pool: recapturing it per text request would thrash.
+                    && !self.loaded.encodes_media()
+                    && self.pool_failure_reason.is_none(),
             live,
             pool: self.slots.as_ref().map(|pool| PoolFacts {
                 capacity: pool.capacity(),

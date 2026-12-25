@@ -97,3 +97,21 @@ fn a_pool_short_of_pages_or_capacity_is_replaced_only_when_idle() {
     busy.idle = false;
     assert_eq!(decide_pool(&busy, &mut retry), PoolAction::Keep);
 }
+
+#[test]
+fn an_eager_first_request_funds_the_pool_for_the_longest_demand() {
+    let first = PoolDemand {
+        eager: true,
+        ..demand(100, LiveStates::Empty, None)
+    };
+    assert_eq!(
+        decide_pool(&first, &mut None),
+        PoolAction::Fund { demand: 100 }
+    );
+    let mut retry = Some((id(1), 500));
+    assert_eq!(
+        decide_pool(&first, &mut retry),
+        PoolAction::Fund { demand: 500 }
+    );
+    assert_eq!(retry, None);
+}
