@@ -14,7 +14,7 @@ fn packed_rows_return_what_each_source_names() -> Result<()> {
     let runtime = device.runtime();
     let first = runtime.upload((0..8_u8).map(f32::from).collect())?;
     let second = runtime.upload((8..16_u8).map(f32::from).collect())?;
-    let row = |memory, index| Some(ReadbackSource::slice(memory, 2 * index, 2));
+    let row = |memory, index: usize| Some(ReadbackSource::slice(memory, 2 * index, 2));
     let all: Vec<_> = (0..4)
         .flat_map(|i| [row(&first, i), row(&second, i)])
         .collect();
