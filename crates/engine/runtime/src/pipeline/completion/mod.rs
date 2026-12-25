@@ -3,7 +3,7 @@ use crate::RequestStatus;
 use crate::stages::decode::commit;
 use crate::stages::prefill::commit as prefill_commit;
 use crate::{Engine, EngineOutput, InFlight, stages::output::ProcessedOutput};
-use infer_core::{Error, FinishReason, Result};
+use infer_core::{Error, FinishReason, RequestId, Result, StageId};
 use infer_ir::{
     CostObservation, ExecutionRole, ModelOutput, PlannedWork, StepPlan, TaskOutput, Workload,
     WorkloadOutput,
@@ -63,6 +63,7 @@ impl CompletedBatch {
                 hidden: Vec::new(),
 
                 tokens: Vec::new(),
+                audio_pcm24k: Vec::new(),
             },
         ))
     }
@@ -282,10 +283,78 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         r.status.transition(RequestStatus::Runnable)?;
         r.inflight_prefill_end = None;
         r.inflight_publish_prefix = false;
+        if step.stage != StageId::ONE {
+            return self.complete_downstream_stage(step, work, output, emitted);
+        }
         let output = self
             .output_job(work, output)?
             .process(self.workloads.as_ref(), &mut self.host.sampling)?;
         self.complete_prepared_work(step, work, output, emitted)
+    }
+    fn complete_downstream_stage(
+        &mut self,
+        step: &StepPlan,
+        work: &PlannedWork,
+        mut output: ModelOutput,
+        emitted: &mut Vec<EngineOutput>,
+    ) -> Result<()> {
+        let pcm24k = mem_take(&mut output.audio_pcm24k);
+        self.backend.recycle_output(work.state, output)?;
+        let (frame_index, terminal) = {
+            let r = self
+                .host
+                .requests
+                .get_mut(work.request)
+                .ok_or_else(|| Error::invariant("downstream completion request lost"))?;
+            let lanes = r
+                .pipeline_lanes
+                .as_mut()
+                .ok_or_else(|| Error::invariant("missing pipeline lanes on downstream step"))?;
+            lanes.active_stage = None;
+            let frame_index = if pcm24k.is_empty() {
+                None
+            } else {
+                let idx = lanes.audio_frames;
+                lanes.audio_frames += 1;
+                Some(idx)
+            };
+            let stage_finished = lanes.record_consumed(step.stage, work.token_count);
+            if lanes.outgoing_free_rows(step.stage).is_some() {
+                lanes.record_produced(step.stage, work.token_count, stage_finished);
+            }
+            (frame_index, lanes.terminal_finished())
+        };
+        if let Some(frame_index) = frame_index {
+            emitted.push(EngineOutput::AudioFrame {
+                request: work.request,
+                pcm24k,
+                frame_index,
+            });
+        }
+        if let Some(slot) = self.host.requests.slot(work.request) {
+            self.host.ready_index.invalidate(slot)?;
+        }
+        if terminal {
+            let generated = self.host.requests.known(work.request)?.generated.clone();
+            let reason = self
+                .host
+                .requests
+                .get_mut(work.request)
+                .and_then(|r| {
+                    r.pending_finish.take().or_else(|| {
+                        r.pipeline_lanes
+                            .as_mut()
+                            .and_then(|lanes| lanes.terminal_reason.take())
+                    })
+                })
+                .unwrap_or(FinishReason::Completed);
+            let output = (!generated.is_empty()).then_some(WorkloadOutput::Tokens(generated));
+            emitted.push(self.finish(work.request, reason, output)?);
+        } else {
+            self.refresh_queue(work.request)?;
+            self.progress(work.request)?;
+        }
+        Ok(())
     }
     pub(super) fn complete_prepared_work(
         &mut self,
@@ -337,14 +406,32 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             self.progress(work.request)?;
             return Ok(());
         }
-        if let Workload::Generate { max_new_tokens } = r.request.workload {
+        let workload = r.request.workload.clone();
+        let invalidate_slot = if work.role != ExecutionRole::Decode
+            && let Some(lanes) = r.pipeline_lanes.as_mut()
+        {
+            lanes.active_stage = None;
+            lanes.record_produced(step.stage, work.token_count, false);
+            true
+        } else {
+            false
+        };
+        if invalidate_slot && let Some(slot) = self.host.requests.slot(work.request) {
+            self.host.ready_index.invalidate(slot)?;
+        }
+        if let Workload::Generate { max_new_tokens } = workload {
             if decided.is_empty() {
                 return Err(Error::invariant("generation step produced no token"));
             }
             self.complete_generation(step, work, decided.as_slice(), max_new_tokens, emitted)?;
-        } else if matches!(r.request.workload, Workload::Extend) {
+        } else if matches!(workload, Workload::Extend) {
             emitted.push(self.finish(work.request, FinishReason::Completed, None)?);
         } else {
+            let r = self
+                .host
+                .requests
+                .get_mut(work.request)
+                .ok_or_else(|| Error::invariant("completion request lost"))?;
             if let Some(output) = output.output {
                 r.outputs.push(output);
             }
@@ -474,9 +561,41 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         self.refresh_queue(work.request)?;
         self.progress(work.request)?;
         if let Some(reason) = terminal {
+            if self.record_stage_one_generated(work.request, step.stage, Some(&reason)) {
+                if let Some(slot) = self.host.requests.slot(work.request) {
+                    self.host.ready_index.invalidate(slot)?;
+                }
+                self.refresh_queue(work.request)?;
+                self.progress(work.request)?;
+                return Ok(false);
+            }
             emitted.push(self.finish(work.request, reason, terminal_output)?);
             return Ok(true);
         }
+        if self.record_stage_one_generated(work.request, step.stage, None) {
+            if let Some(slot) = self.host.requests.slot(work.request) {
+                self.host.ready_index.invalidate(slot)?;
+            }
+            self.refresh_queue(work.request)?;
+        }
         Ok(false)
+    }
+    fn record_stage_one_generated(
+        &mut self,
+        request: RequestId,
+        stage: StageId,
+        terminal: Option<&FinishReason>,
+    ) -> bool {
+        self.host.requests.get_mut(request).is_some_and(|r| {
+            let Some(lanes) = r.pipeline_lanes.as_mut() else {
+                return false;
+            };
+            lanes.active_stage = None;
+            if let Some(reason) = terminal {
+                lanes.terminal_reason.get_or_insert_with(|| reason.clone());
+            }
+            lanes.record_produced(stage, 1, terminal.is_some());
+            true
+        })
     }
 }

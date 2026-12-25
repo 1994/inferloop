@@ -15,10 +15,12 @@ use crate::stages::worker::OutputCredit;
 use crate::stages::worker::OutputWorker;
 use crate::{RequestRecord, RuntimeConfig};
 use infer_core::map::BoundedMap;
-use infer_core::{Error, FinishReason, IdAllocator, ModelId, ProgramId, RequestId, StepId};
+use infer_core::{
+    Error, FinishReason, IdAllocator, ModelId, ProgramId, RequestId, StageId, StepId,
+};
 use infer_ir::{
     BackendKind, CostModelInspection, CostObservation, CostQuery, ExecutionProgram,
-    KvCacheInspection, ModelIr, SchedulingDecision, StepPlan, WorkloadOutput,
+    KvCacheInspection, ModelIr, Pipeline, SchedulingDecision, StepPlan, WorkloadOutput,
 };
 use infer_observe::RequestMeasurement;
 use infer_scheduler::CostAwarePolicy;
@@ -29,6 +31,7 @@ use infer_spi::{
 };
 use infer_state::{SequenceStates, StateSnapshot};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::{collections::BTreeSet, collections::VecDeque};
 
@@ -45,6 +48,12 @@ pub enum EngineOutput {
         request: RequestId,
         token: u32,
         index: usize,
+    },
+    /// Finalized 24 kHz mono PCM16 audio frame emitted by a streaming pipeline stage.
+    AudioFrame {
+        request: RequestId,
+        pcm24k: Vec<i16>,
+        frame_index: usize,
     },
     Finished(CompletedRequest),
 }
@@ -133,7 +142,9 @@ pub struct Engine<B: BackendProvider, P: SchedulingPolicy = CostAwarePolicy> {
     pub(crate) replaying: bool,
     pub(crate) preemption_focus: Option<RequestId>,
     pub(crate) model: ModelIr,
+    pub(crate) pipeline: Pipeline,
     pub(crate) program: ExecutionProgram,
+    pub(crate) stage_programs: BTreeMap<StageId, ExecutionProgram>,
     pub(crate) config: RuntimeConfig,
     /// Single-sequence length limits resolved once from the model ceiling and service settings.
     pub(crate) limits: crate::ResolvedLengthLimits,

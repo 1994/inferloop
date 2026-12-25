@@ -203,6 +203,7 @@ impl WorkloadProvider for ProjectionWorkloads {
                     logits: Vec::new(),
                     hidden: Vec::new(),
                     tokens: Vec::new(),
+                    audio_pcm24k: Vec::new(),
                 };
                 match r.workload {
                     Workload::Embed { .. } => {

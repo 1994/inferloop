@@ -4,7 +4,7 @@ use crate::constants::DEVICE_POLL_INTERVAL;
 use crate::constants::MAX_IDLE_TICKS;
 use crate::constants::MAX_JSON_FILE_BYTES;
 use crate::{backend::SelectedBackend, support::selected_engine};
-use infer_core::{DecisionId, Error, ErrorCode, RequestId, Result, StateId, StepId};
+use infer_core::{DecisionId, Error, ErrorCode, RequestId, Result, StageId, StateId, StepId};
 use infer_ir::{
     CanonicalRequest, CostEstimate, ExecutionRole, ExecutionTask, FinishedState, LayerProbe,
     PlannedWork, Qos, RequestInput, Sampling, StepPlan, Workload, WorkloadOutput,
@@ -157,6 +157,7 @@ fn verify_prefixes(
             cost: CostEstimate::default(),
             graph: None,
             quantum_overrun: false,
+            stage: StageId::ONE,
         };
         let mut ticket = backend.submit(
             program,
@@ -172,6 +173,7 @@ fn verify_prefixes(
                 sampling: None,
 
                 media: None,
+                stage: StageId::ONE,
             }],
         )?;
         let deadline = Instant::now() + GOLDEN_STEP_TIMEOUT;

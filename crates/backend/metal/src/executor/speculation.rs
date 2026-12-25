@@ -9,7 +9,7 @@ use super::pass::{PassRun, PassTables};
 use super::{MetalBackend, MetalConfig, MetalTicket, u32_size};
 use crate::constants::{F32_BYTES, MAX_MTP_DEPTH, MIB, MTP_KV_OFFSET};
 use crate::device::{Bindings, Bound, Dispatch, MetalDevice, Pipeline, RowTables};
-use infer_core::{Error, ErrorCode, RequestId, Result, StateId, TensorId};
+use infer_core::{Error, ErrorCode, RequestId, Result, StageId, StateId, TensorId};
 use infer_executor::{committed_len_after_verify, greedy_readout, unaccepted_tail};
 use infer_ir::{
     DataflowGraph, ExecutionInput, ExecutionProgram, ExecutionTask, FeedForward, ModelIr,
@@ -724,6 +724,7 @@ const fn decode_task(
         sampling: None,
         generated_tokens: 0,
         media: None,
+        stage: StageId::ONE,
     }
 }
 
@@ -930,6 +931,7 @@ impl MetalBackend {
                 logits,
                 hidden,
                 tokens: Vec::new(),
+                audio_pcm24k: Vec::new(),
             },
             end - start,
             dispatches,
@@ -970,6 +972,7 @@ impl MetalBackend {
             sampling: task.sampling.clone(),
             generated_tokens: task.generated_tokens,
             media: None,
+            stage: StageId::ONE,
         };
         let RawTargetOutput {
             hidden: verify_hidden,
@@ -1036,6 +1039,7 @@ impl MetalBackend {
                 logits,
                 hidden: Vec::new(),
                 tokens: verdict.accepted,
+                audio_pcm24k: Vec::new(),
             },
             committed_tokens,
             draft_dispatches + verify_dispatches + extra_dispatches,
@@ -1065,6 +1069,7 @@ impl MetalBackend {
             sampling: task.sampling.clone(),
             generated_tokens: task.generated_tokens,
             media: None,
+            stage: StageId::ONE,
         };
         Ok((buf, verify_task))
     }
@@ -1154,6 +1159,7 @@ impl MetalBackend {
                 logits,
                 hidden: Vec::new(),
                 tokens: verdict.accepted,
+                audio_pcm24k: Vec::new(),
             },
             accepted_rows,
             1 + verify_dispatches + extra_dispatches,

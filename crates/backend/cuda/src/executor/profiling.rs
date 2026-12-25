@@ -210,6 +210,7 @@ impl StepProfile {
                     ExecutionInput::Decode { .. } => "decode",
                     ExecutionInput::Prefill { .. } => "prefill",
                     ExecutionInput::Full(_) => "full",
+                    ExecutionInput::LinkRows { .. } => "link_rows",
                 };
                 serde_json::json!({
                     "request": task.request,

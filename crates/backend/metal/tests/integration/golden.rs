@@ -121,6 +121,7 @@ fn check_prefix_within(
         cost: CostEstimate::default(),
         graph: None,
         quantum_overrun: false,
+        stage: StageId::ONE,
     };
     let mut ticket = backend.submit(
         program,
@@ -136,6 +137,7 @@ fn check_prefix_within(
             sampling: None,
 
             media: None,
+            stage: StageId::ONE,
         }],
     )?;
     let deadline = Instant::now() + Duration::from_secs(10);

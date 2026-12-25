@@ -161,6 +161,7 @@ fn output(hidden: Vec<Vec<f32>>) -> ModelOutput {
         logits: vec![999.0; 128],
         hidden,
         tokens: vec![6, 7],
+        audio_pcm24k: Vec::new(),
     }
 }
 
@@ -285,6 +286,7 @@ fn language_model_decisions_read_vocabulary_logits_without_a_projection() {
         logits,
         hidden: vec![],
         tokens: vec![],
+        audio_pcm24k: Vec::new(),
     };
     let WorkloadOutput::Decisions(answers) =
         readouts.postprocess(&request, from_ref(&output)).unwrap()

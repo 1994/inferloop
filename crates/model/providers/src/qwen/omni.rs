@@ -257,20 +257,20 @@ impl ModelProvider for QwenOmniProvider {
         lower(model)
     }
     fn stage_graph(&self, stage: &Stage) -> Result<DataflowGraph> {
-        if stage.id == THINKER_STAGE {
-            self.graph(&stage.model)
-        } else if stage.id == TALKER_STAGE {
+        if stage.id() == THINKER_STAGE {
+            self.graph(stage.model())
+        } else if stage.id() == TALKER_STAGE {
             Err(Error::unsupported(
                 "Qwen3-Omni talker stage recipe is not yet implemented",
             ))
-        } else if stage.id == CODE2WAV_STAGE {
+        } else if stage.id() == CODE2WAV_STAGE {
             Err(Error::unsupported(
                 "Qwen3-Omni code2wav stage recipe is not yet implemented",
             ))
         } else {
             Err(Error::invalid(format!(
                 "unknown Qwen3-Omni pipeline stage {}",
-                stage.id
+                stage.id()
             )))
         }
     }

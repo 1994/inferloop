@@ -114,6 +114,7 @@ impl OutputPool {
                     OutputReadout::Logits | OutputReadout::None => Vec::new(),
                 },
                 tokens: Vec::new(),
+                audio_pcm24k: Vec::new(),
             });
             let rows = match task.readout {
                 OutputReadout::Full => sequence.tokens.len(),

@@ -1,5 +1,5 @@
 //! Archive buffers retain capacities across empty decisions and first publication.
-use infer_core::{DecisionId, Error, ProgramId, Result, StepId};
+use infer_core::{DecisionId, Error, ProgramId, Result, StageId, StepId};
 use infer_ir::{CostEstimate, ExecutionRole, SchedulingDecision, StepPlan};
 use std::collections::VecDeque;
 
@@ -31,6 +31,7 @@ impl HistoryStorage {
                     cost: CostEstimate::default(),
                     graph: None,
                     quantum_overrun: false,
+                    stage: StageId::ONE,
                 }),
             });
         }

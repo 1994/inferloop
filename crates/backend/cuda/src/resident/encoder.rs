@@ -1275,6 +1275,7 @@ fn unpack_outputs(
                     logits: Vec::new(),
                     hidden: vec![row],
                     tokens: Vec::new(),
+                    audio_pcm24k: Vec::new(),
                 },
             });
         }
@@ -1317,6 +1318,7 @@ fn unpack_outputs(
                 logits: Vec::new(),
                 hidden,
                 tokens: Vec::new(),
+                audio_pcm24k: Vec::new(),
             },
         });
     }

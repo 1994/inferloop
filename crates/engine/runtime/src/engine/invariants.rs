@@ -95,7 +95,10 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
                     return Err(Error::invariant("terminal request leaks state/step"));
                 }
             } else {
-                active += 1;
+                active += r
+                    .pipeline_lanes
+                    .as_ref()
+                    .map_or(1, |lanes| lanes.lanes.len());
                 let s = self.state.get(
                     r.state
                         .ok_or_else(|| Error::invariant("accepted request missing state"))?,

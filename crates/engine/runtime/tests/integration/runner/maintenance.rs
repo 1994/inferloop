@@ -239,6 +239,7 @@ impl Fixture {
             cost: infer_ir::CostEstimate::default(),
             graph: None,
             quantum_overrun: false,
+            stage: infer_core::StageId::ONE,
         })
     }
 }
@@ -263,6 +264,7 @@ fn tasks() -> Vec<ExecutionTask> {
         tokens: vec![1, 2, 3].into(),
         sampling: None,
         media: None,
+        stage: infer_core::StageId::ONE,
     }]
 }
 fn wait(deadline: Instant) -> Result<()> {

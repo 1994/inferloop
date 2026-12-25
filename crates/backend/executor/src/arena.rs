@@ -528,6 +528,7 @@ impl<D: IdleBufferIo> StateArena<D> {
                     .map(|_| vec![0.0; self.config.embedding_width])
                     .collect(),
                 tokens: Vec::new(),
+                audio_pcm24k: Vec::new(),
             }),
             hidden_spares: Vec::with_capacity(rows),
             readout,

@@ -423,6 +423,7 @@ impl Stream {
         }
         match event {
             EngineOutput::Token { token, .. } => self.advance_token(token).await,
+            EngineOutput::AudioFrame { .. } => Ok(()),
             EngineOutput::Finished(result) => self.finish(result).await,
         }
     }

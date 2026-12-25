@@ -159,6 +159,7 @@ fn complete_task(
         cost: CostEstimate::default(),
         graph: None,
         quantum_overrun: false,
+        stage: StageId::ONE,
     };
     let mut ticket = backend.submit(
         program,
@@ -174,6 +175,7 @@ fn complete_task(
             sampling: None,
 
             media: None,
+            stage: StageId::ONE,
         }],
     )?;
     let limit = Instant::now() + Duration::from_secs(10);
@@ -268,6 +270,7 @@ fn layer_major_chunks_match_official_golden_and_reduce_dispatches() -> TestResul
             hidden: serde_json::from_value(prefix["hidden"].clone())?,
 
             tokens: Vec::new(),
+            audio_pcm24k: Vec::new(),
         };
         let mut dispatches = Vec::new();
         for chunk in [1, 2, 3, 32] {
@@ -571,6 +574,7 @@ fn reference_qwen4_run(
         logits: values[&graph.logits.ok_or("logits")?].clone(),
         hidden: all_hidden,
         tokens: Vec::new(),
+        audio_pcm24k: Vec::new(),
     })
 }
 

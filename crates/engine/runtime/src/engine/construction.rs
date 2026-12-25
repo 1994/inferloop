@@ -11,8 +11,8 @@ use crate::runner::RunnerConfig;
 use crate::runner::ThreadedBackend;
 use crate::stages::worker::OutputWorker;
 use infer_core::map::BoundedMap;
-use infer_core::{Error, ErrorCode, IdAllocator, ProgramId, Result};
-use infer_ir::{ModelIr, PrecisionPlan};
+use infer_core::{Error, ErrorCode, IdAllocator, ProgramId, RequestId, Result, StageId};
+use infer_ir::{ExecutionProgram, ModelIr, Pipeline, PrecisionPlan};
 use infer_kernel_api::KernelRegistry;
 use infer_scheduler::ProgressGuard;
 use infer_scheduler::{CalibratedCosts, CostAwarePolicy, ResourceAdmission};
@@ -20,6 +20,7 @@ use infer_spi::event::event_ring;
 use infer_spi::{BackendProvider, SchedulingPolicy, WorkloadProvider};
 use infer_state::SequenceStates;
 use infer_workloads::NativeWorkloads;
+use std::collections::BTreeMap;
 use std::mem::replace;
 use std::time::Duration;
 use std::{collections::BTreeSet, collections::VecDeque};
@@ -53,11 +54,129 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         policy: P,
     ) -> Result<Self> {
         let placement = config.cpu.placement.scheduler.clone();
-        placement.scope(|| Self::initialize(backend, model, precision, registry, config, policy))
+        placement.scope(|| {
+            let pipeline = Pipeline::single(model);
+            Self::initialize(backend, pipeline, precision, registry, config, policy)
+        })
+    }
+    /// Construct an engine executing a validated multi-stage [`Pipeline`].
+    ///
+    /// # Errors
+    /// Returns a validation, unsupported, or capacity error if the pipeline, any stage graph, or
+    /// backend binding fails.
+    pub fn with_pipeline(
+        backend: B,
+        pipeline: Pipeline,
+        precision: PrecisionPlan,
+        registry: &KernelRegistry,
+        config: RuntimeConfig,
+    ) -> Result<Self>
+    where
+        P: Default,
+    {
+        Self::with_pipeline_and_policy(backend, pipeline, precision, registry, config, P::default())
+    }
+    /// Construct an engine executing a validated multi-stage [`Pipeline`] with an explicit policy.
+    ///
+    /// # Errors
+    /// Returns a validation, unsupported, or capacity error if the pipeline, any stage graph, or
+    /// backend binding fails.
+    pub fn with_pipeline_and_policy(
+        backend: B,
+        pipeline: Pipeline,
+        precision: PrecisionPlan,
+        registry: &KernelRegistry,
+        config: RuntimeConfig,
+        policy: P,
+    ) -> Result<Self> {
+        let placement = config.cpu.placement.scheduler.clone();
+        placement.scope(|| Self::initialize(backend, pipeline, precision, registry, config, policy))
+    }
+    /// Configure the carried-state byte budget reserved by active streaming pipeline lanes.
+    ///
+    /// # Errors
+    /// Rejects a budget below active streaming lane usage.
+    pub fn set_carried_bytes_budget(&mut self, budget: u64) -> Result<()> {
+        self.state.set_carried_bytes_budget(budget)
+    }
+    /// Set the playback deadline (monotonic microseconds) for a request's downstream stage lane.
+    ///
+    /// # Errors
+    /// Returns a not-found error if the request or stage lane does not exist.
+    pub fn set_stage_playback_deadline(
+        &mut self,
+        request: RequestId,
+        stage: StageId,
+        deadline_us: Option<u64>,
+    ) -> Result<()> {
+        let runnable = {
+            let record = self
+                .host
+                .requests
+                .get_mut(request)
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "unknown request"))?;
+            let lane = record
+                .pipeline_lanes
+                .as_mut()
+                .and_then(|p| p.lane_mut(stage))
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "unknown pipeline stage lane"))?;
+            lane.playback_deadline_us = deadline_us;
+            matches!(record.status, crate::RequestStatus::Runnable)
+        };
+        if let Some(slot) = self.host.requests.slot(request) {
+            self.host.ready_index.invalidate(slot)?;
+        }
+        if runnable {
+            self.refresh_queue(request)?;
+        }
+        Ok(())
+    }
+    fn compile_pipeline(
+        backend: &mut B,
+        pipeline: &Pipeline,
+        precision: PrecisionPlan,
+        registry: &KernelRegistry,
+        workspace_bytes: u64,
+    ) -> Result<(BTreeMap<StageId, ExecutionProgram>, ExecutionProgram)> {
+        pipeline.validate()?;
+        let caps = backend.capabilities();
+        let mut stage_programs = BTreeMap::new();
+        let mut compiled_list = Vec::with_capacity(pipeline.stages().len());
+        let mut default_precision = Some(precision);
+        for (index, stage) in pipeline.stages().iter().enumerate() {
+            let program_id = ProgramId::new((index as u64) + 1)?;
+            let stage_precision = match stage.precision() {
+                Some(override_plan) => override_plan.clone(),
+                None => default_precision.take().ok_or_else(|| {
+                    Error::invalid(
+                        "multi-stage pipeline requires per-stage precision after stage 1",
+                    )
+                })?,
+            };
+            let graph = backend.stage_graph(stage)?;
+            let program = infer_compiler::compile(
+                program_id,
+                infer_compiler::lower(stage.model(), graph, stage_precision)?,
+                registry,
+                &caps,
+                workspace_bytes,
+            )?;
+            if stage.id() == StageId::ONE {
+                backend.validate_program(stage.model(), &program)?;
+            }
+            compiled_list.push(program.clone());
+            stage_programs.insert(stage.id(), program);
+        }
+        backend.bind_pipeline(pipeline, &compiled_list)?;
+        let primary = compiled_list
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::invalid("pipeline must contain at least one stage"))?;
+        Ok((stage_programs, primary))
     }
     fn initialize(
-        backend: B,
-        model: ModelIr,
+        mut backend: B,
+        pipeline: Pipeline,
         precision: PrecisionPlan,
         registry: &KernelRegistry,
         config: RuntimeConfig,
@@ -67,26 +186,34 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         let execution_profile = backend.execution_profile();
         config.resolve_concurrency(execution_profile.as_ref())?;
         config.validate()?;
+        let model = pipeline
+            .stages()
+            .first()
+            .ok_or_else(|| Error::invalid("pipeline must contain at least one stage"))?
+            .model()
+            .clone();
         // Resolve the deployment length contract before any resource is planned, so every entry
         // point, the workload plan and capacity planning share one set of numbers.
         let limits = crate::ResolvedLengthLimits::resolve(model.max_sequence, &config)?;
-        let program = infer_compiler::compile(
-            ProgramId::new(1)?,
-            infer_compiler::lower(&model, backend.execution_graph(&model)?, precision)?,
+        let (stage_programs, program) = Self::compile_pipeline(
+            &mut backend,
+            &pipeline,
+            precision,
             registry,
-            &backend.capabilities(),
             config.workspace_bytes,
         )?;
-        backend.validate_program(&model, &program)?;
         emit_startup_report(
             program.backend,
             execution_profile.as_ref(),
             program.report.as_ref(),
         );
+        let state_requests = config
+            .max_requests
+            .saturating_mul(pipeline.stages().len().max(1));
         let state = SequenceStates::with_capacity(
             config.num_gpu_blocks,
             config.block_size,
-            config.max_requests,
+            state_requests,
         )?;
         let guard = ProgressGuard::new(config.progress_limit)?;
         let (events, event_reader) = event_ring(config.event_capacity);
@@ -124,7 +251,9 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             replaying: false,
             preemption_focus: None,
             model,
+            pipeline,
             program,
+            stage_programs,
             config,
             limits,
             state,
@@ -252,7 +381,9 @@ where
             replaying: self.replaying,
             preemption_focus: self.preemption_focus,
             model: self.model,
+            pipeline: self.pipeline,
             program: self.program,
+            stage_programs: self.stage_programs,
             config: self.config,
             limits: self.limits,
             state: self.state,

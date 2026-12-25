@@ -24,6 +24,7 @@ fn prefill(
         },
         sampling: None,
         media: None,
+        stage: infer_core::StageId::ONE,
     })
 }
 
@@ -35,6 +36,7 @@ fn output(token: u32) -> TaskOutput {
             logits: Vec::new(),
             hidden: Vec::new(),
             tokens: Vec::new(),
+            audio_pcm24k: Vec::new(),
         },
     }
 }

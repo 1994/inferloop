@@ -118,5 +118,6 @@ fn placeholder(query: CostQuery) -> ReadyWork {
         remaining_latency_us: 0,
         remaining_completion_us: 0,
         last_service_us: 0,
+        link_capacity_rows: None,
     }
 }

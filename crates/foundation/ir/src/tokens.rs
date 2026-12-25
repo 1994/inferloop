@@ -127,6 +127,15 @@ pub enum ExecutionInput {
         position: usize,
         token: u32,
     },
+    /// Downstream multi-stage input consumed from device-resident link rings without token copies.
+    LinkRows {
+        /// Cumulative rows already consumed before this step.
+        position: usize,
+        /// Number of link rows consumed by this step.
+        count: usize,
+        /// Whether every incoming producer link has reached end-of-stream.
+        producer_eof: bool,
+    },
 }
 impl From<Vec<u32>> for ExecutionInput {
     fn from(tokens: Vec<u32>) -> Self {
@@ -170,7 +179,7 @@ impl ExecutionInput {
                 }
                 return Ok(Cow::Owned(prefix));
             }
-            Self::Prefill { .. } | Self::Decode { .. } => None,
+            Self::Prefill { .. } | Self::Decode { .. } | Self::LinkRows { .. } => None,
         }
         .ok_or_else(|| Error::invalid("invalid cache publication prefix"))
     }
@@ -180,7 +189,7 @@ impl ExecutionInput {
         match self {
             Self::Full(_) => 0,
             Self::Prefill { span, .. } => span.range.start,
-            Self::Decode { position, .. } => *position,
+            Self::Decode { position, .. } | Self::LinkRows { position, .. } => *position,
         }
     }
     #[must_use]
@@ -189,6 +198,9 @@ impl ExecutionInput {
             Self::Full(t) => t.len(),
             Self::Prefill { span, .. } => span.range.end,
             Self::Decode { position, .. } => position.saturating_add(1),
+            Self::LinkRows {
+                position, count, ..
+            } => position.saturating_add(*count),
         }
     }
     #[must_use]
@@ -201,6 +213,7 @@ impl ExecutionInput {
             Self::Full(_) => OutputReadout::Full,
             Self::Prefill { readout, .. } => *readout,
             Self::Decode { .. } => OutputReadout::Logits,
+            Self::LinkRows { .. } => OutputReadout::None,
         }
     }
     /// # Errors
@@ -212,6 +225,7 @@ impl ExecutionInput {
                 .ok_or_else(|| Error::invalid("token cursor exceeds input")),
             Self::Prefill { span, .. } if span.range.start == committed => Ok(span),
             Self::Decode { position, token } if *position == committed => Ok(from_ref(token)),
+            Self::LinkRows { .. } => Err(Error::invalid("link-row input carries no token delta")),
             _ => Err(Error::invalid("incremental token cursor mismatch")),
         }
     }

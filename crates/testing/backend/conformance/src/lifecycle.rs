@@ -1,5 +1,7 @@
 //! Core [`BackendProvider`] behavioral conformance checks.
-use infer_core::{DecisionId, Error, ErrorCode, ModelId, RequestId, Result, StateId, StepId};
+use infer_core::{
+    DecisionId, Error, ErrorCode, ModelId, RequestId, Result, StageId, StateId, StepId,
+};
 use infer_ir::{
     CostEstimate, ExecutionInput, ExecutionProgram, ExecutionRole, ExecutionTask, FinishedState,
     ModelIr, OutputReadout, PlannedWork, StepPlan, TaskOutput,
@@ -85,6 +87,7 @@ fn check_foreign_ticket<B: BackendProvider>(
         cost: CostEstimate::default(),
         graph: None,
         quantum_overrun: false,
+        stage: StageId::ONE,
     };
     let tasks = vec![ExecutionTask {
         generated_tokens: 0,
@@ -95,6 +98,7 @@ fn check_foreign_ticket<B: BackendProvider>(
         plain_greedy: false,
         publish_prefix: None,
         media: None,
+        stage: StageId::ONE,
     }];
     let mut foreign = peer.submit(program, &step, tasks)?;
     if backend.poll(&mut foreign).is_ok() {
@@ -417,6 +421,7 @@ fn submit_prefill<B: BackendProvider>(
         cost: CostEstimate::default(),
         graph: None,
         quantum_overrun: false,
+        stage: StageId::ONE,
     };
     let tasks = vec![ExecutionTask {
         generated_tokens: 0,
@@ -427,6 +432,7 @@ fn submit_prefill<B: BackendProvider>(
         plain_greedy: false,
         publish_prefix: None,
         media: None,
+        stage: StageId::ONE,
     }];
     backend.submit(program, &step, tasks)
 }
@@ -596,6 +602,7 @@ fn run_task_step<B: BackendProvider>(
         cost: CostEstimate::default(),
         graph: None,
         quantum_overrun: false,
+        stage: StageId::ONE,
     };
     let tasks = vec![ExecutionTask {
         generated_tokens: 0,
@@ -606,6 +613,7 @@ fn run_task_step<B: BackendProvider>(
         plain_greedy: false,
         publish_prefix: publish_prefix.then_some(end),
         media: None,
+        stage: StageId::ONE,
     }];
     let mut ticket = backend.submit(program, &step, tasks)?;
     let outputs = poll_until(backend, &mut ticket)?;

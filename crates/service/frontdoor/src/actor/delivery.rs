@@ -15,7 +15,9 @@ impl<B: BackendProvider> RuntimeActor<B> {
     pub(super) fn deliver(&mut self, generated: &mut Vec<EngineOutput>) {
         for event in generated.drain(..) {
             let (id, terminal) = match &event {
-                EngineOutput::Token { request, .. } => (*request, false),
+                EngineOutput::Token { request, .. } | EngineOutput::AudioFrame { request, .. } => {
+                    (*request, false)
+                }
                 EngineOutput::Finished(done) => (done.request, true),
             };
             if terminal {

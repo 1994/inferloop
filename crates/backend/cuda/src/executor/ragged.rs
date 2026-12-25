@@ -597,6 +597,7 @@ impl CudaExecutor {
                     logits: row_logits,
                     hidden: Vec::new(),
                     tokens: Vec::new(),
+                    audio_pcm24k: Vec::new(),
                 }
             } else {
                 state.program.note_burst(new_pos);

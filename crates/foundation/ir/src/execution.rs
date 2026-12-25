@@ -1,6 +1,8 @@
 use crate::kernel_catalog::SelectionGroup;
 use crate::{CapabilityRequirements, MediaPlan, PrecisionPlan};
-use infer_core::{DecisionId, KernelId, ModelId, OpId, ProgramId, RequestId, StateId, StepId};
+use infer_core::{
+    DecisionId, KernelId, ModelId, OpId, ProgramId, RequestId, StageId, StateId, StepId,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -26,6 +28,12 @@ const DEFER_CODE_PREEMPTION_FOCUS: u32 = 11;
 const DEFER_CODE_PREPARATION: u32 = 12;
 /// Stable event code for `DeferReason::PlanningBudget`.
 const DEFER_CODE_PLANNING_BUDGET: u32 = 13;
+/// Stable event code for `DeferReason::LinkCapacity`.
+const DEFER_CODE_LINK_CAPACITY: u32 = 14;
+
+const fn default_stage() -> StageId {
+    StageId::ONE
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Operation {
@@ -157,6 +165,10 @@ pub struct ReadyWork {
     pub remaining_latency_us: u64,
     pub remaining_completion_us: u64,
     pub last_service_us: u64,
+    /// Free capacity (in rows) across outgoing device links for a multi-stage producer;
+    /// `None` for single-stage requests and terminal stages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_capacity_rows: Option<usize>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlannedWork {
@@ -177,6 +189,9 @@ pub struct StepPlan {
     pub graph: Option<GraphVariant>,
     #[serde(default)]
     pub quantum_overrun: bool,
+    /// Pipeline stage executed by this step; defaults to stage 1 for single-stage models.
+    #[serde(default = "default_stage")]
+    pub stage: StageId,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeferReason {
@@ -191,12 +206,16 @@ pub enum DeferReason {
     EncoderBudget,
     ChunkLimit,
     AtomicCostLimit,
-    PreemptionFocus { request: RequestId },
+    PreemptionFocus {
+        request: RequestId,
+    },
     Preparation,
     PlanningBudget,
+    /// Outgoing device-resident pipeline link is full; producer waits for consumer drain.
+    LinkCapacity,
 }
 impl DeferReason {
-    pub const LABELS: [&'static str; 14] = [
+    pub const LABELS: [&'static str; 15] = [
         "max_num_batched_tokens",
         "gpu_budget",
         "workspace",
@@ -211,6 +230,7 @@ impl DeferReason {
         "preemption_focus",
         "preparation",
         "planning_budget",
+        "link_capacity",
     ];
     #[must_use]
     pub const fn code(&self) -> u32 {
@@ -229,6 +249,7 @@ impl DeferReason {
             Self::PreemptionFocus { .. } => DEFER_CODE_PREEMPTION_FOCUS,
             Self::Preparation => DEFER_CODE_PREPARATION,
             Self::PlanningBudget => DEFER_CODE_PLANNING_BUDGET,
+            Self::LinkCapacity => DEFER_CODE_LINK_CAPACITY,
         }
     }
 }
@@ -295,6 +316,8 @@ pub struct ExecutionTask {
     /// Prepared media for a prompt-prefill step. Retained by the request until the backend
     /// completes the media prefill; `None` for text and decode steps.
     pub media: Option<Arc<MediaPlan>>,
+    /// Pipeline stage executed by this task; [`StageId::ONE`] for single-stage models.
+    pub stage: StageId,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelOutput {
@@ -308,6 +331,9 @@ pub struct ModelOutput {
     /// Tokens the backend already decided for this step; empty when the engine samples.
     #[serde(default)]
     pub tokens: Vec<u32>,
+    /// Finalized 24 kHz mono PCM16 audio samples emitted by a streaming audio stage.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_pcm24k: Vec<i16>,
 }
 #[derive(Debug, Clone)]
 pub struct TaskOutput {
@@ -326,6 +352,7 @@ impl Clone for StepPlan {
             cost: self.cost,
             graph: self.graph.clone(),
             quantum_overrun: self.quantum_overrun,
+            stage: self.stage,
         }
     }
     fn clone_from(&mut self, source: &Self) {
@@ -335,6 +362,7 @@ impl Clone for StepPlan {
         self.role = source.role;
         self.cost = source.cost;
         self.quantum_overrun = source.quantum_overrun;
+        self.stage = source.stage;
         self.work.clone_from(&source.work);
         self.graph.clone_from(&source.graph);
     }

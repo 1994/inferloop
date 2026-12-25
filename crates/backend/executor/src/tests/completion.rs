@@ -20,6 +20,7 @@ fn task(request: u64, state: u64) -> Result<ExecutionTask> {
         sampling: None,
         generated_tokens: 0,
         media: None,
+        stage: infer_core::StageId::ONE,
     })
 }
 
@@ -50,6 +51,7 @@ fn step_plan(role: ExecutionRole, work: Vec<PlannedWork>) -> StepPlan {
         },
         graph: None,
         quantum_overrun: false,
+        stage: infer_core::StageId::ONE,
     }
 }
 

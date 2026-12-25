@@ -18,6 +18,7 @@ fn plan() -> StepPlan {
         cost: CostEstimate::default(),
         graph: None,
         quantum_overrun: false,
+        stage: infer_core::StageId::ONE,
     }
 }
 #[test]

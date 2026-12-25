@@ -310,12 +310,12 @@ pub trait ModelProvider: Send + Sync {
     /// # Errors
     /// Returns an unsupported or invalid-input error when the stage has no execution recipe.
     fn stage_graph(&self, stage: &Stage) -> Result<DataflowGraph> {
-        if stage.id == StageId::ONE {
-            self.graph(&stage.model)
+        if stage.id() == StageId::ONE {
+            self.graph(stage.model())
         } else {
             Err(Error::unsupported(format!(
                 "model provider has no execution recipe for stage {}",
-                stage.id
+                stage.id()
             )))
         }
     }

@@ -84,6 +84,7 @@ mod fixtures {
             cost: CostEstimate::default(),
             graph: None,
             quantum_overrun: false,
+            stage: StageId::ONE,
         };
         let mut t = b
             .submit(
@@ -100,6 +101,7 @@ mod fixtures {
                     sampling: None,
 
                     media: None,
+                    stage: StageId::ONE,
                 }],
             )
             .unwrap();
@@ -142,6 +144,7 @@ mod fixtures {
                 tokens: tokens.clone().into(),
                 sampling: None,
                 media: None,
+                stage: StageId::ONE,
             })
             .collect();
         let step = StepPlan {
@@ -153,6 +156,7 @@ mod fixtures {
             cost: CostEstimate::default(),
             graph: None,
             quantum_overrun: false,
+            stage: StageId::ONE,
         };
         let mut t = b.submit(p, &step, tasks).unwrap();
         let limit = Instant::now() + Duration::from_secs(10);

@@ -365,6 +365,7 @@ impl Stream {
                     self.publish(event);
                 }
             }
+            EngineOutput::AudioFrame { .. } => {}
             EngineOutput::Finished(result) => {
                 let reason = finish_reason(&result.reason)?;
                 let parse = self.parse;

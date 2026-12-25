@@ -415,14 +415,14 @@ fn canonical_merger_tensors_map_to_the_omni_spelling() {
 
 fn assert_talker_stage(pipeline: &infer_ir::Pipeline, prefix: &str, dir: Option<&str>) {
     let talker = pipeline.stage(TALKER_STAGE).unwrap();
-    assert_eq!(talker.kind, StageKind::Autoregressive);
-    assert_eq!(talker.weight_prefix, prefix);
-    assert_eq!(talker.component_dir.as_deref(), dir);
-    assert_eq!(talker.model.hidden_size, 1024);
-    assert_eq!(talker.model.vocab_size, 3072);
-    assert_eq!(talker.model.mixers.len(), 20);
+    assert_eq!(talker.kind(), StageKind::Autoregressive);
+    assert_eq!(talker.weight_prefix(), prefix);
+    assert_eq!(talker.component_dir(), dir);
+    assert_eq!(talker.model().hidden_size, 1024);
+    assert_eq!(talker.model().vocab_size, 3072);
+    assert_eq!(talker.model().mixers.len(), 20);
     assert!(matches!(
-        talker.model.feed_forward,
+        talker.model().feed_forward,
         FeedForward::Moe {
             experts: 128,
             active: 6,
@@ -432,7 +432,7 @@ fn assert_talker_stage(pipeline: &infer_ir::Pipeline, prefix: &str, dir: Option<
             ..
         }
     ));
-    let talker_rotary = talker.model.position.rotary().unwrap();
+    let talker_rotary = talker.model().position.rotary().unwrap();
     assert_eq!(talker_rotary.multimodal_sections, [24, 20, 20]);
     assert!(talker_rotary.interleaved);
 }
@@ -440,16 +440,16 @@ fn assert_talker_stage(pipeline: &infer_ir::Pipeline, prefix: &str, dir: Option<
 fn assert_code2wav_stage(pipeline: &infer_ir::Pipeline, prefix: &str, dir: Option<&str>) {
     let code2wav = pipeline.stage(CODE2WAV_STAGE).unwrap();
     assert!(matches!(
-        code2wav.kind,
+        code2wav.kind(),
         StageKind::Streaming { carried_bytes } if carried_bytes > 0
     ));
-    assert_eq!(code2wav.weight_prefix, prefix);
-    assert_eq!(code2wav.component_dir.as_deref(), dir);
-    assert_eq!(code2wav.model.heads, [Head::Audio]);
-    assert_eq!(code2wav.model.vocab_size, 4096);
-    assert_eq!(code2wav.model.mixers.len(), 8);
+    assert_eq!(code2wav.weight_prefix(), prefix);
+    assert_eq!(code2wav.component_dir(), dir);
+    assert_eq!(code2wav.model().heads, [Head::Audio]);
+    assert_eq!(code2wav.model().vocab_size, 4096);
+    assert_eq!(code2wav.model().mixers.len(), 8);
     assert!(matches!(
-        code2wav.model.mixers[0],
+        code2wav.model().mixers[0],
         Mixer::Attention {
             query_heads: 16,
             kv_heads: 16,
@@ -465,32 +465,35 @@ fn assert_omni_three_stage_pipeline(
     expected_prefixes: [&str; 3],
     expected_dirs: [Option<&str>; 3],
 ) {
-    assert_eq!(pipeline.stages.len(), 3);
-    assert_eq!(pipeline.links.len(), 3);
+    assert_eq!(pipeline.stages().len(), 3);
+    assert_eq!(pipeline.links().len(), 3);
     assert!(!pipeline.is_single_stage());
     assert!(pipeline.validate().is_ok());
 
     let thinker = pipeline.stage(THINKER_STAGE).unwrap();
-    assert_eq!(thinker.kind, StageKind::Autoregressive);
-    assert_eq!(thinker.weight_prefix, expected_prefixes[0]);
-    assert_eq!(thinker.component_dir.as_deref(), expected_dirs[0]);
-    assert_eq!(thinker.model.mixers.len(), 48);
+    assert_eq!(thinker.kind(), StageKind::Autoregressive);
+    assert_eq!(thinker.weight_prefix(), expected_prefixes[0]);
+    assert_eq!(thinker.component_dir(), expected_dirs[0]);
+    assert_eq!(thinker.model().mixers.len(), 48);
 
     assert_talker_stage(pipeline, expected_prefixes[1], expected_dirs[1]);
     assert_code2wav_stage(pipeline, expected_prefixes[2], expected_dirs[2]);
 
     assert_eq!(
-        pipeline.links[0].from,
+        pipeline.links()[0].from,
         (THINKER_STAGE, Tap::Hidden { layer: 24 })
     );
-    assert_eq!(pipeline.links[0].to, TALKER_STAGE);
-    assert_eq!(pipeline.links[1].from, (THINKER_STAGE, Tap::TokenEmbedding));
-    assert_eq!(pipeline.links[1].to, TALKER_STAGE);
+    assert_eq!(pipeline.links()[0].to, TALKER_STAGE);
     assert_eq!(
-        pipeline.links[2].from,
+        pipeline.links()[1].from,
+        (THINKER_STAGE, Tap::TokenEmbedding)
+    );
+    assert_eq!(pipeline.links()[1].to, TALKER_STAGE);
+    assert_eq!(
+        pipeline.links()[2].from,
         (TALKER_STAGE, Tap::Frames { groups: 16 })
     );
-    assert_eq!(pipeline.links[2].to, CODE2WAV_STAGE);
+    assert_eq!(pipeline.links()[2].to, CODE2WAV_STAGE);
 }
 
 #[test]
@@ -517,7 +520,7 @@ fn combined_audio_disabled_and_standalone_thinker_stay_single_stage() -> Result<
         assert!(imported.pipeline.is_none());
         let pipeline = QwenOmniProvider.pipeline(&imported)?;
         assert!(pipeline.is_single_stage());
-        assert_eq!(pipeline.stages[0].id, THINKER_STAGE);
+        assert_eq!(pipeline.stages()[0].id(), THINKER_STAGE);
     }
     Ok(())
 }
@@ -603,10 +606,10 @@ fn single_stage_provider_uses_default_pipeline() -> Result<()> {
     let imported = QwenProvider.import(ModelId::ONE, qwen_cfg)?;
     let pipeline = QwenProvider.pipeline(&imported)?;
     assert!(pipeline.is_single_stage());
-    assert!(pipeline.links.is_empty());
+    assert_eq!(pipeline.links(), []);
     assert!(
         QwenProvider
-            .stage_graph(&pipeline.stages[0])?
+            .stage_graph(&pipeline.stages()[0])?
             .hidden
             .is_some()
     );

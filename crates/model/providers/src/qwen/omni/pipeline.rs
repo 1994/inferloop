@@ -137,14 +137,14 @@ pub(super) fn build_omni_pipeline(
     }
     let accept_hidden_layer = talker_cfg.accept_hidden_layer;
     let frame_groups = talker_cfg.num_code_groups;
-    let thinker_stage = Stage {
-        id: THINKER_STAGE,
-        kind: StageKind::Autoregressive,
-        model: thinker,
-        precision: None,
-        weight_prefix: layout_prefix(layout, COMBINED_THINKER_STAGE_PREFIX),
-        component_dir: layout_dir(layout, THINKER_DIR),
-    };
+    let thinker_stage = Stage::new(
+        THINKER_STAGE,
+        StageKind::Autoregressive,
+        thinker,
+        None,
+        layout_prefix(layout, COMBINED_THINKER_STAGE_PREFIX),
+        layout_dir(layout, THINKER_DIR),
+    )?;
     let talker_stage = build_talker_stage(id, talker_cfg, layout)?;
     let code2wav_stage = build_code2wav_stage(id, code2wav_cfg, layout)?;
     let links = vec![
@@ -216,14 +216,14 @@ fn build_talker_stage(id: ModelId, cfg: TalkerConfig, layout: PipelineLayout) ->
             format: WeightFormat::Dense,
         },
     )?;
-    Ok(Stage {
-        id: TALKER_STAGE,
-        kind: StageKind::Autoregressive,
-        model: imported.model,
+    Stage::new(
+        TALKER_STAGE,
+        StageKind::Autoregressive,
+        imported.model,
         precision,
-        weight_prefix: layout_prefix(layout, COMBINED_TALKER_STAGE_PREFIX),
-        component_dir: layout_dir(layout, TALKER_DIR),
-    })
+        layout_prefix(layout, COMBINED_TALKER_STAGE_PREFIX),
+        layout_dir(layout, TALKER_DIR),
+    )
 }
 
 fn validate_code_predictor(cfg: &CodePredictorConfig, num_code_groups: usize) -> Result<()> {
@@ -313,14 +313,14 @@ fn build_code2wav_stage(
         topology: None,
         ple: None,
     };
-    Ok(Stage {
-        id: CODE2WAV_STAGE,
-        kind: StageKind::Streaming { carried_bytes },
+    Stage::new(
+        CODE2WAV_STAGE,
+        StageKind::Streaming { carried_bytes },
         model,
         precision,
-        weight_prefix: layout_prefix(layout, COMBINED_CODE2WAV_STAGE_PREFIX),
-        component_dir: layout_dir(layout, CODE2WAV_DIR),
-    })
+        layout_prefix(layout, COMBINED_CODE2WAV_STAGE_PREFIX),
+        layout_dir(layout, CODE2WAV_DIR),
+    )
 }
 
 fn validate_code2wav(cfg: &Code2WavConfig) -> Result<()> {

@@ -23,6 +23,8 @@ pub enum BlockedOn {
     Memory,
     Transfer,
     Preparation,
+    LinkCapacity,
+    LinkEmpty,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QueueState {

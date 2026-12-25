@@ -1,5 +1,5 @@
 //! Persistent immutable metadata slots. Readers retain an Arc until their fence/output work ends.
-use infer_core::{DecisionId, Error, ErrorCode, ProgramId, Result, StepId};
+use infer_core::{DecisionId, Error, ErrorCode, ProgramId, Result, StageId, StepId};
 use infer_ir::{CostEstimate, ExecutionRole, StepPlan};
 use std::mem::swap;
 use std::sync::Arc;
@@ -27,6 +27,7 @@ impl StepPool {
                 cost: CostEstimate::default(),
                 graph: None,
                 quantum_overrun: false,
+                stage: StageId::ONE,
             }))
         }
         if batch == 0 || batch > infer_gpu_api::MAX_SUBMISSION_BATCH {

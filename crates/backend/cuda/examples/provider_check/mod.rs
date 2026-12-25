@@ -9,7 +9,7 @@ use infer_backend_cuda::{
     loading::{LoadOptions, LoadedModel},
     resident::DeviceProgram,
 };
-use infer_core::{Error, ModelId, ProgramId, RequestId, StateId};
+use infer_core::{Error, ModelId, ProgramId, RequestId, StageId, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask, OutputReadout};
 use infer_model_input::{ChatMessage, ChatOptions, TextAssets};
 use infer_model_providers::default_registry;
@@ -142,6 +142,7 @@ fn check_reset_replay(
             tokens: prompt.to_vec().into(),
             sampling: None,
             media: None,
+            stage: StageId::ONE,
         }],
         prompt.len(),
     )?;
@@ -165,6 +166,7 @@ fn prefill_tasks(prompt: &[u32], states: [StateId; 2]) -> Result<Vec<ExecutionTa
             sampling: None,
 
             media: None,
+            stage: StageId::ONE,
         },
         ExecutionTask {
             generated_tokens: 0,
@@ -179,6 +181,7 @@ fn prefill_tasks(prompt: &[u32], states: [StateId; 2]) -> Result<Vec<ExecutionTa
             sampling: None,
 
             media: None,
+            stage: StageId::ONE,
         },
     ])
 }
@@ -218,6 +221,7 @@ fn generate(
                     sampling: None,
 
                     media: None,
+                    stage: StageId::ONE,
                 }],
                 1,
             )?
