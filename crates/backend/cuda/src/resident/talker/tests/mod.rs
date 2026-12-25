@@ -1,4 +1,4 @@
-use super::{CudaTalker, CudaTalkerConfig, FrameSampling};
+use super::{CudaTalker, CudaTalkerConfig, FrameSampling, SlotStepInput};
 use crate::device::CudaDevice;
 use crate::resident::vocoder::{CudaVocoder, load_safetensors_dir as load_vocoder_dir};
 use infer_core::Result;
@@ -205,4 +205,218 @@ fn cuda_real_30b_talker_latency_and_vocoder_sanity() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "cuda-model: requires CUDA device and real 30B talker checkpoint"]
+fn slot_batched_cuda_graph_matches_eager_single_slot() -> Result<()> {
+    const LEN_A: usize = 3;
+    const LEN_B: usize = 5;
+    const REQ_A: u64 = 101;
+    const REQ_B: u64 = 202;
+    const FRAMES: usize = 3;
+    const EOS_ID: u32 = 2150;
+    const SUPPRESS_TAIL: usize = 1024;
+
+    let talker_dir = Path::new("/home/r/models/Qwen3-Omni-30B-A3B-Instruct-NVFP4/talker");
+    let device = CudaDevice::new(0)?;
+    let talker = CudaTalker::from_safetensors_dir(device, talker_dir, "")?;
+    let h = talker.config().hidden_size;
+    let prefill_a: Vec<f32> = (0..LEN_A * h)
+        .map(|i| (f32::from(u8::try_from(i % 89).unwrap()) - 44.0) * 0.002)
+        .collect();
+    let prefill_b: Vec<f32> = (0..LEN_B * h)
+        .map(|i| (f32::from(u8::try_from((i + 17) % 83).unwrap()) - 41.0) * 0.002)
+        .collect();
+    let pos_a: Vec<[u32; 3]> = (0..LEN_A).map(|i| [u32::try_from(i).unwrap(); 3]).collect();
+    let pos_b: Vec<[u32; 3]> = (0..LEN_B).map(|i| [u32::try_from(i).unwrap(); 3]).collect();
+    let trail_a: Vec<f32> = (0..h)
+        .map(|i| (f32::from(u8::try_from(i % 53).unwrap()) - 26.0) * 0.001)
+        .collect();
+    let trail_b: Vec<f32> = (0..h)
+        .map(|i| (f32::from(u8::try_from((i + 7) % 47).unwrap()) - 23.0) * 0.001)
+        .collect();
+
+    let mut ref_a = talker.new_state(1, 16, 64)?;
+    let mut ref_b = talker.new_state(1, 16, 64)?;
+    let _ = talker.prefill(&mut ref_a, &prefill_a, &pos_a)?;
+    let _ = talker.prefill(&mut ref_b, &prefill_b, &pos_b)?;
+    let mut exp_a = Vec::with_capacity(FRAMES);
+    let mut exp_b = Vec::with_capacity(FRAMES);
+    for f in 0..FRAMES {
+        let f_u64 = u64::try_from(f).unwrap();
+        let samp_a = greedy_slot_sampling(SUPPRESS_TAIL, EOS_ID, REQ_A, f_u64);
+        let samp_b = greedy_slot_sampling(SUPPRESS_TAIL, EOS_ID, REQ_B, f_u64);
+        let (ca, _) = talker.step_frame_batched(&mut ref_a, 1, &trail_a, samp_a, false)?;
+        let (cb, _) = talker.step_frame_batched(&mut ref_b, 1, &trail_b, samp_b, false)?;
+        exp_a.push(ca);
+        exp_b.push(cb);
+    }
+
+    let mut s1g = talker.new_state(1, 16, 64)?;
+    let base_sampling = greedy_slot_sampling(SUPPRESS_TAIL, EOS_ID, 0, 0);
+    talker.warm_step_graphs(&mut s1g, &[1], base_sampling)?;
+    assert_eq!(s1g.step_graphs.len(), 1, "batch=1 graph not captured");
+    talker.prefill_slot(&mut s1g, 0, &prefill_a, &pos_a)?;
+    for (f, exp) in exp_a.iter().enumerate().take(FRAMES) {
+        let f_u64 = u64::try_from(f).unwrap();
+        let got = talker.step_slots(
+            &mut s1g,
+            &[SlotStepInput {
+                slot: 0,
+                request_id: REQ_A,
+                frame_idx: f_u64,
+                trailing_embed: &trail_a,
+            }],
+            base_sampling,
+        )?;
+        assert_eq!(got, *exp, "batch=1 graph frame {f} mismatch");
+    }
+
+    assert_slot_isolation_and_batch2_graph(
+        &talker,
+        SlotLane {
+            prefill: &prefill_a,
+            pos: &pos_a,
+            trailing: &trail_a,
+            expected_first: &exp_a[0],
+            request_id: REQ_A,
+        },
+        SlotLane {
+            prefill: &prefill_b,
+            pos: &pos_b,
+            trailing: &trail_b,
+            expected_first: &exp_b[0],
+            request_id: REQ_B,
+        },
+        FRAMES,
+        base_sampling,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct SlotLane<'a> {
+    prefill: &'a [f32],
+    pos: &'a [[u32; 3]],
+    trailing: &'a [f32],
+    expected_first: &'a [u32],
+    request_id: u64,
+}
+
+fn assert_slot_isolation_and_batch2_graph(
+    talker: &CudaTalker,
+    lane_a: SlotLane<'_>,
+    lane_b: SlotLane<'_>,
+    frames: usize,
+    sampling: FrameSampling,
+) -> Result<()> {
+    let mut isolated = talker.new_state(2, 16, 64)?;
+    talker.prefill_slot(&mut isolated, 0, lane_a.prefill, lane_a.pos)?;
+    talker.prefill_slot(&mut isolated, 1, lane_b.prefill, lane_b.pos)?;
+    let a_only = talker.step_slots(
+        &mut isolated,
+        &[SlotStepInput {
+            slot: 0,
+            request_id: lane_a.request_id,
+            frame_idx: 0,
+            trailing_embed: lane_a.trailing,
+        }],
+        sampling,
+    )?;
+    let b_only = talker.step_slots(
+        &mut isolated,
+        &[SlotStepInput {
+            slot: 1,
+            request_id: lane_b.request_id,
+            frame_idx: 0,
+            trailing_embed: lane_b.trailing,
+        }],
+        sampling,
+    )?;
+    assert_eq!(
+        a_only.as_slice(),
+        lane_a.expected_first,
+        "isolated slot 0 mismatch"
+    );
+    assert_eq!(
+        b_only.as_slice(),
+        lane_b.expected_first,
+        "isolated slot 1 mismatch"
+    );
+
+    let mut eager_s2 = talker.new_state(2, 16, 64)?;
+    talker.prefill_slot(&mut eager_s2, 0, lane_a.prefill, lane_a.pos)?;
+    talker.prefill_slot(&mut eager_s2, 1, lane_b.prefill, lane_b.pos)?;
+    let mut swapped_s2 = talker.new_state(2, 16, 64)?;
+    talker.prefill_slot(&mut swapped_s2, 1, lane_a.prefill, lane_a.pos)?;
+    talker.prefill_slot(&mut swapped_s2, 0, lane_b.prefill, lane_b.pos)?;
+    let mut graph_s2 = talker.new_state(2, 16, 64)?;
+    talker.warm_step_graphs(&mut graph_s2, &[1, 2], sampling)?;
+    assert_eq!(
+        graph_s2.step_graphs.len(),
+        2,
+        "batch=1,2 graphs not captured"
+    );
+    talker.prefill_slot(&mut graph_s2, 0, lane_a.prefill, lane_a.pos)?;
+    talker.prefill_slot(&mut graph_s2, 1, lane_b.prefill, lane_b.pos)?;
+
+    for f in 0..frames {
+        let f_u64 = u64::try_from(f).unwrap();
+        let fwd = [
+            SlotStepInput {
+                slot: 0,
+                request_id: lane_a.request_id,
+                frame_idx: f_u64,
+                trailing_embed: lane_a.trailing,
+            },
+            SlotStepInput {
+                slot: 1,
+                request_id: lane_b.request_id,
+                frame_idx: f_u64,
+                trailing_embed: lane_b.trailing,
+            },
+        ];
+        let rev = [
+            SlotStepInput {
+                slot: 1,
+                request_id: lane_a.request_id,
+                frame_idx: f_u64,
+                trailing_embed: lane_a.trailing,
+            },
+            SlotStepInput {
+                slot: 0,
+                request_id: lane_b.request_id,
+                frame_idx: f_u64,
+                trailing_embed: lane_b.trailing,
+            },
+        ];
+        let eager = talker.step_slots(&mut eager_s2, &fwd, sampling)?;
+        let graph = talker.step_slots(&mut graph_s2, &fwd, sampling)?;
+        let swapped = talker.step_slots(&mut swapped_s2, &rev, sampling)?;
+        assert_eq!(graph, eager, "batch=2 graph vs eager frame {f} mismatch");
+        assert_eq!(swapped, eager, "swapped slot assignment frame {f} mismatch");
+    }
+    Ok(())
+}
+
+fn greedy_slot_sampling(
+    suppress_tail: usize,
+    eos_id: u32,
+    request_id_base: u64,
+    frame_idx: u64,
+) -> FrameSampling {
+    FrameSampling {
+        greedy: true,
+        code0_temperature: 0.0,
+        code0_top_k: 0,
+        code0_top_p: 1.0,
+        code0_rep_penalty: 1.05,
+        suppress_tail,
+        eos_id,
+        pred_temperature: 0.0,
+        pred_top_k: 0,
+        pred_top_p: 1.0,
+        request_id_base,
+        frame_idx,
+    }
 }

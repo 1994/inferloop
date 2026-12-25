@@ -3,24 +3,28 @@
 //! Uses Tensor-Core `cublaslt::gemm_bf16` for dense projections, `vocoder-ops` for norms/casts/
 //! elementwise ops, and `talker-ops` for fused Q/K-norm+mRoPE+KV, `GQA`, packed `MoE`, embedding
 //! accumulation, and deterministic device-side sampling. Zero `unsafe` blocks.
+use super::slots::{STEP_META_ARRAYS, StepGraphKey};
 use super::weights::{
     CpLayerWeights, CudaTalkerConfig, CudaTalkerWeights, ResizeMlpWeights, TalkerLayerWeights,
     TalkerTensorMap, load_safetensors_dir, load_weights,
 };
 use crate::device::cublaslt::gemm_bf16;
 use crate::device::{CudaDevice, device_error};
-use crate::kernel_source::runtime::{Allocation, Device as Runtime, bf16};
+use crate::kernel_source::runtime::{Allocation, Device as Runtime, Graph, Staging, bf16};
 use crate::kernel_source::talker::{GqaAttnParams, QkRopeParams, SampleParams, TalkerLaunchers};
 use crate::kernel_source::vocoder::VocoderLaunchers;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::buffer::{Bf16, Buffer};
+use std::collections::BTreeMap;
 use std::fs::read;
 use std::path::Path;
 
 /// Number of 3D multimodal `RoPE` axes (`[t, h, w]`).
-const MROPE_AXES: usize = 3;
+pub(super) const MROPE_AXES: usize = 3;
 /// Maximum codec-0 history length tracked for device repetition penalty.
 const MAX_HISTORY_LEN: usize = 4096;
+/// Pinned host staging ring depth for asynchronous `HtoD` transfers.
+const STAGING_DEPTH: usize = 2;
 
 /// Sampling policy passed to [`CudaTalker::step_frame_batched`].
 #[derive(Debug, Clone, Copy)]
@@ -73,46 +77,68 @@ impl FrameSampling {
 }
 
 #[derive(Clone, Copy)]
-struct GemmShape {
-    rows: usize,
-    inputs: usize,
-    outputs: usize,
+pub(super) struct GemmShape {
+    pub(super) rows: usize,
+    pub(super) inputs: usize,
+    pub(super) outputs: usize,
 }
 
 /// Reusable batched KV caches and scratch allocations for [`CudaTalker`].
 pub struct CudaTalkerState {
-    max_batch: usize,
-    max_rows: usize,
-    max_seq: usize,
-    cp_max_seq: usize,
+    // Captured CUDA graphs must drop BEFORE any device allocation they reference.
+    pub(super) step_graphs: BTreeMap<(usize, StepGraphKey), Graph>,
+    pub(super) max_batch: usize,
+    pub(super) max_rows: usize,
+    pub(super) max_seq: usize,
+    pub(super) cp_max_seq: usize,
     past_pos: usize,
-    k_cache: Vec<Allocation<f32>>,
-    v_cache: Vec<Allocation<f32>>,
-    cp_k_cache: Vec<Allocation<f32>>,
-    cp_v_cache: Vec<Allocation<f32>>,
-    act_a: Allocation<f32>,
-    act_b: Allocation<f32>,
-    act_c: Allocation<f32>,
-    bf16_act: Allocation<bf16>,
-    q_buf: Allocation<f32>,
-    k_buf: Allocation<f32>,
-    v_buf: Allocation<f32>,
-    gate_buf: Allocation<f32>,
-    up_buf: Allocation<f32>,
-    router_buf: Allocation<f32>,
-    top_ids: Allocation<u32>,
-    top_weights: Allocation<f32>,
-    moe_act: Allocation<f32>,
-    shared_gate_buf: Allocation<f32>,
-    last_h_buf: Allocation<f32>,
-    logits_buf: Allocation<f32>,
-    cp_logits_buf: Allocation<f32>,
-    cp_in_buf: Allocation<f32>,
-    emb_sum_buf: Allocation<f32>,
-    codes_out_buf: Allocation<u32>,
-    history_buf: Allocation<u32>,
-    history_stride: usize,
+    pub(super) slot_past_pos: Vec<usize>,
+    pub(super) slot_history_len: Vec<usize>,
+    pub(super) k_cache: Vec<Allocation<f32>>,
+    pub(super) v_cache: Vec<Allocation<f32>>,
+    pub(super) cp_k_cache: Vec<Allocation<f32>>,
+    pub(super) cp_v_cache: Vec<Allocation<f32>>,
+    pub(super) act_a: Allocation<f32>,
+    pub(super) act_b: Allocation<f32>,
+    pub(super) act_c: Allocation<f32>,
+    pub(super) bf16_act: Allocation<bf16>,
+    pub(super) q_buf: Allocation<f32>,
+    pub(super) k_buf: Allocation<f32>,
+    pub(super) v_buf: Allocation<f32>,
+    pub(super) gate_buf: Allocation<f32>,
+    pub(super) up_buf: Allocation<f32>,
+    pub(super) router_buf: Allocation<f32>,
+    pub(super) top_ids: Allocation<u32>,
+    pub(super) top_weights: Allocation<f32>,
+    pub(super) moe_act: Allocation<f32>,
+    pub(super) shared_gate_buf: Allocation<f32>,
+    pub(super) last_h_buf: Allocation<f32>,
+    pub(super) logits_buf: Allocation<f32>,
+    pub(super) slot_last_h: Allocation<f32>,
+    pub(super) slot_logits: Allocation<f32>,
+    pub(super) cp_logits_buf: Allocation<f32>,
+    pub(super) cp_in_buf: Allocation<f32>,
+    pub(super) emb_sum_buf: Allocation<f32>,
+    pub(super) codes_out_buf: Allocation<u32>,
+    pub(super) history_buf: Allocation<u32>,
+    pub(super) history_stride: usize,
     history_len: usize,
+    pub(super) trailing_buf: Allocation<f32>,
+    pub(super) trailing_staging: Staging<f32>,
+    pub(super) prefill_pos_buf: Allocation<u32>,
+    pub(super) prefill_pos_staging: Staging<u32>,
+    pub(super) prefill_x_staging: Staging<f32>,
+    pub(super) step_meta_u32: Allocation<u32>,
+    pub(super) step_meta_staging: Staging<u32>,
+    pub(super) cp_pos_init: Allocation<u32>,
+    pub(super) cp_pos_steps: Allocation<u32>,
+    pub(super) resize_x_buf: Allocation<f32>,
+    pub(super) resize_mid_buf: Allocation<f32>,
+    pub(super) resize_out_buf: Allocation<f32>,
+    pub(super) resize_bf16_buf: Allocation<bf16>,
+    pub(super) resize_staging: Staging<f32>,
+    pub(super) meta_scratch: Vec<u32>,
+    pub(super) trailing_scratch: Vec<f32>,
 }
 
 impl CudaTalkerState {
@@ -131,11 +157,11 @@ impl CudaTalkerState {
 
 /// Native CUDA executor for the multi-codebook speech decoder and intra-step code predictor.
 pub struct CudaTalker {
-    device: CudaDevice,
-    config: CudaTalkerConfig,
-    weights: CudaTalkerWeights,
-    t_ops: TalkerLaunchers,
-    v_ops: VocoderLaunchers,
+    pub(super) device: CudaDevice,
+    pub(super) config: CudaTalkerConfig,
+    pub(super) weights: CudaTalkerWeights,
+    pub(super) t_ops: TalkerLaunchers,
+    pub(super) v_ops: VocoderLaunchers,
 }
 
 impl CudaTalker {
@@ -223,17 +249,24 @@ impl CudaTalker {
         let max_bf16 = (rows_cap * h.max(q_max).max(inter_max).max(c.thinker_hidden_size)).max(1);
         let zf = |n: usize| rt.zeros::<f32>(n.max(1)).map_err(device_error);
         let zu = |n: usize| rt.zeros::<u32>(n.max(1)).map_err(device_error);
+        let (cp_init_vec, cp_steps_vec) = build_cp_positions(max_batch, c.num_code_groups)?;
+        let resize_in = c.thinker_hidden_size;
+        let resize_inter = c.intermediate_size;
+        let meta_elems = STEP_META_ARRAYS * max_batch;
         Ok(CudaTalkerState {
+            step_graphs: BTreeMap::new(),
             max_batch,
             max_rows: rows_cap,
             max_seq,
             cp_max_seq,
             past_pos: 0,
+            slot_past_pos: vec![0; max_batch],
+            slot_history_len: vec![0; max_batch],
             k_cache,
             v_cache,
             cp_k_cache: cp_keys,
             cp_v_cache: cp_values,
-            act_a: zf(rows_cap * h.max(c.thinker_hidden_size))?,
+            act_a: zf(rows_cap * h.max(resize_in))?,
             act_b: zf(rows_cap * h.max(inter_max))?,
             act_c: zf(rows_cap * q_max.max(h))?,
             bf16_act: rt.zeros::<bf16>(max_bf16).map_err(device_error)?,
@@ -249,6 +282,8 @@ impl CudaTalker {
             shared_gate_buf: zf(rows_cap)?,
             last_h_buf: zf(max_batch * h)?,
             logits_buf: zf(max_batch * c.vocab_size)?,
+            slot_last_h: zf(max_batch * h)?,
+            slot_logits: zf(max_batch * c.vocab_size)?,
             cp_logits_buf: zf(max_batch * cp.vocab_size)?,
             cp_in_buf: zf(max_batch * 2 * h)?,
             emb_sum_buf: zf(max_batch * h)?,
@@ -256,6 +291,34 @@ impl CudaTalker {
             history_buf: zu(max_batch * history_stride)?,
             history_stride,
             history_len: 0,
+            trailing_buf: zf(max_batch * h)?,
+            trailing_staging: rt
+                .staging::<f32>((max_batch * h).max(1), STAGING_DEPTH)
+                .map_err(device_error)?,
+            prefill_pos_buf: zu(rows_cap * MROPE_AXES)?,
+            prefill_pos_staging: rt
+                .staging::<u32>((rows_cap * MROPE_AXES).max(1), STAGING_DEPTH)
+                .map_err(device_error)?,
+            prefill_x_staging: rt
+                .staging::<f32>((rows_cap * h).max(1), STAGING_DEPTH)
+                .map_err(device_error)?,
+            step_meta_u32: zu(meta_elems)?,
+            step_meta_staging: rt
+                .staging::<u32>(meta_elems.max(1), STAGING_DEPTH)
+                .map_err(device_error)?,
+            cp_pos_init: rt.upload(cp_init_vec).map_err(device_error)?,
+            cp_pos_steps: rt.upload(cp_steps_vec).map_err(device_error)?,
+            resize_x_buf: zf(rows_cap * resize_in)?,
+            resize_mid_buf: zf(rows_cap * resize_inter)?,
+            resize_out_buf: zf(rows_cap * h)?,
+            resize_bf16_buf: rt
+                .zeros::<bf16>((rows_cap * resize_in.max(resize_inter)).max(1))
+                .map_err(device_error)?,
+            resize_staging: rt
+                .staging::<f32>((rows_cap * resize_in).max(1), STAGING_DEPTH)
+                .map_err(device_error)?,
+            meta_scratch: vec![0_u32; meta_elems],
+            trailing_scratch: Vec::with_capacity(max_batch * h),
         })
     }
 
@@ -780,7 +843,7 @@ impl CudaTalker {
         Ok(())
     }
 
-    fn run_talker_moe(
+    pub(super) fn run_talker_moe(
         &self,
         state: &CudaTalkerState,
         stream: usize,
@@ -1168,7 +1231,7 @@ impl CudaTalker {
         Ok(())
     }
 
-    fn run_cp_mlp(
+    pub(super) fn run_cp_mlp(
         &self,
         state: &CudaTalkerState,
         stream: usize,
@@ -1237,7 +1300,7 @@ impl CudaTalker {
         clippy::too_many_arguments,
         reason = "Explicit cuBLAS BF16 GEMM operands"
     )]
-    fn run_linear(
+    pub(super) fn run_linear(
         &self,
         stream: usize,
         x: &Allocation<f32>,
@@ -1289,26 +1352,53 @@ fn alloc_kv_pair(rt: &Runtime, layers: usize, elems: usize) -> Result<KvCachePai
     Ok((keys, values))
 }
 
-fn to_u32(v: usize) -> Result<u32> {
+pub(super) fn to_u32(v: usize) -> Result<u32> {
     u32::try_from(v).map_err(|_| Error::invalid("talker extent exceeds u32"))
 }
 
-fn slice_f32(alloc: &Allocation<f32>, len: usize) -> Result<Buffer<'_, f32>> {
+pub(super) fn slice_f32(alloc: &Allocation<f32>, len: usize) -> Result<Buffer<'_, f32>> {
     alloc.operand().slice(0..len).map_err(device_error)
 }
 
-fn slice_f32_off(alloc: &Allocation<f32>, off: usize, len: usize) -> Result<Buffer<'_, f32>> {
+pub(super) fn slice_f32_off(
+    alloc: &Allocation<f32>,
+    off: usize,
+    len: usize,
+) -> Result<Buffer<'_, f32>> {
     alloc.operand().slice(off..off + len).map_err(device_error)
 }
 
-fn slice_bf16(alloc: &Allocation<bf16>, len: usize) -> Result<Buffer<'_, Bf16>> {
+pub(super) fn slice_bf16(alloc: &Allocation<bf16>, len: usize) -> Result<Buffer<'_, Bf16>> {
     alloc.operand().slice(0..len).map_err(device_error)
 }
 
-fn slice_u32(alloc: &Allocation<u32>, len: usize) -> Result<Buffer<'_, u32>> {
+pub(super) fn slice_u32(alloc: &Allocation<u32>, len: usize) -> Result<Buffer<'_, u32>> {
     alloc.operand().slice(0..len).map_err(device_error)
 }
 
-fn slice_u32_off(alloc: &Allocation<u32>, off: usize, len: usize) -> Result<Buffer<'_, u32>> {
+pub(super) fn slice_u32_off(
+    alloc: &Allocation<u32>,
+    off: usize,
+    len: usize,
+) -> Result<Buffer<'_, u32>> {
     alloc.operand().slice(off..off + len).map_err(device_error)
+}
+
+fn build_cp_positions(max_batch: usize, num_code_groups: usize) -> Result<(Vec<u32>, Vec<u32>)> {
+    let mut cp_init_vec = Vec::with_capacity(max_batch * 2 * MROPE_AXES);
+    for _ in 0..max_batch {
+        cp_init_vec.extend_from_slice(&[0, 0, 0, 1, 1, 1]);
+    }
+    let step_groups = num_code_groups.saturating_sub(2);
+    let mut cp_steps_vec = Vec::with_capacity((step_groups * max_batch * MROPE_AXES).max(1));
+    for g in 1..num_code_groups.saturating_sub(1) {
+        let p = to_u32(g + 1)?;
+        for _ in 0..max_batch {
+            cp_steps_vec.extend_from_slice(&[p, p, p]);
+        }
+    }
+    if cp_steps_vec.is_empty() {
+        cp_steps_vec.push(0);
+    }
+    Ok((cp_init_vec, cp_steps_vec))
 }

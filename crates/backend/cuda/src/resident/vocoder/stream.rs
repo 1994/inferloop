@@ -6,7 +6,7 @@ use super::weights::{
 };
 use crate::device::cublaslt::gemm_bf16;
 use crate::device::{CudaDevice, device_error};
-use crate::kernel_source::runtime::{Allocation, bf16};
+use crate::kernel_source::runtime::{Allocation, Staging, bf16};
 use crate::kernel_source::vocoder::VocoderLaunchers;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::buffer::{Bf16, Buffer};
@@ -27,6 +27,9 @@ const AUTOTUNE_CHUNKS: [usize; 4] = [1, 2, 4, 8];
 /// PCM16 full-scale amplitude factor.
 const PCM16_SCALE: f32 = 32_767.0;
 
+/// Pinned host staging ring depth for zero-allocation codec frame uploads.
+const CODES_STAGING_DEPTH: usize = 2;
+
 /// Reusable per-stream carried state and scratch buffers for [`CudaVocoder`].
 pub struct CudaVocoderState {
     max_chunk_frames: usize,
@@ -46,6 +49,8 @@ pub struct CudaVocoderState {
     gate_buf: Allocation<f32>,
     up_buf: Allocation<f32>,
     out_buf: Allocation<f32>,
+    codes_buf: Allocation<u32>,
+    codes_staging: Staging<u32>,
     f32_scratch: Vec<f32>,
 }
 
@@ -67,6 +72,10 @@ fn slice_f32(alloc: &Allocation<f32>, len: usize) -> Result<Buffer<'_, f32>> {
 }
 
 fn slice_bf16(alloc: &Allocation<bf16>, len: usize) -> Result<Buffer<'_, Bf16>> {
+    alloc.operand().slice(0..len).map_err(device_error)
+}
+
+fn slice_u32(alloc: &Allocation<u32>, len: usize) -> Result<Buffer<'_, u32>> {
     alloc.operand().slice(0..len).map_err(device_error)
 }
 
@@ -237,6 +246,12 @@ impl CudaVocoder {
                 .zeros::<f32>((max_k * c.intermediate_size).max(1))
                 .map_err(device_error)?,
             out_buf: rt.zeros::<f32>(out_elems.max(1)).map_err(device_error)?,
+            codes_buf: rt
+                .zeros::<u32>((max_k * c.spec.num_quantizers).max(1))
+                .map_err(device_error)?,
+            codes_staging: rt
+                .staging::<u32>((max_k * c.spec.num_quantizers).max(1), CODES_STAGING_DEPTH)
+                .map_err(device_error)?,
             f32_scratch: Vec::with_capacity(out_elems),
         })
     }
@@ -323,12 +338,11 @@ impl CudaVocoder {
                 state.max_chunk_frames
             )));
         }
-        let codes_dev = self
-            .device
-            .runtime()
-            .upload(codes.to_vec())
+        let rt = self.device.runtime();
+        let codes_dst = slice_u32(&state.codes_buf, expected_codes)?;
+        rt.enqueue(|t| t.upload(&mut state.codes_staging, codes_dst, codes))
             .map_err(device_error)?;
-        let out_samples = self.run_pipeline(state, &codes_dev, frames)?;
+        let out_samples = self.run_pipeline(state, frames)?;
         if out_samples > 0 {
             let out_slice = slice_f32(&state.out_buf, out_samples)?;
             let host = self
@@ -397,12 +411,7 @@ impl CudaVocoder {
         Ok(all)
     }
 
-    fn run_pipeline(
-        &self,
-        state: &mut CudaVocoderState,
-        codes_dev: &Allocation<u32>,
-        frames: usize,
-    ) -> Result<usize> {
+    fn run_pipeline(&self, state: &mut CudaVocoderState, frames: usize) -> Result<usize> {
         let stream = self.device.tile().stream_id();
         let mut hist_idx = 0usize;
         let mut prev_idx = 0usize;
@@ -410,7 +419,7 @@ impl CudaVocoder {
         // 1. Codebook embedding mean -> act_a.
         self.launchers.codebook_embed_mean(
             stream,
-            codes_dev.operand(),
+            state.codes_buf.operand(),
             self.weights.code_embedding.operand(),
             slice_f32(&state.act_a, frames * h)?,
             frames,

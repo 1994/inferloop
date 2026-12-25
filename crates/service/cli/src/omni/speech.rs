@@ -1,41 +1,42 @@
 //! Streaming speech synthesis worker backing `/v1/omni/sessions` on CUDA and Metal.
+#[cfg(cuda_backend)]
+use super::batch::CudaBatchedEngine;
 use super::embeddings::EmbedTable;
-#[cfg(cuda_backend)]
-use infer_backend_cuda::resident::talker::{CudaTalker, CudaTalkerState, FrameSampling};
-#[cfg(cuda_backend)]
-use infer_backend_cuda::resident::vocoder::{CudaVocoder, CudaVocoderState};
-#[cfg(metal_backend)]
+#[cfg(all(not(cuda_backend), metal_backend))]
 use infer_backend_metal::{MetalTalker, MetalTalkerState, MetalVocoder, MetalVocoderState};
 use infer_core::{Error, RequestId, Result};
 use infer_model_input::TextAssets;
-#[cfg(metal_backend)]
-use infer_model_input::talker::TalkerSampler;
+#[cfg(all(not(cuda_backend), metal_backend))]
 use infer_model_input::talker::{
     CodecSamplingConfig, TalkerPromptConfig, TalkerPromptInputs, TalkerPromptRow, TalkerRowSource,
-    build_talker_prompt_plan,
+    TalkerSampler, build_talker_prompt_plan,
 };
 use infer_realtime::{EngineEvent, TALKER_FRAME_SAMPLES_24K};
 use serde::Deserialize;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
+#[cfg(not(cuda_backend))]
+use std::collections::VecDeque;
 use std::fs::read;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use tokio::sync::{mpsc, oneshot};
+#[cfg(not(cuda_backend))]
 use tracing::{debug, warn};
 
 const TALKER_CONFIG_FILE: &str = "config.json";
-const DEFAULT_MAX_TALKER_SEQ: usize = 1024;
-const DEFAULT_MAX_TALKER_PREFILL: usize = 512;
-const DEFAULT_MAX_SPEECH_FRAMES: usize = 600;
-const TALKER_KV_HEADROOM: usize = 16;
+pub(super) const DEFAULT_MAX_TALKER_SEQ: usize = 1024;
+pub(super) const DEFAULT_MAX_TALKER_PREFILL: usize = 512;
+pub(super) const DEFAULT_MAX_SPEECH_FRAMES: usize = 600;
+pub(super) const TALKER_KV_HEADROOM: usize = 16;
 const ASSISTANT_HEADER_TOKENS: usize = 3;
-const FIRST_VOCODER_CHUNK_FRAMES: usize = 2;
+pub(super) const FIRST_VOCODER_CHUNK_FRAMES: usize = 2;
+#[cfg(not(cuda_backend))]
 const STEADY_VOCODER_CHUNK_FRAMES: usize = 4;
 const SPEECH_JOB_QUEUE_CAPACITY: usize = 8;
-const DEFAULT_SUPPRESS_TAIL_TOKENS: usize = 1024;
-const DEFAULT_CODEC_VOCAB_SIZE: usize = 3072;
+pub(super) const DEFAULT_SUPPRESS_TAIL_TOKENS: usize = 1024;
+pub(super) const DEFAULT_CODEC_VOCAB_SIZE: usize = 3072;
 const THINKER_EMBED_CANDIDATES: &[&str] = &[
     "model.embed_tokens.weight",
     "thinker.model.embed_tokens.weight",
@@ -52,7 +53,7 @@ const DEFAULT_TTS_EOS: &str = "<tts_text_eod>";
 const IM_START_TOKEN: &str = "<|im_start|>";
 const ASSISTANT_ROLE_TEXT: &str = "assistant\n";
 const DEFAULT_SPEAKER_NAME: &str = "chelsie";
-const MROPE_AXES: usize = 3;
+pub(super) const MROPE_AXES: usize = 3;
 
 /// Parsed speech-decoder metadata needed to build prompt plans and resolve speakers.
 #[derive(Debug, Clone, Deserialize)]
@@ -168,6 +169,32 @@ impl SpeechWorker {
                 meta.thinker_hidden_size
             )));
         }
+        #[cfg(cuda_backend)]
+        {
+            let engine = CudaBatchedEngine::open(
+                device_index,
+                talker_dir,
+                code2wav_dir,
+                meta,
+                special,
+                thinker_embeds,
+                codec_embeds,
+            )?;
+            let (tx, rx) = mpsc::channel::<SpeechJob>(SPEECH_JOB_QUEUE_CAPACITY);
+            let sender = tx.clone();
+            let handle = thread::Builder::new()
+                .name("infer-omni-speech".to_owned())
+                .spawn(move || engine.run_loop(rx))
+                .map_err(|e| Error::invalid(format!("spawn speech worker thread: {e}")))?;
+            Ok((
+                Self {
+                    tx: Some(tx),
+                    handle: Some(handle),
+                },
+                sender,
+            ))
+        }
+        #[cfg(not(cuda_backend))]
         let mut synth = SpeechSynthesizer::open(
             device_index,
             talker_dir,
@@ -177,28 +204,31 @@ impl SpeechWorker {
             thinker_embeds,
             codec_embeds,
         )?;
-        let (tx, mut rx) = mpsc::channel::<SpeechJob>(SPEECH_JOB_QUEUE_CAPACITY);
-        let sender = tx.clone();
-        let handle = thread::Builder::new()
-            .name("infer-omni-speech".to_owned())
-            .spawn(move || {
-                while let Some(job) = rx.blocking_recv() {
-                    let cancel = Arc::clone(&job.cancel_flag);
-                    let request_id = job.request_id;
-                    let result = synth.run_job(job, &cancel);
-                    if let Err(ref err) = result {
-                        warn!(request = request_id.get(), error = %err, "omni speech synthesis failed");
+        #[cfg(not(cuda_backend))]
+        {
+            let (tx, mut rx) = mpsc::channel::<SpeechJob>(SPEECH_JOB_QUEUE_CAPACITY);
+            let sender = tx.clone();
+            let handle = thread::Builder::new()
+                .name("infer-omni-speech".to_owned())
+                .spawn(move || {
+                    while let Some(job) = rx.blocking_recv() {
+                        let cancel = Arc::clone(&job.cancel_flag);
+                        let request_id = job.request_id;
+                        let result = synth.run_job(job, &cancel);
+                        if let Err(ref err) = result {
+                            warn!(request = request_id.get(), error = %err, "omni speech synthesis failed");
+                        }
                     }
-                }
-            })
-            .map_err(|e| Error::invalid(format!("spawn speech worker thread: {e}")))?;
-        Ok((
-            Self {
-                tx: Some(tx),
-                handle: Some(handle),
-            },
-            sender,
-        ))
+                })
+                .map_err(|e| Error::invalid(format!("spawn speech worker thread: {e}")))?;
+            Ok((
+                Self {
+                    tx: Some(tx),
+                    handle: Some(handle),
+                },
+                sender,
+            ))
+        }
     }
 }
 
@@ -212,16 +242,8 @@ impl Drop for SpeechWorker {
     }
 }
 
+#[cfg(not(cuda_backend))]
 enum SpeechBackend {
-    #[cfg(cuda_backend)]
-    Cuda {
-        talker: CudaTalker,
-        vocoder: CudaVocoder,
-        t_state: CudaTalkerState,
-        v_state: CudaVocoderState,
-        t_max_rows: usize,
-        t_max_seq: usize,
-    },
     #[cfg(metal_backend)]
     Metal {
         talker: MetalTalker,
@@ -233,25 +255,10 @@ enum SpeechBackend {
     },
 }
 
+#[cfg(not(cuda_backend))]
 impl SpeechBackend {
     fn open(device_index: usize, talker_dir: &Path, code2wav_dir: &Path) -> Result<Self> {
-        #[cfg(cuda_backend)]
-        let mut backend = {
-            let talker = CudaTalker::open_dir(device_index, talker_dir, "")?;
-            let vocoder = CudaVocoder::open_dir(device_index, code2wav_dir)?;
-            let t_state =
-                talker.new_state(1, DEFAULT_MAX_TALKER_PREFILL, DEFAULT_MAX_TALKER_SEQ)?;
-            let v_state = vocoder.new_state(STEADY_VOCODER_CHUNK_FRAMES)?;
-            Self::Cuda {
-                talker,
-                vocoder,
-                t_state,
-                v_state,
-                t_max_rows: DEFAULT_MAX_TALKER_PREFILL,
-                t_max_seq: DEFAULT_MAX_TALKER_SEQ,
-            }
-        };
-        #[cfg(all(not(cuda_backend), metal_backend))]
+        #[cfg(metal_backend)]
         let mut backend = {
             let _ = device_index;
             let talker = MetalTalker::open_dir(talker_dir, "")?;
@@ -267,52 +274,16 @@ impl SpeechBackend {
                 t_max_seq: DEFAULT_MAX_TALKER_SEQ,
             }
         };
-        #[cfg(all(not(cuda_backend), not(metal_backend)))]
-        {
-            let _ = (device_index, talker_dir, code2wav_dir);
-            return Err(Error::unsupported(
-                "omni speech synthesis requires CUDA or Metal backend",
-            ));
-        }
-        #[cfg(any(cuda_backend, metal_backend))]
+        #[cfg(metal_backend)]
         {
             backend.warmup()?;
             Ok(backend)
         }
     }
 
-    #[cfg(any(cuda_backend, metal_backend))]
+    #[cfg(metal_backend)]
     fn warmup(&mut self) -> Result<()> {
         match self {
-            #[cfg(cuda_backend)]
-            Self::Cuda {
-                talker,
-                vocoder,
-                t_state,
-                v_state,
-                ..
-            } => {
-                let hidden = talker.config().hidden_size;
-                let groups = talker.config().num_code_groups;
-                let zero_emb = vec![0.0_f32; hidden];
-                let _ = talker.prefill(t_state, &zero_emb, &[[0, 0, 0]])?;
-                let _ = talker.step_frame_batched(
-                    t_state,
-                    1,
-                    &zero_emb,
-                    FrameSampling::greedy(0, 0, 0),
-                    false,
-                )?;
-                let mut pcm = Vec::new();
-                for chunk in [FIRST_VOCODER_CHUNK_FRAMES, STEADY_VOCODER_CHUNK_FRAMES] {
-                    let codes = vec![0_u32; chunk * groups];
-                    pcm.clear();
-                    vocoder.decode_pcm16_into(v_state, &codes, chunk, &mut pcm)?;
-                }
-                vocoder.reset_state(v_state)?;
-                Ok(())
-            }
-            #[cfg(metal_backend)]
             Self::Metal {
                 talker,
                 vocoder,
@@ -343,8 +314,6 @@ impl SpeechBackend {
 
     fn project_text(&self, rows: &[f32], count: usize) -> Result<Vec<f32>> {
         match self {
-            #[cfg(cuda_backend)]
-            Self::Cuda { talker, .. } => talker.project_text(rows, count),
             #[cfg(metal_backend)]
             Self::Metal { talker, .. } => talker.project_text(rows, count),
         }
@@ -352,8 +321,6 @@ impl SpeechBackend {
 
     const fn vocab_size(&self) -> usize {
         match self {
-            #[cfg(cuda_backend)]
-            Self::Cuda { talker, .. } => talker.config().vocab_size,
             #[cfg(metal_backend)]
             Self::Metal { talker, .. } => talker.config().vocab_size,
         }
@@ -361,14 +328,13 @@ impl SpeechBackend {
 
     const fn hidden_size(&self) -> usize {
         match self {
-            #[cfg(cuda_backend)]
-            Self::Cuda { talker, .. } => talker.config().hidden_size,
             #[cfg(metal_backend)]
             Self::Metal { talker, .. } => talker.config().hidden_size,
         }
     }
 }
 
+#[cfg(not(cuda_backend))]
 struct SpeechSynthesizer {
     backend: SpeechBackend,
     meta: TalkerMeta,
@@ -380,6 +346,7 @@ struct SpeechSynthesizer {
     tts_eos_proj: Vec<f32>,
 }
 
+#[cfg(not(cuda_backend))]
 impl SpeechSynthesizer {
     fn open(
         device_index: usize,
@@ -469,19 +436,24 @@ impl SpeechSynthesizer {
             .min(DEFAULT_SUPPRESS_TAIL_TOKENS);
         let mut pending_text: VecDeque<Vec<f32>> = VecDeque::new();
         let mut text_closed = false;
-        let mut emit_ctx = AudioEmitter {
-            request_id: job.request_id,
-            groups: self.meta.num_code_groups,
-            event_tx: &job.event_tx,
+        let mut frame_codes =
+            Vec::with_capacity(STEADY_VOCODER_CHUNK_FRAMES * self.meta.num_code_groups);
+        let mut queued_frames = 0usize;
+        let mut first_flushed = false;
+        let mut pcm_scratch = Vec::new();
+        let mut pcm_remainder = Vec::new();
+        let mut emit_ctx = AudioEmitter::from_parts(
+            job.request_id,
+            self.meta.num_code_groups,
+            &job.event_tx,
             cancel,
-            frame_codes: Vec::with_capacity(
-                STEADY_VOCODER_CHUNK_FRAMES * self.meta.num_code_groups,
-            ),
-            queued_frames: 0,
-            first_flushed: false,
-            pcm_scratch: Vec::new(),
-            pcm_remainder: Vec::new(),
-        };
+            STEADY_VOCODER_CHUNK_FRAMES,
+            &mut frame_codes,
+            &mut queued_frames,
+            &mut first_flushed,
+            &mut pcm_scratch,
+            &mut pcm_remainder,
+        );
         let sampling_cfg = CodecSamplingConfig::default();
         self.drive_stream(
             job.request_id,
@@ -588,27 +560,6 @@ impl SpeechSynthesizer {
             cancel,
         };
         match &mut self.backend {
-            #[cfg(cuda_backend)]
-            SpeechBackend::Cuda {
-                talker,
-                vocoder,
-                t_state,
-                v_state,
-                t_max_rows,
-                t_max_seq,
-            } => drive_cuda_inner(
-                talker,
-                vocoder,
-                t_state,
-                v_state,
-                t_max_rows,
-                t_max_seq,
-                &self.thinker_embeds,
-                &self.tts_pad_proj,
-                &self.tts_eos_proj,
-                self.meta.codec_eos_token_id,
-                &mut ctx,
-            ),
             #[cfg(metal_backend)]
             SpeechBackend::Metal {
                 talker,
@@ -634,92 +585,7 @@ impl SpeechSynthesizer {
     }
 }
 
-#[cfg(cuda_backend)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Disjoint backend and synthesizer borrows"
-)]
-fn drive_cuda_inner(
-    talker: &CudaTalker,
-    vocoder: &CudaVocoder,
-    t_state: &mut CudaTalkerState,
-    v_state: &mut CudaVocoderState,
-    t_max_rows: &mut usize,
-    t_max_seq: &mut usize,
-    thinker_embeds: &EmbedTable,
-    tts_pad_proj: &[f32],
-    tts_eos_proj: &[f32],
-    eos_id: u32,
-    ctx: &mut StreamLoop<'_, '_>,
-) -> Result<()> {
-    let need_rows = ctx.pos_3d.len() + TALKER_KV_HEADROOM;
-    let need_seq = ctx.pos_3d.len() + DEFAULT_MAX_SPEECH_FRAMES + TALKER_KV_HEADROOM;
-    if need_rows > *t_max_rows || need_seq > *t_max_seq {
-        let new_rows = (*t_max_rows).max(need_rows);
-        let new_seq = (*t_max_seq).max(need_seq);
-        *t_state = talker.new_state(1, new_rows, new_seq)?;
-        *t_max_rows = new_rows;
-        *t_max_seq = new_seq;
-    }
-    vocoder.reset_state(v_state)?;
-    let _ = talker.prefill(t_state, ctx.prefill_embeds, ctx.pos_3d)?;
-    for frame in 0..DEFAULT_MAX_SPEECH_FRAMES {
-        if ctx.cancel.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let Some(trailing) = pop_trailing_embed_with(
-            thinker_embeds,
-            tts_pad_proj,
-            tts_eos_proj,
-            |raw| talker.project_text(raw, 1),
-            ctx.token_rx,
-            ctx.pending_text,
-            ctx.text_closed,
-            ctx.cancel,
-        )?
-        else {
-            return Ok(());
-        };
-        let frame_idx = u64::try_from(frame).map_err(|_| Error::invalid("frame index overflow"))?;
-        let code0_top_k = u32::try_from(ctx.sampling_cfg.code0_top_k)
-            .map_err(|_| Error::invalid("code0_top_k overflow"))?;
-        let pred_top_k = u32::try_from(ctx.sampling_cfg.predictor_top_k)
-            .map_err(|_| Error::invalid("pred_top_k overflow"))?;
-        let sampling = FrameSampling {
-            suppress_tail: ctx.suppress_tail,
-            eos_id,
-            code0_temperature: ctx.sampling_cfg.code0_temperature,
-            code0_top_k,
-            code0_top_p: ctx.sampling_cfg.code0_top_p,
-            code0_rep_penalty: ctx.sampling_cfg.code0_repetition_penalty,
-            pred_temperature: ctx.sampling_cfg.predictor_temperature,
-            pred_top_k,
-            pred_top_p: ctx.sampling_cfg.predictor_top_p,
-            greedy: ctx.sampling_cfg.greedy,
-            request_id_base: ctx.request_id.get(),
-            frame_idx,
-        };
-        let (codes, _) = talker.step_frame_batched(t_state, 1, &trailing, sampling, false)?;
-        let primary = codes.first().copied().unwrap_or(eos_id);
-        if primary == eos_id {
-            break;
-        }
-        ctx.emitter.push_frame(&codes, |chunk, count, out| {
-            vocoder.decode_pcm16_into(v_state, chunk, count, out)
-        })?;
-    }
-    if !ctx.cancel.load(Ordering::Acquire) {
-        ctx.emitter
-            .flush_all(|chunk, count, out| vocoder.decode_pcm16_into(v_state, chunk, count, out))?;
-    }
-    debug!(
-        request = ctx.request_id.get(),
-        "CUDA speech synthesis finished"
-    );
-    Ok(())
-}
-
-#[cfg(metal_backend)]
+#[cfg(all(not(cuda_backend), metal_backend))]
 #[expect(
     clippy::too_many_arguments,
     reason = "Disjoint backend and synthesizer borrows"
@@ -807,6 +673,7 @@ fn drive_metal_inner(
     clippy::too_many_arguments,
     reason = "Borrowed synthesizer state without double-borrow"
 )]
+#[cfg(all(not(cuda_backend), metal_backend))]
 fn pop_trailing_embed_with(
     thinker_embeds: &EmbedTable,
     tts_pad_proj: &[f32],
@@ -840,6 +707,7 @@ fn pop_trailing_embed_with(
     ))
 }
 
+#[cfg(all(not(cuda_backend), metal_backend))]
 struct StreamLoop<'a, 'b> {
     request_id: RequestId,
     prefill_embeds: &'a [f32],
@@ -860,20 +728,51 @@ struct StreamLoop<'a, 'b> {
     cancel: &'a AtomicBool,
 }
 
-struct AudioEmitter<'a> {
+pub(super) struct AudioEmitter<'a> {
     request_id: RequestId,
     groups: usize,
     event_tx: &'a mpsc::Sender<EngineEvent>,
     cancel: &'a AtomicBool,
-    frame_codes: Vec<u32>,
-    queued_frames: usize,
-    first_flushed: bool,
-    pcm_scratch: Vec<i16>,
-    pcm_remainder: Vec<i16>,
+    steady_chunk_frames: usize,
+    frame_codes: &'a mut Vec<u32>,
+    queued_frames: &'a mut usize,
+    first_flushed: &'a mut bool,
+    pcm_scratch: &'a mut Vec<i16>,
+    pcm_remainder: &'a mut Vec<i16>,
 }
 
-impl AudioEmitter<'_> {
-    fn push_frame(
+impl<'a> AudioEmitter<'a> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Borrows caller-owned audio chunking buffers without per-turn reallocation"
+    )]
+    pub(super) const fn from_parts(
+        request_id: RequestId,
+        groups: usize,
+        event_tx: &'a mpsc::Sender<EngineEvent>,
+        cancel: &'a AtomicBool,
+        steady_chunk_frames: usize,
+        frame_codes: &'a mut Vec<u32>,
+        queued_frames: &'a mut usize,
+        first_flushed: &'a mut bool,
+        pcm_scratch: &'a mut Vec<i16>,
+        pcm_remainder: &'a mut Vec<i16>,
+    ) -> Self {
+        Self {
+            request_id,
+            groups,
+            event_tx,
+            cancel,
+            steady_chunk_frames,
+            frame_codes,
+            queued_frames,
+            first_flushed,
+            pcm_scratch,
+            pcm_remainder,
+        }
+    }
+
+    pub(super) fn push_frame(
         &mut self,
         codes: &[u32],
         decode: impl FnOnce(&[u32], usize, &mut Vec<i16>) -> Result<()>,
@@ -882,31 +781,31 @@ impl AudioEmitter<'_> {
             return Err(Error::invalid("talker frame codebook width mismatch"));
         }
         self.frame_codes.extend_from_slice(codes);
-        self.queued_frames += 1;
-        let threshold = if self.first_flushed {
-            STEADY_VOCODER_CHUNK_FRAMES
+        *self.queued_frames += 1;
+        let threshold = if *self.first_flushed {
+            self.steady_chunk_frames
         } else {
             FIRST_VOCODER_CHUNK_FRAMES
         };
-        if self.queued_frames >= threshold {
+        if *self.queued_frames >= threshold {
             self.flush_all(decode)?;
         }
         Ok(())
     }
 
-    fn flush_all(
+    pub(super) fn flush_all(
         &mut self,
         decode: impl FnOnce(&[u32], usize, &mut Vec<i16>) -> Result<()>,
     ) -> Result<()> {
-        if self.queued_frames == 0 {
+        if *self.queued_frames == 0 {
             return Ok(());
         }
         self.pcm_scratch.clear();
-        decode(&self.frame_codes, self.queued_frames, &mut self.pcm_scratch)?;
+        decode(self.frame_codes, *self.queued_frames, self.pcm_scratch)?;
         self.frame_codes.clear();
-        self.queued_frames = 0;
-        self.first_flushed = true;
-        self.pcm_remainder.extend_from_slice(&self.pcm_scratch);
+        *self.queued_frames = 0;
+        *self.first_flushed = true;
+        self.pcm_remainder.extend_from_slice(self.pcm_scratch);
         let full_frames = self.pcm_remainder.len() / TALKER_FRAME_SAMPLES_24K;
         if full_frames == 0 {
             return Ok(());
@@ -931,7 +830,7 @@ impl AudioEmitter<'_> {
             }
         }
         let tail = self.pcm_remainder.split_off(emit_samples);
-        self.pcm_remainder = tail;
+        *self.pcm_remainder = tail;
         Ok(())
     }
 }
