@@ -2313,7 +2313,8 @@ impl Sequence {
             && !matches!(task.tokens, ExecutionInput::Decode { .. })
             && self.program.prefill_width() >= PREFILL_LANES
             && self.draft.as_ref().is_some_and(|draft| !draft.stale);
-        let primes = speculate && self.readout != OutputReadout::Full;
+        // Only a slot snapshot takes the state a passed boundary left ([`slot_prefix`]).
+        let primes = speculate && self.home.is_some() && self.readout != OutputReadout::Full;
         let publish = task.publish_prefix.filter(|_| ingest || primes);
         let total_end = self.history.len() + tokens.len();
         while offset < tokens.len() {
