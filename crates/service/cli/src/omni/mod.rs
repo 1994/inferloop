@@ -1,4 +1,6 @@
 //! End-to-end turn-based `/v1/omni/sessions` bridge connecting `thinker`, `talker`, and `code2wav`.
+#[cfg(cuda_backend)]
+mod batch;
 mod embeddings;
 mod speech;
 

@@ -1,4 +1,4 @@
-use super::{CudaTalker, CudaTalkerConfig, FrameSampling};
+use super::{CudaTalker, CudaTalkerConfig, FrameSampling, SlotStepInput};
 use crate::device::CudaDevice;
 use crate::resident::vocoder::{CudaVocoder, load_safetensors_dir as load_vocoder_dir};
 use infer_core::Result;
@@ -203,6 +203,117 @@ fn cuda_real_30b_talker_latency_and_vocoder_sanity() -> Result<()> {
             );
             assert!(finite && wav.len() > 10_000 && rms > 1e-4);
         }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "cuda-model: requires CUDA device and real 30B talker checkpoint"]
+fn slot_batched_cuda_graph_matches_eager_single_slot() -> Result<()> {
+    const LEN_A: usize = 3;
+    const LEN_B: usize = 5;
+    const REQ_A: u64 = 101;
+    const REQ_B: u64 = 202;
+    const FRAMES: usize = 3;
+    const EOS_ID: u32 = 2150;
+    const SUPPRESS_TAIL: usize = 1024;
+
+    let talker_dir = Path::new("/home/r/models/Qwen3-Omni-30B-A3B-Instruct-NVFP4/talker");
+    let device = CudaDevice::new(0)?;
+    let talker = CudaTalker::from_safetensors_dir(device, talker_dir, "")?;
+    let h = talker.config().hidden_size;
+    let g = talker.config().num_code_groups;
+    let prefill_a: Vec<f32> = (0..LEN_A * h)
+        .map(|i| (f32::from(u8::try_from(i % 89).unwrap()) - 44.0) * 0.002)
+        .collect();
+    let prefill_b: Vec<f32> = (0..LEN_B * h)
+        .map(|i| (f32::from(u8::try_from((i + 17) % 83).unwrap()) - 41.0) * 0.002)
+        .collect();
+    let pos_a: Vec<[u32; 3]> = (0..LEN_A).map(|i| [u32::try_from(i).unwrap(); 3]).collect();
+    let pos_b: Vec<[u32; 3]> = (0..LEN_B).map(|i| [u32::try_from(i).unwrap(); 3]).collect();
+    let trail_a: Vec<f32> = (0..h)
+        .map(|i| (f32::from(u8::try_from(i % 53).unwrap()) - 26.0) * 0.001)
+        .collect();
+    let trail_b: Vec<f32> = (0..h)
+        .map(|i| (f32::from(u8::try_from((i + 7) % 47).unwrap()) - 23.0) * 0.001)
+        .collect();
+
+    let mut ref_a = talker.new_state(1, 16, 64)?;
+    let mut ref_b = talker.new_state(1, 16, 64)?;
+    let _ = talker.prefill(&mut ref_a, &prefill_a, &pos_a)?;
+    let _ = talker.prefill(&mut ref_b, &prefill_b, &pos_b)?;
+    let mut exp_a = Vec::with_capacity(FRAMES);
+    let mut exp_b = Vec::with_capacity(FRAMES);
+    for f in 0..FRAMES {
+        let f_u64 = u64::try_from(f).unwrap();
+        let samp_a = FrameSampling {
+            greedy: true,
+            code0_temperature: 0.0,
+            code0_top_k: 0,
+            code0_top_p: 1.0,
+            code0_rep_penalty: 1.05,
+            suppress_tail: SUPPRESS_TAIL,
+            eos_id: EOS_ID,
+            pred_temperature: 0.0,
+            pred_top_k: 0,
+            pred_top_p: 1.0,
+            request_id_base: REQ_A,
+            frame_idx: f_u64,
+        };
+        let samp_b = FrameSampling {
+            request_id_base: REQ_B,
+            ..samp_a
+        };
+        let (ca, _) = talker.step_frame_batched(&mut ref_a, 1, &trail_a, samp_a, false)?;
+        let (cb, _) = talker.step_frame_batched(&mut ref_b, 1, &trail_b, samp_b, false)?;
+        exp_a.push(ca);
+        exp_b.push(cb);
+    }
+
+    let mut slot_state = talker.new_state(2, 16, 64)?;
+    let base_sampling = FrameSampling {
+        greedy: true,
+        code0_temperature: 0.0,
+        code0_top_k: 0,
+        code0_top_p: 1.0,
+        code0_rep_penalty: 1.05,
+        suppress_tail: SUPPRESS_TAIL,
+        eos_id: EOS_ID,
+        pred_temperature: 0.0,
+        pred_top_k: 0,
+        pred_top_p: 1.0,
+        request_id_base: 0,
+        frame_idx: 0,
+    };
+    talker.warm_step_graphs(&mut slot_state, &[1, 2], base_sampling)?;
+    talker.prefill_slot(&mut slot_state, 0, &prefill_a, &pos_a)?;
+    talker.prefill_slot(&mut slot_state, 1, &prefill_b, &pos_b)?;
+    for f in 0..FRAMES {
+        let f_u64 = u64::try_from(f).unwrap();
+        let got = talker.step_slots(
+            &mut slot_state,
+            &[
+                SlotStepInput {
+                    slot: 0,
+                    request_id: REQ_A,
+                    frame_idx: f_u64,
+                    trailing_embed: &trail_a,
+                },
+                SlotStepInput {
+                    slot: 1,
+                    request_id: REQ_B,
+                    frame_idx: f_u64,
+                    trailing_embed: &trail_b,
+                },
+            ],
+            base_sampling,
+        )?;
+        assert_eq!(&got[..g], exp_a[f].as_slice(), "slot 0 frame {f} mismatch");
+        assert_eq!(
+            &got[g..2 * g],
+            exp_b[f].as_slice(),
+            "slot 1 frame {f} mismatch"
+        );
     }
     Ok(())
 }

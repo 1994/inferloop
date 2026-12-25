@@ -7,6 +7,7 @@
 #include "common/convert.cuh"
 #include "common/reduce.cuh"
 #include "talker-ops/talker_sample.cuh"
+#include "talker-ops/talker_slots.cuh"
 
 namespace {
 

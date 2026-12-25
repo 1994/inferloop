@@ -25,7 +25,7 @@ const WARPS_PER_BLOCK: usize = 4;
 
 /// Entry points expected inside `talker-ops.fatbin`.
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
-const ENTRIES: [&str; 12] = [
+const ENTRIES: [&str; 18] = [
     "talker_silu_f32",
     "talker_qk_norm_rope_store_kv_bf16",
     "talker_gqa_attn_f32",
@@ -38,6 +38,12 @@ const ENTRIES: [&str; 12] = [
     "talker_record_history_u32",
     "talker_copy_last_row_f32",
     "talker_sample_code_f32",
+    "talker_gather_rows_f32",
+    "talker_scatter_rows_f32",
+    "talker_record_history_slots_u32",
+    "talker_qk_norm_rope_store_kv_slots_bf16",
+    "talker_gqa_attn_slots_f32",
+    "talker_sample_code_slots_f32",
 ];
 
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
@@ -171,6 +177,69 @@ pub struct SampleParams {
     pub request_id_base: u64,
     /// Current frame index mixed into `SplitMix64`.
     pub frame_idx: u64,
+    /// Codebook group index (`0` for main head, `1..G-1` for residual heads).
+    pub group_idx: u64,
+}
+
+/// Geometry and rotary parameters for `talker_qk_norm_rope_store_kv_slots_bf16`.
+#[derive(Clone, Copy)]
+pub struct SlotQkRopeParams {
+    /// Active decode batch size.
+    pub batch: usize,
+    /// Query attention head count.
+    pub q_heads: usize,
+    /// Key/value attention head count.
+    pub kv_heads: usize,
+    /// Per-head dimension.
+    pub head_dim: usize,
+    /// Maximum KV cache slots per sequence.
+    pub max_seq: usize,
+    /// `RMSNorm` epsilon.
+    pub eps: f32,
+    /// Rotary embedding base frequency.
+    pub rope_theta: f32,
+}
+
+/// Parameters for `talker_gqa_attn_slots_f32`.
+#[derive(Clone, Copy)]
+pub struct SlotGqaAttnParams {
+    /// Active decode batch size.
+    pub batch: usize,
+    /// Query head count.
+    pub q_heads: usize,
+    /// Key/value head count.
+    pub kv_heads: usize,
+    /// Per-head dimension.
+    pub head_dim: usize,
+    /// Maximum KV cache slots per sequence.
+    pub max_seq: usize,
+    /// Attention score scale (`1 / sqrt(head_dim)`).
+    pub scale: f32,
+}
+
+/// Parameters for `talker_sample_code_slots_f32`.
+#[derive(Clone, Copy)]
+pub struct SlotSampleParams {
+    /// Active decode batch size.
+    pub batch: usize,
+    /// Stride between consecutive slots in `history` (`0` disables repetition penalty).
+    pub history_stride: usize,
+    /// Vocabulary width per row.
+    pub vocab: usize,
+    /// Number of trailing special tokens masked out (except `eos_id`).
+    pub suppress_tail: usize,
+    /// Valid EOS token id inside the suppressed tail.
+    pub eos_id: u32,
+    /// Sampling temperature (`<= 0` selects greedy argmax).
+    pub temperature: f32,
+    /// Top-k cutoff (`0` disables top-k).
+    pub top_k: u32,
+    /// Nucleus top-p cutoff (`>= 1.0` disables top-p).
+    pub top_p: f32,
+    /// Repetition penalty factor over `history`.
+    pub rep_penalty: f32,
+    /// Force greedy argmax regardless of temperature.
+    pub greedy: bool,
     /// Codebook group index (`0` for main head, `1..G-1` for residual heads).
     pub group_idx: u64,
 }
@@ -588,6 +657,240 @@ impl TalkerLaunchers {
                 Argument::U32(req_hi),
                 Argument::U32(frame_lo),
                 Argument::U32(frame_hi),
+                Argument::U32(group_u32),
+            ],
+        )
+        .enqueue_on_stream_id(stream)
+    }
+
+    /// Gather `slot_ids[b]` rows from persistent slot buffer `src` into compact `dst`.
+    ///
+    /// # Errors
+    /// Returns an error if extent conversion or kernel launch fails.
+    pub fn gather_rows(
+        &self,
+        stream: usize,
+        src: Buffer<'_, f32>,
+        slot_ids: Buffer<'_, u32>,
+        dst: Buffer<'_, f32>,
+        batch: usize,
+        width: usize,
+    ) -> Result<()> {
+        let f = func(self.ordinal, "talker_gather_rows_f32")?;
+        LaunchSpec::grid_1d(
+            f,
+            grid(batch * width, BLOCK_THREADS as usize)?,
+            BLOCK_THREADS,
+            vec![
+                Argument::buffer(src),
+                Argument::buffer(slot_ids),
+                Argument::buffer(dst),
+                Argument::U32(to_u32(batch)?),
+                Argument::U32(to_u32(width)?),
+            ],
+        )
+        .enqueue_on_stream_id(stream)
+    }
+
+    /// Scatter compact rows `src[b]` into persistent slot buffer `dst[slot_ids[b]]`.
+    ///
+    /// # Errors
+    /// Returns an error if extent conversion or kernel launch fails.
+    pub fn scatter_rows(
+        &self,
+        stream: usize,
+        src: Buffer<'_, f32>,
+        slot_ids: Buffer<'_, u32>,
+        dst: Buffer<'_, f32>,
+        batch: usize,
+        width: usize,
+    ) -> Result<()> {
+        let f = func(self.ordinal, "talker_scatter_rows_f32")?;
+        LaunchSpec::grid_1d(
+            f,
+            grid(batch * width, BLOCK_THREADS as usize)?,
+            BLOCK_THREADS,
+            vec![
+                Argument::buffer(src),
+                Argument::buffer(slot_ids),
+                Argument::buffer(dst),
+                Argument::U32(to_u32(batch)?),
+                Argument::U32(to_u32(width)?),
+            ],
+        )
+        .enqueue_on_stream_id(stream)
+    }
+
+    /// Record `code0[b]` at `history[slot_ids[b], slot_history_lens[b]]`.
+    ///
+    /// # Errors
+    /// Returns an error if extent conversion or kernel launch fails.
+    pub fn record_history_slots(
+        &self,
+        stream: usize,
+        code0: Buffer<'_, u32>,
+        slot_ids: Buffer<'_, u32>,
+        slot_history_lens: Buffer<'_, u32>,
+        history: Buffer<'_, u32>,
+        batch: usize,
+        stride: usize,
+    ) -> Result<()> {
+        let f = func(self.ordinal, "talker_record_history_slots_u32")?;
+        LaunchSpec::grid_1d(
+            f,
+            grid(batch, BLOCK_THREADS as usize)?,
+            BLOCK_THREADS,
+            vec![
+                Argument::buffer(code0),
+                Argument::buffer(slot_ids),
+                Argument::buffer(slot_history_lens),
+                Argument::buffer(history),
+                Argument::U32(to_u32(batch)?),
+                Argument::U32(to_u32(stride)?),
+            ],
+        )
+        .enqueue_on_stream_id(stream)
+    }
+
+    /// Single-launch decode Q/K RMSNorm + RoPE + KV store across arbitrary active slots.
+    ///
+    /// # Errors
+    /// Returns an error if extent conversion or kernel launch fails.
+    #[expect(clippy::too_many_arguments, reason = "Explicit CUDA kernel operands")]
+    pub fn qk_norm_rope_store_kv_slots(
+        &self,
+        stream: usize,
+        q: Buffer<'_, f32>,
+        k: Buffer<'_, f32>,
+        v: Buffer<'_, f32>,
+        q_norm: Buffer<'_, Bf16>,
+        k_norm: Buffer<'_, Bf16>,
+        slot_ids: Buffer<'_, u32>,
+        slot_past_pos: Buffer<'_, u32>,
+        k_cache: Buffer<'_, f32>,
+        v_cache: Buffer<'_, f32>,
+        p: SlotQkRopeParams,
+    ) -> Result<()> {
+        let f = func(self.ordinal, "talker_qk_norm_rope_store_kv_slots_bf16")?;
+        let groups = p
+            .batch
+            .checked_mul(p.q_heads + p.kv_heads)
+            .ok_or_else(|| Error::invalid("slot qk_norm grid overflow"))?;
+        LaunchSpec::grid_1d(
+            f,
+            to_u32(groups.max(1))?,
+            BLOCK_THREADS,
+            vec![
+                Argument::buffer(q),
+                Argument::buffer(k),
+                Argument::buffer(v),
+                Argument::buffer(q_norm),
+                Argument::buffer(k_norm),
+                Argument::buffer(slot_ids),
+                Argument::buffer(slot_past_pos),
+                Argument::buffer(k_cache),
+                Argument::buffer(v_cache),
+                Argument::U32(to_u32(p.batch)?),
+                Argument::U32(to_u32(p.q_heads)?),
+                Argument::U32(to_u32(p.kv_heads)?),
+                Argument::U32(to_u32(p.head_dim)?),
+                Argument::U32(to_u32(p.max_seq)?),
+                Argument::F32(p.eps),
+                Argument::F32(p.rope_theta),
+            ],
+        )
+        .enqueue_on_stream_id(stream)
+    }
+
+    /// Slot-indexed decode causal `GQA` across arbitrary active slots.
+    ///
+    /// # Errors
+    /// Returns an error if extent conversion or kernel launch fails.
+    #[expect(clippy::too_many_arguments, reason = "Explicit CUDA kernel operands")]
+    pub fn gqa_attn_slots(
+        &self,
+        stream: usize,
+        q: Buffer<'_, f32>,
+        k_cache: Buffer<'_, f32>,
+        v_cache: Buffer<'_, f32>,
+        slot_ids: Buffer<'_, u32>,
+        slot_past_pos: Buffer<'_, u32>,
+        out: Buffer<'_, f32>,
+        p: SlotGqaAttnParams,
+    ) -> Result<()> {
+        let f = func(self.ordinal, "talker_gqa_attn_slots_f32")?;
+        let cells = p
+            .batch
+            .checked_mul(p.q_heads)
+            .ok_or_else(|| Error::invalid("slot gqa grid overflow"))?;
+        LaunchSpec::grid_1d(
+            f,
+            grid(cells, WARPS_PER_BLOCK)?,
+            WARP_BLOCK_THREADS,
+            vec![
+                Argument::buffer(q),
+                Argument::buffer(k_cache),
+                Argument::buffer(v_cache),
+                Argument::buffer(slot_ids),
+                Argument::buffer(slot_past_pos),
+                Argument::buffer(out),
+                Argument::U32(to_u32(p.batch)?),
+                Argument::U32(to_u32(p.q_heads)?),
+                Argument::U32(to_u32(p.kv_heads)?),
+                Argument::U32(to_u32(p.head_dim)?),
+                Argument::U32(to_u32(p.max_seq)?),
+                Argument::F32(p.scale),
+            ],
+        )
+        .enqueue_on_stream_id(stream)
+    }
+
+    /// Slot-indexed deterministic device sampling reading metadata from device buffers.
+    ///
+    /// # Errors
+    /// Returns an error if extent conversion or kernel launch fails.
+    #[expect(clippy::too_many_arguments, reason = "Explicit CUDA kernel operands")]
+    pub fn sample_code_slots(
+        &self,
+        stream: usize,
+        logits: Buffer<'_, f32>,
+        out_ids: Buffer<'_, u32>,
+        history: Buffer<'_, u32>,
+        slot_ids: Buffer<'_, u32>,
+        slot_history_lens: Buffer<'_, u32>,
+        req_lo: Buffer<'_, u32>,
+        req_hi: Buffer<'_, u32>,
+        frame_lo: Buffer<'_, u32>,
+        frame_hi: Buffer<'_, u32>,
+        p: SlotSampleParams,
+    ) -> Result<()> {
+        let f = func(self.ordinal, "talker_sample_code_slots_f32")?;
+        let group_u32 =
+            u32::try_from(p.group_idx).map_err(|_| Error::invalid("group_idx exceeds u32"))?;
+        LaunchSpec::grid_1d(
+            f,
+            to_u32(p.batch.max(1))?,
+            1,
+            vec![
+                Argument::buffer(logits),
+                Argument::buffer(out_ids),
+                Argument::buffer(history),
+                Argument::buffer(slot_ids),
+                Argument::buffer(slot_history_lens),
+                Argument::buffer(req_lo),
+                Argument::buffer(req_hi),
+                Argument::buffer(frame_lo),
+                Argument::buffer(frame_hi),
+                Argument::U32(to_u32(p.history_stride)?),
+                Argument::U32(to_u32(p.batch)?),
+                Argument::U32(to_u32(p.vocab)?),
+                Argument::U32(to_u32(p.suppress_tail)?),
+                Argument::U32(p.eos_id),
+                Argument::F32(p.temperature),
+                Argument::U32(p.top_k),
+                Argument::F32(p.top_p),
+                Argument::F32(p.rep_penalty),
+                Argument::U32(u32::from(p.greedy)),
                 Argument::U32(group_u32),
             ],
         )
