@@ -2715,6 +2715,8 @@ impl Sequence {
         let tensor = upload_rows(loaded, data)?;
         let features = if levels == 0 {
             None
+        } else if rows == 0 {
+            Some(loaded.device().runtime().zeros(levels * hidden)?)
         } else {
             Some(upload_rows(loaded, features.concat())?)
         };
