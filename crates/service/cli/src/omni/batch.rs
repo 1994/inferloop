@@ -125,8 +125,8 @@ impl CudaBatchedEngine {
         let bos_raw = thinker_embeds.lookup_row(special.tts_bos)?;
         let eos_raw = thinker_embeds.lookup_row(special.tts_eos)?;
         let tts_pad_proj = talker.project_text(&pad_raw, 1)?;
-        let tts_bos_proj = talker.project_text(&bos_raw, 1)?;
-        let tts_eos_proj = talker.project_text(&eos_raw, 1)?;
+        let start_proj = talker.project_text(&bos_raw, 1)?;
+        let end_proj = talker.project_text(&eos_raw, 1)?;
 
         Ok(Self {
             talker,
@@ -141,8 +141,8 @@ impl CudaBatchedEngine {
             thinker_embeds,
             codec_embeds,
             tts_pad_proj,
-            tts_bos_proj,
-            tts_eos_proj,
+            tts_bos_proj: start_proj,
+            tts_eos_proj: end_proj,
         })
     }
 

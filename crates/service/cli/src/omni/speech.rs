@@ -170,7 +170,7 @@ impl SpeechWorker {
             )));
         }
         #[cfg(cuda_backend)]
-        let (tx, handle) = {
+        {
             let engine = CudaBatchedEngine::open(
                 device_index,
                 talker_dir,
@@ -193,7 +193,7 @@ impl SpeechWorker {
                 },
                 sender,
             ));
-        };
+        }
         #[cfg(not(cuda_backend))]
         let mut synth = SpeechSynthesizer::open(
             device_index,
