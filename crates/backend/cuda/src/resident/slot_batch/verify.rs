@@ -595,7 +595,7 @@ impl BatchBuilder<'_> {
                 metadata: buffer(lane_metadata)?,
                 // The candidate lanes of one slot share that slot's cache.
                 table: buffer(&self.tables[slot])?,
-                external: buffer(&self.external_rows.lanes[lane])?,
+                external: buffer(&self.lane_external[lane])?,
                 capacity: self.capacity,
                 fusion: &mut self.lane_fusion[lane],
                 mode: CaptureMode::Row(lane),
@@ -867,9 +867,8 @@ impl BatchBuilder<'_> {
             .ok_or_else(|| Error::invalid("slot verify width overflow"))?;
         let geometry =
             (1..=MAX_POOL_SLOTS).contains(&slots) && (2..=MAX_VERIFICATION_WIDTH).contains(&verify);
-        let owners = caches == slots
-            && self.external_rows.lanes.len() >= lanes
-            && self.lane_fusion.len() >= lanes;
+        let owners =
+            caches == slots && self.lane_external.len() >= lanes && self.lane_fusion.len() >= lanes;
         if !geometry || !owners {
             return Err(Error::invalid("slot verify lanes"));
         }

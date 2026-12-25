@@ -76,7 +76,7 @@ struct Run<'a, T: DType + DeviceCopy> {
 
 impl<T: DType + DeviceCopy> Run<'_, T> {
     fn continues(&self, next: &ReadbackSource<T>, (buffer, at): (&Buffer<T>, usize)) -> bool {
-        self.source.operand().address() == next.source.operand().address()
+        self.source.buffer().address() == next.source.buffer().address()
             && self.source.len() == next.source.len()
             && self.range.end == next.skip
             && Arc::ptr_eq(self.destination, buffer)
