@@ -60,6 +60,7 @@ pub(crate) use program::{
 mod conv_prefill;
 
 pub mod moe;
+pub mod vocoder;
 
 mod reset;
 

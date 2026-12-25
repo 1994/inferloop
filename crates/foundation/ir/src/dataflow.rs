@@ -239,6 +239,26 @@ pub enum TensorOp {
         kernel: usize,
         dilation: usize,
     },
+    /// Causal 1-D convolution (dense or grouped/depthwise) with optional bias and fixed-size ring history.
+    CausalConv1d {
+        in_channels: usize,
+        out_channels: usize,
+        kernel: usize,
+        dilation: usize,
+        groups: usize,
+    },
+    /// Causal 1-D transposed convolution with `kernel = stride` (zero carry) or `kernel = 2 * stride` (1-frame carry).
+    CausalConvTranspose1d {
+        in_channels: usize,
+        out_channels: usize,
+        kernel: usize,
+        stride: usize,
+    },
+    /// Periodic `SnakeBeta` activation: `x + sin^2(x * exp(alpha)) / (exp(beta) + eps)`.
+    SnakeBeta {
+        channels: usize,
+        eps: f32,
+    },
 }
 impl TensorOp {
     /// Stable snake-case name of the operator, for profiles, traces and censuses.
@@ -284,6 +304,9 @@ impl TensorOp {
             Self::PleEmbed { .. } => "ple_embed",
             Self::PleGate { .. } => "ple_gate",
             Self::DilatedConv { .. } => "dilated_conv",
+            Self::CausalConv1d { .. } => "causal_conv1d",
+            Self::CausalConvTranspose1d { .. } => "causal_conv_transpose1d",
+            Self::SnakeBeta { .. } => "snake_beta",
         }
     }
     #[must_use]
@@ -327,6 +350,9 @@ impl TensorOp {
             Self::PleEmbed { .. } => O::PleEmbed,
             Self::PleGate { .. } => O::PleGate,
             Self::DilatedConv { .. } => O::DilatedConvolution,
+            Self::CausalConv1d { .. } => O::CausalConv1d,
+            Self::CausalConvTranspose1d { .. } => O::CausalConvTranspose1d,
+            Self::SnakeBeta { .. } => O::SnakeBeta,
         }
     }
 }

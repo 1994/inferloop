@@ -9,10 +9,12 @@ mod hyper_connection;
 mod kernels;
 mod mixing;
 mod sparse_attention;
+mod vocoder;
 
 pub use encoder::erf;
 pub use kernels::{execute as reference_operation, sigmoid};
 pub use sparse_attention::{SparseIndexReference, reference_sparse_attention, select_positions};
+pub use vocoder::{causal_conv1d_stream, causal_trans_conv1d_stream, snake_beta};
 
 mod moe;
 

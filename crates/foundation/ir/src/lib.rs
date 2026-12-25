@@ -70,7 +70,7 @@ pub use multimodal::{
     MediaInput, MediaItem, MediaNode, MediaPixels, MediaPlan, MediaSegment, MediaStage, Modality,
     MultimodalGraph,
 };
-pub use pipeline::{Link, Pipeline, Stage, StageKind, Tap};
+pub use pipeline::{Link, Pipeline, Stage, StageKind, Tap, VocoderSpec};
 pub use ple::{MAX_PLE_NGRAM, PleNgram};
 pub use precision::{
     DType, NVFP4_BLOCK_ELEMENTS, PrecisionPlan, ScaleGranularity, ScaleSpec, TensorLayout,

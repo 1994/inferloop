@@ -153,6 +153,7 @@ pub mod embedded {
     pub const BLOCK_RESIDUAL_OPS: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/block-residual-ops.fatbin"));
     pub const ENCODER_OPS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/encoder-ops.fatbin"));
+    pub const VOCODER_OPS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vocoder-ops.fatbin"));
     pub const CUTLASS_FMHA: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/cutlass-fmha.fatbin"));
     pub const HYPER_OPS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hyper-ops.fatbin"));

@@ -47,6 +47,7 @@ mod state;
 mod stream_residual;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod vision;
+pub mod vocoder;
 
 pub use artifact::{Entry, Manifest};
 pub use driver::{Buffer, Device, Function, Graph, Module};

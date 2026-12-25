@@ -81,6 +81,9 @@ pub enum Operation {
     PleEmbed,
     PleGate,
     DilatedConvolution,
+    CausalConv1d,
+    CausalConvTranspose1d,
+    SnakeBeta,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationIr {

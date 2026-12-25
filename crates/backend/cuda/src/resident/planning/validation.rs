@@ -138,6 +138,9 @@ pub(in crate::resident) fn check_kernel_geometry(op: &TensorOp) -> Result<()> {
     }
 }
 
+/// Input count of `SnakeBeta` (`x`, `alpha`, `beta`).
+const SNAKE_BETA_INPUTS: usize = 3;
+
 /// Inputs, outputs and states a resident operation binds.
 fn binding_counts(node: &TensorNode) -> Result<(usize, usize, usize)> {
     Ok(match &node.op {
@@ -189,6 +192,8 @@ fn binding_counts(node: &TensorNode) -> Result<(usize, usize, usize)> {
             (node.inputs.len(), 1, 0)
         }
         TensorOp::Conv { .. } | TensorOp::DilatedConv { .. } => (2, 1, 1),
+        TensorOp::CausalConv1d { .. } | TensorOp::CausalConvTranspose1d { .. } => (2, 1, 1),
+        TensorOp::SnakeBeta { .. } => (SNAKE_BETA_INPUTS, 1, 0),
         TensorOp::Delta { .. } => (DELTA_INPUTS, 1, 1),
         TensorOp::Attention {
             bias,

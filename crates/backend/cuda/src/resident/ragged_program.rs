@@ -664,6 +664,9 @@ pub fn check_eligible(
         match &node.op {
             TensorOp::ShortConv { .. }
             | TensorOp::DilatedConv { .. }
+            | TensorOp::CausalConv1d { .. }
+            | TensorOp::CausalConvTranspose1d { .. }
+            | TensorOp::SnakeBeta { .. }
             | TensorOp::MediaFeature { .. }
             | TensorOp::PleEmbed { .. }
             | TensorOp::PleGate { .. }

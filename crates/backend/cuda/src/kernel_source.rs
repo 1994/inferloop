@@ -7,5 +7,6 @@ pub use active::{identity, jit, kernels, ops, runtime};
 #[cfg(all(feature = "cuda-tile", target_os = "linux"))]
 use infer_cuda_cutile as active;
 
+pub use infer_cuda_kernels::vocoder;
 #[cfg(not(all(feature = "cuda-tile", target_os = "linux")))]
 pub use infer_cuda_kernels::{identity, jit, kernels, ops, runtime};

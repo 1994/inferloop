@@ -1,9 +1,11 @@
 //! Multi-stage pipeline IR joining compiled stage programs with device-resident links.
+mod vocoder;
 use crate::{ModelIr, PrecisionPlan};
 use infer_core::{Error, Result, StageId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
+pub use vocoder::VocoderSpec;
 
 /// A model executed as topologically ordered stages joined by device-resident streams.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -45,6 +47,8 @@ pub struct Stage {
     weight_prefix: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     component_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vocoder: Option<VocoderSpec>,
 }
 
 #[derive(Deserialize)]
@@ -58,20 +62,26 @@ struct StageWire {
     weight_prefix: String,
     #[serde(default)]
     component_dir: Option<String>,
+    #[serde(default)]
+    vocoder: Option<VocoderSpec>,
 }
 
 impl TryFrom<StageWire> for Stage {
     type Error = Error;
 
     fn try_from(wire: StageWire) -> Result<Self> {
-        Self::new(
+        let stage = Self::new(
             wire.id,
             wire.kind,
             wire.model,
             wire.precision,
             wire.weight_prefix,
             wire.component_dir,
-        )
+        )?;
+        match wire.vocoder {
+            Some(spec) => stage.with_vocoder(spec),
+            None => Ok(stage),
+        }
     }
 }
 
@@ -127,6 +137,7 @@ impl Pipeline {
                 precision: None,
                 weight_prefix: String::new(),
                 component_dir: None,
+                vocoder: None,
             }]
             .into_boxed_slice(),
             links: Vec::new().into_boxed_slice(),
@@ -237,6 +248,7 @@ impl Stage {
             precision,
             weight_prefix,
             component_dir,
+            vocoder: None,
         };
         stage.validate()?;
         Ok(stage)
@@ -278,6 +290,29 @@ impl Stage {
         self.component_dir.as_deref()
     }
 
+    /// Optional streaming neural audio vocoder specification attached to this stage.
+    #[must_use]
+    pub const fn vocoder(&self) -> Option<&VocoderSpec> {
+        self.vocoder.as_ref()
+    }
+
+    /// Attach a validated [`VocoderSpec`] to a streaming stage.
+    ///
+    /// # Errors
+    /// Returns an invalid-input error if the stage is not [`StageKind::Streaming`] or the vocoder
+    /// specification fails validation.
+    pub fn with_vocoder(mut self, spec: VocoderSpec) -> Result<Self> {
+        if !matches!(self.kind, StageKind::Streaming { .. }) {
+            return Err(Error::invalid(format!(
+                "vocoder spec requires a streaming stage, got stage {}",
+                self.id
+            )));
+        }
+        spec.validate()?;
+        self.vocoder = Some(spec);
+        Ok(self)
+    }
+
     /// Consume the stage and return its [`ModelIr`].
     #[must_use]
     pub fn into_model(self) -> ModelIr {
@@ -299,6 +334,15 @@ impl Stage {
         }
         if let Some(dir) = &self.component_dir {
             validate_component_dir(dir)?;
+        }
+        if let Some(vocoder) = &self.vocoder {
+            if !matches!(self.kind, StageKind::Streaming { .. }) {
+                return Err(Error::invalid(format!(
+                    "vocoder spec requires a streaming stage, got stage {}",
+                    self.id
+                )));
+            }
+            vocoder.validate()?;
         }
         Ok(())
     }

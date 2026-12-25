@@ -11,4 +11,4 @@ pub mod contract;
 pub mod aot;
 
 #[cfg(feature = "aot")]
-pub use aot::{identity, jit, kernels, ops, runtime};
+pub use aot::{identity, jit, kernels, ops, runtime, vocoder};
