@@ -258,7 +258,7 @@ fn slot_batched_cuda_graph_matches_eager_single_slot() -> Result<()> {
     talker.warm_step_graphs(&mut s1g, &[1], base_sampling)?;
     assert_eq!(s1g.step_graphs.len(), 1, "batch=1 graph not captured");
     talker.prefill_slot(&mut s1g, 0, &prefill_a, &pos_a)?;
-    for f in 0..FRAMES {
+    for (f, exp) in exp_a.iter().enumerate().take(FRAMES) {
         let f_u64 = u64::try_from(f).unwrap();
         let got = talker.step_slots(
             &mut s1g,
@@ -270,7 +270,7 @@ fn slot_batched_cuda_graph_matches_eager_single_slot() -> Result<()> {
             }],
             base_sampling,
         )?;
-        assert_eq!(got, exp_a[f], "batch=1 graph frame {f} mismatch");
+        assert_eq!(got, *exp, "batch=1 graph frame {f} mismatch");
     }
 
     assert_slot_isolation_and_batch2_graph(
@@ -294,6 +294,7 @@ fn slot_batched_cuda_graph_matches_eager_single_slot() -> Result<()> {
     )
 }
 
+#[derive(Clone, Copy)]
 struct SlotLane<'a> {
     prefill: &'a [f32],
     pos: &'a [[u32; 3]],
