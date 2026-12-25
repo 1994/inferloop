@@ -1,6 +1,6 @@
 //! Lifecycle responsibilities.
 use super::SequenceStates;
-use infer_core::{Error, ErrorCode, Result, StateId, StatePageId};
+use infer_core::{Error, ErrorCode, RequestId, Result, StateId, StatePageId};
 use std::mem::take;
 
 impl SequenceStates {
@@ -31,7 +31,7 @@ impl SequenceStates {
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "unknown sequence state"))?;
         if tokens < state.committed_tokens
             || tokens > state.capacity_tokens
-            || tokens > state.pages.len() * self.block_size
+            || (state.carried_bytes == 0 && tokens > state.pages.len() * self.block_size)
         {
             return Err(Error::invariant("invalid state commit cursor"));
         }
@@ -59,9 +59,28 @@ impl SequenceStates {
             .remove(&id)
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "unknown sequence state"))?;
         self.unreference(&state.pages);
-        self.owners.remove(&state.owner);
+        self.carried_bytes_used = self.carried_bytes_used.saturating_sub(state.carried_bytes);
+        if self.owners.get(&state.owner) == Some(&id) {
+            self.owners.remove(&state.owner);
+        }
         state.pages.clear();
         self.spare_tables.push(state.pages);
+        Ok(())
+    }
+    /// Release every logical lane owned by a multi-stage pipeline request.
+    ///
+    /// # Errors
+    /// Returns a not-found error if `owner` has no pipeline reservation or any tracked lane is
+    /// missing.
+    pub fn release_pipeline(&mut self, owner: RequestId) -> Result<()> {
+        let lanes = self
+            .pipeline_lanes
+            .remove(&owner)
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "unknown pipeline state owner"))?;
+        for (_, state_id) in lanes {
+            self.release(state_id)?;
+        }
+        self.owners.remove(&owner);
         Ok(())
     }
 }

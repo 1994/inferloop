@@ -334,6 +334,7 @@ fn metal_rejects_foreign_program_and_aliased_submission_before_mutating_state() 
         cost: CostEstimate::default(),
         graph: None,
         quantum_overrun: false,
+        stage: StageId::ONE,
     };
     let tasks = [1, 2]
         .map(|id| ExecutionTask {
@@ -347,6 +348,7 @@ fn metal_rejects_foreign_program_and_aliased_submission_before_mutating_state() 
             sampling: None,
 
             media: None,
+            stage: StageId::ONE,
         })
         .to_vec();
     assert!(backend.submit(&program, &step, tasks).is_err());
@@ -379,6 +381,7 @@ fn metal_completion_ticket_cannot_cross_executor_instances_with_same_step_id() {
         cost: CostEstimate::default(),
         graph: None,
         quantum_overrun: false,
+        stage: StageId::ONE,
     };
     let tasks = vec![ExecutionTask {
         generated_tokens: 0,
@@ -391,6 +394,7 @@ fn metal_completion_ticket_cannot_cross_executor_instances_with_same_step_id() {
         sampling: None,
 
         media: None,
+        stage: StageId::ONE,
     }];
     let a = first.backend_mut();
     let b = second.backend_mut();

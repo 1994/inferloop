@@ -52,6 +52,7 @@ fn step(backend: &mut CudaExecutor, state: StateId, tokens: ExecutionInput) -> R
         tokens,
         sampling: None,
         media: None,
+        stage: infer_core::StageId::ONE,
     }]));
     let fence = block_on(backend.loaded.device().fence());
     backend.busy = false;
@@ -324,6 +325,7 @@ fn chunk(
         tokens,
         sampling: None,
         media: None,
+        stage: infer_core::StageId::ONE,
     }]));
     let fence = block_on(backend.loaded.device().fence());
     backend.busy = false;
@@ -479,6 +481,7 @@ fn cold_dflash2_keeps_its_draft_timeline() -> Result<()> {
         },
         sampling: Some(infer_ir::Sampling::default()),
         media: None,
+        stage: infer_core::StageId::ONE,
     }]));
     let fence = block_on(backend.loaded.device().fence());
     backend.busy = false;

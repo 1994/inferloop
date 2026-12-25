@@ -28,6 +28,7 @@ fn decode(token: u32, position: usize, sampling: Option<Sampling>) -> Result<Exe
         tokens: ExecutionInput::Decode { position, token },
         sampling,
         media: None,
+        stage: infer_core::StageId::ONE,
     })
 }
 

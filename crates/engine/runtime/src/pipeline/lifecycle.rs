@@ -3,6 +3,7 @@ use crate::{CompletedRequest, Engine, EngineOutput, RequestStatus, TenantShare, 
 use infer_core::map::BoundedMap;
 use infer_core::{
     CancelSource, Error, ErrorCode, FinishReason, RequestId, RequestStage, Result, SessionId,
+    StageId, StateId,
 };
 use infer_ir::{FinishedState, WorkloadOutput};
 use infer_observe::DiagnosticCode;
@@ -227,7 +228,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         &mut self,
         id: RequestId,
         reason: FinishReason,
-        mut output: Option<WorkloadOutput>,
+        output: Option<WorkloadOutput>,
     ) -> Result<EngineOutput> {
         self.mark_stage(id);
         let r = self
@@ -241,25 +242,29 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         let state = r
             .state
             .ok_or_else(|| Error::invariant("active request missing state"))?;
+        let pipeline_states = r.pipeline_lanes.take().map(|lanes| lanes.state_ids());
         let finish_policy = kept_on_finish(&reason, r.request.on_finish, &r.request.workload);
-        // A direct backend holds no state for a reservation it never acknowledged; an owner
-        // lane tracks the intent itself and must still hear the release.
-        if !r.reservation_pending || self.backend.tracks_reservation_intent() {
-            self.backend.finish_state(state, finish_policy)?;
+        let needs_backend_release =
+            !r.reservation_pending || self.backend.tracks_reservation_intent();
+        if needs_backend_release {
+            release_backend_lanes(
+                &mut self.backend,
+                state,
+                pipeline_states.as_deref(),
+                finish_policy,
+            )?;
         }
         let released_leader = self.prefix_flights.release_leader(id);
         if released_leader || finish_policy == FinishedState::PublishPrefix {
             self.prefix_publish_epoch = self.prefix_publish_epoch.wrapping_add(1).max(1);
         }
-        if let Some(
-            infer_scheduler::QueueState::Running { step }
-            | infer_scheduler::QueueState::CancelPending { step },
-        ) = self.host.queues.state(id)
-        {
-            self.host.queues.complete(id, step)?;
-        }
-        self.host.queues.remove(id)?;
-        self.state.release(state)?;
+        release_queue_and_state(
+            &mut self.host.queues,
+            &mut self.state,
+            id,
+            state,
+            pipeline_states.is_some(),
+        )?;
         let reserved_tokens = r.plan.reserved_tokens;
         let tenant_name = r.request.qos.tenant.as_str();
         release_tenant_active(
@@ -276,30 +281,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         r.pending_finish = None;
         r.constraint = None;
         r.outputs.clear();
-        if let Some(output) = &mut output {
-            output.attach_credit(
-                r.byte_lease
-                    .clone()
-                    .ok_or_else(|| Error::invariant("result byte lease missing"))?,
-            );
-        }
-        let successful = !matches!(
-            reason,
-            FinishReason::Cancelled | FinishReason::Deadline | FinishReason::Failed(_)
-        );
-        let completed = CompletedRequest {
-            request: id,
-            reason,
-            output,
-            measurement: RequestMeasurement {
-                ttft_us: r.first_token_us.map(|t| t - r.accepted_us),
-                max_tpot_us: r.max_tpot_us,
-                e2e_us: self.now_us - r.accepted_us,
-                output_tokens: r.generated.len(),
-                successful,
-                cached_tokens: r.cached_tokens,
-            },
-        };
+        let completed = build_completed_request(id, reason, output, r, self.now_us)?;
         let termination = r.termination;
         log_finish(&TerminalLine {
             completed: &completed,
@@ -493,6 +475,82 @@ const fn kept_on_finish(
         FinishReason::Cancelled | FinishReason::Deadline | FinishReason::Failed(_) => {
             FinishedState::Release
         }
+    }
+}
+
+/// Release every backend lane owned by a finishing request (or the single primary state).
+///
+/// A direct backend holds no state for a reservation it never acknowledged; an owner lane tracks
+/// the intent itself and must still hear the release.
+fn build_completed_request(
+    id: RequestId,
+    reason: FinishReason,
+    mut output: Option<WorkloadOutput>,
+    record: &crate::RequestRecord,
+    now_us: u64,
+) -> Result<CompletedRequest> {
+    if let Some(payload) = &mut output {
+        payload.attach_credit(
+            record
+                .byte_lease
+                .clone()
+                .ok_or_else(|| Error::invariant("result byte lease missing"))?,
+        );
+    }
+    let successful = !matches!(
+        reason,
+        FinishReason::Cancelled | FinishReason::Deadline | FinishReason::Failed(_)
+    );
+    Ok(CompletedRequest {
+        request: id,
+        reason,
+        output,
+        measurement: RequestMeasurement {
+            ttft_us: record.first_token_us.map(|t| t - record.accepted_us),
+            max_tpot_us: record.max_tpot_us,
+            e2e_us: now_us - record.accepted_us,
+            output_tokens: record.generated.len(),
+            successful,
+            cached_tokens: record.cached_tokens,
+        },
+    })
+}
+
+fn release_backend_lanes<B: BackendProvider>(
+    backend: &mut B,
+    primary: StateId,
+    pipeline_states: Option<&[(StageId, StateId)]>,
+    finish_policy: FinishedState,
+) -> Result<()> {
+    if let Some(lanes) = pipeline_states {
+        for &(_, lane_state) in lanes {
+            backend.finish_state(lane_state, finish_policy)?;
+        }
+        Ok(())
+    } else {
+        backend.finish_state(primary, finish_policy)
+    }
+}
+
+fn release_queue_and_state(
+    queues: &mut infer_scheduler::RequestQueue,
+    states: &mut infer_state::SequenceStates,
+    id: RequestId,
+    primary: StateId,
+    is_pipeline: bool,
+) -> Result<()> {
+    if let Some(
+        infer_scheduler::QueueState::Running { step }
+        | infer_scheduler::QueueState::CancelPending { step },
+    ) = queues.state(id)
+    {
+        queues.complete(id, step)?;
+    }
+    queues.remove(id)?;
+    if is_pipeline {
+        states.release_pipeline(id)
+    } else {
+        states.release(primary)
     }
 }
 

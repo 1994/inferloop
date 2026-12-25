@@ -178,7 +178,9 @@ mod gpu {
                 request: task.request,
                 state: task.state,
                 token_count: task.tokens.len().saturating_sub(match &task.tokens {
-                    ExecutionInput::Prefill { .. } | ExecutionInput::Full(_) => 0,
+                    ExecutionInput::Prefill { .. }
+                    | ExecutionInput::Full(_)
+                    | ExecutionInput::LinkRows { .. } => 0,
                     ExecutionInput::Decode { position, .. } => *position,
                 }),
                 role,
@@ -201,6 +203,7 @@ mod gpu {
             },
             graph: None,
             quantum_overrun: false,
+            stage: infer_core::StageId::ONE,
         };
         let mut ticket = backend.submit(program, &plan, tasks)?;
         loop {
@@ -229,6 +232,7 @@ mod gpu {
                 readout,
                 session: None,
                 media: None,
+                stage: infer_core::StageId::ONE,
             },
         )?;
         let prompt = TokenBuffer::from(PROMPT.to_vec());
@@ -244,6 +248,7 @@ mod gpu {
             },
             sampling: None,
             media: None,
+            stage: infer_core::StageId::ONE,
         };
         let initial = run_one(backend, &program, 1, ExecutionRole::Prefill, prefill)?;
         let snapshot = backend
@@ -270,6 +275,7 @@ mod gpu {
                     },
                     sampling: None,
                     media: None,
+                    stage: infer_core::StageId::ONE,
                 },
             )?;
             next = argmax(&logits);
@@ -308,6 +314,7 @@ mod gpu {
                     },
                     sampling: None,
                     media: None,
+                    stage: infer_core::StageId::ONE,
                 },
             )?;
             assert_eq!(got.len(), want.len());
@@ -371,6 +378,7 @@ mod gpu {
                 },
                 sampling: Some(Sampling::default()),
                 media: None,
+                stage: infer_core::StageId::ONE,
             })
             .collect();
         let outputs = run_step(backend, program, step_id, ExecutionRole::Decode, tasks)?;
@@ -412,6 +420,7 @@ mod gpu {
                     readout: OutputReadout::Logits,
                     session: None,
                     media: None,
+                    stage: infer_core::StageId::ONE,
                 },
             )?;
             let prompt = TokenBuffer::from(
@@ -437,6 +446,7 @@ mod gpu {
                     },
                     sampling: Some(Sampling::default()),
                     media: None,
+                    stage: infer_core::StageId::ONE,
                 },
             )?;
             cursors.push(Cursor {

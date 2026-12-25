@@ -17,6 +17,7 @@ fn job() -> Result<OutputJob> {
             logits: Vec::new(),
             hidden: Vec::new(),
             tokens: vec![2, 3],
+            audio_pcm24k: Vec::new(),
         },
         shape: OutputShape {
             logits: 8,

@@ -1,7 +1,7 @@
 use super::lifecycle;
 use infer_backend_cuda::executor::CudaBackend;
 use infer_backend_cuda::loading::LoadedModel;
-use infer_core::{Error, RequestId, Result, StateId};
+use infer_core::{Error, RequestId, Result, StageId, StateId};
 use infer_ir::{ExecutionInput, ExecutionProgram, ExecutionTask, OutputReadout, TokenBuffer};
 use infer_spi::{BackendProvider, StateReservation};
 use std::env::args;
@@ -46,6 +46,7 @@ pub fn check(
             sampling: None,
 
             media: None,
+            stage: StageId::ONE,
         }],
         capacity + 2,
     )
@@ -133,6 +134,7 @@ fn verify(
             sampling: None,
 
             media: None,
+            stage: StageId::ONE,
         }],
         prompt.len(),
     )?;

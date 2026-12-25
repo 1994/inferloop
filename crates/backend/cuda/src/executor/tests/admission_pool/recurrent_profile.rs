@@ -68,6 +68,7 @@ fn chunk(
         tokens,
         sampling: None,
         media: None,
+        stage: infer_core::StageId::ONE,
     }]));
     let fence = block_on(backend.loaded.device().fence());
     backend.busy = false;

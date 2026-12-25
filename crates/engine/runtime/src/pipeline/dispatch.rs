@@ -5,8 +5,8 @@ use crate::stages::decode::prepare;
 use crate::stages::prefill::prepare as prefill_prepare;
 use crate::stages::worker::OutputWorker;
 use crate::{Engine, EngineOutput, InFlight};
-use infer_core::{Error, Result};
-use infer_ir::{CostQuery, ExecutionRole, ExecutionTask, ReadyWork, StepPlan};
+use infer_core::{Error, ProgramId, Result, StageId};
+use infer_ir::{CostQuery, ExecutionInput, ExecutionRole, ExecutionTask, ReadyWork, StepPlan};
 use infer_observe::DiagnosticCode;
 use infer_spi::event::{CpuStage, EventKind, ObjectKind};
 use infer_spi::{BackendProvider, SchedulingPolicy};
@@ -60,12 +60,39 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
                 .requests
                 .get(work.request)
                 .ok_or_else(|| Error::invariant("validated request disappeared"))?;
-            if record.status != RequestStatus::Runnable || record.state != Some(work.state) {
-                return Err(Error::invariant(
-                    "dispatch request is not runnable or changed state",
-                ));
+            if record.status != RequestStatus::Runnable {
+                return Err(Error::invariant("dispatch request is not runnable"));
             }
-            let tokens = if work.role == ExecutionRole::Decode {
+            let pipeline_lane = record.pipeline_lanes.as_ref().and_then(|lanes| {
+                lanes
+                    .lanes
+                    .iter()
+                    .find(|lane| lane.state == work.state)
+                    .map(|lane| {
+                        (
+                            lane.stage,
+                            lane.consumed_rows,
+                            lanes.incoming_eof(lane.stage),
+                        )
+                    })
+            });
+            let (stage, is_downstream) = if let Some((st, _, _)) = pipeline_lane {
+                (st, st != StageId::ONE)
+            } else {
+                if record.state != Some(work.state) {
+                    return Err(Error::invariant("dispatch request changed state"));
+                }
+                (StageId::ONE, false)
+            };
+            let tokens = if let Some((_, consumed_rows, producer_eof)) =
+                pipeline_lane.filter(|_| is_downstream)
+            {
+                ExecutionInput::LinkRows {
+                    position: consumed_rows,
+                    count: work.token_count,
+                    producer_eof,
+                }
+            } else if work.role == ExecutionRole::Decode {
                 prepare(record, work.token_count)?
             } else {
                 prefill_prepare(record, work.token_count, &self.model.backbone)?
@@ -78,35 +105,45 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             prepared
                 .charges
                 .push(infer_scheduler::service_charge(cost.gpu_us, tenant.weight));
-            prepared.growth.push((work.state, tokens.len()));
+            if !is_downstream {
+                prepared.growth.push((work.state, tokens.len()));
+            }
             prepared.ids.push(work.request);
             prepared.tasks.push(ExecutionTask {
                 generated_tokens: record.generated.len(),
-                plain_greedy: matches!(
-                    record.request.workload,
-                    infer_ir::Workload::Generate { .. }
-                ) && record.constraint.is_none()
+                plain_greedy: !is_downstream
+                    && matches!(record.request.workload, infer_ir::Workload::Generate { .. })
+                    && record.constraint.is_none()
                     && record.request.sampling.uses_plain_greedy(),
-                publish_prefix: (work.role != ExecutionRole::Decode)
+                publish_prefix: (!is_downstream && work.role != ExecutionRole::Decode)
                     .then(|| record.chunk_prefix_publish(work.token_count))
                     .flatten(),
                 request: work.request,
                 state: work.state,
                 tokens,
-                // Full sampling parameters are needed only by a backend that decides sampled
-                // tokens (speculative acceptance or device sampling). Plain output decisions use
-                // the allocation-free request flag above. A grammar owns token selection; None
-                // also prevents draft proposals and device draws.
-                sampling: (work.role == ExecutionRole::Decode
+                sampling: (!is_downstream
+                    && work.role == ExecutionRole::Decode
                     && record.constraint.is_none()
                     && decides_sampled_tokens(&self.backend))
                 .then(|| record.request.sampling.clone()),
-                media: matches!(work.role, ExecutionRole::Prefill | ExecutionRole::Forward)
-                    .then(|| record.media.clone())
-                    .flatten(),
+                media: (!is_downstream
+                    && matches!(work.role, ExecutionRole::Prefill | ExecutionRole::Forward))
+                .then(|| record.media.clone())
+                .flatten(),
+                stage,
             });
         }
         Ok(())
+    }
+    fn stage_for_program(&self, id: ProgramId) -> Result<StageId> {
+        if id == self.program.id {
+            return Ok(StageId::ONE);
+        }
+        self.stage_programs
+            .iter()
+            .find(|(_, program)| program.id == id)
+            .map(|(stage, _)| *stage)
+            .ok_or_else(|| Error::invariant("unknown pipeline step program"))
     }
     pub(crate) fn dispatch(
         &mut self,
@@ -114,6 +151,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         ready: &[ReadyWork],
     ) -> Result<Vec<EngineOutput>> {
         let start = Instant::now();
+        step.stage = self.stage_for_program(step.program)?;
         let step = match self.host.steps.seal(step) {
             Ok(step) => step,
             Err(error) if error.code == infer_core::ErrorCode::Capacity => return Ok(Vec::new()),
@@ -149,10 +187,18 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         };
         // Allocation is all-or-nothing. No request has transitioned to Running yet.
         self.state.ensure_batch(&prepared.growth)?;
+        let program = if step.program == self.program.id {
+            &self.program
+        } else {
+            self.stage_programs
+                .values()
+                .find(|program| program.id == step.program)
+                .ok_or_else(|| Error::invariant("unknown pipeline step program"))?
+        };
         let ticket =
             match self
                 .backend
-                .submit_shared_borrowed(&self.program, step.clone(), &prepared.tasks)
+                .submit_shared_borrowed(program, step.clone(), &prepared.tasks)
             {
                 Ok(ticket) => ticket,
                 Err(error) if error.code == infer_core::ErrorCode::Capacity => {
@@ -242,7 +288,10 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
                 .ok_or_else(|| Error::invariant("dispatched request disappeared"))?;
             record.status = RequestStatus::Running { step: step.id };
             record.last_service_us = self.now_us;
-            if work.role == ExecutionRole::Decode {
+            if let Some(lanes) = record.pipeline_lanes.as_mut() {
+                lanes.active_stage = Some(step.stage);
+            }
+            if step.stage != StageId::ONE || work.role == ExecutionRole::Decode {
                 record.inflight_prefill_end = None;
                 record.inflight_publish_prefix = false;
             } else {

@@ -1879,6 +1879,7 @@ async fn slot_replay(
                 logits,
                 hidden: Vec::new(),
                 tokens: Vec::new(),
+                audio_pcm24k: Vec::new(),
             },
         });
     }
@@ -2137,6 +2138,7 @@ async fn slot_speculate_tree(
                 logits: Vec::new(),
                 hidden: Vec::new(),
                 tokens: accepted,
+                audio_pcm24k: Vec::new(),
             },
         });
     }
@@ -2300,6 +2302,7 @@ impl Sequence {
             logits,
             hidden: Vec::new(),
             tokens: verdict.accepted,
+            audio_pcm24k: Vec::new(),
         })
     }
 
@@ -2852,6 +2855,7 @@ impl Sequence {
                 Vec::new()
             },
             tokens: Vec::new(),
+            audio_pcm24k: Vec::new(),
         }
     }
 

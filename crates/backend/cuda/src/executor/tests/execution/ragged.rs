@@ -70,6 +70,7 @@ fn prefill_task(id: StateId, buf: &TokenBuffer, plain_greedy: bool) -> Result<Ex
         },
         sampling: None,
         media: None,
+        stage: infer_core::StageId::ONE,
     })
 }
 
@@ -83,6 +84,7 @@ const fn decode_task(id: StateId, token: u32, position: usize, generated: usize)
         tokens: ExecutionInput::Decode { token, position },
         sampling: None,
         media: None,
+        stage: infer_core::StageId::ONE,
     }
 }
 

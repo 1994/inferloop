@@ -56,6 +56,7 @@ fn ready(count: usize, mixed: bool) -> Result<Vec<ReadyWork>> {
                 remaining_latency_us: 512,
                 remaining_completion_us: 512,
                 last_service_us: 0,
+                link_capacity_rows: None,
             })
         })
         .collect()

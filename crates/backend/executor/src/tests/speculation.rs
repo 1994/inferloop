@@ -15,6 +15,7 @@ fn decode_task(token: u32, position: usize, sampling: Option<Sampling>) -> Execu
         sampling,
         generated_tokens: 0,
         media: None,
+        stage: infer_core::StageId::ONE,
     }
 }
 
@@ -138,6 +139,7 @@ fn draft_candidates_enforces_alignment_capacity_cooldown_and_reset() -> Result<(
         sampling: sampling.clone(),
         generated_tokens: 0,
         media: None,
+        stage: infer_core::StageId::ONE,
     };
     assert_eq!(session.draft_candidates(&prefill, 4, 16, 1), 0);
     // Missing sampling disables proposals.

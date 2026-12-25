@@ -70,18 +70,18 @@
       "benches": 0,
       "src_inline": 0,
       "src_near": 40,
-      "tests": 117
+      "tests": 122
     },
     "engine/scheduler": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 5,
+      "src_near": 7,
       "tests": 50
     },
     "engine/state": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 18,
+      "src_near": 20,
       "tests": 25
     },
     "engine/workloads": {
@@ -106,7 +106,7 @@
       "benches": 0,
       "src_inline": 0,
       "src_near": 22,
-      "tests": 86
+      "tests": 87
     },
     "foundation/sampling": {
       "benches": 0,
@@ -301,11 +301,11 @@
     }
   ],
   "totals": {
-    "all": 2344,
+    "all": 2354,
     "benches": 0,
-    "src": 1753,
+    "src": 1757,
     "src_inline": 0,
-    "src_near": 1753,
-    "tests": 591
+    "src_near": 1757,
+    "tests": 597
   }
 }

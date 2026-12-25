@@ -3,7 +3,7 @@ use super::prefix_flight::{
     CoalesceBudget, DEFAULT_COALESCE_STALL_BUDGET_US, FollowDecision, MAX_COALESCE_WAIT_US,
 };
 use crate::{Engine, RequestRecord};
-use infer_core::{Error, RequestId, Result};
+use infer_core::{Error, ProgramId, RequestId, Result, StateId};
 use infer_ir::{ExecutionRole, PageGrowth, ReadyWork, Workload};
 use infer_spi::event::{
     COALESCE_OUTCOME_FALLBACK, COALESCE_OUTCOME_RESUMED, CpuStage, EventKind, ObjectKind,
@@ -188,12 +188,17 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
                 } else {
                     None
                 };
-                row.cost_query.logical_growth = Some(PageGrowth {
-                    block_size: self.config.block_size,
-                    allocated_pages: self.state.get(row.state)?.pages.len(),
-                    bytes_per_page: 0,
-                    cow_tail: false,
-                });
+                let state_entry = self.state.get(row.state)?;
+                row.cost_query.logical_growth = if state_entry.carried_bytes > 0 {
+                    None
+                } else {
+                    Some(PageGrowth {
+                        block_size: self.config.block_size,
+                        allocated_pages: state_entry.pages.len(),
+                        bytes_per_page: 0,
+                        cow_tail: false,
+                    })
+                };
                 ready.write(row)?;
                 Ok(())
             })
@@ -234,46 +239,53 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         });
         let generate = matches!(r.request.workload, Workload::Generate { .. });
         let prefill = generate || matches!(r.request.workload, Workload::Extend);
-        let role = if generate && r.prefill_done == r.prefill_target {
+        let base_role = if generate && r.prefill_done == r.prefill_target {
             ExecutionRole::Decode
         } else if prefill {
             ExecutionRole::Prefill
         } else {
             ExecutionRole::Forward
         };
-        let remaining = if role == ExecutionRole::Decode {
+        let base_remaining = if base_role == ExecutionRole::Decode {
             1
         } else {
             r.prefill_end() - r.prefill_done
         };
+        let (program, state, role, remaining, link_capacity_rows, playback_deadline_us) =
+            select_ready_lane(r, base_role, base_remaining)?;
         let context = if role == ExecutionRole::Decode {
             r.context.len()
         } else {
             r.prefill_done + 1
         };
-        let state = r
-            .state
-            .ok_or_else(|| Error::invariant("runnable request has no state"))?;
         let mut cost_query = self.base_query(role, 1, context);
+        cost_query.program = program;
         cost_query.page_growth = self.backend.state_page_growth(state)?;
         cost_query.prefill_geometry = if role == ExecutionRole::Prefill {
             self.backend.state_prefill_geometry(state)?
         } else {
             None
         };
-        cost_query.logical_growth = Some(PageGrowth {
-            block_size: self.config.block_size,
-            allocated_pages: self.state.get(state)?.pages.len(),
-            bytes_per_page: 0,
-            cow_tail: false,
-        });
+        let state_entry = self.state.get(state)?;
+        cost_query.logical_growth = if state_entry.carried_bytes > 0 {
+            None
+        } else {
+            Some(PageGrowth {
+                block_size: self.config.block_size,
+                allocated_pages: state_entry.pages.len(),
+                bytes_per_page: 0,
+                cow_tail: false,
+            })
+        };
         let cost_per_token = self.costs.estimate(&[cost_query])?;
         let mut latency_query = cost_query;
         latency_query.tokens = remaining;
         latency_query.context_tokens = r.context.len();
         let latency = self.costs.estimate(&[latency_query])?.gpu_us;
         let complete = self.remaining_completion_cost(r, latency)?;
-        let latency_deadline_us = if generate && r.first_token_us.is_none() {
+        let latency_deadline_us = if playback_deadline_us.is_some() {
+            playback_deadline_us
+        } else if generate && r.first_token_us.is_none() {
             r.request
                 .qos
                 .ttft_slo_us
@@ -288,7 +300,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         };
         Ok(ReadyWork {
             request: id,
-            program: r.plan.program,
+            program,
             state,
             role,
             remaining_tokens: remaining,
@@ -306,6 +318,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             remaining_latency_us: latency,
             remaining_completion_us: complete,
             last_service_us: r.last_service_us,
+            link_capacity_rows,
         })
     }
     pub(crate) fn remaining_completion_cost(&self, r: &RequestRecord, latency: u64) -> Result<u64> {
@@ -348,12 +361,17 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         } else {
             ExecutionRole::Prefill
         };
-        let has_latency_target = generate
-            && if r.first_token_us.is_none() {
-                r.request.qos.ttft_slo_us.is_some()
-            } else {
-                r.request.qos.tpot_slo_us.is_some() && r.last_token_us.is_some()
-            };
+        let has_latency_target = r
+            .pipeline_lanes
+            .as_ref()
+            .and_then(|lanes| lanes.select_runnable(phase, 1))
+            .is_some_and(|sel| sel.playback_deadline_us.is_some())
+            || (generate
+                && if r.first_token_us.is_none() {
+                    r.request.qos.ttft_slo_us.is_some()
+                } else {
+                    r.request.qos.tpot_slo_us.is_some() && r.last_token_us.is_some()
+                });
         let latest_start_us = if r.request.qos.deadline_us.is_some() || has_latency_target {
             let forecast = self.ready_request_with_tenant(id, r, None)?;
             infer_scheduler::latest_start(
@@ -432,4 +450,36 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
     pub(crate) fn refresh_queue(&mut self, id: RequestId) -> Result<()> {
         self.host.queues.refresh(id, self.queue_timing(id)?)
     }
+}
+
+type ReadyLane = (
+    ProgramId,
+    StateId,
+    ExecutionRole,
+    usize,
+    Option<usize>,
+    Option<u64>,
+);
+
+fn select_ready_lane(
+    r: &RequestRecord,
+    base_role: ExecutionRole,
+    base_remaining: usize,
+) -> Result<ReadyLane> {
+    if let Some(lanes) = r.pipeline_lanes.as_ref()
+        && let Some(sel) = lanes.select_runnable(base_role, base_remaining)
+    {
+        return Ok((
+            sel.program,
+            sel.state,
+            sel.role,
+            sel.remaining_rows,
+            sel.link_capacity_rows,
+            sel.playback_deadline_us,
+        ));
+    }
+    let state = r
+        .state
+        .ok_or_else(|| Error::invariant("runnable request has no state"))?;
+    Ok((r.plan.program, state, base_role, base_remaining, None, None))
 }

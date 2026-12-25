@@ -30,6 +30,7 @@ mod fixtures {
             remaining_latency_us: tokens as u64,
             remaining_completion_us: tokens as u64,
             last_service_us: 0,
+            link_capacity_rows: None,
         }
     }
 

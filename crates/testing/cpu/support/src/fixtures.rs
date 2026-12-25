@@ -328,6 +328,7 @@ impl ProtocolBackend {
                 logits,
                 hidden: vec![vec![0.5; ir.hidden_size]],
                 tokens: Vec::with_capacity(8),
+                audio_pcm24k: Vec::new(),
             },
             resources: infer_spi::ResourcePool::new(requests + 4)?,
             hidden: ir.hidden_size,

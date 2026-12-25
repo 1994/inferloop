@@ -477,6 +477,7 @@ fn grow_pages_emits_cow_copies_and_rollback_restores_the_table() -> Result<()> {
         sampling: None,
         generated_tokens: 0,
         media: None,
+        stage: infer_core::StageId::ONE,
     };
     let undo = arena.begin_encoding(&[task])?;
     let mut copies = 0;
@@ -738,6 +739,7 @@ fn flight_commits_and_completes_one_ticket_with_cleanup() -> Result<()> {
         sampling: None,
         generated_tokens: 0,
         media: None,
+        stage: infer_core::StageId::ONE,
     };
     let undo = arena.begin_encoding(from_ref(&task))?;
     let source = device.allocate(4)?;

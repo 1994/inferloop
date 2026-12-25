@@ -1,4 +1,5 @@
 //! Validate and prepare the entire request before reserving execution state.
+use crate::pipeline::multistage::PipelineRequestState;
 use crate::pipeline::scheduling::prefix_flight::PrefixAnchor;
 use crate::preparation::generation_capacity;
 use crate::preparation::generation_storage;
@@ -11,13 +12,17 @@ use crate::resource::ResourcePhase;
 use crate::stages::prefill::retained_readout;
 use crate::{Engine, PrefixCut, RequestRecord, RequestStatus, TenantShare};
 use infer_core::credits::CreditLease;
-use infer_core::{Error, ErrorCode, RequestId, RequestStage, Result, StateId};
-use infer_ir::{AdmissionDecision, CanonicalRequest, RequestInput, StateKind, WorkloadPlan};
+use infer_core::{Error, ErrorCode, RequestId, RequestStage, Result, StageId, StateId};
+use infer_ir::{
+    AdmissionDecision, CanonicalRequest, OutputReadout, RequestInput, StageKind, StateKind,
+    WorkloadPlan,
+};
 use infer_observe::{DiagnosticCode, trace::TraceContext};
 use infer_spi::event::{EventKind, ObjectKind};
 use infer_spi::{
     BackendProvider, ResourceCommand, ResourceReply, SchedulingPolicy, StateReservation,
 };
+use infer_state::StageLaneSpec;
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
@@ -50,6 +55,7 @@ impl PreparedAdmission {
         (now_us, page, prefix_cut): (u64, usize, PrefixCut),
         credit: CreditLease,
         byte_credit: CreditLease,
+        pipeline_lanes: Option<Box<PipelineRequestState>>,
     ) -> RequestRecord {
         // A snapshot covers whole pages, so the boundary rounds down to one.
         let prefix_stop = self
@@ -108,6 +114,7 @@ impl PreparedAdmission {
             admission: self.admission,
             termination: crate::Termination::default(),
             reservation_pending: false,
+            pipeline_lanes,
         }
     }
 }
@@ -340,7 +347,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             .ok_or_else(|| Error::invalid("constraint reservation overflow"))?;
         let bytes = self.execution_host_bytes(&prepared, bytes)?;
         let byte_credit = self.host.bytes.reserve(bytes)?;
-        let state = self.reserve_execution_state(&prepared)?;
+        let (state, pipeline_lanes) = self.reserve_execution_state(&prepared)?;
         let id = prepared.request.id;
         self.retain_request_identity(id);
         self.register_tenant(&prepared.request, prepared.tenant.clone(), &prepared.plan)?;
@@ -353,6 +360,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             ),
             credit,
             byte_credit,
+            pipeline_lanes,
         );
         self.record_action(if record.constraint.is_some() {
             crate::ReplayAction::ConstrainedSubmit(id)
@@ -492,7 +500,13 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             &self.limits,
         )
     }
-    fn reserve_execution_state(&mut self, prepared: &PreparedAdmission) -> Result<StateId> {
+    fn reserve_execution_state(
+        &mut self,
+        prepared: &PreparedAdmission,
+    ) -> Result<(StateId, Option<Box<PipelineRequestState>>)> {
+        if !self.pipeline.is_single_stage() {
+            return self.reserve_pipeline_execution_state(prepared);
+        }
         let state = self.state.reserve_incremental(
             prepared.request.id,
             StateKind::AttentionKv,
@@ -547,7 +561,58 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             self.resources_pending
                 .insert(prepared.request.id, pending)?;
         }
-        Ok(state)
+        Ok((state, None))
+    }
+    fn reserve_pipeline_execution_state(
+        &mut self,
+        prepared: &PreparedAdmission,
+    ) -> Result<(StateId, Option<Box<PipelineRequestState>>)> {
+        let specs: Vec<StageLaneSpec> = self
+            .pipeline
+            .stages()
+            .iter()
+            .map(|stage| StageLaneSpec {
+                stage: stage.id(),
+                kind: stage.kind(),
+                state_kind: match stage.kind() {
+                    StageKind::Autoregressive => StateKind::AttentionKv,
+                    StageKind::Streaming { .. } => StateKind::Conv,
+                },
+                capacity_tokens: prepared.plan.reserved_tokens.max(1),
+                prefix: None,
+            })
+            .collect();
+        let lane_ids = self.state.reserve_pipeline(prepared.request.id, &specs)?;
+        let readout = retained_readout(&prepared.request.workload, &self.model.backbone);
+        let mut reserved_backend = Vec::with_capacity(lane_ids.len());
+        for &(stage_id, state_id) in &lane_ids {
+            let stage_readout = if stage_id == StageId::ONE {
+                readout
+            } else {
+                OutputReadout::None
+            };
+            let reservation =
+                StateReservation::for_readout(prepared.plan.reserved_tokens.max(1), stage_readout)
+                    .with_media_opt(if stage_id == StageId::ONE {
+                        prepared.media.as_deref()
+                    } else {
+                        None
+                    })
+                    .with_session(prepared.request.session)
+                    .with_stage(stage_id);
+            if let Err(error) = self.backend.reserve_state(state_id, reservation) {
+                for rollback_id in reserved_backend {
+                    let _ = self.backend.release_state(rollback_id);
+                }
+                self.state.release_pipeline(prepared.request.id)?;
+                return Err(error);
+            }
+            reserved_backend.push(state_id);
+        }
+        let pipeline_state =
+            PipelineRequestState::new(&self.pipeline, &lane_ids, &self.stage_programs)?;
+        let primary = lane_ids[0].1;
+        Ok((primary, Some(Box::new(pipeline_state))))
     }
     fn retain_request_identity(&mut self, id: RequestId) {
         self.seen_requests.insert(id);

@@ -599,6 +599,7 @@ fn batch_metadata_is_shared_across_the_device_owner_handoff() -> Result<()> {
         cost: infer_ir::CostEstimate::default(),
         graph: None,
         quantum_overrun: false,
+        stage: infer_core::StageId::ONE,
     });
     let mut ticket = fixture.engine.backend_mut().submit_shared(
         &program,
@@ -612,6 +613,7 @@ fn batch_metadata_is_shared_across_the_device_owner_handoff() -> Result<()> {
             tokens: vec![1, 2, 3].into(),
             sampling: None,
             media: None,
+            stage: infer_core::StageId::ONE,
         }],
     )?;
     while fixture.engine.backend_mut().poll(&mut ticket)?.is_none() {
@@ -662,6 +664,7 @@ fn dropped_compute_ticket_waits_for_fence_then_allows_next_submission() -> Resul
         cost: infer_ir::CostEstimate::default(),
         graph: None,
         quantum_overrun: false,
+        stage: infer_core::StageId::ONE,
     });
     let tasks = vec![ExecutionTask {
         generated_tokens: 0,
@@ -672,6 +675,7 @@ fn dropped_compute_ticket_waits_for_fence_then_allows_next_submission() -> Resul
         tokens: vec![1, 2, 3].into(),
         sampling: None,
         media: None,
+        stage: infer_core::StageId::ONE,
     }];
     let ticket =
         fixture
@@ -1662,6 +1666,7 @@ fn sampled_device_tokens(declared: bool) -> Result<Vec<u32>> {
         for item in engine.tick(engine.now_us() + 1)? {
             match item {
                 infer_runtime::EngineOutput::Token { token, .. } => tokens.push(token),
+                infer_runtime::EngineOutput::AudioFrame { .. } => {}
                 infer_runtime::EngineOutput::Finished(done) => {
                     if let FinishReason::Failed(reason) = done.reason {
                         return Err(Error::invariant(reason));

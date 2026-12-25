@@ -113,3 +113,123 @@ fn batch_growth_validates_all_states_before_committing_pages_or_ids() {
     state.release(second).unwrap();
     assert_eq!(state.snapshot().allocated_pages, 0);
 }
+
+fn stage_two() -> StageId {
+    StageId::new(2).unwrap()
+}
+
+fn pipeline_spec(carried_bytes: u64) -> Vec<StageLaneSpec> {
+    vec![
+        StageLaneSpec {
+            stage: StageId::ONE,
+            kind: StageKind::Autoregressive,
+            state_kind: StateKind::AttentionKv,
+            capacity_tokens: 8,
+            prefix: None,
+        },
+        StageLaneSpec {
+            stage: stage_two(),
+            kind: StageKind::Streaming { carried_bytes },
+            state_kind: StateKind::Conv,
+            capacity_tokens: 8,
+            prefix: None,
+        },
+    ]
+}
+
+#[test]
+fn pipeline_reservation_tracks_streaming_bytes_and_rolls_back_atomically() {
+    let mut state = SequenceStates::new(4, 4).unwrap();
+    state.set_carried_bytes_budget(4096).unwrap();
+
+    // Streaming carried bytes exhaustion leaves pages, bytes, and allocator cursor untouched.
+    let before = serde_json::to_value(&state).unwrap();
+    assert_eq!(
+        state
+            .reserve_pipeline(req(1), &pipeline_spec(8192))
+            .unwrap_err()
+            .code,
+        ErrorCode::Capacity
+    );
+    assert_eq!(serde_json::to_value(&state).unwrap(), before);
+
+    // Valid reservation allocates both lanes and accounts carried bytes.
+    let lanes = state
+        .reserve_pipeline(req(1), &pipeline_spec(4096))
+        .unwrap();
+    assert_eq!(lanes.len(), 2);
+    assert_eq!(state.carried_bytes_used(), 4096);
+    assert_eq!(state.free_carried_bytes(), 0);
+    assert_eq!(state.free_pages(), 2);
+    state.check_invariants().unwrap();
+
+    // Page exhaustion on a second pipeline request rolls back cleanly.
+    let mid = serde_json::to_value(&state).unwrap();
+    let mut big = pipeline_spec(1024);
+    big[0].capacity_tokens = 12;
+    assert_eq!(
+        state.reserve_pipeline(req(2), &big).unwrap_err().code,
+        ErrorCode::Capacity
+    );
+    assert_eq!(serde_json::to_value(&state).unwrap(), mid);
+
+    state.release_pipeline(req(1)).unwrap();
+    assert_eq!(state.carried_bytes_used(), 0);
+    assert_eq!(state.free_carried_bytes(), 4096);
+    assert_eq!(state.snapshot().allocated_pages, 0);
+    assert_eq!(state.snapshot().sequence_count, 0);
+    state.check_invariants().unwrap();
+}
+
+#[test]
+fn composite_pipeline_prefix_caches_and_evicts_all_stages_atomically() {
+    let mut state = SequenceStates::new(10, 4).unwrap();
+    let specs = vec![
+        StageLaneSpec {
+            stage: StageId::ONE,
+            kind: StageKind::Autoregressive,
+            state_kind: StateKind::AttentionKv,
+            capacity_tokens: 8,
+            prefix: None,
+        },
+        StageLaneSpec {
+            stage: stage_two(),
+            kind: StageKind::Autoregressive,
+            state_kind: StateKind::AttentionKv,
+            capacity_tokens: 8,
+            prefix: None,
+        },
+    ];
+    let lanes = state.reserve_pipeline(req(1), &specs).unwrap();
+    state.commit(lanes[0].1, 4).unwrap();
+    state.commit(lanes[1].1, 4).unwrap();
+    let key = prefix();
+    state
+        .cache_pipeline_prefix(
+            key.clone(),
+            &[(StageId::ONE, lanes[0].1, 4), (stage_two(), lanes[1].1, 4)],
+        )
+        .unwrap();
+    state.check_invariants().unwrap();
+    // 4 owned pages (2 per stage) + 2 cached references (1 per stage).
+    assert_eq!(state.snapshot().allocated_pages, 4);
+    assert_eq!(state.snapshot().references, 6);
+
+    let mut reuse_specs = specs;
+    reuse_specs[0].prefix = Some(key.clone());
+    reuse_specs[1].prefix = Some(key.clone());
+    let lanes2 = state.reserve_pipeline(req(2), &reuse_specs).unwrap();
+    assert_eq!(state.get(lanes2[0].1).unwrap().committed_tokens, 4);
+    assert_eq!(state.get(lanes2[1].1).unwrap().committed_tokens, 4);
+    state.check_invariants().unwrap();
+
+    state.release_pipeline(req(1)).unwrap();
+    assert!(state.evict_prefix(&key));
+    state.check_invariants().unwrap();
+    assert_eq!(state.snapshot().allocated_pages, 4);
+
+    state.release_pipeline(req(2)).unwrap();
+    assert_eq!(state.snapshot().allocated_pages, 0);
+    assert_eq!(state.snapshot().references, 0);
+    state.check_invariants().unwrap();
+}

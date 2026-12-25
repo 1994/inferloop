@@ -4,7 +4,7 @@ use super::{
 };
 use crate::constants::PERCENT;
 use crate::cost::update_summary;
-use infer_core::{DecisionId, Error, Result, StepId};
+use infer_core::{DecisionId, Error, Result, StageId, StepId};
 use infer_ir::{
     CostEstimate, CostQuery, DeferReason, DeferredWork, ExecutionRole, PlannedWork, ReadyWork,
     ResourceSnapshot, SchedulingDecision, SelectionEvidence, SelectionReason, StepPlan,
@@ -252,7 +252,11 @@ impl<'a> BatchBuilder<'a> {
                 let (tokens, priority) = self.candidate(index)?;
                 let atomic =
                     item.role == ExecutionRole::Forward && self.resources.scheduler.atomic_forward;
-                let min_tokens = if atomic { tokens } else { 1 };
+                let link_cap = item.link_capacity_rows.unwrap_or(usize::MAX);
+                if link_cap == 0 {
+                    return None;
+                }
+                let min_tokens = if atomic { tokens } else { 1 }.min(link_cap);
                 let cost = if atomic && min_tokens > 1 {
                     self.costs.estimate(&[query(item, min_tokens)]).ok()?
                 } else {
@@ -312,6 +316,7 @@ impl<'a> BatchBuilder<'a> {
         if item
             .deadline_us
             .is_some_and(|deadline| deadline <= self.now)
+            || item.link_capacity_rows == Some(0)
             || !self.compatible(item)
             || (progress.selected_slot.is_none()
                 && self.scratch.selections.len() >= self.resources.max_num_seqs)
@@ -323,7 +328,8 @@ impl<'a> BatchBuilder<'a> {
             ExecutionRole::Prefill => self.resources.scheduler.prefill_chunk_tokens,
             ExecutionRole::Forward => self.resources.scheduler.forward_chunk_tokens,
             ExecutionRole::Mixed => return None,
-        };
+        }
+        .min(item.link_capacity_rows.unwrap_or(usize::MAX));
         let chunk = item
             .remaining_tokens
             .min(cap)
@@ -594,6 +600,9 @@ impl<'a> BatchBuilder<'a> {
         if let Some(deadline) = item.deadline_us.filter(|deadline| *deadline <= self.now) {
             return Some((DeferReason::Deadline, self.now, deadline));
         }
+        if item.link_capacity_rows == Some(0) {
+            return Some((DeferReason::LinkCapacity, 1, 0));
+        }
         if !self.compatible(item) {
             return Some((
                 DeferReason::IncompatibleProgram,
@@ -697,6 +706,7 @@ impl<'a> BatchBuilder<'a> {
                     cost: self.predicted,
                     graph,
                     quantum_overrun: self.overrun,
+                    stage: StageId::ONE,
                 })
             })
             .transpose()?;

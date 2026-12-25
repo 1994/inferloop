@@ -23,6 +23,7 @@ fn fixture() -> (Arc<StepPlan>, Vec<ExecutionTask>) {
         cost: CostEstimate::default(),
         graph: None,
         quantum_overrun: false,
+        stage: infer_core::StageId::ONE,
     });
     let tasks = vec![ExecutionTask {
         generated_tokens: 0,
@@ -35,6 +36,7 @@ fn fixture() -> (Arc<StepPlan>, Vec<ExecutionTask>) {
         sampling: None,
 
         media: None,
+        stage: infer_core::StageId::ONE,
     }];
     (step, tasks)
 }

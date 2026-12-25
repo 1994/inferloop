@@ -3,6 +3,7 @@ mod checkpoint_owner;
 mod control_path;
 mod cpu_storage;
 mod finish_state;
+mod pipeline_multistage;
 mod providers;
 mod rank_group;
 mod runner;

@@ -3,6 +3,7 @@ pub mod admission;
 pub mod completion;
 pub mod dispatch;
 pub mod lifecycle;
+pub mod multistage;
 pub mod scheduling;
 use crate::{Engine, EngineOutput};
 use infer_core::{Error, Result};

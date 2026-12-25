@@ -98,6 +98,7 @@ fn chunk_task(id: StateId, buffer: &TokenBuffer, range: Range<usize>) -> Result<
         },
         sampling: None,
         media: None,
+        stage: infer_core::StageId::ONE,
     })
 }
 
@@ -209,6 +210,7 @@ fn trace_from(
                 tokens: ExecutionInput::Decode { token, position },
                 sampling: None,
                 media: None,
+                stage: infer_core::StageId::ONE,
             };
             let logits = run(backend, from_ref(&task))?
                 .pop()
@@ -268,6 +270,7 @@ fn trace_mode(
                 },
                 sampling: None,
                 media: None,
+                stage: infer_core::StageId::ONE,
             });
         }
         for (index, logits) in run(backend, &decode)?.into_iter().enumerate() {
@@ -384,6 +387,7 @@ fn multi_sequence_prompts_match_one_at_a_time() -> Result<()> {
         },
         sampling: None,
         media: None,
+        stage: infer_core::StageId::ONE,
     };
     let _ = trace(&mut backend, true)?;
     let after = run(&mut backend, from_ref(&decode))?

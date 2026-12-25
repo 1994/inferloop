@@ -86,6 +86,7 @@ impl Sequence {
             tokens,
             sampling: (!self.constrained()).then(|| self.sampling.clone()),
             media: None,
+            stage: infer_core::StageId::ONE,
         }
     }
 

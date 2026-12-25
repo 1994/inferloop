@@ -1,5 +1,5 @@
 use crate::measure::{Measurement, measure};
-use infer_core::{DecisionId, Error, ProgramId, RequestId, Result, StateId, StepId};
+use infer_core::{DecisionId, Error, ProgramId, RequestId, Result, StageId, StateId, StepId};
 use infer_gpu_api::{BatchArena, BatchLease, Consumer, Producer, RingBuffer};
 use infer_ir::{
     BackendKind, CostEstimate, CostQuery, ExecutionInput, ExecutionRole, ExecutionTask, ReadyWork,
@@ -83,6 +83,7 @@ fn row(id: u64, context: usize) -> Result<ReadyWork> {
         remaining_latency_us: 1,
         remaining_completion_us: 1,
         last_service_us: 0,
+        link_capacity_rows: None,
     })
 }
 impl Cycle {
@@ -207,6 +208,7 @@ impl Cycle {
                 },
                 sampling: Some(infer_ir::Sampling::default()),
                 media: None,
+                stage: StageId::ONE,
             });
         }
         self.queue.dispatch(step.id, &self.members)?;

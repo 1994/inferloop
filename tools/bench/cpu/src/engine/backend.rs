@@ -29,6 +29,7 @@ impl Backend {
                     // The output stage pushes decided tokens into this buffer, so it must
                     // arrive with capacity and never grow on a hot path.
                     tokens: Vec::with_capacity(8),
+                    audio_pcm24k: Vec::new(),
                 })
                 .collect(),
             batches: (0..4).map(|_| Vec::with_capacity(batch)).collect(),

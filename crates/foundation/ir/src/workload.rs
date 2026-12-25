@@ -255,6 +255,13 @@ pub enum WorkloadOutput {
     Embedding(SharedOutput<f32>),
     Ranking(SharedOutput<RankedDocument>),
     Decisions(SharedOutput<DecisionAnswer>),
+    /// Finalized mono PCM16 audio waveform produced by a streaming audio stage.
+    Audio {
+        /// Output sample rate in Hertz (e.g. `24_000`).
+        sample_rate_hz: u32,
+        /// Finalized mono PCM16 samples.
+        samples: Vec<i16>,
+    },
 }
 
 impl WorkloadOutput {
@@ -264,6 +271,7 @@ impl WorkloadOutput {
             Self::Embedding(values) => values.attach_credit(credit),
             Self::Ranking(values) => values.attach_credit(credit),
             Self::Decisions(values) => values.attach_credit(credit),
+            Self::Audio { .. } => {}
         }
     }
 }

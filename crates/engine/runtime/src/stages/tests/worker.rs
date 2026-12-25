@@ -56,6 +56,7 @@ fn job(id: u64, projection: bool) -> Result<OutputJob> {
             hidden: vec![vec![1.0, 2.0]],
 
             tokens: Vec::new(),
+            audio_pcm24k: Vec::new(),
         },
         shape: OutputShape {
             logits: 3,

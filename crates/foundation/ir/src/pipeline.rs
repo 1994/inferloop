@@ -7,31 +7,72 @@ use std::path::{Component, Path};
 
 /// A model executed as topologically ordered stages joined by device-resident streams.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "PipelineWire")]
 pub struct Pipeline {
-    /// Execution stages in topological order; `stages[0]` receives request input.
-    pub stages: Box<[Stage]>,
-    /// Directed device-resident links between stages.
-    pub links: Box<[Link]>,
+    stages: Box<[Stage]>,
+    links: Box<[Link]>,
+}
+
+#[derive(Deserialize)]
+struct PipelineWire {
+    stages: Box<[Stage]>,
+    links: Box<[Link]>,
+}
+
+impl TryFrom<PipelineWire> for Pipeline {
+    type Error = Error;
+
+    fn try_from(wire: PipelineWire) -> Result<Self> {
+        let pipeline = Self {
+            stages: wire.stages,
+            links: wire.links,
+        };
+        pipeline.validate()?;
+        Ok(pipeline)
+    }
 }
 
 /// One execution stage inside a [`Pipeline`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "StageWire")]
 pub struct Stage {
-    /// Stable stage identity within the pipeline.
-    pub id: StageId,
-    /// State and scheduling discipline of this stage.
-    pub kind: StageKind,
-    /// Canonical geometry and layer specification for this stage.
-    pub model: ModelIr,
-    /// Fixed stage precision when overridden independently of the package policy.
+    id: StageId,
+    kind: StageKind,
+    model: ModelIr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub precision: Option<PrecisionPlan>,
-    /// Package weight prefix holding this stage's tensors in combined checkpoints.
+    precision: Option<PrecisionPlan>,
     #[serde(default)]
-    pub weight_prefix: String,
-    /// Relative subdirectory name holding this stage in split-directory packages.
+    weight_prefix: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub component_dir: Option<String>,
+    component_dir: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct StageWire {
+    id: StageId,
+    kind: StageKind,
+    model: ModelIr,
+    #[serde(default)]
+    precision: Option<PrecisionPlan>,
+    #[serde(default)]
+    weight_prefix: String,
+    #[serde(default)]
+    component_dir: Option<String>,
+}
+
+impl TryFrom<StageWire> for Stage {
+    type Error = Error;
+
+    fn try_from(wire: StageWire) -> Result<Self> {
+        Self::new(
+            wire.id,
+            wire.kind,
+            wire.model,
+            wire.precision,
+            wire.weight_prefix,
+            wire.component_dir,
+        )
+    }
 }
 
 /// Execution and state model of a [`Stage`].
@@ -106,6 +147,24 @@ impl Pipeline {
         Ok(pipeline)
     }
 
+    /// Execution stages in topological order; the first stage receives request input.
+    #[must_use]
+    pub const fn stages(&self) -> &[Stage] {
+        &self.stages
+    }
+
+    /// Directed device-resident links between stages.
+    #[must_use]
+    pub const fn links(&self) -> &[Link] {
+        &self.links
+    }
+
+    /// The final stage in topological order, whose completion finishes the request.
+    #[must_use]
+    pub fn terminal_stage(&self) -> Option<&Stage> {
+        self.stages.last()
+    }
+
     /// Whether the pipeline has exactly one stage and no links.
     #[must_use]
     pub const fn is_single_stage(&self) -> bool {
@@ -116,6 +175,16 @@ impl Pipeline {
     #[must_use]
     pub fn stage(&self, id: StageId) -> Option<&Stage> {
         self.stages.iter().find(|stage| stage.id == id)
+    }
+
+    /// Iterate over links whose producer is `stage`.
+    pub fn outgoing_links(&self, stage: StageId) -> impl Iterator<Item = &Link> {
+        self.links.iter().filter(move |link| link.from.0 == stage)
+    }
+
+    /// Iterate over links whose consumer is `stage`.
+    pub fn incoming_links(&self, stage: StageId) -> impl Iterator<Item = &Link> {
+        self.links.iter().filter(move |link| link.to == stage)
     }
 
     /// Validate stage definitions, topological ordering, link references, and tap bounds.
@@ -148,6 +217,73 @@ impl Pipeline {
 }
 
 impl Stage {
+    /// Construct and validate a single execution stage.
+    ///
+    /// # Errors
+    /// Returns an invalid-input error for invalid model geometry, zero streaming state bytes, or
+    /// non-trivial `component_dir` path names.
+    pub fn new(
+        id: StageId,
+        kind: StageKind,
+        model: ModelIr,
+        precision: Option<PrecisionPlan>,
+        weight_prefix: String,
+        component_dir: Option<String>,
+    ) -> Result<Self> {
+        let stage = Self {
+            id,
+            kind,
+            model,
+            precision,
+            weight_prefix,
+            component_dir,
+        };
+        stage.validate()?;
+        Ok(stage)
+    }
+
+    /// Stable stage identity within the pipeline.
+    #[must_use]
+    pub const fn id(&self) -> StageId {
+        self.id
+    }
+
+    /// State and scheduling discipline of this stage.
+    #[must_use]
+    pub const fn kind(&self) -> StageKind {
+        self.kind
+    }
+
+    /// Canonical geometry and layer specification for this stage.
+    #[must_use]
+    pub const fn model(&self) -> &ModelIr {
+        &self.model
+    }
+
+    /// Fixed stage precision when overridden independently of the package policy.
+    #[must_use]
+    pub const fn precision(&self) -> Option<&PrecisionPlan> {
+        self.precision.as_ref()
+    }
+
+    /// Package weight prefix holding this stage's tensors in combined checkpoints.
+    #[must_use]
+    pub fn weight_prefix(&self) -> &str {
+        &self.weight_prefix
+    }
+
+    /// Relative subdirectory name holding this stage in split-directory packages.
+    #[must_use]
+    pub fn component_dir(&self) -> Option<&str> {
+        self.component_dir.as_deref()
+    }
+
+    /// Consume the stage and return its [`ModelIr`].
+    #[must_use]
+    pub fn into_model(self) -> ModelIr {
+        self.model
+    }
+
     /// Validate one stage's model IR, carried-state invariant, and component directory name.
     ///
     /// # Errors

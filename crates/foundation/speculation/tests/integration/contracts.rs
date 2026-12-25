@@ -36,6 +36,7 @@ fn decode_task(
         tokens: ExecutionInput::Decode { position, token },
         sampling,
         media: None,
+        stage: infer_core::StageId::ONE,
     })
 }
 

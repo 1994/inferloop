@@ -1,6 +1,7 @@
 //! Request-owned state and its immutable scheduling projection.
 use crate::CompletedRequest;
 use crate::RequestStatus;
+use crate::pipeline::multistage::PipelineRequestState;
 use crate::pipeline::scheduling::prefix_flight::PrefixAnchor;
 use infer_core::credits::CreditLease;
 use infer_core::{CancelSource, ErrorCode, FinishReason, RequestStage, StateId};
@@ -80,6 +81,10 @@ pub struct RequestRecord {
     /// yet. Checkpoints are taken with no reservation pending, so a restored record never has it.
     #[serde(skip)]
     pub reservation_pending: bool,
+    /// Per-stage lanes and link-credit rings when executing a multi-stage pipeline request;
+    /// `None` for single-stage requests.
+    #[serde(skip)]
+    pub(crate) pipeline_lanes: Option<Box<PipelineRequestState>>,
 }
 
 /// Where a prompt chunk stands relative to the prefix snapshot the backend keeps at a boundary.

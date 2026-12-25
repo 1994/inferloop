@@ -196,6 +196,7 @@ fn media_position_task(
         plain_greedy: false,
         publish_prefix: None,
         media: None,
+        stage: infer_core::StageId::ONE,
     }
 }
 

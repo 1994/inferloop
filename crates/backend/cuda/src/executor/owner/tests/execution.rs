@@ -140,6 +140,7 @@ pub(super) fn tasks(
                 publish_prefix: None,
 
                 media: None,
+                stage: infer_core::StageId::ONE,
             })
         })
         .collect()
@@ -173,6 +174,7 @@ pub(super) fn plan(
         cost: CostEstimate::default(),
         graph: None,
         quantum_overrun: false,
+        stage: infer_core::StageId::ONE,
     })
 }
 

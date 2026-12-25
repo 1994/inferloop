@@ -82,6 +82,7 @@ fn task(state: StateId, tokens: ExecutionInput) -> ExecutionTask {
         tokens,
         sampling: None,
         media: None,
+        stage: infer_core::StageId::ONE,
     }
 }
 

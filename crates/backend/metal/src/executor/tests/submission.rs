@@ -34,6 +34,7 @@ fn step(program: &ExecutionProgram, states: &[StateId], count: usize) -> Result<
         cost: CostEstimate::default(),
         graph: None,
         quantum_overrun: false,
+        stage: StageId::ONE,
     })
 }
 fn compile_fixture(backend: &MetalBackend) -> Result<ExecutionProgram> {
@@ -62,6 +63,7 @@ fn plain_task(request: RequestId, state: StateId, tokens: Vec<u32>) -> Execution
         tokens: tokens.into(),
         sampling: None,
         media: None,
+        stage: StageId::ONE,
     }
 }
 

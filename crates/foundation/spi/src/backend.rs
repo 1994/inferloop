@@ -1,10 +1,10 @@
 //! Backend extension contract.
 use super::{BackendFeature, FeatureSupport, ResourceCommand, ResourceTicket, execute_resource};
-use infer_core::{Error, Result, SessionId, StateId};
+use infer_core::{Error, Result, SessionId, StageId, StateId};
 use infer_ir::{
-    DeviceCapabilities, DeviceTimingSample, ExecutionProgram, ExecutionTask, ExecutionTiming,
-    FinishedState, KvCacheInspection, MediaPlan, ModelIr, OutputReadout, PageGrowth, StepPlan,
-    TaskOutput,
+    DataflowGraph, DeviceCapabilities, DeviceTimingSample, ExecutionProgram, ExecutionTask,
+    ExecutionTiming, FinishedState, KvCacheInspection, MediaPlan, ModelIr, OutputReadout,
+    PageGrowth, Pipeline, Stage, StepPlan, TaskOutput,
 };
 use std::sync::Arc;
 
@@ -24,6 +24,8 @@ pub struct StateReservation<'a> {
     pub media: Option<&'a MediaPlan>,
     /// Optional workspace/cache session anchor associating published prefixes across turns.
     pub session: Option<SessionId>,
+    /// Pipeline stage owning this reservation; [`StageId::ONE`] for single-stage models.
+    pub stage: StageId,
 }
 
 impl<'a> StateReservation<'a> {
@@ -35,6 +37,7 @@ impl<'a> StateReservation<'a> {
             readout: OutputReadout::Full,
             media: None,
             session: None,
+            stage: StageId::ONE,
         }
     }
 
@@ -46,7 +49,15 @@ impl<'a> StateReservation<'a> {
             readout,
             media: None,
             session: None,
+            stage: StageId::ONE,
         }
+    }
+
+    /// Attach a pipeline stage identifier to this reservation.
+    #[must_use]
+    pub const fn with_stage(mut self, stage: StageId) -> Self {
+        self.stage = stage;
+        self
     }
 
     /// Attach a multimodal prefill plan to this reservation.
@@ -326,7 +337,41 @@ pub trait BackendProvider {
     /// Return the model-provider graph bound to this backend, without rebuilding its topology.
     /// # Errors
     /// Rejects a model different from the one loaded by this backend.
-    fn execution_graph(&self, model: &ModelIr) -> Result<infer_ir::DataflowGraph>;
+    fn execution_graph(&self, model: &ModelIr) -> Result<DataflowGraph>;
+    /// Return the dataflow graph for one stage of a [`Pipeline`].
+    ///
+    /// Defaults to delegating [`StageId::ONE`] to [`Self::execution_graph`] and rejecting any
+    /// additional stage as unsupported.
+    ///
+    /// # Errors
+    /// Returns an unsupported or invalid-input error when the backend has no graph for `stage`.
+    fn stage_graph(&self, stage: &Stage) -> Result<DataflowGraph> {
+        if stage.id() == StageId::ONE {
+            self.execution_graph(stage.model())
+        } else {
+            Err(Error::unsupported(format!(
+                "backend does not support pipeline stage {}",
+                stage.id()
+            )))
+        }
+    }
+    /// Bind a validated multi-stage [`Pipeline`] and its compiled stage programs.
+    ///
+    /// Single-stage pipelines succeed by default; multi-stage pipelines return `Unsupported`
+    /// unless overridden by a pipeline-capable backend.
+    ///
+    /// # Errors
+    /// Returns an unsupported, validation, or capacity error when the backend cannot bind the
+    /// declared stages and links.
+    fn bind_pipeline(&mut self, pipeline: &Pipeline, _programs: &[ExecutionProgram]) -> Result<()> {
+        if pipeline.is_single_stage() {
+            Ok(())
+        } else {
+            Err(Error::unsupported(
+                "backend does not support multi-stage pipelines",
+            ))
+        }
+    }
 
     /// Reserve persistent device state matching `request` (capacity, readout contract, and
     /// optional media plan).

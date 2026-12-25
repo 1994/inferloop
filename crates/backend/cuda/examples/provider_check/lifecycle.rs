@@ -1,5 +1,5 @@
 use infer_backend_cuda::executor::CudaBackend;
-use infer_core::{DecisionId, Error, KernelId, Result, StateId, StepId};
+use infer_core::{DecisionId, Error, KernelId, Result, StageId, StateId, StepId};
 use infer_ir::{ExecutionProgram, ExecutionRole, ExecutionTask, PlannedWork, StepPlan, TaskOutput};
 use infer_spi::{BackendProvider, StateReservation};
 use std::{
@@ -27,6 +27,7 @@ fn step(program: &ExecutionProgram, tasks: &[ExecutionTask], count: usize) -> St
         cost: infer_ir::CostEstimate::default(),
         graph: None,
         quantum_overrun: false,
+        stage: StageId::ONE,
     }
 }
 pub fn submit(

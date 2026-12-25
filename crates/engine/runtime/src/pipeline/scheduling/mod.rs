@@ -217,11 +217,21 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         ready: &[ReadyWork],
         resources: &ResourceSnapshot,
     ) -> Result<()> {
+        let expected_program = match decision.step.as_ref() {
+            Some(step) if !self.pipeline.is_single_stage() => {
+                if self.stage_programs.values().any(|p| p.id == step.program) {
+                    step.program
+                } else {
+                    self.program.id
+                }
+            }
+            _ => self.program.id,
+        };
         infer_scheduler::validate_decision_reusing(
             decision,
             ready,
             resources,
-            self.program.id,
+            expected_program,
             self.costs.as_ref(),
             &mut self.host.validation,
         )
