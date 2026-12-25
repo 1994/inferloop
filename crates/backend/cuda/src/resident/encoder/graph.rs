@@ -152,7 +152,7 @@ fn check(node: &TensorNode) -> Result<()> {
 }
 
 /// Return the native head dimension for `head_dim`, or `Some(128)` when padding is required.
-pub(crate) const fn padded_head_dim(head_dim: usize) -> Option<usize> {
+pub const fn padded_head_dim(head_dim: usize) -> Option<usize> {
     match head_dim {
         HEAD_DIM_64 | HEAD_DIM_128 | HEAD_DIM_256 | HEAD_DIM_512 => Some(head_dim),
         1..HEAD_DIM_128 if head_dim.is_multiple_of(2) => Some(HEAD_DIM_128),
@@ -518,7 +518,7 @@ impl EncoderGraph {
                 window,
                 scale,
                 ..
-            } => self.execute_attention(
+            } => Self::execute_attention(
                 device,
                 ws,
                 packed,
@@ -545,10 +545,9 @@ impl EncoderGraph {
             return Err(Error::invalid("encoder QKV split requires 3 outputs"));
         };
         let hidden = widths[0];
-        let (heads, head_dim, rope_pair) = match rope {
-            Some(r) => (r.heads, r.head_dim, Some((r.cos, r.sin))),
-            None => (1, hidden, None),
-        };
+        let (heads, head_dim, rope_pair) = rope.map_or((1, hidden, None), |r| {
+            (r.heads, r.head_dim, Some((r.cos, r.sin)))
+        });
         if heads.checked_mul(head_dim) != Some(hidden) {
             return Err(Error::invalid("encoder split RoPE width mismatch"));
         }
@@ -565,12 +564,7 @@ impl EncoderGraph {
         )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Explicit attention operands and optional padding scratch"
-    )]
     fn execute_attention(
-        &self,
         device: &CudaDevice,
         ws: &EncoderGraphWorkspace,
         packed: &DevicePacking,

@@ -143,12 +143,6 @@ impl GraphVisionTower {
         &self.encoder
     }
 
-    /// Flattened elements per input patch (`channels * temporal * patch * patch`).
-    #[must_use]
-    pub const fn patch_width(&self) -> usize {
-        self.patch_width
-    }
-
     /// Exact device bytes held by resident BF16 vision weights.
     #[must_use]
     pub const fn inventory_bytes(&self) -> u64 {
@@ -274,10 +268,10 @@ impl GraphVisionTower {
         self.encode_bf16_patches(device, grid, patches, &patches_bf16)
     }
 
-    fn embed_patches_into_body<'w>(
+    fn embed_patches_into_body(
         &self,
         device: &CudaDevice,
-        body_ws: &'w mut Option<EncoderGraphWorkspace>,
+        body_ws: &mut Option<EncoderGraphWorkspace>,
         grid: (usize, usize, usize),
         patches: usize,
         patches_bf16: &Allocation<bf16>,
