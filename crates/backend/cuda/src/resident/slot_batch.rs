@@ -1084,7 +1084,7 @@ impl SlotPool {
             sd_geom,
         )?;
         let mut lanes_attention = lanes_workspace(device, graph, weights, width, verify)?;
-        let mut vendor = Support::new(device);
+        let mut vendor = Support::new(device).measuring(weights.autotune);
         let (
             (decode, verify_graph, decode_narrow, narrow, narrow_roots),
             (self_draft, narrow_self_draft, narrow_sd_roots),

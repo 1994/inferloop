@@ -422,9 +422,19 @@ pub struct Support {
     context: Option<Arc<Context>>,
     activations: HashMap<usize, Allocation<bf16>>,
     cached_narrow: Option<(u64, usize)>,
+    /// Whether a warmup may time the library's algorithms for a product.
+    measures: bool,
 }
 
 impl Support {
+    /// Whether warmups time the library's algorithms for products over large weights; off until
+    /// asked for, since it adds to the load time.
+    #[must_use]
+    pub const fn measuring(mut self, allowed: bool) -> Self {
+        self.measures = allowed;
+        self
+    }
+
     /// Large BF16 projections use the tuning policy and the available vendor library.
     pub fn new(device: &CudaDevice) -> Self {
         Self::new_with(device, true)
@@ -438,6 +448,7 @@ impl Support {
             context: enabled.then(|| context_for(device)).flatten(),
             activations: HashMap::new(),
             cached_narrow: None,
+            measures: false,
         }
     }
 
@@ -564,14 +575,29 @@ impl Support {
         for &accumulate in accumulates {
             launch_default(context, &product, out_datatype, accumulate)?;
         }
-        // A weight the cache holds would be timed at cache speed, which a decode step never sees.
+        // Weights the cache holds gain a few microseconds at most, not worth the load time.
         let weight_bytes = n.saturating_mul(k).saturating_mul(size_of::<bf16>());
-        if weight_bytes > self.device.profile()?.l2_cache_bytes as usize {
+        if self.measures && weight_bytes > self.device.profile()?.l2_cache_bytes as usize {
+            let keep: Vec<Owner> = [activations.owner(), weight.owner(), out.owner()]
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect();
+            let op = GemmBf16 {
+                context: Arc::clone(context),
+                product,
+                out_datatype,
+                accumulate: false,
+            };
+            let default = self
+                .device
+                .tile()
+                .capture(|scope| scope.foreign(op, keep.clone()))?;
             context.choices.settle(
                 &self.device,
                 ([m, n, k], out_datatype),
-                product.pointers,
-                || launch_default(context, &product, out_datatype, false),
+                (product.pointers, &keep),
+                &default,
             )?;
         }
         self.device

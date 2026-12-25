@@ -10,16 +10,17 @@ use super::{
     heuristic_candidates, launch, same_context, typed_descriptors,
 };
 use crate::device::CudaDevice;
+use crate::kernel_source::runtime::Graph;
+use crate::tuning::measure::{PairedTimes, measure_streaming};
+use infer_cuda_kernels::contract::{Foreign, Owner};
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 const TYPE_BF16: i32 = 14;
-/// Timed launches per algorithm; the fastest one counts, which discards scheduling noise.
-const SAMPLES: usize = 3;
-/// A candidate replaces the library's choice only when it takes at most this many percent of its
-/// time, so timing noise never changes which algorithm a model runs.
-const MAX_PERCENT_OF_DEFAULT: u128 = 92;
+/// A candidate replaces the library's choice only when it is at least this much faster, so timing
+/// noise never changes which algorithm a model runs.
+const MIN_SPEEDUP: f32 = 1.08;
 
 /// `[m, n, k]` and the output's cuBLAS data type.
 type Key = ([usize; GEMM_RANK], i32);
@@ -63,17 +64,17 @@ impl Choices {
         self.settled.lock().ok()?.get(&key)?.clone()
     }
 
-    /// Time the library's candidates against `default`, its own choice, once per shape. Must run
-    /// before a graph captures the shape.
+    /// Time the library's candidates against `default`, a graph of its own choice, once per
+    /// shape. `keep` owns the operands. Must run before a graph captures the shape.
     ///
     /// # Errors
-    /// Reports descriptor, launch and synchronization failures.
+    /// Reports descriptor, capture and measurement failures.
     pub fn settle(
         &self,
         device: &CudaDevice,
         key: Key,
-        pointers: [u64; GEMM_OPERANDS],
-        default: impl Fn() -> Result<()>,
+        (pointers, keep): ([u64; GEMM_OPERANDS], &[Owner]),
+        default: &Graph,
     ) -> Result<()> {
         let Some(context) = &self.context else {
             return Ok(());
@@ -91,41 +92,59 @@ impl Choices {
             Shape { m, n, k },
             (TYPE_BF16, output),
         )?);
-        let baseline = time(device, default)?;
-        let mut best: Option<(Duration, Algorithm)> = None;
+        let mut best: Option<(PairedTimes, Arc<Algorithm>)> = None;
         for candidate in heuristic_candidates(context, &descriptors)? {
             if candidate.state != SUCCESS || candidate.workspace > 0 {
                 continue;
             }
-            let algorithm = Algorithm {
+            let algorithm = Arc::new(Algorithm {
                 context: Arc::clone(context),
                 prepared: Prepared {
                     descriptors: Arc::clone(&descriptors),
                     algo: candidate.algo,
                     workspace: 0,
                 },
-            };
-            let elapsed = time(device, || algorithm.launch(pointers))?;
-            if best.as_ref().is_none_or(|(fastest, _)| elapsed < *fastest) {
-                best = Some((elapsed, algorithm));
+            });
+            let call = Launch(Arc::clone(&algorithm), pointers);
+            let graph = device
+                .tile()
+                .capture(|scope| scope.foreign(call, keep.to_vec()))?;
+            let times = measure_streaming(device, default, &graph)?;
+            if times.speedup >= MIN_SPEEDUP
+                && best
+                    .as_ref()
+                    .is_none_or(|(fastest, _)| times.speedup > fastest.speedup)
+            {
+                best = Some((times, algorithm));
             }
         }
-        let best = best.filter(|(elapsed, _)| {
-            elapsed.as_nanos() * 100 <= baseline.as_nanos() * MAX_PERCENT_OF_DEFAULT
-        });
-        tracing::info!(
-            target: "infer::tuning",
-            rows = m,
-            outputs = n,
-            columns = k,
-            default_us = baseline.as_secs_f64() * 1e6,
-            chosen_us = best.as_ref().map(|(elapsed, _)| elapsed.as_secs_f64() * 1e6),
-            "BF16 product algorithm measured"
-        );
+        if let Some((times, _)) = &best {
+            tracing::debug!(
+                target: "infer::tuning",
+                rows = m,
+                outputs = n,
+                columns = k,
+                default_ms = times.baseline_median_ms,
+                chosen_ms = times.candidate_median_ms,
+                "BF16 product algorithm replaced"
+            );
+        }
         if let Ok(mut settled) = self.settled.lock() {
-            settled.insert(key, best.map(|(_, algorithm)| Arc::new(algorithm)));
+            settled.insert(key, best.map(|(_, algorithm)| algorithm));
         }
         Ok(())
+    }
+}
+
+/// One recorded launch of an algorithm.
+struct Launch(Arc<Algorithm>, [u64; GEMM_OPERANDS]);
+
+impl Foreign for Launch {
+    fn enqueue(self, stream: *mut c_void) -> Result<()> {
+        if stream != self.0.context.stream.cast() {
+            return Err(error("BF16 product stream mismatch"));
+        }
+        self.0.launch(self.1)
     }
 }
 
@@ -133,19 +152,4 @@ fn aligned(pointers: [u64; GEMM_OPERANDS]) -> bool {
     pointers
         .into_iter()
         .all(|pointer| pointer.is_multiple_of(u64::from(ALIGNMENT)))
-}
-
-/// Shortest of [`SAMPLES`] launches on an otherwise idle device, after one that loads the kernel.
-fn time(device: &CudaDevice, launch: impl Fn() -> Result<()>) -> Result<Duration> {
-    let drain = || device.drain().map_err(|report| error(report.to_string()));
-    launch()?;
-    drain()?;
-    let mut fastest = Duration::MAX;
-    for _ in 0..SAMPLES {
-        let started = Instant::now();
-        launch()?;
-        drain()?;
-        fastest = fastest.min(started.elapsed());
-    }
-    Ok(fastest)
 }
