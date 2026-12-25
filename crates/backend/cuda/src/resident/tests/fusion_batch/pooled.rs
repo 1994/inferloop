@@ -1,5 +1,6 @@
 //! The actual draft pool against one fusion per slot.
 use super::super::super::fusion_batch::{captures, with_row_reference};
+use crate::kernel_source::runtime::bf16;
 use crate::resident::slot_batch::narrow_widths;
 use crate::{
     device::CudaDevice,
@@ -67,6 +68,8 @@ fn compare_pool(loaded: &LoadedModel, width: usize) -> Result<()> {
         before,
         "original row fallback must remain available"
     );
+    let mut noisy = with_row_reference(|| loaded.draft_slot_pool(width, 64, None))?
+        .ok_or_else(|| Error::invariant("checkpoint reference pool missing"))?;
     for round in 0..4 {
         let mut active: Vec<_> = (0..width)
             .filter(|slot| round != 1 || slot % 2 == 0)
@@ -79,6 +82,7 @@ fn compare_pool(loaded: &LoadedModel, width: usize) -> Result<()> {
                 let position = candidate.cursors()[slot] - 1;
                 candidate.rewind_external(slot, position)?;
                 reference.rewind_external(slot, position)?;
+                noisy.rewind_external(slot, position)?;
             }
         }
         let external: Vec<_> = active
@@ -111,6 +115,15 @@ fn compare_pool(loaded: &LoadedModel, width: usize) -> Result<()> {
             candidate.run_external_readout(loaded.device(), &lanes, &external, read_logits)?;
         let expected =
             reference.run_external_readout(loaded.device(), &lanes, &external, read_logits)?;
+        let rounded: Vec<Vec<f32>> = external
+            .iter()
+            .map(|row| row.iter().map(|v| bf16::from_f32(*v).to_f32()).collect())
+            .collect();
+        let rounded: Vec<_> = rounded.iter().map(Vec::as_slice).collect();
+        let floor = noisy.run_external_readout(loaded.device(), &lanes, &rounded, read_logits)?;
+        for ((a, _), (b, _)) in floor.iter().zip(&expected) {
+            close(a, b, "floor");
+        }
         assert_eq!(actual.len(), expected.len());
         for ((a_hidden, a_logits), (b_hidden, b_logits)) in actual.iter().zip(&expected) {
             close(a_hidden, b_hidden, "hidden");
