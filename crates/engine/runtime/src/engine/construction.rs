@@ -81,7 +81,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         emit_startup_report(
             program.backend,
             execution_profile.as_ref(),
-            program.report.as_ref(),
+            program.report.as_deref(),
         );
         let state = SequenceStates::with_capacity(
             config.num_gpu_blocks,

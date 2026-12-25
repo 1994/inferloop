@@ -349,7 +349,7 @@ impl MetalBackend {
             .nodes
             .iter()
             .zip(&self.executor.backend.forward_nodes)
-            .zip(&program.operations)
+            .zip(program.operations.iter())
             .enumerate()
         {
             if prepared.head.is_some() && !logits {

@@ -3,14 +3,28 @@ use infer_core::{Error, Result};
 use infer_executor::validate_step_batch;
 use infer_ir::{
     BackendKind, CompiledOp, DataflowGraph, ExecutionProgram, ExecutionTask, ModelIr,
-    OutputReadout, PrecisionPlan, StepPlan,
+    OutputReadout, PrecisionPlan, Shared, StepPlan,
 };
+use std::ptr;
+
 impl CudaExecutor {
+    /// Hold the parts of a `program` that [`Self::check_tasks`] found equal to the bound one.
+    ///
+    /// The engine compiles its own program, so the first step compares two graphs. The steps after
+    /// it name the parts held here, which compare by identity.
+    pub(super) fn adopt_program(&mut self, program: &ExecutionProgram) {
+        if !self.dataflow.same(&program.dataflow) {
+            self.dataflow = program.dataflow.clone();
+        }
+        if !self.operations.same(&program.operations) {
+            self.operations = program.operations.clone();
+        }
+    }
     pub(super) fn check_program(&self, model: &ModelIr, p: &ExecutionProgram) -> Result<()> {
         check_program(
             (
                 self.model(),
-                self.loaded.graph(),
+                &self.dataflow,
                 &self.operations,
                 self.workspace_bytes,
             ),
@@ -81,16 +95,22 @@ impl CudaExecutor {
 }
 
 pub(super) fn check_program(
-    (bound_model, graph, operations, workspace): (&ModelIr, &DataflowGraph, &[CompiledOp], u64),
+    (bound_model, graph, operations, workspace): (
+        &ModelIr,
+        &Shared<DataflowGraph>,
+        &Shared<Vec<CompiledOp>>,
+        u64,
+    ),
     model: &ModelIr,
     program: &ExecutionProgram,
 ) -> Result<()> {
-    if model != bound_model
+    let same_model = ptr::eq(model, bound_model) || model == bound_model;
+    if !same_model
         || program.backend != BackendKind::Cuda
         || program.model != model.id
         || program.precision != PrecisionPlan::f32()
         || program.dataflow != *graph
-        || program.operations != operations
+        || program.operations != *operations
         || program.workspace_bytes != workspace
     {
         return Err(Error::invalid("CUDA program/model/kernel mismatch"));

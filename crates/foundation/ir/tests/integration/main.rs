@@ -10,5 +10,6 @@ mod operators;
 mod pipeline;
 mod position;
 mod sampling;
+mod shared;
 mod tokens;
 mod topology;

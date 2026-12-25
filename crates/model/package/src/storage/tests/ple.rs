@@ -106,14 +106,22 @@ fn multi_shard_fp8_table_decodes_rows_and_streams_chunks() -> Result<()> {
     expected.extend_from_slice(&raw_b);
     assert_eq!(streamed, expected);
     let mut rows = Vec::new();
-    for row in [3, 0, 2] {
-        table.append_raw_row(row, &mut rows)?;
-    }
+    table.append_raw_rows([3, 0, 2], &mut rows)?;
     assert_eq!(
         rows,
         [&expected[12..16], &expected[0..4], &expected[8..12]].concat()
     );
-    assert!(table.append_raw_row(4, &mut rows).is_err());
+    assert!(table.append_raw_rows([1, 4], &mut rows).is_err());
+    // Far more rows than one block holds, ending inside a block and at the end of one.
+    for count in [0, 256, 600] {
+        rows.clear();
+        let order = || (0..count).map(|index| (index * 3 + 1) % 4);
+        table.append_raw_rows(order(), &mut rows)?;
+        let each: Vec<u8> = order()
+            .flat_map(|row| expected[row * 4..(row + 1) * 4].iter().copied())
+            .collect();
+        assert_eq!(rows, each, "{count} rows");
+    }
     let _ = remove_dir_all(&dir);
     Ok(())
 }
