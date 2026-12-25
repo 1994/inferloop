@@ -1,3 +1,4 @@
+use super::super::CudaExecutor;
 use super::super::provider::logical_kv_blocks;
 use crate::constants::KV_BLOCK_TOKENS;
 
@@ -11,4 +12,14 @@ fn deferred_pool_supports_future_concurrent_requests_with_a_small_model_context(
     // Once captured, the same field follows the actual pool or isolated private ceiling.
     assert_eq!(logical_kv_blocks(5000, None, 32768), 5000);
     assert_eq!(logical_kv_blocks(0, None, 32768), 1024);
+}
+
+#[test]
+fn media_reservation_marks_slot_pool_incompatible() {
+    assert!(CudaExecutor::pool_incompatible_for_reservation(
+        false, true, true
+    ));
+    assert!(!CudaExecutor::pool_incompatible_for_reservation(
+        true, true, true
+    ));
 }

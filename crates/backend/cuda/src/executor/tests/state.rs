@@ -24,17 +24,6 @@ fn private_capacity_preserves_live_state_and_credits_reclaimable_storage() {
 }
 
 #[test]
-fn media_reservation_marks_slot_pool_incompatible() {
-    use super::super::CudaExecutor;
-    assert!(CudaExecutor::pool_incompatible_for_reservation(
-        false, true, true
-    ));
-    assert!(!CudaExecutor::pool_incompatible_for_reservation(
-        true, true, true
-    ));
-}
-
-#[test]
 fn private_capacity_saturates_when_workspace_cannot_fit() {
     assert_eq!(private_funding(100, 0, 20, 0, 30), (0, 0));
     assert_eq!(
