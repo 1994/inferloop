@@ -59,7 +59,7 @@ fn cuda_talker_config_parses_both_layouts() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires CUDA device and /tmp/tiny_talker_fixture"]
+#[ignore = "cuda-model: requires CUDA device and /tmp/tiny_talker_fixture"]
 fn cuda_hf_tiny_talker_greedy_parity() -> Result<()> {
     let dir = Path::new("/tmp/tiny_talker_fixture");
     let golden: Golden = serde_json::from_slice(&read(dir.join("golden.json")).unwrap()).unwrap();
@@ -115,7 +115,7 @@ fn cuda_hf_tiny_talker_greedy_parity() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires CUDA device and real 30B talker checkpoint"]
+#[ignore = "cuda-model: requires CUDA device and real 30B talker checkpoint"]
 fn cuda_real_30b_talker_latency_and_vocoder_sanity() -> Result<()> {
     const FRAMES: u32 = 16;
     let talker_dir = Path::new("/home/r/models/Qwen3-Omni-30B-A3B-Instruct-NVFP4/talker");

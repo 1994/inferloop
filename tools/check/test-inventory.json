@@ -277,13 +277,10 @@
     "attention-gate": 1,
     "cuda-bench": 27,
     "cuda-device": 366,
-    "cuda-model": 87,
+    "cuda-model": 89,
     "cuda-nvjpeg": 3,
     "linux-numa": 2,
     "postgres": 3,
-    "requires /tmp/tiny_talker_fixture generated from HF Qwen3OmniMoeTalker": 1,
-    "requires CUDA device and /tmp/tiny_talker_fixture": 1,
-    "requires CUDA device and real 30B talker checkpoint": 1,
     "vision-package": 6
   },
   "path_mounts": [

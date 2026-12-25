@@ -52,7 +52,7 @@ pub struct TalkerRecipeConfig {
 /// Lower a multi-codebook decoder backbone starting from external embedding rows (`graph.input`).
 ///
 /// The lowered graph reads `graph.input` of width `model.hidden_size`, executes every mixer and
-/// feed-forward layer (reusing [`Builder::mixer`] and `MoE` with optional sigmoid-gated shared
+/// feed-forward layer (reusing `Builder::mixer` and `MoE` with optional sigmoid-gated shared
 /// expert), applies `norm.weight`, and projects through `codec_head.weight` into `graph.logits`.
 ///
 /// # Errors

@@ -2,6 +2,7 @@ use super::{MetalTalker, MetalTalkerConfig};
 use crate::device::MetalDevice;
 use infer_core::Result;
 use serde::Deserialize;
+use std::env;
 use std::fs::read;
 use std::path::Path;
 
@@ -59,9 +60,11 @@ fn config_parses_both_rope_layouts() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires /tmp/tiny_talker_fixture generated from HF Qwen3OmniMoeTalker"]
 fn hf_tiny_talker_greedy_parity() -> Result<()> {
-    let dir = Path::new("/tmp/tiny_talker_fixture");
+    let Ok(dir) = env::var("INFER_TEST_TALKER_DIR") else {
+        return Ok(());
+    };
+    let dir = Path::new(&dir);
     let golden: Golden = serde_json::from_slice(&read(dir.join("golden.json")).unwrap()).unwrap();
     let device = MetalDevice::open()?;
     let talker = MetalTalker::from_safetensors_dir(device, dir, "")?;

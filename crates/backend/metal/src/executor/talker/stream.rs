@@ -632,58 +632,28 @@ impl MetalTalker {
             reason = "Metal rotary embedding evaluates angles in F32"
         )]
         let rope_theta = c.rope_theta as f32;
-        let qk_args = TalkerQkRopeArgs {
-            rows: to_u32(rows)?,
-            past_pos: to_u32(past_pos)?,
-            q_heads: to_u32(c.query_heads)?,
-            kv_heads: to_u32(c.kv_heads)?,
-            head_dim: to_u32(c.head_dim)?,
-            max_seq: to_u32(state.max_seq)?,
-            section_h: to_u32(c.mrope_section[1])?,
-            section_w: to_u32(c.mrope_section[2])?,
-            interleaved: u32::from(c.mrope_interleaved),
-            eps: c.rms_norm_eps,
-            rope_theta,
-            encodings: enc_pair(lw.q_norm.dtype, lw.k_norm.dtype),
-        };
-        let pipe = self
-            .device
-            .pipeline_state(Pipeline::TalkerQkNormRopeStoreKv)?;
-        enc.set_compute_pipeline_state(pipe);
-        enc.set_buffer(0, Some(&state.q_buf), 0);
-        enc.set_buffer(1, Some(&state.k_buf), 0);
-        enc.set_buffer(2, Some(&state.v_buf), 0);
-        enc.set_buffer(SLOT_3, Some(&lw.q_norm.buffer), 0);
-        enc.set_buffer(SLOT_4, Some(&lw.k_norm.buffer), 0);
-        enc.set_buffer(SLOT_5, Some(&state.pos_buf), 0);
-        enc.set_buffer(SLOT_6, Some(&state.k_cache[layer]), 0);
-        enc.set_buffer(SLOT_7, Some(&state.v_cache[layer]), 0);
-        set_bytes(enc, SLOT_8, &qk_args);
-        dispatch_groups(enc, (rows * (c.query_heads + c.kv_heads)) as u64);
-
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "Head dimensions are at most 128, exact in F32"
-        )]
-        let scale = (c.head_dim as f32).sqrt().recip();
-        let attn_args = TalkerAttnArgs {
-            rows: to_u32(rows)?,
-            past_pos: to_u32(past_pos)?,
-            q_heads: to_u32(c.query_heads)?,
-            kv_heads: to_u32(c.kv_heads)?,
-            head_dim: to_u32(c.head_dim)?,
-            max_seq: to_u32(state.max_seq)?,
-            scale,
-        };
-        let pipe = self.device.pipeline_state(Pipeline::TalkerGqaAttn)?;
-        enc.set_compute_pipeline_state(pipe);
-        enc.set_buffer(0, Some(&state.q_buf), 0);
-        enc.set_buffer(1, Some(&state.k_cache[layer]), 0);
-        enc.set_buffer(2, Some(&state.v_cache[layer]), 0);
-        enc.set_buffer(SLOT_3, Some(&state.act_c), 0);
-        set_bytes(enc, SLOT_4, &attn_args);
-        dispatch_sg_items(enc, (rows * c.query_heads) as u64);
-
+        self.encode_qk_rope_and_attn(
+            enc,
+            state,
+            &lw.q_norm,
+            &lw.k_norm,
+            &state.k_cache[layer],
+            &state.v_cache[layer],
+            TalkerQkRopeArgs {
+                rows: to_u32(rows)?,
+                past_pos: to_u32(past_pos)?,
+                q_heads: to_u32(c.query_heads)?,
+                kv_heads: to_u32(c.kv_heads)?,
+                head_dim: to_u32(c.head_dim)?,
+                max_seq: to_u32(state.max_seq)?,
+                section_h: to_u32(c.mrope_section[1])?,
+                section_w: to_u32(c.mrope_section[2])?,
+                interleaved: u32::from(c.mrope_interleaved),
+                eps: c.rms_norm_eps,
+                rope_theta,
+                encodings: enc_pair(lw.q_norm.dtype, lw.k_norm.dtype),
+            },
+        )?;
         self.encode_linear(
             enc,
             &state.act_c,
@@ -696,6 +666,65 @@ impl MetalTalker {
         )?;
         self.encode_add_in_place(enc, &state.act_a, &state.act_b, rows * h)?;
         self.encode_talker_moe(enc, state, lw, rows)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Explicit Metal attention operands"
+    )]
+    fn encode_qk_rope_and_attn(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        state: &MetalTalkerState,
+        q_norm: &WeightTensor,
+        k_norm: &WeightTensor,
+        k_cache: &Buffer,
+        v_cache: &Buffer,
+        qk_args: TalkerQkRopeArgs,
+    ) -> Result<()> {
+        let rows = usize::try_from(qk_args.rows).map_err(|_| Error::invalid("rows overflow"))?;
+        let q_heads =
+            usize::try_from(qk_args.q_heads).map_err(|_| Error::invalid("q_heads overflow"))?;
+        let kv_heads =
+            usize::try_from(qk_args.kv_heads).map_err(|_| Error::invalid("kv_heads overflow"))?;
+        let pipe = self
+            .device
+            .pipeline_state(Pipeline::TalkerQkNormRopeStoreKv)?;
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(&state.q_buf), 0);
+        enc.set_buffer(1, Some(&state.k_buf), 0);
+        enc.set_buffer(2, Some(&state.v_buf), 0);
+        enc.set_buffer(SLOT_3, Some(&q_norm.buffer), 0);
+        enc.set_buffer(SLOT_4, Some(&k_norm.buffer), 0);
+        enc.set_buffer(SLOT_5, Some(&state.pos_buf), 0);
+        enc.set_buffer(SLOT_6, Some(k_cache), 0);
+        enc.set_buffer(SLOT_7, Some(v_cache), 0);
+        set_bytes(enc, SLOT_8, &qk_args);
+        dispatch_groups(enc, (rows * (q_heads + kv_heads)) as u64);
+
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "Head dimensions are at most 128, exact in F32"
+        )]
+        let scale = (qk_args.head_dim as f32).sqrt().recip();
+        let attn_args = TalkerAttnArgs {
+            rows: qk_args.rows,
+            past_pos: qk_args.past_pos,
+            q_heads: qk_args.q_heads,
+            kv_heads: qk_args.kv_heads,
+            head_dim: qk_args.head_dim,
+            max_seq: qk_args.max_seq,
+            scale,
+        };
+        let pipe = self.device.pipeline_state(Pipeline::TalkerGqaAttn)?;
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(&state.q_buf), 0);
+        enc.set_buffer(1, Some(k_cache), 0);
+        enc.set_buffer(2, Some(v_cache), 0);
+        enc.set_buffer(SLOT_3, Some(&state.act_c), 0);
+        set_bytes(enc, SLOT_4, &attn_args);
+        dispatch_sg_items(enc, (rows * q_heads) as u64);
+        Ok(())
     }
 
     fn encode_talker_moe(
@@ -777,45 +806,76 @@ impl MetalTalker {
         set_bytes(enc, SLOT_5, &down_args);
         dispatch_sg_items(enc, (rows * h) as u64);
 
-        if let (Some(sg_w), Some(su_w), Some(sd_w), Some(sg_s)) = (
+        self.encode_shared_expert(enc, state, lw, rows)?;
+        self.encode_add_in_place(enc, &state.act_a, &state.act_c, rows * h)
+    }
+
+    fn encode_shared_expert(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        state: &MetalTalkerState,
+        lw: &TalkerLayerWeights,
+        rows: usize,
+    ) -> Result<()> {
+        let (Some(gate_w), Some(up_w), Some(down_w), Some(gate_scalar_w)) = (
             &lw.shared_gate,
             &lw.shared_up,
             &lw.shared_down,
             &lw.shared_gate_scalar,
-        ) {
-            let sh = c.shared_expert_intermediate_size;
-            self.encode_linear(
-                enc,
-                &state.act_b,
-                sg_s,
-                None,
-                &state.shared_gate_buf,
-                rows,
-                h,
-                1,
-            )?;
-            self.encode_linear(enc, &state.act_b, sg_w, None, &state.gate_buf, rows, h, sh)?;
-            self.encode_linear(enc, &state.act_b, su_w, None, &state.up_buf, rows, h, sh)?;
-            self.encode_swiglu(
-                enc,
-                &state.gate_buf,
-                &state.up_buf,
-                &state.gate_buf,
-                rows * sh,
-            )?;
-            self.encode_linear(enc, &state.gate_buf, sd_w, None, &state.act_b, rows, sh, h)?;
-            let dims = [to_u32(rows)?, to_u32(h)?];
-            let pipe = self
-                .device
-                .pipeline_state(Pipeline::TalkerSigmoidScaleAdd)?;
-            enc.set_compute_pipeline_state(pipe);
-            enc.set_buffer(0, Some(&state.act_c), 0);
-            enc.set_buffer(1, Some(&state.act_b), 0);
-            enc.set_buffer(2, Some(&state.shared_gate_buf), 0);
-            set_bytes(enc, SLOT_3, &dims);
-            dispatch_1d(enc, (rows * h) as u64);
-        }
-        self.encode_add_in_place(enc, &state.act_a, &state.act_c, rows * h)
+        ) else {
+            return Ok(());
+        };
+        let h = self.config.hidden_size;
+        let sh = self.config.shared_expert_intermediate_size;
+        self.encode_linear(
+            enc,
+            &state.act_b,
+            gate_scalar_w,
+            None,
+            &state.shared_gate_buf,
+            rows,
+            h,
+            1,
+        )?;
+        self.encode_linear(
+            enc,
+            &state.act_b,
+            gate_w,
+            None,
+            &state.gate_buf,
+            rows,
+            h,
+            sh,
+        )?;
+        self.encode_linear(enc, &state.act_b, up_w, None, &state.up_buf, rows, h, sh)?;
+        self.encode_swiglu(
+            enc,
+            &state.gate_buf,
+            &state.up_buf,
+            &state.gate_buf,
+            rows * sh,
+        )?;
+        self.encode_linear(
+            enc,
+            &state.gate_buf,
+            down_w,
+            None,
+            &state.act_b,
+            rows,
+            sh,
+            h,
+        )?;
+        let dims = [to_u32(rows)?, to_u32(h)?];
+        let pipe = self
+            .device
+            .pipeline_state(Pipeline::TalkerSigmoidScaleAdd)?;
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(&state.act_c), 0);
+        enc.set_buffer(1, Some(&state.act_b), 0);
+        enc.set_buffer(2, Some(&state.shared_gate_buf), 0);
+        set_bytes(enc, SLOT_3, &dims);
+        dispatch_1d(enc, (rows * h) as u64);
+        Ok(())
     }
 
     fn encode_cp_layer(
@@ -831,7 +891,6 @@ impl MetalTalker {
         let h = cp.hidden_size;
         let q_w = cp.query_heads * cp.head_dim;
         let kv_w = cp.kv_heads * cp.head_dim;
-        let inter = cp.intermediate_size;
         self.encode_rmsnorm(
             enc,
             &state.act_a,
@@ -876,58 +935,28 @@ impl MetalTalker {
             reason = "Metal rotary embedding evaluates angles in F32"
         )]
         let rope_theta = cp.rope_theta as f32;
-        let qk_args = TalkerQkRopeArgs {
-            rows: to_u32(rows)?,
-            past_pos: to_u32(past_pos)?,
-            q_heads: to_u32(cp.query_heads)?,
-            kv_heads: to_u32(cp.kv_heads)?,
-            head_dim: to_u32(cp.head_dim)?,
-            max_seq: to_u32(state.cp_max_seq)?,
-            section_h: 0,
-            section_w: 0,
-            interleaved: 0,
-            eps: cp.rms_norm_eps,
-            rope_theta,
-            encodings: enc_pair(lw.q_norm.dtype, lw.k_norm.dtype),
-        };
-        let pipe = self
-            .device
-            .pipeline_state(Pipeline::TalkerQkNormRopeStoreKv)?;
-        enc.set_compute_pipeline_state(pipe);
-        enc.set_buffer(0, Some(&state.q_buf), 0);
-        enc.set_buffer(1, Some(&state.k_buf), 0);
-        enc.set_buffer(2, Some(&state.v_buf), 0);
-        enc.set_buffer(SLOT_3, Some(&lw.q_norm.buffer), 0);
-        enc.set_buffer(SLOT_4, Some(&lw.k_norm.buffer), 0);
-        enc.set_buffer(SLOT_5, Some(&state.pos_buf), 0);
-        enc.set_buffer(SLOT_6, Some(&state.cp_k_cache[layer]), 0);
-        enc.set_buffer(SLOT_7, Some(&state.cp_v_cache[layer]), 0);
-        set_bytes(enc, SLOT_8, &qk_args);
-        dispatch_groups(enc, (rows * (cp.query_heads + cp.kv_heads)) as u64);
-
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "Head dimensions are at most 128, exact in F32"
-        )]
-        let scale = (cp.head_dim as f32).sqrt().recip();
-        let attn_args = TalkerAttnArgs {
-            rows: to_u32(rows)?,
-            past_pos: to_u32(past_pos)?,
-            q_heads: to_u32(cp.query_heads)?,
-            kv_heads: to_u32(cp.kv_heads)?,
-            head_dim: to_u32(cp.head_dim)?,
-            max_seq: to_u32(state.cp_max_seq)?,
-            scale,
-        };
-        let pipe = self.device.pipeline_state(Pipeline::TalkerGqaAttn)?;
-        enc.set_compute_pipeline_state(pipe);
-        enc.set_buffer(0, Some(&state.q_buf), 0);
-        enc.set_buffer(1, Some(&state.cp_k_cache[layer]), 0);
-        enc.set_buffer(2, Some(&state.cp_v_cache[layer]), 0);
-        enc.set_buffer(SLOT_3, Some(&state.act_c), 0);
-        set_bytes(enc, SLOT_4, &attn_args);
-        dispatch_sg_items(enc, (rows * cp.query_heads) as u64);
-
+        self.encode_qk_rope_and_attn(
+            enc,
+            state,
+            &lw.q_norm,
+            &lw.k_norm,
+            &state.cp_k_cache[layer],
+            &state.cp_v_cache[layer],
+            TalkerQkRopeArgs {
+                rows: to_u32(rows)?,
+                past_pos: to_u32(past_pos)?,
+                q_heads: to_u32(cp.query_heads)?,
+                kv_heads: to_u32(cp.kv_heads)?,
+                head_dim: to_u32(cp.head_dim)?,
+                max_seq: to_u32(state.cp_max_seq)?,
+                section_h: 0,
+                section_w: 0,
+                interleaved: 0,
+                eps: cp.rms_norm_eps,
+                rope_theta,
+                encodings: enc_pair(lw.q_norm.dtype, lw.k_norm.dtype),
+            },
+        )?;
         self.encode_linear(
             enc,
             &state.act_c,
@@ -939,6 +968,19 @@ impl MetalTalker {
             h,
         )?;
         self.encode_add_in_place(enc, &state.act_a, &state.act_b, rows * h)?;
+        self.encode_cp_mlp(enc, state, lw, rows)
+    }
+
+    fn encode_cp_mlp(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        state: &MetalTalkerState,
+        lw: &CpLayerWeights,
+        rows: usize,
+    ) -> Result<()> {
+        let cp = &self.config.code_predictor;
+        let h = cp.hidden_size;
+        let inter = cp.intermediate_size;
         self.encode_rmsnorm(
             enc,
             &state.act_a,
