@@ -415,6 +415,11 @@ impl Capture<'_> {
             return Ok(0);
         };
         if self.arena.activation_bf16(output).is_ok() {
+            // Constants are kept in F32, so a product with one stays on its own kernel.
+            let constant = |id| self.weights.constants.contains_key(id);
+            if constant(&gate) || constant(&value) {
+                return Ok(0);
+            }
             let out = self.arena.activation_bf16(output).map_err(error)?;
             let gate = self.input_buffer_bf16(gate)?;
             let up = self.input_buffer_bf16(value)?;

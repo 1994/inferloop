@@ -27,7 +27,15 @@ fn external_rows_keep_the_lanes_between_supplied_ones() -> Result<(), Box<dyn Er
     rows.upload(&device, [(3, &*one), (0, &*four)].into_iter())?;
     let held = device.runtime().read(&rows.memory)?;
     assert_eq!(held, [four, two.clone(), three, one.clone()].concat());
-    assert!(rows.upload(&device, iter::once((4, &*one))).is_err());
+    rows.relocate(&device, (3, 2, 1))?;
+    assert!(
+        rows.upload(&device, [(3, &*one), (4, &*one)].into_iter())
+            .is_err()
+    );
+    assert!(
+        !rows.supplied(3),
+        "a refused step supplies none of its lanes"
+    );
     assert!(rows.upload(&device, iter::once((0, &one[1..]))).is_err());
     let mut fixed = ExternalRows::allocate(&device, false, 4, WIDTH)?;
     assert!(fixed.upload(&device, iter::once((0, &*two))).is_err());

@@ -6,9 +6,9 @@ use crate::resident::buffers::buffer;
 use infer_core::{Error, Result};
 use std::ops::Range;
 
-/// Pinned ring depth: one upload per draft or catch-up step, and the steps between two stream
-/// barriers never exceed the maximum verify width, so uploads never wait.
-const UPLOAD_RING: usize = MAX_VERIFICATION_WIDTH + 1;
+/// Pinned ring depth, so that uploads never wait: between two stream barriers lie at most a full
+/// verify width of catch-up steps, then the idle and the proposing lanes of the first draft step.
+const UPLOAD_RING: usize = MAX_VERIFICATION_WIDTH + 2;
 
 /// Contiguous rows, viewed whole by batched kernels and one by one by per-lane kernels.
 pub(in crate::resident) struct ExternalRows {
@@ -70,7 +70,7 @@ impl ExternalRows {
             .is_some_and(|&supplied| supplied)
     }
 
-    /// Enqueue `rows`, each a lane and its values, as one copy.
+    /// Enqueue `rows`, each a lane and its values, as one copy. A failure supplies none of them.
     ///
     /// Ordering comes from the shared stream; the ring waits only if it laps the device.
     /// # Errors
@@ -78,7 +78,7 @@ impl ExternalRows {
     pub(super) fn upload<'a>(
         &mut self,
         device: &CudaDevice,
-        rows: impl Iterator<Item = (usize, &'a [f32])>,
+        rows: impl Iterator<Item = (usize, &'a [f32])> + Clone,
     ) -> Result<()> {
         let width = self.width();
         let lanes = self.lanes.len();
@@ -87,12 +87,10 @@ impl ExternalRows {
             .as_mut()
             .ok_or_else(|| Error::invalid("external hidden staging"))?;
         let mut span: Option<Range<usize>> = None;
-        for (lane, values) in rows {
+        for (lane, values) in rows.clone() {
             if lane >= lanes || values.len() != width {
                 return Err(Error::invalid("external hidden slot or shape"));
             }
-            host.mirror[lane * width..(lane + 1) * width].copy_from_slice(values);
-            host.supplied[lane] = true;
             span = Some(span.map_or(lane..lane + 1, |span| {
                 span.start.min(lane)..span.end.max(lane + 1)
             }));
@@ -104,8 +102,16 @@ impl ExternalRows {
         let target = buffer(&self.memory)
             .map_err(device_error)?
             .slice(elements.clone())?;
+        for (lane, values) in rows.clone() {
+            host.mirror[lane * width..(lane + 1) * width].copy_from_slice(values);
+            host.supplied[lane] = false;
+        }
         let values = &host.mirror[elements];
-        device.enqueue(|transfers| transfers.upload(&mut host.staging, target, values))
+        device.enqueue(|transfers| transfers.upload(&mut host.staging, target, values))?;
+        for (lane, _) in rows {
+            host.supplied[lane] = true;
+        }
+        Ok(())
     }
 
     /// Move the rows of slot `from` to slot `to`, `stride` lanes each.
@@ -120,11 +126,12 @@ impl ExternalRows {
         let Some(host) = self.host.as_mut() else {
             return Ok(());
         };
+        let slots = self.lanes.len() / stride.max(1);
+        if from == to || from.max(to) >= slots {
+            return Err(Error::invariant("slot relocation external rows"));
+        }
         for offset in 0..stride {
             let (source, target) = (from * stride + offset, to * stride + offset);
-            if source.max(target) >= self.lanes.len() {
-                return Err(Error::invariant("slot relocation external rows"));
-            }
             if host.supplied[source] {
                 let rows = (
                     buffer(&self.lanes[source]).map_err(device_error)?,

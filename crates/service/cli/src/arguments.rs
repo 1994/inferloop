@@ -58,6 +58,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub(super) upload_staging_mib: Option<usize>,
     /// Disable new tuning measurements; reuse validated cached choices or conservative defaults.
+    /// The server still times the CUDA library's own algorithms at load, which no cache can hold.
     #[arg(long, global = true)]
     pub(super) no_autotune: bool,
     /// Draft tokens per step; 0 disables MTP, 'auto' selects a complete supported head.

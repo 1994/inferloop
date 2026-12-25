@@ -330,8 +330,11 @@ fn pinned_float_and_integer_graphs_complete_in_order_and_reuse_buffers() -> Resu
     let mut token_reads = Readbacks::<i32>::default();
     for round in 0..8 {
         if round == 4 {
-            float_reads =
-                Readbacks::bounded_arena(&device, integer_output.len() * size_of::<i32>())?;
+            float_reads = Readbacks::packed(
+                &device,
+                float_output.len() * size_of::<f32>(),
+                integer_output.len() * size_of::<i32>(),
+            )?;
         }
         let expected = vec![round, 0, i32::MAX - round, 1, -round, 0];
         let input = device.upload(expected.clone(), &[6])?;
