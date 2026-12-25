@@ -99,9 +99,9 @@ extern "C" __global__ void talker_qk_norm_rope_store_kv_slots_bf16(
         const float val = src[d];
         sum_sq = fmaf(val, val, sum_sq);
     }
-    const float scale = rsqrtf(block_sum(sum_sq, scratch) / static_cast<float>(head_dim) + eps);
+    const float scale = rsqrtf(infer_cuda::block_sum(sum_sq, scratch) / static_cast<float>(head_dim) + eps);
     for (uint32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
-        vec[d] = src[d] * scale * bf16_to_f32(nw[d]);
+        vec[d] = src[d] * scale * infer_cuda::bf16_to_f32(nw[d]);
     }
     __syncthreads();
 
@@ -192,7 +192,7 @@ extern "C" __global__ void talker_gqa_attn_slots_f32(
         for (uint32_t d = lane; d < head_dim; d += 32u) {
             dot = fmaf(qr[d], kr[d], dot);
         }
-        const float score = warp_sum(dot) * scale;
+        const float score = infer_cuda::warp_sum(dot) * scale;
         const float new_m = fmaxf(m, score);
         const float alpha = expf(m - new_m);
         const float beta = expf(score - new_m);
