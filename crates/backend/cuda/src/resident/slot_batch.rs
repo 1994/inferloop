@@ -1872,6 +1872,16 @@ impl SlotPool {
         self.upload_table(slot, device)
     }
 
+    /// Device bytes of narrow KV [`Self::export_published_kv`] gathers for `tokens` positions.
+    pub(crate) fn gathered_bytes(&self, tokens: usize) -> u64 {
+        self.fp8.first().map_or(0, |caches| {
+            caches
+                .values()
+                .map(|cache| cache.bytes() / cache.layout().rows.max(1) as u64 * tokens as u64)
+                .sum()
+        })
+    }
+
     /// Gather published narrow KV pages for `tokens` into contiguous device buffers so a
     /// page-backed prefix snapshot can be demoted to host RAM before its pool evicts or retires.
     /// Returns `Ok(None)` when the pool is unpaged or the ledger has already reclaimed those pages.

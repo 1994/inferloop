@@ -659,6 +659,19 @@ impl CudaDevice {
         self.runtime.release_unused()
     }
 
+    /// Leave the driver at least half of `headroom` that no pool holds, returning unused pool
+    /// memory once less is free. [`Self::allocatable_memory_bytes`] counts that memory as
+    /// available, but the driver cannot take it for what it allocates itself, such as a graph's
+    /// first launch. Waits for the device only when it returns memory.
+    /// # Errors
+    /// Returns a failed memory query or synchronization.
+    pub(crate) fn keep_driver_memory(&self, headroom: u64) -> Result<()> {
+        if self.memory_info()?.0 >= headroom / 2 || self.pool_reclaimable_bytes()? == 0 {
+            return Ok(());
+        }
+        self.reclaim_barrier()
+    }
+
     /// Waits until all work queued on the device has completed.
     ///
     /// Diagnostics that sample driver memory need a quiescent device; this is the

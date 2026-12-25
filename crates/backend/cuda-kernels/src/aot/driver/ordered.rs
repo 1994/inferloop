@@ -3,8 +3,8 @@
 //! Neither an allocation nor a free here waits for the device. Bulk copies run on their own
 //! stream, so kernels keep running beside them; events order the two streams.
 use super::{
-    Buffer, CuDevice, CuDeviceptr, CuEvent, CuResult, CuStream, Device, Driver,
-    EVENT_DISABLE_TIMING, Library, Pinned, RECORD_DEFAULT, Session, symbol,
+    Buffer, CUDA_ERROR_OUT_OF_MEMORY, CuDevice, CuDeviceptr, CuEvent, CuResult, CuStream, Device,
+    Driver, EVENT_DISABLE_TIMING, Library, Pinned, RECORD_DEFAULT, Session, symbol,
 };
 use infer_core::{Error, Result};
 use std::ffi::c_void;
@@ -307,15 +307,22 @@ impl Device {
         let _idle = self.session.outside_capture()?;
         self.session.bind()?;
         let mut pointer: CuDeviceptr = 0;
-        // SAFETY: `pointer` is writable; the pool and stream belong to this session.
-        let status = unsafe {
-            (self.session.driver.ordered.pool_alloc)(
-                &raw mut pointer,
-                bytes,
-                self.session.ordered.pool,
-                self.session.stream,
-            )
+        let mut allocate = || {
+            // SAFETY: `pointer` is writable; the pool and stream belong to this session.
+            unsafe {
+                (self.session.driver.ordered.pool_alloc)(
+                    &raw mut pointer,
+                    bytes,
+                    self.session.ordered.pool,
+                    self.session.stream,
+                )
+            }
         };
+        let mut status = allocate();
+        if status == CUDA_ERROR_OUT_OF_MEMORY && self.session.release_unused()? {
+            // The pool's unused blocks were too small or still waiting for their queued free.
+            status = allocate();
+        }
         self.session.driver.check(status)?;
         Ok(Buffer {
             session: Arc::clone(&self.session),

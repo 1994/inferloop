@@ -98,6 +98,20 @@ struct HostDemoter<'a> {
     device: &'a CudaDevice,
     shelf: &'a HostShelf,
     slots: Option<&'a mut SlotPool>,
+    /// Bytes of the host tier: a larger snapshot could not be kept there.
+    limit: u64,
+}
+
+impl HostDemoter<'_> {
+    /// Whether gathering the pages of a `tokens`-long prefix is worth its device memory: the host
+    /// tier can keep the copy, and it fits without the headroom kept for the driver. A victim is
+    /// evicted when memory is short, so a gather that does not fit would take the last of it.
+    fn can_gather(&self, pool: &SlotPool, tokens: usize) -> Result<bool> {
+        let bytes = pool.gathered_bytes(tokens);
+        let headroom = self.device.profile()?.device_headroom_bytes();
+        Ok(bytes <= self.limit
+            && self.device.allocatable_memory_bytes()? >= headroom.saturating_add(bytes))
+    }
 }
 
 /// Whether a best-effort prefix cache error reflects memory pressure rather than a device fault.
@@ -150,6 +164,12 @@ impl PrefixDemote<Snapshot, HostSnapshot> for HostDemoter<'_> {
         let device = self.device;
         let token_count = tokens.len();
         let mut sink = HostSink::Parked(self.shelf.pack());
+        if hot.target.pages()
+            && let Some(pool) = self.slots.as_deref()
+            && !self.can_gather(pool, token_count)?
+        {
+            return Ok(None);
+        }
         let published_kv = if hot.target.pages() {
             match self.slots.as_deref_mut() {
                 Some(pool) => {
@@ -208,6 +228,7 @@ pub struct PrefixStore {
     cache: TieredPrefixCache<Snapshot, HostSnapshot, SnapshotScan>,
     /// Host memory of the cold tier.
     shelf: HostShelf,
+    cold_budget: u64,
 }
 
 impl PrefixStore {
@@ -233,6 +254,7 @@ impl PrefixStore {
         Ok(Self {
             cache,
             shelf: HostShelf::new(device.tile(), pinned_ahead),
+            cold_budget,
         })
     }
 
@@ -316,6 +338,7 @@ impl PrefixStore {
             device,
             shelf: &self.shelf,
             slots,
+            limit: self.cold_budget,
         };
         let _ = self
             .cache
@@ -349,6 +372,7 @@ impl PrefixStore {
             device,
             shelf: &self.shelf,
             slots,
+            limit: self.cold_budget,
         };
         let _ = self
             .cache
@@ -373,6 +397,7 @@ impl PrefixStore {
             device,
             shelf: &self.shelf,
             slots,
+            limit: self.cold_budget,
         };
         match self.cache.evict_hot_with(&mut demoter) {
             Ok(reclaimed) => reclaimed,
