@@ -312,14 +312,13 @@ fn chunk(
     backend: &mut CudaExecutor,
     state: StateId,
     tokens: ExecutionInput,
-    publish_prefix: bool,
+    publish_prefix: Option<usize>,
 ) -> Result<Vec<f32>> {
-    let end = tokens.len();
     backend.prepare_execution()?;
     let result = block_on(backend.execute(&[ExecutionTask {
         generated_tokens: 0,
         plain_greedy: false,
-        publish_prefix: publish_prefix.then_some(end),
+        publish_prefix,
         request: RequestId::ONE,
         state,
         tokens,
@@ -351,7 +350,7 @@ fn slot_prefix_snapshot_restores_into_another_slot() -> Result<()> {
             span: prompt.span(0..boundary)?,
             readout: OutputReadout::None,
         },
-        true,
+        Some(boundary),
     )?;
     assert_eq!(head, Vec::<f32>::new());
     let tail = |backend: &mut CudaExecutor, state| {
@@ -362,7 +361,7 @@ fn slot_prefix_snapshot_restores_into_another_slot() -> Result<()> {
                 span: prompt.span(boundary..prompt.len())?,
                 readout: OutputReadout::Logits,
             },
-            false,
+            None,
         )
     };
     let computed = tail(&mut backend, first)?;
@@ -496,6 +495,7 @@ fn cold_dflash2_keeps_its_draft_timeline() -> Result<()> {
     Ok(())
 }
 
+mod boundary;
 mod recurrent_drift;
 mod recurrent_profile;
 

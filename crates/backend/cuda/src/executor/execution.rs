@@ -2,7 +2,7 @@ use super::drafter::{DraftModelEngine, DraftRingSnapshot, DraftVerifiedRows, Dra
 use super::prefix_state::{DraftSnapshot, ProgramSnapshot};
 use super::profiling;
 use super::profiling::{CaptureDisposition, CaptureOutcome, ExecutionPhase};
-use super::prompt_cut::{CutTasks, PassedBoundary};
+use super::prompt_cut::{CutTasks, PassedBoundary, PassedDraft};
 use super::sample_rows;
 pub(super) use super::{
     CachedMedia, CudaExecutor, ModelOutput, Sequence, SlotLease, Speculation, is_compact_readout,
@@ -52,7 +52,7 @@ const MAX_SEGMENTS_PER_PROMPT: usize = 4;
 /// Only a logits-readout generation that consumed prefill tokens qualifies, at the regular
 /// cadence or at the request's prefix boundary, and always on whole KV blocks. A boundary
 /// inside the chunk qualifies only for a sequence whose state is all positional, so the rows
-/// before it are its whole state there.
+/// before it are its whole state there, or whose prompt graph stored the rest.
 pub(super) fn reusable_prefix(
     state: &Sequence,
     task: &ExecutionTask,
@@ -70,7 +70,7 @@ pub(super) fn reusable_prefix(
     let end = state.history.len();
     let covered = match task.publish_prefix {
         Some(boundary) if boundary == end => boundary,
-        Some(boundary) if boundary < end && inside && state.speculation.is_none() => boundary,
+        Some(boundary) if boundary < end && inside => boundary,
         // The part of a split chunk past its boundary, whose snapshot the first part took.
         Some(boundary) if boundary < end && !inside => return None,
         _ if end.is_multiple_of(prefix::PREFIX_GRANULARITY) => end,
@@ -242,7 +242,14 @@ pub(super) fn slot_prefix(
         };
         // Snapshots read the checkpoint, so committed replay records fold into it first.
         target_pool.settle(slot, device)?;
-        let recurrent = passed.as_ref().map(|passed| &passed.states);
+        let (recurrent, passed_ring, passed_hidden) = match passed {
+            Some(PassedBoundary { states, draft, .. }) => match draft {
+                PassedDraft::Ring(ring) => (Some(states), Some(ring), None),
+                PassedDraft::Head(hidden) => (Some(states), None, Some(hidden)),
+            },
+            None => (None, None, None),
+        };
+        let recurrent = recurrent.as_ref();
         // A paged pool keeps the prefix's KV in its pages; only unpaged state is copied out.
         let target = if target_pool.publish_pages(slot, &state.history[..covered])? {
             let states = target_pool.export_unpaged(slot, covered, recurrent, device)?;
@@ -262,14 +269,14 @@ pub(super) fn slot_prefix(
                         draft_graph,
                         positions.draft,
                     )?,
-                    hidden: spec.last_hidden.clone(),
+                    hidden: passed_hidden.unwrap_or_else(|| spec.last_hidden.clone()),
                 })
             }
             (Some(_), _, _) => return Ok(None),
             (None, _, _) => None,
         };
         let ring = match (&state.draft, draft_model) {
-            (Some(_), _) if passed.is_some() => passed.map(|passed| passed.ring),
+            (Some(_), _) if passed_ring.is_some() => passed_ring,
             (Some(draft), Some(engine)) if !draft.stale && draft.cursor.context == covered => {
                 Some(engine.export_ring(device, &draft.cursor)?)
             }
@@ -362,8 +369,9 @@ pub(super) struct PendingSnapshot {
 
 impl CudaExecutor {
     /// Whether `task`'s chunk can run through its snapshot boundary in one replay: the prompt
-    /// worker's graph stores the recurrent state there and the block draft follows the prompt
-    /// from the graph's feature rows, so its ring can be copied between the two parts.
+    /// worker's graph stores the recurrent state there, and the draft follows the prompt from
+    /// the graph's rows. A block draft's ring can then be copied between the two parts, and a
+    /// draft head keeps its rows before the boundary.
     fn passes_boundary(&self, task: &ExecutionTask) -> bool {
         let (Some(boundary), Some(state), Some(worker)) = (
             task.publish_prefix,
@@ -373,10 +381,14 @@ impl CudaExecutor {
             return false;
         };
         let position = state.history.len();
+        let follows = match (&state.speculation, &state.draft) {
+            (Some(_), None) => state.readout != OutputReadout::Full,
+            (None, Some(draft)) => !draft.stale,
+            _ => false,
+        };
         task.media.is_none()
             && state.home.is_some()
-            && state.speculation.is_none()
-            && state.draft.as_ref().is_some_and(|draft| !draft.stale)
+            && follows
             && task.tokens.delta(position).is_ok_and(|tokens| {
                 worker
                     .program
@@ -2301,7 +2313,9 @@ impl Sequence {
             && !matches!(task.tokens, ExecutionInput::Decode { .. })
             && self.program.prefill_width() >= PREFILL_LANES
             && self.draft.as_ref().is_some_and(|draft| !draft.stale);
-        let publish = task.publish_prefix.filter(|_| ingest);
+        // Only a slot snapshot takes the state a passed boundary left ([`slot_prefix`]).
+        let primes = speculate && self.home.is_some() && self.readout != OutputReadout::Full;
+        let publish = task.publish_prefix.filter(|_| ingest || primes);
         let total_end = self.history.len() + tokens.len();
         while offset < tokens.len() {
             let count = self.chunk_len(tokens.len() - offset);
@@ -2317,13 +2331,12 @@ impl Sequence {
             let device_prime = speculate && self.primes_on_device(count);
             let read_hidden = self.readout == OutputReadout::Full || (speculate && !device_prime);
             let boundary = self.boundary_rows(publish, (position, count), total_end);
+            let chunk = &tokens[offset..offset + count];
             let results = if count > 1 || ingest {
-                let replay = self.program.prefill_boundary_async(
-                    &tokens[offset..offset + count],
-                    position,
-                    (read_logits, read_hidden),
-                    boundary,
-                );
+                let outputs = (read_logits, read_hidden);
+                let replay = self
+                    .program
+                    .prefill_boundary_async(chunk, position, outputs, boundary);
                 profiling::phase_async(ExecutionPhase::PrefillChunk, replay).await?
             } else if read_logits
                 && task.plain_greedy
@@ -2344,8 +2357,7 @@ impl Sequence {
                 .await?
             };
             if device_prime {
-                self.prime_chunk(&tokens[offset..offset + count], position)
-                    .await?;
+                self.prime_chunk(chunk, position, boundary).await?;
                 device_primed = true;
             }
             if ingest {
@@ -2365,7 +2377,7 @@ impl Sequence {
             self.collect_chunk_rows(
                 results,
                 position,
-                &tokens[offset..offset + count],
+                chunk,
                 speculate && !device_prime,
                 &mut priming,
                 &mut logits,
@@ -2463,7 +2475,7 @@ impl Sequence {
                     Some(PassedBoundary {
                         covered,
                         states,
-                        ring,
+                        draft: PassedDraft::Ring(ring),
                     })
                 });
         }
@@ -2830,8 +2842,15 @@ impl Sequence {
             && self.program.prompt_hidden(count).is_some()
     }
 
-    /// Prime the draft with the device hidden rows the target's prompt chunk just wrote.
-    async fn prime_chunk(&mut self, tokens: &[u32], position: usize) -> Result<()> {
+    /// Prime the draft with the device hidden rows the target's prompt chunk just wrote. With a
+    /// snapshot boundary after `boundary` rows, the row the draft continues from there is read
+    /// back beside the recurrent state the graph stored.
+    async fn prime_chunk(
+        &mut self,
+        tokens: &[u32],
+        position: usize,
+        boundary: usize,
+    ) -> Result<()> {
         let rows = self
             .program
             .prompt_hidden(tokens.len())
@@ -2853,7 +2872,23 @@ impl Sequence {
                 )
                 .await
         })
-        .await
+        .await?;
+        if boundary > 0
+            && let Some(states) = self.program.boundary_states(tokens.len()).cloned()
+        {
+            let hidden = profiling::phase_async(
+                ExecutionPhase::PrimeReadback,
+                spec.program
+                    .primed_row_async(&rows, (boundary - 1, tokens.len())),
+            )
+            .await?;
+            self.passed = Some(PassedBoundary {
+                covered: position + boundary,
+                states,
+                draft: PassedDraft::Head(hidden),
+            });
+        }
+        Ok(())
     }
 
     /// Feed a prompt timeline through the draft: its KV mirrors the target from index one onward.

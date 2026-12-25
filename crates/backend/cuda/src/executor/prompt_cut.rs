@@ -16,7 +16,15 @@ use std::borrow::Cow;
 pub(super) struct PassedBoundary {
     pub covered: usize,
     pub states: States,
-    pub ring: DraftRingSnapshot,
+    pub draft: PassedDraft,
+}
+
+/// What the sequence's draft held at a passed boundary.
+pub(super) enum PassedDraft {
+    /// A block draft's context ring, copied out there.
+    Ring(DraftRingSnapshot),
+    /// The target hidden row a draft head continues from. Its KV rows before the boundary stay.
+    Head(Vec<f32>),
 }
 
 /// One step's tasks with every chunk split at a boundary inside it, except where `passes` says
