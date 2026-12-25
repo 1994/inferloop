@@ -52,6 +52,7 @@ pub fn prepare(
         kv_element: NarrowElement::default(),
         tiling: BTreeMap::new(),
         fusion,
+        reencoded_fp4: BTreeSet::new(),
         fp8_inputs: BTreeSet::new(),
         input_scales: BTreeMap::new(),
         projections: model

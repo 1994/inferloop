@@ -62,6 +62,7 @@ impl ActivationDtype {
                 weight.dense().is_some()
                     || (matches!(weight, ProjectionWeight::Fp8(..))
                         && weights.fp8_inputs.contains(id))
+                    || weights.reencoded_fp4.contains(id)
             })
         {
             return Self::F32;

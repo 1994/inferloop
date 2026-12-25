@@ -103,7 +103,7 @@ Performance is an acceptance criterion for every change. The [performance tuning
 | `--max-num-seqs N` | Cap on concurrent sequences |
 | `--gpu-memory-utilization F` | Fraction of device memory the engine may use |
 | `--kv-cache-dtype f32\|f16\|fp8` | KV cache storage dtype |
-| `--quantize-projections off\|fp8` | Re-encode large floating-point projections as FP8 while loading: faster, lossy, off by default (CUDA) |
+| `--quantize-projections off\|fp8\|nvfp4` | Re-encode large floating-point projections as FP8 or NVFP4 while loading: faster, lossy, off by default (CUDA) |
 | `--num-speculative-tokens N\|auto` | MTP draft depth; `0` disables MTP |
 | `--draft-model PATH` | Separate `DFlash2` draft package (CUDA) |
 | `--limit-mm-per-prompt JSON` | Media items per prompt, e.g. `{"image":1}`; all zero skips loading the vision tower |

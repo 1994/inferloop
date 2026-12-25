@@ -155,6 +155,7 @@ fn base_weights(
         embeddings: BTreeMap::new(),
         fp8_inputs: BTreeSet::new(),
         input_scales: BTreeMap::new(),
+        reencoded_fp4: BTreeSet::new(),
         projections: BTreeMap::new(),
         expert_banks: BTreeMap::new(),
         constants: BTreeMap::new(),

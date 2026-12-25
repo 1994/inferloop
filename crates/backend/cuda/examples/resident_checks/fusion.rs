@@ -133,6 +133,7 @@ fn weights(device: &CudaDevice, d: usize, id: TensorId) -> Result<ProgramWeights
             epsilon: 1e-6,
             offset: 1.0,
         }),
+        reencoded_fp4: BTreeSet::new(),
         fp8_inputs: BTreeSet::new(),
         input_scales: BTreeMap::new(),
         projections: BTreeMap::new(),

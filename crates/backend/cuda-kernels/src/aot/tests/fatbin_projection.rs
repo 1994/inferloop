@@ -487,6 +487,54 @@ fn bf16_fp8_quantizer_and_channel_scale_match_the_f32_kernels() {
 
 #[test]
 #[ignore = "cuda-device: requires a CUDA device"]
+fn bf16_fp4_codes_match_the_f32_quantizer() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    // The width leaves the last block partly empty; one row is zero.
+    let (rows, columns) = (3, 1104);
+    let narrow: Vec<bf16> = (0..rows * columns)
+        .map(|i| {
+            let value = (idx_f32(i * 37 % 211) - 105.0) * 0.173;
+            bf16::from_f32(if i / columns == 1 { 0.0 } else { value })
+        })
+        .collect();
+    let wide: Vec<f32> = narrow.iter().copied().map(f32::from).collect();
+    let (d_narrow, d_wide) = (
+        device.upload(narrow).expect("bf16 input"),
+        device.upload(wide).expect("f32 input"),
+    );
+    let codes = [0, 1].map(|_| {
+        device
+            .zeros::<f4e2m1fnx2>(rows * columns / 2)
+            .expect("codes")
+    });
+    let scales = [0, 1].map(|_| {
+        device
+            .zeros::<f8e4m3fn>(rows * columns / 16)
+            .expect("scales")
+    });
+    let plan = Fp4QuantPlan {
+        kind: Fp4QuantKind::Whole,
+        rows,
+        columns,
+        codes_tile: [1, columns / 2],
+        scales_tile: [1, columns / 16],
+    };
+    run_graph(&device, |rec| {
+        let wide = (codes[0].operand(), scales[0].operand());
+        let narrow = (codes[1].operand(), scales[1].operand());
+        proj.quantize_fp4(rec, &plan, wide.0, wide.1, d_wide.operand(), 2.625)?;
+        proj.quantize_fp4_bf16(rec, &plan, narrow.0, narrow.1, d_narrow.operand(), 2.625)
+    })
+    .expect("quantizers");
+    let [from_f32, from_bf16] = codes.map(|codes| device.read(&codes).expect("read codes"));
+    assert_eq!(from_f32, from_bf16);
+    let [from_f32, from_bf16] = scales.map(|scales| device.read(&scales).expect("read scales"));
+    assert_eq!(from_f32, from_bf16);
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
 fn bf16_swiglu_codes_match_the_f32_quantizer() {
     let (device, _) = Device::open(0).expect("CUDA device");
     let proj = kernels(0).projection;

@@ -153,6 +153,18 @@ impl Projection for AotProjection {
         Err(not_compiled("quantize_fp4"))
     }
 
+    fn quantize_fp4_bf16(
+        &self,
+        _recording: &Recording<'_>,
+        _plan: &Fp4QuantPlan,
+        _codes: Buffer<'_, Fp4Pair>,
+        _scales: Buffer<'_, Fp8>,
+        _input: Buffer<'_, Bf16>,
+        _scale: f32,
+    ) -> Result<()> {
+        Err(not_compiled("quantize_fp4_bf16"))
+    }
+
     fn quantize_swiglu(
         &self,
         _recording: &Recording<'_>,

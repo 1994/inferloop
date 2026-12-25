@@ -1593,7 +1593,8 @@ fn allocate_nvfp4_workspace(
     widths.extend_from_slice(rungs);
     widths.sort_unstable();
     widths.dedup();
-    let mut nvfp4 = nvfp4_gemm::Workspace::pool(device, graph, weights, &widths)?;
+    let library_rows = widths.iter().copied().max().unwrap_or_default();
+    let mut nvfp4 = nvfp4_gemm::Workspace::pool(device, graph, weights, &widths, library_rows)?;
     for &bucket in &config.buckets {
         nvfp4.prepare_prompt_rows(device, graph, weights, bucket, false)?;
     }
