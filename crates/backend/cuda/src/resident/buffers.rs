@@ -3,7 +3,7 @@ use super::arena::SlotMemory;
 pub(super) use super::capture::error;
 use crate::kernel_source::runtime::DType;
 use crate::kernel_source::runtime::{Allocation, Element};
-use infer_core::Result;
+use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{Buffer, KvCache, KvElement};
 use std::sync::Arc;
 
@@ -23,6 +23,44 @@ impl<T: DType + Element> Operand for Allocation<T> {
 
     fn operand(&self) -> Result<Buffer<'_, T::Marker>> {
         Ok(Self::operand(self))
+    }
+}
+
+/// The first `len` elements of an allocation, which other graphs replayed on the same stream may
+/// view at other lengths.
+pub(super) struct Leading<T: DType> {
+    memory: Allocation<T>,
+    len: usize,
+}
+
+impl<T: DType + Element> Leading<T> {
+    /// All of `memory`.
+    pub(super) fn whole(memory: Allocation<T>) -> Self {
+        let len = memory.len();
+        Self { memory, len }
+    }
+
+    /// The first `len` elements of the same memory.
+    /// # Errors
+    /// Rejects more elements than this view holds.
+    pub(super) fn narrowed(&self, len: usize) -> Result<Self> {
+        if len > self.len {
+            return Err(Error::invalid("view longer than its allocation"));
+        }
+        Ok(Self {
+            memory: self.memory.clone(),
+            len,
+        })
+    }
+}
+
+impl<T: DType + Element> Operand for Leading<T> {
+    type Marker = T::Marker;
+
+    fn operand(&self) -> Result<Buffer<'_, T::Marker>> {
+        Allocation::operand(&self.memory)
+            .slice(0..self.len)
+            .map_err(error)
     }
 }
 

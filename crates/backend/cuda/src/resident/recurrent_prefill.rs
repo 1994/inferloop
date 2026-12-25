@@ -7,8 +7,15 @@ pub use crate::kernel_source::tile::recurrent::recurrent_prefill as kernels;
 pub(super) const ORDERED_DIM: usize = 128;
 /// Independent value columns per CTA, selected by paired CUDA event measurements.
 pub(super) const ORDERED_BLOCK: usize = 16;
-/// Prompt capture widths covered by exact fixture and checkpoint comparisons.
-pub(super) const ORDERED_WIDTHS: [usize; 5] = [64, 256, 512, 1024, 2048];
+/// Representative prompt widths the exact fixture and checkpoint comparisons run at.
+#[cfg(test)]
+pub(super) const ORDERED_WIDTHS: [usize; 7] = [64, 128, 256, 512, 1024, 1920, 2048];
+
+/// Whether a prompt graph of `lanes` rows runs the recurrence in whole chunks. Chunks do not
+/// depend on how many follow, so every multiple of the chunk computes the same states.
+pub const fn ordered_width(lanes: usize) -> bool {
+    lanes > 0 && lanes.is_multiple_of(chunk::CHUNK)
+}
 
 mod boundary;
 mod budget;

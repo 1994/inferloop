@@ -966,7 +966,7 @@ impl BatchBuilder<'_> {
     }
 
     /// Scratch for a narrower prompt rung that views `wider`'s storage, so a rung costs its own
-    /// recurrent workspace and logits row but no second arena. Sharing is sound for the reason
+    /// logits row and views the rest. Sharing is sound for the reason
     /// one width's scratch serves every sequence: prompt replays are serialized on the device
     /// stream and nothing reads the scratch after its replay.
     fn narrowed_scratch(
@@ -1207,16 +1207,27 @@ impl BatchBuilder<'_> {
         &self,
         wider: Option<&Arc<Mutex<PromptScratch>>>,
     ) -> Result<PromptScratch> {
-        let recurrent =
-            recurrent_prefill::Workspace::new(self.device, self.graph, self.weights, self.width)?;
+        let workspace = |wider: Option<&recurrent_prefill::Workspace>| {
+            recurrent_prefill::Workspace::new(
+                self.device,
+                self.graph,
+                self.weights,
+                self.width,
+                wider,
+            )
+        };
         let recurrent = match wider {
             Some(wider) => {
                 let owner = wider
                     .lock()
                     .map_err(|_| Error::invariant("prompt scratch poisoned"))?;
-                recurrent.sharing_boundary(&owner.recurrent, self.graph, self.weights)
+                workspace(Some(&owner.recurrent))?.sharing_boundary(
+                    &owner.recurrent,
+                    self.graph,
+                    self.weights,
+                )
             }
-            None => recurrent.allocating_boundary(self.device, self.graph, self.weights)?,
+            None => workspace(None)?.allocating_boundary(self.device, self.graph, self.weights)?,
         };
         // A ladder rung views the widest scratch, captured first, rather than allocating.
         if let Some(wider) = wider {

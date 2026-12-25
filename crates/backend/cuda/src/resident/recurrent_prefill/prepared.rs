@@ -1,8 +1,8 @@
 //! Per-token/head F32 normalization and gating shared across independent state columns.
-use super::super::buffers::Operand;
+use super::super::buffers::{Leading, Operand};
 use super::super::{buffers::buffer, capture::error};
 use super::chunk::{self, BoundaryState};
-use super::{ORDERED_DIM, ORDERED_WIDTHS};
+use super::{ORDERED_DIM, ordered_width};
 use crate::constants::F32_BYTES;
 use crate::constants::GDN_PROJECTED_INPUTS;
 use crate::kernel_source::runtime::Allocation;
@@ -21,15 +21,15 @@ type Geometry = (usize, usize, usize);
 pub(super) type Buffers = BTreeMap<Geometry, Inputs>;
 
 pub(super) struct Inputs {
-    normalized: Allocation<f32>,
-    betas: Allocation<f32>,
-    decays: Allocation<f32>,
+    normalized: Leading<f32>,
+    betas: Leading<f32>,
+    decays: Leading<f32>,
     chunk: Option<chunk::Scratch>,
 }
 
 fn geometries(graph: &DataflowGraph, weights: &ProgramWeights, lanes: usize) -> BTreeSet<Geometry> {
     let mut shapes = BTreeSet::new();
-    if !ORDERED_WIDTHS.contains(&lanes) {
+    if !ordered_width(lanes) {
         return shapes;
     }
     for node in &graph.nodes {
@@ -60,10 +60,17 @@ pub(super) fn allocate(
     graph: &DataflowGraph,
     weights: &ProgramWeights,
     lanes: usize,
+    wider: Option<&Buffers>,
 ) -> Result<Buffers> {
     geometries(graph, weights, lanes)
         .into_iter()
-        .map(|shape| Ok((shape, Inputs::new(device, shape, lanes)?)))
+        .map(|shape| {
+            let inputs = match wider.and_then(|buffers| buffers.get(&shape)) {
+                Some(wider) => wider.narrowed(shape, lanes)?,
+                None => Inputs::new(device, shape, lanes)?,
+            };
+            Ok((shape, inputs))
+        })
         .collect()
 }
 
@@ -111,9 +118,24 @@ impl Inputs {
             chunk: chunked
                 .then(|| chunk::Scratch::new(device, (kh, vh, dim), lanes))
                 .transpose()?,
-            normalized: runtime.zeros::<f32>(normalized_rows * 2 * kh * dim)?,
-            betas: runtime.zeros::<f32>(lanes * vh)?,
-            decays: runtime.zeros::<f32>(lanes * vh)?,
+            normalized: Leading::whole(runtime.zeros::<f32>(normalized_rows * 2 * kh * dim)?),
+            betas: Leading::whole(runtime.zeros::<f32>(lanes * vh)?),
+            decays: Leading::whole(runtime.zeros::<f32>(lanes * vh)?),
+        })
+    }
+
+    /// Inputs for `lanes` rows inside these. Every ordered width takes the chunked rule, so both
+    /// keep the single unused F32 row.
+    fn narrowed(&self, (kh, vh, dim): Geometry, lanes: usize) -> Result<Self> {
+        Ok(Self {
+            chunk: self
+                .chunk
+                .as_ref()
+                .map(|chunk| chunk.narrowed((kh, vh, dim), lanes))
+                .transpose()?,
+            normalized: self.normalized.narrowed(2 * kh * dim)?,
+            betas: self.betas.narrowed(lanes * vh)?,
+            decays: self.decays.narrowed(lanes * vh)?,
         })
     }
 

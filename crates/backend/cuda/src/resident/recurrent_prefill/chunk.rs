@@ -10,10 +10,9 @@
 //! products, TF32 for the triangular inverse);
 //! [`kernels::chunk_scan`] then carries the F32 state across chunks with four BF16 products per
 //! chunk, as the FLA and `FlashInfer` kernels do.
-use super::super::buffers::buffer;
+use super::super::buffers::{Leading, buffer};
 use super::super::capture::error;
 use crate::device::CudaDevice;
-use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::bf16;
 use infer_core::Result;
 use infer_cuda_kernels::contract::{
@@ -31,12 +30,12 @@ pub(super) type BoundaryState<'a> = (FloatBuffer<'a>, Option<FloatBuffer<'a>>);
 
 /// Scratch for one prompt width.
 pub(super) struct Scratch {
-    u: Allocation<bf16>,
-    queries: Allocation<bf16>,
-    keys: Allocation<bf16>,
-    w: Allocation<bf16>,
-    p: Allocation<bf16>,
-    cumulative: Allocation<f32>,
+    u: Leading<bf16>,
+    queries: Leading<bf16>,
+    keys: Leading<bf16>,
+    w: Leading<bf16>,
+    p: Leading<bf16>,
+    cumulative: Leading<f32>,
 }
 
 impl Scratch {
@@ -46,14 +45,30 @@ impl Scratch {
         lanes: usize,
     ) -> Result<Self> {
         let runtime = device.runtime();
-        let halves = |shape: &[usize]| runtime.zeros::<bf16>(shape.iter().product());
+        let halves = |elements: usize| runtime.zeros::<bf16>(elements).map(Leading::whole);
         Ok(Self {
-            u: halves(&[vh, lanes, dim])?,
-            queries: halves(&[kh, lanes, dim])?,
-            keys: halves(&[kh, lanes, dim])?,
-            w: halves(&[vh, lanes, dim])?,
-            p: halves(&[vh, lanes, CHUNK])?,
-            cumulative: runtime.zeros::<f32>(vh * lanes)?,
+            u: halves(vh * lanes * dim)?,
+            queries: halves(kh * lanes * dim)?,
+            keys: halves(kh * lanes * dim)?,
+            w: halves(vh * lanes * dim)?,
+            p: halves(vh * lanes * CHUNK)?,
+            cumulative: Leading::whole(runtime.zeros::<f32>(vh * lanes)?),
+        })
+    }
+
+    /// Scratch for `lanes` rows inside this one.
+    pub(super) fn narrowed(
+        &self,
+        (kh, vh, dim): (usize, usize, usize),
+        lanes: usize,
+    ) -> Result<Self> {
+        Ok(Self {
+            u: self.u.narrowed(vh * lanes * dim)?,
+            queries: self.queries.narrowed(kh * lanes * dim)?,
+            keys: self.keys.narrowed(kh * lanes * dim)?,
+            w: self.w.narrowed(vh * lanes * dim)?,
+            p: self.p.narrowed(vh * lanes * CHUNK)?,
+            cumulative: self.cumulative.narrowed(vh * lanes)?,
         })
     }
 
