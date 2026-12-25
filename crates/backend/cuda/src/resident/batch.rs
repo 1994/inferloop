@@ -830,10 +830,10 @@ impl BatchBuilder<'_> {
 
     pub fn build(&mut self) -> Result<BatchGraph> {
         let width = self.width;
-        if !(2..=MAX_VERIFICATION_WIDTH).contains(&width)
-            && !(width.is_multiple_of(PREFILL_LANES)
-                && (PREFILL_LANES..=WIDEST_PREFILL_LANES).contains(&width))
-        {
+        let verification = (2..=MAX_VERIFICATION_WIDTH).contains(&width);
+        let prompt = (PREFILL_LANES..=WIDEST_PREFILL_LANES).contains(&width)
+            && width.is_multiple_of(PREFILL_LANES);
+        if !verification && !prompt {
             return Err(Error::invalid("verification width"));
         }
         if width >= PREFILL_LANES {
