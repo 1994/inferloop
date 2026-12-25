@@ -1,8 +1,7 @@
 //! Batch draft steps across sequences, then return state to each request for verification.
 use super::drafter::Verified;
 use super::{Sequence, sample_rows};
-use crate::resident::batch::SlotLane;
-use crate::resident::{BatchReadout, LaneReadout};
+use crate::resident::{BatchReadout, LaneReadout, SlotLane};
 use crate::{device::CudaDevice, resident::slot_batch::SlotPool};
 use infer_core::{Error, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask};
