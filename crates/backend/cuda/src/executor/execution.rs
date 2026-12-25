@@ -505,6 +505,7 @@ impl CudaExecutor {
         // Snapshots free their memory in stream order, and freed memory counts as available at
         // once. Only temporaries of page gathers are held until those copies ran.
         let device = self.loaded.device();
+        let headroom = self.loaded.profile().device_headroom_bytes();
         device.tile().reap()?;
         while self.physical_available()? < floor {
             // The kernel stream holds little but those gathers here, so this wait is short; it
@@ -514,9 +515,11 @@ impl CudaExecutor {
                 break;
             }
             if self.prefix.bytes() == 0 || !self.prefix.evict_hot(device, self.slots.as_mut()) {
+                device.keep_driver_memory(headroom)?;
                 return Ok(false);
             }
         }
+        device.keep_driver_memory(headroom)?;
         Ok(true)
     }
 

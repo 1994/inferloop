@@ -510,7 +510,7 @@ impl Device {
     /// Returns device failures.
     pub fn sync(&self, launch: Launch) -> Result<()> {
         for graph in launch.0 {
-            graph.launch()?;
+            self.replay(&graph)?;
         }
         self.driver.synchronize()
     }
@@ -522,7 +522,20 @@ impl Device {
         if !graph.runs_on(self) {
             return Err(Error::invalid("graph replay on another stream"));
         }
-        graph.0.launch()
+        self.replay(&graph.0)
+    }
+
+    /// Launch `graph`. The driver takes a graph's own memory when it is launched, and cannot take
+    /// what the stream-ordered pool holds, so a launch refused for memory, which has queued
+    /// nothing, is tried once more after that memory went back.
+    fn replay(&self, graph: &driver::Graph) -> Result<()> {
+        match graph.launch() {
+            Err(error) if error.code == ErrorCode::Capacity => {
+                self.release_unused()?;
+                graph.launch()
+            }
+            outcome => outcome,
+        }
     }
 
     /// Wait for everything queued on this stream when the future is first polled, without
