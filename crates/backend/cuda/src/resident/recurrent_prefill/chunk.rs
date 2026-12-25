@@ -13,8 +13,7 @@
 use super::super::buffers::buffer;
 use super::super::capture::error;
 use crate::device::CudaDevice;
-use crate::kernel_source::runtime::Allocation;
-use crate::kernel_source::runtime::bf16;
+use crate::kernel_source::runtime::{Allocation, bf16};
 use infer_core::Result;
 use infer_cuda_kernels::contract::{
     Bf16, Buffer, ChunkBf16Buffers, ChunkBuffers, FloatBuffer, Recording, Recurrent, RecurrentShape,
@@ -46,14 +45,30 @@ impl Scratch {
         lanes: usize,
     ) -> Result<Self> {
         let runtime = device.runtime();
-        let halves = |shape: &[usize]| runtime.zeros::<bf16>(shape.iter().product());
+        let halves = |elements: usize| runtime.zeros::<bf16>(elements);
         Ok(Self {
-            u: halves(&[vh, lanes, dim])?,
-            queries: halves(&[kh, lanes, dim])?,
-            keys: halves(&[kh, lanes, dim])?,
-            w: halves(&[vh, lanes, dim])?,
-            p: halves(&[vh, lanes, CHUNK])?,
+            u: halves(vh * lanes * dim)?,
+            queries: halves(kh * lanes * dim)?,
+            keys: halves(kh * lanes * dim)?,
+            w: halves(vh * lanes * dim)?,
+            p: halves(vh * lanes * CHUNK)?,
             cumulative: runtime.zeros::<f32>(vh * lanes)?,
+        })
+    }
+
+    /// Scratch for `lanes` rows inside this one.
+    pub(super) fn narrowed(
+        &self,
+        (kh, vh, dim): (usize, usize, usize),
+        lanes: usize,
+    ) -> Result<Self> {
+        Ok(Self {
+            u: self.u.slice(0..vh * lanes * dim)?,
+            queries: self.queries.slice(0..kh * lanes * dim)?,
+            keys: self.keys.slice(0..kh * lanes * dim)?,
+            w: self.w.slice(0..vh * lanes * dim)?,
+            p: self.p.slice(0..vh * lanes * CHUNK)?,
+            cumulative: self.cumulative.slice(0..vh * lanes)?,
         })
     }
 

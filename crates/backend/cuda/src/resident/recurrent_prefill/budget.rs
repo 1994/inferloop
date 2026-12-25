@@ -28,7 +28,7 @@ pub fn ordered(node: &TensorNode, weights: &ProgramWeights, lanes: usize) -> boo
     else {
         return false;
     };
-    super::ORDERED_WIDTHS.contains(&lanes)
+    super::ordered_width(lanes)
         && key_dim == super::ORDERED_DIM
         && value_dim == key_dim
         && key_heads > 0

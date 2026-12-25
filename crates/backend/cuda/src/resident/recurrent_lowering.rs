@@ -3,7 +3,7 @@
 //! pooled replay and token-chunk prefill cannot drift apart: each passes its mode and records
 //! the decision.
 use super::capture::error;
-use super::recurrent_prefill::{ORDERED_BLOCK, ORDERED_DIM, ORDERED_WIDTHS};
+use super::recurrent_prefill::{ORDERED_BLOCK, ORDERED_DIM, ordered_width};
 use crate::constants::CONV_KERNEL_SIZE;
 use infer_core::Result;
 use infer_ir::TensorOp;
@@ -167,7 +167,7 @@ pub(super) fn lower(recurrence: Recurrence, mode: Mode) -> Lowering {
             }
             // The measured ordered path splits independent value columns without changing sums.
             // Other shapes use their existing qualified block policy.
-            let ordered = delta.key_dim == ORDERED_DIM && ORDERED_WIDTHS.contains(&chunk.lanes);
+            let ordered = delta.key_dim == ORDERED_DIM && ordered_width(chunk.lanes);
             let block = if ordered {
                 Block::Fixed(ORDERED_BLOCK)
             } else {

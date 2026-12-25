@@ -2,7 +2,7 @@
 use super::super::buffers::Operand;
 use super::super::{buffers::buffer, capture::error};
 use super::chunk::{self, BoundaryState};
-use super::{ORDERED_DIM, ORDERED_WIDTHS};
+use super::{ORDERED_DIM, ordered_width};
 use crate::constants::F32_BYTES;
 use crate::constants::GDN_PROJECTED_INPUTS;
 use crate::kernel_source::runtime::Allocation;
@@ -29,7 +29,7 @@ pub(super) struct Inputs {
 
 fn geometries(graph: &DataflowGraph, weights: &ProgramWeights, lanes: usize) -> BTreeSet<Geometry> {
     let mut shapes = BTreeSet::new();
-    if !ORDERED_WIDTHS.contains(&lanes) {
+    if !ordered_width(lanes) {
         return shapes;
     }
     for node in &graph.nodes {
@@ -60,10 +60,17 @@ pub(super) fn allocate(
     graph: &DataflowGraph,
     weights: &ProgramWeights,
     lanes: usize,
+    wider: Option<&Buffers>,
 ) -> Result<Buffers> {
     geometries(graph, weights, lanes)
         .into_iter()
-        .map(|shape| Ok((shape, Inputs::new(device, shape, lanes)?)))
+        .map(|shape| {
+            let inputs = match wider.and_then(|buffers| buffers.get(&shape)) {
+                Some(wider) => wider.narrowed(shape, lanes)?,
+                None => Inputs::new(device, shape, lanes)?,
+            };
+            Ok((shape, inputs))
+        })
         .collect()
 }
 
@@ -114,6 +121,21 @@ impl Inputs {
             normalized: runtime.zeros::<f32>(normalized_rows * 2 * kh * dim)?,
             betas: runtime.zeros::<f32>(lanes * vh)?,
             decays: runtime.zeros::<f32>(lanes * vh)?,
+        })
+    }
+
+    /// Inputs for `lanes` rows inside these. Every ordered width takes the chunked rule, so both
+    /// keep the single unused F32 row.
+    fn narrowed(&self, (kh, vh, dim): Geometry, lanes: usize) -> Result<Self> {
+        Ok(Self {
+            chunk: self
+                .chunk
+                .as_ref()
+                .map(|chunk| chunk.narrowed((kh, vh, dim), lanes))
+                .transpose()?,
+            normalized: self.normalized.slice(0..2 * kh * dim)?,
+            betas: self.betas.slice(0..lanes * vh)?,
+            decays: self.decays.slice(0..lanes * vh)?,
         })
     }
 

@@ -38,7 +38,7 @@ fn recurrent_chunk_performance_gate() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 fn production_block(dim: usize, lanes: usize) -> usize {
-    if dim == super::super::ORDERED_DIM && super::super::ORDERED_WIDTHS.contains(&lanes) {
+    if dim == super::super::ORDERED_DIM && super::super::ordered_width(lanes) {
         super::super::ORDERED_BLOCK
     } else {
         dim
