@@ -247,8 +247,9 @@ pub(super) struct CatchUp {
     lanes: Vec<(usize, SlotLane)>,
     /// One target hidden row per lane, in lane order.
     hidden: Vec<f32>,
-    /// Sequences whose private head follows their slot afterwards.
-    follows: Vec<(StateId, usize)>,
+    /// Every verified sequence, its slot and its submitted position, also when the step accepted
+    /// nothing: its head still returns to that position.
+    sequences: Vec<(StateId, usize, usize)>,
 }
 
 impl CatchUp {
@@ -256,7 +257,7 @@ impl CatchUp {
     pub(super) fn clear(&mut self) {
         self.lanes.clear();
         self.hidden.clear();
-        self.follows.clear();
+        self.sequences.clear();
     }
 
     /// Record the accepted tokens of a verified step, including full acceptance.
@@ -282,7 +283,7 @@ impl CatchUp {
                 self.lanes.push((offset, (slot, token, at + 1, at)));
                 self.hidden.extend_from_slice(row);
             }
-            self.follows.push((task.state, slot));
+            self.sequences.push((task.state, slot, position));
         }
         Ok(())
     }
@@ -300,10 +301,8 @@ impl CatchUp {
         device: &CudaDevice,
     ) -> Result<()> {
         let width = self.hidden.len() / self.lanes.len().max(1);
-        for &(offset, (slot, _, _, position)) in &self.lanes {
-            if offset == 0 {
-                pool.rewind_external(slot, position)?;
-            }
+        for &(_, slot, position) in &self.sequences {
+            pool.rewind_external(slot, position)?;
         }
         let passes = self.lanes.iter().map(|&(pass, _)| pass + 1).max();
         for pass in 0..passes.unwrap_or(0) {
@@ -316,7 +315,7 @@ impl CatchUp {
                 .unzip();
             pool.run_external_detached(device, &lanes, &hidden)?;
         }
-        for (state, slot) in self.follows.drain(..) {
+        for (state, slot, _) in self.sequences.drain(..) {
             let spec = states
                 .get_mut(&state)
                 .and_then(|state| state.speculation.as_mut())
