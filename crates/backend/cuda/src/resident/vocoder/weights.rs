@@ -451,20 +451,14 @@ fn upload_trans_conv(
     })
 }
 
-pub(super) fn load_weights(
+fn load_pre_layers(
     device: &CudaDevice,
     cfg: &CudaVocoderConfig,
     map: &VocoderTensorMap,
-) -> Result<CudaVocoderWeights> {
+) -> Result<Vec<PreLayerWeights>> {
     let h = cfg.spec.hidden_size;
     let q_width = cfg.query_heads * cfg.head_dim;
     let kv_width = cfg.kv_heads * cfg.head_dim;
-    let code_embedding = upload_bf16(
-        device,
-        map,
-        "code_embedding.weight",
-        &[cfg.spec.num_quantizers * cfg.spec.codebook_size, h],
-    )?;
     let mut pre_layers = Vec::with_capacity(cfg.layers);
     for l in 0..cfg.layers {
         let p = format!("pre_transformer.layers.{l}.");
@@ -527,7 +521,15 @@ pub(super) fn load_weights(
             mlp_scale: upload_bf16(device, map, &format!("{p}mlp_layer_scale.scale"), &[h])?,
         });
     }
-    let pre_norm = upload_bf16(device, map, "pre_transformer.norm.weight", &[h])?;
+    Ok(pre_layers)
+}
+
+fn load_upsample_stages(
+    device: &CudaDevice,
+    cfg: &CudaVocoderConfig,
+    map: &VocoderTensorMap,
+) -> Result<Vec<UpsampleStageWeights>> {
+    let h = cfg.spec.hidden_size;
     let mut upsample = Vec::with_capacity(cfg.spec.upsampling_ratios.len());
     for (i, &ratio) in cfg.spec.upsampling_ratios.iter().enumerate() {
         let p = format!("upsample.{i}");
@@ -564,16 +566,15 @@ pub(super) fn load_weights(
             gamma: upload_bf16(device, map, &format!("{p}.1.gamma"), &[h])?,
         });
     }
-    let decoder_init = upload_conv_dense(
-        device,
-        map,
-        "decoder.0",
-        h,
-        cfg.spec.decoder_dim,
-        cfg.spec.causal_conv_kernel,
-        1,
-    )?;
-    let layer_ch = cfg.spec.layer_channels()?;
+    Ok(upsample)
+}
+
+fn load_decoder_blocks(
+    device: &CudaDevice,
+    cfg: &CudaVocoderConfig,
+    map: &VocoderTensorMap,
+    layer_ch: &[(usize, usize)],
+) -> Result<Vec<DecoderBlockWeights>> {
     let mut decoder_blocks = Vec::with_capacity(layer_ch.len());
     for (i, &(in_ch, out_ch)) in layer_ch.iter().enumerate() {
         let rate = cfg.spec.upsample_rates[i];
@@ -621,6 +622,35 @@ pub(super) fn load_weights(
         }
         decoder_blocks.push(DecoderBlockWeights { act0, trans, units });
     }
+    Ok(decoder_blocks)
+}
+
+pub(super) fn load_weights(
+    device: &CudaDevice,
+    cfg: &CudaVocoderConfig,
+    map: &VocoderTensorMap,
+) -> Result<CudaVocoderWeights> {
+    let h = cfg.spec.hidden_size;
+    let code_embedding = upload_bf16(
+        device,
+        map,
+        "code_embedding.weight",
+        &[cfg.spec.num_quantizers * cfg.spec.codebook_size, h],
+    )?;
+    let pre_layers = load_pre_layers(device, cfg, map)?;
+    let pre_norm = upload_bf16(device, map, "pre_transformer.norm.weight", &[h])?;
+    let upsample = load_upsample_stages(device, cfg, map)?;
+    let decoder_init = upload_conv_dense(
+        device,
+        map,
+        "decoder.0",
+        h,
+        cfg.spec.decoder_dim,
+        cfg.spec.causal_conv_kernel,
+        1,
+    )?;
+    let layer_ch = cfg.spec.layer_channels()?;
+    let decoder_blocks = load_decoder_blocks(device, cfg, map, &layer_ch)?;
     let last_ch = layer_ch
         .last()
         .map_or(cfg.spec.decoder_dim, |&(_, out_ch)| out_ch);

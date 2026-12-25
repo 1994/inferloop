@@ -191,8 +191,10 @@ fn binding_counts(node: &TensorNode) -> Result<(usize, usize, usize)> {
             }
             (node.inputs.len(), 1, 0)
         }
-        TensorOp::Conv { .. } | TensorOp::DilatedConv { .. } => (2, 1, 1),
-        TensorOp::CausalConv1d { .. } | TensorOp::CausalConvTranspose1d { .. } => (2, 1, 1),
+        TensorOp::Conv { .. }
+        | TensorOp::DilatedConv { .. }
+        | TensorOp::CausalConv1d { .. }
+        | TensorOp::CausalConvTranspose1d { .. } => (2, 1, 1),
         TensorOp::SnakeBeta { .. } => (SNAKE_BETA_INPUTS, 1, 0),
         TensorOp::Delta { .. } => (DELTA_INPUTS, 1, 1),
         TensorOp::Attention {

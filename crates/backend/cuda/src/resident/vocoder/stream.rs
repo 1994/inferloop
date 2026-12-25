@@ -69,6 +69,21 @@ fn slice_bf16(alloc: &Allocation<bf16>, len: usize) -> Result<Buffer<'_, Bf16>> 
     alloc.operand().slice(0..len).map_err(device_error)
 }
 
+struct PyramidState {
+    histories: Vec<Allocation<f32>>,
+    prevs: Vec<Allocation<f32>>,
+    max_act: usize,
+    max_bf16: usize,
+}
+
+#[derive(Clone, Copy)]
+struct LinearShape {
+    frames: usize,
+    inputs: usize,
+    outputs: usize,
+    bias_period: usize,
+}
+
 impl CudaVocoder {
     /// Load vocoder weights onto `device` from an in-memory safetensors map.
     ///
@@ -158,8 +173,11 @@ impl CudaVocoder {
                     .map_err(device_error)?,
             );
         }
-        let (conv_histories, trans_prevs, max_act, max_bf16) =
-            self.allocate_pyramid_state(max_k)?;
+        let pyramid = self.allocate_pyramid_state(max_k)?;
+        let conv_histories = pyramid.histories;
+        let trans_prevs = pyramid.prevs;
+        let max_act = pyramid.max_act;
+        let max_bf16 = pyramid.max_bf16;
         let trans_has_prev = vec![false; trans_prevs.len()];
         let out_elems = max_k * c.spec.total_upsample()?;
         let pre_pw_elems = max_k
@@ -204,10 +222,7 @@ impl CudaVocoder {
         })
     }
 
-    fn allocate_pyramid_state(
-        &self,
-        max_k: usize,
-    ) -> Result<(Vec<Allocation<f32>>, Vec<Allocation<f32>>, usize, usize)> {
+    fn allocate_pyramid_state(&self, max_k: usize) -> Result<PyramidState> {
         let rt = self.device.runtime();
         let w = &self.weights;
         let mut histories = Vec::new();
@@ -252,7 +267,12 @@ impl CudaVocoder {
             rt.zeros::<f32>(conv_hist_elems(&w.final_conv).max(1))
                 .map_err(device_error)?,
         );
-        Ok((histories, prevs, max_act, max_bf16))
+        Ok(PyramidState {
+            histories,
+            prevs,
+            max_act,
+            max_bf16,
+        })
     }
 
     /// Decode one chunk of codec frames (`[frames, num_quantizers]`) into clamped F32 waveform
@@ -464,12 +484,9 @@ impl CudaVocoder {
         bias: Option<&Allocation<bf16>>,
         out: &Allocation<f32>,
         bf16_tmp: &Allocation<bf16>,
-        frames: usize,
-        inputs: usize,
-        outputs: usize,
-        bias_period: usize,
+        shape: LinearShape,
     ) -> Result<()> {
-        let x_elems = frames * inputs;
+        let x_elems = shape.frames * shape.inputs;
         self.launchers.f32_to_bf16(
             stream,
             slice_f32(x, x_elems)?,
@@ -478,19 +495,19 @@ impl CudaVocoder {
         )?;
         gemm_bf16(
             &self.device,
-            [frames, outputs, inputs],
+            [shape.frames, shape.outputs, shape.inputs],
             slice_bf16(bf16_tmp, x_elems)?,
             w.operand(),
-            slice_f32(out, frames * outputs)?,
+            slice_f32(out, shape.frames * shape.outputs)?,
         )?;
         if let Some(b) = bias {
             self.launchers.bias_add_bf16(
                 stream,
-                slice_f32(out, frames * outputs)?,
+                slice_f32(out, shape.frames * shape.outputs)?,
                 b.operand(),
-                frames,
-                outputs,
-                bias_period,
+                shape.frames,
+                shape.outputs,
+                shape.bias_period,
             )?;
         }
         Ok(())
@@ -504,9 +521,33 @@ impl CudaVocoder {
     ) -> Result<()> {
         let c = &self.config;
         let h = c.spec.hidden_size;
+        for (layer, lw) in self.weights.pre_layers.iter().enumerate() {
+            self.run_pre_attn(stream, state, lw, layer, frames)?;
+            self.run_pre_mlp(stream, state, lw, frames)?;
+        }
+        self.launchers.rmsnorm_bf16(
+            stream,
+            slice_f32(&state.act_a, frames * h)?,
+            self.weights.pre_norm.operand(),
+            slice_f32(&state.act_b, frames * h)?,
+            frames,
+            h,
+            c.rms_norm_eps,
+        )
+    }
+
+    fn run_pre_attn(
+        &self,
+        stream: usize,
+        state: &CudaVocoderState,
+        lw: &super::weights::PreLayerWeights,
+        layer: usize,
+        frames: usize,
+    ) -> Result<()> {
+        let c = &self.config;
+        let h = c.spec.hidden_size;
         let q_w = c.query_heads * c.head_dim;
         let kv_w = c.kv_heads * c.head_dim;
-        let inter = c.intermediate_size;
         #[expect(
             clippy::cast_precision_loss,
             reason = "Head dimensions are bounded at most 128 elements, exact in F32"
@@ -517,172 +558,187 @@ impl CudaVocoder {
             reason = "CUDA rotary embedding kernel evaluates angles in F32 precision"
         )]
         let rope_theta = c.rope_theta as f32;
-        for (l, lw) in self.weights.pre_layers.iter().enumerate() {
-            self.launchers.rmsnorm_bf16(
-                stream,
-                slice_f32(&state.act_a, frames * h)?,
-                lw.input_ln.operand(),
-                slice_f32(&state.act_b, frames * h)?,
-                frames,
-                h,
-                c.rms_norm_eps,
-            )?;
-            self.run_linear(
-                stream,
-                &state.act_b,
-                &lw.q_proj,
-                None,
-                &state.q_buf,
-                &state.bf16_act,
-                frames,
-                h,
-                q_w,
-                0,
-            )?;
-            self.run_linear(
-                stream,
-                &state.act_b,
-                &lw.k_proj,
-                None,
-                &state.k_buf,
-                &state.bf16_act,
-                frames,
-                h,
-                kv_w,
-                0,
-            )?;
-            self.run_linear(
-                stream,
-                &state.act_b,
-                &lw.v_proj,
-                None,
-                &state.v_buf,
-                &state.bf16_act,
-                frames,
-                h,
-                kv_w,
-                0,
-            )?;
-            self.launchers.rope_store_kv(
-                stream,
-                slice_f32(&state.q_buf, frames * q_w)?,
-                slice_f32(&state.k_buf, frames * kv_w)?,
-                slice_f32(&state.v_buf, frames * kv_w)?,
-                state.k_rings[l].operand(),
-                state.v_rings[l].operand(),
-                frames,
-                state.past_pos,
-                c.query_heads,
-                c.kv_heads,
-                c.head_dim,
-                c.sliding_window,
-                rope_theta,
-            )?;
-            self.launchers.sw_attn(
-                stream,
-                slice_f32(&state.q_buf, frames * q_w)?,
-                state.k_rings[l].operand(),
-                state.v_rings[l].operand(),
-                slice_f32(&state.act_c, frames * q_w)?,
-                frames,
-                state.past_pos,
-                c.query_heads,
-                c.kv_heads,
-                c.head_dim,
-                c.sliding_window,
-                attn_scale,
-            )?;
-            self.run_linear(
-                stream,
-                &state.act_c,
-                &lw.o_proj,
-                None,
-                &state.act_b,
-                &state.bf16_act,
-                frames,
-                q_w,
-                h,
-                0,
-            )?;
-            self.launchers.layer_scale_add(
-                stream,
-                slice_f32(&state.act_a, frames * h)?,
-                slice_f32(&state.act_b, frames * h)?,
-                lw.attn_scale.operand(),
-                slice_f32(&state.act_a, frames * h)?,
-                frames,
-                h,
-            )?;
-            self.launchers.rmsnorm_bf16(
-                stream,
-                slice_f32(&state.act_a, frames * h)?,
-                lw.post_ln.operand(),
-                slice_f32(&state.act_b, frames * h)?,
-                frames,
-                h,
-                c.rms_norm_eps,
-            )?;
-            self.run_linear(
-                stream,
-                &state.act_b,
-                &lw.gate_proj,
-                None,
-                &state.gate_buf,
-                &state.bf16_act,
-                frames,
-                h,
-                inter,
-                0,
-            )?;
-            self.run_linear(
-                stream,
-                &state.act_b,
-                &lw.up_proj,
-                None,
-                &state.up_buf,
-                &state.bf16_act,
-                frames,
-                h,
-                inter,
-                0,
-            )?;
-            self.launchers.swiglu(
-                stream,
-                slice_f32(&state.gate_buf, frames * inter)?,
-                slice_f32(&state.up_buf, frames * inter)?,
-                slice_f32(&state.gate_buf, frames * inter)?,
-                frames * inter,
-            )?;
-            self.run_linear(
-                stream,
-                &state.gate_buf,
-                &lw.down_proj,
-                None,
-                &state.act_b,
-                &state.bf16_act,
-                frames,
-                inter,
-                h,
-                0,
-            )?;
-            self.launchers.layer_scale_add(
-                stream,
-                slice_f32(&state.act_a, frames * h)?,
-                slice_f32(&state.act_b, frames * h)?,
-                lw.mlp_scale.operand(),
-                slice_f32(&state.act_a, frames * h)?,
-                frames,
-                h,
-            )?;
-        }
         self.launchers.rmsnorm_bf16(
             stream,
             slice_f32(&state.act_a, frames * h)?,
-            self.weights.pre_norm.operand(),
+            lw.input_ln.operand(),
             slice_f32(&state.act_b, frames * h)?,
             frames,
             h,
             c.rms_norm_eps,
+        )?;
+        self.run_linear(
+            stream,
+            &state.act_b,
+            &lw.q_proj,
+            None,
+            &state.q_buf,
+            &state.bf16_act,
+            LinearShape {
+                frames,
+                inputs: h,
+                outputs: q_w,
+                bias_period: 0,
+            },
+        )?;
+        self.run_linear(
+            stream,
+            &state.act_b,
+            &lw.k_proj,
+            None,
+            &state.k_buf,
+            &state.bf16_act,
+            LinearShape {
+                frames,
+                inputs: h,
+                outputs: kv_w,
+                bias_period: 0,
+            },
+        )?;
+        self.run_linear(
+            stream,
+            &state.act_b,
+            &lw.v_proj,
+            None,
+            &state.v_buf,
+            &state.bf16_act,
+            LinearShape {
+                frames,
+                inputs: h,
+                outputs: kv_w,
+                bias_period: 0,
+            },
+        )?;
+        self.launchers.rope_store_kv(
+            stream,
+            slice_f32(&state.q_buf, frames * q_w)?,
+            slice_f32(&state.k_buf, frames * kv_w)?,
+            slice_f32(&state.v_buf, frames * kv_w)?,
+            state.k_rings[layer].operand(),
+            state.v_rings[layer].operand(),
+            frames,
+            state.past_pos,
+            c.query_heads,
+            c.kv_heads,
+            c.head_dim,
+            c.sliding_window,
+            rope_theta,
+        )?;
+        self.launchers.sw_attn(
+            stream,
+            slice_f32(&state.q_buf, frames * q_w)?,
+            state.k_rings[layer].operand(),
+            state.v_rings[layer].operand(),
+            slice_f32(&state.act_c, frames * q_w)?,
+            frames,
+            state.past_pos,
+            c.query_heads,
+            c.kv_heads,
+            c.head_dim,
+            c.sliding_window,
+            attn_scale,
+        )?;
+        self.run_linear(
+            stream,
+            &state.act_c,
+            &lw.o_proj,
+            None,
+            &state.act_b,
+            &state.bf16_act,
+            LinearShape {
+                frames,
+                inputs: q_w,
+                outputs: h,
+                bias_period: 0,
+            },
+        )?;
+        self.launchers.layer_scale_add(
+            stream,
+            slice_f32(&state.act_a, frames * h)?,
+            slice_f32(&state.act_b, frames * h)?,
+            lw.attn_scale.operand(),
+            slice_f32(&state.act_a, frames * h)?,
+            frames,
+            h,
+        )
+    }
+
+    fn run_pre_mlp(
+        &self,
+        stream: usize,
+        state: &CudaVocoderState,
+        lw: &super::weights::PreLayerWeights,
+        frames: usize,
+    ) -> Result<()> {
+        let c = &self.config;
+        let h = c.spec.hidden_size;
+        let inter = c.intermediate_size;
+        self.launchers.rmsnorm_bf16(
+            stream,
+            slice_f32(&state.act_a, frames * h)?,
+            lw.post_ln.operand(),
+            slice_f32(&state.act_b, frames * h)?,
+            frames,
+            h,
+            c.rms_norm_eps,
+        )?;
+        self.run_linear(
+            stream,
+            &state.act_b,
+            &lw.gate_proj,
+            None,
+            &state.gate_buf,
+            &state.bf16_act,
+            LinearShape {
+                frames,
+                inputs: h,
+                outputs: inter,
+                bias_period: 0,
+            },
+        )?;
+        self.run_linear(
+            stream,
+            &state.act_b,
+            &lw.up_proj,
+            None,
+            &state.up_buf,
+            &state.bf16_act,
+            LinearShape {
+                frames,
+                inputs: h,
+                outputs: inter,
+                bias_period: 0,
+            },
+        )?;
+        self.launchers.swiglu(
+            stream,
+            slice_f32(&state.gate_buf, frames * inter)?,
+            slice_f32(&state.up_buf, frames * inter)?,
+            slice_f32(&state.gate_buf, frames * inter)?,
+            frames * inter,
+        )?;
+        self.run_linear(
+            stream,
+            &state.gate_buf,
+            &lw.down_proj,
+            None,
+            &state.act_b,
+            &state.bf16_act,
+            LinearShape {
+                frames,
+                inputs: inter,
+                outputs: h,
+                bias_period: 0,
+            },
+        )?;
+        self.launchers.layer_scale_add(
+            stream,
+            slice_f32(&state.act_a, frames * h)?,
+            slice_f32(&state.act_b, frames * h)?,
+            lw.mlp_scale.operand(),
+            slice_f32(&state.act_a, frames * h)?,
+            frames,
+            h,
         )
     }
 
@@ -740,10 +796,12 @@ impl CudaVocoder {
                 Some(&stage.pw1_b),
                 tmp_b,
                 &state.bf16_act,
-                cur_frames,
-                h,
-                CONVNEXT_EXPAND * h,
-                0,
+                LinearShape {
+                    frames: cur_frames,
+                    inputs: h,
+                    outputs: CONVNEXT_EXPAND * h,
+                    bias_period: 0,
+                },
             )?;
             self.launchers.gelu_erf(
                 stream,
@@ -758,10 +816,12 @@ impl CudaVocoder {
                 Some(&stage.pw2_b),
                 tmp_b,
                 &state.bf16_act,
-                cur_frames,
-                CONVNEXT_EXPAND * h,
-                h,
-                0,
+                LinearShape {
+                    frames: cur_frames,
+                    inputs: CONVNEXT_EXPAND * h,
+                    outputs: h,
+                    bias_period: 0,
+                },
             )?;
             self.launchers.layer_scale_add(
                 stream,
@@ -866,10 +926,12 @@ impl CudaVocoder {
                     unit.conv2.has_bias.then_some(&unit.conv2.bias),
                     &state.act_c,
                     &state.bf16_act,
-                    cur_frames,
-                    unit.conv2.in_channels,
-                    unit.conv2.out_channels,
-                    0,
+                    LinearShape {
+                        frames: cur_frames,
+                        inputs: unit.conv2.in_channels,
+                        outputs: unit.conv2.out_channels,
+                        bias_period: 0,
+                    },
                 )?;
                 self.launchers.add_in_place(
                     stream,
@@ -951,10 +1013,12 @@ impl CudaVocoder {
             trans.has_bias.then_some(&trans.bias),
             output,
             bf16_tmp,
-            frames,
-            trans.in_channels,
-            trans.stride * trans.out_channels,
-            trans.out_channels,
+            LinearShape {
+                frames,
+                inputs: trans.in_channels,
+                outputs: trans.stride * trans.out_channels,
+                bias_period: trans.out_channels,
+            },
         )
     }
 
