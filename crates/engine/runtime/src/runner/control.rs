@@ -2,10 +2,11 @@
 use super::{RunnerTicket, ThreadedBackend, worker::Job};
 use infer_core::{Error, ErrorCode, Result, StateId};
 use infer_ir::{
-    DeviceCapabilities, ExecutionProgram, ExecutionTask, ExecutionTiming, FinishedState,
-    KvCacheInspection, ModelIr, PageGrowth, StepPlan, TaskOutput,
+    DataflowGraph, DeviceCapabilities, ExecutionProgram, ExecutionTask, ExecutionTiming,
+    FinishedState, KvCacheInspection, ModelIr, PageGrowth, StepPlan, TaskOutput,
 };
 use infer_spi::{BackendFeature, BackendProvider, FeatureSupport};
+use std::ptr;
 use std::{sync::Arc, sync::atomic::Ordering};
 
 impl<B: BackendProvider + Send + 'static> BackendProvider for ThreadedBackend<B>
@@ -199,14 +200,15 @@ where
     fn state_page_growth(&self, state: StateId) -> Result<Option<PageGrowth>> {
         Ok(self.shared.snapshot()?.growth.get(&state).copied())
     }
-    fn execution_graph(&self, model: &ModelIr) -> Result<infer_ir::DataflowGraph> {
+    fn execution_graph(&self, model: &ModelIr) -> Result<DataflowGraph> {
         if model != &self.model {
             return Err(Error::invalid("execution graph model mismatch"));
         }
-        Ok(self.program.dataflow.clone())
+        Ok(DataflowGraph::clone(&self.program.dataflow))
     }
     fn validate_program(&self, model: &ModelIr, program: &ExecutionProgram) -> Result<()> {
-        if model != &self.model || program != &*self.program {
+        let bound_model = ptr::eq(model, &raw const self.model) || model == &self.model;
+        if !bound_model || program != &*self.program {
             return Err(Error::invalid("device runner program mismatch"));
         }
         Ok(())

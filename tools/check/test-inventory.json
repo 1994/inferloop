@@ -106,7 +106,7 @@
       "benches": 0,
       "src_inline": 0,
       "src_near": 22,
-      "tests": 84
+      "tests": 86
     },
     "foundation/sampling": {
       "benches": 0,
@@ -301,11 +301,11 @@
     }
   ],
   "totals": {
-    "all": 2336,
+    "all": 2338,
     "benches": 0,
     "src": 1747,
     "src_inline": 0,
     "src_near": 1747,
-    "tests": 589
+    "tests": 591
   }
 }

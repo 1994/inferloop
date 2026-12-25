@@ -1,4 +1,5 @@
 use crate::kernel_catalog::SelectionGroup;
+use crate::shared::Shared;
 use crate::{CapabilityRequirements, MediaPlan, PrecisionPlan};
 use infer_core::{DecisionId, KernelId, ModelId, OpId, ProgramId, RequestId, StateId, StepId};
 use serde::{Deserialize, Serialize};
@@ -100,13 +101,13 @@ pub struct ExecutionProgram {
     pub id: ProgramId,
     pub model: ModelId,
     pub precision: PrecisionPlan,
-    pub operations: Vec<CompiledOp>,
+    pub operations: Shared<Vec<CompiledOp>>,
     pub workspace_bytes: u64,
-    pub dataflow: crate::DataflowGraph,
+    pub dataflow: Shared<crate::DataflowGraph>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan: Option<crate::CompiledGraphPlan>,
+    pub plan: Option<Shared<crate::CompiledGraphPlan>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub report: Option<crate::CompileReport>,
+    pub report: Option<Shared<crate::CompileReport>>,
 }
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,

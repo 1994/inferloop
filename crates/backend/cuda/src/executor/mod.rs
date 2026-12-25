@@ -41,8 +41,8 @@ use crate::{
 };
 use infer_core::{Error, ProgramId, Result, StateId};
 use infer_ir::{
-    DataflowGraph, DeviceCapabilities, ExecutionProgram, ModelIr, ModelOutput, OutputReadout,
-    PrecisionPlan,
+    CompileReport, CompiledOp, DataflowGraph, DeviceCapabilities, ExecutionProgram, ModelIr,
+    ModelOutput, OutputReadout, PrecisionPlan, Shared,
 };
 use infer_kernel_api::KernelRegistry;
 use infer_speculation::{AdaptiveSpeculation, StepTimingCalibrator, Timeline};
@@ -56,8 +56,10 @@ pub(super) struct CudaExecutor {
     timer: Arc<Mutex<DeviceTimer>>,
     loaded: LoadedModel,
     capabilities: DeviceCapabilities,
-    operations: Vec<infer_ir::CompiledOp>,
-    compile_report: Option<infer_ir::CompileReport>,
+    /// The bound program's parts, which every submission names by sharing them.
+    operations: Shared<Vec<CompiledOp>>,
+    dataflow: Shared<DataflowGraph>,
+    compile_report: Option<Shared<CompileReport>>,
     workspace_bytes: u64,
     identity: String,
     states: BTreeMap<StateId, Sequence>,
@@ -252,8 +254,8 @@ fn compile_resident_program(
     let ir = infer_compiler::lower(model, graph.clone(), PrecisionPlan::f32())?;
     let mut program = infer_compiler::compile(id, ir, &registry, capabilities, budget)?;
     let (plan, report) = infer_compiler::plan_graph(Some(model), graph, precision, capabilities)?;
-    program.plan = Some(plan);
-    program.report = Some(report);
+    program.plan = Some(plan.into());
+    program.report = Some(report.into());
     Ok(program)
 }
 /// Prefix-cache capacity derived from the state budget: default on, a quarter of the budget,
@@ -326,7 +328,7 @@ impl CudaExecutor {
     #[must_use]
     pub fn execution_profile(&self) -> infer_ir::ExecutionProfileInspection {
         let mut profile = self.loaded.execution_profile();
-        profile.compile_report.clone_from(&self.compile_report);
+        profile.compile_report = self.compile_report.as_deref().cloned();
         self.refresh_execution_profile(&mut profile);
         profile
     }
@@ -454,6 +456,7 @@ impl CudaExecutor {
             loaded,
             capabilities,
             operations: program.operations,
+            dataflow: program.dataflow,
             compile_report: program.report,
             workspace_bytes: program.workspace_bytes,
             identity,
@@ -498,14 +501,18 @@ impl CudaExecutor {
     /// # Errors
     /// Rejects invalid lowering, unavailable kernels or insufficient workspace.
     pub fn compile(&self, id: ProgramId) -> Result<ExecutionProgram> {
-        compile_resident_program(
+        let mut program = compile_resident_program(
             self.model(),
             self.loaded.graph(),
             &self.capabilities,
             &self.loaded.inferred_precision(),
             self.budget,
             id,
-        )
+        )?;
+        // Every submission is checked against the bound parts; sharing them makes that free.
+        program.dataflow.unify(&self.dataflow);
+        program.operations.unify(&self.operations);
+        Ok(program)
     }
     fn idle(&self) -> Result<()> {
         if let Some(error) = &self.fatal {
