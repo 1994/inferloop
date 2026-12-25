@@ -506,17 +506,18 @@ impl CudaExecutor {
         // once. Only temporaries of page gathers are held until those copies ran.
         let device = self.loaded.device();
         device.tile().reap()?;
-        while self.prefix.bytes() > 0 && self.physical_available()? < floor {
-            // The kernel stream holds nothing but those gathers here, so this wait is short; it
+        while self.physical_available()? < floor {
+            // The kernel stream holds little but those gathers here, so this wait is short; it
             // does not cover the copies to the host.
             device.tile().drain_stream()?;
-            if self.physical_available()? >= floor
-                || !self.prefix.evict_hot(device, self.slots.as_mut())
-            {
+            if self.physical_available()? >= floor {
                 break;
             }
+            if self.prefix.bytes() == 0 || !self.prefix.evict_hot(device, self.slots.as_mut()) {
+                return Ok(false);
+            }
         }
-        Ok(self.physical_available()? >= floor)
+        Ok(true)
     }
 
     pub(super) fn prepare_execution(&mut self) -> Result<()> {
