@@ -1,9 +1,12 @@
 use crate::kernel_catalog::SelectionGroup;
-use crate::shared::Shared;
 use crate::{CapabilityRequirements, MediaPlan, PrecisionPlan};
 use infer_core::{DecisionId, KernelId, ModelId, OpId, ProgramId, RequestId, StateId, StepId};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+
+mod shared;
+
+pub use shared::Shared;
 
 /// Stable event code for `DeferReason::BatchLimit`.
 const DEFER_CODE_BATCH_LIMIT: u32 = 3;

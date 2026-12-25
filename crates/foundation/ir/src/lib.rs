@@ -15,7 +15,6 @@ mod ple;
 mod precision;
 mod request;
 mod scheduling;
-mod shared;
 mod state_recipe;
 mod stem;
 mod tokens;
@@ -42,7 +41,7 @@ pub use diagnostics::{
 pub use execution::{
     CompiledOp, CostEstimate, DecisionWindow, DeferReason, DeferredWork, ExecutionIr,
     ExecutionProgram, ExecutionRole, ExecutionTask, GraphVariant, ModelOutput, Operation,
-    OperationIr, PlannedWork, ReadyWork, ResourceSnapshot, SchedulingDecision, StepPlan,
+    OperationIr, PlannedWork, ReadyWork, ResourceSnapshot, SchedulingDecision, Shared, StepPlan,
     TaskOutput,
 };
 pub use fusion::{
@@ -93,7 +92,6 @@ pub use workload::{
     RankedDocument, SharedOutput, SpeculationPlan, Workload, WorkloadOutput, WorkloadPlan,
 };
 mod buffer;
-pub use shared::Shared;
 pub use state_recipe::{
     StateExtent, StateLayout, StateMemory, StateRecipe, StateRecipeOptions, StateRegion,
     StateRegionKind, StateRegionLayout, StateReset,
