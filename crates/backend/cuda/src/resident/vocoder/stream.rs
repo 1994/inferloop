@@ -1,8 +1,8 @@
 //! Streaming causal audio vocoder execution on CUDA using Tensor-Core cuBLAS BF16 GEMMs and
 //! `vocoder-ops` PTX kernels. Zero `unsafe` blocks in this module.
 use super::weights::{
-    ConvWeight, CudaVocoderConfig, CudaVocoderWeights, TransConvWeight, VocoderTensorMap,
-    load_weights,
+    ConvWeight, CudaVocoderConfig, CudaVocoderWeights, PreLayerWeights, TransConvWeight,
+    VocoderTensorMap, load_weights,
 };
 use crate::device::cublaslt::gemm_bf16;
 use crate::device::{CudaDevice, device_error};
@@ -476,6 +476,10 @@ impl CudaVocoder {
         Ok(cur_frames)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Explicit tensor operands for F32->BF16 cast + cuBLAS GEMM + optional bias"
+    )]
     fn run_linear(
         &self,
         stream: usize,
@@ -536,11 +540,54 @@ impl CudaVocoder {
         )
     }
 
+    fn run_pre_qkv(
+        &self,
+        stream: usize,
+        state: &CudaVocoderState,
+        lw: &PreLayerWeights,
+        frames: usize,
+    ) -> Result<()> {
+        let c = &self.config;
+        let h = c.spec.hidden_size;
+        let q_w = c.query_heads * c.head_dim;
+        let kv_w = c.kv_heads * c.head_dim;
+        self.launchers.rmsnorm_bf16(
+            stream,
+            slice_f32(&state.act_a, frames * h)?,
+            lw.input_ln.operand(),
+            slice_f32(&state.act_b, frames * h)?,
+            frames,
+            h,
+            c.rms_norm_eps,
+        )?;
+        for (w, out, outputs) in [
+            (&lw.q_proj, &state.q_buf, q_w),
+            (&lw.k_proj, &state.k_buf, kv_w),
+            (&lw.v_proj, &state.v_buf, kv_w),
+        ] {
+            self.run_linear(
+                stream,
+                &state.act_b,
+                w,
+                None,
+                out,
+                &state.bf16_act,
+                LinearShape {
+                    frames,
+                    inputs: h,
+                    outputs,
+                    bias_period: 0,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     fn run_pre_attn(
         &self,
         stream: usize,
         state: &CudaVocoderState,
-        lw: &super::weights::PreLayerWeights,
+        lw: &PreLayerWeights,
         layer: usize,
         frames: usize,
     ) -> Result<()> {
@@ -558,57 +605,7 @@ impl CudaVocoder {
             reason = "CUDA rotary embedding kernel evaluates angles in F32 precision"
         )]
         let rope_theta = c.rope_theta as f32;
-        self.launchers.rmsnorm_bf16(
-            stream,
-            slice_f32(&state.act_a, frames * h)?,
-            lw.input_ln.operand(),
-            slice_f32(&state.act_b, frames * h)?,
-            frames,
-            h,
-            c.rms_norm_eps,
-        )?;
-        self.run_linear(
-            stream,
-            &state.act_b,
-            &lw.q_proj,
-            None,
-            &state.q_buf,
-            &state.bf16_act,
-            LinearShape {
-                frames,
-                inputs: h,
-                outputs: q_w,
-                bias_period: 0,
-            },
-        )?;
-        self.run_linear(
-            stream,
-            &state.act_b,
-            &lw.k_proj,
-            None,
-            &state.k_buf,
-            &state.bf16_act,
-            LinearShape {
-                frames,
-                inputs: h,
-                outputs: kv_w,
-                bias_period: 0,
-            },
-        )?;
-        self.run_linear(
-            stream,
-            &state.act_b,
-            &lw.v_proj,
-            None,
-            &state.v_buf,
-            &state.bf16_act,
-            LinearShape {
-                frames,
-                inputs: h,
-                outputs: kv_w,
-                bias_period: 0,
-            },
-        )?;
+        self.run_pre_qkv(stream, state, lw, frames)?;
         self.launchers.rope_store_kv(
             stream,
             slice_f32(&state.q_buf, frames * q_w)?,
@@ -667,7 +664,7 @@ impl CudaVocoder {
         &self,
         stream: usize,
         state: &CudaVocoderState,
-        lw: &super::weights::PreLayerWeights,
+        lw: &PreLayerWeights,
         frames: usize,
     ) -> Result<()> {
         let c = &self.config;
