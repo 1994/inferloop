@@ -8,9 +8,11 @@ use infer_backend_cuda::resident::vocoder::CudaVocoder;
 use infer_backend_metal::{MetalTalker, MetalVocoder};
 use infer_core::{Error, RequestId, Result};
 use infer_model_input::TextAssets;
+#[cfg(metal_backend)]
+use infer_model_input::talker::TalkerSampler;
 use infer_model_input::talker::{
     CodecSamplingConfig, TalkerPromptConfig, TalkerPromptInputs, TalkerPromptRow, TalkerRowSource,
-    TalkerSampler, build_talker_prompt_plan,
+    build_talker_prompt_plan,
 };
 use infer_realtime::{EngineEvent, TALKER_FRAME_SAMPLES_24K};
 use serde::Deserialize;
@@ -564,15 +566,19 @@ impl SpeechSynthesizer {
             };
             let frame_idx =
                 u64::try_from(frame).map_err(|_| Error::invalid("frame index overflow"))?;
+            let code0_top_k = u32::try_from(ctx.sampling_cfg.code0_top_k)
+                .map_err(|_| Error::invalid("code0_top_k overflow"))?;
+            let pred_top_k = u32::try_from(ctx.sampling_cfg.predictor_top_k)
+                .map_err(|_| Error::invalid("pred_top_k overflow"))?;
             let sampling = FrameSampling {
                 suppress_tail: ctx.suppress_tail,
                 eos_id: self.meta.codec_eos_token_id,
                 code0_temperature: ctx.sampling_cfg.code0_temperature,
-                code0_top_k: ctx.sampling_cfg.code0_top_k,
+                code0_top_k,
                 code0_top_p: ctx.sampling_cfg.code0_top_p,
                 code0_rep_penalty: ctx.sampling_cfg.code0_repetition_penalty,
                 pred_temperature: ctx.sampling_cfg.predictor_temperature,
-                pred_top_k: ctx.sampling_cfg.predictor_top_k,
+                pred_top_k,
                 pred_top_p: ctx.sampling_cfg.predictor_top_p,
                 greedy: ctx.sampling_cfg.greedy,
                 request_id_base: ctx.request_id.get(),
@@ -580,11 +586,11 @@ impl SpeechSynthesizer {
             };
             let (codes, _) =
                 talker.step_frame_batched(&mut t_state, 1, &trailing, sampling, false)?;
-            let code0 = codes
+            let primary = codes
                 .first()
                 .copied()
                 .unwrap_or(self.meta.codec_eos_token_id);
-            if code0 == self.meta.codec_eos_token_id {
+            if primary == self.meta.codec_eos_token_id {
                 break;
             }
             ctx.emitter.push_frame(&codes, |chunk, count, out| {
