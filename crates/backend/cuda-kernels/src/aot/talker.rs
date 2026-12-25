@@ -725,6 +725,7 @@ impl TalkerLaunchers {
     ///
     /// # Errors
     /// Returns an error if extent conversion or kernel launch fails.
+    #[expect(clippy::too_many_arguments, reason = "Explicit CUDA kernel operands")]
     pub fn record_history_slots(
         &self,
         stream: usize,
@@ -752,7 +753,7 @@ impl TalkerLaunchers {
         .enqueue_on_stream_id(stream)
     }
 
-    /// Single-launch decode Q/K RMSNorm + RoPE + KV store across arbitrary active slots.
+    /// Single-launch decode Q/K `RMSNorm` + `RoPE` + KV store across arbitrary active slots.
     ///
     /// # Errors
     /// Returns an error if extent conversion or kernel launch fails.
@@ -760,43 +761,43 @@ impl TalkerLaunchers {
     pub fn qk_norm_rope_store_kv_slots(
         &self,
         stream: usize,
-        q: Buffer<'_, f32>,
-        k: Buffer<'_, f32>,
-        v: Buffer<'_, f32>,
+        query: Buffer<'_, f32>,
+        key: Buffer<'_, f32>,
+        value: Buffer<'_, f32>,
         q_norm: Buffer<'_, Bf16>,
         k_norm: Buffer<'_, Bf16>,
         slot_ids: Buffer<'_, u32>,
         slot_past_pos: Buffer<'_, u32>,
         k_cache: Buffer<'_, f32>,
         v_cache: Buffer<'_, f32>,
-        p: SlotQkRopeParams,
+        params: SlotQkRopeParams,
     ) -> Result<()> {
-        let f = func(self.ordinal, "talker_qk_norm_rope_store_kv_slots_bf16")?;
-        let groups = p
+        let kernel = func(self.ordinal, "talker_qk_norm_rope_store_kv_slots_bf16")?;
+        let groups = params
             .batch
-            .checked_mul(p.q_heads + p.kv_heads)
+            .checked_mul(params.q_heads + params.kv_heads)
             .ok_or_else(|| Error::invalid("slot qk_norm grid overflow"))?;
         LaunchSpec::grid_1d(
-            f,
+            kernel,
             to_u32(groups.max(1))?,
             BLOCK_THREADS,
             vec![
-                Argument::buffer(q),
-                Argument::buffer(k),
-                Argument::buffer(v),
+                Argument::buffer(query),
+                Argument::buffer(key),
+                Argument::buffer(value),
                 Argument::buffer(q_norm),
                 Argument::buffer(k_norm),
                 Argument::buffer(slot_ids),
                 Argument::buffer(slot_past_pos),
                 Argument::buffer(k_cache),
                 Argument::buffer(v_cache),
-                Argument::U32(to_u32(p.batch)?),
-                Argument::U32(to_u32(p.q_heads)?),
-                Argument::U32(to_u32(p.kv_heads)?),
-                Argument::U32(to_u32(p.head_dim)?),
-                Argument::U32(to_u32(p.max_seq)?),
-                Argument::F32(p.eps),
-                Argument::F32(p.rope_theta),
+                Argument::U32(to_u32(params.batch)?),
+                Argument::U32(to_u32(params.q_heads)?),
+                Argument::U32(to_u32(params.kv_heads)?),
+                Argument::U32(to_u32(params.head_dim)?),
+                Argument::U32(to_u32(params.max_seq)?),
+                Argument::F32(params.eps),
+                Argument::F32(params.rope_theta),
             ],
         )
         .enqueue_on_stream_id(stream)
