@@ -184,7 +184,6 @@ pub use primitives::{CudaBuffer, CudaFence};
 mod readback;
 pub(crate) mod step_clock;
 mod upload;
-pub(crate) mod vision_position;
 #[cfg(test)]
 #[cfg(feature = "cuda-tile")]
 pub(crate) use readback::queue_test_gate;

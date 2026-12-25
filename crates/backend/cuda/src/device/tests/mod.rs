@@ -48,5 +48,3 @@ mod tensors;
 mod toolkit_paths;
 #[cfg(feature = "cuda-tile")]
 mod transfer;
-#[cfg(feature = "cuda-tile")]
-mod vision_position;

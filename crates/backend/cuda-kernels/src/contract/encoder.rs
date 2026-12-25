@@ -586,6 +586,118 @@ pub trait Encoder: Send + Sync {
         let _ = (stream, out, x, maps, height, width, channels);
         Err(unsupported("Encoder::map_tokens"))
     }
+
+    /// Tanh-approximated GELU of `count` BF16 values.
+    /// # Errors
+    /// Fails on buffer extent mismatches or kernel launch failures.
+    fn gelu_tanh(
+        &self,
+        stream: usize,
+        out: Buffer<'_, Bf16>,
+        x: Buffer<'_, Bf16>,
+        count: usize,
+    ) -> Result<()> {
+        let _ = (stream, out, x, count);
+        Err(unsupported("Encoder::gelu_tanh"))
+    }
+
+    /// `SiLU` activation of `count` BF16 values.
+    /// # Errors
+    /// Fails on buffer extent mismatches or kernel launch failures.
+    fn silu(
+        &self,
+        stream: usize,
+        out: Buffer<'_, Bf16>,
+        x: Buffer<'_, Bf16>,
+        count: usize,
+    ) -> Result<()> {
+        let _ = (stream, out, x, count);
+        Err(unsupported("Encoder::silu"))
+    }
+
+    /// Convert `count` F32 values to BF16 on device.
+    /// # Errors
+    /// Fails on buffer extent mismatches or kernel launch failures.
+    fn f32_to_bf16(
+        &self,
+        stream: usize,
+        out: Buffer<'_, Bf16>,
+        x: Buffer<'_, f32>,
+        count: usize,
+    ) -> Result<()> {
+        let _ = (stream, out, x, count);
+        Err(unsupported("Encoder::f32_to_bf16"))
+    }
+
+    /// Add 4-tap bilinearly interpolated learned position embeddings into BF16 patch rows.
+    /// # Errors
+    /// Fails on buffer extent mismatches or kernel launch failures.
+    fn add_pos_taps(
+        &self,
+        stream: usize,
+        h: Buffer<'_, Bf16>,
+        pos_table: Buffer<'_, Bf16>,
+        tap_indices: Buffer<'_, u32>,
+        tap_weights: Buffer<'_, f32>,
+        (patches, hidden, table_rows): (usize, usize, usize),
+    ) -> Result<()> {
+        let _ = (
+            stream,
+            h,
+            pos_table,
+            tap_indices,
+            tap_weights,
+            patches,
+            hidden,
+            table_rows,
+        );
+        Err(unsupported("Encoder::add_pos_taps"))
+    }
+
+    /// Split packed `[rows, 3 * heads * head_dim]` QKV into Q, K, V and optionally apply axial `RoPE`.
+    /// # Errors
+    /// Fails on invalid dimensions, buffer extent mismatches or kernel launch failures.
+    fn split_qkv_rope(
+        &self,
+        stream: usize,
+        (q_out, k_out, v_out): (Buffer<'_, Bf16>, Buffer<'_, Bf16>, Buffer<'_, Bf16>),
+        qkv: Buffer<'_, Bf16>,
+        rope: Option<(Buffer<'_, f32>, Buffer<'_, f32>)>,
+        (rows, heads, head_dim): (usize, usize, usize),
+    ) -> Result<()> {
+        let _ = (
+            stream, q_out, k_out, v_out, qkv, rope, rows, heads, head_dim,
+        );
+        Err(unsupported("Encoder::split_qkv_rope"))
+    }
+
+    /// Zero-pad per-head width from `src_dim` to `dst_dim`.
+    /// # Errors
+    /// Fails on invalid dimensions, buffer extent mismatches or kernel launch failures.
+    fn pad_heads(
+        &self,
+        stream: usize,
+        out: Buffer<'_, Bf16>,
+        src: Buffer<'_, Bf16>,
+        (rows, heads, src_dim, dst_dim): (usize, usize, usize, usize),
+    ) -> Result<()> {
+        let _ = (stream, out, src, rows, heads, src_dim, dst_dim);
+        Err(unsupported("Encoder::pad_heads"))
+    }
+
+    /// Strip per-head zero padding from `dst_dim` back to `src_dim`.
+    /// # Errors
+    /// Fails on invalid dimensions, buffer extent mismatches or kernel launch failures.
+    fn unpad_heads(
+        &self,
+        stream: usize,
+        out: Buffer<'_, Bf16>,
+        src: Buffer<'_, Bf16>,
+        (rows, heads, src_dim, dst_dim): (usize, usize, usize, usize),
+    ) -> Result<()> {
+        let _ = (stream, out, src, rows, heads, src_dim, dst_dim);
+        Err(unsupported("Encoder::unpad_heads"))
+    }
 }
 
 fn unsupported(name: &str) -> Error {

@@ -22,5 +22,6 @@ using infer_cuda::ldmatrix_x4_trans;
 }  // namespace
 #include "helpers.cuh"
 #include "bidir_attn.cuh"
+#include "bidir_attn_entries.cuh"
 #include "norm_rope.cuh"
 #include "vision.cuh"

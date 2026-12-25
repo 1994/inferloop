@@ -149,7 +149,6 @@ def check_exceptions():
         ROOT / "crates/backend/cuda/src/device/image_preprocess/direct.rs",
         ROOT / "crates/backend/cuda/src/device/image_preprocess/source.rs",
         ROOT / "crates/backend/cuda/src/device/readback.rs",
-        ROOT / "crates/backend/cuda/src/device/vision_position.rs",
         ROOT / "crates/backend/cuda/src/device.rs",
         # Legacy opt-in cuTile backend boundary (`cuda-tile` feature).
         TILE_KERNELS / "mod.rs",
@@ -296,7 +295,6 @@ UNSAFE_BUDGET = {
     "crates/backend/cuda/src/device/readback.rs": 1,
     "crates/backend/cuda/src/device/vendor_fp8.rs": 37,
     "crates/backend/cuda/src/device/vendor_fp8/nvfp4.rs": 3,
-    "crates/backend/cuda/src/device/vision_position.rs": 1,
     # Legacy opt-in cuTile backend (`cuda-tile` feature).
     "crates/backend/cuda-cutile/src/tile/block_residual.rs": 2,
     "crates/backend/cuda-cutile/src/tile/encoder.rs": 1,

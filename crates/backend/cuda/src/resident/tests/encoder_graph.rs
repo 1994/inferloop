@@ -4,7 +4,7 @@
     clippy::cast_precision_loss,
     reason = "test patterns, widths and positions are small integers"
 )]
-use super::super::encoder::graph::EncoderGraph;
+use super::super::encoder::graph::{EncoderGraph, VisionRopeBuffers, padded_head_dim};
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::bf16;
 use infer_core::{OpId, Result, TensorId};
@@ -275,7 +275,7 @@ fn an_encoder_layer_matches_the_scalar_reference_across_packed_sequences() -> Re
 fn unsupported_operators_are_rejected_when_the_graph_binds() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let mut spec = layer()?;
-    spec.graph.nodes[0].op = TensorOp::Silu;
+    spec.graph.nodes[0].op = TensorOp::RmsNorm { epsilon: EPSILON };
     assert!(
         EncoderGraph::new(&device, &spec.graph, |_, slot| Ok(
             spec.weights[slot].clone()
@@ -283,4 +283,196 @@ fn unsupported_operators_are_rejected_when_the_graph_binds() -> Result<()> {
         .is_err()
     );
     Ok(())
+}
+
+#[test]
+fn padded_head_dim_maps_even_sub128_and_preserves_native_widths() {
+    assert_eq!(padded_head_dim(64), Some(64));
+    assert_eq!(padded_head_dim(128), Some(128));
+    assert_eq!(padded_head_dim(256), Some(256));
+    assert_eq!(padded_head_dim(512), Some(512));
+    assert_eq!(padded_head_dim(72), Some(128));
+    assert_eq!(padded_head_dim(73), None);
+    assert_eq!(padded_head_dim(0), None);
+    assert_eq!(padded_head_dim(160), None);
+}
+
+fn build_vision_ops_spec(heads: usize, hd: usize) -> Result<Spec> {
+    let width = heads * hd;
+    let mut builder = Graph::default();
+    let input = builder.tensor(vec![width], TensorStorage::Activation)?;
+    let qkv = builder.linear("qkv", input, width, width * 3)?;
+    let split = TensorNode {
+        id: OpId::new(u64::try_from(builder.nodes.len() + 1).unwrap_or(u64::MAX))?,
+        layer: Some(0),
+        op: TensorOp::Split {
+            widths: vec![width, width, width],
+            heads: 1,
+        },
+        inputs: vec![qkv],
+        outputs: vec![
+            builder.tensor(vec![width], TensorStorage::Activation)?,
+            builder.tensor(vec![width], TensorStorage::Activation)?,
+            builder.tensor(vec![width], TensorStorage::Activation)?,
+        ],
+        states: vec![],
+    };
+    let (q, k, v) = (split.outputs[0], split.outputs[1], split.outputs[2]);
+    builder.nodes.push(split);
+    let attn = builder.node(
+        TensorOp::Attention {
+            query_heads: heads,
+            kv_heads: heads,
+            head_dim: hd,
+            window: None,
+            bias: None,
+            sinks: false,
+            bidirectional: true,
+            scale: None,
+            sparse: None,
+        },
+        vec![q, k, v],
+        width,
+    )?;
+    let gelu = builder.node(TensorOp::GeluTanh, vec![attn], width)?;
+    let out = builder.node(TensorOp::Silu, vec![gelu], width)?;
+    Ok(Spec {
+        graph: DataflowGraph {
+            tensors: builder.tensors,
+            nodes: builder.nodes,
+            hidden: Some(out),
+            input: Some(input),
+            ..DataflowGraph::default()
+        },
+        weights: builder.weights,
+    })
+}
+
+#[test]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
+fn vision_ops_split_rope_and_padded_head_dim_match_scalar_reference() -> Result<()> {
+    let device = CudaDevice::new(0)?;
+    let (rows, heads, hd) = (8usize, 2usize, 72usize);
+    let width = heads * hd;
+    let spec = build_vision_ops_spec(heads, hd)?;
+    let program = EncoderGraph::new(&device, &spec.graph, |_, slot| {
+        Ok(spec.weights[slot].clone())
+    })?;
+    // Workspace must reserve the 4 padded scratch buffers (heads * 128 per row each).
+    let ws_bytes = program.workspace_bytes(rows)?;
+    let min_pad_bytes = (rows * heads * 128 * 4 * size_of::<bf16>()) as u64;
+    assert!(
+        ws_bytes > min_pad_bytes,
+        "workspace_bytes {ws_bytes} missing padded attention scratch ({min_pad_bytes})"
+    );
+    let rt = device.runtime();
+    let half = hd / 2;
+    let (cos_host, sin_host): (Vec<f32>, Vec<f32>) = (0..rows * half)
+        .map(|i| {
+            let angle = (i % 13) as f32 * 0.17;
+            (angle.cos(), angle.sin())
+        })
+        .unzip();
+    let cos = rt.upload(cos_host.clone()).map_err(device_error)?;
+    let sin = rt.upload(sin_host.clone()).map_err(device_error)?;
+    let input_host = pattern(rows * width, 7, 0.05);
+    let input_dev = rt
+        .upload(input_host.iter().copied().map(bf16::from_f32).collect())
+        .map_err(device_error)?;
+    let mut ws = EncoderGraph::workspace();
+    let staged = program.input_rows(&device, &mut ws, rows)?;
+    rt.enqueue(|t| t.copy(staged, input_dev.operand()))
+        .map_err(device_error)?;
+    let rope = VisionRopeBuffers {
+        cos: cos.operand(),
+        sin: sin.operand(),
+        heads,
+        head_dim: hd,
+    };
+    let (out_buf, _) = program.run_with_taps(&device, &mut ws, &[rows], Some(rope), &[])?;
+    rt.synchronize().map_err(device_error)?;
+    let got: Vec<f32> = rt
+        .read_buffer(out_buf)
+        .map_err(device_error)?
+        .iter()
+        .map(|val: &bf16| val.to_f32())
+        .collect();
+    let expected = vision_ops_reference(
+        &spec.weights,
+        &input_host,
+        &cos_host,
+        &sin_host,
+        (rows, heads, hd),
+    );
+    assert_eq!(got.len(), expected.len());
+    let worst = got
+        .iter()
+        .zip(&expected)
+        .map(|(g, e)| (f64::from(*g) - e).abs())
+        .fold(0.0f64, f64::max);
+    let scale = expected.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+    assert!(
+        worst <= 2e-2 * scale.max(1.0),
+        "worst {worst} of scale {scale}"
+    );
+    Ok(())
+}
+
+fn vision_ops_reference(
+    weights: &BTreeMap<String, Vec<f32>>,
+    input: &[f32],
+    cos: &[f32],
+    sin: &[f32],
+    (rows, heads, hd): (usize, usize, usize),
+) -> Vec<f64> {
+    let width = heads * hd;
+    let half = hd / 2;
+    let x: Vec<Vec<f64>> = input
+        .chunks(width)
+        .map(|r| r.iter().map(|v| f64::from(*v)).collect())
+        .collect();
+    let qkv = Reference(weights).linear("qkv", &x, width * 3);
+    let mut q = vec![vec![0.0f64; width]; rows];
+    let mut k = vec![vec![0.0f64; width]; rows];
+    let mut v = vec![vec![0.0f64; width]; rows];
+    for r in 0..rows {
+        for h in 0..heads {
+            let dst = h * hd;
+            for lane in 0..half {
+                let cs = f64::from(cos[r * half + lane]);
+                let sn = f64::from(sin[r * half + lane]);
+                let (q0, q1) = (qkv[r][dst + lane], qkv[r][dst + lane + half]);
+                let (k0, k1) = (
+                    qkv[r][width + dst + lane],
+                    qkv[r][width + dst + lane + half],
+                );
+                q[r][dst + lane] = q0.mul_add(cs, -(q1 * sn));
+                q[r][dst + lane + half] = q1.mul_add(cs, q0 * sn);
+                k[r][dst + lane] = k0.mul_add(cs, -(k1 * sn));
+                k[r][dst + lane + half] = k1.mul_add(cs, k0 * sn);
+                v[r][dst + lane] = qkv[r][2 * width + dst + lane];
+                v[r][dst + lane + half] = qkv[r][2 * width + dst + lane + half];
+            }
+        }
+    }
+    let scale = (hd as f64).sqrt().recip();
+    let mut out = Vec::with_capacity(rows * width);
+    for i in 0..rows {
+        for h in 0..heads {
+            let span = h * hd..(h + 1) * hd;
+            let scores: Vec<f64> = (0..rows)
+                .map(|j| span.clone().map(|d| q[i][d] * k[j][d]).sum::<f64>() * scale)
+                .collect();
+            let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let ws: Vec<f64> = scores.iter().map(|s| (s - top).exp()).collect();
+            let denom: f64 = ws.iter().sum();
+            for d in span {
+                let a = (0..rows).zip(&ws).map(|(j, w)| w * v[j][d]).sum::<f64>() / denom;
+                let inner = 0.797_884_560_802_865_4_f64 * (0.044_715_f64 * a * a).mul_add(a, a);
+                let g = 0.5 * a * (1.0 + inner.tanh());
+                out.push(g / (1.0 + (-g).exp()));
+            }
+        }
+    }
+    out
 }

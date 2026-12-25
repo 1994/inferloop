@@ -119,10 +119,6 @@ name = "cuda-nvfp4-conversion"
 required-features = ["cuda"]
 
 [[example]]
-name = "cuda-vision-check"
-required-features = ["cuda"]
-
-[[example]]
 name = "cuda-loaded-vision-check"
 required-features = ["cuda"]
 

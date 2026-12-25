@@ -3,7 +3,6 @@ use super::super::DenseAttentionPlan;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::tile::attention::TileAttention;
 use crate::resident::buffers::buffer;
-use crate::vision::program::{AttentionMode, attention_kernel, attention_tiles};
 use cutile::prelude::*;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::DenseBuffers;
@@ -55,6 +54,9 @@ fn attention_native_gate() -> Result<()> {
 }
 
 fn run(device: &CudaDevice, file: &mut infer_models::SafetensorsFile, case: &Case) -> Result<()> {
+    if case.rope {
+        return Err(Error::unsupported("vision rope gate moved to encoder-ops"));
+    }
     let mut read = |name| {
         file.read_f32(&format!("{}/{name}", case.id), 1 << 30)
             .map(|tensor| tensor.data)
@@ -62,30 +64,9 @@ fn run(device: &CudaDevice, file: &mut infer_models::SafetensorsFile, case: &Cas
     let q = read("q")?;
     let k = read("k")?;
     let v = read("v")?;
-    let cos = read("cos")?;
-    let sin = read("sin")?;
     let expected = read("output")?;
     let half = (case.head_dim / 2).next_power_of_two();
-    let actual = if case.rope {
-        attention_kernel(
-            device,
-            &q,
-            &k,
-            &v,
-            &cos,
-            &sin,
-            case.tokens,
-            case.heads,
-            half,
-            AttentionMode::Online,
-            case.frame_tokens,
-            case.head_dim,
-            attention_tiles(case.tokens),
-            true,
-        )?
-    } else {
-        dense(device, case, &q, &k, &v)?
-    };
+    let actual = dense(device, case, &q, &k, &v)?;
     assert_eq!(actual.len(), expected.len());
     assert!(actual.iter().chain(&expected).all(|x| x.is_finite()));
     let mut error = 0.0f32;
