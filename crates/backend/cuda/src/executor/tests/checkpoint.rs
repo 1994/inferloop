@@ -178,7 +178,9 @@ mod gpu {
                 request: task.request,
                 state: task.state,
                 token_count: task.tokens.len().saturating_sub(match &task.tokens {
-                    ExecutionInput::Prefill { .. } | ExecutionInput::Full(_) => 0,
+                    ExecutionInput::Prefill { .. }
+                    | ExecutionInput::Full(_)
+                    | ExecutionInput::LinkRows { .. } => 0,
                     ExecutionInput::Decode { position, .. } => *position,
                 }),
                 role,
