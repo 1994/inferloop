@@ -9,7 +9,7 @@ use crate::kernel_source::runtime::Allocation;
 use infer_core::Error;
 use infer_core::ErrorCode;
 use infer_core::Result;
-use infer_cuda_kernels::contract::{Buffer, Foreign, Fp8, Kernels, Owner, Recording};
+use infer_cuda_kernels::contract::{Bf16, Buffer, Foreign, Fp8, Kernels, Owner, Recording};
 use serde::{Deserialize, Serialize};
 use std::ops::Deref;
 use std::ptr::null_mut;
@@ -1050,7 +1050,7 @@ impl Support {
         let Some(prepared) = self.prepared.get(&gemm.shape()?) else {
             return Ok(false);
         };
-        self.record_prepared(recording, prepared, gemm, scales)
+        self.record_prepared(recording, prepared, gemm, scales, None)
     }
 
     /// As [`Self::record`], with the algorithm `config` selects instead of the prepared default.
@@ -1064,7 +1064,23 @@ impl Support {
         let Some(prepared) = self.algorithms.get(&(gemm.shape()?, config)) else {
             return Ok(false);
         };
-        self.record_prepared(recording, prepared, gemm, scales)
+        self.record_prepared(recording, prepared, gemm, scales, None)
+    }
+
+    /// As [`Self::record_config`], leaving the product in BF16 `narrowed`; `gemm.output` only holds
+    /// the values the factors have yet to scale.
+    pub(crate) fn record_config_bf16(
+        &self,
+        recording: &Recording<'_>,
+        config: AlgorithmConfig,
+        gemm: Gemm<'_>,
+        scales: [Buffer<'_, f32>; 2],
+        narrowed: Buffer<'_, Bf16>,
+    ) -> Result<bool> {
+        let Some(prepared) = self.algorithms.get(&(gemm.shape()?, config)) else {
+            return Ok(false);
+        };
+        self.record_prepared(recording, prepared, gemm, scales, Some(narrowed))
     }
 
     fn record_prepared(
@@ -1073,6 +1089,7 @@ impl Support {
         prepared: &Arc<Prepared>,
         gemm: Gemm<'_>,
         [xs, ws]: [Buffer<'_, f32>; 2],
+        narrowed: Option<Buffer<'_, Bf16>>,
     ) -> Result<bool> {
         let Some(context) = self.context.as_ref() else {
             return Ok(false);
@@ -1121,9 +1138,12 @@ impl Support {
                 keep,
             )
             .map_err(|error| device_error(error.to_string()))?;
-        self.kernels
-            .projection
-            .channel_scale(recording, shape.n, gemm.output, xs, ws)
+        let projection = &self.kernels.projection;
+        narrowed
+            .map_or_else(
+                || projection.channel_scale(recording, shape.n, gemm.output, xs, ws),
+                |out| projection.channel_scale_bf16(recording, out, gemm.output, xs, ws),
+            )
             .map_err(|error| device_error(error.to_string()))?;
         Ok(true)
     }

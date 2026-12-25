@@ -307,6 +307,17 @@ fn record_slot_projection_bf16(
         0
     };
     let [widened, out_f32] = arena.bridge_slices([input.len(), out_len])?;
+    if out_len > 0
+        && nvfp4.record_fp8_bf16(
+            (&weights.kernels, scope),
+            weight,
+            (input, columns),
+            (output_memory.buffer_bf16().map_err(error)?, out_f32),
+            lanes,
+        )?
+    {
+        return Ok(());
+    }
     let flat = if out_len > 0 {
         out_f32
     } else {

@@ -87,26 +87,35 @@ extern "C" __global__ void proj_quantize_swiglu_bf16(
     }
 }
 
-extern "C" __global__ void proj_quantize_fp8_row(
+__device__ __forceinline__ float as_float(float value) {
+    return value;
+}
+
+__device__ __forceinline__ float as_float(__nv_bfloat16 value) {
+    return __bfloat162float(value);
+}
+
+template <typename Element>
+__device__ __forceinline__ void quantize_fp8_row(
     uint8_t* codes,
     float* scales,
-    const float* input,
+    const Element* input,
     int rows,
     int cols,
-    int write_scale
+    int write_scale,
+    float* warp_maxes,
+    float& shared_scale
 ) {
     const int row = blockIdx.x;
     if (row >= rows) {
         return;
     }
-    __shared__ float warp_maxes[WARP_SIZE];
-    __shared__ float shared_scale;
     const size_t row_base = static_cast<size_t>(row) * cols;
     const int tid = threadIdx.x;
     if (write_scale != 0) {
         float local_max = 0.0f;
         for (int c = tid; c < cols; c += blockDim.x) {
-            local_max = fmaxf(local_max, fabsf(input[row_base + c]));
+            local_max = fmaxf(local_max, fabsf(as_float(input[row_base + c])));
         }
         local_max = warp_max(local_max);
         const int warp_id = tid / WARP_SIZE;
@@ -131,10 +140,36 @@ extern "C" __global__ void proj_quantize_fp8_row(
     __syncthreads();
     const float inv_scale = 1.0f / shared_scale;
     for (int c = tid; c < cols; c += blockDim.x) {
-        const float scaled = input[row_base + c] * inv_scale;
+        const float scaled = as_float(input[row_base + c]) * inv_scale;
         const float clipped = fminf(fmaxf(scaled, -448.0f), 448.0f);
         codes[row_base + c] = f32_to_fp8_e4m3(clipped);
     }
+}
+
+extern "C" __global__ void proj_quantize_fp8_row(
+    uint8_t* codes,
+    float* scales,
+    const float* input,
+    int rows,
+    int cols,
+    int write_scale
+) {
+    __shared__ float warp_maxes[WARP_SIZE];
+    __shared__ float shared_scale;
+    quantize_fp8_row(codes, scales, input, rows, cols, write_scale, warp_maxes, shared_scale);
+}
+
+extern "C" __global__ void proj_quantize_fp8_row_bf16(
+    uint8_t* codes,
+    float* scales,
+    const __nv_bfloat16* input,
+    int rows,
+    int cols,
+    int write_scale
+) {
+    __shared__ float warp_maxes[WARP_SIZE];
+    __shared__ float shared_scale;
+    quantize_fp8_row(codes, scales, input, rows, cols, write_scale, warp_maxes, shared_scale);
 }
 
 template <bool SWIGLU>

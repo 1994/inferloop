@@ -416,6 +416,75 @@ fn tiled_scales_follow_the_library_layout_and_pad_with_zeros() {
     }
 }
 
+/// The BF16 forms take the same codes and factors as the F32 ones and round only the result.
+#[test]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
+fn bf16_fp8_quantizer_and_channel_scale_match_the_f32_kernels() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    // Columns on both sides of a block's thread count, one row all zero.
+    let (rows, columns) = (3, 700);
+    let wide: Vec<bf16> = (0..rows * columns)
+        .map(|i| {
+            let value = (idx_f32(i * 37 % 211) - 105.0) * 0.173;
+            bf16::from_f32(if i / columns == 1 { 0.0 } else { value })
+        })
+        .collect();
+    let widened: Vec<f32> = wide.iter().copied().map(f32::from).collect();
+    let row: Vec<f32> = vec![2.0, -1.5, 0.37];
+    let column: Vec<f32> = (0..columns).map(|c| 0.01 * (idx_f32(c) + 1.0)).collect();
+    let (d_in, d_wide) = (
+        device.upload(wide).expect("bf16 input"),
+        device.upload(widened.clone()).expect("f32 input"),
+    );
+    let codes = [0, 1].map(|_| device.zeros::<f8e4m3fn>(rows * columns).expect("codes"));
+    let scales = [0, 1].map(|_| device.zeros::<f32>(rows).expect("scales"));
+    let (d_row, d_column) = (
+        device.upload(row.clone()).expect("row"),
+        device.upload(column.clone()).expect("column"),
+    );
+    let d_out = device.zeros::<bf16>(rows * columns).expect("out");
+    run_graph(&device, |rec| {
+        let plan = Fp8QuantPlan {
+            kind: Fp8QuantKind::Whole,
+            rows,
+            columns,
+        };
+        proj.quantize_fp8(
+            rec,
+            &plan,
+            codes[0].operand(),
+            scales[0].operand(),
+            d_wide.operand(),
+        )?;
+        proj.quantize_fp8_rows_bf16(
+            rec,
+            columns,
+            codes[1].operand(),
+            scales[1].operand(),
+            d_in.operand(),
+        )?;
+        proj.channel_scale_bf16(
+            rec,
+            d_out.operand(),
+            d_wide.operand(),
+            d_row.operand(),
+            d_column.operand(),
+        )
+    })
+    .expect("BF16 forms");
+    let [from_f32, from_bf16] = codes.map(|codes| device.read(&codes).expect("read codes"));
+    assert_eq!(from_f32, from_bf16);
+    let [from_f32, from_bf16] = scales.map(|scales| device.read(&scales).expect("read scales"));
+    assert_eq!(from_f32, from_bf16);
+    let expected: Vec<bf16> = widened
+        .iter()
+        .enumerate()
+        .map(|(i, &value)| bf16::from_f32((value * row[i / columns]) * column[i % columns]))
+        .collect();
+    assert_eq!(device.read(&d_out).expect("read out"), expected);
+}
+
 #[test]
 #[ignore = "cuda-device: requires a CUDA device"]
 fn bf16_swiglu_codes_match_the_f32_quantizer() {

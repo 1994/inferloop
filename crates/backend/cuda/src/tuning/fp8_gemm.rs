@@ -27,7 +27,8 @@ use crate::{
 };
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
-    Buffer, Fp8, Fp8QuantKind, Fp8QuantPlan, GemmLoop, GemmPlan, Kernels, Recording, WeightRef,
+    Bf16, Buffer, Fp8, Fp8QuantKind, Fp8QuantPlan, GemmLoop, GemmPlan, Kernels, Recording,
+    WeightRef,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
@@ -96,6 +97,23 @@ impl Choice {
         match self {
             Self::Native(config) => config.valid(),
             Self::Lt(config) => config.id >= 0 && config.split_k >= 0,
+        }
+    }
+    /// Record a library GEMM whose product goes to BF16 `narrowed`, with `gemm.output` as scratch.
+    /// False means that this choice is not a library algorithm the shape was prepared for.
+    pub(crate) fn record_bf16(
+        self,
+        recording: &Recording<'_>,
+        support: &vendor_fp8::Support,
+        gemm: Gemm<'_>,
+        scales: [Buffer<'_, f32>; 2],
+        narrowed: Buffer<'_, Bf16>,
+    ) -> Result<bool> {
+        match self {
+            Self::Native(_) => Ok(false),
+            Self::Lt(config) => {
+                support.record_config_bf16(recording, config, gemm, scales, narrowed)
+            }
         }
     }
     /// Capture only consumes a verified choice and pre-warmed Lt descriptors. `scales` are the
