@@ -296,6 +296,51 @@ typedef struct DilatedConvArgs {
   infer_u32 dilation;
   infer_u32 encodings;
 } DilatedConvArgs;
+typedef struct DraftAddNormArgs {
+  infer_u32 width;
+  float epsilon;
+} DraftAddNormArgs;
+typedef struct DraftConvArgs {
+  infer_u32 hidden;
+  infer_u32 group_size;
+  infer_u32 groups;
+  infer_u32 block;
+  infer_u32 side;
+  infer_u32 coeff_stride;
+} DraftConvArgs;
+typedef struct DraftRingStoreArgs {
+  infer_u32 heads;
+  infer_u32 head_dim;
+  infer_u32 ring_rows;
+} DraftRingStoreArgs;
+typedef struct DraftBlockAttnArgs {
+  infer_u32 kv_heads;
+  infer_u32 group;
+  infer_u32 head_dim;
+  infer_u32 block;
+  infer_u32 ring_rows;
+  infer_u32 window;
+  infer_u32 causal;
+  infer_u32 base;
+} DraftBlockAttnArgs;
+typedef struct DraftTopPartialArgs {
+  infer_u32 vocab;
+  infer_u32 top_block;
+  infer_u32 top_k;
+  infer_u32 blocks;
+} DraftTopPartialArgs;
+typedef struct DraftTopFinishArgs {
+  infer_u32 merged;
+  infer_u32 top_k;
+} DraftTopFinishArgs;
+typedef struct DraftSelectWalkArgs {
+  infer_u32 rank;
+  infer_u32 top_k;
+  infer_u32 block;
+  infer_u32 anchor;
+  infer_u32 pred_encoding;
+  infer_u32 succ_encoding;
+} DraftSelectWalkArgs;
 typedef struct SampleRow {
   infer_u32 mode;
   infer_u32 candidate;

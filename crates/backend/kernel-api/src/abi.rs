@@ -430,6 +430,58 @@ parameter_blocks! {
         dilation: u32,
         encodings: u32,
     }
+    /// Block-draft residual addition and `RMSNorm` into `state` (stream) and `out` (normed).
+    DraftAddNormArgs {
+        width: u32,
+        epsilon: f32,
+    }
+    /// Block-draft dynamic two-tap grouped convolution over one proposal block.
+    DraftConvArgs {
+        hidden: u32,
+        group_size: u32,
+        groups: u32,
+        block: u32,
+        side: u32,
+        coeff_stride: u32,
+    }
+    /// Stores block-draft keys or values into one sequence's sliding-window ring buffer.
+    DraftRingStoreArgs {
+        heads: u32,
+        head_dim: u32,
+        ring_rows: u32,
+    }
+    /// Block-draft grouped-query attention over a sliding-window BF16 ring buffer.
+    DraftBlockAttnArgs {
+        kv_heads: u32,
+        group: u32,
+        head_dim: u32,
+        block: u32,
+        ring_rows: u32,
+        window: u32,
+        causal: u32,
+        base: u32,
+    }
+    /// First-stage block-wise top-`k` candidate reduction over proposal logits.
+    DraftTopPartialArgs {
+        vocab: u32,
+        top_block: u32,
+        top_k: u32,
+        blocks: u32,
+    }
+    /// Final top-`k` candidate merge across partial block reductions.
+    DraftTopFinishArgs {
+        merged: u32,
+        top_k: u32,
+    }
+    /// Greedy bigram-scored lattice walk selecting one draft block of tokens.
+    DraftSelectWalkArgs {
+        rank: u32,
+        top_k: u32,
+        block: u32,
+        anchor: u32,
+        pred_encoding: u32,
+        succ_encoding: u32,
+    }
     /// One logits row's token decision for the sampling kernel; build it with
     /// [`SampleRow::draw`], [`SampleRow::verify`] or [`SampleRow::skip`].
     ///

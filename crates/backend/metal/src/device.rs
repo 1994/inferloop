@@ -114,6 +114,13 @@ pub enum Pipeline {
     PleEmbed,
     PleGate,
     DilatedConv,
+    DraftAddNorm,
+    DraftConv,
+    DraftRingStore,
+    DraftBlockAttn,
+    DraftTopPartial,
+    DraftTopFinish,
+    DraftSelectWalk,
     /// Appends a chunk's keys and values to a KV pool of this precision.
     KvAppend(KvElement),
     /// Paged attention over a KV pool of this precision.
@@ -216,6 +223,13 @@ impl Pipeline {
         Self::PleEmbed,
         Self::PleGate,
         Self::DilatedConv,
+        Self::DraftAddNorm,
+        Self::DraftConv,
+        Self::DraftRingStore,
+        Self::DraftBlockAttn,
+        Self::DraftTopPartial,
+        Self::DraftTopFinish,
+        Self::DraftSelectWalk,
     ];
     /// Every compiled entry point, in table order.
     fn all() -> impl Iterator<Item = Self> {
@@ -268,9 +282,11 @@ impl Pipeline {
     /// launch shape here rather than falling into a default.
     const fn launch(self) -> (Repeat, Item) {
         match self {
-            Self::Conv | Self::PoolMean | Self::DilatedConv | Self::ShortConv => {
-                (Repeat::Run, Item::Thread)
-            }
+            Self::Conv
+            | Self::PoolMean
+            | Self::DilatedConv
+            | Self::ShortConv
+            | Self::DraftSelectWalk => (Repeat::Run, Item::Thread),
             Self::Delta => (Repeat::Run, Item::Threadgroup),
             Self::AttentionBlock(..) => (Repeat::Block, Item::Threadgroup),
             Self::LinearVectorF32
@@ -295,7 +311,11 @@ impl Pipeline {
             | Self::AttentionGqaWide(_)
             | Self::BidirectionalAttention
             | Self::DepthMix
-            | Self::HeadClip => (Repeat::Row, Item::Threadgroup),
+            | Self::HeadClip
+            | Self::DraftAddNorm
+            | Self::DraftBlockAttn
+            | Self::DraftTopPartial
+            | Self::DraftTopFinish => (Repeat::Row, Item::Threadgroup),
             Self::Embedding
             | Self::Linear
             | Self::LinearPrefill
@@ -320,6 +340,8 @@ impl Pipeline {
             | Self::StreamGateMean
             | Self::StreamScatterAdd
             | Self::PleEmbed
+            | Self::DraftConv
+            | Self::DraftRingStore
             | Self::KvAppend(_) => (Repeat::Row, Item::Thread),
         }
     }
@@ -403,6 +425,13 @@ impl Pipeline {
             Self::PleEmbed => "ple_embed",
             Self::PleGate => "ple_gate",
             Self::DilatedConv => "dilated_conv",
+            Self::DraftAddNorm => "draft_add_norm",
+            Self::DraftConv => "draft_grouped_conv",
+            Self::DraftRingStore => "draft_ring_store",
+            Self::DraftBlockAttn => "draft_block_attention",
+            Self::DraftTopPartial => "draft_top_partial",
+            Self::DraftTopFinish => "draft_top_finish",
+            Self::DraftSelectWalk => "draft_select_walk",
             Self::Embedding => "embedding",
             Self::Linear => "linear",
             Self::LinearVectorF32 => "linear_vector_f32",

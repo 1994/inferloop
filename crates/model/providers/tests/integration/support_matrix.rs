@@ -89,6 +89,12 @@ const COVERAGE: &[Covered] = &[
     ),
     covered(
         AdapterKind::Mlx,
+        "qwen3",
+        "tests/integration/model_family.rs",
+        "mlx_layouts_rename_restore_norms_and_locate_stacked_experts",
+    ),
+    covered(
+        AdapterKind::Mlx,
         "qwen3_5",
         "tests/integration/model_family.rs",
         "mlx_layouts_rename_restore_norms_and_locate_stacked_experts",
