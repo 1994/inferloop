@@ -364,12 +364,19 @@ async fn run_extend(
     request_id: RequestId,
     snapshot: &ConversationSnapshot,
 ) -> Result<()> {
+    let cancel_flag = ctx.cancel_flag(request_id);
+    if cancel_flag.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let (tokens, media) = encode_turn_inputs(
         &ctx.assets,
         ctx.media.as_deref().map(MediaIngest::assets),
         snapshot,
         true,
     )?;
+    if cancel_flag.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let req = CanonicalRequest {
         id: request_id,
         model: ctx.handle.served().model,
@@ -386,10 +393,23 @@ async fn run_extend(
         extensions: BTreeMap::new(),
     };
     let mut stream = ctx.handle.submit(req).await?;
+    if cancel_flag.load(Ordering::Acquire) {
+        let _ = ctx.handle.cancel(request_id).await;
+    }
     while let Some(item) = stream.recv().await {
         let _ = item?;
     }
     Ok(())
+}
+
+async fn emit_cancelled(ctx: &SessionRunner, request_id: RequestId) {
+    let _ = ctx
+        .event_tx
+        .send(EngineEvent::TurnFinished {
+            request_id,
+            reason: FinishReason::Cancelled,
+        })
+        .await;
 }
 
 async fn run_generate(
@@ -400,12 +420,20 @@ async fn run_generate(
     generation: &GenerationOptions,
 ) -> Result<()> {
     let cancel_flag = ctx.cancel_flag(request_id);
+    if cancel_flag.load(Ordering::Acquire) {
+        emit_cancelled(ctx, request_id).await;
+        return Ok(());
+    }
     let (tokens, media) = encode_turn_inputs(
         &ctx.assets,
         ctx.media.as_deref().map(MediaIngest::assets),
         snapshot,
         false,
     )?;
+    if cancel_flag.load(Ordering::Acquire) {
+        emit_cancelled(ctx, request_id).await;
+        return Ok(());
+    }
     let top_k = generation
         .top_k
         .map(|k| usize::try_from(k).map_err(|_| Error::invalid("top_k exceeds usize")))
@@ -436,6 +464,9 @@ async fn run_generate(
         extensions: BTreeMap::new(),
     };
     let mut stream = ctx.handle.submit(req).await?;
+    if cancel_flag.load(Ordering::Acquire) {
+        let _ = ctx.handle.cancel(request_id).await;
+    }
     let (token_tx, token_rx) = mpsc::channel::<u32>(TOKEN_PIPE_CAPACITY);
     let (speech_done_tx, speech_done_rx) = oneshot::channel::<Result<()>>();
     ctx.speech_tx
