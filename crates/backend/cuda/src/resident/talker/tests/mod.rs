@@ -117,6 +117,7 @@ fn cuda_hf_tiny_talker_greedy_parity() -> Result<()> {
 #[test]
 #[ignore = "requires CUDA device and real 30B talker checkpoint"]
 fn cuda_real_30b_talker_latency_and_vocoder_sanity() -> Result<()> {
+    const FRAMES: u32 = 16;
     let talker_dir = Path::new("/home/r/models/Qwen3-Omni-30B-A3B-Instruct-NVFP4/talker");
     let device = CudaDevice::new(0)?;
     let talker = CudaTalker::from_safetensors_dir(device, talker_dir, "")?;
@@ -143,7 +144,6 @@ fn cuda_real_30b_talker_latency_and_vocoder_sanity() -> Result<()> {
                 false,
             )?;
         }
-        const FRAMES: u32 = 16;
         let frames = usize::try_from(FRAMES).unwrap();
         let t0 = Instant::now();
         let mut all_codes = Vec::with_capacity(frames * g);
