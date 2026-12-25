@@ -17,7 +17,7 @@ use std::result::Result as StdResult;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
@@ -25,12 +25,19 @@ use tracing::{debug, info, warn};
 const MAX_WS_MESSAGE_KIB: usize = 256;
 const KIBIBYTE: usize = 1024;
 const MAX_WS_MESSAGE_BYTES: usize = MAX_WS_MESSAGE_KIB * KIBIBYTE;
-/// Bounded per-session outbound WebSocket frame queue before slow-reader backpressure trips.
+/// Bounded per-session outbound WebSocket queue (leaves headroom for control events above credits).
 const OUTBOUND_QUEUE_CAPACITY: usize = 64;
+/// Maximum in-flight engine-produced outbound frames per session before backpressuring `engine_rx`.
+const ENGINE_OUTBOUND_CREDITS: usize = 32;
 /// Maximum time allowed for flushing queued outbound messages on clean disconnect.
 const WRITER_FLUSH_TIMEOUT_MS: u64 = 2_000;
 /// Route path mounted for full-duplex omni voice sessions.
 const OMNI_SESSIONS_PATH: &str = "/v1/omni/sessions";
+
+struct OutboundMessage {
+    msg: Message,
+    credit: Option<OwnedSemaphorePermit>,
+}
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -123,8 +130,8 @@ async fn run_session(
         }
     };
     let (ws_tx, ws_rx) = socket.split();
-    let (outbound_tx, outbound_rx) = mpsc::channel::<Message>(OUTBOUND_QUEUE_CAPACITY);
-    let (abort_tx, abort_rx) = oneshot::channel::<()>();
+    let (outbound_tx, outbound_rx) = mpsc::channel::<OutboundMessage>(OUTBOUND_QUEUE_CAPACITY);
+    let engine_credits = Arc::new(Semaphore::new(ENGINE_OUTBOUND_CREDITS));
 
     let mut runner = SessionDriver {
         session_id,
@@ -134,11 +141,16 @@ async fn run_session(
         pcm_in: Vec::new(),
         wire_out: Vec::new(),
         outbound_tx,
+        engine_credits,
     };
     if let Some(msg) = serialize_event(&ready)
-        && runner.outbound_tx.try_send(msg).is_err()
+        && runner
+            .outbound_tx
+            .try_send(OutboundMessage { msg, credit: None })
+            .is_err()
     {
         let _ = runner.session.on_disconnect(&mut runner.engine);
+        drop(runner);
         return;
     }
 
@@ -147,13 +159,10 @@ async fn run_session(
         if let Err(err) = runner.session.on_disconnect(&mut runner.engine) {
             warn!(session = %session_id, error = %err, "error cancelling session work on disconnect");
         }
-        if matches!(close_reason, CloseReason::Backpressure) {
-            let _ = abort_tx.send(());
-        }
         drop(runner);
         info!(session = %session_id, reason = close_reason.as_str(), "omni session closed");
     };
-    let writer = run_writer(ws_tx, outbound_rx, abort_rx);
+    let writer = run_writer(ws_tx, outbound_rx);
     tokio::join!(driver, writer);
 }
 
@@ -162,7 +171,7 @@ enum CloseReason {
     ClientClosed,
     ReadError,
     EngineClosed,
-    Backpressure,
+    WriterClosed,
     SessionError,
 }
 
@@ -172,7 +181,7 @@ impl CloseReason {
             Self::ClientClosed => "client_closed",
             Self::ReadError => "read_error",
             Self::EngineClosed => "engine_closed",
-            Self::Backpressure => "backpressure",
+            Self::WriterClosed => "writer_closed",
             Self::SessionError => "session_error",
         }
     }
@@ -185,7 +194,17 @@ struct SessionDriver {
     effects: SessionEffects,
     pcm_in: Vec<i16>,
     wire_out: Vec<u8>,
-    outbound_tx: mpsc::Sender<Message>,
+    outbound_tx: mpsc::Sender<OutboundMessage>,
+    engine_credits: Arc<Semaphore>,
+}
+
+async fn recv_engine_with_credit(
+    credits: &Arc<Semaphore>,
+    engine_rx: &mut mpsc::Receiver<EngineEvent>,
+) -> Option<(OwnedSemaphorePermit, EngineEvent)> {
+    let permit = Arc::clone(credits).acquire_owned().await.ok()?;
+    let event = engine_rx.recv().await?;
+    Some((permit, event))
 }
 
 impl SessionDriver {
@@ -200,7 +219,7 @@ impl SessionDriver {
                 incoming = ws_rx.next() => {
                     match incoming {
                         Some(Ok(msg)) => {
-                            if let Some(reason) = self.handle_ws_message(msg) {
+                            if let Some(reason) = self.handle_ws_message(msg).await {
                                 return reason;
                             }
                         }
@@ -211,23 +230,23 @@ impl SessionDriver {
                         None => return CloseReason::ClientClosed,
                     }
                 }
-                engine_ev = engine_rx.recv() => {
-                    let Some(ev) = engine_ev else {
+                next_engine = recv_engine_with_credit(&self.engine_credits, &mut engine_rx) => {
+                    let Some((permit, ev)) = next_engine else {
                         return CloseReason::EngineClosed;
                     };
                     if let Err(err) = self.session.on_engine_event(ev, &mut self.engine, &mut self.effects) {
                         warn!(session = %self.session_id, error = %err, "engine event handling failed");
                         return CloseReason::SessionError;
                     }
-                    if !self.enqueue_effects() {
-                        return CloseReason::Backpressure;
+                    if !self.enqueue_effects(Some(permit)).await {
+                        return CloseReason::WriterClosed;
                     }
                 }
             }
         }
     }
 
-    fn handle_ws_message(&mut self, msg: Message) -> Option<CloseReason> {
+    async fn handle_ws_message(&mut self, msg: Message) -> Option<CloseReason> {
         match msg {
             Message::Binary(bytes) => {
                 if let Err(err) = decode_pcm16_le_into(&bytes, &mut self.pcm_in) {
@@ -240,7 +259,7 @@ impl SessionDriver {
                     warn!(session = %self.session_id, error = %err, "audio handling failed");
                     return Some(CloseReason::SessionError);
                 }
-                (!self.enqueue_effects()).then_some(CloseReason::Backpressure)
+                (!self.enqueue_effects(None).await).then_some(CloseReason::WriterClosed)
             }
             Message::Text(text) => {
                 match serde_json::from_str::<ClientEvent>(text.as_str()) {
@@ -260,33 +279,42 @@ impl SessionDriver {
                             .push(protocol_error(Error::invalid(err.to_string())));
                     }
                 }
-                (!self.enqueue_effects()).then_some(CloseReason::Backpressure)
+                (!self.enqueue_effects(None).await).then_some(CloseReason::WriterClosed)
             }
-            Message::Ping(payload) => (self.outbound_tx.try_send(Message::Pong(payload)).is_err())
-                .then_some(CloseReason::Backpressure),
+            Message::Ping(payload) => (self
+                .outbound_tx
+                .send(OutboundMessage {
+                    msg: Message::Pong(payload),
+                    credit: None,
+                })
+                .await
+                .is_err())
+            .then_some(CloseReason::WriterClosed),
             Message::Pong(_) => None,
             Message::Close(_) => Some(CloseReason::ClientClosed),
         }
     }
 
-    fn enqueue_effects(&mut self) -> bool {
+    async fn enqueue_effects(&mut self, mut engine_credit: Option<OwnedSemaphorePermit>) -> bool {
         for event in &self.effects.events {
             let Some(msg) = serialize_event(event) else {
                 return false;
             };
-            if self.outbound_tx.try_send(msg).is_err() {
-                warn!(session = %self.session_id, "outbound event queue saturated; disconnecting slow reader");
+            let item = OutboundMessage {
+                msg,
+                credit: engine_credit.take(),
+            };
+            if self.outbound_tx.send(item).await.is_err() {
                 return false;
             }
         }
         for frame in &self.effects.audio {
             frame.encode_into(&mut self.wire_out);
-            if self
-                .outbound_tx
-                .try_send(Message::binary(self.wire_out.clone()))
-                .is_err()
-            {
-                warn!(session = %self.session_id, "outbound audio queue saturated; disconnecting slow reader");
+            let item = OutboundMessage {
+                msg: Message::binary(self.wire_out.clone()),
+                credit: engine_credit.take(),
+            };
+            if self.outbound_tx.send(item).await.is_err() {
                 return false;
             }
         }
@@ -307,24 +335,19 @@ fn protocol_error(err: Error) -> ServerEvent {
 
 async fn run_writer(
     mut ws_tx: SplitSink<WebSocket, Message>,
-    mut outbound_rx: mpsc::Receiver<Message>,
-    mut abort_rx: oneshot::Receiver<()>,
+    mut outbound_rx: mpsc::Receiver<OutboundMessage>,
 ) {
-    let aborted = loop {
-        tokio::select! {
-            biased;
-            _ = &mut abort_rx => break true,
-            next = outbound_rx.recv() => {
-                let Some(msg) = next else {
-                    break false;
-                };
-                if ws_tx.send(msg).await.is_err() {
-                    break true;
-                }
-            }
+    let mut failed = false;
+    while let Some(item) = outbound_rx.recv().await {
+        let send_res = ws_tx.send(item.msg).await;
+        // Release the engine outbound credit only after the frame is handed to the transport.
+        drop(item.credit);
+        if send_res.is_err() {
+            failed = true;
+            break;
         }
-    };
-    if !aborted {
+    }
+    if !failed {
         let _ = timeout(
             Duration::from_millis(WRITER_FLUSH_TIMEOUT_MS),
             ws_tx.close(),

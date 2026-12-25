@@ -12,6 +12,7 @@ use metal::{Buffer, ComputeCommandEncoderRef, MTLSize};
 use objc::rc::autoreleasepool;
 use std::ffi::c_void;
 use std::mem::take;
+use std::path::Path;
 use std::time::Instant;
 
 /// Default maximum chunk length (in codec frames) supported by reusable scratch buffers.
@@ -207,6 +208,16 @@ const fn conv_hist_elems(c: &ConvWeight) -> usize {
 }
 
 impl MetalVocoder {
+    /// Open the default Metal device and load a streaming vocoder directly from a safetensors directory.
+    ///
+    /// # Errors
+    /// Returns an error if device opening, config parsing, safetensors reading, or upload fails.
+    pub fn open_dir(dir: &Path) -> Result<Self> {
+        let device = MetalDevice::open()?;
+        let (config, weights) = super::load_safetensors_dir(dir)?;
+        Self::load(device, config, &weights)
+    }
+
     /// Load vocoder weights onto `device` from an in-memory safetensors map.
     ///
     /// # Errors

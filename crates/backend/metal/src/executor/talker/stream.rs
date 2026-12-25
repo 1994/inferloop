@@ -171,6 +171,15 @@ pub struct MetalTalker {
 }
 
 impl MetalTalker {
+    /// Open the default Metal device and load a speech decoder directly from a safetensors directory.
+    ///
+    /// # Errors
+    /// Returns an error if device opening, config parsing, safetensors reading, or upload fails.
+    pub fn open_dir(dir: &Path, prefix: &str) -> Result<Self> {
+        let device = MetalDevice::open()?;
+        Self::from_safetensors_dir(device, dir, prefix)
+    }
+
     /// Load from a component directory containing `config.json` and safetensors shards.
     ///
     /// # Errors

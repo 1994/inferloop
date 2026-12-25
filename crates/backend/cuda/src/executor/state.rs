@@ -12,15 +12,6 @@ use infer_ir::{FinishedState, OutputReadout};
 use std::collections::BTreeSet;
 use std::path::Path;
 
-/// Which program a reservation is about to take.
-#[derive(Debug, Clone, Copy)]
-pub(super) enum ReservedProgram {
-    /// A free slot's resident program where the pool admits the request, else a private one.
-    Resident,
-    /// Always a private one, holding `media` more bytes for its embeddings.
-    Private { media: u64 },
-}
-
 /// Pipelined headroom multiplier for host-only encoder state slots so an incoming batch's
 /// reservations do not collide with the previous batch's asynchronous releases.
 const ENCODER_STATE_HEADROOM_FACTOR: usize = 2;
@@ -120,23 +111,33 @@ impl CudaExecutor {
         !self.home_eligible(capacity, readout, allow_speculation)
     }
 
+    /// Whether a resident slot pool is incompatible with an incoming reservation.
+    pub(super) const fn pool_incompatible_for_reservation(
+        allow_home: bool,
+        compact_readout: bool,
+        pool_admits: bool,
+    ) -> bool {
+        !allow_home || !compact_readout || !pool_admits
+    }
+
     /// Release a prewarmed pool only when no live sequence relies on it, the request
     /// cannot use it, and ordinary cache reclamation cannot satisfy the quote.
     pub(super) fn prepare_reservation_for(
         &mut self,
         capacity: usize,
         readout: OutputReadout,
-        program: ReservedProgram,
+        allow_home: bool,
+        media_bytes: u64,
     ) -> Result<()> {
-        let (resident, media) = match program {
-            ReservedProgram::Resident => (super::is_compact_readout(readout), 0),
-            ReservedProgram::Private { media } => (false, media),
-        };
         let Some(pool) = &self.slots else {
             return Ok(());
         };
         if !self.states.is_empty()
-            || (resident && pool.admits(capacity))
+            || !Self::pool_incompatible_for_reservation(
+                allow_home,
+                super::is_compact_readout(readout),
+                pool.admits(capacity),
+            )
             || pool.free_slots() != pool.width()
             || !self.drafter.idle()
         {
@@ -144,7 +145,7 @@ impl CudaExecutor {
         }
         let needed = self
             .reservation_budget(capacity, readout, true)?
-            .checked_add(media)
+            .checked_add(media_bytes)
             .ok_or_else(|| Error::invalid("media reservation footprint overflow"))?;
         let scratch = self.loaded.pending_prompt_scratch_bytes(true)?;
         let reclaimable = self
@@ -257,12 +258,7 @@ impl CudaExecutor {
             self.resolve_request_pool(id, capacity, readout)?;
         }
         let media_bytes = self.media_footprint(media)?;
-        let program = if allow_home {
-            ReservedProgram::Resident
-        } else {
-            ReservedProgram::Private { media: media_bytes }
-        };
-        self.prepare_reservation_for(capacity, readout, program)?;
+        self.prepare_reservation_for(capacity, readout, allow_home, media_bytes)?;
         if allow_home && self.reserve_home(id, capacity, readout, allow_speculation)? {
             return Ok(());
         }
