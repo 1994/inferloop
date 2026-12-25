@@ -12,8 +12,9 @@ use std::slice;
 fn packed_rows_return_what_each_source_names() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let runtime = device.runtime();
-    let first = runtime.upload((0..8_u8).map(f32::from).collect())?;
-    let second = runtime.upload((8..16_u8).map(f32::from).collect())?;
+    let [low, high] = [0..8_u8, 8..16].map(|range| range.map(f32::from).collect::<Vec<_>>());
+    let first = runtime.upload(low.clone())?;
+    let second = runtime.upload(high.clone())?;
     let row = |memory, index: usize| Some(ReadbackSource::slice(memory, 2 * index, 2));
     let all: Vec<_> = (0..4)
         .flat_map(|i| [row(&first, i), row(&second, i)])
@@ -35,14 +36,9 @@ fn packed_rows_return_what_each_source_names() -> Result<()> {
             .iter()
             .map(|source| {
                 source.as_ref().map_or_else(Vec::new, |source| {
-                    let base = if source.source.identity() == first.identity() {
-                        0
-                    } else {
-                        8
-                    };
-                    (0..2_usize)
-                        .map(|offset| (base + source.skip + offset) as f32)
-                        .collect()
+                    let second = source.source.identity() != first.identity();
+                    let values = if second { &high } else { &low };
+                    values[source.skip..source.skip + source.len].to_vec()
                 })
             })
             .collect();
