@@ -1,6 +1,7 @@
 use super::{
     CudaExecutor,
     prefix::{Refusal, Restore},
+    state::ReservedProgram,
 };
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::resident::slot_batch::SlotPool;
@@ -14,7 +15,7 @@ impl CudaExecutor {
         capacity: usize,
         readout: OutputReadout,
     ) -> Result<()> {
-        self.prepare_reservation_for(capacity, readout)
+        self.prepare_reservation_for(capacity, readout, ReservedProgram::Resident)
     }
 
     pub(super) fn prepare_state_reservation_for_media(
@@ -25,7 +26,7 @@ impl CudaExecutor {
         if self.loaded.is_encoder() {
             return Ok(());
         }
-        self.prepare_reservation_for(capacity, readout)
+        self.prepare_reservation_for(capacity, readout, ReservedProgram::Private { media: 0 })
     }
 
     pub(super) fn state_reservation_bytes_for(

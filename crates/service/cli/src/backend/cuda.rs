@@ -339,17 +339,7 @@ fn resident_backend(
         super::PoolCapture::OnDemand => backend,
     };
     let profile = backend.execution_profile();
-    // Automatic concurrency can have a complete funded quote pending the first
-    // request's actual length. No worker width is reported until capture succeeds.
-    let funded_pending = profile
-        .concurrency
-        .as_ref()
-        .is_some_and(|limit| limit.selected > 1);
-    if require_pool
-        && profile.pooled_prefill_width.is_none()
-        && !backend.serves_privately()
-        && !funded_pending
-    {
+    if require_pool && profile.pooled_prefill_width.is_none() && !backend.starts_without_pool() {
         return Err(Error::new(
             ErrorCode::Capacity,
             "automatic fast execution could not fund a complete pooled serving plan",

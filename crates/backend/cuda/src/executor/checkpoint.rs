@@ -353,12 +353,22 @@ impl CudaExecutor {
             .get_mut(&id)
             .ok_or_else(|| Error::invariant("restored CUDA sequence missing"))?;
         let covered = saved.history.len();
+        let draft_covered = covered.saturating_sub(MTP_KV_OFFSET);
         if let Some(snap) = &target_snap {
             if let Some(slot) = sequence.home {
                 let pool = self
                     .slots
                     .as_mut()
                     .ok_or_else(|| Error::invariant("slot pool missing during restore"))?;
+                // Admission leased one page; the restored rows need all of theirs.
+                if !pool.grow(slot, covered, &device)?
+                    || !self.drafter.grow_pages(slot, draft_covered, &device)?
+                {
+                    return Err(Error::new(
+                        ErrorCode::Capacity,
+                        "slot pages for a restored checkpoint are exhausted",
+                    ));
+                }
                 snap.bind_slot(
                     &device,
                     pool,
@@ -374,7 +384,6 @@ impl CudaExecutor {
         }
         if let (Some(spec), Some(staged_draft)) = (&mut sequence.speculation, draft) {
             if let Some(snap) = &draft_snap {
-                let draft_covered = covered.saturating_sub(MTP_KV_OFFSET);
                 if let (Some(slot), Some(pool)) = (sequence.home, self.drafter.pool_mut()) {
                     snap.bind_slot(
                         &device,
@@ -451,7 +460,14 @@ impl CudaExecutor {
             self.release(id)?;
         }
         for entry in staged {
+            let id = entry.id;
             if let Err(error) = self.apply_staged_sequence(entry) {
+                if self.states.contains_key(&id)
+                    && let Err(release) = self.release(id)
+                {
+                    tracing::warn!(target: "infer::executor", %release,
+                        "a sequence whose restore failed was not released");
+                }
                 let _ = self.loaded.device().drain();
                 if error.code == ErrorCode::Backend {
                     self.fatal = Some(error.clone());

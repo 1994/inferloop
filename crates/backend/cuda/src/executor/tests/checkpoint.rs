@@ -407,6 +407,9 @@ mod gpu {
     #[ignore = "cuda-model: requires CUDA device and an MTP INFER_TEST_MODEL"]
     fn pooled_mtp_checkpoint_after_decode_resumes_identically() -> Result<()> {
         const POOLED_STEPS: usize = 3;
+        // Several KV pages: a restored slot must lease all of them, not only its first.
+        const LONG_PROMPT: usize = 100;
+        const LONG_CAPACITY: usize = 192;
         let mut backend = backend_with_depth(2)?;
         let program = backend.compile(ProgramId::ONE)?;
         let mut cursors = Vec::with_capacity(2);
@@ -416,7 +419,7 @@ mod gpu {
             backend.reserve_state(
                 state,
                 StateReservation {
-                    capacity_tokens: CAPACITY,
+                    capacity_tokens: LONG_CAPACITY,
                     readout: OutputReadout::Logits,
                     session: None,
                     media: None,
@@ -426,6 +429,8 @@ mod gpu {
             let prompt = TokenBuffer::from(
                 PROMPT
                     .iter()
+                    .cycle()
+                    .take(LONG_PROMPT)
                     .map(|t| t + u32::try_from(index).unwrap_or(0))
                     .collect::<Vec<_>>(),
             );
@@ -441,7 +446,7 @@ mod gpu {
                     request,
                     state,
                     tokens: ExecutionInput::Prefill {
-                        span: prompt.span(0..PROMPT.len())?,
+                        span: prompt.span(0..LONG_PROMPT)?,
                         readout: OutputReadout::Logits,
                     },
                     sampling: Some(Sampling::default()),
@@ -453,7 +458,7 @@ mod gpu {
                 request,
                 state,
                 token: argmax(&logits),
-                position: PROMPT.len(),
+                position: LONG_PROMPT,
                 generated: 1,
             });
         }

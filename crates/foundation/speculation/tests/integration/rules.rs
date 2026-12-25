@@ -128,4 +128,9 @@ fn only_a_plan_of_one_sequence_is_complete_without_a_pool() {
     assert!(separate.completes_privately(1, None) && separate.completes_privately(4, Some(1)));
     assert!(!separate.completes_privately(4, None) && !separate.completes_privately(4, Some(2)));
     assert!(!pooled.completes_privately(1, Some(1)));
+    assert_eq!(
+        [1, 2, 8].map(|states| separate.minimum_pool_width(states)),
+        [1, 2, 2]
+    );
+    assert_eq!(pooled.minimum_pool_width(8), 1);
 }

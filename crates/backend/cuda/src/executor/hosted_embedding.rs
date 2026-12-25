@@ -74,6 +74,6 @@ fn funded_slots(
         loaded.model().max_sequence,
         maximum_states.min(MAX_POOL_SLOTS),
     );
-    let plan = widest_funded(loaded, slots, envelope, 0)?;
+    let plan = widest_funded(loaded, Drafter::pooling_of(loaded), slots, envelope, 0)?;
     Ok(plan.map_or(0, |plan| plan.quote.width))
 }

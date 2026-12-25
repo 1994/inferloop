@@ -12,6 +12,15 @@ use infer_ir::{FinishedState, OutputReadout};
 use std::collections::BTreeSet;
 use std::path::Path;
 
+/// Which program a reservation is about to take.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ReservedProgram {
+    /// A free slot's resident program where the pool admits the request, else a private one.
+    Resident,
+    /// Always a private one, holding `media` more bytes for its embeddings.
+    Private { media: u64 },
+}
+
 /// Pipelined headroom multiplier for host-only encoder state slots so an incoming batch's
 /// reservations do not collide with the previous batch's asynchronous releases.
 const ENCODER_STATE_HEADROOM_FACTOR: usize = 2;
@@ -117,18 +126,26 @@ impl CudaExecutor {
         &mut self,
         capacity: usize,
         readout: OutputReadout,
+        program: ReservedProgram,
     ) -> Result<()> {
+        let (resident, media) = match program {
+            ReservedProgram::Resident => (super::is_compact_readout(readout), 0),
+            ReservedProgram::Private { media } => (false, media),
+        };
         let Some(pool) = &self.slots else {
             return Ok(());
         };
         if !self.states.is_empty()
-            || (super::is_compact_readout(readout) && pool.admits(capacity))
+            || (resident && pool.admits(capacity))
             || pool.free_slots() != pool.width()
             || !self.drafter.idle()
         {
             return Ok(());
         }
-        let needed = self.reservation_budget(capacity, readout, true)?;
+        let needed = self
+            .reservation_budget(capacity, readout, true)?
+            .checked_add(media)
+            .ok_or_else(|| Error::invalid("media reservation footprint overflow"))?;
         let scratch = self.loaded.pending_prompt_scratch_bytes(true)?;
         let reclaimable = self
             .pool
@@ -239,13 +256,18 @@ impl CudaExecutor {
         if allow_home {
             self.resolve_request_pool(id, capacity, readout)?;
         }
-        self.prepare_reservation_for(capacity, readout)?;
+        let media_bytes = self.media_footprint(media)?;
+        let program = if allow_home {
+            ReservedProgram::Resident
+        } else {
+            ReservedProgram::Private { media: media_bytes }
+        };
+        self.prepare_reservation_for(capacity, readout, program)?;
         if allow_home && self.reserve_home(id, capacity, readout, allow_speculation)? {
             return Ok(());
         }
         let private_verification =
             !allow_home || self.private_verification_for(capacity, readout, allow_speculation);
-        let media_bytes = self.media_footprint(media)?;
         let budget = self
             .reservation_budget(capacity, readout, private_verification)?
             .checked_add(media_bytes)

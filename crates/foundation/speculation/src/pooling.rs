@@ -10,6 +10,9 @@ pub enum DraftPooling {
     Pooled,
 }
 
+/// Fewest sequences a slot pool shared by several of them must hold.
+const SHARED_POOL_WIDTH: usize = 2;
+
 impl DraftPooling {
     /// The estimated useful concurrency that limits the slot pool's width. A pooled proposal
     /// sizes its pool by memory alone, so the estimate bounds nothing and is not reported.
@@ -26,6 +29,16 @@ impl DraftPooling {
     #[must_use]
     pub const fn requires_pool(self) -> bool {
         matches!(self, Self::Pooled)
+    }
+
+    /// The narrowest pool worth funding for at most `states` resident sequences. A pool of one
+    /// slot would silently serialize sequences that each have a private program otherwise.
+    #[must_use]
+    pub const fn minimum_pool_width(self, states: usize) -> usize {
+        match self {
+            Self::Separate if states > 1 => SHARED_POOL_WIDTH,
+            Self::Separate | Self::Pooled => 1,
+        }
     }
 
     /// Whether a plan of at most `states` resident sequences is complete without a slot pool. A

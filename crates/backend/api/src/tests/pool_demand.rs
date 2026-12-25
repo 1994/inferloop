@@ -12,7 +12,7 @@ fn demand(tokens: usize, live: LiveStates, pool: Option<PoolFacts>) -> PoolDeman
         state: id(1),
         tokens,
         page_tokens: PAGE,
-        requires_pool: false,
+        eager: false,
         live,
         pool,
         idle: true,
@@ -66,7 +66,7 @@ fn incompatible_private_states_keep_their_programs() {
 fn a_separate_draft_funds_the_pool_for_its_first_request() {
     let mut retry = None;
     let mut first = demand(100, LiveStates::Empty, None);
-    first.requires_pool = true;
+    first.eager = true;
     assert_eq!(
         decide_pool(&first, &mut retry),
         PoolAction::Fund { demand: 100 }

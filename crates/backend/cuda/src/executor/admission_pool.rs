@@ -248,7 +248,8 @@ impl CudaExecutor {
             state,
             tokens,
             page_tokens: KV_BLOCK_TOKENS,
-            requires_pool: self.draft_pooling().requires_pool(),
+            eager: self.draft_pooling().requires_pool()
+                || self.serves_privately() && self.pool_failure_reason.is_none(),
             live,
             pool: self.slots.as_ref().map(|pool| PoolFacts {
                 capacity: pool.capacity(),

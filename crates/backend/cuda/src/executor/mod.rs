@@ -279,6 +279,13 @@ impl CudaExecutor {
                 .completes_privately(self.maximum_states, self.roofline_bound)
     }
 
+    /// Whether serving may start before a slot pool is captured: see [`Self::serves_privately`],
+    /// or a funded pool waits for the first request.
+    #[must_use]
+    pub const fn starts_without_pool(&self) -> bool {
+        self.serves_privately() || self.slots.is_none() && self.pool_quote.is_some()
+    }
+
     /// Whether the engine may hand over a prompt chunk that runs through its prefix boundary.
     ///
     /// Positional state keeps the rows before the boundary. With a block draft the prompt graph

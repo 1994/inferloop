@@ -319,6 +319,7 @@ pub(super) struct PoolPlan {
 /// The widest pool of at most `maximum` slots of `capacity` tokens that `envelope` funds.
 pub(super) fn widest_funded(
     loaded: &LoadedModel,
+    pooling: DraftPooling,
     (capacity, maximum): (usize, usize),
     envelope: u64,
     request_tokens: usize,
@@ -333,7 +334,8 @@ pub(super) fn widest_funded(
     let ladder = move |width: &usize| {
         *width == maximum || *width < POOL_WIDTH_STEP || width.is_multiple_of(POOL_WIDTH_STEP)
     };
-    for width in (1..=maximum).rev().filter(ladder) {
+    let minimum = pooling.minimum_pool_width(maximum);
+    for width in (minimum..=maximum).rev().filter(ladder) {
         let mut prompt_width = configured;
         loop {
             if let Some(quote) = loaded.funded_pooled_serving(
@@ -972,7 +974,13 @@ impl CudaExecutor {
         envelope: u64,
         request_tokens: usize,
     ) -> Result<Option<PoolPlan>> {
-        widest_funded(&self.loaded, (capacity, maximum), envelope, request_tokens)
+        widest_funded(
+            &self.loaded,
+            self.draft_pooling(),
+            (capacity, maximum),
+            envelope,
+            request_tokens,
+        )
     }
 
     /// Capture each slot's resident target and draft programs. A slot without them still
@@ -1228,7 +1236,8 @@ impl CudaExecutor {
             ErrorCode::Capacity,
             "could not construct pooled CUDA storage",
         );
-        for width in (1..=maximum).rev() {
+        let minimum = self.draft_pooling().minimum_pool_width(maximum);
+        for width in (minimum..=maximum).rev() {
             loop {
                 match self.loaded.slot_pool(width, capacity, Some(kv_tokens)) {
                     Ok(pool) => return Ok(pool),
@@ -1730,9 +1739,13 @@ fn can_self_draft(
         })
 }
 
-/// Physical KV positions a pool of `width` slots of `capacity` tokens shares.
-const fn paged_tokens(width: usize, capacity: usize) -> usize {
-    width * capacity
+/// Whole contexts a pool may page however few slots it has: pages no slot holds keep the
+/// prefixes of earlier requests, which one client returning to several conversations needs too.
+const CACHED_CONTEXTS: usize = 8;
+
+/// Most KV positions a pool of `width` slots of `capacity` tokens shares, memory permitting.
+fn paged_tokens(width: usize, capacity: usize) -> usize {
+    width.max(CACHED_CONTEXTS) * capacity
 }
 
 fn bind_new_slots(
