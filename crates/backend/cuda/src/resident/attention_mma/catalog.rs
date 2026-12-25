@@ -30,13 +30,6 @@ pub const SMEM_D256_BYTES: u32 = 65_536;
 /// Exact `PrefillFp8Traits::SharedStoragePaged` sizes verified in `flashinfer_prefill.cu`.
 pub const SMEM_FP8_D128_BYTES: u32 = 19_712;
 pub const SMEM_FP8_D256_BYTES: u32 = 38_400;
-/// Shared memory bytes for Hopper `sm_90a` FA3 BF16 kernels (`2`-stage `64x64` chunks).
-pub const FA3_BF16_SMEM_D64: u32 = 40_960;
-pub const FA3_BF16_SMEM_D128: u32 = 81_920;
-pub const FA3_BF16_SMEM_D256: u32 = 163_840;
-/// Shared memory bytes for Hopper `sm_90a` FA3 FP8 kernels (`2`-stage + `4 KB` `P` tile).
-pub const FA3_FP8_SMEM_D128: u32 = 45_056;
-pub const FA3_FP8_SMEM_D256: u32 = 86_016;
 /// Shared memory bytes for Hopper `sm_90a` CUTLASS FMHA `2`-warpgroup cooperative kernels.
 pub const CUTLASS_SMEM_64_64: u32 = 49_152;
 pub const CUTLASS_SMEM_128_128: u32 = 98_304;

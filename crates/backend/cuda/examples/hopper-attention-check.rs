@@ -1,38 +1,33 @@
 //! Standalone Hopper `sm_90a` FA3 and CUTLASS FMHA verification & AB-BA benchmark.
 //!
-//! Verifies all 13 specialized `sm_90a` paged attention kernels against an independent F64 scalar
-//! reference (including shuffled page tables, GQA, causal masking, sliding window, GPU-resident
-//! `used`, and base-e `logsumexp`), then runs paired CUDA-Graph AB-BA timings against `FlashInfer`
+//! Verifies every `sm_90a` paged attention kernel against an independent F64 scalar reference
+//! (shuffled page tables, GQA, causal masking with and without a sliding window, GPU-resident
+//! `used`, launches sized for more rows than are in use, and base-e `logsumexp`), then runs paired CUDA-Graph AB-BA timings against `FlashInfer`
 //! FA2 across `history = [0, 8192, 32768]`.
 
 #[cfg(cuda_backend)]
 mod bench {
     use infer_core::{Error, Result};
     use infer_cuda_kernels::aot::runtime::{
-        Allocation, Argument, Device, Function, LaunchSpec, Module, Samples, Timing, bf16,
-        cutlass_fmha_sm90a_image, f8e4m3fn, flashinfer_fa3_sm90a_image, flashinfer_prefill_image,
+        Allocation, Argument, Attribute, Device, Function, LaunchSpec, Module, Samples, Timing,
+        bf16, cutlass_fmha_sm90a_image, encode_tensor_map, f8e4m3fn, flashinfer_fa3_sm90a_image,
+        flashinfer_prefill_image,
     };
     use infer_cuda_kernels::contract::Owner;
     use infer_cuda_kernels::contract::catalog::{
         ATTENTION_PREFILL_CUTLASS_FMHA_SM90A, ATTENTION_PREFILL_FA3_BF16,
     };
+    use infer_cuda_kernels::contract::fa3::{Fa3Kernel, Fa3Operands, Fa3Precision};
     use infer_ir::kernel_catalog::CellTarget;
     use std::sync::Arc;
     use std::time::Duration;
 
-    const FA3_THREADS: u32 = 128;
-    const FA3_CTA_Q: u32 = 64;
     const CUTLASS_THREADS: u32 = 256;
     const CUTLASS_CTA_Q: u32 = 128;
     const FA2_THREADS: (u32, u32, u32) = (32, 4, 1);
     const FA2_CTA_Q: u32 = 64;
     const FA2_FP8_TILE_Q: u32 = 16;
 
-    const FA3_BF16_SMEM_D64: u32 = 40_960;
-    const FA3_BF16_SMEM_D128: u32 = 81_920;
-    const FA3_BF16_SMEM_D256: u32 = 163_840;
-    const FA3_FP8_SMEM_D128: u32 = 45_056;
-    const FA3_FP8_SMEM_D256: u32 = 86_016;
     const CUTLASS_SMEM_64_64: u32 = 49_152;
     const CUTLASS_SMEM_128_128: u32 = 98_304;
     const CUTLASS_SMEM_192_128: u32 = 131_072;
@@ -54,9 +49,11 @@ mod bench {
     const BENCH_LANES: usize = 1024;
     const BENCH_HISTORIES: [usize; 3] = [0, 8192, 32_768];
 
+    /// `q_len` rows are in use of the `lanes` a launch is sized for.
     #[derive(Clone, Copy)]
     struct CaseGeom {
         q_len: usize,
+        lanes: usize,
         kv_len: usize,
         capacity: usize,
         page_size: usize,
@@ -72,6 +69,78 @@ mod bench {
         threads: (u32, u32, u32),
         smem: u32,
         args: Vec<Argument>,
+    }
+
+    /// An `sm_90a` kernel under check.
+    #[derive(Clone)]
+    enum Candidate {
+        Fa3(Fa3Kernel, Arc<Function>),
+        Cutlass(Arc<Function>, u32),
+    }
+
+    impl Candidate {
+        fn fa3(
+            module: &Module,
+            precision: Fa3Precision,
+            dim: usize,
+            windowed: bool,
+        ) -> Result<Self> {
+            let kernel = Fa3Kernel::new(precision, dim, windowed)
+                .ok_or_else(|| Error::unsupported(format!("no FA3 {precision:?} d{dim}")))?;
+            let function = load_fn(module, &kernel.symbol(), kernel.shared_memory())?;
+            Ok(Self::Fa3(kernel, function))
+        }
+
+        fn launch(
+            &self,
+            device: &Device,
+            ptrs: Ptrs,
+            geom: CaseGeom,
+            sm_scale: f32,
+        ) -> Result<LaunchSpec> {
+            let lanes = u32_of(geom.lanes)?;
+            let (heads, kv_heads) = (u32_of(geom.heads)?, u32_of(geom.kv_heads)?);
+            let spec = match self {
+                Self::Fa3(kernel, function) => {
+                    let operands = Fa3Operands {
+                        query: ptrs.q,
+                        keys: ptrs.k,
+                        values: ptrs.v,
+                        pages: ptrs.table,
+                        output: ptrs.o,
+                        lse: ptrs.lse,
+                        used: ptrs.used,
+                        lanes,
+                        heads,
+                        kv_heads,
+                        window_left: geom.window_left,
+                        sm_scale,
+                    };
+                    let descriptor = encode_tensor_map(&kernel.query_map(&operands))?;
+                    let grid =
+                        kernel.grid(device.attribute(Attribute::Multiprocessors)?, lanes, heads);
+                    let launch =
+                        LaunchSpec::grid_1d(Arc::clone(function), grid, kernel.threads(), vec![])
+                            .with_shared_mem(kernel.shared_memory());
+                    kernel
+                        .parameters(&operands, &descriptor)
+                        .into_iter()
+                        .fold(launch, LaunchSpec::with_struct_argument)
+                }
+                Self::Cutlass(function, smem) => LaunchSpec::new(
+                    Arc::clone(function),
+                    (
+                        (lanes * (heads / kv_heads)).div_ceil(CUTLASS_CTA_Q),
+                        1,
+                        kv_heads,
+                    ),
+                    (CUTLASS_THREADS, 1, 1),
+                    hopper_args(ptrs, geom, sm_scale)?,
+                )
+                .with_shared_mem(*smem),
+            };
+            Ok(spec.pinned_to_stream(device.stream_id()))
+        }
     }
 
     struct Lcg(u64);
@@ -308,6 +377,7 @@ mod bench {
         items.into_iter().flatten().cloned().collect()
     }
 
+    /// Rows past `q_len` are left out: the serving path zeroes them after the kernel.
     fn verify_parity_result(
         name: &str,
         o_err: f64,
@@ -330,13 +400,12 @@ mod bench {
     fn check_bf16_kernel(
         device: &Device,
         name: &str,
-        func: &Arc<Function>,
-        (cta_q, threads, smem): (u32, u32, u32),
+        candidate: &Candidate,
         geom: CaseGeom,
     ) -> Result<()> {
         let seed = 0x1234_5678_9abc_def0 ^ (geom.qk_dim as u64) ^ (geom.page_size as u64);
         let mut rng = Lcg(seed);
-        let q_host: Vec<bf16> = (0..geom.q_len * geom.heads * geom.qk_dim)
+        let q_host: Vec<bf16> = (0..geom.lanes * geom.heads * geom.qk_dim)
             .map(|_| bf16::from_f32(rng.next_f32(0.8)))
             .collect();
         let k_host: Vec<bf16> = (0..geom.capacity * geom.kv_heads * geom.qk_dim)
@@ -363,13 +432,11 @@ mod bench {
         let k_dev = device.upload(k_host)?;
         let v_dev = device.upload(v_host)?;
         let t_dev = device.upload(table_host)?;
-        let o_dev: Allocation<bf16> = device.zeros(geom.q_len * geom.heads * geom.vo_dim)?;
-        let lse_dev: Allocation<f32> = device.zeros(geom.q_len * geom.heads)?;
+        let o_dev: Allocation<bf16> = device.zeros(geom.lanes * geom.heads * geom.vo_dim)?;
+        let lse_dev: Allocation<f32> = device.zeros(geom.lanes * geom.heads)?;
         let used_dev = device.upload(vec![i32_of(geom.q_len)?, i32_of(geom.kv_len)?])?;
-        let grid_x = u32_of(geom.q_len * (geom.heads / geom.kv_heads))?
-            .div_ceil(cta_q)
-            .max(1);
-        let args = hopper_args(
+        let spec = candidate.launch(
+            device,
             Ptrs {
                 q: q_dev.buffer().address(),
                 k: k_dev.buffer().address(),
@@ -382,14 +449,6 @@ mod bench {
             geom,
             sm_scale,
         )?;
-        let spec = LaunchSpec::new(
-            Arc::clone(func),
-            (grid_x, 1, u32_of(geom.kv_heads)?),
-            (threads, 1, 1),
-            args,
-        )
-        .pinned_to_stream(device.stream_id())
-        .with_shared_mem(smem);
         let owners = collect_owners([
             q_dev.buffer().owner(),
             k_dev.buffer().owner(),
@@ -418,13 +477,12 @@ mod bench {
     fn check_fp8_kernel(
         device: &Device,
         name: &str,
-        func: &Arc<Function>,
-        smem: u32,
+        candidate: &Candidate,
         geom: CaseGeom,
     ) -> Result<()> {
         let seed = 0xfedc_ba98_7654_3210 ^ (geom.qk_dim as u64) ^ (geom.page_size as u64);
         let mut rng = Lcg(seed);
-        let q_bytes: Vec<u8> = (0..geom.q_len * geom.heads * geom.qk_dim)
+        let q_bytes: Vec<u8> = (0..geom.lanes * geom.heads * geom.qk_dim)
             .map(|_| encode_e4m3(rng.next_f32(1.0)))
             .collect();
         let k_bytes: Vec<u8> = (0..geom.capacity * geom.kv_heads * geom.qk_dim)
@@ -451,13 +509,11 @@ mod bench {
         let k_dev = device.upload(k_bytes.into_iter().map(f8e4m3fn).collect())?;
         let v_dev = device.upload(v_bytes.into_iter().map(f8e4m3fn).collect())?;
         let t_dev = device.upload(table_host)?;
-        let o_dev: Allocation<bf16> = device.zeros(geom.q_len * geom.heads * geom.vo_dim)?;
-        let lse_dev: Allocation<f32> = device.zeros(geom.q_len * geom.heads)?;
+        let o_dev: Allocation<bf16> = device.zeros(geom.lanes * geom.heads * geom.vo_dim)?;
+        let lse_dev: Allocation<f32> = device.zeros(geom.lanes * geom.heads)?;
         let used_dev = device.upload(vec![i32_of(geom.q_len)?, i32_of(geom.kv_len)?])?;
-        let grid_x = u32_of(geom.q_len * (geom.heads / geom.kv_heads))?
-            .div_ceil(FA3_CTA_Q)
-            .max(1);
-        let args = hopper_args(
+        let spec = candidate.launch(
+            device,
             Ptrs {
                 q: q_dev.buffer().address(),
                 k: k_dev.buffer().address(),
@@ -470,14 +526,6 @@ mod bench {
             geom,
             sm_scale,
         )?;
-        let spec = LaunchSpec::new(
-            Arc::clone(func),
-            (grid_x, 1, u32_of(geom.kv_heads)?),
-            (FA3_THREADS, 1, 1),
-            args,
-        )
-        .pinned_to_stream(device.stream_id())
-        .with_shared_mem(smem);
         let owners = collect_owners([
             q_dev.buffer().owner(),
             k_dev.buffer().owner(),
@@ -508,8 +556,7 @@ mod bench {
         label: &str,
         base_fn: &Arc<Function>,
         base: LaunchShape,
-        cand_fn: &Arc<Function>,
-        cand: LaunchShape,
+        cand_spec: LaunchSpec,
         owners: &[Owner],
     ) -> Result<()> {
         let grid_z = u32_of(BENCH_KV_HEADS)?;
@@ -521,14 +568,6 @@ mod bench {
         )
         .pinned_to_stream(device.stream_id())
         .with_shared_mem(base.smem);
-        let cand_spec = LaunchSpec::new(
-            Arc::clone(cand_fn),
-            (cand.grid_x, 1, grid_z),
-            cand.threads,
-            cand.args,
-        )
-        .pinned_to_stream(device.stream_id())
-        .with_shared_mem(cand.smem);
         let g_base = device.capture(|r| base_spec.record(r, owners.to_vec()))?;
         let g_cand = device.capture(|r| cand_spec.record(r, owners.to_vec()))?;
         let timing = Timing {
@@ -563,44 +602,31 @@ mod bench {
     }
 
     fn run_parity_suite(device: &Device, fa3_mod: &Module, cut_mod: &Module) -> Result<()> {
-        for &(dim, smem) in &[
-            (64usize, FA3_BF16_SMEM_D64),
-            (128, FA3_BF16_SMEM_D128),
-            (256, FA3_BF16_SMEM_D256),
+        for (precision, dims) in [
+            (Fa3Precision::Bf16, &[64_usize, 128, 256][..]),
+            (Fa3Precision::Fp8, &[128, 256]),
         ] {
-            for &page_size in &[16usize, 32] {
-                let sym = format!("fa3_sm90a_prefill_paged_bf16_d{dim}_p{page_size}");
-                let func = load_fn(fa3_mod, &sym, smem)?;
+            for (&dim, (q_len, window_left)) in dims.iter().flat_map(|dim| {
+                [(96_usize, 191), (96, -1), (200, 191), (200, -1), (1, -1)].map(|case| (dim, case))
+            }) {
+                let candidate = Candidate::fa3(fa3_mod, precision, dim, window_left >= 0)?;
                 let geom = CaseGeom {
-                    q_len: 96,
+                    q_len,
+                    lanes: 256,
                     kv_len: 288,
                     capacity: 320,
-                    page_size,
+                    page_size: 32,
                     heads: 8,
                     kv_heads: 2,
                     qk_dim: dim,
                     vo_dim: dim,
-                    window_left: 191,
+                    window_left,
                 };
-                check_bf16_kernel(device, &sym, &func, (FA3_CTA_Q, FA3_THREADS, smem), geom)?;
-            }
-        }
-        for &(dim, smem) in &[(128usize, FA3_FP8_SMEM_D128), (256, FA3_FP8_SMEM_D256)] {
-            for &page_size in &[16usize, 32] {
-                let sym = format!("fa3_sm90a_prefill_paged_fp8_d{dim}_p{page_size}");
-                let func = load_fn(fa3_mod, &sym, smem)?;
-                let geom = CaseGeom {
-                    q_len: 96,
-                    kv_len: 288,
-                    capacity: 320,
-                    page_size,
-                    heads: 8,
-                    kv_heads: 2,
-                    qk_dim: dim,
-                    vo_dim: dim,
-                    window_left: 191,
-                };
-                check_fp8_kernel(device, &sym, &func, smem, geom)?;
+                let name = format!("fa3_{precision:?}_d{dim}_q{q_len}_w{window_left}");
+                match precision {
+                    Fa3Precision::Bf16 => check_bf16_kernel(device, &name, &candidate, geom)?,
+                    Fa3Precision::Fp8 => check_fp8_kernel(device, &name, &candidate, geom)?,
+                }
             }
         }
         for &(qk, vo, smem) in &[
@@ -609,9 +635,10 @@ mod bench {
             (192, 128, CUTLASS_SMEM_192_128),
         ] {
             let sym = format!("cutlass_fmha_sm90a_paged_bf16_qk{qk}_vo{vo}");
-            let func = load_fn(cut_mod, &sym, smem)?;
+            let candidate = Candidate::Cutlass(load_fn(cut_mod, &sym, smem)?, smem);
             let geom = CaseGeom {
                 q_len: 160,
+                lanes: 160,
                 kv_len: 320,
                 capacity: 384,
                 page_size: 32,
@@ -621,13 +648,7 @@ mod bench {
                 vo_dim: vo,
                 window_left: 191,
             };
-            check_bf16_kernel(
-                device,
-                &sym,
-                &func,
-                (CUTLASS_CTA_Q, CUTLASS_THREADS, smem),
-                geom,
-            )?;
+            check_bf16_kernel(device, &sym, &candidate, geom)?;
         }
         Ok(())
     }
@@ -651,6 +672,7 @@ mod bench {
     const fn bench_geom(dim: usize, history: usize) -> CaseGeom {
         CaseGeom {
             q_len: BENCH_LANES,
+            lanes: BENCH_LANES,
             kv_len: history + BENCH_LANES,
             capacity: BENCH_CAPACITY,
             page_size: 32,
@@ -662,20 +684,10 @@ mod bench {
         }
     }
 
-    const BF16_BENCH_CONFIGS: [(usize, u32, u32, Option<u32>); 3] = [
-        (
-            64,
-            FA2_BF16_SMEM_D64,
-            FA3_BF16_SMEM_D64,
-            Some(CUTLASS_SMEM_64_64),
-        ),
-        (
-            128,
-            FA2_BF16_SMEM_D128,
-            FA3_BF16_SMEM_D128,
-            Some(CUTLASS_SMEM_128_128),
-        ),
-        (256, FA2_BF16_SMEM_D256, FA3_BF16_SMEM_D256, None),
+    const BF16_BENCH_CONFIGS: [(usize, u32, Option<u32>); 3] = [
+        (64, FA2_BF16_SMEM_D64, Some(CUTLASS_SMEM_64_64)),
+        (128, FA2_BF16_SMEM_D128, Some(CUTLASS_SMEM_128_128)),
+        (256, FA2_BF16_SMEM_D256, None),
     ];
 
     fn bench_bf16_suite(
@@ -688,14 +700,9 @@ mod bench {
     ) -> Result<()> {
         let group = BENCH_HEADS / BENCH_KV_HEADS;
         let gx_64 = u32_of(BENCH_LANES * group)?.div_ceil(FA2_CTA_Q);
-        let gx_128 = u32_of(BENCH_LANES * group)?.div_ceil(CUTLASS_CTA_Q);
-        for (dim, fa2_smem, fa3_smem, cut_smem) in BF16_BENCH_CONFIGS {
+        for (dim, fa2_smem, cut_smem) in BF16_BENCH_CONFIGS {
             let f_fa2 = load_fn(fa2_mod, &format!("fi_prefill_paged_bf16_d{dim}"), fa2_smem)?;
-            let f_fa3 = load_fn(
-                fa3_mod,
-                &format!("fa3_sm90a_prefill_paged_bf16_d{dim}_p32"),
-                fa3_smem,
-            )?;
+            let fa3 = Candidate::fa3(fa3_mod, Fa3Precision::Bf16, dim, false)?;
             let q_dev: Allocation<bf16> = device.zeros(BENCH_LANES * BENCH_HEADS * dim)?;
             let k_dev: Allocation<bf16> = device.zeros(BENCH_CAPACITY * BENCH_KV_HEADS * dim)?;
             let v_dev: Allocation<bf16> = device.zeros(BENCH_CAPACITY * BENCH_KV_HEADS * dim)?;
@@ -723,7 +730,7 @@ mod bench {
                     used: used_dev.buffer().address(),
                 };
                 let base_args = fa2_args(ptrs, sm_scale)?;
-                let hop_args = hopper_args(ptrs, bench_geom(dim, history), sm_scale)?;
+                let geom = bench_geom(dim, history);
                 bench_pair(
                     device,
                     &format!("bf16_d{dim}_h{history}_fa3"),
@@ -734,21 +741,12 @@ mod bench {
                         smem: fa2_smem,
                         args: base_args.clone(),
                     },
-                    &f_fa3,
-                    LaunchShape {
-                        grid_x: gx_64,
-                        threads: (FA3_THREADS, 1, 1),
-                        smem: fa3_smem,
-                        args: hop_args.clone(),
-                    },
+                    fa3.launch(device, ptrs, geom, sm_scale)?,
                     &owners,
                 )?;
                 if let Some(csmem) = cut_smem {
-                    let f_cut = load_fn(
-                        cut_mod,
-                        &format!("cutlass_fmha_sm90a_paged_bf16_qk{dim}_vo{dim}"),
-                        csmem,
-                    )?;
+                    let sym = format!("cutlass_fmha_sm90a_paged_bf16_qk{dim}_vo{dim}");
+                    let cutlass = Candidate::Cutlass(load_fn(cut_mod, &sym, csmem)?, csmem);
                     bench_pair(
                         device,
                         &format!("bf16_d{dim}_h{history}_cutlass"),
@@ -759,13 +757,7 @@ mod bench {
                             smem: fa2_smem,
                             args: base_args,
                         },
-                        &f_cut,
-                        LaunchShape {
-                            grid_x: gx_128,
-                            threads: (CUTLASS_THREADS, 1, 1),
-                            smem: csmem,
-                            args: hop_args,
-                        },
+                        cutlass.launch(device, ptrs, geom, sm_scale)?,
                         &owners,
                     )?;
                 }
@@ -783,17 +775,12 @@ mod bench {
     ) -> Result<()> {
         let group = BENCH_HEADS / BENCH_KV_HEADS;
         let gx_16 = u32_of(BENCH_LANES * group)?.div_ceil(FA2_FP8_TILE_Q);
-        let gx_64 = u32_of(BENCH_LANES * group)?.div_ceil(FA3_CTA_Q);
-        for (dim, fa2_smem, fa3_smem, warps_kv) in [
-            (128usize, FA2_FP8_SMEM_D128, FA3_FP8_SMEM_D128, 2u32),
-            (256, FA2_FP8_SMEM_D256, FA3_FP8_SMEM_D256, 4u32),
+        for (dim, fa2_smem, warps_kv) in [
+            (128usize, FA2_FP8_SMEM_D128, 2u32),
+            (256, FA2_FP8_SMEM_D256, 4u32),
         ] {
             let f_fa2 = load_fn(fa2_mod, &format!("fi_prefill_paged_fp8_d{dim}"), fa2_smem)?;
-            let f_fa3 = load_fn(
-                fa3_mod,
-                &format!("fa3_sm90a_prefill_paged_fp8_d{dim}_p32"),
-                fa3_smem,
-            )?;
+            let fa3 = Candidate::fa3(fa3_mod, Fa3Precision::Fp8, dim, false)?;
             let q_dev: Allocation<f8e4m3fn> = device.zeros(BENCH_LANES * BENCH_HEADS * dim)?;
             let k_dev: Allocation<f8e4m3fn> =
                 device.zeros(BENCH_CAPACITY * BENCH_KV_HEADS * dim)?;
@@ -823,7 +810,7 @@ mod bench {
                     used: used_dev.buffer().address(),
                 };
                 let base_args = fa2_args(ptrs, sm_scale)?;
-                let hop_args = hopper_args(ptrs, bench_geom(dim, history), sm_scale)?;
+                let geom = bench_geom(dim, history);
                 bench_pair(
                     device,
                     &format!("fp8_d{dim}_h{history}_fa3"),
@@ -834,13 +821,7 @@ mod bench {
                         smem: fa2_smem,
                         args: base_args,
                     },
-                    &f_fa3,
-                    LaunchShape {
-                        grid_x: gx_64,
-                        threads: (FA3_THREADS, 1, 1),
-                        smem: fa3_smem,
-                        args: hop_args,
-                    },
+                    fa3.launch(device, ptrs, geom, sm_scale)?,
                     &owners,
                 )?;
             }

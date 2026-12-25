@@ -54,7 +54,7 @@ pub use handles::{
     flashinfer_fa3_sm90a_image, flashinfer_prefill_image, flashinfer_qsa_image,
     image_preprocess_image, shared_attention_image, simt_attention_image, vector_attention_image,
 };
-pub use info::{Attribute, driver_version};
+pub use info::{Attribute, driver_version, encode_tensor_map};
 pub use launch::{Argument, KernelLaunch, LaunchSpec};
 pub use operation::{Operation, Pending};
 pub use parking::{HostShelf, Packer, Parked};

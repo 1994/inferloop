@@ -20,6 +20,7 @@ use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::catalog::{
     ATTENTION_PREFILL_FLASHINFER_BF16, ATTENTION_PREFILL_FLASHINFER_F16,
 };
+use infer_cuda_kernels::contract::fa3::Fa3Precision;
 use infer_cuda_kernels::contract::{DecodeBf16Buffers, Owner};
 use infer_cuda_kernels::contract::{DecodeBuffers, KvBuffers, Recording};
 use infer_ir::DType;
@@ -860,7 +861,7 @@ impl Support {
             window_left,
             sm_scale,
         };
-        self.build_hopper_prefill_spec(variant, dim, args, false)
+        self.build_hopper_prefill_spec(variant, dim, args, Fa3Precision::Bf16)
     }
 
     fn build_hopper_prefill_spec(
@@ -868,21 +869,15 @@ impl Support {
         variant: Variant,
         dim: usize,
         args: hopper::PagedLaunchArgs,
-        fp8: bool,
+        precision: Fa3Precision,
     ) -> Result<Option<LaunchSpec>> {
-        match (variant, fp8) {
-            (Variant::FlashInferFa3, true) => self
+        match (variant, precision) {
+            (Variant::FlashInferFa3, _) => self
                 .hopper_fa3
                 .as_ref()
-                .filter(|_| catalog::fp8_paged_launch_params(dim).is_some())
-                .map(|k| k.build_fp8_launch(self.stream, dim, KV_BLOCK_TOKENS, args))
+                .map(|k| k.build_launch(self.stream, precision, dim, args))
                 .transpose(),
-            (Variant::FlashInferFa3, false) => self
-                .hopper_fa3
-                .as_ref()
-                .map(|k| k.build_bf16_launch(self.stream, dim, KV_BLOCK_TOKENS, args))
-                .transpose(),
-            (Variant::CutlassFmha, false) => self
+            (Variant::CutlassFmha, Fa3Precision::Bf16) => self
                 .hopper_cutlass
                 .as_ref()
                 .filter(|_| variant.supports_geometry(dim))
@@ -901,33 +896,42 @@ impl Support {
         (window_left, sm_scale): (i32, f32),
         pointers: [u64; catalog::OPERANDS],
     ) -> Result<Option<LaunchSpec>> {
-        let is_fp8 = matches!(b.cache.buffers, KvBuffers::Fp8 { .. });
-        let is_bf16 = matches!(b.cache.buffers, KvBuffers::Bf16 { .. });
-        if !is_fp8 && !is_bf16 {
-            return Ok(None);
-        }
         let (heads, kv_heads, dim, lanes, _capacity) = shape;
-        let [k_ptr, v_ptr] = b.cache.buffers.addresses();
+        let direct = b.cache.buffers.addresses();
+        let table = b.table.address();
+        let fp8_dim = catalog::fp8_paged_launch_params(dim).is_some();
+        let (precision, [k_ptr, v_ptr], page_table_ptr, capacity, sm_scale) = match b.cache.buffers
+        {
+            KvBuffers::Bf16 { .. } => (Fa3Precision::Bf16, direct, table, rows, sm_scale),
+            KvBuffers::Fp8 { .. } if fp8_dim => {
+                let scale = sm_scale * b.cache.scales[0];
+                (Fa3Precision::Fp8, direct, table, rows, scale)
+            }
+            KvBuffers::NvFp4 { .. } if fp8_dim => {
+                let staged = self.staged_pages.as_ref().ok_or_else(rejected)?;
+                let scale = sm_scale * b.cache.scales[0] * NVFP4_STAGE_DIVISOR;
+                let keys_values = [pointers[1], pointers[2]];
+                let table = staged.buffer().address();
+                (Fa3Precision::Fp8, keys_values, table, self.capacity, scale)
+            }
+            _ => return Ok(None),
+        };
         let args = hopper::PagedLaunchArgs {
             q_ptr: pointers[0],
             k_ptr,
             v_ptr,
-            page_table_ptr: b.table.address(),
+            page_table_ptr,
             o_ptr: pointers[3],
             lse_ptr: self.scratch.lse_ptr(),
             used_ptr: pointers[4],
-            capacity: u32::try_from(rows).map_err(capture::error)?,
+            capacity: u32::try_from(capacity).map_err(capture::error)?,
             lanes: u32::try_from(lanes).map_err(capture::error)?,
             heads: i32::try_from(heads).map_err(capture::error)?,
             kv_heads: i32::try_from(kv_heads).map_err(capture::error)?,
             window_left,
-            sm_scale: if is_fp8 {
-                sm_scale * b.cache.scales[0]
-            } else {
-                sm_scale
-            },
+            sm_scale,
         };
-        self.build_hopper_prefill_spec(variant, dim, args, is_fp8)
+        self.build_hopper_prefill_spec(variant, dim, args, precision)
     }
 
     /// Record gather, `FlashInfer` FA2/FA3 or CUTLASS FMHA prefill, and F32 readout into `recording`.
