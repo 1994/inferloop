@@ -1,6 +1,7 @@
 //! Same-weight whole-model gate for adjacent shared-input projection quantization reuse.
 use super::super::{LoadOptions, LoadedModel};
 use super::support::states;
+use crate::resident::ActivationDtype;
 use crate::resident::nvfp4_gemm::QuantPairPlan;
 use crate::tuning::machine_table_path;
 use crate::{
@@ -176,6 +177,8 @@ fn shared_quantization_preserves_checkpoint_model_bits() -> Result<()> {
             mtp_depth: 0,
             autotune: false,
             chunked_recurrent: true,
+            // Fusing the norm's maximum and reusing codes belong to the F32 arena.
+            activation_dtype: Some(ActivationDtype::F32),
             ..LoadOptions::with_machine_table()
         },
     )?;

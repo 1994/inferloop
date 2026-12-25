@@ -37,13 +37,14 @@ const PROJECTION_FP8_FATBIN: &[u8] =
 const PROJECTION_FP4_FATBIN: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/projection-fp4.fatbin"));
 
-const DENSE_ENTRIES: [&str; 36] = [
+const DENSE_ENTRIES: [&str; 38] = [
     "proj_pack_row",
     "proj_unpack_row",
     "proj_pack_three",
     "proj_unpack_three",
     "proj_narrow_bf16",
     "proj_channel_scale",
+    "proj_channel_scale_bf16",
     "proj_tile_fp4_scales",
     "proj_embedding",
     "proj_embedding_batch",
@@ -60,6 +61,7 @@ const DENSE_ENTRIES: [&str; 36] = [
     "proj_quantize_swiglu",
     "proj_quantize_swiglu_bf16",
     "proj_quantize_fp8_row",
+    "proj_quantize_fp8_row_bf16",
     "proj_quantize_fp8_block",
     "proj_quantize_swiglu_fp8_block",
     "proj_dense_bf16",
@@ -1875,6 +1877,44 @@ impl Projection for FatbinProjection {
         )
     }
 
+    fn channel_scale_bf16(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, Bf16>,
+        raw: Buffer<'_, f32>,
+        row: Buffer<'_, f32>,
+        column: Buffer<'_, f32>,
+    ) -> Result<()> {
+        let (rows, columns) = (row.len(), column.len());
+        let elements = rows.checked_mul(columns).unwrap_or(0);
+        if elements == 0 || out.len() != elements || raw.len() != elements {
+            return Err(Error::invalid(
+                "BF16 channel scale: factors do not match the output",
+            ));
+        }
+        recording.retain(out);
+        recording.retain(raw);
+        recording.retain(row);
+        recording.retain(column);
+        let func = proj_function(self.ordinal, "proj_channel_scale_bf16")?;
+        let gx = u32_of(columns.div_ceil(THREADS_1D as usize))?;
+        record_3d(
+            recording,
+            &func,
+            (gx, u32_of(rows)?, 1),
+            THREADS_1D,
+            false,
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(raw),
+                Argument::buffer(row),
+                Argument::buffer(column),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(columns)?),
+            ],
+        )
+    }
+
     fn feeds_library_fp4(&self) -> bool {
         true
     }
@@ -2870,6 +2910,40 @@ impl Projection for FatbinProjection {
                 )
             }
         }
+    }
+
+    fn quantize_fp8_rows_bf16(
+        &self,
+        recording: &Recording<'_>,
+        columns: usize,
+        codes: Buffer<'_, Fp8>,
+        scales: Buffer<'_, f32>,
+        input: Buffer<'_, Bf16>,
+    ) -> Result<()> {
+        let rows = scales.len();
+        let elements = rows.checked_mul(columns).unwrap_or(0);
+        if elements == 0 || codes.len() != elements || input.len() != elements {
+            return Err(Error::invalid("FP8 quantize dimensions"));
+        }
+        recording.retain(codes);
+        recording.retain(scales);
+        recording.retain(input);
+        let func = proj_function(self.ordinal, "proj_quantize_fp8_row_bf16")?;
+        record_3d(
+            recording,
+            &func,
+            (u32_of(rows)?, 1, 1),
+            THREADS_1D,
+            false,
+            vec![
+                Argument::buffer(codes),
+                Argument::buffer(scales),
+                Argument::buffer(input),
+                Argument::I32(idx(rows)?),
+                Argument::I32(idx(columns)?),
+                Argument::I32(1),
+            ],
+        )
     }
 
     fn quantize_swiglu_fp8(

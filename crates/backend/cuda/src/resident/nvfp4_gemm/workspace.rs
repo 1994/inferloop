@@ -11,7 +11,7 @@ use crate::constants::NVFP4_QUANT_SCALES_TILE;
 use crate::constants::{FP4_MMA_MIN_ROWS, FP8_BLOCK_COLUMNS, FP8_MMA_MIN_ROWS};
 use crate::resident::norm_fp4;
 use infer_cuda_kernels::contract::{
-    Buffer, FUSED_THREE_OUTPUTS, FUSED_TWO_OUTPUTS, Fp4Pair, Fp4QuantKind, Fp4QuantPlan, Fp8,
+    Bf16, Buffer, FUSED_THREE_OUTPUTS, FUSED_TWO_OUTPUTS, Fp4Pair, Fp4QuantKind, Fp4QuantPlan, Fp8,
     Fp8QuantKind, Fp8QuantPlan, GemmLoop, GemmPlan, Kernels, NormFp4Buffers, NormFp8BlockBuffers,
     NormFp8RowBuffers, NormMaximumBuffers, QuantNormPlan, Recording, WeightRef,
 };
@@ -1416,6 +1416,57 @@ impl Workspace {
         })();
         self.quant_reuse.finish(ticket, result.is_ok());
         result
+    }
+
+    /// Record a channel-scaled FP8 projection that reads and writes BF16 rows, without the F32
+    /// copies [`Self::record_fp8_input_active`] needs. `raw` is scratch as large as `output`.
+    ///
+    /// False means that this shape does not run on a library GEMM, and nothing was recorded.
+    /// # Errors
+    /// Fails when the workspace was not prepared for the shape, or a launch is rejected.
+    pub(in crate::resident) fn record_fp8_bf16(
+        &mut self,
+        (contract, scope): (&Kernels, &Recording<'_>),
+        weight: &ProjectionWeight,
+        (input, columns): (Buffer<'_, Bf16>, usize),
+        (output, raw): (Buffer<'_, Bf16>, Buffer<'_, f32>),
+        rows: usize,
+    ) -> Result<bool> {
+        use super::super::capture::error;
+        let ProjectionWeight::Fp8(w, channel_scale) = weight else {
+            return Ok(false);
+        };
+        self.clear_quant_reuse();
+        let outputs = output.len() / rows.max(1);
+        let key = (
+            WeightKey::new(weight).map_err(error)?,
+            rows,
+            outputs,
+            columns,
+        );
+        let Some(choice @ Choice::Lt(_)) = self.fp8_strategies.get(&key).copied() else {
+            return Ok(false);
+        };
+        let scale_columns = fp8_scale_columns(weight, columns);
+        let (q, qs) = self
+            .fp8
+            .get(&(rows, columns, scale_columns))
+            .ok_or_else(|| error("FP8 quantization workspace missing"))?;
+        let gemm = Gemm {
+            input: q.operand(),
+            weight: buffer(w)?,
+            output: raw,
+            extents: [rows, outputs, columns],
+        };
+        if !choice.can_record_bf16(&self.vendor_fp8, gemm)? {
+            return Ok(false);
+        }
+        contract
+            .projection
+            .quantize_fp8_rows_bf16(scope, columns, q.operand(), qs.operand(), input)
+            .map_err(error)?;
+        let scales = [qs.operand(), buffer(channel_scale)?];
+        choice.record_bf16(scope, &self.vendor_fp8, gemm, scales, output)
     }
 
     pub(super) fn record_fp8_input_active(

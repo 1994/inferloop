@@ -4,6 +4,7 @@ use crate::constants::F32_BYTES;
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::bf16;
+use crate::mlp::ProjectionWeight;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{Bf16, Buffer, FloatBuffer};
 use infer_ir::{DataflowGraph, RouteScoring, TensorOp};
@@ -57,10 +58,11 @@ impl ActivationDtype {
         }
         if attention_profile == AttentionProfile::Canonical
             || weights.fusion.is_some()
-            || !weights
-                .projections
-                .values()
-                .all(|weight| weight.dense().is_some())
+            || !weights.projections.iter().all(|(id, weight)| {
+                weight.dense().is_some()
+                    || (matches!(weight, ProjectionWeight::Fp8(..))
+                        && weights.fp8_inputs.contains(id))
+            })
         {
             return Self::F32;
         }
