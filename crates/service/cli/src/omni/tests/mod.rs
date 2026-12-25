@@ -20,7 +20,7 @@ fn prompt_formatter_renders_text_and_audio_turns() {
             },
         ],
     };
-    let (prompt, clips) = format_prompt_and_audio(&snapshot);
+    let (prompt, clips) = format_prompt_and_audio(&snapshot, false);
     assert!(prompt.contains("<|im_start|>user\nhello<|im_end|>"));
     assert!(prompt.contains("<|im_start|>assistant\nhi there<|im_end|>"));
     assert!(prompt.contains("<|audio_start|><|audio_pad|><|audio_end|>"));
@@ -29,6 +29,45 @@ fn prompt_formatter_renders_text_and_audio_turns() {
     assert_eq!(clips[0].len(), 3);
     assert!((clips[0][1] - 0.5).abs() < 1e-6);
     assert!((clips[0][2] + 0.5).abs() < 1e-6);
+}
+
+#[test]
+fn extend_prompt_is_exact_prefix_of_generate_prompt() {
+    let win = Arc::from([100_i16, 200, 300].as_slice());
+    let extend_snap = ConversationSnapshot {
+        turns: vec![
+            ConversationTurn::UserText("hi".to_owned()),
+            ConversationTurn::Assistant {
+                text: "hey".to_owned(),
+                token_ids: vec![1],
+                interrupted: false,
+            },
+            ConversationTurn::UserAudio {
+                segments: vec![Arc::clone(&win)],
+            },
+        ],
+    };
+    let gen_snap = ConversationSnapshot {
+        turns: vec![
+            ConversationTurn::UserText("hi".to_owned()),
+            ConversationTurn::Assistant {
+                text: "hey".to_owned(),
+                token_ids: vec![1],
+                interrupted: false,
+            },
+            ConversationTurn::UserAudio {
+                segments: vec![win, Arc::from([400_i16, 500].as_slice())],
+            },
+        ],
+    };
+    let (extend_prompt, _) = format_prompt_and_audio(&extend_snap, true);
+    let (gen_prompt, _) = format_prompt_and_audio(&gen_snap, false);
+    assert!(extend_prompt.ends_with("<|audio_pad|>"));
+    assert!(!extend_prompt.contains("<|audio_end|>"));
+    assert!(!extend_prompt.ends_with("<|im_start|>assistant\n"));
+    assert!(gen_prompt.starts_with(&extend_prompt));
+    assert!(gen_prompt[extend_prompt.len()..].starts_with("<|audio_end|><|im_end|>\n"));
+    assert!(gen_prompt.ends_with("<|im_start|>assistant\n"));
 }
 
 #[test]

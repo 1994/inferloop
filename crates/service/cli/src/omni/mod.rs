@@ -285,10 +285,15 @@ async fn run_session_commands(ctx: Arc<SessionRunner>, mut cmd_rx: mpsc::Receive
     }
 }
 
-fn format_prompt_and_audio(snapshot: &ConversationSnapshot) -> (String, Vec<Vec<f32>>) {
+fn format_prompt_and_audio(
+    snapshot: &ConversationSnapshot,
+    for_extend: bool,
+) -> (String, Vec<Vec<f32>>) {
     let mut prompt = format!("{IM_START}system\n{SYSTEM_PROMPT}{IM_END}\n");
     let mut audio_clips = Vec::new();
-    for turn in &snapshot.turns {
+    let last_idx = snapshot.turns.len().saturating_sub(1);
+    for (idx, turn) in snapshot.turns.iter().enumerate() {
+        let is_open_extend = for_extend && idx == last_idx;
         match turn {
             ConversationTurn::UserText(text) => {
                 prompt.push_str(IM_START);
@@ -310,9 +315,11 @@ fn format_prompt_and_audio(snapshot: &ConversationSnapshot) -> (String, Vec<Vec<
                 prompt.push_str("user\n");
                 prompt.push_str(AUDIO_START);
                 prompt.push_str(AUDIO_PAD);
-                prompt.push_str(AUDIO_END);
-                prompt.push_str(IM_END);
-                prompt.push('\n');
+                if !is_open_extend {
+                    prompt.push_str(AUDIO_END);
+                    prompt.push_str(IM_END);
+                    prompt.push('\n');
+                }
             }
             ConversationTurn::Assistant { text, .. } => {
                 prompt.push_str(IM_START);
@@ -323,8 +330,10 @@ fn format_prompt_and_audio(snapshot: &ConversationSnapshot) -> (String, Vec<Vec<
             }
         }
     }
-    prompt.push_str(IM_START);
-    prompt.push_str("assistant\n");
+    if !for_extend {
+        prompt.push_str(IM_START);
+        prompt.push_str("assistant\n");
+    }
     (prompt, audio_clips)
 }
 
@@ -332,8 +341,9 @@ fn encode_turn_inputs(
     assets: &TextAssets,
     multimodal: Option<&MultimodalAssets>,
     snapshot: &ConversationSnapshot,
+    for_extend: bool,
 ) -> Result<(Vec<u32>, Vec<MediaInput>)> {
-    let (prompt, clips) = format_prompt_and_audio(snapshot);
+    let (prompt, clips) = format_prompt_and_audio(snapshot, for_extend);
     if clips.is_empty() {
         return Ok((assets.encode(&prompt, false)?, Vec::new()));
     }
@@ -354,11 +364,19 @@ async fn run_extend(
     request_id: RequestId,
     snapshot: &ConversationSnapshot,
 ) -> Result<()> {
+    let cancel_flag = ctx.cancel_flag(request_id);
+    if cancel_flag.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let (tokens, media) = encode_turn_inputs(
         &ctx.assets,
         ctx.media.as_deref().map(MediaIngest::assets),
         snapshot,
+        true,
     )?;
+    if cancel_flag.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let req = CanonicalRequest {
         id: request_id,
         model: ctx.handle.served().model,
@@ -375,10 +393,23 @@ async fn run_extend(
         extensions: BTreeMap::new(),
     };
     let mut stream = ctx.handle.submit(req).await?;
+    if cancel_flag.load(Ordering::Acquire) {
+        let _ = ctx.handle.cancel(request_id).await;
+    }
     while let Some(item) = stream.recv().await {
         let _ = item?;
     }
     Ok(())
+}
+
+async fn emit_cancelled(ctx: &SessionRunner, request_id: RequestId) {
+    let _ = ctx
+        .event_tx
+        .send(EngineEvent::TurnFinished {
+            request_id,
+            reason: FinishReason::Cancelled,
+        })
+        .await;
 }
 
 async fn run_generate(
@@ -389,11 +420,20 @@ async fn run_generate(
     generation: &GenerationOptions,
 ) -> Result<()> {
     let cancel_flag = ctx.cancel_flag(request_id);
+    if cancel_flag.load(Ordering::Acquire) {
+        emit_cancelled(ctx, request_id).await;
+        return Ok(());
+    }
     let (tokens, media) = encode_turn_inputs(
         &ctx.assets,
         ctx.media.as_deref().map(MediaIngest::assets),
         snapshot,
+        false,
     )?;
+    if cancel_flag.load(Ordering::Acquire) {
+        emit_cancelled(ctx, request_id).await;
+        return Ok(());
+    }
     let top_k = generation
         .top_k
         .map(|k| usize::try_from(k).map_err(|_| Error::invalid("top_k exceeds usize")))
@@ -424,6 +464,9 @@ async fn run_generate(
         extensions: BTreeMap::new(),
     };
     let mut stream = ctx.handle.submit(req).await?;
+    if cancel_flag.load(Ordering::Acquire) {
+        let _ = ctx.handle.cancel(request_id).await;
+    }
     let (token_tx, token_rx) = mpsc::channel::<u32>(TOKEN_PIPE_CAPACITY);
     let (speech_done_tx, speech_done_rx) = oneshot::channel::<Result<()>>();
     ctx.speech_tx
@@ -480,18 +523,17 @@ async fn forward_thinker_stream(
                 if eos_tokens.contains(&token) {
                     continue;
                 }
-                if let Ok(piece) = decoder.push(token)
-                    && !piece.is_empty()
-                {
-                    let _ = ctx
-                        .event_tx
-                        .send(EngineEvent::TranscriptDelta {
-                            request_id,
-                            token_id: token,
-                            text: piece,
-                        })
-                        .await;
-                }
+                // Always emit one event per token so realtime history keeps exact 1:1 token-to-frame
+                // alignment across multi-byte UTF-8 boundaries.
+                let piece = decoder.push(token).unwrap_or_default();
+                let _ = ctx
+                    .event_tx
+                    .send(EngineEvent::TranscriptDelta {
+                        request_id,
+                        token_id: token,
+                        text: piece,
+                    })
+                    .await;
                 let _ = token_tx.send(token).await;
             }
             EngineOutput::AudioFrame { pcm24k, .. } => {
@@ -508,18 +550,7 @@ async fn forward_thinker_stream(
             }
         }
     }
-    if let Ok(tail) = decoder.finish()
-        && !tail.is_empty()
-    {
-        let _ = ctx
-            .event_tx
-            .send(EngineEvent::TranscriptDelta {
-                request_id,
-                token_id: 0,
-                text: tail,
-            })
-            .await;
-    }
+    let _ = decoder.finish();
     Ok(finish_reason)
 }
 

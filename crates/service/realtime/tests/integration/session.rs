@@ -454,3 +454,207 @@ fn interrupted_reply_error_still_commits_pending_user_speech() {
         Some(RecordedCall::Generate { reply_id, .. }) if reply_id.get() == 2
     ));
 }
+
+#[test]
+fn empty_text_delta_preserves_token_frame_alignment_for_truncation() {
+    let config = SessionConfig {
+        vad: VadConfig {
+            enabled: false,
+            ..VadConfig::default()
+        },
+        ..SessionConfig::default()
+    };
+    let (mut session, _) = RealtimeSession::new(test_session_id(), config).unwrap();
+    let mut engine = MockEngine::default();
+    let mut effects = SessionEffects::default();
+
+    session
+        .on_client_event(
+            ClientEvent::InputText {
+                text: "count".to_owned(),
+            },
+            &mut engine,
+            &mut effects,
+        )
+        .unwrap();
+    let req_1 = match engine.calls[0] {
+        RecordedCall::Generate { request_id, .. } => request_id,
+        ref other => panic!("expected Generate, got {other:?}"),
+    };
+
+    // Token 10 is an incomplete UTF-8 lead byte producing an empty string delta.
+    for (token_id, text) in [(10, ""), (11, "a"), (12, "b"), (13, "c")] {
+        session
+            .on_engine_event(
+                EngineEvent::TranscriptDelta {
+                    request_id: req_1,
+                    token_id,
+                    text: text.to_owned(),
+                },
+                &mut engine,
+                &mut effects,
+            )
+            .unwrap();
+        if text.is_empty() {
+            assert!(
+                effects.events.is_empty(),
+                "empty UTF-8 lead delta must not be emitted to clients"
+            );
+        } else {
+            assert_eq!(effects.events.len(), 1);
+        }
+        session
+            .on_engine_event(
+                EngineEvent::AudioFrame {
+                    request_id: req_1,
+                    pcm24k: vec![0; TALKER_FRAME_SAMPLES_24K],
+                },
+                &mut engine,
+                &mut effects,
+            )
+            .unwrap();
+    }
+
+    // 240 ms = 3 frames (tokens 10, 11, 12 retained; token 13 dropped).
+    session
+        .on_client_event(
+            ClientEvent::PlaybackPosition {
+                reply_id: 1,
+                played_ms: 240,
+            },
+            &mut engine,
+            &mut effects,
+        )
+        .unwrap();
+    session
+        .on_client_event(ClientEvent::ResponseCancel, &mut engine, &mut effects)
+        .unwrap();
+    session
+        .on_engine_event(
+            EngineEvent::TurnFinished {
+                request_id: req_1,
+                reason: FinishReason::Cancelled,
+            },
+            &mut engine,
+            &mut effects,
+        )
+        .unwrap();
+
+    match session.history().turns().last() {
+        Some(ConversationTurn::Assistant {
+            text,
+            token_ids,
+            interrupted,
+        }) => {
+            assert!(*interrupted);
+            assert_eq!(token_ids, &[10, 11, 12]);
+            assert_eq!(text, "ab");
+        }
+        other => panic!("expected truncated Assistant turn, got {other:?}"),
+    }
+}
+
+#[test]
+fn vad_barge_in_truncates_previous_reply_and_recomputes_next_turn() {
+    let config = SessionConfig {
+        vad: VadConfig {
+            enabled: true,
+            start_frames: 2,
+            hangover_ms: 40,
+            ..VadConfig::default()
+        },
+        ..SessionConfig::default()
+    };
+    let (mut session, _) = RealtimeSession::new(test_session_id(), config).unwrap();
+    let mut engine = MockEngine::default();
+    let mut effects = SessionEffects::default();
+
+    session
+        .on_client_event(
+            ClientEvent::InputText {
+                text: "list fruits".to_owned(),
+            },
+            &mut engine,
+            &mut effects,
+        )
+        .unwrap();
+    let req_1 = match engine.calls[0] {
+        RecordedCall::Generate { request_id, .. } => request_id,
+        ref other => panic!("expected Generate, got {other:?}"),
+    };
+
+    for (token_id, text) in [(1, "apple"), (2, " banana"), (3, " cherry"), (4, " date")] {
+        session
+            .on_engine_event(
+                EngineEvent::TranscriptDelta {
+                    request_id: req_1,
+                    token_id,
+                    text: text.to_owned(),
+                },
+                &mut engine,
+                &mut effects,
+            )
+            .unwrap();
+        session
+            .on_engine_event(
+                EngineEvent::AudioFrame {
+                    request_id: req_1,
+                    pcm24k: vec![0; TALKER_FRAME_SAMPLES_24K],
+                },
+                &mut engine,
+                &mut effects,
+            )
+            .unwrap();
+    }
+
+    // Barge in with speech, report playback at 160 ms (2 frames), then stop speaking.
+    session
+        .on_audio_pcm16(&speech_frames(3, 6_000), &mut engine, &mut effects)
+        .unwrap();
+    assert!(matches!(session.state(), SessionState::Interrupted { .. }));
+    session
+        .on_client_event(
+            ClientEvent::PlaybackPosition {
+                reply_id: 1,
+                played_ms: 160,
+            },
+            &mut engine,
+            &mut effects,
+        )
+        .unwrap();
+    session
+        .on_audio_pcm16(&silence_frames(2), &mut engine, &mut effects)
+        .unwrap();
+    session
+        .on_engine_event(
+            EngineEvent::TurnFinished {
+                request_id: req_1,
+                reason: FinishReason::Cancelled,
+            },
+            &mut engine,
+            &mut effects,
+        )
+        .unwrap();
+
+    match engine.calls.get(2) {
+        Some(RecordedCall::Generate {
+            reply_id, snapshot, ..
+        }) => {
+            assert_eq!(reply_id.get(), 2);
+            assert_eq!(snapshot.turns.len(), 3);
+            assert!(matches!(
+                &snapshot.turns[1],
+                ConversationTurn::Assistant {
+                    text,
+                    token_ids,
+                    interrupted: true,
+                } if text == "apple banana" && token_ids == &[1, 2]
+            ));
+            assert!(matches!(
+                &snapshot.turns[2],
+                ConversationTurn::UserAudio { .. }
+            ));
+        }
+        other => panic!("expected Generate reply 2 with truncated history, got {other:?}"),
+    }
+}
