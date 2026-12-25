@@ -321,3 +321,149 @@ extern "C" __global__ void encoder_map_tokens_bf16(
   int n = static_cast<int>(token / width);
   out[idx] = x[((static_cast<size_t>(n) * height + h) * width + w) * channels + c];
 }
+
+// Tanh-approximated GELU: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3))).
+extern "C" __global__ void encoder_gelu_tanh_bf16(
+    uint16_t* __restrict__ out,
+    const uint16_t* __restrict__ x,
+    int count) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= count) return;
+  float v = bf16_to_f32(x[idx]);
+  float inner = 0.7978845608028654f * __fmaf_rn(0.044715f * v * v, v, v);
+  out[idx] = f32_to_bf16(0.5f * v * (1.0f + tanhf(inner)));
+}
+
+// SiLU: x / (1 + exp(-x)).
+extern "C" __global__ void encoder_silu_bf16(
+    uint16_t* __restrict__ out,
+    const uint16_t* __restrict__ x,
+    int count) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= count) return;
+  float v = bf16_to_f32(x[idx]);
+  out[idx] = f32_to_bf16(v / (1.0f + expf(-v)));
+}
+
+// Convert F32 activations to BF16 in-place on device (used by preprocessed image patches).
+extern "C" __global__ void encoder_f32_to_bf16(
+    uint16_t* __restrict__ out,
+    const float* __restrict__ x,
+    int count) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= count) return;
+  out[idx] = f32_to_bf16(x[idx]);
+}
+
+// Add 4-tap bilinearly interpolated learned position embeddings into BF16 patch rows in-place.
+extern "C" __global__ void encoder_add_pos_taps_bf16(
+    uint16_t* __restrict__ h,
+    const uint16_t* __restrict__ pos_table,
+    const uint32_t* __restrict__ tap_indices,
+    const float* __restrict__ tap_weights,
+    int patches,
+    int hidden,
+    int table_rows) {
+  long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  long long total = static_cast<long long>(patches) * hidden;
+  if (idx >= total) return;
+  int patch = static_cast<int>(idx / hidden);
+  int col = static_cast<int>(idx - static_cast<long long>(patch) * hidden);
+  float acc = bf16_to_f32(h[idx]);
+  const uint32_t* row_idx = tap_indices + static_cast<size_t>(patch) * 4;
+  const float* row_w = tap_weights + static_cast<size_t>(patch) * 4;
+  for (int tap = 0; tap < 4; ++tap) {
+    uint32_t table_row = row_idx[tap];
+    if (table_row < static_cast<uint32_t>(table_rows)) {
+      float entry = bf16_to_f32(pos_table[static_cast<size_t>(table_row) * hidden + col]);
+      acc = __fmaf_rn(entry, row_w[tap], acc);
+    }
+  }
+  h[idx] = f32_to_bf16(acc);
+}
+
+// Split contiguous [rows, 3 * heads * head_dim] QKV into [rows, heads * head_dim] Q, K, V
+// and apply half-split axial RoPE to Q and K when cos_tbl / sin_tbl are non-null.
+extern "C" __global__ void encoder_split_qkv_rope_bf16(
+    uint16_t* __restrict__ q_out,
+    uint16_t* __restrict__ k_out,
+    uint16_t* __restrict__ v_out,
+    const uint16_t* __restrict__ qkv,
+    const float* __restrict__ cos_tbl,
+    const float* __restrict__ sin_tbl,
+    int rows,
+    int heads,
+    int head_dim) {
+  int half = head_dim >> 1;
+  long long pairs_per_row = static_cast<long long>(heads) * half;
+  long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  long long total = static_cast<long long>(rows) * pairs_per_row;
+  if (idx >= total) return;
+  int row = static_cast<int>(idx / pairs_per_row);
+  int rem = static_cast<int>(idx - static_cast<long long>(row) * pairs_per_row);
+  int head = rem / half;
+  int lane = rem - head * half;
+  int hidden = heads * head_dim;
+  size_t qkv_base = static_cast<size_t>(row) * 3 * hidden + static_cast<size_t>(head) * head_dim;
+  size_t out_off = static_cast<size_t>(row) * hidden + static_cast<size_t>(head) * head_dim;
+  uint16_t q0_raw = qkv[qkv_base + lane];
+  uint16_t q1_raw = qkv[qkv_base + lane + half];
+  uint16_t k0_raw = qkv[qkv_base + hidden + lane];
+  uint16_t k1_raw = qkv[qkv_base + hidden + lane + half];
+  v_out[out_off + lane] = qkv[qkv_base + 2 * hidden + lane];
+  v_out[out_off + lane + half] = qkv[qkv_base + 2 * hidden + lane + half];
+  if (cos_tbl != nullptr && sin_tbl != nullptr) {
+    size_t trig_off = static_cast<size_t>(row) * half + lane;
+    float cs = cos_tbl[trig_off];
+    float sn = sin_tbl[trig_off];
+    float q0 = bf16_to_f32(q0_raw);
+    float q1 = bf16_to_f32(q1_raw);
+    float k0 = bf16_to_f32(k0_raw);
+    float k1 = bf16_to_f32(k1_raw);
+    q_out[out_off + lane] = f32_to_bf16(__fmaf_rn(q0, cs, -(q1 * sn)));
+    q_out[out_off + lane + half] = f32_to_bf16(__fmaf_rn(q1, cs, q0 * sn));
+    k_out[out_off + lane] = f32_to_bf16(__fmaf_rn(k0, cs, -(k1 * sn)));
+    k_out[out_off + lane + half] = f32_to_bf16(__fmaf_rn(k1, cs, k0 * sn));
+  } else {
+    q_out[out_off + lane] = q0_raw;
+    q_out[out_off + lane + half] = q1_raw;
+    k_out[out_off + lane] = k0_raw;
+    k_out[out_off + lane + half] = k1_raw;
+  }
+}
+
+// Zero-pad per-head width from src_dim to dst_dim: [rows, heads * src_dim] -> [rows, heads * dst_dim].
+extern "C" __global__ void encoder_pad_heads_bf16(
+    uint16_t* __restrict__ out,
+    const uint16_t* __restrict__ src,
+    int rows,
+    int heads,
+    int src_dim,
+    int dst_dim) {
+  long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  long long total = static_cast<long long>(rows) * heads * dst_dim;
+  if (idx >= total) return;
+  int d = static_cast<int>(idx % dst_dim);
+  long long rh = idx / dst_dim;
+  if (d < src_dim) {
+    out[idx] = src[rh * src_dim + d];
+  } else {
+    out[idx] = 0;
+  }
+}
+
+// Strip per-head zero padding from dst_dim back to src_dim: [rows, heads * dst_dim] -> [rows, heads * src_dim].
+extern "C" __global__ void encoder_unpad_heads_bf16(
+    uint16_t* __restrict__ out,
+    const uint16_t* __restrict__ src,
+    int rows,
+    int heads,
+    int src_dim,
+    int dst_dim) {
+  long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  long long total = static_cast<long long>(rows) * heads * src_dim;
+  if (idx >= total) return;
+  int d = static_cast<int>(idx % src_dim);
+  long long rh = idx / src_dim;
+  out[idx] = src[rh * dst_dim + d];
+}

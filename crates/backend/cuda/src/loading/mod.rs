@@ -35,17 +35,10 @@ use crate::resident::planning::dispatch_audit;
 use crate::resident::slot_batch::SlotPool;
 use crate::tuning::attention::mma::prepare;
 use crate::tuning::encoder as encoder_tuning;
-use crate::vision::VisionWeights;
-use crate::vision::encode_media;
-use crate::vision::footprint;
-use crate::vision::patch_width;
-use crate::vision::program::patch_embed_device_pixels;
-use crate::vision::program::patch_embed_device_positions;
 use infer_cuda_kernels::contract::catalog::{
     ATTENTION_PREFILL_FLASHINFER_BF16, SPARSE_ATTENTION_FLASHINFER_QSA, catalog as cell_catalog,
 };
 use infer_cuda_kernels::contract::target::HardwareSupport;
-use infer_spi::media::vision::position_taps;
 pub use kv_policy::resolve as resolve_kv_cache;
 pub use kv_scales::load as load_kv_scales;
 pub use projection_quantization::ProjectionQuantization;
@@ -54,8 +47,10 @@ mod bindings;
 use crate::diagnostics::DiagnosticsConfig;
 mod budget;
 mod tower;
+mod vision;
 pub(crate) use budget::PooledServingQuote;
 pub(crate) use budget::kv_block_bytes;
+use vision::GraphVisionTower;
 mod experts;
 mod head_padding;
 mod hosted_embedding;
@@ -252,8 +247,7 @@ pub struct LoadedModel {
 /// Encoding runs the real kernels; a family without an image encoder simply has no `LoadedVision`,
 /// so a caller holding one can never silently skip encoding.
 pub struct LoadedVision {
-    weights: VisionWeights,
-    encoder: infer_spi::ModalityEncoder,
+    tower: GraphVisionTower,
     image_preprocessor: Option<ImageProcessor>,
 }
 
@@ -271,11 +265,10 @@ impl LoadedVision {
         let Some(encoder) = declared else {
             return Ok(None);
         };
-        let weights = VisionWeights::load(device, package, &encoder)?;
+        let tower = GraphVisionTower::load(device, package, encoder)?;
         let image_preprocessor = ImageProcessor::load(device)?;
         Ok(Some(Self {
-            weights,
-            encoder,
+            tower,
             image_preprocessor,
         }))
     }
@@ -289,20 +282,20 @@ impl LoadedVision {
     /// Declared geometry of the bound tower.
     #[must_use]
     pub const fn encoder(&self) -> &infer_spi::ModalityEncoder {
-        &self.encoder
+        self.tower.encoder()
     }
 
     /// Checked request-owned device bytes for a prepared media plan.
     /// # Errors
     /// Rejects empty/overflowing grids or encoder geometry mismatches.
     pub fn footprint(&self, media: &infer_ir::MediaPlan) -> Result<u64> {
-        footprint(&self.encoder, media)
+        self.tower.footprint(media)
     }
 
     /// Exact bytes of every retained raw and prepared vision owner.
     #[must_use]
-    pub fn inventory_bytes(&self) -> u64 {
-        self.weights.inventory_bytes()
+    pub const fn inventory_bytes(&self) -> u64 {
+        self.tower.inventory_bytes()
     }
 
     /// Encode one image and return the final embedding plus declared deepstack features.
@@ -338,29 +331,7 @@ impl LoadedVision {
         grid: (usize, usize, usize),
         pixels: &[f32],
     ) -> Result<MediaEncoding> {
-        let (temporal, height, width) = grid;
-        let patches = temporal
-            .checked_mul(height)
-            .and_then(|value| value.checked_mul(width))
-            .ok_or_else(|| Error::invalid("image patch grid overflow"))?;
-        if patches == 0 {
-            return Err(Error::invalid("image patch grid is empty"));
-        }
-        let width = patch_width(&self.encoder)?;
-        if patches.checked_mul(width) != Some(pixels.len()) {
-            return Err(Error::invalid("image pixels do not match the patch grid"));
-        }
-        // The tower consumes patch embeddings and the merger folds each group into text width.
-        let taps = position_taps(grid, &self.encoder)?;
-        let embedded = patch_embed_device_positions(
-            device,
-            &self.encoder,
-            &self.weights,
-            pixels,
-            &taps,
-            patches,
-        )?;
-        self.finish_encoding(device, grid, patches, &embedded)
+        self.tower.encode_pixels(device, grid, pixels)
     }
 
     pub(crate) async fn encode_image(
@@ -397,11 +368,12 @@ impl LoadedVision {
         transform: ImageTransform,
     ) -> Result<usize> {
         let layout = transform.layout();
+        let encoder = self.tower.encoder();
         if transform.grid() != grid
-            || layout.patch() != self.encoder.patch_size
-            || layout.temporal() != self.encoder.temporal_patch_size
-            || layout.merge() != self.encoder.spatial_merge_size
-            || self.encoder.in_channels != IMAGE_CHANNELS
+            || layout.patch() != encoder.patch_size
+            || layout.temporal() != encoder.temporal_patch_size
+            || layout.merge() != encoder.spatial_merge_size
+            || encoder.in_channels != IMAGE_CHANNELS
             || !ImageCapability.supports(&transform)
         {
             return Err(Error::unsupported(
@@ -427,31 +399,8 @@ impl LoadedVision {
         patches: usize,
         input: &Allocation<f32>,
     ) -> Result<MediaEncoding> {
-        let taps = position_taps(grid, &self.encoder)?;
-        let embedded =
-            patch_embed_device_pixels(device, &self.encoder, &self.weights, input, &taps, patches)?;
-        self.finish_encoding(device, grid, patches, &embedded)
-    }
-
-    fn finish_encoding(
-        &self,
-        device: &CudaDevice,
-        grid: (usize, usize, usize),
-        patches: usize,
-        embedded: &[f32],
-    ) -> Result<MediaEncoding> {
-        let (embeddings, features) = encode_media(
-            device,
-            &self.weights,
-            &self.encoder,
-            embedded,
-            grid,
-            patches,
-        )?;
-        Ok(MediaEncoding {
-            embeddings,
-            features,
-        })
+        self.tower
+            .encode_device_patches(device, grid, patches, input)
     }
 }
 

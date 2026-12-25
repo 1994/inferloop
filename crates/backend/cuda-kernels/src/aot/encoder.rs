@@ -42,12 +42,16 @@ const PAIRED_NORM_ROWS: usize = 2;
 const QKV_PROJECTIONS: usize = 3;
 /// Supported vision-attention head dimension.
 const HEAD_DIM_64: usize = 64;
+/// Supported padded vision-attention head dimension.
+const HEAD_DIM_128: usize = 128;
 /// Supported sliding-attention head dimension.
 const HEAD_DIM_256: usize = 256;
 /// Supported full-attention head dimension.
 const HEAD_DIM_512: usize = 512;
+/// Bilinear interpolation taps per patch for vision position embeddings.
+const TAPS_PER_PATCH: usize = 4;
 /// Every entry point in the encoder PTX module.
-const ENTRIES: [&str; 31] = [
+const ENTRIES: [&str; 40] = [
     "encoder_embed_scale_bf16",
     "encoder_rmsnorm_bf16",
     "encoder_rmsnorm_bf16_v128",
@@ -64,6 +68,8 @@ const ENTRIES: [&str; 31] = [
     "encoder_ple_gate_mul_bf16",
     "encoder_bidir_attn_bf16_d64",
     "encoder_bidir_attn_bf16_d64_br32",
+    "encoder_bidir_attn_bf16_d128",
+    "encoder_bidir_attn_bf16_d128_br32",
     "encoder_bidir_attn_bf16_d256",
     "encoder_bidir_attn_bf16_d256_br32",
     "encoder_bidir_attn_bf16_d512",
@@ -75,6 +81,13 @@ const ENTRIES: [&str; 31] = [
     "encoder_scatter_rows_bf16",
     "encoder_layernorm_bias_bf16",
     "encoder_gelu_erf_bf16",
+    "encoder_gelu_tanh_bf16",
+    "encoder_silu_bf16",
+    "encoder_f32_to_bf16",
+    "encoder_add_pos_taps_bf16",
+    "encoder_split_qkv_rope_bf16",
+    "encoder_pad_heads_bf16",
+    "encoder_unpad_heads_bf16",
     "encoder_bias_add_bf16",
     "encoder_add_bf16",
     "encoder_im2col_bf16",
@@ -166,6 +179,14 @@ fn attention_launch_shape(
         }
         (HEAD_DIM_64, EncoderAttentionTile::Compact) => Ok((
             "encoder_bidir_attn_bf16_d64_br32",
+            SUB_TILES_2,
+            ATTN_THREADS_COMPACT,
+        )),
+        (HEAD_DIM_128, EncoderAttentionTile::Wide) => {
+            Ok(("encoder_bidir_attn_bf16_d128", 1, ATTN_THREADS_WIDE))
+        }
+        (HEAD_DIM_128, EncoderAttentionTile::Compact) => Ok((
+            "encoder_bidir_attn_bf16_d128_br32",
             SUB_TILES_2,
             ATTN_THREADS_COMPACT,
         )),
@@ -1045,6 +1066,240 @@ impl Encoder for FatbinEncoder {
                 Argument::I32(index(height)?),
                 Argument::I32(index(width)?),
                 Argument::I32(index(channels)?),
+            ],
+        )
+    }
+
+    fn gelu_tanh(
+        &self,
+        stream: usize,
+        out: Buffer<'_, Bf16>,
+        x: Buffer<'_, Bf16>,
+        count: usize,
+    ) -> Result<()> {
+        check_len(out, count, "gelu_tanh out")?;
+        check_len(x, count, "gelu_tanh input")?;
+        if count == 0 {
+            return Ok(());
+        }
+        self.launch(
+            stream,
+            "encoder_gelu_tanh_bf16",
+            (grid(count, BLOCK_THREADS_256)?, BLOCK_THREADS_256),
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(x),
+                Argument::I32(index(count)?),
+            ],
+        )
+    }
+
+    fn silu(
+        &self,
+        stream: usize,
+        out: Buffer<'_, Bf16>,
+        x: Buffer<'_, Bf16>,
+        count: usize,
+    ) -> Result<()> {
+        check_len(out, count, "silu out")?;
+        check_len(x, count, "silu input")?;
+        if count == 0 {
+            return Ok(());
+        }
+        self.launch(
+            stream,
+            "encoder_silu_bf16",
+            (grid(count, BLOCK_THREADS_256)?, BLOCK_THREADS_256),
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(x),
+                Argument::I32(index(count)?),
+            ],
+        )
+    }
+
+    fn f32_to_bf16(
+        &self,
+        stream: usize,
+        out: Buffer<'_, Bf16>,
+        x: Buffer<'_, f32>,
+        count: usize,
+    ) -> Result<()> {
+        check_len(out, count, "f32_to_bf16 out")?;
+        check_len(x, count, "f32_to_bf16 input")?;
+        if count == 0 {
+            return Ok(());
+        }
+        self.launch(
+            stream,
+            "encoder_f32_to_bf16",
+            (grid(count, BLOCK_THREADS_256)?, BLOCK_THREADS_256),
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(x),
+                Argument::I32(index(count)?),
+            ],
+        )
+    }
+
+    fn add_pos_taps(
+        &self,
+        stream: usize,
+        h: Buffer<'_, Bf16>,
+        pos_table: Buffer<'_, Bf16>,
+        tap_indices: Buffer<'_, u32>,
+        tap_weights: Buffer<'_, f32>,
+        (patches, hidden, table_rows): (usize, usize, usize),
+    ) -> Result<()> {
+        let total = patches
+            .checked_mul(hidden)
+            .ok_or_else(|| Error::invalid("add_pos_taps overflow"))?;
+        check_len(h, total, "add_pos_taps h")?;
+        check_len(pos_table, table_rows * hidden, "add_pos_taps table")?;
+        check_len(
+            tap_indices,
+            patches * TAPS_PER_PATCH,
+            "add_pos_taps indices",
+        )?;
+        check_len(
+            tap_weights,
+            patches * TAPS_PER_PATCH,
+            "add_pos_taps weights",
+        )?;
+        if total == 0 {
+            return Ok(());
+        }
+        self.launch(
+            stream,
+            "encoder_add_pos_taps_bf16",
+            (grid(total, BLOCK_THREADS_256)?, BLOCK_THREADS_256),
+            vec![
+                Argument::buffer(h),
+                Argument::buffer(pos_table),
+                Argument::buffer(tap_indices),
+                Argument::buffer(tap_weights),
+                Argument::I32(index(patches)?),
+                Argument::I32(index(hidden)?),
+                Argument::I32(index(table_rows)?),
+            ],
+        )
+    }
+
+    fn split_qkv_rope(
+        &self,
+        stream: usize,
+        (q_out, k_out, v_out): (Buffer<'_, Bf16>, Buffer<'_, Bf16>, Buffer<'_, Bf16>),
+        qkv: Buffer<'_, Bf16>,
+        rope: Option<(Buffer<'_, f32>, Buffer<'_, f32>)>,
+        (rows, heads, head_dim): (usize, usize, usize),
+    ) -> Result<()> {
+        if head_dim == 0 || !head_dim.is_multiple_of(2) {
+            return Err(Error::invalid("split_qkv_rope head_dim must be even"));
+        }
+        let hidden = heads
+            .checked_mul(head_dim)
+            .ok_or_else(|| Error::invalid("split_qkv_rope hidden overflow"))?;
+        let half = head_dim / 2;
+        let total_pairs = rows
+            .checked_mul(heads * half)
+            .ok_or_else(|| Error::invalid("split_qkv_rope pairs overflow"))?;
+        check_len(q_out, rows * hidden, "split_qkv_rope q_out")?;
+        check_len(k_out, rows * hidden, "split_qkv_rope k_out")?;
+        check_len(v_out, rows * hidden, "split_qkv_rope v_out")?;
+        check_len(qkv, rows * QKV_PROJECTIONS * hidden, "split_qkv_rope qkv")?;
+        let (cos_arg, sin_arg) = match rope {
+            Some((cos, sin)) => {
+                check_len(cos, rows * half, "split_qkv_rope cos")?;
+                check_len(sin, rows * half, "split_qkv_rope sin")?;
+                (Argument::buffer(cos), Argument::buffer(sin))
+            }
+            None => (Argument::Address(0), Argument::Address(0)),
+        };
+        if total_pairs == 0 {
+            return Ok(());
+        }
+        self.launch(
+            stream,
+            "encoder_split_qkv_rope_bf16",
+            (grid(total_pairs, BLOCK_THREADS_256)?, BLOCK_THREADS_256),
+            vec![
+                Argument::buffer(q_out),
+                Argument::buffer(k_out),
+                Argument::buffer(v_out),
+                Argument::buffer(qkv),
+                cos_arg,
+                sin_arg,
+                Argument::I32(index(rows)?),
+                Argument::I32(index(heads)?),
+                Argument::I32(index(head_dim)?),
+            ],
+        )
+    }
+
+    fn pad_heads(
+        &self,
+        stream: usize,
+        out: Buffer<'_, Bf16>,
+        src: Buffer<'_, Bf16>,
+        (rows, heads, src_dim, dst_dim): (usize, usize, usize, usize),
+    ) -> Result<()> {
+        if src_dim > dst_dim {
+            return Err(Error::invalid("pad_heads src_dim exceeds dst_dim"));
+        }
+        let total = rows
+            .checked_mul(heads)
+            .and_then(|n| n.checked_mul(dst_dim))
+            .ok_or_else(|| Error::invalid("pad_heads overflow"))?;
+        check_len(out, total, "pad_heads out")?;
+        check_len(src, rows * heads * src_dim, "pad_heads src")?;
+        if total == 0 {
+            return Ok(());
+        }
+        self.launch(
+            stream,
+            "encoder_pad_heads_bf16",
+            (grid(total, BLOCK_THREADS_256)?, BLOCK_THREADS_256),
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(src),
+                Argument::I32(index(rows)?),
+                Argument::I32(index(heads)?),
+                Argument::I32(index(src_dim)?),
+                Argument::I32(index(dst_dim)?),
+            ],
+        )
+    }
+
+    fn unpad_heads(
+        &self,
+        stream: usize,
+        out: Buffer<'_, Bf16>,
+        src: Buffer<'_, Bf16>,
+        (rows, heads, src_dim, dst_dim): (usize, usize, usize, usize),
+    ) -> Result<()> {
+        if src_dim > dst_dim {
+            return Err(Error::invalid("unpad_heads src_dim exceeds dst_dim"));
+        }
+        let total = rows
+            .checked_mul(heads)
+            .and_then(|n| n.checked_mul(src_dim))
+            .ok_or_else(|| Error::invalid("unpad_heads overflow"))?;
+        check_len(out, total, "unpad_heads out")?;
+        check_len(src, rows * heads * dst_dim, "unpad_heads src")?;
+        if total == 0 {
+            return Ok(());
+        }
+        self.launch(
+            stream,
+            "encoder_unpad_heads_bf16",
+            (grid(total, BLOCK_THREADS_256)?, BLOCK_THREADS_256),
+            vec![
+                Argument::buffer(out),
+                Argument::buffer(src),
+                Argument::I32(index(rows)?),
+                Argument::I32(index(heads)?),
+                Argument::I32(index(src_dim)?),
+                Argument::I32(index(dst_dim)?),
             ],
         )
     }

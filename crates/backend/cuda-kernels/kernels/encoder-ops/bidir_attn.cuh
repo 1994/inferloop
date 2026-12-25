@@ -21,7 +21,7 @@ __device__ __forceinline__ void bidir_attn_full_d_impl(
     float scale) {
   constexpr int VEC_D = D / 8;
   constexpr int VEC_D_MASK = VEC_D - 1;
-  constexpr int VEC_D_SHIFT = (VEC_D == 8) ? 3 : 5;
+  constexpr int VEC_D_SHIFT = (VEC_D == 8) ? 3 : ((VEC_D == 16) ? 4 : 5);
   constexpr int BC = 32;
   constexpr int N_TILES = D / 8;
 
