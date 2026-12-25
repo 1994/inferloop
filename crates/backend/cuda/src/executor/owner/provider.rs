@@ -98,9 +98,12 @@ impl BackendProvider for CudaBackend {
     }
     fn prepare_state_reservation(&mut self, request: StateReservation<'_>) -> Result<()> {
         self.control(|executor| {
-            if request.media.is_some() {
-                executor
-                    .prepare_state_reservation_for_media(request.capacity_tokens, request.readout)
+            if let Some(media) = request.media {
+                executor.prepare_state_reservation_for_media(
+                    request.capacity_tokens,
+                    request.readout,
+                    media,
+                )
             } else {
                 executor.prepare_state_reservation(request.capacity_tokens, request.readout)
             }

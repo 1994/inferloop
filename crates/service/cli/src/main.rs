@@ -6,6 +6,8 @@ mod constants;
 mod dispatch;
 #[cfg(native_backend)]
 mod host_quality;
+#[cfg(native_backend)]
+mod omni;
 mod support;
 
 // The executable selects the allocator for every backend's Rust host allocations.

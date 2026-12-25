@@ -14,18 +14,20 @@ impl CudaExecutor {
         capacity: usize,
         readout: OutputReadout,
     ) -> Result<()> {
-        self.prepare_reservation_for(capacity, readout)
+        self.prepare_reservation_for(capacity, readout, true, 0)
     }
 
     pub(super) fn prepare_state_reservation_for_media(
         &mut self,
         capacity: usize,
         readout: OutputReadout,
+        media: &infer_ir::MediaPlan,
     ) -> Result<()> {
         if self.loaded.is_encoder() {
             return Ok(());
         }
-        self.prepare_reservation_for(capacity, readout)
+        let media_bytes = self.loaded.media_footprint(media)?;
+        self.prepare_reservation_for(capacity, readout, false, media_bytes)
     }
 
     pub(super) fn state_reservation_bytes_for(

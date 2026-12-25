@@ -151,6 +151,12 @@ impl MediaIngest {
         }
     }
 
+    /// Borrow the model's multimodal preprocessors and imported geometry.
+    #[must_use]
+    pub fn assets(&self) -> &MultimodalAssets {
+        &self.assets
+    }
+
     /// Select backend preprocessing only for transforms that the backend explicitly supports.
     #[must_use]
     pub fn with_image_preprocessing(mut self, capability: Arc<dyn ImagePreprocessing>) -> Self {
