@@ -493,21 +493,31 @@ impl CudaExecutor {
             .loaded
             .pending_prompt_scratch_bytes(true)?
             .saturating_add(step_snapshot_bytes);
+        self.free_prefix_memory(floor).map(drop)
+    }
+
+    /// Demote device prefix snapshots to host RAM until `floor` bytes are available. Whether
+    /// they are.
+    ///
+    /// # Errors
+    /// Propagates device memory queries and reclaim failures.
+    pub(super) fn free_prefix_memory(&mut self, floor: u64) -> Result<bool> {
         // Snapshots free their memory in stream order, and freed memory counts as available at
         // once. Only temporaries of page gathers are held until those copies ran.
         let device = self.loaded.device();
         device.tile().reap()?;
-        while self.prefix.bytes() > 0 && self.physical_available()? < floor {
-            // The kernel stream holds nothing but those gathers here, so this wait is short; it
+        while self.physical_available()? < floor {
+            // The kernel stream holds little but those gathers here, so this wait is short; it
             // does not cover the copies to the host.
             device.tile().drain_stream()?;
-            if self.physical_available()? >= floor
-                || !self.prefix.evict_hot(device, self.slots.as_mut())
-            {
+            if self.physical_available()? >= floor {
                 break;
             }
+            if self.prefix.bytes() == 0 || !self.prefix.evict_hot(device, self.slots.as_mut()) {
+                return Ok(false);
+            }
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn prepare_execution(&mut self) -> Result<()> {
@@ -725,10 +735,7 @@ impl CudaExecutor {
             // driver modules resident even after their tensor owners are reclaimed.
             let allocated = self
                 .capture_pool_plan(attempt, capacity, (baseline, envelope), &plan)
-                .and_then(|()| {
-                    self.physical_available()
-                        .map(|free| baseline.saturating_sub(free))
-                });
+                .and_then(|()| self.allocatable().map(|free| baseline.saturating_sub(free)));
             if let Ok(allocated_bytes) = allocated
                 && allocated_bytes <= envelope
             {
@@ -1067,7 +1074,7 @@ impl CudaExecutor {
         }
         let capacity = pool.capacity();
         let width = pool.width();
-        let remaining = self.physical_available().map_or(0, |free| {
+        let remaining = self.allocatable().map_or(0, |free| {
             envelope.saturating_sub(baseline.saturating_sub(free))
         });
         let mut programs: Vec<&mut DeviceProgram> = self
@@ -1096,11 +1103,7 @@ impl CudaExecutor {
         let bursts = capture_bursts(&self.loaded, capacity, &mut programs, worker, &rungs);
         worker.bursts = bursts;
         // An estimate can miss capture overhead; the serving pool must not pay for that.
-        let free = self
-            .loaded
-            .device()
-            .allocatable_memory_bytes()
-            .map(|free| free.saturating_sub(self.loaded.profile().device_headroom_bytes()));
+        let free = self.loaded.device().allocatable_memory_bytes();
         if free.is_ok_and(|free| baseline.saturating_sub(free) > envelope) {
             tracing::info!(target: "infer::executor", envelope,
                 "multi-sequence prompt graphs exceeded the envelope; prompts replay on the worker");

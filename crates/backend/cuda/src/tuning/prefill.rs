@@ -8,7 +8,7 @@ const MIN_DELEGATED_WEIGHT_ELEMENTS: usize = 2 * 1024 * 1024;
 const MIN_DELEGATED_DENSE_ROWS: usize = 32;
 const MIN_DELEGATED_DENSE_OUTPUTS: usize = 16;
 const MIN_DELEGATED_DENSE_COLUMNS: usize = 256;
-const MIN_DELEGATED_DENSE_OPS: usize = 4 * 1024 * 1024;
+const MIN_DELEGATED_DENSE_OPS: usize = 1024 * 1024;
 const TENSOR_CORE_MULTIPLE: usize = 8;
 
 pub const fn delegate_dense(m: usize, n: usize, k: usize) -> bool {

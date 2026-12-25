@@ -61,7 +61,7 @@ impl Builder {
             json!({"backend":engine.program().backend}),
         );
         let registry = engine.backend().registry()?;
-        for operation in &engine.program().operations {
+        for operation in engine.program().operations.iter() {
             let op = self.node("op", operation.op.id.get(), json!(&operation.op));
             let kernel = self.node(
                 "kernel",

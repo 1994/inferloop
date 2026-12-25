@@ -21,6 +21,8 @@ use infer_models::{
     convert_float_bytes, validate_float_bytes,
 };
 
+pub(super) mod nvfp4_blocks;
+
 /// Host-copy limit for one weight that must be materialized on the host (gathered or GGUF views,
 /// float conversion). Contiguous tensors streamed from the file mapping are not bounded by it.
 pub(super) const STAGING: u64 = 2 * 1024 * 1024 * 1024;

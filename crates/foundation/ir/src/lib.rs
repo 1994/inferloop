@@ -41,7 +41,7 @@ pub use diagnostics::{
 pub use execution::{
     CompiledOp, CostEstimate, DecisionWindow, DeferReason, DeferredWork, ExecutionIr,
     ExecutionProgram, ExecutionRole, ExecutionTask, GraphVariant, ModelOutput, Operation,
-    OperationIr, PlannedWork, ReadyWork, ResourceSnapshot, SchedulingDecision, StepPlan,
+    OperationIr, PlannedWork, ReadyWork, ResourceSnapshot, SchedulingDecision, Shared, StepPlan,
     TaskOutput,
 };
 pub use fusion::{

@@ -112,7 +112,8 @@ fn swiglu_plan(
 ) -> BTreeMap<usize, Swiglu> {
     use infer_ir::TensorOp;
     let mut plan = BTreeMap::new();
-    if weights.fusion.is_some() {
+    // The fused quantizers read F32 gate and up rows.
+    if weights.fusion.is_some() || weights.activation_dtype == ActivationDtype::Bf16 {
         return plan;
     }
     let (producer, readers) = dataflow(graph);
@@ -1209,8 +1210,8 @@ fn record_prompt_dense_bf16(
     if let Some(support) = delegated.as_deref_mut() {
         support.clear_narrow_cache();
     }
-    nvfp4.clear_quant_reuse();
     if let Some(dense) = weight.dense() {
+        nvfp4.clear_quant_reuse();
         return record_prompt_dense_bf16_weight(
             scope,
             weights,
@@ -1226,7 +1227,20 @@ fn record_prompt_dense_bf16(
     } else {
         0
     };
-    let [widened, out_f32] = arena.bridge_slices([input.len(), out_len])?;
+    // The output leads the bridge: a library GEMM accepts only an aligned one.
+    let [out_f32, widened] = arena.bridge_slices([out_len, input.len()])?;
+    if out_len > 0
+        && nvfp4.record_library_bf16(
+            (&weights.kernels, scope),
+            (weight, weights.activation_quantization(node.inputs[1])),
+            (input, columns),
+            (output_memory.buffer_bf16().map_err(error)?, out_f32),
+            width,
+        )?
+    {
+        return Ok(());
+    }
+    nvfp4.clear_quant_reuse();
     let flat = if out_len > 0 {
         out_f32
     } else {

@@ -162,6 +162,9 @@ pub struct ProgramWeights {
     pub activation_dtype: ActivationDtype,
     pub projections: BTreeMap<TensorId, ProjectionWeight>,
     pub input_scales: BTreeMap<TensorId, f32>,
+    /// NVFP4 projections the load re-encoded from floating point. Their graph keeps BF16
+    /// activations; a checkpoint's own NVFP4 projections keep the fused F32 paths.
+    pub reencoded_fp4: BTreeSet<TensorId>,
     pub fp8_inputs: BTreeSet<TensorId>,
     /// Capture the chunked gated-delta prompt kernel rather than the per-token one.
     pub chunked_recurrent: bool,
@@ -702,7 +705,7 @@ impl DeviceProgram {
             table_root: None,
             lanes_attention: None,
             burst: None,
-            verify_vendor: None,
+            pool_vendor: None,
         };
         self.batch = Some(builder.build()?);
         let prompt = retained_prompt_lanes(&self.prompts);
@@ -965,7 +968,7 @@ impl DeviceProgram {
             table_root: None,
             lanes_attention: None,
             burst: None,
-            verify_vendor: None,
+            pool_vendor: None,
         }
         .build_program(geometry, arena, metadata, fusion, forward_captured)
     }

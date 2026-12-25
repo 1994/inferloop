@@ -168,13 +168,15 @@ impl RowWindow {
     /// Upload the table rows `indices` names and point each index at its row in the window.
     fn load(&mut self, device: &CudaDevice, indices: &mut [u32]) -> Result<()> {
         self.scratch.clear();
-        let active = indices
-            .iter_mut()
-            .filter(|index| **index != PLE_INACTIVE_ROW);
+        let active = |index: &u32| *index != PLE_INACTIVE_ROW;
+        let rows = indices
+            .iter()
+            .copied()
+            .filter(active)
+            .map(|index| index as usize);
+        self.table.append_raw_rows(rows, &mut self.scratch)?;
+        let active = indices.iter_mut().filter(|index| active(index));
         for (slot, index) in (0u32..).zip(active) {
-            let row = usize::try_from(*index)
-                .map_err(|_| Error::invalid("PLE row index exceeds usize"))?;
-            self.table.append_raw_row(row, &mut self.scratch)?;
             *index = slot;
         }
         self.upload.copy_at(device, &self.device, 0, &self.scratch)

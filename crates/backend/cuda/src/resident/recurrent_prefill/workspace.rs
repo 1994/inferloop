@@ -8,9 +8,9 @@ use super::super::recurrent_lowering::{
 use super::super::shaped::StateTensor;
 use super::super::{buffers::buffer, capture::error};
 use super::{
-    ORDERED_BLOCK, ORDERED_DIM, ORDERED_WIDTHS, boundary,
+    ORDERED_BLOCK, ORDERED_DIM, boundary,
     budget::{enabled, opted_in, ordered},
-    prepared,
+    ordered_width, prepared,
 };
 use crate::constants::GDN_PROJECTED_INPUTS;
 use crate::kernel_source::runtime::Allocation;
@@ -38,11 +38,16 @@ pub struct Workspace {
     boundary: Option<batch::States>,
 }
 impl Workspace {
+    /// The workspace of a prompt graph of `lanes` rows, inside `wider`, the workspace of a wider
+    /// graph replayed on the same stream, where that one has the memory.
+    /// # Errors
+    /// Reports a failed allocation.
     pub(crate) fn new(
         device: &CudaDevice,
         graph: &DataflowGraph,
         weights: &ProgramWeights,
         lanes: usize,
+        wider: Option<&Self>,
     ) -> Result<Self> {
         // Shared F32 inputs and independent 16-column blocks preserve the scalar norm, prediction and readout trees.
         // Captured 64/256-row fixtures and the complete checkpoint agree bit for bit.
@@ -78,7 +83,7 @@ impl Workspace {
                         .all(|id| !weights.constants.contains_key(id))
                 {
                     let shape = [key_heads, value_heads, key_dim, lanes];
-                    let selected = if key_dim == ORDERED_DIM && ORDERED_WIDTHS.contains(&lanes) {
+                    let selected = if key_dim == ORDERED_DIM && ordered_width(lanes) {
                         Some(ORDERED_BLOCK)
                     } else if state::value_split_override() {
                         Some(state::value_block(value_dim).map_err(device_error)?)
@@ -102,15 +107,24 @@ impl Workspace {
             } = node.op
                 && !buffers.contains_key(&(value_heads, value_dim))
             {
-                buffers.insert(
-                    (value_heads, value_dim),
-                    device.runtime().zeros(value_heads * lanes * value_dim)?,
-                );
+                let key = (value_heads, value_dim);
+                let elements = value_heads * lanes * value_dim;
+                let output = match wider.and_then(|wider| wider.buffers.get(&key)) {
+                    Some(wider) => wider.slice(0..elements)?,
+                    None => device.runtime().zeros(elements)?,
+                };
+                buffers.insert(key, output);
             }
         }
         Ok(Self {
             buffers,
-            prepared: prepared::allocate(device, graph, weights, lanes)?,
+            prepared: prepared::allocate(
+                device,
+                graph,
+                weights,
+                lanes,
+                wider.map(|wider| &wider.prepared),
+            )?,
             lanes,
             wy_blocks,
             prefer_wy: opted_in || !legacy_shapes,
@@ -430,7 +444,7 @@ fn record_delta(
     };
     if key_dim == ORDERED_DIM
         && [ORDERED_BLOCK, ORDERED_DIM].contains(&block)
-        && ORDERED_WIDTHS.contains(&lanes)
+        && ordered_width(lanes)
     {
         #[cfg(test)]
         super::ORDERED_CAPTURE_COUNT.set(super::ORDERED_CAPTURE_COUNT.get() + 1);

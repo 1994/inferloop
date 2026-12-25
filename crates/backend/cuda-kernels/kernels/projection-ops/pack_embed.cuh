@@ -81,6 +81,23 @@ extern "C" __global__ void proj_channel_scale(
     }
 }
 
+// `proj_channel_scale` of `raw` into BF16.
+extern "C" __global__ void proj_channel_scale_bf16(
+    __nv_bfloat16* out,
+    const float* raw,
+    const float* row_scale,
+    const float* col_scale,
+    int rows,
+    int cols
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r = blockIdx.y;
+    if (r < rows && c < cols) {
+        const size_t idx = static_cast<size_t>(r) * cols + c;
+        out[idx] = __float2bfloat16((raw[idx] * row_scale[r]) * col_scale[c]);
+    }
+}
+
 // Tile `[rows, groups]` block scales for cuBLASLt: 128 rows by 4 groups to a tile, tiles in row
 // order. Rows past the end of the last tile are zero, as the library requires.
 extern "C" __global__ void proj_tile_fp4_scales(

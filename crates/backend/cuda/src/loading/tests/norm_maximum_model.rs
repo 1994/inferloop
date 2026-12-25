@@ -1,6 +1,7 @@
 //! Actual checkpoint activations: compare full hidden/logit/state bits, not just greedy tokens.
 use super::super::{LoadOptions, LoadedModel};
 use super::quant_reuse_model::{outputs, program_states};
+use crate::resident::ActivationDtype;
 use crate::resident::DeviceProgram;
 use crate::{
     AttentionProfile,
@@ -52,6 +53,8 @@ fn checkpoint_bits(profile: AttentionProfile, width: usize, narrow: usize) -> Re
             chunked_recurrent: true,
             attention_profile: profile,
             media: MediaLimits::NONE,
+            // Fusing the norm's maximum and reusing codes belong to the F32 arena.
+            activation_dtype: Some(ActivationDtype::F32),
             ..LoadOptions::with_machine_table()
         },
     )?;
@@ -159,6 +162,8 @@ fn bf16_precise_prefix_matches_canonical_checkpoint_bits() -> Result<()> {
             autotune: false,
             attention_profile: AttentionProfile::Bf16,
             media: MediaLimits::NONE,
+            // Fusing the norm's maximum and reusing codes belong to the F32 arena.
+            activation_dtype: Some(ActivationDtype::F32),
             ..LoadOptions::with_machine_table()
         },
     )?;

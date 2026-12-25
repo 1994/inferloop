@@ -39,18 +39,13 @@ use super::{
 };
 use crate::attention_profile::precise_prefix_positions;
 use crate::constants::AUX_KERNEL_TILE;
-use crate::constants::EXTRA_WIDE_PREFILL_LANES;
 use crate::constants::INACTIVE_LANE_STATE_POSITION;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::constants::MAX_POOL_SLOTS;
-use crate::constants::MAX_PREFILL_LANES;
 use crate::constants::MAX_VERIFICATION_WIDTH;
 use crate::constants::METADATA_FIELDS;
-use crate::constants::MID_PREFILL_LANES;
 use crate::constants::MTP_KV_OFFSET;
 use crate::constants::PREFILL_LANES;
-use crate::constants::WIDE_PREFILL_LANES;
-use crate::constants::WIDER_PREFILL_LANES;
 use crate::constants::WIDEST_PREFILL_LANES;
 use crate::device::cublaslt::Support;
 use crate::device::{CudaDevice, ReadbackSource, device_error};
@@ -150,9 +145,18 @@ enum PromptReadout {
     StateOnly,
 }
 
+/// Which readouts a prompt width captures a graph for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptVariants {
+    /// One graph for a prompt's middle chunks and one for its last.
+    MiddleAndLast,
+    /// Only the last chunk's graph, which middle chunks replay too.
+    Last,
+}
+
 /// Prompt readout variants captured against the same shared scratch.
 struct PromptGraphs {
-    prefill: Graph,
+    prefill: Option<Graph>,
     prefill_last: Graph,
     #[cfg(test)]
     state_prefill: Option<Graph>,
@@ -177,7 +181,8 @@ pub(super) struct BatchGraph {
     readout: Option<Graph>,
     readbacks: Readbacks,
     token_readout: Option<token_readout::TokenReadout>,
-    prefill: Graph,
+    /// Graph of a chunk that reads no logits; `prefill_last` stands in when absent.
+    prefill: Option<Graph>,
     prefill_last: Graph,
     precise: Option<PromptGraphs>,
     #[cfg(test)]
@@ -235,9 +240,9 @@ pub(super) struct BatchBuilder<'a> {
     pub weights: &'a ProgramWeights,
     pub nvfp4: &'a mut nvfp4_gemm::Workspace,
     pub delegated: Option<&'a mut Support>,
-    /// Vendor GEMMs for the dense projections of pooled verification wider than the multi-row
-    /// kernels' sweet spot; its shapes are warmed before each verify graph is captured.
-    pub verify_vendor: Option<&'a mut Support>,
+    /// Vendor GEMMs for the dense projections of pooled graphs wider than the multi-row kernels'
+    /// sweet spot; their shapes are warmed before each graph is captured.
+    pub pool_vendor: Option<&'a mut Support>,
     pub attention: &'a mut attention_decode::Workspace,
     pub states: &'a mut States,
     pub fp8_states: &'a mut NarrowCaches,
@@ -325,7 +330,11 @@ impl BatchBuilder<'_> {
         let mut prompts = Vec::new();
         for width in geometry.prompt_widths() {
             self.width = width;
-            prompts.push(self.build()?);
+            prompts.push(if geometry.stepped(width) {
+                self.build32(PromptVariants::Last)?
+            } else {
+                self.build()?
+            });
         }
         prompts.reverse();
         Ok((batch, prompts))
@@ -364,6 +373,8 @@ impl BatchBuilder<'_> {
         {
             return Err(Error::invalid("slot decode lanes"));
         }
+        self.warm_pool_vendor(width)?;
+        fusion_batch::warm(self, width)?;
         let mut arena = slot_arena(self.device, self.graph, self.weights, width)?;
         let (metadata_owner, metadata) = batched_metadata(self.device, width)?;
         let mut profile = profile::SlotProfile::for_weights(self.device, self.weights);
@@ -569,28 +580,28 @@ impl BatchBuilder<'_> {
         arena: &mut ActivationArena,
         (metadata, metadata_owner): (&[Allocation<i32>], &Allocation<i32>),
         (lane_states, lane_fp8): (&mut [States], &mut [NarrowCaches]),
-        fusable: bool,
     ) -> Result<()> {
         let width = lane_states.len();
         if node.op == TensorOp::Linear {
-            if fusable
-                && mlp.record(
-                    scope,
-                    (index, &self.graph.nodes),
-                    arena,
-                    self.weights,
-                    self.nvfp4,
-                    None,
-                )?
-            {
+            if mlp.record(
+                scope,
+                (index, &self.graph.nodes),
+                arena,
+                self.weights,
+                self.nvfp4,
+                None,
+            )? {
                 return Ok(());
             }
+            let vendor =
+                batch_projection::pool_vendor_extents(self.graph, self.weights, node, width)
+                    .and(self.pool_vendor.as_deref_mut());
             return batch_projection::record_slots(
                 scope,
                 node,
                 arena,
                 self.weights,
-                (self.nvfp4, None),
+                (self.nvfp4, vendor),
                 None,
             );
         }
@@ -666,7 +677,7 @@ impl BatchBuilder<'_> {
             let mut skip_through: Option<usize> = None;
             for (index, node) in self.graph.nodes.iter().enumerate() {
                 if skip_through.is_some_and(|until| index <= until)
-                    || (fusion.is_none() && mlp.absorbs(index))
+                    || mlp.absorbs(index)
                     || index < covered
                 {
                     continue;
@@ -676,21 +687,19 @@ impl BatchBuilder<'_> {
                     self.nvfp4.clear_quant_reuse();
                     continue;
                 }
-                if fusion.is_none() {
-                    let mut active_profile = if read_logits { profile.as_mut() } else { None };
-                    let (emitted, absorbed) = self.emit_slot_fused_norm(
-                        scope,
-                        (&mlp, index, node),
-                        arena,
-                        &mut active_profile,
-                    )?;
-                    if emitted {
-                        skip_through = absorbed;
-                        continue;
-                    }
+                let mut active_profile = if read_logits { profile.as_mut() } else { None };
+                let (emitted, absorbed) = self.emit_slot_fused_norm(
+                    scope,
+                    (&mlp, index, node),
+                    arena,
+                    &mut active_profile,
+                )?;
+                if emitted {
+                    skip_through = absorbed;
+                    continue;
                 }
-                // A profiled graph keeps one boundary per node; prompt fusion owns its nodes.
-                let fusable = fusion.is_none() && profile.is_none();
+                // A profiled graph keeps one boundary per node.
+                let fusable = profile.is_none();
                 covered = index
                     + self.record_slot_run(
                         scope,
@@ -723,7 +732,6 @@ impl BatchBuilder<'_> {
                     arena,
                     (metadata, metadata_owner),
                     (lane_states, lane_fp8),
-                    fusion.is_none(),
                 )?;
             }
             if read_logits && let Some(profile) = profile.as_mut() {
@@ -835,22 +843,14 @@ impl BatchBuilder<'_> {
 
     pub fn build(&mut self) -> Result<BatchGraph> {
         let width = self.width;
-        if !(2..=MAX_VERIFICATION_WIDTH).contains(&width)
-            && ![
-                PREFILL_LANES,
-                MID_PREFILL_LANES,
-                MAX_PREFILL_LANES,
-                WIDE_PREFILL_LANES,
-                EXTRA_WIDE_PREFILL_LANES,
-                WIDER_PREFILL_LANES,
-                WIDEST_PREFILL_LANES,
-            ]
-            .contains(&width)
-        {
+        let verification = (2..=MAX_VERIFICATION_WIDTH).contains(&width);
+        let prompt = (PREFILL_LANES..=WIDEST_PREFILL_LANES).contains(&width)
+            && width.is_multiple_of(PREFILL_LANES);
+        if !verification && !prompt {
             return Err(Error::invalid("verification width"));
         }
         if width >= PREFILL_LANES {
-            return self.build32();
+            return self.build32(PromptVariants::MiddleAndLast);
         }
         // Verification records stateless nodes once over a batched arena whose rows the lanes
         // alias; per-lane stateful nodes and the prompt captures keep their lane views.
@@ -889,7 +889,7 @@ impl BatchBuilder<'_> {
             readout,
             state_offset: Self::state_offset(self.weights),
             readbacks: Readbacks::pairs(self.device, &hidden, &logits)?,
-            prefill,
+            prefill: Some(prefill),
             prefill_last,
             precise: None,
             #[cfg(test)]
@@ -966,7 +966,7 @@ impl BatchBuilder<'_> {
     }
 
     /// Scratch for a narrower prompt rung that views `wider`'s storage, so a rung costs its own
-    /// recurrent workspace and logits row but no second arena. Sharing is sound for the reason
+    /// logits row and views the rest. Sharing is sound for the reason
     /// one width's scratch serves every sequence: prompt replays are serialized on the device
     /// stream and nothing reads the scratch after its replay.
     fn narrowed_scratch(
@@ -989,13 +989,14 @@ impl BatchBuilder<'_> {
         };
         let arena = owner.arena.narrowed(self.graph, width, single)?;
         let partials = owner.partials.narrowed(width)?;
+        let readouts = owner.readouts.clone();
         let fusion = match owner.fusion.as_ref() {
             Some(fusion) => Some(fusion.narrowed(width)?),
             None => None,
         };
         drop(owner);
         Ok(PromptScratch::viewing(
-            (arena, row, partials),
+            (arena, row, partials, readouts),
             recurrent,
             fusion,
             Arc::clone(wider),
@@ -1010,7 +1011,7 @@ impl BatchBuilder<'_> {
         self.device.runtime().zeros(self.external.len()).map(Some)
     }
 
-    fn build32(&mut self) -> Result<BatchGraph> {
+    fn build32(&mut self, variants: PromptVariants) -> Result<BatchGraph> {
         #[cfg(test)]
         self.attention.taps.prepare(
             self.device,
@@ -1050,22 +1051,18 @@ impl BatchBuilder<'_> {
             ),
             (&mut profile, &mut precise_profile),
             &mut shared,
-            prompt_row.as_ref(),
+            (prompt_row.as_ref(), variants),
         )?;
-        drop(shared);
         let mut readout_entries = Vec::new();
-        let hidden = vec![take_readout(
-            self.device,
-            &arena,
-            self.graph.hidden,
-            &mut readout_entries,
-        )?];
+        let hidden =
+            vec![shared.readout(self.device, &arena, self.graph.hidden, &mut readout_entries)?];
         let logits = vec![take_result(&arena, self.graph.logits)?];
         let features = self
             .graph
             .features
-            .map(|id| take_readout(self.device, &arena, Some(id), &mut readout_entries))
+            .map(|id| shared.readout(self.device, &arena, Some(id), &mut readout_entries))
             .transpose()?;
+        drop(shared);
         let readout_refs: Vec<_> = readout_entries
             .iter()
             .map(|(id, out)| (&arena, *id, out))
@@ -1118,10 +1115,10 @@ impl BatchBuilder<'_> {
             &mut Option<profile::PrefillProfile>,
         ),
         scratch: &mut PromptScratch,
-        prompt_row: Option<&Allocation<f32>>,
+        readout: (Option<&Allocation<f32>>, PromptVariants),
     ) -> Result<PromptCaptures> {
         let (profile, precise_profile) = profiles;
-        let regular = self.capture_prompt_graphs(arena, metadata, profile, scratch, prompt_row)?;
+        let regular = self.capture_prompt_graphs(arena, metadata, profile, scratch, readout)?;
         // Both variants retain the same arenas, state and metadata. A configured canonical
         // prefix needs its own graphs; without one the variant is never replayed.
         let precise = if self.weights.fusion.is_none()
@@ -1130,7 +1127,7 @@ impl BatchBuilder<'_> {
         {
             self.attention.precise_prefill(true);
             let result =
-                self.capture_prompt_graphs(arena, metadata, precise_profile, scratch, prompt_row);
+                self.capture_prompt_graphs(arena, metadata, precise_profile, scratch, readout);
             self.attention.precise_prefill(false);
             Some(result?)
         } else {
@@ -1145,7 +1142,7 @@ impl BatchBuilder<'_> {
         metadata: PromptMetadata<'_>,
         profile: &mut Option<profile::PrefillProfile>,
         scratch: &mut PromptScratch,
-        prompt_row: Option<&Allocation<f32>>,
+        (prompt_row, variants): (Option<&Allocation<f32>>, PromptVariants),
     ) -> Result<PromptGraphs> {
         let PromptScratch {
             partials,
@@ -1153,14 +1150,17 @@ impl BatchBuilder<'_> {
             fusion,
             ..
         } = scratch;
-        let prefill = self.capture32(
-            arena,
-            metadata,
-            PromptReadout::Hidden,
-            profile.as_mut(),
-            (partials, recurrent, fusion),
-            prompt_row,
-        )?;
+        let prefill = match variants {
+            PromptVariants::MiddleAndLast => Some(self.capture32(
+                arena,
+                metadata,
+                PromptReadout::Hidden,
+                profile.as_mut(),
+                (partials, recurrent, fusion),
+                prompt_row,
+            )?),
+            PromptVariants::Last => None,
+        };
         #[cfg(test)]
         let state_prefill = if prefill_demand::enabled() {
             Some(self.capture32(
@@ -1207,16 +1207,27 @@ impl BatchBuilder<'_> {
         &self,
         wider: Option<&Arc<Mutex<PromptScratch>>>,
     ) -> Result<PromptScratch> {
-        let recurrent =
-            recurrent_prefill::Workspace::new(self.device, self.graph, self.weights, self.width)?;
+        let workspace = |wider: Option<&recurrent_prefill::Workspace>| {
+            recurrent_prefill::Workspace::new(
+                self.device,
+                self.graph,
+                self.weights,
+                self.width,
+                wider,
+            )
+        };
         let recurrent = match wider {
             Some(wider) => {
                 let owner = wider
                     .lock()
                     .map_err(|_| Error::invariant("prompt scratch poisoned"))?;
-                recurrent.sharing_boundary(&owner.recurrent, self.graph, self.weights)
+                workspace(Some(&owner.recurrent))?.sharing_boundary(
+                    &owner.recurrent,
+                    self.graph,
+                    self.weights,
+                )
             }
-            None => recurrent.allocating_boundary(self.device, self.graph, self.weights)?,
+            None => workspace(None)?.allocating_boundary(self.device, self.graph, self.weights)?,
         };
         // A ladder rung views the widest scratch, captured first, rather than allocating.
         if let Some(wider) = wider {
@@ -1841,7 +1852,7 @@ impl BatchBuilder<'_> {
         result.map_err(device_error)
     }
 
-    /// Record the fused routed-expert or stream-residual run that opens at `index` over every
+    /// Record the fused routed-expert, stream-residual or gated-product run that opens at `index` over every
     /// prompt row; return how many nodes it covered. The run neither takes nor feeds a
     /// quantized-activation role, and holds no node of a planned MLP.
     fn record_prompt_row_run(
@@ -1902,7 +1913,10 @@ impl BatchBuilder<'_> {
         let covered = if experts {
             capture.record_moe_fused_run(self.graph, index)?
         } else {
-            capture.record_hc_fused_run(self.graph, index)?
+            match capture.record_hc_fused_run(self.graph, index)? {
+                0 => capture.record_product_run(self.graph, index)?,
+                covered => covered,
+            }
         };
         if covered == 0 {
             return Ok(0);
@@ -2692,7 +2706,7 @@ impl BatchGraph {
                 .graph
                 .as_ref()
                 .ok_or_else(|| Error::invalid("prompt-only batch cannot verify"))?,
-            Some(false) => &self.prefill,
+            Some(false) => self.prefill.as_ref().unwrap_or(&self.prefill_last),
             Some(true) => &self.prefill_last,
         };
         Self::update_metadata(
@@ -2911,14 +2925,16 @@ impl BatchGraph {
     }
 
     fn prompt_readout_graph<'a>(
-        regular: (&'a Graph, &'a Graph),
+        regular: (Option<&'a Graph>, &'a Graph),
         selected: Option<&'a PromptGraphs>,
         state: Option<&'a Graph>,
         readout: Option<bool>,
         read_hidden: bool,
     ) -> Result<&'a Graph> {
-        let prefill = selected.map_or(regular.0, |graphs| &graphs.prefill);
         let last = selected.map_or(regular.1, |graphs| &graphs.prefill_last);
+        let prefill = selected
+            .map_or(regular.0, |graphs| graphs.prefill.as_ref())
+            .unwrap_or(last);
         match readout {
             Some(false) => {
                 #[cfg(test)]
@@ -2962,7 +2978,7 @@ impl BatchGraph {
         #[cfg(not(test))]
         let state = None;
         let graph = Self::prompt_readout_graph(
-            (&self.prefill, &self.prefill_last),
+            (self.prefill.as_ref(), &self.prefill_last),
             self.precise.as_ref().filter(|_| precise),
             state,
             prefill,
@@ -3035,7 +3051,8 @@ impl BatchGraph {
         if rows.is_ok()
             && let Some(profile) = profile
         {
-            profile.report(prefill == Some(true), tokens.len(), position);
+            let last = prefill == Some(true) || self.prefill.is_none();
+            profile.report(last, tokens.len(), position);
         }
         Self::prompt_rows(rows?, (tokens.len(), hidden_dim), read_hidden)
     }

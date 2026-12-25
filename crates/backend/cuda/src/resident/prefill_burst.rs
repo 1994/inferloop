@@ -264,7 +264,7 @@ fn workspaces(
     attention.prepare_mma(device, graph, weights, reach, SEGMENT_ROWS)?;
     attention.prepare_sparse(device, graph, SEGMENT_ROWS)?;
     attention.prepare_prefill(device, graph, weights, SEGMENT_ROWS);
-    let recurrent = recurrent_prefill::Workspace::new(device, graph, weights, SEGMENT_ROWS)?;
+    let recurrent = recurrent_prefill::Workspace::new(device, graph, weights, SEGMENT_ROWS, None)?;
     Ok((attention, recurrent))
 }
 
@@ -452,7 +452,7 @@ impl PromptBurst {
             table_root: None,
             lanes_attention: None,
             burst: Some(binding),
-            verify_vendor: None,
+            pool_vendor: None,
         };
         let partials = match storage.scratch_partials.take() {
             Some(partials) => partials,

@@ -5,8 +5,8 @@ use crate::resident::planning::profile::TIMING_VARIANTS;
 use infer_core::{Error, Result, StateId};
 use infer_ir::ExecutableEncoding::GroupedInt;
 use infer_ir::{
-    DeviceCapabilities, ExecutionProgram, ExecutionTask, ExecutionTiming, GroupedIntFormat,
-    ModelIr, PageGrowth, PrefillGeometry, StepPlan, TaskOutput, TimingSource,
+    DataflowGraph, DeviceCapabilities, ExecutionProgram, ExecutionTask, ExecutionTiming,
+    GroupedIntFormat, ModelIr, PageGrowth, PrefillGeometry, StepPlan, TaskOutput, TimingSource,
 };
 use infer_spi::{BackendProvider, StateReservation};
 use std::collections::BTreeSet;
@@ -77,11 +77,11 @@ impl BackendProvider for CudaBackend {
     fn set_waker(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
         self.flight.set_waker(wake);
     }
-    fn execution_graph(&self, model: &ModelIr) -> Result<infer_ir::DataflowGraph> {
+    fn execution_graph(&self, model: &ModelIr) -> Result<DataflowGraph> {
         if model != self.model() {
             return Err(Error::invalid("execution graph model mismatch"));
         }
-        Ok(self.view.program.dataflow.clone())
+        Ok(DataflowGraph::clone(&self.view.program.dataflow))
     }
     fn validate_program(&self, model: &ModelIr, program: &ExecutionProgram) -> Result<()> {
         let expected = &self.view.program;

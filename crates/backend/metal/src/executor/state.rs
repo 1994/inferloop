@@ -150,7 +150,7 @@ impl MetalBackend {
             || p.backend != BackendKind::Metal
             || p.model != model.id
             || p.precision != PrecisionPlan::f32()
-            || p.dataflow != self.executor.graph
+            || *p.dataflow != self.executor.graph
             || p.operations.len() != self.executor.graph.nodes.len()
             || p.operations
                 .iter()

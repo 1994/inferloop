@@ -17,6 +17,8 @@ pub const REP_MS: u64 = 100;
 pub const MIN_REPS: usize = 10;
 /// Maximum paired repetitions captured in a measurement window.
 pub const MAX_REPS: usize = 30;
+/// Paired repetitions of one streaming measurement.
+const STREAMING_REPS: usize = 5;
 /// CUDA JIT optimization level required for representative kernel timing.
 pub const RELEASE_JIT_OPT_LEVEL: u8 = 3;
 /// Linear interpolation weight of both central samples for an even-sized median.
@@ -161,6 +163,29 @@ pub fn measure_graphs(
         candidate,
         &timing_options(clear_l2),
         order,
+    )
+}
+
+/// Time two captured graphs over an operand larger than the L2 cache, which every launch reads
+/// from memory whatever ran before it: a few pairs settle such a choice, without a cache flush.
+pub fn measure_streaming(
+    device: &CudaDevice,
+    baseline: &Graph,
+    candidate: &Graph,
+) -> Result<PairedTimes> {
+    let options = Timing {
+        warmup: Duration::ZERO,
+        rep: Duration::ZERO,
+        min_reps: STREAMING_REPS,
+        max_reps: STREAMING_REPS,
+        clear_l2: false,
+    };
+    paired(
+        device,
+        baseline,
+        candidate,
+        &options,
+        MeasurementOrder::BaselineFirst,
     )
 }
 

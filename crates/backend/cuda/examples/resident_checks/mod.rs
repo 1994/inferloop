@@ -77,6 +77,7 @@ fn empty_check_weights(device: &CudaDevice) -> ProgramWeights {
         kv_element: NarrowElement::default(),
         tiling: BTreeMap::new(),
         fusion: None,
+        reencoded_fp4: BTreeSet::new(),
         fp8_inputs: BTreeSet::new(),
         input_scales: BTreeMap::new(),
         projections: BTreeMap::new(),

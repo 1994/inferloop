@@ -93,6 +93,7 @@ fn fixture_at(
         tiling: BTreeMap::new(),
         fp8_inputs: BTreeSet::new(),
         input_scales: BTreeMap::new(),
+        reencoded_fp4: BTreeSet::new(),
         rope_axes: BTreeMap::new(),
         rope_frequencies: BTreeMap::new(),
         ple_staging: None,
@@ -200,7 +201,7 @@ fn chunked_recurrence_matches_per_lane_at_model_geometry() -> Result<()> {
 fn default_ordered_prefill_matches_legacy_capture_bits() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
-    for width in super::super::ORDERED_WIDTHS {
+    for width in super::super::ORDERED_WIDTHS.into_iter().chain([1920]) {
         let (graph, mut weights) = fixture_at(&device, (16, 48, super::super::ORDERED_DIM))?;
         weights.prefill_width = width;
         assert!(!weights.chunked_recurrent);
@@ -607,7 +608,7 @@ fn moe_weights_keep_ordered_chunked_recurrent_scratch() -> Result<()> {
     let moe_bytes = required_bytes(&graph, &weights, 64)?;
     assert_eq!(moe_bytes, dense_bytes);
     assert!(moe_bytes > 0);
-    let ws = Workspace::new(&device, &graph, &weights, 64)?;
+    let ws = Workspace::new(&device, &graph, &weights, 64, None)?;
     let delta = graph
         .nodes
         .iter()

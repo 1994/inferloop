@@ -711,7 +711,7 @@ fn record_pass_linear(
         false
     };
     if !fused {
-        let vendor = batch_projection::verify_vendor_extents(refs.graph, refs.weights, node, lanes)
+        let vendor = batch_projection::pool_vendor_extents(refs.graph, refs.weights, node, lanes)
             .and(Some(&mut *refs.vendor));
         batch_projection::record_slots(
             scope,
@@ -1199,7 +1199,7 @@ fn warm_self_draft_vendor(refs: &mut SelfDraftPoolRefs<'_>, lanes: usize) -> Res
     let mut shapes = BTreeSet::new();
     for node in &refs.graph.nodes {
         let Some((_, outputs, columns)) =
-            batch_projection::verify_vendor_extents(refs.graph, refs.weights, node, lanes)
+            batch_projection::pool_vendor_extents(refs.graph, refs.weights, node, lanes)
         else {
             continue;
         };

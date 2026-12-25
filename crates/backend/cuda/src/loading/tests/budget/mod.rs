@@ -49,6 +49,7 @@ fn fixture_weights() -> ProgramWeights {
         projections: BTreeMap::new(),
         fp8_inputs: BTreeSet::new(),
         input_scales: BTreeMap::new(),
+        reencoded_fp4: BTreeSet::new(),
         kv_scales: BTreeMap::new(),
         kv_element: NarrowElement::default(),
         tiling: BTreeMap::new(),

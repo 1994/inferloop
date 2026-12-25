@@ -268,6 +268,21 @@ pub trait Projection: Send + Sync {
         Err(unsupported("Projection::channel_scale"))
     }
 
+    /// [`Self::channel_scale`] of `raw` into BF16 `out`, rounded once.
+    /// # Errors
+    /// Fails when the factors or `raw` do not match `out` or the launch is rejected.
+    fn channel_scale_bf16(
+        &self,
+        recording: &Recording<'_>,
+        out: Buffer<'_, Bf16>,
+        raw: Buffer<'_, f32>,
+        row: Buffer<'_, f32>,
+        column: Buffer<'_, f32>,
+    ) -> Result<()> {
+        let _ = (recording, out, raw, row, column);
+        Err(unsupported("Projection::channel_scale_bf16"))
+    }
+
     /// Whether this source records the launches a library FP4 projection needs beside it:
     /// [`Self::tile_fp4_scales`] and the BF16 `SwiGLU` quantizer.
     fn feeds_library_fp4(&self) -> bool {
@@ -512,6 +527,22 @@ pub trait Projection: Send + Sync {
         Err(unsupported("Projection::quantize_fp4"))
     }
 
+    /// [`Self::quantize_fp4`] of BF16 activations.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn quantize_fp4_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &Fp4QuantPlan,
+        codes: Buffer<'_, Fp4Pair>,
+        scales: Buffer<'_, Fp8>,
+        input: Buffer<'_, Bf16>,
+        scale: f32,
+    ) -> Result<()> {
+        let _ = (recording, plan, codes, scales, input, scale);
+        Err(unsupported("Projection::quantize_fp4_bf16"))
+    }
+
     /// [`Self::quantize_fp4`] of `silu(gate) * up`, row groups only.
     /// # Errors
     /// Fails when a buffer disagrees with the plan, or the launch is rejected.
@@ -591,6 +622,21 @@ pub trait Projection: Send + Sync {
     ) -> Result<()> {
         let _ = (recording, plan, codes, scales, input);
         Err(unsupported("Projection::quantize_fp8"))
+    }
+
+    /// Quantize BF16 activations into FP8 codes with one scale per row, which `scales` holds.
+    /// # Errors
+    /// Fails when a buffer disagrees with `[scales.len(), columns]`, or the launch is rejected.
+    fn quantize_fp8_rows_bf16(
+        &self,
+        recording: &Recording<'_>,
+        columns: usize,
+        codes: Buffer<'_, Fp8>,
+        scales: Buffer<'_, f32>,
+        input: Buffer<'_, Bf16>,
+    ) -> Result<()> {
+        let _ = (recording, columns, codes, scales, input);
+        Err(unsupported("Projection::quantize_fp8_rows_bf16"))
     }
 
     /// [`Self::quantize_fp8`] of `silu(gate) * up`, block-scaled only.

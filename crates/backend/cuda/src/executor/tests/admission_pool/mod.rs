@@ -499,6 +499,7 @@ fn cold_dflash2_keeps_its_draft_timeline() -> Result<()> {
 }
 
 mod boundary;
+mod prefix_memory;
 mod recurrent_drift;
 mod recurrent_profile;
 

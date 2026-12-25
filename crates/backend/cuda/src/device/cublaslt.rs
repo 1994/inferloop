@@ -10,6 +10,7 @@
 //! (`lda = k`), `B` is the weight with `OP_N` (`ldb = k`), and `C` is the output with `ldc = m`.
 use super::toolkit_paths::{LibraryProbeStatus, open_toolkit_library};
 use super::vendor_fp8;
+use super::vendor_fp8::dense_bf16::Choices;
 use crate::device::CudaDevice;
 use crate::device::device_error;
 use crate::kernel_source::runtime::Allocation;
@@ -27,7 +28,6 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt::Display;
 use std::ptr::null_mut;
-use std::result::Result as StdResult;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// The driver's opaque stream handle, as the library ABI takes it.
@@ -163,6 +163,7 @@ pub struct Context {
     handle: Handle,
     alpha: Allocation<f32>,
     beta: Allocation<f32>,
+    choices: Choices,
 }
 
 #[expect(
@@ -249,27 +250,39 @@ fn build(device: &CudaDevice) -> Option<Context> {
         handle,
         alpha,
         beta,
+        choices: Choices::new(device),
     })
+}
+
+/// Launch `product`, through the algorithm measured fastest for its shape where one was settled.
+fn launch(context: &Context, product: &Product, out_type: i32, accumulate: bool) -> Result<()> {
+    if !accumulate
+        && let Some(algorithm) = context
+            .choices
+            .get((product.extents, out_type), product.pointers)
+    {
+        return algorithm.launch(product.pointers);
+    }
+    launch_default(context, product, out_type, accumulate)
 }
 
 #[expect(
     unsafe_code,
     reason = "Audited launch: the operands are live device tensors whose extents the caller checked against each other"
 )]
-unsafe fn launch(
+fn launch_default(
     context: &Context,
     product: &Product,
     out_type: i32,
     accumulate: bool,
-) -> StdResult<(), i32> {
-    let Some(api) = api() else {
-        return Err(-1);
-    };
+) -> Result<()> {
+    let api = api().ok_or_else(|| Error::invariant("cuBLAS library closed"))?;
     let Product {
         m,
         n,
         k,
         pointers: [activations, weights, out],
+        ..
     } = *product;
     let (activations, weights) = (activations as *const c_void, weights as *const c_void);
     let out = out as *mut c_void;
@@ -305,7 +318,14 @@ unsafe fn launch(
             COMPUTE_32F,
             GEMM_DEFAULT,
         );
-        if status == 0 { Ok(()) } else { Err(status) }
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorCode::Backend,
+                format!("cublasGemmEx status {status}"),
+            ))
+        }
     }
 }
 
@@ -315,6 +335,7 @@ unsafe fn launch(
 /// cast that produces it writes flat tiles.
 #[derive(Clone, Copy)]
 struct Product {
+    extents: [usize; GEMM_OPERANDS],
     m: i32,
     n: i32,
     k: i32,
@@ -338,6 +359,7 @@ impl Product {
             return Err(Error::invalid("cuBLAS operand shape"));
         }
         Ok(Self {
+            extents: [m, n, k],
             m: extent(m)?,
             n: extent(n)?,
             k: extent(k)?,
@@ -360,10 +382,6 @@ impl Product {
 ///
 /// # Errors
 /// Rejects operands whose extents disagree, or reports the driver's status.
-#[expect(
-    unsafe_code,
-    reason = "Audited launch: the three buffers outlive the call and their extents are checked against each other"
-)]
 pub fn gemm_bf16(
     device: &CudaDevice,
     extents: [usize; GEMM_OPERANDS],
@@ -374,9 +392,7 @@ pub fn gemm_bf16(
     let context = context_for(device)
         .ok_or_else(|| Error::invalid("cuBLAS handle unavailable for this device"))?;
     let product = Product::new(extents, activations, weights, out)?;
-    // SAFETY: the three buffers are live for the call and their extents were just checked.
-    let status = unsafe { launch(&context, &product, DATATYPE_F32, false) };
-    status.map_err(|code| Error::new(ErrorCode::Backend, format!("cublasGemmEx status {code}")))
+    launch(&context, &product, DATATYPE_F32, false)
 }
 
 /// Run `out[m, n] = activations[m, k] * weights[n, k]^T` in bf16 with f32 accumulation and bf16
@@ -384,10 +400,6 @@ pub fn gemm_bf16(
 ///
 /// # Errors
 /// Rejects operands whose extents disagree, or reports the driver's status.
-#[expect(
-    unsafe_code,
-    reason = "Audited launch: the three buffers outlive the call and their extents are checked against each other"
-)]
 pub fn gemm_bf16_out(
     device: &CudaDevice,
     extents: [usize; GEMM_OPERANDS],
@@ -398,9 +410,7 @@ pub fn gemm_bf16_out(
     let context = context_for(device)
         .ok_or_else(|| Error::invalid("cuBLAS handle unavailable for this device"))?;
     let product = Product::checked(extents, activations, weights, out)?;
-    // SAFETY: the three buffers are live for the call and their extents were just checked.
-    let status = unsafe { launch(&context, &product, DATATYPE_BF16, false) };
-    status.map_err(|code| Error::new(ErrorCode::Backend, format!("cublasGemmEx status {code}")))
+    launch(&context, &product, DATATYPE_BF16, false)
 }
 
 /// Vendor GEMM support for one program: the handle and the BF16 activation scratches.
@@ -412,9 +422,19 @@ pub struct Support {
     context: Option<Arc<Context>>,
     activations: HashMap<usize, Allocation<bf16>>,
     cached_narrow: Option<(u64, usize)>,
+    /// Whether a warmup may time the library's algorithms for a product.
+    measures: bool,
 }
 
 impl Support {
+    /// Have warmups time the library's algorithms for products over large weights, which adds a
+    /// fraction of a second to the load.
+    #[must_use]
+    pub const fn measuring(mut self) -> Self {
+        self.measures = true;
+        self
+    }
+
     /// Large BF16 projections use the tuning policy and the available vendor library.
     pub fn new(device: &CudaDevice) -> Self {
         Self::new_with(device, true)
@@ -428,6 +448,7 @@ impl Support {
             context: enabled.then(|| context_for(device)).flatten(),
             activations: HashMap::new(),
             cached_narrow: None,
+            measures: false,
         }
     }
 
@@ -539,10 +560,6 @@ impl Support {
         )
     }
 
-    #[expect(
-        unsafe_code,
-        reason = "Audited warmup launch: both operands are allocated here with the extents the launch is told about"
-    )]
     fn warm_launch<O>(
         &self,
         context: &Arc<Context>,
@@ -556,14 +573,37 @@ impl Support {
             return Ok(());
         };
         for &accumulate in accumulates {
-            // SAFETY: the operands are live allocations whose extents were checked, and the stream
-            // belongs to this device.
-            let status = unsafe { launch(context, &product, out_datatype, accumulate) };
-            status.map_err(|code| device_error(format!("cublasGemmEx warmup status {code}")))?;
+            launch_default(context, &product, out_datatype, accumulate)?;
         }
         self.device
             .reclaim_barrier()
             .map_err(|error| device_error(error.to_string()))?;
+        // Weights the cache holds gain a few microseconds at most, not worth the load time.
+        let weight_bytes = n.saturating_mul(k).saturating_mul(size_of::<bf16>());
+        let key = ([m, n, k], out_datatype);
+        if self.measures
+            && weight_bytes > self.device.profile()?.l2_cache_bytes as usize
+            && context.choices.unsettled(key, product.pointers)
+        {
+            let keep: Vec<Owner> = [activations.owner(), weight.owner(), out.owner()]
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect();
+            let op = GemmBf16 {
+                context: Arc::clone(context),
+                product,
+                out_datatype,
+                accumulate: false,
+            };
+            let default = self
+                .device
+                .tile()
+                .capture(|scope| scope.foreign(op, keep.clone()))?;
+            context
+                .choices
+                .settle(&self.device, key, (product.pointers, &keep), &default)?;
+        }
         Ok(())
     }
 
@@ -871,10 +911,6 @@ impl GemmBf16 {
     }
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Audited in-graph launch: the recording keeps the operands alive and the stream is the one the handle was bound to"
-)]
 impl Foreign for GemmBf16 {
     fn enqueue(self, stream: *mut c_void) -> Result<()> {
         // A handle belongs to the device it was created on and launches on the stream it was bound
@@ -886,16 +922,11 @@ impl Foreign for GemmBf16 {
                 self.context.ordinal
             )));
         }
-        // SAFETY: the operand extents were checked in `new`, the recording keeps them alive, and
-        // the stream matches the one the handle was created for.
-        let status = unsafe {
-            launch(
-                &self.context,
-                &self.product,
-                self.out_datatype,
-                self.accumulate,
-            )
-        };
-        status.map_err(|code| Error::new(ErrorCode::Backend, format!("cublasGemmEx status {code}")))
+        launch(
+            &self.context,
+            &self.product,
+            self.out_datatype,
+            self.accumulate,
+        )
     }
 }

@@ -3,8 +3,10 @@ use super::head_padding::{HeadPadding, Pad, rotary_frequencies};
 use super::kv_scales;
 use super::phase::{self, LoadProgress};
 use super::ple::effective_vram_budget;
+use super::projection_quantization::Reencoding;
 use super::staging::{WeightStager, drain_on_err, visit_source_bytes};
 use super::weights::STAGING;
+use super::weights::nvfp4_blocks::UNCALIBRATED_INPUT_SCALE;
 use super::{Draft, LoadOptions, ProjectionQuantization, floats};
 use crate::constants::E2M1_MAX;
 use crate::constants::FUSED_VERIFY_LANES;
@@ -163,6 +165,7 @@ pub(super) fn empty_weights(device: &CudaDevice, options: &LoadOptions) -> Progr
         fp8_inputs: BTreeSet::new(),
         chunked_recurrent: options.chunked_recurrent,
         input_scales: BTreeMap::new(),
+        reencoded_fp4: BTreeSet::new(),
         projections: BTreeMap::new(),
         expert_banks: BTreeMap::new(),
         constants: BTreeMap::new(),
@@ -395,6 +398,22 @@ fn bind_weight(
     }
 }
 
+/// Weight of the projection the logits come from, through the operations that only reshape its
+/// scores.
+fn output_head(graph: &DataflowGraph) -> Option<TensorId> {
+    let mut scores = graph.logits?;
+    for node in graph.nodes.iter().rev() {
+        if !node.outputs.contains(&scores) {
+            continue;
+        }
+        if node.op == TensorOp::Linear {
+            return node.inputs.get(1).copied();
+        }
+        scores = *node.inputs.first()?;
+    }
+    None
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal projection binder passing graph tensor metadata, stager, and progress"
@@ -411,29 +430,48 @@ fn bind_projection_tensor(
     is_tied_embedding: bool,
 ) -> Result<()> {
     // The embedding lookup reads a tied head's own rows, so that table keeps its encoding.
-    let reencoded = pad.is_none()
-        && !is_tied_embedding
-        && source.data().bytes <= STAGING
-        && targets
-            .projections
-            .reencodes(source.encoding(), &source.shape());
-    let projection = match pad {
-        None if reencoded => {
+    let reencoding = if pad.is_none() && !is_tied_embedding && source.data().bytes <= STAGING {
+        let head = output_head(&package.graph) == Some(tensor_id);
+        let quantization = if head {
+            targets.projections.for_head()
+        } else {
+            targets.projections
+        };
+        quantization.reencoding(source.encoding(), &source.shape())
+    } else {
+        None
+    };
+    let projection = match (pad, reencoding) {
+        (None, Some(encoding)) => {
             let values = floats(package, source.data())?;
-            let encoded = ProjectionWeight::quantize_fp8(targets.device, &values, shape)?;
-            targets.weights.fp8_inputs.insert(tensor_id);
+            let encoded = match encoding {
+                Reencoding::Fp8 => {
+                    targets.weights.fp8_inputs.insert(tensor_id);
+                    ProjectionWeight::quantize_fp8(targets.device, &values, shape)?
+                }
+                Reencoding::Nvfp4 => {
+                    targets
+                        .weights
+                        .input_scales
+                        .insert(tensor_id, UNCALIBRATED_INPUT_SCALE);
+                    targets.weights.reencoded_fp4.insert(tensor_id);
+                    ProjectionWeight::quantize_nvfp4(targets.device, &values, shape)?
+                }
+            };
             progress.advance_bytes(source.data().bytes);
             encoded
         }
-        Some(pad) => {
+        (Some(pad), _) => {
             let loaded =
                 ProjectionWeight::load_padded(targets.device, package, source, pad, shape)?;
             progress.advance_bytes(source.data().bytes);
             loaded
         }
-        None => ProjectionWeight::load_staged(targets.device, package, source, stager, &mut |n| {
-            progress.advance_bytes(n);
-        })?,
+        (None, None) => {
+            ProjectionWeight::load_staged(targets.device, package, source, stager, &mut |n| {
+                progress.advance_bytes(n);
+            })?
+        }
     };
     let finalize = (|| -> Result<()> {
         bind_activation(package, source, targets.weights, tensor_id)?;
@@ -658,6 +696,7 @@ fn draft_weights(
         // The draft proposes for the same sequence, so it follows the target's recurrence policy.
         chunked_recurrent: target.chunked_recurrent,
         input_scales: BTreeMap::new(),
+        reencoded_fp4: BTreeSet::new(),
         projections: BTreeMap::new(),
         expert_banks: BTreeMap::new(),
         constants: BTreeMap::new(),
@@ -778,6 +817,9 @@ fn share_projection(
     weights.projections.insert(draft, projection);
     if target.fp8_inputs.contains(&target_id) {
         weights.fp8_inputs.insert(draft);
+    }
+    if target.reencoded_fp4.contains(&target_id) {
+        weights.reencoded_fp4.insert(draft);
     }
     if let Some(scale) = target.input_scales.get(&target_id) {
         weights.input_scales.insert(draft, *scale);

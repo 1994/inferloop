@@ -154,10 +154,10 @@ pub fn compile(
         id,
         model: ir.model,
         precision: ir.precision,
-        operations,
+        operations: operations.into(),
         workspace_bytes,
-        dataflow: ir.dataflow,
-        plan: Some(plan),
-        report: Some(report),
+        dataflow: ir.dataflow.into(),
+        plan: Some(plan.into()),
+        report: Some(report.into()),
     })
 }

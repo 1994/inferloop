@@ -153,6 +153,18 @@ impl Projection for AotProjection {
         Err(not_compiled("quantize_fp4"))
     }
 
+    fn quantize_fp4_bf16(
+        &self,
+        _recording: &Recording<'_>,
+        _plan: &Fp4QuantPlan,
+        _codes: Buffer<'_, Fp4Pair>,
+        _scales: Buffer<'_, Fp8>,
+        _input: Buffer<'_, Bf16>,
+        _scale: f32,
+    ) -> Result<()> {
+        Err(not_compiled("quantize_fp4_bf16"))
+    }
+
     fn quantize_swiglu(
         &self,
         _recording: &Recording<'_>,
@@ -210,6 +222,17 @@ impl Projection for AotProjection {
         _input: Buffer<'_, f32>,
     ) -> Result<()> {
         Err(not_compiled("quantize_fp8"))
+    }
+
+    fn quantize_fp8_rows_bf16(
+        &self,
+        _recording: &Recording<'_>,
+        _columns: usize,
+        _codes: Buffer<'_, Fp8>,
+        _scales: Buffer<'_, f32>,
+        _input: Buffer<'_, Bf16>,
+    ) -> Result<()> {
+        Err(not_compiled("quantize_fp8_rows_bf16"))
     }
 
     fn gemm_fp8(
@@ -321,6 +344,17 @@ impl Projection for AotProjection {
         _column: Buffer<'_, f32>,
     ) -> Result<()> {
         Err(not_compiled("channel_scale"))
+    }
+
+    fn channel_scale_bf16(
+        &self,
+        _recording: &Recording<'_>,
+        _out: Buffer<'_, Bf16>,
+        _raw: Buffer<'_, f32>,
+        _row: Buffer<'_, f32>,
+        _column: Buffer<'_, f32>,
+    ) -> Result<()> {
+        Err(not_compiled("channel_scale_bf16"))
     }
 
     fn narrow_bf16(
