@@ -467,7 +467,8 @@ impl CudaExecutor {
         for entry in staged {
             if let Err(error) = self.apply_staged_sequence(entry) {
                 // A failed restore leaves no sequence behind, not even those already applied.
-                for id in self.states.keys().copied().collect::<Vec<_>>() {
+                let applied: Vec<StateId> = self.states.keys().copied().collect();
+                for id in applied {
                     if let Err(release) = self.release(id) {
                         tracing::warn!(target: "infer::executor", %release,
                             "a sequence of a failed restore was not released");
