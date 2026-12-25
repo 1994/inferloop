@@ -1,5 +1,18 @@
-//! In-process decoding of WAV audio into mono `f32` samples.
+//! In-process decoding of WAV audio into mono `f32` samples and polyphase resampling.
 use infer_core::{Error, Result};
+use std::f64::consts::PI;
+
+/// Half-width in cycles of the lower sample rate for the Kaiser-windowed sinc kernel.
+const RESAMPLE_HALF_LOBES: usize = 16;
+/// Kaiser window shape parameter (~85 dB stopband attenuation).
+const KAISER_BETA: f64 = 8.5;
+/// Fractional cutoff below the lower Nyquist frequency to leave a clean transition band.
+const RESAMPLE_CUTOFF_SCALE: f64 = 0.95;
+/// Upper bound on upsampling ratio for precomputing the per-phase FIR table.
+const MAX_POLYPHASE_TABLE_UP: usize = 1024;
+/// Convergence tolerance and iteration cap for the modified Bessel series `I_0(x)`.
+const BESSEL_EPS: f64 = 1e-12;
+const BESSEL_MAX_TERMS: usize = 64;
 
 /// A RIFF four-character code.
 const FOURCC_BYTES: usize = 4;
@@ -58,6 +71,24 @@ impl DecodedAudio {
     #[must_use]
     pub fn into_samples(self) -> Vec<f32> {
         self.samples
+    }
+
+    /// Resample this clip to `target_rate` Hz using a Kaiser-windowed polyphase sinc filter.
+    ///
+    /// # Errors
+    /// Rejects a zero sample rate or overflowing output length.
+    pub fn resample(self, target_rate: u32) -> Result<Self> {
+        if target_rate == 0 {
+            return Err(Error::invalid("target audio sample rate must be positive"));
+        }
+        if self.sample_rate == target_rate {
+            return Ok(self);
+        }
+        let samples = resample_mono(&self.samples, self.sample_rate, target_rate)?;
+        Ok(Self {
+            sample_rate: target_rate,
+            samples,
+        })
     }
 }
 
@@ -221,4 +252,191 @@ fn decode_samples(format: &Format, data: &[u8]) -> Result<DecodedAudio> {
         sample_rate: format.sample_rate,
         samples,
     })
+}
+
+/// Resample mono audio samples from `src_rate` Hz to `dst_rate` Hz using a Kaiser-windowed
+/// polyphase sinc filter matching `scipy.signal.resample_poly` length and zero-padded boundaries.
+///
+/// # Errors
+/// Rejects zero sample rates or overflowing filter/output dimensions.
+pub fn resample_mono(samples: &[f32], src_rate: u32, dst_rate: u32) -> Result<Vec<f32>> {
+    if src_rate == 0 || dst_rate == 0 {
+        return Err(Error::invalid("audio sample rates must be positive"));
+    }
+    if samples.is_empty() {
+        return Ok(Vec::new());
+    }
+    if src_rate == dst_rate {
+        return Ok(samples.to_vec());
+    }
+    let g = gcd_u32(src_rate, dst_rate);
+    let up = usize::try_from(dst_rate / g).map_err(|_| Error::invalid("resample up overflow"))?;
+    let down =
+        usize::try_from(src_rate / g).map_err(|_| Error::invalid("resample down overflow"))?;
+    let out_len_u128 = (samples.len() as u128)
+        .checked_mul(up as u128)
+        .ok_or_else(|| Error::invalid("resampled length overflow"))?
+        .div_ceil(down as u128);
+    let out_len =
+        usize::try_from(out_len_u128).map_err(|_| Error::invalid("resampled length overflow"))?;
+    let max_rate = up.max(down);
+    let half_len = RESAMPLE_HALF_LOBES
+        .checked_mul(max_rate)
+        .ok_or_else(|| Error::invalid("resample filter length overflow"))?;
+    if up <= MAX_POLYPHASE_TABLE_UP {
+        Ok(resample_polyphase(samples, out_len, up, down, half_len))
+    } else {
+        Ok(resample_direct(samples, out_len, up, down, half_len))
+    }
+}
+
+fn resample_polyphase(
+    samples: &[f32],
+    out_len: usize,
+    up: usize,
+    down: usize,
+    half_len: usize,
+) -> Vec<f32> {
+    let max_rate = up.max(down);
+    let half_taps = half_len.div_ceil(up);
+    let taps = 2 * half_taps + 1;
+    let table = build_phase_table(up, half_len, half_taps, max_rate);
+    let in_len = samples.len();
+    let mut out = Vec::with_capacity(out_len);
+    for n in 0..out_len {
+        let m = n.saturating_mul(down);
+        let center = m / up;
+        let phase = m % up;
+        let weights = &table[phase * taps..(phase + 1) * taps];
+        let mut acc = 0.0_f64;
+        for (tap_idx, &w) in weights.iter().enumerate() {
+            let signed = isize::try_from(tap_idx).unwrap_or(isize::MAX)
+                - isize::try_from(half_taps).unwrap_or(isize::MAX);
+            if let Some(pos) = center.checked_add_signed(signed)
+                && pos < in_len
+            {
+                acc += f64::from(samples[pos]) * w;
+            }
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "audio samples are accumulated in f64 and returned as mono f32"
+        )]
+        out.push(acc as f32);
+    }
+    out
+}
+
+fn build_phase_table(up: usize, half_len: usize, half_taps: usize, max_rate: usize) -> Vec<f64> {
+    let taps = 2 * half_taps + 1;
+    let mut table = vec![0.0_f64; up * taps];
+    let inv_i0_beta = bessel_i0(KAISER_BETA).recip();
+    for phase in 0..up {
+        let row = &mut table[phase * taps..(phase + 1) * taps];
+        let mut sum = 0.0_f64;
+        for (tap_idx, slot) in row.iter_mut().enumerate() {
+            let signed = isize::try_from(tap_idx).unwrap_or(isize::MAX)
+                - isize::try_from(half_taps).unwrap_or(isize::MAX);
+            let dist = (phase as isize) - signed * isize::try_from(up).unwrap_or(isize::MAX);
+            let w = kaiser_sinc(dist, half_len, max_rate, inv_i0_beta);
+            *slot = w;
+            sum += w;
+        }
+        if sum.abs() > 0.0 {
+            let inv = sum.recip();
+            for slot in row.iter_mut() {
+                *slot *= inv;
+            }
+        }
+    }
+    table
+}
+
+fn resample_direct(
+    samples: &[f32],
+    out_len: usize,
+    up: usize,
+    down: usize,
+    half_len: usize,
+) -> Vec<f32> {
+    let max_rate = up.max(down);
+    let half_taps = half_len.div_ceil(up);
+    let inv_i0_beta = bessel_i0(KAISER_BETA).recip();
+    let in_len = samples.len();
+    let mut out = Vec::with_capacity(out_len);
+    for n in 0..out_len {
+        let m = n.saturating_mul(down);
+        let center = m / up;
+        let phase = m % up;
+        let mut acc = 0.0_f64;
+        let mut w_sum = 0.0_f64;
+        let span = isize::try_from(half_taps).unwrap_or(isize::MAX);
+        for signed in -span..=span {
+            let dist = (phase as isize) - signed * isize::try_from(up).unwrap_or(isize::MAX);
+            let w = kaiser_sinc(dist, half_len, max_rate, inv_i0_beta);
+            w_sum += w;
+            if let Some(pos) = center.checked_add_signed(signed)
+                && pos < in_len
+            {
+                acc += f64::from(samples[pos]) * w;
+            }
+        }
+        let val = if w_sum.abs() > 0.0 { acc / w_sum } else { 0.0 };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "audio samples are accumulated in f64 and returned as mono f32"
+        )]
+        out.push(val as f32);
+    }
+    out
+}
+
+fn kaiser_sinc(dist: isize, half_len: usize, max_rate: usize, inv_i0_beta: f64) -> f64 {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "filter indices are small exact integers in f64"
+    )]
+    let (d, half, mr) = (dist as f64, half_len as f64, max_rate as f64);
+    let ratio = d / half;
+    if ratio.abs() >= 1.0 {
+        return 0.0;
+    }
+    let window = bessel_i0(KAISER_BETA * (1.0 - ratio * ratio).max(0.0).sqrt()) * inv_i0_beta;
+    let x = RESAMPLE_CUTOFF_SCALE * d / mr;
+    let sinc = if x.abs() < BESSEL_EPS {
+        1.0
+    } else {
+        let px = PI * x;
+        px.sin() / px
+    };
+    window * sinc
+}
+
+fn bessel_i0(x: f64) -> f64 {
+    let half = x / 2.0;
+    let y = half * half;
+    let mut sum = 1.0_f64;
+    let mut term = 1.0_f64;
+    for k in 1..=BESSEL_MAX_TERMS {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "series term indices are at most 64"
+        )]
+        let kf = k as f64;
+        term *= y / (kf * kf);
+        sum += term;
+        if term <= sum * BESSEL_EPS {
+            break;
+        }
+    }
+    sum
+}
+
+const fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
 }

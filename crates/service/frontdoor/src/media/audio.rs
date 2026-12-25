@@ -1,5 +1,5 @@
-//! Audio inputs: WAV clips decoded to mono samples, then log-mel features and expanded audio
-//! placeholders.
+//! Audio inputs: WAV clips decoded to mono samples, resampled to the model's target rate, then
+//! log-mel features and expanded audio placeholders.
 use super::{MediaIngest, MediaRequest, SOURCE_DIGEST_BYTES, read_url, source_digest};
 use crate::cpu::CpuContext;
 use infer_core::digest::lower_hex;
@@ -39,13 +39,9 @@ impl MediaIngest {
             };
             digests.push(source_digest(&bytes, Some(context))?);
             let clip = decode_wav(&bytes)?;
-            if usize::try_from(clip.sample_rate()).ok() != Some(rate) {
-                return Err(Error::unsupported(format!(
-                    "audio must be sampled at {rate} Hz, got {} Hz",
-                    clip.sample_rate()
-                )));
-            }
-            clips.push(clip.into_samples());
+            let target_rate = u32::try_from(rate)
+                .map_err(|_| Error::invalid("target audio sample rate overflow"))?;
+            clips.push(clip.resample(target_rate)?.into_samples());
             context.check()?;
         }
         let samples: Vec<&[f32]> = clips.iter().map(Vec::as_slice).collect();

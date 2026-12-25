@@ -1,6 +1,7 @@
 //! WAV decoding through the public media API.
 use infer_core::{ErrorCode, Result};
-use infer_media_input::decode_wav;
+use infer_media_input::{decode_wav, resample_mono};
+use std::f64::consts::PI;
 
 /// A WAV file with one `fmt ` chunk (optionally extensible) and one `data` chunk.
 fn wav(tag: u16, channels: u16, rate: u32, bits: u16, data: &[u8], extensible: bool) -> Vec<u8> {
@@ -91,4 +92,79 @@ fn malformed_and_unsupported_files_are_rejected_with_their_kind() {
     let mut no_data = wav(1, 1, 16_000, 16, &[0, 0], false);
     no_data.truncate(no_data.len() - 10);
     assert_eq!(code(&no_data), Some(ErrorCode::InvalidInput));
+}
+
+#[test]
+fn resample_handles_identity_empty_and_zero_rates() -> Result<()> {
+    assert_eq!(resample_mono(&[0.25, -0.5], 16_000, 16_000)?, [0.25, -0.5]);
+    assert!(resample_mono(&[], 48_000, 16_000)?.is_empty());
+    assert_eq!(
+        resample_mono(&[0.1], 0, 16_000).err().map(|e| e.code),
+        Some(ErrorCode::InvalidInput)
+    );
+    assert_eq!(
+        resample_mono(&[0.1], 16_000, 0).err().map(|e| e.code),
+        Some(ErrorCode::InvalidInput)
+    );
+    Ok(())
+}
+
+#[test]
+fn resample_preserves_dc_and_tone_fidelity_across_common_rates() -> Result<()> {
+    const TARGET: u32 = 16_000;
+    const TONE_HZ: f64 = 440.0;
+    const EDGE_TRIM: usize = 64;
+    for src_rate in [8_000_u32, 22_050, 24_000, 44_100, 48_000] {
+        let n = (src_rate / 4) as usize;
+        let dc = vec![0.75_f32; n];
+        let dc_out = resample_mono(&dc, src_rate, TARGET)?;
+        let expected_len = (n as u128 * u128::from(TARGET)).div_ceil(u128::from(src_rate)) as usize;
+        assert_eq!(dc_out.len(), expected_len, "length for {src_rate} -> 16k");
+        let dc_err = dc_out[EDGE_TRIM..dc_out.len() - EDGE_TRIM]
+            .iter()
+            .map(|&v| (v - 0.75).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(dc_err < 1e-4, "dc_err={dc_err} for {src_rate} -> 16k");
+
+        let sine: Vec<f32> = (0..n)
+            .map(|i| (2.0 * PI * TONE_HZ * i as f64 / f64::from(src_rate)).sin() as f32)
+            .collect();
+        let out = resample_mono(&sine, src_rate, TARGET)?;
+        let max_err = out[EDGE_TRIM..out.len() - EDGE_TRIM]
+            .iter()
+            .enumerate()
+            .map(|(k, &v)| {
+                let idx = k + EDGE_TRIM;
+                let expected = (2.0 * PI * TONE_HZ * idx as f64 / f64::from(TARGET)).sin() as f32;
+                (v - expected).abs()
+            })
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_err < 1e-2,
+            "sine max_err={max_err} for {src_rate} -> 16k"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn resample_attenuates_frequencies_above_target_nyquist() -> Result<()> {
+    const SRC_RATE: u32 = 48_000;
+    const DST_RATE: u32 = 16_000;
+    const ALIAS_HZ: f64 = 12_000.0;
+    const EDGE_TRIM: usize = 64;
+    let n = SRC_RATE as usize / 4;
+    let hi: Vec<f32> = (0..n)
+        .map(|i| (2.0 * PI * ALIAS_HZ * i as f64 / f64::from(SRC_RATE)).sin() as f32)
+        .collect();
+    let out = resample_mono(&hi, SRC_RATE, DST_RATE)?;
+    let interior = &out[EDGE_TRIM..out.len() - EDGE_TRIM];
+    let rms = (interior
+        .iter()
+        .map(|&v| f64::from(v) * f64::from(v))
+        .sum::<f64>()
+        / interior.len() as f64)
+        .sqrt();
+    assert!(rms < 1e-3, "12 kHz alias rms={rms} too high");
+    Ok(())
 }

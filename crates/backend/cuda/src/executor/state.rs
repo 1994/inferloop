@@ -543,7 +543,7 @@ impl CudaExecutor {
         if state.poisoned
             || state.media.is_some()
             || !super::is_compact_readout(state.readout)
-            || state.rotary_base != state.media_prompt_len
+            || covered < state.media_prompt_len
             || covered == 0
             || covered > state.capacity
             || !position_agrees

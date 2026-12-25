@@ -57,6 +57,8 @@ pub struct Snapshot {
     pub target: ProgramSnapshot,
     pub draft: Option<DraftSnapshot>,
     pub ring: Option<DraftRingSnapshot>,
+    /// Next rotary coordinate after the covered tokens (`== tokens.len()` for 1D text prefixes).
+    pub rotary_base: usize,
 }
 
 /// Host-resident cold snapshot for evicted non-paged CUDA prefixes.
@@ -64,6 +66,7 @@ pub struct HostSnapshot {
     pub target: HostProgramSnapshot,
     pub draft: Option<HostDraftSnapshot>,
     pub ring: Option<HostDraftRingSnapshot>,
+    pub rotary_base: usize,
     pub bytes: u64,
 }
 
@@ -95,6 +98,7 @@ impl HostSnapshot {
             target,
             draft,
             ring,
+            rotary_base: self.rotary_base,
         })
     }
 }
@@ -219,6 +223,7 @@ impl PrefixDemote<Snapshot, HostSnapshot> for HostDemoter<'_> {
             },
             None => None,
         };
+        let rotary_base = hot.rotary_base;
         let bytes = target
             .bytes
             .saturating_add(draft.as_ref().map_or(0, |d| d.program.bytes))
@@ -228,6 +233,7 @@ impl PrefixDemote<Snapshot, HostSnapshot> for HostDemoter<'_> {
                 target,
                 draft,
                 ring,
+                rotary_base,
                 bytes,
             },
             bytes,
@@ -613,8 +619,29 @@ impl PrefixReuse<Snapshot> for Restore<'_> {
         }
         self.sequence.history.clear();
         self.sequence.history.extend_from_slice(tokens);
+        apply_restored_rotary(self.sequence, matched, snapshot.rotary_base);
         Ok(matched)
     }
+}
+
+/// Return `(rotary_base, media_prompt_len)` to store on a sequence after restoring a snapshot.
+pub(super) const fn restored_rotary_pair(matched: usize, rotary_base: usize) -> (usize, usize) {
+    if rotary_base != matched {
+        (rotary_base, matched)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Restore multimodal rotary offset state from a cached snapshot's `rotary_base`.
+pub(super) const fn apply_restored_rotary(
+    sequence: &mut Sequence,
+    matched: usize,
+    rotary_base: usize,
+) {
+    let (next_base, media_len) = restored_rotary_pair(matched, rotary_base);
+    sequence.rotary_base = next_base;
+    sequence.media_prompt_len = media_len;
 }
 
 impl PrefixTier<Snapshot, HostSnapshot> for Restore<'_> {
