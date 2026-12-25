@@ -5,6 +5,11 @@ use std::iter::once;
 
 /// Prompt graphs between the narrow and the wide graph, each half the next wider one.
 const PROMPT_LADDER_RUNGS: usize = 2;
+/// Steps between the widest graph and half its rows, so a long prompt pads at most this
+/// fraction (`1/16`) of the widest graph.
+const WIDE_STEPS: usize = 16;
+/// Widest graph worth stepping. Below it a replay's fixed cost outweighs the padded rows.
+const MIN_STEPPED_WIDTH: usize = 1024;
 
 /// Each prompt width owns an activation arena; projection buffers share distinct widths.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +100,10 @@ impl ProgramGeometry {
         }
         // Rungs only fill the gap between two captured graphs; a lone graph keeps its width.
         if wide > 0 && narrow > 0 {
+            let step = wide / WIDE_STEPS;
+            if wide >= MIN_STEPPED_WIDTH && step.is_multiple_of(PREFILL_LANES) {
+                widths.extend((1..WIDE_STEPS / 2).map(|steps| wide - steps * step));
+            }
             let mut rung = wide;
             for _ in 0..PROMPT_LADDER_RUNGS {
                 rung /= 2;
