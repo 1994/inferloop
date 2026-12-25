@@ -4,7 +4,7 @@ use crate::resident::{BatchReadout, LaneReadout};
 use crate::{device::CudaDevice, resident::slot_batch::SlotPool};
 use infer_core::{Error, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask};
-use infer_speculation::{AdaptiveSpeculation, ProposalGate, SharedProposal, settle_shared};
+use infer_speculation::{ProposalGate, SharedProposal, settle_shared};
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -148,7 +148,7 @@ fn bind(
         let paused = !spec.adaptive.should_propose();
         let base = gate(state, width).map_or(0, |gate| gate.candidates(task.sampling.as_ref()));
         proposals.push(SharedProposal {
-            candidates: AdaptiveSpeculation::batch_depth(base, participants.len()),
+            candidates: base,
             paused,
         });
     }

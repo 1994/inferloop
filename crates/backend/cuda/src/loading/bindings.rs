@@ -524,6 +524,10 @@ fn draft(
     })
 }
 
+/// Share (`1/32`) of the memory left after the target's weights that a draft's own copy of the
+/// vocabulary head may take.
+const DRAFT_HEAD_MEMORY_DIVISOR: u64 = 32;
+
 /// Load one draft projection. BF16 draft projections are re-encoded as FP8 channels with
 /// per-token activations, which halves the bytes each proposal step streams; the target still
 /// verifies every token.
@@ -664,21 +668,24 @@ fn draft_weights(
                 .ok_or_else(|| Error::invalid("missing MTP target embedding"))?;
             weights.embeddings.insert(tensor.id, embedding);
             // A tied head reads the embedding as its output projection too.
-            if linear_inputs.contains(&tensor.id) {
-                share_projection(target, id, tensor.id, &mut weights)?;
+            if !linear_inputs.contains(&tensor.id) {
+                continue;
             }
-            continue;
         }
-        if slot == "lm_head.weight" {
-            let id = weight_id(&package.graph, slot)?;
-            share_projection(target, id, tensor.id, &mut weights)?;
-            continue;
-        }
-        let source = package
-            .mtp
-            .get(&format!("{}{slot}", plan.prefix))
-            .cloned()
-            .ok_or_else(|| Error::invalid("missing MTP binding"))?;
+        let source = if matches!(slot.as_str(), "embed_tokens.weight" | "lm_head.weight") {
+            let Some(source) = copied_head(device, package, slot)? else {
+                let id = weight_id(&package.graph, slot)?;
+                share_projection(target, id, tensor.id, &mut weights)?;
+                continue;
+            };
+            source
+        } else {
+            package
+                .mtp
+                .get(&format!("{}{slot}", plan.prefix))
+                .cloned()
+                .ok_or_else(|| Error::invalid("missing MTP binding"))?
+        };
         if source.shape() != tensor.shape {
             return Err(Error::invalid("MTP weight shapes"));
         }
@@ -697,6 +704,32 @@ fn draft_weights(
         }
     }
     Ok(weights)
+}
+
+/// The target's vocabulary head `slot` when the draft binds an FP8 copy of it instead of the
+/// target's own weight.
+///
+/// Every proposal step reads the whole head, which takes most of the step on a small model, and
+/// FP8 halves those bytes. The copy costs one byte per element, so only a head that is small
+/// beside the memory left for sequences is copied.
+fn copied_head(
+    device: &CudaDevice,
+    package: &QuantizedPackage,
+    slot: &str,
+) -> Result<Option<DeviceWeight>> {
+    let Some(source) = package.weights.get(slot) else {
+        return Ok(None);
+    };
+    if source.encoding() != infer_models::WeightEncoding::Float || source.data().bytes > STAGING {
+        return Ok(None);
+    }
+    let copy = source
+        .shape()
+        .iter()
+        .try_fold(1_usize, |bytes, &extent| bytes.checked_mul(extent))
+        .ok_or_else(|| Error::invalid("MTP head shape"))? as u64;
+    let affordable = device.allocatable_memory_bytes()? / DRAFT_HEAD_MEMORY_DIVISOR;
+    Ok((copy <= affordable).then(|| source.clone()))
 }
 
 /// Bind draft tensor `draft` to the target's projection `target_id`, with its tiling and input
