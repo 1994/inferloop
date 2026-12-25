@@ -16,6 +16,7 @@ use memmap2::Mmap;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
+use std::hint::black_box;
 use std::mem::size_of_val;
 use std::path::PathBuf;
 use std::ptr;
@@ -25,6 +26,10 @@ use std::sync::Arc;
 const PLE_SCALE_BUDGET_BYTES: u64 = 16;
 /// Maximum number of PLE hash heads supported in a single stack lookup buffer.
 const MAX_PLE_HEADS: usize = 64;
+/// Rows gathered together. Their lines have to stay in the inner caches until they are copied.
+const ROW_BLOCK: usize = 256;
+/// Bytes one memory access brings in.
+const CACHE_LINE_BYTES: usize = 64;
 /// Exponent mask for OCP FP8 E4M3FN (`bits 6..=3`).
 const FP8_E4M3_EXP_MASK: u8 = 0x0f;
 /// Mantissa mask for OCP FP8 E4M3FN (`bits 2..=0`).
@@ -153,6 +158,20 @@ pub(super) fn fp8_e4m3_to_f32(byte: u8) -> f32 {
     let f32_exp = u32::from(exp) + FP8_TO_F32_EXP_BIAS;
     let f32_mant = u32::from(mant) << FP8_MANT_TO_F32_SHIFT;
     f32::from_bits((sign << F32_SIGN_SHIFT) | (f32_exp << F32_EXP_SHIFT) | f32_mant)
+}
+
+/// Read one byte of every cache line of `rows`, with nothing between the reads that would keep
+/// the processor from overlapping them.
+fn touch(rows: &[&[u8]]) {
+    let mut seen = 0u8;
+    for row in rows {
+        for line in row.chunks(CACHE_LINE_BYTES) {
+            // A row need not start at a line, so its chunks' first bytes miss the last line.
+            seen ^= line[0];
+        }
+        seen ^= row.last().copied().unwrap_or_default();
+    }
+    black_box(seen);
 }
 
 fn map_ple_file(file: &File) -> Result<Mmap> {
@@ -615,21 +634,46 @@ impl PleHostTable {
         Ok(())
     }
 
-    /// Append row `row` to `out` in the table's stored encoding, as [`Self::for_each_raw_chunk`]
-    /// streams it.
+    /// Append `rows` to `out` in order, in the table's stored encoding, as
+    /// [`Self::for_each_raw_chunk`] streams it.
+    ///
+    /// The rows lie far apart, so each costs a memory access that no cache holds. They are read in
+    /// blocks: the first pass only touches the lines, which lets the processor wait for many of
+    /// them at once, and the second copies from its cache.
     /// # Errors
     /// Rejects an out-of-bounds row index.
-    pub fn append_raw_row(&self, row: usize, out: &mut Vec<u8>) -> Result<()> {
+    pub fn append_raw_rows(
+        &self,
+        rows: impl IntoIterator<Item = usize>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let mut rows = rows.into_iter();
         if let TableBacking::OwnedF32(data) = &self.inner.backing {
-            self.check_row(row)?;
             let head_dim = self.inner.head_dim;
-            for value in &data[row * head_dim..(row + 1) * head_dim] {
-                out.extend_from_slice(&value.to_le_bytes());
+            for row in rows {
+                self.check_row(row)?;
+                for value in &data[row * head_dim..(row + 1) * head_dim] {
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
             }
             return Ok(());
         }
-        out.extend_from_slice(self.mapped_row(row)?);
-        Ok(())
+        loop {
+            let mut block: [&[u8]; ROW_BLOCK] = [&[]; ROW_BLOCK];
+            let mut filled = 0;
+            for (slot, row) in block.iter_mut().zip(rows.by_ref()) {
+                *slot = self.mapped_row(row)?;
+                filled += 1;
+            }
+            let block = &block[..filled];
+            touch(block);
+            for row in block {
+                out.extend_from_slice(row);
+            }
+            if filled < ROW_BLOCK {
+                return Ok(());
+            }
+        }
     }
 
     fn check_row(&self, row: usize) -> Result<()> {
