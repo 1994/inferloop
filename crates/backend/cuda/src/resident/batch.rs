@@ -39,18 +39,13 @@ use super::{
 };
 use crate::attention_profile::precise_prefix_positions;
 use crate::constants::AUX_KERNEL_TILE;
-use crate::constants::EXTRA_WIDE_PREFILL_LANES;
 use crate::constants::INACTIVE_LANE_STATE_POSITION;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::constants::MAX_POOL_SLOTS;
-use crate::constants::MAX_PREFILL_LANES;
 use crate::constants::MAX_VERIFICATION_WIDTH;
 use crate::constants::METADATA_FIELDS;
-use crate::constants::MID_PREFILL_LANES;
 use crate::constants::MTP_KV_OFFSET;
 use crate::constants::PREFILL_LANES;
-use crate::constants::WIDE_PREFILL_LANES;
-use crate::constants::WIDER_PREFILL_LANES;
 use crate::constants::WIDEST_PREFILL_LANES;
 use crate::device::cublaslt::Support;
 use crate::device::{CudaDevice, ReadbackSource, device_error};
