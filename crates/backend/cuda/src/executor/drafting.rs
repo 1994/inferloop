@@ -300,6 +300,18 @@ impl CatchUp {
         states: &mut BTreeMap<StateId, Sequence>,
         device: &CudaDevice,
     ) -> Result<()> {
+        let replayed = self.replay(pool, states, device);
+        // A failed replay is not retried: its sequences are poisoned and may be gone next step.
+        self.clear();
+        replayed
+    }
+
+    fn replay(
+        &self,
+        pool: &mut SlotPool,
+        states: &mut BTreeMap<StateId, Sequence>,
+        device: &CudaDevice,
+    ) -> Result<()> {
         let width = self.hidden.len() / self.lanes.len().max(1);
         for &(_, slot, position) in &self.sequences {
             pool.rewind_external(slot, position)?;
@@ -315,14 +327,13 @@ impl CatchUp {
                 .unzip();
             pool.run_external_detached(device, &lanes, &hidden)?;
         }
-        for (state, slot, _) in self.sequences.drain(..) {
+        for &(state, slot, _) in &self.sequences {
             let spec = states
                 .get_mut(&state)
                 .and_then(|state| state.speculation.as_mut())
                 .ok_or_else(|| Error::invariant("draft catch-up state"))?;
             pool.export_attention(slot, &mut spec.program, device)?;
         }
-        self.clear();
         Ok(())
     }
 }

@@ -81,10 +81,10 @@ pub fn ple_vram_reserve_bytes(profile: &DeviceProfile, memory_budget: Option<u64
         .saturating_add(kv_reserve)
 }
 
-/// Effective VRAM still available for an optional PLE table plus serving state after accounting
+/// Effective VRAM still available for optional weights plus serving state after accounting
 /// for the caller's memory budget, already-loaded weights, and shared prompt scratch.
 #[must_use]
-pub const fn effective_ple_vram_budget(
+pub const fn effective_vram_budget(
     memory_budget: Option<u64>,
     backbone_used_bytes: u64,
     shared_scratch_bytes: u64,
@@ -230,7 +230,7 @@ impl PleUploader {
     ) -> Result<Self> {
         let ple_bytes = u64::try_from(table.raw_byte_len()).unwrap_or(u64::MAX);
         let allocatable_vram = device.allocatable_memory_bytes().unwrap_or(0);
-        let effective_vram = effective_ple_vram_budget(
+        let effective_vram = effective_vram_budget(
             budget.memory_budget,
             budget.backbone_used_bytes,
             budget.shared_scratch_bytes,

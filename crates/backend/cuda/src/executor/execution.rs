@@ -458,6 +458,24 @@ impl CudaExecutor {
         result
     }
 
+    /// Queue the draft work that follows a step of `tasks`, which succeeded if `ended`. When it
+    /// fails, heads no longer match their sequences, so those are poisoned as by a failed step.
+    /// # Errors
+    /// Reports CUDA failures.
+    pub(super) fn follow(&mut self, tasks: &[ExecutionTask], ended: bool) -> Result<()> {
+        let followed = self
+            .drafter
+            .follow(&mut self.states, self.loaded.device(), ended);
+        if followed.is_err() {
+            for task in tasks {
+                if let Some(state) = self.states.get_mut(&task.state) {
+                    state.poisoned = true;
+                }
+            }
+        }
+        followed
+    }
+
     /// Demote device prefix snapshots to host RAM while free device memory is below what the
     /// next step may allocate outside every quote: the same step's snapshots again and the
     /// shared prompt scratch. The hot budget is a share of the state budget that a slot pool

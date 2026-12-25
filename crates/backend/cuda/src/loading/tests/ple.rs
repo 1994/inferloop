@@ -1,6 +1,5 @@
 use super::super::ple::{
-    PleResidency, choose_ple_residency, effective_ple_vram_budget, gather_prev,
-    ple_vram_reserve_bytes,
+    PleResidency, choose_ple_residency, effective_vram_budget, gather_prev, ple_vram_reserve_bytes,
 };
 use crate::constants::GIB;
 use crate::device::DeviceProfile;
@@ -64,22 +63,22 @@ fn ple_vram_reserve_scales_with_large_gpu_budget() {
 }
 
 #[test]
-fn effective_ple_vram_budget_caps_by_caller_budget_and_scratch() {
+fn effective_vram_budget_caps_by_caller_budget_and_scratch() {
     let gib = GIB as u64;
     assert_eq!(
-        effective_ple_vram_budget(None, 70 * gib, 2 * gib, 71 * gib),
+        effective_vram_budget(None, 70 * gib, 2 * gib, 71 * gib),
         69 * gib
     );
     assert_eq!(
-        effective_ple_vram_budget(Some(100 * gib), 70 * gib, 2 * gib, 71 * gib),
+        effective_vram_budget(Some(100 * gib), 70 * gib, 2 * gib, 71 * gib),
         28 * gib
     );
     assert_eq!(
-        effective_ple_vram_budget(Some(60 * gib), 70 * gib, 2 * gib, 71 * gib),
+        effective_vram_budget(Some(60 * gib), 70 * gib, 2 * gib, 71 * gib),
         0
     );
     assert_eq!(
-        effective_ple_vram_budget(Some(127 * gib), 50 * gib, 2 * gib, 40 * gib),
+        effective_vram_budget(Some(127 * gib), 50 * gib, 2 * gib, 40 * gib),
         38 * gib
     );
 }
@@ -93,8 +92,7 @@ fn h200_bf16_qwen4_keeps_ple_on_host_mmap_while_fp8_promotes_to_device() {
 
     // 70 GiB BF16 backbone + 41 GiB BF16 PLE leaves only ~16 GiB KV under default budget if
     // promoted, below the 20% KV + runtime reserve, so PLE stays host mmap.
-    let bf16_effective =
-        effective_ple_vram_budget(Some(default_limit), 70 * gib, scratch, 71 * gib);
+    let bf16_effective = effective_vram_budget(Some(default_limit), 70 * gib, scratch, 71 * gib);
     let reserve = ple_vram_reserve_bytes(&h200, Some(default_limit));
     assert_eq!(
         choose_ple_residency(bf16_effective, 41 * gib, reserve, true),
@@ -102,8 +100,7 @@ fn h200_bf16_qwen4_keeps_ple_on_host_mmap_while_fp8_promotes_to_device() {
     );
 
     // 35 GiB FP8 backbone + 21 GiB FP8 PLE fits comfortably alongside >= 20% KV reserve.
-    let fp8_effective =
-        effective_ple_vram_budget(Some(default_limit), 35 * gib, scratch, 106 * gib);
+    let fp8_effective = effective_vram_budget(Some(default_limit), 35 * gib, scratch, 106 * gib);
     assert_eq!(
         choose_ple_residency(fp8_effective, 21 * gib, reserve, true),
         PleResidency::Device
@@ -111,8 +108,7 @@ fn h200_bf16_qwen4_keeps_ple_on_host_mmap_while_fp8_promotes_to_device() {
 
     // Tighter --gpu-memory-utilization falls back to HostMmap instead of breaching the budget.
     let tight_limit = 78 * gib;
-    let tight_effective =
-        effective_ple_vram_budget(Some(tight_limit), 35 * gib, scratch, 106 * gib);
+    let tight_effective = effective_vram_budget(Some(tight_limit), 35 * gib, scratch, 106 * gib);
     let tight_reserve = ple_vram_reserve_bytes(&h200, Some(tight_limit));
     assert_eq!(
         choose_ple_residency(tight_effective, 21 * gib, tight_reserve, true),
