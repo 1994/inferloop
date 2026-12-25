@@ -134,9 +134,10 @@ const GREEDY_PARTIAL_ARRAYS: u64 = 3;
 const GREEDY_TOKEN_WORDS: u64 = 4;
 /// Fixed CUDA driver instantiation overhead reserved per captured pooled graph.
 const GRAPH_FIXED_BYTES: u64 = 2 * MIB as u64;
-/// Per-IR-node CUDA graph node instantiation overhead reserved for pooled target graphs.
 const KIB_BYTES: u64 = 1024;
-const BYTES_PER_GRAPH_NODE: u64 = 32 * KIB_BYTES;
+/// Per-IR-node CUDA graph instantiation overhead reserved for pooled target graphs: captured
+/// prompt graphs take about 12 KiB, and narrow decode graphs record some nodes once per lane.
+const BYTES_PER_GRAPH_NODE: u64 = 16 * KIB_BYTES;
 /// Measured instantiation storage per IR node of one stepped prompt graph.
 const BYTES_PER_STEPPED_NODE: u64 = 12 * KIB_BYTES;
 /// Per-slot draft home graph + driver instantiation slack when an MTP head is bound.
