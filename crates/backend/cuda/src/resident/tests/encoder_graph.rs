@@ -275,7 +275,11 @@ fn an_encoder_layer_matches_the_scalar_reference_across_packed_sequences() -> Re
 fn unsupported_operators_are_rejected_when_the_graph_binds() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let mut spec = layer()?;
-    spec.graph.nodes[0].op = TensorOp::RmsNorm { epsilon: EPSILON };
+    spec.graph.nodes[0].op = TensorOp::Norm {
+        epsilon: EPSILON,
+        offset: 0.0,
+        head_dim: 0,
+    };
     assert!(
         EncoderGraph::new(&device, &spec.graph, |_, slot| Ok(
             spec.weights[slot].clone()
