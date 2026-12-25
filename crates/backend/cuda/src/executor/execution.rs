@@ -2313,9 +2313,8 @@ impl Sequence {
             && !matches!(task.tokens, ExecutionInput::Decode { .. })
             && self.program.prefill_width() >= PREFILL_LANES
             && self.draft.as_ref().is_some_and(|draft| !draft.stale);
-        let publish = task
-            .publish_prefix
-            .filter(|_| ingest || (speculate && self.readout != OutputReadout::Full));
+        let primes = speculate && self.readout != OutputReadout::Full;
+        let publish = task.publish_prefix.filter(|_| ingest || primes);
         let total_end = self.history.len() + tokens.len();
         while offset < tokens.len() {
             let count = self.chunk_len(tokens.len() - offset);
@@ -2331,13 +2330,12 @@ impl Sequence {
             let device_prime = speculate && self.primes_on_device(count);
             let read_hidden = self.readout == OutputReadout::Full || (speculate && !device_prime);
             let boundary = self.boundary_rows(publish, (position, count), total_end);
+            let chunk = &tokens[offset..offset + count];
             let results = if count > 1 || ingest {
-                let replay = self.program.prefill_boundary_async(
-                    &tokens[offset..offset + count],
-                    position,
-                    (read_logits, read_hidden),
-                    boundary,
-                );
+                let outputs = (read_logits, read_hidden);
+                let replay = self
+                    .program
+                    .prefill_boundary_async(chunk, position, outputs, boundary);
                 profiling::phase_async(ExecutionPhase::PrefillChunk, replay).await?
             } else if read_logits
                 && task.plain_greedy
@@ -2358,8 +2356,7 @@ impl Sequence {
                 .await?
             };
             if device_prime {
-                self.prime_chunk(&tokens[offset..offset + count], position, boundary)
-                    .await?;
+                self.prime_chunk(chunk, position, boundary).await?;
                 device_primed = true;
             }
             if ingest {
@@ -2379,7 +2376,7 @@ impl Sequence {
             self.collect_chunk_rows(
                 results,
                 position,
-                &tokens[offset..offset + count],
+                chunk,
                 speculate && !device_prime,
                 &mut priming,
                 &mut logits,

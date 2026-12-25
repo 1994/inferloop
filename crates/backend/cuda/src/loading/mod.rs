@@ -657,15 +657,7 @@ impl LoadedModel {
         let (mut weights, mut draft, tuning) =
             bindings::load(&device, &profile, &mut package, &options, &padding)?;
         let block_draft = bind_block_draft(&device, &mut package, &weights)?;
-        // A block draft copies its ring at a boundary the prompt graph passed, and a draft head
-        // whose states all hold a row per token keeps the rows before it.
-        if block_draft.is_some()
-            || draft
-                .as_ref()
-                .is_some_and(|draft| positional_states(&draft.graph))
-        {
-            weights.prompt_boundary = PromptBoundary::InsideGraph;
-        }
+        weights.prompt_boundary = prompt_boundary(block_draft.is_some(), draft.as_ref());
         let self_draft = bind_self_draft(&device, &mut package)?;
         let draft_quote = block_draft
             .as_ref()
@@ -1483,6 +1475,17 @@ fn resolve_prompt_geometry(
         );
     }
     Ok(())
+}
+
+/// Where a prompt replay stores the state a prefix snapshot inside its chunk needs. A block
+/// draft copies its ring at a boundary the prompt graph passed, and a draft head whose states
+/// all hold a row per token keeps the rows before it.
+fn prompt_boundary(block_draft: bool, draft: Option<&Draft>) -> PromptBoundary {
+    if block_draft || draft.is_some_and(|draft| positional_states(&draft.graph)) {
+        PromptBoundary::InsideGraph
+    } else {
+        PromptBoundary::SplitsReplay
+    }
 }
 
 /// Fraction of the arena budget (`1/8`) the target's widest prompt arena may take when a draft

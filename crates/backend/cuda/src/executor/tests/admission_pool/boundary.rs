@@ -6,9 +6,6 @@ use infer_core::{Result, StateId};
 use infer_ir::{ExecutionInput, OutputReadout, TokenBuffer};
 use std::ops::Range;
 
-/// Largest logit or hidden difference allowed between a prompt replayed in one graph and in two:
-/// the two graphs have different widths, so their reductions may round differently.
-const TOLERANCE: f32 = 0.35;
 const PROMPT: usize = 600;
 const CAPACITY: usize = 1024;
 
@@ -42,7 +39,8 @@ fn passed_boundary_snapshot_matches_a_prompt_ending_there() -> Result<()> {
     backend.capture_funded_pool();
     assert!(backend.snapshots_inside_chunk());
     let prompt = TokenBuffer::from(
-        (0..PROMPT as u32)
+        (0_u32..)
+            .take(PROMPT)
             .map(|index| 1000 + index * 7)
             .collect::<Vec<u32>>(),
     );
@@ -92,9 +90,8 @@ fn passed_boundary_snapshot_matches_a_prompt_ending_there() -> Result<()> {
     }
     let resumed = chunk(&mut backend, restored, tail, None)?;
     let logits = worst(&resumed, &reference);
-    println!("passed boundary: hidden differs by {hidden}, logits by {logits}");
-    assert!(hidden < TOLERANCE, "draft hidden differs by {hidden}");
-    assert!(logits < TOLERANCE, "restored logits differ by {logits}");
+    assert!(hidden == 0.0, "draft hidden differs by {hidden}");
+    assert!(logits == 0.0, "restored logits differ by {logits}");
     assert_eq!(argmax(&resumed), argmax(&reference));
     for state in [cut, whole, restored] {
         backend.release_state(state)?;
