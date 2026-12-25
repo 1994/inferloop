@@ -605,16 +605,34 @@ fn make_descriptors(context: &Context, shape: Shape) -> Result<Arc<Descriptors>>
     make_descriptors_with_scales(context, shape, (SCALAR_F32, SCALAR_F32), None)
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Audited SDK descriptors match the documented FP8 T/N layouts and exact F32 accumulation contract"
-)]
 fn make_descriptors_with_scales(
     context: &Context,
     shape: Shape,
     (a_scale_mode, b_scale_mode): (i32, i32),
     scale_ptrs: Option<[u64; 2]>,
 ) -> Result<Arc<Descriptors>> {
+    let api = context.api;
+    let result = typed_descriptors(context, shape, (TYPE_E4M3, TYPE_F32))?;
+    set(api, result.desc, A_SCALE_MODE, a_scale_mode)?;
+    set(api, result.desc, B_SCALE_MODE, b_scale_mode)?;
+    if let Some([a_scale, b_scale]) = scale_ptrs {
+        set(api, result.desc, A_SCALE_POINTER, a_scale as *const c_void)?;
+        set(api, result.desc, B_SCALE_POINTER, b_scale as *const c_void)?;
+    }
+    Ok(Arc::new(result))
+}
+
+/// Descriptors of the row-major product over `operand` weights and activations into `output`,
+/// accumulating in F32.
+#[expect(
+    unsafe_code,
+    reason = "Audited SDK descriptors match the documented T/N layouts and exact F32 accumulation contract"
+)]
+fn typed_descriptors(
+    context: &Context,
+    shape: Shape,
+    (operand, output): (i32, i32),
+) -> Result<Descriptors> {
     let api = context.api;
     let mut result = Descriptors {
         api,
@@ -629,17 +647,11 @@ fn make_descriptors_with_scales(
     set(api, result.desc, TRANSA, OP_T)?;
     set(api, result.desc, TRANSB, OP_N)?;
     set(api, result.desc, FAST_ACCUM, 0_i8)?;
-    set(api, result.desc, A_SCALE_MODE, a_scale_mode)?;
-    set(api, result.desc, B_SCALE_MODE, b_scale_mode)?;
-    if let Some([a_scale, b_scale]) = scale_ptrs {
-        set(api, result.desc, A_SCALE_POINTER, a_scale as *const c_void)?;
-        set(api, result.desc, B_SCALE_POINTER, b_scale as *const c_void)?;
-    }
     for (index, (dtype, rows, columns, stride)) in [
-        (TYPE_E4M3, shape.k, shape.n, shape.k),
-        (TYPE_E4M3, shape.k, shape.m, shape.k),
-        (TYPE_F32, shape.n, shape.m, shape.n),
-        (TYPE_F32, shape.n, shape.m, shape.n),
+        (operand, shape.k, shape.n, shape.k),
+        (operand, shape.k, shape.m, shape.k),
+        (output, shape.n, shape.m, shape.n),
+        (output, shape.n, shape.m, shape.n),
     ]
     .into_iter()
     .enumerate()
@@ -658,7 +670,7 @@ fn make_descriptors_with_scales(
             "layout create",
         )?;
     }
-    Ok(Arc::new(result))
+    Ok(result)
 }
 fn heuristic_candidates(context: &Context, descriptors: &Descriptors) -> Result<Vec<Heuristic>> {
     heuristic_candidates_with_workspace(context, descriptors, 0_u64)
@@ -1170,6 +1182,7 @@ fn ensure_workspace_slot(
 }
 
 mod block_fp8;
+pub mod dense_bf16;
 pub mod nvfp4;
 pub use block_fp8::BlockGemm;
 

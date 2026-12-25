@@ -227,14 +227,14 @@ fn bf16_dense_slot_projection_matches_reference() -> TestResult {
 
 #[test]
 #[ignore = "cuda-device: BF16 pooled verify vendor projection"]
-fn bf16_verify_vendor_projection_matches_reference() -> TestResult {
+fn bf16_pool_vendor_projection_matches_reference() -> TestResult {
     let device = CudaDevice::new(0)?;
     let [lanes, rows, columns] = [48, 64, 2048];
     let mut fixture = Fixture::new(&device, [lanes, rows, columns])?;
     fixture.weights.activation_dtype = ActivationDtype::Bf16;
     let (hidden, head) = (&fixture.graph.nodes[1], &fixture.graph.nodes[2]);
     let extents = |node, lanes| {
-        batch_projection::verify_vendor_extents(&fixture.graph, &fixture.weights, node, lanes)
+        batch_projection::pool_vendor_extents(&fixture.graph, &fixture.weights, node, lanes)
     };
     assert_eq!(extents(hidden, lanes), Some((lanes, rows, columns)));
     assert!(extents(head, lanes).is_some(), "a BF16 head is delegated");

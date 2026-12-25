@@ -284,7 +284,7 @@ UNSAFE_BUDGET = {
     "crates/backend/cuda-kernels/src/contract/vision.rs": 1,
     # CUDA device vendor C-API FFI, stream callbacks, pinned staging, and position taps.
     "crates/backend/cuda/src/device.rs": 1,
-    "crates/backend/cuda/src/device/cublaslt.rs": 19,
+    "crates/backend/cuda/src/device/cublaslt.rs": 14,
     "crates/backend/cuda/src/device/image_preprocess/direct.rs": 2,
     "crates/backend/cuda/src/device/image_preprocess/launch.rs": 5,
     "crates/backend/cuda/src/device/image_preprocess/nvjpeg.rs": 24,

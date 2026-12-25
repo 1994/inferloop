@@ -682,13 +682,13 @@ impl BatchBuilder<'_> {
             )? {
                 return Ok(());
             }
-            let vendor = batch_projection::verify_vendor_extents(
+            let vendor = batch_projection::pool_vendor_extents(
                 self.graph,
                 self.weights,
                 node,
                 arena.lanes(),
             )
-            .and(self.verify_vendor.as_deref_mut());
+            .and(self.pool_vendor.as_deref_mut());
             return batch_projection::record_slots(
                 scope,
                 node,
@@ -956,10 +956,10 @@ impl BatchBuilder<'_> {
         )
     }
 
-    /// Run every dense projection shape a `lanes`-row verify graph may hand to the vendor GEMM
+    /// Run every dense projection shape a `lanes`-row pooled graph may hand to the vendor GEMM
     /// once before capture: cuBLAS picks its algorithm on first sight, which capture forbids.
-    fn warm_verify_vendor(&mut self, lanes: usize) -> Result<()> {
-        let Some(vendor) = self.verify_vendor.as_deref_mut() else {
+    pub(in crate::resident) fn warm_pool_vendor(&mut self, lanes: usize) -> Result<()> {
+        let Some(vendor) = self.pool_vendor.as_deref_mut() else {
             return Ok(());
         };
         // F32 activations narrow into a BF16 scratch the warm allocates; a BF16 arena's
@@ -969,7 +969,7 @@ impl BatchBuilder<'_> {
         let mut shapes = BTreeSet::new();
         for node in &self.graph.nodes {
             let Some((_, outputs, columns)) =
-                batch_projection::verify_vendor_extents(self.graph, self.weights, node, lanes)
+                batch_projection::pool_vendor_extents(self.graph, self.weights, node, lanes)
             else {
                 continue;
             };
@@ -1051,7 +1051,7 @@ impl BatchBuilder<'_> {
         } else {
             self.slot_checkpoints(lane_states, verify, &checkpoint_ids)?
         };
-        self.warm_verify_vendor(lanes)?;
+        self.warm_pool_vendor(lanes)?;
         let mut arena = self.allocate_verify_arena(lanes)?;
         let (metadata_owner, metadata) = batch::batched_metadata(self.device, lanes)?;
         let mut profile = profile::SlotProfile::for_weights(self.device, self.weights);

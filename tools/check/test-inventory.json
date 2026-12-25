@@ -276,8 +276,8 @@
   "ignored_categories": {
     "attention-gate": 1,
     "cuda-bench": 27,
-    "cuda-device": 359,
-    "cuda-model": 88,
+    "cuda-device": 360,
+    "cuda-model": 87,
     "cuda-nvjpeg": 3,
     "linux-numa": 2,
     "postgres": 3,

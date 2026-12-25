@@ -452,7 +452,7 @@ impl PromptBurst {
             table_root: None,
             lanes_attention: None,
             burst: Some(binding),
-            verify_vendor: None,
+            pool_vendor: None,
         };
         let partials = match storage.scratch_partials.take() {
             Some(partials) => partials,
