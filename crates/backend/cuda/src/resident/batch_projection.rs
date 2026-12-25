@@ -289,8 +289,8 @@ fn record_slot_projection_bf16(
     }
     let outputs = output_memory.len() / lanes;
     let columns = input.len() / lanes;
-    nvfp4.clear_quant_reuse();
     if let Some(dense) = weight.dense() {
+        nvfp4.clear_quant_reuse();
         return record_slot_dense_bf16(
             scope,
             weights,
@@ -319,6 +319,7 @@ fn record_slot_projection_bf16(
     {
         return Ok(());
     }
+    nvfp4.clear_quant_reuse();
     let flat = if out_len > 0 {
         out_f32
     } else {
