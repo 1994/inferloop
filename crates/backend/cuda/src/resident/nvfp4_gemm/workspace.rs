@@ -1420,6 +1420,7 @@ impl Workspace {
 
     /// Record a channel-scaled FP8 projection that reads and writes BF16 rows, without the F32
     /// copies [`Self::record_fp8_input_active`] needs. `raw` is scratch as large as `output`.
+    /// Sibling projections of one input share its codes.
     ///
     /// False means that this shape does not run on a library GEMM, and nothing was recorded.
     /// # Errors
@@ -1436,7 +1437,6 @@ impl Workspace {
         let ProjectionWeight::Fp8(w, channel_scale) = weight else {
             return Ok(false);
         };
-        self.clear_quant_reuse();
         let outputs = output.len() / rows.max(1);
         let key = (
             WeightKey::new(weight).map_err(error)?,
@@ -1461,12 +1461,24 @@ impl Workspace {
         if !choice.can_record_bf16(&self.vendor_fp8, gemm)? {
             return Ok(false);
         }
-        contract
-            .projection
-            .quantize_fp8_rows_bf16(scope, columns, q.operand(), qs.operand(), input)
-            .map_err(error)?;
-        let scales = [qs.operand(), buffer(channel_scale)?];
-        choice.record_bf16(scope, &self.vendor_fp8, gemm, scales, output)
+        let extents = Extent::narrow(input).zip(Extent::narrow(output));
+        let key = extents.and_then(|extents| {
+            let codes = (q.operand(), qs.operand());
+            operand_key(extents, [rows, columns], QuantKind::Fp8Token, codes, false)
+        });
+        let (reuse, ticket) = self.quant_reuse.prepare(key);
+        let result = (|| {
+            if !reuse {
+                contract
+                    .projection
+                    .quantize_fp8_rows_bf16(scope, columns, q.operand(), qs.operand(), input)
+                    .map_err(error)?;
+            }
+            let scales = [qs.operand(), buffer(channel_scale)?];
+            choice.record_bf16(scope, &self.vendor_fp8, gemm, scales, output)
+        })();
+        self.quant_reuse.finish(ticket, matches!(result, Ok(true)));
+        result
     }
 
     pub(super) fn record_fp8_input_active(
@@ -1816,8 +1828,58 @@ const fn fp8_scale_columns(weight: &ProjectionWeight, columns: usize) -> usize {
         _ => 1,
     }
 }
+/// Start and length in bytes of an operand.
+#[derive(Clone, Copy)]
+struct Extent(u64, usize);
 
-/// Only the certified whole-matrix paths may reuse quantized activations.
+impl Extent {
+    fn wide(buffer: Buffer<'_, f32>) -> Option<Self> {
+        Some(Self(
+            buffer.address(),
+            buffer.len().checked_mul(size_of::<f32>())?,
+        ))
+    }
+
+    fn narrow(buffer: Buffer<'_, Bf16>) -> Option<Self> {
+        Some(Self(
+            buffer.address(),
+            buffer.len().checked_mul(size_of::<bf16>())?,
+        ))
+    }
+
+    fn end(self) -> Option<u64> {
+        self.0.checked_add(u64::try_from(self.1).ok()?)
+    }
+}
+
+/// The identity of `[rows, columns]` codes, or `None` when a projection writes over its input, so
+/// that the next one would read something else.
+fn operand_key<Q, S>(
+    (input, output): (Extent, Extent),
+    [rows, columns]: [usize; 2],
+    kind: QuantKind,
+    (codes, scales): (Buffer<'_, Q>, Buffer<'_, S>),
+    scales_transposed: bool,
+) -> Option<QuantKey> {
+    if input.0 == 0 || (input.0 < output.end()? && output.0 < input.end()?) {
+        return None;
+    }
+    let shape = [i32::try_from(rows).ok()?, i32::try_from(columns).ok()?];
+    Some(QuantKey {
+        input_pointer: input.0,
+        rows,
+        columns,
+        shape,
+        strides: [shape[1], 1],
+        kind,
+        codes_pointer: codes.address(),
+        scales_pointer: scales.address(),
+        scales_transposed,
+    })
+}
+
+/// [`operand_key`] of F32 rows. Only the certified whole-matrix paths may reuse quantized
+/// activations.
 #[expect(
     clippy::too_many_arguments,
     reason = "Quantization cache key binds operand pointers, dimensions, strides, and transposed scale contract"
@@ -1829,34 +1891,14 @@ fn quant_key<Q, S>(
     rows: usize,
     columns: usize,
     kind: QuantKind,
-    (codes, scales): (Buffer<'_, Q>, Buffer<'_, S>),
+    codes: (Buffer<'_, Q>, Buffer<'_, S>),
     scales_transposed: bool,
 ) -> Option<QuantKey> {
-    let input_pointer = certified.then_some(input.address()).filter(|p| *p != 0)?;
-    if input.len() != rows.checked_mul(columns)? {
+    if !certified || input.len() != rows.checked_mul(columns)? {
         return None;
     }
-    let shape = [i32::try_from(rows).ok()?, i32::try_from(columns).ok()?];
-    let strides = [shape[1], 1];
-    let input_end = input_pointer
-        .checked_add(u64::try_from(input.len().checked_mul(size_of::<f32>())?).ok()?)?;
-    let output_pointer = output.buffer.address();
-    let output_end = output_pointer
-        .checked_add(u64::try_from(output.buffer.len().checked_mul(size_of::<f32>())?).ok()?)?;
-    if input_pointer < output_end && output_pointer < input_end {
-        return None;
-    }
-    Some(QuantKey {
-        input_pointer,
-        rows,
-        columns,
-        shape,
-        strides,
-        kind,
-        codes_pointer: codes.address(),
-        scales_pointer: scales.address(),
-        scales_transposed,
-    })
+    let extents = (Extent::wide(input)?, Extent::wide(output.buffer)?);
+    operand_key(extents, [rows, columns], kind, codes, scales_transposed)
 }
 
 /// Independent Lt diagnostics are confined to test executables, never production serving.

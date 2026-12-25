@@ -1209,8 +1209,8 @@ fn record_prompt_dense_bf16(
     if let Some(support) = delegated.as_deref_mut() {
         support.clear_narrow_cache();
     }
-    nvfp4.clear_quant_reuse();
     if let Some(dense) = weight.dense() {
+        nvfp4.clear_quant_reuse();
         return record_prompt_dense_bf16_weight(
             scope,
             weights,
@@ -1239,6 +1239,7 @@ fn record_prompt_dense_bf16(
     {
         return Ok(());
     }
+    nvfp4.clear_quant_reuse();
     let flat = if out_len > 0 {
         out_f32
     } else {
