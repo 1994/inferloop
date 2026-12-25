@@ -30,4 +30,13 @@ fn a_wide_prompt_graph_is_stepped_so_long_prompts_pad_little() {
     // A narrow ladder only halves, and a lone graph keeps its width.
     assert_eq!(widths(512, 128), [512, 256, 128]);
     assert_eq!(widths(2048, 0), [2048]);
+    // No step falls to or below the narrow graph, on or off the step grid.
+    assert_eq!(widths(1024, 768), [1024, 960, 896, 832, 768]);
+    assert_eq!(
+        widths(2048, 1216),
+        [2048, 1920, 1792, 1664, 1536, 1408, 1280, 1216]
+    );
+    let geometry = ProgramGeometry::from_flags(1, 2048, 128, false, true);
+    assert_eq!(geometry.stepped_graphs(), 7);
+    assert!(!geometry.stepped(2048) && !geometry.stepped(1024));
 }

@@ -64,9 +64,11 @@ impl CudaExecutor {
     pub(super) fn pool_funding(&self) -> Result<(u64, u64)> {
         let scratch = self.loaded.shared_scratch_bytes()?;
         let physical = self.physical_available()?;
+        // Without the device headroom taken off, so that a capture reaching into it shows.
+        let allocatable = self.loaded.device().allocatable_memory_bytes()?;
         Ok((
             pooled_envelope(physical, self.budget, self.active_budget()?, scratch),
-            physical,
+            allocatable,
         ))
     }
 

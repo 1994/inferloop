@@ -726,7 +726,9 @@ impl CudaExecutor {
             let allocated = self
                 .capture_pool_plan(attempt, capacity, (baseline, envelope), &plan)
                 .and_then(|()| {
-                    self.physical_available()
+                    self.loaded
+                        .device()
+                        .allocatable_memory_bytes()
                         .map(|free| baseline.saturating_sub(free))
                 });
             if let Ok(allocated_bytes) = allocated
@@ -1067,7 +1069,8 @@ impl CudaExecutor {
         }
         let capacity = pool.capacity();
         let width = pool.width();
-        let remaining = self.physical_available().map_or(0, |free| {
+        let free = self.loaded.device().allocatable_memory_bytes();
+        let remaining = free.map_or(0, |free| {
             envelope.saturating_sub(baseline.saturating_sub(free))
         });
         let mut programs: Vec<&mut DeviceProgram> = self
@@ -1096,11 +1099,7 @@ impl CudaExecutor {
         let bursts = capture_bursts(&self.loaded, capacity, &mut programs, worker, &rungs);
         worker.bursts = bursts;
         // An estimate can miss capture overhead; the serving pool must not pay for that.
-        let free = self
-            .loaded
-            .device()
-            .allocatable_memory_bytes()
-            .map(|free| free.saturating_sub(self.loaded.profile().device_headroom_bytes()));
+        let free = self.loaded.device().allocatable_memory_bytes();
         if free.is_ok_and(|free| baseline.saturating_sub(free) > envelope) {
             tracing::info!(target: "infer::executor", envelope,
                 "multi-sequence prompt graphs exceeded the envelope; prompts replay on the worker");

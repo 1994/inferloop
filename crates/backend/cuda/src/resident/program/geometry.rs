@@ -83,6 +83,19 @@ impl ProgramGeometry {
         }
         widths
     }
+    /// Whether the prompt graph of `width` rows is one of the steps between the widest graph and
+    /// half its rows. Such a graph mostly holds the end of a prompt, so it is captured only with
+    /// the logits readout, which a chunk that wants none can replay as well.
+    pub(crate) const fn stepped(self, width: usize) -> bool {
+        width < self.prompts[0] && width > self.prompts[0] / 2 && width != self.prompts[1]
+    }
+    /// How many prompt graphs are such steps.
+    pub(crate) fn stepped_graphs(self) -> usize {
+        self.prompt_widths()
+            .into_iter()
+            .filter(|&width| self.stepped(width))
+            .count()
+    }
     /// Every prompt graph width, widest first: the wide graph, the rungs that halve down from
     /// it while they stay above the narrow graph, then the narrow graph. Without a narrow graph
     /// there is no gap to fill and no rung.
@@ -102,7 +115,11 @@ impl ProgramGeometry {
         if wide > 0 && narrow > 0 {
             let step = wide / WIDE_STEPS;
             if wide >= MIN_STEPPED_WIDTH && step.is_multiple_of(PREFILL_LANES) {
-                widths.extend((1..WIDE_STEPS / 2).map(|steps| wide - steps * step));
+                widths.extend(
+                    (1..WIDE_STEPS / 2)
+                        .map(|steps| wide - steps * step)
+                        .take_while(|&width| width > narrow),
+                );
             }
             let mut rung = wide;
             for _ in 0..PROMPT_LADDER_RUNGS {

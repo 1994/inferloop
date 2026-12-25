@@ -9,9 +9,10 @@ use crate::constants::PREFILL_SPLIT_K;
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::Allocation;
 use crate::resident::ActivationArena;
+use crate::resident::batch::take_readout;
 use crate::resident::fusion_batch;
 use crate::resident::recurrent_prefill;
-use infer_core::{Error, Result};
+use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::Buffer;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -82,6 +83,9 @@ pub(in crate::resident) struct PromptScratch {
     pub(in crate::resident) partials: Partials,
     pub(in crate::resident) recurrent: recurrent_prefill::Workspace,
     pub(in crate::resident) fusion: Option<fusion_batch::Workspace>,
+    /// F32 copies of the readouts a BF16 arena holds, for the widest graph; narrower graphs view
+    /// their leading rows.
+    pub(in crate::resident) readouts: BTreeMap<TensorId, Allocation<f32>>,
     /// The wider scratch whose storage this one's arena, partials and fusion rows view; kept
     /// alive with them and declared last so the views drop first.
     _wider: Option<Arc<Mutex<Self>>>,
@@ -101,14 +105,44 @@ impl PromptScratch {
             partials,
             recurrent,
             fusion,
+            readouts: BTreeMap::new(),
             _wider: None,
         }
+    }
+
+    /// The F32 rows of readout `id`: the arena's own, or a copy a widen graph fills, listed in
+    /// `entries`. Like the arena, copies are shared by every graph replayed on the stream.
+    /// # Errors
+    /// Rejects a missing readout and reports a failed allocation.
+    pub(in crate::resident) fn readout(
+        &mut self,
+        device: &CudaDevice,
+        arena: &ActivationArena,
+        id: Option<TensorId>,
+        entries: &mut Vec<(TensorId, Allocation<f32>)>,
+    ) -> Result<Allocation<f32>> {
+        let id = id.ok_or_else(|| Error::invalid("batch readout binding"))?;
+        let Some(owned) = self.readouts.get(&id) else {
+            let rows = take_readout(device, arena, Some(id), entries)?;
+            if entries.last().is_some_and(|(copied, _)| *copied == id) {
+                self.readouts.insert(id, rows.clone());
+            }
+            return Ok(rows);
+        };
+        let rows = owned.slice(0..arena.memory(arena.slot(id)?)?.len())?;
+        entries.push((id, rows.clone()));
+        Ok(rows)
     }
 
     /// Scratch for a narrower prompt rung whose arena, partials and fusion rows view `wider`'s
     /// storage; holding `wider` keeps that storage alive for as long as the views exist.
     pub(in crate::resident) fn viewing(
-        (arena, row, partials): (ActivationArena, Option<Allocation<f32>>, Partials),
+        (arena, row, partials, readouts): (
+            ActivationArena,
+            Option<Allocation<f32>>,
+            Partials,
+            BTreeMap<TensorId, Allocation<f32>>,
+        ),
         recurrent: recurrent_prefill::Workspace,
         fusion: Option<fusion_batch::Workspace>,
         wider: Arc<Mutex<Self>>,
@@ -119,6 +153,7 @@ impl PromptScratch {
             partials,
             recurrent,
             fusion,
+            readouts,
             _wider: Some(wider),
         }
     }

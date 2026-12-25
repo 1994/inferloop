@@ -200,7 +200,7 @@ fn chunked_recurrence_matches_per_lane_at_model_geometry() -> Result<()> {
 fn default_ordered_prefill_matches_legacy_capture_bits() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
-    for width in super::super::ORDERED_WIDTHS {
+    for width in super::super::ORDERED_WIDTHS.into_iter().chain([1920]) {
         let (graph, mut weights) = fixture_at(&device, (16, 48, super::super::ORDERED_DIM))?;
         weights.prefill_width = width;
         assert!(!weights.chunked_recurrent);

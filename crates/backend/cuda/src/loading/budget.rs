@@ -136,6 +136,8 @@ const GRAPH_FIXED_BYTES: u64 = 2 * MIB as u64;
 /// Per-IR-node CUDA graph node instantiation overhead reserved for pooled target graphs.
 const KIB_BYTES: u64 = 1024;
 const BYTES_PER_GRAPH_NODE: u64 = 32 * KIB_BYTES;
+/// Measured instantiation storage per IR node of one stepped prompt graph.
+const BYTES_PER_STEPPED_NODE: u64 = 12 * KIB_BYTES;
 /// Per-slot draft home graph + driver instantiation slack when an MTP head is bound.
 const DRAFT_HOME_GRAPH_BYTES: u64 = 8 * MIB as u64;
 /// Upper cap on extra pooled CUDA graph headroom beyond base `DeviceProfile::graph_headroom_bytes`.
@@ -144,7 +146,8 @@ pub(super) const POOLED_GRAPH_OVERHEAD_CAP: u64 = 2 * 1024 * MIB as u64;
 const BASE_POOLED_GRAPHS: u64 = 2;
 /// One decode graph per private sequence program.
 const BASE_PRIVATE_GRAPHS: u64 = 1;
-/// Each captured prompt width builds two CUDA graphs (`prefill` and `prefill_last`).
+/// Each captured prompt width builds two CUDA graphs (`prefill` and `prefill_last`), except the
+/// stepped ones.
 const PROMPT_GRAPHS_PER_WIDTH: u64 = 2;
 /// Identity block tables allocated per private sequence when a draft program is bound.
 const IDENTITY_TABLES_WITH_DRAFT: u64 = 2;
@@ -403,6 +406,11 @@ impl LoadedModel {
             width,
             narrow_count,
             self.draft.is_some(),
+        )?;
+        let steps = ProgramGeometry::worker(&self.weights, prompt_width).stepped_graphs();
+        let graph_headroom_bytes = add(
+            graph_headroom_bytes,
+            stepped_graph_bytes(self.graph.nodes.len(), steps)?,
         )?;
         // Captures and allocator metadata are not tensor storage.
         let total_bytes = [
@@ -669,6 +677,15 @@ pub(super) fn minimum_kv_tokens(
         .ok_or_else(|| Error::invalid("pooled request KV overflow"))
 }
 
+/// Driver storage of `steps` prompt graphs between the widest and half its rows, as measured on
+/// captured prompt graphs; the other graphs' estimates carry the slack.
+fn stepped_graph_bytes(graph_nodes: usize, steps: usize) -> Result<u64> {
+    mul(
+        mul(graph_nodes as u64, BYTES_PER_STEPPED_NODE)?,
+        steps as u64,
+    )
+}
+
 /// Estimate pooled CUDA graph driver storage alongside tensor quotes so initial pool planning
 /// lands inside the serving envelope even with wide (`64`-slot) pools and MTP draft homes.
 pub(super) fn pooled_graph_headroom_bytes(
@@ -704,13 +721,13 @@ pub(super) fn private_graph_headroom_bytes(
     draft: Option<ProgramGeometry>,
 ) -> Result<u64> {
     let program_graphs = |nodes: usize, geometry: ProgramGeometry| -> Result<u64> {
+        let steps = geometry.stepped_graphs();
+        let widths = geometry.prompt_widths().len() - steps;
         let count = BASE_PRIVATE_GRAPHS
             .saturating_add(u64::from(geometry.verification > 1))
-            .saturating_add(
-                (geometry.prompt_widths().len() as u64).saturating_mul(PROMPT_GRAPHS_PER_WIDTH),
-            );
+            .saturating_add((widths as u64).saturating_mul(PROMPT_GRAPHS_PER_WIDTH));
         let per_graph = add(GRAPH_FIXED_BYTES, mul(nodes as u64, BYTES_PER_GRAPH_NODE)?)?;
-        mul(count, per_graph)
+        add(mul(count, per_graph)?, stepped_graph_bytes(nodes, steps)?)
     };
     let mut extra = program_graphs(target_nodes, target)?;
     if let (Some(nodes), Some(geometry)) = (draft_nodes, draft) {
@@ -1238,8 +1255,30 @@ fn width_scratch_bytes(
         bytes = add(bytes, required_bytes(weights, width, profile))?;
         bytes = add(bytes, prompt_partials_bytes(graph, weights, width)?)?;
         bytes = add(bytes, boundary_bytes(graph, weights, width)?)?;
+        bytes = add(bytes, readout_copy_bytes(graph, weights, width)?)?;
     }
     Ok(bytes)
+}
+
+/// F32 copies of the hidden and feature rows a BF16 prompt arena widens for its readers.
+fn readout_copy_bytes(
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+    width: usize,
+) -> Result<u64> {
+    if weights.activation_dtype != ActivationDtype::Bf16 {
+        return Ok(0);
+    }
+    let mut elements = 0;
+    for id in [graph.hidden, graph.features].into_iter().flatten() {
+        let tensor = graph
+            .tensors
+            .iter()
+            .find(|tensor| tensor.id == id)
+            .ok_or_else(|| Error::invalid("prompt readout tensor"))?;
+        elements = add(elements, tensor.elements()? as u64)?;
+    }
+    mul(mul(elements, width as u64)?, F32)
 }
 
 /// Split-K partial rows for every FP4 prompt projection at `width`, allocated once by the

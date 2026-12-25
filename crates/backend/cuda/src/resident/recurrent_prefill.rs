@@ -9,7 +9,7 @@ pub(super) const ORDERED_DIM: usize = 128;
 pub(super) const ORDERED_BLOCK: usize = 16;
 /// Representative prompt widths the exact fixture and checkpoint comparisons run at.
 #[cfg(test)]
-pub(super) const ORDERED_WIDTHS: [usize; 7] = [64, 128, 256, 512, 1024, 1920, 2048];
+pub(super) const ORDERED_WIDTHS: [usize; 6] = [64, 128, 256, 512, 1024, 2048];
 
 /// Whether a prompt graph of `lanes` rows runs the recurrence in whole chunks. Chunks do not
 /// depend on how many follow, so every multiple of the chunk computes the same states.

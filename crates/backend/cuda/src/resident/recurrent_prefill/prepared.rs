@@ -1,5 +1,5 @@
 //! Per-token/head F32 normalization and gating shared across independent state columns.
-use super::super::buffers::{Leading, Operand};
+use super::super::buffers::Operand;
 use super::super::{buffers::buffer, capture::error};
 use super::chunk::{self, BoundaryState};
 use super::{ORDERED_DIM, ordered_width};
@@ -21,9 +21,9 @@ type Geometry = (usize, usize, usize);
 pub(super) type Buffers = BTreeMap<Geometry, Inputs>;
 
 pub(super) struct Inputs {
-    normalized: Leading<f32>,
-    betas: Leading<f32>,
-    decays: Leading<f32>,
+    normalized: Allocation<f32>,
+    betas: Allocation<f32>,
+    decays: Allocation<f32>,
     chunk: Option<chunk::Scratch>,
 }
 
@@ -118,9 +118,9 @@ impl Inputs {
             chunk: chunked
                 .then(|| chunk::Scratch::new(device, (kh, vh, dim), lanes))
                 .transpose()?,
-            normalized: Leading::whole(runtime.zeros::<f32>(normalized_rows * 2 * kh * dim)?),
-            betas: Leading::whole(runtime.zeros::<f32>(lanes * vh)?),
-            decays: Leading::whole(runtime.zeros::<f32>(lanes * vh)?),
+            normalized: runtime.zeros::<f32>(normalized_rows * 2 * kh * dim)?,
+            betas: runtime.zeros::<f32>(lanes * vh)?,
+            decays: runtime.zeros::<f32>(lanes * vh)?,
         })
     }
 
@@ -133,9 +133,9 @@ impl Inputs {
                 .as_ref()
                 .map(|chunk| chunk.narrowed((kh, vh, dim), lanes))
                 .transpose()?,
-            normalized: self.normalized.narrowed(2 * kh * dim)?,
-            betas: self.betas.narrowed(lanes * vh)?,
-            decays: self.decays.narrowed(lanes * vh)?,
+            normalized: self.normalized.slice(0..2 * kh * dim)?,
+            betas: self.betas.slice(0..lanes * vh)?,
+            decays: self.decays.slice(0..lanes * vh)?,
         })
     }
 

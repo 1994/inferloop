@@ -6,10 +6,7 @@ use super::super::recurrent_lowering::{
     Block, Chunk, Delta, Lowering, Mode, Pinned, Recurrence, lower,
 };
 use super::super::shaped::StateTensor;
-use super::super::{
-    buffers::{Leading, buffer},
-    capture::error,
-};
+use super::super::{buffers::buffer, capture::error};
 use super::{
     ORDERED_BLOCK, ORDERED_DIM, boundary,
     budget::{enabled, opted_in, ordered},
@@ -32,7 +29,7 @@ use std::collections::BTreeMap;
 
 #[derive(Default)]
 pub struct Workspace {
-    buffers: BTreeMap<(usize, usize), Leading<f32>>,
+    buffers: BTreeMap<(usize, usize), Allocation<f32>>,
     lanes: usize,
     prepared: prepared::Buffers,
     wy_blocks: BTreeMap<TensorId, usize>,
@@ -113,8 +110,8 @@ impl Workspace {
                 let key = (value_heads, value_dim);
                 let elements = value_heads * lanes * value_dim;
                 let output = match wider.and_then(|wider| wider.buffers.get(&key)) {
-                    Some(wider) => wider.narrowed(elements)?,
-                    None => Leading::whole(device.runtime().zeros(elements)?),
+                    Some(wider) => wider.slice(0..elements)?,
+                    None => device.runtime().zeros(elements)?,
                 };
                 buffers.insert(key, output);
             }
@@ -420,7 +417,7 @@ fn record_delta(
     arena: &ActivationArena,
     weights: &ProgramWeights,
     (state, boundary): (&StateTensor, Option<&StateTensor>),
-    scratch: &Leading<f32>,
+    scratch: &Allocation<f32>,
     prepared: Option<&prepared::Inputs>,
     metadata: &Allocation<i32>,
     (shape, block): (RecurrentShape, usize),
