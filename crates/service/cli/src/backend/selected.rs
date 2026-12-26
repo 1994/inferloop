@@ -288,8 +288,6 @@ impl BackendProvider for SelectedBackend {
     /// Wrappers must forward every defaulted trait method: the trait's default silently
     /// reports the conservative answer, which once disabled speculative decode unnoticed.
     ///
-    /// `submit_shared`/`submit_shared_borrowed` are deliberately not implemented here: their
-    /// defaults route through this wrapper's own `submit`, which already wraps the ticket.
     /// `launch_accepted` needs a per-variant ticket conversion, so it keeps the trait default.
     fn requires_async_checkpoint(&self) -> bool {
         forward!(self, requires_async_checkpoint)
@@ -412,18 +410,10 @@ impl BackendProvider for SelectedBackend {
     fn submit(
         &mut self,
         p: &ExecutionProgram,
-        s: &StepPlan,
-        t: Vec<ExecutionTask>,
-    ) -> Result<SelectedTicket> {
-        forward_submit!(self, submit, p, s, t)
-    }
-    fn submit_borrowed(
-        &mut self,
-        p: &ExecutionProgram,
-        s: &StepPlan,
+        s: &Arc<StepPlan>,
         t: &[ExecutionTask],
     ) -> Result<SelectedTicket> {
-        forward_submit!(self, submit_borrowed, p, s, t)
+        forward_submit!(self, submit, p, s, t)
     }
     fn launch_accepted(&self, t: &SelectedTicket) -> Option<bool> {
         forward_ticket!(self, t, launch_accepted)

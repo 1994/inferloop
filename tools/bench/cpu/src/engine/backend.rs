@@ -6,6 +6,7 @@ use infer_ir::{
 };
 use infer_model_recipes::decoder::lower;
 use infer_spi::BackendProvider;
+use std::sync::Arc;
 struct State {
     output: Option<ModelOutput>,
 }
@@ -123,16 +124,8 @@ impl BackendProvider for Backend {
     }
     fn submit(
         &mut self,
-        program: &ExecutionProgram,
-        step: &StepPlan,
-        tasks: Vec<ExecutionTask>,
-    ) -> Result<Ticket> {
-        self.submit_borrowed(program, step, &tasks)
-    }
-    fn submit_borrowed(
-        &mut self,
         _: &ExecutionProgram,
-        _step: &StepPlan,
+        _step: &Arc<StepPlan>,
         tasks: &[ExecutionTask],
     ) -> Result<Ticket> {
         let mut batch = self

@@ -8,6 +8,7 @@ use infer_runtime::{Engine, RuntimeConfig};
 use infer_spi::{BackendProvider, StateReservation};
 use infer_workloads::ProjectionWorkloads;
 use std::fs::read;
+use std::sync::Arc;
 use std::thread::sleep;
 use std::{path::Path, path::PathBuf, time::Duration, time::Instant};
 
@@ -351,7 +352,7 @@ fn metal_rejects_foreign_program_and_aliased_submission_before_mutating_state() 
             stage: StageId::ONE,
         })
         .to_vec();
-    assert!(backend.submit(&program, &step, tasks).is_err());
+    assert!(backend.submit(&program, &Arc::new(step), &tasks).is_err());
     backend.validate_state_ownership(&[(state, 16, 0)]).unwrap();
     assert_eq!(backend.inspect().tokens_executed, 0);
     backend.release_state(state).unwrap();
@@ -367,7 +368,7 @@ fn metal_completion_ticket_cannot_cross_executor_instances_with_same_step_id() {
     let program = first.program().clone();
     let state = StateId::new(1).unwrap();
     let request = RequestId::new(1).unwrap();
-    let step = StepPlan {
+    let step = Arc::new(StepPlan {
         id: StepId::new(1).unwrap(),
         decision: DecisionId::new(1).unwrap(),
         program: program.id,
@@ -382,7 +383,7 @@ fn metal_completion_ticket_cannot_cross_executor_instances_with_same_step_id() {
         graph: None,
         quantum_overrun: false,
         stage: StageId::ONE,
-    };
+    });
     let tasks = vec![ExecutionTask {
         generated_tokens: 0,
         plain_greedy: false,
@@ -400,8 +401,8 @@ fn metal_completion_ticket_cannot_cross_executor_instances_with_same_step_id() {
     let b = second.backend_mut();
     a.reserve_state(state, StateReservation::new(16)).unwrap();
     b.reserve_state(state, StateReservation::new(16)).unwrap();
-    let mut ta = a.submit(&program, &step, tasks.clone()).unwrap();
-    let mut tb = b.submit(&program, &step, tasks).unwrap();
+    let mut ta = a.submit(&program, &step, &tasks).unwrap();
+    let mut tb = b.submit(&program, &step, &tasks).unwrap();
     assert!(b.poll(&mut ta).is_err());
     assert!(a.poll(&mut tb).is_err());
     // Rejection must leave each owner's matching completion usable.

@@ -12,6 +12,7 @@ use std::error::Error;
 use std::fs::{copy, create_dir_all, read, remove_dir_all, write};
 use std::process::id as process_id;
 use std::result::Result;
+use std::sync::Arc;
 use std::thread::sleep;
 use std::{path::Path, path::PathBuf, time::Duration, time::Instant};
 
@@ -125,8 +126,8 @@ fn check_prefix_within(
     };
     let mut ticket = backend.submit(
         program,
-        &step,
-        vec![ExecutionTask {
+        &Arc::new(step),
+        &[ExecutionTask {
             generated_tokens: 0,
             plain_greedy: false,
             publish_prefix: None,

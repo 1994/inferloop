@@ -55,7 +55,7 @@ impl MetalBackend {
 }
 
 impl MetalBackend {
-    pub(super) fn provider_submit_borrowed(
+    pub(super) fn provider_submit(
         &mut self,
         program: &ExecutionProgram,
         step: &StepPlan,

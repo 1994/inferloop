@@ -8,6 +8,7 @@ use infer_kernel_api::KernelRegistry;
 use infer_model_providers::default_registry;
 use infer_models::ModelPackage;
 use infer_spi::{BackendProvider, StateReservation};
+use std::sync::Arc;
 use std::thread::sleep;
 use std::{
     path::Path,
@@ -87,8 +88,8 @@ fn encoding_failure_rolls_back_a_batch_and_shared_cow_tails() -> Result<()> {
     backend.reserve_state(StateId::ONE, StateReservation::new(8))?;
     let mut ticket = backend.submit(
         &program,
-        &step(&program, &[StateId::ONE], 3)?,
-        vec![plain_task(RequestId::ONE, StateId::ONE, vec![1, 2, 3])],
+        &Arc::new(step(&program, &[StateId::ONE], 3)?),
+        &[plain_task(RequestId::ONE, StateId::ONE, vec![1, 2, 3])],
     )?;
     let deadline = Instant::now() + Duration::from_secs(10);
     while backend.poll(&mut ticket)?.is_none() {
@@ -115,8 +116,8 @@ fn encoding_failure_rolls_back_a_batch_and_shared_cow_tails() -> Result<()> {
     let error = backend
         .submit(
             &program,
-            &step(&program, &[StateId::ONE, second], 1)?,
-            tasks,
+            &Arc::new(step(&program, &[StateId::ONE, second], 1)?),
+            &tasks,
         )
         .err()
         .ok_or_else(|| Error::invariant("encoding failure expected"))?;
@@ -132,8 +133,8 @@ fn encoding_failure_rolls_back_a_batch_and_shared_cow_tails() -> Result<()> {
         .probes = original;
     let mut ticket = backend.submit(
         &program,
-        &step(&program, &[second], 1)?,
-        vec![plain_task(RequestId::new(2)?, second, vec![1, 2, 3, 8])],
+        &Arc::new(step(&program, &[second], 1)?),
+        &[plain_task(RequestId::new(2)?, second, vec![1, 2, 3, 8])],
     )?;
     assert_eq!(backend.executor.arena.inflight_pins().len(), 1);
     assert_eq!(

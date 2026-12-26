@@ -268,18 +268,10 @@ impl BackendProvider for MetalBackend {
     fn submit(
         &mut self,
         program: &ExecutionProgram,
-        step: &StepPlan,
-        tasks: Vec<ExecutionTask>,
-    ) -> Result<MetalTicket> {
-        self.submit_borrowed(program, step, &tasks)
-    }
-    fn submit_borrowed(
-        &mut self,
-        program: &ExecutionProgram,
-        step: &StepPlan,
+        step: &Arc<StepPlan>,
         tasks: &[ExecutionTask],
     ) -> Result<MetalTicket> {
-        self.provider_submit_borrowed(program, step, tasks)
+        self.provider_submit(program, step, tasks)
     }
 
     fn recycle_output(&mut self, state: StateId, output: infer_ir::ModelOutput) -> Result<()> {

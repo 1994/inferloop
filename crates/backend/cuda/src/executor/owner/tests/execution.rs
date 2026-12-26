@@ -220,7 +220,7 @@ pub(super) fn drive(
     serial: bool,
     previous: Option<&mut CudaTicket>,
 ) -> TestResult<(Vec<TaskOutput>, Option<CudaTicket>)> {
-    let plan = plan(backend, program, tasks)?;
+    let plan = Arc::new(plan(backend, program, tasks)?);
     if serial {
         let executor = backend.ready.as_deref_mut().unwrap();
         executor.check_tasks(program, &plan, tasks)?;
@@ -240,7 +240,7 @@ pub(super) fn drive(
     // Capturing a pool syncs the stream, so it happens before the GPU is gated.
     backend.ready.as_mut().unwrap().prepare_execution()?;
     let gate = Gate::new(backend.ready.as_ref().unwrap().loaded.device())?;
-    let mut ticket = backend.submit_borrowed(program, &plan, tasks)?;
+    let mut ticket = backend.submit(program, &plan, tasks)?;
     assert!(!gate.expired.load(Ordering::Acquire));
     assert!(backend.poll(&mut ticket)?.is_none());
     let compiled = backend.compile(program.id)?;
@@ -255,7 +255,7 @@ pub(super) fn drive(
             .reuse_prefix_shared(tasks[0].state, vec![1_u32].into(), 1)
             .is_err()
     );
-    assert!(backend.submit_borrowed(program, &plan, tasks).is_err());
+    assert!(backend.submit(program, &plan, tasks).is_err());
     if let Some(previous) = previous {
         assert!(backend.poll(previous).is_err());
     }
@@ -358,9 +358,9 @@ fn async_invalid_mtp_sampling_fences_before_failure() -> TestResult {
     for task in &mut invalid {
         task.sampling.as_mut().unwrap().top_p = f32::NAN;
     }
-    let plan = plan(&backend, &program, &invalid)?;
+    let plan = Arc::new(plan(&backend, &program, &invalid)?);
     let gate = Gate::new(backend.ready.as_ref().unwrap().loaded.device())?;
-    let mut ticket = backend.submit_borrowed(&program, &plan, &invalid)?;
+    let mut ticket = backend.submit(&program, &plan, &invalid)?;
     assert!(backend.poll(&mut ticket)?.is_none());
     assert!(backend.maintenance().is_ok());
     assert!(backend.release_state(states[0]).is_err());
@@ -399,10 +399,10 @@ fn async_invalid_mtp_sampling_fences_before_failure() -> TestResult {
 fn async_abandoned_ticket_keeps_state_owned_until_backend_drop() -> TestResult {
     let (mut backend, program, states) = fixture(0, &[OutputReadout::Logits])?;
     let tasks = tasks(&backend, &states, 0)?;
-    let plan = plan(&backend, &program, &tasks)?;
+    let plan = Arc::new(plan(&backend, &program, &tasks)?);
     let device = backend.ready.as_ref().unwrap().loaded.device().clone();
     let gate = Gate::new(&device)?;
-    let ticket = backend.submit_borrowed(&program, &plan, &tasks)?;
+    let ticket = backend.submit(&program, &plan, &tasks)?;
     drop(ticket);
     assert!(!backend.control_ready());
     assert!(backend.reset_state(states[0]).is_err());
@@ -418,10 +418,10 @@ fn async_abandoned_ticket_keeps_state_owned_until_backend_drop() -> TestResult {
 fn async_fatal_completion_reports_error_and_retains_flight() -> TestResult {
     let (mut backend, program, states) = fixture(0, &[OutputReadout::Logits])?;
     let tasks = tasks(&backend, &states, 0)?;
-    let plan = plan(&backend, &program, &tasks)?;
+    let plan = Arc::new(plan(&backend, &program, &tasks)?);
     let device = backend.ready.as_ref().unwrap().loaded.device().clone();
     let gate = Gate::new(&device)?;
-    let mut ticket = backend.submit_borrowed(&program, &plan, &tasks)?;
+    let mut ticket = backend.submit(&program, &plan, &tasks)?;
     // Simulate the owner observing a driver/fence failure while DMA is still pending.
     backend
         .flight

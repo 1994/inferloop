@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::iter::once;
 use std::path::Path;
+use std::sync::Arc;
 use std::thread::sleep;
 use std::time::Duration;
 use std::time::Instant;
@@ -161,8 +162,8 @@ fn verify_prefixes(
         };
         let mut ticket = backend.submit(
             program,
-            &step,
-            vec![ExecutionTask {
+            &Arc::new(step),
+            &[ExecutionTask {
                 generated_tokens: 0,
                 plain_greedy: false,
                 publish_prefix: None,

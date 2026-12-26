@@ -101,8 +101,8 @@ impl BackendProvider for QuoteBackend {
     fn submit(
         &mut self,
         p: &ExecutionProgram,
-        s: &StepPlan,
-        tasks: Vec<ExecutionTask>,
+        s: &Arc<StepPlan>,
+        tasks: &[ExecutionTask],
     ) -> Result<Self::Ticket> {
         self.inner.submit(p, s, tasks)
     }

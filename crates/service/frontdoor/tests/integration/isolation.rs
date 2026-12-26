@@ -84,8 +84,8 @@ impl BackendProvider for Gated {
     fn submit(
         &mut self,
         program: &ExecutionProgram,
-        step: &StepPlan,
-        tasks: Vec<ExecutionTask>,
+        step: &Arc<StepPlan>,
+        tasks: &[ExecutionTask],
     ) -> Result<Self::Ticket> {
         self.wait(GateAt::Submit)?;
         self.inner.submit(program, step, tasks)

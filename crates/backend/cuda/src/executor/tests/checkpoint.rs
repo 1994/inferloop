@@ -120,6 +120,7 @@ mod gpu {
     use infer_spi::{BackendProvider, StateReservation, media::MediaLimits};
     use std::env::var;
     use std::slice::from_ref;
+    use std::sync::Arc;
 
     const PROMPT: [u32; 6] = [101, 202, 303, 404, 505, 606];
     const CAPACITY: usize = 64;
@@ -161,7 +162,7 @@ mod gpu {
         role: ExecutionRole,
         task: ExecutionTask,
     ) -> Result<Vec<f32>> {
-        let outputs = run_step(backend, program, step_id, role, vec![task])?;
+        let outputs = run_step(backend, program, step_id, role, &[task])?;
         Ok(outputs[0].output.logits.clone())
     }
 
@@ -170,7 +171,7 @@ mod gpu {
         program: &ExecutionProgram,
         step_id: u64,
         role: ExecutionRole,
-        tasks: Vec<ExecutionTask>,
+        tasks: &[ExecutionTask],
     ) -> Result<Vec<TaskOutput>> {
         let work = tasks
             .iter()
@@ -205,7 +206,7 @@ mod gpu {
             quantum_overrun: false,
             stage: infer_core::StageId::ONE,
         };
-        let mut ticket = backend.submit(program, &plan, tasks)?;
+        let mut ticket = backend.submit(program, &Arc::new(plan), tasks)?;
         loop {
             if let Some(done) = backend.poll(&mut ticket)? {
                 return Ok(done);
@@ -364,7 +365,7 @@ mod gpu {
         step_id: u64,
         cursors: &mut [Cursor],
     ) -> Result<Vec<Vec<u32>>> {
-        let tasks = cursors
+        let tasks: Vec<_> = cursors
             .iter()
             .map(|cursor| ExecutionTask {
                 generated_tokens: cursor.generated,
@@ -381,7 +382,7 @@ mod gpu {
                 stage: infer_core::StageId::ONE,
             })
             .collect();
-        let outputs = run_step(backend, program, step_id, ExecutionRole::Decode, tasks)?;
+        let outputs = run_step(backend, program, step_id, ExecutionRole::Decode, &tasks)?;
         let mut decided = Vec::with_capacity(cursors.len());
         for cursor in cursors.iter_mut() {
             let output = &outputs

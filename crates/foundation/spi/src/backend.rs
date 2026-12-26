@@ -420,6 +420,12 @@ pub trait BackendProvider {
         }
         Ok(())
     }
+    /// Submit one step's tasks for execution.
+    ///
+    /// Both the step and the tasks stay with the caller, so a hot loop reuses its task scratch.
+    /// A provider that encodes synchronously borrows them; one that hands work to another owner
+    /// clones the shared step and copies the tasks into storage it keeps.
+    ///
     /// # Errors
     /// Returns a validation, capacity, or backend error if tasks cannot be enqueued for the supplied program and step.
     /// An error must leave no device work in flight. Once device work is submitted,
@@ -427,44 +433,9 @@ pub trait BackendProvider {
     fn submit(
         &mut self,
         program: &ExecutionProgram,
-        step: &StepPlan,
-        tasks: Vec<ExecutionTask>,
+        step: &Arc<StepPlan>,
+        tasks: &[ExecutionTask],
     ) -> Result<Self::Ticket>;
-    /// Transfer immutable batch metadata without copying its work arrays across owners.
-    /// Direct providers may borrow it for synchronous encoding; asynchronous owners retain it.
-    /// # Errors
-    /// Follows the same no-unacknowledged-device-work contract as `submit`.
-    fn submit_shared(
-        &mut self,
-        program: &ExecutionProgram,
-        step: Arc<StepPlan>,
-        tasks: Vec<ExecutionTask>,
-    ) -> Result<Self::Ticket> {
-        self.submit(program, &step, tasks)
-    }
-    /// Borrow persistent task arrays during synchronous driver encoding.
-    /// Compatibility providers copy metadata; native providers override this entry point.
-    /// # Errors
-    /// Follows `submit`: failure leaves no unacknowledged device readers.
-    fn submit_borrowed(
-        &mut self,
-        program: &ExecutionProgram,
-        step: &StepPlan,
-        tasks: &[ExecutionTask],
-    ) -> Result<Self::Ticket> {
-        self.submit(program, step, tasks.to_vec())
-    }
-    /// Publish shared work while retaining caller-owned task scratch.
-    /// # Errors
-    /// Follows the submission ownership contract.
-    fn submit_shared_borrowed(
-        &mut self,
-        program: &ExecutionProgram,
-        step: Arc<StepPlan>,
-        tasks: &[ExecutionTask],
-    ) -> Result<Self::Ticket> {
-        self.submit_borrowed(program, &step, tasks)
-    }
     /// Return consumed numerical storage to the device owner's persistent readback pool.
     /// # Errors
     /// Rejects a full recycler or invalid buffer ownership. Compatibility drivers simply release storage.

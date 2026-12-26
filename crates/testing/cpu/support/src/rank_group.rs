@@ -224,12 +224,12 @@ impl BackendProvider for RankGroup {
     fn submit(
         &mut self,
         program: &ExecutionProgram,
-        step: &StepPlan,
-        tasks: Vec<ExecutionTask>,
+        step: &Arc<StepPlan>,
+        tasks: &[ExecutionTask],
     ) -> Result<Self::Ticket> {
         let mut pending = Vec::with_capacity(self.ranks.len());
         for rank in &mut self.ranks {
-            pending.push(Some(rank.submit_borrowed(program, step, &tasks)?));
+            pending.push(Some(rank.submit(program, step, tasks)?));
             self.in_flight.fetch_add(1, Ordering::AcqRel);
         }
         Ok(GroupTicket {

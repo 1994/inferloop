@@ -1,4 +1,5 @@
 use infer_test_support::fixtures as support;
+use std::sync::Arc;
 
 use infer_core::{Error, ErrorCode, FinishReason, ModelId, RequestId, Result, StateId};
 use infer_ir::{
@@ -69,8 +70,8 @@ impl BackendProvider for Backpressure {
     fn submit(
         &mut self,
         p: &ExecutionProgram,
-        s: &StepPlan,
-        tasks: Vec<ExecutionTask>,
+        s: &Arc<StepPlan>,
+        tasks: &[ExecutionTask],
     ) -> Result<Self::Ticket> {
         if self.submit_rejections > 0 {
             self.submit_rejections -= 1;

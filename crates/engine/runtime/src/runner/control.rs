@@ -256,23 +256,7 @@ where
     fn submit(
         &mut self,
         program: &ExecutionProgram,
-        step: &StepPlan,
-        tasks: Vec<ExecutionTask>,
-    ) -> Result<RunnerTicket> {
-        self.submit_shared(program, Arc::new(step.clone()), tasks)
-    }
-    fn submit_shared(
-        &mut self,
-        program: &ExecutionProgram,
-        step: Arc<StepPlan>,
-        tasks: Vec<ExecutionTask>,
-    ) -> Result<RunnerTicket> {
-        self.submit_shared_borrowed(program, step, &tasks)
-    }
-    fn submit_shared_borrowed(
-        &mut self,
-        program: &ExecutionProgram,
-        step: Arc<StepPlan>,
+        step: &Arc<StepPlan>,
         tasks: &[ExecutionTask],
     ) -> Result<RunnerTicket> {
         self.maintenance()?;
@@ -281,7 +265,7 @@ where
         }
         self.validate_program(&self.model, program)?;
         let id = step.id;
-        let batch = self.shared.batches.seal(step, tasks)?;
+        let batch = self.shared.batches.seal(Arc::clone(step), tasks)?;
         self.shared.encoding.store(true, Ordering::Release);
         if self.submissions.push(batch).is_err() {
             self.shared.batches.revoke(batch)?;

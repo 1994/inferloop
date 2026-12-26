@@ -353,7 +353,7 @@ impl<B: BackendProvider> Worker<B> {
     }
     fn launch(&mut self, handle: BatchLease) {
         let result = self.shared.batches.apply(handle, |step, tasks| {
-            self.backend.submit_borrowed(&self.program, step, tasks)
+            self.backend.submit(&self.program, step, tasks)
         });
         if let Err(error) = self.shared.batches.acknowledge(handle, result.is_ok()) {
             self.fail(error);

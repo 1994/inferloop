@@ -222,15 +222,7 @@ impl BackendProvider for CudaBackend {
     fn submit(
         &mut self,
         program: &ExecutionProgram,
-        step: &StepPlan,
-        tasks: Vec<ExecutionTask>,
-    ) -> Result<CudaTicket> {
-        self.start(program, step, tasks)
-    }
-    fn submit_borrowed(
-        &mut self,
-        program: &ExecutionProgram,
-        step: &StepPlan,
+        step: &Arc<StepPlan>,
         tasks: &[ExecutionTask],
     ) -> Result<CudaTicket> {
         self.idle()?;

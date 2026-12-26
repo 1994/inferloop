@@ -7,6 +7,7 @@ use infer_ir::{
     ModelIr, OutputReadout, PlannedWork, StepPlan, TaskOutput,
 };
 use infer_spi::{BackendProvider, StateReservation};
+use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -100,7 +101,7 @@ fn check_foreign_ticket<B: BackendProvider>(
         media: None,
         stage: StageId::ONE,
     }];
-    let mut foreign = peer.submit(program, &step, tasks)?;
+    let mut foreign = peer.submit(program, &Arc::new(step), &tasks)?;
     if backend.poll(&mut foreign).is_ok() {
         return Err(Error::invariant(
             "a ticket from another backend must not poll as its own",
@@ -434,7 +435,7 @@ fn submit_prefill<B: BackendProvider>(
         media: None,
         stage: StageId::ONE,
     }];
-    backend.submit(program, &step, tasks)
+    backend.submit(program, &Arc::new(step), &tasks)
 }
 
 fn check_prefix_cow<B: BackendProvider>(
@@ -615,7 +616,7 @@ fn run_task_step<B: BackendProvider>(
         media: None,
         stage: StageId::ONE,
     }];
-    let mut ticket = backend.submit(program, &step, tasks)?;
+    let mut ticket = backend.submit(program, &Arc::new(step), &tasks)?;
     let outputs = poll_until(backend, &mut ticket)?;
     if outputs.len() != 1 || outputs[0].request != RequestId::ONE {
         return Err(Error::invariant(
