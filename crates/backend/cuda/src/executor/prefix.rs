@@ -658,7 +658,7 @@ impl PrefixReuse<Snapshot> for Restore<'_> {
                     .ok_or_else(|| Error::invariant("prefix restore missing draft model"))?;
                 engine.restore_ring(self.device, &mut draft.cursor, ring_snapshot)?;
                 draft.stale = false;
-                draft.ring_start = 0;
+                draft.ring_start = matched.saturating_sub(ring_snapshot.rows());
                 draft.timeline.reset();
                 draft.adaptive.reset();
             }

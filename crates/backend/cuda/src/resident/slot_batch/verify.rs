@@ -1343,6 +1343,11 @@ impl SlotVerifyGraph {
         Ok(())
     }
 
+    /// Whether the graph captured a separate lead launch for overlapping n-gram uploads.
+    pub(in crate::resident) const fn has_lead(&self) -> bool {
+        self.lead.is_some()
+    }
+
     /// Whether the graph captured device sampling over its logits.
     pub(in crate::resident) const fn samples_on_device(&self) -> bool {
         self.sample_readout.is_some()

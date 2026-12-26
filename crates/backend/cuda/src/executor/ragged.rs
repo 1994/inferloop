@@ -4,7 +4,8 @@
 //! over shared `SlotPool` paged KV and recurrent roots, avoiding separate weight passes while
 //! keeping pure decode on `SlotDecodeGraph` and solo wide prefill on the chunked worker.
 use super::execution::{
-    PendingSnapshot, SnapshotPositions, pages_exhausted, reusable_prefix, slot_prefix,
+    PendingSnapshot, SnapshotPositions, pages_exhausted, reusable_prefix,
+    should_skip_intermediate_snapshot_for, slot_prefix,
 };
 use super::profiling::{self, ExecutionPhase};
 use super::{CudaExecutor, SlotLease, is_compact_readout};
@@ -388,7 +389,11 @@ impl CudaExecutor {
         if selected.is_empty() {
             return Ok(false);
         }
-        let owned = self.prepare_ragged_segments(tasks, &selected).await?;
+        let owned = profiling::idle_cause_async(
+            IdleCause::InputPreparation,
+            self.prepare_ragged_segments(tasks, &selected),
+        )
+        .await?;
         let active_readouts: usize = selected.iter().map(|item| item.readout_count).sum();
         let all_plain_greedy = selected
             .iter()
@@ -406,24 +411,27 @@ impl CudaExecutor {
             (bucket, ragged.geometry_for(bucket)?)
         };
         let _ = bucket;
-        let inputs: Vec<SegmentInput<'_>> = selected
-            .iter()
-            .zip(&owned)
-            .map(|(item, data)| {
-                Ok(SegmentInput {
-                    slot_id: u32::try_from(item.slot)
-                        .map_err(|_| Error::invalid("ragged slot id overflows u32"))?,
-                    role: item.role,
-                    tokens: &data.tokens,
-                    rotary_positions: &data.rotary,
-                    readout_count: item.readout_count,
-                    kv_len: item.start_pos + item.token_count,
-                    pages: &data.pages,
-                })
-            })
-            .collect::<Result<_>>()?;
         let mut packed = take(&mut self.ragged_packed);
-        let pack_result = pack_into(&inputs, geometry, &mut packed);
+        let pack_result =
+            profiling::idle_cause(IdleCause::InputPreparation, || -> Result<usize> {
+                let inputs: Vec<SegmentInput<'_>> = selected
+                    .iter()
+                    .zip(&owned)
+                    .map(|(item, data)| {
+                        Ok(SegmentInput {
+                            slot_id: u32::try_from(item.slot)
+                                .map_err(|_| Error::invalid("ragged slot id overflows u32"))?,
+                            role: item.role,
+                            tokens: &data.tokens,
+                            rotary_positions: &data.rotary,
+                            readout_count: item.readout_count,
+                            kv_len: item.start_pos + item.token_count,
+                            pages: &data.pages,
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                pack_into(&inputs, geometry, &mut packed)
+            });
         if let Err(error) = pack_result {
             self.ragged_packed = packed;
             return Err(error);
@@ -558,84 +566,100 @@ impl CudaExecutor {
         for item in selected {
             let task = &tasks[item.task_index];
             let new_pos = item.start_pos + item.token_count;
-            let (next_token, row_logits) = if item.readout_count == 0 {
-                (None, Vec::new())
-            } else if all_plain_greedy {
-                let token = greedy_tokens[readout_cursor];
-                readout_cursor += 1;
-                (Some(token), Vec::new())
-            } else {
-                let start = readout_cursor * vocab;
-                readout_cursor += 1;
-                (None, logits[start..start + vocab].to_vec())
-            };
-            let pool = self
-                .slots
-                .as_mut()
-                .ok_or_else(|| Error::invariant("ragged slot pool missing"))?;
-            pool.advance_slot_cursor(item.slot, new_pos)?;
-            let state = self
-                .states
-                .get_mut(&task.state)
-                .ok_or_else(|| Error::invariant("validated CUDA state"))?;
-            task.tokens.commit(&mut state.history)?;
-            let output = if item.is_decode {
-                if let Some(lease) = &mut state.slot {
-                    lease.position = new_pos;
+            let (out, covered) = profiling::idle_cause(IdleCause::Completion, || -> Result<_> {
+                let (next_token, row_logits) = if item.readout_count == 0 {
+                    (None, Vec::new())
+                } else if all_plain_greedy {
+                    let token = greedy_tokens[readout_cursor];
+                    readout_cursor += 1;
+                    (Some(token), Vec::new())
                 } else {
-                    state.program.retire_verification();
-                    let credit = if state.verification_priced {
-                        state.program.released_verification_bytes()
+                    let start = readout_cursor * vocab;
+                    readout_cursor += 1;
+                    (None, logits[start..start + vocab].to_vec())
+                };
+                let pool = self
+                    .slots
+                    .as_mut()
+                    .ok_or_else(|| Error::invariant("ragged slot pool missing"))?;
+                pool.advance_slot_cursor(item.slot, new_pos)?;
+                let state = self
+                    .states
+                    .get_mut(&task.state)
+                    .ok_or_else(|| Error::invariant("validated CUDA state"))?;
+                task.tokens.commit(&mut state.history)?;
+                if item.is_decode {
+                    if let Some(lease) = &mut state.slot {
+                        lease.position = new_pos;
                     } else {
-                        0
-                    };
-                    state.budget = state
-                        .budget
-                        .checked_sub(credit)
-                        .ok_or_else(|| Error::invariant("private verification admission credit"))?;
-                    state.slot = Some(SlotLease {
-                        slot: item.slot,
-                        position: new_pos,
-                        batched: true,
-                    });
+                        state.program.retire_verification();
+                        let credit = if state.verification_priced {
+                            state.program.released_verification_bytes()
+                        } else {
+                            0
+                        };
+                        state.budget = state.budget.checked_sub(credit).ok_or_else(|| {
+                            Error::invariant("private verification admission credit")
+                        })?;
+                        state.slot = Some(SlotLease {
+                            slot: item.slot,
+                            position: new_pos,
+                            batched: true,
+                        });
+                    }
+                    Ok((
+                        ModelOutput {
+                            next_token,
+                            logits: row_logits,
+                            hidden: Vec::new(),
+                            tokens: Vec::new(),
+                            audio_pcm24k: Vec::new(),
+                        },
+                        None,
+                    ))
+                } else {
+                    state.program.note_burst(new_pos);
+                    let out = state.output(task.tokens.readout(), next_token, row_logits);
+                    let covered = (!should_skip_intermediate_snapshot_for(
+                        &self.loaded,
+                        &self.ledger,
+                        self.slots.is_none(),
+                        task,
+                    ))
+                    .then(|| reusable_prefix(state, task, inside))
+                    .flatten();
+                    Ok((out, covered))
                 }
-                ModelOutput {
-                    next_token,
-                    logits: row_logits,
-                    hidden: Vec::new(),
-                    tokens: Vec::new(),
-                    audio_pcm24k: Vec::new(),
-                }
-            } else {
-                state.program.note_burst(new_pos);
-                let out = state.output(task.tokens.readout(), next_token, row_logits);
-                if let Some(covered) = reusable_prefix(state, task, inside)
-                    && let Some(snapshot) = profiling::idle_cause(IdleCause::Transfer, || {
-                        slot_prefix(
-                            self.loaded.device(),
-                            &self.loaded,
-                            (
-                                self.slots.as_mut(),
-                                self.drafter.pool(),
-                                self.drafter.model_ref(),
-                            ),
-                            state,
-                            (item.slot, covered, SnapshotPositions::chunk(state, covered)),
-                            None,
-                        )
-                    })?
-                {
+            })?;
+            if let Some(covered) = covered {
+                let state = self
+                    .states
+                    .get(&task.state)
+                    .ok_or_else(|| Error::invariant("validated CUDA state"))?;
+                if let Some(snapshot) = profiling::idle_cause(IdleCause::Transfer, || {
+                    slot_prefix(
+                        self.loaded.device(),
+                        &self.loaded,
+                        (
+                            self.slots.as_mut(),
+                            self.drafter.pool(),
+                            self.drafter.model_ref(),
+                        ),
+                        state,
+                        (item.slot, covered, SnapshotPositions::chunk(state, covered)),
+                        None,
+                    )
+                })? {
                     snapshots.push(PendingSnapshot {
                         snapshot,
                         coalesce_pin: task.publish_prefix.is_some(),
                         session: state.session,
                     });
                 }
-                out
-            };
+            }
             outputs[item.task_index] = Some(TaskOutput {
                 request: task.request,
-                output,
+                output: out,
             });
         }
         Ok(())

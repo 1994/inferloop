@@ -143,6 +143,12 @@ impl RingSnapshot {
         self.context
     }
 
+    /// Number of trailing context rows stored in this ring snapshot.
+    #[must_use]
+    pub const fn rows(&self) -> usize {
+        self.rows
+    }
+
     /// Park this device-resident ring snapshot in host memory so VRAM can be reclaimed without
     /// discarding the draft context. Queues the copies without waiting for them.
     ///

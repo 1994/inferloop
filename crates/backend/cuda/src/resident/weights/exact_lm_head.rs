@@ -28,8 +28,6 @@ use std::time::Instant;
 const MIN_INDEX_VOCAB: usize = 65_536;
 /// Required column multiple for the vectorized INT8 `lm_head` kernels.
 const INDEX_COLUMN_MULTIPLE: usize = 128;
-/// Free VRAM headroom kept after allocating the index so KV cache capacity is not starved.
-const MIN_HEADROOM_AFTER_INDEX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Bytes per `f32` metadata element (`scales` and `res_norm`).
 const F32_BYTES: u64 = 4;
 
@@ -79,6 +77,7 @@ impl ExactLmHeadIndex {
         device: &CudaDevice,
         graph: &DataflowGraph,
         weights: &ProgramWeights,
+        memory_budget: Option<u64>,
     ) -> Result<Option<Arc<Self>>> {
         let Some((weight_id, weight, vocab, columns)) = find_dense_lm_head(graph, weights) else {
             return Ok(None);
@@ -89,14 +88,20 @@ impl ExactLmHeadIndex {
         let needed = (vocab as u64)
             .saturating_mul(columns as u64)
             .saturating_add((vocab as u64).saturating_mul(2 * F32_BYTES));
+        let (_, total) = device.memory_info(ColdPath::loading())?;
         let allocatable = device.allocatable_memory_bytes(ColdPath::loading())?;
-        if allocatable < needed.saturating_add(MIN_HEADROOM_AFTER_INDEX_BYTES) {
+        let used = total.saturating_sub(allocatable);
+        let remaining =
+            memory_budget.map_or(allocatable, |limit| limit.min(total).saturating_sub(used));
+        let headroom = device.profile()?.lm_head_index_headroom_bytes();
+        if remaining < needed.saturating_add(headroom) {
             tracing::info!(
                 target: "infer::load",
                 vocab,
                 columns,
                 index_bytes = needed,
-                allocatable_vram_bytes = allocatable,
+                remaining_vram_bytes = remaining,
+                headroom_bytes = headroom,
                 "skipping INT8 exact lm_head index to preserve VRAM headroom"
             );
             return Ok(None);

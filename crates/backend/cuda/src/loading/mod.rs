@@ -20,6 +20,7 @@ mod kv_scales;
 mod projection_quantization;
 mod weights;
 use crate::constants::FUSED_VERIFY_LANES;
+use crate::constants::KV_BLOCK_TOKENS;
 use crate::constants::MAX_MTP_DEPTH;
 use crate::constants::MAX_PREFILL_LANES;
 use crate::constants::MAX_VERIFICATION_WIDTH;
@@ -455,6 +456,37 @@ impl LoadedModel {
     #[must_use]
     pub const fn memory_budget(&self) -> Option<u64> {
         self.memory_budget
+    }
+
+    /// Estimated device bytes held by one unpaged prefix snapshot covering `prefix_tokens`
+    /// (target recurrent/sparse state, optional block-draft ring, and optional MTP head state).
+    ///
+    /// # Errors
+    /// Rejects arithmetic overflow in the state geometry.
+    pub(crate) fn unpaged_prefix_snapshot_bytes(&self, prefix_tokens: usize) -> Result<u64> {
+        if self.is_encoder() {
+            return Ok(0);
+        }
+        let overflow = || Error::invalid("unpaged prefix snapshot byte overflow");
+        let mut bytes = budget::recurrent_state_bytes(&self.state_recipe, 0)?;
+        if let Some(block_draft) = &self.block_draft {
+            bytes = bytes
+                .checked_add(block_draft.weights().ring_snapshot_bytes()?)
+                .ok_or_else(overflow)?;
+        }
+        if let Some(draft) = &self.draft {
+            bytes = bytes
+                .checked_add(budget::recurrent_state_bytes(&draft.state_recipe, 0)?)
+                .ok_or_else(overflow)?;
+            let blocks = prefix_tokens.div_ceil(KV_BLOCK_TOKENS) as u64;
+            let draft_kv = draft
+                .state_recipe
+                .kv_block_bytes()?
+                .checked_mul(blocks)
+                .ok_or_else(overflow)?;
+            bytes = bytes.checked_add(draft_kv).ok_or_else(overflow)?;
+        }
+        Ok(bytes)
     }
 
     /// Attached resident block-draft weights.

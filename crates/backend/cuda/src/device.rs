@@ -107,6 +107,32 @@ impl DeviceProfile {
     pub fn resident_states(&self) -> usize {
         resident_states(self.total_memory_bytes)
     }
+    /// Unpaged prefix-snapshot reserve derived from device VRAM capacity, remaining pool
+    /// `funding`, and one sequence's unpaged snapshot footprint (`snapshot_bytes`).
+    ///
+    /// Returns `0` when `snapshot_bytes` or `funding` is zero. Otherwise targets
+    /// `TARGET_HOT_PREFIX_SNAPSHOTS` snapshots, bounded above by both `funding / 8` and
+    /// `(total_memory_bytes / 16).clamp(256 MiB, 8 GiB)`.
+    #[must_use]
+    pub fn unpaged_prefix_reserve_bytes(&self, funding: u64, snapshot_bytes: u64) -> u64 {
+        if snapshot_bytes == 0 || funding == 0 {
+            return 0;
+        }
+        let device_cap = (self.total_memory_bytes / PREFIX_RESERVE_DEVICE_DIVISOR)
+            .clamp(MIN_PREFIX_RESERVE, MAX_PREFIX_RESERVE);
+        let funding_cap = funding / PREFIX_RESERVE_FUNDING_DIVISOR;
+        let ceiling = device_cap.min(funding_cap);
+        snapshot_bytes
+            .saturating_mul(TARGET_HOT_PREFIX_SNAPSHOTS)
+            .min(ceiling)
+    }
+    /// Free VRAM headroom kept after building the optional INT8 `lm_head` pruning index so KV
+    /// cache capacity is not starved (`total / 8`, clamped `[2 GiB, 8 GiB]`).
+    #[must_use]
+    pub fn lm_head_index_headroom_bytes(&self) -> u64 {
+        (self.total_memory_bytes / LM_HEAD_INDEX_HEADROOM_DIVISOR)
+            .clamp(MIN_LM_HEAD_INDEX_HEADROOM, MAX_LM_HEAD_INDEX_HEADROOM)
+    }
 }
 
 /// Double-data-rate bandwidth from the memory clock and bus width.
@@ -140,6 +166,22 @@ const STATE_BYTES_PER_SLOT: u64 = 512 * MIB;
 const MIN_RESIDENT_STATES: usize = 4;
 /// Upper bound on resident sequences regardless of device size.
 const MAX_RESIDENT_STATES: usize = 64;
+/// Never reserve more than one eighth of available pool funding for unpaged prefix snapshots.
+const PREFIX_RESERVE_FUNDING_DIVISOR: u64 = 8;
+/// Device-scaled ceiling on the unpaged prefix reserve (`total_memory_bytes / 16`).
+const PREFIX_RESERVE_DEVICE_DIVISOR: u64 = 16;
+/// Lower bound on the device-scaled unpaged prefix reserve cap.
+const MIN_PREFIX_RESERVE: u64 = 256 * MIB;
+/// Upper bound on the device-scaled unpaged prefix reserve cap (8 GiB on H200-class GPUs).
+const MAX_PREFIX_RESERVE: u64 = 8 * 1024 * MIB;
+/// Target count of resident unpaged prefix snapshots before demoting to host memory.
+const TARGET_HOT_PREFIX_SNAPSHOTS: u64 = 16;
+/// Free VRAM headroom kept after allocating the optional INT8 `lm_head` pruning index (`total / 8`).
+const LM_HEAD_INDEX_HEADROOM_DIVISOR: u64 = 8;
+/// Lower bound on the INT8 `lm_head` pruning index headroom for small GPUs.
+const MIN_LM_HEAD_INDEX_HEADROOM: u64 = 2 * 1024 * MIB;
+/// Upper bound on the INT8 `lm_head` pruning index headroom for large GPUs (8 GiB on H200).
+const MAX_LM_HEAD_INDEX_HEADROOM: u64 = 8 * 1024 * MIB;
 
 /// Fraction of device memory reserved for graph capture and allocator bookkeeping.
 fn graph_headroom(total_memory_bytes: u64) -> u64 {

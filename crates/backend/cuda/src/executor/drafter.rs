@@ -3,6 +3,7 @@
 //! does not know which draft is loaded.
 use super::Sequence;
 use super::drafting::{self, CatchUp};
+use super::profiling::{self, ExecutionPhase};
 use crate::resident::planning::draft_quote::DraftQuote;
 use crate::{
     device::CudaDevice,
@@ -184,8 +185,10 @@ impl DraftStrategy for BlockDraftStrategy {
         if !self.engine.attached() || verified.features.is_empty() {
             return Ok(());
         }
-        self.engine
-            .ingest_verified(device, verified.features, target.verified_slots())?;
+        profiling::phase(ExecutionPhase::DraftIngest, || {
+            self.engine
+                .ingest_verified(device, verified.features, target.verified_slots())
+        })?;
         if verified.proposed {
             self.next = next_blocks(states, verified)?;
         }
