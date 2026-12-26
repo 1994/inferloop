@@ -19,7 +19,7 @@ use crate::resident::slot_batch::SlotPool;
 use crate::resident::slot_batch::pool_widths;
 use crate::resident::weights::ActivationQuantization;
 use crate::resident::weights::activation::ActivationDtype;
-use crate::resident::{batch_projection, lane_inputs, nvfp4_gemm, prompt_scratch};
+use crate::resident::{batch_projection, lane_inputs, nvfp4_gemm, prefill_burst, prompt_scratch};
 use crate::tests::support::fixture_graph;
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::{
@@ -216,6 +216,16 @@ fn a_projection_reads_its_format_shape_and_role() -> Result<()> {
     assert_eq!(head.shape(3)?, [3, 32, 128]);
     assert_eq!(head.activation, Some(ActivationQuantization::Fp8Token));
     assert!(head.weight.is_none() && !head.constant_input);
+    Ok(())
+}
+
+/// A one-lane pool captures no multi-sequence prompt graph, so none is funded.
+#[test]
+fn a_lone_lane_funds_no_prompt_burst() -> Result<()> {
+    let (graph, weights) = (fixture_graph(48)?, fixture_weights());
+    let quote = |width| prefill_burst::required_bytes(&graph, &weights, (width, 2048), (48, 100));
+    assert_eq!(quote(1)?, 0);
+    assert!(quote(2)? > 0);
     Ok(())
 }
 
