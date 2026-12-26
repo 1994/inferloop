@@ -6,10 +6,11 @@ use crate::constants::{CONV_KERNEL_SIZE, CONV_STATE_TENSORS, KV_BLOCK_TOKENS};
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::bf16;
 use crate::resident::extent::{bytes_of, elements, total};
+use crate::resident::narrow_kv::kv_geometry;
 use crate::resident::narrow_kv::{self, NarrowCaches};
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::QSA_RAW_RING_SLOTS;
-use infer_ir::{DataflowGraph, StateKind, TensorOp, TensorSpec, TensorStorage};
+use infer_ir::{DataflowGraph, StateKind, TensorSpec, TensorStorage};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Every state tensor of a sequence, by the graph tensor it stores.
@@ -57,15 +58,8 @@ pub(super) fn state_shapes(
             // Head-major `[kv_heads, capacity, head_dim]` from the start, so every program
             // holding this state agrees on its layout whichever path recorded its attention.
             StateKind::AttentionKv if spec.shape.len() == 2 => {
-                let (kv_heads, head_dim) = graph
-                    .nodes
-                    .iter()
-                    .find_map(|node| match node.op {
-                        TensorOp::Attention {
-                            kv_heads, head_dim, ..
-                        } if node.states.first() == Some(&spec.id) => Some((kv_heads, head_dim)),
-                        _ => None,
-                    })
+                let (kv_heads, head_dim) = kv_geometry(graph, spec.id)
+                    .ok()
                     .filter(|&(heads, dim)| heads.checked_mul(dim) == Some(spec.shape[1]))
                     .ok_or_else(|| Error::invalid("KV state without its attention geometry"))?;
                 vec![

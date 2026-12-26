@@ -10,6 +10,7 @@ use super::MlpPlan;
 use crate::buffers::RowMajor;
 use crate::device::device_error as error;
 use crate::mlp::ProjectionWeight;
+use crate::resident::nvfp4_gemm::mlp_plan::linear_input;
 use crate::resident::weights::ActivationQuantization;
 use crate::resident::weights::format::Format;
 use infer_core::{Result, TensorId};
@@ -109,131 +110,60 @@ fn fp8_block_transposed(
     ))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Checks consecutive Fp8Block consumers against graph results and remaining readers"
-)]
+/// Whether the norm's F32 output must be written beside the quantized one: unless it is no graph
+/// result and only the unbroken run of projections from `next` that `takes` accepts reads it.
 fn should_write_dense(
     results: [Option<TensorId>; 2],
     nodes: &[TensorNode],
-    next: usize,
-    norm_out_id: TensorId,
-    (rows, dimension, transposed): (usize, usize, bool),
-    arena: &ActivationArena,
-    weights: &ProgramWeights,
-    workspace: &Workspace,
+    (next, norm_out_id): (usize, TensorId),
+    mut takes: impl FnMut(&TensorNode) -> Result<bool>,
 ) -> Result<bool> {
     if results.contains(&Some(norm_out_id)) {
         return Ok(true);
     }
     let mut run_end = next;
     while let Some(consumer) = nodes.get(run_end) {
-        if consumer.op != TensorOp::Linear
-            || consumer.inputs.len() != 2
-            || consumer.outputs.len() != 1
-            || !consumer.states.is_empty()
-            || consumer.inputs[0] != norm_out_id
-            || fp8_block_transposed(consumer, (rows, dimension), arena, weights, workspace)?
-                != Some(transposed)
-        {
+        if linear_input(consumer) != Some(norm_out_id) || !takes(consumer)? {
             break;
         }
         run_end += 1;
     }
-    if run_end == next {
-        return Ok(true);
-    }
-    let read_outside = nodes[..next]
-        .iter()
-        .chain(&nodes[run_end..])
-        .any(|node| node.inputs.contains(&norm_out_id));
-    Ok(read_outside)
+    Ok(run_end == next
+        || nodes[..next]
+            .iter()
+            .chain(&nodes[run_end..])
+            .any(|node| node.inputs.contains(&norm_out_id)))
 }
 
-fn should_write_dense_fp4(
-    results: [Option<TensorId>; 2],
-    nodes: &[TensorNode],
-    next: usize,
-    norm_out_id: TensorId,
-    scale: f32,
-    weights: &ProgramWeights,
-) -> bool {
-    if results.contains(&Some(norm_out_id)) {
-        return true;
-    }
-    let scale_bits = scale.to_bits();
-    let mut run_end = next;
-    while let Some(consumer) = nodes.get(run_end) {
-        let same_fp4 = consumer.op == TensorOp::Linear
-            && consumer.inputs.len() == 2
-            && consumer.outputs.len() == 1
-            && consumer.states.is_empty()
-            && consumer.inputs[0] == norm_out_id
-            && weights
-                .projections
-                .get(&consumer.inputs[1])
-                .is_some_and(ProjectionWeight::is_nvfp4)
-            && matches!(
-                weights.activation_quantization(consumer.inputs[1]),
-                Some(ActivationQuantization::Fp4(other)) if other.to_bits() == scale_bits
-            );
-        if !same_fp4 {
-            break;
-        }
-        run_end += 1;
-    }
-    if run_end == next {
-        return true;
-    }
-    nodes[..next]
-        .iter()
-        .chain(&nodes[run_end..])
-        .any(|node| node.inputs.contains(&norm_out_id))
+/// Whether `linear` quantizes its input to FP4 codes under `scale`.
+fn shares_fp4(linear: &TensorNode, scale: f32, weights: &ProgramWeights) -> bool {
+    weights
+        .projections
+        .get(&linear.inputs[1])
+        .is_some_and(ProjectionWeight::is_nvfp4)
+        && matches!(
+            weights.activation_quantization(linear.inputs[1]),
+            Some(ActivationQuantization::Fp4(other)) if other.to_bits() == scale.to_bits()
+        )
 }
 
-fn should_write_dense_fp8_row(
+/// Whether `linear` reads per-token FP8 rows and writes clear of the norm's output.
+fn shares_fp8_rows(
+    linear: &TensorNode,
     results: [Option<TensorId>; 2],
-    nodes: &[TensorNode],
-    next: usize,
-    norm_out_id: TensorId,
     norm_out: Buffer<'_, f32>,
     arena: &ActivationArena,
     weights: &ProgramWeights,
 ) -> Result<bool> {
-    if results.contains(&Some(norm_out_id)) {
-        return Ok(true);
-    }
-    let mut run_end = next;
-    while let Some(consumer) = nodes.get(run_end) {
-        let same_fp8 = consumer.op == TensorOp::Linear
-            && consumer.inputs.len() == 2
-            && consumer.outputs.len() == 1
-            && consumer.states.is_empty()
-            && consumer.inputs[0] == norm_out_id
-            && consumer.outputs[0] != norm_out_id
-            && !results.contains(&Some(consumer.outputs[0]))
-            && matches!(
-                weights.projections.get(&consumer.inputs[1]),
-                Some(ProjectionWeight::Fp8(..))
-            )
-            && weights.activation_quantization(consumer.inputs[1])
-                == Some(ActivationQuantization::Fp8Token)
-            && arena
-                .activation(consumer.outputs[0])
-                .map_err(error)?
-                .disjoint(norm_out);
-        if !same_fp8 {
-            break;
-        }
-        run_end += 1;
-    }
-    if run_end == next {
-        return Ok(true);
-    }
-    Ok(nodes[..next]
-        .iter()
-        .chain(&nodes[run_end..])
-        .any(|node| node.inputs.contains(&norm_out_id)))
+    let output = linear.outputs[0];
+    Ok(!results.contains(&Some(output))
+        && matches!(
+            weights.projections.get(&linear.inputs[1]),
+            Some(ProjectionWeight::Fp8(..))
+        )
+        && weights.activation_quantization(linear.inputs[1])
+            == Some(ActivationQuantization::Fp8Token)
+        && arena.activation(output).map_err(error)?.disjoint(norm_out))
 }
 
 #[expect(
@@ -250,6 +180,7 @@ fn resolve_fusion_layout(
     weights: &ProgramWeights,
     workspace: &Workspace,
 ) -> Result<Option<(bool, bool)>> {
+    let run = (next, norm_out_id);
     match fusion {
         Fusion::Fp8Block => {
             let Some(transposed) =
@@ -257,40 +188,26 @@ fn resolve_fusion_layout(
             else {
                 return Ok(None);
             };
-            let write_dense = should_write_dense(
-                results,
-                nodes,
-                next,
-                norm_out_id,
-                (rows, head_dim, transposed),
-                arena,
-                weights,
-                workspace,
-            )?;
+            let write_dense = should_write_dense(results, nodes, run, |consumer| {
+                let layout =
+                    fp8_block_transposed(consumer, (rows, head_dim), arena, weights, workspace)?;
+                Ok(layout == Some(transposed))
+            })?;
             Ok(Some((transposed, write_dense)))
         }
-        Fusion::Fp4(scale) => Ok(Some((
-            false,
-            should_write_dense_fp4(results, nodes, next, norm_out_id, scale, weights),
-        ))),
-        Fusion::Maximum => {
-            if weights.kernels.norm.supports_fp8_row() {
-                Ok(Some((
-                    false,
-                    should_write_dense_fp8_row(
-                        results,
-                        nodes,
-                        next,
-                        norm_out_id,
-                        norm_out,
-                        arena,
-                        weights,
-                    )?,
-                )))
-            } else {
-                Ok(Some((false, true)))
-            }
+        Fusion::Fp4(scale) => {
+            let write_dense = should_write_dense(results, nodes, run, |consumer| {
+                Ok(shares_fp4(consumer, scale, weights))
+            })?;
+            Ok(Some((false, write_dense)))
         }
+        Fusion::Maximum if weights.kernels.norm.supports_fp8_row() => {
+            let write_dense = should_write_dense(results, nodes, run, |consumer| {
+                shares_fp8_rows(consumer, results, norm_out, arena, weights)
+            })?;
+            Ok(Some((false, write_dense)))
+        }
+        Fusion::Maximum => Ok(Some((false, true))),
     }
 }
 
