@@ -2,10 +2,10 @@
 //! zero inputs, non-finite rejection, and survivor-buffer overflow fallback) plus `DFlash2` INT8
 //! top-k candidate agreement against an independent F64 reference.
 use super::super::readout::exact_lm_head::{ExactLmHeadIndex, ExactLmHeadScratch};
+use crate::buffers::buffer;
 use crate::device::asynchronous::block_on;
 use crate::device::{CudaDevice, PinnedUpload};
 use crate::kernel_source::runtime::bf16;
-use crate::resident::buffers::buffer;
 use crate::resident::capture::error;
 use crate::resident::readout::greedy::Greedy;
 use infer_core::{Result, TensorId};

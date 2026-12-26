@@ -1,12 +1,12 @@
 //! Actual graph-role recorders compared with original Dense MMA and an independent scalar dot.
 use super::{fixture, id};
 use crate::AttentionProfile;
+use crate::buffers::cutile;
 use crate::device::device_error;
 use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::kernel_source::runtime::Graph;
 use crate::mlp::Matrix;
-use crate::resident::buffers::cutile;
 use crate::resident::capture::error as capture_error;
 use crate::resident::prefill_projection::DensePlan;
 use crate::resident::{ActivationDtype, NarrowElement};

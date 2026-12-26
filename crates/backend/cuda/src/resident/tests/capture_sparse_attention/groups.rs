@@ -3,10 +3,10 @@ use super::{
     CAPACITY, COMPRESS_RATIO, FI_HEAD_DIM, FI_KV_HEADS, FI_Q_ROW_ELEMS, IDX_DIM, IDX_HEADS,
     PREFILL_LEN, QsaScratchAlloc, TOP_BLOCKS, VERIFY_ROWS, dim256_plan, synth,
 };
+use crate::buffers::buffer;
 use crate::constants::{KV_BLOCK_TOKENS, METADATA_FIELDS};
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::{Allocation, bf16};
-use crate::resident::buffers::buffer;
 use crate::resident::narrow_kv::{KvLayout, KvState, NarrowState};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{

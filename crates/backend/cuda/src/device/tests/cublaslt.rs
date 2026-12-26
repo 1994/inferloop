@@ -1,7 +1,7 @@
 use super::super::cublaslt::*;
+use crate::buffers::buffer as tensor_buffer;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::bf16;
-use crate::resident::tensor_buffer;
 use cutile::prelude::*;
 use std::error::Error;
 use std::result::Result;

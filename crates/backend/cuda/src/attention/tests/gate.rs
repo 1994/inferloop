@@ -1,8 +1,8 @@
 //! The performance gate exercises the production tile selection against an independent oracle.
 use super::super::DenseAttentionPlan;
+use crate::buffers::buffer;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::tile::attention::TileAttention;
-use crate::resident::buffers::buffer;
 use cutile::prelude::*;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::DenseBuffers;

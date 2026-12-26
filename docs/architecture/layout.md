@@ -15,7 +15,8 @@
 | `crates/backend/api` | `infer-gpu-api` | 设备描述、传输、批次槽协议与跨后端复用的 slot pool 准入/淘汰状态机 |
 | `crates/backend/executor` | `infer-executor` | 设备无关的物理编排：`StateArena<D>` 持有序列缓冲、KV 页与 prefix 生命周期，提供空闲主机读写与同 command buffer 拷贝的边界；`OutputPool`/`ProbeRing` 汇编完成步骤的 readout 与 layer probes，`StepFlight`/`StepTicket` 与 `CompletionFlight`/`CompletionTicket`/`CompletionNotification` 持有提交状态、唤醒门控、批次形状校验与 fence 生命周期，checkpoint 捕获/恢复编排与通用 KV 读写也在该层；`Executor<D>` 持有设备、模型绑定、arena、flight、readout/probe 池与贪心缓冲，后端的 `BackendProvider` 适配可以薄封装在该执行器之上 |
 | `crates/backend/kernel-api` | `infer-kernel-api` | 通用算子描述（含 attention）、kernel 注册与能力选择 |
-| `crates/backend/cuda-kernels` | `infer-cuda-kernels` | CUDA kernel 契约与实现：`tile`（cuTile）、`aot`（预编译 SASS）按算子族镜像，编译期二选一；非默认成员 |
+| `crates/backend/cuda-kernels` | `infer-cuda-kernels` | CUDA kernel 契约（`contract`）与预编译制品的驱动 launcher（`aot`），按算子族组织；非默认成员 |
+| `crates/backend/cuda-cutile` | `infer-cuda-cutile` | 同一契约的可选 cuTile 实现，运行期 JIT；仅 `cuda-tile` 构建使用，默认产品不包含 |
 | `crates/backend/metal` | `infer-backend-metal` | Metal 设备、加载、forward、提交与完成；核心运行时状态由 `infer-executor` 的 `Executor<D>` 持有 |
 | `crates/backend/cuda` | `infer-backend-cuda` | 原生 Rust/cuTile 算子、设备能力选择、融合与常驻图执行；非默认成员。分层与改动入口见 [CUDA 后端](../backends/cuda.md) |
 | `crates/model/input` | `infer-model-input` | 模型输入准备：tokenizer、chat 模板、tool 解析/约束、图像/视频/音频预处理、prompt 组装与生成参数解析，媒体对齐与 mRoPE 几何取自 `infer_spi::media`；不依赖 Safetensors/GGUF/MLX 或权重加载 |
@@ -42,6 +43,8 @@
 | `crates/service/cli` | `infer-cli` | 参数解析、命令分发、backend 选择与运行支持 |
 | `crates/testing/backend/conformance` | `infer-backend-conformance` | `BackendProvider` 共享一致性测试套件（生命周期、模型绑定、预算校验、状态保留与显式错误），任何后端（含第三方）都跑同一套 |
 | `crates/testing/storage/conformance` | `infer-storage-conformance` | 记录原语与 Responses store 的一致性测试套件，任何后端（包括第三方）都跑同一套 |
+| `crates/testing/cpu/support` | `infer-test-support` | runtime、frontdoor 与诊断测试共用的主机端模型和后端替身 |
+| `crates/testing/cpu/cuda-acceptance` | `infer-cuda-acceptance` | 各 CUDA kernel 来源共用的 cell 验收用例与期望值 |
 | `crates/testing/cpu/reference-ops` | `infer-reference-ops` | 标量参考算子：设备 kernel 的独立数值对照基准 |
 
 ## 依赖方向
@@ -55,6 +58,8 @@
 - 非服务层 crate（除 `testing/storage/*`）不依赖 `infer-service-spi`；
 - `model/input` 只依赖 `infer-core`、`infer-ir` 与 `infer-spi`，不引入权重容器与模型加载；
 - `frontdoor` 只依赖 `infer-model-input`（生产依赖禁止引入 `infer-models`），且不引用具体模型预处理函数；
+- CUDA host 内部单向分层：`buffers` → `device` → `mlp` → `tuning` → `resident` → `loading` → `executor`，后者可以用前者，反之不行；完整顺序含其余模块，见 `CUDA_LAYERS`，尚存的反向引用登记在 `CUDA_BACKFLOW`，只减不增；
+- 上面的 crate 表与 workspace 中 `crates/` 下的成员一致；
 - facade `lib.rs` 不跨 crate 重导出（`cuda` 伴生 `cuda-kernels` 除外）且不暴露双公开路径。
 
 ## 职责归属

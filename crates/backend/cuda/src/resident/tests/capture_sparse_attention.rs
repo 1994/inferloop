@@ -1,7 +1,7 @@
+use crate::buffers::{buffer, kv_cache};
 use crate::constants::{KV_BLOCK_TOKENS, METADATA_FIELDS};
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::{Allocation, bf16};
-use crate::resident::buffers::{buffer, kv_cache};
 use crate::resident::narrow_kv::{KvLayout, KvState, NarrowState};
 use crate::resident::shaped::{Shaped, StateTensor};
 use infer_core::{Error, Result};

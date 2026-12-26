@@ -1,6 +1,6 @@
 use super::super::super::attention_prefill::kernels;
+use crate::buffers::cutile;
 use crate::kernel_source::runtime::Graph;
-use crate::resident::buffers::cutile;
 use crate::{constants::KV_BLOCK_TOKENS, device::CudaDevice};
 use cuda_core::f8e4m3fn;
 use cutile::{cutile_compiler::compile_api::KernelCompiler, prelude::*};

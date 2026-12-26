@@ -3,8 +3,8 @@ use super::{upload, values};
 use crate::tests::support::f32_state;
 use std::error::Error;
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+use crate::buffers::cutile;
 use crate::device::device_error;
-use crate::resident::buffers::cutile;
 use crate::{
     device::CudaDevice,
     resident::slot_batch::recurrent::{ValueDevice, fused, value_split},

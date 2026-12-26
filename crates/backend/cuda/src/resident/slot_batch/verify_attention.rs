@@ -1,5 +1,6 @@
 //! One KV read serves the three verification candidates of each pool slot.
 use super::{recurrent::row_buffer, sparse::shared_index};
+use crate::buffers::buffer;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::kernel_source::runtime::Allocation;
 use crate::resident::{
@@ -10,7 +11,6 @@ use crate::resident::{
     },
     attention_lowering::{Lowering, Mode, lower},
     batch::{BatchBuilder, States},
-    buffers::buffer,
     capture::{Capture, CaptureMode, error},
     narrow_kv::{NarrowCaches, NarrowState},
 };

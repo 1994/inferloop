@@ -1,6 +1,7 @@
 use super::{Capture, CaptureMode, error};
+use crate::buffers::buffer;
 use crate::constants::METADATA_FIELDS;
-use crate::resident::{ActivationDtype, arena::SlotMemory, buffers::buffer};
+use crate::resident::{ActivationDtype, arena::SlotMemory};
 use infer_core::Result;
 use infer_cuda_kernels::contract::{RopeBf16Buffers, RopeBuffers, RopeMode, RopePlan};
 use infer_ir::{TensorNode, TensorOp};

@@ -1,4 +1,5 @@
 //! Safe CUDA memory and kernel launch boundary.
+use crate::buffers::{Operand, buffer};
 use crate::constants::MATVEC_TILE_COLUMNS;
 use crate::constants::MATVEC_TILE_ROWS;
 use crate::kernel_source::jit;
@@ -14,9 +15,7 @@ use crate::kernel_source::runtime::{
     shared_attention_image, simt_attention_image, vector_attention_image,
 };
 use crate::mlp::Matrix;
-use crate::resident::buffers::{Operand, buffer};
 use crate::strategy::LinearTiling;
-use crate::tuning::memory::arena_budget;
 use crate::tuning::preparation::driver_identity;
 #[cfg(all(test, feature = "cuda-tile"))]
 use cutile::prelude::Tensor;
@@ -53,6 +52,11 @@ const HEADROOM_DIVISOR: u64 = 32;
 const MIN_DEVICE_HEADROOM: u64 = 256 * MIB;
 /// Upper bound of that reservation, so huge devices keep state space usable.
 const MAX_DEVICE_HEADROOM: u64 = 1024 * MIB;
+/// Scales activation arena budget with VRAM (`<= 2 GiB -> 128 MiB`, `32 GiB -> 2 GiB`,
+/// `64+ GiB` / H100 / H200 -> `4 GiB`), unlocking wider prefill batches on large GPUs.
+const ARENA_DIVISOR: u64 = 16;
+const MIN_ARENA_BUDGET: u64 = 128 * MIB;
+const MAX_ARENA_BUDGET: u64 = 4096 * MIB;
 /// Hertz per kilohertz, for the driver's kHz clock attributes.
 const HERTZ_PER_KILOHERTZ: u64 = 1000;
 /// Bits per byte, for the driver's bit-width attributes.
@@ -111,7 +115,7 @@ impl DeviceProfile {
     /// Per-request activation arena and projection workspace budget.
     #[must_use]
     pub fn arena_budget_bytes(&self) -> u64 {
-        arena_budget(self.total_memory_bytes)
+        (self.total_memory_bytes / ARENA_DIVISOR).clamp(MIN_ARENA_BUDGET, MAX_ARENA_BUDGET)
     }
     /// Verification checkpoint budget retained across speculation lanes.
     #[must_use]

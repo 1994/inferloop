@@ -1,4 +1,5 @@
 use crate::AttentionProfile;
+use crate::buffers::Operand;
 use crate::constants::CONV_KERNEL_SIZE;
 use crate::constants::F32_BYTES;
 use crate::device::CudaDevice;
@@ -862,6 +863,14 @@ impl SlotMemory {
     pub(crate) fn allocation(&self) -> Result<Allocation<f32>> {
         let memory = self.memory.f32()?;
         memory.slice(self.offset..self.offset + self.len)
+    }
+}
+
+impl Operand for SlotMemory {
+    type Marker = f32;
+
+    fn operand(&self) -> Result<Buffer<'_, f32>> {
+        self.buffer()
     }
 }
 

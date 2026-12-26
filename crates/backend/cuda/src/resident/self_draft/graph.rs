@@ -2,12 +2,12 @@
 use super::buffers::{LoraScratch, SelfDraftBuffers, TREE_OUT_ARRAYS};
 use super::scorer::{TreeScorer, TreeScorerInputs};
 use super::weights::{AdapterOverlay, OverlayBuffers, SelfDraftWeights};
+use crate::buffers::{RowMajor, buffer, kv_cache};
 use crate::constants::{KV_BLOCK_TOKENS, METADATA_FIELDS};
 use crate::device::cublaslt::Support;
 use crate::device::{CudaDevice, ReadbackSource, Readbacks, device_error};
 use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::resident::batch::{self, Dispatch32, States, readout_graph, take_readout, take_result};
-use crate::resident::buffers::{RowMajor, buffer, kv_cache};
 use crate::resident::capture::{Capture, CaptureMode, error};
 use crate::resident::narrow_kv::NarrowCaches;
 use crate::resident::readout::exact_lm_head::matches_hidden_lm_head;

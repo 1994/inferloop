@@ -8,6 +8,7 @@
 #[cfg(feature = "cuda-tile")]
 pub use crate::kernel_source::tile::recurrent::slot_recurrent as fused;
 
+use crate::buffers::buffer;
 use crate::constants::GDN_PROJECTED_INPUTS;
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::Allocation;
@@ -15,7 +16,7 @@ use crate::kernel_source::runtime::Attribute;
 use crate::resident::recurrent_lowering::Recurrence;
 use crate::resident::{
     ActivationArena, ActivationDtype, ProgramWeights, arena::SlotMemory, batch::States,
-    buffers::buffer, capture::error, shaped::StateTensor,
+    capture::error, shaped::StateTensor,
 };
 use infer_core::Result;
 use infer_core::{Error, TensorId};

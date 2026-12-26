@@ -1,8 +1,8 @@
 //! Preallocated scratch buffers and graph recorder for the learned tree-scoring head.
 use super::weights::TreeScorerWeights;
+use crate::buffers::buffer;
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::Allocation;
-use crate::resident::buffers::buffer;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     Buffer, DraftProjection, DraftTreeBuildBestFirst, DraftTreeLayerNorm, DraftTreeRmsTail,

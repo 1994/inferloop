@@ -9,7 +9,6 @@ use super::attention_mma::ragged::{RaggedBf16Buffers, RaggedBuffers, RaggedDescr
 use super::attention_mma::{Arithmetic, Support, catalog};
 use super::batch::{self, Dispatch32, States};
 use super::batch_projection;
-use super::buffers::{RowMajor, buffer};
 use super::capture::{Capture, CaptureMode, error};
 use super::narrow_kv::{NarrowCaches, NarrowElement};
 use super::norm_rope;
@@ -25,6 +24,7 @@ use super::ragged_batch::{
 };
 use super::readout::exact_lm_head::{ExactLmHeadIndex, ExactLmHeadScratch, matches_hidden_lm_head};
 use super::readout::greedy::Greedy;
+use crate::buffers::{RowMajor, buffer};
 use crate::constants::{
     AUX_KERNEL_TILE, CONV_KERNEL_SIZE, F32_BYTES, KV_BLOCK_TOKENS, MAX_POOL_SLOTS, MIB,
 };

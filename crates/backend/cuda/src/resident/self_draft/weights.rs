@@ -1,10 +1,10 @@
 //! Device weights for two-pass self-drafting: low-rank adapter overlay and learned tree scorer.
 use super::scorer::TreeScorerScratch;
+use crate::buffers::buffer;
 use crate::constants::METADATA_FIELDS;
 use crate::device::{CudaDevice, cublaslt};
 use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::resident::ActivationArena;
-use crate::resident::buffers::buffer;
 use crate::resident::planning::draft_quote::DraftQuote;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{

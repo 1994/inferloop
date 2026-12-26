@@ -1,11 +1,11 @@
 //! Own every temporary until the captured graph is destroyed.
 use super::{Choice, Key};
+use crate::buffers::RowMajor;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::identity;
 use crate::kernel_source::runtime::bf16;
 use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::mlp::Matrix;
-use crate::resident::buffers::RowMajor;
 use crate::strategy::LinearTiling;
 use crate::tuning::hardware::HardwareContext;
 use crate::tuning::projection_budget::ProjectionShape;

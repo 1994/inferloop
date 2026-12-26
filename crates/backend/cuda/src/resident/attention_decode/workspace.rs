@@ -1,10 +1,10 @@
 //! Capture-time split-KV planning and reusable scratch, independent of model identity.
 
+use crate::buffers::buffer;
 use crate::constants::{F32_BYTES, KV_BLOCK_TOKENS};
 use crate::device::{CudaDevice, DeviceProfile};
 use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::resident::attention_lowering::Prepared;
-use crate::resident::buffers::buffer;
 use crate::resident::capture::error;
 use crate::tuning::attention::Choice;
 use crate::tuning::attention::Shape;

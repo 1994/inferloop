@@ -1,6 +1,7 @@
 //! BF16 dense projection capture/replay fixture.
 use super::batch::{fixture, id};
 use crate::AttentionProfile;
+use crate::buffers::buffer;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::CudaDevice;
 use crate::device::asynchronous::block_on;
@@ -15,7 +16,6 @@ use crate::resident::attention_decode;
 use crate::resident::batch::States;
 use crate::resident::batch::{readout_graph, take_readout};
 use crate::resident::batch_projection;
-use crate::resident::buffers::buffer;
 use crate::resident::capture::{Capture, CaptureMode};
 use crate::resident::narrow_kv::NarrowCaches;
 use crate::resident::shaped::{Shaped, StateTensor};

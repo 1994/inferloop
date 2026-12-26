@@ -1,8 +1,8 @@
 //! Double-buffered pinned host-to-device streaming for checkpoint weights.
+use crate::buffers::Operand;
 use crate::constants::MIB;
 use crate::device::{CudaDevice, PinnedUpload};
 use crate::kernel_source::runtime::{Allocation, DType, Element, bf16};
-use crate::resident::buffers::Operand;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::Width;
 use infer_models::{QuantizedPackage, TensorDtype, WeightSource, WeightView, validate_float_bytes};

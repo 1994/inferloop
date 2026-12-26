@@ -1,7 +1,7 @@
 use super::super::kernels;
+use crate::buffers::buffer as operand;
 use crate::device::CudaDevice;
 use crate::kernel_source::kernels as contract_kernels;
-use crate::resident::buffers::buffer as operand;
 use crate::resident::recurrent::recurrent::delta as recurrent_delta;
 use crate::tests::support::f32_state;
 use cutile::prelude::*;

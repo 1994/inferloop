@@ -1,4 +1,6 @@
 //! Storage strategy shared by graph capture and model-specific binding adapters.
+use crate::buffers::Operand;
+use crate::buffers::buffer;
 use crate::constants::FP8_BLOCK_COLUMNS;
 use crate::constants::FP8_BLOCK_SCALE_K_ALIGN;
 use crate::constants::NVFP4_GROUP_SIZE;
@@ -9,8 +11,6 @@ use crate::kernel_source::runtime::bf16;
 use crate::kernel_source::runtime::{Allocation, Element, Watch};
 use crate::kernel_source::runtime::{f4e2m1fnx2, f8e4m3fn};
 use crate::loading::grouped_int_tiled::code_shape;
-use crate::resident::buffers::Operand;
-use crate::resident::tensor_buffer as buffer;
 use crate::strategy::LinearTiling;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{

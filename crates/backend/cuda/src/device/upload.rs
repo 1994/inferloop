@@ -1,9 +1,9 @@
 //! Persistent pinned inputs, staged through rings that never refill a slot the device still reads.
 use super::{CudaDevice, device_error};
+use crate::buffers::{Operand, buffer};
 use crate::constants::MAX_VERIFICATION_WIDTH;
 use crate::kernel_source::runtime::{DType, DeviceCopy};
 use crate::kernel_source::runtime::{Element, Staging};
-use crate::resident::buffers::{Operand, buffer};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::Width;
 

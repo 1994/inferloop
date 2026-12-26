@@ -1,6 +1,6 @@
 use super::super::conv_prefill::kernels;
+use crate::buffers::cutile;
 use crate::device::CudaDevice;
-use crate::resident::buffers::cutile;
 use cutile::cutile_compiler::hints::CompileOptions;
 use cutile::error::tensor_error;
 use cutile::prelude::*;

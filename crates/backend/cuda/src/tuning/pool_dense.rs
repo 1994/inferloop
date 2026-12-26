@@ -1,6 +1,8 @@
 //! Measure the actual pooled row geometry before capture; new paths retain private F32 bits.
 mod capture;
 mod evidence;
+use crate::buffers::RowMajor;
+use crate::buffers::buffer;
 use crate::constants::{
     CB_DECODE_SLOTS, GEMV_WIDE_OUTPUT_RATIO, PREFILL_GEMM_TILE_N, PREFILL_LANES,
     SMALL_GEMV_MAX_ROWS,
@@ -10,8 +12,6 @@ use crate::device::device_error;
 use crate::kernel_source::runtime::Watch;
 use crate::kernel_source::runtime::bf16;
 use crate::mlp::Matrix;
-use crate::resident::buffers::RowMajor;
-use crate::resident::tensor_buffer as buffer;
 use crate::strategy::LinearTiling;
 use crate::tuning::engine::{FamilyMemo, ResolutionSource, TunableFamily, TuningEngine};
 use crate::tuning::hardware::HardwareContext;

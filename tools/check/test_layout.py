@@ -7,7 +7,9 @@ from typing import ClassVar
 
 from layout import (
     CUDA_HOST,
+    check_crate_table,
     check_cuda_host_ratchet,
+    check_cuda_layering,
     check_dependency_closure,
     check_dflash2_containment,
     check_frontdoor_model_blindness,
@@ -316,6 +318,42 @@ class BackflowRatchetTests(unittest.TestCase):
                 root,
                 {"crates/backend/x/src": 0, "crates/engine/y/src": 1, "crates/backend/z/src": 0},
             )
+
+    def test_a_cuda_layer_may_not_gain_an_upward_use(self):
+        direct = "use crate::executor::Owner;\n"
+        grouped = "use crate::{\n    device::{Device, error},\n    executor::Owner,\n};\n"
+        parent = "use super::super::executor::Owner;\n"
+        for text in (direct, grouped, parent):
+            root = self.tree({f"{CUDA_HOST}/resident/x.rs": text})
+            with self.subTest(text):
+                check_cuda_layering(root, {"resident -> executor": 1})
+                with self.assertRaisesRegex(SystemExit, "use a higher layer"):
+                    check_cuda_layering(root, {})
+                with self.assertRaisesRegex(SystemExit, "fell to 1"):
+                    check_cuda_layering(root, {"resident -> executor": 2})
+        downward = self.tree(
+            {
+                f"{CUDA_HOST}/mlp/x.rs": "use crate::{device::executor, buffers};\n",
+                f"{CUDA_HOST}/resident/block.rs": "/* use crate::{ */ use super::x;\n",
+                f"{CUDA_HOST}/resident/tests/x.rs": direct,
+                f"{CUDA_HOST}/resident/doc.rs": "/// See crate::executor.\n",
+            }
+        )
+        check_cuda_layering(downward, {})
+        with self.assertRaisesRegex(SystemExit, "no place in CUDA_LAYERS"):
+            check_cuda_layering(self.tree({f"{CUDA_HOST}/extra.rs": ""}), {})
+
+    def test_the_layout_chapter_lists_exactly_the_workspace_crates(self):
+        manifest = '[workspace]\nmembers = ["crates/a/x", "crates/a/y", "tools/z"]\n'
+        chapter = "docs/architecture/layout.md"
+        rows = "| `crates/a/x` | `x` | X |\n| `crates/a/y` | `y` | Y |\n"
+        check_crate_table(self.tree({"Cargo.toml": manifest, chapter: rows}))
+        for table, message in (
+            ("| `crates/a/x` | `x` | X |\n", "missing .*crates/a/y"),
+            (rows + "| `crates/a/w` | `w` | W |\n", "unknown .*crates/a/w"),
+        ):
+            with self.subTest(message), self.assertRaisesRegex(SystemExit, message):
+                check_crate_table(self.tree({"Cargo.toml": manifest, chapter: table}))
 
     def test_a_new_dflash2_importer_is_rejected_but_the_draft_entry_may_import(self):
         reach = "use crate::resident::block_draft::Engine;\n"

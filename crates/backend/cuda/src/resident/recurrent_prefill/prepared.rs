@@ -1,8 +1,9 @@
 //! Per-token/head F32 normalization and gating shared across independent state columns.
-use super::super::buffers::Operand;
-use super::super::{buffers::buffer, capture::error};
+use super::super::capture::error;
 use super::chunk::{self, BoundaryState};
 use super::{ORDERED_DIM, ordered_width};
+use crate::buffers::Operand;
+use crate::buffers::buffer;
 use crate::constants::F32_BYTES;
 use crate::constants::GDN_PROJECTED_INPUTS;
 use crate::kernel_source::runtime::Allocation;

@@ -1,11 +1,11 @@
 use super::super::kernels;
 use super::prefill::values;
+use crate::buffers::buffer as operand;
+use crate::buffers::cutile;
 use crate::device::CudaDevice;
 use crate::device::device_error;
 use crate::kernel_source::kernels as contract_kernels;
 use crate::kernel_source::runtime::Graph;
-use crate::resident::buffers::buffer as operand;
-use crate::resident::buffers::cutile;
 use crate::tests::support::f32_state;
 use cutile::cutile_compiler::hints::CompileOptions;
 use cutile::error::tensor_error;

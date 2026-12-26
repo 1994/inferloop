@@ -4,12 +4,10 @@
 //! flat or per-lane capture holds decode lanes with their own metadata rows, a prefill capture one
 //! sequence's prompt chunk; other modes refuse them rather than read metadata they do not hold.
 use super::{Capture, CaptureMode, error};
+use crate::buffers::{buffer, kv_cache};
 use crate::constants::KV_BLOCK_TOKENS;
+use crate::resident::arena::{ActivationDtype, SlotMemory};
 use crate::resident::shaped::StateTensor;
-use crate::resident::{
-    arena::{ActivationDtype, SlotMemory},
-    buffers::{buffer, kv_cache},
-};
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
     AppendBuffers, AttentionOperands, BiasedAttention, BlockResidual, Buffer, CONV_HISTORY,

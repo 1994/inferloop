@@ -9,11 +9,11 @@
 //! in exact BF16 -> F32 arithmetic (falling back to a full exact BF16 scan on overflow), so the
 //! selected token matches full BF16 greedy selection bit-for-bit including lowest-ID tie-breaking
 //! and non-finite rejection.
+use crate::buffers::buffer;
 use crate::device::CudaDevice;
 use crate::device::asynchronous::block_on;
 use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::resident::ProgramWeights;
-use crate::resident::buffers::buffer;
 use crate::resident::capture::error;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{

@@ -3,9 +3,9 @@ mod preparation;
 mod vendor_fp4;
 pub use vendor_fp4::{MlpExtents, MlpScales, scale_tile_bytes};
 
-use super::super::buffers::{RowMajor, buffer};
 use super::super::capture::error as capture_error;
 use super::quant_reuse::{CaptureQuantReuse, QuantKey, QuantKind, QuantPairRole};
+use crate::buffers::{RowMajor, buffer};
 use crate::constants::NVFP4_QUANT_CODES_TILE;
 use crate::constants::NVFP4_QUANT_SCALES_TILE;
 use crate::constants::{FP4_MMA_MIN_ROWS, FP8_BLOCK_COLUMNS, FP8_MMA_MIN_ROWS};

@@ -1,7 +1,7 @@
 //! The shared-input projection kernel against an F64 reference of the same BF16 values and codes.
+use crate::buffers::buffer;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::bf16;
-use crate::resident::buffers::buffer;
 use crate::resident::capture::error;
 use cutile::prelude::*;
 use infer_core::{Error, Result};

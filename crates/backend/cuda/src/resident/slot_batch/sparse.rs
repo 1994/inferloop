@@ -1,11 +1,11 @@
 //! Block-pooled sparse attention over a pool's slots: one launch for every slot whose cache, key
 //! pool and page table are shared, otherwise one launch per slot.
+use crate::buffers::{buffer, kv_cache};
 use crate::constants::METADATA_FIELDS;
 use crate::kernel_source::runtime::Allocation;
 use crate::resident::{
     ActivationArena, ActivationDtype,
     batch::{BatchBuilder, States},
-    buffers::{buffer, kv_cache},
     capture::sparse_attention::sparse_plan,
     capture::{Capture, CaptureMode, error},
     narrow_kv::NarrowCaches,

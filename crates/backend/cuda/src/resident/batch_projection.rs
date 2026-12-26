@@ -1,7 +1,5 @@
 use super::ActivationDtype;
 use super::arena::SlotMemory;
-use super::buffers::RowMajor;
-use super::buffers::buffer;
 use super::nvfp4_gemm;
 use super::pool_gemv;
 use super::program;
@@ -9,6 +7,8 @@ use super::projection_lowering::{Format, Lowering, Mode, lower};
 #[cfg(test)]
 use super::small_gemm;
 use super::{ProgramWeights, batch::Lane, capture::error};
+use crate::buffers::RowMajor;
+use crate::buffers::buffer;
 #[cfg(test)]
 use crate::constants::CB_DECODE_SLOTS;
 use crate::constants::DEFAULT_TILE_COLUMNS;

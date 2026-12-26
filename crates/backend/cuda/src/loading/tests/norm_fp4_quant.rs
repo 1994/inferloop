@@ -1,9 +1,9 @@
 //! Actual-checkpoint RMS normalization followed by the existing FP4 quantizer.
+use crate::buffers::cutile;
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::Graph;
 use crate::loading::{LoadOptions, LoadedModel};
 use crate::mlp::ProjectionWeight;
-use crate::resident::buffers::cutile;
 use crate::resident::kernels::aux::norm;
 use crate::resident::nvfp4_gemm::kernels::quantize_rows;
 use crate::resident::{norm_fp4_columns, norm_fp4_kernel_entry as norm_fp4};

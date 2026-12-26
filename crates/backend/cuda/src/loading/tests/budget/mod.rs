@@ -12,6 +12,7 @@ use crate::resident::attention_mma::catalog::workspace_bytes;
 use crate::resident::attention_mma::eligible;
 use crate::resident::attention_mma::eligible_with_role;
 use crate::resident::attention_mma::node_eligible;
+use crate::resident::planning::state_recipe::{kv_block_bytes, tensor_state_recipe};
 use crate::resident::slot_batch::SlotPool;
 use crate::tests::support::fixture_graph;
 use crate::tuning::resident_gemm::ResidentTuningSession;

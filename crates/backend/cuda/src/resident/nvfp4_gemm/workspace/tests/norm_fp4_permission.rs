@@ -1,9 +1,9 @@
 //! Capture-boundary invalidation and exact buffer binding, including the error path.
 use super::super::{CaptureQuantReuse, Workspace, vendor_fp8};
+use crate::buffers::buffer as tensor_buffer;
+use crate::buffers::tensor_rows;
 use crate::mlp::Matrix;
-use crate::resident::buffers::tensor_rows;
 use crate::resident::norm_fp4;
-use crate::resident::tensor_buffer;
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::{device::CudaDevice, mlp::ProjectionWeight};
 use cuda_core::{f4e2m1fnx2, f8e4m3fn};

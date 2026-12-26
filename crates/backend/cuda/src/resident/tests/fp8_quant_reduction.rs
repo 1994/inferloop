@@ -1,6 +1,6 @@
 use super::super::fp8_quant_reduction::kernels;
+use crate::buffers::cutile;
 use crate::kernel_source::runtime::Graph;
-use crate::resident::buffers::cutile;
 use crate::{device::CudaDevice, resident::fp8_gemm};
 use cuda_core::f8e4m3fn;
 use cutile::error::tensor_error;

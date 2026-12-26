@@ -1,14 +1,14 @@
 //! Opt-in vendor FP8 pilot: unchanged checkpoint codes, unchanged token quantizer, F32 output.
 //! These ignored tests execute CUDA only when the serial safe-run owner invokes them.
 use super::super::super::fp8_gemm::kernels;
+use crate::buffers::buffer;
+use crate::buffers::cutile;
 use crate::device::CudaDevice;
 use crate::device::device_error;
 use crate::device::vendor_fp8::{Gemm, Support};
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::Graph;
 use crate::mlp::Matrix;
-use crate::resident::buffers::cutile;
-use crate::resident::tensor_buffer as buffer;
 use crate::tuning::fp8_gemm::Choice as Fp8GemmChoice;
 use crate::tuning::resident_gemm::native_tile;
 use cuda_core::f8e4m3fn;

@@ -1,8 +1,8 @@
 //! External hidden rows a pool's draft heads read, one per lane.
+use crate::buffers::buffer;
 use crate::constants::MAX_VERIFICATION_WIDTH;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::{Allocation, Staging};
-use crate::resident::buffers::buffer;
 use infer_core::{Error, Result};
 use std::ops::Range;
 

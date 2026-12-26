@@ -3,10 +3,8 @@
 #[cfg(feature = "cuda-tile")]
 pub use crate::kernel_source::tile::recurrent::conv_prefill as kernels;
 
-use super::{
-    ActivationArena, ActivationDtype, ProgramWeights, batch::States, buffers::buffer,
-    capture::error,
-};
+use super::{ActivationArena, ActivationDtype, ProgramWeights, batch::States, capture::error};
+use crate::buffers::buffer;
 use crate::kernel_source::runtime::Allocation;
 use infer_core::Result;
 use infer_cuda_kernels::contract::{ConvBf16Buffers, ConvBuffers, ConvKernel, Recording};

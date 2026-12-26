@@ -1,7 +1,7 @@
 //! Device-resident routing and selected-expert projections.
 use super::arena::SlotMemory;
-use super::buffers::buffer;
 use super::capture::{Capture, CaptureMode, error};
+use crate::buffers::buffer;
 use crate::kernel_source::runtime::Allocation;
 use crate::mlp::ProjectionWeight;
 use infer_core::{Error, Result, TensorId};

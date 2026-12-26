@@ -23,9 +23,9 @@ use infer_cuda_kernels::contract::{
 };
 pub use weights::DraftWeights;
 
-use super::buffers::buffer;
 use super::capture::error;
 use super::projection_lowering::{Format, Lowering, Mode, lower};
+use crate::buffers::buffer;
 use crate::constants::WIDEST_PREFILL_LANES;
 use crate::device::cublaslt::Support;
 use crate::device::{CudaDevice, PinnedUpload, Readbacks, device_error};

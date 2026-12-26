@@ -1,6 +1,6 @@
 //! The block-residual decoder kernels against the scalar references of the same operators.
+use crate::buffers::buffer;
 use crate::device::{CudaDevice, device_error};
-use crate::resident::buffers::buffer;
 use crate::resident::capture::error;
 use cutile::prelude::*;
 use infer_core::{Error, Result};

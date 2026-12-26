@@ -7,6 +7,7 @@ use super::recurrent::ValueDevice;
 use super::replay::{self, ReplayLog, ReplayRings};
 use super::rope;
 use super::states;
+use crate::buffers::buffer;
 use crate::constants::INACTIVE_LANE_STATE_POSITION;
 use crate::constants::MAX_POOL_SLOTS;
 use crate::constants::MAX_VERIFICATION_WIDTH;
@@ -30,7 +31,6 @@ use crate::resident::{
         BatchBuilder, BatchOutput, BatchReadout, Dispatch32, LaneReadout, States, dispatch32,
         readout_graph, take_readout, take_result,
     },
-    buffers::buffer,
     capture::{Capture, CaptureMode, error},
     narrow_kv::NarrowCaches,
     planning::profile,

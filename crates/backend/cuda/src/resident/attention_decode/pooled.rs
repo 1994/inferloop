@@ -1,10 +1,10 @@
 //! Bounded groups of paged verification slots, retaining the original arithmetic.
 use super::workspace;
 use super::workspace::{STACKED_LANE_ROWS, STACKED_ROWS, VERIFY_LANES};
+use crate::buffers::buffer;
 use crate::constants::{F32_BYTES, KV_BLOCK_TOKENS, METADATA_FIELDS};
 use crate::device::{CudaDevice, DeviceProfile, device_error};
 use crate::kernel_source::runtime::Allocation;
-use crate::resident::buffers::buffer;
 use crate::resident::{ProgramWeights, capture::error};
 use crate::tuning::attention::decode::{lanes_parts_for, partitions};
 use infer_core::{Error, OpId, Result};

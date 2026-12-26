@@ -1,8 +1,8 @@
 use super::super::*;
+use crate::buffers::cutile;
 use crate::device::device_error;
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::Graph;
-use crate::resident::buffers::cutile;
 use cutile::prelude::*;
 use infer_core::Error;
 use std::hint::black_box;

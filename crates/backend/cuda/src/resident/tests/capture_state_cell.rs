@@ -2,9 +2,9 @@
 //! cases.
 pub use infer_cuda_acceptance::recurrent as acceptance;
 
+use crate::buffers::buffer;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::{DType, Element, Graph, bf16};
-use crate::resident::buffers::buffer;
 use crate::resident::capture::error;
 use acceptance::{CONV_WIDTH, Conv, Delta};
 use cutile::prelude::*;

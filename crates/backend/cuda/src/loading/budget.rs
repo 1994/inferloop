@@ -17,6 +17,9 @@ use crate::resident::fusion_batch;
 use crate::resident::fusion_batch::required_bytes;
 use crate::resident::nvfp4_gemm::scale_tile_bytes;
 use crate::resident::planning::capacity::for_model;
+pub(super) use crate::resident::planning::state_recipe::{
+    compile_state_recipe, empty_state_recipe,
+};
 use crate::resident::readout::greedy::TILE_SEARCH;
 use crate::resident::readout::prompt_logits;
 use crate::resident::recurrent_prefill::{
@@ -25,13 +28,11 @@ use crate::resident::recurrent_prefill::{
 use crate::resident::slot_batch::SlotPool;
 use crate::resident::slot_batch::narrow_widths;
 use crate::resident::sparse_scratch_bytes;
-use crate::resident::spec_profile;
 use crate::{
     device::DeviceProfile,
     resident::{ProgramGeometry, ProgramWeights},
 };
 use infer_core::{Error, Result};
-use infer_cuda_kernels::contract::QSA_RAW_RING_SLOTS;
 use infer_cuda_kernels::contract::VERIFY_LANES;
 use infer_cuda_kernels::contract::catalog::{
     ATTENTION_DECODE_SPLIT_KV, ATTENTION_PREFILL_FLASHINFER_BF16, ATTENTION_PREFILL_FLASHINFER_F16,
@@ -39,81 +40,12 @@ use infer_cuda_kernels::contract::catalog::{
 };
 use infer_ir::kernel_catalog::{KernelCell, ScratchPlan, ScratchQuote, ScratchShape};
 use infer_ir::{DataflowGraph, OutputReadout, StateKind, TensorOp, TensorStorage};
-use infer_ir::{
-    ModelIr, StateExtent, StateMemory, StateRecipe, StateRecipeOptions, StateRegionKind,
-    StorageUnit, TensorSpec,
-};
+use infer_ir::{StateExtent, StateMemory, StateRecipe, StateRegionKind, TensorSpec};
 use infer_kernel_api::abi::{SAMPLE_RESULT_WORDS, SampleRow};
 use std::array::from_fn;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
-
-/// Stored width of a non-KV state tensor in the CUDA program.
-const fn state_width(weights: &ProgramWeights, spec: &TensorSpec) -> usize {
-    spec_profile(spec, weights).element_bytes()
-}
-
-/// Storage unit of an attention KV tensor in the CUDA program.
-fn kv_width(weights: &ProgramWeights, spec: &TensorSpec) -> StorageUnit {
-    if weights.kv_scales.contains_key(&spec.id) {
-        weights.kv_element.encoding().storage_unit()
-    } else {
-        StorageUnit::scalar(size_of::<f32>())
-    }
-}
-
-/// Compile the target recipe: graph tensors, paged KV, and the sparse-index raw ring.
-///
-/// CUDA owns readout, token, page-table and host-mirror storage outside the recipe, so the
-/// auxiliary regions stay absent and the recipe describes only physical per-sequence state.
-pub(super) fn compile_state_recipe(
-    model: &ModelIr,
-    graph: &DataflowGraph,
-    weights: &ProgramWeights,
-) -> Result<StateRecipe> {
-    StateRecipe::compile_with(
-        model,
-        graph,
-        KV_BLOCK_TOKENS,
-        |spec| state_width(weights, spec),
-        |spec| kv_width(weights, spec),
-        StateRecipeOptions {
-            auxiliary: false,
-            element_bytes: 0,
-            probes: false,
-            lease_bytes: 0,
-            sparse_ring_rows: Some(QSA_RAW_RING_SLOTS),
-        },
-    )
-}
-
-/// Compile a state-tensor recipe for graphs quoted without a loaded model.
-pub(super) fn tensor_state_recipe(
-    graph: &DataflowGraph,
-    weights: &ProgramWeights,
-) -> Result<StateRecipe> {
-    StateRecipe::compile_tensors(
-        graph,
-        KV_BLOCK_TOKENS,
-        1,
-        |spec| state_width(weights, spec),
-        |spec| kv_width(weights, spec),
-        Some(QSA_RAW_RING_SLOTS),
-    )
-}
-
-/// A recipe for a backend path that has no per-sequence resident state.
-pub(super) fn empty_state_recipe(model: &ModelIr) -> Result<StateRecipe> {
-    StateRecipe::compile_tensors(
-        &DataflowGraph::default(),
-        KV_BLOCK_TOKENS,
-        model.max_sequence.max(1),
-        |_| size_of::<f32>(),
-        |_| StorageUnit::scalar(size_of::<f32>()),
-        None,
-    )
-}
 
 /// Bytes per F32 element in u64 budget arithmetic.
 /// Envelope reserved per priced byte of multi-sequence prompt graphs. On the measured 27B pool
@@ -1141,13 +1073,6 @@ fn narrow_kv_bytes(weights: &ProgramWeights, elements: u64) -> Result<u64> {
         })
         .and_then(|bytes| u64::try_from(bytes).ok())
         .ok_or_else(|| Error::invalid("narrow KV size splits a storage block or overflows"))
-}
-
-/// One KV block's bytes over the graph's attention and sparse-index states: `columns` per
-/// position (keys and values) plus `(KV_BLOCK_TOKENS / compress_ratio) * idx_dim` BF16 pooled
-/// index keys per sparse layer.
-pub fn kv_block_bytes(graph: &DataflowGraph, weights: &ProgramWeights) -> Result<u64> {
-    tensor_state_recipe(graph, weights)?.kv_block_bytes()
 }
 
 /// Per-program admission: activation arenas, KV pages, projection workspaces and readout staging.

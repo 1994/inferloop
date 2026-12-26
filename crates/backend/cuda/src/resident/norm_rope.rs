@@ -1,9 +1,9 @@
 //! Fused per-head RMS normalization + rotary position embedding dispatch.
-use super::buffers::buffer;
 use super::ragged_batch::RAGGED_META_STRIDE;
 #[cfg(test)]
 use super::tests::prefill_demand;
 use super::{ActivationArena, ActivationDtype, ProgramWeights, capture::error};
+use crate::buffers::buffer;
 use crate::constants::METADATA_FIELDS;
 use crate::kernel_source::runtime::Allocation;
 use infer_core::{Result, TensorId};

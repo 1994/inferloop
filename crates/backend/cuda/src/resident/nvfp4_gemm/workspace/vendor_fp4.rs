@@ -1,6 +1,7 @@
 //! Gated MLPs run as three cuBLASLt NVFP4 projections and one quantizer.
 use super::super::QuantKind;
 use super::{Extent, Workspace, fp4_quant_plan, norm_fp4, operand_key};
+use crate::buffers::RowMajor;
 use crate::device::CudaDevice;
 use crate::device::vendor_fp8::GEMM_RANK;
 use crate::device::vendor_fp8::nvfp4::{
@@ -10,7 +11,6 @@ use crate::kernel_source::runtime::{Allocation, bf16, f8e4m3fn};
 use crate::mlp::ProjectionWeight;
 use crate::resident::ProgramWeights;
 use crate::resident::arena::{ActivationDtype, SlotMemory};
-use crate::resident::buffers::RowMajor;
 use crate::resident::capture::error;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{Bf16, Buffer, Kernels, Recording};

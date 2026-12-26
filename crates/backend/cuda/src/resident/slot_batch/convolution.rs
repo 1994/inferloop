@@ -3,11 +3,12 @@ use super::{
     recurrent::{LANES, Staging, covers},
     states::VerifyBatch,
 };
+use crate::buffers::buffer;
 use crate::constants::METADATA_FIELDS;
 use crate::kernel_source::runtime::Allocation;
 use crate::resident::{
-    ActivationArena, ActivationDtype, ProgramWeights, arena::SlotMemory, buffers::buffer,
-    capture::error, shaped::StateTensor,
+    ActivationArena, ActivationDtype, ProgramWeights, arena::SlotMemory, capture::error,
+    shaped::StateTensor,
 };
 use infer_core::Result;
 use infer_cuda_kernels::contract::{

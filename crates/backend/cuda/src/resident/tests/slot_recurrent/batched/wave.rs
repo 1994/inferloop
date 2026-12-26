@@ -1,9 +1,9 @@
 //! Wave-selected fused launches against the independent scalar recurrence.
 use super::super::{BenchOptions, Duration, assert_close, upload, wave_perf_pair};
 use super::{D, Fixture, KH, KR, QKV, TestResult, VH};
+use crate::buffers::cutile;
 use crate::device::device_error;
 use crate::kernel_source::runtime::Graph;
-use crate::resident::buffers::cutile;
 use crate::tests::support::f32_state;
 use crate::{
     device::CudaDevice,

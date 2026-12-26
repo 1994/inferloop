@@ -196,7 +196,7 @@ fn snapshot_free_recurrent_kernels_compile_without_a_device() -> Result<(), Box<
     Ok(())
 }
 
-use crate::resident::buffers::cutile;
+use crate::buffers::cutile;
 use crate::{device::CudaDevice, resident::recurrent::recurrent};
 use cutile::prelude::*;
 

@@ -4,12 +4,12 @@
 //! kernel it would replace before any wiring happens. The F32 activation has to be narrowed to
 //! BF16 first, because cuBLAS wants both operands in one type, and that cast is part of the price.
 use super::super::prefill_gemm::gemm;
+use crate::buffers::buffer as tensor_buffer;
+use crate::buffers::cutile;
 use crate::device::cublaslt::{GemmBf16, Support, available};
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::Graph;
 use crate::mlp::Matrix;
-use crate::resident::buffers::cutile;
-use crate::resident::tensor_buffer;
 use cutile::half::bf16;
 use cutile::prelude::*;
 use std::error::Error;

@@ -111,6 +111,43 @@ FUSION_DRIVERS = {"resident/capture.rs:record_program", *FUSION_DISPATCHERS}
 FUSION_MATCHER_FUNCTIONS = {
     "resident/prefill_projection/norm.rs:match_norm_consumer",
 }
+# The CUDA host's modules, lowest first: a module uses only the ones before it. Every module is
+# listed, so none can carry a dependency around the order.
+CUDA_LAYERS = (
+    "constants",
+    "kernel_source",
+    "nvfp4",
+    "features",
+    "strategy",
+    "diagnostics",
+    "buffers",
+    "device",
+    "attention",
+    "mlp",
+    "quantized",
+    "recurrent_profile",
+    "attention_profile",
+    "tuning",
+    "resident",
+    "loading",
+    "vision",
+    "registry",
+    "executor",
+    "benchmark",
+)
+# Production files that still use a higher module, as "module -> module": count. Shrink-only: the
+# remaining kernel launchers, pricing helpers and weight readers move below their users.
+CUDA_BACKFLOW = {
+    "attention_profile -> resident": 1,
+    "device -> mlp": 3,
+    "device -> tuning": 3,
+    "loading -> executor": 1,
+    "mlp -> loading": 1,
+    "resident -> executor": 1,
+    "resident -> loading": 3,
+    "tuning -> resident": 11,
+}
+
 # Artifact catalogs name the architectures they ship; everything else asks `Arch` what it can do.
 ARCHITECTURE_CATALOGS = ("resident/attention_mma/",)
 ARCH_VARIANT_WHITELIST_ALLOW = "contract/target.rs"
@@ -575,6 +612,66 @@ def check_cuda_host_ratchet(root=ROOT, baseline=None):
     print(f"CUDA host: cuTile use holds at {counts}")
 
 
+def crate_modules(text, depth):
+    """The crate's top-level modules `text` names from a module `depth` levels below the root."""
+    code = strip_rust_non_code(text)
+    root = r"\b(?:crate::" + (r"|(?<!super::)" + "super::" * depth if depth else "") + ")"
+    names = set(re.findall(root + r"(\w+)", code)) - {"super"}
+    for group in re.findall(r"\buse " + root + r"\{([^;]*)\};", code):
+        nested = 1
+        while nested:
+            group, nested = re.subn(r"\{[^{}]*\}", "", group)
+        names.update(re.findall(r"(?:^|,)\s*(\w+)", group))
+    return names
+
+
+def check_cuda_layering(root=ROOT, baseline=None):
+    """The CUDA host's modules use only lower layers, with a shrink-only ratchet."""
+    baseline = CUDA_BACKFLOW if baseline is None else baseline
+    host = root / CUDA_HOST
+    found = {}
+    for path in production_sources(host):
+        parts = path.relative_to(host).with_suffix("").parts
+        module = parts[0]
+        if module == "lib":
+            continue
+        require(
+            module in CUDA_LAYERS,
+            f"{CUDA_HOST}: module `{module}` has no place in CUDA_LAYERS; add it there",
+        )
+        depth = len(parts) - (parts[-1] == "mod")
+        higher = CUDA_LAYERS[CUDA_LAYERS.index(module) + 1 :]
+        for layer in crate_modules(path.read_text(), depth) & set(higher):
+            edge = f"{module} -> {layer}"
+            found[edge] = found.get(edge, 0) + 1
+    for edge in sorted(found.keys() | baseline.keys()):
+        count, allowed = found.get(edge, 0), baseline.get(edge, 0)
+        require(
+            count <= allowed,
+            f"{CUDA_HOST}: {count} files use a higher layer ({edge}), baseline {allowed}; move the "
+            "shared item down instead",
+        )
+        require(
+            count == allowed,
+            f"{CUDA_HOST}: `{edge}` fell to {count}; lower CUDA_BACKFLOW to hold the gain",
+        )
+    print(f"CUDA layers: {sum(found.values())} upward uses remain")
+
+
+def check_crate_table(root=ROOT):
+    """The layout chapter lists every workspace crate, and nothing else."""
+    manifest = tomllib.loads((root / "Cargo.toml").read_text())
+    members = {path for path in manifest["workspace"]["members"] if path.startswith("crates/")}
+    chapter = (root / "docs/architecture/layout.md").read_text()
+    listed = set(re.findall(r"^\| `(crates/[^`]+)` \|", chapter, re.MULTILINE))
+    require(
+        members == listed,
+        f"docs/architecture/layout.md: crate table is missing {sorted(members - listed)} and lists "
+        f"unknown {sorted(listed - members)}",
+    )
+    print(f"Layout chapter: {len(members)} crates listed")
+
+
 def check_model_name_ratchet(root=ROOT, baseline=None):
     """Backend and engine code may only lose mentions of a model or family name."""
     baseline = MODEL_NAME_COUNTS if baseline is None else baseline
@@ -822,7 +919,9 @@ def check_frontdoor_model_blindness(root=ROOT):
 if __name__ == "__main__":
     check_crates()
     check_dependency_closure()
+    check_crate_table()
     check_kernel_boundary()
+    check_cuda_layering()
     check_model_name_ratchet()
     check_dflash2_containment()
     check_fusion_matchers()
