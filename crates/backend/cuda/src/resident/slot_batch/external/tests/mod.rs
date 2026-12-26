@@ -43,6 +43,20 @@ fn external_rows_keep_the_lanes_between_supplied_ones() -> Result<(), Box<dyn Er
     Ok(())
 }
 
+/// A pool whose decode takes external rows keeps the register bank beside the rows, and its
+/// quote covers both.
+#[test]
+fn the_quote_covers_the_register_bank() -> Result<(), Box<dyn Error>> {
+    let row_bytes = (WIDTH * size_of::<f32>()) as u64;
+    assert_eq!(
+        ExternalRows::required_bytes(false, 4, WIDTH)?,
+        4 * row_bytes
+    );
+    assert_eq!(ExternalRows::required_bytes(true, 4, WIDTH)?, 8 * row_bytes);
+    assert!(ExternalRows::required_bytes(true, usize::MAX, WIDTH).is_err());
+    Ok(())
+}
+
 /// Device-resident per-slot hidden registers stay off the host across latch/stage/relocate, and
 /// `copy_from_device` enforces width and bounds.
 #[test]

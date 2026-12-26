@@ -3,6 +3,7 @@ use crate::buffers::buffer;
 use crate::constants::MAX_VERIFICATION_WIDTH;
 use crate::device::{CudaDevice, Readbacks, device_error};
 use crate::kernel_source::runtime::{Allocation, Staging};
+use crate::resident::extent::{bytes_of, elements};
 use infer_core::{Error, Result};
 use std::future::Future;
 use std::ops::Range;
@@ -77,6 +78,24 @@ fn validate_and_coalesce(
 }
 
 impl ExternalRows {
+    /// Elements of the device rows, and of the register bank kept beside them when decode takes
+    /// external rows.
+    fn extents(external_hidden: bool, lanes: usize, hidden: usize) -> Result<[usize; 2]> {
+        let rows = elements(&[lanes, hidden])?;
+        Ok([rows, if external_hidden { rows } else { 0 }])
+    }
+
+    /// Device bytes of [`Self::allocate`].
+    /// # Errors
+    /// Rejects a size past the byte range.
+    pub(super) fn required_bytes(
+        external_hidden: bool,
+        lanes: usize,
+        hidden: usize,
+    ) -> Result<u64> {
+        bytes_of::<f32>(Self::extents(external_hidden, lanes, hidden)?)
+    }
+
     /// # Errors
     /// Rejects zero rows or an overflowing extent and reports allocation failures.
     pub(super) fn allocate(
@@ -85,13 +104,11 @@ impl ExternalRows {
         lanes: usize,
         hidden: usize,
     ) -> Result<Self> {
-        let elements = lanes
-            .checked_mul(hidden)
-            .ok_or_else(|| Error::invalid("external hidden rows overflow"))?;
+        let [rows, registers] = Self::extents(external_hidden, lanes, hidden)?;
         let runtime = device.runtime();
-        let memory = runtime.zeros(elements)?;
+        let memory = runtime.zeros(rows)?;
         let (slot_hidden, slot_hidden_lanes, slot_ready) = if external_hidden {
-            let bank = runtime.zeros(elements)?;
+            let bank = runtime.zeros(registers)?;
             let views = bank.rows(lanes)?;
             (Some(bank), views, vec![false; lanes])
         } else {
@@ -100,8 +117,8 @@ impl ExternalRows {
         let host = external_hidden
             .then(|| {
                 Ok::<_, Error>(HostRows {
-                    staging: runtime.staging(elements, UPLOAD_RING)?,
-                    mirror: vec![0.0; elements],
+                    staging: runtime.staging(rows, UPLOAD_RING)?,
+                    mirror: vec![0.0; rows],
                     supplied: vec![false; lanes],
                 })
             })

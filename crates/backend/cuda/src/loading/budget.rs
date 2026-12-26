@@ -860,7 +860,7 @@ pub(super) fn pool_storage(
         attention_scratch(graph, weights, &profile.architecture, 0)?.fixed_bytes,
     )?;
     bytes = add(bytes, required_bytes(weights, lanes, profile))?;
-    bytes = add(bytes, SlotPool::external_bytes(weights, hidden, lanes)?)?;
+    bytes = add(bytes, SlotPool::lane_input_bytes(weights, hidden, lanes)?)?;
     // A block table per slot, plus scalar and per-lane control words.
     let controls = width * capacity.div_ceil(KV_BLOCK_TOKENS) + (1 + lanes) * POOLED_CONTROL_WORDS;
     bytes = add(bytes, mul(controls as u64, F32)?)?;
