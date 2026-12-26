@@ -15,11 +15,13 @@ use crate::constants::MIB;
 use crate::constants::MTP_KV_OFFSET;
 use crate::constants::PREFILL_LANES;
 use crate::constants::WIDER_PREFILL_LANES;
+use crate::device::asynchronous::block_on;
 use crate::device::{ColdPath, CudaDevice};
 use crate::kernel_source::runtime::Allocation;
 use crate::loading::{LoadedModel, LoadedTower, PooledServingQuote};
 use crate::resident::BatchReadout;
 use crate::resident::DeviceProgram;
+use crate::resident::HiddenReadout;
 use crate::resident::LaneReadout;
 use crate::resident::MediaRows;
 use crate::resident::prefill_burst::{self, PromptBurst, SEGMENT_ROWS};
@@ -295,7 +297,13 @@ pub(super) fn slot_prefix(
                         draft_graph,
                         positions.draft,
                     )?,
-                    hidden: passed_hidden.unwrap_or_else(|| spec.last_hidden.clone()),
+                    hidden: match passed_hidden {
+                        Some(hidden) => hidden,
+                        None if draft_pool.has_device_hidden(slot) => {
+                            block_on(draft_pool.read_slot_hidden_async(device, slot))?
+                        }
+                        None => spec.last_hidden.clone(),
+                    },
                 })
             }
             (Some(_), _, _) => return Ok(None),
@@ -500,9 +508,12 @@ impl CudaExecutor {
     /// # Errors
     /// Reports CUDA failures.
     pub(super) fn follow(&mut self, tasks: &[ExecutionTask], ended: bool) -> Result<()> {
-        let followed = self
-            .drafter
-            .follow(&mut self.states, self.loaded.device(), ended);
+        let followed = self.drafter.follow(
+            self.slots.as_ref(),
+            &mut self.states,
+            self.loaded.device(),
+            ended,
+        );
         if followed.is_err() {
             for task in tasks {
                 if let Some(state) = self.states.get_mut(&task.state) {
@@ -1671,6 +1682,9 @@ impl CudaExecutor {
             Some(worker) if wide => run_on_worker(state, worker, task, &self.loaded, draft).await?,
             _ => state.run(task, &self.loaded, draft).await?,
         };
+        if let (Some(slot), Some(draft_pool)) = (state.home, self.drafter.pool_mut()) {
+            draft_pool.clear_device_hidden(slot);
+        }
         let passed = state.passed.take();
         let inside = inside
             || passed
@@ -2065,7 +2079,7 @@ async fn slot_replay(
     };
     let readout = profiling::phase_async(
         ExecutionPhase::SlotDecode,
-        pool.run_lanes_readout_async(device, &lanes, lane_readout),
+        pool.run_lanes_readout_async(device, &lanes, lane_readout, HiddenReadout::None),
     )
     .await?;
     profiling::idle_cause(IdleCause::Completion, || -> Result<()> {
@@ -2210,15 +2224,28 @@ async fn slot_speculate(
     let settles_after = proposal
         .as_ref()
         .is_some_and(|proposal| proposal.settles_after);
-    let candidates = match proposal {
-        Some(proposal) => proposal.chains,
-        None => {
-            profiling::phase_async(
-                ExecutionPhase::DraftPropose,
-                serial_candidates(states, tasks, participants, width),
-            )
-            .await?
+    let candidates = if let Some(proposal) = proposal {
+        proposal.chains
+    } else {
+        if let Some(draft_pool) = drafter.pool_mut() {
+            for &(index, slot) in participants {
+                if draft_pool.has_device_hidden(slot) {
+                    let hidden = draft_pool.read_slot_hidden_async(device, slot).await?;
+                    if let Some(spec) = states
+                        .get_mut(&tasks[index].state)
+                        .and_then(|state| state.speculation.as_mut())
+                    {
+                        spec.last_hidden = hidden;
+                    }
+                    draft_pool.clear_device_hidden(slot);
+                }
+            }
         }
+        profiling::phase_async(
+            ExecutionPhase::DraftPropose,
+            serial_candidates(states, tasks, participants, width),
+        )
+        .await?
     };
     let any_proposed = candidates.iter().any(|chain| chain.len() > 1);
     let (lanes, plain_greedy, sample_rows) = prepare_verify_inputs(
@@ -2241,8 +2268,20 @@ async fn slot_speculate(
         (false, Some(rows)) => LaneReadout::Sample(rows),
         (false, None) => LaneReadout::Host,
     };
+    let has_speculation = participants.iter().any(|&(index, _)| {
+        states
+            .get(&tasks[index].state)
+            .is_some_and(|state| state.speculation.is_some())
+    });
+    let hidden_readout = if !settles_after && has_speculation {
+        HiddenReadout::Host
+    } else if settles_after || pool.verify_features().is_some() {
+        HiddenReadout::Device
+    } else {
+        HiddenReadout::None
+    };
     let mut readout = profiling::phase_async(ExecutionPhase::Verify, async {
-        pool.run_verify_readout_async(device, &lanes, verify_readout)
+        pool.run_verify_readout_async(device, &lanes, verify_readout, hidden_readout)
             .await
     })
     .await?;
@@ -2338,7 +2377,6 @@ async fn finish_verify_step(
             tasks,
             participants,
             outputs,
-            rows,
             width,
             features: &verified,
             settles_after,
@@ -2581,8 +2619,12 @@ impl Sequence {
                     spec.replay(&verdict.accepted, &rows[..next], position + 1),
                 )
                 .await?;
+                spec.last_hidden.clone_from(&rows[next].0);
+            } else if rows[next].0.is_empty() {
+                spec.last_hidden.clear();
+            } else {
+                spec.last_hidden.clone_from(&rows[next].0);
             }
-            spec.last_hidden.clone_from(&rows[next].0);
         }
         let logits = if verdict.next_token.is_some() {
             Vec::new()

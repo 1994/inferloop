@@ -18,7 +18,7 @@ use crate::device::{CudaDevice, ReadbackSource, device_error};
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::Graph;
 use crate::resident::batch;
-use crate::resident::batch::{BatchBuilder, BatchReadout, LaneReadout};
+use crate::resident::batch::{BatchBuilder, BatchReadout, HiddenReadout, LaneReadout};
 use crate::resident::batch_projection;
 use crate::resident::capture::{Capture, CaptureMode};
 use crate::resident::dispatch::{Dispatch32, dispatch32};
@@ -1151,12 +1151,15 @@ impl SlotVerifyGraph {
         device: &CudaDevice,
         sources: &[Option<ReadbackSource>],
         active: &[usize],
+        needs_widen: bool,
     ) -> Result<(BatchOutput, Vec<u32>)> {
         let readout = self
             .token_readout
             .as_mut()
             .ok_or_else(|| Error::invariant("slot verify token readout"))?;
-        let widen = self.readout.as_ref();
+        let widen = (needs_widen || readout.uses_exact_lm_head())
+            .then_some(self.readout.as_ref())
+            .flatten();
         let readout_base = if readout.uses_exact_lm_head() {
             self.state_only
                 .as_ref()
@@ -1182,6 +1185,7 @@ impl SlotVerifyGraph {
         lanes: &[SlotVerifyLane],
         (capacity, vocabulary): (usize, usize),
         readout: LaneReadout<'_>,
+        hidden_readout: HiddenReadout,
     ) -> Result<BatchReadout> {
         let device_tokens =
             matches!(readout, LaneReadout::PlainGreedy) && self.token_readout.is_some();
@@ -1189,6 +1193,8 @@ impl SlotVerifyGraph {
             LaneReadout::Sample(rows) if self.sample_readout.is_some() => Some(rows),
             LaneReadout::Host | LaneReadout::PlainGreedy | LaneReadout::Sample(_) => None,
         };
+        let needs_widen = hidden_readout != HiddenReadout::None || self.features.is_some();
+        let reads_hidden = hidden_readout == HiddenReadout::Host;
         let per_lane = verify_lanes(lanes, &self.cursors, self.verify, capacity, vocabulary)?;
         match self.begun.take() {
             Some(begun) if begun == per_lane => {}
@@ -1205,7 +1211,7 @@ impl SlotVerifyGraph {
         for (lane, entry) in per_lane.iter().enumerate() {
             let active = entry.is_some();
             sources.push(
-                active
+                (active && reads_hidden)
                     .then(|| ReadbackSource::slice(&self.hidden, lane * hidden_size, hidden_size)),
             );
             sources.push(
@@ -1218,7 +1224,7 @@ impl SlotVerifyGraph {
         }
         if let Some(rows) = sample_rows {
             return self
-                .sample_verify(device, &sources, (lanes, rows), &per_lane)
+                .sample_verify(device, &sources, (lanes, rows), &per_lane, needs_widen)
                 .await;
         }
         let (output, tokens) = if device_tokens {
@@ -1227,7 +1233,9 @@ impl SlotVerifyGraph {
                 .enumerate()
                 .filter_map(|(row, entry)| entry.as_ref().map(|_| row))
                 .collect();
-            let (rows, selected) = self.run_verify_tokens(device, &sources, &active).await?;
+            let (rows, selected) = self
+                .run_verify_tokens(device, &sources, &active, needs_widen)
+                .await?;
             let mut tokens = vec![None; total];
             for (&row, token) in active.iter().zip(selected) {
                 tokens[row] = Some(token);
@@ -1237,8 +1245,9 @@ impl SlotVerifyGraph {
             (None, None)
         };
         let rows = if output.is_none() {
+            let widen = needs_widen.then_some(self.readout.as_ref()).flatten();
             self.readbacks
-                .run_async(device, &self.graph, self.readout.as_ref(), &sources)
+                .run_async(device, &self.graph, widen, &sources)
                 .await?
         } else {
             Vec::new()
@@ -1359,15 +1368,13 @@ impl SlotVerifyGraph {
         sources: &[Option<ReadbackSource>],
         (lanes, rows): (&[SlotVerifyLane], &[SampleRow]),
         per_lane: &[VerifyMetadata],
+        needs_widen: bool,
     ) -> Result<BatchReadout> {
         let sample = self
             .sample_readout
             .as_mut()
             .ok_or_else(|| Error::invariant("slot verify sample readout"))?;
-        let widen = sources
-            .iter()
-            .step_by(2)
-            .any(Option::is_some)
+        let widen = (needs_widen || sources.iter().step_by(2).any(Option::is_some))
             .then_some(self.readout.as_ref())
             .flatten();
         let (read, words) = self
@@ -1489,6 +1496,12 @@ impl SlotVerifyGraph {
         ) {
             target.cursors.sync_from(&origin.cursors);
         }
+    }
+
+    /// Device hidden buffer and per-lane row width in `f32` elements.
+    pub(in crate::resident) fn hidden_allocation(&self) -> (&Allocation<f32>, usize) {
+        let total = self.slots * self.verify;
+        (&self.hidden, self.hidden.len() / total)
     }
 
     /// Device draft features of every lane, valid after a replay; lane `slot * verify + i`

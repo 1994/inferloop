@@ -1,10 +1,14 @@
 //! Batched external-hidden execution and attention state transfer.
-use super::{BatchOutput, SlotCopy, SlotLane, SlotPool};
+#[cfg(test)]
+use super::BatchOutput;
+use super::{SlotCopy, SlotLane, SlotPool};
 use crate::device::CudaDevice;
 #[cfg(test)]
 use crate::device::asynchronous::block_on;
-use crate::resident::batch::{BatchReadout, LaneReadout};
+use crate::kernel_source::runtime::Allocation;
+use crate::resident::batch::{BatchReadout, HiddenReadout, LaneReadout};
 use infer_core::{Error, Result};
+use std::future::Future;
 
 impl SlotPool {
     /// Discard an unaccepted attention-only draft suffix without copying KV data.
@@ -48,6 +52,90 @@ impl SlotPool {
             .upload(device, rows.map(|(&(slot, ..), &values)| (slot, values)))
     }
 
+    /// Whether `slot` holds an authoritative device-resident `last_hidden` register.
+    pub(crate) fn has_device_hidden(&self, slot: usize) -> bool {
+        self.external_rows.has_device_hidden(slot)
+    }
+
+    /// Mark `slot`'s device hidden register stale so the next step uploads from the host.
+    pub(crate) fn clear_device_hidden(&mut self, slot: usize) {
+        self.external_rows.clear_device_hidden(slot);
+    }
+
+    /// Upload host-seeded external hidden rows for `lanes` in one contiguous copy.
+    pub(crate) fn upload_external_lanes(
+        &mut self,
+        device: &CudaDevice,
+        lanes: &[SlotLane],
+        hidden: &[&[f32]],
+    ) -> Result<()> {
+        self.upload_lanes(device, lanes, hidden)
+    }
+
+    /// Copy external hidden rows from a device allocation (`src[src_row * src_stride..]`)
+    /// directly into `external_rows[slot]` on the CUDA stream without a host round-trip.
+    pub(crate) fn copy_external_from_device(
+        &mut self,
+        device: &CudaDevice,
+        src: &Allocation<f32>,
+        src_stride: usize,
+        pairs: &[(usize, usize)],
+    ) -> Result<()> {
+        self.external_rows
+            .copy_from_device(device, src, src_stride, pairs)
+    }
+
+    /// Latch bonus target hidden rows from a device allocation into per-slot draft registers.
+    pub(crate) fn latch_slot_hidden_from_device(
+        &mut self,
+        device: &CudaDevice,
+        src: &Allocation<f32>,
+        src_stride: usize,
+        pairs: &[(usize, usize)],
+    ) -> Result<()> {
+        self.external_rows
+            .latch_slot_hidden(device, src, src_stride, pairs)
+    }
+
+    /// Stage each ready slot's device hidden register into its external input row via `DtoD` copy.
+    pub(crate) fn stage_external_from_slot_hidden(
+        &mut self,
+        device: &CudaDevice,
+        slots: &[usize],
+    ) -> Result<()> {
+        self.external_rows.stage_from_slot_hidden(device, slots)
+    }
+
+    /// Copy the last-run decode graph's `hidden[slot]` straight into `external_rows[slot]` via
+    /// `DtoD` copy between chained draft steps.
+    pub(crate) fn copy_decode_hidden_to_external(
+        &mut self,
+        device: &CudaDevice,
+        slots: &[usize],
+    ) -> Result<()> {
+        if slots.is_empty() {
+            return Ok(());
+        }
+        let graph = self
+            .active_decode
+            .and_then(|index| self.narrow_decode.get(index))
+            .or(self.decode.as_ref())
+            .ok_or_else(|| Error::invariant("active decode graph"))?;
+        let (src, stride) = graph.hidden_allocation();
+        let pairs: Vec<(usize, usize)> = slots.iter().map(|&slot| (slot, slot)).collect();
+        self.external_rows
+            .copy_from_device(device, src, stride, &pairs)
+    }
+
+    /// Asynchronously read `slot`'s device hidden register back to the host for cold consumers.
+    pub(crate) fn read_slot_hidden_async(
+        &self,
+        device: &CudaDevice,
+        slot: usize,
+    ) -> impl Future<Output = Result<Vec<f32>>> + Send + use<> {
+        self.external_rows.read_slot_hidden_async(device, slot)
+    }
+
     /// Supply one external hidden row per active lane, retaining upload owners for every
     /// graph update (including inactive slots on later replays).
     #[cfg(test)]
@@ -61,6 +149,7 @@ impl SlotPool {
         block_on(self.run_external_async(device, lanes, hidden))
     }
 
+    #[cfg(all(test, feature = "cuda-tile"))]
     pub(crate) async fn run_external_async(
         &mut self,
         device: &CudaDevice,
@@ -82,6 +171,7 @@ impl SlotPool {
         block_on(self.run_external_readout_async(device, lanes, hidden, read_logits))
     }
 
+    #[cfg(test)]
     pub(crate) async fn run_external_readout_async(
         &mut self,
         device: &CudaDevice,
@@ -97,43 +187,26 @@ impl SlotPool {
             .await
     }
 
-    pub(crate) async fn run_external_selected_async(
+    /// Execute external-hidden decode using rows already staged in `external_rows` (via upload
+    /// or `DtoD` copy), selecting device token/sample readout and hidden retention mode.
+    pub(crate) async fn run_external_staged_selected_async(
         &mut self,
         device: &CudaDevice,
         lanes: &[SlotLane],
-        hidden: &[&[f32]],
         readout: LaneReadout<'_>,
+        hidden_readout: HiddenReadout,
     ) -> Result<BatchReadout> {
-        if matches!(readout, LaneReadout::Host) {
-            return self
-                .run_external_async(device, lanes, hidden)
-                .await
-                .map(BatchReadout::host);
-        }
-        self.upload_lanes(device, lanes, hidden)?;
-        self.decode
-            .as_mut()
-            .ok_or_else(|| Error::invariant("external decode graph"))?
-            .run_lanes_readout_async(
-                device,
-                lanes,
-                (self.capacity, self.vocabulary),
-                true,
-                readout,
-            )
+        self.run_lanes_readout_async(device, lanes, readout, hidden_readout)
             .await
     }
 
-    /// Draft catch-up replay: the state-only graph's outputs are never read, so the
-    /// launch detaches — no readback, no sync. Completion rides the next pool readback
-    /// or the drop barrier; stream order keeps it ahead of any later replay.
-    pub(crate) fn run_external_detached(
+    /// Execute the state-only graph using rows already staged in `external_rows` without a
+    /// readback or stream sync.
+    pub(crate) fn run_external_staged_detached(
         &mut self,
         device: &CudaDevice,
         lanes: &[SlotLane],
-        hidden: &[&[f32]],
     ) -> Result<()> {
-        self.upload_lanes(device, lanes, hidden)?;
         let (capacity, vocabulary) = (self.capacity, self.vocabulary);
         self.decode
             .as_mut()

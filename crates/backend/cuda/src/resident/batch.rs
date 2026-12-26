@@ -106,6 +106,17 @@ impl BatchReadout {
 /// Leading nodes of a routed-expert run whose quantized-activation roles rule the run out.
 const ROUTED_RUN_ROLES: usize = 2;
 
+/// How a slot replay handles its hidden-state readout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HiddenReadout {
+    /// Neither host nor device consumes widened `hidden` rows after this replay.
+    None,
+    /// Keep widened `hidden` rows resident on device (run widening graph if any, skip `DtoH`).
+    Device,
+    /// Widen `hidden` rows and read them back to the host.
+    Host,
+}
+
 /// How a slot replay's readout decides its lanes' tokens.
 #[derive(Clone, Copy)]
 pub enum LaneReadout<'a> {
@@ -3185,6 +3196,11 @@ impl SlotDecodeGraph {
         Ok(())
     }
 
+    /// Device hidden buffer and per-slot row width in `f32` elements.
+    pub(in crate::resident) fn hidden_allocation(&self) -> (&Allocation<f32>, usize) {
+        (&self.hidden, self.hidden.len() / self.width)
+    }
+
     /// Replay one decode step for the active lanes in `lanes` (output order); every other
     /// lane is masked with a `-1` state position so its slot's state stays untouched.
     ///
@@ -3195,6 +3211,7 @@ impl SlotDecodeGraph {
     /// # Errors
     /// Rejects empty/oversized lane sets, duplicate or unknown slots, out-of-vocabulary
     /// tokens, out-of-capacity state positions, stale cursors and CUDA replay failures.
+    #[cfg(test)]
     pub(crate) async fn run_lanes_async(
         &mut self,
         device: &CudaDevice,
@@ -3210,6 +3227,11 @@ impl SlotDecodeGraph {
                 (capacity, vocabulary),
                 read_logits,
                 LaneReadout::Host,
+                if self.external_hidden {
+                    HiddenReadout::Host
+                } else {
+                    HiddenReadout::None
+                },
             )
             .await?
             .rows)
@@ -3230,6 +3252,7 @@ impl SlotDecodeGraph {
         sources: &[Option<ReadbackSource>],
         active: &[usize],
         read_logits: bool,
+        needs_widen: bool,
     ) -> Result<(BatchOutput, Vec<u32>)> {
         let graph = if read_logits {
             &self.graph
@@ -3242,8 +3265,7 @@ impl SlotDecodeGraph {
             .token_readout
             .as_mut()
             .ok_or_else(|| Error::invariant("slot token readout"))?;
-        let needs_hidden = read_logits && self.external_hidden;
-        let widen = (needs_hidden || readout.uses_exact_lm_head())
+        let widen = (needs_widen || readout.uses_exact_lm_head())
             .then_some(self.readout.as_ref())
             .flatten();
         let readout_base = if readout.uses_exact_lm_head() {
@@ -3272,6 +3294,7 @@ impl SlotDecodeGraph {
         (capacity, vocabulary): (usize, usize),
         read_logits: bool,
         readout: LaneReadout<'_>,
+        hidden_readout: HiddenReadout,
     ) -> Result<BatchReadout> {
         let device_tokens = read_logits
             && matches!(readout, LaneReadout::PlainGreedy)
@@ -3280,6 +3303,10 @@ impl SlotDecodeGraph {
             LaneReadout::Sample(rows) if read_logits && self.sample_readout.is_some() => Some(rows),
             _ => None,
         };
+        let needs_widen =
+            read_logits && self.external_hidden && hidden_readout != HiddenReadout::None;
+        let reads_hidden =
+            read_logits && self.external_hidden && hidden_readout == HiddenReadout::Host;
         Self::stage_lanes(
             &mut self.metadata_upload,
             &self.cursors,
@@ -3294,7 +3321,7 @@ impl SlotDecodeGraph {
         let vocabulary = self.logits.len() / self.width;
         let mut sources = Vec::with_capacity(2 * lanes.len());
         for &(slot, ..) in lanes {
-            sources.push((read_logits && self.external_hidden).then(|| {
+            sources.push(reads_hidden.then(|| {
                 ReadbackSource::slice(
                     &self.hidden,
                     slot * (self.hidden.len() / self.width),
@@ -3307,12 +3334,14 @@ impl SlotDecodeGraph {
             );
         }
         if let Some(rows) = sample_rows {
-            return self.sample_lanes(device, &sources, lanes, rows).await;
+            return self
+                .sample_lanes(device, &sources, lanes, rows, needs_widen)
+                .await;
         }
         let (output, tokens) = if device_tokens {
             let active: Vec<_> = lanes.iter().map(|&(slot, ..)| slot).collect();
             let (rows, tokens) = self
-                .run_lane_tokens(device, &sources, &active, read_logits)
+                .run_lane_tokens(device, &sources, &active, read_logits, needs_widen)
                 .await?;
             (Some(rows), Some(tokens.into_iter().map(Some).collect()))
         } else {
@@ -3326,8 +3355,9 @@ impl SlotDecodeGraph {
                     .as_ref()
                     .ok_or_else(|| Error::invalid("state-only draft graph"))?
             };
+            let widen = needs_widen.then_some(self.readout.as_ref()).flatten();
             self.readbacks
-                .run_async(device, graph, self.readout.as_ref(), &sources)
+                .run_async(device, graph, widen, &sources)
                 .await?
         } else {
             Vec::new()
@@ -3363,6 +3393,7 @@ impl SlotDecodeGraph {
         sources: &[Option<ReadbackSource>],
         lanes: &[SlotLane],
         rows: &[SampleRow],
+        needs_widen: bool,
     ) -> Result<BatchReadout> {
         let active = |slot: usize| lanes.iter().any(|&(lane, ..)| lane == slot);
         let sample = self
@@ -3372,10 +3403,7 @@ impl SlotDecodeGraph {
         sample.upload(device, rows, active)?;
         #[cfg(test)]
         count_decode_round();
-        let widen = sources
-            .iter()
-            .step_by(2)
-            .any(Option::is_some)
+        let widen = (needs_widen || sources.iter().step_by(2).any(Option::is_some))
             .then_some(self.readout.as_ref())
             .flatten();
         let (read, words) = self

@@ -260,7 +260,12 @@ fn pooled_position_reference(
             .collect();
         (
             slots.iter().map(|&slot| slot * width).collect(),
-            block_on(pool.run_verify_readout_async(device, &lanes, LaneReadout::Host))?,
+            block_on(pool.run_verify_readout_async(
+                device,
+                &lanes,
+                LaneReadout::Host,
+                crate::resident::HiddenReadout::Host,
+            ))?,
         )
     } else {
         let lanes: Vec<_> = slots
@@ -269,7 +274,12 @@ fn pooled_position_reference(
             .collect();
         (
             (0..slots.len()).collect(),
-            block_on(pool.run_lanes_readout_async(device, &lanes, LaneReadout::Host))?,
+            block_on(pool.run_lanes_readout_async(
+                device,
+                &lanes,
+                LaneReadout::Host,
+                crate::resident::HiddenReadout::None,
+            ))?,
         )
     };
     block_on(device.fence())?;
