@@ -8,7 +8,6 @@ use crate::tuning::pool_dense;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::target::TensorRates;
 use infer_ir::TensorOp;
-use std::collections::BTreeMap;
 
 /// Clock attributes are in kilohertz.
 const HZ_PER_KHZ: u128 = 1000;
@@ -63,13 +62,6 @@ fn add(a: u128, b: u128) -> Result<u128> {
     a.checked_add(b)
         .ok_or_else(|| Error::invalid("concurrency roofline overflow"))
 }
-fn elements(sizes: &BTreeMap<TensorId, usize>, id: TensorId) -> Result<usize> {
-    sizes
-        .get(&id)
-        .copied()
-        .ok_or_else(|| Error::invariant("roofline graph tensor"))
-}
-
 /// Harmonic mixed-precision roofline: bytes/BW divided by sum(2*parameters/peak)
 /// and target tokens per sequence per replay. Equal-precision graphs reduce to the
 /// documented (peak/BW)*(bytes/parameters)/(2*tokens) formula.
@@ -200,26 +192,17 @@ impl LoadedModel {
             mul(u128::from(self.profile.multiprocessors), clock)?,
             mul(HZ_PER_KHZ, rates.0.normalization)?,
         )?;
-        let sizes = self
-            .graph
-            .tensors
-            .iter()
-            .map(|spec| Ok((spec.id, spec.elements()?)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
         let mut memory_bytes = 0;
         let mut normalized_flops = 0;
-        for node in &self.graph.nodes {
-            if node.op != TensorOp::Linear || self.weights.constants.contains_key(&node.inputs[0]) {
+        for projection in self.weights.projections_of(&self.graph) {
+            if projection.constant_input {
                 continue;
             }
-            let weight = self
-                .weights
-                .projections
-                .get(&node.inputs[1])
+            let weight = projection
+                .weight
                 .ok_or_else(|| Error::invariant("roofline projection weight"))?;
-            let n = elements(&sizes, node.outputs[0])?;
-            let k = elements(&sizes, node.inputs[0])?;
-            let rate = rates.compute(self.roofline_mode(node.inputs[1], weight, n, k))?;
+            let [_, n, k] = projection.shape(1)?;
+            let rate = rates.compute(self.roofline_mode(projection.weight_id, weight, n, k))?;
             memory_bytes = add(memory_bytes, extent(weight.resident_bytes())?)?;
             let flops = mul(mul(extent(n)?, extent(k)?)?, FLOPS_PER_MAC)?;
             normalized_flops = add(normalized_flops, mul(flops, rates.0.normalization / rate)?)?;

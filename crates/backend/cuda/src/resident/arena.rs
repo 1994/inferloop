@@ -509,16 +509,13 @@ impl ActivationArena {
                     row_elems(node.inputs[1])?
                 }
                 TensorOp::Linear => {
-                    let non_dense = node
-                        .inputs
-                        .get(1)
-                        .and_then(|id| weights.projections.get(id))
-                        .is_some_and(|weight| weight.dense().is_none());
-                    let is_act = node
-                        .inputs
-                        .first()
-                        .is_some_and(|id| !weights.constants.contains_key(id));
-                    if non_dense && is_act {
+                    let encoded = weights.projection(graph, node).is_some_and(|projection| {
+                        !projection.constant_input
+                            && projection
+                                .weight
+                                .is_some_and(|weight| weight.dense().is_none())
+                    });
+                    if encoded {
                         let input = row_elems(node.inputs[0])?;
                         let output = if graph.logits == Some(node.outputs[0]) {
                             0

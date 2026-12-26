@@ -118,11 +118,11 @@ GRAPH_BLIND_LAYERS = {"launch", "tuning"}
 # still works out for buffers it does not allocate. Whether a workspace allocates by the extents
 # it quotes needs types, so review holds that half of the rule. Only lower this.
 QUOTE_PRODUCTS = 36
-# Operators with one shared view, and how often other modules still match their nodes themselves:
-# capture code and plans that have yet to ask the view. Only lower the counts.
+# Operators with one shared view, and how often other modules match their nodes themselves: mostly
+# code that dispatches on the operator to record it, which is fine. Only lower the counts.
 NODE_VIEWS = {
-    "Linear": ("resident/weights/projection.rs", 37),
-    "Attention": ("resident/dense_attention.rs", 66),
+    "Linear": ("resident/weights/projection.rs", 33),
+    "Attention": ("resident/dense_attention.rs", 65),
 }
 TEST_IMPORT = re.compile(r"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))? )?use [^;]*;")
 GRAPH_TYPES = re.compile(r"\b(?:DataflowGraph|TensorNode|TensorOp|ProgramWeights)\b")
