@@ -186,7 +186,7 @@ impl Reference<'_> {
                     let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                     let weights: Vec<f64> = scores.iter().map(|s| (s - top).exp()).collect();
                     let total: f64 = weights.iter().sum();
-                    for d in span.clone() {
+                    for d in span {
                         out[i][d] = (start..start + length)
                             .zip(&weights)
                             .map(|(j, w)| w * v[j][d])

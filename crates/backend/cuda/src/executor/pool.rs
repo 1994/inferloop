@@ -194,7 +194,7 @@ impl CudaExecutor {
             .map_or(fresh, |retained| retained.max(fresh)))
     }
     #[must_use]
-    pub fn pool_inspection(&self) -> PoolInspection {
+    pub const fn pool_inspection(&self) -> PoolInspection {
         PoolInspection {
             active_sequences: self.states.len(),
             cached_sequences: self.pool.entries.len(),

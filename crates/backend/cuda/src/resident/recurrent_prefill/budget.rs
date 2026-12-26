@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 pub(super) const fn opted_in(weights: &ProgramWeights) -> bool {
     weights.chunked_recurrent
 }
-pub fn enabled(weights: &ProgramWeights, opted_in: bool) -> bool {
+pub const fn enabled(weights: &ProgramWeights, opted_in: bool) -> bool {
     opted_in || (weights.input_scales.is_empty() && weights.fp8_inputs.is_empty())
 }
 /// Only this exact F32 lowering is automatic for quantized recurrent projections.

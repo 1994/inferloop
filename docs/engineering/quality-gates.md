@@ -27,7 +27,7 @@
 | API JSON | `crates/service/frontdoor/src/http` 禁止 `json!`；响应与 SSE 代码禁止 `serde_json::Value`，只允许 `tools/check/policy.py` 列出的 wire 请求 DTO 与协议不透明输入 |
 | 编译与文档 | release 构建、unit / integration / doctest、独立 golden、Rustdoc 警告失败 |
 | CPU | release 协议、KV primitives、Engine tick 分配门禁，范围见 26.4 |
-| MSRV | Rust 1.90 检查 workspace（不含 CUDA）与隔离的 CPU benchmark |
+| MSRV | Rust 1.101 检查 workspace（不含 CUDA）与隔离的 CPU benchmark |
 | 依赖 | frozen lockfile；advisory / yanked、license / source allowlist、重复与通配版本、闲置声明 |
 | 凭证 | Gitleaks 扫描源码；在 Git 仓库中另扫历史 |
 | 工具 | Ruff 检查与格式化、actionlint、workspace lint 继承 |
@@ -44,7 +44,7 @@ make check-rust       # 目录、lint、测试、文档、release、CPU 分配�
                       # = check-rust-lint + test + check-rust-release，CI 中三者并行
 make check-tools      # Ruff 与 actionlint
 make check-security   # cargo-deny、cargo-audit、Gitleaks
-make check-msrv       # Rust 1.90
+make check-msrv       # Rust 1.101
 make bench            # 隔离的 CPU 分配计数（别名 check-cpu），见 26.4
 make test-metal       # Metal 实机验收（仅 macOS，别名 check-metal）
 make test-cuda-hosted # CUDA 编译、lint 与 CPU 侧测试：需 Toolkit 头文件，不需 GPU

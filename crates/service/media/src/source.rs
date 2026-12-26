@@ -156,6 +156,10 @@ impl HttpDownload {
 
 /// Make ring the process-wide rustls provider unless one is already installed. A concurrent
 /// install that wins the race leaves a provider in place too.
+#[expect(
+    deprecated,
+    reason = "Keep the workspace ring provider until the TLS provider migration"
+)]
 fn install_crypto_provider() -> Result<()> {
     if CryptoProvider::get_default().is_none()
         && ring::default_provider().install_default().is_err()

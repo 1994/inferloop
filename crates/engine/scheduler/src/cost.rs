@@ -114,8 +114,8 @@ struct Shape {
     context: u32,
     batch: u32,
 }
-fn bucket(n: usize) -> u32 {
-    usize::BITS - n.max(1).saturating_sub(1).leading_zeros()
+const fn bucket(n: usize) -> u32 {
+    n.saturating_sub(1).bit_width()
 }
 fn shape(work: &[CostQuery]) -> Result<Shape> {
     if work.is_empty() {

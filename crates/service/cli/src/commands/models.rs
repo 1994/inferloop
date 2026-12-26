@@ -5,6 +5,7 @@ use crate::constants::MIB;
 use crate::constants::MIB_U64;
 use infer_core::{Error, ModelId, Result};
 use infer_model_providers::default_registry;
+use infer_models::gguf::is_gguf_path;
 use infer_models::gguf::{GgufPackage, gguf_requirements};
 use infer_models::{ModelPackage, SafetensorsIndex, memory_estimate};
 use std::collections::BTreeMap;
@@ -58,11 +59,7 @@ pub fn inspect_model(options: InspectModelOptions) -> Result<()> {
     Ok(())
 }
 pub fn inspect_package(options: InspectPackageOptions) -> Result<()> {
-    if options
-        .package
-        .extension()
-        .is_some_and(|extension| extension == "gguf")
-    {
+    if is_gguf_path(&options.package) {
         return inspect_gguf(&options.package);
     }
     let package = ModelPackage::open_with(default_registry()?, options.package, ModelId::new(1)?)?;

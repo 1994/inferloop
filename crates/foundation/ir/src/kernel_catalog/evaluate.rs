@@ -259,14 +259,11 @@ impl CellGeometry {
 
     /// Whether the query heads split evenly over the KV heads into an accepted group size.
     fn accepts_group(&self, shape: &AttentionGeometry) -> bool {
-        shape
-            .query_heads
-            .checked_rem(shape.kv_heads)
-            .is_some_and(|rest| rest == 0)
-            && shape
-                .query_heads
-                .checked_div(shape.kv_heads)
-                .is_some_and(|group| self.query_group.contains(group))
+        shape.kv_heads != 0
+            && shape.query_heads.is_multiple_of(shape.kv_heads)
+            && self
+                .query_group
+                .contains(shape.query_heads / shape.kv_heads)
     }
 
     /// Whether this geometry accepts `shape`.

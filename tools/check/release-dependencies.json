@@ -2,7 +2,7 @@
  "configurations": [
   {
    "backend": "cuda",
-   "crates": 312,
+   "crates": 311,
    "duplicates": {
     "base64": [
      "0.13.1",
@@ -11,7 +11,7 @@
     ],
     "block-buffer": [
      "0.10.4",
-     "0.12.1"
+     "0.12.3"
     ],
     "const-oid": [
      "0.10.3",
@@ -19,7 +19,7 @@
     ],
     "cpufeatures": [
      "0.2.17",
-     "0.3.1"
+     "0.3.2"
     ],
     "crypto-common": [
      "0.1.7",
@@ -36,14 +36,14 @@
     "getrandom": [
      "0.2.17",
      "0.3.4",
-     "0.4.3"
+     "0.4.4"
     ],
     "miniz_oxide": [
      "0.8.9",
      "0.9.1"
     ],
     "rand": [
-     "0.10.4",
+     "0.10.5",
      "0.9.5"
     ],
     "rand_core": [
@@ -55,7 +55,7 @@
      "3.0.10"
     ]
    },
-   "edges": 886,
+   "edges": 874,
    "features": [
     "cuda"
    ],
@@ -73,19 +73,15 @@
     ],
     "block-buffer": [
      "0.10.4",
-     "0.12.1"
+     "0.12.3"
     ],
     "const-oid": [
      "0.10.3",
      "0.9.6"
     ],
-    "core-foundation": [
-     "0.10.1",
-     "0.9.4"
-    ],
     "cpufeatures": [
      "0.2.17",
-     "0.3.1"
+     "0.3.2"
     ],
     "crypto-common": [
      "0.1.7",
@@ -102,14 +98,14 @@
     "getrandom": [
      "0.2.17",
      "0.3.4",
-     "0.4.3"
+     "0.4.4"
     ],
     "miniz_oxide": [
      "0.8.9",
      "0.9.1"
     ],
     "rand": [
-     "0.10.4",
+     "0.10.5",
      "0.9.5"
     ],
     "rand_core": [
@@ -121,12 +117,12 @@
      "3.0.10"
     ]
    },
-   "edges": 906,
+   "edges": 904,
    "features": [],
    "name": "macos-metal",
    "target": "aarch64-apple-darwin"
   }
  ],
- "lockfile_sha256": "28de1f075d198ccc26cce6abdef32bacb7185e4724da688cd13636557cf332f2",
+ "lockfile_sha256": "dc00f94dc7aff6a1edb8ae54d45768064c459a06d38ecff26f85d34811008410",
  "schema": 1
 }

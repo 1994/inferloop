@@ -26,8 +26,7 @@ fn draft_hidden(backend: &CudaExecutor, state: StateId) -> Vec<f32> {
     backend.states[&state]
         .speculation
         .as_ref()
-        .map(|speculation| speculation.last_hidden.clone())
-        .unwrap_or_default()
+        .map_or_default(|speculation| speculation.last_hidden.clone())
 }
 
 /// The state a passed boundary leaves equals the state of a prompt that ended there, for the

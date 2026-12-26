@@ -1,5 +1,6 @@
 //! Validated native storage bindings for mixed FP8/NVFP4 packages.
 use crate::constants::CONFIG_MAX_BYTES;
+use crate::storage::gguf::is_gguf_path;
 use crate::storage::gguf::{GgufPackage, output_scale_slot};
 use crate::storage::mlx::MlxQuantization;
 use crate::storage::ple::PleHostTable;
@@ -405,11 +406,7 @@ impl QuantizedPackage {
         root: impl AsRef<Path>,
         id: ModelId,
     ) -> Result<Self> {
-        if root
-            .as_ref()
-            .extension()
-            .is_some_and(|extension| extension == "gguf")
-        {
+        if is_gguf_path(root.as_ref()) {
             return Self::open_gguf(registry, root.as_ref(), id);
         }
         let source = PackageSource::open_with(registry, root.as_ref())?;
@@ -727,7 +724,7 @@ impl QuantizedPackage {
 
     /// Vision tensors bound from an attached mmproj, when multimodal.
     #[must_use]
-    pub fn vision_source_count(&self) -> usize {
+    pub const fn vision_source_count(&self) -> usize {
         self.vision_sources.len()
     }
 

@@ -182,7 +182,7 @@ impl Workload {
                     if let DecisionQuestion::Ordinal { options, values } = question
                         && (options.len() != values.len()
                             || values.iter().any(|v| !v.is_finite())
-                            || values.windows(2).any(|w| w[0] >= w[1]))
+                            || values.array_windows().any(|[left, right]| left >= right))
                     {
                         return Err(Error::invalid(
                             "ordinal values must match options and increase",

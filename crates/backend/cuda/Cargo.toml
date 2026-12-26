@@ -13,6 +13,8 @@ default = []
 # Default production CUDA build: driver-only multi-arch fatbins, cuBLASLt, and FlashInfer (zero cuTile or tileiras).
 cuda = [
     "dep:sha2",
+    "dep:infer-speculation",
+    "dep:libloading",
     "dep:infer-state",
     "dep:infer-executor",
     "dep:futures-channel",
@@ -22,6 +24,8 @@ cuda = [
 # The host over precompiled kernels alone: no cuTile and no CUDA toolkit at build time.
 cuda-aot = [
     "dep:sha2",
+    "dep:infer-speculation",
+    "dep:libloading",
     "dep:infer-state",
     "dep:infer-executor",
     "dep:futures-channel",
@@ -33,6 +37,8 @@ cuda-tile = [
     "dep:cutile",
     "dep:cuda-core",
     "dep:sha2",
+    "dep:infer-speculation",
+    "dep:libloading",
     "dep:infer-state",
     "dep:infer-executor",
     "dep:futures-channel",
@@ -48,7 +54,7 @@ infer-gpu-api.workspace = true
 infer-ir.workspace = true
 infer-models.workspace = true
 infer-sampling.workspace = true
-infer-speculation.workspace = true
+infer-speculation = { workspace = true, optional = true }
 infer-spi.workspace = true
 infer-compiler.workspace = true
 infer-kernel-api.workspace = true
@@ -64,7 +70,7 @@ infer-cuda-cutile = { workspace = true, optional = true }
 cutile = { workspace = true, optional = true }
 cuda-core = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
-libloading.workspace = true
+libloading = { workspace = true, optional = true }
 futures-channel = { workspace = true, optional = true }
 
 [dev-dependencies]

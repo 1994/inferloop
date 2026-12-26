@@ -19,7 +19,7 @@ const DEFAULT_MAX_RECORD_BYTES: usize = 4 * 1024 * 1024;
 /// Default background events kept per response.
 const DEFAULT_MAX_EVENTS: usize = 4096;
 /// Default retention of a terminal response after its last write.
-const DEFAULT_TTL: Duration = Duration::from_secs(60 * 60);
+const DEFAULT_TTL: Duration = Duration::from_hours(1);
 
 /// Every status, in the order of its record state label.
 const STATUSES: [ResponseStatus; 6] = [

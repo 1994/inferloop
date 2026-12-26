@@ -8,6 +8,8 @@
 //! changed. Adapters are registered with the [`ModelRegistry`](crate::ModelRegistry), never named
 //! here. The result is an ordinary HF configuration and canonical tensor names, so providers,
 //! recipes and backends are the same for every checkpoint format.
+use std::path::Path;
+
 mod arch;
 mod package;
 mod requirements;
@@ -25,3 +27,10 @@ pub use requirements::{PackageRequirements, encoding_for, gguf_requirements};
 pub use tensor::{ExpectedTensors, MappedTensor, TensorSpec, VisionTensor, is_float};
 pub use tokenizer::{tokenizer_config, tokenizer_json};
 pub use vision::{GgufVisionPackage, VisionSlot};
+
+/// Checks the lowercase GGUF suffix without resolving symlinks or opening the file.
+#[must_use]
+pub fn is_gguf_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension == "gguf")
+}

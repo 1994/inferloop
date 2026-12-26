@@ -1210,7 +1210,7 @@ fn fatbin_bf16_rope_matches_scalar_reference() {
         let metadata = vec![3i32];
         let d_x = device.upload(x_bf16).expect("bf16 rope x");
         let d_freq = device.upload(freqs.clone()).expect("freq");
-        let d_meta = device.upload(metadata.clone()).expect("meta");
+        let d_meta = device.upload(metadata).expect("meta");
         let d_out = device.zeros::<bf16>(ROWS * dim).expect("bf16 rope out");
         let plan = RopePlan {
             mode,

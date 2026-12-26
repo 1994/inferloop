@@ -163,8 +163,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
                 if self.host.ready_index.versions[slot] != self.host.cost_epoch {
                     let tenant = self.host.ready_index.rows[slot]
                         .as_mut()
-                        .map(|r| take(&mut r.tenant))
-                        .unwrap_or_default();
+                        .map_or_default(|r| take(&mut r.tenant));
                     let row = self.ready_request_with_tenant(
                         id,
                         self.host.requests.known(id)?,

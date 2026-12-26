@@ -289,8 +289,7 @@ impl KernelCompatibilityEntry {
     ) -> Self {
         let blockers = ranked
             .first()
-            .map(|cell| cell.device_rejections(target))
-            .unwrap_or_default();
+            .map_or_default(|cell| cell.device_rejections(target));
         let (status, variant) = if !ranked.is_empty() && blockers.is_empty() {
             (KernelTierStatus::Active, ranked[0].label())
         } else if let Some(fallback) = ranked.iter().skip(1).find(|cell| cell.runs_on(target)) {

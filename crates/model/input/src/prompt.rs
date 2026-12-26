@@ -354,8 +354,8 @@ fn prepare_video_parts(
             if geometry.is_some_and(|value| value != (height, width))
                 || processed
                     .timestamps
-                    .windows(2)
-                    .any(|times| times[0] > times[1])
+                    .array_windows()
+                    .any(|[left, right]| left > right)
                 || last_time
                     .zip(processed.timestamps.first())
                     .is_some_and(|(last, first)| last > *first)

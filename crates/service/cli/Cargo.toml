@@ -10,19 +10,29 @@ workspace = true
 
 [features]
 default = []
-cuda = ["dep:infer-backend-cuda", "infer-backend-cuda/cuda"]
+cuda = [
+    "dep:infer-backend-cuda",
+    "infer-backend-cuda/cuda",
+    "dep:infer-frontdoor",
+    "dep:infer-storage-sql",
+    "dep:infer-diagnose",
+    "dep:infer-realtime",
+    "dep:infer-runtime",
+    "dep:tokio",
+    "dep:infer-compiler",
+    "dep:infer-workloads",
+    "dep:infer-kernel-api",
+    "dep:half",
+]
 
 [dependencies]
 infer-backend-cuda = { workspace = true, optional = true }
 infer-core.workspace = true
 infer-explain.workspace = true
 infer-observe.workspace = true
-infer-compiler.workspace = true
 infer-ir.workspace = true
 infer-spi.workspace = true
 infer-service-spi.workspace = true
-infer-runtime.workspace = true
-infer-backend-metal.workspace = true
 infer-quality.workspace = true
 clap.workspace = true
 serde.workspace = true
@@ -30,19 +40,36 @@ serde_json.workspace = true
 infer-model-input.workspace = true
 infer-models.workspace = true
 infer-model-providers.workspace = true
-infer-workloads.workspace = true
-infer-kernel-api.workspace = true
-infer-frontdoor.workspace = true
-infer-realtime.workspace = true
-half.workspace = true
 infer-storage.workspace = true
-infer-storage-sql.workspace = true
-infer-diagnose.workspace = true
-tokio.workspace = true
 log.workspace = true
 mimalloc.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+infer-backend-metal.workspace = true
+infer-frontdoor.workspace = true
+infer-storage-sql.workspace = true
+infer-diagnose.workspace = true
+infer-realtime.workspace = true
+infer-runtime.workspace = true
+tokio.workspace = true
+infer-compiler.workspace = true
+infer-workloads.workspace = true
+infer-kernel-api.workspace = true
+half.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+infer-frontdoor = { workspace = true, optional = true }
+infer-storage-sql = { workspace = true, optional = true }
+infer-diagnose = { workspace = true, optional = true }
+infer-realtime = { workspace = true, optional = true }
+infer-runtime = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+infer-compiler = { workspace = true, optional = true }
+infer-workloads = { workspace = true, optional = true }
+infer-kernel-api = { workspace = true, optional = true }
+half = { workspace = true, optional = true }
 
 [[bin]]
 name = "infer"
