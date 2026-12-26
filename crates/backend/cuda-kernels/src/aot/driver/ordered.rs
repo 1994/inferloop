@@ -21,6 +21,11 @@ type PoolAlloc = unsafe extern "C" fn(*mut CuDeviceptr, usize, CuMemoryPool, CuS
 type FreeAsync = unsafe extern "C" fn(CuDeviceptr, CuStream) -> CuResult;
 type StreamWaitEvent = unsafe extern "C" fn(CuStream, CuEvent, u32) -> CuResult;
 
+/// Maximum unused memory the stream-ordered pool retains after a synchronization. Keeping a
+/// bounded cache avoids driver round-trips on hot snapshot/copy churn while letting CUDA return
+/// large evicted snapshots and temporary gather buffers instead of pinning the high-water mark.
+const POOL_RELEASE_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
+
 /// `CU_MEM_ALLOCATION_TYPE_PINNED`: memory that stays resident on its device.
 const ALLOCATION_PINNED: i32 = 1;
 /// `CU_MEM_LOCATION_TYPE_DEVICE`.
@@ -123,9 +128,8 @@ impl Ordered {
         let calls = &driver.ordered;
         // SAFETY: the props match the driver's layout and `pool` is writable.
         driver.check(unsafe { (calls.pool_create)(&raw mut self.pool, &raw const props) })?;
-        // Freed blocks stay with the pool until an allocation elsewhere needs them; returning
-        // them on every synchronization would make the next allocation ask the system again.
-        let mut keep = u64::MAX;
+        // Keep hot blocks cached in the pool while returning excess memory past the threshold.
+        let mut keep = POOL_RELEASE_THRESHOLD_BYTES;
         // SAFETY: the attribute is a 64-bit value and `keep` outlives the call.
         driver.check(unsafe {
             (calls.pool_set)(

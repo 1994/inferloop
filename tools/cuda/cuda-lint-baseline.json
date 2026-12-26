@@ -9,7 +9,7 @@
     "attention-ops/pooled.cuh::pooled_partial_impl": 301,
     "attention-ops/split_fast.cuh::split_partial_fast_impl": 280,
     "attention-ops/split_paged.cuh::split_partial_impl": 252,
-    "attention-ops/stacked_mma.cuh::stacked_attend": 200,
+    "attention-ops/stacked_mma.cuh::stacked_attend": 194,
     "block-residual-ops/attention.cuh::attend_cluster": 155,
     "block-residual-ops/depth_mix.cuh::block_residual_depth_mix_cluster": 187,
     "core-ops/moe_fallback.cuh::core_moe_route": 166,

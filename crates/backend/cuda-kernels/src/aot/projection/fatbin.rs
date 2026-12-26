@@ -79,7 +79,46 @@ const DENSE_ENTRIES: [&str; 39] = [
     "proj_grouped_int",
 ];
 
-const FP8_ENTRIES: [&str; 14] = [
+const FP8_ROWS_MIN: usize = 2;
+const FP8_ROWS8_MAX: usize = 8;
+const FP8_ROWS_MAX: usize = 16;
+const FP8_ROWS_TILE_N: usize = 16;
+const FP8_ROWS_THREADS: u32 = 128;
+const FP8_ROWS_WARPS: usize = 4;
+const FP8_ROWS_COUNTERS: usize = 2048;
+const FP8_ROWS_WAVE_TARGET: usize = 2;
+const FP8_ROWS_SPLIT_CANDIDATES: [usize; 3] = [2, 4, 8];
+
+fn choose_fp8_rows_split(
+    multiprocessors: usize,
+    (rows, outputs, blocks): (usize, usize, usize),
+    n_tiles: usize,
+    scratch: Option<Buffer<'_, f32>>,
+) -> usize {
+    let Some(scratch_buf) = scratch else {
+        return 1;
+    };
+    if n_tiles > FP8_ROWS_COUNTERS {
+        return 1;
+    }
+    let min_ctas = multiprocessors.saturating_mul(FP8_ROWS_WAVE_TARGET);
+    let partial_cap = scratch_buf.len().saturating_sub(FP8_ROWS_COUNTERS);
+    let mut chosen = 1usize;
+    for split_k in FP8_ROWS_SPLIT_CANDIDATES {
+        let needed = split_k
+            .checked_mul(rows)
+            .and_then(|v| v.checked_mul(outputs));
+        if blocks >= split_k * FP8_ROWS_WARPS
+            && needed.is_some_and(|n| n <= partial_cap)
+            && n_tiles.saturating_mul(chosen) < min_ctas
+        {
+            chosen = split_k;
+        }
+    }
+    chosen
+}
+
+const FP8_ENTRIES: [&str; 18] = [
     "proj_fp8_w8a32",
     "proj_gemm_fp8",
     "proj_gemm_fp8_mma",
@@ -94,6 +133,10 @@ const FP8_ENTRIES: [&str; 14] = [
     "proj_gemm_fp8_mma_m64_blk128_fused3",
     "proj_gemv_fp8_m1",
     "proj_gemv_fp8_m8",
+    "proj_gemm_fp8_blk128_rows8",
+    "proj_gemm_fp8_blk128_rows8_sk_lb",
+    "proj_gemm_fp8_blk128_rows16",
+    "proj_gemm_fp8_blk128_rows16_sk_lb",
 ];
 
 const FP4_ENTRIES: [&str; 17] = [
@@ -3167,6 +3210,113 @@ impl Projection for FatbinProjection {
             (threads, 1, 1),
             args,
         )
+    }
+
+    fn gemm_fp8_blk128_rows(
+        &self,
+        recording: &Recording<'_>,
+        plan: &GemmPlan,
+        out: Buffer<'_, f32>,
+        codes: (Buffer<'_, Fp8>, Buffer<'_, f32>),
+        weight: WeightRef<'_>,
+        scratch: Option<Buffer<'_, f32>>,
+    ) -> Result<bool> {
+        let GemmPlan {
+            rows,
+            outputs,
+            columns,
+            ..
+        } = *plan;
+        if !(FP8_ROWS_MIN..=FP8_ROWS_MAX).contains(&rows)
+            || outputs == 0
+            || columns == 0
+            || !columns.is_multiple_of(QUANTIZE_FP8_WARP_BLOCK)
+        {
+            return Ok(false);
+        }
+        let WeightRef::Fp8Block128 {
+            weight: w_codes,
+            scales: w_scales,
+            scale_stride,
+        } = weight
+        else {
+            return Ok(false);
+        };
+        if ((out.address() | codes.0.address() | w_codes.address()) & (VECTOR_BYTES - 1)) != 0 {
+            return Ok(false);
+        }
+        let blocks = columns / QUANTIZE_FP8_WARP_BLOCK;
+        let _ = out.require("FP8 rows output", rows * outputs)?;
+        let _ = codes.0.require("FP8 rows codes", rows * columns)?;
+        let _ = codes.1.require("FP8 rows x_scales", rows * blocks)?;
+        let _ = w_codes.require("FP8 rows weight", outputs * columns)?;
+        let _ = w_scales.require(
+            "FP8 rows w_scales",
+            outputs.div_ceil(QUANTIZE_FP8_WARP_BLOCK) * scale_stride,
+        )?;
+        if scale_stride < blocks {
+            return Err(Error::invalid("FP8 rows scale_stride smaller than blocks"));
+        }
+        let module = proj_module(self.ordinal)?;
+        let n_tiles = outputs.div_ceil(FP8_ROWS_TILE_N);
+        let chosen_split = choose_fp8_rows_split(
+            module.multiprocessors(),
+            (rows, outputs, blocks),
+            n_tiles,
+            scratch,
+        );
+        recording.retain(out);
+        recording.retain(codes.0);
+        recording.retain(codes.1);
+        recording.retain(w_codes);
+        recording.retain(w_scales);
+        let grid_x = u32_of(
+            n_tiles
+                .checked_mul(chosen_split)
+                .ok_or_else(|| Error::invalid("FP8 rows grid overflow"))?,
+        )?;
+        let mut args = vec![Argument::buffer(out)];
+        let entry = if chosen_split > 1
+            && let Some(scratch_buf) = scratch
+        {
+            let counters =
+                scratch_buf.slice(scratch_buf.len() - FP8_ROWS_COUNTERS..scratch_buf.len())?;
+            recording.retain(scratch_buf);
+            recording.retain(counters);
+            args.push(Argument::buffer(scratch_buf));
+            args.push(Argument::buffer(counters));
+            if rows <= FP8_ROWS8_MAX {
+                "proj_gemm_fp8_blk128_rows8_sk_lb"
+            } else {
+                "proj_gemm_fp8_blk128_rows16_sk_lb"
+            }
+        } else if rows <= FP8_ROWS8_MAX {
+            "proj_gemm_fp8_blk128_rows8"
+        } else {
+            "proj_gemm_fp8_blk128_rows16"
+        };
+        args.extend([
+            Argument::buffer(codes.0),
+            Argument::buffer(codes.1),
+            Argument::buffer(w_codes),
+            Argument::buffer(w_scales),
+            Argument::I32(idx(rows)?),
+            Argument::I32(idx(outputs)?),
+            Argument::I32(idx(columns)?),
+            Argument::I32(idx(scale_stride)?),
+        ]);
+        if chosen_split > 1 {
+            args.push(Argument::I32(idx(chosen_split)?));
+        }
+        launch_record(
+            self.ordinal,
+            recording,
+            entry,
+            (grid_x, 1, 1),
+            (FP8_ROWS_THREADS, 1, 1),
+            args,
+        )?;
+        Ok(true)
     }
 
     fn gemm_fp8_mma_fused2(

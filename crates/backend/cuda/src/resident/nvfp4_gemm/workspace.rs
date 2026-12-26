@@ -1024,6 +1024,7 @@ impl Workspace {
                 (gate, up),
             )
             .map_err(capture_error)?;
+        let scratch = self.dense_split_scratch()?;
         record_fp8_block_gemm(
             (contract, scope),
             &self.vendor_fp8,
@@ -1031,7 +1032,7 @@ impl Workspace {
             (q, qs),
             output,
             (rows, columns),
-            (use_block_lt, active_rows),
+            (use_block_lt, active_rows, scratch),
         )
     }
 
@@ -1577,6 +1578,7 @@ impl Workspace {
             )
         });
         let (reuse, ticket) = self.quant_reuse.prepare(key);
+        let scratch = self.dense_split_scratch()?;
         let record = || match weight {
             ProjectionWeight::Fp8Block(w, block_scale, compact_scale) => record_fp8_block_dispatch(
                 (contract, scope),
@@ -1586,7 +1588,7 @@ impl Workspace {
                 (q, qs),
                 output,
                 (rows, columns),
-                (use_block_lt, reuse || block_ready, active_rows),
+                (use_block_lt, reuse || block_ready, active_rows, scratch),
             ),
             ProjectionWeight::Fp8(w, channel_scale) => self.record_fp8_channel_dispatch(
                 (contract, scope),
@@ -1665,6 +1667,10 @@ impl Workspace {
     }
 }
 
+/// Small-batch (`M <= 16`) block-128 FP8 projections run the register-direct MMA rows kernel
+/// with deterministic Split-K rather than Hopper cuBLASLt WGMMA tiles tuned for wide prompts.
+pub(super) const BLOCK_FP8_LT_MIN_ROWS: usize = 17;
+
 fn build_block_gemm<'a>(
     weight: &'a ProjectionWeight,
     (q, qs): (Buffer<'a, Fp8>, Buffer<'a, f32>),
@@ -1674,7 +1680,7 @@ fn build_block_gemm<'a>(
     let ProjectionWeight::Fp8Block(w, _, Some(compact)) = weight else {
         return None;
     };
-    if output.rows < FP8_MMA_MIN_ROWS {
+    if output.rows < BLOCK_FP8_LT_MIN_ROWS {
         return None;
     }
     Some(BlockGemm {
@@ -1699,7 +1705,12 @@ fn record_fp8_block_dispatch(
     (q, qs): (Buffer<'_, Fp8>, Buffer<'_, f32>),
     output: RowMajor<'_, f32>,
     (rows, columns): (usize, usize),
-    (use_block_lt, reuse, active_rows): (bool, bool, Option<Buffer<'_, i32>>),
+    (use_block_lt, reuse, active_rows, scratch): (
+        bool,
+        bool,
+        Option<Buffer<'_, i32>>,
+        Option<Buffer<'_, f32>>,
+    ),
 ) -> Result<()> {
     let use_vendor = use_block_lt && weights.2.is_some();
     if !reuse {
@@ -1734,7 +1745,7 @@ fn record_fp8_block_dispatch(
         (q, qs),
         output,
         (rows, columns),
-        (use_vendor, active_rows),
+        (use_vendor, active_rows, scratch),
     )
 }
 
@@ -1746,7 +1757,7 @@ fn record_fp8_block_gemm(
     (q, qs): (Buffer<'_, Fp8>, Buffer<'_, f32>),
     output: RowMajor<'_, f32>,
     (rows, columns): (usize, usize),
-    (use_block_lt, active_rows): (bool, Option<Buffer<'_, i32>>),
+    (use_block_lt, active_rows, scratch): (bool, Option<Buffer<'_, i32>>, Option<Buffer<'_, f32>>),
 ) -> Result<()> {
     if use_block_lt && let Some(compact) = compact_scale {
         let gemm = BlockGemm {
@@ -1762,6 +1773,36 @@ fn record_fp8_block_gemm(
         }
         return Ok(());
     }
+    let plan = GemmPlan {
+        main_loop: GemmLoop::Plain,
+        rows,
+        outputs: output.columns,
+        columns,
+        tile: native_tile(rows),
+    };
+    if let Some(compact) = compact_scale
+        && (2..BLOCK_FP8_LT_MIN_ROWS).contains(&rows)
+    {
+        let compact_ref = WeightRef::Fp8Block128 {
+            weight: buffer(w)?,
+            scales: buffer(compact)?,
+            scale_stride: compact.columns(),
+        };
+        if contract
+            .projection
+            .gemm_fp8_blk128_rows(
+                recording,
+                &plan,
+                output.buffer,
+                (q, qs),
+                compact_ref,
+                scratch,
+            )
+            .map_err(capture_error)?
+        {
+            return Ok(());
+        }
+    }
     let mma_weight = match compact_scale {
         Some(compact) if rows >= FP8_MMA_MIN_ROWS => WeightRef::Fp8Block128 {
             weight: buffer(w)?,
@@ -1776,13 +1817,6 @@ fn record_fp8_block_gemm(
     let fallback_weight = WeightRef::Fp8 {
         weight: buffer(w)?,
         scales: buffer(block_scale)?,
-    };
-    let plan = GemmPlan {
-        main_loop: GemmLoop::Plain,
-        rows,
-        outputs: output.columns,
-        columns,
-        tile: native_tile(rows),
     };
     if rows < FP8_MMA_MIN_ROWS {
         return contract

@@ -272,6 +272,7 @@ fn build_load_options(
         },
         mtp_depth: summary.mtp_depth,
         memory_budget: Some(memory_budget),
+        max_model_len: selection.max_model_len,
         autotune: selection.autotune,
         device_timing: DeviceTimingConfig {
             mode: selection.device_timing,

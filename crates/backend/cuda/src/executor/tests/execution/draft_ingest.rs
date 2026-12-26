@@ -55,3 +55,32 @@ fn chunks_before_a_snapshot_boundary_fill_the_window_it_copies() {
         assert!(ingested[TOTAL - RING..].iter().all(|&row| row));
     }
 }
+
+#[test]
+fn prefill_span_exposes_full_prompt_end_for_sliding_window_skip() {
+    use infer_ir::{ExecutionInput, OutputReadout, TokenBuffer};
+    let full = TokenBuffer::from(vec![42u32; 21_000]);
+    let chunk0 = ExecutionInput::Prefill {
+        span: full.span(0..2048).expect("valid chunk"),
+        readout: OutputReadout::None,
+    };
+    let chunk_mid = ExecutionInput::Prefill {
+        span: full.span(8192..10240).expect("valid mid chunk"),
+        readout: OutputReadout::None,
+    };
+    assert_eq!(chunk0.prompt_end(2048), 21_000);
+    assert_eq!(chunk_mid.prompt_end(10240), 21_000);
+    assert_eq!(
+        draft_ingest_skip(0, 2048, chunk0.prompt_end(2048).saturating_sub(2056)),
+        2048
+    );
+    assert_eq!(
+        draft_ingest_skip(8192, 2048, chunk_mid.prompt_end(10240).saturating_sub(2056)),
+        2048
+    );
+    let decode = ExecutionInput::Decode {
+        position: 21_000,
+        token: 7,
+    };
+    assert_eq!(decode.prompt_end(21_001), 21_001);
+}

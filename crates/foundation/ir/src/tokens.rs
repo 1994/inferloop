@@ -100,6 +100,11 @@ impl TokenSpan {
             (part(start..position), part(position..end))
         })
     }
+    /// End position of the underlying full prompt buffer containing this span.
+    #[must_use]
+    pub fn total_end(&self) -> usize {
+        self.offset.saturating_add(self.storage.len())
+    }
 }
 impl Deref for TokenSpan {
     type Target = [u32];
@@ -143,6 +148,15 @@ impl From<Vec<u32>> for ExecutionInput {
     }
 }
 impl ExecutionInput {
+    /// End position of the full prompt when known (`Prefill` chunks carry the full prompt
+    /// buffer), otherwise `chunk_end`.
+    #[must_use]
+    pub fn prompt_end(&self, chunk_end: usize) -> usize {
+        match self {
+            Self::Prefill { span, .. } => span.total_end().max(chunk_end),
+            _ => chunk_end,
+        }
+    }
     /// Split a prompt chunk at `boundary` into the part before it, which reads nothing out, and
     /// the rest. `None` unless the boundary lies strictly inside a prompt chunk.
     #[must_use]

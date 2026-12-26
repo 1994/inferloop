@@ -4,6 +4,7 @@ use super::profiling;
 use super::profiling::{CaptureDisposition, CaptureOutcome, ExecutionPhase};
 use super::prompt_cut::{CutTasks, PassedBoundary, PassedDraft};
 use super::sample_rows;
+use super::state;
 pub(super) use super::{
     CachedMedia, CudaExecutor, ModelOutput, Sequence, SlotLease, Speculation, is_compact_readout,
     prefix,
@@ -46,6 +47,45 @@ const POOL_CAPTURE_ATTEMPTS: usize = 5;
 const MIN_BURST_PROMPTS: usize = 2;
 /// A rung replays every row: at most this many segments per prompt still beats the worker.
 const MAX_SEGMENTS_PER_PROMPT: usize = 4;
+
+/// Minimum `physical_available()` bytes to preserve after prefix publication so snapshots
+/// neither consume driver headroom nor exceed `--gpu-memory-utilization`.
+fn prefix_pressure_floor_for(
+    loaded: &LoadedModel,
+    scratch: u64,
+    step_snapshot_bytes: u64,
+) -> Result<u64> {
+    let headroom_floor = scratch.saturating_add(step_snapshot_bytes);
+    let Some(limit) = loaded.memory_budget() else {
+        return Ok(headroom_floor);
+    };
+    let (_, total) = loaded.device().memory_info()?;
+    let headroom = loaded.profile().device_headroom_bytes();
+    let budget_reserve = total.saturating_sub(limit).saturating_sub(headroom);
+    Ok(headroom_floor.max(budget_reserve.saturating_add(scratch)))
+}
+
+/// Whether opportunistic intermediate prefix snapshots should be skipped to avoid thrashing
+/// the device budget on every `PREFIX_GRANULARITY` boundary.
+fn should_skip_intermediate_snapshot_for(
+    loaded: &LoadedModel,
+    private_scratch: bool,
+    task: &ExecutionTask,
+) -> bool {
+    if task.publish_prefix.is_some() {
+        return false;
+    }
+    let Ok(scratch) = loaded.pending_prompt_scratch_bytes(private_scratch) else {
+        return false;
+    };
+    let Ok(floor) = prefix_pressure_floor_for(loaded, scratch, 0) else {
+        return false;
+    };
+    let Ok(avail) = state::physical_available(loaded) else {
+        return false;
+    };
+    avail < floor
+}
 
 /// The prompt rows a just-finished chunk leaves as a reusable prefix, if any.
 ///
@@ -141,7 +181,7 @@ pub(super) fn export_draft_ring(
     covered: usize,
 ) -> DraftRingExport {
     match (&state.draft, draft_model) {
-        (Some(draft), Some(engine)) if !draft.stale && draft.cursor.context == covered => engine
+        (Some(draft), Some(engine)) if draft.ring_covers(covered, engine.ring_capacity()) => engine
             .export_ring(device, &draft.cursor)
             .and_then(|exported| device.drain().map(|()| exported))
             .map_or(DraftRingExport::Skip, DraftRingExport::Captured),
@@ -278,7 +318,7 @@ pub(super) fn slot_prefix(
         };
         let ring = match (&state.draft, draft_model) {
             (Some(_), _) if passed_ring.is_some() => passed_ring,
-            (Some(draft), Some(engine)) if !draft.stale && draft.cursor.context == covered => {
+            (Some(draft), Some(engine)) if draft.ring_covers(covered, engine.ring_capacity()) => {
                 Some(engine.export_ring(device, &draft.cursor)?)
             }
             (Some(_), _) => return Ok(None),
@@ -486,17 +526,126 @@ impl CudaExecutor {
     ///
     /// # Errors
     /// Propagates device memory queries and reclaim failures.
-    fn relieve_prefix_pressure(&mut self, step_snapshot_bytes: u64) -> Result<()> {
+    pub(super) fn relieve_prefix_pressure(&mut self, step_snapshot_bytes: u64) -> Result<()> {
         // Only a step that published snapshots grows them; decode steps skip the device query.
-        if step_snapshot_bytes == 0 || self.prefix.is_empty() {
+        if step_snapshot_bytes == 0 {
             return Ok(());
         }
-        // Scratch already allocated is out of `physical_available`; only the rest is demand.
-        let floor = self
+        self.prefix.prune_orphaned_paged(self.slots.as_ref());
+        if !self.prefix.is_empty() {
+            // Scratch already allocated is out of `physical_available`; only the rest is demand.
+            let scratch = self
+                .loaded
+                .pending_prompt_scratch_bytes(self.slots.is_none())?;
+            let floor = self.prefix_pressure_floor(scratch, step_snapshot_bytes)?;
+            let _ = self.free_prefix_memory(floor)?;
+        }
+        self.enforce_driver_memory_budget()
+    }
+
+    /// Cap the hot-tier unpaged prefix budget to actual unused headroom inside
+    /// `--gpu-memory-utilization` so pool KV and unpaged recurrent/draft state share one static
+    /// partition without double-booking VRAM.
+    ///
+    /// # Errors
+    /// Propagates device memory queries.
+    pub(super) fn sync_prefix_hot_budget(&mut self) -> Result<()> {
+        let Some(limit) = self.loaded.memory_budget() else {
+            return Ok(());
+        };
+        let device = self.loaded.device();
+        let (_, total) = device.memory_info()?;
+        let used = total.saturating_sub(device.allocatable_memory_bytes()?);
+        let scratch = self
             .loaded
-            .pending_prompt_scratch_bytes(true)?
-            .saturating_add(step_snapshot_bytes);
-        self.free_prefix_memory(floor).map(drop)
+            .pending_prompt_scratch_bytes(self.slots.is_none())?;
+        let hot_cap = limit
+            .saturating_sub(used)
+            .saturating_sub(scratch)
+            .min(self.initial_hot_prefix_bytes);
+        self.prefix.set_hot_budget(hot_cap);
+        Ok(())
+    }
+
+    /// Trim cached CUDA pool blocks and drop oldest unpinned GPU prefixes/shells whenever
+    /// driver-visible VRAM (`cuMemGetInfo` / `nvidia-smi`) exceeds `--gpu-memory-utilization`.
+    /// No-op with zero synchronization when usage is already within budget.
+    ///
+    /// # Errors
+    /// Propagates device memory queries and reclaim barriers.
+    pub(super) fn enforce_driver_memory_budget(&mut self) -> Result<()> {
+        let Some(limit) = self.loaded.memory_budget() else {
+            return Ok(());
+        };
+        let (free, total) = self.loaded.device().memory_info()?;
+        if total.saturating_sub(free) <= limit {
+            return Ok(());
+        }
+        self.prefix.prune_orphaned_paged(self.slots.as_ref());
+        loop {
+            let (free, total) = self.loaded.device().memory_info()?;
+            if total.saturating_sub(free) <= limit {
+                return Ok(());
+            }
+            if self.loaded.device().pool_reclaimable_bytes()? > 0 {
+                self.loaded.device().reclaim_barrier()?;
+                let (free, total) = self.loaded.device().memory_info()?;
+                if total.saturating_sub(free) <= limit {
+                    return Ok(());
+                }
+            }
+            let freed_shell = self.slots.is_some() && self.pool.evict();
+            let freed_prefix = !freed_shell && self.prefix.evict_hot_under_pressure();
+            if !freed_shell && !freed_prefix {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Reserve a bounded slice of `funding` for unpaged recurrent/draft prefix snapshots when a
+    /// memory budget is active, keeping the reservation only if it preserves the pool width.
+    fn pool_funding_with_prefix_reserve(
+        &self,
+        capacity: usize,
+        maximum: usize,
+        funding: u64,
+        request_tokens: usize,
+    ) -> u64 {
+        const UNPAGED_PREFIX_RESERVE_MAX: u64 = 512 * 1024 * 1024;
+        const UNPAGED_PREFIX_RESERVE_DIVISOR: u64 = 8;
+        if self.loaded.memory_budget().is_none()
+            || (super::positional_states(self.loaded.graph())
+                && self.loaded.draft_graph().is_none()
+                && !self.drafter.wants_pool())
+        {
+            return funding;
+        }
+        let reserve = (funding / UNPAGED_PREFIX_RESERVE_DIVISOR).min(UNPAGED_PREFIX_RESERVE_MAX);
+        if reserve == 0 || reserve >= funding {
+            return funding;
+        }
+        let Ok(Some(full_plan)) = self.pooled_plan_for(capacity, maximum, funding, request_tokens)
+        else {
+            return funding;
+        };
+        let reduced = funding.saturating_sub(reserve);
+        if let Ok(Some(reserved_plan)) =
+            self.pooled_plan_for(capacity, maximum, reduced, request_tokens)
+            && reserved_plan.quote.width == full_plan.quote.width
+        {
+            return reduced;
+        }
+        funding
+    }
+
+    /// Minimum `physical_available()` bytes to preserve after prefix publication so snapshots
+    /// neither consume driver headroom nor exceed `--gpu-memory-utilization`.
+    pub(super) fn prefix_pressure_floor(
+        &self,
+        scratch: u64,
+        step_snapshot_bytes: u64,
+    ) -> Result<u64> {
+        prefix_pressure_floor_for(&self.loaded, scratch, step_snapshot_bytes)
     }
 
     /// Demote device prefix snapshots to host RAM until `floor` bytes are available. Whether
@@ -505,6 +654,8 @@ impl CudaExecutor {
     /// # Errors
     /// Propagates device memory queries and reclaim failures.
     pub(super) fn free_prefix_memory(&mut self, floor: u64) -> Result<bool> {
+        // First drop orphaned recurrent/draft state whose KV pages were already reclaimed.
+        self.prefix.prune_orphaned_paged(self.slots.as_ref());
         // Snapshots free their memory in stream order, and freed memory counts as available at
         // once. Only temporaries of page gathers are held until those copies ran.
         let device = self.loaded.device();
@@ -517,7 +668,7 @@ impl CudaExecutor {
             if self.physical_available()? >= floor {
                 break;
             }
-            if self.prefix.bytes() == 0 || !self.prefix.evict_hot(device, self.slots.as_mut()) {
+            if self.prefix.bytes() == 0 || !self.prefix.evict_hot_under_pressure() {
                 device.keep_driver_memory(headroom)?;
                 return Ok(false);
             }
@@ -680,10 +831,10 @@ impl CudaExecutor {
         }
     }
 
-    /// Positions one slot can address: the model context. Capacity costs only block-table
-    /// entries; KV pages are leased by actual length, so no request is too long to pool.
+    /// Positions one slot can address, capped by `--max-model-len`. Capacity costs only
+    /// block-table entries; KV pages are leased by actual length, so no request is too long to pool.
     pub(super) const fn slot_capacity(&self) -> usize {
-        self.loaded.model().max_sequence
+        self.loaded.slot_capacity()
     }
 
     /// Capture the decode slot pool at load time so the first concurrent requests batch
@@ -700,7 +851,8 @@ impl CudaExecutor {
                 return;
             }
         };
-        let mut funding = envelope;
+        let mut funding =
+            self.pool_funding_with_prefix_reserve(capacity, maximum, envelope, request_tokens);
         // Capture can materialize driver/graph storage absent from tensor quotes.
         // Retry against a smaller quote, never against a larger serving envelope.
         for attempt in 0..POOL_CAPTURE_ATTEMPTS {
@@ -731,30 +883,12 @@ impl CudaExecutor {
             if let Ok(allocated_bytes) = allocated
                 && allocated_bytes <= envelope
             {
-                profiling::capture_outcome(
-                    self.profile_output(),
-                    &CaptureOutcome {
-                        attempt,
-                        outcome: CaptureDisposition::Accepted,
-                        quoted: quoted_bytes,
-                        allocated: Some(allocated_bytes),
-                        envelope,
-                        next_funding: None,
-                        error: None,
-                    },
+                self.accept_pool_plan(
+                    attempt,
+                    capacity,
+                    &plan,
+                    (allocated_bytes, envelope, funding),
                 );
-                self.memory_bound = plan.memory_bound;
-                self.pool_quote = Some(plan.quote);
-                self.pool_envelope = funding;
-                self.pool_retry = None;
-                self.deferred_pool_plan = None;
-                self.slots_disabled = false;
-                self.pool_failure_reason = None;
-                self.log_pool_memory();
-                tracing::info!(target: "infer::executor",
-                    width = self.slots.as_ref().map_or(0, SlotPool::width),
-                    capacity, quoted_bytes, allocated_bytes, envelope_bytes = envelope,
-                    "CUDA slot pool captured within serving envelope");
                 return;
             }
             let Some((allocated_bytes, next_funding)) =
@@ -773,6 +907,44 @@ impl CudaExecutor {
         }
         self.pool_envelope = self.pool_envelope.min(envelope);
         self.slots_disabled = true;
+    }
+
+    /// Publish an accepted slot pool plan and clamp hot prefix budget to remaining headroom.
+    fn accept_pool_plan(
+        &mut self,
+        attempt: usize,
+        capacity: usize,
+        plan: &PoolPlan,
+        (allocated_bytes, envelope, funding): (u64, u64, u64),
+    ) {
+        let quoted_bytes = plan.quote.total_bytes;
+        profiling::capture_outcome(
+            self.profile_output(),
+            &CaptureOutcome {
+                attempt,
+                outcome: CaptureDisposition::Accepted,
+                quoted: quoted_bytes,
+                allocated: Some(allocated_bytes),
+                envelope,
+                next_funding: None,
+                error: None,
+            },
+        );
+        self.memory_bound = plan.memory_bound;
+        self.pool_quote = Some(plan.quote);
+        self.pool_envelope = funding;
+        self.pool_retry = None;
+        self.deferred_pool_plan = None;
+        self.slots_disabled = false;
+        self.pool_failure_reason = None;
+        if let Err(error) = self.sync_prefix_hot_budget() {
+            tracing::warn!(target: "infer::executor", %error, "prefix hot budget sync after pool capture failed");
+        }
+        self.log_pool_memory();
+        tracing::info!(target: "infer::executor",
+            width = self.slots.as_ref().map_or(0, SlotPool::width),
+            capacity, quoted_bytes, allocated_bytes, envelope_bytes = envelope,
+            "CUDA slot pool captured within serving envelope");
     }
 
     /// Record and report why no slot pool was quoted at this attempt.
@@ -1193,7 +1365,8 @@ impl CudaExecutor {
             state.program.note_burst(lane.position + lane.tokens.len());
             task.tokens.commit(&mut state.history)?;
             let output = state.output(task.tokens.readout(), None, logits);
-            if let Some(covered) = reusable_prefix(state, task, inside)
+            if !should_skip_intermediate_snapshot_for(&self.loaded, self.slots.is_none(), task)
+                && let Some(covered) = reusable_prefix(state, task, inside)
                 && let Some(snapshot) = slot_prefix(
                     self.loaded.device(),
                     &self.loaded,
@@ -1501,41 +1674,48 @@ impl CudaExecutor {
             || passed
                 .as_ref()
                 .is_some_and(|passed| task.publish_prefix == Some(passed.covered));
-        let snapshot = match (reusable_prefix(state, task, inside), state.home) {
-            (Some(covered), Some(slot)) => slot_prefix(
-                self.loaded.device(),
-                &self.loaded,
-                (
-                    self.slots.as_mut(),
-                    self.drafter.pool(),
+        let skip_snapshot =
+            should_skip_intermediate_snapshot_for(&self.loaded, self.slots.is_none(), task);
+        let snapshot = if skip_snapshot {
+            None
+        } else {
+            match (reusable_prefix(state, task, inside), state.home) {
+                (Some(covered), Some(slot)) => slot_prefix(
+                    self.loaded.device(),
+                    &self.loaded,
+                    (
+                        self.slots.as_mut(),
+                        self.drafter.pool(),
+                        self.drafter.model_ref(),
+                    ),
+                    state,
+                    (slot, covered, SnapshotPositions::chunk(state, covered)),
+                    passed.filter(|passed| passed.covered == covered),
+                )?,
+                (Some(covered), None) => match export_draft_ring(
+                    self.loaded.device(),
                     self.drafter.model_ref(),
-                ),
-                state,
-                (slot, covered, SnapshotPositions::chunk(state, covered)),
-                passed.filter(|passed| passed.covered == covered),
-            )?,
-            (Some(covered), None) => match export_draft_ring(
-                self.loaded.device(),
-                self.drafter.model_ref(),
-                state,
-                covered,
-            ) {
-                DraftRingExport::None => {
-                    cacheable_prefix(self.loaded.device(), &self.loaded, state, covered, None).await
-                }
-                DraftRingExport::Captured(ring) => {
-                    cacheable_prefix(
-                        self.loaded.device(),
-                        &self.loaded,
-                        state,
-                        covered,
-                        Some(ring),
-                    )
-                    .await
-                }
-                DraftRingExport::Skip => None,
-            },
-            (None, _) => None,
+                    state,
+                    covered,
+                ) {
+                    DraftRingExport::None => {
+                        cacheable_prefix(self.loaded.device(), &self.loaded, state, covered, None)
+                            .await
+                    }
+                    DraftRingExport::Captured(ring) => {
+                        cacheable_prefix(
+                            self.loaded.device(),
+                            &self.loaded,
+                            state,
+                            covered,
+                            Some(ring),
+                        )
+                        .await
+                    }
+                    DraftRingExport::Skip => None,
+                },
+                (None, _) => None,
+            }
         };
         if let Some(snapshot) = snapshot {
             snapshots.push(PendingSnapshot {
@@ -2328,7 +2508,8 @@ impl Sequence {
         // Only a slot snapshot takes the state a passed boundary left ([`slot_prefix`]).
         let primes = speculate && self.home.is_some() && self.readout != OutputReadout::Full;
         let publish = task.publish_prefix.filter(|_| ingest || primes);
-        let total_end = self.history.len() + tokens.len();
+        let chunk_total_end = self.history.len() + tokens.len();
+        let prompt_end = task.tokens.prompt_end(chunk_total_end);
         while offset < tokens.len() {
             let count = self.chunk_len(tokens.len() - offset);
             let position = self.history.len() + offset;
@@ -2342,7 +2523,7 @@ impl Sequence {
             let read_logits = last && readout != OutputReadout::None;
             let device_prime = speculate && self.primes_on_device(count);
             let read_hidden = self.readout == OutputReadout::Full || (speculate && !device_prime);
-            let boundary = self.boundary_rows(publish, (position, count), total_end);
+            let boundary = self.boundary_rows(publish, (position, count), chunk_total_end);
             let chunk = &tokens[offset..offset + count];
             let results = if count > 1 || ingest {
                 let outputs = (read_logits, read_hidden);
@@ -2379,7 +2560,7 @@ impl Sequence {
                     (position, count),
                     (
                         boundary,
-                        draft_window_end(publish, position + count, total_end),
+                        draft_window_end(publish, position + count, prompt_end),
                     ),
                 )
                 .await?;
@@ -2479,8 +2660,9 @@ impl Sequence {
                 .program
                 .boundary_states(count)
                 .cloned()
-                .zip(self.draft.as_ref().filter(|draft| !draft.stale))
+                .zip(self.draft.as_ref())
                 .zip(engine.as_deref())
+                .filter(|((_, draft), engine)| draft.ring_covers(covered, engine.ring_capacity()))
                 // A ring that cannot be copied only costs the snapshot.
                 .and_then(|((states, draft), engine)| {
                     let ring = engine.export_ring(device, &draft.cursor).ok()?;
@@ -2524,6 +2706,9 @@ impl Sequence {
         };
         let ingest_from = end.saturating_sub(engine.ring_capacity());
         let skip = draft_ingest_skip(position, rows.end, ingest_from).max(rows.start);
+        if skip > rows.start {
+            draft.ring_start = draft.ring_start.max(position + skip);
+        }
         if skip == rows.end {
             draft.cursor.context = position + rows.end;
             return Ok(());

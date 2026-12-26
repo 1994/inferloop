@@ -24,6 +24,7 @@ using namespace proj_ops;
 }  // namespace
 
 #include "fp8_gemv.cuh"
+#include "fp8_block_rows.cuh"
 #include "fp8_mma_tiles.cuh"
 #include "fp8_mma_loops.cuh"
 #include "fp8_mma_entries.cuh"

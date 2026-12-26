@@ -556,6 +556,42 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
     pub fn evict_oldest(&mut self) -> Option<V> {
         self.evict_oldest_snapshot().map(|snapshot| snapshot.value)
     }
+    /// Shrink or grow the byte budget, evicting oldest unpinned entries until usage fits.
+    pub fn set_budget(&mut self, budget: u64) -> Vec<V> {
+        self.budget = budget;
+        let mut evicted = Vec::new();
+        while self.bytes > self.budget {
+            let Some(victim) = self.evict_oldest_retired() else {
+                break;
+            };
+            evicted.push(victim.snapshot.value);
+        }
+        evicted
+    }
+    /// Drop every entry for which `keep(tokens, value)` returns `false`, updating byte and token
+    /// accounting, and return the token sequences of the removed entries.
+    pub fn retain_entries(&mut self, mut keep: impl FnMut(&[u32], &V) -> bool) -> Vec<Vec<u32>> {
+        let drop_keys: Vec<(Fingerprint, u64)> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| !keep(&entry.tokens, &entry.value))
+            .map(|(key, entry)| (*key, entry.touched))
+            .collect();
+        let mut removed = Vec::with_capacity(drop_keys.len());
+        for (key, touched) in drop_keys {
+            self.lru.remove(PrefixId(key), touched);
+            if let Some(entry) = self.entries.remove(&key) {
+                self.bytes -= entry.bytes;
+                self.cached_tokens -= entry.tokens.len();
+                self.evictions = self.evictions.saturating_add(1);
+                removed.push(entry.tokens);
+            }
+        }
+        if self.entries.is_empty() {
+            self.minimum_tokens_hint = usize::MAX;
+        }
+        removed
+    }
     /// # Errors
     /// Returns an invalid-input error for empty or partial token blocks, or an invariant error if eviction metadata is inconsistent.
     pub fn insert(&mut self, tokens: Vec<u32>, value: V, bytes: u64) -> Result<Vec<V>> {

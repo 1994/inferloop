@@ -696,6 +696,11 @@ pub trait Projection: Send + Sync {
     ///
     /// # Errors
     /// Fails when a buffer disagrees with the plan, the weight is not FP8, or the backend has no
+    /// Variant of [`Self::gemm_fp8_mma`] that skips M-tiles at or past GPU-resident
+    /// `active_rows[1]` when supported.
+    ///
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, the weight is not FP8, or the backend has no
     /// MMA prompt kernel.
     fn gemm_fp8_mma_active(
         &self,
@@ -708,6 +713,25 @@ pub trait Projection: Send + Sync {
     ) -> Result<()> {
         let _ = active_rows;
         self.gemm_fp8_mma(recording, plan, out, codes, weight, block)
+    }
+
+    /// Register-direct small-batch (`2 <= rows <= 16`) block-128 FP8 MMA projection with optional
+    /// deterministic last-block Split-K using `scratch` (trailing 2048 elements as counters).
+    /// Returns `false` and records nothing when geometry or alignment does not qualify.
+    ///
+    /// # Errors
+    /// Fails on mismatched buffer extents or rejected CUDA launches.
+    fn gemm_fp8_blk128_rows(
+        &self,
+        recording: &Recording<'_>,
+        plan: &GemmPlan,
+        out: Buffer<'_, f32>,
+        codes: (Buffer<'_, Fp8>, Buffer<'_, f32>),
+        weight: WeightRef<'_>,
+        scratch: Option<Buffer<'_, f32>>,
+    ) -> Result<bool> {
+        let _ = (recording, plan, out, codes, weight, scratch);
+        Ok(false)
     }
 
     /// Two aligned block-128 FP8 MMA projections sharing `(codes, scales)` in one launch.

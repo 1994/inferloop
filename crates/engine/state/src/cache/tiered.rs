@@ -347,6 +347,41 @@ impl<Hot, Cold, M: PrefixPolicy> TieredPrefixCache<Hot, Cold, M> {
         }
     }
 
+    /// Adjust the hot-tier byte budget and drop oldest unpinned entries exceeding it.
+    pub fn set_hot_budget(&mut self, budget: u64) {
+        let _ = self.hot.set_budget(budget);
+    }
+
+    /// Remove every hot-tier entry for which `keep(tokens, hot)` returns `false`, clearing any
+    /// matching follower-attach pins, and return the number of removed entries.
+    pub fn prune_hot_where(&mut self, keep: impl FnMut(&[u32], &Hot) -> bool) -> usize {
+        let removed = self.hot.retain_entries(keep);
+        if !removed.is_empty() {
+            self.coalesce_pins
+                .retain(|pinned| !removed.iter().any(|gone| gone == pinned));
+        }
+        removed.len()
+    }
+
+    /// Drop one hot-tier snapshot directly without invoking any demoter, avoiding temporary
+    /// allocations or host transfers under memory pressure.
+    ///
+    /// Unpinned entries go first; when only follower-attach pinned entries remain, the oldest
+    /// attach pin is released and dropped.
+    pub fn drop_oldest_hot(&mut self) -> bool {
+        let victim = loop {
+            if let Some(victim) = self.hot.evict_oldest_retired() {
+                break victim;
+            }
+            let Some(oldest) = self.coalesce_pins.pop_front() else {
+                return false;
+            };
+            self.hot.unpin(&oldest);
+        };
+        drop(victim);
+        true
+    }
+
     /// Reclaim one hot-tier snapshot and demote it into the cold tier if supported.
     /// Returns `Ok(true)` when a hot entry was reclaimed.
     ///
