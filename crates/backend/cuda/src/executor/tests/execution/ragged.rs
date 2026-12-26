@@ -1,7 +1,7 @@
 //! End-to-end GPU test for unified ragged batch execution inside `CudaExecutor`.
 use super::super::super::execution::*;
 use crate::AttentionProfile;
-use crate::constants::MAX_POOL_SLOTS;
+use crate::constants::{KV_BLOCK_TOKENS, MAX_POOL_SLOTS};
 use crate::device::ColdPath;
 use crate::device::{CudaDevice, asynchronous::block_on};
 use crate::loading::{LoadOptions, LoadedModel};
@@ -222,5 +222,48 @@ fn executor_ragged_mixed_prefill_and_decode_matches_serial() -> Result<()> {
     for i in 0..2 {
         backend.release_state(state(i)?)?;
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "cuda-model: requires CUDA device and INFER_TEST_MODEL"]
+fn a_finished_media_prompt_offers_prefixes_after_its_last_item() -> Result<()> {
+    let mut backend = fixture()?;
+    let tokens = TokenBuffer::from(prompt(0, 2 * KV_BLOCK_TOKENS));
+    let id = state(0)?;
+    backend.reserve_state_for(id, 256, OutputReadout::Logits)?;
+    let mut task = prefill_task(id, &tokens, false)?;
+    run(&mut backend, from_ref(&task))?;
+    let sequence = backend
+        .states
+        .get_mut(&id)
+        .ok_or_else(|| Error::invariant("missing sequence"))?;
+
+    task.publish_prefix = Some(KV_BLOCK_TOKENS);
+    assert_eq!(
+        reusable_prefix(sequence, &task, true),
+        Some(KV_BLOCK_TOKENS)
+    );
+    assert!(!sequence.holds_media());
+
+    // An item of 20 rows that spans 6 positions, then text.
+    let (items_end, item_positions) = (20, 6);
+    let next_rotary = tokens.len() - items_end + item_positions;
+    sequence.anchor_rotary(items_end, tokens.len(), next_rotary)?;
+    assert!(sequence.holds_media());
+    assert_eq!(
+        reusable_prefix(sequence, &task, true),
+        Some(KV_BLOCK_TOKENS)
+    );
+    assert_eq!(
+        sequence.rotary_at(KV_BLOCK_TOKENS),
+        KV_BLOCK_TOKENS - items_end + item_positions
+    );
+    assert_eq!(sequence.rotary_at(tokens.len()), next_rotary);
+
+    // The boundary falls inside the item.
+    sequence.anchor_rotary(KV_BLOCK_TOKENS + 1, tokens.len(), next_rotary)?;
+    assert_eq!(reusable_prefix(sequence, &task, true), None);
+    backend.release_state(id)?;
     Ok(())
 }

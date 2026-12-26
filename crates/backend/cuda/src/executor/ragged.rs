@@ -170,6 +170,15 @@ impl CudaExecutor {
         Ok(Some((config, program, remaining)))
     }
 
+    /// Hand a dropped capture's memory back to the driver, which the pool's own budget check
+    /// queries next; false when the device cannot be synchronized.
+    fn reclaim_capture(&self) -> bool {
+        self.loaded
+            .device()
+            .reclaim_barrier(ColdPath::legacy_step_boundary())
+            .is_ok()
+    }
+
     fn within_envelope(&self, baseline: u64, envelope: u64) -> bool {
         self.allocatable()
             .is_ok_and(|free| baseline.saturating_sub(free) <= envelope)
@@ -191,13 +200,7 @@ impl CudaExecutor {
         }
         let next_cap = config.buckets.last().copied().unwrap_or(0) / 2;
         drop(program);
-        if self
-            .loaded
-            .device()
-            .reclaim_barrier(ColdPath::legacy_step_boundary())
-            .is_err()
-            || next_cap < RAGGED_BUCKETS[0]
-        {
+        if !self.reclaim_capture() || next_cap < RAGGED_BUCKETS[0] {
             return Ok(None);
         }
         let Some((retry_cfg, retry_prog, retry_rem)) =
@@ -225,15 +228,17 @@ impl CudaExecutor {
         else {
             return;
         };
-        let (config, program, remaining) = match self
+        let captured = self
             .capture_ragged_with_retry(pool, baseline, envelope)
-        {
-            Ok(Some(captured)) => captured,
-            Ok(None) => return,
-            Err(error) => {
+            .unwrap_or_else(|error| {
                 tracing::info!(target: "infer::executor", %error, "unified ragged graph capture unavailable");
-                return;
+                None
+            });
+        let Some((config, program, remaining)) = captured else {
+            if !self.reclaim_capture() {
+                tracing::warn!(target: "infer::executor", "declined ragged capture not reclaimed");
             }
+            return;
         };
         tracing::info!(
             target: "infer::executor",
@@ -262,7 +267,7 @@ impl CudaExecutor {
             || state.poisoned
             || state.speculation.is_some()
             || state.draft.is_some()
-            || state.media_prompt_len != 0
+            || state.holds_media()
             || !is_compact_readout(state.readout)
             || task.tokens.readout() == OutputReadout::Full
         {
@@ -297,7 +302,7 @@ impl CudaExecutor {
         if state.poisoned
             || state.speculation.is_some()
             || state.draft.is_some()
-            || state.media_prompt_len != 0
+            || state.holds_media()
         {
             return None;
         }

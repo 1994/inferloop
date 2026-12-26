@@ -100,7 +100,10 @@ pub(super) fn reusable_prefix(
         _ if end.is_multiple_of(prefix::PREFIX_GRANULARITY) => end,
         _ => return None,
     };
-    (covered > 0 && covered <= state.capacity && covered.is_multiple_of(KV_BLOCK_TOKENS))
+    // Rotary positions up to the last media item are not kept once the prompt finished, so
+    // nothing could resume there.
+    let resumable = covered > 0 && covered >= state.media_prompt_len;
+    (resumable && covered <= state.capacity && covered.is_multiple_of(KV_BLOCK_TOKENS))
         .then_some(covered)
 }
 
@@ -1325,7 +1328,7 @@ impl CudaExecutor {
             && !state.poisoned
             && state.speculation.is_none()
             && state.draft.is_none()
-            && state.media_prompt_len == 0
+            && !state.holds_media()
             && is_compact_readout(state.readout)
             && task.tokens.readout() != OutputReadout::Full
             && (1..=SEGMENT_ROWS).contains(&count))
@@ -3082,8 +3085,9 @@ impl Sequence {
             offset += count;
         }
         if self.history.len() + tokens.len() == prompt_len {
-            self.rotary_base = media.layout.next_rotary;
-            self.media_prompt_len = prompt_len;
+            let next_rotary = media.layout.next_rotary;
+            let items_end = plan.items().iter().map(|item| item.span.end).max();
+            self.anchor_rotary(items_end.unwrap_or(prompt_len), prompt_len, next_rotary)?;
             self.media = None;
         }
         // A media sequence's history holds the prompt's identity keys, so its snapshots never
@@ -3254,6 +3258,29 @@ impl Sequence {
                 .await
                 .map(|row| vec![row])
         }
+    }
+
+    /// Whether this sequence has media rows, or positions shifted by them. Its rotary position
+    /// then differs from its KV position, and shared text graphs know only one of the two.
+    pub(super) const fn holds_media(&self) -> bool {
+        self.media.is_some() || self.media_prompt_len != 0
+    }
+
+    /// Keep the rotary position of the first token after the last media item, given the one after
+    /// the prompt. Text advances one position a token, so it yields every later position, those
+    /// inside the prompt's text tail included.
+    pub(super) fn anchor_rotary(
+        &mut self,
+        items_end: usize,
+        prompt_len: usize,
+        next_rotary: usize,
+    ) -> Result<()> {
+        self.rotary_base = prompt_len
+            .checked_sub(items_end)
+            .and_then(|tail| next_rotary.checked_sub(tail))
+            .ok_or_else(|| Error::invariant("media rotary positions end inside the prompt"))?;
+        self.media_prompt_len = items_end;
+        Ok(())
     }
 
     pub(super) const fn rotary_at(&self, position: usize) -> usize {
