@@ -1,4 +1,5 @@
 use super::super::state::private_funding;
+use crate::device::ColdPath;
 use crate::kernel_source::runtime::Allocation;
 use infer_core::ErrorCode;
 use infer_model_providers::default_registry;
@@ -78,7 +79,9 @@ fn repeated_media_reservations_do_not_accumulate_transient_bytes() -> infer_core
             "image",
         )],
     )?;
-    let budget = loaded.device().allocatable_memory_bytes()?;
+    let budget = loaded
+        .device()
+        .allocatable_memory_bytes(ColdPath::for_test())?;
     let mut executor = CudaExecutor::new_bounded(loaded, budget, 2)?;
     let initial = executor
         .state_reservation_bytes_for_media(128, OutputReadout::Logits, &plan)?
@@ -143,7 +146,7 @@ fn quotes_do_not_recapture_a_retired_pool_and_reservation_restores_it() -> infer
     )?;
     let budget = loaded
         .device()
-        .allocatable_memory_bytes()?
+        .allocatable_memory_bytes(ColdPath::for_test())?
         .saturating_sub(loaded.device().profile()?.device_headroom_bytes())
         .saturating_sub(loaded.shared_scratch_bytes()?);
     let mut backend = CudaExecutor::new(loaded, budget, CB_DECODE_SLOTS)?;

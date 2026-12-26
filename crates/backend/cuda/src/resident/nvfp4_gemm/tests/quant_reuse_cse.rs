@@ -2,6 +2,7 @@
 //! No observer kernels enter either arm; snapshots and input updates stay outside replay.
 use super::super::{QuantPairPlan, Workspace, record_certified};
 use crate::buffers::{Operand, buffer, tensor_rows};
+use crate::device::ColdPath;
 use crate::device::device_error;
 use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
@@ -796,7 +797,7 @@ fn run(performance: bool) -> TestResult {
         for case in &mut cases {
             let _values = case.update_input(&device, "ordinary")?;
         }
-        device.reclaim_barrier()?;
+        device.reclaim_barrier(ColdPath::for_test())?;
         await_cost_idle()?;
         for round in 0..3 {
             for clear_l2 in [true, false] {

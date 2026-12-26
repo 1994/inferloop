@@ -9,7 +9,7 @@ pub mod stem;
 mod vision;
 
 use crate::device::cublaslt::{gemm_bf16, gemm_bf16_out};
-use crate::device::{CudaDevice, PinnedUpload, Readbacks, device_error};
+use crate::device::{ColdPath, CudaDevice, PinnedUpload, Readbacks, device_error};
 use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::loading::floats;
 use crate::tuning::encoder::{EncoderKernelPlan, Shape};
@@ -650,7 +650,7 @@ impl EncoderRunner {
         };
         self.ensure_workspace(1, 1, 1, 1)?;
         self.enqueue_forward(&[], &packed, 1, 1, 1)?;
-        self.device.runtime().synchronize().map_err(device_error)?;
+        self.device.sync_stream(ColdPath::loading())?;
         Ok(())
     }
 

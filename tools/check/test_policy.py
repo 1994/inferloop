@@ -440,5 +440,54 @@ class DeviceConformanceTest(unittest.TestCase):
         policy.check_device_conformance()
 
 
+class ColdPathTest(unittest.TestCase):
+    def build(self, files: dict[str, str]) -> Path:
+        root = Path(tempfile.mkdtemp())
+        for rel, body in files.items():
+            target = root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(body)
+        return root
+
+    def test_forging_cold_path_in_step_code_fails(self):
+        root = self.build(
+            {
+                "crates/backend/cuda/src/executor/execution.rs": (
+                    "fn step(d: &CudaDevice) { let _ = d.memory_info(ColdPath::loading()); }\n"
+                )
+            }
+        )
+        with self.assertRaises(SystemExit) as raised:
+            policy.check_cold_path(root, {})
+        self.assertIn("ColdPath::loading()", str(raised.exception))
+
+    def test_runtime_bypass_fails_outside_device_owners(self):
+        root = self.build(
+            {
+                "crates/backend/cuda/src/executor/execution.rs": (
+                    "fn step(d: &CudaDevice) { let _ = d.runtime().synchronize(); }\n"
+                )
+            }
+        )
+        with self.assertRaises(SystemExit) as raised:
+            policy.check_cold_path(root, {})
+        self.assertIn("bypassing via runtime", str(raised.exception))
+
+    def test_legacy_ratchet_rejects_growth_and_stale_entries(self):
+        rel = "crates/backend/cuda/src/executor/execution.rs"
+        root = self.build(
+            {rel: "fn step(d: &CudaDevice) { let _ = d.drain(ColdPath::legacy_step_boundary()); }\n"}
+        )
+        with self.assertRaises(SystemExit):
+            policy.check_cold_path(root, {})
+        with self.assertRaises(SystemExit) as stale:
+            policy.check_cold_path(root, {rel: 2})
+        self.assertIn("shrink or remove", str(stale.exception))
+        policy.check_cold_path(root, {rel: 1})
+
+    def test_the_tree_respects_cold_path_budget(self):
+        policy.check_cold_path()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,7 @@ use std::error::Error as StdError;
 #[cfg(cuda_backend)]
 mod profile {
     use cuda_core::Device;
+    use infer_backend_cuda::device::ColdPath;
     use infer_backend_cuda::tuning::{kernel_identity_dir_from, table_path_from};
     use infer_backend_cuda::{
         device::CudaDevice,
@@ -42,7 +43,7 @@ mod profile {
     }
 
     fn sample(query: &CudaDevice, core: &Arc<Device>) -> Result<Counters, Failure> {
-        let (driver_free, total) = query.memory_info()?;
+        let (driver_free, total) = query.memory_info(ColdPath::diagnostics())?;
         let stats = core.default_mem_pool()?.mem_stats()?;
         let pool_reusable = stats.reserved_current.saturating_sub(stats.used_current);
         Ok(Counters {
@@ -61,7 +62,7 @@ mod profile {
         let mut previous = None;
         let mut stable = 0;
         for index in 0..20 {
-            query.synchronize()?;
+            query.synchronize(ColdPath::diagnostics())?;
             let current = sample(query, core)?;
             emit(&format!("{stage}-{index}"), current);
             let identity = (current.pool_reserved, current.pool_used);

@@ -1,6 +1,7 @@
 use crate::AttentionProfile;
 use crate::constants::MTP_KV_OFFSET;
 use crate::constants::{KV_BLOCK_TOKENS, MAX_POOL_SLOTS};
+use crate::device::ColdPath;
 use crate::device::{CudaDevice, asynchronous::block_on};
 use crate::executor::CudaExecutor;
 use crate::executor::SlotPool;
@@ -35,7 +36,7 @@ fn fixture() -> Result<CudaExecutor> {
     )?;
     let budget = loaded
         .device()
-        .allocatable_memory_bytes()?
+        .allocatable_memory_bytes(ColdPath::for_test())?
         .saturating_sub(loaded.device().profile()?.device_headroom_bytes())
         .saturating_sub(loaded.shared_scratch_bytes()?);
     CudaExecutor::new_automatic(loaded, budget, MAX_POOL_SLOTS)
@@ -403,7 +404,7 @@ fn draft_rows(backend: &CudaExecutor, slot: usize, rows: usize) -> Result<Vec<Ve
     };
     let device = backend.loaded.device();
     let (_, caches) = pool.export(slot, rows, None, device)?;
-    device.drain()?;
+    device.drain(ColdPath::for_test())?;
     let mut bits = Vec::new();
     for cache in caches.values() {
         let NarrowState::Fp8(kv) = cache else {
@@ -450,7 +451,7 @@ fn cold_dflash2_keeps_its_draft_timeline() -> Result<()> {
     )?;
     let budget = loaded
         .device()
-        .allocatable_memory_bytes()?
+        .allocatable_memory_bytes(ColdPath::for_test())?
         .saturating_sub(loaded.device().profile()?.device_headroom_bytes())
         .saturating_sub(loaded.shared_scratch_bytes()?);
     let mut backend = CudaExecutor::new_bounded(loaded, budget, 1)?;
@@ -522,7 +523,7 @@ fn a_pooled_draft_reports_bounds_its_selected_width_satisfies() -> Result<()> {
     )?;
     let budget = loaded
         .device()
-        .allocatable_memory_bytes()?
+        .allocatable_memory_bytes(ColdPath::for_test())?
         .saturating_sub(loaded.device().profile()?.device_headroom_bytes())
         .saturating_sub(loaded.shared_scratch_bytes()?);
     let backend = CudaExecutor::with_roofline(loaded, budget, POOLED_DRAFT_STATES, Some(1))?;
@@ -570,7 +571,7 @@ fn a_model_context_off_a_power_of_two_funds_a_pool() -> Result<()> {
     )?;
     let budget = loaded
         .device()
-        .allocatable_memory_bytes()?
+        .allocatable_memory_bytes(ColdPath::for_test())?
         .saturating_sub(loaded.device().profile()?.device_headroom_bytes())
         .saturating_sub(loaded.shared_scratch_bytes()?);
     let mut backend = CudaExecutor::new_automatic(loaded, budget, MAX_POOL_SLOTS)?;

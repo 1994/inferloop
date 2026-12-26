@@ -6,7 +6,7 @@
 //! the device stream and read nothing from this scratch after their own replay, so one
 //! allocation per prompt width serves every admitted sequence instead of one per sequence.
 use crate::constants::PREFILL_SPLIT_K;
-use crate::device::CudaDevice;
+use crate::device::{ColdPath, CudaDevice};
 use crate::kernel_source::runtime::Allocation;
 use crate::resident::ActivationArena;
 use crate::resident::batch::take_readout;
@@ -180,7 +180,7 @@ impl Registry {
     /// # Errors
     /// Reports a poisoned registry or failure to synchronize deferred device work.
     pub(crate) fn reclaim_unused(&self, device: &CudaDevice) -> Result<usize> {
-        device.reclaim_barrier()?;
+        device.reclaim_barrier(ColdPath::legacy_step_boundary())?;
         let mut entries = self
             .0
             .lock()
@@ -190,7 +190,7 @@ impl Registry {
         let released = before - entries.len();
         drop(entries);
         if released != 0 {
-            device.reclaim_barrier()?;
+            device.reclaim_barrier(ColdPath::legacy_step_boundary())?;
         }
         Ok(released)
     }

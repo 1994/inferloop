@@ -1,4 +1,5 @@
 use super::super::*;
+use crate::device::ColdPath;
 use crate::device::{CudaDevice, asynchronous::block_on, queue_test_gate};
 use crate::executor::CudaTicket;
 use crate::loading::LoadOptions;
@@ -68,7 +69,9 @@ pub(super) fn unreserved_fixture(
         depth,
         "selected fixture must contain the requested MTP head"
     );
-    let budget = loaded.device().allocatable_memory_bytes()?;
+    let budget = loaded
+        .device()
+        .allocatable_memory_bytes(ColdPath::for_test())?;
     let backend = CudaBackend::new(loaded, budget, sequences)?;
     let program = backend.compile(ProgramId::ONE)?;
     let states = (0..sequences)

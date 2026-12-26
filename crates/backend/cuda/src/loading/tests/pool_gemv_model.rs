@@ -1,5 +1,6 @@
 use super::super::{LoadOptions, LoadedModel};
 use super::support::{agreement, differences, seed_prefix, state_census_slot};
+use crate::device::ColdPath;
 use crate::{
     device::CudaDevice,
     resident::{DeviceProgram, pool_gemv, slot_batch::SlotPool},
@@ -165,7 +166,7 @@ fn checkpoint_pool_gemv_private_model_bits() -> Result<()> {
         let mut case = make_case(&loaded, &prefix, slots)?;
         replay(&loaded, &mut case, slots)?;
         drop(case);
-        loaded.device().reclaim_barrier()?;
+        loaded.device().reclaim_barrier(ColdPath::for_test())?;
     }
     Ok(())
 }

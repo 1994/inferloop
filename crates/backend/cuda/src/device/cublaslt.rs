@@ -12,8 +12,8 @@ use super::toolkit_paths::{LibraryProbeStatus, open_toolkit_library};
 use super::vendor_fp8;
 use super::vendor_fp8::dense_bf16::Choices;
 use crate::buffers::buffer as tensor_buffer;
-use crate::device::CudaDevice;
 use crate::device::device_error;
+use crate::device::{ColdPath, CudaDevice};
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::bf16;
 use crate::kernel_source::runtime::{DType, Element};
@@ -576,7 +576,7 @@ impl Support {
             launch_default(context, &product, out_datatype, accumulate)?;
         }
         self.device
-            .reclaim_barrier()
+            .reclaim_barrier(ColdPath::tuning())
             .map_err(|error| device_error(error.to_string()))?;
         // Weights the cache holds gain a few microseconds at most, not worth the load time.
         let weight_bytes = n.saturating_mul(k).saturating_mul(size_of::<bf16>());

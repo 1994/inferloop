@@ -1,5 +1,6 @@
 //! Library FP4 projections checked against an independent F64 reference.
 use super::{Gemm, Product, ProductType, Support, tiled_bytes};
+use crate::device::ColdPath;
 use crate::device::{CudaDevice, vendor_fp8};
 use crate::kernel_source::runtime::{bf16, f4e2m1fnx2, f8e4m3fn};
 use crate::mlp::{Matrix, ProjectionWeight};
@@ -114,7 +115,7 @@ fn check(device: &CudaDevice, extents: [usize; 3], kind: ProductType) -> TestRes
     for _ in 0..2 {
         device.tile().submit(&graph)?;
     }
-    device.synchronize()?;
+    device.synchronize(ColdPath::for_test())?;
     let (got, tolerance): (Vec<f64>, f64) = match kind {
         ProductType::F32 => (
             device

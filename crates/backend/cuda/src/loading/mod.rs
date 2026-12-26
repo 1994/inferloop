@@ -3,6 +3,7 @@ use crate::attention_profile::precise_prefix_positions;
 use crate::constants::EXTRA_WIDE_PREFILL_LANES;
 use crate::constants::WIDER_PREFILL_LANES;
 use crate::constants::WIDEST_PREFILL_LANES;
+use crate::device::ColdPath;
 use crate::resident::prefill_burst::{self, PromptBurst};
 use crate::resident::ragged_program::{
     RaggedAttentionInfo, RaggedConfig, RaggedProgram, RaggedStateBinding, check_eligible,
@@ -619,7 +620,7 @@ impl LoadedModel {
         if automatic_prefill {
             options.prefill_width = PREFILL_LANES;
         }
-        let free_before_load = device.allocatable_memory_bytes()?;
+        let free_before_load = device.allocatable_memory_bytes(ColdPath::loading())?;
         let driver_memory_ceiling = driver_memory_ceiling(&device, options.memory_budget)?;
         let (mut weights, mut draft, tuning) =
             bindings::load(&device, &profile, &mut package, &options, &padding)?;
@@ -649,7 +650,7 @@ impl LoadedModel {
             PleBudget {
                 memory_budget: options.memory_budget,
                 backbone_used_bytes: free_before_load
-                    .saturating_sub(device.allocatable_memory_bytes()?),
+                    .saturating_sub(device.allocatable_memory_bytes(ColdPath::loading())?),
                 shared_scratch_bytes: budget::shared_scratch_bytes(
                     &package.graph,
                     &weights,
@@ -1274,8 +1275,8 @@ pub(crate) const fn resolve_slot_capacity(model: &ModelIr, max_model_len: Option
 fn driver_memory_ceiling(device: &CudaDevice, engine_budget: Option<u64>) -> Result<Option<u64>> {
     engine_budget
         .map(|limit| {
-            let (_, total) = device.memory_info()?;
-            let free = device.allocatable_memory_bytes()?;
+            let (_, total) = device.memory_info(ColdPath::loading())?;
+            let free = device.allocatable_memory_bytes(ColdPath::loading())?;
             Ok(total.saturating_sub(free).saturating_add(limit).min(total))
         })
         .transpose()

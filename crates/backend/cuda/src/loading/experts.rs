@@ -4,7 +4,7 @@ use super::phase::LoadProgress;
 use super::staging::{WeightStager, drain_on_err, visit_source_bytes};
 use super::weights::nvfp4_factor;
 use crate::constants::{F32_BYTES, FP8_BLOCK_COLUMNS, GIB};
-use crate::device::CudaDevice;
+use crate::device::{ColdPath, CudaDevice};
 use crate::kernel_source::runtime::{Allocation, bf16, f8e4m3fn};
 use crate::mlp::{Matrix, ProjectionWeight};
 use crate::resident::moe::{ExpertBank, ExpertStorage};
@@ -396,7 +396,7 @@ fn admit(device: &CudaDevice, encoding: WeightEncoding, rows: usize, columns: us
     }
     .ok_or_else(|| Error::invalid("expert storage size overflow"))?;
     let available = device
-        .memory_info()?
+        .memory_info(ColdPath::loading())?
         .0
         .saturating_sub(device.profile()?.device_headroom_bytes());
     if bytes as u64 > available {

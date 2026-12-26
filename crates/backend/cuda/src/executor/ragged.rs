@@ -9,6 +9,7 @@ use super::execution::{
 use super::profiling::{self, ExecutionPhase};
 use super::{CudaExecutor, SlotLease, is_compact_readout};
 use crate::constants::{F32_BYTES, KV_BLOCK_TOKENS, MAX_POOL_SLOTS};
+use crate::device::ColdPath;
 use crate::loading::LoadedModel;
 use crate::resident::ragged_batch::{RAGGED_BUCKETS, SegmentInput, SegmentRole, pack_into};
 use crate::resident::ragged_program::{
@@ -185,7 +186,13 @@ impl CudaExecutor {
         }
         let next_cap = config.buckets.last().copied().unwrap_or(0) / 2;
         drop(program);
-        if self.loaded.device().reclaim_barrier().is_err() || next_cap < RAGGED_BUCKETS[0] {
+        if self
+            .loaded
+            .device()
+            .reclaim_barrier(ColdPath::legacy_step_boundary())
+            .is_err()
+            || next_cap < RAGGED_BUCKETS[0]
+        {
             return Ok(None);
         }
         let Some((retry_cfg, retry_prog, retry_rem)) =

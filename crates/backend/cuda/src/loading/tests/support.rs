@@ -4,6 +4,7 @@
 //! here once. `pub(super)` matches the existing `quant_reuse_model_tests::bits` sharing convention.
 use super::super::LoadedModel;
 use super::quant_reuse_model::bits;
+use crate::device::ColdPath;
 use crate::resident::narrow_kv::{KvState, NarrowState};
 use crate::{
     device::CudaDevice,
@@ -126,7 +127,7 @@ pub(super) fn seed_prefix(
                 .copy_d2d_at(target, source, 0, 0, source.len())?;
         }
     }
-    loaded.device().drain()?;
+    loaded.device().drain(ColdPath::for_test())?;
     original.set_position(aligned.position());
     Ok(())
 }
