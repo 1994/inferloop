@@ -322,7 +322,8 @@ class BackflowRatchetTests(unittest.TestCase):
     def test_a_cuda_layer_may_not_gain_an_upward_use(self):
         direct = "use crate::executor::Owner;\n"
         grouped = "use crate::{\n    device::{Device, error},\n    executor::Owner,\n};\n"
-        for text in (direct, grouped):
+        parent = "use super::super::executor::Owner;\n"
+        for text in (direct, grouped, parent):
             root = self.tree({f"{CUDA_HOST}/resident/x.rs": text})
             with self.subTest(text):
                 check_cuda_layering(root, {"resident -> executor": 1})
@@ -332,12 +333,15 @@ class BackflowRatchetTests(unittest.TestCase):
                     check_cuda_layering(root, {"resident -> executor": 2})
         downward = self.tree(
             {
-                f"{CUDA_HOST}/executor/x.rs": "use crate::{device::executor, resident};\n",
+                f"{CUDA_HOST}/mlp/x.rs": "use crate::{device::executor, buffers};\n",
+                f"{CUDA_HOST}/resident/block.rs": "/* use crate::{ */ use super::x;\n",
                 f"{CUDA_HOST}/resident/tests/x.rs": direct,
                 f"{CUDA_HOST}/resident/doc.rs": "/// See crate::executor.\n",
             }
         )
         check_cuda_layering(downward, {})
+        with self.assertRaisesRegex(SystemExit, "no place in CUDA_LAYERS"):
+            check_cuda_layering(self.tree({f"{CUDA_HOST}/extra.rs": ""}), {})
 
     def test_the_layout_chapter_lists_exactly_the_workspace_crates(self):
         manifest = '[workspace]\nmembers = ["crates/a/x", "crates/a/y", "tools/z"]\n'

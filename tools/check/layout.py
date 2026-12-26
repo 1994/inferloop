@@ -111,12 +111,34 @@ FUSION_DRIVERS = {"resident/capture.rs:record_program", *FUSION_DISPATCHERS}
 FUSION_MATCHER_FUNCTIONS = {
     "resident/prefill_projection/norm.rs:match_norm_consumer",
 }
-# The CUDA host's layers, lowest first: a module uses only the ones before it. Everything not listed
-# (constants, contracts, profiles) sits below them.
-CUDA_LAYERS = ("buffers", "device", "mlp", "tuning", "resident", "loading", "executor")
-# Production files that still use a higher layer, as "module -> layer": count. Shrink-only: the
+# The CUDA host's modules, lowest first: a module uses only the ones before it. Every module is
+# listed, so none can carry a dependency around the order.
+CUDA_LAYERS = (
+    "constants",
+    "kernel_source",
+    "nvfp4",
+    "features",
+    "strategy",
+    "diagnostics",
+    "buffers",
+    "device",
+    "attention",
+    "mlp",
+    "quantized",
+    "recurrent_profile",
+    "attention_profile",
+    "tuning",
+    "resident",
+    "loading",
+    "vision",
+    "registry",
+    "executor",
+    "benchmark",
+)
+# Production files that still use a higher module, as "module -> module": count. Shrink-only: the
 # remaining kernel launchers, pricing helpers and weight readers move below their users.
 CUDA_BACKFLOW = {
+    "attention_profile -> resident": 1,
     "device -> mlp": 3,
     "device -> tuning": 3,
     "loading -> executor": 1,
@@ -125,8 +147,6 @@ CUDA_BACKFLOW = {
     "resident -> loading": 3,
     "tuning -> resident": 11,
 }
-CUDA_GROUPED_USE = re.compile(r"\buse crate::\{(.*?)\};", re.DOTALL)
-CUDA_MODULE_PATH = re.compile(r"\bcrate::(\w+)")
 
 # Artifact catalogs name the architectures they ship; everything else asks `Arch` what it can do.
 ARCHITECTURE_CATALOGS = ("resident/attention_mma/",)
@@ -592,13 +612,15 @@ def check_cuda_host_ratchet(root=ROOT, baseline=None):
     print(f"CUDA host: cuTile use holds at {counts}")
 
 
-def crate_modules(text):
-    """The crate's top-level modules `text` names, also through a grouped import."""
-    code = re.sub(r"//.*", "", text)
-    names = set(CUDA_MODULE_PATH.findall(code))
-    for group in CUDA_GROUPED_USE.findall(code):
-        while "{" in group:
-            group = re.sub(r"\{[^{}]*\}", "", group)
+def crate_modules(text, depth):
+    """The crate's top-level modules `text` names from a module `depth` levels below the root."""
+    code = strip_rust_non_code(text)
+    root = r"\b(?:crate::" + (r"|(?<!super::)" + "super::" * depth if depth else "") + ")"
+    names = set(re.findall(root + r"(\w+)", code)) - {"super"}
+    for group in re.findall(r"\buse " + root + r"\{([^;]*)\};", code):
+        nested = 1
+        while nested:
+            group, nested = re.subn(r"\{[^{}]*\}", "", group)
         names.update(re.findall(r"(?:^|,)\s*(\w+)", group))
     return names
 
@@ -609,11 +631,17 @@ def check_cuda_layering(root=ROOT, baseline=None):
     host = root / CUDA_HOST
     found = {}
     for path in production_sources(host):
-        module = path.relative_to(host).parts[0].removesuffix(".rs")
-        if module not in CUDA_LAYERS:
+        parts = path.relative_to(host).with_suffix("").parts
+        module = parts[0]
+        if module == "lib":
             continue
+        require(
+            module in CUDA_LAYERS,
+            f"{CUDA_HOST}: module `{module}` has no place in CUDA_LAYERS; add it there",
+        )
+        depth = len(parts) - (parts[-1] == "mod")
         higher = CUDA_LAYERS[CUDA_LAYERS.index(module) + 1 :]
-        for layer in crate_modules(path.read_text()) & set(higher):
+        for layer in crate_modules(path.read_text(), depth) & set(higher):
             edge = f"{module} -> {layer}"
             found[edge] = found.get(edge, 0) + 1
     for edge in sorted(found.keys() | baseline.keys()):
