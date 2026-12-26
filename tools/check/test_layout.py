@@ -381,7 +381,7 @@ class BackflowRatchetTests(unittest.TestCase):
                 check_resident_order(self.tree({**lower, f"{CUDA_HOST}/resident/{name}": text}))
 
     def test_admission_may_only_lose_size_products(self):
-        text = "/// mul(a, b)\nfn mul(a: u64) {}\nlet x = mul(rows, a.checked_mul(4)?)? + *b\n    * *c;\n"
+        text = "/// mul(a, b)\nfn mul(a: u64) {}\nmul(rows, a.checked_mul(4)?)? + *b\n* *c;\n"
         root = self.tree({f"{CUDA_HOST}/loading/budget.rs": text})
         check_quote_ownership(root, baseline=3)
         for baseline, message in ((2, "beside its allocation"), (4, "lower QUOTE_PRODUCTS")):
