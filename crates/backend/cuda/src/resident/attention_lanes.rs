@@ -1,13 +1,14 @@
 //! One launch of decode attention across a pool's lanes instead of three per lane.
 use crate::device::{CudaDevice, DeviceProfile, device_error as error};
 use crate::kernel_source::runtime::Allocation;
+use crate::resident::dense_attention::DenseAttention;
 use crate::tuning::attention::decode::{
     GROUPED_ROWS, lanes_parts_for, lanes_scratch_groups, partitions, stacked_parts_for,
     stacked_scratch_groups,
 };
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{DecodePlan, stacked_mma_shape};
-use infer_ir::{DataflowGraph, TensorOp};
+use infer_ir::DataflowGraph;
 use std::collections::BTreeMap;
 
 /// Elements of one split's `numerator`, `maxima` and `sums` rows beyond the head dimension.
@@ -79,24 +80,17 @@ fn geometries(
     multiprocessors: usize,
 ) -> BTreeMap<(usize, usize, usize), usize> {
     let mut plans = BTreeMap::new();
-    for node in &graph.nodes {
-        let TensorOp::Attention {
-            query_heads,
-            kv_heads,
-            head_dim,
-            window,
-            sparse: None,
-            ..
-        } = node.op
-        else {
-            continue;
-        };
-        if partitions(query_heads, window, multiprocessors) == 1 {
+    for attention in DenseAttention::all(graph) {
+        if partitions(attention.query_heads, attention.window, multiprocessors) == 1 {
             continue;
         }
-        if let Some(rows) = partial_rows((query_heads, kv_heads, head_dim), width, multiprocessors)
-        {
-            plans.insert((query_heads, kv_heads, head_dim), rows);
+        let geometry = (
+            attention.query_heads,
+            attention.kv_heads,
+            attention.head_dim,
+        );
+        if let Some(rows) = partial_rows(geometry, width, multiprocessors) {
+            plans.insert(geometry, rows);
         }
     }
     plans

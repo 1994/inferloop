@@ -1,13 +1,11 @@
 //! The kernel shapes a loaded program captures, which is all `tuning` needs to know of a model.
 use super::ProgramWeights;
-use super::launch_eligibility::eligible;
+use super::launch_eligibility::{eligible, takes_f16, takes_flashinfer};
 use crate::constants::PREFILL_LANES;
 use crate::device::CudaDevice;
-use crate::launch::attention_mma::{catalog, f16};
-use crate::tuning::attention::{
-    Shape,
-    mma::{self, Demand},
-};
+use crate::launch::attention_mma::f16;
+use crate::resident::dense_attention::DenseAttention;
+use crate::tuning::attention::mma::{self, Demand};
 use crate::tuning::gated_norm;
 use infer_core::Result;
 use infer_ir::{DataflowGraph, TensorOp};
@@ -69,51 +67,15 @@ pub fn prompt_attention(
     let mut shapes = BTreeSet::new();
     for lanes in weights.prompt_widths() {
         let mma_eligible = eligible(architecture, graph, weights, lanes);
-        for node in &graph.nodes {
-            let TensorOp::Attention {
-                query_heads,
-                kv_heads,
-                head_dim,
-                window,
-                ..
-            } = node.op
-            else {
-                continue;
-            };
-            if !node.states.is_empty()
-                && catalog::supported(
-                    architecture,
-                    query_heads,
-                    kv_heads,
-                    head_dim,
-                    lanes,
-                    window.unwrap_or(0),
-                )
-            {
-                // NVFP4 pages are staged as FP8 for the same paged kernels, so they are
-                // measured with the FP8 fixtures; the FP16 profile reads FP8 pages only.
-                let block_kv = node.states.first().is_some_and(|id| weights.paged_kv(id));
-                let fp16 = target_f16
-                    && node.states.first().is_some_and(|id| weights.fp8_kv(id))
-                    && f16::supported(
-                        architecture,
-                        query_heads,
-                        kv_heads,
-                        head_dim,
-                        lanes,
-                        window.unwrap_or(0),
-                    );
+        for attention in DenseAttention::all(graph) {
+            if takes_flashinfer(architecture, &attention, lanes) {
                 shapes.insert(Demand {
-                    shape: Shape {
-                        heads: query_heads,
-                        kv_heads,
-                        dim: head_dim,
-                        lanes,
-                        window: window.unwrap_or(0),
-                    },
-                    block_kv,
+                    shape: attention.shape(lanes),
+                    // NVFP4 pages are staged as FP8 for the same paged kernels, so they are
+                    // measured with the FP8 fixtures; the FP16 profile reads FP8 pages only.
+                    block_kv: attention.state.is_some_and(|id| weights.paged_kv(&id)),
                     mma: mma_eligible && !target_f16,
-                    fp16,
+                    fp16: takes_f16(architecture, &attention, weights, lanes),
                 });
             }
         }

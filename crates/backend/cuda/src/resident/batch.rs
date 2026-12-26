@@ -54,6 +54,7 @@ use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::resident::batch::sparse::shared_index;
 use crate::resident::batch_projection::Lane;
 use crate::resident::capture::FusionWorkspace;
+use crate::resident::dense_attention::DenseAttention;
 use crate::resident::dispatch::Dispatch32;
 use crate::resident::dispatch::dispatch32;
 use crate::resident::geometry::ProgramGeometry;
@@ -1313,17 +1314,8 @@ impl BatchBuilder<'_> {
         lanes: &[Lane],
         prefill: Option<bool>,
     ) -> Option<Lowering> {
-        let TensorOp::Attention {
-            query_heads,
-            head_dim,
-            window,
-            sparse: None,
-            ..
-        } = node.op
-        else {
-            return None;
-        };
-        let &id = node.states.first()?;
+        let attention = DenseAttention::of(node)?;
+        let id = attention.state?;
         let operands = prefill.is_none()
             && !self.weights.constants.contains_key(&node.inputs[0])
             && self.fp8_states.contains_key(&id)
@@ -1334,8 +1326,9 @@ impl BatchBuilder<'_> {
         };
         Some(lower(
             mode,
-            window,
-            self.attention.prepared(query_heads, head_dim),
+            attention.window,
+            self.attention
+                .prepared(attention.query_heads, attention.head_dim),
         ))
     }
 

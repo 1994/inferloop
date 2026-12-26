@@ -7,7 +7,6 @@ from typing import ClassVar
 
 from layout import (
     CUDA_HOST,
-    PROJECTION_VIEW,
     check_crate_table,
     check_cuda_host_ratchet,
     check_cuda_layering,
@@ -19,8 +18,8 @@ from layout import (
     check_kernel_catalog_declarations,
     check_launcher_blindness,
     check_model_name_ratchet,
+    check_node_views,
     check_ownership,
-    check_projection_view,
     check_quote_ownership,
     check_resident_order,
     check_single_public_paths,
@@ -390,14 +389,14 @@ class BackflowRatchetTests(unittest.TestCase):
             with self.subTest(baseline), self.assertRaisesRegex(SystemExit, message):
                 check_quote_ownership(root, baseline=baseline)
 
-    def test_projection_matches_may_only_shrink(self):
+    def test_node_matches_outside_a_view_may_only_shrink(self):
         text = "a.op == TensorOp::Linear || matches!(b, TensorOp::Linear)\n// TensorOp::Linear\n"
-        view = f"{CUDA_HOST}/{PROJECTION_VIEW}"
-        root = self.tree({f"{CUDA_HOST}/resident/plan.rs": text, view: text})
-        check_projection_view(root, baseline=2)
-        for baseline, message in ((1, "ProgramWeights::projection"), (3, "lower PROJECTION")):
+        view = "resident/view.rs"
+        root = self.tree({f"{CUDA_HOST}/resident/plan.rs": text, f"{CUDA_HOST}/{view}": text})
+        check_node_views(root, {"Linear": (view, 2)})
+        for baseline, message in ((1, "read the node through"), (3, "lower NODE_VIEWS")):
             with self.subTest(baseline), self.assertRaisesRegex(SystemExit, message):
-                check_projection_view(root, baseline=baseline)
+                check_node_views(root, {"Linear": (view, baseline)})
 
     def test_the_layout_chapter_lists_exactly_the_workspace_crates(self):
         manifest = '[workspace]\nmembers = ["crates/a/x", "crates/a/y", "tools/z"]\n'

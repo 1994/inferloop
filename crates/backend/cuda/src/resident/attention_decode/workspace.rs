@@ -6,8 +6,9 @@ use crate::device::device_error as error;
 use crate::device::{CudaDevice, DeviceProfile};
 use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::resident::attention_lowering::Prepared;
+use crate::resident::dense_attention::DenseAttention;
 
-use crate::resident::launch_eligibility::{self, takes_oxide};
+use crate::resident::launch_eligibility::{self, takes_f16, takes_oxide};
 use crate::tuning::attention::Choice;
 use crate::tuning::attention::Shape;
 use crate::tuning::attention::decode::{GROUPED_ROWS as GQA_ROWS, grouped_parts, partitions};
@@ -21,10 +22,9 @@ use crate::tuning::attention::vector::select as vector_select;
 use crate::tuning::attention::vector_combined::select as vector_combined_select;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::catalog::{
-    ATTENTION_VERIFY_GROUPED, COMBINED_ATTENTION_ARTIFACT, CUTLASS_FMHA_SM90A_ARTIFACT,
-    FLASHINFER_FA3_ARTIFACT, FLASHINFER_HEADER_WORDS, FLASHINFER_PREFILL_ARTIFACT,
-    SHARED_ATTENTION_ARTIFACT, SIMT_ATTENTION_ARTIFACT, SPARSE_ATTENTION_FLASHINFER_QSA,
-    VECTOR_ATTENTION_ARTIFACT, grouped_verify_geometry,
+    COMBINED_ATTENTION_ARTIFACT, CUTLASS_FMHA_SM90A_ARTIFACT, FLASHINFER_FA3_ARTIFACT,
+    FLASHINFER_HEADER_WORDS, FLASHINFER_PREFILL_ARTIFACT, SHARED_ATTENTION_ARTIFACT,
+    SIMT_ATTENTION_ARTIFACT, SPARSE_ATTENTION_FLASHINFER_QSA, VECTOR_ATTENTION_ARTIFACT,
 };
 use infer_cuda_kernels::contract::{
     Attention, DecodeBf16Buffers, DecodeBuffers, DecodePlan, Partials as ContractPartials,
@@ -44,7 +44,6 @@ use crate::launch::attention_mma;
 use crate::launch::attention_mma::Support as MmaSupport;
 use crate::launch::attention_mma::catalog;
 use crate::launch::attention_mma::catalog::Variant;
-use crate::launch::attention_mma::f16;
 use crate::launch::attention_oxide;
 use crate::launch::attention_oxide::Support as OxideSupport;
 pub use infer_cuda_kernels::contract::VERIFY_LANES;
@@ -298,18 +297,14 @@ impl Workspace {
         let mut buffers = BTreeMap::new();
         let sms = usize::try_from(device.profile()?.multiprocessors)
             .map_err(|_| Error::invalid("CUDA multiprocessor count"))?;
-        for node in &graph.nodes {
-            let TensorOp::Attention {
+        for attention in DenseAttention::all(graph) {
+            let DenseAttention {
                 query_heads,
                 kv_heads,
                 head_dim,
                 window,
-                sparse: None,
                 ..
-            } = node.op
-            else {
-                continue;
-            };
+            } = attention;
             if query_heads == 0 || head_dim == 0 {
                 return Err(Error::invalid("attention dimensions must be positive"));
             }
@@ -323,10 +318,7 @@ impl Workspace {
                 let blocks = kv_heads * grouped;
                 // Verification partials exist where the grouped verification cell accepts the
                 // heads, the same declaration admission prices them from.
-                let verify = if ATTENTION_VERIFY_GROUPED
-                    .geometry()
-                    .accepts(&grouped_verify_geometry(query_heads, kv_heads, head_dim))
-                {
+                let verify = if attention.verifies_grouped() {
                     Some(Partials {
                         numerator: zeros(&[blocks, STACKED_ROWS, head_dim])?,
                         maxima: zeros(&[blocks, STACKED_ROWS])?,
@@ -456,31 +448,8 @@ impl Workspace {
             return Ok(());
         }
         let architecture = device.profile()?.architecture.clone();
-        let target = weights.fusion.is_none();
-        let any_f16 = target
-            && weights.attention_profile.is_fp16()
-            && graph.nodes.iter().any(|node| {
-                let TensorOp::Attention {
-                    query_heads,
-                    kv_heads,
-                    head_dim,
-                    window,
-                    sparse: None,
-                    ..
-                } = node.op
-                else {
-                    return false;
-                };
-                node.states.first().is_some_and(|id| weights.fp8_kv(id))
-                    && f16::supported(
-                        &architecture,
-                        query_heads,
-                        kv_heads,
-                        head_dim,
-                        lanes,
-                        window.unwrap_or(0),
-                    )
-            });
+        let any_f16 = DenseAttention::all(graph)
+            .any(|attention| takes_f16(&architecture, &attention, weights, lanes));
         if any_f16 {
             match launch_eligibility::Workspace::new(
                 device,
@@ -536,35 +505,15 @@ impl Workspace {
         let architecture = device.profile().map_or_default(|p| p.architecture.clone());
         let mut choices = BTreeMap::new();
         for node in &graph.nodes {
-            let TensorOp::Attention {
-                query_heads,
-                kv_heads,
-                head_dim,
-                window,
-                sparse: None,
-                ..
-            } = node.op
-            else {
+            let Some(attention) = DenseAttention::of(node) else {
                 continue;
             };
-            let Some(state) = node.states.first() else {
+            let Some(state) = attention.state else {
                 continue;
             };
-            let fp8 = weights.fp8_kv(state);
-            let paged = weights.paged_kv(state);
-            let f16_route = weights.fusion.is_none()
-                && weights.attention_profile.is_fp16()
-                && fp8
-                && self.mma_f16.is_some()
-                && f16::supported(
-                    &architecture,
-                    query_heads,
-                    kv_heads,
-                    head_dim,
-                    lanes,
-                    window.unwrap_or(0),
-                );
-            if f16_route {
+            let fp8 = weights.fp8_kv(&state);
+            let paged = weights.paged_kv(&state);
+            if self.mma_f16.is_some() && takes_f16(&architecture, &attention, weights, lanes) {
                 self.prefill
                     .insert((node.outputs[0], lanes), Ladder::new([Choice::MmaF16]));
                 continue;
@@ -575,13 +524,7 @@ impl Workspace {
             if !fp8 && self.mma.is_none() {
                 continue;
             }
-            let shape = Shape {
-                heads: query_heads,
-                kv_heads,
-                dim: head_dim,
-                lanes,
-                window: window.unwrap_or(0),
-            };
+            let shape = attention.shape(lanes);
             let (choice, precise) = choices
                 .entry((shape, paged))
                 .or_insert_with(|| {
