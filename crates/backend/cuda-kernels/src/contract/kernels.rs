@@ -654,6 +654,36 @@ pub trait Projection: Send + Sync {
         Err(unsupported("Projection::quantize_swiglu_fp8"))
     }
 
+    /// Block-scaled [`Self::quantize_fp8`] reading BF16 activations directly.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn quantize_fp8_block_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &Fp8QuantPlan,
+        codes: Buffer<'_, Fp8>,
+        scales: Buffer<'_, f32>,
+        input: Buffer<'_, Bf16>,
+    ) -> Result<()> {
+        let _ = (recording, plan, codes, scales, input);
+        Err(unsupported("Projection::quantize_fp8_block_bf16"))
+    }
+
+    /// Block-scaled [`Self::quantize_swiglu_fp8`] reading BF16 gate/up activations directly.
+    /// # Errors
+    /// Fails when a buffer disagrees with the plan, or the launch is rejected.
+    fn quantize_swiglu_fp8_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &Fp8QuantPlan,
+        codes: Buffer<'_, Fp8>,
+        scales: Buffer<'_, f32>,
+        inputs: (Buffer<'_, Bf16>, Buffer<'_, Bf16>),
+    ) -> Result<()> {
+        let _ = (recording, plan, codes, scales, inputs);
+        Err(unsupported("Projection::quantize_swiglu_fp8_bf16"))
+    }
+
     /// FP8 GEMM over prepared activation codes. Without `block`, `codes.1` holds one scale per row
     /// and the weight's scales one per output; with it, both hold one per `block` columns.
     /// # Errors

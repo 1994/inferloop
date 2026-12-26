@@ -27,9 +27,13 @@ struct UsedTileScheduler {
         }
 
         CUTLASS_DEVICE auto get_block_coord(Params const& params) const {
-            const int head = work / tiles;
-            return cute::tuple{work - head * tiles, head, head / params.group, /*qo_indptr=*/0,
-                               /*kv_indptr=*/0,     qo_len, kv_len,           /*batch_idx=*/0};
+            // Schedule longest causal Q-tiles first globally (LPT), keeping sibling GQA heads
+            // contiguous for L2 KV reuse within each wave.
+            const int q_tile = tiles - 1 - (work / params.heads);
+            const int head = work % params.heads;
+            const int kv_head = head / params.group;
+            return cute::tuple{q_tile, head, kv_head, /*qo_indptr=*/0,
+                               /*kv_indptr=*/0, qo_len, kv_len, /*batch_idx=*/0};
         }
     };
 

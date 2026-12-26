@@ -13,6 +13,7 @@ use crate::constants::GIB;
 use crate::constants::MAX_PREFILL_LANES;
 use crate::device::ColdPath;
 use crate::device::DeviceProfile;
+use crate::device::vendor_fp8;
 use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::mlp::ProjectionWeight;
 use crate::resident::capture::ple::ple_staging_rows;
@@ -25,7 +26,8 @@ use crate::tuning::{TilingSource, TuningReport, TuningStore, resolve_table, ship
 use crate::{
     device::CudaDevice,
     resident::{
-        ActivationDtype, FusionWeights, ProgramWeights, PromptBoundary, PromptScratchRegistry,
+        ActivationDtype, BlockFp8Bf16, FusionWeights, ProgramWeights, PromptBoundary,
+        PromptScratchRegistry,
     },
 };
 use infer_core::{Error, Fault, OpId, Result, TensorId, enter_step};
@@ -112,6 +114,7 @@ pub(super) fn load(
         &package.graph,
         &weights,
         weights.attention_profile,
+        block_fp8_bf16_support(device, &weights),
         options.activation_dtype,
     );
     let draft = if options.mtp_depth > 0 {
@@ -137,6 +140,18 @@ pub(super) fn load(
         None
     };
     Ok((weights, draft, tuning))
+}
+
+fn block_fp8_bf16_support(device: &CudaDevice, weights: &ProgramWeights) -> BlockFp8Bf16 {
+    let has_fp8_block = weights
+        .projections
+        .values()
+        .any(|weight| matches!(weight, ProjectionWeight::Fp8Block(..)));
+    if has_fp8_block && vendor_fp8::probe_block_fp8_bf16(device) {
+        BlockFp8Bf16::Supported
+    } else {
+        BlockFp8Bf16::Unsupported
+    }
 }
 
 /// Weights with their graph-independent fields set; graph tensors are bound by [`bind_tensors`].

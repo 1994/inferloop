@@ -38,7 +38,7 @@ pub fn run() {
         gpu_memory_utilization: cli.gpu_memory_utilization,
         autotune: !cli.no_autotune,
         device_timing: cli.device_timing.into(),
-        device_timing_sample_every: None,
+        device_timing_sample_every: cli.device_timing_sample_every,
         media_limits: cli.limit_mm_per_prompt.unwrap_or_default(),
         pool_capture: backend::PoolCapture::OnDemand,
         #[cfg(cuda_backend)]

@@ -29,6 +29,7 @@ const OP_N: i32 = 0;
 const OP_T: i32 = 1;
 const COMPUTE_F32: i32 = 68;
 const TYPE_F32: i32 = 0;
+const TYPE_BF16: i32 = 14;
 const TYPE_E4M3: i32 = 28;
 const TRANSA: i32 = 3;
 const TRANSB: i32 = 4;
@@ -601,18 +602,17 @@ fn launch(
     )
 }
 
-fn make_descriptors(context: &Context, shape: Shape) -> Result<Arc<Descriptors>> {
-    make_descriptors_with_scales(context, shape, (SCALAR_F32, SCALAR_F32), None)
-}
-
 fn make_descriptors_with_scales(
     context: &Context,
     shape: Shape,
     (a_scale_mode, b_scale_mode): (i32, i32),
     scale_ptrs: Option<[u64; 2]>,
+    output_dtype: i32,
+    fast_accum: bool,
 ) -> Result<Arc<Descriptors>> {
     let api = context.api;
-    let result = typed_descriptors(context, shape, (TYPE_E4M3, TYPE_F32))?;
+    let result =
+        typed_descriptors_with_accum(context, shape, (TYPE_E4M3, output_dtype), fast_accum)?;
     set(api, result.desc, A_SCALE_MODE, a_scale_mode)?;
     set(api, result.desc, B_SCALE_MODE, b_scale_mode)?;
     if let Some([a_scale, b_scale]) = scale_ptrs {
@@ -622,16 +622,34 @@ fn make_descriptors_with_scales(
     Ok(Arc::new(result))
 }
 
+fn make_descriptors(context: &Context, shape: Shape) -> Result<Arc<Descriptors>> {
+    make_descriptors_with_scales(
+        context,
+        shape,
+        (SCALAR_F32, SCALAR_F32),
+        None,
+        TYPE_F32,
+        false,
+    )
+}
+
 /// Descriptors of the row-major product over `operand` weights and activations into `output`,
 /// accumulating in F32.
+fn typed_descriptors(context: &Context, shape: Shape, dtypes: (i32, i32)) -> Result<Descriptors> {
+    typed_descriptors_with_accum(context, shape, dtypes, false)
+}
+
+/// Descriptors of the row-major product over `operand` weights and activations into `output`,
+/// accumulating in F32 with explicit `FAST_ACCUM` control.
 #[expect(
     unsafe_code,
     reason = "Audited SDK descriptors match the documented T/N layouts and exact F32 accumulation contract"
 )]
-fn typed_descriptors(
+fn typed_descriptors_with_accum(
     context: &Context,
     shape: Shape,
     (operand, output): (i32, i32),
+    fast_accum: bool,
 ) -> Result<Descriptors> {
     let api = context.api;
     let mut result = Descriptors {
@@ -646,7 +664,7 @@ fn typed_descriptors(
     )?;
     set(api, result.desc, TRANSA, OP_T)?;
     set(api, result.desc, TRANSB, OP_N)?;
-    set(api, result.desc, FAST_ACCUM, 0_i8)?;
+    set(api, result.desc, FAST_ACCUM, i8::from(fast_accum))?;
     for (index, (dtype, rows, columns, stride)) in [
         (operand, shape.k, shape.n, shape.k),
         (operand, shape.k, shape.m, shape.k),
@@ -797,12 +815,25 @@ impl Support {
     }
 
     pub(crate) fn verify_block_support(&mut self) -> bool {
-        self.block_fp8.verify_support(
-            self.context.as_ref(),
-            &self.device,
-            &self.kernels,
-            &mut self.scratch,
-        )
+        self.block_fp8
+            .verify_support(
+                self.context.as_ref(),
+                &self.device,
+                &self.kernels,
+                &mut self.scratch,
+            )
+            .supports_any()
+    }
+
+    pub(crate) fn verify_block_bf16_support(&mut self) -> bool {
+        self.block_fp8
+            .verify_support(
+                self.context.as_ref(),
+                &self.device,
+                &self.kernels,
+                &mut self.scratch,
+            )
+            .supports_bf16()
     }
 
     pub(crate) fn prepare_block(&mut self, gemm: BlockGemm<'_>) -> Result<bool> {
@@ -1220,13 +1251,22 @@ fn ensure_workspace_slot(
 mod block_fp8;
 pub mod dense_bf16;
 pub mod nvfp4;
-pub use block_fp8::BlockGemm;
+pub use block_fp8::{BlockGemm, BlockOutput};
 
 /// Probe and cache once per device whether `cublasLt` block-scaled FP8 passes self-verification.
 pub fn probe_block_fp8(device: &CudaDevice) -> bool {
     if let Some(verified) = block_fp8::probe_cache(device.ordinal()) {
-        return verified;
+        return verified.supports_any();
     }
     let mut support = Support::new_with(device, true);
     support.verify_block_support()
+}
+
+/// Probe and cache once per device whether `cublasLt` block-scaled FP8 supports direct BF16 output.
+pub fn probe_block_fp8_bf16(device: &CudaDevice) -> bool {
+    if let Some(verified) = block_fp8::probe_cache(device.ordinal()) {
+        return verified.supports_bf16();
+    }
+    let mut support = Support::new_with(device, true);
+    support.verify_block_bf16_support()
 }

@@ -182,7 +182,11 @@ impl MlpPlan {
             return Ok(false);
         };
         if arena.activation_bf16(input).is_ok() {
-            return Ok(false);
+            let Some(&(.., gate, up)) = self.swiglu.get(&index) else {
+                return Ok(false);
+            };
+            let node = &nodes[index];
+            return record_swiglu_bf16(scope, node, (gate, up), arena, weights, nvfp4, active_rows);
         }
         if let Some(&(gate, up, down)) = self.fused.get(&index) {
             let projections = (&nodes[gate], &nodes[up], &nodes[down]);
@@ -548,6 +552,45 @@ fn record_swiglu(
         }
         _ => Ok(false),
     }
+}
+
+fn record_swiglu_bf16(
+    scope: &Recording<'_>,
+    node: &TensorNode,
+    (gate, up): (TensorId, TensorId),
+    arena: &super::ActivationArena,
+    weights: &ProgramWeights,
+    nvfp4: &mut nvfp4_gemm::Workspace,
+    active_rows: Option<Buffer<'_, i32>>,
+) -> Result<bool> {
+    let Some(weight) = weights.projections.get(&node.inputs[1]) else {
+        return Ok(false);
+    };
+    if !matches!(weight, ProjectionWeight::Fp8Block(..))
+        || weights.activation_quantization(node.inputs[1]) != Some(ActivationQuantization::Fp8Token)
+    {
+        return Ok(false);
+    }
+    let width = arena.lanes();
+    let gate = arena.activation_bf16(gate).map_err(error)?;
+    let up = arena.activation_bf16(up).map_err(error)?;
+    let out_slot = arena.slot(node.outputs[0]).map_err(error)?;
+    let out_mem = arena.memory(out_slot).map_err(error)?;
+    if out_mem.dtype() != ActivationDtype::Bf16 {
+        return Ok(false);
+    }
+    let output = out_mem.buffer_bf16().map_err(error)?;
+    let [raw] = arena.bridge_slices([output.len()])?;
+    let columns = gate.len() / width;
+    nvfp4.record_swiglu_fp8_bf16_input_active(
+        (&weights.kernels, scope),
+        weight,
+        (gate, up),
+        (output, raw),
+        (width, columns),
+        active_rows,
+    )?;
+    Ok(true)
 }
 
 fn record_prompt_dense_bf16_weight(
