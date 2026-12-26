@@ -462,20 +462,7 @@ impl CudaExecutor {
         let (greedy_tokens, logits) = match outcome {
             Ok(result) => result,
             Err(error) => {
-                for item in &selected {
-                    let Some(state) = self.states.get_mut(&tasks[item.task_index].state) else {
-                        continue;
-                    };
-                    state.poisoned = true;
-                    if state.home == Some(item.slot) || state.slot.is_none() {
-                        continue;
-                    }
-                    state.slot = None;
-                    if let Some(pool) = self.slots.as_mut() {
-                        pool.release(item.slot);
-                    }
-                    self.slots_dirty = true;
-                }
+                self.release_failed_ragged_items(tasks, &selected);
                 return Err(error);
             }
         };
@@ -487,6 +474,23 @@ impl CudaExecutor {
             snapshots,
         )?;
         Ok(true)
+    }
+
+    fn release_failed_ragged_items(&mut self, tasks: &[ExecutionTask], selected: &[RaggedItem]) {
+        for item in selected {
+            let Some(state) = self.states.get_mut(&tasks[item.task_index].state) else {
+                continue;
+            };
+            state.poisoned = true;
+            if state.home == Some(item.slot) || state.slot.is_none() {
+                continue;
+            }
+            state.slot = None;
+            if let Some(pool) = self.slots.as_mut() {
+                pool.release(item.slot);
+            }
+            self.slots_dirty = true;
+        }
     }
 
     async fn prepare_ragged_segments(
@@ -632,34 +636,45 @@ impl CudaExecutor {
                 }
             })?;
             if let Some(covered) = covered {
-                let state = self
-                    .states
-                    .get(&task.state)
-                    .ok_or_else(|| Error::invariant("validated CUDA state"))?;
-                if let Some(snapshot) = profiling::idle_cause(IdleCause::Transfer, || {
-                    slot_prefix(
-                        self.loaded.device(),
-                        &self.loaded,
-                        (
-                            self.slots.as_mut(),
-                            self.drafter.pool(),
-                            self.drafter.model_ref(),
-                        ),
-                        state,
-                        (item.slot, covered, SnapshotPositions::chunk(state, covered)),
-                        None,
-                    )
-                })? {
-                    snapshots.push(PendingSnapshot {
-                        snapshot,
-                        coalesce_pin: task.publish_prefix.is_some(),
-                        session: state.session,
-                    });
-                }
+                self.capture_ragged_snapshot(task, item.slot, covered, snapshots)?;
             }
             outputs[item.task_index] = Some(TaskOutput {
                 request: task.request,
                 output: out,
+            });
+        }
+        Ok(())
+    }
+
+    fn capture_ragged_snapshot(
+        &mut self,
+        task: &ExecutionTask,
+        slot: usize,
+        covered: usize,
+        snapshots: &mut Vec<PendingSnapshot>,
+    ) -> Result<()> {
+        let state = self
+            .states
+            .get(&task.state)
+            .ok_or_else(|| Error::invariant("validated CUDA state"))?;
+        if let Some(snapshot) = profiling::idle_cause(IdleCause::Transfer, || {
+            slot_prefix(
+                self.loaded.device(),
+                &self.loaded,
+                (
+                    self.slots.as_mut(),
+                    self.drafter.pool(),
+                    self.drafter.model_ref(),
+                ),
+                state,
+                (slot, covered, SnapshotPositions::chunk(state, covered)),
+                None,
+            )
+        })? {
+            snapshots.push(PendingSnapshot {
+                snapshot,
+                coalesce_pin: task.publish_prefix.is_some(),
+                session: state.session,
             });
         }
         Ok(())

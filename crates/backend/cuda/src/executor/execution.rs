@@ -2746,20 +2746,13 @@ impl Sequence {
         // A block-draft ring follows a prompt only through the prompt graph's feature rows, so every
         // prompt chunk of a drafting sequence replays the prompt graph. A serial decode step
         // leaves a gap instead: the sequence then decodes without proposals.
-        let ingest = engine.is_some()
-            && !matches!(task.tokens, ExecutionInput::Decode { .. })
-            && self.program.prefill_width() >= PREFILL_LANES
-            && self.draft.as_ref().is_some_and(|draft| !draft.stale);
+        let ingest = self.should_ingest_draft(engine.is_some(), task);
         // Only a slot snapshot takes the state a passed boundary left ([`slot_prefix`]).
         let primes = speculate && self.home.is_some() && self.readout != OutputReadout::Full;
         let publish = task.publish_prefix.filter(|_| ingest || primes);
         let chunk_total_end = self.history.len() + tokens.len();
         let prompt_end = task.tokens.prompt_end(chunk_total_end);
-        let granularity = (cache_intermediate
-            && self.media.is_none()
-            && is_compact_readout(self.readout)
-            && prefix::PREFIX_GRANULARITY <= self.capacity)
-            .then_some(prefix::PREFIX_GRANULARITY);
+        let granularity = self.intermediate_granularity(cache_intermediate);
         while offset < tokens.len() {
             let count = self.chunk_len(tokens.len() - offset);
             let position = self.history.len() + offset;
@@ -2835,6 +2828,21 @@ impl Sequence {
         }
         task.tokens.commit(&mut self.history)?;
         Ok(self.output(readout, next_token, logits))
+    }
+
+    fn should_ingest_draft(&self, has_engine: bool, task: &ExecutionTask) -> bool {
+        has_engine
+            && !matches!(task.tokens, ExecutionInput::Decode { .. })
+            && self.program.prefill_width() >= PREFILL_LANES
+            && self.draft.as_ref().is_some_and(|draft| !draft.stale)
+    }
+
+    fn intermediate_granularity(&self, cache_intermediate: bool) -> Option<usize> {
+        (cache_intermediate
+            && self.media.is_none()
+            && is_compact_readout(self.readout)
+            && prefix::PREFIX_GRANULARITY <= self.capacity)
+            .then_some(prefix::PREFIX_GRANULARITY)
     }
 
     fn collect_chunk_rows(
