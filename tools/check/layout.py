@@ -118,6 +118,10 @@ GRAPH_BLIND_LAYERS = {"launch", "tuning"}
 # still works out for buffers it does not allocate. Whether a workspace allocates by the extents
 # it quotes needs types, so review holds that half of the rule. Only lower this.
 QUOTE_PRODUCTS = 36
+# Comparisons with `TensorOp::Linear` outside `resident/weights/projection.rs`: capture matchers and
+# plans that still find projections themselves instead of asking `ProgramWeights`. Only lower this.
+PROJECTION_MATCHES = 22
+PROJECTION_VIEW = "resident/weights/projection.rs"
 TEST_IMPORT = re.compile(r"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))? )?use [^;]*;")
 GRAPH_TYPES = re.compile(r"\b(?:DataflowGraph|TensorNode|TensorOp|ProgramWeights)\b")
 # The CUDA host's modules, lowest first: a module uses only the ones before it. Every module is
@@ -726,6 +730,26 @@ def check_quote_ownership(root=ROOT, baseline=QUOTE_PRODUCTS):
     print(f"CUDA quotes: admission holds {count} size products")
 
 
+def check_projection_view(root=ROOT, baseline=PROJECTION_MATCHES):
+    """Code asks `ProgramWeights` for a graph's projections instead of matching nodes itself."""
+    host = root / CUDA_HOST
+    count = sum(
+        len(re.findall(r"[!=]=\s*TensorOp::Linear\b", strip_rust_non_code(path.read_text())))
+        for path in production_sources(host)
+        if path.relative_to(host).as_posix() != PROJECTION_VIEW
+    )
+    require(
+        count <= baseline,
+        f"{CUDA_HOST}: {count} comparisons with TensorOp::Linear exceed the baseline {baseline}; "
+        "read the projection from `ProgramWeights::projection`",
+    )
+    require(
+        count == baseline,
+        f"{CUDA_HOST}: comparisons with TensorOp::Linear fell to {count}; lower PROJECTION_MATCHES",
+    )
+    print(f"CUDA projections: {count} matches outside the shared view")
+
+
 def check_launcher_blindness(root=ROOT):
     """Launchers and tuning take shapes and buffers; only `resident` reads a model's graph."""
     host = root / CUDA_HOST
@@ -1008,6 +1032,7 @@ if __name__ == "__main__":
     check_launcher_blindness()
     check_resident_order()
     check_quote_ownership()
+    check_projection_view()
     check_model_name_ratchet()
     check_dflash2_containment()
     check_fusion_matchers()

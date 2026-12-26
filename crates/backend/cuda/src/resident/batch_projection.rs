@@ -536,12 +536,10 @@ pub(super) fn fp8_warmup_bytes(
     if lanes < FP8_MMA_MIN_ROWS {
         return 0;
     }
-    graph
-        .nodes
-        .iter()
-        .filter(|node| node.op == TensorOp::Linear)
-        .filter(|node| lanes < PREFILL_LANES || node.outputs.first() != graph.logits.as_ref())
-        .filter_map(|node| weights.projections.get(node.inputs.get(1)?)?.fp8())
+    weights
+        .projections_of(graph)
+        .filter(|projection| lanes < PREFILL_LANES || !projection.is_head())
+        .filter_map(|projection| projection.weight?.fp8())
         .map(|(codes, _)| {
             lanes
                 .saturating_mul(codes.shape()[0])

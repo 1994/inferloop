@@ -611,7 +611,10 @@ impl BatchBuilder<'_> {
             )? {
                 return Ok(());
             }
-            let vendor = pool_vendor_extents(self.graph, self.weights, node, width)
+            let vendor = self
+                .weights
+                .projection(self.graph, node)
+                .and_then(|projection| pool_vendor_extents(self.weights, &projection, width))
                 .and(self.pool_vendor.as_deref_mut());
             return batch_projection::record_slots(
                 scope,

@@ -4,6 +4,7 @@ pub mod activation;
 pub mod exact_lm_head;
 pub mod experts;
 pub mod format;
+pub mod projection;
 
 use super::{ActivationDtype, narrow_kv};
 use crate::RecurrentProfile;
@@ -111,7 +112,7 @@ pub struct ProgramWeights {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum ActivationQuantization {
+pub enum ActivationQuantization {
     Fp4(f32),
     Fp8Token,
 }

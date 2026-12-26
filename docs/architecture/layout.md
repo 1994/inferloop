@@ -62,6 +62,7 @@
 - `launch` 只认识形状与缓冲，`tuning` 只在形状上比较发射方式；哪些形状需要 kernel 由 `resident` 从模型图枚举；
 - `resident` 内的模块互不成环：每个模块脱离它的使用者也能读懂。多个模块共用的定义归更低的模块；状态、几何、权重与激活在底层，`batch`、`program` 与 `slot_batch` 在顶层；
 - 谁分配设备内存，谁给出报价：缓冲尺寸写在工作区里，分配与报价读同一份；`loading/budget.rs` 汇总报价，其中的乘法只减不增（尺寸是否真的同源要看类型，由审查把关）；
+- 图里的投影由 `ProgramWeights::projection` 统一解释：权重、激活格式、是否输出 logits 与形状只在 `resident/weights/projection.rs` 判定一次，报价、预热、调优与融合计划都读它；仍自行匹配 `TensorOp::Linear` 的位置只减不增；
 - 上面的 crate 表与 workspace 中 `crates/` 下的成员一致；
 - facade `lib.rs` 不跨 crate 重导出（`cuda` 伴生 `cuda-kernels` 除外）且不暴露双公开路径。
 

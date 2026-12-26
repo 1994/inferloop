@@ -25,7 +25,7 @@ use crate::resident::dispatch::{Dispatch32, dispatch32};
 use crate::resident::narrow_kv::NarrowCaches;
 use crate::resident::nvfp4_gemm;
 use crate::resident::nvfp4_gemm::mlp_plan::MlpPlan;
-use crate::resident::pool_vendor::pool_vendor_extents;
+use crate::resident::pool_vendor::{self, pool_vendor_extents};
 use crate::resident::prefill_projection::record_fused_norm;
 use crate::resident::profile;
 use crate::resident::readout::activations::{
@@ -39,7 +39,7 @@ use crate::resident::recurrent_parameters::prepare_parameters;
 use crate::resident::rope;
 use crate::resident::states::States;
 use crate::resident::weights::exact_lm_head::{ExactLmHeadIndex, matches_hidden_lm_head};
-use crate::resident::{ActivationArena, ActivationDtype, ProgramWeights};
+use crate::resident::{ActivationArena, ProgramWeights};
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{LMHEAD_MAX_BATCH_ROWS, Recording};
 use infer_ir::{DataflowGraph, StateKind, TensorNode, TensorOp, TensorStorage};
@@ -682,7 +682,12 @@ impl BatchBuilder<'_> {
             )? {
                 return Ok(());
             }
-            let vendor = pool_vendor_extents(self.graph, self.weights, node, arena.lanes())
+            let vendor = self
+                .weights
+                .projection(self.graph, node)
+                .and_then(|projection| {
+                    pool_vendor_extents(self.weights, &projection, arena.lanes())
+                })
                 .and(self.pool_vendor.as_deref_mut());
             return batch_projection::record_slots(
                 scope,
@@ -946,44 +951,11 @@ impl BatchBuilder<'_> {
         )
     }
 
-    /// Run every dense projection shape a `lanes`-row pooled graph may hand to the vendor GEMM
-    /// once before capture: cuBLAS picks its algorithm on first sight, which capture forbids.
+    /// Warm the vendor GEMM shapes a `lanes`-row pooled graph records.
     pub(in crate::resident) fn warm_pool_vendor(&mut self, lanes: usize) -> Result<()> {
-        let Some(vendor) = self.pool_vendor.as_deref_mut() else {
-            return Ok(());
-        };
-        // F32 activations narrow into a BF16 scratch the warm allocates; a BF16 arena's
-        // projections write BF16, except into the tensors it keeps F32.
-        let narrows = self.weights.activation_dtype == ActivationDtype::F32;
-        let wide = ActivationArena::wide_projections(self.graph);
-        let mut shapes = BTreeSet::new();
-        for node in &self.graph.nodes {
-            let Some((_, outputs, columns)) =
-                pool_vendor_extents(self.graph, self.weights, node, lanes)
-            else {
-                continue;
-            };
-            let Some(dense) = node
-                .inputs
-                .get(1)
-                .and_then(|id| self.weights.projections.get(id))
-                .and_then(|projection| projection.dense())
-            else {
-                continue;
-            };
-            let widens = !narrows && node.inputs.get(1).is_some_and(|id| wide.contains(id));
-            if !shapes.insert((outputs, columns, widens)) {
-                continue;
-            }
-            if narrows {
-                vendor.warm(lanes, dense, outputs, columns)?;
-            } else if widens {
-                vendor.warm_bf16_f32(lanes, dense, outputs, columns)?;
-            } else {
-                vendor.warm_bf16(lanes, dense, outputs, columns)?;
-            }
-        }
-        Ok(())
+        self.pool_vendor.as_deref_mut().map_or(Ok(()), |vendor| {
+            pool_vendor::warm(vendor, self.graph, self.weights, lanes)
+        })
     }
 
     fn allocate_verify_arena(&self, lanes: usize) -> Result<ActivationArena> {

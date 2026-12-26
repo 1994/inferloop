@@ -13,6 +13,7 @@ use crate::resident::extent::{bytes_of, elements as product, total};
 use crate::resident::nvfp4_gemm::mlp_plan::MlpPlan;
 use crate::resident::pool_vendor::pool_vendor_extents;
 use crate::resident::projection_lowering::single_lane;
+use crate::resident::weights::ActivationQuantization;
 use crate::strategy::LinearTiling;
 use crate::strategy::projection::vendor_dense;
 use crate::tuning::pool_dense;
@@ -30,7 +31,7 @@ use std::collections::btree_map::Entry;
 const DENSE_SPLIT_SCRATCH_ELEMENTS: usize = 8 * MAX_DENSE_SEGMENT_ROWS * 4096;
 /// FP4 activation codes one byte packs.
 const FP4_CODES_PER_BYTE: usize = 2;
-use infer_ir::{DataflowGraph, TensorNode, TensorOp};
+use infer_ir::{DataflowGraph, TensorOp};
 
 struct SwigluProjection {
     gate: TensorId,
@@ -43,19 +44,6 @@ struct Projection {
     output: TensorId,
     shape: ProjectionShape,
     kind: ProjectionKind,
-}
-fn elements(graph: &DataflowGraph, id: TensorId) -> Result<usize> {
-    graph
-        .tensors
-        .iter()
-        .find(|t| t.id == id)
-        .ok_or_else(|| Error::invariant("projection tensor"))?
-        .elements()
-}
-fn quantized(node: &TensorNode, weights: &ProgramWeights) -> bool {
-    node.op == TensorOp::Linear
-        && (weights.input_scales.contains_key(&node.inputs[1])
-            || weights.fp8_inputs.contains(&node.inputs[1]))
 }
 /// Whether a pooled/slot BF16 projection of `shape` can ever reach `Lowering::PoolDense`.
 pub(super) const fn pool_dense_eligible(shape: ProjectionShape, priced: bool) -> bool {
@@ -148,26 +136,32 @@ impl Extents {
             routes: expert_routes_elements(graph, widths)?,
             ..Self::default()
         };
-        for node in graph.nodes.iter().filter(|node| quantized(node, weights)) {
-            let columns = elements(graph, node.inputs[0])?;
+        for projection in weights.projections_of(graph) {
+            let Some(activation) = projection.activation else {
+                continue;
+            };
+            let columns = projection.columns()?;
             for &rows in widths.iter().filter(|&&rows| rows > 0) {
-                if weights.fp8_inputs.contains(&node.inputs[1]) {
-                    let scales = match weights.projections.get(&node.inputs[1]) {
-                        Some(ProjectionWeight::Fp8Block(..)) => columns / FP8_BLOCK_COLUMNS,
-                        _ => 1,
-                    };
-                    extents.fp8.insert(
-                        (rows, columns, scales),
-                        [product(&[rows, columns])?, product(&[rows, scales])?],
-                    );
-                } else {
-                    extents.fp4.insert(
-                        (rows, columns),
-                        [
-                            product(&[rows, columns / FP4_CODES_PER_BYTE])?,
-                            product(&[rows, columns / NVFP4_GROUP_SIZE])?,
-                        ],
-                    );
+                match activation {
+                    ActivationQuantization::Fp8Token => {
+                        let scales = match projection.weight {
+                            Some(ProjectionWeight::Fp8Block(..)) => columns / FP8_BLOCK_COLUMNS,
+                            _ => 1,
+                        };
+                        extents.fp8.insert(
+                            (rows, columns, scales),
+                            [product(&[rows, columns])?, product(&[rows, scales])?],
+                        );
+                    }
+                    ActivationQuantization::Fp4(_) => {
+                        extents.fp4.insert(
+                            (rows, columns),
+                            [
+                                product(&[rows, columns / FP4_CODES_PER_BYTE])?,
+                                product(&[rows, columns / NVFP4_GROUP_SIZE])?,
+                            ],
+                        );
+                    }
                 }
             }
         }
@@ -338,30 +332,23 @@ impl Workspace {
         (priced, delegates): (bool, bool),
     ) -> Result<()> {
         let mut projections = Vec::new();
-        for node in &graph.nodes {
-            if node.op != TensorOp::Linear
-                || weights.constants.contains_key(&node.inputs[0])
-                || weights.activation_quantization(node.inputs[1]).is_some()
-            {
+        for projection in weights.projections_of(graph) {
+            if projection.constant_input || projection.activation.is_some() {
                 continue;
             }
-            let Some(ProjectionWeight::Dense(weight)) = weights.projections.get(&node.inputs[1])
-            else {
+            let Some(ProjectionWeight::Dense(weight)) = projection.weight else {
                 continue;
             };
-            let shape = [
-                rows,
-                elements(graph, node.outputs[0])?,
-                elements(graph, node.inputs[0])?,
-            ];
+            let id = projection.weight_id;
+            let shape = projection.shape(rows)?;
             if !pool_dense_eligible(shape, priced)
-                || (delegates && pool_vendor_extents(graph, weights, node, rows).is_some())
+                || (delegates && pool_vendor_extents(weights, &projection, rows).is_some())
             {
                 continue;
             }
             let tile = weights
                 .tiling
-                .get(&node.inputs[1])
+                .get(&id)
                 .copied()
                 .unwrap_or(LinearTiling::new(DEFAULT_TILE_ROWS, DEFAULT_TILE_COLUMNS)?);
             let binding = pool_dense::Binding::new(weight, shape, tile);
@@ -373,7 +360,7 @@ impl Workspace {
                 shape,
                 pool_dense::search_trials(shape),
             )?;
-            projections.push((node.inputs[1], shape, tile, binding));
+            projections.push((id, shape, tile, binding));
         }
         for (id, shape, tile, binding) in projections {
             let Some(ProjectionWeight::Dense(weight)) = weights.projections.get(&id) else {
@@ -407,23 +394,15 @@ impl Workspace {
         }
         let tile = LinearTiling::new(DEFAULT_TILE_ROWS, DEFAULT_TILE_COLUMNS)?;
         let mut projections = Vec::new();
-        for node in &graph.nodes {
-            if node.op != TensorOp::Linear
-                || weights.constants.contains_key(&node.inputs[0])
-                || weights.activation_quantization(node.inputs[1]).is_some()
-                || Some(node.outputs[0]) == graph.logits
+        for projection in weights.projections_of(graph) {
+            if projection.constant_input || projection.activation.is_some() || projection.is_head()
             {
                 continue;
             }
-            let Some(ProjectionWeight::Dense(weight)) = weights.projections.get(&node.inputs[1])
-            else {
+            let Some(ProjectionWeight::Dense(weight)) = projection.weight else {
                 continue;
             };
-            let shape = [
-                rows,
-                elements(graph, node.outputs[0])?,
-                elements(graph, node.inputs[0])?,
-            ];
+            let shape = projection.shape(rows)?;
             let binding = pool_dense::Binding::new(weight, shape, tile);
             if !prompt_dense_eligible(shape, has_experts, delegated_dense)
                 || self.prompt_dense_strategies.contains_key(&binding)
@@ -435,7 +414,7 @@ impl Workspace {
                 shape,
                 pool_dense::search_trials_for(pool_dense::Choice::PromptBase, shape),
             )?;
-            projections.push((node.inputs[1], shape, binding));
+            projections.push((projection.weight_id, shape, binding));
         }
         for (id, shape, binding) in projections {
             let Some(ProjectionWeight::Dense(weight)) = weights.projections.get(&id) else {
@@ -463,17 +442,18 @@ impl Workspace {
         let mut fused = Vec::new();
         for &rows in widths.iter().filter(|rows| **rows >= PREFILL_LANES) {
             let plan = MlpPlan::new(graph, weights, (rows, self));
+            let projection = |index: usize| {
+                weights
+                    .projection(graph, &graph.nodes[index])
+                    .ok_or_else(|| Error::invariant("fused MLP projection"))
+            };
             for (gate, up, down) in plan.fused_projections() {
-                let gate = &graph.nodes[gate];
+                let gate = projection(gate)?;
                 fused.push(SwigluProjection {
-                    gate: gate.inputs[1],
-                    up: graph.nodes[up].inputs[1],
-                    down: graph.nodes[down].inputs[1],
-                    shape: [
-                        rows,
-                        elements(graph, gate.outputs[0])?,
-                        elements(graph, gate.inputs[0])?,
-                    ],
+                    gate: gate.weight_id,
+                    up: projection(up)?.weight_id,
+                    down: projection(down)?.weight_id,
+                    shape: gate.shape(rows)?,
                 });
             }
         }
@@ -486,7 +466,6 @@ impl Workspace {
         weights: &ProgramWeights,
         projection: &SwigluProjection,
     ) -> Result<()> {
-        use crate::resident::weights::ActivationQuantization;
         let weight = |id| {
             weights
                 .projections
@@ -531,31 +510,30 @@ impl Workspace {
             }
             let mlp = (rows >= PREFILL_LANES).then(|| MlpPlan::new(graph, weights, (rows, self)));
             for (index, node) in graph.nodes.iter().enumerate() {
-                if !quantized(node, weights) {
+                let Some(projection) = weights
+                    .projection(graph, node)
+                    .filter(|projection| projection.activation.is_some())
+                else {
                     continue;
-                }
-                let kind = match weights.projections.get(&node.inputs[1]) {
+                };
+                let kind = match projection.weight {
                     Some(ProjectionWeight::Fp4(..))
                         if !mlp.as_ref().is_some_and(|p| p.fuses_projection(index)) =>
                     {
                         ProjectionKind::Fp4
                     }
                     Some(ProjectionWeight::Fp8(..))
-                        if !(rows >= PREFILL_LANES && Some(node.outputs[0]) == graph.logits) =>
+                        if !(rows >= PREFILL_LANES && projection.is_head()) =>
                     {
                         ProjectionKind::Fp8
                     }
                     _ => continue,
                 };
                 projections.push(Projection {
-                    weight: node.inputs[1],
-                    output: node.outputs[0],
+                    weight: projection.weight_id,
+                    output: projection.output,
                     kind,
-                    shape: [
-                        rows,
-                        elements(graph, node.outputs[0])?,
-                        elements(graph, node.inputs[0])?,
-                    ],
+                    shape: projection.shape(rows)?,
                 });
             }
         }
@@ -606,33 +584,30 @@ impl Workspace {
         if !self.vendor_fp8.is_enabled() {
             return Ok(());
         }
-        let mut shapes: BTreeMap<(usize, usize, usize), TensorId> = BTreeMap::new();
+        let mut shapes: BTreeMap<ProjectionShape, TensorId> = BTreeMap::new();
         for &rows in widths {
             if rows < super::BLOCK_FP8_LT_MIN_ROWS {
                 continue;
             }
-            for node in &graph.nodes {
-                if !quantized(node, weights)
-                    || (rows >= PREFILL_LANES && Some(node.outputs[0]) == graph.logits)
+            for projection in weights.projections_of(graph) {
+                if projection.activation.is_none()
+                    || (rows >= PREFILL_LANES && projection.is_head())
+                    || !matches!(
+                        projection.weight,
+                        Some(ProjectionWeight::Fp8Block(_, _, Some(_)))
+                    )
                 {
                     continue;
                 }
-                let Some(ProjectionWeight::Fp8Block(_, _, Some(_))) =
-                    weights.projections.get(&node.inputs[1])
-                else {
-                    continue;
-                };
-                let outputs = elements(graph, node.outputs[0])?;
-                let columns = elements(graph, node.inputs[0])?;
                 shapes
-                    .entry((rows, outputs, columns))
-                    .or_insert(node.inputs[1]);
+                    .entry(projection.shape(rows)?)
+                    .or_insert(projection.weight_id);
             }
         }
         if shapes.is_empty() || !self.vendor_fp8.verify_block_support() {
             return Ok(());
         }
-        for ((rows, outputs, columns), weight_id) in shapes {
+        for ([rows, outputs, columns], weight_id) in shapes {
             let Some(ProjectionWeight::Fp8Block(codes, _, Some(compact))) =
                 weights.projections.get(&weight_id)
             else {

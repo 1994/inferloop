@@ -16,10 +16,11 @@ use crate::resident::readout::activations::take_readout;
 use crate::resident::readout::prompt_logits;
 use crate::resident::recurrent_lowering::ordered_width;
 use crate::resident::recurrent_prefill;
+use crate::resident::weights::ActivationQuantization;
 use crate::resident::{ActivationArena, ActivationDtype, ProgramWeights};
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::Buffer;
-use infer_ir::{DataflowGraph, TensorOp};
+use infer_ir::DataflowGraph;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -70,17 +71,13 @@ impl Partials {
         lanes: usize,
     ) -> Result<BTreeMap<usize, usize>> {
         let mut extents = BTreeMap::new();
-        for node in &graph.nodes {
-            if node.op != TensorOp::Linear
-                || weights.input_scales.contains_key(&node.inputs[1])
-                || !weights
-                    .projections
-                    .get(&node.inputs[1])
-                    .is_some_and(ProjectionWeight::is_nvfp4)
+        for projection in weights.projections_of(graph) {
+            if matches!(projection.activation, Some(ActivationQuantization::Fp4(_)))
+                || !projection.weight.is_some_and(ProjectionWeight::is_nvfp4)
             {
                 continue;
             }
-            let rows = tensor_elements(graph, node.outputs[0])?;
+            let [_, rows, _] = projection.shape(lanes)?;
             extents.insert(rows, elements(&[PREFILL_SPLIT_K, lanes, rows])?);
         }
         Ok(extents)

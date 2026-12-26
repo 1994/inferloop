@@ -1583,21 +1583,6 @@ fn allocate_nvfp4_workspace(
     Ok(nvfp4)
 }
 
-fn logits_weight_id(graph: &DataflowGraph) -> Result<infer_core::TensorId> {
-    let logits_id = graph
-        .logits
-        .ok_or_else(|| Error::unsupported("ragged program requires a logits output"))?;
-    let node = graph
-        .nodes
-        .iter()
-        .find(|node| node.op == TensorOp::Linear && node.outputs.contains(&logits_id))
-        .ok_or_else(|| Error::unsupported("ragged logits node missing"))?;
-    node.inputs
-        .get(1)
-        .copied()
-        .ok_or_else(|| Error::unsupported("ragged logits weight input missing"))
-}
-
 fn allocate_readout_buffers(
     device: &CudaDevice,
     config: &RaggedConfig,
@@ -1699,7 +1684,10 @@ fn capture_readout_rungs(
     buffers: (&Allocation<f32>, &Allocation<f32>, &Allocation<i32>),
     (hidden, vocabulary, rungs): (usize, usize, &[usize]),
 ) -> Result<Vec<ReadoutRung>> {
-    let weight_id = logits_weight_id(graph)?;
+    let weight_id = weights
+        .head(graph)
+        .ok_or_else(|| Error::unsupported("ragged program requires a projected logits output"))?
+        .weight_id;
     let weight = weights
         .projections
         .get(&weight_id)
@@ -1765,15 +1753,7 @@ fn warm_delegated(
         return;
     }
     let bf16_out = weights.activation_dtype == ActivationDtype::Bf16;
-    let logits_weight = graph
-        .logits
-        .and_then(|logits_id| {
-            graph
-                .nodes
-                .iter()
-                .find(|node| node.op == TensorOp::Linear && node.outputs.contains(&logits_id))
-        })
-        .and_then(|node| node.inputs.get(1).copied());
+    let logits_weight = weights.head(graph).map(|head| head.weight_id);
     let wide = ActivationArena::wide_projections(graph);
     for (id, weight) in &weights.projections {
         if Some(*id) == logits_weight {

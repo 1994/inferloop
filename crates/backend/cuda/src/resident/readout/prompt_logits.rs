@@ -30,30 +30,17 @@ pub fn supported(graph: &infer_ir::DataflowGraph, weights: &ProgramWeights) -> b
 /// one-row logits slot: the projection must lower in [`Mode::Logits`], and its input row must
 /// tile evenly.
 pub fn row_elements(graph: &infer_ir::DataflowGraph, weights: &ProgramWeights) -> Option<usize> {
-    let logits = graph.logits?;
-    let node = graph
-        .nodes
-        .iter()
-        .find(|node| node.outputs.first() == Some(&logits))?;
-    let weight = node
-        .inputs
-        .get(1)
-        .and_then(|id| weights.projections.get(id))?;
-    let hidden = graph
-        .tensors
-        .iter()
-        .find(|tensor| tensor.id == node.inputs[0])
-        .and_then(|tensor| tensor.elements().ok())?;
-    let outputs = weight.shape()[0];
-    let keeps_one = node.op == infer_ir::TensorOp::Linear
-        && hidden.is_multiple_of(ROW_TILE)
-        && lower(
-            Format::of(weight),
-            weights.activation_quantization(node.inputs[1]),
-            Mode::Logits,
-            [1, outputs, hidden],
-        )
-        .is_ok_and(|lowering| matches!(lowering, Lowering::Quantized(_) | Lowering::Matvec));
+    let head = weights.head(graph)?;
+    let [rows, outputs, hidden] = head.shape(1).ok()?;
+    let lowering = lower(
+        Format::of(head.weight?),
+        head.activation,
+        Mode::Logits,
+        [rows, outputs, hidden],
+    );
+    let keeps_one = hidden.is_multiple_of(ROW_TILE)
+        && lowering
+            .is_ok_and(|lowering| matches!(lowering, Lowering::Quantized(_) | Lowering::Matvec));
     keeps_one.then_some(hidden)
 }
 

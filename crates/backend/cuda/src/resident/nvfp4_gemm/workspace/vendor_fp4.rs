@@ -12,12 +12,11 @@ use crate::kernel_source::runtime::{Allocation, bf16, f8e4m3fn};
 use crate::mlp::ProjectionWeight;
 use crate::resident::ProgramWeights;
 use crate::resident::arena::SlotMemory;
+use crate::resident::weights::ActivationQuantization;
 use crate::resident::weights::activation::ActivationDtype;
-
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{Bf16, Buffer, Kernels, Recording};
-use infer_ir::{DataflowGraph, TensorOp};
-use std::collections::BTreeMap;
+use infer_ir::DataflowGraph;
 
 /// Extents of one gated MLP over `rows` token rows.
 #[derive(Clone, Copy, Debug)]
@@ -58,22 +57,10 @@ pub fn scale_tile_bytes(
     if !weights.attention_profile.is_bf16() && weights.activation_dtype != ActivationDtype::Bf16 {
         return Ok(0);
     }
-    let extents = graph
-        .tensors
-        .iter()
-        .map(|tensor| Ok((tensor.id, tensor.elements()?)))
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    let extent = |id| {
-        extents
-            .get(id)
-            .copied()
-            .ok_or_else(|| Error::invariant("projection tensor budget"))
-    };
     let mut widest = 0;
-    for node in &graph.nodes {
-        if node.op == TensorOp::Linear && weights.input_scales.contains_key(&node.inputs[1]) {
-            let shape = [rows, extent(&node.outputs[0])?, extent(&node.inputs[0])?];
-            widest = widest.max(tiled_bytes(shape).unwrap_or_default());
+    for projection in weights.projections_of(graph) {
+        if matches!(projection.activation, Some(ActivationQuantization::Fp4(_))) {
+            widest = widest.max(tiled_bytes(projection.shape(rows)?).unwrap_or_default());
         }
     }
     u64::try_from(widest).map_err(|_| Error::invalid("FP4 scale tile budget"))

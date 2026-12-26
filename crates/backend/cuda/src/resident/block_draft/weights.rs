@@ -497,14 +497,9 @@ fn shared_target(
         .find(|node| node.op == TensorOp::Embedding)
         .and_then(|node| target.embeddings.get(&node.inputs[0]))
         .ok_or_else(|| Error::invalid("target has no bound token embedding"))?;
-    let logits = graph
-        .logits
-        .ok_or_else(|| Error::invalid("target graph has no logits"))?;
-    let head = graph
-        .nodes
-        .iter()
-        .find(|node| node.outputs.contains(&logits) && node.op == TensorOp::Linear)
-        .and_then(|node| target.projections.get(&node.inputs[1]))
+    let head = target
+        .head(graph)
+        .and_then(|head| head.weight)
         .ok_or_else(|| Error::invalid("target has no bound language-model head"))?;
     Ok((embedding.clone(), head.clone()))
 }
