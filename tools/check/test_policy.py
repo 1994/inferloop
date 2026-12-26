@@ -476,7 +476,12 @@ class ColdPathTest(unittest.TestCase):
     def test_legacy_ratchet_rejects_growth_and_stale_entries(self):
         rel = "crates/backend/cuda/src/executor/execution.rs"
         root = self.build(
-            {rel: "fn step(d: &CudaDevice) { let _ = d.drain(ColdPath::legacy_step_boundary()); }\n"}
+            {
+                rel: (
+                    "fn step(d: &CudaDevice) { "
+                    "let _ = d.drain(ColdPath::legacy_step_boundary()); }\n"
+                )
+            }
         )
         with self.assertRaises(SystemExit):
             policy.check_cold_path(root, {})
