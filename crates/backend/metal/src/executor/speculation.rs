@@ -1341,8 +1341,7 @@ impl MetalBackend {
                 .arena
                 .sequence(state)
                 .and_then(|s| s.speculation.as_ref())
-                .map(|s| s.last_hidden().to_vec())
-                .unwrap_or_default();
+                .map_or_default(|s| s.last_hidden().to_vec());
             let _ = mtp.step_one(state, chain[0], committed_len - MTP_KV_OFFSET, &last_h)?;
             for (j, &tok) in accepted.iter().enumerate() {
                 let _ = mtp.step_one(state, tok, committed_len + j, &verify_hidden[j])?;
@@ -1366,8 +1365,7 @@ impl MetalBackend {
             let hidden = seq
                 .speculation
                 .as_ref()
-                .map(|s| s.last_hidden().to_vec())
-                .unwrap_or_default();
+                .map_or_default(|s| s.last_hidden().to_vec());
             (seq.tokens.clone(), hidden)
         };
         let mut dispatches = 0usize;

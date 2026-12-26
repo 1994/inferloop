@@ -76,7 +76,7 @@ pub fn update_summary(
     };
     Ok(summary)
 }
-pub(super) fn shape(summary: &BatchCostSummary) -> Shape {
+pub(super) const fn shape(summary: &BatchCostSummary) -> Shape {
     Shape {
         role: match summary.roles {
             ROLE_PREFILL_BIT => ExecutionRole::Prefill,

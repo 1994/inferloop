@@ -777,8 +777,14 @@ fn validate_ready(
     }
     scratch.requests.sort_unstable();
     scratch.states.sort_unstable();
-    if scratch.requests.windows(2).any(|pair| pair[0] == pair[1])
-        || scratch.states.windows(2).any(|pair| pair[0] == pair[1])
+    if scratch
+        .requests
+        .array_windows()
+        .any(|[left, right]| left == right)
+        || scratch
+            .states
+            .array_windows()
+            .any(|[left, right]| left == right)
     {
         return Err(Error::invalid("aliased ready work"));
     }

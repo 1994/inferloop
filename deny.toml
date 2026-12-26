@@ -37,7 +37,6 @@ skip = [
     { crate = "base64@0.22.1", reason = "postgres-protocol (every 0.6 release, used by the PostgreSQL record store) requires base64 0.22; the services use 0.23. Remove when postgres-protocol moves." },
     { crate = "block-buffer@0.10.4", reason = "sha2 0.10 from cuTile 0.4 requires 0.10; sha2 0.11 uses 0.12. Remove together with the sha2 0.10 skip." },
     { crate = "const-oid@0.9.6", reason = "x509-cert 0.2 requires 0.9 while digest 0.11 (hmac and md-5 for PostgreSQL authentication) uses 0.10. Remove when x509-cert moves." },
-    { crate = "core-foundation@0.9.4", reason = "Metal and system-configuration require 0.9 while native TLS certificates use 0.10; remove after their supported ranges converge." },
     { crate = "cpufeatures@0.2.17", reason = "sha2 0.10 from cuTile 0.4 requires 0.2; sha2 0.11 uses 0.3. Remove together with the sha2 0.10 skip." },
     { crate = "crypto-common@0.1.7", reason = "sha2 0.10 from cuTile 0.4 requires 0.1; sha2 0.11 uses 0.2. Remove together with the sha2 0.10 skip." },
     { crate = "digest@0.10.7", reason = "sha2 0.10 from cuTile 0.4 requires 0.10; sha2 0.11 uses 0.11. Remove together with the sha2 0.10 skip." },

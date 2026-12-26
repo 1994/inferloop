@@ -306,7 +306,7 @@ impl<D: Device> StateArena<D> {
     }
 
     #[must_use]
-    pub fn has_kv(&self) -> bool {
+    pub const fn has_kv(&self) -> bool {
         !self.kv_buffers.is_empty()
     }
 
@@ -316,7 +316,7 @@ impl<D: Device> StateArena<D> {
     }
 
     #[must_use]
-    pub fn kv_free_blocks(&self) -> usize {
+    pub const fn kv_free_blocks(&self) -> usize {
         self.kv.free_blocks()
     }
 
@@ -875,8 +875,7 @@ impl<D: IdleBufferIo> StateArena<D> {
         };
         let old_blocks = self
             .sequence_mut(id)
-            .map(|s| take(&mut s.blocks))
-            .unwrap_or_default();
+            .map_or_default(|s| take(&mut s.blocks));
         if !old_blocks.is_empty() {
             self.kv.release(&old_blocks)?;
         }

@@ -45,7 +45,7 @@ async fn registered_schemes_open_and_unknown_ones_are_named() -> Result<()> {
         unknown.as_ref().map(|error| error.code),
         Some(ErrorCode::Unsupported)
     );
-    let message = unknown.map(|error| error.message).unwrap_or_default();
+    let message = unknown.map_or_default(|error| error.message);
     assert!(
         message.contains("custom") && message.contains("memory"),
         "{message}"

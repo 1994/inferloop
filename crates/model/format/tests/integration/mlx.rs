@@ -14,16 +14,13 @@ const FIXTURE: &str = include_str!(concat!(
     reason = "the fixture stores MLX float32 values; JSON widened them to f64 losslessly"
 )]
 fn floats(value: &Value) -> Vec<f32> {
-    value
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_f64)
-                .map(|v| v as f32)
-                .collect()
-        })
-        .unwrap_or_default()
+    value.as_array().map_or_default(|items| {
+        items
+            .iter()
+            .filter_map(Value::as_f64)
+            .map(|v| v as f32)
+            .collect()
+    })
 }
 
 fn words(value: &Value) -> Result<Vec<u8>, Box<dyn Error>> {

@@ -176,7 +176,7 @@ fn sparse_rows(slots: usize, verify: usize) -> Result<usize> {
 
 /// Whether three-lane verification runs only on the grouped kernel, which attends in F32: paged
 /// KV under a profile whose queries the stacked tensor-core kernel must not round.
-fn verifies_grouped(weights: &ProgramWeights) -> bool {
+const fn verifies_grouped(weights: &ProgramWeights) -> bool {
     !weights.attention_profile.is_bf16()
         && matches!(
             weights.kv_element,

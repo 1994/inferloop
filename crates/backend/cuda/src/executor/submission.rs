@@ -59,8 +59,7 @@ impl Submission {
         let sampling = executor
             .timer
             .lock()
-            .map(|guard| guard.sampling_flag())
-            .unwrap_or_default();
+            .map_or_default(|guard| guard.sampling_flag());
         let timer = TimerBinding {
             device: device.clone(),
             timer: Arc::clone(&executor.timer),

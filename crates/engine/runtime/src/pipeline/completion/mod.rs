@@ -28,8 +28,8 @@ impl CompletedBatch {
         if outputs.len() != step.work.len()
             || outputs.len() > infer_gpu_api::MAX_SUBMISSION_BATCH
             || outputs
-                .windows(2)
-                .any(|pair| pair[0].request == pair[1].request)
+                .array_windows()
+                .any(|[left, right]| left.request == right.request)
             || step.work.iter().any(|work| {
                 outputs
                     .binary_search_by_key(&work.request, |output| output.request)

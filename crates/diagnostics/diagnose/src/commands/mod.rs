@@ -12,12 +12,21 @@ use crate::{
     registry::CommandEffect, registry::CommandOutput, registry::CommandRegistry,
 };
 use infer_core::Result;
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NoParams {}
+#[expect(
+    clippy::empty_enums,
+    reason = "Serde generates an empty field enum for a strict empty object"
+)]
+mod empty {
+    use serde::Deserialize;
+
+    #[derive(Clone, Copy, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct NoParams {}
+}
+pub use empty::NoParams;
 
 fn object(properties: Value, required: &[&str]) -> Value {
     let mut schema = serde_json::Map::new();

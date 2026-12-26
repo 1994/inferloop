@@ -6,6 +6,7 @@ use crate::backend::SelectedBackend;
 use infer_core::{Error, Result};
 use infer_ir::PrecisionPlan;
 use infer_models::gguf::gguf_requirements;
+use infer_models::gguf::is_gguf_path;
 use infer_models::{READOUTS_FILE, TensorSet};
 use infer_runtime::{Engine, RuntimeConfig};
 use infer_workloads::ProjectionWorkloads;
@@ -53,10 +54,7 @@ pub fn configured_engine(
         ..choice
     };
     if let Some(package) = package {
-        if package
-            .extension()
-            .is_some_and(|extension| extension == "gguf")
-        {
+        if is_gguf_path(package) {
             let required = gguf_requirements(package)?;
             backend::formats(choice.kind)?.require(required.checkpoint, &required.encodings)?;
         }

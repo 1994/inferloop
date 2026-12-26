@@ -211,14 +211,10 @@ impl MemoryRecordStore {
         let version = Version::new(records.last_version);
         records.clock += 1;
         let last_used = records.clock;
-        let log = records
-            .entries
-            .remove(key)
-            .map(|entry| {
-                records.bytes -= entry.bytes;
-                entry.log
-            })
-            .unwrap_or_default();
+        let log = records.entries.remove(key).map_or_default(|entry| {
+            records.bytes -= entry.bytes;
+            entry.log
+        });
         records.bytes += new_bytes;
         records.entries.insert(
             key.clone(),

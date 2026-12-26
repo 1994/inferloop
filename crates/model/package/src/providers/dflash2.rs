@@ -702,7 +702,11 @@ impl DraftGeometry {
                 "draft block is wider than the sliding window",
             ));
         }
-        if self.target_taps.is_empty() || self.target_taps.windows(2).any(|pair| pair[0] >= pair[1])
+        if self.target_taps.is_empty()
+            || self
+                .target_taps
+                .array_windows()
+                .any(|[left, right]| left >= right)
         {
             return Err(Error::invalid(
                 "draft target taps must be a non-empty ascending list",

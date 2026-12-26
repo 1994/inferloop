@@ -13,12 +13,12 @@ workspace = true
 
 [features]
 default = []
-tile = ["dep:cutile", "dep:cuda-core", "dep:sha2", "infer-cuda-kernels/fatbin"]
+tile = ["dep:infer-core", "dep:infer-ir", "dep:cutile", "dep:cuda-core", "dep:sha2", "dep:infer-cuda-kernels", "infer-cuda-kernels/fatbin"]
 
 [dependencies]
-infer-core.workspace = true
-infer-ir.workspace = true
-infer-cuda-kernels.workspace = true
+infer-core = { workspace = true, optional = true }
+infer-ir = { workspace = true, optional = true }
+infer-cuda-kernels = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]

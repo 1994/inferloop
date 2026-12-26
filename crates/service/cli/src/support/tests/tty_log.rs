@@ -152,7 +152,7 @@ fn hands_off_to_standard_runtime_logs_immediately_after_listening() {
         emit_post_startup_requests();
     });
 
-    let captured = seen.lock().map(|guard| guard.clone()).unwrap_or_default();
+    let captured = seen.lock().map_or_default(|guard| guard.clone());
     assert_eq!(captured, vec!["infer::http", "infer::request"]);
 }
 

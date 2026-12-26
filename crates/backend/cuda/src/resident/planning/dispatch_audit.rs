@@ -449,7 +449,7 @@ impl DensePrompt {
     }
 }
 
-fn classify_dense_prompt(
+const fn classify_dense_prompt(
     weights: &ProgramWeights,
     (width, outputs, columns): (usize, usize, usize),
     cublas: bool,

@@ -54,8 +54,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         let running: BTreeSet<_> = self
             .inflight
             .as_ref()
-            .map(|s| s.step.work.iter().map(|w| w.request).collect())
-            .unwrap_or_default();
+            .map_or_default(|s| s.step.work.iter().map(|w| w.request).collect());
         let mut active = 0;
         for (id, r) in self.host.requests.iter() {
             let queued = self.host.queues.state(*id);

@@ -25,7 +25,7 @@ pub fn attach_tap_projection(
     if graph.features.is_some() {
         return Err(Error::invalid("graph already carries draft features"));
     }
-    if taps.is_empty() || taps.windows(2).any(|pair| pair[0] >= pair[1]) {
+    if taps.is_empty() || taps.array_windows().any(|[left, right]| left >= right) {
         return Err(Error::invalid(
             "draft taps must be a non-empty ascending list",
         ));

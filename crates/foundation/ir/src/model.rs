@@ -386,7 +386,7 @@ impl ModelIr {
                     if *query_heads == 0
                         || *kv_heads == 0
                         || *head_dim == 0
-                        || query_heads % kv_heads != 0
+                        || !query_heads.is_multiple_of(*kv_heads)
                         || *sliding_window == Some(0)
                     {
                         return Err(Error::invalid("invalid attention dimensions"));
@@ -404,7 +404,7 @@ impl ModelIr {
                     ..
                 } if [*key_heads, *value_heads, *key_dim, *value_dim, *conv_kernel]
                     .contains(&0)
-                    || value_heads % key_heads != 0 =>
+                    || !value_heads.is_multiple_of(*key_heads) =>
                 {
                     return Err(Error::invalid("invalid linear attention dimensions"));
                 }

@@ -7,6 +7,7 @@ use crate::providers::dspine::{
     clamp_window_to_target, declares_dspine, declares_dspine2, is_native_config, parse_dspine,
 };
 use crate::providers::solospec::is_solospec_dir;
+use crate::storage::gguf::is_gguf_path;
 use crate::storage::gguf::{GgufPackage, GgufSlot};
 use crate::storage::source::TensorFiles;
 use crate::{ModelRegistry, PackageSource, TensorDtype};
@@ -140,10 +141,7 @@ impl QuantizedPackage {
         if is_solospec_dir(root) {
             return self.attach_solospec_package(root);
         }
-        if root
-            .extension()
-            .is_some_and(|extension| extension == "gguf")
-        {
+        if is_gguf_path(root) {
             return self.attach_dflash2_gguf(registry, root, lower_features);
         }
         let source = PackageSource::open_with(registry, root)?;

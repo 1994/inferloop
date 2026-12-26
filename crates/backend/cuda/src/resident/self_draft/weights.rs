@@ -283,14 +283,14 @@ impl AdapterOverlay {
     /// Number of target projections carrying a `LoRA` pair.
     #[must_use]
     #[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.layers.len()
     }
 
     /// Whether the overlay carries no projections.
     #[must_use]
     #[expect(dead_code, reason = "wired into two-pass executor in Phase 2F")]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.layers.is_empty()
     }
 }

@@ -160,7 +160,7 @@ impl SampledVideo {
         let index_exact = u64::try_from(last).is_ok_and(|index| index <= MAX_EXACT_FILTER_INDEX);
         if last >= metadata.frames
             || !index_exact
-            || indices.windows(2).any(|pair| pair[0] >= pair[1])
+            || indices.array_windows().any(|[left, right]| left >= right)
         {
             return Err(Error::invalid(
                 "video frame indices must be ordered and in range",

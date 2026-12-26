@@ -229,9 +229,9 @@ metal_checks() {
 }
 
 msrv_checks() {
-    CARGO_TARGET_DIR=target/msrv cargo +1.90.0 check --locked -p infer-cli --no-default-features
+    CARGO_TARGET_DIR=target/msrv cargo +1.101.0 check --locked -p infer-cli --no-default-features
     # `infer-cpu-bench` and `infer-build` are workspace members checked here under MSRV.
-    CARGO_TARGET_DIR=target/msrv cargo +1.90.0 check --locked --workspace --exclude infer-backend-cuda --all-targets
+    CARGO_TARGET_DIR=target/msrv cargo +1.101.0 check --locked --workspace --exclude infer-backend-cuda --all-targets
 }
 
 linux_checks() {

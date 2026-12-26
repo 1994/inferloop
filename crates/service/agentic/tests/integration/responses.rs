@@ -67,10 +67,7 @@ struct Scripted {
 
 impl Scripted {
     fn cancelled(&self) -> Vec<RequestId> {
-        self.cancelled
-            .lock()
-            .map(|ids| ids.clone())
-            .unwrap_or_default()
+        self.cancelled.lock().map_or_default(|ids| ids.clone())
     }
 }
 

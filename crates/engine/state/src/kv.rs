@@ -96,7 +96,7 @@ impl<P: KvPrefix> KvPages<P> {
         self.pool.capacity()
     }
     #[must_use]
-    pub fn free_blocks(&self) -> usize {
+    pub const fn free_blocks(&self) -> usize {
         self.pool.free_blocks()
     }
     #[must_use]

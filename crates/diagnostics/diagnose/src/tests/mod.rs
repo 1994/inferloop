@@ -5,6 +5,7 @@ use crate::{
 };
 use infer_test_support::fixtures as support;
 
+use crate::commands::NoParams;
 use infer_core::{Error, ModelId, RequestId, Result};
 use infer_ir::{
     CanonicalRequest, ExecutionStats, FinishedState, LayerProbe, OpTrace, PrecisionPlan, Qos,
@@ -12,7 +13,6 @@ use infer_ir::{
 };
 use infer_kernel_api::KernelRegistry;
 use infer_runtime::{Engine, RuntimeConfig};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, collections::BTreeSet, io::Cursor};
 
@@ -132,10 +132,7 @@ fn discovery_matches_registered_commands_and_legacy_aliases() -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Empty {}
-fn count(context: &mut usize, _: Empty) -> Value {
+fn count(context: &mut usize, _: NoParams) -> Value {
     *context += 1;
     json!(*context)
 }

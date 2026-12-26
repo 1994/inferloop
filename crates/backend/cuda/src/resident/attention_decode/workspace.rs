@@ -533,10 +533,7 @@ impl Workspace {
             self.precise_prefill.retain(|(_, width), _| *width != lanes);
             return;
         }
-        let architecture = device
-            .profile()
-            .map(|p| p.architecture.clone())
-            .unwrap_or_default();
+        let architecture = device.profile().map_or_default(|p| p.architecture.clone());
         let mut choices = BTreeMap::new();
         for node in &graph.nodes {
             let TensorOp::Attention {

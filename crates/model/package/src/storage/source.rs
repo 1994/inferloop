@@ -7,6 +7,7 @@
 use crate::constants::{CONFIG_MAX_BYTES, F32_BYTES_U64, MIB_U64};
 use crate::storage::gguf::GgufPackage;
 use crate::storage::gguf::GgufVisionPackage;
+use crate::storage::gguf::is_gguf_path;
 use crate::storage::package::read_bounded;
 use crate::{ModelRegistry, package_path};
 use crate::{SafetensorsFile, SafetensorsIndex, TensorHeader};
@@ -349,10 +350,7 @@ impl PackageSource {
         let root = given
             .canonicalize()
             .map_err(|e| Error::invalid(e.to_string()))?;
-        if root
-            .extension()
-            .is_some_and(|extension| extension == "gguf")
-        {
+        if is_gguf_path(&root) {
             // The mmproj sibling is found beside the path as given, as the loader finds it: a
             // linked `.gguf` canonicalizes into another directory, which would leave the
             // deployment text-only while the loader binds a vision tower.

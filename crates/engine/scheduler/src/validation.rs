@@ -58,13 +58,21 @@ impl ValidationScratch {
                 .map(|(index, row)| (row.request, index)),
         );
         self.ready.sort_unstable();
-        if self.ready.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        if self
+            .ready
+            .array_windows()
+            .any(|[left, right]| left.0 == right.0)
+        {
             return Err(Error::invariant("duplicate validation candidate"));
         }
         self.states.clear();
         self.states.extend(ready.iter().map(|item| item.state));
         self.states.sort_unstable();
-        if self.states.windows(2).any(|pair| pair[0] == pair[1]) {
+        if self
+            .states
+            .array_windows()
+            .any(|[left, right]| left == right)
+        {
             return Err(Error::invariant("aliased validation state"));
         }
         self.work_index.clear();

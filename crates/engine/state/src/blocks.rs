@@ -58,7 +58,7 @@ impl BlockPool {
         self.slots.len()
     }
     #[must_use]
-    pub fn free_blocks(&self) -> usize {
+    pub const fn free_blocks(&self) -> usize {
         self.free.len()
     }
     #[must_use]

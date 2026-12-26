@@ -1961,9 +1961,15 @@ impl BatchBuilder<'_> {
             return Ok(false);
         };
         self.clear_narrow_cache();
-        for member in index + 1..index + consumed {
-            if let Some(active_boundaries) = boundaries.as_deref_mut() {
-                active_boundaries.boundary(scope, member, &self.graph.nodes[member])?;
+        if let Some(active_boundaries) = boundaries.as_deref_mut() {
+            let start = index + 1;
+            let members = self
+                .graph
+                .nodes
+                .get(start..index + consumed)
+                .ok_or_else(|| Error::invariant("fused prompt nodes outside graph"))?;
+            for (offset, node) in members.iter().enumerate() {
+                active_boundaries.boundary(scope, start + offset, node)?;
             }
         }
         *fused_second = Some(index + consumed - 1);

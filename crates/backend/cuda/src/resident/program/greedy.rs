@@ -127,8 +127,7 @@ impl DeviceProgram {
             return Err(Error::unsupported("device greedy readout unavailable"));
         }
         let previous = self.hidden.clone();
-        let external =
-            external.map_or_else(|| ExternalInput::Device(&previous), ExternalInput::Host);
+        let external = external.map_or(ExternalInput::Device(&previous), ExternalInput::Host);
         self.prepare_step_async(
             token,
             [position; ROTARY_AXES],

@@ -3,7 +3,7 @@ use crate::database::{Dialect, SqlCell, SqlDatabase, SqlRow, SqlTransaction, Sql
 use bytes::BytesMut;
 use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod};
 use infer_core::{Error, ErrorCode, Result};
-use rustls::crypto::ring::default_provider;
+use rustls::crypto::ring;
 use rustls::{ClientConfig, RootCertStore};
 use std::error::Error as StdError;
 use std::fmt;
@@ -86,8 +86,12 @@ fn tls() -> Result<ClientConfig> {
             "no system root certificates for postgres TLS; use sslmode=disable for plaintext",
         ));
     }
+    #[expect(
+        deprecated,
+        reason = "Keep the workspace ring provider until the TLS provider migration"
+    )]
     Ok(
-        ClientConfig::builder_with_provider(Arc::new(default_provider()))
+        ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
             .with_safe_default_protocol_versions()
             .map_err(|error| Error::new(ErrorCode::Backend, format!("postgres TLS: {error}")))?
             .with_root_certificates(roots)

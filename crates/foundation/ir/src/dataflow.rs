@@ -472,9 +472,9 @@ impl DataflowGraph {
             .map(|s| s.id)
             .collect();
         if let Some(input) = self.input {
-            if !specs
+            if specs
                 .get(&input)
-                .is_some_and(|t| t.storage == TensorStorage::Activation)
+                .is_none_or(|t| t.storage != TensorStorage::Activation)
             {
                 return Err(Error::invalid("graph input must be an activation"));
             }
@@ -489,17 +489,17 @@ impl DataflowGraph {
                 return Err(Error::invalid("graph input used before definition"));
             }
             for id in &node.states {
-                if !specs
+                if specs
                     .get(id)
-                    .is_some_and(|t| matches!(t.storage, TensorStorage::State { .. }))
+                    .is_none_or(|t| !matches!(t.storage, TensorStorage::State { .. }))
                 {
                     return Err(Error::invalid("invalid graph state binding"));
                 }
             }
             for id in &node.outputs {
-                if !specs
+                if specs
                     .get(id)
-                    .is_some_and(|t| t.storage == TensorStorage::Activation)
+                    .is_none_or(|t| t.storage != TensorStorage::Activation)
                     || !available.insert(*id)
                 {
                     return Err(Error::invalid("graph output has multiple writers"));
