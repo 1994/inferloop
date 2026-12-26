@@ -6,6 +6,7 @@ use crate::RuntimeConfig;
 use crate::constants::MAX_POLL_INTERVAL_US;
 use crate::placement::{PlacementPair, PlacementReport, ThreadPlacement};
 use infer_core::{Error, Result};
+use infer_ir::IdleCause;
 use infer_spi::event::{CpuStage, EventKind, ObjectKind, SemanticEvent};
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
@@ -171,6 +172,12 @@ impl<B: infer_spi::BackendProvider, P: infer_spi::SchedulingPolicy> crate::Engin
         Ok(())
     }
     pub(crate) fn cpu_stage(&mut self, stage: CpuStage, id: u64, start: Instant, items: usize) {
+        let elapsed = start.elapsed();
+        if matches!(stage, CpuStage::Ready | CpuStage::Planning) {
+            let elapsed_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+            self.step_gap
+                .add_cause(IdleCause::InputPreparation, elapsed_ns);
+        }
         if self.replaying {
             return;
         }
@@ -181,7 +188,7 @@ impl<B: infer_spi::BackendProvider, P: infer_spi::SchedulingPolicy> crate::Engin
             reserved: stage as u32,
             object_id: self.program.id.get(),
             correlation_id: id,
-            arg0: u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
+            arg0: u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
             arg1: items as u64,
         });
     }

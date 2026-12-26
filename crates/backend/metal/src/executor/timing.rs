@@ -116,6 +116,7 @@ impl DeviceTimer {
             }],
             segments: Vec::new(),
             host: Vec::new(),
+            ..DeviceTimingSample::default()
         };
         let Some(stamps) = &self.stamps else {
             return Ok(Some(sample));

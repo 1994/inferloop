@@ -16,7 +16,7 @@ use crate::resident::ragged_program::{
 };
 use crate::resident::slot_batch::SlotPool;
 use infer_core::{Error, Result};
-use infer_ir::{ExecutionInput, ExecutionTask, ModelOutput, OutputReadout, TaskOutput};
+use infer_ir::{ExecutionInput, ExecutionTask, IdleCause, ModelOutput, OutputReadout, TaskOutput};
 use std::collections::BTreeSet;
 use std::mem::take;
 
@@ -603,18 +603,20 @@ impl CudaExecutor {
                 state.program.note_burst(new_pos);
                 let out = state.output(task.tokens.readout(), next_token, row_logits);
                 if let Some(covered) = reusable_prefix(state, task, inside)
-                    && let Some(snapshot) = slot_prefix(
-                        self.loaded.device(),
-                        &self.loaded,
-                        (
-                            self.slots.as_mut(),
-                            self.drafter.pool(),
-                            self.drafter.model_ref(),
-                        ),
-                        state,
-                        (item.slot, covered, SnapshotPositions::chunk(state, covered)),
-                        None,
-                    )?
+                    && let Some(snapshot) = profiling::idle_cause(IdleCause::Transfer, || {
+                        slot_prefix(
+                            self.loaded.device(),
+                            &self.loaded,
+                            (
+                                self.slots.as_mut(),
+                                self.drafter.pool(),
+                                self.drafter.model_ref(),
+                            ),
+                            state,
+                            (item.slot, covered, SnapshotPositions::chunk(state, covered)),
+                            None,
+                        )
+                    })?
                 {
                     snapshots.push(PendingSnapshot {
                         snapshot,

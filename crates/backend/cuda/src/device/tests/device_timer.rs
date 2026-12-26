@@ -4,7 +4,26 @@ use infer_core::{Error, Result};
 use infer_ir::DeviceTimingConfig;
 use infer_ir::DeviceTimingMode;
 use infer_ir::TimedPhase::{Decode, Draft, Other, Verify};
-use infer_ir::{OpClass, TimedGraph, TimedSegment};
+use infer_ir::{IdleCause, OpClass, TimedGraph, TimedSegment};
+
+#[test]
+fn intra_step_idle_attributes_only_other_intervals() {
+    let marks = [
+        (0, Other, [0, 0, 0, 0]),
+        (100, Draft, [0, 0, 40, 0]),
+        (500, Other, [99, 99, 99, 99]),
+        (700, Verify, [10, 20, 0, 150]),
+        (1_200, Other, [0, 0, 0, 500]),
+        (1_300, Other, [0, 0, 0, 100]),
+    ];
+    let idle = intra_step_idle(&marks);
+    assert_eq!(idle.total_ns, 400);
+    assert_eq!(idle.by_cause(IdleCause::InputPreparation), 40);
+    assert_eq!(idle.by_cause(IdleCause::Transfer), 10);
+    assert_eq!(idle.by_cause(IdleCause::Memory), 20);
+    assert_eq!(idle.by_cause(IdleCause::Completion), 250);
+    assert_eq!(idle.unattributed_ns(), 80);
+}
 
 #[test]
 fn unsampled_timer_ignores_recorded_segments() -> Result<()> {

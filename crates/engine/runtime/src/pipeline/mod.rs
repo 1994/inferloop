@@ -184,6 +184,12 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         if matches!(mode, DriveMode::Schedule) && self.fault.is_none() {
             self.schedule_next(emitted)?;
         }
+        if self.inflight.is_none() {
+            self.step_gap.set_idle_wait(
+                !self.resources_pending.is_empty(),
+                !self.output_pending.is_empty(),
+            );
+        }
         if cfg!(debug_assertions) {
             self.check_invariants()?;
         }

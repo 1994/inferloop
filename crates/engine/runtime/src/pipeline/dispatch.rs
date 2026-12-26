@@ -164,7 +164,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             .ok_or_else(|| Error::invariant("dispatch scratch already borrowed"))?;
         let result = self
             .prepare_dispatch(&step, ready, &mut prepared)
-            .and_then(|()| self.dispatch_prepared_step(&step, &prepared));
+            .and_then(|()| self.dispatch_prepared_step(&step, &prepared, start));
         prepared.clear();
         self.host.dispatch = Some(prepared);
         self.cpu_stage(CpuStage::Dispatch, step.id.get(), start, step.work.len());
@@ -174,6 +174,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         &mut self,
         step: &Arc<StepPlan>,
         prepared: &PreparedDispatch,
+        dispatch_started: Instant,
     ) -> Result<Vec<EngineOutput>> {
         let output_credit = self
             .output_worker
@@ -228,6 +229,10 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         let launched_us = self.backend.launch_accepted(&ticket).map(|_| self.now_us);
         // Install the ticket before committing lifecycle changes, preserving ownership
         // even if a later invariant detects corrupted control state.
+        let dispatch_prep_ns =
+            u64::try_from(dispatch_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let (back_to_back, inter_step_causes_ns) =
+            self.step_gap.take_for_dispatch(dispatch_prep_ns);
         self.inflight = Some(InFlight {
             step: step.clone(),
             ticket,
@@ -236,6 +241,8 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             launched_us,
             cost_queries,
             output_credit,
+            back_to_back,
+            inter_step_causes_ns,
         });
         self.host.queues.dispatch(step.id, &prepared.ids)?;
         self.mark_dispatched_records(step, prepared)?;

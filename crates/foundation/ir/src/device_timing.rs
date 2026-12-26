@@ -289,6 +289,144 @@ impl TimedSegment {
     }
 }
 
+/// Why the GPU was idle while runnable work existed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdleCause {
+    /// Bulk host/device copies, prefix snapshot capture, demotion, or restore.
+    Transfer,
+    /// Driver memory queries, pool reclamation, pressure relief, or pool resize.
+    Memory,
+    /// Scheduling, dispatch, PLE lookup, slot binding, or step input staging.
+    InputPreparation,
+    /// Fencing, readback, sampling commit, follow-up draft work, or result delivery.
+    Completion,
+}
+
+impl IdleCause {
+    /// Every cause, in declaration order; positions index fixed cause arrays.
+    pub const ALL: [Self; 4] = [
+        Self::Transfer,
+        Self::Memory,
+        Self::InputPreparation,
+        Self::Completion,
+    ];
+
+    /// Stable configuration and export name.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Transfer => "transfer",
+            Self::Memory => "memory",
+            Self::InputPreparation => "input_preparation",
+            Self::Completion => "completion",
+        }
+    }
+
+    /// Position in [`Self::ALL`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// GPU idle time attributed to one step, split by cause.
+///
+/// Only measured device gaps (never overlapped host work) are recorded in `total_ns`; any gap
+/// whose host causes sum above the measured gap is scaled proportionally so attributed time
+/// never exceeds `total_ns`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IdleBreakdown {
+    pub total_ns: u64,
+    pub transfer_ns: u64,
+    pub memory_ns: u64,
+    pub input_preparation_ns: u64,
+    pub completion_ns: u64,
+}
+
+impl IdleBreakdown {
+    /// Nanoseconds attributed to `cause`.
+    #[must_use]
+    pub const fn by_cause(&self, cause: IdleCause) -> u64 {
+        match cause {
+            IdleCause::Transfer => self.transfer_ns,
+            IdleCause::Memory => self.memory_ns,
+            IdleCause::InputPreparation => self.input_preparation_ns,
+            IdleCause::Completion => self.completion_ns,
+        }
+    }
+
+    /// Total nanoseconds attributed across the four causes.
+    #[must_use]
+    pub const fn attributed_ns(&self) -> u64 {
+        self.transfer_ns
+            .saturating_add(self.memory_ns)
+            .saturating_add(self.input_preparation_ns)
+            .saturating_add(self.completion_ns)
+    }
+
+    /// Measured idle nanoseconds not attributed to a specific host cause.
+    #[must_use]
+    pub const fn unattributed_ns(&self) -> u64 {
+        self.total_ns.saturating_sub(self.attributed_ns())
+    }
+
+    /// Fold one measured GPU idle gap and the concurrent host-cause durations into this breakdown.
+    ///
+    /// A zero gap records nothing so overlapped host work never inflates GPU idle. When the host
+    /// causes sum above `gap_ns`, each share is scaled proportionally and the integer rounding
+    /// remainder goes to the largest cause so attributed time conserves `gap_ns`.
+    pub fn add_gap(&mut self, gap_ns: u64, host_causes_ns: [u64; IdleCause::ALL.len()]) {
+        if gap_ns == 0 {
+            return;
+        }
+        self.total_ns = self.total_ns.saturating_add(gap_ns);
+        let host_sum: u128 = host_causes_ns.iter().map(|&v| u128::from(v)).sum();
+        if host_sum == 0 {
+            return;
+        }
+        let shares = if host_sum <= u128::from(gap_ns) {
+            host_causes_ns
+        } else {
+            let gap = u128::from(gap_ns);
+            let mut scaled = [0u64; IdleCause::ALL.len()];
+            let mut scaled_sum = 0u64;
+            let mut largest = 0usize;
+            for (index, &value) in host_causes_ns.iter().enumerate() {
+                if value > host_causes_ns[largest] {
+                    largest = index;
+                }
+                let share = u64::try_from(u128::from(value) * gap / host_sum).unwrap_or(0);
+                scaled[index] = share;
+                scaled_sum = scaled_sum.saturating_add(share);
+            }
+            scaled[largest] = scaled[largest].saturating_add(gap_ns.saturating_sub(scaled_sum));
+            scaled
+        };
+        self.transfer_ns = self
+            .transfer_ns
+            .saturating_add(shares[IdleCause::Transfer.index()]);
+        self.memory_ns = self
+            .memory_ns
+            .saturating_add(shares[IdleCause::Memory.index()]);
+        self.input_preparation_ns = self
+            .input_preparation_ns
+            .saturating_add(shares[IdleCause::InputPreparation.index()]);
+        self.completion_ns = self
+            .completion_ns
+            .saturating_add(shares[IdleCause::Completion.index()]);
+    }
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if passes field predicates by reference"
+)]
+const fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 /// The measured timeline of one executed step: enough to aggregate and to draw.
 ///
 /// Device intervals are in time order and cover the step from its first to its last
@@ -303,6 +441,13 @@ pub struct DeviceTimingSample {
     /// Empty unless [`DeviceTimingMode::Node`] measured the step's graphs.
     pub segments: Vec<TimedSegment>,
     pub host: Vec<TimedInterval>,
+    /// GPU idle time attributed to this step, split by cause.
+    #[serde(default)]
+    pub idle: IdleBreakdown,
+    /// GPU-clock gap between the previous step's last device work and this step's first
+    /// measurement point, before runtime busy-window filtering.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub inter_step_gap_ns: u64,
 }
 
 impl DeviceTimingSample {

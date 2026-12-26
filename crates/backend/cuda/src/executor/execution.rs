@@ -18,6 +18,7 @@ use crate::constants::WIDER_PREFILL_LANES;
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::Allocation;
 use crate::loading::{LoadedModel, LoadedTower, PooledServingQuote};
+use crate::resident::BatchReadout;
 use crate::resident::DeviceProgram;
 use crate::resident::LaneReadout;
 use crate::resident::MediaRows;
@@ -26,8 +27,10 @@ use crate::resident::self_draft::SelfDraftSlotInput;
 pub(super) use crate::resident::slot_batch::SlotPool;
 use infer_core::{Error, ErrorCode, Result, SessionId, StateId};
 use infer_ir::{
-    ExecutionInput, ExecutionTask, MediaItem, MediaPixels, MediaPlan, OutputReadout, TaskOutput,
+    ExecutionInput, ExecutionTask, IdleCause, MediaItem, MediaPixels, MediaPlan, OutputReadout,
+    TaskOutput,
 };
+use infer_kernel_api::abi::SampleRow;
 use infer_speculation::{
     DraftPooling, DraftTree, LaneDecision, ProposalGate, SequenceSampler, StepTimingCalibrator,
     TargetChoices, TargetDecisions, decide,
@@ -457,39 +460,43 @@ impl CudaExecutor {
             sum.saturating_add(pending.snapshot.bytes)
         });
         let device = self.loaded.device();
-        let published = snapshots.into_iter().try_for_each(|pending| {
-            let outcome = if pending.coalesce_pin {
-                self.prefix.publish_pinned_for_session(
-                    device,
-                    self.slots.as_mut(),
-                    pending.snapshot,
-                    pending.session,
-                )
-            } else {
-                self.prefix.publish_for_session(
-                    device,
-                    self.slots.as_mut(),
-                    pending.snapshot,
-                    pending.session,
-                )
-            };
-            match outcome {
-                Err(error) if prefix::classify_best_effort_prefix_error(&error) => {
-                    tracing::warn!(
-                        target: "infer::cuda",
-                        %error,
-                        "prefix snapshot publication skipped due to capacity; keeping completed step output"
-                    );
-                    Ok(())
+        let published = profiling::idle_cause(IdleCause::Transfer, || {
+            snapshots.into_iter().try_for_each(|pending| {
+                let outcome = if pending.coalesce_pin {
+                    self.prefix.publish_pinned_for_session(
+                        device,
+                        self.slots.as_mut(),
+                        pending.snapshot,
+                        pending.session,
+                    )
+                } else {
+                    self.prefix.publish_for_session(
+                        device,
+                        self.slots.as_mut(),
+                        pending.snapshot,
+                        pending.session,
+                    )
+                };
+                match outcome {
+                    Err(error) if prefix::classify_best_effort_prefix_error(&error) => {
+                        tracing::warn!(
+                            target: "infer::cuda",
+                            %error,
+                            "prefix snapshot publication skipped due to capacity; keeping completed step output"
+                        );
+                        Ok(())
+                    }
+                    other => other,
                 }
-                other => other,
-            }
+            })
         });
         let result = result
             .and_then(|outputs| published.map(|()| outputs))
             .and_then(|outputs| {
-                self.relieve_prefix_pressure(step_snapshot_bytes)
-                    .map(|()| outputs)
+                profiling::idle_cause(IdleCause::Memory, || {
+                    self.relieve_prefix_pressure(step_snapshot_bytes)
+                })
+                .map(|()| outputs)
             });
         if result.is_err() {
             for task in tasks {
@@ -1367,16 +1374,12 @@ impl CudaExecutor {
             let output = state.output(task.tokens.readout(), None, logits);
             if !should_skip_intermediate_snapshot_for(&self.loaded, self.slots.is_none(), task)
                 && let Some(covered) = reusable_prefix(state, task, inside)
-                && let Some(snapshot) = slot_prefix(
-                    self.loaded.device(),
+                && let Some(snapshot) = capture_slot_snapshot(
                     &self.loaded,
-                    (
-                        self.slots.as_mut(),
-                        self.drafter.pool(),
-                        self.drafter.model_ref(),
-                    ),
+                    self.slots.as_mut(),
+                    &self.drafter,
                     state,
-                    (slot, covered, SnapshotPositions::chunk(state, covered)),
+                    (slot, covered),
                     None,
                 )?
             {
@@ -1592,20 +1595,19 @@ impl CudaExecutor {
                 }
             }
             if !verifying {
-                self.loaded.upload_ple_slots(pool.width(), &ple_entries)?;
+                profiling::idle_cause(IdleCause::InputPreparation, || {
+                    self.loaded.upload_ple_slots(pool.width(), &ple_entries)
+                })?;
             }
         }
-        if let Err(error) = profiling::phase_async(
-            ExecutionPhase::SlotDecode,
-            slot_replay(
-                (pool, &mut self.drafter, &mut self.step_timings),
-                &mut self.states,
-                &self.loaded,
-                tasks,
-                &participants,
-                &newly,
-                outputs,
-            ),
+        if let Err(error) = slot_replay(
+            (pool, &mut self.drafter, &mut self.step_timings),
+            &mut self.states,
+            &self.loaded,
+            tasks,
+            &participants,
+            &newly,
+            outputs,
         )
         .await
         {
@@ -1680,40 +1682,38 @@ impl CudaExecutor {
             None
         } else {
             match (reusable_prefix(state, task, inside), state.home) {
-                (Some(covered), Some(slot)) => slot_prefix(
-                    self.loaded.device(),
+                (Some(covered), Some(slot)) => capture_slot_snapshot(
                     &self.loaded,
-                    (
-                        self.slots.as_mut(),
-                        self.drafter.pool(),
-                        self.drafter.model_ref(),
-                    ),
+                    self.slots.as_mut(),
+                    &self.drafter,
                     state,
-                    (slot, covered, SnapshotPositions::chunk(state, covered)),
+                    (slot, covered),
                     passed.filter(|passed| passed.covered == covered),
                 )?,
-                (Some(covered), None) => match export_draft_ring(
-                    self.loaded.device(),
-                    self.drafter.model_ref(),
-                    state,
-                    covered,
-                ) {
-                    DraftRingExport::None => {
-                        cacheable_prefix(self.loaded.device(), &self.loaded, state, covered, None)
-                            .await
+                (Some(covered), None) => {
+                    match export_draft_ring_timed(
+                        self.loaded.device(),
+                        self.drafter.model_ref(),
+                        state,
+                        covered,
+                    ) {
+                        DraftRingExport::Skip => None,
+                        export => {
+                            let ring = match export {
+                                DraftRingExport::Captured(ring) => Some(ring),
+                                DraftRingExport::None | DraftRingExport::Skip => None,
+                            };
+                            let fut = cacheable_prefix(
+                                self.loaded.device(),
+                                &self.loaded,
+                                state,
+                                covered,
+                                ring,
+                            );
+                            profiling::idle_cause_async(IdleCause::Transfer, fut).await
+                        }
                     }
-                    DraftRingExport::Captured(ring) => {
-                        cacheable_prefix(
-                            self.loaded.device(),
-                            &self.loaded,
-                            state,
-                            covered,
-                            Some(ring),
-                        )
-                        .await
-                    }
-                    DraftRingExport::Skip => None,
-                },
+                }
                 (None, _) => None,
             }
         };
@@ -1730,6 +1730,37 @@ impl CudaExecutor {
         });
         Ok(())
     }
+}
+
+fn export_draft_ring_timed(
+    device: &CudaDevice,
+    draft_model: Option<&DraftModelEngine>,
+    state: &Sequence,
+    covered: usize,
+) -> DraftRingExport {
+    profiling::idle_cause(IdleCause::Transfer, || {
+        export_draft_ring(device, draft_model, state, covered)
+    })
+}
+
+fn capture_slot_snapshot(
+    loaded: &LoadedModel,
+    slots: Option<&mut SlotPool>,
+    drafter: &Drafter,
+    state: &Sequence,
+    (slot, covered): (usize, usize),
+    passed: Option<PassedBoundary>,
+) -> Result<Option<prefix::CachedPrefix>> {
+    profiling::idle_cause(IdleCause::Transfer, || {
+        slot_prefix(
+            loaded.device(),
+            loaded,
+            (slots, drafter.pool(), drafter.model_ref()),
+            state,
+            (slot, covered, SnapshotPositions::chunk(state, covered)),
+            passed,
+        )
+    })
 }
 
 /// The consecutive pooled decodes starting at `start` that still lack an output. A mixed step may
@@ -1981,7 +2012,9 @@ async fn slot_replay(
     outputs: &mut [Option<TaskOutput>],
 ) -> Result<()> {
     let device = loaded.device();
-    bind_new_slots(pool, states, tasks, newly, device)?;
+    profiling::idle_cause(IdleCause::InputPreparation, || {
+        bind_new_slots(pool, states, tasks, newly, device)
+    })?;
     if let Some(width) = pool.verify() {
         return slot_speculate(
             (pool, drafter, timings),
@@ -1998,59 +2031,68 @@ async fn slot_replay(
         return slot_speculate_tree(pool, states, loaded, tasks, participants, outputs).await;
     }
     let step_start = Instant::now();
-    let mut lanes = Vec::with_capacity(participants.len());
-    for &(index, slot) in participants {
-        let state = states
-            .get(&tasks[index].state)
-            .ok_or_else(|| Error::invariant("validated CUDA state"))?;
-        let &ExecutionInput::Decode { token, .. } = &tasks[index].tokens else {
-            return Err(Error::invariant("slot decode task"));
+    let (lanes, plain_greedy, draws) = profiling::idle_cause(IdleCause::InputPreparation, || {
+        let mut lanes = Vec::with_capacity(participants.len());
+        for &(index, slot) in participants {
+            let state = states
+                .get(&tasks[index].state)
+                .ok_or_else(|| Error::invariant("validated CUDA state"))?;
+            let &ExecutionInput::Decode { token, .. } = &tasks[index].tokens else {
+                return Err(Error::invariant("slot decode task"));
+            };
+            let position = state.history.len();
+            // Media prompts use an independent rotary coordinate after their visual span.
+            lanes.push((slot, token, state.rotary_at(position), position));
+        }
+        let plain_greedy = participants
+            .iter()
+            .all(|&(index, _)| tasks[index].plain_greedy);
+        let draws = if plain_greedy || !pool.decode_samples_on_device() {
+            None
+        } else {
+            sample_rows::decode(tasks, participants)?
         };
-        let position = state.history.len();
-        // Media prompts use an independent rotary coordinate after their visual span.
-        lanes.push((slot, token, state.rotary_at(position), position));
-    }
-    let plain_greedy = participants
-        .iter()
-        .all(|&(index, _)| tasks[index].plain_greedy);
-    let draws = if plain_greedy || !pool.decode_samples_on_device() {
-        None
-    } else {
-        sample_rows::decode(tasks, participants)?
-    };
+        Ok((lanes, plain_greedy, draws))
+    })?;
     let lane_readout = match &draws {
         _ if plain_greedy => LaneReadout::PlainGreedy,
         Some(draws) => LaneReadout::Sample(draws),
         None => LaneReadout::Host,
     };
-    let readout = pool
-        .run_lanes_readout_async(device, &lanes, lane_readout)
-        .await?;
-    for (row, ((_, logits), &(index, _))) in readout.rows.into_iter().zip(participants).enumerate()
-    {
-        let next_token = sample_rows::device_token(
-            readout.decisions.as_deref(),
-            readout.tokens.as_deref(),
-            row,
-        )?;
-        let state = states
-            .get_mut(&tasks[index].state)
-            .ok_or_else(|| Error::invariant("validated CUDA state"))?;
-        tasks[index].tokens.commit(&mut state.history)?;
-        if let Some(lease) = &mut state.slot {
-            lease.position += 1;
+    let readout = profiling::phase_async(
+        ExecutionPhase::SlotDecode,
+        pool.run_lanes_readout_async(device, &lanes, lane_readout),
+    )
+    .await?;
+    profiling::idle_cause(IdleCause::Completion, || -> Result<()> {
+        for (row, ((_, logits), &(index, _))) in
+            readout.rows.into_iter().zip(participants).enumerate()
+        {
+            let next_token = sample_rows::device_token(
+                readout.decisions.as_deref(),
+                readout.tokens.as_deref(),
+                row,
+            )?;
+            let state = states
+                .get_mut(&tasks[index].state)
+                .ok_or_else(|| Error::invariant("validated CUDA state"))?;
+            tasks[index].tokens.commit(&mut state.history)?;
+            if let Some(lease) = &mut state.slot {
+                lease.position += 1;
+            }
+            outputs[index] = Some(TaskOutput {
+                request: tasks[index].request,
+                output: ModelOutput {
+                    next_token,
+                    logits,
+                    hidden: Vec::new(),
+                    tokens: Vec::new(),
+                    audio_pcm24k: Vec::new(),
+                },
+            });
         }
-        outputs[index] = Some(TaskOutput {
-            request: tasks[index].request,
-            output: ModelOutput {
-                next_token,
-                logits,
-                hidden: Vec::new(),
-                tokens: Vec::new(),
-                audio_pcm24k: Vec::new(),
-            },
-        });
-    }
+        Ok(())
+    })?;
     if participants.len() == 1 {
         let elapsed_us = u64::try_from(step_start.elapsed().as_micros()).unwrap_or(u64::MAX);
         timings.record_plain(elapsed_us);
@@ -2166,18 +2208,24 @@ async fn slot_speculate(
         .is_some_and(|proposal| proposal.settles_after);
     let candidates = match proposal {
         Some(proposal) => proposal.chains,
-        None => serial_candidates(states, tasks, participants, width).await?,
+        None => {
+            profiling::phase_async(
+                ExecutionPhase::DraftPropose,
+                serial_candidates(states, tasks, participants, width),
+            )
+            .await?
+        }
     };
     let any_proposed = candidates.iter().any(|chain| chain.len() > 1);
-    let lanes = prepare_verify_lanes(loaded, states, tasks, participants, &candidates)?;
-    let plain_greedy = participants
-        .iter()
-        .all(|&(index, _)| tasks[index].plain_greedy);
-    let sample_rows = if plain_greedy || !pool.samples_on_device() {
-        None
-    } else {
-        sample_rows::verify(states, tasks, participants, &candidates, width)?
-    };
+    let (lanes, plain_greedy, sample_rows) = prepare_verify_inputs(
+        loaded,
+        pool,
+        states,
+        tasks,
+        participants,
+        &candidates,
+        width,
+    )?;
     // The device starts on the layers before the n-gram rows while the host looks the rows up.
     pool.begin_verify(device, &lanes)?;
     if let Err(error) = stage_verify_rows(loaded, states, tasks, participants, &candidates, width) {
@@ -2194,6 +2242,54 @@ async fn slot_speculate(
             .await
     })
     .await?;
+    profiling::idle_cause_async(
+        IdleCause::Completion,
+        finish_verify_step(
+            (pool, drafter),
+            states,
+            device,
+            VerifyStepBatch {
+                tasks,
+                participants,
+                outputs,
+            },
+            candidates,
+            &mut readout,
+            (width, settles_after, any_proposed),
+        ),
+    )
+    .await?;
+    if let &[(index, _)] = participants {
+        record_speculative_timing(
+            timings,
+            states,
+            tasks[index].state,
+            any_proposed,
+            step_start,
+        );
+    }
+    Ok(())
+}
+
+struct VerifyStepBatch<'a> {
+    tasks: &'a [ExecutionTask],
+    participants: &'a [(usize, usize)],
+    outputs: &'a mut [Option<TaskOutput>],
+}
+
+async fn finish_verify_step(
+    (pool, drafter): (&mut SlotPool, &mut Drafter),
+    states: &mut BTreeMap<StateId, Sequence>,
+    device: &CudaDevice,
+    VerifyStepBatch {
+        tasks,
+        participants,
+        outputs,
+    }: VerifyStepBatch<'_>,
+    candidates: Vec<Vec<u32>>,
+    readout: &mut BatchReadout,
+    (width, settles_after, any_proposed): (usize, bool, bool),
+) -> Result<()> {
     let rows = &mut readout.rows;
     let mut commits = Vec::with_capacity(participants.len());
     let mut verified = Vec::with_capacity(participants.len());
@@ -2227,7 +2323,9 @@ async fn slot_speculate(
             output,
         });
     }
-    pool.commit_verify_many(device, &commits)?;
+    profiling::phase(ExecutionPhase::WorkerStore, || {
+        pool.commit_verify_many(device, &commits)
+    })?;
     drafter.settle(
         pool,
         states,
@@ -2242,17 +2340,30 @@ async fn slot_speculate(
             settles_after,
             proposed: any_proposed,
         },
-    )?;
-    if let &[(index, _)] = participants {
-        record_speculative_timing(
-            timings,
-            states,
-            tasks[index].state,
-            any_proposed,
-            step_start,
-        );
-    }
-    Ok(())
+    )
+}
+
+fn prepare_verify_inputs(
+    loaded: &LoadedModel,
+    pool: &SlotPool,
+    states: &BTreeMap<StateId, Sequence>,
+    tasks: &[ExecutionTask],
+    participants: &[(usize, usize)],
+    candidates: &[Vec<u32>],
+    width: usize,
+) -> Result<(Vec<VerifyLane>, bool, Option<Vec<SampleRow>>)> {
+    profiling::idle_cause(IdleCause::InputPreparation, || {
+        let lanes = prepare_verify_lanes(loaded, states, tasks, participants, candidates)?;
+        let plain_greedy = participants
+            .iter()
+            .all(|&(index, _)| tasks[index].plain_greedy);
+        let sample_rows = if plain_greedy || !pool.samples_on_device() {
+            None
+        } else {
+            sample_rows::verify(states, tasks, participants, candidates, width)?
+        };
+        Ok((lanes, plain_greedy, sample_rows))
+    })
 }
 
 /// Execute one pooled two-pass self-drafting tree step across plain-greedy participants.
@@ -2280,7 +2391,11 @@ async fn slot_speculate_tree(
             rotary_base: state.rotary_at(position),
         });
     }
-    let out = pool.run_self_draft_step_async(device, &inputs).await?;
+    let out = profiling::phase_async(
+        ExecutionPhase::Verify,
+        pool.run_self_draft_step_async(device, &inputs),
+    )
+    .await?;
     let mut owned_commits: Vec<(usize, Vec<usize>)> = Vec::with_capacity(participants.len());
     for (&(index, slot), input) in participants.iter().zip(&inputs) {
         let tree = DraftTree::new(
@@ -2314,7 +2429,9 @@ async fn slot_speculate_tree(
         .iter()
         .map(|(slot, path)| (*slot, path.as_slice()))
         .collect();
-    pool.commit_self_draft_many(device, &commit_refs)
+    profiling::phase(ExecutionPhase::WorkerStore, || {
+        pool.commit_self_draft_many(device, &commit_refs)
+    })
 }
 
 /// Each participant's own draft chain, proposed one sequence at a time.
@@ -2455,8 +2572,11 @@ impl Sequence {
             if !settles_after {
                 // Even fully accepted proposals used draft hidden rows during drafting.
                 // Replace their KV with target-conditioned rows before the next proposal.
-                spec.replay(&verdict.accepted, &rows[..next], position + 1)
-                    .await?;
+                profiling::phase_async(
+                    ExecutionPhase::WorkerStore,
+                    spec.replay(&verdict.accepted, &rows[..next], position + 1),
+                )
+                .await?;
             }
             spec.last_hidden.clone_from(&rows[next].0);
         }
@@ -3205,13 +3325,20 @@ impl Sequence {
         // return the target logits at the accepted prefix; the output stage samples
         // the replacement and submits it on the next step. An extra scalar target
         // forward here repeats the rejected work and defeats weight sharing.
-        let chain = self.slot_candidates(task, width).await?;
-        let mut readout = self
-            .program
-            .step_batch_readout_async(&chain, position, task.plain_greedy)
-            .await?;
-        let output = self
-            .slot_decide(
+        let chain = profiling::phase_async(
+            ExecutionPhase::DraftPropose,
+            self.slot_candidates(task, width),
+        )
+        .await?;
+        let mut readout = profiling::phase_async(
+            ExecutionPhase::Verify,
+            self.program
+                .step_batch_readout_async(&chain, position, task.plain_greedy),
+        )
+        .await?;
+        let output = profiling::idle_cause_async(
+            IdleCause::Completion,
+            self.slot_decide(
                 task,
                 &chain,
                 &mut readout.rows,
@@ -3221,11 +3348,14 @@ impl Sequence {
                     0..chain.len(),
                 ),
                 false,
-            )
-            .await?;
-        self.program
-            .commit_batch_async(output.tokens.len() + 1)
-            .await?;
+            ),
+        )
+        .await?;
+        profiling::phase_async(
+            ExecutionPhase::WorkerStore,
+            self.program.commit_batch_async(output.tokens.len() + 1),
+        )
+        .await?;
         Ok(Some(output))
     }
 }

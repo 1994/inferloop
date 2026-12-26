@@ -120,7 +120,16 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
     }
 
     fn record_execution_completion(&mut self, running: &InFlight<B::Ticket>) -> Result<()> {
-        if let Some(sample) = self.backend.device_timing(&running.ticket) {
+        if let Some(mut sample) = self.backend.device_timing(&running.ticket) {
+            if running.back_to_back {
+                if sample.inter_step_gap_ns > 0 {
+                    sample
+                        .idle
+                        .add_gap(sample.inter_step_gap_ns, running.inter_step_causes_ns);
+                }
+            } else {
+                sample.inter_step_gap_ns = 0;
+            }
             self.observations.device.push(
                 running.step.id.get(),
                 running.step.program.get(),
@@ -173,6 +182,10 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         let id = running.step.id.get();
         let items = running.step.work.len();
         let result = self.commit_execution_inner(running, outputs, emitted);
+        if result.is_ok() {
+            let completion_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.step_gap.on_step_completed(completion_ns);
+        }
         self.cpu_stage(CpuStage::Completion, id, start, items);
         result
     }

@@ -207,7 +207,22 @@ pub(super) struct RuntimeProbeSection {
     pub(super) decode_tok_s: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) idle: Option<IdleSummary>,
     pub(super) phases: Vec<PhaseHotspots>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct IdleSummary {
+    pub(super) steps: usize,
+    pub(super) device_total_us: f64,
+    pub(super) idle_total_us: f64,
+    pub(super) idle_share_pct: f64,
+    pub(super) transfer_us: f64,
+    pub(super) memory_us: f64,
+    pub(super) input_preparation_us: f64,
+    pub(super) completion_us: f64,
+    pub(super) unattributed_us: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -655,6 +670,7 @@ fn run_runtime_probe(
     drain_timelines_into(engine, &mut cursor, &mut timeline)?;
     let evicted = timeline.evicted.saturating_sub(baseline_evicted);
     let phases = aggregate_hotspots(&timeline);
+    let idle = aggregate_idle(&timeline);
     let note = probe_note(evicted, &phases);
     let decode_tok_s = measurement
         .max_tpot_us
@@ -668,6 +684,7 @@ fn run_runtime_probe(
         e2e_ms: u64_to_f64(measurement.e2e_us) / US_PER_MS,
         decode_tok_s,
         note,
+        idle,
         phases,
     })
 }
@@ -763,6 +780,49 @@ fn drain_timelines_into(
         }
         combined.records.extend(query.records);
     }
+}
+
+#[cfg(any(native_backend, test))]
+pub(super) fn aggregate_idle(query: &DeviceTimelineQuery) -> Option<IdleSummary> {
+    if query.records.is_empty() {
+        return None;
+    }
+    let mut device_total_ns = 0u128;
+    let mut inter_step_gap_ns = 0u128;
+    let mut idle_total_ns = 0u128;
+    let mut transfer_ns = 0u128;
+    let mut memory_ns = 0u128;
+    let mut input_preparation_ns = 0u128;
+    let mut completion_ns = 0u128;
+    let mut unattributed_ns = 0u128;
+    for record in &query.records {
+        let sample = &record.sample;
+        device_total_ns += u128::from(sample.total_ns());
+        inter_step_gap_ns += u128::from(sample.inter_step_gap_ns);
+        idle_total_ns += u128::from(sample.idle.total_ns);
+        transfer_ns += u128::from(sample.idle.transfer_ns);
+        memory_ns += u128::from(sample.idle.memory_ns);
+        input_preparation_ns += u128::from(sample.idle.input_preparation_ns);
+        completion_ns += u128::from(sample.idle.completion_ns);
+        unattributed_ns += u128::from(sample.idle.unattributed_ns());
+    }
+    let span_ns = device_total_ns + inter_step_gap_ns;
+    let idle_share_pct = if span_ns > 0 {
+        (u128_to_f64(idle_total_ns) / u128_to_f64(span_ns)) * PERCENT_SCALE
+    } else {
+        0.0
+    };
+    Some(IdleSummary {
+        steps: query.records.len(),
+        device_total_us: u128_to_f64(device_total_ns) / NS_PER_US,
+        idle_total_us: u128_to_f64(idle_total_ns) / NS_PER_US,
+        idle_share_pct,
+        transfer_us: u128_to_f64(transfer_ns) / NS_PER_US,
+        memory_us: u128_to_f64(memory_ns) / NS_PER_US,
+        input_preparation_us: u128_to_f64(input_preparation_ns) / NS_PER_US,
+        completion_us: u128_to_f64(completion_ns) / NS_PER_US,
+        unattributed_us: u128_to_f64(unattributed_ns) / NS_PER_US,
+    })
 }
 
 #[cfg(any(native_backend, test))]

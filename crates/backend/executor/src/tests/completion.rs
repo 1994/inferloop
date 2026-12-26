@@ -152,6 +152,7 @@ fn foreign_stale_and_consumed_tickets_are_rejected() -> Result<()> {
         intervals: Vec::new(),
         segments: Vec::new(),
         host: Vec::new(),
+        ..DeviceTimingSample::default()
     };
     owner_a.record_device_completion(Ok(Vec::new()), true, Some(42), Some(sample), None);
     let outputs = owner_a.take_completion(&mut first, identity)?;

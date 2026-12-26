@@ -9,7 +9,7 @@
     "backend/cuda": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 749,
+      "src_near": 750,
       "tests": 0
     },
     "backend/cuda-cutile": {
@@ -70,7 +70,7 @@
       "benches": 0,
       "src_inline": 0,
       "src_near": 40,
-      "tests": 122
+      "tests": 123
     },
     "engine/scheduler": {
       "benches": 0,
@@ -106,7 +106,7 @@
       "benches": 0,
       "src_inline": 0,
       "src_near": 22,
-      "tests": 87
+      "tests": 88
     },
     "foundation/sampling": {
       "benches": 0,
@@ -171,7 +171,7 @@
     "service/cli": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 60,
+      "src_near": 61,
       "tests": 3
     },
     "service/frontdoor": {
@@ -301,11 +301,11 @@
     }
   ],
   "totals": {
-    "all": 2374,
+    "all": 2378,
     "benches": 0,
-    "src": 1770,
+    "src": 1772,
     "src_inline": 0,
-    "src_near": 1770,
-    "tests": 604
+    "src_near": 1772,
+    "tests": 606
   }
 }

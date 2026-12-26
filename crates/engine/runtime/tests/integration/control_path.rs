@@ -448,6 +448,8 @@ impl BackendProvider for FaultyBackend {
                 duration_ns: 2_000,
             }],
             host: Vec::new(),
+            inter_step_gap_ns: 1_000,
+            ..DeviceTimingSample::default()
         })
     }
     fn device_timing_variants(&self) -> Vec<String> {
@@ -787,8 +789,40 @@ fn backend_device_timing_is_retained_raw_with_its_step() -> Result<()> {
         assert_eq!(record.sample.total_ns(), 3_000);
         assert_eq!(record.sample.segments[0].op, OpClass::Projection);
     }
+    assert_eq!(timelines.records[0].sample.inter_step_gap_ns, 0);
+    assert_eq!(timelines.records[0].sample.idle.total_ns, 0);
+    assert_eq!(timelines.records[1].sample.inter_step_gap_ns, 1_000);
+    assert_eq!(timelines.records[1].sample.idle.total_ns, 1_000);
     let rest = e.device_timelines(timelines.next, 8)?;
     assert_eq!(rest.records.len(), 0);
+    Ok(())
+}
+
+/// Steps separated by an idle engine tick (no runnable work) drop the inter-step gap so client
+/// think time is never reported as GPU idle.
+#[test]
+fn idle_gap_between_separate_requests_is_not_reported_as_gpu_idle() -> Result<()> {
+    let b = FaultyBackend {
+        inner: backend(),
+        fault: Fault::Timed,
+    };
+    let model = support::model(ModelId::ONE);
+    let mut e = Engine::new(
+        b,
+        model,
+        PrecisionPlan::f32(),
+        &registry(),
+        RuntimeConfig::default(),
+    )?;
+    e.submit(request(1, Workload::Generate { max_new_tokens: 1 }))?;
+    assert!(run_to_idle(&mut e, 0));
+    e.tick(100)?;
+    e.submit(request(2, Workload::Generate { max_new_tokens: 1 }))?;
+    assert!(run_to_idle(&mut e, 200));
+    let timelines = e.device_timelines(0, 8)?;
+    assert_eq!(timelines.records.len(), 2);
+    assert_eq!(timelines.records[1].sample.inter_step_gap_ns, 0);
+    assert_eq!(timelines.records[1].sample.idle.total_ns, 0);
     Ok(())
 }
 

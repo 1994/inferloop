@@ -92,7 +92,7 @@ infer --backend metal agent --package examples/qwen-hybrid-tiny --probe-memory-m
 | `GET /native/v1/diagnostics` | 故障与准入证据 |
 | `GET /native/v1/timeline` | Chrome Trace / Perfetto JSON |
 | `GET /native/v1/traces/otlp` | OTLP JSON |
-| `GET /native/v1/device/timelines` | 采样 step 的原始设备时间线：阶段区间、节点段与主机区间 |
+| `GET /native/v1/device/timelines` | 采样 step 的原始设备时间线：阶段区间、节点段、按原因拆分的 GPU 空闲时间与主机区间 |
 | `POST /native/v1/requests` | CanonicalRequest → 完成结果 |
 | `POST /native/v1/stream` | `token` / `finished` / `error` SSE |
 | `POST /native/v1/text` | prompt / messages 与多种工作负载 |
