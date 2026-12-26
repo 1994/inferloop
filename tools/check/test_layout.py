@@ -19,6 +19,7 @@ from layout import (
     check_launcher_blindness,
     check_model_name_ratchet,
     check_ownership,
+    check_resident_order,
     check_single_public_paths,
     check_workload_blindness,
     production_dependencies,
@@ -352,6 +353,31 @@ class BackflowRatchetTests(unittest.TestCase):
             check_launcher_blindness(self.tree({path: "fn record(rows: usize) {}\n"}))
             with self.subTest(module), self.assertRaisesRegex(SystemExit, "read a model graph"):
                 check_launcher_blindness(self.tree({path: "fn fits(g: &DataflowGraph) {}\n"}))
+
+    def test_resident_modules_may_not_form_a_cycle(self):
+        lower = {f"{CUDA_HOST}/resident/a.rs": "use super::{b::Item, c};\n"}
+        facade = {f"{CUDA_HOST}/resident/mod.rs": "pub use a::{Graph, Row as Lane};\n"}
+        for name, text in (
+            ("b.rs", "use crate::resident::a::Row;\n"),
+            ("b.rs", "fn f() -> super::Graph {}\n"),
+            ("b.rs", "use crate::resident::{Lane};\n"),
+            ("b/deep.rs", "use crate::{buffers, resident::{a as low}};\n"),
+            ("b/mod.rs", "use super::a;\n"),
+        ):
+            root = self.tree({**lower, **facade, f"{CUDA_HOST}/resident/{name}": text})
+            with self.subTest(text), self.assertRaisesRegex(SystemExit, "a <- b <- a|b <- a <- b"):
+                check_resident_order(root)
+        for text in ("use crate::resident;\n", "use super as up;\n", "use super::{self as up};\n"):
+            root = self.tree({f"{CUDA_HOST}/resident/b.rs": text})
+            with self.subTest(text), self.assertRaisesRegex(SystemExit, "import modules of"):
+                check_resident_order(root)
+        for name, text in (
+            ("b.rs", "#[cfg(test)]\nuse super::a;\n"),
+            ("b/deep.rs", "use super::a;\n"),
+            ("b/tests/x.rs", "use crate::resident::a;\n"),
+        ):
+            with self.subTest(text):
+                check_resident_order(self.tree({**lower, f"{CUDA_HOST}/resident/{name}": text}))
 
     def test_the_layout_chapter_lists_exactly_the_workspace_crates(self):
         manifest = '[workspace]\nmembers = ["crates/a/x", "crates/a/y", "tools/z"]\n'

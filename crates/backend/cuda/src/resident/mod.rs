@@ -1,10 +1,20 @@
 //! Fixed device activations and captured, model-independent tensor operations.
 pub(crate) mod arena;
 mod batch;
+mod dispatch;
+mod geometry;
 pub(crate) mod launch_eligibility;
+mod metadata;
+mod pool_vendor;
+pub(crate) mod profile;
+mod prompt_scratch;
+mod recurrent_parameters;
+mod rope;
+mod states;
 pub(crate) mod tuning_demand;
-pub use batch::BatchOutput;
+pub(crate) mod weights;
 pub(crate) use batch::{BatchReadout, LaneReadout, SlotLane};
+pub use readout::activations::BatchOutput;
 mod attention;
 mod attention_decode;
 pub(crate) use attention_decode::sparse_scratch_bytes;
@@ -37,22 +47,26 @@ mod projection_lowering;
 pub(crate) mod ragged_program;
 mod recurrent;
 mod recurrent_checkpoint;
-mod recurrent_lowering;
+pub(crate) mod recurrent_lowering;
 pub(crate) mod recurrent_prefill;
 pub(crate) mod self_draft;
 pub(crate) mod shaped;
 pub(crate) mod slot_batch;
 mod small_gemm;
 
-pub use arena::{ActivationArena, ActivationDtype};
+pub use arena::ActivationArena;
+#[cfg(test)]
+pub(crate) use batch::lanes_attention_recorded;
+pub(crate) use geometry::ProgramGeometry;
 pub use narrow_kv::NarrowElement;
-pub use planning::prompt_scratch::Registry as PromptScratchRegistry;
 pub(crate) use planning::validation::require_kernel_geometry;
-pub use program::{DeviceProgram, FusionWeights, ProgramWeights, PromptBoundary};
-pub(crate) use program::{
-    MediaRows, ProgramGeometry, SharedPagedKv, attention_states, positional_states,
-    sparse_index_states, spec_profile,
-};
+pub use program::DeviceProgram;
+pub(crate) use program::MediaRows;
+pub use prompt_scratch::Registry as PromptScratchRegistry;
+pub(crate) use states::SharedPagedKv;
+pub(crate) use states::{attention_states, positional_states, sparse_index_states, spec_profile};
+pub use weights::activation::ActivationDtype;
+pub use weights::{FusionWeights, ProgramWeights, PromptBoundary};
 
 mod conv_prefill;
 
@@ -107,7 +121,7 @@ pub(crate) use tests::norm_fp4_kernel::kernels::norm_fp4 as norm_fp4_kernel_entr
 
 #[cfg(test)]
 #[cfg(feature = "cuda-tile")]
-pub(crate) use norm_fp4::eligible_columns as norm_fp4_columns;
+pub(crate) use norm_lowering::fp4_columns as norm_fp4_columns;
 
 #[cfg(test)]
 pub(crate) mod tests;

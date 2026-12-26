@@ -1,5 +1,5 @@
 //! Draft readout and external-hidden reuse on the program's owned CUDA stream.
-use super::{CudaDevice, DeviceProgram, ExternalInput, ProgramWeights};
+use super::{CudaDevice, DeviceProgram, ExternalInput};
 #[cfg(test)]
 #[cfg(feature = "cuda-tile")]
 use crate::device::asynchronous::block_on;
@@ -7,8 +7,9 @@ use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::Graph;
 use crate::launch::greedy::Greedy;
 use crate::resident::ActivationArena;
-use crate::resident::batch::{readout_graph, take_readout, take_result};
+use crate::resident::readout::activations::{readout_graph, take_readout, take_result};
 use crate::resident::readout::token_readout::TokenReadout;
+use crate::resident::weights::ProgramWeights;
 use crate::tuning::greedy::select;
 use infer_core::{Error, Result};
 use infer_spi::media::mrope::ROTARY_AXES;

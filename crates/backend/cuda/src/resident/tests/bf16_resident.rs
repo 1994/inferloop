@@ -11,14 +11,14 @@ use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::kernel_source::runtime::{bf16, f8e4m3fn};
 use crate::mlp::{Matrix, ProjectionWeight};
-use crate::resident::arena::ActivationDtype;
 use crate::resident::attention_decode;
-use crate::resident::batch::States;
 use crate::resident::batch_projection;
 use crate::resident::capture::{Capture, CaptureMode};
-use crate::resident::moe::{ExpertBank, ExpertStorage};
 use crate::resident::narrow_kv::NarrowCaches;
 use crate::resident::slot_batch::SlotPool;
+use crate::resident::states::States;
+use crate::resident::weights::activation::ActivationDtype;
+use crate::resident::weights::experts::{ExpertBank, ExpertStorage};
 use crate::resident::{
     ActivationArena, DeviceProgram, NarrowElement, ProgramWeights, PromptBoundary,
     PromptScratchRegistry, nvfp4_gemm,
@@ -137,7 +137,6 @@ fn base_weights(
     ProgramWeights {
         kernels: Arc::new(tile_kernels(0)),
         mrope: false,
-        prompt_scratch: PromptScratchRegistry::default(),
         autotune: false,
         resident_tuning: Arc::new(ResidentTuningSession::with_machine_table()),
         chunked_recurrent: false,
@@ -915,6 +914,7 @@ fn bf16_program_device_tokens_greedy_fast_path_matches_f32() -> Result<()> {
         &device,
         &graph,
         &f32_weights,
+        &PromptScratchRegistry::default(),
         KV_CAPACITY,
         HIDDEN_DIM,
         VOCAB_SIZE,
@@ -923,6 +923,7 @@ fn bf16_program_device_tokens_greedy_fast_path_matches_f32() -> Result<()> {
         &device,
         &graph,
         &bf16_weights,
+        &PromptScratchRegistry::default(),
         KV_CAPACITY,
         HIDDEN_DIM,
         VOCAB_SIZE,
@@ -1152,6 +1153,7 @@ fn bf16_sparse_attention_single_and_pooled_verify_match_f32() -> Result<()> {
         &device,
         &graph,
         &f32_weights,
+        &PromptScratchRegistry::default(),
         KV_CAPACITY,
         HIDDEN_DIM,
         VOCAB_SIZE,
@@ -1160,6 +1162,7 @@ fn bf16_sparse_attention_single_and_pooled_verify_match_f32() -> Result<()> {
         &device,
         &graph,
         &bf16_weights,
+        &PromptScratchRegistry::default(),
         KV_CAPACITY,
         HIDDEN_DIM,
         VOCAB_SIZE,

@@ -2,8 +2,8 @@ use super::prefill::values;
 use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::mlp::Matrix;
-use crate::resident::moe::{ExpertBank, ExpertStorage};
 use crate::resident::recurrent_prefill::{Workspace, required_bytes};
+use crate::resident::weights::experts::{ExpertBank, ExpertStorage};
 use crate::resident::{ActivationDtype, NarrowElement};
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::{
@@ -60,7 +60,6 @@ fn fixture_at(
     let weights = ProgramWeights {
         kernels: Arc::new(tile_kernels(0)),
         mrope: false,
-        prompt_scratch: PromptScratchRegistry::default(),
         autotune: false,
         resident_tuning: Arc::new(ResidentTuningSession::with_machine_table()),
         chunked_recurrent: false,
@@ -112,9 +111,10 @@ fn recurrent_prefill_preserves_state_tail_and_verification_rollback() -> Result<
     let device = CudaDevice::new(0)?;
     for width in [32, 128] {
         let (graph, mut weights) = fixture(&device)?;
-        let mut reference = DeviceProgram::new(&device, &graph, &weights, 256, 64, 16)?;
+        let scratch = PromptScratchRegistry::default();
+        let mut reference = DeviceProgram::new(&device, &graph, &weights, &scratch, 256, 64, 16)?;
         weights.prefill_width = width;
-        let mut candidate = DeviceProgram::new(&device, &graph, &weights, 256, 64, 16)?;
+        let mut candidate = DeviceProgram::new(&device, &graph, &weights, &scratch, 256, 64, 16)?;
         let mut position = 0;
         for count in [width - 3, 1, 2] {
             let tokens: Vec<u32> = (position..position + count)
@@ -166,9 +166,10 @@ fn chunked_recurrence_matches_per_lane_at_model_geometry() -> Result<()> {
     let device = CudaDevice::new(0)?;
     for width in [32, 128] {
         let (graph, mut weights) = fixture_at(&device, (16, 48, 128))?;
-        let mut reference = DeviceProgram::new(&device, &graph, &weights, 256, 64, 16)?;
+        let scratch = PromptScratchRegistry::default();
+        let mut reference = DeviceProgram::new(&device, &graph, &weights, &scratch, 256, 64, 16)?;
         weights.prefill_width = width;
-        let mut candidate = DeviceProgram::new(&device, &graph, &weights, 256, 64, 16)?;
+        let mut candidate = DeviceProgram::new(&device, &graph, &weights, &scratch, 256, 64, 16)?;
         let mut position = 0;
         for count in [width - 3, 1, 2] {
             let tokens: Vec<u32> = (position..position + count)
@@ -207,9 +208,11 @@ fn default_ordered_prefill_matches_legacy_capture_bits() -> Result<()> {
         assert!(!weights.chunked_recurrent);
         assert!(super::super::budget::enabled(&weights, false));
         let hidden = 48 * super::super::ORDERED_DIM;
-        let mut candidate = DeviceProgram::new(&device, &graph, &weights, 2 * width, hidden, 16)?;
+        let scratch = PromptScratchRegistry::default();
+        let mut candidate =
+            DeviceProgram::new(&device, &graph, &weights, &scratch, 2 * width, hidden, 16)?;
         super::super::LEGACY_DELTA_CAPTURE.set(true);
-        let scalar = DeviceProgram::new(&device, &graph, &weights, 2 * width, hidden, 16);
+        let scalar = DeviceProgram::new(&device, &graph, &weights, &scratch, 2 * width, hidden, 16);
         super::super::LEGACY_DELTA_CAPTURE.set(false);
         let mut scalar = scalar?;
         assert_eq!(candidate.prefill_width(), width);
@@ -298,7 +301,17 @@ fn pooled_recurrent_checkpoints_preserve_exact_prefixes() -> Result<()> {
             )?;
             assert!(pool.test_batched_commit(), "verify={verify}");
             let mut references = (0..4)
-                .map(|_| DeviceProgram::new(&device, &graph, &weights, 128, hidden, 16))
+                .map(|_| {
+                    DeviceProgram::new(
+                        &device,
+                        &graph,
+                        &weights,
+                        &PromptScratchRegistry::default(),
+                        128,
+                        hidden,
+                        16,
+                    )
+                })
                 .collect::<Result<Vec<_>>>()?;
             for mut plans in [
                 vec![
@@ -549,9 +562,12 @@ fn serial_recurrent_checkpoints_preserve_exact_prefixes() -> Result<()> {
             let (graph, mut weights) = checkpoint_fixture(&device, geometry)?;
             weights.batch_width = width;
             let hidden = geometry.1 * geometry.2;
-            let mut candidate = DeviceProgram::new(&device, &graph, &weights, 128, hidden, 16)?;
+            let scratch = PromptScratchRegistry::default();
+            let mut candidate =
+                DeviceProgram::new(&device, &graph, &weights, &scratch, 128, hidden, 16)?;
             LEGACY_FLAT_CAPTURE.set(true);
-            let reference = DeviceProgram::new(&device, &graph, &weights, 128, hidden, 16);
+            let reference =
+                DeviceProgram::new(&device, &graph, &weights, &scratch, 128, hidden, 16);
             LEGACY_FLAT_CAPTURE.set(false);
             let mut reference = reference?;
             for (count, commit) in [

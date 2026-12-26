@@ -2,15 +2,15 @@
 //! pool and page table are shared, otherwise one launch per slot.
 use crate::buffers::{buffer, kv_cache};
 use crate::constants::METADATA_FIELDS;
+use crate::device::device_error as error;
 use crate::kernel_source::runtime::Allocation;
-use crate::resident::{
-    ActivationArena, ActivationDtype,
-    batch::{BatchBuilder, States},
-    capture::sparse_attention::sparse_plan,
-    capture::{Capture, CaptureMode, error},
-    narrow_kv::NarrowCaches,
-    shaped::StateTensor,
-};
+use crate::resident::batch::BatchBuilder;
+use crate::resident::capture::sparse_attention::sparse_plan;
+use crate::resident::capture::{Capture, CaptureMode};
+use crate::resident::narrow_kv::NarrowCaches;
+use crate::resident::shaped::StateTensor;
+use crate::resident::states::States;
+use crate::resident::{ActivationArena, ActivationDtype};
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{
     AppendBf16Buffers, AppendBuffers, Bf16, Buffer, KvCache, LanesAppendPlan, Recording,

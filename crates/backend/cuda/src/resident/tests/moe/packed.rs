@@ -1,9 +1,9 @@
 //! Packed expert banks (NVFP4 with a per-expert factor, MXFP8, `Q8_0`) against an F64 dequantized
 //! reference of the same bytes.
 use crate::buffers::buffer;
-use crate::device::{CudaDevice, device_error};
+use crate::device::{CudaDevice, device_error as error};
 use crate::kernel_source::runtime::f16;
-use crate::resident::capture::error;
+
 use cutile::prelude::*;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
@@ -266,10 +266,7 @@ fn check(device: &CudaDevice, tokens: usize) -> Result<()> {
                 )
                 .map_err(error)
         })?;
-        graph
-            .launch()
-            .sync_on(device.stream())
-            .map_err(device_error)?;
+        graph.launch().sync_on(device.stream()).map_err(error)?;
         let actual = device.read_borrowed(&out)?;
         let expected = expected(&bank, &x, tokens);
         let scale = expected.iter().fold(1.0f64, |peak, v| peak.max(v.abs()));
@@ -566,10 +563,7 @@ fn check_grouped_int_format(
         }
         Ok(())
     })?;
-    graph
-        .launch()
-        .sync_on(device.stream())
-        .map_err(device_error)?;
+    graph.launch().sync_on(device.stream()).map_err(error)?;
     let (exp_plain, exp_swiglu, exp_combine) =
         grouped_int_reference(shape, (&gate_ref, &up_ref), host);
     let tag = format!("{}_k{input}", format.label());
@@ -698,10 +692,7 @@ fn fused_stream_residual_kernels_match_reference() -> Result<()> {
             )
             .map_err(error)
     })?;
-    hc_graph
-        .launch()
-        .sync_on(device.stream())
-        .map_err(device_error)?;
+    hc_graph.launch().sync_on(device.stream()).map_err(error)?;
     let (exp_silu, exp_tail, exp_scat) = stream_residual_reference(
         (rows, streams, hidden, split_a),
         scale,
@@ -926,10 +917,7 @@ fn check_nvfp4_fused_input(device: &CudaDevice, input: usize) -> Result<()> {
         }
         Ok(())
     })?;
-    graph
-        .launch()
-        .sync_on(device.stream())
-        .map_err(device_error)?;
+    graph.launch().sync_on(device.stream()).map_err(error)?;
     verify_nvfp4_fused_outputs(
         device,
         (experts, active, rows, tokens, input),

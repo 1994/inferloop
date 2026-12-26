@@ -68,7 +68,9 @@ use crate::resident::planning::draft_quote::DraftQuote;
 use crate::tuning::machine_table_path;
 use crate::{
     device::CudaDevice,
-    resident::{DeviceProgram, ProgramWeights, PromptBoundary, positional_states},
+    resident::{
+        DeviceProgram, ProgramWeights, PromptBoundary, PromptScratchRegistry, positional_states,
+    },
     tuning::TuningReport,
 };
 use infer_core::{Error, ModelId, Result, enter_step};
@@ -209,6 +211,8 @@ impl LoadOptions {
 struct Draft {
     graph: DataflowGraph,
     weights: ProgramWeights,
+    /// Prompt-graph scratch shared by every sequence of the draft program.
+    prompt_scratch: PromptScratchRegistry,
     state_recipe: StateRecipe,
 }
 
@@ -220,6 +224,8 @@ pub struct LoadedModel {
     model: ModelIr,
     graph: DataflowGraph,
     weights: ProgramWeights,
+    /// Prompt-graph scratch shared by every sequence of the target program.
+    prompt_scratch: PromptScratchRegistry,
     draft: Option<Draft>,
     /// Attached resident block-draft weights, shared by the executor's draft engine.
     block_draft: Option<LoadedBlockDraft>,
@@ -680,6 +686,7 @@ impl LoadedModel {
             model: package.imported.model,
             graph: package.graph,
             weights,
+            prompt_scratch: PromptScratchRegistry::default(),
             draft,
             block_draft,
             self_draft,
@@ -753,6 +760,7 @@ impl LoadedModel {
             model: package.imported.model,
             graph: package.graph,
             weights,
+            prompt_scratch: PromptScratchRegistry::default(),
             draft: None,
             block_draft: None,
             self_draft: None,
@@ -1007,6 +1015,7 @@ impl LoadedModel {
             &self.device,
             &self.graph,
             &self.weights,
+            &self.prompt_scratch,
             capacity,
             self.model.hidden_size,
             self.model.vocab_size,
@@ -1022,6 +1031,7 @@ impl LoadedModel {
             &self.device,
             &self.graph,
             &self.weights,
+            &self.prompt_scratch,
             capacity,
             self.model.hidden_size,
             self.model.vocab_size,
@@ -1041,6 +1051,7 @@ impl LoadedModel {
             &self.device,
             &draft.graph,
             &draft.weights,
+            &draft.prompt_scratch,
             capacity,
             self.model.hidden_size,
             self.model.vocab_size,
@@ -1110,6 +1121,7 @@ impl LoadedModel {
             &self.device,
             &self.graph,
             &self.weights,
+            &self.prompt_scratch,
             geometry,
             kv,
             prompt_width,
@@ -1122,6 +1134,7 @@ impl LoadedModel {
                     &self.device,
                     &draft.graph,
                     &draft.weights,
+                    &draft.prompt_scratch,
                     geometry,
                     draft_kv,
                     prompt_width,
@@ -1179,7 +1192,7 @@ impl LoadedModel {
         PromptBurst::new(
             &self.device,
             &self.graph,
-            &self.weights,
+            (&self.weights, &self.prompt_scratch),
             (capacity, self.model.hidden_size, self.model.vocab_size),
             programs,
             shared,
@@ -1219,8 +1232,14 @@ impl LoadedModel {
             self.model.vocab_size,
         );
         let views = target.slot_views(slot)?;
-        let program =
-            DeviceProgram::new_on_slot(&self.device, &self.graph, &self.weights, geometry, views)?;
+        let program = DeviceProgram::new_on_slot(
+            &self.device,
+            &self.graph,
+            &self.weights,
+            &self.prompt_scratch,
+            geometry,
+            views,
+        )?;
         let draft = match (&self.draft, draft) {
             (Some(model), Some(pool)) => {
                 let views = pool.slot_views(slot)?;
@@ -1228,6 +1247,7 @@ impl LoadedModel {
                     &self.device,
                     &model.graph,
                     &model.weights,
+                    &model.prompt_scratch,
                     geometry,
                     views,
                 )?)
@@ -1239,9 +1259,9 @@ impl LoadedModel {
 
     /// Drop unused prompt widths before a different serving geometry is allocated.
     pub(crate) fn reclaim_idle_prompt_scratch(&self) -> Result<usize> {
-        let mut released = self.weights.prompt_scratch.reclaim_unused(&self.device)?;
+        let mut released = self.prompt_scratch.reclaim_unused(&self.device)?;
         if let Some(draft) = &self.draft {
-            released += draft.weights.prompt_scratch.reclaim_unused(&self.device)?;
+            released += draft.prompt_scratch.reclaim_unused(&self.device)?;
         }
         Ok(released)
     }

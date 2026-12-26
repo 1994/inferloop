@@ -1,6 +1,7 @@
 use crate::device::CudaDevice;
-use crate::resident::arena::{ActivationArena, ActivationDtype};
-use crate::resident::batch::take_readout;
+use crate::resident::arena::ActivationArena;
+use crate::resident::readout::activations::take_readout;
+use crate::resident::weights::activation::ActivationDtype;
 use infer_core::{OpId, Result, TensorId};
 use infer_ir::{
     DType, DataflowGraph, RouteScoring, TensorNode, TensorOp, TensorSpec, TensorStorage,

@@ -1,6 +1,7 @@
 //! Shared head-major scratch for token-chunk recurrent prefill.
-use super::super::batch;
-use super::super::capture::error;
+use crate::resident::recurrent_lowering::{ORDERED_BLOCK, ORDERED_DIM, ordered_width};
+use crate::resident::states::States;
+
 use super::super::capture::state;
 use super::super::conv_prefill;
 use super::super::recurrent_lowering::{
@@ -8,16 +9,16 @@ use super::super::recurrent_lowering::{
 };
 use super::super::shaped::StateTensor;
 use super::{
-    ORDERED_BLOCK, ORDERED_DIM, boundary,
+    boundary,
     budget::{enabled, opted_in, ordered},
-    ordered_width, prepared,
+    prepared,
 };
 use crate::buffers::buffer;
 use crate::constants::GDN_PROJECTED_INPUTS;
 use crate::kernel_source::runtime::Allocation;
 use crate::tuning::recurrent::select;
 use crate::{
-    device::{CudaDevice, device_error},
+    device::{CudaDevice, device_error as error},
     resident::{ActivationArena, ActivationDtype, ProgramWeights},
 };
 use infer_core::{Result, TensorId};
@@ -36,7 +37,7 @@ pub struct Workspace {
     wy_blocks: BTreeMap<TensorId, usize>,
     prefer_wy: bool,
     /// State at a prefix boundary inside a chunk, shared by every rung that can store it.
-    boundary: Option<batch::States>,
+    boundary: Option<States>,
 }
 impl Workspace {
     /// The workspace of a prompt graph of `lanes` rows, inside `wider`, the workspace of a wider
@@ -87,7 +88,7 @@ impl Workspace {
                     let selected = if key_dim == ORDERED_DIM && ordered_width(lanes) {
                         Some(ORDERED_BLOCK)
                     } else if state::value_split_override() {
-                        Some(state::value_block(value_dim).map_err(device_error)?)
+                        Some(state::value_block(value_dim).map_err(error)?)
                     } else {
                         select(device, shape, weights.autotune, &weights.resident_tuning)
                     };
@@ -163,7 +164,7 @@ impl Workspace {
         Self { boundary, ..self }
     }
 
-    pub(in crate::resident) const fn boundary(&self) -> Option<&batch::States> {
+    pub(in crate::resident) const fn boundary(&self) -> Option<&States> {
         self.boundary.as_ref()
     }
 
@@ -177,7 +178,7 @@ impl Workspace {
         node: &TensorNode,
         arena: &ActivationArena,
         weights: &ProgramWeights,
-        states: &batch::States,
+        states: &States,
         metadata: &Allocation<i32>,
     ) -> Result<()> {
         let Some(boundary) = &self.boundary else {
@@ -292,7 +293,7 @@ impl Workspace {
         node: &TensorNode,
         arena: &ActivationArena,
         weights: &ProgramWeights,
-        states: &mut batch::States,
+        states: &mut States,
         metadata: &Allocation<i32>,
         (recurrence, lowering): (Recurrence, Lowering),
     ) -> Result<()> {
@@ -393,7 +394,7 @@ impl Workspace {
 }
 
 /// The one state tensor of the gated-delta node `node` in `states`.
-fn delta_state<'a>(states: &'a batch::States, node: &TensorNode) -> Result<&'a StateTensor> {
+fn delta_state<'a>(states: &'a States, node: &TensorNode) -> Result<&'a StateTensor> {
     states
         .get(&node.states[0])
         .and_then(|state| state.first())

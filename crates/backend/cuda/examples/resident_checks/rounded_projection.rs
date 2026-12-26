@@ -1,4 +1,5 @@
 //! Validate BF16 activation rounding after a non-linear F32 operation.
+use infer_backend_cuda::resident::PromptScratchRegistry;
 use infer_backend_cuda::{
     device::CudaDevice,
     resident::{DeviceProgram, ProgramWeights},
@@ -39,7 +40,15 @@ pub fn run(
         dtype: DType::F32,
         storage: TensorStorage::Activation,
     });
-    let mut program = DeviceProgram::new(device, &graph, weights, 128, inputs[0].len(), 256)?;
+    let mut program = DeviceProgram::new(
+        device,
+        &graph,
+        weights,
+        &PromptScratchRegistry::default(),
+        128,
+        inputs[0].len(),
+        256,
+    )?;
     let tokens: Vec<u32> = (1..=17).collect();
     let outputs = program.prefill_batch(&tokens, 0, true)?;
     for (token, (hidden, _)) in (1u16..=17).zip(outputs) {

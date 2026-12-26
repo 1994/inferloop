@@ -9,8 +9,8 @@ use crate::constants::PREFILL_SPLIT_K;
 use crate::device::{ColdPath, CudaDevice};
 use crate::kernel_source::runtime::Allocation;
 use crate::resident::ActivationArena;
-use crate::resident::batch::take_readout;
 use crate::resident::fusion_batch;
+use crate::resident::readout::activations::take_readout;
 use crate::resident::recurrent_prefill;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::Buffer;
@@ -24,7 +24,7 @@ type Readouts = BTreeMap<TensorId, Allocation<f32>>;
 /// window per projection output width. A narrower prompt rung shares a wider rung's memory and
 /// addresses only its leading windows.
 #[derive(Clone, Default)]
-pub(in crate::resident) struct Partials {
+pub(super) struct Partials {
     memory: BTreeMap<usize, Allocation<f32>>,
     lanes: usize,
 }
@@ -33,7 +33,7 @@ impl Partials {
     /// Zeroed partials of `lanes` prompt lanes for every output width in `widths`.
     /// # Errors
     /// Rejects overflowing sizes and failed allocation.
-    pub(in crate::resident) fn allocate(
+    pub(super) fn allocate(
         device: &CudaDevice,
         widths: impl IntoIterator<Item = usize>,
         lanes: usize,
@@ -52,7 +52,7 @@ impl Partials {
     /// The leading windows of `lanes` prompt lanes; the memory is shared.
     /// # Errors
     /// Rejects more lanes than these partials hold.
-    pub(in crate::resident) fn narrowed(&self, lanes: usize) -> Result<Self> {
+    pub(super) fn narrowed(&self, lanes: usize) -> Result<Self> {
         if lanes > self.lanes {
             return Err(Error::invalid("narrowed prefill split partials"));
         }
@@ -65,7 +65,7 @@ impl Partials {
     /// The partials for an output `rows` wide.
     /// # Errors
     /// Rejects a width the graph has no split projection for.
-    pub(in crate::resident) fn buffer(&self, rows: usize) -> Result<Buffer<'_, f32>> {
+    pub(super) fn buffer(&self, rows: usize) -> Result<Buffer<'_, f32>> {
         let memory = self
             .memory
             .get(&rows)
@@ -77,25 +77,25 @@ impl Partials {
 }
 
 /// The scratch one prompt width's graphs capture against.
-pub(in crate::resident) struct PromptScratch {
+pub(super) struct PromptScratch {
     /// Master arena; each program captures through [`ActivationArena::shared_view`].
-    pub(in crate::resident) arena: ActivationArena,
+    pub(super) arena: ActivationArena,
     /// Final prompt row the one-row logits projection reads, when the vocabulary projection
     /// supports it.
-    pub(in crate::resident) row: Option<Allocation<f32>>,
-    pub(in crate::resident) partials: Partials,
-    pub(in crate::resident) recurrent: recurrent_prefill::Workspace,
-    pub(in crate::resident) fusion: Option<fusion_batch::Workspace>,
+    pub(super) row: Option<Allocation<f32>>,
+    pub(super) partials: Partials,
+    pub(super) recurrent: recurrent_prefill::Workspace,
+    pub(super) fusion: Option<fusion_batch::Workspace>,
     /// F32 copies of the readouts a BF16 arena holds, for the widest graph; narrower graphs view
     /// their leading rows.
-    pub(in crate::resident) readouts: Readouts,
+    pub(super) readouts: Readouts,
     /// The wider scratch whose storage this one's arena, partials and fusion rows view; kept
     /// alive with them and declared last so the views drop first.
     _wider: Option<Arc<Mutex<Self>>>,
 }
 
 impl PromptScratch {
-    pub(in crate::resident) const fn new(
+    pub(super) const fn new(
         arena: ActivationArena,
         row: Option<Allocation<f32>>,
         partials: Partials,
@@ -117,7 +117,7 @@ impl PromptScratch {
     /// `entries`. Like the arena, copies are shared by every graph replayed on the stream.
     /// # Errors
     /// Rejects a missing readout and reports a failed allocation.
-    pub(in crate::resident) fn readout(
+    pub(super) fn readout(
         &mut self,
         device: &CudaDevice,
         arena: &ActivationArena,
@@ -139,7 +139,7 @@ impl PromptScratch {
 
     /// Scratch for a narrower prompt rung whose arena, partials and fusion rows view `wider`'s
     /// storage; holding `wider` keeps that storage alive for as long as the views exist.
-    pub(in crate::resident) fn viewing(
+    pub(super) fn viewing(
         (arena, row, partials, readouts): (
             ActivationArena,
             Option<Allocation<f32>>,
@@ -198,10 +198,7 @@ impl Registry {
     /// The widest allocated scratch of at least `rows` lanes, which another graph may view.
     /// # Errors
     /// Reports a poisoned registry.
-    pub(in crate::resident) fn covering(
-        &self,
-        rows: usize,
-    ) -> Result<Option<Arc<Mutex<PromptScratch>>>> {
+    pub(super) fn covering(&self, rows: usize) -> Result<Option<Arc<Mutex<PromptScratch>>>> {
         let entries = self
             .0
             .lock()
@@ -216,7 +213,7 @@ impl Registry {
     /// widest allocated scratch wider than `width`, which a narrower ladder rung views.
     /// # Errors
     /// Propagates allocation failures; a failed allocation is retried by the next caller.
-    pub(in crate::resident) fn get_or_allocate(
+    pub(super) fn get_or_allocate(
         &self,
         width: usize,
         allocate: impl FnOnce(Option<&Arc<Mutex<PromptScratch>>>) -> Result<PromptScratch>,

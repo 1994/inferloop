@@ -5,7 +5,6 @@ use super::lead::{is_embedding, lead_nodes, opening_end};
 use super::recurrent;
 use super::recurrent::ValueDevice;
 use super::replay::{self, ReplayLog, ReplayRings};
-use super::rope;
 use super::states;
 use crate::buffers::buffer;
 use crate::constants::INACTIVE_LANE_STATE_POSITION;
@@ -19,22 +18,28 @@ use crate::device::{CudaDevice, ReadbackSource, device_error};
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::Graph;
 use crate::resident::batch;
+use crate::resident::batch::{BatchBuilder, BatchReadout, LaneReadout};
 use crate::resident::batch_projection;
+use crate::resident::capture::{Capture, CaptureMode};
+use crate::resident::dispatch::{Dispatch32, dispatch32};
+use crate::resident::narrow_kv::NarrowCaches;
 use crate::resident::nvfp4_gemm;
-use crate::resident::prefill_projection::{self, record_fused_norm};
-use crate::resident::readout::exact_lm_head::{ExactLmHeadIndex, matches_hidden_lm_head};
+use crate::resident::nvfp4_gemm::mlp_plan::MlpPlan;
+use crate::resident::pool_vendor::pool_vendor_extents;
+use crate::resident::prefill_projection::record_fused_norm;
+use crate::resident::profile;
+use crate::resident::readout::activations::{
+    BatchOutput, readout_graph, take_readout, take_result,
+};
 use crate::resident::readout::sample_readout::{SampleReadout, host_rows};
 use crate::resident::readout::token_readout;
-use crate::resident::{
-    ActivationArena, ActivationDtype, ProgramWeights,
-    batch::{
-        BatchBuilder, BatchOutput, BatchReadout, Dispatch32, LaneReadout, States, dispatch32,
-        readout_graph, take_readout, take_result,
-    },
-    capture::{Capture, CaptureMode, error},
-    narrow_kv::NarrowCaches,
-    planning::profile,
-};
+use crate::resident::recurrent_parameters::RecurrentParameters;
+use crate::resident::recurrent_parameters::covers;
+use crate::resident::recurrent_parameters::prepare_parameters;
+use crate::resident::rope;
+use crate::resident::states::States;
+use crate::resident::weights::exact_lm_head::{ExactLmHeadIndex, matches_hidden_lm_head};
+use crate::resident::{ActivationArena, ActivationDtype, ProgramWeights};
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{LMHEAD_MAX_BATCH_ROWS, Recording};
 use infer_ir::{DataflowGraph, StateKind, TensorNode, TensorOp, TensorStorage};
@@ -209,7 +214,7 @@ struct VerifyRestores {
 /// `ReplaySSM` rings of replayed delta nodes.
 struct RecurrentCapture {
     staging: recurrent::Staging,
-    parameters: states::RecurrentParameters,
+    parameters: RecurrentParameters,
     replay: Option<ReplayLog>,
 }
 impl RecurrentCapture {
@@ -235,9 +240,9 @@ impl RecurrentCapture {
             recurrent::Staging::new()
         };
         let parameters = if fused {
-            states::prepare_parameters(builder.device, &builder.graph.nodes, builder.weights)?
+            prepare_parameters(builder.device, &builder.graph.nodes, builder.weights)?
         } else {
-            states::RecurrentParameters::new()
+            RecurrentParameters::new()
         };
         let replay = if replays {
             let full = shared.and_then(|full| full.replay.as_ref());
@@ -281,7 +286,7 @@ fn slot_lanes(slot: usize, metadata: &[Allocation<i32>]) -> Result<recurrent::Sl
     let lane = |index: usize| {
         metadata
             .get(index)
-            .ok_or_else(|| error("slot verify lane metadata"))
+            .ok_or_else(|| device_error("slot verify lane metadata"))
     };
     Ok(recurrent::SlotLanes {
         lanes: [first, second, third],
@@ -323,7 +328,7 @@ pub(in crate::resident) fn fused_recurrent(graph: &DataflowGraph, verify: usize)
             }
         )
     });
-    !has_recurrent_state || graph.nodes.iter().any(recurrent::covers)
+    !has_recurrent_state || graph.nodes.iter().any(covers)
 }
 
 /// Recurrent state tensors that require per-lane rollback checkpoints under `fused`.
@@ -347,7 +352,7 @@ pub(in crate::resident) fn checkpoint_state_ids(
                 .nodes
                 .iter()
                 .filter(|node| node.states.contains(&spec.id))
-                .all(recurrent::covers);
+                .all(covers);
         if !covered {
             ids.insert(spec.id);
         }
@@ -373,10 +378,10 @@ impl BatchBuilder<'_> {
             for count in 1..=verify {
                 graphs.push(self.device.tile().capture(|scope| {
                     for (index, node) in self.graph.nodes.iter().enumerate() {
-                        if recurrent::covers(node) {
+                        if covers(node) {
                             let staged = staging
                                 .get(&(slot, index))
-                                .ok_or_else(|| error("slot commit staging"))?;
+                                .ok_or_else(|| device_error("slot commit staging"))?;
                             recurrent::record_commit(
                                 scope,
                                 node,
@@ -412,11 +417,11 @@ impl BatchBuilder<'_> {
                     for (id, tensors) in snapshot {
                         for (output, input) in states
                             .get(id)
-                            .ok_or_else(|| error("slot verify restore state"))?
+                            .ok_or_else(|| device_error("slot verify restore state"))?
                             .iter()
                             .zip(tensors)
                         {
-                            output.record_copy(recording, input).map_err(error)?;
+                            output.record_copy(recording, input).map_err(device_error)?;
                         }
                     }
                     Ok(())
@@ -505,7 +510,7 @@ impl BatchBuilder<'_> {
             return Ok(());
         }
         if batch.lanes != recurrent::LANES {
-            return Err(error(
+            return Err(device_error(
                 "wide slot verification requires the batched recurrent path",
             ));
         }
@@ -621,7 +626,7 @@ impl BatchBuilder<'_> {
     fn emit_verify_fused_norm(
         &mut self,
         scope: &Recording<'_>,
-        (mlp, index, node): (&prefill_projection::MlpPlan, usize, &TensorNode),
+        (mlp, index, node): (&MlpPlan, usize, &TensorNode),
         arena: &ActivationArena,
         profile: &mut Option<&mut profile::SlotProfile>,
     ) -> Result<(bool, Option<usize>)> {
@@ -649,12 +654,7 @@ impl BatchBuilder<'_> {
     fn emit_verify_dispatch(
         &mut self,
         scope: &Recording<'_>,
-        (mlp, index, node, mode): (
-            &prefill_projection::MlpPlan,
-            usize,
-            &TensorNode,
-            CaptureMode,
-        ),
+        (mlp, index, node, mode): (&MlpPlan, usize, &TensorNode, CaptureMode),
         (lane_states, lane_fp8): (&mut [States], &mut [NarrowCaches]),
         (verify, fused, metadata, batch): (
             usize,
@@ -682,13 +682,8 @@ impl BatchBuilder<'_> {
             )? {
                 return Ok(());
             }
-            let vendor = batch_projection::pool_vendor_extents(
-                self.graph,
-                self.weights,
-                node,
-                arena.lanes(),
-            )
-            .and(self.pool_vendor.as_deref_mut());
+            let vendor = pool_vendor_extents(self.graph, self.weights, node, arena.lanes())
+                .and(self.pool_vendor.as_deref_mut());
             return batch_projection::record_slots(
                 scope,
                 node,
@@ -712,7 +707,7 @@ impl BatchBuilder<'_> {
             return Ok(());
         }
         match dispatch32(node, self.weights) {
-            Dispatch32::Linear => Err(error("slot verify linear dispatch")),
+            Dispatch32::Linear => Err(device_error("slot verify linear dispatch")),
             Dispatch32::Batched => Capture {
                 device: self.device,
                 scope,
@@ -730,7 +725,7 @@ impl BatchBuilder<'_> {
                 mode,
             }
             .record(node),
-            Dispatch32::Row if fused && recurrent::covers(node) => self.record_slot_recurrent(
+            Dispatch32::Row if fused && covers(node) => self.record_slot_recurrent(
                 scope,
                 node,
                 arena,
@@ -766,11 +761,7 @@ impl BatchBuilder<'_> {
         let hardware = ValueDevice::new(self.device)?;
         let mode = self.verification_mode();
         let quant_plan = nvfp4_gemm::QuantPairPlan::new(self.graph, self.weights);
-        let mut mlp = prefill_projection::MlpPlan::new(
-            self.graph,
-            self.weights,
-            (arena.lanes(), &*self.nvfp4),
-        );
+        let mut mlp = MlpPlan::new(self.graph, self.weights, (arena.lanes(), &*self.nvfp4));
         mlp.prepare_library(self.device, self.graph, self.weights, arena, self.nvfp4)
             .map_err(device_error)?;
         self.nvfp4.begin_quant_capture();
@@ -905,9 +896,8 @@ impl BatchBuilder<'_> {
         };
         // Replay rings replace the delta staging that per-slot commit graphs read, so a
         // replaying pool commits batched at every width, like a wide one.
-        let wide = fused
-            && (verify != recurrent::LANES || replay)
-            && self.graph.nodes.iter().any(recurrent::covers);
+        let wide =
+            fused && (verify != recurrent::LANES || replay) && self.graph.nodes.iter().any(covers);
         if wide && batched_commit.is_none() {
             return Err(Error::unsupported(
                 "wide or replaying slot verification needs a batched commit",
@@ -969,7 +959,7 @@ impl BatchBuilder<'_> {
         let mut shapes = BTreeSet::new();
         for node in &self.graph.nodes {
             let Some((_, outputs, columns)) =
-                batch_projection::pool_vendor_extents(self.graph, self.weights, node, lanes)
+                pool_vendor_extents(self.graph, self.weights, node, lanes)
             else {
                 continue;
             };

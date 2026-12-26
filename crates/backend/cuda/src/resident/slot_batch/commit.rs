@@ -1,12 +1,16 @@
 //! A single recurrent commit graph with independently uploaded acceptance counts.
-use super::{
-    recurrent::{LANES, Staging, ValueDevice, covers, fused_block, stages, value_split},
-    states::RecurrentParameters,
-};
+use super::recurrent::LANES;
+use super::recurrent::Staging;
+use super::recurrent::ValueDevice;
+use super::recurrent::fused_block;
+use super::recurrent::stages;
+use super::recurrent::value_split;
 use crate::buffers::buffer;
 use crate::kernel_source::runtime::{Allocation, Graph, SyncEvent};
+use crate::resident::recurrent_parameters::RecurrentParameters;
+use crate::resident::recurrent_parameters::covers;
 use crate::resident::shaped::StateTensor;
-use crate::resident::{batch::States, capture::error};
+use crate::resident::states::States;
 use crate::{
     constants::{CONV_STATE_TENSORS, METADATA_FIELDS},
     device::{CudaDevice, PinnedUpload, device_error},
@@ -106,7 +110,7 @@ impl CapturedCommit {
                 .enumerate()
                 .filter(|(_, node)| stages(node, replay))
             {
-                record_node(scope, node, index, roots, &inputs).map_err(error)?;
+                record_node(scope, node, index, roots, &inputs).map_err(device_error)?;
             }
             Ok(())
         })?;

@@ -1,8 +1,8 @@
 //! Clearing every recurrent and rank-1 state in place, as one replayable graph.
-use super::batch;
 pub(super) use crate::buffers::buffer;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::Graph;
+use crate::resident::states::States;
 use infer_core::Result;
 use infer_core::TensorId;
 use std::collections::BTreeSet;
@@ -20,7 +20,7 @@ use std::collections::BTreeSet;
 /// Reports a state the device cannot address or a rejected capture.
 pub(super) fn capture(
     device: &CudaDevice,
-    states: &batch::States,
+    states: &States,
     kv: &BTreeSet<TensorId>,
     sparse: &BTreeSet<TensorId>,
 ) -> Result<Graph> {

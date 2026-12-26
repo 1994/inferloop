@@ -1,8 +1,8 @@
 //! The shared-input projection kernel against an F64 reference of the same BF16 values and codes.
 use crate::buffers::buffer;
-use crate::device::{CudaDevice, device_error};
+use crate::device::{CudaDevice, device_error as error};
 use crate::kernel_source::runtime::bf16;
-use crate::resident::capture::error;
+
 use cutile::prelude::*;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
@@ -185,10 +185,7 @@ fn check(device: &CudaDevice, columns: usize, kinds: &[Kind]) -> Result<()> {
             Err(error("the device did not take the shared-input kernel"))
         }
     })?;
-    graph
-        .launch()
-        .sync_on(device.stream())
-        .map_err(device_error)?;
+    graph.launch().sync_on(device.stream()).map_err(error)?;
     for (s, segment) in segments.iter().enumerate() {
         let actual = device.read_borrowed(&segment.out)?;
         let expected: Vec<f64> = segment
@@ -301,10 +298,7 @@ fn check_normalized(
             Err(error("the device did not take the shared-input kernel"))
         }
     })?;
-    graph
-        .launch()
-        .sync_on(device.stream())
-        .map_err(device_error)?;
+    graph.launch().sync_on(device.stream()).map_err(error)?;
     for (s, segment) in segments.iter().enumerate() {
         let actual = device.read_borrowed(&segment.out)?;
         let expected: Vec<f64> = segment
@@ -398,7 +392,7 @@ fn check_multi_row(
     multi_graph
         .launch()
         .sync_on(device.stream())
-        .map_err(device_error)?;
+        .map_err(error)?;
 
     let mma_path = columns.is_multiple_of(64);
     for (s, (segment, multi_out)) in segments.iter().zip(&multi_outs).enumerate() {
@@ -491,10 +485,7 @@ fn check_hc_up_gate(
             Err(error("device rejected dense_hc_up_gate"))
         }
     })?;
-    graph
-        .launch()
-        .sync_on(device.stream())
-        .map_err(device_error)?;
+    graph.launch().sync_on(device.stream()).map_err(error)?;
     let actual = device.read_borrowed(&out_dev)?;
     let mma_path = rows > 1;
     let inv_streams = 1.0 / f64::from(u32::try_from(streams).unwrap_or(1));

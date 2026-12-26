@@ -1,12 +1,12 @@
 //! Exact plain-greedy output for contiguous or separately allocated resident logits.
-use super::exact_lm_head::{ExactLmHeadIndex, ExactLmHeadScratch};
 use crate::buffers::buffer;
 use crate::device::{CudaDevice, ReadbackSource, Readbacks};
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::Graph;
 use crate::launch::greedy::Greedy;
 use crate::resident::ProgramWeights;
-use crate::resident::batch;
+use crate::resident::readout::activations::BatchOutput;
+use crate::resident::weights::exact_lm_head::{ExactLmHeadIndex, ExactLmHeadScratch};
 use crate::tuning::greedy::select;
 use infer_core::{Error, Result};
 #[cfg(test)]
@@ -147,7 +147,7 @@ impl TokenReadout {
         readbacks: &mut Readbacks,
         sources: &[Option<ReadbackSource>],
         active: &[usize],
-    ) -> Result<(batch::BatchOutput, Vec<u32>)> {
+    ) -> Result<(BatchOutput, Vec<u32>)> {
         if active.iter().any(|&row| row >= self.tokens.len() / 2) {
             return Err(Error::invalid("token readout active row"));
         }
@@ -169,7 +169,7 @@ impl TokenReadout {
         pairs: &[Vec<i32>],
         active: &[usize],
         count: usize,
-    ) -> Result<(batch::BatchOutput, Vec<u32>)> {
+    ) -> Result<(BatchOutput, Vec<u32>)> {
         let pairs = pairs
             .first()
             .ok_or_else(|| Error::invariant("token readout pairs"))?;

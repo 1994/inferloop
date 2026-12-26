@@ -1,12 +1,14 @@
 //! One rotary launch across verification rows, using each row's original position.
 use crate::buffers::buffer;
 use crate::constants::METADATA_FIELDS;
+use crate::device::device_error as error;
 use crate::kernel_source::runtime::Allocation;
-use crate::resident::{ActivationArena, ActivationDtype, capture::error, program::ProgramWeights};
+use crate::resident::weights::ProgramWeights;
+use crate::resident::{ActivationArena, ActivationDtype};
 use infer_cuda_kernels::contract::{Recording, RopeBf16Buffers, RopeBuffers, RopeMode, RopePlan};
 use infer_ir::{TensorNode, TensorOp};
 
-pub(in crate::resident) fn record(
+pub(super) fn record(
     scope: &Recording<'_>,
     node: &TensorNode,
     arena: &ActivationArena,
@@ -93,5 +95,5 @@ pub(in crate::resident) fn record(
 
 #[cfg(test)]
 #[cfg(feature = "cuda-tile")]
-pub(in crate::resident) use crate::kernel_source::tile::rope::slot_rope as kernels;
+pub(super) use crate::kernel_source::tile::rope::slot_rope as kernels;
 use infer_core::Result;

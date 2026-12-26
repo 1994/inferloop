@@ -6,13 +6,16 @@
 //! only advances a host cursor. The next verification rebuilds the live state from the checkpoint
 //! and the committed records in registers, and folds them back into the checkpoint once the ring
 //! would no longer hold another round. See `docs/architecture/speculation.md`.
-use super::recurrent::{ValueDevice, covers, fused_block, value_split};
+use super::recurrent::ValueDevice;
+use super::recurrent::fused_block;
+use super::recurrent::value_split;
 use crate::buffers::buffer;
 use crate::constants::{MAX_VERIFICATION_WIDTH, METADATA_FIELDS};
 use crate::device::{CudaDevice, PinnedUpload, device_error};
 use crate::kernel_source::runtime::{Allocation, Graph};
-use crate::resident::batch::States;
-use crate::resident::capture::error;
+use crate::resident::recurrent_parameters::covers;
+use crate::resident::states::States;
+
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     Bf16, Buffer, Kernels, PoolDeltaBf16Buffers, PoolDeltaBuffers, PoolDeltaPlan,
@@ -448,21 +451,22 @@ pub(in crate::resident) fn capture_settle(
     let lanes = rings.window.capacity - rings.window.committed;
     device.tile().capture(|scope| {
         for (index, node) in nodes.iter().enumerate().filter(|(_, node)| covers(node)) {
-            let Some(plan) = delta_plan(node, (rings.slots, lanes), hardware).map_err(error)?
+            let Some(plan) =
+                delta_plan(node, (rings.slots, lanes), hardware).map_err(device_error)?
             else {
                 continue;
             };
             let state = roots
                 .get(&node.states[0])
                 .and_then(|tensors| tensors.first())
-                .ok_or_else(|| error("replay settle state"))?;
-            let replay = rings.buffers(index).map_err(error)?;
+                .ok_or_else(|| device_error("replay settle state"))?;
+            let replay = rings.buffers(index).map_err(device_error)?;
             if !kernels
                 .recurrent_pool
                 .delta_replay_flush(scope, &plan, state.buffer(), replay)
-                .map_err(error)?
+                .map_err(device_error)?
             {
-                return Err(error("replay settle kernel unsupported"));
+                return Err(device_error("replay settle kernel unsupported"));
             }
         }
         Ok(())

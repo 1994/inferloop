@@ -1,21 +1,30 @@
 //! Node-major verification: consecutive projections reuse weights in cache.
 //! Recurrent checkpoints stay on the device; KV rollback is a logical prefix.
 //! Prefill width 32 keeps one batched arena: auxiliaries record once per node.
+mod fusion;
+mod lanes_attention;
+pub(super) mod sparse;
+use super::ActivationArena;
 use super::ActivationDtype;
+use super::ProgramWeights;
 use super::attention_decode;
 use super::attention_lanes;
 use super::attention_lowering::{Lowering, Mode, lower};
 use super::batch_projection;
+use super::capture::Capture;
+use super::capture::CaptureMode;
 use super::capture::checkpoint;
 use super::fusion_batch;
+use super::metadata;
+use super::narrow_kv::NarrowCaches;
 use super::norm_rope;
 use super::nvfp4_gemm;
-use super::planning::metadata;
-use super::prefill_burst;
 use super::prefill_projection;
 use super::prefill_projection::{DensePlan, record_fused_norm, record_narrow};
-use super::program;
-use super::readout::exact_lm_head::matches_hidden_lm_head;
+use super::profile;
+use super::prompt_scratch::Partials;
+use super::prompt_scratch::PromptScratch;
+use super::prompt_scratch::Registry;
 use super::readout::prompt_logits;
 #[cfg(test)]
 use super::readout::sample_readout::count_decode_round;
@@ -23,18 +32,9 @@ use super::readout::sample_readout::{SampleReadout, host_rows};
 use super::readout::token_readout;
 use super::recurrent_lowering::Lowering as RecurrentLowering;
 use super::recurrent_prefill;
-use super::shaped::StateTensor;
-use super::slot_batch::{rope, sparse::shared_index};
+use super::rope;
 #[cfg(test)]
 use super::tests::prefill_demand;
-use super::{
-    ActivationArena, ProgramWeights,
-    capture::{Capture, CaptureMode, error},
-    moe,
-    narrow_kv::NarrowCaches,
-    planning::profile,
-    planning::prompt_scratch::{Partials, PromptScratch},
-};
 use crate::attention_profile::precise_prefix_positions;
 use crate::buffers::RowMajor;
 use crate::buffers::buffer;
@@ -48,10 +48,24 @@ use crate::constants::MTP_KV_OFFSET;
 use crate::constants::PREFILL_LANES;
 use crate::constants::WIDEST_PREFILL_LANES;
 use crate::device::cublaslt::Support;
-use crate::device::{CudaDevice, ReadbackSource, device_error};
+use crate::device::{CudaDevice, ReadbackSource, device_error as error};
 use crate::device::{PinnedUpload, Readbacks};
 use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::mlp::ProjectionWeight;
+use crate::resident::batch::sparse::shared_index;
+use crate::resident::batch_projection::Lane;
+use crate::resident::capture::FusionWorkspace;
+use crate::resident::dispatch::Dispatch32;
+use crate::resident::dispatch::dispatch32;
+use crate::resident::geometry::ProgramGeometry;
+use crate::resident::nvfp4_gemm::mlp_plan::MlpPlan;
+use crate::resident::pool_vendor::pool_vendor_extents;
+use crate::resident::readout::activations::BatchOutput;
+use crate::resident::readout::activations::readout_graph;
+use crate::resident::readout::activations::take_readout;
+use crate::resident::readout::activations::take_result;
+use crate::resident::states::States;
+use crate::resident::weights::exact_lm_head::matches_hidden_lm_head;
 use infer_core::{Error, ErrorCode, Result, TensorId};
 use infer_cuda_kernels::contract::MediaFeatureRowsPlan;
 use infer_cuda_kernels::contract::{DecodePlan, VerifyDecodeBf16Buffers, VerifyDecodeBuffers};
@@ -64,14 +78,13 @@ use infer_ir::{
 use infer_kernel_api::abi::SampleRow;
 use infer_speculation::LaneDecision;
 use infer_spi::media::mrope::ROTARY_AXES;
+#[cfg(test)]
+pub use lanes_attention::recorded as lanes_attention_recorded;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::mem::take;
 use std::sync::Arc;
 use std::sync::Mutex;
-
-pub type States = BTreeMap<TensorId, Vec<StateTensor>>;
-pub type BatchOutput = Vec<(Vec<f32>, Vec<f32>)>;
 
 pub struct BatchReadout {
     pub rows: BatchOutput,
@@ -129,12 +142,6 @@ struct PromptCapture<'a> {
     info: &'a Allocation<i32>,
     rotary: Option<&'a Allocation<i32>>,
     row: Option<&'a Allocation<f32>>,
-}
-
-pub(super) struct Lane {
-    pub arena: ActivationArena,
-    metadata: Allocation<i32>,
-    checkpoints: States,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -238,6 +245,8 @@ pub(super) struct BatchBuilder<'a> {
     pub device: &'a CudaDevice,
     pub graph: &'a DataflowGraph,
     pub weights: &'a ProgramWeights,
+    /// Scratch the program's sequences share; only a program's own prompt graphs need it.
+    pub scratch: Option<&'a Registry>,
     pub nvfp4: &'a mut nvfp4_gemm::Workspace,
     pub delegated: Option<&'a mut Support>,
     /// Vendor GEMMs for the dense projections of pooled graphs wider than the multi-row kernels'
@@ -253,7 +262,7 @@ pub(super) struct BatchBuilder<'a> {
     /// Media feature rows of the prompt lanes, `[feature][lane][hidden]` over the widest prompt
     /// graph; absent where no prompt carries media.
     pub media_features: Option<&'a Allocation<f32>>,
-    pub lane_fusion: &'a mut Vec<Option<program::FusionWorkspace>>,
+    pub lane_fusion: &'a mut Vec<Option<FusionWorkspace>>,
     /// One block table per lane, indexed exactly like `lane_external`; batched and prefill
     /// captures use entry 0 because their operators do not resolve KV positions.
     pub tables: &'a [Allocation<i32>],
@@ -264,7 +273,7 @@ pub(super) struct BatchBuilder<'a> {
     /// Scratch of that graph's lane-batched attention.
     pub lanes_attention: Option<&'a mut attention_lanes::Workspace>,
     /// Set while capturing a multi-sequence prompt graph.
-    pub burst: Option<prefill_burst::Binding<'a>>,
+    pub burst: Option<BurstBinding<'a>>,
 }
 
 /// Decode-only slot graph: lane `i` reads and writes the slot pool's `i`-th state set,
@@ -310,7 +319,7 @@ impl BatchBuilder<'_> {
     /// Pool-bound geometry omits the wide prompt arena when a narrow prompt graph is available.
     pub fn build_pair(
         &mut self,
-        geometry: program::ProgramGeometry,
+        geometry: ProgramGeometry,
     ) -> Result<(Option<BatchGraph>, Vec<BatchGraph>)> {
         if self.weights.batch_width > MAX_VERIFICATION_WIDTH {
             return Err(Error::invalid("verification width exceeds 9"));
@@ -373,7 +382,7 @@ impl BatchBuilder<'_> {
             return Err(Error::invalid("slot decode lanes"));
         }
         self.warm_pool_vendor(width)?;
-        fusion_batch::warm(self, width)?;
+        fusion::warm(self, width)?;
         let mut arena = slot_arena(self.device, self.graph, self.weights, width)?;
         let (metadata_owner, metadata) = batched_metadata(self.device, width)?;
         let mut profile = profile::SlotProfile::for_weights(self.device, self.weights);
@@ -551,7 +560,7 @@ impl BatchBuilder<'_> {
     fn emit_slot_fused_norm(
         &mut self,
         scope: &Recording<'_>,
-        (mlp, index, node): (&prefill_projection::MlpPlan, usize, &TensorNode),
+        (mlp, index, node): (&MlpPlan, usize, &TensorNode),
         arena: &ActivationArena,
         profile: &mut Option<&mut profile::SlotProfile>,
     ) -> Result<(bool, Option<usize>)> {
@@ -575,7 +584,7 @@ impl BatchBuilder<'_> {
     fn emit_slot_dispatch(
         &mut self,
         scope: &Recording<'_>,
-        (mlp, index, node): (&prefill_projection::MlpPlan, usize, &TensorNode),
+        (mlp, index, node): (&MlpPlan, usize, &TensorNode),
         arena: &mut ActivationArena,
         (metadata, metadata_owner): (&[Allocation<i32>], &Allocation<i32>),
         (lane_states, lane_fp8): (&mut [States], &mut [NarrowCaches]),
@@ -592,9 +601,8 @@ impl BatchBuilder<'_> {
             )? {
                 return Ok(());
             }
-            let vendor =
-                batch_projection::pool_vendor_extents(self.graph, self.weights, node, width)
-                    .and(self.pool_vendor.as_deref_mut());
+            let vendor = pool_vendor_extents(self.graph, self.weights, node, width)
+                .and(self.pool_vendor.as_deref_mut());
             return batch_projection::record_slots(
                 scope,
                 node,
@@ -662,10 +670,9 @@ impl BatchBuilder<'_> {
         let (lane_states, lane_fp8) = states;
         let width = lane_states.len();
         let quant_plan = nvfp4_gemm::QuantPairPlan::new(self.graph, self.weights);
-        let mut mlp =
-            prefill_projection::MlpPlan::new(self.graph, self.weights, (width, &*self.nvfp4));
+        let mut mlp = MlpPlan::new(self.graph, self.weights, (width, &*self.nvfp4));
         mlp.prepare_library(self.device, self.graph, self.weights, arena, self.nvfp4)
-            .map_err(device_error)?;
+            .map_err(error)?;
         self.nvfp4.begin_quant_capture();
         if let Some(delegated) = self.delegated.as_deref_mut() {
             delegated.clear_narrow_cache();
@@ -713,7 +720,7 @@ impl BatchBuilder<'_> {
                     profile.graph().boundary(scope, index, node)?;
                 }
                 if let Some(workspace) = fusion.as_mut()
-                    && fusion_batch::record(
+                    && fusion::record(
                         self,
                         scope,
                         node,
@@ -739,15 +746,15 @@ impl BatchBuilder<'_> {
             Ok(())
         });
         self.nvfp4.end_quant_capture();
-        result.map_err(device_error)
+        result.map_err(error)
     }
 
     pub(super) fn build_program(
         &mut self,
-        geometry: program::ProgramGeometry,
+        geometry: ProgramGeometry,
         arena: &mut ActivationArena,
         metadata: &Allocation<i32>,
-        fusion: &mut Option<program::FusionWorkspace>,
+        fusion: &mut Option<FusionWorkspace>,
         forward_captured: bool,
     ) -> Result<ProgramCaptures> {
         let (batch, prompts) = self.build_pair(geometry)?;
@@ -777,7 +784,7 @@ impl BatchBuilder<'_> {
         &mut self,
         arena: &mut ActivationArena,
         metadata: &Allocation<i32>,
-        fusion: &mut Option<program::FusionWorkspace>,
+        fusion: &mut Option<FusionWorkspace>,
         skip_logits: bool,
         profile: Option<&mut profile::SlotProfile>,
     ) -> Result<Graph> {
@@ -825,7 +832,7 @@ impl BatchBuilder<'_> {
             self.device,
             self.graph,
             width,
-            usize::try_from(self.device.profile()?.arena_budget_bytes()).map_err(device_error)?,
+            usize::try_from(self.device.profile()?.arena_budget_bytes()).map_err(error)?,
             self.weights.activation_dtype,
         )?;
         arena.allocate_bridge(
@@ -924,8 +931,7 @@ impl BatchBuilder<'_> {
     /// The prompt arena, with the one-row logits buffer its final chunk projects when the
     /// vocabulary projection supports it.
     fn prompt_arena(&self) -> Result<(ActivationArena, Option<Allocation<f32>>)> {
-        let budget =
-            usize::try_from(self.device.profile()?.arena_budget_bytes()).map_err(device_error)?;
+        let budget = usize::try_from(self.device.profile()?.arena_budget_bytes()).map_err(error)?;
         if !prompt_logits::supported(self.graph, self.weights) {
             let mut arena = ActivationArena::new_batched_with_dtype(
                 self.device,
@@ -1022,8 +1028,8 @@ impl BatchBuilder<'_> {
         self.attention
             .prepare_prefill(self.device, self.graph, self.weights, self.width);
         let scratch = self
-            .weights
-            .prompt_scratch
+            .scratch
+            .ok_or_else(|| Error::invariant("prompt graph without shared scratch"))?
             .get_or_allocate(self.width, |wider| self.allocate_prompt_scratch(wider))?;
         let mut shared = scratch
             .lock()
@@ -1523,7 +1529,7 @@ impl BatchBuilder<'_> {
             Ok(())
         });
         self.nvfp4.end_quant_capture();
-        result.map_err(device_error)
+        result.map_err(error)
     }
 
     /// One graph covering all 32 lanes: Linear reads batched slots directly,
@@ -1766,13 +1772,9 @@ impl BatchBuilder<'_> {
             .then(|| prefill_demand::StateDemand::new(self.graph));
         let quant_plan = nvfp4_gemm::QuantPairPlan::new(self.graph, self.weights);
         let dense = DensePlan::new(self.graph, prompt_row.and(self.graph.logits));
-        let mut mlp = prefill_projection::MlpPlan::new(
-            self.graph,
-            self.weights,
-            (arena.lanes(), &*self.nvfp4),
-        );
+        let mut mlp = MlpPlan::new(self.graph, self.weights, (arena.lanes(), &*self.nvfp4));
         mlp.prepare_library(self.device, self.graph, self.weights, arena, self.nvfp4)
-            .map_err(device_error)?;
+            .map_err(error)?;
         self.nvfp4.begin_quant_capture();
         self.clear_narrow_cache();
         let result = self.device.tile().capture(|scope| {
@@ -1848,7 +1850,7 @@ impl BatchBuilder<'_> {
         });
         self.clear_narrow_cache();
         self.nvfp4.end_quant_capture();
-        result.map_err(device_error)
+        result.map_err(error)
     }
 
     /// Record the fused routed-expert, stream-residual or gated-product run that opens at `index` over every
@@ -1858,11 +1860,7 @@ impl BatchBuilder<'_> {
         &mut self,
         scope: &Recording<'_>,
         arena: &mut ActivationArena,
-        (quant_plan, mlp, index): (
-            &nvfp4_gemm::QuantPairPlan,
-            &prefill_projection::MlpPlan,
-            usize,
-        ),
+        (quant_plan, mlp, index): (&nvfp4_gemm::QuantPairPlan, &MlpPlan, usize),
         metadata: &Allocation<i32>,
     ) -> Result<usize> {
         let experts = matches!(
@@ -1965,7 +1963,7 @@ impl BatchBuilder<'_> {
         &mut self,
         scope: &Recording<'_>,
         (index, node, logits, skip, last): (usize, &TensorNode, bool, bool, bool),
-        (dense, mlp, fused_second): (&DensePlan, &prefill_projection::MlpPlan, &mut Option<usize>),
+        (dense, mlp, fused_second): (&DensePlan, &MlpPlan, &mut Option<usize>),
         prompt: &mut PromptCapture<'_>,
         mut boundaries: Option<&mut profile::GraphProfile>,
         #[cfg(test)] demand: Option<&prefill_demand::StateDemand>,
@@ -2215,7 +2213,7 @@ impl BatchBuilder<'_> {
             return Ok(());
         }
         if let Some(workspace) = fusion.as_mut()
-            && fusion_batch::record(
+            && fusion::record(
                 self,
                 scope,
                 node,
@@ -2448,8 +2446,7 @@ impl BatchBuilder<'_> {
                 let mut arena = ActivationArena::new_with_dtype(
                     self.device,
                     self.graph,
-                    usize::try_from(self.device.profile()?.arena_budget_bytes())
-                        .map_err(device_error)?,
+                    usize::try_from(self.device.profile()?.arena_budget_bytes()).map_err(error)?,
                     self.weights.activation_dtype,
                 )?;
                 arena.allocate_bridge(
@@ -2473,124 +2470,6 @@ impl BatchBuilder<'_> {
     }
 }
 
-/// Node dispatch for prefill width 32 captures.
-pub(super) enum Dispatch32 {
-    Linear,
-    Batched,
-    Row,
-}
-
-/// Batched recording needs every data input as a `[32, size]` slot; a constant
-/// data input is a single row and degrades the node to per-lane recording.
-/// Norm weights stay shared constants and never degrade the node.
-pub(super) fn dispatch32(node: &TensorNode, weights: &ProgramWeights) -> Dispatch32 {
-    let constant = |index: usize| weights.constants.contains_key(&node.inputs[index]);
-    let batched = match &node.op {
-        TensorOp::Linear => return Dispatch32::Linear,
-        TensorOp::Silu
-        | TensorOp::Sigmoid
-        | TensorOp::Add
-        | TensorOp::Multiply
-        | TensorOp::MediaFeature { .. } => !node
-            .inputs
-            .iter()
-            .any(|id| weights.constants.contains_key(id)),
-        // Block-residual operators without per-row state or positions take every row at once;
-        // their constant inputs are learned weights, not data rows.
-        TensorOp::Norm { .. }
-        | TensorOp::GroupedRmsNorm { .. }
-        | TensorOp::ScaleConst { .. }
-        | TensorOp::StreamBroadcast { .. }
-        | TensorOp::Split { .. }
-        | TensorOp::Softcap { .. }
-        | TensorOp::SoftcapGlu { .. }
-        | TensorOp::HeadClip {
-            log_scale: None, ..
-        }
-        | TensorOp::MoeRoute { .. } => !constant(0),
-        TensorOp::PleEmbed { .. } => true,
-        TensorOp::GatedNorm { .. }
-        | TensorOp::StreamGateMean { .. }
-        | TensorOp::MoeCombine { .. }
-        | TensorOp::Subtract
-        | TensorOp::Concat
-        // One gate per row scales every row of the pooled activation in one launch.
-        | TensorOp::Scale => !constant(0) && !constant(1),
-        TensorOp::StreamScatterAdd { .. } | TensorOp::PleGate { .. } => {
-            !constant(0) && !constant(1) && !constant(2)
-        }
-        TensorOp::UnitNorm { .. } | TensorOp::GatedUpdate => !node
-            .inputs
-            .iter()
-            .any(|id| weights.constants.contains_key(id)),
-        TensorOp::DepthMix { .. } => !node.inputs[1..]
-            .iter()
-            .any(|id| weights.constants.contains_key(id)),
-        // Packed banks, dense BF16, and FP8 banks project every routed row in one launch.
-        TensorOp::ExpertLinear { .. } => {
-            !constant(0)
-                && weights
-                    .expert_banks
-                    .get(&node.inputs[2])
-                    .is_some_and(|bank| match &bank.projection {
-                        moe::ExpertStorage::Projection(
-                            ProjectionWeight::Dense(_)
-                            | ProjectionWeight::Fp8(..)
-                            | ProjectionWeight::Fp8Block(..),
-                        ) => true,
-                        moe::ExpertStorage::Projection(_) => false,
-                        _ => true,
-                    })
-        }
-        _ => false,
-    };
-    if batched {
-        Dispatch32::Batched
-    } else {
-        Dispatch32::Row
-    }
-}
-
-/// A BF16 readout gets a private F32 allocation filled by a widen tail graph.
-pub(super) fn take_readout(
-    device: &CudaDevice,
-    arena: &ActivationArena,
-    id: Option<TensorId>,
-    entries: &mut Vec<(TensorId, Allocation<f32>)>,
-) -> Result<Allocation<f32>> {
-    let id = id.ok_or_else(|| Error::invalid("batch readout binding"))?;
-    let slot = arena.slot(id)?;
-    let memory = arena.memory(slot)?;
-    if memory.dtype() == ActivationDtype::Bf16 {
-        let out = device.runtime().zeros(memory.len())?;
-        entries.push((id, out.clone()));
-        return Ok(out);
-    }
-    memory.allocation()
-}
-
-pub(super) fn readout_graph<'a>(
-    device: &CudaDevice,
-    weights: &ProgramWeights,
-    entries: &[(&'a ActivationArena, TensorId, &'a Allocation<f32>)],
-) -> Result<Option<Graph>> {
-    if entries.is_empty() {
-        return Ok(None);
-    }
-    let graph = device.tile().capture(|scope| {
-        for (arena, id, out) in entries {
-            let input = arena.activation_bf16(*id).map_err(error)?;
-            weights
-                .kernels
-                .state
-                .widen_bf16(scope, out.operand(), input)
-                .map_err(error)?;
-        }
-        Ok(())
-    })?;
-    Ok(Some(graph))
-}
-
 fn readout_lane_graph(
     device: &CudaDevice,
     weights: &ProgramWeights,
@@ -2603,15 +2482,6 @@ fn readout_lane_graph(
         .map(|(lane_index, (id, out))| (&lanes[lane_index].arena, *id, out))
         .collect();
     readout_graph(device, weights, &refs)
-}
-
-/// One captured output, sharing the arena slot that holds it.
-pub(super) fn take_result(
-    arena: &ActivationArena,
-    id: Option<TensorId>,
-) -> Result<Allocation<f32>> {
-    let slot = arena.slot(id.ok_or_else(|| Error::invalid("batch result binding"))?)?;
-    arena.memory(slot)?.allocation()
 }
 
 impl BatchGraph {
@@ -2734,8 +2604,8 @@ impl BatchGraph {
                     graph,
                     info.buffer(),
                     [
-                        i32::try_from(position).map_err(device_error)?,
-                        i32::try_from(tokens.len()).map_err(device_error)?,
+                        i32::try_from(position).map_err(error)?,
+                        i32::try_from(tokens.len()).map_err(error)?,
                         self.state_offset,
                         0,
                     ],
@@ -2792,11 +2662,10 @@ impl BatchGraph {
         state_offset: i32,
         capacity: usize,
     ) -> Result<()> {
-        let last_row = i64::try_from(position).map_err(device_error)?
-            + i64::try_from(count).map_err(device_error)?
-            - 1
-            + i64::from(state_offset);
-        if last_row >= i64::try_from(capacity).map_err(device_error)? {
+        let last_row =
+            i64::try_from(position).map_err(error)? + i64::try_from(count).map_err(error)? - 1
+                + i64::from(state_offset);
+        if last_row >= i64::try_from(capacity).map_err(error)? {
             return Err(Error::new(
                 ErrorCode::Capacity,
                 format!(
@@ -2824,7 +2693,7 @@ impl BatchGraph {
         let mut rows = Vec::with_capacity(width);
         for lane in 0..width {
             let token = tokens.get(lane).copied().unwrap_or(0);
-            let pos = i32::try_from(position + lane).map_err(device_error)?;
+            let pos = i32::try_from(position + lane).map_err(error)?;
             let state_pos = if width >= PREFILL_LANES && lane >= tokens.len() {
                 -1
             } else {
@@ -2835,7 +2704,7 @@ impl BatchGraph {
             // numbers are still host-side.
             // `-1` is the inactive sentinel the kernels skip; anything below it, or at or past
             // the arena depth, would address a row the state kernels do not check on store.
-            if state_pos < -1 || state_pos >= i32::try_from(capacity).map_err(device_error)? {
+            if state_pos < -1 || state_pos >= i32::try_from(capacity).map_err(error)? {
                 return Err(Error::new(
                     ErrorCode::Capacity,
                     format!(
@@ -2846,7 +2715,7 @@ impl BatchGraph {
             }
             rows.push([
                 pos,
-                i32::try_from(token).map_err(device_error)?,
+                i32::try_from(token).map_err(error)?,
                 state_pos,
                 i32::from(overrides.lanes.get(lane).copied().unwrap_or(false)),
             ]);
@@ -2906,11 +2775,10 @@ impl BatchGraph {
         // The slot-decode path already refuses a state position past the arena
         // (`stage_lanes`); the prompt path has to as well, because the prefill append and
         // decode kernels address that many rows of KV without a checked load.
-        let last_row = i64::try_from(position).map_err(device_error)?
-            + i64::try_from(count).map_err(device_error)?
-            - 1
-            + i64::from(self.state_offset);
-        if last_row >= i64::try_from(self.capacity).map_err(device_error)? {
+        let last_row =
+            i64::try_from(position).map_err(error)? + i64::try_from(count).map_err(error)? - 1
+                + i64::from(self.state_offset);
+        if last_row >= i64::try_from(self.capacity).map_err(error)? {
             return Err(Error::new(
                 ErrorCode::Capacity,
                 format!(
@@ -3002,10 +2870,10 @@ impl BatchGraph {
                 .ok_or_else(|| Error::invariant("prefill metadata"))?
                 .buffer(),
             [
-                i32::try_from(position).map_err(device_error)?,
-                i32::try_from(tokens.len()).map_err(device_error)?,
+                i32::try_from(position).map_err(error)?,
+                i32::try_from(tokens.len()).map_err(error)?,
                 self.state_offset,
-                i32::try_from(overrides.boundary).map_err(device_error)?,
+                i32::try_from(overrides.boundary).map_err(error)?,
             ],
         )?;
         let hidden_dim = self.hidden[0].len() / self.width;
@@ -3165,8 +3033,8 @@ impl BatchGraph {
                 .ok_or_else(|| Error::invariant("test retained prompt metadata"))?,
         )?;
         let expected = [
-            i32::try_from(position).map_err(device_error)?,
-            i32::try_from(rows).map_err(device_error)?,
+            i32::try_from(position).map_err(error)?,
+            i32::try_from(rows).map_err(error)?,
         ];
         if info.get(..2) != Some(expected.as_slice()) {
             return Err(Error::invalid(
@@ -3225,7 +3093,7 @@ pub(super) fn prompt_rotary_values(
             .iter_mut()
             .zip(axes)
         {
-            *target = i32::try_from(axis).map_err(device_error)?;
+            *target = i32::try_from(axis).map_err(error)?;
         }
     }
     Ok(values)
@@ -3291,7 +3159,7 @@ impl SlotDecodeGraph {
         for &(slot, token, rope_pos, state_pos) in lanes {
             if slot >= width
                 || per_slot[slot].is_some()
-                || usize::try_from(token).map_err(device_error)? >= vocabulary
+                || usize::try_from(token).map_err(error)? >= vocabulary
                 || state_pos >= capacity
             {
                 return Err(Error::invalid("slot decode slot, token or position"));
@@ -3305,9 +3173,9 @@ impl SlotDecodeGraph {
         for entry in per_slot.iter().take(width) {
             let values = match *entry {
                 Some((token, rope_pos, state_pos)) => [
-                    i32::try_from(rope_pos).map_err(device_error)?,
-                    i32::try_from(token).map_err(device_error)?,
-                    i32::try_from(state_pos).map_err(device_error)?,
+                    i32::try_from(rope_pos).map_err(error)?,
+                    i32::try_from(token).map_err(error)?,
+                    i32::try_from(state_pos).map_err(error)?,
                     i32::from(external_hidden),
                 ],
                 None => [0, 0, INACTIVE_LANE_STATE_POSITION, 0],
@@ -3657,7 +3525,7 @@ fn slot_arena(
         device,
         graph,
         width,
-        usize::try_from(device.profile()?.arena_budget_bytes()).map_err(device_error)?,
+        usize::try_from(device.profile()?.arena_budget_bytes()).map_err(error)?,
         weights.activation_dtype,
     )?;
     arena.allocate_bridge(
@@ -3665,4 +3533,25 @@ fn slot_arena(
         ActivationArena::bridge_elements_for(graph, weights, weights.activation_dtype, width)?,
     )?;
     Ok(arena)
+}
+
+/// One sequence's view of the graph while it is captured.
+pub(super) struct Segment<'a> {
+    pub arena: ActivationArena,
+    pub states: &'a mut States,
+    pub fp8: &'a mut NarrowCaches,
+    pub table: &'a Allocation<i32>,
+    pub info: &'a Allocation<i32>,
+    /// Per-row `(t, h, w)` when the graph's `RoPE` reads absolute coordinates.
+    pub rotary: Option<&'a Allocation<i32>>,
+}
+
+/// Everything a multi-sequence capture records beyond an ordinary prompt graph.
+pub(super) struct BurstBinding<'a> {
+    pub segments: Vec<Segment<'a>>,
+    pub recurrent: recurrent_prefill::Workspace,
+    pub info_batch: &'a Allocation<i32>,
+    pub last_rows: &'a Allocation<f32>,
+    pub logits: &'a Allocation<f32>,
+    pub segment_rows: usize,
 }

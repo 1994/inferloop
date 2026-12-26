@@ -2,9 +2,9 @@
 //! prompt workspace prepared decide what records before anything does, so per-lane decode, the
 //! pooled replay and token-chunk prefill cannot drift apart: each passes its mode and records
 //! the decision.
-use super::capture::error;
-use super::recurrent_prefill::{ORDERED_BLOCK, ORDERED_DIM, ordered_width};
+
 use crate::constants::CONV_KERNEL_SIZE;
+use crate::device::device_error as error;
 use infer_core::Result;
 use infer_ir::TensorOp;
 
@@ -179,4 +179,19 @@ pub(super) fn lower(recurrence: Recurrence, mode: Mode) -> Lowering {
             }
         }
     }
+}
+
+/// Tokens per chunk.
+pub(super) const CHUNK: usize = 64;
+
+/// Key/value dimension whose scalar F32 reduction trees are preserved.
+pub(super) const ORDERED_DIM: usize = 128;
+
+/// Independent value columns per CTA, selected by paired CUDA event measurements.
+pub(super) const ORDERED_BLOCK: usize = 16;
+
+/// Whether a prompt graph of `lanes` rows runs the recurrence in whole chunks. Chunks do not
+/// depend on how many follow, so every multiple of the chunk computes the same states.
+pub const fn ordered_width(lanes: usize) -> bool {
+    lanes > 0 && lanes.is_multiple_of(CHUNK)
 }

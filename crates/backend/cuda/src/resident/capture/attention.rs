@@ -1,7 +1,8 @@
-use super::{Capture, CaptureMode, error};
+use super::{Capture, CaptureMode};
 use crate::buffers::{buffer, kv_cache};
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::constants::WIDE_PREFILL_LANES;
+use crate::device::device_error as error;
 use crate::resident::{
     ActivationDtype,
     arena::SlotMemory,

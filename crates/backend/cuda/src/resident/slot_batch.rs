@@ -8,8 +8,6 @@ mod external;
 mod lead;
 pub(in crate::resident) mod recurrent;
 pub(in crate::resident) mod replay;
-pub(in crate::resident) mod rope;
-pub(in crate::resident) mod sparse;
 pub(in crate::resident) mod states;
 pub(in crate::resident) mod verify;
 mod verify_attention;
@@ -17,21 +15,19 @@ mod verify_attention;
 use super::attention_decode;
 use super::attention_lanes;
 use super::batch;
+use super::batch::{LaneReadout, SlotDecodeGraph, SlotLane};
 use super::batch_projection;
+use super::metadata;
+use super::narrow_kv::{
+    self, KvLayout, KvState, KvStore, NarrowCaches, NarrowElement, NarrowState,
+};
 use super::nvfp4_gemm;
 use super::planning::capacity;
-use super::planning::metadata;
-use super::program;
 use super::ragged_program::RaggedStateBinding;
 use super::self_draft::{
     SelfDraftGraph, SelfDraftPoolRefs, SelfDraftSlotInput, SelfDraftStepOutput, SelfDraftWeights,
 };
-use super::{
-    batch::{BatchOutput, LaneReadout, SlotDecodeGraph, SlotLane, States},
-    narrow_kv::{self, KvLayout, KvState, KvStore, NarrowCaches, NarrowElement, NarrowState},
-    program::ProgramWeights,
-    shaped::{Shaped, StateTensor},
-};
+use super::shaped::{Shaped, StateTensor};
 use crate::buffers::{Operand, RowMajor, buffer};
 use crate::constants::F32_BYTES;
 use crate::constants::KV_BLOCK_TOKENS;
@@ -45,7 +41,15 @@ use crate::device::{ColdPath, CudaDevice, DeviceProfile, device_error};
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::Transfers;
 use crate::kernel_source::runtime::bf16;
+use crate::resident::capture::FusionWorkspace;
 use crate::resident::planning::state_recipe::kv_block_bytes;
+use crate::resident::pool_vendor::pool_vendor_bytes;
+use crate::resident::readout::activations::BatchOutput;
+use crate::resident::states::SharedPagedKv;
+use crate::resident::states::States;
+use crate::resident::states::allocate_sparse_pools;
+use crate::resident::states::spec_state_bytes;
+use crate::resident::weights::ProgramWeights;
 use external::ExternalRows;
 use infer_core::{Error, ErrorCode, Result, TensorId};
 use infer_cuda_kernels::contract::{Owner, VERIFY_LANES, Width};
@@ -258,11 +262,7 @@ fn build_verify_graphs<'a>(
 
 /// One pool's per-slot recurrent states, KV caches and KV position tables.
 /// The pool's external row, lane rows, pinned staging and fusion workspaces.
-type LaneInputs = (
-    Allocation<f32>,
-    ExternalRows,
-    Vec<Option<program::FusionWorkspace>>,
-);
+type LaneInputs = (Allocation<f32>, ExternalRows, Vec<Option<FusionWorkspace>>);
 type SlotStorage = (SlotStates, Fp8Slots, Tables);
 type PoolGraphs = (
     Option<SlotDecodeGraph>,
@@ -656,7 +656,7 @@ pub struct SlotPool {
     _nvfp4: nvfp4_gemm::Workspace,
     _attention: attention_decode::Workspace,
     external_rows: ExternalRows,
-    _lane_fusion: Vec<Option<program::FusionWorkspace>>,
+    _lane_fusion: Vec<Option<FusionWorkspace>>,
 }
 
 impl SlotPool {
@@ -735,7 +735,7 @@ impl SlotPool {
             .iter()
             .filter(|spec| ids.contains(&spec.id))
             .try_fold(0_u64, |sum, spec| {
-                sum.checked_add(program::spec_state_bytes(spec, weights)?)
+                sum.checked_add(spec_state_bytes(spec, weights)?)
                     .ok_or_else(|| Error::invalid("pooled snapshot overflow"))
             })?;
         bytes
@@ -754,7 +754,7 @@ impl SlotPool {
         let lanes = slots.saturating_mul(verify.max(1));
         let warmup = batch_projection::fp8_warmup_bytes(graph, weights, slots)
             .max(batch_projection::fp8_warmup_bytes(graph, weights, lanes));
-        batch_projection::pool_vendor_bytes(graph, weights, lanes).saturating_add(warmup)
+        pool_vendor_bytes(graph, weights, lanes).saturating_add(warmup)
     }
 
     /// Device staging or rollback storage used by the same recurrent policy as capture.
@@ -874,7 +874,7 @@ impl SlotPool {
         tables: &Tables,
         external: &Allocation<f32>,
         lane_external: &[Allocation<f32>],
-        lane_fusion: &mut [Option<program::FusionWorkspace>],
+        lane_fusion: &mut [Option<FusionWorkspace>],
         (nvfp4, attention, vendor): (
             &mut nvfp4_gemm::Workspace,
             &mut attention_decode::Workspace,
@@ -951,7 +951,7 @@ impl SlotPool {
         (external, external_rows, lane_fusion): (
             &Allocation<f32>,
             &mut ExternalRows,
-            &mut Vec<Option<program::FusionWorkspace>>,
+            &mut Vec<Option<FusionWorkspace>>,
         ),
         (nvfp4, attention, lanes_attention, vendor): (
             &mut nvfp4_gemm::Workspace,
@@ -968,6 +968,7 @@ impl SlotPool {
                 device,
                 graph,
                 weights,
+                scratch: None,
                 nvfp4,
                 delegated: None,
                 attention,
@@ -1169,7 +1170,7 @@ impl SlotPool {
         let external = device.runtime().zeros(hidden)?;
         let external_rows = ExternalRows::allocate(device, fused, lanes, hidden)?;
         let lane_fusion = (0..lanes)
-            .map(|_| program::FusionWorkspace::allocate(device, hidden, fused))
+            .map(|_| FusionWorkspace::allocate(device, hidden, fused))
             .collect::<Result<_>>()?;
         Ok((external, external_rows, lane_fusion))
     }
@@ -1895,7 +1896,7 @@ impl SlotPool {
         &mut self,
         tokens: &[u32],
         device: &CudaDevice,
-    ) -> Result<Option<program::SharedPagedKv>> {
+    ) -> Result<Option<SharedPagedKv>> {
         self.wait_pending_commits(device)?;
         let Some(paging) = self.paging.as_mut() else {
             return Ok(None);
@@ -1981,7 +1982,7 @@ impl SlotPool {
     /// `None` when unpaged. The views hold the memory, so they stay valid on their own.
     /// # Errors
     /// Propagates view failures.
-    pub(crate) fn kv_views(&self) -> Result<Option<program::SharedPagedKv>> {
+    pub(crate) fn kv_views(&self) -> Result<Option<SharedPagedKv>> {
         self.paging
             .as_ref()
             .map(|paging| Ok((paging.shared.clone(), paging.shared_sparse.clone())))
@@ -2010,7 +2011,7 @@ impl SlotPool {
             blocks * block,
             (&weights.kv_scales, weights.kv_element),
         )?;
-        let shared_sparse = program::allocate_sparse_pools(device, graph, blocks)?;
+        let shared_sparse = allocate_sparse_pools(device, graph, blocks)?;
         let bytes_per_block = match block_bytes {
             Some(bytes) => bytes,
             None => kv_block_bytes(graph, weights)?,

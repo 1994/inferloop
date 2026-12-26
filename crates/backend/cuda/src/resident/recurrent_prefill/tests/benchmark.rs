@@ -6,6 +6,7 @@ use crate::device::CudaDevice;
 use crate::device::device_error;
 use crate::kernel_source::kernels as contract_kernels;
 use crate::kernel_source::runtime::Graph;
+use crate::resident::recurrent_lowering::{ORDERED_BLOCK, ORDERED_DIM, ordered_width};
 use crate::tests::support::f32_state;
 use cutile::cutile_compiler::hints::CompileOptions;
 use cutile::error::tensor_error;
@@ -38,8 +39,8 @@ fn recurrent_chunk_performance_gate() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 fn production_block(dim: usize, lanes: usize) -> usize {
-    if dim == super::super::ORDERED_DIM && super::super::ordered_width(lanes) {
-        super::super::ORDERED_BLOCK
+    if dim == ORDERED_DIM && ordered_width(lanes) {
+        ORDERED_BLOCK
     } else {
         dim
     }
@@ -84,7 +85,7 @@ fn bench_case(
     let generics = [kh, vh, dim, lanes, block]
         .map(|value| value.to_string())
         .to_vec();
-    let prepared = (dim == super::super::ORDERED_DIM)
+    let prepared = (dim == ORDERED_DIM)
         .then(|| super::super::prepared::Inputs::new(device, (kh, vh, dim), lanes))
         .transpose()?;
     let candidate = device.tile().capture(|scope| {

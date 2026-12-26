@@ -5,7 +5,7 @@ pub use infer_cuda_acceptance::recurrent as acceptance;
 use crate::buffers::buffer;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::{DType, Element, Graph, bf16};
-use crate::resident::capture::error;
+
 use acceptance::{CONV_WIDTH, Conv, Delta};
 use cutile::prelude::*;
 use infer_core::{Error, Result};
@@ -64,7 +64,7 @@ fn check_conv(device: &CudaDevice, case: Conv) -> Result<()> {
                     metadata: buffer(metadata.as_ref())?,
                 },
             )
-            .map_err(error)
+            .map_err(device_error)
     })?;
     replay(device, &graph)?;
     let history = [h0, h1, h2].map(|rows| device.read_borrowed(&rows));
@@ -122,7 +122,7 @@ where
                     metadata: buffer(metadata.as_ref())?,
                 },
             )
-            .map_err(error)
+            .map_err(device_error)
     })?;
     replay(device, &graph)?;
     let inspected = inspect(device.read_borrowed(&output)?)?;

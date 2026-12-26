@@ -1,16 +1,23 @@
 //! Contiguous pool state families with the same per-slot views used by homes and fallback graphs.
-use super::recurrent::{LANES, Staging, ValueDevice, covers, fused_block, value_split};
+use super::recurrent::LANES;
+use super::recurrent::Staging;
+use super::recurrent::ValueDevice;
+use super::recurrent::fused_block;
+use super::recurrent::value_split;
 use super::replay::{self, ReplayRings};
 use crate::buffers::buffer;
 use crate::constants::METADATA_FIELDS;
-use crate::kernel_source::ops::pack_parameters;
+use crate::device::device_error as error;
 use crate::kernel_source::runtime::Allocation;
-use crate::resident::program;
+use crate::resident::recurrent_parameters::RecurrentParameters;
+use crate::resident::recurrent_parameters::covers;
 use crate::resident::shaped::StateTensor;
-use crate::resident::{ActivationArena, ActivationDtype, capture::error};
-use crate::resident::{batch::States, program::ProgramWeights};
+use crate::resident::states::States;
+use crate::resident::states::state_shapes;
+use crate::resident::weights::ProgramWeights;
+use crate::resident::{ActivationArena, ActivationDtype};
 use crate::{constants::F32_BYTES, device::CudaDevice};
-use infer_core::{Error, OpId, Result, TensorId};
+use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
     Bf16, Buffer, Kernels, PoolDeltaBf16Buffers, PoolDeltaBuffers, PoolDeltaPlan, Recording,
 };
@@ -53,7 +60,7 @@ impl SlotStates {
         budget: u64,
     ) -> Result<Self> {
         let (width, capacity) = geometry;
-        let plan = program::state_shapes(graph, capacity, weights)?;
+        let plan = state_shapes(graph, capacity, weights)?;
         let mut bytes = 0_u64;
         for (id, tensors) in &plan {
             let shared = shared_sparse.is_some_and(|map| map.contains_key(id));
@@ -198,8 +205,6 @@ impl DerefMut for SlotStates {
     }
 }
 
-pub(in crate::resident) type RecurrentParameters = BTreeMap<OpId, Allocation<f32>>;
-
 /// Full owners used only while constructing the shared verification launch.
 pub(in crate::resident) struct VerifyBatch<'a> {
     pub kernels: &'a Kernels,
@@ -235,38 +240,6 @@ pub(in crate::resident) fn parameter_bytes(nodes: &[TensorNode]) -> Result<u64> 
             sum.checked_add(bytes)
                 .ok_or_else(|| Error::invalid("pooled parameter budget overflow"))
         })
-}
-
-/// Prepack immutable constants without changing their bits or allocating per replay.
-pub(in crate::resident) fn prepare_parameters(
-    device: &CudaDevice,
-    nodes: &[TensorNode],
-    weights: &ProgramWeights,
-) -> Result<RecurrentParameters> {
-    let mut result = RecurrentParameters::new();
-    for node in nodes.iter().filter(|node| covers(node)) {
-        let TensorOp::Delta { value_heads, .. } = node.op else {
-            continue;
-        };
-        let (Some(rate), Some(bias)) = (
-            weights.constants.get(&node.inputs[3]),
-            weights.constants.get(&node.inputs[4]),
-        ) else {
-            continue;
-        };
-        if rate.len() != value_heads || bias.len() != value_heads {
-            return Err(Error::invalid("pooled delta parameter geometry"));
-        }
-        let parameters = device.runtime().zeros(2 * value_heads)?;
-        pack_parameters(
-            &device.runtime(),
-            parameters.operand(),
-            rate.operand(),
-            bias.operand(),
-        )?;
-        result.insert(node.id, parameters);
-    }
-    Ok(result)
 }
 
 /// Operands of a pooled delta node: its plan, output rows and buffers, or `None` for another

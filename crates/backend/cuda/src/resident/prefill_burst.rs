@@ -6,19 +6,26 @@
 //! state moves through a worker. A segment with a zero token count writes nothing.
 use super::attention_decode;
 use super::batch;
-use super::batch::{BatchBuilder, States};
+use super::batch::BatchBuilder;
+use super::metadata;
 use super::narrow_kv::NarrowCaches;
 use super::nvfp4_gemm::{self, scale_tile_bytes};
-use super::planning::metadata;
-use super::planning::profile;
-use super::planning::prompt_scratch::{Partials, PromptScratch};
+use super::profile;
 use super::program;
+use super::prompt_scratch::Partials;
+use super::prompt_scratch::PromptScratch;
+use super::prompt_scratch::Registry;
 use super::recurrent_prefill;
 use super::{ActivationArena, ProgramWeights};
 use crate::constants::METADATA_FIELDS;
 use crate::device::{CudaDevice, PinnedUpload, ReadbackSource, Readbacks, device_error};
 use crate::kernel_source::runtime::DType;
 use crate::kernel_source::runtime::{Allocation, Graph};
+use crate::resident::batch::BurstBinding;
+use crate::resident::batch::Segment;
+use crate::resident::capture::FusionWorkspace;
+use crate::resident::narrow_kv::reach;
+use crate::resident::states::States;
 use infer_core::{Error, Result};
 use infer_ir::{DataflowGraph, OutputReadout};
 use infer_spi::media::mrope::ROTARY_AXES;
@@ -103,27 +110,6 @@ pub struct Shared<'a> {
     pub worker_external: &'a Allocation<f32>,
 }
 
-/// One sequence's view of the graph while it is captured.
-pub(super) struct Segment<'a> {
-    pub arena: ActivationArena,
-    pub states: &'a mut States,
-    pub fp8: &'a mut NarrowCaches,
-    pub table: &'a Allocation<i32>,
-    pub info: &'a Allocation<i32>,
-    /// Per-row `(t, h, w)` when the graph's `RoPE` reads absolute coordinates.
-    pub rotary: Option<&'a Allocation<i32>>,
-}
-
-/// Everything a multi-sequence capture records beyond an ordinary prompt graph.
-pub(super) struct Binding<'a> {
-    pub segments: Vec<Segment<'a>>,
-    pub recurrent: recurrent_prefill::Workspace,
-    pub info_batch: &'a Allocation<i32>,
-    pub last_rows: &'a Allocation<f32>,
-    pub logits: &'a Allocation<f32>,
-    pub segment_rows: usize,
-}
-
 /// One sequence's tokens for a replay.
 pub struct Lane<'a> {
     pub segment: usize,
@@ -183,7 +169,7 @@ struct Keep {
     _external_row: Allocation<f32>,
     _external: Allocation<f32>,
     _lane_external: Vec<Allocation<f32>>,
-    _lane_fusion: Vec<Option<program::FusionWorkspace>>,
+    _lane_fusion: Vec<Option<FusionWorkspace>>,
     _last_rows: Allocation<f32>,
     /// Declared last so the views above drop first.
     _scratch: Option<Arc<Mutex<PromptScratch>>>,
@@ -205,7 +191,7 @@ struct Storage {
     external_row: Allocation<f32>,
     external: Allocation<f32>,
     lane_external: Vec<Allocation<f32>>,
-    lane_fusion: Vec<Option<program::FusionWorkspace>>,
+    lane_fusion: Vec<Option<FusionWorkspace>>,
     /// Split rows viewing the prompt worker's, when its scratch covers these rows.
     scratch_partials: Option<Partials>,
     /// Retains the storage the views alias.
@@ -281,11 +267,11 @@ impl Storage {
         graph: &DataflowGraph,
         weights: &ProgramWeights,
         (segments, rows, hidden, vocabulary): (usize, usize, usize, usize),
-        (wider, worker_external): (Option<&PromptBurst>, &Allocation<f32>),
+        (registry, wider, worker_external): (&Registry, Option<&PromptBurst>, &Allocation<f32>),
     ) -> Result<Self> {
         let budget =
             usize::try_from(device.profile()?.arena_budget_bytes()).map_err(device_error)?;
-        let scratch = weights.prompt_scratch.covering(rows)?;
+        let scratch = registry.covering(rows)?;
         let mut scratch_partials = None;
         let arena = if let Some(shared) = scratch.as_ref() {
             let owner = shared
@@ -381,7 +367,7 @@ impl Storage {
 fn shared_reach(capacity: usize, programs: &[&mut program::DeviceProgram]) -> usize {
     programs
         .iter()
-        .map(|program| program::reach(capacity, program.fp8_states()))
+        .map(|program| reach(capacity, program.fp8_states()))
         .min()
         .unwrap_or(capacity)
 }
@@ -393,7 +379,7 @@ impl PromptBurst {
     pub fn new(
         device: &CudaDevice,
         graph: &DataflowGraph,
-        weights: &ProgramWeights,
+        (weights, scratch): (&ProgramWeights, &Registry),
         (capacity, hidden, vocabulary): (usize, usize, usize),
         programs: &mut [&mut program::DeviceProgram],
         shared: Shared<'_>,
@@ -411,7 +397,7 @@ impl PromptBurst {
             graph,
             weights,
             (segments, rows, hidden, vocabulary),
-            (wider, worker_external),
+            (scratch, wider, worker_external),
         )?;
         // The worker's workspace already holds its quantization rows; graphs share one stream.
         nvfp4.ensure_width(device, graph, weights, rows)?;
@@ -424,7 +410,7 @@ impl PromptBurst {
         let mut placeholder_states = States::new();
         let mut placeholder_fp8 = NarrowCaches::new();
         let tables = [metadata::identity_table(device, capacity)?];
-        let binding = Binding {
+        let binding = BurstBinding {
             segments: bound,
             recurrent,
             info_batch: &storage.info,
@@ -436,6 +422,7 @@ impl PromptBurst {
             device,
             graph,
             weights,
+            scratch: None,
             nvfp4,
             delegated: None,
             attention: &mut attention,
@@ -472,7 +459,7 @@ impl PromptBurst {
             &storage.prompt_row,
             &mut profile,
         )?;
-        let Binding {
+        let BurstBinding {
             recurrent,
             segments: bound,
             ..

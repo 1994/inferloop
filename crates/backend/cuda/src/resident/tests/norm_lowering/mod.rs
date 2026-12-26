@@ -1,6 +1,6 @@
 use super::super::norm_lowering::*;
-use crate::resident::program::ActivationQuantization;
-use crate::resident::projection_lowering::Format;
+use crate::resident::weights::ActivationQuantization;
+use crate::resident::weights::format::Format;
 use infer_cuda_kernels::contract::NormLayout;
 
 const SCALE: f32 = 0.5;

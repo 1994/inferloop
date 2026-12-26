@@ -11,18 +11,16 @@ use crate::kernel_source::kernels as tile_kernels;
 use crate::kernel_source::runtime::bf16;
 use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::mlp::{Matrix, ProjectionWeight};
-use crate::resident::arena::ActivationDtype;
 use crate::resident::attention_decode;
-use crate::resident::batch::States;
-use crate::resident::batch::{readout_graph, take_readout};
 use crate::resident::batch_projection;
 use crate::resident::capture::{Capture, CaptureMode};
 use crate::resident::narrow_kv::NarrowCaches;
+use crate::resident::pool_vendor::pool_vendor_extents;
+use crate::resident::readout::activations::{readout_graph, take_readout};
 use crate::resident::shaped::{Shaped, StateTensor};
-use crate::resident::{
-    ActivationArena, NarrowElement, ProgramWeights, PromptBoundary, PromptScratchRegistry,
-    nvfp4_gemm,
-};
+use crate::resident::states::States;
+use crate::resident::weights::activation::ActivationDtype;
+use crate::resident::{ActivationArena, NarrowElement, ProgramWeights, PromptBoundary, nvfp4_gemm};
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use infer_cuda_kernels::contract::MAX_DENSE_SEGMENT_ROWS;
 use infer_ir::{
@@ -154,7 +152,6 @@ impl Fixture {
             ple_staging: None,
             exact_lm_head: None,
             mrope: false,
-            prompt_scratch: PromptScratchRegistry::default(),
             device_timing: DeviceTimingMode::Off,
             graph_profile: None,
             graph_scope: GraphProfileScope::Node,
@@ -234,9 +231,7 @@ fn bf16_pool_vendor_projection_matches_reference() -> TestResult {
     let mut fixture = Fixture::new(&device, [lanes, rows, columns])?;
     fixture.weights.activation_dtype = ActivationDtype::Bf16;
     let (hidden, head) = (&fixture.graph.nodes[1], &fixture.graph.nodes[2]);
-    let extents = |node, lanes| {
-        batch_projection::pool_vendor_extents(&fixture.graph, &fixture.weights, node, lanes)
-    };
+    let extents = |node, lanes| pool_vendor_extents(&fixture.graph, &fixture.weights, node, lanes);
     assert_eq!(extents(hidden, lanes), Some((lanes, rows, columns)));
     assert!(extents(head, lanes).is_some(), "a BF16 head is delegated");
     assert_eq!(extents(hidden, MAX_DENSE_SEGMENT_ROWS), None);

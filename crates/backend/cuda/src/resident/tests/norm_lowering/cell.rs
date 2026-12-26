@@ -4,7 +4,7 @@ pub use infer_cuda_acceptance::norm as acceptance;
 use super::super::super::norm_lowering::*;
 use crate::buffers::buffer;
 use crate::device::{CudaDevice, device_error};
-use crate::resident::capture::error;
+
 use acceptance::Case;
 use cutile::prelude::*;
 use infer_core::{Error, Result};
@@ -67,7 +67,7 @@ fn check(device: &CudaDevice, case: Case) -> Result<()> {
                     gate: buffer(gate.as_ref())?,
                 },
             )
-            .map_err(error)
+            .map_err(device_error)
     })?;
     let replay = || {
         graph

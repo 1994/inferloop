@@ -3,7 +3,7 @@ use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::mlp::Matrix;
 use crate::mlp::ProjectionWeight;
-use crate::resident::attention_lanes;
+use crate::resident::lanes_attention_recorded;
 use crate::resident::{ActivationDtype, NarrowElement};
 use crate::resident::{DeviceProgram, FusionWeights, PromptBoundary, PromptScratchRegistry};
 use crate::strategy::default_tiling;
@@ -95,7 +95,6 @@ fn fixture(device: &CudaDevice) -> Result<(DataflowGraph, ProgramWeights)> {
     let weights = ProgramWeights {
         kernels: Arc::new(tile_kernels(0)),
         mrope: false,
-        prompt_scratch: PromptScratchRegistry::default(),
         autotune: false,
         resident_tuning: Arc::new(ResidentTuningSession::with_machine_table()),
         chunked_recurrent: false,
@@ -157,7 +156,17 @@ fn external_hidden_batch_preserves_private_kv_and_rollback() -> Result<()> {
     let (graph, weights) = fixture(&device)?;
     let mut pool = SlotPool::new(&device, &graph, &weights, 4, 64, 32, (32, 0), None)?;
     let mut references = (0..4)
-        .map(|_| DeviceProgram::new(&device, &graph, &weights, 128, 32, 32))
+        .map(|_| {
+            DeviceProgram::new(
+                &device,
+                &graph,
+                &weights,
+                &PromptScratchRegistry::default(),
+                128,
+                32,
+                32,
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
     for (slot, reference) in references.iter_mut().enumerate() {
         for position in 0..slot + 2 {
@@ -231,7 +240,15 @@ fn external_hidden_batch_preserves_private_kv_and_rollback() -> Result<()> {
     }
     check_state_only(&device, &mut pool, &mut references)?;
     for (slot, reference) in references.iter_mut().enumerate() {
-        let mut restored = DeviceProgram::new(&device, &graph, &weights, 128, 32, 32)?;
+        let mut restored = DeviceProgram::new(
+            &device,
+            &graph,
+            &weights,
+            &PromptScratchRegistry::default(),
+            128,
+            32,
+            32,
+        )?;
         pool.export_attention(slot, &mut restored, &device)?;
         let p = reference.position() - 1;
         reference.rewind_attention(p)?;
@@ -252,7 +269,15 @@ fn accepted_draft_tokens_refresh_kv_with_target_hidden_rows() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let (graph, weights) = fixture(&device)?;
     let mut pool = SlotPool::new(&device, &graph, &weights, 2, 64, 32, (32, 0), None)?;
-    let mut reference = DeviceProgram::new(&device, &graph, &weights, 128, 32, 32)?;
+    let mut reference = DeviceProgram::new(
+        &device,
+        &graph,
+        &weights,
+        &PromptScratchRegistry::default(),
+        128,
+        32,
+        32,
+    )?;
     for position in 0..3 {
         reference.step(
             2,
@@ -335,7 +360,17 @@ fn paged_kv_scatter_survives_exhaustion_and_block_reuse() -> Result<()> {
     let mut pool = SlotPool::new(&device, &graph, &weights, 3, 96, 32, (32, 0), Some(160))?;
     assert_eq!(pool.kv_pages(), (5, 5));
     let mut references = (0..3)
-        .map(|_| DeviceProgram::new(&device, &graph, &weights, 96, 32, 32))
+        .map(|_| {
+            DeviceProgram::new(
+                &device,
+                &graph,
+                &weights,
+                &PromptScratchRegistry::default(),
+                96,
+                32,
+                32,
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
     for (slot, count) in [(0, 33), (1, 65)] {
         assert!(pool.take_slot(slot));
@@ -470,7 +505,17 @@ fn paged_verify_matches_serial(verify: usize, rounds: Vec<VerifyRound>) -> Resul
         Some(384),
     )?;
     let mut serial = (0..4)
-        .map(|_| DeviceProgram::new(&device, &graph, &weights, 128, 32, 32))
+        .map(|_| {
+            DeviceProgram::new(
+                &device,
+                &graph,
+                &weights,
+                &PromptScratchRegistry::default(),
+                128,
+                32,
+                32,
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
     for (slot, prefix) in [17, 33, 65, 97].into_iter().enumerate() {
         assert!(pool.take_slot(slot));
@@ -561,7 +606,7 @@ fn paged_verify_attention_matches_scalar_causality_and_reuse() -> Result<()> {
 #[test]
 #[ignore = "cuda-device: requires CUDA hardware; run under safe-run"]
 fn wide_paged_verify_attends_every_lane_in_one_launch() -> Result<()> {
-    let before = attention_lanes::recorded();
+    let before = lanes_attention_recorded();
     paged_verify_matches_serial(
         8,
         vec![
@@ -581,7 +626,7 @@ fn wide_paged_verify_attends_every_lane_in_one_launch() -> Result<()> {
         ],
     )?;
     assert!(
-        attention_lanes::recorded() > before,
+        lanes_attention_recorded() > before,
         "the wide verify graph recorded no lane-batched attention"
     );
     Ok(())
@@ -598,7 +643,15 @@ fn programs_and_pools_keep_their_weights_after_the_owner_drops_them() -> Result<
     let weight = device.runtime().upload(vec![0.0f32; 32])?;
     let held = [Arc::downgrade(weight.tensor())];
     weights.constants.insert(TensorId::new(999)?, weight);
-    let program = DeviceProgram::new(&device, &graph, &weights, 128, 32, 32)?;
+    let program = DeviceProgram::new(
+        &device,
+        &graph,
+        &weights,
+        &PromptScratchRegistry::default(),
+        128,
+        32,
+        32,
+    )?;
     let pool = SlotPool::new(&device, &graph, &weights, 4, 64, 32, (32, 0), None)?;
     drop(weights);
     assert!(held.iter().all(|weight| weight.upgrade().is_some()));
@@ -661,7 +714,15 @@ fn paged_relocation_preserves_verify_state(leased: bool) -> Result<()> {
     let (graph, weights) = paged_attention_reuse_fixture(&device)?;
     let mut pool = SlotPool::new(&device, &graph, &weights, 4, 128, 32, (32, 3), Some(384))?;
     let prefix = 33usize;
-    let mut reference = DeviceProgram::new(&device, &graph, &weights, 128, 32, 32)?;
+    let mut reference = DeviceProgram::new(
+        &device,
+        &graph,
+        &weights,
+        &PromptScratchRegistry::default(),
+        128,
+        32,
+        32,
+    )?;
     for position in 0..prefix {
         reference.step(
             u32::try_from((position * 5 + 3) % 32).unwrap(),
@@ -734,7 +795,15 @@ fn unpaged_relocation_moves_recurrent_state_and_kv() -> Result<()> {
     let (graph, weights) = paged_attention_reuse_fixture(&device)?;
     let mut pool = SlotPool::new(&device, &graph, &weights, 4, 128, 32, (32, 0), None)?;
     let prefix = 33usize;
-    let mut reference = DeviceProgram::new(&device, &graph, &weights, 128, 32, 32)?;
+    let mut reference = DeviceProgram::new(
+        &device,
+        &graph,
+        &weights,
+        &PromptScratchRegistry::default(),
+        128,
+        32,
+        32,
+    )?;
     for position in 0..prefix {
         reference.step(
             u32::try_from((position * 7 + 1) % 32).unwrap(),

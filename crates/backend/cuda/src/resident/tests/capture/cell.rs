@@ -4,7 +4,7 @@ pub use infer_cuda_acceptance::elementwise as acceptance;
 
 use crate::buffers::buffer;
 use crate::device::{CudaDevice, device_error};
-use crate::resident::capture::error;
+
 use acceptance::{Case, Op};
 use cutile::prelude::*;
 use infer_core::{Error, Result};
@@ -35,7 +35,7 @@ fn check(device: &CudaDevice, case: Case) -> Result<()> {
             Op::Add => state.binary(scope, BinaryOp::Add, out, x, y),
             Op::Multiply => state.binary(scope, BinaryOp::Multiply, out, x, y),
         }
-        .map_err(error)
+        .map_err(device_error)
     })?;
     let replay = || {
         graph
@@ -89,7 +89,10 @@ fn tile_scale(device: &CudaDevice, x: &[f32], scalars: &[f32]) -> Result<Vec<f32
             buffer(input.as_ref())?,
             buffer(gates.as_ref())?,
         );
-        kernels.state.scale(scope, out, x, scalar).map_err(error)
+        kernels
+            .state
+            .scale(scope, out, x, scalar)
+            .map_err(device_error)
     })?;
     graph
         .launch()

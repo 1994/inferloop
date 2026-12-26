@@ -4,11 +4,12 @@
 //! tile GEMVs launch each alone, and the small ones run far below bandwidth; the `dense-gemv`
 //! kernel reads every BF16 or byte-coded weight of the run in one launch. Models place such
 //! projections next to each other in their graphs.
-use super::capture::{Capture, CaptureMode, error};
+use super::capture::{Capture, CaptureMode};
 #[cfg(test)]
 use super::small_gemm;
 use crate::buffers::buffer;
 use crate::constants::FP8_BLOCK_COLUMNS;
+use crate::device::device_error as error;
 use crate::mlp::ProjectionWeight;
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{

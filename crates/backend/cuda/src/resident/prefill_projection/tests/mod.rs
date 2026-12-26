@@ -1,6 +1,6 @@
-use super::{
-    DENSE_REFERENCE, fused2_geometry_eligible, fused3_geometry_eligible, linear_input,
-    narrow_dense_layout, with_dense_reference,
+use super::{DENSE_REFERENCE, narrow_dense_layout, with_dense_reference};
+use crate::resident::nvfp4_gemm::mlp_plan::{
+    fused2_geometry_eligible, fused3_geometry_eligible, linear_input,
 };
 use infer_core::{OpId, Result, TensorId};
 use infer_ir::{TensorNode, TensorOp};

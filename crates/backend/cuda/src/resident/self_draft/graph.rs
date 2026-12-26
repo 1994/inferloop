@@ -5,18 +5,24 @@ use super::weights::{AdapterOverlay, OverlayBuffers, SelfDraftWeights};
 use crate::buffers::{RowMajor, buffer, kv_cache};
 use crate::constants::{KV_BLOCK_TOKENS, METADATA_FIELDS};
 use crate::device::cublaslt::Support;
-use crate::device::{CudaDevice, ReadbackSource, Readbacks, device_error};
+use crate::device::{CudaDevice, ReadbackSource, Readbacks, device_error as error};
 use crate::kernel_source::runtime::{Allocation, Graph};
-use crate::resident::batch::{self, Dispatch32, States, readout_graph, take_readout, take_result};
-use crate::resident::capture::{Capture, CaptureMode, error};
+use crate::resident::attention_decode;
+use crate::resident::capture::FusionWorkspace;
+use crate::resident::capture::{Capture, CaptureMode};
+use crate::resident::dispatch::Dispatch32;
+use crate::resident::dispatch::dispatch32;
 use crate::resident::narrow_kv::NarrowCaches;
-use crate::resident::readout::exact_lm_head::matches_hidden_lm_head;
+use crate::resident::nvfp4_gemm::mlp_plan::MlpPlan;
+use crate::resident::pool_vendor::pool_vendor_extents;
+use crate::resident::readout::activations::{readout_graph, take_readout, take_result};
 use crate::resident::readout::token_readout::TokenReadout;
+use crate::resident::rope;
+use crate::resident::states::States;
+use crate::resident::weights::exact_lm_head::matches_hidden_lm_head;
 use crate::resident::{
     ActivationArena, ActivationDtype, ProgramWeights, batch_projection, nvfp4_gemm,
-    prefill_projection, program,
 };
-use crate::resident::{attention_decode, slot_batch::rope};
 use infer_core::{Error, OpId, Result, TensorId};
 use infer_cuda_kernels::contract::{
     AppendBf16Buffers, AppendBuffers, DecodePlan, DraftTreeLogSoftmaxTopK, DraftTreePrepareVerify,
@@ -64,7 +70,7 @@ pub(in crate::resident) struct SelfDraftPoolRefs<'a> {
     pub(in crate::resident) tables: &'a [Allocation<i32>],
     pub(in crate::resident) external: &'a Allocation<f32>,
     pub(in crate::resident) lane_external: &'a [Allocation<f32>],
-    pub(in crate::resident) lane_fusion: &'a mut [Option<program::FusionWorkspace>],
+    pub(in crate::resident) lane_fusion: &'a mut [Option<FusionWorkspace>],
     pub(in crate::resident) nvfp4: &'a mut nvfp4_gemm::Workspace,
     pub(in crate::resident) attention: &'a mut attention_decode::Workspace,
     pub(in crate::resident) vendor: &'a mut Support,
@@ -619,7 +625,7 @@ fn record_other_node(
     (slots, budget): (usize, usize),
 ) -> Result<()> {
     let meta_all = buffer(metadata)?;
-    match batch::dispatch32(node, refs.weights) {
+    match dispatch32(node, refs.weights) {
         Dispatch32::Batched => Capture {
             device,
             scope,
@@ -670,8 +676,8 @@ fn mlp_plan_for_pass(
     buffers: &SelfDraftBuffers,
     lanes: usize,
     pass: PassKind,
-) -> Option<prefill_projection::MlpPlan> {
-    let mlp = prefill_projection::MlpPlan::new(refs.graph, refs.weights, (lanes, refs.nvfp4));
+) -> Option<MlpPlan> {
+    let mlp = MlpPlan::new(refs.graph, refs.weights, (lanes, refs.nvfp4));
     if matches!(pass, PassKind::Draft)
         && refs.graph.nodes.iter().enumerate().any(|(i, n)| {
             n.op == TensorOp::Linear
@@ -695,7 +701,7 @@ fn record_pass_linear(
     arena: &ActivationArena,
     refs: &mut SelfDraftPoolRefs<'_>,
     buffers: &SelfDraftBuffers,
-    mlp: Option<&prefill_projection::MlpPlan>,
+    mlp: Option<&MlpPlan>,
     (pass, lanes): (PassKind, usize),
 ) -> Result<()> {
     let fused = if let Some(plan) = mlp {
@@ -711,8 +717,8 @@ fn record_pass_linear(
         false
     };
     if !fused {
-        let vendor = batch_projection::pool_vendor_extents(refs.graph, refs.weights, node, lanes)
-            .and(Some(&mut *refs.vendor));
+        let vendor =
+            pool_vendor_extents(refs.graph, refs.weights, node, lanes).and(Some(&mut *refs.vendor));
         batch_projection::record_slots(
             scope,
             node,
@@ -1089,14 +1095,14 @@ fn unpack_tree_output(flat_tree: &[i32], slots: usize, budget: usize) -> Result<
         tokens.push(
             flat_tree[base..base + budget]
                 .iter()
-                .map(|&v| u32::try_from(v).map_err(device_error))
+                .map(|&v| u32::try_from(v).map_err(error))
                 .collect::<Result<_>>()?,
         );
         parents.push(flat_tree[lanes + base..lanes + base + budget].to_vec());
         depths.push(
             flat_tree[2 * lanes + base..2 * lanes + base + budget]
                 .iter()
-                .map(|&v| u32::try_from(v).map_err(device_error))
+                .map(|&v| u32::try_from(v).map_err(error))
                 .collect::<Result<_>>()?,
         );
     }
@@ -1109,8 +1115,7 @@ fn allocate_self_draft_arena(
     weights: &ProgramWeights,
     lanes: usize,
 ) -> Result<ActivationArena> {
-    let arena_budget =
-        usize::try_from(device.profile()?.arena_budget_bytes()).map_err(device_error)?;
+    let arena_budget = usize::try_from(device.profile()?.arena_budget_bytes()).map_err(error)?;
     let mut arena = ActivationArena::new_batched_with_dtype(
         device,
         graph,
@@ -1199,7 +1204,7 @@ fn warm_self_draft_vendor(refs: &mut SelfDraftPoolRefs<'_>, lanes: usize) -> Res
     let mut shapes = BTreeSet::new();
     for node in &refs.graph.nodes {
         let Some((_, outputs, columns)) =
-            batch_projection::pool_vendor_extents(refs.graph, refs.weights, node, lanes)
+            pool_vendor_extents(refs.graph, refs.weights, node, lanes)
         else {
             continue;
         };
@@ -1255,7 +1260,7 @@ impl SelfDraftGraph {
                 .mask_token_id
                 .ok_or_else(|| Error::invalid("self-draft package missing resolved mask token"))?,
         )
-        .map_err(device_error)?;
+        .map_err(error)?;
         let budget = refs.draft.tree_budget;
         let lanes = slots
             .checked_mul(budget)
@@ -1369,14 +1374,14 @@ impl SelfDraftGraph {
             if item.slot >= self.slots {
                 return Err(Error::invalid("self-draft slot out of range"));
             }
-            let p_i32 = i32::try_from(item.prefix_len).map_err(device_error)?;
-            let r_i32 = i32::try_from(item.rotary_base).map_err(device_error)?;
-            let t_i32 = i32::try_from(item.root_token).map_err(device_error)?;
+            let p_i32 = i32::try_from(item.prefix_len).map_err(error)?;
+            let r_i32 = i32::try_from(item.rotary_base).map_err(error)?;
+            let t_i32 = i32::try_from(item.root_token).map_err(error)?;
             prefix[item.slot] = p_i32;
             rotary[item.slot] = r_i32;
             roots[item.slot] = t_i32;
             for n in 0..self.budget {
-                let n_i32 = i32::try_from(n).map_err(device_error)?;
+                let n_i32 = i32::try_from(n).map_err(error)?;
                 let base = (item.slot * self.budget + n) * METADATA_FIELDS;
                 meta[base] = r_i32 + n_i32;
                 meta[base + 1] = if n == 0 { t_i32 } else { self.mask_token_id };
@@ -1472,9 +1477,9 @@ impl SelfDraftGraph {
             if slot >= self.slots || path.is_empty() || path.len() > self.budget {
                 return Err(Error::invalid("self-draft commit slot or path length"));
             }
-            len_buf[slot] = i32::try_from(path.len()).map_err(device_error)?;
+            len_buf[slot] = i32::try_from(path.len()).map_err(error)?;
             for (t, &node) in path.iter().enumerate() {
-                path_buf[slot * self.budget + t] = i32::try_from(node).map_err(device_error)?;
+                path_buf[slot * self.budget + t] = i32::try_from(node).map_err(error)?;
             }
             self.cursors[slot] = self.cursors[slot]
                 .checked_add(path.len())

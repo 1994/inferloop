@@ -1,12 +1,13 @@
 use super::ActivationDtype;
+use super::ProgramWeights;
 use super::arena::SlotMemory;
 use super::nvfp4_gemm;
 use super::pool_gemv;
-use super::program;
-use super::projection_lowering::{Format, Lowering, Mode, lower};
+use super::projection_lowering::Lowering;
+use super::projection_lowering::Mode;
+use super::projection_lowering::lower;
 #[cfg(test)]
 use super::small_gemm;
-use super::{ProgramWeights, batch::Lane, capture::error};
 use crate::buffers::RowMajor;
 use crate::buffers::buffer;
 #[cfg(test)]
@@ -21,10 +22,13 @@ use crate::constants::GEMV_WIDE_OUTPUT_RATIO;
 use crate::constants::PREFILL_LANES;
 use crate::device::cublaslt::Support;
 use crate::kernel_source::runtime::{Allocation, bf16};
+use crate::resident::ActivationArena;
+use crate::resident::states::States;
+use crate::resident::weights::ActivationQuantization;
+use crate::resident::weights::format::Format;
 use crate::strategy::LinearTiling;
-use crate::strategy::projection::vendor_dense;
 use crate::{
-    device::{CudaDevice, device_error},
+    device::{CudaDevice, device_error as error},
     mlp::{Matrix, ProjectionWeight},
 };
 use infer_core::{Error, OpId, Result};
@@ -32,10 +36,10 @@ use infer_core::{Error, OpId, Result};
 use infer_cuda_kernels::contract::LinearRowsPlan;
 use infer_cuda_kernels::contract::{
     Bf16, Buffer, DenseBf16Out, DenseBf16Segment, DenseKernel, DenseRowsPlan, Kernels,
-    MAX_DENSE_MMA_ROWS, MAX_DENSE_SEGMENT_ROWS, NARROW_GRANULE, Recording, RowsKernel, RowsPlan,
+    MAX_DENSE_MMA_ROWS, MAX_DENSE_SEGMENT_ROWS, Recording, RowsKernel, RowsPlan,
 };
 use infer_ir::{DataflowGraph, TensorNode, TensorOp};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::result::Result as StdResult;
 
 const DENSE_GEMV_VECTOR_COLUMNS: usize = 8;
@@ -79,7 +83,7 @@ pub(super) fn allocate(
             .and_then(|n| n.checked_mul(width * F32_BYTES))
             .and_then(|n| bytes.checked_add(n))
             .ok_or_else(|| Error::invalid("batched projection workspace overflow"))?;
-        if u64::try_from(bytes).map_err(device_error)? > device.profile()?.arena_budget_bytes() {
+        if u64::try_from(bytes).map_err(error)? > device.profile()?.arena_budget_bytes() {
             return Err(Error::invalid("batched projection workspace budget"));
         }
         buffers.buffers.insert(
@@ -268,7 +272,7 @@ fn record_slot_dense_bf16(
 fn record_slot_projection_bf16(
     scope: &Recording<'_>,
     node: &TensorNode,
-    arena: &super::ActivationArena,
+    arena: &ActivationArena,
     weights: &ProgramWeights,
     (nvfp4, vendor): (&mut nvfp4_gemm::Workspace, Option<&Support>),
     input: Buffer<'_, Bf16>,
@@ -433,7 +437,7 @@ fn record_slots_f32_lowering(
 pub(super) fn record_slots(
     scope: &Recording<'_>,
     node: &TensorNode,
-    arena: &super::ActivationArena,
+    arena: &ActivationArena,
     weights: &ProgramWeights,
     (nvfp4, vendor): (&mut nvfp4_gemm::Workspace, Option<&mut Support>),
     arithmetic_rows: Option<usize>,
@@ -505,73 +509,6 @@ pub(super) fn record_slots(
     )
 }
 
-/// The `(lanes, outputs, columns)` a pooled graph of `lanes` rows hands to the vendor GEMM
-/// for `node`, or `None` when the node keeps the native kernels.
-///
-/// Only dense BF16 projections qualify, past the multi-row kernels' rows, where the vendor GEMM
-/// stages tiles and splits long reductions while the native row kernels reload every activation
-/// row per weight tile. A BF16 arena hands its activations over as they are; F32 activations
-/// narrow to BF16 first (the native wide tiles round them the same way), in whole narrow
-/// granules. The head of an F32 arena never qualifies: candidate lanes must not change its
-/// reduction policy. A BF16 arena promises no such policy, and its head is the widest product.
-/// Capture, warmup, the pool quote and load-time tuning all decide through this one predicate.
-pub(super) fn pool_vendor_extents(
-    graph: &DataflowGraph,
-    weights: &ProgramWeights,
-    node: &TensorNode,
-    lanes: usize,
-) -> Option<(usize, usize, usize)> {
-    #[cfg(test)]
-    if small_gemm::precise_dense_enabled() {
-        return None;
-    }
-    let narrows = weights.activation_dtype == ActivationDtype::F32;
-    if node.op != TensorOp::Linear
-        || lanes <= MAX_DENSE_SEGMENT_ROWS
-        || (narrows && node.outputs.first() == graph.logits.as_ref())
-        || weights.constants.contains_key(node.inputs.first()?)
-    {
-        return None;
-    }
-    let id = node.inputs.get(1)?;
-    if weights.activation_quantization(*id).is_some() {
-        return None;
-    }
-    let [outputs, columns] = weights.projections.get(id)?.dense()?.shape();
-    (vendor_dense(lanes, outputs, columns)
-        && (!narrows || lanes.checked_mul(columns)?.is_multiple_of(NARROW_GRANULE)))
-    .then_some((lanes, outputs, columns))
-}
-
-/// Device bytes the vendor path of a `lanes`-row pooled graph retains and briefly needs:
-/// the BF16 narrowing scratch of each distinct F32 input extent, plus the largest warmup, which
-/// allocates a BF16 input (unless narrowing scratch serves it) and an F32-sized output.
-pub(super) fn pool_vendor_bytes(
-    graph: &DataflowGraph,
-    weights: &ProgramWeights,
-    lanes: usize,
-) -> u64 {
-    let narrows = weights.activation_dtype == ActivationDtype::F32;
-    let bf16_bytes = |elements: usize| elements.saturating_mul(size_of::<bf16>()) as u64;
-    let mut inputs = BTreeSet::new();
-    let mut warm_peak = 0u64;
-    for node in &graph.nodes {
-        if let Some((rows, outputs, columns)) = pool_vendor_extents(graph, weights, node, lanes) {
-            let input = rows.saturating_mul(columns);
-            let output = rows.saturating_mul(outputs).saturating_mul(F32_BYTES) as u64;
-            let transient_input = if narrows {
-                inputs.insert(input);
-                0
-            } else {
-                bf16_bytes(input)
-            };
-            warm_peak = warm_peak.max(output.saturating_add(transient_input));
-        }
-    }
-    let scratch: u64 = inputs.iter().map(|&elements| bf16_bytes(elements)).sum();
-    scratch.saturating_add(warm_peak)
-}
-
 /// Largest output the cuBLASLt warmup of a channel-FP8 projection briefly allocates at `lanes`
 /// rows. Heads of prompt-width graphs are never warmed.
 pub(super) fn fp8_warmup_bytes(
@@ -603,7 +540,7 @@ pub(super) fn record_rows(
     (kernels, scope): (&Kernels, &Recording<'_>),
     nvfp4: &mut nvfp4_gemm::Workspace,
     weight: &ProjectionWeight,
-    input_scale: Option<program::ActivationQuantization>,
+    input_scale: Option<ActivationQuantization>,
     input: RowMajor<'_, f32>,
     output: RowMajor<'_, f32>,
     arithmetic_rows: usize,
@@ -732,4 +669,11 @@ fn record_pool_small_f32(
     #[cfg(test)]
     small_gemm::note_pool_record();
     Ok(true)
+}
+
+/// One lane of a batch: its activations and what a rollback restores.
+pub(super) struct Lane {
+    pub arena: ActivationArena,
+    pub(super) metadata: Allocation<i32>,
+    pub(super) checkpoints: States,
 }

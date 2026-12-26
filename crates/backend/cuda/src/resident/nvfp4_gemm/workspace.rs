@@ -1,9 +1,9 @@
 //! Per-program activation quantization buffers, retained as long as captured graphs.
 mod preparation;
 mod vendor_fp4;
+use crate::device::device_error;
 pub use vendor_fp4::{MlpExtents, MlpScales, scale_tile_bytes};
 
-use super::super::capture::error as capture_error;
 use super::quant_reuse::{CaptureQuantReuse, QuantKey, QuantKind, QuantPairRole};
 use crate::buffers::{RowMajor, buffer};
 use crate::constants::NVFP4_QUANT_CODES_TILE;
@@ -18,7 +18,8 @@ use infer_cuda_kernels::contract::{
 
 use crate::device::vendor_fp8::{BlockGemm, Gemm};
 use crate::mlp::Matrix;
-use crate::resident::program::{ActivationQuantization, ProgramGeometry};
+use crate::resident::geometry::ProgramGeometry;
+use crate::resident::weights::ActivationQuantization;
 use crate::tuning::fp8_gemm::Choice;
 use crate::tuning::fp8_gemm::WeightKey;
 use crate::tuning::resident_gemm::native_tile;
@@ -40,7 +41,6 @@ const FP4_FUSED_CODE_ALIGN_BYTES: u64 = 16;
 const FP4_FUSED_SCALE_ALIGN_BYTES: u64 = 8;
 const FP4_SWIGLU_OUT_ALIGN_BYTES: u64 = 8;
 
-use super::super::capture;
 use super::super::fp8_quant_reduction;
 use super::super::norm_maximum;
 use crate::kernel_source::runtime::Allocation;
@@ -401,13 +401,13 @@ impl Workspace {
         (certified, active_rows): (bool, Option<Buffer<'_, i32>>),
     ) -> Result<()> {
         let ProjectionWeight::Fp4(..) = weight else {
-            return Err(capture::error("FP4 workspace weight"));
+            return Err(device_error("FP4 workspace weight"));
         };
         let rows = output.rows;
         let (q, qs) = self
             .buffers
             .get(&(rows, columns))
-            .ok_or_else(|| capture::error("FP4 quantization workspace missing"))?;
+            .ok_or_else(|| device_error("FP4 quantization workspace missing"))?;
         let (q, qs) = (q.operand(), qs.operand());
         let norm_ready = self.norm_fp4.take().is_some_and(|pending| {
             pending.binding
@@ -438,7 +438,7 @@ impl Workspace {
                 contract
                     .projection
                     .quantize_fp4(scope, &fp4_quant_plan(rows, columns), q, qs, input, scale)
-                    .map_err(capture_error)?;
+                    .map_err(device_error)?;
             }
             Self::record_quantized_gemm_active(
                 &self.strategies,
@@ -474,7 +474,7 @@ impl Workspace {
         active_rows: Option<Buffer<'_, i32>>,
     ) -> Result<()> {
         let ProjectionWeight::Fp4(..) = weight else {
-            return Err(capture::error("FP4 workspace weight"));
+            return Err(device_error("FP4 workspace weight"));
         };
         let rows = output.rows;
         // The fused codes overwrite the shared quantization buffers; no reuse permit may span it.
@@ -482,7 +482,7 @@ impl Workspace {
         let (q, qs) = self
             .buffers
             .get(&(rows, columns))
-            .ok_or_else(|| capture::error("FP4 quantization workspace missing"))?;
+            .ok_or_else(|| device_error("FP4 quantization workspace missing"))?;
         let (q, qs) = (q.operand(), qs.operand());
         contract
             .projection
@@ -494,7 +494,7 @@ impl Workspace {
                 (gate, up),
                 scale,
             )
-            .map_err(capture_error)?;
+            .map_err(device_error)?;
         Self::record_quantized_gemm_active(
             &self.strategies,
             (contract, scope),
@@ -527,14 +527,14 @@ impl Workspace {
         (rows, columns, hidden): (usize, usize, usize),
     ) -> Result<()> {
         let (ProjectionWeight::Fp4(..), ProjectionWeight::Fp4(..)) = (gate, up) else {
-            return Err(capture::error("fused SwiGLU weights"));
+            return Err(device_error("fused SwiGLU weights"));
         };
         let binding = SwigluBinding::new(
             (gate, up),
             (input_scale, down_scale),
             [rows, hidden, columns],
         )
-        .map_err(capture::error)?;
+        .map_err(device_error)?;
         let config = self
             .swiglu_strategies
             .get(&binding)
@@ -543,10 +543,10 @@ impl Workspace {
         #[cfg(test)]
         let config = swiglu::recorded_config(config);
         if !self.gate_up_swiglu_ready(rows, columns, hidden) {
-            return Err(capture::error("fused SwiGLU geometry"));
+            return Err(device_error("fused SwiGLU geometry"));
         }
         self.quantize_swiglu_input((contract, scope), input, input_scale, (rows, columns))?;
-        let missing = || capture::error("FP4 quantization workspace missing");
+        let missing = || device_error("FP4 quantization workspace missing");
         let (q, qs) = self.buffers.get(&(rows, columns)).ok_or_else(missing)?;
         let (codes, code_scales) = self.buffers.get(&(rows, hidden)).ok_or_else(missing)?;
         let (q, qs) = (q.operand(), qs.operand());
@@ -616,13 +616,13 @@ impl Workspace {
         let (ProjectionWeight::Fp4(_, _, gate_global), ProjectionWeight::Fp4(_, _, up_global)) =
             (gate, up)
         else {
-            return Err(capture::error("native fused SwiGLU weights"));
+            return Err(device_error("native fused SwiGLU weights"));
         };
         if !self.fp4_swiglu_ready(gate, up, rows, columns, hidden) {
-            return Err(capture::error("native fused SwiGLU geometry"));
+            return Err(device_error("native fused SwiGLU geometry"));
         }
         self.quantize_swiglu_input((contract, scope), input, input_scale, (rows, columns))?;
-        let missing = || capture::error("FP4 quantization workspace missing");
+        let missing = || device_error("FP4 quantization workspace missing");
         let (q, qs) = self.buffers.get(&(rows, columns)).ok_or_else(missing)?;
         let (codes, code_scales) = self.buffers.get(&(rows, hidden)).ok_or_else(missing)?;
         let (q, qs) = (q.operand(), qs.operand());
@@ -647,7 +647,7 @@ impl Workspace {
                 ),
                 active_rows,
             )
-            .map_err(capture_error)
+            .map_err(device_error)
     }
 
     /// Down projection whose activation codes [`Self::record_gate_up_swiglu`] already wrote.
@@ -676,7 +676,7 @@ impl Workspace {
         let (q, qs) = self
             .buffers
             .get(&(rows, columns))
-            .ok_or_else(|| capture::error("FP4 quantization workspace missing"))?;
+            .ok_or_else(|| device_error("FP4 quantization workspace missing"))?;
         Self::record_quantized_gemm_active(
             &self.strategies,
             (contract, scope),
@@ -706,7 +706,7 @@ impl Workspace {
         let outputs = output.columns;
         let config = strategies
             .get(&(
-                ResidentGemmWeightKey::new(weight, scale).map_err(capture::error)?,
+                ResidentGemmWeightKey::new(weight, scale).map_err(device_error)?,
                 rows,
                 outputs,
                 columns,
@@ -780,7 +780,7 @@ impl Workspace {
         let (codes, scales) = self
             .fp8
             .get(&(rows, columns, scale_columns))
-            .ok_or_else(|| capture_error("fused norm FP8 block buffers"))?;
+            .ok_or_else(|| device_error("fused norm FP8 block buffers"))?;
         let (q, qs) = (codes.operand(), buffer(scales)?);
         let pointer = output.buffer.address();
         let (codes_ptr, scales_ptr) = (q.address(), qs.address());
@@ -804,7 +804,7 @@ impl Workspace {
                     residual,
                 },
             )
-            .map_err(capture_error)?;
+            .map_err(device_error)?;
         self.norm_fp8_block = Some(NormFp8BlockPending {
             next,
             pointer,
@@ -839,7 +839,7 @@ impl Workspace {
         let (codes, scales) = self
             .buffers
             .get(&(rows, columns))
-            .ok_or_else(|| capture_error("fused norm FP4 buffers"))?;
+            .ok_or_else(|| device_error("fused norm FP4 buffers"))?;
         let binding = norm_fp4::Binding {
             pointer: output.buffer.address(),
             rows,
@@ -868,7 +868,7 @@ impl Workspace {
                     residual,
                 },
             )
-            .map_err(capture_error)?;
+            .map_err(device_error)?;
         self.norm_fp4 = Some(norm_fp4::Pending { next, binding });
         Ok(())
     }
@@ -888,7 +888,7 @@ impl Workspace {
         let (_, scales) = self
             .fp8
             .get(&(rows, columns, 1))
-            .ok_or_else(|| capture_error("fused norm FP8 scales"))?;
+            .ok_or_else(|| device_error("fused norm FP8 scales"))?;
         let pointer = output.buffer.address();
         kernels
             .norm
@@ -907,7 +907,7 @@ impl Workspace {
                     weight,
                 },
             )
-            .map_err(capture_error)?;
+            .map_err(device_error)?;
         self.norm_maximum = Some(norm_maximum::Pending {
             next,
             pointer,
@@ -941,7 +941,7 @@ impl Workspace {
         let (codes, scales) = self
             .fp8
             .get(&(rows, columns, 1))
-            .ok_or_else(|| capture_error("fused norm FP8 row buffers"))?;
+            .ok_or_else(|| device_error("fused norm FP8 row buffers"))?;
         let (q, qs) = (codes.operand(), buffer(scales)?);
         let pointer = output.buffer.address();
         let (codes_ptr, scales_ptr) = (q.address(), qs.address());
@@ -965,7 +965,7 @@ impl Workspace {
                     residual,
                 },
             )
-            .map_err(capture_error)?;
+            .map_err(device_error)?;
         self.norm_maximum = Some(norm_maximum::Pending {
             next,
             pointer,
@@ -988,7 +988,7 @@ impl Workspace {
         active_rows: Option<Buffer<'_, i32>>,
     ) -> Result<()> {
         let ProjectionWeight::Fp8Block(w, block_scale, compact_scale) = weight else {
-            return Err(capture_error("FP8 block workspace weight"));
+            return Err(device_error("FP8 block workspace weight"));
         };
         let rows = output.rows;
         // The fused codes overwrite the shared FP8 buffers; no reuse permit may span them.
@@ -997,7 +997,7 @@ impl Workspace {
         let (q, qs) = self
             .fp8
             .get(&(rows, columns, scale_columns))
-            .ok_or_else(|| capture_error("FP8 quantization workspace missing"))?;
+            .ok_or_else(|| device_error("FP8 quantization workspace missing"))?;
         let (q, qs) = (q.operand(), qs.operand());
         let use_block_lt = build_block_gemm(weight, (q, qs), output, columns)
             .is_some_and(|gemm| self.vendor_fp8.can_record_block(gemm));
@@ -1023,7 +1023,7 @@ impl Workspace {
                 qs,
                 (gate, up),
             )
-            .map_err(capture_error)?;
+            .map_err(device_error)?;
         let scratch = self.dense_split_scratch()?;
         record_fp8_block_gemm(
             (contract, scope),
@@ -1159,7 +1159,7 @@ impl Workspace {
         let (q, qs) = self
             .buffers
             .get(&(rows, columns))
-            .ok_or_else(|| capture_error("FP4 fused quantization workspace missing"))?;
+            .ok_or_else(|| device_error("FP4 fused quantization workspace missing"))?;
         let (q, qs) = (q.operand(), qs.operand());
         let norm_ready = self.norm_fp4.take().is_some_and(|pending| {
             pending.binding
@@ -1188,7 +1188,7 @@ impl Workspace {
                 contract
                     .projection
                     .quantize_fp4(scope, &fp4_quant_plan(rows, columns), q, qs, input, scale)
-                    .map_err(capture_error)?;
+                    .map_err(device_error)?;
             }
             let mut weight_refs = Vec::with_capacity(K);
             let mut out_bufs = Vec::with_capacity(K);
@@ -1196,7 +1196,7 @@ impl Workspace {
             let mut total_outputs = 0usize;
             for (i, (&weight, out)) in weights.iter().zip(outputs.iter()).enumerate() {
                 let ProjectionWeight::Fp4(_, _, global) = weight else {
-                    return Err(capture_error("FP4 fused weight"));
+                    return Err(device_error("FP4 fused weight"));
                 };
                 weight_refs.push(weight.weight_ref()?);
                 out_bufs.push(out.buffer);
@@ -1205,10 +1205,10 @@ impl Workspace {
             }
             let out_arr: [Buffer<'_, f32>; K] = out_bufs
                 .try_into()
-                .map_err(|_| capture_error("FP4 fused output count mismatch"))?;
+                .map_err(|_| device_error("FP4 fused output count mismatch"))?;
             let weight_arr: [WeightRef<'_>; K] = weight_refs
                 .try_into()
-                .map_err(|_| capture_error("FP4 fused weight count mismatch"))?;
+                .map_err(|_| device_error("FP4 fused weight count mismatch"))?;
             let plan = GemmPlan {
                 main_loop: GemmLoop::Plain,
                 rows,
@@ -1233,7 +1233,7 @@ impl Workspace {
                     }
                     Ok(())
                 }
-                Err(error) => Err(capture_error(error)),
+                Err(error) => Err(device_error(error)),
             }
         })();
         self.quant_reuse.finish(ticket, result.is_ok());
@@ -1343,7 +1343,7 @@ impl Workspace {
         let (q, qs) = self
             .fp8
             .get(&(rows, columns, groups))
-            .ok_or_else(|| capture_error("FP8 fused quantization workspace missing"))?;
+            .ok_or_else(|| device_error("FP8 fused quantization workspace missing"))?;
         let (q, qs) = (q.operand(), qs.operand());
         let block_ready = self.norm_fp8_block.take().is_some_and(|pending| {
             pending.matches(
@@ -1383,14 +1383,14 @@ impl Workspace {
                         qs,
                         input,
                     )
-                    .map_err(capture_error)?;
+                    .map_err(device_error)?;
             }
             let mut weight_refs = Vec::with_capacity(K);
             let mut out_bufs = Vec::with_capacity(K);
             let mut total_outputs = 0usize;
             for (&weight, out) in weights.iter().zip(outputs.iter()) {
                 let ProjectionWeight::Fp8Block(w, _, Some(compact)) = weight else {
-                    return Err(capture_error("FP8 fused compact scale weight"));
+                    return Err(device_error("FP8 fused compact scale weight"));
                 };
                 weight_refs.push(WeightRef::Fp8Block128 {
                     weight: buffer(w)?,
@@ -1402,10 +1402,10 @@ impl Workspace {
             }
             let out_arr: [Buffer<'_, f32>; K] = out_bufs
                 .try_into()
-                .map_err(|_| capture_error("FP8 fused output count mismatch"))?;
+                .map_err(|_| device_error("FP8 fused output count mismatch"))?;
             let weight_arr: [WeightRef<'_>; K] = weight_refs
                 .try_into()
-                .map_err(|_| capture_error("FP8 fused weight count mismatch"))?;
+                .map_err(|_| device_error("FP8 fused weight count mismatch"))?;
             let plan = GemmPlan {
                 main_loop: GemmLoop::Plain,
                 rows,
@@ -1413,7 +1413,7 @@ impl Workspace {
                 columns,
                 tile: native_tile(rows),
             };
-            launch(&plan, out_arr, (q, qs), weight_arr).map_err(capture_error)
+            launch(&plan, out_arr, (q, qs), weight_arr).map_err(device_error)
         })();
         self.quant_reuse.finish(ticket, result.is_ok());
         result
@@ -1459,13 +1459,12 @@ impl Workspace {
         (output, raw): (Buffer<'_, Bf16>, Buffer<'_, f32>),
         rows: usize,
     ) -> Result<bool> {
-        use super::super::capture::error;
         let ProjectionWeight::Fp8(w, channel_scale) = weight else {
             return Ok(false);
         };
         let outputs = output.len() / rows.max(1);
         let key = (
-            WeightKey::new(weight).map_err(error)?,
+            WeightKey::new(weight).map_err(device_error)?,
             rows,
             outputs,
             columns,
@@ -1477,7 +1476,7 @@ impl Workspace {
         let (q, qs) = self
             .fp8
             .get(&(rows, columns, scale_columns))
-            .ok_or_else(|| error("FP8 quantization workspace missing"))?;
+            .ok_or_else(|| device_error("FP8 quantization workspace missing"))?;
         let gemm = Gemm {
             input: q.operand(),
             weight: buffer(w)?,
@@ -1498,7 +1497,7 @@ impl Workspace {
                 contract
                     .projection
                     .quantize_fp8_rows_bf16(scope, columns, q.operand(), qs.operand(), input)
-                    .map_err(error)?;
+                    .map_err(device_error)?;
             }
             let scales = [qs.operand(), buffer(channel_scale)?];
             choice.record_bf16(scope, &self.vendor_fp8, gemm, scales, output)
@@ -1516,12 +1515,11 @@ impl Workspace {
         columns: usize,
         (certified, active_rows): (bool, Option<Buffer<'_, i32>>),
     ) -> Result<()> {
-        use super::super::capture::error;
         if !matches!(
             weight,
             ProjectionWeight::Fp8(..) | ProjectionWeight::Fp8Block(..)
         ) {
-            return Err(error("FP8 workspace weight"));
+            return Err(device_error("FP8 workspace weight"));
         }
         let rows = output.rows;
         // The scales layout follows the weight's quantization mode, and the key has to say which.
@@ -1530,7 +1528,7 @@ impl Workspace {
         let (q, qs) = self
             .fp8
             .get(&(rows, columns, scale_columns))
-            .ok_or_else(|| error("FP8 quantization workspace missing"))?;
+            .ok_or_else(|| device_error("FP8 quantization workspace missing"))?;
         let (q, qs) = (q.operand(), qs.operand());
         let row_quantized = pending_max.is_some_and(|pending| {
             matches!(weight, ProjectionWeight::Fp8(..))
@@ -1600,7 +1598,7 @@ impl Workspace {
                 (rows, columns),
                 (maximum_ready, reuse, row_quantized),
             ),
-            _ => Err(error("FP8 workspace weight")),
+            _ => Err(device_error("FP8 workspace weight")),
         };
         let result = record();
         self.quant_reuse.finish(ticket, result.is_ok());
@@ -1622,7 +1620,6 @@ impl Workspace {
         (rows, columns): (usize, usize),
         (maximum_ready, reuse, row_quantized): (bool, bool, bool),
     ) -> Result<()> {
-        use super::super::capture::error;
         if !(reuse || row_quantized) {
             contract
                 .projection
@@ -1637,7 +1634,7 @@ impl Workspace {
                     qs,
                     input,
                 )
-                .map_err(error)?;
+                .map_err(device_error)?;
         }
         #[cfg(test)]
         if !reuse {
@@ -1656,7 +1653,7 @@ impl Workspace {
         let choice = self
             .fp8_strategies
             .get(&(
-                WeightKey::new(weight).map_err(error)?,
+                WeightKey::new(weight).map_err(device_error)?,
                 rows,
                 output.columns,
                 columns,
@@ -1736,7 +1733,7 @@ fn record_fp8_block_dispatch(
                 qs,
                 input,
             )
-            .map_err(capture_error)?;
+            .map_err(device_error)?;
     }
     record_fp8_block_gemm(
         (contract, recording),
@@ -1769,7 +1766,7 @@ fn record_fp8_block_gemm(
             extents: [rows, output.columns, columns],
         };
         if !vendor_fp8.record_block(recording, gemm)? {
-            return Err(capture_error("vendor block FP8 record"));
+            return Err(device_error("vendor block FP8 record"));
         }
         return Ok(());
     }
@@ -1798,7 +1795,7 @@ fn record_fp8_block_gemm(
                 compact_ref,
                 scratch,
             )
-            .map_err(capture_error)?
+            .map_err(device_error)?
         {
             return Ok(());
         }
@@ -1829,7 +1826,7 @@ fn record_fp8_block_gemm(
                 fallback_weight,
                 Some(FP8_BLOCK_COLUMNS),
             )
-            .map_err(capture_error);
+            .map_err(device_error);
     }
     let mma = contract.projection.gemm_fp8_mma_active(
         recording,
@@ -1850,8 +1847,8 @@ fn record_fp8_block_gemm(
                 fallback_weight,
                 Some(FP8_BLOCK_COLUMNS),
             )
-            .map_err(capture_error),
-        other => other.map_err(capture_error),
+            .map_err(device_error),
+        other => other.map_err(device_error),
     }
 }
 

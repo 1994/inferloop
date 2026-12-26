@@ -1,8 +1,10 @@
 //! Block-pooled sparse indexed attention (`TensorOp::Attention { sparse: Some(..), .. }`).
-use super::{Capture, CaptureMode, error};
+use super::{Capture, CaptureMode};
 use crate::buffers::{buffer, kv_cache};
 use crate::constants::KV_BLOCK_TOKENS;
-use crate::resident::arena::{ActivationDtype, SlotMemory};
+use crate::device::device_error as error;
+use crate::resident::arena::SlotMemory;
+use crate::resident::weights::activation::ActivationDtype;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
     AppendBf16Buffers, AppendBuffers, Attention, Bf16, Buffer, KvCache, PrefillAppendPlan, Rows,

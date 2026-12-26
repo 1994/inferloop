@@ -1,7 +1,7 @@
 //! The block-residual decoder kernels against the scalar references of the same operators.
 use crate::buffers::buffer;
-use crate::device::{CudaDevice, device_error};
-use crate::resident::capture::error;
+use crate::device::{CudaDevice, device_error as error};
+
 use cutile::prelude::*;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
@@ -65,10 +65,7 @@ impl Bench {
 
     fn run(&self, record: impl FnOnce(&Recording<'_>) -> Result<()>) -> Result<()> {
         let graph = self.device.tile().capture(record)?;
-        graph
-            .launch()
-            .sync_on(self.device.stream())
-            .map_err(device_error)
+        graph.launch().sync_on(self.device.stream()).map_err(error)
     }
 
     fn read(&self, tensor: &Tensor<f32>) -> Result<Vec<f32>> {

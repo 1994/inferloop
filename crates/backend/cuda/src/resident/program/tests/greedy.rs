@@ -1,4 +1,3 @@
-use super::super::ProgramGeometry;
 use crate::device::CudaDevice;
 use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
@@ -9,9 +8,11 @@ use crate::resident::LaneReadout;
 use crate::resident::NarrowElement;
 use crate::resident::PromptScratchRegistry;
 use crate::resident::batch::BatchReadout;
-use crate::resident::planning::metadata::identity_table;
-use crate::resident::program::{DeviceProgram, ProgramWeights, PromptBoundary};
+use crate::resident::geometry::ProgramGeometry;
+use crate::resident::metadata::identity_table;
+use crate::resident::program::DeviceProgram;
 use crate::resident::shaped::Shaped;
+use crate::resident::weights::{ProgramWeights, PromptBoundary};
 use crate::strategy::default_tiling;
 use crate::tests::support::fixture_graph;
 use crate::tuning::resident_gemm::ResidentTuningSession;
@@ -34,7 +35,6 @@ fn fixture_weights(device: &CudaDevice, width: usize) -> Result<ProgramWeights> 
     Ok(ProgramWeights {
         kernels: Arc::new(tile_kernels(0)),
         mrope: false,
-        prompt_scratch: PromptScratchRegistry::default(),
         autotune: false,
         resident_tuning: Arc::new(ResidentTuningSession::with_machine_table()),
         chunked_recurrent: false,
@@ -107,8 +107,9 @@ fn worker_copy_moves_committed_kv_rows_and_whole_recurrent_state() -> Result<()>
     ]);
     let mut weights = fixture_weights(&device, hidden)?;
     weights.fusion = None;
-    let mut source = DeviceProgram::new(&device, &graph, &weights, 64, hidden, hidden)?;
-    let mut target = DeviceProgram::new(&device, &graph, &weights, 64, hidden, hidden)?;
+    let scratch = PromptScratchRegistry::default();
+    let mut source = DeviceProgram::new(&device, &graph, &weights, &scratch, 64, hidden, hidden)?;
+    let mut target = DeviceProgram::new(&device, &graph, &weights, &scratch, 64, hidden, hidden)?;
     let (heads, capacity, dim) = (3, source.capacity, 8);
     let elements = heads * capacity * dim;
     let data: Vec<_> = (0..elements)
@@ -163,8 +164,9 @@ fn draft_device_hidden_reuse_matches_host_roundtrips_bitwise() -> Result<()> {
     let width = 48;
     let graph = fixture_graph(width)?;
     let weights = fixture_weights(&device, width)?;
-    let mut host = DeviceProgram::new(&device, &graph, &weights, 64, width, width)?;
-    let mut resident = DeviceProgram::new(&device, &graph, &weights, 64, width, width)?;
+    let scratch = PromptScratchRegistry::default();
+    let mut host = DeviceProgram::new(&device, &graph, &weights, &scratch, 64, width, width)?;
+    let mut resident = DeviceProgram::new(&device, &graph, &weights, &scratch, 64, width, width)?;
     assert!(resident.has_device_greedy());
     let first: Vec<_> = (0..width)
         .map(|i| f32::from(i16::try_from(i).unwrap() - 24) / 16.0)
@@ -243,8 +245,9 @@ fn target_device_readout_matches_host_for_continuation_and_partial_verification(
     let mut weights = fixture_weights(&device, width)?;
     weights.fusion = None;
     weights.batch_width = 3;
-    let mut host = DeviceProgram::new(&device, &graph, &weights, 64, width, width)?;
-    let mut selected = DeviceProgram::new(&device, &graph, &weights, 64, width, width)?;
+    let scratch = PromptScratchRegistry::default();
+    let mut host = DeviceProgram::new(&device, &graph, &weights, &scratch, 64, width, width)?;
+    let mut selected = DeviceProgram::new(&device, &graph, &weights, &scratch, 64, width, width)?;
     let mut token = 7;
     for position in 0..16 {
         let expected = host.step(token, position, position, None, true)?;
@@ -362,8 +365,10 @@ fn fresh_pooled_prompt_and_retained_wide_prompt_match_for_continuation() -> Resu
     weights.batch_width = 3;
     weights.prefill_width = 64;
     weights.narrow_prefill_width = 32;
-    let mut retained = DeviceProgram::new(&device, &graph, &weights, 256, width, width)?;
-    let mut pooled = DeviceProgram::new_pooled(&device, &graph, &weights, 256, width, width)?;
+    let scratch = PromptScratchRegistry::default();
+    let mut retained = DeviceProgram::new(&device, &graph, &weights, &scratch, 256, width, width)?;
+    let mut pooled =
+        DeviceProgram::new_pooled(&device, &graph, &weights, &scratch, 256, width, width)?;
     assert_eq!(retained.prefill_width(), 64);
     assert_eq!(pooled.prefill_width(), 32);
     // A pool's program keeps only its narrow prompt graph; that is what makes it cheaper.
@@ -412,7 +417,8 @@ fn slot_program_external_rows_follow_captured_geometry() -> Result<()> {
     let width = 48;
     let graph = fixture_graph(width)?;
     let mut weights = fixture_weights(&device, width)?;
-    let mut reference = DeviceProgram::new(&device, &graph, &weights, 64, width, width)?;
+    let scratch = PromptScratchRegistry::default();
+    let mut reference = DeviceProgram::new(&device, &graph, &weights, &scratch, 64, width, width)?;
     weights.prefill_width = 2048;
     // This graph has no recurrent state or KV, so the slot handle needs no aliases.
     let views = (
@@ -420,8 +426,14 @@ fn slot_program_external_rows_follow_captured_geometry() -> Result<()> {
         BTreeMap::new(),
         identity_table(&device, 64)?,
     );
-    let mut home =
-        DeviceProgram::new_on_slot(&device, &graph, &weights, (64, width, width), views)?;
+    let mut home = DeviceProgram::new_on_slot(
+        &device,
+        &graph,
+        &weights,
+        &scratch,
+        (64, width, width),
+        views,
+    )?;
     assert_eq!(home.lane_external_memory.len(), width);
     assert_eq!(home.lane_external.len(), 1);
     assert_eq!(home.lane_fusion.len(), 1);
@@ -448,7 +460,8 @@ fn slot_target_handle_runs_only_through_the_pool() -> Result<()> {
     let graph = fixture_graph(width)?;
     let mut weights = fixture_weights(&device, width)?;
     weights.fusion = None;
-    let mut reference = DeviceProgram::new(&device, &graph, &weights, 64, width, width)?;
+    let scratch = PromptScratchRegistry::default();
+    let mut reference = DeviceProgram::new(&device, &graph, &weights, &scratch, 64, width, width)?;
     weights.prefill_width = 2048;
     let mut pool = SlotPool::new(&device, &graph, &weights, 2, 64, width, (width, 0), None)?;
     assert!(pool.take_slot(0));
@@ -457,8 +470,14 @@ fn slot_target_handle_runs_only_through_the_pool() -> Result<()> {
         BTreeMap::new(),
         identity_table(&device, 64)?,
     );
-    let mut home =
-        DeviceProgram::new_on_slot(&device, &graph, &weights, (64, width, width), views)?;
+    let mut home = DeviceProgram::new_on_slot(
+        &device,
+        &graph,
+        &weights,
+        &scratch,
+        (64, width, width),
+        views,
+    )?;
     assert!(!home.forward_captured);
     assert!(home.step(7, 0, 0, None, true).is_err());
     home.reset()?;
@@ -487,6 +506,7 @@ fn delegated_worker_prewarms_its_actual_prompt_geometry() -> Result<()> {
         &device,
         &graph,
         &weights,
+        &PromptScratchRegistry::default(),
         (1024, hidden, hidden),
         geometry,
         None,
@@ -508,25 +528,27 @@ fn prompt_scratch_reclaims_only_after_all_captured_users_drop() -> Result<()> {
     weights.fusion = None;
     weights.prefill_width = 64;
     weights.narrow_prefill_width = 32;
-    let mut first = DeviceProgram::new(&device, &graph, &weights, 128, hidden, hidden)?;
-    let mut second = DeviceProgram::new(&device, &graph, &weights, 128, hidden, hidden)?;
+    let scratch = PromptScratchRegistry::default();
+    let mut first = DeviceProgram::new(&device, &graph, &weights, &scratch, 128, hidden, hidden)?;
+    let mut second = DeviceProgram::new(&device, &graph, &weights, &scratch, 128, hidden, hidden)?;
     let prompt: Vec<_> = (0..64)
         .map(|i| u32::try_from(i % hidden).unwrap())
         .collect();
     let expected = first.prefill_batch(&prompt, 0, true)?;
-    assert!(weights.prompt_scratch.is_allocated(64)?);
-    assert!(weights.prompt_scratch.is_allocated(32)?);
-    assert_eq!(weights.prompt_scratch.reclaim_unused(&device)?, 0);
+    assert!(scratch.is_allocated(64)?);
+    assert!(scratch.is_allocated(32)?);
+    assert_eq!(scratch.reclaim_unused(&device)?, 0);
     drop(first);
-    assert_eq!(weights.prompt_scratch.reclaim_unused(&device)?, 0);
+    assert_eq!(scratch.reclaim_unused(&device)?, 0);
     let actual = second.prefill_batch(&prompt, 0, true)?;
     assert_eq!(actual, expected);
     drop(second);
-    assert_eq!(weights.prompt_scratch.reclaim_unused(&device)?, 2);
-    assert!(!weights.prompt_scratch.is_allocated(64)?);
-    assert!(!weights.prompt_scratch.is_allocated(32)?);
-    assert_eq!(weights.prompt_scratch.reclaim_unused(&device)?, 0);
-    let mut replacement = DeviceProgram::new(&device, &graph, &weights, 128, hidden, hidden)?;
+    assert_eq!(scratch.reclaim_unused(&device)?, 2);
+    assert!(!scratch.is_allocated(64)?);
+    assert!(!scratch.is_allocated(32)?);
+    assert_eq!(scratch.reclaim_unused(&device)?, 0);
+    let mut replacement =
+        DeviceProgram::new(&device, &graph, &weights, &scratch, 128, hidden, hidden)?;
     assert_eq!(replacement.prefill_batch(&prompt, 0, true)?, expected);
     Ok(())
 }
@@ -543,9 +565,17 @@ fn pooled_worker_width_is_independent_of_private_capture() -> Result<()> {
     weights.fusion = None;
     weights.prefill_width = 64;
     weights.narrow_prefill_width = 0;
-    let mut worker =
-        DeviceProgram::new_worker(&device, &graph, &weights, (128, hidden, hidden), None, 32)?;
-    let mut private = DeviceProgram::new(&device, &graph, &weights, 128, hidden, hidden)?;
+    let scratch = PromptScratchRegistry::default();
+    let mut worker = DeviceProgram::new_worker(
+        &device,
+        &graph,
+        &weights,
+        &scratch,
+        (128, hidden, hidden),
+        None,
+        32,
+    )?;
+    let mut private = DeviceProgram::new(&device, &graph, &weights, &scratch, 128, hidden, hidden)?;
     assert_eq!(worker.prefill_width(), 32);
     assert_eq!(private.prefill_width(), 64);
     let prompt: Vec<_> = (0..64)

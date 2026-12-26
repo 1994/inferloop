@@ -113,7 +113,6 @@ fn fixture(device: &CudaDevice) -> Result<(DataflowGraph, ProgramWeights)> {
     let weights = ProgramWeights {
         kernels: Arc::new(tile_kernels(0)),
         mrope: false,
-        prompt_scratch: PromptScratchRegistry::default(),
         autotune: false,
         resident_tuning: Arc::new(ResidentTuningSession::with_machine_table()),
         chunked_recurrent: false,
@@ -216,7 +215,15 @@ fn pooled_verify_without_recurrent_state_matches_serial() -> Result<()> {
     weights.prefill_width = 1;
     for width in [1, 2, 4] {
         let mut pool = SlotPool::new(&device, &graph, &weights, width, 32, 32, (32, 8), None)?;
-        let mut serial = DeviceProgram::new(&device, &graph, &weights, 32, 32, 32)?;
+        let mut serial = DeviceProgram::new(
+            &device,
+            &graph,
+            &weights,
+            &PromptScratchRegistry::default(),
+            32,
+            32,
+            32,
+        )?;
         for (position, accepted) in [(0, 2), (3, 0), (4, 1)] {
             let tokens = [1, 2, 3];
             let expected = serial.step_batch(&tokens, position)?;
@@ -388,7 +395,17 @@ fn pooled_verify_matches_positioned_steps_with_independent_coordinates() -> Resu
     weights.prefill_width = 1;
     let mut pool = SlotPool::new(&device, &graph, &weights, 2, 32, 32, (32, 3), None)?;
     let mut serial = (0..2)
-        .map(|_| DeviceProgram::new(&device, &graph, &weights, 32, 32, 32))
+        .map(|_| {
+            DeviceProgram::new(
+                &device,
+                &graph,
+                &weights,
+                &PromptScratchRegistry::default(),
+                32,
+                32,
+                32,
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
     for round in 0..2 {
         let mut lanes = Vec::new();
@@ -448,7 +465,17 @@ fn check_pool_width_rotary(
     )?;
     assert!(pool.test_batched_commit());
     let mut serial = (0..width)
-        .map(|_| DeviceProgram::new(&device, &graph, &weights, 32, 32, 32))
+        .map(|_| {
+            DeviceProgram::new(
+                &device,
+                &graph,
+                &weights,
+                &PromptScratchRegistry::default(),
+                32,
+                32,
+                32,
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
     // Different accepted prefixes, an inactive slot, reversed task order, and a short
     // chain exercise row groups beyond the first four rows and recurrent rollback.
@@ -539,9 +566,10 @@ fn wide_prefill_preserves_tail_and_scalar_continuation() -> Result<()> {
     let (graph, mut weights) = fixture(&device)?;
     weights.batch_width = 0;
     weights.prefill_width = 1;
-    let mut reference = DeviceProgram::new(&device, &graph, &weights, 256, 32, 32)?;
+    let scratch = PromptScratchRegistry::default();
+    let mut reference = DeviceProgram::new(&device, &graph, &weights, &scratch, 256, 32, 32)?;
     weights.prefill_width = 128;
-    let mut candidate = DeviceProgram::new(&device, &graph, &weights, 256, 32, 32)?;
+    let mut candidate = DeviceProgram::new(&device, &graph, &weights, &scratch, 256, 32, 32)?;
     let mut position = 0;
     for count in [117, 11] {
         let tokens = (position..position + count)
@@ -606,7 +634,17 @@ fn split_decode_preserves_outputs_cursors_and_inactive_slots() -> Result<()> {
     let (graph, mut weights) = fixture(&device)?;
     weights.prefill_width = 1;
     let mut serial = (0..3)
-        .map(|_| DeviceProgram::new(&device, &graph, &weights, 512, 32, 32))
+        .map(|_| {
+            DeviceProgram::new(
+                &device,
+                &graph,
+                &weights,
+                &PromptScratchRegistry::default(),
+                512,
+                32,
+                32,
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
     let mut candidate = SlotPool::new(&device, &graph, &weights, 3, 512, 32, (32, 1), None)?;
     for round in 0..128 {

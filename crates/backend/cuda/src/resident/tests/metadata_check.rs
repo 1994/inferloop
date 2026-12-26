@@ -1,4 +1,5 @@
-use super::super::planning::metadata::{update, update_rotary};
+use super::super::metadata::update;
+use super::super::metadata::update_rotary;
 use crate::buffers::buffer;
 use crate::buffers::cutile;
 use crate::device::{CudaDevice, device_error};

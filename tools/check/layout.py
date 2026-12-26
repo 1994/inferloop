@@ -2,6 +2,7 @@
 
 import re
 import tomllib
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -113,6 +114,7 @@ FUSION_MATCHER_FUNCTIONS = {
 }
 # Layers that launch and compare kernels by shape, and the graph types they may not read.
 GRAPH_BLIND_LAYERS = {"launch", "tuning"}
+TEST_IMPORT = re.compile(r"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))? )?use [^;]*;")
 GRAPH_TYPES = re.compile(r"\b(?:DataflowGraph|TensorNode|TensorOp|ProgramWeights)\b")
 # The CUDA host's modules, lowest first: a module uses only the ones before it. Every module is
 # listed, so none can carry a dependency around the order, and there are no exceptions.
@@ -605,19 +607,20 @@ def check_cuda_host_ratchet(root=ROOT, baseline=None):
     print(f"CUDA host: cuTile use holds at {counts}")
 
 
-def crate_modules(text, depth):
-    """The crate's top-level modules `text` names from a module `depth` levels below the root."""
-    code = strip_rust_non_code(text)
-    root = r"\b(?:crate::" + (r"|(?<!super::)" + "super::" * depth if depth else "") + ")"
+def crate_modules(text, depth, parent="crate"):
+    """The child modules of `parent` that `text` names from a module `depth` levels below it."""
+    code = re.sub(r"\s*::\s*", "::", strip_rust_non_code(text))
+    root = rf"\b(?:{parent}::" + (r"|(?<!super::)" + "super::" * depth if depth else "") + ")"
     names = set(re.findall(root + r"(\w+)", code)) - {"super"}
-    for tree in re.findall(r"\buse ([^;]*\{[^;]*);", code):
+    for tree in re.findall(r"\buse\s+([^;]*\{[^;]*);", code):
         for path in use_paths(tree):
             names.update(set(re.findall(root + r"(\w+)", path)) - {"super"})
     return names
 
 
 def use_paths(tree):
-    """Every path a braced `use` tree imports, written out in full."""
+    """Every path a braced `use` tree imports, written out in full, an alias after `@`."""
+    tree = re.sub(r"\s+as\s+", "@", tree)
     prefix, brace, rest = "".join(tree.split()).partition("{")
     if not brace:
         return [prefix]
@@ -633,12 +636,12 @@ def use_paths(tree):
 
 
 def facade_exports(text):
-    """Module behind each name `lib.rs` lifts to the crate root."""
+    """Module behind each name a facade such as `lib.rs` lifts to its own level."""
     exports = {}
-    for tree in re.findall(r"\buse ([^;]*);", strip_rust_non_code(text)):
+    for tree in re.findall(r"\buse\s+([^;]*);", TEST_IMPORT.sub("", strip_rust_non_code(text))):
         for path in use_paths(tree):
-            parts = path.removeprefix("crate::").split("::")
-            exports[parts[-1]] = parts[0]
+            parts = re.sub(r"^(?:crate|self)::", "", path).split("::")
+            exports[parts[-1].rpartition("@")[2]] = parts[0].partition("@")[0]
     return exports
 
 
@@ -667,6 +670,40 @@ def check_cuda_layering(root=ROOT):
         f"{CUDA_HOST}: {upward} use a higher layer; move the shared item down instead",
     )
     print(f"CUDA layers: {len(CUDA_LAYERS)} modules in one order")
+
+
+def module_uses(directory, parent):
+    """The sibling modules each module of `directory` uses in production code."""
+    facade = directory / "mod.rs"
+    exports = facade_exports(facade.read_text()) if facade.exists() else {}
+    uses = {}
+    for path in production_sources(directory):
+        parts = path.relative_to(directory).with_suffix("").parts
+        if parts != ("mod",):
+            depth = len(parts) - (parts[-1] == "mod")
+            code = TEST_IMPORT.sub("", strip_rust_non_code(path.read_text()))
+            whole = {parent, "::".join(["super"] * depth)}
+            aliases = [
+                path
+                for tree in re.findall(r"\buse\s+([^;]*);", code)
+                for path in use_paths(tree)
+                if path.partition("@")[0].removesuffix("::self") in whole
+            ]
+            require(not aliases, f"{path}: import modules of `{parent}`, not `{parent}` itself")
+            named = crate_modules(code, depth, parent)
+            uses.setdefault(parts[0], set()).update(exports.get(name, name) for name in named)
+    return {module: (names & set(uses)) - {module} for module, names in uses.items()}
+
+
+def check_resident_order(root=ROOT):
+    """The modules of `resident` form no cycle, so each reads without its users."""
+    uses = module_uses(root / CUDA_HOST / "resident", "crate::resident")
+    try:
+        order = tuple(TopologicalSorter(uses).static_order())
+    except CycleError as error:
+        cycle = " <- ".join(error.args[1])
+        require(False, f"{CUDA_HOST}/resident: {cycle}; move the shared item to a lower module")
+    print(f"CUDA resident: {len(order)} modules without a cycle")
 
 
 def check_launcher_blindness(root=ROOT):
@@ -949,6 +986,7 @@ if __name__ == "__main__":
     check_kernel_boundary()
     check_cuda_layering()
     check_launcher_blindness()
+    check_resident_order()
     check_model_name_ratchet()
     check_dflash2_containment()
     check_fusion_matchers()

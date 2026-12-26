@@ -1,6 +1,6 @@
 //! The cuTile source of the `pool_gemv_bf16` cell, through the contract, against the shared cases.
 use crate::buffers::buffer;
-use crate::resident::capture::error;
+
 use crate::strategy::LinearTiling;
 pub use infer_cuda_acceptance::pool_gemv as acceptance;
 use infer_cuda_kernels::contract::PoolGemvPlan;
@@ -56,7 +56,7 @@ fn check(device: &CudaDevice, case: Case) -> Result<()> {
                 buffer(&input)?,
                 buffer(weight.as_ref())?,
             )
-            .map_err(error)
+            .map_err(device_error)
     })?;
     graph
         .launch()

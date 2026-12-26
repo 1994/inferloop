@@ -3,9 +3,9 @@ use super::workspace;
 use super::workspace::{STACKED_LANE_ROWS, STACKED_ROWS, VERIFY_LANES};
 use crate::buffers::buffer;
 use crate::constants::{F32_BYTES, KV_BLOCK_TOKENS, METADATA_FIELDS};
-use crate::device::{CudaDevice, DeviceProfile, device_error};
+use crate::device::{CudaDevice, DeviceProfile, device_error as error};
 use crate::kernel_source::runtime::Allocation;
-use crate::resident::{ProgramWeights, capture::error};
+use crate::resident::ProgramWeights;
 use crate::tuning::attention::decode::{lanes_parts_for, partitions};
 use infer_core::{Error, OpId, Result};
 use infer_cuda_kernels::contract::{
@@ -56,7 +56,7 @@ fn aligned(bytes: usize) -> Result<u64> {
         .checked_add(ALIGNMENT - 1)
         .map(|value| value / ALIGNMENT * ALIGNMENT)
         .ok_or_else(|| Error::invalid("pooled attention alignment overflow"))?;
-    u64::try_from(bytes).map_err(device_error)
+    u64::try_from(bytes).map_err(error)
 }
 
 impl Layout {
@@ -138,7 +138,7 @@ fn blueprints(
     if slots < 2 || capacity == 0 {
         return Ok(plans);
     }
-    let sms = usize::try_from(profile.multiprocessors).map_err(device_error)?;
+    let sms = usize::try_from(profile.multiprocessors).map_err(error)?;
     for node in &graph.nodes {
         let TensorOp::Attention {
             query_heads,
@@ -199,7 +199,7 @@ fn blueprints(
         let mut header = [0; CONTROL_TILE];
         header[0] = i32::from_ne_bytes(scales[0].to_ne_bytes());
         header[1] = i32::from_ne_bytes(scales[1].to_ne_bytes());
-        header[2] = i32::try_from(window.unwrap_or(0)).map_err(device_error)?;
+        header[2] = i32::try_from(window.unwrap_or(0)).map_err(error)?;
         entry.parameters.insert(node.id, header);
     }
     Ok(plans)

@@ -23,15 +23,17 @@ use infer_cuda_kernels::contract::{
 };
 pub use weights::DraftWeights;
 
-use super::capture::error;
-use super::projection_lowering::{Format, Lowering, Mode, lower};
+use super::projection_lowering::Lowering;
+use super::projection_lowering::Mode;
+use super::projection_lowering::lower;
 use crate::buffers::buffer;
 use crate::constants::WIDEST_PREFILL_LANES;
 use crate::device::cublaslt::Support;
-use crate::device::{ColdPath, CudaDevice, PinnedUpload, Readbacks, device_error};
+use crate::device::{ColdPath, CudaDevice, PinnedUpload, Readbacks, device_error as error};
 use crate::kernel_source::runtime::DType;
 use crate::kernel_source::runtime::bf16;
 use crate::mlp::{Matrix, ProjectionWeight};
+use crate::resident::weights::format::Format;
 use crate::tuning::attention::decode::grouped_parts_for;
 use head::LibraryHead;
 use infer_core::{Error, Result};
@@ -626,7 +628,7 @@ impl Engine {
         let graph = capture_delegated(device, delegation, |recorder| {
             record_ingest(recorder, weights, rings, &work, buffer(&features)?)
         })
-        .map_err(|error| device_error(format!("{slots}-slot verified ingestion: {error}")))?;
+        .map_err(|cause| error(format!("{slots}-slot verified ingestion: {cause}")))?;
         let verified = VerifiedIngest {
             graph,
             work,
@@ -643,7 +645,7 @@ impl Engine {
         let graph = capture_delegated(device, delegation, |recorder| {
             record_propose(recorder, weights, rings, (&buffers, head.as_ref()))
         })
-        .map_err(|error| device_error(format!("{slots}-slot proposal: {error}")))?;
+        .map_err(|cause| error(format!("{slots}-slot proposal: {cause}")))?;
         let meta = buffers.meta.len();
         let propose = Propose {
             graph,
@@ -705,14 +707,14 @@ impl Engine {
         while start < rows {
             let count = (rows - start).min(PROMPT_ROWS);
             let source = buffer(features)
-                .map_err(device_error)?
+                .map_err(error)?
                 .slice(start * hidden..(start + count) * hidden)?;
             let target = self.prompt.features.operand().slice(0..count * hidden)?;
             device.enqueue(|transfers| transfers.copy(target, source))?;
             for row in 0..PROMPT_ROWS {
-                upload[row] = i32::try_from(cursor.ring).map_err(device_error)?;
+                upload[row] = i32::try_from(cursor.ring).map_err(error)?;
                 upload[PROMPT_ROWS + row] = if row < count {
-                    i32::try_from(position + start + row).map_err(device_error)?
+                    i32::try_from(position + start + row).map_err(error)?
                 } else {
                     -1
                 };
@@ -754,9 +756,8 @@ impl Engine {
                 return Err(Error::invalid("block-draft verified rows"));
             }
             for offset in 0..count {
-                upload[lane + offset] = i32::try_from(ring).map_err(device_error)?;
-                upload[rows + lane + offset] =
-                    i32::try_from(position + offset).map_err(device_error)?;
+                upload[lane + offset] = i32::try_from(ring).map_err(error)?;
+                upload[rows + lane + offset] = i32::try_from(position + offset).map_err(error)?;
             }
         }
         verified
@@ -869,7 +870,7 @@ impl Engine {
             .propose;
         let ProposeBuffers { slots, rows, .. } = propose.buffers;
         let block = geometry.block;
-        let mask = i32::try_from(geometry.mask_token).map_err(device_error)?;
+        let mask = i32::try_from(geometry.mask_token).map_err(error)?;
         let upload = &mut propose.upload;
         upload.clear();
         upload.resize(meta_len(rows, slots), 0);
@@ -886,15 +887,15 @@ impl Engine {
                 return Err(Error::invalid("block-draft block request"));
             }
             seen[slot] = true;
-            let ring = i32::try_from(ring).map_err(device_error)?;
-            let base = i32::try_from(position).map_err(device_error)?;
-            let anchor = i32::try_from(anchor).map_err(device_error)?;
+            let ring = i32::try_from(ring).map_err(error)?;
+            let base = i32::try_from(position).map_err(error)?;
+            let anchor = i32::try_from(anchor).map_err(error)?;
             for offset in 0..block {
                 let row = slot * block + offset;
                 if offset == 0 {
                     upload[row] = anchor;
                 }
-                upload[rows + row] = base + i32::try_from(offset).map_err(device_error)?;
+                upload[rows + row] = base + i32::try_from(offset).map_err(error)?;
                 upload[meta_range(Field::RowRings, rows, slots).start + row] = ring;
             }
             upload[meta_range(Field::Bases, rows, slots).start + slot] = base;
@@ -972,8 +973,7 @@ impl ContextSplit {
 impl ProposeBuffers {
     fn new(device: &CudaDevice, geometry: &Geometry, slots: usize) -> Result<Self> {
         let rows = slots * geometry.block;
-        let multiprocessors =
-            usize::try_from(device.profile()?.multiprocessors).map_err(device_error)?;
+        let multiprocessors = usize::try_from(device.profile()?.multiprocessors).map_err(error)?;
         let mut partials = BTreeMap::new();
         let query = geometry.heads * geometry.head_dim;
         let kv = geometry.kv_heads * geometry.head_dim;
@@ -1112,7 +1112,7 @@ fn capture_delegated(
                 vendor: mode,
                 head,
             })
-            .map_err(device_error)
+            .map_err(error)
         })
     };
     if vendor.borrow().is_enabled() {

@@ -7,7 +7,7 @@ use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::kernel_source::runtime::Graph;
 use crate::mlp::Matrix;
-use crate::resident::capture::error as capture_error;
+
 use crate::resident::prefill_projection::DensePlan;
 use crate::resident::{ActivationDtype, NarrowElement};
 use crate::{
@@ -139,7 +139,6 @@ impl Fixture {
             ple_staging: None,
             exact_lm_head: None,
             mrope: false,
-            prompt_scratch: PromptScratchRegistry::default(),
             device_timing: DeviceTimingMode::Off,
             graph_profile: None,
             graph_scope: GraphProfileScope::Node,
@@ -158,22 +157,22 @@ impl Fixture {
         Ok(device.tile().capture(|scope| {
             for index in [1, 2] {
                 let node = &self.graph.nodes[index];
-                let output_slot = self.arena.slot(node.outputs[0]).map_err(capture_error)?;
+                let output_slot = self.arena.slot(node.outputs[0]).map_err(device_error)?;
                 let [lanes, rows, columns] = self.shape;
-                let output = self.arena.output(output_slot).map_err(capture_error)?;
+                let output = self.arena.output(output_slot).map_err(device_error)?;
                 let mut output = output.reshape(&[lanes, rows]).map_err(device_error)?;
-                let input_slot = self.arena.slot(id(1)).map_err(capture_error)?;
+                let input_slot = self.arena.slot(id(1)).map_err(device_error)?;
                 let input = self
                     .arena
                     .output(input_slot)
-                    .map_err(capture_error)?
+                    .map_err(device_error)?
                     .reshape(&[lanes, columns])
                     .map_err(device_error)?;
                 let ProjectionWeight::Dense(weight) = &self.weights.projections[&node.inputs[1]]
                 else {
                     unreachable!()
                 };
-                let weight = weight.tensor().map_err(capture_error)?;
+                let weight = weight.tensor().map_err(device_error)?;
                 cutile(scope)?.record(
                     gemm::dense((&mut output).partition([32, 64]), &input, &weight)
                         .generics(vec![columns.to_string()]),
@@ -187,7 +186,7 @@ impl Fixture {
         let plan = DensePlan::new(&self.graph, None);
         assert_eq!(plan.pair(1), Some(2));
         Ok(device.tile().capture(|scope| {
-            let profile = device.profile().map_err(capture_error)?;
+            let profile = device.profile().map_err(device_error)?;
             if !prefill_projection::record_pair(
                 scope,
                 &self.graph.nodes[1],

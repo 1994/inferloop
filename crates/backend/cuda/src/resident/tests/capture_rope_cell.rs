@@ -3,7 +3,7 @@ pub use infer_cuda_acceptance::rope as acceptance;
 
 use crate::buffers::buffer;
 use crate::device::{CudaDevice, device_error};
-use crate::resident::capture::error;
+
 use acceptance::{Case, Positions};
 use cutile::prelude::*;
 use infer_core::{Error, Result};
@@ -64,7 +64,7 @@ fn check(device: &CudaDevice, case: Case) -> Result<()> {
                     metadata: buffer(metadata.as_ref())?,
                 },
             )
-            .map_err(error)
+            .map_err(device_error)
     })?;
     let replay = || {
         graph

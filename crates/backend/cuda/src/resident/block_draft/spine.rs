@@ -1,8 +1,9 @@
 //! `spine-draft` block-causal adjacent injection and factorized transition-refinement graph
 //! recording.
 use super::weights::{DraftWeights, SpineGeometry, SpineWeights};
-use super::{ProposeBuffers, Recorder, buffer, error, record_gemm, try_record_dense_group, zeros};
+use super::{ProposeBuffers, Recorder, buffer, record_gemm, try_record_dense_group, zeros};
 use crate::device::CudaDevice;
+use crate::device::device_error as error;
 use crate::kernel_source::runtime::Allocation;
 use infer_core::Result;
 use infer_cuda_kernels::contract::Buffer;
