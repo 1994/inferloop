@@ -1,11 +1,11 @@
 //! Fused per-head RMS normalization + rotary position embedding dispatch.
-use super::ragged_batch::RAGGED_META_STRIDE;
 #[cfg(test)]
 use super::tests::prefill_demand;
 use super::{ActivationArena, ActivationDtype, ProgramWeights, capture::error};
 use crate::buffers::buffer;
 use crate::constants::METADATA_FIELDS;
 use crate::kernel_source::runtime::Allocation;
+use crate::launch::ragged_batch::RAGGED_META_STRIDE;
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{
     Buffer, NORM_ROPE_MAX_HEAD_DIM, NormRopeBf16Buffers, NormRopeBuffers, NormRopePlan, Recording,

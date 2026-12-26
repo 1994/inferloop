@@ -1,14 +1,14 @@
 use super::super::greedy::*;
+use crate::device::paired_timing::paired_times;
 use crate::tuning::MIN_REPS;
 use crate::tuning::TilingTable;
 use crate::tuning::greedy::SCHEMA;
-use crate::tuning::measure::paired_times;
 use crate::tuning::resident_gemm::{MeasurementOrder, ResidentTuningSession};
 use crate::tuning::scope::DeviceScope;
 use crate::tuning::search::{self, Evidence};
 use crate::{
     device::{CudaDevice, device_error},
-    resident::readout::greedy::TILE_SEARCH,
+    launch::greedy::TILE_SEARCH,
 };
 use infer_core::{Error, Result};
 

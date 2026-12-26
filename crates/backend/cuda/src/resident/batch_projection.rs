@@ -22,7 +22,7 @@ use crate::constants::PREFILL_LANES;
 use crate::device::cublaslt::Support;
 use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::strategy::LinearTiling;
-use crate::tuning::prefill::vendor_dense;
+use crate::strategy::projection::vendor_dense;
 use crate::{
     device::{CudaDevice, device_error},
     mlp::{Matrix, ProjectionWeight},

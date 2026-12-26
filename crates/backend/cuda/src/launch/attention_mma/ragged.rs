@@ -6,15 +6,14 @@ use super::{
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::device_error;
 use crate::kernel_source::runtime::{Argument, Function, LaunchSpec, Module};
-use crate::resident::capture;
-use crate::resident::ragged_batch::{RAGGED_HEADER_WORDS, RAGGED_META_STRIDE};
+use crate::launch::ragged_batch::{RAGGED_HEADER_WORDS, RAGGED_META_STRIDE};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::catalog::FLASHINFER_LANE_MULTIPLE;
 use infer_cuda_kernels::contract::{Bf16, Buffer, KvBuffers, KvCache, Owner, Recording};
 use infer_ir::NVFP4_KV_BLOCK;
 use std::sync::Arc;
 
-/// Device-resident ragged descriptor arrays packed by [`crate::resident::ragged_batch::pack_into`].
+/// Device-resident ragged descriptor arrays packed by [`crate::launch::ragged_batch::pack_into`].
 #[derive(Clone, Copy, Debug)]
 pub struct RaggedDescriptor<'a> {
     /// Launch header: `[total_ctas, num_segments, max_kv_len, total_tokens]`.
@@ -76,7 +75,7 @@ impl RaggedDescriptor<'_> {
         {
             return Err(Error::invalid("ragged attention descriptor invalid"));
         }
-        u32::try_from(cta_cap).map_err(capture::error)
+        u32::try_from(cta_cap).map_err(device_error)
     }
 }
 
@@ -208,12 +207,12 @@ impl RaggedKernels {
 
     fn bf16_prefill_kernel(&self, dim: usize) -> Result<(&Arc<Function>, u32)> {
         let smem = catalog::shared_memory_bytes(dim)
-            .ok_or_else(|| capture::error("unsupported ragged BF16 head dim"))?;
+            .ok_or_else(|| device_error("unsupported ragged BF16 head dim"))?;
         let kernel = match dim {
             catalog::HEAD_DIM_64 => &self.prefill_d64,
             catalog::HEAD_DIM_128 => &self.prefill_d128,
             catalog::HEAD_DIM_256 => &self.prefill_d256,
-            _ => return Err(capture::error("unsupported ragged BF16 head dim")),
+            _ => return Err(device_error("unsupported ragged BF16 head dim")),
         };
         Ok((kernel, smem))
     }
@@ -223,11 +222,11 @@ impl RaggedKernels {
         dim: usize,
     ) -> Result<(&Arc<Function>, u32, u32)> {
         let (_tile_q, warps_kv, smem) = catalog::fp8_paged_launch_params(dim)
-            .ok_or_else(|| capture::error("unsupported ragged FP8 head dim"))?;
+            .ok_or_else(|| device_error("unsupported ragged FP8 head dim"))?;
         let kernel = match dim {
             catalog::HEAD_DIM_128 => &fp8.prefill_d128,
             catalog::HEAD_DIM_256 => &fp8.prefill_d256,
-            _ => return Err(capture::error("unsupported ragged FP8 head dim")),
+            _ => return Err(device_error("unsupported ragged FP8 head dim")),
         };
         Ok((kernel, warps_kv, smem))
     }
@@ -238,11 +237,11 @@ impl RaggedKernels {
 const NVFP4_SCRATCH_POINTERS: usize = 4;
 
 fn u32_of(value: usize) -> Result<u32> {
-    u32::try_from(value).map_err(capture::error)
+    u32::try_from(value).map_err(device_error)
 }
 
 fn i32_of(value: usize) -> Result<i32> {
-    i32::try_from(value).map_err(capture::error)
+    i32::try_from(value).map_err(device_error)
 }
 
 fn validate_ragged_shape(
@@ -336,7 +335,7 @@ impl Support {
         }
         let grid_x = b.descriptor.validate(lanes)?;
         let window_left = if window > 0 { window - 1 } else { -1 };
-        let sm_scale = 1.0f32 / f32::from(u16::try_from(dim).map_err(capture::error)?).sqrt();
+        let sm_scale = 1.0f32 / f32::from(u16::try_from(dim).map_err(device_error)?).sqrt();
         let [q_ptr, k_ptr, v_ptr, o_ptr, _] = self.scratch.pointers();
         let (prepare, prefill, value_scale) = match b.cache.buffers {
             KvBuffers::Bf16 { .. } => {
@@ -404,7 +403,7 @@ impl Support {
             self.build_ragged_finish(ragged, b, (heads, dim, lanes), o_ptr, value_scale)?;
         let keep = self.collect_ragged_owners(b);
         LaunchSpec::record_sequence(vec![prepare, prefill, finish], recording, keep)
-            .map_err(capture::error)
+            .map_err(device_error)
     }
 
     /// Record direct BF16 ragged paged `FlashInfer` prefill without F32 Q/O conversion.
@@ -439,7 +438,7 @@ impl Support {
         }
         let grid_x = b.descriptor.validate(lanes)?;
         let window_left = if window > 0 { window - 1 } else { -1 };
-        let sm_scale = 1.0f32 / f32::from(u16::try_from(dim).map_err(capture::error)?).sqrt();
+        let sm_scale = 1.0f32 / f32::from(u16::try_from(dim).map_err(device_error)?).sqrt();
         let (prefill_fn, smem_bytes) = ragged.bf16_prefill_kernel(dim)?;
         let [k_addr, v_addr] = b.cache.buffers.addresses();
         let args = build_prefill_args(
@@ -484,7 +483,7 @@ impl Support {
         keep.extend(b.descriptor.owners());
         keep.extend(self.scratch.owners());
         LaunchSpec::record_sequence(vec![prefill, zero_inactive], recording, keep)
-            .map_err(capture::error)
+            .map_err(device_error)
     }
 
     #[expect(

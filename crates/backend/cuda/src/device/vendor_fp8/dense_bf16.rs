@@ -10,8 +10,8 @@ use super::{
     heuristic_candidates, launch, same_context, typed_descriptors,
 };
 use crate::device::CudaDevice;
+use crate::device::paired_timing::{PairedTimes, measure_streaming};
 use crate::kernel_source::runtime::Graph;
-use crate::tuning::measure::{PairedTimes, measure_streaming};
 use infer_cuda_kernels::contract::{Foreign, Owner};
 use std::collections::HashMap;
 use std::ffi::c_void;

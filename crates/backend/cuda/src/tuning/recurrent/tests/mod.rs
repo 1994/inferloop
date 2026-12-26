@@ -1,6 +1,6 @@
 use super::*;
 use crate::device::device_error;
-use crate::tuning::measure::paired_times;
+use crate::device::paired_timing::paired_times;
 use crate::tuning::resident_gemm::PairedTimes;
 use crate::tuning::scope::DeviceScope;
 use crate::tuning::search::Evidence;

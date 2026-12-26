@@ -10,7 +10,6 @@ mod jit_identity;
 pub(crate) mod legacy_gemv;
 pub(crate) mod measure;
 pub mod pool_dense;
-pub(crate) mod prefill;
 pub mod preparation;
 pub(crate) mod projection_budget;
 pub mod qualify;

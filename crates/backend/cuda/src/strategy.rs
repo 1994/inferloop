@@ -1,4 +1,6 @@
 //! Kernel strategy independent of model names, storage and device ownership.
+pub(crate) mod projection;
+
 use crate::constants::DEFAULT_TILE_COLUMNS;
 use crate::constants::DEFAULT_TILE_ROWS;
 use infer_core::{Error, Result};

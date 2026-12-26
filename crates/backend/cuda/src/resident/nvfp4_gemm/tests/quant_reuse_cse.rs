@@ -11,9 +11,9 @@ use crate::resident::{ActivationDtype, NarrowElement};
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::{
     device::CudaDevice,
-    loading::floats,
     mlp::ProjectionWeight,
     resident::{ProgramWeights, PromptBoundary, PromptScratchRegistry},
+    stored_weights::floats,
 };
 use cutile::bench::BenchOptions;
 use cutile::bench::do_bench_paired;

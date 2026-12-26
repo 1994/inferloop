@@ -1,5 +1,4 @@
 //! Bind expert banks once; kernels read only the selected matrices.
-use super::floats;
 use super::phase::LoadProgress;
 use super::staging::{WeightStager, drain_on_err, visit_source_bytes};
 use super::weights::nvfp4_factor;
@@ -8,6 +7,7 @@ use crate::device::CudaDevice;
 use crate::kernel_source::runtime::{Allocation, bf16, f8e4m3fn};
 use crate::mlp::{Matrix, ProjectionWeight};
 use crate::resident::moe::{ExpertBank, ExpertStorage};
+use crate::stored_weights::floats;
 use infer_core::{Error, Fault, Result, TensorId};
 use infer_ir::{GroupedIntFormat, TensorOp, TensorStorage};
 use infer_models::{DeviceWeight, QuantizedPackage, TensorDtype, WeightEncoding, WeightSource};

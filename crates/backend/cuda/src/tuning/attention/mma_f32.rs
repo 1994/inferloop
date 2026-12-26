@@ -13,7 +13,7 @@ use crate::tuning::resolve_table;
 use crate::tuning::search;
 use crate::{
     device::CudaDevice,
-    resident::attention_mma::catalog::{self, Variant},
+    launch::attention_mma::catalog::{self, Variant},
     tuning::resident_gemm::ResidentTuningSession,
 };
 use capture::{Captured, Proof};

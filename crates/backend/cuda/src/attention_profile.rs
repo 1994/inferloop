@@ -70,7 +70,7 @@ impl AttentionProfile {
         graph: &infer_ir::DataflowGraph,
         width: usize,
     ) -> bool {
-        use crate::resident::attention_mma::catalog;
+        use crate::launch::attention_mma::catalog;
         use infer_cuda_kernels::contract::catalog::FLASHINFER_LANE_MULTIPLE;
         let width = if width == 0 {
             FLASHINFER_LANE_MULTIPLE

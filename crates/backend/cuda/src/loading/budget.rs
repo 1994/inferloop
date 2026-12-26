@@ -9,18 +9,18 @@ use crate::constants::NVFP4_GROUP_SIZE;
 use crate::constants::PREFILL_LANES;
 use crate::constants::PREFILL_SPLIT_K;
 use crate::kernel_source::runtime::bf16;
+use crate::launch::greedy::TILE_SEARCH;
 use crate::mlp::ProjectionWeight;
 use crate::resident::ActivationDtype;
 use crate::resident::arena::ActivationArena;
-use crate::resident::attention_mma::node_eligible;
 use crate::resident::fusion_batch;
 use crate::resident::fusion_batch::required_bytes;
+use crate::resident::launch_eligibility::node_eligible;
 use crate::resident::nvfp4_gemm::scale_tile_bytes;
 use crate::resident::planning::capacity::for_model;
 pub(super) use crate::resident::planning::state_recipe::{
     compile_state_recipe, empty_state_recipe,
 };
-use crate::resident::readout::greedy::TILE_SEARCH;
 use crate::resident::readout::prompt_logits;
 use crate::resident::recurrent_prefill::{
     boundary_bytes, ordered_width, required_bytes as recurrent_prefill_required_bytes,

@@ -17,7 +17,7 @@
 | 槽位与 KV | 扣除固定开销后按实际请求长度报价；`serve` 启动时按零需求捕获实体池 | `planned pooled CUDA serving storage …` |
 | prompt 宽度 | 按 arena 预算在若干档宽度中选择 | `prompt width rung width=…` |
 
-测量规则：所有调优族与资格认定都经同一个成对计时框架（`tuning/measure.rs`：固定预热与采样窗口、冷 / 暖 L2、样本有效性与中位数）计时，搜索协议也只有一个（`tuning/search.rs`：按固定 AB 顺序成对测量，独立确认按 BA 反序并使用新的 capture）；冷、暖 L2 两轮中非基线配置都要优于基线至少 2%。其它生产代码不得自开成对计时窗口，由 `tools/check/policy.py` 检查。计时范围是预分配的“激活量化 + GEMM”图回放，不含加载、分配与首次 JIT。每份实际权重与 scale 仍需通过所选配置的完整 finite / bitwise 验收，验收记录关联仍存活的权重 owner。单个候选失败不终止其余候选；搜索超时或证据不全时回退，不把未测配置当成调优证据缓存。
+测量规则：所有调优族与资格认定都经同一个成对计时框架（`device/paired_timing.rs`：固定预热与采样窗口、冷 / 暖 L2、样本有效性与中位数）计时，搜索协议也只有一个（`tuning/search.rs`：按固定 AB 顺序成对测量，独立确认按 BA 反序并使用新的 capture）；冷、暖 L2 两轮中非基线配置都要优于基线至少 2%。其它生产代码不得自开成对计时窗口，由 `tools/check/policy.py` 检查。计时范围是预分配的“激活量化 + GEMM”图回放，不含加载、分配与首次 JIT。每份实际权重与 scale 仍需通过所选配置的完整 finite / bitwise 验收，验收记录关联仍存活的权重 owner。单个候选失败不终止其余候选；搜索超时或证据不全时回退，不把未测配置当成调优证据缓存。
 
 GEMM 新搜索在每次模型加载共享约 30 秒软预算，attention、recurrent、norm、greedy 各有独立预算；已开始的 JIT 与测量不可中断，所以它们不是启动耗时的硬上限。缓存命中时的身份解析与当前权重的数值验收不消耗搜索预算。`--no-autotune` 只禁止新搜索，仍复用有效缓存并完成数值验收。
 
@@ -38,7 +38,7 @@ GEMM 新搜索在每次模型加载共享约 30 秒软预算，attention、recur
 ## 28.3 新硬件检查表
 
 1. **编译** `cargo build --locked --release -p infer-cli --features cuda`。注意 `make check-rust` 会把 `target/release/infer` 重编为不带 CUDA 的版本。
-2. **架构相关 kernel。** FA4 prompt attention、oxide attention 与 recurrent prefill、FP16 FA4 等按架构开放（见 `resident/attention_mma/catalog.rs` 等），其他架构回退通用路径；确认回退正确并记录需要补充的制品。NVFP4 W4A4 依赖 FP4 tensor core。
+2. **架构相关 kernel。** FA4 prompt attention、oxide attention 与 recurrent prefill、FP16 FA4 等按架构开放（见 `launch/attention_mma/catalog.rs` 等），其他架构回退通用路径；确认回退正确并记录需要补充的制品。NVFP4 W4A4 依赖 FP4 tensor core。
 3. **冷启动调优。** 用隔离的缓存（开发诊断可设 `INFER_CUDA_TUNING_TABLE=<新文件>`）零参数启动一次，确认每个形状都是 `measured`。
 4. **正确性。** `make test-cuda-hosted`；相关的 ignored GPU 测试先 `cargo test --no-run` 编出二进制，再用 `tools/bench/safe-run.sh --memory-gib 24 <二进制> <过滤> --ignored` 单独运行。
 5. **性能基线。** `tools/bench/fixed-work-serving.py` 分别跑零参数默认与跨引擎对齐的配置，BAAB 交替；用 `--profile` 跑一次，再用 `tools/bench/graph-profile-summary.py` 得到每张图、每类算子的 GPU 时间。

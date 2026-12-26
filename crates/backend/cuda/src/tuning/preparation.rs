@@ -3,36 +3,12 @@
 //! Platform differences stay here: callers name their invocation in opaque bytes and never see
 //! how this backend identifies a driver or device.
 use crate::device::CudaDevice;
+use crate::device::driver::driver_identity;
 use std::fs::{read_to_string, rename, write};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::id;
-
-/// Build line of the kernel driver. Where it is unavailable, tuning decisions stay in the
-/// process instead of persisting without a driver identity.
-#[cfg(target_os = "linux")]
-pub(crate) fn driver_build() -> Option<String> {
-    read_to_string("/proc/driver/nvidia/version")
-        .ok()?
-        .lines()
-        .find(|line| line.starts_with("NVRM version:"))
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn driver_build() -> Option<String> {
-    None
-}
-
-/// Driver version and build; `None` when the driver cannot be named, so nothing is reused. Kernel
-/// identities carry their device in their own key, so the driver alone scopes them.
-pub(crate) fn driver_identity() -> Option<Vec<u8>> {
-    let version = CudaDevice::driver_version().ok()?;
-    Some(format!("{version}:{}", driver_build()?).into_bytes())
-}
 
 /// Hardware of device `ordinal` and the driver identity.
 pub(super) fn device_identity(ordinal: usize) -> Option<Vec<u8>> {

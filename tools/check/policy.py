@@ -852,7 +852,7 @@ PAIRED_TIMING_ROOT = "crates/backend/cuda/src"
 # Production files that may open a paired timing window, with the reason.
 PAIRED_TIMING_OWNERS = {
     # The one frame every tuner and qualification measures through.
-    "crates/backend/cuda/src/tuning/measure.rs": "shared paired graph frame",
+    "crates/backend/cuda/src/device/paired_timing.rs": "shared paired graph frame",
     # A diagnostic launch-path baseline: it times closures that allocate and submit, not
     # captured graphs, and no selection reads it.
     "crates/backend/cuda/src/benchmark.rs": "diagnostic launch-path baseline",
@@ -863,7 +863,7 @@ def check_paired_timing(root=ROOT, owners=None):
     """Every CUDA tuning decision is timed by one frame, so its records compare like with like.
 
     Arm order, warmup and rep windows, L2 state, sample validity and the median are fixed in
-    `tuning/measure.rs`; a family that opened its own paired window would store samples whose
+    `device/paired_timing.rs`; a family that opened its own paired window would store samples whose
     meaning silently differs. Tests may time what they like.
     """
     owners = PAIRED_TIMING_OWNERS if owners is None else owners

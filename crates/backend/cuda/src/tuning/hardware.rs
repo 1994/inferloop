@@ -2,8 +2,9 @@
 //!
 //! Derives hardware-first precision preference, native FP8/NVFP4 fast-path readiness, and
 //! family compatibility directly from the kernel compatibility registry without per-GPU branches.
-use super::preparation::driver_build;
-use crate::device::{CudaDevice, DeviceProfile, device_error, vendor_availability};
+use crate::device::driver::driver_build;
+use crate::device::{CudaDevice, DeviceProfile, device_error};
+use crate::launch::capability::vendor_availability;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::target::{Arch, HardwareSupport};
 use infer_ir::{KernelCompatibilityEntry, KernelTierStatus, VendorLibAvailability};

@@ -1,14 +1,13 @@
 //! `FlashInfer` FA2 Tensor-Core prefill numerical profile and hardware candidates.
 use super::Arithmetic;
-use crate::resident::ProgramWeights;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::Arch;
 use infer_cuda_kernels::contract::catalog::{
     ATTENTION_PREFILL_CUTLASS_FMHA_SM90A, ATTENTION_PREFILL_FA3_BF16,
     ATTENTION_PREFILL_FLASHINFER_BF16,
 };
+use infer_ir::DType;
 use infer_ir::kernel_catalog::{AttentionGeometry, ScratchShape};
-use infer_ir::{DType, DataflowGraph, TensorOp};
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroUsize;
 
@@ -213,33 +212,4 @@ pub fn workspace_bytes_for(
 
 fn overflow() -> Error {
     Error::invalid("MMA attention workspace size overflow")
-}
-
-/// Maximum `(query_heads * dim, kv_heads * dim)` across eligible dense attention nodes in `graph`.
-#[must_use]
-pub fn max_eligible_widths(
-    architecture: &str,
-    graph: &DataflowGraph,
-    weights: &ProgramWeights,
-    draft: bool,
-    lanes: usize,
-) -> Option<(usize, usize)> {
-    let mut max_q = 0usize;
-    let mut max_kv = 0usize;
-    for node in &graph.nodes {
-        if !super::node_eligible(architecture, node, weights, draft, lanes) {
-            continue;
-        }
-        if let TensorOp::Attention {
-            query_heads,
-            kv_heads,
-            head_dim,
-            ..
-        } = node.op
-        {
-            max_q = max_q.max(query_heads * head_dim);
-            max_kv = max_kv.max(kv_heads * head_dim);
-        }
-    }
-    (max_q > 0 && max_kv > 0).then_some((max_q, max_kv))
 }

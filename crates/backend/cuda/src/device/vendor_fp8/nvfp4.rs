@@ -9,7 +9,6 @@ use super::{
     status,
 };
 use crate::constants::NVFP4_GROUP_SIZE;
-use crate::mlp::ProjectionWeight;
 use infer_core::{Error, ErrorCode, Result};
 use infer_cuda_kernels::contract::{
     Bf16, Buffer, Foreign, Fp4Pair, Fp4ScalePlan, Fp8, Kernels, Owner, Recording,
@@ -75,9 +74,18 @@ impl<'a> Product<'a> {
     }
 }
 
+/// An NVFP4 weight as its checkpoint stores it.
+#[derive(Clone, Copy)]
+pub struct Weight<'a> {
+    pub codes: Buffer<'a, Fp4Pair>,
+    pub scales: Buffer<'a, Fp8>,
+    /// Global scale the codes were quantized with.
+    pub global: f32,
+}
+
 /// `product[m, n] = input[m, k] x weight[n, k]^T` over FP4 codes and block scales.
 pub struct Gemm<'a> {
-    pub weight: &'a ProjectionWeight,
+    pub weight: Weight<'a>,
     /// Global scale the activation codes were quantized with.
     pub scale: f32,
     pub codes: Buffer<'a, Fp4Pair>,
@@ -176,13 +184,11 @@ impl Support {
         let (Some(context), Some(Some(prepared))) = (&self.context, self.plans.get(&key)) else {
             return Ok(false);
         };
-        let ProjectionWeight::Fp4(weight, weight_scales, global) = gemm.weight else {
-            return Err(error("FP4 projection weight"));
-        };
-        let (weight, weight_scales) = (
-            weight.allocation().operand(),
-            weight_scales.allocation().operand(),
-        );
+        let Weight {
+            codes: weight,
+            scales: weight_scales,
+            global,
+        } = gemm.weight;
         let half = k / CODES_PER_BYTE;
         let _ = gemm.codes.require("FP4 activation codes", m * half)?;
         let _ = weight.require("FP4 weight codes", n * half)?;

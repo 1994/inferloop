@@ -1,5 +1,5 @@
-use crate::resident::attention_mma::Arithmetic;
-use crate::resident::attention_mma::catalog::*;
+use crate::launch::attention_mma::Arithmetic;
+use crate::launch::attention_mma::catalog::*;
 use infer_core::Result;
 #[test]
 fn hardware_candidates_cover_sm80_plus_architectures() {

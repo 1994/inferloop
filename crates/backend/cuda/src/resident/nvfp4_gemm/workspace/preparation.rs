@@ -12,8 +12,8 @@ use crate::resident::batch_projection::pool_vendor_extents;
 use crate::resident::projection_lowering::single_lane;
 use crate::resident::{ProgramWeights, prefill_projection::MlpPlan};
 use crate::strategy::LinearTiling;
+use crate::strategy::projection::vendor_dense;
 use crate::tuning::pool_dense;
-use crate::tuning::prefill::vendor_dense;
 use crate::tuning::{
     fp8_gemm::{self, library_choice, probe_inputs::Scope as ProbeInputsScope, select},
     projection_budget::{ProjectionKind, ProjectionShape},

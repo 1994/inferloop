@@ -1,4 +1,5 @@
 //! Provider-specific source names are resolved at load time, outside device execution.
+use crate::stored_weights::floats;
 use infer_core::{Error, Result};
 use infer_ir::TensorOp;
 use infer_models::QuantizedPackage;
@@ -33,7 +34,7 @@ pub fn load(package: &mut QuantizedPackage) -> Result<BTreeMap<infer_core::Tenso
         ];
         let mut scales = [0.0; 2];
         for (i, source) in sources.iter().enumerate() {
-            let values = super::floats(package, source)?;
+            let values = floats(package, source)?;
             if values.len() != 1 || !values[0].is_finite() || values[0] <= 0.0 {
                 return Err(Error::invalid("invalid static KV scale"));
             }

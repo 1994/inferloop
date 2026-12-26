@@ -21,8 +21,8 @@ use crate::tuning::tiles::{
     feasible_row_tiles, rank_tiles_for_hardware,
 };
 use crate::{
-    device::vendor_fp8::Gemm,
-    device::{CudaDevice, device_error, vendor_fp8},
+    device::vendor_fp8::{self, Gemm},
+    device::{CudaDevice, device_error},
     mlp::{Matrix, ProjectionWeight},
 };
 use infer_core::{Error, Result};

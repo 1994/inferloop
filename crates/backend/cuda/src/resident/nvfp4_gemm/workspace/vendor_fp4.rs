@@ -5,7 +5,7 @@ use crate::buffers::RowMajor;
 use crate::device::CudaDevice;
 use crate::device::vendor_fp8::GEMM_RANK;
 use crate::device::vendor_fp8::nvfp4::{
-    Gemm, PRODUCT_ALIGNMENT, Product, ProductType, tiled_bytes,
+    Gemm, PRODUCT_ALIGNMENT, Product, ProductType, Weight, tiled_bytes,
 };
 use crate::kernel_source::runtime::{Allocation, bf16, f8e4m3fn};
 use crate::mlp::ProjectionWeight;
@@ -31,6 +31,18 @@ pub struct MlpExtents {
 pub struct MlpScales {
     pub input: f32,
     pub down: f32,
+}
+
+/// The operands the library reads of an NVFP4 projection weight.
+fn library_weight(weight: &ProjectionWeight) -> Result<Weight<'_>> {
+    let ProjectionWeight::Fp4(codes, scales, global) = weight else {
+        return Err(error("FP4 projection weight"));
+    };
+    Ok(Weight {
+        codes: codes.allocation().operand(),
+        scales: scales.allocation().operand(),
+        global: *global,
+    })
 }
 
 /// Bytes of the scale tiles a workspace holds for graphs of at most `rows` rows.
@@ -225,7 +237,7 @@ impl Workspace {
         };
         let (codes, scales) = (codes.operand(), scales.operand());
         let gemm = Gemm {
-            weight,
+            weight: library_weight(weight)?,
             scale,
             codes,
             scales,
@@ -274,7 +286,7 @@ impl Workspace {
         let recorded = self.vendor_fp4.record(
             scope,
             &Gemm {
-                weight,
+                weight: library_weight(weight)?,
                 scale,
                 codes: codes.operand(),
                 scales: scales.operand(),

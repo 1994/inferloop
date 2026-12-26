@@ -5,9 +5,8 @@ pub mod catalog;
 pub mod f16;
 pub mod hopper;
 pub mod ragged;
-mod workspace;
+mod scratch;
 use super::attention_oxide::{Geometry, owners};
-use super::capture;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::{
@@ -27,10 +26,6 @@ use infer_ir::DType;
 use infer_ir::NVFP4_KV_BLOCK;
 use infer_ir::kernel_catalog::KernelCell;
 use std::sync::Arc;
-#[cfg(test)]
-#[cfg(feature = "cuda-tile")]
-pub use workspace::eligible_with_role;
-pub use workspace::{Workspace, eligible, node_eligible};
 
 const THREADS: u32 = 256;
 const RESIDENT_BLOCKS_PER_SM: u32 = 8;
@@ -137,7 +132,7 @@ pub struct Support {
     ragged: Option<ragged::RaggedKernels>,
     /// Page `i` maps to page `i`: the table of NVFP4 caches staged at logical positions.
     staged_pages: Option<Allocation<i32>>,
-    scratch: workspace::Scratch,
+    scratch: scratch::Scratch,
     stream: usize,
     grid: u32,
     capacity: usize,
@@ -151,7 +146,7 @@ pub struct Support {
 const NVFP4_STAGE_DIVISOR: f32 = 8.0;
 
 fn rejected() -> Error {
-    capture::error("selected MMA cannot record these operands")
+    device_error("selected MMA cannot record these operands")
 }
 
 impl Support {
@@ -249,9 +244,7 @@ impl Support {
             hopper_cutlass,
             ragged,
             staged_pages,
-            scratch: workspace::Scratch::new(
-                device, capacity, lanes, q_width, kv_width, arithmetic,
-            )?,
+            scratch: scratch::Scratch::new(device, capacity, lanes, q_width, kv_width, arithmetic)?,
             stream: device.tile().stream_id(),
             grid: sms.saturating_mul(RESIDENT_BLOCKS_PER_SM).max(1),
             capacity,
@@ -371,12 +364,12 @@ impl Support {
 
     fn prefill_kernel(&self, dim: usize) -> Result<(&Arc<Function>, u32)> {
         let smem = catalog::shared_memory_bytes(dim)
-            .ok_or_else(|| capture::error("unsupported head dim"))?;
+            .ok_or_else(|| device_error("unsupported head dim"))?;
         let kernel = match dim {
             catalog::HEAD_DIM_64 => &self.prefill_d64,
             catalog::HEAD_DIM_128 => &self.prefill_d128,
             catalog::HEAD_DIM_256 => &self.prefill_d256,
-            _ => return Err(capture::error("unsupported head dim")),
+            _ => return Err(device_error("unsupported head dim")),
         };
         Ok((kernel, smem))
     }
@@ -388,7 +381,7 @@ impl Support {
         rows: usize,
         [q_ptr, k_ptr, v_ptr, _, used_ptr]: [u64; catalog::OPERANDS],
     ) -> Result<LaunchSpec> {
-        let u32_of = |value: usize| u32::try_from(value).map_err(capture::error);
+        let u32_of = |value: usize| u32::try_from(value).map_err(device_error);
         let [keys, values] = b.cache.buffers.addresses();
         let [key_scale, value_scale] = b.cache.scales;
         let (prepare_fn, has_scales) = match (self.arithmetic, b.cache.buffers) {
@@ -396,13 +389,13 @@ impl Support {
             (Arithmetic::Bf16, KvBuffers::F32 { .. }) => (
                 self.prepare_f32
                     .as_ref()
-                    .ok_or_else(|| capture::error("F32 cache preparation missing"))?,
+                    .ok_or_else(|| device_error("F32 cache preparation missing"))?,
                 false,
             ),
             (Arithmetic::Bf16, KvBuffers::Bf16 { .. }) => (
                 self.prepare_bf16
                     .as_ref()
-                    .ok_or_else(|| capture::error("BF16 cache preparation missing"))?,
+                    .ok_or_else(|| device_error("BF16 cache preparation missing"))?,
                 false,
             ),
             _ => return Err(rejected()),
@@ -435,12 +428,12 @@ impl Support {
 
     fn paged_prefill_kernel(paged: &PagedBf16Kernels, dim: usize) -> Result<(&Arc<Function>, u32)> {
         let smem = catalog::shared_memory_bytes(dim)
-            .ok_or_else(|| capture::error("unsupported head dim"))?;
+            .ok_or_else(|| device_error("unsupported head dim"))?;
         let kernel = match dim {
             catalog::HEAD_DIM_64 => &paged.prefill_d64,
             catalog::HEAD_DIM_128 => &paged.prefill_d128,
             catalog::HEAD_DIM_256 => &paged.prefill_d256,
-            _ => return Err(capture::error("unsupported head dim")),
+            _ => return Err(device_error("unsupported head dim")),
         };
         Ok((kernel, smem))
     }
@@ -455,8 +448,8 @@ impl Support {
         ([q_ptr, _, _, o_ptr, used_ptr], [k_addr, v_addr]): ([u64; catalog::OPERANDS], [u64; 2]),
     ) -> Result<(LaunchSpec, LaunchSpec)> {
         let (heads, kv_heads, dim, lanes, _capacity) = shape;
-        let u32_of = |value: usize| u32::try_from(value).map_err(capture::error);
-        let i32_of = |value: usize| i32::try_from(value).map_err(capture::error);
+        let u32_of = |value: usize| u32::try_from(value).map_err(device_error);
+        let i32_of = |value: usize| i32::try_from(value).map_err(device_error);
         let q_pairs = lanes * heads * (dim / 2);
         let prepare_grid = u32_of(q_pairs.div_ceil(THREADS as usize))?
             .min(self.grid)
@@ -510,11 +503,11 @@ impl Support {
         dim: usize,
     ) -> Result<(&Arc<Function>, u32, u32, u32)> {
         let (tile_q, warps_kv, smem) = catalog::fp8_paged_launch_params(dim)
-            .ok_or_else(|| capture::error("unsupported head dim"))?;
+            .ok_or_else(|| device_error("unsupported head dim"))?;
         let kernel = match dim {
             catalog::HEAD_DIM_128 => &paged.prefill_d128,
             catalog::HEAD_DIM_256 => &paged.prefill_d256,
-            _ => return Err(capture::error("unsupported head dim")),
+            _ => return Err(device_error("unsupported head dim")),
         };
         Ok((kernel, tile_q, warps_kv, smem))
     }
@@ -530,8 +523,8 @@ impl Support {
     ) -> Result<(LaunchSpec, LaunchSpec)> {
         let (heads, kv_heads, dim, lanes, _capacity) = shape;
         let [key_scale, _value_scale] = b.cache.scales;
-        let u32_of = |value: usize| u32::try_from(value).map_err(capture::error);
-        let i32_of = |value: usize| i32::try_from(value).map_err(capture::error);
+        let u32_of = |value: usize| u32::try_from(value).map_err(device_error);
+        let i32_of = |value: usize| i32::try_from(value).map_err(device_error);
         let q_pairs = lanes * heads * (dim / 2);
         let prepare_grid = u32_of(q_pairs.div_ceil(THREADS as usize))?
             .min(self.grid)
@@ -593,8 +586,8 @@ impl Support {
         let staged_pages = self.staged_pages.as_ref().ok_or_else(rejected)?;
         let [key_scale, _value_scale] = b.cache.scales;
         let [keys, values] = b.cache.buffers.addresses();
-        let u32_of = |value: usize| u32::try_from(value).map_err(capture::error);
-        let i32_of = |value: usize| i32::try_from(value).map_err(capture::error);
+        let u32_of = |value: usize| u32::try_from(value).map_err(device_error);
+        let i32_of = |value: usize| i32::try_from(value).map_err(device_error);
         let work = (lanes * heads * (dim / 2)).max(kv_heads * self.capacity * dim / NVFP4_KV_BLOCK);
         let prepare = LaunchSpec::grid_1d(
             Arc::clone(&paged.prepare_nvfp4),
@@ -659,8 +652,8 @@ impl Support {
     ) -> Result<(LaunchSpec, LaunchSpec)> {
         let (heads, kv_heads, dim, lanes, _capacity) = shape;
         let [q_ptr, k_ptr, v_ptr, o_ptr, used_ptr] = pointers;
-        let u32_of = |value: usize| u32::try_from(value).map_err(capture::error);
-        let i32_of = |value: usize| i32::try_from(value).map_err(capture::error);
+        let u32_of = |value: usize| u32::try_from(value).map_err(device_error);
+        let i32_of = |value: usize| i32::try_from(value).map_err(device_error);
         let prepare = self.build_prepare_launch(b, shape, rows, pointers)?;
         let (prefill_fn, smem_bytes) = self.prefill_kernel(dim)?;
         let group_size = u32_of(heads / kv_heads)?;
@@ -705,11 +698,11 @@ impl Support {
         let (heads, kv_heads, dim, lanes, _capacity) = shape;
         let rows = b.cache.rows().ok_or_else(rejected)?;
         let paged = self.paged_bf16.as_ref().ok_or_else(rejected)?;
-        let u32_of = |value: usize| u32::try_from(value).map_err(capture::error);
-        let i32_of = |value: usize| i32::try_from(value).map_err(capture::error);
+        let u32_of = |value: usize| u32::try_from(value).map_err(device_error);
+        let i32_of = |value: usize| i32::try_from(value).map_err(device_error);
         let [_, _, _, _, used_ptr] = self.scratch.pointers();
         let window_left = if window > 0 { window - 1 } else { -1 };
-        let sm_scale = 1.0f32 / f32::from(u16::try_from(dim).map_err(capture::error)?).sqrt();
+        let sm_scale = 1.0f32 / f32::from(u16::try_from(dim).map_err(device_error)?).sqrt();
         let prepare_used = LaunchSpec::grid_1d(
             Arc::clone(&paged.prepare_used),
             1,
@@ -788,7 +781,7 @@ impl Support {
         .chain(self.scratch.owners())
         .collect();
         LaunchSpec::record_sequence(vec![prepare_used, prefill, zero_inactive], recording, keep)
-            .map_err(capture::error)
+            .map_err(device_error)
     }
 
     fn build_finish_launch(
@@ -798,7 +791,7 @@ impl Support {
         o_ptr: u64,
         value_scale: Option<f32>,
     ) -> Result<LaunchSpec> {
-        let u32_of = |value: usize| u32::try_from(value).map_err(capture::error);
+        let u32_of = |value: usize| u32::try_from(value).map_err(device_error);
         let (finish_fn, finish_args) =
             if let (Some(vs), Some(paged)) = (value_scale, &self.paged_fp8) {
                 (
@@ -854,10 +847,10 @@ impl Support {
             o_ptr: b.output.address(),
             lse_ptr: self.scratch.lse_ptr(),
             used_ptr,
-            capacity: u32::try_from(rows).map_err(capture::error)?,
-            lanes: u32::try_from(lanes).map_err(capture::error)?,
-            heads: i32::try_from(heads).map_err(capture::error)?,
-            kv_heads: i32::try_from(kv_heads).map_err(capture::error)?,
+            capacity: u32::try_from(rows).map_err(device_error)?,
+            lanes: u32::try_from(lanes).map_err(device_error)?,
+            heads: i32::try_from(heads).map_err(device_error)?,
+            kv_heads: i32::try_from(kv_heads).map_err(device_error)?,
             window_left,
             sm_scale,
         };
@@ -924,10 +917,10 @@ impl Support {
             o_ptr: pointers[3],
             lse_ptr: self.scratch.lse_ptr(),
             used_ptr: pointers[4],
-            capacity: u32::try_from(capacity).map_err(capture::error)?,
-            lanes: u32::try_from(lanes).map_err(capture::error)?,
-            heads: i32::try_from(heads).map_err(capture::error)?,
-            kv_heads: i32::try_from(kv_heads).map_err(capture::error)?,
+            capacity: u32::try_from(capacity).map_err(device_error)?,
+            lanes: u32::try_from(lanes).map_err(device_error)?,
+            heads: i32::try_from(heads).map_err(device_error)?,
+            kv_heads: i32::try_from(kv_heads).map_err(device_error)?,
             window_left,
             sm_scale,
         };
@@ -953,7 +946,7 @@ impl Support {
         let pointers = self.scratch.pointers();
         let [_, _, _, o_ptr, _] = pointers;
         let window_left = if window > 0 { window - 1 } else { -1 };
-        let sm_scale = 1.0f32 / f32::from(u16::try_from(dim).map_err(capture::error)?).sqrt();
+        let sm_scale = 1.0f32 / f32::from(u16::try_from(dim).map_err(device_error)?).sqrt();
         let mut value_scale = None;
         let (prepare, mut prefill) = match (
             &self.paged_fp8,
@@ -1034,7 +1027,7 @@ impl Support {
                 .filter_map(|pages| pages.buffer().owner().cloned()),
         );
         LaunchSpec::record_sequence(vec![prepare, prefill, finish], recording, keep)
-            .map_err(capture::error)
+            .map_err(device_error)
     }
 }
 
