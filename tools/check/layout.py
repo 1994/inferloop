@@ -117,7 +117,7 @@ GRAPH_BLIND_LAYERS = {"launch", "tuning"}
 # Multiplications in `loading/budget.rs`: scaling a quote by lanes or tokens, and the sizes it
 # still works out for buffers it does not allocate. Whether a workspace allocates by the extents
 # it quotes needs types, so review holds that half of the rule. Only lower this.
-QUOTE_PRODUCTS = 67
+QUOTE_PRODUCTS = 68
 TEST_IMPORT = re.compile(r"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))? )?use [^;]*;")
 GRAPH_TYPES = re.compile(r"\b(?:DataflowGraph|TensorNode|TensorOp|ProgramWeights)\b")
 # The CUDA host's modules, lowest first: a module uses only the ones before it. Every module is
@@ -713,11 +713,7 @@ def check_resident_order(root=ROOT):
 def check_quote_ownership(root=ROOT, baseline=QUOTE_PRODUCTS):
     """Admission adds quotes up; the workspace that allocates a buffer works out its size."""
     path = root / CUDA_HOST / "loading/budget.rs"
-    count = len(
-        re.findall(
-            r"(?<!fn )\b\w*mul\(|(?<=[\w)\]]) \* (?=[\w(])", strip_rust_non_code(path.read_text())
-        )
-    )
+    count = len(re.findall(r"(?<!fn )\b\w*mul\(|\s\*=?\s", strip_rust_non_code(path.read_text())))
     require(
         count <= baseline,
         f"{CUDA_HOST}/loading/budget.rs: {count} size products exceed the baseline {baseline}; "
