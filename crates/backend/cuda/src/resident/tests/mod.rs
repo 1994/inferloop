@@ -66,6 +66,7 @@ mod slot_recurrent;
 mod slot_replay;
 #[cfg(feature = "cuda-tile")]
 mod slot_rope;
+mod slot_single_lane;
 #[cfg(feature = "cuda-tile")]
 mod slot_verify;
 #[cfg(feature = "cuda-tile")]

@@ -39,6 +39,12 @@ impl FusedNorm<'_> {
     pub(in crate::resident) const fn absorbed_node(&self) -> Option<usize> {
         self.absorbed
     }
+
+    /// The normalized rows, when the kernel leaves only their codes.
+    pub(in crate::resident) fn unwritten(&self, nodes: &[TensorNode]) -> Option<TensorId> {
+        let norm = nodes.get(self.next.checked_sub(1)?)?;
+        (!self.write_dense).then(|| norm.outputs[0])
+    }
 }
 
 fn match_norm_consumer<'a>(

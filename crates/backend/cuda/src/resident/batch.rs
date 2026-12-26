@@ -80,7 +80,7 @@ use infer_speculation::LaneDecision;
 use infer_spi::media::mrope::ROTARY_AXES;
 #[cfg(test)]
 pub use lanes_attention::recorded as lanes_attention_recorded;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::mem::take;
 use std::sync::Arc;
@@ -532,15 +532,22 @@ impl BatchBuilder<'_> {
 
     /// Record the fused run that opens at `index` over the pooled rows, as a flat capture when the
     /// pool holds one lane; return how many nodes it covered, zero unless `fusable`. Fused runs
-    /// neither take nor feed a quantized-activation role.
+    /// neither take nor feed a quantized-activation role, and none reads an `unwritten` row.
     fn record_slot_run(
         &mut self,
         scope: &Recording<'_>,
         arena: &mut ActivationArena,
         metadata: &Allocation<i32>,
         (quant_plan, index, fusable): (&nvfp4_gemm::QuantPairPlan, usize, bool),
+        unwritten: &BTreeSet<TensorId>,
     ) -> Result<usize> {
         if !fusable || quant_plan.role(index).is_some() || quant_plan.role(index + 1).is_some() {
+            return Ok(0);
+        }
+        if !unwritten.is_empty()
+            && FusedRun::at(self.graph, index)
+                .is_some_and(|run| run.inputs().iter().any(|id| unwritten.contains(id)))
+        {
             return Ok(0);
         }
         let mut no_fusion = None;
@@ -574,6 +581,7 @@ impl BatchBuilder<'_> {
         (mlp, index, node): (&MlpPlan, usize, &TensorNode),
         arena: &ActivationArena,
         profile: &mut Option<&mut profile::SlotProfile>,
+        unwritten: &mut BTreeSet<TensorId>,
     ) -> Result<(bool, Option<usize>)> {
         let Some(fused) =
             mlp.fused_norm((index, &self.graph.nodes), arena, self.weights, self.nvfp4)?
@@ -588,6 +596,7 @@ impl BatchBuilder<'_> {
                     .boundary(scope, second, &self.graph.nodes[second])?;
             }
         }
+        unwritten.extend(fused.unwritten(&self.graph.nodes));
         record_fused_norm(scope, fused, self.weights, self.nvfp4)?;
         Ok((true, fused.absorbed_node()))
     }
@@ -695,6 +704,7 @@ impl BatchBuilder<'_> {
             // Nodes before this index were recorded by a fused run that opened earlier.
             let mut covered = 0;
             let mut skip_through: Option<usize> = None;
+            let mut unwritten = mlp.unwritten(&self.graph.nodes);
             for (index, node) in self.graph.nodes.iter().enumerate() {
                 if skip_through.is_some_and(|until| index <= until)
                     || mlp.absorbs(index)
@@ -713,6 +723,7 @@ impl BatchBuilder<'_> {
                     (&mlp, index, node),
                     arena,
                     &mut active_profile,
+                    &mut unwritten,
                 )?;
                 if emitted {
                     skip_through = absorbed;
@@ -726,6 +737,7 @@ impl BatchBuilder<'_> {
                         arena,
                         metadata_owner,
                         (&quant_plan, index, fusable),
+                        &unwritten,
                     )?;
                 if covered > index {
                     continue;

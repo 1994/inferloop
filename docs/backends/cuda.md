@@ -81,6 +81,8 @@ host 只看到 `(family, contract)`；矩阵在构造期解析成 `Kernels`，�
 
 `ActivationDtype::resolve` 在加载期按图与权重一次选定激活 arena 的元素类型：所有投影权重都是稠密 BF16、且每个算子都有 BF16 形式时用 BF16，否则整张图用 F32。常量、循环状态与归一化权重不随它改变。
 
+合并核可以只产出量化编码而不写 F32 行，后面的投影直接读编码。槽位图录制时记下这些没有写出的行，读它们的合并核不会打开，投影改走读编码的路径。
+
 BF16 arena 里仍有一部分槽是 F32，由 `ActivationArena::wide_tensors` 从图推出，不按模型列举：
 
 - logits；

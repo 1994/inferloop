@@ -206,6 +206,14 @@ impl MlpPlan {
     pub(in crate::resident) fn absorbs(&self, index: usize) -> bool {
         self.absorbed.contains(&index)
     }
+
+    /// Outputs of the absorbed nodes, whose rows no kernel promises to write.
+    pub(in crate::resident) fn unwritten(&self, nodes: &[TensorNode]) -> BTreeSet<TensorId> {
+        let absorbed = self.absorbed.iter().filter_map(|&index| nodes.get(index));
+        absorbed
+            .flat_map(|node| node.outputs.iter().copied())
+            .collect()
+    }
 }
 
 /// Producing node and reading nodes of every tensor.
