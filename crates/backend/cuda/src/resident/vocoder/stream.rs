@@ -4,10 +4,10 @@ use super::weights::{
     ConvWeight, CudaVocoderConfig, CudaVocoderWeights, PreLayerWeights, TransConvWeight,
     VocoderTensorMap, load_weights,
 };
-use crate::device::cublaslt::gemm_bf16;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::{Allocation, Staging, bf16};
 use crate::kernel_source::vocoder::VocoderLaunchers;
+use crate::launch::cublaslt::gemm_bf16;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::buffer::{Bf16, Buffer};
 use std::mem::take;

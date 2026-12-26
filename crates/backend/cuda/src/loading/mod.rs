@@ -11,6 +11,7 @@ use crate::resident::readout::prompt_logits;
 use crate::resident::require_kernel_geometry;
 use head_padding::pad_package;
 mod concurrency;
+pub(crate) mod draft;
 pub(crate) mod grouped_int_tiled;
 pub use grouped_int_tiled::GroupedIntTiled;
 mod kv_policy;
@@ -27,12 +28,14 @@ use crate::constants::WIDE_PREFILL_LANES;
 use crate::device::DeviceProfile;
 
 use crate::device::image_preprocess::Capability as ImageCapability;
-use crate::device::{CudaImageProcessor as ImageProcessor, ImageBatch, cublaslt, vendor_fp8};
+use crate::device::{CudaImageProcessor as ImageProcessor, ImageBatch};
+use crate::launch::{cublaslt, vendor_fp8};
 use crate::mlp::ProjectionWeight;
 use crate::resident::ActivationDtype;
 use crate::resident::SharedPagedKv;
 use crate::resident::planning::dispatch_audit;
 use crate::resident::slot_batch::SlotPool;
+use crate::resident::tuning_demand::prompt_attention;
 use crate::tuning::attention::mma::prepare;
 use crate::tuning::encoder as encoder_tuning;
 use infer_cuda_kernels::contract::catalog::{
@@ -56,7 +59,7 @@ mod hosted_embedding;
 mod phase;
 mod ple;
 mod staging;
-use crate::executor::{LoadedBlockDraft, LoadedSelfDraft};
+use self::draft::{LoadedBlockDraft, LoadedSelfDraft};
 use crate::kernel_source::runtime::Allocation;
 use crate::resident::encoder::EncoderWeights;
 use crate::resident::planning::draft_quote::DraftQuote;
@@ -80,7 +83,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 /// Interleaved channels in a decoded RGB image.
 const IMAGE_CHANNELS: usize = 3;
-pub use weights::floats;
 
 /// Load-time execution policy; each request receives independent mutable device state.
 #[derive(Debug, Clone)]
@@ -719,12 +721,13 @@ impl LoadedModel {
             "encoder_tuning",
             "resolving hardware-optimal encoder kernel choices",
         );
-        let tuning = encoder_tuning::prepare(
+        let (plan, tuning) = encoder_tuning::prepare(
             &device,
-            &mut encoder,
+            encoder.tuning_shapes(),
             options.autotune,
             options.tuning_table.as_deref(),
         );
+        encoder.apply_kernel_plan(&plan);
         tuning_phase.finish();
         let encoder = Arc::new(encoder);
         let weights = bindings::empty_weights(&device, options);
@@ -879,9 +882,19 @@ impl LoadedModel {
 
     fn prepare_attention(&self) -> Result<()> {
         let phase = phase::Phase::start("attention_tuning", "preparing hardware attention choices");
-        prepare(&self.device, &self.graph, &self.weights)?;
+        prepare(
+            &self.device,
+            prompt_attention(&self.device, &self.graph, &self.weights)?,
+            self.weights.autotune,
+            &self.weights.resident_tuning,
+        );
         if let Some(draft) = &self.draft {
-            prepare(&self.device, &draft.graph, &draft.weights)?;
+            prepare(
+                &self.device,
+                prompt_attention(&self.device, &draft.graph, &draft.weights)?,
+                draft.weights.autotune,
+                &draft.weights.resident_tuning,
+            );
         }
         phase.finish();
         Ok(())

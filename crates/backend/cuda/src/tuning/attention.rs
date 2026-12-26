@@ -2,6 +2,7 @@
 mod capture;
 pub(crate) mod decode;
 pub mod exact;
+pub mod f16;
 pub mod mma;
 pub mod mma_f32;
 mod reference;
@@ -18,7 +19,7 @@ use super::search::{self, Protocol, Record};
 use crate::constants::PREFILL_LANES;
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::Graph;
-use crate::resident::attention_mma::catalog::Variant;
+use crate::launch::attention_mma::catalog::Variant;
 use capture::Captured;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::catalog::{

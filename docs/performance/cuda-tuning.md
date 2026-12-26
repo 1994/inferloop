@@ -38,7 +38,7 @@ GEMM 新搜索在每次模型加载共享约 30 秒软预算，attention、recur
 ## 28.3 新硬件检查表
 
 1. **编译** `cargo build --locked --release -p infer-cli --features cuda`。注意 `make check-rust` 会把 `target/release/infer` 重编为不带 CUDA 的版本。
-2. **架构相关 kernel。** FA4 prompt attention、oxide attention 与 recurrent prefill、FP16 FA4 等按架构开放（见 `resident/attention_mma/catalog.rs` 等），其他架构回退通用路径；确认回退正确并记录需要补充的制品。NVFP4 W4A4 依赖 FP4 tensor core。
+2. **架构相关 kernel。** FA4 prompt attention、oxide attention 与 recurrent prefill、FP16 FA4 等按架构开放（见 `launch/attention_mma/catalog.rs` 等），其他架构回退通用路径；确认回退正确并记录需要补充的制品。NVFP4 W4A4 依赖 FP4 tensor core。
 3. **冷启动调优。** 用隔离的缓存（开发诊断可设 `INFER_CUDA_TUNING_TABLE=<新文件>`）零参数启动一次，确认每个形状都是 `measured`。
 4. **正确性。** `make test-cuda-hosted`；相关的 ignored GPU 测试先 `cargo test --no-run` 编出二进制，再用 `tools/bench/safe-run.sh --memory-gib 24 <二进制> <过滤> --ignored` 单独运行。
 5. **性能基线。** `tools/bench/fixed-work-serving.py` 分别跑零参数默认与跨引擎对齐的配置，BAAB 交替；用 `--profile` 跑一次，再用 `tools/bench/graph-profile-summary.py` 得到每张图、每类算子的 GPU 时间。

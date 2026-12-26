@@ -1,7 +1,7 @@
 use super::super::vector_combined::*;
 use crate::device::device_error;
-use crate::resident::attention_oxide::shared_identity;
-use crate::resident::attention_oxide::vector_identity;
+use crate::launch::attention_oxide::shared_identity;
+use crate::launch::attention_oxide::vector_identity;
 use crate::tuning::MIN_REPS;
 use crate::tuning::TilingTable;
 use crate::tuning::attention::SHA256_HEX_LEN;

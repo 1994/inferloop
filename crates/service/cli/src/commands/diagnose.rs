@@ -6,9 +6,9 @@ use super::diagnose_render::render_human_report;
 use crate::support::{configured_engine, example, results, run_to_idle, run_to_idle_with};
 use crate::{backend, support::print, support::write_json};
 #[cfg(cuda_backend)]
-use infer_backend_cuda::device::{
-    CudaDevice, cuda_compatibility_matrix, format_driver_version, vendor_library_probes,
-};
+use infer_backend_cuda::device::{CudaDevice, cuda_compatibility_matrix, format_driver_version};
+#[cfg(cuda_backend)]
+use infer_backend_cuda::launch::capability::vendor_library_probes;
 #[cfg(cuda_backend)]
 use infer_backend_cuda::tuning::{TilingTable, table_path_from};
 #[cfg(all(metal_backend, not(cuda_backend)))]

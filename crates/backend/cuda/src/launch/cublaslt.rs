@@ -8,17 +8,17 @@
 //! Layouts follow the row-major to column-major mapping a projection needs:
 //! `out[m, n] = activations[m, k] * weights[n, k]^T`, so `A` is the activation with `OP_T`
 //! (`lda = k`), `B` is the weight with `OP_N` (`ldb = k`), and `C` is the output with `ldc = m`.
-use super::toolkit_paths::{LibraryProbeStatus, open_toolkit_library};
 use super::vendor_fp8;
 use super::vendor_fp8::dense_bf16::Choices;
 use crate::buffers::buffer as tensor_buffer;
 use crate::device::CudaDevice;
 use crate::device::device_error;
+use crate::device::toolkit_paths::{LibraryProbeStatus, open_toolkit_library};
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::bf16;
 use crate::kernel_source::runtime::{DType, Element};
+use crate::launch::projection_policy::vendor_dense;
 use crate::mlp::Matrix;
-use crate::tuning::prefill::vendor_dense;
 use infer_core::Result;
 use infer_core::{Error, ErrorCode};
 use infer_cuda_kernels::contract::{
@@ -477,8 +477,8 @@ impl Support {
         self.context.is_some()
     }
 
-    /// The context this support launches through, which a recorded op also needs. `None` when
-    /// delegation is off, so callers check [`Self::is_enabled`] or handle the absence.
+    /// The context this support launches through; `None` when delegation is off.
+    #[cfg(all(test, feature = "cuda-tile"))]
     #[must_use]
     pub const fn context(&self) -> Option<&Arc<Context>> {
         self.context.as_ref()

@@ -1,8 +1,9 @@
 use super::super::engine::{FamilyMemo, ResolutionSource, TunableFamily, TuningEngine};
 use super::super::hardware::HardwareContext;
-use super::super::measure::{MIN_REPS, MeasurementOrder, paired_times};
+use super::super::measure::{MIN_REPS, MeasurementOrder};
 use super::super::search::{Evidence, Record, Trial};
 use super::super::store::{SCHEMA_VERSION, TilingTable, TuningStore, update_table};
+use crate::device::paired_timing::paired_times;
 use crate::device::{DeviceProfile, device_error};
 use infer_core::Result;
 use infer_cuda_kernels::contract::target::{Arch, CUDA_12_8};

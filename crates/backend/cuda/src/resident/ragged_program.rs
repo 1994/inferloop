@@ -5,8 +5,6 @@
 //! ragged paged attention, ragged 4-tap convolution, and ragged gated delta kernels.
 use super::arena::{ActivationArena, ActivationDtype};
 use super::attention_decode;
-use super::attention_mma::ragged::{RaggedBf16Buffers, RaggedBuffers, RaggedDescriptor};
-use super::attention_mma::{Arithmetic, Support, catalog};
 use super::batch::{self, Dispatch32, States};
 use super::batch_projection;
 use super::capture::{Capture, CaptureMode, error};
@@ -16,23 +14,25 @@ use super::nvfp4_gemm::{self, QuantPairPlan, scale_tile_bytes};
 use super::planning::prompt_scratch::Partials;
 use super::prefill_projection::{self, DensePlan, MlpPlan, record_fused_norm};
 use super::program::{ActivationQuantization, ProgramWeights};
-use super::ragged_batch::{
-    INACTIVE_READOUT_ROW, INACTIVE_ROLE_CODE, INACTIVE_SLOT_ID, INACTIVE_STATE_POSITION,
-    INACTIVE_TOKEN_ID, PackedRaggedBuffers, RAGGED_BATCH_INFO_STRIDE, RAGGED_BUCKETS,
-    RAGGED_HEADER_NUM_SEGMENTS, RAGGED_HEADER_TOTAL_CTAS, RAGGED_HEADER_TOTAL_TOKENS,
-    RAGGED_HEADER_WORDS, RAGGED_META_POSITION_OFFSET, RAGGED_META_STRIDE, RaggedGeometry,
-};
 use super::readout::exact_lm_head::{ExactLmHeadIndex, ExactLmHeadScratch, matches_hidden_lm_head};
-use super::readout::greedy::Greedy;
 use crate::buffers::{RowMajor, buffer};
 use crate::constants::{
     AUX_KERNEL_TILE, CONV_KERNEL_SIZE, F32_BYTES, KV_BLOCK_TOKENS, MAX_POOL_SLOTS, MIB,
 };
 #[cfg(test)]
 use crate::device::asynchronous::block_on;
-use crate::device::cublaslt::Support as CublasSupport;
 use crate::device::{CudaDevice, PinnedUpload, ReadbackSource, Readbacks, device_error};
 use crate::kernel_source::runtime::{Allocation, Graph};
+use crate::launch::attention_mma::ragged::{RaggedBf16Buffers, RaggedBuffers, RaggedDescriptor};
+use crate::launch::attention_mma::{Arithmetic, Support, catalog};
+use crate::launch::cublaslt::Support as CublasSupport;
+use crate::launch::greedy::Greedy;
+use crate::launch::ragged_batch::{
+    INACTIVE_READOUT_ROW, INACTIVE_ROLE_CODE, INACTIVE_SLOT_ID, INACTIVE_STATE_POSITION,
+    INACTIVE_TOKEN_ID, PackedRaggedBuffers, RAGGED_BATCH_INFO_STRIDE, RAGGED_BUCKETS,
+    RAGGED_HEADER_NUM_SEGMENTS, RAGGED_HEADER_TOTAL_CTAS, RAGGED_HEADER_TOTAL_TOKENS,
+    RAGGED_HEADER_WORDS, RAGGED_META_POSITION_OFFSET, RAGGED_META_STRIDE, RaggedGeometry,
+};
 use crate::mlp::ProjectionWeight;
 use crate::tuning::greedy::select as select_greedy_tile;
 use infer_core::{Error, Result};

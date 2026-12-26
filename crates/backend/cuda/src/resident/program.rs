@@ -3,10 +3,11 @@ use super::{ActivationArena, ActivationDtype};
 use crate::RecurrentProfile;
 use crate::device::ReadbackSource;
 use crate::device::asynchronous::block_on;
-use crate::device::cublaslt::Support;
 use crate::device::{PinnedUpload, Readbacks};
 use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::runtime::Graph;
+use crate::launch::cublaslt::Support;
+use crate::resident::tuning_demand::gated_norms;
 use crate::tuning::gated_norm::prepare;
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use greedy::ProgramReadouts;
@@ -1034,7 +1035,12 @@ impl DeviceProgram {
             let max_prompt = geometry.prompts.into_iter().max().unwrap_or(0);
             attention.prepare_mma(device, graph, weights, reach, max_prompt)?;
             attention.prepare_sparse(device, graph, max_prompt.max(1))?;
-            prepare(device, graph, weights, &geometry.prompt_widths());
+            prepare(
+                device,
+                gated_norms(graph, &geometry.prompt_widths()),
+                weights.autotune,
+                &weights.resident_tuning,
+            );
             let mut delegated = Support::new(device);
             let nvfp4 = nvfp4_gemm::Workspace::program(
                 device,

@@ -13,18 +13,12 @@ pub const RAGGED_HEADER_WORDS: usize = 4;
 pub const RAGGED_META_STRIDE: usize = 4;
 /// Words per segment in [`PackedRaggedBuffers::batch_info`]: `[q_start, q_len, kv_len, slot_id]`.
 pub const RAGGED_BATCH_INFO_STRIDE: usize = 4;
-/// Index offset of the slot ID field inside each [`RAGGED_META_STRIDE`] row metadata entry.
-pub const RAGGED_META_SLOT_OFFSET: usize = 1;
 /// Index offset of the state position field inside each [`RAGGED_META_STRIDE`] row metadata entry.
 pub const RAGGED_META_POSITION_OFFSET: usize = 2;
-/// Index offset of the role field inside each [`RAGGED_META_STRIDE`] row metadata entry.
-pub const RAGGED_META_ROLE_OFFSET: usize = 3;
 /// Header word index for the total scheduled `FlashInfer` CTA count.
 pub const RAGGED_HEADER_TOTAL_CTAS: usize = 0;
 /// Header word index for the active segment count.
 pub const RAGGED_HEADER_NUM_SEGMENTS: usize = 1;
-/// Header word index for the maximum KV sequence length across active segments.
-pub const RAGGED_HEADER_MAX_KV_LEN: usize = 2;
 /// Header word index for the total active query token count.
 pub const RAGGED_HEADER_TOTAL_TOKENS: usize = 3;
 /// Sentinel stored in unused readout index slots.
@@ -46,6 +40,10 @@ pub enum SegmentRole {
     /// Single-token steady-state decode.
     Decode,
     /// Speculative draft verification tokens.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "verification runs in its own graphs")
+    )]
     Verify,
 }
 
@@ -164,18 +162,6 @@ impl PackedRaggedBuffers {
         self.kv_tile_indices.clear();
         self.header = [0; RAGGED_HEADER_WORDS];
     }
-}
-
-/// Select the smallest bucket in [`RAGGED_BUCKETS`] that fits `total_tokens`.
-#[must_use]
-pub fn select_bucket(total_tokens: usize) -> Option<usize> {
-    if total_tokens == 0 {
-        return None;
-    }
-    RAGGED_BUCKETS
-        .iter()
-        .copied()
-        .find(|&bucket| bucket >= total_tokens)
 }
 
 fn to_i32(value: usize, label: &str) -> Result<i32> {

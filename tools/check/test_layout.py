@@ -16,6 +16,7 @@ from layout import (
     check_fusion_matchers,
     check_host_architecture_names,
     check_kernel_catalog_declarations,
+    check_launcher_blindness,
     check_model_name_ratchet,
     check_ownership,
     check_single_public_paths,
@@ -139,7 +140,7 @@ class HostBoundaryTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "ask contract::target::Arch"):
             check_host_architecture_names(root)
         catalog = self.tree("// sm_120 in a comment")
-        directory = catalog / CUDA_HOST / "resident/attention_mma"
+        directory = catalog / CUDA_HOST / "launch/attention_mma"
         directory.mkdir(parents=True)
         (directory / "catalog.rs").write_text('"sm_120" => &[Self::Sm120],')
         check_host_architecture_names(catalog)
@@ -319,18 +320,17 @@ class BackflowRatchetTests(unittest.TestCase):
                 {"crates/backend/x/src": 0, "crates/engine/y/src": 1, "crates/backend/z/src": 0},
             )
 
-    def test_a_cuda_layer_may_not_gain_an_upward_use(self):
+    def test_a_cuda_module_uses_only_the_modules_below_it(self):
         direct = "use crate::executor::Owner;\n"
         grouped = "use crate::{\n    device::{Device, error},\n    executor::Owner,\n};\n"
         parent = "use super::super::executor::Owner;\n"
         for text in (direct, grouped, parent):
             root = self.tree({f"{CUDA_HOST}/resident/x.rs": text})
-            with self.subTest(text):
-                check_cuda_layering(root, {"resident -> executor": 1})
-                with self.assertRaisesRegex(SystemExit, "use a higher layer"):
-                    check_cuda_layering(root, {})
-                with self.assertRaisesRegex(SystemExit, "fell to 1"):
-                    check_cuda_layering(root, {"resident -> executor": 2})
+            with (
+                self.subTest(text),
+                self.assertRaisesRegex(SystemExit, "resident/x.rs -> executor"),
+            ):
+                check_cuda_layering(root)
         downward = self.tree(
             {
                 f"{CUDA_HOST}/mlp/x.rs": "use crate::{device::executor, buffers};\n",
@@ -339,9 +339,15 @@ class BackflowRatchetTests(unittest.TestCase):
                 f"{CUDA_HOST}/resident/doc.rs": "/// See crate::executor.\n",
             }
         )
-        check_cuda_layering(downward, {})
+        check_cuda_layering(downward)
         with self.assertRaisesRegex(SystemExit, "no place in CUDA_LAYERS"):
-            check_cuda_layering(self.tree({f"{CUDA_HOST}/extra.rs": ""}), {})
+            check_cuda_layering(self.tree({f"{CUDA_HOST}/extra.rs": ""}))
+
+    def test_a_launcher_may_not_read_a_model_graph(self):
+        launcher = f"{CUDA_HOST}/launch/x.rs"
+        check_launcher_blindness(self.tree({launcher: "fn record(rows: usize) {}\n"}))
+        with self.assertRaisesRegex(SystemExit, "read a model graph"):
+            check_launcher_blindness(self.tree({launcher: "fn fits(g: &DataflowGraph) {}\n"}))
 
     def test_the_layout_chapter_lists_exactly_the_workspace_crates(self):
         manifest = '[workspace]\nmembers = ["crates/a/x", "crates/a/y", "tools/z"]\n'

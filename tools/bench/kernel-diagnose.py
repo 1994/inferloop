@@ -304,11 +304,11 @@ FALLBACK_POINTERS = {
         "Ensure ExpertLinear inputs are non-constant and expert storage supports batched dispatch.",
     ),
     "cublas_unavailable": (
-        "crates/backend/cuda/src/device/cublaslt.rs::open_library",
+        "crates/backend/cuda/src/launch/cublaslt.rs::open_library",
         "Check libcublas.so.{13,12} availability and LD_LIBRARY_PATH on the target GPU host.",
     ),
     "cublaslt_unavailable": (
-        "crates/backend/cuda/src/device/vendor_fp8.rs::load",
+        "crates/backend/cuda/src/launch/vendor_fp8.rs::load",
         "Check libcublasLt.so.{13,12} availability and LD_LIBRARY_PATH on the target GPU host.",
     ),
     "canonical_attention_profile": (
@@ -317,11 +317,11 @@ FALLBACK_POINTERS = {
         "Verify fast_supported() and CLI attention profile selection did not degrade to canonical.",
     ),
     "attention_node_missing_states": (
-        "crates/backend/cuda/src/resident/attention_mma/workspace.rs::node_eligible",
+        "crates/backend/cuda/src/resident/launch_eligibility.rs::node_eligible",
         "Inspect why attention node lacks KV states or lift node.states restriction.",
     ),
     "attention_geometry_or_arch_unsupported": (
-        "crates/backend/cuda/src/resident/attention_mma/catalog.rs::supported",
+        "crates/backend/cuda/src/launch/attention_mma/catalog.rs::supported",
         "Check head_dim (64/128/256), lane multiple (64), and FlashInfer prefill arch gate.",
     ),
     "missing_fp8_activation_quant": (
@@ -953,7 +953,7 @@ def classify_hotspot(
             "class": "BINDING_FALLBACK",
             "severity": "P0",
             "reasons": [f"missing_vendor_library:{','.join(missing_libs)}"],
-            "source_pointer": "crates/backend/cuda/src/device/{cublaslt,vendor_fp8}.rs",
+            "source_pointer": "crates/backend/cuda/src/launch/{cublaslt,vendor_fp8}.rs",
             "action": f"Load missing vendor libraries ({libs_str}) to restore Tensor Core GEMMs.",
             "repro_5090": _repro_command(op_name, "fp8-channel", arch),
         }

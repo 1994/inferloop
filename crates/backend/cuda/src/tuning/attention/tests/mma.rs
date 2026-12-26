@@ -1,5 +1,6 @@
 use super::super::mma::*;
 use crate::device::device_error;
+use crate::launch::attention_mma::f16;
 use crate::tuning::MIN_REPS;
 use crate::tuning::attention::SCHEMA as ATTENTION_SCHEMA;
 use crate::tuning::attention::{
@@ -10,13 +11,12 @@ use crate::tuning::qualify::Times;
 use crate::tuning::scope::DeviceScope;
 use crate::{
     device::CudaDevice,
-    resident::attention_mma::{
+    launch::attention_mma::{
         self,
         catalog::{self, Variant},
     },
     tuning::resident_gemm::ResidentTuningSession,
 };
-use attention_mma::f16;
 use infer_core::{Error, Result};
 fn entry_for(architecture: &str, dim: usize) -> Entry {
     let shape = Shape {

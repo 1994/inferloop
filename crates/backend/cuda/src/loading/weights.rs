@@ -3,7 +3,6 @@ use super::head_padding::Pad;
 use super::staging::{WeightStager, drain_on_err, visit_source_bytes};
 use crate::constants::DEFAULT_TILE_COLUMNS;
 use crate::constants::DEFAULT_TILE_ROWS;
-use crate::constants::F32_BYTES;
 use crate::constants::FP8_BLOCK_COLUMNS;
 use crate::constants::FP8_BLOCK_SCALE_K_ALIGN;
 use crate::constants::GIB;
@@ -11,6 +10,7 @@ use crate::kernel_source::runtime::bf16;
 use crate::kernel_source::runtime::{f4e2m1fnx2, f8e4m3fn};
 use crate::mlp::{Matrix, ProjectionWeight};
 use crate::nvfp4::to_bf16;
+use crate::stored_weights::{STAGING, floats};
 use crate::{device::CudaDevice, strategy::LinearTiling};
 use infer_core::{Error, Fault, Result};
 use infer_cuda_kernels::contract::GROUPED_INT_TILE_ROWS;
@@ -18,14 +18,11 @@ use infer_ir::DType;
 use infer_ir::GROUPED_INT_SPAN;
 use infer_models::{
     DeviceWeight, QuantizedPackage, TensorDtype, WeightEncoding, WeightSource, WeightView,
-    convert_float_bytes, validate_float_bytes,
+    validate_float_bytes,
 };
 
 pub(super) mod nvfp4_blocks;
 
-/// Host-copy limit for one weight that must be materialized on the host (gathered or GGUF views,
-/// float conversion). Contiguous tensors streamed from the file mapping are not bounded by it.
-pub(super) const STAGING: u64 = 2 * 1024 * 1024 * 1024;
 /// Decoded BF16 byte budget for one NVFP4 projection falling back to host decoding.
 const NVFP4_DECODE_BUDGET: usize = GIB;
 
@@ -42,30 +39,6 @@ const E4M3_SUBNORMAL_STEPS: f32 = 512.0;
 const F32_MANTISSA_BITS: u32 = 23;
 /// The f32 exponent bias less the E4M3 one (127 - 7), in E4M3 code units.
 const E4M3_REBIAS: u32 = (127 - 7) << 3;
-
-/// Read floating weights under a 2 GiB encoded staging limit.
-/// # Errors
-/// Rejects invalid storage, unsupported floating formats or failed reads.
-pub fn floats(package: &mut QuantizedPackage, source: &WeightSource) -> Result<Vec<f32>> {
-    let gathered = source
-        .view
-        .as_ref()
-        .filter(|view| view.gathered())
-        .map(|_| package.read(source, STAGING))
-        .transpose()?;
-    let bytes = if let Some(bytes) = &gathered {
-        bytes.as_slice()
-    } else {
-        package.read_view(source, STAGING)?
-    };
-    let converted = convert_float_bytes(bytes, source.dtype)?;
-    Ok(converted
-        .as_chunks::<{ F32_BYTES }>()
-        .0
-        .iter()
-        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-        .collect())
-}
 
 /// FP8 codes of one stored weight; a gathered view is copied out, a contiguous one is borrowed.
 fn codes(package: &mut QuantizedPackage, source: &WeightSource) -> Result<Vec<f8e4m3fn>> {

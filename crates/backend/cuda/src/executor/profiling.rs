@@ -2,18 +2,18 @@
 //! No token contents are recorded. These durations are not thread CPU time.
 use super::CudaExecutor;
 use crate::device::CudaDevice;
+use crate::device::active_timer::{
+    TimerBinding, bind_timer, record_idle_cause, sampling_active, transition,
+};
 use crate::device::device_timer::DeviceTimer;
 use crate::loading::PooledServingQuote;
 use infer_core::StateId;
-use infer_ir::{ExecutionInput, ExecutionTask, IdleCause, TimedPhase, TimedSegment};
+use infer_ir::{ExecutionInput, ExecutionTask, IdleCause, TimedPhase};
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::future::Future;
 use std::mem::take;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex};
 use std::{
     cell::RefCell,
     io::Write,
@@ -79,17 +79,8 @@ impl ExecutionPhase {
     }
 }
 
-/// The executor's device timer and the device whose stream it records on, bound per poll.
-#[derive(Clone)]
-pub(super) struct TimerBinding {
-    pub device: CudaDevice,
-    pub timer: Arc<Mutex<DeviceTimer>>,
-    pub sampling: Arc<AtomicBool>,
-}
-
 thread_local! {
     static PHASES: RefCell<Option<PhaseRecords>> = const { RefCell::new(None) };
-    static TIMER: RefCell<Option<TimerBinding>> = const { RefCell::new(None) };
     /// Previous allocatable byte count within one unpublished pool capture.
     static PREVIOUS_ALLOCATABLE: RefCell<Option<u64>> = const { RefCell::new(None) };
 }
@@ -105,7 +96,7 @@ impl PhaseScope {
     pub(super) fn bind(records: Option<PhaseRecords>, timer: Option<TimerBinding>) -> Self {
         Self {
             previous: PHASES.with(|slot| slot.replace(records)),
-            previous_timer: TIMER.with(|slot| slot.replace(timer)),
+            previous_timer: bind_timer(timer),
         }
     }
     pub(super) fn take_records(records: Option<PhaseRecords>) -> Vec<(&'static str, Duration)> {
@@ -124,46 +115,8 @@ impl PhaseScope {
 impl Drop for PhaseScope {
     fn drop(&mut self) {
         PHASES.with(|slot| slot.replace(self.previous.take()));
-        TIMER.with(|slot| slot.replace(self.previous_timer.take()));
+        bind_timer(self.previous_timer.take());
     }
-}
-
-/// Apply one transition to the bound timer. Timing is diagnostic: a failure is logged and the
-/// step continues unmeasured rather than failing the request.
-fn transition(change: impl FnOnce(&mut DeviceTimer, &CudaDevice) -> infer_core::Result<()>) {
-    TIMER.with(|slot| {
-        let Some(binding) = slot.borrow().clone() else {
-            return;
-        };
-        match binding.timer.lock() {
-            Ok(mut timer) => {
-                if let Err(error) = change(&mut timer, &binding.device) {
-                    tracing::warn!(target: "infer::profile", %error, "device phase timing skipped");
-                }
-            }
-            Err(error) => {
-                tracing::error!(target: "infer::profile", %error, "device timer poisoned");
-            }
-        }
-    });
-}
-
-/// Forward measured per-node graph segments to the active step timer when sampling.
-pub fn record_node_segments(segments: Vec<TimedSegment>) {
-    if segments.is_empty() {
-        return;
-    }
-    TIMER.with(|slot| {
-        let Some(binding) = slot.borrow().clone() else {
-            return;
-        };
-        match binding.timer.lock() {
-            Ok(mut timer) => timer.record_segments(segments),
-            Err(error) => {
-                tracing::error!(target: "infer::profile", %error, "device timer poisoned");
-            }
-        }
-    });
 }
 
 fn record(records: Option<PhaseRecords>, name: &'static str, started: Option<Instant>) {
@@ -176,31 +129,6 @@ fn record(records: Option<PhaseRecords>, name: &'static str, started: Option<Ins
         }
     }
 }
-fn record_idle_cause(cause: IdleCause, elapsed: Duration) {
-    TIMER.with(|slot| {
-        let Some(binding) = slot.borrow().clone() else {
-            return;
-        };
-        if !binding.sampling.load(Ordering::Relaxed) {
-            return;
-        }
-        match binding.timer.lock() {
-            Ok(mut timer) => timer.record_idle_cause(cause, elapsed),
-            Err(error) => {
-                tracing::error!(target: "infer::profile", %error, "device timer poisoned");
-            }
-        }
-    });
-}
-
-fn sampling_active() -> bool {
-    TIMER.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .is_some_and(|binding| binding.sampling.load(Ordering::Relaxed))
-    })
-}
-
 pub(super) fn idle_cause<T>(cause: IdleCause, body: impl FnOnce() -> T) -> T {
     let started = sampling_active().then(Instant::now);
     let result = body();

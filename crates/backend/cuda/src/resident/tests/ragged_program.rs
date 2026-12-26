@@ -5,13 +5,13 @@ use crate::device::CudaDevice;
 use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::kernel_source::runtime::{Allocation, bf16};
-use crate::mlp::{Matrix, ProjectionWeight};
-use crate::resident::arena::ActivationDtype;
-use crate::resident::narrow_kv::{KvLayout, NarrowCaches, NarrowElement, NarrowState};
-use crate::resident::ragged_batch::{
+use crate::launch::ragged_batch::{
     PackedRaggedBuffers, RAGGED_BATCH_INFO_STRIDE, RAGGED_HEADER_WORDS,
     RAGGED_META_POSITION_OFFSET, RAGGED_META_STRIDE, SegmentInput, SegmentRole, pack_into,
 };
+use crate::mlp::{Matrix, ProjectionWeight};
+use crate::resident::arena::ActivationDtype;
+use crate::resident::narrow_kv::{KvLayout, NarrowCaches, NarrowElement, NarrowState};
 use crate::resident::ragged_program::{
     DescriptorLayout, RaggedAttentionInfo, RaggedConfig, RaggedProgram, RaggedStateBinding,
     check_eligible, readout_rungs,

@@ -10,7 +10,7 @@ use crate::{
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{DownPlan, Kernels, ProductBuffers, Recording, RowNormPlan};
 pub(crate) use projection::ComputeFormat;
-pub use projection::{Matrix, ProjectionWeight};
+pub use projection::{Matrix, ProjectionWeight, code_shape};
 use std::fmt::Display;
 
 /// Normalized, gate, up, activated and down rows.

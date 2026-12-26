@@ -7,7 +7,6 @@ mod capabilities;
 mod checkpoint;
 mod compaction;
 mod drafter;
-pub(crate) use drafter::{LoadedBlockDraft, LoadedSelfDraft};
 mod drafting;
 mod execution;
 mod hosted_embedding;
@@ -31,8 +30,8 @@ use crate::registry::CudaKernels;
 pub use pool::PoolInspection;
 mod state;
 mod validation;
+use crate::launch::ragged_batch::PackedRaggedBuffers;
 use crate::resident::encoder::{EncoderRunner, EncoderState};
-use crate::resident::ragged_batch::PackedRaggedBuffers;
 use crate::resident::ragged_program::RaggedProgram;
 use crate::{
     loading::{LoadedModel, PooledServingQuote},

@@ -12,7 +12,8 @@ use crate::tuning::tiles::PROMPT_GEMM_TILE_ROWS;
 use crate::tuning::tiles::QUANT_GEMM_TILE;
 use crate::tuning::tiles::{COLUMN_TILES, ROW_TILES};
 use crate::{
-    device::{CudaDevice, device_error, vendor_fp8},
+    device::{CudaDevice, device_error},
+    launch::vendor_fp8,
     mlp::ProjectionWeight,
 };
 use infer_core::{Error, Result};

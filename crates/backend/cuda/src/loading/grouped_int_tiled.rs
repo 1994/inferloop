@@ -3,6 +3,7 @@
 //! GGML blocks are decoded span by span through the shared decoder and scattered into the
 //! tile-major layout [`GroupedIntLayout`] describes. Formats differ only in [`CodePacking`] and
 //! whether they carry biases, so a new format adds no branch here.
+use crate::mlp::code_shape;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     CodePacking, GROUPED_INT_TILE_ROWS, GroupedIntLayout, NIBBLE_PAIR_STRIDE,
@@ -175,10 +176,4 @@ impl GroupedIntTiled {
     pub fn into_parts(self) -> (Vec<u8>, Vec<f32>, Option<Vec<f32>>) {
         (self.codes, self.factors, self.biases)
     }
-}
-
-/// `[rows, code columns]` of an `[rows, columns]` matrix of `format`.
-#[must_use]
-pub const fn code_shape(format: GroupedIntFormat, rows: usize, columns: usize) -> [usize; 2] {
-    [rows, CodePacking::of(format).code_bytes(columns)]
 }

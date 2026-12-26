@@ -18,7 +18,6 @@ use super::hardware::HardwareContext;
 use super::search::{self, Record};
 use super::store::TuningStore;
 use crate::device::CudaDevice;
-use crate::resident::encoder::EncoderWeights;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::catalog::ENCODER_ATTENTION_CUTLASS;
 use infer_cuda_kernels::contract::{
@@ -28,7 +27,7 @@ use infer_cuda_kernels::contract::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// Resolved hardware-optimal kernel choices applied directly to `EncoderWeights` at load time.
+/// Resolved hardware-optimal kernel choices an encoder applies at load time.
 #[derive(Clone, Debug, Default)]
 pub struct EncoderKernelPlan {
     pub attention: BTreeMap<(usize, usize, usize, usize), EncoderAttentionChoice>,
@@ -113,28 +112,26 @@ impl EncoderKernelPlan {
     }
 }
 
-/// Resolve and apply hardware-optimal kernel choices for every operator family in `encoder`.
+/// Resolve hardware-optimal kernel choices for every operator shape an encoder runs.
 ///
 /// Cached entries in `table` (the load's machine-local tuning table) are reused in sub-millisecond time when
 /// the GPU profile, driver build, and PTX digest match. Missing shapes are measured and confirmed
 /// when `autotune` is enabled in a release build; otherwise their conservative baseline is kept.
 pub(crate) fn prepare(
     device: &CudaDevice,
-    encoder: &mut EncoderWeights,
+    shapes: BTreeSet<Shape>,
     autotune: bool,
     table: Option<&Path>,
-) -> TuningReport {
+) -> (EncoderKernelPlan, TuningReport) {
     let cutlass_runs = ENCODER_ATTENTION_CUTLASS.runs_on(&device.cell_target());
-    let shapes: BTreeSet<Shape> = encoder
-        .tuning_shapes()
+    let shapes: BTreeSet<Shape> = shapes
         .into_iter()
         .map(|shape| shape.admit_cutlass(cutlass_runs))
         .collect();
     let mut plan = EncoderKernelPlan::default();
     let mut report = TuningReport::default();
     if !preloaded(device, &mut report) {
-        encoder.apply_kernel_plan(&plan);
-        return report;
+        return (plan, report);
     }
     let mut measured_count = 0usize;
     let mut cached_hits = 0usize;
@@ -170,7 +167,6 @@ pub(crate) fn prepare(
         }
     }
 
-    encoder.apply_kernel_plan(&plan);
     tracing::info!(
         target: "infer::tuning",
         total_shapes = plan.attention.len()
@@ -186,7 +182,7 @@ pub(crate) fn prepare(
         autotune,
         "encoder hardware kernel plan resolved"
     );
-    report
+    (plan, report)
 }
 
 /// Load every encoder module, CUTLASS included, before a cached record can select it: the launch

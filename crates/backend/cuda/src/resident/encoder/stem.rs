@@ -1,8 +1,8 @@
 //! CUDA execution of a [`ConvStem`]: im2col plus a cuBLASLt GEMM per layer, then the row
 //! projection and chunk positions, written straight into an encoder graph's input rows.
-use crate::device::cublaslt::gemm_bf16_out;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::{Allocation, bf16};
+use crate::launch::cublaslt::gemm_bf16_out;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{Bf16, Buffer, Conv2dGeometry};
 use infer_ir::{ConvStem, StemActivation, StemPositions};

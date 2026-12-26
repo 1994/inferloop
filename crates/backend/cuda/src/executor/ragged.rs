@@ -9,8 +9,8 @@ use super::execution::{
 use super::profiling::{self, ExecutionPhase};
 use super::{CudaExecutor, SlotLease, is_compact_readout};
 use crate::constants::{F32_BYTES, KV_BLOCK_TOKENS, MAX_POOL_SLOTS};
+use crate::launch::ragged_batch::{RAGGED_BUCKETS, SegmentInput, SegmentRole, pack_into};
 use crate::loading::LoadedModel;
-use crate::resident::ragged_batch::{RAGGED_BUCKETS, SegmentInput, SegmentRole, pack_into};
 use crate::resident::ragged_program::{
     MAX_LOGITS_READBACK_BYTES, RaggedAttentionInfo, RaggedConfig, RaggedProgram,
 };

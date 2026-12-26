@@ -1,6 +1,6 @@
 use super::super::f16::*;
-use crate::resident::attention_mma::artifact_identity as attention_mma_artifact_identity;
-use crate::resident::attention_mma::catalog::{DIM, HEADS, KV_HEADS, Variant};
+use crate::launch::attention_mma::artifact_identity as attention_mma_artifact_identity;
+use crate::launch::attention_mma::catalog::{DIM, HEADS, KV_HEADS, Variant};
 use crate::tuning::attention::Choice;
 use crate::tuning::attention::SCHEMA as ATTENTION_SCHEMA;
 use crate::tuning::attention::mma::SCHEMA as MMA_SCHEMA;

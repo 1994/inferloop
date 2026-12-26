@@ -3,11 +3,11 @@ use super::super::QuantKind;
 use super::{Extent, Workspace, fp4_quant_plan, norm_fp4, operand_key};
 use crate::buffers::RowMajor;
 use crate::device::CudaDevice;
-use crate::device::vendor_fp8::GEMM_RANK;
-use crate::device::vendor_fp8::nvfp4::{
+use crate::kernel_source::runtime::{Allocation, bf16, f8e4m3fn};
+use crate::launch::vendor_fp8::GEMM_RANK;
+use crate::launch::vendor_fp8::nvfp4::{
     Gemm, PRODUCT_ALIGNMENT, Product, ProductType, tiled_bytes,
 };
-use crate::kernel_source::runtime::{Allocation, bf16, f8e4m3fn};
 use crate::mlp::ProjectionWeight;
 use crate::resident::ProgramWeights;
 use crate::resident::arena::{ActivationDtype, SlotMemory};

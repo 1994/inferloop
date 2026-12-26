@@ -31,6 +31,7 @@ runtime                  submit / poll，不重建拓扑
 | `src/device.rs`、`src/device/` | 设备、stream、内存、能力查询；cuBLASLt、回读、上传、nvJPEG 图像预处理 |
 | `src/buffers.rs` | launch 操作数：设备内存到契约 `Buffer` 的借用视图，位于所有录制模块之下 |
 | `src/executor/` | provider、owner、submit/poll、状态、池、前缀、profile |
+| `src/launch/` | 每个 kernel 家族的发射器：能否在此设备运行、产物标识、录制；含 cuBLAS / cuBLASLt 与能力清单 |
 | `src/resident/` | 常驻图、capture、slot 批处理、attention / GEMM / MoE / 推测 / 卷积程序 |
 | `src/loading/` | 权重、量化、workspace 预算、并发推导 |
 | `src/tuning/` | 候选、测量、自动调优、缓存 |
@@ -42,7 +43,7 @@ runtime                  submit / poll，不重建拓扑
 | `cuda-kernels/src/aot/<family>` | 驱动 launcher 与 `.cu` 源码 |
 | `cuda-kernels/kernels/` | AOT 制品（PTX / cubin / `.so`）与清单 |
 
-建议阅读顺序：`device.rs` → `registry.rs` 与 `contract/` → `executor/provider.rs`、`owner/`、`execution.rs` → `resident/capture.rs`、`program.rs`、`batch.rs` → `tuning/`。
+建议阅读顺序：`device.rs` → `registry.rs` 与 `contract/` → `executor/provider.rs`、`owner/`、`execution.rs` → `launch/` → `tuning/` → `resident/capture.rs`、`program.rs`、`batch.rs`。
 
 ## 12.3 Kernel 来源与选择
 

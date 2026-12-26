@@ -40,11 +40,11 @@ use crate::device::PinnedUpload;
 #[cfg(test)]
 use crate::device::asynchronous::block_on;
 use crate::device::copy_runs;
-use crate::device::cublaslt::Support;
 use crate::device::{CudaDevice, DeviceProfile, device_error};
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::Transfers;
 use crate::kernel_source::runtime::bf16;
+use crate::launch::cublaslt::Support;
 use crate::resident::planning::state_recipe::kv_block_bytes;
 use external::ExternalRows;
 use infer_core::{Error, ErrorCode, Result, TensorId};
