@@ -1,6 +1,8 @@
 //! Fixed device activations and captured, model-independent tensor operations.
 pub(crate) mod arena;
 mod batch;
+pub(crate) mod launch_eligibility;
+pub(crate) mod tuning_demand;
 pub use batch::BatchOutput;
 pub(crate) use batch::{BatchReadout, LaneReadout, SlotLane};
 mod attention;
@@ -8,8 +10,6 @@ mod attention_decode;
 pub(crate) use attention_decode::sparse_scratch_bytes;
 pub(crate) mod attention_lanes;
 mod attention_lowering;
-pub(crate) mod attention_mma;
-pub(crate) mod attention_oxide;
 pub(crate) mod attention_prefill;
 mod batch_projection;
 pub(crate) mod block_draft;
@@ -34,7 +34,6 @@ mod prefill_projection;
 mod program;
 mod projection_lowering;
 
-pub mod ragged_batch;
 pub(crate) mod ragged_program;
 mod recurrent;
 mod recurrent_checkpoint;

@@ -1,5 +1,4 @@
 //! Exact F32 prefill attention built into a portable SM80+ multi-arch CUDA fatbin.
-use super::capture;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::{Argument, Function, LaunchSpec, simt_attention_image};
@@ -9,7 +8,6 @@ use infer_cuda_kernels::contract::catalog::{
     SIMT_HEAD_DIM, SIMT_KV_HEADS, SIMT_LANES, SIMT_QUERY_HEADS,
 };
 use infer_cuda_kernels::contract::{DecodeBuffers, KvBuffers, Owner, Recording};
-use infer_ir::{DataflowGraph, TensorOp};
 #[cfg(test)]
 use std::cell::Cell;
 use std::sync::Arc;
@@ -54,25 +52,16 @@ pub(super) fn owners(buffers: &DecodeBuffers<'_>) -> Vec<Owner> {
 }
 
 impl Support {
-    pub(super) fn eligible(device: &CudaDevice, graph: &DataflowGraph) -> bool {
-        #[cfg(test)]
-        if DISABLED.get() {
-            return false;
-        }
-        simt_attention_image().is_some()
-            && device.target().has_simt_artifacts()
-            && graph.nodes.iter().any(|node| {
-                matches!(
-                    node.op,
-                    TensorOp::Attention {
-                        query_heads: HEADS,
-                        kv_heads: KV_HEADS,
-                        head_dim: DIM,
-                        sparse: None,
-                        ..
-                    }
-                )
-            })
+    /// Whether this device runs the SIMT artifact at all.
+    #[must_use]
+    pub const fn available(device: &CudaDevice) -> bool {
+        simt_attention_image().is_some() && device.target().has_simt_artifacts()
+    }
+
+    /// The one head geometry the artifact is compiled for.
+    #[must_use]
+    pub const fn serves(query_heads: usize, kv_heads: usize, head_dim: usize) -> bool {
+        query_heads == HEADS && kv_heads == KV_HEADS && head_dim == DIM
     }
 
     pub fn load(device: &CudaDevice) -> Result<Option<Self>> {
@@ -146,7 +135,7 @@ impl Support {
         window: i32,
     ) -> Result<()> {
         if !self.accepts(&buffers, geometry) {
-            return Err(capture::error(
+            return Err(device_error(
                 "selected SIMT attention cannot record these operands",
             ));
         }
@@ -154,7 +143,7 @@ impl Support {
         let [keys, values] = buffers.cache.buffers.addresses();
         let [key_scale, value_scale] = buffers.cache.scales;
         let grid =
-            u32::try_from((lanes * HEADS).div_ceil(self.rows_per_cta)).map_err(capture::error)?;
+            u32::try_from((lanes * HEADS).div_ceil(self.rows_per_cta)).map_err(device_error)?;
         let keep = owners(&buffers);
         LaunchSpec::grid_1d(
             Arc::clone(&self.function),
@@ -167,7 +156,7 @@ impl Support {
                 Argument::buffer(buffers.metadata),
                 Argument::buffer(buffers.table),
                 Argument::buffer(buffers.output),
-                Argument::U32(u32::try_from(capacity).map_err(capture::error)?),
+                Argument::U32(u32::try_from(capacity).map_err(device_error)?),
                 Argument::I32(window),
                 Argument::F32(key_scale),
                 Argument::F32(value_scale),
@@ -175,7 +164,7 @@ impl Support {
         )
         .pinned_to_stream(self.stream)
         .record(recording, keep)
-        .map_err(capture::error)?;
+        .map_err(device_error)?;
         #[cfg(test)]
         CAPTURES.set(CAPTURES.get() + 1);
         Ok(())

@@ -38,8 +38,6 @@ mod fusion_batch;
 #[cfg(feature = "cuda-tile")]
 pub mod gated_norm_discovery;
 #[cfg(feature = "cuda-tile")]
-mod greedy;
-#[cfg(feature = "cuda-tile")]
 mod metadata_check;
 #[cfg(feature = "cuda-tile")]
 mod moe;
@@ -54,7 +52,6 @@ pub mod prefill_demand;
 #[cfg(feature = "cuda-tile")]
 mod prefill_gemm_bench_check;
 mod projection_lowering;
-mod ragged_batch;
 mod ragged_program;
 #[cfg(feature = "cuda-tile")]
 mod recurrent_checkpoint;

@@ -2,9 +2,10 @@
 use super::profiling;
 use super::{
     CudaExecutor,
-    profiling::{PhaseScope, StepProfile, TimerBinding},
+    profiling::{PhaseScope, StepProfile},
 };
 use crate::device::CudaDevice;
+use crate::device::active_timer::TimerBinding;
 use crate::device::device_timer::DeviceTimer;
 use infer_core::Result;
 use infer_executor::CompletionTicket;

@@ -1,25 +1,24 @@
 //! Native gated norm compiler occupancy, selected before capture from measured evidence.
 mod capture;
 mod evidence;
+pub(crate) use self::evidence::Shape;
 use self::{
     capture::Buffers,
-    evidence::{Entry, FAMILY, Key, Shape, protocol},
+    evidence::{Entry, FAMILY, Key, protocol},
 };
 use super::measure::require_release_jit;
 use super::resident_gemm::ResidentTuningSession;
 use super::search;
-use crate::constants::PREFILL_LANES;
+use crate::device::CudaDevice;
 use crate::kernel_source::jit::JitOptions;
-use crate::{device::CudaDevice, resident::ProgramWeights};
 use infer_core::{Error, Result};
-use infer_ir::{DataflowGraph, TensorOp};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Mutex, OnceLock},
 };
 
 /// Only this per-head reduction has complete native-equivalence and real-model evidence.
-const SUPPORTED_DIMENSION: usize = 128;
+pub(crate) const SUPPORTED_DIMENSION: usize = 128;
 /// Zero denotes the original compiler policy, rather than an occupancy hint.
 const BASELINE: i32 = 0;
 const CANDIDATES: [i32; 3] = [2, 4, 6];
@@ -61,44 +60,15 @@ pub(crate) fn options(device_id: usize, dimension: usize, rows: usize, epsilon: 
         .unwrap_or(BASELINE);
     compile_options(occupancy)
 }
-/// Prompt widths come from the actual program geometry; ordinary decode keeps its old policy.
+/// Settle every prompt shape a program will capture; ordinary decode keeps its old policy.
 pub(crate) fn prepare(
     device: &CudaDevice,
-    graph: &DataflowGraph,
-    weights: &ProgramWeights,
-    widths: &[usize],
+    shapes: BTreeSet<Shape>,
+    autotune: bool,
+    session: &ResidentTuningSession,
 ) {
-    let mut shapes = BTreeSet::new();
-    for node in &graph.nodes {
-        let TensorOp::GatedNorm { head_dim, epsilon } = node.op else {
-            continue;
-        };
-        if head_dim != SUPPORTED_DIMENSION {
-            continue;
-        }
-        let Some(spec) = node
-            .outputs
-            .first()
-            .and_then(|id| graph.tensors.iter().find(|t| t.id == *id))
-        else {
-            continue;
-        };
-        let Some(elements) = spec.shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d)) else {
-            continue;
-        };
-        if !elements.is_multiple_of(head_dim) {
-            continue;
-        }
-        for &width in widths.iter().filter(|w| **w >= PREFILL_LANES) {
-            if let Some(rows) = width.checked_mul(elements / head_dim)
-                && let Some(shape) = Shape::new(rows, head_dim, epsilon)
-            {
-                shapes.insert(shape);
-            }
-        }
-    }
     for shape in shapes {
-        if let Err(error) = resolve(device, shape, weights.autotune, &weights.resident_tuning) {
+        if let Err(error) = resolve(device, shape, autotune, session) {
             tracing::warn!(target:"infer::tuning",?shape,%error,"gated norm original compiler fallback");
             if let Ok(mut memo) = memo().lock() {
                 memo.insert(

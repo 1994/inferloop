@@ -317,11 +317,11 @@ FALLBACK_POINTERS = {
         "Verify fast_supported() and CLI attention profile selection did not degrade to canonical.",
     ),
     "attention_node_missing_states": (
-        "crates/backend/cuda/src/resident/attention_mma/workspace.rs::node_eligible",
+        "crates/backend/cuda/src/resident/launch_eligibility.rs::node_eligible",
         "Inspect why attention node lacks KV states or lift node.states restriction.",
     ),
     "attention_geometry_or_arch_unsupported": (
-        "crates/backend/cuda/src/resident/attention_mma/catalog.rs::supported",
+        "crates/backend/cuda/src/launch/attention_mma/catalog.rs::supported",
         "Check head_dim (64/128/256), lane multiple (64), and FlashInfer prefill arch gate.",
     ),
     "missing_fp8_activation_quant": (

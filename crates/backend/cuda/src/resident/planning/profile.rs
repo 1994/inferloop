@@ -4,9 +4,9 @@
 //! for `infer diagnose`) or by a load whose diagnostics name a graph-profile JSONL file. When neither is active no events are created, no graph nodes change, and
 //! runtime overhead is zero.
 
+use crate::device::active_timer::record_node_segments;
 use crate::device::{CudaDevice, device_error};
 use crate::diagnostics::GraphProfileScope;
-use crate::executor::profiling::record_node_segments;
 use crate::kernel_source::runtime::{CudaEvent, Device as Runtime};
 use crate::kernel_source::runtime::{record_event, timing_event};
 use crate::resident::ProgramWeights;

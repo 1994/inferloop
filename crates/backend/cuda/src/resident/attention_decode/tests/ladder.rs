@@ -1,7 +1,7 @@
 //! A node falls back only along the choices tuning qualified, and only past cells that cannot
 //! run.
 use super::super::ladder::Ladder;
-use crate::resident::attention_mma::catalog::Variant;
+use crate::launch::attention_mma::catalog::Variant;
 use crate::tuning::attention::Choice;
 use infer_cuda_kernels::contract::catalog::{
     COMBINED_ATTENTION_ARTIFACT, FLASHINFER_PREFILL_ARTIFACT, SHARED_ATTENTION_ARTIFACT,

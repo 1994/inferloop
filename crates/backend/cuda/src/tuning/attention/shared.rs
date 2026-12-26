@@ -6,7 +6,7 @@ use super::{
     current_digest,
     reference::{self, Fixture},
 };
-use crate::resident::attention_oxide::shared_identity;
+use crate::launch::attention_oxide::shared_identity;
 use crate::tuning::MIN_CONFIRM_SPEEDUP;
 use crate::tuning::measure::require_release_jit;
 use crate::tuning::qualify::{Case, Qualification};

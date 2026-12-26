@@ -2,9 +2,9 @@
 //! Scalar matrix scales stay one; the exact per-token/per-channel factors are applied afterwards.
 //! Descriptors and workspace-bounded algorithms are warmed before graph capture. Native kernels
 //! remain the fallback for an absent library, unsupported shape or failed exact tuning gate.
-use super::CudaDevice;
-use super::toolkit_paths::{LibraryProbeStatus, open_toolkit_library};
+use crate::device::CudaDevice;
 use crate::device::device_error;
+use crate::device::toolkit_paths::{LibraryProbeStatus, open_toolkit_library};
 use crate::kernel_source::runtime::Allocation;
 use infer_core::Error;
 use infer_core::ErrorCode;

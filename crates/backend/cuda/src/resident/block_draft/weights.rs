@@ -2,8 +2,8 @@
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::bf16;
-use crate::loading::floats;
 use crate::mlp::{Matrix, ProjectionWeight};
+use crate::stored_weights::floats;
 use infer_core::{Error, Result};
 use infer_ir::{DataflowGraph, TensorOp};
 use infer_models::{

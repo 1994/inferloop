@@ -1,4 +1,5 @@
-use super::super::grouped_int_tiled::{GroupedIntTiled, code_shape};
+use super::super::grouped_int_tiled::GroupedIntTiled;
+use crate::mlp::code_shape;
 use infer_cuda_kernels::contract::{CodePacking, GROUPED_INT_TILE_ROWS};
 use infer_format::span_bytes;
 use infer_ir::{GROUPED_INT_SPAN, GroupedIntFormat};

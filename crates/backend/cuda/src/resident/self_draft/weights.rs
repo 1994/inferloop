@@ -2,7 +2,8 @@
 use super::scorer::TreeScorerScratch;
 use crate::buffers::buffer;
 use crate::constants::METADATA_FIELDS;
-use crate::device::{CudaDevice, cublaslt};
+use crate::device::CudaDevice;
+use crate::device::cublaslt;
 use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::resident::ActivationArena;
 use crate::resident::planning::draft_quote::DraftQuote;

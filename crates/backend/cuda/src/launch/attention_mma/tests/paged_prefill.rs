@@ -5,7 +5,7 @@ use crate::buffers::{buffer, kv_cache};
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::{Allocation, bf16, f8e4m3fn};
-use crate::resident::ragged_batch::{
+use crate::launch::ragged_batch::{
     PackedRaggedBuffers, RaggedGeometry, SegmentInput, SegmentRole, pack_into,
 };
 use infer_core::{Error, Result};

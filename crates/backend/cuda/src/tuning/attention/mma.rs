@@ -7,15 +7,14 @@ use super::{
     reference::{self, Fixture},
 };
 use crate::device::device_error;
-use crate::resident::ProgramWeights;
-use crate::resident::attention_oxide::shared_identity;
-use crate::resident::attention_oxide::vector_identity;
+use crate::launch::attention_oxide::shared_identity;
+use crate::launch::attention_oxide::vector_identity;
 use crate::tuning::MIN_CONFIRM_SPEEDUP;
 use crate::tuning::resolve_table;
 use crate::tuning::search;
 use crate::{
     device::CudaDevice,
-    resident::attention_mma::{
+    launch::attention_mma::{
         self,
         catalog::{self, Variant},
     },
@@ -58,13 +57,13 @@ const HISTORY_DIVISOR: usize = 4;
 const CAPACITY: usize = 32768;
 const MAX_SHORT_REGRESSION: f32 = 1.05;
 use super::exact;
+use super::f16;
 use super::mma_f32;
 use super::shared;
 use super::vector;
 use super::vector_combined;
 /// A timed history length; stored records name it `history`, which the shared case reads.
 pub use crate::tuning::qualify::Case;
-use attention_mma::f16;
 /// Each timed history beat the baseline by the confirmation margin cold and warm. The empty
 /// history only has to stay within the short-prompt regression bound.
 pub(super) fn accepted(case: &Case) -> bool {
@@ -223,127 +222,49 @@ fn verified_error(device: &CudaDevice, shape: Shape, choice: Choice) -> Result<f
         Ok(largest.max(candidate.verify_mma(device, &fixture, limit)?))
     })
 }
+/// One prompt attention shape a program captures, and the launchers its precision admits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Demand {
+    pub shape: Shape,
+    /// The state is a block-quantized paged cache, measured with the FP8 fixtures.
+    pub block_kv: bool,
+    /// The BF16 tensor-core profile may serve this shape.
+    pub mma: bool,
+    /// The FP16 tensor-core profile serves this shape.
+    pub fp16: bool,
+}
+
 /// Cold searches run at model loading, before request resource acknowledgement deadlines.
 /// Request capture may only reuse completed, artifact-scoped choices.
 pub(crate) fn prepare(
     device: &CudaDevice,
-    graph: &infer_ir::DataflowGraph,
-    weights: &ProgramWeights,
-) -> Result<()> {
-    // A target FP16 program never consults the BF16 target search. The draft program and the
-    // explicit BF16 profile keep the existing BF16 behavior.
-    let target_f16 = weights.attention_profile.is_fp16() && weights.fusion.is_none();
-    tracing::debug!(
-        target: "infer::tuning",
-        attention_profile = weights.attention_profile.name(),
-        draft = weights.fusion.is_some(),
-        schema = if target_f16 { f16::SCHEMA } else { SCHEMA },
-        "attention numerical profile"
-    );
+    demands: BTreeSet<Demand>,
+    autotune: bool,
+    session: &ResidentTuningSession,
+) {
     // Shape order prepares narrow graphs first, matching resident capture order.
-    for (shape, fp8, mma_eligible, f16_eligible) in prepared_shapes(device, graph, weights)? {
-        if !fp8 && mma_eligible {
-            mma_f32::select(device, shape, weights.autotune, &weights.resident_tuning);
+    for demand in demands {
+        let shape = demand.shape;
+        if !demand.block_kv && demand.mma {
+            mma_f32::select(device, shape, autotune, session);
         }
-        if !fp8 {
+        if !demand.block_kv {
             continue;
         }
-        let baseline = exact::select(device, shape, weights.autotune, &weights.resident_tuning);
-        let baseline = shared::select(
-            device,
-            shape,
-            weights.autotune,
-            &weights.resident_tuning,
-            baseline,
-        );
-        let baseline = vector::select(
-            device,
-            shape,
-            weights.autotune,
-            &weights.resident_tuning,
-            baseline,
-        );
-        let baseline = vector_combined::select(device, shape, &weights.resident_tuning, baseline);
+        let baseline = exact::select(device, shape, autotune, session);
+        let baseline = shared::select(device, shape, autotune, session, baseline);
+        let baseline = vector::select(device, shape, autotune, session, baseline);
+        let baseline = vector_combined::select(device, shape, session, baseline);
         // Exact target tuning must finish before proposal search starts the shared
         // wall-clock allowance. Only the shared eligibility decision may narrow precision.
-        if f16_eligible {
+        if demand.fp16 {
             if let Err(error) = f16::select(device, shape) {
                 tracing::warn!(target:"infer::tuning",?shape,%error,"FP16 target attention unavailable: canonical fallback");
             }
-        } else if mma_eligible {
-            select(
-                device,
-                shape,
-                weights.autotune,
-                &weights.resident_tuning,
-                baseline,
-            );
+        } else if demand.mma {
+            select(device, shape, autotune, session, baseline);
         }
     }
-    Ok(())
-}
-
-/// Enumerate the loaded program's attention geometries before selecting kernels.
-fn prepared_shapes(
-    device: &CudaDevice,
-    graph: &infer_ir::DataflowGraph,
-    weights: &ProgramWeights,
-) -> Result<BTreeSet<(Shape, bool, bool, bool)>> {
-    let architecture = &device.profile()?.architecture;
-    let target_f16 = weights.attention_profile.is_fp16() && weights.fusion.is_none();
-    let mut shapes = BTreeSet::new();
-    for lanes in weights.prompt_widths() {
-        let mma_eligible = attention_mma::eligible(architecture, graph, weights, lanes);
-        for node in &graph.nodes {
-            let infer_ir::TensorOp::Attention {
-                query_heads,
-                kv_heads,
-                head_dim,
-                window,
-                ..
-            } = node.op
-            else {
-                continue;
-            };
-            if !node.states.is_empty()
-                && catalog::supported(
-                    architecture,
-                    query_heads,
-                    kv_heads,
-                    head_dim,
-                    lanes,
-                    window.unwrap_or(0),
-                )
-            {
-                // NVFP4 pages are staged as FP8 for the same paged kernels, so they are
-                // measured with the FP8 fixtures; the FP16 profile reads FP8 pages only.
-                let fp8 = node.states.first().is_some_and(|id| weights.paged_kv(id));
-                let f16_eligible = target_f16
-                    && node.states.first().is_some_and(|id| weights.fp8_kv(id))
-                    && f16::supported(
-                        architecture,
-                        query_heads,
-                        kv_heads,
-                        head_dim,
-                        lanes,
-                        window.unwrap_or(0),
-                    );
-                shapes.insert((
-                    Shape {
-                        heads: query_heads,
-                        kv_heads,
-                        dim: head_dim,
-                        lanes,
-                        window: window.unwrap_or(0),
-                    },
-                    fp8,
-                    mma_eligible && !target_f16,
-                    f16_eligible,
-                ));
-            }
-        }
-    }
-    Ok(shapes)
 }
 
 pub(crate) fn select(

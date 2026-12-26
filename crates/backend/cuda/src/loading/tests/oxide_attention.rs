@@ -1,14 +1,9 @@
 //! Same-checkpoint output and complete recurrent/KV-state gate for Rust SIMT attention.
 use super::super::{LoadOptions, LoadedModel};
 use super::quant_reuse_model as reference;
+use crate::launch::attention_oxide::{captures, without_oxide};
 use crate::resident::narrow_kv::{KvLayout, NarrowState, kv_geometry};
-use crate::{
-    device::CudaDevice,
-    resident::{
-        attention_oxide::{captures, without_oxide},
-        narrow_kv::NarrowCaches,
-    },
-};
+use crate::{device::CudaDevice, resident::narrow_kv::NarrowCaches};
 use infer_core::{Error, ModelId, Result};
 use infer_model_providers::default_registry;
 use std::{collections::BTreeMap, env::var, fs::read};

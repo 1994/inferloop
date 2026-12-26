@@ -4,7 +4,6 @@ use crate::device::Readbacks;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::identity;
 use crate::kernel_source::runtime::Allocation;
-use crate::resident::capture::error;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{Buffer, GreedyPartials, GreedyPlan, Kernels, Recording};
 use std::sync::Arc;
@@ -102,7 +101,7 @@ impl Greedy {
         self.kernels
             .sampling
             .greedy_finish(scope, &self.plan(), offset, output, self.partials()?)
-            .map_err(error)
+            .map_err(device_error)
     }
 
     fn record_partials<L: Operand<Marker = f32> + ?Sized>(
@@ -113,7 +112,7 @@ impl Greedy {
         self.kernels
             .sampling
             .greedy_partials(scope, &self.plan(), self.partials()?, buffer(logits)?)
-            .map_err(error)
+            .map_err(device_error)
     }
     /// Canonical frontend identities include both reductions and their exact geometry.
     pub fn fingerprint(&self, device: &CudaDevice) -> Result<String> {

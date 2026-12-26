@@ -1,44 +1,24 @@
 //! Safe CUDA memory and kernel launch boundary.
 use crate::buffers::{Operand, buffer};
-use crate::constants::MATVEC_TILE_COLUMNS;
-use crate::constants::MATVEC_TILE_ROWS;
 use crate::kernel_source::jit;
 use crate::kernel_source::kernels;
-use crate::kernel_source::ops::dense_matvec;
 use crate::kernel_source::runtime::DeviceCopy;
 #[cfg(test)]
 use crate::kernel_source::runtime::Element;
 use crate::kernel_source::runtime::{Allocation, DType, Device as Runtime, Transfers};
-use crate::kernel_source::runtime::{
-    Attribute, combined_attention_image, cutlass_fmha_image, cutlass_fmha_sm90a_image,
-    driver_version, flashinfer_fa3_sm90a_image, flashinfer_prefill_image, flashinfer_qsa_image,
-    shared_attention_image, simt_attention_image, vector_attention_image,
-};
-use crate::mlp::Matrix;
-use crate::strategy::LinearTiling;
-use crate::tuning::preparation::driver_identity;
+use crate::kernel_source::runtime::{Attribute, driver_version};
 #[cfg(all(test, feature = "cuda-tile"))]
 use cutile::prelude::Tensor;
 use infer_core::{Error as InferError, ErrorCode, Result};
-use infer_cuda_kernels::contract::MatvecGeometry;
-use infer_cuda_kernels::contract::catalog::{
-    COMBINED_ATTENTION_ARTIFACT, CUTLASS_FMHA_ARTIFACT, CUTLASS_FMHA_SM90A_ARTIFACT,
-    FLASHINFER_FA3_ARTIFACT, FLASHINFER_PREFILL_ARTIFACT, FLASHINFER_QSA_ARTIFACT,
-    SHARED_ATTENTION_ARTIFACT, SIMT_ATTENTION_ARTIFACT, VECTOR_ATTENTION_ARTIFACT, catalog,
-};
 use infer_cuda_kernels::contract::target::{Arch, cuda_compatibility_matrix as contract_matrix};
 use infer_cuda_kernels::contract::{Buffer, Kernels, Width};
 use infer_gpu_api::{DeviceIdentity, DeviceProperties};
-use infer_ir::kernel_catalog::{
-    ArtifactSet, CellTarget, CudaTarget, KernelSelectionStatus, TargetDevice,
-};
 use infer_ir::{
-    HardwareCompatibilityRow, HardwareKernelMatrix, KernelCompatibilityEntry, VendorLib,
+    HardwareCompatibilityRow, HardwareKernelMatrix, KernelCompatibilityEntry,
     VendorLibAvailability, format_cuda_driver,
 };
 use serde::Serialize;
 use std::any::Any;
-use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::iter;
 use std::path::Path;
@@ -177,11 +157,14 @@ fn resident_states(total_memory_bytes: u64) -> usize {
         .unwrap_or(MAX_RESIDENT_STATES)
         .clamp(MIN_RESIDENT_STATES, MAX_RESIDENT_STATES)
 }
+pub(crate) mod active_timer;
 pub(crate) mod asynchronous;
 pub(crate) mod image_preprocess;
 pub use image_preprocess::{ImageBatch, Processor as CudaImageProcessor};
 pub(crate) mod device_timer;
+pub(crate) mod driver;
 pub(crate) mod host_memory;
+pub(crate) mod paired_timing;
 mod primitives;
 use primitives::device_properties;
 pub use primitives::{CudaBuffer, CudaFence};
@@ -192,62 +175,11 @@ mod upload;
 #[cfg(feature = "cuda-tile")]
 pub(crate) use readback::queue_test_gate;
 pub(crate) use upload::PinnedUpload;
-// Exercised by its own device test today; the projection path adopts it in a following change.
-#[cfg_attr(
-    not(all(test, feature = "cuda-tile")),
-    expect(
-        dead_code,
-        reason = "adopted by the projection path in a following change"
-    )
-)]
 pub(crate) mod cublaslt;
 mod toolkit_paths;
-pub use toolkit_paths::LibraryProbeStatus;
 pub(crate) mod vendor_fp8;
 pub(crate) use readback::{ReadbackSource, Readbacks};
-
-/// Probe status for all runtime-loaded CUDA vendor shared libraries (`cublas`, `cublasLt`, `nvjpeg`).
-#[must_use]
-pub fn vendor_library_probes() -> Vec<LibraryProbeStatus> {
-    vec![
-        cublaslt::probe_status(),
-        vendor_fp8::probe_status(),
-        image_preprocess::nvjpeg_probe_status(),
-    ]
-}
-
-/// Which vendor libraries load in this process.
-#[must_use]
-pub fn vendor_availability() -> VendorLibAvailability {
-    let probes = vendor_library_probes();
-    let loads = |lib: VendorLib| {
-        probes
-            .iter()
-            .any(|probe| probe.name == lib.name() && probe.available)
-    };
-    VendorLibAvailability {
-        cublas: loads(VendorLib::Cublas),
-        cublas_lt: loads(VendorLib::CublasLt),
-    }
-}
-
-/// Named kernel artifacts this build carries.
-fn built_artifacts() -> BTreeSet<&'static str> {
-    [
-        (FLASHINFER_PREFILL_ARTIFACT, flashinfer_prefill_image()),
-        (FLASHINFER_FA3_ARTIFACT, flashinfer_fa3_sm90a_image()),
-        (CUTLASS_FMHA_SM90A_ARTIFACT, cutlass_fmha_sm90a_image()),
-        (FLASHINFER_QSA_ARTIFACT, flashinfer_qsa_image()),
-        (CUTLASS_FMHA_ARTIFACT, cutlass_fmha_image()),
-        (SIMT_ATTENTION_ARTIFACT, simt_attention_image()),
-        (SHARED_ATTENTION_ARTIFACT, shared_attention_image()),
-        (VECTOR_ATTENTION_ARTIFACT, vector_attention_image()),
-        (COMBINED_ATTENTION_ARTIFACT, combined_attention_image()),
-    ]
-    .into_iter()
-    .filter_map(|(name, image)| image.map(|_| name))
-    .collect()
-}
+pub use toolkit_paths::LibraryProbeStatus;
 
 /// Evaluate the full GPU architecture x CUDA driver kernel compatibility matrix.
 #[must_use]
@@ -303,7 +235,7 @@ impl CudaDevice {
     /// so any ordinal reuses its own. Without a usable directory (or with `None`) identities are
     /// derived each time.
     pub fn enable_identity_cache(directory: Option<&Path>) {
-        if let (Some(directory), Some(scope)) = (directory, driver_identity()) {
+        if let (Some(directory), Some(scope)) = (directory, driver::driver_identity()) {
             jit::enable_identity_cache(&scope, directory);
         }
     }
@@ -387,66 +319,6 @@ impl CudaDevice {
         let driver = driver_version().unwrap_or(0);
         self.target
             .resolve_compatibility(driver, VendorLibAvailability { cublas, cublas_lt })
-    }
-
-    /// What this process can run: this GPU, the running driver (absent when it cannot be
-    /// read), the vendor libraries that load, and the kernel artifacts this build carries.
-    /// Runtime admission of a cell asks `cell.runs_on(&device.cell_target())`.
-    #[must_use]
-    pub fn cell_target(&self) -> CellTarget {
-        CellTarget {
-            device: TargetDevice::Cuda(CudaTarget {
-                capability: self.target.capability(),
-                driver_api: driver_version().ok(),
-                libraries: vendor_availability(),
-            }),
-            artifacts: ArtifactSet::Present(built_artifacts()),
-        }
-    }
-
-    /// Baseline resolution of every kernel-catalog point on this process's [`Self::cell_target`].
-    /// # Errors
-    /// Fails only if the catalog declarations are malformed.
-    pub fn kernel_selections(&self) -> Result<Vec<KernelSelectionStatus>> {
-        Ok(catalog()?.selections(&self.cell_target()))
-    }
-
-    /// # Errors
-    /// Returns a shape or device error for an invalid matrix-vector product.
-    pub fn matvec<T: DType>(&self, x: &Allocation<f32>, w: &Matrix<T>) -> Result<Allocation<f32>> {
-        self.matvec_tiled(
-            x,
-            w,
-            LinearTiling::new(MATVEC_TILE_ROWS, MATVEC_TILE_COLUMNS)?,
-        )
-    }
-
-    /// # Errors
-    /// Returns a shape or device error for an invalid projection.
-    pub fn matvec_tiled<T: DType>(
-        &self,
-        x: &Allocation<f32>,
-        w: &Matrix<T>,
-        tiling: LinearTiling,
-    ) -> Result<Allocation<f32>> {
-        let (rows, columns) = (w.rows(), w.columns());
-        if rows == 0 || columns == 0 {
-            return Err(InferError::invalid("empty CUDA matrix"));
-        }
-        if x.len() != columns {
-            return Err(InferError::invalid("CUDA matrix-vector dimensions"));
-        }
-        dense_matvec(
-            &self.runtime,
-            x.buffer(),
-            w.allocation().buffer(),
-            MatvecGeometry {
-                rows,
-                columns,
-                tile_rows: tiling.rows(),
-                tile_columns: tiling.columns(),
-            },
-        )
     }
 
     /// Read all of `source` back through `readbacks`, after the work already on this stream.

@@ -6,6 +6,7 @@ use crate::device::{CudaDevice, DeviceProfile};
 use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::resident::attention_lowering::Prepared;
 use crate::resident::capture::error;
+use crate::resident::launch_eligibility::{self, takes_oxide};
 use crate::tuning::attention::Choice;
 use crate::tuning::attention::Shape;
 use crate::tuning::attention::decode::{GROUPED_ROWS as GQA_ROWS, grouped_parts, partitions};
@@ -36,15 +37,15 @@ use std::collections::BTreeSet;
 #[cfg(test)]
 use super::tests::taps;
 
-use super::super::attention_mma;
-use super::super::attention_mma::Support as MmaSupport;
-use super::super::attention_mma::catalog;
-use super::super::attention_mma::catalog::Variant;
-use super::super::attention_mma::f16;
-use super::super::attention_oxide;
-use super::super::attention_oxide::Support as OxideSupport;
 use super::ladder::Ladder;
 use super::pooled;
+use crate::launch::attention_mma;
+use crate::launch::attention_mma::Support as MmaSupport;
+use crate::launch::attention_mma::catalog;
+use crate::launch::attention_mma::catalog::Variant;
+use crate::launch::attention_mma::f16;
+use crate::launch::attention_oxide;
+use crate::launch::attention_oxide::Support as OxideSupport;
 pub use infer_cuda_kernels::contract::VERIFY_LANES;
 pub(super) use infer_cuda_kernels::contract::{STACKED_LANE_ROWS, STACKED_ROWS};
 use infer_ir::kernel_catalog::ArtifactSet;
@@ -268,8 +269,8 @@ pub fn sparse_scratch_bytes(
 
 pub struct Workspace {
     oxide_available: bool,
-    mma: Option<attention_mma::Workspace>,
-    mma_f16: Option<attention_mma::Workspace>,
+    mma: Option<launch_eligibility::Workspace>,
+    mma_f16: Option<launch_eligibility::Workspace>,
     pub(in crate::resident) oxide: Option<attention_oxide::Support>,
     pub(in crate::resident) shared: Option<attention_oxide::Support>,
     vector: Option<attention_oxide::Support>,
@@ -359,7 +360,7 @@ impl Workspace {
         Ok(Self {
             #[cfg(test)]
             taps: taps::Taps::default(),
-            oxide_available: attention_oxide::Support::eligible(device, graph),
+            oxide_available: takes_oxide(device, graph),
             mma: None,
             mma_f16: None,
             oxide: None,
@@ -480,7 +481,7 @@ impl Workspace {
                     )
             });
         if any_f16 {
-            match attention_mma::Workspace::new(
+            match launch_eligibility::Workspace::new(
                 device,
                 graph,
                 weights,
@@ -504,7 +505,7 @@ impl Workspace {
             }
         }
         if !any_f16 {
-            self.mma = attention_mma::Workspace::new(
+            self.mma = launch_eligibility::Workspace::new(
                 device,
                 graph,
                 weights,

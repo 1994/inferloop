@@ -1,9 +1,8 @@
-use super::super::ragged_batch::{
+use crate::launch::ragged_batch::{
     INACTIVE_READOUT_ROW, INACTIVE_ROLE_CODE, INACTIVE_SLOT_ID, INACTIVE_STATE_POSITION,
-    INACTIVE_TOKEN_ID, PackedRaggedBuffers, RAGGED_BATCH_INFO_STRIDE, RAGGED_BUCKETS,
-    RAGGED_HEADER_MAX_KV_LEN, RAGGED_HEADER_NUM_SEGMENTS, RAGGED_HEADER_TOTAL_CTAS,
-    RAGGED_HEADER_TOTAL_TOKENS, RAGGED_META_STRIDE, RaggedGeometry, SegmentInput, SegmentRole,
-    pack_into, select_bucket,
+    INACTIVE_TOKEN_ID, PackedRaggedBuffers, RAGGED_BATCH_INFO_STRIDE, RAGGED_HEADER_NUM_SEGMENTS,
+    RAGGED_HEADER_TOTAL_CTAS, RAGGED_HEADER_TOTAL_TOKENS, RAGGED_META_STRIDE, RaggedGeometry,
+    SegmentInput, SegmentRole, pack_into,
 };
 
 fn base_geometry() -> RaggedGeometry {
@@ -15,16 +14,6 @@ fn base_geometry() -> RaggedGeometry {
         group_size: 4,
         cta_tile_q: 16,
     }
-}
-
-#[test]
-fn select_bucket_covers_boundaries() {
-    assert_eq!(select_bucket(0), None);
-    assert_eq!(select_bucket(1), Some(16));
-    assert_eq!(select_bucket(16), Some(16));
-    assert_eq!(select_bucket(17), Some(32));
-    assert_eq!(select_bucket(1024), Some(*RAGGED_BUCKETS.last().unwrap()));
-    assert_eq!(select_bucket(1025), None);
 }
 
 #[test]
@@ -85,7 +74,8 @@ fn pack_into_packs_mixed_segments_and_pads_tail() {
     assert_eq!(out.kv_tile_indices, vec![0, 0, 0, 0]);
     assert_eq!(out.header[RAGGED_HEADER_TOTAL_CTAS], 4);
     assert_eq!(out.header[RAGGED_HEADER_NUM_SEGMENTS], 3);
-    assert_eq!(out.header[RAGGED_HEADER_MAX_KV_LEN], 9);
+    let [_, _, max_kv_len, _] = out.header;
+    assert_eq!(max_kv_len, 9);
     assert_eq!(out.header[RAGGED_HEADER_TOTAL_TOKENS], 9);
 
     assert_eq!(out.row_meta.len(), 16 * RAGGED_META_STRIDE);

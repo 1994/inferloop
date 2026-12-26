@@ -7,9 +7,9 @@
 use super::exact;
 use super::{Choice, Key, Shape, current_digest, reference};
 use crate::device::CudaDevice;
-use crate::resident::attention_oxide::Support;
-use crate::resident::attention_oxide::shared_identity;
-use crate::resident::attention_oxide::vector_identity;
+use crate::launch::attention_oxide::Support;
+use crate::launch::attention_oxide::shared_identity;
+use crate::launch::attention_oxide::vector_identity;
 use crate::tuning::MIN_CONFIRM_SPEEDUP;
 use crate::tuning::qualify::{Case, Qualification};
 use crate::tuning::resident_gemm::ResidentTuningSession;

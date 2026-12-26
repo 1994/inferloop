@@ -35,7 +35,7 @@ use super::arena::SlotMemory;
 use super::nvfp4_gemm;
 use super::nvfp4_gemm::{MlpExtents, MlpScales};
 use super::program;
-use crate::tuning::prefill::{narrow_dense_layout, vendor_dense};
+use crate::strategy::projection::{narrow_dense_layout, vendor_dense};
 use infer_core::{Result, TensorId};
 const MMA_FP8_FUSED3_MIN_ROWS: usize = 128;
 const MMA_FP8_FUSED3_TILE_ROWS: usize = 64;

@@ -1,5 +1,5 @@
 //! Matrices over cuTile tensors, for tests that build weights or launch reference kernels on them.
-use super::super::projection::Matrix;
+use super::super::Matrix;
 use crate::device::device_error;
 use crate::kernel_source::runtime::Allocation;
 use cutile::prelude::*;

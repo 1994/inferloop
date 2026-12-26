@@ -1,6 +1,6 @@
 use super::super::attention_lowering::*;
 use crate::constants::ATTENTION_SPLIT_THRESHOLD;
-use crate::resident::attention_mma::catalog::Variant;
+use crate::launch::attention_mma::catalog::Variant;
 use crate::tuning::attention::Choice;
 use infer_cuda_kernels::contract::VERIFY_LANES;
 

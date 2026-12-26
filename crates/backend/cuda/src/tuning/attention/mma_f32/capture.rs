@@ -10,7 +10,7 @@ use crate::constants::METADATA_FIELDS;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::identity::{AttentionShape, attention_candidates};
 use crate::kernel_source::runtime::{Allocation, Graph};
-use crate::resident::attention_mma;
+use crate::launch::attention_mma;
 use crate::tuning::jit_identity::JitIdentity;
 use infer_core::digest::lower_hex;
 use infer_core::{Error, Result};

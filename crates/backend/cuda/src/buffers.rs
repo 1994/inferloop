@@ -1,6 +1,6 @@
 //! Contract buffers over device memory, below every module that records a launch.
 use crate::kernel_source::runtime::DType;
-use crate::kernel_source::runtime::{Allocation, Element};
+use crate::kernel_source::runtime::{Allocation, Element, Watch};
 use infer_core::{Error, ErrorCode, Result};
 use infer_cuda_kernels::contract::{Buffer, KvCache, KvElement};
 use std::sync::Arc;
@@ -63,6 +63,93 @@ impl<'a, T> RowMajor<'a, T> {
             rows,
             columns,
         })
+    }
+}
+
+/// A row-major `[rows, columns]` matrix in device memory; a graph that records it keeps it alive.
+pub struct Matrix<T: DType> {
+    memory: Allocation<T>,
+    rows: usize,
+    columns: usize,
+}
+
+impl<T: DType> Clone for Matrix<T> {
+    fn clone(&self) -> Self {
+        Self {
+            memory: self.memory.clone(),
+            rows: self.rows,
+            columns: self.columns,
+        }
+    }
+}
+
+impl<T: DType> Matrix<T> {
+    /// Wrap an already-uploaded row-major `[rows, columns]` device allocation.
+    /// # Errors
+    /// Rejects a `shape` that is not a matrix covering `memory`.
+    pub fn from_allocation(memory: Allocation<T>, shape: &[usize]) -> Result<Self> {
+        let &[rows, columns] = shape else {
+            return Err(Error::invalid("weight matrix rank"));
+        };
+        if rows.checked_mul(columns) != Some(memory.len()) {
+            return Err(Error::invalid("weight matrix shape"));
+        }
+        Ok(Self {
+            memory,
+            rows,
+            columns,
+        })
+    }
+
+    #[must_use]
+    pub const fn rows(&self) -> usize {
+        self.rows
+    }
+
+    #[must_use]
+    pub const fn columns(&self) -> usize {
+        self.columns
+    }
+
+    #[must_use]
+    pub const fn shape(&self) -> [usize; 2] {
+        [self.rows, self.columns]
+    }
+
+    /// Elements, which for packed FP4 count byte pairs of codes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.memory.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.memory.is_empty()
+    }
+
+    #[must_use]
+    pub const fn allocation(&self) -> &Allocation<T> {
+        &self.memory
+    }
+
+    /// Identifies the weight's memory while it lives; see [`Allocation::identity`].
+    #[must_use]
+    pub fn identity(&self) -> usize {
+        self.memory.identity()
+    }
+
+    /// A handle on the weight's memory that does not keep it alive.
+    #[must_use]
+    pub fn watch(&self) -> Watch {
+        self.memory.watch()
+    }
+}
+
+impl<T: DType + Element> Operand for Matrix<T> {
+    type Marker = T::Marker;
+
+    fn operand(&self) -> Result<Buffer<'_, T::Marker>> {
+        Ok(self.memory.operand())
     }
 }
 

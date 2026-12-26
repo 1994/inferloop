@@ -58,7 +58,8 @@
 - 非服务层 crate（除 `testing/storage/*`）不依赖 `infer-service-spi`；
 - `model/input` 只依赖 `infer-core`、`infer-ir` 与 `infer-spi`，不引入权重容器与模型加载；
 - `frontdoor` 只依赖 `infer-model-input`（生产依赖禁止引入 `infer-models`），且不引用具体模型预处理函数；
-- CUDA host 内部单向分层：`buffers` → `device` → `mlp` → `tuning` → `resident` → `loading` → `executor`，后者可以用前者，反之不行；完整顺序含其余模块，见 `CUDA_LAYERS`，尚存的反向引用登记在 `CUDA_BACKFLOW`，只减不增；
+- CUDA host 内部单向分层：`buffers`（操作数）→ `device`（设备）→ `mlp`（投影权重）→ `launch`（发射 kernel）→ `tuning`（选择 kernel）→ `resident`（图）→ `loading`（装载）→ `executor`（执行）。模块只能使用排在自己前面的模块，没有例外；全部模块的次序见 `tools/check/layout.py` 的 `CUDA_LAYERS`；
+- `launch` 只认识形状与缓冲，`tuning` 只在形状上比较发射方式；哪些形状需要 kernel 由 `resident` 从模型图枚举；
 - 上面的 crate 表与 workspace 中 `crates/` 下的成员一致；
 - facade `lib.rs` 不跨 crate 重导出（`cuda` 伴生 `cuda-kernels` 除外）且不暴露双公开路径。
 

@@ -11,7 +11,7 @@ mod vision;
 use crate::device::cublaslt::{gemm_bf16, gemm_bf16_out};
 use crate::device::{CudaDevice, PinnedUpload, Readbacks, device_error};
 use crate::kernel_source::runtime::{Allocation, bf16};
-use crate::loading::floats;
+use crate::stored_weights::floats;
 use crate::tuning::encoder::{EncoderKernelPlan, Shape};
 use infer_core::{Error, Result, StateId};
 use infer_cuda_kernels::contract::{

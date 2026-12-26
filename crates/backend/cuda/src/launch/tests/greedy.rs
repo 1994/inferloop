@@ -1,5 +1,5 @@
-use super::super::readout::greedy::*;
 use crate::device::{CudaDevice, device_error};
+use crate::launch::greedy::*;
 use cutile::prelude::DeviceOp;
 use infer_core::Result;
 use infer_ir::Sampling;

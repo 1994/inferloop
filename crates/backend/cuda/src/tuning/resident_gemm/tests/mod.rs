@@ -1,9 +1,9 @@
 use super::*;
 use crate::device::DeviceProfile;
+use crate::device::paired_timing::ordered_times;
 use crate::mlp::Matrix;
 use crate::resident::ProgramGeometry;
 use crate::strategy::LinearTiling;
-use crate::tuning::measure::ordered_times;
 use crate::tuning::scope::DeviceScope;
 use crate::tuning::search::Evidence;
 use crate::tuning::tiles::QUANT_GEMM_TILE;

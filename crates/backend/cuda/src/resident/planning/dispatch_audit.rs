@@ -3,15 +3,15 @@ use crate::AttentionProfile;
 use crate::constants::PREFILL_LANES;
 use crate::device::{cublaslt, vendor_fp8};
 use crate::mlp::ProjectionWeight;
-use crate::resident::attention_mma::node_eligible;
 use crate::resident::batch::{Dispatch32, dispatch32};
+use crate::resident::launch_eligibility::node_eligible;
 use crate::resident::moe::ExpertStorage;
 use crate::resident::program::ProgramWeights;
 use crate::resident::projection_lowering::{Format, Lowering, Mode, Quantized, lower};
 use crate::resident::readout::prompt_logits;
 use crate::resident::recurrent_prefill::{delta_chunk_enabled, delta_chunk_ordered};
+use crate::strategy::projection::vendor_dense;
 use crate::tuning::attention::decode::partitions;
-use crate::tuning::prefill::vendor_dense;
 use infer_cuda_kernels::contract::NARROW_GRANULE;
 use infer_cuda_kernels::contract::catalog::{
     ATTENTION_DECODE_SPLIT_KV, ATTENTION_PREFILL_CANONICAL, ATTENTION_PREFILL_FLASHINFER_BF16,
