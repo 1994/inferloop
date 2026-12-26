@@ -206,6 +206,8 @@ impl CudaExecutor {
         maximum: usize,
         scratch: u64,
     ) -> Result<StdResult<usize, Refusal>> {
+        self.sync_ledger_dynamic();
+        let available_bytes = self.ledger.available_bytes();
         let Some(sequence) = self.states.get_mut(&state) else {
             return Ok(Ok(0));
         };
@@ -230,7 +232,8 @@ impl CudaExecutor {
             sequence,
             pools: draft_pool,
             draft_model,
-            reserved: scratch.saturating_add(self.loaded.profile().device_headroom_bytes()),
+            reserved: scratch,
+            available_bytes,
             refusal: None,
         };
         match self.prefix.reuse(tokens, maximum, &mut restore) {

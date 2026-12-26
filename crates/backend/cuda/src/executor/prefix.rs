@@ -119,33 +119,16 @@ struct HostDemoter<'a> {
     slots: Option<&'a mut SlotPool>,
     /// Bytes of the host tier: a larger snapshot could not be kept there.
     limit: u64,
-    /// Configured driver-visible VRAM cap (`--gpu-memory-utilization`), when set.
-    memory_budget: Option<u64>,
+    /// Available device bytes from the memory ledger (zero driver queries in a step).
+    available_bytes: u64,
 }
 
 impl HostDemoter<'_> {
     /// Whether gathering the pages of a `tokens`-long prefix is worth its device memory: the host
-    /// tier can keep the copy beside the snapshot's `unpaged` bytes, it fits without the
-    /// headroom kept for the driver, and it does not spike driver-visible VRAM past the
-    /// configured utilization cap.
-    fn can_gather(&self, pool: &SlotPool, tokens: usize, unpaged: u64) -> Result<bool> {
+    /// tier can keep the copy beside the snapshot's `unpaged` bytes, and the ledger has room.
+    fn can_gather(&self, pool: &SlotPool, tokens: usize, unpaged: u64) -> bool {
         let bytes = pool.gathered_bytes(tokens);
-        let headroom = self.device.profile()?.device_headroom_bytes();
-        if bytes.saturating_add(unpaged) > self.limit
-            || self
-                .device
-                .allocatable_memory_bytes(ColdPath::legacy_step_boundary())?
-                < headroom.saturating_add(bytes)
-        {
-            return Ok(false);
-        }
-        if let Some(limit) = self.memory_budget {
-            let (free, total) = self.device.memory_info(ColdPath::legacy_step_boundary())?;
-            if total.saturating_sub(free).saturating_add(bytes) > limit {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        bytes.saturating_add(unpaged) <= self.limit && bytes <= self.available_bytes
     }
 }
 
@@ -174,18 +157,13 @@ pub(super) fn handle_demote_result<T>(
     }
 }
 
-fn on_demote_capacity(device: &CudaDevice, tokens: usize, error: &Error) -> Result<()> {
+fn on_demote_capacity(tokens: usize, error: &Error) {
     tracing::warn!(
         target: "infer::cuda",
         %error,
         tokens,
         "host prefix demotion skipped due to device memory pressure; dropping evicted GPU prefix"
     );
-    match device.reclaim_barrier(ColdPath::legacy_step_boundary()) {
-        Ok(()) => Ok(()),
-        Err(barrier) if classify_best_effort_prefix_error(&barrier) => Ok(()),
-        Err(barrier) => Err(barrier),
-    }
 }
 
 impl PrefixDemote<Snapshot, HostSnapshot> for HostDemoter<'_> {
@@ -201,7 +179,7 @@ impl PrefixDemote<Snapshot, HostSnapshot> for HostDemoter<'_> {
         let mut sink = HostSink::Parked(self.shelf.pack());
         if hot.target.pages()
             && let Some(pool) = self.slots.as_deref()
-            && !self.can_gather(pool, token_count, hot.bytes())?
+            && !self.can_gather(pool, token_count, hot.bytes())
         {
             return Ok(None);
         }
@@ -209,7 +187,8 @@ impl PrefixDemote<Snapshot, HostSnapshot> for HostDemoter<'_> {
             match self.slots.as_deref_mut() {
                 Some(pool) => {
                     handle_demote_result(pool.export_published_kv(tokens, device), |error| {
-                        on_demote_capacity(device, token_count, error)
+                        on_demote_capacity(token_count, error);
+                        Ok(())
                     })?
                 }
                 None => return Ok(None),
@@ -219,14 +198,18 @@ impl PrefixDemote<Snapshot, HostSnapshot> for HostDemoter<'_> {
         };
         let Some(target) = handle_demote_result(
             hot.target.to_host(&mut sink, published_kv.as_ref()),
-            |error| on_demote_capacity(device, token_count, error),
+            |error| {
+                on_demote_capacity(token_count, error);
+                Ok(())
+            },
         )?
         else {
             return Ok(None);
         };
         let draft = match hot.draft {
             Some(draft) => match handle_demote_result(draft.to_host(&mut sink), |error| {
-                on_demote_capacity(device, token_count, error)
+                on_demote_capacity(token_count, error);
+                Ok(())
             })? {
                 Some(demoted) => Some(demoted),
                 None => return Ok(None),
@@ -235,7 +218,8 @@ impl PrefixDemote<Snapshot, HostSnapshot> for HostDemoter<'_> {
         };
         let ring = match hot.ring.as_ref() {
             Some(ring) => match handle_demote_result(sink.park_ring(ring).map(Some), |error| {
-                on_demote_capacity(device, token_count, error)
+                on_demote_capacity(token_count, error);
+                Ok(())
             })? {
                 Some(demoted) => Some(demoted),
                 None => return Ok(None),
@@ -266,7 +250,6 @@ pub struct PrefixStore {
     /// Host memory of the cold tier.
     shelf: HostShelf,
     cold_budget: u64,
-    memory_budget: Option<u64>,
 }
 
 impl PrefixStore {
@@ -281,7 +264,6 @@ impl PrefixStore {
         block_size: usize,
         hot_budget: u64,
         (cold_budget, pinned_ahead): (u64, u64),
-        memory_budget: Option<u64>,
     ) -> Result<Self> {
         let cache = TieredPrefixCache::with_policy(
             binding,
@@ -294,7 +276,6 @@ impl PrefixStore {
             cache,
             shelf: HostShelf::new(device.tile(), pinned_ahead),
             cold_budget,
-            memory_budget,
         })
     }
 
@@ -389,8 +370,9 @@ impl PrefixStore {
         device: &CudaDevice,
         slots: Option<&mut SlotPool>,
         snapshot: CachedPrefix,
+        available_bytes: u64,
     ) -> Result<()> {
-        self.publish_for_session(device, slots, snapshot, None)
+        self.publish_for_session(device, slots, snapshot, None, available_bytes)
     }
 
     /// Publish a completed device snapshot tagged with an optional workspace `session`.
@@ -403,6 +385,7 @@ impl PrefixStore {
         slots: Option<&mut SlotPool>,
         snapshot: CachedPrefix,
         session: Option<SessionId>,
+        available_bytes: u64,
     ) -> Result<()> {
         let before_demotions = self.cache.demotions;
         let mut demoter = HostDemoter {
@@ -410,7 +393,7 @@ impl PrefixStore {
             shelf: &self.shelf,
             slots,
             limit: self.cold_budget,
-            memory_budget: self.memory_budget,
+            available_bytes,
         };
         let _ = self
             .cache
@@ -438,6 +421,7 @@ impl PrefixStore {
         slots: Option<&mut SlotPool>,
         snapshot: CachedPrefix,
         session: Option<SessionId>,
+        available_bytes: u64,
     ) -> Result<()> {
         let before_demotions = self.cache.demotions;
         let mut demoter = HostDemoter {
@@ -445,7 +429,7 @@ impl PrefixStore {
             shelf: &self.shelf,
             slots,
             limit: self.cold_budget,
-            memory_budget: self.memory_budget,
+            available_bytes,
         };
         let _ = self
             .cache
@@ -465,13 +449,18 @@ impl PrefixStore {
 
     /// Reclaim one hot-tier snapshot from VRAM, demoting it to host RAM if supported. Whether a
     /// snapshot left the hot tier; a failed demotion drops it, which frees its memory as well.
-    pub fn evict_hot(&mut self, device: &CudaDevice, slots: Option<&mut SlotPool>) -> bool {
+    pub fn evict_hot(
+        &mut self,
+        device: &CudaDevice,
+        slots: Option<&mut SlotPool>,
+        available_bytes: u64,
+    ) -> bool {
         let mut demoter = HostDemoter {
             device,
             shelf: &self.shelf,
             slots,
             limit: self.cold_budget,
-            memory_budget: self.memory_budget,
+            available_bytes,
         };
         match self.cache.evict_hot_with(&mut demoter) {
             Ok(reclaimed) => reclaimed,
@@ -525,6 +514,8 @@ pub(super) struct Restore<'a> {
     pub draft_model: Option<&'a mut DraftModelEngine>,
     /// Device bytes an upload must leave free: they are promised to someone else.
     pub reserved: u64,
+    /// Available device bytes reported by the memory ledger.
+    pub available_bytes: u64,
     /// Set when the hook failed before restoring anything; the prompt can prefill instead.
     pub refusal: Option<Refusal>,
 }
@@ -559,15 +550,11 @@ impl Restore<'_> {
         ))
     }
 
-    /// Check that the device can hold `bytes` more without taking memory promised to others.
+    /// Check that the ledger has room for `bytes` more without taking memory promised to others.
     /// # Errors
-    /// A capacity error, with [`Self::refusal`] set, when it cannot; or the device's failure.
+    /// A capacity error, with [`Self::refusal`] set, when it cannot.
     fn spare(&mut self, bytes: u64) -> Result<()> {
-        if self
-            .device
-            .allocatable_memory_bytes(ColdPath::legacy_step_boundary())?
-            >= self.reserved.saturating_add(bytes)
-        {
+        if self.available_bytes >= self.reserved.saturating_add(bytes) {
             return Ok(());
         }
         self.refusal = Some(Refusal::Memory(bytes));

@@ -605,12 +605,21 @@ impl CudaExecutor {
             .ok()
             .and_then(Option::as_ref)
             .map_or(0, |s| s.bytes);
+        self.sync_ledger_dynamic();
+        let available_bytes = self.ledger.available_bytes();
+        let device = self.loaded.device();
         let published = snapshot.and_then(|snapshot| {
             snapshot.map_or(Ok(()), |snapshot| {
-                self.prefix
-                    .publish_for_session(device, self.slots.as_mut(), snapshot, session)
+                self.prefix.publish_for_session(
+                    device,
+                    self.slots.as_mut(),
+                    snapshot,
+                    session,
+                    available_bytes,
+                )
             })
         });
+        self.sync_ledger_dynamic();
         self.finish_publish_result(published, snapshot_bytes, covered);
     }
 
@@ -697,9 +706,7 @@ impl CudaExecutor {
                 });
             }
             self.slots_dirty = true;
-            if let Err(error) = self.enforce_driver_memory_budget() {
-                tracing::warn!(target: "infer::cuda", %error, "driver memory trim after slot release failed");
-            }
+            self.enforce_driver_memory_budget();
             return Ok(());
         }
         if !state.poisoned {
@@ -707,9 +714,7 @@ impl CudaExecutor {
             state.hidden.clear();
             self.pool.retain(state);
         }
-        if let Err(error) = self.enforce_driver_memory_budget() {
-            tracing::warn!(target: "infer::cuda", %error, "driver memory trim after release failed");
-        }
+        self.enforce_driver_memory_budget();
         Ok(())
     }
     /// Lease a block-draft ring to a speculating sequence; without a free ring it decodes plainly.
