@@ -1,4 +1,5 @@
 //! Host and RTX 5090 parity tests for [`RaggedProgram`] multi-bucket CUDA Graphs.
+use crate::buffers::RowMajor;
 use crate::constants::{CONV_KERNEL_SIZE, KV_BLOCK_TOKENS};
 use crate::device::CudaDevice;
 use crate::diagnostics::GraphProfileScope;
@@ -6,7 +7,6 @@ use crate::kernel_source::kernels as tile_kernels;
 use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::mlp::{Matrix, ProjectionWeight};
 use crate::resident::arena::ActivationDtype;
-use crate::resident::buffers::RowMajor;
 use crate::resident::narrow_kv::{KvLayout, NarrowCaches, NarrowElement, NarrowState};
 use crate::resident::ragged_batch::{
     PackedRaggedBuffers, RAGGED_BATCH_INFO_STRIDE, RAGGED_HEADER_WORDS,

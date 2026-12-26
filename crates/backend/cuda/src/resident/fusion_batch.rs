@@ -1,11 +1,11 @@
 //! Exact prompt fusion: original row normalization, then shared-weight F32 projection.
-use super::buffers::buffer;
 use super::program;
 use super::{
     ActivationArena, ProgramWeights,
     batch::BatchBuilder,
     capture::{Capture, CaptureMode, error},
 };
+use crate::buffers::buffer;
 use crate::constants::AUX_KERNEL_TILE;
 use crate::constants::METADATA_FIELDS;
 use crate::kernel_source::runtime::Allocation;

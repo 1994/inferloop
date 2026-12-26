@@ -23,9 +23,9 @@ use super::tests::gated_norm_discovery;
 use super::{
     ActivationArena, ProgramWeights,
     arena::{ActivationDtype, SlotMemory},
-    buffers::{RowMajor, buffer},
     program::FusionWeights,
 };
+use crate::buffers::{RowMajor, buffer};
 use crate::constants::CB_DECODE_SLOTS;
 use crate::constants::DEFAULT_TILE_COLUMNS;
 use crate::constants::DEFAULT_TILE_ROWS;

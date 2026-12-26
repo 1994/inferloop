@@ -1,6 +1,6 @@
 # 第 12 章 CUDA 后端
 
-CUDA 后端由两个 crate 组成：`infer-backend-cuda`（host：提交协议、常驻图、状态、调优）和 `infer-cuda-kernels`（kernel 契约与实现）。核心规则是：**设备事实归 CUDA，决策归 engine**；**kernel 只是实现，不决定页格式、workspace 或调度**。
+CUDA 后端由三个 crate 组成：`infer-backend-cuda`（host：提交协议、常驻图、状态、调优）、`infer-cuda-kernels`（kernel 契约与预编译实现）和可选的 `infer-cuda-cutile`（同一契约的 cuTile 实现）。核心规则是：**设备事实归 CUDA，决策归 engine**；**kernel 只是实现，不决定页格式、workspace 或调度**。
 
 ## 12.1 分层
 
@@ -29,6 +29,7 @@ runtime                  submit / poll，不重建拓扑
 | 路径 | 职责 |
 |---|---|
 | `src/device.rs`、`src/device/` | 设备、stream、内存、能力查询；cuBLASLt、回读、上传、nvJPEG 图像预处理 |
+| `src/buffers.rs` | launch 操作数：设备内存到契约 `Buffer` 的借用视图，位于所有录制模块之下 |
 | `src/executor/` | provider、owner、submit/poll、状态、池、前缀、profile |
 | `src/resident/` | 常驻图、capture、slot 批处理、attention / GEMM / MoE / 推测 / 卷积程序 |
 | `src/loading/` | 权重、量化、workspace 预算、并发推导 |
@@ -37,7 +38,7 @@ runtime                  submit / poll，不重建拓扑
 | `src/registry.rs`、`src/strategy.rs` | kernel 注册与能力声明、几何候选 |
 | `baselines/tuning.json` | 按设备身份随包分发的实测配置 |
 | `cuda-kernels/src/contract/` | host 可见契约：架构（`target.rs`）、Plan、Recording、算子族 trait |
-| `cuda-kernels/src/tile/<family>` | cuTile kernel |
+| `cuda-cutile/src/tile/<family>` | cuTile kernel，仅 `cuda-tile` 构建 |
 | `cuda-kernels/src/aot/<family>` | 驱动 launcher 与 `.cu` 源码 |
 | `cuda-kernels/kernels/` | AOT 制品（PTX / cubin / `.so`）与清单 |
 
@@ -92,7 +93,7 @@ BF16 arena 里仍有一部分槽是 F32，由 `ActivationArena::wide_tensors` �
 
 | 要做的事 | 改这里 | 不要做 |
 |---|---|---|
-| 新增通用算子 | `cuda-kernels/src/tile/<family>/` 或 `aot/<family>/`；host 一个调用点；新操作才改 `registry.rs` | 在 host 里写 `#[cutile::module]` |
+| 新增通用算子 | `cuda-kernels/src/aot/<family>/`（cuTile 版本在 `cuda-cutile/src/tile/<family>/`）；host 一个调用点；新操作才改 `registry.rs` | 在 host 里写 `#[cutile::module]` |
 | 改 AOT kernel | `kernels/<name>/*.cu` 与清单；`kernels.py rebuild` 到新目录 | 覆盖已有制品或手改 hash |
 | 接入新 kernel 或外部库 | `contract/catalog.rs` 声明 cell（契约、几何、目标、制品）；实现进 `aot/` 或 `tile/` 并经 `Kernels` 录制 | 在 host 按框架或型号分支、绕过目录自选实现 |
 | 新增架构 | `target.rs`、新架构制品、tuning 候选与 baseline | 在 host 按 GPU 型号分支 |

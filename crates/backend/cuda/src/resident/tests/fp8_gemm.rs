@@ -1,6 +1,6 @@
 use super::super::fp8_gemm::kernels;
+use crate::buffers::cutile;
 use crate::device::CudaDevice;
-use crate::resident::buffers::cutile;
 use cuda_core::f8e4m3fn;
 use cutile::error::tensor_error;
 use cutile::prelude::*;

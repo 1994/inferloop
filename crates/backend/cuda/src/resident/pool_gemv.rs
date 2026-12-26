@@ -3,9 +3,9 @@
 #[cfg(feature = "cuda-tile")]
 pub use crate::kernel_source::tile::projection::pool_gemv as kernels;
 
-use super::buffers::{RowMajor, buffer};
 use super::capture::error;
 use super::projection_lowering::Format;
+use crate::buffers::{RowMajor, buffer};
 use crate::tuning::pool_dense::{self, Choice};
 use crate::tuning::projection_budget::ProjectionShape;
 use crate::{mlp::ProjectionWeight, strategy::LinearTiling};

@@ -1,5 +1,5 @@
 //! The cuTile source of the `pool_gemv_bf16` cell, through the contract, against the shared cases.
-use crate::resident::buffers::buffer;
+use crate::buffers::buffer;
 use crate::resident::capture::error;
 use crate::strategy::LinearTiling;
 pub use infer_cuda_acceptance::pool_gemv as acceptance;

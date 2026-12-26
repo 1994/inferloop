@@ -7,6 +7,7 @@ mod recurrent_profile;
 pub use recurrent_profile::RecurrentProfile;
 pub mod attention;
 pub mod benchmark;
+pub(crate) mod buffers;
 pub(crate) mod constants;
 pub mod device;
 pub mod diagnostics;

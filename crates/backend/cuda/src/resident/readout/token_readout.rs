@@ -1,12 +1,12 @@
 //! Exact plain-greedy output for contiguous or separately allocated resident logits.
 use super::exact_lm_head::{ExactLmHeadIndex, ExactLmHeadScratch};
 use super::greedy::Greedy;
+use crate::buffers::buffer;
 use crate::device::{CudaDevice, ReadbackSource, Readbacks};
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::Graph;
 use crate::resident::ProgramWeights;
 use crate::resident::batch;
-use crate::resident::buffers::buffer;
 use crate::tuning::greedy::select;
 use infer_core::{Error, Result};
 #[cfg(test)]

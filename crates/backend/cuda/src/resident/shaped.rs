@@ -1,6 +1,6 @@
 //! Device memory with the dimensions host code reads it as.
-use super::buffers::Operand;
 use crate::RecurrentProfile;
+use crate::buffers::Operand;
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::{Allocation, DType, Element, HeadMajor, Transfers, bf16};
 use infer_core::{Error, Result};

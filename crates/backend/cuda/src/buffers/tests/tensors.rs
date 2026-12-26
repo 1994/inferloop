@@ -1,5 +1,5 @@
 //! Rank-2 cuTile tensors as row-major operands, for tests that still launch over tensors.
-use super::super::super::buffers::{RowMajor, buffer, error};
+use crate::buffers::{RowMajor, buffer};
 use crate::device::device_error;
 use crate::kernel_source::runtime::{Element, cutile_scope};
 use cutile::prelude::*;
@@ -11,9 +11,9 @@ use infer_cuda_kernels::contract::Recording;
 /// Rejects tensors that are not contiguous matrices.
 pub fn tensor_rows<E: DType + Element>(tensor: &Tensor<E>) -> Result<RowMajor<'_, E::Marker>> {
     let [rows, columns] = tensor.shape() else {
-        return Err(error("operand is not a matrix"));
+        return Err(device_error("operand is not a matrix"));
     };
-    let dimension = |value: &i32| usize::try_from(*value).map_err(error);
+    let dimension = |value: &i32| usize::try_from(*value).map_err(device_error);
     RowMajor::new(buffer(tensor)?, dimension(rows)?, dimension(columns)?)
 }
 

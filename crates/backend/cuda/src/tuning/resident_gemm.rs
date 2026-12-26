@@ -13,6 +13,8 @@ use super::search::{self, Protocol, Record};
 use super::store::TuningStore;
 #[cfg(test)]
 use super::store::machine_table_path;
+use crate::buffers::RowMajor;
+use crate::buffers::buffer;
 use crate::constants::FP4_MMA_MIN_ROWS;
 use crate::constants::NVFP4_GROUP_SIZE;
 use crate::constants::NVFP4_QUANT_CODES_TILE;
@@ -21,8 +23,6 @@ use crate::kernel_source::identity;
 use crate::kernel_source::jit::JitOptions;
 use crate::kernel_source::runtime::{Allocation, Graph, Watch};
 use crate::kernel_source::runtime::{f4e2m1fnx2, f8e4m3fn};
-use crate::resident::buffers::RowMajor;
-use crate::resident::tensor_buffer as buffer;
 use crate::tuning::jit_identity::JitIdentity;
 use crate::tuning::tiles::{
     COLUMN_TILES, PROMPT_GEMM_TILE_ROWS, QUANT_GEMM_TILE, ROW_TILES, WIDE_PROMPT_COLUMNS,

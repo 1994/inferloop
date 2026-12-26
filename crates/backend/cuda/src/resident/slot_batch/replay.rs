@@ -7,11 +7,11 @@
 //! and the committed records in registers, and folds them back into the checkpoint once the ring
 //! would no longer hold another round. See `docs/architecture/speculation.md`.
 use super::recurrent::{ValueDevice, covers, fused_block, value_split};
+use crate::buffers::buffer;
 use crate::constants::{MAX_VERIFICATION_WIDTH, METADATA_FIELDS};
 use crate::device::{CudaDevice, PinnedUpload, device_error};
 use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::resident::batch::States;
-use crate::resident::buffers::buffer;
 use crate::resident::capture::error;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{

@@ -1,11 +1,11 @@
 use super::{Capture, CaptureMode, error};
+use crate::buffers::{buffer, kv_cache};
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::constants::WIDE_PREFILL_LANES;
 use crate::resident::{
     ActivationDtype,
     arena::SlotMemory,
     attention_lowering::{Lowering, Mode, Prepared, lower},
-    buffers::{buffer, kv_cache},
 };
 use crate::tuning::attention::Choice;
 use infer_core::Result;

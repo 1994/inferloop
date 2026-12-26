@@ -1,8 +1,8 @@
 //! Packed expert banks (NVFP4 with a per-expert factor, MXFP8, `Q8_0`) against an F64 dequantized
 //! reference of the same bytes.
+use crate::buffers::buffer;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::f16;
-use crate::resident::buffers::buffer;
 use crate::resident::capture::error;
 use cutile::prelude::*;
 use infer_core::{Error, Result};

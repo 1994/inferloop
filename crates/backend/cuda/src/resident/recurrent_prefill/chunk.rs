@@ -10,8 +10,8 @@
 //! products, TF32 for the triangular inverse);
 //! [`kernels::chunk_scan`] then carries the F32 state across chunks with four BF16 products per
 //! chunk, as the FLA and `FlashInfer` kernels do.
-use super::super::buffers::buffer;
 use super::super::capture::error;
+use crate::buffers::buffer;
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::{Allocation, bf16};
 use infer_core::Result;

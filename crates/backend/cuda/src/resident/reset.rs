@@ -1,6 +1,6 @@
 //! Clearing every recurrent and rank-1 state in place, as one replayable graph.
 use super::batch;
-pub(super) use super::buffers::buffer;
+pub(super) use crate::buffers::buffer;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::Graph;
 use infer_core::Result;

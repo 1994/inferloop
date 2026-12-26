@@ -1,9 +1,7 @@
-//! Contract buffers over tensors a resident program owns.
-use super::arena::SlotMemory;
-pub(super) use super::capture::error;
+//! Contract buffers over device memory, below every module that records a launch.
 use crate::kernel_source::runtime::DType;
 use crate::kernel_source::runtime::{Allocation, Element};
-use infer_core::Result;
+use infer_core::{Error, ErrorCode, Result};
 use infer_cuda_kernels::contract::{Buffer, KvCache, KvElement};
 use std::sync::Arc;
 
@@ -23,14 +21,6 @@ impl<T: DType + Element> Operand for Allocation<T> {
 
     fn operand(&self) -> Result<Buffer<'_, T::Marker>> {
         Ok(Self::operand(self))
-    }
-}
-
-impl Operand for SlotMemory {
-    type Marker = f32;
-
-    fn operand(&self) -> Result<Buffer<'_, f32>> {
-        self.buffer().map_err(error)
     }
 }
 
@@ -63,7 +53,10 @@ impl<'a, T> RowMajor<'a, T> {
     /// Rejects a shape that does not cover the buffer exactly.
     pub fn new(buffer: Buffer<'a, T>, rows: usize, columns: usize) -> Result<Self> {
         if rows.checked_mul(columns) != Some(buffer.len()) {
-            return Err(error("operand rows do not cover the buffer"));
+            return Err(Error::new(
+                ErrorCode::Backend,
+                "operand rows do not cover the buffer",
+            ));
         }
         Ok(Self {
             buffer,
@@ -89,5 +82,7 @@ pub fn kv_cache<'a, O: Operand<Marker: KvElement> + ?Sized>(
 }
 
 #[cfg(test)]
+mod tests;
+#[cfg(test)]
 #[cfg(feature = "cuda-tile")]
-pub use super::tests::buffers::tensors::{cutile, tensor_rows};
+pub use tests::tensors::{cutile, tensor_rows};

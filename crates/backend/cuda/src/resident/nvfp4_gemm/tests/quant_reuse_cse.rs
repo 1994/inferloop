@@ -1,11 +1,11 @@
 //! Exact activation-quantization CSE on real checkpoint gate/up pairs.
 //! No observer kernels enter either arm; snapshots and input updates stay outside replay.
 use super::super::{QuantPairPlan, Workspace, record_certified};
+use crate::buffers::{Operand, buffer, tensor_rows};
 use crate::device::device_error;
 use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::kernel_source::runtime::Graph;
-use crate::resident::buffers::{Operand, buffer, tensor_rows};
 use crate::resident::projection_lowering::{Format, quantized};
 use crate::resident::{ActivationDtype, NarrowElement};
 use crate::tuning::resident_gemm::ResidentTuningSession;

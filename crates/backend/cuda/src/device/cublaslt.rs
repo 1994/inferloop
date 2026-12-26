@@ -11,13 +11,13 @@
 use super::toolkit_paths::{LibraryProbeStatus, open_toolkit_library};
 use super::vendor_fp8;
 use super::vendor_fp8::dense_bf16::Choices;
+use crate::buffers::buffer as tensor_buffer;
 use crate::device::CudaDevice;
 use crate::device::device_error;
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::bf16;
 use crate::kernel_source::runtime::{DType, Element};
 use crate::mlp::Matrix;
-use crate::resident::tensor_buffer;
 use crate::tuning::prefill::vendor_dense;
 use infer_core::Result;
 use infer_core::{Error, ErrorCode};

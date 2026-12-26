@@ -1,9 +1,9 @@
 //! Device sampling decisions for verify, draft and decode lanes: draws and one-hot verification read
 //! only a token and a status per lane instead of the lane's logits.
+use crate::buffers::buffer;
 use crate::device::{CudaDevice, PinnedUpload, ReadbackSource, Readbacks};
 use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::resident::batch::BatchOutput;
-use crate::resident::buffers::buffer;
 use infer_core::{Error, ErrorCode, Result};
 use infer_cuda_kernels::contract::SamplePlan;
 use infer_kernel_api::abi::{SAMPLE_RESULT_WORDS, SampleMode, SampleRow, SampleStatus};

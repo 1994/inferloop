@@ -1,13 +1,13 @@
 //! Compare production chunk scans with the original 32-column arithmetic and state.
 use super::super::chunk::{Scratch, kernels, record};
+use crate::buffers::buffer;
+use crate::buffers::cutile;
 use crate::device::CudaDevice;
 use crate::kernel_source::kernels as contract_kernels;
 use crate::kernel_source::runtime::Graph;
 use crate::kernel_source::tile::recurrent::{
     SCAN_COLUMNS, WIDE_SCAN_COLUMNS, WIDE_SCAN_VALUE_HEADS,
 };
-use crate::resident::buffers::buffer;
-use crate::resident::buffers::cutile;
 use cutile::bench::{BenchOptions, do_bench_paired};
 use cutile::error::tensor_error;
 use cutile::half::bf16;

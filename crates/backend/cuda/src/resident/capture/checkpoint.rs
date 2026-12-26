@@ -1,12 +1,10 @@
 //! State writes and their rollback snapshots share the original per-lane launch geometry.
 use super::state::value_block;
 use super::{Capture, CaptureMode, error};
+use crate::buffers::buffer;
 use crate::constants::CONV_KERNEL_SIZE;
+use crate::resident::arena::{ActivationDtype, SlotMemory};
 use crate::resident::shaped::StateTensor;
-use crate::resident::{
-    arena::{ActivationDtype, SlotMemory},
-    buffers::buffer,
-};
 use infer_core::Result;
 use infer_cuda_kernels::contract::{
     ConvBf16Buffers, ConvBuffers, DeltaBf16Buffers, DeltaBuffers, DeltaStepPlan,

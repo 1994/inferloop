@@ -1,10 +1,10 @@
 use super::super::kernels;
+use crate::buffers::cutile;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::CudaDevice;
 use crate::device::device_error;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::kernel_source::runtime::Allocation;
-use crate::resident::buffers::cutile;
 use cuda_core::f8e4m3fn;
 use cutile::bench::BenchOptions as CutileBenchOptions;
 use cutile::cutile_compiler::hints::CompileOptions;

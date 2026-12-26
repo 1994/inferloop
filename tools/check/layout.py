@@ -111,6 +111,23 @@ FUSION_DRIVERS = {"resident/capture.rs:record_program", *FUSION_DISPATCHERS}
 FUSION_MATCHER_FUNCTIONS = {
     "resident/prefill_projection/norm.rs:match_norm_consumer",
 }
+# The CUDA host's layers, lowest first: a module uses only the ones before it. Everything not listed
+# (constants, contracts, profiles) sits below them.
+CUDA_LAYERS = ("buffers", "device", "mlp", "tuning", "resident", "loading", "executor")
+# Production files that still use a higher layer, as "module -> layer": count. Shrink-only: the
+# remaining kernel launchers, pricing helpers and weight readers move below their users.
+CUDA_BACKFLOW = {
+    "device -> mlp": 3,
+    "device -> tuning": 3,
+    "loading -> executor": 1,
+    "mlp -> loading": 1,
+    "resident -> executor": 1,
+    "resident -> loading": 3,
+    "tuning -> resident": 11,
+}
+CUDA_GROUPED_USE = re.compile(r"\buse crate::\{(.*?)\};", re.DOTALL)
+CUDA_MODULE_PATH = re.compile(r"\bcrate::(\w+)")
+
 # Artifact catalogs name the architectures they ship; everything else asks `Arch` what it can do.
 ARCHITECTURE_CATALOGS = ("resident/attention_mma/",)
 ARCH_VARIANT_WHITELIST_ALLOW = "contract/target.rs"
@@ -575,6 +592,58 @@ def check_cuda_host_ratchet(root=ROOT, baseline=None):
     print(f"CUDA host: cuTile use holds at {counts}")
 
 
+def crate_modules(text):
+    """The crate's top-level modules `text` names, also through a grouped import."""
+    code = re.sub(r"//.*", "", text)
+    names = set(CUDA_MODULE_PATH.findall(code))
+    for group in CUDA_GROUPED_USE.findall(code):
+        while "{" in group:
+            group = re.sub(r"\{[^{}]*\}", "", group)
+        names.update(re.findall(r"(?:^|,)\s*(\w+)", group))
+    return names
+
+
+def check_cuda_layering(root=ROOT, baseline=None):
+    """The CUDA host's modules use only lower layers, with a shrink-only ratchet."""
+    baseline = CUDA_BACKFLOW if baseline is None else baseline
+    host = root / CUDA_HOST
+    found = {}
+    for path in production_sources(host):
+        module = path.relative_to(host).parts[0].removesuffix(".rs")
+        if module not in CUDA_LAYERS:
+            continue
+        higher = CUDA_LAYERS[CUDA_LAYERS.index(module) + 1 :]
+        for layer in crate_modules(path.read_text()) & set(higher):
+            edge = f"{module} -> {layer}"
+            found[edge] = found.get(edge, 0) + 1
+    for edge in sorted(found.keys() | baseline.keys()):
+        count, allowed = found.get(edge, 0), baseline.get(edge, 0)
+        require(
+            count <= allowed,
+            f"{CUDA_HOST}: {count} files use a higher layer ({edge}), baseline {allowed}; move the "
+            "shared item down instead",
+        )
+        require(
+            count == allowed,
+            f"{CUDA_HOST}: `{edge}` fell to {count}; lower CUDA_BACKFLOW to hold the gain",
+        )
+    print(f"CUDA layers: {sum(found.values())} upward uses remain")
+
+
+def check_crate_table(root=ROOT):
+    """The layout chapter lists every workspace crate, and nothing else."""
+    manifest = tomllib.loads((root / "Cargo.toml").read_text())
+    members = {path for path in manifest["workspace"]["members"] if path.startswith("crates/")}
+    chapter = (root / "docs/architecture/layout.md").read_text()
+    listed = set(re.findall(r"^\| `(crates/[^`]+)` \|", chapter, re.MULTILINE))
+    require(
+        members == listed,
+        f"docs/architecture/layout.md: crate table is missing {sorted(members - listed)} and lists "
+        f"unknown {sorted(listed - members)}",
+    )
+    print(f"Layout chapter: {len(members)} crates listed")
+
+
 def check_model_name_ratchet(root=ROOT, baseline=None):
     """Backend and engine code may only lose mentions of a model or family name."""
     baseline = MODEL_NAME_COUNTS if baseline is None else baseline
@@ -822,7 +891,9 @@ def check_frontdoor_model_blindness(root=ROOT):
 if __name__ == "__main__":
     check_crates()
     check_dependency_closure()
+    check_crate_table()
     check_kernel_boundary()
+    check_cuda_layering()
     check_model_name_ratchet()
     check_dflash2_containment()
     check_fusion_matchers()

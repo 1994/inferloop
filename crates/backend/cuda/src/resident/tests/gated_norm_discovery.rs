@@ -1,8 +1,8 @@
 //! Same-address gated-norm compiler occupancy discovery; no production policy.
+use crate::buffers::cutile;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::jit::JitOptions;
 use crate::kernel_source::runtime::Graph;
-use crate::resident::buffers::cutile;
 use crate::resident::kernels::aux::norm;
 use cutile::bench::BenchOptions;
 use cutile::bench::do_bench_paired;

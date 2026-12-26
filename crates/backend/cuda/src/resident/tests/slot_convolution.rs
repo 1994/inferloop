@@ -1,8 +1,8 @@
 use super::super::slot_batch::convolution::*;
+use crate::buffers::cutile;
 use crate::constants::METADATA_FIELDS;
 use crate::constants::{CONV_KERNEL_SIZE, CONV_KERNEL_TILE};
 use crate::device::device_error;
-use crate::resident::buffers::cutile;
 use crate::resident::slot_batch::recurrent::LANES;
 use crate::{device::CudaDevice, resident::slot_batch::recurrent::fused};
 use cutile::cutile_compiler::compile_api::KernelCompiler;

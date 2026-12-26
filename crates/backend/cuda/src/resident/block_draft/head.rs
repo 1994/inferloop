@@ -1,12 +1,12 @@
 //! The proposal's pass through a channel-scaled FP8 vocabulary head.
 
 use super::Recorder;
+use crate::buffers::buffer;
 use crate::constants::{F32_BYTES, FP8_MMA_MIN_ROWS};
 use crate::device::vendor_fp8::{Gemm, Support};
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::{Allocation, f8e4m3fn};
 use crate::mlp::ProjectionWeight;
-use crate::resident::buffers::buffer;
 use crate::resident::capture::error;
 use crate::resident::fp8_quant_reduction;
 use crate::tuning::hardware::HardwareContext;

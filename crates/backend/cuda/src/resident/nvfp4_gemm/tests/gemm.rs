@@ -1,9 +1,9 @@
 use super::super::kernels;
+use crate::buffers::buffer;
+use crate::buffers::cutile;
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::Graph;
 use crate::mlp::Matrix;
-use crate::resident::buffers::cutile;
-use crate::resident::tensor_buffer as buffer;
 use cuda_core::{f4e2m1fnx2, f8e4m3fn};
 use cutile::bench::BenchOptions as CutileBenchOptions;
 use cutile::cutile_compiler::hints::CompileOptions;

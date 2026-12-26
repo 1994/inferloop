@@ -409,8 +409,8 @@ fn check_tiled_decode(
 }
 
 // Actual Qwen attention geometry, rather than the smaller F32-only fixture above.
+use crate::buffers::cutile;
 use crate::device::device_error;
-use crate::resident::buffers::cutile;
 use cuda_core::f8e4m3fn;
 use cutile::bench::{BenchOptions, do_bench_paired};
 use infer_cuda_kernels::contract::Recording;

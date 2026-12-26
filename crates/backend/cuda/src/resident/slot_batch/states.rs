@@ -1,12 +1,13 @@
 //! Contiguous pool state families with the same per-slot views used by homes and fallback graphs.
 use super::recurrent::{LANES, Staging, ValueDevice, covers, fused_block, value_split};
 use super::replay::{self, ReplayRings};
+use crate::buffers::buffer;
 use crate::constants::METADATA_FIELDS;
 use crate::kernel_source::ops::pack_parameters;
 use crate::kernel_source::runtime::Allocation;
 use crate::resident::program;
 use crate::resident::shaped::StateTensor;
-use crate::resident::{ActivationArena, ActivationDtype, buffers::buffer, capture::error};
+use crate::resident::{ActivationArena, ActivationDtype, capture::error};
 use crate::resident::{batch::States, program::ProgramWeights};
 use crate::{constants::F32_BYTES, device::CudaDevice};
 use infer_core::{Error, OpId, Result, TensorId};

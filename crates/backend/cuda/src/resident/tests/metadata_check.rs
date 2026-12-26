@@ -1,7 +1,7 @@
 use super::super::planning::metadata::{update, update_rotary};
+use crate::buffers::buffer;
+use crate::buffers::cutile;
 use crate::device::{CudaDevice, device_error};
-use crate::resident::buffers::buffer;
-use crate::resident::buffers::cutile;
 use cutile::prelude::*;
 use infer_core::Result;
 use std::time::Instant;

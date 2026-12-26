@@ -3,14 +3,14 @@ use super::{
     super::{Choice, Shape},
     reference::{self, Fixture},
 };
+use crate::buffers::buffer;
+use crate::buffers::kv_cache;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::constants::METADATA_FIELDS;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::identity::{AttentionShape, attention_candidates};
 use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::resident::attention_mma;
-use crate::resident::buffers::kv_cache;
-use crate::resident::tensor_buffer as buffer;
 use crate::tuning::jit_identity::JitIdentity;
 use infer_core::digest::lower_hex;
 use infer_core::{Error, Result};

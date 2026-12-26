@@ -6,7 +6,6 @@ use super::attention_decode;
 use super::attention_lanes;
 use super::attention_lowering::{Lowering, Mode, lower};
 use super::batch_projection;
-use super::buffers::buffer;
 use super::capture::checkpoint;
 use super::fusion_batch;
 use super::norm_rope;
@@ -30,7 +29,6 @@ use super::slot_batch::{rope, sparse::shared_index};
 use super::tests::prefill_demand;
 use super::{
     ActivationArena, ProgramWeights,
-    buffers::RowMajor,
     capture::{Capture, CaptureMode, error},
     moe,
     narrow_kv::NarrowCaches,
@@ -38,6 +36,8 @@ use super::{
     planning::prompt_scratch::{Partials, PromptScratch},
 };
 use crate::attention_profile::precise_prefix_positions;
+use crate::buffers::RowMajor;
+use crate::buffers::buffer;
 use crate::constants::AUX_KERNEL_TILE;
 use crate::constants::INACTIVE_LANE_STATE_POSITION;
 use crate::constants::KV_BLOCK_TOKENS;

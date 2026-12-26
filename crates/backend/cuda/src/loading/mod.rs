@@ -49,7 +49,6 @@ mod budget;
 mod tower;
 mod vision;
 pub(crate) use budget::PooledServingQuote;
-pub(crate) use budget::kv_block_bytes;
 use vision::GraphVisionTower;
 mod experts;
 mod head_padding;

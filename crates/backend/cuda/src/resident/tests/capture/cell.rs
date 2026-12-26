@@ -2,8 +2,8 @@
 //! cases.
 pub use infer_cuda_acceptance::elementwise as acceptance;
 
+use crate::buffers::buffer;
 use crate::device::{CudaDevice, device_error};
-use crate::resident::buffers::buffer;
 use crate::resident::capture::error;
 use acceptance::{Case, Op};
 use cutile::prelude::*;

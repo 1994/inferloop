@@ -1,8 +1,8 @@
 //! The cuTile source of the rotary cell, through the contract, against the shared cases.
 pub use infer_cuda_acceptance::rope as acceptance;
 
+use crate::buffers::buffer;
 use crate::device::{CudaDevice, device_error};
-use crate::resident::buffers::buffer;
 use crate::resident::capture::error;
 use acceptance::{Case, Positions};
 use cutile::prelude::*;

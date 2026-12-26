@@ -1,7 +1,7 @@
 //! Paired graph replay measurements against the pre-optimization W4A4 main loop.
 use super::super::kernels;
+use crate::buffers::cutile;
 use crate::device::CudaDevice;
-use crate::resident::buffers::cutile;
 use crate::tuning::resident_gemm::native_tile;
 use crate::tuning::tiles::QUANT_GEMM_TILE;
 use cuda_core::{f4e2m1fnx2, f8e4m3fn};

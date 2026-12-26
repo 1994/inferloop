@@ -1,8 +1,9 @@
 //! Stream-residual decoder operators (stream-residual decoder topology) in a captured graph.
 use super::{Capture, CaptureMode, error};
+use crate::buffers::buffer;
+use crate::resident::arena::SlotMemory;
 #[cfg(test)]
 use crate::resident::small_gemm;
-use crate::resident::{arena::SlotMemory, buffers::buffer};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     FloatBuffer, MAX_DENSE_SEGMENT_ROWS, ScatterNormBuffers, StreamShape,

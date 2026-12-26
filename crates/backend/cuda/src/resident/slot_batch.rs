@@ -28,12 +28,11 @@ use super::self_draft::{
 };
 use super::{
     batch::{BatchOutput, LaneReadout, SlotDecodeGraph, SlotLane, States},
-    buffers::RowMajor,
-    buffers::{Operand, buffer},
     narrow_kv::{self, KvLayout, KvState, KvStore, NarrowCaches, NarrowElement, NarrowState},
     program::ProgramWeights,
     shaped::{Shaped, StateTensor},
 };
+use crate::buffers::{Operand, RowMajor, buffer};
 use crate::constants::F32_BYTES;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::constants::MAX_POOL_SLOTS;
@@ -46,7 +45,7 @@ use crate::device::{CudaDevice, DeviceProfile, device_error};
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::Transfers;
 use crate::kernel_source::runtime::bf16;
-use crate::loading::kv_block_bytes;
+use crate::resident::planning::state_recipe::kv_block_bytes;
 use external::ExternalRows;
 use infer_core::{Error, ErrorCode, Result, TensorId};
 use infer_cuda_kernels::contract::{Owner, VERIFY_LANES, Width};

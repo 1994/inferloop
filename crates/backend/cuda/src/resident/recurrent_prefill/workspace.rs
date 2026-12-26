@@ -1,17 +1,18 @@
 //! Shared head-major scratch for token-chunk recurrent prefill.
 use super::super::batch;
+use super::super::capture::error;
 use super::super::capture::state;
 use super::super::conv_prefill;
 use super::super::recurrent_lowering::{
     Block, Chunk, Delta, Lowering, Mode, Pinned, Recurrence, lower,
 };
 use super::super::shaped::StateTensor;
-use super::super::{buffers::buffer, capture::error};
 use super::{
     ORDERED_BLOCK, ORDERED_DIM, boundary,
     budget::{enabled, opted_in, ordered},
     ordered_width, prepared,
 };
+use crate::buffers::buffer;
 use crate::constants::GDN_PROJECTED_INPUTS;
 use crate::kernel_source::runtime::Allocation;
 use crate::tuning::recurrent::select;

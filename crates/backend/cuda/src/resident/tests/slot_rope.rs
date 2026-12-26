@@ -1,8 +1,8 @@
 pub(super) use super::super::slot_batch::rope::kernels;
+use crate::buffers::cutile;
 use crate::constants::METADATA_FIELDS;
 use crate::device::CudaDevice;
 use crate::device::device_error;
-use crate::resident::buffers::cutile;
 use crate::resident::kernels::aux;
 use cutile::prelude::*;
 use std::error::Error;

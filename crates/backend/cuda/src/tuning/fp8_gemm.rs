@@ -7,13 +7,13 @@ use super::measure::{measure_cold_warm, require_release_jit};
 use super::projection_budget::{GEMM_RANK, ProjectionKind};
 use super::resident_gemm::{MeasurementOrder, ResidentGemmKey, ResidentTuningSession};
 use super::search::{self, Protocol, Record};
+use crate::buffers::buffer;
 use crate::constants::{AUX_KERNEL_TILE, FP8_MMA_MIN_ROWS};
 use crate::device::vendor_fp8::ShapeDefault;
 pub use crate::device::vendor_fp8::{AlgorithmConfig, LibraryIdentity};
 use crate::kernel_source::identity;
 use crate::kernel_source::runtime::f8e4m3fn;
 use crate::kernel_source::runtime::{Allocation, Graph, Watch};
-use crate::resident::tensor_buffer as buffer;
 use crate::tuning::jit_identity::JitIdentity;
 use crate::tuning::resident_gemm::prompt_tile_rows;
 use crate::tuning::tiles::{

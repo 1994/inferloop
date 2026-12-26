@@ -2,10 +2,10 @@
 use super::measure::{measure_cold_warm, require_release_jit};
 use super::search::{self, Evidence, Protocol};
 use super::store::{TilingSource, persist};
+use crate::buffers::buffer;
 use crate::device::{CudaDevice, DeviceProfile};
 use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::mlp::ProjectionWeight;
-use crate::resident::tensor_buffer as buffer;
 use crate::strategy::{LinearTiling, default_tiling};
 use infer_core::{Error, Result};
 use serde::Serialize;

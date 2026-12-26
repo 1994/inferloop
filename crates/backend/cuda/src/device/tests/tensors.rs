@@ -1,8 +1,8 @@
 //! cuTile tensor uploads and readbacks for tests that launch reference kernels directly.
 use super::super::{CudaDevice, device_error};
+use crate::buffers::buffer;
 use crate::kernel_source::runtime::Element;
 use crate::kernel_source::runtime::Stream;
-use crate::resident::buffers::buffer;
 use cutile::prelude::*;
 use infer_core::{Error, Result};
 use std::sync::Arc;

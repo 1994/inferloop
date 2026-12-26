@@ -1,4 +1,6 @@
 use super::super::pooled::*;
+use crate::buffers::buffer as operand;
+use crate::buffers::cutile;
 use crate::constants::{KV_BLOCK_TOKENS, METADATA_FIELDS};
 use crate::device::CudaDevice;
 use crate::device::device_error;
@@ -9,8 +11,6 @@ use crate::kernel_source::tile::attention::{
 };
 use crate::resident::attention::attention;
 use crate::resident::attention_decode::workspace::{STACKED_LANE_ROWS, STACKED_ROWS, VERIFY_LANES};
-use crate::resident::buffers::buffer as operand;
-use crate::resident::buffers::cutile;
 use crate::resident::capture::error;
 use cutile::cutile_compiler::compile_api::KernelCompiler;
 use cutile::prelude::*;

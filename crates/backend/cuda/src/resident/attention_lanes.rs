@@ -1,11 +1,7 @@
 //! One launch of decode attention across a pool's lanes instead of three per lane.
 use super::narrow_kv;
-use super::{
-    ActivationArena,
-    batch::BatchBuilder,
-    buffers::{buffer, kv_cache},
-    capture::error,
-};
+use super::{ActivationArena, batch::BatchBuilder, capture::error};
+use crate::buffers::{buffer, kv_cache};
 use crate::constants::{ATTENTION_SPLIT_THRESHOLD, KV_BLOCK_TOKENS};
 use crate::device::{CudaDevice, DeviceProfile, device_error};
 use crate::kernel_source::runtime::Allocation;

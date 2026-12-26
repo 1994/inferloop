@@ -1,10 +1,10 @@
 use super::super::{LoadOptions, LoadedModel};
+use crate::buffers::buffer as tensor_buffer;
+use crate::buffers::cutile;
+use crate::buffers::tensor_rows;
 use crate::kernel_source::runtime::Graph;
 use crate::kernel_source::tile::projection::linear::dense;
 use crate::mlp::Matrix;
-use crate::resident::buffers::cutile;
-use crate::resident::buffers::tensor_rows;
-use crate::resident::tensor_buffer;
 use crate::strategy::LinearTiling;
 use crate::tuning::tiles::SMALL_GEMM_TILE;
 use crate::{

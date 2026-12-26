@@ -3,6 +3,8 @@ use super::{
     Choice, Shape,
     reference::{Fixture, KEY_SCALE, VALUE_SCALE},
 };
+use crate::buffers::buffer;
+use crate::buffers::kv_cache;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::constants::METADATA_FIELDS;
 use crate::device::{CudaDevice, device_error};
@@ -13,8 +15,6 @@ use crate::resident::attention_mma::Arithmetic;
 use crate::resident::attention_mma::Support;
 use crate::resident::attention_oxide::Support as AttentionOxideSupport;
 use crate::resident::attention_oxide::artifact_identity;
-use crate::resident::buffers::kv_cache;
-use crate::resident::tensor_buffer as buffer;
 use crate::tuning::jit_identity::JitIdentity;
 use infer_core::digest::lower_hex;
 use infer_core::{Error, Result};

@@ -3,9 +3,10 @@ use super::{
     recurrent::{LANES, Staging, ValueDevice, covers, fused_block, stages, value_split},
     states::RecurrentParameters,
 };
+use crate::buffers::buffer;
 use crate::kernel_source::runtime::{Allocation, Graph, SyncEvent};
 use crate::resident::shaped::StateTensor;
-use crate::resident::{batch::States, buffers::buffer, capture::error};
+use crate::resident::{batch::States, capture::error};
 use crate::{
     constants::{CONV_STATE_TENSORS, METADATA_FIELDS},
     device::{CudaDevice, PinnedUpload, device_error},
