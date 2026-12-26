@@ -209,6 +209,35 @@ fn a_pool_charges_quantization_rows_once() -> Result<()> {
     Ok(())
 }
 
+/// Slots that page nothing hold whole pages of sparse-index keys each, even below one page.
+#[test]
+fn unpaged_slots_round_sparse_keys_up_separately() -> Result<()> {
+    let mut graph = fixture_graph(48)?;
+    let quote = |graph: &DataflowGraph, width| -> Result<u64> {
+        let weights = fixture_weights();
+        let recipe = tensor_state_recipe(graph, &weights)?;
+        let geometry = (width, 16, 0);
+        let profile = fixture_profile();
+        Ok(
+            SlotPool::required_bytes(&recipe, graph, &weights, geometry, (1, None), 48, &profile)?
+                .kv,
+        )
+    };
+    assert_eq!(quote(&graph, 4)?, 0);
+    graph.tensors.push(TensorSpec {
+        id: TensorId::new(9)?,
+        shape: vec![4, 64],
+        dtype: DType::F32,
+        storage: TensorStorage::State {
+            layer: 0,
+            kind: StateKind::SparseIndex,
+        },
+    });
+    // Four slots of one 32-token page: eight BF16 keys of 64 values per slot.
+    assert_eq!(quote(&graph, 4)?, 4 * 8 * 64 * 2);
+    Ok(())
+}
+
 #[test]
 fn kv_block_bytes_counts_attention_states_in_storage_bytes() -> Result<()> {
     let mut weights = fixture_weights();
@@ -914,7 +943,7 @@ fn pooled_quote_covers_all_narrow_verification_arenas() -> Result<()> {
         &graph,
         &weights,
         (8, 256, 2048),
-        8,
+        (8, None),
         48,
         &fixture_profile(),
     )?;
@@ -941,10 +970,24 @@ fn base_pool_fits_rejects_arenas_exceeding_device_arena_budget() -> Result<()> {
     let weights = fixture_weights();
     let profile = fixture_profile();
     let recipe = tensor_state_recipe(&graph, &weights)?;
-    let wide =
-        SlotPool::required_bytes(&recipe, &graph, &weights, (64, 256, 2048), 8, 48, &profile)?;
-    let narrow =
-        SlotPool::required_bytes(&recipe, &graph, &weights, (8, 256, 2048), 8, 48, &profile)?;
+    let wide = SlotPool::required_bytes(
+        &recipe,
+        &graph,
+        &weights,
+        (64, 256, 2048),
+        (8, None),
+        48,
+        &profile,
+    )?;
+    let narrow = SlotPool::required_bytes(
+        &recipe,
+        &graph,
+        &weights,
+        (8, 256, 2048),
+        (8, None),
+        48,
+        &profile,
+    )?;
     let quote_of = |width, target_pool: PoolStorage| PooledServingQuote {
         width,
         capacity: 256,

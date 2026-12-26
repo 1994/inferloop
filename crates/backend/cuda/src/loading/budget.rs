@@ -284,7 +284,12 @@ impl LoadedModel {
             &self.graph,
             &self.weights,
             (width, capacity, kv_tokens),
-            verify,
+            (
+                verify,
+                self.self_draft
+                    .as_ref()
+                    .map(|draft| draft.weights().tree_budget),
+            ),
             hidden,
             profile,
         )?;
@@ -366,7 +371,7 @@ impl LoadedModel {
                 &draft.graph,
                 &draft.weights,
                 (width, capacity, kv_tokens),
-                1,
+                (1, None),
                 hidden,
                 profile,
             )?

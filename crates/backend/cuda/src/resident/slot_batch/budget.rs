@@ -56,7 +56,8 @@ impl PoolStorage {
 
 impl SlotPool {
     /// Storage of a pool of `width` slots of `capacity` positions over `kv_tokens` shared ones,
-    /// whose graphs run `verify` rows per slot. `recipe` holds one sequence's fixed states.
+    /// whose graphs run `verify` rows per slot, and `tree` rows per slot when the target drafts for
+    /// itself. `recipe` holds one sequence's fixed states.
     /// # Errors
     /// Rejects invalid graphs and arithmetic overflow.
     pub(crate) fn required_bytes(
@@ -64,21 +65,22 @@ impl SlotPool {
         graph: &DataflowGraph,
         weights: &ProgramWeights,
         (width, capacity, kv_tokens): (usize, usize, usize),
-        verify: usize,
+        (verify, tree): (usize, Option<usize>),
         hidden: usize,
         profile: &DeviceProfile,
     ) -> Result<PoolStorage> {
         let lanes = elements(&[width, verify])?;
         let narrow = narrow_widths(graph, width, verify);
         let table = elements(&[width, capacity.div_ceil(KV_BLOCK_TOKENS)])?;
-        let widths = pool_widths((lanes, verify), &narrow, None);
+        let widths = pool_widths((lanes, verify), &narrow, tree.map(|rows| (width, rows)));
+        let widest = lanes.max(elements(&[width, tree.unwrap_or(0)])?);
         let other = total([
             nvfp4_gemm::required_bytes(graph, weights, &widths, lanes),
             Ok(
                 attention_decode::cell_scratch(graph, weights, &profile.architecture, 0)?
                     .fixed_bytes,
             ),
-            Self::lane_input_bytes(weights, hidden, lanes),
+            Self::lane_input_bytes(weights, hidden, widest),
             bytes_of::<i32>([table]),
             Self::graph_bytes(graph, weights, (width, verify), profile),
         ])?;
@@ -114,7 +116,11 @@ impl SlotPool {
             paged_bytes(graph, weights, kv_tokens),
             SlotStates::plain_kv_bytes(graph, weights, whole),
             if weights.kv_scales.is_empty() {
-                sparse_pool_bytes(graph, whole)
+                // Each slot rounds its own capacity up to whole pages.
+                sparse_pool_bytes(
+                    graph,
+                    elements(&[width, capacity.next_multiple_of(KV_BLOCK_TOKENS)])?,
+                )
             } else {
                 Ok(0)
             },
