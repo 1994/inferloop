@@ -14,6 +14,7 @@ use crate::resident::recurrent_prefill::{delta_chunk_enabled, delta_chunk_ordere
 use crate::resident::weights::ProgramWeights;
 use crate::resident::weights::experts::ExpertStorage;
 use crate::resident::weights::format::Format;
+use crate::resident::weights::projection::Projection;
 use crate::strategy::projection::vendor_dense;
 use crate::tuning::attention::decode::partitions;
 use infer_cuda_kernels::contract::NARROW_GRANULE;
@@ -32,8 +33,6 @@ use infer_ir::{
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 
-/// Graph input slot holding the projection matrix in `TensorOp::Linear`.
-const LINEAR_WEIGHT_INPUT: usize = 1;
 /// Graph input slot holding the expert weight bank in `TensorOp::ExpertLinear`.
 const EXPERT_BANK_INPUT: usize = 2;
 /// Minimum block alignment for vectorized decode FP8 block GEMV.
@@ -156,20 +155,17 @@ pub fn summarize(
     let prefill_graph = format!("{graph_name}:prefill");
     let decode_graph = format!("{graph_name}:decode");
     let mut counts: BTreeMap<AuditKey, usize> = BTreeMap::new();
-    let prompt_logits_id = prompt_logits::supported(graph, weights)
-        .then_some(graph.logits)
-        .flatten();
+    let one_logits_row = prompt_logits::supported(graph, weights);
     for node in &graph.nodes {
         let prefill = match &node.op {
-            TensorOp::Linear => classify_linear(
-                node,
-                weights,
-                (
-                    width,
-                    prompt_logits_id.is_some() && node.outputs.first().copied() == prompt_logits_id,
-                ),
-                libraries,
-            ),
+            TensorOp::Linear => weights.projection(graph, node).and_then(|projection| {
+                classify_linear(
+                    &projection,
+                    weights,
+                    (width, one_logits_row && projection.is_head()),
+                    libraries,
+                )
+            }),
             TensorOp::ExpertLinear { .. } => classify_expert(node, weights),
             TensorOp::Attention { .. } => Some(classify_attention(
                 device.architecture,
@@ -184,7 +180,9 @@ pub fn summarize(
             *counts.entry(key(&prefill_graph, audit, cells)).or_default() += 1;
         }
         let decode = match &node.op {
-            TensorOp::Linear => classify_linear_decode(node, weights, libraries.cublaslt),
+            TensorOp::Linear => weights
+                .projection(graph, node)
+                .and_then(|projection| classify_linear_decode(&projection, libraries.cublaslt)),
             TensorOp::ExpertLinear { .. } => classify_expert_decode(node, weights),
             TensorOp::Attention { .. } => Some(classify_attention_decode(node, weights, device)),
             TensorOp::Delta { .. } => Some(OpAudit::new("delta", "", "delta:step")),
@@ -381,13 +379,12 @@ fn dense_gemv(weight: &ProjectionWeight, columns: usize, phase: Phase) -> Option
 }
 
 fn classify_linear(
-    node: &TensorNode,
+    projection: &Projection<'_>,
     weights: &ProgramWeights,
     (width, prompt_logits_node): (usize, bool),
     libraries: Libraries,
 ) -> Option<OpAudit> {
-    let weight_id = *node.inputs.get(LINEAR_WEIGHT_INPUT)?;
-    let weight = weights.projections.get(&weight_id)?;
+    let weight = projection.weight?;
     let (fmt, col_mult) = weight.tuning_format();
     let [outputs, stored_cols] = weight.shape();
     let columns = stored_cols.saturating_mul(col_mult);
@@ -398,7 +395,7 @@ fn classify_linear(
     };
     let lowered = lower(
         Format::of(weight),
-        weights.activation_quantization(weight_id),
+        projection.activation,
         mode,
         [rows, outputs, columns],
     );
@@ -500,19 +497,14 @@ fn classify_fp8_prompt(weight: &ProjectionWeight, cublaslt: bool, block_fp8_lt: 
     }
 }
 
-fn classify_linear_decode(
-    node: &TensorNode,
-    weights: &ProgramWeights,
-    cublaslt: bool,
-) -> Option<OpAudit> {
-    let weight_id = *node.inputs.get(LINEAR_WEIGHT_INPUT)?;
-    let weight = weights.projections.get(&weight_id)?;
+fn classify_linear_decode(projection: &Projection<'_>, cublaslt: bool) -> Option<OpAudit> {
+    let weight = projection.weight?;
     let (fmt, col_mult) = weight.tuning_format();
     let [outputs, stored_cols] = weight.shape();
     let columns = stored_cols.saturating_mul(col_mult);
     let lowered = lower(
         Format::of(weight),
-        weights.activation_quantization(weight_id),
+        projection.activation,
         Mode::Single,
         [1, outputs, columns],
     );

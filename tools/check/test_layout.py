@@ -7,6 +7,7 @@ from typing import ClassVar
 
 from layout import (
     CUDA_HOST,
+    PROJECTION_VIEW,
     check_crate_table,
     check_cuda_host_ratchet,
     check_cuda_layering,
@@ -19,6 +20,7 @@ from layout import (
     check_launcher_blindness,
     check_model_name_ratchet,
     check_ownership,
+    check_projection_view,
     check_quote_ownership,
     check_resident_order,
     check_single_public_paths,
@@ -387,6 +389,15 @@ class BackflowRatchetTests(unittest.TestCase):
         for baseline, message in ((2, "beside its allocation"), (4, "lower QUOTE_PRODUCTS")):
             with self.subTest(baseline), self.assertRaisesRegex(SystemExit, message):
                 check_quote_ownership(root, baseline=baseline)
+
+    def test_projection_matches_may_only_shrink(self):
+        text = "a.op == TensorOp::Linear || matches!(b, TensorOp::Linear)\n// TensorOp::Linear\n"
+        view = f"{CUDA_HOST}/{PROJECTION_VIEW}"
+        root = self.tree({f"{CUDA_HOST}/resident/plan.rs": text, view: text})
+        check_projection_view(root, baseline=2)
+        for baseline, message in ((1, "ProgramWeights::projection"), (3, "lower PROJECTION")):
+            with self.subTest(baseline), self.assertRaisesRegex(SystemExit, message):
+                check_projection_view(root, baseline=baseline)
 
     def test_the_layout_chapter_lists_exactly_the_workspace_crates(self):
         manifest = '[workspace]\nmembers = ["crates/a/x", "crates/a/y", "tools/z"]\n'

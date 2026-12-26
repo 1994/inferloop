@@ -14,7 +14,7 @@ use crate::resident::dispatch::Dispatch32;
 use crate::resident::dispatch::dispatch32;
 use crate::resident::narrow_kv::NarrowCaches;
 use crate::resident::nvfp4_gemm::mlp_plan::MlpPlan;
-use crate::resident::pool_vendor::pool_vendor_extents;
+use crate::resident::pool_vendor::{self, pool_vendor_extents};
 use crate::resident::readout::activations::{readout_graph, take_readout, take_result};
 use crate::resident::readout::token_readout::TokenReadout;
 use crate::resident::rope;
@@ -717,8 +717,11 @@ fn record_pass_linear(
         false
     };
     if !fused {
-        let vendor =
-            pool_vendor_extents(refs.graph, refs.weights, node, lanes).and(Some(&mut *refs.vendor));
+        let vendor = refs
+            .weights
+            .projection(refs.graph, node)
+            .and_then(|projection| pool_vendor_extents(refs.weights, &projection, lanes))
+            .and(Some(&mut *refs.vendor));
         batch_projection::record_slots(
             scope,
             node,
@@ -1196,38 +1199,10 @@ fn capture_verify_pair(
     Ok((verify_graph, verify_state_only, token_readout))
 }
 
-/// Run every dense projection shape a `lanes`-row self-draft graph may hand to the vendor GEMM
-/// once before capture: cuBLAS picks its algorithm on first sight, which capture forbids.
+/// Warm the vendor GEMM shapes a `lanes`-row self-draft graph records, the adapter's included.
 fn warm_self_draft_vendor(refs: &mut SelfDraftPoolRefs<'_>, lanes: usize) -> Result<()> {
     let narrows = refs.weights.activation_dtype == ActivationDtype::F32;
-    let wide = ActivationArena::wide_projections(refs.graph);
-    let mut shapes = BTreeSet::new();
-    for node in &refs.graph.nodes {
-        let Some((_, outputs, columns)) =
-            pool_vendor_extents(refs.graph, refs.weights, node, lanes)
-        else {
-            continue;
-        };
-        let Some(dense) = node
-            .inputs
-            .get(1)
-            .and_then(|id| refs.weights.projections.get(id))
-            .and_then(|projection| projection.dense())
-        else {
-            continue;
-        };
-        let widens = !narrows && node.inputs.get(1).is_some_and(|id| wide.contains(id));
-        if !shapes.insert((outputs, columns, widens)) {
-            continue;
-        }
-        if narrows {
-            refs.vendor.warm(lanes, dense, outputs, columns)?;
-        } else if widens {
-            refs.vendor.warm_bf16_f32(lanes, dense, outputs, columns)?;
-        } else {
-            refs.vendor.warm_bf16(lanes, dense, outputs, columns)?;
-        }
-    }
+    pool_vendor::warm(refs.vendor, refs.graph, refs.weights, lanes)?;
     let rank = refs.draft.adapter.rank;
     let mut lora_shapes = BTreeSet::new();
     for (_, pair) in refs.draft.adapter.iter_pairs() {

@@ -1,19 +1,22 @@
 //! Projections of a pooled graph the vendor GEMM runs, and the memory that takes.
 use crate::constants::F32_BYTES;
+use crate::device::cublaslt::Support;
 use crate::kernel_source::runtime::bf16;
+use crate::mlp::ProjectionWeight;
+use crate::resident::arena::ActivationArena;
 #[cfg(test)]
 use crate::resident::small_gemm;
 use crate::resident::weights::ProgramWeights;
 use crate::resident::weights::activation::ActivationDtype;
+use crate::resident::weights::projection::Projection;
 use crate::strategy::projection::vendor_dense;
+use infer_core::Result;
 use infer_cuda_kernels::contract::MAX_DENSE_SEGMENT_ROWS;
 use infer_cuda_kernels::contract::NARROW_GRANULE;
 use infer_ir::DataflowGraph;
-use infer_ir::TensorNode;
-use infer_ir::TensorOp;
 use std::collections::BTreeSet;
 /// The `(lanes, outputs, columns)` a pooled graph of `lanes` rows hands to the vendor GEMM
-/// for `node`, or `None` when the node keeps the native kernels.
+/// for `projection`, or `None` when it keeps the native kernels.
 ///
 /// Only dense BF16 projections qualify, past the multi-row kernels' rows, where the vendor GEMM
 /// stages tiles and splits long reductions while the native row kernels reload every activation
@@ -23,9 +26,8 @@ use std::collections::BTreeSet;
 /// reduction policy. A BF16 arena promises no such policy, and its head is the widest product.
 /// Capture, warmup, the pool quote and load-time tuning all decide through this one predicate.
 pub(super) fn pool_vendor_extents(
-    graph: &DataflowGraph,
     weights: &ProgramWeights,
-    node: &TensorNode,
+    projection: &Projection<'_>,
     lanes: usize,
 ) -> Option<(usize, usize, usize)> {
     #[cfg(test)]
@@ -33,18 +35,14 @@ pub(super) fn pool_vendor_extents(
         return None;
     }
     let narrows = weights.activation_dtype == ActivationDtype::F32;
-    if node.op != TensorOp::Linear
-        || lanes <= MAX_DENSE_SEGMENT_ROWS
-        || (narrows && node.outputs.first() == graph.logits.as_ref())
-        || weights.constants.contains_key(node.inputs.first()?)
+    if lanes <= MAX_DENSE_SEGMENT_ROWS
+        || (narrows && projection.is_head())
+        || projection.constant_input
+        || projection.activation.is_some()
     {
         return None;
     }
-    let id = node.inputs.get(1)?;
-    if weights.activation_quantization(*id).is_some() {
-        return None;
-    }
-    let [outputs, columns] = weights.projections.get(id)?.dense()?.shape();
+    let [outputs, columns] = projection.weight?.dense()?.shape();
     (vendor_dense(lanes, outputs, columns)
         && (!narrows || lanes.checked_mul(columns)?.is_multiple_of(NARROW_GRANULE)))
     .then_some((lanes, outputs, columns))
@@ -62,8 +60,8 @@ pub(super) fn pool_vendor_bytes(
     let bf16_bytes = |elements: usize| elements.saturating_mul(size_of::<bf16>()) as u64;
     let mut inputs = BTreeSet::new();
     let mut warm_peak = 0u64;
-    for node in &graph.nodes {
-        if let Some((rows, outputs, columns)) = pool_vendor_extents(graph, weights, node, lanes) {
+    for projection in weights.projections_of(graph) {
+        if let Some((rows, outputs, columns)) = pool_vendor_extents(weights, &projection, lanes) {
             let input = rows.saturating_mul(columns);
             let output = rows.saturating_mul(outputs).saturating_mul(F32_BYTES) as u64;
             let transient_input = if narrows {
@@ -77,4 +75,42 @@ pub(super) fn pool_vendor_bytes(
     }
     let scratch: u64 = inputs.iter().map(|&elements| bf16_bytes(elements)).sum();
     scratch.saturating_add(warm_peak)
+}
+
+/// Run every dense projection shape a `lanes`-row pooled graph may hand to the vendor GEMM once
+/// before capture: cuBLAS picks its algorithm on first sight, which capture forbids.
+///
+/// F32 activations narrow into a BF16 scratch the warmup allocates; a BF16 arena's projections
+/// write BF16, except into the tensors it keeps F32.
+/// # Errors
+/// Fails when the library rejects a shape or a warmup buffer does not fit.
+pub(super) fn warm(
+    vendor: &mut Support,
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+    lanes: usize,
+) -> Result<()> {
+    let narrows = weights.activation_dtype == ActivationDtype::F32;
+    let wide = ActivationArena::wide_projections(graph);
+    let mut shapes = BTreeSet::new();
+    for projection in weights.projections_of(graph) {
+        let Some((_, outputs, columns)) = pool_vendor_extents(weights, &projection, lanes) else {
+            continue;
+        };
+        let Some(dense) = projection.weight.and_then(ProjectionWeight::dense) else {
+            continue;
+        };
+        let widens = !narrows && wide.contains(&projection.weight_id);
+        if !shapes.insert((outputs, columns, widens)) {
+            continue;
+        }
+        if narrows {
+            vendor.warm(lanes, dense, outputs, columns)?;
+        } else if widens {
+            vendor.warm_bf16_f32(lanes, dense, outputs, columns)?;
+        } else {
+            vendor.warm_bf16(lanes, dense, outputs, columns)?;
+        }
+    }
+    Ok(())
 }

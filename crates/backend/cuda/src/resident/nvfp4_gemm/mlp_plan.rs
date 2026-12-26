@@ -5,6 +5,7 @@ use crate::resident::ProgramWeights;
 use crate::resident::nvfp4_gemm;
 use crate::resident::weights::ActivationQuantization;
 use crate::resident::weights::activation::ActivationDtype;
+use crate::resident::weights::projection::Projection;
 use infer_core::TensorId;
 use infer_cuda_kernels::contract::{FUSED_THREE_OUTPUTS, FUSED_TWO_OUTPUTS};
 use infer_ir::TensorNode;
@@ -93,15 +94,13 @@ fn swiglu_plan(
         !results.contains(&Some(id)) && readers.get(&id).is_some_and(|r| r[..] == [reader])
     };
     for (index, node) in graph.nodes.iter().enumerate() {
-        if node.op != TensorOp::Linear
-            || !supports_swiglu(
-                weights.projections.get(&node.inputs[1]),
-                weights.activation_quantization(node.inputs[1]),
-            )
-        {
+        let Some(down) = weights
+            .projection(graph, node)
+            .filter(|down| supports_swiglu(down.weight, down.activation))
+        else {
             continue;
-        }
-        let product = node.inputs[0];
+        };
+        let product = down.input;
         let Some(&multiply) = producer.get(&product) else {
             continue;
         };
@@ -273,33 +272,29 @@ pub(in crate::resident) fn fused3_geometry_eligible(
     fused_k_geometry_eligible(rows, outputs, columns)
 }
 
-fn fp4_fused_candidate(
-    graph: &infer_ir::DataflowGraph,
-    weights: &ProgramWeights,
+/// The projection at `idx` when a fused pass over `shared_input` can still take it: no other pass
+/// covers it, and it keeps every row, so it is not the head.
+fn unfused_sibling<'a>(
+    graph: &'a infer_ir::DataflowGraph,
+    weights: &'a ProgramWeights,
     fused_covered: &BTreeSet<usize>,
     idx: usize,
     shared_input: TensorId,
-) -> Option<(usize, usize, f32)> {
-    use infer_ir::TensorOp;
+) -> Option<Projection<'a>> {
     if fused_covered.contains(&idx) {
         return None;
     }
-    let node = graph.nodes.get(idx)?;
-    if node.op != TensorOp::Linear
-        || !node.states.is_empty()
-        || node.inputs.len() != 2
-        || node.outputs.len() != 1
-        || node.inputs[0] != shared_input
-        || graph.logits == Some(node.outputs[0])
-        || weights.constants.contains_key(&node.inputs[0])
-    {
-        return None;
-    }
-    let Some(ActivationQuantization::Fp4(scale)) = weights.activation_quantization(node.inputs[1])
+    weights
+        .projection(graph, graph.nodes.get(idx)?)
+        .filter(|projection| {
+            projection.input == shared_input && !projection.is_head() && !projection.constant_input
+        })
+}
+
+const fn fp4_fused_candidate(projection: &Projection<'_>) -> Option<(usize, usize, f32)> {
+    let (Some(ActivationQuantization::Fp4(scale)), Some(ProjectionWeight::Fp4(w, _, _))) =
+        (projection.activation, projection.weight)
     else {
-        return None;
-    };
-    let Some(ProjectionWeight::Fp4(w, _, _)) = weights.projections.get(&node.inputs[1]) else {
         return None;
     };
     let outputs = w.rows();
@@ -314,32 +309,9 @@ fn fp4_fused_candidate(
     Some((outputs, columns, scale))
 }
 
-fn fp8_fused_candidate(
-    graph: &infer_ir::DataflowGraph,
-    weights: &ProgramWeights,
-    fused_covered: &BTreeSet<usize>,
-    idx: usize,
-    shared_input: TensorId,
-) -> Option<(usize, usize)> {
-    use infer_ir::TensorOp;
-    if fused_covered.contains(&idx) {
-        return None;
-    }
-    let node = graph.nodes.get(idx)?;
-    if node.op != TensorOp::Linear
-        || !node.states.is_empty()
-        || node.inputs.len() != 2
-        || node.outputs.len() != 1
-        || node.inputs[0] != shared_input
-        || graph.logits == Some(node.outputs[0])
-        || weights.constants.contains_key(&node.inputs[0])
-    {
-        return None;
-    }
-    if weights.activation_quantization(node.inputs[1]) != Some(ActivationQuantization::Fp8Token) {
-        return None;
-    }
-    let Some(ProjectionWeight::Fp8Block(w, _, Some(_))) = weights.projections.get(&node.inputs[1])
+const fn fp8_fused_candidate(projection: &Projection<'_>) -> Option<(usize, usize)> {
+    let (Some(ActivationQuantization::Fp8Token), Some(ProjectionWeight::Fp8Block(w, _, Some(_)))) =
+        (projection.activation, projection.weight)
     else {
         return None;
     };
@@ -389,15 +361,13 @@ fn multi_linear_plan(
             idx += 1;
             continue;
         };
-        if fp8_ok
-            && let (Some((n0, k0)), Some((n1, k1))) = (
-                fp8_fused_candidate(graph, weights, &fused_covered, idx, input_id),
-                fp8_fused_candidate(graph, weights, &fused_covered, idx + 1, input_id),
-            )
-        {
+        let sibling =
+            |offset| unfused_sibling(graph, weights, &fused_covered, idx + offset, input_id);
+        let fp8 = |offset| fp8_fused_candidate(&sibling(offset)?);
+        let fp4 = |offset| fp4_fused_candidate(&sibling(offset)?);
+        if fp8_ok && let (Some((n0, k0)), Some((n1, k1))) = (fp8(0), fp8(1)) {
             if idx + 2 < graph.nodes.len()
-                && let Some((n2, k2)) =
-                    fp8_fused_candidate(graph, weights, &fused_covered, idx + 2, input_id)
+                && let Some((n2, k2)) = fp8(2)
                 && fused3_geometry_eligible(rows, [n0, n1, n2], [k0, k1, k2])
             {
                 plan.insert(
@@ -423,16 +393,12 @@ fn multi_linear_plan(
             }
         }
         if fp4_ok
-            && let (Some((_, k0, s0)), Some((_, k1, s1))) = (
-                fp4_fused_candidate(graph, weights, &fused_covered, idx, input_id),
-                fp4_fused_candidate(graph, weights, &fused_covered, idx + 1, input_id),
-            )
+            && let (Some((_, k0, s0)), Some((_, k1, s1))) = (fp4(0), fp4(1))
             && k0 == k1
             && s0.to_bits() == s1.to_bits()
         {
             if idx + 2 < graph.nodes.len()
-                && let Some((_, k2, s2)) =
-                    fp4_fused_candidate(graph, weights, &fused_covered, idx + 2, input_id)
+                && let Some((_, k2, s2)) = fp4(2)
                 && k2 == k0
                 && s2.to_bits() == s0.to_bits()
             {

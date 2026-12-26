@@ -17,6 +17,7 @@ use crate::resident::planning::state_recipe::{kv_block_bytes, tensor_state_recip
 use crate::resident::slot_batch::PoolStorage;
 use crate::resident::slot_batch::SlotPool;
 use crate::resident::slot_batch::pool_widths;
+use crate::resident::weights::ActivationQuantization;
 use crate::resident::weights::activation::ActivationDtype;
 use crate::resident::{batch_projection, lane_inputs, nvfp4_gemm, prompt_scratch};
 use crate::tests::support::fixture_graph;
@@ -178,6 +179,43 @@ fn admission_charges_shared_projection_geometry_once() -> Result<()> {
         projection_workspace(&graph, &weights, ProgramGeometry::new(&weights, false))?,
         (128 / 2 + 128 / 16) * (1 + 32) + (256 + 128) * (128 / 16)
     );
+    Ok(())
+}
+
+/// Everything that plans a projection reads its operands, activation format, shape and role here.
+#[test]
+fn a_projection_reads_its_format_shape_and_role() -> Result<()> {
+    let mut graph = fixture_graph(48)?;
+    let (input, weight, output) = (TensorId::new(20)?, TensorId::new(21)?, TensorId::new(22)?);
+    for (id, width) in [(input, 128), (output, 32)] {
+        graph.tensors.push(TensorSpec {
+            id,
+            shape: vec![width],
+            dtype: DType::F32,
+            storage: TensorStorage::Activation,
+        });
+    }
+    let other = graph.nodes[0].clone();
+    let mut linear = other.clone();
+    linear.op = TensorOp::Linear;
+    linear.states.clear();
+    linear.inputs = vec![input, weight];
+    linear.outputs = vec![output];
+    graph.nodes = vec![other, linear];
+    graph.logits = None;
+    let mut weights = fixture_weights();
+    assert!(weights.projection(&graph, &graph.nodes[0]).is_none());
+    assert!(weights.head(&graph).is_none(), "no logits, no head");
+
+    graph.logits = Some(output);
+    weights.fp8_inputs.insert(weight);
+    let head = weights
+        .head(&graph)
+        .ok_or_else(|| Error::invariant("head"))?;
+    assert_eq!((head.input, head.weight_id), (input, weight));
+    assert_eq!(head.shape(3)?, [3, 32, 128]);
+    assert_eq!(head.activation, Some(ActivationQuantization::Fp8Token));
+    assert!(head.weight.is_none() && !head.constant_input);
     Ok(())
 }
 

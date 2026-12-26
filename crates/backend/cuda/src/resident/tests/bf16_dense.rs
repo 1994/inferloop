@@ -230,8 +230,13 @@ fn bf16_pool_vendor_projection_matches_reference() -> TestResult {
     let [lanes, rows, columns] = [48, 64, 2048];
     let mut fixture = Fixture::new(&device, [lanes, rows, columns])?;
     fixture.weights.activation_dtype = ActivationDtype::Bf16;
-    let (hidden, head) = (&fixture.graph.nodes[1], &fixture.graph.nodes[2]);
-    let extents = |node, lanes| pool_vendor_extents(&fixture.graph, &fixture.weights, node, lanes);
+    let (hidden, head) = (1, 2);
+    let extents = |node: usize, lanes| {
+        let projection = fixture
+            .weights
+            .projection(&fixture.graph, &fixture.graph.nodes[node])?;
+        pool_vendor_extents(&fixture.weights, &projection, lanes)
+    };
     assert_eq!(extents(hidden, lanes), Some((lanes, rows, columns)));
     assert!(extents(head, lanes).is_some(), "a BF16 head is delegated");
     assert_eq!(extents(hidden, MAX_DENSE_SEGMENT_ROWS), None);
@@ -244,7 +249,7 @@ fn bf16_pool_vendor_projection_matches_reference() -> TestResult {
     let graph = device.tile().capture(|scope| {
         batch_projection::record_slots(
             scope,
-            hidden,
+            &fixture.graph.nodes[hidden],
             &fixture.arena,
             &fixture.weights,
             (&mut nvfp4, Some(&mut vendor)),

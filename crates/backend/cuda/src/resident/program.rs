@@ -47,7 +47,7 @@ use crate::{
     device::{CudaDevice, device_error},
 };
 use infer_core::{Error, Result, TensorId};
-use infer_ir::{DataflowGraph, StateKind, TensorOp, TensorStorage};
+use infer_ir::{DataflowGraph, StateKind, TensorStorage};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -1878,18 +1878,12 @@ fn logits_only_weight(graph: &DataflowGraph, weights: &ProgramWeights) -> Option
     if !prompt_logits::supported(graph, weights) {
         return None;
     }
-    let logits = graph.logits?;
-    let weight_id = graph
-        .nodes
-        .iter()
-        .find(|node| node.op == TensorOp::Linear && node.outputs.first() == Some(&logits))
-        .and_then(|node| node.inputs.get(1).copied())?;
-    let linear_uses = graph
-        .nodes
-        .iter()
-        .filter(|node| node.op == TensorOp::Linear && node.inputs.get(1) == Some(&weight_id))
+    let id = weights.head(graph)?.weight_id;
+    let uses = weights
+        .projections_of(graph)
+        .filter(|projection| projection.weight_id == id)
         .count();
-    (linear_uses == 1).then_some(weight_id)
+    (uses == 1).then_some(id)
 }
 
 /// Exercise every delegated projection shape before a graph records it.

@@ -276,16 +276,10 @@ fn find_dense_lm_head(
     graph: &DataflowGraph,
     weights: &ProgramWeights,
 ) -> Option<(TensorId, Allocation<bf16>, usize, usize)> {
-    let logits_id = graph.logits?;
-    let node = graph.nodes.iter().find(|n| n.outputs == [logits_id])?;
-    if node.op != TensorOp::Linear || node.inputs.len() != 2 {
-        return None;
-    }
-    let weight_id = node.inputs[1];
-    let projection = weights.projections.get(&weight_id)?;
-    let dense = projection.dense()?;
-    let [vocab, columns] = projection.shape();
-    Some((weight_id, dense.allocation().clone(), vocab, columns))
+    let head = weights.head(graph)?;
+    let dense = head.weight?.dense()?;
+    let [vocab, columns] = dense.shape();
+    Some((head.weight_id, dense.allocation().clone(), vocab, columns))
 }
 
 /// Returns `true` when `graph.logits` is produced by a single `TensorOp::Linear` whose activation
