@@ -118,9 +118,9 @@ GRAPH_BLIND_LAYERS = {"launch", "tuning"}
 # still works out for buffers it does not allocate. Whether a workspace allocates by the extents
 # it quotes needs types, so review holds that half of the rule. Only lower this.
 QUOTE_PRODUCTS = 36
-# Comparisons with `TensorOp::Linear` outside `resident/weights/projection.rs`: capture matchers and
+# Mentions of `TensorOp::Linear` outside `resident/weights/projection.rs`: capture matchers and
 # plans that still find projections themselves instead of asking `ProgramWeights`. Only lower this.
-PROJECTION_MATCHES = 22
+PROJECTION_MATCHES = 37
 PROJECTION_VIEW = "resident/weights/projection.rs"
 TEST_IMPORT = re.compile(r"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))? )?use [^;]*;")
 GRAPH_TYPES = re.compile(r"\b(?:DataflowGraph|TensorNode|TensorOp|ProgramWeights)\b")
@@ -734,20 +734,20 @@ def check_projection_view(root=ROOT, baseline=PROJECTION_MATCHES):
     """Code asks `ProgramWeights` for a graph's projections instead of matching nodes itself."""
     host = root / CUDA_HOST
     count = sum(
-        len(re.findall(r"[!=]=\s*TensorOp::Linear\b", strip_rust_non_code(path.read_text())))
+        len(re.findall(r"\bTensorOp::Linear\b", strip_rust_non_code(path.read_text())))
         for path in production_sources(host)
         if path.relative_to(host).as_posix() != PROJECTION_VIEW
     )
     require(
         count <= baseline,
-        f"{CUDA_HOST}: {count} comparisons with TensorOp::Linear exceed the baseline {baseline}; "
+        f"{CUDA_HOST}: {count} mentions of TensorOp::Linear exceed the baseline {baseline}; "
         "read the projection from `ProgramWeights::projection`",
     )
     require(
         count == baseline,
-        f"{CUDA_HOST}: comparisons with TensorOp::Linear fell to {count}; lower PROJECTION_MATCHES",
+        f"{CUDA_HOST}: mentions of TensorOp::Linear fell to {count}; lower PROJECTION_MATCHES",
     )
-    print(f"CUDA projections: {count} matches outside the shared view")
+    print(f"CUDA projections: {count} node matches outside the shared view")
 
 
 def check_launcher_blindness(root=ROOT):

@@ -391,7 +391,7 @@ class BackflowRatchetTests(unittest.TestCase):
                 check_quote_ownership(root, baseline=baseline)
 
     def test_projection_matches_may_only_shrink(self):
-        text = "a.op == TensorOp::Linear || b.op\n != TensorOp::Linear\n// c == TensorOp::Linear\n"
+        text = "a.op == TensorOp::Linear || matches!(b, TensorOp::Linear)\n// TensorOp::Linear\n"
         view = f"{CUDA_HOST}/{PROJECTION_VIEW}"
         root = self.tree({f"{CUDA_HOST}/resident/plan.rs": text, view: text})
         check_projection_view(root, baseline=2)
