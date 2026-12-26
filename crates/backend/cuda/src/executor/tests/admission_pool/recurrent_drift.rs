@@ -13,6 +13,7 @@
 //! `INFER_TEST_DRIFT_LANES` for the batched modes, which long prompts lower to fit their KV.
 use crate::RecurrentProfile;
 use crate::constants::MAX_POOL_SLOTS;
+use crate::device::ColdPath;
 use crate::device::{CudaDevice, asynchronous::block_on};
 use crate::executor::CudaExecutor;
 use crate::loading::{LoadOptions, LoadedModel};
@@ -79,7 +80,7 @@ fn fixture(recurrent_profile: RecurrentProfile) -> Result<CudaExecutor> {
     )?;
     let budget = loaded
         .device()
-        .allocatable_memory_bytes()?
+        .allocatable_memory_bytes(ColdPath::for_test())?
         .saturating_sub(loaded.device().profile()?.device_headroom_bytes())
         .saturating_sub(loaded.shared_scratch_bytes()?);
     let mut backend = CudaExecutor::new_automatic(loaded, budget, MAX_POOL_SLOTS)?;

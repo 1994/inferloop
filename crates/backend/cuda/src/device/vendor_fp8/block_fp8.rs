@@ -7,7 +7,7 @@ use super::{
     Shape, VEC128_32F, ensure_workspace_slot, error, heuristic_candidates_with_workspace, launch,
     make_descriptors_with_scales, owners, same_context,
 };
-use crate::device::{CudaDevice, device_error};
+use crate::device::{ColdPath, CudaDevice, device_error};
 use crate::kernel_source::runtime::{Allocation, f8e4m3fn};
 use infer_core::{Error, ErrorCode, Result};
 use infer_cuda_kernels::contract::{
@@ -209,7 +209,9 @@ impl State {
         if self.rejected.contains(&shape) {
             return Ok(false);
         }
-        device.reclaim_barrier().map_err(|e| error(e.to_string()))?;
+        device
+            .reclaim_barrier(ColdPath::tuning())
+            .map_err(|e| error(e.to_string()))?;
         for pointer in gemm.pointers().into_iter().chain(gemm.scale_pointers()) {
             same_context(context, pointer)?;
         }
@@ -240,7 +242,9 @@ impl State {
             )
             .is_ok()
             {
-                device.reclaim_barrier().map_err(|e| error(e.to_string()))?;
+                device
+                    .reclaim_barrier(ColdPath::tuning())
+                    .map_err(|e| error(e.to_string()))?;
                 self.prepared.insert(shape, Arc::new(prepared));
                 return Ok(true);
             }
@@ -374,7 +378,9 @@ fn verify_block_fp8_on_device(
     let d_out_lt = runtime.zeros::<f32>(VERIFY_M * VERIFY_N)?;
     let d_out_ref = runtime.zeros::<f32>(VERIFY_M * VERIFY_N)?;
 
-    device.reclaim_barrier().map_err(|e| error(e.to_string()))?;
+    device
+        .reclaim_barrier(ColdPath::tuning())
+        .map_err(|e| error(e.to_string()))?;
     let scale_ptrs = [d_ws.buffer().address(), d_xs_t.buffer().address()];
     let descriptors = make_descriptors_with_scales(
         context,
@@ -535,7 +541,9 @@ fn run_verify_comparison(
         };
         let workspace = ensure_workspace_slot(device, scratch, prepared.workspace)?;
         if launch(context, &prepared, pointers, Some(scale_ptrs), workspace).is_ok() {
-            device.reclaim_barrier().map_err(|e| error(e.to_string()))?;
+            device
+                .reclaim_barrier(ColdPath::tuning())
+                .map_err(|e| error(e.to_string()))?;
             lt_ran = true;
             break;
         }

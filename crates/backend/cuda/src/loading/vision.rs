@@ -5,7 +5,7 @@
 //! deepstack mergers through [`EncoderGraph`].
 use super::MediaEncoding;
 use crate::device::cublaslt::gemm_bf16_out;
-use crate::device::{CudaDevice, device_error};
+use crate::device::{ColdPath, CudaDevice, device_error};
 use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::resident::encoder::graph::{EncoderGraph, EncoderGraphWorkspace, VisionRopeBuffers};
 use infer_core::{Error, Result, TensorId};
@@ -386,7 +386,7 @@ impl GraphVisionTower {
         }
 
         // Single sync + BF16->F32 readback for embeddings and all deepstack features.
-        rt.synchronize().map_err(device_error)?;
+        device.sync_stream(ColdPath::legacy_step_boundary())?;
         let embeddings = read_bf16_as_f32(device, emb_out)?;
         let mut features = Vec::with_capacity(ds_outs.len());
         for out in ds_outs {

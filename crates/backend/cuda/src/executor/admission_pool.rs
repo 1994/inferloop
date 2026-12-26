@@ -1,6 +1,7 @@
 //! Select physical serving resources from real request lengths at idle boundaries.
 use super::CudaExecutor;
 use crate::constants::{KV_BLOCK_TOKENS, MAX_POOL_SLOTS};
+use crate::device::ColdPath;
 use crate::executor::execution::pooled_envelope;
 use infer_core::{Error, ErrorCode, Result, StateId};
 use infer_gpu_api::{LiveStates, PoolAction, PoolDemand, PoolFacts, decide_pool};
@@ -285,7 +286,7 @@ impl CudaExecutor {
         drop(self.slots.take());
         self.pool_quote = None;
         while self.pool.evict() {}
-        if let Err(error) = self.loaded.device().reclaim_barrier() {
+        if let Err(error) = self.loaded.device().reclaim_barrier(ColdPath::shutdown()) {
             self.fatal = Some(error.clone());
             return Err(error);
         }

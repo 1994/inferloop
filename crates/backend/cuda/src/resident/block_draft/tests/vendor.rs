@@ -1,6 +1,7 @@
 //! Wide dense draft projections recorded through the vendor GEMM against an F64 reference.
 use super::super::head::LibraryHead;
 use super::super::{buffer, capture_delegated, record_gemm};
+use crate::device::ColdPath;
 use crate::device::CudaDevice;
 use crate::device::cublaslt::Support;
 use crate::kernel_source::kernels as tile_kernels;
@@ -66,7 +67,7 @@ fn check_projection(
         "rows {rows} head {as_head}: {scratch} scratch bytes"
     );
     device.tile().submit(&graph)?;
-    device.synchronize()?;
+    device.synchronize(ColdPath::for_test())?;
     let got: Vec<f32> = device.read_buffer(buffer(&out)?)?;
     for row in 0..rows {
         for output in 0..outputs {
@@ -142,7 +143,7 @@ fn a_channel_scaled_fp8_head_matches_reference_through_the_library() -> TestResu
         library.record(recorder, &head, buffer(&source)?, buffer(&logits)?)
     })?;
     device.tile().submit(&graph)?;
-    device.synchronize()?;
+    device.synchronize(ColdPath::for_test())?;
     let got: Vec<f32> = device.read_buffer(buffer(&logits)?)?;
     for row in 0..rows {
         for output in 0..outputs {

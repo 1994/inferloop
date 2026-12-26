@@ -1,7 +1,7 @@
 //! Deterministic fixtures, CUDA Graph capture, output verification, and paired timing for all
 //! packed bidirectional encoder kernel families.
 use super::evidence::{Choice, INEXACT_MAX_ERROR, Key, SCHEMA, Shape, Trial};
-use crate::device::{CudaDevice, device_error};
+use crate::device::{ColdPath, CudaDevice, device_error};
 use crate::kernel_source::runtime::{Allocation, Graph, bf16, cutlass_fmha_image};
 use crate::tuning::hardware::HardwareContext;
 use crate::tuning::measure::measure_cold_warm;
@@ -192,7 +192,7 @@ impl Fixture {
                     (0, buf.rows, buf.dim),
                     EncoderBlockThreads::Threads256,
                 )?;
-                device.runtime().synchronize().map_err(device_error)?;
+                device.sync_stream(ColdPath::tuning())?;
             }
             FixtureBuffers::Elementwise(buf) => {
                 if let Some(init) = &buf.init_in_place {
@@ -203,7 +203,7 @@ impl Fixture {
                         (0, buf.rows, buf.width),
                         EncoderBlockThreads::Threads256,
                     )?;
-                    device.runtime().synchronize().map_err(device_error)?;
+                    device.sync_stream(ColdPath::tuning())?;
                 }
             }
             FixtureBuffers::Attention(buf) => {
@@ -214,7 +214,7 @@ impl Fixture {
                     (0, buf.rows, buf.width),
                     EncoderBlockThreads::Threads256,
                 )?;
-                device.runtime().synchronize().map_err(device_error)?;
+                device.sync_stream(ColdPath::tuning())?;
             }
             FixtureBuffers::Qkv(_) => {}
         }

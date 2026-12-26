@@ -2,8 +2,8 @@
 //!
 //! Platform differences stay here: callers name their invocation in opaque bytes and never see
 //! how this backend identifies a driver or device.
-use crate::device::CudaDevice;
 use crate::device::driver::driver_identity;
+use crate::device::{ColdPath, CudaDevice};
 use std::fs::{read_to_string, rename, write};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
@@ -83,7 +83,7 @@ pub(super) fn write_stamp(stamp: &Path, prepared: Prepared) -> io::Result<()> {
 pub fn allocatable_bytes(ordinal: usize) -> Option<u64> {
     CudaDevice::new(ordinal)
         .ok()?
-        .allocatable_memory_bytes()
+        .allocatable_memory_bytes(ColdPath::tuning())
         .ok()
 }
 
@@ -103,7 +103,7 @@ pub fn prepared_width(table: &Path, invocation: &[Vec<u8>], ordinal: usize) -> O
     let stamp = stamp_for(table, invocation, ordinal)?;
     let prepared = read_stamp(table, &stamp)?;
     let device = CudaDevice::new(ordinal).ok()?;
-    let free_bytes = device.allocatable_memory_bytes().ok()?;
+    let free_bytes = device.allocatable_memory_bytes(ColdPath::tuning()).ok()?;
     let headroom = device.profile().ok()?.device_headroom_bytes();
     if prepared.covers(free_bytes, headroom) {
         return Some(prepared.width);

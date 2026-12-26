@@ -1,6 +1,7 @@
 //! Eager transfers keep their owners alive until the stream passes them, and copy exactly the
 //! ranges they name.
 use super::super::{CudaDevice, device_error};
+use crate::device::ColdPath;
 use crate::kernel_source::runtime::{Allocation, HeadMajor};
 use cutile::prelude::*;
 use infer_core::Result;
@@ -34,7 +35,7 @@ fn enqueued_copy_retains_a_dropped_source_until_reaped() -> Result<()> {
         memory.upgrade().is_some(),
         "the batch holds the source while the copy may still run"
     );
-    device.synchronize()?;
+    device.synchronize(ColdPath::for_test())?;
     assert!(
         memory.upgrade().is_none(),
         "a synchronized device releases what finished transfers held"

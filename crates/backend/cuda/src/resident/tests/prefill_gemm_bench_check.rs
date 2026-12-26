@@ -6,6 +6,7 @@
 use super::super::prefill_gemm::gemm;
 use crate::buffers::buffer as tensor_buffer;
 use crate::buffers::cutile;
+use crate::device::ColdPath;
 use crate::device::cublaslt::{GemmBf16, Support, available};
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::Graph;
@@ -99,7 +100,7 @@ fn cublas_versus_the_prompt_gemm_on_model_shapes() -> Result<(), Box<dyn Error>>
             .launch()
             .sync_on(device.stream())
             .map_err(device_error)?;
-        device.reclaim_barrier()?;
+        device.reclaim_barrier(ColdPath::for_test())?;
         let repeats = 30;
         let time = |graph: &Graph| -> Result<f64, Box<dyn Error>> {
             let started = Instant::now();
@@ -109,7 +110,7 @@ fn cublas_versus_the_prompt_gemm_on_model_shapes() -> Result<(), Box<dyn Error>>
                     .sync_on(device.stream())
                     .map_err(device_error)?;
             }
-            device.reclaim_barrier()?;
+            device.reclaim_barrier(ColdPath::for_test())?;
             Ok(started.elapsed().as_secs_f64() / f64::from(repeats) * 1.0e6)
         };
         let ours = time(&kernel_graph)?;

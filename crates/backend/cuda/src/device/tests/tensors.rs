@@ -1,6 +1,7 @@
 //! cuTile tensor uploads and readbacks for tests that launch reference kernels directly.
 use super::super::{CudaDevice, device_error};
 use crate::buffers::buffer;
+use crate::device::ColdPath;
 use crate::kernel_source::runtime::Element;
 use crate::kernel_source::runtime::Stream;
 use cutile::prelude::*;
@@ -59,7 +60,7 @@ impl CudaDevice {
     /// # Errors
     /// Returns a backend error when the device is unbound or the copy fails.
     pub fn read_borrowed<T: DType + Element>(&self, tensor: &Tensor<T>) -> Result<Vec<T>> {
-        self.reclaim_barrier()?;
+        self.reclaim_barrier(ColdPath::for_test())?;
         self.runtime
             .read_buffer(buffer(tensor).map_err(device_error)?)
     }

@@ -1,5 +1,6 @@
 //! Bounded idle graph/state retention. Live request IDs never enter this cache.
 use super::{CudaExecutor, Sequence};
+use crate::device::ColdPath;
 use infer_core::{Error, Result};
 use infer_gpu_api::{RoomFacts, RoomStep, next_room_step};
 use infer_ir::OutputReadout;
@@ -220,7 +221,7 @@ impl CudaExecutor {
                 }
                 RoomStep::Refuse => return Err(self.room_refusal(&facts)),
             }
-            self.loaded.device().reclaim_barrier()?;
+            self.loaded.device().reclaim_barrier(ColdPath::shutdown())?;
         }
     }
 
@@ -266,8 +267,8 @@ impl CudaExecutor {
     /// Rejects an in-flight completion or a failed device drain.
     pub fn trim_state_pool(&mut self) -> Result<()> {
         self.idle()?;
-        self.loaded.device().drain()?;
+        self.loaded.device().drain(ColdPath::shutdown())?;
         while self.pool.evict() {}
-        self.loaded.device().reclaim_barrier()
+        self.loaded.device().reclaim_barrier(ColdPath::shutdown())
     }
 }

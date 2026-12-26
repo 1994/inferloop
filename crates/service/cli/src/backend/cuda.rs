@@ -2,7 +2,7 @@ use super::{SelectedBackend, Selection};
 use crate::constants::{GIB_U64, MIB_U64};
 use crate::support::memory::utilization_bytes;
 use infer_backend_cuda::Arch;
-use infer_backend_cuda::device::{CudaDevice, DeviceProfile};
+use infer_backend_cuda::device::{ColdPath, CudaDevice, DeviceProfile};
 use infer_backend_cuda::diagnostics::DiagnosticsConfig;
 use infer_backend_cuda::tuning::{TuningReport, kernel_identity_dir_from, table_path_from};
 use infer_backend_cuda::{
@@ -82,7 +82,7 @@ pub fn load(path: &Path, memory_bytes: u64, selection: &Selection) -> Result<Sel
                 };
                 tracing::warn!(target: "infer::load", %error, "{reason}");
                 let recovery = open_device(current.device)?;
-                recovery.synchronize()?;
+                recovery.synchronize(ColdPath::diagnostics())?;
                 drop(recovery);
                 current = next;
             }
@@ -108,9 +108,9 @@ fn load_once(
     CudaDevice::enable_kernel_cache()?;
     CudaDevice::enable_identity_cache(kernel_identity_dir_from(var_os).as_deref());
     let device = open_device(selection.device)?;
-    let (_, total) = device.memory_info()?;
+    let (_, total) = device.memory_info(ColdPath::diagnostics())?;
     // A retry may reuse freed blocks still reserved in this context's pool.
-    let free = device.allocatable_memory_bytes()?;
+    let free = device.allocatable_memory_bytes(ColdPath::diagnostics())?;
     // vLLM semantics: the utilization fraction bounds the whole engine, weights included.
     let share = utilization_bytes(total, selection.gpu_memory_utilization)?;
     let requested = share.min(if memory_bytes == 0 {
@@ -132,7 +132,11 @@ fn load_once(
     report_tuning(loaded.tuning());
     // Prompt scratch is allocated with the first sequence and shared by all of them.
     let used = free
-        .saturating_sub(loaded.device().allocatable_memory_bytes()?)
+        .saturating_sub(
+            loaded
+                .device()
+                .allocatable_memory_bytes(ColdPath::diagnostics())?,
+        )
         .saturating_add(loaded.shared_scratch_bytes()?);
     let Some(state_budget) = limit.checked_sub(used).filter(|bytes| *bytes > 0) else {
         let error = Error::from_fault(Fault::DeviceMemoryShort {

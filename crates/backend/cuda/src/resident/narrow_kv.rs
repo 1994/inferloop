@@ -1,5 +1,5 @@
 use crate::constants::KV_CACHE_RANK;
-use crate::device::CudaDevice;
+use crate::device::{ColdPath, CudaDevice};
 use crate::kernel_source::runtime::DType;
 use crate::kernel_source::runtime::{
     Allocation, Element, HeadMajor, Transfers, bf16, f8e4m3fn, f16,
@@ -382,7 +382,7 @@ pub(super) fn allocate(
     let mut plan = Vec::new();
     let mut bytes = 0usize;
     let budget = device
-        .allocatable_memory_bytes()?
+        .allocatable_memory_bytes(ColdPath::legacy_step_boundary())?
         .saturating_sub(device.profile()?.device_headroom_bytes());
     for spec in &graph.tensors {
         let Some(scale) = scales.get(&spec.id) else {

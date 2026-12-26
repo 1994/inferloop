@@ -1,7 +1,7 @@
 //! Double-buffered pinned host-to-device streaming for checkpoint weights.
 use crate::buffers::Operand;
 use crate::constants::MIB;
-use crate::device::{CudaDevice, PinnedUpload};
+use crate::device::{ColdPath, CudaDevice, PinnedUpload};
 use crate::kernel_source::runtime::{Allocation, DType, Element, bf16};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::Width;
@@ -147,7 +147,7 @@ impl<'a> WeightStager<'a> {
     /// # Errors
     /// Reports stream synchronization or transfer tracking failures.
     pub(super) fn finish(mut self) -> Result<()> {
-        let result = self.device.drain();
+        let result = self.device.drain(ColdPath::loading());
         self.drained = true;
         result
     }
@@ -156,7 +156,7 @@ impl<'a> WeightStager<'a> {
 impl Drop for WeightStager<'_> {
     fn drop(&mut self) {
         if !self.drained {
-            if let Err(drain_error) = self.device.drain() {
+            if let Err(drain_error) = self.device.drain(ColdPath::loading()) {
                 tracing::warn!(
                     target: "infer::load",
                     %drain_error,
@@ -171,7 +171,7 @@ impl Drop for WeightStager<'_> {
 /// Drain in-flight asynchronous transfers on `Err` before callers drop device or pinned buffers.
 pub(super) fn drain_on_err<T>(device: &CudaDevice, result: Result<T>) -> Result<T> {
     if result.is_err()
-        && let Err(drain_error) = device.drain()
+        && let Err(drain_error) = device.drain(ColdPath::loading())
     {
         tracing::warn!(
             target: "infer::load",

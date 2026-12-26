@@ -10,7 +10,7 @@
 use super::phase::LoadProgress;
 use super::staging::drain_on_err;
 use crate::constants::{MAX_POOL_SLOTS, MAX_VERIFICATION_WIDTH, MIB, PREFILL_LANES};
-use crate::device::{CudaDevice, DeviceProfile, PinnedUpload};
+use crate::device::{ColdPath, CudaDevice, DeviceProfile, PinnedUpload};
 use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::resident::capture::ple::PLE_VERIFY_STAGING_ROWS;
 use infer_core::{Error, Result};
@@ -231,7 +231,9 @@ impl PleUploader {
         budget: PleBudget,
     ) -> Result<Self> {
         let ple_bytes = u64::try_from(table.raw_byte_len()).unwrap_or(u64::MAX);
-        let allocatable_vram = device.allocatable_memory_bytes().unwrap_or(0);
+        let allocatable_vram = device
+            .allocatable_memory_bytes(ColdPath::loading())
+            .unwrap_or(0);
         let effective_vram = effective_vram_budget(
             budget.memory_budget,
             budget.backbone_used_bytes,
@@ -502,7 +504,7 @@ impl DevicePle {
         });
         // Drain chunk uploads before dropping the temporary double-buffered pinned ring, even on error.
         drain_on_err(device, upload)?;
-        device.drain()?;
+        device.drain(ColdPath::loading())?;
         if offset != raw_bytes {
             return Err(Error::invariant("PLE chunked upload byte count mismatch"));
         }

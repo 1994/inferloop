@@ -1,5 +1,6 @@
 use super::super::cublaslt::*;
 use crate::buffers::buffer as tensor_buffer;
+use crate::device::ColdPath;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::bf16;
 use cutile::prelude::*;
@@ -53,7 +54,7 @@ fn gemm_bf16_matches_reference() -> Result<(), Box<dyn Error>> {
             tensor_buffer(&b)?,
             tensor_buffer(&out)?,
         )?;
-        device.reclaim_barrier()?;
+        device.reclaim_barrier(ColdPath::for_test())?;
         let repeats = 50;
         let started = Instant::now();
         for _ in 0..repeats {
@@ -65,7 +66,7 @@ fn gemm_bf16_matches_reference() -> Result<(), Box<dyn Error>> {
                 tensor_buffer(&out)?,
             )?;
         }
-        device.reclaim_barrier()?;
+        device.reclaim_barrier(ColdPath::for_test())?;
         let elapsed = started.elapsed() / repeats;
         let (worst, scale) =
             reference_error(&out, &host_activations, &host_weights, (m, n, k), &device)?;
@@ -116,7 +117,7 @@ fn gemm_bf16_replays_inside_a_captured_graph() -> Result<(), Box<dyn Error>> {
         tensor_buffer(&b)?,
         tensor_buffer(&out)?,
     )?;
-    device.reclaim_barrier()?;
+    device.reclaim_barrier(ColdPath::for_test())?;
     let graph = device.tile().capture(|scope| {
         let op = GemmBf16::new(
             context,
@@ -134,7 +135,7 @@ fn gemm_bf16_replays_inside_a_captured_graph() -> Result<(), Box<dyn Error>> {
         .launch()
         .sync_on(device.stream())
         .map_err(device_error)?;
-    device.reclaim_barrier()?;
+    device.reclaim_barrier(ColdPath::for_test())?;
     let captured = out.to_host_vec().sync_on(device.stream())?;
     let direct = api::zeros::<f32>(&[rows, columns]).sync_on(device.stream())?;
     gemm_bf16(
@@ -144,7 +145,7 @@ fn gemm_bf16_replays_inside_a_captured_graph() -> Result<(), Box<dyn Error>> {
         tensor_buffer(&b)?,
         tensor_buffer(&direct)?,
     )?;
-    device.reclaim_barrier()?;
+    device.reclaim_barrier(ColdPath::for_test())?;
     let reference = direct.to_host_vec().sync_on(device.stream())?;
     let gap = captured
         .iter()

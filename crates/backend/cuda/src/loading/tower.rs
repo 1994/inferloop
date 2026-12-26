@@ -3,7 +3,7 @@
 //! A tower encodes every item of a media plan into rows at the language model's width. Its
 //! workspace lives only for one encode and is dropped after the rows are read back, so the bytes a
 //! request quotes ([`LoadedTower::footprint`]) are exactly the bytes it allocates.
-use crate::device::{CudaDevice, device_error};
+use crate::device::{ColdPath, CudaDevice, device_error};
 use crate::kernel_source::runtime::bf16;
 use crate::resident::encoder::graph::EncoderGraph;
 use crate::resident::encoder::stem::{StemProgram, StemWorkspace};
@@ -98,7 +98,7 @@ impl LoadedTower {
         self.stem
             .run(device, &mut stem_workspace, (&features, frames), out)?;
         let _ = self.body.run(device, &mut workspace, &windows)?;
-        device.runtime().synchronize().map_err(device_error)?;
+        device.sync_stream(ColdPath::loading())?;
         drop(stem_workspace);
         drop(workspace);
         let warmup_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -209,7 +209,7 @@ impl LoadedTower {
         }
         let output = self.body.run(device, &mut workspace, &sequences)?;
         let runtime = device.runtime();
-        runtime.synchronize().map_err(device_error)?;
+        device.sync_stream(ColdPath::legacy_step_boundary())?;
         let values = runtime
             .read_buffer(output)
             .map_err(device_error)?

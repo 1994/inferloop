@@ -4,6 +4,7 @@ use super::super::super::{
     capture::Captured,
     reference::{self, FIXTURES, Fixture},
 };
+use crate::device::ColdPath;
 use crate::kernel_source::runtime::{Argument, Graph, LaunchSpec};
 use crate::{
     device::{CudaDevice, device_error},
@@ -46,7 +47,7 @@ fn conversion_gate(device: &CudaDevice, ptx: &str) -> Result<()> {
         .record(recording, owners)
     })?;
     device.runtime().submit(&graph)?;
-    device.synchronize()?;
+    device.synchronize(ColdPath::for_test())?;
     let actual = device.runtime().read(&output)?;
     for (i, value) in actual.iter().enumerate() {
         let expected = reference::decode(f8e4m3fn(u8::try_from(i).map_err(device_error)?));

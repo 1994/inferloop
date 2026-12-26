@@ -1,4 +1,5 @@
 use super::super::probe_inputs::*;
+use crate::device::ColdPath;
 use crate::device::CudaDevice;
 use infer_core::Result;
 #[test]
@@ -56,7 +57,7 @@ fn readonly_probe_inputs_keep_fixture_bits_and_scope() -> Result<()> {
     INPUTS.with(|cache| assert!(cache.borrow().is_none()));
     let uncached = upload(&device, [1, 3], 0, || super::super::inputs(1, 3, 0))?;
     assert_ne!(retained.identity(), uncached.identity());
-    device.drain()?;
+    device.drain(ColdPath::for_test())?;
     println!(
         "all original fixture bits, sharing, byte cap, nested restoration, stream isolation and release passed"
     );
