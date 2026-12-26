@@ -2,5 +2,5 @@
 
 pub(in crate::resident) mod activations;
 pub mod prompt_logits;
-pub(in crate::resident) mod sample_readout;
-pub(in crate::resident) mod token_readout;
+pub mod sample_readout;
+pub mod token_readout;

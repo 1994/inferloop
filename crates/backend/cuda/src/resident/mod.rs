@@ -2,12 +2,14 @@
 pub(crate) mod arena;
 mod batch;
 mod dispatch;
+mod extent;
 mod geometry;
+pub(crate) mod lane_inputs;
 pub(crate) mod launch_eligibility;
 mod metadata;
 mod pool_vendor;
 pub(crate) mod profile;
-mod prompt_scratch;
+pub(crate) mod prompt_scratch;
 mod recurrent_parameters;
 mod rope;
 mod states;

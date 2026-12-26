@@ -51,7 +51,6 @@ use crate::device::cublaslt::Support;
 use crate::device::{CudaDevice, ReadbackSource, device_error as error};
 use crate::device::{PinnedUpload, Readbacks};
 use crate::kernel_source::runtime::{Allocation, Graph};
-use crate::mlp::ProjectionWeight;
 use crate::resident::batch::sparse::shared_index;
 use crate::resident::batch_projection::Lane;
 use crate::resident::capture::FusionWorkspace;
@@ -80,7 +79,7 @@ use infer_speculation::LaneDecision;
 use infer_spi::media::mrope::ROTARY_AXES;
 #[cfg(test)]
 pub use lanes_attention::recorded as lanes_attention_recorded;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::mem::take;
 use std::sync::Arc;
@@ -1253,35 +1252,10 @@ impl BatchBuilder<'_> {
         Ok(PromptScratch::new(
             arena,
             row,
-            self.allocate_prompt_partials()?,
+            Partials::allocate(self.device, self.graph, self.weights, self.width)?,
             recurrent,
             fusion_batch::Workspace::allocate(self.device, self.weights, self.width)?,
         ))
-    }
-
-    fn allocate_prompt_partials(&self) -> Result<Partials> {
-        let mut widths = BTreeSet::new();
-        for node in &self.graph.nodes {
-            if node.op != TensorOp::Linear
-                || self.weights.input_scales.contains_key(&node.inputs[1])
-                || !self
-                    .weights
-                    .projections
-                    .get(&node.inputs[1])
-                    .is_some_and(ProjectionWeight::is_nvfp4)
-            {
-                continue;
-            }
-            let rows = self
-                .graph
-                .tensors
-                .iter()
-                .find(|tensor| tensor.id == node.outputs[0])
-                .ok_or_else(|| Error::invalid("prefill linear output"))?
-                .elements()?;
-            widths.insert(rows);
-        }
-        Partials::allocate(self.device, widths, self.width)
     }
 
     /// Record a verification node once over the batched arena the lanes alias: projections read
@@ -1749,7 +1723,7 @@ impl BatchBuilder<'_> {
     }
 
     pub(super) fn burst_partials(&self) -> Result<Partials> {
-        self.allocate_prompt_partials()
+        Partials::allocate(self.device, self.graph, self.weights, self.width)
     }
 
     pub(super) fn burst_state_offset(weights: &ProgramWeights) -> i32 {

@@ -8,6 +8,7 @@ use crate::kernel_source::runtime::Graph;
 use crate::resident::capture::FusionWorkspace;
 use crate::resident::geometry::ProgramGeometry;
 use crate::resident::geometry::optimal_chunk_len;
+use crate::resident::lane_inputs::{MediaFeatureStore, allocate_lane_fusion};
 use crate::resident::narrow_kv::reach;
 use crate::resident::states::SharedPagedKv;
 use crate::resident::states::States;
@@ -29,7 +30,6 @@ use super::attention_decode;
 #[cfg(all(test, feature = "cuda-tile"))]
 use super::attention_decode::tests::taps;
 use super::batch;
-use super::fusion_batch;
 use super::metadata;
 use super::narrow_kv;
 use super::nvfp4_gemm;
@@ -224,144 +224,6 @@ fn retained_tensor_bytes(
         .map(StateTensor::bytes)
         .sum::<u64>();
     activations + state_bytes + packed_bytes + recurrent * verify as u64
-}
-
-/// One contiguous external-hidden allocation with its whole view, its per-lane row views and
-/// fusion workspaces.
-type LaneFusion = (
-    Allocation<f32>,
-    Vec<Allocation<f32>>,
-    Vec<Option<FusionWorkspace>>,
-);
-
-/// Per-lane external hidden row views and fusion workspaces for batched captures.
-///
-/// A fused program consumes one external hidden per lane. One contiguous owner makes a
-/// prompt chunk one host transfer; the captured graphs keep pointing at the same disjoint
-/// rows, so draft priming does not upload and rebind one buffer per token. Each row
-/// holds the backing storage itself, so the owner handle is free to remain the upload target.
-fn allocate_lane_fusion(
-    device: &CudaDevice,
-    hidden: usize,
-    weights: &ProgramWeights,
-    geometry: ProgramGeometry,
-) -> Result<LaneFusion> {
-    let width = geometry.widths().into_iter().max().unwrap_or(1);
-    let enabled = weights.fusion.is_some();
-    let elements = width
-        .checked_mul(hidden)
-        .ok_or_else(|| Error::invalid("external hidden size overflow"))?;
-    let memory = device.runtime().zeros(elements)?;
-    let external = memory.rows(width)?;
-    let fused = fused_lanes(device, weights)?;
-    let mut fusion = Vec::with_capacity(width);
-    for lane in 0..width {
-        fusion.push(FusionWorkspace::allocate(
-            device,
-            hidden,
-            enabled && lane < fused,
-        )?);
-    }
-    Ok((memory, external, fusion))
-}
-
-/// Media feature rows the prompt graphs read, `[level][lane][hidden]` over the widest prompt.
-struct MediaFeatureStore {
-    /// Levels the graph adds after the media embedding, whether or not a prompt graph reads them.
-    levels: usize,
-    lanes: usize,
-    /// Absent when the graph adds no levels or the program captures no prompt graph.
-    memory: Option<Allocation<f32>>,
-}
-
-impl MediaFeatureStore {
-    fn allocate(
-        device: &CudaDevice,
-        graph: &DataflowGraph,
-        hidden: usize,
-        geometry: ProgramGeometry,
-    ) -> Result<Self> {
-        let lanes = geometry.prompts.into_iter().max().unwrap_or(0);
-        let levels = graph.media_features();
-        let memory = if lanes == 0 || levels == 0 {
-            None
-        } else {
-            let elements = levels
-                .checked_mul(lanes)
-                .and_then(|rows| rows.checked_mul(hidden))
-                .ok_or_else(|| Error::invalid("media feature rows overflow"))?;
-            Some(device.runtime().zeros(elements)?)
-        };
-        Ok(Self {
-            levels,
-            lanes,
-            memory,
-        })
-    }
-
-    const fn memory(&self) -> Option<&Allocation<f32>> {
-        self.memory.as_ref()
-    }
-
-    /// Copy each media lane's feature rows into the store. A graph that adds media features needs
-    /// both the request's features and a store; one that adds none accepts no features.
-    fn stage(
-        &self,
-        device: &CudaDevice,
-        features: Option<&Allocation<f32>>,
-        rows: &[(usize, usize)],
-        hidden: usize,
-    ) -> Result<()> {
-        if self.levels == 0 {
-            return if features.is_none() {
-                Ok(())
-            } else {
-                Err(Error::invalid("the program graph adds no media features"))
-            };
-        }
-        let memory = self
-            .memory
-            .as_ref()
-            .ok_or_else(|| Error::unsupported("media features require a prompt graph"))?;
-        let features = features
-            .ok_or_else(|| Error::invalid("media prefill lacks the request's media features"))?;
-        let (levels, lanes) = (self.levels, self.lanes);
-        let level_elements = features.len() / levels;
-        if hidden == 0 || level_elements * levels != features.len() || level_elements % hidden != 0
-        {
-            return Err(Error::invalid("media feature rows"));
-        }
-        let media_rows = level_elements / hidden;
-        if rows
-            .iter()
-            .any(|&(lane, row)| lane >= lanes || row >= media_rows)
-        {
-            return Err(Error::invalid("media feature lane or row"));
-        }
-        let runs = rows.iter().flat_map(|&(lane, row)| {
-            (0..levels).map(move |level| {
-                (
-                    (level * lanes + lane) * hidden,
-                    (level * media_rows + row) * hidden,
-                    hidden,
-                )
-            })
-        });
-        device.copy_d2d_runs(memory, features, runs)
-    }
-}
-
-/// Lanes that need their own fusion workspace: every lane, unless batched prompt fusion covers
-/// the prompt graph and only decode and verification lanes record the fusion per lane.
-pub fn fused_lanes(device: &CudaDevice, weights: &ProgramWeights) -> Result<usize> {
-    let width = weights.prefill_width.max(weights.batch_width).max(1);
-    Ok(
-        if fusion_batch::batched(weights, weights.prefill_width, device.profile()?) {
-            weights.batch_width.max(1)
-        } else {
-            width
-        },
-    )
 }
 
 /// Activation arena budget for this device, as a host `usize`.

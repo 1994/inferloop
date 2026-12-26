@@ -9,7 +9,10 @@ use infer_cuda_kernels::contract::{Buffer, GreedyPartials, GreedyPlan, Kernels, 
 use std::sync::Arc;
 
 /// Values each selected row writes: the token and its validation flag.
-const TOKEN_FIELDS: usize = 2;
+pub const TOKEN_FIELDS: usize = 2;
+
+/// Device buffers of one reduction: keys, indices, validity flags and tokens.
+const BUFFERS: usize = 4;
 
 /// Candidates to measure per device and row/vocabulary geometry before production selection.
 pub const TILE_SEARCH: [usize; 4] = [256, 512, 1024, 2048];
@@ -26,15 +29,34 @@ pub struct Greedy {
     readbacks: Readbacks<i32>,
     kernels: Arc<Kernels>,
 }
+/// Vocabulary tiles of one reduced row.
+const fn blocks(vocabulary: usize, tile: usize) -> usize {
+    vocabulary.div_ceil(tile)
+}
+
 impl Greedy {
+    /// Elements of each four-byte device buffer [`Self::new`] allocates: keys, indices, validity
+    /// flags and tokens.
+    /// # Errors
+    /// Rejects a size past the address range.
+    pub fn extents(rows: usize, vocabulary: usize, tile: usize) -> Result<[usize; BUFFERS]> {
+        let overflow = || Error::invalid("greedy reduction size overflow");
+        let partials = rows
+            .checked_mul(blocks(vocabulary, tile))
+            .ok_or_else(overflow)?;
+        let tokens = rows.checked_mul(TOKEN_FIELDS).ok_or_else(overflow)?;
+        Ok([partials, partials, partials, tokens])
+    }
+
     pub fn new(device: &CudaDevice, rows: usize, vocabulary: usize, tile: usize) -> Result<Self> {
         if rows == 0 || vocabulary == 0 || !TILE_SEARCH.contains(&tile) {
             return Err(Error::invalid("greedy reduction geometry"));
         }
         i32::try_from(vocabulary).map_err(device_error)?;
-        let blocks = vocabulary.div_ceil(tile);
+        let blocks = blocks(vocabulary, tile);
         i32::try_from(blocks.next_power_of_two()).map_err(device_error)?;
         let runtime = device.runtime();
+        let [keys, indices, invalid, tokens] = Self::extents(rows, vocabulary, tile)?;
         Ok(Self {
             kernels: device.kernels(),
             readbacks: Readbacks::allocated(device, rows * 2)?,
@@ -42,10 +64,10 @@ impl Greedy {
             vocabulary,
             tile,
             blocks,
-            keys: runtime.zeros(rows * blocks)?,
-            indices: runtime.zeros(rows * blocks)?,
-            invalid: runtime.zeros(rows * blocks)?,
-            tokens: runtime.zeros(rows * TOKEN_FIELDS)?,
+            keys: runtime.zeros(keys)?,
+            indices: runtime.zeros(indices)?,
+            invalid: runtime.zeros(invalid)?,
+            tokens: runtime.zeros(tokens)?,
         })
     }
     pub fn record<L: Operand<Marker = f32> + ?Sized>(

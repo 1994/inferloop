@@ -3,6 +3,7 @@
 use crate::buffers::buffer;
 use crate::device::{CudaDevice, PinnedUpload, ReadbackSource, Readbacks};
 use crate::kernel_source::runtime::{Allocation, Graph};
+use crate::resident::extent::{bytes_of, elements};
 use crate::resident::readout::activations::BatchOutput;
 use infer_core::{Error, ErrorCode, Result};
 use infer_cuda_kernels::contract::SamplePlan;
@@ -17,7 +18,7 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// One `sample_rows` launch over a slot graph's logits, with its parameters and results.
-pub(in crate::resident) struct SampleReadout {
+pub struct SampleReadout {
     // The graph is destroyed before every buffer it references.
     graph: Graph,
     params: Allocation<u32>,
@@ -30,6 +31,22 @@ pub(in crate::resident) struct SampleReadout {
 }
 
 impl SampleReadout {
+    /// Parameter and result words of `rows` lanes.
+    fn extents(rows: usize) -> Result<[usize; 2]> {
+        Ok([
+            elements(&[rows, SampleRow::WORDS])?,
+            elements(&[rows, RESULT_WORDS])?,
+        ])
+    }
+
+    /// Bytes [`Self::new`] retains for `rows` lanes: both buffers and their pinned host copies.
+    /// # Errors
+    /// Rejects a size past the byte range.
+    pub fn required_bytes(rows: usize) -> Result<u64> {
+        let [params, results] = Self::extents(rows)?;
+        bytes_of::<u32>([params, results, params, results])
+    }
+
     /// Capture sampling over `rows` contiguous logits rows, or `None` when the kernel source
     /// does not provide device sampling.
     /// # Errors
@@ -48,8 +65,9 @@ impl SampleReadout {
         }
         let vocabulary = logits.len() / rows;
         let runtime = device.runtime();
-        let params = runtime.zeros(rows * SampleRow::WORDS)?;
-        let results = runtime.zeros(rows * RESULT_WORDS)?;
+        let [param_words, result_words] = Self::extents(rows)?;
+        let params = runtime.zeros(param_words)?;
+        let results = runtime.zeros(result_words)?;
         let plan = SamplePlan {
             rows,
             vocabulary,
@@ -74,10 +92,10 @@ impl SampleReadout {
         Ok(Some(Self {
             graph,
             params,
-            upload: Vec::with_capacity(rows * SampleRow::WORDS),
-            staging: PinnedUpload::single(device, rows * SampleRow::WORDS)?,
+            upload: Vec::with_capacity(param_words),
+            staging: PinnedUpload::single(device, param_words)?,
             results,
-            readbacks: Readbacks::allocated(device, rows * RESULT_WORDS)?,
+            readbacks: Readbacks::allocated(device, result_words)?,
             rows,
             vocabulary,
         }))

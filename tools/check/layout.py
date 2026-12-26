@@ -114,6 +114,10 @@ FUSION_MATCHER_FUNCTIONS = {
 }
 # Layers that launch and compare kernels by shape, and the graph types they may not read.
 GRAPH_BLIND_LAYERS = {"launch", "tuning"}
+# Multiplications in `loading/budget.rs`: scaling a quote by lanes or tokens, and the sizes it
+# still works out for buffers it does not allocate. Whether a workspace allocates by the extents
+# it quotes needs types, so review holds that half of the rule. Only lower this.
+QUOTE_PRODUCTS = 67
 TEST_IMPORT = re.compile(r"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))? )?use [^;]*;")
 GRAPH_TYPES = re.compile(r"\b(?:DataflowGraph|TensorNode|TensorOp|ProgramWeights)\b")
 # The CUDA host's modules, lowest first: a module uses only the ones before it. Every module is
@@ -706,6 +710,26 @@ def check_resident_order(root=ROOT):
     print(f"CUDA resident: {len(order)} modules without a cycle")
 
 
+def check_quote_ownership(root=ROOT, baseline=QUOTE_PRODUCTS):
+    """Admission adds quotes up; the workspace that allocates a buffer works out its size."""
+    path = root / CUDA_HOST / "loading/budget.rs"
+    count = len(
+        re.findall(
+            r"(?<!fn )\b\w*mul\(|(?<=[\w)\]]) \* (?=[\w(])", strip_rust_non_code(path.read_text())
+        )
+    )
+    require(
+        count <= baseline,
+        f"{CUDA_HOST}/loading/budget.rs: {count} size products exceed the baseline {baseline}; "
+        "quote the buffer beside its allocation",
+    )
+    require(
+        count == baseline,
+        f"{CUDA_HOST}/loading/budget.rs: size products fell to {count}; lower QUOTE_PRODUCTS",
+    )
+    print(f"CUDA quotes: admission holds {count} size products")
+
+
 def check_launcher_blindness(root=ROOT):
     """Launchers and tuning take shapes and buffers; only `resident` reads a model's graph."""
     host = root / CUDA_HOST
@@ -987,6 +1011,7 @@ if __name__ == "__main__":
     check_cuda_layering()
     check_launcher_blindness()
     check_resident_order()
+    check_quote_ownership()
     check_model_name_ratchet()
     check_dflash2_containment()
     check_fusion_matchers()
