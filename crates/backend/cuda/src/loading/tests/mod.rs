@@ -60,7 +60,6 @@ fn mtp_depth_bounds_are_validated() {
 
 #[cfg(feature = "cuda-tile")]
 mod attention_prefill_model;
-#[cfg(feature = "cuda-tile")]
 mod budget;
 mod concurrency;
 mod decode_path;

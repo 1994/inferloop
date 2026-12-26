@@ -17,6 +17,8 @@ use super::attention_lanes;
 use super::batch;
 use super::batch::{LaneReadout, SlotDecodeGraph, SlotLane};
 use super::batch_projection;
+use super::extent::total;
+use super::lane_inputs;
 use super::metadata;
 use super::narrow_kv::{
     self, KvLayout, KvState, KvStore, NarrowCaches, NarrowElement, NarrowState,
@@ -1162,6 +1164,21 @@ impl SlotPool {
         attention.prepare_sparse(device, graph, sparse_rows(slots, verify)?)?;
         attention.prepare_pooled(device, graph, weights, geometry, paged)?;
         Ok(attention)
+    }
+
+    /// Device bytes of [`Self::lane_inputs`].
+    /// # Errors
+    /// Rejects a size past the byte range.
+    pub(crate) fn lane_input_bytes(
+        weights: &ProgramWeights,
+        hidden: usize,
+        lanes: usize,
+    ) -> Result<u64> {
+        let fused = weights.fusion.is_some();
+        total([
+            lane_inputs::row_bytes(hidden, 1, if fused { lanes } else { 0 }),
+            ExternalRows::required_bytes(fused, lanes, hidden),
+        ])
     }
 
     /// The shared external row, each lane's own row and each lane's fusion workspace.

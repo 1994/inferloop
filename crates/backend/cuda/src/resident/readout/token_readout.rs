@@ -3,12 +3,14 @@ use crate::buffers::buffer;
 use crate::device::{CudaDevice, ReadbackSource, Readbacks};
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::Graph;
-use crate::launch::greedy::Greedy;
+use crate::launch::greedy::{Greedy, TILE_SEARCH, TOKEN_FIELDS};
 use crate::resident::ProgramWeights;
+use crate::resident::extent::{bytes_of, elements, total};
 use crate::resident::readout::activations::BatchOutput;
 use crate::resident::weights::exact_lm_head::{ExactLmHeadIndex, ExactLmHeadScratch};
 use crate::tuning::greedy::select;
 use infer_core::{Error, Result};
+use infer_ir::{DataflowGraph, TensorSpec};
 #[cfg(test)]
 use std::env::var;
 use std::slice::from_ref;
@@ -23,7 +25,7 @@ enum ReadoutBacking {
     ExactLmHead(Box<ExactLmHeadScratch>),
 }
 
-pub(in crate::resident) struct TokenReadout {
+pub struct TokenReadout {
     // The graph is destroyed before every buffer it references.
     graph: Graph,
     tokens: Allocation<i32>,
@@ -32,6 +34,28 @@ pub(in crate::resident) struct TokenReadout {
     vocabulary: usize,
 }
 impl TokenReadout {
+    /// Device bytes of the greedy reduction and token pairs of `rows` lanes, at the tile with
+    /// the most partials, since tuning picks the tile later.
+    /// # Errors
+    /// Rejects invalid graphs and sizes past the byte range.
+    pub fn required_bytes(graph: &DataflowGraph, rows: usize) -> Result<u64> {
+        let vocabulary = graph
+            .logits
+            .and_then(|id| graph.tensors.iter().find(|tensor| tensor.id == id))
+            .map(TensorSpec::elements)
+            .transpose()?
+            .unwrap_or(0);
+        let smallest = TILE_SEARCH
+            .iter()
+            .copied()
+            .min()
+            .ok_or_else(|| Error::invariant("empty greedy tile catalog"))?;
+        total([
+            bytes_of::<i32>(Greedy::extents(rows, vocabulary, smallest)?),
+            bytes_of::<i32>([elements(&[rows, TOKEN_FIELDS])?]),
+        ])
+    }
+
     pub(in crate::resident) const fn uses_exact_lm_head(&self) -> bool {
         matches!(self.backing, ReadoutBacking::ExactLmHead(_))
     }
@@ -51,7 +75,7 @@ impl TokenReadout {
         }
         let vocabulary = index.vocab;
         let scratch = ExactLmHeadScratch::new(device, rows, index)?;
-        let tokens = device.runtime().zeros(rows * 2)?;
+        let tokens = device.runtime().zeros(rows * TOKEN_FIELDS)?;
         let mut recorded = false;
         let graph = device.tile().capture(|scope| {
             recorded = scratch.record(device, scope, buffer(hidden)?, buffer(&tokens)?)?;
@@ -71,7 +95,7 @@ impl TokenReadout {
         Ok(Some(Self {
             graph,
             tokens,
-            readbacks: Readbacks::allocated(device, rows * 2)?,
+            readbacks: Readbacks::allocated(device, rows * TOKEN_FIELDS)?,
             backing: ReadoutBacking::ExactLmHead(Box::new(scratch)),
             vocabulary,
         }))
@@ -121,7 +145,7 @@ impl TokenReadout {
             .iter()
             .map(|_| Greedy::new(device, per_input, vocabulary, tile))
             .collect::<Result<Vec<_>>>()?;
-        let tokens = device.runtime().zeros(rows * 2)?;
+        let tokens = device.runtime().zeros(rows * TOKEN_FIELDS)?;
         let graph = device.tile().capture(|scope| {
             for (index, (selector, input)) in selectors.iter_mut().zip(logits).enumerate() {
                 selector.record_into(scope, input, &tokens, index * per_input)?;
@@ -133,7 +157,7 @@ impl TokenReadout {
         Ok(Some(Self {
             graph,
             tokens,
-            readbacks: Readbacks::allocated(device, rows * 2)?,
+            readbacks: Readbacks::allocated(device, rows * TOKEN_FIELDS)?,
             backing: ReadoutBacking::Logits(selectors),
             vocabulary,
         }))

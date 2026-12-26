@@ -4,28 +4,23 @@ use crate::AttentionProfile;
 use crate::constants::F32_BYTES;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::constants::MIB;
-use crate::constants::MTP_FUSION_ROWS;
 use crate::constants::NVFP4_GROUP_SIZE;
 use crate::constants::PREFILL_LANES;
 use crate::constants::PREFILL_SPLIT_K;
 use crate::kernel_source::runtime::bf16;
-use crate::launch::greedy::TILE_SEARCH;
 use crate::mlp::ProjectionWeight;
-use crate::resident::ActivationDtype;
-use crate::resident::PromptScratchRegistry;
 use crate::resident::arena::ActivationArena;
-use crate::resident::fusion_batch;
 use crate::resident::fusion_batch::required_bytes;
+use crate::resident::lane_inputs::{self, MediaFeatureStore};
 use crate::resident::launch_eligibility::node_eligible;
 use crate::resident::nvfp4_gemm::scale_tile_bytes;
 use crate::resident::planning::capacity::for_model;
 pub(super) use crate::resident::planning::state_recipe::{
     compile_state_recipe, empty_state_recipe,
 };
-use crate::resident::readout::prompt_logits;
-use crate::resident::recurrent_lowering::ordered_width;
-use crate::resident::recurrent_prefill::boundary_bytes;
-use crate::resident::recurrent_prefill::required_bytes as recurrent_prefill_required_bytes;
+use crate::resident::prompt_scratch;
+use crate::resident::readout::sample_readout::SampleReadout;
+use crate::resident::readout::token_readout::TokenReadout;
 use crate::resident::slot_batch::SlotPool;
 use crate::resident::slot_batch::narrow_widths;
 use crate::resident::sparse_scratch_bytes;
@@ -41,8 +36,7 @@ use infer_cuda_kernels::contract::catalog::{
 };
 use infer_ir::kernel_catalog::{KernelCell, ScratchPlan, ScratchQuote, ScratchShape};
 use infer_ir::{DataflowGraph, OutputReadout, StateKind, TensorOp, TensorStorage};
-use infer_ir::{StateExtent, StateMemory, StateRecipe, StateRegionKind, TensorSpec};
-use infer_kernel_api::abi::{SAMPLE_RESULT_WORDS, SampleRow};
+use infer_ir::{StateExtent, StateMemory, StateRecipe, StateRegionKind};
 use std::array::from_fn;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -61,10 +55,6 @@ const PRICE_GEOMETRIES: usize = 4;
 
 /// Conservative control words per pooled lane, covering metadata and token readout.
 const POOLED_CONTROL_WORDS: usize = 16;
-/// Keys, indices and invalid-value flags per greedy vocabulary tile.
-const GREEDY_PARTIAL_ARRAYS: u64 = 3;
-/// Token/validity pairs in both the greedy reducer and the readout owner.
-const GREEDY_TOKEN_WORDS: u64 = 4;
 /// Fixed CUDA driver instantiation overhead reserved per captured pooled graph.
 const GRAPH_FIXED_BYTES: u64 = 2 * MIB as u64;
 const KIB_BYTES: u64 = 1024;
@@ -270,14 +260,20 @@ pub(super) fn shared_scratch_bytes(
     draft: Option<&super::Draft>,
     profile: &DeviceProfile,
 ) -> Result<u64> {
-    let mut bytes =
-        prompt_scratch_bytes(graph, weights, ProgramGeometry::new(weights, true), profile)?;
+    let mut bytes = prompt_scratch::required_bytes(
+        graph,
+        weights,
+        None,
+        ProgramGeometry::new(weights, true),
+        profile,
+    )?;
     if let Some(draft) = draft {
         bytes = add(
             bytes,
-            prompt_scratch_bytes(
+            prompt_scratch::required_bytes(
                 &draft.graph,
                 &draft.weights,
+                None,
                 ProgramGeometry::new(&draft.weights, true),
                 profile,
             )?,
@@ -447,7 +443,7 @@ impl LoadedModel {
                     1,
                 )? as u64,
             )?,
-            external_bytes(
+            lane_inputs::required_bytes(
                 &self.weights,
                 hidden,
                 ProgramGeometry {
@@ -564,20 +560,20 @@ impl LoadedModel {
             return Ok(0);
         }
         let profile = self.device.profile()?;
-        let mut bytes = missing_prompt_scratch_bytes(
+        let mut bytes = prompt_scratch::required_bytes(
             &self.graph,
             &self.weights,
-            &self.prompt_scratch,
+            Some(&self.prompt_scratch),
             ProgramGeometry::new(&self.weights, private),
             profile,
         )?;
         if let Some(draft) = &self.draft {
             bytes = add(
                 bytes,
-                missing_prompt_scratch_bytes(
+                prompt_scratch::required_bytes(
                     &draft.graph,
                     &draft.weights,
-                    &draft.prompt_scratch,
+                    Some(&draft.prompt_scratch),
                     ProgramGeometry::new(&draft.weights, true),
                     profile,
                 )?,
@@ -702,27 +698,6 @@ pub(super) fn funded_kv_tokens(
         .min(maximum / KV_BLOCK_TOKENS)
         * KV_BLOCK_TOKENS;
     (tokens >= minimum).then_some(tokens)
-}
-
-pub(super) fn missing_prompt_scratch_bytes(
-    graph: &DataflowGraph,
-    weights: &ProgramWeights,
-    scratch: &PromptScratchRegistry,
-    geometry: ProgramGeometry,
-    profile: &DeviceProfile,
-) -> Result<u64> {
-    let mut bytes = 0;
-    let widths = geometry.prompt_widths();
-    let widest = widths.first().copied().unwrap_or(0);
-    for width in widths {
-        if !scratch.is_allocated(width)? {
-            bytes = add(
-                bytes,
-                width_scratch_bytes(graph, weights, (width, widest), profile)?,
-            )?;
-        }
-    }
-    Ok(bytes)
 }
 
 /// Bytes of a sequence's fixed non-paged states: convolution, gated-delta, and sparse-index
@@ -885,12 +860,12 @@ pub(super) fn pool_storage(
         attention_scratch(graph, weights, &profile.architecture, 0)?.fixed_bytes,
     )?;
     bytes = add(bytes, required_bytes(weights, lanes, profile))?;
-    bytes = add(bytes, pool_external_bytes(weights, hidden, lanes)?)?;
+    bytes = add(bytes, SlotPool::lane_input_bytes(weights, hidden, lanes)?)?;
     // A block table per slot, plus scalar and per-lane control words.
     let controls = width * capacity.div_ceil(KV_BLOCK_TOKENS) + (1 + lanes) * POOLED_CONTROL_WORDS;
     bytes = add(bytes, mul(controls as u64, F32)?)?;
-    bytes = add(bytes, token_readout_bytes(graph, lanes)?)?;
-    bytes = add(bytes, sample_readout_bytes(lanes)?)?;
+    bytes = add(bytes, TokenReadout::required_bytes(graph, lanes)?)?;
+    bytes = add(bytes, SampleReadout::required_bytes(lanes)?)?;
     // Narrow graphs alias pool state but retain independent arenas, commit staging,
     // parameters, quantization buffers and control tensors at every captured width.
     let mut narrow = 0;
@@ -909,17 +884,6 @@ pub(super) fn pool_storage(
         narrow,
         other: bytes,
     })
-}
-
-/// F32 rows of the pool's external hidden staging: one per lane (more for an MTP fusion) plus one.
-fn pool_external_bytes(weights: &ProgramWeights, hidden: usize, lanes: usize) -> Result<u64> {
-    let external_rows = 1 + lanes as u64
-        * if weights.fusion.is_some() {
-            MTP_FUSION_ROWS
-        } else {
-            1
-        };
-    mul(mul(hidden as u64, external_rows)?, F32)
 }
 
 fn narrow_graph_bytes(
@@ -955,36 +919,12 @@ fn narrow_graph_bytes(
         )?,
     )?;
     bytes = add(bytes, required_bytes(weights, lanes, profile))?;
-    bytes = add(bytes, token_readout_bytes(graph, lanes)?)?;
-    bytes = add(bytes, sample_readout_bytes(lanes)?)?;
+    bytes = add(bytes, TokenReadout::required_bytes(graph, lanes)?)?;
+    bytes = add(bytes, SampleReadout::required_bytes(lanes)?)?;
     add(
         bytes,
         mul((1 + lanes) as u64, POOLED_CONTROL_WORDS as u64 * F32)?,
     )
-}
-
-/// Device sampling's parameter block and `(token, status)` results per sampled lane, each with
-/// its pinned host copy.
-fn sample_readout_bytes(lanes: usize) -> Result<u64> {
-    let words = add(SampleRow::WORDS as u64, u64::from(SAMPLE_RESULT_WORDS))?;
-    mul(mul(mul(lanes as u64, words)?, F32)?, READBACK_COPIES)
-}
-
-/// Greedy reduction retains three partial arrays plus its own and the readout's token pairs.
-fn token_readout_bytes(graph: &DataflowGraph, lanes: usize) -> Result<u64> {
-    let vocabulary = graph
-        .logits
-        .and_then(|id| graph.tensors.iter().find(|tensor| tensor.id == id))
-        .map(TensorSpec::elements)
-        .transpose()?
-        .unwrap_or(0);
-    let smallest = TILE_SEARCH
-        .iter()
-        .copied()
-        .min()
-        .ok_or_else(|| Error::invariant("empty greedy tile catalog"))?;
-    let partials = mul(vocabulary.div_ceil(smallest) as u64, GREEDY_PARTIAL_ARRAYS)?;
-    mul(mul(lanes as u64, add(partials, GREEDY_TOKEN_WORDS)?)?, F32)
 }
 
 /// A prompt worker over its pool's `kv_tokens` shared paged positions.
@@ -1060,7 +1000,7 @@ pub(super) fn worker_storage_bytes(
         .saturating_sub(mul(price.per_token, unreached as u64)?);
     add(
         bytes,
-        prompt_scratch_bytes(graph, weights, geometry, profile)?,
+        prompt_scratch::required_bytes(graph, weights, None, geometry, profile)?,
     )
 }
 
@@ -1104,7 +1044,7 @@ pub(super) fn program_price(
     per_token = add(per_token, scratch.per_token_bytes)?;
     // Activations live in a reuse arena sized by the peak live set, not by the sum of every
     // tensor in the graph; charge what the arena will actually allocate. Prompt arenas and the
-    // rest of the prompt scratch are shared by every sequence ([`prompt_scratch_bytes`]).
+    // rest of the prompt scratch are shared by every sequence (`resident::prompt_scratch`).
     let other_lanes = lanes - geometry.prompt_lanes();
     let other_arenas = add(
         ActivationArena::required_bytes_for(graph, other_lanes, weights.activation_dtype)? as u64,
@@ -1120,8 +1060,14 @@ pub(super) fn program_price(
     // verification copies each recurrent state except the sparse raw ring.
     bytes = add(bytes, recurrent_state_bytes(recipe, geometry.verification)?)?;
     bytes = add(bytes, projection_workspace(graph, weights, geometry)?)?;
-    bytes = add(bytes, external_bytes(weights, hidden, geometry, profile)?)?;
-    bytes = add(bytes, media_feature_bytes(graph, hidden, geometry)?)?;
+    bytes = add(
+        bytes,
+        lane_inputs::required_bytes(weights, hidden, geometry, profile)?,
+    )?;
+    bytes = add(
+        bytes,
+        MediaFeatureStore::required_bytes(graph, hidden, geometry)?,
+    )?;
     // Pinned readback is allocated on demand and capped per batch (device/readback.rs), so
     // charge what a step actually stages: one decode lane, the verification batch when it is
     // private, and the last prompt lane (prompt modes read only the last logits row).
@@ -1138,146 +1084,6 @@ pub(super) fn program_price(
         per_page: recipe.kv_block_bytes()?,
     })
 }
-/// Split-KV scratch is shared by sequential attention nodes with the same geometry.
-/// Charge the supported upper bound (16 partitions), independent of device tuning.
-/// External hidden rows for every lane; fused draft programs also retain embedding and two
-/// normalized rows per lane, except where batched prompt fusion covers the prompt graph and only
-/// decode and verification lanes keep their own.
-/// Prompt-graph scratch one program allocates once and shares across its sequences
-/// (`resident::prompt_scratch`): per prompt width, the arena with its one logits row
-/// (`prompt_logits`), the chunked recurrent workspace and the fusion workspace.
-pub(super) fn prompt_scratch_bytes(
-    graph: &DataflowGraph,
-    weights: &ProgramWeights,
-    geometry: ProgramGeometry,
-    profile: &DeviceProfile,
-) -> Result<u64> {
-    let mut bytes = 0;
-    let widths = geometry.prompt_widths();
-    let widest = widths.first().copied().unwrap_or(0);
-    for width in widths {
-        bytes = add(
-            bytes,
-            width_scratch_bytes(graph, weights, (width, widest), profile)?,
-        )?;
-    }
-    Ok(bytes)
-}
-
-/// Scratch one prompt width allocates. Only the widest owns its arena, logits row, split
-/// partials and fusion rows; narrower rungs view them, and its recurrent workspace too when both
-/// widths run the recurrence in whole chunks.
-fn width_scratch_bytes(
-    graph: &DataflowGraph,
-    weights: &ProgramWeights,
-    (width, widest): (usize, usize),
-    profile: &DeviceProfile,
-) -> Result<u64> {
-    if width != widest && ordered_width(width) && ordered_width(widest) {
-        return Ok(0);
-    }
-    let mut bytes = recurrent_prefill_required_bytes(graph, weights, width)?;
-    if width == widest {
-        let arena = prompt_logits::required_bytes(graph, weights, width)?;
-        bytes = add(
-            bytes,
-            u64::try_from(arena).map_err(|_| Error::invalid("activation budget"))?,
-        )?;
-        bytes = add(bytes, required_bytes(weights, width, profile))?;
-        bytes = add(bytes, prompt_partials_bytes(graph, weights, width)?)?;
-        bytes = add(bytes, boundary_bytes(graph, weights, width)?)?;
-        bytes = add(bytes, readout_copy_bytes(graph, weights, width)?)?;
-    }
-    Ok(bytes)
-}
-
-/// F32 copies of the hidden and feature rows a BF16 prompt arena widens for its readers.
-fn readout_copy_bytes(
-    graph: &DataflowGraph,
-    weights: &ProgramWeights,
-    width: usize,
-) -> Result<u64> {
-    if weights.activation_dtype != ActivationDtype::Bf16 {
-        return Ok(0);
-    }
-    let mut elements = 0;
-    for id in [graph.hidden, graph.features].into_iter().flatten() {
-        let tensor = graph
-            .tensors
-            .iter()
-            .find(|tensor| tensor.id == id)
-            .ok_or_else(|| Error::invalid("prompt readout tensor"))?;
-        elements = add(elements, tensor.elements()? as u64)?;
-    }
-    mul(mul(elements, width as u64)?, F32)
-}
-
-/// Split-K partial rows for every FP4 prompt projection at `width`, allocated once by the
-/// shared prompt scratch and reused by every sequence.
-fn prompt_partials_bytes(
-    graph: &DataflowGraph,
-    weights: &ProgramWeights,
-    width: usize,
-) -> Result<u64> {
-    let sizes = graph
-        .tensors
-        .iter()
-        .map(|tensor| Ok((tensor.id, tensor.elements()? as u64)))
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    let mut partials = BTreeSet::new();
-    let mut bytes = 0;
-    for node in &graph.nodes {
-        if node.op != TensorOp::Linear
-            || weights.input_scales.contains_key(&node.inputs[1])
-            || !weights
-                .projections
-                .get(&node.inputs[1])
-                .is_some_and(ProjectionWeight::is_nvfp4)
-        {
-            continue;
-        }
-        let rows = *sizes
-            .get(&node.outputs[0])
-            .ok_or_else(|| Error::invalid("prefill linear output"))?;
-        if partials.insert(rows) {
-            bytes = add(bytes, mul(rows, (PREFILL_SPLIT_K * width) as u64 * F32)?)?;
-        }
-    }
-    Ok(bytes)
-}
-
-/// The program's media feature store: one row per feature level and lane of its widest prompt.
-fn media_feature_bytes(
-    graph: &DataflowGraph,
-    hidden: usize,
-    geometry: ProgramGeometry,
-) -> Result<u64> {
-    let lanes = geometry.prompts.into_iter().max().unwrap_or(0) as u64;
-    mul(
-        mul(mul(graph.media_features() as u64, lanes)?, hidden as u64)?,
-        F32,
-    )
-}
-
-pub(super) fn external_bytes(
-    weights: &ProgramWeights,
-    hidden: usize,
-    geometry: ProgramGeometry,
-    profile: &DeviceProfile,
-) -> Result<u64> {
-    let width = geometry.widths().into_iter().max().unwrap_or(1) as u64;
-    let external_lanes = 1 + width;
-    let fused_lanes = if weights.fusion.is_none() {
-        0
-    } else if fusion_batch::batched(weights, weights.prefill_width, profile) {
-        1 + (weights.batch_width.max(1) as u64).min(width)
-    } else {
-        external_lanes
-    };
-    let rows = external_lanes + fused_lanes * (MTP_FUSION_ROWS - 1);
-    mul(mul(hidden as u64, rows)?, F32)
-}
-
 /// Scratch the attention cells of `graph` allocate, priced from the cells' declared formulas.
 ///
 /// Every dense node runs split decode and, where the grouped verification accepts its heads,

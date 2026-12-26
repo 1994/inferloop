@@ -53,7 +53,6 @@ use infer_cuda_kernels::contract::{
     RopeBuffers, RopeMode, RopePlan,
 };
 use infer_ir::{DType, DataflowGraph, TensorNode, TensorOp};
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// Word offset of the two-word active-row header slice (`[max_kv_len, total_tokens]`).
@@ -695,34 +694,6 @@ pub fn check_eligible(
         }
     }
     Ok(info)
-}
-
-fn allocate_partials(
-    device: &CudaDevice,
-    graph: &DataflowGraph,
-    weights: &ProgramWeights,
-    max_bucket: usize,
-) -> Result<Partials> {
-    let mut widths = BTreeSet::new();
-    for node in &graph.nodes {
-        if node.op != TensorOp::Linear
-            || weights.input_scales.contains_key(&node.inputs[1])
-            || !weights
-                .projections
-                .get(&node.inputs[1])
-                .is_some_and(ProjectionWeight::is_nvfp4)
-        {
-            continue;
-        }
-        let rows = graph
-            .tensors
-            .iter()
-            .find(|tensor| tensor.id == node.outputs[0])
-            .ok_or_else(|| Error::invalid("ragged linear output tensor missing"))?
-            .elements()?;
-        widths.insert(rows);
-    }
-    Partials::allocate(device, widths, max_bucket)
 }
 
 fn copy_span(dst: &mut [i32], span: DescriptorSpan, src: &[i32], label: &str) -> Result<()> {
@@ -1951,7 +1922,7 @@ impl RaggedProgram {
         let (widest_arena, mut bucket_arenas) =
             allocate_shared_arenas(device, graph, weights, &config.buckets, layout.max_bucket)?;
         let mut nvfp4 = allocate_nvfp4_workspace(device, graph, weights, config, &rungs)?;
-        let partials = allocate_partials(device, graph, weights, layout.max_bucket)?;
+        let partials = Partials::allocate(device, graph, weights, layout.max_bucket)?;
         let (mma, attn_bridge) = allocate_attention_support(device, weights, layout, attn)?;
         let mut delegated = CublasSupport::new(device);
         warm_delegated(&mut delegated, graph, weights, &config.buckets);

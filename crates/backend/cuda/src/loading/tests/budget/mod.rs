@@ -2,6 +2,7 @@ use super::super::budget::*;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
+use crate::kernel_source::runtime::bf16;
 use crate::launch::attention_mma::catalog::DIM;
 use crate::launch::attention_mma::catalog::HEADS;
 use crate::launch::attention_mma::catalog::KV_HEADS;
@@ -15,13 +16,13 @@ use crate::resident::launch_eligibility::node_eligible;
 use crate::resident::planning::state_recipe::{kv_block_bytes, tensor_state_recipe};
 use crate::resident::slot_batch::SlotPool;
 use crate::resident::weights::activation::ActivationDtype;
+use crate::resident::{lane_inputs, prompt_scratch};
 use crate::tests::support::fixture_graph;
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::{
     device::DeviceProfile,
     resident::{ProgramGeometry, ProgramWeights, PromptBoundary},
 };
-use cutile::half::bf16;
 use infer_core::{Error, Result};
 use infer_core::{OpId, TensorId};
 use infer_ir::{DType, TensorNode, TensorSpec};
@@ -269,7 +270,7 @@ fn pooled_admission_excludes_uncaptured_wide_prompt_and_private_readback() -> Re
     };
     // Two live F32 activation rows per graph lane; external rows follow the captured
     // narrow geometry, and prompt readback stages only its final row. Prompt arenas are shared by
-    // every sequence and priced once (`prompt_scratch_bytes`), never per sequence.
+    // every sequence and priced once (`resident::prompt_scratch`), never per sequence.
     let pooled = (2 * 48) * F32 + (1 + 64) * 48 * F32 + 2 * (48 + 48) * F32;
     assert_eq!(quote(false)?, pooled);
     // Private capture adds the wide external rows, verification arena and readback rows.
@@ -284,9 +285,10 @@ fn pooled_admission_excludes_uncaptured_wide_prompt_and_private_readback() -> Re
         vec![256, 128, 64]
     );
     assert_eq!(
-        prompt_scratch_bytes(
+        prompt_scratch::required_bytes(
             &graph,
             &weights,
+            None,
             ProgramGeometry::new(&weights, true),
             &fixture_profile()
         )?,
@@ -649,11 +651,11 @@ fn target_bf16_profile_admission_quotes_the_same_eligibility_decision() -> Resul
     assert_eq!(bf16_fp8 - canonical_fp8, workspace + token * 256);
     // FP16 uses the same 16-bit staging size and the same target-only admission rule.
     assert_eq!(fp16_fp8, bf16_fp8);
-    // `Bf16` prices `FlashInfer` workspace on F32 KV too; `Fp16` remains FP8-KV only.
+    // `Bf16` stages Q/O rows and K/V positions of an F32 KV too; `Fp16` remains FP8-KV only.
     let bf16_float_kv = quote(false, crate::AttentionProfile::Bf16)?;
     assert_eq!(
         bf16_float_kv - quote(false, crate::AttentionProfile::Canonical)?,
-        workspace
+        workspace + token * 256
     );
     assert_eq!(
         quote(false, crate::AttentionProfile::Fp16)?,
@@ -674,7 +676,7 @@ fn worker_quote_uses_actual_prompt_rows_and_keeps_unscaled_kv() -> Result<()> {
     assert_eq!(geometry.prompts, [256, 32]);
     assert_eq!(ProgramGeometry::new(&weights, true).prompts, [2048, 32]);
     assert_eq!(
-        external_bytes(&weights, 48, geometry, &profile)?,
+        lane_inputs::required_bytes(&weights, 48, geometry, &profile)?,
         257 * 48 * F32
     );
     let quote = |graph: &DataflowGraph, weights: &ProgramWeights| {
@@ -717,21 +719,21 @@ fn pending_prompt_scratch_prices_only_uncached_captured_widths() -> Result<()> {
     for private in [false, true] {
         let geometry = ProgramGeometry::new(&weights, private);
         assert_eq!(
-            missing_prompt_scratch_bytes(
+            prompt_scratch::required_bytes(
                 &graph,
                 &weights,
-                &PromptScratchRegistry::default(),
+                Some(&PromptScratchRegistry::default()),
                 geometry,
                 &profile
             )?,
-            prompt_scratch_bytes(&graph, &weights, geometry, &profile)?
+            prompt_scratch::required_bytes(&graph, &weights, None, geometry, &profile)?
         );
     }
     assert_eq!(
-        missing_prompt_scratch_bytes(
+        prompt_scratch::required_bytes(
             &graph,
             &weights,
-            &PromptScratchRegistry::default(),
+            Some(&PromptScratchRegistry::default()),
             ProgramGeometry {
                 verification: 0,
                 prompts: [0, 0]

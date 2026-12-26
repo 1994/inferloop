@@ -1104,6 +1104,11 @@ pub(super) struct FusionWorkspace {
 }
 
 impl FusionWorkspace {
+    /// Rows of `hidden` elements the normalized projection input takes.
+    const NORMALIZED_ROWS: usize = 2;
+    /// Rows of `hidden` elements one lane holds.
+    pub(super) const ROWS: usize = 1 + Self::NORMALIZED_ROWS;
+
     pub(super) fn allocate(
         device: &CudaDevice,
         hidden: usize,
@@ -1112,7 +1117,7 @@ impl FusionWorkspace {
         let fusion = if enabled {
             Some(Self {
                 embedding: device.runtime().zeros(hidden)?,
-                normalized: device.runtime().zeros(2 * hidden)?,
+                normalized: device.runtime().zeros(Self::NORMALIZED_ROWS * hidden)?,
             })
         } else {
             None

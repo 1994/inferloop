@@ -188,7 +188,13 @@ fn admission_counts_the_boundary_state_a_prompt_graph_stores() -> Result<()> {
     weights.chunked_recurrent = true;
     assert_eq!(boundary_bytes(&graph, &weights, 256)?, 0);
     weights.prompt_boundary = PromptBoundary::InsideGraph;
-    assert_eq!(boundary_bytes(&graph, &weights, 256)?, 48 * 128 * 128 * 4);
+    // A build without a kernel that stores the boundary splits the prompt instead.
+    let stored = if weights.kernels.recurrent.stores_boundary() {
+        48 * 128 * 128 * 4
+    } else {
+        0
+    };
+    assert_eq!(boundary_bytes(&graph, &weights, 256)?, stored);
     // The scalar rule of a narrow graph stores no boundary, so its prompts split there.
     assert_eq!(boundary_bytes(&graph, &weights, 16)?, 0);
     Ok(())

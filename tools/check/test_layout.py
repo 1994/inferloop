@@ -19,6 +19,7 @@ from layout import (
     check_launcher_blindness,
     check_model_name_ratchet,
     check_ownership,
+    check_quote_ownership,
     check_resident_order,
     check_single_public_paths,
     check_workload_blindness,
@@ -378,6 +379,14 @@ class BackflowRatchetTests(unittest.TestCase):
         ):
             with self.subTest(text):
                 check_resident_order(self.tree({**lower, f"{CUDA_HOST}/resident/{name}": text}))
+
+    def test_admission_may_only_lose_size_products(self):
+        text = "/// mul(a, b)\nfn mul(a: u64) {}\nmul(rows, a.checked_mul(4)?)? + *b\n* *c;\n"
+        root = self.tree({f"{CUDA_HOST}/loading/budget.rs": text})
+        check_quote_ownership(root, baseline=3)
+        for baseline, message in ((2, "beside its allocation"), (4, "lower QUOTE_PRODUCTS")):
+            with self.subTest(baseline), self.assertRaisesRegex(SystemExit, message):
+                check_quote_ownership(root, baseline=baseline)
 
     def test_the_layout_chapter_lists_exactly_the_workspace_crates(self):
         manifest = '[workspace]\nmembers = ["crates/a/x", "crates/a/y", "tools/z"]\n'

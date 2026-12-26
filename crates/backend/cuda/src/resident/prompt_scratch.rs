@@ -6,14 +6,20 @@
 //! the device stream and read nothing from this scratch after their own replay, so one
 //! allocation per prompt width serves every admitted sequence instead of one per sequence.
 use crate::constants::PREFILL_SPLIT_K;
-use crate::device::{ColdPath, CudaDevice};
+use crate::device::{ColdPath, CudaDevice, DeviceProfile};
 use crate::kernel_source::runtime::Allocation;
-use crate::resident::ActivationArena;
+use crate::mlp::ProjectionWeight;
+use crate::resident::extent::{bytes_of, elements, total};
 use crate::resident::fusion_batch;
+use crate::resident::geometry::ProgramGeometry;
 use crate::resident::readout::activations::take_readout;
+use crate::resident::readout::prompt_logits;
+use crate::resident::recurrent_lowering::ordered_width;
 use crate::resident::recurrent_prefill;
+use crate::resident::{ActivationArena, ActivationDtype, ProgramWeights};
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::Buffer;
+use infer_ir::{DataflowGraph, TensorOp};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -30,23 +36,54 @@ pub(super) struct Partials {
 }
 
 impl Partials {
-    /// Zeroed partials of `lanes` prompt lanes for every output width in `widths`.
+    /// Zeroed partials of `lanes` prompt lanes for every split projection of `graph`.
     /// # Errors
     /// Rejects overflowing sizes and failed allocation.
     pub(super) fn allocate(
         device: &CudaDevice,
-        widths: impl IntoIterator<Item = usize>,
+        graph: &DataflowGraph,
+        weights: &ProgramWeights,
         lanes: usize,
     ) -> Result<Self> {
-        let mut memory = BTreeMap::new();
-        for rows in widths {
-            let len = PREFILL_SPLIT_K
-                .checked_mul(lanes)
-                .and_then(|split| split.checked_mul(rows))
-                .ok_or_else(|| Error::invalid("prefill split partials overflow"))?;
-            memory.insert(rows, device.tile().zeros::<f32>(len)?);
-        }
+        let memory = Self::extents(graph, weights, lanes)?
+            .into_iter()
+            .map(|(rows, len)| Ok((rows, device.tile().zeros::<f32>(len)?)))
+            .collect::<Result<_>>()?;
         Ok(Self { memory, lanes })
+    }
+
+    /// Device bytes of [`Self::allocate`].
+    /// # Errors
+    /// Rejects overflowing sizes.
+    fn required_bytes(
+        graph: &DataflowGraph,
+        weights: &ProgramWeights,
+        lanes: usize,
+    ) -> Result<u64> {
+        bytes_of::<f32>(Self::extents(graph, weights, lanes)?.into_values())
+    }
+
+    /// Elements per output width: one buffer for all NVFP4 projections of that width.
+    fn extents(
+        graph: &DataflowGraph,
+        weights: &ProgramWeights,
+        lanes: usize,
+    ) -> Result<BTreeMap<usize, usize>> {
+        let mut extents = BTreeMap::new();
+        for node in &graph.nodes {
+            if node.op != TensorOp::Linear
+                || weights.input_scales.contains_key(&node.inputs[1])
+                || !weights
+                    .projections
+                    .get(&node.inputs[1])
+                    .is_some_and(ProjectionWeight::is_nvfp4)
+            {
+                continue;
+            }
+            let rows = tensor_elements(graph, node.outputs[0])?;
+            extents.insert(rows, elements(&[PREFILL_SPLIT_K, lanes, rows])?);
+        }
+        Ok(extents)
     }
 
     /// The leading windows of `lanes` prompt lanes; the memory is shared.
@@ -162,13 +199,85 @@ impl PromptScratch {
     }
 }
 
+/// Device bytes of the scratch one program's prompt widths allocate, or of those widths absent
+/// from `held` when a registry is given.
+/// # Errors
+/// Rejects invalid graphs, overflowing sizes and a poisoned registry.
+pub fn required_bytes(
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+    held: Option<&Registry>,
+    geometry: ProgramGeometry,
+    profile: &DeviceProfile,
+) -> Result<u64> {
+    let widths = geometry.prompt_widths();
+    let widest = widths.first().copied().unwrap_or(0);
+    total(widths.into_iter().map(|width| {
+        if let Some(registry) = held
+            && registry.is_allocated(width)?
+        {
+            return Ok(0);
+        }
+        width_bytes(graph, weights, (width, widest), profile)
+    }))
+}
+
+/// Scratch one prompt width allocates. Only the widest owns its arena, logits row, split
+/// partials and fusion rows; narrower rungs view them, and its recurrent workspace too when both
+/// widths run the recurrence in whole chunks.
+fn width_bytes(
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+    (width, widest): (usize, usize),
+    profile: &DeviceProfile,
+) -> Result<u64> {
+    if width != widest && ordered_width(width) && ordered_width(widest) {
+        return Ok(0);
+    }
+    let recurrent = recurrent_prefill::required_bytes(graph, weights, width);
+    if width != widest {
+        return recurrent;
+    }
+    total([
+        recurrent,
+        bytes_of::<u8>([prompt_logits::required_bytes(graph, weights, width)?]),
+        Ok(fusion_batch::required_bytes(weights, width, profile)),
+        Partials::required_bytes(graph, weights, width),
+        recurrent_prefill::boundary_bytes(graph, weights, width),
+        readout_bytes(graph, weights, width),
+    ])
+}
+
+/// F32 copies of the hidden and feature rows a BF16 prompt arena widens for its readers
+/// ([`PromptScratch::readout`]).
+fn readout_bytes(graph: &DataflowGraph, weights: &ProgramWeights, width: usize) -> Result<u64> {
+    if weights.activation_dtype != ActivationDtype::Bf16 {
+        return Ok(0);
+    }
+    total(
+        [graph.hidden, graph.features]
+            .into_iter()
+            .flatten()
+            .map(|id| bytes_of::<f32>([elements(&[tensor_elements(graph, id)?, width])?])),
+    )
+}
+
+fn tensor_elements(graph: &DataflowGraph, id: TensorId) -> Result<usize> {
+    graph
+        .tensors
+        .iter()
+        .find(|tensor| tensor.id == id)
+        .ok_or_else(|| Error::invalid("prompt scratch tensor"))?
+        .elements()
+}
+
 /// Shared prompt scratch of one program, keyed by prompt width.
 #[derive(Default)]
 pub struct Registry(Mutex<BTreeMap<usize, Arc<Mutex<PromptScratch>>>>);
 
 impl Registry {
     /// Whether a width's storage is already physically allocated, including idle cache entries.
-    pub(crate) fn is_allocated(&self, width: usize) -> Result<bool> {
+    fn is_allocated(&self, width: usize) -> Result<bool> {
         let entries = self
             .0
             .lock()
