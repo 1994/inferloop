@@ -27,6 +27,9 @@ const DEFAULT_RAGGED_KV_PAGES_PER_SLOT: usize = 128;
 /// Minimum NVFP4 staging pages per slot before declining ragged capture to protect VRAM.
 const MIN_NVFP4_KV_PAGES_PER_SLOT: usize = 2;
 
+/// Fewest tasks a ragged step co-schedules; a lone task replays its own narrower graph.
+const MIN_RAGGED_TASKS: usize = 2;
+
 /// One task selected for a unified ragged step.
 struct RaggedItem {
     task_index: usize,
@@ -127,7 +130,8 @@ fn select_config(
 
 impl CudaExecutor {
     fn ragged_eligible_pool(&self, pool: &SlotPool) -> bool {
-        pool.verify().is_none()
+        pool.width() >= MIN_RAGGED_TASKS
+            && pool.verify().is_none()
             && self.drafter.pool().is_none()
             && self.drafter.model_ref().is_none()
             && self.loaded.draft_graph().is_none()
@@ -333,7 +337,7 @@ impl CudaExecutor {
                 prefills.push(item);
             }
         }
-        if prefills.is_empty() || decodes.len() + prefills.len() < 2 {
+        if prefills.is_empty() || decodes.len() + prefills.len() < MIN_RAGGED_TASKS {
             return Vec::new();
         }
         let mut used_tokens = 0usize;
@@ -367,7 +371,7 @@ impl CudaExecutor {
                 prefill_count += 1;
             }
         }
-        if prefill_count == 0 || selected.len() < 2 {
+        if prefill_count == 0 || selected.len() < MIN_RAGGED_TASKS {
             return Vec::new();
         }
         selected.sort_unstable_by_key(|item| item.task_index);
