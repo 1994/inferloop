@@ -76,7 +76,8 @@ pub(super) fn load(
             projections: options.projections,
         },
     )?;
-    weights.exact_lm_head = ExactLmHeadIndex::try_build(device, &package.graph, &weights)?;
+    weights.exact_lm_head =
+        ExactLmHeadIndex::try_build(device, &package.graph, &weights, options.memory_budget)?;
     add_rope(
         device,
         &package.graph,

@@ -2645,6 +2645,11 @@ impl SlotPool {
         device: &CudaDevice,
         lanes: &[SlotVerifyLane],
     ) -> Result<()> {
+        let has_lead = self.verify.as_ref().is_some_and(SlotVerifyGraph::has_lead)
+            || self.narrow.iter().any(SlotVerifyGraph::has_lead);
+        if !has_lead {
+            return Ok(());
+        }
         self.wait_pending_commits(device)?;
         let limits = (self.capacity, self.vocabulary);
         self.on_verify_graph(busy_slots(lanes), |graph| {

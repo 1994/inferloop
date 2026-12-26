@@ -4,7 +4,7 @@ use crate::device::CudaDevice;
 use infer_core::{Error, Result};
 use infer_ir::DeviceTimingConfig;
 use infer_ir::DeviceTimingMode;
-use infer_ir::TimedPhase::{Decode, Draft, Other, Verify};
+use infer_ir::TimedPhase::{Commit, Decode, Draft, Other, Verify};
 use infer_ir::{IdleCause, OpClass, TimedGraph, TimedSegment};
 
 #[test]
@@ -78,6 +78,28 @@ fn a_nested_return_to_the_same_phase_merges_into_one_interval() {
     assert_eq!(spans.len(), 2);
     assert_eq!((spans[0].phase, spans[0].duration_ns), (Decode, 9));
     assert_eq!(spans.iter().map(|i| i.duration_ns).sum::<u64>(), 12);
+}
+
+#[test]
+fn verify_completion_and_draft_ingest_attribute_separately() {
+    let marks = [
+        (0, Verify, [0, 0, 0, 0]),
+        (24_000_000, Other, [0, 0, 0, 0]),
+        (24_600_000, Commit, [0, 0, 0, 600_000]),
+        (24_700_000, Draft, [0, 0, 0, 0]),
+        (24_806_000, Other, [0, 0, 0, 0]),
+    ];
+    let idle = intra_step_idle(&marks);
+    assert_eq!(idle.total_ns, 600_000);
+    assert_eq!(idle.by_cause(IdleCause::Completion), 600_000);
+    assert_eq!(idle.unattributed_ns(), 0);
+    let phase_marks: Vec<_> = marks.iter().map(|&(at, phase, _)| (at, phase)).collect();
+    let spans = intervals(&phase_marks);
+    assert_eq!(spans.len(), 4);
+    assert_eq!((spans[0].phase, spans[0].duration_ns), (Verify, 24_000_000));
+    assert_eq!((spans[1].phase, spans[1].duration_ns), (Other, 600_000));
+    assert_eq!((spans[2].phase, spans[2].duration_ns), (Commit, 100_000));
+    assert_eq!((spans[3].phase, spans[3].duration_ns), (Draft, 106_000));
 }
 
 #[test]

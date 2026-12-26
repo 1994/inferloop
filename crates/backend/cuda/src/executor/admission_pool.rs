@@ -153,7 +153,8 @@ impl CudaExecutor {
         let current_funding = self.pool_funding()?.0;
         let envelope =
             effective_pool_envelope(self.slots.is_some(), self.pool_envelope, current_funding);
-        let Some(plan) = self.pooled_plan_for(capacity, maximum, envelope, demand)? else {
+        let funding = self.pool_funding_with_prefix_reserve(capacity, maximum, envelope, demand);
+        let Some(plan) = self.pooled_plan_for(capacity, maximum, funding, demand)? else {
             if self.draft_pooling().requires_pool() {
                 return Err(Error::new(
                     ErrorCode::Capacity,
@@ -171,6 +172,7 @@ impl CudaExecutor {
                 current.width == plan.quote.width
                     && current.capacity == plan.quote.capacity
                     && current.prompt_width == plan.quote.prompt_width
+                    && current.kv_tokens >= plan.quote.kv_tokens
             })
         {
             return Ok(());

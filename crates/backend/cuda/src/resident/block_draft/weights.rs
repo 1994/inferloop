@@ -11,6 +11,7 @@ use infer_models::{
 };
 
 use super::super::ProgramWeights;
+use super::budget;
 use crate::kernel_source::runtime::DType;
 use crate::resident::weights::exact_lm_head::ExactLmHeadIndex;
 use std::sync::Arc;
@@ -198,6 +199,14 @@ impl DraftWeights {
             exact_head: target.exact_lm_head.clone(),
             frequencies: device.runtime().upload(frequencies)?,
         })
+    }
+
+    /// Device bytes occupied by one exported sliding-window ring snapshot.
+    ///
+    /// # Errors
+    /// Rejects arithmetic overflow in the ring dimensions.
+    pub fn ring_snapshot_bytes(&self) -> Result<u64> {
+        budget::ring_snapshot_bytes(&self.geometry, self.layers.len())
     }
 
     /// Device bytes the draft's own weights occupy, excluding the shared target tensors.

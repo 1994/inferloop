@@ -43,7 +43,7 @@ fn chunks_before_a_snapshot_boundary_fill_the_window_it_copies() {
             if (position + 1..=end).contains(&boundary) {
                 ingest(boundary, boundary);
             }
-            ingest(end, draft_window_end(Some(boundary), end, TOTAL));
+            ingest(end, draft_window_end(Some(boundary), end, TOTAL, None));
             if (position + 1..=end).contains(&boundary) {
                 let window = boundary.saturating_sub(RING)..boundary;
                 assert!(
@@ -83,4 +83,47 @@ fn prefill_span_exposes_full_prompt_end_for_sliding_window_skip() {
         token: 7,
     };
     assert_eq!(decode.prompt_end(21_001), 21_001);
+}
+
+#[test]
+fn intermediate_granularity_fills_checkpoint_windows_and_skips_gaps() {
+    const RING: usize = 2080;
+    const GRANULARITY: usize = 4096;
+    const PROMPT_LEN: usize = 10_000;
+    const CHUNK: usize = 1024;
+
+    let mut ingested = vec![false; PROMPT_LEN];
+    let mut position = 0usize;
+    while position < PROMPT_LEN {
+        let count = CHUNK.min(PROMPT_LEN - position);
+        let end = position + count;
+        let target = draft_window_end(None, end, PROMPT_LEN, Some(GRANULARITY));
+        let from = target.saturating_sub(RING);
+        let skip = draft_ingest_skip(position, count, from);
+        ingested[position + skip..end].fill(true);
+        position = end;
+    }
+    // Pre-window prefixes before 4096 and 8192 stay skipped.
+    assert!(ingested[..2016].iter().all(|&row| !row));
+    assert!(ingested[4096..6112].iter().all(|&row| !row));
+    // Every checkpoint window and the prompt tail are fully covered.
+    for covered in [4096usize, 8192, PROMPT_LEN] {
+        assert!(
+            ingested[covered - RING..covered].iter().all(|&row| row),
+            "checkpoint {covered} missing ring rows"
+        );
+    }
+    // Without intermediate caching, only the final ring window is ingested.
+    let mut tail_only = vec![false; PROMPT_LEN];
+    let mut pos = 0usize;
+    while pos < PROMPT_LEN {
+        let count = CHUNK.min(PROMPT_LEN - pos);
+        let end = pos + count;
+        let target = draft_window_end(None, end, PROMPT_LEN, None);
+        let skip = draft_ingest_skip(pos, count, target.saturating_sub(RING));
+        tail_only[pos + skip..end].fill(true);
+        pos = end;
+    }
+    assert!(tail_only[..PROMPT_LEN - RING].iter().all(|&row| !row));
+    assert!(tail_only[PROMPT_LEN - RING..].iter().all(|&row| row));
 }

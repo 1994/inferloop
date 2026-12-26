@@ -135,14 +135,25 @@ pub(super) fn ingest_bytes(g: &Geometry, rows: usize) -> Result<u64> {
     Ok(total)
 }
 
-/// Rings plus prompt ingestion and its vendor GEMM memory, charged once before request admission.
-pub(super) fn fixed_bytes(g: &Geometry, layers: usize, rings: usize) -> Result<u64> {
-    let ring = g
-        .window
+/// Key-tile-rounded row length of one sliding-window context ring.
+fn ring_len(g: &Geometry) -> Result<usize> {
+    g.window
         .checked_add(g.block)
         .and_then(|n| n.checked_add(KEY_TILE - 1))
         .map(|n| n / KEY_TILE * KEY_TILE)
-        .ok_or_else(|| Error::invalid("block-draft ring length overflow"))?;
+        .ok_or_else(|| Error::invalid("block-draft ring length overflow"))
+}
+
+/// Device bytes occupied by one exported sliding-window ring snapshot (`K` and `V` in BF16).
+pub(super) fn ring_snapshot_bytes(g: &Geometry, layers: usize) -> Result<u64> {
+    let ring = ring_len(g)?;
+    // K and V are BF16: together they occupy one F32 word per element.
+    buffers([vec![layers, ring, g.kv_heads, g.head_dim]])
+}
+
+/// Rings plus prompt ingestion and its vendor GEMM memory, charged once before request admission.
+pub(super) fn fixed_bytes(g: &Geometry, layers: usize, rings: usize) -> Result<u64> {
+    let ring = ring_len(g)?;
     // K and V are BF16: together they occupy one F32 word per element.
     let bytes = buffers([
         vec![layers, rings, ring, g.kv_heads, g.head_dim],

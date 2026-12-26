@@ -55,7 +55,7 @@ const MAX_SEGMENTS_PER_PROMPT: usize = 4;
 
 /// Whether opportunistic intermediate prefix snapshots should be skipped to avoid thrashing
 /// the device budget on every `PREFIX_GRANULARITY` boundary.
-fn should_skip_intermediate_snapshot_for(
+pub(super) fn should_skip_intermediate_snapshot_for(
     loaded: &LoadedModel,
     ledger: &DeviceMemoryLedger,
     private_scratch: bool,
@@ -143,16 +143,28 @@ pub(super) const fn draft_ingest_skip(position: usize, count: usize, ingest_from
     if end < count { end } else { count }
 }
 
-/// The position whose draft ring window a chunk ending at `chunk_end` still has to fill: a
-/// snapshot boundary in a later chunk copies the ring there, before the prompt's own end.
+/// The next position at or after `chunk_end` whose draft ring window this chunk must fill:
+/// an explicit snapshot `boundary`, an opportunistic `granularity` checkpoint, or the prompt's
+/// own end `total_end`.
 pub(super) fn draft_window_end(
     boundary: Option<usize>,
     chunk_end: usize,
     total_end: usize,
+    granularity: Option<usize>,
 ) -> usize {
-    boundary
+    let mut target = boundary
         .filter(|&boundary| boundary > chunk_end)
-        .map_or(total_end, |boundary| boundary.min(total_end))
+        .map_or(total_end, |boundary| boundary.min(total_end));
+    if let Some(step) = granularity
+        && step > 0
+        && chunk_end > 0
+    {
+        let next = chunk_end.div_ceil(step).saturating_mul(step);
+        if next < target {
+            target = next;
+        }
+    }
+    target
 }
 
 /// Export the sequence's block-draft context ring before any async prefix capture so `&Engine` is
@@ -263,20 +275,33 @@ pub(super) fn slot_prefix(
     (slot, covered, positions): (usize, usize, SnapshotPositions),
     passed: Option<PassedBoundary>,
 ) -> Result<Option<prefix::CachedPrefix>> {
+    let Some(target_pool) = target_pool else {
+        return Ok(None);
+    };
+    let (recurrent, passed_ring, passed_hidden) = match passed {
+        Some(PassedBoundary { states, draft, .. }) => match draft {
+            PassedDraft::Ring(ring) => (Some(states), Some(ring), None),
+            PassedDraft::Head(hidden) => (Some(states), None, Some(hidden)),
+        },
+        None => (None, None, None),
+    };
+    // Check draft eligibility before settling the slot, publishing pages, or draining.
+    if state.speculation.is_some() && (draft_pool.is_none() || loaded.draft_graph().is_none()) {
+        return Ok(None);
+    }
+    if state.draft.is_some()
+        && passed_ring.is_none()
+        && !matches!(
+            (&state.draft, draft_model),
+            (Some(draft), Some(engine)) if draft.ring_covers(covered, engine.ring_capacity())
+        )
+    {
+        return Ok(None);
+    }
     let position = positions.target;
     let built = (|| -> Result<Option<prefix::CachedPrefix>> {
-        let Some(target_pool) = target_pool else {
-            return Ok(None);
-        };
         // Snapshots read the checkpoint, so committed replay records fold into it first.
         target_pool.settle(slot, device)?;
-        let (recurrent, passed_ring, passed_hidden) = match passed {
-            Some(PassedBoundary { states, draft, .. }) => match draft {
-                PassedDraft::Ring(ring) => (Some(states), Some(ring), None),
-                PassedDraft::Head(hidden) => (Some(states), None, Some(hidden)),
-            },
-            None => (None, None, None),
-        };
         let recurrent = recurrent.as_ref();
         // A paged pool keeps the prefix's KV in its pages; only unpaged state is copied out.
         let target = if target_pool.publish_pages(slot, &state.history[..covered])? {
@@ -563,11 +588,12 @@ impl CudaExecutor {
         let scratch = self
             .loaded
             .pending_prompt_scratch_bytes(self.slots.is_none())?;
+        let floor = self.ledger.high_water_floor(scratch, 0);
         let hot_cap = self
             .ledger
             .available_bytes()
             .saturating_add(self.prefix.bytes())
-            .saturating_sub(scratch)
+            .saturating_sub(floor)
             .min(self.initial_hot_prefix_bytes);
         self.prefix.set_hot_budget(hot_cap);
         Ok(())
@@ -595,38 +621,51 @@ impl CudaExecutor {
         }
     }
 
-    /// Reserve a bounded slice of `funding` for unpaged recurrent/draft prefix snapshots when a
-    /// memory budget is active, keeping the reservation only if it preserves the pool width.
-    fn pool_funding_with_prefix_reserve(
+    /// Reserve a device-derived slice of `funding` for unpaged recurrent/draft prefix snapshots
+    /// when a memory budget is active, halving the reserve down to one snapshot footprint so pool
+    /// `width` and `prompt_width` are preserved.
+    pub(super) fn pool_funding_with_prefix_reserve(
         &self,
         capacity: usize,
         maximum: usize,
         funding: u64,
         request_tokens: usize,
     ) -> u64 {
-        const UNPAGED_PREFIX_RESERVE_MAX: u64 = 512 * 1024 * 1024;
-        const UNPAGED_PREFIX_RESERVE_DIVISOR: u64 = 8;
-        if self.loaded.memory_budget().is_none()
-            || (super::positional_states(self.loaded.graph())
-                && self.loaded.draft_graph().is_none()
-                && !self.drafter.wants_pool())
-        {
+        if self.loaded.memory_budget().is_none() {
             return funding;
         }
-        let reserve = (funding / UNPAGED_PREFIX_RESERVE_DIVISOR).min(UNPAGED_PREFIX_RESERVE_MAX);
-        if reserve == 0 || reserve >= funding {
+        let Ok(snapshot_bytes) = self
+            .loaded
+            .unpaged_prefix_snapshot_bytes(prefix::PREFIX_GRANULARITY)
+        else {
+            return funding;
+        };
+        let target_reserve = self
+            .loaded
+            .profile()
+            .unpaged_prefix_reserve_bytes(funding, snapshot_bytes);
+        if target_reserve == 0 || target_reserve >= funding {
             return funding;
         }
         let Ok(Some(full_plan)) = self.pooled_plan_for(capacity, maximum, funding, request_tokens)
         else {
             return funding;
         };
-        let reduced = funding.saturating_sub(reserve);
-        if let Ok(Some(reserved_plan)) =
-            self.pooled_plan_for(capacity, maximum, reduced, request_tokens)
-            && reserved_plan.quote.width == full_plan.quote.width
-        {
-            return reduced;
+        let floor = snapshot_bytes.min(target_reserve);
+        let mut reserve = target_reserve;
+        while reserve > 0 {
+            let reduced = funding.saturating_sub(reserve);
+            if let Ok(Some(reserved_plan)) =
+                self.pooled_plan_for(capacity, maximum, reduced, request_tokens)
+                && reserved_plan.quote.width == full_plan.quote.width
+                && reserved_plan.quote.prompt_width == full_plan.quote.prompt_width
+            {
+                return reduced;
+            }
+            if reserve <= floor {
+                break;
+            }
+            reserve = (reserve / 2).max(floor);
         }
         funding
     }
@@ -654,7 +693,18 @@ impl CudaExecutor {
         self.loaded.device().tile().reap()?;
         self.sync_ledger_dynamic();
         while self.ledger.available_bytes() < floor {
-            if self.prefix.bytes() == 0 || !self.prefix.evict_hot_under_pressure() {
+            if self.prefix.bytes() == 0 {
+                return Ok(false);
+            }
+            let evicted = if self.ledger.within_ceiling() {
+                let available = self.ledger.available_bytes();
+                let device = self.loaded.device();
+                self.prefix
+                    .evict_hot(device, self.slots.as_mut(), available)
+            } else {
+                self.prefix.evict_hot_under_pressure()
+            };
+            if !evicted {
                 return Ok(false);
             }
             self.sync_ledger_dynamic();
@@ -873,12 +923,7 @@ impl CudaExecutor {
             if let Ok(allocated_bytes) = allocated
                 && allocated_bytes <= envelope
             {
-                self.accept_pool_plan(
-                    attempt,
-                    capacity,
-                    &plan,
-                    (allocated_bytes, envelope, funding),
-                );
+                self.accept_pool_plan(attempt, capacity, &plan, (allocated_bytes, envelope));
                 return;
             }
             let Some((allocated_bytes, next_funding)) =
@@ -905,7 +950,7 @@ impl CudaExecutor {
         attempt: usize,
         capacity: usize,
         plan: &PoolPlan,
-        (allocated_bytes, envelope, funding): (u64, u64, u64),
+        (allocated_bytes, envelope): (u64, u64),
     ) {
         let quoted_bytes = plan.quote.total_bytes;
         profiling::capture_outcome(
@@ -922,7 +967,7 @@ impl CudaExecutor {
         );
         self.memory_bound = plan.memory_bound;
         self.pool_quote = Some(plan.quote);
-        self.pool_envelope = funding;
+        self.pool_envelope = envelope;
         self.pool_retry = None;
         self.deferred_pool_plan = None;
         self.slots_disabled = false;
@@ -1677,10 +1722,23 @@ impl CudaExecutor {
         // A slot-resident sequence's programs capture no prompt graph: every prompt chunk runs
         // on the worker.
         let wide = state.home.is_some() && !matches!(task.tokens, ExecutionInput::Decode { .. });
+        let skip_snapshot = should_skip_intermediate_snapshot_for(
+            &self.loaded,
+            &self.ledger,
+            self.slots.is_none(),
+            task,
+        );
+        let cache_intermediate = !skip_snapshot;
         let draft = self.drafter.model();
         let output = match self.worker.as_mut() {
-            Some(worker) if wide => run_on_worker(state, worker, task, &self.loaded, draft).await?,
-            _ => state.run(task, &self.loaded, draft).await?,
+            Some(worker) if wide => {
+                run_on_worker(state, worker, task, &self.loaded, draft, cache_intermediate).await?
+            }
+            _ => {
+                state
+                    .run(task, &self.loaded, draft, cache_intermediate)
+                    .await?
+            }
         };
         if let (Some(slot), Some(draft_pool)) = (state.home, self.drafter.pool_mut()) {
             draft_pool.clear_device_hidden(slot);
@@ -1690,12 +1748,6 @@ impl CudaExecutor {
             || passed
                 .as_ref()
                 .is_some_and(|passed| task.publish_prefix == Some(passed.covered));
-        let skip_snapshot = should_skip_intermediate_snapshot_for(
-            &self.loaded,
-            &self.ledger,
-            self.slots.is_none(),
-            task,
-        );
         let snapshot = if skip_snapshot {
             None
         } else {
@@ -1898,6 +1950,7 @@ async fn run_on_worker(
     task: &ExecutionTask,
     loaded: &LoadedModel,
     draft: Option<&mut DraftModelEngine>,
+    cache_intermediate: bool,
 ) -> Result<ModelOutput> {
     profiling::phase(ExecutionPhase::WorkerLoad, || -> Result<()> {
         worker
@@ -1909,7 +1962,7 @@ async fn run_on_worker(
         Ok(())
     })?;
     swap_worker(state, worker);
-    let output = state.run(task, loaded, draft).await;
+    let output = state.run(task, loaded, draft, cache_intermediate).await;
     swap_worker(state, worker);
     let output = output?;
     profiling::phase(ExecutionPhase::WorkerStore, || -> Result<()> {
@@ -2227,20 +2280,7 @@ async fn slot_speculate(
     let candidates = if let Some(proposal) = proposal {
         proposal.chains
     } else {
-        if let Some(draft_pool) = drafter.pool_mut() {
-            for &(index, slot) in participants {
-                if draft_pool.has_device_hidden(slot) {
-                    let hidden = draft_pool.read_slot_hidden_async(device, slot).await?;
-                    if let Some(spec) = states
-                        .get_mut(&tasks[index].state)
-                        .and_then(|state| state.speculation.as_mut())
-                    {
-                        spec.last_hidden = hidden;
-                    }
-                    draft_pool.clear_device_hidden(slot);
-                }
-            }
-        }
+        restore_device_hidden_for_serial(drafter, states, device, tasks, participants).await?;
         profiling::phase_async(
             ExecutionPhase::DraftPropose,
             serial_candidates(states, tasks, participants, width),
@@ -2285,21 +2325,18 @@ async fn slot_speculate(
             .await
     })
     .await?;
-    profiling::idle_cause_async(
-        IdleCause::Completion,
-        finish_verify_step(
-            (pool, drafter),
-            states,
-            device,
-            VerifyStepBatch {
-                tasks,
-                participants,
-                outputs,
-            },
-            candidates,
-            &mut readout,
-            (width, settles_after, any_proposed),
-        ),
+    finish_verify_step(
+        (pool, drafter),
+        states,
+        device,
+        VerifyStepBatch {
+            tasks,
+            participants,
+            outputs,
+        },
+        candidates,
+        &mut readout,
+        (width, settles_after, any_proposed),
     )
     .await?;
     if let &[(index, _)] = participants {
@@ -2318,6 +2355,39 @@ struct VerifyStepBatch<'a> {
     tasks: &'a [ExecutionTask],
     participants: &'a [(usize, usize)],
     outputs: &'a mut [Option<TaskOutput>],
+}
+
+async fn restore_device_hidden_for_serial(
+    drafter: &mut Drafter,
+    states: &mut BTreeMap<StateId, Sequence>,
+    device: &CudaDevice,
+    tasks: &[ExecutionTask],
+    participants: &[(usize, usize)],
+) -> Result<()> {
+    let Some(draft_pool) = drafter.pool_mut() else {
+        return Ok(());
+    };
+    for &(index, slot) in participants {
+        let has_spec = states
+            .get(&tasks[index].state)
+            .is_some_and(|state| state.speculation.is_some());
+        if !has_spec || !draft_pool.has_device_hidden(slot) {
+            continue;
+        }
+        let hidden = profiling::phase_async(
+            ExecutionPhase::PrimeReadback,
+            draft_pool.read_slot_hidden_async(device, slot),
+        )
+        .await?;
+        if let Some(spec) = states
+            .get_mut(&tasks[index].state)
+            .and_then(|state| state.speculation.as_mut())
+        {
+            spec.last_hidden = hidden;
+        }
+        draft_pool.clear_device_hidden(slot);
+    }
+    Ok(())
 }
 
 async fn finish_verify_step(
@@ -2418,55 +2488,61 @@ async fn slot_speculate_tree(
     outputs: &mut [Option<TaskOutput>],
 ) -> Result<()> {
     let device = loaded.device();
-    let mut inputs = Vec::with_capacity(participants.len());
-    for &(index, slot) in participants {
-        let state = states
-            .get(&tasks[index].state)
-            .ok_or_else(|| Error::invariant("self-draft slot state"))?;
-        let ExecutionInput::Decode { token, position } = tasks[index].tokens else {
-            return Err(Error::invariant("self-draft tree decode task"));
-        };
-        inputs.push(SelfDraftSlotInput {
-            slot,
-            root_token: token,
-            prefix_len: position,
-            rotary_base: state.rotary_at(position),
-        });
-    }
+    let inputs = profiling::idle_cause(IdleCause::InputPreparation, || -> Result<_> {
+        let mut inputs = Vec::with_capacity(participants.len());
+        for &(index, slot) in participants {
+            let state = states
+                .get(&tasks[index].state)
+                .ok_or_else(|| Error::invariant("self-draft slot state"))?;
+            let ExecutionInput::Decode { token, position } = tasks[index].tokens else {
+                return Err(Error::invariant("self-draft tree decode task"));
+            };
+            inputs.push(SelfDraftSlotInput {
+                slot,
+                root_token: token,
+                prefix_len: position,
+                rotary_base: state.rotary_at(position),
+            });
+        }
+        Ok(inputs)
+    })?;
     let out = profiling::phase_async(
         ExecutionPhase::Verify,
         pool.run_self_draft_step_async(device, &inputs),
     )
     .await?;
-    let mut owned_commits: Vec<(usize, Vec<usize>)> = Vec::with_capacity(participants.len());
-    for (&(index, slot), input) in participants.iter().zip(&inputs) {
-        let tree = DraftTree::new(
-            out.tokens[slot].clone(),
-            out.parents[slot].clone(),
-            out.depths[slot].clone(),
-        )?;
-        let (accepted_path, bonus) = tree.walk_greedy(&out.predictions[slot])?;
-        let accepted: Vec<u32> = accepted_path[1..].iter().map(|&n| tree.tokens[n]).collect();
-        let state = states
-            .get_mut(&tasks[index].state)
-            .ok_or_else(|| Error::invariant("self-draft slot state"))?;
-        state.history.push(input.root_token);
-        state.history.extend_from_slice(&accepted);
-        if let Some(lease) = &mut state.slot {
-            lease.position = state.history.len();
+    let owned_commits = profiling::idle_cause(IdleCause::Completion, || -> Result<_> {
+        let mut owned_commits: Vec<(usize, Vec<usize>)> = Vec::with_capacity(participants.len());
+        for (&(index, slot), input) in participants.iter().zip(&inputs) {
+            let tree = DraftTree::new(
+                out.tokens[slot].clone(),
+                out.parents[slot].clone(),
+                out.depths[slot].clone(),
+            )?;
+            let (accepted_path, bonus) = tree.walk_greedy(&out.predictions[slot])?;
+            let accepted: Vec<u32> = accepted_path[1..].iter().map(|&n| tree.tokens[n]).collect();
+            let state = states
+                .get_mut(&tasks[index].state)
+                .ok_or_else(|| Error::invariant("self-draft slot state"))?;
+            state.history.push(input.root_token);
+            state.history.extend_from_slice(&accepted);
+            if let Some(lease) = &mut state.slot {
+                lease.position = state.history.len();
+            }
+            owned_commits.push((slot, accepted_path));
+            outputs[index] = Some(TaskOutput {
+                request: tasks[index].request,
+                output: ModelOutput {
+                    next_token: Some(bonus),
+                    logits: Vec::new(),
+                    hidden: Vec::new(),
+                    tokens: accepted,
+                    audio_pcm24k: Vec::new(),
+                },
+            });
         }
-        owned_commits.push((slot, accepted_path));
-        outputs[index] = Some(TaskOutput {
-            request: tasks[index].request,
-            output: ModelOutput {
-                next_token: Some(bonus),
-                logits: Vec::new(),
-                hidden: Vec::new(),
-                tokens: accepted,
-                audio_pcm24k: Vec::new(),
-            },
-        });
-    }
+        Ok(owned_commits)
+    })?;
     let commit_refs: Vec<(usize, &[usize])> = owned_commits
         .iter()
         .map(|(slot, path)| (*slot, path.as_slice()))
@@ -2593,16 +2669,18 @@ impl Sequence {
         } else {
             self.speculation.as_mut().map(|spec| &mut spec.timeline)
         };
-        let verdict = decide(
-            task,
-            &mut self.history,
-            timeline,
-            TargetChoices {
-                chain,
-                decided,
-                logits: |lane| rows[lane].1.as_slice(),
-            },
-        )?;
+        let verdict = profiling::idle_cause(IdleCause::Completion, || {
+            decide(
+                task,
+                &mut self.history,
+                timeline,
+                TargetChoices {
+                    chain,
+                    decided,
+                    logits: |lane| rows[lane].1.as_slice(),
+                },
+            )
+        })?;
         let next = verdict.next_lane();
         let proposed = chain.len().saturating_sub(1);
         if model_decides {
@@ -2645,6 +2723,7 @@ impl Sequence {
         task: &ExecutionTask,
         loaded: &LoadedModel,
         mut engine: Option<&mut DraftModelEngine>,
+        cache_intermediate: bool,
     ) -> Result<ModelOutput> {
         self.passed = None;
         if let Some(plan) = task.media.as_ref() {
@@ -2667,15 +2746,13 @@ impl Sequence {
         // A block-draft ring follows a prompt only through the prompt graph's feature rows, so every
         // prompt chunk of a drafting sequence replays the prompt graph. A serial decode step
         // leaves a gap instead: the sequence then decodes without proposals.
-        let ingest = engine.is_some()
-            && !matches!(task.tokens, ExecutionInput::Decode { .. })
-            && self.program.prefill_width() >= PREFILL_LANES
-            && self.draft.as_ref().is_some_and(|draft| !draft.stale);
+        let ingest = self.should_ingest_draft(engine.is_some(), task);
         // Only a slot snapshot takes the state a passed boundary left ([`slot_prefix`]).
         let primes = speculate && self.home.is_some() && self.readout != OutputReadout::Full;
         let publish = task.publish_prefix.filter(|_| ingest || primes);
         let chunk_total_end = self.history.len() + tokens.len();
         let prompt_end = task.tokens.prompt_end(chunk_total_end);
+        let granularity = self.intermediate_granularity(cache_intermediate);
         while offset < tokens.len() {
             let count = self.chunk_len(tokens.len() - offset);
             let position = self.history.len() + offset;
@@ -2726,7 +2803,7 @@ impl Sequence {
                     (position, count),
                     (
                         boundary,
-                        draft_window_end(publish, position + count, prompt_end),
+                        draft_window_end(publish, position + count, prompt_end, granularity),
                     ),
                 )
                 .await?;
@@ -2751,6 +2828,21 @@ impl Sequence {
         }
         task.tokens.commit(&mut self.history)?;
         Ok(self.output(readout, next_token, logits))
+    }
+
+    fn should_ingest_draft(&self, has_engine: bool, task: &ExecutionTask) -> bool {
+        has_engine
+            && !matches!(task.tokens, ExecutionInput::Decode { .. })
+            && self.program.prefill_width() >= PREFILL_LANES
+            && self.draft.as_ref().is_some_and(|draft| !draft.stale)
+    }
+
+    fn intermediate_granularity(&self, cache_intermediate: bool) -> Option<usize> {
+        (cache_intermediate
+            && self.media.is_none()
+            && is_compact_readout(self.readout)
+            && prefix::PREFIX_GRANULARITY <= self.capacity)
+            .then_some(prefix::PREFIX_GRANULARITY)
     }
 
     fn collect_chunk_rows(
@@ -3382,9 +3474,8 @@ impl Sequence {
                 .step_batch_readout_async(&chain, position, task.plain_greedy),
         )
         .await?;
-        let output = profiling::idle_cause_async(
-            IdleCause::Completion,
-            self.slot_decide(
+        let output = self
+            .slot_decide(
                 task,
                 &chain,
                 &mut readout.rows,
@@ -3394,9 +3485,8 @@ impl Sequence {
                     0..chain.len(),
                 ),
                 false,
-            ),
-        )
-        .await?;
+            )
+            .await?;
         profiling::phase_async(
             ExecutionPhase::WorkerStore,
             self.program.commit_batch_async(output.tokens.len() + 1),
