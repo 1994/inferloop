@@ -1,10 +1,10 @@
 use super::drafter::{DraftModelEngine, DraftRingSnapshot, DraftVerifiedRows, Drafter, Verified};
+use super::memory_ledger::DeviceMemoryLedger;
 use super::prefix_state::{DraftSnapshot, ProgramSnapshot};
 use super::profiling;
 use super::profiling::{CaptureDisposition, CaptureOutcome, ExecutionPhase};
 use super::prompt_cut::{CutTasks, PassedBoundary, PassedDraft};
 use super::sample_rows;
-use super::state;
 pub(super) use super::{
     CachedMedia, CudaExecutor, ModelOutput, Sequence, SlotLease, Speculation, is_compact_readout,
     prefix,
@@ -51,29 +51,11 @@ const MIN_BURST_PROMPTS: usize = 2;
 /// A rung replays every row: at most this many segments per prompt still beats the worker.
 const MAX_SEGMENTS_PER_PROMPT: usize = 4;
 
-/// Minimum `physical_available()` bytes to preserve after prefix publication so snapshots
-/// neither consume driver headroom nor exceed `--gpu-memory-utilization`.
-fn prefix_pressure_floor_for(
-    loaded: &LoadedModel,
-    scratch: u64,
-    step_snapshot_bytes: u64,
-) -> Result<u64> {
-    let headroom_floor = scratch.saturating_add(step_snapshot_bytes);
-    let Some(limit) = loaded.memory_budget() else {
-        return Ok(headroom_floor);
-    };
-    let (_, total) = loaded
-        .device()
-        .memory_info(ColdPath::legacy_step_boundary())?;
-    let headroom = loaded.profile().device_headroom_bytes();
-    let budget_reserve = total.saturating_sub(limit).saturating_sub(headroom);
-    Ok(headroom_floor.max(budget_reserve.saturating_add(scratch)))
-}
-
 /// Whether opportunistic intermediate prefix snapshots should be skipped to avoid thrashing
 /// the device budget on every `PREFIX_GRANULARITY` boundary.
 fn should_skip_intermediate_snapshot_for(
     loaded: &LoadedModel,
+    ledger: &DeviceMemoryLedger,
     private_scratch: bool,
     task: &ExecutionTask,
 ) -> bool {
@@ -83,13 +65,7 @@ fn should_skip_intermediate_snapshot_for(
     let Ok(scratch) = loaded.pending_prompt_scratch_bytes(private_scratch) else {
         return false;
     };
-    let Ok(floor) = prefix_pressure_floor_for(loaded, scratch, 0) else {
-        return false;
-    };
-    let Ok(avail) = state::physical_available(loaded) else {
-        return false;
-    };
-    avail < floor
+    !ledger.can_reserve_optional(0, scratch)
 }
 
 /// The prompt rows a just-finished chunk leaves as a reusable prefix, if any.
@@ -465,15 +441,18 @@ impl CudaExecutor {
         let step_snapshot_bytes = snapshots.iter().fold(0_u64, |sum, pending| {
             sum.saturating_add(pending.snapshot.bytes)
         });
+        self.sync_ledger_dynamic();
         let device = self.loaded.device();
         let published = profiling::idle_cause(IdleCause::Transfer, || {
             snapshots.into_iter().try_for_each(|pending| {
+                let available = self.ledger.available_bytes();
                 let outcome = if pending.coalesce_pin {
                     self.prefix.publish_pinned_for_session(
                         device,
                         self.slots.as_mut(),
                         pending.snapshot,
                         pending.session,
+                        available,
                     )
                 } else {
                     self.prefix.publish_for_session(
@@ -481,8 +460,10 @@ impl CudaExecutor {
                         self.slots.as_mut(),
                         pending.snapshot,
                         pending.session,
+                        available,
                     )
                 };
+                self.ledger.set_hot_prefix_bytes(self.prefix.bytes());
                 match outcome {
                     Err(error) if prefix::classify_best_effort_prefix_error(&error) => {
                         tracing::warn!(
@@ -540,90 +521,66 @@ impl CudaExecutor {
     /// # Errors
     /// Propagates device memory queries and reclaim failures.
     pub(super) fn relieve_prefix_pressure(&mut self, step_snapshot_bytes: u64) -> Result<()> {
-        // Only a step that published snapshots grows them; decode steps skip the device query.
+        // Only a step that published snapshots grows them; decode steps skip the check.
         if step_snapshot_bytes == 0 {
             return Ok(());
         }
         self.prefix.prune_orphaned_paged(self.slots.as_ref());
+        self.sync_ledger_dynamic();
         if !self.prefix.is_empty() {
-            // Scratch already allocated is out of `physical_available`; only the rest is demand.
             let scratch = self
                 .loaded
                 .pending_prompt_scratch_bytes(self.slots.is_none())?;
-            let floor = self.prefix_pressure_floor(scratch, step_snapshot_bytes)?;
+            let floor = self.prefix_pressure_floor(scratch, step_snapshot_bytes);
             let _ = self.free_prefix_memory(floor)?;
         }
-        self.enforce_driver_memory_budget()
+        self.enforce_driver_memory_budget();
+        Ok(())
     }
 
-    /// Cap the hot-tier unpaged prefix budget to actual unused headroom inside
+    /// Cap the hot-tier unpaged prefix budget to remaining ledger headroom inside
     /// `--gpu-memory-utilization` so pool KV and unpaged recurrent/draft state share one static
-    /// partition without double-booking VRAM.
+    /// partition without double-booking VRAM or issuing driver queries in a step.
     ///
     /// # Errors
-    /// Propagates device memory queries.
+    /// Propagates prompt scratch pricing failures.
     pub(super) fn sync_prefix_hot_budget(&mut self) -> Result<()> {
-        let Some(limit) = self.loaded.memory_budget() else {
+        if self.loaded.memory_budget().is_none() {
             return Ok(());
-        };
-        let device = self.loaded.device();
-        let (_, total) = device.memory_info(ColdPath::legacy_step_boundary())?;
-        let used = total
-            .saturating_sub(device.allocatable_memory_bytes(ColdPath::legacy_step_boundary())?);
+        }
+        self.sync_ledger_dynamic();
         let scratch = self
             .loaded
             .pending_prompt_scratch_bytes(self.slots.is_none())?;
-        let hot_cap = limit
-            .saturating_sub(used)
+        let hot_cap = self
+            .ledger
+            .available_bytes()
+            .saturating_add(self.prefix.bytes())
             .saturating_sub(scratch)
             .min(self.initial_hot_prefix_bytes);
         self.prefix.set_hot_budget(hot_cap);
         Ok(())
     }
 
-    /// Trim cached CUDA pool blocks and drop oldest unpinned GPU prefixes/shells whenever
-    /// driver-visible VRAM (`cuMemGetInfo` / `nvidia-smi`) exceeds `--gpu-memory-utilization`.
-    /// No-op with zero synchronization when usage is already within budget.
-    ///
-    /// # Errors
-    /// Propagates device memory queries and reclaim barriers.
-    pub(super) fn enforce_driver_memory_budget(&mut self) -> Result<()> {
-        let Some(limit) = self.loaded.memory_budget() else {
-            return Ok(());
-        };
-        let (free, total) = self
-            .loaded
-            .device()
-            .memory_info(ColdPath::legacy_step_boundary())?;
-        if total.saturating_sub(free) <= limit {
-            return Ok(());
+    /// Drop oldest unpinned cached shells and GPU prefixes whenever ledger usage exceeds
+    /// `--gpu-memory-utilization`. Zero driver queries and zero reclaim waits in a step.
+    pub(super) fn enforce_driver_memory_budget(&mut self) {
+        if self.loaded.memory_budget().is_none() {
+            return;
+        }
+        self.sync_ledger_dynamic();
+        if self.ledger.within_ceiling() {
+            return;
         }
         self.prefix.prune_orphaned_paged(self.slots.as_ref());
-        loop {
-            let (free, total) = self
-                .loaded
-                .device()
-                .memory_info(ColdPath::legacy_step_boundary())?;
-            if total.saturating_sub(free) <= limit {
-                return Ok(());
-            }
-            if self.loaded.device().pool_reclaimable_bytes()? > 0 {
-                self.loaded
-                    .device()
-                    .reclaim_barrier(ColdPath::legacy_step_boundary())?;
-                let (free, total) = self
-                    .loaded
-                    .device()
-                    .memory_info(ColdPath::legacy_step_boundary())?;
-                if total.saturating_sub(free) <= limit {
-                    return Ok(());
-                }
-            }
+        self.sync_ledger_dynamic();
+        while !self.ledger.within_ceiling() {
             let freed_shell = self.slots.is_some() && self.pool.evict();
             let freed_prefix = !freed_shell && self.prefix.evict_hot_under_pressure();
             if !freed_shell && !freed_prefix {
-                return Ok(());
+                return;
             }
+            self.sync_ledger_dynamic();
         }
     }
 
@@ -663,42 +620,34 @@ impl CudaExecutor {
         funding
     }
 
-    /// Minimum `physical_available()` bytes to preserve after prefix publication so snapshots
+    /// Minimum free bytes to preserve in the memory ledger after prefix publication so snapshots
     /// neither consume driver headroom nor exceed `--gpu-memory-utilization`.
-    pub(super) fn prefix_pressure_floor(
+    pub(super) const fn prefix_pressure_floor(
         &self,
         scratch: u64,
         step_snapshot_bytes: u64,
-    ) -> Result<u64> {
-        prefix_pressure_floor_for(&self.loaded, scratch, step_snapshot_bytes)
+    ) -> u64 {
+        self.ledger.high_water_floor(scratch, step_snapshot_bytes)
     }
 
-    /// Demote device prefix snapshots to host RAM until `floor` bytes are available. Whether
-    /// they are.
+    /// Demote device prefix snapshots to host RAM until `floor` ledger bytes are available.
+    /// Zero driver queries and zero reclaim waits in a step.
     ///
     /// # Errors
-    /// Propagates device memory queries and reclaim failures.
+    /// Propagates tile reaper failures.
     pub(super) fn free_prefix_memory(&mut self, floor: u64) -> Result<bool> {
         // First drop orphaned recurrent/draft state whose KV pages were already reclaimed.
         self.prefix.prune_orphaned_paged(self.slots.as_ref());
         // Snapshots free their memory in stream order, and freed memory counts as available at
         // once. Only temporaries of page gathers are held until those copies ran.
-        let device = self.loaded.device();
-        let headroom = self.loaded.profile().device_headroom_bytes();
-        device.tile().reap()?;
-        while self.physical_available()? < floor {
-            // The kernel stream holds little but those gathers here, so this wait is short; it
-            // does not cover the copies to the host.
-            device.tile().drain_stream()?;
-            if self.physical_available()? >= floor {
-                break;
-            }
+        self.loaded.device().tile().reap()?;
+        self.sync_ledger_dynamic();
+        while self.ledger.available_bytes() < floor {
             if self.prefix.bytes() == 0 || !self.prefix.evict_hot_under_pressure() {
-                device.keep_driver_memory(headroom, ColdPath::legacy_step_boundary())?;
                 return Ok(false);
             }
+            self.sync_ledger_dynamic();
         }
-        device.keep_driver_memory(headroom, ColdPath::legacy_step_boundary())?;
         Ok(true)
     }
 
@@ -967,6 +916,7 @@ impl CudaExecutor {
         self.deferred_pool_plan = None;
         self.slots_disabled = false;
         self.pool_failure_reason = None;
+        let _ = self.sync_ledger_cold();
         if let Err(error) = self.sync_prefix_hot_budget() {
             tracing::warn!(target: "infer::executor", %error, "prefix hot budget sync after pool capture failed");
         }
@@ -1402,8 +1352,12 @@ impl CudaExecutor {
             state.program.note_burst(lane.position + lane.tokens.len());
             task.tokens.commit(&mut state.history)?;
             let output = state.output(task.tokens.readout(), None, logits);
-            if !should_skip_intermediate_snapshot_for(&self.loaded, self.slots.is_none(), task)
-                && let Some(covered) = reusable_prefix(state, task, inside)
+            if !should_skip_intermediate_snapshot_for(
+                &self.loaded,
+                &self.ledger,
+                self.slots.is_none(),
+                task,
+            ) && let Some(covered) = reusable_prefix(state, task, inside)
                 && let Some(snapshot) = capture_slot_snapshot(
                     &self.loaded,
                     self.slots.as_mut(),
@@ -1518,16 +1472,28 @@ impl CudaExecutor {
     /// stay off for the life of the process while the checkpoint snapshots, the only consumer
     /// that scales with the verification width, kept their memory.
     fn reclaim_cached_for_pool(&mut self, error: &Error) -> bool {
-        matches!(error.code, ErrorCode::Capacity | ErrorCode::Backend)
-            && (self.pool.evict()
-                || self
-                    .prefix
-                    .evict_hot(self.loaded.device(), self.slots.as_mut()))
-            && self
-                .loaded
-                .device()
-                .reclaim_barrier(ColdPath::legacy_step_boundary())
-                .is_ok()
+        if !matches!(error.code, ErrorCode::Capacity | ErrorCode::Backend) {
+            return false;
+        }
+        self.sync_ledger_dynamic();
+        let available = self.ledger.available_bytes();
+        let evicted = self.pool.evict()
+            || self
+                .prefix
+                .evict_hot(self.loaded.device(), self.slots.as_mut(), available);
+        if !evicted {
+            return false;
+        }
+        if self
+            .loaded
+            .device()
+            .reclaim_barrier(ColdPath::legacy_step_boundary())
+            .is_err()
+        {
+            return false;
+        }
+        let _ = self.sync_ledger_cold();
+        true
     }
 
     /// One consecutive run of eligible decode tasks: batched through the slot pool when
@@ -1710,8 +1676,12 @@ impl CudaExecutor {
             || passed
                 .as_ref()
                 .is_some_and(|passed| task.publish_prefix == Some(passed.covered));
-        let skip_snapshot =
-            should_skip_intermediate_snapshot_for(&self.loaded, self.slots.is_none(), task);
+        let skip_snapshot = should_skip_intermediate_snapshot_for(
+            &self.loaded,
+            &self.ledger,
+            self.slots.is_none(),
+            task,
+        );
         let snapshot = if skip_snapshot {
             None
         } else {

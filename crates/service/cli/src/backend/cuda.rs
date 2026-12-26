@@ -111,14 +111,17 @@ fn load_once(
     let (_, total) = device.memory_info(ColdPath::diagnostics())?;
     // A retry may reuse freed blocks still reserved in this context's pool.
     let free = device.allocatable_memory_bytes(ColdPath::diagnostics())?;
-    // vLLM semantics: the utilization fraction bounds the whole engine, weights included.
+    // Account for CUDA context and any pre-existing allocations so --gpu-memory-utilization
+    // bounds real driver-visible (nvidia-smi) usage.
+    let pre_load_driver_used = total.saturating_sub(free);
+    // vLLM semantics: the utilization fraction bounds the whole engine, context and weights included.
     let share = utilization_bytes(total, selection.gpu_memory_utilization)?;
     let requested = share.min(if memory_bytes == 0 {
         total
     } else {
         memory_bytes
     });
-    let limit = requested.min(free.saturating_sub(GIB_U64));
+    let limit = requested.min(total.saturating_sub(GIB_U64));
     let budget = LoadBudget { limit, free, total };
     let (summary, mut package) =
         preflight_and_report(path, &device, budget, limit, memory_bytes, selection, auto)?;
@@ -131,21 +134,33 @@ fn load_once(
     .map_err(|error| load_failure(&error, budget, selection))?;
     report_tuning(loaded.tuning());
     // Prompt scratch is allocated with the first sequence and shared by all of them.
-    let used = free
-        .saturating_sub(
-            loaded
-                .device()
-                .allocatable_memory_bytes(ColdPath::diagnostics())?,
-        )
-        .saturating_add(loaded.shared_scratch_bytes()?);
+    let weights_used = free.saturating_sub(
+        loaded
+            .device()
+            .allocatable_memory_bytes(ColdPath::diagnostics())?,
+    );
+    let shared_scratch = loaded.shared_scratch_bytes()?;
+    let used = pre_load_driver_used
+        .saturating_add(weights_used)
+        .saturating_add(shared_scratch);
     let Some(state_budget) = limit.checked_sub(used).filter(|bytes| *bytes > 0) else {
         let error = Error::from_fault(Fault::DeviceMemoryShort {
-            what: "the weights plus room for request state".to_owned(),
+            what: "the CUDA context, weights, and room for request state".to_owned(),
             needed: used,
             available: limit,
         });
         return Err(load_failure(&error, budget, selection));
     };
+    tracing::info!(
+        target: "infer::load",
+        pre_load_driver_mib = pre_load_driver_used / MIB_U64,
+        weights_mib = weights_used / MIB_U64,
+        shared_scratch_mib = shared_scratch / MIB_U64,
+        state_budget_mib = state_budget / MIB_U64,
+        limit_mib = limit / MIB_U64,
+        total_mib = total / MIB_U64,
+        "accounted CUDA context and load-time VRAM budget"
+    );
     let device_states = if loaded.is_encoder() {
         loaded.encoder_concurrency_bound(state_budget)?
     } else {

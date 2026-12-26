@@ -141,6 +141,27 @@ impl StatePool {
 }
 
 impl CudaExecutor {
+    /// Refresh ledger dynamic counts (active states, cached shells, hot prefixes) with zero
+    /// driver calls.
+    pub(super) fn sync_ledger_dynamic(&mut self) {
+        let active: u64 = self
+            .states
+            .values()
+            .fold(0_u64, |sum, state| sum.saturating_add(state.budget));
+        self.ledger.set_sequence_bytes(active, self.pool.bytes);
+        self.ledger.set_hot_prefix_bytes(self.prefix.bytes());
+    }
+
+    /// Reconcile the memory ledger against the driver at a cold pool capture/retire boundary.
+    pub(super) fn sync_ledger_cold(&mut self) -> Result<()> {
+        self.ledger.clear_pending_releases();
+        self.sync_ledger_dynamic();
+        let _ = self
+            .ledger
+            .sync_cold(self.loaded.device(), ColdPath::shutdown())?;
+        Ok(())
+    }
+
     /// Take the retained shell [`select_shell`] picks for this request, if any.
     ///
     /// # Errors
@@ -222,6 +243,7 @@ impl CudaExecutor {
                 RoomStep::Refuse => return Err(self.room_refusal(&facts)),
             }
             self.loaded.device().reclaim_barrier(ColdPath::shutdown())?;
+            let _ = self.sync_ledger_cold();
         }
     }
 

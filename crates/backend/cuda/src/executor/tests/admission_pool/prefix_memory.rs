@@ -26,9 +26,11 @@ fn a_host_prefix_is_restored_only_into_spare_memory() -> Result<()> {
         readout: OutputReadout::Logits,
     };
     chunk(&mut backend, first, whole, Some(boundary))?;
+    backend.sync_ledger_dynamic();
+    let available = backend.ledger.available_bytes();
     while backend
         .prefix
-        .evict_hot(backend.loaded.device(), backend.slots.as_mut())
+        .evict_hot(backend.loaded.device(), backend.slots.as_mut(), available)
     {}
     assert!(backend.prefix.is_empty(), "the snapshot is in host memory");
     backend.loaded.device().drain(ColdPath::for_test())?;
@@ -39,10 +41,12 @@ fn a_host_prefix_is_restored_only_into_spare_memory() -> Result<()> {
         backend.loaded.device().tile().zeros::<u8>(
             usize::try_from(spare).map_err(|error| Error::invalid(error.to_string()))?,
         )?;
+    backend.sync_ledger_cold()?;
     let before = backend.allocatable()?;
     assert_eq!(backend.reuse_prefix_shared(second, &prompt, PROMPT - 1)?, 0);
     assert!(backend.allocatable()? >= before, "the refusal took memory");
     drop(ballast);
+    backend.sync_ledger_cold()?;
 
     assert_eq!(
         backend.reuse_prefix_shared(second, &prompt, PROMPT - 1)?,

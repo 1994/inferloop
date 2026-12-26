@@ -1,6 +1,7 @@
 mod admission_pool;
 mod checkpoint;
 mod execution;
+mod memory_ledger;
 mod mtp_fusion_model;
 mod pool;
 mod prefix;

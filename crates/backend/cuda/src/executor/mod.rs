@@ -10,6 +10,7 @@ mod drafter;
 mod drafting;
 mod execution;
 mod hosted_embedding;
+mod memory_ledger;
 mod owner;
 mod ragged;
 mod submission;
@@ -74,6 +75,8 @@ pub(super) struct CudaExecutor {
     pool_envelope: u64,
     pool: pool::StatePool,
     prefix: prefix::PrefixStore,
+    /// In-memory device memory ledger eliminating driver queries and reclaim waits in steps.
+    ledger: memory_ledger::DeviceMemoryLedger,
     /// Load-time upper bound on GPU hot-tier unpaged prefix bytes.
     initial_hot_prefix_bytes: u64,
     /// KV bytes one 32-token block of the target graph occupies; the physical page price the
@@ -164,6 +167,20 @@ const BLOCK_DRAFT_BREAKEVEN_MILLIS: u32 = 600;
 /// Default break-even accepted candidates per step (in milli-tokens) for an MTP head
 /// (`verify / decode - 1`, `0.40` tokens/step).
 const MTP_BREAKEVEN_MILLIS: u32 = 400;
+
+fn initial_memory_ledger(loaded: &LoadedModel) -> Result<memory_ledger::DeviceMemoryLedger> {
+    let initial_used_bytes = loaded.total_device_bytes().saturating_sub(
+        loaded
+            .device()
+            .allocatable_memory_bytes(ColdPath::shutdown())?,
+    );
+    Ok(memory_ledger::DeviceMemoryLedger::new(
+        loaded.total_device_bytes(),
+        loaded.profile().device_headroom_bytes(),
+        loaded.memory_budget(),
+        initial_used_bytes,
+    ))
+}
 
 /// Readouts that retain no per-token hidden history (`Logits` and `None`).
 pub(super) const fn is_compact_readout(readout: OutputReadout) -> bool {
@@ -462,8 +479,8 @@ impl CudaExecutor {
                 cold_prefix_bytes,
                 prefix::pinned_bytes(&loaded, cold_prefix_bytes),
             ),
-            loaded.memory_budget(),
         )?;
+        let ledger = initial_memory_ledger(&loaded)?;
         let encoder_runner = loaded
             .encoder()
             .map(|weights| {
@@ -494,6 +511,7 @@ impl CudaExecutor {
             pool_envelope: 0,
             pool: pool::StatePool::default(),
             prefix,
+            ledger,
             initial_hot_prefix_bytes: hot_prefix_bytes,
             kv_block_bytes,
             worker: None,

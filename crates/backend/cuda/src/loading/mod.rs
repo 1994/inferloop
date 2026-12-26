@@ -244,6 +244,8 @@ pub struct LoadedModel {
     requirements: infer_ir::CapabilityRequirements,
     sequence_prices: budget::SequencePrices,
     memory_budget: Option<u64>,
+    total_device_bytes: u64,
+    pre_load_driver_used_bytes: u64,
     slot_capacity: usize,
     device_timing: infer_ir::DeviceTimingConfig,
     diagnostics: DiagnosticsConfig,
@@ -430,8 +432,20 @@ impl LoadedModel {
         self.slot_capacity
     }
 
-    /// Driver-visible `total - free` ceiling (pre-load external usage plus the engine's
-    /// configured memory budget, capped at total VRAM), when configured.
+    /// Total physical device VRAM reported at load time.
+    #[must_use]
+    pub const fn total_device_bytes(&self) -> u64 {
+        self.total_device_bytes
+    }
+
+    /// Driver-visible VRAM already occupied before model weights loaded (CUDA context, etc.).
+    #[must_use]
+    pub const fn pre_load_driver_used_bytes(&self) -> u64 {
+        self.pre_load_driver_used_bytes
+    }
+
+    /// Driver-visible `total - free` ceiling (`--gpu-memory-utilization`, capped at total VRAM),
+    /// when configured.
     #[must_use]
     pub const fn memory_budget(&self) -> Option<u64> {
         self.memory_budget
@@ -622,8 +636,9 @@ impl LoadedModel {
         if automatic_prefill {
             options.prefill_width = PREFILL_LANES;
         }
-        let free_before_load = device.allocatable_memory_bytes(ColdPath::loading())?;
-        let driver_memory_ceiling = driver_memory_ceiling(&device, options.memory_budget)?;
+        let (total_device_bytes, pre_load_driver_used_bytes, driver_memory_ceiling) =
+            sample_driver_memory_budget(&device, options.memory_budget)?;
+        let free_before_load = total_device_bytes.saturating_sub(pre_load_driver_used_bytes);
         let (mut weights, mut draft, tuning) =
             bindings::load(&device, &profile, &mut package, &options, &padding)?;
         let block_draft = bind_block_draft(&device, &mut package, &weights)?;
@@ -648,22 +663,15 @@ impl LoadedModel {
         let vision = bind_vision_phase(&device, &mut package, options.media.vision())?;
         let towers = bind_towers_phase(&device, &mut package, options.media)?;
         let imported = package.imported.clone();
-        let ple_budget = if package.imported.model.ple.is_some() {
-            PleBudget {
-                memory_budget: options.memory_budget,
-                backbone_used_bytes: free_before_load
-                    .saturating_sub(device.allocatable_memory_bytes(ColdPath::loading())?),
-                shared_scratch_bytes: budget::shared_scratch_bytes(
-                    &package.graph,
-                    &weights,
-                    draft.as_ref(),
-                    &profile,
-                )?,
-                extra_state_reserve_bytes: draft_reserve_bytes(draft_quote.as_deref(), &profile)?,
-            }
-        } else {
-            PleBudget::default()
-        };
+        let ple_budget = compute_ple_budget(
+            &device,
+            &profile,
+            &package,
+            &weights,
+            draft.as_ref(),
+            draft_quote.as_deref(),
+            (options.memory_budget, free_before_load),
+        )?;
         let ple = bind_ple(&device, &profile, &mut package, &weights, ple_budget)?;
         let slot_capacity = resolve_slot_capacity(&package.imported.model, options.max_model_len);
         let loaded = Self {
@@ -688,6 +696,8 @@ impl LoadedModel {
             requirements,
             sequence_prices: budget::SequencePrices::default(),
             memory_budget: driver_memory_ceiling,
+            total_device_bytes,
+            pre_load_driver_used_bytes,
             slot_capacity,
             device_timing: options.device_timing,
             diagnostics: options.diagnostics.clone(),
@@ -714,7 +724,8 @@ impl LoadedModel {
                 device.target().name()
             )));
         }
-        let driver_memory_ceiling = driver_memory_ceiling(&device, options.memory_budget)?;
+        let (total_device_bytes, pre_load_driver_used_bytes, driver_memory_ceiling) =
+            sample_driver_memory_budget(&device, options.memory_budget)?;
         let encoder_phase = phase::Phase::start("weights", "binding bidirectional encoder weights");
         let mut encoder = EncoderWeights::load(&device, &mut package, options.media.vision())?;
         encoder_phase.finish();
@@ -758,6 +769,8 @@ impl LoadedModel {
             requirements,
             sequence_prices: budget::SequencePrices::default(),
             memory_budget: driver_memory_ceiling,
+            total_device_bytes,
+            pre_load_driver_used_bytes,
             slot_capacity,
             device_timing: options.device_timing,
             diagnostics: options.diagnostics.clone(),
@@ -1283,16 +1296,46 @@ pub(crate) const fn resolve_slot_capacity(model: &ModelIr, max_model_len: Option
     }
 }
 
-/// Convert the engine's own load-time budget into a driver-visible `total - free` ceiling by
-/// adding memory already occupied on the device before weights loaded.
-fn driver_memory_ceiling(device: &CudaDevice, engine_budget: Option<u64>) -> Result<Option<u64>> {
-    engine_budget
-        .map(|limit| {
-            let (_, total) = device.memory_info(ColdPath::loading())?;
-            let free = device.allocatable_memory_bytes(ColdPath::loading())?;
-            Ok(total.saturating_sub(free).saturating_add(limit).min(total))
-        })
-        .transpose()
+fn compute_ple_budget(
+    device: &CudaDevice,
+    profile: &DeviceProfile,
+    package: &QuantizedPackage,
+    weights: &ProgramWeights,
+    draft: Option<&Draft>,
+    draft_quote: Option<&dyn DraftQuote>,
+    (memory_budget, free_before_load): (Option<u64>, u64),
+) -> Result<PleBudget> {
+    if package.imported.model.ple.is_none() {
+        return Ok(PleBudget::default());
+    }
+    Ok(PleBudget {
+        memory_budget,
+        backbone_used_bytes: free_before_load
+            .saturating_sub(device.allocatable_memory_bytes(ColdPath::loading())?),
+        shared_scratch_bytes: budget::shared_scratch_bytes(
+            &package.graph,
+            weights,
+            draft,
+            profile,
+        )?,
+        extra_state_reserve_bytes: draft_reserve_bytes(draft_quote, profile)?,
+    })
+}
+
+/// Sample total VRAM, pre-load driver-visible usage, and bounded budget ceiling at load time.
+fn sample_driver_memory_budget(
+    device: &CudaDevice,
+    memory_budget: Option<u64>,
+) -> Result<(u64, u64, Option<u64>)> {
+    let (_, total_device_bytes) = device.memory_info(ColdPath::loading())?;
+    let free_before_load = device.allocatable_memory_bytes(ColdPath::loading())?;
+    let pre_load_driver_used_bytes = total_device_bytes.saturating_sub(free_before_load);
+    let driver_memory_ceiling = memory_budget.map(|limit| limit.min(total_device_bytes));
+    Ok((
+        total_device_bytes,
+        pre_load_driver_used_bytes,
+        driver_memory_ceiling,
+    ))
 }
 
 /// Rejects load options that an encoder cannot honor.
