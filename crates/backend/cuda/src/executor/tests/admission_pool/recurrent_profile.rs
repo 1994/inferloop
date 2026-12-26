@@ -2,6 +2,7 @@
 //! difference from F32 states on a real checkpoint.
 use crate::RecurrentProfile;
 use crate::constants::{KV_BLOCK_TOKENS, MAX_POOL_SLOTS};
+use crate::device::ColdPath;
 use crate::device::{CudaDevice, asynchronous::block_on};
 use crate::executor::CudaExecutor;
 use crate::loading::{LoadOptions, LoadedModel};
@@ -37,7 +38,7 @@ fn fixture(recurrent_profile: RecurrentProfile) -> Result<CudaExecutor> {
     )?;
     let budget = loaded
         .device()
-        .allocatable_memory_bytes()?
+        .allocatable_memory_bytes(ColdPath::for_test())?
         .saturating_sub(loaded.device().profile()?.device_headroom_bytes())
         .saturating_sub(loaded.shared_scratch_bytes()?);
     CudaExecutor::new_automatic(loaded, budget, MAX_POOL_SLOTS)

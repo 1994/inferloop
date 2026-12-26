@@ -1,6 +1,7 @@
 //! Restoring a prefix from host memory leaves the device's promised memory alone.
 use super::{chunk, fixture};
 use crate::constants::KV_BLOCK_TOKENS;
+use crate::device::ColdPath;
 use infer_core::{Error, Result, StateId};
 use infer_ir::{ExecutionInput, OutputReadout, TokenBuffer};
 
@@ -30,7 +31,7 @@ fn a_host_prefix_is_restored_only_into_spare_memory() -> Result<()> {
         .evict_hot(backend.loaded.device(), backend.slots.as_mut())
     {}
     assert!(backend.prefix.is_empty(), "the snapshot is in host memory");
-    backend.loaded.device().drain()?;
+    backend.loaded.device().drain(ColdPath::for_test())?;
 
     backend.reserve_state_for(second, CAPACITY, OutputReadout::Logits)?;
     let spare = backend.physical_available()?.saturating_sub(LEFT);

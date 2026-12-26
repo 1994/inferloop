@@ -1,4 +1,4 @@
-use crate::device::CudaDevice;
+use crate::device::{ColdPath, CudaDevice};
 use crate::kernel_source::runtime::Attribute;
 use infer_core::{DeviceId, Result};
 use infer_ir::{
@@ -30,7 +30,7 @@ pub(super) fn query(device: &CudaDevice) -> Result<DeviceCapabilities> {
         }),
         device: DeviceId::new(device.ordinal() as u64 + 1)?,
         compute_dtypes: target.compute_dtypes().to_vec(),
-        memory_bytes: device.memory_info()?.1,
+        memory_bytes: device.memory_info(ColdPath::loading())?.1,
         unified_memory: false,
         profiling: false,
 

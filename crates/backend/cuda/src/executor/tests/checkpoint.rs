@@ -107,7 +107,7 @@ mod gpu {
     use super::super::super::CudaBackend;
     use crate::AttentionProfile;
     use crate::constants::MAX_POOL_SLOTS;
-    use crate::device::CudaDevice;
+    use crate::device::{ColdPath, CudaDevice};
     use crate::loading::{LoadOptions, LoadedModel};
     use infer_core::{
         DecisionId, Error, ErrorCode, ModelId, ProgramId, RequestId, Result, StateId, StepId,
@@ -148,7 +148,7 @@ mod gpu {
         )?;
         let budget = loaded
             .device()
-            .allocatable_memory_bytes()?
+            .allocatable_memory_bytes(ColdPath::for_test())?
             .saturating_sub(loaded.device().profile()?.device_headroom_bytes())
             .saturating_sub(loaded.shared_scratch_bytes()?);
         let backend = CudaBackend::new_automatic(loaded, budget, MAX_POOL_SLOTS)?;

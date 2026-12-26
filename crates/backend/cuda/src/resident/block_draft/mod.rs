@@ -28,7 +28,7 @@ use super::projection_lowering::{Format, Lowering, Mode, lower};
 use crate::buffers::buffer;
 use crate::constants::WIDEST_PREFILL_LANES;
 use crate::device::cublaslt::Support;
-use crate::device::{CudaDevice, PinnedUpload, Readbacks, device_error};
+use crate::device::{ColdPath, CudaDevice, PinnedUpload, Readbacks, device_error};
 use crate::kernel_source::runtime::DType;
 use crate::kernel_source::runtime::bf16;
 use crate::mlp::{Matrix, ProjectionWeight};
@@ -582,7 +582,7 @@ impl Engine {
                 device.copy_d2d_runs(dst_k, src_k, runs.iter().copied())?;
                 device.copy_d2d_runs(dst_v, src_v, runs.iter().copied())?;
             }
-            device.drain()?;
+            device.drain(ColdPath::legacy_step_boundary())?;
         }
         cursor.context = snapshot.context;
         Ok(())

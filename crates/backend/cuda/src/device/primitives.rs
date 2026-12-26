@@ -1,5 +1,5 @@
 //! [`Device`] over one CUDA stream: device allocations, batched copies and event fences.
-use super::CudaDevice;
+use super::{ColdPath, CudaDevice};
 use crate::kernel_source::runtime::{Allocation, Attribute, Device as Runtime, SubmissionFence};
 use infer_core::{Error, ErrorCode, Result};
 use infer_cuda_kernels::contract::Buffer;
@@ -202,6 +202,6 @@ impl Device for CudaDevice {
 
     fn synchronize(&self) -> Result<()> {
         // This stream only: other streams on the GPU keep running.
-        self.drain()
+        self.drain(ColdPath::shutdown())
     }
 }

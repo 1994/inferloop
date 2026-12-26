@@ -1,6 +1,7 @@
 //! Real MTP2 gate: independent default FC/GDN target and draft versus original captures.
 //! Both target timelines compare complete hidden, vocabulary and actual F32/FP8 state bits.
 use super::super::prefix_state::{DraftSnapshot, ProgramSnapshot};
+use crate::device::ColdPath;
 use crate::resident::narrow_kv::{KvLayout, KvState};
 use crate::resident::shaped::StateTensor;
 use crate::tuning::machine_table_path as tuning_table_path;
@@ -58,8 +59,8 @@ impl Timelines {
         let total_price = price
             .checked_mul(2)
             .ok_or_else(|| Error::invariant("two independent timeline price overflow"))?;
-        loaded.device().reclaim_barrier()?;
-        let (driver_free, total) = loaded.device().memory_info()?;
+        loaded.device().reclaim_barrier(ColdPath::for_test())?;
+        let (driver_free, total) = loaded.device().memory_info(ColdPath::for_test())?;
         let free = driver_free
             .saturating_add(loaded.device().pool_reclaimable_bytes()?)
             .min(total);
