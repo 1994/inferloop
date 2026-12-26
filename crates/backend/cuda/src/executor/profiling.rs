@@ -5,12 +5,15 @@ use crate::device::CudaDevice;
 use crate::device::device_timer::DeviceTimer;
 use crate::loading::PooledServingQuote;
 use infer_core::StateId;
-use infer_ir::{ExecutionInput, ExecutionTask, TimedPhase, TimedSegment};
+use infer_ir::{ExecutionInput, ExecutionTask, IdleCause, TimedPhase, TimedSegment};
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::future::Future;
 use std::mem::take;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{
     cell::RefCell,
     io::Write,
@@ -81,6 +84,7 @@ impl ExecutionPhase {
 pub(super) struct TimerBinding {
     pub device: CudaDevice,
     pub timer: Arc<Mutex<DeviceTimer>>,
+    pub sampling: Arc<AtomicBool>,
 }
 
 thread_local! {
@@ -172,6 +176,49 @@ fn record(records: Option<PhaseRecords>, name: &'static str, started: Option<Ins
         }
     }
 }
+fn record_idle_cause(cause: IdleCause, elapsed: Duration) {
+    TIMER.with(|slot| {
+        let Some(binding) = slot.borrow().clone() else {
+            return;
+        };
+        if !binding.sampling.load(Ordering::Relaxed) {
+            return;
+        }
+        match binding.timer.lock() {
+            Ok(mut timer) => timer.record_idle_cause(cause, elapsed),
+            Err(error) => {
+                tracing::error!(target: "infer::profile", %error, "device timer poisoned");
+            }
+        }
+    });
+}
+
+fn sampling_active() -> bool {
+    TIMER.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|binding| binding.sampling.load(Ordering::Relaxed))
+    })
+}
+
+pub(super) fn idle_cause<T>(cause: IdleCause, body: impl FnOnce() -> T) -> T {
+    let started = sampling_active().then(Instant::now);
+    let result = body();
+    if let Some(started) = started {
+        record_idle_cause(cause, started.elapsed());
+    }
+    result
+}
+
+pub(super) async fn idle_cause_async<T>(cause: IdleCause, body: impl Future<Output = T>) -> T {
+    let started = sampling_active().then(Instant::now);
+    let result = body.await;
+    if let Some(started) = started {
+        record_idle_cause(cause, started.elapsed());
+    }
+    result
+}
+
 pub(super) fn phase<T>(phase: ExecutionPhase, body: impl FnOnce() -> T) -> T {
     let records = PHASES.with(|slot| slot.borrow().clone());
     let started = records.as_ref().map(|_| Instant::now());

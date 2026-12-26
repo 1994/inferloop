@@ -28,6 +28,7 @@ fn sample(rows: u32) -> DeviceTimingSample {
             duration_ns: 2_000,
         }],
         host: Vec::new(),
+        ..DeviceTimingSample::default()
     }
 }
 

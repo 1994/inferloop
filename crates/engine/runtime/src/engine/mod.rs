@@ -19,7 +19,7 @@ use infer_core::{
     Error, FinishReason, IdAllocator, ModelId, ProgramId, RequestId, StageId, StepId,
 };
 use infer_ir::{
-    BackendKind, CostModelInspection, CostObservation, CostQuery, ExecutionProgram,
+    BackendKind, CostModelInspection, CostObservation, CostQuery, ExecutionProgram, IdleCause,
     KvCacheInspection, ModelIr, Pipeline, SchedulingDecision, StepPlan, WorkloadOutput,
 };
 use infer_observe::RequestMeasurement;
@@ -33,6 +33,7 @@ use infer_state::{SequenceStates, StateSnapshot};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Instant;
 use std::{collections::BTreeSet, collections::VecDeque};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -105,6 +106,93 @@ pub struct EngineFault {
     pub error: Error,
     pub since_us: u64,
 }
+/// Tracks inter-step GPU busy-window causes between one step's completion and the next dispatch.
+///
+/// Only steps launched while work remains runnable (or while pending transfers/output stages hold
+/// up dispatch) count as back-to-back; idle time waiting for new client requests clears the window
+/// so it is never reported as GPU idle.
+#[derive(Debug, Default)]
+pub struct StepGapTracker {
+    busy_window: bool,
+    causes_ns: [u64; IdleCause::ALL.len()],
+    transfer_wait_started: Option<Instant>,
+    completion_wait_started: Option<Instant>,
+}
+
+impl StepGapTracker {
+    pub(crate) const fn on_step_completed(&mut self, completion_ns: u64) {
+        self.busy_window = true;
+        self.causes_ns = [0; IdleCause::ALL.len()];
+        self.causes_ns[IdleCause::Completion.index()] = completion_ns;
+        self.transfer_wait_started = None;
+        self.completion_wait_started = None;
+    }
+
+    pub(crate) const fn add_cause(&mut self, cause: IdleCause, duration_ns: u64) {
+        if !self.busy_window {
+            return;
+        }
+        let slot = cause.index();
+        self.causes_ns[slot] = self.causes_ns[slot].saturating_add(duration_ns);
+    }
+
+    pub(crate) fn set_idle_wait(&mut self, waiting_transfer: bool, waiting_output: bool) {
+        if !self.busy_window {
+            return;
+        }
+        let now = Instant::now();
+        if !waiting_transfer && !waiting_output {
+            self.clear();
+            return;
+        }
+        if waiting_transfer {
+            self.transfer_wait_started.get_or_insert(now);
+        } else if let Some(started) = self.transfer_wait_started.take() {
+            let elapsed = u64::try_from(now.saturating_duration_since(started).as_nanos())
+                .unwrap_or(u64::MAX);
+            self.add_cause(IdleCause::Transfer, elapsed);
+        }
+        if waiting_output {
+            self.completion_wait_started.get_or_insert(now);
+        } else if let Some(started) = self.completion_wait_started.take() {
+            let elapsed = u64::try_from(now.saturating_duration_since(started).as_nanos())
+                .unwrap_or(u64::MAX);
+            self.add_cause(IdleCause::Completion, elapsed);
+        }
+    }
+
+    pub(crate) fn take_for_dispatch(
+        &mut self,
+        extra_input_prep_ns: u64,
+    ) -> (bool, [u64; IdleCause::ALL.len()]) {
+        if !self.busy_window {
+            return (false, [0; IdleCause::ALL.len()]);
+        }
+        let now = Instant::now();
+        if let Some(started) = self.transfer_wait_started.take() {
+            let elapsed = u64::try_from(now.saturating_duration_since(started).as_nanos())
+                .unwrap_or(u64::MAX);
+            self.add_cause(IdleCause::Transfer, elapsed);
+        }
+        if let Some(started) = self.completion_wait_started.take() {
+            let elapsed = u64::try_from(now.saturating_duration_since(started).as_nanos())
+                .unwrap_or(u64::MAX);
+            self.add_cause(IdleCause::Completion, elapsed);
+        }
+        self.add_cause(IdleCause::InputPreparation, extra_input_prep_ns);
+        let captured = (self.busy_window, self.causes_ns);
+        self.clear();
+        captured
+    }
+
+    pub(crate) const fn clear(&mut self) {
+        self.busy_window = false;
+        self.causes_ns = [0; IdleCause::ALL.len()];
+        self.transfer_wait_started = None;
+        self.completion_wait_started = None;
+    }
+}
+
 pub struct InFlight<T> {
     pub step: Arc<StepPlan>,
     pub ticket: T,
@@ -116,6 +204,8 @@ pub struct InFlight<T> {
     pub launched_us: Option<u64>,
     pub cost_queries: infer_ir::SharedOutput<CostQuery>,
     pub(crate) output_credit: Option<OutputCredit>,
+    pub(crate) back_to_back: bool,
+    pub(crate) inter_step_causes_ns: [u64; IdleCause::ALL.len()],
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TenantShare {
@@ -174,4 +264,5 @@ pub struct Engine<B: BackendProvider, P: SchedulingPolicy = CostAwarePolicy> {
     /// Deduplicate persistent owner errors while an isolated engine drains its work.
     pub(crate) maintenance_failure: Option<Error>,
     pub(crate) observations: Observations,
+    pub(crate) step_gap: StepGapTracker,
 }

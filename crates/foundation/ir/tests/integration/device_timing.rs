@@ -1,9 +1,9 @@
 use infer_ir::kernel_catalog::CellSource;
 use infer_ir::{
     CompileReport, CompiledRegionSummary, DeviceTimingConfig, DeviceTimingMode, DeviceTimingSample,
-    DispatchTrack, ExecutionProfileInspection, KernelDispatchEntry, OpClass, PassSummary,
-    PrecisionPlan, TensorNode, TensorOp, TimedGraph, TimedInterval, TimedPhase, TimedSegment,
-    VendorLibraryStatus,
+    DispatchTrack, ExecutionProfileInspection, IdleBreakdown, IdleCause, KernelDispatchEntry,
+    OpClass, PassSummary, PrecisionPlan, TensorNode, TensorOp, TimedGraph, TimedInterval,
+    TimedPhase, TimedSegment, VendorLibraryStatus,
 };
 
 #[test]
@@ -90,6 +90,8 @@ fn a_sample_spans_its_intervals_and_round_trips() {
         ],
         segments: Vec::new(),
         host: Vec::new(),
+        idle: IdleBreakdown::default(),
+        inter_step_gap_ns: 0,
     };
     assert_eq!(sample.total_ns(), 12_000);
     assert_eq!(DeviceTimingSample::default().total_ns(), 0);
@@ -98,6 +100,39 @@ fn a_sample_spans_its_intervals_and_round_trips() {
         serde_json::from_str::<DeviceTimingSample>(&json).unwrap(),
         sample
     );
+}
+
+#[test]
+fn idle_breakdown_conserves_gap_and_deserializes_legacy_samples() {
+    let mut idle = IdleBreakdown::default();
+    idle.add_gap(0, [100, 200, 300, 400]);
+    assert_eq!(idle, IdleBreakdown::default());
+
+    idle.add_gap(50, [0, 0, 0, 0]);
+    assert_eq!(idle.total_ns, 50);
+    assert_eq!(idle.attributed_ns(), 0);
+    assert_eq!(idle.unattributed_ns(), 50);
+
+    idle.add_gap(100, [10, 20, 30, 0]);
+    assert_eq!(idle.total_ns, 150);
+    assert_eq!(idle.by_cause(IdleCause::Transfer), 10);
+    assert_eq!(idle.by_cause(IdleCause::Memory), 20);
+    assert_eq!(idle.by_cause(IdleCause::InputPreparation), 30);
+    assert_eq!(idle.by_cause(IdleCause::Completion), 0);
+    assert_eq!(idle.unattributed_ns(), 90);
+
+    let mut scaled = IdleBreakdown::default();
+    scaled.add_gap(100, [100, 100, 100, 0]);
+    assert_eq!(scaled.total_ns, 100);
+    assert_eq!(scaled.attributed_ns(), 100);
+    assert_eq!(scaled.unattributed_ns(), 0);
+
+    let legacy = r#"{"rows":2,"intervals":[],"segments":[],"host":[]}"#;
+    let parsed: DeviceTimingSample = serde_json::from_str(legacy).unwrap();
+    assert_eq!(parsed.idle, IdleBreakdown::default());
+    assert_eq!(parsed.inter_step_gap_ns, 0);
+    let reencoded = serde_json::to_string(&parsed).unwrap();
+    assert!(!reencoded.contains("inter_step_gap_ns"));
 }
 
 #[test]

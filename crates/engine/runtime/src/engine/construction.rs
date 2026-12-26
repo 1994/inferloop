@@ -1,6 +1,6 @@
 //! Construction responsibilities.
 use super::readiness::emit_startup_report;
-use super::{Engine, RuntimeConfig};
+use super::{Engine, RuntimeConfig, StepGapTracker};
 use crate::cpu::storage::HostStorage;
 use crate::observation::Observations;
 use crate::observation::collector::Collector;
@@ -279,6 +279,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             fault: None,
             maintenance_failure: None,
             observations,
+            step_gap: StepGapTracker::default(),
         })
     }
     /// # Errors
@@ -302,14 +303,7 @@ impl<B: BackendProvider + Send + 'static, P: SchedulingPolicy> Engine<B, P>
 where
     B::Ticket: Send,
 {
-    /// Move device execution to a dedicated submission owner before service admission.
-    /// # Errors
-    /// Rejects active requests/tickets or failure to start the device thread.
-    pub fn into_threaded(
-        mut self,
-        queue: usize,
-        timeout: Duration,
-    ) -> Result<Engine<ThreadedBackend<B>, P>> {
+    fn ensure_quiescent_for_threading(&self) -> Result<()> {
         if self.inflight.is_some()
             || !self.output_pending.is_empty()
             || !self.resources_pending.is_empty()
@@ -319,6 +313,18 @@ where
                 "start runner at a quiescent resource boundary",
             ));
         }
+        Ok(())
+    }
+
+    /// Move device execution to a dedicated submission owner before service admission.
+    /// # Errors
+    /// Rejects active requests/tickets or failure to start the device thread.
+    pub fn into_threaded(
+        mut self,
+        queue: usize,
+        timeout: Duration,
+    ) -> Result<Engine<ThreadedBackend<B>, P>> {
+        self.ensure_quiescent_for_threading()?;
         let states: Vec<_> = self
             .checkpoint_states()?
             .into_iter()
@@ -409,6 +415,7 @@ where
             fault: self.fault,
             maintenance_failure: self.maintenance_failure,
             observations: self.observations,
+            step_gap: self.step_gap,
         })
     }
 }

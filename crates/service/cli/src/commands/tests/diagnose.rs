@@ -1,16 +1,16 @@
 use super::super::diagnose::{
     DiagnoseReport, EnvironmentSection, FallbackIssue, LibraryDiagnostic, ModelAuditSection,
-    PhaseHotspots, RuntimeProbeSection, aggregate_hotspots, library_remediation, probe_note,
-    remediation_for_reason,
+    PhaseHotspots, RuntimeProbeSection, aggregate_hotspots, aggregate_idle, library_remediation,
+    probe_note, remediation_for_reason,
 };
 use super::super::diagnose_render::render_with_color;
 use crate::arguments::{Cli, Command};
 use clap::Parser;
 use infer_ir::kernel_catalog::{CellSource, KernelSelectionStatus};
 use infer_ir::{
-    DeviceTimingSample, HardwareCompatibilityRow, HardwareKernelMatrix, KernelCompatibilityEntry,
-    KernelDispatchEntry, KernelTierStatus, OpClass, TimedGraph, TimedInterval, TimedPhase,
-    TimedSegment,
+    DeviceTimingSample, HardwareCompatibilityRow, HardwareKernelMatrix, IdleBreakdown,
+    KernelCompatibilityEntry, KernelDispatchEntry, KernelTierStatus, OpClass, TimedGraph,
+    TimedInterval, TimedPhase, TimedSegment,
 };
 use infer_observe::{DeviceTimelineQuery, StepTimeline};
 use std::path::Path;
@@ -83,6 +83,7 @@ fn aggregate_hotspots_groups_sorts_and_computes_shares() {
                         },
                     ],
                     host: Vec::new(),
+                    ..DeviceTimingSample::default()
                 },
             },
             StepTimeline {
@@ -108,6 +109,7 @@ fn aggregate_hotspots_groups_sorts_and_computes_shares() {
                         duration_ns: 500_000,
                     }],
                     host: Vec::new(),
+                    ..DeviceTimingSample::default()
                 },
             },
         ],
@@ -347,6 +349,7 @@ fn aggregate_hotspots_falls_back_to_phase_intervals_without_segments() {
                 ],
                 segments: Vec::new(),
                 host: Vec::new(),
+                ..DeviceTimingSample::default()
             },
         }],
         next: 1,
@@ -431,6 +434,7 @@ fn runtime_probe_renders_and_serializes_note_when_present() {
             e2e_ms: 28.5,
             decode_tok_s: Some(250.0),
             note: probe_note(0, &[]),
+            idle: None,
             phases: Vec::new(),
         }),
     };
@@ -438,4 +442,62 @@ fn runtime_probe_renders_and_serializes_note_when_present() {
     assert!(rendered.contains("No device timeline records collected"));
     let json = serde_json::to_string(&report).expect("serialize report with note");
     assert!(json.contains("\"note\":\"No device timeline records collected"));
+}
+
+#[test]
+fn aggregate_idle_sums_causes_and_share() {
+    let query = DeviceTimelineQuery {
+        records: vec![
+            StepTimeline {
+                sequence: 1,
+                step: 1,
+                program: 1,
+                completed_us: 1000,
+                sample: DeviceTimingSample {
+                    rows: 16,
+                    intervals: vec![TimedInterval {
+                        phase: TimedPhase::Prefill,
+                        start_ns: 0,
+                        duration_ns: 1_000_000,
+                    }],
+                    idle: IdleBreakdown {
+                        total_ns: 200_000,
+                        transfer_ns: 50_000,
+                        memory_ns: 25_000,
+                        input_preparation_ns: 75_000,
+                        completion_ns: 30_000,
+                    },
+                    inter_step_gap_ns: 100_000,
+                    ..DeviceTimingSample::default()
+                },
+            },
+            StepTimeline {
+                sequence: 2,
+                step: 2,
+                program: 1,
+                completed_us: 2000,
+                sample: DeviceTimingSample {
+                    rows: 1,
+                    intervals: vec![TimedInterval {
+                        phase: TimedPhase::Decode,
+                        start_ns: 0,
+                        duration_ns: 500_000,
+                    }],
+                    ..DeviceTimingSample::default()
+                },
+            },
+        ],
+        next: 2,
+        evicted: 0,
+        variants: Vec::new(),
+    };
+    let idle = aggregate_idle(&query).unwrap();
+    assert_eq!(idle.steps, 2);
+    assert!((idle.idle_total_us - 200.0).abs() < 1e-6);
+    assert!((idle.transfer_us - 50.0).abs() < 1e-6);
+    assert!((idle.memory_us - 25.0).abs() < 1e-6);
+    assert!((idle.input_preparation_us - 75.0).abs() < 1e-6);
+    assert!((idle.completion_us - 30.0).abs() < 1e-6);
+    assert!((idle.unattributed_us - 20.0).abs() < 1e-6);
+    assert!((idle.idle_share_pct - 12.5).abs() < 1e-6);
 }

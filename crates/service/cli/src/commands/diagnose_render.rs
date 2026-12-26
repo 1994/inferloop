@@ -376,6 +376,24 @@ fn render_runtime_probe(out: &mut String, probe: &RuntimeProbeSection, color: bo
         "  Probe         prompt={} · decode={} · TTFT={ttft} · TPOT={tpot} · {tok_s} · e2e={:.2}ms",
         probe.prompt_tokens, probe.decode_tokens, probe.e2e_ms
     );
+    if let Some(idle) = &probe.idle {
+        let other = if idle.unattributed_us > 0.0 {
+            format!(" · other={}", format_us(idle.unattributed_us))
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            out,
+            "  Idle          {} ({:.1}% of {} step(s))  transfer={} · memory={} · input_prep={} · completion={}{other}",
+            format_us(idle.idle_total_us),
+            idle.idle_share_pct,
+            idle.steps,
+            format_us(idle.transfer_us),
+            format_us(idle.memory_us),
+            format_us(idle.input_preparation_us),
+            format_us(idle.completion_us),
+        );
+    }
     if let Some(note) = &probe.note {
         let _ = writeln!(out, "  {} {note}", style(color, "33", "⚠"));
     }

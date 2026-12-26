@@ -31,8 +31,8 @@ pub use dataflow::{
     TensorNode, TensorOp, TensorSpec, TensorStorage, tap_projection_slot,
 };
 pub use device_timing::{
-    DeviceTimingConfig, DeviceTimingMode, DeviceTimingSample, OpClass, TimedGraph, TimedInterval,
-    TimedPhase, TimedSegment,
+    DeviceTimingConfig, DeviceTimingMode, DeviceTimingSample, IdleBreakdown, IdleCause, OpClass,
+    TimedGraph, TimedInterval, TimedPhase, TimedSegment,
 };
 pub use diagnostics::{
     ConcurrencyInspection, ExecutionProfileInspection, ExecutionStats, KernelDispatchEntry,

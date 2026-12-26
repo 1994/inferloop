@@ -55,9 +55,15 @@ impl Submission {
         let profile = StepProfile::start(&executor, &tasks);
         let phases = profile.as_ref().map(|_| PhaseScope::records());
         let report_phases = phases.clone();
+        let sampling = executor
+            .timer
+            .lock()
+            .map(|guard| guard.sampling_flag())
+            .unwrap_or_default();
         let timer = TimerBinding {
             device: device.clone(),
             timer: Arc::clone(&executor.timer),
+            sampling,
         };
         let step_timer = timer.clone();
         let future = Box::pin(async move {
@@ -82,6 +88,9 @@ impl Submission {
             let marked = poll_fn(|context| Poll::Ready(fence.as_mut().poll(context))).await;
             let ended = result.is_ok() && !matches!(marked, Poll::Ready(Err(_)));
             let followed = executor.follow(&tasks, ended);
+            if ended && followed.is_ok() {
+                timed(&step_timer, DeviceTimer::mark_tail);
+            }
             let fence = match marked {
                 Poll::Ready(fence) => fence,
                 Poll::Pending => fence.await,
@@ -98,9 +107,8 @@ impl Submission {
                 .flatten();
             // Events are only readable once the fence has passed; an unfenced or failed step
             // reports no timeline, and the timer still resets for the next one.
-            let device_timing = timed(&step_timer, |timer, _| timer.sample())
-                .flatten()
-                .filter(|_| fenced && result.is_ok());
+            let step_ok = fenced && result.is_ok() && followed.is_ok();
+            let device_timing = timed(&step_timer, |timer, _| timer.finish_step(step_ok)).flatten();
             let result = result.and_then(|outputs| fence.and(followed).map(|()| outputs));
             if let Some(profile) = profile {
                 profile.finish(
