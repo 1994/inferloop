@@ -65,10 +65,14 @@ pub fn required_bytes(
     (hidden, vocabulary): (usize, usize),
 ) -> Result<u64> {
     let overflow = || Error::invalid("prompt burst size overflow");
+    let rungs = rungs(width);
+    if rungs.is_empty() {
+        return Ok(0);
+    }
     let mut bytes = recurrent_prefill::required_bytes(graph, weights, SEGMENT_ROWS)?
-        .checked_mul(u64::try_from(rungs(width).len()).map_err(device_error)?)
+        .checked_mul(u64::try_from(rungs.len()).map_err(device_error)?)
         .ok_or_else(overflow)?;
-    for segments in rungs(width) {
+    for segments in rungs {
         let rows = segments * SEGMENT_ROWS;
         let tensors =
             segments * hidden * size_of::<f32>() + rows * METADATA_FIELDS * size_of::<i32>();

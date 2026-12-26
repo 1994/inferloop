@@ -1281,6 +1281,9 @@ impl CudaExecutor {
             .collect();
         // The quote funded these graphs; never let the serving pool shrink to pay for them.
         let rungs = prefill_burst::rungs(width);
+        if rungs.is_empty() {
+            return;
+        }
         let Some(worker) = self.worker.as_mut() else {
             return;
         };
