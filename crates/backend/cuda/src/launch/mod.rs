@@ -5,11 +5,8 @@
 pub(crate) mod attention_mma;
 pub(crate) mod attention_oxide;
 pub mod capability;
-pub(crate) mod cublaslt;
 pub(crate) mod greedy;
-pub(crate) mod projection_policy;
 pub(crate) mod ragged_batch;
-pub(crate) mod vendor_fp8;
 
 #[cfg(test)]
 mod tests;

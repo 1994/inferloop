@@ -35,9 +35,12 @@ fn profile_derives_bandwidth_headroom_and_identity() {
 }
 
 mod copy_runs;
+#[cfg(feature = "cuda-tile")]
+mod cublaslt;
 mod device_primitives;
 mod device_timer;
 mod host_memory;
+mod measured_products;
 mod packed_readback;
 mod step_clock;
 #[cfg(feature = "cuda-tile")]

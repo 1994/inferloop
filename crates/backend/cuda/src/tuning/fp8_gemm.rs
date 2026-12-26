@@ -9,11 +9,11 @@ use super::resident_gemm::{MeasurementOrder, ResidentGemmKey, ResidentTuningSess
 use super::search::{self, Protocol, Record};
 use crate::buffers::buffer;
 use crate::constants::{AUX_KERNEL_TILE, FP8_MMA_MIN_ROWS};
+use crate::device::vendor_fp8::ShapeDefault;
+pub use crate::device::vendor_fp8::{AlgorithmConfig, LibraryIdentity};
 use crate::kernel_source::identity;
 use crate::kernel_source::runtime::f8e4m3fn;
 use crate::kernel_source::runtime::{Allocation, Graph, Watch};
-use crate::launch::vendor_fp8::ShapeDefault;
-pub use crate::launch::vendor_fp8::{AlgorithmConfig, LibraryIdentity};
 use crate::tuning::jit_identity::JitIdentity;
 use crate::tuning::resident_gemm::prompt_tile_rows;
 use crate::tuning::tiles::{
@@ -21,8 +21,8 @@ use crate::tuning::tiles::{
     feasible_row_tiles, rank_tiles_for_hardware,
 };
 use crate::{
+    device::vendor_fp8::{self, Gemm},
     device::{CudaDevice, device_error},
-    launch::vendor_fp8::{self, Gemm},
     mlp::{Matrix, ProjectionWeight},
 };
 use infer_core::{Error, Result};

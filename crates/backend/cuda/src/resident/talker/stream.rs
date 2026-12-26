@@ -8,11 +8,11 @@ use super::weights::{
     CpLayerWeights, CudaTalkerConfig, CudaTalkerWeights, ResizeMlpWeights, TalkerLayerWeights,
     TalkerTensorMap, load_safetensors_dir, load_weights,
 };
+use crate::device::cublaslt::gemm_bf16;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::{Allocation, Device as Runtime, Graph, Staging, bf16};
 use crate::kernel_source::talker::{GqaAttnParams, QkRopeParams, SampleParams, TalkerLaunchers};
 use crate::kernel_source::vocoder::VocoderLaunchers;
-use crate::launch::cublaslt::gemm_bf16;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::buffer::{Bf16, Buffer};
 use std::collections::BTreeMap;

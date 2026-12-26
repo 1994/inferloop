@@ -29,7 +29,7 @@ use crate::device::DeviceProfile;
 
 use crate::device::image_preprocess::Capability as ImageCapability;
 use crate::device::{CudaImageProcessor as ImageProcessor, ImageBatch};
-use crate::launch::{cublaslt, vendor_fp8};
+use crate::device::{cublaslt, vendor_fp8};
 use crate::mlp::ProjectionWeight;
 use crate::resident::ActivationDtype;
 use crate::resident::SharedPagedKv;

@@ -21,11 +21,11 @@ use crate::constants::{
 };
 #[cfg(test)]
 use crate::device::asynchronous::block_on;
+use crate::device::cublaslt::Support as CublasSupport;
 use crate::device::{CudaDevice, PinnedUpload, ReadbackSource, Readbacks, device_error};
 use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::launch::attention_mma::ragged::{RaggedBf16Buffers, RaggedBuffers, RaggedDescriptor};
 use crate::launch::attention_mma::{Arithmetic, Support, catalog};
-use crate::launch::cublaslt::Support as CublasSupport;
 use crate::launch::greedy::Greedy;
 use crate::launch::ragged_batch::{
     INACTIVE_READOUT_ROW, INACTIVE_ROLE_CODE, INACTIVE_SLOT_ID, INACTIVE_STATE_POSITION,

@@ -16,7 +16,7 @@ use infer_cuda_kernels::contract::{
     NormFp8RowBuffers, NormMaximumBuffers, QuantNormPlan, Recording, WeightRef,
 };
 
-use crate::launch::vendor_fp8::{BlockGemm, Gemm};
+use crate::device::vendor_fp8::{BlockGemm, Gemm};
 use crate::mlp::Matrix;
 use crate::resident::program::{ActivationQuantization, ProgramGeometry};
 use crate::tuning::fp8_gemm::Choice;
@@ -48,7 +48,9 @@ use crate::kernel_source::runtime::{f4e2m1fnx2, f8e4m3fn};
 use crate::tuning::resident_gemm::QUANTIZATION_ROWS;
 use crate::tuning::resident_gemm::WeightKey as ResidentGemmWeightKey;
 use crate::{
-    device::CudaDevice, launch::vendor_fp8, mlp::ProjectionWeight, resident::ProgramWeights,
+    device::{CudaDevice, vendor_fp8},
+    mlp::ProjectionWeight,
+    resident::ProgramWeights,
 };
 use infer_core::Result;
 use infer_ir::DataflowGraph;

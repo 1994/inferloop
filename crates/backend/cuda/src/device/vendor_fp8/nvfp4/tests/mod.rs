@@ -1,9 +1,7 @@
 //! Library FP4 projections checked against an independent F64 reference.
-use super::{Gemm, Product, ProductType, Support, tiled_bytes};
-use crate::device::CudaDevice;
+use super::{Gemm, Product, ProductType, Support, Weight, tiled_bytes};
+use crate::device::{CudaDevice, vendor_fp8};
 use crate::kernel_source::runtime::{bf16, f4e2m1fnx2, f8e4m3fn};
-use crate::launch::vendor_fp8;
-use crate::mlp::{Matrix, ProjectionWeight};
 use std::error::Error;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -78,11 +76,8 @@ fn check(device: &CudaDevice, extents: [usize; 3], kind: ProductType) -> TestRes
         runtime.upload(input.codes())?,
         runtime.upload(input.scales())?,
     );
-    let weight = ProjectionWeight::Fp4(
-        Matrix::upload(device, weights.codes(), &[n, k / 2])?,
-        Matrix::upload(device, weights.scales(), &[n, k / 16])?,
-        WEIGHT_SCALE,
-    );
+    let weight_codes = runtime.upload(weights.codes())?;
+    let weight_scales = runtime.upload(weights.scales())?;
     // Twice what this shape needs, as when a wider projection sized the shared tiles.
     let tiles = runtime.zeros::<f8e4m3fn>(2 * tiled_bytes(extents).ok_or("scale tiles")?)?;
     let single = runtime.zeros::<f32>(m * n)?;
@@ -96,7 +91,11 @@ fn check(device: &CudaDevice, extents: [usize; 3], kind: ProductType) -> TestRes
         let recorded = support.record(
             scope,
             &Gemm {
-                weight: &weight,
+                weight: Weight {
+                    codes: weight_codes.operand(),
+                    scales: weight_scales.operand(),
+                    global: WEIGHT_SCALE,
+                },
                 scale: INPUT_SCALE,
                 codes: codes.operand(),
                 scales: scales.operand(),
@@ -173,12 +172,9 @@ fn an_unprepared_shape_records_nothing() -> TestResult {
     let device = CudaDevice::new(0)?;
     let [m, n, k] = [16, 128, 128];
     let operand = Operand::new(n, k, 5)?;
-    let weight = ProjectionWeight::Fp4(
-        Matrix::upload(&device, operand.codes(), &[n, k / 2])?,
-        Matrix::upload(&device, operand.scales(), &[n, k / 16])?,
-        1.0,
-    );
     let runtime = device.runtime();
+    let weight_codes = runtime.upload(operand.codes())?;
+    let weight_scales = runtime.upload(operand.scales())?;
     let codes = runtime.zeros::<f4e2m1fnx2>(m * k / 2)?;
     let scales = runtime.zeros::<f8e4m3fn>(m * k / 16)?;
     let tiles = runtime.zeros::<f8e4m3fn>(tiled_bytes([m, n, k]).ok_or("scale tiles")?)?;
@@ -186,7 +182,11 @@ fn an_unprepared_shape_records_nothing() -> TestResult {
     let support = Support::new(&vendor_fp8::Support::new_with(&device, true));
     device.tile().capture(|scope| {
         let gemm = Gemm {
-            weight: &weight,
+            weight: Weight {
+                codes: weight_codes.operand(),
+                scales: weight_scales.operand(),
+                global: 1.0,
+            },
             scale: 1.0,
             codes: codes.operand(),
             scales: scales.operand(),

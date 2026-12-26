@@ -19,10 +19,10 @@ use crate::constants::FUSED_VERIFY_LANES;
 #[cfg(test)]
 use crate::constants::GEMV_WIDE_OUTPUT_RATIO;
 use crate::constants::PREFILL_LANES;
+use crate::device::cublaslt::Support;
 use crate::kernel_source::runtime::{Allocation, bf16};
-use crate::launch::cublaslt::Support;
-use crate::launch::projection_policy::vendor_dense;
 use crate::strategy::LinearTiling;
+use crate::strategy::projection::vendor_dense;
 use crate::{
     device::{CudaDevice, device_error},
     mlp::{Matrix, ProjectionWeight},

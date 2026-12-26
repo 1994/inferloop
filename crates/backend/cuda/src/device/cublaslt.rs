@@ -10,6 +10,7 @@
 //! (`lda = k`), `B` is the weight with `OP_N` (`ldb = k`), and `C` is the output with `ldc = m`.
 use super::vendor_fp8;
 use super::vendor_fp8::dense_bf16::Choices;
+use crate::buffers::Matrix;
 use crate::buffers::buffer as tensor_buffer;
 use crate::device::CudaDevice;
 use crate::device::device_error;
@@ -17,8 +18,7 @@ use crate::device::toolkit_paths::{LibraryProbeStatus, open_toolkit_library};
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::bf16;
 use crate::kernel_source::runtime::{DType, Element};
-use crate::launch::projection_policy::vendor_dense;
-use crate::mlp::Matrix;
+use crate::strategy::projection::vendor_dense;
 use infer_core::Result;
 use infer_core::{Error, ErrorCode};
 use infer_cuda_kernels::contract::{

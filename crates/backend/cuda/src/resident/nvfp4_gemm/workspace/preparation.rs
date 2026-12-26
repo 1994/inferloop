@@ -4,15 +4,15 @@ use crate::buffers::buffer;
 use crate::constants::{
     DEFAULT_TILE_COLUMNS, DEFAULT_TILE_ROWS, FP8_BLOCK_COLUMNS, NVFP4_GROUP_SIZE, PREFILL_LANES,
 };
+use crate::device::vendor_fp8::{BlockGemm, Gemm};
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::{f4e2m1fnx2, f8e4m3fn};
-use crate::launch::projection_policy::vendor_dense;
-use crate::launch::vendor_fp8::{BlockGemm, Gemm};
 use crate::mlp::ProjectionWeight;
 use crate::resident::batch_projection::pool_vendor_extents;
 use crate::resident::projection_lowering::single_lane;
 use crate::resident::{ProgramWeights, prefill_projection::MlpPlan};
 use crate::strategy::LinearTiling;
+use crate::strategy::projection::vendor_dense;
 use crate::tuning::pool_dense;
 use crate::tuning::{
     fp8_gemm::{self, library_choice, probe_inputs::Scope as ProbeInputsScope, select},

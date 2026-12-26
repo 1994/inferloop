@@ -4,9 +4,9 @@
 //! runs over all packed rows at once in BF16 storage with F32 accumulation, and attention is
 //! bidirectional within each sequence (block-diagonal across the batch).
 //! Activations reuse the slots `DataflowGraph::plan_lifetimes` assigns.
+use crate::device::cublaslt::gemm_bf16_out;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::{Allocation, bf16};
-use crate::launch::cublaslt::gemm_bf16_out;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
     Bf16, Buffer, ENCODER_ATTN_BR, EncoderAttentionBuffers, EncoderAttentionChoice,

@@ -10,10 +10,10 @@ use crate::constants::AUX_KERNEL_TILE;
 use crate::constants::METADATA_FIELDS;
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::bf16;
-use crate::launch::projection_policy::{delegate_dense, fused_draft};
+use crate::strategy::projection::{delegate_dense, fused_draft};
 use crate::{
+    device::cublaslt::Support,
     device::{CudaDevice, DeviceProfile},
-    launch::cublaslt::Support,
     mlp::{Matrix, ProjectionWeight},
     strategy::LinearTiling,
 };

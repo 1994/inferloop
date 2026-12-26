@@ -4,9 +4,9 @@
 //! interpolation, bidirectional attention with 2D axial `RoPE`, spatial merging, and optional
 //! deepstack mergers through [`EncoderGraph`].
 use super::MediaEncoding;
+use crate::device::cublaslt::gemm_bf16_out;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::{Allocation, bf16};
-use crate::launch::cublaslt::gemm_bf16_out;
 use crate::resident::encoder::graph::{EncoderGraph, EncoderGraphWorkspace, VisionRopeBuffers};
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{Bf16, Buffer};

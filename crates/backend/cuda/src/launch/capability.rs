@@ -1,8 +1,7 @@
 //! What this process can launch: vendor libraries, carried kernel artifacts, and the catalog cells
 //! they admit on a device.
-use super::{cublaslt, vendor_fp8};
 use crate::device::image_preprocess::nvjpeg_probe_status;
-use crate::device::{CudaDevice, LibraryProbeStatus};
+use crate::device::{CudaDevice, LibraryProbeStatus, cublaslt, vendor_fp8};
 use crate::kernel_source::runtime::{
     combined_attention_image, cutlass_fmha_image, cutlass_fmha_sm90a_image, driver_version,
     flashinfer_fa3_sm90a_image, flashinfer_prefill_image, flashinfer_qsa_image,

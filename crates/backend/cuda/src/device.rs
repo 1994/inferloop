@@ -175,8 +175,9 @@ mod upload;
 #[cfg(feature = "cuda-tile")]
 pub(crate) use readback::queue_test_gate;
 pub(crate) use upload::PinnedUpload;
-// Exercised by its own device test today; the projection path adopts it in a following change.
-pub(crate) mod toolkit_paths;
+pub(crate) mod cublaslt;
+mod toolkit_paths;
+pub(crate) mod vendor_fp8;
 pub(crate) use readback::{ReadbackSource, Readbacks};
 pub use toolkit_paths::LibraryProbeStatus;
 

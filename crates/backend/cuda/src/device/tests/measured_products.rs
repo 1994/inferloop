@@ -1,9 +1,9 @@
 //! Products over weights larger than the L2 cache, whose algorithm warmup picks by timing.
+use crate::buffers::Matrix;
 use crate::device::CudaDevice;
 use crate::device::asynchronous::block_on;
+use crate::device::cublaslt::{Support, available};
 use crate::kernel_source::runtime::bf16;
-use crate::launch::cublaslt::{Support, available};
-use crate::mlp::Matrix;
 use std::error::Error;
 
 const ROWS: usize = 32;
