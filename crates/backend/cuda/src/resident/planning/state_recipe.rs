@@ -2,9 +2,12 @@
 //! The slot pool sizes its pages from it and admission prices from it.
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::resident::{ProgramWeights, spec_profile};
-use infer_core::Result;
+use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::QSA_RAW_RING_SLOTS;
-use infer_ir::{DataflowGraph, ModelIr, StateRecipe, StateRecipeOptions, StorageUnit, TensorSpec};
+use infer_ir::{
+    DataflowGraph, ModelIr, StateExtent, StateKind, StateMemory, StateRecipe, StateRecipeOptions,
+    StateRegionKind, StorageUnit, TensorSpec,
+};
 
 /// Stored width of a non-KV state tensor in the CUDA program.
 const fn state_width(weights: &ProgramWeights, spec: &TensorSpec) -> usize {
@@ -74,4 +77,43 @@ pub fn empty_state_recipe(model: &ModelIr) -> Result<StateRecipe> {
 /// index keys per sparse layer.
 pub fn kv_block_bytes(graph: &DataflowGraph, weights: &ProgramWeights) -> Result<u64> {
     tensor_state_recipe(graph, weights)?.kv_block_bytes()
+}
+
+/// Bytes of a sequence's fixed non-paged states: convolution, gated-delta, and sparse-index
+/// raw-key rings, with `verify` extra verification copies of every non-sparse state.
+pub fn recurrent_state_bytes(recipe: &StateRecipe, verify: usize) -> Result<u64> {
+    let verify = u64::try_from(verify).map_err(|_| Error::invalid("state verify overflow"))?;
+    recipe
+        .regions
+        .iter()
+        .filter_map(|region| match region.kind {
+            StateRegionKind::Tensor { kind, .. } if region.memory == StateMemory::DevicePrivate => {
+                Some((kind, region))
+            }
+            _ => None,
+        })
+        .try_fold(0_u64, |bytes, (kind, region)| {
+            let StateExtent::Fixed(elements) = region.extent else {
+                return Err(Error::invalid("recurrent state region is not fixed"));
+            };
+            let elements = u64::try_from(elements)
+                .map_err(|_| Error::invalid("recurrent state size overflow"))?;
+            let width = u64::try_from(region.element_bytes)
+                .map_err(|_| Error::invalid("recurrent state size overflow"))?;
+            // Verification snapshots copy every recurrent state except the sparse raw ring.
+            let copies = if kind == StateKind::SparseIndex {
+                1
+            } else {
+                verify
+                    .checked_add(1)
+                    .ok_or_else(|| Error::invalid("recurrent state size overflow"))?
+            };
+            let state_bytes = elements
+                .checked_mul(width)
+                .and_then(|n| n.checked_mul(copies))
+                .ok_or_else(|| Error::invalid("recurrent state size overflow"))?;
+            bytes
+                .checked_add(state_bytes)
+                .ok_or_else(|| Error::invalid("recurrent state size overflow"))
+        })
 }

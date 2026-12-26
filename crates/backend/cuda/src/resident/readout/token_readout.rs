@@ -34,11 +34,16 @@ pub struct TokenReadout {
     vocabulary: usize,
 }
 impl TokenReadout {
-    /// Device bytes of the greedy reduction and token pairs of `rows` lanes, at the tile with
-    /// the most partials, since tuning picks the tile later.
+    /// Device bytes of the reduction and token pairs of `rows` lanes. Tuning picks the greedy tile
+    /// later, so it counts the one with the most partials; capture falls back from the pruned
+    /// head to it, so it counts the larger of the two.
     /// # Errors
     /// Rejects invalid graphs and sizes past the byte range.
-    pub fn required_bytes(graph: &DataflowGraph, rows: usize) -> Result<u64> {
+    pub fn required_bytes(
+        graph: &DataflowGraph,
+        weights: &ProgramWeights,
+        rows: usize,
+    ) -> Result<u64> {
         let vocabulary = graph
             .logits
             .and_then(|id| graph.tensors.iter().find(|tensor| tensor.id == id))
@@ -50,8 +55,10 @@ impl TokenReadout {
             .copied()
             .min()
             .ok_or_else(|| Error::invariant("empty greedy tile catalog"))?;
+        let greedy = bytes_of::<i32>(Greedy::extents(rows, vocabulary, smallest)?)?;
+        let pruned = ExactLmHeadScratch::required_bytes(graph, weights, rows)?;
         total([
-            bytes_of::<i32>(Greedy::extents(rows, vocabulary, smallest)?),
+            Ok(greedy.max(pruned)),
             bytes_of::<i32>([elements(&[rows, TOKEN_FIELDS])?]),
         ])
     }

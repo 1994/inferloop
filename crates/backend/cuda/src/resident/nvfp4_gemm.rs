@@ -15,7 +15,7 @@ pub use quant_reuse::QuantPairPlan;
 #[cfg(test)]
 pub use quant_reuse::with_quant_reuse_disabled;
 pub(super) use quant_reuse::{QuantKind, QuantPairRole};
-pub use workspace::{MlpExtents, MlpScales, Workspace, scale_tile_bytes};
+pub use workspace::{MlpExtents, MlpScales, Workspace, required_bytes, scale_tile_bytes};
 
 /// Quantize the activations and record the matching low-precision GEMM. A sibling projection
 /// cannot reuse the activations.

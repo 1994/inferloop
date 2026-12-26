@@ -1020,10 +1020,9 @@ impl BatchBuilder<'_> {
 
     /// The one row the final prompt chunk projects onto the vocabulary, when supported.
     fn prompt_row(&self) -> Result<Option<Allocation<f32>>> {
-        if !prompt_logits::supported(self.graph, self.weights) {
-            return Ok(None);
-        }
-        self.device.runtime().zeros(self.external.len()).map(Some)
+        prompt_logits::row_elements(self.graph, self.weights)
+            .map(|elements| self.device.runtime().zeros(elements))
+            .transpose()
     }
 
     fn build32(&mut self, variants: PromptVariants) -> Result<BatchGraph> {

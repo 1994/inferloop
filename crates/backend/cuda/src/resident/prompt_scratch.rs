@@ -222,23 +222,25 @@ pub fn required_bytes(
     }))
 }
 
-/// Scratch one prompt width allocates. Only the widest owns its arena, logits row, split
-/// partials and fusion rows; narrower rungs view them, and its recurrent workspace too when both
-/// widths run the recurrence in whole chunks.
+/// Scratch one prompt width allocates. Every width projects its own row onto the vocabulary; only
+/// the widest owns its arena, split partials and fusion rows. Narrower rungs view them, and its
+/// recurrent workspace too when both widths run the recurrence in whole chunks.
 fn width_bytes(
     graph: &DataflowGraph,
     weights: &ProgramWeights,
     (width, widest): (usize, usize),
     profile: &DeviceProfile,
 ) -> Result<u64> {
+    let row = bytes_of::<f32>(prompt_logits::row_elements(graph, weights));
     if width != widest && ordered_width(width) && ordered_width(widest) {
-        return Ok(0);
+        return row;
     }
     let recurrent = recurrent_prefill::required_bytes(graph, weights, width);
     if width != widest {
-        return recurrent;
+        return total([row, recurrent]);
     }
     total([
+        row,
         recurrent,
         bytes_of::<u8>([prompt_logits::required_bytes(graph, weights, width)?]),
         Ok(fusion_batch::required_bytes(weights, width, profile)),

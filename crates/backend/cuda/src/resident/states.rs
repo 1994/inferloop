@@ -4,7 +4,9 @@ use super::shaped::StateTensor;
 use crate::RecurrentProfile;
 use crate::constants::{CONV_KERNEL_SIZE, CONV_STATE_TENSORS, KV_BLOCK_TOKENS};
 use crate::device::CudaDevice;
-use crate::resident::narrow_kv::NarrowCaches;
+use crate::kernel_source::runtime::bf16;
+use crate::resident::extent::{bytes_of, elements, total};
+use crate::resident::narrow_kv::{self, NarrowCaches};
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::QSA_RAW_RING_SLOTS;
 use infer_ir::{DataflowGraph, StateKind, TensorOp, TensorSpec, TensorStorage};
@@ -208,39 +210,79 @@ pub fn sparse_index_states(graph: &DataflowGraph) -> BTreeMap<TensorId, usize> {
         .collect()
 }
 
+/// Axes of a sparse-index key pool.
+const POOL_RANK: usize = 3;
+
+/// `[1, blocks, idx_dim]` of every sparse-index key pool over `pages` KV pages.
+fn sparse_pool_shapes(
+    graph: &DataflowGraph,
+    pages: usize,
+) -> Result<Vec<(TensorId, [usize; POOL_RANK])>> {
+    let sparse = graph.tensors.iter().filter(|spec| {
+        matches!(
+            spec.storage,
+            TensorStorage::State {
+                kind: StateKind::SparseIndex,
+                ..
+            }
+        )
+    });
+    sparse
+        .map(|spec| match *spec.shape.as_slice() {
+            [compress, idx_dim]
+                if compress > 0 && KV_BLOCK_TOKENS.is_multiple_of(compress) && idx_dim > 0 =>
+            {
+                let blocks = elements(&[pages, KV_BLOCK_TOKENS / compress])?;
+                Ok((spec.id, [1, blocks, idx_dim]))
+            }
+            _ => Err(Error::invalid("sparse-index state geometry")),
+        })
+        .collect()
+}
+
 /// Allocate shared paged sparse-index key pools `[1, kv_pages * blocks_per_page, idx_dim]` (BF16).
 pub(in crate::resident) fn allocate_sparse_pools(
     device: &CudaDevice,
     graph: &DataflowGraph,
     kv_pages: usize,
 ) -> Result<BTreeMap<TensorId, StateTensor>> {
-    let mut pools = BTreeMap::new();
-    for spec in &graph.tensors {
-        let TensorStorage::State {
-            kind: StateKind::SparseIndex,
-            ..
-        } = spec.storage
-        else {
-            continue;
-        };
-        if spec.shape.len() != 2
-            || spec.shape[0] == 0
-            || !KV_BLOCK_TOKENS.is_multiple_of(spec.shape[0])
-            || spec.shape[1] == 0
-        {
-            return Err(Error::invalid("sparse-index state geometry"));
-        }
-        let blocks = kv_pages
-            .checked_mul(KV_BLOCK_TOKENS / spec.shape[0])
-            .ok_or_else(|| Error::invalid("shared sparse-index pool overflow"))?;
-        let pool = StateTensor::zeros(
-            device,
-            vec![1, blocks, spec.shape[1]],
-            RecurrentProfile::Bf16,
-        )?;
-        pools.insert(spec.id, pool);
+    sparse_pool_shapes(graph, kv_pages)?
+        .into_iter()
+        .map(|(id, shape)| {
+            let pool = StateTensor::zeros(device, shape.to_vec(), RecurrentProfile::Bf16)?;
+            Ok((id, pool))
+        })
+        .collect()
+}
+
+/// Device bytes of the sparse-index key pools over `positions` KV positions.
+/// # Errors
+/// Rejects an invalid pool geometry and overflow.
+pub fn sparse_pool_bytes(graph: &DataflowGraph, positions: usize) -> Result<u64> {
+    let pools = sparse_pool_shapes(graph, positions.div_ceil(KV_BLOCK_TOKENS))?;
+    total(
+        pools
+            .iter()
+            .map(|(_, shape)| bytes_of::<bf16>([elements(shape)?])),
+    )
+}
+
+/// Device bytes of the paged storage a pool shares with its prompt worker over `positions` KV
+/// positions: scaled KV and sparse-index keys. A program without scaled KV pages nothing.
+/// # Errors
+/// Rejects an invalid state geometry and overflow.
+pub fn paged_bytes(
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+    positions: usize,
+) -> Result<u64> {
+    if weights.kv_scales.is_empty() {
+        return Ok(0);
     }
-    Ok(pools)
+    total([
+        narrow_kv::required_bytes(graph, positions, (&weights.kv_scales, weights.kv_element)),
+        sparse_pool_bytes(graph, positions),
+    ])
 }
 
 /// Shared paged KV caches and sparse-index key pools viewed by a slot pool's prompt worker.

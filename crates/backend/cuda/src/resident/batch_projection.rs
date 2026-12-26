@@ -1,6 +1,7 @@
 use super::ActivationDtype;
 use super::ProgramWeights;
 use super::arena::SlotMemory;
+use super::extent::{bytes_of, elements};
 use super::nvfp4_gemm;
 use super::pool_gemv;
 use super::projection_lowering::Lowering;
@@ -49,52 +50,68 @@ pub(super) struct Workspace {
     buffers: BTreeMap<(usize, usize), (Allocation<f32>, Allocation<f32>)>,
 }
 
-pub(super) fn allocate(
-    device: &CudaDevice,
-    graph: &DataflowGraph,
-    width: usize,
-) -> Result<Workspace> {
-    let mut buffers = Workspace {
+/// Elements of one packed input and output pair per projection geometry, by the nodes sharing it.
+struct Extents {
+    nodes: BTreeMap<OpId, (usize, usize)>,
+    pairs: BTreeMap<(usize, usize), [usize; 2]>,
+}
+
+fn extents(graph: &DataflowGraph, width: usize) -> Result<Extents> {
+    let mut extents = Extents {
         nodes: BTreeMap::new(),
-        buffers: BTreeMap::new(),
+        pairs: BTreeMap::new(),
     };
     if width < 2 {
-        return Ok(buffers);
+        return Ok(extents);
     }
     let sizes: BTreeMap<_, _> = graph
         .tensors
         .iter()
         .map(|t| Ok((t.id, t.elements()?)))
         .collect::<Result<_>>()?;
-    let mut bytes = 0usize;
-    for node in &graph.nodes {
-        if node.op != TensorOp::Linear {
-            continue;
-        }
-        let columns = sizes[&node.inputs[0]];
-        let rows = sizes[&node.outputs[0]];
-        let key = (rows, columns);
-        buffers.nodes.insert(node.id, key);
-        if buffers.buffers.contains_key(&key) {
-            continue;
-        }
-        bytes = rows
-            .checked_add(columns)
-            .and_then(|n| n.checked_mul(width * F32_BYTES))
-            .and_then(|n| bytes.checked_add(n))
-            .ok_or_else(|| Error::invalid("batched projection workspace overflow"))?;
-        if u64::try_from(bytes).map_err(error)? > device.profile()?.arena_budget_bytes() {
-            return Err(Error::invalid("batched projection workspace budget"));
-        }
-        buffers.buffers.insert(
-            key,
-            (
-                device.runtime().zeros(width * columns)?,
-                device.runtime().zeros(width * rows)?,
-            ),
+    let size = |id| {
+        sizes
+            .get(id)
+            .copied()
+            .ok_or_else(|| Error::invariant("batched projection tensor"))
+    };
+    for node in graph
+        .nodes
+        .iter()
+        .filter(|node| node.op == TensorOp::Linear)
+    {
+        let (rows, columns) = (size(&node.outputs[0])?, size(&node.inputs[0])?);
+        extents.nodes.insert(node.id, (rows, columns));
+        extents.pairs.insert(
+            (rows, columns),
+            [elements(&[width, columns])?, elements(&[width, rows])?],
         );
     }
-    Ok(buffers)
+    Ok(extents)
+}
+
+/// Device bytes of [`allocate`].
+/// # Errors
+/// Rejects invalid graphs and sizes past the byte range.
+pub fn required_bytes(graph: &DataflowGraph, width: usize) -> Result<u64> {
+    bytes_of::<f32>(extents(graph, width)?.pairs.into_values().flatten())
+}
+
+pub(super) fn allocate(
+    device: &CudaDevice,
+    graph: &DataflowGraph,
+    width: usize,
+) -> Result<Workspace> {
+    if required_bytes(graph, width)? > device.profile()?.arena_budget_bytes() {
+        return Err(Error::invalid("batched projection workspace budget"));
+    }
+    let Extents { nodes, pairs } = extents(graph, width)?;
+    let runtime = device.runtime();
+    let buffers = pairs
+        .into_iter()
+        .map(|(key, [input, output])| Ok((key, (runtime.zeros(input)?, runtime.zeros(output)?))))
+        .collect::<Result<_>>()?;
+    Ok(Workspace { nodes, buffers })
 }
 
 pub(super) fn record(

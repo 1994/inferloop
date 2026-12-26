@@ -2,6 +2,7 @@
 mod preparation;
 mod vendor_fp4;
 use crate::device::device_error;
+pub use preparation::required_bytes;
 pub use vendor_fp4::{MlpExtents, MlpScales, scale_tile_bytes};
 
 use super::quant_reuse::{CaptureQuantReuse, QuantKey, QuantKind, QuantPairRole};
