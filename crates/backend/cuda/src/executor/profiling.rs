@@ -1,8 +1,8 @@
 //! Opt-in execution wall-time evidence; async phases include suspension and device waits.
 //! No token contents are recorded. These durations are not thread CPU time.
 use super::CudaExecutor;
-use crate::device::CudaDevice;
 use crate::device::device_timer::DeviceTimer;
+use crate::device::{ColdPath, CudaDevice};
 use crate::loading::PooledServingQuote;
 use infer_core::StateId;
 use infer_ir::{ExecutionInput, ExecutionTask, IdleCause, TimedPhase, TimedSegment};
@@ -389,8 +389,10 @@ pub(super) fn memory(
     let Some(path) = path else {
         return;
     };
-    let (Ok((free, total)), Ok(reusable)) = (device.memory_info(), device.pool_reclaimable_bytes())
-    else {
+    let (Ok((free, total)), Ok(reusable)) = (
+        device.memory_info(ColdPath::diagnostics()),
+        device.pool_reclaimable_bytes(),
+    ) else {
         return;
     };
     let allocatable = free.saturating_add(reusable).min(total);

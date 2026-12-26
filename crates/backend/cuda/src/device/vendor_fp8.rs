@@ -2,8 +2,8 @@
 //! Scalar matrix scales stay one; the exact per-token/per-channel factors are applied afterwards.
 //! Descriptors and workspace-bounded algorithms are warmed before graph capture. Native kernels
 //! remain the fallback for an absent library, unsupported shape or failed exact tuning gate.
-use super::CudaDevice;
 use super::toolkit_paths::{LibraryProbeStatus, open_toolkit_library};
+use super::{ColdPath, CudaDevice};
 use crate::device::device_error;
 use crate::kernel_source::runtime::Allocation;
 use infer_core::Error;
@@ -912,7 +912,7 @@ impl Support {
             return Ok(false);
         };
         self.device
-            .reclaim_barrier()
+            .reclaim_barrier(ColdPath::tuning())
             .map_err(|e| error(e.to_string()))?;
         for pointer in gemm.pointers() {
             same_context(&context, pointer)?;
@@ -948,7 +948,7 @@ impl Support {
         let workspace = self.ensure_workspace(prepared.workspace)?;
         launch(&context, &prepared, gemm.pointers(), None, workspace)?;
         self.device
-            .reclaim_barrier()
+            .reclaim_barrier(ColdPath::tuning())
             .map_err(|e| error(e.to_string()))?;
         self.algorithms.insert((shape, config), Arc::new(prepared));
         Ok(true)
@@ -992,7 +992,7 @@ impl Support {
         // cuda.h cuMemAllocAsync: the pointer is returned immediately, but allocation must
         // complete before host metadata queries. This occurs only in pre-capture preparation.
         self.device
-            .reclaim_barrier()
+            .reclaim_barrier(ColdPath::tuning())
             .map_err(|e| error(e.to_string()))?;
         for pointer in gemm.pointers() {
             same_context(&context, pointer)?;
@@ -1025,7 +1025,7 @@ impl Support {
             let workspace = self.ensure_workspace(prepared.workspace)?;
             if launch(&context, &prepared, gemm.pointers(), None, workspace).is_ok() {
                 self.device
-                    .reclaim_barrier()
+                    .reclaim_barrier(ColdPath::tuning())
                     .map_err(|e| error(e.to_string()))?;
                 self.algorithms.insert((shape, config), Arc::new(prepared));
                 accepted.push(config);

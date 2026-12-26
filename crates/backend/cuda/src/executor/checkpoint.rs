@@ -4,6 +4,7 @@ use super::prefix_state::{
 };
 use super::{CudaExecutor, Sequence};
 use crate::constants::MTP_KV_OFFSET;
+use crate::device::ColdPath;
 use crate::device::asynchronous::block_on;
 use infer_core::{Error, ErrorCode, Result, SessionId, StateId};
 use infer_executor::check_checkpoint_size;
@@ -474,7 +475,7 @@ impl CudaExecutor {
                             "a sequence of a failed restore was not released");
                     }
                 }
-                let _ = self.loaded.device().drain();
+                let _ = self.loaded.device().drain(ColdPath::checkpoint());
                 if error.code == ErrorCode::Backend {
                     self.fatal = Some(error.clone());
                 }

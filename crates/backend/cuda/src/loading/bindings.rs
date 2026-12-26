@@ -12,6 +12,7 @@ use crate::constants::E2M1_MAX;
 use crate::constants::FUSED_VERIFY_LANES;
 use crate::constants::GIB;
 use crate::constants::MAX_PREFILL_LANES;
+use crate::device::ColdPath;
 use crate::device::DeviceProfile;
 use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::mlp::ProjectionWeight;
@@ -44,7 +45,7 @@ pub(super) fn load(
     options: &LoadOptions,
     padding: &HeadPadding,
 ) -> Result<(ProgramWeights, Option<Draft>, TuningReport)> {
-    let free_before = device.allocatable_memory_bytes()?;
+    let free_before = device.allocatable_memory_bytes(ColdPath::loading())?;
     let path = options.tuning_table.clone();
     let mut tuning = TuningReport::default();
     let table = match resolve_table(path.as_deref()) {
@@ -114,7 +115,7 @@ pub(super) fn load(
     );
     let draft = if options.mtp_depth > 0 {
         let draft_phase = phase::Phase::start("draft", "binding the MTP draft head");
-        let free = device.allocatable_memory_bytes()?;
+        let free = device.allocatable_memory_bytes(ColdPath::loading())?;
         let left = effective_vram_budget(
             options.memory_budget,
             free_before.saturating_sub(free),

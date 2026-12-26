@@ -4,7 +4,7 @@ use crate::RecurrentProfile;
 use crate::device::ReadbackSource;
 use crate::device::asynchronous::block_on;
 use crate::device::cublaslt::Support;
-use crate::device::{PinnedUpload, Readbacks};
+use crate::device::{ColdPath, PinnedUpload, Readbacks};
 use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::runtime::Graph;
 use crate::tuning::gated_norm::prepare;
@@ -2275,7 +2275,7 @@ fn allocate_states_with_shared(
     let plan = state_shapes(graph, capacity, weights)?;
     let mut total = 0u64;
     let budget = device
-        .allocatable_memory_bytes()?
+        .allocatable_memory_bytes(ColdPath::legacy_step_boundary())?
         .saturating_sub(device.profile()?.device_headroom_bytes());
     for (id, tensors) in &plan {
         let shared = shared_sparse.is_some_and(|map| map.contains_key(id));

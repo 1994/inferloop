@@ -15,7 +15,7 @@ use crate::constants::MIB;
 use crate::constants::MTP_KV_OFFSET;
 use crate::constants::PREFILL_LANES;
 use crate::constants::WIDER_PREFILL_LANES;
-use crate::device::CudaDevice;
+use crate::device::{ColdPath, CudaDevice};
 use crate::kernel_source::runtime::Allocation;
 use crate::loading::{LoadedModel, LoadedTower, PooledServingQuote};
 use crate::resident::BatchReadout;
@@ -62,7 +62,9 @@ fn prefix_pressure_floor_for(
     let Some(limit) = loaded.memory_budget() else {
         return Ok(headroom_floor);
     };
-    let (_, total) = loaded.device().memory_info()?;
+    let (_, total) = loaded
+        .device()
+        .memory_info(ColdPath::legacy_step_boundary())?;
     let headroom = loaded.profile().device_headroom_bytes();
     let budget_reserve = total.saturating_sub(limit).saturating_sub(headroom);
     Ok(headroom_floor.max(budget_reserve.saturating_add(scratch)))
@@ -186,7 +188,11 @@ pub(super) fn export_draft_ring(
     match (&state.draft, draft_model) {
         (Some(draft), Some(engine)) if draft.ring_covers(covered, engine.ring_capacity()) => engine
             .export_ring(device, &draft.cursor)
-            .and_then(|exported| device.drain().map(|()| exported))
+            .and_then(|exported| {
+                device
+                    .drain(ColdPath::legacy_step_boundary())
+                    .map(|()| exported)
+            })
             .map_or(DraftRingExport::Skip, DraftRingExport::Captured),
         (Some(_), _) => DraftRingExport::Skip,
         (None, _) => DraftRingExport::None,
@@ -329,7 +335,7 @@ pub(super) fn slot_prefix(
         };
         Ok(Some(cached((state, covered), target, draft, ring)))
     })();
-    device.drain()?;
+    device.drain(ColdPath::legacy_step_boundary())?;
     Ok(built.ok().flatten())
 }
 
@@ -561,8 +567,9 @@ impl CudaExecutor {
             return Ok(());
         };
         let device = self.loaded.device();
-        let (_, total) = device.memory_info()?;
-        let used = total.saturating_sub(device.allocatable_memory_bytes()?);
+        let (_, total) = device.memory_info(ColdPath::legacy_step_boundary())?;
+        let used = total
+            .saturating_sub(device.allocatable_memory_bytes(ColdPath::legacy_step_boundary())?);
         let scratch = self
             .loaded
             .pending_prompt_scratch_bytes(self.slots.is_none())?;
@@ -584,19 +591,30 @@ impl CudaExecutor {
         let Some(limit) = self.loaded.memory_budget() else {
             return Ok(());
         };
-        let (free, total) = self.loaded.device().memory_info()?;
+        let (free, total) = self
+            .loaded
+            .device()
+            .memory_info(ColdPath::legacy_step_boundary())?;
         if total.saturating_sub(free) <= limit {
             return Ok(());
         }
         self.prefix.prune_orphaned_paged(self.slots.as_ref());
         loop {
-            let (free, total) = self.loaded.device().memory_info()?;
+            let (free, total) = self
+                .loaded
+                .device()
+                .memory_info(ColdPath::legacy_step_boundary())?;
             if total.saturating_sub(free) <= limit {
                 return Ok(());
             }
             if self.loaded.device().pool_reclaimable_bytes()? > 0 {
-                self.loaded.device().reclaim_barrier()?;
-                let (free, total) = self.loaded.device().memory_info()?;
+                self.loaded
+                    .device()
+                    .reclaim_barrier(ColdPath::legacy_step_boundary())?;
+                let (free, total) = self
+                    .loaded
+                    .device()
+                    .memory_info(ColdPath::legacy_step_boundary())?;
                 if total.saturating_sub(free) <= limit {
                     return Ok(());
                 }
@@ -676,11 +694,11 @@ impl CudaExecutor {
                 break;
             }
             if self.prefix.bytes() == 0 || !self.prefix.evict_hot_under_pressure() {
-                device.keep_driver_memory(headroom)?;
+                device.keep_driver_memory(headroom, ColdPath::legacy_step_boundary())?;
                 return Ok(false);
             }
         }
-        device.keep_driver_memory(headroom)?;
+        device.keep_driver_memory(headroom, ColdPath::legacy_step_boundary())?;
         Ok(true)
     }
 
@@ -828,7 +846,12 @@ impl CudaExecutor {
                 state.program.discard_verification();
             }
         }
-        if self.loaded.device().reclaim_barrier().is_err() {
+        if self
+            .loaded
+            .device()
+            .reclaim_barrier(ColdPath::legacy_step_boundary())
+            .is_err()
+        {
             self.slots_disabled = true;
             self.clear_unbound_pool();
             tracing::warn!(
@@ -974,7 +997,11 @@ impl CudaExecutor {
             Err(error) => error.to_string(),
         });
         self.clear_unbound_pool();
-        if let Err(error) = self.loaded.device().reclaim_barrier() {
+        if let Err(error) = self
+            .loaded
+            .device()
+            .reclaim_barrier(ColdPath::legacy_step_boundary())
+        {
             let message = error.to_string();
             profiling::capture_outcome(
                 self.profile_output(),
@@ -1266,7 +1293,10 @@ impl CudaExecutor {
         let bursts = capture_bursts(&self.loaded, capacity, &mut programs, worker, &rungs);
         worker.bursts = bursts;
         // An estimate can miss capture overhead; the serving pool must not pay for that.
-        let free = self.loaded.device().allocatable_memory_bytes();
+        let free = self
+            .loaded
+            .device()
+            .allocatable_memory_bytes(ColdPath::legacy_step_boundary());
         if free.is_ok_and(|free| baseline.saturating_sub(free) > envelope) {
             tracing::info!(target: "infer::executor", envelope,
                 "multi-sequence prompt graphs exceeded the envelope; prompts replay on the worker");
@@ -1493,7 +1523,11 @@ impl CudaExecutor {
                 || self
                     .prefix
                     .evict_hot(self.loaded.device(), self.slots.as_mut()))
-            && self.loaded.device().reclaim_barrier().is_ok()
+            && self
+                .loaded
+                .device()
+                .reclaim_barrier(ColdPath::legacy_step_boundary())
+                .is_ok()
     }
 
     /// One consecutive run of eligible decode tasks: batched through the slot pool when

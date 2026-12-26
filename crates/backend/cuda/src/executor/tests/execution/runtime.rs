@@ -1,6 +1,7 @@
 use super::super::super::execution::{
     SlotPool, candidate_pool_capacity, pool_retry_budget, pooled_envelope,
 };
+use crate::device::ColdPath;
 use crate::executor::{CachedMedia, CudaBackend, CudaExecutor};
 use crate::kernel_source::runtime::Allocation;
 use crate::resident::LaneReadout;
@@ -102,7 +103,9 @@ fn lazy_pool_retries_after_a_live_private_reservation_is_released() -> Result<()
         },
     )?;
     assert!(loaded.model().max_sequence >= 32768);
-    let budget = loaded.device().allocatable_memory_bytes()?;
+    let budget = loaded
+        .device()
+        .allocatable_memory_bytes(ColdPath::for_test())?;
     // Start without a pool, then admit one long and two short private programs. The long one
     // reads its full history, so no pool serves it and it is not a solo the others wait for.
     let mut backend = CudaExecutor::new(loaded, budget, 1)?;
@@ -337,7 +340,9 @@ fn media_position_fixture(
             ..LoadOptions::with_machine_table()
         },
     )?;
-    let budget = loaded.device().allocatable_memory_bytes()?;
+    let budget = loaded
+        .device()
+        .allocatable_memory_bytes(ColdPath::for_test())?;
     let mut executor = if mtp_depth == 0 {
         CudaExecutor::new(loaded, budget, 3)?
     } else {
@@ -548,7 +553,9 @@ fn home_compaction_swaps_programs_and_keeps_positions() -> Result<(), Box<dyn Er
             ..LoadOptions::with_machine_table()
         },
     )?;
-    let budget = loaded.device().allocatable_memory_bytes()?;
+    let budget = loaded
+        .device()
+        .allocatable_memory_bytes(ColdPath::for_test())?;
     let mut executor = CudaExecutor::new(loaded, budget, 3)?;
     assert!(
         executor.slots.is_some(),
@@ -682,7 +689,9 @@ fn load_omni_audio_engine(
     )?;
     let imported = loaded.imported().clone();
     let model = loaded.model().clone();
-    let budget = loaded.device().allocatable_memory_bytes()?;
+    let budget = loaded
+        .device()
+        .allocatable_memory_bytes(ColdPath::for_test())?;
     let backend = CudaBackend::new(loaded, budget, 2)?;
     let mut registry = KernelRegistry::default();
     registry.register(&CudaKernels)?;

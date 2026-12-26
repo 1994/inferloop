@@ -10,8 +10,8 @@
 //! selected token matches full BF16 greedy selection bit-for-bit including lowest-ID tie-breaking
 //! and non-finite rejection.
 use crate::buffers::buffer;
-use crate::device::CudaDevice;
 use crate::device::asynchronous::block_on;
+use crate::device::{ColdPath, CudaDevice};
 use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::resident::ProgramWeights;
 use crate::resident::capture::error;
@@ -89,7 +89,7 @@ impl ExactLmHeadIndex {
         let needed = (vocab as u64)
             .saturating_mul(columns as u64)
             .saturating_add((vocab as u64).saturating_mul(2 * F32_BYTES));
-        let allocatable = device.allocatable_memory_bytes()?;
+        let allocatable = device.allocatable_memory_bytes(ColdPath::loading())?;
         if allocatable < needed.saturating_add(MIN_HEADROOM_AFTER_INDEX_BYTES) {
             tracing::info!(
                 target: "infer::load",

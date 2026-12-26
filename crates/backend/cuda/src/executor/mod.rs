@@ -14,6 +14,7 @@ mod hosted_embedding;
 mod owner;
 mod ragged;
 mod submission;
+use crate::device::ColdPath;
 use crate::device::device_timer::DeviceTimer;
 use crate::device::step_clock::StepClock;
 use crate::kernel_source::runtime::Allocation;
@@ -555,7 +556,7 @@ impl Drop for CudaExecutor {
     )]
     fn drop(&mut self) {
         // A draft started after the last step may still run.
-        if let Err(error) = self.loaded.device().drain() {
+        if let Err(error) = self.loaded.device().drain(ColdPath::shutdown()) {
             tracing::error!(target: "infer::cuda", %error, "retaining CUDA flight storage after failed drop drain");
             // Graphs can retain non-owning row aliases. Keep their physical pools,
             // homes and sequence programs together if the driver cannot fence them.

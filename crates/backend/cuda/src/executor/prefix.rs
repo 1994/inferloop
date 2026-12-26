@@ -9,7 +9,11 @@ use super::{
 use crate::device::host_memory::{available_bytes, pinned_ahead};
 use crate::kernel_source::runtime::HostShelf;
 use crate::loading::LoadedModel;
-use crate::{constants::MTP_KV_OFFSET, device::CudaDevice, resident::slot_batch::SlotPool};
+use crate::{
+    constants::MTP_KV_OFFSET,
+    device::{ColdPath, CudaDevice},
+    resident::slot_batch::SlotPool,
+};
 use infer_core::{Error, ErrorCode, Result, SessionId};
 use infer_gpu_api::Device;
 use infer_state::cache::{
@@ -128,12 +132,15 @@ impl HostDemoter<'_> {
         let bytes = pool.gathered_bytes(tokens);
         let headroom = self.device.profile()?.device_headroom_bytes();
         if bytes.saturating_add(unpaged) > self.limit
-            || self.device.allocatable_memory_bytes()? < headroom.saturating_add(bytes)
+            || self
+                .device
+                .allocatable_memory_bytes(ColdPath::legacy_step_boundary())?
+                < headroom.saturating_add(bytes)
         {
             return Ok(false);
         }
         if let Some(limit) = self.memory_budget {
-            let (free, total) = self.device.memory_info()?;
+            let (free, total) = self.device.memory_info(ColdPath::legacy_step_boundary())?;
             if total.saturating_sub(free).saturating_add(bytes) > limit {
                 return Ok(false);
             }
@@ -174,7 +181,7 @@ fn on_demote_capacity(device: &CudaDevice, tokens: usize, error: &Error) -> Resu
         tokens,
         "host prefix demotion skipped due to device memory pressure; dropping evicted GPU prefix"
     );
-    match device.reclaim_barrier() {
+    match device.reclaim_barrier(ColdPath::legacy_step_boundary()) {
         Ok(()) => Ok(()),
         Err(barrier) if classify_best_effort_prefix_error(&barrier) => Ok(()),
         Err(barrier) => Err(barrier),
@@ -556,7 +563,11 @@ impl Restore<'_> {
     /// # Errors
     /// A capacity error, with [`Self::refusal`] set, when it cannot; or the device's failure.
     fn spare(&mut self, bytes: u64) -> Result<()> {
-        if self.device.allocatable_memory_bytes()? >= self.reserved.saturating_add(bytes) {
+        if self
+            .device
+            .allocatable_memory_bytes(ColdPath::legacy_step_boundary())?
+            >= self.reserved.saturating_add(bytes)
+        {
             return Ok(());
         }
         self.refusal = Some(Refusal::Memory(bytes));
@@ -664,7 +675,7 @@ impl PrefixReuse<Snapshot> for Restore<'_> {
         if let Err(error) = restored {
             self.sequence.poisoned = true;
             // Even a validation error after an earlier copy must settle source/destination reads.
-            self.device.drain()?;
+            self.device.drain(ColdPath::legacy_step_boundary())?;
             return Err(error);
         }
         self.sequence.history.clear();

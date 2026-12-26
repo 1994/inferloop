@@ -3,6 +3,7 @@ use super::execution::{
 };
 use super::{CudaExecutor, Sequence};
 use crate::constants::MTP_KV_OFFSET;
+use crate::device::ColdPath;
 use crate::device::asynchronous::block_on;
 use crate::loading::LoadedModel;
 use crate::resident::DeviceProgram;
@@ -68,7 +69,9 @@ impl CudaExecutor {
     /// # Errors
     /// Returns the driver's failure to report it.
     pub(super) fn allocatable(&self) -> Result<u64> {
-        self.loaded.device().allocatable_memory_bytes()
+        self.loaded
+            .device()
+            .allocatable_memory_bytes(ColdPath::legacy_step_boundary())
     }
     /// Prefill width the state's captured program will use.
     ///
@@ -306,7 +309,11 @@ impl CudaExecutor {
                     // Release the target program's VRAM before the reclaim barrier so an OOM
                     // during draft allocation frees it immediately.
                     drop(program);
-                    if let Err(drain_error) = self.loaded.device().reclaim_barrier() {
+                    if let Err(drain_error) = self
+                        .loaded
+                        .device()
+                        .reclaim_barrier(ColdPath::legacy_step_boundary())
+                    {
                         self.fatal = Some(drain_error);
                     }
                     return Err(error);
@@ -345,7 +352,10 @@ impl CudaExecutor {
 
     fn allocate_with_barrier<T>(&mut self, result: Result<T>) -> Result<T> {
         if result.is_err()
-            && let Err(drain_error) = self.loaded.device().reclaim_barrier()
+            && let Err(drain_error) = self
+                .loaded
+                .device()
+                .reclaim_barrier(ColdPath::legacy_step_boundary())
         {
             self.fatal = Some(drain_error);
         }
@@ -421,7 +431,7 @@ impl CudaExecutor {
                 engine.release(&draft.cursor);
             }
             self.pool.retain(state);
-            if let Err(drain_error) = self.loaded.device().drain() {
+            if let Err(drain_error) = self.loaded.device().drain(ColdPath::legacy_step_boundary()) {
                 self.fatal = Some(drain_error);
             }
             return Err(error);
@@ -644,7 +654,9 @@ impl CudaExecutor {
                 .ok_or_else(|| Error::invalid("unknown CUDA state"))?;
             return Ok(());
         }
-        self.loaded.device().drain()?;
+        self.loaded
+            .device()
+            .drain(ColdPath::legacy_step_boundary())?;
         let state = self
             .states
             .get(&id)
@@ -908,7 +920,7 @@ pub(super) fn physical_available(loaded: &LoadedModel) -> Result<u64> {
 pub(super) fn physical_after_release(loaded: &LoadedModel, released: u64) -> Result<u64> {
     Ok(loaded
         .device()
-        .allocatable_memory_bytes()?
+        .allocatable_memory_bytes(ColdPath::legacy_step_boundary())?
         .saturating_add(released)
         .saturating_sub(loaded.profile().device_headroom_bytes()))
 }

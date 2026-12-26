@@ -1,4 +1,5 @@
 use super::super::device_timer::*;
+use crate::device::ColdPath;
 use crate::device::CudaDevice;
 use infer_core::{Error, Result};
 use infer_ir::DeviceTimingConfig;
@@ -110,7 +111,7 @@ fn sampled_steps_cover_nested_phases_and_unsampled_steps_record_nothing() -> Res
         timer.exit(&device)?;
         timer.exit(&device)?;
         timer.end_step(&device)?;
-        device.synchronize()?;
+        device.synchronize(ColdPath::for_test())?;
         let sample = timer.sample()?;
         if step == 1 {
             assert!(sample.is_none());

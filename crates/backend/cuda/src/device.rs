@@ -178,6 +178,8 @@ fn resident_states(total_memory_bytes: u64) -> usize {
         .clamp(MIN_RESIDENT_STATES, MAX_RESIDENT_STATES)
 }
 pub(crate) mod asynchronous;
+mod cold_path;
+pub use cold_path::ColdPath;
 pub(crate) mod image_preprocess;
 pub use image_preprocess::{ImageBatch, Processor as CudaImageProcessor};
 pub(crate) mod device_timer;
@@ -469,7 +471,7 @@ impl CudaDevice {
         &self,
         buffer: Buffer<'_, T::Marker>,
     ) -> Result<Vec<T>> {
-        self.reclaim_barrier()?;
+        self.reclaim_barrier(ColdPath::for_test())?;
         self.runtime.read_buffer(buffer)
     }
 }
@@ -566,7 +568,7 @@ impl CudaDevice {
             )
             .name(),
             multiprocessors: self.attribute(Attribute::Multiprocessors)?,
-            total_memory_bytes: self.memory_info()?.1,
+            total_memory_bytes: self.memory_info(ColdPath::loading())?.1,
             memory_clock_khz: self.attribute(Attribute::MemoryClockKhz)?,
             memory_bus_width_bits: self.attribute(Attribute::MemoryBusWidthBits)?,
             l2_cache_bytes: self.attribute(Attribute::L2CacheBytes)?,
@@ -625,7 +627,7 @@ impl CudaDevice {
 
     /// # Errors
     /// Returns a driver error if available device memory cannot be queried.
-    pub fn memory_info(&self) -> Result<(u64, u64)> {
+    pub fn memory_info(&self, _cold: ColdPath) -> Result<(u64, u64)> {
         self.runtime.memory_info()
     }
 
@@ -634,8 +636,8 @@ impl CudaDevice {
     /// Live allocations remain charged; other CUDA contexts' pools are never counted.
     /// # Errors
     /// Returns a driver error if memory or allocation-pool accounting cannot be queried.
-    pub fn allocatable_memory_bytes(&self) -> Result<u64> {
-        let (free, total) = self.memory_info()?;
+    pub fn allocatable_memory_bytes(&self, cold: ColdPath) -> Result<u64> {
+        let (free, total) = self.memory_info(cold)?;
         Ok(free
             .saturating_add(self.pool_reclaimable_bytes()?)
             .min(total))
@@ -657,7 +659,7 @@ impl CudaDevice {
     ///
     /// # Errors
     /// Returns a driver error when the device context cannot be bound or synchronized.
-    pub(crate) fn reclaim_barrier(&self) -> Result<()> {
+    pub(crate) fn reclaim_barrier(&self, _cold: ColdPath) -> Result<()> {
         self.runtime.bind_to_thread()?;
         self.runtime.release_unused()
     }
@@ -668,16 +670,16 @@ impl CudaDevice {
     /// first launch. Waits for the device only when it returns memory.
     /// # Errors
     /// Returns a failed memory query or synchronization.
-    pub(crate) fn keep_driver_memory(&self, headroom: u64) -> Result<()> {
-        if self.memory_info()?.0 >= headroom / 2 {
+    pub(crate) fn keep_driver_memory(&self, headroom: u64, cold: ColdPath) -> Result<()> {
+        if self.memory_info(cold)?.0 >= headroom / 2 {
             return Ok(());
         }
         // Sources of copies still in flight only count as unused once those are retired.
-        self.drain()?;
+        self.drain(cold)?;
         if self.pool_reclaimable_bytes()? == 0 {
             return Ok(());
         }
-        self.reclaim_barrier()
+        self.reclaim_barrier(cold)
     }
 
     /// Waits until all work queued on the device has completed.
@@ -687,11 +689,19 @@ impl CudaDevice {
     ///
     /// # Errors
     /// Returns a driver error when the device context cannot be bound or synchronized.
-    pub fn synchronize(&self) -> Result<()> {
-        self.reclaim_barrier()
+    pub fn synchronize(&self, cold: ColdPath) -> Result<()> {
+        self.reclaim_barrier(cold)
     }
 
-    pub(crate) fn drain(&self) -> Result<()> {
+    /// Wait for this device's stream to finish without releasing unused pool blocks.
+    ///
+    /// # Errors
+    /// Returns a driver error when stream synchronization fails.
+    pub(crate) fn sync_stream(&self, _cold: ColdPath) -> Result<()> {
+        self.runtime.synchronize().map_err(device_error)
+    }
+
+    pub(crate) fn drain(&self, _cold: ColdPath) -> Result<()> {
         self.runtime.drain_stream()?;
         self.runtime.reap()
     }

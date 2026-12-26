@@ -1017,6 +1017,134 @@ def check_no_checked_in_gpu_binaries():
     print("Binaries: no checked-in .ptx, .cubin, .fatbin, or .so under crates/")
 
 
+COLD_PATH_ROOT = "crates/backend/cuda/src"
+COLD_PATH_CTOR = re.compile(
+    r"\bColdPath\s*::\s*(loading|tuning|checkpoint|shutdown|diagnostics)\s*\("
+)
+COLD_PATH_LEGACY = re.compile(r"\bColdPath\s*::\s*legacy_step_boundary\s*\(")
+COLD_PATH_RUNTIME_BYPASS = re.compile(
+    r"\.runtime\(\)\s*\.\s*(?:synchronize|memory_info|drain_stream|release_unused)\s*\("
+    r"|(?:^|[^\w.])rt\s*\.\s*synchronize\s*\("
+)
+COLD_PATH_RUNTIME_OWNERS = {
+    "crates/backend/cuda/src/device.rs",
+    "crates/backend/cuda/src/device/primitives.rs",
+}
+COLD_PATH_ALLOWED = {
+    "loading": (
+        "crates/backend/cuda/src/device.rs",
+        "crates/backend/cuda/src/device/cold_path.rs",
+        "crates/backend/cuda/src/device/primitives.rs",
+        "crates/backend/cuda/src/loading/",
+        "crates/backend/cuda/src/executor/capabilities.rs",
+        "crates/backend/cuda/src/resident/encoder.rs",
+        "crates/backend/cuda/src/resident/readout/exact_lm_head.rs",
+    ),
+    "tuning": (
+        "crates/backend/cuda/src/device/cold_path.rs",
+        "crates/backend/cuda/src/device/cublaslt.rs",
+        "crates/backend/cuda/src/device/vendor_fp8.rs",
+        "crates/backend/cuda/src/device/vendor_fp8/",
+        "crates/backend/cuda/src/tuning/",
+        "crates/backend/cuda/src/benchmark.rs",
+    ),
+    "checkpoint": (
+        "crates/backend/cuda/src/device/cold_path.rs",
+        "crates/backend/cuda/src/executor/checkpoint.rs",
+    ),
+    "shutdown": (
+        "crates/backend/cuda/src/device/cold_path.rs",
+        "crates/backend/cuda/src/device/primitives.rs",
+        "crates/backend/cuda/src/executor/mod.rs",
+        "crates/backend/cuda/src/executor/pool.rs",
+        "crates/backend/cuda/src/executor/admission_pool.rs",
+    ),
+    "diagnostics": (
+        "crates/backend/cuda/src/device/cold_path.rs",
+        "crates/backend/cuda/src/executor/profiling.rs",
+    ),
+}
+# Per-file ratchet for remaining step-path blocking calls using `ColdPath::legacy_step_boundary()`
+# (tracked in #684). This table may only shrink; drive entries to zero as callers move to the
+# device memory ledger or non-blocking stream transfers.
+COLD_PATH_LEGACY_BUDGET = {
+    "crates/backend/cuda/src/executor/execution.rs": 15,
+    "crates/backend/cuda/src/executor/prefix.rs": 5,
+    "crates/backend/cuda/src/executor/prefix_state.rs": 1,
+    "crates/backend/cuda/src/executor/ragged.rs": 1,
+    "crates/backend/cuda/src/executor/state.rs": 6,
+    "crates/backend/cuda/src/loading/tower.rs": 1,
+    "crates/backend/cuda/src/loading/vision.rs": 1,
+    "crates/backend/cuda/src/resident/block_draft/mod.rs": 1,
+    "crates/backend/cuda/src/resident/narrow_kv.rs": 1,
+    "crates/backend/cuda/src/resident/planning/prompt_scratch.rs": 2,
+    "crates/backend/cuda/src/resident/program.rs": 1,
+    "crates/backend/cuda/src/resident/slot_batch.rs": 2,
+}
+
+
+def _cold_path_allowed(kind: str, rel: str) -> bool:
+    return any(
+        rel == entry or (entry.endswith("/") and rel.startswith(entry))
+        for entry in COLD_PATH_ALLOWED[kind]
+    )
+
+
+def check_cold_path(root=ROOT, legacy_budget=None):
+    """Enforce ColdPath constructor ownership, block runtime bypasses, and ratchet legacy calls."""
+    budget = COLD_PATH_LEGACY_BUDGET if legacy_budget is None else legacy_budget
+    scan_root = root / COLD_PATH_ROOT
+    if not scan_root.is_dir():
+        return
+    counts = {}
+    for path in sorted(scan_root.rglob("*.rs")):
+        if is_test_source(path, root):
+            continue
+        rel = path.relative_to(root).as_posix()
+        if rel == "crates/backend/cuda/src/device/cold_path.rs":
+            continue
+        code = "\n".join(magic_masked_lines(strip_rust_non_code(path.read_text()).splitlines()))
+        for match in COLD_PATH_CTOR.finditer(code):
+            kind = match[1]
+            if not _cold_path_allowed(kind, rel):
+                lineno = code.count("\n", 0, match.start()) + 1
+                raise SystemExit(
+                    f"{rel}:{lineno}: `ColdPath::{kind}()` is only allowed in cold boundary "
+                    "modules listed in tools/check/policy.py"
+                )
+        if rel not in COLD_PATH_RUNTIME_OWNERS:
+            bypass = COLD_PATH_RUNTIME_BYPASS.search(code)
+            if bypass is not None:
+                lineno = code.count("\n", 0, bypass.start()) + 1
+                raise SystemExit(
+                    f"{rel}:{lineno}: call blocking operations through `CudaDevice` with a "
+                    "`ColdPath` token instead of bypassing via runtime directly"
+                )
+        legacy_hits = len(COLD_PATH_LEGACY.findall(code))
+        if legacy_hits:
+            counts[rel] = legacy_hits
+    for rel, count in sorted(counts.items()):
+        require(
+            rel in budget,
+            f"{rel}: {count} unbudgeted `ColdPath::legacy_step_boundary()` call(s); "
+            "blocking calls on the serving path are forbidden (tracked in #684)",
+        )
+        require(
+            count <= budget[rel],
+            f"{rel}: {count} `ColdPath::legacy_step_boundary()` call(s) exceeds ratchet "
+            f"budget {budget[rel]} (tracked in #684)",
+        )
+    for rel, allowed in sorted(budget.items()):
+        actual = counts.get(rel, 0)
+        require(
+            actual == allowed,
+            f"{rel}: `COLD_PATH_LEGACY_BUDGET` lists {allowed} but found {actual}; "
+            "shrink or remove the ratchet entry in this change (tracked in #684)",
+        )
+    total = sum(counts.values())
+    print(f"ColdPath: {total} legacy step-boundary call(s) across {len(counts)} file(s)")
+
+
 def check_production_dependencies():
     tree = subprocess.run(
         [
@@ -1057,6 +1185,7 @@ if __name__ == "__main__":
     check_device_conformance()
     check_embedded_paths()
     check_typed_api_json()
+    check_cold_path()
     check_no_checked_in_gpu_binaries()
     check_production_dependencies()
     print(

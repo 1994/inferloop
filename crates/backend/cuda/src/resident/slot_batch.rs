@@ -41,7 +41,7 @@ use crate::device::PinnedUpload;
 use crate::device::asynchronous::block_on;
 use crate::device::copy_runs;
 use crate::device::cublaslt::Support;
-use crate::device::{CudaDevice, DeviceProfile, device_error};
+use crate::device::{ColdPath, CudaDevice, DeviceProfile, device_error};
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::Transfers;
 use crate::kernel_source::runtime::bf16;
@@ -1034,7 +1034,7 @@ impl SlotPool {
         reject_fused_verification(weights, verify)?;
         let plan = copy_plan(graph, weights)?;
         let budget = device
-            .allocatable_memory_bytes()?
+            .allocatable_memory_bytes(ColdPath::legacy_step_boundary())?
             .saturating_sub(device.profile()?.device_headroom_bytes());
         let paging = Self::paging(device, graph, weights, width, kv_tokens, block_bytes)?;
         let (mut states, mut fp8, tables) = Self::allocate_slots(
@@ -1325,7 +1325,7 @@ impl SlotPool {
         if let Some(graph) = self.verify.as_mut() {
             graph.settle(device, None)?;
         }
-        device.drain()
+        device.drain(ColdPath::for_test())
     }
 
     #[cfg(test)]
@@ -2378,7 +2378,7 @@ impl SlotPool {
         let exported = self.export_queued((slot, rows), with_kv, recurrent, device);
         // A partial export has queued copies into tensors it is about to drop; settle them first.
         if exported.is_err() {
-            device.drain()?;
+            device.drain(ColdPath::legacy_step_boundary())?;
         }
         exported
     }

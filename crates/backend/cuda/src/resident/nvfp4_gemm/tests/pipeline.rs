@@ -1,6 +1,7 @@
 //! Paired graph replay measurements against the pre-optimization W4A4 main loop.
 use super::super::kernels;
 use crate::buffers::cutile;
+use crate::device::ColdPath;
 use crate::device::CudaDevice;
 use crate::tuning::resident_gemm::native_tile;
 use crate::tuning::tiles::QUANT_GEMM_TILE;
@@ -158,7 +159,7 @@ fn compare_case(
         .capture(|scope| inputs.record(scope, &mut optimized_output, optimized_tile, true))?;
     original.launch().sync_on(device.stream())?;
     optimized.launch().sync_on(device.stream())?;
-    device.reclaim_barrier()?;
+    device.reclaim_barrier(ColdPath::for_test())?;
     // Downloads borrow these owners; graph replays continue writing the same live allocations.
     let original_output = Arc::new(original_output);
     let optimized_output = Arc::new(optimized_output);

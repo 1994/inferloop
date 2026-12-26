@@ -1,6 +1,7 @@
 //! Prefix snapshots preserve head-major KV strides and whole recurrent state.
 use super::drafter::{DraftRingSnapshot, HostDraftRingSnapshot};
 use crate::constants::KV_CACHE_RANK;
+use crate::device::ColdPath;
 use crate::device::asynchronous::block_on;
 use crate::kernel_source::runtime::{
     Allocation, DType, Device as Runtime, Packer, Parked, bf16, f8e4m3fn, f16,
@@ -247,7 +248,7 @@ impl ProgramSnapshot {
         } else {
             pool.bind(slot, &self.states, &self.fp8, covered, device)?;
         }
-        device.drain()?;
+        device.drain(ColdPath::legacy_step_boundary())?;
         program.set_position(self.position);
         Ok(())
     }

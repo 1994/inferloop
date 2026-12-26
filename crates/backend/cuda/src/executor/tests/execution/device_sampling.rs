@@ -1,5 +1,6 @@
 //! Device-decided sampling, speculative or not, emits the host's tokens.
 use crate::constants::MAX_POOL_SLOTS;
+use crate::device::ColdPath;
 use crate::device::{CudaDevice, asynchronous::block_on};
 use crate::executor::{CudaExecutor, drafting::serial_steps};
 use crate::loading::{LoadOptions, LoadedModel};
@@ -148,7 +149,7 @@ fn generate(model_dir: &str, mtp_depth: usize) -> Result<Vec<Vec<u32>>> {
     )?;
     let budget = loaded
         .device()
-        .allocatable_memory_bytes()?
+        .allocatable_memory_bytes(ColdPath::for_test())?
         .saturating_sub(loaded.device().profile()?.device_headroom_bytes())
         .saturating_sub(loaded.shared_scratch_bytes()?);
     let mut backend = CudaExecutor::new_automatic(loaded, budget, MAX_POOL_SLOTS)?;
