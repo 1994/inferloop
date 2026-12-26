@@ -1,6 +1,7 @@
 //! Capture-local common subexpression elimination for adjacent shared-input projections.
-use super::super::{ProgramWeights, program::ActivationQuantization};
+use super::super::ProgramWeights;
 use crate::mlp::ProjectionWeight;
+use crate::resident::weights::ActivationQuantization;
 use infer_core::TensorId;
 use infer_ir::{DataflowGraph, TensorNode, TensorOp};
 #[cfg(test)]

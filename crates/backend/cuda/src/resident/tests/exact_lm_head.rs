@@ -1,13 +1,14 @@
 //! GPU verification of `ExactLmHeadIndex`: 100% bit-exact BF16 argmax parity (including ties,
 //! zero inputs, non-finite rejection, and survivor-buffer overflow fallback) plus `DFlash2` INT8
 //! top-k candidate agreement against an independent F64 reference.
-use super::super::readout::exact_lm_head::{ExactLmHeadIndex, ExactLmHeadScratch};
 use crate::buffers::buffer;
 use crate::device::asynchronous::block_on;
+use crate::device::device_error as error;
 use crate::device::{CudaDevice, PinnedUpload};
 use crate::kernel_source::runtime::bf16;
 use crate::launch::greedy::Greedy;
-use crate::resident::capture::error;
+use crate::resident::weights::exact_lm_head::{ExactLmHeadIndex, ExactLmHeadScratch};
+
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{LMHEAD_TOP_BLOCKS, LmHeadTopKBuffers};
 use std::cmp::Ordering;

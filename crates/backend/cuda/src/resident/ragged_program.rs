@@ -3,18 +3,17 @@
 //! Lowers heterogeneous prefill, decode, and verify segments into one static CUDA Graph per
 //! configured token-count bucket, reusing existing batched GEMM, fused `Norm+RoPE`, `FlashInfer`
 //! ragged paged attention, ragged 4-tap convolution, and ragged gated delta kernels.
-use super::arena::{ActivationArena, ActivationDtype};
+use super::arena::ActivationArena;
 use super::attention_decode;
-use super::batch::{self, Dispatch32, States};
 use super::batch_projection;
-use super::capture::{Capture, CaptureMode, error};
+use super::capture::{Capture, CaptureMode};
 use super::narrow_kv::{NarrowCaches, NarrowElement};
 use super::norm_rope;
 use super::nvfp4_gemm::{self, QuantPairPlan, scale_tile_bytes};
-use super::planning::prompt_scratch::Partials;
-use super::prefill_projection::{self, DensePlan, MlpPlan, record_fused_norm};
-use super::program::{ActivationQuantization, ProgramWeights};
-use super::readout::exact_lm_head::{ExactLmHeadIndex, ExactLmHeadScratch, matches_hidden_lm_head};
+use super::prefill_projection;
+use super::prefill_projection::DensePlan;
+use super::prefill_projection::record_fused_norm;
+use super::prompt_scratch::Partials;
 use crate::buffers::{RowMajor, buffer};
 use crate::constants::{
     AUX_KERNEL_TILE, CONV_KERNEL_SIZE, F32_BYTES, KV_BLOCK_TOKENS, MAX_POOL_SLOTS, MIB,
@@ -22,7 +21,7 @@ use crate::constants::{
 #[cfg(test)]
 use crate::device::asynchronous::block_on;
 use crate::device::cublaslt::Support as CublasSupport;
-use crate::device::{CudaDevice, PinnedUpload, ReadbackSource, Readbacks, device_error};
+use crate::device::{CudaDevice, PinnedUpload, ReadbackSource, Readbacks, device_error as error};
 use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::launch::attention_mma::ragged::{RaggedBf16Buffers, RaggedBuffers, RaggedDescriptor};
 use crate::launch::attention_mma::{Arithmetic, Support, catalog};
@@ -34,6 +33,15 @@ use crate::launch::ragged_batch::{
     RAGGED_HEADER_WORDS, RAGGED_META_POSITION_OFFSET, RAGGED_META_STRIDE, RaggedGeometry,
 };
 use crate::mlp::ProjectionWeight;
+use crate::resident::dispatch::Dispatch32;
+use crate::resident::dispatch::dispatch32;
+use crate::resident::nvfp4_gemm::mlp_plan::MlpPlan;
+use crate::resident::states::States;
+use crate::resident::weights::activation::ActivationDtype;
+use crate::resident::weights::exact_lm_head::{
+    ExactLmHeadIndex, ExactLmHeadScratch, matches_hidden_lm_head,
+};
+use crate::resident::weights::{ActivationQuantization, ProgramWeights};
 use crate::tuning::greedy::select as select_greedy_tile;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::catalog::FLASHINFER_LANE_MULTIPLE;
@@ -458,7 +466,7 @@ fn attention_tile_config(
                 ));
             };
             Ok((
-                usize::try_from(tile_q).map_err(device_error)?,
+                usize::try_from(tile_q).map_err(error)?,
                 element == NarrowElement::NvFp4,
             ))
         }
@@ -1438,7 +1446,7 @@ impl CaptureContext<'_> {
             TensorOp::Delta { .. } => return self.record_delta(scope, node, arena),
             _ => {}
         }
-        match batch::dispatch32(node, self.weights) {
+        match dispatch32(node, self.weights) {
             Dispatch32::Linear => prefill_projection::record_active(
                 scope,
                 node,
@@ -1481,7 +1489,7 @@ impl CaptureContext<'_> {
         let dense = DensePlan::new(self.graph, self.graph.logits);
         let mut mlp = MlpPlan::new(self.graph, self.weights, (arena.lanes(), &*self.nvfp4));
         mlp.prepare_library(self.device, self.graph, self.weights, arena, self.nvfp4)
-            .map_err(device_error)?;
+            .map_err(error)?;
         self.nvfp4.begin_quant_capture();
         self.delegated.clear_narrow_cache();
         let result = self.device.tile().capture(|scope| {
@@ -1508,7 +1516,7 @@ impl CaptureContext<'_> {
         });
         self.delegated.clear_narrow_cache();
         self.nvfp4.end_quant_capture();
-        result.map_err(device_error)
+        result.map_err(error)
     }
 }
 
@@ -1519,7 +1527,7 @@ fn allocate_shared_arenas(
     buckets: &[usize],
     max_bucket: usize,
 ) -> Result<(ActivationArena, Vec<ActivationArena>)> {
-    let budget = usize::try_from(device.profile()?.arena_budget_bytes()).map_err(device_error)?;
+    let budget = usize::try_from(device.profile()?.arena_budget_bytes()).map_err(error)?;
     let mut widest = ActivationArena::new_prompt_with_dtype(
         device,
         graph,
@@ -1675,7 +1683,7 @@ fn capture_greedy_rung(
                 exact_used = scratch.record(device, scope, h, t)?;
                 Ok(())
             })
-            .map_err(device_error)?;
+            .map_err(error)?;
         if exact_used {
             return Ok((graph, GreedyBacking::ExactLmHead(Box::new(scratch))));
         }
@@ -1688,7 +1696,7 @@ fn capture_greedy_rung(
         &weights.resident_tuning,
     );
     let selector = Greedy::new(device, rows, vocabulary, tile)?;
-    let logits_slice = logits.slice(0..logits_len).map_err(device_error)?;
+    let logits_slice = logits.slice(0..logits_len).map_err(error)?;
     let graph = device
         .tile()
         .capture(|scope| {
@@ -1708,7 +1716,7 @@ fn capture_greedy_rung(
             )?;
             selector.record_into(scope, &logits_slice, greedy_tokens, 0)
         })
-        .map_err(device_error)?;
+        .map_err(error)?;
     Ok((graph, GreedyBacking::Logits(Box::new(selector))))
 }
 
@@ -1757,7 +1765,7 @@ fn capture_readout_rungs(
                     rows,
                 )
             })
-            .map_err(device_error)?;
+            .map_err(error)?;
         let (greedy_graph, backing) = capture_greedy_rung(
             device,
             weights,
@@ -1833,21 +1841,21 @@ impl RaggedProgram {
         attn: RaggedAttentionInfo,
     ) -> Result<u64> {
         let layout = DescriptorLayout::new(config, attn)?;
-        let f32_bytes = u64::try_from(F32_BYTES).map_err(device_error)?;
-        let i32_bytes = u64::try_from(size_of::<i32>()).map_err(device_error)?;
+        let f32_bytes = u64::try_from(F32_BYTES).map_err(error)?;
+        let i32_bytes = u64::try_from(size_of::<i32>()).map_err(error)?;
         let arena = u64::try_from(ActivationArena::required_bytes_for(
             graph,
             layout.max_bucket,
             weights.activation_dtype,
         )?)
-        .map_err(device_error)?;
+        .map_err(error)?;
         let bridge = u64::try_from(ActivationArena::required_bridge_bytes(
             graph,
             weights,
             weights.activation_dtype,
             layout.max_bucket,
         )?)
-        .map_err(device_error)?;
+        .map_err(error)?;
         let mma_bytes = if attn.has_attention {
             let mma_cap = if attn.uses_nvfp4_kv {
                 layout
@@ -1864,7 +1872,7 @@ impl RaggedProgram {
                 attn.max_q_width,
                 attn.max_kv_width,
             )?)
-            .map_err(device_error)?
+            .map_err(error)?
         } else {
             0
         };

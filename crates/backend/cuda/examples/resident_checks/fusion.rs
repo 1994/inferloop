@@ -73,7 +73,15 @@ pub fn run(device: &CudaDevice) -> Result<()> {
         ..Default::default()
     };
     let weights = weights(device, d, id)?;
-    let mut program = DeviceProgram::new(device, &graph, &weights, 16, d, 2)?;
+    let mut program = DeviceProgram::new(
+        device,
+        &graph,
+        &weights,
+        &PromptScratchRegistry::default(),
+        16,
+        d,
+        2,
+    )?;
     for position in 0..16 {
         let token = u32::from(position % 2 != 0);
         let embedded: f32 = if token == 0 { 0.25 } else { -0.5 };
@@ -105,7 +113,6 @@ fn weights(device: &CudaDevice, d: usize, id: TensorId) -> Result<ProgramWeights
     Ok(ProgramWeights {
         kernels: device.kernels(),
         mrope: false,
-        prompt_scratch: PromptScratchRegistry::default(),
         autotune: false,
         resident_tuning: Arc::new(ResidentTuningSession::with_store(TuningStore::at(
             table_path_from(var_os),

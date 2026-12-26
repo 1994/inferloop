@@ -1,6 +1,7 @@
 use infer_backend_cuda::device::CudaDevice;
 use infer_backend_cuda::resident::DeviceProgram;
 use infer_backend_cuda::resident::ProgramWeights;
+use infer_backend_cuda::resident::PromptScratchRegistry;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::runtime::bf16;
 use infer_ir::TensorOp;
@@ -143,7 +144,15 @@ pub fn prompt32(
     initial: Option<&PhysicalTensor>,
 ) -> Result<()> {
     weights.prefill_width = 32;
-    let mut program = DeviceProgram::new(device, graph, weights, 128, inputs[0].len(), 256)?;
+    let mut program = DeviceProgram::new(
+        device,
+        graph,
+        weights,
+        &PromptScratchRegistry::default(),
+        128,
+        inputs[0].len(),
+        256,
+    )?;
     prefill(&mut program, op, inputs, initial)?;
     if *op == TensorOp::Linear {
         super::rounded_projection::run(device, graph, weights, inputs)?;

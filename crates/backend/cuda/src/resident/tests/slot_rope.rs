@@ -1,4 +1,4 @@
-pub(super) use super::super::slot_batch::rope::kernels;
+pub(super) use super::super::rope::kernels;
 use crate::buffers::cutile;
 use crate::constants::METADATA_FIELDS;
 use crate::device::CudaDevice;

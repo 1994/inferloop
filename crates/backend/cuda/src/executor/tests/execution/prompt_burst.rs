@@ -5,7 +5,7 @@ use crate::device::ColdPath;
 use crate::device::{CudaDevice, asynchronous::block_on};
 use crate::loading::{LoadOptions, LoadedModel};
 use crate::mlp::ProjectionWeight;
-use crate::resident::attention_lanes;
+use crate::resident::lanes_attention_recorded;
 use crate::resident::prefill_burst::{self};
 use crate::resident::slot_batch::LANES_DISABLED;
 use infer_core::{Error, Result, StateId};
@@ -335,7 +335,7 @@ fn bits(traces: &[Vec<Vec<f32>>]) -> Vec<u32> {
 fn lane_batched_decode_matches_per_lane_launches() -> Result<()> {
     let mut batched = fixture()?;
     assert!(
-        attention_lanes::recorded() > 0,
+        lanes_attention_recorded() > 0,
         "the pool recorded no lane-batched attention"
     );
     let prompts = burst_prompts(&batched)?;

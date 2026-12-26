@@ -11,7 +11,7 @@ use crate::kernel_source::tile::attention::{
 };
 use crate::resident::attention::attention;
 use crate::resident::attention_decode::workspace::{STACKED_LANE_ROWS, STACKED_ROWS, VERIFY_LANES};
-use crate::resident::capture::error;
+
 use cutile::cutile_compiler::compile_api::KernelCompiler;
 use cutile::prelude::*;
 use infer_core::{OpId, Result};
@@ -412,7 +412,7 @@ impl Fixture {
                             &shaped(&numerator, &[KV, PARTS, STACKED_ROWS, DIM])?,
                             &shaped(&maxima, &[KV, PARTS, STACKED_ROWS])?,
                             &shaped(&sums, &[KV, PARTS, STACKED_ROWS])?,
-                            i32::try_from(lane * STACKED_LANE_ROWS).map_err(error)?,
+                            i32::try_from(lane * STACKED_LANE_ROWS).map_err(device_error)?,
                         )
                         .generics(
                             [DIM, PARTS, HEADS / KV, STACKED_ROWS]

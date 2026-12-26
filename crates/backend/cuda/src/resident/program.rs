@@ -1,281 +1,76 @@
 use super::shaped::StateTensor;
 use super::{ActivationArena, ActivationDtype};
-use crate::RecurrentProfile;
 use crate::device::ReadbackSource;
 use crate::device::asynchronous::block_on;
 use crate::device::cublaslt::Support;
 use crate::device::{ColdPath, PinnedUpload, Readbacks};
-use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::runtime::Graph;
+use crate::resident::capture::FusionWorkspace;
+use crate::resident::geometry::ProgramGeometry;
+use crate::resident::geometry::optimal_chunk_len;
+use crate::resident::narrow_kv::reach;
+use crate::resident::states::SharedPagedKv;
+use crate::resident::states::States;
+use crate::resident::states::attention_states;
+use crate::resident::states::sparse_index_states;
+use crate::resident::states::state_shapes;
 use crate::resident::tuning_demand::gated_norms;
+use crate::resident::weights::FusionWeights;
+use crate::resident::weights::ProgramWeights;
 use crate::tuning::gated_norm::prepare;
-use crate::tuning::resident_gemm::ResidentTuningSession;
 use greedy::ProgramReadouts;
-use infer_cuda_kernels::contract::Kernels;
 use infer_cuda_kernels::contract::Owner;
-use infer_cuda_kernels::contract::QSA_RAW_RING_SLOTS;
 use infer_spi::media::mrope::ROTARY_AXES;
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::path::PathBuf;
 use std::slice::from_ref;
-mod geometry;
 mod greedy;
 use super::attention_decode;
 #[cfg(all(test, feature = "cuda-tile"))]
 use super::attention_decode::tests::taps;
 use super::batch;
 use super::fusion_batch;
-use super::moe;
+use super::metadata;
 use super::narrow_kv;
 use super::nvfp4_gemm;
 use super::planning::capacity;
-use super::planning::metadata;
-use super::planning::profile;
-use super::planning::prompt_scratch;
 use super::planning::validation;
-use super::readout::exact_lm_head::ExactLmHeadIndex;
+use super::profile;
+use super::prompt_scratch;
 use super::readout::prompt_logits;
 use super::readout::token_readout;
 use super::reset;
 use crate::kernel_source::ops::load_rotary;
 use crate::kernel_source::runtime::Allocation;
-use crate::kernel_source::runtime::DType;
-use crate::kernel_source::runtime::bf16;
 use crate::{
-    constants::{
-        CONV_KERNEL_SIZE, CONV_STATE_TENSORS, KV_BLOCK_TOKENS, KV_CACHE_RANK, MAX_HIDDEN_SIZE,
-        METADATA_FIELDS, MIB, PREFILL_LANES,
-    },
+    constants::{KV_CACHE_RANK, MAX_HIDDEN_SIZE, METADATA_FIELDS, MIB, PREFILL_LANES},
     device::{CudaDevice, device_error},
-    mlp::ProjectionWeight,
-    strategy::LinearTiling,
 };
-pub use geometry::ProgramGeometry;
 use infer_core::{Error, Result, TensorId};
-use infer_ir::{DataflowGraph, DeviceTimingMode, StateKind, TensorOp, TensorSpec, TensorStorage};
+use infer_ir::{DataflowGraph, StateKind, TensorOp, TensorStorage};
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::time::Instant;
 
-type SlotState = (batch::States, narrow_kv::NarrowCaches, Allocation<i32>);
-/// Shared paged KV caches and sparse-index key pools viewed by a slot pool's prompt worker.
-pub type SharedPagedKv = (narrow_kv::NarrowCaches, BTreeMap<TensorId, StateTensor>);
+type SlotState = (States, narrow_kv::NarrowCaches, Allocation<i32>);
+type InitialState = (States, narrow_kv::NarrowCaches, Option<Allocation<i32>>);
 
-/// Positions a program over `kv` can reach: its capacity, or fewer when the caches are a paged
-/// pool's shared pages, which no sequence outgrows ([`super::slot_batch::SlotPool::admits`]).
-/// Staging sized past them would be paid for and never written.
-pub(super) fn reach(capacity: usize, kv: &narrow_kv::NarrowCaches) -> usize {
-    kv.values()
-        .map(|cache| cache.layout().rows)
-        .min()
-        .map_or(capacity, |rows| rows.min(capacity))
-}
-
-type InitialState = (
-    batch::States,
-    narrow_kv::NarrowCaches,
-    Option<Allocation<i32>>,
-);
-
-pub struct FusionWeights {
-    pub projection: ProjectionWeight,
-    /// Tile for the fusion projection, selected like every other projection weight.
-    pub tiling: LinearTiling,
-    /// Embedding then hidden normalization weights, `[2, hidden]` row-major.
-    pub norms: Allocation<f32>,
-    pub epsilon: f32,
-    pub offset: f32,
-}
-
-impl FusionWeights {
-    fn validate(&self, hidden: usize) -> Result<()> {
-        self.projection.validate(hidden, 2 * hidden)?;
-        if Some(self.norms.len()) != hidden.checked_mul(2)
-            || !self.epsilon.is_finite()
-            || self.epsilon <= 0.0
-            || !self.offset.is_finite()
-        {
-            return Err(Error::invalid("MTP fusion dimensions or normalization"));
-        }
-        Ok(())
-    }
-}
-
-pub(super) struct FusionWorkspace {
-    pub embedding: Allocation<f32>,
-    pub normalized: Allocation<f32>,
-}
-
-impl FusionWorkspace {
-    pub(super) fn allocate(
-        device: &CudaDevice,
-        hidden: usize,
-        enabled: bool,
-    ) -> Result<Option<Self>> {
-        let fusion = if enabled {
-            Some(Self {
-                embedding: device.runtime().zeros(hidden)?,
-                normalized: device.runtime().zeros(2 * hidden)?,
-            })
-        } else {
-            None
-        };
-        Ok(fusion)
-    }
-}
-
-/// How a prompt replay serves a prefix snapshot that ends inside its chunk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PromptBoundary {
-    /// The executor ends one replay at the boundary and starts another after it.
-    SplitsReplay,
-    /// Prompt graphs store the recurrent state at the boundary while they pass it.
-    InsideGraph,
-}
-
-pub struct ProgramWeights {
-    /// This device's kernels, selected once at load.
-    pub kernels: Arc<Kernels>,
-    /// Measure uncovered resident GEMM geometries before graph capture.
-    pub autotune: bool,
-    /// One finite new-shape tuning allowance for this loaded model, shared with its draft.
-    pub resident_tuning: Arc<ResidentTuningSession>,
-    pub batch_width: usize,
-    /// Widest captured prompt graph.
-    pub prefill_width: usize,
-    /// Second, narrower prompt graph captured alongside [`Self::prefill_width`]; zero when the
-    /// program captures one prompt graph. A prompt chunk costs one fixed-width replay, so a
-    /// 51-token prompt wants the narrow graph while a 511-token prompt wants the wide one.
-    pub narrow_prefill_width: usize,
-    pub kv_scales: BTreeMap<TensorId, [f32; 2]>,
-    /// What every state with [`Self::kv_scales`] stores.
-    pub kv_element: narrow_kv::NarrowElement,
-    pub tiling: BTreeMap<TensorId, LinearTiling>,
-    pub fusion: Option<FusionWeights>,
-    /// Target prefill attention numerical profile, resolved once at load. The draft proposal
-    /// program keeps its existing BF16 behavior regardless of this selection.
-    pub attention_profile: crate::AttentionProfile,
-    /// Storage of this program's gated-delta states, resolved once at load.
-    pub recurrent_profile: RecurrentProfile,
-    pub prompt_boundary: PromptBoundary,
-    /// Element dtype of non-logits activation arena slots, resolved once at load.
-    pub activation_dtype: ActivationDtype,
-    pub projections: BTreeMap<TensorId, ProjectionWeight>,
-    pub input_scales: BTreeMap<TensorId, f32>,
-    /// NVFP4 projections the load re-encoded from floating point. Their graph keeps BF16
-    /// activations; a checkpoint's own NVFP4 projections keep the fused F32 paths.
-    pub reencoded_fp4: BTreeSet<TensorId>,
-    pub fp8_inputs: BTreeSet<TensorId>,
-    /// Capture the chunked gated-delta prompt kernel rather than the per-token one.
-    pub chunked_recurrent: bool,
-    pub expert_banks: BTreeMap<TensorId, moe::ExpertBank>,
-    pub constants: BTreeMap<TensorId, Allocation<f32>>,
-    pub embeddings: BTreeMap<TensorId, Allocation<bf16>>,
-    /// Per-step host-staged Engram/PLE embedding rows `[ple_staging_rows(prefill_width), ple_width]`.
-    pub ple_staging: Option<Allocation<f32>>,
-    /// Optional INT8 index over a large BF16 `lm_head` for exact Cauchy-Schwarz greedy readout
-    /// and fused block-draft top-k candidate selection.
-    pub exact_lm_head: Option<Arc<ExactLmHeadIndex>>,
-    pub rope_axes: BTreeMap<infer_core::OpId, Allocation<i32>>,
-    pub rope_frequencies: BTreeMap<infer_core::OpId, Allocation<f32>>,
-    /// Whether the model's `RoPE` carries three-axis (`t`, `h`, `w`) positions.
-    pub mrope: bool,
-    /// Prompt-graph scratch shared by every sequence of this program.
-    pub prompt_scratch: prompt_scratch::Registry,
-    /// Per-node CUDA event timing mode configured by the executor (`DeviceTimingMode::Node`).
-    pub device_timing: DeviceTimingMode,
-    /// JSONL file receiving in-graph event timing, when the load asked for one.
-    pub graph_profile: Option<PathBuf>,
-    /// Event placement for in-graph timing.
-    pub graph_scope: GraphProfileScope,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum ActivationQuantization {
-    Fp4(f32),
-    Fp8Token,
-}
-impl ProgramWeights {
-    /// Whether `state` is an FP8 cache, the only layout the MMA, SIMT and pooled-page attention
-    /// kernels read.
-    #[must_use]
-    pub fn fp8_kv(&self, state: &TensorId) -> bool {
-        self.kv_element == narrow_kv::NarrowElement::Fp8 && self.kv_scales.contains_key(state)
-    }
-
-    /// Whether `state` is a block-quantized paged cache, FP8 or NVFP4: the layouts the pooled
-    /// and grouped verification kernels read.
-    #[must_use]
-    pub fn paged_kv(&self, state: &TensorId) -> bool {
-        matches!(
-            self.kv_element,
-            narrow_kv::NarrowElement::Fp8 | narrow_kv::NarrowElement::NvFp4
-        ) && self.kv_scales.contains_key(state)
-    }
-
-    /// What a captured graph reads by device pointer. A program or pool holds these, so they outlive
-    /// its graphs whatever happens to the model that loaded them; replay never touches them.
-    pub(super) fn owners(&self) -> Vec<Owner> {
-        fn owner<T: DType>(memory: &Allocation<T>) -> Owner {
-            Arc::new(memory.clone())
-        }
-        let mut owners: Vec<Owner> = Vec::new();
-        owners.extend(self.constants.values().map(owner));
-        owners.extend(self.embeddings.values().map(owner));
-        owners.extend(self.rope_axes.values().map(owner));
-        owners.extend(self.rope_frequencies.values().map(owner));
-        owners.extend(self.projections.values().map(ProjectionWeight::owner));
-        owners.extend(
-            self.expert_banks
-                .values()
-                .map(|bank| bank.projection.owner()),
-        );
-        if let Some(fusion) = &self.fusion {
-            owners.push(owner(&fusion.norms));
-            owners.push(fusion.projection.owner());
-        }
-        owners
-    }
-
-    /// Prompt graph widths this program captures, widest first; empty when it captures none.
-    ///
-    /// A width below `PREFILL_LANES` is not a prompt graph: it is the verification width the
-    /// program falls back to.
-    #[must_use]
-    pub fn prompt_widths(&self) -> Vec<usize> {
-        let mut widths = Vec::with_capacity(2);
-        for width in [self.prefill_width, self.narrow_prefill_width] {
-            if width >= PREFILL_LANES && !widths.contains(&width) {
-                widths.push(width);
-            }
-        }
-        widths
-    }
-
-    /// Widest captured prompt graph, or zero when the program captures none.
-    #[must_use]
-    pub fn widest_prompt_width(&self) -> usize {
-        self.prompt_widths().into_iter().max().unwrap_or(0)
-    }
-
-    /// Total prompt lanes across every captured prompt graph.
-    #[must_use]
-    pub fn prompt_lane_total(&self) -> usize {
-        self.prompt_widths().into_iter().sum()
-    }
-
-    pub(super) fn activation_quantization(&self, id: TensorId) -> Option<ActivationQuantization> {
-        self.input_scales
-            .get(&id)
-            .copied()
-            .map(ActivationQuantization::Fp4)
-            .or_else(|| {
-                self.fp8_inputs
-                    .contains(&id)
-                    .then_some(ActivationQuantization::Fp8Token)
-            })
-    }
+/// Activations of one lane, with the bridge that narrows between their dtype and F32.
+fn program_arena(
+    device: &CudaDevice,
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+) -> Result<ActivationArena> {
+    let mut arena = ActivationArena::new_with_dtype(
+        device,
+        graph,
+        arena_budget(device)?,
+        weights.activation_dtype,
+    )?;
+    arena.allocate_bridge(
+        device,
+        ActivationArena::bridge_elements_for(graph, weights, weights.activation_dtype, 1)?,
+    )?;
+    Ok(arena)
 }
 
 /// Captures a complete single-token forward pass; all state and activations stay on CUDA.
@@ -313,7 +108,7 @@ pub struct DeviceProgram {
     uploads: ProgramUploads,
     // Declared after the graphs: the state tensors outlive every capture that references them,
     // and prefix caching reads them back for snapshots.
-    states: batch::States,
+    states: States,
     kv_states: BTreeSet<TensorId>,
     sparse_states: BTreeMap<TensorId, usize>,
     fp8_states: narrow_kv::NarrowCaches,
@@ -398,7 +193,7 @@ impl ExternalInput<'_> {
 /// shares are not retained either.
 fn retained_tensor_bytes(
     graph: &DataflowGraph,
-    states: &batch::States,
+    states: &States,
     fp8: &narrow_kv::NarrowCaches,
     activation_bytes: usize,
     verify: usize,
@@ -690,6 +485,7 @@ impl DeviceProgram {
             device: &self.device,
             graph,
             weights,
+            scratch: None,
             nvfp4: &mut self.nvfp4,
             delegated: Some(&mut self.delegated),
             attention: &mut self.attention,
@@ -728,6 +524,7 @@ impl DeviceProgram {
         device: &CudaDevice,
         graph: &DataflowGraph,
         weights: &ProgramWeights,
+        scratch: &prompt_scratch::Registry,
         capacity: usize,
         hidden: usize,
         vocabulary: usize,
@@ -737,6 +534,7 @@ impl DeviceProgram {
             device,
             graph,
             weights,
+            scratch,
             (capacity, hidden, vocabulary),
             geometry,
             None,
@@ -752,6 +550,7 @@ impl DeviceProgram {
         device: &CudaDevice,
         graph: &DataflowGraph,
         weights: &ProgramWeights,
+        scratch: &prompt_scratch::Registry,
         capacity: usize,
         hidden: usize,
         vocabulary: usize,
@@ -761,6 +560,7 @@ impl DeviceProgram {
             device,
             graph,
             weights,
+            scratch,
             (capacity, hidden, vocabulary),
             geometry,
             None,
@@ -776,6 +576,7 @@ impl DeviceProgram {
         device: &CudaDevice,
         graph: &DataflowGraph,
         weights: &ProgramWeights,
+        scratch: &prompt_scratch::Registry,
         geometry: (usize, usize, usize),
         kv: Option<SharedPagedKv>,
         prompt_width: usize,
@@ -804,7 +605,7 @@ impl DeviceProgram {
         if wide.prompts[0] == 0 {
             return Err(Error::invalid("prompt worker width"));
         }
-        Self::new_impl(device, graph, weights, geometry, wide, slot)
+        Self::new_impl(device, graph, weights, scratch, geometry, wide, slot)
     }
 
     /// Copy `source`'s recurrent states and its first `rows` KV positions into this program,
@@ -889,6 +690,7 @@ impl DeviceProgram {
         device: &CudaDevice,
         graph: &DataflowGraph,
         weights: &ProgramWeights,
+        scratch: &prompt_scratch::Registry,
         (capacity, hidden, vocabulary): (usize, usize, usize),
         slot: SlotState,
     ) -> Result<Self> {
@@ -905,6 +707,7 @@ impl DeviceProgram {
             device,
             graph,
             weights,
+            scratch,
             (capacity, hidden, vocabulary),
             narrow,
             Some(slot),
@@ -921,10 +724,11 @@ impl DeviceProgram {
         reason = "Private capture helper groups disjoint mutable workspaces during construction"
     )]
     fn capture_program_graphs(
-        (device, graph, weights, geometry, capacity, forward_captured): (
+        (device, graph, weights, scratch, geometry, capacity, forward_captured): (
             &CudaDevice,
             &DataflowGraph,
             &ProgramWeights,
+            &prompt_scratch::Registry,
             ProgramGeometry,
             usize,
             bool,
@@ -934,7 +738,7 @@ impl DeviceProgram {
             &mut Support,
             &mut attention_decode::Workspace,
         ),
-        (states, fp8_states): (&mut batch::States, &mut narrow_kv::NarrowCaches),
+        (states, fp8_states): (&mut States, &mut narrow_kv::NarrowCaches),
         (arena, metadata, external, table): (
             &mut ActivationArena,
             &Allocation<i32>,
@@ -953,6 +757,7 @@ impl DeviceProgram {
             device,
             graph,
             weights,
+            scratch: Some(scratch),
             nvfp4,
             delegated: Some(delegated),
             attention,
@@ -977,7 +782,7 @@ impl DeviceProgram {
     fn finalize_reset(
         device: &CudaDevice,
         graph: &DataflowGraph,
-        states: &batch::States,
+        states: &States,
     ) -> Result<(BTreeSet<TensorId>, BTreeMap<TensorId, usize>, Graph)> {
         let kv_states = attention_states(graph);
         let sparse_states = sparse_index_states(graph);
@@ -1005,7 +810,7 @@ impl DeviceProgram {
     /// Retained bytes priced from the graphs this program actually captured.
     fn program_retained_bytes(
         graph: &DataflowGraph,
-        states: &batch::States,
+        states: &States,
         fp8: &narrow_kv::NarrowCaches,
         activation_bytes: usize,
         captures: &batch::ProgramCaptures,
@@ -1066,13 +871,14 @@ impl DeviceProgram {
         device: &CudaDevice,
         graph: &DataflowGraph,
         weights: &ProgramWeights,
+        scratch: &prompt_scratch::Registry,
         dimensions: (usize, usize, usize),
         geometry: ProgramGeometry,
         slot: Option<SlotState>,
     ) -> Result<Self> {
         let started = Instant::now();
         let slotted = slot.is_some();
-        let program = Self::construct(device, graph, weights, dimensions, geometry, slot)?;
+        let program = Self::construct(device, graph, weights, scratch, dimensions, geometry, slot)?;
         tracing::debug!(
             target: "infer::capture",
             capacity = dimensions.0,
@@ -1087,6 +893,7 @@ impl DeviceProgram {
         device: &CudaDevice,
         graph: &DataflowGraph,
         weights: &ProgramWeights,
+        scratch: &prompt_scratch::Registry,
         (capacity, hidden, vocabulary): (usize, usize, usize),
         geometry: ProgramGeometry,
         slot: Option<SlotState>,
@@ -1094,16 +901,7 @@ impl DeviceProgram {
         let forward_captured = needs_forward(slot.is_some(), weights, geometry);
         validation::validate(graph, weights)?;
         let capacity = program_capacity(graph, weights, capacity, hidden, vocabulary)?;
-        let mut arena = ActivationArena::new_with_dtype(
-            device,
-            graph,
-            arena_budget(device)?,
-            weights.activation_dtype,
-        )?;
-        arena.allocate_bridge(
-            device,
-            ActivationArena::bridge_elements_for(graph, weights, weights.activation_dtype, 1)?,
-        )?;
+        let mut arena = program_arena(device, graph, weights)?;
         let activation_bytes = arena.bytes();
         let lengths = (
             capacity,
@@ -1121,7 +919,15 @@ impl DeviceProgram {
             allocate_lane_fusion(device, hidden, weights, geometry)?;
         let media = MediaFeatureStore::allocate(device, graph, hidden, geometry)?;
         let captures = Self::capture_program_graphs(
-            (device, graph, weights, geometry, capacity, forward_captured),
+            (
+                device,
+                graph,
+                weights,
+                scratch,
+                geometry,
+                capacity,
+                forward_captured,
+            ),
             (&mut nvfp4, &mut delegated, &mut attention),
             (&mut states, &mut fp8_states),
             (&mut arena, &metadata, &external, &table),
@@ -1503,11 +1309,7 @@ impl DeviceProgram {
     /// A resident slot's state, KV and block table for a multi-sequence prompt capture.
     pub(super) const fn burst_binding(
         &mut self,
-    ) -> (
-        &mut batch::States,
-        &mut narrow_kv::NarrowCaches,
-        &Allocation<i32>,
-    ) {
+    ) -> (&mut States, &mut narrow_kv::NarrowCaches, &Allocation<i32>) {
         (&mut self.states, &mut self.fp8_states, &self.table)
     }
 
@@ -1523,13 +1325,13 @@ impl DeviceProgram {
     }
 
     #[must_use]
-    pub const fn states(&self) -> &batch::States {
+    pub const fn states(&self) -> &States {
         &self.states
     }
 
     /// Mutable resident state tensors, for prefix restore.
     #[must_use]
-    pub const fn states_mut(&mut self) -> &mut batch::States {
+    pub const fn states_mut(&mut self) -> &mut States {
         &mut self.states
     }
 
@@ -1579,7 +1381,7 @@ impl DeviceProgram {
             };
         }
         let widths: Vec<usize> = self.prompts.iter().map(|prompt| prompt.width).collect();
-        geometry::optimal_chunk_len(&widths, remaining)
+        optimal_chunk_len(&widths, remaining)
     }
 
     #[cfg(test)]
@@ -1668,7 +1470,7 @@ impl DeviceProgram {
 
     /// The states the latest replay with a boundary stored, for a chunk of `lanes` tokens. They
     /// view shared scratch: queue every copy before another prompt replays.
-    pub(crate) fn boundary_states(&self, lanes: usize) -> Option<&batch::States> {
+    pub(crate) fn boundary_states(&self, lanes: usize) -> Option<&States> {
         self.prompt_for(lanes)
             .and_then(batch::BatchGraph::boundary_states)
     }
@@ -2132,142 +1934,12 @@ impl DeviceProgram {
     }
 }
 
-/// Shape and storage profile of one allocated resident state tensor.
-pub(super) struct StateTensorPlan {
-    pub shape: Vec<usize>,
-    pub profile: RecurrentProfile,
-}
-
-/// Allocation shapes shared by private and pooled state storage.
-pub(super) fn state_shapes(
-    graph: &DataflowGraph,
-    capacity: usize,
-    weights: &ProgramWeights,
-) -> Result<Vec<(TensorId, Vec<StateTensorPlan>)>> {
-    let mut plan = Vec::new();
-    for spec in &graph.tensors {
-        let TensorStorage::State { kind, .. } = &spec.storage else {
-            continue;
-        };
-        if weights.kv_scales.contains_key(&spec.id) {
-            continue;
-        }
-        let profile = spec_profile(spec, weights);
-        let tensors = match kind {
-            StateKind::Conv if spec.shape.len() == 2 && spec.shape[1] == CONV_KERNEL_SIZE => (0
-                ..CONV_STATE_TENSORS)
-                .map(|_| StateTensorPlan {
-                    shape: vec![spec.shape[0]],
-                    profile,
-                })
-                .collect(),
-            StateKind::Conv if spec.shape.len() == 2 && spec.shape[1] > 1 => {
-                vec![StateTensorPlan {
-                    shape: vec![spec.shape[0] * (spec.shape[1] - 1)],
-                    profile,
-                }]
-            }
-            StateKind::LinearAttention => vec![StateTensorPlan {
-                shape: spec.shape.clone(),
-                profile,
-            }],
-            // Head-major `[kv_heads, capacity, head_dim]` from the start, so every program
-            // holding this state agrees on its layout whichever path recorded its attention.
-            StateKind::AttentionKv if spec.shape.len() == 2 => {
-                let (kv_heads, head_dim) = graph
-                    .nodes
-                    .iter()
-                    .find_map(|node| match node.op {
-                        TensorOp::Attention {
-                            kv_heads, head_dim, ..
-                        } if node.states.first() == Some(&spec.id) => Some((kv_heads, head_dim)),
-                        _ => None,
-                    })
-                    .filter(|&(heads, dim)| heads.checked_mul(dim) == Some(spec.shape[1]))
-                    .ok_or_else(|| Error::invalid("KV state without its attention geometry"))?;
-                vec![
-                    StateTensorPlan {
-                        shape: vec![kv_heads, capacity, head_dim],
-                        profile,
-                    },
-                    StateTensorPlan {
-                        shape: vec![kv_heads, capacity, head_dim],
-                        profile,
-                    },
-                ]
-            }
-            StateKind::SparseIndex if spec.shape.len() == 2 => {
-                let compress_ratio = spec.shape[0];
-                let idx_dim = spec.shape[1];
-                if compress_ratio == 0
-                    || !KV_BLOCK_TOKENS.is_multiple_of(compress_ratio)
-                    || idx_dim == 0
-                {
-                    return Err(Error::invalid("sparse-index state geometry"));
-                }
-                let blocks = capacity
-                    .div_ceil(KV_BLOCK_TOKENS)
-                    .checked_mul(KV_BLOCK_TOKENS / compress_ratio)
-                    .ok_or_else(|| Error::invalid("sparse-index block count overflow"))?;
-                vec![
-                    StateTensorPlan {
-                        shape: vec![QSA_RAW_RING_SLOTS, idx_dim],
-                        profile: RecurrentProfile::F32,
-                    },
-                    StateTensorPlan {
-                        shape: vec![1, blocks, idx_dim],
-                        profile: RecurrentProfile::Bf16,
-                    },
-                ]
-            }
-            _ => return Err(Error::unsupported("resident state recipe")),
-        };
-        plan.push((spec.id, tensors));
-    }
-    Ok(plan)
-}
-
-/// Allocate shared paged sparse-index key pools `[1, kv_pages * blocks_per_page, idx_dim]` (BF16).
-pub(super) fn allocate_sparse_pools(
-    device: &CudaDevice,
-    graph: &DataflowGraph,
-    kv_pages: usize,
-) -> Result<BTreeMap<TensorId, StateTensor>> {
-    let mut pools = BTreeMap::new();
-    for spec in &graph.tensors {
-        let TensorStorage::State {
-            kind: StateKind::SparseIndex,
-            ..
-        } = spec.storage
-        else {
-            continue;
-        };
-        if spec.shape.len() != 2
-            || spec.shape[0] == 0
-            || !KV_BLOCK_TOKENS.is_multiple_of(spec.shape[0])
-            || spec.shape[1] == 0
-        {
-            return Err(Error::invalid("sparse-index state geometry"));
-        }
-        let blocks = kv_pages
-            .checked_mul(KV_BLOCK_TOKENS / spec.shape[0])
-            .ok_or_else(|| Error::invalid("shared sparse-index pool overflow"))?;
-        let pool = StateTensor::zeros(
-            device,
-            vec![1, blocks, spec.shape[1]],
-            RecurrentProfile::Bf16,
-        )?;
-        pools.insert(spec.id, pool);
-    }
-    Ok(pools)
-}
-
 pub fn allocate_states(
     device: &CudaDevice,
     graph: &DataflowGraph,
     capacity: usize,
     weights: &ProgramWeights,
-) -> Result<batch::States> {
+) -> Result<States> {
     allocate_states_with_shared(device, graph, capacity, weights, None)
 }
 
@@ -2277,7 +1949,7 @@ fn allocate_states_with_shared(
     capacity: usize,
     weights: &ProgramWeights,
     shared_sparse: Option<&BTreeMap<TensorId, StateTensor>>,
-) -> Result<batch::States> {
+) -> Result<States> {
     let plan = state_shapes(graph, capacity, weights)?;
     let mut total = 0u64;
     let budget = device
@@ -2326,50 +1998,6 @@ fn allocate_states_with_shared(
         states.insert(id, allocated);
     }
     Ok(states)
-}
-
-/// The storage of `spec`'s state.
-pub const fn spec_profile(spec: &TensorSpec, weights: &ProgramWeights) -> RecurrentProfile {
-    match spec.storage {
-        TensorStorage::State {
-            kind: StateKind::LinearAttention,
-            ..
-        } => weights.recurrent_profile,
-        _ => RecurrentProfile::F32,
-    }
-}
-
-/// Device bytes of `spec`'s state at its storage.
-/// # Errors
-/// Rejects a shape whose size overflows.
-pub fn spec_state_bytes(spec: &TensorSpec, weights: &ProgramWeights) -> Result<u64> {
-    let elements = match spec.storage {
-        // Conv storage drops the oldest tap into the ring: `kernel - 1` history rows.
-        TensorStorage::State {
-            kind: StateKind::Conv,
-            ..
-        } => {
-            let channels = spec
-                .shape
-                .first()
-                .copied()
-                .filter(|_| spec.shape.len() == 2)
-                .ok_or_else(|| Error::invalid("convolution state shape"))?;
-            let history = spec
-                .shape
-                .get(1)
-                .copied()
-                .and_then(|n| n.checked_sub(1))
-                .ok_or_else(|| Error::invalid("convolution state history"))?;
-            channels
-                .checked_mul(history)
-                .ok_or_else(|| Error::invalid("state size overflow"))?
-        }
-        _ => spec.elements()?,
-    };
-    (elements as u64)
-        .checked_mul(spec_profile(spec, weights).element_bytes() as u64)
-        .ok_or_else(|| Error::invalid("state size overflow"))
 }
 
 fn attention_only(graph: &DataflowGraph) -> bool {
@@ -2507,61 +2135,6 @@ impl ProgramUploads {
             prime: Readbacks::allocated(device, hidden)?,
         })
     }
-}
-/// Whether every state tensor of the graph is attention KV, whose rows depend only on their own
-/// and earlier positions, so a prefix of them is a valid state on its own.
-pub fn positional_states(graph: &DataflowGraph) -> bool {
-    graph.tensors.iter().all(|spec| match spec.storage {
-        TensorStorage::State { kind, .. } => kind == StateKind::AttentionKv,
-        _ => true,
-    })
-}
-
-/// Whether `spec` is no state, or one whose rows before a KV-block boundary are its whole state
-/// there: KV by row, and a sparse index whose pending ring is empty at a block boundary.
-pub(super) const fn positional_state(spec: &TensorSpec) -> bool {
-    match spec.storage {
-        TensorStorage::State { kind, .. } => {
-            matches!(kind, StateKind::AttentionKv | StateKind::SparseIndex)
-        }
-        _ => true,
-    }
-}
-/// The graph's attention KV state tensors.
-pub fn attention_states(graph: &DataflowGraph) -> BTreeSet<TensorId> {
-    graph
-        .tensors
-        .iter()
-        .filter_map(|spec| {
-            matches!(
-                spec.storage,
-                TensorStorage::State {
-                    kind: StateKind::AttentionKv,
-                    ..
-                }
-            )
-            .then_some(spec.id)
-        })
-        .collect()
-}
-
-/// The graph's sparse-index state tensors mapped to their `compress_ratio`.
-pub fn sparse_index_states(graph: &DataflowGraph) -> BTreeMap<TensorId, usize> {
-    graph
-        .tensors
-        .iter()
-        .filter_map(|spec| {
-            matches!(
-                spec.storage,
-                TensorStorage::State {
-                    kind: StateKind::SparseIndex,
-                    ..
-                }
-            )
-            .then(|| spec.shape.first().copied().map(|ratio| (spec.id, ratio)))
-            .flatten()
-        })
-        .collect()
 }
 
 /// Prompt rows a program's captures retain for admission: the widest graph and the narrow one.

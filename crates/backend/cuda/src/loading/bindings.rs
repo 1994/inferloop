@@ -17,7 +17,7 @@ use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::mlp::ProjectionWeight;
 use crate::resident::capture::ple::ple_staging_rows;
 use crate::resident::narrow_kv::NarrowElement;
-use crate::resident::readout::exact_lm_head::ExactLmHeadIndex;
+use crate::resident::weights::exact_lm_head::ExactLmHeadIndex;
 use crate::stored_weights::{STAGING, floats};
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::tuning::select_tiling;
@@ -176,7 +176,6 @@ pub(super) fn empty_weights(device: &CudaDevice, options: &LoadOptions) -> Progr
         rope_frequencies: BTreeMap::new(),
         rope_axes: BTreeMap::new(),
         mrope: false,
-        prompt_scratch: PromptScratchRegistry::default(),
         device_timing: options.device_timing.mode,
         graph_profile: options.diagnostics.graph_profile.clone(),
         graph_scope: options.diagnostics.graph_scope,
@@ -576,6 +575,7 @@ fn draft(
     Ok(Draft {
         graph,
         weights,
+        prompt_scratch: PromptScratchRegistry::default(),
         state_recipe,
     })
 }
@@ -707,7 +707,6 @@ fn draft_weights(
         rope_frequencies: BTreeMap::new(),
         rope_axes: BTreeMap::new(),
         mrope: false,
-        prompt_scratch: PromptScratchRegistry::default(),
         device_timing: target.device_timing,
         graph_profile: target.graph_profile.clone(),
         graph_scope: target.graph_scope,

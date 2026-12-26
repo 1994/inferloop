@@ -11,8 +11,8 @@ use infer_models::{
 };
 
 use super::super::ProgramWeights;
-use super::super::readout::exact_lm_head::ExactLmHeadIndex;
 use crate::kernel_source::runtime::DType;
+use crate::resident::weights::exact_lm_head::ExactLmHeadIndex;
 use std::sync::Arc;
 
 /// Read budget for one BF16 selector codebook.

@@ -8,12 +8,12 @@
 //!
 //! The storage belongs to the shared prompt scratch: it holds the boundary of the latest replay
 //! that named one, and a snapshot copies it before the next prompt replays.
-use super::super::batch::States;
-use super::super::program::{positional_state, spec_state_bytes, state_shapes};
 use super::super::shaped::StateTensor;
 use super::{budget::ordered, chunk};
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::CudaDevice;
+use crate::resident::states::States;
+use crate::resident::states::{positional_state, spec_state_bytes, state_shapes};
 use crate::resident::{ProgramWeights, PromptBoundary};
 use infer_core::{Error, Result, TensorId};
 use infer_ir::{DataflowGraph, TensorOp, TensorSpec};

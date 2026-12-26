@@ -5,10 +5,14 @@
 //! wide prompt arena (2 GB at 2048 lanes for a 248K vocabulary).
 use crate::buffers::{RowMajor, buffer};
 use crate::constants::{DEFAULT_TILE_COLUMNS, DEFAULT_TILE_ROWS};
+use crate::device::device_error as error;
 use crate::kernel_source::runtime::Allocation;
 use crate::resident::nvfp4_gemm;
-use crate::resident::projection_lowering::{Format, Lowering, Mode, lower};
-use crate::resident::{ActivationArena, ProgramWeights, capture::error};
+use crate::resident::projection_lowering::Lowering;
+use crate::resident::projection_lowering::Mode;
+use crate::resident::projection_lowering::lower;
+use crate::resident::weights::format::Format;
+use crate::resident::{ActivationArena, ProgramWeights};
 use crate::strategy::LinearTiling;
 use infer_core::Result;
 use infer_cuda_kernels::contract::{LastRowsKind, LastRowsPlan, Recording};

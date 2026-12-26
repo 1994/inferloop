@@ -6,7 +6,7 @@ use crate::constants::{F32_BYTES, FP8_BLOCK_COLUMNS, GIB};
 use crate::device::{ColdPath, CudaDevice};
 use crate::kernel_source::runtime::{Allocation, bf16, f8e4m3fn};
 use crate::mlp::{Matrix, ProjectionWeight};
-use crate::resident::moe::{ExpertBank, ExpertStorage};
+use crate::resident::weights::experts::{ExpertBank, ExpertStorage};
 use crate::stored_weights::floats;
 use infer_core::{Error, Fault, Result, TensorId};
 use infer_ir::{GroupedIntFormat, TensorOp, TensorStorage};

@@ -3,7 +3,7 @@
 use crate::buffers::buffer;
 use crate::device::{CudaDevice, PinnedUpload, ReadbackSource, Readbacks};
 use crate::kernel_source::runtime::{Allocation, Graph};
-use crate::resident::batch::BatchOutput;
+use crate::resident::readout::activations::BatchOutput;
 use infer_core::{Error, ErrorCode, Result};
 use infer_cuda_kernels::contract::SamplePlan;
 use infer_kernel_api::abi::{SAMPLE_RESULT_WORDS, SampleMode, SampleRow, SampleStatus};

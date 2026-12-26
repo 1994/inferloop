@@ -432,3 +432,13 @@ pub(super) fn allocate(
         .map(|(id, layout)| Ok((id, NarrowState::zeros(device, layout, element)?)))
         .collect()
 }
+
+/// Positions a program over `kv` can reach: its capacity, or fewer when the caches are a paged
+/// pool's shared pages, which no sequence outgrows ([`super::slot_batch::SlotPool::admits`]).
+/// Staging sized past them would be paid for and never written.
+pub(in crate::resident) fn reach(capacity: usize, kv: &NarrowCaches) -> usize {
+    kv.values()
+        .map(|cache| cache.layout().rows)
+        .min()
+        .map_or(capacity, |rows| rows.min(capacity))
+}

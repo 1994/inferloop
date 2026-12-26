@@ -1,6 +1,7 @@
 use super::super::projection_lowering::*;
 use crate::constants::{GEMV_WIDE_OUTPUT_RATIO, SMALL_GEMV_MAX_ROWS};
-use crate::resident::program::ActivationQuantization;
+use crate::resident::weights::ActivationQuantization;
+use crate::resident::weights::format::Format;
 use crate::tuning::pool_dense::Choice as PoolDense;
 use infer_cuda_kernels::contract::RowsKernel;
 

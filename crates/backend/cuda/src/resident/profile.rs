@@ -119,7 +119,7 @@ struct Segment {
 }
 
 /// Boundary events recorded into one captured graph: one per node plus a closing event.
-pub(in crate::resident) struct GraphProfile {
+pub(super) struct GraphProfile {
     device: Runtime,
     segments: Vec<Segment>,
     events: Vec<Arc<CudaEvent>>,
@@ -139,7 +139,7 @@ impl GraphProfile {
     }
 
     /// Record a timing event marking the start of `node`'s kernels in the captured graph.
-    pub(in crate::resident) fn boundary(
+    pub(super) fn boundary(
         &mut self,
         scope: &Recording<'_>,
         node: usize,
@@ -163,7 +163,7 @@ impl GraphProfile {
     }
 
     /// Record the closing event after the last node.
-    pub(in crate::resident) fn finish(&mut self, scope: &Recording<'_>) -> Result<()> {
+    pub(super) fn finish(&mut self, scope: &Recording<'_>) -> Result<()> {
         self.mark(scope)
     }
 
@@ -251,7 +251,7 @@ const fn graph_kind(is_draft: bool) -> TimedGraph {
 
 /// Owns the boundary events of both width-32 prefill graphs; declared after them in
 /// `BatchGraph` so graph executables are destroyed before the events they record.
-pub(in crate::resident) struct PrefillProfile {
+pub(super) struct PrefillProfile {
     path: Option<PathBuf>,
     node_timing: bool,
     timed_graph: TimedGraph,
@@ -262,10 +262,7 @@ pub(in crate::resident) struct PrefillProfile {
 impl PrefillProfile {
     /// Enabled when `DeviceTimingMode::Node` is active or the load names a graph profile.
     #[must_use]
-    pub(in crate::resident) fn for_weights(
-        device: &CudaDevice,
-        weights: &ProgramWeights,
-    ) -> Option<Self> {
+    pub(super) fn for_weights(device: &CudaDevice, weights: &ProgramWeights) -> Option<Self> {
         let node_timing = weights.device_timing == DeviceTimingMode::Node;
         if !node_timing && weights.graph_profile.is_none() {
             return None;
@@ -281,7 +278,7 @@ impl PrefillProfile {
     }
 
     /// The boundary set of the graph being captured: middle chunks or the logits chunk.
-    pub(in crate::resident) const fn graph(&mut self, last: bool) -> &mut GraphProfile {
+    pub(super) const fn graph(&mut self, last: bool) -> &mut GraphProfile {
         if last {
             &mut self.prefill_last
         } else {
@@ -291,7 +288,7 @@ impl PrefillProfile {
 
     /// Publish one JSONL record and/or structured step segments for the completed replay.
     /// Best effort: a profiling failure never fails the request.
-    pub(in crate::resident) fn report(&self, last: bool, tokens: usize, position: usize) {
+    pub(super) fn report(&self, last: bool, tokens: usize, position: usize) {
         let (graph, profile) = if last {
             ("prefill_last", &self.prefill_last)
         } else {
@@ -317,7 +314,7 @@ impl PrefillProfile {
 
 /// Owns the boundary events of the shared slot decode/verify graph; declared after the graph
 /// so the executable drops before the events it records.
-pub(in crate::resident) struct SlotProfile {
+pub(super) struct SlotProfile {
     path: Option<PathBuf>,
     node_timing: bool,
     timed_graph: TimedGraph,
@@ -327,10 +324,7 @@ pub(in crate::resident) struct SlotProfile {
 impl SlotProfile {
     /// Enabled when `DeviceTimingMode::Node` is active or the load names a graph profile.
     #[must_use]
-    pub(in crate::resident) fn for_weights(
-        device: &CudaDevice,
-        weights: &ProgramWeights,
-    ) -> Option<Self> {
+    pub(super) fn for_weights(device: &CudaDevice, weights: &ProgramWeights) -> Option<Self> {
         let node_timing = weights.device_timing == DeviceTimingMode::Node;
         if !node_timing && weights.graph_profile.is_none() {
             return None;
@@ -344,13 +338,13 @@ impl SlotProfile {
     }
 
     /// The boundary set of the slot decode graph being captured.
-    pub(in crate::resident) const fn graph(&mut self) -> &mut GraphProfile {
+    pub(super) const fn graph(&mut self) -> &mut GraphProfile {
         &mut self.graph
     }
 
     /// Publish one JSONL record and/or structured step segments for the completed replay.
     /// Best effort: a profiling failure never fails the request.
-    pub(in crate::resident) fn report(&self, name: &str, lanes: usize, position: usize) {
+    pub(super) fn report(&self, name: &str, lanes: usize, position: usize) {
         if let Some(path) = &self.path
             && let Err(error) = self
                 .graph

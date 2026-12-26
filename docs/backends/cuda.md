@@ -99,7 +99,7 @@ BF16 arena 里仍有一部分槽是 F32，由 `ActivationArena::wide_tensors` �
 | 接入新 kernel 或外部库 | `contract/catalog.rs` 声明 cell（契约、几何、目标、制品）；实现进 `aot/` 或 `tile/` 并经 `Kernels` 录制 | 在 host 按框架或型号分支、绕过目录自选实现 |
 | 新增架构 | `target.rs`、新架构制品、tuning 候选与 baseline | 在 host 按 GPU 型号分支 |
 | 改 KV / 状态 | `executor/state.rs`；逻辑生命周期在 `engine/state` | 在后端重建页表或前缀语义 |
-| 改图 / capture | `resident/capture.rs`、`program.rs`、`arena.rs`、`capacity.rs` | 复制第二套 slot 或图 |
+| 改图 / capture | `resident/capture.rs`、`program.rs`、`arena.rs`、`planning/capacity.rs` | 复制第二套 slot 或图 |
 | 改提交 / 资源 | `executor/provider.rs`、`owner/`、`submission.rs`、`execution.rs` | 绕过 `BackendProvider` 契约 |
 | 改调优 | `tuning/**` | 用设备名或环境变量分派 |
 

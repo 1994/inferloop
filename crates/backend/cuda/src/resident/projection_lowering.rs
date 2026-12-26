@@ -2,15 +2,16 @@
 //! the capture mode decide what records before anything does, so the modes that capture a
 //! projection (one lane, gathered verify rows, slot rows in place, prompt tiles, the prompt
 //! logits row) cannot drift apart: each passes its mode and records the decision.
-use super::capture::error;
+
 use super::pool_gemv;
-use super::program::ActivationQuantization;
 #[cfg(test)]
 use super::small_gemm;
 use crate::constants::{
     FUSED_VERIFY_LANES, GEMV_WIDE_OUTPUT_RATIO, NVFP4_GROUP_SIZE, SMALL_GEMV_MAX_ROWS,
 };
-use crate::mlp::ProjectionWeight;
+use crate::device::device_error as error;
+use crate::resident::weights::ActivationQuantization;
+use crate::resident::weights::format::Format;
 use crate::tuning::pool_dense::{self, Choice as PoolDense};
 use crate::tuning::projection_budget::ProjectionShape;
 use infer_core::Result;
@@ -55,28 +56,6 @@ pub(super) enum Mode {
     /// A block-draft projection over F32 activations; `split` says whether the proposal owns
     /// a split-K partial buffer for this output width.
     Draft { split: bool },
-}
-
-/// The encoding of a projection weight, which is all the lowering reads of it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Format {
-    Dense,
-    Fp8,
-    Fp8Block,
-    Fp4,
-    GroupedInt,
-}
-
-impl Format {
-    pub(super) const fn of(weight: &ProjectionWeight) -> Self {
-        match weight {
-            ProjectionWeight::Dense(_) => Self::Dense,
-            ProjectionWeight::Fp8(..) => Self::Fp8,
-            ProjectionWeight::Fp8Block(..) => Self::Fp8Block,
-            ProjectionWeight::Fp4(..) => Self::Fp4,
-            ProjectionWeight::GroupedInt { .. } => Self::GroupedInt,
-        }
-    }
 }
 
 /// Activations quantized before the matching low-precision GEMM.

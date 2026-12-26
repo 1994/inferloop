@@ -2,10 +2,11 @@
 
 use crate::buffers::buffer;
 use crate::constants::{F32_BYTES, KV_BLOCK_TOKENS};
+use crate::device::device_error as error;
 use crate::device::{CudaDevice, DeviceProfile};
 use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::resident::attention_lowering::Prepared;
-use crate::resident::capture::error;
+
 use crate::resident::launch_eligibility::{self, takes_oxide};
 use crate::tuning::attention::Choice;
 use crate::tuning::attention::Shape;

@@ -10,13 +10,13 @@ use crate::launch::ragged_batch::{
     RAGGED_META_POSITION_OFFSET, RAGGED_META_STRIDE, SegmentInput, SegmentRole, pack_into,
 };
 use crate::mlp::{Matrix, ProjectionWeight};
-use crate::resident::arena::ActivationDtype;
 use crate::resident::narrow_kv::{KvLayout, NarrowCaches, NarrowElement, NarrowState};
 use crate::resident::ragged_program::{
     DescriptorLayout, RaggedAttentionInfo, RaggedConfig, RaggedProgram, RaggedStateBinding,
     check_eligible, readout_rungs,
 };
 use crate::resident::slot_batch::states::SlotStates;
+use crate::resident::weights::activation::ActivationDtype;
 use crate::resident::{DeviceProgram, ProgramWeights, PromptBoundary, PromptScratchRegistry};
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::{AttentionProfile, RecurrentProfile};
@@ -123,7 +123,6 @@ fn base_weights(activation_dtype: ActivationDtype, kv_element: NarrowElement) ->
     ProgramWeights {
         kernels: Arc::new(tile_kernels(0)),
         mrope: false,
-        prompt_scratch: PromptScratchRegistry::default(),
         autotune: false,
         resident_tuning: Arc::new(ResidentTuningSession::with_machine_table()),
         chunked_recurrent: false,
@@ -875,6 +874,7 @@ fn setup_harness(
                 device,
                 &fixture.graph,
                 &fixture.weights,
+                &PromptScratchRegistry::default(),
                 SEQ_CAPACITY,
                 HIDDEN,
                 VOCAB,
@@ -905,6 +905,7 @@ fn check_mixed_step(
         device,
         &h.fixture.graph,
         &h.fixture.weights,
+        &PromptScratchRegistry::default(),
         SEQ_CAPACITY,
         HIDDEN,
         VOCAB,

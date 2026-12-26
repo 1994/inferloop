@@ -8,9 +8,10 @@ use crate::device::vendor_fp8::{BlockGemm, Gemm};
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::{f4e2m1fnx2, f8e4m3fn};
 use crate::mlp::ProjectionWeight;
-use crate::resident::batch_projection::pool_vendor_extents;
+use crate::resident::ProgramWeights;
+use crate::resident::nvfp4_gemm::mlp_plan::MlpPlan;
+use crate::resident::pool_vendor::pool_vendor_extents;
 use crate::resident::projection_lowering::single_lane;
-use crate::resident::{ProgramWeights, prefill_projection::MlpPlan};
 use crate::strategy::LinearTiling;
 use crate::strategy::projection::vendor_dense;
 use crate::tuning::pool_dense;
@@ -380,7 +381,7 @@ impl Workspace {
         weights: &ProgramWeights,
         projection: &SwigluProjection,
     ) -> Result<()> {
-        use crate::resident::program::ActivationQuantization;
+        use crate::resident::weights::ActivationQuantization;
         let weight = |id| {
             weights
                 .projections

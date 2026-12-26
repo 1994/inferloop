@@ -12,6 +12,7 @@ use crate::kernel_source::runtime::bf16;
 use crate::launch::greedy::TILE_SEARCH;
 use crate::mlp::ProjectionWeight;
 use crate::resident::ActivationDtype;
+use crate::resident::PromptScratchRegistry;
 use crate::resident::arena::ActivationArena;
 use crate::resident::fusion_batch;
 use crate::resident::fusion_batch::required_bytes;
@@ -22,9 +23,9 @@ pub(super) use crate::resident::planning::state_recipe::{
     compile_state_recipe, empty_state_recipe,
 };
 use crate::resident::readout::prompt_logits;
-use crate::resident::recurrent_prefill::{
-    boundary_bytes, ordered_width, required_bytes as recurrent_prefill_required_bytes,
-};
+use crate::resident::recurrent_lowering::ordered_width;
+use crate::resident::recurrent_prefill::boundary_bytes;
+use crate::resident::recurrent_prefill::required_bytes as recurrent_prefill_required_bytes;
 use crate::resident::slot_batch::SlotPool;
 use crate::resident::slot_batch::narrow_widths;
 use crate::resident::sparse_scratch_bytes;
@@ -566,6 +567,7 @@ impl LoadedModel {
         let mut bytes = missing_prompt_scratch_bytes(
             &self.graph,
             &self.weights,
+            &self.prompt_scratch,
             ProgramGeometry::new(&self.weights, private),
             profile,
         )?;
@@ -575,6 +577,7 @@ impl LoadedModel {
                 missing_prompt_scratch_bytes(
                     &draft.graph,
                     &draft.weights,
+                    &draft.prompt_scratch,
                     ProgramGeometry::new(&draft.weights, true),
                     profile,
                 )?,
@@ -704,6 +707,7 @@ pub(super) fn funded_kv_tokens(
 pub(super) fn missing_prompt_scratch_bytes(
     graph: &DataflowGraph,
     weights: &ProgramWeights,
+    scratch: &PromptScratchRegistry,
     geometry: ProgramGeometry,
     profile: &DeviceProfile,
 ) -> Result<u64> {
@@ -711,7 +715,7 @@ pub(super) fn missing_prompt_scratch_bytes(
     let widths = geometry.prompt_widths();
     let widest = widths.first().copied().unwrap_or(0);
     for width in widths {
-        if !weights.prompt_scratch.is_allocated(width)? {
+        if !scratch.is_allocated(width)? {
             bytes = add(
                 bytes,
                 width_scratch_bytes(graph, weights, (width, widest), profile)?,
@@ -1140,7 +1144,7 @@ pub(super) fn program_price(
 /// normalized rows per lane, except where batched prompt fusion covers the prompt graph and only
 /// decode and verification lanes keep their own.
 /// Prompt-graph scratch one program allocates once and shares across its sequences
-/// (`resident::planning::prompt_scratch`): per prompt width, the arena with its one logits row
+/// (`resident::prompt_scratch`): per prompt width, the arena with its one logits row
 /// (`prompt_logits`), the chunked recurrent workspace and the fusion workspace.
 pub(super) fn prompt_scratch_bytes(
     graph: &DataflowGraph,

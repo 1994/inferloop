@@ -1,5 +1,6 @@
 //! Admission quotes against the actual tensors allocated for small draft geometries.
 use super::super::*;
+use crate::device::device_error;
 
 fn geometry() -> Geometry {
     Geometry {

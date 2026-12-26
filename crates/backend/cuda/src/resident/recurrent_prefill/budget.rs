@@ -3,6 +3,7 @@ use super::prepared;
 use crate::constants::F32_BYTES;
 use crate::constants::GDN_PROJECTED_INPUTS;
 use crate::resident::ProgramWeights;
+use crate::resident::recurrent_lowering::{ORDERED_DIM, ordered_width};
 use infer_core::{Error, Result};
 use infer_ir::{DataflowGraph, TensorNode, TensorOp};
 use std::collections::BTreeSet;
@@ -28,8 +29,8 @@ pub fn ordered(node: &TensorNode, weights: &ProgramWeights, lanes: usize) -> boo
     else {
         return false;
     };
-    super::ordered_width(lanes)
-        && key_dim == super::ORDERED_DIM
+    ordered_width(lanes)
+        && key_dim == ORDERED_DIM
         && value_dim == key_dim
         && key_heads > 0
         && value_heads > 0

@@ -10,17 +10,17 @@
 //! products, TF32 for the triangular inverse);
 //! [`kernels::chunk_scan`] then carries the F32 state across chunks with four BF16 products per
 //! chunk, as the FLA and `FlashInfer` kernels do.
-use super::super::capture::error;
+
 use crate::buffers::buffer;
 use crate::device::CudaDevice;
+use crate::device::device_error as error;
 use crate::kernel_source::runtime::{Allocation, bf16};
+use crate::resident::recurrent_lowering::{CHUNK, ORDERED_DIM};
 use infer_core::Result;
 use infer_cuda_kernels::contract::{
     Bf16, Buffer, ChunkBf16Buffers, ChunkBuffers, FloatBuffer, Recording, Recurrent, RecurrentShape,
 };
 
-/// Tokens per chunk.
-pub(super) const CHUNK: usize = 64;
 #[cfg(test)]
 #[cfg(feature = "cuda-tile")]
 pub(super) use crate::kernel_source::tile::recurrent::recurrent_chunk as kernels;
@@ -81,7 +81,7 @@ impl Scratch {
 
 /// Whether the chunked rule covers this geometry.
 pub(super) const fn enabled(dim: usize, lanes: usize) -> bool {
-    dim == super::ORDERED_DIM && lanes >= CHUNK && lanes.is_multiple_of(CHUNK)
+    dim == ORDERED_DIM && lanes >= CHUNK && lanes.is_multiple_of(CHUNK)
 }
 
 /// F32 operands of [`record`] besides the state.

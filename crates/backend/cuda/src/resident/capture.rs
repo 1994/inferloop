@@ -7,24 +7,21 @@ pub(in crate::resident) mod sparse_attention;
 pub(in crate::resident) mod state;
 mod stream_residual;
 
+use super::arena::SlotMemory;
 use super::attention_decode;
-use super::batch;
 use super::narrow_kv;
 use super::norm_lowering::layout;
 use super::norm_rope;
 use super::nvfp4_gemm;
-use super::planning::profile;
-use super::program;
-use super::projection_lowering::{Format, Lowering, Mode, lower};
+use super::profile;
+use super::projection_lowering::Lowering;
+use super::projection_lowering::Mode;
+use super::projection_lowering::lower;
 #[cfg(test)]
 use super::small_gemm;
 #[cfg(all(test, feature = "cuda-tile"))]
 use super::tests::gated_norm_discovery;
-use super::{
-    ActivationArena, ProgramWeights,
-    arena::{ActivationDtype, SlotMemory},
-    program::FusionWeights,
-};
+use super::{ActivationArena, ProgramWeights};
 use crate::buffers::{RowMajor, buffer};
 use crate::constants::CB_DECODE_SLOTS;
 use crate::constants::DEFAULT_TILE_COLUMNS;
@@ -32,8 +29,13 @@ use crate::constants::DEFAULT_TILE_ROWS;
 #[cfg(test)]
 use crate::constants::GEMV_WIDE_OUTPUT_RATIO;
 use crate::device::CudaDevice;
-use crate::device::device_error;
+use crate::device::device_error as error;
 use crate::kernel_source::jit::JitOptions;
+use crate::kernel_source::runtime::Allocation;
+use crate::resident::states::States;
+use crate::resident::weights::FusionWeights;
+use crate::resident::weights::activation::ActivationDtype;
+use crate::resident::weights::format::Format;
 use crate::strategy::LinearTiling;
 use crate::tuning::gated_norm::options as gated_norm_options;
 use infer_core::Error;
@@ -45,7 +47,6 @@ use infer_cuda_kernels::contract::{
     NormPlan, ProductBf16Buffers, ProductBuffers, Recording, SplitPlan, UnaryOp,
 };
 use infer_ir::{DataflowGraph, FusedRun, GateActivation, GatedProduct, TensorNode, TensorOp};
-use std::fmt::Display;
 
 /// How activation slots are bound for one captured node.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,7 +77,7 @@ pub(super) struct Capture<'a> {
     pub nvfp4: &'a mut nvfp4_gemm::Workspace,
     pub attention: &'a mut attention_decode::Workspace,
     pub fp8_states: &'a mut narrow_kv::NarrowCaches,
-    pub states: &'a mut batch::States,
+    pub states: &'a mut States,
     pub metadata: Buffer<'a, i32>,
     /// Logical-to-physical KV block ids for the sequence this capture belongs to; kernels
     /// resolve every KV position through it. A program that owns its cache maps it as the
@@ -84,16 +85,12 @@ pub(super) struct Capture<'a> {
     pub table: Buffer<'a, i32>,
     pub external: Buffer<'a, f32>,
     pub capacity: usize,
-    pub fusion: &'a mut Option<program::FusionWorkspace>,
+    pub fusion: &'a mut Option<FusionWorkspace>,
     pub mode: CaptureMode,
 }
 
 /// Narrowest split part the tiled split kernel takes.
 const TILED_SPLIT_WIDTH: usize = 32;
-
-pub(super) fn error(message: impl Display + 'static) -> Error {
-    device_error(message)
-}
 
 /// A draft's embedding and hidden rows through their fusion norm; the reduction width follows
 /// the dimension alone.
@@ -1098,4 +1095,28 @@ impl Capture<'_> {
 /// Resident capture records decoder programs; encoder operators run on an encoder path.
 fn encoder_only() -> Error {
     Error::unsupported("encoder-only operator runs on a CUDA encoder path, not in resident capture")
+}
+
+/// Rows one lane's fusion writes: the gathered embedding and the normalized projection input.
+pub(super) struct FusionWorkspace {
+    pub embedding: Allocation<f32>,
+    pub normalized: Allocation<f32>,
+}
+
+impl FusionWorkspace {
+    pub(super) fn allocate(
+        device: &CudaDevice,
+        hidden: usize,
+        enabled: bool,
+    ) -> Result<Option<Self>> {
+        let fusion = if enabled {
+            Some(Self {
+                embedding: device.runtime().zeros(hidden)?,
+                normalized: device.runtime().zeros(2 * hidden)?,
+            })
+        } else {
+            None
+        };
+        Ok(fusion)
+    }
 }

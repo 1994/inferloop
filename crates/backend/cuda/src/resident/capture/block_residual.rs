@@ -3,11 +3,13 @@
 //! They record through the hand-written block-residual kernels. Rows follow the capture mode: a
 //! flat or per-lane capture holds decode lanes with their own metadata rows, a prefill capture one
 //! sequence's prompt chunk; other modes refuse them rather than read metadata they do not hold.
-use super::{Capture, CaptureMode, error};
+use super::{Capture, CaptureMode};
 use crate::buffers::{buffer, kv_cache};
 use crate::constants::KV_BLOCK_TOKENS;
-use crate::resident::arena::{ActivationDtype, SlotMemory};
+use crate::device::device_error as error;
+use crate::resident::arena::SlotMemory;
 use crate::resident::shaped::StateTensor;
+use crate::resident::weights::activation::ActivationDtype;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
     AppendBuffers, AttentionOperands, BiasedAttention, BlockResidual, Buffer, CONV_HISTORY,

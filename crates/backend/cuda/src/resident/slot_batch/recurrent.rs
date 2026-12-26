@@ -7,17 +7,18 @@
 #[cfg(test)]
 #[cfg(feature = "cuda-tile")]
 pub use crate::kernel_source::tile::recurrent::slot_recurrent as fused;
+use crate::resident::recurrent_parameters::covers;
 
 use crate::buffers::buffer;
 use crate::constants::GDN_PROJECTED_INPUTS;
 use crate::device::CudaDevice;
+use crate::device::device_error as error;
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::Attribute;
-use crate::resident::recurrent_lowering::Recurrence;
-use crate::resident::{
-    ActivationArena, ActivationDtype, ProgramWeights, arena::SlotMemory, batch::States,
-    capture::error, shaped::StateTensor,
-};
+use crate::resident::arena::SlotMemory;
+use crate::resident::shaped::StateTensor;
+use crate::resident::states::States;
+use crate::resident::{ActivationArena, ActivationDtype, ProgramWeights};
 use infer_core::Result;
 use infer_core::{Error, TensorId};
 use infer_cuda_kernels::contract::{
@@ -245,13 +246,6 @@ pub(in crate::resident) fn value_split(
         lower
     };
     Ok(selected.max(minimum))
-}
-
-/// Whether `node` is a recurrent state writer the fused verify/commit pair covers.
-pub(in crate::resident) fn covers(node: &TensorNode) -> bool {
-    node.outputs.len() == 1
-        && node.states.len() == 1
-        && matches!(Recurrence::of(&node.op), Ok(Some(_)))
 }
 
 /// One lane's row of a slot the arena hands out by slice.

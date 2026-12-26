@@ -1,9 +1,11 @@
 use super::super::capture;
-use super::{Capture, error};
+use super::Capture;
 use crate::buffers::{buffer, kv_cache};
-use crate::resident::arena::{ActivationDtype, SlotMemory};
+use crate::device::device_error as error;
+use crate::resident::arena::SlotMemory;
 use crate::resident::recurrent_lowering::{Delta, Lowering, Mode, Recurrence, lower};
 use crate::resident::shaped::StateTensor;
+use crate::resident::weights::activation::ActivationDtype;
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{
     Bf16, Buffer, ConvBf16Buffers, ConvBuffers, ConvKernel, DeltaBf16Buffers, DeltaBuffers,

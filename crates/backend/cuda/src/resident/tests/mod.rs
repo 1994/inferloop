@@ -37,6 +37,7 @@ mod fp8_quant_reduction;
 mod fusion_batch;
 #[cfg(feature = "cuda-tile")]
 pub mod gated_norm_discovery;
+mod geometry;
 #[cfg(feature = "cuda-tile")]
 mod metadata_check;
 #[cfg(feature = "cuda-tile")]

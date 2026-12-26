@@ -1,9 +1,10 @@
 //! Fused per-head RMS normalization + rotary position embedding dispatch.
 #[cfg(test)]
 use super::tests::prefill_demand;
-use super::{ActivationArena, ActivationDtype, ProgramWeights, capture::error};
+use super::{ActivationArena, ActivationDtype, ProgramWeights};
 use crate::buffers::buffer;
 use crate::constants::METADATA_FIELDS;
+use crate::device::device_error as error;
 use crate::kernel_source::runtime::Allocation;
 use crate::launch::ragged_batch::RAGGED_META_STRIDE;
 use infer_core::{Result, TensorId};

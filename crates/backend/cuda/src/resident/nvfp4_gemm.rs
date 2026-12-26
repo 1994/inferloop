@@ -2,6 +2,7 @@
 #[cfg(test)]
 #[cfg(feature = "cuda-tile")]
 pub use crate::kernel_source::tile::projection::nvfp4_gemm as kernels;
+pub(super) mod mlp_plan;
 mod quant_reuse;
 mod workspace;
 use super::projection_lowering::Quantized;

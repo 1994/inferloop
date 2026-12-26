@@ -1,12 +1,13 @@
 //! Per-token/head F32 normalization and gating shared across independent state columns.
-use super::super::capture::error;
+
 use super::chunk::{self, BoundaryState};
-use super::{ORDERED_DIM, ordered_width};
 use crate::buffers::Operand;
 use crate::buffers::buffer;
 use crate::constants::F32_BYTES;
 use crate::constants::GDN_PROJECTED_INPUTS;
+use crate::device::device_error as error;
 use crate::kernel_source::runtime::Allocation;
+use crate::resident::recurrent_lowering::{ORDERED_DIM, ordered_width};
 use crate::{device::CudaDevice, resident::ProgramWeights};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{

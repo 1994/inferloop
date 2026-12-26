@@ -35,7 +35,6 @@ pub fn prepare(
     let mut weights = ProgramWeights {
         kernels: model.device.kernels(),
         mrope: false,
-        prompt_scratch: PromptScratchRegistry::default(),
         autotune: false,
         resident_tuning: Arc::new(ResidentTuningSession::with_store(TuningStore::at(
             table_path_from(var_os),
@@ -104,6 +103,7 @@ pub fn prepare(
         &model.device,
         &model.package.graph,
         &weights,
+        &PromptScratchRegistry::default(),
         model.capacity,
         config.hidden_size,
         config.vocab_size,

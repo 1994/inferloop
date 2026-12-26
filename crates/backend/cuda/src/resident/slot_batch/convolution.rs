@@ -1,14 +1,14 @@
 //! Read-only three-candidate convolution verification across the pool's slot axis.
-use super::{
-    recurrent::{LANES, Staging, covers},
-    states::VerifyBatch,
-};
+use super::recurrent::LANES;
+use super::recurrent::Staging;
+use super::states::VerifyBatch;
 use crate::buffers::buffer;
 use crate::constants::METADATA_FIELDS;
+use crate::device::device_error as error;
 use crate::kernel_source::runtime::Allocation;
+use crate::resident::recurrent_parameters::covers;
 use crate::resident::{
-    ActivationArena, ActivationDtype, ProgramWeights, arena::SlotMemory, capture::error,
-    shaped::StateTensor,
+    ActivationArena, ActivationDtype, ProgramWeights, arena::SlotMemory, shaped::StateTensor,
 };
 use infer_core::Result;
 use infer_cuda_kernels::contract::{

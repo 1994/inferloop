@@ -8,12 +8,13 @@ use crate::launch::attention_mma::catalog::KV_HEADS;
 use crate::launch::attention_mma::catalog::workspace_bytes;
 use crate::resident::NarrowElement;
 use crate::resident::PromptScratchRegistry;
-use crate::resident::arena::{ActivationArena, ActivationDtype};
+use crate::resident::arena::ActivationArena;
 use crate::resident::launch_eligibility::eligible;
 use crate::resident::launch_eligibility::eligible_with_role;
 use crate::resident::launch_eligibility::node_eligible;
 use crate::resident::planning::state_recipe::{kv_block_bytes, tensor_state_recipe};
 use crate::resident::slot_batch::SlotPool;
+use crate::resident::weights::activation::ActivationDtype;
 use crate::tests::support::fixture_graph;
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::{
@@ -35,7 +36,6 @@ fn fixture_weights() -> ProgramWeights {
     ProgramWeights {
         kernels: Arc::new(tile_kernels(0)),
         mrope: false,
-        prompt_scratch: PromptScratchRegistry::default(),
         autotune: false,
         resident_tuning: Arc::new(ResidentTuningSession::with_machine_table()),
         chunked_recurrent: false,
@@ -717,7 +717,13 @@ fn pending_prompt_scratch_prices_only_uncached_captured_widths() -> Result<()> {
     for private in [false, true] {
         let geometry = ProgramGeometry::new(&weights, private);
         assert_eq!(
-            missing_prompt_scratch_bytes(&graph, &weights, geometry, &profile)?,
+            missing_prompt_scratch_bytes(
+                &graph,
+                &weights,
+                &PromptScratchRegistry::default(),
+                geometry,
+                &profile
+            )?,
             prompt_scratch_bytes(&graph, &weights, geometry, &profile)?
         );
     }
@@ -725,6 +731,7 @@ fn pending_prompt_scratch_prices_only_uncached_captured_widths() -> Result<()> {
         missing_prompt_scratch_bytes(
             &graph,
             &weights,
+            &PromptScratchRegistry::default(),
             ProgramGeometry {
                 verification: 0,
                 prompts: [0, 0]

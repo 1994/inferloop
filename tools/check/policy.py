@@ -1038,7 +1038,7 @@ COLD_PATH_ALLOWED = {
         "crates/backend/cuda/src/loading/",
         "crates/backend/cuda/src/executor/capabilities.rs",
         "crates/backend/cuda/src/resident/encoder.rs",
-        "crates/backend/cuda/src/resident/readout/exact_lm_head.rs",
+        "crates/backend/cuda/src/resident/weights/exact_lm_head.rs",
     ),
     "tuning": (
         "crates/backend/cuda/src/device/cold_path.rs",
@@ -1077,7 +1077,7 @@ COLD_PATH_LEGACY_BUDGET = {
     "crates/backend/cuda/src/loading/vision.rs": 1,
     "crates/backend/cuda/src/resident/block_draft/mod.rs": 1,
     "crates/backend/cuda/src/resident/narrow_kv.rs": 1,
-    "crates/backend/cuda/src/resident/planning/prompt_scratch.rs": 2,
+    "crates/backend/cuda/src/resident/prompt_scratch.rs": 2,
     "crates/backend/cuda/src/resident/program.rs": 1,
     "crates/backend/cuda/src/resident/slot_batch.rs": 2,
 }

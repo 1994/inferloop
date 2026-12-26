@@ -60,7 +60,6 @@ fn empty_check_weights(device: &CudaDevice) -> ProgramWeights {
     ProgramWeights {
         kernels: device.kernels(),
         mrope: false,
-        prompt_scratch: PromptScratchRegistry::default(),
         autotune: false,
         resident_tuning: Arc::new(ResidentTuningSession::with_store(TuningStore::at(
             table_path_from(var_os),
@@ -174,7 +173,15 @@ fn check_projection(
     graph.hidden = Some(hidden);
     graph.logits = Some(logits);
     add_rope(device, &op, &mut weights)?;
-    let mut program = DeviceProgram::new(device, &graph, &weights, 64, inputs[0].len(), 256)?;
+    let mut program = DeviceProgram::new(
+        device,
+        &graph,
+        &weights,
+        &PromptScratchRegistry::default(),
+        64,
+        inputs[0].len(),
+        256,
+    )?;
     batch::prompt32(device, &graph, &mut weights, &op, &inputs, initial.as_ref())?;
     drop(weights);
     replay(&mut program, &op, &inputs, initial.as_ref())?;

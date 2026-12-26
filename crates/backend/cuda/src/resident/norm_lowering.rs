@@ -2,10 +2,9 @@
 //! prompt norm fuses into its low-precision consumer are decided here, before anything records,
 //! so the capture modes and the prompt plan cannot drift apart.
 use super::fp8_quant_reduction::parallel_columns;
-use super::norm_fp4::eligible_columns as fp4_columns;
-use super::program::ActivationQuantization;
-use super::projection_lowering::Format;
-use crate::constants::FP8_BLOCK_COLUMNS;
+use crate::constants::{FP8_BLOCK_COLUMNS, NVFP4_QUANT_CODES_TILE};
+use crate::resident::weights::ActivationQuantization;
+use crate::resident::weights::format::Format;
 use infer_cuda_kernels::contract::NormLayout;
 
 /// Rows per block of the row-tiled norm kernel, fixed in the kernel.
@@ -92,4 +91,17 @@ pub(super) fn fusion(norm: Norm, consumer: Consumer) -> Option<Fusion> {
         }
         _ => None,
     }
+}
+
+/// Full quantizer windows retain the canonical RMS reduction layout. Partial windows use
+/// separate normalization: the fused compiler layout can otherwise change F32 rounding.
+const QUANT_COLUMNS: usize = NVFP4_QUANT_CODES_TILE[1] * 2;
+
+/// Bound the fused register tile to the measured normalization reduction range.
+const MAX_PADDED_COLUMNS: usize = 8192;
+
+pub const fn fp4_columns(columns: usize) -> bool {
+    columns > NORM_ROWS_MAX_DIMENSION
+        && columns <= MAX_PADDED_COLUMNS
+        && columns.is_multiple_of(QUANT_COLUMNS)
 }

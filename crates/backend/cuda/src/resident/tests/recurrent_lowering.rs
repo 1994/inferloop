@@ -1,6 +1,7 @@
 use super::super::recurrent_lowering::*;
 use crate::constants::CONV_KERNEL_SIZE;
-use crate::resident::recurrent_prefill::{ORDERED_BLOCK, ORDERED_DIM};
+use crate::resident::recurrent_lowering::ORDERED_BLOCK;
+use crate::resident::recurrent_lowering::ORDERED_DIM;
 use infer_ir::TensorOp;
 use infer_ir::ValueHeadOrder;
 

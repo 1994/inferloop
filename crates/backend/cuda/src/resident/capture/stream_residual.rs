@@ -1,6 +1,7 @@
 //! Stream-residual decoder operators (stream-residual decoder topology) in a captured graph.
-use super::{Capture, CaptureMode, error};
+use super::{Capture, CaptureMode};
 use crate::buffers::buffer;
+use crate::device::device_error as error;
 use crate::resident::arena::SlotMemory;
 #[cfg(test)]
 use crate::resident::small_gemm;

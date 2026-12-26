@@ -5,12 +5,13 @@ use super::super::norm_fp4;
 use super::super::norm_lowering::{Consumer, Fusion, Norm, fusion};
 #[cfg(test)]
 use super::super::norm_maximum;
-use super::super::program::ActivationQuantization;
-use super::super::projection_lowering::Format;
-use super::super::{ActivationArena, ProgramWeights, capture::error, nvfp4_gemm::Workspace};
+use super::super::{ActivationArena, ProgramWeights, nvfp4_gemm::Workspace};
 use super::MlpPlan;
 use crate::buffers::RowMajor;
+use crate::device::device_error as error;
 use crate::mlp::ProjectionWeight;
+use crate::resident::weights::ActivationQuantization;
+use crate::resident::weights::format::Format;
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{Buffer, Recording};
 use infer_ir::{TensorNode, TensorOp};
