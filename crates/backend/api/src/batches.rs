@@ -225,7 +225,7 @@ impl<C> BatchArena<C> {
     pub fn apply<T>(
         &self,
         handle: BatchLease,
-        launch: impl FnOnce(&StepPlan, &[ExecutionTask]) -> Result<T>,
+        launch: impl FnOnce(&Arc<StepPlan>, &[ExecutionTask]) -> Result<T>,
     ) -> Result<T> {
         let slot = self.slot(handle)?;
         slot.state

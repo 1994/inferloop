@@ -39,9 +39,9 @@ fn measured_step(
     program: &ExecutionProgram,
     tasks: &[ExecutionTask],
 ) -> TestResult<serde_json::Value> {
-    let plan = plan(backend, program, tasks)?;
+    let plan = Arc::new(plan(backend, program, tasks)?);
     let started = Instant::now();
-    let mut ticket = backend.submit_borrowed(program, &plan, tasks)?;
+    let mut ticket = backend.submit(program, &plan, tasks)?;
     let submitted = started.elapsed();
     let mut polls = 0;
     let mut poll_wall = Duration::ZERO;

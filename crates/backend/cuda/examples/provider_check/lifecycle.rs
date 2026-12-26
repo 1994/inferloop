@@ -2,6 +2,7 @@ use infer_backend_cuda::executor::CudaBackend;
 use infer_core::{DecisionId, Error, KernelId, Result, StageId, StateId, StepId};
 use infer_ir::{ExecutionProgram, ExecutionRole, ExecutionTask, PlannedWork, StepPlan, TaskOutput};
 use infer_spi::{BackendProvider, StateReservation};
+use std::sync::Arc;
 use std::{
     thread::yield_now,
     time::{Duration, Instant},
@@ -36,12 +37,12 @@ pub fn submit(
     tasks: &[ExecutionTask],
     count: usize,
 ) -> Result<Vec<TaskOutput>> {
-    let step = step(program, tasks, count);
-    let mut ticket = backend.submit_borrowed(program, &step, tasks)?;
+    let step = Arc::new(step(program, tasks, count));
+    let mut ticket = backend.submit(program, &step, tasks)?;
     if backend.trim_state_pool().is_ok()
         || backend.release_state(tasks[0].state).is_ok()
         || backend.reset_state(tasks[0].state).is_ok()
-        || backend.submit_borrowed(program, &step, tasks).is_ok()
+        || backend.submit(program, &step, tasks).is_ok()
     {
         return Err(Error::invariant(
             "CUDA pending completion did not retain state ownership",
@@ -91,7 +92,7 @@ pub fn invalid_submissions(
 ) -> Result<()> {
     let mut plan = step(program, tasks, tasks[0].tokens.len());
     plan.work[0].token_count += 1;
-    if backend.submit_borrowed(program, &plan, tasks).is_ok() {
+    if backend.submit(program, &Arc::new(plan), tasks).is_ok() {
         return Err(Error::invariant("CUDA invalid cursor accepted"));
     }
     let mut wrong = program.clone();

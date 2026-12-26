@@ -163,8 +163,8 @@ fn complete_task(
     };
     let mut ticket = backend.submit(
         program,
-        &step,
-        vec![ExecutionTask {
+        &Arc::new(step),
+        &[ExecutionTask {
             generated_tokens: 0,
             plain_greedy,
             publish_prefix: None,

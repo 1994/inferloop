@@ -334,8 +334,8 @@ impl BackendProvider for HeldBackend {
     fn submit(
         &mut self,
         program: &ExecutionProgram,
-        step: &StepPlan,
-        tasks: Vec<ExecutionTask>,
+        step: &Arc<StepPlan>,
+        tasks: &[ExecutionTask],
     ) -> Result<Self::Ticket> {
         self.inner.submit(program, step, tasks)
     }

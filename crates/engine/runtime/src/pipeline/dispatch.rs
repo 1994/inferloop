@@ -195,34 +195,30 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
                 .find(|program| program.id == step.program)
                 .ok_or_else(|| Error::invariant("unknown pipeline step program"))?
         };
-        let ticket =
-            match self
-                .backend
-                .submit_shared_borrowed(program, step.clone(), &prepared.tasks)
-            {
-                Ok(ticket) => ticket,
-                Err(error) if error.code == infer_core::ErrorCode::Capacity => {
-                    // A full owner lane has no ticket and owns no new GPU work. Keep requests
-                    // runnable, preserve their reservations, and retry within their queue deadline.
-                    return Ok(Vec::new());
+        let ticket = match self.backend.submit(program, step, &prepared.tasks) {
+            Ok(ticket) => ticket,
+            Err(error) if error.code == infer_core::ErrorCode::Capacity => {
+                // A full owner lane has no ticket and owns no new GPU work. Keep requests
+                // runnable, preserve their reservations, and retry within their queue deadline.
+                return Ok(Vec::new());
+            }
+            Err(error) => {
+                self.retain_diagnostic(
+                    DiagnosticCode::SubmissionFailed,
+                    &error,
+                    None,
+                    Some(step.id),
+                );
+                let outputs = self.fail_step(step, &error)?;
+                if matches!(
+                    error.code,
+                    infer_core::ErrorCode::Backend | infer_core::ErrorCode::Invariant
+                ) {
+                    self.isolate(DiagnosticCode::SubmissionFailed, &error);
                 }
-                Err(error) => {
-                    self.retain_diagnostic(
-                        DiagnosticCode::SubmissionFailed,
-                        &error,
-                        None,
-                        Some(step.id),
-                    );
-                    let outputs = self.fail_step(step, &error)?;
-                    if matches!(
-                        error.code,
-                        infer_core::ErrorCode::Backend | infer_core::ErrorCode::Invariant
-                    ) {
-                        self.isolate(DiagnosticCode::SubmissionFailed, &error);
-                    }
-                    return Ok(outputs);
-                }
-            };
+                return Ok(outputs);
+            }
+        };
         // A synchronous backend has already accepted the launch; a worker-backed one accepts
         // once it has encoded the step, which a later poll observes.
         let launched_us = self.backend.launch_accepted(&ticket).map(|_| self.now_us);

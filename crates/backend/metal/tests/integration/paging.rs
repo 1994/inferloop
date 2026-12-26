@@ -6,6 +6,7 @@ use infer_models::ModelPackage;
 use infer_runtime::{Engine, RuntimeConfig};
 use infer_spi::{BackendProvider, StateReservation};
 use std::slice::from_ref;
+use std::sync::Arc;
 use std::thread::sleep;
 use std::{path::Path, path::PathBuf, time::Duration, time::Instant};
 
@@ -89,8 +90,8 @@ mod fixtures {
         let mut t = b
             .submit(
                 p,
-                &step,
-                vec![ExecutionTask {
+                &Arc::new(step),
+                &[ExecutionTask {
                     generated_tokens: 0,
                     plain_greedy: false,
                     publish_prefix: None,
@@ -132,7 +133,7 @@ mod fixtures {
                 role: ExecutionRole::Decode,
             })
             .collect();
-        let tasks = sequences
+        let tasks: Vec<_> = sequences
             .iter()
             .zip(&work)
             .map(|((_, tokens), planned)| ExecutionTask {
@@ -158,7 +159,7 @@ mod fixtures {
             quantum_overrun: false,
             stage: StageId::ONE,
         };
-        let mut t = b.submit(p, &step, tasks).unwrap();
+        let mut t = b.submit(p, &Arc::new(step), &tasks).unwrap();
         let limit = Instant::now() + Duration::from_secs(10);
         loop {
             assert!(Instant::now() < limit);

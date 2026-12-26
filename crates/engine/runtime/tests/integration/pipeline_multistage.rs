@@ -123,8 +123,8 @@ impl BackendProvider for TwoStageBackend {
     fn submit(
         &mut self,
         program: &ExecutionProgram,
-        step: &StepPlan,
-        tasks: Vec<ExecutionTask>,
+        step: &Arc<StepPlan>,
+        tasks: &[ExecutionTask],
     ) -> Result<Self::Ticket> {
         let mut outputs = Vec::with_capacity(tasks.len());
         let mut fail = None;

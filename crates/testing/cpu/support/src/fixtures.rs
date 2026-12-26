@@ -623,16 +623,8 @@ impl BackendProvider for ProtocolBackend {
     }
     fn submit(
         &mut self,
-        program: &ExecutionProgram,
-        step: &StepPlan,
-        tasks: Vec<ExecutionTask>,
-    ) -> Result<Self::Ticket> {
-        self.submit_borrowed(program, step, &tasks)
-    }
-    fn submit_borrowed(
-        &mut self,
         _: &ExecutionProgram,
-        _: &StepPlan,
+        _: &Arc<StepPlan>,
         tasks: &[ExecutionTask],
     ) -> Result<Self::Ticket> {
         // A declared output per task. The double does not lease buffers: the engine may submit the

@@ -1,5 +1,6 @@
 use infer_ir::FinishedState;
 use infer_test_support::fixtures as support;
+use std::sync::Arc;
 
 use infer_kernel_api::KernelRegistry;
 use infer_spi::{BackendProvider, SchedulingPolicy};
@@ -401,8 +402,8 @@ impl BackendProvider for FaultyBackend {
     fn submit(
         &mut self,
         p: &ExecutionProgram,
-        s: &StepPlan,
-        t: Vec<ExecutionTask>,
+        s: &Arc<StepPlan>,
+        t: &[ExecutionTask],
     ) -> Result<Self::Ticket> {
         if matches!(self.fault, Fault::Submit) {
             return Err(Error::new(ErrorCode::Backend, "injected submit failure"));
@@ -955,8 +956,8 @@ impl BackendProvider for DelayedBackend {
     fn submit(
         &mut self,
         p: &ExecutionProgram,
-        s: &StepPlan,
-        t: Vec<ExecutionTask>,
+        s: &Arc<StepPlan>,
+        t: &[ExecutionTask],
     ) -> Result<Self::Ticket> {
         Ok(DelayedTicket {
             inner: self.inner.submit(p, s, t)?,

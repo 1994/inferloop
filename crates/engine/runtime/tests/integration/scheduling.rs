@@ -1,5 +1,6 @@
 use infer_ir::FinishedState;
 use infer_test_support::fixtures as support;
+use std::sync::Arc;
 
 use infer_kernel_api::KernelRegistry;
 use infer_spi::{AdmissionPolicy, BackendProvider, SchedulingPolicy};
@@ -475,8 +476,8 @@ impl BackendProvider for TimedBackend {
     fn submit(
         &mut self,
         p: &ExecutionProgram,
-        s: &StepPlan,
-        t: Vec<ExecutionTask>,
+        s: &Arc<StepPlan>,
+        t: &[ExecutionTask],
     ) -> Result<Self::Ticket> {
         Ok(TimedTicket {
             inner: self.inner.submit(p, s, t)?,
@@ -842,18 +843,10 @@ impl BackendProvider for PressureBackend {
     fn submit(
         &mut self,
         program: &ExecutionProgram,
-        step: &StepPlan,
-        tasks: Vec<ExecutionTask>,
-    ) -> Result<Self::Ticket> {
-        self.inner.submit(program, step, tasks)
-    }
-    fn submit_borrowed(
-        &mut self,
-        program: &ExecutionProgram,
-        step: &StepPlan,
+        step: &Arc<StepPlan>,
         tasks: &[ExecutionTask],
     ) -> Result<Self::Ticket> {
-        self.inner.submit_borrowed(program, step, tasks)
+        self.inner.submit(program, step, tasks)
     }
     fn poll(&mut self, ticket: &mut Self::Ticket) -> Result<Option<Vec<TaskOutput>>> {
         self.inner.poll(ticket)

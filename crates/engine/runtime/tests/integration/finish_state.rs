@@ -110,10 +110,10 @@ impl BackendProvider for Recording {
     fn submit(
         &mut self,
         p: &ExecutionProgram,
-        s: &StepPlan,
-        tasks: Vec<ExecutionTask>,
+        s: &Arc<StepPlan>,
+        tasks: &[ExecutionTask],
     ) -> Result<Self::Ticket> {
-        for task in &tasks {
+        for task in tasks {
             let entry = self.state_tokens.entry(task.state).or_default();
             if let Some(media) = &task.media {
                 let start = entry.len();

@@ -132,8 +132,8 @@ impl BackendProvider for ReserveGate {
     fn submit(
         &mut self,
         program: &ExecutionProgram,
-        step: &StepPlan,
-        tasks: Vec<ExecutionTask>,
+        step: &Arc<StepPlan>,
+        tasks: &[ExecutionTask],
     ) -> Result<Self::Ticket> {
         self.observed_work
             .store(step.work.as_ptr() as usize, Ordering::Release);
@@ -601,10 +601,10 @@ fn batch_metadata_is_shared_across_the_device_owner_handoff() -> Result<()> {
         quantum_overrun: false,
         stage: infer_core::StageId::ONE,
     });
-    let mut ticket = fixture.engine.backend_mut().submit_shared(
+    let mut ticket = fixture.engine.backend_mut().submit(
         &program,
-        step.clone(),
-        vec![ExecutionTask {
+        &step,
+        &[ExecutionTask {
             generated_tokens: 0,
             plain_greedy: false,
             publish_prefix: None,
@@ -677,11 +677,10 @@ fn dropped_compute_ticket_waits_for_fence_then_allows_next_submission() -> Resul
         media: None,
         stage: infer_core::StageId::ONE,
     }];
-    let ticket =
-        fixture
-            .engine
-            .backend_mut()
-            .submit_shared_borrowed(&program, step.clone(), &tasks)?;
+    let ticket = fixture
+        .engine
+        .backend_mut()
+        .submit(&program, &step, &tasks)?;
     while fixture.observed_work.load(Ordering::Acquire) == 0 {
         deadline(limit)?;
     }
@@ -690,18 +689,14 @@ fn dropped_compute_ticket_waits_for_fence_then_allows_next_submission() -> Resul
         fixture
             .engine
             .backend_mut()
-            .submit_shared_borrowed(&program, step.clone(), &tasks)
+            .submit(&program, &step, &tasks)
             .err()
             .map(|e| e.code),
         Some(ErrorCode::Conflict)
     );
     fixture.poll_gate.store(true, Ordering::Release);
     let mut next = loop {
-        match fixture
-            .engine
-            .backend_mut()
-            .submit_shared_borrowed(&program, step.clone(), &tasks)
-        {
+        match fixture.engine.backend_mut().submit(&program, &step, &tasks) {
             Ok(ticket) => break ticket,
             Err(error) if matches!(error.code, ErrorCode::Capacity | ErrorCode::Conflict) => {
                 deadline(limit)?;
@@ -943,8 +938,8 @@ impl BackendProvider for InlineReservationIntent {
     fn submit(
         &mut self,
         program: &ExecutionProgram,
-        step: &StepPlan,
-        tasks: Vec<ExecutionTask>,
+        step: &Arc<StepPlan>,
+        tasks: &[ExecutionTask],
     ) -> Result<Self::Ticket> {
         self.inner.submit(program, step, tasks)
     }
@@ -1097,8 +1092,8 @@ impl BackendProvider for DelayedBusyReservation {
     fn submit(
         &mut self,
         program: &ExecutionProgram,
-        step: &StepPlan,
-        tasks: Vec<ExecutionTask>,
+        step: &Arc<StepPlan>,
+        tasks: &[ExecutionTask],
     ) -> Result<Self::Ticket> {
         self.inner.submit(program, step, tasks)
     }
@@ -1537,8 +1532,8 @@ impl BackendProvider for DeviceTokenBackend {
     fn submit(
         &mut self,
         program: &ExecutionProgram,
-        step: &StepPlan,
-        tasks: Vec<ExecutionTask>,
+        step: &Arc<StepPlan>,
+        tasks: &[ExecutionTask],
     ) -> Result<Self::Ticket> {
         self.decoding = tasks
             .iter()

@@ -143,8 +143,8 @@ impl BackendProvider for MaintainedBackend {
     fn submit(
         &mut self,
         program: &ExecutionProgram,
-        step: &StepPlan,
-        tasks: Vec<ExecutionTask>,
+        step: &Arc<StepPlan>,
+        tasks: &[ExecutionTask],
     ) -> Result<Self::Ticket> {
         self.observed.record_owner(self.caller)?;
         let ready = Arc::new(AtomicBool::new(false));
@@ -303,7 +303,7 @@ fn owner_maintenance_advances_an_outstanding_ticket() -> Result<()> {
     let mut ticket = fixture
         .engine
         .backend_mut()
-        .submit_shared(&program, step, tasks())?;
+        .submit(&program, &step, &tasks())?;
     let outputs = loop {
         if let Some(outputs) = fixture.engine.backend_mut().poll(&mut ticket)? {
             break outputs;
@@ -338,7 +338,7 @@ fn maintenance_failure_preserves_flight_and_release_until_the_fence() -> Result<
     let mut ticket = fixture
         .engine
         .backend_mut()
-        .submit_shared(&program, step, tasks())?;
+        .submit(&program, &step, &tasks())?;
     while fixture.observed.polls.load(Ordering::Acquire) == 0 {
         wait(deadline)?;
     }
