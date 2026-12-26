@@ -24,6 +24,8 @@ use super::narrow_kv::{
 use super::nvfp4_gemm;
 use super::planning::capacity;
 use super::ragged_program::RaggedStateBinding;
+#[cfg(test)]
+use super::readout::activations::BatchOutput;
 use super::self_draft::{
     SelfDraftGraph, SelfDraftPoolRefs, SelfDraftSlotInput, SelfDraftStepOutput, SelfDraftWeights,
 };
@@ -44,7 +46,6 @@ use crate::kernel_source::runtime::bf16;
 use crate::resident::capture::FusionWorkspace;
 use crate::resident::planning::state_recipe::kv_block_bytes;
 use crate::resident::pool_vendor::pool_vendor_bytes;
-use crate::resident::readout::activations::BatchOutput;
 use crate::resident::states::SharedPagedKv;
 use crate::resident::states::States;
 use crate::resident::states::allocate_sparse_pools;
@@ -624,6 +625,8 @@ pub struct SlotPool {
     /// Verify graphs over the pool's first 1, 2, 4, ... slots, narrowest first: a step whose
     /// busy slots are all low replays only their lanes. `verify` stays the timeline of record.
     narrow: Vec<SlotVerifyGraph>,
+    /// The narrow decode graph the last decode step replayed, `None` for the full graph.
+    active_decode: Option<usize>,
     /// The narrow graph the last verification replayed, `None` for the full graph.
     active_verify: Option<usize>,
     /// Root-family views the narrow graphs read; they alias `states` and drop before it.
@@ -1096,6 +1099,7 @@ impl SlotPool {
             verify: verify_graph,
             narrow_decode: decode_narrow,
             narrow,
+            active_decode: None,
             active_verify: None,
             _narrow_roots: narrow_roots,
             self_draft,
@@ -1367,6 +1371,15 @@ impl SlotPool {
             .collect()
     }
 
+    /// Device hidden buffer and per-lane row width of the verify graph the last verification
+    /// replayed (or the full verify graph before any replay).
+    pub(crate) fn verify_hidden(&self) -> Option<(&Allocation<f32>, usize)> {
+        self.active_verify
+            .and_then(|index| self.narrow.get(index))
+            .or(self.verify.as_ref())
+            .map(SlotVerifyGraph::hidden_allocation)
+    }
+
     /// Slots of the verify graph the last verification replayed.
     pub(crate) fn verified_slots(&self) -> usize {
         self.active_verify
@@ -1539,6 +1552,7 @@ impl SlotPool {
     /// Return a slot to the free set; the next bind overwrites its state prefix.
     pub fn release(&mut self, slot: usize) {
         if slot < self.width() && self.leases.release(slot) {
+            self.external_rows.clear_device_hidden(slot);
             if let Some(graph) = self.verify.as_mut() {
                 graph.discard(slot);
             }
@@ -1799,6 +1813,7 @@ impl SlotPool {
     /// Return a slot's pages to the ledger while its lease stays held: a slot-resident
     /// sequence that resets keeps its slot but nothing it wrote.
     pub(crate) fn shed_pages(&mut self, slot: usize) -> Result<()> {
+        self.external_rows.clear_device_hidden(slot);
         self.paging
             .as_mut()
             .map_or(Ok(()), |paging| paging.release(slot))
@@ -2486,7 +2501,7 @@ impl SlotPool {
         lanes: &[SlotLane],
         readout: LaneReadout<'_>,
     ) -> Result<batch::BatchReadout> {
-        block_on(self.run_lanes_readout_async(device, lanes, readout))
+        block_on(self.run_lanes_readout_async(device, lanes, readout, batch::HiddenReadout::Host))
     }
 
     pub(crate) async fn run_lanes_readout_async(
@@ -2494,6 +2509,7 @@ impl SlotPool {
         device: &CudaDevice,
         lanes: &[SlotLane],
         readout: LaneReadout<'_>,
+        hidden_readout: batch::HiddenReadout,
     ) -> Result<batch::BatchReadout> {
         self.wait_pending_commits(device)?;
         if self
@@ -2518,6 +2534,7 @@ impl SlotPool {
             .narrow_decode
             .iter()
             .position(|graph| graph.width >= required);
+        self.active_decode = selected;
         let graph = match selected {
             Some(index) => &mut self.narrow_decode[index],
             None => self
@@ -2531,6 +2548,11 @@ impl SlotPool {
         for &(slot, _, _, state_pos) in lanes {
             graph.set_cursor(slot, state_pos)?;
         }
+        let hidden_readout = if graph.external_hidden {
+            hidden_readout
+        } else {
+            batch::HiddenReadout::None
+        };
         let readout = graph
             .run_lanes_readout_async(
                 device,
@@ -2538,6 +2560,7 @@ impl SlotPool {
                 (self.capacity, self.vocabulary),
                 true,
                 readout,
+                hidden_readout,
             )
             .await?;
         // Advance every rung to the position the step ended at, so a later step can use any
@@ -2580,7 +2603,7 @@ impl SlotPool {
         lanes: &[SlotVerifyLane],
     ) -> Result<BatchOutput> {
         Ok(self
-            .run_verify_readout_async(device, lanes, LaneReadout::Host)
+            .run_verify_readout_async(device, lanes, LaneReadout::Host, batch::HiddenReadout::Host)
             .await?
             .rows)
     }
@@ -2593,7 +2616,7 @@ impl SlotPool {
         lanes: &[SlotVerifyLane],
         readout: LaneReadout<'_>,
     ) -> Result<batch::BatchReadout> {
-        block_on(self.run_verify_readout_async(device, lanes, readout))
+        block_on(self.run_verify_readout_async(device, lanes, readout, batch::HiddenReadout::Host))
     }
 
     /// Start verifying `lanes` before their n-gram embedding rows are uploaded; running the same
@@ -2650,6 +2673,7 @@ impl SlotPool {
         device: &CudaDevice,
         lanes: &[SlotVerifyLane],
         readout: LaneReadout<'_>,
+        hidden_readout: batch::HiddenReadout,
     ) -> Result<batch::BatchReadout> {
         self.require_leased_pages(lanes.iter().map(|&(slot, ..)| slot))?;
         self.wait_pending_commits(device)?;
@@ -2661,12 +2685,24 @@ impl SlotPool {
         self.active_verify = self.narrow.iter().position(|graph| graph.slots >= busy);
         let Some(graph) = self.active_verify.map(|index| &mut self.narrow[index]) else {
             return full
-                .run_verify_readout_async(device, lanes, (self.capacity, self.vocabulary), readout)
+                .run_verify_readout_async(
+                    device,
+                    lanes,
+                    (self.capacity, self.vocabulary),
+                    readout,
+                    hidden_readout,
+                )
                 .await;
         };
         graph.sync_from(full);
         let readout = graph
-            .run_verify_readout_async(device, lanes, (self.capacity, self.vocabulary), readout)
+            .run_verify_readout_async(
+                device,
+                lanes,
+                (self.capacity, self.vocabulary),
+                readout,
+                hidden_readout,
+            )
             .await;
         full.sync_from(graph);
         readout

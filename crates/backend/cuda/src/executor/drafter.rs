@@ -234,8 +234,6 @@ pub(super) struct Verified<'a> {
     /// Task index and slot of each sequence in the step.
     pub(super) participants: &'a [(usize, usize)],
     pub(super) outputs: &'a [Option<TaskOutput>],
-    /// Target rows of the step: hidden state and logits per verify lane.
-    pub(super) rows: &'a [(Vec<f32>, Vec<f32>)],
     /// Verify lanes per slot.
     pub(super) width: usize,
     /// Committed feature runs a draft model reads as context.
@@ -424,13 +422,14 @@ impl Drafter {
     /// Reports CUDA failures.
     pub(super) fn follow(
         &mut self,
+        target: Option<&SlotPool>,
         states: &mut BTreeMap<StateId, Sequence>,
         device: &CudaDevice,
         succeeded: bool,
     ) -> Result<()> {
         match self {
             Self::Head(strategy) => match strategy.pool.as_deref_mut() {
-                Some(pool) if succeeded => strategy.catch_up.run(pool, states, device),
+                Some(pool) if succeeded => strategy.catch_up.run(pool, target, states, device),
                 _ => {
                     strategy.catch_up.clear();
                     Ok(())

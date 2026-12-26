@@ -643,6 +643,11 @@ impl PrefixReuse<Snapshot> for Restore<'_> {
             }
             if let (Some(spec), Some(draft)) = (&mut self.sequence.speculation, &snapshot.draft) {
                 spec.last_hidden.clone_from(&draft.hidden);
+                if let (Some(slot), Some((_, Some(draft_pool)))) =
+                    (self.sequence.home, self.pools.as_mut())
+                {
+                    draft_pool.clear_device_hidden(slot);
+                }
                 spec.timeline.reset();
                 spec.adaptive.reset();
             }

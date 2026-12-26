@@ -13,7 +13,7 @@ mod rope;
 mod states;
 pub(crate) mod tuning_demand;
 pub(crate) mod weights;
-pub(crate) use batch::{BatchReadout, LaneReadout, SlotLane};
+pub(crate) use batch::{BatchReadout, HiddenReadout, LaneReadout, SlotLane};
 pub use readout::activations::BatchOutput;
 mod attention;
 mod attention_decode;

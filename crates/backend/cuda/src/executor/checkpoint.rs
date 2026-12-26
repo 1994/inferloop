@@ -218,9 +218,20 @@ impl CudaExecutor {
                 .ok_or_else(|| Error::invariant("draft checkpoint host export unavailable"))?;
             Some(host.to_serialized()?)
         };
+        let slot = sequence
+            .slot
+            .as_ref()
+            .map(|lease| lease.slot)
+            .or(sequence.home);
+        let hidden = match (slot, self.drafter.pool()) {
+            (Some(slot), Some(pool)) if pool.has_device_hidden(slot) => {
+                block_on(pool.read_slot_hidden_async(self.loaded.device(), slot))?
+            }
+            _ => spec.last_hidden.clone(),
+        };
         Ok(Some(SerializedDraftSnapshot {
             program,
-            hidden_bits: encode_f32_slice(&spec.last_hidden)?,
+            hidden_bits: encode_f32_slice(&hidden)?,
         }))
     }
 

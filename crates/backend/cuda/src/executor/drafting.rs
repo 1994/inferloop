@@ -1,7 +1,7 @@
 //! Batch draft steps across sequences, then return state to each request for verification.
 use super::drafter::Verified;
 use super::{Sequence, sample_rows};
-use crate::resident::{BatchReadout, LaneReadout, SlotLane};
+use crate::resident::{BatchReadout, HiddenReadout, LaneReadout, SlotLane};
 use crate::{device::CudaDevice, resident::slot_batch::SlotPool};
 use infer_core::{Error, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask};
@@ -31,11 +31,17 @@ pub(super) async fn propose(
     if !batchable(states, tasks, participants, width) {
         return Ok(None);
     }
-    let Bound {
-        mut chains,
-        mut hidden,
-        counts,
-    } = bind(pool, states, device, tasks, participants, width)?;
+    let Bound { mut chains, counts } = bind(pool, states, device, tasks, participants, width)?;
+    let all_indices: Vec<usize> = (0..participants.len()).collect();
+    stage_initial_rows(
+        pool,
+        device,
+        states,
+        tasks,
+        participants,
+        &chains,
+        &all_indices,
+    )?;
     // A head proposing nothing still ingests its submitted token, through the state-only
     // graph: no readout, so its sampling never shapes the proposing rows' readout.
     let idle: Vec<_> = (0..participants.len())
@@ -47,18 +53,22 @@ pub(super) async fn propose(
             .iter()
             .map(|&i| first_lane(states, tasks, participants, &chains, i))
             .collect();
-        let external: Vec<_> = idle.iter().map(|&i| hidden[i].as_slice()).collect();
-        pool.run_external_detached(device, &lanes, &external)?;
+        pool.run_external_staged_detached(device, &lanes)?;
     }
     let plain_greedy = proposing
         .iter()
         .all(|&i| tasks[participants[i].0].plain_greedy);
     validate_sampling(tasks, participants, &proposing)?;
     let device_draws = !plain_greedy && pool.decode_samples_on_device();
-    for step in 0..counts.iter().copied().max().unwrap_or(0) {
+    let max_steps = counts.iter().copied().max().unwrap_or(0);
+    for step in 0..max_steps {
         let active: Vec<_> = (0..participants.len())
             .filter(|&i| step < counts[i])
             .collect();
+        if step > 0 {
+            let active_slots: Vec<usize> = active.iter().map(|&i| participants[i].1).collect();
+            pool.copy_decode_hidden_to_external(device, &active_slots)?;
+        }
         let lanes: Vec<_> = active
             .iter()
             .map(|&i| {
@@ -67,7 +77,6 @@ pub(super) async fn propose(
                 (slot, chains[i][step], position, position - 1)
             })
             .collect();
-        let external: Vec<_> = active.iter().map(|&i| hidden[i].as_slice()).collect();
         // Plain-greedy participants that outlast the sampled ones keep the greedy readout.
         let greedy = active
             .iter()
@@ -82,14 +91,19 @@ pub(super) async fn propose(
             Some(draws) => LaneReadout::Sample(draws),
             None => LaneReadout::Host,
         };
+        let hidden_readout = if step + 1 < max_steps {
+            HiddenReadout::Device
+        } else {
+            HiddenReadout::None
+        };
         let BatchReadout {
             rows,
             tokens,
             decisions,
         } = pool
-            .run_external_selected_async(device, &lanes, &external, lane_readout)
+            .run_external_staged_selected_async(device, &lanes, lane_readout, hidden_readout)
             .await?;
-        for (row, (&i, (next_hidden, logits))) in active.iter().zip(rows).enumerate() {
+        for (row, (&i, (_, logits))) in active.iter().zip(rows).enumerate() {
             let token =
                 match sample_rows::device_token(decisions.as_deref(), tokens.as_deref(), row)? {
                     Some(token) => token,
@@ -98,17 +112,53 @@ pub(super) async fn propose(
                     }
                 };
             chains[i].push(token);
-            hidden[i] = next_hidden;
         }
     }
     Ok(Some(chains))
 }
 
-/// Each participant's draft chain, starting at its submitted token; the hidden row its head
-/// reads next; and how many candidates it proposes this step.
+/// Seed step-0 external rows for `indices`: upload host-held rows first so the contiguous upload
+/// span never overwrites DtoD-staged device-register slots staged immediately after.
+fn stage_initial_rows(
+    pool: &mut SlotPool,
+    device: &CudaDevice,
+    states: &BTreeMap<StateId, Sequence>,
+    tasks: &[ExecutionTask],
+    participants: &[(usize, usize)],
+    chains: &[Vec<u32>],
+    indices: &[usize],
+) -> Result<()> {
+    let mut host_lanes = Vec::new();
+    let mut host_hidden = Vec::new();
+    let mut device_slots = Vec::new();
+    for &i in indices {
+        let (index, slot) = participants[i];
+        if pool.has_device_hidden(slot) {
+            device_slots.push(slot);
+        } else {
+            let state = &states[&tasks[index].state];
+            let position = state.history.len();
+            let spec = state
+                .speculation
+                .as_ref()
+                .ok_or_else(|| Error::invariant("draft program"))?;
+            host_lanes.push((slot, chains[i][0], position, position - 1));
+            host_hidden.push(spec.last_hidden.as_slice());
+        }
+    }
+    if !host_lanes.is_empty() {
+        pool.upload_external_lanes(device, &host_lanes, &host_hidden)?;
+    }
+    if !device_slots.is_empty() {
+        pool.stage_external_from_slot_hidden(device, &device_slots)?;
+    }
+    Ok(())
+}
+
+/// Each participant's draft chain, starting at its submitted token, and how many candidates it
+/// proposes this step.
 struct Bound {
     chains: Vec<Vec<u32>>,
-    hidden: Vec<Vec<f32>>,
     counts: Vec<usize>,
 }
 
@@ -122,7 +172,6 @@ fn bind(
     width: usize,
 ) -> Result<Bound> {
     let mut chains = Vec::with_capacity(participants.len());
-    let mut hidden = Vec::with_capacity(participants.len());
     let mut proposals = Vec::with_capacity(participants.len());
     for &(index, slot) in participants {
         let task = &tasks[index];
@@ -145,7 +194,6 @@ fn bind(
             device,
         )?;
         chains.push(vec![token]);
-        hidden.push(spec.last_hidden.clone());
         let paused = !spec.adaptive.should_propose();
         let base = gate(state, width).map_or(0, |gate| gate.candidates(task.sampling.as_ref()));
         proposals.push(SharedProposal {
@@ -169,11 +217,7 @@ fn bind(
         .iter()
         .map(|proposal| proposal.candidates)
         .collect();
-    Ok(Bound {
-        chains,
-        hidden,
-        counts,
-    })
+    Ok(Bound { chains, counts })
 }
 
 /// The host draft sampler's token for `task` at draft `step` from `logits`, after `pending`.
@@ -238,15 +282,16 @@ fn gate(state: &Sequence, width: usize) -> Option<ProposalGate> {
     })
 }
 
-/// What a verified step leaves for the draft heads to take in: each accepted token with the
-/// target hidden row before it. Kept apart from the step so the passes can run after its results
-/// are on their way; the buffers are reused from step to step.
+/// What a verified step leaves for the draft heads to take in: each accepted token paired with
+/// its source lane in the target verify graph's device `hidden` allocation. Kept apart from the
+/// step so the passes can run after its results are on their way with zero hidden DtoH/HtoD.
 #[derive(Default)]
 pub(super) struct CatchUp {
-    /// The pass each lane belongs to, counted from the submitted token, and the lane.
-    lanes: Vec<(usize, SlotLane)>,
-    /// One target hidden row per lane, in lane order.
-    hidden: Vec<f32>,
+    /// `(pass, draft_lane, target_verify_lane)` for each accepted token.
+    lanes: Vec<(usize, SlotLane, usize)>,
+    /// `(slot, target_verify_lane)` for each sequence's bonus hidden row latched into its
+    /// device draft register after `mark_tail()` so completion never waits for the copy.
+    bonus: Vec<(usize, usize)>,
     /// Every verified sequence, its slot and its submitted position, also when the step accepted
     /// nothing: its head still returns to that position.
     sequences: Vec<(StateId, usize, usize)>,
@@ -256,13 +301,13 @@ impl CatchUp {
     /// Forget everything recorded, keeping the storage.
     pub(super) fn clear(&mut self) {
         self.lanes.clear();
-        self.hidden.clear();
+        self.bonus.clear();
         self.sequences.clear();
     }
 
     /// Record the accepted tokens of a verified step, including full acceptance.
     /// # Errors
-    /// Rejects tasks without an output or a verified row.
+    /// Rejects tasks without an output.
     pub(super) fn record(&mut self, verified: &Verified<'_>) -> Result<()> {
         for &(index, slot) in verified.participants {
             let task = &verified.tasks[index];
@@ -275,20 +320,20 @@ impl CatchUp {
                 .output
                 .tokens;
             for (offset, &token) in accepted.iter().enumerate() {
-                let (row, _) = verified
-                    .rows
-                    .get(slot * verified.width + offset)
-                    .ok_or_else(|| Error::invariant("draft catch-up row"))?;
                 let at = position + offset;
-                self.lanes.push((offset, (slot, token, at + 1, at)));
-                self.hidden.extend_from_slice(row);
+                let verify_lane = slot * verified.width + offset;
+                self.lanes
+                    .push((offset, (slot, token, at + 1, at), verify_lane));
             }
+            self.bonus
+                .push((slot, slot * verified.width + accepted.len()));
             self.sequences.push((task.state, slot, position));
         }
         Ok(())
     }
 
-    /// Replay the recorded tokens through the pooled heads and forget them.
+    /// Replay the recorded tokens through the pooled heads directly from the target pool's
+    /// device `hidden` allocation and forget them.
     ///
     /// Proposal KV beyond the submitted token was conditioned on draft hidden rows. Acceptance
     /// validates tokens, not those hidden rows, so all of it is refreshed.
@@ -297,10 +342,11 @@ impl CatchUp {
     pub(super) fn run(
         &mut self,
         pool: &mut SlotPool,
+        target: Option<&SlotPool>,
         states: &mut BTreeMap<StateId, Sequence>,
         device: &CudaDevice,
     ) -> Result<()> {
-        let replayed = self.replay(pool, states, device);
+        let replayed = self.replay(pool, target, states, device);
         // A failed replay is not retried: its sequences are poisoned and may be gone next step.
         self.clear();
         replayed
@@ -309,23 +355,33 @@ impl CatchUp {
     fn replay(
         &self,
         pool: &mut SlotPool,
+        target: Option<&SlotPool>,
         states: &mut BTreeMap<StateId, Sequence>,
         device: &CudaDevice,
     ) -> Result<()> {
-        let width = self.hidden.len() / self.lanes.len().max(1);
         for &(_, slot, position) in &self.sequences {
             pool.rewind_external(slot, position)?;
         }
-        let passes = self.lanes.iter().map(|&(pass, _)| pass + 1).max();
-        for pass in 0..passes.unwrap_or(0) {
-            let (lanes, hidden): (Vec<_>, Vec<_>) = self
-                .lanes
-                .iter()
-                .zip(self.hidden.chunks(width.max(1)))
-                .filter(|((of, _), _)| *of == pass)
-                .map(|(&(_, lane), row)| (lane, row))
-                .unzip();
-            pool.run_external_detached(device, &lanes, &hidden)?;
+        let passes = self.lanes.iter().map(|&(pass, _, _)| pass + 1).max();
+        if passes.is_some() || !self.bonus.is_empty() {
+            let (verify_hidden, hidden_dim) = target
+                .and_then(SlotPool::verify_hidden)
+                .ok_or_else(|| Error::invariant("target verify hidden unavailable for catch-up"))?;
+            if !self.bonus.is_empty() {
+                pool.latch_slot_hidden_from_device(device, verify_hidden, hidden_dim, &self.bonus)?;
+            }
+            for pass in 0..passes.unwrap_or(0) {
+                let mut pass_lanes = Vec::new();
+                let mut pairs = Vec::new();
+                for &(of, lane, verify_lane) in &self.lanes {
+                    if of == pass {
+                        pass_lanes.push(lane);
+                        pairs.push((lane.0, verify_lane));
+                    }
+                }
+                pool.copy_external_from_device(device, verify_hidden, hidden_dim, &pairs)?;
+                pool.run_external_staged_detached(device, &pass_lanes)?;
+            }
         }
         for &(state, slot, _) in &self.sequences {
             let spec = states

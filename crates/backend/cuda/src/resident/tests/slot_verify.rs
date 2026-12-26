@@ -670,7 +670,12 @@ fn split_decode_preserves_outputs_cursors_and_inactive_slots() -> Result<()> {
         } else {
             LaneReadout::Host
         };
-        let actual = block_on(candidate.run_lanes_readout_async(&device, &lanes, readout))?;
+        let actual = block_on(candidate.run_lanes_readout_async(
+            &device,
+            &lanes,
+            readout,
+            crate::resident::HiddenReadout::None,
+        ))?;
         for (index, (_, logits)) in actual.rows.iter().enumerate() {
             if greedy {
                 let token = expected[index]
