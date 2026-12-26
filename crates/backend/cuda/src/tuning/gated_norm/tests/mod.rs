@@ -1,8 +1,8 @@
 //! Cache integrity and actual automatic profiling of native gated norms.
 use super::*;
 use crate::device::device_error;
+use crate::device::paired_timing::paired_times;
 use crate::tuning::MIN_REPS;
-use crate::tuning::measure::paired_times;
 use crate::tuning::resident_gemm::MeasurementOrder;
 use crate::tuning::scope::DeviceScope;
 use crate::tuning::search::Evidence;

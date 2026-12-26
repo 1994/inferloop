@@ -111,7 +111,8 @@ FUSION_DRIVERS = {"resident/capture.rs:record_program", *FUSION_DISPATCHERS}
 FUSION_MATCHER_FUNCTIONS = {
     "resident/prefill_projection/norm.rs:match_norm_consumer",
 }
-# Graph types a kernel launcher has no business reading.
+# Layers that launch and compare kernels by shape, and the graph types they may not read.
+GRAPH_BLIND_LAYERS = {"launch", "tuning"}
 GRAPH_TYPES = re.compile(r"\b(?:DataflowGraph|TensorNode|TensorOp|ProgramWeights)\b")
 # The CUDA host's modules, lowest first: a module uses only the ones before it. Every module is
 # listed, so none can carry a dependency around the order, and there are no exceptions.
@@ -609,17 +610,43 @@ def crate_modules(text, depth):
     code = strip_rust_non_code(text)
     root = r"\b(?:crate::" + (r"|(?<!super::)" + "super::" * depth if depth else "") + ")"
     names = set(re.findall(root + r"(\w+)", code)) - {"super"}
-    for group in re.findall(r"\buse " + root + r"\{([^;]*)\};", code):
-        nested = 1
-        while nested:
-            group, nested = re.subn(r"\{[^{}]*\}", "", group)
-        names.update(re.findall(r"(?:^|,)\s*(\w+)", group))
+    for tree in re.findall(r"\buse ([^;]*\{[^;]*);", code):
+        for path in use_paths(tree):
+            names.update(set(re.findall(root + r"(\w+)", path)) - {"super"})
     return names
+
+
+def use_paths(tree):
+    """Every path a braced `use` tree imports, written out in full."""
+    prefix, brace, rest = "".join(tree.split()).partition("{")
+    if not brace:
+        return [prefix]
+    paths, depth, item = [], 0, ""
+    for char in rest[: rest.rindex("}")] + ",":
+        if char == "," and depth == 0:
+            paths += [prefix + path for path in use_paths(item)] if item else []
+            item = ""
+            continue
+        depth += (char == "{") - (char == "}")
+        item += char
+    return paths
+
+
+def facade_exports(text):
+    """Module behind each name `lib.rs` lifts to the crate root."""
+    exports = {}
+    for tree in re.findall(r"\buse ([^;]*);", strip_rust_non_code(text)):
+        for path in use_paths(tree):
+            parts = path.removeprefix("crate::").split("::")
+            exports[parts[-1]] = parts[0]
+    return exports
 
 
 def check_cuda_layering(root=ROOT):
     """Every module of the CUDA host uses only the modules below it."""
     host = root / CUDA_HOST
+    facade = host / "lib.rs"
+    exports = facade_exports(facade.read_text()) if facade.exists() else {}
     upward = []
     for path in production_sources(host):
         name = path.relative_to(host)
@@ -632,7 +659,8 @@ def check_cuda_layering(root=ROOT):
         )
         depth = len(parts) - (parts[-1] == "mod")
         higher = CUDA_LAYERS[CUDA_LAYERS.index(parts[0]) + 1 :]
-        used = crate_modules(path.read_text(), depth) & set(higher)
+        named = crate_modules(path.read_text(), depth)
+        used = {exports.get(name, name) for name in named} & set(higher)
         upward += [f"{name.as_posix()} -> {layer}" for layer in sorted(used)]
     require(
         not upward,
@@ -642,12 +670,13 @@ def check_cuda_layering(root=ROOT):
 
 
 def check_launcher_blindness(root=ROOT):
-    """Launchers take shapes and buffers; only `resident` reads a model's graph."""
+    """Launchers and tuning take shapes and buffers; only `resident` reads a model's graph."""
     host = root / CUDA_HOST
     seen = [
         path.relative_to(host).as_posix()
-        for path in production_sources(host / "launch")
-        if GRAPH_TYPES.search(strip_rust_non_code(path.read_text()))
+        for path in production_sources(host)
+        if path.relative_to(host).with_suffix("").parts[0] in GRAPH_BLIND_LAYERS
+        and GRAPH_TYPES.search(strip_rust_non_code(path.read_text()))
     ]
     require(
         not seen,

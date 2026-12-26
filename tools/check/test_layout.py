@@ -324,8 +324,11 @@ class BackflowRatchetTests(unittest.TestCase):
         direct = "use crate::executor::Owner;\n"
         grouped = "use crate::{\n    device::{Device, error},\n    executor::Owner,\n};\n"
         parent = "use super::super::executor::Owner;\n"
-        for text in (direct, grouped, parent):
-            root = self.tree({f"{CUDA_HOST}/resident/x.rs": text})
+        split = "use super::{y, super::{device, executor::Owner}};\n"
+        lifted = "use crate::Owner;\n"
+        facade = "mod executor;\npub use executor::Owner;\n"
+        for text in (direct, grouped, parent, split, lifted):
+            root = self.tree({f"{CUDA_HOST}/resident/x.rs": text, f"{CUDA_HOST}/lib.rs": facade})
             with (
                 self.subTest(text),
                 self.assertRaisesRegex(SystemExit, "resident/x.rs -> executor"),
@@ -343,11 +346,12 @@ class BackflowRatchetTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "no place in CUDA_LAYERS"):
             check_cuda_layering(self.tree({f"{CUDA_HOST}/extra.rs": ""}))
 
-    def test_a_launcher_may_not_read_a_model_graph(self):
-        launcher = f"{CUDA_HOST}/launch/x.rs"
-        check_launcher_blindness(self.tree({launcher: "fn record(rows: usize) {}\n"}))
-        with self.assertRaisesRegex(SystemExit, "read a model graph"):
-            check_launcher_blindness(self.tree({launcher: "fn fits(g: &DataflowGraph) {}\n"}))
+    def test_launch_and_tuning_may_not_read_a_model_graph(self):
+        for module in ("launch/x", "tuning/x", "tuning"):
+            path = f"{CUDA_HOST}/{module}.rs"
+            check_launcher_blindness(self.tree({path: "fn record(rows: usize) {}\n"}))
+            with self.subTest(module), self.assertRaisesRegex(SystemExit, "read a model graph"):
+                check_launcher_blindness(self.tree({path: "fn fits(g: &DataflowGraph) {}\n"}))
 
     def test_the_layout_chapter_lists_exactly_the_workspace_crates(self):
         manifest = '[workspace]\nmembers = ["crates/a/x", "crates/a/y", "tools/z"]\n'

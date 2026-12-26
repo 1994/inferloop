@@ -7,7 +7,7 @@ use super::super::super::{
 use crate::kernel_source::runtime::{Argument, Graph, LaunchSpec};
 use crate::{
     device::{CudaDevice, device_error},
-    resident::attention_oxide::Support,
+    launch::attention_oxide::Support,
 };
 use cuda_core::f8e4m3fn;
 use cutile::bench::BenchOptions;
