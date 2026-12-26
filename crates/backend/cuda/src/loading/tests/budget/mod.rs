@@ -14,9 +14,11 @@ use crate::resident::launch_eligibility::eligible;
 use crate::resident::launch_eligibility::eligible_with_role;
 use crate::resident::launch_eligibility::node_eligible;
 use crate::resident::planning::state_recipe::{kv_block_bytes, tensor_state_recipe};
+use crate::resident::slot_batch::PoolStorage;
 use crate::resident::slot_batch::SlotPool;
+use crate::resident::slot_batch::pool_widths;
 use crate::resident::weights::activation::ActivationDtype;
-use crate::resident::{lane_inputs, prompt_scratch};
+use crate::resident::{batch_projection, lane_inputs, nvfp4_gemm, prompt_scratch};
 use crate::tests::support::fixture_graph;
 use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::{
@@ -113,6 +115,18 @@ fn bf16_recurrent_profile_halves_only_the_delta_state_charges() -> Result<()> {
     Ok(())
 }
 
+/// Quantization buffers and pack/unpack pairs of one private program.
+fn projection_workspace(
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+    geometry: ProgramGeometry,
+) -> Result<u64> {
+    let widths = geometry.widths();
+    let widest = widths.iter().copied().max().unwrap_or(0);
+    Ok(nvfp4_gemm::required_bytes(graph, weights, &widths, widest)?
+        + batch_projection::required_bytes(graph, geometry.verification)?)
+}
+
 #[test]
 fn admission_charges_shared_projection_geometry_once() -> Result<()> {
     let mut weights = fixture_weights();
@@ -164,6 +178,34 @@ fn admission_charges_shared_projection_geometry_once() -> Result<()> {
         projection_workspace(&graph, &weights, ProgramGeometry::new(&weights, false))?,
         (128 / 2 + 128 / 16) * (1 + 32) + (256 + 128) * (128 / 16)
     );
+    Ok(())
+}
+
+/// The graphs of a pool share one quantization workspace, so each row count is charged once
+/// however many graphs run it.
+#[test]
+fn a_pool_charges_quantization_rows_once() -> Result<()> {
+    let mut graph = fixture_graph(48)?;
+    let (input, weight) = (TensorId::new(7)?, TensorId::new(8)?);
+    graph.tensors.push(TensorSpec {
+        id: input,
+        shape: vec![128],
+        dtype: DType::F32,
+        storage: TensorStorage::Activation,
+    });
+    let quote = |scaled: bool| -> Result<u64> {
+        let mut graph = graph.clone();
+        let mut weights = fixture_weights();
+        if scaled {
+            graph.nodes[1].op = TensorOp::Linear;
+            graph.nodes[1].inputs = vec![input, weight];
+            weights.input_scales.insert(weight, 1.0);
+        }
+        nvfp4_gemm::required_bytes(&graph, &weights, &pool_widths((4, 1), &[1, 2], None), 4)
+    };
+    assert_eq!(quote(false)?, 0);
+    // One, two and four rows of 128 codes at half a byte and a scale per 16.
+    assert_eq!(quote(true)?, (128 / 2 + 128 / 16) * (1 + 2 + 4));
     Ok(())
 }
 
@@ -867,7 +909,7 @@ fn real_request_kv_rounding_and_bounds_are_checked() -> Result<()> {
 fn pooled_quote_covers_all_narrow_verification_arenas() -> Result<()> {
     let graph = fixture_graph(48)?;
     let weights = fixture_weights();
-    let storage = pool_storage(
+    let storage = SlotPool::required_bytes(
         &tensor_state_recipe(&graph, &weights)?,
         &graph,
         &weights,
@@ -899,8 +941,10 @@ fn base_pool_fits_rejects_arenas_exceeding_device_arena_budget() -> Result<()> {
     let weights = fixture_weights();
     let profile = fixture_profile();
     let recipe = tensor_state_recipe(&graph, &weights)?;
-    let wide = pool_storage(&recipe, &graph, &weights, (64, 256, 2048), 8, 48, &profile)?;
-    let narrow = pool_storage(&recipe, &graph, &weights, (8, 256, 2048), 8, 48, &profile)?;
+    let wide =
+        SlotPool::required_bytes(&recipe, &graph, &weights, (64, 256, 2048), 8, 48, &profile)?;
+    let narrow =
+        SlotPool::required_bytes(&recipe, &graph, &weights, (8, 256, 2048), 8, 48, &profile)?;
     let quote_of = |width, target_pool: PoolStorage| PooledServingQuote {
         width,
         capacity: 256,

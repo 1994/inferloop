@@ -2,6 +2,7 @@
 //! decode graph whose lane `i` is baked onto slot `i`. A sequence binds a slot by
 //! device-copying its covered state rows in, then every leased sequence advances
 //! through a single graph replay per step.
+mod budget;
 mod commit;
 pub(in crate::resident) mod convolution;
 mod external;
@@ -53,6 +54,7 @@ use crate::resident::states::States;
 use crate::resident::states::allocate_sparse_pools;
 use crate::resident::states::spec_state_bytes;
 use crate::resident::weights::ProgramWeights;
+pub use budget::PoolStorage;
 use external::ExternalRows;
 use infer_core::{Error, ErrorCode, Result, TensorId};
 use infer_cuda_kernels::contract::{Owner, VERIFY_LANES, Width};
@@ -109,6 +111,21 @@ fn pool_workspace(
     narrow: &[usize],
     self_draft: Option<(usize, usize)>,
 ) -> Result<nvfp4_gemm::Workspace> {
+    let widths = pool_widths((lanes, verify), narrow, self_draft);
+    let mut workspace = nvfp4_gemm::Workspace::pool(device, graph, weights, &widths, lanes)?;
+    let priced = verify >= 2 && graph.features.is_some();
+    for &rows in &widths[1..] {
+        workspace.prepare_pool_rows(device, graph, weights, rows, (priced, true))?;
+    }
+    Ok(workspace)
+}
+
+/// Rows of every graph a pool captures, ascending from the one a lone request replays.
+pub fn pool_widths(
+    (lanes, verify): (usize, usize),
+    narrow: &[usize],
+    self_draft: Option<(usize, usize)>,
+) -> Vec<usize> {
     let mut widths = vec![1, lanes];
     // A pool without verification has `verify == 0` and one lane per slot.
     widths.extend(narrow.iter().map(|&slots| slots * verify.max(1)));
@@ -122,12 +139,7 @@ fn pool_workspace(
     }
     widths.sort_unstable();
     widths.dedup();
-    let mut workspace = nvfp4_gemm::Workspace::pool(device, graph, weights, &widths, lanes)?;
-    let priced = verify >= 2 && graph.features.is_some();
-    for &rows in &widths[1..] {
-        workspace.prepare_pool_rows(device, graph, weights, rows, (priced, true))?;
-    }
-    Ok(workspace)
+    widths
 }
 
 /// Decode graphs over the pool's first 1, 2, ... slots, narrowest first.

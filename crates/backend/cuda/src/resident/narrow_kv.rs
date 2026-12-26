@@ -4,6 +4,7 @@ use crate::kernel_source::runtime::DType;
 use crate::kernel_source::runtime::{
     Allocation, Element, HeadMajor, Transfers, bf16, f8e4m3fn, f16,
 };
+use crate::resident::extent::{bytes_of, elements, total};
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
     Bf16, Buffer, F16, Fp8, KvBuffers, KvCache, KvElement, NvFp4Kv, kv_row_len,
@@ -370,6 +371,32 @@ pub fn kv_geometry(graph: &DataflowGraph, state: TensorId) -> Result<(usize, usi
         .ok_or_else(|| Error::invalid("KV state without attention"))
 }
 
+/// Device bytes of `positions` positions of every scaled attention state stored as `element`: the
+/// keys and values [`allocate`] requests.
+/// # Errors
+/// Rejects a state without a width, a size that splits a storage block and overflow.
+pub(super) fn required_bytes(
+    graph: &DataflowGraph,
+    positions: usize,
+    (scales, element): (&BTreeMap<TensorId, [f32; 2]>, NarrowElement),
+) -> Result<u64> {
+    let unit = element.encoding().storage_unit();
+    let states = graph
+        .tensors
+        .iter()
+        .filter(|spec| scales.contains_key(&spec.id));
+    total(states.map(|spec| {
+        let columns = *spec
+            .shape
+            .get(1)
+            .ok_or_else(|| Error::invalid("narrow KV binding/scales"))?;
+        let cache = unit
+            .bytes_of(elements(&[positions, columns])?)
+            .ok_or_else(|| Error::invalid("narrow KV size splits a storage block"))?;
+        bytes_of::<u8>([cache, cache])
+    }))
+}
+
 /// `element` KV caches of `capacity` positions for every scaled attention state.
 /// # Errors
 /// Rejects invalid bindings or scales, budgets past the device, and failed allocation.
@@ -380,10 +407,15 @@ pub(super) fn allocate(
     (scales, element): (&BTreeMap<TensorId, [f32; 2]>, NarrowElement),
 ) -> Result<NarrowCaches> {
     let mut plan = Vec::new();
-    let mut bytes = 0usize;
     let budget = device
         .allocatable_memory_bytes(ColdPath::legacy_step_boundary())?
         .saturating_sub(device.profile()?.device_headroom_bytes());
+    if required_bytes(graph, capacity, (scales, element))? > budget {
+        return Err(Error::new(
+            infer_core::ErrorCode::Capacity,
+            "narrow KV exceeds available device memory minus 1 GiB headroom",
+        ));
+    }
     for spec in &graph.tensors {
         let Some(scale) = scales.get(&spec.id) else {
             continue;
@@ -403,26 +435,11 @@ pub(super) fn allocate(
         if heads.checked_mul(dim) != Some(spec.shape[1]) {
             return Err(Error::invalid("narrow KV width differs from its attention"));
         }
-        let size = capacity
-            .checked_mul(spec.shape[1])
-            .ok_or_else(|| Error::invalid("narrow KV size overflow"))?;
         let layout = KvLayout {
             heads,
             rows: capacity,
             dim,
         };
-        let unit = element.encoding().storage_unit();
-        bytes = unit
-            .bytes_of(size)
-            .and_then(|n| n.checked_mul(2))
-            .and_then(|n| bytes.checked_add(n))
-            .ok_or_else(|| Error::invalid("narrow KV budget overflow"))?;
-        if bytes as u64 > budget {
-            return Err(Error::new(
-                infer_core::ErrorCode::Capacity,
-                "narrow KV exceeds available device memory minus 1 GiB headroom",
-            ));
-        }
         plan.push((spec.id, layout));
     }
     if plan.len() != scales.len() {

@@ -9,6 +9,7 @@ use crate::buffers::buffer;
 use crate::constants::METADATA_FIELDS;
 use crate::device::device_error as error;
 use crate::kernel_source::runtime::Allocation;
+use crate::resident::extent::{bytes_of, elements, total};
 use crate::resident::recurrent_parameters::RecurrentParameters;
 use crate::resident::recurrent_parameters::covers;
 use crate::resident::shaped::StateTensor;
@@ -21,7 +22,7 @@ use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
     Bf16, Buffer, Kernels, PoolDeltaBf16Buffers, PoolDeltaBuffers, PoolDeltaPlan, Recording,
 };
-use infer_ir::{DataflowGraph, TensorNode, TensorOp};
+use infer_ir::{DataflowGraph, StateKind, TensorNode, TensorOp, TensorStorage};
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
 
@@ -51,6 +52,34 @@ impl Family {
 }
 
 impl SlotStates {
+    /// Device bytes of `positions` positions of every F32 attention state.
+    /// # Errors
+    /// Rejects a state without a width and overflow.
+    pub(super) fn plain_kv_bytes(
+        graph: &DataflowGraph,
+        weights: &ProgramWeights,
+        positions: usize,
+    ) -> Result<u64> {
+        let plain = graph.tensors.iter().filter(|spec| {
+            !weights.kv_scales.contains_key(&spec.id)
+                && matches!(
+                    spec.storage,
+                    TensorStorage::State {
+                        kind: StateKind::AttentionKv,
+                        ..
+                    }
+                )
+        });
+        total(plain.map(|spec| {
+            let columns = *spec
+                .shape
+                .get(1)
+                .ok_or_else(|| Error::invalid("pooled KV shape"))?;
+            let cache = elements(&[positions, columns])?;
+            bytes_of::<f32>([cache, cache])
+        }))
+    }
+
     pub(in crate::resident) fn allocate(
         device: &CudaDevice,
         graph: &DataflowGraph,

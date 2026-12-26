@@ -1,60 +1,41 @@
 //! Admission accounting for allocated tensor storage, plus driver graph headroom.
 use super::LoadedModel;
-use crate::AttentionProfile;
 use crate::constants::F32_BYTES;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::constants::MIB;
-use crate::constants::NVFP4_GROUP_SIZE;
-use crate::constants::PREFILL_LANES;
-use crate::constants::PREFILL_SPLIT_K;
-use crate::kernel_source::runtime::bf16;
-use crate::mlp::ProjectionWeight;
 use crate::resident::arena::ActivationArena;
-use crate::resident::fusion_batch::required_bytes;
 use crate::resident::lane_inputs::{self, MediaFeatureStore};
-use crate::resident::launch_eligibility::node_eligible;
-use crate::resident::nvfp4_gemm::scale_tile_bytes;
 use crate::resident::planning::capacity::for_model;
 pub(super) use crate::resident::planning::state_recipe::{
-    compile_state_recipe, empty_state_recipe,
+    compile_state_recipe, empty_state_recipe, recurrent_state_bytes,
 };
 use crate::resident::prompt_scratch;
-use crate::resident::readout::sample_readout::SampleReadout;
-use crate::resident::readout::token_readout::TokenReadout;
+use crate::resident::slot_batch::PoolStorage;
 use crate::resident::slot_batch::SlotPool;
 use crate::resident::slot_batch::narrow_widths;
-use crate::resident::sparse_scratch_bytes;
+use crate::resident::states::paged_bytes;
+use crate::resident::{batch_projection, nvfp4_gemm};
+use crate::resident::{cell_scratch, sparse_scratch_bytes};
 use crate::{
     device::DeviceProfile,
     resident::{ProgramGeometry, ProgramWeights},
 };
 use infer_core::{Error, Result};
-use infer_cuda_kernels::contract::VERIFY_LANES;
-use infer_cuda_kernels::contract::catalog::{
-    ATTENTION_DECODE_SPLIT_KV, ATTENTION_PREFILL_FLASHINFER_BF16, ATTENTION_PREFILL_FLASHINFER_F16,
-    ATTENTION_VERIFY_GROUPED, grouped_verify_geometry,
-};
-use infer_ir::kernel_catalog::{KernelCell, ScratchPlan, ScratchQuote, ScratchShape};
-use infer_ir::{DataflowGraph, OutputReadout, StateKind, TensorOp, TensorStorage};
-use infer_ir::{StateExtent, StateMemory, StateRecipe, StateRegionKind};
+use infer_ir::{DataflowGraph, OutputReadout, StateRecipe};
 use std::array::from_fn;
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-/// Bytes per F32 element in u64 budget arithmetic.
 /// Envelope reserved per priced byte of multi-sequence prompt graphs. On the measured 27B pool
 /// 29 MB of tensors took about 250 MB once capture, allocator and projection workspace overhead
 /// counted. Without room for them `build_burst` drops the graphs and keeps the pool.
 const BURST_QUOTE_MARGIN: u64 = 10;
+/// Bytes per F32 element in u64 budget arithmetic.
 pub(super) const F32: u64 = F32_BYTES as u64;
 /// Full-history readback stages a device copy and returns a second host copy.
 pub(super) const READBACK_COPIES: u64 = 2;
 /// Private/shared verification crossed with full/other readout.
 const PRICE_GEOMETRIES: usize = 4;
 
-/// Conservative control words per pooled lane, covering metadata and token readout.
-const POOLED_CONTROL_WORDS: usize = 16;
 /// Fixed CUDA driver instantiation overhead reserved per captured pooled graph.
 const GRAPH_FIXED_BYTES: u64 = 2 * MIB as u64;
 const KIB_BYTES: u64 = 1024;
@@ -298,7 +279,7 @@ impl LoadedModel {
         let hidden = self.model.hidden_size;
         let vocabulary = self.model.vocab_size;
         let verify = self.speculation_width().max(1);
-        let target_pool = pool_storage(
+        let target_pool = SlotPool::required_bytes(
             &self.state_recipe,
             &self.graph,
             &self.weights,
@@ -380,7 +361,7 @@ impl LoadedModel {
     ) -> Result<(u64, u64, u64)> {
         let (pool_bytes, homes_bytes, worker_bytes) = if let Some(draft) = &self.draft {
             // The draft pages its KV from a ledger as large as the target's.
-            let pool = pool_storage(
+            let pool = SlotPool::required_bytes(
                 &draft.state_recipe,
                 &draft.graph,
                 &draft.weights,
@@ -700,233 +681,6 @@ pub(super) fn funded_kv_tokens(
     (tokens >= minimum).then_some(tokens)
 }
 
-/// Bytes of a sequence's fixed non-paged states: convolution, gated-delta, and sparse-index
-/// raw-key rings, with `verify` extra verification copies of every non-sparse state.
-pub(super) fn recurrent_state_bytes(recipe: &StateRecipe, verify: usize) -> Result<u64> {
-    let verify = u64::try_from(verify).map_err(|_| Error::invalid("state verify overflow"))?;
-    recipe
-        .regions
-        .iter()
-        .filter_map(|region| match region.kind {
-            StateRegionKind::Tensor { kind, .. } if region.memory == StateMemory::DevicePrivate => {
-                Some((kind, region))
-            }
-            _ => None,
-        })
-        .try_fold(0_u64, |bytes, (kind, region)| {
-            let StateExtent::Fixed(elements) = region.extent else {
-                return Err(Error::invalid("recurrent state region is not fixed"));
-            };
-            let elements = u64::try_from(elements)
-                .map_err(|_| Error::invalid("recurrent state size overflow"))?;
-            let width = u64::try_from(region.element_bytes)
-                .map_err(|_| Error::invalid("recurrent state size overflow"))?;
-            // Verification snapshots copy every recurrent state except the sparse raw ring.
-            let copies = if kind == StateKind::SparseIndex {
-                1
-            } else {
-                verify
-                    .checked_add(1)
-                    .ok_or_else(|| Error::invalid("recurrent state size overflow"))?
-            };
-            let state_bytes = elements
-                .checked_mul(width)
-                .and_then(|n| n.checked_mul(copies))
-                .ok_or_else(|| Error::invalid("recurrent state size overflow"))?;
-            bytes
-                .checked_add(state_bytes)
-                .ok_or_else(|| Error::invalid("recurrent state size overflow"))
-        })
-}
-
-/// A pooled graph's storage by item, so capacity work can name its largest one.
-#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
-pub struct PoolStorage {
-    /// Recurrent state of every slot.
-    pub recurrent: u64,
-    /// Attention KV at the funded token count.
-    pub kv: u64,
-    /// Activation arena of the widest graph.
-    pub arena: u64,
-    /// Snapshots verification rolls back to.
-    pub rollback: u64,
-    /// Attention split workspaces.
-    pub attention: u64,
-    /// Arenas and buffers of the narrower captured widths.
-    pub narrow: u64,
-    /// Parameters, projection and quantization workspaces, controls and readout.
-    pub other: u64,
-}
-
-impl PoolStorage {
-    /// # Errors
-    /// Rejects arithmetic overflow.
-    pub fn total(&self) -> Result<u64> {
-        [
-            self.kv,
-            self.arena,
-            self.rollback,
-            self.attention,
-            self.narrow,
-            self.other,
-        ]
-        .into_iter()
-        .try_fold(self.recurrent, add)
-    }
-}
-
-pub(super) fn pool_storage(
-    recipe: &StateRecipe,
-    graph: &DataflowGraph,
-    weights: &ProgramWeights,
-    (width, capacity, kv_tokens): (usize, usize, usize),
-    verify: usize,
-    hidden: usize,
-    profile: &DeviceProfile,
-) -> Result<PoolStorage> {
-    let lanes = width * verify;
-    let recurrent = mul(recurrent_state_bytes(recipe, 0)?, width as u64)?;
-    let mut kv = 0;
-    let paged = !weights.kv_scales.is_empty();
-    let sparse_tokens = if paged { kv_tokens } else { width * capacity };
-    for spec in &graph.tensors {
-        match spec.storage {
-            TensorStorage::State {
-                kind: StateKind::AttentionKv,
-                ..
-            } => {
-                let columns = *spec
-                    .shape
-                    .get(1)
-                    .ok_or_else(|| Error::invalid("pooled KV shape"))?
-                    as u64;
-                let bytes = if weights.kv_scales.contains_key(&spec.id) {
-                    narrow_kv_bytes(weights, mul(columns, 2 * kv_tokens as u64)?)?
-                } else {
-                    mul(columns, mul((width * capacity) as u64, 2 * F32)?)?
-                };
-                kv = add(kv, bytes)?;
-            }
-            TensorStorage::State {
-                kind: StateKind::SparseIndex,
-                ..
-            } => {
-                let compress = *spec
-                    .shape
-                    .first()
-                    .ok_or_else(|| Error::invalid("pooled sparse-index shape"))?;
-                let idx_dim = *spec
-                    .shape
-                    .get(1)
-                    .ok_or_else(|| Error::invalid("pooled sparse-index shape"))?
-                    as u64;
-                if compress == 0 || !KV_BLOCK_TOKENS.is_multiple_of(compress) {
-                    return Err(Error::invalid("pooled sparse-index compress ratio"));
-                }
-                let blocks = sparse_tokens
-                    .div_ceil(KV_BLOCK_TOKENS)
-                    .checked_mul(KV_BLOCK_TOKENS / compress)
-                    .ok_or_else(|| Error::invalid("pooled sparse-index block overflow"))?
-                    as u64;
-                kv = add(kv, mul(mul(blocks, idx_dim)?, size_of::<bf16>() as u64)?)?;
-            }
-            _ => {}
-        }
-    }
-    let arena = add(
-        ActivationArena::required_bytes_for(graph, lanes, weights.activation_dtype)? as u64,
-        ActivationArena::required_bridge_bytes(graph, weights, weights.activation_dtype, lanes)?
-            as u64,
-    )?;
-    let rollback = SlotPool::rollback_bytes(graph, weights, width, verify)?;
-    let attention = SlotPool::attention_bytes(graph, weights, (width, verify, capacity), profile)?;
-    let vendor = SlotPool::vendor_bytes(graph, weights, width, verify);
-    let mut bytes = add(SlotPool::parameter_bytes(graph, verify)?, vendor)?;
-    // These widths prepare packed projection inputs; pooled verification writes directly
-    // into arena rows and needs none of the private graph's pack/unpack buffers.
-    bytes = add(
-        bytes,
-        projection_workspace(
-            graph,
-            weights,
-            ProgramGeometry {
-                verification: 0,
-                prompts: [lanes, 0],
-            },
-        )?,
-    )?;
-    bytes = add(
-        bytes,
-        attention_scratch(graph, weights, &profile.architecture, 0)?.fixed_bytes,
-    )?;
-    bytes = add(bytes, required_bytes(weights, lanes, profile))?;
-    bytes = add(bytes, SlotPool::lane_input_bytes(weights, hidden, lanes)?)?;
-    // A block table per slot, plus scalar and per-lane control words.
-    let controls = width * capacity.div_ceil(KV_BLOCK_TOKENS) + (1 + lanes) * POOLED_CONTROL_WORDS;
-    bytes = add(bytes, mul(controls as u64, F32)?)?;
-    bytes = add(bytes, TokenReadout::required_bytes(graph, lanes)?)?;
-    bytes = add(bytes, SampleReadout::required_bytes(lanes)?)?;
-    // Narrow graphs alias pool state but retain independent arenas, commit staging,
-    // parameters, quantization buffers and control tensors at every captured width.
-    let mut narrow = 0;
-    for slots in narrow_widths(graph, width, verify) {
-        narrow = add(
-            narrow,
-            narrow_graph_bytes(graph, weights, slots, verify, profile)?,
-        )?;
-    }
-    Ok(PoolStorage {
-        recurrent,
-        kv,
-        arena,
-        rollback,
-        attention,
-        narrow,
-        other: bytes,
-    })
-}
-
-fn narrow_graph_bytes(
-    graph: &DataflowGraph,
-    weights: &ProgramWeights,
-    slots: usize,
-    verify: usize,
-    profile: &DeviceProfile,
-) -> Result<u64> {
-    let lanes = slots
-        .checked_mul(verify)
-        .ok_or_else(|| Error::invalid("narrow graph lanes"))?;
-    let mut bytes = add(
-        ActivationArena::required_bytes_for(graph, lanes, weights.activation_dtype)? as u64,
-        ActivationArena::required_bridge_bytes(graph, weights, weights.activation_dtype, lanes)?
-            as u64,
-    )?;
-    bytes = add(
-        bytes,
-        SlotPool::narrow_rollback_bytes(graph, weights, slots, verify)?,
-    )?;
-    bytes = add(bytes, SlotPool::parameter_bytes(graph, verify)?)?;
-    bytes = add(bytes, SlotPool::vendor_bytes(graph, weights, slots, verify))?;
-    bytes = add(
-        bytes,
-        projection_workspace(
-            graph,
-            weights,
-            ProgramGeometry {
-                verification: 0,
-                prompts: [lanes, 0],
-            },
-        )?,
-    )?;
-    bytes = add(bytes, required_bytes(weights, lanes, profile))?;
-    bytes = add(bytes, TokenReadout::required_bytes(graph, lanes)?)?;
-    bytes = add(bytes, SampleReadout::required_bytes(lanes)?)?;
-    add(
-        bytes,
-        mul((1 + lanes) as u64, POOLED_CONTROL_WORDS as u64 * F32)?,
-    )
-}
-
 /// A prompt worker over its pool's `kv_tokens` shared paged positions.
 pub(super) fn worker_storage_bytes(
     recipe: &StateRecipe,
@@ -946,48 +700,8 @@ pub(super) fn worker_storage_bytes(
         geometry,
         profile,
     )?;
-    // The worker reads and writes its pool's shared paged caches instead of owning KV or
-    // sparse-index key pools.
-    let shared_kv = !weights.kv_scales.is_empty();
-    let shared = graph.tensors.iter().try_fold(0, |sum, spec| {
-        if weights.kv_scales.contains_key(&spec.id) {
-            let columns = *spec
-                .shape
-                .get(1)
-                .ok_or_else(|| Error::invalid("shared worker KV shape"))?
-                as u64;
-            return add(
-                sum,
-                narrow_kv_bytes(weights, mul(columns, 2 * capacity as u64)?)?,
-            );
-        }
-        if shared_kv
-            && matches!(
-                spec.storage,
-                TensorStorage::State {
-                    kind: StateKind::SparseIndex,
-                    ..
-                }
-            )
-        {
-            let compress = *spec
-                .shape
-                .first()
-                .ok_or_else(|| Error::invalid("shared worker sparse shape"))?;
-            let idx_dim = *spec
-                .shape
-                .get(1)
-                .ok_or_else(|| Error::invalid("shared worker sparse shape"))?
-                as u64;
-            let blocks = capacity
-                .div_ceil(KV_BLOCK_TOKENS)
-                .checked_mul(KV_BLOCK_TOKENS / compress.max(1))
-                .ok_or_else(|| Error::invalid("shared worker sparse overflow"))?
-                as u64;
-            return add(sum, mul(mul(blocks, idx_dim)?, size_of::<bf16>() as u64)?);
-        }
-        Ok(sum)
-    })?;
+    // The worker reads and writes its pool's shared paged storage instead of owning any.
+    let shared = paged_bytes(graph, weights, capacity)?;
     // Its attention staging spans only the positions those pages hold.
     let unreached = if shared > 0 {
         capacity.saturating_sub(kv_tokens)
@@ -1002,21 +716,6 @@ pub(super) fn worker_storage_bytes(
         bytes,
         prompt_scratch::required_bytes(graph, weights, None, geometry, profile)?,
     )
-}
-
-/// Exact device bytes of `elements` values of the program's narrow (scaled) KV states.
-fn narrow_kv_bytes(weights: &ProgramWeights, elements: u64) -> Result<u64> {
-    usize::try_from(elements)
-        .ok()
-        .and_then(|elements| {
-            weights
-                .kv_element
-                .encoding()
-                .storage_unit()
-                .bytes_of(elements)
-        })
-        .and_then(|bytes| u64::try_from(bytes).ok())
-        .ok_or_else(|| Error::invalid("narrow KV size splits a storage block or overflows"))
 }
 
 /// Per-program admission: activation arenas, KV pages, projection workspaces and readout staging.
@@ -1035,7 +734,7 @@ pub(super) fn program_price(
     let mut bytes = 0;
     let mut per_token = 0;
     let max_prompt = geometry.prompts.into_iter().max().unwrap_or(0);
-    let scratch = attention_scratch(graph, weights, &profile.architecture, max_prompt)?;
+    let scratch = cell_scratch(graph, weights, &profile.architecture, max_prompt)?;
     bytes = add(bytes, scratch.fixed_bytes)?;
     bytes = add(
         bytes,
@@ -1059,7 +758,16 @@ pub(super) fn program_price(
     // Recurrent, conv, delta and sparse raw-ring state come from the compiled recipe;
     // verification copies each recurrent state except the sparse raw ring.
     bytes = add(bytes, recurrent_state_bytes(recipe, geometry.verification)?)?;
-    bytes = add(bytes, projection_workspace(graph, weights, geometry)?)?;
+    let widths = geometry.widths();
+    let widest = widths.iter().copied().max().unwrap_or_default();
+    bytes = add(
+        bytes,
+        nvfp4_gemm::required_bytes(graph, weights, &widths, widest)?,
+    )?;
+    bytes = add(
+        bytes,
+        batch_projection::required_bytes(graph, geometry.verification)?,
+    )?;
     bytes = add(
         bytes,
         lane_inputs::required_bytes(weights, hidden, geometry, profile)?,
@@ -1083,123 +791,6 @@ pub(super) fn program_price(
         per_token,
         per_page: recipe.kv_block_bytes()?,
     })
-}
-/// Scratch the attention cells of `graph` allocate, priced from the cells' declared formulas.
-///
-/// Every dense node runs split decode and, where the grouped verification accepts its heads,
-/// keeps verification partials beside it; a node the `FlashInfer` prefill takes at
-/// `prompt_lanes` shares the program's staging. Both prefill arithmetics declare the same
-/// staging, and a program allocates one of them.
-fn attention_scratch(
-    graph: &DataflowGraph,
-    weights: &ProgramWeights,
-    architecture: &str,
-    prompt_lanes: usize,
-) -> Result<ScratchQuote> {
-    let prefill: &KernelCell = match weights.attention_profile {
-        AttentionProfile::Fp16 if weights.fusion.is_none() => &ATTENTION_PREFILL_FLASHINFER_F16,
-        _ => &ATTENTION_PREFILL_FLASHINFER_BF16,
-    };
-    let draft = weights.fusion.is_some();
-    let mut plan = ScratchPlan::default();
-    for node in &graph.nodes {
-        let TensorOp::Attention {
-            query_heads,
-            kv_heads,
-            head_dim,
-            sparse: None,
-            ..
-        } = node.op
-        else {
-            continue;
-        };
-        let shape = |lanes| ScratchShape {
-            query_heads,
-            kv_heads,
-            head_dim,
-            lanes,
-        };
-        plan.add(&ATTENTION_DECODE_SPLIT_KV, shape(1))?;
-        if ATTENTION_VERIFY_GROUPED
-            .geometry()
-            .accepts(&grouped_verify_geometry(query_heads, kv_heads, head_dim))
-        {
-            plan.add(&ATTENTION_VERIFY_GROUPED, shape(VERIFY_LANES))?;
-        }
-        if node_eligible(architecture, node, weights, draft, prompt_lanes) {
-            plan.add(prefill, shape(prompt_lanes))?;
-        }
-    }
-    plan.quote()
-}
-
-/// Projection buffers are shared by geometry; prefill views use the activation arena.
-pub(super) fn projection_workspace(
-    graph: &DataflowGraph,
-    weights: &ProgramWeights,
-    geometry: ProgramGeometry,
-) -> Result<u64> {
-    let sizes = graph
-        .tensors
-        .iter()
-        .map(|t| Ok((t.id, t.elements()? as u64)))
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    let mut verification = BTreeSet::new();
-    let mut partials = BTreeSet::new();
-    let mut quantized = BTreeSet::new();
-    let mut fp8_quantized = BTreeSet::new();
-    let quantized_rows = geometry
-        .widths()
-        .into_iter()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .sum::<usize>() as u64;
-    let mut bytes = 0;
-    for node in &graph.nodes {
-        if node.op != TensorOp::Linear {
-            continue;
-        }
-        let columns = *sizes
-            .get(&node.inputs[0])
-            .ok_or_else(|| Error::invariant("projection input budget"))?;
-        let rows = *sizes
-            .get(&node.outputs[0])
-            .ok_or_else(|| Error::invariant("projection output budget"))?;
-        if weights.fp8_inputs.contains(&node.inputs[1]) && fp8_quantized.insert(columns) {
-            bytes = add(bytes, mul(columns + F32, quantized_rows)?)?;
-        }
-        if weights.input_scales.contains_key(&node.inputs[1]) && quantized.insert(columns) {
-            // Two FP4 values per byte, plus one E4M3 scale per block of 16.
-            bytes = add(
-                bytes,
-                mul(
-                    columns / 2 + columns / NVFP4_GROUP_SIZE as u64,
-                    quantized_rows,
-                )?,
-            )?;
-        }
-        if geometry.verification > 1 && verification.insert((rows, columns)) {
-            bytes = add(
-                bytes,
-                mul(add(rows, columns)?, geometry.verification as u64 * F32)?,
-            )?;
-        }
-        if geometry.prompts.contains(&PREFILL_LANES)
-            && !weights.input_scales.contains_key(&node.inputs[1])
-            && weights
-                .projections
-                .get(&node.inputs[1])
-                .is_some_and(ProjectionWeight::is_nvfp4)
-            && partials.insert(rows)
-        {
-            bytes = add(
-                bytes,
-                mul(rows, (PREFILL_SPLIT_K * PREFILL_LANES) as u64 * F32)?,
-            )?;
-        }
-    }
-    let widest = geometry.widths().into_iter().max().unwrap_or_default();
-    add(bytes, scale_tile_bytes(graph, weights, widest)?)
 }
 fn mul(a: u64, b: u64) -> Result<u64> {
     a.checked_mul(b)

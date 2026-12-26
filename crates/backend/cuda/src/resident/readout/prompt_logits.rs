@@ -21,43 +21,40 @@ use infer_ir::TensorNode;
 /// Columns one `last_row` block copies.
 const ROW_TILE: usize = 256;
 
-/// Whether a prompt graph of these weights can keep a one-row logits slot: the vocabulary
-/// projection must lower in [`Mode::Logits`], and its input row must tile evenly.
+/// Whether a prompt graph of these weights can keep a one-row logits slot.
 pub fn supported(graph: &infer_ir::DataflowGraph, weights: &ProgramWeights) -> bool {
-    let Some(logits) = graph.logits else {
-        return false;
-    };
-    graph
+    row_elements(graph, weights).is_some()
+}
+
+/// Elements of the one row a prompt graph projects onto the vocabulary, when it can keep a
+/// one-row logits slot: the projection must lower in [`Mode::Logits`], and its input row must
+/// tile evenly.
+pub fn row_elements(graph: &infer_ir::DataflowGraph, weights: &ProgramWeights) -> Option<usize> {
+    let logits = graph.logits?;
+    let node = graph
         .nodes
         .iter()
-        .find(|node| node.outputs.first() == Some(&logits))
-        .is_some_and(|node| {
-            let Some(weight) = node
-                .inputs
-                .get(1)
-                .and_then(|id| weights.projections.get(id))
-            else {
-                return false;
-            };
-            let Some(hidden) = graph
-                .tensors
-                .iter()
-                .find(|tensor| tensor.id == node.inputs[0])
-                .and_then(|tensor| tensor.elements().ok())
-            else {
-                return false;
-            };
-            let outputs = weight.shape()[0];
-            node.op == infer_ir::TensorOp::Linear
-                && hidden.is_multiple_of(ROW_TILE)
-                && lower(
-                    Format::of(weight),
-                    weights.activation_quantization(node.inputs[1]),
-                    Mode::Logits,
-                    [1, outputs, hidden],
-                )
-                .is_ok_and(|lowering| matches!(lowering, Lowering::Quantized(_) | Lowering::Matvec))
-        })
+        .find(|node| node.outputs.first() == Some(&logits))?;
+    let weight = node
+        .inputs
+        .get(1)
+        .and_then(|id| weights.projections.get(id))?;
+    let hidden = graph
+        .tensors
+        .iter()
+        .find(|tensor| tensor.id == node.inputs[0])
+        .and_then(|tensor| tensor.elements().ok())?;
+    let outputs = weight.shape()[0];
+    let keeps_one = node.op == infer_ir::TensorOp::Linear
+        && hidden.is_multiple_of(ROW_TILE)
+        && lower(
+            Format::of(weight),
+            weights.activation_quantization(node.inputs[1]),
+            Mode::Logits,
+            [1, outputs, hidden],
+        )
+        .is_ok_and(|lowering| matches!(lowering, Lowering::Quantized(_) | Lowering::Matvec));
+    keeps_one.then_some(hidden)
 }
 
 /// Prompt arena bytes at `lanes` rows: one logits row when [`supported`], every row otherwise.

@@ -1,5 +1,5 @@
 //! Allocate operands before planning; only captured standalone projections enter search.
-use super::{Choice, Quantized, ResidentGemmWeightKey, WeightKey, Workspace};
+use super::{Choice, Fp8Key, ResidentGemmWeightKey, WeightKey, Workspace, scale_tile_bytes};
 use crate::buffers::buffer;
 use crate::constants::{
     DEFAULT_TILE_COLUMNS, DEFAULT_TILE_ROWS, FP8_BLOCK_COLUMNS, NVFP4_GROUP_SIZE, PREFILL_LANES,
@@ -9,6 +9,7 @@ use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::{f4e2m1fnx2, f8e4m3fn};
 use crate::mlp::ProjectionWeight;
 use crate::resident::ProgramWeights;
+use crate::resident::extent::{bytes_of, elements as product, total};
 use crate::resident::nvfp4_gemm::mlp_plan::MlpPlan;
 use crate::resident::pool_vendor::pool_vendor_extents;
 use crate::resident::projection_lowering::single_lane;
@@ -23,9 +24,12 @@ use crate::tuning::{
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{ExpertPlan, MAX_DENSE_SEGMENT_ROWS, NARROW_GRANULE};
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 /// Elements reserved for deterministic multi-row BF16 MMA Split-K partials (`8 * 16 * 4096` = 2 MiB).
 const DENSE_SPLIT_SCRATCH_ELEMENTS: usize = 8 * MAX_DENSE_SEGMENT_ROWS * 4096;
+/// FP4 activation codes one byte packs.
+const FP4_CODES_PER_BYTE: usize = 2;
 use infer_ir::{DataflowGraph, TensorNode, TensorOp};
 
 struct SwigluProjection {
@@ -112,15 +116,105 @@ fn expert_routes_elements(graph: &DataflowGraph, widths: &[usize]) -> Result<usi
     Ok(need)
 }
 
+/// Elements of every buffer a workspace holds for graphs of some widths, except the library's
+/// scale tiles ([`scale_tile_bytes`]).
+#[derive(Default)]
+struct Extents {
+    /// FP4 codes and block scales by `(rows, columns)`.
+    fp4: BTreeMap<(usize, usize), [usize; 2]>,
+    /// FP8 codes and F32 scales by `(rows, columns, scale columns)`.
+    fp8: BTreeMap<Fp8Key, [usize; 2]>,
+    /// F32 split-K partials of the multi-row dense GEMM.
+    split: usize,
+    /// F32 elements of the widest sorted expert route table.
+    routes: usize,
+}
+
+impl Extents {
+    fn new(graph: &DataflowGraph, weights: &ProgramWeights, widths: &[usize]) -> Result<Self> {
+        let splits = widths
+            .iter()
+            .any(|width| (2..=MAX_DENSE_SEGMENT_ROWS).contains(width))
+            && weights.projections.values().any(|weight| {
+                weight.dense().is_some()
+                    || matches!(weight, ProjectionWeight::Fp8Block(_, _, Some(_)))
+            });
+        let mut extents = Self {
+            split: if splits {
+                DENSE_SPLIT_SCRATCH_ELEMENTS
+            } else {
+                0
+            },
+            routes: expert_routes_elements(graph, widths)?,
+            ..Self::default()
+        };
+        for node in graph.nodes.iter().filter(|node| quantized(node, weights)) {
+            let columns = elements(graph, node.inputs[0])?;
+            for &rows in widths.iter().filter(|&&rows| rows > 0) {
+                if weights.fp8_inputs.contains(&node.inputs[1]) {
+                    let scales = match weights.projections.get(&node.inputs[1]) {
+                        Some(ProjectionWeight::Fp8Block(..)) => columns / FP8_BLOCK_COLUMNS,
+                        _ => 1,
+                    };
+                    extents.fp8.insert(
+                        (rows, columns, scales),
+                        [product(&[rows, columns])?, product(&[rows, scales])?],
+                    );
+                } else {
+                    extents.fp4.insert(
+                        (rows, columns),
+                        [
+                            product(&[rows, columns / FP4_CODES_PER_BYTE])?,
+                            product(&[rows, columns / NVFP4_GROUP_SIZE])?,
+                        ],
+                    );
+                }
+            }
+        }
+        Ok(extents)
+    }
+
+    /// The route table shares the split partials' buffer when that is large enough.
+    const fn separate_routes(&self) -> usize {
+        if self.routes > self.split {
+            self.routes
+        } else {
+            0
+        }
+    }
+
+    fn bytes(&self) -> Result<u64> {
+        total([
+            bytes_of::<u8>(self.fp4.values().flatten().copied()),
+            bytes_of::<u8>(self.fp8.values().map(|[codes, _]| *codes)),
+            bytes_of::<f32>(self.fp8.values().map(|[_, scales]| *scales)),
+            bytes_of::<f32>([self.split, self.separate_routes()]),
+        ])
+    }
+}
+
+/// Device bytes a workspace holds for graphs of `widths` rows, of which those up to
+/// `library_rows` run library FP4 projections.
+/// # Errors
+/// Rejects invalid graphs and sizes past the byte range.
+pub fn required_bytes(
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+    widths: &[usize],
+    library_rows: usize,
+) -> Result<u64> {
+    total([
+        Extents::new(graph, weights, widths)?.bytes(),
+        scale_tile_bytes(graph, weights, library_rows),
+    ])
+}
+
 impl Workspace {
-    /// Allocate the sorted route table when the dense split scratch cannot hold the widest one.
-    fn ensure_expert_routes(
-        &mut self,
-        device: &CudaDevice,
-        graph: &DataflowGraph,
-        widths: &[usize],
-    ) -> Result<()> {
-        let need = expert_routes_elements(graph, widths)?;
+    /// Allocate the split-K partials, and the sorted route table when they cannot hold it.
+    fn allocate_scratch(&mut self, device: &CudaDevice, extents: &Extents) -> Result<()> {
+        if self.dense_split_scratch.is_none() && extents.split > 0 {
+            self.dense_split_scratch = Some(device.tile().zeros::<f32>(extents.split)?);
+        }
         let held = match self
             .expert_routes
             .as_ref()
@@ -129,8 +223,30 @@ impl Workspace {
             Some(allocation) => buffer(allocation)?.len(),
             None => 0,
         };
-        if need > held {
-            self.expert_routes = Some(device.tile().zeros::<f32>(need)?);
+        if extents.routes > held {
+            self.expert_routes = Some(device.tile().zeros::<f32>(extents.routes)?);
+        }
+        Ok(())
+    }
+
+    /// Allocate the codes and scales of the shapes this workspace does not hold yet.
+    fn allocate_inputs(&mut self, device: &CudaDevice, extents: Extents) -> Result<()> {
+        let runtime = device.runtime();
+        for (key, [codes, scales]) in extents.fp4 {
+            if let Entry::Vacant(entry) = self.buffers.entry(key) {
+                entry.insert((
+                    runtime.zeros::<f4e2m1fnx2>(codes)?,
+                    runtime.zeros::<f8e4m3fn>(scales)?,
+                ));
+            }
+        }
+        for (key, [codes, scales]) in extents.fp8 {
+            if let Entry::Vacant(entry) = self.fp8.entry(key) {
+                entry.insert((
+                    runtime.zeros::<f8e4m3fn>(codes)?,
+                    runtime.zeros::<f32>(scales)?,
+                ));
+            }
         }
         Ok(())
     }
@@ -142,21 +258,10 @@ impl Workspace {
         weights: &ProgramWeights,
         widths: &[usize],
     ) -> Result<()> {
-        if self.dense_split_scratch.is_none()
-            && widths
-                .iter()
-                .any(|&w| (2..=MAX_DENSE_SEGMENT_ROWS).contains(&w))
-            && weights.projections.values().any(|weight| {
-                weight.dense().is_some()
-                    || matches!(weight, ProjectionWeight::Fp8Block(_, _, Some(_)))
-            })
-        {
-            self.dense_split_scratch =
-                Some(device.tile().zeros::<f32>(DENSE_SPLIT_SCRATCH_ELEMENTS)?);
-        }
-        self.ensure_expert_routes(device, graph, widths)?;
+        let extents = Extents::new(graph, weights, widths)?;
+        self.allocate_scratch(device, &extents)?;
         let _probe_inputs = ProbeInputsScope::new(device)?;
-        self.allocate_inputs(device, graph, weights, widths)?;
+        self.allocate_inputs(device, extents)?;
         self.prepare_fp8_block(device, graph, weights, widths)?;
         let projections = self.live_projections(graph, weights, widths)?;
         let fused = self.live_swiglu(graph, weights, widths)?;
@@ -457,42 +562,6 @@ impl Workspace {
         Ok(projections)
     }
 
-    fn allocate_inputs(
-        &mut self,
-        device: &CudaDevice,
-        graph: &DataflowGraph,
-        weights: &ProgramWeights,
-        widths: &[usize],
-    ) -> Result<()> {
-        for node in &graph.nodes {
-            if !quantized(node, weights) {
-                continue;
-            }
-            let columns = elements(graph, node.inputs[0])?;
-            if weights.fp8_inputs.contains(&node.inputs[1]) {
-                self.allocate_fp8(
-                    device,
-                    weights.projections.get(&node.inputs[1]),
-                    columns,
-                    widths,
-                )?;
-                continue;
-            }
-            for &rows in widths {
-                if rows == 0 || self.buffers.contains_key(&(rows, columns)) {
-                    continue;
-                }
-                let runtime = device.runtime();
-                let buffers: Quantized = (
-                    runtime.zeros::<f4e2m1fnx2>(rows * (columns / 2))?,
-                    runtime.zeros::<f8e4m3fn>(rows * (columns / NVFP4_GROUP_SIZE))?,
-                );
-                self.buffers.insert((rows, columns), buffers);
-            }
-        }
-        Ok(())
-    }
-
     fn prepare_fp4(
         &mut self,
         device: &CudaDevice,
@@ -587,32 +656,6 @@ impl Workspace {
         Ok(())
     }
 
-    fn allocate_fp8(
-        &mut self,
-        device: &CudaDevice,
-        weight: Option<&ProjectionWeight>,
-        columns: usize,
-        widths: &[usize],
-    ) -> Result<()> {
-        let block = matches!(weight, Some(ProjectionWeight::Fp8Block(..)));
-        let scale_columns = if block {
-            columns / FP8_BLOCK_COLUMNS
-        } else {
-            1
-        };
-        for &rows in widths {
-            if rows > 0 && !self.fp8.contains_key(&(rows, columns, scale_columns)) {
-                self.fp8.insert(
-                    (rows, columns, scale_columns),
-                    (
-                        device.runtime().zeros::<f8e4m3fn>(rows * columns)?,
-                        device.runtime().zeros::<f32>(rows * scale_columns)?,
-                    ),
-                );
-            }
-        }
-        Ok(())
-    }
     #[expect(
         clippy::too_many_arguments,
         reason = "Preparation carries graph weight/output identities and the captured widths before any CUDA scope starts"

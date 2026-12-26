@@ -14,6 +14,7 @@ use crate::device::asynchronous::block_on;
 use crate::device::{ColdPath, CudaDevice, device_error as error};
 use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::resident::ProgramWeights;
+use crate::resident::extent::{bytes_of, elements};
 
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
@@ -167,6 +168,11 @@ impl ExactLmHeadIndex {
     }
 }
 
+/// Buffers of the pruning scratch.
+const EXACT_BUFFERS: usize = 5;
+/// Statistics kept of each hidden row.
+const HIDDEN_STATISTICS: usize = 2;
+
 /// Per-graph pruning scratch owned by a `TokenReadout` using [`ExactLmHeadIndex`].
 pub(in crate::resident) struct ExactLmHeadScratch {
     rows: usize,
@@ -179,6 +185,35 @@ pub(in crate::resident) struct ExactLmHeadScratch {
 }
 
 impl ExactLmHeadScratch {
+    /// Elements of each four-byte buffer: hidden statistics, lower bounds, survivor counts,
+    /// survivor rows and their upper bounds.
+    fn extents(rows: usize) -> Result<[usize; EXACT_BUFFERS]> {
+        let survivors = elements(&[rows, LMHEAD_MAX_SURVIVORS])?;
+        let stats = elements(&[rows, HIDDEN_STATISTICS])?;
+        Ok([stats, rows, rows, survivors, survivors])
+    }
+
+    /// Device bytes of the scratch a `rows`-lane graph with these weights may hold, zero when
+    /// its readout cannot take the pruned head.
+    /// # Errors
+    /// Rejects a size past the byte range.
+    pub(in crate::resident) fn required_bytes(
+        graph: &DataflowGraph,
+        weights: &ProgramWeights,
+        rows: usize,
+    ) -> Result<u64> {
+        let prunes = rows <= LMHEAD_MAX_BATCH_ROWS
+            && weights
+                .exact_lm_head
+                .as_ref()
+                .is_some_and(|index| matches_hidden_lm_head(graph, index));
+        if prunes {
+            bytes_of::<u32>(Self::extents(rows)?)
+        } else {
+            Ok(0)
+        }
+    }
+
     /// Allocate pruning scratch for `rows` (`1..=8`) batch rows.
     /// # Errors
     /// Rejects unsupported row counts and propagates CUDA allocation failures.
@@ -191,16 +226,14 @@ impl ExactLmHeadScratch {
             return Err(Error::invalid("exact lm_head readout row count"));
         }
         let runtime = device.runtime();
-        let survivors = rows
-            .checked_mul(LMHEAD_MAX_SURVIVORS)
-            .ok_or_else(|| Error::invalid("exact lm_head survivor capacity overflow"))?;
+        let [stats, bounds, counts, ids, uppers] = Self::extents(rows)?;
         Ok(Self {
             rows,
-            x_stats: runtime.zeros(rows * 2)?,
-            max_lb_bits: runtime.zeros(rows)?,
-            surv_count: runtime.zeros(rows)?,
-            surv_ids: runtime.zeros(survivors)?,
-            surv_ubs: runtime.zeros(survivors)?,
+            x_stats: runtime.zeros(stats)?,
+            max_lb_bits: runtime.zeros(bounds)?,
+            surv_count: runtime.zeros(counts)?,
+            surv_ids: runtime.zeros(ids)?,
+            surv_ubs: runtime.zeros(uppers)?,
             index,
         })
     }

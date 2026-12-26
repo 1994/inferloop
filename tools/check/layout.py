@@ -117,7 +117,7 @@ GRAPH_BLIND_LAYERS = {"launch", "tuning"}
 # Multiplications in `loading/budget.rs`: scaling a quote by lanes or tokens, and the sizes it
 # still works out for buffers it does not allocate. Whether a workspace allocates by the extents
 # it quotes needs types, so review holds that half of the rule. Only lower this.
-QUOTE_PRODUCTS = 68
+QUOTE_PRODUCTS = 36
 TEST_IMPORT = re.compile(r"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))? )?use [^;]*;")
 GRAPH_TYPES = re.compile(r"\b(?:DataflowGraph|TensorNode|TensorOp|ProgramWeights)\b")
 # The CUDA host's modules, lowest first: a module uses only the ones before it. Every module is
