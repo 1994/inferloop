@@ -74,6 +74,8 @@ pub(super) struct CudaExecutor {
     pool_envelope: u64,
     pool: pool::StatePool,
     prefix: prefix::PrefixStore,
+    /// Load-time upper bound on GPU hot-tier unpaged prefix bytes.
+    initial_hot_prefix_bytes: u64,
     /// KV bytes one 32-token block of the target graph occupies; the physical page price the
     /// engine's block accounting is reported in. Load-time constant of the graph and scales.
     kv_block_bytes: u64,
@@ -174,6 +176,8 @@ pub(super) struct DraftState {
     /// The ring missed part of the timeline (a serial step or a restored prefix): the sequence
     /// decodes without proposals rather than drafting from a gap.
     stale: bool,
+    /// Earliest token position guaranteed to be present in the ring without a pre-window skip.
+    ring_start: usize,
     timeline: Timeline,
     adaptive: AdaptiveSpeculation,
 }
@@ -182,9 +186,16 @@ impl DraftState {
         Self {
             cursor,
             stale: false,
+            ring_start: 0,
             timeline: Timeline::default(),
             adaptive: AdaptiveSpeculation::from_breakeven_millis(BLOCK_DRAFT_BREAKEVEN_MILLIS),
         }
+    }
+    /// Whether the ring contains every token of the sliding window ending at `covered`.
+    pub(super) const fn ring_covers(&self, covered: usize, capacity: usize) -> bool {
+        !self.stale
+            && self.cursor.context == covered
+            && self.ring_start <= covered.saturating_sub(capacity)
     }
     /// Start a new timeline in the same ring.
     fn reset(&mut self) {
@@ -192,6 +203,7 @@ impl DraftState {
         self.timeline.reset();
         self.adaptive.reset();
         self.stale = false;
+        self.ring_start = 0;
     }
 }
 /// Device-resident encoded media for one prompt, reused across every prefill chunk.
@@ -450,6 +462,7 @@ impl CudaExecutor {
                 cold_prefix_bytes,
                 prefix::pinned_bytes(&loaded, cold_prefix_bytes),
             ),
+            loaded.memory_budget(),
         )?;
         let encoder_runner = loaded
             .encoder()
@@ -481,6 +494,7 @@ impl CudaExecutor {
             pool_envelope: 0,
             pool: pool::StatePool::default(),
             prefix,
+            initial_hot_prefix_bytes: hot_prefix_bytes,
             kv_block_bytes,
             worker: None,
             homes: Vec::new(),

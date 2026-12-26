@@ -115,18 +115,30 @@ struct HostDemoter<'a> {
     slots: Option<&'a mut SlotPool>,
     /// Bytes of the host tier: a larger snapshot could not be kept there.
     limit: u64,
+    /// Configured driver-visible VRAM cap (`--gpu-memory-utilization`), when set.
+    memory_budget: Option<u64>,
 }
 
 impl HostDemoter<'_> {
     /// Whether gathering the pages of a `tokens`-long prefix is worth its device memory: the host
-    /// tier can keep the copy beside the snapshot's `unpaged` bytes, and it fits without the
-    /// headroom kept for the driver. A victim is evicted when memory is short, so a gather that
-    /// does not fit would take the last of it.
+    /// tier can keep the copy beside the snapshot's `unpaged` bytes, it fits without the
+    /// headroom kept for the driver, and it does not spike driver-visible VRAM past the
+    /// configured utilization cap.
     fn can_gather(&self, pool: &SlotPool, tokens: usize, unpaged: u64) -> Result<bool> {
         let bytes = pool.gathered_bytes(tokens);
         let headroom = self.device.profile()?.device_headroom_bytes();
-        Ok(bytes.saturating_add(unpaged) <= self.limit
-            && self.device.allocatable_memory_bytes()? >= headroom.saturating_add(bytes))
+        if bytes.saturating_add(unpaged) > self.limit
+            || self.device.allocatable_memory_bytes()? < headroom.saturating_add(bytes)
+        {
+            return Ok(false);
+        }
+        if let Some(limit) = self.memory_budget {
+            let (free, total) = self.device.memory_info()?;
+            if total.saturating_sub(free).saturating_add(bytes) > limit {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -247,6 +259,7 @@ pub struct PrefixStore {
     /// Host memory of the cold tier.
     shelf: HostShelf,
     cold_budget: u64,
+    memory_budget: Option<u64>,
 }
 
 impl PrefixStore {
@@ -261,6 +274,7 @@ impl PrefixStore {
         block_size: usize,
         hot_budget: u64,
         (cold_budget, pinned_ahead): (u64, u64),
+        memory_budget: Option<u64>,
     ) -> Result<Self> {
         let cache = TieredPrefixCache::with_policy(
             binding,
@@ -273,7 +287,39 @@ impl PrefixStore {
             cache,
             shelf: HostShelf::new(device.tile(), pinned_ahead),
             cold_budget,
+            memory_budget,
         })
+    }
+
+    /// Update the hot-tier byte budget, dropping oldest unpinned GPU snapshots beyond it.
+    pub fn set_hot_budget(&mut self, budget: u64) {
+        self.cache.set_hot_budget(budget);
+    }
+
+    /// Drop any hot-tier page-backed prefix whose KV pages have already been evicted from `slots`,
+    /// preventing attached recurrent/draft GPU tensors from lingering past their KV pages.
+    pub fn prune_orphaned_paged(&mut self, slots: Option<&SlotPool>) -> usize {
+        let Some(pool) = slots else {
+            return 0;
+        };
+        let pruned = self.cache.prune_hot_where(|tokens, snapshot| {
+            !snapshot.target.pages() || pool.holds_pages(tokens)
+        });
+        if pruned > 0 {
+            tracing::debug!(
+                target: "infer::cuda",
+                pruned,
+                hot_entries = self.cache.hot().len(),
+                hot_bytes = self.cache.hot_bytes(),
+                "pruned orphaned GPU prefix state after KV page eviction"
+            );
+        }
+        pruned
+    }
+
+    /// Drop one hot-tier snapshot directly under VRAM pressure with zero temporary GPU allocation.
+    pub fn evict_hot_under_pressure(&mut self) -> bool {
+        self.cache.drop_oldest_hot()
     }
 
     #[must_use]
@@ -357,6 +403,7 @@ impl PrefixStore {
             shelf: &self.shelf,
             slots,
             limit: self.cold_budget,
+            memory_budget: self.memory_budget,
         };
         let _ = self
             .cache
@@ -391,6 +438,7 @@ impl PrefixStore {
             shelf: &self.shelf,
             slots,
             limit: self.cold_budget,
+            memory_budget: self.memory_budget,
         };
         let _ = self
             .cache
@@ -416,6 +464,7 @@ impl PrefixStore {
             shelf: &self.shelf,
             slots,
             limit: self.cold_budget,
+            memory_budget: self.memory_budget,
         };
         match self.cache.evict_hot_with(&mut demoter) {
             Ok(reclaimed) => reclaimed,
@@ -606,6 +655,7 @@ impl PrefixReuse<Snapshot> for Restore<'_> {
                     .ok_or_else(|| Error::invariant("prefix restore missing draft model"))?;
                 engine.restore_ring(self.device, &mut draft.cursor, ring_snapshot)?;
                 draft.stale = false;
+                draft.ring_start = 0;
                 draft.timeline.reset();
                 draft.adaptive.reset();
             }

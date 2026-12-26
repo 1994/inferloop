@@ -191,6 +191,7 @@ impl CudaExecutor {
     /// Give up retained sequences and prefix snapshots until a reservation fits, in the order
     /// [`next_room_step`] decides.
     pub(super) fn make_room(&mut self, needed: u64, scratch: u64) -> Result<()> {
+        self.prefix.prune_orphaned_paged(self.slots.as_ref());
         let active = self.active_budget()?;
         loop {
             let facts = RoomFacts {
@@ -213,10 +214,7 @@ impl CudaExecutor {
                     self.pool.evict();
                 }
                 RoomStep::EvictPrefix => {
-                    if !self
-                        .prefix
-                        .evict_hot(self.loaded.device(), self.slots.as_mut())
-                    {
+                    if !self.prefix.evict_hot_under_pressure() {
                         return Err(self.room_refusal(&facts));
                     }
                 }

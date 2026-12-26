@@ -84,6 +84,7 @@ pub(super) struct CoreEntries {
     functions: BTreeMap<&'static str, Arc<Function>>,
     pub(super) pdl: bool,
     pub(super) native_fp4_mma: bool,
+    multiprocessors: usize,
 }
 
 impl CoreEntries {
@@ -91,6 +92,10 @@ impl CoreEntries {
         self.functions
             .get(name)
             .ok_or_else(|| Error::unsupported(format!("missing fatbin kernel `{name}`")))
+    }
+
+    pub(super) const fn multiprocessors(&self) -> usize {
+        self.multiprocessors
     }
 }
 
@@ -101,6 +106,7 @@ fn load_module_bundle(ordinal: usize, parts: &[FatbinPart]) -> Result<Option<Arc
     let mut functions = BTreeMap::new();
     let mut pdl = false;
     let mut native_fp4_mma = false;
+    let mut multiprocessors = 0;
     for (index, part) in parts.iter().enumerate() {
         let Some(module) = LoadedFatbin::load(ordinal, part.label, MIN_SM80, part.image)? else {
             return Ok(None);
@@ -108,6 +114,7 @@ fn load_module_bundle(ordinal: usize, parts: &[FatbinPart]) -> Result<Option<Arc
         if index == 0 {
             pdl = module.has_pdl();
             native_fp4_mma = module.has_native_fp4_mma();
+            multiprocessors = module.multiprocessors();
         }
         for &name in part.entries {
             functions.insert(name, module.function(name)?);
@@ -117,6 +124,7 @@ fn load_module_bundle(ordinal: usize, parts: &[FatbinPart]) -> Result<Option<Arc
         functions,
         pdl,
         native_fp4_mma,
+        multiprocessors,
     })))
 }
 

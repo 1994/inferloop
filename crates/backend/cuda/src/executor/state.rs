@@ -590,14 +590,38 @@ impl CudaExecutor {
             ),
         };
         let session = state.session;
+        let snapshot_bytes = snapshot
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map_or(0, |s| s.bytes);
         let published = snapshot.and_then(|snapshot| {
             snapshot.map_or(Ok(()), |snapshot| {
                 self.prefix
                     .publish_for_session(device, self.slots.as_mut(), snapshot, session)
             })
         });
+        self.finish_publish_result(published, snapshot_bytes, covered);
+    }
+
+    fn finish_publish_result(
+        &mut self,
+        published: Result<()>,
+        snapshot_bytes: u64,
+        covered: usize,
+    ) {
         match published {
             Ok(()) => {
+                if snapshot_bytes > 0
+                    && let Err(error) = self.relieve_prefix_pressure(snapshot_bytes)
+                {
+                    tracing::warn!(
+                        target: "infer::cuda",
+                        %error,
+                        covered,
+                        "prefix pressure relief after finished turn failed"
+                    );
+                }
                 tracing::debug!(target: "infer::cuda", covered, "kept a finished turn's prefix");
             }
             Err(error) => {
@@ -661,12 +685,18 @@ impl CudaExecutor {
                 });
             }
             self.slots_dirty = true;
+            if let Err(error) = self.enforce_driver_memory_budget() {
+                tracing::warn!(target: "infer::cuda", %error, "driver memory trim after slot release failed");
+            }
             return Ok(());
         }
         if !state.poisoned {
             state.history.clear();
             state.hidden.clear();
             self.pool.retain(state);
+        }
+        if let Err(error) = self.enforce_driver_memory_budget() {
+            tracing::warn!(target: "infer::cuda", %error, "driver memory trim after release failed");
         }
         Ok(())
     }

@@ -1,8 +1,7 @@
 //! Allocate operands before planning; only captured standalone projections enter search.
 use super::{Choice, Quantized, ResidentGemmWeightKey, WeightKey, Workspace};
 use crate::constants::{
-    DEFAULT_TILE_COLUMNS, DEFAULT_TILE_ROWS, FP8_BLOCK_COLUMNS, FP8_MMA_MIN_ROWS, NVFP4_GROUP_SIZE,
-    PREFILL_LANES,
+    DEFAULT_TILE_COLUMNS, DEFAULT_TILE_ROWS, FP8_BLOCK_COLUMNS, NVFP4_GROUP_SIZE, PREFILL_LANES,
 };
 use crate::device::vendor_fp8::{BlockGemm, Gemm};
 use crate::device::{CudaDevice, device_error};
@@ -146,10 +145,10 @@ impl Workspace {
             && widths
                 .iter()
                 .any(|&w| (2..=MAX_DENSE_SEGMENT_ROWS).contains(&w))
-            && weights
-                .projections
-                .values()
-                .any(|weight| weight.dense().is_some())
+            && weights.projections.values().any(|weight| {
+                weight.dense().is_some()
+                    || matches!(weight, ProjectionWeight::Fp8Block(_, _, Some(_)))
+            })
         {
             self.dense_split_scratch =
                 Some(device.tile().zeros::<f32>(DENSE_SPLIT_SCRATCH_ELEMENTS)?);
@@ -539,7 +538,7 @@ impl Workspace {
         }
         let mut shapes: BTreeMap<(usize, usize, usize), TensorId> = BTreeMap::new();
         for &rows in widths {
-            if rows < FP8_MMA_MIN_ROWS {
+            if rows < super::BLOCK_FP8_LT_MIN_ROWS {
                 continue;
             }
             for node in &graph.nodes {

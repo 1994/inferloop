@@ -238,6 +238,24 @@ __device__ __forceinline__ void stacked_stage(
     }
 }
 
+template <int D_TILES>
+__device__ __forceinline__ void stacked_rescale_acc(float (&acc)[D_TILES][4], const float (&rescale)[2]) {
+    if (rescale[0] != 1.0f) {
+        #pragma unroll
+        for (int d = 0; d < D_TILES; ++d) {
+            acc[d][0] *= rescale[0];
+            acc[d][1] *= rescale[0];
+        }
+    }
+    if (rescale[1] != 1.0f) {
+        #pragma unroll
+        for (int d = 0; d < D_TILES; ++d) {
+            acc[d][2] *= rescale[1];
+            acc[d][3] *= rescale[1];
+        }
+    }
+}
+
 // Attend `rows` stacked rows (row `r`'s range is `row_at(r)`) over keys `[k_lo, k_hi]` of KV head
 // `head_base / capacity`, writing one split partial per row. At most 64 rows (four warps); the CTA
 // has `ceil(rows / 16)` warps and `StackedShared<DIM>(rows)` bytes of dynamic shared memory.
@@ -385,13 +403,7 @@ __device__ __forceinline__ void stacked_attend(
                     run_sum[half] += p;
                 }
             }
-            #pragma unroll
-            for (int d = 0; d < S::D_TILES; ++d) {
-                acc[d][0] *= rescale[0];
-                acc[d][1] *= rescale[0];
-                acc[d][2] *= rescale[1];
-                acc[d][3] *= rescale[1];
-            }
+            stacked_rescale_acc<S::D_TILES>(acc, rescale);
             #pragma unroll
             for (int ps = 0; ps < S::P_STEPS; ++ps) {
                 uint32_t a[4];

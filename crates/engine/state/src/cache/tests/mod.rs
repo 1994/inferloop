@@ -398,3 +398,37 @@ fn memory_pressure_reclaims_prefixes_held_for_followers() -> Result<(), infer_co
     assert!(!tiered.has_evictable_hot());
     Ok(())
 }
+
+#[test]
+fn set_budget_evicts_oldest_unpinned_entries() -> Result<(), infer_core::Error> {
+    let mut cache = PrefixCache::new(b"shrink-budget", 4, 100, 16)?;
+    let _ = cache.insert(vec![1, 2, 3, 4], 1_u32, 30)?;
+    let _ = cache.insert(vec![5, 6, 7, 8], 2_u32, 30)?;
+    let _ = cache.insert(vec![9, 10, 11, 12], 3_u32, 30)?;
+    assert_eq!(cache.bytes(), 90);
+    let evicted = cache.set_budget(60);
+    assert_eq!(evicted, vec![1]);
+    assert_eq!(cache.bytes(), 60);
+    assert_eq!(cache.cached_tokens(), 8);
+    assert!(!cache.contains(&[1, 2, 3, 4]));
+    assert!(cache.contains(&[5, 6, 7, 8]));
+    assert!(cache.contains(&[9, 10, 11, 12]));
+    Ok(())
+}
+
+#[test]
+fn retain_entries_prunes_unmatched_and_updates_accounting() -> Result<(), infer_core::Error> {
+    let mut cache = PrefixCache::new(b"retain-entries", 4, 200, 16)?;
+    let _ = cache.insert(vec![1, 2, 3, 4], true, 20)?;
+    let _ = cache.insert(vec![5, 6, 7, 8], false, 30)?;
+    let _ = cache.insert(vec![9, 10, 11, 12], false, 40)?;
+    let removed = cache.retain_entries(|_, keep| *keep);
+    assert_eq!(removed.len(), 2);
+    assert_eq!(cache.bytes(), 20);
+    assert_eq!(cache.cached_tokens(), 4);
+    assert_eq!(cache.evictions, 2);
+    assert!(cache.contains(&[1, 2, 3, 4]));
+    assert!(!cache.contains(&[5, 6, 7, 8]));
+    assert!(!cache.contains(&[9, 10, 11, 12]));
+    Ok(())
+}

@@ -4092,3 +4092,146 @@ fn fatbin_last_rows_indices_f32_and_bf16_match_reference() {
         }
     }
 }
+
+fn assert_fp8_blk128_rows_parity(
+    (m, n, k): (usize, usize, usize),
+    scale_stride: usize,
+    (x_bytes, x_scales): (&[u8], &[f32]),
+    (w_bytes, w_scales): (&[u8], &[f32]),
+    first: &[f32],
+) {
+    const BLOCK: usize = 128;
+    let blocks = k / BLOCK;
+    let (mut max_err, mut max_ref) = (0.0_f64, 0.0_f64);
+    for row in 0..m {
+        for col in (0..n).step_by((n / 32).max(1)) {
+            let mut expected = 0.0_f64;
+            for b in 0..blocks {
+                let mut part = 0.0_f64;
+                let k0 = b * BLOCK;
+                for j in 0..BLOCK {
+                    part = f64::from(fp8_to_f32(x_bytes[row * k + k0 + j]))
+                        .mul_add(f64::from(fp8_to_f32(w_bytes[col * k + k0 + j])), part);
+                }
+                let ws = w_scales[(col / BLOCK) * scale_stride + b];
+                expected = part.mul_add(f64::from(x_scales[row * blocks + b] * ws), expected);
+            }
+            let got = first[row * n + col];
+            assert!(got.is_finite(), "{m}x{n}x{k} [{row},{col}] non-finite");
+            max_err = max_err.max((f64::from(got) - expected).abs());
+            max_ref = max_ref.max(expected.abs());
+        }
+    }
+    assert!(
+        max_err <= max_ref.mul_add(1.0 / 128.0, 1e-3),
+        "{m}x{n}x{k}: max_err={max_err} max_ref={max_ref}"
+    );
+}
+
+fn check_fp8_blk128_rows_shape(
+    device: &Device,
+    proj: &dyn Projection,
+    scratch: &Allocation<f32>,
+    (m, n, k): (usize, usize, usize),
+) {
+    const BLOCK: usize = 128;
+    const SCALE_ALIGN: usize = 4;
+    let blocks = k / BLOCK;
+    let scale_stride = blocks.next_multiple_of(SCALE_ALIGN);
+    let row_blocks = n.div_ceil(BLOCK);
+    let x_bytes: Vec<u8> = (0..m * k)
+        .map(|i| {
+            let sign = if i % 2 == 0 { 0u8 } else { 0x80u8 };
+            0x30u8.wrapping_add(u8::try_from((i * 5) % 15).expect("small")) | sign
+        })
+        .collect();
+    let w_bytes: Vec<u8> = (0..n * k)
+        .map(|i| {
+            let sign = if i % 3 == 0 { 0x80u8 } else { 0u8 };
+            0x30u8.wrapping_add(u8::try_from((i * 3) % 15).expect("small")) | sign
+        })
+        .collect();
+    let x_scales: Vec<f32> = (0..m * blocks)
+        .map(|i| 0.125_f32.mul_add(idx_f32(i % 7), 0.25))
+        .collect();
+    let mut w_scales = vec![0.0_f32; row_blocks * scale_stride];
+    for rb in 0..row_blocks {
+        for b in 0..blocks {
+            w_scales[rb * scale_stride + b] =
+                0.15_f32.mul_add(idx_f32((rb * blocks + b) % 5), 0.25);
+        }
+    }
+    let to_fp8 = |b: &[u8]| {
+        b.iter()
+            .copied()
+            .map(f8e4m3fn::from_bits)
+            .collect::<Vec<_>>()
+    };
+    let d_x = device.upload(to_fp8(&x_bytes)).expect("upload x");
+    let d_act_scales = device.upload(x_scales.clone()).expect("upload xs");
+    let d_w = device.upload(to_fp8(&w_bytes)).expect("upload w");
+    let d_weight_scales = device.upload(w_scales.clone()).expect("upload ws");
+    let d_out = device.upload(vec![-999.0_f32; m * n]).expect("alloc out");
+    let plan = GemmPlan {
+        main_loop: GemmLoop::Plain,
+        rows: m,
+        outputs: n,
+        columns: k,
+        tile: [32, 64],
+    };
+    let mut ran = false;
+    let graph = device
+        .capture(|rec| {
+            ran = proj.gemm_fp8_blk128_rows(
+                rec,
+                &plan,
+                d_out.buffer(),
+                (d_x.operand(), d_act_scales.buffer()),
+                WeightRef::Fp8Block128 {
+                    weight: d_w.operand(),
+                    scales: d_weight_scales.buffer(),
+                    scale_stride,
+                },
+                Some(scratch.buffer()),
+            )?;
+            Ok(())
+        })
+        .expect("capture fp8_blk128_rows");
+    assert!(ran, "shape {m}x{n}x{k} should dispatch fp8_blk128_rows");
+    device.submit(&graph).expect("submit 1");
+    device.synchronize().expect("sync 1");
+    let first = device.read(&d_out).expect("read 1");
+    device.submit(&graph).expect("submit 2");
+    device.synchronize().expect("sync 2");
+    let second = device.read(&d_out).expect("read 2");
+    assert_eq!(first, second, "shape {m}x{n}x{k} must be deterministic");
+    assert_fp8_blk128_rows_parity(
+        (m, n, k),
+        scale_stride,
+        (&x_bytes, &x_scales),
+        (&w_bytes, &w_scales),
+        &first,
+    );
+}
+
+#[test]
+#[ignore = "cuda-device: requires CUDA hardware; run inside safe-run"]
+fn fp8_blk128_rows_matches_scalar_reference_and_is_deterministic() {
+    const SCRATCH_LEN: usize = 8 * 16 * 4096;
+    let (device, _) = Device::open(0).expect("open CUDA device");
+    let proj = kernels(0).projection;
+    let scratch = device
+        .upload(vec![0.0_f32; SCRATCH_LEN])
+        .expect("alloc scratch");
+    for shape in [
+        (2_usize, 48_usize, 128_usize),
+        (3, 144, 512),
+        (7, 256, 2048),
+        (8, 1024, 5120),
+        (8, 6144, 2048),
+        (9, 144, 1024),
+        (16, 1024, 2048),
+    ] {
+        check_fp8_blk128_rows_shape(&device, proj.as_ref(), &scratch, shape);
+    }
+}

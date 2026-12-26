@@ -16,3 +16,35 @@ fn capacity_is_disabled_when_a_quarter_would_be_useless() {
     // Exactly at the floor it turns on.
     assert_eq!(prefix_cache_bytes(512 * MIB), 128 * MIB);
 }
+
+#[test]
+fn slot_capacity_respects_max_model_len_override() {
+    use crate::loading::resolve_slot_capacity;
+    use infer_core::ModelId;
+    use infer_ir::{BackboneKind, FeedForward, Head, Modality, ModelIr, PositionSpec};
+    let model = ModelIr {
+        id: ModelId::ONE,
+        backbone: BackboneKind::Hybrid,
+        vocab_size: 64,
+        hidden_size: 32,
+        max_sequence: 262_144,
+        mixers: Vec::new(),
+        feed_forward: FeedForward::Dense { intermediate: 64 },
+        position: PositionSpec::Relative { relative_extent: 0 },
+        norm_epsilon: 1e-6,
+        norm_weight_offset: 1.0,
+        heads: vec![Head::LanguageModel],
+        modalities: vec![Modality::Text],
+        state: Vec::new(),
+        tied_embeddings: false,
+        media_features: 0,
+        embedding_dim: None,
+        default_pooling: None,
+        topology: None,
+        ple: None,
+    };
+    assert_eq!(resolve_slot_capacity(&model, None), 262_144);
+    assert_eq!(resolve_slot_capacity(&model, Some(0)), 262_144);
+    assert_eq!(resolve_slot_capacity(&model, Some(32_768)), 32_768);
+    assert_eq!(resolve_slot_capacity(&model, Some(524_288)), 262_144);
+}

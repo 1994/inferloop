@@ -290,6 +290,9 @@ impl CudaExecutor {
             return Err(error);
         }
         self.loaded.reclaim_idle_prompt_scratch()?;
+        if let Err(error) = self.sync_prefix_hot_budget() {
+            tracing::warn!(target: "infer::cuda_admission", %error, "prefix hot budget sync after pool retirement failed");
+        }
         self.slots_disabled = false;
         Ok(())
     }

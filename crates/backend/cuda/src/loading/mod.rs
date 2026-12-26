@@ -113,8 +113,10 @@ pub struct LoadOptions {
     /// skips an encoder whose modalities are all limited to zero. Inputs of a modality without
     /// its encoder are rejected.
     pub media: MediaLimits,
-    /// Total device-memory budget admitted by the caller (`None` uses all allocatable VRAM).
+    /// Optional total device-memory budget admitted by the caller (`None` uses all allocatable VRAM).
     pub memory_budget: Option<u64>,
+    /// Optional context length cap per sequence (`None` uses the model's declared limit).
+    pub max_model_len: Option<usize>,
     /// How much device time to measure; fixed here because measurement points are captured.
     pub device_timing: infer_ir::DeviceTimingConfig,
     /// Where developer diagnostics are written; nothing is written by default.
@@ -150,6 +152,7 @@ impl Default for LoadOptions {
             activation_dtype: None,
             media: MediaLimits::default(),
             memory_budget: None,
+            max_model_len: None,
             device_timing: infer_ir::DeviceTimingConfig::default(),
             diagnostics: DiagnosticsConfig::default(),
             tuning_table: None,
@@ -238,6 +241,8 @@ pub struct LoadedModel {
     tuning: TuningReport,
     requirements: infer_ir::CapabilityRequirements,
     sequence_prices: budget::SequencePrices,
+    memory_budget: Option<u64>,
+    slot_capacity: usize,
     device_timing: infer_ir::DeviceTimingConfig,
     diagnostics: DiagnosticsConfig,
 }
@@ -415,6 +420,19 @@ pub struct MediaEncoding {
 impl LoadedModel {
     pub(crate) fn draft_graph(&self) -> Option<&DataflowGraph> {
         self.draft.as_ref().map(|draft| &draft.graph)
+    }
+
+    /// Maximum sequence positions one serving slot addresses, capped by `--max-model-len`.
+    #[must_use]
+    pub const fn slot_capacity(&self) -> usize {
+        self.slot_capacity
+    }
+
+    /// Driver-visible `total - free` ceiling (pre-load external usage plus the engine's
+    /// configured memory budget, capped at total VRAM), when configured.
+    #[must_use]
+    pub const fn memory_budget(&self) -> Option<u64> {
+        self.memory_budget
     }
 
     /// Attached resident block-draft weights.
@@ -603,6 +621,7 @@ impl LoadedModel {
             options.prefill_width = PREFILL_LANES;
         }
         let free_before_load = device.allocatable_memory_bytes()?;
+        let driver_memory_ceiling = driver_memory_ceiling(&device, options.memory_budget)?;
         let (mut weights, mut draft, tuning) =
             bindings::load(&device, &profile, &mut package, &options, &padding)?;
         let block_draft = bind_block_draft(&device, &mut package, &weights)?;
@@ -644,6 +663,7 @@ impl LoadedModel {
             PleBudget::default()
         };
         let ple = bind_ple(&device, &profile, &mut package, &weights, ple_budget)?;
+        let slot_capacity = resolve_slot_capacity(&package.imported.model, options.max_model_len);
         let loaded = Self {
             device,
             profile,
@@ -665,6 +685,8 @@ impl LoadedModel {
             tuning,
             requirements,
             sequence_prices: budget::SequencePrices::default(),
+            memory_budget: driver_memory_ceiling,
+            slot_capacity,
             device_timing: options.device_timing,
             diagnostics: options.diagnostics.clone(),
         };
@@ -690,6 +712,7 @@ impl LoadedModel {
                 device.target().name()
             )));
         }
+        let driver_memory_ceiling = driver_memory_ceiling(&device, options.memory_budget)?;
         let encoder_phase = phase::Phase::start("weights", "binding bidirectional encoder weights");
         let mut encoder = EncoderWeights::load(&device, &mut package, options.media.vision())?;
         encoder_phase.finish();
@@ -709,6 +732,7 @@ impl LoadedModel {
         let requirements = package.imported.requirements.clone();
         let imported = package.imported.clone();
         let state_recipe = budget::empty_state_recipe(&package.imported.model)?;
+        let slot_capacity = resolve_slot_capacity(&package.imported.model, options.max_model_len);
         Ok(Self {
             device,
             profile,
@@ -730,6 +754,8 @@ impl LoadedModel {
             tuning,
             requirements,
             sequence_prices: budget::SequencePrices::default(),
+            memory_budget: driver_memory_ceiling,
+            slot_capacity,
             device_timing: options.device_timing,
             diagnostics: options.diagnostics.clone(),
         })
@@ -1234,6 +1260,26 @@ fn log_hardware_support(profile: &DeviceProfile, support: HardwareSupport) {
         has_roofline_rates = support.tensor_rates.is_some(),
         "CUDA hardware capability matrix"
     );
+}
+
+/// Effective slot capacity capped by an explicit `--max-model-len` override.
+pub(crate) const fn resolve_slot_capacity(model: &ModelIr, max_model_len: Option<usize>) -> usize {
+    match max_model_len {
+        Some(limit) if limit > 0 && limit < model.max_sequence => limit,
+        _ => model.max_sequence,
+    }
+}
+
+/// Convert the engine's own load-time budget into a driver-visible `total - free` ceiling by
+/// adding memory already occupied on the device before weights loaded.
+fn driver_memory_ceiling(device: &CudaDevice, engine_budget: Option<u64>) -> Result<Option<u64>> {
+    engine_budget
+        .map(|limit| {
+            let (_, total) = device.memory_info()?;
+            let free = device.allocatable_memory_bytes()?;
+            Ok(total.saturating_sub(free).saturating_add(limit).min(total))
+        })
+        .transpose()
 }
 
 /// Rejects load options that an encoder cannot honor.
