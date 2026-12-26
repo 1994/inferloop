@@ -2,9 +2,10 @@
 use super::ProgramWeights;
 use crate::launch::attention_mma::{Arithmetic, Support, catalog, f16};
 use crate::launch::attention_oxide;
+use crate::resident::dense_attention::DenseAttention;
 use crate::{AttentionProfile, device::CudaDevice};
 use infer_core::Result;
-use infer_ir::{DataflowGraph, TensorOp};
+use infer_ir::DataflowGraph;
 
 /// One reusable 16-bit staging allocation per program, shared across layers and widths.
 pub struct Workspace {
@@ -44,50 +45,62 @@ pub fn node_eligible(
     draft: bool,
     lanes: usize,
 ) -> bool {
-    let TensorOp::Attention {
-        query_heads,
-        kv_heads,
-        head_dim,
-        window,
-        sparse: None,
-        ..
-    } = node.op
-    else {
+    let Some(attention) = DenseAttention::of(node) else {
         return false;
     };
-    if node.states.is_empty()
-        || !catalog::supported(
-            architecture,
-            query_heads,
-            kv_heads,
-            head_dim,
-            lanes,
-            window.unwrap_or(0),
-        )
-    {
+    if !takes_flashinfer(architecture, &attention, lanes) {
         return false;
     }
     if draft {
         // MTP and block-draft proposals use the BF16 profile for both FP8 and F32 KV.
         return true;
     }
-    let fp8 = node.states.first().is_some_and(|id| weights.fp8_kv(id));
     match weights.attention_profile {
         AttentionProfile::Canonical => false,
         // The BF16 profile runs the checkpoint's own KV dtype (FP8 or F32): a package without
         // kv_cache_scheme has no FP8 scales and must not fall back to canonical attention.
         AttentionProfile::Bf16 => true,
-        AttentionProfile::Fp16 => {
-            fp8 && f16::supported(
-                architecture,
-                query_heads,
-                kv_heads,
-                head_dim,
-                lanes,
-                window.unwrap_or(0),
-            )
-        }
+        AttentionProfile::Fp16 => takes_f16(architecture, &attention, weights, lanes),
     }
+}
+
+/// Whether a `FlashInfer` prefill artifact covers `attention` over `lanes` prompt rows. The
+/// kernel reads a KV cache, so attention without one never qualifies.
+#[must_use]
+pub fn takes_flashinfer(architecture: &str, attention: &DenseAttention, lanes: usize) -> bool {
+    let shape = attention.shape(lanes);
+    attention.state.is_some()
+        && catalog::supported(
+            architecture,
+            shape.heads,
+            shape.kv_heads,
+            shape.dim,
+            lanes,
+            shape.window,
+        )
+}
+
+/// Whether `attention` runs the FP16 prefill: a target program under the FP16 profile whose
+/// cache holds FP8 pages. A draft program keeps BF16.
+#[must_use]
+pub fn takes_f16(
+    architecture: &str,
+    attention: &DenseAttention,
+    weights: &ProgramWeights,
+    lanes: usize,
+) -> bool {
+    let shape = attention.shape(lanes);
+    weights.fusion.is_none()
+        && weights.attention_profile.is_fp16()
+        && attention.state.is_some_and(|id| weights.fp8_kv(&id))
+        && f16::supported(
+            architecture,
+            shape.heads,
+            shape.kv_heads,
+            shape.dim,
+            lanes,
+            shape.window,
+        )
 }
 
 /// Explicit-role form of [`eligible`], kept crate-visible for the eligibility matrix tests.
@@ -123,12 +136,10 @@ impl Workspace {
         };
         let mut support = Support::load(device, capacity, lanes, q_width, kv_width, arithmetic)?;
         if arithmetic == Arithmetic::Bf16
-            && graph.nodes.iter().any(|node| {
-                matches!(node.op, TensorOp::Attention { sparse: None, .. })
-                    && node
-                        .states
-                        .first()
-                        .is_some_and(|id| !weights.kv_scales.contains_key(id))
+            && DenseAttention::all(graph).any(|attention| {
+                attention
+                    .state
+                    .is_some_and(|id| !weights.kv_scales.contains_key(&id))
             })
         {
             support.prepare_float_cache(device)?;
@@ -151,15 +162,9 @@ fn max_eligible_widths(
         if !node_eligible(architecture, node, weights, draft, lanes) {
             continue;
         }
-        if let TensorOp::Attention {
-            query_heads,
-            kv_heads,
-            head_dim,
-            ..
-        } = node.op
-        {
-            max_q = max_q.max(query_heads * head_dim);
-            max_kv = max_kv.max(kv_heads * head_dim);
+        if let Some(attention) = DenseAttention::of(node) {
+            max_q = max_q.max(attention.query_heads * attention.head_dim);
+            max_kv = max_kv.max(attention.kv_heads * attention.head_dim);
         }
     }
     (max_q > 0 && max_kv > 0).then_some((max_q, max_kv))
@@ -172,9 +177,11 @@ pub(super) fn takes_oxide(device: &CudaDevice, graph: &DataflowGraph) -> bool {
         return false;
     }
     attention_oxide::Support::available(device)
-        && graph.nodes.iter().any(|node| {
-            matches!(node.op, TensorOp::Attention {
-                query_heads, kv_heads, head_dim, sparse: None, ..
-            } if attention_oxide::Support::serves(query_heads, kv_heads, head_dim))
+        && DenseAttention::all(graph).any(|attention| {
+            attention_oxide::Support::serves(
+                attention.query_heads,
+                attention.kv_heads,
+                attention.head_dim,
+            )
         })
 }

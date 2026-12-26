@@ -11,6 +11,7 @@ use crate::resident::attention_lowering::{Lowering, Mode, lower};
 use crate::resident::batch::BatchBuilder;
 use crate::resident::batch::sparse::shared_index;
 use crate::resident::capture::{Capture, CaptureMode};
+use crate::resident::dense_attention::DenseAttention;
 use crate::resident::narrow_kv::{NarrowCaches, NarrowState};
 use crate::resident::states::States;
 use infer_core::{Result, TensorId};
@@ -27,17 +28,8 @@ impl BatchBuilder<'_> {
         caches: &[NarrowCaches],
         verify: usize,
     ) -> Option<Lowering> {
-        let TensorOp::Attention {
-            query_heads,
-            head_dim,
-            window,
-            sparse: None,
-            ..
-        } = node.op
-        else {
-            return None;
-        };
-        let state = node.states.first()?;
+        let attention = DenseAttention::of(node)?;
+        let state = &attention.state?;
         let operands = !self.weights.constants.contains_key(&node.inputs[0])
             && self.weights.kv_scales.contains_key(state)
             && caches
@@ -49,8 +41,9 @@ impl BatchBuilder<'_> {
         };
         Some(lower(
             mode,
-            window,
-            self.attention.prepared(query_heads, head_dim),
+            attention.window,
+            self.attention
+                .prepared(attention.query_heads, attention.head_dim),
         ))
     }
 

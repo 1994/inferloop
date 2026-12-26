@@ -1,15 +1,16 @@
 //! Admission quote of the scratch attention cells declare.
 use crate::AttentionProfile;
 use crate::resident::ProgramWeights;
+use crate::resident::dense_attention::DenseAttention;
 use crate::resident::launch_eligibility::node_eligible;
 use infer_core::Result;
 use infer_cuda_kernels::contract::VERIFY_LANES;
 use infer_cuda_kernels::contract::catalog::{
     ATTENTION_DECODE_SPLIT_KV, ATTENTION_PREFILL_FLASHINFER_BF16, ATTENTION_PREFILL_FLASHINFER_F16,
-    ATTENTION_VERIFY_GROUPED, grouped_verify_geometry,
+    ATTENTION_VERIFY_GROUPED,
 };
+use infer_ir::DataflowGraph;
 use infer_ir::kernel_catalog::{KernelCell, ScratchPlan, ScratchQuote, ScratchShape};
-use infer_ir::{DataflowGraph, TensorOp};
 
 /// Scratch the attention cells of `graph` allocate, priced from the cells' declared formulas.
 ///
@@ -30,27 +31,17 @@ pub fn cell_scratch(
     let draft = weights.fusion.is_some();
     let mut plan = ScratchPlan::default();
     for node in &graph.nodes {
-        let TensorOp::Attention {
-            query_heads,
-            kv_heads,
-            head_dim,
-            sparse: None,
-            ..
-        } = node.op
-        else {
+        let Some(attention) = DenseAttention::of(node) else {
             continue;
         };
         let shape = |lanes| ScratchShape {
-            query_heads,
-            kv_heads,
-            head_dim,
+            query_heads: attention.query_heads,
+            kv_heads: attention.kv_heads,
+            head_dim: attention.head_dim,
             lanes,
         };
         plan.add(&ATTENTION_DECODE_SPLIT_KV, shape(1))?;
-        if ATTENTION_VERIFY_GROUPED
-            .geometry()
-            .accepts(&grouped_verify_geometry(query_heads, kv_heads, head_dim))
-        {
+        if attention.verifies_grouped() {
             plan.add(&ATTENTION_VERIFY_GROUPED, shape(VERIFY_LANES))?;
         }
         if node_eligible(architecture, node, weights, draft, prompt_lanes) {

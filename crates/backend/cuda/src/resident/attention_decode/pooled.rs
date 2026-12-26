@@ -6,13 +6,14 @@ use crate::constants::{F32_BYTES, KV_BLOCK_TOKENS, METADATA_FIELDS};
 use crate::device::{CudaDevice, DeviceProfile, device_error as error};
 use crate::kernel_source::runtime::Allocation;
 use crate::resident::ProgramWeights;
+use crate::resident::dense_attention::DenseAttention;
 use crate::tuning::attention::decode::{lanes_parts_for, partitions};
 use infer_core::{Error, OpId, Result};
 use infer_cuda_kernels::contract::{
     Attention, Buffer, KvBuffers, Partials, PooledAppendBuffers, PooledDecodeBuffers, PooledPlan,
     Recording,
 };
-use infer_ir::{DataflowGraph, TensorOp};
+use infer_ir::DataflowGraph;
 #[cfg(test)]
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -140,14 +141,13 @@ fn blueprints(
     }
     let sms = usize::try_from(profile.multiprocessors).map_err(error)?;
     for node in &graph.nodes {
-        let TensorOp::Attention {
+        let Some(DenseAttention {
             query_heads,
             kv_heads,
             head_dim,
             window,
-            sparse: None,
-            ..
-        } = node.op
+            state,
+        }) = DenseAttention::of(node)
         else {
             continue;
         };
@@ -169,14 +169,14 @@ fn blueprints(
         if query_heads / kv_heads > STACKED_LANE_ROWS {
             continue;
         }
-        let Some(state) = node.states.first() else {
+        let Some(state) = state else {
             continue;
         };
         // The pooled kernels read FP8 or NVFP4 pages.
         let Some(scales) = weights
             .kv_scales
-            .get(state)
-            .filter(|_| weights.paged_kv(state))
+            .get(&state)
+            .filter(|_| weights.paged_kv(&state))
         else {
             continue;
         };
