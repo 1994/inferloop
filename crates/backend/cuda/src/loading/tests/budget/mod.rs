@@ -56,6 +56,7 @@ fn fixture_weights() -> ProgramWeights {
         prompt_boundary: PromptBoundary::SplitsReplay,
         activation_dtype: ActivationDtype::F32,
         projections: BTreeMap::new(),
+        test_formats: BTreeMap::new(),
         fp8_inputs: BTreeSet::new(),
         input_scales: BTreeMap::new(),
         reencoded_fp4: BTreeSet::new(),
@@ -441,6 +442,7 @@ fn pooled_admission_keeps_verification_required_by_prompt_fallback() -> Result<(
     Ok(())
 }
 
+mod prefill_headroom;
 mod ragged;
 mod recurrent;
 

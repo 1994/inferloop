@@ -184,6 +184,8 @@ pub(super) fn empty_weights(device: &CudaDevice, options: &LoadOptions) -> Progr
         input_scales: BTreeMap::new(),
         reencoded_fp4: BTreeSet::new(),
         projections: BTreeMap::new(),
+        #[cfg(test)]
+        test_formats: BTreeMap::new(),
         expert_banks: BTreeMap::new(),
         constants: BTreeMap::new(),
         embeddings: BTreeMap::new(),
@@ -715,6 +717,8 @@ fn draft_weights(
         input_scales: BTreeMap::new(),
         reencoded_fp4: BTreeSet::new(),
         projections: BTreeMap::new(),
+        #[cfg(test)]
+        test_formats: BTreeMap::new(),
         expert_banks: BTreeMap::new(),
         constants: BTreeMap::new(),
         embeddings: BTreeMap::new(),

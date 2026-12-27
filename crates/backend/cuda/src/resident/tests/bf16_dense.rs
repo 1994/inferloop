@@ -140,6 +140,7 @@ impl Fixture {
             prompt_boundary: PromptBoundary::SplitsReplay,
             activation_dtype: ActivationDtype::F32,
             projections,
+            test_formats: BTreeMap::new(),
             input_scales: BTreeMap::new(),
             reencoded_fp4: BTreeSet::new(),
             fp8_inputs: BTreeSet::new(),

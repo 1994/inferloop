@@ -297,3 +297,21 @@ impl DraftQuote for DraftWeights {
         pooled_bytes(&self.geometry, slots, multiprocessors)
     }
 }
+
+/// Host-side test adapter quoting a block-draft [`Geometry`] through the production formulas.
+#[cfg(test)]
+pub struct GeometryQuote {
+    pub geometry: Geometry,
+    pub layers: usize,
+}
+
+#[cfg(test)]
+impl DraftQuote for GeometryQuote {
+    fn fixed_bytes(&self, states: usize) -> Result<u64> {
+        fixed_bytes(&self.geometry, self.layers, states)
+    }
+
+    fn pooled_bytes(&self, slots: usize, multiprocessors: usize) -> Result<u64> {
+        pooled_bytes(&self.geometry, slots, multiprocessors)
+    }
+}

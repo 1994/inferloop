@@ -1,6 +1,6 @@
 //! Independent host F64 scalar recurrence, from original F32 inputs.
 use super::{CHUNK_ROWS, MAX_F64_ERROR, SHAPE_RANK, SUPPORTED_DIMS};
-use crate::constants::METADATA_FIELDS;
+use crate::constants::{METADATA_FIELDS, WIDEST_PREFILL_LANES};
 use infer_core::{Error, Result};
 
 const FIXTURE_OFFSET: usize = 3;
@@ -37,7 +37,7 @@ fn values(n: usize, salt: usize) -> Vec<f32> {
     })
 }
 /// Widest prompt graph a recurrent fixture covers; the reference spans every one of its rungs.
-const MAX_REFERENCE_LANES: usize = 2048;
+const MAX_REFERENCE_LANES: usize = WIDEST_PREFILL_LANES;
 
 impl Fixture {
     pub fn new(shape: [usize; SHAPE_RANK], correlated: bool) -> Result<Self> {

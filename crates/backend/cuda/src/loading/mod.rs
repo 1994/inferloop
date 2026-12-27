@@ -1,5 +1,6 @@
 //! Native model loading independent of diagnostic runners and CPU reference execution.
 use crate::attention_profile::precise_prefix_positions;
+use crate::constants::BASE_WIDEST_PREFILL_LANES;
 use crate::constants::EXTRA_WIDE_PREFILL_LANES;
 use crate::constants::WIDER_PREFILL_LANES;
 use crate::constants::WIDEST_PREFILL_LANES;
@@ -76,9 +77,10 @@ use crate::{
 use infer_core::{Error, ModelId, Result, enter_step};
 use infer_ir::{
     BackboneKind, DataflowGraph, EncodedImageInput, ImageInput, ImageTransform, KvCacheEncoding,
-    Mixer, ModelIr, PrecisionPlan, StateRecipe,
+    Mixer, ModelIr, PrecisionPlan, StateRecipe, Topology,
 };
 use infer_models::{ModelRegistry, QuantizedPackage};
+use infer_speculation::DraftPooling;
 use infer_spi::ImagePreprocessing;
 use infer_spi::media::{MediaLimits, PromptImage};
 use ple::{PleBudget, PleUploader};
@@ -190,6 +192,7 @@ impl LoadOptions {
             WIDE_PREFILL_LANES,
             EXTRA_WIDE_PREFILL_LANES,
             WIDER_PREFILL_LANES,
+            BASE_WIDEST_PREFILL_LANES,
             WIDEST_PREFILL_LANES,
         ]
         .contains(&self.prefill_width)
@@ -660,20 +663,8 @@ impl LoadedModel {
             check_encoder(&package, &options)?;
             return Self::open_encoder(device, profile, package, &options);
         }
-        let prep_phase = phase::Phase::start("prepare_graph", "lowering and padding model graph");
-        verify_with_draft(&package, &mut options)?;
-        let padding = pad_package(&mut package, &options)?;
-        require_kernel_geometry(&package.graph)?;
-        prep_phase.finish();
-        options.kv_cache = Some(kv_policy::resolve(
-            &package,
-            device.target(),
-            options.kv_cache,
-        )?);
-        let automatic_prefill = options.prefill_width == 0;
-        if automatic_prefill {
-            options.prefill_width = PREFILL_LANES;
-        }
+        let (padding, automatic_prefill) =
+            prepare_decoder_package(&device, &mut package, &mut options)?;
         let (total_device_bytes, pre_load_driver_used_bytes, driver_memory_ceiling) =
             sample_driver_memory_budget(&device, options.memory_budget)?;
         let free_before_load = total_device_bytes.saturating_sub(pre_load_driver_used_bytes);
@@ -686,32 +677,48 @@ impl LoadedModel {
             .as_ref()
             .map(LoadedBlockDraft::quote)
             .or_else(|| self_draft.as_ref().map(LoadedSelfDraft::quote));
-        resolve_prompt_geometry(
-            &package.graph,
-            &profile,
-            &options,
-            automatic_prefill,
-            &mut weights,
-            draft.as_mut(),
-        )?;
-        bindings::allocate_ple_staging(&device, &package.graph, &mut weights)?;
         let requirements = package.imported.requirements.clone();
         let state_recipe =
             budget::compile_state_recipe(&package.imported.model, &package.graph, &weights)?;
         let vision = bind_vision_phase(&device, &mut package, options.media.vision())?;
         let towers = bind_towers_phase(&device, &mut package, options.media)?;
+        let slot_capacity = resolve_slot_capacity(&package.imported.model, options.max_model_len);
+        let prompt_headroom = PromptHeadroomContext::from_package(
+            &state_recipe,
+            &package.imported.model,
+            &options,
+            draft.as_ref(),
+            block_draft.as_ref(),
+            self_draft.as_ref(),
+            draft_quote.as_deref(),
+            slot_capacity,
+            funded_remaining_vram(
+                &device,
+                &profile,
+                free_before_load,
+                pre_load_driver_used_bytes,
+                driver_memory_ceiling,
+            )?,
+        );
+        resolve_prompt_geometry(
+            &package.graph,
+            &profile,
+            &options,
+            automatic_prefill,
+            &prompt_headroom,
+            &mut weights,
+            draft.as_mut(),
+        )?;
         let imported = package.imported.clone();
-        let ple_budget = compute_ple_budget(
+        let ple = load_ple(
             &device,
             &profile,
-            &package,
-            &weights,
+            &mut package,
+            &mut weights,
             draft.as_ref(),
             draft_quote.as_deref(),
             (options.memory_budget, free_before_load),
         )?;
-        let ple = bind_ple(&device, &profile, &mut package, &weights, ple_budget)?;
-        let slot_capacity = resolve_slot_capacity(&package.imported.model, options.max_model_len);
         let loaded = Self {
             device,
             profile,
@@ -741,14 +748,18 @@ impl LoadedModel {
             device_timing: options.device_timing,
             diagnostics: options.diagnostics.clone(),
         };
-        loaded.prepare_attention()?;
+        loaded.finish_decoder_load()
+    }
+
+    fn finish_decoder_load(self) -> Result<Self> {
+        self.prepare_attention()?;
         tracing::info!(
             target: "infer::load",
-            attention_profile = loaded.weights.attention_profile.name(),
-            recurrent_profile = loaded.weights.recurrent_profile.name(),
+            attention_profile = self.weights.attention_profile.name(),
+            recurrent_profile = self.weights.recurrent_profile.name(),
             "target attention and recurrent-state numerical profiles"
         );
-        Ok(loaded)
+        Ok(self)
     }
 
     fn open_encoder(
@@ -1513,6 +1524,7 @@ fn require_prompt_width_fits(
     let mut fitting = None;
     for candidate in [
         WIDEST_PREFILL_LANES,
+        BASE_WIDEST_PREFILL_LANES,
         WIDER_PREFILL_LANES,
         EXTRA_WIDE_PREFILL_LANES,
         WIDE_PREFILL_LANES,
@@ -1537,12 +1549,141 @@ fn require_prompt_width_fits(
     )))
 }
 
-/// Resolve prompt graph width and draft alignment from the profiled arena budget.
+/// Validate and pad a decoder package and resolve its KV cache and automatic prefill flag.
+fn prepare_decoder_package(
+    device: &CudaDevice,
+    package: &mut QuantizedPackage,
+    options: &mut LoadOptions,
+) -> Result<(head_padding::HeadPadding, bool)> {
+    let prep_phase = phase::Phase::start("prepare_graph", "lowering and padding model graph");
+    verify_with_draft(package, options)?;
+    let padding = pad_package(package, options)?;
+    require_kernel_geometry(&package.graph)?;
+    prep_phase.finish();
+    options.kv_cache = Some(kv_policy::resolve(
+        package,
+        device.target(),
+        options.kv_cache,
+    )?);
+    let automatic_prefill = options.prefill_width == 0;
+    if automatic_prefill {
+        options.prefill_width = PREFILL_LANES;
+    }
+    Ok((padding, automatic_prefill))
+}
+
+/// Allocate PLE staging and bind any Per-Layer N-gram Embedding uploader within budget.
+fn load_ple(
+    device: &CudaDevice,
+    profile: &DeviceProfile,
+    package: &mut QuantizedPackage,
+    weights: &mut ProgramWeights,
+    draft: Option<&Draft>,
+    draft_quote: Option<&dyn DraftQuote>,
+    memory: (Option<u64>, u64),
+) -> Result<Option<Mutex<PleUploader>>> {
+    bindings::allocate_ple_staging(device, &package.graph, weights)?;
+    let ple_budget = compute_ple_budget(
+        device,
+        profile,
+        package,
+        weights,
+        draft,
+        draft_quote,
+        memory,
+    )?;
+    bind_ple(device, profile, package, weights, ple_budget)
+}
+
+/// Funded post-weight VRAM remaining for serving state and prompt scratch.
+fn funded_remaining_vram(
+    device: &CudaDevice,
+    profile: &DeviceProfile,
+    free_before_load: u64,
+    pre_load_driver_used_bytes: u64,
+    driver_memory_ceiling: Option<u64>,
+) -> Result<u64> {
+    let allocatable_after_weights = device.allocatable_memory_bytes(ColdPath::loading())?;
+    let weights_used = free_before_load.saturating_sub(allocatable_after_weights);
+    let physical_available =
+        allocatable_after_weights.saturating_sub(profile.device_headroom_bytes());
+    Ok(driver_memory_ceiling.map_or(physical_available, |limit| {
+        limit
+            .saturating_sub(pre_load_driver_used_bytes.saturating_add(weights_used))
+            .min(physical_available)
+    }))
+}
+
+/// Model, serving-concurrency, and funded VRAM context available when sizing `prefill_width`.
+pub(super) struct PromptHeadroomContext<'a> {
+    pub(super) state_recipe: &'a StateRecipe,
+    pub(super) model: &'a ModelIr,
+    pub(super) draft_quote: Option<&'a dyn DraftQuote>,
+    pub(super) verify: usize,
+    pub(super) self_draft_tree_budget: Option<usize>,
+    pub(super) pooling: DraftPooling,
+    pub(super) ragged_eligible: bool,
+    pub(super) slot_capacity: usize,
+    pub(super) remaining_vram: u64,
+}
+
+impl<'a> PromptHeadroomContext<'a> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "collects already-bound loading artifacts into a single headroom context"
+    )]
+    fn from_package(
+        state_recipe: &'a StateRecipe,
+        model: &'a ModelIr,
+        options: &LoadOptions,
+        draft: Option<&Draft>,
+        block_draft: Option<&LoadedBlockDraft>,
+        self_draft: Option<&LoadedSelfDraft>,
+        draft_quote: Option<&'a dyn DraftQuote>,
+        slot_capacity: usize,
+        remaining_vram: u64,
+    ) -> Self {
+        let verify = block_draft
+            .map_or(options.mtp_depth, LoadedBlockDraft::depth)
+            .checked_add(1)
+            .filter(|_| block_draft.is_some() || options.mtp_depth > 0)
+            .unwrap_or(1);
+        let pooling = if block_draft.is_some() || self_draft.is_some() {
+            DraftPooling::Pooled
+        } else {
+            DraftPooling::Separate
+        };
+        let ragged_eligible = draft.is_none()
+            && block_draft.is_none()
+            && self_draft.is_none()
+            && model.ple.is_none()
+            && model
+                .topology
+                .as_ref()
+                .and_then(Topology::sparse_attention_budget)
+                .is_none();
+        Self {
+            state_recipe,
+            model,
+            draft_quote,
+            verify,
+            self_draft_tree_budget: self_draft.map(|draft| draft.weights().tree_budget),
+            pooling,
+            ragged_eligible,
+            slot_capacity,
+            remaining_vram,
+        }
+    }
+}
+
+/// Resolve prompt graph width and draft alignment from the profiled arena budget and remaining
+/// funded VRAM headroom.
 fn resolve_prompt_geometry(
     graph: &DataflowGraph,
     profile: &DeviceProfile,
     options: &LoadOptions,
     automatic_prefill: bool,
+    headroom: &PromptHeadroomContext<'_>,
     weights: &mut ProgramWeights,
     mut draft: Option<&mut Draft>,
 ) -> Result<()> {
@@ -1554,11 +1695,15 @@ fn resolve_prompt_geometry(
     {
         let geometry_phase = phase::Phase::start("geometry", "resolving the prompt graph width");
         let quantized_recurrent = quantized_recurrent(graph, weights);
+        let draft_parts = draft
+            .as_deref_mut()
+            .map(|draft| (&draft.state_recipe, &draft.graph, &mut draft.weights));
         select_prompt_width(
             graph,
             quantized_recurrent,
-            profile.arena_budget_bytes(),
-            draft.is_some(),
+            profile,
+            headroom,
+            draft_parts,
             weights,
         )?;
         geometry_phase.finish();
@@ -1604,21 +1749,25 @@ fn prompt_boundary(block_draft: bool, draft: Option<&Draft>) -> PromptBoundary {
 /// head keeps a prompt workspace of its own.
 const WIDEST_DRAFTED_ARENA_DIVISOR: u64 = 8;
 
-/// Pick the prompt graph widths from the arena budget.
+/// Pick the prompt graph widths from the arena budget and funded remaining VRAM headroom.
 ///
 /// A wider prompt graph is arithmetically identical to several narrower chunks: keys and values
 /// always pass through the cache, and the prompt GEMM accumulates per element over K. It is also
 /// fewer replays, which is where the measured gains come from. The narrow width (128 lanes for
 /// dense graphs, 64 for quantized recurrent ones) stays as the graph short chunks replay on, and
-/// the widest rung above it that the arena funds becomes the wide prompt graph. On a 2B dense model
-/// that is 512 lanes, which halved 1000-word TTFT at an unchanged short-prompt TTFT and TPOT.
-fn select_prompt_width(
+/// the widest rung up to [`BASE_WIDEST_PREFILL_LANES`] that the arena funds becomes the baseline
+/// wide graph. When that baseline reaches [`BASE_WIDEST_PREFILL_LANES`], [`WIDEST_PREFILL_LANES`]
+/// unlocks only if the arena and funded remaining VRAM headroom cover its incremental prompt
+/// scratch and capture overhead without shrinking active serving slots or starving KV pages.
+pub(super) fn select_prompt_width(
     graph: &DataflowGraph,
     quantized_recurrent: bool,
-    arena_budget: u64,
-    draft_prompts: bool,
+    profile: &DeviceProfile,
+    headroom: &PromptHeadroomContext<'_>,
+    draft: Option<(&StateRecipe, &DataflowGraph, &mut ProgramWeights)>,
     weights: &mut ProgramWeights,
 ) -> Result<()> {
+    let arena_budget = profile.arena_budget_bytes();
     let recurrent_limit = if quantized_recurrent {
         MID_PREFILL_LANES
     } else {
@@ -1640,7 +1789,7 @@ fn select_prompt_width(
     // recurrent ones from 64, so only rungs above the narrow width are wide.
     if selected != 0 {
         let rungs = [
-            WIDEST_PREFILL_LANES,
+            BASE_WIDEST_PREFILL_LANES,
             WIDER_PREFILL_LANES,
             EXTRA_WIDE_PREFILL_LANES,
             WIDE_PREFILL_LANES,
@@ -1652,7 +1801,7 @@ fn select_prompt_width(
             // budget, so long private states remain fundable; a block draft reads the target's
             // taps and owns no prompt graph.
             let needed = prompt_logits::required_bytes(graph, weights, wide)?;
-            if draft_prompts
+            if draft.is_some()
                 && weights.attention_profile.is_bf16()
                 && wide > WIDER_PREFILL_LANES
                 && needed as u64 > arena_budget / WIDEST_DRAFTED_ARENA_DIVISOR
@@ -1676,7 +1825,102 @@ fn select_prompt_width(
     if selected != 0 {
         weights.prefill_width = selected;
     }
+    if selected == BASE_WIDEST_PREFILL_LANES
+        && widen_prefill_from_headroom(graph, profile, headroom, draft, weights)?
+    {
+        weights.prefill_width = WIDEST_PREFILL_LANES;
+    }
     Ok(())
+}
+
+/// Check whether funded remaining VRAM headroom unlocks [`WIDEST_PREFILL_LANES`] above
+/// [`BASE_WIDEST_PREFILL_LANES`] while preserving full serving slot concurrency and KV capacity.
+fn widen_prefill_from_headroom(
+    graph: &DataflowGraph,
+    profile: &DeviceProfile,
+    headroom: &PromptHeadroomContext<'_>,
+    mut draft: Option<(&StateRecipe, &DataflowGraph, &mut ProgramWeights)>,
+    weights: &mut ProgramWeights,
+) -> Result<bool> {
+    let arena_budget = profile.arena_budget_bytes();
+    let needed = prompt_logits::required_bytes(graph, weights, WIDEST_PREFILL_LANES)? as u64;
+    tracing::info!(
+        target: "infer::load",
+        width = WIDEST_PREFILL_LANES,
+        arena_bytes = needed,
+        arena_budget,
+        "prompt width rung"
+    );
+    if needed > arena_budget {
+        return Ok(false);
+    }
+    if let Some((_, draft_graph, draft_weights)) = draft.as_ref()
+        && prompt_logits::required_bytes(draft_graph, draft_weights, WIDEST_PREFILL_LANES)? as u64
+            > arena_budget
+    {
+        return Ok(false);
+    }
+    let evaluate_at = |target_weights: &ProgramWeights,
+                       draft_ref: Option<(&StateRecipe, &DataflowGraph, &ProgramWeights)>,
+                       maximum: usize,
+                       envelope: u64,
+                       prompt_width: usize| {
+        let model = budget::PooledServingModel {
+            state_recipe: headroom.state_recipe,
+            graph,
+            weights: target_weights,
+            draft: draft_ref,
+            draft_quote: headroom.draft_quote,
+            hidden: headroom.model.hidden_size,
+            vocabulary: headroom.model.vocab_size,
+            verify: headroom.verify,
+            self_draft_tree_budget: headroom.self_draft_tree_budget,
+            ragged_eligible: headroom.ragged_eligible,
+        };
+        budget::widest_funded_at_prompt_width(
+            &model,
+            profile,
+            headroom.pooling,
+            (headroom.slot_capacity, headroom.model.max_sequence, maximum),
+            envelope,
+            prompt_width,
+        )
+    };
+    budget::prefill_width_headroom_allows(
+        headroom.draft_quote,
+        profile,
+        (headroom.slot_capacity, headroom.remaining_vram),
+        (BASE_WIDEST_PREFILL_LANES, WIDEST_PREFILL_LANES),
+        |maximum, envelope| {
+            let base_draft = draft
+                .as_ref()
+                .map(|(recipe, graph, w)| (*recipe, *graph, &**w));
+            let base_plan = evaluate_at(
+                weights,
+                base_draft,
+                maximum,
+                envelope,
+                BASE_WIDEST_PREFILL_LANES,
+            )?;
+            let prev_target = weights.prefill_width;
+            weights.prefill_width = WIDEST_PREFILL_LANES;
+            let prev_draft = draft.as_mut().map(|(_, _, w)| {
+                let prev = w.prefill_width;
+                w.prefill_width = WIDEST_PREFILL_LANES;
+                prev
+            });
+            let wide_draft = draft
+                .as_ref()
+                .map(|(recipe, graph, w)| (*recipe, *graph, &**w));
+            let wide_result =
+                evaluate_at(weights, wide_draft, maximum, envelope, WIDEST_PREFILL_LANES);
+            weights.prefill_width = prev_target;
+            if let (Some((_, _, w)), Some(prev)) = (draft.as_mut(), prev_draft) {
+                w.prefill_width = prev;
+            }
+            Ok((base_plan, wide_result?))
+        },
+    )
 }
 
 /// Bind the optional tower with a single phase even when text-only serving skips it.

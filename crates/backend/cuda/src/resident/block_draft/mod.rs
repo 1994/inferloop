@@ -27,7 +27,6 @@ use super::projection_lowering::Lowering;
 use super::projection_lowering::Mode;
 use super::projection_lowering::lower;
 use crate::buffers::buffer;
-use crate::constants::WIDEST_PREFILL_LANES;
 use crate::device::cublaslt::Support;
 use crate::device::{ColdPath, CudaDevice, PinnedUpload, Readbacks, device_error as error};
 use crate::kernel_source::runtime::DType;
@@ -35,6 +34,8 @@ use crate::kernel_source::runtime::bf16;
 use crate::mlp::{Matrix, ProjectionWeight};
 use crate::resident::weights::format::Format;
 use crate::tuning::attention::decode::grouped_parts_for;
+#[cfg(test)]
+pub use budget::GeometryQuote;
 use head::LibraryHead;
 use infer_core::{Error, Result};
 use infer_ir::KvCacheEncoding;
@@ -42,9 +43,13 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
+use weights::DraftSelector;
+#[cfg(test)]
+pub use weights::Geometry;
+#[cfg(not(test))]
+use weights::Geometry;
 #[cfg(test)]
 use weights::SpineGeometry;
-use weights::{DraftSelector, Geometry};
 
 /// Channels one embedding or convolution block handles.
 const CHANNEL_TILE: usize = 512;
@@ -74,9 +79,18 @@ pub(super) fn exact_topk_id_elements(
 const PROMPT_ROWS: usize = 256;
 /// Output width ceiling for deterministic BF16 MMA Split-K scratch in draft graphs (`8 * rows * 4096`).
 const DRAFT_MMA_SPLIT_SCRATCH_WIDTH: usize = 8 * 4096;
-/// Pinned metadata uploads a prompt ingestion queues before the step fence: the widest prompt
-/// chunk split into [`PROMPT_ROWS`] replays, plus two for an internal prefix boundary split.
-const PROMPT_UPLOADS: usize = WIDEST_PREFILL_LANES / PROMPT_ROWS + 2;
+/// Extra pinned metadata upload slots reserved for an internal prefix boundary split.
+const PROMPT_BOUNDARY_UPLOAD_SLACK: usize = 2;
+
+/// Pinned metadata upload slots a prompt ingestion queues before the step fence: the active
+/// `prefill_width` split into [`PROMPT_ROWS`] replays, plus slack for an internal prefix
+/// boundary split.
+#[must_use]
+pub const fn prompt_uploads(prefill_width: usize) -> usize {
+    let replays = prefill_width.div_ceil(PROMPT_ROWS);
+    let base = if replays == 0 { 1 } else { replays };
+    base + PROMPT_BOUNDARY_UPLOAD_SLACK
+}
 
 /// Per-row and per-slot fields of the proposal metadata, in upload order.
 #[derive(Clone, Copy)]
@@ -409,10 +423,15 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Allocate `rings` sequence rings and capture prompt ingestion.
+    /// Allocate `rings` sequence rings and capture prompt ingestion sized for `prefill_width`.
     /// # Errors
     /// Rejects an empty ring count and reports CUDA allocation or capture failures.
-    pub fn new(device: &CudaDevice, weights: Arc<DraftWeights>, rings: usize) -> Result<Self> {
+    pub fn new(
+        device: &CudaDevice,
+        weights: Arc<DraftWeights>,
+        rings: usize,
+        prefill_width: usize,
+    ) -> Result<Self> {
         if rings == 0 {
             return Err(Error::invalid("block-draft needs at least one ring"));
         }
@@ -444,7 +463,7 @@ impl Engine {
             features,
             work,
             graph,
-            uploads: PinnedUpload::slots(device, 2 * PROMPT_ROWS, PROMPT_UPLOADS)?,
+            uploads: PinnedUpload::slots(device, 2 * PROMPT_ROWS, prompt_uploads(prefill_width))?,
         };
         Ok(Self {
             verified_blocks: 0,

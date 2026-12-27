@@ -84,6 +84,9 @@ pub struct ProgramWeights {
     /// Element dtype of non-logits activation arena slots, resolved once at load.
     pub activation_dtype: ActivationDtype,
     pub projections: BTreeMap<TensorId, ProjectionWeight>,
+    /// Weight encoding formats for host-only budget/planning tests without device allocations.
+    #[cfg(test)]
+    pub test_formats: BTreeMap<TensorId, format::Format>,
     pub input_scales: BTreeMap<TensorId, f32>,
     /// NVFP4 projections the load re-encoded from floating point. Their graph keeps BF16
     /// activations; a checkpoint's own NVFP4 projections keep the fused F32 paths.

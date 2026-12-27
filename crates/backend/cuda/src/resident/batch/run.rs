@@ -61,7 +61,7 @@ impl BatchGraph {
         &mut self,
         device: &CudaDevice,
         (tokens, position): (&[u32], usize),
-        (read_logits, read_hidden): (bool, bool),
+        (read_logits, hidden_readout): (bool, HiddenReadout),
         boundary: usize,
         timing: Option<&mut PrefillReplayTiming>,
     ) -> Result<BatchOutput> {
@@ -76,7 +76,7 @@ impl BatchGraph {
                     device,
                     (tokens, position),
                     Some(read_logits),
-                    read_hidden,
+                    hidden_readout,
                     overrides,
                     timing,
                 )
@@ -87,13 +87,17 @@ impl BatchGraph {
                 .run_narrow_prompt_timed_async(
                     device,
                     (tokens, position),
-                    (read_logits, read_hidden),
+                    (read_logits, hidden_readout),
                     timing,
                 )
                 .await;
         }
-        self.run_async(device, tokens, position, Some(read_logits), read_hidden)
-            .await
+        self.run_narrow_prompt_unprofiled_async(
+            device,
+            (tokens, position),
+            (read_logits, hidden_readout),
+        )
+        .await
     }
 
     fn ensure_chunk_events(&mut self, device: &CudaDevice) -> Result<()> {
@@ -110,11 +114,12 @@ impl BatchGraph {
         &mut self,
         device: &CudaDevice,
         (tokens, position): (&[u32], usize),
-        (read_logits, read_hidden): (bool, bool),
+        (read_logits, hidden_readout): (bool, HiddenReadout),
         timing: &mut PrefillReplayTiming,
     ) -> Result<BatchOutput> {
         self.ensure_chunk_events(device)?;
         let prep_started = Instant::now();
+        let read_hidden = hidden_readout == HiddenReadout::Host;
         let graph = if read_logits {
             &self.prefill_last
         } else {
@@ -154,14 +159,11 @@ impl BatchGraph {
             sources.push(logits.then(|| ReadbackSource::all(&self.logits[lane])));
         }
         timing.host_prep_us = duration_us(prep_started.elapsed());
-        Self::submit_and_fence_chunk(
-            device,
-            graph,
-            self.readout.as_ref(),
-            self.chunk_events.as_ref(),
-            timing,
-        )
-        .await?;
+        let widen = (hidden_readout != HiddenReadout::None)
+            .then_some(self.readout.as_ref())
+            .flatten();
+        Self::submit_and_fence_chunk(device, graph, widen, self.chunk_events.as_ref(), timing)
+            .await?;
         let readback_started = Instant::now();
         let mut rows = self
             .readbacks
@@ -180,6 +182,72 @@ impl BatchGraph {
             .collect::<Result<BatchOutput>>()?;
         timing.readback_d2h_us = duration_us(readback_started.elapsed());
         Ok(output)
+    }
+
+    /// Narrow (`width < PREFILL_LANES`) unprofiled prompt chunk replay honoring [`HiddenReadout`].
+    async fn run_narrow_prompt_unprofiled_async(
+        &mut self,
+        device: &CudaDevice,
+        (tokens, position): (&[u32], usize),
+        (read_logits, hidden_readout): (bool, HiddenReadout),
+    ) -> Result<BatchOutput> {
+        let read_hidden = hidden_readout == HiddenReadout::Host;
+        let graph = if read_logits {
+            &self.prefill_last
+        } else {
+            self.prefill.as_ref().unwrap_or(&self.prefill_last)
+        };
+        Self::update_metadata(
+            graph,
+            &mut self.metadata,
+            self.width,
+            self.capacity,
+            tokens,
+            position,
+            self.state_offset,
+            PromptOverrides {
+                lanes: &[],
+                rotary: None,
+                boundary: 0,
+            },
+        )?;
+        Self::validate_prefill_state(tokens.len(), position, self.state_offset, self.capacity)?;
+        if let Some(info) = self.prefill_info.as_ref() {
+            metadata::update(
+                graph,
+                info.buffer(),
+                [
+                    i32::try_from(position).map_err(error)?,
+                    i32::try_from(tokens.len()).map_err(error)?,
+                    self.state_offset,
+                    0,
+                ],
+            )?;
+        }
+        let mut sources = Vec::with_capacity(2 * tokens.len());
+        for lane in 0..tokens.len() {
+            let logits = read_logits && lane + 1 == tokens.len();
+            sources.push(read_hidden.then(|| ReadbackSource::all(&self.hidden[lane])));
+            sources.push(logits.then(|| ReadbackSource::all(&self.logits[lane])));
+        }
+        let widen = (hidden_readout != HiddenReadout::None)
+            .then_some(self.readout.as_ref())
+            .flatten();
+        let mut rows = self
+            .readbacks
+            .run_async(device, graph, widen, &sources)
+            .await?
+            .into_iter();
+        (0..tokens.len())
+            .map(|_| {
+                Ok((
+                    rows.next()
+                        .ok_or_else(|| Error::invariant("batch hidden readback"))?,
+                    rows.next()
+                        .ok_or_else(|| Error::invariant("batch logits readback"))?,
+                ))
+            })
+            .collect()
     }
 
     /// Bracket graph + optional widen with two stream events, fence, and record device/wait times.
@@ -212,20 +280,6 @@ impl BatchGraph {
         Ok(())
     }
 
-    pub(crate) async fn run_async(
-        &mut self,
-        device: &CudaDevice,
-        tokens: &[u32],
-        position: usize,
-        prefill: Option<bool>,
-        read_hidden: bool,
-    ) -> Result<BatchOutput> {
-        Ok(self
-            .run_readout_async(device, tokens, position, prefill, read_hidden, false)
-            .await?
-            .rows)
-    }
-
     pub(crate) async fn run_readout_async(
         &mut self,
         device: &CudaDevice,
@@ -236,13 +290,18 @@ impl BatchGraph {
         plain_greedy: bool,
     ) -> Result<BatchReadout> {
         if self.width >= PREFILL_LANES {
+            let hidden_readout = if read_hidden {
+                HiddenReadout::Host
+            } else {
+                HiddenReadout::Device
+            };
             return self
                 .run32_async(
                     device,
                     tokens,
                     position,
                     prefill,
-                    read_hidden,
+                    hidden_readout,
                     PromptOverrides {
                         lanes: &[],
                         rotary: None,
@@ -253,6 +312,59 @@ impl BatchGraph {
                 .map(BatchReadout::host);
         }
         let device_tokens = plain_greedy && prefill.is_none() && self.token_readout.is_some();
+        self.prepare_narrow_readout(tokens, position, prefill)?;
+        let sources =
+            self.narrow_readback_sources(tokens.len(), prefill, read_hidden, device_tokens);
+        let graph = match prefill {
+            None => self
+                .graph
+                .as_ref()
+                .ok_or_else(|| Error::invalid("prompt-only batch cannot verify"))?,
+            Some(false) => self.prefill.as_ref().unwrap_or(&self.prefill_last),
+            Some(true) => &self.prefill_last,
+        };
+        if device_tokens {
+            let active: Vec<_> = (0..tokens.len()).collect();
+            let readout = self
+                .token_readout
+                .as_mut()
+                .ok_or_else(|| Error::invariant("batch token readout"))?;
+            let widen = (read_hidden || readout.uses_exact_lm_head())
+                .then_some(self.readout.as_ref())
+                .flatten();
+            let (rows, tokens) = readout
+                .run_async(device, graph, widen, &mut self.readbacks, &sources, &active)
+                .await?;
+            return Ok(BatchReadout {
+                rows,
+                tokens: Some(tokens.into_iter().map(Some).collect()),
+                decisions: None,
+            });
+        }
+        let mut rows = self
+            .readbacks
+            .run_async(device, graph, self.readout.as_ref(), &sources)
+            .await?
+            .into_iter();
+        (0..tokens.len())
+            .map(|_| {
+                Ok((
+                    rows.next()
+                        .ok_or_else(|| Error::invariant("batch hidden readback"))?,
+                    rows.next()
+                        .ok_or_else(|| Error::invariant("batch logits readback"))?,
+                ))
+            })
+            .collect::<Result<_>>()
+            .map(BatchReadout::host)
+    }
+
+    fn prepare_narrow_readout(
+        &mut self,
+        tokens: &[u32],
+        position: usize,
+        prefill: Option<bool>,
+    ) -> Result<()> {
         let graph = match prefill {
             None => self
                 .graph
@@ -295,47 +407,24 @@ impl BatchGraph {
                 )?;
             }
         }
-        let mut sources = Vec::with_capacity(2 * tokens.len());
-        for lane in 0..tokens.len() {
-            let logits = !device_tokens
-                && (prefill.is_none() || prefill == Some(true) && lane + 1 == tokens.len());
+        Ok(())
+    }
+
+    fn narrow_readback_sources(
+        &self,
+        lanes: usize,
+        prefill: Option<bool>,
+        read_hidden: bool,
+        device_tokens: bool,
+    ) -> Vec<Option<ReadbackSource>> {
+        let mut sources = Vec::with_capacity(2 * lanes);
+        for lane in 0..lanes {
+            let logits =
+                !device_tokens && (prefill.is_none() || prefill == Some(true) && lane + 1 == lanes);
             sources.push(read_hidden.then(|| ReadbackSource::all(&self.hidden[lane])));
             sources.push(logits.then(|| ReadbackSource::all(&self.logits[lane])));
         }
-        if device_tokens {
-            let active: Vec<_> = (0..tokens.len()).collect();
-            let readout = self
-                .token_readout
-                .as_mut()
-                .ok_or_else(|| Error::invariant("batch token readout"))?;
-            let widen = (read_hidden || readout.uses_exact_lm_head())
-                .then_some(self.readout.as_ref())
-                .flatten();
-            let (rows, tokens) = readout
-                .run_async(device, graph, widen, &mut self.readbacks, &sources, &active)
-                .await?;
-            return Ok(BatchReadout {
-                rows,
-                tokens: Some(tokens.into_iter().map(Some).collect()),
-                decisions: None,
-            });
-        }
-        let mut rows = self
-            .readbacks
-            .run_async(device, graph, self.readout.as_ref(), &sources)
-            .await?
-            .into_iter();
-        (0..tokens.len())
-            .map(|_| {
-                Ok((
-                    rows.next()
-                        .ok_or_else(|| Error::invariant("batch hidden readback"))?,
-                    rows.next()
-                        .ok_or_else(|| Error::invariant("batch logits readback"))?,
-                ))
-            })
-            .collect::<Result<_>>()
-            .map(BatchReadout::host)
+        sources
     }
 
     /// State positions this graph lags its `RoPE` position by.
@@ -508,14 +597,14 @@ impl BatchGraph {
         tokens: &[u32],
         position: usize,
         prefill: Option<bool>,
-        read_hidden: bool,
+        hidden_readout: HiddenReadout,
         overrides: PromptOverrides<'_>,
     ) -> Result<BatchOutput> {
         self.run32_timed_async(
             device,
             (tokens, position),
             prefill,
-            read_hidden,
+            hidden_readout,
             overrides,
             None,
         )
@@ -556,7 +645,7 @@ impl BatchGraph {
         device: &CudaDevice,
         (tokens, position): (&[u32], usize),
         prefill: Option<bool>,
-        read_hidden: bool,
+        hidden_readout: HiddenReadout,
         overrides: PromptOverrides<'_>,
         mut timing: Option<&mut PrefillReplayTiming>,
     ) -> Result<BatchOutput> {
@@ -564,6 +653,7 @@ impl BatchGraph {
             self.ensure_chunk_events(device)?;
         }
         let host_prep_started = timing.as_ref().map(|_| Instant::now());
+        let read_hidden = hidden_readout == HiddenReadout::Host;
         self.validate_prompt_positions(tokens.len(), position)?;
         self.update_prompt_rotary(device, tokens.len(), position, overrides.rotary)?;
         // Stage batched metadata before taking the graph borrow; the owner is a disjoint
@@ -622,9 +712,12 @@ impl BatchGraph {
         } else {
             &self.profile
         };
+        let widen = (hidden_readout != HiddenReadout::None)
+            .then_some(self.readout.as_ref())
+            .flatten();
         let replay = ChunkReplay {
             graph,
-            readout: self.readout.as_ref(),
+            readout: widen,
             profile: profile.as_ref().filter(|p| p.needs_report()),
             report_last: prefill == Some(true) || self.prefill.is_none(),
             lanes: tokens.len(),
@@ -653,7 +746,8 @@ impl BatchGraph {
         sources: &[Option<ReadbackSource>],
     ) -> Result<BatchOutput> {
         if sources.iter().all(Option::is_none) && replay.profile.is_none() {
-            // The host reads nothing, but a draft on the device reads every chunk's widened rows.
+            // The host reads nothing; launch the widen graph only when a device consumer reads
+            // this chunk's widened hidden or draft feature rows.
             match replay.readout {
                 Some(widen) => {
                     device.tile().submit(replay.graph)?;
@@ -763,7 +857,7 @@ impl BatchGraph {
             tokens,
             position,
             Some(read_logits),
-            false,
+            HiddenReadout::None,
             overrides,
         )
         .await

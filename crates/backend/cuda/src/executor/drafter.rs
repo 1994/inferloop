@@ -289,7 +289,12 @@ impl Drafter {
                         available: state_budget,
                     }));
                 }
-                let engine = Engine::new(loaded.device(), Arc::clone(weights), rings)?;
+                let engine = Engine::new(
+                    loaded.device(),
+                    Arc::clone(weights),
+                    rings,
+                    loaded.pooled_prompt_width(),
+                )?;
                 tracing::info!(
                     target: "infer::executor",
                     rings,

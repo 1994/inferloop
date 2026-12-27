@@ -186,6 +186,7 @@ fn fixture(
         fusion: None,
         embeddings: BTreeMap::from([(id(EMBEDDING)?, device.runtime().upload(embedding)?)]),
         projections,
+        test_formats: BTreeMap::new(),
         expert_banks: BTreeMap::new(),
         constants: BTreeMap::from([
             (id(NORM)?, device.runtime().upload(vec![1.0; HIDDEN])?),

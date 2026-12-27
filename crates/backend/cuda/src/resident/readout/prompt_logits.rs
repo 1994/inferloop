@@ -33,7 +33,7 @@ pub fn row_elements(graph: &infer_ir::DataflowGraph, weights: &ProgramWeights) -
     let head = weights.head(graph)?;
     let [rows, outputs, hidden] = head.shape(1).ok()?;
     let lowering = lower(
-        Format::of(head.weight?),
+        head.format()?,
         head.activation,
         Mode::Logits,
         [rows, outputs, hidden],

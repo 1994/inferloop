@@ -1,6 +1,7 @@
 //! A graph's projections with what the loaded weights say about each. Quotes, warmups, searches
 //! and plans read this view, so none of them looks a projection's weight, activation format or
 //! extents up by its own rule.
+use super::format::Format;
 use super::{ActivationQuantization, ProgramWeights};
 use crate::mlp::ProjectionWeight;
 use crate::tuning::projection_budget::ProjectionShape;
@@ -16,6 +17,9 @@ pub struct Projection<'a> {
     pub output: TensorId,
     /// `None` for a graph planned without its resident weights.
     pub weight: Option<&'a ProjectionWeight>,
+    /// Declared weight encoding for host-only tests without device allocations.
+    #[cfg(test)]
+    test_format: Option<Format>,
     /// The format its activations are quantized to before the product.
     pub activation: Option<ActivationQuantization>,
     /// Whether the input is a learned constant rather than an activation with a row per lane.
@@ -26,6 +30,20 @@ impl Projection<'_> {
     /// Whether this projection writes the graph's logits.
     pub fn is_head(&self) -> bool {
         self.graph.logits == Some(self.output)
+    }
+
+    /// Encoding format of this projection's weight, when resident.
+    #[must_use]
+    pub fn format(&self) -> Option<Format> {
+        let resident = self.weight.map(Format::of);
+        #[cfg(test)]
+        {
+            resident.or(self.test_format)
+        }
+        #[cfg(not(test))]
+        {
+            resident
+        }
     }
 
     /// Elements of one input row.
@@ -72,6 +90,8 @@ impl ProgramWeights {
             weight_id,
             output,
             weight: self.projections.get(&weight_id),
+            #[cfg(test)]
+            test_format: self.test_formats.get(&weight_id).copied(),
             activation: self.activation_quantization(weight_id),
             constant_input: self.constants.contains_key(&input),
         })

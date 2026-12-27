@@ -1,9 +1,12 @@
 //! Slot-pool funding, planning, capture, and home-program construction.
 use super::super::profiling::{self, CaptureDisposition, CaptureOutcome};
 use super::super::{CudaExecutor, Home, Worker, prefix};
-use crate::constants::{MAX_POOL_SLOTS, MIB, WIDER_PREFILL_LANES};
+use crate::constants::{
+    CACHED_CONTEXTS, MAX_POOL_SLOTS, MIB, POOL_WIDTH_STEP, WIDER_PREFILL_LANES,
+};
 use crate::device::ColdPath;
 use crate::loading::{LoadedModel, PooledServingQuote};
+use crate::resident::planning::capacity::paged_tokens as pool_paged_tokens;
 use crate::resident::slot_batch::SlotPool;
 use infer_core::{Error, ErrorCode, Result};
 use infer_executor::{candidate_pool_capacity, pool_retry_budget};
@@ -11,12 +14,7 @@ use infer_ir::OutputReadout;
 use infer_speculation::DraftPooling;
 
 /// Bound capture/replan work while adapting tensor quotes to observed driver storage.
-/// Spacing of automatic pool widths; at most this many lanes minus one go unused.
-const POOL_WIDTH_STEP: usize = 4;
 const POOL_CAPTURE_ATTEMPTS: usize = 5;
-/// Whole contexts a pool may page however few slots it has: pages no slot holds keep the
-/// prefixes of earlier requests, which one client returning to several conversations needs too.
-const CACHED_CONTEXTS: usize = 8;
 
 /// All storage needed before publishing a load-time pooled serving geometry.
 pub(in crate::executor) struct PoolPlan {
@@ -33,9 +31,9 @@ pub(in crate::executor) fn widest_funded(
     request_tokens: usize,
 ) -> Result<Option<PoolPlan>> {
     let configured = loaded.pooled_prompt_width();
-    // Preserve wide-prompt throughput: at most one halving, and never cross the
-    // established 1024-row worker floor. Deeper shrinking saves memory but adds replays.
-    let minimum_prompt = (configured / 2).max(WIDER_PREFILL_LANES).min(configured);
+    // Preserve wide-prompt throughput without shrinking serving slots: step down to at most the
+    // established 1024-row worker floor before stepping down slot concurrency.
+    let minimum_prompt = WIDER_PREFILL_LANES.min(configured);
     // Funded widths snap to a ladder: free memory differs between the tuning worker and the
     // server, and every distinct width is a distinct set of measured shapes. Below one step
     // and at the requested maximum the exact width is kept.
@@ -70,7 +68,7 @@ pub(in crate::executor) fn widest_funded(
 
 /// Most KV positions a pool of `width` slots of `capacity` tokens shares, memory permitting.
 fn paged_tokens(width: usize, capacity: usize) -> usize {
-    width.max(CACHED_CONTEXTS).saturating_mul(capacity)
+    pool_paged_tokens(width, capacity, CACHED_CONTEXTS)
 }
 
 impl CudaExecutor {
