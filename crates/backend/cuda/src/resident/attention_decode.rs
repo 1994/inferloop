@@ -1,7 +1,4 @@
 //! Split long KV reductions across independent CTAs before stable softmax merging.
-#[cfg(test)]
-#[cfg(feature = "cuda-tile")]
-pub use crate::kernel_source::tile::attention::resident_attention_decode as kernels;
 
 mod budget;
 mod ladder;

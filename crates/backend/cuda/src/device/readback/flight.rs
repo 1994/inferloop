@@ -198,7 +198,6 @@ impl Readbacks<f32> {
     }
 
     #[cfg(test)]
-    #[cfg(feature = "cuda-tile")]
     pub(crate) fn poll_with_tokens<U: DType + DeviceCopy>(
         &mut self,
         tokens: &mut Readbacks<U>,

@@ -51,13 +51,13 @@ BACKENDS = {
 # baseline too.
 CUDA_HOST = "crates/backend/cuda/src"
 CUDA_HOST_TOKENS = {
-    "Tensor<": 1,
+    "Tensor<": 0,
     ".partition(": 0,
     ".generics(": 0,
     "cuda_core": 0,
     "CudaGraph": 0,
     # Every remaining mention of cuTile; M6 ends when the host builds without it.
-    "cutile": 5,
+    "cutile": 3,
     # Host reach into the cuTile implementation rather than the shared runtime facade.
     "cuda_kernels::tile": 0,
 }
@@ -540,9 +540,8 @@ def production_sources(base):
 def check_kernel_boundary():
     """Kernel bodies and driver launches stay in their source directories."""
     host = ROOT / "crates/backend/cuda/src"
-    allowed = {host / "resident/small_gemm.rs"}
     for path in production_sources(host):
-        if "#[cutile::module]" in path.read_text() and path not in allowed:
+        if "#[cutile::module]" in path.read_text():
             raise SystemExit(
                 f"{path.relative_to(ROOT)}: "
                 "move the kernel module to crates/backend/cuda-cutile/src/tile"

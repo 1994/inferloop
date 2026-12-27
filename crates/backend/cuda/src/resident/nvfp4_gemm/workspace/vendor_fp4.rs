@@ -131,7 +131,14 @@ impl Workspace {
             hidden,
             ..
         } = extents;
-        self.quantize_swiglu_input((contract, scope), input, scales.input, (rows, columns))?;
+        let pending = self.norm_fp4.take();
+        self.quantize_swiglu_input(
+            (contract, scope),
+            input,
+            scales.input,
+            (rows, columns),
+            pending,
+        )?;
         let products: Allocation<bf16> = products.allocation().map_err(error)?.reinterpret()?;
         let products = products.operand();
         let gate = products.slice(0..rows * hidden)?;
@@ -294,8 +301,8 @@ impl Workspace {
         input: Buffer<'_, f32>,
         scale: f32,
         (rows, columns): (usize, usize),
+        pending: Option<norm_fp4::Pending>,
     ) -> Result<()> {
-        let pending = self.norm_fp4.take();
         // The MLP overwrites shared quantization buffers; no reuse permit may span it.
         self.quant_reuse.clear();
         let (q, qs) = self

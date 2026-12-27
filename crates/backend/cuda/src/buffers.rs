@@ -167,9 +167,3 @@ pub fn kv_cache<'a, O: Operand<Marker: KvElement> + ?Sized>(
         scales,
     })
 }
-
-#[cfg(test)]
-mod tests;
-#[cfg(test)]
-#[cfg(feature = "cuda-tile")]
-pub use tests::tensors::{cutile, tensor_rows};

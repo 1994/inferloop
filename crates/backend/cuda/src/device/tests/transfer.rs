@@ -1,11 +1,9 @@
 //! Eager transfers keep their owners alive until the stream passes them, and copy exactly the
 //! ranges they name.
-use super::super::{CudaDevice, device_error};
+use super::super::CudaDevice;
 use crate::device::ColdPath;
-use crate::kernel_source::runtime::{Allocation, HeadMajor};
-use cutile::prelude::*;
+use crate::kernel_source::runtime::HeadMajor;
 use infer_core::Result;
-use std::sync::Arc;
 
 /// Large enough that the copy is still running when the host drops its source.
 const LARGE: usize = 1 << 26;
@@ -25,19 +23,18 @@ fn enqueued_copy_retains_a_dropped_source_until_reaped() -> Result<()> {
     let device = CudaDevice::new(0)?;
     let runtime = device.runtime();
     let values = ramp(LARGE);
-    let tensor = device.upload(values.clone(), &[LARGE])?;
-    let memory = Arc::downgrade(&tensor);
-    let source = Allocation::adopt(tensor)?;
+    let source = runtime.upload(values.clone())?;
+    let memory = source.watch();
     let target = runtime.zeros::<f32>(LARGE)?;
     runtime.enqueue(|transfers| transfers.copy(target.buffer(), source.buffer()))?;
     drop(source);
     assert!(
-        memory.upgrade().is_some(),
+        memory.is_live(),
         "the batch holds the source while the copy may still run"
     );
     device.synchronize(ColdPath::for_test())?;
     assert!(
-        memory.upgrade().is_none(),
+        !memory.is_live(),
         "a synchronized device releases what finished transfers held"
     );
     assert_eq!(runtime.read(&target)?, values);
@@ -156,10 +153,7 @@ fn recorded_copy_replays_from_a_source_only_the_graph_holds() -> Result<()> {
     let target = runtime.zeros::<f32>(LARGE)?;
     let graph = runtime.capture(|recording| recording.copy(target.buffer(), source.buffer()))?;
     drop(source);
-    graph
-        .launch()
-        .sync_on(device.stream())
-        .map_err(device_error)?;
+    runtime.sync(graph.launch())?;
     assert_eq!(runtime.read(&target)?, values);
     Ok(())
 }

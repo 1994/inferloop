@@ -91,18 +91,6 @@ impl Support {
         shared::load(device)
     }
 
-    #[cfg(test)]
-    #[cfg(feature = "cuda-tile")]
-    pub(crate) fn load_test_ptx(device: &CudaDevice, ptx: &str) -> Result<Self> {
-        let module = device.tile().load_ptx(ptx).map_err(device_error)?;
-        Ok(Self {
-            function: Arc::new(module.function("attention_fp8_256").map_err(device_error)?),
-            stream: device.tile().stream_id(),
-            threads: THREADS,
-            rows_per_cta: 1,
-            lanes: SIMT_LANES,
-        })
-    }
     /// Whether this kernel's fixed layout fits these operands. A pool whose shared pages outnumber
     /// a slot's capacity does not, so the caller takes its next path.
     #[must_use]
@@ -217,5 +205,4 @@ pub fn vector_identity() -> &'static str {
 }
 
 #[cfg(test)]
-#[cfg(feature = "cuda-tile")]
 mod tests;

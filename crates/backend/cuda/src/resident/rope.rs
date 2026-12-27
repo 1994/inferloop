@@ -93,7 +93,4 @@ pub(super) fn record(
     Ok(true)
 }
 
-#[cfg(test)]
-#[cfg(feature = "cuda-tile")]
-pub(super) use crate::kernel_source::tile::rope::slot_rope as kernels;
 use infer_core::Result;

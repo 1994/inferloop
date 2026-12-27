@@ -472,13 +472,6 @@ impl Support {
         self.context.is_some()
     }
 
-    /// The context this support launches through; `None` when delegation is off.
-    #[cfg(all(test, feature = "cuda-tile"))]
-    #[must_use]
-    pub const fn context(&self) -> Option<&Arc<Context>> {
-        self.context.as_ref()
-    }
-
     /// Run one GEMM per delegated shape on the device stream before any graph captures it, and
     /// allocate its BF16 activation scratch.
     ///

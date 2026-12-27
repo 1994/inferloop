@@ -112,6 +112,3 @@ fn hardware_float_kv_mma_full_oracle_and_cache() -> Result<()> {
     assert_eq!(result.key.shape, shape);
     Ok(())
 }
-
-#[cfg(feature = "cuda-tile")]
-mod capture_append_header;

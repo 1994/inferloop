@@ -2,9 +2,8 @@
 //! reference of the same bytes.
 use crate::buffers::buffer;
 use crate::device::{CudaDevice, device_error as error};
-use crate::kernel_source::runtime::f16;
+use crate::kernel_source::runtime::{Allocation, DType, f16};
 
-use cutile::prelude::*;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     ExpertPlan, ExpertStaging, ExpertSwigluRecorded, ExpertWeight, Nvfp4Inputs, RouteCompaction,
@@ -12,7 +11,6 @@ use infer_cuda_kernels::contract::{
 };
 use infer_format::{GroupedSpan, decode_span, span_bytes};
 use infer_ir::{GROUPED_INT_SPAN, GroupedIntFormat};
-use std::sync::Arc;
 
 /// Experts, active experts, rows and input columns of every case. The input spans five
 /// expert-major steps; the rows end mid-tile.
@@ -179,9 +177,8 @@ fn banks() -> Vec<Bank> {
     ]
 }
 
-fn upload<T: DType>(device: &CudaDevice, values: Vec<T>) -> Result<Arc<Tensor<T>>> {
-    let len = values.len();
-    device.upload(values, &[len])
+fn upload<T: DType>(device: &CudaDevice, values: Vec<T>) -> Result<Allocation<T>> {
+    device.runtime().upload(values)
 }
 
 #[test]
@@ -216,7 +213,7 @@ fn check(device: &CudaDevice, tokens: usize) -> Result<()> {
         let xs = upload(device, x.clone())?;
         let rs = upload(device, routes.clone())?;
         let out = upload(device, vec![f32::NAN; tokens * active * rows])?;
-        let tensors: Vec<Arc<Tensor<u8>>> = match &bank {
+        let tensors: Vec<Allocation<u8>> = match &bank {
             Bank::Nvfp4 { codes, scales, .. } => vec![
                 upload(device, codes.clone())?,
                 upload(device, scales.clone())?,
@@ -266,8 +263,8 @@ fn check(device: &CudaDevice, tokens: usize) -> Result<()> {
                 )
                 .map_err(error)
         })?;
-        graph.launch().sync_on(device.stream()).map_err(error)?;
-        let actual = device.read_borrowed(&out)?;
+        device.runtime().sync(graph.launch())?;
+        let actual = device.runtime().read(&out)?;
         let expected = expected(&bank, &x, tokens);
         let scale = expected.iter().fold(1.0f64, |peak, v| peak.max(v.abs()));
         for (index, (a, e)) in actual.iter().zip(&expected).enumerate() {
@@ -484,7 +481,7 @@ fn check_grouped_int_format(
     device: &CudaDevice,
     format: GroupedIntFormat,
     shape: (usize, usize, usize, usize, usize),
-    (xs, rxs, rs): (&Tensor<f32>, &Tensor<f32>, &Tensor<f32>),
+    (xs, rxs, rs): (&Allocation<f32>, &Allocation<f32>, &Allocation<f32>),
     host: (&[f32], &[f32], &[f32]),
 ) -> Result<()> {
     let kernels = device.kernels();
@@ -563,23 +560,23 @@ fn check_grouped_int_format(
         }
         Ok(())
     })?;
-    graph.launch().sync_on(device.stream()).map_err(error)?;
+    device.runtime().sync(graph.launch())?;
     let (exp_plain, exp_swiglu, exp_combine) =
         grouped_int_reference(shape, (&gate_ref, &up_ref), host);
     let tag = format!("{}_k{input}", format.label());
     check_close(
         &format!("plain_{tag}"),
-        &device.read_borrowed(&out_plain)?,
+        &device.runtime().read(&out_plain)?,
         &exp_plain,
     )?;
     check_close(
         &format!("swiglu_{tag}"),
-        &device.read_borrowed(&out_swiglu)?,
+        &device.runtime().read(&out_swiglu)?,
         &exp_swiglu,
     )?;
     check_close(
         &format!("down_combine_{tag}"),
-        &device.read_borrowed(&out_combine)?,
+        &device.runtime().read(&out_combine)?,
         &exp_combine,
     )
 }
@@ -692,7 +689,7 @@ fn fused_stream_residual_kernels_match_reference() -> Result<()> {
             )
             .map_err(error)
     })?;
-    hc_graph.launch().sync_on(device.stream()).map_err(error)?;
+    device.runtime().sync(hc_graph.launch())?;
     let (exp_silu, exp_tail, exp_scat) = stream_residual_reference(
         (rows, streams, hidden, split_a),
         scale,
@@ -707,17 +704,17 @@ fn fused_stream_residual_kernels_match_reference() -> Result<()> {
     );
     check_close(
         "hc_scale_split_silu_a",
-        &device.read_borrowed(&silu_dev)?,
+        &device.runtime().read(&silu_dev)?,
         &exp_silu,
     )?;
     check_close(
         "hc_scale_split_silu_b",
-        &device.read_borrowed(&tail_dev)?,
+        &device.runtime().read(&tail_dev)?,
         &exp_tail,
     )?;
     check_close(
         "hc_gated_add_scatter",
-        &device.read_borrowed(&scat_dev)?,
+        &device.runtime().read(&scat_dev)?,
         &exp_scat,
     )?;
     Ok(())
@@ -772,9 +769,9 @@ fn nvfp4_fused_routes(tokens: usize, experts: usize) -> Vec<f32> {
 }
 
 struct UploadedNvfp4 {
-    codes: Arc<Tensor<u8>>,
-    scales: Arc<Tensor<u8>>,
-    factors: Arc<Tensor<f32>>,
+    codes: Allocation<u8>,
+    scales: Allocation<u8>,
+    factors: Allocation<f32>,
     reference: Vec<f64>,
 }
 
@@ -805,7 +802,7 @@ fn verify_nvfp4_fused_outputs(
     shape: (usize, usize, usize, usize, usize),
     banks: (&[f64], &[f64]),
     host: (&[f32], &[f32], &[f32]),
-    outputs: (&Tensor<f32>, &Tensor<f32>, &Tensor<f32>),
+    outputs: (&Allocation<f32>, &Allocation<f32>, &Allocation<f32>),
 ) -> Result<()> {
     let (_, _, _, _, input) = shape;
     let (x, rx, routes) = host;
@@ -820,17 +817,17 @@ fn verify_nvfp4_fused_outputs(
         grouped_int_reference(shape, banks, (&x_f16, &rx_f16, routes));
     check_close(
         &format!("nvfp4_swiglu_k{input}"),
-        &device.read_borrowed(out_swiglu)?,
+        &device.runtime().read(out_swiglu)?,
         &exp_grouped_swiglu,
     )?;
     check_close(
         &format!("nvfp4_down_combine_k{input}"),
-        &device.read_borrowed(out_combine)?,
+        &device.runtime().read(out_combine)?,
         &exp_combine,
     )?;
     check_close(
         &format!("nvfp4_grouped_down_combine_k{input}"),
-        &device.read_borrowed(out_combine_grouped)?,
+        &device.runtime().read(out_combine_grouped)?,
         &exp_grouped_combine,
     )
 }
@@ -917,7 +914,7 @@ fn check_nvfp4_fused_input(device: &CudaDevice, input: usize) -> Result<()> {
         }
         Ok(())
     })?;
-    graph.launch().sync_on(device.stream()).map_err(error)?;
+    device.runtime().sync(graph.launch())?;
     verify_nvfp4_fused_outputs(
         device,
         (experts, active, rows, tokens, input),

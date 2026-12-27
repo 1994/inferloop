@@ -1,11 +1,10 @@
-//! The cuTile source of the rotary cell, through the contract, against the shared cases.
+//! Rotary cell, through the kernel contract, against the shared cases.
 pub use infer_cuda_acceptance::rope as acceptance;
 
 use crate::buffers::buffer;
 use crate::device::{CudaDevice, device_error};
 
 use acceptance::{Case, Positions};
-use cutile::prelude::*;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{RopeBuffers, RopeMode, RopePlan};
 use std::time::Instant;
@@ -32,12 +31,11 @@ fn cases() -> Vec<Case> {
 }
 
 fn check(device: &CudaDevice, case: Case) -> Result<()> {
-    let shape = [case.rows, case.head_dim];
-    let input = device.upload(case.input(), &shape)?;
-    let frequencies = device.upload(case.frequencies(), &[case.half])?;
-    let metadata = case.metadata();
-    let metadata = device.upload(metadata.clone(), &[metadata.len()])?;
-    let output = device.upload(vec![f32::NAN; case.rows * case.head_dim], &shape)?;
+    let runtime = device.runtime();
+    let input = runtime.upload(case.input())?;
+    let frequencies = runtime.upload(case.frequencies())?;
+    let metadata = runtime.upload(case.metadata())?;
+    let output = runtime.upload(vec![f32::NAN; case.rows * case.head_dim])?;
     let plan = RopePlan {
         mode: match case.positions {
             Positions::Single => RopeMode::Single,
@@ -57,23 +55,18 @@ fn check(device: &CudaDevice, case: Case) -> Result<()> {
                 scope,
                 &plan,
                 RopeBuffers {
-                    out: buffer(output.as_ref())?,
-                    x: buffer(input.as_ref())?,
-                    frequencies: buffer(frequencies.as_ref())?,
+                    out: buffer(&output)?,
+                    x: buffer(&input)?,
+                    frequencies: buffer(&frequencies)?,
                     axes: None,
-                    metadata: buffer(metadata.as_ref())?,
+                    metadata: buffer(&metadata)?,
                 },
             )
             .map_err(device_error)
     })?;
-    let replay = || {
-        graph
-            .launch()
-            .sync_on(device.stream())
-            .map_err(device_error)
-    };
+    let replay = || runtime.sync(graph.launch());
     replay()?;
-    case.check(&device.read_borrowed(&output)?)
+    case.check(&runtime.read(&output)?)
         .map_err(Error::invariant)?;
     let start = Instant::now();
     for _ in 0..TIMED_REPLAYS {

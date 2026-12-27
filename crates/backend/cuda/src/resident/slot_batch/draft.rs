@@ -139,7 +139,6 @@ impl SlotPool {
     /// Supply one external hidden row per active lane, retaining upload owners for every
     /// graph update (including inactive slots on later replays).
     #[cfg(test)]
-    #[cfg(feature = "cuda-tile")]
     pub(crate) fn run_external(
         &mut self,
         device: &CudaDevice,
@@ -149,7 +148,7 @@ impl SlotPool {
         block_on(self.run_external_async(device, lanes, hidden))
     }
 
-    #[cfg(all(test, feature = "cuda-tile"))]
+    #[cfg(test)]
     pub(crate) async fn run_external_async(
         &mut self,
         device: &CudaDevice,

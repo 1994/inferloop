@@ -182,8 +182,6 @@ fn hardware_query_sharing_search_and_cached_reuse() -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "cuda-tile")]
-mod capture_append_header;
 mod decode;
 mod exact;
 mod mma;

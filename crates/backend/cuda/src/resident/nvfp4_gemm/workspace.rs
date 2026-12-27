@@ -170,34 +170,11 @@ impl Workspace {
         self.quant_reuse.clear();
     }
     #[cfg(test)]
-    #[cfg(feature = "cuda-tile")]
-    pub(crate) const fn set_quant_reuse_enabled(&mut self, enabled: bool) {
-        self.quant_reuse.set_enabled(enabled);
-    }
-    #[cfg(test)]
-    #[cfg(feature = "cuda-tile")]
-    pub(crate) const fn quant_reuse_stats(&self) -> (usize, usize) {
-        let stats = self.quant_reuse.stats();
-        (stats.recorded, stats.reused)
-    }
-    #[cfg(test)]
     pub(crate) const fn quant_reuse_totals(&self) -> (usize, usize) {
         let stats = self.quant_reuse.total();
         (stats.recorded, stats.reused)
     }
     #[cfg(test)]
-    #[cfg(feature = "cuda-tile")]
-    pub(crate) fn quantized_fp8(
-        &self,
-        rows: usize,
-        columns: usize,
-    ) -> Option<(&Allocation<f8e4m3fn>, &Allocation<f32>)> {
-        self.fp8
-            .get(&(rows, columns, 1))
-            .map(|(codes, scales)| (codes, scales))
-    }
-    #[cfg(test)]
-    #[cfg(feature = "cuda-tile")]
     pub(crate) fn quantized_fp4(
         &self,
         rows: usize,
@@ -527,6 +504,7 @@ impl Workspace {
         input: Buffer<'_, f32>,
         (rows, columns, hidden): (usize, usize, usize),
     ) -> Result<()> {
+        let pending = self.norm_fp4.take();
         let (ProjectionWeight::Fp4(..), ProjectionWeight::Fp4(..)) = (gate, up) else {
             return Err(device_error("fused SwiGLU weights"));
         };
@@ -546,7 +524,13 @@ impl Workspace {
         if !self.gate_up_swiglu_ready(rows, columns, hidden) {
             return Err(device_error("fused SwiGLU geometry"));
         }
-        self.quantize_swiglu_input((contract, scope), input, input_scale, (rows, columns))?;
+        self.quantize_swiglu_input(
+            (contract, scope),
+            input,
+            input_scale,
+            (rows, columns),
+            pending,
+        )?;
         let missing = || device_error("FP4 quantization workspace missing");
         let (q, qs) = self.buffers.get(&(rows, columns)).ok_or_else(missing)?;
         let (codes, code_scales) = self.buffers.get(&(rows, hidden)).ok_or_else(missing)?;
@@ -614,6 +598,7 @@ impl Workspace {
         (rows, columns, hidden): (usize, usize, usize),
         active_rows: Option<Buffer<'_, i32>>,
     ) -> Result<()> {
+        let pending = self.norm_fp4.take();
         let (ProjectionWeight::Fp4(_, _, gate_global), ProjectionWeight::Fp4(_, _, up_global)) =
             (gate, up)
         else {
@@ -622,7 +607,13 @@ impl Workspace {
         if !self.fp4_swiglu_ready(gate, up, rows, columns, hidden) {
             return Err(device_error("native fused SwiGLU geometry"));
         }
-        self.quantize_swiglu_input((contract, scope), input, input_scale, (rows, columns))?;
+        self.quantize_swiglu_input(
+            (contract, scope),
+            input,
+            input_scale,
+            (rows, columns),
+            pending,
+        )?;
         let missing = || device_error("FP4 quantization workspace missing");
         let (q, qs) = self.buffers.get(&(rows, columns)).ok_or_else(missing)?;
         let (codes, code_scales) = self.buffers.get(&(rows, hidden)).ok_or_else(missing)?;

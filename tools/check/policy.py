@@ -180,8 +180,6 @@ def check_exceptions():
         ROOT / "crates/backend/cuda/src/device/image_preprocess/launch.rs",
         ROOT / "crates/backend/cuda/src/device/image_preprocess/direct.rs",
         ROOT / "crates/backend/cuda/src/device/image_preprocess/source.rs",
-        ROOT / "crates/backend/cuda/src/device/readback.rs",
-        ROOT / "crates/backend/cuda/src/device.rs",
         # Legacy opt-in cuTile backend boundary (`cuda-tile` feature).
         TILE_KERNELS / "mod.rs",
         TILE_KERNELS / "runtime.rs",
@@ -265,7 +263,6 @@ UNSAFE_LOW_LEVEL_LAYERS = (
     "crates/backend/cuda-kernels/src/contract/buffer.rs",
     "crates/backend/cuda-kernels/src/contract/vision.rs",
     # CUDA device vendor C-API FFI, stream callbacks, pinned staging, and position taps.
-    "crates/backend/cuda/src/device.rs",
     "crates/backend/cuda/src/device/",
     # Legacy opt-in cuTile backend (`cuda-tile` feature).
     "crates/backend/cuda-cutile/src/tile/",
@@ -318,13 +315,11 @@ UNSAFE_BUDGET = {
     "crates/backend/cuda-kernels/src/contract/buffer.rs": 3,
     "crates/backend/cuda-kernels/src/contract/vision.rs": 1,
     # CUDA device vendor C-API FFI, stream callbacks, pinned staging, and position taps.
-    "crates/backend/cuda/src/device.rs": 1,
     "crates/backend/cuda/src/device/cublaslt.rs": 14,
     "crates/backend/cuda/src/device/image_preprocess/direct.rs": 2,
     "crates/backend/cuda/src/device/image_preprocess/launch.rs": 5,
     "crates/backend/cuda/src/device/image_preprocess/nvjpeg.rs": 24,
     "crates/backend/cuda/src/device/image_preprocess/source.rs": 1,
-    "crates/backend/cuda/src/device/readback.rs": 1,
     "crates/backend/cuda/src/device/vendor_fp8.rs": 37,
     "crates/backend/cuda/src/device/vendor_fp8/nvfp4.rs": 3,
     # Legacy opt-in cuTile backend (`cuda-tile` feature).

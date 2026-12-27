@@ -1,6 +1,7 @@
 use super::super::*;
 use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
+use crate::kernel_source::runtime::{Watch, bf16};
 use crate::mlp::Matrix;
 use crate::mlp::ProjectionWeight;
 use crate::resident::lanes_attention_recorded;
@@ -8,7 +9,6 @@ use crate::resident::{ActivationDtype, NarrowElement};
 use crate::resident::{DeviceProgram, FusionWeights, PromptBoundary, PromptScratchRegistry};
 use crate::strategy::default_tiling;
 use crate::tuning::resident_gemm::ResidentTuningSession;
-use cutile::half::bf16;
 use infer_core::OpId;
 use infer_ir::{DType, DeviceTimingMode, TensorNode, TensorOp, TensorSpec};
 use std::assert_matches;
@@ -240,17 +240,27 @@ fn external_hidden_batch_preserves_private_kv_and_rollback() -> Result<()> {
         }
     }
     check_state_only(&device, &mut pool, &mut references)?;
+    check_exported_attention(&device, &graph, &weights, &pool, &mut references)
+}
+
+fn check_exported_attention(
+    device: &CudaDevice,
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+    pool: &SlotPool,
+    references: &mut [DeviceProgram],
+) -> Result<()> {
     for (slot, reference) in references.iter_mut().enumerate() {
         let mut restored = DeviceProgram::new(
-            &device,
-            &graph,
-            &weights,
+            device,
+            graph,
+            weights,
             &PromptScratchRegistry::default(),
             128,
             32,
             32,
         )?;
-        pool.export_attention(slot, &mut restored, &device)?;
+        pool.export_attention(slot, &mut restored, device)?;
         let p = reference.position() - 1;
         reference.rewind_attention(p)?;
         restored.rewind_attention(p)?;
@@ -642,7 +652,7 @@ fn programs_and_pools_keep_their_weights_after_the_owner_drops_them() -> Result<
     let device = CudaDevice::new(0)?;
     let (graph, mut weights) = fixture(&device)?;
     let weight = device.runtime().upload(vec![0.0f32; 32])?;
-    let held = [Arc::downgrade(weight.tensor())];
+    let held = [weight.watch()];
     weights.constants.insert(TensorId::new(999)?, weight);
     let program = DeviceProgram::new(
         &device,
@@ -655,11 +665,11 @@ fn programs_and_pools_keep_their_weights_after_the_owner_drops_them() -> Result<
     )?;
     let pool = SlotPool::new(&device, &graph, &weights, 4, 64, 32, (32, 0), None)?;
     drop(weights);
-    assert!(held.iter().all(|weight| weight.upgrade().is_some()));
+    assert!(held.iter().all(Watch::is_live));
     drop(program);
-    assert!(held.iter().all(|weight| weight.upgrade().is_some()));
+    assert!(held.iter().all(Watch::is_live));
     drop(pool);
-    assert!(held.iter().all(|weight| weight.upgrade().is_none()));
+    assert!(held.iter().all(|weight| !weight.is_live()));
     Ok(())
 }
 

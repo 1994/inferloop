@@ -1,15 +1,13 @@
 //! The shared-input projection kernel against an F64 reference of the same BF16 values and codes.
 use crate::buffers::buffer;
 use crate::device::{CudaDevice, device_error as error};
-use crate::kernel_source::runtime::bf16;
+use crate::kernel_source::runtime::{Allocation, DType, bf16};
 
-use cutile::prelude::*;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     DenseSegment, GroupedIntWeight, InputNorm, SegmentInput, SegmentWeight,
 };
 use infer_ir::GroupedIntFormat;
-use std::sync::Arc;
 
 /// Storage of one test segment and its rows.
 #[derive(Clone, Copy)]
@@ -62,20 +60,19 @@ const GROUP: usize = 32;
 const ZERO: f64 = 128.0;
 
 /// Uploaded codes and factors of a coded segment.
-type Coded = (Arc<Tensor<u8>>, Arc<Tensor<f32>>);
+type Coded = (Allocation<u8>, Allocation<f32>);
 
 /// One uploaded segment and its reference values, row-major `[rows, columns]`.
 struct Segment {
     rows: usize,
     values: Vec<f64>,
-    bf16: Option<Arc<Tensor<bf16>>>,
+    bf16: Option<Allocation<bf16>>,
     coded: Option<Coded>,
-    out: Arc<Tensor<f32>>,
+    out: Allocation<f32>,
 }
 
-fn upload<T: DType>(device: &CudaDevice, values: Vec<T>) -> Result<Arc<Tensor<T>>> {
-    let len = values.len();
-    device.upload(values, &[len])
+fn upload<T: DType>(device: &CudaDevice, values: Vec<T>) -> Result<Allocation<T>> {
+    device.runtime().upload(values)
 }
 
 fn step(index: usize, seed: usize, modulus: usize) -> usize {
@@ -185,9 +182,9 @@ fn check(device: &CudaDevice, columns: usize, kinds: &[Kind]) -> Result<()> {
             Err(error("the device did not take the shared-input kernel"))
         }
     })?;
-    graph.launch().sync_on(device.stream()).map_err(error)?;
+    device.runtime().sync(graph.launch())?;
     for (s, segment) in segments.iter().enumerate() {
-        let actual = device.read_borrowed(&segment.out)?;
+        let actual = device.runtime().read(&segment.out)?;
         let expected: Vec<f64> = segment
             .values
             .chunks(columns)
@@ -298,9 +295,9 @@ fn check_normalized(
             Err(error("the device did not take the shared-input kernel"))
         }
     })?;
-    graph.launch().sync_on(device.stream()).map_err(error)?;
+    device.runtime().sync(graph.launch())?;
     for (s, segment) in segments.iter().enumerate() {
-        let actual = device.read_borrowed(&segment.out)?;
+        let actual = device.runtime().read(&segment.out)?;
         let expected: Vec<f64> = segment
             .values
             .chunks(columns)
@@ -347,7 +344,7 @@ fn check_multi_row(
     batch_rows: usize,
     columns: usize,
     rows_list: &[usize],
-    scratch: Option<&Arc<Tensor<f32>>>,
+    scratch: Option<&Allocation<f32>>,
 ) -> Result<()> {
     let kernels = device.kernels();
     let x: Vec<f32> = (0..batch_rows * columns)
@@ -389,14 +386,11 @@ fn check_multi_row(
             Err(error("device rejected dense_segments_rows"))
         }
     })?;
-    multi_graph
-        .launch()
-        .sync_on(device.stream())
-        .map_err(error)?;
+    device.runtime().sync(multi_graph.launch())?;
 
     let mma_path = columns.is_multiple_of(64);
     for (s, (segment, multi_out)) in segments.iter().zip(&multi_outs).enumerate() {
-        let actual = device.read_borrowed(multi_out)?;
+        let actual = device.runtime().read(multi_out)?;
         for m in 0..batch_rows {
             let row_x = &x[m * columns..(m + 1) * columns];
             let expected: Vec<f64> = segment
@@ -485,8 +479,8 @@ fn check_hc_up_gate(
             Err(error("device rejected dense_hc_up_gate"))
         }
     })?;
-    graph.launch().sync_on(device.stream()).map_err(error)?;
-    let actual = device.read_borrowed(&out_dev)?;
+    device.runtime().sync(graph.launch())?;
+    let actual = device.runtime().read(&out_dev)?;
     let mma_path = rows > 1;
     let inv_streams = 1.0 / f64::from(u32::try_from(streams).unwrap_or(1));
     for m in 0..rows {

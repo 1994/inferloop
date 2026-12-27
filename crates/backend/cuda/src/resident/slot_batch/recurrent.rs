@@ -4,9 +4,6 @@
 //! slot's state and leaves it untouched; once acceptance is known, one commit launch applies the
 //! accepted prefix. Rolling back therefore needs no per-lane state snapshot, which was two full
 //! recurrent state copies (about 300 MB on the 27B) per slot.
-#[cfg(test)]
-#[cfg(feature = "cuda-tile")]
-pub use crate::kernel_source::tile::recurrent::slot_recurrent as fused;
 use crate::resident::recurrent_parameters::covers;
 
 use crate::buffers::buffer;

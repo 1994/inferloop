@@ -1,13 +1,11 @@
-//! The cuTile sources of the recurrent step cells, through the contract, against the shared
-//! cases.
+//! Recurrent step cells, through the kernel contract, against the shared cases.
 pub use infer_cuda_acceptance::recurrent as acceptance;
 
 use crate::buffers::buffer;
 use crate::device::{CudaDevice, device_error};
-use crate::kernel_source::runtime::{DType, Element, Graph, bf16};
+use crate::kernel_source::runtime::{Allocation, DType, Element, Graph, bf16};
 
-use acceptance::{CONV_WIDTH, Conv, Delta};
-use cutile::prelude::*;
+use acceptance::{Conv, Delta};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     Buffer, ConvBuffers, ConvKernel, DeltaBuffers, DeltaStepPlan, FloatBuffer,
@@ -18,10 +16,7 @@ use std::time::Instant;
 const TIMED_REPLAYS: u32 = 200;
 
 fn replay(device: &CudaDevice, graph: &Graph) -> Result<()> {
-    graph
-        .launch()
-        .sync_on(device.stream())
-        .map_err(device_error)
+    device.runtime().sync(graph.launch())
 }
 
 fn time(device: &CudaDevice, graph: &Graph, label: &str) -> Result<()> {
@@ -37,13 +32,14 @@ fn time(device: &CudaDevice, graph: &Graph, label: &str) -> Result<()> {
 }
 
 fn check_conv(device: &CudaDevice, case: Conv) -> Result<()> {
+    let runtime = device.runtime();
     let channels = case.channels;
-    let input = device.upload(case.input(), &[channels])?;
-    let [h0, h1, h2] = case.history().map(|rows| device.upload(rows, &[channels]));
+    let input = runtime.upload(case.input())?;
+    let [h0, h1, h2] = case.history().map(|rows| runtime.upload(rows));
     let (h0, h1, h2) = (h0?, h1?, h2?);
-    let weight = device.upload(case.weight(), &[channels, CONV_WIDTH])?;
-    let metadata = device.upload(case.metadata(), &[acceptance::METADATA_FIELDS])?;
-    let output = device.upload(vec![f32::NAN; channels], &[channels])?;
+    let weight = runtime.upload(case.weight())?;
+    let metadata = runtime.upload(case.metadata())?;
+    let output = runtime.upload(vec![f32::NAN; channels])?;
     let kernels = device.kernels();
     let graph = device.tile().capture(|scope| {
         kernels
@@ -53,24 +49,19 @@ fn check_conv(device: &CudaDevice, case: Conv) -> Result<()> {
                 ConvKernel::Step,
                 channels,
                 ConvBuffers {
-                    output: buffer(output.as_ref())?,
-                    history: [
-                        buffer(h0.as_ref())?,
-                        buffer(h1.as_ref())?,
-                        buffer(h2.as_ref())?,
-                    ],
-                    input: buffer(input.as_ref())?,
-                    weight: buffer(weight.as_ref())?,
-                    metadata: buffer(metadata.as_ref())?,
+                    output: buffer(&output)?,
+                    history: [buffer(&h0)?, buffer(&h1)?, buffer(&h2)?],
+                    input: buffer(&input)?,
+                    weight: buffer(&weight)?,
+                    metadata: buffer(&metadata)?,
                 },
             )
             .map_err(device_error)
     })?;
     replay(device, &graph)?;
-    let history = [h0, h1, h2].map(|rows| device.read_borrowed(&rows));
-    let [h0, h1, h2] = history;
+    let [h0, h1, h2] = [h0, h1, h2].map(|rows| runtime.read(&rows));
     case.check(
-        &device.read_borrowed(&output)?,
+        &runtime.read(&output)?,
         [h0?.as_slice(), h1?.as_slice(), h2?.as_slice()],
     )
     .map_err(Error::invariant)?;
@@ -81,7 +72,7 @@ fn check_conv(device: &CudaDevice, case: Conv) -> Result<()> {
 /// under `label` when given.
 fn run_delta<T, R>(
     device: &CudaDevice,
-    (case, state): (Delta, &Tensor<T>),
+    (case, state): (Delta, &Allocation<T>),
     inspect: impl FnOnce(Vec<f32>) -> Result<R>,
     label: Option<&str>,
 ) -> Result<R>
@@ -89,13 +80,13 @@ where
     T: DType + Element,
     for<'a> Buffer<'a, T::Marker>: Into<FloatBuffer<'a>>,
 {
+    let runtime = device.runtime();
     let (heads, dim) = (case.value_heads, case.dim);
-    let qkv = case.qkv();
-    let qkv = device.upload(qkv.clone(), &[qkv.len()])?;
-    let [beta, alpha, decay, bias] = case.gates().map(|gate| device.upload(gate, &[heads]));
+    let qkv = runtime.upload(case.qkv())?;
+    let [beta, alpha, decay, bias] = case.gates().map(|gate| runtime.upload(gate));
     let (beta, alpha, decay, bias) = (beta?, alpha?, decay?, bias?);
-    let metadata = device.upload(case.metadata(), &[acceptance::METADATA_FIELDS])?;
-    let output = device.upload(vec![f32::NAN; heads * dim], &[heads * dim])?;
+    let metadata = runtime.upload(case.metadata())?;
+    let output = runtime.upload(vec![f32::NAN; heads * dim])?;
     let plan = DeltaStepPlan {
         key_heads: case.key_heads,
         value_heads: heads,
@@ -113,19 +104,19 @@ where
                 &plan,
                 DeltaBuffers {
                     state: buffer(state)?.into(),
-                    output: buffer(output.as_ref())?,
-                    qkv: buffer(qkv.as_ref())?,
-                    beta: buffer(beta.as_ref())?,
-                    alpha: buffer(alpha.as_ref())?,
-                    decay: buffer(decay.as_ref())?,
-                    bias: buffer(bias.as_ref())?,
-                    metadata: buffer(metadata.as_ref())?,
+                    output: buffer(&output)?,
+                    qkv: buffer(&qkv)?,
+                    beta: buffer(&beta)?,
+                    alpha: buffer(&alpha)?,
+                    decay: buffer(&decay)?,
+                    bias: buffer(&bias)?,
+                    metadata: buffer(&metadata)?,
                 },
             )
             .map_err(device_error)
     })?;
     replay(device, &graph)?;
-    let inspected = inspect(device.read_borrowed(&output)?)?;
+    let inspected = inspect(runtime.read(&output)?)?;
     if let Some(label) = label {
         time(device, &graph, label)?;
     }
@@ -133,9 +124,10 @@ where
 }
 
 fn check_delta(device: &CudaDevice, case: Delta) -> Result<()> {
-    let state = device.upload(case.state(), &[case.value_heads, case.dim, case.dim])?;
+    let runtime = device.runtime();
+    let state = runtime.upload(case.state())?;
     let check = |output: Vec<f32>| {
-        case.check(&output, &device.read_borrowed(&state)?)
+        case.check(&output, &runtime.read(&state)?)
             .map_err(Error::invariant)
     };
     run_delta(device, (case, &state), check, Some(&format!("{case:?}")))
@@ -146,6 +138,7 @@ fn check_delta(device: &CudaDevice, case: Delta) -> Result<()> {
 /// Neither compares bit for bit with the F32 state: the compiler may order the F32 reductions
 /// differently once the state's loads change type.
 fn check_bf16_delta(device: &CudaDevice, case: Delta) -> Result<()> {
+    let runtime = device.runtime();
     let initial = case.state();
     let narrow: Vec<bf16> = initial.iter().copied().map(bf16::from_f32).collect();
     if narrow
@@ -155,11 +148,11 @@ fn check_bf16_delta(device: &CudaDevice, case: Delta) -> Result<()> {
     {
         return Err(Error::invariant("the case's state is not exact in BF16"));
     }
-    let state = device.upload(narrow, &[case.value_heads, case.dim, case.dim])?;
+    let state = runtime.upload(narrow)?;
     let (expected, next) = case.expected();
     let check = |output: Vec<f32>| {
-        let stored: Vec<f32> = device
-            .read_borrowed(&state)?
+        let stored: Vec<f32> = runtime
+            .read(&state)?
             .into_iter()
             .map(bf16::to_f32)
             .collect();

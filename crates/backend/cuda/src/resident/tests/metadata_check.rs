@@ -1,9 +1,7 @@
 use super::super::metadata::update;
 use super::super::metadata::update_rotary;
 use crate::buffers::buffer;
-use crate::buffers::cutile;
 use crate::device::{CudaDevice, device_error};
-use cutile::prelude::*;
 use infer_core::Result;
 use std::time::Instant;
 
@@ -12,17 +10,12 @@ use std::time::Instant;
 fn metadata_ordering_and_overhead() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
-    let mut input = api::zeros::<i32>(&[4])
-        .sync_on(device.stream())
-        .map_err(device_error)?;
-    let mut output = api::zeros::<i32>(&[4])
-        .sync_on(device.stream())
-        .map_err(device_error)?;
-    let graph = device.tile().capture(|scope| {
-        cutile(scope)?.record(api::memcpy(&mut output, &input))?;
-        Ok(())
-    })?;
-    let output = Arc::new(output);
+    let runtime = device.runtime();
+    let input = runtime.zeros::<i32>(4)?;
+    let output = runtime.zeros::<i32>(4)?;
+    let graph = device
+        .tile()
+        .capture(|scope| scope.copy(output.buffer(), input.buffer()))?;
     // Alternating fields check stale updates, negative inactive lanes and MTP flags.
     for values in [
         [0, 248_319, -1, 0],
@@ -31,11 +24,8 @@ fn metadata_ordering_and_overhead() -> Result<()> {
         [i32::MIN, i32::MAX, 0x7fa0_0001, -1],
     ] {
         update(&graph, buffer(&input).map_err(device_error)?, values)?;
-        let actual = graph
-            .launch()
-            .then(|()| (&output).to_host_vec())
-            .sync_on(device.stream())
-            .map_err(device_error)?;
+        runtime.sync(graph.launch())?;
+        let actual = runtime.read(&output)?;
         assert_eq!(actual, values);
     }
     let mut legacy = Vec::new();
@@ -48,17 +38,13 @@ fn metadata_ordering_and_overhead() -> Result<()> {
             for token in 0..200 {
                 let values = [token, token + 1, token, token % 2];
                 if old {
-                    let uploaded = device.upload(values.to_vec(), &[4])?;
-                    graph
-                        .update(api::memcpy(&mut input, &uploaded))
-                        .map_err(device_error)?;
+                    let uploaded = runtime.upload(values.to_vec())?;
+                    runtime
+                        .enqueue(|transfers| transfers.copy(input.buffer(), uploaded.buffer()))?;
                 } else {
                     update(&graph, buffer(&input).map_err(device_error)?, values)?;
                 }
-                graph
-                    .launch()
-                    .sync_on(device.stream())
-                    .map_err(device_error)?;
+                runtime.sync(graph.launch())?;
             }
             let elapsed = start.elapsed().as_secs_f64() * 1e6 / 200.0;
             if old {
@@ -66,10 +52,7 @@ fn metadata_ordering_and_overhead() -> Result<()> {
             } else {
                 asynchronous.push(elapsed);
             }
-            let actual = (&output)
-                .to_host_vec()
-                .sync_on(device.stream())
-                .map_err(device_error)?;
+            let actual = runtime.read(&output)?;
             assert_eq!(actual, [199, 200, 199, 1]);
         }
     }
@@ -89,17 +72,12 @@ fn metadata_ordering_and_overhead() -> Result<()> {
 fn rotary_metadata_preserves_independent_axes() -> Result<()> {
     CudaDevice::enable_kernel_cache()?;
     let device = CudaDevice::new(0)?;
-    let input = api::zeros::<i32>(&[8])
-        .sync_on(device.stream())
-        .map_err(device_error)?;
-    let mut output = api::zeros::<i32>(&[8])
-        .sync_on(device.stream())
-        .map_err(device_error)?;
-    let graph = device.tile().capture(|scope| {
-        cutile(scope)?.record(api::memcpy(&mut output, &input))?;
-        Ok(())
-    })?;
-    let output = Arc::new(output);
+    let runtime = device.runtime();
+    let input = runtime.zeros::<i32>(8)?;
+    let output = runtime.zeros::<i32>(8)?;
+    let graph = device
+        .tile()
+        .capture(|scope| scope.copy(output.buffer(), input.buffer()))?;
     for (control, coordinates) in [
         ([4, 17, 81, 1], [4, 9, 14]),
         ([29, 151_645, 95, 0], [29, 29, 29]),
@@ -110,11 +88,8 @@ fn rotary_metadata_preserves_independent_axes() -> Result<()> {
             control,
             coordinates,
         )?;
-        let actual = graph
-            .launch()
-            .then(|()| (&output).to_host_vec())
-            .sync_on(device.stream())
-            .map_err(device_error)?;
+        runtime.sync(graph.launch())?;
+        let actual = runtime.read(&output)?;
         assert_eq!(&actual[..4], &control);
         assert_eq!(actual[4], control[0]);
         assert_eq!(actual[5], i32::try_from(coordinates[1]).unwrap());

@@ -1,6 +1,5 @@
-use crate::device::{CudaDevice, device_error};
+use crate::device::CudaDevice;
 use crate::launch::greedy::*;
-use cutile::prelude::DeviceOp;
 use infer_core::Result;
 use infer_ir::Sampling;
 
@@ -35,16 +34,13 @@ fn greedy_matches_host_total_order_across_tiles_and_padding() -> Result<()> {
             expected.push(infer_sampling::sample(&logits, &Sampling::default(), 0, 0)?);
             inputs.extend(logits);
         }
-        let logits = device.upload(inputs, &[6, vocabulary])?;
+        let logits = device.runtime().upload(inputs)?;
         for tile in TILE_SEARCH {
             let greedy = Greedy::new(&device, 6, vocabulary, tile)?;
             let graph = device
                 .tile()
                 .capture(|scope| greedy.record(scope, &logits))?;
-            graph
-                .launch()
-                .sync_on(device.stream())
-                .map_err(device_error)?;
+            device.runtime().sync(graph.launch())?;
             assert_eq!(
                 greedy.read(&device)?,
                 expected,
@@ -63,16 +59,13 @@ fn greedy_rejects_nonfinite_values_outside_the_winning_block() -> Result<()> {
         let mut values = vec![-1.0; 4097];
         values[0] = f32::MAX;
         values[4096] = invalid;
-        let logits = device.upload(values, &[1, 4097])?;
+        let logits = device.runtime().upload(values)?;
         for tile in TILE_SEARCH {
             let greedy = Greedy::new(&device, 1, 4097, tile)?;
             let graph = device
                 .tile()
                 .capture(|scope| greedy.record(scope, &logits))?;
-            graph
-                .launch()
-                .sync_on(device.stream())
-                .map_err(device_error)?;
+            device.runtime().sync(graph.launch())?;
             assert!(greedy.read(&device).is_err());
         }
     }
@@ -89,7 +82,7 @@ fn greedy_scattered_rows_preserve_offsets_and_invalid_inactive_rows() -> Result<
         .map(|winner| {
             let mut values = vec![-2.0; vocabulary];
             values[usize::from(winner)] = 7.0;
-            device.upload(values, &[1, vocabulary])
+            device.runtime().upload(values)
         })
         .collect::<Result<_>>()?;
     for tile in TILE_SEARCH {
@@ -103,10 +96,7 @@ fn greedy_scattered_rows_preserve_offsets_and_invalid_inactive_rows() -> Result<
             }
             Ok(())
         })?;
-        graph
-            .launch()
-            .sync_on(device.stream())
-            .map_err(device_error)?;
+        device.runtime().sync(graph.launch())?;
         let pairs = device.runtime().read(&output)?;
         for (index, expected) in [17_u32, 129, 256].into_iter().enumerate() {
             let row = index * 3;
@@ -129,15 +119,12 @@ fn greedy_scattered_rows_preserve_offsets_and_invalid_inactive_rows() -> Result<
     values[17] = 9.0;
     values[vocabulary] = f32::NAN;
     values[2 * vocabulary + 256] = 10.0;
-    let logits = device.upload(values, &[3, vocabulary])?;
+    let logits = device.runtime().upload(values)?;
     let selector = Greedy::new(&device, 3, vocabulary, 256)?;
     let graph = device
         .tile()
         .capture(|scope| selector.record(scope, &logits))?;
-    graph
-        .launch()
-        .sync_on(device.stream())
-        .map_err(device_error)?;
+    device.runtime().sync(graph.launch())?;
     let pairs = device.runtime().read(&selector.tokens)?;
     assert_eq!(Greedy::decode(&pairs[..2], vocabulary)?, 17);
     assert!(Greedy::decode(&pairs[2..4], vocabulary).is_err());

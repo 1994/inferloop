@@ -225,7 +225,3 @@ fn record_down(
         config.tiling,
     )
 }
-
-#[cfg(test)]
-#[cfg(feature = "cuda-tile")]
-mod tests;
