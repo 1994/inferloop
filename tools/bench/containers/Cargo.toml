@@ -30,6 +30,9 @@ unused_must_use = "deny"
 unfulfilled_lint_expectations = "deny"
 unused_lifetimes = "deny"
 unused_qualifications = "deny"
+raw_borrows_via_references = "deny"
+let_underscore_drop_guard = "deny"
+dead_code_pub_in_binary = "deny"
 
 [lints.rustdoc]
 broken_intra_doc_links = "deny"
@@ -37,6 +40,8 @@ private_intra_doc_links = "deny"
 invalid_html_tags = "deny"
 bare_urls = "deny"
 invalid_codeblock_attributes = "deny"
+invalid_markdown_table = "deny"
+unused_footnote_definition = "deny"
 
 [lints.clippy]
 all = { level = "deny", priority = -1 }

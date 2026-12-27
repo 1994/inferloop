@@ -17,7 +17,60 @@ API_VALUE_ALLOWED = {
     "openai/decisions/request.rs": "Decisions wire request DTOs",
     "observability.rs": "observation payload owned by infer-observe",
 }
-WORKSPACE = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
+ROOT_MANIFEST = tomllib.loads((ROOT / "Cargo.toml").read_text())
+WORKSPACE = ROOT_MANIFEST["workspace"]
+
+REQUIRED_CLIPPY_DENY_LINTS = (
+    "unwrap_used",
+    "expect_used",
+    "panic",
+    "todo",
+    "unimplemented",
+    "dbg_macro",
+    "undocumented_unsafe_blocks",
+    "allow_attributes_without_reason",
+    "mem_forget",
+    "multiple_unsafe_ops_per_block",
+    "unused_result_ok",
+    "get_unwrap",
+    "rc_mutex",
+    "too_many_lines",
+    "cognitive_complexity",
+)
+REQUIRED_RUST_DENY_LINTS = (
+    "warnings",
+    "unsafe_code",
+    "unfulfilled_lint_expectations",
+    "raw_borrows_via_references",
+    "let_underscore_drop_guard",
+    "dead_code_pub_in_binary",
+)
+REQUIRED_RUSTDOC_DENY_LINTS = (
+    "broken_intra_doc_links",
+    "private_intra_doc_links",
+    "invalid_html_tags",
+    "bare_urls",
+    "invalid_codeblock_attributes",
+    "invalid_markdown_table",
+    "unused_footnote_definition",
+)
+
+
+def check_workspace_lints(lints):
+    clippy = lints.get("clippy", {})
+    for group in ("all", "pedantic", "nursery"):
+        require(
+            isinstance(clippy.get(group), dict) and clippy[group].get("level") == "deny",
+            f"Keep {group} denied",
+        )
+    for lint in REQUIRED_CLIPPY_DENY_LINTS:
+        require(clippy.get(lint) == "deny", f"Keep {lint} denied")
+    rust = lints.get("rust", {})
+    for lint in REQUIRED_RUST_DENY_LINTS:
+        require(rust.get(lint) == "deny", f"Keep rust::{lint} denied")
+    rustdoc = lints.get("rustdoc", {})
+    for lint in REQUIRED_RUSTDOC_DENY_LINTS:
+        require(rustdoc.get(lint) == "deny", f"Keep rustdoc::{lint} denied")
 
 
 def require(condition, message):
@@ -80,31 +133,10 @@ def check_manifests():
                     not (isinstance(value, dict) and "version" in value),
                     f"{member}: {name} declares its own version; inherit the workspace entry",
                 )
-    for group in ("all", "pedantic", "nursery"):
-        require(WORKSPACE["lints"]["clippy"][group]["level"] == "deny", f"Keep {group} denied")
-    for lint in (
-        "unwrap_used",
-        "expect_used",
-        "panic",
-        "todo",
-        "unimplemented",
-        "dbg_macro",
-        "undocumented_unsafe_blocks",
-        "allow_attributes_without_reason",
-        "mem_forget",
-        "multiple_unsafe_ops_per_block",
-        "unused_result_ok",
-        "get_unwrap",
-        "rc_mutex",
-        "too_many_lines",
-        "cognitive_complexity",
-    ):
-        require(WORKSPACE["lints"]["clippy"][lint] == "deny", f"Keep {lint} denied")
-    require(WORKSPACE["lints"]["rust"]["warnings"] == "deny", "Keep Rust warnings denied")
-    require(WORKSPACE["lints"]["rust"]["unsafe_code"] == "deny", "Keep unsafe code denied")
+    check_workspace_lints(WORKSPACE["lints"])
     require(
-        WORKSPACE["lints"]["rust"]["unfulfilled_lint_expectations"] == "deny",
-        "Expired lint expectations must fail the build",
+        ROOT_MANIFEST.get("profile", {}).get("release", {}).get("trim-paths") == "object",
+        'Keep [profile.release] trim-paths = "object" to strip local paths from release artifacts',
     )
 
 
