@@ -27,7 +27,8 @@ use crate::resident::weights::exact_lm_head::matches_hidden_lm_head;
 use crate::resident::{ActivationArena, ProgramWeights};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{LMHEAD_MAX_BATCH_ROWS, Recording};
-use infer_ir::{DataflowGraph, TensorNode, TensorOp};
+use infer_ir::{DataflowGraph, TensorNode};
+use infer_kernel_api::abi::NodeArgs;
 
 impl BatchBuilder<'_> {
     /// Decode-only graph over per-slot state sets on one shared batched arena: Linear
@@ -219,7 +220,7 @@ impl BatchBuilder<'_> {
                 let graph = self.graph;
                 let covered = self
                     .batch_capture(scope, arena, metadata_owner, &mut None, mode)?
-                    .record_fused_run(graph, index, kind, RunState::External)?;
+                    .record_fused_run(graph, index, walk.all_args(), kind, RunState::External)?;
                 if covered != expected {
                     return Err(error("lowered slot fused run span mismatch"));
                 }
@@ -323,20 +324,24 @@ impl BatchBuilder<'_> {
                 (metadata, metadata_owner),
                 (lane_states, lane_fp8),
             ),
-            NodePlan::Recurrent(RecurrentPlan::ConvLanes | RecurrentPlan::DeltaLanes) => self
-                .batch_capture(scope, arena, metadata_owner, &mut None, CaptureMode::Pooled)?
-                .record_recurrent_lowering(node, RecurrentLowering::Lanes),
+            NodePlan::Recurrent(RecurrentPlan::ConvLanes | RecurrentPlan::DeltaLanes) => {
+                let args = walk.args(index)?;
+                self.batch_capture(scope, arena, metadata_owner, &mut None, CaptureMode::Pooled)?
+                    .record_recurrent_lowering(node, args, RecurrentLowering::Lanes)
+            }
             NodePlan::Batched => {
-                if matches!(node.op, TensorOp::Rope { .. }) {
-                    if !rope::record(scope, node, arena, self.weights, metadata_owner)? {
+                let args = walk.args(index)?;
+                if let NodeArgs::Rope(rope) = args {
+                    if !rope::record(scope, node, rope, arena, self.weights, metadata_owner)? {
                         return Err(error("lowered slot rope declined"));
                     }
                     return Ok(());
                 }
                 self.batch_capture(scope, arena, &metadata[0], &mut None, CaptureMode::Pooled)?
-                    .record(node)
+                    .record(node, args)
             }
             NodePlan::PerLane => {
+                let args = walk.args(index)?;
                 for lane in 0..lane_states.len() {
                     self.lane_capture(
                         scope,
@@ -349,7 +354,7 @@ impl BatchBuilder<'_> {
                             fp8_states: &mut lane_fp8[lane],
                         },
                     )?
-                    .record_row(node, lane)?;
+                    .record_row(node, args, lane)?;
                 }
                 Ok(())
             }

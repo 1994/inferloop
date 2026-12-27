@@ -5,27 +5,30 @@ use crate::device::device_error as error;
 use crate::resident::{ActivationDtype, arena::SlotMemory};
 use infer_core::Result;
 use infer_cuda_kernels::contract::{RopeBf16Buffers, RopeBuffers, RopeMode, RopePlan};
-use infer_ir::{TensorNode, TensorOp};
+use infer_ir::TensorNode;
+use infer_kernel_api::abi::RopeArgs;
 
 impl Capture<'_> {
-    pub(super) fn record_rope(&self, node: &TensorNode, output: &SlotMemory) -> Result<()> {
-        let TensorOp::Rope {
-            heads,
-            head_dim,
-            rotary_dim,
-            ..
-        } = &node.op
-        else {
-            return Err(error("expected rotary operation"));
-        };
-        let half = rotary_dim / 2;
-        if !half.is_power_of_two() || !head_dim.is_multiple_of(half) {
+    pub(super) fn record_rope(
+        &self,
+        node: &TensorNode,
+        rope: &RopeArgs,
+        output: &SlotMemory,
+    ) -> Result<()> {
+        let head_dim = rope.head_dim as usize;
+        let half = (rope.rotary_dim as usize) / 2;
+        if head_dim == 0
+            || !rope.width.is_multiple_of(rope.head_dim)
+            || !half.is_power_of_two()
+            || !head_dim.is_multiple_of(half)
+        {
             return Err(error("unsupported rotary dimensions"));
         }
+        let heads = (rope.width / rope.head_dim) as usize;
         let rows = if matches!(self.mode, CaptureMode::Prefill | CaptureMode::PrefillRotary) {
             self.arena.lanes() * heads
         } else {
-            *heads
+            heads
         };
         let frequency = self
             .weights
@@ -47,8 +50,8 @@ impl Capture<'_> {
         let plan = RopePlan {
             mode,
             rows,
-            heads: *heads,
-            head_dim: *head_dim,
+            heads,
+            head_dim,
             half,
         };
         if output.dtype() == ActivationDtype::Bf16 {

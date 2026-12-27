@@ -17,9 +17,8 @@ use infer_cuda_kernels::contract::{
     GATED_UPDATE_OPERANDS, HeadClip, KvCache, LogGain, MAX_HEAD_CLIPS, MAX_SHORT_CONVS, MixNorm,
     Positions, PrefillAppendPlan, Rows, ShortConv, ShortConvOperands,
 };
-use infer_ir::{
-    AttentionInputKind, DataflowGraph, FusedRun, RelativeBias, RouteScoring, TensorNode, TensorOp,
-};
+use infer_ir::{AttentionInputKind, DataflowGraph, FusedRun, RelativeBias, TensorNode};
+use infer_kernel_api::abi::{BinaryFunction, HeadClipArgs, MoeRouteArgs, NodeArgs, ShortConvArgs};
 
 impl<'a> Capture<'a> {
     fn block_residual(&self) -> &dyn BlockResidual {
@@ -55,24 +54,29 @@ impl<'a> Capture<'a> {
     pub(super) fn record_block_residual(
         &self,
         node: &TensorNode,
+        args: &NodeArgs,
         output: &SlotMemory,
         part: usize,
     ) -> Result<()> {
         let kernels = self.block_residual();
         let out = buffer(output)?;
         let input = |index: usize| self.input_buffer(node.inputs[index]);
-        match node.op {
-            TensorOp::Softcap { cap } => kernels.softcap(self.scope, out, input(0)?, cap),
-            TensorOp::SoftcapGlu {
-                gate_cap,
-                up_cap,
-                run,
-            } => kernels.softcap_glu(self.scope, out, input(0)?, run, [gate_cap, up_cap]),
-            TensorOp::Subtract => kernels.subtract(self.scope, out, input(0)?, input(1)?),
-            TensorOp::Concat => {
+        match args {
+            NodeArgs::Softcap(softcap) => kernels.softcap(self.scope, out, input(0)?, softcap.cap),
+            NodeArgs::SoftcapGlu(glu) => kernels.softcap_glu(
+                self.scope,
+                out,
+                input(0)?,
+                glu.run as usize,
+                [glu.gate_cap, glu.up_cap],
+            ),
+            NodeArgs::Binary(binary) if binary.function == BinaryFunction::Subtract.code() => {
+                kernels.subtract(self.scope, out, input(0)?, input(1)?)
+            }
+            NodeArgs::Concat(_) => {
                 kernels.concat(self.scope, out, input(0)?, input(1)?, self.slot_rows())
             }
-            TensorOp::UnitNorm { head_dim, epsilon } => {
+            NodeArgs::UnitNorm(norm) => {
                 let sources = (0..node.inputs.len())
                     .map(input)
                     .collect::<Result<Vec<_>>>()?;
@@ -81,11 +85,11 @@ impl<'a> Capture<'a> {
                     out,
                     &sources,
                     self.slot_rows(),
-                    head_dim,
-                    epsilon,
+                    norm.head_dim as usize,
+                    norm.epsilon,
                 )
             }
-            TensorOp::GatedUpdate => {
+            NodeArgs::GatedUpdate(_) => {
                 let operands: [_; GATED_UPDATE_OPERANDS] = (0..GATED_UPDATE_OPERANDS)
                     .map(input)
                     .collect::<Result<Vec<_>>>()?
@@ -93,12 +97,15 @@ impl<'a> Capture<'a> {
                     .map_err(|_| error("gated update operands"))?;
                 kernels.gated_update(self.scope, out, operands)
             }
-            TensorOp::HeadClip { .. } => {
-                kernels.head_clip(self.scope, &[self.head_clip_of(node, out)?])
+            NodeArgs::HeadClip(clip) => {
+                kernels.head_clip(self.scope, &[self.head_clip_of(node, clip, out)?])
             }
             // The first part records every query's mix in one launch; the others are done.
-            TensorOp::DepthMix { .. } if part > 0 => Ok(()),
-            TensorOp::DepthMix { epsilon, .. } => {
+            NodeArgs::DepthMix(_) if part > 0 => Ok(()),
+            NodeArgs::DepthMix(parts) => {
+                let first = parts
+                    .first()
+                    .ok_or_else(|| error("depth mix missing query args"))?;
                 let outs = node
                     .outputs
                     .iter()
@@ -107,7 +114,7 @@ impl<'a> Capture<'a> {
                 let sources = (1..node.inputs.len())
                     .map(input)
                     .collect::<Result<Vec<_>>>()?;
-                kernels.depth_mix(self.scope, &outs, input(0)?, &sources, epsilon, None)
+                kernels.depth_mix(self.scope, &outs, input(0)?, &sources, first.epsilon, None)
             }
             _ => return Err(error("not a block-residual operator")),
         }
@@ -158,22 +165,22 @@ impl<'a> Capture<'a> {
     }
 
     /// The clip a `HeadClip` node records into `out`.
-    fn head_clip_of<'b>(&'b self, node: &TensorNode, out: Buffer<'b, f32>) -> Result<HeadClip<'b>> {
-        let TensorOp::HeadClip {
-            heads,
-            head_dim,
-            threshold,
-            scaled,
-            log_scale,
-        } = node.op
-        else {
-            return Err(error("expected a head clip"));
-        };
-        let log_scale = log_scale
-            .map(|log| {
+    fn head_clip_of<'b>(
+        &'b self,
+        node: &TensorNode,
+        clip: &HeadClipArgs,
+        out: Buffer<'b, f32>,
+    ) -> Result<HeadClip<'b>> {
+        let dim = clip.head_dim as usize;
+        if dim == 0 || !clip.width.is_multiple_of(clip.head_dim) {
+            return Err(error("invalid head clip dimensions"));
+        }
+        let heads = (clip.width / clip.head_dim) as usize;
+        let log_scale = (clip.alpha != 0.0)
+            .then(|| {
                 Ok::<_, Error>(LogGain {
-                    alpha: log.alpha,
-                    floor: log.floor,
+                    alpha: clip.alpha,
+                    floor: clip.floor,
                     positions: self.positions()?,
                 })
             })
@@ -181,12 +188,12 @@ impl<'a> Capture<'a> {
         Ok(HeadClip {
             out,
             x: self.input_buffer(node.inputs[0])?,
-            scale: scaled
+            scale: (clip.scaled != 0)
                 .then(|| self.input_buffer(node.inputs[1]))
                 .transpose()?,
             heads,
-            dim: head_dim,
-            threshold,
+            dim,
+            threshold: clip.threshold,
             log_scale,
         })
     }
@@ -199,6 +206,7 @@ impl<'a> Capture<'a> {
         &self,
         graph: &DataflowGraph,
         index: usize,
+        args: &[Option<NodeArgs>],
         stateful: bool,
     ) -> Result<usize> {
         let Some(fused) = FusedRun::at(graph, index) else {
@@ -227,21 +235,23 @@ impl<'a> Capture<'a> {
         }
         let out = |node: &TensorNode| self.arena.activation(node.outputs[0]).map_err(error);
         if same {
-            let clips = run
-                .iter()
-                .map(|node| self.head_clip_of(node, out(node)?))
-                .collect::<Result<Vec<_>>>()?;
+            let mut clips = Vec::with_capacity(run.len());
+            for (offset, node) in run.iter().enumerate() {
+                let Some(NodeArgs::HeadClip(clip)) =
+                    args.get(index + offset).and_then(Option::as_ref)
+                else {
+                    return Ok(0);
+                };
+                clips.push(self.head_clip_of(node, clip, out(node)?)?);
+            }
             self.block_residual()
                 .head_clip(self.scope, &clips)
                 .map_err(error)?;
         } else {
             let mut convolutions = Vec::with_capacity(run.len());
-            for node in run {
-                let TensorOp::ShortConv {
-                    channels,
-                    dynamic_heads,
-                    ..
-                } = node.op
+            for (offset, node) in run.iter().enumerate() {
+                let Some(NodeArgs::ShortConv(conv)) =
+                    args.get(index + offset).and_then(Option::as_ref)
                 else {
                     return Ok(0);
                 };
@@ -254,6 +264,7 @@ impl<'a> Capture<'a> {
                 else {
                     return Ok(0);
                 };
+                let dynamic_heads = (conv.heads != 0).then_some(conv.heads as usize);
                 let taps = dynamic_heads
                     .map(|heads| Ok::<_, Error>((self.input_buffer(node.inputs[2])?, heads)))
                     .transpose()?;
@@ -264,7 +275,10 @@ impl<'a> Capture<'a> {
                     weight: self.input_buffer(node.inputs[1])?,
                     taps,
                 };
-                convolutions.push(ShortConv { operands, channels });
+                convolutions.push(ShortConv {
+                    operands,
+                    channels: conv.channels as usize,
+                });
             }
             self.block_residual()
                 .short_conv(self.scope, &convolutions, self.positions()?)
@@ -277,26 +291,21 @@ impl<'a> Capture<'a> {
     pub(in crate::resident) fn record_sigmoid_route(
         &self,
         node: &TensorNode,
+        route: &MoeRouteArgs,
         output: &SlotMemory,
     ) -> Result<()> {
-        let TensorOp::MoeRoute {
-            active,
-            normalize,
-            scoring: RouteScoring::Sigmoid { scale },
-            ..
-        } = node.op
-        else {
+        if route.sigmoid == 0 {
             return Err(error("expected sigmoid routing"));
-        };
+        }
         self.block_residual()
             .sigmoid_route(
                 self.scope,
                 buffer(output)?,
                 self.input_buffer(node.inputs[0])?,
                 self.input_buffer(node.inputs[1])?,
-                active,
-                normalize,
-                scale,
+                route.active as usize,
+                route.normalize != 0,
+                route.scale,
                 // Only a prompt chunk's metadata says which rows are padding.
                 matches!(self.mode, CaptureMode::Prefill)
                     .then(|| self.positions())
@@ -309,6 +318,7 @@ impl<'a> Capture<'a> {
     pub(super) fn record_short_conv(
         &mut self,
         node: &TensorNode,
+        conv: &ShortConvArgs,
         output: &SlotMemory,
         id: TensorId,
     ) -> Result<()> {
@@ -316,7 +326,7 @@ impl<'a> Capture<'a> {
             .states
             .remove(&id)
             .ok_or_else(|| error("missing short convolution state"))?;
-        let recorded = self.short_conv_over(node, output, &state);
+        let recorded = self.short_conv_over(node, conv, output, &state);
         self.states.insert(id, state);
         recorded
     }
@@ -325,6 +335,7 @@ impl<'a> Capture<'a> {
     pub(super) fn checkpoint_short_conv(
         &self,
         node: &TensorNode,
+        conv: &ShortConvArgs,
         output: &SlotMemory,
         state: &[StateTensor],
         snapshot: &[StateTensor],
@@ -339,26 +350,20 @@ impl<'a> Capture<'a> {
                 .copy(self.scope, buffer(copy)?, buffer(history)?)
                 .map_err(error)?;
         }
-        self.short_conv_over(node, output, state)
+        self.short_conv_over(node, conv, output, state)
     }
 
     fn short_conv_over(
         &self,
         node: &TensorNode,
+        conv: &ShortConvArgs,
         output: &SlotMemory,
         state: &[StateTensor],
     ) -> Result<()> {
-        let TensorOp::ShortConv {
-            channels,
-            dynamic_heads,
-            ..
-        } = node.op
-        else {
-            return Err(error("expected a short convolution"));
-        };
         let [h0, h1, h2] = state else {
             return Err(error("short convolution state layout"));
         };
+        let dynamic_heads = (conv.heads != 0).then_some(conv.heads as usize);
         let taps = dynamic_heads
             .map(|heads| Ok::<_, Error>((self.input_buffer(node.inputs[2])?, heads)))
             .transpose()?;
@@ -369,7 +374,10 @@ impl<'a> Capture<'a> {
             weight: self.input_buffer(node.inputs[1])?,
             taps,
         };
-        let convolution = ShortConv { operands, channels };
+        let convolution = ShortConv {
+            operands,
+            channels: conv.channels as usize,
+        };
         self.block_residual()
             .short_conv(self.scope, &[convolution], self.positions()?)
             .map_err(error)

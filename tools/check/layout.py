@@ -131,8 +131,8 @@ QUOTE_PRODUCTS = 20
 # Operators with one shared view, and how often other modules match their nodes themselves: mostly
 # code that dispatches on the operator to record it, which is fine. Only lower the counts.
 NODE_VIEWS = {
-    "Linear": ("resident/weights/projection.rs", 23),
-    "Attention": ("resident/dense_attention.rs", 19),
+    "Linear": ("resident/weights/projection.rs", 19),
+    "Attention": ("resident/dense_attention.rs", 6),
 }
 # Graph-level lowering decisions live exclusively in `resident/lowered`: capture loops and
 # dispatch audit read `LoweredGraph` instead of calling operator-family lowerers, `dispatch32`,

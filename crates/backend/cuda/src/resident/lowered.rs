@@ -11,6 +11,7 @@ mod nodes;
 #[cfg(test)]
 mod tests;
 
+use crate::constants::KV_BLOCK_TOKENS;
 use crate::resident::arena::ArenaLayout;
 use crate::resident::attention_lowering::{LanesBacking, Lowering as AttentionLowering};
 use crate::resident::capture::{CaptureMode, FusedRunKind, RunState, quant_blocks_fused_run};
@@ -27,12 +28,13 @@ use fused::{
 use infer_core::{Result, TensorId};
 use infer_ir::kernel_catalog::{CellProvenance, CellTarget, KernelCatalog};
 use infer_ir::{DataflowGraph, FusedRun, TensorNode, TensorOp};
+use infer_kernel_api::abi::{NodeArgs, PageGeometry};
 use mlp::{PureMlpMerging, PureMlpPlan};
 use nodes::{
     lower_flat_node, lower_linear_kind, lower_prompt_node, lower_ragged_node,
     lower_self_draft_node, lower_slot_node, lower_slot_verify_node, lower_verify_pair_node,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Leading nodes checked for quantized-activation roles on a prompt routed-expert run.
 const ROUTED_RUN_ROLES: usize = 2;
@@ -42,6 +44,7 @@ const ROUTED_RUN_ROLES: usize = 2;
 pub(in crate::resident) struct LoweredGraph {
     nodes: Box<[NodePlan]>,
     cells: Box<[Option<CellProvenance>]>,
+    args: Box<[Option<NodeArgs>]>,
     lanes: usize,
     is_prompt: bool,
 }
@@ -83,9 +86,11 @@ impl LoweredGraph {
         let (nodes, lanes, is_prompt) = lower_mode(graph, model, prepared, mode)?;
         let nodes = nodes.into_boxed_slice();
         let cells = resolve_graph_cells(graph, &nodes, model, prepared, mode, catalog, target);
+        let args = lower_node_args(graph);
         Ok(Self {
             nodes,
             cells,
+            args,
             lanes,
             is_prompt,
         })
@@ -115,6 +120,18 @@ impl LoweredGraph {
     #[must_use]
     pub(in crate::resident) fn cells(&self) -> &[Option<CellProvenance>] {
         &self.cells
+    }
+
+    /// Pre-lowered kernel ABI scalar/shape arguments for node `index`, if available.
+    #[must_use]
+    pub(in crate::resident) fn args(&self, index: usize) -> Option<&NodeArgs> {
+        self.args.get(index).and_then(Option::as_ref)
+    }
+
+    /// Pre-lowered kernel ABI scalar/shape arguments for every node in graph order.
+    #[must_use]
+    pub(in crate::resident) fn all_args(&self) -> &[Option<NodeArgs>] {
+        &self.args
     }
 
     /// Pure projection lowering for a linear node at `index`, derived from this lowered graph's
@@ -487,6 +504,23 @@ pub(in crate::resident) enum LoweringMode {
         include_logits: bool,
         lora_targets: BTreeSet<TensorId>,
     },
+}
+
+pub(in crate::resident) fn lower_node_args(graph: &DataflowGraph) -> Box<[Option<NodeArgs>]> {
+    let specs: BTreeMap<_, _> = graph
+        .tensors
+        .iter()
+        .map(|spec| (spec.id, spec.clone()))
+        .collect();
+    let pages = PageGeometry {
+        page_tokens: KV_BLOCK_TOKENS,
+        pool_pages: 0,
+    };
+    graph
+        .nodes
+        .iter()
+        .map(|node| NodeArgs::lower_unencoded(node, &specs, pages).ok())
+        .collect()
 }
 
 fn lower_mode(

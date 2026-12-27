@@ -11,7 +11,8 @@ use infer_core::Result;
 use infer_cuda_kernels::contract::{
     ConvBf16Buffers, ConvBuffers, DeltaBf16Buffers, DeltaBuffers, DeltaStepPlan,
 };
-use infer_ir::{TensorNode, TensorOp};
+use infer_ir::TensorNode;
+use infer_kernel_api::abi::NodeArgs;
 #[cfg(test)]
 use std::cell::Cell;
 
@@ -21,6 +22,7 @@ impl Capture<'_> {
     pub(in crate::resident) fn record_row_checkpoint(
         &self,
         node: &TensorNode,
+        args: &NodeArgs,
         lane: usize,
         snapshot: &[StateTensor],
     ) -> Result<()> {
@@ -33,7 +35,7 @@ impl Capture<'_> {
         };
         let index = self.arena.slot(output_id).map_err(error)?;
         let row = self.arena.row_memory(index, lane).map_err(error)?;
-        self.checkpoint_state(node, &row, snapshot)
+        self.checkpoint_state(node, args, &row, snapshot)
     }
 
     /// Flat verification lanes own their activation slots; record into them the same state
@@ -41,6 +43,7 @@ impl Capture<'_> {
     pub(in crate::resident) fn record_flat_checkpoint(
         &self,
         node: &TensorNode,
+        args: &NodeArgs,
         snapshot: &[StateTensor],
     ) -> Result<()> {
         let (true, Some(&[output_id]), Some(&[_])) = (
@@ -52,12 +55,13 @@ impl Capture<'_> {
         };
         let index = self.arena.slot(output_id).map_err(error)?;
         let output = self.arena.memory(index).map_err(error)?;
-        self.checkpoint_state(node, &output, snapshot)
+        self.checkpoint_state(node, args, &output, snapshot)
     }
 
     fn checkpoint_state(
         &self,
         node: &TensorNode,
+        args: &NodeArgs,
         output: &SlotMemory,
         snapshot: &[StateTensor],
     ) -> Result<()> {
@@ -66,28 +70,28 @@ impl Capture<'_> {
             .states
             .get(&id)
             .ok_or_else(|| error("missing checkpoint state allocation"))?;
-        match node.op {
-            TensorOp::Conv {
-                channels,
-                kernel: CONV_KERNEL_SIZE,
-            } => self.checkpoint_conv(node, output, state, snapshot, channels),
-            TensorOp::Delta {
-                key_heads,
-                value_heads,
-                key_dim,
-                value_dim,
-                value_order,
-            } => self.checkpoint_delta(
+        match args {
+            NodeArgs::Conv(conv) if conv.taps as usize == CONV_KERNEL_SIZE => {
+                self.checkpoint_conv(node, output, state, snapshot, conv.channels as usize)
+            }
+            NodeArgs::Delta(delta) => self.checkpoint_delta(
                 node,
                 output,
                 state,
                 snapshot,
-                (key_heads, value_heads, key_dim, value_dim),
-                value_order.key_run(key_heads, value_heads),
+                (
+                    delta.key_heads as usize,
+                    delta.value_heads as usize,
+                    delta.key_dim as usize,
+                    delta.value_dim as usize,
+                ),
+                delta.key_run as usize,
             ),
-            TensorOp::ShortConv { .. } => self.checkpoint_short_conv(node, output, state, snapshot),
-            TensorOp::DilatedConv { .. } => {
-                self.checkpoint_dilated_conv(node, output, state, snapshot)
+            NodeArgs::ShortConv(conv) => {
+                self.checkpoint_short_conv(node, conv, output, state, snapshot)
+            }
+            NodeArgs::DilatedConv(conv) => {
+                self.checkpoint_dilated_conv(node, conv, output, state, snapshot)
             }
             _ => Err(error("unsupported checkpoint state operation")),
         }

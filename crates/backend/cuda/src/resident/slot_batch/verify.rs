@@ -50,7 +50,7 @@ use crate::resident::{ActivationArena, ProgramWeights};
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{LMHEAD_MAX_BATCH_ROWS, Recording};
 use infer_ir::{DataflowGraph, StateKind, TensorNode, TensorOp, TensorStorage};
-use infer_kernel_api::abi::SampleRow;
+use infer_kernel_api::abi::{NodeArgs, SampleRow};
 use infer_speculation::LaneDecision;
 use std::collections::BTreeSet;
 use std::slice::from_ref;
@@ -571,7 +571,7 @@ impl BatchBuilder<'_> {
     fn record_verify_row_lanes(
         &mut self,
         scope: &Recording<'_>,
-        node: &TensorNode,
+        (node, args): (&TensorNode, &NodeArgs),
         arena: &mut ActivationArena,
         (lane_states, lane_fp8): (&mut [States], &mut [NarrowCaches]),
         (verify, metadata, checkpoints): (usize, &[Allocation<i32>], &mut [Vec<States>]),
@@ -605,9 +605,9 @@ impl BatchBuilder<'_> {
                     .and_then(|per_slot| per_slot.get_mut(position))
                     .and_then(|snapshot| snapshot.get_mut(id))
             {
-                capture.record_row_checkpoint(node, lane, snapshot)?;
+                capture.record_row_checkpoint(node, args, lane, snapshot)?;
             } else {
-                capture.record_row(node, lane)?;
+                capture.record_row(node, args, lane)?;
             }
         }
         Ok(())
@@ -616,7 +616,7 @@ impl BatchBuilder<'_> {
     fn emit_verify_attention(
         &mut self,
         scope: &Recording<'_>,
-        (node, plan): (&TensorNode, AttentionPlan),
+        (node, args, plan): (&TensorNode, &NodeArgs, AttentionPlan),
         arena: &mut ActivationArena,
         (lane_states, lane_fp8): (&mut [States], &mut [NarrowCaches]),
         (verify, metadata, batch, checkpoints): (
@@ -674,7 +674,7 @@ impl BatchBuilder<'_> {
             }
             AttentionPlan::PerLane(kind) => self.record_verify_row_lanes(
                 scope,
-                node,
+                (node, args),
                 arena,
                 (lane_states, lane_fp8),
                 (verify, metadata, checkpoints),
@@ -727,7 +727,7 @@ impl BatchBuilder<'_> {
                 let graph = self.graph;
                 let covered = self
                     .batch_capture(scope, arena, &metadata[0], &mut None, mode)?
-                    .record_fused_run(graph, index, kind, RunState::External)?;
+                    .record_fused_run(graph, index, walk.all_args(), kind, RunState::External)?;
                 if covered != expected {
                     return Err(device_error("lowered slot verify fused run span mismatch"));
                 }
@@ -748,13 +748,16 @@ impl BatchBuilder<'_> {
                     arithmetic_rows,
                 )
             }
-            NodePlan::Attention(attn_plan) => self.emit_verify_attention(
-                scope,
-                (node, attn_plan),
-                arena,
-                (lane_states, lane_fp8),
-                (verify, metadata, batch, checkpoints),
-            ),
+            NodePlan::Attention(attn_plan) => {
+                let args = walk.args(index)?;
+                self.emit_verify_attention(
+                    scope,
+                    (node, args, attn_plan),
+                    arena,
+                    (lane_states, lane_fp8),
+                    (verify, metadata, batch, checkpoints),
+                )
+            }
             NodePlan::Recurrent(RecurrentPlan::SlotVerify(kind)) => self
                 .emit_slot_verify_recurrent(
                     scope,
@@ -765,23 +768,27 @@ impl BatchBuilder<'_> {
                     (hardware, batch),
                 ),
             NodePlan::Batched => {
-                if matches!(node.op, TensorOp::Rope { .. }) {
-                    if !rope::record(scope, node, arena, self.weights, batch.metadata)? {
+                let args = walk.args(index)?;
+                if let NodeArgs::Rope(rope) = args {
+                    if !rope::record(scope, node, rope, arena, self.weights, batch.metadata)? {
                         return Err(device_error("lowered slot verify rope declined"));
                     }
                     return Ok(());
                 }
                 self.batch_capture(scope, arena, &metadata[0], &mut None, mode)?
-                    .record(node)
+                    .record(node, args)
             }
-            NodePlan::PerLane => self.record_verify_row_lanes(
-                scope,
-                node,
-                arena,
-                (lane_states, lane_fp8),
-                (verify, metadata, checkpoints),
-                None,
-            ),
+            NodePlan::PerLane => {
+                let args = walk.args(index)?;
+                self.record_verify_row_lanes(
+                    scope,
+                    (node, args),
+                    arena,
+                    (lane_states, lane_fp8),
+                    (verify, metadata, checkpoints),
+                    None,
+                )
+            }
             NodePlan::Projection(_) | NodePlan::Recurrent(_) => {
                 Err(device_error("unexpected slot verify node plan"))
             }

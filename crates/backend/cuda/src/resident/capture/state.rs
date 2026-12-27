@@ -10,7 +10,8 @@ use infer_cuda_kernels::contract::{
     Bf16, Buffer, ConvBf16Buffers, ConvBuffers, ConvKernel, DeltaBf16Buffers, DeltaBuffers,
     DeltaStepPlan, FloatBuffer,
 };
-use infer_ir::{TensorNode, TensorOp};
+use infer_ir::TensorNode;
+use infer_kernel_api::abi::NodeArgs;
 #[cfg(test)]
 use std::env::{var, var_os};
 
@@ -101,6 +102,7 @@ impl Capture<'_> {
     pub(in crate::resident) fn record_recurrent_lowering(
         &mut self,
         node: &TensorNode,
+        args: &NodeArgs,
         lowering: Lowering,
     ) -> Result<()> {
         let output_id = *node
@@ -113,12 +115,14 @@ impl Capture<'_> {
             .states
             .first()
             .ok_or_else(|| error("missing state binding"))?;
-        match node.op {
-            TensorOp::ShortConv { .. } => return self.record_short_conv(node, &output, id),
-            TensorOp::DilatedConv { .. } => return self.record_dilated_conv(node, &output, id),
+        match args {
+            NodeArgs::ShortConv(conv) => return self.record_short_conv(node, conv, &output, id),
+            NodeArgs::DilatedConv(conv) => {
+                return self.record_dilated_conv(node, conv, &output, id);
+            }
             _ => {}
         }
-        let recurrence = Recurrence::of(&node.op)?
+        let recurrence = Recurrence::from_args(args)?
             .ok_or_else(|| error("unsupported resident state operation"))?;
         match (lowering, recurrence) {
             (Lowering::Lanes, Recurrence::Conv { channels }) => {
@@ -132,17 +136,22 @@ impl Capture<'_> {
         }
     }
 
-    pub fn record_state(&mut self, node: &TensorNode, output: &SlotMemory) -> Result<()> {
+    pub fn record_state(
+        &mut self,
+        node: &TensorNode,
+        args: &NodeArgs,
+        output: &SlotMemory,
+    ) -> Result<()> {
         let id = *node
             .states
             .first()
             .ok_or_else(|| error("missing state binding"))?;
-        match node.op {
-            TensorOp::ShortConv { .. } => return self.record_short_conv(node, output, id),
-            TensorOp::DilatedConv { .. } => return self.record_dilated_conv(node, output, id),
+        match args {
+            NodeArgs::ShortConv(conv) => return self.record_short_conv(node, conv, output, id),
+            NodeArgs::DilatedConv(conv) => return self.record_dilated_conv(node, conv, output, id),
             _ => {}
         }
-        if let Some(recurrence) = Recurrence::of(&node.op)? {
+        if let Some(recurrence) = Recurrence::from_args(args)? {
             return self.record_step(node, output, id, recurrence);
         }
         Err(error("unsupported resident state operation"))

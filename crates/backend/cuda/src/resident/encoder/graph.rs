@@ -12,7 +12,8 @@ use infer_cuda_kernels::contract::{
     Bf16, Buffer, ENCODER_ATTN_BR, EncoderAttentionBuffers, EncoderAttentionChoice,
     EncoderAttentionSpec,
 };
-use infer_ir::{DataflowGraph, TensorNode, TensorOp, TensorSpec, TensorStorage};
+use infer_ir::{DataflowGraph, TensorNode, TensorSpec, TensorStorage};
+use infer_kernel_api::abi::{BinaryFunction, NodeArgs, PageGeometry, UnaryFunction};
 use std::collections::BTreeMap;
 
 /// Sequence boundary, tile sequence and tile index lists of one packed batch.
@@ -39,6 +40,7 @@ pub struct VisionRopeBuffers<'a> {
 /// Immutable encoder graph with its resident BF16 weights.
 pub struct EncoderGraph {
     graph: DataflowGraph,
+    node_args: Box<[NodeArgs]>,
     weights: BTreeMap<TensorId, Allocation<bf16>>,
     /// Elements per row of every activation.
     widths: BTreeMap<TensorId, usize>,
@@ -113,32 +115,24 @@ fn elements(spec: &TensorSpec) -> Result<usize> {
 }
 
 /// Reject any node the program cannot execute, at load rather than at the first request.
-fn check(node: &TensorNode) -> Result<()> {
-    let supported = match &node.op {
-        TensorOp::Linear
-        | TensorOp::Bias
-        | TensorOp::LayerNorm { .. }
-        | TensorOp::GeluErf
-        | TensorOp::GeluTanh
-        | TensorOp::Silu
-        | TensorOp::Add => true,
-        TensorOp::Split { widths, heads } => {
-            *heads == 1 && widths.len() == QKV_SPLITS && widths.iter().all(|&w| w == widths[0])
+fn check_args(node: &TensorNode, args: &NodeArgs) -> Result<()> {
+    let supported = match args {
+        NodeArgs::Linear(_) | NodeArgs::Bias(_) | NodeArgs::LayerNorm(_) => true,
+        NodeArgs::Unary(unary) => {
+            unary.function == UnaryFunction::GeluErf.code()
+                || unary.function == UnaryFunction::GeluTanh.code()
+                || unary.function == UnaryFunction::Silu.code()
         }
-        TensorOp::Attention {
-            bidirectional,
-            bias,
-            sinks,
-            sparse,
-            head_dim,
-            ..
-        } => {
-            *bidirectional
-                && bias.is_none()
-                && !sinks
-                && sparse.is_none()
-                && padded_head_dim(*head_dim).is_some()
+        NodeArgs::Binary(binary) => binary.function == BinaryFunction::Add.code(),
+        NodeArgs::Split(parts) => {
+            parts.len() == QKV_SPLITS
+                && parts.iter().all(|part| {
+                    part.part_width > 0
+                        && part.width == part.part_width
+                        && part.part_width == parts[0].part_width
+                })
         }
+        NodeArgs::BidirectionalAttention(attn) => padded_head_dim(attn.head_dim as usize).is_some(),
         _ => false,
     };
     supported.ok_or_else(|| {
@@ -158,23 +152,20 @@ pub const fn padded_head_dim(head_dim: usize) -> Option<usize> {
     }
 }
 
-fn max_padded_attn_width(graph: &DataflowGraph) -> Result<usize> {
+fn max_padded_attn_width(node_args: &[NodeArgs]) -> Result<usize> {
     let mut worst = 0usize;
-    for node in &graph.nodes {
-        if let TensorOp::Attention {
-            query_heads,
-            kv_heads,
-            head_dim,
-            ..
-        } = &node.op
-            && let Some(dst_dim) = padded_head_dim(*head_dim)
-            && dst_dim != *head_dim
-        {
-            let heads = (*query_heads).max(*kv_heads);
-            let width = heads
-                .checked_mul(dst_dim)
-                .ok_or_else(|| Error::invalid("encoder padded attention width overflow"))?;
-            worst = worst.max(width);
+    for args in node_args {
+        if let NodeArgs::BidirectionalAttention(attn) = args {
+            let head_dim = attn.head_dim as usize;
+            if let Some(dst_dim) = padded_head_dim(head_dim)
+                && dst_dim != head_dim
+            {
+                let heads = (attn.query_heads as usize).max(attn.kv_heads as usize);
+                let width = heads
+                    .checked_mul(dst_dim)
+                    .ok_or_else(|| Error::invalid("encoder padded attention width overflow"))?;
+                worst = worst.max(width);
+            }
         }
     }
     Ok(worst)
@@ -193,7 +184,24 @@ impl EncoderGraph {
     ) -> Result<Self> {
         let mut graph = graph.clone();
         graph.plan_lifetimes()?;
-        graph.nodes.iter().try_for_each(check)?;
+        let specs: BTreeMap<_, _> = graph
+            .tensors
+            .iter()
+            .map(|spec| (spec.id, spec.clone()))
+            .collect();
+        let pages = PageGeometry {
+            page_tokens: 0,
+            pool_pages: 0,
+        };
+        let node_args: Box<[NodeArgs]> = graph
+            .nodes
+            .iter()
+            .map(|node| {
+                let args = NodeArgs::lower_unencoded(node, &specs, pages)?;
+                check_args(node, &args)?;
+                Ok(args)
+            })
+            .collect::<Result<_>>()?;
         let output = graph
             .hidden
             .ok_or_else(|| Error::invalid("encoder graph has no output"))?;
@@ -236,9 +244,10 @@ impl EncoderGraph {
             slot_widths[lifetime.slot] = slot_widths[lifetime.slot].max(width);
             slots.insert(lifetime.tensor, lifetime.slot);
         }
-        let padded_attn_width = max_padded_attn_width(&graph)?;
+        let padded_attn_width = max_padded_attn_width(&node_args)?;
         Ok(Self {
             graph,
+            node_args,
             weights,
             widths,
             slots,
@@ -424,8 +433,8 @@ impl EncoderGraph {
             .as_ref()
             .ok_or_else(|| Error::invariant("encoder packing uploaded"))?;
         let mut captured: Vec<Option<Allocation<bf16>>> = vec![None; taps.len()];
-        for node in &self.graph.nodes {
-            self.execute(device, ws, packed, node, rows, rope)?;
+        for (node, args) in self.graph.nodes.iter().zip(self.node_args.iter()) {
+            self.execute(device, ws, packed, (node, args), rows, rope)?;
             for (slot_idx, &tap_id) in taps.iter().enumerate() {
                 if node.outputs.contains(&tap_id) {
                     let src = self.rows(ws, tap_id, rows)?;
@@ -452,14 +461,18 @@ impl EncoderGraph {
         device: &CudaDevice,
         ws: &EncoderGraphWorkspace,
         packed: &DevicePacking,
-        node: &TensorNode,
+        (node, args): (&TensorNode, &NodeArgs),
         rows: usize,
         rope: Option<VisionRopeBuffers<'_>>,
     ) -> Result<()> {
         let kernels = device.kernels();
         let stream = device.tile().stream_id();
-        if let TensorOp::Split { widths, heads: 1 } = &node.op {
-            return self.execute_split(device, ws, node, widths, rows, rope);
+        if let NodeArgs::Split(parts) = args {
+            let hidden = parts
+                .first()
+                .ok_or_else(|| Error::invariant("encoder split passed the load check"))?
+                .part_width as usize;
+            return self.execute_split(device, ws, node, hidden, rows, rope);
         }
         let [out] = node.outputs.as_slice() else {
             return Err(Error::invalid("encoder operators have one output"));
@@ -467,8 +480,8 @@ impl EncoderGraph {
         let width = self.width(*out)?;
         let out = self.rows(ws, *out, rows)?;
         let data = |index: usize| self.rows(ws, node.inputs[index], rows);
-        match &node.op {
-            TensorOp::Linear => {
+        match args {
+            NodeArgs::Linear(_) => {
                 let input = self.width(node.inputs[0])?;
                 gemm_bf16_out(
                     device,
@@ -478,51 +491,49 @@ impl EncoderGraph {
                     out,
                 )?;
             }
-            TensorOp::Bias => kernels.encoder.bias_add(
+            NodeArgs::Bias(_) => kernels.encoder.bias_add(
                 stream,
                 (out, data(0)?),
                 self.weight(node.inputs[1])?,
                 (rows, width),
             )?,
-            TensorOp::LayerNorm { epsilon } => kernels.encoder.layernorm_bias(
+            NodeArgs::LayerNorm(norm) => kernels.encoder.layernorm_bias(
                 stream,
                 (out, data(0)?),
                 (self.weight(node.inputs[1])?, self.weight(node.inputs[2])?),
                 (rows, width),
-                *epsilon,
+                norm.epsilon,
             )?,
-            TensorOp::GeluErf => {
+            NodeArgs::Unary(unary) if unary.function == UnaryFunction::GeluErf.code() => {
                 kernels
                     .encoder
                     .gelu_erf(stream, out, data(0)?, rows * width)?;
             }
-            TensorOp::GeluTanh => {
+            NodeArgs::Unary(unary) if unary.function == UnaryFunction::GeluTanh.code() => {
                 kernels
                     .encoder
                     .gelu_tanh(stream, out, data(0)?, rows * width)?;
             }
-            TensorOp::Silu => {
+            NodeArgs::Unary(unary) if unary.function == UnaryFunction::Silu.code() => {
                 kernels.encoder.silu(stream, out, data(0)?, rows * width)?;
             }
-            TensorOp::Add => {
+            NodeArgs::Binary(binary) if binary.function == BinaryFunction::Add.code() => {
                 kernels
                     .encoder
                     .add(stream, out, (data(0)?, data(1)?), rows * width)?;
             }
-            TensorOp::Attention {
-                query_heads,
-                kv_heads,
-                head_dim,
-                window,
-                scale,
-                ..
-            } => Self::execute_attention(
+            NodeArgs::BidirectionalAttention(attn) => Self::execute_attention(
                 device,
                 ws,
                 packed,
                 (out, data(0)?, data(1)?, data(2)?),
-                (*query_heads, *kv_heads, *head_dim, window.unwrap_or(0)),
-                scale.unwrap_or_else(|| attention_scale(*head_dim)),
+                (
+                    attn.query_heads as usize,
+                    attn.kv_heads as usize,
+                    attn.head_dim as usize,
+                    attn.window as usize,
+                ),
+                attn.scale,
                 rows,
             )?,
             _ => return Err(Error::invariant("encoder operator passed the load check")),
@@ -535,14 +546,13 @@ impl EncoderGraph {
         device: &CudaDevice,
         ws: &EncoderGraphWorkspace,
         node: &TensorNode,
-        widths: &[usize],
+        hidden: usize,
         rows: usize,
         rope: Option<VisionRopeBuffers<'_>>,
     ) -> Result<()> {
         let [q_id, k_id, v_id] = node.outputs.as_slice() else {
             return Err(Error::invalid("encoder QKV split requires 3 outputs"));
         };
-        let hidden = widths[0];
         let (heads, head_dim, rope_pair) = rope.map_or((1, hidden, None), |r| {
             (r.heads, r.head_dim, Some((r.cos, r.sin)))
         });
@@ -647,13 +657,4 @@ impl EncoderGraph {
             .encoder
             .unpad_heads(stream, out, out_pad, (rows, q_heads, head_dim, dst_dim))
     }
-}
-
-fn attention_scale(head_dim: usize) -> f32 {
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "head dimensions are small exact integers"
-    )]
-    let dim = head_dim as f32;
-    dim.sqrt().recip()
 }

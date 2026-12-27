@@ -7,6 +7,7 @@ use crate::constants::CONV_KERNEL_SIZE;
 use crate::device::device_error as error;
 use infer_core::Result;
 use infer_ir::TensorOp;
+use infer_kernel_api::abi::NodeArgs;
 
 /// Channels the prompt convolution loads at once; other widths record one step per row.
 const CONV_CHANNEL_WORD: usize = 4;
@@ -68,6 +69,36 @@ impl Recurrence {
                     key_dim,
                     value_dim,
                     key_run: value_order.key_run(key_heads, value_heads),
+                };
+                if !delta.supported() {
+                    return Err(error("resident delta dimensions"));
+                }
+                Ok(Some(Self::Delta(delta)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The recurrence `args` describes, or `None` for any other operation.
+    /// # Errors
+    /// A convolution width or delta geometry no resident kernel addresses.
+    pub(in crate::resident) fn from_args(args: &NodeArgs) -> Result<Option<Self>> {
+        match args {
+            NodeArgs::Conv(conv) => {
+                if conv.taps as usize != CONV_KERNEL_SIZE {
+                    return Err(error("resident convolution width"));
+                }
+                Ok(Some(Self::Conv {
+                    channels: conv.channels as usize,
+                }))
+            }
+            NodeArgs::Delta(delta) => {
+                let delta = Delta {
+                    key_heads: delta.key_heads as usize,
+                    value_heads: delta.value_heads as usize,
+                    key_dim: delta.key_dim as usize,
+                    value_dim: delta.value_dim as usize,
+                    key_run: delta.key_run as usize,
                 };
                 if !delta.supported() {
                     return Err(error("resident delta dimensions"));
