@@ -304,12 +304,13 @@ fn fp8_linear_graph() -> Result<(DataflowGraph, TensorId, TensorId, TensorId, Te
     Ok((graph, input, w1, w2, logits))
 }
 
-fn run_fp8_single(
+fn run_fp8_single_nodes(
     device: &CudaDevice,
     graph: &DataflowGraph,
     arena: &mut ActivationArena,
     weights: &ProgramWeights,
     logits: TensorId,
+    fused: bool,
 ) -> Result<Vec<f32>> {
     let mut states = States::new();
     let mut fp8_states = NarrowCaches::new();
@@ -336,10 +337,27 @@ fn run_fp8_single(
             fusion: &mut fusion,
             mode: CaptureMode::Flat,
         };
-        capture.record_program(graph, false, None)
+        if fused {
+            capture.record_program(graph, false, None)
+        } else {
+            for node in &graph.nodes {
+                capture.record(node)?;
+            }
+            Ok(())
+        }
     })?;
     block_on(device.tile().run(captured.launch()))?;
     device.read_buffer(arena.activation(logits)?)
+}
+
+fn run_fp8_single(
+    device: &CudaDevice,
+    graph: &DataflowGraph,
+    arena: &mut ActivationArena,
+    weights: &ProgramWeights,
+    logits: TensorId,
+) -> Result<Vec<f32>> {
+    run_fp8_single_nodes(device, graph, arena, weights, logits, true)
 }
 
 fn run_fp8_slots(
@@ -1430,18 +1448,7 @@ fn run_expert_streams(
             transfers.copy(arena.activation_bf16(input)?, narrow.bf16_buffer())
         }
     })?;
-    if fused {
-        return run_fp8_single(device, graph, &mut arena, &weights, logits);
-    }
-    // One node per graph has no neighbour to fuse with.
-    for node in &graph.nodes {
-        let single = DataflowGraph {
-            nodes: vec![node.clone()],
-            ..graph.clone()
-        };
-        run_fp8_single(device, &single, &mut arena, &weights, logits)?;
-    }
-    device.read_buffer(arena.activation(logits)?)
+    run_fp8_single_nodes(device, graph, &mut arena, &weights, logits, fused)
 }
 
 #[test]
