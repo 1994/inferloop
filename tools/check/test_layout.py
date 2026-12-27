@@ -416,7 +416,8 @@ class BackflowRatchetTests(unittest.TestCase):
         for text in (
             f"struct State<B> {fields}",
             f"struct State<F: Fn()> {fields}",
-            f"mod a {{\n    #[derive(Serialize)]\n    struct Saved {{\n    }}\nstruct State {fields}}}",
+            "mod a {\n    #[derive(Serialize)]\n    struct Saved {\n        id: u64,\n    }\n"
+            f"struct State {fields}}}",
         ):
             copy = self.tree({"crates/backend/x/src/state.rs": text})
             with (
