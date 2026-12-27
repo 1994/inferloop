@@ -10,6 +10,7 @@ pub(crate) mod launch_eligibility;
 mod metadata;
 mod pool_vendor;
 pub(crate) mod profile;
+mod prompt_nodes;
 pub(crate) mod prompt_scratch;
 mod recurrent_parameters;
 mod rope;
