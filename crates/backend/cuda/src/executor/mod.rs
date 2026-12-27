@@ -18,7 +18,7 @@ use crate::device::ColdPath;
 use crate::device::device_timer::DeviceTimer;
 use crate::device::step_clock::StepClock;
 use crate::kernel_source::runtime::Allocation;
-use infer_executor::SequenceRecord;
+use infer_executor::{BLOCK_DRAFT_BREAKEVEN_MILLIS, SequenceRecord, SpeculationSession};
 pub use owner::CudaBackend;
 mod pool;
 pub mod prefix;
@@ -46,7 +46,7 @@ use infer_ir::{
     ModelOutput, PrecisionPlan, Shared,
 };
 use infer_kernel_api::KernelRegistry;
-use infer_speculation::{AdaptiveSpeculation, StepTimingCalibrator, Timeline};
+use infer_speculation::StepTimingCalibrator;
 use std::collections::BTreeMap;
 use std::mem::{forget, replace, take};
 use std::sync::{Arc, Mutex};
@@ -154,12 +154,6 @@ struct Sequence {
     /// The prefix boundary the running prompt chunk passed, until its snapshot takes it.
     passed: Option<PassedBoundary>,
 }
-/// Default break-even accepted candidates per step (in milli-tokens) for a pooled block-draft
-/// draft (`(draft + verify) / decode - 1`, `0.60` tokens/step).
-const BLOCK_DRAFT_BREAKEVEN_MILLIS: u32 = 600;
-/// Default break-even accepted candidates per step (in milli-tokens) for an MTP head
-/// (`verify / decode - 1`, `0.40` tokens/step).
-const MTP_BREAKEVEN_MILLIS: u32 = 400;
 
 fn initial_memory_ledger(loaded: &LoadedModel) -> Result<memory_ledger::DeviceMemoryLedger> {
     let initial_used_bytes = loaded.total_device_bytes().saturating_sub(
@@ -183,8 +177,7 @@ pub(super) struct DraftState {
     stale: bool,
     /// Earliest token position guaranteed to be present in the ring without a pre-window skip.
     ring_start: usize,
-    timeline: Timeline,
-    adaptive: AdaptiveSpeculation,
+    session: SpeculationSession,
 }
 impl DraftState {
     fn new(cursor: drafter::DraftCursor) -> Self {
@@ -192,8 +185,7 @@ impl DraftState {
             cursor,
             stale: false,
             ring_start: 0,
-            timeline: Timeline::default(),
-            adaptive: AdaptiveSpeculation::from_breakeven_millis(BLOCK_DRAFT_BREAKEVEN_MILLIS),
+            session: SpeculationSession::with_breakeven(0, BLOCK_DRAFT_BREAKEVEN_MILLIS),
         }
     }
     /// Whether the ring contains every token of the sliding window ending at `covered`.
@@ -205,8 +197,7 @@ impl DraftState {
     /// Start a new timeline in the same ring.
     fn reset(&mut self) {
         self.cursor.context = 0;
-        self.timeline.reset();
-        self.adaptive.reset();
+        self.session.reset();
         self.stale = false;
         self.ring_start = 0;
     }
@@ -230,29 +221,20 @@ pub(super) struct SlotLease {
 /// Mutable draft state for MTP speculation on one resident sequence.
 pub(super) struct Speculation {
     program: DeviceProgram,
-    depth: usize,
-    timeline: Timeline,
-    adaptive: AdaptiveSpeculation,
-    /// Target hidden of the most recently consumed token; the draft fuses the token before it.
-    last_hidden: Vec<f32>,
+    session: SpeculationSession,
 }
 impl Speculation {
     pub(super) fn new(program: DeviceProgram, depth: usize) -> Self {
         Self {
             program,
-            depth,
-            timeline: Timeline::default(),
-            adaptive: AdaptiveSpeculation::from_breakeven_millis(MTP_BREAKEVEN_MILLIS),
-            last_hidden: Vec::new(),
+            session: SpeculationSession::new(depth),
         }
     }
     /// # Errors
     /// Rejects failed CUDA state resets.
     pub(super) fn reset(&mut self) -> Result<()> {
         self.program.reset()?;
-        self.timeline.reset();
-        self.adaptive.reset();
-        self.last_hidden.clear();
+        self.session.reset();
         Ok(())
     }
 }

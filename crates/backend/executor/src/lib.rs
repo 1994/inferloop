@@ -38,6 +38,7 @@ pub use kv::KvElement;
 pub use probes::ProbeRing;
 pub use readout::{
     COMPLETION_POOL_SIZE, GREEDY_WORDS, MAX_TICKET_TASKS, OutputPool, ReadoutTask, greedy_readout,
+    greedy_readout_for_record,
 };
 pub use record::{
     SavedRecord, SequenceRecord, check_ownership, check_saved_record, check_saved_tokens,
@@ -51,10 +52,12 @@ pub use replay::{
 };
 pub use sampling::{
     decode_sample_decisions, decode_sample_decisions_into, decode_sample_rows, device_sample_token,
-    draft_sample_rows, pack_sample_rows_into, verify_sample_rows, verify_target_decisions,
+    draft_sample_rows, greedy_argmax, pack_sample_rows_into, verify_sample_rows,
+    verify_target_decisions,
 };
 pub use sequence::{CachedPrefix, PendingPrefix, SequenceState};
 pub use speculation::{
-    SpeculationSession, committed_len_after_verify, draft_ingest_skip, draft_window_end,
-    unaccepted_tail,
+    BLOCK_DRAFT_BREAKEVEN_MILLIS, DEFAULT_BREAKEVEN_MILLIS, SpeculationSession, TargetRollback,
+    VerifyTransition, committed_len_after_verify, draft_ingest_skip, draft_window_end,
+    settle_verify, unaccepted_tail, verified_model_output,
 };

@@ -4,14 +4,18 @@
 //! per-sequence proposal gate, sampling timeline, adaptive cooldown controller, and commit
 //! settlement so every backend shares identical speculative semantics.
 use infer_core::{Error, Result};
-use infer_ir::{ExecutionInput, ExecutionTask};
+use infer_ir::{ExecutionInput, ExecutionTask, ModelOutput, Sampling};
 use infer_speculation::{
-    AdaptiveSpeculation, ProposalGate, TargetChoices, TargetDecisions, Timeline, Verdict, decide,
+    AdaptiveSpeculation, ProposalGate, SequenceSampler, TargetChoices, TargetDecisions, Timeline,
+    Verdict, decide,
 };
 
-/// Initial break-even threshold (in milli-candidates accepted per step) before runtime timing
-/// calibration updates it.
-const DEFAULT_BREAKEVEN_MILLIS: u32 = 400;
+/// Default break-even threshold (in milli-candidates accepted per step) for a single-layer draft
+/// head (`verify / decode - 1`, `0.40` tokens/step) before runtime timing calibration updates it.
+pub const DEFAULT_BREAKEVEN_MILLIS: u32 = 400;
+/// Default break-even threshold (in milli-candidates accepted per step) for a pooled block-draft
+/// model (`(draft + verify) / decode - 1`, `0.60` tokens/step).
+pub const BLOCK_DRAFT_BREAKEVEN_MILLIS: u32 = 600;
 
 /// Per-sequence state for speculative draft proposal and target verification.
 pub struct SpeculationSession {
@@ -85,10 +89,25 @@ impl SpeculationSession {
         &self.adaptive
     }
 
-    /// Clear timeline anchors, adaptive history, draft cursor, and retained hidden state.
-    pub fn reset(&mut self) {
+    /// Whether the adaptive controller permits proposing candidates on this step.
+    pub const fn should_propose(&mut self) -> bool {
+        self.adaptive.should_propose()
+    }
+
+    /// Update the adaptive break-even acceptance threshold from measured device step timings.
+    pub fn set_breakeven(&mut self, breakeven_accepted: f64) {
+        self.adaptive.set_breakeven(breakeven_accepted);
+    }
+
+    /// Clear timeline anchors and adaptive cooldown history while keeping cursor and hidden state.
+    pub fn reset_tracking(&mut self) {
         self.timeline.reset();
         self.adaptive.reset();
+    }
+
+    /// Clear timeline anchors, adaptive history, draft cursor, and retained hidden state.
+    pub fn reset(&mut self) {
+        self.reset_tracking();
         self.draft_position = 0;
         self.last_hidden.clear();
     }
@@ -96,6 +115,48 @@ impl SpeculationSession {
     /// Anchor the generated-token split at `position` unless already anchored.
     pub fn anchor(&mut self, position: usize) -> usize {
         self.timeline.anchor(position)
+    }
+
+    /// Borrow a deterministic sequence sampler and the retained target hidden state together.
+    ///
+    /// # Errors
+    /// Propagates timeline validation errors when the anchor lies past `committed_history`.
+    pub fn sampler_with_hidden<'a>(
+        &'a mut self,
+        sampling: &'a Sampling,
+        request: u64,
+        committed_history: &'a [u32],
+    ) -> Result<(SequenceSampler<'a>, &'a [f32])> {
+        let sampler = self
+            .timeline
+            .sampler(sampling, request, committed_history)?;
+        Ok((sampler, self.last_hidden.as_slice()))
+    }
+
+    /// Decide how many draft candidates to propose for a fixed-lane verification pool.
+    ///
+    /// Anchors the sampling timeline at `position` and consults adaptive cooldown before applying
+    /// [`ProposalGate`] over `lanes` verification lanes.
+    pub fn draft_candidates_for_lanes(
+        &mut self,
+        task: &ExecutionTask,
+        position: usize,
+        capacity: usize,
+        lanes: usize,
+        aligned: bool,
+    ) -> usize {
+        self.timeline.anchor(position);
+        if !self.adaptive.should_propose() {
+            return 0;
+        }
+        ProposalGate {
+            depth: self.depth,
+            lanes,
+            position,
+            capacity,
+            aligned,
+        }
+        .candidates(task.sampling.as_ref())
     }
 
     /// Decide how many draft candidates to propose for `task` on this decode step.
@@ -202,6 +263,131 @@ pub const fn unaccepted_tail(chain_len: usize, accepted: usize) -> usize {
 #[must_use]
 pub const fn committed_len_after_verify(start_pos: usize, accepted: usize) -> usize {
     start_pos.saturating_add(1).saturating_add(accepted)
+}
+
+/// Logical sequence transition produced by settling one speculative verification step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifyTransition {
+    /// Committed length before verifying the submitted token.
+    pub start_position: usize,
+    /// Draft candidates proposed after the submitted token.
+    pub proposed: usize,
+    /// Draft candidates accepted by target verification.
+    pub accepted: usize,
+    /// Verify lane holding the distribution and hidden state for the next token.
+    pub next_lane: usize,
+    /// Newly committed tokens in this step (`1 + accepted`).
+    pub committed_tokens: usize,
+    /// Committed sequence length after this step (`start_position + 1 + accepted`).
+    pub committed_len: usize,
+    /// Unaccepted candidate lanes whose speculative state must roll back.
+    pub rollback_lanes: usize,
+}
+
+/// Target-state rollback plan after settling one verification step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetRollback {
+    /// Truncate positional KV state directly to `committed_len` with no recurrent replay.
+    TruncateKv { committed_len: usize },
+    /// Truncate KV to `start_position`, restore the pre-verify recurrent snapshot, and replay
+    /// `committed_tokens` accepted tokens (`chain[..committed_tokens]`).
+    ReplayAccepted {
+        start_position: usize,
+        committed_len: usize,
+        committed_tokens: usize,
+    },
+}
+
+impl VerifyTransition {
+    /// Derive the logical transition from verifying `chain_len` lanes starting at `start_position`
+    /// with target `verdict`.
+    #[must_use]
+    pub const fn from_verdict(start_position: usize, chain_len: usize, verdict: &Verdict) -> Self {
+        let accepted = verdict.accepted.len();
+        Self {
+            start_position,
+            proposed: chain_len.saturating_sub(1),
+            accepted,
+            next_lane: verdict.next_lane(),
+            committed_tokens: 1usize.saturating_add(accepted),
+            committed_len: committed_len_after_verify(start_position, accepted),
+            rollback_lanes: unaccepted_tail(chain_len, accepted),
+        }
+    }
+
+    /// Choose whether target state truncates KV directly or restores a pre-verify recurrent
+    /// snapshot and replays the accepted prefix.
+    #[must_use]
+    pub const fn target_rollback(self, has_recurrent_state: bool) -> TargetRollback {
+        if self.rollback_lanes > 0 && has_recurrent_state {
+            TargetRollback::ReplayAccepted {
+                start_position: self.start_position,
+                committed_len: self.committed_len,
+                committed_tokens: self.committed_tokens,
+            }
+        } else {
+            TargetRollback::TruncateKv {
+                committed_len: self.committed_len,
+            }
+        }
+    }
+}
+
+/// Settle one sequence's verification step with an optional [`SpeculationSession`].
+///
+/// Returns both the target [`Verdict`] and its derived [`VerifyTransition`]. When `session` is
+/// `Some`, its sampling timeline and adaptive acceptance tracker are updated; when `None`, only
+/// the submitted token commits.
+///
+/// # Errors
+/// Propagates validation or timeline errors from [`infer_speculation::decide`].
+pub fn settle_verify<'a>(
+    session: Option<&mut SpeculationSession>,
+    task: &ExecutionTask,
+    committed_history: &mut Vec<u32>,
+    chain: &'a [u32],
+    decided: TargetDecisions<'a>,
+    logits: impl Fn(usize) -> &'a [f32],
+) -> Result<(Verdict, VerifyTransition)> {
+    let start_position = committed_history.len();
+    let verdict = match session {
+        Some(session) => session.settle(task, committed_history, chain, decided, logits)?,
+        None => decide(
+            task,
+            committed_history,
+            None,
+            TargetChoices {
+                chain,
+                decided,
+                logits,
+            },
+        )?,
+    };
+    let transition = VerifyTransition::from_verdict(start_position, chain.len(), &verdict);
+    Ok((verdict, transition))
+}
+
+/// Assemble the [`ModelOutput`] for a settled verification step.
+///
+/// Reads `fallback_logits` for `verdict.next_lane()` only when `verdict.next_token` is `None`.
+#[must_use]
+pub fn verified_model_output(
+    verdict: Verdict,
+    fallback_logits: impl FnOnce(usize) -> Vec<f32>,
+) -> ModelOutput {
+    let next_lane = verdict.next_lane();
+    let logits = if verdict.next_token.is_some() {
+        Vec::new()
+    } else {
+        fallback_logits(next_lane)
+    };
+    ModelOutput {
+        next_token: verdict.next_token,
+        logits,
+        hidden: Vec::new(),
+        tokens: verdict.accepted,
+        audio_pcm24k: Vec::new(),
+    }
 }
 
 /// Number of leading rows in a prompt chunk at `[position..position + count)` that sit before a

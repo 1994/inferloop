@@ -2,6 +2,7 @@
 use super::arena::StateArena;
 use super::io::IdleBufferIo;
 use super::probes::ProbeRing;
+use super::record::SequenceRecord;
 use super::sequence::SequenceState;
 use infer_core::{Error, RequestId, Result, StateId, StepId};
 use infer_gpu_api::Device;
@@ -31,13 +32,19 @@ pub struct ReadoutTask {
 
 /// Whether `task` takes its plain-greedy token from the device instead of reading logits back.
 #[must_use]
+pub fn greedy_readout_for_record(task: &ExecutionTask, record: &SequenceRecord) -> bool {
+    task.plain_greedy
+        && task.tokens.readout() == OutputReadout::Logits
+        && record.readout == OutputReadout::Logits
+}
+
+/// Whether `task` takes its plain-greedy token from the device instead of reading logits back.
+#[must_use]
 pub fn greedy_readout<B: infer_gpu_api::DeviceBuffer>(
     task: &ExecutionTask,
     sequence: &SequenceState<B>,
 ) -> bool {
-    task.plain_greedy
-        && task.tokens.readout() == OutputReadout::Logits
-        && sequence.record.readout == OutputReadout::Logits
+    greedy_readout_for_record(task, &sequence.record)
 }
 
 /// Reusable per-step output vectors and per-sequence readback spares.

@@ -146,7 +146,7 @@ fn stage_initial_rows(
                 .as_ref()
                 .ok_or_else(|| Error::invariant("draft program"))?;
             host_lanes.push((slot, chains[i][0], position, position - 1));
-            host_hidden.push(spec.last_hidden.as_slice());
+            host_hidden.push(spec.session.last_hidden());
         }
     }
     if !host_lanes.is_empty() {
@@ -188,7 +188,7 @@ fn bind(
             .speculation
             .as_mut()
             .ok_or_else(|| Error::invariant("draft program"))?;
-        spec.timeline.anchor(position);
+        spec.session.anchor(position);
         pool.bind(
             slot,
             spec.program.states(),
@@ -197,7 +197,7 @@ fn bind(
             device,
         )?;
         chains.push(vec![token]);
-        let paused = !spec.adaptive.should_propose();
+        let paused = !spec.session.should_propose();
         let base = gate(state, width).map_or(0, |gate| gate.candidates(task.sampling.as_ref()));
         proposals.push(SharedProposal {
             candidates: base,
@@ -238,13 +238,8 @@ fn host_pick(
         .speculation
         .as_mut()
         .ok_or_else(|| Error::invariant("draft sampling program"))?;
-    let sampling = task
-        .sampling
-        .as_ref()
-        .ok_or_else(|| Error::invariant("draft sampling"))?;
-    spec.timeline
-        .sampler(sampling, task.request.get(), &state.record.tokens)?
-        .pick(logits, state.record.tokens.len() + step + 1, pending)
+    spec.session
+        .pick_draft_token(task, &state.record.tokens, logits, step, pending)
 }
 
 /// Whether several participants draft in one batch: every head consumed each committed token
@@ -277,7 +272,7 @@ fn gate(state: &Sequence, width: usize) -> Option<ProposalGate> {
     let spec = state.speculation.as_ref()?;
     let position = state.record.tokens.len();
     Some(ProposalGate {
-        depth: spec.depth,
+        depth: spec.session.depth(),
         lanes: width,
         position,
         capacity: state.record.capacity,

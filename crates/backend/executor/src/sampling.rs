@@ -7,7 +7,7 @@
 use infer_core::{Error, Result, StateId};
 use infer_ir::{ExecutionTask, Sampling};
 use infer_kernel_api::abi::{SAMPLE_RESULT_WORDS, SampleMode, SampleRow, SampleStatus};
-use infer_sampling::sampling_uniform;
+use infer_sampling::{sample, sampling_uniform};
 use infer_speculation::{LaneDecision, TargetDecisions, verification_uniforms};
 use std::ops::Range;
 
@@ -296,4 +296,12 @@ pub fn decode_sample_decisions(
     let mut decisions = Vec::with_capacity(rows.len());
     let fallbacks = decode_sample_decisions_into(rows, words, vocabulary, active, &mut decisions)?;
     Ok((decisions, fallbacks))
+}
+
+/// Select the plain-greedy argmax token using IEEE-754 total ordering and lowest-index ties.
+///
+/// # Errors
+/// Rejects empty logits, non-finite values, or vocabularies past the token ABI.
+pub fn greedy_argmax(logits: &[f32]) -> Result<u32> {
+    sample(logits, &Sampling::default(), 0, 0)
 }

@@ -122,7 +122,7 @@ pub(in crate::executor) async fn cacheable_prefix(
             )
             .await
             .ok()?,
-            hidden: spec.last_hidden.clone(),
+            hidden: spec.session.last_hidden().to_vec(),
         })
     } else {
         None
@@ -249,7 +249,7 @@ pub(in crate::executor) fn slot_prefix(
                         None if draft_pool.has_device_hidden(slot) => {
                             block_on(draft_pool.read_slot_hidden_async(device, slot))?
                         }
-                        None => spec.last_hidden.clone(),
+                        None => spec.session.last_hidden().to_vec(),
                     },
                 })
             }
