@@ -11,9 +11,9 @@ use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::resident::capture::CaptureMode;
 use crate::resident::dispatch::{Dispatch32, dispatch32};
 use crate::resident::fusion_batch;
-use crate::resident::norm_rope;
-use crate::resident::prefill_projection::{self, DensePlan, record_narrow};
+use crate::resident::prefill_projection::{self, DensePlan};
 use crate::resident::profile;
+use crate::resident::prompt_nodes::{PromptNodeParams, PromptNodes};
 use crate::resident::prompt_scratch::{Partials, PromptScratch};
 use crate::resident::readout::activations::{readout_graph, take_result};
 use crate::resident::readout::prompt_logits;
@@ -39,13 +39,6 @@ type PromptMetadata<'a> = (
     &'a Allocation<i32>,
     Option<&'a Allocation<i32>>,
 );
-
-struct PromptCapture<'a> {
-    arena: &'a mut ActivationArena,
-    info: &'a Allocation<i32>,
-    rotary: Option<&'a Allocation<i32>>,
-    row: Option<&'a Allocation<f32>>,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PromptReadout {
@@ -381,29 +374,6 @@ impl BatchBuilder<'_> {
         ))
     }
 
-    /// One graph covering all 32 lanes: Linear reads batched slots directly,
-    /// shape-agnostic auxiliaries record once, state/metadata kernels stay per-lane.
-    fn record_prompt_pair(
-        &self,
-        scope: &Recording<'_>,
-        first: &TensorNode,
-        second: &TensorNode,
-        arena: &ActivationArena,
-    ) -> Result<bool> {
-        let profile = self.device.profile().map_err(error)?;
-        prefill_projection::record_pair(scope, first, second, arena, (self.weights, profile))
-    }
-
-    fn record_prompt_narrow(
-        &self,
-        scope: &Recording<'_>,
-        node: &TensorNode,
-        arena: &ActivationArena,
-    ) -> Result<bool> {
-        let profile = self.device.profile().map_err(error)?;
-        record_narrow(scope, node, arena, (self.weights, profile))
-    }
-
     fn clear_narrow_cache(&mut self) {
         if let Some(delegated) = self.delegated.as_deref_mut() {
             delegated.clear_narrow_cache();
@@ -440,6 +410,13 @@ impl BatchBuilder<'_> {
             !last && writes_logits(graph, node)
         };
         let dense = DensePlan::new(graph, prompt_row.and(graph.logits));
+        let params = PromptNodeParams::prompt(
+            prefill_info,
+            prefill_rotary,
+            prompt_row,
+            #[cfg(test)]
+            demand.as_ref(),
+        )?;
         let profiled = profile.is_some();
         let mut walk = GraphWalk::new(
             (self.device, graph),
@@ -464,20 +441,18 @@ impl BatchBuilder<'_> {
                         continue;
                     }
                 }
-                let mut prompt_target = PromptCapture {
+                let specialized = PromptNodes {
+                    device: self.device,
+                    graph: self.graph,
+                    weights: self.weights,
                     arena,
-                    info: prefill_info,
-                    rotary: prefill_rotary,
-                    row: prompt_row,
-                };
-                if !self.capture32_specialized_node(
-                    scope,
-                    (index, node),
-                    (&dense, &mut walk),
-                    &mut prompt_target,
-                    #[cfg(test)]
-                    demand.as_ref(),
-                )? {
+                    dense: &dense,
+                    nvfp4: self.nvfp4,
+                    delegated: self.delegated.as_deref_mut(),
+                    params,
+                }
+                .record(scope, &mut walk, index, node)?;
+                if !specialized {
                     // Only a projection over an activation manages the narrowed-input cache itself;
                     // a constant-input projection takes the row path and writes arena slots too.
                     if node.op != TensorOp::Linear
@@ -553,92 +528,6 @@ impl BatchBuilder<'_> {
             0 => capture.record_product_run(graph, index),
             covered => Ok(covered),
         }
-    }
-
-    fn capture32_specialized_node(
-        &mut self,
-        scope: &Recording<'_>,
-        (index, node): (usize, &TensorNode),
-        (dense, walk): (&DensePlan, &mut GraphWalk<'_>),
-        prompt: &mut PromptCapture<'_>,
-        #[cfg(test)] demand: Option<&prefill_demand::StateDemand>,
-    ) -> Result<bool> {
-        if let Some(consumed) = norm_rope::record_prompt(
-            scope,
-            (index, self.graph),
-            prompt.arena,
-            self.weights,
-            (prompt.info, prompt.rotary),
-            #[cfg(test)]
-            demand,
-        )? {
-            self.clear_narrow_cache();
-            walk.cover_through(scope, index + consumed - 1)?;
-            return Ok(true);
-        }
-        let PromptCapture {
-            arena,
-            info: prefill_info,
-            row: prompt_row,
-            ..
-        } = prompt;
-        let arena = &mut **arena;
-        let prefill_info = *prefill_info;
-        let prompt_row = *prompt_row;
-        if walk.fused_norm(scope, index, arena, self.weights, self.nvfp4)? {
-            self.clear_narrow_cache();
-            return Ok(true);
-        }
-        if let Some(second) = dense.pair(index)
-            && !walk.omits(second)
-            && self.record_prompt_pair(scope, node, &self.graph.nodes[second], arena)?
-        {
-            self.clear_narrow_cache();
-            walk.cover_through(scope, second)?;
-            return Ok(true);
-        }
-        if dense.narrow(index) && self.record_prompt_narrow(scope, node, arena)? {
-            self.clear_narrow_cache();
-            return Ok(true);
-        }
-        if writes_logits(self.graph, node)
-            && let Some(row) = prompt_row
-        {
-            self.clear_narrow_cache();
-            prompt_logits::record(
-                scope,
-                node,
-                arena,
-                self.weights,
-                self.nvfp4,
-                (row, prefill_info),
-            )?;
-            return Ok(true);
-        }
-        if let Some(until) = walk.mlp.record_multi_linear(
-            scope,
-            index,
-            arena,
-            self.weights,
-            self.nvfp4,
-            Some(buffer(prefill_info)?),
-        )? {
-            self.clear_narrow_cache();
-            walk.cover_through(scope, until)?;
-            return Ok(true);
-        }
-        if walk.mlp.record(
-            scope,
-            (index, &self.graph.nodes),
-            arena,
-            self.weights,
-            self.nvfp4,
-            Some(buffer(prefill_info)?),
-        )? {
-            self.clear_narrow_cache();
-            return Ok(true);
-        }
-        Ok(false)
     }
 
     /// Gather every lane of a target prompt chunk in one launch instead of one per lane.

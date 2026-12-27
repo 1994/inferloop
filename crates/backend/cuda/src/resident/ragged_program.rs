@@ -8,12 +8,12 @@ use super::attention_decode;
 use super::batch_projection;
 use super::capture::{Capture, CaptureMode};
 use super::narrow_kv::{NarrowCaches, NarrowElement};
-use super::norm_rope;
 use super::nvfp4_gemm::{self, scale_tile_bytes};
 use super::prefill_projection;
 use super::prefill_projection::DensePlan;
+use super::prompt_nodes::{PromptNodeParams, PromptNodes, RaggedReadout};
 use super::prompt_scratch::Partials;
-use super::walk::{GraphWalk, writes_logits};
+use super::walk::GraphWalk;
 use crate::buffers::{RowMajor, buffer};
 use crate::constants::{
     AUX_KERNEL_TILE, CONV_KERNEL_SIZE, F32_BYTES, KV_BLOCK_TOKENS, MAX_POOL_SLOTS, MIB,
@@ -48,10 +48,9 @@ use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::catalog::FLASHINFER_LANE_MULTIPLE;
 use infer_cuda_kernels::contract::{
     Arch, Buffer, CONV_HISTORY, EmbeddingBatchPlan, KvBuffers, KvCache, LMHEAD_MAX_BATCH_ROWS,
-    LastRowsKind, LastRowsPlan, Owner, RaggedAppendBf16Buffers, RaggedAppendBuffers,
-    RaggedAppendPlan, RaggedConvBf16Buffers, RaggedConvBuffers, RaggedConvPlan,
-    RaggedDeltaBf16Buffers, RaggedDeltaBuffers, RaggedDeltaPlan, Recording, RopeBf16Buffers,
-    RopeBuffers, RopeMode, RopePlan,
+    Owner, RaggedAppendBf16Buffers, RaggedAppendBuffers, RaggedAppendPlan, RaggedConvBf16Buffers,
+    RaggedConvBuffers, RaggedConvPlan, RaggedDeltaBf16Buffers, RaggedDeltaBuffers, RaggedDeltaPlan,
+    Recording, RopeBf16Buffers, RopeBuffers, RopeMode, RopePlan,
 };
 use infer_ir::{DType, DataflowGraph, TensorNode, TensorOp};
 use std::sync::Arc;
@@ -1333,117 +1332,6 @@ impl CaptureContext<'_> {
         }
     }
 
-    fn record_logits(
-        &self,
-        scope: &Recording<'_>,
-        node: &TensorNode,
-        arena: &ActivationArena,
-    ) -> Result<()> {
-        let columns = arena.get(node.inputs[0]).map_err(error)?.len() / self.bucket;
-        let plan = LastRowsPlan {
-            kind: LastRowsKind::Indices,
-            lanes: self.bucket,
-            hidden: columns,
-        };
-        let readout_rows = self
-            .descriptors
-            .slice_len(self.descriptors.layout.readout_rows, self.bucket_readouts)?;
-        let gathered = self
-            .readout_hidden
-            .operand()
-            .slice(0..self.bucket_readouts * columns)
-            .map_err(error)?;
-        if let Ok(input) = arena.activation_bf16(node.inputs[0]) {
-            self.weights
-                .kernels
-                .projection
-                .last_rows_bf16(scope, &plan, gathered, input, readout_rows)
-                .map_err(error)
-        } else {
-            let input = arena.get(node.inputs[0]).map_err(error)?;
-            self.weights
-                .kernels
-                .projection
-                .last_rows(scope, &plan, gathered, buffer(&input)?, readout_rows)
-                .map_err(error)
-        }
-    }
-
-    fn record_specialized_node(
-        &mut self,
-        scope: &Recording<'_>,
-        (index, node): (usize, &TensorNode),
-        (dense, walk): (&DensePlan, &mut GraphWalk<'_>),
-        arena: &ActivationArena,
-    ) -> Result<bool> {
-        let rope_meta = self.descriptors.rope_meta(self.bucket)?;
-        if let Some(consumed) =
-            norm_rope::record_ragged(scope, (index, self.graph), arena, self.weights, rope_meta)?
-        {
-            self.delegated.clear_narrow_cache();
-            walk.cover_through(scope, index + consumed - 1)?;
-            return Ok(true);
-        }
-        if walk.fused_norm(scope, index, arena, self.weights, self.nvfp4)? {
-            self.delegated.clear_narrow_cache();
-            return Ok(true);
-        }
-        if let Some(second) = dense.pair(index) {
-            let paired = &self.graph.nodes[second];
-            let profile = self.device.profile().map_err(error)?;
-            if !writes_logits(self.graph, paired)
-                && prefill_projection::record_pair(
-                    scope,
-                    node,
-                    paired,
-                    arena,
-                    (self.weights, profile),
-                )?
-            {
-                self.delegated.clear_narrow_cache();
-                walk.cover_through(scope, second)?;
-                return Ok(true);
-            }
-        }
-        if dense.narrow(index) {
-            let profile = self.device.profile().map_err(error)?;
-            if prefill_projection::record_narrow(scope, node, arena, (self.weights, profile))? {
-                self.delegated.clear_narrow_cache();
-                return Ok(true);
-            }
-        }
-        if writes_logits(self.graph, node) {
-            self.delegated.clear_narrow_cache();
-            self.record_logits(scope, node, arena)?;
-            return Ok(true);
-        }
-        let active_rows = Some(self.descriptors.active_rows()?);
-        if let Some(until) = walk.mlp.record_multi_linear(
-            scope,
-            index,
-            arena,
-            self.weights,
-            self.nvfp4,
-            active_rows,
-        )? {
-            self.delegated.clear_narrow_cache();
-            walk.cover_through(scope, until)?;
-            return Ok(true);
-        }
-        if walk.mlp.record(
-            scope,
-            (index, &self.graph.nodes),
-            arena,
-            self.weights,
-            self.nvfp4,
-            active_rows,
-        )? {
-            self.delegated.clear_narrow_cache();
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
     fn record_node(
         &mut self,
         scope: &Recording<'_>,
@@ -1502,6 +1390,18 @@ impl CaptureContext<'_> {
 
     fn capture_bucket(&mut self, arena: &mut ActivationArena) -> Result<Graph> {
         let dense = DensePlan::new(self.graph, self.graph.logits);
+        let descriptors = self.descriptors;
+        let params = PromptNodeParams::ragged(
+            descriptors.rope_meta(self.bucket)?,
+            descriptors.active_rows()?,
+            RaggedReadout {
+                bucket: self.bucket,
+                readouts: self.bucket_readouts,
+                readout_rows: descriptors
+                    .slice_len(descriptors.layout.readout_rows, self.bucket_readouts)?,
+                readout_hidden: self.readout_hidden,
+            },
+        );
         let mut walk = GraphWalk::new(
             (self.device, self.graph),
             self.weights,
@@ -1514,12 +1414,18 @@ impl CaptureContext<'_> {
         self.delegated.clear_narrow_cache();
         let result = self.device.tile().capture(|scope| {
             while let Some((index, node)) = walk.next(scope, self.nvfp4)? {
-                if !self.record_specialized_node(
-                    scope,
-                    (index, node),
-                    (&dense, &mut walk),
+                let specialized = PromptNodes {
+                    device: self.device,
+                    graph: self.graph,
+                    weights: self.weights,
                     arena,
-                )? {
+                    dense: &dense,
+                    nvfp4: self.nvfp4,
+                    delegated: Some(self.delegated),
+                    params,
+                }
+                .record(scope, &mut walk, index, node)?;
+                if !specialized {
                     if node.op != TensorOp::Linear {
                         self.delegated.clear_narrow_cache();
                     }
