@@ -12,7 +12,8 @@ use super::{
 use crate::device::CudaDevice;
 use crate::device::paired_timing::{PairedTimes, measure_streaming};
 use crate::kernel_source::runtime::Graph;
-use infer_cuda_kernels::contract::{Foreign, Owner};
+use infer_cuda_kernels::contract::{Foreign, ForeignTrace, Owner};
+use infer_cuda_kernels::runtime::capture_trace;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
@@ -115,7 +116,7 @@ impl Choices {
                     workspace: 0,
                 },
             });
-            let Ok(times) = time(device, (&algorithm, pointers, keep), default) else {
+            let Ok(times) = time(device, (key, &algorithm, pointers, keep), default) else {
                 continue;
             };
             if times.speedup >= MIN_SPEEDUP
@@ -151,26 +152,41 @@ impl Choices {
 /// library may still load what the algorithm needs.
 fn time(
     device: &CudaDevice,
-    (algorithm, pointers, keep): (&Arc<Algorithm>, [u64; GEMM_OPERANDS], &[Owner]),
+    (key, algorithm, pointers, keep): (Key, &Arc<Algorithm>, [u64; GEMM_OPERANDS], &[Owner]),
     default: &Graph,
 ) -> Result<PairedTimes> {
     algorithm.launch(pointers)?;
-    let call = Launch(Arc::clone(algorithm), pointers);
-    let graph = device
-        .tile()
-        .capture(|scope| scope.foreign(call, keep.to_vec()))?;
+    let call = Launch(key, Arc::clone(algorithm), pointers);
+    let graph = capture_trace::suspend(|| {
+        device
+            .tile()
+            .capture(|scope| scope.foreign(call, keep.to_vec()))
+    })?;
     measure_streaming(device, default, &graph)
 }
 
 /// One recorded launch of an algorithm.
-struct Launch(Arc<Algorithm>, [u64; GEMM_OPERANDS]);
+struct Launch(Key, Arc<Algorithm>, [u64; GEMM_OPERANDS]);
 
 impl Foreign for Launch {
     fn enqueue(self, stream: *mut c_void) -> Result<()> {
-        if stream != self.0.context.stream.cast() {
+        if stream != self.1.context.stream.cast() {
             return Err(error("BF16 product stream mismatch"));
         }
-        self.0.launch(self.1)
+        self.1.launch(self.2)
+    }
+
+    fn trace(&self) -> Option<ForeignTrace> {
+        let ([m, n, k], out_dtype) = self.0;
+        Some(ForeignTrace {
+            name: "cublaslt::gemm_dense_bf16",
+            scalars: vec![
+                u64::try_from(m).unwrap_or(u64::MAX),
+                u64::try_from(n).unwrap_or(u64::MAX),
+                u64::try_from(k).unwrap_or(u64::MAX),
+                u64::from(out_dtype.cast_unsigned()),
+            ],
+        })
     }
 }
 

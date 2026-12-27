@@ -13,8 +13,10 @@ use crate::device::{ColdPath, CudaDevice, device_error};
 use crate::kernel_source::runtime::{Allocation, Graph, bf16, f8e4m3fn};
 use infer_core::{Error, ErrorCode, Result};
 use infer_cuda_kernels::contract::{
-    Bf16, Buffer, Foreign, Fp8, GemmLoop, GemmPlan, Kernels, Owner, Recording, WeightRef,
+    Bf16, Buffer, Foreign, ForeignTrace, Fp8, GemmLoop, GemmPlan, Kernels, Owner, Recording,
+    WeightRef,
 };
+use infer_cuda_kernels::runtime::capture_trace;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -373,6 +375,8 @@ impl State {
                 GemmFp8Block {
                     context: Arc::clone(context),
                     prepared: Arc::clone(prepared),
+                    shape,
+                    out_dtype: gemm.output.cu_dtype(),
                     pointers: gemm.pointers(),
                     scale_pointers: gemm.scale_pointers(),
                     workspace,
@@ -416,17 +420,23 @@ fn capture_block_candidate_graph(
             .as_ref()
             .and_then(|(alloc, _)| alloc.buffer().owner()),
     ]);
-    let graph = device.tile().capture(|scope| {
-        scope.foreign(
-            GemmFp8Block {
-                context: Arc::clone(context),
-                prepared: Arc::clone(prepared),
-                pointers: gemm.pointers(),
-                scale_pointers: gemm.scale_pointers(),
-                workspace,
-            },
-            keep,
-        )
+    let shape = gemm.shape()?;
+    let out_dtype = gemm.output.cu_dtype();
+    let graph = capture_trace::suspend(|| {
+        device.tile().capture(|scope| {
+            scope.foreign(
+                GemmFp8Block {
+                    context: Arc::clone(context),
+                    prepared: Arc::clone(prepared),
+                    shape,
+                    out_dtype,
+                    pointers: gemm.pointers(),
+                    scale_pointers: gemm.scale_pointers(),
+                    workspace,
+                },
+                keep,
+            )
+        })
     })?;
     Ok(Some(graph))
 }
@@ -511,6 +521,8 @@ fn select_best_candidate(
 struct GemmFp8Block {
     context: Arc<Context>,
     prepared: Arc<Prepared>,
+    shape: Shape,
+    out_dtype: i32,
     pointers: [u64; GEMM_OPERANDS],
     scale_pointers: [u64; 2],
     workspace: (u64, usize),
@@ -533,6 +545,19 @@ impl Foreign for GemmFp8Block {
         )
         .map_err(|e| Error::new(ErrorCode::Backend, e.to_string()))
     }
+
+    fn trace(&self) -> Option<ForeignTrace> {
+        Some(ForeignTrace {
+            name: "cublaslt::gemm_fp8_block",
+            scalars: vec![
+                u64::try_from(self.shape.m).unwrap_or(u64::MAX),
+                u64::try_from(self.shape.n).unwrap_or(u64::MAX),
+                u64::try_from(self.shape.k).unwrap_or(u64::MAX),
+                u64::from(self.out_dtype.cast_unsigned()),
+                u64::try_from(self.workspace.1).unwrap_or(u64::MAX),
+            ],
+        })
+    }
 }
 
 fn run_native_verify_ref(
@@ -543,26 +568,28 @@ fn run_native_verify_ref(
     blocks_padded: usize,
 ) -> Result<Vec<f32>> {
     let d_out_ref = device.runtime().zeros::<f32>(VERIFY_M * VERIFY_N)?;
-    let ref_graph = device.tile().capture(|scope| {
-        let plan = GemmPlan {
-            main_loop: GemmLoop::Plain,
-            rows: VERIFY_M,
-            outputs: VERIFY_N,
-            columns: VERIFY_K,
-            tile: TILE_PLACEHOLDER,
-        };
-        kernels.projection.gemm_fp8_mma(
-            scope,
-            &plan,
-            d_out_ref.buffer(),
-            (d_x.operand(), d_xs_rm.buffer()),
-            WeightRef::Fp8Block128 {
-                weight: d_w.operand(),
-                scales: d_ws.buffer(),
-                scale_stride: blocks_padded,
-            },
-            Some(BLOCK_K),
-        )
+    let ref_graph = capture_trace::suspend(|| {
+        device.tile().capture(|scope| {
+            let plan = GemmPlan {
+                main_loop: GemmLoop::Plain,
+                rows: VERIFY_M,
+                outputs: VERIFY_N,
+                columns: VERIFY_K,
+                tile: TILE_PLACEHOLDER,
+            };
+            kernels.projection.gemm_fp8_mma(
+                scope,
+                &plan,
+                d_out_ref.buffer(),
+                (d_x.operand(), d_xs_rm.buffer()),
+                WeightRef::Fp8Block128 {
+                    weight: d_w.operand(),
+                    scales: d_ws.buffer(),
+                    scale_stride: blocks_padded,
+                },
+                Some(BLOCK_K),
+            )
+        })
     })?;
     device.tile().sync(ref_graph.launch())?;
     device.runtime().read(&d_out_ref)

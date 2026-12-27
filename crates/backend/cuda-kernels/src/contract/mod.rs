@@ -89,7 +89,7 @@ pub use ple::{
     DilatedConvPlan, MAX_PLE_CONV_HISTORY, PLE_CHANNEL_WORD, PLE_CONV_ROWS, PleGatherFormat,
     PleGatherPlan, PleOps,
 };
-pub use recording::{Foreign, Recording};
+pub use recording::{Foreign, ForeignTrace, Recording};
 pub use stream_residual::{
     QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM, QSA_MAX_SPLITS, QSA_MAX_TOP_BLOCKS, QSA_RAW_RING_SLOTS,
     ScatterNormBuffers, SparseAttentionBuffers, SparseAttentionPlan, SparseQsaScratch,

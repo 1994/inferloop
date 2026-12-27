@@ -9,7 +9,9 @@ use crate::kernel_source::runtime::Allocation;
 use infer_core::Error;
 use infer_core::ErrorCode;
 use infer_core::Result;
-use infer_cuda_kernels::contract::{Bf16, Buffer, Foreign, Fp8, Kernels, Owner, Recording};
+use infer_cuda_kernels::contract::{
+    Bf16, Buffer, Foreign, ForeignTrace, Fp8, Kernels, Owner, Recording,
+};
 use serde::{Deserialize, Serialize};
 use std::ops::Deref;
 use std::ptr::null_mut;
@@ -1175,6 +1177,7 @@ impl Support {
                 GemmFp8 {
                     context: context.clone(),
                     prepared: prepared.clone(),
+                    shape,
                     pointers: gemm.pointers(),
                     workspace,
                 },
@@ -1194,6 +1197,7 @@ impl Support {
 struct GemmFp8 {
     context: Arc<Context>,
     prepared: Arc<Prepared>,
+    shape: Shape,
     pointers: [u64; GEMM_OPERANDS],
     workspace: (u64, usize),
 }
@@ -1213,6 +1217,18 @@ impl Foreign for GemmFp8 {
             self.workspace,
         )
         .map_err(|error| Error::new(ErrorCode::Backend, error.to_string()))
+    }
+
+    fn trace(&self) -> Option<ForeignTrace> {
+        Some(ForeignTrace {
+            name: "cublaslt::gemm_fp8",
+            scalars: vec![
+                u64::try_from(self.shape.m).unwrap_or(u64::MAX),
+                u64::try_from(self.shape.n).unwrap_or(u64::MAX),
+                u64::try_from(self.shape.k).unwrap_or(u64::MAX),
+                u64::try_from(self.workspace.1).unwrap_or(u64::MAX),
+            ],
+        })
     }
 }
 

@@ -1,4 +1,5 @@
 mod admission_pool;
+mod capture_digest;
 mod checkpoint;
 mod execution;
 mod memory_ledger;
