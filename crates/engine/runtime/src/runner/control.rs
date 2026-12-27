@@ -1,6 +1,6 @@
 //! Nonblocking resource commands and shared submissions preserve backend ownership.
 use super::{RunnerTicket, ThreadedBackend, worker::Job};
-use infer_core::{Error, ErrorCode, Result, StateId};
+use infer_core::{Error, ErrorCode, Result, StageId, StateId};
 use infer_ir::{
     DataflowGraph, ExecutionProgram, ExecutionTask, ExecutionTiming, FinishedState,
     KvCacheInspection, ModelIr, PageGrowth, Pipeline, Stage, StepPlan, TaskOutput,
@@ -172,19 +172,23 @@ where
         }
         Ok(DataflowGraph::clone(&self.program.dataflow))
     }
-    fn stage_graph(&self, _stage: &Stage) -> Result<DataflowGraph> {
-        Err(Error::unsupported(
-            "stage graphs are read before the backend moves to its owner thread",
-        ))
+    fn stage_graph(&self, stage: &Stage) -> Result<DataflowGraph> {
+        if stage.id() == StageId::ONE {
+            self.execution_graph(stage.model())
+        } else {
+            Err(Error::unsupported(
+                "later stage graphs are read before the backend moves to its owner thread",
+            ))
+        }
     }
-    fn bind_pipeline(
-        &mut self,
-        _pipeline: &Pipeline,
-        _programs: &[ExecutionProgram],
-    ) -> Result<()> {
-        Err(Error::unsupported(
-            "a pipeline is bound before the backend moves to its owner thread",
-        ))
+    fn bind_pipeline(&mut self, pipeline: &Pipeline, _programs: &[ExecutionProgram]) -> Result<()> {
+        if pipeline.is_single_stage() {
+            Ok(())
+        } else {
+            Err(Error::unsupported(
+                "a pipeline is bound before the backend moves to its owner thread",
+            ))
+        }
     }
     fn validate_program(&self, model: &ModelIr, program: &ExecutionProgram) -> Result<()> {
         let bound_model = ptr::eq(model, &raw const self.model) || model == &self.model;

@@ -862,7 +862,7 @@ impl BackendProvider for PressureBackend {
 #[test]
 fn all_blocked_priority_candidates_do_not_hide_a_feasible_request() -> Result<()> {
     let b = PressureBackend {
-        inner: backend(),
+        inner: backend().described(|facts| facts.features = support::features(&[])),
         blocked: BTreeSet::new(),
     };
     let mut e = Engine::new(

@@ -257,7 +257,7 @@ pub struct AdmissionInput<'a> {
     pub state_capacity_bytes: Option<u64>,
     /// Stable ceiling the state budget can ever fund for one request.
     /// A request above it is rejected outright; one that only exceeds the momentary
-    /// capacity waits for other leases to drain instead.
+    /// capacity waits for other leases to drain instead. `None` when nothing can drain.
     pub state_budget_bytes: Option<u64>,
     pub now_us: u64,
     pub target_us: Option<u64>,

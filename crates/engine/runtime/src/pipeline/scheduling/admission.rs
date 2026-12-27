@@ -160,7 +160,13 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             } else {
                 None
             },
-            state_budget_bytes: self.backend.description().state_budget_bytes,
+            // With nothing else holding resources, waiting frees nothing: a request that does not
+            // fit now never will.
+            state_budget_bytes: if self.is_idle() {
+                None
+            } else {
+                self.backend.description().state_budget_bytes
+            },
             now_us: self.now_us,
             target_us: target.map(|t| t.0),
             predicted_latency_us: target.map_or(complete, |t| t.1),

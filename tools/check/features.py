@@ -7,8 +7,8 @@ gate prints the resulting matrix and checks the declarations against the source:
 
 - every feature is declared exactly once per backend, with no catch-all arm;
 - a feature declared implemented overrides at least one of its SPI methods, and one declared
-  unsupported overrides none (a feature with neither a method nor a fact, such as device sampling
-  or speculation, is checked only for its declaration);
+  unsupported overrides none (a feature with neither a method nor a fact, such as device sampling,
+  speculation or recompute preemption, is checked only for its declaration);
 - a feature that is a fact of the loaded model is stated in the backend's `BackendDescription`
   exactly when it is declared implemented;
 - a backend that wraps another one defines every `BackendProvider` method, so no call falls
@@ -37,7 +37,7 @@ METHODS = {
     "DeviceGreedyToken": [],
     "DeviceSampling": [],
     "PrefixReuse": ["reuse_prefix"],
-    "RecomputePreemption": ["reset_state"],
+    "RecomputePreemption": [],
     "ExecutionCheckpoint": ["capture_execution_state", "restore_execution_state"],
     "ControlCheckpoint": ["capture_execution_state", "restore_execution_state"],
     "Multimodal": [],
@@ -105,18 +105,27 @@ def described_facts(path):
         for body, _ in literal.findall(file.read_text()):
             if "identity:" not in body:
                 continue
-            fields = dict(re.findall(r"^ {8}(\w+)(?:: ([^\n]*))?,?$", body, re.M))
+            fields = dict(re.findall(r"^ {8}(\w+)(?::\s*([^\n]*))?,?$", body, re.M))
             return {name for name, value in fields.items() if value not in ("None,", "false,")}
     raise SystemExit(f"{path}: no BackendDescription literal")
+
+
+def block(source, start):
+    """The item beginning with `start`, up to its closing brace in the first column."""
+    item = source[source.index(start) :]
+    return item[: item.index("\n}\n")]
 
 
 def check_wrappers(root=ROOT):
     """Every wrapping backend defines every provider method."""
     source = (root / PROVIDER).read_text()
     method = re.compile(r"^    fn (\w+)", re.M)
-    provided = set(method.findall(source[source.index("pub trait BackendProvider") :]))
+    provided = set(method.findall(block(source, "pub trait BackendProvider ")))
     for wrapper in WRAPPERS:
-        missing = sorted(provided - set(method.findall((root / wrapper).read_text())))
+        text = (root / wrapper).read_text()
+        header = re.search(r"^impl\b.*\bBackendProvider for ", text, re.M)
+        require(header, f"{wrapper}: no BackendProvider implementation")
+        missing = sorted(provided - set(method.findall(block(text, header.group(0)))))
         require(
             not missing,
             f"{wrapper}: define {', '.join(missing)}; the default body would answer instead of "

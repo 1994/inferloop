@@ -49,15 +49,13 @@ fn occupied_bytes_queue_but_oversized_reservations_are_rejected() -> Result<()> 
     fixture.engine.check_invariants()
 }
 
-/// The threaded owner reports its backend's stable budget, so admission can tell a momentary
-/// shortage, which the service waits out, from a request that can never fit.
+/// A request short of state memory waits only while another request may still free some, and
+/// only when the budget could ever hold it.
 #[test]
-fn a_reservation_within_the_budget_waits_for_momentary_capacity() -> Result<()> {
+fn a_short_reservation_waits_only_while_other_requests_hold_memory() -> Result<()> {
     let mut fixture = Fixture::new(false)?;
     fixture.byte_capacity.store(1024, Ordering::Release);
     fixture.admit(1)?;
-    fixture.drain()?;
-    assert_eq!(fixture.engine.backend().state_capacity_bytes()?, Some(1024));
     let prepared = fixture.engine.request_preparer()?.prepare(request(2)?)?;
     assert!(
         fixture
@@ -68,6 +66,13 @@ fn a_reservation_within_the_budget_waits_for_momentary_capacity() -> Result<()> 
         !fixture
             .engine
             .admission_awaits_state(&prepared, Some(STATE_BUDGET_BYTES + 1))?
+    );
+    fixture.drain()?;
+    assert!(fixture.engine.is_idle());
+    assert!(
+        !fixture
+            .engine
+            .admission_awaits_state(&prepared, Some(STATE_BUDGET_BYTES))?
     );
     Ok(())
 }

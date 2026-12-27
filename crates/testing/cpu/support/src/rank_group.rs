@@ -6,7 +6,7 @@
 //! reservation is all-or-nothing, a reused prefix is the shortest any rank holds, and a failing
 //! rank fails the group only once every other rank has fenced its work. It is a test double, not
 //! a product backend.
-use crate::fixtures::ProtocolBackend;
+use crate::fixtures::{ProtocolBackend, features};
 use infer_core::{Error, ErrorCode, Result, StateId};
 use infer_ir::{
     DataflowGraph, ExecutionProgram, ExecutionTask, FinishedState, ModelIr, StepPlan, TaskOutput,
@@ -56,6 +56,7 @@ impl RankGroup {
         Ok(Self {
             description: BackendDescription {
                 identity: format!("rank-group/{}", ranks.len()),
+                features: features(&[]),
                 ..primary.description().clone()
             },
             controls: ranks.iter().map(|_| Arc::default()).collect(),

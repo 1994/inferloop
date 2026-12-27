@@ -31,8 +31,8 @@ pub struct BackendDescription {
     pub state_recipe: Option<StateRecipe>,
     /// Ceiling on the state bytes one request may reserve, whatever leases are live.
     ///
-    /// Admission rejects a request above it outright and lets one below it wait for momentary
-    /// capacity to drain. `None` keeps every state-byte rejection immediate.
+    /// Admission rejects a request above it outright and lets one below it wait while other
+    /// requests still hold resources. `None` keeps every state-byte rejection immediate.
     pub state_budget_bytes: Option<u64>,
     /// Whether loaded weights execute the bound dataflow graph.
     pub weight_backed_dataflow: bool,

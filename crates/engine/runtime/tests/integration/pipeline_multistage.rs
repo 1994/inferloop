@@ -50,6 +50,7 @@ impl TwoStageBackend {
         let graph = base.execution_graph(model)?;
         let description = BackendDescription {
             identity: "synthetic-two-stage".into(),
+            features: support::features(&[]),
             ..base.description().clone()
         };
         Ok(Self {

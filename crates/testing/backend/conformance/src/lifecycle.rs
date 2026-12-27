@@ -255,6 +255,13 @@ fn check_prefix_publish_and_non_speculative_cycle<B: BackendProvider>(
     // A fresh state probing the published prefix must remain within requested bounds and clean up.
     let follower = StateId::new(TEST_STATE_ID + 1)?;
     backend.reserve_state(follower, reservation)?;
+    for (tokens, maximum) in [(Vec::new(), 4), (vec![1_u32, 2, 1, 2, 3], 0)] {
+        if backend.reuse_prefix(follower, &tokens.into(), maximum)? != 0 {
+            return Err(Error::invariant(
+                "an empty prompt or a zero maximum must attach nothing",
+            ));
+        }
+    }
     let matched = backend.reuse_prefix(follower, &vec![1_u32, 2, 1, 2, 3].into(), 4)?;
     if matched > 4 {
         return Err(Error::invariant(

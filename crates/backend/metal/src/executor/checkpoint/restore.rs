@@ -91,6 +91,8 @@ impl MetalBackend {
             }
         }
         swap(&mut self.executor.arena, &mut staged.executor.arena);
+        // The arena may have been rebuilt with another probe budget, which its recipe states.
+        swap(&mut self.description, &mut staged.description);
         self.executor
             .flight
             .set_tokens_executed(saved.tokens_executed);
