@@ -1,24 +1,17 @@
 //! Capture-boundary invalidation and exact buffer binding, including the error path.
 use super::super::{CaptureQuantReuse, Workspace, vendor_fp8};
-use crate::buffers::buffer as tensor_buffer;
-use crate::buffers::tensor_rows;
+use crate::buffers::{RowMajor, buffer as tensor_buffer};
+use crate::kernel_source::runtime::{f4e2m1fnx2, f8e4m3fn};
 use crate::mlp::Matrix;
 use crate::resident::norm_fp4;
-use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::{device::CudaDevice, mlp::ProjectionWeight};
-use cuda_core::{f4e2m1fnx2, f8e4m3fn};
-use cutile::prelude::*;
 use std::collections::BTreeMap;
 use std::error::Error as StdError;
 type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
 
 fn workspace(device: &CudaDevice) -> Workspace {
     let vendor_fp8 = vendor_fp8::Support::new_with(device, true);
-    let vendor_fp4 = vendor_fp8::nvfp4::Support::new(
-        &vendor_fp8,
-        &Arc::new(ResidentTuningSession::with_machine_table()),
-        false,
-    );
+    let vendor_fp4 = vendor_fp8::nvfp4::Support::new(&vendor_fp8);
     Workspace {
         quant_reuse: CaptureQuantReuse::default(),
         norm_maximum: None,
@@ -33,10 +26,12 @@ fn workspace(device: &CudaDevice) -> Workspace {
         fp8_strategies: BTreeMap::new(),
         vendor_fp8,
         vendor_fp4,
+        fp4_scale_tiles: None,
+        library_rows: 0,
         vendor_diagnostic: false,
         dense_split_scratch: None,
         expert_routes: None,
-        native_fp4_mma: false,
+        native_fp4_mma: device.target().supports_native_fp4_mma(),
     }
 }
 
@@ -65,16 +60,17 @@ fn invalidate(workspace: &mut Workspace, action: &str) {
 
 fn run_case(device: &CudaDevice, action: &str) -> TestResult<(Vec<u8>, Vec<u8>)> {
     let (rows, columns, hidden) = (64, 512, 64);
-    let input = device.upload(vec![0.5f32; rows * columns], &[rows, columns])?;
-    let weight = device.upload(vec![1.0f32; columns], &[columns])?;
-    let dense = api::zeros::<f32>(&[rows, columns]).sync_on(device.stream())?;
+    let runtime = device.runtime();
+    let input = runtime.upload(vec![0.5f32; rows * columns])?;
+    let weight = runtime.upload(vec![1.0f32; columns])?;
+    let dense = runtime.zeros::<f32>(rows * columns)?;
     let mut workspace = workspace(device);
     for columns in [columns, hidden] {
         workspace.buffers.insert(
             (rows, columns),
             (
-                device.runtime().zeros::<f4e2m1fnx2>(rows * columns / 2)?,
-                device.runtime().zeros::<f8e4m3fn>(rows * columns / 16)?,
+                runtime.zeros::<f4e2m1fnx2>(rows * columns / 2)?,
+                runtime.zeros::<f8e4m3fn>(rows * columns / 16)?,
             ),
         );
     }
@@ -101,7 +97,7 @@ fn run_case(device: &CudaDevice, action: &str) -> TestResult<(Vec<u8>, Vec<u8>)>
             tensor_buffer(&input)?,
             None,
             tensor_buffer(&weight)?,
-            tensor_rows(&dense)?,
+            RowMajor::new(tensor_buffer(&dense)?, rows, columns)?,
             (1e-5, 1.0, 1.0, true),
         )?;
         assert!(workspace.norm_fp4.is_some());
@@ -147,7 +143,7 @@ fn run_case(device: &CudaDevice, action: &str) -> TestResult<(Vec<u8>, Vec<u8>)>
         Ok(())
     })?;
     workspace.end_quant_capture();
-    graph.launch().sync_on(device.stream())?;
+    runtime.sync(graph.launch())?;
     let (codes, scales) = workspace.quantized_fp4(rows, hidden).unwrap();
     Ok((
         device

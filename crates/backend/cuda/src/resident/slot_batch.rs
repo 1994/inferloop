@@ -3108,5 +3108,4 @@ impl Drop for SlotPool {
 mod draft;
 
 #[cfg(test)]
-#[cfg(feature = "cuda-tile")]
 mod tests;

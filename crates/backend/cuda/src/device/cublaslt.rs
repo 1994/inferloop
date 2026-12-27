@@ -473,7 +473,7 @@ impl Support {
     }
 
     /// The context this support launches through; `None` when delegation is off.
-    #[cfg(all(test, feature = "cuda-tile"))]
+    #[cfg(test)]
     #[must_use]
     pub const fn context(&self) -> Option<&Arc<Context>> {
         self.context.as_ref()

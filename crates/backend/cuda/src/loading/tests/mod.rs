@@ -85,7 +85,6 @@ mod pool_gemv_model;
 mod pool_greedy_lifecycle;
 #[cfg(feature = "cuda-tile")]
 mod prefill_demand_model;
-#[cfg(feature = "cuda-tile")]
 mod prefill_width;
 mod projection_quantization;
 mod prompt_width_bucket;
@@ -93,7 +92,6 @@ mod quant_reuse_model;
 mod shape_ab;
 mod staging;
 mod support;
-#[cfg(feature = "cuda-tile")]
 mod tower;
 mod vendor_fp4_model;
 mod weights;

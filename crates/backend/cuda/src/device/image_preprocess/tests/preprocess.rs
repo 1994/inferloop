@@ -318,6 +318,9 @@ fn device_image_batches_match_cpu_patches_and_zero_padding() -> Result<()> {
     Ok(())
 }
 
+// Requires non-blocking `Device::operation` (`Poll::Pending`); AOT `runtime/operation.rs`
+// currently runs the operation and drains the stream synchronously on the first poll.
+#[cfg(feature = "cuda-tile")]
 #[test]
 #[ignore = "cuda-device: requires a qualified CUDA device"]
 fn image_preprocessing_poll_does_not_wait_for_busy_stream() -> Result<()> {
@@ -330,6 +333,7 @@ fn image_preprocessing_poll_does_not_wait_for_busy_stream() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "cuda-tile")]
 fn check_busy_stream(device: &CudaDevice, processor: &Processor, side: usize) -> Result<()> {
     use std::future::{Future, poll_fn};
     use std::pin::pin;
@@ -376,6 +380,9 @@ fn check_busy_stream(device: &CudaDevice, processor: &Processor, side: usize) ->
     Ok(())
 }
 
+// Requires non-blocking `Device::operation` (`Poll::Pending`); AOT `runtime/operation.rs`
+// currently runs the operation and drains the stream synchronously on the first poll.
+#[cfg(feature = "cuda-tile")]
 #[test]
 #[ignore = "cuda-device: requires a qualified CUDA device"]
 fn simultaneous_image_uploads_keep_distinct_staging_until_completion() -> Result<()> {

@@ -1,10 +1,29 @@
 //! Admission and reset must preserve the storage contract chosen for MTP execution.
 use super::super::*;
 use super::execution::*;
+use crate::device::ColdPath;
 use infer_core::StateId;
 use infer_ir::ExecutionTask;
 use infer_ir::{ExecutionInput, OutputReadout};
 use infer_spi::{BackendProvider, StateReservation};
+
+/// Build the funded slot pool with half the serving budget and drop its resident homes so later
+/// reservations take the private-fallback path beside the live pool without starving VRAM.
+fn capture_homeless_pool(backend: &mut CudaBackend) -> TestResult {
+    let executor = backend.ready.as_mut().unwrap();
+    let full = executor.budget;
+    executor.budget = full / 2;
+    executor.capture_funded_pool();
+    executor.homes.clear();
+    executor.budget = full;
+    executor
+        .loaded
+        .device()
+        .reclaim_barrier(ColdPath::for_test())?;
+    executor.sync_ledger_cold()?;
+    backend.view.refresh(executor)?;
+    Ok(())
+}
 
 fn logit_tasks(
     backend: &CudaBackend,
@@ -23,23 +42,26 @@ fn logit_tasks(
 #[test]
 #[ignore = "cuda-model: real MTP2 checkpoint/CUDA; validates private slot binding, admission and reset accounting"]
 fn later_admission_keeps_bound_verification_retired_and_reset_restores_its_charge() -> TestResult {
-    let (mut backend, program, mut states) = fixture(2, &[OutputReadout::Logits])?;
-    let executor = backend.ready.as_mut().unwrap();
-    executor.maximum_states = 3;
-    executor.slots_disabled = true;
-    states.push(StateId::new(2)?);
-    // Stay private for this admission; the pool is built below.
-    executor.roofline_bound = Some(1);
-    backend.reserve_state(
-        states[1],
-        StateReservation::for_readout(128, OutputReadout::Logits),
-    )?;
-    let executor = backend.ready.as_mut().unwrap();
-    executor.roofline_bound = None;
-    executor.slots_disabled = false;
-    executor.prepare_execution()?;
-    assert!(executor.slots.as_ref().unwrap().verify().is_some());
-    backend.view.refresh(executor)?;
+    let (mut backend, program, mut states) = unreserved_fixture(2, 3, 32)?;
+    capture_homeless_pool(&mut backend)?;
+    assert!(
+        backend
+            .ready
+            .as_ref()
+            .unwrap()
+            .slots
+            .as_ref()
+            .unwrap()
+            .verify()
+            .is_some()
+    );
+    let newcomer = states.pop().unwrap();
+    for &state in &states {
+        backend.reserve_state(
+            state,
+            StateReservation::for_readout(128, OutputReadout::Logits),
+        )?;
+    }
     for round in 0..2 {
         let tasks = logit_tasks(&backend, &states, round)?;
         drive(&mut backend, &program, &tasks, false, None)?;
@@ -55,7 +77,6 @@ fn later_admission_keeps_bound_verification_retired_and_reset_restores_its_charg
             (state.budget, state.program.released_verification_bytes())
         })
         .collect::<Vec<_>>();
-    let newcomer = StateId::new(3)?;
     backend.reserve_state(
         newcomer,
         StateReservation::for_readout(128, OutputReadout::Full),
@@ -92,13 +113,17 @@ fn private_fallback_quotes_cover_verification_when_resident_homes_are_unavailabl
 }
 
 fn check_private_fallback_preparation(prefill_width: usize) -> TestResult {
-    let (mut backend, program, states) = unreserved_fixture(2, 2, prefill_width)?;
+    let (mut backend, program, mut states) = unreserved_fixture(2, 3, prefill_width)?;
     // A supported pool can lack resident home programs after a home capture failed.
-    let executor = backend.ready.as_mut().unwrap();
-    executor.homes.clear();
-    executor.slots = None;
-    executor.slots_disabled = true;
-    executor.roofline_bound = Some(1);
+    capture_homeless_pool(&mut backend)?;
+    // Without a captured pool (prefill_width = 1), `decide_pool` admits one solo private state
+    // before waiting for it to drain; with a homeless pool, concurrent fallbacks run together.
+    let count = if backend.ready.as_ref().unwrap().slots.is_some() {
+        2
+    } else {
+        1
+    };
+    states.truncate(count);
     for &state in &states {
         let quoted = backend
             .state_reservation_bytes(StateReservation::for_readout(128, OutputReadout::Logits))?;

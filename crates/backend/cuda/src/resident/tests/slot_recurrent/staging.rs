@@ -1,11 +1,9 @@
 use super::super::super::slot_batch::recurrent::*;
 use crate::constants::CONV_KERNEL_SIZE;
 use crate::device::CudaDevice;
-use crate::device::device_error;
 use crate::kernel_source::kernels;
 use crate::resident::ActivationArena;
 use crate::tests::support::fixture_graph;
-use cutile::prelude::DeviceOp;
 use infer_core::OpId;
 use infer_core::Result;
 use infer_core::{Error, TensorId};
@@ -92,8 +90,10 @@ fn contiguous_staging_preserves_rows_after_arena_reuse() -> Result<()> {
             })
             .collect::<Result<Vec<_>>>()?;
         let slot = arena.slot(id)?;
-        let mut target = arena.output(slot)?;
-        device.copy_host_slice(&mut target, &data)?;
+        let uploaded = device.runtime().upload(data.clone())?;
+        device
+            .runtime()
+            .enqueue(|transfers| transfers.copy(arena.buffer(slot)?, uploaded.buffer()))?;
         expected.insert(id, data);
     }
     let mut staging = allocate_staging(&device, &nodes, &arena, (slots, LANES), (None, false))?;
@@ -111,20 +111,20 @@ fn contiguous_staging_preserves_rows_after_arena_reuse() -> Result<()> {
         (Some(&staging), false),
     )?;
     drop(narrow_arena);
+    let kernels = kernels(0);
     let copy = device.tile().capture(|scope| {
-        let kernels = kernels(0);
         for (index, node) in nodes.iter().enumerate() {
             staging.record_node(scope, node, &arena, &kernels, index)?;
         }
         Ok(())
     })?;
-    copy.launch()
-        .sync_on(device.stream())
-        .map_err(device_error)?;
+    device.runtime().sync(copy.launch())?;
+    let zeros = device.runtime().zeros::<f32>(lanes * width)?;
     for id in sources {
         let slot = arena.slot(id)?;
-        let mut target = arena.output(slot)?;
-        device.copy_host_slice(&mut target, &vec![0.0; lanes * width])?;
+        device
+            .runtime()
+            .enqueue(|transfers| transfers.copy(arena.buffer(slot)?, zeros.buffer()))?;
     }
     drop(copy);
     drop(arena);

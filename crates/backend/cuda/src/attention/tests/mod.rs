@@ -1,8 +1,6 @@
 use super::DenseAttentionPlan;
 use crate::buffers::buffer;
 use crate::device::{CudaDevice, device_error};
-use crate::kernel_source::tile::attention::TileAttention;
-use cutile::prelude::*;
 use infer_core::Result;
 use infer_cuda_kernels::contract::DenseBuffers;
 use infer_kernel_api::attention::{AttentionDescriptor, AttentionMask};
@@ -55,8 +53,9 @@ fn dense_attention_supports_distinct_qk_and_value_dimensions() -> Result<()> {
     let plan = DenseAttentionPlan::new(spec)?;
     let shapes = plan.shapes();
     let device = CudaDevice::new(0)?;
-    let q = device.upload(vec![0.0f32; shapes[0][0] * shapes[0][1]], &shapes[0])?;
-    let k = device.upload(vec![0.0f32; shapes[1][0] * shapes[1][1]], &shapes[1])?;
+    let runtime = device.runtime();
+    let q = runtime.upload(vec![0.0f32; shapes[0][0] * shapes[0][1]])?;
+    let k = runtime.upload(vec![0.0f32; shapes[1][0] * shapes[1][1]])?;
     let width = shapes[2][1] / spec.kv_heads;
     let mut values = vec![0.0f32; shapes[2][0] * shapes[2][1]];
     for token in 0..spec.keys {
@@ -67,26 +66,20 @@ fn dense_attention_supports_distinct_qk_and_value_dimensions() -> Result<()> {
             }
         }
     }
-    let v = device.upload(values, &shapes[2])?;
-    let out = api::zeros::<f32>(&shapes[3])
-        .sync_on(device.stream())
-        .map_err(device_error)?;
-    let family = TileAttention::new(device.ordinal());
-    let graph = device.tile().capture(|scope| {
-        let recording = scope;
+    let v = runtime.upload(values)?;
+    let out = runtime.zeros::<f32>(shapes[3][0] * shapes[3][1])?;
+    let kernels = device.kernels();
+    let graph = device.tile().capture(|recording| {
         let buffers = DenseBuffers {
             out: buffer(&out)?,
-            query: buffer(q.as_ref())?,
-            key: buffer(k.as_ref())?,
-            value: buffer(v.as_ref())?,
+            query: buffer(&q)?,
+            key: buffer(&k)?,
+            value: buffer(&v)?,
         };
-        plan.record(&family, recording, buffers)
+        plan.record(&*kernels.attention, recording, buffers)
     })?;
-    graph
-        .launch()
-        .sync_on(device.stream())
-        .map_err(device_error)?;
-    let actual = device.read(&Arc::new(out))?;
+    runtime.sync(graph.launch())?;
+    let actual = runtime.read(&out)?;
     for token in 0..shapes[3][0] {
         for head in 0..spec.query_heads {
             for lane in 0..width {
@@ -106,5 +99,7 @@ fn dense_attention_supports_distinct_qk_and_value_dimensions() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "cuda-tile")]
 pub mod benchmark;
+#[cfg(feature = "cuda-tile")]
 mod gate;

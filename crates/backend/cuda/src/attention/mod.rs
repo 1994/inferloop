@@ -4,5 +4,4 @@ mod plan;
 pub use plan::DenseAttentionPlan;
 
 #[cfg(test)]
-#[cfg(feature = "cuda-tile")]
 pub(crate) mod tests;

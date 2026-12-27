@@ -197,7 +197,6 @@ impl Workspace {
             .map(|(codes, scales)| (codes, scales))
     }
     #[cfg(test)]
-    #[cfg(feature = "cuda-tile")]
     pub(crate) fn quantized_fp4(
         &self,
         rows: usize,

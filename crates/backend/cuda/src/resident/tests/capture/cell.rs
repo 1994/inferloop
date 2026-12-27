@@ -1,12 +1,10 @@
-//! The cuTile sources of the element-wise state cells, through the contract, against the shared
-//! cases.
+//! Element-wise state cells, through the kernel contract, against the shared cases.
 pub use infer_cuda_acceptance::elementwise as acceptance;
 
 use crate::buffers::buffer;
 use crate::device::{CudaDevice, device_error};
 
 use acceptance::{Case, Op};
-use cutile::prelude::*;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{BinaryOp, UnaryOp};
 use std::time::Instant;
@@ -17,17 +15,13 @@ const TIMED_REPLAYS: u32 = 200;
 const LENGTHS: [usize; 2] = [5120, 1000];
 
 fn check(device: &CudaDevice, case: Case) -> Result<()> {
-    let shape = [case.elements];
-    let first = device.upload(case.first(), &shape)?;
-    let second = device.upload(case.second(), &shape)?;
-    let output = device.upload(vec![f32::NAN; case.elements], &shape)?;
+    let runtime = device.runtime();
+    let first = runtime.upload(case.first())?;
+    let second = runtime.upload(case.second())?;
+    let output = runtime.upload(vec![f32::NAN; case.elements])?;
     let kernels = device.kernels();
     let graph = device.tile().capture(|scope| {
-        let (out, x, y) = (
-            buffer(output.as_ref())?,
-            buffer(first.as_ref())?,
-            buffer(second.as_ref())?,
-        );
+        let (out, x, y) = (buffer(&output)?, buffer(&first)?, buffer(&second)?);
         let state = &kernels.state;
         match case.op {
             Op::Silu => state.unary(scope, UnaryOp::Silu, out, x),
@@ -37,14 +31,9 @@ fn check(device: &CudaDevice, case: Case) -> Result<()> {
         }
         .map_err(device_error)
     })?;
-    let replay = || {
-        graph
-            .launch()
-            .sync_on(device.stream())
-            .map_err(device_error)
-    };
+    let replay = || runtime.sync(graph.launch());
     replay()?;
-    case.check(&device.read_borrowed(&output)?)
+    case.check(&runtime.read(&output)?)
         .map_err(Error::invariant)?;
     let start = Instant::now();
     for _ in 0..TIMED_REPLAYS {
@@ -79,26 +68,20 @@ const SCALE_PARTIAL_WIDTH: usize = 72;
 
 /// Scale `x` by `scalars` through the cuTile state source and return the output.
 fn tile_scale(device: &CudaDevice, x: &[f32], scalars: &[f32]) -> Result<Vec<f32>> {
-    let input = device.upload(x.to_vec(), &[x.len()])?;
-    let gates = device.upload(scalars.to_vec(), &[scalars.len()])?;
-    let output = device.upload(vec![f32::NAN; x.len()], &[x.len()])?;
+    let runtime = device.runtime();
+    let input = runtime.upload(x.to_vec())?;
+    let gates = runtime.upload(scalars.to_vec())?;
+    let output = runtime.upload(vec![f32::NAN; x.len()])?;
     let kernels = device.kernels();
     let graph = device.tile().capture(|scope| {
-        let (out, x, scalar) = (
-            buffer(output.as_ref())?,
-            buffer(input.as_ref())?,
-            buffer(gates.as_ref())?,
-        );
+        let (out, x, scalar) = (buffer(&output)?, buffer(&input)?, buffer(&gates)?);
         kernels
             .state
             .scale(scope, out, x, scalar)
             .map_err(device_error)
     })?;
-    graph
-        .launch()
-        .sync_on(device.stream())
-        .map_err(device_error)?;
-    device.read_borrowed(&output)
+    runtime.sync(graph.launch())?;
+    runtime.read(&output)
 }
 
 /// Rows of `width` values, each scaled by its own gate through the cuTile source, against an

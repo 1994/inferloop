@@ -1,4 +1,4 @@
-//! The cuTile source of the RMS norm cell, through the contract, against the shared cases.
+//! RMS norm cell, through the kernel contract, against the shared cases.
 pub use infer_cuda_acceptance::norm as acceptance;
 
 use super::super::super::norm_lowering::*;
@@ -6,7 +6,6 @@ use crate::buffers::buffer;
 use crate::device::{CudaDevice, device_error};
 
 use acceptance::Case;
-use cutile::prelude::*;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{NormBuffers, NormPlan};
 use std::time::Instant;
@@ -39,11 +38,11 @@ fn cases() -> Vec<Case> {
 }
 
 fn check(device: &CudaDevice, case: Case) -> Result<()> {
-    let shape = [case.rows, case.dimension];
-    let input = device.upload(case.input(), &shape)?;
-    let gate = device.upload(case.gate(), &shape)?;
-    let weight = device.upload(case.weight(), &[case.dimension])?;
-    let output = device.upload(vec![f32::NAN; case.rows * case.dimension], &shape)?;
+    let runtime = device.runtime();
+    let input = runtime.upload(case.input())?;
+    let gate = runtime.upload(case.gate())?;
+    let weight = runtime.upload(case.weight())?;
+    let output = runtime.upload(vec![f32::NAN; case.rows * case.dimension])?;
     let plan = NormPlan {
         layout: layout(case.dimension, case.rows),
         rows: case.rows,
@@ -61,22 +60,17 @@ fn check(device: &CudaDevice, case: Case) -> Result<()> {
                 scope,
                 &plan,
                 NormBuffers {
-                    out: buffer(output.as_ref())?,
-                    x: buffer(input.as_ref())?,
-                    weight: buffer(weight.as_ref())?,
-                    gate: buffer(gate.as_ref())?,
+                    out: buffer(&output)?,
+                    x: buffer(&input)?,
+                    weight: buffer(&weight)?,
+                    gate: buffer(&gate)?,
                 },
             )
             .map_err(device_error)
     })?;
-    let replay = || {
-        graph
-            .launch()
-            .sync_on(device.stream())
-            .map_err(device_error)
-    };
+    let replay = || runtime.sync(graph.launch());
     replay()?;
-    case.check(&device.read_borrowed(&output)?)
+    case.check(&runtime.read(&output)?)
         .map_err(Error::invariant)?;
     let start = Instant::now();
     for _ in 0..TIMED_REPLAYS {

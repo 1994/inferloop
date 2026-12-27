@@ -111,5 +111,4 @@ fn fusion_keeps_the_canonical_dispatch_outside_its_proven_envelope() {
     assert_eq!(fusion(NORM, unscaled), None);
 }
 
-#[cfg(feature = "cuda-tile")]
 mod cell;

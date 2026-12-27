@@ -75,7 +75,6 @@ fn profile_derives_unpaged_prefix_reserve_from_vram_and_snapshot() {
 }
 
 mod copy_runs;
-#[cfg(feature = "cuda-tile")]
 mod cublaslt;
 mod device_primitives;
 mod device_timer;
@@ -86,5 +85,4 @@ mod step_clock;
 #[cfg(feature = "cuda-tile")]
 mod tensors;
 mod toolkit_paths;
-#[cfg(feature = "cuda-tile")]
 mod transfer;

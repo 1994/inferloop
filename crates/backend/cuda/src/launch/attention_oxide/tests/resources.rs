@@ -1,7 +1,6 @@
 //! The SIMT graph must keep its owned operands alive after the caller drops them.
 use super::super::*;
-use cuda_core::f8e4m3fn;
-use cutile::prelude::DeviceOp;
+use crate::kernel_source::runtime::f8e4m3fn;
 use infer_cuda_kernels::contract::{KvBuffers, KvCache};
 
 /// Positions of the fixture's cache.
@@ -44,10 +43,7 @@ fn resource_contract(device: &CudaDevice, support: &Support, lanes: usize) -> Re
     drop((query, keys, values, metadata, table));
     // These allocations may be reclaimed only after the graph releases its resources.
     for _ in 0..REPLAYS {
-        graph
-            .launch()
-            .sync_on(device.stream())
-            .map_err(device_error)?;
+        runtime.sync(graph.launch())?;
         let result = runtime.read(&output)?;
         assert!(
             result.iter().all(|value| value.to_bits() == 0),

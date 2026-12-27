@@ -1,7 +1,6 @@
 use super::super::*;
 use crate::kernel_source::runtime::f8e4m3fn;
 use crate::mlp::Matrix;
-#[cfg(feature = "cuda-tile")]
 use crate::tuning::TilingTable;
 use crate::tuning::resident_gemm::ResidentGemmKey;
 use crate::tuning::resident_gemm::prompt_tile_rows;
@@ -327,7 +326,7 @@ fn fp8_native_candidates_and_lt_exact_gate_cover_tails_and_weight_owners() -> Re
         };
         let second = ProjectionWeight::Fp8(
             codes.clone(),
-            device.runtime().upload(device.read(scales.tensor())?)?,
+            device.runtime().upload(device.runtime().read(scales)?)?,
         );
         assert_eq!(remembered(&second, &identity, choice)?, None);
         assert_eq!(

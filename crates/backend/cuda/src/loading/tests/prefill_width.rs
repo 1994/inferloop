@@ -1,12 +1,12 @@
 //! Real checkpoint, one weight upload, distinct prompt captures and a prediction gate.
 use super::super::{LoadOptions, LoadedModel};
+use crate::kernel_source::runtime::f8e4m3fn;
 use crate::resident::narrow_kv::{KvState, NarrowState};
 use crate::tuning::machine_table_path;
 use crate::{
     device::CudaDevice,
     resident::{BatchOutput, DeviceProgram},
 };
-use cuda_core::f8e4m3fn;
 use infer_core::{Error, ModelId, Result};
 use infer_model_providers::default_registry;
 use serde_json::{Value, json};

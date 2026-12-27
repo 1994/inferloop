@@ -169,5 +169,4 @@ pub(super) fn tune(
 }
 
 #[cfg(test)]
-#[cfg(feature = "cuda-tile")]
 mod tests;

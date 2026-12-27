@@ -217,5 +217,4 @@ pub fn vector_identity() -> &'static str {
 }
 
 #[cfg(test)]
-#[cfg(feature = "cuda-tile")]
 mod tests;

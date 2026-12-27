@@ -860,7 +860,7 @@ impl TunableFamily for Fp8GemmFamily<'_> {
     }
 }
 
-#[cfg(all(test, feature = "cuda-tile"))]
+#[cfg(test)]
 pub(super) fn tune(
     device: &CudaDevice,
     support: &mut vendor_fp8::Support,

@@ -4,7 +4,6 @@
 use super::super::super::grouped_int_tiled::GroupedIntTiled;
 use crate::device::{CudaDevice, asynchronous::block_on};
 use crate::executor::CudaBackend;
-use crate::kernel_source::runtime::Allocation;
 use crate::mlp::{Matrix, ProjectionWeight};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{RowsKernel, RowsPlan};
@@ -111,9 +110,9 @@ fn upload_weight(device: &CudaDevice, format: GroupedIntFormat) -> Result<Upload
 }
 
 fn project(device: &CudaDevice, weight: &ProjectionWeight, rows: usize) -> Result<Vec<f32>> {
-    let input = Allocation::adopt(device.upload(activations(rows), &[rows, COLUMNS])?)?;
-    let output =
-        Allocation::adopt(device.upload(vec![f32::NAN; rows * OUTPUTS], &[rows, OUTPUTS])?)?;
+    let runtime = device.runtime();
+    let input = runtime.upload(activations(rows))?;
+    let output = runtime.upload(vec![f32::NAN; rows * OUTPUTS])?;
     let kernels = device.kernels();
     let plan = RowsPlan {
         kernel: RowsKernel::GroupedInt,
@@ -121,7 +120,7 @@ fn project(device: &CudaDevice, weight: &ProjectionWeight, rows: usize) -> Resul
         outputs: OUTPUTS,
         columns: COLUMNS,
     };
-    let graph = device.runtime().capture(|recording| {
+    let graph = runtime.capture(|recording| {
         kernels.projection.rows(
             recording,
             &plan,
@@ -130,8 +129,8 @@ fn project(device: &CudaDevice, weight: &ProjectionWeight, rows: usize) -> Resul
             weight.weight_ref()?,
         )
     })?;
-    block_on(device.runtime().run(graph.launch()))?;
-    device.read(output.tensor())
+    block_on(runtime.run(graph.launch()))?;
+    runtime.read(&output)
 }
 
 /// One output's expected value and the sum of its absolute products. The int8 kernel sees the

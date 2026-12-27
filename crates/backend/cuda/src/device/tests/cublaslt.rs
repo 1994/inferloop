@@ -2,8 +2,7 @@ use super::super::cublaslt::*;
 use crate::buffers::buffer as tensor_buffer;
 use crate::device::ColdPath;
 use crate::device::{CudaDevice, device_error};
-use crate::kernel_source::runtime::bf16;
-use cutile::prelude::*;
+use crate::kernel_source::runtime::{Allocation, bf16};
 use std::error::Error;
 use std::result::Result;
 use std::time::Instant;
@@ -42,9 +41,10 @@ fn gemm_bf16_matches_reference() -> Result<(), Box<dyn Error>> {
         let weights: Vec<bf16> = (0..n * k).map(|i| bf16::from_f32(sample(2, i))).collect();
         let host_activations: Vec<f32> = activations.iter().map(|v| v.to_f32()).collect();
         let host_weights: Vec<f32> = weights.iter().map(|v| v.to_f32()).collect();
-        let a = device.upload(activations, &[m, k])?;
-        let b = device.upload(weights, &[n, k])?;
-        let out = api::zeros::<f32>(&[m, n]).sync_on(device.stream())?;
+        let runtime = device.runtime();
+        let a = runtime.upload(activations)?;
+        let b = runtime.upload(weights)?;
+        let out = runtime.zeros::<f32>(m * n)?;
         // The first launch pays cuBLAS initialisation and its internal algorithm search, so
         // warm the shape and then time repeats.
         gemm_bf16(
@@ -104,9 +104,10 @@ fn gemm_bf16_replays_inside_a_captured_graph() -> Result<(), Box<dyn Error>> {
     let weights: Vec<bf16> = (0..columns * contraction)
         .map(|i| bf16::from_f32(sample(4, i)))
         .collect();
-    let a = device.upload(activations, &[rows, contraction])?;
-    let b = device.upload(weights, &[columns, contraction])?;
-    let out = api::zeros::<f32>(&[rows, columns]).sync_on(device.stream())?;
+    let runtime = device.runtime();
+    let a = runtime.upload(activations)?;
+    let b = runtime.upload(weights)?;
+    let out = runtime.zeros::<f32>(rows * columns)?;
     let context = context_for(&device).ok_or("no cuBLAS context")?;
     // cuBLAS does host-side work on the first use of a configuration (workspace and algorithm
     // selection), which a capturing stream rejects; run the shape once before recording it.
@@ -131,13 +132,10 @@ fn gemm_bf16_replays_inside_a_captured_graph() -> Result<(), Box<dyn Error>> {
             .foreign(op, Vec::new())
             .map_err(|error| device_error(error.to_string()))
     })?;
-    graph
-        .launch()
-        .sync_on(device.stream())
-        .map_err(device_error)?;
+    runtime.sync(graph.launch())?;
     device.reclaim_barrier(ColdPath::for_test())?;
-    let captured = out.to_host_vec().sync_on(device.stream())?;
-    let direct = api::zeros::<f32>(&[rows, columns]).sync_on(device.stream())?;
+    let captured = runtime.read(&out)?;
+    let direct = runtime.zeros::<f32>(rows * columns)?;
     gemm_bf16(
         &device,
         [rows, columns, contraction],
@@ -146,7 +144,7 @@ fn gemm_bf16_replays_inside_a_captured_graph() -> Result<(), Box<dyn Error>> {
         tensor_buffer(&direct)?,
     )?;
     device.reclaim_barrier(ColdPath::for_test())?;
-    let reference = direct.to_host_vec().sync_on(device.stream())?;
+    let reference = runtime.read(&direct)?;
     let gap = captured
         .iter()
         .zip(&reference)
@@ -159,14 +157,15 @@ fn gemm_bf16_replays_inside_a_captured_graph() -> Result<(), Box<dyn Error>> {
 
 /// Worst absolute error of a device result against an f64 reference, with the reference scale.
 fn reference_error(
-    out: &Tensor<f32>,
+    out: &Allocation<f32>,
     host_activations: &[f32],
     host_weights: &[f32],
     (rows, columns, contraction): (usize, usize, usize),
     device: &CudaDevice,
 ) -> Result<(f64, f64), Box<dyn Error>> {
     let actual = device
-        .read_borrowed(out)
+        .runtime()
+        .read(out)
         .map_err(|error| error.to_string())?;
     let mut worst = 0.0_f64;
     let mut scale = 0.0_f64;

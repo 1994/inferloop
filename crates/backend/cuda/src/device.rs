@@ -216,7 +216,6 @@ mod readback;
 pub(crate) mod step_clock;
 mod upload;
 #[cfg(test)]
-#[cfg(feature = "cuda-tile")]
 pub(crate) use readback::queue_test_gate;
 pub(crate) use upload::PinnedUpload;
 pub(crate) mod cublaslt;

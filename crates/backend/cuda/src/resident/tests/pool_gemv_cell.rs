@@ -1,45 +1,32 @@
-//! The cuTile source of the `pool_gemv_bf16` cell, through the contract, against the shared cases.
+//! `pool_gemv_bf16` cell, through the kernel contract, against the shared cases.
 use crate::buffers::buffer;
-
+use crate::device::{CudaDevice, device_error};
+use crate::kernel_source::runtime::bf16;
 use crate::strategy::LinearTiling;
 pub use infer_cuda_acceptance::pool_gemv as acceptance;
 use infer_cuda_kernels::contract::PoolGemvPlan;
 
-use crate::device::{CudaDevice, device_error};
 use acceptance::{Case, OUTPUTS, ROWS};
-use cutile::half::bf16;
-use cutile::prelude::*;
 use infer_core::{Error, Result};
-use std::sync::Arc;
 
-/// Reduction lengths the cuTile kernel tiles evenly.
+/// Reduction lengths the kernel tiles evenly.
 const COLUMNS: [usize; 3] = [64, 128, 256];
 /// Output tile and reduction tile the cases run with.
 const TILE: (usize, usize) = (16, 64);
 
-fn upload<T: DType>(device: &CudaDevice, data: Vec<T>, shape: &[usize]) -> Result<Tensor<T>> {
-    api::copy_host_vec_to_device(&Arc::new(data))
-        .sync_on(device.stream())
-        .map_err(device_error)?
-        .reshape(shape)
-        .map_err(device_error)
-}
-
 fn check(device: &CudaDevice, case: Case) -> Result<()> {
+    let runtime = device.runtime();
     let columns = case.columns;
-    let input = upload(device, case.input(), &[ROWS, columns])?;
-    let weight = upload(
-        device,
+    let input = runtime.upload(case.input())?;
+    let weight = runtime.upload(
         case.weight_bits()
             .into_iter()
             .map(bf16::from_bits)
             .collect(),
-        &[OUTPUTS, columns],
     )?;
-    let output = upload(device, vec![f32::NAN; ROWS * OUTPUTS], &[ROWS, OUTPUTS])?;
+    let output = runtime.upload(vec![f32::NAN; ROWS * OUTPUTS])?;
     let tile = LinearTiling::new(TILE.0, TILE.1)?;
     let kernels = device.kernels();
-    let weight = Arc::new(weight);
     let graph = device.tile().capture(|scope| {
         kernels
             .projection
@@ -54,15 +41,12 @@ fn check(device: &CudaDevice, case: Case) -> Result<()> {
                 },
                 buffer(&output)?,
                 buffer(&input)?,
-                buffer(weight.as_ref())?,
+                buffer(&weight)?,
             )
             .map_err(device_error)
     })?;
-    graph
-        .launch()
-        .sync_on(device.stream())
-        .map_err(device_error)?;
-    case.check(&device.read_borrowed(&output)?)
+    runtime.sync(graph.launch())?;
+    case.check(&runtime.read(&output)?)
         .map_err(Error::invariant)
 }
 

@@ -1,8 +1,8 @@
 //! The block-residual decoder kernels against the scalar references of the same operators.
 use crate::buffers::buffer;
 use crate::device::{CudaDevice, device_error as error};
+use crate::kernel_source::runtime::Allocation;
 
-use cutile::prelude::*;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     AttentionOperands, BiasedAttention, BlockResidual, HeadClip, Kernels, KvBuffers, KvCache,
@@ -53,23 +53,21 @@ impl Bench {
         Ok(Self { device, kernels })
     }
 
-    fn f32s(&self, values: Vec<f32>) -> Result<Arc<Tensor<f32>>> {
-        let len = values.len();
-        self.device.upload(values, &[len])
+    fn f32s(&self, values: Vec<f32>) -> Result<Allocation<f32>> {
+        self.device.runtime().upload(values)
     }
 
-    fn i32s(&self, values: Vec<i32>) -> Result<Arc<Tensor<i32>>> {
-        let len = values.len();
-        self.device.upload(values, &[len])
+    fn i32s(&self, values: Vec<i32>) -> Result<Allocation<i32>> {
+        self.device.runtime().upload(values)
     }
 
     fn run(&self, record: impl FnOnce(&Recording<'_>) -> Result<()>) -> Result<()> {
         let graph = self.device.tile().capture(record)?;
-        graph.launch().sync_on(self.device.stream()).map_err(error)
+        self.device.runtime().sync(graph.launch())
     }
 
-    fn read(&self, tensor: &Tensor<f32>) -> Result<Vec<f32>> {
-        self.device.read_borrowed(tensor)
+    fn read(&self, tensor: &Allocation<f32>) -> Result<Vec<f32>> {
+        self.device.runtime().read(tensor)
     }
 }
 
@@ -763,7 +761,7 @@ impl ConvCase {
     fn launch(
         &self,
         bench: &Bench,
-        history: &[Arc<Tensor<f32>>],
+        history: &[Allocation<f32>],
         (x, taps): (&[f32], Option<(&[f32], usize)>),
         positions: (Vec<i32>, Rows),
     ) -> Result<Vec<f32>> {
@@ -967,10 +965,7 @@ fn biased_attention_with_sinks_matches_the_reference() -> Result<()> {
             bench.f32s(case.q.clone())?,
             bench.f32s(case.relative.clone())?,
         );
-        let (bk, sk) = (
-            bench.f32s(case.bank.clone())?,
-            bench.f32s(case.sinks.clone())?,
-        );
+        let (bk, sk) = (bench.f32s(case.bank.clone())?, bench.f32s(case.sinks)?);
         let out = bench.f32s(vec![f32::NAN; STEPS * heads * dim])?;
         let metadata = bench.i32s(vec![0, i32::try_from(STEPS).map_err(error)?, 0])?;
         bench.run(|scope| {
@@ -1109,18 +1104,18 @@ fn biased_attention_over_decode_lanes_matches_the_reference() -> Result<()> {
 }
 
 struct BiasedLaunch<'a> {
-    qs: &'a Tensor<f32>,
-    rs: &'a Tensor<f32>,
-    bk: &'a Tensor<f32>,
-    sk: &'a Tensor<f32>,
-    md: &'a Tensor<i32>,
-    out: &'a Tensor<f32>,
+    qs: &'a Allocation<f32>,
+    rs: &'a Allocation<f32>,
+    bk: &'a Allocation<f32>,
+    sk: &'a Allocation<f32>,
+    md: &'a Allocation<i32>,
+    out: &'a Allocation<f32>,
 }
 
 fn run_bf16_biased_attention(
     bench: &Bench,
     cache: KvCache<'_>,
-    table: &Arc<Tensor<i32>>,
+    table: &Allocation<i32>,
     (window, extent, rows, stride): (usize, usize, Rows, usize),
     launch: &BiasedLaunch<'_>,
 ) -> Result<()> {
