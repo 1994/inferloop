@@ -527,6 +527,7 @@ impl Workspace {
         input: Buffer<'_, f32>,
         (rows, columns, hidden): (usize, usize, usize),
     ) -> Result<()> {
+        let pending = self.norm_fp4.take();
         let (ProjectionWeight::Fp4(..), ProjectionWeight::Fp4(..)) = (gate, up) else {
             return Err(device_error("fused SwiGLU weights"));
         };
@@ -546,7 +547,13 @@ impl Workspace {
         if !self.gate_up_swiglu_ready(rows, columns, hidden) {
             return Err(device_error("fused SwiGLU geometry"));
         }
-        self.quantize_swiglu_input((contract, scope), input, input_scale, (rows, columns))?;
+        self.quantize_swiglu_input(
+            (contract, scope),
+            input,
+            input_scale,
+            (rows, columns),
+            pending,
+        )?;
         let missing = || device_error("FP4 quantization workspace missing");
         let (q, qs) = self.buffers.get(&(rows, columns)).ok_or_else(missing)?;
         let (codes, code_scales) = self.buffers.get(&(rows, hidden)).ok_or_else(missing)?;
@@ -614,6 +621,7 @@ impl Workspace {
         (rows, columns, hidden): (usize, usize, usize),
         active_rows: Option<Buffer<'_, i32>>,
     ) -> Result<()> {
+        let pending = self.norm_fp4.take();
         let (ProjectionWeight::Fp4(_, _, gate_global), ProjectionWeight::Fp4(_, _, up_global)) =
             (gate, up)
         else {
@@ -622,7 +630,13 @@ impl Workspace {
         if !self.fp4_swiglu_ready(gate, up, rows, columns, hidden) {
             return Err(device_error("native fused SwiGLU geometry"));
         }
-        self.quantize_swiglu_input((contract, scope), input, input_scale, (rows, columns))?;
+        self.quantize_swiglu_input(
+            (contract, scope),
+            input,
+            input_scale,
+            (rows, columns),
+            pending,
+        )?;
         let missing = || device_error("FP4 quantization workspace missing");
         let (q, qs) = self.buffers.get(&(rows, columns)).ok_or_else(missing)?;
         let (codes, code_scales) = self.buffers.get(&(rows, hidden)).ok_or_else(missing)?;
