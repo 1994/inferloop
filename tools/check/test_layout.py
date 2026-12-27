@@ -401,15 +401,14 @@ class BackflowRatchetTests(unittest.TestCase):
             with self.subTest(baseline), self.assertRaisesRegex(SystemExit, message):
                 check_node_views(root, {"Linear": (view, baseline)})
 
-    def test_captures_walking_the_graph_themselves_may_only_shrink(self):
+    def test_captures_walking_the_graph_themselves_are_rejected(self):
         plan = "let plan = QuantPairPlan::new(graph, weights);\n// QuantPairPlan::new(\n"
+        check_graph_walks(self.tree({f"{CUDA_HOST}/resident/walk.rs": plan}))
         root = self.tree(
             {f"{CUDA_HOST}/resident/walk.rs": plan, f"{CUDA_HOST}/resident/capture.rs": plan}
         )
-        check_graph_walks(root, baseline=1)
-        for baseline, message in ((0, "use resident/walk.rs"), (2, "lower OWN_WALKS")):
-            with self.subTest(baseline), self.assertRaisesRegex(SystemExit, message):
-                check_graph_walks(root, baseline=baseline)
+        with self.assertRaisesRegex(SystemExit, "use resident/walk.rs"):
+            check_graph_walks(root)
 
     def test_capture_literals_stay_in_constructors_and_may_only_shrink(self):
         home = (

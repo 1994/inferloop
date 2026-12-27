@@ -120,7 +120,7 @@ FUSION_MATCHER_NAME = re.compile(r"(?:try_)?record_\w+|match_\w+")
 FUSION_MATCHER_INPUT = re.compile(
     r"\w+:\s*&(?:'\w+\s+)?(?:DataflowGraph|\[TensorNode\])|\(\s*usize,\s*&\[TensorNode\]\)"
 )
-FUSION_DRIVERS = {"resident/capture.rs:record_program", *FUSION_DISPATCHERS}
+FUSION_DRIVERS = {"resident/walk.rs:record_program", *FUSION_DISPATCHERS}
 FUSION_MATCHER_FUNCTIONS = {
     "resident/prefill_projection/norm.rs:match_norm_consumer",
 }
@@ -141,10 +141,9 @@ RUST_STRUCT = re.compile(
     r"^([ \t]*)((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?struct (\w+)[^{};]*\{\n(.*?)\n\1\}",
     re.DOTALL | re.MULTILINE,
 )
-# Captures that still track covered, omitted and quantized nodes themselves: the single-lane
-# program. Only lower this.
+# Every capture walks the graph through `GraphWalk`; no other production module may build its
+# own `QuantPairPlan`.
 GRAPH_WALK = "resident/walk.rs"
-OWN_WALKS = 1
 # `Capture {` construction goes through `BatchBuilder`'s two constructors in `resident/batch/mod.rs`
 # (whole-batch and per-lane); remaining hand-written literals live only in `ragged_program.rs` (1)
 # and `self_draft/graph.rs` (2). Only lower these counts.
@@ -782,21 +781,20 @@ def check_node_views(root=ROOT, views=None):
         print(f"CUDA node views: {count} matches of {operator} outside {view}")
 
 
-def check_graph_walks(root=ROOT, baseline=OWN_WALKS):
-    """A capture visits the graph through `GraphWalk` instead of keeping its own bookkeeping."""
+def check_graph_walks(root=ROOT):
+    """Every capture visits the graph through `GraphWalk`; no other module walks it itself."""
     host = root / CUDA_HOST
-    count = sum(
-        strip_rust_non_code(path.read_text()).count("QuantPairPlan::new(")
+    found = sorted(
+        path.relative_to(host).as_posix()
         for path in production_sources(host)
         if path.relative_to(host).as_posix() != GRAPH_WALK
+        and "QuantPairPlan::new(" in strip_rust_non_code(path.read_text())
     )
     require(
-        count <= baseline,
-        f"{CUDA_HOST}: {count} captures walk the graph themselves, above the baseline {baseline}; "
-        f"use {GRAPH_WALK}",
+        not found,
+        f"{CUDA_HOST}: {found} walk the graph themselves; use {GRAPH_WALK}",
     )
-    require(count == baseline, f"{CUDA_HOST}: own walks fell to {count}; lower OWN_WALKS")
-    print(f"CUDA graph walks: {count} captures outside {GRAPH_WALK}")
+    print(f"CUDA graph walks: every capture walks through {GRAPH_WALK}")
 
 
 def check_capture_literals(

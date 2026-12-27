@@ -12,8 +12,7 @@ use super::attention_decode;
 use super::narrow_kv;
 use super::norm_lowering::layout;
 use super::norm_rope;
-use super::nvfp4_gemm;
-use super::profile;
+use super::nvfp4_gemm::{self, QuantKind};
 use super::projection_lowering::Lowering;
 use super::projection_lowering::Mode;
 use super::projection_lowering::lower;
@@ -186,6 +185,25 @@ pub(super) const FUSED_RUN_ORDER: &[FusedRunEntry] = &[
         modes: &[FusedRunMode::Flat],
     },
 ];
+
+/// Whether a quantized-activation CSE role of `kind` takes priority over a fused run on
+/// [`Capture::record_program`].
+///
+/// Single-row flat decode only defers to FP4 quantized pairs so dense BF16/FP8 grouped GEMVs
+/// still fire; multi-row flat widths defer to all quantized pairs where shared activation
+/// quantization applies.
+pub(super) const fn quant_blocks_fused_run(
+    mode: CaptureMode,
+    lanes: usize,
+    kind: Option<QuantKind>,
+) -> bool {
+    let single_flat = matches!(mode, CaptureMode::Flat) && lanes == 1;
+    match kind {
+        None => false,
+        Some(QuantKind::Fp4(_)) => true,
+        Some(_) => !single_flat,
+    }
+}
 
 pub(super) struct Capture<'a> {
     pub scope: &'a Recording<'a>,
@@ -391,71 +409,6 @@ impl Capture<'_> {
             }
         }
         Ok(())
-    }
-
-    /// Record every node of a program graph, optionally skipping the logits-producing
-    /// node (a prefill graph leaves the logits readout to its `_last` twin).
-    pub(super) fn record_program(
-        &mut self,
-        graph: &DataflowGraph,
-        skip_logits: bool,
-        mut profile: Option<&mut profile::SlotProfile>,
-    ) -> Result<()> {
-        let quant_plan = (self.mode == CaptureMode::Flat)
-            .then(|| nvfp4_gemm::QuantPairPlan::new(graph, self.weights));
-        self.nvfp4.begin_quant_capture();
-        let flat = self.mode == CaptureMode::Flat;
-        let role = |index| {
-            flat.then(|| quant_plan.as_ref().and_then(|plan| plan.role(index)))
-                .flatten()
-        };
-        let mut record = || {
-            let mut index = 0;
-            while let Some(node) = graph.nodes.get(index) {
-                if skip_logits && node.outputs.iter().any(|id| Some(*id) == graph.logits) {
-                    self.nvfp4.enter_quant_node(index, None);
-                    index += 1;
-                    continue;
-                }
-                self.nvfp4.enter_quant_node(index, role(index));
-                if let Some(active_profile) = profile.as_deref_mut() {
-                    active_profile.graph().boundary(self.scope, index, node)?;
-                }
-                // Fused runs (dense BF16 or FP8 projections, or a normed depth mix) only defer to
-                // activation-quantized CSE pairs for FP4 on single-row flat decode, or for all
-                // quantized pairs at multi-row widths where shared activation quantization applies.
-                let single_flat = self.mode == CaptureMode::Flat && self.arena.lanes() == 1;
-                let blocks_run = |entry: Option<nvfp4_gemm::QuantPairRole>| match entry {
-                    None => false,
-                    Some(entry) if single_flat => {
-                        matches!(entry.kind(), nvfp4_gemm::QuantKind::Fp4(_))
-                    }
-                    Some(_) => true,
-                };
-                let grouped = if !blocks_run(role(index)) && !blocks_run(role(index + 1)) {
-                    self.record_fused_run(graph, index, RunState::Owned)?
-                } else {
-                    0
-                };
-                if grouped == 0 {
-                    self.record(node)?;
-                    index += 1;
-                } else {
-                    self.nvfp4.clear_quant_reuse();
-                    for member in index + 1..index + grouped {
-                        self.nvfp4.enter_quant_node(member, None);
-                    }
-                    index += grouped;
-                }
-            }
-            if let Some(active_profile) = profile.as_deref_mut() {
-                active_profile.graph().finish(self.scope)?;
-            }
-            Ok(())
-        };
-        let result = record();
-        self.nvfp4.end_quant_capture();
-        result
     }
 
     /// Record the first fused run in [`FUSED_RUN_ORDER`] eligible for `self.mode` that opens at
@@ -1222,3 +1175,6 @@ impl FusionWorkspace {
         Ok(fusion)
     }
 }
+
+#[cfg(test)]
+mod tests;
