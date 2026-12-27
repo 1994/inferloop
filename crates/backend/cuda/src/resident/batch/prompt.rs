@@ -6,46 +6,34 @@ use super::{
 use crate::attention_profile::precise_prefix_positions;
 use crate::buffers::buffer;
 use crate::constants::{AUX_KERNEL_TILE, METADATA_FIELDS};
-#[cfg(test)]
 use crate::device::cublaslt::Support;
 use crate::device::{PinnedUpload, Readbacks, device_error as error};
 use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::resident::arena::operand_elements;
 use crate::resident::capture::{CaptureMode, RunState};
-use crate::resident::dispatch::{Dispatch32, dispatch32};
 use crate::resident::fusion_batch;
-#[cfg(test)]
 use crate::resident::lowered::facts::{ModelFacts, PreparedFacts};
-#[cfg(test)]
-use crate::resident::lowered::parity::{
-    CaptureTracker, is_active as parity_active, take_prefill_attention_actual,
-};
-#[cfg(test)]
 use crate::resident::lowered::{
-    FusedLaunch, LoweringMode, NodePlan, ProjectionPlan, RecurrentPlan,
+    AttentionPlan, FusedLaunch, LoweredGraph, LoweringMode, NodePlan, RecurrentPlan,
 };
-use crate::resident::prefill_projection::{self, DensePlan};
+use crate::resident::prefill_projection;
 use crate::resident::profile;
 use crate::resident::prompt_nodes::{PromptNodeParams, PromptNodes};
 use crate::resident::prompt_scratch::{Partials, PromptScratch};
 use crate::resident::readout::activations::{readout_graph, take_result};
 use crate::resident::readout::prompt_logits;
-use crate::resident::recurrent_lowering::Lowering as RecurrentLowering;
+use crate::resident::recurrent_lowering::{Lowering as RecurrentLowering, Recurrence};
 use crate::resident::recurrent_prefill;
 #[cfg(test)]
 use crate::resident::tests::prefill_demand;
-use crate::resident::walk::{GraphWalk, writes_logits};
+use crate::resident::walk::{GraphWalk, MlpMerging, QuantReuse};
 use crate::resident::{ActivationArena, ActivationDtype};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{EmbeddingBatchPlan, MediaFeatureRowsPlan, Recording};
-use infer_ir::{FusedRun, RouteScoring, TensorNode, TensorOp};
+use infer_ir::{RouteScoring, TensorNode, TensorOp};
 use infer_spi::media::mrope::ROTARY_AXES;
-#[cfg(test)]
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
-
-/// Leading nodes of a routed-expert run whose quantized-activation roles rule the run out.
-const ROUTED_RUN_ROLES: usize = 2;
 
 /// Per-lane metadata plus the batched owner, the shared prompt sidecar and rotary table.
 type PromptMetadata<'a> = (
@@ -395,21 +383,16 @@ impl BatchBuilder<'_> {
         }
     }
 
-    #[cfg(test)]
-    fn start_prompt_parity(
+    fn lower_prompt_graph(
         &self,
-        walk: &GraphWalk<'_>,
         lanes: usize,
         (include_logits, profiled, single_row_logits): (bool, bool, bool),
-        (recurrent, has_fusion, demand): (
+        (recurrent, has_fusion, retained): (
             &recurrent_prefill::Workspace,
             bool,
-            Option<&prefill_demand::StateDemand>,
+            Option<BTreeSet<usize>>,
         ),
-    ) -> Result<Option<CaptureTracker>> {
-        if !parity_active() {
-            return Ok(None);
-        }
+    ) -> Result<LoweredGraph> {
         let profile = self.device.profile().map_err(error)?;
         let model = ModelFacts::from_weights(self.weights, profile);
         let mut prepared =
@@ -438,116 +421,126 @@ impl BatchBuilder<'_> {
             (lanes, self.capacity),
         );
         prepared.populate_recurrent_prefill(recurrent, lanes);
-        let retained = demand.map(|plan| {
-            (0..self.graph.nodes.len())
-                .filter(|&idx| plan.retains(idx))
-                .collect()
-        });
         let external_rows_len = self.lane_external_owner.map_or(0, Allocation::len);
-        let mode = LoweringMode::Prompt {
-            lanes,
-            include_logits,
-            profiled,
-            single_row_logits,
-            has_external_rows: self.lane_external_owner.is_some(),
-            external_rows_len,
-            has_media_features: self.media_features.is_some(),
-            retained,
-        };
-        let mut tracker = CaptureTracker::start("prompt", self.graph, &model, &prepared, &mode);
-        tracker.mark_mlp_absorbed(&walk.mlp);
-        Ok(Some(tracker))
-    }
-
-    fn try_prompt_fused_run(
-        &mut self,
-        scope: &Recording<'_>,
-        walk: &mut GraphWalk<'_>,
-        arena: &mut ActivationArena,
-        metadata_batch: &Allocation<i32>,
-        index: usize,
-        #[cfg(test)] parity: &mut Option<CaptureTracker>,
-    ) -> Result<bool> {
-        let graph = self.graph;
-        let covered = self
-            .batch_capture(
-                scope,
-                arena,
-                metadata_batch,
-                &mut None,
-                CaptureMode::Batched,
-            )?
-            .record_fused_run(graph, index, RunState::External)?;
-        let Some((kind, covered)) = covered else {
-            return Ok(false);
-        };
-        #[cfg(test)]
-        if let Some(tracker) = parity.as_mut() {
-            tracker.set_fused_run(index, kind, covered);
-        }
-        let _ = kind;
-        // The run writes arena slots a cached narrowed input may share.
-        self.clear_narrow_cache();
-        walk.cover_through(scope, index + covered - 1)?;
-        Ok(true)
+        LoweredGraph::lower(
+            self.graph,
+            &model,
+            &prepared,
+            &LoweringMode::Prompt {
+                lanes,
+                include_logits,
+                profiled,
+                single_row_logits,
+                has_external_rows: self.lane_external_owner.is_some(),
+                external_rows_len,
+                has_media_features: self.media_features.is_some(),
+                retained,
+            },
+        )
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "Dispatches one prompt node through specialized PromptNodes or fallback lowering"
+        reason = "Emits one lowered prompt node with shared metadata and workspaces"
     )]
-    fn record_prompt_step(
+    fn emit_prompt_step(
         &mut self,
         scope: &Recording<'_>,
         walk: &mut GraphWalk<'_>,
-        (index, node): (usize, &TensorNode),
+        (index, node, plan): (usize, &TensorNode, NodePlan),
         arena: &mut ActivationArena,
-        (dense, params): (&DensePlan, PromptNodeParams<'_>),
+        params: PromptNodeParams<'_>,
         metadata: PromptMetadata<'_>,
         workspaces: (
             &Partials,
             &mut recurrent_prefill::Workspace,
-            &mut Option<fusion_batch::Workspace>,
+            Option<&fusion_batch::Workspace>,
         ),
-        #[cfg(test)] parity: &mut Option<CaptureTracker>,
     ) -> Result<()> {
-        let specialized = PromptNodes {
-            device: self.device,
-            graph: self.graph,
-            weights: self.weights,
-            arena,
-            dense,
-            nvfp4: self.nvfp4,
-            delegated: self.delegated.as_deref_mut(),
-            params,
-            #[cfg(test)]
-            tracker: parity.as_mut(),
+        let (metadata_rows, metadata_batch, prefill_info, prefill_rotary) = metadata;
+        let (partials, recurrent, fusion) = workspaces;
+        match plan {
+            NodePlan::Fused(FusedLaunch::DraftFusion { wide }) => {
+                self.clear_narrow_cache();
+                let workspace = fusion.ok_or_else(|| error("missing draft fusion workspace"))?;
+                fusion::record_planned(
+                    self,
+                    scope,
+                    node,
+                    arena,
+                    metadata_rows,
+                    metadata_batch,
+                    workspace,
+                    wide,
+                )
+            }
+            NodePlan::Fused(launch) => {
+                if let Some((kind, expected)) = launch.fused_run()
+                    && !matches!(launch, FusedLaunch::NormRope { .. })
+                {
+                    let graph = self.graph;
+                    let covered = self
+                        .batch_capture(
+                            scope,
+                            arena,
+                            metadata_batch,
+                            &mut None,
+                            CaptureMode::Batched,
+                        )?
+                        .record_fused_run(graph, index, kind, RunState::External)?;
+                    if covered != expected {
+                        return Err(error("lowered prompt fused run span mismatch"));
+                    }
+                    self.clear_narrow_cache();
+                    return walk.cover_through(scope, index + covered - 1);
+                }
+                PromptNodes {
+                    device: self.device,
+                    graph: self.graph,
+                    weights: self.weights,
+                    arena,
+                    nvfp4: self.nvfp4,
+                    delegated: self.delegated.as_deref_mut(),
+                    params,
+                }
+                .emit_fused(scope, walk, index, node, launch)
+            }
+            NodePlan::Projection(proj_plan) => {
+                let handled = PromptNodes {
+                    device: self.device,
+                    graph: self.graph,
+                    weights: self.weights,
+                    arena,
+                    nvfp4: self.nvfp4,
+                    delegated: self.delegated.as_deref_mut(),
+                    params,
+                }
+                .emit_projection(scope, node, proj_plan)?;
+                if !handled {
+                    prefill_projection::record_active(
+                        scope,
+                        node,
+                        arena,
+                        self.weights,
+                        partials,
+                        self.nvfp4,
+                        self.delegated.as_deref_mut(),
+                        Some(buffer(prefill_info)?),
+                    )?;
+                }
+                Ok(())
+            }
+            other => {
+                self.clear_narrow_cache();
+                self.emit_prompt_non_fused(
+                    scope,
+                    (node, other),
+                    arena,
+                    (metadata_rows, metadata_batch, prefill_info, prefill_rotary),
+                    recurrent,
+                )
+            }
         }
-        .record(scope, walk, index, node)?;
-        if specialized {
-            return Ok(());
-        }
-        // Only a projection over an activation manages the narrowed-input cache itself;
-        // a constant-input projection takes the row path and writes arena slots too.
-        if node.op != TensorOp::Linear
-            || node
-                .inputs
-                .first()
-                .is_some_and(|input| self.weights.constants.contains_key(input))
-        {
-            self.clear_narrow_cache();
-        }
-        self.record_prompt_node(
-            scope,
-            node,
-            arena,
-            metadata,
-            workspaces,
-            #[cfg(test)]
-            index,
-            #[cfg(test)]
-            parity,
-        )
     }
 
     fn capture32(
@@ -567,115 +560,56 @@ impl BatchBuilder<'_> {
         let (partials, recurrent, fusion) = workspaces;
         let last = readout == PromptReadout::Logits;
         #[cfg(test)]
-        let demand = (readout == PromptReadout::StateOnly)
-            .then(|| prefill_demand::StateDemand::new(self.graph));
+        let retained: Option<BTreeSet<usize>> = (readout == PromptReadout::StateOnly).then(|| {
+            let demand = prefill_demand::StateDemand::new(self.graph);
+            (0..self.graph.nodes.len())
+                .filter(|&idx| demand.retains(idx))
+                .collect()
+        });
+        #[cfg(not(test))]
+        let retained = None;
         let graph = self.graph;
-        let omit = |index: usize, node: &TensorNode| {
-            #[cfg(test)]
-            if demand.as_ref().is_some_and(|plan| !plan.retains(index)) {
-                return true;
-            }
-            #[cfg(not(test))]
-            let _ = index;
-            !last && writes_logits(graph, node)
-        };
-        let dense = DensePlan::new(graph, prompt_row.and(graph.logits));
-        let params = PromptNodeParams::prompt(
-            prefill_info,
-            prefill_rotary,
-            prompt_row,
-            #[cfg(test)]
-            demand.as_ref(),
-        )?;
+        let params = PromptNodeParams::prompt(prefill_info, prefill_rotary, prompt_row)?;
         let profiled = profile.is_some();
-        let mut walk = GraphWalk::new(
+        let mlp = GraphWalk::prepare_mlp(
             (self.device, graph),
             self.weights,
             arena,
             self.nvfp4,
-            profile.map(|profile| profile.graph(last)),
-            omit,
+            MlpMerging::Library,
         )?;
-        #[cfg(test)]
-        let mut parity = self.start_prompt_parity(
-            &walk,
+        let lowered = self.lower_prompt_graph(
             arena.lanes(),
             (last, profiled, prompt_row.is_some()),
-            (recurrent, fusion.is_some(), demand.as_ref()),
+            (recurrent, fusion.is_some(), retained),
         )?;
+        let mut walk = GraphWalk::from_lowered(
+            graph,
+            self.weights,
+            lowered,
+            mlp,
+            QuantReuse::Enabled,
+            profile.map(|profile| profile.graph(last)),
+        );
         self.nvfp4.begin_quant_capture();
         self.clear_narrow_cache();
         let result = self.device.tile().capture(|scope| {
-            while let Some((index, node)) = walk.next(scope, self.nvfp4)? {
-                // A profiled graph keeps one boundary per node, so it records these per node.
-                if !profiled
-                    && self.prompt_fused_run_eligible(&walk, index)
-                    && self.try_prompt_fused_run(
-                        scope,
-                        &mut walk,
-                        arena,
-                        metadata_batch,
-                        index,
-                        #[cfg(test)]
-                        &mut parity,
-                    )?
-                {
-                    continue;
-                }
-                self.record_prompt_step(
+            while let Some((index, node, plan)) = walk.next(scope, self.nvfp4)? {
+                self.emit_prompt_step(
                     scope,
                     &mut walk,
-                    (index, node),
+                    (index, node, plan),
                     arena,
-                    (&dense, params),
+                    params,
                     (metadata_rows, metadata_batch, prefill_info, prefill_rotary),
-                    (partials, recurrent, fusion),
-                    #[cfg(test)]
-                    &mut parity,
+                    (partials, recurrent, fusion.as_ref()),
                 )?;
             }
             Ok(())
         });
-        #[cfg(test)]
-        if result.is_ok()
-            && let Some(tracker) = parity
-        {
-            tracker.finish(graph);
-        }
         self.clear_narrow_cache();
         self.nvfp4.end_quant_capture();
         result.map_err(error)
-    }
-
-    /// Whether a fused run opening at `index` may run over every prompt row: it neither takes
-    /// nor feeds a quantized-activation role, holds no node of a planned MLP, and reads no
-    /// single-row constant or logits tensor.
-    fn prompt_fused_run_eligible(&self, walk: &GraphWalk<'_>, index: usize) -> bool {
-        let experts = matches!(
-            self.graph.nodes[index].op,
-            TensorOp::MoeRoute { .. } | TensorOp::ExpertLinear { .. }
-        );
-        let nodes = if experts {
-            ROUTED_RUN_ROLES
-        } else {
-            FusedRun::at(self.graph, index).map_or(0, |run| run.nodes())
-        };
-        // A constant data input and the graph's logits hold one row, not the chunk's.
-        let single_row = |member: usize| {
-            let Some(node) = self.graph.nodes.get(member) else {
-                return true;
-            };
-            writes_logits(self.graph, node)
-                || node
-                    .inputs
-                    .first()
-                    .is_some_and(|id| self.weights.constants.contains_key(id))
-        };
-        nodes > 0
-            && walk.readable(index)
-            && !(index..index + nodes).any(|member| {
-                walk.quantizes(member) || walk.mlp.absorbs(member) || single_row(member)
-            })
     }
 
     /// Gather every lane of a target prompt chunk in one launch instead of one per lane.
@@ -813,59 +747,14 @@ impl BatchBuilder<'_> {
         Ok(true)
     }
 
-    #[cfg_attr(
-        test,
-        expect(
-            clippy::too_many_arguments,
-            reason = "Forwards test-only parity tracker alongside prompt capture operands"
-        )
-    )]
-    fn record_prompt_node(
+    fn emit_prompt_recurrent(
         &mut self,
         scope: &Recording<'_>,
-        node: &TensorNode,
+        (node, rec_plan): (&TensorNode, RecurrentPlan),
         arena: &mut ActivationArena,
-        metadata: PromptMetadata<'_>,
-        workspaces: (
-            &Partials,
-            &mut recurrent_prefill::Workspace,
-            &mut Option<fusion_batch::Workspace>,
-        ),
-        #[cfg(test)] index: usize,
-        #[cfg(test)] parity: &mut Option<CaptureTracker>,
+        prefill_info: &Allocation<i32>,
+        recurrent: &mut recurrent_prefill::Workspace,
     ) -> Result<()> {
-        let (metadata, metadata_batch, prefill_info, prefill_rotary) = metadata;
-        let (partials, recurrent, fusion) = workspaces;
-        if self.record_prompt_embedding(scope, node, arena, metadata_batch)?
-            || self.record_prompt_media_feature(scope, node, arena, metadata_batch)?
-        {
-            #[cfg(test)]
-            if let Some(tracker) = parity.as_mut() {
-                tracker.set(index, NodePlan::Batched);
-            }
-            return Ok(());
-        }
-        if let Some(workspace) = fusion.as_mut()
-            && fusion::record(
-                self,
-                scope,
-                node,
-                arena,
-                metadata,
-                metadata_batch,
-                workspace,
-            )?
-        {
-            #[cfg(test)]
-            if let Some(tracker) = parity.as_mut() {
-                let wide = fusion_batch::uses_wide_path(
-                    arena.lanes(),
-                    [workspace.hidden, workspace.columns],
-                );
-                tracker.set(index, NodePlan::Fused(FusedLaunch::DraftFusion { wide }));
-            }
-            return Ok(());
-        }
         recurrent.record_boundary_history(
             scope,
             node,
@@ -874,164 +763,144 @@ impl BatchBuilder<'_> {
             self.states,
             prefill_info,
         )?;
-        if let Some(lowered) = recurrent.lowering(node, self.weights)?
-            && lowered.1 != RecurrentLowering::Rows
-        {
-            #[cfg(test)]
-            if let Some(tracker) = parity.as_mut() {
-                let plan = match lowered.1 {
-                    RecurrentLowering::Chunked { block, wy } => {
-                        RecurrentPlan::DeltaChunked { block, wy }
-                    }
-                    _ => RecurrentPlan::ConvPrefill,
-                };
-                tracker.set(index, NodePlan::Recurrent(plan));
-            }
-            return recurrent.record(
-                scope,
-                node,
-                arena,
-                self.weights,
-                self.states,
-                prefill_info,
-                lowered,
-            );
-        }
-        #[cfg(test)]
-        let _ = take_prefill_attention_actual();
-        if self.record_prompt_dynamic(scope, node, arena, prefill_info, prefill_rotary)? {
-            #[cfg(test)]
-            if let Some(tracker) = parity.as_mut() {
-                let plan = match node.op {
-                    TensorOp::ShortConv { .. } => {
-                        Some(NodePlan::Recurrent(RecurrentPlan::ShortConv))
-                    }
-                    TensorOp::DilatedConv { .. } => {
-                        Some(NodePlan::Recurrent(RecurrentPlan::DilatedConv))
-                    }
-                    TensorOp::Rope { .. } | TensorOp::MoeRoute { .. } => Some(NodePlan::Batched),
-                    _ => take_prefill_attention_actual().map(NodePlan::Attention),
-                };
-                if let Some(plan) = plan {
-                    tracker.set(index, plan);
-                }
-            }
-            return Ok(());
-        }
-        #[cfg(test)]
-        if let Some(tracker) = parity.as_mut() {
-            let plan = match dispatch32(node, self.weights) {
-                Dispatch32::Linear => NodePlan::Projection(ProjectionPlan::Prompt {
-                    bf16_input: arena.tensor_dtype(node.inputs[0]) == Some(ActivationDtype::Bf16),
-                }),
-                Dispatch32::Batched => NodePlan::Batched,
-                Dispatch32::Row => NodePlan::PerLane,
-            };
-            tracker.set(index, plan);
-        }
-        self.record_prompt_dispatch(scope, node, arena, (metadata, prefill_info), partials)
-    }
-
-    /// Record the width-32 dispatch for a node whose special prefill cases did not apply.
-    fn record_prompt_dispatch(
-        &mut self,
-        scope: &Recording<'_>,
-        node: &TensorNode,
-        arena: &mut ActivationArena,
-        (metadata, prefill_info): (&[Allocation<i32>], &Allocation<i32>),
-        partials: &Partials,
-    ) -> Result<()> {
-        match dispatch32(node, self.weights) {
-            Dispatch32::Linear => {
-                prefill_projection::record_active(
+        match rec_plan {
+            RecurrentPlan::ConvPrefill => {
+                let recurrence = Recurrence::of(&node.op)?
+                    .ok_or_else(|| error("expected conv recurrence for ConvPrefill"))?;
+                recurrent.record(
                     scope,
                     node,
                     arena,
                     self.weights,
-                    partials,
-                    self.nvfp4,
-                    self.delegated.as_deref_mut(),
-                    Some(buffer(prefill_info)?),
+                    self.states,
+                    prefill_info,
+                    (recurrence, RecurrentLowering::ConvPrefill),
+                )
+            }
+            RecurrentPlan::DeltaChunked { block, wy } => {
+                let recurrence = Recurrence::of(&node.op)?
+                    .ok_or_else(|| error("expected delta recurrence for DeltaChunked"))?;
+                recurrent.record(
+                    scope,
+                    node,
+                    arena,
+                    self.weights,
+                    self.states,
+                    prefill_info,
+                    (recurrence, RecurrentLowering::Chunked { block, wy }),
+                )
+            }
+            RecurrentPlan::ShortConv | RecurrentPlan::DilatedConv => self
+                .batch_capture(scope, arena, prefill_info, &mut None, CaptureMode::Prefill)?
+                .record_recurrent_lowering(node, RecurrentLowering::Step),
+            _ => Err(error("unexpected prompt recurrent plan")),
+        }
+    }
+
+    fn emit_prompt_non_fused(
+        &mut self,
+        scope: &Recording<'_>,
+        (node, plan): (&TensorNode, NodePlan),
+        arena: &mut ActivationArena,
+        metadata: PromptMetadata<'_>,
+        recurrent: &mut recurrent_prefill::Workspace,
+    ) -> Result<()> {
+        let (metadata_rows, metadata_batch, prefill_info, prefill_rotary) = metadata;
+        match plan {
+            NodePlan::Recurrent(rec_plan) => {
+                self.emit_prompt_recurrent(scope, (node, rec_plan), arena, prefill_info, recurrent)
+            }
+            NodePlan::Attention(attn_plan) => {
+                if let AttentionPlan::PerLane(kind) = attn_plan {
+                    let lowering = kind.capture_lowering();
+                    for (lane, meta) in metadata_rows.iter().enumerate().take(self.width) {
+                        self.lane_capture(
+                            scope,
+                            arena,
+                            meta,
+                            LaneMode::Row(lane),
+                            LaneState::Program,
+                        )?
+                        .record_row_attention_lowering(node, lane, lowering)?;
+                    }
+                    Ok(())
+                } else {
+                    let lowering = attn_plan
+                        .capture_lowering()
+                        .ok_or_else(|| error("unexpected prompt attention plan"))?;
+                    self.batch_capture(scope, arena, prefill_info, &mut None, CaptureMode::Prefill)?
+                        .record_attention_lowering(node, lowering)
+                }
+            }
+            NodePlan::Batched => self.emit_prompt_batched(
+                scope,
+                node,
+                arena,
+                (metadata_rows, metadata_batch, prefill_info, prefill_rotary),
+            ),
+            NodePlan::PerLane => {
+                recurrent.record_boundary_history(
+                    scope,
+                    node,
+                    arena,
+                    self.weights,
+                    self.states,
+                    prefill_info,
                 )?;
-            }
-            Dispatch32::Batched => {
-                self.batch_capture(scope, arena, &metadata[0], &mut None, CaptureMode::Batched)?
-                    .record(node)?;
-            }
-            Dispatch32::Row => {
-                // Row kernels take scalar per-lane inputs, so a fused program records
-                // its embedding and normalization against that lane's own hidden.
-                for (lane, meta) in metadata.iter().enumerate().take(self.width) {
+                for (lane, meta) in metadata_rows.iter().enumerate().take(self.width) {
                     self.lane_capture(scope, arena, meta, LaneMode::Row(lane), LaneState::Program)?
                         .record_row(node, lane)?;
                 }
+                Ok(())
             }
+            _ => Err(error("unexpected non-fused prompt node plan")),
         }
-        Ok(())
     }
 
-    /// Record a prompt-wide sequence kernel for dynamic `RoPE`, attention, short-convolution or
-    /// sigmoid-routing nodes.
-    fn record_prompt_dynamic(
+    fn emit_prompt_batched(
         &mut self,
         scope: &Recording<'_>,
         node: &TensorNode,
         arena: &mut ActivationArena,
-        prefill_info: &Allocation<i32>,
-        prefill_rotary: Option<&Allocation<i32>>,
-    ) -> Result<bool> {
-        let dynamic = !node
-            .inputs
-            .iter()
-            .any(|id| self.weights.constants.contains_key(id));
-        // Sequence operators may read learned constants (a bias bank, sinks, taps, a routing
-        // correction) after their data rows; the data rows decide.
-        let rows_dynamic = node
-            .inputs
-            .first()
-            .is_some_and(|id| !self.weights.constants.contains_key(id));
+        (metadata_rows, metadata_batch, prefill_info, prefill_rotary): PromptMetadata<'_>,
+    ) -> Result<()> {
         match node.op {
-            TensorOp::Rope { .. } if dynamic => {
+            TensorOp::Embedding => {
+                if !self.record_prompt_embedding(scope, node, arena, metadata_batch)? {
+                    return Err(error("lowered prompt embedding declined"));
+                }
+                Ok(())
+            }
+            TensorOp::MediaFeature { .. } if self.media_features.is_some() => {
+                if !self.record_prompt_media_feature(scope, node, arena, metadata_batch)? {
+                    return Err(error("lowered prompt media feature declined"));
+                }
+                Ok(())
+            }
+            TensorOp::Rope { .. } => {
                 let (metadata, mode) = prefill_rotary
                     .map_or((prefill_info, CaptureMode::Prefill), |rotary| {
                         (rotary, CaptureMode::PrefillRotary)
                     });
-                self.record_prompt_sequence(scope, node, arena, metadata, mode)?;
+                self.batch_capture(scope, arena, metadata, &mut None, mode)?
+                    .record(node)
             }
-            // One launch takes the chunk's rows under `[base, count, offset]`: attention appends
-            // and attends every real row, a convolution carries its history through the chunk,
-            // and sigmoid routing sends padding rows to no expert.
-            TensorOp::Attention { .. }
-            | TensorOp::ShortConv { .. }
-            | TensorOp::DilatedConv { .. }
-            | TensorOp::MoeRoute {
+            TensorOp::MoeRoute {
                 scoring: RouteScoring::Sigmoid { .. },
                 ..
-            } if rows_dynamic => {
-                self.record_prompt_sequence(
+            } => self
+                .batch_capture(scope, arena, prefill_info, &mut None, CaptureMode::Prefill)?
+                .record(node),
+            _ => self
+                .batch_capture(
                     scope,
-                    node,
                     arena,
-                    prefill_info,
-                    CaptureMode::Prefill,
-                )?;
-            }
-            _ => return Ok(false),
+                    &metadata_rows[0],
+                    &mut None,
+                    CaptureMode::Batched,
+                )?
+                .record(node),
         }
-        Ok(true)
-    }
-
-    /// Record one prompt-wide sequence kernel against a chosen metadata binding.
-    fn record_prompt_sequence(
-        &mut self,
-        scope: &Recording<'_>,
-        node: &TensorNode,
-        arena: &mut ActivationArena,
-        metadata: &Allocation<i32>,
-        mode: CaptureMode,
-    ) -> Result<()> {
-        self.batch_capture(scope, arena, metadata, &mut None, mode)?
-            .record(node)
     }
 }
 

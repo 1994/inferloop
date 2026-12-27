@@ -133,8 +133,8 @@ QUOTE_PRODUCTS = 20
 # Operators with one shared view, and how often other modules match their nodes themselves: mostly
 # code that dispatches on the operator to record it, which is fine. Only lower the counts.
 NODE_VIEWS = {
-    "Linear": ("resident/weights/projection.rs", 33),
-    "Attention": ("resident/dense_attention.rs", 29),
+    "Linear": ("resident/weights/projection.rs", 26),
+    "Attention": ("resident/dense_attention.rs", 26),
 }
 # Attributes, name and fields of a struct that rustfmt laid out, at any indentation.
 RUST_STRUCT = re.compile(

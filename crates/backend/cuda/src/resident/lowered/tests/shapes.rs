@@ -1,7 +1,11 @@
-//! Edge-case tests for converted pure shape checks and the [`CaptureTracker`] parity harness.
-use super::{GraphFixture, HIDDEN, NORM_EPSILON, default_model, default_prepared, dense_fact};
-use crate::resident::lowered::parity::{CaptureTracker, assert_zero_mismatches, verify_captures};
-use crate::resident::lowered::{FusedLaunch, LoweredGraph, LoweringMode, NodePlan, ProjectionPlan};
+//! Edge-case tests for converted pure shape checks and [`LoweredGraph`] dispatch contracts.
+use super::{GraphFixture, HIDDEN, NORM_EPSILON, default_model, default_prepared};
+use crate::resident::attention_lowering::Lowering as AttentionLowering;
+use crate::resident::capture::FusedRunKind;
+use crate::resident::lowered::{
+    AttentionPlan, FusedLaunch, LoweredGraph, LoweringMode, NodePlan, PerLaneAttentionKind,
+    PrefillAttentionKind,
+};
 use infer_core::Result;
 use infer_cuda_kernels::contract::{
     ExpertPlan, RoutePlan, hc_up_gate_columns_supported, moe_raw_fused_format,
@@ -155,44 +159,35 @@ fn scatter_norm_falls_back_to_gated_add_scatter_when_width_unsupported() -> Resu
 }
 
 #[test]
-fn capture_tracker_detects_matching_and_divergent_plans() -> Result<()> {
-    let mut fixture = GraphFixture::new();
-    let input = fixture.input_activation(HIDDEN)?;
-    let weight = fixture.constant(&[HIDDEN, HIDDEN])?;
-    let output = fixture.activation(HIDDEN)?;
-    fixture.node(TensorOp::Linear, &[input, weight], &[output], &[])?;
-    let graph = fixture.finish(Some(output), None);
-
-    let mut model = default_model();
-    model.constants.insert(weight);
-    model.projections.insert(weight, dense_fact(HIDDEN, HIDDEN));
-    model.kernels.dense_segments = false;
-    let prepared = default_prepared();
-    let mode = LoweringMode::Flat { skip_logits: false };
-
-    let ((), ok_summary) = verify_captures(|| {
-        let mut tracker = CaptureTracker::start("flat", &graph, &model, &prepared, &mode);
-        tracker.set(
-            0,
-            NodePlan::Projection(ProjectionPlan::Single { bf16_input: false }),
-        );
-        tracker.finish(&graph);
-    });
-    assert_eq!(ok_summary.total_graphs(), 1);
-    assert_eq!(ok_summary.total_nodes(), 1);
-    assert_zero_mismatches(&ok_summary);
-
-    let ((), bad_summary) = verify_captures(|| {
-        let mut tracker = CaptureTracker::start("flat", &graph, &model, &prepared, &mode);
-        tracker.set(0, NodePlan::Batched);
-        tracker.finish(&graph);
-    });
-    let mismatches = bad_summary.mismatches();
-    assert_eq!(mismatches.len(), 1);
-    assert!(
-        mismatches[0].contains("flat: node[0]") && mismatches[0].contains("diverged"),
-        "unexpected mismatch text: {}",
-        mismatches[0]
+fn lowered_graph_fused_run_and_attention_lowering_mappings_are_total() {
+    assert_eq!(
+        FusedLaunch::DenseGroup { nodes: 3 }.fused_run(),
+        Some((FusedRunKind::DenseGroup, 3))
     );
-    Ok(())
+    assert_eq!(
+        FusedLaunch::NormRope { nodes: 2 }.fused_run(),
+        Some((FusedRunKind::NormRopeFlat, 2))
+    );
+    assert_eq!(FusedLaunch::DraftFusion { wide: true }.fused_run(), None);
+    assert_eq!(
+        AttentionPlan::Split.capture_lowering(),
+        Some(AttentionLowering::Split)
+    );
+    assert_eq!(
+        AttentionPlan::Decode.capture_lowering(),
+        Some(AttentionLowering::Decode)
+    );
+    assert_eq!(
+        AttentionPlan::PerLane(PerLaneAttentionKind::Split).capture_lowering(),
+        Some(AttentionLowering::Split)
+    );
+    assert_eq!(
+        AttentionPlan::Prefill(PrefillAttentionKind::Bf16Mma).capture_lowering(),
+        Some(AttentionLowering::Mma)
+    );
+    assert_eq!(
+        AttentionPlan::Prefill(PrefillAttentionKind::Tiled(16)).capture_lowering(),
+        Some(AttentionLowering::Tiled(16))
+    );
+    assert_eq!(AttentionPlan::Grouped.capture_lowering(), None);
 }

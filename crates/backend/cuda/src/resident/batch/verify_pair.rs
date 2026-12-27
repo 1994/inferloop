@@ -6,26 +6,20 @@ use crate::constants::{
 };
 use crate::device::{CudaDevice, PinnedUpload, Readbacks, device_error as error};
 use crate::kernel_source::runtime::{Allocation, Graph};
-use crate::resident::attention_lowering::{Lowering, Mode, lower};
+use crate::resident::attention_lowering::Lowering as AttentionLowering;
 use crate::resident::batch_projection::{self, Lane};
 use crate::resident::capture::{CaptureMode, FusionWorkspace, checkpoint};
-use crate::resident::dense_attention::DenseAttention;
-use crate::resident::dispatch::{Dispatch32, dispatch32};
 use crate::resident::geometry::ProgramGeometry;
-#[cfg(test)]
 use crate::resident::lowered::facts::{ModelFacts, PreparedFacts};
-#[cfg(test)]
-use crate::resident::lowered::parity::{CaptureTracker, is_active as parity_active};
-#[cfg(test)]
-use crate::resident::lowered::{AttentionPlan, LoweringMode, NodePlan, ProjectionPlan};
+use crate::resident::lowered::{
+    AttentionPlan, LoweredGraph, LoweringMode, NodePlan, ProjectionPlan,
+};
 use crate::resident::profile;
 use crate::resident::prompt_scratch::Partials;
 use crate::resident::readout::activations::{readout_graph, take_readout, take_result};
 use crate::resident::readout::token_readout;
 use crate::resident::recurrent_prefill;
 use crate::resident::walk::{GraphWalk, QuantReuse, writes_logits};
-#[cfg(test)]
-use crate::resident::weights::activation::ActivationDtype;
 use crate::resident::{ActivationArena, ProgramWeights};
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
@@ -33,9 +27,7 @@ use infer_cuda_kernels::contract::{
 };
 use infer_ir::{StateKind, TensorNode, TensorOp, TensorStorage};
 use infer_spi::media::mrope::ROTARY_AXES;
-use std::collections::BTreeMap;
-#[cfg(test)]
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 impl BatchBuilder<'_> {
     /// Batch graph plus every prompt graph the program captures, narrowest first.
@@ -243,61 +235,6 @@ impl BatchBuilder<'_> {
         })
     }
 
-    /// Record a verification node once over the batched arena the lanes alias: projections read
-    /// and write every lane's row in place, and stateless nodes cover all rows in one launch.
-    /// False leaves the node to the per-lane path.
-    fn record_shared(
-        &mut self,
-        scope: &Recording<'_>,
-        node: &TensorNode,
-        arena: &mut ActivationArena,
-        metadata: &Allocation<i32>,
-    ) -> Result<bool> {
-        match dispatch32(node, self.weights) {
-            Dispatch32::Linear if !self.weights.constants.contains_key(&node.inputs[0]) => {
-                batch_projection::record_slots(
-                    scope,
-                    node,
-                    arena,
-                    self.weights,
-                    (self.nvfp4, None),
-                    None,
-                )?;
-            }
-            Dispatch32::Batched => {
-                self.batch_capture(scope, arena, metadata, &mut None, CaptureMode::Batched)?
-                    .record(node)?;
-            }
-            Dispatch32::Linear | Dispatch32::Row => return Ok(false),
-        }
-        Ok(true)
-    }
-
-    /// How this attention node lowers across the verification lanes.
-    fn verify_lowering(
-        &self,
-        node: &TensorNode,
-        lanes: &[Lane],
-        prefill: Option<bool>,
-    ) -> Option<Lowering> {
-        let attention = DenseAttention::of(node)?;
-        let id = attention.state?;
-        let operands = prefill.is_none()
-            && !self.weights.constants.contains_key(&node.inputs[0])
-            && self.fp8_states.contains_key(&id)
-            && lanes.iter().all(|lane| !lane.checkpoints.contains_key(&id));
-        let mode = Mode::Verify {
-            lanes: lanes.len(),
-            operands,
-        };
-        Some(lower(
-            mode,
-            attention.window,
-            self.attention
-                .prepared(attention.query_heads, attention.head_dim),
-        ))
-    }
-
     /// Verification lanes append their rows, then attend in one grouped launch that reads each
     /// KV block once for all three lanes.
     fn record_verify_attention(
@@ -380,16 +317,12 @@ impl BatchBuilder<'_> {
         )
     }
 
-    #[cfg(test)]
-    fn start_verify_pair_parity(
+    fn lower_verify_pair(
         &self,
         lanes: &[Lane],
         prefill: Option<bool>,
         shared_arena: bool,
-    ) -> Result<Option<CaptureTracker>> {
-        if !parity_active() {
-            return Ok(None);
-        }
+    ) -> Result<LoweredGraph> {
         let profile = self.device.profile().map_err(error)?;
         let model = ModelFacts::from_weights(self.weights, profile);
         let mut prepared = PreparedFacts::from_workspaces(
@@ -410,8 +343,7 @@ impl BatchBuilder<'_> {
             self.fp8_states,
             &checkpointed,
         );
-        Ok(Some(CaptureTracker::start(
-            "verify_pair",
+        LoweredGraph::lower(
             self.graph,
             &model,
             &prepared,
@@ -420,7 +352,7 @@ impl BatchBuilder<'_> {
                 prefill,
                 shared_arena,
             },
-        )))
+        )
     }
 
     fn record_verify_pair_lanes(
@@ -430,6 +362,7 @@ impl BatchBuilder<'_> {
         lanes: &mut [Lane],
         logits: bool,
         prefill: Option<bool>,
+        attention_lowering: Option<AttentionLowering>,
     ) -> Result<()> {
         let width = lanes.len();
         for (index, lane) in lanes.iter_mut().enumerate() {
@@ -443,6 +376,10 @@ impl BatchBuilder<'_> {
                 LaneMode::Flat(index),
                 LaneState::Program,
             )?;
+            if let Some(lowering) = attention_lowering {
+                capture.record_attention_lowering(node, lowering)?;
+                continue;
+            }
             let snapshot = prefill
                 .is_none()
                 .then(|| node.states.first())
@@ -472,87 +409,79 @@ impl BatchBuilder<'_> {
         prefill: Option<bool>,
         mut shared: Option<&mut ActivationArena>,
     ) -> Result<Graph> {
-        let width = lanes.len();
         let device = self.device;
         let graph = self.graph;
-        #[cfg(test)]
-        let mut tracker = self.start_verify_pair_parity(lanes, prefill, shared.is_some())?;
-        let mut walk = GraphWalk::unmerged(
-            graph,
-            self.weights,
-            QuantReuse::Disabled,
-            None,
-            |_, node| prefill == Some(false) && writes_logits(graph, node),
-        );
+        let lowered = self.lower_verify_pair(lanes, prefill, shared.is_some())?;
+        let mut walk =
+            GraphWalk::unmerged(graph, self.weights, lowered, QuantReuse::Disabled, None);
         self.nvfp4.end_quant_capture();
         let result = device.tile().capture(|scope| {
-            while let Some((node_index, node)) = walk.next(scope, self.nvfp4)? {
+            while let Some((_, node, plan)) = walk.next(scope, self.nvfp4)? {
                 let logits = writes_logits(graph, node);
-                if let Some(arena) = shared.as_deref_mut()
-                    && self.record_shared(scope, node, arena, &lanes[0].metadata)?
-                {
-                    #[cfg(test)]
-                    if let Some(tracker) = tracker.as_mut() {
-                        let plan = match dispatch32(node, self.weights) {
-                            Dispatch32::Linear => NodePlan::Projection(ProjectionPlan::Slots {
-                                bf16_input: arena.tensor_dtype(node.inputs[0])
-                                    == Some(ActivationDtype::Bf16),
-                                vendor: false,
-                                arithmetic_rows: None,
-                                lora_overlay: false,
-                            }),
-                            _ => NodePlan::Batched,
-                        };
-                        tracker.set(node_index, plan);
+                match plan {
+                    NodePlan::Projection(ProjectionPlan::Slots { .. }) => {
+                        let arena = shared
+                            .as_deref_mut()
+                            .ok_or_else(|| error("missing shared arena for lowered verify slot"))?;
+                        batch_projection::record_slots(
+                            scope,
+                            node,
+                            arena,
+                            self.weights,
+                            (self.nvfp4, None),
+                            None,
+                        )?;
                     }
-                    let _ = node_index;
-                    continue;
-                }
-                if width > 1
-                    && node.op == TensorOp::Linear
-                    && !(logits && prefill.is_some())
-                    && lanes[0].arena.activation_bf16(node.inputs[0]).is_err()
-                {
-                    #[cfg(test)]
-                    if let Some(tracker) = tracker.as_mut() {
-                        tracker.set(
-                            node_index,
-                            NodePlan::Projection(ProjectionPlan::GatheredRows),
-                        );
+                    NodePlan::Batched => {
+                        let arena = shared.as_deref_mut().ok_or_else(|| {
+                            error("missing shared arena for lowered verify batch")
+                        })?;
+                        self.batch_capture(
+                            scope,
+                            arena,
+                            &lanes[0].metadata,
+                            &mut None,
+                            CaptureMode::Batched,
+                        )?
+                        .record(node)?;
                     }
-                    batch_projection::record(
-                        scope,
-                        node,
-                        lanes,
-                        self.weights,
-                        projections,
-                        self.nvfp4,
-                    )?;
-                    continue;
-                }
-                if self.verify_lowering(node, lanes, prefill) == Some(Lowering::Grouped) {
-                    #[cfg(test)]
-                    if let Some(tracker) = tracker.as_mut() {
-                        tracker.set(node_index, NodePlan::Attention(AttentionPlan::Grouped));
+                    NodePlan::Projection(ProjectionPlan::GatheredRows) => {
+                        batch_projection::record(
+                            scope,
+                            node,
+                            lanes,
+                            self.weights,
+                            projections,
+                            self.nvfp4,
+                        )?;
                     }
-                    self.record_verify_attention(scope, node, lanes)?;
-                    continue;
+                    NodePlan::Attention(AttentionPlan::Grouped) => {
+                        self.record_verify_attention(scope, node, lanes)?;
+                    }
+                    NodePlan::Attention(AttentionPlan::PerLane(kind)) => {
+                        self.record_verify_pair_lanes(
+                            scope,
+                            node,
+                            lanes,
+                            logits,
+                            prefill,
+                            Some(kind.capture_lowering()),
+                        )?;
+                    }
+                    NodePlan::PerLane => {
+                        self.record_verify_pair_lanes(scope, node, lanes, logits, prefill, None)?;
+                    }
+                    NodePlan::Fused(_)
+                    | NodePlan::Projection(_)
+                    | NodePlan::Attention(_)
+                    | NodePlan::Recurrent(_) => {
+                        return Err(error("unexpected verify pair node plan"));
+                    }
+                    NodePlan::Omitted | NodePlan::Covered { .. } => {}
                 }
-                #[cfg(test)]
-                if let Some(tracker) = tracker.as_mut() {
-                    tracker.set(node_index, NodePlan::PerLane);
-                }
-                let _ = node_index;
-                self.record_verify_pair_lanes(scope, node, lanes, logits, prefill)?;
             }
             Ok(())
         });
-        #[cfg(test)]
-        if result.is_ok()
-            && let Some(tracker) = tracker
-        {
-            tracker.finish(graph);
-        }
         self.nvfp4.end_quant_capture();
         result.map_err(error)
     }

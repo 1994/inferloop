@@ -68,13 +68,6 @@ pub fn scale_tile_bytes(
 
 impl Workspace {
     /// Read-only check matching [`Self::prepare_library_mlp`] after preparation.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Consumed by LoweredGraph (T9 Step 1 parity, Step 2 production)"
-        )
-    )]
     pub(crate) fn library_mlp_prepared(&self, extents: MlpExtents) -> bool {
         let MlpExtents {
             rows,

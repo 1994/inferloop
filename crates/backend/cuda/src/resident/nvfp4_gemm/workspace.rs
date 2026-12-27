@@ -281,37 +281,16 @@ impl Workspace {
     }
 
     /// Whether native SM120+ `mma.sync.m16n8k64` NVFP4 kernels are supported on this device.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Consumed by LoweredGraph (T9 Step 1 parity, Step 2 production)"
-        )
-    )]
     pub(crate) const fn native_fp4_mma(&self) -> bool {
         self.native_fp4_mma
     }
 
     /// Prepared `(rows, columns)` FP4 activation buffer shapes.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Consumed by LoweredGraph (T9 Step 1 parity, Step 2 production)"
-        )
-    )]
     pub(crate) fn fp4_buffer_keys(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.buffers.keys().copied()
     }
 
     /// Prepared `(rows, columns, scale_columns)` FP8 activation buffer shapes.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Consumed by LoweredGraph (T9 Step 1 parity, Step 2 production)"
-        )
-    )]
     pub(crate) fn fp8_buffer_keys(&self) -> impl Iterator<Item = Fp8Key> + '_ {
         self.fp8.keys().copied()
     }

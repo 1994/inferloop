@@ -1,6 +1,4 @@
 //! Fused per-head RMS normalization + rotary position embedding dispatch.
-#[cfg(test)]
-use super::tests::prefill_demand;
 use super::{ActivationArena, ActivationDtype, ProgramWeights};
 use crate::buffers::buffer;
 use crate::constants::METADATA_FIELDS;
@@ -107,7 +105,6 @@ pub(super) fn record_prompt(
     arena: &ActivationArena,
     weights: &ProgramWeights,
     (prefill_info, prefill_rotary): (&Allocation<i32>, Option<&Allocation<i32>>),
-    #[cfg(test)] demand: Option<&prefill_demand::StateDemand>,
 ) -> Result<Option<usize>> {
     let Some(fused) = FusedRun::at(graph, index) else {
         return Ok(None);
@@ -123,12 +120,6 @@ pub(super) fn record_prompt(
         return Ok(None);
     }
     let consumed = fused.nodes();
-    #[cfg(test)]
-    if let Some(plan) = demand
-        && (index..index + consumed).any(|node_index| !plan.retains(node_index))
-    {
-        return Ok(None);
-    }
     let (metadata, mode) = prefill_rotary.map_or((prefill_info, RopeMode::Prompt), |rotary| {
         (rotary, RopeMode::PromptAxes)
     });

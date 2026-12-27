@@ -4,12 +4,9 @@ use crate::constants::AUX_KERNEL_TILE;
 use crate::constants::METADATA_FIELDS;
 use crate::device::device_error as error;
 use crate::kernel_source::runtime::Allocation;
-use crate::resident::arena::operand_elements;
 #[cfg(test)]
-use crate::resident::fusion_batch::{CAPTURES, DISABLED};
-use crate::resident::fusion_batch::{
-    DEPTH, TILE, Workspace, batched, legacy_rows_path, uses_wide_path,
-};
+use crate::resident::fusion_batch::CAPTURES;
+use crate::resident::fusion_batch::{DEPTH, TILE, Workspace, batched};
 use crate::resident::weights::FusionWeights;
 use crate::resident::{
     ActivationArena,
@@ -21,7 +18,7 @@ use infer_cuda_kernels::contract::{
     Buffer, EmbeddingBatchPlan, FusionNormBuffers, FusionNormPlan, FusionShape, LinearRowsPlan,
     Recording,
 };
-use infer_ir::{TensorNode, TensorOp};
+use infer_ir::TensorNode;
 /// Returns false before recording when this embedding is outside the validated capability.
 /// Gather every lane's embedding row in one launch.
 fn gather(
@@ -56,7 +53,13 @@ fn gather(
         .map_err(error)
 }
 
-pub(in crate::resident) fn record(
+/// Record the lowered draft-fusion embedding launch using either the wide vendor path or legacy
+/// per-lane norm + `linear_rows` path.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Forwards capture builder, recording, node, arena, metadata, workspace, and lowered path"
+)]
+pub(in crate::resident) fn record_planned(
     builder: &mut BatchBuilder<'_>,
     scope: &Recording<'_>,
     node: &TensorNode,
@@ -64,39 +67,21 @@ pub(in crate::resident) fn record(
     metadata: &[Allocation<i32>],
     metadata_batch: &Allocation<i32>,
     workspace: &Workspace,
-) -> Result<bool> {
-    #[cfg(test)]
-    if DISABLED.get() {
-        return Ok(false);
-    }
-    let Some(&[output_id]) = node.outputs.as_array() else {
-        return Ok(false);
-    };
-    if node.op != TensorOp::Embedding {
-        return Ok(false);
-    }
-    let Some(fusion) = &builder.weights.fusion else {
-        return Ok(false);
-    };
-    let rows = arena.lanes();
-    let shape = [workspace.hidden, workspace.columns];
-    if uses_wide_path(rows, shape) {
+    wide: bool,
+) -> Result<()> {
+    if wide {
         return record_wide(builder, scope, node, arena, metadata_batch, workspace);
     }
-    if !legacy_rows_path(rows, shape, fusion.tiling) {
-        return Ok(false);
-    }
+    let Some(&[output_id]) = node.outputs.as_array() else {
+        return Err(error("fusion batch output binding"));
+    };
+    let fusion = builder
+        .weights
+        .fusion
+        .as_ref()
+        .ok_or_else(|| error("missing fusion batch weights"))?;
+    let rows = arena.lanes();
     let slot = arena.slot(output_id).map_err(error)?;
-    if operand_elements(
-        &builder.graph.tensors,
-        false,
-        arena.single_row(),
-        output_id,
-        rows,
-    ) != Some(rows * workspace.hidden)
-    {
-        return Ok(false);
-    }
     if metadata.len() < rows || builder.lane_fusion.len() < rows {
         return Err(error("fusion batch lanes"));
     }
@@ -146,7 +131,7 @@ pub(in crate::resident) fn record(
         .map_err(error)?;
     #[cfg(test)]
     CAPTURES.update(|n| n + 1);
-    Ok(true)
+    Ok(())
 }
 
 /// The enabled vendor support of `builder`: prompt graphs carry the program's, pooled graphs the
@@ -190,29 +175,16 @@ fn record_wide(
     arena: &ActivationArena,
     metadata_batch: &Allocation<i32>,
     workspace: &Workspace,
-) -> Result<bool> {
+) -> Result<()> {
     let lanes = arena.lanes();
     let hidden = workspace.hidden;
     let columns = workspace.columns;
     let slot = arena.slot(node.outputs[0]).map_err(error)?;
-    if operand_elements(
-        &builder.graph.tensors,
-        false,
-        arena.single_row(),
-        node.outputs[0],
-        lanes,
-    ) != Some(lanes * hidden)
-    {
-        return Ok(false);
-    }
-    let Some(external) = builder.lane_external_owner else {
-        return Ok(false);
-    };
+    let external = builder
+        .lane_external_owner
+        .ok_or_else(|| error("fusion batch external rows"))?;
     if external.len() < lanes * hidden {
         return Err(error("fusion batch external rows"));
-    }
-    if vendor(builder).is_none() {
-        return Ok(false);
     }
     // The owner holds the widest prompt's rows; a narrower rung's grid reads its leading lanes.
     let Some(FusionWeights {
@@ -259,9 +231,7 @@ fn record_wide(
         .map_err(error)?;
     let output = arena.buffer(slot).map_err(error)?;
     let kernels = &builder.weights.kernels;
-    let Some(vendor) = vendor(builder) else {
-        return Ok(false);
-    };
+    let vendor = vendor(builder).ok_or_else(|| error("fusion batch vendor support"))?;
     // Every graph fills these rows itself, so none may reuse a narrowing another one recorded.
     vendor.clear_narrow_cache();
     let recorded = vendor.record_dense(
@@ -275,7 +245,7 @@ fn record_wide(
     #[cfg(test)]
     CAPTURES.update(|n| n + 1);
     if recorded {
-        Ok(true)
+        Ok(())
     } else {
         Err(error("fusion batch vendor projection"))
     }

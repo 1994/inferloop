@@ -142,18 +142,7 @@ impl Workspace {
         })
     }
 
-    pub(super) fn covers(&self, heads: usize, kv_heads: usize, dim: usize) -> bool {
-        self.buffers.contains_key(&(heads, kv_heads, dim))
-    }
-
     /// Geometries `(heads, kv_heads, dim)` covered by this workspace's lane-batched scratch.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Consumed by LoweredGraph (T9 Step 1 parity, Step 2 production)"
-        )
-    )]
     pub(super) fn covered_geometries(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
         self.buffers.keys().copied()
     }

@@ -7,19 +7,14 @@ use super::arena::ActivationArena;
 use super::attention_decode;
 use super::batch_projection;
 use super::capture::{Capture, CaptureMode};
-#[cfg(test)]
 use super::lowered::facts::{ModelFacts, PreparedFacts};
-#[cfg(test)]
-use super::lowered::parity::{CaptureTracker, is_active as parity_active};
-#[cfg(test)]
-use super::lowered::{AttentionPlan, LoweringMode, NodePlan, ProjectionPlan, RecurrentPlan};
+use super::lowered::{AttentionPlan, LoweredGraph, LoweringMode, NodePlan, RecurrentPlan};
 use super::narrow_kv::{NarrowCaches, NarrowElement};
 use super::nvfp4_gemm::{self, scale_tile_bytes};
 use super::prefill_projection;
-use super::prefill_projection::DensePlan;
 use super::prompt_nodes::{PromptNodeParams, PromptNodes, RaggedReadout};
 use super::prompt_scratch::Partials;
-use super::walk::GraphWalk;
+use super::walk::{GraphWalk, MlpMerging, QuantReuse};
 use crate::buffers::{RowMajor, buffer};
 use crate::constants::{
     AUX_KERNEL_TILE, CONV_KERNEL_SIZE, F32_BYTES, KV_BLOCK_TOKENS, MAX_POOL_SLOTS, MIB,
@@ -41,8 +36,6 @@ use crate::launch::ragged_batch::{
     RAGGED_HEADER_WORDS, RAGGED_META_POSITION_OFFSET, RAGGED_META_STRIDE, RaggedGeometry,
 };
 use crate::mlp::ProjectionWeight;
-use crate::resident::dispatch::Dispatch32;
-use crate::resident::dispatch::dispatch32;
 use crate::resident::states::States;
 use crate::resident::weights::activation::ActivationDtype;
 use crate::resident::weights::exact_lm_head::{
@@ -1338,107 +1331,99 @@ impl CaptureContext<'_> {
         }
     }
 
-    fn record_node(
+    fn emit_node(
         &mut self,
         scope: &Recording<'_>,
-        #[cfg(test)] index: usize,
-        node: &TensorNode,
+        walk: &mut GraphWalk<'_>,
+        (index, node, plan): (usize, &TensorNode, NodePlan),
         arena: &mut ActivationArena,
-        #[cfg(test)] mut tracker: Option<&mut CaptureTracker>,
+        params: PromptNodeParams<'_>,
     ) -> Result<()> {
-        let dynamic = !node
-            .inputs
-            .iter()
-            .any(|id| self.weights.constants.contains_key(id));
-        #[cfg(test)]
-        let mut set_plan = |plan: NodePlan| {
-            if let Some(tracker) = tracker.as_deref_mut() {
-                tracker.set(index, plan);
+        match plan {
+            NodePlan::Fused(launch) => PromptNodes {
+                device: self.device,
+                graph: self.graph,
+                weights: self.weights,
+                arena,
+                nvfp4: self.nvfp4,
+                delegated: Some(self.delegated),
+                params,
             }
-        };
-        match node.op {
-            TensorOp::Embedding => {
-                #[cfg(test)]
-                set_plan(NodePlan::Batched);
-                return self.record_embedding(scope, node, arena);
-            }
-            TensorOp::Rope { .. } if dynamic => {
-                #[cfg(test)]
-                set_plan(NodePlan::Batched);
-                return self.record_rope(scope, node, arena);
-            }
-            TensorOp::Attention { .. } => {
-                #[cfg(test)]
-                set_plan(NodePlan::Attention(AttentionPlan::Ragged));
-                return self.record_attention(scope, node, arena);
-            }
-            TensorOp::Conv { .. } => {
-                #[cfg(test)]
-                set_plan(NodePlan::Recurrent(RecurrentPlan::RaggedConv));
-                return self.record_conv(scope, node, arena);
-            }
-            TensorOp::Delta { .. } => {
-                #[cfg(test)]
-                set_plan(NodePlan::Recurrent(RecurrentPlan::RaggedDelta));
-                return self.record_delta(scope, node, arena);
-            }
-            _ => {}
-        }
-        match dispatch32(node, self.weights) {
-            Dispatch32::Linear => {
-                #[cfg(test)]
-                {
-                    let bf16_input = node.inputs.first().is_some_and(|id| {
-                        !self.weights.constants.contains_key(id)
-                            && arena.tensor_dtype(*id) == Some(ActivationDtype::Bf16)
-                    });
-                    set_plan(NodePlan::Projection(ProjectionPlan::Prompt { bf16_input }));
-                }
-                prefill_projection::record_active(
-                    scope,
-                    node,
-                    arena,
-                    self.weights,
-                    self.partials,
-                    self.nvfp4,
-                    Some(self.delegated),
-                    Some(self.descriptors.active_rows()?),
-                )
-            }
-            Dispatch32::Batched => {
-                #[cfg(test)]
-                set_plan(NodePlan::Batched);
-                self.delegated.clear_narrow_cache();
-                let mut no_fusion = None;
-                Capture {
+            .emit_fused(scope, walk, index, node, launch),
+            NodePlan::Projection(proj_plan) => {
+                let handled = PromptNodes {
                     device: self.device,
-                    scope,
-                    arena,
+                    graph: self.graph,
                     weights: self.weights,
+                    arena,
                     nvfp4: self.nvfp4,
-                    attention: self.placeholder_attention,
-                    states: self.placeholder_states,
-                    fp8_states: self.placeholder_fp8,
-                    metadata: self.descriptors.row_meta(self.bucket)?,
-                    table: buffer(self.table_dummy)?,
-                    external: buffer(self.external_dummy)?,
-                    capacity: self.binding.capacity,
-                    fusion: &mut no_fusion,
-                    mode: CaptureMode::Batched,
+                    delegated: Some(self.delegated),
+                    params,
                 }
-                .record(node)
+                .emit_projection(scope, node, proj_plan)?;
+                if !handled {
+                    prefill_projection::record_active(
+                        scope,
+                        node,
+                        arena,
+                        self.weights,
+                        self.partials,
+                        self.nvfp4,
+                        Some(self.delegated),
+                        Some(self.descriptors.active_rows()?),
+                    )?;
+                }
+                Ok(())
             }
-            Dispatch32::Row => Err(Error::unsupported(
-                "ragged program requires batched or ragged lowering for every node",
-            )),
+            NodePlan::Attention(AttentionPlan::Ragged) => {
+                self.delegated.clear_narrow_cache();
+                self.record_attention(scope, node, arena)
+            }
+            NodePlan::Recurrent(RecurrentPlan::RaggedConv) => {
+                self.delegated.clear_narrow_cache();
+                self.record_conv(scope, node, arena)
+            }
+            NodePlan::Recurrent(RecurrentPlan::RaggedDelta) => {
+                self.delegated.clear_narrow_cache();
+                self.record_delta(scope, node, arena)
+            }
+            NodePlan::Batched => {
+                self.delegated.clear_narrow_cache();
+                match node.op {
+                    TensorOp::Embedding => self.record_embedding(scope, node, arena),
+                    TensorOp::Rope { .. } => self.record_rope(scope, node, arena),
+                    _ => {
+                        let mut no_fusion = None;
+                        Capture {
+                            device: self.device,
+                            scope,
+                            arena,
+                            weights: self.weights,
+                            nvfp4: self.nvfp4,
+                            attention: self.placeholder_attention,
+                            states: self.placeholder_states,
+                            fp8_states: self.placeholder_fp8,
+                            metadata: self.descriptors.row_meta(self.bucket)?,
+                            table: buffer(self.table_dummy)?,
+                            external: buffer(self.external_dummy)?,
+                            capacity: self.binding.capacity,
+                            fusion: &mut no_fusion,
+                            mode: CaptureMode::Batched,
+                        }
+                        .record(node)
+                    }
+                }
+            }
+            NodePlan::Attention(_) | NodePlan::Recurrent(_) | NodePlan::PerLane => {
+                Err(Error::unsupported(
+                    "ragged program requires batched or ragged lowering for every node",
+                ))
+            }
+            NodePlan::Omitted | NodePlan::Covered { .. } => Ok(()),
         }
     }
 
-    #[cfg(test)]
-    fn start_ragged_parity(&self, walk: &GraphWalk<'_>) -> Result<Option<CaptureTracker>> {
-        if !parity_active() {
-            return Ok(None);
-        }
+    fn lower_ragged_bucket(&self) -> Result<LoweredGraph> {
         let profile = self.device.profile().map_err(error)?;
         let model = ModelFacts::from_weights(self.weights, profile);
         let mut prepared = PreparedFacts::from_workspaces(
@@ -1449,16 +1434,17 @@ impl CaptureContext<'_> {
             self.bucket,
         );
         prepared.delegated_vendor_enabled = self.delegated.is_enabled();
-        let mode = LoweringMode::Ragged {
-            bucket: self.bucket,
-        };
-        let mut tracker = CaptureTracker::start("ragged", self.graph, &model, &prepared, &mode);
-        tracker.mark_mlp_absorbed(&walk.mlp);
-        Ok(Some(tracker))
+        LoweredGraph::lower(
+            self.graph,
+            &model,
+            &prepared,
+            &LoweringMode::Ragged {
+                bucket: self.bucket,
+            },
+        )
     }
 
     fn capture_bucket(&mut self, arena: &mut ActivationArena) -> Result<Graph> {
-        let dense = DensePlan::new(self.graph, self.graph.logits);
         let descriptors = self.descriptors;
         let params = PromptNodeParams::ragged(
             descriptors.rope_meta(self.bucket)?,
@@ -1471,56 +1457,30 @@ impl CaptureContext<'_> {
                 readout_hidden: self.readout_hidden,
             },
         );
-        let mut walk = GraphWalk::new(
+        let mlp = GraphWalk::prepare_mlp(
             (self.device, self.graph),
             self.weights,
             arena,
             self.nvfp4,
-            None,
-            |_, _| false,
+            MlpMerging::Library,
         )?;
-        #[cfg(test)]
-        let mut tracker = self.start_ragged_parity(&walk)?;
+        let lowered = self.lower_ragged_bucket()?;
+        let mut walk = GraphWalk::from_lowered(
+            self.graph,
+            self.weights,
+            lowered,
+            mlp,
+            QuantReuse::Enabled,
+            None,
+        );
         self.nvfp4.begin_quant_capture();
         self.delegated.clear_narrow_cache();
         let result = self.device.tile().capture(|scope| {
-            while let Some((index, node)) = walk.next(scope, self.nvfp4)? {
-                let specialized = PromptNodes {
-                    device: self.device,
-                    graph: self.graph,
-                    weights: self.weights,
-                    arena,
-                    dense: &dense,
-                    nvfp4: self.nvfp4,
-                    delegated: Some(self.delegated),
-                    params,
-                    #[cfg(test)]
-                    tracker: tracker.as_mut(),
-                }
-                .record(scope, &mut walk, index, node)?;
-                if !specialized {
-                    if node.op != TensorOp::Linear {
-                        self.delegated.clear_narrow_cache();
-                    }
-                    self.record_node(
-                        scope,
-                        #[cfg(test)]
-                        index,
-                        node,
-                        arena,
-                        #[cfg(test)]
-                        tracker.as_mut(),
-                    )?;
-                }
+            while let Some((index, node, plan)) = walk.next(scope, self.nvfp4)? {
+                self.emit_node(scope, &mut walk, (index, node, plan), arena, params)?;
             }
             Ok(())
         });
-        #[cfg(test)]
-        if result.is_ok()
-            && let Some(tracker) = tracker
-        {
-            tracker.finish(self.graph);
-        }
         self.delegated.clear_narrow_cache();
         self.nvfp4.end_quant_capture();
         result.map_err(error)

@@ -179,13 +179,6 @@ impl Support {
     }
 
     /// Whether `(extents, product)` was prepared in this support's algorithm table.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Consumed by LoweredGraph (T9 Step 1 parity, Step 2 production)"
-        )
-    )]
     pub(crate) fn is_prepared(&self, extents: [usize; GEMM_RANK], product: ProductType) -> bool {
         let [m, n, k] = extents;
         matches!(self.plans.get(&(Shape { m, n, k }, product)), Some(Some(_)))

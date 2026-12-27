@@ -3,10 +3,8 @@ use crate::buffers::{buffer, kv_cache};
 use crate::device::device_error as error;
 use crate::kernel_source::runtime::Allocation;
 use crate::resident::attention_lanes::Buffers;
-use crate::resident::attention_lowering::{
-    LanesBacking, Lowering, Mode, Prepared, decode_plan, lanes_eligibility, lower,
-};
-use crate::resident::dense_attention::{AttentionKind, DenseAttention};
+use crate::resident::attention_lowering::{LanesBacking, decode_plan};
+use crate::resident::dense_attention::DenseAttention;
 use crate::resident::narrow_kv;
 use crate::resident::{ActivationArena, batch::BatchBuilder};
 use infer_core::Result;
@@ -19,44 +17,6 @@ use infer_ir::TensorNode;
 use std::cell::Cell;
 
 impl BatchBuilder<'_> {
-    /// One launch over every lane; `table_group` consecutive lanes read one table row, so a
-    /// sequence's candidate lanes attend its pages. False leaves the node to one launch per lane.
-    pub(in crate::resident) fn record_lanes_attention(
-        &self,
-        scope: &Recording<'_>,
-        node: &TensorNode,
-        arena: &ActivationArena,
-        caches: &[narrow_kv::NarrowCaches],
-        (metadata, table_group): (&Allocation<i32>, usize),
-    ) -> Result<bool> {
-        let Some((attention, eligibility)) = lanes_eligibility(
-            node,
-            self.weights,
-            (self.states, caches),
-            (self.table_root.is_some(), self.lanes_attention.as_deref()),
-            table_group,
-        ) else {
-            return Ok(false);
-        };
-        let AttentionKind::Dense(dense) = attention.kind else {
-            return Ok(false);
-        };
-        let Lowering::Lanes { backing, stacked } =
-            lower(Mode::Slots(eligibility), dense.window, Prepared::default())
-        else {
-            return Ok(false);
-        };
-        self.record_lanes_with(
-            scope,
-            (node, dense),
-            arena,
-            caches,
-            (metadata, table_group),
-            (backing, stacked),
-        )?;
-        Ok(true)
-    }
-
     /// Record a lane-batched launch whose `backing` and `stacked` decision were already lowered.
     pub(in crate::resident) fn record_lanes_with(
         &self,

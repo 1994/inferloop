@@ -5,49 +5,74 @@ use crate::device::device_error as error;
 use crate::resident::{
     ActivationDtype,
     arena::SlotMemory,
-    attention_lowering::{Lowering, Mode, Prepared, check_decode_eligibility, decode_plan, lower},
-    dense_attention::{AttentionKind, DenseAttention},
+    attention_lowering::{Lowering, check_decode_eligibility, decode_plan},
+    dense_attention::{AttentionKind, AttentionNode, DenseAttention},
 };
-use crate::tuning::attention::Choice;
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{
     AppendBf16Buffers, AppendBuffers, Buffer, DecodeBf16Buffers, DecodeBuffers, DecodePlan,
     KvBuffers, KvCache, PrefillAppendPlan, PrefillDecodePlan,
 };
 use infer_ir::TensorNode;
-#[cfg(test)]
-use std::cell::Cell;
-
-/// Actual prefill attention branch executed by [`Capture`] for parity verification.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::resident) enum RecordedPrefillAttention {
-    Biased,
-    Sparse,
-    Bf16Mma,
-    Bf16Prefill,
-    Mma,
-    Simt,
-    Tiled(usize),
-    Prefill,
-}
-
-#[cfg(test)]
-thread_local! {
-    static LAST_PREFILL_ATTENTION: Cell<Option<RecordedPrefillAttention>> = const { Cell::new(None) };
-}
-
-#[cfg(test)]
-pub(super) fn note_prefill_attention(recorded: RecordedPrefillAttention) {
-    LAST_PREFILL_ATTENTION.set(Some(recorded));
-}
-
-#[cfg(test)]
-pub(in crate::resident) fn take_recorded_prefill_attention() -> Option<RecordedPrefillAttention> {
-    LAST_PREFILL_ATTENTION.take()
-}
 
 impl Capture<'_> {
+    /// Record an attention node directly from its lowered [`Lowering`] decision (whole-slot mode).
+    pub(in crate::resident) fn record_attention_lowering(
+        &mut self,
+        node: &TensorNode,
+        lowering: Lowering,
+    ) -> Result<()> {
+        let output_id = *node
+            .outputs
+            .first()
+            .ok_or_else(|| error("missing attention output"))?;
+        let index = self.arena.slot(output_id).map_err(error)?;
+        let output = self.arena.memory(index).map_err(error)?;
+        self.record_attention_node(node, &output, lowering)
+    }
+
+    /// Row-mode twin of [`Self::record_attention_lowering`].
+    pub(in crate::resident) fn record_row_attention_lowering(
+        &mut self,
+        node: &TensorNode,
+        lane: usize,
+        lowering: Lowering,
+    ) -> Result<()> {
+        if self.mode != CaptureMode::Row(lane) {
+            return Err(error("row capture mode mismatch"));
+        }
+        let output_id = *node
+            .outputs
+            .first()
+            .ok_or_else(|| error("missing attention output"))?;
+        let index = self.arena.slot(output_id).map_err(error)?;
+        let row = self.arena.row_memory(index, lane).map_err(error)?;
+        self.record_attention_node(node, &row, lowering)
+    }
+
+    fn record_attention_node(
+        &mut self,
+        node: &TensorNode,
+        output: &SlotMemory,
+        lowering: Lowering,
+    ) -> Result<()> {
+        let id = *node
+            .states
+            .first()
+            .ok_or_else(|| error("missing state binding"))?;
+        let attention = AttentionNode::of(node).ok_or_else(|| error("expected attention op"))?;
+        match attention.kind {
+            AttentionKind::Biased(biased) => self.record_biased_attention(node, output, biased, id),
+            AttentionKind::Sparse(sparse) => {
+                self.record_sparse_attention(node, output, sparse, attention.scale, id)
+            }
+            AttentionKind::Dense(dense) => {
+                self.with_attention_cache(id, (dense.kv_heads, dense.head_dim), |capture, cache| {
+                    capture.record_attention(node, dense, output, cache, lowering)
+                })
+            }
+        }
+    }
     /// Borrow `id`'s KV cache (either narrow paged cache or head-major unscaled state tensors)
     /// and pass it to `record`, restoring the unscaled tensors afterward.
     pub(super) fn with_attention_cache(
@@ -117,22 +142,22 @@ impl Capture<'_> {
         self.record_append(node, cache)
     }
 
-    /// Record one dense attention node over `cache`, whose groups and dimension are the node's.
-    pub(super) fn record_attention(
+    /// Record one dense attention node over `cache` according to `lowering`.
+    fn record_attention(
         &mut self,
         node: &TensorNode,
         dense: DenseAttention,
         output: &SlotMemory,
         cache: KvCache<'_>,
+        lowering: Lowering,
     ) -> Result<()> {
         check_decode_eligibility(dense, cache)?;
         if self.mode == CaptureMode::Prefill {
-            return self.record_prefill_attention(node, dense, output, cache);
+            return self.record_prefill_attention(node, dense, output, cache, lowering);
         }
         self.record_append(node, cache)?;
         let plan = decode_plan(dense)?;
-        let prepared = self.attention.prepared(dense.query_heads, dense.head_dim);
-        let split = lower(Mode::Decode, dense.window, prepared) == Lowering::Split;
+        let split = lowering == Lowering::Split;
         let recording = self.scope;
         if output.dtype() == ActivationDtype::Bf16 {
             let buffers = DecodeBf16Buffers {
@@ -225,6 +250,7 @@ impl Capture<'_> {
         dense: DenseAttention,
         output: &SlotMemory,
         cache: KvCache<'_>,
+        lowering: Lowering,
     ) -> Result<()> {
         let lanes = self.arena.lanes();
         let rows = cache
@@ -286,7 +312,7 @@ impl Capture<'_> {
                 )
                 .map_err(error)?;
         }
-        self.record_prefill_decode(node, dense, output, cache)
+        self.record_prefill_decode(node, dense, output, cache, lowering)
     }
 
     fn record_prefill_decode(
@@ -295,10 +321,9 @@ impl Capture<'_> {
         dense: DenseAttention,
         output: &SlotMemory,
         cache: KvCache<'_>,
+        lowering: Lowering,
     ) -> Result<()> {
         let lanes = self.arena.lanes();
-        // The choice was measured for a slot's layout; a pool's operands may not fit it. That is
-        // decided here, in the open, and a selected kernel then records or fails the capture.
         let decode = decode_plan(dense)?;
         let geometry = (
             dense.query_heads,
@@ -308,7 +333,14 @@ impl Capture<'_> {
             self.capacity,
         );
         if output.dtype() == ActivationDtype::Bf16 {
-            return self.record_prefill_decode_bf16(node, output, cache, decode, lanes);
+            return self.record_prefill_decode_bf16(
+                node,
+                output,
+                cache,
+                decode,
+                lanes,
+                lowering == Lowering::Mma,
+            );
         }
         let buffers = DecodeBuffers {
             output: buffer(output)?,
@@ -317,59 +349,24 @@ impl Capture<'_> {
             metadata: self.metadata,
             table: self.table,
         };
-        let selected = self.attention.selected_prefill(node.outputs[0], lanes);
-        let fits = match selected {
-            Some(Choice::Mma { .. } | Choice::MmaF16) => self
-                .attention
-                .prefill_mma(node.outputs[0], lanes)
-                .is_some_and(|(mma, _)| mma.accepts(&buffers, geometry, decode.window)),
-            Some(choice) if choice.uses_oxide() => self
-                .attention
-                .prefill_oxide(node.outputs[0], lanes)
-                .is_some_and(|oxide| oxide.accepts(&buffers, geometry)),
-            _ => true,
-        };
-        if !fits {
-            tracing::info!(target: "infer::capture", lanes, ?selected, "selected prefill attention does not fit this pool");
-        }
-        let quantized = matches!(
-            cache.buffers,
-            KvBuffers::Fp8 { .. } | KvBuffers::NvFp4 { .. }
-        );
-        let mode = Mode::Prefill {
-            selected,
-            quantized,
-            fits,
-        };
         let recording = self.scope;
-        match lower(mode, None, Prepared::default()) {
+        match lowering {
             Lowering::Mma => {
-                #[cfg(test)]
-                note_prefill_attention(RecordedPrefillAttention::Mma);
                 let (mma, variant) = self
                     .attention
                     .prefill_mma(node.outputs[0], lanes)
                     .ok_or_else(|| error("selected MMA attention"))?;
                 mma.record(recording, buffers, geometry, decode.window, variant)
             }
-            Lowering::Simt => {
-                #[cfg(test)]
-                note_prefill_attention(RecordedPrefillAttention::Simt);
-                self.attention
-                    .prefill_oxide(node.outputs[0], lanes)
-                    .ok_or_else(|| error("selected SIMT attention"))?
-                    .record(recording, buffers, geometry, decode.window)
-            }
+            Lowering::Simt => self
+                .attention
+                .prefill_oxide(node.outputs[0], lanes)
+                .ok_or_else(|| error("selected SIMT attention"))?
+                .record(recording, buffers, geometry, decode.window),
             Lowering::Tiled(tile) => {
-                #[cfg(test)]
-                note_prefill_attention(RecordedPrefillAttention::Tiled(tile));
                 self.record_prefill_legacy(node, decode, buffers.output, cache, Some(tile))
             }
-            _ => {
-                #[cfg(test)]
-                note_prefill_attention(RecordedPrefillAttention::Prefill);
-                self.record_prefill_legacy(node, decode, buffers.output, cache, None)
-            }
+            _ => self.record_prefill_legacy(node, decode, buffers.output, cache, None),
         }
     }
 
@@ -380,6 +377,7 @@ impl Capture<'_> {
         cache: KvCache<'_>,
         decode: DecodePlan,
         lanes: usize,
+        use_mma: bool,
     ) -> Result<()> {
         let geometry = (
             decode.heads,
@@ -395,17 +393,15 @@ impl Capture<'_> {
             metadata: self.metadata,
             table: self.table,
         };
-        if let Some((mma, variant)) = self.attention.prefill_mma(node.outputs[0], lanes)
-            && mma.accepts_bf16(&bf16, geometry, decode.window)
-        {
-            #[cfg(test)]
-            note_prefill_attention(RecordedPrefillAttention::Bf16Mma);
+        if use_mma {
+            let (mma, variant) = self
+                .attention
+                .prefill_mma(node.outputs[0], lanes)
+                .ok_or_else(|| error("selected BF16 MMA attention"))?;
             return mma
                 .record_bf16(self.scope, bf16, geometry, decode.window, variant)
                 .map_err(error);
         }
-        #[cfg(test)]
-        note_prefill_attention(RecordedPrefillAttention::Bf16Prefill);
         self.weights
             .kernels
             .attention

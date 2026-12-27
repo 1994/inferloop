@@ -3,25 +3,16 @@
 //! Computes a complete [`NodePlan`] table from immutable load/prep inputs ([`DataflowGraph`],
 //! [`ModelFacts`], [`PreparedFacts`], and [`LoweringMode`]) without touching live device buffers,
 //! mutable workspaces, or CUDA stream recordings.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "T9 Step 1 builds and parity-checks LoweredGraph; Step 2 wires capture loops to consume it"
-    )
-)]
 pub(in crate::resident) mod facts;
 mod fused;
 mod mlp;
 mod nodes;
 #[cfg(test)]
-pub(in crate::resident) mod parity;
-#[cfg(test)]
 mod tests;
 
 use crate::resident::arena::ArenaLayout;
-use crate::resident::attention_lowering::LanesBacking;
-use crate::resident::capture::{CaptureMode, RunState, quant_blocks_fused_run};
+use crate::resident::attention_lowering::{LanesBacking, Lowering as AttentionLowering};
+use crate::resident::capture::{CaptureMode, FusedRunKind, RunState, quant_blocks_fused_run};
 use crate::resident::nvfp4_gemm::mlp_plan::linear_input;
 use crate::resident::nvfp4_gemm::{QuantPairPlan, QuantPairRole};
 use crate::resident::prefill_projection::DensePlan;
@@ -129,6 +120,7 @@ impl LoweredGraph {
     }
 
     /// Lowered plan for every node in graph order.
+    #[cfg(test)]
     #[must_use]
     pub(in crate::resident) fn nodes(&self) -> &[NodePlan] {
         &self.nodes
@@ -141,12 +133,14 @@ impl LoweredGraph {
     }
 
     /// Number of lowered graph nodes.
+    #[cfg(test)]
     #[must_use]
     pub(in crate::resident) const fn len(&self) -> usize {
         self.nodes.len()
     }
 
     /// Whether the lowered graph has zero nodes.
+    #[cfg(test)]
     #[must_use]
     pub(in crate::resident) const fn is_empty(&self) -> bool {
         self.nodes.is_empty()
@@ -192,6 +186,34 @@ pub(in crate::resident) enum FusedLaunch {
     MlpGateUp { kind: MlpGateUpKind },
     MlpDown { kind: MlpDownKind },
     DraftFusion { wide: bool },
+}
+
+impl FusedLaunch {
+    /// Underlying [`FusedRunKind`] and covered node count when this launch is a `FusedRun` entry.
+    #[must_use]
+    pub(in crate::resident) const fn fused_run(self) -> Option<(FusedRunKind, usize)> {
+        match self {
+            Self::StreamGateProjection { nodes } => {
+                Some((FusedRunKind::StreamGateProjection, nodes))
+            }
+            Self::DenseGroup { nodes } => Some((FusedRunKind::DenseGroup, nodes)),
+            Self::NormedMix { nodes } => Some((FusedRunKind::NormedMix, nodes)),
+            Self::NormedGroup { nodes } => Some((FusedRunKind::NormedGroup, nodes)),
+            Self::MoeFusedRun { nodes } => Some((FusedRunKind::MoeFusedRun, nodes)),
+            Self::StreamResidualFusedRun { nodes } => {
+                Some((FusedRunKind::StreamResidualFusedRun, nodes))
+            }
+            Self::NormRope { nodes } => Some((FusedRunKind::NormRopeFlat, nodes)),
+            Self::ProductRun { nodes } => Some((FusedRunKind::ProductRun, nodes)),
+            Self::AttentionInputBatch { nodes } => Some((FusedRunKind::AttentionInputBatch, nodes)),
+            Self::QuantizedNorm { .. }
+            | Self::DensePair { .. }
+            | Self::MultiLinear { .. }
+            | Self::MlpGateUp { .. }
+            | Self::MlpDown { .. }
+            | Self::DraftFusion { .. } => None,
+        }
+    }
 }
 
 /// Quantizer-fused norm variant (mirroring `norm_lowering::Fusion` without float payload).
@@ -244,6 +266,28 @@ pub(in crate::resident) enum ProjectionPlan {
     Prompt { bf16_input: bool },
 }
 
+/// Per-lane attention variant emitted when a batched mode falls back to per-lane attention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::resident) enum PerLaneAttentionKind {
+    Decode,
+    Split,
+    Biased,
+    Sparse,
+}
+
+impl PerLaneAttentionKind {
+    /// Capture-side attention lowering for one per-lane attention invocation.
+    #[must_use]
+    pub(in crate::resident) const fn capture_lowering(self) -> AttentionLowering {
+        match self {
+            Self::Decode => AttentionLowering::Decode,
+            Self::Split => AttentionLowering::Split,
+            Self::Biased => AttentionLowering::PerLane,
+            Self::Sparse => AttentionLowering::Sparse,
+        }
+    }
+}
+
 /// Attention lowering plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::resident) enum AttentionPlan {
@@ -259,8 +303,25 @@ pub(in crate::resident) enum AttentionPlan {
     },
     Biased,
     Prefill(PrefillAttentionKind),
+    PerLane(PerLaneAttentionKind),
     Ragged,
     Tree,
+}
+
+impl AttentionPlan {
+    /// Capture-side attention lowering for single-lane decode or prompt prefill attention.
+    #[must_use]
+    pub(in crate::resident) const fn capture_lowering(self) -> Option<AttentionLowering> {
+        match self {
+            Self::Split => Some(AttentionLowering::Split),
+            Self::Decode => Some(AttentionLowering::Decode),
+            Self::Biased => Some(AttentionLowering::PerLane),
+            Self::Sparse { .. } => Some(AttentionLowering::Sparse),
+            Self::Prefill(kind) => Some(kind.capture_lowering()),
+            Self::PerLane(kind) => Some(kind.capture_lowering()),
+            Self::Lanes { .. } | Self::Grouped | Self::Ragged | Self::Tree => None,
+        }
+    }
 }
 
 /// Prompt prefill dense attention kernel family.
@@ -272,6 +333,19 @@ pub(in crate::resident) enum PrefillAttentionKind {
     Prefill,
     Bf16Mma,
     Bf16Prefill,
+}
+
+impl PrefillAttentionKind {
+    /// Capture-side prefill attention lowering for `Capture::record_attention_lowering`.
+    #[must_use]
+    pub(in crate::resident) const fn capture_lowering(self) -> AttentionLowering {
+        match self {
+            Self::Mma | Self::Bf16Mma => AttentionLowering::Mma,
+            Self::Simt => AttentionLowering::Simt,
+            Self::Tiled(tile) => AttentionLowering::Tiled(tile),
+            Self::Prefill | Self::Bf16Prefill => AttentionLowering::Prefill,
+        }
+    }
 }
 
 /// Recurrent and convolution lowering plan.
@@ -313,6 +387,7 @@ pub(in crate::resident) struct VerifySection {
 
 impl VerifySection {
     /// Section covering the entire graph.
+    #[cfg(test)]
     #[must_use]
     pub(in crate::resident) const fn all(node_count: usize) -> Self {
         Self {

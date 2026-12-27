@@ -1,11 +1,8 @@
-#[cfg(test)]
-use super::attention::{RecordedPrefillAttention, note_prefill_attention};
-use super::{Capture, CaptureMode};
+use super::Capture;
 use crate::buffers::buffer;
 use crate::device::device_error as error;
 use crate::resident::arena::SlotMemory;
-use crate::resident::dense_attention::{AttentionKind, AttentionNode};
-use crate::resident::recurrent_lowering::{Delta, Lowering, Mode, Recurrence, lower};
+use crate::resident::recurrent_lowering::{Delta, Lowering, Recurrence};
 use crate::resident::shaped::StateTensor;
 use crate::resident::weights::activation::ActivationDtype;
 use infer_core::{Result, TensorId};
@@ -100,6 +97,41 @@ impl Capture<'_> {
         Ok(())
     }
 
+    /// Record a recurrent or convolution node directly from its lowered [`Lowering`] decision.
+    pub(in crate::resident) fn record_recurrent_lowering(
+        &mut self,
+        node: &TensorNode,
+        lowering: Lowering,
+    ) -> Result<()> {
+        let output_id = *node
+            .outputs
+            .first()
+            .ok_or_else(|| error("missing recurrent output"))?;
+        let index = self.arena.slot(output_id).map_err(error)?;
+        let output = self.arena.memory(index).map_err(error)?;
+        let id = *node
+            .states
+            .first()
+            .ok_or_else(|| error("missing state binding"))?;
+        match node.op {
+            TensorOp::ShortConv { .. } => return self.record_short_conv(node, &output, id),
+            TensorOp::DilatedConv { .. } => return self.record_dilated_conv(node, &output, id),
+            _ => {}
+        }
+        let recurrence = Recurrence::of(&node.op)?
+            .ok_or_else(|| error("unsupported resident state operation"))?;
+        match (lowering, recurrence) {
+            (Lowering::Lanes, Recurrence::Conv { channels }) => {
+                self.record_conv_lanes(node, &output, channels)
+            }
+            (Lowering::Lanes, Recurrence::Delta(delta)) => {
+                self.record_delta_lanes(node, &output, delta)
+            }
+            (Lowering::Step, recurrence) => self.record_step(node, &output, id, recurrence),
+            _ => Err(error("recurrent decode lowering")),
+        }
+    }
+
     pub fn record_state(&mut self, node: &TensorNode, output: &SlotMemory) -> Result<()> {
         let id = *node
             .states
@@ -110,44 +142,8 @@ impl Capture<'_> {
             TensorOp::DilatedConv { .. } => return self.record_dilated_conv(node, output, id),
             _ => {}
         }
-        if let Some(attention) = AttentionNode::of(node) {
-            return match attention.kind {
-                AttentionKind::Biased(biased) => {
-                    #[cfg(test)]
-                    if self.mode == CaptureMode::Prefill {
-                        note_prefill_attention(RecordedPrefillAttention::Biased);
-                    }
-                    self.record_biased_attention(node, output, biased, id)
-                }
-                AttentionKind::Sparse(sparse) => {
-                    #[cfg(test)]
-                    if self.mode == CaptureMode::Prefill {
-                        note_prefill_attention(RecordedPrefillAttention::Sparse);
-                    }
-                    self.record_sparse_attention(node, output, sparse, attention.scale, id)
-                }
-                AttentionKind::Dense(dense) => self.with_attention_cache(
-                    id,
-                    (dense.kv_heads, dense.head_dim),
-                    |capture, cache| capture.record_attention(node, dense, output, cache),
-                ),
-            };
-        }
         if let Some(recurrence) = Recurrence::of(&node.op)? {
-            // The pooled graph holds state roots here, not lane views: one replay advances every
-            // busy lane instead of one launch per lane.
-            let pooled = self.mode == CaptureMode::Pooled && self.states.contains_key(&id);
-            let mode = if pooled { Mode::Pooled } else { Mode::Lane };
-            return match (lower(recurrence, mode), recurrence) {
-                (Lowering::Lanes, Recurrence::Conv { channels }) => {
-                    self.record_conv_lanes(node, output, channels)
-                }
-                (Lowering::Lanes, Recurrence::Delta(delta)) => {
-                    self.record_delta_lanes(node, output, delta)
-                }
-                (Lowering::Step, recurrence) => self.record_step(node, output, id, recurrence),
-                _ => Err(error("recurrent decode lowering")),
-            };
+            return self.record_step(node, output, id, recurrence);
         }
         Err(error("unsupported resident state operation"))
     }

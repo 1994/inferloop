@@ -10,26 +10,18 @@ use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::resident::attention_decode;
 use crate::resident::capture::FusionWorkspace;
 use crate::resident::capture::{Capture, CaptureMode};
-use crate::resident::dispatch::Dispatch32;
-use crate::resident::dispatch::dispatch32;
-#[cfg(test)]
 use crate::resident::lowered::facts::{ModelFacts, PreparedFacts};
-#[cfg(test)]
-use crate::resident::lowered::parity::{
-    CaptureTracker, classify_mlp_launch, is_active as parity_active,
-};
-#[cfg(test)]
 use crate::resident::lowered::{
-    AttentionPlan, LoweringMode, NodePlan, ProjectionPlan, RecurrentPlan,
+    AttentionPlan, FusedLaunch, LoweredGraph, LoweringMode, NodePlan, ProjectionPlan, RecurrentPlan,
 };
 use crate::resident::narrow_kv::NarrowCaches;
 use crate::resident::nvfp4_gemm::mlp_plan::MlpPlan;
-use crate::resident::pool_vendor::{self, pool_vendor_extents};
+use crate::resident::pool_vendor;
 use crate::resident::readout::activations::{readout_graph, take_readout, take_result};
 use crate::resident::readout::token_readout::TokenReadout;
 use crate::resident::rope;
 use crate::resident::states::States;
-use crate::resident::walk::{GraphWalk, MlpMerging, writes_logits};
+use crate::resident::walk::{GraphWalk, MlpMerging, QuantReuse};
 use crate::resident::weights::exact_lm_head::matches_hidden_lm_head;
 use crate::resident::{
     ActivationArena, ActivationDtype, ProgramWeights, batch_projection, nvfp4_gemm,
@@ -42,7 +34,7 @@ use infer_cuda_kernels::contract::{
     TreeDeltaCommit, TreeDeltaPlan, TreeDeltaVerify, TreeKvCompactBuffers, TreeKvCompactPlan,
 };
 use infer_ir::{DataflowGraph, TensorNode, TensorOp};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::slice::from_ref;
 
 /// Slot index of the reserved fourth field in per-lane metadata records.
@@ -626,7 +618,42 @@ fn record_tree_delta(
     Ok(())
 }
 
-fn record_other_node(
+fn record_batched_node(
+    device: &CudaDevice,
+    scope: &Recording<'_>,
+    node: &TensorNode,
+    arena: &mut ActivationArena,
+    refs: &mut SelfDraftPoolRefs<'_>,
+    metadata: &Allocation<i32>,
+    slots: usize,
+) -> Result<()> {
+    if matches!(node.op, TensorOp::Rope { .. }) {
+        if !rope::record(scope, node, arena, refs.weights, metadata)? {
+            return Err(error("lowered self-draft rope declined"));
+        }
+        return Ok(());
+    }
+    let meta_all = buffer(metadata)?;
+    Capture {
+        device,
+        scope,
+        arena,
+        weights: refs.weights,
+        nvfp4: refs.nvfp4,
+        attention: refs.attention,
+        states: &mut refs.lane_states[0],
+        fp8_states: &mut refs.lane_fp8[0],
+        metadata: meta_all.slice(0..METADATA_FIELDS).map_err(error)?,
+        table: buffer(&refs.tables[0])?,
+        external: buffer(refs.external)?,
+        capacity: refs.capacity,
+        fusion: &mut refs.lane_fusion[0],
+        mode: CaptureMode::Verification { slots },
+    }
+    .record(node)
+}
+
+fn record_per_lane_node(
     device: &CudaDevice,
     scope: &Recording<'_>,
     node: &TensorNode,
@@ -636,158 +663,36 @@ fn record_other_node(
     (slots, budget): (usize, usize),
 ) -> Result<()> {
     let meta_all = buffer(metadata)?;
-    match dispatch32(node, refs.weights) {
-        Dispatch32::Batched => Capture {
+    for lane in 0..(slots * budget) {
+        let slot = lane / budget;
+        let off = lane * METADATA_FIELDS;
+        Capture {
             device,
             scope,
             arena,
             weights: refs.weights,
             nvfp4: refs.nvfp4,
             attention: refs.attention,
-            states: &mut refs.lane_states[0],
-            fp8_states: &mut refs.lane_fp8[0],
-            metadata: meta_all.slice(0..METADATA_FIELDS).map_err(error)?,
-            table: buffer(&refs.tables[0])?,
-            external: buffer(refs.external)?,
+            states: &mut refs.lane_states[slot],
+            fp8_states: &mut refs.lane_fp8[slot],
+            metadata: meta_all.slice(off..off + METADATA_FIELDS).map_err(error)?,
+            table: buffer(&refs.tables[slot])?,
+            external: buffer(&refs.lane_external[lane])?,
             capacity: refs.capacity,
-            fusion: &mut refs.lane_fusion[0],
-            mode: CaptureMode::Verification { slots },
+            fusion: &mut refs.lane_fusion[lane],
+            mode: CaptureMode::Row(lane),
         }
-        .record(node),
-        Dispatch32::Row => {
-            for lane in 0..(slots * budget) {
-                let slot = lane / budget;
-                let off = lane * METADATA_FIELDS;
-                Capture {
-                    device,
-                    scope,
-                    arena,
-                    weights: refs.weights,
-                    nvfp4: refs.nvfp4,
-                    attention: refs.attention,
-                    states: &mut refs.lane_states[slot],
-                    fp8_states: &mut refs.lane_fp8[slot],
-                    metadata: meta_all.slice(off..off + METADATA_FIELDS).map_err(error)?,
-                    table: buffer(&refs.tables[slot])?,
-                    external: buffer(&refs.lane_external[lane])?,
-                    capacity: refs.capacity,
-                    fusion: &mut refs.lane_fusion[lane],
-                    mode: CaptureMode::Row(lane),
-                }
-                .record_row(node, lane)?;
-            }
-            Ok(())
-        }
-        Dispatch32::Linear => Err(error("unexpected linear dispatch")),
-    }
-}
-
-pub(super) fn lora_blocks_mlp_node(
-    pass: PassKind,
-    node: &TensorNode,
-    lora_targets: &BTreeMap<TensorId, String>,
-) -> bool {
-    matches!(pass, PassKind::Draft)
-        && node.op == TensorOp::Linear
-        && node
-            .inputs
-            .get(1)
-            .is_some_and(|weight| lora_targets.contains_key(weight))
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Records one linear node (with optional fused MLP and Pass-1 LoRA overlay)"
-)]
-fn record_pass_linear(
-    device: &CudaDevice,
-    scope: &Recording<'_>,
-    (index, node): (usize, &TensorNode),
-    arena: &ActivationArena,
-    refs: &mut SelfDraftPoolRefs<'_>,
-    buffers: &SelfDraftBuffers,
-    mlp: &MlpPlan,
-    (pass, lanes): (PassKind, usize),
-    #[cfg(test)] tracker: Option<&mut CaptureTracker>,
-) -> Result<()> {
-    let mlp_recorded = mlp.record(
-        scope,
-        (index, &refs.graph.nodes),
-        arena,
-        refs.weights,
-        refs.nvfp4,
-        None,
-    )?;
-    if mlp_recorded {
-        #[cfg(test)]
-        if let Some(tracker) = tracker {
-            tracker.set(
-                index,
-                NodePlan::Fused(classify_mlp_launch(mlp, index, node, arena)),
-            );
-        }
-    } else {
-        let vendor = refs
-            .weights
-            .projection(refs.graph, node)
-            .and_then(|projection| pool_vendor_extents(refs.weights, &projection, lanes))
-            .and(Some(&mut *refs.vendor));
-        #[cfg(test)]
-        if let Some(tracker) = tracker {
-            let bf16_input = !refs.weights.constants.contains_key(&node.inputs[0])
-                && arena.tensor_dtype(node.inputs[0]) == Some(ActivationDtype::Bf16);
-            let vendor_on = vendor.as_deref().is_some_and(Support::is_enabled);
-            let lora_overlay = matches!(pass, PassKind::Draft)
-                && buffers.lora_targets.contains_key(&node.inputs[1]);
-            tracker.set(
-                index,
-                NodePlan::Projection(ProjectionPlan::Slots {
-                    bf16_input,
-                    vendor: vendor_on,
-                    arithmetic_rows: None,
-                    lora_overlay,
-                }),
-            );
-        }
-        batch_projection::record_slots(
-            scope,
-            node,
-            arena,
-            refs.weights,
-            (refs.nvfp4, vendor),
-            None,
-        )?;
-    }
-    if matches!(pass, PassKind::Draft)
-        && let Some(target_key) = buffers.lora_targets.get(&node.inputs[1])
-        && let Some(lora) = buffers.lora.as_ref()
-    {
-        record_lora_overlay(
-            device,
-            scope,
-            node,
-            arena,
-            &refs.draft.adapter,
-            target_key,
-            lora,
-            refs.vendor,
-            lanes,
-        )?;
+        .record_row(node, lane)?;
     }
     Ok(())
 }
 
-#[cfg(test)]
-fn start_self_draft_parity(
+fn lower_self_draft_pass(
     device: &CudaDevice,
     refs: &SelfDraftPoolRefs<'_>,
-    walk: &GraphWalk<'_>,
     buffers: &SelfDraftBuffers,
     (slots, budget, pass): (usize, usize, PassKind),
-) -> Result<Option<CaptureTracker>> {
-    if !parity_active() {
-        return Ok(None);
-    }
+) -> Result<LoweredGraph> {
     let profile = device.profile().map_err(error)?;
     let model = ModelFacts::from_weights(refs.weights, profile);
     let mut prepared = PreparedFacts::from_workspaces(
@@ -798,114 +703,132 @@ fn start_self_draft_parity(
         slots * budget,
     );
     prepared.pool_vendor_enabled = refs.vendor.is_enabled();
-    let mode = LoweringMode::SelfDraft {
-        slots,
-        budget,
-        is_draft: matches!(pass, PassKind::Draft),
-        include_logits: !matches!(
-            pass,
-            PassKind::Verify {
-                include_logits: false
-            }
-        ),
-        lora_targets: buffers.lora_targets.keys().copied().collect(),
-    };
-    let mut tracker = CaptureTracker::start("self_draft", refs.graph, &model, &prepared, &mode);
-    tracker.mark_mlp_absorbed(&walk.mlp);
-    Ok(Some(tracker))
+    LoweredGraph::lower(
+        refs.graph,
+        &model,
+        &prepared,
+        &LoweringMode::SelfDraft {
+            slots,
+            budget,
+            is_draft: matches!(pass, PassKind::Draft),
+            include_logits: !matches!(
+                pass,
+                PassKind::Verify {
+                    include_logits: false
+                }
+            ),
+            lora_targets: buffers.lora_targets.keys().copied().collect(),
+        },
+    )
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Dispatches one node in a self-draft tree pass across shared pool buffers and metadata"
+    reason = "Emits one lowered node in a self-draft tree pass across shared pool buffers"
 )]
-fn record_pass_node(
+fn emit_pass_node(
     device: &CudaDevice,
     scope: &Recording<'_>,
-    (index, node): (usize, &TensorNode),
+    (index, node, plan): (usize, &TensorNode, NodePlan),
     arena: &mut ActivationArena,
     refs: &mut SelfDraftPoolRefs<'_>,
     buffers: &SelfDraftBuffers,
     (mlp, metadata): (&MlpPlan, &Allocation<i32>),
-    (pass, slots, budget, stage): (PassKind, usize, usize, bool),
-    #[cfg(test)] tracker: Option<&mut CaptureTracker>,
+    (pass, slots, budget): (PassKind, usize, usize),
 ) -> Result<()> {
     let lanes = slots * budget;
-    match node.op {
-        TensorOp::Linear => record_pass_linear(
-            device,
+    match plan {
+        NodePlan::Fused(FusedLaunch::MlpGateUp { .. } | FusedLaunch::MlpDown { .. }) => {
+            if !mlp.record(
+                scope,
+                (index, &refs.graph.nodes),
+                arena,
+                refs.weights,
+                refs.nvfp4,
+                None,
+            )? {
+                return Err(error("lowered self-draft MLP declined"));
+            }
+            if matches!(pass, PassKind::Draft)
+                && let Some(target_key) = buffers.lora_targets.get(&node.inputs[1])
+                && let Some(lora) = buffers.lora.as_ref()
+            {
+                record_lora_overlay(
+                    device,
+                    scope,
+                    node,
+                    arena,
+                    &refs.draft.adapter,
+                    target_key,
+                    lora,
+                    refs.vendor,
+                    lanes,
+                )?;
+            }
+            Ok(())
+        }
+        NodePlan::Projection(ProjectionPlan::Slots {
+            vendor,
+            lora_overlay,
+            ..
+        }) => {
+            let vendor_ref = vendor.then_some(&mut *refs.vendor);
+            batch_projection::record_slots(
+                scope,
+                node,
+                arena,
+                refs.weights,
+                (refs.nvfp4, vendor_ref),
+                None,
+            )?;
+            if lora_overlay
+                && let Some(target_key) = buffers.lora_targets.get(&node.inputs[1])
+                && let Some(lora) = buffers.lora.as_ref()
+            {
+                record_lora_overlay(
+                    device,
+                    scope,
+                    node,
+                    arena,
+                    &refs.draft.adapter,
+                    target_key,
+                    lora,
+                    refs.vendor,
+                    lanes,
+                )?;
+            }
+            Ok(())
+        }
+        NodePlan::Attention(AttentionPlan::Tree) => {
+            record_tree_attention(scope, node, arena, refs, buffers, (pass, slots, budget))
+        }
+        NodePlan::Recurrent(RecurrentPlan::TreeConv { stage }) => record_tree_conv(
             scope,
-            (index, node),
+            index,
+            node,
             arena,
             refs,
             buffers,
-            mlp,
-            (pass, lanes),
-            #[cfg(test)]
-            tracker,
+            (stage, slots, budget),
         ),
-        TensorOp::Rope { .. } => {
-            #[cfg(test)]
-            if let Some(tracker) = tracker {
-                tracker.set(index, NodePlan::Batched);
-            }
-            let _ = rope::record(scope, node, arena, refs.weights, metadata)?;
-            Ok(())
+        NodePlan::Recurrent(RecurrentPlan::TreeDelta { stage }) => record_tree_delta(
+            scope,
+            index,
+            node,
+            arena,
+            refs,
+            buffers,
+            (stage, slots, budget),
+        ),
+        NodePlan::Batched => record_batched_node(device, scope, node, arena, refs, metadata, slots),
+        NodePlan::PerLane => {
+            record_per_lane_node(device, scope, node, arena, refs, metadata, (slots, budget))
         }
-        TensorOp::Attention { .. } => {
-            #[cfg(test)]
-            if let Some(tracker) = tracker {
-                tracker.set(index, NodePlan::Attention(AttentionPlan::Tree));
-            }
-            record_tree_attention(scope, node, arena, refs, buffers, (pass, slots, budget))
-        }
-        TensorOp::Conv { .. } => {
-            #[cfg(test)]
-            if let Some(tracker) = tracker {
-                tracker.set(
-                    index,
-                    NodePlan::Recurrent(RecurrentPlan::TreeConv { stage }),
-                );
-            }
-            record_tree_conv(
-                scope,
-                index,
-                node,
-                arena,
-                refs,
-                buffers,
-                (stage, slots, budget),
-            )
-        }
-        TensorOp::Delta { .. } => {
-            #[cfg(test)]
-            if let Some(tracker) = tracker {
-                tracker.set(
-                    index,
-                    NodePlan::Recurrent(RecurrentPlan::TreeDelta { stage }),
-                );
-            }
-            record_tree_delta(
-                scope,
-                index,
-                node,
-                arena,
-                refs,
-                buffers,
-                (stage, slots, budget),
-            )
-        }
-        _ => {
-            #[cfg(test)]
-            if let Some(tracker) = tracker {
-                let plan = match dispatch32(node, refs.weights) {
-                    Dispatch32::Batched => NodePlan::Batched,
-                    _ => NodePlan::PerLane,
-                };
-                tracker.set(index, plan);
-            }
-            record_other_node(device, scope, node, arena, refs, metadata, (slots, budget))
-        }
+        NodePlan::Fused(_)
+        | NodePlan::Projection(_)
+        | NodePlan::Attention(_)
+        | NodePlan::Recurrent(_) => Err(error("unexpected self-draft node plan")),
+        NodePlan::Omitted | NodePlan::Covered { .. } => Ok(()),
     }
 }
 
@@ -920,50 +843,33 @@ fn capture_pass(
         PassKind::Draft => &buffers.draft_metadata,
         PassKind::Verify { .. } => &buffers.verify_metadata,
     };
-    let stage = matches!(pass, PassKind::Verify { .. });
-    let skip_logits = matches!(
-        pass,
-        PassKind::Verify {
-            include_logits: false
-        }
-    );
     let graph = refs.graph;
-    let mut walk = GraphWalk::with_mlp(
+    let mlp = GraphWalk::prepare_mlp(
         (device, graph),
         refs.weights,
         arena,
         refs.nvfp4,
         MlpMerging::Resident,
-        None,
-        |_, node| skip_logits && writes_logits(graph, node),
-    )?
-    .without_mlp_merging_if(|_, node| lora_blocks_mlp_node(pass, node, &buffers.lora_targets));
-    #[cfg(test)]
-    let mut tracker = start_self_draft_parity(device, refs, &walk, buffers, (slots, budget, pass))?;
+    )?;
+    let lowered = lower_self_draft_pass(device, refs, buffers, (slots, budget, pass))?;
+    let mut walk =
+        GraphWalk::from_lowered(graph, refs.weights, lowered, mlp, QuantReuse::Enabled, None);
     refs.nvfp4.begin_quant_capture();
     let result = device.tile().capture(|scope| {
-        while let Some((index, node)) = walk.next(scope, refs.nvfp4)? {
-            record_pass_node(
+        while let Some((index, node, plan)) = walk.next(scope, refs.nvfp4)? {
+            emit_pass_node(
                 device,
                 scope,
-                (index, node),
+                (index, node, plan),
                 arena,
                 refs,
                 buffers,
                 (&walk.mlp, metadata),
-                (pass, slots, budget, stage),
-                #[cfg(test)]
-                tracker.as_mut(),
+                (pass, slots, budget),
             )?;
         }
         Ok(())
     });
-    #[cfg(test)]
-    if result.is_ok()
-        && let Some(tracker) = tracker
-    {
-        tracker.finish(graph);
-    }
     refs.nvfp4.end_quant_capture();
     result
 }

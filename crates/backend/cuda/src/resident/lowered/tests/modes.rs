@@ -12,7 +12,8 @@ use crate::resident::lowered::facts::{
 };
 use crate::resident::lowered::{
     AttentionPlan, FusedLaunch, LoweredGraph, LoweringMode, MlpDownKind, MlpGateUpKind, NodePlan,
-    PrefillAttentionKind, ProjectionPlan, RecurrentPlan, SlotVerifyRecurrentKind, VerifySection,
+    PerLaneAttentionKind, PrefillAttentionKind, ProjectionPlan, RecurrentPlan,
+    SlotVerifyRecurrentKind, VerifySection,
 };
 use crate::resident::recurrent_lowering::Block as RecurrentBlock;
 use crate::resident::weights::activation::ActivationDtype;
@@ -550,7 +551,7 @@ fn verify_pair_distinguishes_shared_arena_gathered_rows_and_grouped_attention() 
                 arithmetic_rows: None,
                 lora_overlay: false,
             }),
-            NodePlan::PerLane,
+            NodePlan::Attention(AttentionPlan::PerLane(PerLaneAttentionKind::Decode)),
             NodePlan::Omitted,
         ]
     );
