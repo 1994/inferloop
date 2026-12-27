@@ -36,6 +36,12 @@ pub(in crate::resident) struct FusedNorm<'a> {
 }
 
 impl FusedNorm<'_> {
+    /// Fusion variant selected for this norm.
+    #[cfg(test)]
+    pub(in crate::resident) const fn fusion_kind(&self) -> Fusion {
+        self.fusion
+    }
+
     /// Node index absorbed after the initiator when folding `Add -> Norm`.
     pub(in crate::resident) const fn absorbed_node(&self) -> Option<usize> {
         self.absorbed
@@ -262,6 +268,27 @@ fn resolve_norm_operands<'a>(
 }
 
 impl MlpPlan {
+    fn norm_consumer(
+        &self,
+        next: usize,
+        linear: &TensorNode,
+        weights: &ProgramWeights,
+    ) -> Option<Consumer> {
+        let projection = weights.projections.get(&linear.inputs[1])?;
+        let activation = weights.activation_quantization(linear.inputs[1]);
+        let format = Format::of(projection);
+        Some(Consumer {
+            fuses: weights.attention_profile.is_bf16() && weights.fusion.is_none(),
+            format,
+            activation,
+            fp8_input: weights.fp8_inputs.contains(&linear.inputs[1]),
+            planned_fp4: self.fused.contains_key(&next)
+                || self.multi_linear.contains_key(&next)
+                || (matches!(format, Format::Fp4)
+                    && matches!(activation, Some(ActivationQuantization::Fp4(_)))),
+        })
+    }
+
     /// The fused lowering of node `index` when it is a norm (or a residual add feeding that norm)
     /// whose only consumer is the next projection, its fusion applies, and the pool's operands
     /// and quantizer buffers fit it.
@@ -272,8 +299,8 @@ impl MlpPlan {
         weights: &'a ProgramWeights,
         workspace: &Workspace,
     ) -> Result<Option<FusedNorm<'a>>> {
-        let nodes = &graph.nodes;
-        let Some((norm_idx, node, linear, add_node)) = match_norm_consumer(nodes, index, weights)
+        let Some((norm_idx, node, linear, add_node)) =
+            match_norm_consumer(&graph.nodes, index, weights)
         else {
             return Ok(None);
         };
@@ -288,29 +315,16 @@ impl MlpPlan {
         else {
             return Ok(None);
         };
-        let Some(projection) = weights.projections.get(&linear.inputs[1]) else {
-            return Ok(None);
-        };
         let norm = Norm {
             dimension: head_dim,
             epsilon,
             offset,
         };
         let next = norm_idx + 1;
-        let consumer = Consumer {
-            fuses: weights.attention_profile.is_bf16() && weights.fusion.is_none(),
-            format: Format::of(projection),
-            activation: weights.activation_quantization(linear.inputs[1]),
-            fp8_input: weights.fp8_inputs.contains(&linear.inputs[1]),
-            planned_fp4: self.fused.contains_key(&next)
-                || self.multi_linear.contains_key(&next)
-                || (matches!(Format::of(projection), Format::Fp4)
-                    && matches!(
-                        weights.activation_quantization(linear.inputs[1]),
-                        Some(ActivationQuantization::Fp4(_))
-                    )),
-        };
-        let Some(fusion) = fusion(norm, consumer) else {
+        let Some(fusion) = self
+            .norm_consumer(next, linear, weights)
+            .and_then(|consumer| fusion(norm, consumer))
+        else {
             return Ok(None);
         };
         let allow_add = matches!(fusion, Fusion::Fp8Block | Fusion::Fp4(_))

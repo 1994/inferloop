@@ -35,7 +35,7 @@ const VERIFY_OUTPUT_TILE: [usize; 2] = [VERIFY_TILE_ROWS, VERIFY_TILE_COLUMNS];
 
 /// How a capture mode presents a projection's rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Mode {
+pub(in crate::resident) enum Mode {
     /// One lane's row, as single-lane decode records it.
     Single,
     /// Every lane's row gathered into one matrix; `arithmetic_rows` is the row count the kernel
@@ -60,7 +60,7 @@ pub(super) enum Mode {
 
 /// Activations quantized before the matching low-precision GEMM.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Quantized {
+pub(in crate::resident) enum Quantized {
     /// Block-16 E4M3 scales over packed FP4 weights, with the model's global scale.
     Fp4(f32),
     /// Per-token FP8 over FP8 weights.
@@ -69,7 +69,7 @@ pub(super) enum Quantized {
 
 /// What records one projection.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Lowering {
+pub(in crate::resident) enum Lowering {
     /// Quantize the activations, then the matching W4A4 or FP8 GEMM. Every mode but gathered
     /// rows lets a sibling projection of the same input reuse the quantized activations.
     Quantized(Quantized),
@@ -98,7 +98,7 @@ pub(super) enum Lowering {
 }
 
 /// The quantized path `weight` takes under `activation`, when the two agree.
-pub(super) const fn quantized(
+pub(in crate::resident) const fn quantized(
     weight: Format,
     activation: Option<ActivationQuantization>,
 ) -> Option<Quantized> {
@@ -115,7 +115,7 @@ pub(super) const fn quantized(
 /// # Errors
 /// A single lane or the logits row whose activation format does not match the weight, and a
 /// block FP8 weight in a prompt without its resident FP8 GEMM.
-pub(super) fn lower(
+pub(in crate::resident) fn lower(
     weight: Format,
     activation: Option<ActivationQuantization>,
     mode: Mode,
@@ -199,7 +199,7 @@ pub(super) fn lower(
 /// 2B hybrid model the vocabulary head took 601 against 719 us on the verification rows tile, and
 /// the 6144-output projections 17.0 against 17.9 us on the measured tensor-core tile. A priced
 /// slot graph pins its arithmetic and keeps its rows kernel.
-pub(super) const fn single_lane(rows: usize, priced: bool) -> bool {
+pub(in crate::resident) const fn single_lane(rows: usize, priced: bool) -> bool {
     rows == 1 && !priced
 }
 

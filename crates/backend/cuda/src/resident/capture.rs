@@ -49,7 +49,7 @@ use infer_ir::{DataflowGraph, FusedRun, GateActivation, GatedProduct, TensorNode
 
 /// How activation slots are bound for one captured node.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum CaptureMode {
+pub(in crate::resident) enum CaptureMode {
     /// Width 1 and verification widths: every slot is one flat `[size]` tensor.
     Flat,
     /// Prefill width 32: every slot is one `[32, size]` tensor used as a whole.
@@ -69,7 +69,7 @@ pub(super) enum CaptureMode {
 
 /// Whether a fused-run capture owns the sequential states its nodes advance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RunState {
+pub(in crate::resident) enum RunState {
     /// This capture owns the sequence's states (single-lane program capture).
     Owned,
     /// States are managed outside this whole-batch capture (slot, verify, or prompt capture).
@@ -78,7 +78,7 @@ pub(super) enum RunState {
 
 /// Capture mode categories declared on each [`FUSED_RUN_ORDER`] entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FusedRunMode {
+pub(in crate::resident) enum FusedRunMode {
     Flat,
     Pooled,
     Batched,
@@ -99,7 +99,7 @@ impl FusedRunMode {
 
 /// One fused-run kernel family in [`FUSED_RUN_ORDER`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FusedRunKind {
+pub(in crate::resident) enum FusedRunKind {
     StreamGateProjection,
     DenseGroup,
     NormedMix,
@@ -113,14 +113,14 @@ pub(super) enum FusedRunKind {
 
 /// One entry of [`FUSED_RUN_ORDER`], pairing a fused-run family with the modes that try it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct FusedRunEntry {
-    pub(super) kind: FusedRunKind,
-    pub(super) modes: &'static [FusedRunMode],
+pub(in crate::resident) struct FusedRunEntry {
+    pub(in crate::resident) kind: FusedRunKind,
+    pub(in crate::resident) modes: &'static [FusedRunMode],
 }
 
 impl FusedRunEntry {
     /// Whether this fused run may record under `mode`.
-    pub(super) fn supports(self, mode: CaptureMode) -> bool {
+    pub(in crate::resident) fn supports(self, mode: CaptureMode) -> bool {
         FusedRunMode::of(mode).is_some_and(|tag| self.modes.contains(&tag))
     }
 }
@@ -147,7 +147,7 @@ const DENSE_GROUP_RUN_MODES: &[FusedRunMode] = &[
 ///   leading `Linear` before a standalone dense group does.
 /// - `NormedMix` precedes `NormedGroup` so a depth mix keeps its norm before projections
 ///   after it.
-pub(super) const FUSED_RUN_ORDER: &[FusedRunEntry] = &[
+pub(in crate::resident) const FUSED_RUN_ORDER: &[FusedRunEntry] = &[
     FusedRunEntry {
         kind: FusedRunKind::StreamGateProjection,
         modes: DENSE_GROUP_RUN_MODES,
@@ -192,7 +192,7 @@ pub(super) const FUSED_RUN_ORDER: &[FusedRunEntry] = &[
 /// Single-row flat decode only defers to FP4 quantized pairs so dense BF16/FP8 grouped GEMVs
 /// still fire; multi-row flat widths defer to all quantized pairs where shared activation
 /// quantization applies.
-pub(super) const fn quant_blocks_fused_run(
+pub(in crate::resident) const fn quant_blocks_fused_run(
     mode: CaptureMode,
     lanes: usize,
     kind: Option<QuantKind>,
@@ -207,7 +207,10 @@ pub(super) const fn quant_blocks_fused_run(
 
 pub(super) struct Capture<'a> {
     pub scope: &'a Recording<'a>,
-    #[expect(dead_code, reason = "Retained for capture test harnesses")]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Retained for capture test harnesses")
+    )]
     pub device: &'a CudaDevice,
     pub arena: &'a mut ActivationArena,
     pub weights: &'a ProgramWeights,
@@ -412,13 +415,13 @@ impl Capture<'_> {
     }
 
     /// Record the first fused run in [`FUSED_RUN_ORDER`] eligible for `self.mode` that opens at
-    /// `index`, returning how many nodes it covered (zero when none matches).
-    pub(super) fn record_fused_run(
+    /// `index`, returning its kind and covered node count when one matches.
+    pub(in crate::resident) fn record_fused_run(
         &self,
         graph: &DataflowGraph,
         index: usize,
         state: RunState,
-    ) -> Result<usize> {
+    ) -> Result<Option<(FusedRunKind, usize)>> {
         for &entry in FUSED_RUN_ORDER {
             if !entry.supports(self.mode) {
                 continue;
@@ -444,10 +447,10 @@ impl Capture<'_> {
                 }
             };
             if covered > 0 {
-                return Ok(covered);
+                return Ok(Some((entry.kind, covered)));
             }
         }
-        Ok(0)
+        Ok(None)
     }
 
     /// Record a `SwiGLU` [`GatedProduct`] run as one `mlp.product` launch.

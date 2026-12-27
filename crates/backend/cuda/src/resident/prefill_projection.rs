@@ -27,7 +27,7 @@ use crate::resident::weights::format::Format;
 use crate::strategy::LinearTiling;
 use crate::tuning::pool_dense::Choice as PromptChoice;
 use crate::{device::DeviceProfile, mlp::ProjectionWeight};
-pub(super) use dense::DensePlan;
+pub(in crate::resident) use dense::DensePlan;
 use infer_cuda_kernels::contract::{
     Bf16, Buffer, DenseKernel, DenseRowsPlan, Kernels, PromptPlan, Recording, RowsKernel, RowsPlan,
     SplitGemmPlan,
@@ -1257,6 +1257,11 @@ fn records_narrow_dense(
 thread_local! {
     static DENSE_REFERENCE: Cell<bool> = const { Cell::new(false) };
     static NARROW_DENSE_CAPTURES: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(in crate::resident) fn dense_reference_enabled() -> bool {
+    DENSE_REFERENCE.get()
 }
 
 #[cfg(test)]

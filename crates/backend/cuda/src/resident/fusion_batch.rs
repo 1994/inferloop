@@ -43,7 +43,7 @@ const fn is_legacy_27b_prompt(width: usize, [hidden, columns]: [usize; 2]) -> bo
     width == ROWS && hidden == HIDDEN && columns == COLUMNS
 }
 
-pub(super) const fn legacy_rows_path(
+pub(in crate::resident) const fn legacy_rows_path(
     width: usize,
     [hidden, columns]: [usize; 2],
     tiling: LinearTiling,
@@ -57,7 +57,10 @@ pub(super) const fn legacy_rows_path(
 
 /// Several rows cost one launch per step instead of three per row, so every width above one takes
 /// it: prompt chunks and the draft graphs of a slot pool alike.
-pub(super) const fn uses_wide_path(width: usize, [hidden, columns]: [usize; 2]) -> bool {
+pub(in crate::resident) const fn uses_wide_path(
+    width: usize,
+    [hidden, columns]: [usize; 2],
+) -> bool {
     !is_legacy_27b_prompt(width, [hidden, columns])
         && width >= 2
         && delegate_dense(width, hidden, columns)
@@ -216,7 +219,7 @@ impl Workspace {
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static DISABLED: Cell<bool> = const { Cell::new(false) };
+    pub(in crate::resident) static DISABLED: Cell<bool> = const { Cell::new(false) };
     pub(super) static CAPTURES: Cell<usize> = const { Cell::new(0) };
 }
 #[cfg(test)]

@@ -5,6 +5,14 @@
 //! covered, which activations no launch has written, and where a profile marks its boundaries.
 use super::arena::ActivationArena;
 use super::capture::{Capture, CaptureMode, RunState, quant_blocks_fused_run};
+#[cfg(test)]
+use super::lowered::facts::{ModelFacts, PreparedFacts};
+#[cfg(test)]
+use super::lowered::parity::{
+    CaptureTracker, classify_flat_actual, is_active as parity_active, norm_fusion_kind,
+};
+#[cfg(test)]
+use super::lowered::{LoweringMode, NormFusionKind};
 use super::nvfp4_gemm::mlp_plan::MlpPlan;
 use super::nvfp4_gemm::{self, QuantPairPlan, QuantPairRole};
 use super::prefill_projection::record_fused_norm;
@@ -191,6 +199,7 @@ impl<'a> GraphWalk<'a> {
 
     /// Record the norm at `index` inside the quantizer of the projection it feeds; false when it
     /// keeps its own launch.
+    #[cfg(not(test))]
     pub(super) fn fused_norm(
         &mut self,
         scope: &Recording<'_>,
@@ -212,6 +221,37 @@ impl<'a> GraphWalk<'a> {
             self.cover_through(scope, last)?;
         }
         Ok(true)
+    }
+
+    /// Test-only twin of [`Self::fused_norm`] returning `(nodes_covered, kind)` for parity checks.
+    #[cfg(test)]
+    pub(super) fn fused_norm_tracked(
+        &mut self,
+        scope: &Recording<'_>,
+        index: usize,
+        arena: &ActivationArena,
+        weights: &ProgramWeights,
+        nvfp4: &mut nvfp4_gemm::Workspace,
+    ) -> Result<Option<(usize, NormFusionKind)>> {
+        let nodes = &self.graph.nodes;
+        let Some(fused) = self
+            .mlp
+            .fused_norm((index, self.graph), arena, weights, nvfp4)?
+        else {
+            return Ok(None);
+        };
+        let kind = norm_fusion_kind(fused.fusion_kind());
+        let covered = if fused.absorbed_node().is_some() {
+            2
+        } else {
+            1
+        };
+        record_fused_norm(scope, fused, weights, nvfp4)?;
+        self.unwritten.extend(fused.unwritten(nodes));
+        if let Some(last) = fused.absorbed_node() {
+            self.cover_through(scope, last)?;
+        }
+        Ok(Some((covered, kind)))
     }
 
     fn mark(&mut self, scope: &Recording<'_>, index: usize) -> Result<()> {
@@ -257,17 +297,8 @@ impl<'a> GraphWalk<'a> {
 }
 
 /// Whether `node` writes the graph's logits.
-pub(super) fn writes_logits(graph: &DataflowGraph, node: &TensorNode) -> bool {
+pub(in crate::resident) fn writes_logits(graph: &DataflowGraph, node: &TensorNode) -> bool {
     node.outputs.iter().any(|id| Some(*id) == graph.logits)
-}
-
-/// Build a [`QuantPairPlan`] from pure graph/model facts without touching device weights.
-pub(super) fn quant_plan_from_contracts(
-    graph: &DataflowGraph,
-    constant: impl Fn(TensorId) -> bool,
-    contract: impl Fn(TensorId) -> Option<nvfp4_gemm::QuantKind>,
-) -> QuantPairPlan {
-    QuantPairPlan::from_contracts(graph, constant, contract)
 }
 
 impl Capture<'_> {
@@ -292,6 +323,8 @@ impl Capture<'_> {
             |_, node| skip_logits && writes_logits(graph, node),
         );
         self.nvfp4.begin_quant_capture();
+        #[cfg(test)]
+        let mut tracker = self.start_flat_parity(graph, skip_logits)?;
         let mode = self.mode;
         let lanes = self.arena.lanes();
         let mut record = || {
@@ -306,19 +339,66 @@ impl Capture<'_> {
                 let grouped = if !blocks_run(index) && !blocks_run(index + 1) {
                     self.record_fused_run(graph, index, RunState::Owned)?
                 } else {
-                    0
+                    None
                 };
-                if grouped == 0 {
-                    self.record(node)?;
-                } else {
+                if let Some((kind, covered)) = grouped {
+                    #[cfg(test)]
+                    if let Some(tracker) = tracker.as_mut() {
+                        tracker.set_fused_run(index, kind, covered);
+                    }
+                    let _ = kind;
                     self.nvfp4.clear_quant_reuse();
-                    walk.cover_through(self.scope, index + grouped - 1)?;
+                    walk.cover_through(self.scope, index + covered - 1)?;
+                } else {
+                    self.record(node)?;
+                    #[cfg(test)]
+                    if let Some(tracker) = tracker.as_mut() {
+                        tracker.set(
+                            index,
+                            classify_flat_actual(node, self.arena, self.weights, self.attention),
+                        );
+                    }
                 }
             }
             Ok(())
         };
         let result = record();
+        #[cfg(test)]
+        if result.is_ok()
+            && let Some(tracker) = tracker
+        {
+            tracker.finish(graph);
+        }
         self.nvfp4.end_quant_capture();
         result
+    }
+
+    #[cfg(test)]
+    fn start_flat_parity(
+        &self,
+        graph: &DataflowGraph,
+        skip_logits: bool,
+    ) -> Result<Option<CaptureTracker>> {
+        if self.mode != CaptureMode::Flat || !parity_active() {
+            return Ok(None);
+        }
+        let profile = self.device.profile().map_err(error)?;
+        let model = ModelFacts::from_weights(self.weights, profile);
+        let mut prepared =
+            PreparedFacts::from_workspaces(graph, &model, self.nvfp4, self.attention, 1);
+        prepared.populate_program_states(
+            graph,
+            &model,
+            self.states,
+            self.fp8_states,
+            &BTreeSet::new(),
+        );
+        Ok(Some(CaptureTracker::start(
+            "flat",
+            graph,
+            &model,
+            &prepared,
+            &LoweringMode::Flat { skip_logits },
+        )))
     }
 }

@@ -29,7 +29,7 @@ pub(super) const fn layout(dimension: usize, heads: usize) -> NormLayout {
 
 /// A prompt RMS norm whose output feeds exactly one projection.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Norm {
+pub(in crate::resident) struct Norm {
     pub dimension: usize,
     pub epsilon: f32,
     pub offset: f32,
@@ -37,7 +37,7 @@ pub(super) struct Norm {
 
 /// The projection consuming a prompt norm, as the fusion reads it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Consumer {
+pub(in crate::resident) struct Consumer {
     /// The resolved BF16 profile without MTP fusion keeps the canonical dispatch otherwise.
     pub fuses: bool,
     pub format: Format,
@@ -50,7 +50,7 @@ pub(super) struct Consumer {
 
 /// How a prompt norm fuses into its consumer.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Fusion {
+pub(in crate::resident) enum Fusion {
     /// Write the dense output and its FP4 codes and scales, with the model's global scale.
     Fp4(f32),
     /// Write the dense output and its row maxima for the token-FP8 quantizer.
@@ -61,7 +61,7 @@ pub(super) enum Fusion {
 }
 
 /// The fusion of `norm` into `consumer`, if any.
-pub(super) fn fusion(norm: Norm, consumer: Consumer) -> Option<Fusion> {
+pub(in crate::resident) fn fusion(norm: Norm, consumer: Consumer) -> Option<Fusion> {
     if !consumer.fuses {
         return None;
     }

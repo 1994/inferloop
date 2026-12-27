@@ -7,14 +7,14 @@ use infer_ir::{TensorNode, TensorOp};
 
 /// Node dispatch for prefill width 32 captures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Dispatch32 {
+pub(in crate::resident) enum Dispatch32 {
     Linear,
     Batched,
     Row,
 }
 
 /// Pure form of [`dispatch32`] reading constant-input and batched-expert predicates directly.
-pub(super) fn dispatch32_with(
+pub(in crate::resident) fn dispatch32_with(
     node: &TensorNode,
     is_constant: impl Fn(TensorId) -> bool,
     expert_batched: impl Fn(TensorId) -> bool,

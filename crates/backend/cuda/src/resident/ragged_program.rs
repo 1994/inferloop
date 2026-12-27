@@ -7,6 +7,12 @@ use super::arena::ActivationArena;
 use super::attention_decode;
 use super::batch_projection;
 use super::capture::{Capture, CaptureMode};
+#[cfg(test)]
+use super::lowered::facts::{ModelFacts, PreparedFacts};
+#[cfg(test)]
+use super::lowered::parity::{CaptureTracker, is_active as parity_active};
+#[cfg(test)]
+use super::lowered::{AttentionPlan, LoweringMode, NodePlan, ProjectionPlan, RecurrentPlan};
 use super::narrow_kv::{NarrowCaches, NarrowElement};
 use super::nvfp4_gemm::{self, scale_tile_bytes};
 use super::prefill_projection;
@@ -1335,33 +1341,73 @@ impl CaptureContext<'_> {
     fn record_node(
         &mut self,
         scope: &Recording<'_>,
+        #[cfg(test)] index: usize,
         node: &TensorNode,
         arena: &mut ActivationArena,
+        #[cfg(test)] mut tracker: Option<&mut CaptureTracker>,
     ) -> Result<()> {
         let dynamic = !node
             .inputs
             .iter()
             .any(|id| self.weights.constants.contains_key(id));
+        #[cfg(test)]
+        let mut set_plan = |plan: NodePlan| {
+            if let Some(tracker) = tracker.as_deref_mut() {
+                tracker.set(index, plan);
+            }
+        };
         match node.op {
-            TensorOp::Embedding => return self.record_embedding(scope, node, arena),
-            TensorOp::Rope { .. } if dynamic => return self.record_rope(scope, node, arena),
-            TensorOp::Attention { .. } => return self.record_attention(scope, node, arena),
-            TensorOp::Conv { .. } => return self.record_conv(scope, node, arena),
-            TensorOp::Delta { .. } => return self.record_delta(scope, node, arena),
+            TensorOp::Embedding => {
+                #[cfg(test)]
+                set_plan(NodePlan::Batched);
+                return self.record_embedding(scope, node, arena);
+            }
+            TensorOp::Rope { .. } if dynamic => {
+                #[cfg(test)]
+                set_plan(NodePlan::Batched);
+                return self.record_rope(scope, node, arena);
+            }
+            TensorOp::Attention { .. } => {
+                #[cfg(test)]
+                set_plan(NodePlan::Attention(AttentionPlan::Ragged));
+                return self.record_attention(scope, node, arena);
+            }
+            TensorOp::Conv { .. } => {
+                #[cfg(test)]
+                set_plan(NodePlan::Recurrent(RecurrentPlan::RaggedConv));
+                return self.record_conv(scope, node, arena);
+            }
+            TensorOp::Delta { .. } => {
+                #[cfg(test)]
+                set_plan(NodePlan::Recurrent(RecurrentPlan::RaggedDelta));
+                return self.record_delta(scope, node, arena);
+            }
             _ => {}
         }
         match dispatch32(node, self.weights) {
-            Dispatch32::Linear => prefill_projection::record_active(
-                scope,
-                node,
-                arena,
-                self.weights,
-                self.partials,
-                self.nvfp4,
-                Some(self.delegated),
-                Some(self.descriptors.active_rows()?),
-            ),
+            Dispatch32::Linear => {
+                #[cfg(test)]
+                {
+                    let bf16_input = node.inputs.first().is_some_and(|id| {
+                        !self.weights.constants.contains_key(id)
+                            && arena.tensor_dtype(*id) == Some(ActivationDtype::Bf16)
+                    });
+                    set_plan(NodePlan::Projection(ProjectionPlan::Prompt { bf16_input }));
+                }
+                prefill_projection::record_active(
+                    scope,
+                    node,
+                    arena,
+                    self.weights,
+                    self.partials,
+                    self.nvfp4,
+                    Some(self.delegated),
+                    Some(self.descriptors.active_rows()?),
+                )
+            }
             Dispatch32::Batched => {
+                #[cfg(test)]
+                set_plan(NodePlan::Batched);
                 self.delegated.clear_narrow_cache();
                 let mut no_fusion = None;
                 Capture {
@@ -1388,6 +1434,29 @@ impl CaptureContext<'_> {
         }
     }
 
+    #[cfg(test)]
+    fn start_ragged_parity(&self, walk: &GraphWalk<'_>) -> Result<Option<CaptureTracker>> {
+        if !parity_active() {
+            return Ok(None);
+        }
+        let profile = self.device.profile().map_err(error)?;
+        let model = ModelFacts::from_weights(self.weights, profile);
+        let mut prepared = PreparedFacts::from_workspaces(
+            self.graph,
+            &model,
+            self.nvfp4,
+            self.placeholder_attention,
+            self.bucket,
+        );
+        prepared.delegated_vendor_enabled = self.delegated.is_enabled();
+        let mode = LoweringMode::Ragged {
+            bucket: self.bucket,
+        };
+        let mut tracker = CaptureTracker::start("ragged", self.graph, &model, &prepared, &mode);
+        tracker.mark_mlp_absorbed(&walk.mlp);
+        Ok(Some(tracker))
+    }
+
     fn capture_bucket(&mut self, arena: &mut ActivationArena) -> Result<Graph> {
         let dense = DensePlan::new(self.graph, self.graph.logits);
         let descriptors = self.descriptors;
@@ -1410,6 +1479,8 @@ impl CaptureContext<'_> {
             None,
             |_, _| false,
         )?;
+        #[cfg(test)]
+        let mut tracker = self.start_ragged_parity(&walk)?;
         self.nvfp4.begin_quant_capture();
         self.delegated.clear_narrow_cache();
         let result = self.device.tile().capture(|scope| {
@@ -1423,17 +1494,33 @@ impl CaptureContext<'_> {
                     nvfp4: self.nvfp4,
                     delegated: Some(self.delegated),
                     params,
+                    #[cfg(test)]
+                    tracker: tracker.as_mut(),
                 }
                 .record(scope, &mut walk, index, node)?;
                 if !specialized {
                     if node.op != TensorOp::Linear {
                         self.delegated.clear_narrow_cache();
                     }
-                    self.record_node(scope, node, arena)?;
+                    self.record_node(
+                        scope,
+                        #[cfg(test)]
+                        index,
+                        node,
+                        arena,
+                        #[cfg(test)]
+                        tracker.as_mut(),
+                    )?;
                 }
             }
             Ok(())
         });
+        #[cfg(test)]
+        if result.is_ok()
+            && let Some(tracker) = tracker
+        {
+            tracker.finish(self.graph);
+        }
         self.delegated.clear_narrow_cache();
         self.nvfp4.end_quant_capture();
         result.map_err(error)
