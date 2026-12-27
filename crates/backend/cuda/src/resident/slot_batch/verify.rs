@@ -6,7 +6,6 @@ use super::recurrent;
 use super::recurrent::ValueDevice;
 use super::replay::{self, ReplayLog, ReplayRings};
 use super::states;
-use crate::buffers::buffer;
 use crate::constants::INACTIVE_LANE_STATE_POSITION;
 use crate::constants::MAX_POOL_SLOTS;
 use crate::constants::MAX_VERIFICATION_WIDTH;
@@ -18,9 +17,11 @@ use crate::device::{CudaDevice, ReadbackSource, device_error};
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::Graph;
 use crate::resident::batch;
-use crate::resident::batch::{BatchBuilder, BatchReadout, HiddenReadout, LaneReadout};
+use crate::resident::batch::{
+    BatchBuilder, BatchReadout, HiddenReadout, LaneMode, LaneReadout, LaneState,
+};
 use crate::resident::batch_projection;
-use crate::resident::capture::{Capture, CaptureMode};
+use crate::resident::capture::CaptureMode;
 use crate::resident::dispatch::{Dispatch32, dispatch32};
 use crate::resident::narrow_kv::NarrowCaches;
 use crate::resident::nvfp4_gemm::mlp_plan::MlpPlan;
@@ -538,40 +539,26 @@ impl BatchBuilder<'_> {
         mode: CaptureMode,
         index: usize,
     ) -> Result<usize> {
+        let graph = self.graph;
         let mut no_fusion = None;
-        let capture = Capture {
-            device: self.device,
-            scope,
-            arena,
-            weights: self.weights,
-            nvfp4: self.nvfp4,
-            attention: self.attention,
-            states: self.states,
-            fp8_states: self.fp8_states,
-            metadata: buffer(metadata)?,
-            table: buffer(&self.tables[0])?,
-            external: buffer(self.external)?,
-            capacity: self.capacity,
-            fusion: &mut no_fusion,
-            mode,
-        };
-        let up_gate = capture.record_hc_up_gate(self.graph, index)?;
+        let capture = self.batch_capture(scope, arena, metadata, &mut no_fusion, mode)?;
+        let up_gate = capture.record_hc_up_gate(graph, index)?;
         if up_gate > 0 {
             return Ok(up_gate);
         }
-        let grouped = capture.record_dense_group(self.graph, index)?;
+        let grouped = capture.record_dense_group(graph, index)?;
         if grouped > 0 {
             return Ok(grouped);
         }
-        let experts = capture.record_moe_fused_run(self.graph, index)?;
+        let experts = capture.record_moe_fused_run(graph, index)?;
         if experts > 0 {
             return Ok(experts);
         }
-        let hc = capture.record_hc_fused_run(self.graph, index)?;
+        let hc = capture.record_hc_fused_run(graph, index)?;
         if hc > 0 {
             return Ok(hc);
         }
-        capture.record_product_run(self.graph, index)
+        capture.record_product_run(graph, index)
     }
 
     /// Record a per-lane row operation across every verification lane, checkpointing
@@ -587,23 +574,17 @@ impl BatchBuilder<'_> {
         for (lane, lane_metadata) in metadata.iter().enumerate() {
             let slot = lane / verify;
             let position = lane % verify;
-            let mut capture = Capture {
-                device: self.device,
+            let mut capture = self.lane_capture(
                 scope,
                 arena,
-                weights: self.weights,
-                nvfp4: self.nvfp4,
-                attention: self.attention,
-                states: &mut lane_states[slot],
-                fp8_states: &mut lane_fp8[slot],
-                metadata: buffer(lane_metadata)?,
-                // The candidate lanes of one slot share that slot's cache.
-                table: buffer(&self.tables[slot])?,
-                external: buffer(&self.lane_external[lane])?,
-                capacity: self.capacity,
-                fusion: &mut self.lane_fusion[lane],
-                mode: CaptureMode::Row(lane),
-            };
+                lane_metadata,
+                LaneMode::Row(lane),
+                LaneState::Slot {
+                    slot,
+                    states: &mut lane_states[slot],
+                    fp8_states: &mut lane_fp8[slot],
+                },
+            )?;
             // The state's writer saves its computed value before the next
             // candidate can modify it. Inactive lanes skip both stores.
             // The last candidate has no rollback snapshot.
@@ -645,7 +626,6 @@ impl BatchBuilder<'_> {
         ),
         hardware: ValueDevice,
     ) -> Result<()> {
-        let mut no_fusion = None;
         if node.op == TensorOp::Linear {
             if mlp.record(
                 scope,
@@ -688,23 +668,9 @@ impl BatchBuilder<'_> {
         }
         match dispatch32(node, self.weights) {
             Dispatch32::Linear => Err(device_error("slot verify linear dispatch")),
-            Dispatch32::Batched => Capture {
-                device: self.device,
-                scope,
-                arena,
-                weights: self.weights,
-                nvfp4: self.nvfp4,
-                attention: self.attention,
-                states: self.states,
-                fp8_states: self.fp8_states,
-                metadata: buffer(&metadata[0])?,
-                table: buffer(&self.tables[0])?,
-                external: buffer(self.external)?,
-                capacity: self.capacity,
-                fusion: &mut no_fusion,
-                mode,
-            }
-            .record(node),
+            Dispatch32::Batched => self
+                .batch_capture(scope, arena, &metadata[0], &mut None, mode)?
+                .record(node),
             Dispatch32::Row if fused && covers(node) => self.record_slot_recurrent(
                 scope,
                 node,
