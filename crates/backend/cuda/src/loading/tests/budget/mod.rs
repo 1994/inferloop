@@ -1,5 +1,5 @@
 use super::super::budget::*;
-use crate::constants::KV_BLOCK_TOKENS;
+use crate::constants::{F32_BYTES, KV_BLOCK_TOKENS, MIB};
 use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::kernel_source::runtime::bf16;
@@ -7,6 +7,7 @@ use crate::launch::attention_mma::catalog::DIM;
 use crate::launch::attention_mma::catalog::HEADS;
 use crate::launch::attention_mma::catalog::KV_HEADS;
 use crate::launch::attention_mma::catalog::workspace_bytes;
+use crate::resident::DeviceProgram;
 use crate::resident::NarrowElement;
 use crate::resident::PromptScratchRegistry;
 use crate::resident::arena::ActivationArena;
@@ -35,6 +36,9 @@ use infer_ir::{
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
+
+const F32: u64 = F32_BYTES as u64;
+const READBACK_COPIES: u64 = 2;
 
 fn fixture_weights() -> ProgramWeights {
     ProgramWeights {
@@ -256,10 +260,16 @@ fn unpaged_slots_round_sparse_keys_up_separately() -> Result<()> {
         let recipe = tensor_state_recipe(graph, &weights)?;
         let geometry = (width, 16, 0);
         let profile = fixture_profile();
-        Ok(
-            SlotPool::required_bytes(&recipe, graph, &weights, geometry, (1, None), 48, &profile)?
-                .kv,
-        )
+        Ok(SlotPool::required_bytes(
+            &recipe,
+            graph,
+            &weights,
+            geometry,
+            (1, None),
+            (48, None),
+            &profile,
+        )?
+        .kv)
     };
     assert_eq!(quote(&graph, 4)?, 0);
     graph.tensors.push(TensorSpec {
@@ -431,6 +441,7 @@ fn pooled_admission_keeps_verification_required_by_prompt_fallback() -> Result<(
     Ok(())
 }
 
+mod ragged;
 mod recurrent;
 
 #[test]
@@ -789,7 +800,7 @@ fn worker_quote_uses_actual_prompt_rows_and_keeps_unscaled_kv() -> Result<()> {
         257 * 48 * F32
     );
     let quote = |graph: &DataflowGraph, weights: &ProgramWeights| {
-        worker_storage_bytes(
+        DeviceProgram::worker_storage_bytes(
             &tensor_state_recipe(graph, weights)?,
             graph,
             weights,
@@ -982,7 +993,7 @@ fn pooled_quote_covers_all_narrow_verification_arenas() -> Result<()> {
         &weights,
         (8, 256, 2048),
         (8, None),
-        48,
+        (48, None),
         &fixture_profile(),
     )?;
     let arenas = [1, 2, 4, 8]
@@ -1014,7 +1025,7 @@ fn base_pool_fits_rejects_arenas_exceeding_device_arena_budget() -> Result<()> {
         &weights,
         (64, 256, 2048),
         (8, None),
-        48,
+        (48, None),
         &profile,
     )?;
     let narrow = SlotPool::required_bytes(
@@ -1023,7 +1034,7 @@ fn base_pool_fits_rejects_arenas_exceeding_device_arena_budget() -> Result<()> {
         &weights,
         (8, 256, 2048),
         (8, None),
-        48,
+        (48, None),
         &profile,
     )?;
     let quote_of = |width, target_pool: PoolStorage| PooledServingQuote {
@@ -1051,14 +1062,14 @@ fn base_pool_fits_rejects_arenas_exceeding_device_arena_budget() -> Result<()> {
 #[test]
 fn pooled_graph_headroom_scales_with_draft_homes_and_stays_capped() -> Result<()> {
     let profile = fixture_profile();
-    let no_draft = pooled_graph_headroom_bytes(&profile, 200, 16, 3, false)?;
-    let with_draft = pooled_graph_headroom_bytes(&profile, 200, 64, 5, true)?;
+    let no_draft = GraphHeadroom::pooled(&profile, 200, 16, 3, false)?;
+    let with_draft = GraphHeadroom::pooled(&profile, 200, 64, 5, true)?;
     assert!(with_draft > no_draft);
     assert!(no_draft > profile.graph_headroom_bytes());
-    let capped = pooled_graph_headroom_bytes(&profile, 100_000, 1024, 16, true)?;
+    let capped = GraphHeadroom::pooled(&profile, 100_000, 1024, 16, true)?;
     assert_eq!(
         capped,
-        profile.graph_headroom_bytes() + POOLED_GRAPH_OVERHEAD_CAP
+        profile.graph_headroom_bytes() + GraphHeadroom::OVERHEAD_CAP
     );
     Ok(())
 }
@@ -1078,18 +1089,18 @@ fn private_graph_headroom_scales_with_captured_graphs_and_stays_capped() -> Resu
         verification: 3,
         prompts: [1024, 64],
     };
-    let base = private_graph_headroom_bytes(&profile, 200, None, decode_only, None)?;
-    let more_nodes = private_graph_headroom_bytes(&profile, 400, None, decode_only, None)?;
-    let verified = private_graph_headroom_bytes(&profile, 200, None, with_verify, None)?;
-    let prompted = private_graph_headroom_bytes(&profile, 200, None, with_prompts, None)?;
+    let base = GraphHeadroom::private(&profile, 200, None, decode_only, None)?;
+    let more_nodes = GraphHeadroom::private(&profile, 400, None, decode_only, None)?;
+    let verified = GraphHeadroom::private(&profile, 200, None, with_verify, None)?;
+    let prompted = GraphHeadroom::private(&profile, 200, None, with_prompts, None)?;
     let with_draft =
-        private_graph_headroom_bytes(&profile, 200, Some(50), with_prompts, Some(with_prompts))?;
+        GraphHeadroom::private(&profile, 200, Some(50), with_prompts, Some(with_prompts))?;
     assert!(base > profile.graph_headroom_bytes());
     assert!(more_nodes > base);
     assert!(verified > base);
     assert!(prompted > verified);
     assert!(with_draft > prompted);
-    let capped = private_graph_headroom_bytes(
+    let capped = GraphHeadroom::private(
         &profile,
         100_000,
         Some(100_000),
@@ -1098,7 +1109,185 @@ fn private_graph_headroom_scales_with_captured_graphs_and_stays_capped() -> Resu
     )?;
     assert_eq!(
         capped,
-        profile.graph_headroom_bytes() + POOLED_GRAPH_OVERHEAD_CAP
+        profile.graph_headroom_bytes() + GraphHeadroom::OVERHEAD_CAP
+    );
+    Ok(())
+}
+
+#[test]
+fn readout_allocator_quotes_are_byte_identical() -> Result<()> {
+    let (hidden, vocabulary) = (2048, 32_768);
+    // Readout staging: 1 decode lane + private verify lanes (when > 1) + 1 final prompt lane.
+    for (verify, prompts, expected_lanes) in [
+        (0, [0, 0], 1u64),
+        (1, [0, 0], 1),
+        (3, [0, 0], 4),
+        (0, [256, 64], 2),
+        (3, [256, 64], 5),
+        (8, [1024, 64], 10),
+    ] {
+        let geometry = ProgramGeometry {
+            verification: verify,
+            prompts,
+        };
+        assert_eq!(
+            DeviceProgram::readout_bytes((hidden, vocabulary), geometry)?,
+            (hidden as u64 + vocabulary as u64) * expected_lanes * F32
+        );
+    }
+    assert!(
+        DeviceProgram::readout_bytes(
+            (usize::MAX, 1),
+            ProgramGeometry {
+                verification: 0,
+                prompts: [0, 0],
+            },
+        )
+        .is_err()
+    );
+    assert_eq!(
+        DeviceProgram::full_readback_per_token_bytes(hidden, OutputReadout::None)?,
+        0
+    );
+    assert_eq!(
+        DeviceProgram::full_readback_per_token_bytes(hidden, OutputReadout::Logits)?,
+        0
+    );
+    assert_eq!(
+        DeviceProgram::full_readback_per_token_bytes(hidden, OutputReadout::Full)?,
+        hidden as u64 * READBACK_COPIES * F32
+    );
+    assert_eq!(DeviceProgram::identity_table_per_token_bytes(), F32);
+    Ok(())
+}
+
+#[test]
+fn slot_home_allocator_quotes_are_byte_identical() -> Result<()> {
+    let (vocabulary, capacity, width) = (32_768, 4096, 16);
+    let profile = fixture_profile();
+    let slot_geometry = ProgramGeometry {
+        verification: 0,
+        prompts: [0, 0],
+    };
+
+    // Target slot homes: (1-lane arena + bridge + lane_inputs + table + readout + prime_previous) * width.
+    let graph = fixture_graph(48)?;
+    for dtype in [ActivationDtype::F32, ActivationDtype::Bf16] {
+        let mut weights = fixture_weights();
+        weights.activation_dtype = dtype;
+        let expected_one = ActivationArena::required_bytes_for(&graph, 1, dtype)? as u64
+            + ActivationArena::required_bridge_bytes(&graph, &weights, dtype, 1)? as u64
+            + lane_inputs::required_bytes(&weights, 48, slot_geometry, &profile)?
+            + capacity as u64 * F32
+            + (48u64 + vocabulary as u64) * F32
+            + 48u64 * F32;
+        assert_eq!(
+            DeviceProgram::target_slot_home_bytes(
+                &graph,
+                &weights,
+                (capacity, 48, vocabulary),
+                &profile
+            )?,
+            expected_one
+        );
+        assert_eq!(
+            DeviceProgram::target_slot_homes_bytes(
+                &graph,
+                &weights,
+                (capacity, 48, vocabulary),
+                width,
+                &profile
+            )?,
+            expected_one * width as u64
+        );
+    }
+
+    // Draft slot homes: (slot-home program fixed - recurrent_state_bytes(0)) * width.
+    let mut draft_graph = fixture_graph(48)?;
+    draft_graph.tensors.push(TensorSpec {
+        id: TensorId::new(10)?,
+        shape: vec![4, 64, 64],
+        dtype: DType::F32,
+        storage: TensorStorage::State {
+            layer: 0,
+            kind: StateKind::LinearAttention,
+        },
+    });
+    let weights = fixture_weights();
+    let recipe = tensor_state_recipe(&draft_graph, &weights)?;
+    let expected_home = program_price(
+        &recipe,
+        &draft_graph,
+        &weights,
+        (48, vocabulary),
+        OutputReadout::Logits,
+        slot_geometry,
+        &profile,
+    )?
+    .fixed
+    .saturating_sub(recurrent_state_bytes(&recipe, 0)?);
+    assert_eq!(
+        DeviceProgram::draft_slot_homes_bytes(
+            &recipe,
+            &draft_graph,
+            &weights,
+            (48, vocabulary),
+            width,
+            &profile
+        )?,
+        expected_home * width as u64
+    );
+    Ok(())
+}
+
+#[test]
+fn graph_headroom_matches_legacy_driver_overhead_byte_for_byte() -> Result<()> {
+    let profile = fixture_profile();
+    let base = profile.graph_headroom_bytes();
+    let mib = MIB as u64;
+    let kib = 1024u64;
+    let cap = 2 * 1024 * mib;
+    assert_eq!(GraphHeadroom::OVERHEAD_CAP, cap);
+
+    // Pooled without draft: (2 + narrow) * (2 MiB + nodes * 20 KiB) + steps * nodes * 12 KiB.
+    let (nodes, width, narrow, steps) = (320usize, 32usize, 3usize, 7usize);
+    let per_graph = 2 * mib + nodes as u64 * 20 * kib;
+    let expected_pooled = base + (2 + narrow as u64) * per_graph;
+    assert_eq!(
+        GraphHeadroom::pooled(&profile, nodes, width, narrow, false)?,
+        expected_pooled
+    );
+    let expected_stepped = nodes as u64 * 12 * kib * steps as u64;
+    assert_eq!(
+        GraphHeadroom::pooled_with_steps(&profile, nodes, width, narrow, false, steps)?,
+        expected_pooled + expected_stepped
+    );
+
+    // Pooled with draft adds (2 + narrow) * 2 MiB + width * 8 MiB before cap; steps stay outside cap.
+    let expected_draft =
+        expected_pooled + (2 + narrow as u64) * (2 * mib) + width as u64 * (8 * mib);
+    assert_eq!(
+        GraphHeadroom::pooled(&profile, nodes, width, narrow, true)?,
+        expected_draft
+    );
+    assert_eq!(
+        GraphHeadroom::pooled_with_steps(&profile, 100_000, 1024, 16, true, steps)?,
+        base + cap + 100_000u64 * 12 * kib * steps as u64
+    );
+
+    // Private includes stepped graphs inside the cap.
+    let target = ProgramGeometry {
+        verification: 3,
+        prompts: [1024, 64],
+    };
+    let target_steps = target.stepped_graphs();
+    let target_widths = target.prompt_widths().len() - target_steps;
+    let target_count = 1 + 1 + target_widths as u64 * 2;
+    let expected_private =
+        base + target_count * per_graph + nodes as u64 * 12 * kib * target_steps as u64;
+    assert_eq!(
+        GraphHeadroom::private(&profile, nodes, None, target, None)?,
+        expected_private
     );
     Ok(())
 }
