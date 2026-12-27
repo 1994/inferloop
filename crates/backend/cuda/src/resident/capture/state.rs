@@ -1,8 +1,9 @@
 use super::super::capture;
 use super::Capture;
-use crate::buffers::{buffer, kv_cache};
+use crate::buffers::buffer;
 use crate::device::device_error as error;
 use crate::resident::arena::SlotMemory;
+use crate::resident::dense_attention::{AttentionKind, AttentionNode};
 use crate::resident::recurrent_lowering::{Delta, Lowering, Mode, Recurrence, lower};
 use crate::resident::shaped::StateTensor;
 use crate::resident::weights::activation::ActivationDtype;
@@ -106,15 +107,22 @@ impl Capture<'_> {
         match node.op {
             TensorOp::ShortConv { .. } => return self.record_short_conv(node, output, id),
             TensorOp::DilatedConv { .. } => return self.record_dilated_conv(node, output, id),
-            TensorOp::Attention { bias: Some(_), .. } | TensorOp::Attention { sinks: true, .. } => {
-                return self.record_biased_attention(node, output, id);
-            }
-            TensorOp::Attention {
-                sparse: Some(_), ..
-            } => {
-                return self.record_sparse_attention(node, output, id);
-            }
             _ => {}
+        }
+        if let Some(attention) = AttentionNode::of(node) {
+            return match attention.kind {
+                AttentionKind::Biased(biased) => {
+                    self.record_biased_attention(node, output, biased, id)
+                }
+                AttentionKind::Sparse(sparse) => {
+                    self.record_sparse_attention(node, output, sparse, attention.scale, id)
+                }
+                AttentionKind::Dense(dense) => self.with_attention_cache(
+                    id,
+                    (dense.kv_heads, dense.head_dim),
+                    |capture, cache| capture.record_attention(node, dense, output, cache),
+                ),
+            };
         }
         if let Some(recurrence) = Recurrence::of(&node.op)? {
             // The pooled graph holds state roots here, not lane views: one replay advances every
@@ -132,42 +140,7 @@ impl Capture<'_> {
                 _ => Err(error("recurrent decode lowering")),
             };
         }
-        if let Some(state) = self.fp8_states.get(&id).cloned() {
-            let cache = state.cache(self.weights.kv_scales[&id]);
-            return self.record_attention(node, output, cache);
-        }
-        let TensorOp::Attention {
-            kv_heads, head_dim, ..
-        } = node.op
-        else {
-            return Err(error("unsupported resident state operation"));
-        };
-        let mut state = self
-            .states
-            .remove(&id)
-            .ok_or_else(|| error("missing state allocation"))?;
-        if state.len() != 2 {
-            return Err(error("attention state layout"));
-        }
-        // Unscaled KV is still a shaped tensor whose copies read the head-major shape.
-        let rows = state[0].len() / (kv_heads * head_dim).max(1);
-        let keys = state
-            .remove(0)
-            .reshaped(vec![kv_heads, rows, head_dim])
-            .map_err(error)?;
-        let values = state
-            .remove(0)
-            .reshaped(vec![kv_heads, rows, head_dim])
-            .map_err(error)?;
-        let recorded = self.record_attention(
-            node,
-            output,
-            kv_cache((&keys, &values), kv_heads, head_dim, [1.0, 1.0])?,
-        );
-        state.push(keys);
-        state.push(values);
-        self.states.insert(id, state);
-        recorded
+        Err(error("unsupported resident state operation"))
     }
 
     /// One lane's convolution or delta step against its own state.

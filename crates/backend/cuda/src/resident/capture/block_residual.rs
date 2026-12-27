@@ -4,10 +4,11 @@
 //! flat or per-lane capture holds decode lanes with their own metadata rows, a prefill capture one
 //! sequence's prompt chunk; other modes refuse them rather than read metadata they do not hold.
 use super::{Capture, CaptureMode};
-use crate::buffers::{buffer, kv_cache};
+use crate::buffers::buffer;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::device_error as error;
 use crate::resident::arena::SlotMemory;
+use crate::resident::dense_attention::BiasedNode;
 use crate::resident::shaped::StateTensor;
 use crate::resident::weights::activation::ActivationDtype;
 use infer_core::{Error, Result, TensorId};
@@ -16,7 +17,9 @@ use infer_cuda_kernels::contract::{
     GATED_UPDATE_OPERANDS, HeadClip, KvCache, LogGain, MAX_HEAD_CLIPS, MAX_SHORT_CONVS, MixNorm,
     Positions, PrefillAppendPlan, Rows, ShortConv, ShortConvOperands,
 };
-use infer_ir::{AttentionInputKind, DataflowGraph, FusedRun, RouteScoring, TensorNode, TensorOp};
+use infer_ir::{
+    AttentionInputKind, DataflowGraph, FusedRun, RelativeBias, RouteScoring, TensorNode, TensorOp,
+};
 
 impl<'a> Capture<'a> {
     fn block_residual(&self) -> &dyn BlockResidual {
@@ -378,67 +381,26 @@ impl<'a> Capture<'a> {
         &mut self,
         node: &TensorNode,
         output: &SlotMemory,
+        biased: BiasedNode,
         id: TensorId,
     ) -> Result<()> {
-        let TensorOp::Attention {
-            kv_heads,
-            head_dim,
-            bias: Some(_),
-            sinks: true,
-            ..
-        } = node.op
-        else {
+        let (Some(bias), true) = (biased.bias, biased.sinks) else {
             return Err(error("expected attention with a relative bias and sinks"));
         };
         let rows = self.rows()?;
-        if let Some(state) = self.fp8_states.get(&id).cloned() {
-            let cache = state.cache(self.weights.kv_scales[&id]);
-            return self.biased_over(node, output, cache, rows);
-        }
-        let mut state = self
-            .states
-            .remove(&id)
-            .ok_or_else(|| error("missing attention state"))?;
-        if state.len() != 2 {
-            self.states.insert(id, state);
-            return Err(error("attention state layout"));
-        }
-        // Head-major `[kv_heads, rows, head_dim]`, as every attention path of the program reads it.
-        let cache_rows = state[0].len() / (kv_heads * head_dim).max(1);
-        let keys = state
-            .remove(0)
-            .reshaped(vec![kv_heads, cache_rows, head_dim])
-            .map_err(error)?;
-        let values = state
-            .remove(0)
-            .reshaped(vec![kv_heads, cache_rows, head_dim])
-            .map_err(error)?;
-        let recorded = kv_cache((&keys, &values), kv_heads, head_dim, [1.0, 1.0])
-            .and_then(|cache| self.biased_over(node, output, cache, rows));
-        state.push(keys);
-        state.push(values);
-        self.states.insert(id, state);
-        recorded
+        self.with_attention_cache(id, (biased.kv_heads, biased.head_dim), |capture, cache| {
+            capture.biased_over(node, output, (biased, bias), cache, rows)
+        })
     }
 
     fn biased_over(
         &self,
         node: &TensorNode,
         output: &SlotMemory,
+        (biased, bias): (BiasedNode, RelativeBias),
         cache: KvCache<'_>,
         rows: Rows,
     ) -> Result<()> {
-        let TensorOp::Attention {
-            query_heads,
-            kv_heads,
-            head_dim,
-            window,
-            bias: Some(bias),
-            ..
-        } = node.op
-        else {
-            return Err(error("expected biased attention"));
-        };
         let append = AppendBuffers {
             cache,
             keys: self.input_buffer(node.inputs[1])?,
@@ -466,10 +428,10 @@ impl<'a> Capture<'a> {
         }
         .map_err(error)?;
         let plan = BiasedAttention {
-            heads: query_heads,
-            kv_heads,
-            dim: head_dim,
-            window: window.unwrap_or(0),
+            heads: biased.query_heads,
+            kv_heads: biased.kv_heads,
+            dim: biased.head_dim,
+            window: biased.window.unwrap_or(0),
             rank: bias.rank,
             extent: bias.extent,
             block: KV_BLOCK_TOKENS,

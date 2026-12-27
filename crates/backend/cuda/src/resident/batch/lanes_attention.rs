@@ -1,19 +1,23 @@
 //! Records one decode-attention launch across the lanes of a batch graph.
 use crate::buffers::{buffer, kv_cache};
-use crate::constants::{ATTENTION_SPLIT_THRESHOLD, KV_BLOCK_TOKENS};
 use crate::device::device_error as error;
 use crate::kernel_source::runtime::Allocation;
 use crate::resident::attention_lanes::Buffers;
+use crate::resident::attention_lowering::{
+    LanesBacking, Lowering, Mode, Prepared, decode_plan, lanes_eligibility, lower,
+};
+use crate::resident::dense_attention::{AttentionKind, DenseAttention};
 use crate::resident::narrow_kv;
 use crate::resident::{ActivationArena, batch::BatchBuilder};
 use infer_core::Result;
 use infer_cuda_kernels::contract::{
-    AppendBf16Buffers, AppendBuffers, Attention, DecodeBf16Buffers, DecodeBuffers, DecodePlan,
-    KvCache, LanesAppendPlan, LanesDecodePlan, Partials, Recording,
+    AppendBf16Buffers, AppendBuffers, Attention, DecodeBf16Buffers, DecodeBuffers, KvCache,
+    LanesAppendPlan, LanesDecodePlan, Partials, Recording,
 };
-use infer_ir::{TensorNode, TensorOp};
+use infer_ir::TensorNode;
 #[cfg(test)]
 use std::cell::Cell;
+
 impl BatchBuilder<'_> {
     /// One launch over every lane; `table_group` consecutive lanes read one table row, so a
     /// sequence's candidate lanes attend its pages. False leaves the node to one launch per lane.
@@ -25,125 +29,87 @@ impl BatchBuilder<'_> {
         caches: &[narrow_kv::NarrowCaches],
         (metadata, table_group): (&Allocation<i32>, usize),
     ) -> Result<bool> {
-        let TensorOp::Attention {
-            query_heads,
-            kv_heads,
-            head_dim,
-            window,
-            bias: None,
-            sinks: false,
-            bidirectional: false,
-            scale: None,
-            sparse: None,
-        } = node.op
+        let Some((attention, eligibility)) = lanes_eligibility(
+            node,
+            self.weights,
+            (self.states, caches),
+            (self.table_root.is_some(), self.lanes_attention.as_deref()),
+            table_group,
+        ) else {
+            return Ok(false);
+        };
+        let AttentionKind::Dense(dense) = attention.kind else {
+            return Ok(false);
+        };
+        let Lowering::Lanes { backing, stacked } =
+            lower(Mode::Slots(eligibility), dense.window, Prepared::default())
         else {
             return Ok(false);
         };
-        let Some(&state) = node.states.first() else {
-            return Ok(false);
-        };
-        if self.table_root.is_none()
-            || window.is_some_and(|w| w < ATTENTION_SPLIT_THRESHOLD)
-            || node
-                .inputs
-                .iter()
-                .any(|id| self.weights.constants.contains_key(id))
-            || !self
-                .lanes_attention
-                .as_ref()
-                .is_some_and(|work| work.covers(query_heads, kv_heads, head_dim))
-        {
-            return Ok(false);
-        }
-        if let Some(scales) = self.weights.kv_scales.get(&state).copied() {
-            // Only paged slots share one cache; separate slot caches keep their own launches.
-            let Some((first, rest)) = caches.split_first() else {
-                return Ok(false);
-            };
-            let Some(shared) = first.get(&state) else {
-                return Ok(false);
-            };
-            if rest.iter().any(|slot| {
-                !slot
-                    .get(&state)
-                    .is_some_and(|cache| cache.same_memory(shared))
-            }) {
-                return Ok(false);
-            }
-            let cache = (shared.cache(scales), false);
-            self.record_lanes(scope, node, arena, cache, (metadata, table_group))?;
-            return Ok(true);
-        }
-        // A pooled root holds one row per lane; candidate lanes must share their sequence's cache.
-        if table_group > 1 {
-            return Ok(false);
-        }
-        let Some(owned) = self.states.get(&state) else {
-            return Ok(false);
-        };
-        let [keys, values] = owned.as_slice() else {
-            return Err(error("pooled attention state layout"));
-        };
-        // A pooled root holds one row of every head per lane.
-        let groups = arena.lanes() * kv_heads;
-        let cache = kv_cache((keys, values), groups, head_dim, [1.0, 1.0])?;
-        self.record_lanes(scope, node, arena, (cache, true), (metadata, table_group))?;
+        self.record_lanes_with(
+            scope,
+            (node, dense),
+            arena,
+            caches,
+            (metadata, table_group),
+            (backing, stacked),
+        )?;
         Ok(true)
     }
 
-    /// Whether every sequence's `verify` candidates attend in one stacked launch, which reads each
-    /// KV tile once for all of them. Only under a profile that rounds queries to BF16 anyway: the
-    /// exact profile keeps the grouped kernel where one covers the width.
-    pub(in crate::resident) fn stacks_candidates(
+    /// Record a lane-batched launch whose `backing` and `stacked` decision were already lowered.
+    pub(in crate::resident) fn record_lanes_with(
         &self,
-        node: &TensorNode,
+        scope: &Recording<'_>,
+        (node, dense): (&TensorNode, DenseAttention),
+        arena: &ActivationArena,
         caches: &[narrow_kv::NarrowCaches],
-        verify: usize,
-    ) -> bool {
-        let TensorOp::Attention {
-            query_heads,
-            kv_heads,
-            head_dim,
-            ..
-        } = node.op
-        else {
-            return false;
-        };
-        let decode = DecodePlan {
-            heads: query_heads,
-            kv_heads,
-            dim: head_dim,
-            window: 0,
-            block: KV_BLOCK_TOKENS,
-        };
-        let cache = node.states.first().and_then(|state| {
-            let scales = *self.weights.kv_scales.get(state)?;
-            Some(caches.first()?.get(state)?.cache(scales))
-        });
-        self.weights.attention_profile.is_bf16()
-            && self
-                .lanes_attention
-                .as_ref()
-                .is_some_and(|work| work.covers(query_heads, kv_heads, head_dim))
-            && cache.is_some_and(|cache| self.stacks(&decode, (verify, false), cache))
-    }
-
-    /// Whether a decode over `cache` records one stacked launch. The stacked kernel rounds queries
-    /// to BF16: candidates of one sequence always share its pages through it, while a lane of its
-    /// own takes it only under a profile that rounds anyway.
-    fn stacks(
-        &self,
-        decode: &DecodePlan,
-        (table_group, per_lane): (usize, bool),
-        cache: KvCache<'_>,
-    ) -> bool {
-        (table_group > 1 || self.weights.attention_profile.is_bf16())
-            && self.weights.kernels.attention.stacks_lanes(
-                decode,
-                table_group,
-                per_lane,
-                cache.buffers.encoding(),
-            )
+        (metadata, table_group): (&Allocation<i32>, usize),
+        (backing, stacked): (LanesBacking, bool),
+    ) -> Result<()> {
+        let state = dense
+            .state
+            .ok_or_else(|| error("missing attention state binding"))?;
+        match backing {
+            LanesBacking::SharedPaged => {
+                let scales = self
+                    .weights
+                    .kv_scales
+                    .get(&state)
+                    .copied()
+                    .ok_or_else(|| error("missing paged attention scales"))?;
+                let shared = caches
+                    .first()
+                    .and_then(|slot| slot.get(&state))
+                    .ok_or_else(|| error("missing shared paged attention cache"))?;
+                self.record_lanes(
+                    scope,
+                    (node, dense),
+                    arena,
+                    (shared.cache(scales), false, stacked),
+                    (metadata, table_group),
+                )
+            }
+            LanesBacking::PooledRoot => {
+                let owned = self
+                    .states
+                    .get(&state)
+                    .ok_or_else(|| error("missing pooled attention state"))?;
+                let [keys, values] = owned.as_slice() else {
+                    return Err(error("pooled attention state layout"));
+                };
+                // A pooled root holds one row of every head per lane.
+                let groups = arena.lanes() * dense.kv_heads;
+                let cache = kv_cache((keys, values), groups, dense.head_dim, [1.0, 1.0])?;
+                self.record_lanes(
+                    scope,
+                    (node, dense),
+                    arena,
+                    (cache, true, stacked),
+                    (metadata, table_group),
+                )
+            }
+        }
     }
 
     /// Record the lane-batched append and decode over `cache`; `per_lane` when the cache holds
@@ -151,22 +117,11 @@ impl BatchBuilder<'_> {
     fn record_lanes(
         &self,
         scope: &Recording<'_>,
-        node: &TensorNode,
+        (node, dense): (&TensorNode, DenseAttention),
         arena: &ActivationArena,
-        (cache, per_lane): (KvCache<'_>, bool),
+        (cache, per_lane, stacked): (KvCache<'_>, bool, bool),
         (metadata, table_group): (&Allocation<i32>, usize),
     ) -> Result<()> {
-        let TensorOp::Attention {
-            query_heads,
-            kv_heads,
-            head_dim,
-            window,
-            sparse: None,
-            ..
-        } = node.op
-        else {
-            return Err(error("expected attention"));
-        };
         let lanes = arena.lanes();
         let table = self
             .table_root
@@ -174,16 +129,8 @@ impl BatchBuilder<'_> {
         if cache.rows().is_none() {
             return Err(error("pooled attention cache layout"));
         }
-        let window = i32::try_from(window.unwrap_or(0)).map_err(error)?;
-        let decode = DecodePlan {
-            heads: query_heads,
-            kv_heads,
-            dim: head_dim,
-            window,
-            block: KV_BLOCK_TOKENS,
-        };
+        let decode = decode_plan(dense)?;
         let attention = &self.weights.kernels.attention;
-        let stacked = self.stacks(&decode, (table_group, per_lane), cache);
         let (work, parts, rows) = self
             .lanes_attention
             .as_deref()
@@ -192,7 +139,7 @@ impl BatchBuilder<'_> {
         let recording = scope;
         let table_rows = table.rows;
         let plan = LanesAppendPlan {
-            kv_heads,
+            kv_heads: dense.kv_heads,
             lanes,
             per_lane,
             table_rows,
@@ -226,7 +173,7 @@ impl BatchBuilder<'_> {
             table_group,
             stacked,
         };
-        let partials = partials(work, rows, head_dim)?;
+        let partials = partials(work, rows, dense.head_dim)?;
         let decode_bf16 = arena.activation_bf16(node.outputs[0]).is_ok();
         let decode = if decode_bf16 {
             LanesDecode::Bf16(DecodeBf16Buffers {

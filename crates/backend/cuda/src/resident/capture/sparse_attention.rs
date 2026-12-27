@@ -1,16 +1,17 @@
-//! Block-pooled sparse indexed attention (`TensorOp::Attention { sparse: Some(..), .. }`).
+//! Block-pooled sparse indexed attention (`AttentionKind::Sparse`).
 use super::{Capture, CaptureMode};
-use crate::buffers::{buffer, kv_cache};
+use crate::buffers::buffer;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::device_error as error;
 use crate::resident::arena::SlotMemory;
+use crate::resident::dense_attention::SparseNode;
 use crate::resident::weights::activation::ActivationDtype;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
     AppendBf16Buffers, AppendBuffers, Attention, Bf16, Buffer, KvCache, PrefillAppendPlan, Rows,
     SparseAttentionBuffers, SparseAttentionPlan,
 };
-use infer_ir::{TensorNode, TensorOp};
+use infer_ir::TensorNode;
 
 type WidenedSparse<'a> = (
     Buffer<'a, f32>,
@@ -28,42 +29,32 @@ type WidenedSparse<'a> = (
     reason = "Head dim (<=256) and rope theta are bounded kernel parameters passed as f32"
 )]
 pub(in crate::resident) fn sparse_plan(
-    op: &TensorOp,
+    sparse: SparseNode,
+    scale: Option<f32>,
     rule: usize,
     (rows, groups): (usize, usize),
-) -> Result<SparseAttentionPlan> {
-    let TensorOp::Attention {
-        query_heads,
-        kv_heads,
-        head_dim,
-        window,
-        scale,
-        sparse: Some(sparse),
-        ..
-    } = *op
-    else {
-        return Err(error("expected sparse attention"));
-    };
-    let top_blocks = sparse.budget / sparse.compress_ratio.max(1);
-    Ok(SparseAttentionPlan {
+) -> SparseAttentionPlan {
+    let spec = sparse.spec;
+    let top_blocks = spec.budget / spec.compress_ratio.max(1);
+    SparseAttentionPlan {
         rule,
         rows,
         groups,
-        query_heads,
-        kv_heads,
-        head_dim,
-        window: window.unwrap_or(0),
-        attn_scale: scale.unwrap_or_else(|| 1.0 / (head_dim as f32).sqrt()),
+        query_heads: sparse.query_heads,
+        kv_heads: sparse.kv_heads,
+        head_dim: sparse.head_dim,
+        window: sparse.window.unwrap_or(0),
+        attn_scale: scale.unwrap_or_else(|| 1.0 / (sparse.head_dim as f32).sqrt()),
         kv_block: KV_BLOCK_TOKENS,
-        idx_heads: sparse.query_heads,
-        idx_dim: sparse.head_dim,
-        compress_ratio: sparse.compress_ratio,
+        idx_heads: spec.query_heads,
+        idx_dim: spec.head_dim,
+        compress_ratio: spec.compress_ratio,
         top_blocks,
-        rotary_dim: sparse.rotary_dim,
-        rope_theta: sparse.rope_theta as f32,
-        norm_eps: sparse.norm_epsilon,
-        norm_offset: sparse.norm_offset,
-    })
+        rotary_dim: spec.rotary_dim,
+        rope_theta: spec.rope_theta as f32,
+        norm_eps: spec.norm_epsilon,
+        norm_offset: spec.norm_offset,
+    }
 }
 
 impl Capture<'_> {
@@ -83,62 +74,36 @@ impl Capture<'_> {
         &mut self,
         node: &TensorNode,
         output: &SlotMemory,
+        sparse: SparseNode,
+        scale: Option<f32>,
         kv_id: TensorId,
     ) -> Result<()> {
-        let TensorOp::Attention {
-            kv_heads,
-            head_dim,
-            sparse: Some(_),
-            ..
-        } = node.op
-        else {
-            return Err(error("expected sparse attention"));
-        };
         let (rows, row_count) = self.sparse_rows()?;
-        if let Some(state) = self.fp8_states.get(&kv_id).cloned() {
-            let cache = state.cache(self.weights.kv_scales[&kv_id]);
-            return self.sparse_over(node, output, cache, (rows, row_count));
-        }
-        let mut state = self
-            .states
-            .remove(&kv_id)
-            .ok_or_else(|| error("missing attention state"))?;
-        if state.len() != 2 {
-            self.states.insert(kv_id, state);
-            return Err(error("attention state layout"));
-        }
-        let cache_rows = state[0].len() / (kv_heads * head_dim).max(1);
-        let keys = state
-            .remove(0)
-            .reshaped(vec![kv_heads, cache_rows, head_dim])
-            .map_err(error)?;
-        let values = state
-            .remove(0)
-            .reshaped(vec![kv_heads, cache_rows, head_dim])
-            .map_err(error)?;
-        let recorded = kv_cache((&keys, &values), kv_heads, head_dim, [1.0, 1.0])
-            .and_then(|cache| self.sparse_over(node, output, cache, (rows, row_count)));
-        state.push(keys);
-        state.push(values);
-        self.states.insert(kv_id, state);
-        recorded
+        self.with_attention_cache(
+            kv_id,
+            (sparse.kv_heads, sparse.head_dim),
+            |capture, cache| {
+                capture.sparse_over(node, output, (sparse, scale), cache, (rows, row_count))
+            },
+        )
     }
 
     fn sparse_over(
         &self,
         node: &TensorNode,
         output: &SlotMemory,
+        (sparse, scale): (SparseNode, Option<f32>),
         cache: KvCache<'_>,
         (rows, row_count): (Rows, usize),
     ) -> Result<()> {
         let plan = sparse_plan(
-            &node.op,
+            sparse,
+            scale,
             usize::from(matches!(rows, Rows::Prefill)),
             (row_count, 1),
-        )?;
-        let sparse_id = *node
-            .states
-            .get(1)
+        );
+        let sparse_id = sparse
+            .index_state
             .ok_or_else(|| error("missing sparse-index state binding"))?;
         let sparse_state = self
             .states
