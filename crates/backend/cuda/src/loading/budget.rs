@@ -369,6 +369,9 @@ impl LoadedModel {
         let hidden = self.model.hidden_size;
         let vocabulary = self.model.vocab_size;
         let verify = self.speculation_width().max(1);
+        let ragged = self
+            .ragged_pool_prompt_width(prompt_width)
+            .map(|rows| (vocabulary, rows));
         let target_pool = SlotPool::required_bytes(
             &self.state_recipe,
             &self.graph,
@@ -380,7 +383,7 @@ impl LoadedModel {
                     .as_ref()
                     .map(|draft| draft.weights().tree_budget),
             ),
-            hidden,
+            (hidden, ragged),
             profile,
         )?;
         let target_pool_bytes = target_pool.total()?;
@@ -458,7 +461,7 @@ impl LoadedModel {
                 &draft.weights,
                 (width, capacity, kv_tokens),
                 (1, None),
-                hidden,
+                (hidden, None),
                 profile,
             )?
             .total()?;
@@ -484,6 +487,21 @@ impl LoadedModel {
         };
         let draft_bytes = self.draft_pool_bytes(width, verify, profile)?;
         Ok((add(pool_bytes, draft_bytes)?, homes_bytes, worker_bytes))
+    }
+
+    /// Prompt width for quoting the pool's unified ragged batch program, or `None` when
+    /// model-level features (speculation, PLE, sparse attention) exclude ragged capture.
+    const fn ragged_pool_prompt_width(&self, prompt_width: usize) -> Option<usize> {
+        if self.draft.is_some()
+            || self.block_draft.is_some()
+            || self.self_draft.is_some()
+            || self.has_ple()
+            || self.sparse_attention_budget().is_some()
+        {
+            None
+        } else {
+            Some(prompt_width)
+        }
     }
 
     /// Draft proposal/ingestion pairs at the exact target graph widths.
@@ -517,51 +535,14 @@ impl LoadedModel {
         prompt_width: usize,
         envelope: u64,
     ) -> Result<Option<PooledServingQuote>> {
-        // Each quote validates and pads `capacity` itself; the padded storage capacity only
-        // places the knee where the prompt workers' staging stops growing.
         let padded = self.validate_capacity(capacity)?;
-        let maximum_kv_tokens = maximum_kv_tokens / KV_BLOCK_TOKENS * KV_BLOCK_TOKENS;
-        let minimum = minimum_kv_tokens(width, capacity, (request_tokens, prompt_width))?;
-        if maximum_kv_tokens < minimum {
-            return Ok(None);
-        }
-        // The quote is affine in KV pages on each side of one context: below it a page also
-        // widens the prompt workers' attention staging, which stops at the slot capacity.
-        // Fund each affine piece in turn, so a page is never priced at the other piece's rate.
-        let knee = padded.min(maximum_kv_tokens) / KV_BLOCK_TOKENS * KV_BLOCK_TOKENS;
         let arena_limit = self.device.profile()?.arena_budget_bytes();
-        let mut funded = 0;
-        let base_quote = self.pooled_serving_quote(width, capacity, 0, prompt_width)?;
-        let mut funded_bytes = base_quote.total_bytes;
-        if !base_pool_fits(&base_quote, envelope, arena_limit) {
-            return Ok(None);
-        }
-        for end in [knee, maximum_kv_tokens] {
-            if end <= funded {
-                continue;
-            }
-            let end_bytes = self
-                .pooled_serving_quote(width, capacity, end, prompt_width)?
-                .total_bytes;
-            if end_bytes <= envelope {
-                (funded, funded_bytes) = (end, end_bytes);
-                continue;
-            }
-            let block_bytes =
-                end_bytes.saturating_sub(funded_bytes) / ((end - funded) / KV_BLOCK_TOKENS) as u64;
-            if let Some(tokens) =
-                funded_kv_tokens(0, end - funded, block_bytes, funded_bytes, envelope)
-            {
-                funded += tokens;
-            }
-            break;
-        }
-        if funded < minimum {
-            return Ok(None);
-        }
-        let quote = self.pooled_serving_quote(width, capacity, funded, prompt_width)?;
-        debug_assert!(quote.total_bytes <= envelope);
-        Ok(Some(quote))
+        funded_pooled_serving_with(
+            (width, capacity, padded),
+            (maximum_kv_tokens, request_tokens, prompt_width),
+            (envelope, arena_limit),
+            |kv_tokens| self.pooled_serving_quote(width, capacity, kv_tokens, prompt_width),
+        )
     }
 
     /// Physical scratch a new private program still needs, beyond its affine state quote.
@@ -648,6 +629,64 @@ pub(super) fn funded_kv_tokens(
         .min(maximum / KV_BLOCK_TOKENS)
         * KV_BLOCK_TOKENS;
     (tokens >= minimum).then_some(tokens)
+}
+
+/// Fund KV pages over piecewise-affine pooled serving quotes.
+///
+/// The quote changes per-page slope only at `padded` (where prompt-worker attention staging stops
+/// growing) and at [`SlotPool::ragged_kv_knees`] (where ragged page-count tables and NVFP4 KV
+/// staging begin growing with physical pool pages). Evaluating each affine piece in ascending
+/// order prices every page at its exact rate without overshooting `envelope`.
+pub(super) fn funded_pooled_serving_with(
+    (width, capacity, padded): (usize, usize, usize),
+    (maximum_kv_tokens, request_tokens, prompt_width): (usize, usize, usize),
+    (envelope, arena_limit): (u64, u64),
+    quote_at: impl Fn(usize) -> Result<PooledServingQuote>,
+) -> Result<Option<PooledServingQuote>> {
+    let maximum_kv_tokens = maximum_kv_tokens / KV_BLOCK_TOKENS * KV_BLOCK_TOKENS;
+    let minimum = minimum_kv_tokens(width, capacity, (request_tokens, prompt_width))?;
+    if maximum_kv_tokens < minimum {
+        return Ok(None);
+    }
+    let knee = padded.min(maximum_kv_tokens) / KV_BLOCK_TOKENS * KV_BLOCK_TOKENS;
+    let [ragged_min_knee, ragged_default_knee] =
+        SlotPool::ragged_kv_knees(width, maximum_kv_tokens);
+    let mut ends = [
+        ragged_min_knee,
+        ragged_default_knee,
+        knee,
+        maximum_kv_tokens,
+    ];
+    ends.sort_unstable();
+    let mut funded = 0;
+    let base_quote = quote_at(0)?;
+    let mut funded_bytes = base_quote.total_bytes;
+    if !base_pool_fits(&base_quote, envelope, arena_limit) {
+        return Ok(None);
+    }
+    for end in ends {
+        if end <= funded {
+            continue;
+        }
+        let end_bytes = quote_at(end)?.total_bytes;
+        if end_bytes <= envelope {
+            (funded, funded_bytes) = (end, end_bytes);
+            continue;
+        }
+        let piece_pages = ((end - funded) / KV_BLOCK_TOKENS) as u64;
+        let block_bytes = end_bytes.saturating_sub(funded_bytes).div_ceil(piece_pages);
+        if let Some(tokens) = funded_kv_tokens(0, end - funded, block_bytes, funded_bytes, envelope)
+        {
+            funded += tokens;
+        }
+        break;
+    }
+    if funded < minimum {
+        return Ok(None);
+    }
+    let quote = quote_at(funded)?;
+    debug_assert!(quote.total_bytes <= envelope);
+    Ok(Some(quote))
 }
 
 /// Per-program admission: activation arenas, KV pages, projection workspaces and readout staging.

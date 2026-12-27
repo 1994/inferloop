@@ -21,7 +21,9 @@ use crate::constants::{
 #[cfg(test)]
 use crate::device::asynchronous::block_on;
 use crate::device::cublaslt::Support as CublasSupport;
-use crate::device::{CudaDevice, PinnedUpload, ReadbackSource, Readbacks, device_error as error};
+use crate::device::{
+    CudaDevice, DeviceProfile, PinnedUpload, ReadbackSource, Readbacks, device_error as error,
+};
 use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::launch::attention_mma::ragged::{RaggedBf16Buffers, RaggedBuffers, RaggedDescriptor};
 use crate::launch::attention_mma::{Arithmetic, Support, catalog};
@@ -45,7 +47,7 @@ use crate::tuning::greedy::select as select_greedy_tile;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::catalog::FLASHINFER_LANE_MULTIPLE;
 use infer_cuda_kernels::contract::{
-    Buffer, CONV_HISTORY, EmbeddingBatchPlan, KvBuffers, KvCache, LMHEAD_MAX_BATCH_ROWS,
+    Arch, Buffer, CONV_HISTORY, EmbeddingBatchPlan, KvBuffers, KvCache, LMHEAD_MAX_BATCH_ROWS,
     LastRowsKind, LastRowsPlan, Owner, RaggedAppendBf16Buffers, RaggedAppendBuffers,
     RaggedAppendPlan, RaggedConvBf16Buffers, RaggedConvBuffers, RaggedConvPlan,
     RaggedDeltaBf16Buffers, RaggedDeltaBuffers, RaggedDeltaPlan, Recording, RopeBf16Buffers,
@@ -436,7 +438,7 @@ fn validate_config(config: &RaggedConfig, slots: usize) -> Result<()> {
 }
 
 fn attention_tile_config(
-    device: &CudaDevice,
+    arch: Option<Arch>,
     element: NarrowElement,
     head_dim: usize,
     scales: [f32; 2],
@@ -453,7 +455,7 @@ fn attention_tile_config(
             Ok((FLASHINFER_LANE_MULTIPLE, false))
         }
         NarrowElement::Fp8 | NarrowElement::NvFp4 => {
-            if !device.target().supports_compute(DType::Fp8E4M3) {
+            if !arch.is_some_and(|target| target.supports_compute(DType::Fp8E4M3)) {
                 return Err(Error::unsupported(
                     "ragged FP8/NVFP4 KV requires FP8 E4M3 MMA support",
                 ));
@@ -475,10 +477,10 @@ fn attention_tile_config(
 }
 
 fn check_attention_node(
-    device: &CudaDevice,
+    arch: Option<Arch>,
     node: &TensorNode,
     weights: &ProgramWeights,
-    binding: &RaggedStateBinding<'_>,
+    binding: Option<&RaggedStateBinding<'_>>,
     info: &mut RaggedAttentionInfo,
 ) -> Result<()> {
     let TensorOp::Attention {
@@ -504,10 +506,14 @@ fn check_attention_node(
         .states
         .first()
         .ok_or_else(|| Error::unsupported("ragged attention requires a KV state binding"))?;
-    let kv_state = binding
-        .kv_caches
-        .get(state_id)
-        .ok_or_else(|| Error::unsupported("ragged attention requires a shared paged KV cache"))?;
+    let element = match binding {
+        Some(binding) => binding
+            .kv_caches
+            .get(state_id)
+            .ok_or_else(|| Error::unsupported("ragged attention requires a shared paged KV cache"))?
+            .element(),
+        None => weights.kv_element,
+    };
     let scales = weights
         .kv_scales
         .get(state_id)
@@ -521,8 +527,7 @@ fn check_attention_node(
     ) {
         return Err(Error::unsupported("ragged attention geometry unsupported"));
     }
-    let (cta_tile_q, is_nvfp4) =
-        attention_tile_config(device, kv_state.element(), *head_dim, *scales)?;
+    let (cta_tile_q, is_nvfp4) = attention_tile_config(arch, element, *head_dim, *scales)?;
     let group_size = query_heads / kv_heads;
     if info.has_attention && (info.group_size != group_size || info.cta_tile_q != cta_tile_q) {
         return Err(Error::unsupported(
@@ -538,7 +543,7 @@ fn check_attention_node(
     Ok(())
 }
 
-fn check_conv_node(node: &TensorNode, binding: &RaggedStateBinding<'_>) -> Result<()> {
+fn check_conv_node(node: &TensorNode, binding: Option<&RaggedStateBinding<'_>>) -> Result<()> {
     let TensorOp::Conv { channels, kernel } = node.op else {
         return Ok(());
     };
@@ -549,6 +554,9 @@ fn check_conv_node(node: &TensorNode, binding: &RaggedStateBinding<'_>) -> Resul
         .states
         .first()
         .ok_or_else(|| Error::unsupported("ragged conv requires state binding"))?;
+    let Some(binding) = binding else {
+        return Ok(());
+    };
     let history = binding
         .recurrent_roots
         .get(state_id)
@@ -570,7 +578,7 @@ fn check_conv_node(node: &TensorNode, binding: &RaggedStateBinding<'_>) -> Resul
 fn check_delta_node(
     node: &TensorNode,
     weights: &ProgramWeights,
-    binding: &RaggedStateBinding<'_>,
+    binding: Option<&RaggedStateBinding<'_>>,
 ) -> Result<()> {
     let TensorOp::Delta {
         key_heads,
@@ -607,6 +615,9 @@ fn check_delta_node(
         .states
         .first()
         .ok_or_else(|| Error::unsupported("ragged delta requires state binding"))?;
+    let Some(binding) = binding else {
+        return Ok(());
+    };
     let state = binding
         .recurrent_roots
         .get(state_id)
@@ -627,19 +638,25 @@ fn check_delta_node(
     Ok(())
 }
 
-/// Validate whether `graph` and `weights` can be lowered into a [`RaggedProgram`].
-///
-/// A media node is covered: a sequence with media never joins a ragged step, and for the others
-/// the node copies its input.
-///
-/// # Errors
-/// Returns `Error::unsupported` for unsupported operators, fusion modes, KV cache layouts, or
-/// mismatched attention/recurrent geometries.
-pub fn check_eligible(
-    device: &CudaDevice,
+fn check_binding_shape(binding: &RaggedStateBinding<'_>) -> Result<()> {
+    if binding.slots == 0
+        || binding.capacity == 0
+        || !binding.capacity.is_multiple_of(KV_BLOCK_TOKENS)
+    {
+        return Err(Error::invalid("ragged state binding dimensions invalid"));
+    }
+    let expected_cols = binding.capacity / KV_BLOCK_TOKENS;
+    if binding.table_root.rows != binding.slots || binding.table_root.columns != expected_cols {
+        return Err(Error::invalid("ragged page table shape mismatch"));
+    }
+    Ok(())
+}
+
+fn check_eligible_graph(
+    arch: Option<Arch>,
     graph: &DataflowGraph,
     weights: &ProgramWeights,
-    binding: &RaggedStateBinding<'_>,
+    binding: Option<&RaggedStateBinding<'_>>,
 ) -> Result<RaggedAttentionInfo> {
     if weights.fusion.is_some() {
         return Err(Error::unsupported(
@@ -651,15 +668,8 @@ pub fn check_eligible(
             "ragged program requires a logits output",
         ));
     }
-    if binding.slots == 0
-        || binding.capacity == 0
-        || !binding.capacity.is_multiple_of(KV_BLOCK_TOKENS)
-    {
-        return Err(Error::invalid("ragged state binding dimensions invalid"));
-    }
-    let expected_cols = binding.capacity / KV_BLOCK_TOKENS;
-    if binding.table_root.rows != binding.slots || binding.table_root.columns != expected_cols {
-        return Err(Error::invalid("ragged page table shape mismatch"));
+    if let Some(binding) = binding {
+        check_binding_shape(binding)?;
     }
     let mut info = RaggedAttentionInfo {
         has_attention: false,
@@ -687,7 +697,7 @@ pub fn check_eligible(
                 ));
             }
             TensorOp::Attention { .. } => {
-                check_attention_node(device, node, weights, binding, &mut info)?;
+                check_attention_node(arch, node, weights, binding, &mut info)?;
             }
             TensorOp::Conv { .. } => check_conv_node(node, binding)?,
             TensorOp::Delta { .. } => check_delta_node(node, weights, binding)?,
@@ -695,6 +705,45 @@ pub fn check_eligible(
         }
     }
     Ok(info)
+}
+
+/// Validate whether `graph` and `weights` can be lowered into a [`RaggedProgram`] on the device
+/// described by `profile`, without requiring a live [`CudaDevice`] or pool state binding.
+///
+/// Shares all graph, operator, KV-scale, constant, and architecture checks with [`check_eligible`];
+/// only bound pool tables and recurrent root shapes wait for capture.
+///
+/// # Errors
+/// Returns `Error::unsupported` for unsupported operators, fusion modes, KV cache layouts,
+/// device architectures, or mismatched attention/recurrent geometries.
+pub fn check_eligible_for_profile(
+    profile: &DeviceProfile,
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+) -> Result<RaggedAttentionInfo> {
+    check_eligible_graph(
+        Arch::from_sm_name(&profile.architecture),
+        graph,
+        weights,
+        None,
+    )
+}
+
+/// Validate whether `graph` and `weights` can be lowered into a [`RaggedProgram`].
+///
+/// A media node is covered: a sequence with media never joins a ragged step, and for the others
+/// the node copies its input.
+///
+/// # Errors
+/// Returns `Error::unsupported` for unsupported operators, fusion modes, KV cache layouts, or
+/// mismatched attention/recurrent geometries.
+pub fn check_eligible(
+    device: &CudaDevice,
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+    binding: &RaggedStateBinding<'_>,
+) -> Result<RaggedAttentionInfo> {
+    check_eligible_graph(Some(device.target()), graph, weights, Some(binding))
 }
 
 fn copy_span(dst: &mut [i32], span: DescriptorSpan, src: &[i32], label: &str) -> Result<()> {
@@ -1779,7 +1828,6 @@ impl RaggedProgram {
     /// # Errors
     /// Returns an error if layout or element counts overflow.
     pub fn required_bytes(
-        _device: &CudaDevice,
         graph: &DataflowGraph,
         weights: &ProgramWeights,
         config: &RaggedConfig,

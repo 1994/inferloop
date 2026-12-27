@@ -1236,7 +1236,7 @@ impl LoadedModel {
         config: &RaggedConfig,
         attn: RaggedAttentionInfo,
     ) -> Result<u64> {
-        RaggedProgram::required_bytes(&self.device, &self.graph, &self.weights, config, attn)
+        RaggedProgram::required_bytes(&self.graph, &self.weights, config, attn)
     }
 
     /// Capture a multi-bucket [`RaggedProgram`] bound to `binding`.

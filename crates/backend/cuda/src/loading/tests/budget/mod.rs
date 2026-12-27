@@ -260,10 +260,16 @@ fn unpaged_slots_round_sparse_keys_up_separately() -> Result<()> {
         let recipe = tensor_state_recipe(graph, &weights)?;
         let geometry = (width, 16, 0);
         let profile = fixture_profile();
-        Ok(
-            SlotPool::required_bytes(&recipe, graph, &weights, geometry, (1, None), 48, &profile)?
-                .kv,
-        )
+        Ok(SlotPool::required_bytes(
+            &recipe,
+            graph,
+            &weights,
+            geometry,
+            (1, None),
+            (48, None),
+            &profile,
+        )?
+        .kv)
     };
     assert_eq!(quote(&graph, 4)?, 0);
     graph.tensors.push(TensorSpec {
@@ -435,6 +441,7 @@ fn pooled_admission_keeps_verification_required_by_prompt_fallback() -> Result<(
     Ok(())
 }
 
+mod ragged;
 mod recurrent;
 
 #[test]
@@ -986,7 +993,7 @@ fn pooled_quote_covers_all_narrow_verification_arenas() -> Result<()> {
         &weights,
         (8, 256, 2048),
         (8, None),
-        48,
+        (48, None),
         &fixture_profile(),
     )?;
     let arenas = [1, 2, 4, 8]
@@ -1018,7 +1025,7 @@ fn base_pool_fits_rejects_arenas_exceeding_device_arena_budget() -> Result<()> {
         &weights,
         (64, 256, 2048),
         (8, None),
-        48,
+        (48, None),
         &profile,
     )?;
     let narrow = SlotPool::required_bytes(
@@ -1027,7 +1034,7 @@ fn base_pool_fits_rejects_arenas_exceeding_device_arena_budget() -> Result<()> {
         &weights,
         (8, 256, 2048),
         (8, None),
-        48,
+        (48, None),
         &profile,
     )?;
     let quote_of = |width, target_pool: PoolStorage| PooledServingQuote {
