@@ -129,6 +129,10 @@ RUST_STRUCT = re.compile(
     r"^([ \t]*)((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?struct (\w+)[^{};]*\{\n(.*?)\n\1\}",
     re.DOTALL | re.MULTILINE,
 )
+# Captures that still track covered, omitted and quantized nodes themselves: the single-lane program
+# and the shared-weight draft. Only lower this.
+GRAPH_WALK = "resident/walk.rs"
+OWN_WALKS = 2
 TEST_IMPORT = re.compile(r"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))? )?use [^;]*;")
 GRAPH_TYPES = re.compile(r"\b(?:DataflowGraph|TensorNode|TensorOp|ProgramWeights)\b")
 # The CUDA host's modules, lowest first: a module uses only the ones before it. Every module is
@@ -759,6 +763,23 @@ def check_node_views(root=ROOT, views=None):
         print(f"CUDA node views: {count} matches of {operator} outside {view}")
 
 
+def check_graph_walks(root=ROOT, baseline=OWN_WALKS):
+    """A capture visits the graph through `GraphWalk` instead of keeping its own bookkeeping."""
+    host = root / CUDA_HOST
+    count = sum(
+        strip_rust_non_code(path.read_text()).count("QuantPairPlan::new(")
+        for path in production_sources(host)
+        if path.relative_to(host).as_posix() != GRAPH_WALK
+    )
+    require(
+        count <= baseline,
+        f"{CUDA_HOST}: {count} captures walk the graph themselves, above the baseline {baseline}; "
+        f"use {GRAPH_WALK}",
+    )
+    require(count == baseline, f"{CUDA_HOST}: own walks fell to {count}; lower OWN_WALKS")
+    print(f"CUDA graph walks: {count} captures outside {GRAPH_WALK}")
+
+
 def check_sequence_record(root=ROOT):
     """Backends keep a sequence's capacity and tokens in `SequenceRecord`, not in fields again.
 
@@ -1064,6 +1085,7 @@ if __name__ == "__main__":
     check_quote_ownership()
     check_node_views()
     check_sequence_record()
+    check_graph_walks()
     check_model_name_ratchet()
     check_dflash2_containment()
     check_fusion_matchers()

@@ -20,7 +20,7 @@ use super::narrow_kv::NarrowCaches;
 use super::norm_rope;
 use super::nvfp4_gemm;
 use super::prefill_projection;
-use super::prefill_projection::{DensePlan, record_fused_norm, record_narrow};
+use super::prefill_projection::{DensePlan, record_narrow};
 use super::profile;
 use super::prompt_scratch::Partials;
 use super::prompt_scratch::PromptScratch;
@@ -35,6 +35,7 @@ use super::recurrent_prefill;
 use super::rope;
 #[cfg(test)]
 use super::tests::prefill_demand;
+use super::walk::{GraphWalk, writes_logits};
 use crate::attention_profile::precise_prefix_positions;
 use crate::buffers::RowMajor;
 use crate::buffers::buffer;
@@ -78,7 +79,7 @@ use infer_speculation::LaneDecision;
 use infer_spi::media::mrope::ROTARY_AXES;
 #[cfg(test)]
 pub use lanes_attention::recorded as lanes_attention_recorded;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::mem::take;
 use std::sync::Arc;
@@ -527,23 +528,16 @@ impl BatchBuilder<'_> {
     }
 
     /// Record the fused run that opens at `index` over the pooled rows, as a flat capture when the
-    /// pool holds one lane; return how many nodes it covered, zero unless `fusable`. Fused runs
-    /// neither take nor feed a quantized-activation role, and none reads an `unwritten` row.
+    /// pool holds one lane; return how many nodes it covered. Fused runs neither take nor feed a
+    /// quantized-activation role, and none reads an unwritten row.
     fn record_slot_run(
         &mut self,
         scope: &Recording<'_>,
         arena: &mut ActivationArena,
         metadata: &Allocation<i32>,
-        (quant_plan, index, fusable): (&nvfp4_gemm::QuantPairPlan, usize, bool),
-        unwritten: &BTreeSet<TensorId>,
+        (walk, index): (&GraphWalk<'_>, usize),
     ) -> Result<usize> {
-        if !fusable || quant_plan.role(index).is_some() || quant_plan.role(index + 1).is_some() {
-            return Ok(0);
-        }
-        if !unwritten.is_empty()
-            && FusedRun::at(self.graph, index)
-                .is_some_and(|run| run.inputs().iter().any(|id| unwritten.contains(id)))
-        {
+        if walk.quantizes(index) || walk.quantizes(index + 1) || !walk.readable(index) {
             return Ok(0);
         }
         let mut no_fusion = None;
@@ -569,32 +563,6 @@ impl BatchBuilder<'_> {
             mode,
         }
         .record_run(self.graph, index, false)
-    }
-
-    fn emit_slot_fused_norm(
-        &mut self,
-        scope: &Recording<'_>,
-        (mlp, index, node): (&MlpPlan, usize, &TensorNode),
-        arena: &ActivationArena,
-        profile: &mut Option<&mut profile::SlotProfile>,
-        unwritten: &mut BTreeSet<TensorId>,
-    ) -> Result<(bool, Option<usize>)> {
-        let Some(fused) =
-            mlp.fused_norm((index, &self.graph.nodes), arena, self.weights, self.nvfp4)?
-        else {
-            return Ok((false, None));
-        };
-        if let Some(profile) = profile.as_mut() {
-            profile.graph().boundary(scope, index, node)?;
-            if let Some(second) = fused.absorbed_node() {
-                profile
-                    .graph()
-                    .boundary(scope, second, &self.graph.nodes[second])?;
-            }
-        }
-        unwritten.extend(fused.unwritten(&self.graph.nodes));
-        record_fused_norm(scope, fused, self.weights, self.nvfp4)?;
-        Ok((true, fused.absorbed_node()))
     }
 
     fn emit_slot_dispatch(
@@ -687,59 +655,36 @@ impl BatchBuilder<'_> {
     ) -> Result<Graph> {
         let (metadata, metadata_owner, fusion) = metadata;
         let (lane_states, lane_fp8) = states;
-        let width = lane_states.len();
-        let quant_plan = nvfp4_gemm::QuantPairPlan::new(self.graph, self.weights);
-        let mut mlp = MlpPlan::new(self.graph, self.weights, (width, &*self.nvfp4));
-        mlp.prepare_library(self.device, self.graph, self.weights, arena, self.nvfp4)
-            .map_err(error)?;
+        // A profiled graph keeps one boundary per node.
+        let fusable = profile.is_none();
+        let graph = self.graph;
+        let mut walk = GraphWalk::new(
+            (self.device, graph),
+            self.weights,
+            arena,
+            self.nvfp4,
+            profile
+                .as_mut()
+                .filter(|_| read_logits)
+                .map(profile::SlotProfile::graph),
+            |_, node| !read_logits && writes_logits(graph, node),
+        )?;
         self.nvfp4.begin_quant_capture();
         if let Some(delegated) = self.delegated.as_deref_mut() {
             delegated.clear_narrow_cache();
         }
         let result = self.device.tile().capture(|scope| {
-            // Nodes before this index were recorded by a fused run that opened earlier.
-            let mut covered = 0;
-            let mut skip_through: Option<usize> = None;
-            let mut unwritten = mlp.unwritten(&self.graph.nodes);
-            for (index, node) in self.graph.nodes.iter().enumerate() {
-                if skip_through.is_some_and(|until| index <= until)
-                    || mlp.absorbs(index)
-                    || index < covered
-                {
+            while let Some((index, node)) = walk.next(scope, self.nvfp4)? {
+                if walk.fused_norm(scope, index, arena, self.weights, self.nvfp4)? {
                     continue;
                 }
-                self.nvfp4.enter_quant_node(index, quant_plan.role(index));
-                if !read_logits && node.outputs.iter().any(|id| Some(*id) == self.graph.logits) {
-                    self.nvfp4.clear_quant_reuse();
-                    continue;
-                }
-                let mut active_profile = if read_logits { profile.as_mut() } else { None };
-                let (emitted, absorbed) = self.emit_slot_fused_norm(
-                    scope,
-                    (&mlp, index, node),
-                    arena,
-                    &mut active_profile,
-                    &mut unwritten,
-                )?;
-                if emitted {
-                    skip_through = absorbed;
-                    continue;
-                }
-                // A profiled graph keeps one boundary per node.
-                let fusable = profile.is_none();
-                covered = index
-                    + self.record_slot_run(
-                        scope,
-                        arena,
-                        metadata_owner,
-                        (&quant_plan, index, fusable),
-                        &unwritten,
-                    )?;
-                if covered > index {
-                    continue;
-                }
-                if read_logits && let Some(profile) = profile.as_mut() {
-                    profile.graph().boundary(scope, index, node)?;
+                if fusable {
+                    let covered =
+                        self.record_slot_run(scope, arena, metadata_owner, (&walk, index))?;
+                    if covered > 0 {
+                        walk.cover_through(scope, index + covered - 1)?;
+                        continue;
+                    }
                 }
                 if let Some(workspace) = fusion.as_mut()
                     && fusion::record(
@@ -756,14 +701,11 @@ impl BatchBuilder<'_> {
                 }
                 self.emit_slot_dispatch(
                     scope,
-                    (&mlp, index, node),
+                    (&walk.mlp, index, node),
                     arena,
                     (metadata, metadata_owner),
                     (lane_states, lane_fp8),
                 )?;
-            }
-            if read_logits && let Some(profile) = profile.as_mut() {
-                profile.graph().finish(scope)?;
             }
             Ok(())
         });
@@ -1568,44 +1510,40 @@ impl BatchBuilder<'_> {
         #[cfg(test)]
         let demand = (readout == PromptReadout::StateOnly)
             .then(|| prefill_demand::StateDemand::new(self.graph));
-        let quant_plan = nvfp4_gemm::QuantPairPlan::new(self.graph, self.weights);
-        let dense = DensePlan::new(self.graph, prompt_row.and(self.graph.logits));
-        let mut mlp = MlpPlan::new(self.graph, self.weights, (arena.lanes(), &*self.nvfp4));
-        mlp.prepare_library(self.device, self.graph, self.weights, arena, self.nvfp4)
-            .map_err(error)?;
+        let graph = self.graph;
+        let omit = |index: usize, node: &TensorNode| {
+            #[cfg(test)]
+            if demand.as_ref().is_some_and(|plan| !plan.retains(index)) {
+                return true;
+            }
+            #[cfg(not(test))]
+            let _ = index;
+            !last && writes_logits(graph, node)
+        };
+        let dense = DensePlan::new(graph, prompt_row.and(graph.logits));
+        let profiled = profile.is_some();
+        let mut walk = GraphWalk::new(
+            (self.device, graph),
+            self.weights,
+            arena,
+            self.nvfp4,
+            profile.map(|profile| profile.graph(last)),
+            omit,
+        )?;
         self.nvfp4.begin_quant_capture();
         self.clear_narrow_cache();
         let result = self.device.tile().capture(|scope| {
-            let mut boundaries = profile.map(|profile| profile.graph(last));
-            let mut skip_through = None;
-            for (index, node) in self.graph.nodes.iter().enumerate() {
-                if skip_through.is_some_and(|until| index <= until) || mlp.absorbs(index) {
-                    continue;
-                }
-                let logits = node.outputs.iter().any(|id| Some(*id) == self.graph.logits);
-                let skip = logits && !last;
-                #[cfg(test)]
-                let skip = skip || demand.as_ref().is_some_and(|plan| !plan.retains(index));
-                if self.skip_quant(&quant_plan, index, skip) {
-                    continue;
-                }
+            while let Some((index, node)) = walk.next(scope, self.nvfp4)? {
                 // A profiled graph keeps one boundary per node, so it records these per node.
-                if boundaries.is_none() {
-                    let covered = self.record_prompt_row_run(
-                        scope,
-                        arena,
-                        (&quant_plan, &mlp, index),
-                        metadata_batch,
-                    )?;
+                if !profiled {
+                    let covered =
+                        self.record_prompt_row_run(scope, arena, (&walk, index), metadata_batch)?;
                     if covered > 0 {
                         // The run writes arena slots a cached narrowed input may share.
                         self.clear_narrow_cache();
-                        skip_through = Some(index + covered - 1);
+                        walk.cover_through(scope, index + covered - 1)?;
                         continue;
                     }
-                }
-                if let Some(boundaries) = boundaries.as_mut() {
-                    boundaries.boundary(scope, index, node)?;
                 }
                 let mut prompt_target = PromptCapture {
                     arena,
@@ -1615,10 +1553,9 @@ impl BatchBuilder<'_> {
                 };
                 if !self.capture32_specialized_node(
                     scope,
-                    (index, node, logits, skip, last),
-                    (&dense, &mlp, &mut skip_through),
+                    (index, node),
+                    (&dense, &mut walk),
                     &mut prompt_target,
-                    boundaries.as_deref_mut(),
                     #[cfg(test)]
                     demand.as_ref(),
                 )? {
@@ -1641,9 +1578,6 @@ impl BatchBuilder<'_> {
                     )?;
                 }
             }
-            if let Some(boundaries) = boundaries.as_mut() {
-                boundaries.finish(scope)?;
-            }
             Ok(())
         });
         self.clear_narrow_cache();
@@ -1658,7 +1592,7 @@ impl BatchBuilder<'_> {
         &mut self,
         scope: &Recording<'_>,
         arena: &mut ActivationArena,
-        (quant_plan, mlp, index): (&nvfp4_gemm::QuantPairPlan, &MlpPlan, usize),
+        (walk, index): (&GraphWalk<'_>, usize),
         metadata: &Allocation<i32>,
     ) -> Result<usize> {
         let experts = matches!(
@@ -1675,15 +1609,16 @@ impl BatchBuilder<'_> {
             let Some(node) = self.graph.nodes.get(member) else {
                 return true;
             };
-            node.outputs.iter().any(|id| Some(*id) == self.graph.logits)
+            writes_logits(self.graph, node)
                 || node
                     .inputs
                     .first()
                     .is_some_and(|id| self.weights.constants.contains_key(id))
         };
         if nodes == 0
+            || !walk.readable(index)
             || (index..index + nodes).any(|member| {
-                quant_plan.role(member).is_some() || mlp.absorbs(member) || single_row(member)
+                walk.quantizes(member) || walk.mlp.absorbs(member) || single_row(member)
             })
         {
             return Ok(0);
@@ -1705,34 +1640,24 @@ impl BatchBuilder<'_> {
             fusion: &mut no_fusion,
             mode: CaptureMode::Batched,
         };
-        let covered = if experts {
-            capture.record_moe_fused_run(self.graph, index)?
-        } else {
-            match capture.record_hc_fused_run(self.graph, index)? {
-                0 => capture.record_product_run(self.graph, index)?,
-                covered => covered,
-            }
-        };
-        if covered == 0 {
-            return Ok(0);
+        if experts {
+            return capture.record_moe_fused_run(self.graph, index);
         }
-        self.nvfp4.clear_quant_reuse();
-        for member in index + 1..index + covered {
-            self.nvfp4.enter_quant_node(member, None);
+        match capture.record_hc_fused_run(self.graph, index)? {
+            0 => capture.record_product_run(self.graph, index),
+            covered => Ok(covered),
         }
-        Ok(covered)
     }
 
-    fn record_prompt_norm_rope(
+    fn capture32_specialized_node(
         &mut self,
         scope: &Recording<'_>,
-        index: usize,
-        prompt: &PromptCapture<'_>,
-        boundaries: &mut Option<&mut profile::GraphProfile>,
-        fused_second: &mut Option<usize>,
+        (index, node): (usize, &TensorNode),
+        (dense, walk): (&DensePlan, &mut GraphWalk<'_>),
+        prompt: &mut PromptCapture<'_>,
         #[cfg(test)] demand: Option<&prefill_demand::StateDemand>,
     ) -> Result<bool> {
-        let Some(consumed) = norm_rope::record_prompt(
+        if let Some(consumed) = norm_rope::record_prompt(
             scope,
             (index, self.graph),
             prompt.arena,
@@ -1740,46 +1665,9 @@ impl BatchBuilder<'_> {
             (prompt.info, prompt.rotary),
             #[cfg(test)]
             demand,
-        )?
-        else {
-            return Ok(false);
-        };
-        self.clear_narrow_cache();
-        if let Some(active_boundaries) = boundaries.as_deref_mut() {
-            let start = index + 1;
-            let members = self
-                .graph
-                .nodes
-                .get(start..index + consumed)
-                .ok_or_else(|| Error::invariant("fused prompt nodes outside graph"))?;
-            for (offset, node) in members.iter().enumerate() {
-                active_boundaries.boundary(scope, start + offset, node)?;
-            }
-        }
-        *fused_second = Some(index + consumed - 1);
-        Ok(true)
-    }
-
-    fn capture32_specialized_node(
-        &mut self,
-        scope: &Recording<'_>,
-        (index, node, logits, skip, last): (usize, &TensorNode, bool, bool, bool),
-        (dense, mlp, fused_second): (&DensePlan, &MlpPlan, &mut Option<usize>),
-        prompt: &mut PromptCapture<'_>,
-        mut boundaries: Option<&mut profile::GraphProfile>,
-        #[cfg(test)] demand: Option<&prefill_demand::StateDemand>,
-    ) -> Result<bool> {
-        if !skip
-            && self.record_prompt_norm_rope(
-                scope,
-                index,
-                prompt,
-                &mut boundaries,
-                fused_second,
-                #[cfg(test)]
-                demand,
-            )?
-        {
+        )? {
+            self.clear_narrow_cache();
+            walk.cover_through(scope, index + consumed - 1)?;
             return Ok(true);
         }
         let PromptCapture {
@@ -1791,43 +1679,25 @@ impl BatchBuilder<'_> {
         let arena = &mut **arena;
         let prefill_info = *prefill_info;
         let prompt_row = *prompt_row;
-        if let Some(fused) =
-            mlp.fused_norm((index, &self.graph.nodes), arena, self.weights, self.nvfp4)?
+        if walk.fused_norm(scope, index, arena, self.weights, self.nvfp4)? {
+            self.clear_narrow_cache();
+            return Ok(true);
+        }
+        if let Some(second) = dense.pair(index)
+            && !walk.omits(second)
+            && self.record_prompt_pair(scope, node, &self.graph.nodes[second], arena)?
         {
             self.clear_narrow_cache();
-            record_fused_norm(scope, fused, self.weights, self.nvfp4)?;
-            if let Some(second) = fused.absorbed_node() {
-                if let Some(boundaries) = boundaries {
-                    boundaries.boundary(scope, second, &self.graph.nodes[second])?;
-                }
-                *fused_second = Some(second);
-            }
+            walk.cover_through(scope, second)?;
             return Ok(true);
         }
-        if !skip && let Some(second) = dense.pair(index) {
-            let paired = &self.graph.nodes[second];
-            let paired_skip = paired
-                .outputs
-                .iter()
-                .any(|id| Some(*id) == self.graph.logits)
-                && !last;
-            #[cfg(test)]
-            let paired_skip =
-                paired_skip || demand.as_ref().is_some_and(|plan| !plan.retains(second));
-            if !paired_skip && self.record_prompt_pair(scope, node, paired, arena)? {
-                self.clear_narrow_cache();
-                if let Some(boundaries) = boundaries {
-                    boundaries.boundary(scope, second, paired)?;
-                }
-                *fused_second = Some(second);
-                return Ok(true);
-            }
-        }
-        if !skip && dense.narrow(index) && self.record_prompt_narrow(scope, node, arena)? {
+        if dense.narrow(index) && self.record_prompt_narrow(scope, node, arena)? {
             self.clear_narrow_cache();
             return Ok(true);
         }
-        if logits && let Some(row) = prompt_row {
+        if writes_logits(self.graph, node)
+            && let Some(row) = prompt_row
+        {
             self.clear_narrow_cache();
             prompt_logits::record(
                 scope,
@@ -1839,7 +1709,7 @@ impl BatchBuilder<'_> {
             )?;
             return Ok(true);
         }
-        if let Some(until) = mlp.record_multi_linear(
+        if let Some(until) = walk.mlp.record_multi_linear(
             scope,
             index,
             arena,
@@ -1848,10 +1718,10 @@ impl BatchBuilder<'_> {
             Some(buffer(prefill_info)?),
         )? {
             self.clear_narrow_cache();
-            *fused_second = Some(until);
+            walk.cover_through(scope, until)?;
             return Ok(true);
         }
-        if mlp.record(
+        if walk.mlp.record(
             scope,
             (index, &self.graph.nodes),
             arena,
@@ -2200,12 +2070,6 @@ impl BatchBuilder<'_> {
             mode,
         }
         .record(node)
-    }
-
-    fn skip_quant(&mut self, plan: &nvfp4_gemm::QuantPairPlan, index: usize, skip: bool) -> bool {
-        self.nvfp4
-            .enter_quant_node(index, (!skip).then(|| plan.role(index)).flatten());
-        skip
     }
 
     fn allocate_lanes(&self, width: usize, shared: Option<&ActivationArena>) -> Result<Vec<Lane>> {

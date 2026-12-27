@@ -9,11 +9,11 @@ use super::batch_projection;
 use super::capture::{Capture, CaptureMode};
 use super::narrow_kv::{NarrowCaches, NarrowElement};
 use super::norm_rope;
-use super::nvfp4_gemm::{self, QuantPairPlan, scale_tile_bytes};
+use super::nvfp4_gemm::{self, scale_tile_bytes};
 use super::prefill_projection;
 use super::prefill_projection::DensePlan;
-use super::prefill_projection::record_fused_norm;
 use super::prompt_scratch::Partials;
+use super::walk::{GraphWalk, writes_logits};
 use crate::buffers::{RowMajor, buffer};
 use crate::constants::{
     AUX_KERNEL_TILE, CONV_KERNEL_SIZE, F32_BYTES, KV_BLOCK_TOKENS, MAX_POOL_SLOTS, MIB,
@@ -35,7 +35,6 @@ use crate::launch::ragged_batch::{
 use crate::mlp::ProjectionWeight;
 use crate::resident::dispatch::Dispatch32;
 use crate::resident::dispatch::dispatch32;
-use crate::resident::nvfp4_gemm::mlp_plan::MlpPlan;
 use crate::resident::states::States;
 use crate::resident::weights::activation::ActivationDtype;
 use crate::resident::weights::exact_lm_head::{
@@ -1324,8 +1323,8 @@ impl CaptureContext<'_> {
     fn record_specialized_node(
         &mut self,
         scope: &Recording<'_>,
-        (index, node, is_logits): (usize, &TensorNode, bool),
-        (dense, mlp, skip_through): (&DensePlan, &MlpPlan, &mut Option<usize>),
+        (index, node): (usize, &TensorNode),
+        (dense, walk): (&DensePlan, &mut GraphWalk<'_>),
         arena: &ActivationArena,
     ) -> Result<bool> {
         let rope_meta = self.descriptors.rope_meta(self.bucket)?;
@@ -1333,27 +1332,17 @@ impl CaptureContext<'_> {
             norm_rope::record_ragged(scope, (index, self.graph), arena, self.weights, rope_meta)?
         {
             self.delegated.clear_narrow_cache();
-            *skip_through = Some(index + consumed - 1);
+            walk.cover_through(scope, index + consumed - 1)?;
             return Ok(true);
         }
-        if let Some(fused) =
-            mlp.fused_norm((index, &self.graph.nodes), arena, self.weights, self.nvfp4)?
-        {
+        if walk.fused_norm(scope, index, arena, self.weights, self.nvfp4)? {
             self.delegated.clear_narrow_cache();
-            record_fused_norm(scope, fused, self.weights, self.nvfp4)?;
-            if let Some(second) = fused.absorbed_node() {
-                *skip_through = Some(second);
-            }
             return Ok(true);
         }
         if let Some(second) = dense.pair(index) {
             let paired = &self.graph.nodes[second];
-            let paired_logits = paired
-                .outputs
-                .iter()
-                .any(|id| Some(*id) == self.graph.logits);
             let profile = self.device.profile().map_err(error)?;
-            if !paired_logits
+            if !writes_logits(self.graph, paired)
                 && prefill_projection::record_pair(
                     scope,
                     node,
@@ -1363,7 +1352,7 @@ impl CaptureContext<'_> {
                 )?
             {
                 self.delegated.clear_narrow_cache();
-                *skip_through = Some(second);
+                walk.cover_through(scope, second)?;
                 return Ok(true);
             }
         }
@@ -1374,20 +1363,25 @@ impl CaptureContext<'_> {
                 return Ok(true);
             }
         }
-        if is_logits {
+        if writes_logits(self.graph, node) {
             self.delegated.clear_narrow_cache();
             self.record_logits(scope, node, arena)?;
             return Ok(true);
         }
         let active_rows = Some(self.descriptors.active_rows()?);
-        if let Some(until) =
-            mlp.record_multi_linear(scope, index, arena, self.weights, self.nvfp4, active_rows)?
-        {
+        if let Some(until) = walk.mlp.record_multi_linear(
+            scope,
+            index,
+            arena,
+            self.weights,
+            self.nvfp4,
+            active_rows,
+        )? {
             self.delegated.clear_narrow_cache();
-            *skip_through = Some(until);
+            walk.cover_through(scope, until)?;
             return Ok(true);
         }
-        if mlp.record(
+        if walk.mlp.record(
             scope,
             (index, &self.graph.nodes),
             arena,
@@ -1458,25 +1452,23 @@ impl CaptureContext<'_> {
     }
 
     fn capture_bucket(&mut self, arena: &mut ActivationArena) -> Result<Graph> {
-        let quant_plan = QuantPairPlan::new(self.graph, self.weights);
         let dense = DensePlan::new(self.graph, self.graph.logits);
-        let mut mlp = MlpPlan::new(self.graph, self.weights, (arena.lanes(), &*self.nvfp4));
-        mlp.prepare_library(self.device, self.graph, self.weights, arena, self.nvfp4)
-            .map_err(error)?;
+        let mut walk = GraphWalk::new(
+            (self.device, self.graph),
+            self.weights,
+            arena,
+            self.nvfp4,
+            None,
+            |_, _| false,
+        )?;
         self.nvfp4.begin_quant_capture();
         self.delegated.clear_narrow_cache();
         let result = self.device.tile().capture(|scope| {
-            let mut skip_through = None;
-            for (index, node) in self.graph.nodes.iter().enumerate() {
-                if skip_through.is_some_and(|until| index <= until) || mlp.absorbs(index) {
-                    continue;
-                }
-                let is_logits = node.outputs.iter().any(|id| Some(*id) == self.graph.logits);
-                self.nvfp4.enter_quant_node(index, quant_plan.role(index));
+            while let Some((index, node)) = walk.next(scope, self.nvfp4)? {
                 if !self.record_specialized_node(
                     scope,
-                    (index, node, is_logits),
-                    (&dense, &mlp, &mut skip_through),
+                    (index, node),
+                    (&dense, &mut walk),
                     arena,
                 )? {
                     if node.op != TensorOp::Linear {

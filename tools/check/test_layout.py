@@ -14,6 +14,7 @@ from layout import (
     check_dflash2_containment,
     check_frontdoor_model_blindness,
     check_fusion_matchers,
+    check_graph_walks,
     check_host_architecture_names,
     check_kernel_catalog_declarations,
     check_launcher_blindness,
@@ -398,6 +399,16 @@ class BackflowRatchetTests(unittest.TestCase):
         for baseline, message in ((1, "read the node through"), (3, "lower NODE_VIEWS")):
             with self.subTest(baseline), self.assertRaisesRegex(SystemExit, message):
                 check_node_views(root, {"Linear": (view, baseline)})
+
+    def test_captures_walking_the_graph_themselves_may_only_shrink(self):
+        plan = "let plan = QuantPairPlan::new(graph, weights);\n// QuantPairPlan::new(\n"
+        root = self.tree(
+            {f"{CUDA_HOST}/resident/walk.rs": plan, f"{CUDA_HOST}/resident/capture.rs": plan}
+        )
+        check_graph_walks(root, baseline=1)
+        for baseline, message in ((0, "use resident/walk.rs"), (2, "lower OWN_WALKS")):
+            with self.subTest(baseline), self.assertRaisesRegex(SystemExit, message):
+                check_graph_walks(root, baseline=baseline)
 
     def test_only_the_record_holds_a_sequences_capacity_and_tokens(self):
         fields = "{\n    capacity: usize,\n    history: Vec<u32>,\n}\n"
