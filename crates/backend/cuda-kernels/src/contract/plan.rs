@@ -323,8 +323,6 @@ pub struct RowsPlan {
 pub enum LastRowsKind {
     /// The one final row of a prompt chunk.
     One,
-    /// One row per burst segment, `segment_rows` lanes each.
-    Segments { segment_rows: usize },
     /// Gather explicit row indices from `metadata[0..picked]`; negative or out-of-range indices
     /// write zeros.
     Indices,

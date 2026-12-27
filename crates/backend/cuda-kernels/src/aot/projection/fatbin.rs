@@ -312,10 +312,6 @@ const SWIGLU_BLOCK_COLUMNS: usize = 1024;
 const EMBEDDING_META_MIN: usize = 4;
 const ROTARY_META_MIN: usize = 8;
 const LAST_ROW_COUNT_OFFSET: usize = 1;
-const LAST_ROW_META_STRIDE: usize = 4;
-const LAST_ROW_MODE_ONE: i32 = 0;
-const LAST_ROW_MODE_SEGMENTS: i32 = 1;
-const LAST_ROW_MODE_INDICES: i32 = 2;
 const PACKING_NIBBLE: i32 = 0;
 const PACKING_HIGH: i32 = 1;
 const PACKING_BYTE: i32 = 2;
@@ -3382,14 +3378,9 @@ impl Projection for FatbinProjection {
             return Err(Error::invalid("last_rows output empty"));
         }
         let _ = rows.require("prompt rows", lanes * hidden)?;
-        let (segment_rows, is_segments, min_meta) = match kind {
-            LastRowsKind::One => (0i32, LAST_ROW_MODE_ONE, LAST_ROW_COUNT_OFFSET + 1),
-            LastRowsKind::Segments { segment_rows } => (
-                idx(segment_rows)?,
-                LAST_ROW_MODE_SEGMENTS,
-                (picked - 1) * LAST_ROW_META_STRIDE + LAST_ROW_COUNT_OFFSET + 1,
-            ),
-            LastRowsKind::Indices => (idx(lanes)?, LAST_ROW_MODE_INDICES, picked),
+        let (indexed, min_meta) = match kind {
+            LastRowsKind::One => (0i32, LAST_ROW_COUNT_OFFSET + 1),
+            LastRowsKind::Indices => (1i32, picked),
         };
         require_min(metadata, "last_rows metadata", min_meta)?;
         recording.retain(out);
@@ -3410,8 +3401,8 @@ impl Projection for FatbinProjection {
                 Argument::buffer(metadata),
                 Argument::I32(idx(picked)?),
                 Argument::I32(idx(hidden)?),
-                Argument::I32(segment_rows),
-                Argument::I32(is_segments),
+                Argument::I32(idx(lanes)?),
+                Argument::I32(indexed),
             ],
         )
     }
@@ -3437,14 +3428,9 @@ impl Projection for FatbinProjection {
             return Err(Error::invalid("last_rows output empty"));
         }
         let _ = rows.require("prompt rows", lanes * hidden)?;
-        let (segment_rows, is_segments, min_meta) = match kind {
-            LastRowsKind::One => (0i32, LAST_ROW_MODE_ONE, LAST_ROW_COUNT_OFFSET + 1),
-            LastRowsKind::Segments { segment_rows } => (
-                idx(segment_rows)?,
-                LAST_ROW_MODE_SEGMENTS,
-                (picked - 1) * LAST_ROW_META_STRIDE + LAST_ROW_COUNT_OFFSET + 1,
-            ),
-            LastRowsKind::Indices => (idx(lanes)?, LAST_ROW_MODE_INDICES, picked),
+        let (indexed, min_meta) = match kind {
+            LastRowsKind::One => (0i32, LAST_ROW_COUNT_OFFSET + 1),
+            LastRowsKind::Indices => (1i32, picked),
         };
         require_min(metadata, "last_rows metadata", min_meta)?;
         recording.retain(out);
@@ -3465,8 +3451,8 @@ impl Projection for FatbinProjection {
                 Argument::buffer(metadata),
                 Argument::I32(idx(picked)?),
                 Argument::I32(idx(hidden)?),
-                Argument::I32(segment_rows),
-                Argument::I32(is_segments),
+                Argument::I32(idx(lanes)?),
+                Argument::I32(indexed),
             ],
         )
     }
