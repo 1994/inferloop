@@ -25,6 +25,7 @@ use infer_spi::media::mrope::ROTARY_AXES;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::slice::from_ref;
+mod budget;
 mod greedy;
 use super::attention_decode;
 #[cfg(all(test, feature = "cuda-tile"))]
