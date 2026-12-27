@@ -72,7 +72,7 @@ impl QuantPairPlan {
             },
         )
     }
-    pub(super) fn from_contracts(
+    pub(in crate::resident) fn from_contracts(
         graph: &DataflowGraph,
         constant: impl Fn(TensorId) -> bool,
         contract: impl Fn(TensorId) -> Option<QuantKind>,

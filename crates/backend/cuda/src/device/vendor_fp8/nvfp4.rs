@@ -164,14 +164,38 @@ impl Support {
         offered
     }
 
+    /// Pure shape and prepared-table check matching [`Self::can_record`] without inspecting live
+    /// output buffers (still requires `tiles_len` to hold the tiled block scales).
+    pub(crate) fn can_record_shape(
+        &self,
+        extents: [usize; GEMM_RANK],
+        product: ProductType,
+        tiles_len: usize,
+    ) -> bool {
+        let [m, n, k] = extents;
+        let key = (Shape { m, n, k }, product);
+        matches!(self.plans.get(&key), Some(Some(_)))
+            && tiled_bytes(extents).is_some_and(|bytes| bytes <= tiles_len)
+    }
+
+    /// Whether `(extents, product)` was prepared in this support's algorithm table.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Consumed by LoweredGraph (T9 Step 1 parity, Step 2 production)"
+        )
+    )]
+    pub(crate) fn is_prepared(&self, extents: [usize; GEMM_RANK], product: ProductType) -> bool {
+        let [m, n, k] = extents;
+        matches!(self.plans.get(&(Shape { m, n, k }, product)), Some(Some(_)))
+    }
+
     /// Whether [`Self::record`] accepts `gemm`: its shape was prepared and its product and tiles
     /// fit what the library asks of them.
     pub(crate) fn can_record(&self, gemm: &Gemm<'_>) -> bool {
-        let [m, n, k] = gemm.extents;
-        let key = (Shape { m, n, k }, gemm.product.kind());
-        matches!(self.plans.get(&key), Some(Some(_)))
+        self.can_record_shape(gemm.extents, gemm.product.kind(), gemm.tiles.len())
             && gemm.product.address().is_multiple_of(u64::from(ALIGNMENT))
-            && tiled_bytes(gemm.extents).is_some_and(|bytes| bytes <= gemm.tiles.len())
     }
 
     /// Record a prepared shape; `false` records nothing.

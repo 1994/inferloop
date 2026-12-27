@@ -7,7 +7,8 @@ use infer_core::digest::lower_hex;
 use infer_cuda_kernels::contract::catalog::{
     SIMT_HEAD_DIM, SIMT_KV_HEADS, SIMT_LANES, SIMT_QUERY_HEADS,
 };
-use infer_cuda_kernels::contract::{DecodeBuffers, KvBuffers, Owner, Recording};
+use infer_cuda_kernels::contract::{DecodeBuffers, Owner, Recording};
+use infer_ir::KvCacheEncoding;
 #[cfg(test)]
 use std::cell::Cell;
 #[cfg(test)]
@@ -91,23 +92,37 @@ impl Support {
         shared::load(device)
     }
 
+    /// Pure shape, cache encoding, and capacity check matching [`Self::accepts`] without
+    /// inspecting live device buffers.
+    #[must_use]
+    pub fn accepts_shape(
+        &self,
+        encoding: KvCacheEncoding,
+        scales: [f32; 2],
+        cache_rows: Option<usize>,
+        (heads, kv_heads, dim, lanes, capacity): Geometry,
+    ) -> bool {
+        (heads, kv_heads, dim) == (HEADS, KV_HEADS, DIM)
+            && self.lanes.contains(&lanes)
+            && encoding == KvCacheEncoding::Fp8E4m3
+            && capacity != 0
+            && capacity.is_multiple_of(KV_BLOCK_TOKENS)
+            && scales.iter().all(|x| x.is_finite() && *x > 0.0)
+            && cache_rows == Some(capacity)
+    }
+
     /// Whether this kernel's fixed layout fits these operands. A pool whose shared pages outnumber
     /// a slot's capacity does not, so the caller takes its next path.
     #[must_use]
-    pub fn accepts(
-        &self,
-        buffers: &DecodeBuffers<'_>,
-        (heads, kv_heads, dim, lanes, capacity): Geometry,
-    ) -> bool {
+    pub fn accepts(&self, buffers: &DecodeBuffers<'_>, geometry: Geometry) -> bool {
+        let (_, _, _, lanes, _) = geometry;
         let cache = &buffers.cache;
-        (heads, kv_heads, dim) == (HEADS, KV_HEADS, DIM)
-            && self.lanes.contains(&lanes)
-            && matches!(cache.buffers, KvBuffers::Fp8 { .. })
-            && (cache.groups, cache.dim) == (KV_HEADS, DIM)
-            && capacity != 0
-            && capacity.is_multiple_of(KV_BLOCK_TOKENS)
-            && cache.scales.iter().all(|x| x.is_finite() && *x > 0.0)
-            && cache.rows() == Some(capacity)
+        self.accepts_shape(
+            cache.buffers.encoding(),
+            cache.scales,
+            cache.rows(),
+            geometry,
+        ) && (cache.groups, cache.dim) == (KV_HEADS, DIM)
             && buffers.query.len() == lanes * HEADS * DIM
             && buffers.output.len() == lanes * HEADS * DIM
             && buffers.metadata.len() >= REQUIRED_METADATA_FIELDS

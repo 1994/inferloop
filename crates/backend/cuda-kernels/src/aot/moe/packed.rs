@@ -10,7 +10,7 @@ use crate::contract::buffer::Buffer;
 use crate::contract::kernels::{
     ExpertStaging, ExpertSwigluRecorded, ExpertWeight, Nvfp4Inputs, RouteCompaction,
 };
-use crate::contract::plan::{ExpertPlan, RoutePlan};
+use crate::contract::plan::{ExpertPlan, GROUPED_META_ELEMENTS, RoutePlan, moe_sorts_routes};
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
 use infer_ir::GroupedIntFormat;
@@ -125,22 +125,12 @@ const SPLIT_EXPERT_MAX_OUTPUTS: usize = 4096;
 const SPLIT_EXPERT_MIN_ACTIVE: usize = 4;
 /// Threads per CTA for 2-warp split-expert down-combine (4 rows x 2 warps = 8 warps).
 const SPLIT_EXPERT_THREADS: u32 = 256;
-/// Minimum tokens for expert-grouped tensor-core NVFP4 `MoE` kernels.
-const GROUPED_MIN_TOKENS: usize = 2;
-/// Maximum tokens for expert-grouped tensor-core NVFP4 `MoE` kernels.
-const GROUPED_MAX_TOKENS: usize = 16;
-/// Maximum `(token, rank)` pairs supported by the ballot-compacted grouped `MoE` kernels.
-const GROUPED_MAX_PAIRS: usize = 256;
 /// Output row tile of one grouped NVFP4 `SwiGLU` tensor-core block (`m16n8k16`).
 const GROUPED_ROW_TILE: usize = 16;
 /// Output row tile of one grouped NVFP4 Down tensor-core block (2 x `m16n8k16`).
 const GROUPED_DOWN_ROW_TILE: usize = 32;
 /// Maximum unique active experts compacted by `expert_compact_routes`.
 const GROUPED_MAX_UNIQUE: usize = 64;
-/// Scratch elements (4 bytes each) reserved at the front of scratch for compacted route metadata.
-const GROUPED_META_ELEMENTS: usize = 512;
-/// Input column granularity of one grouped NVFP4 tensor-core step (4 warps x 16).
-const GROUPED_K_STEP: usize = 64;
 /// Input column granularity of the 128-byte coalesced warp-transpose grouped NVFP4 kernels.
 const GROUPED_K_STEP_256: usize = 256;
 /// Threads per CTA for grouped NVFP4 tensor-core `MoE` blocks (4 K-warps).
@@ -221,6 +211,11 @@ fn entries(ordinal: usize) -> Result<Loaded> {
         .clone())
 }
 
+/// Whether the packed-expert fatbin module is available on `ordinal`.
+pub(super) fn available(ordinal: usize) -> bool {
+    entries(ordinal).ok().flatten().is_some()
+}
+
 pub(super) fn index(value: usize) -> Result<i32> {
     i32::try_from(value).map_err(|_| Error::invalid("packed expert extent exceeds i32"))
 }
@@ -290,15 +285,7 @@ pub(super) fn route_and_compact(
     scores: Buffer<'_, f32>,
     scratch: Buffer<'_, f32>,
 ) -> Result<bool> {
-    if !(GROUPED_MIN_TOKENS..=GROUPED_MAX_TOKENS).contains(&rows)
-        || plan.experts == 0
-        || plan.experts > ROUTE_TOPK_MAX_EXPERTS
-        || plan.active == 0
-        || plan.active > ROUTE_TOPK_MAX_ACTIVE
-        || rows * plan.active > GROUPED_MAX_PAIRS.min(GROUPED_MAX_UNIQUE)
-        || sorts_routes(rows * plan.active, plan.experts)
-        || scratch.len() < GROUPED_META_ELEMENTS
-    {
+    if !plan.compact_eligible(rows, scratch.len()) {
         return Ok(false);
     }
     let Some(entries) = entries(ordinal)? else {
@@ -472,12 +459,7 @@ const fn raw_bank_spec(
 /// least one expected pair per expert (or `EXPERT_MAJOR_ROWS` for small-expert models). The
 /// compacted grouped table and the sorted table share scratch, so a batch takes exactly one.
 const fn sorts_routes(pairs: usize, experts: usize) -> bool {
-    let floor = if experts > EXPERT_MAJOR_ROWS {
-        experts
-    } else {
-        EXPERT_MAJOR_ROWS
-    };
-    pairs >= floor
+    moe_sorts_routes(pairs, experts)
 }
 
 /// Tokens of a batch whose `out_len` outputs are `per_token` each, when it routes enough pairs
@@ -782,12 +764,7 @@ fn experts_swiglu_nvfp4(
         return Ok(ExpertSwigluRecorded::Unsupported);
     };
     if let Some(scratch) = scratch
-        && scratch.len() >= GROUPED_META_ELEMENTS
-        && (GROUPED_MIN_TOKENS..=GROUPED_MAX_TOKENS).contains(&tokens)
-        && tokens * active <= GROUPED_MAX_PAIRS
-        && tokens * active <= GROUPED_MAX_UNIQUE
-        && rows.is_multiple_of(GROUPED_ROW_TILE)
-        && input.is_multiple_of(GROUPED_K_STEP)
+        && plan.grouped_swiglu_eligible(tokens, scratch.len())
     {
         record_grouped_swiglu_nvfp4(
             recording,
@@ -978,16 +955,8 @@ fn experts_down_combine_nvfp4(
         return Ok(false);
     };
     let scratch = staging.scratch;
-    let needed_scratch = tokens
-        .checked_mul(active)
-        .and_then(|pairs| pairs.checked_mul(rows))
-        .and_then(|staged| staged.checked_add(GROUPED_META_ELEMENTS));
     if let Some(scratch) = scratch
-        && needed_scratch.is_some_and(|need| scratch.len() >= need)
-        && (GROUPED_MIN_TOKENS..=GROUPED_MAX_TOKENS).contains(&tokens)
-        && tokens * active <= GROUPED_MAX_PAIRS.min(GROUPED_MAX_UNIQUE)
-        && rows.is_multiple_of(GROUPED_DOWN_ROW_TILE)
-        && input.is_multiple_of(GROUPED_K_STEP)
+        && plan.grouped_down_combine_eligible(tokens, scratch.len())
     {
         return record_grouped_down_combine_nvfp4(
             recording,

@@ -8,6 +8,7 @@ use crate::buffers::buffer;
 use crate::constants::{AUX_KERNEL_TILE, METADATA_FIELDS};
 use crate::device::{PinnedUpload, Readbacks, device_error as error};
 use crate::kernel_source::runtime::{Allocation, Graph};
+use crate::resident::arena::operand_elements;
 use crate::resident::capture::{CaptureMode, RunState};
 use crate::resident::dispatch::{Dispatch32, dispatch32};
 use crate::resident::fusion_batch;
@@ -537,7 +538,15 @@ impl BatchBuilder<'_> {
             return Ok(false);
         };
         let slot = arena.slot(node.outputs[0]).map_err(error)?;
-        let size = arena.get(node.outputs[0]).map_err(error)?.len();
+        let Some(size) = operand_elements(
+            &self.graph.tensors,
+            false,
+            arena.single_row(),
+            node.outputs[0],
+            lanes,
+        ) else {
+            return Ok(false);
+        };
         let dimension = size / lanes;
         if size != lanes * dimension
             || !dimension.is_multiple_of(AUX_KERNEL_TILE)

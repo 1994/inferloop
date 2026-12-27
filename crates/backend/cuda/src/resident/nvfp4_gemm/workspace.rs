@@ -273,6 +273,49 @@ impl Workspace {
         self.dense_split_scratch.as_ref().map(buffer).transpose()
     }
 
+    /// Length in F32 elements of the widest scratch available to fused expert runs (zero when absent).
+    pub(crate) fn expert_scratch_elements(&self) -> usize {
+        let routes = self.expert_routes.as_ref().map_or(0, Allocation::len);
+        let split = self.dense_split_scratch.as_ref().map_or(0, Allocation::len);
+        routes.max(split)
+    }
+
+    /// Whether native SM120+ `mma.sync.m16n8k64` NVFP4 kernels are supported on this device.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Consumed by LoweredGraph (T9 Step 1 parity, Step 2 production)"
+        )
+    )]
+    pub(crate) const fn native_fp4_mma(&self) -> bool {
+        self.native_fp4_mma
+    }
+
+    /// Prepared `(rows, columns)` FP4 activation buffer shapes.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Consumed by LoweredGraph (T9 Step 1 parity, Step 2 production)"
+        )
+    )]
+    pub(crate) fn fp4_buffer_keys(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.buffers.keys().copied()
+    }
+
+    /// Prepared `(rows, columns, scale_columns)` FP8 activation buffer shapes.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Consumed by LoweredGraph (T9 Step 1 parity, Step 2 production)"
+        )
+    )]
+    pub(crate) fn fp8_buffer_keys(&self) -> impl Iterator<Item = Fp8Key> + '_ {
+        self.fp8.keys().copied()
+    }
+
     /// Scratch for fused expert runs, route metadata at the front: the larger of the sorted route
     /// table sized for this workspace's expert widths and the split-K scratch.
     pub(crate) fn expert_scratch(&self) -> Result<Option<Buffer<'_, f32>>> {
@@ -546,6 +589,25 @@ impl Workspace {
         )
     }
 
+    /// Pure shape and load-time preparation check matching [`Self::fp4_swiglu_ready`] without
+    /// inspecting device pointer alignment.
+    pub(crate) fn fp4_swiglu_shape_ready(
+        &self,
+        rows: usize,
+        columns: usize,
+        hidden: usize,
+    ) -> bool {
+        rows >= FP4_MMA_MIN_ROWS
+            && columns != hidden
+            && self.native_fp4_mma
+            && hidden > 0
+            && hidden.is_multiple_of(FP4_FUSED_TILE_OUTPUTS)
+            && columns >= FP4_FUSED_K_ALIGN
+            && columns.is_multiple_of(FP4_FUSED_K_ALIGN)
+            && self.buffers.contains_key(&(rows, columns))
+            && self.buffers.contains_key(&(rows, hidden))
+    }
+
     /// Whether the native fused NVFP4 gate/up `SwiGLU` kernel can run for this geometry.
     pub(crate) fn fp4_swiglu_ready(
         &self,
@@ -559,28 +621,16 @@ impl Workspace {
         else {
             return false;
         };
-        if rows == 0 || columns == hidden {
+        if !self.fp4_swiglu_shape_ready(rows, columns, hidden) {
             return false;
         }
         let Some((out_codes, _)) = self.buffers.get(&(rows, hidden)) else {
             return false;
         };
-        if !self.buffers.contains_key(&(rows, columns))
-            || !out_codes
-                .operand()
-                .address()
-                .is_multiple_of(FP4_SWIGLU_OUT_ALIGN_BYTES)
-        {
-            return false;
-        }
-        if rows < FP4_MMA_MIN_ROWS {
-            return false;
-        }
-        self.native_fp4_mma
-            && hidden > 0
-            && hidden.is_multiple_of(FP4_FUSED_TILE_OUTPUTS)
-            && columns >= FP4_FUSED_K_ALIGN
-            && columns.is_multiple_of(FP4_FUSED_K_ALIGN)
+        out_codes
+            .operand()
+            .address()
+            .is_multiple_of(FP4_SWIGLU_OUT_ALIGN_BYTES)
             && buffer(gw).is_ok_and(|b| b.address().is_multiple_of(FP4_FUSED_CODE_ALIGN_BYTES))
             && buffer(uw).is_ok_and(|b| b.address().is_multiple_of(FP4_FUSED_CODE_ALIGN_BYTES))
             && buffer(gs).is_ok_and(|b| b.address().is_multiple_of(FP4_FUSED_SCALE_ALIGN_BYTES))
@@ -730,6 +780,24 @@ impl Workspace {
             && self
                 .fp8
                 .contains_key(&(rows, columns, columns / FP8_BLOCK_COLUMNS))
+    }
+
+    /// Pure shape and prepared-table check matching [`Self::uses_vendor_fp8_block`] without
+    /// inspecting device buffers.
+    pub(crate) fn uses_vendor_fp8_block_shape(
+        &self,
+        has_compact_scale: bool,
+        [rows, outputs, columns]: ProjectionShape,
+    ) -> bool {
+        has_compact_scale
+            && rows >= BLOCK_FP8_LT_MIN_ROWS
+            && columns.is_multiple_of(FP8_BLOCK_COLUMNS)
+            && self
+                .fp8
+                .contains_key(&(rows, columns, columns / FP8_BLOCK_COLUMNS))
+            && self
+                .vendor_fp8
+                .can_record_block_shape([rows, outputs, columns], false)
     }
 
     /// Whether `weight` / `output` dispatches through cuBLASLt transposed block scales.
@@ -1119,6 +1187,18 @@ impl Workspace {
             .map_err(device_error)
     }
 
+    /// Pure shape and prepared-buffer check matching [`Self::fp4_fused_ready`] without inspecting
+    /// device pointer alignment.
+    pub(crate) fn fp4_fused_shape_ready(&self, [rows, outputs, columns]: ProjectionShape) -> bool {
+        rows >= FP4_FUSED_TILE_ROWS
+            && rows.is_multiple_of(FP4_FUSED_TILE_ROWS)
+            && columns >= FP4_FUSED_K_ALIGN
+            && columns.is_multiple_of(FP4_FUSED_K_ALIGN)
+            && outputs > 0
+            && outputs.is_multiple_of(FP4_FUSED_TILE_OUTPUTS)
+            && self.buffers.contains_key(&(rows, columns))
+    }
+
     pub(crate) fn fp4_fused_ready(
         &self,
         weight: &ProjectionWeight,
@@ -1128,21 +1208,13 @@ impl Workspace {
         let ProjectionWeight::Fp4(w, ws, _) = weight else {
             return false;
         };
-        let rows = output.rows;
-        let outputs = output.columns;
-        rows >= FP4_FUSED_TILE_ROWS
-            && rows.is_multiple_of(FP4_FUSED_TILE_ROWS)
-            && columns >= FP4_FUSED_K_ALIGN
-            && columns.is_multiple_of(FP4_FUSED_K_ALIGN)
-            && outputs > 0
-            && outputs.is_multiple_of(FP4_FUSED_TILE_OUTPUTS)
+        self.fp4_fused_shape_ready([output.rows, output.columns, columns])
             && buffer(w).is_ok_and(|buf| buf.address().is_multiple_of(FP4_FUSED_CODE_ALIGN_BYTES))
             && buffer(ws).is_ok_and(|buf| buf.address().is_multiple_of(FP4_FUSED_SCALE_ALIGN_BYTES))
             && output
                 .buffer
                 .address()
                 .is_multiple_of(FP4_FUSED_CODE_ALIGN_BYTES)
-            && self.buffers.contains_key(&(rows, columns))
     }
 
     #[expect(
@@ -1323,6 +1395,24 @@ impl Workspace {
         result
     }
 
+    fn fp8_block_fused_geometry_ready(
+        &self,
+        has_compact_scale: bool,
+        [rows, outputs, columns]: ProjectionShape,
+    ) -> bool {
+        has_compact_scale
+            && rows >= FP8_MMA_MIN_ROWS
+            && rows.is_multiple_of(FP8_FUSED3_TILE_ROWS)
+            && columns >= FP8_BLOCK_COLUMNS
+            && columns.is_multiple_of(FP8_BLOCK_COLUMNS)
+            && outputs > 0
+            && outputs.is_multiple_of(FP8_BLOCK_COLUMNS)
+            && self
+                .fp8
+                .contains_key(&(rows, columns, columns / FP8_BLOCK_COLUMNS))
+    }
+
+    /// Whether `weight` / `output` can dispatch through the fused FP8 block GEMM kernel.
     pub(crate) fn fp8_block_fused_ready(
         &self,
         weight: &ProjectionWeight,
@@ -1332,23 +1422,13 @@ impl Workspace {
         let ProjectionWeight::Fp8Block(w, _, Some(_)) = weight else {
             return false;
         };
-        let rows = output.rows;
-        let outputs = output.columns;
-        rows >= FP8_MMA_MIN_ROWS
-            && rows.is_multiple_of(FP8_FUSED3_TILE_ROWS)
-            && columns >= FP8_BLOCK_COLUMNS
-            && columns.is_multiple_of(FP8_BLOCK_COLUMNS)
-            && outputs > 0
-            && outputs.is_multiple_of(FP8_BLOCK_COLUMNS)
+        self.fp8_block_fused_geometry_ready(true, [output.rows, output.columns, columns])
             && buffer(w).is_ok_and(|buf| buf.address().is_multiple_of(FP8_FUSED3_ALIGN_BYTES))
             && output
                 .buffer
                 .address()
                 .is_multiple_of(FP8_FUSED3_ALIGN_BYTES)
             && !self.uses_vendor_fp8_block(weight, output, columns)
-            && self
-                .fp8
-                .contains_key(&(rows, columns, columns / FP8_BLOCK_COLUMNS))
     }
 
     pub(crate) fn record_fp8_block_fused2(

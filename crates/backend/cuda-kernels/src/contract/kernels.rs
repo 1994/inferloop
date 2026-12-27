@@ -74,6 +74,11 @@ pub trait Projection: Send + Sync {
         Err(unsupported("Projection::grouped_int"))
     }
 
+    /// Whether this backend provides the SM80+ `dense-gemv` shared-input projection kernels.
+    fn supports_dense_segments(&self) -> bool {
+        false
+    }
+
     /// Project one row `x` by every weight of `segments` in one launch; each segment's
     /// `[outputs, columns]` weight writes its own `[outputs]` output. With `x.norm`, every CTA
     /// first normalizes the row itself, so the norm needs no launch of its own.
@@ -1954,6 +1959,12 @@ pub trait Moe: Send + Sync {
         Err(unsupported("Moe::route"))
     }
 
+    /// Whether this backend provides the SM80+ packed-expert `MoE` kernels (`route_and_compact`,
+    /// `experts_swiglu`, `experts_down_combine`).
+    fn supports_packed_moe(&self) -> bool {
+        false
+    }
+
     /// Fused softmax + top-k expert routing and unique-expert compaction into the front of
     /// `scratch`; returns `false` when the kernel source or batch geometry does not support it.
     /// # Errors
@@ -2479,6 +2490,11 @@ pub struct TreeDeltaCommit<'a, T: Width> {
 
 /// Fused and pool-wide speculative verification of the recurrence.
 pub trait RecurrentPool: Send + Sync {
+    /// Whether this backend provides inline-staged pooled delta verification (`delta_verify_pool_staged*`).
+    fn supports_delta_verify_staged(&self) -> bool {
+        false
+    }
+
     /// Read-only three-candidate convolution of one slot.
     /// # Errors
     /// Fails when a buffer disagrees with the plan, or the launch is rejected.
@@ -2867,6 +2883,11 @@ pub trait Recurrent: Send + Sync {
     ) -> Result<()> {
         let _ = (recording, kernel, channels, buffers);
         Err(unsupported("Recurrent::conv"))
+    }
+
+    /// Whether this backend provides inline-staged pooled convolution verification (`conv_verify_staged*`).
+    fn supports_conv_verify_staged(&self) -> bool {
+        false
     }
 
     /// Read-only pooled convolution verification that stages `buffers.input` inline into

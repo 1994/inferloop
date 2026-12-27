@@ -1,5 +1,7 @@
 //! Geometry passed to a kernel launch; owns no device handles.
 
+use infer_ir::GroupedIntFormat;
+
 /// Maximum head dimension supported by the fused warp RMS norm + `RoPE` kernel.
 pub const NORM_ROPE_MAX_HEAD_DIM: usize = 256;
 
@@ -142,12 +144,122 @@ pub struct SplitPlan {
     pub part: usize,
 }
 
+/// Vector width of single-row `dense-gemv` / `hc_up_gate` loads.
+pub const DENSE_GEMV_VECTOR: usize = 8;
+/// Inner K-step of multi-row `dense-gemv` MMA and `hc_up_gate` MMA kernels.
+pub const DENSE_MMA_K_STEP: usize = 64;
+/// Routed pairs floor from which `MoE` batches switch to sorted/expert-major kernels.
+const EXPERT_MAJOR_ROWS: usize = 64;
+/// Minimum tokens for compacted grouped NVFP4 `MoE` kernels.
+const GROUPED_MIN_TOKENS: usize = 2;
+/// Maximum tokens for compacted grouped NVFP4 `MoE` kernels.
+const GROUPED_MAX_TOKENS: usize = 16;
+/// Maximum `(token, rank)` pairs for ballot-compacted grouped `MoE` kernels.
+const GROUPED_MAX_PAIRS: usize = 256;
+/// Maximum unique active experts compacted by `expert_compact_routes`.
+const GROUPED_MAX_UNIQUE: usize = 64;
+/// Scratch elements (4 bytes each) reserved at the front of scratch for compacted route metadata.
+pub const GROUPED_META_ELEMENTS: usize = 512;
+/// Output row tile of one grouped NVFP4 `SwiGLU` tensor-core block.
+const GROUPED_ROW_TILE: usize = 16;
+/// Output row tile of one grouped NVFP4 Down tensor-core block.
+const GROUPED_DOWN_ROW_TILE: usize = 32;
+/// Input column granularity of one grouped NVFP4 tensor-core step.
+const GROUPED_K_STEP: usize = 64;
+/// Maximum experts handled by `expert_route_and_compact`.
+const ROUTE_TOPK_MAX_EXPERTS: usize = 512;
+/// Maximum active experts per token handled by `expert_route_and_compact`.
+const ROUTE_TOPK_MAX_ACTIVE: usize = 16;
+/// Weight rows one prompt-width expert GEMM tile takes.
+const PROMPT_TILE_ROWS: usize = 128;
+/// Input columns of one prompt-width expert GEMM step.
+const PROMPT_TILE_K: usize = 64;
+/// Maximum experts counted by the prompt-width route sort kernel.
+const PROMPT_MAX_EXPERTS: usize = 512;
+/// Maximum routed pairs or padded tiles packed into 16-bit indices by the prompt route sort.
+const PROMPT_MAX_SORTED: usize = (1 << 15) - 1;
+/// Input and output multiple required for narrow prompt expert tiles.
+const PROMPT_NARROW_K: usize = 256;
+/// Maximum narrow-to-wide tile ratio where narrow prompt expert tiles still win.
+const PROMPT_NARROW_TILE_RATE: usize = 2;
+
+/// Whether `dense_hc_up_gate` accepts `(rows, columns)` (for `1..=MAX_DENSE_SEGMENT_ROWS`).
+#[must_use]
+pub const fn hc_up_gate_columns_supported(rows: usize, columns: usize) -> bool {
+    let required_div = if rows == 1 {
+        DENSE_GEMV_VECTOR
+    } else {
+        DENSE_MMA_K_STEP
+    };
+    rows > 0 && columns > 0 && columns.is_multiple_of(required_div)
+}
+
+/// Whether `pairs` routed pairs over `experts` experts take the sorted prompt-width `MoE` kernels.
+#[must_use]
+pub const fn moe_sorts_routes(pairs: usize, experts: usize) -> bool {
+    let floor = if experts > EXPERT_MAJOR_ROWS {
+        experts
+    } else {
+        EXPERT_MAJOR_ROWS
+    };
+    pairs >= floor
+}
+
+/// Whether `format` has fused decode `expert_swiglu_*` and `expert_down_combine_*` kernels.
+#[must_use]
+pub const fn moe_raw_fused_format(format: GroupedIntFormat) -> bool {
+    matches!(
+        format,
+        GroupedIntFormat::Q8_0
+            | GroupedIntFormat::Q4K
+            | GroupedIntFormat::Q5K
+            | GroupedIntFormat::Q6K
+            | GroupedIntFormat::Iq4Nl
+            | GroupedIntFormat::Iq4Xs
+    )
+}
+
 /// Top-scoring expert selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RoutePlan {
     pub experts: usize,
     pub active: usize,
     pub normalize: bool,
+}
+
+impl RoutePlan {
+    /// Whether `route_and_compact` accepts `rows` tokens with `scratch_elements` of F32 scratch.
+    #[must_use]
+    pub const fn compact_eligible(&self, rows: usize, scratch_elements: usize) -> bool {
+        if rows < GROUPED_MIN_TOKENS
+            || rows > GROUPED_MAX_TOKENS
+            || self.experts == 0
+            || self.experts > ROUTE_TOPK_MAX_EXPERTS
+            || self.active == 0
+            || self.active > ROUTE_TOPK_MAX_ACTIVE
+            || scratch_elements < GROUPED_META_ELEMENTS
+        {
+            return false;
+        }
+        let Some(pairs) = rows.checked_mul(self.active) else {
+            return false;
+        };
+        let max_pairs = if GROUPED_MAX_PAIRS < GROUPED_MAX_UNIQUE {
+            GROUPED_MAX_PAIRS
+        } else {
+            GROUPED_MAX_UNIQUE
+        };
+        pairs <= max_pairs && !moe_sorts_routes(pairs, self.experts)
+    }
+}
+
+/// Geometry of a prompt-width sorted route table when a batch's shape tiles cleanly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SortedRouteGeometry {
+    pub tile: RouteTile,
+    pub pairs: usize,
+    pub max_tiles: usize,
+    pub meta_len: usize,
 }
 
 /// Projection of `active` routed experts, each `[rows, input]`.
@@ -193,6 +305,119 @@ impl RouteTile {
 }
 
 impl ExpertPlan {
+    /// Whether `tokens` routed tokens reach the sorted prompt-width `MoE` kernels rather than the
+    /// decode per-output or compacted grouped kernels.
+    #[must_use]
+    pub const fn sorts_routes(&self, tokens: usize) -> bool {
+        match tokens.checked_mul(self.active) {
+            Some(pairs) => moe_sorts_routes(pairs, self.experts),
+            None => false,
+        }
+    }
+
+    /// Sorted route table geometry for a prompt-width batch of `tokens` tokens, or `None` when
+    /// the shape does not tile into the prompt-width NVFP4 `MoE` kernels.
+    #[must_use]
+    pub fn sorted_route_geometry(&self, tokens: usize) -> Option<SortedRouteGeometry> {
+        let pairs = tokens.checked_mul(self.active)?;
+        if pairs == 0
+            || self.rows == 0
+            || self.input == 0
+            || self.experts == 0
+            || self.experts > PROMPT_MAX_EXPERTS
+            || !self.rows.is_multiple_of(PROMPT_TILE_ROWS)
+            || !self.input.is_multiple_of(PROMPT_TILE_K)
+        {
+            return None;
+        }
+        let narrow_shape =
+            self.rows.is_multiple_of(PROMPT_NARROW_K) && self.input.is_multiple_of(PROMPT_NARROW_K);
+        let narrow = self.sorted_route_tiles(pairs, RouteTile::Narrow)?;
+        let wide = self.sorted_route_tiles(pairs, RouteTile::Wide)?;
+        let tile = if narrow_shape && narrow < wide.checked_mul(PROMPT_NARROW_TILE_RATE)? {
+            RouteTile::Narrow
+        } else {
+            RouteTile::Wide
+        };
+        let max_tiles = self.sorted_route_tiles(pairs, tile)?;
+        if pairs > PROMPT_MAX_SORTED || max_tiles > PROMPT_MAX_SORTED {
+            return None;
+        }
+        let meta_len = self.sorted_routes_elements_in(tokens, tile)?;
+        i32::try_from(meta_len).ok()?;
+        Some(SortedRouteGeometry {
+            tile,
+            pairs,
+            max_tiles,
+            meta_len,
+        })
+    }
+
+    /// Whether prompt-width NVFP4 `experts_swiglu` / `experts_down_combine` fits `tokens` tokens
+    /// into `scratch_elements` of F32 scratch (pure shape + load-time scratch capacity check).
+    #[must_use]
+    pub fn prompt_nvfp4_eligible(&self, tokens: usize, scratch_elements: usize) -> bool {
+        self.sorts_routes(tokens)
+            && self
+                .sorted_route_geometry(tokens)
+                .is_some_and(|table| scratch_elements >= table.meta_len)
+    }
+
+    /// Whether decode-width NVFP4 `experts_swiglu` takes the compacted grouped path (vs standard)
+    /// for `tokens` tokens and `scratch_elements` of F32 scratch.
+    #[must_use]
+    pub const fn grouped_swiglu_eligible(&self, tokens: usize, scratch_elements: usize) -> bool {
+        if scratch_elements < GROUPED_META_ELEMENTS
+            || tokens < GROUPED_MIN_TOKENS
+            || tokens > GROUPED_MAX_TOKENS
+            || !self.rows.is_multiple_of(GROUPED_ROW_TILE)
+            || !self.input.is_multiple_of(GROUPED_K_STEP)
+        {
+            return false;
+        }
+        let Some(pairs) = tokens.checked_mul(self.active) else {
+            return false;
+        };
+        let max_pairs = if GROUPED_MAX_PAIRS < GROUPED_MAX_UNIQUE {
+            GROUPED_MAX_PAIRS
+        } else {
+            GROUPED_MAX_UNIQUE
+        };
+        pairs <= max_pairs
+    }
+
+    /// Whether decode-width NVFP4 `experts_down_combine` takes the compacted grouped path for
+    /// `tokens` tokens and `scratch_elements` of F32 scratch.
+    #[must_use]
+    pub const fn grouped_down_combine_eligible(
+        &self,
+        tokens: usize,
+        scratch_elements: usize,
+    ) -> bool {
+        if tokens < GROUPED_MIN_TOKENS
+            || tokens > GROUPED_MAX_TOKENS
+            || !self.rows.is_multiple_of(GROUPED_DOWN_ROW_TILE)
+            || !self.input.is_multiple_of(GROUPED_K_STEP)
+        {
+            return false;
+        }
+        let Some(pairs) = tokens.checked_mul(self.active) else {
+            return false;
+        };
+        let Some(staged) = pairs.checked_mul(self.rows) else {
+            return false;
+        };
+        let Some(needed) = staged.checked_add(GROUPED_META_ELEMENTS) else {
+            return false;
+        };
+        let max_pairs = if GROUPED_MAX_PAIRS < GROUPED_MAX_UNIQUE {
+            GROUPED_MAX_PAIRS
+        } else {
+            GROUPED_MAX_UNIQUE
+        };
+        scratch_elements >= needed && pairs <= max_pairs
+    }
+
     /// Upper bound on the tiles of a sorted route table for `pairs` routed pairs: every expert's
     /// pairs padded to whole `tile`s. `None` on overflow.
     #[must_use]

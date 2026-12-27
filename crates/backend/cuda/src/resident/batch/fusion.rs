@@ -4,6 +4,7 @@ use crate::constants::AUX_KERNEL_TILE;
 use crate::constants::METADATA_FIELDS;
 use crate::device::device_error as error;
 use crate::kernel_source::runtime::Allocation;
+use crate::resident::arena::operand_elements;
 #[cfg(test)]
 use crate::resident::fusion_batch::{CAPTURES, DISABLED};
 use crate::resident::fusion_batch::{
@@ -86,7 +87,14 @@ pub(in crate::resident) fn record(
         return Ok(false);
     }
     let slot = arena.slot(output_id).map_err(error)?;
-    if arena.get(output_id).map_err(error)?.len() != rows * workspace.hidden {
+    if operand_elements(
+        &builder.graph.tensors,
+        false,
+        arena.single_row(),
+        output_id,
+        rows,
+    ) != Some(rows * workspace.hidden)
+    {
         return Ok(false);
     }
     if metadata.len() < rows || builder.lane_fusion.len() < rows {
@@ -187,7 +195,14 @@ fn record_wide(
     let hidden = workspace.hidden;
     let columns = workspace.columns;
     let slot = arena.slot(node.outputs[0]).map_err(error)?;
-    if arena.get(node.outputs[0]).map_err(error)?.len() != lanes * hidden {
+    if operand_elements(
+        &builder.graph.tensors,
+        false,
+        arena.single_row(),
+        node.outputs[0],
+        lanes,
+    ) != Some(lanes * hidden)
+    {
         return Ok(false);
     }
     let Some(external) = builder.lane_external_owner else {

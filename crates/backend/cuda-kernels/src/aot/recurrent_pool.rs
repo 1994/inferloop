@@ -4,8 +4,8 @@ use super::core_module::{idx, record_3d, u32_of};
 use super::recurrent::{recurrent_function, require_min, state_arg};
 use super::runtime::Argument;
 use super::stream_residual::{
-    gdn_delta_verify_lanes, gdn_delta_verify_lanes_bf16, gdn_delta_verify_replay,
-    gdn_delta_verify_replay_bf16, gdn_replay_flush,
+    available as stream_residual_available, gdn_delta_verify_lanes, gdn_delta_verify_lanes_bf16,
+    gdn_delta_verify_replay, gdn_delta_verify_replay_bf16, gdn_replay_flush,
 };
 use crate::contract::buffer::{Bf16, Buffer, FloatBuffer, Width};
 use crate::contract::kernels::{
@@ -129,6 +129,10 @@ impl FatbinRecurrentPool {
 }
 
 impl RecurrentPool for FatbinRecurrentPool {
+    fn supports_delta_verify_staged(&self) -> bool {
+        stream_residual_available(self.ordinal)
+    }
+
     fn conv_verify_fused(
         &self,
         recording: &Recording<'_>,

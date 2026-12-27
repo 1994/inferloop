@@ -94,6 +94,10 @@ impl Moe for FatbinMoe {
         )
     }
 
+    fn supports_packed_moe(&self) -> bool {
+        packed::available(self.ordinal)
+    }
+
     fn route_and_compact(
         &self,
         recording: &Recording<'_>,

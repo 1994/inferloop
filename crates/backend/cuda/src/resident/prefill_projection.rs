@@ -32,7 +32,7 @@ use infer_cuda_kernels::contract::{
     Bf16, Buffer, DenseKernel, DenseRowsPlan, Kernels, PromptPlan, Recording, RowsKernel, RowsPlan,
     SplitGemmPlan,
 };
-use infer_ir::TensorNode;
+use infer_ir::{TensorNode, TensorSpec};
 pub(super) use norm::record as record_fused_norm;
 #[cfg(test)]
 use std::cell::Cell;
@@ -41,7 +41,7 @@ use std::collections::BTreeMap;
 use std::mem::DropGuard;
 
 use super::ActivationDtype;
-use super::arena::SlotMemory;
+use super::arena::{SlotMemory, operand_elements};
 use super::nvfp4_gemm;
 use super::nvfp4_gemm::{MlpExtents, MlpScales};
 use crate::strategy::projection::{narrow_dense_layout, vendor_dense};
@@ -92,7 +92,7 @@ impl MlpPlan {
         let Some(plan) = self.multi_linear.get(&index).copied() else {
             return Ok(None);
         };
-        if arena.activation_bf16(plan.input()).is_ok() {
+        if arena.tensor_dtype(plan.input()) == Some(ActivationDtype::Bf16) {
             return Ok(None);
         }
         match plan {
@@ -921,6 +921,7 @@ fn pairable(first: &TensorNode, second: &TensorNode) -> bool {
 
 /// The input and output slots of a pair whose extents match, all distinct.
 fn pair_slots(
+    tensors: &[TensorSpec],
     first: &TensorNode,
     second: &TensorNode,
     arena: &super::ActivationArena,
@@ -930,15 +931,19 @@ fn pair_slots(
     let expected = rows
         .checked_mul(width)
         .ok_or_else(|| error("paired projection extent overflow"))?;
-    let input_slot = arena.slot(first.inputs[0]).map_err(error)?;
-    let input_elements = arena.buffer(input_slot).map_err(error)?.len();
+    let single = arena.single_row();
+    let Some(input_elements) = operand_elements(tensors, false, single, first.inputs[0], width)
+    else {
+        return Ok(None);
+    };
     if input_elements.checked_div(width) != Some(columns)
         || !input_elements.is_multiple_of(width)
-        || arena.get(first.outputs[0]).map_err(error)?.len() != expected
-        || arena.get(second.outputs[0]).map_err(error)?.len() != expected
+        || operand_elements(tensors, false, single, first.outputs[0], width) != Some(expected)
+        || operand_elements(tensors, false, single, second.outputs[0], width) != Some(expected)
     {
         return Ok(None);
     }
+    let input_slot = arena.slot(first.inputs[0]).map_err(error)?;
     let slot_b = arena.slot(first.outputs[0]).map_err(error)?;
     let slot_a = arena.slot(second.outputs[0]).map_err(error)?;
     if slot_b == slot_a || slot_b == input_slot || slot_a == input_slot {
@@ -1013,6 +1018,7 @@ fn record_prompt_dense(
 /// Dense weight/layout checks keep sparse, vendor and narrow-layout projections on their own paths.
 pub(super) fn record_pair(
     scope: &Recording<'_>,
+    tensors: &[TensorSpec],
     first: &TensorNode,
     second: &TensorNode,
     arena: &super::ActivationArena,
@@ -1021,7 +1027,7 @@ pub(super) fn record_pair(
     if !pairable(first, second) || !weights.expert_banks.is_empty() {
         return Ok(false);
     }
-    if arena.activation_bf16(first.inputs[0]).is_ok() {
+    if arena.tensor_dtype(first.inputs[0]) == Some(ActivationDtype::Bf16) {
         return Ok(false);
     }
     let (Some(weight_b), Some(weight_a)) = (
@@ -1045,7 +1051,7 @@ pub(super) fn record_pair(
         return Ok(false);
     }
     let Some((input_slot, slot_b, slot_a)) =
-        pair_slots(first, second, arena, width, (rows, columns))?
+        pair_slots(tensors, first, second, arena, width, (rows, columns))?
     else {
         return Ok(false);
     };
@@ -1158,6 +1164,7 @@ fn records_precise_sparse(
 /// Record a graph-identified small dense projection on the qualified narrow prompt rung.
 pub(super) fn record_narrow(
     scope: &Recording<'_>,
+    tensors: &[TensorSpec],
     node: &TensorNode,
     arena: &super::ActivationArena,
     (weights, profile): (&ProgramWeights, &DeviceProfile),
@@ -1173,7 +1180,7 @@ pub(super) fn record_narrow(
     if rows == 0 || columns == 0 || !weights.expert_banks.is_empty() {
         return Ok(false);
     }
-    if arena.activation_bf16(node.inputs[0]).is_ok() {
+    if arena.tensor_dtype(node.inputs[0]) == Some(ActivationDtype::Bf16) {
         return Ok(false);
     }
     let width = arena.lanes();
@@ -1187,14 +1194,15 @@ pub(super) fn record_narrow(
     if input_slot == output_slot {
         return Ok(false);
     }
-    let Some(expected) = width.checked_mul(rows) else {
-        return Err(error("control projection extent overflow"));
-    };
-    if arena.get(node.inputs[0]).map_err(error)?.len()
-        != width
-            .checked_mul(columns)
-            .ok_or_else(|| error("control input extent overflow"))?
-        || arena.get(node.outputs[0]).map_err(error)?.len() != expected
+    let expected = width
+        .checked_mul(rows)
+        .ok_or_else(|| error("control projection extent overflow"))?;
+    let expected_input = width
+        .checked_mul(columns)
+        .ok_or_else(|| error("control input extent overflow"))?;
+    let single = arena.single_row();
+    if operand_elements(tensors, false, single, node.inputs[0], width) != Some(expected_input)
+        || operand_elements(tensors, false, single, node.outputs[0], width) != Some(expected)
     {
         return Ok(false);
     }

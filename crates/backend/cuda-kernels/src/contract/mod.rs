@@ -76,14 +76,16 @@ pub use kernels::{
     TreeDeltaPlan, TreeDeltaVerify, WeightRef,
 };
 pub use plan::{
-    BinaryOp, ConvKernel, DeltaKernel, DeltaStepPlan, DenseKernel, DenseRowsPlan, DownPlan,
-    EmbeddingBatchPlan, EmbeddingPlan, ExpertPlan, FUSED_THREE_OUTPUTS, FUSED_TWO_OUTPUTS,
-    Fp4InputLayout, Fp4QuantKind, Fp4QuantPlan, Fp4ScalePlan, Fp8QuantKind, Fp8QuantPlan,
-    FusionNormPlan, FusionShape, GemmLoop, GemmPlan, GreedyPlan, LastRowsKind, LastRowsPlan,
-    LinearRowsPlan, MediaFeatureRowsPlan, NARROW_GRANULE, NORM_ROPE_MAX_HEAD_DIM, NormLayout,
-    NormPlan, NormRopePlan, PoolConvPlan, PoolDeltaPlan, PoolGemvPlan, PromptPlan, QuantNormPlan,
+    BinaryOp, ConvKernel, DENSE_GEMV_VECTOR, DENSE_MMA_K_STEP, DeltaKernel, DeltaStepPlan,
+    DenseKernel, DenseRowsPlan, DownPlan, EmbeddingBatchPlan, EmbeddingPlan, ExpertPlan,
+    FUSED_THREE_OUTPUTS, FUSED_TWO_OUTPUTS, Fp4InputLayout, Fp4QuantKind, Fp4QuantPlan,
+    Fp4ScalePlan, Fp8QuantKind, Fp8QuantPlan, FusionNormPlan, FusionShape, GROUPED_META_ELEMENTS,
+    GemmLoop, GemmPlan, GreedyPlan, LastRowsKind, LastRowsPlan, LinearRowsPlan,
+    MediaFeatureRowsPlan, NARROW_GRANULE, NORM_ROPE_MAX_HEAD_DIM, NormLayout, NormPlan,
+    NormRopePlan, PoolConvPlan, PoolDeltaPlan, PoolGemvPlan, PromptPlan, QuantNormPlan,
     RaggedConvPlan, RaggedDeltaPlan, RecurrentShape, RopeMode, RopePlan, RoutePlan, RouteTile,
-    RowNormPlan, RowsKernel, RowsPlan, SamplePlan, SplitGemmPlan, SplitPlan, THREE_ROWS, UnaryOp,
+    RowNormPlan, RowsKernel, RowsPlan, SamplePlan, SortedRouteGeometry, SplitGemmPlan, SplitPlan,
+    THREE_ROWS, UnaryOp, hc_up_gate_columns_supported, moe_raw_fused_format, moe_sorts_routes,
 };
 pub use ple::{
     DilatedConvPlan, MAX_PLE_CONV_HISTORY, PLE_CHANNEL_WORD, PLE_CONV_ROWS, PleGatherFormat,
@@ -92,8 +94,9 @@ pub use ple::{
 pub use recording::{Foreign, ForeignTrace, Recording};
 pub use stream_residual::{
     QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM, QSA_MAX_SPLITS, QSA_MAX_TOP_BLOCKS, QSA_RAW_RING_SLOTS,
-    ScatterNormBuffers, SparseAttentionBuffers, SparseAttentionPlan, SparseQsaScratch,
-    StreamResidualOps, StreamShape, qsa_partial_rows, qsa_splits,
+    STREAM_VEC4, ScatterNormBuffers, SparseAttentionBuffers, SparseAttentionPlan, SparseQsaScratch,
+    StreamResidualOps, StreamShape, conv_verify_staged_supported, delta_verify_staged_supported,
+    qsa_partial_rows, qsa_splits, scatter_norm_width_supported,
 };
 pub use target::Arch;
 pub use vision::{Gelu, Pack, PositionTaps, Vision, VisionDense, VisionNorm, VisionRope};

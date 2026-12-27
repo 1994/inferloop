@@ -6,7 +6,9 @@ use super::core_module::{
 use super::driver::Function;
 use super::ple::BOUNDARY_META_LEN;
 use super::runtime::{Argument, Device};
-use super::stream_residual::{gdn_conv_verify_lanes, gdn_conv_verify_lanes_bf16};
+use super::stream_residual::{
+    available as stream_residual_available, gdn_conv_verify_lanes, gdn_conv_verify_lanes_bf16,
+};
 use crate::contract::buffer::{Bf16, Buffer, FloatBuffer, Width};
 use crate::contract::kernels::{
     CONV_HISTORY, ChunkBf16Buffers, ChunkBuffers, ConvBf16Buffers, ConvBuffers, DeltaBf16Buffers,
@@ -637,6 +639,10 @@ impl Recurrent for FatbinRecurrent {
                 buffers,
             ),
         }
+    }
+
+    fn supports_conv_verify_staged(&self) -> bool {
+        stream_residual_available(self.ordinal)
     }
 
     fn conv_verify_staged(

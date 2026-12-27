@@ -4,6 +4,7 @@
 //! tile GEMVs launch each alone, and the small ones run far below bandwidth; the `dense-gemv`
 //! kernel reads every BF16 or byte-coded weight of the run in one launch. Models place such
 //! projections next to each other in their graphs.
+use super::arena::{operand_elements, tensor_elements};
 use super::capture::{Capture, CaptureMode};
 #[cfg(test)]
 use super::small_gemm;
@@ -11,18 +12,19 @@ use crate::buffers::buffer;
 use crate::constants::FP8_BLOCK_COLUMNS;
 use crate::device::device_error as error;
 use crate::mlp::ProjectionWeight;
+use crate::resident::weights::activation::ActivationDtype;
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{
     Bf16, Buffer, DenseBf16Out, DenseBf16Segment, DenseSegment, GroupedIntWeight, InputNorm,
     MAX_DENSE_SEGMENT_ROWS, MAX_DENSE_SEGMENTS, SegmentBf16Input, SegmentInput, SegmentWeight,
 };
-use infer_ir::{DataflowGraph, FusedRun};
+use infer_ir::{DataflowGraph, FusedRun, TensorSpec};
 use std::collections::BTreeSet;
 
 /// Rows from which a lone BF16 projection takes the shared-input kernel rather than the tile GEMV:
 /// on RTX 5090 over 2304 columns, 384 rows took 2.4 us against 3.4 us, 1024 rows 4.0 against 4.8
 /// and 2304x3072 9.3 against 10.2, while 24 to 128 rows tied or lost.
-const MIN_BF16_ALONE_ROWS: usize = 256;
+pub(in crate::resident) const MIN_BF16_ALONE_ROWS: usize = 256;
 
 impl Capture<'_> {
     /// Whether this capture records shared-input single-row runs: one flat row per slot.
@@ -48,17 +50,22 @@ impl Capture<'_> {
     /// at the first unsupported projection.
     fn segment_members(
         &self,
+        tensors: &[TensorSpec],
         outputs: &[TensorId],
         weights: &[TensorId],
         rows: usize,
         columns: usize,
     ) -> Vec<(TensorId, SegmentWeight<'_>)> {
+        let single = self.arena.single_row();
         outputs
             .iter()
             .zip(weights)
             .take(MAX_DENSE_SEGMENTS)
             .map_while(|(output, weight_id)| {
-                let total_outputs = self.arena.activation(*output).ok()?.len();
+                if self.arena.tensor_dtype(*output) != Some(ActivationDtype::F32) {
+                    return None;
+                }
+                let total_outputs = operand_elements(tensors, false, single, *output, rows)?;
                 if !total_outputs.is_multiple_of(rows) {
                     return None;
                 }
@@ -162,8 +169,13 @@ impl Capture<'_> {
             }
             _ => return Ok(0),
         };
-        if let Ok(input) = self.arena.activation_bf16(run.input) {
-            return self.record_dense_group_bf16(input, run.input, &run.outputs, &run.weights);
+        if self.arena.tensor_dtype(run.input) == Some(ActivationDtype::Bf16) {
+            return self.record_dense_group_bf16(
+                &graph.tensors,
+                run.input,
+                &run.outputs,
+                &run.weights,
+            );
         }
         let single = self.single_row_runs_enabled();
         let multi = self.multi_row_runs_enabled();
@@ -171,12 +183,21 @@ impl Capture<'_> {
             return Ok(0);
         }
         let rows = self.arena.lanes();
-        let x = self.arena.activation(run.input).map_err(error)?;
-        if !x.len().is_multiple_of(rows) {
+        let Some(input_len) = operand_elements(
+            &graph.tensors,
+            false,
+            self.arena.single_row(),
+            run.input,
+            rows,
+        ) else {
+            return Ok(0);
+        };
+        if !input_len.is_multiple_of(rows) {
             return Ok(0);
         }
-        let columns = x.len() / rows;
-        let members = self.segment_members(&run.outputs, &run.weights, rows, columns);
+        let columns = input_len / rows;
+        let members =
+            self.segment_members(&graph.tensors, &run.outputs, &run.weights, rows, columns);
         if members.is_empty() {
             return Ok(0);
         }
@@ -190,15 +211,15 @@ impl Capture<'_> {
                         | SegmentWeight::Fp8Channel { .. },
                     ),
                 ] => true,
-                [(output, SegmentWeight::Bf16(_))] => {
-                    self.arena.activation(*output).map_err(error)?.len() >= MIN_BF16_ALONE_ROWS
-                }
+                [(output, SegmentWeight::Bf16(_))] => tensor_elements(&graph.tensors, *output)
+                    .is_some_and(|len| len >= MIN_BF16_ALONE_ROWS),
                 _ => false,
             };
             if members.len() < 2 && !alone {
                 return Ok(0);
             }
         }
+        let x = self.arena.activation(run.input).map_err(error)?;
         let recorded = self.record_members(SegmentInput::raw(x), rows, &[run.input], &members)?;
         Ok(if recorded { members.len() } else { 0 })
     }
@@ -220,6 +241,12 @@ impl Capture<'_> {
         if !self.single_row_runs_enabled() || self.weights.constants.contains_key(&run.input) {
             return Ok(0);
         }
+        let Some(input_len) = tensor_elements(&graph.tensors, run.input) else {
+            return Ok(0);
+        };
+        if run.head_dim != input_len {
+            return Ok(0);
+        }
         let input_norm = InputNorm {
             epsilon: run.epsilon,
             scale: (self.input_buffer(run.norm_weight)?, run.offset),
@@ -230,14 +257,12 @@ impl Capture<'_> {
                 lifetime.tensor == run.intermediate && lifetime.last_node <= index + count
             })
         };
-        if let Ok(first) = self.arena.activation_bf16(run.input) {
-            if run.head_dim != first.len() {
-                return Ok(0);
-            }
-            let members = self.bf16_segment_members(&run.outputs, &run.weights, 1);
+        if self.arena.tensor_dtype(run.input) == Some(ActivationDtype::Bf16) {
+            let members = self.bf16_segment_members(&graph.tensors, &run.outputs, &run.weights, 1);
             if members.is_empty() || !only_readers(members.len()) {
                 return Ok(0);
             }
+            let first = self.arena.activation_bf16(run.input).map_err(error)?;
             let x = SegmentBf16Input {
                 first,
                 norm: Some(input_norm),
@@ -245,19 +270,14 @@ impl Capture<'_> {
             let recorded = self.record_bf16_members(x, 1, &[run.input], &members)?;
             return Ok(if recorded { 1 + members.len() } else { 0 });
         }
-        let first = self.arena.activation(run.input).map_err(error)?;
-        if run.head_dim != first.len() {
+        let Some(columns) = tensor_elements(&graph.tensors, run.intermediate) else {
             return Ok(0);
-        }
-        let columns = self
-            .arena
-            .activation(run.intermediate)
-            .map_err(error)?
-            .len();
-        let members = self.segment_members(&run.outputs, &run.weights, 1, columns);
+        };
+        let members = self.segment_members(&graph.tensors, &run.outputs, &run.weights, 1, columns);
         if members.is_empty() || !only_readers(members.len()) {
             return Ok(0);
         }
+        let first = self.arena.activation(run.input).map_err(error)?;
         let x = SegmentInput {
             first,
             norm: Some(input_norm),
@@ -268,18 +288,19 @@ impl Capture<'_> {
 
     fn bf16_segment_members(
         &self,
+        tensors: &[TensorSpec],
         outputs: &[TensorId],
         weights: &[TensorId],
         rows: usize,
     ) -> Vec<(TensorId, Buffer<'_, Bf16>)> {
+        let single = self.arena.single_row();
         outputs
             .iter()
             .zip(weights)
             .take(MAX_DENSE_SEGMENTS)
             .map_while(|(output, weight_id)| {
-                let slot = self.arena.slot(*output).ok()?;
-                let mem = self.arena.memory(slot).ok()?;
-                if !mem.len().is_multiple_of(rows) {
+                let total_outputs = operand_elements(tensors, false, single, *output, rows)?;
+                if !total_outputs.is_multiple_of(rows) {
                     return None;
                 }
                 let dense = self.weights.projections.get(weight_id)?.dense()?;
@@ -334,7 +355,7 @@ impl Capture<'_> {
 
     fn record_dense_group_bf16(
         &self,
-        x: Buffer<'_, Bf16>,
+        tensors: &[TensorSpec],
         input_id: TensorId,
         outputs: &[TensorId],
         weights: &[TensorId],
@@ -345,20 +366,25 @@ impl Capture<'_> {
             return Ok(0);
         }
         let rows = self.arena.lanes();
-        if !x.len().is_multiple_of(rows) {
+        let Some(input_len) =
+            operand_elements(tensors, false, self.arena.single_row(), input_id, rows)
+        else {
+            return Ok(0);
+        };
+        if !input_len.is_multiple_of(rows) {
             return Ok(0);
         }
-        let members = self.bf16_segment_members(outputs, weights, rows);
+        let members = self.bf16_segment_members(tensors, outputs, weights, rows);
         if members.is_empty() {
             return Ok(0);
         }
-        if single && members.len() < 2 {
-            let first_slot = self.arena.slot(members[0].0).map_err(error)?;
-            let first_len = self.arena.memory(first_slot).map_err(error)?.len();
-            if first_len < MIN_BF16_ALONE_ROWS {
-                return Ok(0);
-            }
+        if single
+            && members.len() < 2
+            && tensor_elements(tensors, members[0].0).is_none_or(|len| len < MIN_BF16_ALONE_ROWS)
+        {
+            return Ok(0);
         }
+        let x = self.arena.activation_bf16(input_id).map_err(error)?;
         let recorded =
             self.record_bf16_members(SegmentBf16Input::raw(x), rows, &[input_id], &members)?;
         Ok(if recorded { members.len() } else { 0 })

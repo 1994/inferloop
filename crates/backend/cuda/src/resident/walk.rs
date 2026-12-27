@@ -200,7 +200,10 @@ impl<'a> GraphWalk<'a> {
         nvfp4: &mut nvfp4_gemm::Workspace,
     ) -> Result<bool> {
         let nodes = &self.graph.nodes;
-        let Some(fused) = self.mlp.fused_norm((index, nodes), arena, weights, nvfp4)? else {
+        let Some(fused) = self
+            .mlp
+            .fused_norm((index, self.graph), arena, weights, nvfp4)?
+        else {
             return Ok(false);
         };
         record_fused_norm(scope, fused, weights, nvfp4)?;
@@ -256,6 +259,15 @@ impl<'a> GraphWalk<'a> {
 /// Whether `node` writes the graph's logits.
 pub(super) fn writes_logits(graph: &DataflowGraph, node: &TensorNode) -> bool {
     node.outputs.iter().any(|id| Some(*id) == graph.logits)
+}
+
+/// Build a [`QuantPairPlan`] from pure graph/model facts without touching device weights.
+pub(super) fn quant_plan_from_contracts(
+    graph: &DataflowGraph,
+    constant: impl Fn(TensorId) -> bool,
+    contract: impl Fn(TensorId) -> Option<nvfp4_gemm::QuantKind>,
+) -> QuantPairPlan {
+    QuantPairPlan::from_contracts(graph, constant, contract)
 }
 
 impl Capture<'_> {

@@ -239,6 +239,7 @@ impl PromptNodes<'_> {
         let profile = self.device.profile().map_err(error)?;
         Ok(prefill_projection::record_pair(
             scope,
+            &self.graph.tensors,
             node,
             paired,
             self.arena,
@@ -257,7 +258,13 @@ impl PromptNodes<'_> {
             return Ok(false);
         }
         let profile = self.device.profile().map_err(error)?;
-        prefill_projection::record_narrow(scope, node, self.arena, (self.weights, profile))
+        prefill_projection::record_narrow(
+            scope,
+            &self.graph.tensors,
+            node,
+            self.arena,
+            (self.weights, profile),
+        )
     }
 
     fn record_logits(&mut self, scope: &Recording<'_>, node: &TensorNode) -> Result<bool> {

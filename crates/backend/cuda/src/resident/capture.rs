@@ -7,7 +7,7 @@ pub(in crate::resident) mod sparse_attention;
 pub(in crate::resident) mod state;
 mod stream_residual;
 
-use super::arena::SlotMemory;
+use super::arena::{SlotMemory, operand_elements};
 use super::attention_decode;
 use super::narrow_kv;
 use super::norm_lowering::layout;
@@ -461,18 +461,27 @@ impl Capture<'_> {
         else {
             return Ok(0);
         };
-        if self.arena.activation_bf16(output).is_ok() {
-            // Constants are kept in F32, so a product with one stays on its own kernel.
-            let constant = |id| self.weights.constants.contains_key(id);
-            if constant(&gate) || constant(&value) {
-                return Ok(0);
-            }
+        let rows = self.arena.lanes();
+        let single = self.arena.single_row();
+        let is_const = |id| self.weights.constants.contains_key(&id);
+        let bf16 = self.arena.tensor_dtype(output) == Some(ActivationDtype::Bf16);
+        if bf16 && (is_const(gate) || is_const(value)) {
+            return Ok(0);
+        }
+        let (Some(out_len), Some(gate_len), Some(up_len)) = (
+            operand_elements(&graph.tensors, false, single, output, rows),
+            operand_elements(&graph.tensors, is_const(gate), single, gate, rows),
+            operand_elements(&graph.tensors, is_const(value), single, value, rows),
+        ) else {
+            return Ok(0);
+        };
+        if out_len != gate_len || out_len != up_len {
+            return Ok(0);
+        }
+        if bf16 {
             let out = self.arena.activation_bf16(output).map_err(error)?;
             let gate = self.input_buffer_bf16(gate)?;
             let up = self.input_buffer_bf16(value)?;
-            if out.len() != gate.len() || out.len() != up.len() {
-                return Ok(0);
-            }
             self.weights
                 .kernels
                 .mlp
@@ -483,9 +492,6 @@ impl Capture<'_> {
         let out = self.arena.activation(output).map_err(error)?;
         let gate = self.input_buffer(gate)?;
         let up = self.input_buffer(value)?;
-        if out.len() != gate.len() || out.len() != up.len() {
-            return Ok(0);
-        }
         self.weights
             .kernels
             .mlp
