@@ -18,7 +18,7 @@ use crate::resident::fusion_batch;
 use crate::resident::lowered::facts::{ModelFacts, PreparedFacts};
 #[cfg(test)]
 use crate::resident::lowered::parity::{
-    CaptureTracker, classify_prefill_attention_actual, is_active as parity_active,
+    CaptureTracker, is_active as parity_active, take_prefill_attention_actual,
 };
 #[cfg(test)]
 use crate::resident::lowered::{
@@ -406,7 +406,7 @@ impl BatchBuilder<'_> {
             bool,
             Option<&prefill_demand::StateDemand>,
         ),
-    ) -> Result<Option<(CaptureTracker, PreparedFacts)>> {
+    ) -> Result<Option<CaptureTracker>> {
         if !parity_active() {
             return Ok(None);
         }
@@ -456,7 +456,7 @@ impl BatchBuilder<'_> {
         };
         let mut tracker = CaptureTracker::start("prompt", self.graph, &model, &prepared, &mode);
         tracker.mark_mlp_absorbed(&walk.mlp);
-        Ok(Some((tracker, prepared)))
+        Ok(Some(tracker))
     }
 
     fn try_prompt_fused_run(
@@ -466,7 +466,7 @@ impl BatchBuilder<'_> {
         arena: &mut ActivationArena,
         metadata_batch: &Allocation<i32>,
         index: usize,
-        #[cfg(test)] parity: &mut Option<(CaptureTracker, PreparedFacts)>,
+        #[cfg(test)] parity: &mut Option<CaptureTracker>,
     ) -> Result<bool> {
         let graph = self.graph;
         let covered = self
@@ -482,7 +482,7 @@ impl BatchBuilder<'_> {
             return Ok(false);
         };
         #[cfg(test)]
-        if let Some((tracker, _)) = parity.as_mut() {
+        if let Some(tracker) = parity.as_mut() {
             tracker.set_fused_run(index, kind, covered);
         }
         let _ = kind;
@@ -509,7 +509,7 @@ impl BatchBuilder<'_> {
             &mut recurrent_prefill::Workspace,
             &mut Option<fusion_batch::Workspace>,
         ),
-        #[cfg(test)] parity: &mut Option<(CaptureTracker, PreparedFacts)>,
+        #[cfg(test)] parity: &mut Option<CaptureTracker>,
     ) -> Result<()> {
         let specialized = PromptNodes {
             device: self.device,
@@ -521,7 +521,7 @@ impl BatchBuilder<'_> {
             delegated: self.delegated.as_deref_mut(),
             params,
             #[cfg(test)]
-            tracker: parity.as_mut().map(|(tracker, _)| tracker),
+            tracker: parity.as_mut(),
         }
         .record(scope, walk, index, node)?;
         if specialized {
@@ -638,7 +638,7 @@ impl BatchBuilder<'_> {
         });
         #[cfg(test)]
         if result.is_ok()
-            && let Some((tracker, _)) = parity
+            && let Some(tracker) = parity
         {
             tracker.finish(graph);
         }
@@ -832,7 +832,7 @@ impl BatchBuilder<'_> {
             &mut Option<fusion_batch::Workspace>,
         ),
         #[cfg(test)] index: usize,
-        #[cfg(test)] parity: &mut Option<(CaptureTracker, PreparedFacts)>,
+        #[cfg(test)] parity: &mut Option<CaptureTracker>,
     ) -> Result<()> {
         let (metadata, metadata_batch, prefill_info, prefill_rotary) = metadata;
         let (partials, recurrent, fusion) = workspaces;
@@ -840,7 +840,7 @@ impl BatchBuilder<'_> {
             || self.record_prompt_media_feature(scope, node, arena, metadata_batch)?
         {
             #[cfg(test)]
-            if let Some((tracker, _)) = parity.as_mut() {
+            if let Some(tracker) = parity.as_mut() {
                 tracker.set(index, NodePlan::Batched);
             }
             return Ok(());
@@ -857,7 +857,7 @@ impl BatchBuilder<'_> {
             )?
         {
             #[cfg(test)]
-            if let Some((tracker, _)) = parity.as_mut() {
+            if let Some(tracker) = parity.as_mut() {
                 let wide = fusion_batch::uses_wide_path(
                     arena.lanes(),
                     [workspace.hidden, workspace.columns],
@@ -878,7 +878,7 @@ impl BatchBuilder<'_> {
             && lowered.1 != RecurrentLowering::Rows
         {
             #[cfg(test)]
-            if let Some((tracker, _)) = parity.as_mut() {
+            if let Some(tracker) = parity.as_mut() {
                 let plan = match lowered.1 {
                     RecurrentLowering::Chunked { block, wy } => {
                         RecurrentPlan::DeltaChunked { block, wy }
@@ -897,23 +897,29 @@ impl BatchBuilder<'_> {
                 lowered,
             );
         }
+        #[cfg(test)]
+        let _ = take_prefill_attention_actual();
         if self.record_prompt_dynamic(scope, node, arena, prefill_info, prefill_rotary)? {
             #[cfg(test)]
-            if let Some((tracker, prepared)) = parity.as_mut() {
+            if let Some(tracker) = parity.as_mut() {
                 let plan = match node.op {
-                    TensorOp::ShortConv { .. } => NodePlan::Recurrent(RecurrentPlan::ShortConv),
-                    TensorOp::DilatedConv { .. } => NodePlan::Recurrent(RecurrentPlan::DilatedConv),
-                    TensorOp::Rope { .. } | TensorOp::MoeRoute { .. } => NodePlan::Batched,
-                    _ => NodePlan::Attention(classify_prefill_attention_actual(
-                        node, arena, prepared,
-                    )),
+                    TensorOp::ShortConv { .. } => {
+                        Some(NodePlan::Recurrent(RecurrentPlan::ShortConv))
+                    }
+                    TensorOp::DilatedConv { .. } => {
+                        Some(NodePlan::Recurrent(RecurrentPlan::DilatedConv))
+                    }
+                    TensorOp::Rope { .. } | TensorOp::MoeRoute { .. } => Some(NodePlan::Batched),
+                    _ => take_prefill_attention_actual().map(NodePlan::Attention),
                 };
-                tracker.set(index, plan);
+                if let Some(plan) = plan {
+                    tracker.set(index, plan);
+                }
             }
             return Ok(());
         }
         #[cfg(test)]
-        if let Some((tracker, _)) = parity.as_mut() {
+        if let Some(tracker) = parity.as_mut() {
             let plan = match dispatch32(node, self.weights) {
                 Dispatch32::Linear => NodePlan::Projection(ProjectionPlan::Prompt {
                     bf16_input: arena.tensor_dtype(node.inputs[0]) == Some(ActivationDtype::Bf16),

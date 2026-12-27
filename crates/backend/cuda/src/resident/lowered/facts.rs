@@ -6,7 +6,6 @@
 //! CUDA stream recording.
 use crate::RecurrentProfile;
 use crate::buffers::Matrix;
-use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::DeviceProfile;
 use crate::mlp::ProjectionWeight;
 use crate::resident::attention_decode;
@@ -44,6 +43,8 @@ const STACKS_PROBE_BLOCK: usize = 32;
 pub(super) const LIBRARY_MLP_RANK: usize = 4;
 /// Length of a `[outputs, columns]` weight matrix shape.
 const MATRIX_RANK: usize = 2;
+/// State bindings carried by a sparse attention node (`[kv_cache, index_state]`).
+const SPARSE_STATE_BINDINGS: usize = 2;
 /// Number of KV scale factors `[key_scale, value_scale]`.
 const KV_SCALE_COUNT: usize = 2;
 
@@ -516,7 +517,7 @@ impl PreparedFacts {
                 entry.has_fp8_state = lane_fp8.first().is_some_and(|c| c.contains_key(&id));
             }
             if let Some(AttentionKind::Sparse(sparse)) = AttentionKind::of(node)
-                && node.states.len() == MATRIX_RANK
+                && node.states.len() == SPARSE_STATE_BINDINGS
                 && let (Some(kv_id), Some(sparse_id)) = (sparse.state, sparse.index_state)
             {
                 let shared =
@@ -792,8 +793,8 @@ fn collect_library_mlp_shapes(
             prepared.insert([lanes, columns, hidden, columns]);
         }
     }
-    // Also check asymmetric down outputs by matching actual (gate, down) shapes in graph.
-    let fp4_shapes: Vec<[usize; MATRIX_RANK]> = model
+    // Also check asymmetric down outputs by matching unique (gate, down) shapes in graph.
+    let fp4_shapes: BTreeSet<[usize; MATRIX_RANK]> = model
         .projections
         .values()
         .filter(|fact| fact.is_nvfp4())
@@ -880,7 +881,6 @@ fn resolve_cache_shape(
         RecurrentProfile::Bf16 => KvCacheEncoding::Bf16,
         RecurrentProfile::F32 => KvCacheEncoding::F32,
     };
-    let _ = KV_BLOCK_TOKENS;
     Some((encoding, [1.0, 1.0], Some(rows)))
 }
 

@@ -99,7 +99,6 @@ impl LoweredGraph {
                 has_external_rows,
                 external_rows_len,
                 has_media_features,
-                #[cfg(test)]
                 retained,
             } => lower_prompt(
                 graph,
@@ -107,7 +106,6 @@ impl LoweredGraph {
                 prepared,
                 (*lanes, *include_logits, *profiled, *single_row_logits),
                 (*has_external_rows, *external_rows_len, *has_media_features),
-                #[cfg(test)]
                 retained.as_ref(),
             )?,
             LoweringMode::Ragged { bucket } => lower_ragged(graph, model, prepared, *bucket)?,
@@ -371,7 +369,6 @@ pub(in crate::resident) enum LoweringMode {
         has_external_rows: bool,
         external_rows_len: usize,
         has_media_features: bool,
-        #[cfg(test)]
         retained: Option<BTreeSet<usize>>,
     },
     /// Ragged bucket capture (`ragged_program.rs::capture_bucket`).
@@ -695,14 +692,11 @@ fn lower_specialized_prompt_node(
     prepared: &PreparedFacts,
     (mlp, dense, unwritten): (&PureMlpPlan, &DensePlan, &mut BTreeSet<TensorId>),
     (omits_index, logits_action): (impl Fn(usize) -> bool, PromptLogitsKind),
-    #[cfg(test)] retained: Option<&BTreeSet<usize>>,
+    retained: Option<&BTreeSet<usize>>,
 ) -> Option<(NodePlan, usize)> {
     if let Some(consumed) = check_norm_rope(graph, index, model) {
-        #[cfg(test)]
         let retained_ok =
             retained.is_none_or(|set| (index..index + consumed).all(|i| set.contains(&i)));
-        #[cfg(not(test))]
-        let retained_ok = true;
         if retained_ok {
             return Some((
                 NodePlan::Fused(FusedLaunch::NormRope { nodes: consumed }),
@@ -774,7 +768,7 @@ fn lower_prompt(
     prepared: &PreparedFacts,
     (lanes, include_logits, profiled, single_row_logits): (usize, bool, bool, bool),
     (has_external_rows, external_rows_len, has_media_features): (bool, usize, bool),
-    #[cfg(test)] retained: Option<&BTreeSet<usize>>,
+    retained: Option<&BTreeSet<usize>>,
 ) -> Result<Vec<NodePlan>> {
     let single = single_row_logits.then_some(graph.logits).flatten();
     let layout = ArenaLayout::plan(graph, lanes, single, model.activation_dtype)?;
@@ -787,7 +781,6 @@ fn lower_prompt(
     );
     let mut unwritten = mlp.unwritten.clone();
     let omits_index = |idx: usize| {
-        #[cfg(test)]
         if retained.is_some_and(|set| !set.contains(&idx)) {
             return true;
         }
@@ -839,7 +832,6 @@ fn lower_prompt(
             prepared,
             (&mlp, &dense, &mut unwritten),
             (omits_index, logits_action),
-            #[cfg(test)]
             retained,
         ) {
             plans[index] = plan;
@@ -900,7 +892,6 @@ fn lower_ragged(
             prepared,
             (&mlp, &dense, &mut unwritten),
             (|_| false, PromptLogitsKind::RaggedGather),
-            #[cfg(test)]
             None,
         ) {
             plans[index] = plan;

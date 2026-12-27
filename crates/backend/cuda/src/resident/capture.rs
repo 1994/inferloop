@@ -1,4 +1,8 @@
 mod attention;
+#[cfg(test)]
+pub(in crate::resident) use attention::{
+    RecordedPrefillAttention, take_recorded_prefill_attention,
+};
 mod block_residual;
 pub(in crate::resident) mod checkpoint;
 pub mod ple;

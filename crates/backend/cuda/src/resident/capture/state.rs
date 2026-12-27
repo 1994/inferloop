@@ -1,5 +1,6 @@
-use super::super::capture;
-use super::Capture;
+#[cfg(test)]
+use super::attention::{RecordedPrefillAttention, note_prefill_attention};
+use super::{Capture, CaptureMode};
 use crate::buffers::buffer;
 use crate::device::device_error as error;
 use crate::resident::arena::SlotMemory;
@@ -112,9 +113,17 @@ impl Capture<'_> {
         if let Some(attention) = AttentionNode::of(node) {
             return match attention.kind {
                 AttentionKind::Biased(biased) => {
+                    #[cfg(test)]
+                    if self.mode == CaptureMode::Prefill {
+                        note_prefill_attention(RecordedPrefillAttention::Biased);
+                    }
                     self.record_biased_attention(node, output, biased, id)
                 }
                 AttentionKind::Sparse(sparse) => {
+                    #[cfg(test)]
+                    if self.mode == CaptureMode::Prefill {
+                        note_prefill_attention(RecordedPrefillAttention::Sparse);
+                    }
                     self.record_sparse_attention(node, output, sparse, attention.scale, id)
                 }
                 AttentionKind::Dense(dense) => self.with_attention_cache(
@@ -127,7 +136,7 @@ impl Capture<'_> {
         if let Some(recurrence) = Recurrence::of(&node.op)? {
             // The pooled graph holds state roots here, not lane views: one replay advances every
             // busy lane instead of one launch per lane.
-            let pooled = self.mode == capture::CaptureMode::Pooled && self.states.contains_key(&id);
+            let pooled = self.mode == CaptureMode::Pooled && self.states.contains_key(&id);
             let mode = if pooled { Mode::Pooled } else { Mode::Lane };
             return match (lower(recurrence, mode), recurrence) {
                 (Lowering::Lanes, Recurrence::Conv { channels }) => {

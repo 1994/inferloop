@@ -13,10 +13,11 @@ use super::{
 use crate::resident::ActivationArena;
 use crate::resident::attention_decode;
 use crate::resident::attention_lowering::{
-    Lowering as AttentionLowering, Mode as AttentionMode, Prepared as AttentionPrepared,
-    lower as lower_attention,
+    Lowering as AttentionLowering, Mode as AttentionMode, lower as lower_attention,
 };
-use crate::resident::capture::FusedRunKind;
+use crate::resident::capture::{
+    FusedRunKind, RecordedPrefillAttention, take_recorded_prefill_attention,
+};
 use crate::resident::dense_attention::{AttentionKind, AttentionNode};
 use crate::resident::norm_lowering::Fusion;
 use crate::resident::nvfp4_gemm::mlp_plan::{MlpPlan, linear_input};
@@ -325,48 +326,27 @@ pub(in crate::resident) fn classify_flat_actual(
     }
 }
 
-/// Classify a prefill attention node recorded by `Capture::record_prefill_attention`.
+/// Read the prefill attention branch actually executed by `Capture::record_prefill_decode*`
+/// (or biased/sparse prefill attention), independent of [`PreparedFacts`].
 #[must_use]
-pub(in crate::resident) fn classify_prefill_attention_actual(
-    node: &TensorNode,
-    arena: &ActivationArena,
-    prepared: &PreparedFacts,
-) -> AttentionPlan {
-    let Some(attn) = AttentionNode::of(node) else {
-        return AttentionPlan::Prefill(PrefillAttentionKind::Prefill);
-    };
-    match attn.kind {
-        AttentionKind::Biased(_) => AttentionPlan::Biased,
-        AttentionKind::Sparse(_) => AttentionPlan::Sparse {
+pub(in crate::resident) fn take_prefill_attention_actual() -> Option<AttentionPlan> {
+    let plan = match take_recorded_prefill_attention()? {
+        RecordedPrefillAttention::Biased => AttentionPlan::Biased,
+        RecordedPrefillAttention::Sparse => AttentionPlan::Sparse {
             shared_index: false,
         },
-        AttentionKind::Dense(_) => {
-            let entry = prepared
-                .prefill_attention
-                .get(&(node.outputs[0], arena.lanes()))
-                .copied()
-                .unwrap_or_default();
-            if arena.tensor_dtype(node.outputs[0]) == Some(ActivationDtype::Bf16) {
-                return AttentionPlan::Prefill(if entry.fits_bf16_mma {
-                    PrefillAttentionKind::Bf16Mma
-                } else {
-                    PrefillAttentionKind::Bf16Prefill
-                });
-            }
-            let mode = AttentionMode::Prefill {
-                selected: entry.selected,
-                quantized: entry.quantized,
-                fits: entry.fits_f32,
-            };
-            let kind = match lower_attention(mode, None, AttentionPrepared::default()) {
-                AttentionLowering::Mma => PrefillAttentionKind::Mma,
-                AttentionLowering::Simt => PrefillAttentionKind::Simt,
-                AttentionLowering::Tiled(tile) => PrefillAttentionKind::Tiled(tile),
-                _ => PrefillAttentionKind::Prefill,
-            };
-            AttentionPlan::Prefill(kind)
+        RecordedPrefillAttention::Bf16Mma => AttentionPlan::Prefill(PrefillAttentionKind::Bf16Mma),
+        RecordedPrefillAttention::Bf16Prefill => {
+            AttentionPlan::Prefill(PrefillAttentionKind::Bf16Prefill)
         }
-    }
+        RecordedPrefillAttention::Mma => AttentionPlan::Prefill(PrefillAttentionKind::Mma),
+        RecordedPrefillAttention::Simt => AttentionPlan::Prefill(PrefillAttentionKind::Simt),
+        RecordedPrefillAttention::Tiled(tile) => {
+            AttentionPlan::Prefill(PrefillAttentionKind::Tiled(tile))
+        }
+        RecordedPrefillAttention::Prefill => AttentionPlan::Prefill(PrefillAttentionKind::Prefill),
+    };
+    Some(plan)
 }
 
 /// Assert helper for tests verifying a [`ParitySummary`].
