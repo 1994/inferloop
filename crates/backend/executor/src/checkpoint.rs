@@ -90,7 +90,8 @@ fn save_hidden<D: IdleBufferIo>(
 
 /// Capture one sequence's physical state into a serializable payload.
 /// # Errors
-/// Rejects missing KV buffers, bounds/overflow or non-finite values.
+/// Rejects multimodal media-tagged prefix keys, corrupt sequence cursors, missing KV buffers,
+/// bounds/overflow or non-finite values.
 pub fn capture_sequence<D: IdleBufferIo>(
     device: &D,
     arena: &StateArena<D>,
@@ -99,6 +100,7 @@ pub fn capture_sequence<D: IdleBufferIo>(
     element: KvElement,
     sequence: &SequenceState<D::Buffer>,
 ) -> Result<SavedSequence> {
+    sequence.record.check_checkpointable(model.vocab_size)?;
     let source_tensors = sequence
         .pending_prefix
         .as_ref()

@@ -7,7 +7,7 @@ use crate::constants::MTP_KV_OFFSET;
 use crate::device::ColdPath;
 use crate::device::asynchronous::block_on;
 use infer_core::{Error, ErrorCode, Result, SessionId, StateId};
-use infer_executor::{check_checkpoint_size, check_saved_tokens};
+use infer_executor::{SavedRecord, SequenceRecord, check_checkpoint_size, check_saved_record};
 use infer_ir::OutputReadout;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -78,12 +78,69 @@ fn decode_f32_slice(bits: &[u32]) -> Result<Vec<f32>> {
     Ok(values)
 }
 
+/// Active device-side state that independently blocks checkpointing a live CUDA sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SequenceExportKind {
+    Plain,
+    Poisoned,
+    LiveMedia,
+    DraftRing,
+}
+
+/// Live sequence preconditions validated before copying device state into a checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ExportPreconditions<'a> {
+    pub record: &'a SequenceRecord,
+    pub vocab_size: usize,
+    pub media_prompt_len: usize,
+    pub kind: SequenceExportKind,
+}
+
+/// Validate that a live CUDA sequence can be exported into a restorable checkpoint.
+///
+/// Multimodal sequences are rejected at save time whether media embeddings are still attached
+/// (`LiveMedia`), media prefill has already completed (`media_prompt_len != 0`), or the history
+/// carries process-local media-tagged prefix keys from `MediaPlan::identity` (including 1D media
+/// prefix reuse where `media_prompt_len == 0`).
+pub(super) fn validate_export_preconditions(pre: ExportPreconditions<'_>) -> Result<()> {
+    match pre.kind {
+        SequenceExportKind::Poisoned => {
+            return Err(Error::invariant("cannot checkpoint poisoned CUDA sequence"));
+        }
+        SequenceExportKind::LiveMedia => {
+            return Err(Error::unsupported(
+                "multimodal sequence checkpoint is not supported",
+            ));
+        }
+        SequenceExportKind::DraftRing | SequenceExportKind::Plain => {}
+    }
+    if pre.media_prompt_len != 0 {
+        return Err(Error::unsupported(
+            "multimodal sequence checkpoint is not supported",
+        ));
+    }
+    pre.record.check_checkpointable(pre.vocab_size)?;
+    if pre.kind == SequenceExportKind::DraftRing {
+        return Err(Error::unsupported(
+            "pooled draft ring checkpoint is not supported",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_and_stage_sequence(
     id: StateId,
     saved: &SavedCudaSequence,
     vocab_size: usize,
 ) -> Result<StagedSequence> {
-    check_saved_tokens(saved.capacity, &saved.history, vocab_size)?;
+    check_saved_record(
+        SavedRecord {
+            capacity: saved.capacity,
+            tokens: &saved.history,
+            media_prompt_len: saved.media_prompt_len,
+        },
+        vocab_size,
+    )?;
     let hidden = saved
         .hidden_bits
         .iter()
@@ -227,19 +284,21 @@ impl CudaExecutor {
     }
 
     fn export_sequence(&self, sequence: &Sequence) -> Result<SavedCudaSequence> {
-        if sequence.poisoned {
-            return Err(Error::invariant("cannot checkpoint poisoned CUDA sequence"));
-        }
-        if sequence.media.is_some() {
-            return Err(Error::unsupported(
-                "multimodal sequence checkpoint is not supported",
-            ));
-        }
-        if sequence.draft.is_some() {
-            return Err(Error::unsupported(
-                "pooled draft ring checkpoint is not supported",
-            ));
-        }
+        let kind = if sequence.poisoned {
+            SequenceExportKind::Poisoned
+        } else if sequence.media.is_some() {
+            SequenceExportKind::LiveMedia
+        } else if sequence.draft.is_some() {
+            SequenceExportKind::DraftRing
+        } else {
+            SequenceExportKind::Plain
+        };
+        validate_export_preconditions(ExportPreconditions {
+            record: &sequence.record,
+            vocab_size: self.model().vocab_size,
+            media_prompt_len: sequence.media_prompt_len,
+            kind,
+        })?;
         let hidden_bits = sequence
             .hidden
             .iter()

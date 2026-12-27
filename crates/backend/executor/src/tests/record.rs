@@ -1,6 +1,11 @@
-use crate::{SequenceRecord, check_ownership, check_saved_tokens};
+use crate::{
+    SavedRecord, SequenceRecord, check_ownership, check_saved_record, check_saved_tokens,
+    has_media_prefix_keys,
+};
 use infer_core::{ErrorCode, RequestId, Result, SessionId, StageId, StateId};
-use infer_ir::{ExecutionInput, ExecutionTask, OutputReadout};
+use infer_ir::{
+    ExecutionInput, ExecutionTask, MediaItem, MediaPlan, Modality, OutputReadout, TokenBuffer,
+};
 
 const VOCABULARY: usize = 100;
 
@@ -99,5 +104,98 @@ fn saved_tokens_must_fit_their_reservation_and_vocabulary() -> Result<()> {
     assert!(check_saved_tokens(0, &[], VOCABULARY).is_err());
     assert!(check_saved_tokens(1, &[1, 2], VOCABULARY).is_err());
     assert!(check_saved_tokens(2, &[100], VOCABULARY).is_err());
+    Ok(())
+}
+
+#[test]
+fn saved_record_rejects_media_prompt_len_past_history() -> Result<()> {
+    check_saved_record(
+        SavedRecord {
+            capacity: 4,
+            tokens: &[1, 2, 3],
+            media_prompt_len: 0,
+        },
+        VOCABULARY,
+    )?;
+    check_saved_record(
+        SavedRecord {
+            capacity: 4,
+            tokens: &[1, 2, 3],
+            media_prompt_len: 3,
+        },
+        VOCABULARY,
+    )?;
+    let past_history = check_saved_record(
+        SavedRecord {
+            capacity: 4,
+            tokens: &[1, 2, 3],
+            media_prompt_len: 4,
+        },
+        VOCABULARY,
+    )
+    .expect_err("media_prompt_len past history must fail");
+    assert_eq!(past_history.code, ErrorCode::InvalidInput);
+    let empty_history = check_saved_record(
+        SavedRecord {
+            capacity: 4,
+            tokens: &[],
+            media_prompt_len: 1,
+        },
+        VOCABULARY,
+    )
+    .expect_err("nonzero media_prompt_len on empty history must fail");
+    assert_eq!(empty_history.code, ErrorCode::InvalidInput);
+    Ok(())
+}
+
+#[test]
+fn checkpointable_record_and_saved_tokens_reject_media_tagged_prefix_keys() -> Result<()> {
+    let prompt = TokenBuffer::from(vec![1, 2, 3, 4]);
+    let plan = MediaPlan::from_items(
+        &prompt,
+        [(
+            MediaItem {
+                modality: Modality::Image,
+                pixels: vec![1.0_f32; 4].into(),
+                grid: (1, 2, 2),
+                span: 1..3,
+            },
+            "sha256:record-media-prefix",
+        )],
+    )?;
+    assert!(!has_media_prefix_keys(&[0, 1, 99]));
+    assert!(has_media_prefix_keys(plan.identity()));
+
+    record(&[1, 2], 4, OutputReadout::Logits).check_checkpointable(VOCABULARY)?;
+
+    let media_error = record(plan.identity(), 8, OutputReadout::Logits)
+        .check_checkpointable(VOCABULARY)
+        .expect_err("media-tagged prefix keys must fail at capture time");
+    assert_eq!(media_error.code, ErrorCode::Unsupported);
+
+    let oov_error = record(&[1, 100], 4, OutputReadout::Logits)
+        .check_checkpointable(VOCABULARY)
+        .expect_err("out-of-vocabulary non-media token must fail as invariant");
+    assert_eq!(oov_error.code, ErrorCode::Invariant);
+
+    let zero_cap_error = record(&[], 0, OutputReadout::Logits)
+        .check_checkpointable(VOCABULARY)
+        .expect_err("zero capacity live record must fail as invariant");
+    assert_eq!(zero_cap_error.code, ErrorCode::Invariant);
+
+    let restore_tokens = check_saved_tokens(8, plan.identity(), VOCABULARY)
+        .expect_err("restore must reject media-tagged prefix keys");
+    assert_eq!(restore_tokens.code, ErrorCode::InvalidInput);
+
+    let restore_record = check_saved_record(
+        SavedRecord {
+            capacity: 8,
+            tokens: plan.identity(),
+            media_prompt_len: 3,
+        },
+        VOCABULARY,
+    )
+    .expect_err("saved record restore must reject media-tagged prefix keys");
+    assert_eq!(restore_record.code, ErrorCode::InvalidInput);
     Ok(())
 }

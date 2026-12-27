@@ -31,6 +31,9 @@ pub use probes::ProbeRing;
 pub use readout::{
     COMPLETION_POOL_SIZE, GREEDY_WORDS, MAX_TICKET_TASKS, OutputPool, ReadoutTask, greedy_readout,
 };
-pub use record::{SequenceRecord, check_ownership, check_saved_tokens};
+pub use record::{
+    SavedRecord, SequenceRecord, check_ownership, check_saved_record, check_saved_tokens,
+    has_media_prefix_keys,
+};
 pub use sequence::{CachedPrefix, PendingPrefix, SequenceState};
 pub use speculation::{SpeculationSession, committed_len_after_verify, unaccepted_tail};

@@ -7,9 +7,9 @@ use infer_backend_conformance::host_device::{HostBuffer, HostDevice};
 use infer_core::{Error, ErrorCode, ModelId, OpId, RequestId, Result, StateId, StepId, TensorId};
 use infer_gpu_api::{BufferCopy, CopyRun, Device, DeviceBuffer};
 use infer_ir::{
-    BackboneKind, DType, DataflowGraph, ExecutionTask, FeedForward, Head, LayerProbe, Modality,
-    ModelIr, OutputReadout, PositionSpec, StateExtent, StateKind, StateMemory, StateRecipe,
-    StateRegion, StateRegionKind, StateReset, TensorSpec, TensorStorage,
+    BackboneKind, DType, DataflowGraph, ExecutionTask, FeedForward, Head, LayerProbe, MediaItem,
+    MediaPlan, Modality, ModelIr, OutputReadout, PositionSpec, StateExtent, StateKind, StateMemory,
+    StateRecipe, StateRegion, StateRegionKind, StateReset, TensorSpec, TensorStorage, TokenBuffer,
 };
 use std::collections::BTreeMap;
 use std::slice::from_ref;
@@ -1021,6 +1021,72 @@ fn checkpoint_capture_and_restore_round_trip_state_and_kv() -> Result<()> {
     assert!(
         validate_saved_sequence(&restored_arena, &specs, &model, &invalid, 4, &shared).is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn checkpoint_capture_rejects_media_tagged_prefix_keys() -> Result<()> {
+    let device = HostDevice::default();
+    let (recipe, kv_id) = checkpoint_recipe()?;
+    let config = config();
+    let mut arena = StateArena::new(recipe, config, checkpoint_allocation(&device, kv_id)?)?;
+    let prompt = TokenBuffer::from(vec![1, 2]);
+    let plan = MediaPlan::from_items(
+        &prompt,
+        [(
+            MediaItem {
+                modality: Modality::Image,
+                pixels: vec![1.0_f32; 4].into(),
+                grid: (1, 2, 2),
+                span: 1..2,
+            },
+            "sha256:checkpoint-media",
+        )],
+    )?;
+    let sequence = arena.empty(&device, 4, OutputReadout::Full)?;
+    arena.insert_sequence(StateId::ONE, sequence)?;
+    let lease = arena.allocate_kv_blocks(1)?;
+    let sequence = arena
+        .sequence_mut(StateId::ONE)
+        .ok_or_else(|| Error::invalid("sequence"))?;
+    sequence.record.tokens = plan.identity().to_vec();
+    sequence.blocks = lease;
+    arena.update_table(&device, StateId::ONE)?;
+    let specs = checkpoint_specs(kv_id);
+    let model = checkpoint_model();
+    let error = capture_sequence(
+        &device,
+        &arena,
+        &specs,
+        &model,
+        KvElement::F32,
+        arena
+            .sequence(StateId::ONE)
+            .ok_or_else(|| Error::invalid("sequence"))?,
+    )
+    .err()
+    .ok_or_else(|| Error::invalid("media-tagged sequence must be rejected at save time"))?;
+    assert_eq!(error.code, ErrorCode::Unsupported);
+
+    // Restoring a foreign checkpoint containing media-tagged prefix keys is also rejected.
+    let saved = SavedSequence {
+        readout: OutputReadout::Full,
+        capacity: 4,
+        tokens: plan.identity().to_vec(),
+        tensors: BTreeMap::new(),
+        hidden: vec![0.0; 4],
+        logits: vec![0.0; model.vocab_size],
+        blocks: arena
+            .sequence(StateId::ONE)
+            .ok_or_else(|| Error::invalid("sequence"))?
+            .blocks
+            .clone(),
+    };
+    let shared = BTreeMap::new();
+    let restore_err = validate_saved_sequence(&arena, &specs, &model, &saved, 4, &shared)
+        .err()
+        .ok_or_else(|| Error::invalid("media-tagged sequence must be rejected at restore time"))?;
+    assert_eq!(restore_err.code, ErrorCode::InvalidInput);
     Ok(())
 }
 

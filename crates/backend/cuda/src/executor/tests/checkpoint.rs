@@ -1,10 +1,14 @@
 //! Host validation and real-GPU round-trip tests for CUDA execution checkpoints.
-use super::super::checkpoint::{CudaCheckpoint, SavedCudaSequence, validate_and_stage_checkpoint};
+use super::super::checkpoint::{
+    CudaCheckpoint, ExportPreconditions, SavedCudaSequence, SequenceExportKind,
+    validate_and_stage_checkpoint, validate_export_preconditions,
+};
 use super::super::prefix_state::{
     HostProgramSnapshot, SerializedNarrowState, SerializedStateTensor,
 };
 use infer_core::{Error, ErrorCode, Result, StateId, TensorId};
-use infer_ir::OutputReadout;
+use infer_executor::SequenceRecord;
+use infer_ir::{MediaItem, MediaPlan, Modality, OutputReadout, TokenBuffer};
 use std::collections::BTreeMap;
 
 #[test]
@@ -99,6 +103,186 @@ fn checkpoint_validation_rejects_bad_schema_identity_nan_dims_and_mismatch() -> 
         keys.pop();
     }
     assert!(HostProgramSnapshot::from_serialized(&bad_kv).is_err());
+    Ok(())
+}
+
+#[test]
+fn checkpoint_validation_rejects_media_prompt_len_past_history() -> Result<()> {
+    let valid_program = HostProgramSnapshot::synthetic_for_test().to_serialized()?;
+    let seq = SavedCudaSequence {
+        capacity: 16,
+        readout: OutputReadout::Logits,
+        allow_speculation: false,
+        session: None,
+        history: vec![1, 2, 3, 4],
+        hidden_bits: vec![vec![1.0_f32.to_bits(), 2.0_f32.to_bits()]],
+        rotary_base: 0,
+        media_prompt_len: 4,
+        target: Some(valid_program),
+        draft: None,
+    };
+    let at_bound = CudaCheckpoint {
+        schema: 1,
+        identity: "model-a".to_owned(),
+        sequences: BTreeMap::from([(StateId::ONE, seq.clone())]),
+    };
+    assert!(validate_and_stage_checkpoint(&at_bound, "model-a", 4, 100).is_ok());
+
+    let mut past_history = seq;
+    past_history.media_prompt_len = 5;
+    let invalid = CudaCheckpoint {
+        schema: 1,
+        identity: "model-a".to_owned(),
+        sequences: BTreeMap::from([(StateId::ONE, past_history)]),
+    };
+    assert_eq!(
+        validate_and_stage_checkpoint(&invalid, "model-a", 4, 100)
+            .err()
+            .map(|e| e.code),
+        Some(ErrorCode::InvalidInput)
+    );
+    Ok(())
+}
+
+#[test]
+fn checkpoint_restore_rejects_media_tagged_prefix_keys() -> Result<()> {
+    let valid_program = HostProgramSnapshot::synthetic_for_test().to_serialized()?;
+    let prompt = TokenBuffer::from(vec![1, 2, 3, 4]);
+    let plan = MediaPlan::from_items(
+        &prompt,
+        [(
+            MediaItem {
+                modality: Modality::Image,
+                pixels: vec![1.0_f32; 4].into(),
+                grid: (1, 2, 2),
+                span: 1..3,
+            },
+            "sha256:checkpoint-media-prefix",
+        )],
+    )?;
+    for media_prompt_len in [0, 3] {
+        let seq = SavedCudaSequence {
+            capacity: 16,
+            readout: OutputReadout::Logits,
+            allow_speculation: false,
+            session: None,
+            history: plan.identity().to_vec(),
+            hidden_bits: vec![vec![1.0_f32.to_bits(), 2.0_f32.to_bits()]],
+            rotary_base: 0,
+            media_prompt_len,
+            target: Some(valid_program.clone()),
+            draft: None,
+        };
+        let checkpoint = CudaCheckpoint {
+            schema: 1,
+            identity: "model-a".to_owned(),
+            sequences: BTreeMap::from([(StateId::ONE, seq)]),
+        };
+        assert_eq!(
+            validate_and_stage_checkpoint(&checkpoint, "model-a", 4, 100)
+                .err()
+                .map(|e| e.code),
+            Some(ErrorCode::InvalidInput)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn checkpoint_export_rejects_multimodal_and_media_tagged_sequences() -> Result<()> {
+    let prompt = TokenBuffer::from(vec![1, 2, 3, 4]);
+    let plan = MediaPlan::from_items(
+        &prompt,
+        [(
+            MediaItem {
+                modality: Modality::Image,
+                pixels: vec![1.0_f32; 4].into(),
+                grid: (1, 2, 2),
+                span: 1..3,
+            },
+            "sha256:checkpoint-export-media",
+        )],
+    )?;
+    let text_record = SequenceRecord {
+        tokens: vec![1, 2, 3, 4],
+        ..SequenceRecord::new(16, OutputReadout::Logits)
+    };
+    validate_export_preconditions(ExportPreconditions {
+        record: &text_record,
+        vocab_size: 100,
+        media_prompt_len: 0,
+        kind: SequenceExportKind::Plain,
+    })?;
+
+    let live_media = validate_export_preconditions(ExportPreconditions {
+        record: &text_record,
+        vocab_size: 100,
+        media_prompt_len: 0,
+        kind: SequenceExportKind::LiveMedia,
+    })
+    .err()
+    .map(|e| e.code);
+    assert_eq!(live_media, Some(ErrorCode::Unsupported));
+
+    let post_prefill_media = validate_export_preconditions(ExportPreconditions {
+        record: &text_record,
+        vocab_size: 100,
+        media_prompt_len: 3,
+        kind: SequenceExportKind::Plain,
+    })
+    .err()
+    .map(|e| e.code);
+    assert_eq!(post_prefill_media, Some(ErrorCode::Unsupported));
+
+    // 1D media prefix reuse can leave `media` None and `media_prompt_len == 0` while still
+    // carrying media-tagged prefix keys in `record.tokens`.
+    let tagged_history = SequenceRecord {
+        tokens: plan.identity().to_vec(),
+        ..SequenceRecord::new(16, OutputReadout::Logits)
+    };
+    let reused_media_prefix = validate_export_preconditions(ExportPreconditions {
+        record: &tagged_history,
+        vocab_size: 100,
+        media_prompt_len: 0,
+        kind: SequenceExportKind::Plain,
+    })
+    .err()
+    .map(|e| e.code);
+    assert_eq!(reused_media_prefix, Some(ErrorCode::Unsupported));
+
+    let draft_ring = validate_export_preconditions(ExportPreconditions {
+        record: &text_record,
+        vocab_size: 100,
+        media_prompt_len: 0,
+        kind: SequenceExportKind::DraftRing,
+    })
+    .err()
+    .map(|e| e.code);
+    assert_eq!(draft_ring, Some(ErrorCode::Unsupported));
+
+    let poisoned = validate_export_preconditions(ExportPreconditions {
+        record: &text_record,
+        vocab_size: 100,
+        media_prompt_len: 0,
+        kind: SequenceExportKind::Poisoned,
+    })
+    .err()
+    .map(|e| e.code);
+    assert_eq!(poisoned, Some(ErrorCode::Invariant));
+
+    let corrupt_oov = SequenceRecord {
+        tokens: vec![1, 100],
+        ..SequenceRecord::new(16, OutputReadout::Logits)
+    };
+    let corrupt = validate_export_preconditions(ExportPreconditions {
+        record: &corrupt_oov,
+        vocab_size: 100,
+        media_prompt_len: 0,
+        kind: SequenceExportKind::Plain,
+    })
+    .err()
+    .map(|e| e.code);
+    assert_eq!(corrupt, Some(ErrorCode::Invariant));
     Ok(())
 }
 

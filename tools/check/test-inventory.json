@@ -9,7 +9,7 @@
     "backend/cuda": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 762,
+      "src_near": 765,
       "tests": 0
     },
     "backend/cuda-cutile": {
@@ -27,7 +27,7 @@
     "backend/executor": {
       "benches": 0,
       "src_inline": 0,
-      "src_near": 22,
+      "src_near": 30,
       "tests": 0
     },
     "backend/kernel-api": {
@@ -70,7 +70,7 @@
       "benches": 0,
       "src_inline": 0,
       "src_near": 40,
-      "tests": 123
+      "tests": 124
     },
     "engine/scheduler": {
       "benches": 0,
@@ -301,11 +301,11 @@
     }
   ],
   "totals": {
-    "all": 2392,
+    "all": 2404,
     "benches": 0,
-    "src": 1786,
+    "src": 1797,
     "src_inline": 0,
-    "src_near": 1786,
-    "tests": 606
+    "src_near": 1797,
+    "tests": 607
   }
 }
