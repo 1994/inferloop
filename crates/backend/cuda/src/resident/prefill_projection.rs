@@ -37,6 +37,8 @@ pub(super) use norm::record as record_fused_norm;
 #[cfg(test)]
 use std::cell::Cell;
 use std::collections::BTreeMap;
+#[cfg(test)]
+use std::mem::DropGuard;
 
 use super::ActivationDtype;
 use super::arena::SlotMemory;
@@ -906,11 +908,15 @@ fn record_non_dense_prompt(
 
 /// Two projections of one input, each with one output.
 fn pairable(first: &TensorNode, second: &TensorNode) -> bool {
-    first.inputs.len() == 2
-        && second.inputs.len() == 2
-        && first.inputs[0] == second.inputs[0]
-        && first.outputs.len() == 1
-        && second.outputs.len() == 1
+    matches!(
+        (
+            first.inputs.as_array(),
+            second.inputs.as_array(),
+            first.outputs.as_array(),
+            second.outputs.as_array(),
+        ),
+        (Some(&[a, _]), Some(&[b, _]), Some(&[_]), Some(&[_])) if a == b
+    )
 }
 
 /// The input and output slots of a pair whose extents match, all distinct.
@@ -1235,7 +1241,7 @@ fn records_narrow_dense(
         )
         .map_err(error)?;
     #[cfg(test)]
-    NARROW_DENSE_CAPTURES.set(NARROW_DENSE_CAPTURES.get() + 1);
+    NARROW_DENSE_CAPTURES.update(|n| n + 1);
     Ok(true)
 }
 
@@ -1253,16 +1259,10 @@ pub fn narrow_dense_captures() -> usize {
 /// Captures the original dense kernel for a numerical comparison on this test thread.
 #[cfg(test)]
 pub fn with_dense_reference<T>(run: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            DENSE_REFERENCE.set(self.0);
-        }
-    }
-    let restore = Restore(DENSE_REFERENCE.replace(true));
-    let value = run();
-    drop(restore);
-    value
+    let _restore = DropGuard::new(DENSE_REFERENCE.replace(true), |prev| {
+        DENSE_REFERENCE.set(prev);
+    });
+    run()
 }
 
 #[cfg(test)]

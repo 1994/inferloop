@@ -75,22 +75,20 @@ pub fn enable_identity_cache(_scope: &[u8], _directory: &Path) {}
 /// # Errors
 /// Rejects builds without `fatbin` or devices/drivers that lack PDL support.
 pub fn validate_dependent_launch(ordinal: usize) -> Result<()> {
-    #[cfg(all(feature = "fatbin", target_os = "linux"))]
-    {
-        if supports_dependent_launch(ordinal)? {
-            Ok(())
-        } else {
+    cfg_select! {
+        all(feature = "fatbin", target_os = "linux") => {
+            supports_dependent_launch(ordinal)?.ok_or_else(|| {
+                Error::unsupported(
+                    "programmatic dependent launch requires SM_90+ hardware and cuLaunchKernelEx",
+                )
+            })
+        }
+        _ => {
+            let _ = ordinal;
             Err(Error::unsupported(
-                "programmatic dependent launch requires SM_90+ hardware and cuLaunchKernelEx",
+                "programmatic dependent launch is not provided by the AOT kernel source",
             ))
         }
-    }
-    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
-    {
-        let _ = ordinal;
-        Err(Error::unsupported(
-            "programmatic dependent launch is not provided by the AOT kernel source",
-        ))
     }
 }
 

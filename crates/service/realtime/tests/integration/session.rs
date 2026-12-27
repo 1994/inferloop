@@ -5,6 +5,7 @@ use infer_realtime::{
     SessionConfig, SessionEffects, SessionState, TALKER_FRAME_SAMPLES_24K, VadConfig,
     WINDOW_SAMPLES_16K,
 };
+use std::assert_matches;
 
 fn extend_segments_id(call: &RecordedCall, expected_count: usize) -> RequestId {
     match call {
@@ -13,17 +14,14 @@ fn extend_segments_id(call: &RecordedCall, expected_count: usize) -> RequestId {
             snapshot,
         } => {
             assert_eq!(snapshot.turns.len(), 1);
-            assert!(matches!(
+            assert_matches!(
                 snapshot.turns.first(),
                 Some(ConversationTurn::UserAudio { segments }) if segments.len() == expected_count
-            ));
+            );
             *request_id
         }
         other => {
-            assert!(
-                matches!(other, RecordedCall::Extend { .. }),
-                "expected Extend, got {other:?}"
-            );
+            assert_matches!(other, RecordedCall::Extend { .. }, "expected Extend");
             RequestId::ONE
         }
     }
@@ -49,10 +47,7 @@ fn generate_lengths_id(call: &RecordedCall, expected: &[usize]) -> RequestId {
         assert_eq!(lens, expected);
         return *request_id;
     }
-    assert!(
-        matches!(call, RecordedCall::Generate { .. }),
-        "expected Generate, got {call:?}"
-    );
+    assert_matches!(call, RecordedCall::Generate { .. }, "expected Generate");
     RequestId::ONE
 }
 
@@ -123,7 +118,7 @@ fn manual_commit_mode_extends_per_8s_window_and_commits_segments() {
     let mut config = SessionConfig::default();
     config.vad.enabled = false;
     let (mut session, ready) = RealtimeSession::new(test_session_id(), config).unwrap();
-    assert!(matches!(ready, ServerEvent::SessionReady { .. }));
+    assert_matches!(ready, ServerEvent::SessionReady { .. });
 
     let mut engine = MockEngine::default();
     let mut effects = SessionEffects::default();
@@ -272,14 +267,8 @@ fn vad_mode_auto_commits_and_reconfigures_speaker_across_turns() {
             assert_eq!(reply_id.get(), 2);
             assert_eq!(speaker, "aiden");
             assert_eq!(snapshot.turns.len(), 3);
-            assert!(matches!(
-                snapshot.turns[0],
-                ConversationTurn::UserAudio { .. }
-            ));
-            assert!(matches!(
-                snapshot.turns[1],
-                ConversationTurn::Assistant { .. }
-            ));
+            assert_matches!(snapshot.turns[0], ConversationTurn::UserAudio { .. });
+            assert_matches!(snapshot.turns[1], ConversationTurn::Assistant { .. });
             assert_eq!(
                 snapshot.turns[2],
                 ConversationTurn::UserText("follow up".to_owned())
@@ -303,10 +292,10 @@ fn disconnect_cancels_active_generate_and_extend_and_capacity_rejects_oversize_t
     session
         .on_audio_pcm16(&[10i16; 1_001], &mut engine, &mut effects)
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         &effects.events[0],
         ServerEvent::Error { code, .. } if code == "capacity"
-    ));
+    );
 
     session
         .on_client_event(
@@ -322,11 +311,11 @@ fn disconnect_cancels_active_generate_and_extend_and_capacity_rejects_oversize_t
         other => panic!("unexpected call {other:?}"),
     };
     session.on_disconnect(&mut engine).unwrap();
-    assert!(matches!(
+    assert_matches!(
         &engine.calls[1],
         RecordedCall::Cancel { request_id, source: CancelSource::ClientDisconnected }
             if *request_id == req_id
-    ));
+    );
 }
 
 #[test]
@@ -348,7 +337,7 @@ fn extend_requests_complete_without_cancellation_across_windows_and_commit() {
     session
         .on_client_event(ClientEvent::InputCommit, &mut engine, &mut effects)
         .unwrap();
-    assert!(matches!(engine.calls[2], RecordedCall::Generate { .. }));
+    assert_matches!(engine.calls[2], RecordedCall::Generate { .. });
     assert!(
         engine
             .calls
@@ -420,10 +409,10 @@ fn interrupted_reply_error_still_commits_pending_user_speech() {
     session
         .on_audio_pcm16(&silence_frames(2), &mut engine, &mut effects)
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         engine.calls[1],
         RecordedCall::Cancel { request_id, source: CancelSource::Requested } if request_id == req_1
-    ));
+    );
 
     // Active interrupted reply fails instead of returning TurnFinished.
     session
@@ -449,10 +438,10 @@ fn interrupted_reply_error_still_commits_pending_user_speech() {
             .iter()
             .any(|e| matches!(e, ServerEvent::ResponseStarted { reply_id: 2 }))
     );
-    assert!(matches!(
+    assert_matches!(
         engine.calls.get(2),
         Some(RecordedCall::Generate { reply_id, .. }) if reply_id.get() == 2
-    ));
+    );
 }
 
 #[test]
@@ -611,7 +600,7 @@ fn vad_barge_in_truncates_previous_reply_and_recomputes_next_turn() {
     session
         .on_audio_pcm16(&speech_frames(3, 6_000), &mut engine, &mut effects)
         .unwrap();
-    assert!(matches!(session.state(), SessionState::Interrupted { .. }));
+    assert_matches!(session.state(), SessionState::Interrupted { .. });
     session
         .on_client_event(
             ClientEvent::PlaybackPosition {
@@ -642,18 +631,15 @@ fn vad_barge_in_truncates_previous_reply_and_recomputes_next_turn() {
         }) => {
             assert_eq!(reply_id.get(), 2);
             assert_eq!(snapshot.turns.len(), 3);
-            assert!(matches!(
+            assert_matches!(
                 &snapshot.turns[1],
                 ConversationTurn::Assistant {
                     text,
                     token_ids,
                     interrupted: true,
                 } if text == "apple banana" && token_ids == &[1, 2]
-            ));
-            assert!(matches!(
-                &snapshot.turns[2],
-                ConversationTurn::UserAudio { .. }
-            ));
+            );
+            assert_matches!(&snapshot.turns[2], ConversationTurn::UserAudio { .. });
         }
         other => panic!("expected Generate reply 2 with truncated history, got {other:?}"),
     }

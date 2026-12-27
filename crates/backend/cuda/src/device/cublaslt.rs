@@ -318,14 +318,8 @@ fn launch_default(
             COMPUTE_32F,
             GEMM_DEFAULT,
         );
-        if status == 0 {
-            Ok(())
-        } else {
-            Err(Error::new(
-                ErrorCode::Backend,
-                format!("cublasGemmEx status {status}"),
-            ))
-        }
+        (status == 0)
+            .ok_or_else(|| Error::new(ErrorCode::Backend, format!("cublasGemmEx status {status}")))
     }
 }
 

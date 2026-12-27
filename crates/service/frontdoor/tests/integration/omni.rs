@@ -15,6 +15,7 @@ use infer_realtime::{
 };
 use infer_runtime::{Engine, RuntimeConfig};
 use infer_test_support::fixtures as support;
+use std::assert_matches;
 use std::collections::BTreeMap;
 use std::result::Result as StdResult;
 use std::sync::{Arc, Mutex};
@@ -287,17 +288,11 @@ where
     ws.send(WsMessage::Text("{bad-json".into()))
         .await
         .map_err(|e| Error::invariant(e.to_string()))?;
-    assert!(matches!(
-        recv_server_event(ws).await?,
-        ServerEvent::Error { .. }
-    ));
+    assert_matches!(recv_server_event(ws).await?, ServerEvent::Error { .. });
     ws.send(WsMessage::Binary(vec![1, 2, 3].into()))
         .await
         .map_err(|e| Error::invariant(e.to_string()))?;
-    assert!(matches!(
-        recv_server_event(ws).await?,
-        ServerEvent::Error { .. }
-    ));
+    assert_matches!(recv_server_event(ws).await?, ServerEvent::Error { .. });
     Ok(())
 }
 
@@ -305,7 +300,7 @@ where
 async fn full_duplex_protocol_round_trip_and_invalid_frame_errors() -> Result<()> {
     let (handle, backend, url, server_task) = start_mock_server().await?;
     let (mut ws, _) = connect_async(&url).await.unwrap();
-    assert!(matches!(
+    assert_matches!(
         recv_server_event(&mut ws).await?,
         ServerEvent::SessionReady {
             input_sample_rate_hz: 16_000,
@@ -313,7 +308,7 @@ async fn full_duplex_protocol_round_trip_and_invalid_frame_errors() -> Result<()
             frame_duration_ms: 80,
             ..
         }
-    ));
+    );
     let (_sid, sh) = backend.wait_session().await;
     assert_malformed_frames_return_error(&mut ws).await?;
 
@@ -336,11 +331,11 @@ async fn full_duplex_protocol_round_trip_and_invalid_frame_errors() -> Result<()
                 request_id,
                 snapshot,
             } => {
-                assert!(matches!(
+                assert_matches!(
                     snapshot.turns.as_slice(),
                     [ConversationTurn::UserAudio { segments }]
                         if segments.len() == 1 && segments[0].len() == WINDOW_SAMPLES_16K
-                ));
+                );
                 Some(*request_id)
             }
             _ => None,

@@ -401,53 +401,50 @@ pub(super) fn inputs(m: usize, k: usize, fixture: usize) -> Result<Vec<f32>> {
     if fixture >= FIXTURES {
         return Err(Error::invalid("FP8 tuning fixture index"));
     }
-    Ok((0..length)
-        .map(|i| {
-            if m > 1 && i < k {
-                return 0.0;
+    Ok(Vec::from_fn(length, |i| {
+        if m > 1 && i < k {
+            return 0.0;
+        }
+        let base = (f32::from(u16::try_from((i % PERIOD) * STRIDE % PERIOD).unwrap_or_default())
+            - CENTER)
+            / DIVISOR;
+        let exponent = i32::try_from(i % EXPONENT_PERIOD).unwrap_or_default() - EXPONENT_OFFSET;
+        match fixture {
+            0 => base,
+            1 => {
+                if i.is_multiple_of(STRIDE) {
+                    base
+                } else {
+                    0.0
+                }
             }
-            let base =
-                (f32::from(u16::try_from((i % PERIOD) * STRIDE % PERIOD).unwrap_or_default())
-                    - CENTER)
+            2 => {
+                if i.is_multiple_of(2) {
+                    base.abs() * 2.0_f32.powi(exponent)
+                } else {
+                    -base.abs() * 2.0_f32.powi(exponent)
+                }
+            }
+            FIXTURE_RANDOM => {
+                let random = u64::try_from(i)
+                    .unwrap_or_default()
+                    .wrapping_mul(RANDOM_MULTIPLIER)
+                    .wrapping_add(RANDOM_SEED);
+                let random = random ^ (random >> RANDOM_SHIFT);
+                let magnitude = (f32::from(
+                    u16::try_from(random % u64::try_from(PERIOD).unwrap_or_default())
+                        .unwrap_or_default(),
+                ) - CENTER)
                     / DIVISOR;
-            let exponent = i32::try_from(i % EXPONENT_PERIOD).unwrap_or_default() - EXPONENT_OFFSET;
-            match fixture {
-                0 => base,
-                1 => {
-                    if i % STRIDE == 0 {
-                        base
-                    } else {
-                        0.0
-                    }
-                }
-                2 => {
-                    if i % 2 == 0 {
-                        base.abs() * 2.0_f32.powi(exponent)
-                    } else {
-                        -base.abs() * 2.0_f32.powi(exponent)
-                    }
-                }
-                FIXTURE_RANDOM => {
-                    let random = u64::try_from(i)
+                let exponent =
+                    i32::try_from(random % u64::try_from(EXPONENT_PERIOD).unwrap_or_default())
                         .unwrap_or_default()
-                        .wrapping_mul(RANDOM_MULTIPLIER)
-                        .wrapping_add(RANDOM_SEED);
-                    let random = random ^ (random >> RANDOM_SHIFT);
-                    let magnitude = (f32::from(
-                        u16::try_from(random % u64::try_from(PERIOD).unwrap_or_default())
-                            .unwrap_or_default(),
-                    ) - CENTER)
-                        / DIVISOR;
-                    let exponent =
-                        i32::try_from(random % u64::try_from(EXPONENT_PERIOD).unwrap_or_default())
-                            .unwrap_or_default()
-                            - EXPONENT_OFFSET;
-                    magnitude * 2.0_f32.powi(exponent)
-                }
-                _ => 0.0,
+                        - EXPONENT_OFFSET;
+                magnitude * 2.0_f32.powi(exponent)
             }
-        })
-        .collect())
+            _ => 0.0,
+        }
+    }))
 }
 
 impl Captured {

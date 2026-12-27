@@ -214,9 +214,9 @@ fn fixture(rows: usize, vocabulary: usize) -> Result<(Vec<f32>, Vec<u32>)> {
     let count = rows
         .checked_mul(vocabulary)
         .ok_or_else(|| Error::invalid("greedy fixture dimensions"))?;
-    let values: Vec<f32> = (0..count)
-        .map(|i| f32::from(i16::try_from(i % SAMPLE_PERIOD).unwrap_or_default() - SAMPLE_CENTER))
-        .collect();
+    let values: Vec<f32> = Vec::from_fn(count, |i| {
+        f32::from(i16::try_from(i % SAMPLE_PERIOD).unwrap_or_default() - SAMPLE_CENTER)
+    });
     let expected = values
         .chunks_exact(vocabulary)
         .map(|row| infer_sampling::sample(row, &infer_ir::Sampling::default(), 0, 0))

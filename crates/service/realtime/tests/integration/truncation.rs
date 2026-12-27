@@ -5,6 +5,7 @@ use infer_realtime::{
     SessionConfig, SessionEffects, SessionState, TALKER_FRAME_SAMPLES_24K, VadConfig,
     spoken_tokens_for_playback,
 };
+use std::assert_matches;
 
 #[test]
 fn spoken_token_mapping_accounts_for_preamble_and_clamps_to_emitted() {
@@ -115,10 +116,10 @@ fn barge_in_cancels_active_reply_drops_stale_deltas_and_truncates_history() {
         .on_audio_pcm16(&barge_audio, &mut engine, &mut effects)
         .unwrap();
     assert_eq!(effects.events, vec![ServerEvent::SpeechStarted]);
-    assert!(matches!(
+    assert_matches!(
         session.state(),
         SessionState::Interrupted { request_id, .. } if request_id == req_1
-    ));
+    );
     assert_eq!(
         engine.calls[1],
         RecordedCall::Cancel {
@@ -184,13 +185,13 @@ fn assert_turn_2_snapshot(call: &RecordedCall, expected_user_samples: usize) {
                 interrupted: true,
             }
         );
-        assert!(matches!(
+        assert_matches!(
             snapshot.turns.get(2),
             Some(ConversationTurn::UserAudio { segments })
                 if segments.len() == 1 && segments[0].len() == expected_user_samples
-        ));
+        );
     } else {
-        assert!(matches!(call, RecordedCall::Generate { .. }));
+        assert_matches!(call, RecordedCall::Generate { .. });
     }
 }
 

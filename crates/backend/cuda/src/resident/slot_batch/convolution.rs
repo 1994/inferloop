@@ -17,6 +17,8 @@ use infer_cuda_kernels::contract::{
 use infer_ir::{TensorNode, TensorOp};
 #[cfg(test)]
 use std::cell::Cell;
+#[cfg(test)]
+use std::mem::DropGuard;
 
 /// Record pooled convolution verification while staging `node.inputs[0]` inline for commit.
 /// Returns `Ok(true)` only when both the verify kernel and inline staging were recorded.
@@ -96,7 +98,7 @@ pub(in crate::resident) fn record_staged(
     };
     #[cfg(test)]
     if recorded {
-        BUILDS.set(BUILDS.get() + 1);
+        BUILDS.update(|n| n + 1);
     }
     Ok(recorded)
 }
@@ -226,7 +228,7 @@ pub(in crate::resident) fn record(
             .map_err(error)?;
     }
     #[cfg(test)]
-    BUILDS.set(BUILDS.get() + 1);
+    BUILDS.update(|n| n + 1);
     Ok(true)
 }
 
@@ -248,14 +250,6 @@ pub fn builds() -> usize {
 /// Compare with the original per-slot captures without adding a production configuration.
 #[cfg(test)]
 pub fn with_row_reference<T>(run: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            DISABLED.set(self.0);
-        }
-    }
-    let restore = Restore(DISABLED.replace(true));
-    let value = run();
-    drop(restore);
-    value
+    let _restore = DropGuard::new(DISABLED.replace(true), |prev| DISABLED.set(prev));
+    run()
 }

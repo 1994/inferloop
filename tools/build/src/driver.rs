@@ -60,7 +60,7 @@ impl CudaArch {
             "native" => return Ok(Self::Native),
             _ => {}
         }
-        let body = trimmed.strip_prefix("sm_").unwrap_or(trimmed);
+        let body = trimmed.trim_prefix("sm_");
         let compact = body.replace('.', "");
         let (digits, suffix) = compact
             .strip_suffix('a')

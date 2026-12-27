@@ -269,15 +269,13 @@ impl Driver {
         let mut name = ptr::null();
         // SAFETY: `get_error_name` writes a static string pointer for a non-success code.
         let status = unsafe { (self.get_error_name)(code, &raw mut name) };
-        let message = if status == 0 && !name.is_null() {
+        let report = if status == 0 && !name.is_null() {
             // SAFETY: the driver returned a NUL-terminated static string.
-            unsafe { CStr::from_ptr(name) }
-                .to_string_lossy()
-                .into_owned()
+            let name = unsafe { CStr::from_ptr(name) }.display();
+            format!("CUDA driver error: {name}")
         } else {
-            format!("driver code {code}")
+            format!("CUDA driver error: driver code {code}")
         };
-        let report = format!("CUDA driver error: {message}");
         if code == CUDA_ERROR_OUT_OF_MEMORY {
             return Err(Error::from_fault(Fault::DeviceOutOfMemory {
                 requested: None,

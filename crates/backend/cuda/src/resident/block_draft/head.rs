@@ -103,11 +103,7 @@ impl LibraryHead {
             .support
             .record(r.recording, gemm, [scales, buffer(channel_scales)?])
             .map_err(device_error)?;
-        if recorded {
-            Ok(())
-        } else {
-            Err(Error::invariant("warmed draft head was not recorded"))
-        }
+        recorded.ok_or_else(|| Error::invariant("warmed draft head was not recorded"))
     }
 }
 

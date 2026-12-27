@@ -21,24 +21,13 @@ const NAMESPACE_PROCESS_ID_SHIFT: u32 = 32;
 const MAX_EVENT_QUERY_LIMIT: usize = 4096;
 static NEXT_NAMESPACE: AtomicU64 = AtomicU64::new(0);
 fn next_namespace(clock: u64) -> Result<u64> {
-    let mut previous = NEXT_NAMESPACE.load(Ordering::Relaxed);
-    loop {
-        let next = previous
-            .max(clock)
-            .checked_add(1)
-            .ok_or_else(|| Error::invariant("observation session identities exhausted"))?;
-        match NEXT_NAMESPACE.compare_exchange_weak(
-            previous,
-            next,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => {
-                return Ok(next ^ (u64::from(process_id()) << NAMESPACE_PROCESS_ID_SHIFT));
-            }
-            Err(observed) => previous = observed,
-        }
-    }
+    let previous = NEXT_NAMESPACE
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
+            previous.max(clock).checked_add(1)
+        })
+        .map_err(|_| Error::invariant("observation session identities exhausted"))?;
+    let next = previous.max(clock) + 1;
+    Ok(next ^ (u64::from(process_id()) << NAMESPACE_PROCESS_ID_SHIFT))
 }
 
 pub struct Observations {

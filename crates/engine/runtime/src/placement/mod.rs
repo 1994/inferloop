@@ -50,17 +50,17 @@ impl ThreadPlacement {
     /// # Errors
     /// Rejects unsupported placement, inaccessible CPUs/nodes, or failed OS policy operations.
     pub fn scope<T>(&self, initialize: impl FnOnce() -> Result<T>) -> Result<T> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            let mut guard = native::Guard::enter(self)?;
-            let result = initialize();
-            guard.restore()?;
-            result
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            self.validate_platform()?;
-            initialize()
+        cfg_select! {
+            any(target_os = "linux", target_os = "macos") => {
+                let mut guard = native::Guard::enter(self)?;
+                let result = initialize();
+                guard.restore()?;
+                result
+            }
+            _ => {
+                self.validate_platform()?;
+                initialize()
+            }
         }
     }
     /// Handshake completes only after placement succeeds. Pools initialized by `run` use this policy.
@@ -95,23 +95,23 @@ impl ThreadPlacement {
     }
 
     fn enter_owner(&self) -> Result<PlacementReport> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            native::Guard::enter(self)?.retain()
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            self.validate_platform()?;
-            self.report()
+        cfg_select! {
+            any(target_os = "linux", target_os = "macos") => {
+                native::Guard::enter(self)?.retain()
+            }
+            _ => {
+                self.validate_platform()?;
+                self.report()
+            }
         }
     }
     /// # Errors
     /// Returns an OS error if effective CPU affinity cannot be read.
     pub fn report(&self) -> Result<PlacementReport> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let allowed_cpus = native::allowed_cpus()?;
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let allowed_cpus = CpuTopology::discover()?.allowed_cpus;
+        let allowed_cpus = cfg_select! {
+            any(target_os = "linux", target_os = "macos") => native::allowed_cpus()?,
+            _ => CpuTopology::discover()?.allowed_cpus,
+        };
         Ok(PlacementReport {
             cpu_binding: cfg!(target_os = "linux") && !self.cpus.is_empty(),
             numa: self.numa,

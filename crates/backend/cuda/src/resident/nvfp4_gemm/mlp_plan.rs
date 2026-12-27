@@ -338,10 +338,8 @@ const fn fp8_fused_candidate(projection: &Projection<'_>) -> Option<(usize, usiz
 /// nodes with no inputs at all.
 pub(in crate::resident) fn linear_input(node: &TensorNode) -> Option<TensorId> {
     use infer_ir::TensorOp;
-    match node.inputs.as_slice() {
-        &[input, _] if node.op == TensorOp::Linear => Some(input),
-        _ => None,
-    }
+    let &[input, _] = node.inputs.as_array()?;
+    (node.op == TensorOp::Linear).then_some(input)
 }
 
 fn multi_linear_plan(

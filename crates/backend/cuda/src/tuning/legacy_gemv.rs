@@ -175,12 +175,10 @@ fn capture(
     tile: LinearTiling,
 ) -> Result<Probe> {
     weight.validate(rows, columns)?;
-    let values = (0..columns)
-        .map(|i| {
-            f32::from(i16::try_from(i % SAMPLE_MODULUS).unwrap_or_default() - SAMPLE_CENTER)
-                / SAMPLE_SCALE
-        })
-        .collect();
+    let values = Vec::from_fn(columns, |i| {
+        f32::from(i16::try_from(i % SAMPLE_MODULUS).unwrap_or_default() - SAMPLE_CENTER)
+            / SAMPLE_SCALE
+    });
     let runtime = device.runtime();
     let input = runtime.upload(values)?;
     let output = runtime.zeros(rows)?;

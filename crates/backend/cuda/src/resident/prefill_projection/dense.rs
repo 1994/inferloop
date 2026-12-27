@@ -47,16 +47,14 @@ impl DensePlan {
 }
 
 fn geometry(node: &TensorNode, specs: &BTreeMap<TensorId, &TensorSpec>) -> Option<[usize; 2]> {
-    if node.op != TensorOp::Linear
-        || node.inputs.len() != 2
-        || node.outputs.len() != 1
-        || !node.states.is_empty()
-    {
+    let &[input_id, weight_id] = node.inputs.as_array()?;
+    let &[output_id] = node.outputs.as_array()?;
+    if node.op != TensorOp::Linear || !node.states.is_empty() {
         return None;
     }
-    let input = specs.get(&node.inputs[0])?;
-    let weight = specs.get(&node.inputs[1])?;
-    let output = specs.get(&node.outputs[0])?;
+    let input = specs.get(&input_id)?;
+    let weight = specs.get(&weight_id)?;
+    let output = specs.get(&output_id)?;
     let columns = input.elements().ok()?;
     let rows = output.elements().ok()?;
     if rows == 0

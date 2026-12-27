@@ -1,9 +1,10 @@
 use infer_test_support::fixtures as support;
 
-use infer_core::{Error, ModelId, RequestId, Result};
+use infer_core::{Error, ErrorCode, ModelId, RequestId, Result};
 use infer_ir::{CanonicalRequest, PrecisionPlan};
 use infer_kernel_api::KernelRegistry;
 use infer_runtime::{Engine, RuntimeConfig, RuntimeSnapshot};
+use std::assert_matches;
 use std::thread::sleep;
 use std::{time::Duration, time::Instant};
 
@@ -130,8 +131,9 @@ fn live_constraints_reject_checkpoint_and_replay_without_losing_generation() -> 
         .requests
         .insert(RequestId::ONE, engine.request(RequestId::ONE)?.clone());
     let (backend, registry) = fixture()?;
-    assert!(
-        matches!(Engine::restore(backend, &registry, injected), Err(error) if error.code == infer_core::ErrorCode::Unsupported)
+    assert_matches!(
+        Engine::restore(backend, &registry, injected).err(),
+        Some(error) if error.code == ErrorCode::Unsupported
     );
     let limit = Instant::now() + Duration::from_secs(5);
     while !engine.is_idle() {

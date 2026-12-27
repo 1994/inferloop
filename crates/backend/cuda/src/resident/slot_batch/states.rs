@@ -119,7 +119,7 @@ impl SlotStates {
             ));
         }
         let mut result = Self {
-            lanes: (0..width).map(|_| States::new()).collect(),
+            lanes: Vec::from_fn(width, |_| States::new()),
             roots: States::new(),
             families: BTreeMap::new(),
             shared_sparse: shared_sparse.cloned().unwrap_or_default(),

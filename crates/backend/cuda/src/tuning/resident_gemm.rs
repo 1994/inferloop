@@ -99,7 +99,7 @@ pub(crate) const fn search_trials(shape: ProjectionShape) -> usize {
     candidates.saturating_sub(1) + CONFIRMATION_TRIALS
 }
 #[cfg(test)]
-const HARDWARE_VALIDATION_BUDGET: Duration = Duration::from_secs(600);
+const HARDWARE_VALIDATION_BUDGET: Duration = Duration::from_mins(10);
 
 /// Shared by target/draft weights and every program created from one loaded model.
 ///
@@ -875,15 +875,13 @@ impl Captured {
         let length = m
             .checked_mul(k)
             .ok_or_else(|| Error::invalid("resident tuning input overflow"))?;
-        let values = (0..length)
-            .map(|i| {
-                (f32::from(
-                    u16::try_from((i % SAMPLE_PERIOD) * SAMPLE_STRIDE % SAMPLE_PERIOD)
-                        .unwrap_or_default(),
-                ) - SAMPLE_CENTER)
-                    / SAMPLE_DIVISOR
-            })
-            .collect();
+        let values = Vec::from_fn(length, |i| {
+            (f32::from(
+                u16::try_from((i % SAMPLE_PERIOD) * SAMPLE_STRIDE % SAMPLE_PERIOD)
+                    .unwrap_or_default(),
+            ) - SAMPLE_CENTER)
+                / SAMPLE_DIVISOR
+        });
         let runtime = device.runtime();
         let input = runtime.upload(values)?;
         let packed = runtime.zeros::<f4e2m1fnx2>(m * (k / 2))?;

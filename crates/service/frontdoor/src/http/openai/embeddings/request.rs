@@ -4,7 +4,6 @@ use infer_ir::Pooling;
 use serde::Deserialize;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
-use std::convert::Infallible;
 use std::fmt;
 use std::result::Result as StdResult;
 
@@ -187,7 +186,7 @@ pub(super) enum EmbeddingPart {
 struct UnknownFieldSeed<'a>(&'a str);
 
 impl<'de> DeserializeSeed<'de> for UnknownFieldSeed<'_> {
-    type Value = Infallible;
+    type Value = !;
 
     fn deserialize<D>(self, _: D) -> StdResult<Self::Value, D::Error>
     where
@@ -231,7 +230,7 @@ impl<'de> Deserialize<'de> for ImageUrlRef {
                     if key != "url" {
                         // Raised while the value is entered so `serde_path_to_error` records the
                         // key in the reported path.
-                        let _ = map.next_value_seed(UnknownFieldSeed(&key))?;
+                        map.next_value_seed(UnknownFieldSeed(&key))?;
                     }
                     if url.is_some() {
                         return Err(de::Error::duplicate_field("url"));

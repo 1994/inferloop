@@ -24,11 +24,14 @@ impl Capture<'_> {
         lane: usize,
         snapshot: &[StateTensor],
     ) -> Result<()> {
-        if self.mode != CaptureMode::Row(lane) || node.outputs.len() != 1 || node.states.len() != 1
-        {
+        let (true, Some(&[output_id]), Some(&[_])) = (
+            self.mode == CaptureMode::Row(lane),
+            node.outputs.as_array(),
+            node.states.as_array(),
+        ) else {
             return Err(error("checkpoint row capture bindings"));
-        }
-        let index = self.arena.slot(node.outputs[0]).map_err(error)?;
+        };
+        let index = self.arena.slot(output_id).map_err(error)?;
         let row = self.arena.row_memory(index, lane).map_err(error)?;
         self.checkpoint_state(node, &row, snapshot)
     }
@@ -40,10 +43,14 @@ impl Capture<'_> {
         node: &TensorNode,
         snapshot: &[StateTensor],
     ) -> Result<()> {
-        if self.mode != CaptureMode::Flat || node.outputs.len() != 1 || node.states.len() != 1 {
+        let (true, Some(&[output_id]), Some(&[_])) = (
+            self.mode == CaptureMode::Flat,
+            node.outputs.as_array(),
+            node.states.as_array(),
+        ) else {
             return Err(error("checkpoint flat capture bindings"));
-        }
-        let index = self.arena.slot(node.outputs[0]).map_err(error)?;
+        };
+        let index = self.arena.slot(output_id).map_err(error)?;
         let output = self.arena.memory(index).map_err(error)?;
         self.checkpoint_state(node, &output, snapshot)
     }

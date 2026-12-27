@@ -132,14 +132,12 @@ fn api() -> Option<&'static Api> {
 }
 
 fn check(status: i32, operation: &str) -> Result<()> {
-    if status == SUCCESS {
-        Ok(())
-    } else {
-        Err(Error::new(
+    (status == SUCCESS).ok_or_else(|| {
+        Error::new(
             ErrorCode::Backend,
             format!("nvJPEG {operation} failed: status {status}"),
-        ))
-    }
+        )
+    })
 }
 
 struct DecodeArgs {

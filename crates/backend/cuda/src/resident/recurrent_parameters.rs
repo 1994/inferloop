@@ -45,7 +45,7 @@ pub(super) fn prepare_parameters(
 
 /// Whether `node` is a recurrent state writer the fused verify/commit pair covers.
 pub(super) fn covers(node: &TensorNode) -> bool {
-    node.outputs.len() == 1
-        && node.states.len() == 1
+    node.outputs.as_array::<1>().is_some()
+        && node.states.as_array::<1>().is_some()
         && matches!(Recurrence::of(&node.op), Ok(Some(_)))
 }

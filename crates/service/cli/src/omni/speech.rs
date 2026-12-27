@@ -169,65 +169,64 @@ impl SpeechWorker {
                 meta.thinker_hidden_size
             )));
         }
-        #[cfg(cuda_backend)]
-        {
-            let engine = CudaBatchedEngine::open(
-                device_index,
-                talker_dir,
-                code2wav_dir,
-                meta,
-                special,
-                thinker_embeds,
-                codec_embeds,
-            )?;
-            let (tx, rx) = mpsc::channel::<SpeechJob>(SPEECH_JOB_QUEUE_CAPACITY);
-            let sender = tx.clone();
-            let handle = thread::Builder::new()
-                .name("infer-omni-speech".to_owned())
-                .spawn(move || engine.run_loop(rx))
-                .map_err(|e| Error::invalid(format!("spawn speech worker thread: {e}")))?;
-            Ok((
-                Self {
-                    tx: Some(tx),
-                    handle: Some(handle),
-                },
-                sender,
-            ))
-        }
-        #[cfg(not(cuda_backend))]
-        let mut synth = SpeechSynthesizer::open(
-            device_index,
-            talker_dir,
-            code2wav_dir,
-            meta,
-            special,
-            thinker_embeds,
-            codec_embeds,
-        )?;
-        #[cfg(not(cuda_backend))]
-        {
-            let (tx, mut rx) = mpsc::channel::<SpeechJob>(SPEECH_JOB_QUEUE_CAPACITY);
-            let sender = tx.clone();
-            let handle = thread::Builder::new()
-                .name("infer-omni-speech".to_owned())
-                .spawn(move || {
-                    while let Some(job) = rx.blocking_recv() {
-                        let cancel = Arc::clone(&job.cancel_flag);
-                        let request_id = job.request_id;
-                        let result = synth.run_job(job, &cancel);
-                        if let Err(ref err) = result {
-                            warn!(request = request_id.get(), error = %err, "omni speech synthesis failed");
+        cfg_select! {
+            cuda_backend => {
+                let engine = CudaBatchedEngine::open(
+                    device_index,
+                    talker_dir,
+                    code2wav_dir,
+                    meta,
+                    special,
+                    thinker_embeds,
+                    codec_embeds,
+                )?;
+                let (tx, rx) = mpsc::channel::<SpeechJob>(SPEECH_JOB_QUEUE_CAPACITY);
+                let sender = tx.clone();
+                let handle = thread::Builder::new()
+                    .name("infer-omni-speech".to_owned())
+                    .spawn(move || engine.run_loop(rx))
+                    .map_err(|e| Error::invalid(format!("spawn speech worker thread: {e}")))?;
+                Ok((
+                    Self {
+                        tx: Some(tx),
+                        handle: Some(handle),
+                    },
+                    sender,
+                ))
+            }
+            _ => {
+                let mut synth = SpeechSynthesizer::open(
+                    device_index,
+                    talker_dir,
+                    code2wav_dir,
+                    meta,
+                    special,
+                    thinker_embeds,
+                    codec_embeds,
+                )?;
+                let (tx, mut rx) = mpsc::channel::<SpeechJob>(SPEECH_JOB_QUEUE_CAPACITY);
+                let sender = tx.clone();
+                let handle = thread::Builder::new()
+                    .name("infer-omni-speech".to_owned())
+                    .spawn(move || {
+                        while let Some(job) = rx.blocking_recv() {
+                            let cancel = Arc::clone(&job.cancel_flag);
+                            let request_id = job.request_id;
+                            let result = synth.run_job(job, &cancel);
+                            if let Err(ref err) = result {
+                                warn!(request = request_id.get(), error = %err, "omni speech synthesis failed");
+                            }
                         }
-                    }
-                })
-                .map_err(|e| Error::invalid(format!("spawn speech worker thread: {e}")))?;
-            Ok((
-                Self {
-                    tx: Some(tx),
-                    handle: Some(handle),
-                },
-                sender,
-            ))
+                    })
+                    .map_err(|e| Error::invalid(format!("spawn speech worker thread: {e}")))?;
+                Ok((
+                    Self {
+                        tx: Some(tx),
+                        handle: Some(handle),
+                    },
+                    sender,
+                ))
+            }
         }
     }
 }

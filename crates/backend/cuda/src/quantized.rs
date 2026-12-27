@@ -47,7 +47,7 @@ impl CudaDevice {
     ) -> Result<Allocation<f32>> {
         self.target().require_native_nvfp4()?;
         let (rows, columns) = shape(x, w, 2)?;
-        if columns % NVFP4_GROUP_SIZE != 0
+        if !columns.is_multiple_of(NVFP4_GROUP_SIZE)
             || scales.shape() != [rows, columns / NVFP4_GROUP_SIZE]
             || !global_scale.is_finite()
             || global_scale <= 0.0

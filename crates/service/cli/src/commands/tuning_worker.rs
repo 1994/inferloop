@@ -30,7 +30,7 @@ pub(super) const WORKER_ENV: &str = "INFER_INTERNAL_CUDA_TUNING_WORKER";
 pub(super) const SERIAL_WIDTH: usize = 1;
 /// The marker's mode; the launcher appends `:<allocatable bytes>` it measured before starting.
 pub(super) const WORKER_VALUE: &str = "prepare";
-const PREPARATION_TIMEOUT: Duration = Duration::from_secs(600);
+const PREPARATION_TIMEOUT: Duration = Duration::from_mins(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Bound on waiting for a sent group SIGKILL to arrive before aborting instead.
 const SELF_KILL_GRACE: Duration = Duration::from_secs(1);

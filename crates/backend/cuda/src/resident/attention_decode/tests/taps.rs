@@ -7,6 +7,8 @@ use crate::{device::CudaDevice, resident::ProgramWeights, tuning::attention::Cho
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{Buffer, Recording};
 use infer_ir::{DataflowGraph, TensorOp};
+#[cfg(feature = "cuda-tile")]
+use std::mem::DropGuard;
 use std::{cell::Cell, collections::BTreeMap};
 thread_local! {
     static FORCED: Cell<Option<Choice>> = const { Cell::new(None) };
@@ -17,13 +19,7 @@ pub fn forced_choice() -> Option<Choice> {
 /// Forces a choice for the cuTile attention checks, which build under `cuda` only.
 #[cfg(feature = "cuda-tile")]
 pub fn with_choice<T>(choice: Choice, run: impl FnOnce() -> T) -> T {
-    struct Restore(Option<Choice>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            FORCED.set(self.0);
-        }
-    }
-    let _restore = Restore(FORCED.replace(Some(choice)));
+    let _restore = DropGuard::new(FORCED.replace(Some(choice)), |prev| FORCED.set(prev));
     run()
 }
 #[cfg_attr(

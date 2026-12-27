@@ -13,6 +13,8 @@ use infer_core::Result;
 use infer_cuda_kernels::contract::{Buffer, Kernels, PoolGemvPlan, Recording};
 #[cfg(test)]
 use std::cell::Cell;
+#[cfg(test)]
+use std::mem::DropGuard;
 /// The pooled dense choice that records for a `shape` projection of `weight`, or `None` when
 /// the native path records instead.
 pub(super) fn lowered(weight: Format, shape: ProjectionShape, choice: Choice) -> Option<Choice> {
@@ -60,7 +62,7 @@ pub(super) fn record(
         choice.record((kernels, scope), weight, input, output, columns, tile)?;
     }
     #[cfg(test)]
-    CAPTURES.with(|n| n.set(n.get() + 1));
+    CAPTURES.update(|n| n + 1);
     Ok(())
 }
 
@@ -75,20 +77,14 @@ std::thread_local! {
 }
 #[cfg(test)]
 fn enabled() -> bool {
-    ENABLED.with(Cell::get)
+    ENABLED.get()
 }
 #[cfg(test)]
 pub fn captures() -> usize {
-    CAPTURES.with(Cell::get)
+    CAPTURES.get()
 }
 #[cfg(test)]
 pub fn with_pool_gemv<T>(enabled: bool, run: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            ENABLED.with(|n| n.set(self.0));
-        }
-    }
-    let _restore = Restore(ENABLED.with(|n| n.replace(enabled)));
+    let _restore = DropGuard::new(ENABLED.replace(enabled), |prev| ENABLED.set(prev));
     run()
 }

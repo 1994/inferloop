@@ -84,22 +84,13 @@ impl CreditPool {
     /// # Errors
     /// Rejects exhausted units/reader slots. It never allocates a new lease.
     pub fn reserve(&self, units: usize) -> Result<CreditLease> {
-        let mut used = self.budget.used.load(Ordering::Acquire);
-        loop {
-            let total = used
-                .checked_add(units)
-                .filter(|total| self.budget.limit.is_none_or(|limit| *total <= limit))
-                .ok_or_else(|| Error::new(ErrorCode::Capacity, "host storage credits exhausted"))?;
-            match self.budget.used.compare_exchange_weak(
-                used,
-                total,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => used = actual,
-            }
-        }
+        self.budget
+            .used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(units)
+                    .filter(|total| self.budget.limit.is_none_or(|limit| *total <= limit))
+            })
+            .map_err(|_| Error::new(ErrorCode::Capacity, "host storage credits exhausted"))?;
         for slot in &self.slots {
             if slot.retired.load(Ordering::Acquire)
                 || slot

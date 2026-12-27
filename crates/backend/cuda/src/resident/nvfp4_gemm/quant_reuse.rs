@@ -7,6 +7,8 @@ use infer_ir::{DataflowGraph, TensorNode, TensorOp};
 #[cfg(test)]
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
+use std::mem::DropGuard;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuantKind {
@@ -81,21 +83,21 @@ impl QuantPairPlan {
             .filter_map(|tensor| tensor.elements().ok().map(|size| (tensor.id, size)))
             .collect();
         let eligible = |node: &TensorNode| {
+            let &[input_id, weight_id] = node.inputs.as_array()?;
+            let &[output_id] = node.outputs.as_array()?;
             if node.op != TensorOp::Linear
-                || node.inputs.len() != 2
-                || node.outputs.len() != 1
                 || !node.states.is_empty()
-                || constant(node.inputs[0])
-                || node.outputs[0] == node.inputs[0]
+                || constant(input_id)
+                || output_id == input_id
             {
                 return None;
             }
-            let columns = *sizes.get(&node.inputs[0])?;
-            let outputs = *sizes.get(&node.outputs[0])?;
+            let columns = *sizes.get(&input_id)?;
+            let outputs = *sizes.get(&output_id)?;
             if columns == 0 || outputs == 0 {
                 return None;
             }
-            Some((node.inputs[0], columns, contract(node.inputs[1])?))
+            Some((input_id, columns, contract(weight_id)?))
         };
         let mut roles = vec![None; graph.nodes.len()];
         let mut index = 0;
@@ -344,19 +346,11 @@ thread_local! {
 }
 #[cfg(test)]
 fn enabled() -> bool {
-    ENABLED.with(Cell::get)
+    ENABLED.get()
 }
 /// Applies only to workspaces constructed on this thread; unwinding restores the preference.
 #[cfg(test)]
 pub fn with_quant_reuse_disabled<T>(run: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            ENABLED.with(|enabled| enabled.set(self.0));
-        }
-    }
-    let restore = Restore(ENABLED.with(|enabled| enabled.replace(false)));
-    let result = run();
-    drop(restore);
-    result
+    let _restore = DropGuard::new(ENABLED.replace(false), |prev| ENABLED.set(prev));
+    run()
 }

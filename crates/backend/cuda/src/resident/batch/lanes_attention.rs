@@ -254,7 +254,7 @@ impl BatchBuilder<'_> {
         )
         .map_err(error)?;
         #[cfg(test)]
-        RECORDED.set(RECORDED.get() + 1);
+        RECORDED.update(|n| n + 1);
         Ok(())
     }
 }

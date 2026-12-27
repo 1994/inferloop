@@ -284,15 +284,13 @@ fn build_code2wav_stage(
         .and_then(|v| v.checked_mul(head_dim))
         .and_then(|v| v.checked_mul(KV_PAIR))
         .ok_or_else(|| Error::invalid("code2wav sliding-window KV shape overflow"))?;
-    let state = (0..cfg.num_hidden_layers)
-        .map(|layer| StateRequirement {
-            layer,
-            kind: StateKind::AttentionKv,
-            dtype: DType::Bf16,
-            elements: kv_elements,
-            per_token: false,
-        })
-        .collect();
+    let state = Vec::from_fn(cfg.num_hidden_layers, |layer| StateRequirement {
+        layer,
+        kind: StateKind::AttentionKv,
+        dtype: DType::Bf16,
+        elements: kv_elements,
+        per_token: false,
+    });
     let carried_bytes = code2wav_carried_bytes(cfg, kv_elements)?;
     let model = ModelIr {
         id,

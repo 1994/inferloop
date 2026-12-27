@@ -699,13 +699,11 @@ fn read_url(
 }
 
 fn require_local(source: SourcePolicy, url: &str) -> Result<()> {
-    if source == SourcePolicy::TrustedLocal {
-        Ok(())
-    } else {
-        Err(Error::unsupported(format!(
+    (source == SourcePolicy::TrustedLocal).ok_or_else(|| {
+        Error::unsupported(format!(
             "public media input cannot reference server-local path {url:?}"
-        )))
-    }
+        ))
+    })
 }
 
 fn read_file(path: &Path, limit: Option<usize>) -> Result<Vec<u8>> {

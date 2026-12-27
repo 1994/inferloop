@@ -93,7 +93,7 @@ impl PhaseScope {
     }
     pub(super) fn bind(records: Option<PhaseRecords>, timer: Option<TimerBinding>) -> Self {
         Self {
-            previous: PHASES.with(|slot| slot.replace(records)),
+            previous: PHASES.replace(records),
             previous_timer: bind_timer(timer),
         }
     }
@@ -112,7 +112,7 @@ impl PhaseScope {
 }
 impl Drop for PhaseScope {
     fn drop(&mut self) {
-        PHASES.with(|slot| slot.replace(self.previous.take()));
+        PHASES.set(self.previous.take());
         bind_timer(self.previous_timer.take());
     }
 }
@@ -146,7 +146,7 @@ pub(super) async fn idle_cause_async<T>(cause: IdleCause, body: impl Future<Outp
 }
 
 pub(super) fn phase<T>(phase: ExecutionPhase, body: impl FnOnce() -> T) -> T {
-    let records = PHASES.with(|slot| slot.borrow().clone());
+    let records = PHASES.with_borrow(Clone::clone);
     let started = records.as_ref().map(|_| Instant::now());
     transition(|timer, device| timer.enter(device, phase.timed()));
     let result = body();
@@ -155,7 +155,7 @@ pub(super) fn phase<T>(phase: ExecutionPhase, body: impl FnOnce() -> T) -> T {
     result
 }
 pub(super) async fn phase_async<T>(phase: ExecutionPhase, body: impl Future<Output = T>) -> T {
-    let records = PHASES.with(|slot| slot.borrow().clone());
+    let records = PHASES.with_borrow(Clone::clone);
     let started = records.as_ref().map(|_| Instant::now());
     transition(|timer, device| timer.enter(device, phase.timed()));
     let result = body.await;
@@ -322,11 +322,11 @@ pub(super) fn memory(
         return;
     };
     let allocatable = free.saturating_add(reusable).min(total);
-    let incremental = PREVIOUS_ALLOCATABLE.with(|previous| {
-        let incremental = memory_increment(stage, *previous.borrow(), allocatable);
-        *previous.borrow_mut() = Some(allocatable);
-        incremental
-    });
+    let incremental = memory_increment(
+        stage,
+        PREVIOUS_ALLOCATABLE.replace(Some(allocatable)),
+        allocatable,
+    );
     append_allocation_record(
         path,
         &serde_json::json!({

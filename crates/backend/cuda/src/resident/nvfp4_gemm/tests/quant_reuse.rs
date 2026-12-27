@@ -4,6 +4,7 @@ use infer_core::TensorId;
 use infer_core::{OpId, Result};
 use infer_ir::{DType, TensorNode, TensorSpec, TensorStorage};
 use infer_ir::{DataflowGraph, TensorOp};
+use std::assert_matches;
 
 fn graph() -> Result<DataflowGraph> {
     let mut graph = DataflowGraph::default();
@@ -57,8 +58,8 @@ fn only_matching_adjacent_projection_contracts_are_certified() -> Result<()> {
         QuantKind::Fp4(1.0_f32.to_bits()),
     ] {
         let plan = plan(&graph, [Some(kind); 2]);
-        assert!(matches!(plan.role(0), Some(QuantPairRole::First(_))));
-        assert!(matches!(plan.role(1), Some(QuantPairRole::Second { .. })));
+        assert_matches!(plan.role(0), Some(QuantPairRole::First(_)));
+        assert_matches!(plan.role(1), Some(QuantPairRole::Second { .. }));
         assert_eq!(plan.role(0).map(QuantPairRole::kind), Some(kind));
         assert_eq!(plan.role(1).map(QuantPairRole::kind), Some(kind));
         assert_eq!(plan.role(2), None);
@@ -244,9 +245,9 @@ fn triple_graph() -> Result<DataflowGraph> {
 fn unequal_output_widths_and_three_consumers_share_one_quantizer() -> Result<()> {
     let graph = triple_graph()?;
     let plan = plan(&graph, [Some(QuantKind::Fp8Token); 2]);
-    assert!(matches!(plan.role(0), Some(QuantPairRole::First(_))));
-    assert!(matches!(plan.role(1), Some(QuantPairRole::Second { .. })));
-    assert!(matches!(plan.role(2), Some(QuantPairRole::Second { .. })));
+    assert_matches!(plan.role(0), Some(QuantPairRole::First(_)));
+    assert_matches!(plan.role(1), Some(QuantPairRole::Second { .. }));
+    assert_matches!(plan.role(2), Some(QuantPairRole::Second { .. }));
     assert_eq!(plan.role(3), None);
     let mut reuse = CaptureQuantReuse::default();
     reuse.set_enabled(true);

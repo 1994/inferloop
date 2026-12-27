@@ -10,6 +10,8 @@ use infer_cuda_kernels::contract::catalog::{
 use infer_cuda_kernels::contract::{DecodeBuffers, KvBuffers, Owner, Recording};
 #[cfg(test)]
 use std::cell::Cell;
+#[cfg(test)]
+use std::mem::DropGuard;
 use std::sync::Arc;
 use std::sync::OnceLock;
 mod shared;
@@ -166,7 +168,7 @@ impl Support {
         .record(recording, keep)
         .map_err(device_error)?;
         #[cfg(test)]
-        CAPTURES.set(CAPTURES.get() + 1);
+        CAPTURES.update(|n| n + 1);
         Ok(())
     }
 }
@@ -186,16 +188,8 @@ pub fn captures() -> usize {
 }
 #[cfg(test)]
 pub fn without_oxide<T>(f: impl FnOnce() -> T) -> T {
-    struct Reset(bool);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            DISABLED.set(self.0);
-        }
-    }
-    let guard = Reset(DISABLED.replace(true));
-    let result = f();
-    drop(guard);
-    result
+    let _restore = DropGuard::new(DISABLED.replace(true), |prev| DISABLED.set(prev));
+    f()
 }
 
 pub fn artifact_identity() -> &'static str {

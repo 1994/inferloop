@@ -21,6 +21,8 @@ use infer_core::{Error, Result};
 #[cfg(test)]
 use std::cell::Cell;
 use std::collections::BTreeMap;
+#[cfg(test)]
+use std::mem::DropGuard;
 use std::sync::{Mutex, OnceLock};
 
 /// Name of this family's records in the tuning table.
@@ -340,30 +342,25 @@ std::thread_local! {
 }
 #[cfg(test)]
 pub fn capture_counts() -> (usize, usize) {
-    CAPTURES.with(Cell::get)
+    CAPTURES.get()
 }
 #[cfg(test)]
 pub fn recorded_config(config: GemmConfig) -> GemmConfig {
-    let baseline_only = BASELINE_ONLY.with(Cell::get);
-    CAPTURES.with(|count| {
-        let (tuned, reference) = count.get();
-        count.set(if baseline_only {
+    let baseline_only = BASELINE_ONLY.get();
+    CAPTURES.update(|(tuned, reference)| {
+        if baseline_only {
             (tuned, reference + 1)
         } else {
             (tuned + 1, reference)
-        });
+        }
     });
     if baseline_only { baseline() } else { config }
 }
 #[cfg(test)]
 pub fn with_baseline<T>(run: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            BASELINE_ONLY.with(|enabled| enabled.set(self.0));
-        }
-    }
-    let _restore = Restore(BASELINE_ONLY.with(|enabled| enabled.replace(true)));
+    let _restore = DropGuard::new(BASELINE_ONLY.replace(true), |prev| {
+        BASELINE_ONLY.set(prev);
+    });
     run()
 }
 

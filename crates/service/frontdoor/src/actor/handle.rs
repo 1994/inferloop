@@ -51,22 +51,15 @@ impl RuntimeHandle {
     /// # Errors
     /// Returns capacity if the request identity space is exhausted.
     pub fn allocate_request_id(&self) -> Result<RequestId> {
-        use std::sync::atomic::Ordering;
-        let mut previous = self.request_ids.load(Ordering::Relaxed);
-        loop {
-            let next = previous
-                .checked_add(1)
-                .ok_or_else(|| Error::new(ErrorCode::Capacity, "request identities exhausted"))?;
-            match self.request_ids.compare_exchange_weak(
-                previous,
-                next,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return RequestId::new(next),
-                Err(current) => previous = current,
-            }
-        }
+        let previous = self
+            .request_ids
+            .try_update(
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+                |previous| previous.checked_add(1),
+            )
+            .map_err(|_| Error::new(ErrorCode::Capacity, "request identities exhausted"))?;
+        RequestId::new(previous + 1)
     }
     #[must_use]
     pub fn cpu_pool(&self) -> CpuPool {
@@ -215,9 +208,7 @@ impl RuntimeHandle {
                 .max(self.config.device_control_timeout_ms),
         );
         for response in responses {
-            let result = Self::reply_with_budget(response, budget)
-                .await
-                .and_then(|r| r);
+            let result = Self::reply_with_budget(response, budget).await.flatten();
             if let Err(err) = result {
                 abandon.settle(&Err::<(), _>(err.clone()));
                 return Err(err);

@@ -1,6 +1,7 @@
 use super::*;
 use infer_ir::Modality;
 use infer_ir::TensorStorage;
+use std::assert_matches;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::read;
 use std::path::Path;
@@ -83,7 +84,7 @@ fn the_published_configuration_runs_the_middle_layers_three_times() -> Result<()
             relative_extent: 1024
         }
     );
-    assert!(matches!(
+    assert_matches!(
         model.feed_forward,
         FeedForward::Moe {
             experts: 128,
@@ -93,7 +94,7 @@ fn the_published_configuration_runs_the_middle_layers_three_times() -> Result<()
             shared_intermediate: None,
             ..
         }
-    ));
+    );
     // Every application owns its KV and its four convolution windows.
     assert_eq!(model.state.len(), 48 * 5);
     let windows: Vec<usize> = model

@@ -284,11 +284,7 @@ impl Workspace {
                 extents,
             },
         )?;
-        if recorded {
-            Ok(())
-        } else {
-            Err(error("FP4 library projection was not prepared"))
-        }
+        recorded.ok_or_else(|| error("FP4 library projection was not prepared"))
     }
 
     /// Quantize the shared gate and up input, unless the norm before it already wrote the codes.

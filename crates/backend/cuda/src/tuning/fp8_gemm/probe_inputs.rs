@@ -38,14 +38,14 @@ impl Scope {
             limit,
         };
         Ok(Self {
-            previous: INPUTS.with(|inputs| inputs.replace(Some(cache))),
+            previous: INPUTS.replace(Some(cache)),
             _thread: PhantomData,
         })
     }
 }
 impl Drop for Scope {
     fn drop(&mut self) {
-        INPUTS.with(|inputs| *inputs.borrow_mut() = self.previous.take());
+        INPUTS.set(self.previous.take());
     }
 }
 pub(super) fn upload(
@@ -56,9 +56,8 @@ pub(super) fn upload(
 ) -> Result<Allocation<f32>> {
     let [rows, columns] = shape;
     let key = (rows, columns, fixture);
-    let remembered = INPUTS.with(|inputs| {
+    let remembered = INPUTS.with_borrow(|inputs| {
         inputs
-            .borrow()
             .as_ref()
             .filter(|cache| cache.device.shares_stream(device.tile()))
             .and_then(|cache| cache.inputs.get(&key).cloned())
@@ -71,8 +70,8 @@ pub(super) fn upload(
         .and_then(|elements| elements.checked_mul(F32_BYTES))
         .ok_or_else(|| Error::invalid("FP8 probe input byte overflow"))?;
     let input = device.runtime().upload(values()?)?;
-    INPUTS.with(|inputs| {
-        if let Some(cache) = inputs.borrow_mut().as_mut()
+    INPUTS.with_borrow_mut(|inputs| {
+        if let Some(cache) = inputs.as_mut()
             && cache.device.shares_stream(device.tile())
             && cache
                 .bytes

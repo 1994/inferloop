@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use infer_kernel_api::KernelRegistry;
 use infer_spi::{BackendDescription, BackendProvider, SchedulingPolicy};
+use std::assert_matches;
 use std::collections::BTreeMap;
 use std::sync::Weak;
 use std::sync::atomic::Ordering;
@@ -733,10 +734,10 @@ fn backend_failures_and_invalid_completions_release_all_owned_state() {
         }
         finish(&mut e, 0);
         for id in 1..=4 {
-            assert!(matches!(
+            assert_matches!(
                 e.request(RequestId::new(id).unwrap()).unwrap().status,
                 RequestStatus::Finished(FinishReason::Failed(_))
-            ));
+            );
         }
         assert_eq!(e.inspect().state.allocated_pages, 0);
     }
@@ -1007,13 +1008,13 @@ fn in_flight_cancel_retains_state_until_completion() {
     assert_eq!(e.inspect().state.sequence_count, 1);
     let events = e.tick(2).unwrap();
     assert_eq!(e.inspect().state.allocated_pages, 0);
-    assert!(matches!(
+    assert_matches!(
         &events[0],
         EngineOutput::Finished(CompletedRequest {
             reason: FinishReason::Cancelled,
             ..
         })
-    ));
+    );
     e.check_invariants().unwrap();
 }
 struct EmptyPolicy;
@@ -1306,10 +1307,10 @@ fn a_failed_request_keeps_its_error_code() {
         assert!(run_to_idle(&mut e, 0));
     });
     let record = e.request(RequestId::ONE).unwrap();
-    assert!(matches!(
+    assert_matches!(
         record.status,
         RequestStatus::Finished(FinishReason::Failed(_))
-    ));
+    );
     assert_eq!(record.termination.error, Some(ErrorCode::Backend));
     assert_eq!(record.termination.stage, Some(RequestStage::Prefill));
     let logged = lines.request(1);

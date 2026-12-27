@@ -42,19 +42,15 @@ pub fn suite<D: Device>(device: &D, foreign: &D) -> Result<()> {
 }
 
 fn expect(condition: bool, message: &'static str) -> Result<()> {
-    if condition {
-        Ok(())
-    } else {
-        Err(Error::invariant(message))
-    }
+    condition.ok_or_else(|| Error::invariant(message))
 }
 
 /// A byte pattern distinct at every offset of a run, so a misplaced copy cannot match.
 fn pattern(bytes: u64, seed: u8) -> Result<Vec<u8>> {
     let len = usize::try_from(bytes).map_err(|_| Error::invalid("pattern length"))?;
-    Ok((0..len)
-        .map(|i| u8::try_from(i % usize::from(u8::MAX)).unwrap_or_default() ^ seed)
-        .collect())
+    Ok(Vec::from_fn(len, |i| {
+        u8::try_from(i % usize::from(u8::MAX)).unwrap_or_default() ^ seed
+    }))
 }
 
 fn read_range<D: Device>(

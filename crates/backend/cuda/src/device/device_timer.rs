@@ -261,15 +261,12 @@ impl DeviceTimer {
 /// are never counted as idle.
 pub(super) fn intra_step_idle(marks: &[TimedMark]) -> IdleBreakdown {
     let mut idle = IdleBreakdown::default();
-    for window in marks.windows(2) {
-        let [(start, phase, _), (end, _, causes)] = window else {
-            continue;
-        };
-        if *phase != TimedPhase::Other {
+    for &[(start, phase, _), (end, _, causes)] in marks.array_windows() {
+        if phase != TimedPhase::Other {
             continue;
         }
-        let gap_ns = end.saturating_sub(*start);
-        idle.add_gap(gap_ns, *causes);
+        let gap_ns = end.saturating_sub(start);
+        idle.add_gap(gap_ns, causes);
     }
     idle
 }
@@ -278,21 +275,18 @@ pub(super) fn intra_step_idle(marks: &[TimedMark]) -> IdleBreakdown {
 /// phase; empty stretches drop and adjacent stretches of one phase merge.
 pub(super) fn intervals(marks: &[(u64, TimedPhase)]) -> Vec<TimedInterval> {
     let mut intervals: Vec<TimedInterval> = Vec::with_capacity(marks.len());
-    for window in marks.windows(2) {
-        let [(start, phase), (end, _)] = window else {
-            continue;
-        };
-        let duration = end.saturating_sub(*start);
+    for &[(start, phase), (end, _)] in marks.array_windows() {
+        let duration = end.saturating_sub(start);
         if duration == 0 {
             continue;
         }
         match intervals.last_mut() {
-            Some(last) if last.phase == *phase && last.end_ns() == *start => {
+            Some(last) if last.phase == phase && last.end_ns() == start => {
                 last.duration_ns = last.duration_ns.saturating_add(duration);
             }
             _ => intervals.push(TimedInterval {
-                phase: *phase,
-                start_ns: *start,
+                phase,
+                start_ns: start,
                 duration_ns: duration,
             }),
         }
