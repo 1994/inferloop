@@ -2,8 +2,8 @@ use super::*;
 use infer_core::{OpId, TensorId};
 use infer_ir::{
     AffineFormat, FusedRun, GateActivation, GatedProduct, GroupedIntFormat, RelativeBias,
-    RouteScoring, SigmoidGatedNorm, TensorNode, TensorOp, TensorSpec, TensorStorage,
-    ValueHeadOrder,
+    RouteScoring, SigmoidGatedNorm, SparseAttention, TensorNode, TensorOp, TensorSpec,
+    TensorStorage, ValueHeadOrder,
 };
 use std::collections::BTreeMap;
 
@@ -235,12 +235,102 @@ fn storage_encodings_follow_input_order() -> Result<()> {
 
 #[test]
 fn operators_without_a_dense_abi_and_quantized_storage_are_rejected() -> Result<()> {
-    let (node, specs) = lowered_node(TensorOp::Concat, &[1], &[(2, 8)])?;
-    assert!(NodeArgs::lower(&node, &specs, &[StorageEncoding::F32], PAGES).is_err());
+    let bidir_with_sinks = TensorOp::Attention {
+        query_heads: 4,
+        kv_heads: 2,
+        head_dim: 16,
+        window: None,
+        bias: None,
+        sinks: true,
+        bidirectional: true,
+        scale: None,
+        sparse: None,
+    };
+    let (node, specs) = lowered_node(bidir_with_sinks, &[1, 2, 3, 4], &[(5, 64)])?;
+    assert!(NodeArgs::lower(&node, &specs, &[StorageEncoding::F32; 4], PAGES).is_err());
     assert!(StorageEncoding::from_dtype(DType::Fp8E4M3).is_err());
     let grouped = StorageEncoding::Grouped(GroupedIntFormat::Q4K);
     let (node, specs) = lowered_node(TensorOp::Silu, &[1], &[(2, 8)])?;
     assert!(NodeArgs::lower(&node, &specs, &[grouped], PAGES).is_err());
+    Ok(())
+}
+
+#[test]
+fn subtract_concat_media_feature_and_unencoded_lowering_carry_expected_scalars() -> Result<()> {
+    let (sub_node, sub_specs) = lowered_node(TensorOp::Subtract, &[1, 2], &[(3, 16)])?;
+    let NodeArgs::Binary(sub) = NodeArgs::lower_unencoded(&sub_node, &sub_specs, PAGES)? else {
+        panic!("subtract lowers to BinaryArgs");
+    };
+    assert_eq!(
+        (sub.width, sub.function),
+        (16, BinaryFunction::Subtract.code())
+    );
+
+    let (cat_node, cat_specs) = lowered_node(TensorOp::Concat, &[1, 2], &[(3, 32)])?;
+    let NodeArgs::Concat(cat) = NodeArgs::lower_unencoded(&cat_node, &cat_specs, PAGES)? else {
+        panic!("concat lowers to ConcatArgs");
+    };
+    assert_eq!(cat.width, 32);
+
+    let (media_node, media_specs) =
+        lowered_node(TensorOp::MediaFeature { index: 2 }, &[1], &[(2, 64)])?;
+    let NodeArgs::MediaFeature(media) =
+        NodeArgs::lower_unencoded(&media_node, &media_specs, PAGES)?
+    else {
+        panic!("media feature lowers to MediaFeatureArgs");
+    };
+    assert_eq!((media.width, media.active, media.index), (64, 0, 2));
+
+    // ExpertLinear with many expert matrices and DepthMix with > INPUT_SLOTS sources both lower
+    // cleanly without requiring per-slot StorageEncoding arrays.
+    let (expert_node, expert_specs) = lowered_node(
+        TensorOp::ExpertLinear {
+            experts: 8,
+            active: 2,
+            input: 16,
+            output: 32,
+            routed_input: true,
+        },
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        &[(11, 64)],
+    )?;
+    let NodeArgs::ExpertLinear(expert) =
+        NodeArgs::lower_unencoded(&expert_node, &expert_specs, PAGES)?
+    else {
+        panic!("expert linear lowers to ExpertLinearArgs");
+    };
+    assert_eq!(
+        (
+            expert.inputs,
+            expert.outputs,
+            expert.experts,
+            expert.active,
+            expert.routed
+        ),
+        (16, 32, 8, 2, 1)
+    );
+
+    let (mix_node, mix_specs) = lowered_node(
+        TensorOp::DepthMix {
+            queries: 2,
+            hidden: 16,
+            epsilon: 1e-5,
+        },
+        &[1, 2, 3, 4, 5, 6, 7, 8],
+        &[(9, 16), (10, 16)],
+    )?;
+    let NodeArgs::DepthMix(parts) = NodeArgs::lower_unencoded(&mix_node, &mix_specs, PAGES)? else {
+        panic!("depth mix lowers to DepthMixArgs");
+    };
+    assert_eq!(parts.len(), 2);
+    assert_eq!(
+        (parts[0].hidden, parts[0].sources, parts[0].query),
+        (16, 7, 0)
+    );
+    assert_eq!(
+        (parts[1].hidden, parts[1].sources, parts[1].query),
+        (16, 7, 1)
+    );
     Ok(())
 }
 
@@ -323,6 +413,29 @@ fn causal_attention_carries_its_relative_bias_and_sinks() -> Result<()> {
     assert_eq!((args.rank, args.sinks), (0, 0));
     let (node, specs) = lowered_node(attention(None, true, true), &[1, 2, 3, 7], &[(4, 128)])?;
     assert!(NodeArgs::lower(&node, &specs, &[StorageEncoding::F32; 4], PAGES).is_err());
+    let sparse_bidir = TensorOp::Attention {
+        query_heads: 8,
+        kv_heads: 2,
+        head_dim: 16,
+        window: None,
+        bias: None,
+        sinks: false,
+        bidirectional: true,
+        scale: None,
+        sparse: Some(SparseAttention {
+            query_heads: 4,
+            kv_heads: 1,
+            head_dim: 16,
+            compress_ratio: 4,
+            budget: 16,
+            rotary_dim: 16,
+            rope_theta: 10_000.0,
+            norm_epsilon: 1e-6,
+            norm_offset: 0.0,
+        }),
+    };
+    let (node, specs) = lowered_node(sparse_bidir, &[1, 2, 3], &[(4, 128)])?;
+    assert!(NodeArgs::lower_unencoded(&node, &specs, PAGES).is_err());
     Ok(())
 }
 

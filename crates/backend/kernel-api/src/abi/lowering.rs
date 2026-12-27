@@ -1,7 +1,7 @@
 //! Lowering one dataflow node to its kernel parameter blocks.
 use super::{
     AttentionArgs, BiasArgs, BidirectionalAttentionArgs, BinaryArgs, BinaryFunction,
-    CausalConv1dArgs, CausalConvTranspose1dArgs, ConvArgs, DeltaArgs, DepthMixArgs,
+    CausalConv1dArgs, CausalConvTranspose1dArgs, ConcatArgs, ConvArgs, DeltaArgs, DepthMixArgs,
     DilatedConvArgs, EmbeddingArgs, ExpertLinearArgs, GatedNormArgs, GatedProductArgs,
     GatedUpdateArgs, GroupedRmsNormArgs, HeadClipArgs, KvAppendArgs, LayerNormArgs, LinearArgs,
     MediaFeatureArgs, MoeCombineArgs, MoeRouteArgs, NormArgs, PleEmbedArgs, PleGateArgs, RopeArgs,
@@ -30,7 +30,7 @@ pub struct PageGeometry {
 }
 
 /// The parameter blocks one dataflow node dispatches, in dispatch order.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeArgs {
     Embedding(EmbeddingArgs),
     Linear(LinearArgs),
@@ -51,6 +51,7 @@ pub enum NodeArgs {
     GatedNorm(GatedNormArgs),
     Unary(UnaryArgs),
     Binary(BinaryArgs),
+    Concat(ConcatArgs),
     /// A fused [`infer_ir::GatedProduct`] run.
     GatedProduct(GatedProductArgs),
     MoeRoute(MoeRouteArgs),
@@ -166,9 +167,11 @@ impl NodeArgs {
                 encodings,
             }),
             TensorOp::Bias => Self::Bias(BiasArgs { width, encodings }),
-            TensorOp::MediaFeature { .. } => {
-                Self::MediaFeature(MediaFeatureArgs { width, active: 0 })
-            }
+            TensorOp::MediaFeature { index } => Self::MediaFeature(MediaFeatureArgs {
+                width,
+                active: 0,
+                index: word(*index)?,
+            }),
             TensorOp::ScaleConst { scale } => Self::ScaleConst(ScaleConstArgs {
                 width,
                 scale: *scale,
@@ -181,6 +184,8 @@ impl NodeArgs {
             }),
             TensorOp::Add => Self::binary(width, BinaryFunction::Add),
             TensorOp::Multiply => Self::binary(width, BinaryFunction::Multiply),
+            TensorOp::Subtract => Self::binary(width, BinaryFunction::Subtract),
+            TensorOp::Concat => Self::Concat(ConcatArgs { width }),
             TensorOp::Scale => Self::scale(node, specs, width, encodings),
             TensorOp::MoeRoute { .. }
             | TensorOp::ExpertLinear { .. }
@@ -201,8 +206,26 @@ impl NodeArgs {
             | TensorOp::Softcap { .. }
             | TensorOp::GatedUpdate
             | TensorOp::SoftcapGlu { .. } => Self::block_residual(node, width, encodings)?,
-            TensorOp::Concat | TensorOp::Subtract => Self::unsupported(&node.op)?,
         })
+    }
+
+    /// Lowers `node`'s scalar and shape arguments with default (`F32`) storage encodings.
+    ///
+    /// Backends that track weight storage formats outside [`StorageEncoding`] call this to extract
+    /// every operator's validated scalar and shape parameters through the shared ABI lowering.
+    ///
+    /// # Errors
+    /// Returns the same shape, binding, and unsupported-operator errors as [`Self::lower`].
+    pub fn lower_unencoded(
+        node: &TensorNode,
+        specs: &BTreeMap<TensorId, TensorSpec>,
+        pages: PageGeometry,
+    ) -> Result<Self> {
+        let storage: &[StorageEncoding] = match node.op {
+            TensorOp::ExpertLinear { .. } => &[StorageEncoding::F32; EXPERT_BANK_SLOT + 1],
+            _ => &[],
+        };
+        Self::lower(node, specs, storage, pages)
     }
 
     fn delta(op: &TensorOp, width: u32, encodings: u32) -> Result<Self> {
@@ -214,7 +237,7 @@ impl NodeArgs {
             value_order,
         } = op
         else {
-            return Self::unsupported(op);
+            return Err(Error::invariant("delta lowering mismatch"));
         };
         Ok(Self::Delta(DeltaArgs {
             width,
@@ -225,13 +248,6 @@ impl NodeArgs {
             key_run: word(value_order.key_run(*key_heads, *value_heads))?,
             encodings,
         }))
-    }
-
-    fn unsupported(op: &TensorOp) -> Result<Self> {
-        Err(Error::unsupported(format!(
-            "no dense kernel ABI for {:?}",
-            op.operation(false)
-        )))
     }
 
     /// Lowers causal streaming audio vocoder operators.
@@ -419,8 +435,13 @@ impl NodeArgs {
                 bidirectional: true,
                 sinks: true,
                 ..
+            }
+            | TensorOp::Attention {
+                bidirectional: true,
+                sparse: Some(_),
+                ..
             } => Err(Error::unsupported(
-                "no dense kernel ABI for bidirectional attention with a relative bias or sinks",
+                "no dense kernel ABI for bidirectional attention with a relative bias, sinks, or sparse indexing",
             )),
             TensorOp::Attention {
                 query_heads,

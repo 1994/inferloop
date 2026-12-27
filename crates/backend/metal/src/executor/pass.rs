@@ -531,6 +531,7 @@ impl MetalBackend {
         let args = MediaFeatureArgs {
             width: super::u32_size(width)?,
             active: 1,
+            index: super::u32_size(level)?,
         };
         let dispatch = Dispatch::new(Pipeline::MediaFeature, &args.words(), width)?;
         let x = &self.executor.backend.scratch[self.executor.backend.slots[&node.inputs[0]]];
