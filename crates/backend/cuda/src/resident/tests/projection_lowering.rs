@@ -4,6 +4,7 @@ use crate::resident::weights::ActivationQuantization;
 use crate::resident::weights::format::Format;
 use crate::tuning::pool_dense::Choice as PoolDense;
 use infer_cuda_kernels::contract::RowsKernel;
+use std::assert_matches;
 
 const SHAPE: [usize; 3] = [4, 64, 4096];
 const SCALE: f32 = 0.5;
@@ -52,7 +53,7 @@ fn a_mismatched_activation_format_is_an_error_only_where_nothing_else_can_record
     assert_eq!(rows(Mode::Logits, Format::Dense), Lowering::Matvec);
     assert_eq!(rows(Mode::Logits, Format::GroupedInt), Lowering::Matvec);
     let gathered = lower(Format::Fp4, fp8, Mode::Rows { arithmetic_rows: 4 }, SHAPE).unwrap();
-    assert!(matches!(gathered, Lowering::Rows(_)));
+    assert_matches!(gathered, Lowering::Rows(_));
     assert_eq!(
         lower(Format::Fp4, fp8, Mode::Prompt, SHAPE).unwrap(),
         Lowering::PromptFp4
@@ -78,10 +79,10 @@ fn gathered_rows_keep_the_narrow_kernel_only_for_dense_and_channel_fp8() {
         Lowering::Rows(RowsKernel::Small)
     );
     assert_eq!(rows(narrow, Format::Fp8), Lowering::Rows(RowsKernel::Small));
-    assert!(matches!(
+    assert_matches!(
         rows(narrow, Format::Fp4),
         Lowering::Rows(RowsKernel::Tiled { .. })
-    ));
+    );
     let wide_head = [4, 4096 * (GEMV_WIDE_OUTPUT_RATIO + 1), 4096];
     let tiled = lower(
         Format::Dense,
@@ -90,7 +91,7 @@ fn gathered_rows_keep_the_narrow_kernel_only_for_dense_and_channel_fp8() {
         wide_head,
     )
     .unwrap();
-    assert!(matches!(tiled, Lowering::Rows(RowsKernel::Tiled { .. })));
+    assert_matches!(tiled, Lowering::Rows(RowsKernel::Tiled { .. }));
 }
 
 #[test]
@@ -146,10 +147,10 @@ fn a_lone_slot_lane_takes_the_private_matrix_vector_kernel() {
         priced: false,
         pool: PoolDense::Native,
     };
-    assert!(matches!(
+    assert_matches!(
         lower(Format::Dense, None, wider, [2, 248_320, 2048]).unwrap(),
         Lowering::Rows(RowsKernel::Tiled { .. })
-    ));
+    );
     // Verification pins its arithmetic, and quantized activations keep their GEMM.
     assert_ne!(
         lower(Format::Dense, None, slots(true), HEAD).unwrap(),

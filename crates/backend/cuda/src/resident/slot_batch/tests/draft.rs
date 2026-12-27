@@ -11,6 +11,7 @@ use crate::tuning::resident_gemm::ResidentTuningSession;
 use cutile::half::bf16;
 use infer_core::OpId;
 use infer_ir::{DType, DeviceTimingMode, TensorNode, TensorOp, TensorSpec};
+use std::assert_matches;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -750,7 +751,7 @@ fn paged_relocation_preserves_verify_state(leased: bool) -> Result<()> {
         assert_eq!(pool.free_slots(), 3);
     } else {
         pool.relocate_slot(3, 0, prefix, &device)?;
-        assert!(matches!(pool.leased_slots().as_slice(), []));
+        assert_matches!(pool.leased_slots().as_slice(), []);
     }
     assert_eq!(
         pool.paging.as_ref().unwrap().pages.free_blocks(),

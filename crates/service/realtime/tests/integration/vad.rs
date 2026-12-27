@@ -1,5 +1,6 @@
 use crate::support::{silence_frames, speech_frames};
 use infer_realtime::{EnergyVad, VAD_FRAME_SAMPLES_16K, VadConfig, VadEvent};
+use std::assert_matches;
 use std::iter::repeat_n;
 
 #[test]
@@ -57,7 +58,7 @@ fn speech_onset_emits_preroll_and_hangover_delays_stop() {
     assert!(vad.is_speaking());
     let stop = vad.push(&silence_frames(5));
     assert!(!vad.is_speaking());
-    assert!(matches!(stop.last(), Some(VadEvent::SpeechStopped)));
+    assert_matches!(stop.last(), Some(VadEvent::SpeechStopped));
 }
 
 #[test]

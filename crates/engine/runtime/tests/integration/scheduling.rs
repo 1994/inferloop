@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use infer_kernel_api::KernelRegistry;
 use infer_spi::{AdmissionPolicy, BackendDescription, BackendProvider, SchedulingPolicy};
+use std::assert_matches;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::slice::from_ref;
@@ -620,10 +621,10 @@ fn memory_blocked_decode_preempts_even_when_another_request_is_feasible() {
             .any(|deferred| deferred.request == second.id
                 && deferred.reason == DeferReason::PreemptionFocus { request: first.id })
     );
-    assert!(matches!(
+    assert_matches!(
         e.request(first.id).unwrap().status,
         RequestStatus::Running { .. }
-    ));
+    );
     finish(&mut e, 5);
     assert_eq!(e.inspect().state.allocated_pages, 0);
     let mut baseline = engine(RuntimeConfig::default());
@@ -1353,10 +1354,10 @@ fn running_gpu_leader_exceeding_stall_budget_keeps_followers_coalesced_and_recor
     }
     // Tick 0 dispatches leader (50) on GPU (held) and defers follower (51).
     let _ = e.tick(0).unwrap();
-    assert!(matches!(
+    assert_matches!(
         e.request(RequestId::new(50).unwrap()).unwrap().status,
         RequestStatus::Running { .. }
-    ));
+    );
     // Advance 6 seconds (> 4s queued stall budget) while leader is actively Running on GPU:
     // follower must NOT falsely fall back because an active GPU step is not queue starvation.
     for step in 1..=6_u64 {
@@ -1414,10 +1415,10 @@ fn overshoot_running_leader_without_publish_does_not_trap_followers() {
     e.submit(leader).unwrap();
     e.backend_mut().held = true;
     let _ = e.tick(0).unwrap();
-    assert!(matches!(
+    assert_matches!(
         e.request(RequestId::new(60).unwrap()).unwrap().status,
         RequestStatus::Running { .. }
-    ));
+    );
     // Follower (61) arrives after leader is already dispatched past their shared prefix without publishing.
     let mut follower = request(61, 100);
     follower.prefix_boundary = None;

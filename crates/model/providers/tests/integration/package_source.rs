@@ -4,6 +4,7 @@ use infer_core::{ErrorCode, ModelId};
 use infer_model_input::SamplingOverrides;
 use infer_model_providers::{default_registry, open_text_assets, text_assets_from_source};
 use infer_models::{PackageProbe, PackageSource};
+use std::assert_matches;
 use std::env::temp_dir;
 use std::error::Error;
 use std::fs::remove_dir_all;
@@ -38,10 +39,10 @@ const UNCLAIMED: &str = r#"{"architectures": ["Qwen3OmniMoeTalkerForConditionalG
 fn a_package_without_configuration_has_no_text_assets() {
     let root = temp().unwrap();
     let source = PackageSource::open_with(default_registry().unwrap(), &root).unwrap();
-    assert!(matches!(
-        text_assets_from_source(default_registry().unwrap(), &source, 64),
-        Err(error) if error.code == ErrorCode::InvalidInput
-    ));
+    assert_matches!(
+        text_assets_from_source(default_registry().unwrap(), &source, 64).err(),
+        Some(error) if error.code == ErrorCode::InvalidInput
+    );
     remove_dir_all(root).unwrap();
 }
 
@@ -57,29 +58,29 @@ fn probe_detects_the_provider_and_text_assets() {
 #[test]
 fn probe_rejects_missing_config_and_unregistered_architectures() {
     let root = temp().unwrap();
-    assert!(matches!(
-        PackageProbe::open_with(default_registry().unwrap(), &root, ModelId::ONE),
-        Err(error) if error.code == ErrorCode::InvalidInput
-    ));
+    assert_matches!(
+        PackageProbe::open_with(default_registry().unwrap(), &root, ModelId::ONE).err(),
+        Some(error) if error.code == ErrorCode::InvalidInput
+    );
     write(
         root.join("config.json"),
         r#"{"model_type":"not-a-registered-model"}"#,
     )
     .unwrap();
-    assert!(matches!(
-        PackageProbe::open_with(default_registry().unwrap(), &root, ModelId::ONE),
-        Err(error) if error.code == ErrorCode::Unsupported
-    ));
+    assert_matches!(
+        PackageProbe::open_with(default_registry().unwrap(), &root, ModelId::ONE).err(),
+        Some(error) if error.code == ErrorCode::Unsupported
+    );
     remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn an_empty_text_budget_is_rejected_before_any_asset_read() {
     let root = temp().unwrap();
-    assert!(matches!(
-        open_text_assets(&root, 0),
-        Err(error) if error.code == ErrorCode::InvalidInput
-    ));
+    assert_matches!(
+        open_text_assets(&root, 0).err(),
+        Some(error) if error.code == ErrorCode::InvalidInput
+    );
     remove_dir_all(root).unwrap();
 }
 

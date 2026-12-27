@@ -7,6 +7,7 @@ use crate::storage::gguf::{GgufArchitecture, GgufProjector};
 use crate::storage::mlx::MlxLayout;
 use infer_core::{Error, ErrorCode, ModelId, ProviderId, Result};
 use infer_spi::{ImportedModel, ModelProvider, ProviderMetadata};
+use std::assert_matches;
 use std::sync::Arc;
 
 static LAYOUT: MlxLayout = MlxLayout {
@@ -104,17 +105,14 @@ fn families_hf_only_providers_and_standalone_adapters_each_appear() -> Result<()
         of(&first, AdapterKind::Mlx),
         [AdapterSupport::Adapter("declared_mlx")]
     );
-    assert!(matches!(
+    assert_matches!(
         of(&first, AdapterKind::GgufArchitecture)[..],
         [AdapterSupport::Unsupported(_)]
-    ));
+    );
     // Registered without format declarations, so every role is unsupported.
     let second = AdapterOwner::Family("second".into());
     for kind in AdapterKind::ALL {
-        assert!(matches!(
-            of(&second, kind)[..],
-            [AdapterSupport::Unsupported(_)]
-        ));
+        assert_matches!(of(&second, kind)[..], [AdapterSupport::Unsupported(_)]);
     }
     assert_eq!(
         of(&AdapterOwner::Standalone, AdapterKind::Mlx),

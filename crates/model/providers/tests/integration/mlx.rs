@@ -2,6 +2,7 @@
 use infer_core::{Error, ModelId, Result};
 use infer_model_providers::default_registry;
 use infer_models::{DeviceWeight, QuantizedPackage, WeightEncoding};
+use std::assert_matches;
 use std::collections::BTreeMap;
 use std::env::temp_dir;
 use std::fs::{create_dir_all, remove_dir_all, write};
@@ -140,11 +141,7 @@ fn each_expert_binds_its_own_slice_of_a_quantized_switch_mlp_bank() -> Result<()
                 .weights
                 .get(&slot)
                 .ok_or_else(|| Error::invalid(format!("unbound {slot}")))?;
-            assert!(
-                matches!(weight.encoding(), WeightEncoding::MlxAffine(_)),
-                "{slot}: {:?}",
-                weight.encoding()
-            );
+            assert_matches!(weight.encoding(), WeightEncoding::MlxAffine(_), "{slot}");
             let DeviceWeight::MlxAffine {
                 data,
                 scales,

@@ -13,6 +13,7 @@ use helpers::{image_digest, load_image, load_image_with, load_video_with, parse_
 use infer_ir::{EncodedImageInfo, ImageEncoding, ImageTransform, MediaPixels, Modality};
 use infer_model_input::{ImageProcessor, VideoProcessor};
 use infer_spi::media::MediaLimits;
+use std::assert_matches;
 use std::env::{temp_dir, var};
 use std::fs::{read, remove_file, write};
 use std::io::{self, Cursor, Write};
@@ -129,17 +130,17 @@ async fn image_decoder_auto_retains_supported_jpeg_and_cpu_override_decodes_it()
     let cpu = cpu.1[0].item.as_ref().unwrap();
     assert_eq!(device.grid, cpu.grid);
     assert_eq!(device.span, cpu.span);
-    assert!(matches!(&device.pixels, MediaPixels::EncodedImage(_)));
-    assert!(matches!(&cpu.pixels, MediaPixels::Image(_)));
+    assert_matches!(&device.pixels, MediaPixels::EncodedImage(_));
+    assert_matches!(&cpu.pixels, MediaPixels::Image(_));
     assert_eq!(automatic_png.0, cpu_png.0);
     assert_eq!(
         automatic_png.1[0].content_digest,
         cpu_png.1[0].content_digest
     );
-    assert!(matches!(
+    assert_matches!(
         &automatic_png.1[0].item.as_ref().unwrap().pixels,
         MediaPixels::Image(_)
-    ));
+    );
 }
 
 #[tokio::test]
@@ -193,8 +194,8 @@ async fn image_preparation_follows_backend_capability() {
     let host_item = host.1[0].item.as_ref().unwrap();
     assert_eq!(device_item.grid, host_item.grid);
     assert_eq!(device_item.span, host_item.span);
-    assert!(matches!(&device_item.pixels, MediaPixels::Image(_)));
-    assert!(matches!(&host_item.pixels, MediaPixels::Patches(_)));
+    assert_matches!(&device_item.pixels, MediaPixels::Image(_));
+    assert_matches!(&host_item.pixels, MediaPixels::Patches(_));
 }
 
 #[tokio::test]
@@ -237,7 +238,7 @@ async fn default_image_limit_accepts_multiple_images_in_one_prompt() {
     for input in inputs {
         let item = input.item.unwrap();
         assert!(item.span.start < item.span.end && item.span.end <= tokens.len());
-        assert!(matches!(item.pixels, MediaPixels::Image(_)));
+        assert_matches!(item.pixels, MediaPixels::Image(_));
     }
 }
 
@@ -314,8 +315,8 @@ async fn image_options_match_between_deferred_and_host_processing() {
     assert_eq!(device.grid, cpu.grid);
     assert_eq!(device.span, cpu.span);
     assert_ne!(device.grid, resized.1[0].item.as_ref().unwrap().grid);
-    assert!(matches!(&device.pixels, MediaPixels::Image(_)));
-    assert!(matches!(&cpu.pixels, MediaPixels::Patches(_)));
+    assert_matches!(&device.pixels, MediaPixels::Image(_));
+    assert_matches!(&cpu.pixels, MediaPixels::Patches(_));
 }
 
 fn noisy_image(width: u32, height: u32) -> image::RgbImage {

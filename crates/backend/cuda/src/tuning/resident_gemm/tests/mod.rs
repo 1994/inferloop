@@ -7,6 +7,7 @@ use crate::strategy::LinearTiling;
 use crate::tuning::scope::DeviceScope;
 use crate::tuning::search::Evidence;
 use crate::tuning::tiles::QUANT_GEMM_TILE;
+use std::assert_matches;
 use std::env::temp_dir;
 use std::fs::remove_file;
 use std::fs::write;
@@ -111,10 +112,10 @@ fn resident_keys_isolate_full_geometry_hardware_and_numeric_contract() -> Result
     assert!(original.protocol.contains("search-ab:confirm-ba"));
     let mut table = TilingTable::default();
     push(&mut table, &entry(original.clone()))?;
-    assert!(matches!(
+    assert_matches!(
         decision(Some(&table), &original, false)?,
         Decision::Cached(_)
-    ));
+    );
     let mut variants = Vec::new();
     let mut changed = original.clone();
     changed.shape.m += 1;
@@ -177,10 +178,7 @@ fn autotune_disabled_never_requests_measurement_but_keeps_valid_cached_choices()
     assert_eq!(decision(None, &key, true)?, Decision::Measure);
     let mut table = TilingTable::default();
     push(&mut table, &entry(key.clone()))?;
-    assert!(matches!(
-        decision(Some(&table), &key, false)?,
-        Decision::Cached(_)
-    ));
+    assert_matches!(decision(Some(&table), &key, false)?, Decision::Cached(_));
     let mut unverified = entry(key.clone());
     unverified.evidence.exact_candidates_verified = false;
     let mut table = TilingTable::default();

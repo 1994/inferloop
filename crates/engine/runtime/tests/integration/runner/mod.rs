@@ -12,6 +12,7 @@ use infer_ir::{
 use infer_kernel_api::KernelRegistry;
 use infer_runtime::{Engine, RuntimeConfig, runner::ThreadedBackend};
 use infer_test_support::fixtures as support;
+use std::assert_matches;
 use std::collections::{BTreeMap, BTreeSet};
 use std::thread::sleep;
 
@@ -309,13 +310,13 @@ fn resource_timeout_retains_ownership_until_ack_and_later_requests_progress() ->
         .recv_timeout(Duration::from_secs(3))
         .map_err(|e| Error::invariant(e.to_string()))?;
     fixture.engine.tick(20_001)?;
-    assert!(matches!(
+    assert_matches!(
         fixture
             .engine
             .pending_terminal(infer_core::RequestId::ONE)
             .map(|done| done.reason),
         Some(FinishReason::Failed(_))
-    ));
+    );
     assert_eq!(fixture.owned.load(Ordering::Acquire), 1);
     assert_eq!(fixture.engine.inspect().state.sequence_count, 1);
     fixture.engine.check_invariants()?;
@@ -880,7 +881,7 @@ fn deferred_reservation_can_time_out_or_cancel_without_a_backend_state() -> Resu
         if cancel {
             assert_eq!(reason, &FinishReason::Cancelled);
         } else {
-            assert!(matches!(reason, FinishReason::Failed(_)));
+            assert_matches!(reason, FinishReason::Failed(_));
         }
         assert_eq!(fixture.owned.load(Ordering::Acquire), 0);
     }

@@ -8,6 +8,7 @@ use infer_runtime::{Engine, EngineOutput, RuntimeConfig};
 use infer_spi::WorkloadProvider;
 use infer_test_support::fixtures as support;
 use infer_workloads::NativeWorkloads;
+use std::assert_matches;
 use std::{sync::Arc, sync::Mutex, sync::mpsc, time::Duration};
 use tokio::sync::mpsc::Receiver;
 use tokio::time::sleep;
@@ -127,7 +128,7 @@ async fn stalled_projection_does_not_block_sampling_control_or_terminal_delivery
         if cancel {
             assert_eq!(reason, FinishReason::Cancelled);
         } else {
-            assert!(matches!(reason, FinishReason::Failed(_)));
+            assert_matches!(reason, FinishReason::Failed(_));
         }
         let inspection = handle.inspect().await?;
         assert_eq!(inspection.output_waiters, 1);
