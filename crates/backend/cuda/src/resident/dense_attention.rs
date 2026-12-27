@@ -85,6 +85,8 @@ pub struct AttentionNode {
     pub kind: AttentionKind,
     /// Bidirectional encoder attention (no causal mask).
     pub bidirectional: bool,
+    /// Explicit score scale; `None` uses `1 / sqrt(head_dim)`.
+    pub scale: Option<f32>,
 }
 
 impl AttentionNode {
@@ -100,8 +102,8 @@ impl AttentionNode {
             bias,
             sinks,
             bidirectional,
+            scale,
             sparse,
-            ..
         } = *op
         else {
             return None;
@@ -148,6 +150,7 @@ impl AttentionNode {
         Some(Self {
             kind,
             bidirectional,
+            scale,
         })
     }
 

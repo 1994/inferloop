@@ -176,8 +176,29 @@ fn preserves_combined_and_bidirectional_flags_for_validation_and_kv_policy() -> 
     let bidir_view =
         AttentionNode::of(&bidirectional).ok_or_else(|| Error::invalid("bidirectional"))?;
     assert!(bidir_view.bidirectional);
+    assert_eq!(bidir_view.scale, None);
     assert!(!bidir_view.has_bias_or_sinks());
     assert!(matches!(bidir_view.kind, AttentionKind::Dense(_)));
+
+    let scaled_sparse = node_with(
+        TensorOp::Attention {
+            query_heads: 8,
+            kv_heads: 2,
+            head_dim: 64,
+            window: None,
+            bias: None,
+            sinks: false,
+            bidirectional: false,
+            scale: Some(0.125),
+            sparse: Some(sparse_spec()),
+        },
+        vec![kv],
+    )?;
+    let scaled_view =
+        AttentionNode::of(&scaled_sparse).ok_or_else(|| Error::invalid("scaled sparse"))?;
+    assert_eq!(scaled_view.scale, Some(0.125));
+    assert!(!scaled_view.bidirectional);
+    assert!(matches!(scaled_view.kind, AttentionKind::Sparse(_)));
     Ok(())
 }
 
