@@ -4,9 +4,9 @@ use infer_core::{
 };
 use infer_ir::{
     CostEstimate, ExecutionInput, ExecutionProgram, ExecutionRole, ExecutionTask, FinishedState,
-    ModelIr, OutputReadout, PlannedWork, StepPlan, TaskOutput,
+    ModelIr, OutputReadout, PlannedWork, StepPlan, TaskOutput, TokenBuffer,
 };
-use infer_spi::{BackendProvider, StateReservation};
+use infer_spi::{BackendFeature, BackendProvider, StateReservation};
 use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -40,7 +40,6 @@ pub fn suite<B: BackendProvider>(
     program: &ExecutionProgram,
 ) -> Result<()> {
     check_identity_and_graph(backend, model, program)?;
-    check_prefix_bounds(backend)?;
     check_checkpoint_contract(backend)?;
     check_cancel_and_drain(backend, program)?;
     check_checkpoint_round_trip(backend, program)?;
@@ -118,18 +117,15 @@ fn check_identity_and_graph<B: BackendProvider>(
     model: &ModelIr,
     program: &ExecutionProgram,
 ) -> Result<()> {
-    if backend.identity().trim().is_empty() {
+    if backend.description().identity.trim().is_empty() {
         return Err(Error::invariant("backend identity must not be empty"));
-    }
-    if !backend.control_ready() {
-        return Err(Error::invariant("idle backend must report control_ready"));
     }
     backend.maintenance()?;
     let graph = backend.execution_graph(model)?;
     graph.validate()?;
     backend.validate_program(model, program)?;
 
-    if backend.weight_backed_dataflow() {
+    if backend.description().weight_backed_dataflow {
         let mut foreign = model.clone();
         foreign.id = ModelId::new(FOREIGN_MODEL_ID)?;
         if backend.execution_graph(&foreign).is_ok() {
@@ -146,27 +142,12 @@ fn check_identity_and_graph<B: BackendProvider>(
     Ok(())
 }
 
-fn check_prefix_bounds<B: BackendProvider>(backend: &B) -> Result<()> {
-    let probe = [1_u32, 2, 3, 4];
-    if backend.reusable_prefix(&[], 4) != 0 {
-        return Err(Error::invariant("empty prefix query must return zero"));
-    }
-    if backend.reusable_prefix(&probe, 0) != 0 {
-        return Err(Error::invariant(
-            "zero-maximum prefix query must return zero",
-        ));
-    }
-    let matched = backend.reusable_prefix(&probe, 2);
-    if matched > 2 {
-        return Err(Error::invariant(
-            "reusable_prefix exceeded caller-supplied maximum",
-        ));
-    }
-    Ok(())
-}
-
 fn check_checkpoint_contract<B: BackendProvider>(backend: &mut B) -> Result<()> {
-    if backend.supports_control_checkpoint() {
+    if backend
+        .description()
+        .features
+        .implements(BackendFeature::ControlCheckpoint)
+    {
         let _captured = backend.capture_execution_state()?;
         if backend
             .restore_execution_state(Some(CORRUPT_CHECKPOINT))
@@ -200,12 +181,6 @@ fn check_state_and_execution_cycle<B: BackendProvider>(
     let _full_bytes = backend.state_reservation_bytes(full)?;
     let _logits_bytes = backend.state_reservation_bytes(logits)?;
     backend.reserve_state(state, full)?;
-
-    if backend.reusable_prefix_for(state, &[1, 2], 1) > 1 {
-        return Err(Error::invariant(
-            "reusable_prefix_for exceeded caller-supplied maximum",
-        ));
-    }
 
     let prefill_out = run_step(
         backend,
@@ -247,7 +222,7 @@ fn check_prefix_publish_and_non_speculative_cycle<B: BackendProvider>(
     backend.reserve_state(state, reservation)?;
 
     // Explicit `publish_prefix: true` with `sampling: None` (constrained/non-speculative path)
-    // must commit cleanly without panicking, leaking state, or violating prefix query bounds.
+    // must commit cleanly without panicking or leaking state.
     let prefill = run_task_step(
         backend,
         program,
@@ -275,17 +250,12 @@ fn check_prefix_publish_and_non_speculative_cycle<B: BackendProvider>(
     )?;
     recycle_all(backend, state, decode)?;
 
-    if backend.reusable_prefix(&[1, 2, 1, 2], 3) > 3 {
-        return Err(Error::invariant(
-            "reusable_prefix exceeded maximum after publish_prefix step",
-        ));
-    }
     backend.finish_state(state, FinishedState::PublishPrefix)?;
 
     // A fresh state probing the published prefix must remain within requested bounds and clean up.
     let follower = StateId::new(TEST_STATE_ID + 1)?;
     backend.reserve_state(follower, reservation)?;
-    let matched = backend.reuse_prefix(follower, &[1, 2, 1, 2, 3], 4)?;
+    let matched = backend.reuse_prefix(follower, &vec![1_u32, 2, 1, 2, 3].into(), 4)?;
     if matched > 4 {
         return Err(Error::invariant(
             "reuse_prefix exceeded caller-supplied maximum",
@@ -318,7 +288,10 @@ fn check_cancel_and_drain<B: BackendProvider>(
             "reset_state must report Conflict while work is in flight",
         ));
     }
-    if backend.supports_control_checkpoint()
+    if backend
+        .description()
+        .features
+        .implements(BackendFeature::ControlCheckpoint)
         && !matches!(
             backend.capture_execution_state(),
             Err(error) if error.code == ErrorCode::Conflict
@@ -338,7 +311,11 @@ fn check_checkpoint_round_trip<B: BackendProvider>(
     backend: &mut B,
     program: &ExecutionProgram,
 ) -> Result<()> {
-    if !backend.supports_control_checkpoint() {
+    if !backend
+        .description()
+        .features
+        .implements(BackendFeature::ControlCheckpoint)
+    {
         return Ok(());
     }
     let state = StateId::new(CHECKPOINT_STATE_ID)?;
@@ -454,6 +431,7 @@ fn check_prefix_cow<B: BackendProvider>(
     let prefix: Vec<u32> = (0..block)
         .map(|index| u32::try_from((index + 1) % (model.vocab_size - 1) + 1).unwrap_or(1))
         .collect();
+    let key = TokenBuffer::from(prefix.clone());
     let reservation = StateReservation::new(capacity);
     let prefix_state = StateId::new(4)?;
     backend.reserve_state(prefix_state, reservation)?;
@@ -478,7 +456,7 @@ fn check_prefix_cow<B: BackendProvider>(
         backend.reserve_state(state, reservation)?;
     }
     for state in [branch_a, branch_b] {
-        if backend.reuse_prefix(state, &prefix, block)? != block {
+        if backend.reuse_prefix(state, &key, block)? != block {
             return Err(Error::invariant(
                 "published prefix must be reusable for both branches",
             ));

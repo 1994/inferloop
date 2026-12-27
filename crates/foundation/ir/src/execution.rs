@@ -308,7 +308,7 @@ pub struct ExecutionTask {
     /// Prompt position this chunk reaches at the request's prefix boundary: the backend may
     /// keep the prompt up to it as a reusable snapshot for later requests that repeat it. It is
     /// the chunk's end unless the backend snapshots inside a chunk
-    /// (`Backend::snapshots_inside_chunk`), in which case the chunk may run past it.
+    /// (`BackendDescription::snapshots_inside_chunk`), in which case the chunk may run past it.
     pub publish_prefix: Option<usize>,
     pub request: RequestId,
     pub state: StateId,

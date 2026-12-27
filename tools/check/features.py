@@ -7,8 +7,12 @@ gate prints the resulting matrix and checks the declarations against the source:
 
 - every feature is declared exactly once per backend, with no catch-all arm;
 - a feature declared implemented overrides at least one of its SPI methods, and one declared
-  unsupported overrides none (a feature with no SPI method, such as device greedy tokens or device
-  sampling, is checked only for its declaration);
+  unsupported overrides none (a feature with neither a method nor a fact, such as device sampling
+  or speculation, is checked only for its declaration);
+- a feature that is a fact of the loaded model is stated in the backend's `BackendDescription`
+  exactly when it is declared implemented;
+- a backend that wraps another one defines every `BackendProvider` method, so no call falls
+  through to a default body that answers for the wrapper instead of the wrapped backend;
 - the number of unsupported features per backend matches `UNSUPPORTED_COUNT`, so implementing one
   lowers the count in the same change and adding a gap is visible in review.
 
@@ -32,14 +36,22 @@ METHODS = {
     "NodeTiming": [],
     "DeviceGreedyToken": [],
     "DeviceSampling": [],
-    "PrefixReuse": ["reuse_prefix", "reuse_prefix_shared"],
-    "RecomputePreemption": ["supports_recompute_preemption"],
+    "PrefixReuse": ["reuse_prefix"],
+    "RecomputePreemption": ["reset_state"],
     "ExecutionCheckpoint": ["capture_execution_state", "restore_execution_state"],
-    "ControlCheckpoint": ["supports_control_checkpoint"],
-    "Multimodal": ["supports_multimodal", "image_preprocessing"],
-    "Speculation": ["speculation_capability"],
-    "StateRecipe": ["state_recipe"],
+    "ControlCheckpoint": ["capture_execution_state", "restore_execution_state"],
+    "Multimodal": [],
+    "Speculation": [],
+    "StateRecipe": [],
 }
+# The `BackendDescription` field that states each feature which is a fact of the loaded model.
+FACTS = {"Multimodal": "multimodal", "StateRecipe": "state_recipe"}
+PROVIDER = "crates/foundation/spi/src/backend.rs"
+# Backends that wrap another backend.
+WRAPPERS = [
+    "crates/engine/runtime/src/runner/control.rs",
+    "crates/service/cli/src/backend/selected.rs",
+]
 # Unsupported features per backend. Exact: implementing one lowers its count here.
 UNSUPPORTED_COUNT = {"cuda": 0, "metal": 1}
 
@@ -84,6 +96,34 @@ def overridden_methods(path):
     return names
 
 
+def described_facts(path):
+    """Fields a backend's `BackendDescription` literal states as something other than absent."""
+    literal = re.compile(r"\bBackendDescription \{\n(.*?)\n( *)\}\)?\n", re.S)
+    for file in sorted(path.rglob("*.rs")):
+        if "tests" in file.parts:
+            continue
+        for body, _ in literal.findall(file.read_text()):
+            if "identity:" not in body:
+                continue
+            fields = dict(re.findall(r"^ {8}(\w+)(?:: ([^\n]*))?,?$", body, re.M))
+            return {name for name, value in fields.items() if value not in ("None,", "false,")}
+    raise SystemExit(f"{path}: no BackendDescription literal")
+
+
+def check_wrappers(root=ROOT):
+    """Every wrapping backend defines every provider method."""
+    source = (root / PROVIDER).read_text()
+    method = re.compile(r"^    fn (\w+)", re.M)
+    provided = set(method.findall(source[source.index("pub trait BackendProvider") :]))
+    for wrapper in WRAPPERS:
+        missing = sorted(provided - set(method.findall((root / wrapper).read_text())))
+        require(
+            not missing,
+            f"{wrapper}: define {', '.join(missing)}; the default body would answer instead of "
+            "the wrapped backend",
+        )
+
+
 def check_features(root=ROOT, unsupported_count=None):
     """Every backend declares every feature, consistently with the methods it overrides."""
     unsupported_count = UNSUPPORTED_COUNT if unsupported_count is None else unsupported_count
@@ -111,6 +151,14 @@ def check_features(root=ROOT, unsupported_count=None):
                 f"but {backend} {'overrides none of' if implemented else 'overrides'} "
                 f"{overrides or METHODS[feature]}",
             )
+        facts = described_facts(root / source)
+        for feature, field in FACTS.items():
+            require(
+                (field in facts) == declared[feature],
+                f"{path}: {feature} is declared "
+                f"{'implemented' if declared[feature] else 'unsupported'} but the "
+                f"BackendDescription {'omits' if declared[feature] else 'states'} {field}",
+            )
         gaps = sum(not implemented for implemented in declared.values())
         require(
             gaps == unsupported_count[backend],
@@ -127,4 +175,5 @@ def check_features(root=ROOT, unsupported_count=None):
 
 
 if __name__ == "__main__":
+    check_wrappers()
     check_features()

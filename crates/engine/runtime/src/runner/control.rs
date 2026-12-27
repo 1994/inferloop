@@ -2,10 +2,10 @@
 use super::{RunnerTicket, ThreadedBackend, worker::Job};
 use infer_core::{Error, ErrorCode, Result, StateId};
 use infer_ir::{
-    DataflowGraph, DeviceCapabilities, ExecutionProgram, ExecutionTask, ExecutionTiming,
-    FinishedState, KvCacheInspection, ModelIr, PageGrowth, StepPlan, TaskOutput,
+    DataflowGraph, ExecutionProgram, ExecutionTask, ExecutionTiming, FinishedState,
+    KvCacheInspection, ModelIr, PageGrowth, Pipeline, Stage, StepPlan, TaskOutput,
 };
-use infer_spi::{BackendFeature, BackendProvider, FeatureSupport};
+use infer_spi::{BackendDescription, BackendProvider};
 use std::ptr;
 use std::{sync::Arc, sync::atomic::Ordering};
 
@@ -14,8 +14,8 @@ where
     B::Ticket: Send,
 {
     type Ticket = RunnerTicket;
-    fn state_recipe(&self) -> Option<&infer_ir::StateRecipe> {
-        self.recipe.as_ref()
+    fn description(&self) -> &BackendDescription {
+        &self.description
     }
     fn execution_profile(&self) -> Option<infer_ir::ExecutionProfileInspection> {
         self.shared.snapshot().ok().and_then(|snapshot| {
@@ -71,33 +71,6 @@ where
             Ok(ticket)
         }
     }
-    fn identity(&self) -> &str {
-        &self.identity
-    }
-    fn weight_backed_dataflow(&self) -> bool {
-        self.weight_backed
-    }
-    fn supports_multimodal(&self) -> bool {
-        self.multimodal.supported()
-    }
-    fn image_preprocessing(&self) -> Option<Arc<dyn infer_spi::ImagePreprocessing>> {
-        self.image_preprocessing.clone()
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        self.capabilities.clone()
-    }
-    fn device_identity(&self) -> Option<infer_ir::DeviceIdentity> {
-        self.device.clone()
-    }
-    fn kernel_matrix(&self) -> Option<infer_ir::HardwareKernelMatrix> {
-        self.kernel_matrix.clone()
-    }
-    fn formats(&self) -> infer_ir::BackendFormats {
-        self.formats
-    }
-    fn speculation_capability(&self) -> infer_ir::SpeculationCapability {
-        self.speculation
-    }
     fn maintenance(&mut self) -> Result<()> {
         if self.shared.flight_abandoned.load(Ordering::Acquire)
             && let Ok(handle) = self.completions.pop()
@@ -132,9 +105,6 @@ where
     fn resource_epoch(&self) -> u64 {
         self.shared.epoch.load(Ordering::Acquire)
     }
-    fn control_ready(&self) -> bool {
-        !self.shared.encoding.load(Ordering::Acquire)
-    }
     fn set_waker(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
         if let Ok(mut w) = self.shared.wake.lock() {
             *w = Some(wake);
@@ -143,17 +113,13 @@ where
     fn requires_async_checkpoint(&self) -> bool {
         true
     }
-    fn supports_control_checkpoint(&self) -> bool {
-        self.checkpoint
-    }
-    fn supports_recompute_preemption(&self) -> bool {
-        self.recompute
-    }
-    fn snapshots_inside_chunk(&self) -> bool {
-        self.prefix_cut == crate::PrefixCut::InsideChunk
-    }
-    fn feature(&self, feature: BackendFeature) -> FeatureSupport {
-        self.features[feature.index()]
+    fn prepare_state_reservation(
+        &mut self,
+        _request: infer_spi::StateReservation<'_>,
+    ) -> Result<()> {
+        Err(Error::unsupported(
+            "threaded preparation requires an admission quote",
+        ))
     }
     fn state_reservation_bytes(
         &self,
@@ -163,10 +129,10 @@ where
             "threaded sizing requires an admission quote",
         ))
     }
-    fn reuse_prefix_shared(
+    fn reuse_prefix(
         &mut self,
         _state: StateId,
-        _tokens: infer_ir::TokenBuffer,
+        _tokens: &infer_ir::TokenBuffer,
         _maximum: usize,
     ) -> Result<usize> {
         Err(Error::unsupported(
@@ -205,6 +171,20 @@ where
             return Err(Error::invalid("execution graph model mismatch"));
         }
         Ok(DataflowGraph::clone(&self.program.dataflow))
+    }
+    fn stage_graph(&self, _stage: &Stage) -> Result<DataflowGraph> {
+        Err(Error::unsupported(
+            "stage graphs are read before the backend moves to its owner thread",
+        ))
+    }
+    fn bind_pipeline(
+        &mut self,
+        _pipeline: &Pipeline,
+        _programs: &[ExecutionProgram],
+    ) -> Result<()> {
+        Err(Error::unsupported(
+            "a pipeline is bound before the backend moves to its owner thread",
+        ))
     }
     fn validate_program(&self, model: &ModelIr, program: &ExecutionProgram) -> Result<()> {
         let bound_model = ptr::eq(model, &raw const self.model) || model == &self.model;
@@ -266,10 +246,8 @@ where
         self.validate_program(&self.model, program)?;
         let id = step.id;
         let batch = self.shared.batches.seal(Arc::clone(step), tasks)?;
-        self.shared.encoding.store(true, Ordering::Release);
         if self.submissions.push(batch).is_err() {
             self.shared.batches.revoke(batch)?;
-            self.shared.encoding.store(false, Ordering::Release);
             return Err(Error::new(
                 ErrorCode::Capacity,
                 "device submission ring full",
@@ -326,9 +304,6 @@ where
     }
     fn device_timing(&self, ticket: &RunnerTicket) -> Option<infer_ir::DeviceTimingSample> {
         ticket.device.clone()
-    }
-    fn device_timing_variants(&self) -> Vec<String> {
-        self.timing_variants.clone()
     }
 }
 

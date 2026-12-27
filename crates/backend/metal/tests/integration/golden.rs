@@ -40,7 +40,7 @@ fn actual_metal_gpu_matches_official_layer_hidden_logits_for_both_hybrid_configs
             ProgramId::new(1).unwrap(),
             infer_compiler::lower(&model, lower(&model).unwrap(), PrecisionPlan::f32()).unwrap(),
             &registry,
-            &backend.capabilities(),
+            &backend.description().capabilities,
             1 << 20,
         )
         .unwrap();
@@ -216,7 +216,7 @@ fn actual_metal_gpu_matches_official_hidden_logits_for_moe_configs() {
             ProgramId::new(1).unwrap(),
             infer_compiler::lower(&model, lower(&model).unwrap(), PrecisionPlan::f32()).unwrap(),
             &registry,
-            &backend.capabilities(),
+            &backend.description().capabilities,
             1 << 20,
         )
         .unwrap();
@@ -260,7 +260,7 @@ fn actual_metal_gpu_matches_official_hidden_logits_for_inkling2_tiny() -> Result
             PrecisionPlan::f32(),
         )?,
         &registry,
-        &backend.capabilities(),
+        &backend.description().capabilities,
         1 << 20,
     )?;
     let state = StateId::ONE;
@@ -399,7 +399,7 @@ fn actual_metal_gpu_matches_official_hidden_logits_for_an_mlx_stacked_moe() {
         ProgramId::new(1).unwrap(),
         infer_compiler::lower(&model, lower(&model).unwrap(), PrecisionPlan::f32()).unwrap(),
         &registry,
-        &backend.capabilities(),
+        &backend.description().capabilities,
         1 << 20,
     )
     .unwrap();

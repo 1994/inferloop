@@ -1,6 +1,6 @@
 # 第 17 章 权重与 KV 编码
 
-权重格式只是存储方式。适配层把 GGUF、MLX 等格式翻译成普通的 HF 配置与规范张量名，之后的 provider、recipe、编译、后端、推测解码与服务路径与 safetensors 完全相同。某个后端能否执行某种格式，由 `BackendProvider::formats()` 独立声明。
+权重格式只是存储方式。适配层把 GGUF、MLX 等格式翻译成普通的 HF 配置与规范张量名，之后的 provider、recipe、编译、后端、推测解码与服务路径与 safetensors 完全相同。某个后端能否执行某种格式，由 `BackendDescription::formats` 独立声明。
 
 ## 17.1 GGUF
 

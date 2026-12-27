@@ -1,4 +1,4 @@
-use super::{Fixture, deadline, request};
+use super::{Fixture, STATE_BUDGET_BYTES, deadline, request};
 use infer_core::{Error, ErrorCode, FinishReason, RequestId, Result};
 use infer_spi::BackendProvider;
 use std::{
@@ -47,4 +47,27 @@ fn occupied_bytes_queue_but_oversized_reservations_are_rejected() -> Result<()> 
     }
     assert_eq!(fixture.owned.load(Ordering::Acquire), 0);
     fixture.engine.check_invariants()
+}
+
+/// The threaded owner reports its backend's stable budget, so admission can tell a momentary
+/// shortage, which the service waits out, from a request that can never fit.
+#[test]
+fn a_reservation_within_the_budget_waits_for_momentary_capacity() -> Result<()> {
+    let mut fixture = Fixture::new(false)?;
+    fixture.byte_capacity.store(1024, Ordering::Release);
+    fixture.admit(1)?;
+    fixture.drain()?;
+    assert_eq!(fixture.engine.backend().state_capacity_bytes()?, Some(1024));
+    let prepared = fixture.engine.request_preparer()?.prepare(request(2)?)?;
+    assert!(
+        fixture
+            .engine
+            .admission_awaits_state(&prepared, Some(STATE_BUDGET_BYTES))?
+    );
+    assert!(
+        !fixture
+            .engine
+            .admission_awaits_state(&prepared, Some(STATE_BUDGET_BYTES + 1))?
+    );
+    Ok(())
 }

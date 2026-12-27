@@ -1,10 +1,10 @@
 //! Backend extension contract.
-use super::{BackendFeature, FeatureSupport, ResourceCommand, ResourceTicket, execute_resource};
+use super::{BackendDescription, ResourceCommand, ResourceTicket, execute_resource};
 use infer_core::{Error, Result, SessionId, StageId, StateId};
 use infer_ir::{
-    DataflowGraph, DeviceCapabilities, DeviceTimingSample, ExecutionProgram, ExecutionTask,
-    ExecutionTiming, FinishedState, KvCacheInspection, MediaPlan, ModelIr, OutputReadout,
-    PageGrowth, Pipeline, Stage, StepPlan, TaskOutput,
+    DataflowGraph, DeviceTimingSample, ExecutionProgram, ExecutionTask, ExecutionTiming,
+    FinishedState, KvCacheInspection, MediaPlan, ModelIr, OutputReadout, PageGrowth, Pipeline,
+    Stage, StepPlan, TaskOutput, TokenBuffer,
 };
 use std::sync::Arc;
 
@@ -142,39 +142,13 @@ pub trait BackendProvider {
     fn tracks_reservation_intent(&self) -> bool {
         false
     }
-    fn identity(&self) -> &str;
-    /// Reports loaded tensor dataflow execution without exposing concrete backend names.
-    fn weight_backed_dataflow(&self) -> bool {
-        false
-    }
-    /// Whether this backend has a bound multimodal encoder and can execute media prefill.
-    fn supports_multimodal(&self) -> bool {
-        false
-    }
-    /// Return the backend's deferred image-processing capability, when installed.
-    fn image_preprocessing(&self) -> Option<Arc<dyn ImagePreprocessing>> {
-        None
-    }
-    /// True only if control checkpoints can reconstruct all execution state.
     /// A proxy captures execution state via its owner lane; direct drivers can capture synchronously.
     fn requires_async_checkpoint(&self) -> bool {
         false
     }
-    fn supports_control_checkpoint(&self) -> bool {
-        false
-    }
-    fn capabilities(&self) -> DeviceCapabilities;
-    /// Checkpoint containers and weight encodings this backend loads and executes. Required, so a
-    /// wrapping backend cannot silently report none of its inner backend's formats.
-    fn formats(&self) -> infer_ir::BackendFormats;
-    /// Speculative decode support, queried on hot paths where cloning capabilities would allocate.
-    fn speculation_capability(&self) -> infer_ir::SpeculationCapability {
-        infer_ir::SpeculationCapability::default()
-    }
-    /// Whether cold control/resource calls can be accepted without waiting behind CPU encoding.
-    fn control_ready(&self) -> bool {
-        true
-    }
+    /// The facts fixed when this backend loaded. Required, so a wrapping backend cannot silently
+    /// report less than its inner backend does.
+    fn description(&self) -> &BackendDescription;
     /// Drive pending host commands without waiting for device execution.
     /// # Errors
     /// Returns a terminal owner/protocol error, retaining any in-flight resource ownership.
@@ -193,22 +167,6 @@ pub trait BackendProvider {
     /// backend resolves them from device policy. Runtime applies its smaller operator cap
     /// before sizing host/scheduler resources. Opaque compatibility drivers return None.
     fn execution_profile(&self) -> Option<infer_ir::ExecutionProfileInspection> {
-        None
-    }
-    /// The physical device this backend runs on, for telling replicas apart; wrappers forward
-    /// it. Opaque compatibility drivers return None.
-    fn device_identity(&self) -> Option<infer_ir::DeviceIdentity> {
-        None
-    }
-    /// Kernel-tier readiness matrix for the active hardware, populated from each backend's own
-    /// capability table for diagnostics and cross-backend inspection. Opaque drivers return None.
-    fn kernel_matrix(&self) -> Option<infer_ir::HardwareKernelMatrix> {
-        None
-    }
-    /// # Errors
-    /// Returns an invalid-input or capacity error if the reservation size overflows or the state layout is unsupported.
-    /// Cold compiled complete physical layout. Opaque compatibility drivers return None.
-    fn state_recipe(&self) -> Option<&infer_ir::StateRecipe> {
         None
     }
     /// Prepare an admission quote on the owning thread. Backends may reclaim idle,
@@ -239,16 +197,6 @@ pub trait BackendProvider {
     fn state_capacity_bytes(&self) -> Result<Option<u64>> {
         Ok(None)
     }
-    /// Stable ceiling on the state bytes one request may reserve, independent of live leases.
-    ///
-    /// Admission rejects a request above this ceiling outright and lets a request below it wait
-    /// for momentary capacity to drain. Returning `None` keeps every state-byte rejection
-    /// immediate.
-    /// # Errors
-    /// Returns backend errors while reading the configured state budget.
-    fn state_budget_bytes(&self) -> Result<Option<u64>> {
-        Ok(None)
-    }
     fn kv_cache(&self) -> Option<KvCacheInspection> {
         None
     }
@@ -264,57 +212,19 @@ pub trait BackendProvider {
     fn state_prefill_geometry(&self, _state: StateId) -> Result<Option<infer_ir::PrefillGeometry>> {
         Ok(None)
     }
-    fn reusable_prefix(&self, _tokens: &[u32], _maximum: usize) -> usize {
-        0
-    }
-    fn reusable_prefix_for(&self, _state: StateId, tokens: &[u32], maximum: usize) -> usize {
-        self.reusable_prefix(tokens, maximum)
-    }
-    fn reusable_prefix_shared(
-        &self,
-        state: StateId,
-        tokens: infer_ir::TokenBuffer,
-        maximum: usize,
-    ) -> usize {
-        self.reusable_prefix_for(state, &tokens, maximum)
-    }
-    /// Attach a prefix without requiring a copied descriptor payload.
-    /// # Errors
-    /// Returns prefix ownership/capacity errors.
-    fn reuse_prefix_shared(
-        &mut self,
-        state: StateId,
-        tokens: infer_ir::TokenBuffer,
-        maximum: usize,
-    ) -> Result<usize> {
-        self.reuse_prefix(state, &tokens, maximum)
-    }
-    /// Attach complete immutable KV blocks and their matching recurrent state.
+    /// Attach the longest cached prefix of `tokens` no longer than `maximum`: complete immutable
+    /// KV blocks and their matching recurrent state. Returns the tokens attached.
     /// Device copies may be deferred to the next submit; this call does not wait.
     ///
     /// # Errors
     /// Returns a not-found, capacity, or invariant error if cached leases cannot be attached to the sequence.
-    fn reuse_prefix(&mut self, _state: StateId, _tokens: &[u32], _maximum: usize) -> Result<usize> {
+    fn reuse_prefix(
+        &mut self,
+        _state: StateId,
+        _tokens: &TokenBuffer,
+        _maximum: usize,
+    ) -> Result<usize> {
         Ok(0)
-    }
-    fn supports_recompute_preemption(&self) -> bool {
-        false
-    }
-    /// Whether this backend can keep a prefix snapshot at a position inside a prompt chunk.
-    ///
-    /// When it can, the engine runs a prompt through its prefix boundary in one chunk and names
-    /// the boundary in `ExecutionTask::publish_prefix`; otherwise it ends a chunk there, which
-    /// ends the step early. State that is a pure function of earlier positions, such as attention
-    /// KV, can be cut without extra work; a backend may also split the chunk itself.
-    fn snapshots_inside_chunk(&self) -> bool {
-        false
-    }
-    /// Whether this backend implements `feature`. Production backends declare every feature;
-    /// adapters and test doubles leave the default.
-    fn feature(&self, _feature: BackendFeature) -> FeatureSupport {
-        FeatureSupport::Unsupported {
-            reason: "the backend declares no optional features",
-        }
     }
     /// Only actual completed execution timing; caller logical clocks are not samples.
     fn completion_timing(&self, _ticket: &Self::Ticket) -> Option<ExecutionTiming> {
@@ -325,11 +235,6 @@ pub trait BackendProvider {
     /// model and kernel is classified alike.
     fn device_timing(&self, _ticket: &Self::Ticket) -> Option<DeviceTimingSample> {
         None
-    }
-    /// Names of the implementations [`infer_ir::TimedSegment::variant`] indexes, read once
-    /// before execution starts; the indices must stay valid for the backend's lifetime.
-    fn device_timing_variants(&self) -> Vec<String> {
-        Vec::new()
     }
     /// # Errors
     /// Returns an unsupported or invalid-input error for incompatible backend, model, precision, kernels, or memory requirements.

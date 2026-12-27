@@ -3,14 +3,13 @@ use infer_core::{
     Error, ErrorCode, FinishReason, ModelId, ProgramId, RequestId, Result, StageId, StateId,
 };
 use infer_ir::{
-    BackendFormats, CanonicalRequest, DataflowGraph, DeferReason, DeviceCapabilities,
-    ExecutionInput, ExecutionProgram, ExecutionTask, FinishedState, Link, ModelIr, ModelOutput,
-    Pipeline, PrecisionPlan, Qos, RequestInput, Sampling, Stage, StageKind, StepPlan, Tap,
-    TaskOutput, Workload,
+    CanonicalRequest, DataflowGraph, DeferReason, ExecutionInput, ExecutionProgram, ExecutionTask,
+    FinishedState, Link, ModelIr, ModelOutput, Pipeline, PrecisionPlan, Qos, RequestInput,
+    Sampling, Stage, StageKind, StepPlan, Tap, TaskOutput, Workload,
 };
 use infer_kernel_api::KernelRegistry;
 use infer_runtime::{Engine, EngineOutput, RuntimeConfig};
-use infer_spi::{BackendProvider, StateReservation};
+use infer_spi::{BackendDescription, BackendProvider, StateReservation};
 use infer_test_support::fixtures as support;
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
@@ -38,7 +37,7 @@ struct TwoStageTicket {
 
 struct TwoStageBackend {
     graph: DataflowGraph,
-    caps: DeviceCapabilities,
+    description: BackendDescription,
     probe: Arc<Mutex<BackendProbe>>,
     reject_stage_two_reserve: bool,
     fail_stage_two_step: bool,
@@ -49,10 +48,13 @@ impl TwoStageBackend {
     fn new(model: &ModelIr, probe: Arc<Mutex<BackendProbe>>) -> Result<Self> {
         let base = support::ProtocolBackend::new(2, 2, model)?;
         let graph = base.execution_graph(model)?;
-        let caps = base.capabilities();
+        let description = BackendDescription {
+            identity: "synthetic-two-stage".into(),
+            ..base.description().clone()
+        };
         Ok(Self {
             graph,
-            caps,
+            description,
             probe,
             reject_stage_two_reserve: false,
             fail_stage_two_step: false,
@@ -70,16 +72,8 @@ impl TwoStageBackend {
 impl BackendProvider for TwoStageBackend {
     type Ticket = TwoStageTicket;
 
-    fn identity(&self) -> &'static str {
-        "synthetic-two-stage"
-    }
-
-    fn capabilities(&self) -> DeviceCapabilities {
-        self.caps.clone()
-    }
-
-    fn formats(&self) -> BackendFormats {
-        BackendFormats::default()
+    fn description(&self) -> &BackendDescription {
+        &self.description
     }
 
     fn validate_program(&self, _model: &ModelIr, _program: &ExecutionProgram) -> Result<()> {

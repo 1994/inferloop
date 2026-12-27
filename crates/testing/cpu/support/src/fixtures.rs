@@ -20,10 +20,13 @@ use infer_ir::{
     BackboneKind, CapabilityRequirements, DType, DeviceCapabilities, ExecutionProgram,
     ExecutionTask, FeedForward, Head, Mixer, Modality, ModelIr, ModelOutput, Operation,
     OutputReadout, PositionSpec, PrecisionPlan, Rotary, StateKind, StateRequirement, StepPlan,
-    TaskOutput,
+    TaskOutput, TokenBuffer,
 };
 use infer_model_recipes::decoder::lower;
-use infer_spi::{BackendProvider, KernelProvider, KernelRegistration, SourceLocation};
+use infer_spi::{
+    BackendDescription, BackendFeature, BackendFeatures, BackendProvider, FeatureSupport,
+    KernelProvider, KernelRegistration, SourceLocation,
+};
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -150,8 +153,6 @@ struct State {
 struct Publishing {
     /// Grow `cached_prefix` whenever a submitted chunk sets `publish_prefix`.
     promote: bool,
-    /// Accept prefix boundaries inside a chunk (`Backend::snapshots_inside_chunk`).
-    inside_chunk: bool,
 }
 
 pub struct ProtocolTicket {
@@ -163,7 +164,7 @@ pub struct ProtocolTicket {
 
 pub struct ProtocolBackend {
     profile: Option<infer_ir::ExecutionProfileInspection>,
-    device: Option<infer_ir::DeviceIdentity>,
+    description: BackendDescription,
     /// Tokens of any prompt this double already holds, so prefix reuse can attach them.
     cached_prefix: usize,
     publishing: Publishing,
@@ -171,8 +172,6 @@ pub struct ProtocolBackend {
     /// Keys of every prefix lookup, in order.
     prefix_lookups: Arc<Mutex<Vec<Vec<u32>>>>,
     host_sampling_draft_depth: usize,
-    media_prefill: bool,
-    multimodal: bool,
     media_tasks: Arc<AtomicUsize>,
     /// Sequence lengths at which a submitted chunk asked the backend to keep its prefix.
     published_prefixes: Arc<Mutex<Vec<usize>>>,
@@ -182,7 +181,6 @@ pub struct ProtocolBackend {
     media_quotes: Arc<AtomicUsize>,
     normal_quotes: Arc<AtomicUsize>,
     quote_prices: Option<(u64, u64)>,
-    identity: String,
     states: BoundedMap<StateId, State>,
     template: ModelOutput,
     resources: infer_spi::ResourcePool,
@@ -197,7 +195,7 @@ impl ProtocolBackend {
     /// The same double reporting `device` instead of no device.
     #[must_use]
     pub fn with_device(mut self, device: infer_ir::DeviceIdentity) -> Self {
-        self.device = Some(device);
+        self.description.device = Some(device);
         self
     }
     /// Offer up to `tokens` of any prompt as an already cached prefix.
@@ -215,7 +213,7 @@ impl ProtocolBackend {
     /// Declare that prefix snapshots can be kept inside a prompt chunk.
     #[must_use]
     pub const fn with_snapshots_inside_chunk(mut self) -> Self {
-        self.publishing.inside_chunk = true;
+        self.description.snapshots_inside_chunk = true;
         self
     }
     /// Prefix lengths attached, in order.
@@ -306,14 +304,12 @@ impl ProtocolBackend {
         }
         Ok(Self {
             profile: None,
-            device: None,
+            description: describe(tag),
             cached_prefix: 0,
             publishing: Publishing::default(),
             attached_prefixes: Arc::new(Mutex::new(Vec::new())),
             prefix_lookups: Arc::new(Mutex::new(Vec::new())),
             host_sampling_draft_depth: 0,
-            media_prefill: true,
-            multimodal: false,
             media_tasks: Arc::new(AtomicUsize::new(0)),
             chunk_ends: Arc::new(Mutex::new(Vec::new())),
             published_prefixes: Arc::new(Mutex::new(Vec::new())),
@@ -321,7 +317,6 @@ impl ProtocolBackend {
             media_quotes: Arc::new(AtomicUsize::new(0)),
             normal_quotes: Arc::new(AtomicUsize::new(0)),
             quote_prices: None,
-            identity: tag.to_owned(),
             states: BoundedMap::new(requests)?,
             template: ModelOutput {
                 next_token: None,
@@ -341,16 +336,27 @@ impl ProtocolBackend {
 }
 
 impl ProtocolBackend {
+    /// The same double with some of its described facts changed.
+    #[must_use]
+    pub fn described(mut self, change: impl FnOnce(&mut BackendDescription)) -> Self {
+        change(&mut self.description);
+        self
+    }
+    /// Tokens of a prompt this double already holds, up to `maximum`.
+    #[must_use]
+    pub fn reusable_prefix(&self, tokens: &[u32], maximum: usize) -> usize {
+        self.cached_prefix.min(maximum).min(tokens.len())
+    }
     /// Advertise a bound multimodal encoder to admission and scheduler scenes.
     #[must_use]
     pub const fn multimodal(mut self) -> Self {
-        self.multimodal = true;
+        self.description.multimodal = true;
         self
     }
     /// Declare whether media prefill runs while a loaded draft is active.
     #[must_use]
     pub const fn media_prefill_with_draft(mut self, supported: bool) -> Self {
-        self.media_prefill = supported;
+        self.description.capabilities.speculation.media_prefill = supported;
         self
     }
     /// Number of submitted tasks that carried a prepared media plan.
@@ -393,7 +399,74 @@ impl ProtocolBackend {
     #[must_use]
     pub const fn requiring_engine_sampling(mut self, draft_depth: usize) -> Self {
         self.host_sampling_draft_depth = draft_depth;
+        self.description.capabilities.speculation.draft_depth = draft_depth;
+        self.description.capabilities.speculation.greedy_only = draft_depth > 0;
         self
+    }
+}
+
+/// Declarations of a double that implements exactly `implemented`.
+#[must_use]
+pub fn features(implemented: &[BackendFeature]) -> BackendFeatures {
+    BackendFeatures::declare(|feature| {
+        if implemented.contains(&feature) {
+            FeatureSupport::Implemented
+        } else {
+            FeatureSupport::Unsupported {
+                reason: "test double",
+            }
+        }
+    })
+}
+
+/// The facts of a double tagged `tag`: a CUDA-shaped device without a model bound to it.
+fn describe(tag: &str) -> BackendDescription {
+    BackendDescription {
+        identity: tag.to_owned(),
+        capabilities: DeviceCapabilities {
+            backend: infer_ir::DeviceBackend::Cuda(infer_ir::NvidiaCapabilities {
+                architecture: infer_ir::NvidiaArchitecture {
+                    compute_major: 12,
+                    compute_minor: 0,
+                    multiprocessors: 170,
+                },
+                tensor_core_generation: Some(5),
+                warp_size: 32,
+                graphs: true,
+                tma: true,
+                clusters: true,
+                pinned_transfer: true,
+                cuda_ipc: true,
+                nvlink: false,
+                gpu_direct: false,
+            }),
+            device: DeviceId::ONE,
+            compute_dtypes: vec![DType::F32],
+            memory_bytes: 0,
+            unified_memory: true,
+            profiling: false,
+            speculation: infer_ir::SpeculationCapability {
+                draft_depth: 0,
+                greedy_only: false,
+                media_prefill: true,
+            },
+        },
+        formats: infer_ir::BackendFormats::default(),
+        // The double has no device state to lose, so a scene may always recompute a sequence or
+        // rebuild it from a checkpoint.
+        features: features(&[
+            BackendFeature::RecomputePreemption,
+            BackendFeature::ControlCheckpoint,
+        ]),
+        device: None,
+        kernel_matrix: None,
+        state_recipe: None,
+        state_budget_bytes: None,
+        weight_backed_dataflow: false,
+        multimodal: false,
+        snapshots_inside_chunk: false,
+        image_preprocessing: None,
+        device_timing_variants: Vec::new(),
     }
 }
 
@@ -401,22 +474,9 @@ impl BackendProvider for ProtocolBackend {
     fn execution_profile(&self) -> Option<infer_ir::ExecutionProfileInspection> {
         self.profile.clone()
     }
-    fn device_identity(&self) -> Option<infer_ir::DeviceIdentity> {
-        self.device.clone()
-    }
     type Ticket = ProtocolTicket;
-    fn identity(&self) -> &str {
-        &self.identity
-    }
-    fn speculation_capability(&self) -> infer_ir::SpeculationCapability {
-        infer_ir::SpeculationCapability {
-            draft_depth: self.host_sampling_draft_depth,
-            greedy_only: self.host_sampling_draft_depth > 0,
-            media_prefill: self.media_prefill,
-        }
-    }
-    fn supports_multimodal(&self) -> bool {
-        self.multimodal
+    fn description(&self) -> &BackendDescription {
+        &self.description
     }
     fn state_reservation_bytes(
         &self,
@@ -440,39 +500,6 @@ impl BackendProvider for ProtocolBackend {
             self.media_quotes.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
-    }
-    fn formats(&self) -> infer_ir::BackendFormats {
-        infer_ir::BackendFormats::default()
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        DeviceCapabilities {
-            backend: infer_ir::DeviceBackend::Cuda(infer_ir::NvidiaCapabilities {
-                architecture: infer_ir::NvidiaArchitecture {
-                    compute_major: 12,
-                    compute_minor: 0,
-                    multiprocessors: 170,
-                },
-                tensor_core_generation: Some(5),
-                warp_size: 32,
-                graphs: true,
-                tma: true,
-                clusters: true,
-                pinned_transfer: true,
-                cuda_ipc: true,
-                nvlink: false,
-                gpu_direct: false,
-            }),
-            device: DeviceId::ONE,
-            compute_dtypes: vec![DType::F32],
-            memory_bytes: 0,
-            unified_memory: true,
-            profiling: false,
-            speculation: infer_ir::SpeculationCapability {
-                draft_depth: self.host_sampling_draft_depth,
-                greedy_only: self.host_sampling_draft_depth > 0,
-                media_prefill: self.media_prefill,
-            },
-        }
     }
     fn capture_execution_state(&mut self) -> Result<Option<Vec<u8>>> {
         if !self.busy.is_empty() {
@@ -523,19 +550,6 @@ impl BackendProvider for ProtocolBackend {
         }
         Ok(())
     }
-    fn snapshots_inside_chunk(&self) -> bool {
-        self.publishing.inside_chunk
-    }
-    fn supports_recompute_preemption(&self) -> bool {
-        // A scene that reclaims pages by recomputing needs the backend to allow it; the double has
-        // no device state to lose, so it always can.
-        true
-    }
-    fn supports_control_checkpoint(&self) -> bool {
-        // The double holds fixed outputs and no device state, so a control checkpoint reconstructs
-        // it exactly; scenes that checkpoint need this to be true.
-        true
-    }
     fn execution_graph(&self, ir: &ModelIr) -> Result<infer_ir::DataflowGraph> {
         lower(ir)
     }
@@ -567,10 +581,12 @@ impl BackendProvider for ProtocolBackend {
         )?;
         Ok(())
     }
-    fn reusable_prefix(&self, tokens: &[u32], maximum: usize) -> usize {
-        self.cached_prefix.min(maximum).min(tokens.len())
-    }
-    fn reuse_prefix(&mut self, state: StateId, tokens: &[u32], maximum: usize) -> Result<usize> {
+    fn reuse_prefix(
+        &mut self,
+        state: StateId,
+        tokens: &TokenBuffer,
+        maximum: usize,
+    ) -> Result<usize> {
         self.prefix_lookups
             .lock()
             .map_err(|_| Error::invariant("prefix lookup log poisoned"))?
@@ -658,7 +674,8 @@ impl BackendProvider for ProtocolBackend {
                     .push(rows);
             }
             if let Some(boundary) = task.publish_prefix {
-                if boundary > rows || (boundary < rows && !self.publishing.inside_chunk) {
+                if boundary > rows || (boundary < rows && !self.description.snapshots_inside_chunk)
+                {
                     return Err(Error::invariant("prefix boundary outside the chunk"));
                 }
                 if self.publishing.promote {

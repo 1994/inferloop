@@ -3,13 +3,15 @@ use infer_test_support::fixtures as support;
 
 use infer_core::{Error, FinishReason, MediaId, ModelId, RequestId, Result, StateId};
 use infer_ir::{
-    CanonicalRequest, DeviceCapabilities, ExecutionProgram, ExecutionTask, FinishedState,
-    MediaInput, MediaItem, MediaPixels, MediaSegment, Modality, ModelIr, PrecisionPlan, Qos,
-    RequestInput, Sampling, StepPlan, TaskOutput, Workload,
+    CanonicalRequest, ExecutionProgram, ExecutionTask, FinishedState, MediaInput, MediaItem,
+    MediaPixels, MediaSegment, Modality, ModelIr, PrecisionPlan, Qos, RequestInput, Sampling,
+    StepPlan, TaskOutput, TokenBuffer, Workload,
 };
 use infer_kernel_api::KernelRegistry;
 use infer_runtime::{Engine, RuntimeConfig};
-use infer_spi::{BackendProvider, ResourceCommand, ResourceTicket, execute_resource};
+use infer_spi::{
+    BackendDescription, BackendProvider, ResourceCommand, ResourceTicket, execute_resource,
+};
 use std::collections::BTreeMap;
 use std::iter::repeat_n;
 use std::ops::Range;
@@ -21,23 +23,13 @@ use support::ProtocolBackend;
 struct Recording {
     inner: ProtocolBackend,
     finished: Vec<(StateId, FinishedState)>,
-    multimodal: bool,
     prefixes: Arc<Mutex<Vec<Vec<u32>>>>,
     state_tokens: BTreeMap<StateId, Vec<u32>>,
 }
 impl BackendProvider for Recording {
     type Ticket = <ProtocolBackend as BackendProvider>::Ticket;
-    fn identity(&self) -> &str {
-        self.inner.identity()
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        self.inner.capabilities()
-    }
-    fn formats(&self) -> infer_ir::BackendFormats {
-        self.inner.formats()
-    }
-    fn supports_multimodal(&self) -> bool {
-        self.multimodal
+    fn description(&self) -> &BackendDescription {
+        self.inner.description()
     }
     fn validate_program(&self, m: &ModelIr, p: &ExecutionProgram) -> Result<()> {
         self.inner.validate_program(m, p)
@@ -75,7 +67,12 @@ impl BackendProvider for Recording {
         }
         self.inner.reset_state(state)
     }
-    fn reuse_prefix(&mut self, state: StateId, tokens: &[u32], maximum: usize) -> Result<usize> {
+    fn reuse_prefix(
+        &mut self,
+        state: StateId,
+        tokens: &TokenBuffer,
+        maximum: usize,
+    ) -> Result<usize> {
         let best = {
             let store = self
                 .prefixes
@@ -86,7 +83,7 @@ impl BackendProvider for Recording {
                 .map(|cached| {
                     cached
                         .iter()
-                        .zip(tokens)
+                        .zip(tokens.iter())
                         .take_while(|(a, b)| a == b)
                         .count()
                         .min(maximum)
@@ -145,7 +142,6 @@ fn engine_with(multimodal: bool) -> Result<Engine<Recording>> {
     let backend = Recording {
         inner,
         finished: Vec::new(),
-        multimodal,
         prefixes: Arc::new(Mutex::new(Vec::new())),
         state_tokens: BTreeMap::new(),
     };

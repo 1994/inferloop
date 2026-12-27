@@ -1153,29 +1153,6 @@ impl<D: IdleBufferIo> StateArena<D> {
         Ok(())
     }
 
-    /// Match the longest cached prefix for this sequence, respecting its readout.
-    #[must_use]
-    pub fn reusable_prefix_for(&self, state: StateId, tokens: &[u32], maximum: usize) -> usize {
-        if self.kv_buffers.is_empty() {
-            return 0;
-        }
-        let Some(sequence) = self.sequence(state) else {
-            return 0;
-        };
-        self.kv.matched_tokens_where(tokens, maximum, |cache| {
-            sequence.readout != OutputReadout::Full || cache.readout == OutputReadout::Full
-        })
-    }
-
-    /// Match the longest cached prefix without a sequence-specific readout.
-    #[must_use]
-    pub fn reusable_prefix(&self, tokens: &[u32], maximum: usize) -> usize {
-        if self.kv_buffers.is_empty() {
-            return 0;
-        }
-        self.kv.matched_tokens(tokens, maximum)
-    }
-
     /// Sum the recurrent bytes of all sequences for inspection.
     #[must_use]
     pub fn reserved_bytes(&self) -> u64 {

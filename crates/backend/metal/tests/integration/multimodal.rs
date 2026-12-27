@@ -288,13 +288,19 @@ fn metal_multimodal_capabilities_and_reservation() -> TestResult {
     let (checkpoint, encoder) = build_multimodal_checkpoint()?;
     let engine = load_engine(&checkpoint.0, 4)?;
     assert_eq!(
-        engine.backend().feature(BackendFeature::Multimodal),
+        engine
+            .backend()
+            .description()
+            .features
+            .support(BackendFeature::Multimodal),
         FeatureSupport::Implemented
     );
-    assert!(engine.backend().supports_multimodal());
+    assert!(engine.backend().description().multimodal);
     let matrix = engine
         .backend()
-        .kernel_matrix()
+        .description()
+        .kernel_matrix
+        .as_ref()
         .ok_or_else(|| Error::invariant("missing kernel matrix"))?;
     let tier = matrix
         .tiers

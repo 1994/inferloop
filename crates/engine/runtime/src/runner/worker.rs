@@ -363,14 +363,12 @@ impl<B: BackendProvider> Worker<B> {
             Err(error) => self.publish(handle, Err(error)),
         }
         self.refresh();
-        self.shared.encoding.store(false, Ordering::Release);
         self.shared.notify();
     }
     fn poll(&mut self) -> bool {
         let Some(mut flight) = self.flight.take() else {
             return false;
         };
-        self.shared.encoding.store(true, Ordering::Release);
         match self.backend.poll(&mut flight.ticket) {
             Ok(None) => self.flight = Some(flight),
             result => {
@@ -386,11 +384,9 @@ impl<B: BackendProvider> Worker<B> {
                         })
                         .ok_or_else(|| Error::invariant("completion disappeared"))
                 });
-                self.shared.encoding.store(false, Ordering::Release);
                 self.publish(flight.handle, result);
             }
         }
-        self.shared.encoding.store(false, Ordering::Release);
         self.flight.is_none()
     }
 }

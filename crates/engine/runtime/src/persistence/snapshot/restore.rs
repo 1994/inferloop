@@ -28,7 +28,7 @@ impl<B: BackendProvider> Engine<B, CostAwarePolicy> {
         workloads: impl WorkloadProvider + Send + Sync + 'static,
     ) -> Result<Self> {
         let costs = CalibratedCosts::new(
-            format!("{}:{}", backend.identity(), snapshot.program.id),
+            format!("{}:{}", backend.description().identity, snapshot.program.id),
             snapshot.config.cost_model.clone(),
         )?;
         Self::restore_with_cost_model(backend, registry, snapshot, workloads, costs)

@@ -371,7 +371,7 @@ fn slot_prefix_snapshot_restores_into_another_slot() -> Result<()> {
     backend.reserve_state_for(second, 384, OutputReadout::Logits)?;
     assert!(backend.states[&second].home.is_some());
     assert_eq!(
-        backend.reuse_prefix_shared(second, &prompt, prompt.len() - 1)?,
+        backend.reuse_prefix(second, &prompt, prompt.len() - 1)?,
         boundary
     );
     let restored = tail(&mut backend, second)?;

@@ -123,12 +123,18 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         let (active, tokens, pages) = self.tenant_usage(&request.qos.tenant);
         let resources_ready = match &request.input {
             RequestInput::Sequence { media, .. } if !media.is_empty() => {
-                if !self.backend.supports_multimodal() {
+                if !self.backend.description().multimodal {
                     return Err(Error::unsupported(
                         "backend has no bound multimodal encoder for media input",
                     ));
                 }
-                if !self.backend.speculation_capability().allows_media_prefill() {
+                if !self
+                    .backend
+                    .description()
+                    .capabilities
+                    .speculation
+                    .allows_media_prefill()
+                {
                     return Err(Error::unsupported(
                         "media prefill is unsupported while speculative decoding is enabled",
                     ));
@@ -154,7 +160,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             } else {
                 None
             },
-            state_budget_bytes: self.backend.state_budget_bytes()?,
+            state_budget_bytes: self.backend.description().state_budget_bytes,
             now_us: self.now_us,
             target_us: target.map(|t| t.0),
             predicted_latency_us: target.map_or(complete, |t| t.1),

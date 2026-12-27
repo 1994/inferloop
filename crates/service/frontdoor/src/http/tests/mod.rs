@@ -10,7 +10,7 @@ use infer_ir::FinishedState;
 use infer_kernel_api::KernelRegistry;
 use infer_observe::ObservationQuery;
 use infer_runtime::{CompletedRequest, Engine, EngineOutput, RuntimeConfig};
-use infer_spi::BackendProvider;
+use infer_spi::{BackendDescription, BackendProvider};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -309,14 +309,8 @@ struct HeldBackend {
 }
 impl BackendProvider for HeldBackend {
     type Ticket = <ProtocolBackend as BackendProvider>::Ticket;
-    fn identity(&self) -> &str {
-        self.inner.identity()
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        self.inner.capabilities()
-    }
-    fn formats(&self) -> BackendFormats {
-        self.inner.formats()
+    fn description(&self) -> &BackendDescription {
+        self.inner.description()
     }
     fn validate_program(&self, model: &ModelIr, program: &ExecutionProgram) -> Result<()> {
         self.inner.validate_program(model, program)

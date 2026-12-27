@@ -6,7 +6,7 @@ use super::loading::{
     upload_bytes, upload_weight,
 };
 use super::pass::{PassRun, PassTables};
-use super::{MetalBackend, MetalConfig, MetalTicket, u32_size};
+use super::{MetalBackend, MetalConfig, MetalStepBackend, MetalTicket, u32_size};
 use crate::constants::{F32_BYTES, MAX_MTP_DEPTH, MIB, MTP_KV_OFFSET};
 use crate::device::{Bindings, Bound, Dispatch, MetalDevice, Pipeline, RowTables};
 use infer_core::{Error, ErrorCode, RequestId, Result, StageId, StateId, TensorId};
@@ -746,23 +746,18 @@ fn argmax_token(logits: &[f32]) -> Result<u32> {
     u32::try_from(best_idx).map_err(|_| Error::invalid("token index overflow"))
 }
 
-impl MetalBackend {
+impl MetalStepBackend {
+    /// Draft tokens proposed per decode step; zero without a loaded draft.
     pub(super) fn draft_depth(&self) -> usize {
-        self.executor
-            .backend
-            .mtp
+        self.mtp
             .as_deref()
             .map(MetalMtpDraft::depth)
-            .or_else(|| {
-                self.executor
-                    .backend
-                    .block_draft
-                    .as_deref()
-                    .map(MetalBlockDraft::depth)
-            })
+            .or_else(|| self.block_draft.as_deref().map(MetalBlockDraft::depth))
             .unwrap_or(0)
     }
+}
 
+impl MetalBackend {
     pub(super) fn submit_speculative(
         &mut self,
         program: &ExecutionProgram,

@@ -9,10 +9,10 @@
 use crate::fixtures::ProtocolBackend;
 use infer_core::{Error, ErrorCode, Result, StateId};
 use infer_ir::{
-    BackendFormats, DataflowGraph, DeviceCapabilities, ExecutionProgram, ExecutionTask,
-    FinishedState, ModelIr, StepPlan, TaskOutput,
+    DataflowGraph, ExecutionProgram, ExecutionTask, FinishedState, ModelIr, StepPlan, TaskOutput,
+    TokenBuffer,
 };
-use infer_spi::BackendProvider;
+use infer_spi::{BackendDescription, BackendProvider};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -40,7 +40,7 @@ pub struct RankGroup {
     ranks: Vec<ProtocolBackend>,
     controls: Vec<Arc<RankControl>>,
     resources: infer_spi::ResourcePool,
-    identity: String,
+    description: BackendDescription,
     in_flight: Arc<AtomicUsize>,
 }
 
@@ -50,11 +50,14 @@ impl RankGroup {
     /// # Errors
     /// Rejects an empty group or an unbounded resource pool.
     pub fn new(ranks: Vec<ProtocolBackend>) -> Result<Self> {
-        if ranks.is_empty() {
+        let Some(primary) = ranks.first() else {
             return Err(Error::invalid("a rank group needs a rank"));
-        }
+        };
         Ok(Self {
-            identity: format!("rank-group/{}", ranks.len()),
+            description: BackendDescription {
+                identity: format!("rank-group/{}", ranks.len()),
+                ..primary.description().clone()
+            },
             controls: ranks.iter().map(|_| Arc::default()).collect(),
             resources: infer_spi::ResourcePool::new(64)?,
             in_flight: Arc::new(AtomicUsize::new(0)),
@@ -144,14 +147,8 @@ fn same_outputs(left: &[TaskOutput], right: &[TaskOutput]) -> bool {
 
 impl BackendProvider for RankGroup {
     type Ticket = GroupTicket;
-    fn identity(&self) -> &str {
-        &self.identity
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        self.ranks[0].capabilities()
-    }
-    fn formats(&self) -> BackendFormats {
-        self.ranks[0].formats()
+    fn description(&self) -> &BackendDescription {
+        &self.description
     }
     fn validate_program(&self, model: &ModelIr, program: &ExecutionProgram) -> Result<()> {
         self.ranks
@@ -203,15 +200,18 @@ impl BackendProvider for RankGroup {
         self.each(|rank| rank.finish_state(state, kept))
     }
     /// Only a prefix every rank holds can be reused.
-    fn reusable_prefix(&self, tokens: &[u32], maximum: usize) -> usize {
-        self.ranks
+    fn reuse_prefix(
+        &mut self,
+        state: StateId,
+        tokens: &TokenBuffer,
+        maximum: usize,
+    ) -> Result<usize> {
+        let common = self
+            .ranks
             .iter()
             .map(|rank| rank.reusable_prefix(tokens, maximum))
             .min()
-            .unwrap_or(0)
-    }
-    fn reuse_prefix(&mut self, state: StateId, tokens: &[u32], maximum: usize) -> Result<usize> {
-        let common = self.reusable_prefix(tokens, maximum);
+            .unwrap_or(0);
         for (index, rank) in self.ranks.iter_mut().enumerate() {
             if rank.reuse_prefix(state, tokens, common)? != common {
                 return Err(Error::invariant(format!(

@@ -250,10 +250,14 @@ fn metal_mtp_capabilities_and_feature_matrix() -> TestResult {
     let checkpoint = build_mtp_checkpoint()?;
     let engine = load_engine(&checkpoint.0, 2, 16)?;
     assert_eq!(
-        engine.backend().feature(BackendFeature::Speculation),
+        engine
+            .backend()
+            .description()
+            .features
+            .support(BackendFeature::Speculation),
         FeatureSupport::Implemented
     );
-    let cap = engine.backend().speculation_capability();
+    let cap = engine.backend().description().capabilities.speculation;
     assert_eq!(cap.draft_depth, 2);
     assert!(!cap.greedy_only);
     let profile = engine
@@ -263,7 +267,9 @@ fn metal_mtp_capabilities_and_feature_matrix() -> TestResult {
     assert_eq!(profile.draft_depth, 2);
     let matrix = engine
         .backend()
-        .kernel_matrix()
+        .description()
+        .kernel_matrix
+        .as_ref()
         .ok_or_else(|| Error::invariant("missing kernel matrix"))?;
     let spec_tier = matrix
         .tiers
@@ -501,7 +507,12 @@ fn metal_block_draft_matches_plain_greedy_and_cleans_up_state() -> TestResult {
     let mut plain = load_engine(&source_model(), 0, 16)?;
     let mut speculative = load_block_draft_engine(&draft.0)?;
     assert_eq!(
-        speculative.backend().speculation_capability().draft_depth,
+        speculative
+            .backend()
+            .description()
+            .capabilities
+            .speculation
+            .draft_depth,
         3
     );
     assert_eq!(

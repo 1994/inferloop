@@ -1,12 +1,11 @@
 use super::{deadline, request, support};
 use infer_core::{Error, ErrorCode, ModelId, Result, StateId};
 use infer_ir::{
-    DeviceCapabilities, ExecutionProgram, ExecutionTask, ModelIr, OutputReadout, PrecisionPlan,
-    StepPlan, TaskOutput,
+    ExecutionProgram, ExecutionTask, ModelIr, OutputReadout, PrecisionPlan, StepPlan, TaskOutput,
 };
 use infer_kernel_api::KernelRegistry;
 use infer_runtime::{Engine, RuntimeConfig};
-use infer_spi::{BackendProvider, ResourceCommand, ResourceReply};
+use infer_spi::{BackendDescription, BackendProvider, ResourceCommand, ResourceReply};
 use std::{
     sync::{
         Arc, Mutex,
@@ -29,14 +28,8 @@ impl BackendProvider for QuoteBackend {
     fn execution_profile(&self) -> Option<infer_ir::ExecutionProfileInspection> {
         self.profile.lock().ok().and_then(|profile| profile.clone())
     }
-    fn identity(&self) -> &str {
-        self.inner.identity()
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        self.inner.capabilities()
-    }
-    fn formats(&self) -> infer_ir::BackendFormats {
-        self.inner.formats()
+    fn description(&self) -> &BackendDescription {
+        self.inner.description()
     }
     fn execution_graph(&self, model: &ModelIr) -> Result<infer_ir::DataflowGraph> {
         self.inner.execution_graph(model)
