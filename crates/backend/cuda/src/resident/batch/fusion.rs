@@ -12,8 +12,7 @@ use crate::resident::fusion_batch::{
 use crate::resident::weights::FusionWeights;
 use crate::resident::{
     ActivationArena,
-    batch::BatchBuilder,
-    capture::{Capture, CaptureMode},
+    batch::{BatchBuilder, LaneMode, LaneState},
 };
 use crate::{device::cublaslt::Support, mlp::ProjectionWeight};
 use infer_core::Result;
@@ -108,23 +107,9 @@ pub(in crate::resident) fn record(
     let input = workspace.input_rows(0..rows)?;
     for (lane, meta) in metadata.iter().enumerate().take(rows) {
         let embedding = workspace.gathered_rows(lane..lane + 1)?;
-        Capture {
-            device: builder.device,
-            scope,
-            arena: &mut *arena,
-            weights: builder.weights,
-            nvfp4: builder.nvfp4,
-            attention: builder.attention,
-            states: builder.states,
-            fp8_states: builder.fp8_states,
-            metadata: buffer(meta)?,
-            table: buffer(&builder.tables[0])?,
-            external: buffer(&builder.lane_external[lane])?,
-            capacity: builder.capacity,
-            fusion: &mut builder.lane_fusion[lane],
-            mode: CaptureMode::Row(lane),
-        }
-        .fusion_norm(workspace.hidden, embedding)?;
+        builder
+            .lane_capture(scope, arena, meta, LaneMode::Row(lane), LaneState::Program)?
+            .fusion_norm(workspace.hidden, embedding)?;
         let normalized = builder.lane_fusion[lane]
             .as_ref()
             .ok_or_else(|| error("fusion row owner"))?

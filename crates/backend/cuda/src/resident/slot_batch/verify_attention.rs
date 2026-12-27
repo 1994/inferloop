@@ -8,9 +8,8 @@ use crate::resident::ActivationArena;
 use crate::resident::attention_decode::VERIFY_LANES;
 use crate::resident::attention_decode::pooled::{Append, Attend};
 use crate::resident::attention_lowering::{Lowering, Mode, lower};
-use crate::resident::batch::BatchBuilder;
 use crate::resident::batch::sparse::shared_index;
-use crate::resident::capture::{Capture, CaptureMode};
+use crate::resident::batch::{BatchBuilder, LaneMode, LaneState};
 use crate::resident::dense_attention::DenseAttention;
 use crate::resident::narrow_kv::{NarrowCaches, NarrowState};
 use crate::resident::states::States;
@@ -367,22 +366,17 @@ impl BatchBuilder<'_> {
     ) -> Result<()> {
         for (lane, metadata) in metadata.iter().enumerate().skip(first_lane) {
             let slot = lane / VERIFY_LANES;
-            Capture {
-                device: self.device,
+            self.lane_capture(
                 scope,
                 arena,
-                weights: self.weights,
-                nvfp4: self.nvfp4,
-                attention: self.attention,
-                states: &mut states[slot],
-                fp8_states: &mut caches[slot],
-                metadata: buffer(metadata)?,
-                table: buffer(&self.tables[slot])?,
-                external: buffer(&self.lane_external[lane])?,
-                capacity: self.capacity,
-                fusion: &mut self.lane_fusion[lane],
-                mode: CaptureMode::Row(lane),
-            }
+                metadata,
+                LaneMode::Row(lane),
+                LaneState::Slot {
+                    slot,
+                    states: &mut states[slot],
+                    fp8_states: &mut caches[slot],
+                },
+            )?
             .record_attention_append(node)?;
         }
         Ok(())

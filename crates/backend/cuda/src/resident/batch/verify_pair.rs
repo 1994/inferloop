@@ -1,5 +1,5 @@
 //! Verification, single-lane program, and paired prompt/verify graph construction.
-use super::{BatchBuilder, BatchGraph, ProgramCaptures, PromptVariants};
+use super::{BatchBuilder, BatchGraph, LaneMode, LaneState, ProgramCaptures, PromptVariants};
 use crate::buffers::buffer;
 use crate::constants::{
     KV_BLOCK_TOKENS, MAX_VERIFICATION_WIDTH, METADATA_FIELDS, PREFILL_LANES, WIDEST_PREFILL_LANES,
@@ -8,7 +8,7 @@ use crate::device::{CudaDevice, PinnedUpload, Readbacks, device_error as error};
 use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::resident::attention_lowering::{Lowering, Mode, lower};
 use crate::resident::batch_projection::{self, Lane};
-use crate::resident::capture::{Capture, CaptureMode, FusionWorkspace, checkpoint};
+use crate::resident::capture::{CaptureMode, FusionWorkspace, checkpoint};
 use crate::resident::dense_attention::DenseAttention;
 use crate::resident::dispatch::{Dispatch32, dispatch32};
 use crate::resident::geometry::ProgramGeometry;
@@ -106,24 +106,11 @@ impl BatchBuilder<'_> {
         skip_logits: bool,
         profile: Option<&mut profile::SlotProfile>,
     ) -> Result<Graph> {
-        self.device.tile().capture(|scope| {
-            Capture {
-                device: self.device,
-                scope,
-                arena,
-                weights: self.weights,
-                nvfp4: self.nvfp4,
-                attention: self.attention,
-                states: self.states,
-                fp8_states: self.fp8_states,
-                metadata: buffer(metadata)?,
-                table: buffer(&self.tables[0])?,
-                external: buffer(self.external)?,
-                capacity: self.capacity,
-                fusion,
-                mode: CaptureMode::Flat,
-            }
-            .record_program(self.graph, skip_logits, profile)
+        let graph = self.graph;
+        let device = self.device;
+        device.tile().capture(|scope| {
+            self.batch_capture(scope, arena, metadata, fusion, CaptureMode::Flat)?
+                .record_program(graph, skip_logits, profile)
         })
     }
 
@@ -267,24 +254,8 @@ impl BatchBuilder<'_> {
                 )?;
             }
             Dispatch32::Batched => {
-                let mut no_fusion = None;
-                Capture {
-                    device: self.device,
-                    scope,
-                    arena,
-                    weights: self.weights,
-                    nvfp4: self.nvfp4,
-                    attention: self.attention,
-                    states: self.states,
-                    fp8_states: self.fp8_states,
-                    metadata: buffer(metadata)?,
-                    table: buffer(&self.tables[0])?,
-                    external: buffer(self.external)?,
-                    capacity: self.capacity,
-                    fusion: &mut no_fusion,
-                    mode: CaptureMode::Batched,
-                }
-                .record(node)?;
+                self.batch_capture(scope, arena, metadata, &mut None, CaptureMode::Batched)?
+                    .record(node)?;
             }
             Dispatch32::Linear | Dispatch32::Row => return Ok(false),
         }
@@ -339,22 +310,13 @@ impl BatchBuilder<'_> {
             .first()
             .ok_or_else(|| error("missing state binding"))?;
         for (index, lane) in lanes.iter_mut().enumerate() {
-            Capture {
-                device: self.device,
+            self.lane_capture(
                 scope,
-                arena: &mut lane.arena,
-                weights: self.weights,
-                nvfp4: self.nvfp4,
-                attention: self.attention,
-                states: self.states,
-                fp8_states: self.fp8_states,
-                metadata: buffer(&lane.metadata)?,
-                table: buffer(&self.tables[0])?,
-                external: buffer(&self.lane_external[index])?,
-                capacity: self.capacity,
-                fusion: &mut self.lane_fusion[index],
-                mode: CaptureMode::Flat,
-            }
+                &mut lane.arena,
+                &lane.metadata,
+                LaneMode::Flat(index),
+                LaneState::Program,
+            )?
             .record_attention_append(node)?;
         }
         let state = self
@@ -451,23 +413,13 @@ impl BatchBuilder<'_> {
                     if logits && prefill.is_some() && index + 1 != width {
                         continue;
                     }
-                    let mut capture = Capture {
-                        device: self.device,
+                    let mut capture = self.lane_capture(
                         scope,
-                        arena: &mut lane.arena,
-                        weights: self.weights,
-                        nvfp4: self.nvfp4,
-                        attention: self.attention,
-                        states: self.states,
-                        fp8_states: self.fp8_states,
-                        metadata: buffer(&lane.metadata)?,
-                        // Flat lanes share the program's single cache, so they share its table.
-                        table: buffer(&self.tables[0])?,
-                        external: buffer(&self.lane_external[index])?,
-                        capacity: self.capacity,
-                        fusion: &mut self.lane_fusion[index],
-                        mode: CaptureMode::Flat,
-                    };
+                        &mut lane.arena,
+                        &lane.metadata,
+                        LaneMode::Flat(index),
+                        LaneState::Program,
+                    )?;
                     let snapshot = prefill
                         .is_none()
                         .then(|| node.states.first())

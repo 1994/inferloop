@@ -1,12 +1,14 @@
 //! Width-32+ prompt graph construction, shared scratch, and capture.
 use super::fusion;
-use super::{BatchBuilder, BatchGraph, PromptGraphs, PromptVariants, batched_metadata};
+use super::{
+    BatchBuilder, BatchGraph, LaneMode, LaneState, PromptGraphs, PromptVariants, batched_metadata,
+};
 use crate::attention_profile::precise_prefix_positions;
 use crate::buffers::buffer;
 use crate::constants::{AUX_KERNEL_TILE, METADATA_FIELDS};
 use crate::device::{PinnedUpload, Readbacks, device_error as error};
 use crate::kernel_source::runtime::{Allocation, Graph};
-use crate::resident::capture::{Capture, CaptureMode};
+use crate::resident::capture::CaptureMode;
 use crate::resident::dispatch::{Dispatch32, dispatch32};
 use crate::resident::fusion_batch;
 use crate::resident::norm_rope;
@@ -540,28 +542,15 @@ impl BatchBuilder<'_> {
         {
             return Ok(0);
         }
+        let graph = self.graph;
         let mut no_fusion = None;
-        let capture = Capture {
-            device: self.device,
-            scope,
-            arena,
-            weights: self.weights,
-            nvfp4: self.nvfp4,
-            attention: self.attention,
-            states: self.states,
-            fp8_states: self.fp8_states,
-            metadata: buffer(metadata)?,
-            table: buffer(&self.tables[0])?,
-            external: buffer(self.external)?,
-            capacity: self.capacity,
-            fusion: &mut no_fusion,
-            mode: CaptureMode::Batched,
-        };
+        let capture =
+            self.batch_capture(scope, arena, metadata, &mut no_fusion, CaptureMode::Batched)?;
         if experts {
-            return capture.record_moe_fused_run(self.graph, index);
+            return capture.record_moe_fused_run(graph, index);
         }
-        match capture.record_hc_fused_run(self.graph, index)? {
-            0 => capture.record_product_run(self.graph, index),
+        match capture.record_hc_fused_run(graph, index)? {
+            0 => capture.record_product_run(graph, index),
             covered => Ok(covered),
         }
     }
@@ -847,7 +836,6 @@ impl BatchBuilder<'_> {
         (metadata, prefill_info): (&[Allocation<i32>], &Allocation<i32>),
         partials: &Partials,
     ) -> Result<()> {
-        let mut no_fusion = None;
         match dispatch32(node, self.weights) {
             Dispatch32::Linear => {
                 prefill_projection::record_active(
@@ -862,47 +850,15 @@ impl BatchBuilder<'_> {
                 )?;
             }
             Dispatch32::Batched => {
-                Capture {
-                    device: self.device,
-                    scope,
-                    arena: &mut *arena,
-                    weights: self.weights,
-                    nvfp4: self.nvfp4,
-                    attention: self.attention,
-                    states: self.states,
-                    fp8_states: self.fp8_states,
-                    metadata: buffer(&metadata[0])?,
-                    table: buffer(&self.tables[0])?,
-                    external: buffer(self.external)?,
-                    capacity: self.capacity,
-                    fusion: &mut no_fusion,
-                    mode: CaptureMode::Batched,
-                }
-                .record(node)?;
+                self.batch_capture(scope, arena, &metadata[0], &mut None, CaptureMode::Batched)?
+                    .record(node)?;
             }
             Dispatch32::Row => {
                 // Row kernels take scalar per-lane inputs, so a fused program records
                 // its embedding and normalization against that lane's own hidden.
                 for (lane, meta) in metadata.iter().enumerate().take(self.width) {
-                    Capture {
-                        device: self.device,
-                        scope,
-                        arena: &mut *arena,
-                        weights: self.weights,
-                        nvfp4: self.nvfp4,
-                        attention: self.attention,
-                        states: self.states,
-                        fp8_states: self.fp8_states,
-                        metadata: buffer(meta)?,
-                        // Every lane of a prompt chunk appends into the one cache this
-                        // program owns, so they all resolve through one table.
-                        table: buffer(&self.tables[0])?,
-                        external: buffer(&self.lane_external[lane])?,
-                        capacity: self.capacity,
-                        fusion: &mut self.lane_fusion[lane],
-                        mode: CaptureMode::Row(lane),
-                    }
-                    .record_row(node, lane)?;
+                    self.lane_capture(scope, arena, meta, LaneMode::Row(lane), LaneState::Program)?
+                        .record_row(node, lane)?;
                 }
             }
         }
@@ -969,24 +925,8 @@ impl BatchBuilder<'_> {
         metadata: &Allocation<i32>,
         mode: CaptureMode,
     ) -> Result<()> {
-        let mut no_fusion = None;
-        Capture {
-            device: self.device,
-            scope,
-            arena,
-            weights: self.weights,
-            nvfp4: self.nvfp4,
-            attention: self.attention,
-            states: self.states,
-            fp8_states: self.fp8_states,
-            metadata: buffer(metadata)?,
-            table: buffer(&self.tables[0])?,
-            external: buffer(self.external)?,
-            capacity: self.capacity,
-            fusion: &mut no_fusion,
-            mode,
-        }
-        .record(node)
+        self.batch_capture(scope, arena, metadata, &mut None, mode)?
+            .record(node)
     }
 }
 

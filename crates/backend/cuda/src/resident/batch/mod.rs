@@ -14,7 +14,7 @@ use super::ProgramWeights;
 use super::attention_decode;
 use super::attention_lanes;
 use super::batch_projection;
-use super::capture::FusionWorkspace;
+use super::capture::{Capture, CaptureMode, FusionWorkspace};
 use super::fusion_batch;
 use super::narrow_kv::NarrowCaches;
 use super::nvfp4_gemm;
@@ -25,12 +25,13 @@ use super::readout::sample_readout::SampleReadout;
 use super::readout::token_readout;
 use super::recurrent_prefill;
 use super::states::States;
-use crate::buffers::RowMajor;
+use crate::buffers::{RowMajor, buffer};
 use crate::constants::{METADATA_FIELDS, MTP_KV_OFFSET};
 use crate::device::cublaslt::Support;
 use crate::device::{CudaDevice, PinnedUpload, Readbacks};
 use crate::kernel_source::runtime::{Allocation, Graph};
 use infer_core::{Error, Result};
+use infer_cuda_kernels::contract::Recording;
 use infer_ir::DataflowGraph;
 use infer_kernel_api::abi::SampleRow;
 use infer_speculation::LaneDecision;
@@ -244,6 +245,27 @@ pub(super) struct SlotDecodeGraph {
 /// One active lane of a slot decode replay: slot index, token, `RoPE` position, state position.
 pub type SlotLane = (usize, u32, usize, usize);
 
+/// How a per-lane `Capture` addresses its activation arena.
+#[derive(Clone, Copy)]
+pub(in crate::resident) enum LaneMode {
+    /// Separate flat per-lane arena (`CaptureMode::Flat`); index selects external and fusion rows.
+    Flat(usize),
+    /// Row inside a batched arena (`CaptureMode::Row(lane)`).
+    Row(usize),
+}
+
+/// Which state set and KV block table a per-lane `Capture` binds.
+pub(in crate::resident) enum LaneState<'a> {
+    /// The program's own state set and single block table (`tables[0]`).
+    Program,
+    /// A pool slot's state set and block table (`tables[slot]`).
+    Slot {
+        slot: usize,
+        states: &'a mut States,
+        fp8_states: &'a mut NarrowCaches,
+    },
+}
+
 impl BatchBuilder<'_> {
     /// State positions a fused program writes, relative to its `RoPE` positions.
     fn state_offset(weights: &ProgramWeights) -> i32 {
@@ -252,6 +274,74 @@ impl BatchBuilder<'_> {
         } else {
             0
         }
+    }
+
+    /// Build a `Capture` over the whole batch's rows using the builder's own state set and
+    /// `tables[0]`.
+    pub(in crate::resident) fn batch_capture<'a>(
+        &'a mut self,
+        scope: &'a Recording<'a>,
+        arena: &'a mut ActivationArena,
+        metadata: &'a Allocation<i32>,
+        fusion: &'a mut Option<FusionWorkspace>,
+        mode: CaptureMode,
+    ) -> Result<Capture<'a>> {
+        Ok(Capture {
+            device: self.device,
+            scope,
+            arena,
+            weights: self.weights,
+            nvfp4: self.nvfp4,
+            attention: self.attention,
+            states: self.states,
+            fp8_states: self.fp8_states,
+            metadata: buffer(metadata)?,
+            table: buffer(&self.tables[0])?,
+            external: buffer(self.external)?,
+            capacity: self.capacity,
+            fusion,
+            mode,
+        })
+    }
+
+    /// Build a `Capture` for one lane, binding its external hidden row, fusion workspace, and
+    /// either the program's own states (`tables[0]`) or a pool slot's states (`tables[slot]`).
+    pub(in crate::resident) fn lane_capture<'a>(
+        &'a mut self,
+        scope: &'a Recording<'a>,
+        arena: &'a mut ActivationArena,
+        metadata: &'a Allocation<i32>,
+        lane_mode: LaneMode,
+        state: LaneState<'a>,
+    ) -> Result<Capture<'a>> {
+        let (lane, mode) = match lane_mode {
+            LaneMode::Flat(lane) => (lane, CaptureMode::Flat),
+            LaneMode::Row(lane) => (lane, CaptureMode::Row(lane)),
+        };
+        let (states, fp8_states, table) = match state {
+            LaneState::Program => (&mut *self.states, &mut *self.fp8_states, &self.tables[0]),
+            LaneState::Slot {
+                slot,
+                states,
+                fp8_states,
+            } => (states, fp8_states, &self.tables[slot]),
+        };
+        Ok(Capture {
+            device: self.device,
+            scope,
+            arena,
+            weights: self.weights,
+            nvfp4: self.nvfp4,
+            attention: self.attention,
+            states,
+            fp8_states,
+            metadata: buffer(metadata)?,
+            table: buffer(table)?,
+            external: buffer(&self.lane_external[lane])?,
+            capacity: self.capacity,
+            fusion: &mut self.lane_fusion[lane],
+            mode,
+        })
     }
 }
 

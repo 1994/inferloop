@@ -1,13 +1,12 @@
 //! Decode-only slot-pool graph construction and capture.
 use super::fusion;
 use super::sparse::shared_index;
-use super::{BatchBuilder, SlotDecodeGraph, batched_metadata};
-use crate::buffers::buffer;
+use super::{BatchBuilder, LaneMode, LaneState, SlotDecodeGraph, batched_metadata};
 use crate::constants::{MAX_POOL_SLOTS, METADATA_FIELDS};
 use crate::device::{CudaDevice, PinnedUpload, Readbacks, device_error as error};
 use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::resident::batch_projection;
-use crate::resident::capture::{Capture, CaptureMode};
+use crate::resident::capture::CaptureMode;
 use crate::resident::dispatch::{Dispatch32, dispatch32};
 use crate::resident::fusion_batch;
 use crate::resident::narrow_kv::NarrowCaches;
@@ -167,24 +166,8 @@ impl BatchBuilder<'_> {
         arena: &mut ActivationArena,
         metadata: &Allocation<i32>,
     ) -> Result<()> {
-        let mut no_fusion = None;
-        Capture {
-            device: self.device,
-            scope,
-            arena,
-            weights: self.weights,
-            nvfp4: self.nvfp4,
-            attention: self.attention,
-            states: self.states,
-            fp8_states: self.fp8_states,
-            metadata: buffer(metadata)?,
-            table: buffer(&self.tables[0])?,
-            external: buffer(self.external)?,
-            capacity: self.capacity,
-            fusion: &mut no_fusion,
-            mode: CaptureMode::Pooled,
-        }
-        .record(node)?;
+        self.batch_capture(scope, arena, metadata, &mut None, CaptureMode::Pooled)?
+            .record(node)?;
         Ok(())
     }
 
@@ -201,29 +184,14 @@ impl BatchBuilder<'_> {
         if walk.quantizes(index) || walk.quantizes(index + 1) || !walk.readable(index) {
             return Ok(0);
         }
-        let mut no_fusion = None;
+        let graph = self.graph;
         let mode = if arena.lanes() == 1 {
             CaptureMode::Flat
         } else {
             CaptureMode::Pooled
         };
-        Capture {
-            device: self.device,
-            scope,
-            arena,
-            weights: self.weights,
-            nvfp4: self.nvfp4,
-            attention: self.attention,
-            states: self.states,
-            fp8_states: self.fp8_states,
-            metadata: buffer(metadata)?,
-            table: buffer(&self.tables[0])?,
-            external: buffer(self.external)?,
-            capacity: self.capacity,
-            fusion: &mut no_fusion,
-            mode,
-        }
-        .record_run(self.graph, index, false)
+        self.batch_capture(scope, arena, metadata, &mut None, mode)?
+            .record_run(graph, index, false)
     }
 
     fn emit_slot_dispatch(
@@ -279,22 +247,17 @@ impl BatchBuilder<'_> {
             Dispatch32::Batched => self.record_pooled_state(scope, node, arena, &metadata[0]),
             Dispatch32::Row => {
                 for lane in 0..width {
-                    Capture {
-                        device: self.device,
+                    self.lane_capture(
                         scope,
                         arena,
-                        weights: self.weights,
-                        nvfp4: self.nvfp4,
-                        attention: self.attention,
-                        states: &mut lane_states[lane],
-                        fp8_states: &mut lane_fp8[lane],
-                        metadata: buffer(&metadata[lane])?,
-                        table: buffer(&self.tables[lane])?,
-                        external: buffer(&self.lane_external[lane])?,
-                        capacity: self.capacity,
-                        fusion: &mut self.lane_fusion[lane],
-                        mode: CaptureMode::Row(lane),
-                    }
+                        &metadata[lane],
+                        LaneMode::Row(lane),
+                        LaneState::Slot {
+                            slot: lane,
+                            states: &mut lane_states[lane],
+                            fp8_states: &mut lane_fp8[lane],
+                        },
+                    )?
                     .record_row(node, lane)?;
                 }
                 Ok(())

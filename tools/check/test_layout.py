@@ -7,6 +7,7 @@ from typing import ClassVar
 
 from layout import (
     CUDA_HOST,
+    check_capture_literals,
     check_crate_table,
     check_cuda_host_ratchet,
     check_cuda_layering,
@@ -409,6 +410,32 @@ class BackflowRatchetTests(unittest.TestCase):
         for baseline, message in ((0, "use resident/walk.rs"), (2, "lower OWN_WALKS")):
             with self.subTest(baseline), self.assertRaisesRegex(SystemExit, message):
                 check_graph_walks(root, baseline=baseline)
+
+    def test_capture_literals_stay_in_constructors_and_may_only_shrink(self):
+        home = (
+            "fn a() { Capture { x: 1 }; }\n"
+            "fn b() { Capture { x: 2 }; }\n"
+            "// Capture { x: 3 }\n"
+            "struct PromptCapture { x: usize }\n"
+            "let _ = PromptCapture { x: 0 };\n"
+        )
+        other = "fn c() { Capture { x: 1 }; }\nstruct Capture<'a> { x: &'a u8 }\n"
+        root = self.tree(
+            {
+                f"{CUDA_HOST}/resident/batch/mod.rs": home,
+                f"{CUDA_HOST}/resident/ragged_program.rs": other,
+                f"{CUDA_HOST}/resident/tests/capture.rs": other,
+            }
+        )
+        check_capture_literals(root, constructors=2, outside=1)
+        for constructors, outside, message in (
+            (1, 1, "exceed the baseline 1"),
+            (3, 1, "lower CAPTURE_CONSTRUCTORS"),
+            (2, 0, "exceed the baseline 0"),
+            (2, 2, "lower CAPTURE_LITERALS"),
+        ):
+            with self.subTest((constructors, outside)), self.assertRaisesRegex(SystemExit, message):
+                check_capture_literals(root, constructors=constructors, outside=outside)
 
     def test_only_the_record_holds_a_sequences_capacity_and_tokens(self):
         fields = "{\n    capacity: usize,\n    history: Vec<u32>,\n}\n"

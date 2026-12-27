@@ -4,9 +4,8 @@ use crate::buffers::{buffer, kv_cache};
 use crate::constants::METADATA_FIELDS;
 use crate::device::device_error as error;
 use crate::kernel_source::runtime::Allocation;
-use crate::resident::batch::BatchBuilder;
+use crate::resident::batch::{BatchBuilder, LaneMode, LaneState};
 use crate::resident::capture::sparse_attention::sparse_plan;
-use crate::resident::capture::{Capture, CaptureMode};
 use crate::resident::narrow_kv::NarrowCaches;
 use crate::resident::shaped::StateTensor;
 use crate::resident::states::States;
@@ -322,22 +321,17 @@ impl BatchBuilder<'_> {
         }
         for (lane, meta) in metadata.iter().enumerate() {
             let slot = lane / verify;
-            Capture {
-                device: self.device,
+            self.lane_capture(
                 scope,
                 arena,
-                weights: self.weights,
-                nvfp4: self.nvfp4,
-                attention: self.attention,
-                states: &mut states[slot],
-                fp8_states: &mut caches[slot],
-                metadata: buffer(meta)?,
-                table: buffer(&self.tables[slot])?,
-                external: buffer(&self.lane_external[lane])?,
-                capacity: self.capacity,
-                fusion: &mut self.lane_fusion[lane],
-                mode: CaptureMode::Row(lane),
-            }
+                meta,
+                LaneMode::Row(lane),
+                LaneState::Slot {
+                    slot,
+                    states: &mut states[slot],
+                    fp8_states: &mut caches[slot],
+                },
+            )?
             .record_attention_append(node)?;
         }
         Ok(())

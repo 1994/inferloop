@@ -133,6 +133,13 @@ RUST_STRUCT = re.compile(
 # and the shared-weight draft. Only lower this.
 GRAPH_WALK = "resident/walk.rs"
 OWN_WALKS = 2
+# `Capture {` construction goes through `BatchBuilder`'s two constructors in `resident/batch/mod.rs`
+# (whole-batch and per-lane); remaining hand-written literals live only in `ragged_program.rs` (1)
+# and `self_draft/graph.rs` (2). Only lower these counts.
+CAPTURE_HOME = "resident/batch/mod.rs"
+CAPTURE_CONSTRUCTORS = 2
+CAPTURE_LITERALS = 3
+CAPTURE_LITERAL_PATTERN = re.compile(r"\bCapture\s*\{")
 TEST_IMPORT = re.compile(r"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))? )?use [^;]*;")
 GRAPH_TYPES = re.compile(r"\b(?:DataflowGraph|TensorNode|TensorOp|ProgramWeights)\b")
 # The CUDA host's modules, lowest first: a module uses only the ones before it. Every module is
@@ -780,6 +787,47 @@ def check_graph_walks(root=ROOT, baseline=OWN_WALKS):
     print(f"CUDA graph walks: {count} captures outside {GRAPH_WALK}")
 
 
+def check_capture_literals(
+    root=ROOT,
+    constructors=CAPTURE_CONSTRUCTORS,
+    outside=CAPTURE_LITERALS,
+):
+    """`Capture` is built through `BatchBuilder`'s constructors instead of hand-written literals."""
+    host = root / CUDA_HOST
+    home_count, outside_count = 0, 0
+    for path in production_sources(host):
+        relative = path.relative_to(host).as_posix()
+        hits = len(CAPTURE_LITERAL_PATTERN.findall(strip_rust_non_code(path.read_text())))
+        if relative == CAPTURE_HOME:
+            home_count += hits
+        else:
+            outside_count += hits
+    require(
+        home_count <= constructors,
+        f"{CUDA_HOST}/{CAPTURE_HOME}: {home_count} `Capture {{` literals exceed the baseline "
+        f"{constructors}; reuse `BatchBuilder::batch_capture` or `BatchBuilder::lane_capture`",
+    )
+    require(
+        home_count == constructors,
+        f"{CUDA_HOST}/{CAPTURE_HOME}: `Capture {{` constructors fell to {home_count}; "
+        "lower CAPTURE_CONSTRUCTORS",
+    )
+    require(
+        outside_count <= outside,
+        f"{CUDA_HOST}: {outside_count} hand-written `Capture {{` literals outside {CAPTURE_HOME} "
+        f"exceed the baseline {outside}; build `Capture` through {CAPTURE_HOME}",
+    )
+    require(
+        outside_count == outside,
+        f"{CUDA_HOST}: hand-written `Capture {{` literals outside {CAPTURE_HOME} fell to "
+        f"{outside_count}; lower CAPTURE_LITERALS",
+    )
+    print(
+        f"CUDA capture literals: {home_count} constructors in {CAPTURE_HOME}, "
+        f"{outside_count} literals outside"
+    )
+
+
 def check_sequence_record(root=ROOT):
     """Backends keep a sequence's capacity and tokens in `SequenceRecord`, not in fields again.
 
@@ -1086,6 +1134,7 @@ if __name__ == "__main__":
     check_node_views()
     check_sequence_record()
     check_graph_walks()
+    check_capture_literals()
     check_model_name_ratchet()
     check_dflash2_containment()
     check_fusion_matchers()
