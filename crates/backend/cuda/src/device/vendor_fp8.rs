@@ -823,6 +823,17 @@ impl Support {
             .supports_any()
     }
 
+    pub(crate) fn verify_block_f32_support(&mut self) -> bool {
+        self.block_fp8
+            .verify_support(
+                self.context.as_ref(),
+                &self.device,
+                &self.kernels,
+                &mut self.scratch,
+            )
+            .supports_f32()
+    }
+
     pub(crate) fn verify_block_bf16_support(&mut self) -> bool {
         self.block_fp8
             .verify_support(
@@ -1282,3 +1293,6 @@ pub fn probe_block_fp8_bf16(device: &CudaDevice) -> bool {
     let mut support = Support::new_with(device, true);
     support.verify_block_bf16_support()
 }
+
+#[cfg(test)]
+mod tests;

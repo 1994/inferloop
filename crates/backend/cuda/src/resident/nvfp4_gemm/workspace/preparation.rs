@@ -8,6 +8,7 @@ use crate::device::vendor_fp8::{BlockGemm, BlockOutput, Gemm};
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::{bf16, f4e2m1fnx2, f8e4m3fn};
 use crate::mlp::ProjectionWeight;
+use crate::resident::ActivationArena;
 use crate::resident::ActivationDtype;
 use crate::resident::ProgramWeights;
 use crate::resident::extent::{bytes_of, elements as product, total};
@@ -25,8 +26,8 @@ use crate::tuning::{
 };
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{ExpertPlan, MAX_DENSE_SEGMENT_ROWS, NARROW_GRANULE};
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Elements reserved for deterministic multi-row BF16 MMA Split-K partials (`8 * 16 * 4096` = 2 MiB).
 const DENSE_SPLIT_SCRATCH_ELEMENTS: usize = 8 * MAX_DENSE_SEGMENT_ROWS * 4096;
@@ -585,7 +586,13 @@ impl Workspace {
         if !self.vendor_fp8.is_enabled() {
             return Ok(());
         }
-        let mut shapes: BTreeMap<ProjectionShape, TensorId> = BTreeMap::new();
+        let bf16_arena = weights.activation_dtype == ActivationDtype::Bf16;
+        let wide_weights = if bf16_arena {
+            ActivationArena::wide_projections(graph)
+        } else {
+            BTreeSet::new()
+        };
+        let mut shapes: BTreeMap<ProjectionShape, (TensorId, bool, bool)> = BTreeMap::new();
         for &rows in widths {
             if rows < super::BLOCK_FP8_LT_MIN_ROWS {
                 continue;
@@ -600,47 +607,69 @@ impl Workspace {
                 {
                     continue;
                 }
-                shapes
-                    .entry(projection.shape(rows)?)
-                    .or_insert(projection.weight_id);
+                let is_wide = !bf16_arena || wide_weights.contains(&projection.weight_id);
+                let entry = shapes.entry(projection.shape(rows)?).or_insert((
+                    projection.weight_id,
+                    false,
+                    false,
+                ));
+                entry.1 |= !is_wide;
+                entry.2 |= is_wide;
             }
         }
         if shapes.is_empty() || !self.vendor_fp8.verify_block_support() {
             return Ok(());
         }
-        let use_bf16_output = weights.activation_dtype == ActivationDtype::Bf16
-            && self.vendor_fp8.verify_block_bf16_support();
-        for ([rows, outputs, columns], weight_id) in shapes {
-            let Some(ProjectionWeight::Fp8Block(codes, _, Some(compact))) =
-                weights.projections.get(&weight_id)
-            else {
-                continue;
-            };
-            let scale_columns = columns / FP8_BLOCK_COLUMNS;
-            let Some((q, qs)) = self.fp8.get(&(rows, columns, scale_columns)) else {
-                continue;
-            };
-            let (out_f32, out_bf16) = if use_bf16_output {
-                (None, Some(device.runtime().zeros::<bf16>(rows * outputs)?))
-            } else {
-                (Some(device.runtime().zeros::<f32>(rows * outputs)?), None)
-            };
-            let output = match (out_bf16.as_ref(), out_f32.as_ref()) {
-                (Some(buf), _) => BlockOutput::Bf16(buf.operand()),
-                (_, Some(buf)) => BlockOutput::F32(buffer(buf).map_err(device_error)?),
-                (None, None) => continue,
-            };
-            let gemm = BlockGemm {
-                input: buffer(q).map_err(device_error)?,
-                input_scales: buffer(qs).map_err(device_error)?,
-                weight: buffer(codes).map_err(device_error)?,
-                weight_scales: buffer(compact).map_err(device_error)?,
-                output,
-                extents: [rows, outputs, columns],
-            };
-            let _ = self.vendor_fp8.prepare_block(gemm)?;
+        let can_bf16 = bf16_arena && self.vendor_fp8.verify_block_bf16_support();
+        let can_f32 = self.vendor_fp8.verify_block_f32_support();
+        for (shape, (weight_id, needs_bf16, needs_f32)) in shapes {
+            let prepared_bf16 = needs_bf16
+                && can_bf16
+                && self.prepare_fp8_block_shape(device, weights, shape, weight_id, true)?;
+            let want_f32 = needs_f32 || (needs_bf16 && !prepared_bf16);
+            if want_f32 && can_f32 {
+                let _ = self.prepare_fp8_block_shape(device, weights, shape, weight_id, false)?;
+            }
         }
         Ok(())
+    }
+
+    fn prepare_fp8_block_shape(
+        &mut self,
+        device: &CudaDevice,
+        weights: &ProgramWeights,
+        [rows, outputs, columns]: ProjectionShape,
+        weight_id: TensorId,
+        bf16_output: bool,
+    ) -> Result<bool> {
+        let Some(ProjectionWeight::Fp8Block(codes, _, Some(compact))) =
+            weights.projections.get(&weight_id)
+        else {
+            return Ok(false);
+        };
+        let scale_columns = columns / FP8_BLOCK_COLUMNS;
+        let Some((q, qs)) = self.fp8.get(&(rows, columns, scale_columns)) else {
+            return Ok(false);
+        };
+        let (out_f32, out_bf16) = if bf16_output {
+            (None, Some(device.runtime().zeros::<bf16>(rows * outputs)?))
+        } else {
+            (Some(device.runtime().zeros::<f32>(rows * outputs)?), None)
+        };
+        let output = match (out_bf16.as_ref(), out_f32.as_ref()) {
+            (Some(buf), _) => BlockOutput::Bf16(buf.operand()),
+            (_, Some(buf)) => BlockOutput::F32(buffer(buf).map_err(device_error)?),
+            (None, None) => return Ok(false),
+        };
+        let gemm = BlockGemm {
+            input: buffer(q).map_err(device_error)?,
+            input_scales: buffer(qs).map_err(device_error)?,
+            weight: buffer(codes).map_err(device_error)?,
+            weight_scales: buffer(compact).map_err(device_error)?,
+            output,
+            extents: [rows, outputs, columns],
+        };
+        self.vendor_fp8.prepare_block(gemm)
     }
 
     #[expect(

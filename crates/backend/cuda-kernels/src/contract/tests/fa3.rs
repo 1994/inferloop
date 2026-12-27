@@ -201,3 +201,24 @@ fn a_persistent_grid_never_exceeds_the_device_or_the_work() -> Result<()> {
     assert!(Fa3Kernel::new(Fa3Precision::Fp8, 64, false).is_none());
     Ok(())
 }
+
+#[test]
+fn shared_memory_matches_hopper_traits_and_fits_sm90_limit() -> Result<()> {
+    // Hopper sm_90 max opt-in dynamic shared memory per block (227 KiB).
+    const SM90_MAX_DYNAMIC_SHARED_BYTES: u32 = 232_448;
+    let cases = [
+        (Fa3Precision::Bf16, 64, 73_808),
+        (Fa3Precision::Bf16, 128, 131_152),
+        (Fa3Precision::Bf16, 256, 163_920),
+        (Fa3Precision::Fp8, 128, 114_800),
+        (Fa3Precision::Fp8, 256, 163_952),
+    ];
+    for (precision, dim, expected_bytes) in cases {
+        for windowed in [false, true] {
+            let k = kernel(precision, dim, windowed)?;
+            assert_eq!(k.shared_memory(), expected_bytes);
+            assert!(k.shared_memory() <= SM90_MAX_DYNAMIC_SHARED_BYTES);
+        }
+    }
+    Ok(())
+}

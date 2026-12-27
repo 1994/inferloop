@@ -766,7 +766,25 @@ impl Workspace {
     pub(crate) fn uses_vendor_fp8_block_shape(
         &self,
         has_compact_scale: bool,
+        shape: ProjectionShape,
+    ) -> bool {
+        self.uses_vendor_fp8_block_for_output(has_compact_scale, shape, false)
+    }
+
+    /// Pure shape and prepared-table check for direct BF16-output cuBLASLt block-FP8 projections.
+    pub(crate) fn uses_vendor_fp8_block_bf16_shape(
+        &self,
+        has_compact_scale: bool,
+        shape: ProjectionShape,
+    ) -> bool {
+        self.uses_vendor_fp8_block_for_output(has_compact_scale, shape, true)
+    }
+
+    fn uses_vendor_fp8_block_for_output(
+        &self,
+        has_compact_scale: bool,
         [rows, outputs, columns]: ProjectionShape,
+        bf16_output: bool,
     ) -> bool {
         has_compact_scale
             && rows >= BLOCK_FP8_LT_MIN_ROWS
@@ -776,7 +794,7 @@ impl Workspace {
                 .contains_key(&(rows, columns, columns / FP8_BLOCK_COLUMNS))
             && self
                 .vendor_fp8
-                .can_record_block_shape([rows, outputs, columns], false)
+                .can_record_block_shape([rows, outputs, columns], bf16_output)
     }
 
     /// Whether `weight` / `output` dispatches through cuBLASLt transposed block scales.

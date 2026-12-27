@@ -43,6 +43,7 @@ use super::ladder::Ladder;
 use super::pooled;
 use crate::launch::attention_mma;
 use crate::launch::attention_mma::Support as MmaSupport;
+use crate::launch::attention_mma::UsedHeader;
 use crate::launch::attention_mma::catalog;
 use crate::launch::attention_mma::catalog::Variant;
 use crate::launch::attention_oxide;
@@ -272,6 +273,70 @@ pub fn sparse_scratch_bytes(
         .map_err(|_| Error::invalid("sparse attention scratch overflow"))
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum UsedHeaderState {
+    #[default]
+    Inactive,
+    ActiveEmpty,
+    ActivePrepared {
+        metadata_ptr: u64,
+        rows: usize,
+        lanes: usize,
+    },
+}
+
+/// Capture-scoped deduplication of `prepare_fi_used` across direct-BF16 prefill attention layers.
+#[derive(Debug, Default)]
+pub(super) struct UsedHeaderCapture {
+    state: UsedHeaderState,
+}
+
+impl UsedHeaderCapture {
+    pub(super) const fn begin(&mut self) {
+        self.state = UsedHeaderState::ActiveEmpty;
+    }
+
+    pub(super) const fn end(&mut self) {
+        self.state = UsedHeaderState::Inactive;
+    }
+
+    pub(super) const fn invalidate(&mut self) {
+        if !matches!(self.state, UsedHeaderState::Inactive) {
+            self.state = UsedHeaderState::ActiveEmpty;
+        }
+    }
+
+    pub(super) const fn header_for(
+        &self,
+        metadata_ptr: u64,
+        rows: usize,
+        lanes: usize,
+    ) -> UsedHeader {
+        match self.state {
+            UsedHeaderState::ActivePrepared {
+                metadata_ptr: prev_meta,
+                rows: prev_rows,
+                lanes: prev_lanes,
+            } if prev_meta == metadata_ptr && prev_rows == rows && prev_lanes == lanes => {
+                UsedHeader::Prepared
+            }
+            UsedHeaderState::Inactive
+            | UsedHeaderState::ActiveEmpty
+            | UsedHeaderState::ActivePrepared { .. } => UsedHeader::Emit,
+        }
+    }
+
+    pub(super) const fn mark_prepared(&mut self, metadata_ptr: u64, rows: usize, lanes: usize) {
+        if !matches!(self.state, UsedHeaderState::Inactive) {
+            self.state = UsedHeaderState::ActivePrepared {
+                metadata_ptr,
+                rows,
+                lanes,
+            };
+        }
+    }
+}
+
 pub struct Workspace {
     oxide_available: bool,
     mma: Option<launch_eligibility::Workspace>,
@@ -291,6 +356,7 @@ pub struct Workspace {
     /// Prefill modules loaded into their slots, and those that failed and are never retried.
     loaded_artifacts: BTreeSet<&'static str>,
     failed_artifacts: BTreeSet<&'static str>,
+    prefill_used_header: UsedHeaderCapture,
 }
 
 impl Workspace {
@@ -373,7 +439,45 @@ impl Workspace {
             precise_active: false,
             loaded_artifacts: BTreeSet::new(),
             failed_artifacts: BTreeSet::new(),
+            prefill_used_header: UsedHeaderCapture::default(),
         })
+    }
+
+    /// Start tracking hoisted `prepare_fi_used` emission for a multi-layer prefill graph capture.
+    pub(in crate::resident) const fn begin_prefill_capture(&mut self) {
+        self.prefill_used_header.begin();
+    }
+
+    /// End capture-scoped `prepare_fi_used` tracking so subsequent captures start fresh.
+    pub(in crate::resident) const fn end_prefill_capture(&mut self) {
+        self.prefill_used_header.end();
+    }
+
+    /// Invalidate cached `prepare_fi_used` state when another kernel overwrites `scratch.used`.
+    pub(in crate::resident) const fn invalidate_prefill_used_header(&mut self) {
+        self.prefill_used_header.invalidate();
+    }
+
+    /// Whether `record_bf16` must emit `prepare_fi_used` or can reuse the already-populated header.
+    pub(in crate::resident) const fn bf16_used_header(
+        &self,
+        metadata_ptr: u64,
+        rows: usize,
+        lanes: usize,
+    ) -> UsedHeader {
+        self.prefill_used_header
+            .header_for(metadata_ptr, rows, lanes)
+    }
+
+    /// Record that `prepare_fi_used` was emitted for `(metadata_ptr, rows, lanes)` in this capture.
+    pub(in crate::resident) const fn mark_bf16_used_header_prepared(
+        &mut self,
+        metadata_ptr: u64,
+        rows: usize,
+        lanes: usize,
+    ) {
+        self.prefill_used_header
+            .mark_prepared(metadata_ptr, rows, lanes);
     }
 
     /// Ensure block-selection scratch covers `rows` concurrent rows for every sparse attention

@@ -601,6 +601,7 @@ impl BatchBuilder<'_> {
             profile.map(|profile| profile.graph(last)),
         );
         self.nvfp4.begin_quant_capture();
+        self.attention.begin_prefill_capture();
         self.clear_narrow_cache();
         let result = self.device.tile().capture(|scope| {
             while let Some((index, node, plan)) = walk.next(scope, self.nvfp4)? {
@@ -617,6 +618,7 @@ impl BatchBuilder<'_> {
             Ok(())
         });
         self.clear_narrow_cache();
+        self.attention.end_prefill_capture();
         self.nvfp4.end_quant_capture();
         result.map_err(error)
     }

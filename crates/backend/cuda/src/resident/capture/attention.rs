@@ -2,6 +2,7 @@ use super::{Capture, CaptureMode};
 use crate::buffers::{buffer, kv_cache};
 use crate::constants::{KV_BLOCK_TOKENS, WIDE_PREFILL_LANES};
 use crate::device::device_error as error;
+use crate::launch::attention_mma::UsedHeader;
 use crate::resident::{
     ActivationDtype,
     arena::SlotMemory,
@@ -352,6 +353,7 @@ impl Capture<'_> {
         let recording = self.scope;
         match lowering {
             Lowering::Mma => {
+                self.attention.invalidate_prefill_used_header();
                 let (mma, variant) = self
                     .attention
                     .prefill_mma(node.outputs[0], lanes)
@@ -394,13 +396,30 @@ impl Capture<'_> {
             table: self.table,
         };
         if use_mma {
+            let rows = bf16
+                .cache
+                .rows()
+                .ok_or_else(|| error("attention cache layout"))?;
+            let metadata_ptr = bf16.metadata.address();
+            let used_header = self.attention.bf16_used_header(metadata_ptr, rows, lanes);
             let (mma, variant) = self
                 .attention
                 .prefill_mma(node.outputs[0], lanes)
                 .ok_or_else(|| error("selected BF16 MMA attention"))?;
-            return mma
-                .record_bf16(self.scope, bf16, geometry, decode.window, variant)
-                .map_err(error);
+            mma.record_bf16(
+                self.scope,
+                bf16,
+                geometry,
+                decode.window,
+                variant,
+                used_header,
+            )
+            .map_err(error)?;
+            if used_header == UsedHeader::Emit {
+                self.attention
+                    .mark_bf16_used_header_prepared(metadata_ptr, rows, lanes);
+            }
+            return Ok(());
         }
         self.weights
             .kernels
