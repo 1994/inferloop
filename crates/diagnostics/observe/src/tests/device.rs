@@ -81,10 +81,21 @@ fn retention_is_bounded_and_counts_evictions() {
     for step in 0..total {
         timelines.push(u64::try_from(step).unwrap(), 1, 0, sample(1));
     }
-    let query = timelines.query(0, MAX_DEVICE_TIMELINE_QUERY).unwrap();
-    assert_eq!(query.records.len(), DEVICE_TIMELINE_CAPACITY);
-    assert_eq!(query.evicted, 3);
-    assert_eq!(query.records[0].step, 3);
+    let mut after = 0;
+    let mut collected = Vec::new();
+    let evicted = loop {
+        let query = timelines.query(after, MAX_DEVICE_TIMELINE_QUERY).unwrap();
+        assert!(query.records.len() <= MAX_DEVICE_TIMELINE_QUERY);
+        if query.records.is_empty() {
+            break query.evicted;
+        }
+        after = query.next;
+        collected.extend(query.records);
+    };
+    assert_eq!(collected.len(), DEVICE_TIMELINE_CAPACITY);
+    assert_eq!(evicted, 3);
+    assert_eq!(collected[0].step, 3);
+    assert_eq!(collected.last().unwrap().step, (total - 1) as u64);
     assert!(timelines.query(0, 0).is_err());
     assert!(timelines.query(0, MAX_DEVICE_TIMELINE_QUERY + 1).is_err());
 }

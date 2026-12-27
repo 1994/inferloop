@@ -4,7 +4,7 @@
 //! over shared `SlotPool` paged KV and recurrent roots, avoiding separate weight passes while
 //! keeping pure decode on `SlotDecodeGraph` and solo wide prefill on the chunked worker.
 use super::execution::{
-    PendingSnapshot, SnapshotPositions, pages_exhausted, reusable_prefix,
+    PendingSnapshot, SnapshotPositions, SnapshotSync, pages_exhausted, reusable_prefix,
     should_skip_intermediate_snapshot_for, slot_prefix,
 };
 use super::profiling::{self, ExecutionPhase};
@@ -678,6 +678,7 @@ impl CudaExecutor {
                 state,
                 (slot, covered, SnapshotPositions::chunk(state, covered)),
                 None,
+                SnapshotSync::DeferToStepFence,
             )
         })? {
             snapshots.push(PendingSnapshot {

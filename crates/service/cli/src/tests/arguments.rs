@@ -200,8 +200,29 @@ fn capacity_and_identity_overrides_are_parsed() {
     assert_eq!(cli.max_num_seqs, Some(8));
     assert_eq!(cli.served_model_name.as_deref(), Some("qwen3-8-27b"));
     let default = Cli::try_parse_from(["infer", "./model"]).unwrap();
-    assert!(default.max_num_seqs.is_none());
+    assert_eq!(default.max_num_seqs, None);
     assert!(default.served_model_name.is_none());
+}
+
+#[test]
+fn device_timing_sample_every_defaults_none_and_rejects_zero() {
+    let default = Cli::try_parse_from(["infer", "./model"]).unwrap();
+    assert_eq!(default.device_timing_sample_every, None);
+
+    let enabled = Cli::try_parse_from([
+        "infer",
+        "./model",
+        "--device-timing",
+        "node",
+        "--device-timing-sample-every",
+        "1",
+    ])
+    .unwrap();
+    assert_eq!(enabled.device_timing_sample_every, Some(1));
+
+    assert!(
+        Cli::try_parse_from(["infer", "./model", "--device-timing-sample-every", "0"]).is_err()
+    );
 }
 
 #[test]

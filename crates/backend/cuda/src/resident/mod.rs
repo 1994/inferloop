@@ -67,7 +67,7 @@ pub(crate) use program::MediaRows;
 pub use prompt_scratch::Registry as PromptScratchRegistry;
 pub(crate) use states::SharedPagedKv;
 pub(crate) use states::{attention_states, positional_states, sparse_index_states, spec_profile};
-pub use weights::activation::ActivationDtype;
+pub use weights::activation::{ActivationDtype, BlockFp8Bf16};
 pub use weights::{FusionWeights, ProgramWeights, PromptBoundary};
 
 mod conv_prefill;

@@ -1,5 +1,6 @@
 use super::execution::{
-    DraftRingExport, SnapshotPositions, cacheable_prefix, export_draft_ring, slot_prefix,
+    DraftRingExport, SnapshotPositions, SnapshotSync, cacheable_prefix, export_draft_ring,
+    slot_prefix,
 };
 use super::{CudaExecutor, Sequence};
 use crate::constants::MTP_KV_OFFSET;
@@ -582,6 +583,7 @@ impl CudaExecutor {
                 state,
                 (slot, covered, SnapshotPositions::after(covered)),
                 None,
+                SnapshotSync::Drain,
             ),
             None => Ok(
                 match export_draft_ring(device, self.drafter.model_ref(), state, covered) {

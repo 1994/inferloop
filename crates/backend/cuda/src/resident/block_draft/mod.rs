@@ -74,9 +74,9 @@ pub(super) fn exact_topk_id_elements(
 const PROMPT_ROWS: usize = 256;
 /// Output width ceiling for deterministic BF16 MMA Split-K scratch in draft graphs (`8 * rows * 4096`).
 const DRAFT_MMA_SPLIT_SCRATCH_WIDTH: usize = 8 * 4096;
-/// Pinned metadata uploads a prompt ingestion queues before it fences: the widest prompt chunk
-/// split into [`PROMPT_ROWS`] replays, plus one.
-const PROMPT_UPLOADS: usize = WIDEST_PREFILL_LANES / PROMPT_ROWS + 1;
+/// Pinned metadata uploads a prompt ingestion queues before the step fence: the widest prompt
+/// chunk split into [`PROMPT_ROWS`] replays, plus two for an internal prefix boundary split.
+const PROMPT_UPLOADS: usize = WIDEST_PREFILL_LANES / PROMPT_ROWS + 2;
 
 /// Per-row and per-slot fields of the proposal metadata, in upload order.
 #[derive(Clone, Copy)]
@@ -691,7 +691,7 @@ impl Engine {
     /// # Errors
     /// Rejects an invalid slice range, short feature tensor or out-of-range ring, and reports
     /// CUDA failures.
-    pub async fn ingest_prompt_slice(
+    pub fn ingest_prompt_slice(
         &mut self,
         device: &CudaDevice,
         features: &Allocation<f32>,
@@ -731,10 +731,8 @@ impl Engine {
             device.tile().submit(&self.prompt.graph)?;
             start += count;
         }
-        // The pinned ring above holds one chunk; fence it before the next chunk reuses it.
-        let _ = device
-            .read_allocation(&self.prompt.work.meta, &mut Readbacks::default())
-            .await?;
+        // Staging::upload tracks a per-slot event and waits before refilling any in-flight slot;
+        // Submission fences the stream at step end.
         cursor.context = cursor.context.max(position + rows);
         Ok(())
     }

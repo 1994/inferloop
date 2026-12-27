@@ -84,20 +84,21 @@ fn swiglu_plan(
 ) -> BTreeMap<usize, Swiglu> {
     use infer_ir::TensorOp;
     let mut plan = BTreeMap::new();
-    // The fused quantizers read F32 gate and up rows.
-    if weights.fusion.is_some() || weights.activation_dtype == ActivationDtype::Bf16 {
+    // FP4 SwiGLU quantizers require F32 inputs; block-FP8 SwiGLU supports both F32 and BF16.
+    if weights.fusion.is_some() {
         return plan;
     }
+    let bf16 = weights.activation_dtype == ActivationDtype::Bf16;
     let (producer, readers) = dataflow(graph);
     let results = [graph.hidden, graph.logits];
     let sole = |id, reader: usize| {
         !results.contains(&Some(id)) && readers.get(&id).is_some_and(|r| r[..] == [reader])
     };
     for (index, node) in graph.nodes.iter().enumerate() {
-        let Some(down) = weights
-            .projection(graph, node)
-            .filter(|down| supports_swiglu(down.weight, down.activation))
-        else {
+        let Some(down) = weights.projection(graph, node).filter(|down| {
+            (!bf16 || matches!(down.weight, Some(ProjectionWeight::Fp8Block(..))))
+                && supports_swiglu(down.weight, down.activation)
+        }) else {
             continue;
         };
         let product = down.input;

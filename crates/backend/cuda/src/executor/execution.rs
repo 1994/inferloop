@@ -261,6 +261,16 @@ impl SnapshotPositions {
     }
 }
 
+/// Whether [`slot_prefix`] drains the device after queueing snapshot copies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SnapshotSync {
+    /// Inside `Submission::execute`, subsequent host demotions share the stream and
+    /// `Submission` fences before exposing completion.
+    DeferToStepFence,
+    /// Standalone callers outside `Submission` drain before exposing or dropping state.
+    Drain,
+}
+
 pub(super) fn slot_prefix(
     device: &CudaDevice,
     loaded: &LoadedModel,
@@ -272,6 +282,7 @@ pub(super) fn slot_prefix(
     state: &Sequence,
     (slot, covered, positions): (usize, usize, SnapshotPositions),
     passed: Option<PassedBoundary>,
+    sync: SnapshotSync,
 ) -> Result<Option<prefix::CachedPrefix>> {
     let Some(target_pool) = target_pool else {
         return Ok(None);
@@ -342,7 +353,9 @@ pub(super) fn slot_prefix(
         };
         Ok(Some(cached((state, covered), target, draft, ring)))
     })();
-    device.drain(ColdPath::legacy_step_boundary())?;
+    if sync == SnapshotSync::Drain || !matches!(built, Ok(Some(_))) {
+        device.drain(ColdPath::legacy_step_boundary())?;
+    }
     Ok(built.ok().flatten())
 }
 
@@ -1202,14 +1215,22 @@ impl CudaExecutor {
         let Some(pool) = self.slots.as_ref() else {
             return;
         };
-        let draft_kv = self.drafter.pool().map(SlotPool::kv_views).transpose();
+        let draft_pool = self.drafter.pool();
+        let single_slot_alias =
+            pool.width() == 1 && draft_pool.is_none_or(|draft| draft.width() == 1);
         // The worker validates and pads the capacity the pool was built for, not the pool's
         // already padded storage capacity.
-        let worker = pool.kv_views().and_then(|kv| {
-            let draft_kv = draft_kv?.flatten();
+        let worker = if single_slot_alias {
             self.loaded
-                .prompt_worker(capacity, (kv, draft_kv), prompt_width)
-        });
+                .prompt_worker_on_slot(capacity, pool, draft_pool, prompt_width)
+        } else {
+            let draft_kv = draft_pool.map(SlotPool::kv_views).transpose();
+            pool.kv_views().and_then(|kv| {
+                let draft_kv = draft_kv?.flatten();
+                self.loaded
+                    .prompt_worker(capacity, (kv, draft_kv), prompt_width)
+            })
+        };
         match worker {
             Ok((program, draft)) => {
                 self.worker = Some(super::Worker { program, draft });
@@ -1636,6 +1657,7 @@ fn capture_slot_snapshot(
             state,
             (slot, covered, SnapshotPositions::chunk(state, covered)),
             passed,
+            SnapshotSync::DeferToStepFence,
         )
     })
 }
@@ -2529,11 +2551,13 @@ impl Sequence {
             let count = self.chunk_len(tokens.len() - offset);
             let position = self.history.len() + offset;
             loaded.check_sparse_budget(position + count)?;
-            loaded.upload_ple_chunk(
-                &self.history,
-                &tokens[..offset],
-                &tokens[offset..offset + count],
-            )?;
+            profiling::idle_cause(IdleCause::InputPreparation, || {
+                loaded.upload_ple_chunk(
+                    &self.history,
+                    &tokens[..offset],
+                    &tokens[offset..offset + count],
+                )
+            })?;
             let last = offset + count == tokens.len();
             let read_logits = last && readout != OutputReadout::None;
             let device_prime = speculate && self.primes_on_device(count);
@@ -2577,8 +2601,7 @@ impl Sequence {
                         boundary,
                         draft_window_end(publish, position + count, prompt_end, granularity),
                     ),
-                )
-                .await?;
+                )?;
             } else if let Some(draft) = self.draft.as_mut() {
                 draft.stale = true;
             }
@@ -2598,8 +2621,20 @@ impl Sequence {
         if !matches!(task.tokens, ExecutionInput::Decode { .. }) {
             self.prime_draft(&priming).await?;
         }
-        task.tokens.commit(&mut self.history)?;
-        Ok(self.output(readout, next_token, logits))
+        self.finish_run_output(task, readout, next_token, logits)
+    }
+
+    fn finish_run_output(
+        &mut self,
+        task: &ExecutionTask,
+        readout: OutputReadout,
+        next_token: Option<u32>,
+        logits: Vec<f32>,
+    ) -> Result<ModelOutput> {
+        profiling::idle_cause(IdleCause::Completion, || {
+            task.tokens.commit(&mut self.history)?;
+            Ok(self.output(readout, next_token, logits))
+        })
     }
 
     fn should_ingest_draft(&self, has_engine: bool, task: &ExecutionTask) -> bool {
@@ -2626,17 +2661,19 @@ impl Sequence {
         priming: &mut Vec<(usize, u32, Vec<f32>)>,
         logits: &mut Vec<f32>,
     ) {
-        for (lane, (hidden, row_logits)) in results.into_iter().enumerate() {
-            if queue_priming {
-                priming.push((position + lane, chunk_tokens[lane], hidden.clone()));
+        profiling::idle_cause(IdleCause::Completion, || {
+            for (lane, (hidden, row_logits)) in results.into_iter().enumerate() {
+                if queue_priming {
+                    priming.push((position + lane, chunk_tokens[lane], hidden.clone()));
+                }
+                if self.readout == OutputReadout::Full {
+                    self.hidden.push(hidden);
+                }
+                if !row_logits.is_empty() {
+                    *logits = row_logits;
+                }
             }
-            if self.readout == OutputReadout::Full {
-                self.hidden.push(hidden);
-            }
-            if !row_logits.is_empty() {
-                *logits = row_logits;
-            }
-        }
+        });
     }
 
     async fn read_primed_hidden(&mut self) -> Result<()> {
@@ -2669,7 +2706,7 @@ impl Sequence {
     /// Turn the prompt graph's feature rows of the chunk just replayed into draft context. With
     /// a snapshot boundary after `boundary` rows, the ring is copied out between the rows before
     /// and past it, together with the recurrent state the graph stored there.
-    async fn ingest_chunk(
+    fn ingest_chunk(
         &mut self,
         mut engine: Option<&mut DraftModelEngine>,
         device: &CudaDevice,
@@ -2684,8 +2721,7 @@ impl Sequence {
                 (position, count),
                 0..boundary,
                 covered,
-            )
-            .await?;
+            )?;
             self.passed = self
                 .program
                 .boundary_states(count)
@@ -2710,12 +2746,11 @@ impl Sequence {
             boundary..count,
             window_end,
         )
-        .await
     }
 
     /// Ingest `rows` of the chunk at `position`, skipping leading tokens outside the draft
     /// ring's sliding window before `end`.
-    async fn ingest_rows(
+    fn ingest_rows(
         &mut self,
         engine: Option<&mut DraftModelEngine>,
         device: &CudaDevice,
@@ -2747,17 +2782,15 @@ impl Sequence {
             draft.stale = true;
             return Ok(());
         };
-        profiling::phase_async(
-            ExecutionPhase::DraftIngest,
+        profiling::phase(ExecutionPhase::DraftIngest, || {
             engine.ingest_prompt_slice(
                 device,
                 &features,
                 (skip, rows.end),
                 &mut draft.cursor,
                 position,
-            ),
-        )
-        .await
+            )
+        })
     }
 
     /// Prefill one media prompt chunk with embeddings cached for the whole prompt.

@@ -1,17 +1,19 @@
 //! Self-verified cuBLASLt `BLK128x128_32F x VEC128_32F` block-scaled FP8 GEMM support.
-//! Validates layout and numerical agreement against the native MMA kernel once per device
-//! before enabling hardware block-scaled tensor-core dispatch.
+//! Validates F32/BF16 output and `FAST_ACCUM` modes against the native MMA kernel once per device,
+//! then benchmarks working heuristic candidates per shape before graph capture.
 
 use super::{
     ALIGNMENT, BLK128X128_32F, Context, GEMM_OPERANDS, MAX_WORKSPACE_BYTES, Prepared, SUCCESS,
-    Shape, VEC128_32F, ensure_workspace_slot, error, heuristic_candidates_with_workspace, launch,
-    make_descriptors_with_scales, owners, same_context,
+    Shape, TYPE_BF16, TYPE_F32, VEC128_32F, ensure_workspace_slot, error,
+    heuristic_candidates_with_workspace, launch, make_descriptors_with_scales, owners,
+    same_context,
 };
+use crate::device::paired_timing::measure_streaming;
 use crate::device::{ColdPath, CudaDevice, device_error};
-use crate::kernel_source::runtime::{Allocation, f8e4m3fn};
+use crate::kernel_source::runtime::{Allocation, Graph, bf16, f8e4m3fn};
 use infer_core::{Error, ErrorCode, Result};
 use infer_cuda_kernels::contract::{
-    Buffer, Foreign, Fp8, GemmLoop, GemmPlan, Kernels, Recording, WeightRef,
+    Bf16, Buffer, Foreign, Fp8, GemmLoop, GemmPlan, Kernels, Owner, Recording, WeightRef,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
@@ -26,11 +28,13 @@ const TILE_PLACEHOLDER: [usize; 2] = [32, 64];
 const VERIFY_M: usize = 128;
 const VERIFY_N: usize = 256;
 const VERIFY_K: usize = 256;
-/// Largest difference between the two products, as a share of the largest output. Hopper's FP8
-/// tensor cores accumulate with about 14 bits, so two correct products differ by the order of
-/// their sums; a wrong layout or scale differs by a large part of the output.
-const VERIFY_RELATIVE_TOLERANCE: f32 = 1.0 / 256.0;
+/// Relative tolerance for F32-output block FP8 against native MMA (`~14`-bit Hopper accumulation).
+const VERIFY_RELATIVE_TOLERANCE_F32: f32 = 1.0 / 256.0;
+/// Relative tolerance for BF16-output block FP8 (adds BF16 output rounding).
+const VERIFY_RELATIVE_TOLERANCE_BF16: f32 = 1.0 / 128.0;
 const VERIFY_MIN_SIGNAL: f32 = 0.1;
+/// Minimum speedup required before replacing the first working heuristic candidate.
+const MIN_BLOCK_FP8_SPEEDUP: f32 = 1.05;
 
 const FP8_SIGN_MASK: u8 = 0x80;
 const FP8_BASE_CODE: u8 = 0x30;
@@ -43,17 +47,101 @@ const SCALE_STEP_W: f32 = 0.15;
 const SCALE_MOD_X: usize = 7;
 const SCALE_MOD_W: usize = 5;
 
-fn verified_cache() -> &'static Mutex<BTreeMap<usize, bool>> {
-    static VERIFIED: OnceLock<Mutex<BTreeMap<usize, bool>>> = OnceLock::new();
+/// Accumulation modes verified for one block-FP8 output dtype on one device ordinal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct BlockAccumModes {
+    pub standard: bool,
+    pub fast_accum: bool,
+}
+
+impl BlockAccumModes {
+    pub(super) const fn any(self) -> bool {
+        self.standard || self.fast_accum
+    }
+}
+
+/// Self-verified cuBLASLt block-FP8 output and accumulation combinations for one device ordinal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct VerifiedBlockModes {
+    pub f32: BlockAccumModes,
+    pub bf16: BlockAccumModes,
+}
+
+impl VerifiedBlockModes {
+    pub(super) const fn supports_any(self) -> bool {
+        self.f32.any() || self.bf16.any()
+    }
+
+    pub(super) const fn supports_bf16(self) -> bool {
+        self.bf16.any()
+    }
+
+    const fn fast_accum_modes(self, is_bf16: bool) -> [Option<bool>; 2] {
+        let mode = if is_bf16 { self.bf16 } else { self.f32 };
+        [
+            if mode.standard { Some(false) } else { None },
+            if mode.fast_accum { Some(true) } else { None },
+        ]
+    }
+}
+
+fn verified_cache() -> &'static Mutex<BTreeMap<usize, VerifiedBlockModes>> {
+    static VERIFIED: OnceLock<Mutex<BTreeMap<usize, VerifiedBlockModes>>> = OnceLock::new();
     VERIFIED.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
 /// Cached block-scaled FP8 verification result for CUDA device `ordinal`, if already probed.
-pub(super) fn probe_cache(ordinal: usize) -> Option<bool> {
+pub(super) fn probe_cache(ordinal: usize) -> Option<VerifiedBlockModes> {
     verified_cache()
         .lock()
         .ok()
         .and_then(|guard| guard.get(&ordinal).copied())
+}
+
+/// Destination buffer of a block-scaled FP8 cuBLASLt product.
+#[derive(Clone, Copy)]
+pub enum BlockOutput<'a> {
+    F32(Buffer<'a, f32>),
+    Bf16(Buffer<'a, Bf16>),
+}
+
+impl<'a> BlockOutput<'a> {
+    #[must_use]
+    pub const fn len(self) -> usize {
+        match self {
+            Self::F32(buffer) => buffer.len(),
+            Self::Bf16(buffer) => buffer.len(),
+        }
+    }
+
+    #[must_use]
+    pub const fn address(self) -> u64 {
+        match self {
+            Self::F32(buffer) => buffer.address(),
+            Self::Bf16(buffer) => buffer.address(),
+        }
+    }
+
+    #[must_use]
+    pub const fn owner(self) -> Option<&'a Owner> {
+        match self {
+            Self::F32(buffer) => buffer.owner(),
+            Self::Bf16(buffer) => buffer.owner(),
+        }
+    }
+
+    #[must_use]
+    pub const fn cu_dtype(self) -> i32 {
+        match self {
+            Self::F32(_) => TYPE_F32,
+            Self::Bf16(_) => TYPE_BF16,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_bf16(self) -> bool {
+        matches!(self, Self::Bf16(_))
+    }
 }
 
 /// Operands for one row-major block-scaled FP8 product `output[m, n] = input[m, k] * weight[n, k]^T`.
@@ -65,7 +153,7 @@ pub struct BlockGemm<'a> {
     pub weight: Buffer<'a, Fp8>,
     /// K-major (`[ceil(n / 128), round_up(k / 128, 4)]` row-major) F32 weight scales matching `BLK128x128_32F`.
     pub weight_scales: Buffer<'a, f32>,
-    pub output: Buffer<'a, f32>,
+    pub output: BlockOutput<'a>,
     /// `[m, n, k]`.
     pub extents: [usize; GEMM_OPERANDS],
 }
@@ -123,11 +211,13 @@ impl BlockGemm<'_> {
     }
 }
 
+type PreparedKey = (Shape, i32);
+
 pub(super) struct State {
     ordinal: usize,
-    verified: Option<bool>,
-    prepared: BTreeMap<Shape, Arc<Prepared>>,
-    rejected: BTreeSet<Shape>,
+    verified: Option<VerifiedBlockModes>,
+    prepared: BTreeMap<PreparedKey, Arc<Prepared>>,
+    rejected: BTreeSet<PreparedKey>,
 }
 
 impl State {
@@ -146,7 +236,7 @@ impl State {
         device: &CudaDevice,
         kernels: &Arc<Kernels>,
         scratch: &mut Option<(Allocation<u8>, usize)>,
-    ) -> bool {
+    ) -> VerifiedBlockModes {
         if let Some(verified) = self.verified {
             return verified;
         }
@@ -157,11 +247,12 @@ impl State {
             return cached;
         }
         let Some(context) = context else {
-            self.record_verified(false);
-            return false;
+            let none = VerifiedBlockModes::default();
+            self.record_verified(none);
+            return none;
         };
         let verified = match verify_block_fp8_on_device(context, device, kernels, scratch) {
-            Ok(ok) => ok,
+            Ok(modes) => modes,
             Err(reason) => {
                 tracing::debug!(
                     target: "infer::tuning",
@@ -169,17 +260,17 @@ impl State {
                     %reason,
                     "cuBLASLt block-scaled FP8 probe declined; using native MMA"
                 );
-                false
+                VerifiedBlockModes::default()
             }
         };
         self.record_verified(verified);
         verified
     }
 
-    fn record_verified(&mut self, ok: bool) {
-        self.verified = Some(ok);
+    fn record_verified(&mut self, modes: VerifiedBlockModes) {
+        self.verified = Some(modes);
         if let Ok(mut guard) = verified_cache().lock() {
-            guard.insert(self.ordinal, ok);
+            guard.insert(self.ordinal, modes);
         }
     }
 
@@ -191,7 +282,8 @@ impl State {
         scratch: &mut Option<(Allocation<u8>, usize)>,
         gemm: BlockGemm<'_>,
     ) -> Result<bool> {
-        if !self.verify_support(context, device, kernels, scratch) {
+        let modes = self.verify_support(context, device, kernels, scratch);
+        if !modes.supports_any() {
             return Ok(false);
         }
         let Some(context) = context else {
@@ -203,54 +295,21 @@ impl State {
         let Ok(shape) = gemm.shape() else {
             return Ok(false);
         };
-        if self.prepared.contains_key(&shape) {
+        let key = (shape, gemm.output.cu_dtype());
+        if self.prepared.contains_key(&key) {
             return Ok(true);
         }
-        if self.rejected.contains(&shape) {
+        if self.rejected.contains(&key) {
             return Ok(false);
         }
-        device
-            .reclaim_barrier(ColdPath::tuning())
-            .map_err(|e| error(e.to_string()))?;
-        for pointer in gemm.pointers().into_iter().chain(gemm.scale_pointers()) {
-            same_context(context, pointer)?;
+        let chosen = select_best_candidate(context, device, scratch, gemm, shape, modes)?;
+        if let Some(prepared) = chosen {
+            self.prepared.insert(key, prepared);
+            Ok(true)
+        } else {
+            self.rejected.insert(key);
+            Ok(false)
         }
-        let descriptors = make_descriptors_with_scales(
-            context,
-            shape,
-            (BLK128X128_32F, VEC128_32F),
-            Some(gemm.scale_pointers()),
-        )?;
-        let max_ws = u64::try_from(MAX_WORKSPACE_BYTES).map_err(|e| error(e.to_string()))?;
-        let candidates = heuristic_candidates_with_workspace(context, &descriptors, max_ws)?;
-        for candidate in &candidates {
-            if candidate.state != SUCCESS || candidate.workspace > MAX_WORKSPACE_BYTES {
-                continue;
-            }
-            let prepared = Prepared {
-                descriptors: Arc::clone(&descriptors),
-                algo: candidate.algo,
-                workspace: candidate.workspace,
-            };
-            let workspace = ensure_workspace_slot(device, scratch, prepared.workspace)?;
-            if launch(
-                context,
-                &prepared,
-                gemm.pointers(),
-                Some(gemm.scale_pointers()),
-                workspace,
-            )
-            .is_ok()
-            {
-                device
-                    .reclaim_barrier(ColdPath::tuning())
-                    .map_err(|e| error(e.to_string()))?;
-                self.prepared.insert(shape, Arc::new(prepared));
-                return Ok(true);
-            }
-        }
-        self.rejected.insert(shape);
-        Ok(false)
     }
 
     pub(super) fn can_record(
@@ -258,13 +317,13 @@ impl State {
         scratch: Option<&(Allocation<u8>, usize)>,
         gemm: BlockGemm<'_>,
     ) -> bool {
-        if self.verified != Some(true) || !gemm.aligned() {
+        if !self.verified.is_some_and(VerifiedBlockModes::supports_any) || !gemm.aligned() {
             return false;
         }
         let Ok(shape) = gemm.shape() else {
             return false;
         };
-        let Some(prepared) = self.prepared.get(&shape) else {
+        let Some(prepared) = self.prepared.get(&(shape, gemm.output.cu_dtype())) else {
             return false;
         };
         match (prepared.workspace, scratch) {
@@ -284,11 +343,11 @@ impl State {
         let Some(context) = context else {
             return Ok(false);
         };
-        if self.verified != Some(true) || !gemm.aligned() {
+        if !self.verified.is_some_and(VerifiedBlockModes::supports_any) || !gemm.aligned() {
             return Ok(false);
         }
         let shape = gemm.shape()?;
-        let Some(prepared) = self.prepared.get(&shape) else {
+        let Some(prepared) = self.prepared.get(&(shape, gemm.output.cu_dtype())) else {
             return Ok(false);
         };
         for pointer in gemm.pointers().into_iter().chain(gemm.scale_pointers()) {
@@ -325,6 +384,130 @@ impl State {
     }
 }
 
+fn capture_block_candidate_graph(
+    context: &Arc<Context>,
+    device: &CudaDevice,
+    scratch: &mut Option<(Allocation<u8>, usize)>,
+    gemm: BlockGemm<'_>,
+    prepared: &Arc<Prepared>,
+) -> Result<Option<Graph>> {
+    let workspace = ensure_workspace_slot(device, scratch, prepared.workspace)?;
+    if launch(
+        context,
+        prepared,
+        gemm.pointers(),
+        Some(gemm.scale_pointers()),
+        workspace,
+    )
+    .is_err()
+    {
+        return Ok(None);
+    }
+    device
+        .reclaim_barrier(ColdPath::tuning())
+        .map_err(|e| error(e.to_string()))?;
+    let keep = owners([
+        gemm.input.owner(),
+        gemm.input_scales.owner(),
+        gemm.weight.owner(),
+        gemm.weight_scales.owner(),
+        gemm.output.owner(),
+        scratch
+            .as_ref()
+            .and_then(|(alloc, _)| alloc.buffer().owner()),
+    ]);
+    let graph = device.tile().capture(|scope| {
+        scope.foreign(
+            GemmFp8Block {
+                context: Arc::clone(context),
+                prepared: Arc::clone(prepared),
+                pointers: gemm.pointers(),
+                scale_pointers: gemm.scale_pointers(),
+                workspace,
+            },
+            keep,
+        )
+    })?;
+    Ok(Some(graph))
+}
+
+fn select_best_candidate(
+    context: &Arc<Context>,
+    device: &CudaDevice,
+    scratch: &mut Option<(Allocation<u8>, usize)>,
+    gemm: BlockGemm<'_>,
+    shape: Shape,
+    modes: VerifiedBlockModes,
+) -> Result<Option<Arc<Prepared>>> {
+    device
+        .reclaim_barrier(ColdPath::tuning())
+        .map_err(|e| error(e.to_string()))?;
+    for pointer in gemm.pointers().into_iter().chain(gemm.scale_pointers()) {
+        same_context(context, pointer)?;
+    }
+    let max_ws = u64::try_from(MAX_WORKSPACE_BYTES).map_err(|e| error(e.to_string()))?;
+    let mut best: Option<(Arc<Prepared>, f32)> = None;
+    let mut baseline_graph = None;
+    for fast_accum in modes
+        .fast_accum_modes(gemm.output.is_bf16())
+        .into_iter()
+        .flatten()
+    {
+        let descriptors = make_descriptors_with_scales(
+            context,
+            shape,
+            (BLK128X128_32F, VEC128_32F),
+            Some(gemm.scale_pointers()),
+            gemm.output.cu_dtype(),
+            fast_accum,
+        )?;
+        let candidates = heuristic_candidates_with_workspace(context, &descriptors, max_ws)?;
+        for candidate in &candidates {
+            if candidate.state != SUCCESS || candidate.workspace > MAX_WORKSPACE_BYTES {
+                continue;
+            }
+            let prepared = Arc::new(Prepared {
+                descriptors: Arc::clone(&descriptors),
+                algo: candidate.algo,
+                workspace: candidate.workspace,
+            });
+            let Some(graph) =
+                capture_block_candidate_graph(context, device, scratch, gemm, &prepared)?
+            else {
+                continue;
+            };
+            match &baseline_graph {
+                None => {
+                    baseline_graph = Some(graph);
+                    best = Some((prepared, 1.0));
+                }
+                Some(base) => {
+                    if let Ok(times) = measure_streaming(device, base, &graph) {
+                        let prev = best.as_ref().map_or(1.0, |(_, speedup)| *speedup);
+                        if times.speedup >= MIN_BLOCK_FP8_SPEEDUP && times.speedup > prev {
+                            best = Some((prepared, times.speedup));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some((_, speedup)) = &best
+        && *speedup > 1.0
+    {
+        tracing::debug!(
+            target: "infer::tuning",
+            m = shape.m,
+            n = shape.n,
+            k = shape.k,
+            bf16 = gemm.output.is_bf16(),
+            speedup,
+            "block FP8 cuBLASLt candidate replaced heuristic default"
+        );
+    }
+    Ok(best.map(|(prepared, _)| prepared))
+}
+
 struct GemmFp8Block {
     context: Arc<Context>,
     prepared: Arc<Prepared>,
@@ -352,12 +535,45 @@ impl Foreign for GemmFp8Block {
     }
 }
 
+fn run_native_verify_ref(
+    device: &CudaDevice,
+    kernels: &Kernels,
+    (d_x, d_xs_rm): (&Allocation<f8e4m3fn>, &Allocation<f32>),
+    (d_w, d_ws): (&Allocation<f8e4m3fn>, &Allocation<f32>),
+    blocks_padded: usize,
+) -> Result<Vec<f32>> {
+    let d_out_ref = device.runtime().zeros::<f32>(VERIFY_M * VERIFY_N)?;
+    let ref_graph = device.tile().capture(|scope| {
+        let plan = GemmPlan {
+            main_loop: GemmLoop::Plain,
+            rows: VERIFY_M,
+            outputs: VERIFY_N,
+            columns: VERIFY_K,
+            tile: TILE_PLACEHOLDER,
+        };
+        kernels.projection.gemm_fp8_mma(
+            scope,
+            &plan,
+            d_out_ref.buffer(),
+            (d_x.operand(), d_xs_rm.buffer()),
+            WeightRef::Fp8Block128 {
+                weight: d_w.operand(),
+                scales: d_ws.buffer(),
+                scale_stride: blocks_padded,
+            },
+            Some(BLOCK_K),
+        )
+    })?;
+    device.tile().sync(ref_graph.launch())?;
+    device.runtime().read(&d_out_ref)
+}
+
 fn verify_block_fp8_on_device(
     context: &Arc<Context>,
     device: &CudaDevice,
     kernels: &Arc<Kernels>,
     scratch: &mut Option<(Allocation<u8>, usize)>,
-) -> Result<bool> {
+) -> Result<VerifiedBlockModes> {
     let blocks = VERIFY_K / BLOCK_K;
     let blocks_padded = blocks.next_multiple_of(SCALE_K_ALIGN);
     let row_blocks = VERIFY_N.div_ceil(BLOCK_K);
@@ -366,7 +582,6 @@ fn verify_block_fp8_on_device(
         n: VERIFY_N,
         k: VERIFY_K,
     };
-
     let (x_codes, w_codes, x_scales_rm, x_scales_t, w_scales_compact) =
         build_verify_fixtures(blocks, blocks_padded, row_blocks)?;
     let runtime = device.runtime();
@@ -375,73 +590,152 @@ fn verify_block_fp8_on_device(
     let d_xs_rm = runtime.upload(x_scales_rm)?;
     let d_xs_t = runtime.upload(x_scales_t)?;
     let d_ws = runtime.upload(w_scales_compact)?;
-    let d_out_lt = runtime.zeros::<f32>(VERIFY_M * VERIFY_N)?;
-    let d_out_ref = runtime.zeros::<f32>(VERIFY_M * VERIFY_N)?;
+    let d_out_f32 = runtime.zeros::<f32>(VERIFY_M * VERIFY_N)?;
+    let d_out_bf16 = runtime.zeros::<bf16>(VERIFY_M * VERIFY_N)?;
+    let got_ref = run_native_verify_ref(
+        device,
+        kernels,
+        (&d_x, &d_xs_rm),
+        (&d_w, &d_ws),
+        blocks_padded,
+    )?;
+    let scale_ptrs = [d_ws.buffer().address(), d_xs_t.buffer().address()];
+    let f32_ptrs = [
+        d_x.operand().address(),
+        d_w.operand().address(),
+        d_out_f32.buffer().address(),
+    ];
+    let bf16_ptrs = [
+        d_x.operand().address(),
+        d_w.operand().address(),
+        d_out_bf16.buffer().address(),
+    ];
+    let mut probe =
+        |ptrs, out_dtype, fast_accum, rel_tol, out_reader: &dyn Fn() -> Result<Vec<f32>>| {
+            probe_block_mode(
+                context,
+                device,
+                scratch,
+                shape,
+                (ptrs, scale_ptrs),
+                &got_ref,
+                (out_dtype, fast_accum, rel_tol),
+                out_reader,
+            )
+        };
+    let read_f32 = || device.runtime().read(&d_out_f32);
+    let read_bf16 = || {
+        device
+            .runtime()
+            .read(&d_out_bf16)
+            .map(|vals| vals.into_iter().map(bf16::to_f32).collect())
+    };
+    let modes = VerifiedBlockModes {
+        f32: BlockAccumModes {
+            standard: probe(
+                f32_ptrs,
+                TYPE_F32,
+                false,
+                VERIFY_RELATIVE_TOLERANCE_F32,
+                &read_f32,
+            )?,
+            fast_accum: probe(
+                f32_ptrs,
+                TYPE_F32,
+                true,
+                VERIFY_RELATIVE_TOLERANCE_F32,
+                &read_f32,
+            )?,
+        },
+        bf16: BlockAccumModes {
+            standard: probe(
+                bf16_ptrs,
+                TYPE_BF16,
+                false,
+                VERIFY_RELATIVE_TOLERANCE_BF16,
+                &read_bf16,
+            )?,
+            fast_accum: probe(
+                bf16_ptrs,
+                TYPE_BF16,
+                true,
+                VERIFY_RELATIVE_TOLERANCE_BF16,
+                &read_bf16,
+            )?,
+        },
+    };
+    tracing::info!(
+        target: "infer::cuda",
+        ordinal = device.ordinal(),
+        f32 = modes.f32.standard,
+        f32_fast_accum = modes.f32.fast_accum,
+        bf16 = modes.bf16.standard,
+        bf16_fast_accum = modes.bf16.fast_accum,
+        "probed cuBLASLt BLK128x128_32F x VEC128_32F modes"
+    );
+    Ok(modes)
+}
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Mode probe binds device context, fixture reference, descriptor flags, and output reader"
+)]
+fn probe_block_mode(
+    context: &Arc<Context>,
+    device: &CudaDevice,
+    scratch: &mut Option<(Allocation<u8>, usize)>,
+    shape: Shape,
+    (pointers, scale_ptrs): ([u64; GEMM_OPERANDS], [u64; 2]),
+    expected: &[f32],
+    (output_dtype, fast_accum, rel_tol): (i32, bool, f32),
+    read_output: &dyn Fn() -> Result<Vec<f32>>,
+) -> Result<bool> {
     device
         .reclaim_barrier(ColdPath::tuning())
         .map_err(|e| error(e.to_string()))?;
-    let scale_ptrs = [d_ws.buffer().address(), d_xs_t.buffer().address()];
     let descriptors = make_descriptors_with_scales(
         context,
         shape,
         (BLK128X128_32F, VEC128_32F),
         Some(scale_ptrs),
+        output_dtype,
+        fast_accum,
     )?;
     let max_ws = u64::try_from(MAX_WORKSPACE_BYTES).map_err(|e| error(e.to_string()))?;
     let candidates = heuristic_candidates_with_workspace(context, &descriptors, max_ws)?;
-    if candidates.is_empty() {
+    let mut ran = false;
+    for candidate in &candidates {
+        if candidate.state != SUCCESS || candidate.workspace > MAX_WORKSPACE_BYTES {
+            continue;
+        }
+        let prepared = Prepared {
+            descriptors: Arc::clone(&descriptors),
+            algo: candidate.algo,
+            workspace: candidate.workspace,
+        };
+        let workspace = ensure_workspace_slot(device, scratch, prepared.workspace)?;
+        if launch(context, &prepared, pointers, Some(scale_ptrs), workspace).is_ok() {
+            device
+                .reclaim_barrier(ColdPath::tuning())
+                .map_err(|e| error(e.to_string()))?;
+            ran = true;
+            break;
+        }
+    }
+    if !ran {
         return Ok(false);
     }
-
-    let pointers = [
-        d_x.operand().address(),
-        d_w.operand().address(),
-        d_out_lt.buffer().address(),
-    ];
-    let Some((max_abs_err, max_abs_ref)) = run_verify_comparison(
-        context,
-        device,
-        kernels,
-        scratch,
-        &descriptors,
-        &candidates,
-        pointers,
-        scale_ptrs,
-        VerifyBuffers {
-            x: &d_x,
-            w: &d_w,
-            xs_rm: &d_xs_rm,
-            ws: &d_ws,
-            out_lt: &d_out_lt,
-            out_ref: &d_out_ref,
-        },
-        blocks_padded,
-    )?
-    else {
-        return Ok(false);
-    };
-
-    let tolerance = VERIFY_RELATIVE_TOLERANCE * max_abs_ref;
-    let ok = max_abs_err <= tolerance;
-    if ok {
-        tracing::info!(
-            target: "infer::cuda",
-            ordinal = device.ordinal(),
-            max_abs_err,
-            tolerance,
-            "verified cuBLASLt BLK128x128_32F x VEC128_32F block FP8 GEMM"
-        );
-    } else {
-        tracing::warn!(
-            target: "infer::cuda",
-            ordinal = device.ordinal(),
-            max_abs_err,
-            tolerance,
-            "cuBLASLt block FP8 GEMM failed self-verification; falling back to native MMA"
-        );
+    let got = read_output()?;
+    let mut max_abs_err = 0.0_f32;
+    let mut max_abs_ref = 0.0_f32;
+    for (&actual, &ref_val) in got.iter().zip(expected) {
+        if !actual.is_finite() || !ref_val.is_finite() {
+            return Ok(false);
+        }
+        max_abs_err = max_abs_err.max((actual - ref_val).abs());
+        max_abs_ref = max_abs_ref.max(ref_val.abs());
     }
-    Ok(ok)
+    Ok(max_abs_ref >= VERIFY_MIN_SIGNAL && max_abs_err <= rel_tol * max_abs_ref)
 }
 
 #[expect(
@@ -468,7 +762,6 @@ fn build_verify_fixtures(
     let w_codes: Vec<f8e4m3fn> = (0..VERIFY_N * VERIFY_K)
         .map(|i| code_for(i.wrapping_mul(W_CODE_MUL)))
         .collect::<Result<_>>()?;
-
     let mut x_scales_rm = vec![0.0_f32; VERIFY_M * blocks];
     let mut x_scales_t = vec![0.0_f32; blocks * VERIFY_M];
     for m in 0..VERIFY_M {
@@ -481,7 +774,6 @@ fn build_verify_fixtures(
             x_scales_t[b * VERIFY_M + m] = val;
         }
     }
-
     let mut w_scales_compact = vec![0.0_f32; row_blocks * blocks_padded];
     for rb in 0..row_blocks {
         for b in 0..blocks {
@@ -491,103 +783,5 @@ fn build_verify_fixtures(
             w_scales_compact[rb * blocks_padded + b] = SCALE_STEP_W.mul_add(step, SCALE_BASE);
         }
     }
-
     Ok((x_codes, w_codes, x_scales_rm, x_scales_t, w_scales_compact))
-}
-
-#[derive(Clone, Copy)]
-struct VerifyBuffers<'a> {
-    x: &'a Allocation<f8e4m3fn>,
-    w: &'a Allocation<f8e4m3fn>,
-    xs_rm: &'a Allocation<f32>,
-    ws: &'a Allocation<f32>,
-    out_lt: &'a Allocation<f32>,
-    out_ref: &'a Allocation<f32>,
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Verification helper compares one cublasLt launch against the native MMA graph on preallocated buffers"
-)]
-fn run_verify_comparison(
-    context: &Arc<Context>,
-    device: &CudaDevice,
-    kernels: &Arc<Kernels>,
-    scratch: &mut Option<(Allocation<u8>, usize)>,
-    descriptors: &Arc<super::Descriptors>,
-    candidates: &[super::Heuristic],
-    pointers: [u64; GEMM_OPERANDS],
-    scale_ptrs: [u64; 2],
-    buffers: VerifyBuffers<'_>,
-    w_scale_stride: usize,
-) -> Result<Option<(f32, f32)>> {
-    let VerifyBuffers {
-        x: d_x,
-        w: d_w,
-        xs_rm: d_xs_rm,
-        ws: d_ws,
-        out_lt: d_out_lt,
-        out_ref: d_out_ref,
-    } = buffers;
-    let mut lt_ran = false;
-    for candidate in candidates {
-        if candidate.state != SUCCESS || candidate.workspace > MAX_WORKSPACE_BYTES {
-            continue;
-        }
-        let prepared = Prepared {
-            descriptors: Arc::clone(descriptors),
-            algo: candidate.algo,
-            workspace: candidate.workspace,
-        };
-        let workspace = ensure_workspace_slot(device, scratch, prepared.workspace)?;
-        if launch(context, &prepared, pointers, Some(scale_ptrs), workspace).is_ok() {
-            device
-                .reclaim_barrier(ColdPath::tuning())
-                .map_err(|e| error(e.to_string()))?;
-            lt_ran = true;
-            break;
-        }
-    }
-    if !lt_ran {
-        return Ok(None);
-    }
-
-    let ref_graph = device.tile().capture(|scope| {
-        let plan = GemmPlan {
-            main_loop: GemmLoop::Plain,
-            rows: VERIFY_M,
-            outputs: VERIFY_N,
-            columns: VERIFY_K,
-            tile: TILE_PLACEHOLDER,
-        };
-        kernels.projection.gemm_fp8_mma(
-            scope,
-            &plan,
-            d_out_ref.buffer(),
-            (d_x.operand(), d_xs_rm.buffer()),
-            WeightRef::Fp8Block128 {
-                weight: d_w.operand(),
-                scales: d_ws.buffer(),
-                scale_stride: w_scale_stride,
-            },
-            Some(BLOCK_K),
-        )
-    })?;
-    device.tile().sync(ref_graph.launch())?;
-
-    let got_lt = device.runtime().read(d_out_lt)?;
-    let got_ref = device.runtime().read(d_out_ref)?;
-    let mut max_abs_err = 0.0_f32;
-    let mut max_abs_ref = 0.0_f32;
-    for (&actual, &expected) in got_lt.iter().zip(&got_ref) {
-        if !actual.is_finite() || !expected.is_finite() {
-            return Ok(Some((f32::INFINITY, max_abs_ref)));
-        }
-        max_abs_err = max_abs_err.max((actual - expected).abs());
-        max_abs_ref = max_abs_ref.max(expected.abs());
-    }
-    if max_abs_ref < VERIFY_MIN_SIGNAL {
-        return Ok(None);
-    }
-    Ok(Some((max_abs_err, max_abs_ref)))
 }

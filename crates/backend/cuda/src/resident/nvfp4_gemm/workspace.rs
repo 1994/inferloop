@@ -17,7 +17,7 @@ use infer_cuda_kernels::contract::{
     NormFp8RowBuffers, NormMaximumBuffers, QuantNormPlan, Recording, WeightRef,
 };
 
-use crate::device::vendor_fp8::{BlockGemm, Gemm};
+use crate::device::vendor_fp8::{BlockGemm, BlockOutput, Gemm};
 use crate::mlp::Matrix;
 use crate::resident::geometry::ProgramGeometry;
 use crate::resident::weights::ActivationQuantization;
@@ -1037,6 +1037,97 @@ impl Workspace {
         )
     }
 
+    /// Down projection of a gated MLP over BF16 gate/up rows: quantizes `silu(gate) * up`
+    /// straight into block-scaled FP8 codes and scales, then dispatches direct BF16 cuBLASLt
+    /// (zero widen/narrow) or falls back to F32 cuBLASLt / native MMA followed by `narrow_bf16`.
+    pub(crate) fn record_swiglu_fp8_bf16_input_active(
+        &mut self,
+        (contract, scope): (&Kernels, &Recording<'_>),
+        weight: &ProjectionWeight,
+        (gate, up): (Buffer<'_, Bf16>, Buffer<'_, Bf16>),
+        (output, raw): (Buffer<'_, Bf16>, Buffer<'_, f32>),
+        (rows, columns): (usize, usize),
+        active_rows: Option<Buffer<'_, i32>>,
+    ) -> Result<()> {
+        let ProjectionWeight::Fp8Block(w, block_scale, compact_scale) = weight else {
+            return Err(device_error("FP8 block workspace weight"));
+        };
+        let outputs = output.len() / rows.max(1);
+        self.quant_reuse.clear();
+        let scale_columns = fp8_scale_columns(weight, columns);
+        let (q, qs) = self
+            .fp8
+            .get(&(rows, columns, scale_columns))
+            .ok_or_else(|| device_error("FP8 quantization workspace missing"))?;
+        let (q, qs) = (q.operand(), qs.operand());
+        let use_lt_bf16 = build_block_gemm_typed(
+            weight,
+            (q, qs),
+            BlockOutput::Bf16(output),
+            (rows, outputs, columns),
+        )
+        .is_some_and(|gemm| self.vendor_fp8.can_record_block(gemm));
+        let use_lt_f32 = !use_lt_bf16
+            && build_block_gemm_typed(
+                weight,
+                (q, qs),
+                BlockOutput::F32(raw),
+                (rows, outputs, columns),
+            )
+            .is_some_and(|gemm| self.vendor_fp8.can_record_block(gemm));
+        let kind = if use_lt_bf16 || use_lt_f32 {
+            Fp8QuantKind::BlockTransposed {
+                block: FP8_BLOCK_COLUMNS,
+            }
+        } else {
+            Fp8QuantKind::Block {
+                block: FP8_BLOCK_COLUMNS,
+            }
+        };
+        contract
+            .projection
+            .quantize_swiglu_fp8_bf16(
+                scope,
+                &Fp8QuantPlan {
+                    kind,
+                    rows,
+                    columns,
+                },
+                q,
+                qs,
+                (gate, up),
+            )
+            .map_err(device_error)?;
+        if use_lt_bf16 && let Some(compact) = compact_scale {
+            let gemm = BlockGemm {
+                input: q,
+                input_scales: qs,
+                weight: buffer(w)?,
+                weight_scales: buffer(compact)?,
+                output: BlockOutput::Bf16(output),
+                extents: [rows, outputs, columns],
+            };
+            if !self.vendor_fp8.record_block(scope, gemm)? {
+                return Err(device_error("vendor block FP8 BF16 record"));
+            }
+            return Ok(());
+        }
+        let scratch = self.dense_split_scratch()?;
+        record_fp8_block_gemm(
+            (contract, scope),
+            &self.vendor_fp8,
+            (w, block_scale, compact_scale.as_ref()),
+            (q, qs),
+            RowMajor::new(raw, rows, outputs)?,
+            (rows, columns),
+            (use_lt_f32, active_rows, scratch),
+        )?;
+        contract
+            .projection
+            .narrow_bf16(scope, output, raw)
+            .map_err(device_error)
+    }
+
     pub(crate) fn fp4_fused_ready(
         &self,
         weight: &ProjectionWeight,
@@ -1441,6 +1532,9 @@ impl Workspace {
             (ProjectionWeight::Fp8(..), Some(ActivationQuantization::Fp8Token)) => {
                 self.record_fp8_bf16(kernels, weight, input, (output, raw), rows)
             }
+            (ProjectionWeight::Fp8Block(..), Some(ActivationQuantization::Fp8Token)) => {
+                self.record_fp8_block_bf16(kernels, weight, input, (output, raw), rows)
+            }
             _ => Ok(false),
         }
     }
@@ -1502,6 +1596,96 @@ impl Workspace {
             }
             let scales = [qs.operand(), buffer(channel_scale)?];
             choice.record_bf16(scope, &self.vendor_fp8, gemm, scales, output)
+        })();
+        self.quant_reuse.finish(ticket, matches!(result, Ok(true)));
+        result
+    }
+
+    /// Record a block-128 FP8 projection over BF16 rows, sharing quantized FP8 codes across
+    /// sibling projections. Uses direct BF16 cuBLASLt when prepared (zero widen/narrow), else
+    /// F32 cuBLASLt or native FP8-block MMA followed by `narrow_bf16`.
+    fn record_fp8_block_bf16(
+        &mut self,
+        (contract, scope): (&Kernels, &Recording<'_>),
+        weight: &ProjectionWeight,
+        (input, columns): (Buffer<'_, Bf16>, usize),
+        (output, raw): (Buffer<'_, Bf16>, Buffer<'_, f32>),
+        rows: usize,
+    ) -> Result<bool> {
+        let ProjectionWeight::Fp8Block(..) = weight else {
+            return Ok(false);
+        };
+        let outputs = output.len() / rows.max(1);
+        let scale_columns = fp8_scale_columns(weight, columns);
+        let (q, qs) = self
+            .fp8
+            .get(&(rows, columns, scale_columns))
+            .ok_or_else(|| device_error("FP8 quantization workspace missing"))?;
+        let (q, qs) = (q.operand(), qs.operand());
+        let use_lt_bf16 = build_block_gemm_typed(
+            weight,
+            (q, qs),
+            BlockOutput::Bf16(output),
+            (rows, outputs, columns),
+        )
+        .is_some_and(|gemm| self.vendor_fp8.can_record_block(gemm));
+        let use_lt_f32 = !use_lt_bf16
+            && build_block_gemm_typed(
+                weight,
+                (q, qs),
+                BlockOutput::F32(raw),
+                (rows, outputs, columns),
+            )
+            .is_some_and(|gemm| self.vendor_fp8.can_record_block(gemm));
+        let transposed = use_lt_bf16 || use_lt_f32;
+        let key = Extent::narrow(input)
+            .zip(Extent::narrow(output))
+            .and_then(|extents| {
+                operand_key(
+                    extents,
+                    [rows, columns],
+                    QuantKind::Fp8Block,
+                    (q, qs),
+                    transposed,
+                )
+            });
+        let (reuse, ticket) = self.quant_reuse.prepare(key);
+        let scratch = self.dense_split_scratch()?;
+        let result = (|| -> Result<bool> {
+            if !reuse {
+                let kind = if transposed {
+                    Fp8QuantKind::BlockTransposed {
+                        block: FP8_BLOCK_COLUMNS,
+                    }
+                } else {
+                    Fp8QuantKind::Block {
+                        block: FP8_BLOCK_COLUMNS,
+                    }
+                };
+                contract
+                    .projection
+                    .quantize_fp8_block_bf16(
+                        scope,
+                        &Fp8QuantPlan {
+                            kind,
+                            rows,
+                            columns,
+                        },
+                        q,
+                        qs,
+                        input,
+                    )
+                    .map_err(device_error)?;
+            }
+            finish_fp8_block_bf16_gemm(
+                (contract, scope),
+                &self.vendor_fp8,
+                weight,
+                (q, qs),
+                (output, raw),
+                (rows, outputs, columns),
+                (use_lt_bf16, use_lt_f32, scratch),
+            )
         })();
         self.quant_reuse.finish(ticket, matches!(result, Ok(true)));
         result
@@ -1669,16 +1853,16 @@ impl Workspace {
 /// with deterministic Split-K rather than Hopper cuBLASLt WGMMA tiles tuned for wide prompts.
 pub(super) const BLOCK_FP8_LT_MIN_ROWS: usize = 17;
 
-fn build_block_gemm<'a>(
+fn build_block_gemm_typed<'a>(
     weight: &'a ProjectionWeight,
     (q, qs): (Buffer<'a, Fp8>, Buffer<'a, f32>),
-    output: RowMajor<'a, f32>,
-    columns: usize,
+    output: BlockOutput<'a>,
+    (rows, outputs, columns): (usize, usize, usize),
 ) -> Option<BlockGemm<'a>> {
     let ProjectionWeight::Fp8Block(w, _, Some(compact)) = weight else {
         return None;
     };
-    if output.rows < BLOCK_FP8_LT_MIN_ROWS {
+    if rows < BLOCK_FP8_LT_MIN_ROWS {
         return None;
     }
     Some(BlockGemm {
@@ -1686,9 +1870,23 @@ fn build_block_gemm<'a>(
         input_scales: qs,
         weight: buffer(w).ok()?,
         weight_scales: buffer(compact).ok()?,
-        output: output.buffer,
-        extents: [output.rows, output.columns, columns],
+        output,
+        extents: [rows, outputs, columns],
     })
+}
+
+fn build_block_gemm<'a>(
+    weight: &'a ProjectionWeight,
+    codes: (Buffer<'a, Fp8>, Buffer<'a, f32>),
+    output: RowMajor<'a, f32>,
+    columns: usize,
+) -> Option<BlockGemm<'a>> {
+    build_block_gemm_typed(
+        weight,
+        codes,
+        BlockOutput::F32(output.buffer),
+        (output.rows, output.columns, columns),
+    )
 }
 
 #[expect(
@@ -1747,6 +1945,50 @@ fn record_fp8_block_dispatch(
     )
 }
 
+/// Dispatch an already-quantized block-scaled FP8 BF16 activation through direct BF16 cuBLASLt,
+/// or fall back to F32 cuBLASLt / native MMA followed by `narrow_bf16`.
+fn finish_fp8_block_bf16_gemm(
+    (contract, scope): (&Kernels, &Recording<'_>),
+    vendor_fp8: &vendor_fp8::Support,
+    weight: &ProjectionWeight,
+    (q, qs): (Buffer<'_, Fp8>, Buffer<'_, f32>),
+    (output, raw): (Buffer<'_, Bf16>, Buffer<'_, f32>),
+    (rows, outputs, columns): (usize, usize, usize),
+    (use_lt_bf16, use_lt_f32, scratch): (bool, bool, Option<Buffer<'_, f32>>),
+) -> Result<bool> {
+    let ProjectionWeight::Fp8Block(w, block_scale, compact_scale) = weight else {
+        return Ok(false);
+    };
+    if use_lt_bf16 && let Some(compact) = compact_scale {
+        let gemm = BlockGemm {
+            input: q,
+            input_scales: qs,
+            weight: buffer(w)?,
+            weight_scales: buffer(compact)?,
+            output: BlockOutput::Bf16(output),
+            extents: [rows, outputs, columns],
+        };
+        if !vendor_fp8.record_block(scope, gemm)? {
+            return Err(device_error("vendor block FP8 BF16 record"));
+        }
+        return Ok(true);
+    }
+    record_fp8_block_gemm(
+        (contract, scope),
+        vendor_fp8,
+        (w, block_scale, compact_scale.as_ref()),
+        (q, qs),
+        RowMajor::new(raw, rows, outputs)?,
+        (rows, columns),
+        (use_lt_f32, None, scratch),
+    )?;
+    contract
+        .projection
+        .narrow_bf16(scope, output, raw)
+        .map_err(device_error)?;
+    Ok(true)
+}
+
 /// Dispatch an already-quantized block-scaled FP8 activation through cuBLASLt or native FP8 MMA.
 fn record_fp8_block_gemm(
     (contract, recording): (&Kernels, &Recording<'_>),
@@ -1763,7 +2005,7 @@ fn record_fp8_block_gemm(
             input_scales: qs,
             weight: buffer(w)?,
             weight_scales: buffer(compact)?,
-            output: output.buffer,
+            output: BlockOutput::F32(output.buffer),
             extents: [rows, output.columns, columns],
         };
         if !vendor_fp8.record_block(recording, gemm)? {

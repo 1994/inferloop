@@ -7,6 +7,13 @@ use crate::mlp::ProjectionWeight;
 use infer_ir::DataflowGraph;
 use infer_ir::RouteScoring;
 use infer_ir::TensorOp;
+/// Whether the target device supports direct BF16 output for block-scaled FP8 projections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockFp8Bf16 {
+    Unsupported,
+    Supported,
+}
+
 /// Element storage of an activation arena.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivationDtype {
@@ -24,13 +31,15 @@ impl ActivationDtype {
         }
     }
 
-    /// Resolve the activation dtype for `graph` and `weights` from `attention_profile` and an
-    /// optional explicit override. Zero environment variables are read.
+    /// Resolve the activation dtype for `graph` and `weights` from `attention_profile`,
+    /// device block-FP8 BF16 support, and an optional explicit override. Zero environment
+    /// variables are read.
     #[must_use]
     pub fn resolve(
         graph: &DataflowGraph,
         weights: &super::ProgramWeights,
         attention_profile: AttentionProfile,
+        block_fp8_bf16: BlockFp8Bf16,
         explicit: Option<Self>,
     ) -> Self {
         if let Some(dtype) = explicit {
@@ -41,6 +50,9 @@ impl ActivationDtype {
             || !weights.projections.iter().all(|(id, weight)| {
                 weight.dense().is_some()
                     || (matches!(weight, ProjectionWeight::Fp8(..))
+                        && weights.fp8_inputs.contains(id))
+                    || (block_fp8_bf16 == BlockFp8Bf16::Supported
+                        && matches!(weight, ProjectionWeight::Fp8Block(..))
                         && weights.fp8_inputs.contains(id))
                     || weights.reencoded_fp4.contains(id)
             })
