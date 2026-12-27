@@ -109,6 +109,19 @@ fn readings_convert_to_nanoseconds_and_clamp_negative() {
 }
 
 #[test]
+fn timer_preserves_configured_sampling_cadence() {
+    let default_timer = DeviceTimer::new(DeviceTimingConfig::default());
+    assert_eq!(default_timer.config().mode, DeviceTimingMode::Graph);
+    assert_eq!(default_timer.config().sample_every, 16);
+    let every_step = DeviceTimer::new(DeviceTimingConfig {
+        mode: DeviceTimingMode::Node,
+        sample_every: 1,
+    });
+    assert_eq!(every_step.config().mode, DeviceTimingMode::Node);
+    assert_eq!(every_step.config().sample_every, 1);
+}
+
+#[test]
 #[ignore = "cuda-device: requires CUDA"]
 fn sampled_steps_cover_nested_phases_and_unsampled_steps_record_nothing() -> Result<()> {
     let device = CudaDevice::new(0)?;
@@ -117,7 +130,9 @@ fn sampled_steps_cover_nested_phases_and_unsampled_steps_record_nothing() -> Res
         sample_every: 2,
     });
     for step in 0..2 {
-        timer.begin_step(&device, 3)?;
+        let mark = timer.begin_step(&device, 3)?;
+        assert_eq!(mark.execution, step);
+        assert_eq!(mark.sampled, step == 0);
         timer.enter(&device, Verify)?;
         timer.enter(&device, Draft)?;
         timer.record_segments([TimedSegment {

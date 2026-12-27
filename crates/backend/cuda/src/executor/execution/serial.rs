@@ -1,6 +1,6 @@
 //! Serial single-sequence execution and wide prompt-worker handoff.
 use super::super::drafter::DraftModelEngine;
-use super::super::profiling::{self, ExecutionPhase};
+use super::super::profiling::{self, ChunkProfileRecord, ExecutionPhase, SnapshotSyncMode};
 use super::super::prompt_cut::PassedBoundary;
 use super::super::{CudaExecutor, ModelOutput, Sequence, Worker, prefix};
 use super::slot::pages_exhausted;
@@ -8,13 +8,38 @@ use super::snapshot::{
     DraftRingExport, PendingSnapshot, cacheable_prefix, capture_slot_snapshot,
     export_draft_ring_timed, reusable_prefix, should_skip_intermediate_snapshot_for,
 };
+use super::speculation::IngestTiming;
 use crate::constants::PREFILL_LANES;
+use crate::diagnostics::{PrefillReplayTiming, duration_us};
 use crate::loading::LoadedModel;
 use infer_core::{Error, Result};
 use infer_executor::{draft_window_end, is_compact_readout, task_token_reach};
 use infer_ir::{ExecutionInput, ExecutionTask, IdleCause, OutputReadout, TaskOutput};
 use infer_spi::media::mrope::ROTARY_AXES;
 use std::mem::swap;
+use std::time::Instant;
+
+/// Parameters constant across all chunks inside one [`Sequence::run`] loop.
+struct ChunkLoopContext<'a> {
+    task: &'a ExecutionTask,
+    loaded: &'a LoadedModel,
+    readout: OutputReadout,
+    is_decode: bool,
+    speculate: bool,
+    ingest: bool,
+    publish: Option<usize>,
+    chunk_total_end: usize,
+    prompt_end: usize,
+    granularity: Option<usize>,
+}
+
+/// Mutable outputs accumulated across chunks inside [`Sequence::run`].
+struct ChunkLoopOutputs<'a> {
+    priming: &'a mut Vec<(usize, u32, Vec<f32>)>,
+    logits: &'a mut Vec<f32>,
+    next_token: &'a mut Option<u32>,
+    device_primed: &'a mut bool,
+}
 
 /// Run a slot-resident sequence's prompt chunk on the wide worker: move its target and draft
 /// state in, replay, and move the advanced state back into the slot.
@@ -26,28 +51,42 @@ async fn run_on_worker(
     draft: Option<&mut DraftModelEngine>,
     cache_intermediate: bool,
 ) -> Result<ModelOutput> {
-    profiling::phase(ExecutionPhase::WorkerLoad, || -> Result<()> {
-        worker
-            .program
-            .copy_state_from(&state.program, state.program.position())?;
-        if let (Some(spec), Some(draft)) = (state.speculation.as_ref(), worker.draft.as_mut()) {
-            draft.copy_state_from(&spec.program, spec.program.position())?;
-        }
-        Ok(())
-    })?;
+    profiling::span(
+        |spans, us| spans.worker_load_us = spans.worker_load_us.saturating_add(us),
+        || {
+            profiling::phase(ExecutionPhase::WorkerLoad, || -> Result<()> {
+                worker
+                    .program
+                    .copy_state_from(&state.program, state.program.position())?;
+                if let (Some(spec), Some(draft)) =
+                    (state.speculation.as_ref(), worker.draft.as_mut())
+                {
+                    draft.copy_state_from(&spec.program, spec.program.position())?;
+                }
+                Ok(())
+            })
+        },
+    )?;
     swap_worker(state, worker);
     let output = state.run(task, loaded, draft, cache_intermediate).await;
     swap_worker(state, worker);
     let output = output?;
-    profiling::phase(ExecutionPhase::WorkerStore, || -> Result<()> {
-        state
-            .program
-            .copy_state_from(&worker.program, worker.program.position())?;
-        if let (Some(spec), Some(draft)) = (state.speculation.as_mut(), worker.draft.as_ref()) {
-            spec.program.copy_state_from(draft, draft.position())?;
-        }
-        Ok(())
-    })?;
+    profiling::span(
+        |spans, us| spans.worker_store_us = spans.worker_store_us.saturating_add(us),
+        || {
+            profiling::phase(ExecutionPhase::WorkerStore, || -> Result<()> {
+                state
+                    .program
+                    .copy_state_from(&worker.program, worker.program.position())?;
+                if let (Some(spec), Some(draft)) =
+                    (state.speculation.as_mut(), worker.draft.as_ref())
+                {
+                    spec.program.copy_state_from(draft, draft.position())?;
+                }
+                Ok(())
+            })
+        },
+    )?;
     Ok(output)
 }
 
@@ -110,14 +149,22 @@ impl CudaExecutor {
         if let (Some(slot), Some(pool)) = (state.home, self.slots.as_mut()) {
             let tokens = task_token_reach(task, 1, state.record.capacity);
             let device = self.loaded.device();
-            // The home program reads the slot's checkpoint in place, so pooled verification's
-            // committed records fold into it first.
-            pool.settle(slot, device)?;
-            if !pool.grow(slot, tokens, device)?
-                || !self.drafter.grow_pages(slot, tokens, device)?
-            {
-                return Err(pages_exhausted());
-            }
+            profiling::span(
+                |spans, us| {
+                    spans.slot_settle_grow_us = spans.slot_settle_grow_us.saturating_add(us);
+                },
+                || -> Result<()> {
+                    // The home program reads the slot's checkpoint in place, so pooled
+                    // verification's committed records fold into it first.
+                    pool.settle(slot, device)?;
+                    if !pool.grow(slot, tokens, device)?
+                        || !self.drafter.grow_pages(slot, tokens, device)?
+                    {
+                        return Err(pages_exhausted());
+                    }
+                    Ok(())
+                },
+            )?;
         }
         // A slot-resident sequence's programs capture no prompt graph: every prompt chunk runs
         // on the worker.
@@ -180,7 +227,8 @@ impl CudaExecutor {
                 passed.filter(|passed| passed.covered == covered),
             )?,
             (Some(covered), None) => {
-                match export_draft_ring_timed(
+                let started = profiling::is_active().then(Instant::now);
+                let captured = match export_draft_ring_timed(
                     self.loaded.device(),
                     self.drafter.model_ref(),
                     state,
@@ -201,7 +249,14 @@ impl CudaExecutor {
                         );
                         profiling::idle_cause_async(IdleCause::Transfer, fut).await
                     }
+                };
+                if let Some(started) = started {
+                    profiling::record_snapshot_capture(
+                        duration_us(started.elapsed()),
+                        SnapshotSyncMode::Drain,
+                    );
                 }
+                captured
             }
             (None, _) => None,
         };
@@ -249,82 +304,235 @@ impl Sequence {
         let chunk_total_end = self.record.tokens.len() + tokens.len();
         let prompt_end = task.tokens.prompt_end(chunk_total_end);
         let granularity = self.intermediate_granularity(cache_intermediate);
+        let is_decode = matches!(task.tokens, ExecutionInput::Decode { .. });
+        let ctx = ChunkLoopContext {
+            task,
+            loaded,
+            readout,
+            is_decode,
+            speculate,
+            ingest,
+            publish,
+            chunk_total_end,
+            prompt_end,
+            granularity,
+        };
+        let mut loop_out = ChunkLoopOutputs {
+            priming: &mut priming,
+            logits: &mut logits,
+            next_token: &mut next_token,
+            device_primed: &mut device_primed,
+        };
         while offset < tokens.len() {
             let count = self.chunk_len(tokens.len() - offset);
-            let position = self.record.tokens.len() + offset;
-            loaded.check_sparse_budget(position + count)?;
-            profiling::idle_cause(IdleCause::InputPreparation, || {
-                loaded.upload_ple_chunk(
-                    &self.record.tokens,
-                    &tokens[..offset],
-                    &tokens[offset..offset + count],
-                )
-            })?;
-            let last = offset + count == tokens.len();
-            let read_logits = last && readout != OutputReadout::None;
-            let device_prime = speculate && self.primes_on_device(count);
-            let read_hidden =
-                self.record.readout == OutputReadout::Full || (speculate && !device_prime);
-            let boundary = self.boundary_rows(publish, (position, count), chunk_total_end);
-            let chunk = &tokens[offset..offset + count];
-            let results = if count > 1 || ingest {
-                let outputs = (read_logits, read_hidden);
-                let replay = self
-                    .program
-                    .prefill_boundary_async(chunk, position, outputs, boundary);
-                profiling::phase_async(ExecutionPhase::PrefillChunk, replay).await?
-            } else if read_logits
-                && task.plain_greedy
-                && readout == OutputReadout::Logits
-                && self.record.readout != OutputReadout::Full
-                && self.media_prompt_len == 0
-            {
-                let (rows, token) = self
-                    .selected_step(tokens[offset], position, read_hidden)
-                    .await?;
-                next_token = token;
-                rows
-            } else {
-                profiling::phase_async(ExecutionPhase::PrefillStep, async {
-                    self.decode_step(tokens[offset], position, read_logits, read_hidden)
-                        .await
-                })
-                .await?
-            };
-            if device_prime {
-                self.prime_chunk(chunk, position, boundary).await?;
-                device_primed = true;
-            }
-            if ingest {
-                self.ingest_chunk(
-                    engine.as_deref_mut(),
-                    loaded.device(),
-                    (position, count),
-                    (
-                        boundary,
-                        draft_window_end(publish, position + count, prompt_end, granularity),
-                    ),
-                )?;
-            } else if let Some(draft) = self.draft.as_mut() {
-                draft.stale = true;
-            }
-            self.collect_chunk_rows(
-                results,
-                position,
-                chunk,
-                speculate && !device_prime,
-                &mut priming,
-                &mut logits,
-            );
+            self.run_single_chunk(
+                &ctx,
+                tokens,
+                (offset, count),
+                engine.as_deref_mut(),
+                &mut loop_out,
+            )
+            .await?;
             offset += count;
         }
         if device_primed {
+            let started = profiling::is_active().then(Instant::now);
             self.read_primed_hidden().await?;
+            if let Some(started) = started {
+                let us = duration_us(started.elapsed());
+                profiling::record_span(|spans| {
+                    spans.read_primed_hidden_us = spans.read_primed_hidden_us.saturating_add(us);
+                });
+            }
         }
-        if !matches!(task.tokens, ExecutionInput::Decode { .. }) {
+        if !is_decode {
+            let started = profiling::is_active().then(Instant::now);
             self.prime_draft(&priming).await?;
+            if let Some(started) = started {
+                let us = duration_us(started.elapsed());
+                profiling::record_span(|spans| {
+                    spans.prime_draft_us = spans.prime_draft_us.saturating_add(us);
+                });
+            }
         }
-        self.finish_run_output(task, readout, next_token, logits)
+        profiling::span(
+            |spans, us| spans.finish_output_us = spans.finish_output_us.saturating_add(us),
+            || self.finish_run_output(task, readout, next_token, logits),
+        )
+    }
+
+    async fn run_single_chunk(
+        &mut self,
+        ctx: &ChunkLoopContext<'_>,
+        tokens: &[u32],
+        (offset, count): (usize, usize),
+        engine: Option<&mut DraftModelEngine>,
+        out: &mut ChunkLoopOutputs<'_>,
+    ) -> Result<()> {
+        let position = self.record.tokens.len() + offset;
+        let last = offset + count == tokens.len();
+        let read_logits = last && ctx.readout != OutputReadout::None;
+        let device_prime = ctx.speculate && self.primes_on_device(count);
+        let read_hidden =
+            self.record.readout == OutputReadout::Full || (ctx.speculate && !device_prime);
+        let boundary = self.boundary_rows(ctx.publish, (position, count), ctx.chunk_total_end);
+        let chunk = &tokens[offset..offset + count];
+        let track_chunk = !ctx.is_decode && profiling::is_active();
+        let chunk_seq = self.next_chunk_seq(ctx.is_decode);
+        let mut record = track_chunk.then(|| ChunkProfileRecord {
+            chunk_seq,
+            pos_start: position,
+            pos_end: position + count,
+            tokens: count,
+            boundary,
+            cold_prefix: !self.prefix_reused,
+            ..ChunkProfileRecord::default()
+        });
+        ctx.loaded.check_sparse_budget(position + count)?;
+        let ple_started = track_chunk.then(Instant::now);
+        profiling::idle_cause(IdleCause::InputPreparation, || {
+            ctx.loaded
+                .upload_ple_chunk(&self.record.tokens, &tokens[..offset], chunk)
+        })?;
+        if let (Some(rec), Some(started)) = (record.as_mut(), ple_started) {
+            rec.ple_upload_us = duration_us(started.elapsed());
+        }
+        let results = self
+            .replay_chunk_forward(
+                ctx,
+                chunk,
+                (position, boundary),
+                (read_logits, read_hidden),
+                out.next_token,
+                record.as_mut(),
+            )
+            .await?;
+        self.finish_chunk_draft_and_rows(
+            ctx,
+            (chunk, position, boundary, device_prime),
+            engine,
+            results,
+            out,
+            record.as_mut(),
+        )
+        .await?;
+        if let Some(rec) = record {
+            profiling::record_chunk(rec);
+        }
+        Ok(())
+    }
+
+    const fn next_chunk_seq(&mut self, is_decode: bool) -> u32 {
+        if is_decode {
+            return 0;
+        }
+        let seq = self.prefill_chunk_seq;
+        self.prefill_chunk_seq = self.prefill_chunk_seq.saturating_add(1);
+        seq
+    }
+
+    async fn replay_chunk_forward(
+        &mut self,
+        ctx: &ChunkLoopContext<'_>,
+        chunk: &[u32],
+        (position, boundary): (usize, usize),
+        (read_logits, read_hidden): (bool, bool),
+        next_token: &mut Option<u32>,
+        record: Option<&mut ChunkProfileRecord>,
+    ) -> Result<Vec<(Vec<f32>, Vec<f32>)>> {
+        let mut replay_timing = record.is_some().then(PrefillReplayTiming::default);
+        let started = record.is_some().then(Instant::now);
+        let results = if chunk.len() > 1 || ctx.ingest {
+            let replay = self.program.prefill_boundary_timed_async(
+                chunk,
+                position,
+                (read_logits, read_hidden),
+                boundary,
+                replay_timing.as_mut(),
+            );
+            profiling::phase_async(ExecutionPhase::PrefillChunk, replay).await?
+        } else if read_logits
+            && ctx.task.plain_greedy
+            && ctx.readout == OutputReadout::Logits
+            && self.record.readout != OutputReadout::Full
+            && self.media_prompt_len == 0
+        {
+            let (rows, token) = self.selected_step(chunk[0], position, read_hidden).await?;
+            *next_token = token;
+            rows
+        } else {
+            profiling::phase_async(ExecutionPhase::PrefillStep, async {
+                self.decode_step(chunk[0], position, read_logits, read_hidden)
+                    .await
+            })
+            .await?
+        };
+        if let (Some(rec), Some(started)) = (record, started) {
+            rec.prefill_boundary_us = duration_us(started.elapsed());
+            if let Some(replay) = replay_timing {
+                rec.apply_replay(replay);
+            }
+        }
+        Ok(results)
+    }
+
+    async fn finish_chunk_draft_and_rows(
+        &mut self,
+        ctx: &ChunkLoopContext<'_>,
+        (chunk, position, boundary, device_prime): (&[u32], usize, usize, bool),
+        engine: Option<&mut DraftModelEngine>,
+        results: Vec<(Vec<f32>, Vec<f32>)>,
+        out: &mut ChunkLoopOutputs<'_>,
+        mut record: Option<&mut ChunkProfileRecord>,
+    ) -> Result<()> {
+        let track = record.is_some();
+        if device_prime {
+            let prime_started = track.then(Instant::now);
+            self.prime_chunk(chunk, position, boundary).await?;
+            *out.device_primed = true;
+            if let (Some(rec), Some(started)) = (record.as_deref_mut(), prime_started) {
+                rec.prime_chunk_us = duration_us(started.elapsed());
+            }
+        }
+        if ctx.ingest {
+            let mut ingest_timing = track.then(IngestTiming::default);
+            let ingest_started = track.then(Instant::now);
+            let end = draft_window_end(
+                ctx.publish,
+                position + chunk.len(),
+                ctx.prompt_end,
+                ctx.granularity,
+            );
+            self.ingest_chunk(
+                engine,
+                ctx.loaded.device(),
+                (position, chunk.len()),
+                (boundary, end),
+                ingest_timing.as_mut(),
+            )?;
+            if let (Some(rec), Some(started)) = (record.as_deref_mut(), ingest_started) {
+                rec.ingest_chunk_us = duration_us(started.elapsed());
+                if let Some(ingest_timing) = ingest_timing {
+                    rec.draft_ring_export_us = ingest_timing.draft_ring_export_us;
+                    rec.draft_ingest_submit_us = ingest_timing.draft_ingest_submit_us;
+                }
+            }
+        } else if let Some(draft) = self.draft.as_mut() {
+            draft.stale = true;
+        }
+        let collect_started = track.then(Instant::now);
+        self.collect_chunk_rows(
+            results,
+            position,
+            chunk,
+            ctx.speculate && !device_prime,
+            out.priming,
+            out.logits,
+        );
+        if let (Some(rec), Some(started)) = (record, collect_started) {
+            rec.collect_chunk_rows_us = duration_us(started.elapsed());
+        }
+        Ok(())
     }
 
     fn finish_run_output(

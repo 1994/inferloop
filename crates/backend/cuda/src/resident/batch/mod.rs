@@ -29,7 +29,7 @@ use crate::buffers::{RowMajor, buffer};
 use crate::constants::{METADATA_FIELDS, MTP_KV_OFFSET};
 use crate::device::cublaslt::Support;
 use crate::device::{CudaDevice, PinnedUpload, Readbacks};
-use crate::kernel_source::runtime::{Allocation, Graph};
+use crate::kernel_source::runtime::{Allocation, Event, Graph};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::Recording;
 use infer_ir::DataflowGraph;
@@ -172,6 +172,8 @@ pub(super) struct BatchGraph {
     /// the graphs so their executables are destroyed before the events they record.
     profile: Option<profile::PrefillProfile>,
     precise_profile: Option<profile::PrefillProfile>,
+    /// Lazy stream events bracketing chunk graph+widen execution when execution profiling is on.
+    chunk_events: Option<(Event, Event)>,
     // Batched width-32 arena anchors every slot allocation past graph replays;
     // declared last so it drops after the graphs that reference its rows.
     _arena: Option<ActivationArena>,

@@ -1,13 +1,11 @@
 //! One owned coroutine spans prefill, draft, verification and final device fencing.
-use super::profiling;
-use super::{
-    CudaExecutor,
-    profiling::{PhaseScope, StepProfile},
-};
+use super::CudaExecutor;
+use super::profiling::{self, PhaseScope, StepDeviceLinkage, StepProfile};
 use crate::device::CudaDevice;
 use crate::device::active_timer::TimerBinding;
 use crate::device::device_timer::DeviceTimer;
-use infer_core::Result;
+use crate::diagnostics::duration_us;
+use infer_core::{Result, StepId};
 use infer_executor::CompletionTicket;
 use infer_ir::{DeviceTimingSample, ExecutionTask, TaskOutput};
 use std::{
@@ -15,6 +13,7 @@ use std::{
     pin::{Pin, pin},
     sync::Arc,
     task::{Context, Poll, Waker},
+    time::Instant,
 };
 
 pub struct CudaTicket(pub(super) CompletionTicket);
@@ -29,7 +28,7 @@ pub(super) struct Completed {
 pub(super) struct Submission {
     future: Pin<Box<dyn Future<Output = Completed> + Send>>,
     device: CudaDevice,
-    phases: Option<profiling::PhaseRecords>,
+    recorder: Option<profiling::StepRecorder>,
     timer: TimerBinding,
 }
 
@@ -50,12 +49,57 @@ fn timed<T>(
         }
     }
 }
+/// Fence the completed execution stream while queueing follow-up draft work and recording
+/// non-overlapping `step_fence_us` and `follow_us` spans when `track` is enabled.
+async fn fence_and_follow(
+    executor: &mut CudaExecutor,
+    tasks: &[ExecutionTask],
+    step_timer: &TimerBinding,
+    result_ok: bool,
+    track: bool,
+) -> (Result<()>, Result<()>, u64, u64) {
+    // Detached restores and draft catch-up are part of the same completion.
+    let device = executor.loaded.device().clone();
+    let mark_started = track.then(Instant::now);
+    let mut fence = pin!(device.fence());
+    // The first poll marks the end of the step on the device. Work queued after it runs
+    // while the host takes the results and schedules the next step.
+    let marked = poll_fn(|context| Poll::Ready(fence.as_mut().poll(context))).await;
+    let mut step_fence_us = mark_started.map_or(0, |started| duration_us(started.elapsed()));
+    let ended = result_ok && !matches!(marked, Poll::Ready(Err(_)));
+    let follow_started = track.then(Instant::now);
+    let followed = executor.follow(tasks, ended);
+    if ended && followed.is_ok() {
+        timed(step_timer, DeviceTimer::mark_tail);
+    }
+    let follow_us = follow_started.map_or(0, |started| duration_us(started.elapsed()));
+    let wait_started = track.then(Instant::now);
+    let fence = match marked {
+        Poll::Ready(fence) => fence,
+        Poll::Pending => fence.await,
+    };
+    // Failed follow-up work may have queued some of its passes after the first fence.
+    let fence = if fence.is_ok() && followed.is_err() {
+        device.fence().await
+    } else {
+        fence
+    };
+    if let Some(started) = wait_started {
+        step_fence_us = step_fence_us.saturating_add(duration_us(started.elapsed()));
+    }
+    (fence, followed, step_fence_us, follow_us)
+}
+
 impl Submission {
-    pub(super) fn new(mut executor: Box<CudaExecutor>, tasks: Vec<ExecutionTask>) -> Self {
+    pub(super) fn new(
+        mut executor: Box<CudaExecutor>,
+        step_id: StepId,
+        tasks: Vec<ExecutionTask>,
+    ) -> Self {
         let device = executor.loaded.device().clone();
-        let profile = StepProfile::start(&executor, &tasks);
-        let phases = profile.as_ref().map(|_| PhaseScope::records());
-        let report_phases = phases.clone();
+        let profile = StepProfile::start(&executor, step_id, &tasks);
+        let recorder = profile.as_ref().map(|_| PhaseScope::recorder());
+        let report_recorder = recorder.clone();
         let sampling = executor
             .timer
             .lock()
@@ -72,7 +116,7 @@ impl Submission {
                 .as_ref()
                 .is_some_and(|clock| clock.start(executor.loaded.device()));
             let rows = tasks.len();
-            timed(&step_timer, |timer, device| timer.begin_step(device, rows));
+            let timer_mark = timed(&step_timer, |timer, device| timer.begin_step(device, rows));
             let result = executor.execute(&tasks).await;
             timed(&step_timer, DeviceTimer::end_step);
             let clocked = clocked
@@ -80,27 +124,14 @@ impl Submission {
                     .clock
                     .as_ref()
                     .is_some_and(|clock| clock.stop(executor.loaded.device()));
-            // Detached restores and draft catch-up are part of the same completion.
-            let device = executor.loaded.device().clone();
-            let mut fence = pin!(device.fence());
-            // The first poll marks the end of the step on the device. Work queued after it runs
-            // while the host takes the results and schedules the next step.
-            let marked = poll_fn(|context| Poll::Ready(fence.as_mut().poll(context))).await;
-            let ended = result.is_ok() && !matches!(marked, Poll::Ready(Err(_)));
-            let followed = executor.follow(&tasks, ended);
-            if ended && followed.is_ok() {
-                timed(&step_timer, DeviceTimer::mark_tail);
-            }
-            let fence = match marked {
-                Poll::Ready(fence) => fence,
-                Poll::Pending => fence.await,
-            };
-            // Failed follow-up work may have queued some of its passes after the first fence.
-            let fence = if fence.is_ok() && followed.is_err() {
-                device.fence().await
-            } else {
-                fence
-            };
+            let (fence, followed, step_fence_us, follow_us) = fence_and_follow(
+                &mut executor,
+                &tasks,
+                &step_timer,
+                result.is_ok(),
+                report_recorder.is_some(),
+            )
+            .await;
             let fenced = fence.is_ok();
             let device_us = (clocked && fenced && result.is_ok())
                 .then(|| executor.clock.as_ref()?.elapsed_us())
@@ -111,10 +142,18 @@ impl Submission {
             let device_timing = timed(&step_timer, |timer, _| timer.finish_step(step_ok)).flatten();
             let result = result.and_then(|outputs| fence.and(followed).map(|()| outputs));
             if let Some(profile) = profile {
+                let mut recording = PhaseScope::take_recording(report_recorder);
+                recording.spans.step_fence_us = step_fence_us;
+                recording.spans.follow_us = follow_us;
                 profile.finish(
                     &executor,
                     result.as_deref().ok(),
-                    PhaseScope::take_records(report_phases),
+                    &recording,
+                    StepDeviceLinkage {
+                        timer_mark,
+                        step_device_us: device_us,
+                        device_timing: device_timing.as_ref(),
+                    },
                 );
             }
             Completed {
@@ -129,13 +168,13 @@ impl Submission {
         Self {
             future,
             device,
-            phases,
+            recorder,
             timer,
         }
     }
     pub(super) fn poll(&mut self, waker: &Waker) -> Result<Option<Completed>> {
         self.device.tile().bind_to_thread()?;
-        let _phases = PhaseScope::bind(self.phases.clone(), Some(self.timer.clone()));
+        let _phases = PhaseScope::bind(self.recorder.clone(), Some(self.timer.clone()));
         match self.future.as_mut().poll(&mut Context::from_waker(waker)) {
             Poll::Ready(completed) => Ok(Some(completed)),
             Poll::Pending => Ok(None),

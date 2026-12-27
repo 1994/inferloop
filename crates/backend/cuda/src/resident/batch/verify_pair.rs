@@ -231,6 +231,7 @@ impl BatchBuilder<'_> {
             capacity: self.capacity,
             profile: None,
             precise_profile: None,
+            chunk_events: None,
             _projections: Some(projections),
             _arena: shared,
         })

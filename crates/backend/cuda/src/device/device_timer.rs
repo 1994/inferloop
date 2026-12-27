@@ -29,6 +29,15 @@ type TimerMark = (usize, TimedPhase, [u64; IDLE_CAUSE_COUNT]);
 /// Resolved `(offset_ns, owner_phase, host_causes_ns)` transition on the GPU clock.
 type TimedMark = (u64, TimedPhase, [u64; IDLE_CAUSE_COUNT]);
 
+/// Execution sequence number and sampling decision recorded at the start of one step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepTimerMark {
+    /// Zero-based execution counter checked against `DeviceTimingConfig::sample_every`.
+    pub execution: u64,
+    /// Whether this step is actively recording device timing events.
+    pub sampled: bool,
+}
+
 /// Phase transitions of the step being measured and the events that mark them.
 pub struct DeviceTimer {
     config: DeviceTimingConfig,
@@ -80,13 +89,22 @@ impl DeviceTimer {
         Arc::clone(&self.sampling_flag)
     }
 
-    /// Start a step over `rows` tasks; decides whether this step is sampled.
+    /// Configured timing mode and sampling cadence.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn config(&self) -> DeviceTimingConfig {
+        self.config
+    }
+
+    /// Start a step over `rows` tasks; decides whether this step is sampled and returns the
+    /// zero-based execution sequence number together with the sampling decision.
     /// # Errors
     /// Fails when an event cannot be created or recorded on the stream.
-    pub fn begin_step(&mut self, device: &CudaDevice, rows: usize) -> Result<()> {
-        self.sampling = self.config.samples(self.executions);
+    pub fn begin_step(&mut self, device: &CudaDevice, rows: usize) -> Result<StepTimerMark> {
+        let execution = self.executions;
+        self.sampling = self.config.samples(execution);
         self.sampling_flag.store(self.sampling, Ordering::Relaxed);
-        self.executions = self.executions.wrapping_add(1);
+        self.executions = execution.wrapping_add(1);
         self.rows = u32::try_from(rows).unwrap_or(u32::MAX);
         self.stack.clear();
         self.current_causes = [0; IDLE_CAUSE_COUNT];
@@ -96,7 +114,10 @@ impl DeviceTimer {
         if self.sampling {
             self.mark(device, TimedPhase::Other)?;
         }
-        Ok(())
+        Ok(StepTimerMark {
+            execution,
+            sampled: self.sampling,
+        })
     }
 
     /// Attribute host duration `elapsed` to `cause` when sampling outside an active GPU phase.

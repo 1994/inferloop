@@ -153,6 +153,10 @@ struct Sequence {
     draft: Option<DraftState>,
     /// The prefix boundary the running prompt chunk passed, until its snapshot takes it.
     passed: Option<PassedBoundary>,
+    /// Monotonic 0-based chunk counter across prefill steps for this sequence.
+    prefill_chunk_seq: u32,
+    /// Whether this sequence restored any cached prefix tokens before prefilling.
+    prefix_reused: bool,
 }
 
 fn initial_memory_ledger(loaded: &LoadedModel) -> Result<memory_ledger::DeviceMemoryLedger> {

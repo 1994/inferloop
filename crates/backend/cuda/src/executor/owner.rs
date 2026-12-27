@@ -130,7 +130,7 @@ impl CudaBackend {
             .take()
             .ok_or_else(|| Error::invariant("CUDA executor missing"))?;
         executor.adopt_program(program);
-        self.running = Some(Submission::new(executor, tasks));
+        self.running = Some(Submission::new(executor, step.id, tasks));
         // Poll once to enqueue the first graph before returning ownership to the caller.
         self.progress()?;
         Ok(CudaTicket(ticket))

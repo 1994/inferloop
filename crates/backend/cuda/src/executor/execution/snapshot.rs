@@ -2,17 +2,19 @@
 use super::super::drafter::{DraftModelEngine, DraftRingSnapshot, Drafter};
 use super::super::memory_ledger::DeviceMemoryLedger;
 use super::super::prefix_state::{DraftSnapshot, ProgramSnapshot};
-use super::super::profiling;
+use super::super::profiling::{self, SnapshotSyncMode};
 use super::super::prompt_cut::{PassedBoundary, PassedDraft};
 use super::super::{CudaExecutor, Sequence, prefix};
 use crate::constants::{KV_BLOCK_TOKENS, MTP_KV_OFFSET};
 use crate::device::asynchronous::block_on;
 use crate::device::{ColdPath, CudaDevice};
+use crate::diagnostics::duration_us;
 use crate::loading::LoadedModel;
 use crate::resident::slot_batch::SlotPool;
 use infer_core::{Result, SessionId};
 use infer_executor::is_compact_readout;
 use infer_ir::{ExecutionInput, ExecutionTask, IdleCause};
+use std::time::Instant;
 
 /// Whether opportunistic intermediate prefix snapshots should be skipped to avoid thrashing
 /// the device budget on every `PREFIX_GRANULARITY` boundary.
@@ -187,6 +189,23 @@ pub(in crate::executor) enum SnapshotSync {
 pub(in crate::executor) fn slot_prefix(
     device: &CudaDevice,
     loaded: &LoadedModel,
+    pools: (
+        Option<&mut SlotPool>,
+        Option<&SlotPool>,
+        Option<&DraftModelEngine>,
+    ),
+    state: &Sequence,
+    coords: (usize, usize, SnapshotPositions),
+    passed: Option<PassedBoundary>,
+    sync: SnapshotSync,
+) -> Result<Option<prefix::CachedPrefix>> {
+    slot_prefix_observed(device, loaded, pools, state, coords, passed, sync)
+        .map(|(snapshot, _)| snapshot)
+}
+
+pub(in crate::executor) fn slot_prefix_observed(
+    device: &CudaDevice,
+    loaded: &LoadedModel,
     (target_pool, draft_pool, draft_model): (
         Option<&mut SlotPool>,
         Option<&SlotPool>,
@@ -196,9 +215,9 @@ pub(in crate::executor) fn slot_prefix(
     (slot, covered, positions): (usize, usize, SnapshotPositions),
     passed: Option<PassedBoundary>,
     sync: SnapshotSync,
-) -> Result<Option<prefix::CachedPrefix>> {
+) -> Result<(Option<prefix::CachedPrefix>, Option<SnapshotSyncMode>)> {
     let Some(target_pool) = target_pool else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let (recurrent, passed_ring, passed_hidden) = match passed {
         Some(PassedBoundary { states, draft, .. }) => match draft {
@@ -209,7 +228,7 @@ pub(in crate::executor) fn slot_prefix(
     };
     // Check draft eligibility before settling the slot, publishing pages, or draining.
     if state.speculation.is_some() && (draft_pool.is_none() || loaded.draft_graph().is_none()) {
-        return Ok(None);
+        return Ok((None, None));
     }
     if state.draft.is_some()
         && passed_ring.is_none()
@@ -218,7 +237,7 @@ pub(in crate::executor) fn slot_prefix(
             (Some(draft), Some(engine)) if draft.ring_covers(covered, engine.ring_capacity())
         )
     {
-        return Ok(None);
+        return Ok((None, None));
     }
     let position = positions.target;
     let built = (|| -> Result<Option<prefix::CachedPrefix>> {
@@ -266,10 +285,16 @@ pub(in crate::executor) fn slot_prefix(
         };
         Ok(Some(cached((state, covered), target, draft, ring)))
     })();
-    if sync == SnapshotSync::Drain || !matches!(built, Ok(Some(_))) {
+    let drained = sync == SnapshotSync::Drain || !matches!(built, Ok(Some(_)));
+    if drained {
         device.drain(ColdPath::legacy_step_boundary())?;
     }
-    Ok(built.ok().flatten())
+    let mode = if drained {
+        SnapshotSyncMode::Drain
+    } else {
+        SnapshotSyncMode::DeferToStepFence
+    };
+    Ok((built.ok().flatten(), Some(mode)))
 }
 
 fn cached(
@@ -321,8 +346,9 @@ pub(super) fn capture_slot_snapshot(
     (slot, covered): (usize, usize),
     passed: Option<PassedBoundary>,
 ) -> Result<Option<prefix::CachedPrefix>> {
-    profiling::idle_cause(IdleCause::Transfer, || {
-        slot_prefix(
+    let started = profiling::is_active().then(Instant::now);
+    let (snapshot, mode) = profiling::idle_cause(IdleCause::Transfer, || {
+        slot_prefix_observed(
             loaded.device(),
             loaded,
             (slots, drafter.pool(), drafter.model_ref()),
@@ -331,7 +357,11 @@ pub(super) fn capture_slot_snapshot(
             passed,
             SnapshotSync::DeferToStepFence,
         )
-    })
+    })?;
+    if let (Some(started), Some(mode)) = (started, mode) {
+        profiling::record_snapshot_capture(duration_us(started.elapsed()), mode);
+    }
+    Ok(snapshot)
 }
 
 impl CudaExecutor {

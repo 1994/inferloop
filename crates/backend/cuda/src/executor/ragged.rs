@@ -5,12 +5,13 @@
 //! keeping pure decode on `SlotDecodeGraph` and solo wide prefill on the chunked worker.
 use super::execution::{
     PendingSnapshot, SnapshotPositions, SnapshotSync, pages_exhausted, reusable_prefix,
-    should_skip_intermediate_snapshot_for, slot_prefix,
+    should_skip_intermediate_snapshot_for, slot_prefix_observed,
 };
 use super::profiling::{self, ExecutionPhase};
 use super::{CudaExecutor, SlotLease};
 use crate::constants::{F32_BYTES, MAX_POOL_SLOTS};
 use crate::device::ColdPath;
+use crate::diagnostics::duration_us;
 use crate::launch::ragged_batch::{RAGGED_BUCKETS, SegmentInput, SegmentRole, pack_into};
 use crate::loading::LoadedModel;
 use crate::resident::ragged_program::{
@@ -21,6 +22,7 @@ use infer_core::{Error, Result};
 use infer_executor::{MIN_RAGGED_TASKS, RaggedItem, RaggedRole};
 use infer_ir::{ExecutionTask, IdleCause, ModelOutput, TaskOutput};
 use std::mem::take;
+use std::time::Instant;
 
 /// Default descriptor page headroom per slot when KV staging does not scale with page count.
 const DEFAULT_RAGGED_KV_PAGES_PER_SLOT: usize = 128;
@@ -497,8 +499,9 @@ impl CudaExecutor {
             .states
             .get(&task.state)
             .ok_or_else(|| Error::invariant("validated CUDA state"))?;
-        if let Some(snapshot) = profiling::idle_cause(IdleCause::Transfer, || {
-            slot_prefix(
+        let started = profiling::is_active().then(Instant::now);
+        let (snapshot, mode) = profiling::idle_cause(IdleCause::Transfer, || {
+            slot_prefix_observed(
                 self.loaded.device(),
                 &self.loaded,
                 (
@@ -511,7 +514,11 @@ impl CudaExecutor {
                 None,
                 SnapshotSync::DeferToStepFence,
             )
-        })? {
+        })?;
+        if let (Some(started), Some(mode)) = (started, mode) {
+            profiling::record_snapshot_capture(duration_us(started.elapsed()), mode);
+        }
+        if let Some(snapshot) = snapshot {
             snapshots.push(PendingSnapshot {
                 snapshot,
                 coalesce_pin: task.publish_prefix.is_some(),
