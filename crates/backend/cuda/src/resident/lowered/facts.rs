@@ -4,18 +4,22 @@
 //! flags, and pre-capture preparation tables. Nothing in this module borrows an
 //! [`ActivationArena`](crate::resident::ActivationArena), mutable workspace, device buffer, or
 //! CUDA stream recording.
+use crate::AttentionProfile;
 use crate::RecurrentProfile;
 use crate::buffers::Matrix;
+use crate::constants::GDN_PROJECTED_INPUTS;
 use crate::device::DeviceProfile;
+use crate::launch::attention_mma::catalog::Variant;
 use crate::mlp::ProjectionWeight;
 use crate::resident::attention_decode;
 use crate::resident::attention_lanes;
 use crate::resident::attention_lowering::{LaneAttentionState, Prepared as AttentionPrepared};
 use crate::resident::dense_attention::{AttentionKind, DenseAttention};
+use crate::resident::launch_eligibility;
 use crate::resident::narrow_kv::NarrowCaches;
 use crate::resident::nvfp4_gemm::{self, MlpExtents, QuantKind};
-use crate::resident::recurrent_lowering::Pinned;
-use crate::resident::recurrent_prefill;
+use crate::resident::recurrent_lowering::{ORDERED_BLOCK, Pinned};
+use crate::resident::recurrent_prefill::{self, delta_chunk_enabled, delta_chunk_ordered};
 use crate::resident::states::States;
 use crate::resident::weights::activation::ActivationDtype;
 use crate::resident::weights::experts::ExpertStorage;
@@ -25,9 +29,11 @@ use crate::resident::weights::{ActivationQuantization, ProgramWeights};
 use crate::resident::{fusion_batch, norm_fp4, norm_maximum, prefill_projection, small_gemm};
 use crate::strategy::LinearTiling;
 use crate::tuning::attention::Choice as AttentionChoice;
+use crate::tuning::attention::decode::partitions;
 use crate::tuning::projection_budget::ProjectionShape;
 use infer_core::{OpId, TensorId};
 use infer_cuda_kernels::contract::{DecodePlan, STACKED_MMA_HEAD_DIMS};
+use infer_ir::kernel_catalog::NumericProfile;
 use infer_ir::{DataflowGraph, GroupedIntFormat, KvCacheEncoding, TensorOp};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -43,6 +49,8 @@ const STACKS_PROBE_BLOCK: usize = 32;
 pub(super) const LIBRARY_MLP_RANK: usize = 4;
 /// Length of a `[outputs, columns]` weight matrix shape.
 const MATRIX_RANK: usize = 2;
+/// Logical values packed into each stored NVFP4 byte.
+const FP4_VALUES_PER_BYTE: usize = 2;
 /// State bindings carried by a sparse attention node (`[kv_cache, index_state]`).
 const SPARSE_STATE_BINDINGS: usize = 2;
 /// Number of KV scale factors `[key_scale, value_scale]`.
@@ -126,6 +134,44 @@ impl ProjectionFact {
             _ => None,
         }
     }
+
+    /// Logical input column count (`shape[1] * 2` for nibble-packed NVFP4, `shape[1]` otherwise).
+    #[must_use]
+    pub(in crate::resident) const fn logical_columns(self) -> usize {
+        let mult = if matches!(self.format, Format::Fp4) {
+            FP4_VALUES_PER_BYTE
+        } else {
+            1
+        };
+        self.shape[1].saturating_mul(mult)
+    }
+
+    /// Audit/tuning label matching `ProjectionWeight::tuning_format`.
+    #[must_use]
+    pub(in crate::resident) const fn format_label(self) -> &'static str {
+        match self.format {
+            Format::Dense => "bf16",
+            Format::Fp8 => "fp8-channel",
+            Format::Fp8Block => "fp8-block",
+            Format::Fp4 => "nvfp4",
+            Format::GroupedInt => match self.grouped_int_format {
+                Some(format) => format.label(),
+                None => "grouped-int",
+            },
+        }
+    }
+
+    /// Numeric profile declared by catalog cells for this projection format, if any.
+    #[must_use]
+    pub(in crate::resident) const fn numeric_profile(self) -> Option<NumericProfile> {
+        match self.format {
+            Format::Dense => Some(NumericProfile::BF16),
+            Format::Fp8Block => Some(NumericProfile::FP8_BLOCK_128),
+            Format::Fp8 => Some(NumericProfile::FP8_CHANNEL),
+            Format::Fp4 => Some(NumericProfile::NVFP4),
+            Format::GroupedInt => None,
+        }
+    }
 }
 
 /// Storage encoding family of a routed expert bank relevant to `MoE` fused-run eligibility.
@@ -136,10 +182,24 @@ pub(in crate::resident) enum ExpertBankKind {
     Other,
 }
 
+/// Storage encoding of a routed expert bank for dispatch auditing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::resident) enum ExpertAuditStorage {
+    Dense,
+    Fp8Channel,
+    Fp8Block,
+    OtherProjection(&'static str),
+    Nvfp4,
+    Mxfp8,
+    Q8_0,
+    GroupedInt,
+}
+
 /// Pure metadata for one loaded routed expert bank.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::resident) struct ExpertBankFact {
     pub kind: ExpertBankKind,
+    pub audit_storage: ExpertAuditStorage,
     pub experts: usize,
     pub quantized_inputs: bool,
     pub batched_dispatch: bool,
@@ -170,6 +230,15 @@ impl ModelFacts {
         weights: &ProgramWeights,
         profile: &DeviceProfile,
     ) -> Self {
+        Self::from_weights_and_arch(weights, &profile.architecture)
+    }
+
+    /// Extract pure load-time facts from [`ProgramWeights`] and a target GPU architecture name.
+    #[must_use]
+    pub(in crate::resident) fn from_weights_and_arch(
+        weights: &ProgramWeights,
+        architecture: &str,
+    ) -> Self {
         let projections = weights
             .projections
             .iter()
@@ -194,19 +263,39 @@ impl ModelFacts {
                         ExpertBankKind::Other
                     }
                 };
-                let batched_dispatch = match &bank.projection {
-                    ExpertStorage::Projection(
-                        ProjectionWeight::Dense(_)
-                        | ProjectionWeight::Fp8(..)
-                        | ProjectionWeight::Fp8Block(..),
-                    ) => true,
-                    ExpertStorage::Projection(_) => false,
-                    _ => true,
+                let audit_storage = match &bank.projection {
+                    ExpertStorage::Projection(ProjectionWeight::Dense(_)) => {
+                        ExpertAuditStorage::Dense
+                    }
+                    ExpertStorage::Projection(ProjectionWeight::Fp8(..)) => {
+                        ExpertAuditStorage::Fp8Channel
+                    }
+                    ExpertStorage::Projection(ProjectionWeight::Fp8Block(..)) => {
+                        ExpertAuditStorage::Fp8Block
+                    }
+                    ExpertStorage::Projection(other) => {
+                        ExpertAuditStorage::OtherProjection(other.tuning_format().0)
+                    }
+                    ExpertStorage::Nvfp4 { .. } => ExpertAuditStorage::Nvfp4,
+                    ExpertStorage::Mxfp8 { .. } => ExpertAuditStorage::Mxfp8,
+                    ExpertStorage::Q8_0 { .. } => ExpertAuditStorage::Q8_0,
+                    ExpertStorage::GroupedInt { .. } => ExpertAuditStorage::GroupedInt,
                 };
+                let batched_dispatch = matches!(
+                    audit_storage,
+                    ExpertAuditStorage::Dense
+                        | ExpertAuditStorage::Fp8Channel
+                        | ExpertAuditStorage::Fp8Block
+                        | ExpertAuditStorage::Nvfp4
+                        | ExpertAuditStorage::Mxfp8
+                        | ExpertAuditStorage::Q8_0
+                        | ExpertAuditStorage::GroupedInt
+                );
                 (
                     id,
                     ExpertBankFact {
                         kind,
+                        audit_storage,
                         experts: bank.experts,
                         quantized_inputs: bank.quantized_inputs,
                         batched_dispatch,
@@ -233,7 +322,7 @@ impl ModelFacts {
             has_fusion: weights.fusion.is_some(),
             fusion_shape,
             fusion_tiling,
-            architecture: profile.architecture.clone(),
+            architecture: architecture.to_owned(),
             kernels: KernelSupport::from_weights(weights),
         }
     }
@@ -426,6 +515,102 @@ impl PreparedFacts {
             attention_prepared,
             #[cfg(test)]
             test_overrides: CaptureTestOverrides::current(),
+            ..Self::default()
+        }
+    }
+
+    /// Load-time decode audit facts derived from graph geometry and multiprocessor count alone.
+    #[must_use]
+    pub(in crate::resident) fn for_audit_decode(
+        graph: &DataflowGraph,
+        multiprocessors: usize,
+    ) -> Self {
+        let mut attention_prepared = BTreeMap::new();
+        for attention in DenseAttention::all(graph) {
+            if attention.query_heads == 0 || attention.head_dim == 0 {
+                continue;
+            }
+            if partitions(attention.query_heads, attention.window, multiprocessors) > 1 {
+                attention_prepared.insert(
+                    (attention.query_heads, attention.head_dim),
+                    AttentionPrepared {
+                        split: true,
+                        grouped_verify: false,
+                    },
+                );
+            }
+        }
+        Self {
+            attention_prepared,
+            ..Self::default()
+        }
+    }
+
+    /// Load-time prefill audit facts derived from weights, architecture, and prompt width alone.
+    #[must_use]
+    pub(in crate::resident) fn for_audit_prompt(
+        graph: &DataflowGraph,
+        weights: &ProgramWeights,
+        architecture: &str,
+        width: usize,
+    ) -> Self {
+        let mut prefill_attention = BTreeMap::new();
+        let draft = weights.fusion.is_some();
+        for node in &graph.nodes {
+            let Some(dense) = DenseAttention::of(node) else {
+                continue;
+            };
+            if launch_eligibility::node_eligible(architecture, node, weights, draft, width) {
+                let selected = if weights.attention_profile == AttentionProfile::Fp16 && !draft {
+                    AttentionChoice::MmaF16
+                } else {
+                    AttentionChoice::Mma {
+                        variant: Variant::FlashInfer,
+                    }
+                };
+                let quantized = dense.state.is_some_and(|id| weights.paged_kv(&id));
+                prefill_attention.insert(
+                    (node.outputs[0], width),
+                    PrefillAttentionPrepared {
+                        selected: Some(selected),
+                        quantized,
+                        fits_f32: true,
+                        fits_bf16_mma: true,
+                    },
+                );
+            }
+        }
+        let opted_in = weights.chunked_recurrent;
+        let legacy_shapes = delta_chunk_enabled(weights, opted_in);
+        let mut wy_blocks = BTreeMap::new();
+        for node in &graph.nodes {
+            if delta_chunk_ordered(node, weights, width) {
+                wy_blocks.insert(node.outputs[0], ORDERED_BLOCK);
+            } else if opted_in
+                && let TensorOp::Delta {
+                    key_dim, value_dim, ..
+                } = node.op
+                && key_dim == value_dim
+                && node
+                    .inputs
+                    .get(..GDN_PROJECTED_INPUTS)
+                    .is_some_and(|inputs| {
+                        inputs.iter().all(|id| !weights.constants.contains_key(id))
+                    })
+            {
+                wy_blocks.insert(node.outputs[0], ORDERED_BLOCK);
+            }
+        }
+        let has_scratch = legacy_shapes || !wy_blocks.is_empty();
+        let prefers_wy = opted_in || !legacy_shapes;
+        Self {
+            prefill_attention,
+            recurrent_prefill: RecurrentPrefillPrepared {
+                lanes: width,
+                has_scratch,
+                prefers_wy,
+                wy_blocks,
+            },
             ..Self::default()
         }
     }

@@ -133,9 +133,40 @@ QUOTE_PRODUCTS = 20
 # Operators with one shared view, and how often other modules match their nodes themselves: mostly
 # code that dispatches on the operator to record it, which is fine. Only lower the counts.
 NODE_VIEWS = {
-    "Linear": ("resident/weights/projection.rs", 26),
-    "Attention": ("resident/dense_attention.rs", 26),
+    "Linear": ("resident/weights/projection.rs", 24),
+    "Attention": ("resident/dense_attention.rs", 19),
 }
+# Graph-level lowering decisions live exclusively in `resident/lowered`: capture loops and
+# dispatch audit read `LoweredGraph` instead of calling operator-family lowerers, `dispatch32`,
+# or reading `FUSED_RUN_ORDER` directly.
+LOWERED_HOME = "resident/lowered"
+LOWERING_OWNERS = (
+    (
+        "attention_lowering::lower",
+        "resident/attention_lowering.rs",
+        re.compile(r"\battention_lowering::lower\b"),
+        re.compile(r"(?:^|::)attention_lowering::(?:lower|\*)$"),
+    ),
+    (
+        "recurrent_lowering::lower",
+        "resident/recurrent_lowering.rs",
+        re.compile(r"\brecurrent_lowering::lower\b"),
+        re.compile(r"(?:^|::)recurrent_lowering::(?:lower|\*)$"),
+    ),
+    (
+        "dispatch32",
+        "resident/dispatch.rs",
+        re.compile(r"\bdispatch32(?:_with)?\b"),
+        re.compile(r"(?:^|::)dispatch::(?:dispatch32(?:_with)?|\*)$"),
+    ),
+    (
+        "FUSED_RUN_ORDER",
+        "resident/capture.rs",
+        re.compile(r"\bFUSED_RUN_ORDER\b"),
+        re.compile(r"(?:^|::)FUSED_RUN_ORDER$"),
+    ),
+)
+FUSED_RUN_ORDER_DECL = re.compile(r"\bconst\s+FUSED_RUN_ORDER\b")
 # Attributes, name and fields of a struct that rustfmt laid out, at any indentation.
 RUST_STRUCT = re.compile(
     r"^([ \t]*)((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?struct (\w+)[^{};]*\{\n(.*?)\n\1\}",
@@ -780,6 +811,45 @@ def check_node_views(root=ROOT, views=None):
         print(f"CUDA node views: {count} matches of {operator} outside {view}")
 
 
+def is_lowered_home(relative):
+    return relative == f"{LOWERED_HOME}.rs" or relative.startswith(f"{LOWERED_HOME}/")
+
+
+def check_lowering_ownership(root=ROOT):
+    """Only `resident/lowered` calls `attention_lowering::lower`, `recurrent_lowering::lower`,
+    `dispatch32`, or reads `FUSED_RUN_ORDER` in production code."""
+    host = root / CUDA_HOST
+    violations = []
+    for path in sorted(production_sources(host)):
+        relative = path.relative_to(host).as_posix()
+        if is_lowered_home(relative):
+            continue
+        code = TEST_IMPORT.sub("", strip_rust_non_code(path.read_text()))
+        normalized = re.sub(r"\s*::\s*", "::", code)
+        imports = [
+            imported.partition("@")[0]
+            for tree in re.findall(r"\buse\s+([^;]*);", normalized)
+            for imported in use_paths(tree)
+        ]
+        for name, owner, direct_pattern, import_pattern in LOWERING_OWNERS:
+            if relative == owner:
+                if name == "FUSED_RUN_ORDER":
+                    without_decl = FUSED_RUN_ORDER_DECL.sub("", normalized)
+                    if direct_pattern.search(without_decl):
+                        violations.append(f"{relative}: uses {name} outside its declaration")
+                continue
+            if direct_pattern.search(normalized) or any(
+                import_pattern.search(imported) for imported in imports
+            ):
+                violations.append(f"{relative}: {name}")
+    require(
+        not violations,
+        f"{CUDA_HOST}: {violations} call or import lowering primitives outside {LOWERED_HOME}; "
+        "route capture and audit decisions through LoweredGraph",
+    )
+    print(f"CUDA lowering: lower/dispatch32/FUSED_RUN_ORDER stay inside {LOWERED_HOME}")
+
+
 def check_graph_walks(root=ROOT):
     """Every capture visits the graph through `GraphWalk`; no other module walks it itself."""
     host = root / CUDA_HOST
@@ -1150,6 +1220,7 @@ if __name__ == "__main__":
     check_resident_order()
     check_quote_ownership()
     check_node_views()
+    check_lowering_ownership()
     check_sequence_record()
     check_graph_walks()
     check_capture_literals()

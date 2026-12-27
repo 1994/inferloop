@@ -1,23 +1,22 @@
 //! Load-time summary of kernel dispatch choices and optional vendor library availability.
+//!
+//! Reads the pure [`LoweredGraph`] decisions computed for prefill ([`LoweringMode::Prompt`]) and
+//! decode ([`LoweringMode::Flat`]) instead of re-deriving kernel choices independently, then
+//! resolves catalog provenance for each reported bucket.
 use crate::AttentionProfile;
 use crate::constants::PREFILL_LANES;
 use crate::device::{cublaslt, vendor_fp8};
-use crate::mlp::ProjectionWeight;
-use crate::resident::dispatch::{Dispatch32, dispatch32};
-use crate::resident::launch_eligibility::node_eligible;
-use crate::resident::projection_lowering::Lowering;
-use crate::resident::projection_lowering::Mode;
-use crate::resident::projection_lowering::Quantized;
-use crate::resident::projection_lowering::lower;
+use crate::resident::dense_attention::{AttentionKind, AttentionNode};
+use crate::resident::lowered::facts::{
+    ExpertAuditStorage, ModelFacts, PreparedFacts, ProjectionFact,
+};
+use crate::resident::lowered::{
+    AttentionPlan, LinearLowering, LoweredGraph, LoweringMode, NodePlan, PrefillAttentionKind,
+    RecurrentPlan,
+};
 use crate::resident::readout::prompt_logits;
-use crate::resident::recurrent_prefill::{delta_chunk_enabled, delta_chunk_ordered};
 use crate::resident::weights::ProgramWeights;
-use crate::resident::weights::experts::ExpertStorage;
 use crate::resident::weights::format::Format;
-use crate::resident::weights::projection::Projection;
-use crate::strategy::projection::vendor_dense;
-use crate::tuning::attention::decode::partitions;
-use infer_cuda_kernels::contract::NARROW_GRANULE;
 use infer_cuda_kernels::contract::catalog::{
     ATTENTION_DECODE_SPLIT_KV, ATTENTION_PREFILL_CANONICAL, ATTENTION_PREFILL_FLASHINFER_BF16,
     ATTENTION_PREFILL_FLASHINFER_F16, KV_PAGE_TOKENS, PROJECTION_BF16_CUBLAS, PROJECTION_BF16_GEMV,
@@ -66,6 +65,15 @@ pub struct AuditDevice<'a> {
 pub struct CellContext<'a> {
     pub catalog: &'a KernelCatalog,
     pub target: &'a CellTarget,
+}
+
+/// Pure metadata used to format lowered node decisions into [`KernelDispatchEntry`] rows.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct AuditFacts {
+    pub attention_profile: AttentionProfile,
+    pub kv_encoding: KvCacheEncoding,
+    pub libraries: Libraries,
+    pub width: usize,
 }
 
 /// The cells a dispatch variant runs, which it chooses among by device facts alone, and the
@@ -152,43 +160,62 @@ pub fn summarize(
     cells: Option<CellContext<'_>>,
 ) -> Vec<KernelDispatchEntry> {
     let width = weights.widest_prompt_width().max(PREFILL_LANES);
+    let model = ModelFacts::from_weights_and_arch(weights, device.architecture);
+    let prefill_prepared =
+        PreparedFacts::for_audit_prompt(graph, weights, device.architecture, width);
+    let decode_prepared = PreparedFacts::for_audit_decode(graph, device.multiprocessors);
+    let one_logits_row = prompt_logits::supported(graph, weights);
+    let Ok(prefill) = LoweredGraph::lower(
+        graph,
+        &model,
+        &prefill_prepared,
+        &LoweringMode::Prompt {
+            lanes: width,
+            include_logits: true,
+            profiled: false,
+            single_row_logits: one_logits_row,
+            has_external_rows: false,
+            external_rows_len: 0,
+            has_media_features: false,
+            retained: None,
+        },
+    ) else {
+        return Vec::new();
+    };
+    let Ok(decode) = LoweredGraph::lower(
+        graph,
+        &model,
+        &decode_prepared,
+        &LoweringMode::Flat { skip_logits: false },
+    ) else {
+        return Vec::new();
+    };
+    let facts = AuditFacts {
+        attention_profile: weights.attention_profile,
+        kv_encoding: weights.kv_element.encoding(),
+        libraries,
+        width,
+    };
+    summarize_lowered(graph_name, graph, &model, facts, (&prefill, &decode), cells)
+}
+
+/// Pure audit summary driven directly by lowered prefill and decode graphs.
+pub(super) fn summarize_lowered(
+    graph_name: &str,
+    graph: &DataflowGraph,
+    model: &ModelFacts,
+    facts: AuditFacts,
+    (prefill, decode): (&LoweredGraph, &LoweredGraph),
+    cells: Option<CellContext<'_>>,
+) -> Vec<KernelDispatchEntry> {
     let prefill_graph = format!("{graph_name}:prefill");
     let decode_graph = format!("{graph_name}:decode");
     let mut counts: BTreeMap<AuditKey, usize> = BTreeMap::new();
-    let one_logits_row = prompt_logits::supported(graph, weights);
-    for node in &graph.nodes {
-        let prefill = match &node.op {
-            TensorOp::Linear => weights.projection(graph, node).and_then(|projection| {
-                classify_linear(
-                    &projection,
-                    weights,
-                    (width, one_logits_row && projection.is_head()),
-                    libraries,
-                )
-            }),
-            TensorOp::ExpertLinear { .. } => classify_expert(node, weights),
-            TensorOp::Attention { .. } => Some(classify_attention(
-                device.architecture,
-                node,
-                weights,
-                width,
-            )),
-            TensorOp::Delta { .. } => Some(classify_delta(node, weights, width)),
-            _ => None,
-        };
-        if let Some(audit) = prefill {
+    for (index, node) in graph.nodes.iter().enumerate() {
+        if let Some(audit) = audit_prefill_node((index, node), (graph, model), prefill, facts) {
             *counts.entry(key(&prefill_graph, audit, cells)).or_default() += 1;
         }
-        let decode = match &node.op {
-            TensorOp::Linear => weights
-                .projection(graph, node)
-                .and_then(|projection| classify_linear_decode(&projection, libraries.cublaslt)),
-            TensorOp::ExpertLinear { .. } => classify_expert_decode(node, weights),
-            TensorOp::Attention { .. } => Some(classify_attention_decode(node, weights, device)),
-            TensorOp::Delta { .. } => Some(OpAudit::new("delta", "", "delta:step")),
-            _ => None,
-        };
-        if let Some(audit) = decode {
+        if let Some(audit) = audit_decode_node((index, node), (graph, model), decode, facts) {
             *counts.entry(key(&decode_graph, audit, cells)).or_default() += 1;
         }
     }
@@ -207,6 +234,67 @@ pub fn summarize(
             source: key.cell.map(|(_, _, source)| source),
         })
         .collect()
+}
+
+fn audit_prefill_node(
+    (index, node): (usize, &TensorNode),
+    (graph, model): (&DataflowGraph, &ModelFacts),
+    lowered: &LoweredGraph,
+    facts: AuditFacts,
+) -> Option<OpAudit> {
+    let plan = lowered.node(index)?;
+    if let Some(lowering) = lowered.linear_lowering(index, graph, model) {
+        let &proj = node
+            .inputs
+            .get(1)
+            .and_then(|id| model.projections.get(id))?;
+        return Some(audit_prefill_linear(proj, lowering, model, facts.libraries));
+    }
+    match plan {
+        NodePlan::Attention(attn) => Some(audit_prefill_attention(node, attn, model, facts)),
+        NodePlan::Recurrent(RecurrentPlan::DeltaChunked { .. }) => {
+            Some(OpAudit::new("delta", "", "delta:chunked_wy"))
+        }
+        _ => match &node.op {
+            TensorOp::ExpertLinear { .. } => {
+                let batched = !matches!(plan, NodePlan::PerLane);
+                audit_prefill_expert(node, model, batched)
+            }
+            TensorOp::Delta { .. } => Some(audit_prefill_delta_fallback(model)),
+            _ => None,
+        },
+    }
+}
+
+fn audit_decode_node(
+    (index, node): (usize, &TensorNode),
+    (graph, model): (&DataflowGraph, &ModelFacts),
+    lowered: &LoweredGraph,
+    facts: AuditFacts,
+) -> Option<OpAudit> {
+    let plan = lowered.node(index)?;
+    if let Some(lowering) = lowered.linear_lowering(index, graph, model) {
+        let &proj = node
+            .inputs
+            .get(1)
+            .and_then(|id| model.projections.get(id))?;
+        return Some(audit_decode_linear(
+            proj,
+            lowering,
+            facts.libraries.cublaslt,
+        ));
+    }
+    match plan {
+        NodePlan::Attention(attn) => Some(audit_decode_attention(node, attn, model, facts)),
+        NodePlan::Recurrent(RecurrentPlan::DeltaStep) => {
+            Some(OpAudit::new("delta", "", "delta:step"))
+        }
+        _ => match &node.op {
+            TensorOp::ExpertLinear { .. } => audit_decode_expert(node, model),
+            TensorOp::Delta { .. } => Some(OpAudit::new("delta", "", "delta:step")),
+            _ => None,
+        },
+    }
 }
 
 /// The bucket `audit` counts toward in `graph`, with the cell it runs resolved against `cells`.
@@ -233,24 +321,13 @@ fn key(graph: &str, audit: OpAudit, cells: Option<CellContext<'_>>) -> AuditKey 
     }
 }
 
-/// The numeric profile the projection kernels of `weight` serve, when a cell declares it.
-const fn projection_profile(weight: &ProjectionWeight) -> Option<NumericProfile> {
-    match weight {
-        ProjectionWeight::Dense(_) => Some(NumericProfile::BF16),
-        ProjectionWeight::Fp8Block(..) => Some(NumericProfile::FP8_BLOCK_128),
-        ProjectionWeight::Fp8(..) => Some(NumericProfile::FP8_CHANNEL),
-        ProjectionWeight::Fp4(..) => Some(NumericProfile::NVFP4),
-        ProjectionWeight::GroupedInt { .. } => None,
-    }
-}
-
-/// `candidates` serving the projection of `weight` in `phase`.
+/// `candidates` serving the projection `fact` in `phase`.
 fn projection_cells(
-    weight: &ProjectionWeight,
+    fact: ProjectionFact,
     phase: Phase,
     candidates: &'static [&'static KernelCell],
 ) -> Option<Cells> {
-    let profile = projection_profile(weight)?;
+    let profile = fact.numeric_profile()?;
     Some(Cells {
         candidates,
         scenario: CellScenario {
@@ -264,29 +341,32 @@ fn projection_cells(
 }
 
 /// The KV encoding the attention state of `node` stores.
-fn kv_encoding(node: &TensorNode, weights: &ProgramWeights) -> Option<KvCacheEncoding> {
+fn kv_encoding(
+    node: &TensorNode,
+    model: &ModelFacts,
+    facts: AuditFacts,
+) -> Option<KvCacheEncoding> {
     let state = node.states.first()?;
-    if !weights.kv_scales.contains_key(state) {
+    if !model.kv_scales.contains_key(state) {
         return Some(KvCacheEncoding::F32);
     }
-    Some(weights.kv_element.encoding())
+    Some(facts.kv_encoding)
 }
 
 /// Audit label for the KV cache format of `node`.
-fn kv_format_label(node: &TensorNode, weights: &ProgramWeights) -> &'static str {
-    match kv_encoding(node, weights) {
+fn kv_format_label(node: &TensorNode, model: &ModelFacts, facts: AuditFacts) -> &'static str {
+    match kv_encoding(node, model, facts) {
         Some(KvCacheEncoding::Fp8E4m3) => "fp8-kv",
         Some(KvCacheEncoding::NvFp4) => "nvfp4-kv",
         _ => "dense-kv",
     }
 }
 
-/// The activation profile attention steps of `weights` present. The canonical profile computes
-/// in F32 over BF16 activations, which the BF16 cells declare, and a draft always runs the BF16
-/// profile whatever the target chose.
-const fn attention_profile(weights: &ProgramWeights) -> NumericProfile {
-    match weights.attention_profile {
-        AttentionProfile::Fp16 if weights.fusion.is_none() => NumericProfile::FP16,
+/// The activation profile attention steps present. The canonical profile computes in F32 over
+/// BF16 activations, which the BF16 cells declare, and a draft always runs the BF16 profile.
+const fn attention_profile(model: &ModelFacts, facts: AuditFacts) -> NumericProfile {
+    match facts.attention_profile {
+        AttentionProfile::Fp16 if !model.has_fusion => NumericProfile::FP16,
         _ => NumericProfile::BF16,
     }
 }
@@ -295,21 +375,16 @@ const fn attention_profile(weights: &ProgramWeights) -> NumericProfile {
 /// Relative-bias and sink attention run kernels no cell declares yet.
 fn attention_cells(
     node: &TensorNode,
-    weights: &ProgramWeights,
+    model: &ModelFacts,
+    facts: AuditFacts,
     (phase, lanes): (Phase, usize),
     candidates: &'static [&'static KernelCell],
 ) -> Option<Cells> {
-    let TensorOp::Attention {
-        query_heads,
-        kv_heads,
-        head_dim,
-        window,
-        bias: None,
-        sinks: false,
+    let Some(AttentionNode {
+        kind: AttentionKind::Dense(dense),
         bidirectional: false,
-        sparse: None,
         ..
-    } = node.op
+    }) = AttentionNode::of(node)
     else {
         return None;
     };
@@ -318,15 +393,15 @@ fn attention_cells(
         scenario: CellScenario {
             family: CellFamily::ATTENTION,
             phase,
-            profile: attention_profile(weights),
-            kv: kv_encoding(node, weights),
+            profile: attention_profile(model, facts),
+            kv: kv_encoding(node, model, facts),
             attention: Some(AttentionGeometry {
-                query_heads,
-                kv_heads,
-                head_dim,
+                query_heads: dense.query_heads,
+                kv_heads: dense.kv_heads,
+                head_dim: dense.head_dim,
                 lanes: Some(lanes),
                 page_tokens: Some(KV_PAGE_TOKENS),
-                window: window.and_then(NonZeroUsize::new),
+                window: dense.window.and_then(NonZeroUsize::new),
             }),
         },
     })
@@ -334,16 +409,13 @@ fn attention_cells(
 
 /// Sparse attention runs `FlashInfer` QSA where its artifact loads and the cell accepts the
 /// cache and heads, else the paged kernel.
-fn sparse_cells(node: &TensorNode, weights: &ProgramWeights, phase: Phase) -> Option<Cells> {
-    let TensorOp::Attention {
-        query_heads,
-        kv_heads,
-        head_dim,
-        window,
-        sparse: Some(_),
-        ..
-    } = node.op
-    else {
+fn sparse_cells(
+    node: &TensorNode,
+    model: &ModelFacts,
+    facts: AuditFacts,
+    phase: Phase,
+) -> Option<Cells> {
+    let Some(AttentionKind::Sparse(sparse)) = AttentionNode::of(node).map(|attn| attn.kind) else {
         return None;
     };
     Some(Cells {
@@ -352,14 +424,14 @@ fn sparse_cells(node: &TensorNode, weights: &ProgramWeights, phase: Phase) -> Op
             family: CellFamily::SPARSE_ATTENTION,
             phase,
             profile: NumericProfile::BF16,
-            kv: kv_encoding(node, weights),
+            kv: kv_encoding(node, model, facts),
             attention: Some(AttentionGeometry {
-                query_heads,
-                kv_heads,
-                head_dim,
+                query_heads: sparse.query_heads,
+                kv_heads: sparse.kv_heads,
+                head_dim: sparse.head_dim,
                 lanes: None,
                 page_tokens: None,
-                window: window.and_then(NonZeroUsize::new),
+                window: sparse.window.and_then(NonZeroUsize::new),
             }),
         },
     })
@@ -367,160 +439,104 @@ fn sparse_cells(node: &TensorNode, weights: &ProgramWeights, phase: Phase) -> Op
 
 /// Whether load-time measurement chooses the prefill of `node`: FP8 and NVFP4 caches are
 /// measured against their SIMT ladder or the canonical prefill, which may reject `FlashInfer`.
-fn measured_prefill(node: &TensorNode, weights: &ProgramWeights) -> bool {
-    node.states.first().is_some_and(|id| weights.paged_kv(id))
+fn measured_prefill(node: &TensorNode, model: &ModelFacts, facts: AuditFacts) -> bool {
+    matches!(
+        kv_encoding(node, model, facts),
+        Some(KvCacheEncoding::Fp8E4m3 | KvCacheEncoding::NvFp4)
+    )
 }
 
-/// The dense matrix-vector cell, when `weight` is dense and wide enough for its vector loads.
-fn dense_gemv(weight: &ProjectionWeight, columns: usize, phase: Phase) -> Option<Cells> {
-    (matches!(weight, ProjectionWeight::Dense(_)) && columns.is_multiple_of(DENSE_GEMV_COLUMNS))
-        .then(|| projection_cells(weight, phase, &[&PROJECTION_BF16_GEMV]))
+/// The dense matrix-vector cell, when `fact` is dense and wide enough for its vector loads.
+fn dense_gemv(fact: ProjectionFact, phase: Phase) -> Option<Cells> {
+    (fact.format == Format::Dense && fact.logical_columns().is_multiple_of(DENSE_GEMV_COLUMNS))
+        .then(|| projection_cells(fact, phase, &[&PROJECTION_BF16_GEMV]))
         .flatten()
 }
 
-fn classify_linear(
-    projection: &Projection<'_>,
-    weights: &ProgramWeights,
-    (width, prompt_logits_node): (usize, bool),
+fn audit_prefill_linear(
+    fact: ProjectionFact,
+    lowering: LinearLowering,
+    model: &ModelFacts,
     libraries: Libraries,
-) -> Option<OpAudit> {
-    let weight = projection.weight?;
-    let (fmt, col_mult) = weight.tuning_format();
-    let [outputs, stored_cols] = weight.shape();
-    let columns = stored_cols.saturating_mul(col_mult);
-    let (mode, rows) = if prompt_logits_node {
-        (Mode::Logits, 1)
-    } else {
-        (Mode::Prompt, width)
-    };
-    let lowered = lower(
-        Format::of(weight),
-        projection.activation,
-        mode,
-        [rows, outputs, columns],
-    );
+) -> OpAudit {
+    let fmt = fact.format_label();
     let linear = |variant: &'static str| OpAudit::new("linear", fmt, variant);
-    let audit = match lowered {
-        Ok(Lowering::Matvec) => {
-            linear("linear:dense_gemv").runs(dense_gemv(weight, columns, Phase::Prefill))
+    match lowering {
+        LinearLowering::Matvec => {
+            linear("linear:dense_gemv").runs(dense_gemv(fact, Phase::Prefill))
         }
-        Ok(Lowering::PromptDense) => {
-            classify_dense_prompt(weights, (width, outputs, columns), libraries.cublas)
-                .runs_for(weight)
+        LinearLowering::PromptDense { delegated } => {
+            audit_dense_prompt(fact, delegated, model.has_experts(), libraries.cublas)
         }
-        // The single logits row takes the FP8 vector kernel or a tuned GEMM, not a prompt tile.
-        Ok(Lowering::Quantized(Quantized::Fp8Token)) if prompt_logits_node => {
-            linear("linear:fp8_logits_row")
+        LinearLowering::Fp8Token { logits_row: true } => linear("linear:fp8_logits_row"),
+        LinearLowering::Fp8Token { logits_row: false } => {
+            audit_fp8_prompt(fact, libraries.cublaslt, libraries.block_fp8_lt)
         }
-        Ok(Lowering::Quantized(Quantized::Fp8Token)) => {
-            classify_fp8_prompt(weight, libraries.cublaslt, libraries.block_fp8_lt)
-        }
-        Ok(Lowering::Quantized(Quantized::Fp4(_))) => linear("linear:nvfp4_mma"),
-        Ok(Lowering::PromptFp8) => linear("linear:prompt_fp8_unquantized")
+        LinearLowering::Fp4 => linear("linear:nvfp4_mma"),
+        LinearLowering::PromptFp8 => linear("linear:prompt_fp8_unquantized")
             .fallback(true, Some("missing_fp8_activation_quant")),
-        Ok(Lowering::PromptFp4) => {
+        LinearLowering::PromptFp4 => {
             linear("linear:prompt_fp4_legacy").fallback(true, Some("missing_fp4_activation_scale"))
         }
-        Ok(Lowering::PromptGrouped) => linear("linear:grouped_int_rows"),
-        _ => linear("linear:fallback").fallback(true, Some("lowering_fallback")),
-    };
-    Some(audit)
-}
-
-/// A dense prompt variant, and the cell it runs when no measurement chooses it.
-struct DensePrompt {
-    variant: &'static str,
-    fallback: Option<&'static str>,
-    cell: Option<&'static [&'static KernelCell]>,
-}
-
-impl DensePrompt {
-    fn runs_for(self, weight: &ProjectionWeight) -> OpAudit {
-        let format = weight.tuning_format().0;
-        OpAudit::new("linear", format, self.variant)
-            .fallback(self.fallback.is_some(), self.fallback)
-            .runs(
-                self.cell
-                    .and_then(|cell| projection_cells(weight, Phase::Prefill, cell)),
-            )
+        LinearLowering::PromptGrouped => linear("linear:grouped_int_rows"),
+        LinearLowering::PoolDense | LinearLowering::Rows | LinearLowering::Fallback => {
+            linear("linear:fallback").fallback(true, Some("lowering_fallback"))
+        }
     }
 }
 
-const fn classify_dense_prompt(
-    weights: &ProgramWeights,
-    (width, outputs, columns): (usize, usize, usize),
+fn audit_dense_prompt(
+    fact: ProjectionFact,
+    delegated: bool,
+    has_experts: bool,
     cublas: bool,
-) -> DensePrompt {
-    // cuBLAS takes a delegated shape only when the activations fill whole narrow granules; the
-    // measured prompt choice runs every other dense prompt, so those name no cell.
-    let delegated = vendor_dense(width, outputs, columns)
-        && width.saturating_mul(columns).is_multiple_of(NARROW_GRANULE);
+) -> OpAudit {
+    let linear = |variant: &'static str| OpAudit::new("linear", fact.format_label(), variant);
     if delegated && cublas {
-        DensePrompt {
-            variant: "linear:cublas_dense",
-            fallback: None,
-            cell: Some(&[&PROJECTION_BF16_CUBLAS]),
-        }
+        linear("linear:cublas_dense").runs(projection_cells(
+            fact,
+            Phase::Prefill,
+            &[&PROJECTION_BF16_CUBLAS],
+        ))
     } else if delegated {
-        DensePrompt {
-            variant: "linear:prompt_dense_fallback",
-            fallback: Some("cublas_unavailable"),
-            cell: None,
-        }
-    } else if !weights.expert_banks.is_empty() {
-        DensePrompt {
-            variant: "linear:precise_sparse",
-            fallback: None,
-            cell: None,
-        }
+        linear("linear:prompt_dense_fallback").fallback(true, Some("cublas_unavailable"))
+    } else if has_experts {
+        linear("linear:precise_sparse")
     } else {
-        DensePrompt {
-            variant: "linear:prompt_dense_tile",
-            fallback: None,
-            cell: None,
-        }
+        linear("linear:prompt_dense_tile")
     }
 }
 
-fn classify_fp8_prompt(weight: &ProjectionWeight, cublaslt: bool, block_fp8_lt: bool) -> OpAudit {
-    let linear = |variant: &'static str| OpAudit::new("linear", weight.tuning_format().0, variant);
-    match weight {
-        ProjectionWeight::Fp8Block(_, _, Some(_)) if block_fp8_lt => {
+fn audit_fp8_prompt(fact: ProjectionFact, cublaslt: bool, block_fp8_lt: bool) -> OpAudit {
+    let linear = |variant: &'static str| OpAudit::new("linear", fact.format_label(), variant);
+    match fact.format {
+        Format::Fp8Block if fact.has_compact_fp8_scale && block_fp8_lt => {
             linear("linear:fp8_block_cublaslt")
         }
-        ProjectionWeight::Fp8Block(..) => linear("linear:fp8_block_gemm"),
-        ProjectionWeight::Fp8(..) if cublaslt => linear("linear:fp8_channel_lt_or_mma"),
-        ProjectionWeight::Fp8(..) => {
+        Format::Fp8Block => linear("linear:fp8_block_gemm"),
+        Format::Fp8 if cublaslt => linear("linear:fp8_channel_lt_or_mma"),
+        Format::Fp8 => {
             linear("linear:fp8_channel_no_lt").fallback(true, Some("cublaslt_unavailable"))
         }
         _ => linear("linear:fp8_fallback").fallback(true, Some("unexpected_fp8_weight")),
     }
 }
 
-fn classify_linear_decode(projection: &Projection<'_>, cublaslt: bool) -> Option<OpAudit> {
-    let weight = projection.weight?;
-    let (fmt, col_mult) = weight.tuning_format();
-    let [outputs, stored_cols] = weight.shape();
-    let columns = stored_cols.saturating_mul(col_mult);
-    let lowered = lower(
-        Format::of(weight),
-        projection.activation,
-        Mode::Single,
-        [1, outputs, columns],
-    );
-    let linear = |variant: &'static str| OpAudit::new("linear", fmt, variant);
+fn audit_decode_linear(fact: ProjectionFact, lowering: LinearLowering, cublaslt: bool) -> OpAudit {
+    let columns = fact.logical_columns();
+    let linear = |variant: &'static str| OpAudit::new("linear", fact.format_label(), variant);
     // Single-row FP8 decode runs the flat W8A32 vector kernel or, in pooled lanes, the W8A8
     // one; unaligned rows run the plain tiled kernel. The audit cannot tell the first two apart
     // and no cell declares the others, so FP8 decode names no cell.
-    let audit = match (weight, lowered) {
-        (ProjectionWeight::Fp8Block(..), Ok(_)) => {
+    match (fact.format, lowering) {
+        (Format::Fp8Block, other) if other != LinearLowering::Fallback => {
             if columns.is_multiple_of(DECODE_GEMV_FP8_BLOCK_ALIGN) {
                 linear("linear:fp8_block_gemv")
             } else {
                 linear("linear:fp8_block_gemm")
             }
         }
-        (ProjectionWeight::Fp8(..), Ok(_)) => {
+        (Format::Fp8, other) if other != LinearLowering::Fallback => {
             if columns.is_multiple_of(DECODE_GEMV_FP8_CHANNEL_ALIGN) {
                 linear("linear:fp8_channel_gemv")
             } else if cublaslt {
@@ -529,153 +545,131 @@ fn classify_linear_decode(projection: &Projection<'_>, cublaslt: bool) -> Option
                 linear("linear:fp8_channel_gemm")
             }
         }
-        (ProjectionWeight::Fp4(..), Ok(Lowering::Quantized(Quantized::Fp4(_)))) => {
-            linear("linear:nvfp4_gemv")
-        }
-        (_, Ok(Lowering::Matvec | Lowering::PoolDense(_) | Lowering::Rows(_))) => {
-            linear("linear:dense_gemv").runs(dense_gemv(weight, columns, Phase::Decode))
+        (Format::Fp4, LinearLowering::Fp4) => linear("linear:nvfp4_gemv"),
+        (_, LinearLowering::Matvec | LinearLowering::PoolDense | LinearLowering::Rows) => {
+            linear("linear:dense_gemv").runs(dense_gemv(fact, Phase::Decode))
         }
         _ => linear("linear:decode_fallback").fallback(true, Some("lowering_fallback")),
-    };
-    Some(audit)
+    }
 }
 
-fn classify_expert_decode(node: &TensorNode, weights: &ProgramWeights) -> Option<OpAudit> {
+fn audit_decode_expert(node: &TensorNode, model: &ModelFacts) -> Option<OpAudit> {
     let bank_id = *node.inputs.get(EXPERT_BANK_INPUT)?;
-    let bank = weights.expert_banks.get(&bank_id)?;
-    let (format, variant) = match &bank.projection {
-        ExpertStorage::Projection(projection) => {
-            let fmt = projection.tuning_format().0;
-            let variant = match projection {
-                ProjectionWeight::Dense(_) => "expert:warp_bf16",
-                ProjectionWeight::Fp8(..) => "expert:warp_fp8_channel",
-                ProjectionWeight::Fp8Block(..) => "expert:warp_fp8_block",
-                _ => "expert:warp",
-            };
-            (fmt, variant)
-        }
-        ExpertStorage::Nvfp4 { .. } => ("nvfp4", "expert:grouped_nvfp4"),
-        ExpertStorage::Mxfp8 { .. } => ("mxfp8", "expert:warp_mxfp8"),
-        ExpertStorage::Q8_0 { .. } => ("q8_0", "expert:warp_q8_0"),
-        ExpertStorage::GroupedInt { .. } => ("grouped-int", "expert:warp_grouped_int"),
+    let bank = model.expert_banks.get(&bank_id)?;
+    let (format, variant) = match bank.audit_storage {
+        ExpertAuditStorage::Dense => ("bf16", "expert:warp_bf16"),
+        ExpertAuditStorage::Fp8Channel => ("fp8-channel", "expert:warp_fp8_channel"),
+        ExpertAuditStorage::Fp8Block => ("fp8-block", "expert:warp_fp8_block"),
+        ExpertAuditStorage::OtherProjection(fmt) => (fmt, "expert:warp"),
+        ExpertAuditStorage::Nvfp4 => ("nvfp4", "expert:grouped_nvfp4"),
+        ExpertAuditStorage::Mxfp8 => ("mxfp8", "expert:warp_mxfp8"),
+        ExpertAuditStorage::Q8_0 => ("q8_0", "expert:warp_q8_0"),
+        ExpertAuditStorage::GroupedInt => ("grouped-int", "expert:warp_grouped_int"),
     };
     Some(OpAudit::new("expert_linear", format, variant))
 }
 
-fn classify_attention_decode(
+fn audit_prefill_expert(node: &TensorNode, model: &ModelFacts, batched: bool) -> Option<OpAudit> {
+    let bank_id = *node.inputs.get(EXPERT_BANK_INPUT)?;
+    let bank = model.expert_banks.get(&bank_id)?;
+    let (format, variant, unbatched_reason) = match bank.audit_storage {
+        ExpertAuditStorage::Dense => ("bf16", "expert:major_bf16", "unbatched_expert_row"),
+        ExpertAuditStorage::Fp8Channel => (
+            "fp8-channel",
+            "expert:major_fp8_channel",
+            "unbatched_fp8_expert",
+        ),
+        ExpertAuditStorage::Fp8Block => (
+            "fp8-block",
+            "expert:major_fp8_block",
+            "unbatched_fp8_expert",
+        ),
+        ExpertAuditStorage::OtherProjection(fmt) => (fmt, "expert:batched", "unbatched_expert_row"),
+        ExpertAuditStorage::Nvfp4 => ("nvfp4", "expert:major_nvfp4", "unbatched_expert_row"),
+        ExpertAuditStorage::Mxfp8 => ("mxfp8", "expert:major_mxfp8", "unbatched_expert_row"),
+        ExpertAuditStorage::Q8_0 => ("q8_0", "expert:major_q8_0", "unbatched_expert_row"),
+        ExpertAuditStorage::GroupedInt => (
+            "grouped-int",
+            "expert:major_grouped_int",
+            "unbatched_expert_row",
+        ),
+    };
+    if batched {
+        Some(OpAudit::new("expert_linear", format, variant))
+    } else {
+        Some(
+            OpAudit::new("expert_linear", format, "expert:row_fallback")
+                .fallback(true, Some(unbatched_reason)),
+        )
+    }
+}
+
+fn audit_decode_attention(
     node: &TensorNode,
-    weights: &ProgramWeights,
-    device: AuditDevice<'_>,
+    plan: AttentionPlan,
+    model: &ModelFacts,
+    facts: AuditFacts,
 ) -> OpAudit {
-    if matches!(
-        node.op,
-        TensorOp::Attention {
-            sparse: Some(_),
-            ..
-        }
-    ) {
+    if matches!(plan, AttentionPlan::Sparse { .. }) {
         return OpAudit::new("attention", "kv", "attn:sparse_qsa").runs(sparse_cells(
             node,
-            weights,
+            model,
+            facts,
             Phase::Decode,
         ));
     }
-    let kv_format = kv_format_label(node, weights);
-    // One partition (a short window, or as many heads as multiprocessors) does not pay for
-    // split partials: one pass, which no cell declares yet.
-    if let TensorOp::Attention {
-        query_heads,
-        window,
-        ..
-    } = node.op
-        && partitions(query_heads, window, device.multiprocessors) == 1
-    {
-        return OpAudit::new("attention", kv_format, "attn:single_pass_decode");
+    let kv_format = kv_format_label(node, model, facts);
+    if matches!(plan, AttentionPlan::Split) {
+        return OpAudit::new("attention", kv_format, "attn:split_gqa_decode").runs(
+            attention_cells(
+                node,
+                model,
+                facts,
+                (Phase::Decode, DECODE_LANES),
+                &[&ATTENTION_DECODE_SPLIT_KV],
+            ),
+        );
     }
-    OpAudit::new("attention", kv_format, "attn:split_gqa_decode").runs(attention_cells(
-        node,
-        weights,
-        (Phase::Decode, DECODE_LANES),
-        &[&ATTENTION_DECODE_SPLIT_KV],
-    ))
+    OpAudit::new("attention", kv_format, "attn:single_pass_decode")
 }
 
-fn classify_expert(node: &TensorNode, weights: &ProgramWeights) -> Option<OpAudit> {
-    let bank_id = *node.inputs.get(EXPERT_BANK_INPUT)?;
-    let bank = weights.expert_banks.get(&bank_id)?;
-    let batched = matches!(dispatch32(node, weights), Dispatch32::Batched);
-    let (format, variant, fallback, reason) = match &bank.projection {
-        ExpertStorage::Projection(projection) => {
-            let fmt = projection.tuning_format().0;
-            if batched {
-                let variant = match projection {
-                    ProjectionWeight::Dense(_) => "expert:major_bf16",
-                    ProjectionWeight::Fp8(..) => "expert:major_fp8_channel",
-                    ProjectionWeight::Fp8Block(..) => "expert:major_fp8_block",
-                    _ => "expert:batched",
-                };
-                (fmt, variant, false, None)
-            } else {
-                let reason = if matches!(
-                    projection,
-                    ProjectionWeight::Fp8(..) | ProjectionWeight::Fp8Block(..)
-                ) {
-                    "unbatched_fp8_expert"
-                } else {
-                    "unbatched_expert_row"
-                };
-                (fmt, "expert:row_fallback", true, Some(reason))
-            }
-        }
-        ExpertStorage::Nvfp4 { .. } => ("nvfp4", "expert:major_nvfp4", !batched, None),
-        ExpertStorage::Mxfp8 { .. } => ("mxfp8", "expert:major_mxfp8", !batched, None),
-        ExpertStorage::Q8_0 { .. } => ("q8_0", "expert:major_q8_0", !batched, None),
-        ExpertStorage::GroupedInt { .. } => {
-            ("grouped-int", "expert:major_grouped_int", !batched, None)
-        }
-    };
-    let (variant, reason) = if batched {
-        (variant, reason)
-    } else {
-        (
-            "expert:row_fallback",
-            reason.or(Some("unbatched_expert_row")),
-        )
-    };
-    Some(OpAudit::new("expert_linear", format, variant).fallback(fallback, reason))
-}
-
-fn classify_attention(
-    architecture: &str,
+fn audit_prefill_attention(
     node: &TensorNode,
-    weights: &ProgramWeights,
-    width: usize,
+    plan: AttentionPlan,
+    model: &ModelFacts,
+    facts: AuditFacts,
 ) -> OpAudit {
-    if matches!(
-        node.op,
-        TensorOp::Attention {
-            sparse: Some(_),
-            ..
-        }
-    ) {
+    if matches!(plan, AttentionPlan::Sparse { .. }) {
         return OpAudit::new("attention", "kv", "attn:sparse_qsa").runs(sparse_cells(
             node,
-            weights,
+            model,
+            facts,
             Phase::Prefill,
         ));
     }
-    let kv_format = kv_format_label(node, weights);
+    let kv_format = kv_format_label(node, model, facts);
     // Where measurement chooses among the SIMT ladder the audit names no cell.
     let cells = |candidates| {
-        (!measured_prefill(node, weights))
-            .then(|| attention_cells(node, weights, (Phase::Prefill, width), candidates))
+        (!measured_prefill(node, model, facts))
+            .then(|| {
+                attention_cells(
+                    node,
+                    model,
+                    facts,
+                    (Phase::Prefill, facts.width),
+                    candidates,
+                )
+            })
             .flatten()
     };
-    if node_eligible(architecture, node, weights, weights.fusion.is_some(), width) {
+    if matches!(
+        plan,
+        AttentionPlan::Prefill(PrefillAttentionKind::Mma | PrefillAttentionKind::Bf16Mma)
+    ) {
         // A `FlashInfer` prefill the cache or a missing artifact rules out demotes to the
         // canonical prefill.
         let ladder: &'static [&'static KernelCell] =
-            if attention_profile(weights) == NumericProfile::FP16 {
+            if attention_profile(model, facts) == NumericProfile::FP16 {
                 &[
                     &ATTENTION_PREFILL_FLASHINFER_F16,
                     &ATTENTION_PREFILL_CANONICAL,
@@ -689,11 +683,11 @@ fn classify_attention(
         return OpAudit::new(
             "attention",
             kv_format,
-            format!("attn:flashinfer_{}", weights.attention_profile.name()),
+            format!("attn:flashinfer_{}", facts.attention_profile.name()),
         )
         .runs(cells(ladder));
     }
-    let reason = if !weights.attention_profile.is_target_mma() {
+    let reason = if !facts.attention_profile.is_target_mma() {
         "canonical_attention_profile"
     } else if node.states.is_empty() {
         "attention_node_missing_states"
@@ -705,16 +699,11 @@ fn classify_attention(
         .runs(cells(&[&ATTENTION_PREFILL_CANONICAL]))
 }
 
-fn classify_delta(node: &TensorNode, weights: &ProgramWeights, width: usize) -> OpAudit {
-    if delta_chunk_enabled(weights, weights.chunked_recurrent)
-        || delta_chunk_ordered(node, weights, width)
-    {
-        OpAudit::new("delta", "", "delta:chunked_wy")
-    } else if !weights.expert_banks.is_empty() {
-        OpAudit::new("delta", "", "delta:per_row")
-            .fallback(true, Some("moe_chunked_recurrent_disabled"))
+fn audit_prefill_delta_fallback(model: &ModelFacts) -> OpAudit {
+    let reason = if model.has_experts() {
+        "moe_chunked_recurrent_disabled"
     } else {
-        OpAudit::new("delta", "", "delta:per_row")
-            .fallback(true, Some("chunked_recurrent_disabled"))
-    }
+        "chunked_recurrent_disabled"
+    };
+    OpAudit::new("delta", "", "delta:per_row").fallback(true, Some(reason))
 }
