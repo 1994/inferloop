@@ -7,8 +7,6 @@ use crate::kernel_source::runtime::DeviceCopy;
 use crate::kernel_source::runtime::Element;
 use crate::kernel_source::runtime::{Allocation, DType, Device as Runtime, Transfers};
 use crate::kernel_source::runtime::{Attribute, driver_version};
-#[cfg(all(test, feature = "cuda-tile"))]
-use cutile::prelude::Tensor;
 use infer_core::{Error as InferError, ErrorCode, Result};
 use infer_cuda_kernels::contract::target::{Arch, cuda_compatibility_matrix as contract_matrix};
 use infer_cuda_kernels::contract::{Buffer, Kernels, Width};
@@ -599,23 +597,6 @@ impl CudaDevice {
     pub(crate) fn drain(&self, _cold: ColdPath) -> Result<()> {
         self.runtime.drain_stream()?;
         self.runtime.reap()
-    }
-}
-
-#[cfg(all(test, feature = "cuda-tile"))]
-#[expect(
-    unsafe_code,
-    reason = "For tests that launch over cuTile tensors; the caller owns the tensor across graph replay"
-)]
-impl<T: DType + Element> Operand for Tensor<T> {
-    type Marker = T::Marker;
-
-    fn operand(&self) -> Result<Buffer<'_, T::Marker>> {
-        if !self.is_contiguous() {
-            return Err(device_error("kernel operand must be contiguous"));
-        }
-        // SAFETY: the caller owns the contiguous cuTile tensor while any recorded graph replays.
-        Ok(unsafe { Buffer::new(self.device_pointer().cu_deviceptr(), self.size()) })
     }
 }
 

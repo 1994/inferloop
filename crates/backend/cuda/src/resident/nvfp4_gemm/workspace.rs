@@ -170,31 +170,9 @@ impl Workspace {
         self.quant_reuse.clear();
     }
     #[cfg(test)]
-    #[cfg(feature = "cuda-tile")]
-    pub(crate) const fn set_quant_reuse_enabled(&mut self, enabled: bool) {
-        self.quant_reuse.set_enabled(enabled);
-    }
-    #[cfg(test)]
-    #[cfg(feature = "cuda-tile")]
-    pub(crate) const fn quant_reuse_stats(&self) -> (usize, usize) {
-        let stats = self.quant_reuse.stats();
-        (stats.recorded, stats.reused)
-    }
-    #[cfg(test)]
     pub(crate) const fn quant_reuse_totals(&self) -> (usize, usize) {
         let stats = self.quant_reuse.total();
         (stats.recorded, stats.reused)
-    }
-    #[cfg(test)]
-    #[cfg(feature = "cuda-tile")]
-    pub(crate) fn quantized_fp8(
-        &self,
-        rows: usize,
-        columns: usize,
-    ) -> Option<(&Allocation<f8e4m3fn>, &Allocation<f32>)> {
-        self.fp8
-            .get(&(rows, columns, 1))
-            .map(|(codes, scales)| (codes, scales))
     }
     #[cfg(test)]
     pub(crate) fn quantized_fp4(

@@ -5,10 +5,10 @@
 //! `S_64 = g_64 S_0 + (g_64 / g) K^T U`, where `g` is the cumulative decay, `G_ij = g_i / g_j` and
 //! `T = (I + strict_lower(b_i k_i k_j G_ij))^-1`.
 //!
-//! [`kernels::chunk_normalize`] writes L2-normalized BF16 queries and keys per key head;
-//! [`kernels::chunk_prepare`] evaluates every chunk independently into BF16 factors (BF16
+//! `chunk_normalize` writes L2-normalized BF16 queries and keys per key head;
+//! `chunk_prepare` evaluates every chunk independently into BF16 factors (BF16
 //! products, TF32 for the triangular inverse);
-//! [`kernels::chunk_scan`] then carries the F32 state across chunks with four BF16 products per
+//! `chunk_scan` then carries the F32 state across chunks with four BF16 products per
 //! chunk, as the FLA and `FlashInfer` kernels do.
 
 use crate::buffers::buffer;
@@ -20,10 +20,6 @@ use infer_core::Result;
 use infer_cuda_kernels::contract::{
     Bf16, Buffer, ChunkBf16Buffers, ChunkBuffers, FloatBuffer, Recording, Recurrent, RecurrentShape,
 };
-
-#[cfg(test)]
-#[cfg(feature = "cuda-tile")]
-pub(super) use crate::kernel_source::tile::recurrent::recurrent_chunk as kernels;
 
 /// A recurrent state and where the state at a boundary inside the chunk goes, if anywhere.
 pub(super) type BoundaryState<'a> = (FloatBuffer<'a>, Option<FloatBuffer<'a>>);

@@ -392,7 +392,3 @@ pub(super) fn validate_node(
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[cfg(feature = "cuda-tile")]
-pub(super) use crate::kernel_source::tile::moe::moe as kernels;

@@ -216,45 +216,6 @@ impl Captured {
             _mma: mma,
         })
     }
-    #[cfg(test)]
-    #[cfg(feature = "cuda-tile")]
-    pub fn candidate(
-        device: &CudaDevice,
-        fixture: &Fixture,
-        support: AttentionOxideSupport,
-    ) -> Result<Self> {
-        Self::new_with_support(device, fixture, Choice::RustSimt, Some(support))
-    }
-    #[cfg(test)]
-    #[cfg(feature = "cuda-tile")]
-    pub fn graph_variant(
-        &self,
-        device: &CudaDevice,
-        f: &Fixture,
-        support: &AttentionOxideSupport,
-    ) -> Result<Graph> {
-        let contract = device.kernels();
-        device.tile().capture(|scope| {
-            self.operands
-                .record(&contract, scope, f, Choice::RustSimt, Some(support), None)
-        })
-    }
-    #[cfg(test)]
-    #[cfg(feature = "cuda-tile")]
-    pub fn verify_variant(&self, device: &CudaDevice, f: &Fixture, graph: &Graph) -> Result<usize> {
-        self.verify(device, f)?;
-        let expected = device.runtime().read(&self.operands.output)?;
-        self.verify_graph(device, f, graph)?;
-        let actual = device.runtime().read(&self.operands.output)?;
-        if !actual
-            .iter()
-            .zip(&expected)
-            .all(|(a, b)| a.to_bits() == b.to_bits())
-        {
-            return Err(Error::invariant("same-address attention bits differ"));
-        }
-        Ok(actual.len())
-    }
     pub fn exact_match(&self, device: &CudaDevice, baseline: &Self) -> Result<usize> {
         device.tile().sync(baseline.graph.launch())?;
         device.tile().sync(self.graph.launch())?;

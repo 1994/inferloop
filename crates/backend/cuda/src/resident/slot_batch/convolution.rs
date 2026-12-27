@@ -233,10 +233,6 @@ pub(in crate::resident) fn record(
 }
 
 #[cfg(test)]
-#[cfg(feature = "cuda-tile")]
-pub use crate::kernel_source::tile::recurrent::slot_convolution as kernels;
-
-#[cfg(test)]
 thread_local! {
     static DISABLED: Cell<bool> = const { Cell::new(false) };
     static BUILDS: Cell<usize> = const { Cell::new(0) };

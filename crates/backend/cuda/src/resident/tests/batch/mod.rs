@@ -206,7 +206,4 @@ fn single_row_logits_keep_their_separate_readout_path() {
     assert_eq!(last_row.pair(0), None);
 }
 
-#[cfg(feature = "cuda-tile")]
-mod gpu;
-
 mod metadata_batch;

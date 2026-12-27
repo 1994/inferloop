@@ -1,7 +1,4 @@
 //! Parallel causal convolution across a prompt chunk, followed by one state commit.
-#[cfg(test)]
-#[cfg(feature = "cuda-tile")]
-pub use crate::kernel_source::tile::recurrent::conv_prefill as kernels;
 
 use super::{ActivationArena, ActivationDtype, ProgramWeights};
 use crate::buffers::buffer;

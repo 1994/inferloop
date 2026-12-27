@@ -98,8 +98,3 @@ fn dense_attention_supports_distinct_qk_and_value_dimensions() -> Result<()> {
     }
     Ok(())
 }
-
-#[cfg(feature = "cuda-tile")]
-pub mod benchmark;
-#[cfg(feature = "cuda-tile")]
-mod gate;

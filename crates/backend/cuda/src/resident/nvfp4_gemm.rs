@@ -1,7 +1,4 @@
 //! Model-declared W4A4 projection with block-16 E4M3 activation scales.
-#[cfg(test)]
-#[cfg(feature = "cuda-tile")]
-pub use crate::kernel_source::tile::projection::nvfp4_gemm as kernels;
 pub(super) mod mlp_plan;
 mod quant_reuse;
 mod workspace;

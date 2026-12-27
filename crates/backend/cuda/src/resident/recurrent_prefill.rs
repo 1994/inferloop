@@ -1,7 +1,4 @@
 //! Token-chunk recurrent execution: keep the state in registers across prompt rows.
-#[cfg(test)]
-#[cfg(feature = "cuda-tile")]
-pub use crate::kernel_source::tile::recurrent::recurrent_prefill as kernels;
 
 /// Representative prompt widths the exact fixture and checkpoint comparisons run at.
 #[cfg(test)]

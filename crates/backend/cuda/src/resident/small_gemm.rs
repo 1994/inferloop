@@ -1,9 +1,6 @@
 //! Small batched projections using tensor cores with a two-term BF16 input.
 //! Retaining the input residual avoids reducing F32 activations to one BF16 value.
 #[cfg(test)]
-#[cfg(feature = "cuda-tile")]
-pub use crate::kernel_source::tile::projection::small_gemm as kernels;
-#[cfg(test)]
 use std::cell::Cell;
 #[cfg(test)]
 use std::mem::DropGuard;
