@@ -1,51 +1,26 @@
 //! One KV read serves the three verification candidates of each pool slot.
 use super::recurrent::row_buffer;
 use crate::buffers::buffer;
-use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::device_error as error;
 use crate::kernel_source::runtime::Allocation;
 use crate::resident::ActivationArena;
 use crate::resident::attention_decode::VERIFY_LANES;
 use crate::resident::attention_decode::pooled::{Append, Attend};
-use crate::resident::attention_lowering::{Lowering, Mode, lower};
+use crate::resident::attention_lowering::{
+    Lowering, Mode, Prepared, decode_plan, lower, slot_verify_eligibility,
+};
 use crate::resident::batch::sparse::shared_index;
 use crate::resident::batch::{BatchBuilder, LaneMode, LaneState};
-use crate::resident::dense_attention::DenseAttention;
+use crate::resident::dense_attention::{AttentionKind, DenseAttention};
 use crate::resident::narrow_kv::{NarrowCaches, NarrowState};
 use crate::resident::states::States;
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{
     Attention, Bf16, Buffer, DecodePlan, Recording, VerifyDecodeBf16Buffers, VerifyDecodeBuffers,
 };
-use infer_ir::{TensorNode, TensorOp};
+use infer_ir::TensorNode;
 
 impl BatchBuilder<'_> {
-    /// How this attention node lowers across `verify` candidates of each slot.
-    pub(super) fn slot_verify_lowering(
-        &self,
-        node: &TensorNode,
-        caches: &[NarrowCaches],
-        verify: usize,
-    ) -> Option<Lowering> {
-        let attention = DenseAttention::of(node)?;
-        let state = &attention.state?;
-        let operands = !self.weights.constants.contains_key(&node.inputs[0])
-            && self.weights.kv_scales.contains_key(state)
-            && caches
-                .iter()
-                .all(|cache| cache.get(state).is_some_and(|kv| kv.pooled().is_some()));
-        let mode = Mode::Verify {
-            lanes: verify,
-            operands,
-        };
-        Some(lower(
-            mode,
-            attention.window,
-            self.attention
-                .prepared(attention.query_heads, attention.head_dim),
-        ))
-    }
-
     /// Record an attention node of a verification graph in one launch over its candidates: the
     /// stacked tensor-core kernel with each sequence's candidates on its page-table row, else the
     /// grouped scalar kernel for the width it covers, else one lane-batched launch. False leaves
@@ -57,63 +32,78 @@ impl BatchBuilder<'_> {
         (metadata, metadata_owner): (&[Allocation<i32>], &Allocation<i32>),
         (verify, roots): (usize, &States),
     ) -> Result<bool> {
-        if matches!(
-            node.op,
-            TensorOp::Attention {
-                sparse: Some(_),
-                ..
+        let Some((attention, eligibility)) = slot_verify_eligibility(
+            node,
+            self.weights,
+            (self.states, caches),
+            (self.table_root.is_some(), self.lanes_attention.as_deref()),
+            verify,
+        ) else {
+            return Ok(false);
+        };
+        let prepared = match attention.kind {
+            AttentionKind::Dense(dense) => {
+                self.attention.prepared(dense.query_heads, dense.head_dim)
             }
+            _ => Prepared::default(),
+        };
+        match lower(
+            Mode::SlotVerify(eligibility),
+            attention.kind.window(),
+            prepared,
         ) {
-            let index = shared_index(node, (states, caches), roots);
-            self.record_slots_sparse(
-                (scope, node, arena),
-                (states, caches),
-                (metadata, metadata_owner),
-                (verify, index),
-            )?;
-            return Ok(true);
+            Lowering::Sparse => {
+                let index = shared_index(node, (states, caches), roots);
+                self.record_slots_sparse(
+                    (scope, node, arena),
+                    (states, caches),
+                    (metadata, metadata_owner),
+                    (verify, index),
+                )?;
+                Ok(true)
+            }
+            Lowering::Lanes { backing, stacked } => {
+                let AttentionKind::Dense(dense) = attention.kind else {
+                    return Err(error("expected dense attention"));
+                };
+                self.record_lanes_with(
+                    scope,
+                    (node, dense),
+                    arena,
+                    caches,
+                    (metadata_owner, verify),
+                    (backing, stacked),
+                )?;
+                Ok(true)
+            }
+            Lowering::Grouped => {
+                let AttentionKind::Dense(dense) = attention.kind else {
+                    return Err(error("expected dense attention"));
+                };
+                self.record_slot_verify_attention(
+                    scope,
+                    (node, dense),
+                    arena,
+                    (states, caches),
+                    (metadata, metadata_owner),
+                )?;
+                Ok(true)
+            }
+            Lowering::PerLane => Ok(false),
+            _ => Err(error("unexpected slot verification attention lowering")),
         }
-        if self.stacks_candidates(node, caches, verify)
-            && self.record_lanes_attention(scope, node, arena, caches, (metadata_owner, verify))?
-        {
-            return Ok(true);
-        }
-        if self.slot_verify_lowering(node, caches, verify) == Some(Lowering::Grouped) {
-            self.record_slot_verify_attention(
-                scope,
-                node,
-                arena,
-                (states, caches),
-                (metadata, metadata_owner),
-            )?;
-            return Ok(true);
-        }
-        self.record_lanes_attention(scope, node, arena, caches, (metadata_owner, verify))
     }
 
     /// Append all candidates before attending; per-lane metadata still enforces causality.
-    pub(super) fn record_slot_verify_attention(
+    fn record_slot_verify_attention(
         &mut self,
         scope: &Recording<'_>,
-        node: &TensorNode,
+        (node, dense): (&TensorNode, DenseAttention),
         arena: &mut ActivationArena,
         (states, caches): (&mut [States], &mut [NarrowCaches]),
         (metadata, metadata_owner): (&[Allocation<i32>], &Allocation<i32>),
     ) -> Result<()> {
-        let TensorOp::Attention {
-            query_heads,
-            kv_heads,
-            head_dim,
-            window,
-            ..
-        } = node.op
-        else {
-            return Err(error("expected attention"));
-        };
-        let state = *node
-            .states
-            .first()
-            .ok_or_else(|| error("missing state binding"))?;
+        let state = dense.state.ok_or_else(|| error("missing state binding"))?;
         let prefix = self.append_pooled(scope, node, arena, caches, metadata_owner, state)?;
         self.append_slot_candidates(
             scope,
@@ -158,13 +148,7 @@ impl BatchBuilder<'_> {
                 )?;
             }
         }
-        let decode = DecodePlan {
-            heads: query_heads,
-            kv_heads,
-            dim: head_dim,
-            window: i32::try_from(window.unwrap_or(0)).map_err(error)?,
-            block: KV_BLOCK_TOKENS,
-        };
+        let decode = decode_plan(dense)?;
         self.record_slot_verify_decode(
             attention, recording, node, arena, caches, metadata, prefix, state, decode, bf16,
         )?;

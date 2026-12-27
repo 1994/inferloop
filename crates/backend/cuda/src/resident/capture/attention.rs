@@ -1,29 +1,70 @@
 use super::{Capture, CaptureMode};
 use crate::buffers::{buffer, kv_cache};
-use crate::constants::KV_BLOCK_TOKENS;
-use crate::constants::WIDE_PREFILL_LANES;
+use crate::constants::{KV_BLOCK_TOKENS, WIDE_PREFILL_LANES};
 use crate::device::device_error as error;
 use crate::resident::{
     ActivationDtype,
     arena::SlotMemory,
-    attention_lowering::{Lowering, Mode, Prepared, lower},
+    attention_lowering::{Lowering, Mode, Prepared, check_decode_eligibility, decode_plan, lower},
+    dense_attention::{AttentionKind, DenseAttention},
 };
 use crate::tuning::attention::Choice;
-use infer_core::Result;
+use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{
     AppendBf16Buffers, AppendBuffers, Buffer, DecodeBf16Buffers, DecodeBuffers, DecodePlan,
     KvBuffers, KvCache, PrefillAppendPlan, PrefillDecodePlan,
 };
-use infer_ir::{TensorNode, TensorOp};
+use infer_ir::TensorNode;
 
 impl Capture<'_> {
+    /// Borrow `id`'s KV cache (either narrow paged cache or head-major unscaled state tensors)
+    /// and pass it to `record`, restoring the unscaled tensors afterward.
+    pub(super) fn with_attention_cache(
+        &mut self,
+        id: TensorId,
+        (kv_heads, head_dim): (usize, usize),
+        record: impl FnOnce(&mut Self, KvCache<'_>) -> Result<()>,
+    ) -> Result<()> {
+        if let Some(state) = self.fp8_states.get(&id).cloned() {
+            let scales = self
+                .weights
+                .kv_scales
+                .get(&id)
+                .copied()
+                .ok_or_else(|| error("missing FP8 attention scales"))?;
+            return record(self, state.cache(scales));
+        }
+        let mut state = self
+            .states
+            .remove(&id)
+            .ok_or_else(|| error("missing attention state"))?;
+        if state.len() != 2 {
+            self.states.insert(id, state);
+            return Err(error("attention state layout"));
+        }
+        // Unscaled KV is still a shaped tensor whose copies read the head-major shape.
+        let rows = state[0].len() / (kv_heads * head_dim).max(1);
+        let keys = state
+            .remove(0)
+            .reshaped(vec![kv_heads, rows, head_dim])
+            .map_err(error)?;
+        let values = state
+            .remove(0)
+            .reshaped(vec![kv_heads, rows, head_dim])
+            .map_err(error)?;
+        let recorded = kv_cache((&keys, &values), kv_heads, head_dim, [1.0, 1.0])
+            .and_then(|cache| record(self, cache));
+        state.push(keys);
+        state.push(values);
+        self.states.insert(id, state);
+        recorded
+    }
+
     /// Append this lane's key and value row to the shared FP8 cache without attending; a
     /// verification step then attends all its lanes in one grouped launch.
     pub fn record_attention_append(&self, node: &TensorNode) -> Result<()> {
-        let id = *node
-            .states
-            .first()
-            .ok_or_else(|| error("missing state binding"))?;
+        let kind = AttentionKind::of(node).ok_or_else(|| error("expected attention op"))?;
+        let id = kind.state().ok_or_else(|| error("missing state binding"))?;
         let cache = if let Some(state) = self.fp8_states.get(&id) {
             let scales = self
                 .weights
@@ -40,51 +81,28 @@ impl Capture<'_> {
             let [keys, values] = state.as_slice() else {
                 return Err(error("attention state layout"));
             };
-            let TensorOp::Attention {
-                kv_heads, head_dim, ..
-            } = node.op
-            else {
-                return Err(error("expected attention op"));
-            };
-            kv_cache((keys, values), kv_heads, head_dim, [1.0, 1.0])?
+            kv_cache((keys, values), kind.kv_heads(), kind.head_dim(), [1.0, 1.0])?
         };
         self.record_append(node, cache)
     }
 
-    /// Record one attention node over `cache`, whose groups and dimension are the node's.
-    pub fn record_attention(
+    /// Record one dense attention node over `cache`, whose groups and dimension are the node's.
+    pub(super) fn record_attention(
         &mut self,
         node: &TensorNode,
+        dense: DenseAttention,
         output: &SlotMemory,
         cache: KvCache<'_>,
     ) -> Result<()> {
-        let TensorOp::Attention {
-            query_heads,
-            kv_heads,
-            head_dim,
-            window,
-            ..
-        } = node.op
-        else {
-            return Err(error("expected attention"));
-        };
-        if kv_heads == 0 || !query_heads.is_multiple_of(kv_heads) || !head_dim.is_power_of_two() {
-            return Err(error("resident attention dimensions"));
-        }
-        if (cache.groups, cache.dim) != (kv_heads, head_dim) || cache.rows().is_none() {
-            return Err(error("attention cache layout"));
-        }
+        check_decode_eligibility(dense, cache)?;
         if self.mode == CaptureMode::Prefill {
-            return self.record_prefill_attention(node, output, cache);
+            return self.record_prefill_attention(node, dense, output, cache);
         }
         self.record_append(node, cache)?;
-        let plan = DecodePlan {
-            heads: query_heads,
-            kv_heads,
-            dim: head_dim,
-            window: i32::try_from(window.unwrap_or(0)).map_err(error)?,
-            block: KV_BLOCK_TOKENS,
-        };
+        let plan = decode_plan(dense)?;
+        let prepared = self.attention.prepared(dense.query_heads, dense.head_dim);
+        let split = lower(Mode::Decode, dense.window, prepared) == Lowering::Split;
+        let recording = self.scope;
         if output.dtype() == ActivationDtype::Bf16 {
             let buffers = DecodeBf16Buffers {
                 output: output.buffer_bf16().map_err(error)?,
@@ -93,9 +111,7 @@ impl Capture<'_> {
                 metadata: self.metadata,
                 table: self.table,
             };
-            let recording = self.scope;
-            let prepared = self.attention.prepared(query_heads, head_dim);
-            if lower(Mode::Decode, window, prepared) == Lowering::Split {
+            if split {
                 self.attention.record_bf16(
                     &*self.weights.kernels.attention,
                     recording,
@@ -118,9 +134,7 @@ impl Capture<'_> {
             metadata: self.metadata,
             table: self.table,
         };
-        let recording = self.scope;
-        let prepared = self.attention.prepared(query_heads, head_dim);
-        if lower(Mode::Decode, window, prepared) == Lowering::Split {
+        if split {
             self.attention
                 .record(&*self.weights.kernels.attention, recording, plan, buffers)?;
         } else {
@@ -177,6 +191,7 @@ impl Capture<'_> {
     fn record_prefill_attention(
         &mut self,
         node: &TensorNode,
+        dense: DenseAttention,
         output: &SlotMemory,
         cache: KvCache<'_>,
     ) -> Result<()> {
@@ -240,32 +255,29 @@ impl Capture<'_> {
                 )
                 .map_err(error)?;
         }
-        self.record_prefill_decode(node, output, cache)
+        self.record_prefill_decode(node, dense, output, cache)
     }
 
     fn record_prefill_decode(
         &mut self,
         node: &TensorNode,
+        dense: DenseAttention,
         output: &SlotMemory,
         cache: KvCache<'_>,
     ) -> Result<()> {
-        let TensorOp::Attention {
-            query_heads,
-            kv_heads,
-            head_dim,
-            window,
-            ..
-        } = node.op
-        else {
-            return Err(error("expected attention"));
-        };
         let lanes = self.arena.lanes();
         // The choice was measured for a slot's layout; a pool's operands may not fit it. That is
         // decided here, in the open, and a selected kernel then records or fails the capture.
-        let geometry = (query_heads, kv_heads, head_dim, lanes, self.capacity);
-        let window = i32::try_from(window.unwrap_or(0)).map_err(error)?;
+        let decode = decode_plan(dense)?;
+        let geometry = (
+            dense.query_heads,
+            dense.kv_heads,
+            dense.head_dim,
+            lanes,
+            self.capacity,
+        );
         if output.dtype() == ActivationDtype::Bf16 {
-            return self.record_prefill_decode_bf16(node, output, cache, geometry, window);
+            return self.record_prefill_decode_bf16(node, output, cache, decode, lanes);
         }
         let buffers = DecodeBuffers {
             output: buffer(output)?,
@@ -279,7 +291,7 @@ impl Capture<'_> {
             Some(Choice::Mma { .. } | Choice::MmaF16) => self
                 .attention
                 .prefill_mma(node.outputs[0], lanes)
-                .is_some_and(|(mma, _)| mma.accepts(&buffers, geometry, window)),
+                .is_some_and(|(mma, _)| mma.accepts(&buffers, geometry, decode.window)),
             Some(choice) if choice.uses_oxide() => self
                 .attention
                 .prefill_oxide(node.outputs[0], lanes)
@@ -305,27 +317,35 @@ impl Capture<'_> {
                     .attention
                     .prefill_mma(node.outputs[0], lanes)
                     .ok_or_else(|| error("selected MMA attention"))?;
-                mma.record(recording, buffers, geometry, window, variant)
+                mma.record(recording, buffers, geometry, decode.window, variant)
             }
             Lowering::Simt => self
                 .attention
                 .prefill_oxide(node.outputs[0], lanes)
                 .ok_or_else(|| error("selected SIMT attention"))?
-                .record(recording, buffers, geometry, window),
+                .record(recording, buffers, geometry, decode.window),
             Lowering::Tiled(tile) => {
-                self.record_prefill_legacy(node, buffers.output, cache, Some(tile))
+                self.record_prefill_legacy(node, decode, buffers.output, cache, Some(tile))
             }
-            _ => self.record_prefill_legacy(node, buffers.output, cache, None),
+            _ => self.record_prefill_legacy(node, decode, buffers.output, cache, None),
         }
     }
+
     fn record_prefill_decode_bf16(
         &mut self,
         node: &TensorNode,
         output: &SlotMemory,
         cache: KvCache<'_>,
-        (heads, kv_heads, dim, lanes, capacity): (usize, usize, usize, usize, usize),
-        window: i32,
+        decode: DecodePlan,
+        lanes: usize,
     ) -> Result<()> {
+        let geometry = (
+            decode.heads,
+            decode.kv_heads,
+            decode.dim,
+            lanes,
+            self.capacity,
+        );
         let bf16 = DecodeBf16Buffers {
             output: output.buffer_bf16().map_err(error)?,
             query: Self::resolve_input_bf16(self.arena, self.mode, node.inputs[0])?,
@@ -334,65 +354,30 @@ impl Capture<'_> {
             table: self.table,
         };
         if let Some((mma, variant)) = self.attention.prefill_mma(node.outputs[0], lanes)
-            && mma.accepts_bf16(&bf16, (heads, kv_heads, dim, lanes, capacity), window)
+            && mma.accepts_bf16(&bf16, geometry, decode.window)
         {
             return mma
-                .record_bf16(
-                    self.scope,
-                    bf16,
-                    (heads, kv_heads, dim, lanes, capacity),
-                    window,
-                    variant,
-                )
+                .record_bf16(self.scope, bf16, geometry, decode.window, variant)
                 .map_err(error);
         }
         self.weights
             .kernels
             .attention
-            .decode_prefill_bf16(
-                self.scope,
-                PrefillDecodePlan {
-                    decode: DecodePlan {
-                        heads,
-                        kv_heads,
-                        dim,
-                        window,
-                        block: KV_BLOCK_TOKENS,
-                    },
-                    lanes,
-                },
-                bf16,
-            )
+            .decode_prefill_bf16(self.scope, PrefillDecodePlan { decode, lanes }, bf16)
             .map_err(error)
     }
 
     fn record_prefill_legacy(
         &self,
         node: &TensorNode,
+        decode: DecodePlan,
         output: Buffer<'_, f32>,
         cache: KvCache<'_>,
         tile: Option<usize>,
     ) -> Result<()> {
-        let TensorOp::Attention {
-            query_heads,
-            kv_heads,
-            head_dim,
-            window,
-            ..
-        } = node.op
-        else {
-            return Err(error("expected attention"));
-        };
-        let lanes = self.arena.lanes();
         let plan = PrefillDecodePlan {
-            decode: DecodePlan {
-                heads: query_heads,
-                kv_heads,
-                dim: head_dim,
-                window: i32::try_from(window.unwrap_or(0)).map_err(error)?,
-                block: KV_BLOCK_TOKENS,
-            },
-            lanes,
+            decode,
+            lanes: self.arena.lanes(),
         };
         let buffers = DecodeBuffers {
             output,

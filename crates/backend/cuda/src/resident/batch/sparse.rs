@@ -6,6 +6,7 @@ use crate::device::device_error as error;
 use crate::kernel_source::runtime::Allocation;
 use crate::resident::batch::{BatchBuilder, LaneMode, LaneState};
 use crate::resident::capture::sparse_attention::sparse_plan;
+use crate::resident::dense_attention::{AttentionKind, AttentionNode};
 use crate::resident::narrow_kv::NarrowCaches;
 use crate::resident::shaped::StateTensor;
 use crate::resident::states::States;
@@ -15,7 +16,7 @@ use infer_cuda_kernels::contract::{
     AppendBf16Buffers, AppendBuffers, Bf16, Buffer, KvCache, LanesAppendPlan, Recording,
     SparseAttentionBuffers, Width,
 };
-use infer_ir::{TensorNode, TensorOp};
+use infer_ir::TensorNode;
 
 /// F32 operands of a sparse node over every row, and the BF16 output to narrow into.
 struct SparseOperands<'a> {
@@ -46,27 +47,23 @@ pub(in crate::resident) fn shared_index(
     (states, caches): (&[States], &[NarrowCaches]),
     roots: &States,
 ) -> Option<SharedIndex> {
-    if !matches!(
-        node.op,
-        TensorOp::Attention {
-            sparse: Some(_),
-            ..
-        }
-    ) {
+    let AttentionKind::Sparse(sparse) = AttentionKind::of(node)? else {
+        return None;
+    };
+    if node.states.len() != 2 {
         return None;
     }
-    let [kv_id, sparse_id] = node.states.as_slice() else {
+    let kv_id = sparse.state?;
+    let sparse_id = sparse.index_state?;
+    let [rings, pool] = roots.get(&sparse_id)?.as_slice() else {
         return None;
     };
-    let [rings, pool] = roots.get(sparse_id)?.as_slice() else {
-        return None;
-    };
-    let cache = caches.first()?.get(kv_id)?;
+    let cache = caches.first()?.get(&kv_id)?;
     let shared = caches
         .iter()
-        .all(|slot| slot.get(kv_id).is_some_and(|kv| kv.same_memory(cache)))
+        .all(|slot| slot.get(&kv_id).is_some_and(|kv| kv.same_memory(cache)))
         && states.iter().all(|slot| {
-            slot.get(sparse_id)
+            slot.get(&sparse_id)
                 .and_then(|state| state.get(1))
                 .is_some_and(|keys| keys.same_memory(pool))
         });
@@ -91,12 +88,23 @@ impl BatchBuilder<'_> {
         if slots == 0 || metadata.len() != slots * verify {
             return Err(error("sparse slot lane geometry"));
         }
-        let [kv_id, sparse_id] = *node.states.as_slice() else {
+        let Some(AttentionNode {
+            kind: AttentionKind::Sparse(sparse),
+            scale,
+            ..
+        }) = AttentionNode::of(node)
+        else {
+            return Err(error("expected sparse attention"));
+        };
+        let (Some(kv_id), Some(sparse_id)) = (sparse.state, sparse.index_state) else {
             return Err(error("missing sparse attention state binding"));
         };
+        if node.states.len() != 2 {
+            return Err(error("missing sparse attention state binding"));
+        }
         let shared = index.as_ref().zip(self.table_root);
         let groups = if shared.is_some() { slots } else { 1 };
-        let plan = sparse_plan(&node.op, 0, (groups * verify, groups))?;
+        let plan = sparse_plan(sparse, scale, 0, (groups * verify, groups));
         self.append_slots_sparse_kv(
             (scope, node, arena),
             (states, caches),
