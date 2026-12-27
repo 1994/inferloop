@@ -110,7 +110,7 @@ fn program(backend: &MetalBackend) -> Result<ExecutionProgram> {
             PrecisionPlan::f32(),
         )?,
         &registry,
-        &backend.capabilities(),
+        &backend.description().capabilities,
         1 << 20,
     )
 }

@@ -46,7 +46,7 @@ impl JsonScanner {
                     .rev()
                     .take_while(|&&byte| byte == b'\\')
                     .count();
-                if slashes % 2 == 0 {
+                if slashes.is_multiple_of(2) {
                     self.end_string(body);
                 }
             } else {

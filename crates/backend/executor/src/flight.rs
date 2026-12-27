@@ -145,14 +145,10 @@ impl StepFlight {
         validate_step_batch(program_id, step, tasks, super::MAX_TICKET_TASKS)?;
         if tasks.iter().zip(&step.work).any(|(task, work)| {
             !arena.sequence(task.state).is_some_and(|sequence| {
-                sequence.tokens.len().checked_add(work.token_count) == Some(task.tokens.len())
-                    && task.tokens.len() <= sequence.capacity
-                    && (task.tokens.readout() != infer_ir::OutputReadout::Full
-                        || sequence.readout == infer_ir::OutputReadout::Full)
-                    && task
-                        .tokens
-                        .validate(&sequence.tokens, sequence.capacity, vocabulary)
-                        .is_ok()
+                sequence
+                    .record
+                    .admit(task, work.token_count, vocabulary)
+                    .is_ok()
             })
         }) {
             return Err(Error::invalid("submission/cursor mismatch"));
@@ -215,7 +211,7 @@ impl StepFlight {
             let sequence = arena
                 .sequence_mut(task.state)
                 .ok_or_else(|| Error::invariant("validated submission sequence missing"))?;
-            task.tokens.commit(&mut sequence.tokens)?;
+            task.tokens.commit(&mut sequence.record.tokens)?;
             sequence.pending_prefix = None;
         }
         let mut metadata = take(&mut self.ticket_work);

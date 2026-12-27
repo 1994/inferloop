@@ -238,11 +238,11 @@ fn pooled_position_reference(
     let sequence = executor.states.get(&state).ok_or("missing sequence")?;
     let device = executor.loaded.device();
     let pool = executor.slots.as_mut().ok_or("missing pool")?;
-    let position = sequence.history.len();
+    let position = sequence.record.tokens.len();
     let mut slots = Vec::with_capacity(lanes);
     for _ in 0..lanes {
         let slot = pool.take_free().ok_or("missing free slot")?;
-        assert!(pool.assign(slot, sequence.capacity, device)?);
+        assert!(pool.assign(slot, sequence.record.capacity, device)?);
         pool.bind(
             slot,
             sequence.program.states(),

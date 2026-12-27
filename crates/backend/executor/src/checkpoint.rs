@@ -2,6 +2,7 @@
 use super::arena::StateArena;
 use super::io::IdleBufferIo;
 use super::kv::KvElement;
+use super::record::check_saved_tokens;
 use super::sequence::SequenceState;
 use infer_core::{Error, ErrorCode, Result, StateId, TensorId};
 use infer_gpu_api::{Device, DeviceBuffer};
@@ -71,7 +72,7 @@ fn save_hidden<D: IdleBufferIo>(
     sequence: &SequenceState<D::Buffer>,
     buffer: &D::Buffer,
 ) -> Result<Vec<f32>> {
-    let count = arena.hidden_elements(sequence.tokens.len(), sequence.readout)?;
+    let count = arena.hidden_elements(sequence.record.tokens.len(), sequence.record.readout)?;
     let elements = usize::try_from(buffer.byte_len() / size_of::<f32>() as u64)
         .map_err(|_| Error::invalid("hidden buffer exceeds address space"))?;
     let data = read_f32(device, buffer, elements)?;
@@ -79,7 +80,7 @@ fn save_hidden<D: IdleBufferIo>(
         .pending_prefix
         .as_ref()
         .is_some_and(|c| c.readout == OutputReadout::Full)
-        && sequence.readout != OutputReadout::Full
+        && sequence.record.readout != OutputReadout::Full
     {
         Ok(data[data.len().saturating_sub(count)..].to_vec())
     } else {
@@ -120,19 +121,22 @@ pub fn capture_sequence<D: IdleBufferIo>(
         )
     }) {
         let width = spec.shape[1];
-        let mut data = vec![0.0; sequence.capacity * width * 2];
-        if !sequence.tokens.is_empty() {
+        let mut data = vec![0.0; sequence.record.capacity * width * 2];
+        if !sequence.record.tokens.is_empty() {
             let buffer = arena
                 .kv_buffer(spec.id)
                 .ok_or_else(|| Error::invariant("KV pool missing"))?;
             let plane = arena.kv_capacity() * arena.block_size() * width;
-            for row in 0..sequence.tokens.len() {
+            for row in 0..sequence.record.tokens.len() {
                 let physical = sequence.blocks[row / arena.block_size()].index as usize
                     * arena.block_size()
                     + row % arena.block_size();
                 for (destination, source) in [
                     (row * width, physical * width),
-                    ((sequence.capacity + row) * width, plane + physical * width),
+                    (
+                        (sequence.record.capacity + row) * width,
+                        plane + physical * width,
+                    ),
                 ] {
                     device.read_kv_f32_idle(
                         buffer,
@@ -154,15 +158,15 @@ pub fn capture_sequence<D: IdleBufferIo>(
         .as_ref()
         .map_or(&sequence.logits, |cache| &cache.logits);
     let hidden = save_hidden(device, arena, sequence, hidden)?;
-    let logits = if sequence.tokens.is_empty() {
+    let logits = if sequence.record.tokens.is_empty() {
         Vec::new()
     } else {
         read_f32(device, logits, model.vocab_size)?
     };
     Ok(SavedSequence {
-        readout: sequence.readout,
-        capacity: sequence.capacity,
-        tokens: sequence.tokens.clone(),
+        readout: sequence.record.readout,
+        capacity: sequence.record.capacity,
+        tokens: sequence.record.tokens.clone(),
         tensors,
         hidden,
         logits,
@@ -181,11 +185,9 @@ pub fn validate_saved_sequence<D: Device>(
     capacity: usize,
     shared: &BTreeMap<BlockLease, RestoredBlock>,
 ) -> Result<Vec<TensorSpec>> {
-    if saved.capacity == 0
-        || saved.capacity > model.max_sequence
-        || saved.tokens.len() > saved.capacity
+    check_saved_tokens(saved.capacity, &saved.tokens, model.vocab_size)?;
+    if saved.capacity > model.max_sequence
         || saved.tokens.len() > capacity
-        || saved.tokens.iter().any(|t| *t as usize >= model.vocab_size)
         || saved.hidden.len() != arena.hidden_elements(saved.tokens.len(), saved.readout)?
         || saved.logits.len()
             != if saved.tokens.is_empty() {
@@ -371,6 +373,6 @@ pub fn restore_sequence<D: IdleBufferIo>(
     if !saved.logits.is_empty() {
         sequence.logits = device.upload_f32(&saved.logits)?;
     }
-    sequence.tokens.clone_from(&saved.tokens);
+    sequence.record.tokens.clone_from(&saved.tokens);
     Ok(sequence)
 }

@@ -6,7 +6,8 @@ use infer_core::{Error, RequestId, Result};
 use infer_ir::RequestInput;
 use infer_scheduler::CostAwarePolicy;
 use infer_spi::{
-    AdmissionPolicy, BackendProvider, CostModelProvider, SchedulingPolicy, WorkloadProvider,
+    AdmissionPolicy, BackendFeature, BackendProvider, CostModelProvider, SchedulingPolicy,
+    WorkloadProvider,
 };
 
 impl RuntimeSnapshot {
@@ -33,7 +34,10 @@ impl RuntimeSnapshot {
         }
         if self.policy_identity != CostAwarePolicy.identity()
             || !self.checkpoint_supported
-            || !backend.supports_control_checkpoint()
+            || !backend
+                .description()
+                .features
+                .implements(BackendFeature::ControlCheckpoint)
         {
             return Err(Error::unsupported(
                 "snapshot policy or backend checkpoint capability differs",
@@ -44,7 +48,7 @@ impl RuntimeSnapshot {
                 "in-flight GPU tickets cannot be restored",
             ));
         }
-        if self.backend_identity != backend.identity() {
+        if self.backend_identity != backend.description().identity {
             return Err(Error::invalid(
                 "snapshot backend/weights fingerprint mismatch",
             ));

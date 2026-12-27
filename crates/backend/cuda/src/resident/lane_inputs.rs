@@ -145,11 +145,9 @@ impl MediaFeatureStore {
         hidden: usize,
     ) -> Result<()> {
         if self.levels == 0 {
-            return if features.is_none() {
-                Ok(())
-            } else {
-                Err(Error::invalid("the program graph adds no media features"))
-            };
+            return features
+                .is_none()
+                .ok_or_else(|| Error::invalid("the program graph adds no media features"));
         }
         let memory = self
             .memory
@@ -159,7 +157,9 @@ impl MediaFeatureStore {
             .ok_or_else(|| Error::invalid("media prefill lacks the request's media features"))?;
         let (levels, lanes) = (self.levels, self.lanes);
         let level_elements = features.len() / levels;
-        if hidden == 0 || level_elements * levels != features.len() || level_elements % hidden != 0
+        if hidden == 0
+            || level_elements * levels != features.len()
+            || !level_elements.is_multiple_of(hidden)
         {
             return Err(Error::invalid("media feature rows"));
         }

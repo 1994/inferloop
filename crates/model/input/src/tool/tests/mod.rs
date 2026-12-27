@@ -1,6 +1,7 @@
 mod messages;
 
 use super::*;
+use std::assert_matches;
 use std::iter::once;
 
 #[test]
@@ -358,7 +359,7 @@ fn a_call_is_published_as_soon_as_its_block_closes() {
     assert_eq!(parser.feed(&head).unwrap().len(), 0);
     let events = parser.feed(TOOL_CALL_CLOSE).unwrap();
     assert_eq!(events.len(), 1);
-    assert!(matches!(events[0], StreamEvent::Call(_)));
+    assert_matches!(events[0], StreamEvent::Call(_));
 }
 
 #[test]

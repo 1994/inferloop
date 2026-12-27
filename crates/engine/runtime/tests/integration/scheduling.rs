@@ -1,9 +1,10 @@
-use infer_ir::FinishedState;
+use infer_ir::{FinishedState, TokenBuffer};
 use infer_test_support::fixtures as support;
 use std::sync::Arc;
 
 use infer_kernel_api::KernelRegistry;
-use infer_spi::{AdmissionPolicy, BackendProvider, SchedulingPolicy};
+use infer_spi::{AdmissionPolicy, BackendDescription, BackendProvider, SchedulingPolicy};
+use std::assert_matches;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::slice::from_ref;
@@ -219,7 +220,7 @@ fn admission_provider_is_installed_before_requests_and_bound_to_checkpoint() {
     assert!(Engine::restore(backend(), &registry(), snapshot.clone()).is_err());
     let b = backend();
     let costs = infer_scheduler::CalibratedCosts::new(
-        format!("{}:{}", b.identity(), snapshot.program.id),
+        format!("{}:{}", b.description().identity, snapshot.program.id),
         snapshot.config.cost_model.clone(),
     )
     .unwrap();
@@ -424,17 +425,8 @@ struct TimedTicket {
 }
 impl BackendProvider for TimedBackend {
     type Ticket = TimedTicket;
-    fn identity(&self) -> &str {
-        self.inner.identity()
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        self.inner.capabilities()
-    }
-    fn formats(&self) -> BackendFormats {
-        self.inner.formats()
-    }
-    fn supports_control_checkpoint(&self) -> bool {
-        true
+    fn description(&self) -> &BackendDescription {
+        self.inner.description()
     }
     fn reserve_state(
         &mut self,
@@ -455,7 +447,12 @@ impl BackendProvider for TimedBackend {
     fn release_state(&mut self, state: StateId) -> Result<()> {
         self.inner.release_state(state)
     }
-    fn reuse_prefix(&mut self, state: StateId, tokens: &[u32], maximum: usize) -> Result<usize> {
+    fn reuse_prefix(
+        &mut self,
+        state: StateId,
+        tokens: &TokenBuffer,
+        maximum: usize,
+    ) -> Result<usize> {
         self.inner.reuse_prefix(state, tokens, maximum)
     }
     fn capture_execution_state(&mut self) -> Result<Option<Vec<u8>>> {
@@ -624,10 +621,10 @@ fn memory_blocked_decode_preempts_even_when_another_request_is_feasible() {
             .any(|deferred| deferred.request == second.id
                 && deferred.reason == DeferReason::PreemptionFocus { request: first.id })
     );
-    assert!(matches!(
+    assert_matches!(
         e.request(first.id).unwrap().status,
         RequestStatus::Running { .. }
-    ));
+    );
     finish(&mut e, 5);
     assert_eq!(e.inspect().state.allocated_pages, 0);
     let mut baseline = engine(RuntimeConfig::default());
@@ -812,14 +809,8 @@ struct PressureBackend {
 }
 impl BackendProvider for PressureBackend {
     type Ticket = <ProtocolBackend as BackendProvider>::Ticket;
-    fn identity(&self) -> &str {
-        self.inner.identity()
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        self.inner.capabilities()
-    }
-    fn formats(&self) -> BackendFormats {
-        self.inner.formats()
+    fn description(&self) -> &BackendDescription {
+        self.inner.description()
     }
     fn execution_graph(&self, model: &ModelIr) -> Result<DataflowGraph> {
         self.inner.execution_graph(model)
@@ -837,7 +828,12 @@ impl BackendProvider for PressureBackend {
     fn release_state(&mut self, state: StateId) -> Result<()> {
         self.inner.release_state(state)
     }
-    fn reuse_prefix(&mut self, state: StateId, tokens: &[u32], maximum: usize) -> Result<usize> {
+    fn reuse_prefix(
+        &mut self,
+        state: StateId,
+        tokens: &TokenBuffer,
+        maximum: usize,
+    ) -> Result<usize> {
         self.inner.reuse_prefix(state, tokens, maximum)
     }
     fn submit(
@@ -867,7 +863,7 @@ impl BackendProvider for PressureBackend {
 #[test]
 fn all_blocked_priority_candidates_do_not_hide_a_feasible_request() -> Result<()> {
     let b = PressureBackend {
-        inner: backend(),
+        inner: backend().described(|facts| facts.features = support::features(&[])),
         blocked: BTreeSet::new(),
     };
     let mut e = Engine::new(
@@ -1358,10 +1354,10 @@ fn running_gpu_leader_exceeding_stall_budget_keeps_followers_coalesced_and_recor
     }
     // Tick 0 dispatches leader (50) on GPU (held) and defers follower (51).
     let _ = e.tick(0).unwrap();
-    assert!(matches!(
+    assert_matches!(
         e.request(RequestId::new(50).unwrap()).unwrap().status,
         RequestStatus::Running { .. }
-    ));
+    );
     // Advance 6 seconds (> 4s queued stall budget) while leader is actively Running on GPU:
     // follower must NOT falsely fall back because an active GPU step is not queue starvation.
     for step in 1..=6_u64 {
@@ -1419,10 +1415,10 @@ fn overshoot_running_leader_without_publish_does_not_trap_followers() {
     e.submit(leader).unwrap();
     e.backend_mut().held = true;
     let _ = e.tick(0).unwrap();
-    assert!(matches!(
+    assert_matches!(
         e.request(RequestId::new(60).unwrap()).unwrap().status,
         RequestStatus::Running { .. }
-    ));
+    );
     // Follower (61) arrives after leader is already dispatched past their shared prefix without publishing.
     let mut follower = request(61, 100);
     follower.prefix_boundary = None;

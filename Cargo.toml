@@ -212,6 +212,9 @@ unused_must_use = "deny"
 unfulfilled_lint_expectations = "deny"
 unused_lifetimes = "deny"
 unused_qualifications = "deny"
+raw_borrows_via_references = "deny"
+let_underscore_drop_guard = "deny"
+dead_code_pub_in_binary = "deny"
 
 [workspace.lints.rustdoc]
 broken_intra_doc_links = "deny"
@@ -219,6 +222,8 @@ private_intra_doc_links = "deny"
 invalid_html_tags = "deny"
 bare_urls = "deny"
 invalid_codeblock_attributes = "deny"
+invalid_markdown_table = "deny"
+unused_footnote_definition = "deny"
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
@@ -247,6 +252,7 @@ cognitive_complexity = "deny"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+trim-paths = "object"
 
 # Host-only CUDA tests: `-O2` release optimization and release assertions (`debug-assertions = false`),
 # so the suite takes the same `cfg!(debug_assertions)` branches while avoiding `-O3` and thin-LTO

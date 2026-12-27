@@ -23,9 +23,7 @@ pub(super) fn identity_tables(
 
 pub(super) fn identity_table(device: &CudaDevice, capacity: usize) -> Result<Allocation<i32>> {
     let blocks = capacity.div_ceil(KV_BLOCK_TOKENS);
-    let values: Vec<i32> = (0..blocks)
-        .map(|block| i32::try_from(block).unwrap_or(i32::MAX))
-        .collect();
+    let values: Vec<i32> = Vec::from_fn(blocks, |block| i32::try_from(block).unwrap_or(i32::MAX));
     if values.is_empty() {
         return Err(infer_core::Error::invalid("a block table needs capacity"));
     }

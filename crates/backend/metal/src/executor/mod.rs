@@ -30,7 +30,7 @@ use infer_executor::{Checkpoint, Executor, StepTicket};
 use infer_ir::{DeviceTimingConfig, KvCacheEncoding};
 use infer_kernel_api::abi::StorageEncoding;
 use infer_models::{PleHostTable, WeightLoadPlan};
-use infer_spi::ImportedModel;
+use infer_spi::{BackendDescription, ImportedModel};
 use metal::Buffer;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -188,6 +188,7 @@ pub struct MetalStepBackend {
 }
 pub struct MetalBackend {
     executor: Executor<MetalDevice, MetalStepBackend>,
+    description: BackendDescription,
 }
 fn bytes(n: usize) -> Result<u64> {
     (n as u64)

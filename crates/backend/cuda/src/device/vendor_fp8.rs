@@ -252,11 +252,7 @@ fn error(message: impl Into<String>) -> Error {
     device_error(message.into())
 }
 fn status(code: i32, operation: &str) -> Result<()> {
-    if code == SUCCESS {
-        Ok(())
-    } else {
-        Err(error(format!("cuBLASLt {operation} status {code}")))
-    }
+    (code == SUCCESS).ok_or_else(|| error(format!("cuBLASLt {operation} status {code}")))
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Shape {

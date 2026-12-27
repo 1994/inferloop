@@ -47,10 +47,10 @@ impl MetalBackend {
             .arena
             .sequence(source)
             .ok_or_else(|| Error::invalid("fork source missing"))?;
-        if original.tokens.len() > capacity {
+        if original.record.tokens.len() > capacity {
             return Err(Error::invalid("fork capacity shorter than source"));
         }
-        let readout = original.readout;
+        let readout = original.record.readout;
         let required = self.executor.arena.state_bytes(capacity, readout)?;
         if self.free_state_bytes()?.is_some_and(|free| required > free) {
             return Err(Error::new(

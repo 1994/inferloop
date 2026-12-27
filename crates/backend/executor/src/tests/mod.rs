@@ -1,4 +1,5 @@
 mod completion;
+mod record;
 mod speculation;
 use super::*;
 use crate::checkpoint::validate_saved_sequence;
@@ -262,7 +263,7 @@ fn empty_allocates_every_private_region_and_reset_keeps_its_shape() -> Result<()
         arena.update_table(&device, StateId::ONE)?;
         arena.reset(&device, StateId::ONE)?;
         let sequence = &arena.sequences()[&StateId::ONE];
-        assert_eq!(sequence.tokens.len(), 0);
+        assert_eq!(sequence.record.tokens.len(), 0);
         assert_eq!(sequence.blocks.len(), 0);
         assert!(sequence.table_mirror.iter().all(|entry| *entry == u32::MAX));
         arena.release_sequence(StateId::ONE)?;
@@ -296,6 +297,7 @@ fn fork_copies_private_state_and_shares_page_leases() -> Result<()> {
     arena
         .sequence_mut(StateId::ONE)
         .ok_or_else(|| Error::invalid("source"))?
+        .record
         .tokens = vec![1, 2];
     let lease = arena.allocate_kv_blocks(1)?;
     arena
@@ -307,7 +309,7 @@ fn fork_copies_private_state_and_shares_page_leases() -> Result<()> {
     arena.fork_sequence(&device, StateId::ONE, target, 8)?;
     let source = &arena.sequences()[&StateId::ONE];
     let child = &arena.sequences()[&target];
-    assert_eq!(child.tokens, source.tokens);
+    assert_eq!(child.record.tokens, source.record.tokens);
     assert_eq!(child.blocks, source.blocks);
     assert_eq!(arena.kv_references(lease[0])?, 2);
     while arena.transfers_pending(&device)? {}
@@ -319,7 +321,7 @@ fn fork_from_pending_full_prefix_copies_the_last_hidden_row() -> Result<()> {
     let device = HostDevice::default();
     let mut arena = arena()?;
     let mut source = arena.empty(&device, 8, OutputReadout::Logits)?;
-    source.tokens = vec![1, 2];
+    source.record.tokens = vec![1, 2];
     let cached_hidden = device.allocate(8 * 2 * 4)?;
     write_f32(
         &device,
@@ -379,7 +381,7 @@ fn cache_boundary_publish_and_reuse_restore_private_state() -> Result<()> {
     let source = arena
         .sequence_mut(StateId::ONE)
         .ok_or_else(|| Error::invalid("source"))?;
-    source.tokens = vec![1, 2];
+    source.record.tokens = vec![1, 2];
     source.blocks = lease;
     let tensor = source
         .tensors
@@ -462,7 +464,7 @@ fn grow_pages_emits_cow_copies_and_rollback_restores_the_table() -> Result<()> {
     let sequence = arena
         .sequence_mut(StateId::ONE)
         .ok_or_else(|| Error::invalid("source"))?;
-    sequence.tokens = vec![1];
+    sequence.record.tokens = vec![1];
     sequence.blocks = lease.clone();
     arena.update_table(&device, StateId::ONE)?;
     let second = StateId::new(2)?;
@@ -528,7 +530,7 @@ fn greedy_readout_uses_finite_token_and_falls_back_to_logits() -> Result<()> {
     let sequence = arena
         .sequence_mut(StateId::ONE)
         .ok_or_else(|| Error::invalid("sequence"))?;
-    sequence.tokens = vec![1, 2];
+    sequence.record.tokens = vec![1, 2];
     let logits = sequence.logits.clone();
     write_f32(&device, &logits, &[5.0, 6.0, 7.0])?;
     let greedy = device.allocate((GREEDY_WORDS * 4 * 2) as u64)?;
@@ -578,7 +580,7 @@ fn probes_keep_fifo_eviction_order_and_hidden_layout() -> Result<()> {
     let sequence = arena
         .sequence_mut(StateId::ONE)
         .ok_or_else(|| Error::invalid("sequence"))?;
-    sequence.tokens = vec![1, 2];
+    sequence.record.tokens = vec![1, 2];
     let probes = sequence
         .probes
         .clone()
@@ -661,7 +663,7 @@ fn readout_modes_preserve_shapes_and_recycle_buffers() -> Result<()> {
             let sequence = arena
                 .sequence_mut(id)
                 .ok_or_else(|| Error::invalid("sequence"))?;
-            sequence.tokens = vec![1, 2, 3];
+            sequence.record.tokens = vec![1, 2, 3];
             let hidden = sequence.hidden.clone();
             let hidden_len = usize::try_from(hidden.byte_len() / 4)
                 .map_err(|_| Error::invalid("hidden size"))?;
@@ -776,6 +778,7 @@ fn flight_commits_and_completes_one_ticket_with_cleanup() -> Result<()> {
         arena
             .sequence(StateId::ONE)
             .ok_or_else(|| Error::invalid("sequence"))?
+            .record
             .tokens,
         [1, 2]
     );
@@ -933,7 +936,7 @@ fn checkpoint_capture_and_restore_round_trip_state_and_kv() -> Result<()> {
     let sequence = arena
         .sequence_mut(StateId::ONE)
         .ok_or_else(|| Error::invalid("sequence"))?;
-    sequence.tokens = vec![1, 2];
+    sequence.record.tokens = vec![1, 2];
     let lease = arena.allocate_kv_blocks(1)?;
     let sequence = arena
         .sequence_mut(StateId::ONE)
@@ -995,7 +998,7 @@ fn checkpoint_capture_and_restore_round_trip_state_and_kv() -> Result<()> {
         4,
         &mut shared,
     )?;
-    assert_eq!(restored.tokens, [1, 2]);
+    assert_eq!(restored.record.tokens, [1, 2]);
     assert_eq!(restored.blocks.len(), 1);
     let restored_tensor = restored.tensors[&TensorId::ONE].clone();
     let mut values = [0.0_f32; 4];

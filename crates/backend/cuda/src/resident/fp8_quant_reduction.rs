@@ -6,6 +6,8 @@ pub use crate::kernel_source::tile::projection::fp8_quant_reduction as kernels;
 use infer_cuda_kernels::contract::Fp8QuantKind;
 #[cfg(test)]
 use std::cell::Cell;
+#[cfg(test)]
+use std::mem::DropGuard;
 const SERIAL_COLUMNS: usize = 4096;
 const CONVERSION_COLUMNS: usize = 512;
 
@@ -29,7 +31,7 @@ pub(super) fn kind(columns: usize, maximum_ready: bool) -> Fp8QuantKind {
     }
     #[cfg(test)]
     if !maximum_ready {
-        CAPTURES.with(|value| value.set(value.get() + 1));
+        CAPTURES.update(|value| value + 1);
     }
     Fp8QuantKind::Parallel {
         conversion_columns: CONVERSION_COLUMNS,
@@ -47,20 +49,14 @@ std::thread_local! {
 }
 #[cfg(test)]
 fn enabled() -> bool {
-    ENABLED.with(Cell::get)
+    ENABLED.get()
 }
 #[cfg(test)]
 pub fn captures() -> usize {
-    CAPTURES.with(Cell::get)
+    CAPTURES.get()
 }
 #[cfg(test)]
 pub fn with_parallel_conversion<T>(enabled: bool, run: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            ENABLED.with(|value| value.set(self.0));
-        }
-    }
-    let _restore = Restore(ENABLED.with(|value| value.replace(enabled)));
+    let _restore = DropGuard::new(ENABLED.replace(enabled), |prev| ENABLED.set(prev));
     run()
 }

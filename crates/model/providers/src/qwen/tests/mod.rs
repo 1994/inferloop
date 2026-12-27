@@ -86,6 +86,7 @@ use super::*;
 use infer_ir::StateKind;
 use infer_spi::media::vision::slots;
 use infer_spi::media::{placeholders, require_encoder};
+use std::assert_matches;
 #[test]
 fn imports_pinned_qwen38_hybrid_architecture() {
     let imported = QwenProvider
@@ -179,17 +180,14 @@ fn moe_hybrid_import_preserves_routing_and_dense_layer_policy() -> Result<()> {
     assert_eq!((*experts, *active), (4, 2));
     assert_eq!(*shared_intermediate, Some(16));
     assert_eq!(dense_layers, &[0]);
-    assert!(matches!(
-        imported.model.mixers[0],
-        Mixer::LinearAttention { .. }
-    ));
-    assert!(matches!(
+    assert_matches!(imported.model.mixers[0], Mixer::LinearAttention { .. });
+    assert_matches!(
         imported.model.mixers[1],
         Mixer::Attention {
             output_gate: true,
             ..
         }
-    ));
+    );
     config["num_experts_per_tok"] = 5.into();
     assert!(
         QwenProvider

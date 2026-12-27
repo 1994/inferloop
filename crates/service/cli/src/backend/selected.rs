@@ -13,12 +13,12 @@ use infer_backend_cuda::{
 use infer_backend_metal::{MetalBackend, MetalKernels, MetalTicket};
 use infer_core::{Error, Result, StateId};
 use infer_ir::{
-    DeviceCapabilities, DeviceTimingSample, ExecutionProgram, ExecutionStats, ExecutionTask,
-    ExecutionTiming, KvCacheInspection, LayerProbe, ModelIr, OpTrace, PageGrowth, StepPlan,
-    TaskOutput,
+    DeviceTimingSample, ExecutionProgram, ExecutionStats, ExecutionTask, ExecutionTiming,
+    KvCacheInspection, LayerProbe, ModelIr, OpTrace, PageGrowth, Pipeline, Stage, StepPlan,
+    TaskOutput, TokenBuffer,
 };
 use infer_kernel_api::KernelRegistry;
-use infer_spi::{BackendProvider, StateReservation};
+use infer_spi::{BackendDescription, BackendProvider, StateReservation};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -117,11 +117,11 @@ impl SelectedBackend {
         match self {
             #[cfg(metal_backend)]
             Self::Metal(b) => {
-                serde_json::json!({"kind":"metal-dataflow","device":b.device_name(),"state":b.inspect(),"capabilities":b.capabilities(),"kernel_matrix":b.kernel_matrix(),"weight_load":b.load_plan()})
+                serde_json::json!({"kind":"metal-dataflow","device":b.device_name(),"state":b.inspect(),"capabilities":b.description().capabilities,"kernel_matrix":b.description().kernel_matrix,"weight_load":b.load_plan()})
             }
             #[cfg(cuda_backend)]
             Self::Cuda(b) => {
-                serde_json::json!({"kind":"cuda-resident", "execution":"synchronous", "capabilities":b.capabilities(), "kernel_matrix":b.kernel_matrix(), "state_pool":b.pool_inspection(), "profile":b.execution_profile()})
+                serde_json::json!({"kind":"cuda-resident", "execution":"synchronous", "capabilities":b.description().capabilities, "kernel_matrix":b.description().kernel_matrix, "state_pool":b.pool_inspection(), "profile":b.execution_profile()})
             }
         }
     }
@@ -168,13 +168,8 @@ impl SelectedBackend {
             #[cfg(metal_backend)]
             Self::Metal(b) => b.enable_layer_probes(bytes),
             #[cfg(cuda_backend)]
-            Self::Cuda(_) => {
-                if bytes == 0 {
-                    Ok(())
-                } else {
-                    Err(Error::unsupported("CUDA layer probes are not installed"))
-                }
-            }
+            Self::Cuda(_) => (bytes == 0)
+                .ok_or_else(|| Error::unsupported("CUDA layer probes are not installed")),
         }
     }
     pub fn profile(&self) -> serde_json::Value {
@@ -231,14 +226,11 @@ impl infer_diagnose::AgentBackend for SelectedBackend {
 }
 impl BackendProvider for SelectedBackend {
     type Ticket = SelectedTicket;
-    fn control_ready(&self) -> bool {
-        forward!(self, control_ready)
+    fn description(&self) -> &BackendDescription {
+        forward!(self, description)
     }
     fn maintenance(&mut self) -> Result<()> {
         forward!(self, maintenance)
-    }
-    fn state_recipe(&self) -> Option<&infer_ir::StateRecipe> {
-        forward!(self, state_recipe)
     }
     fn begin_resource(
         &mut self,
@@ -253,18 +245,6 @@ impl BackendProvider for SelectedBackend {
         forward!(self, recycle_batch, outputs)
     }
 
-    fn identity(&self) -> &str {
-        forward!(self, identity)
-    }
-    fn weight_backed_dataflow(&self) -> bool {
-        forward!(self, weight_backed_dataflow)
-    }
-    fn supports_multimodal(&self) -> bool {
-        forward!(self, supports_multimodal)
-    }
-    fn image_preprocessing(&self) -> Option<Arc<dyn infer_spi::ImagePreprocessing>> {
-        forward!(self, image_preprocessing)
-    }
     fn execution_profile(&self) -> Option<infer_ir::ExecutionProfileInspection> {
         match self {
             #[cfg(cuda_backend)]
@@ -272,18 +252,6 @@ impl BackendProvider for SelectedBackend {
             #[cfg(metal_backend)]
             Self::Metal(b) => b.execution_profile(),
         }
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        forward!(self, capabilities)
-    }
-    fn device_identity(&self) -> Option<infer_ir::DeviceIdentity> {
-        forward!(self, device_identity)
-    }
-    fn kernel_matrix(&self) -> Option<infer_ir::HardwareKernelMatrix> {
-        forward!(self, kernel_matrix)
-    }
-    fn formats(&self) -> infer_ir::BackendFormats {
-        forward!(self, formats)
     }
     /// Wrappers must forward every defaulted trait method: the trait's default silently
     /// reports the conservative answer, which once disabled speculative decode unnoticed.
@@ -305,19 +273,11 @@ impl BackendProvider for SelectedBackend {
         forward!(self, set_waker, wake);
     }
 
-    /// Delegated explicitly: the trait default reports no speculation, which would silently
-    /// disable the engine's speculative path even when the wrapped backend supports it.
-    fn speculation_capability(&self) -> infer_ir::SpeculationCapability {
-        forward!(self, speculation_capability)
-    }
     fn prepare_state_reservation(&mut self, request: StateReservation<'_>) -> Result<()> {
         forward!(self, prepare_state_reservation, request)
     }
     fn state_reservation_bytes(&self, request: StateReservation<'_>) -> Result<Option<u64>> {
         forward!(self, state_reservation_bytes, request)
-    }
-    fn state_budget_bytes(&self) -> Result<Option<u64>> {
-        forward!(self, state_budget_bytes)
     }
     fn state_capacity_bytes(&self) -> Result<Option<u64>> {
         forward!(self, state_capacity_bytes)
@@ -334,39 +294,13 @@ impl BackendProvider for SelectedBackend {
     fn state_page_growth(&self, s: StateId) -> Result<Option<PageGrowth>> {
         forward!(self, state_page_growth, s)
     }
-    fn reusable_prefix(&self, t: &[u32], m: usize) -> usize {
-        forward!(self, reusable_prefix, t, m)
-    }
-    fn reusable_prefix_for(&self, state: StateId, tokens: &[u32], maximum: usize) -> usize {
-        forward!(self, reusable_prefix_for, state, tokens, maximum)
-    }
-    fn reusable_prefix_shared(
-        &self,
-        state: StateId,
-        tokens: infer_ir::TokenBuffer,
-        maximum: usize,
-    ) -> usize {
-        forward!(self, reusable_prefix_shared, state, tokens, maximum)
-    }
-    fn reuse_prefix_shared(
+    fn reuse_prefix(
         &mut self,
         state: StateId,
-        tokens: infer_ir::TokenBuffer,
+        tokens: &TokenBuffer,
         maximum: usize,
     ) -> Result<usize> {
-        forward!(self, reuse_prefix_shared, state, tokens, maximum)
-    }
-    fn reuse_prefix(&mut self, s: StateId, t: &[u32], m: usize) -> Result<usize> {
-        forward!(self, reuse_prefix, s, t, m)
-    }
-    fn supports_recompute_preemption(&self) -> bool {
-        forward!(self, supports_recompute_preemption)
-    }
-    fn snapshots_inside_chunk(&self) -> bool {
-        forward!(self, snapshots_inside_chunk)
-    }
-    fn feature(&self, feature: infer_spi::BackendFeature) -> infer_spi::FeatureSupport {
-        forward!(self, feature, feature)
+        forward!(self, reuse_prefix, state, tokens, maximum)
     }
     fn completion_timing(&self, t: &SelectedTicket) -> Option<ExecutionTiming> {
         forward_ticket!(self, t, completion_timing)
@@ -374,14 +308,14 @@ impl BackendProvider for SelectedBackend {
     fn device_timing(&self, t: &SelectedTicket) -> Option<DeviceTimingSample> {
         forward_ticket!(self, t, device_timing)
     }
-    fn device_timing_variants(&self) -> Vec<String> {
-        forward!(self, device_timing_variants)
-    }
-    fn supports_control_checkpoint(&self) -> bool {
-        forward!(self, supports_control_checkpoint)
-    }
     fn execution_graph(&self, model: &ModelIr) -> Result<infer_ir::DataflowGraph> {
         forward!(self, execution_graph, model)
+    }
+    fn stage_graph(&self, stage: &Stage) -> Result<infer_ir::DataflowGraph> {
+        forward!(self, stage_graph, stage)
+    }
+    fn bind_pipeline(&mut self, pipeline: &Pipeline, programs: &[ExecutionProgram]) -> Result<()> {
+        forward!(self, bind_pipeline, pipeline, programs)
     }
     fn validate_program(&self, m: &ModelIr, p: &ExecutionProgram) -> Result<()> {
         forward!(self, validate_program, m, p)

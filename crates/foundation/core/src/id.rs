@@ -62,16 +62,12 @@ ids!(
 /// # Errors
 /// Rejects owner identity exhaustion without wrapping the shared counter.
 pub fn new_owner_id() -> Result<OwnerId> {
-    let mut owner = NEXT_OWNER.load(Ordering::Relaxed);
-    loop {
-        let next = owner
-            .checked_add(1)
-            .ok_or_else(|| Error::invariant("owner identities exhausted"))?;
-        match NEXT_OWNER.compare_exchange_weak(owner, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return OwnerId::new(owner),
-            Err(current) => owner = current,
-        }
-    }
+    let owner = NEXT_OWNER
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |owner| {
+            owner.checked_add(1)
+        })
+        .map_err(|_| Error::invariant("owner identities exhausted"))?;
+    OwnerId::new(owner)
 }
 
 /// Allocate IDs within an explicit namespace. Serialize the counter in checkpoints.

@@ -1,16 +1,20 @@
 //! Capture responsibilities.
 use super::{Engine, ReplayAction, RuntimeSnapshot};
 use infer_core::{Error, ErrorCode, Result};
-use infer_spi::{BackendProvider, SchedulingPolicy, WorkloadProvider};
+use infer_spi::{BackendFeature, BackendProvider, SchedulingPolicy, WorkloadProvider};
 
 impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
     pub(crate) fn snapshot_for_diagnostic(&self) -> RuntimeSnapshot {
         RuntimeSnapshot {
             fault: self.fault.clone(),
-            backend_identity: self.backend.identity().into(),
+            backend_identity: self.backend.description().identity.clone(),
             policy_identity: self.policy.identity().into(),
             workload_identity: self.workloads.identity().into(),
-            checkpoint_supported: self.backend.supports_control_checkpoint(),
+            checkpoint_supported: self
+                .backend
+                .description()
+                .features
+                .implements(BackendFeature::ControlCheckpoint),
             model: self.model.clone(),
             program: self.program.clone(),
             config: self.config.clone(),
@@ -70,7 +74,12 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
                 "checkpoint requires a quiescent submission boundary",
             ));
         }
-        if !self.backend.supports_control_checkpoint() {
+        if !self
+            .backend
+            .description()
+            .features
+            .implements(BackendFeature::ControlCheckpoint)
+        {
             return Err(Error::unsupported(
                 "backend cannot reconstruct execution state from a control checkpoint",
             ));

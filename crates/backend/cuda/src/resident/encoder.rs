@@ -19,6 +19,7 @@ use infer_cuda_kernels::contract::{
     EncoderBlockThreads, EncoderNormVariant, EncoderPoolMode, EncoderQkvBuffers,
     EncoderQkvNormRope, EncoderQkvVariant, EncoderVisionRopeWarps, Kernels,
 };
+use infer_executor::SequenceRecord;
 use infer_ir::{
     BackboneKind, ExecutionTask, FeedForward, MediaPixels, Mixer, Modality, ModelIr, ModelOutput,
     OutputReadout, PleEncoder, Pooling, TaskOutput, Topology,
@@ -113,13 +114,6 @@ pub struct EncoderWeights {
     embedding_proj: Allocation<bf16>,
     vision: Option<EncoderVisionWeights>,
     tuning: EncoderTextTuning,
-}
-
-/// Lightweight host-side state for one encoder request slot.
-pub struct EncoderState {
-    pub capacity: usize,
-    pub readout: OutputReadout,
-    pub history: Vec<u32>,
 }
 
 impl EncoderWeights {
@@ -661,7 +655,7 @@ impl EncoderRunner {
     pub async fn run_batch(
         &mut self,
         tasks: &[ExecutionTask],
-        states: &mut BTreeMap<StateId, EncoderState>,
+        states: &mut BTreeMap<StateId, SequenceRecord>,
     ) -> Result<Vec<TaskOutput>> {
         let packed = pack_tasks(tasks, states)?;
         let total_tokens = packed.tokens.len();
@@ -1190,7 +1184,7 @@ fn run_ple_subblock(
 
 fn pack_tasks(
     tasks: &[ExecutionTask],
-    states: &mut BTreeMap<StateId, EncoderState>,
+    states: &mut BTreeMap<StateId, SequenceRecord>,
 ) -> Result<PackedBatch> {
     if tasks.is_empty() {
         return Err(Error::invalid("empty encoder batch"));
@@ -1209,7 +1203,7 @@ fn pack_tasks(
         let state = states
             .get_mut(&task.state)
             .ok_or_else(|| Error::invalid("unknown CUDA encoder state"))?;
-        if !state.history.is_empty() {
+        if !state.tokens.is_empty() {
             return Err(Error::invalid(
                 "bidirectional encoder sequence must run atomically in one step",
             ));
@@ -1221,7 +1215,7 @@ fn pack_tasks(
         if pooling_mode(task.tokens.readout()) != first_pool {
             uniform_pooling = None;
         }
-        state.history.extend_from_slice(seq_tokens);
+        state.tokens.extend_from_slice(seq_tokens);
         tokens.extend_from_slice(seq_tokens);
         let len_u32 =
             u32::try_from(seq_tokens.len()).map_err(|_| Error::invalid("sequence too long"))?;

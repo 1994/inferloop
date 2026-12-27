@@ -52,7 +52,7 @@ impl RuntimeHandle {
         let request_ids = Arc::new(AtomicU64::new(engine.request_id_high_watermark()));
         let preparer = engine.request_preparer()?;
         let cpu = CpuPool::new(config.clone())?;
-        if let Some(capability) = engine.backend().image_preprocessing() {
+        if let Some(capability) = &engine.backend().description().image_preprocessing {
             capability.set_host_executor(Arc::new(cpu.clone()))?;
         }
         let delivery = CpuPool::named(

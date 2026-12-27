@@ -1,6 +1,7 @@
 use infer_core::{RequestId, Result, StepId};
 use infer_ir::ExecutionRole;
 use infer_scheduler::{BlockedOn, QueueRequest, QueueState, RequestQueue};
+use std::assert_matches;
 
 fn item(id: u64, phase: ExecutionRole) -> Result<QueueRequest> {
     Ok(QueueRequest {
@@ -102,13 +103,13 @@ fn resource_ack_wakes_only_its_owner_and_duplicate_ack_is_rejected() -> Result<(
     queue.block(RequestId::new(2)?, BlockedOn::Preparation, 7)?;
     queue.unblock(RequestId::ONE)?;
     assert_eq!(queue.state(RequestId::ONE), Some(QueueState::Ready));
-    assert!(matches!(
+    assert_matches!(
         queue.state(RequestId::new(2)?),
         Some(QueueState::Blocked {
             reason: BlockedOn::Preparation,
             ..
         })
-    ));
+    );
     assert!(queue.unblock(RequestId::ONE).is_err());
     queue.check_invariants()?;
     queue.cancel(RequestId::new(2)?)?;

@@ -69,7 +69,10 @@ pub(in crate::resident) fn record(
     if DISABLED.get() {
         return Ok(false);
     }
-    if node.op != TensorOp::Embedding || node.outputs.len() != 1 {
+    let Some(&[output_id]) = node.outputs.as_array() else {
+        return Ok(false);
+    };
+    if node.op != TensorOp::Embedding {
         return Ok(false);
     }
     let Some(fusion) = &builder.weights.fusion else {
@@ -83,8 +86,8 @@ pub(in crate::resident) fn record(
     if !legacy_rows_path(rows, shape, fusion.tiling) {
         return Ok(false);
     }
-    let slot = arena.slot(node.outputs[0]).map_err(error)?;
-    if arena.get(node.outputs[0]).map_err(error)?.len() != rows * workspace.hidden {
+    let slot = arena.slot(output_id).map_err(error)?;
+    if arena.get(output_id).map_err(error)?.len() != rows * workspace.hidden {
         return Ok(false);
     }
     if metadata.len() < rows || builder.lane_fusion.len() < rows {
@@ -149,7 +152,7 @@ pub(in crate::resident) fn record(
         )
         .map_err(error)?;
     #[cfg(test)]
-    CAPTURES.set(CAPTURES.get() + 1);
+    CAPTURES.update(|n| n + 1);
     Ok(true)
 }
 
@@ -270,7 +273,7 @@ fn record_wide(
     )?;
     vendor.clear_narrow_cache();
     #[cfg(test)]
-    CAPTURES.set(CAPTURES.get() + 1);
+    CAPTURES.update(|n| n + 1);
     if recorded {
         Ok(true)
     } else {

@@ -129,11 +129,8 @@ impl<'a> Transfers<'a> {
             return Ok(());
         }
         if dst.buffer.address() == src.buffer.address() {
-            return if dst.capacity == src.capacity {
-                Ok(())
-            } else {
-                Err(Error::invalid("aliased head copy layout"))
-            };
+            return (dst.capacity == src.capacity)
+                .ok_or_else(|| Error::invalid("aliased head copy layout"));
         }
         if rows == src.capacity && dst.capacity == src.capacity {
             return self.copy(dst.buffer, src.buffer);
@@ -299,13 +296,8 @@ fn overlaps((left, left_bytes): (u64, usize), (right, right_bytes): (u64, usize)
 }
 
 pub(super) fn status(status: CUresult) -> Result<()> {
-    if status == cudaError_enum_CUDA_SUCCESS {
-        Ok(())
-    } else {
-        Err(backend_error(format!(
-            "device copy: CUDA driver status {status}"
-        )))
-    }
+    (status == cudaError_enum_CUDA_SUCCESS)
+        .ok_or_else(|| backend_error(format!("device copy: CUDA driver status {status}")))
 }
 
 /// Run `work` as one batch on `stream` and retain the owners it gave until the stream passes it.

@@ -215,14 +215,10 @@ impl GgufArchitecture for Qwen35Gguf {
             field,
         } = layers.block(name)?;
         let layer = match draft {
-            Some(draft) => {
-                if let Some((head, transform)) = nextn_field(field) {
-                    return Some(
-                        MappedTensor::named(format!("{MTP}{head}")).transformed(transform),
-                    );
-                }
-                format!("{MTP}layers.{draft}.")
+            Some(_) if let Some((head, transform)) = nextn_field(field) => {
+                return Some(MappedTensor::named(format!("{MTP}{head}")).transformed(transform));
             }
+            Some(draft) => format!("{MTP}layers.{draft}."),
             None => format!("{BACKBONE}layers.{index}."),
         };
         if let Some(common) = common_block_field(field) {

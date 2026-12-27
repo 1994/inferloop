@@ -117,7 +117,7 @@ mod gpu {
         OutputReadout, PlannedWork, Sampling, StepPlan, TaskOutput, TokenBuffer,
     };
     use infer_model_providers::default_registry;
-    use infer_spi::{BackendProvider, StateReservation, media::MediaLimits};
+    use infer_spi::{BackendFeature, BackendProvider, StateReservation, media::MediaLimits};
     use std::env::var;
     use std::slice::from_ref;
     use std::sync::Arc;
@@ -336,7 +336,12 @@ mod gpu {
     #[ignore = "cuda-model: requires CUDA device and INFER_TEST_MODEL"]
     fn cuda_backend_checkpoint_round_trip_matches_decode_bit_for_bit() -> Result<()> {
         let mut backend = backend()?;
-        assert!(backend.supports_control_checkpoint());
+        assert!(
+            backend
+                .description()
+                .features
+                .implements(BackendFeature::ControlCheckpoint)
+        );
         let empty = backend
             .capture_execution_state()?
             .ok_or_else(|| Error::invariant("empty checkpoint payload missing"))?;

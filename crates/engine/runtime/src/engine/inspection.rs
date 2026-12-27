@@ -73,7 +73,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
     }
     pub fn inspect(&self) -> RuntimeInspection {
         RuntimeInspection {
-            state_recipe: self.backend.state_recipe().cloned(),
+            state_recipe: self.backend.description().state_recipe.clone(),
             ready: self.fault.is_none(),
             fault: self.fault.clone(),
             resource_release_pending: !self.resources_pending.is_empty()
@@ -88,9 +88,9 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             resource_waiters: self.resources_pending.len(),
             output_waiters: self.output_owners.len(),
             output_batches: self.output_pending.len(),
-            backend_kind: self.backend.capabilities().backend_kind(),
-            weight_backed_dataflow: self.backend.weight_backed_dataflow(),
-            backend: self.backend.identity().into(),
+            backend_kind: self.backend.description().capabilities.backend_kind(),
+            weight_backed_dataflow: self.backend.description().weight_backed_dataflow,
+            backend: self.backend.description().identity.clone(),
             model: self.model.id,
             model_name: self
                 .config
@@ -120,7 +120,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             preemptions: self.host.requests.values().map(|r| r.preemptions).sum(),
             kv_cache: self.backend.kv_cache(),
             execution_profile: self.backend.execution_profile(),
-            device: self.backend.device_identity(),
+            device: self.backend.description().device.clone(),
             scheduler: self.config.scheduler.clone(),
             lengths: self.limits,
             queues: self.host.queues.inspect(),

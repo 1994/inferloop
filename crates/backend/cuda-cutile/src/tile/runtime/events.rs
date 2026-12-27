@@ -28,13 +28,8 @@ impl SyncEvent {
     pub fn record(&self, device: &Device) -> Result<()> {
         // SAFETY: `self.0` and `device.stream()` are live driver handles on the same device.
         let status = unsafe { cuEventRecord(self.0.cu_event(), device.stream().cu_stream()) };
-        if status == cudaError_enum_CUDA_SUCCESS {
-            Ok(())
-        } else {
-            Err(backend_error(format!(
-                "sync event record CUDA status {status}"
-            )))
-        }
+        (status == cudaError_enum_CUDA_SUCCESS)
+            .ok_or_else(|| backend_error(format!("sync event record CUDA status {status}")))
     }
 }
 
@@ -75,11 +70,8 @@ impl Foreign for RecordEvent {
                 CUevent_record_flags_enum_CU_EVENT_RECORD_EXTERNAL,
             )
         };
-        if status == cudaError_enum_CUDA_SUCCESS {
-            Ok(())
-        } else {
-            Err(backend_error(format!("event record CUDA status {status}")))
-        }
+        (status == cudaError_enum_CUDA_SUCCESS)
+            .ok_or_else(|| backend_error(format!("event record CUDA status {status}")))
     }
 }
 
@@ -123,13 +115,8 @@ impl Device {
     pub fn wait_event(&self, event: &SyncEvent) -> Result<()> {
         // SAFETY: `self.stream()` and `event.0` are live driver handles on the same device.
         let status = unsafe { cuStreamWaitEvent(self.stream().cu_stream(), event.0.cu_event(), 0) };
-        if status == cudaError_enum_CUDA_SUCCESS {
-            Ok(())
-        } else {
-            Err(backend_error(format!(
-                "stream wait event CUDA status {status}"
-            )))
-        }
+        (status == cudaError_enum_CUDA_SUCCESS)
+            .ok_or_else(|| backend_error(format!("stream wait event CUDA status {status}")))
     }
 
     /// The stream itself, for vendor-library calls the host still makes on it. Transitional,

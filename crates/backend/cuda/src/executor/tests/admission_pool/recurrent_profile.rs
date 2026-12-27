@@ -139,7 +139,7 @@ fn sequence(
     check_storage(backend, state, profile);
     if restore {
         assert_eq!(
-            backend.reuse_prefix_shared(state, &prompt, prompt.len() - 1)?,
+            backend.reuse_prefix(state, &prompt, prompt.len() - 1)?,
             boundary
         );
     } else {

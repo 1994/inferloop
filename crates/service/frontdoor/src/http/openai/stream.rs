@@ -19,7 +19,6 @@ use infer_runtime::EngineOutput;
 use serde::Serialize;
 use std::{
     collections::VecDeque,
-    convert::Infallible,
     sync::Arc,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
@@ -474,7 +473,7 @@ pub(super) async fn stream(
         |mut stream| async move {
             loop {
                 if let Some(data) = stream.queue.pop_front() {
-                    return Some((Ok::<_, Infallible>(Event::default().data(data)), stream));
+                    return Some((Ok::<_, !>(Event::default().data(data)), stream));
                 }
                 if stream.phase == Phase::Done {
                     return None;

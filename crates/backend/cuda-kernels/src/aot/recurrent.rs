@@ -265,14 +265,10 @@ fn conv_forward_grid(lanes: usize, channels: usize) -> Result<(u32, u32, u32)> {
 
 /// Check that the chunk kernels can read and write every operand in whole words.
 fn chunk_aligned(addresses: [u64; CHUNK_OPERANDS]) -> Result<()> {
-    if addresses
+    addresses
         .iter()
         .all(|address| address.is_multiple_of(CHUNK_LOAD_ALIGN))
-    {
-        Ok(())
-    } else {
-        Err(Error::invalid("chunked recurrent operands are misaligned"))
-    }
+        .ok_or_else(|| Error::invalid("chunked recurrent operands are misaligned"))
 }
 
 impl FatbinRecurrent {

@@ -17,13 +17,7 @@ pub fn fresh_id(label: &str) -> Result<String> {
 }
 
 pub fn check(condition: bool, expectation: &str) -> Result<()> {
-    if condition {
-        Ok(())
-    } else {
-        Err(Error::invariant(format!(
-            "conformance: expected {expectation}"
-        )))
-    }
+    condition.ok_or_else(|| Error::invariant(format!("conformance: expected {expectation}")))
 }
 
 pub fn assert_code<T>(result: Result<T>, code: ErrorCode, case: &str) -> Result<()> {

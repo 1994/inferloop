@@ -1,4 +1,5 @@
 use super::*;
+use std::assert_matches;
 use std::thread::spawn;
 
 /// Arbitrary prefix token count sent through a pooled reply cell.
@@ -18,7 +19,7 @@ fn fixed_reply_credit_survives_ticket_abandonment_until_responder_finishes() -> 
     reply
         .send(Ok(ResourceReply::Reset))
         .map_err(|_| Error::invariant("pooled receiver disappeared"))?;
-    assert!(matches!(ticket.poll()?, Some(ResourceReply::Reset)));
+    assert_matches!(ticket.poll()?, Some(ResourceReply::Reset));
     assert!(ticket.poll().is_err());
     assert!(pool.channel().is_err());
     drop(ticket);
@@ -62,10 +63,10 @@ fn acknowledgement_and_cancel_races_never_reuse_a_live_cell() -> Result<()> {
         reply
             .send(Ok(ResourceReply::ReservationBytes(Some(RESERVATION_BYTES))))
             .map_err(|_| Error::invariant("pooled receiver disappeared"))?;
-        assert!(matches!(
+        assert_matches!(
             ticket.poll()?,
             Some(ResourceReply::ReservationBytes(Some(RESERVATION_BYTES)))
-        ));
+        );
     }
     Ok(())
 }

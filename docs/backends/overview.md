@@ -19,7 +19,9 @@
 
 发布版提供 `--backend auto|cuda|metal`：`auto` 按 CUDA → Metal 选择已实现且可用的设备，无可用设备时返回 Unsupported。CUDA 需要编译时启用 `cuda` feature，并通过设备与模型能力检查。`--device N` 选择后端可见集合内的设备序号，并在启动日志、调优身份与健康检查中保持显式。
 
-`ModelIr` / `DataflowGraph` 描述共有语义，`KernelRegistration` / `ExecutionProgram` 绑定后端。编译与执行都校验能力、精度、kernel 与 program target；更换后端需要重新编译，checkpoint 不能跨后端恢复。权重格式的支持由 `BackendProvider::formats()` 声明，例如 Metal 能加载 MLX 仿射量化，CUDA 不能，CUDA 打开 MLX 包会在加载前显式拒绝。
+`ModelIr` / `DataflowGraph` 描述共有语义，`KernelRegistration` / `ExecutionProgram` 绑定后端。编译与执行都校验能力、精度、kernel 与 program target；更换后端需要重新编译，checkpoint 不能跨后端恢复。权重格式的支持由 `BackendDescription::formats` 声明，例如 Metal 能加载 MLX 仿射量化，CUDA 不能，CUDA 打开 MLX 包会在加载前显式拒绝。
+
+后端加载后不再改变的事实（身份、设备能力、格式、可选功能、显存预算等）合成一个 `BackendDescription`，加载时构造一次；随运行状态变化的才是 `BackendProvider` 的方法。描述没有默认值，新增一项事实时每个后端都必须作答。包装另一个后端的类型（线程化 owner、CLI 的后端选择）转发同一份描述，并定义全部方法，由 `tools/check/features.py` 检查。
 
 Runtime 通过静态的 `BackendProvider` 协调资源与 ticket。设备 buffer 与 handle 留在后端，公共 trace / probe / stats 留在 IR。前缀缓存的匹配、预算、LRU 与统计统一在 `PrefixCache<V, M>`，后端通过 `PrefixPolicy` 选择索引、实现 `PrefixReuse<V>` 获取 lease 或恢复设备快照，见 [KV Cache 与前缀复用](../architecture/kv-manager.md)。
 

@@ -37,7 +37,7 @@ pub fn greedy_readout<B: infer_gpu_api::DeviceBuffer>(
 ) -> bool {
     task.plain_greedy
         && task.tokens.readout() == OutputReadout::Logits
-        && sequence.readout == OutputReadout::Logits
+        && sequence.record.readout == OutputReadout::Logits
 }
 
 /// Reusable per-step output vectors and per-sequence readback spares.
@@ -108,7 +108,7 @@ impl OutputPool {
                 logits: Vec::with_capacity(if has_lm_head { vocabulary } else { 0 }),
                 hidden: match task.readout {
                     OutputReadout::Full => {
-                        Vec::from_fn(sequence.capacity, |_| vec![0.0; hidden_width])
+                        Vec::from_fn(sequence.record.capacity, |_| vec![0.0; hidden_width])
                     }
                     OutputReadout::Pooled(_) => vec![vec![0.0; hidden_width]],
                     OutputReadout::Logits | OutputReadout::None => Vec::new(),
@@ -117,7 +117,7 @@ impl OutputPool {
                 audio_pcm24k: Vec::new(),
             });
             let rows = match task.readout {
-                OutputReadout::Full => sequence.tokens.len(),
+                OutputReadout::Full => sequence.record.tokens.len(),
                 OutputReadout::Pooled(_) => 1,
                 OutputReadout::Logits | OutputReadout::None => 0,
             };

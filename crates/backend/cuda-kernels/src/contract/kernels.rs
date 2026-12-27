@@ -928,7 +928,7 @@ pub trait Projection: Send + Sync {
         Err(unsupported("Projection::last_rows"))
     }
 
-    /// Select prompt/burst last rows, widening BF16 rows into F32 outputs.
+    /// Select prompt last rows, widening BF16 rows into F32 outputs.
     /// # Errors
     /// Fails when a buffer disagrees with the plan, or the launch is rejected.
     fn last_rows_bf16(

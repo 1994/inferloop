@@ -1635,11 +1635,7 @@ fn replay_geometry(plan: &PoolDeltaPlan, replay: &ReplayBuffers<'_>) -> Result<(
         && replay.k.len() == records * plan.key_heads * GDN_VERIFY_DIM
         && replay.g.len() == values
         && replay.cursors.len() >= plan.slots * REPLAY_CURSOR_FIELDS;
-    if fits {
-        Ok(())
-    } else {
-        Err(Error::invalid("gdn replay ring geometry"))
-    }
+    fits.ok_or_else(|| Error::invalid("gdn replay ring geometry"))
 }
 
 /// Whether the hand-written GDN kernels cover `plan`.

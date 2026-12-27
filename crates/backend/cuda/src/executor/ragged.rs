@@ -268,18 +268,18 @@ impl CudaExecutor {
             || state.speculation.is_some()
             || state.draft.is_some()
             || state.holds_media()
-            || !is_compact_readout(state.readout)
+            || !is_compact_readout(state.record.readout)
             || task.tokens.readout() == OutputReadout::Full
         {
             return None;
         }
-        let start_pos = state.history.len();
+        let start_pos = state.record.tokens.len();
         let token_count = task.tokens.delta(start_pos).ok()?.len();
         if token_count == 0 || token_count > max_bucket {
             return None;
         }
         let end_pos = start_pos.checked_add(token_count)?;
-        if end_pos > state.capacity {
+        if end_pos > state.record.capacity {
             return None;
         }
         Some(RaggedItem {
@@ -307,9 +307,9 @@ impl CudaExecutor {
             return None;
         }
         let slot = state.slot.as_ref().map(|lease| lease.slot).or(state.home)?;
-        let start_pos = state.history.len();
+        let start_pos = state.record.tokens.len();
         let end_pos = start_pos.checked_add(1)?;
-        if end_pos > state.capacity {
+        if end_pos > state.record.capacity {
             return None;
         }
         Some(RaggedItem {
@@ -600,7 +600,7 @@ impl CudaExecutor {
                     .states
                     .get_mut(&task.state)
                     .ok_or_else(|| Error::invariant("validated CUDA state"))?;
-                task.tokens.commit(&mut state.history)?;
+                task.tokens.commit(&mut state.record.tokens)?;
                 if item.is_decode {
                     if let Some(lease) = &mut state.slot {
                         lease.position = new_pos;
@@ -684,7 +684,7 @@ impl CudaExecutor {
             snapshots.push(PendingSnapshot {
                 snapshot,
                 coalesce_pin: task.publish_prefix.is_some(),
-                session: state.session,
+                session: state.record.session,
             });
         }
         Ok(())

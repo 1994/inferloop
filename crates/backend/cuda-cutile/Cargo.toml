@@ -15,12 +15,10 @@ workspace = true
 default = []
 tile = ["dep:infer-core", "dep:infer-ir", "dep:cutile", "dep:cuda-core", "dep:sha2", "dep:infer-cuda-kernels", "infer-cuda-kernels/fatbin"]
 
-[dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 infer-core = { workspace = true, optional = true }
 infer-ir = { workspace = true, optional = true }
 infer-cuda-kernels = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
 cutile = { workspace = true, optional = true }
 cuda-core = { workspace = true, optional = true }

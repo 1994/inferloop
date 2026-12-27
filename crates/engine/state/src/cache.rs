@@ -273,10 +273,8 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
     where
         V: Clone,
     {
-        match self.reuse(tokens, maximum, &mut CloneReuse(compatible)) {
-            Ok(value) => value,
-            Err(never) => match never {},
-        }
+        let Ok(value) = self.reuse(tokens, maximum, &mut CloneReuse(compatible));
+        value
     }
     /// Match the longest compatible complete prefix and let the backend acquire or restore it.
     /// A failed hook does not count as a hit, touch the LRU, or remove the source snapshot.
@@ -571,21 +569,16 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
     /// Drop every entry for which `keep(tokens, value)` returns `false`, updating byte and token
     /// accounting, and return the token sequences of the removed entries.
     pub fn retain_entries(&mut self, mut keep: impl FnMut(&[u32], &V) -> bool) -> Vec<Vec<u32>> {
-        let drop_keys: Vec<(Fingerprint, u64)> = self
+        let mut removed = Vec::new();
+        for (key, entry) in self
             .entries
-            .iter()
-            .filter(|(_, entry)| !keep(&entry.tokens, &entry.value))
-            .map(|(key, entry)| (*key, entry.touched))
-            .collect();
-        let mut removed = Vec::with_capacity(drop_keys.len());
-        for (key, touched) in drop_keys {
-            self.lru.remove(PrefixId(key), touched);
-            if let Some(entry) = self.entries.remove(&key) {
-                self.bytes -= entry.bytes;
-                self.cached_tokens -= entry.tokens.len();
-                self.evictions = self.evictions.saturating_add(1);
-                removed.push(entry.tokens);
-            }
+            .extract_if(|_, entry| !keep(&entry.tokens, &entry.value))
+        {
+            self.lru.remove(PrefixId(key), entry.touched);
+            self.bytes -= entry.bytes;
+            self.cached_tokens -= entry.tokens.len();
+            self.evictions = self.evictions.saturating_add(1);
+            removed.push(entry.tokens);
         }
         if self.entries.is_empty() {
             self.minimum_tokens_hint = usize::MAX;

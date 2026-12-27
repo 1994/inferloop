@@ -6,7 +6,7 @@
 
 - **唯一注册入口（`ModelFamily`）**：按模型系列组织（如 `providers/qwen/` 统一承接 Qwen3 / Qwen3.5 / Qwen4 / Qwen-VL / Qwen-Embedding，`providers/gemma/` 统一承接 Gemma / EmbeddingGemma），在 `ModelRegistry` 注册**这一处**即自动挂齐 HF/Safetensors、GGUF（含 mmproj）与 MLX 适配。
 - **骨架与任务头正交（`ModelSpec`）**：**掩码与状态方向**（`ModelSpec::causal` vs `ModelSpec::bidirectional`）与 **任务头**（`.with_language_model` / `.with_embedding` / `.with_head(Head::Rank)`）完全解耦，既覆盖“因果生成”“双向向量”，也原生覆盖“因果无 `lm_head` 向量”（如 `Qwen3-Embedding`、`Qwen3-VL-Embedding`）。
-- **格式与硬件解耦**：模型侧对每种权重格式都表态：注册适配器，或写明不支持的理由；某个硬件后端能不能跑该格式由 `BackendProvider::formats()` 决定（例如 `MetalBackend::FORMATS` 包含 `Mlx`，`CudaBackend::FORMATS` 不包含 `Mlx`，CUDA 加载 MLX 会在开包前直接拒绝）。
+- **格式与硬件解耦**：模型侧对每种权重格式都表态：注册适配器，或写明不支持的理由；某个硬件后端能不能跑该格式由 `BackendDescription::formats` 决定（例如 `MetalBackend::FORMATS` 包含 `Mlx`，`CudaBackend::FORMATS` 不包含 `Mlx`，CUDA 加载 MLX 会在开包前直接拒绝）。
 
 相关代码位置：
 
@@ -34,7 +34,7 @@
 | **轴 3：增强能力（可选）** | 多模态视觉/视频 | `.with_modality_plan(plan)` 或 `.with_ple_encoder(topo)` | 自动登记 `ModelIr.modalities`、累加 `media_features`、并在 `.build()` 校验编码器几何 |
 | **轴 3：增强能力（可选）** | 推测解码草稿头 | `.with_speculation(DraftHead { .. })` + `draft_graph()` | `draft_layers` 与 `speculation` 锁步同步，防止漂移 |
 | **轴 3：增强能力（可选）** | 精度偏好 / 设备要求 / 采样预设 | `.with_precision(...)` / `.with_requirements(...)` / `generation_policy()` | 加载期按设备能力自动解析精度；采样按「包默认 → 家族模式 → 请求覆盖」三层解析 |
-| **权重格式（逐项表态）** | HF Safetensors（默认）/ GGUF / MLX | `ModelFamily::gguf_architectures()` / `gguf_projectors()` / `mlx_architectures()` | 一次注册全部自动并入 `ModelRegistry`；硬件执行由 `BackendProvider::formats()` 独立门控 |
+| **权重格式（逐项表态）** | HF Safetensors（默认）/ GGUF / MLX | `ModelFamily::gguf_architectures()` / `gguf_projectors()` / `mlx_architectures()` | 一次注册全部自动并入 `ModelRegistry`；硬件执行由 `BackendDescription::formats` 独立门控 |
 
 典型衍生品：
 
@@ -97,7 +97,7 @@ impl ModelFamily for AcmeProvider {
 
 ## 16.3 GGUF 与 MLX
 
-格式适配挂在同一个 `ModelFamily` 上：`gguf_architectures()`、`gguf_projectors()` 与 `mlx_architectures()` 都必须实现，返回 `FormatSupport::Adapters(...)` 或带理由的 `FormatSupport::Unsupported(...)`，不修改任何全局列表。空适配器列表与空理由在注册时就会被拒绝。`ModelRegistry::support_matrix()` 由这些声明枚举出“provider × 适配器角色”的全部条目（只用 `register` 注册的 provider 在每个角色上都记为不支持），“有意不支持”与“漏了”因此可以区分。适配器的写法见[权重与 KV 编码](weight-formats.md)。后端能否执行该格式由 `BackendProvider::formats()` 独立决定，模型层不写平台条件编译。
+格式适配挂在同一个 `ModelFamily` 上：`gguf_architectures()`、`gguf_projectors()` 与 `mlx_architectures()` 都必须实现，返回 `FormatSupport::Adapters(...)` 或带理由的 `FormatSupport::Unsupported(...)`，不修改任何全局列表。空适配器列表与空理由在注册时就会被拒绝。`ModelRegistry::support_matrix()` 由这些声明枚举出“provider × 适配器角色”的全部条目（只用 `register` 注册的 provider 在每个角色上都记为不支持），“有意不支持”与“漏了”因此可以区分。适配器的写法见[权重与 KV 编码](weight-formats.md)。后端能否执行该格式由 `BackendDescription::formats` 独立决定，模型层不写平台条件编译。
 
 ## 16.4 注册
 

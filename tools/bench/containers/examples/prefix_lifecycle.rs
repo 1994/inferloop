@@ -16,7 +16,6 @@ use infer_state::cache::{
 };
 use serde::Serialize;
 use std::collections::VecDeque;
-use std::convert::Infallible;
 use std::error::Error;
 use std::hint::black_box;
 use std::result::Result as StdResult;
@@ -113,11 +112,11 @@ impl Reuse for Legacy {
 struct CopyHistory<'a>(&'a mut Vec<u32>);
 impl PrefixReuse<u64> for CopyHistory<'_> {
     type Output = usize;
-    type Error = Infallible;
+    type Error = !;
     fn compatible(&self, _: &[u32], _: &u64) -> bool {
         true
     }
-    fn reuse(&mut self, tokens: &[u32], _: &u64) -> StdResult<usize, Infallible> {
+    fn reuse(&mut self, tokens: &[u32], _: &u64) -> StdResult<usize, !> {
         self.0.clear();
         self.0.extend_from_slice(tokens);
         Ok(tokens.len())
@@ -125,10 +124,8 @@ impl PrefixReuse<u64> for CopyHistory<'_> {
 }
 impl<M: PrefixPolicy> Reuse for PrefixCache<u64, M> {
     fn run(&mut self, tokens: &[u32], maximum: usize, history: &mut Vec<u32>) -> usize {
-        match self.reuse(tokens, maximum, &mut CopyHistory(history)) {
-            Ok(value) => value.unwrap_or(0),
-            Err(never) => match never {},
-        }
+        let Ok(value) = self.reuse(tokens, maximum, &mut CopyHistory(history));
+        value.unwrap_or(0)
     }
 }
 fn shared<M: PrefixPolicy>(

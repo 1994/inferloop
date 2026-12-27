@@ -1,15 +1,17 @@
 //! `BackendProvider` adaptation; lifecycle helpers live alongside their owning subsystem.
-use super::{MetalBackend, MetalTicket};
-use crate::features;
+use super::{MetalBackend, MetalStepBackend, MetalTicket};
+use crate::device::MetalDevice;
+use crate::features::feature;
 use infer_core::{DeviceId, Error, Result, StateId};
-use infer_executor::SpeculationSession;
+use infer_executor::{Executor, SpeculationSession};
 use infer_ir::GroupedIntFormat;
 use infer_ir::{
-    DType, DeviceBackend, DeviceCapabilities, ExecutionProgram, ExecutionTask, ExecutionTiming,
-    HardwareKernelMatrix, KernelTierCapability, KernelTierStatus, KvCacheInspection,
-    MetalCapabilities, ModelIr, PageGrowth, StepPlan, TaskOutput, TimingSource,
+    DType, DeviceBackend, DeviceCapabilities, DeviceIdentity, ExecutionProgram, ExecutionTask,
+    ExecutionTiming, HardwareKernelMatrix, KernelTierCapability, KernelTierStatus,
+    KvCacheInspection, MetalCapabilities, ModelIr, PageGrowth, SpeculationCapability, StepPlan,
+    TaskOutput, TimingSource, TokenBuffer,
 };
-use infer_spi::{BackendProvider, StateReservation};
+use infer_spi::{BackendDescription, BackendFeatures, BackendProvider, StateReservation};
 use std::sync::Arc;
 
 impl MetalBackend {
@@ -47,6 +49,73 @@ impl MetalBackend {
     };
 }
 
+/// The facts of `executor` that hold until it is dropped.
+pub(super) fn describe(executor: &Executor<MetalDevice, MetalStepBackend>) -> BackendDescription {
+    let backend = &executor.backend;
+    let device_name = executor.device.device.name().to_owned();
+    let multimodal = backend.vision.is_some();
+    BackendDescription {
+        identity: executor.identity().to_owned(),
+        capabilities: DeviceCapabilities {
+            backend: DeviceBackend::Metal(MetalCapabilities {
+                simd_width: executor.device.simd_width(),
+            }),
+            device: DeviceId::ONE,
+            compute_dtypes: vec![DType::F32],
+            memory_bytes: backend.config.memory_bytes,
+            unified_memory: true,
+            profiling: true,
+            speculation: SpeculationCapability {
+                draft_depth: backend.draft_depth(),
+                greedy_only: false,
+                media_prefill: false,
+            },
+        },
+        formats: MetalBackend::FORMATS,
+        features: BackendFeatures::declare(feature),
+        // One system device, addressed by no PCI slot; its family is the backend itself.
+        device: Some(DeviceIdentity {
+            ordinal: 0,
+            name: device_name,
+            architecture: "metal".into(),
+            pci_address: None,
+            memory_bytes: backend.config.memory_bytes,
+        }),
+        kernel_matrix: Some(kernel_matrix(multimodal)),
+        state_recipe: executor.state_recipe().cloned(),
+        state_budget_bytes: None,
+        weight_backed_dataflow: true,
+        multimodal,
+        snapshots_inside_chunk: false,
+        image_preprocessing: None,
+        device_timing_variants: Vec::new(),
+    }
+}
+
+fn kernel_matrix(multimodal: bool) -> HardwareKernelMatrix {
+    let tier = |name: &str, status: KernelTierStatus| KernelTierCapability {
+        tier: name.to_owned(),
+        status,
+    };
+    HardwareKernelMatrix {
+        architecture: "metal".into(),
+        tiers: vec![
+            tier("metal_shaders", KernelTierStatus::Active),
+            tier("simdgroup_matrix", KernelTierStatus::Active),
+            tier("unified_memory_kv", KernelTierStatus::Active),
+            tier("speculation", KernelTierStatus::Active),
+            tier(
+                "multimodal",
+                if multimodal {
+                    KernelTierStatus::Active
+                } else {
+                    KernelTierStatus::Unsupported
+                },
+            ),
+        ],
+    }
+}
+
 impl BackendProvider for MetalBackend {
     /// The prompt chunk width the scratch was sized for; Metal has no captured graphs, pools,
     /// speculation or funded concurrency to report.
@@ -56,7 +125,7 @@ impl BackendProvider for MetalBackend {
             prefill_width: self.executor.backend.config.prefill_chunk_tokens,
             pooled_prefill_width: None,
             batch_width: 1,
-            draft_depth: self.draft_depth(),
+            draft_depth: self.executor.backend.draft_depth(),
             automatic_prefill: !self.executor.backend.config.explicit_prefill_chunk,
             arena_budget_bytes: self.executor.backend.scratch_bytes,
             attention_profile: String::new(),
@@ -67,6 +136,17 @@ impl BackendProvider for MetalBackend {
         })
     }
     type Ticket = MetalTicket;
+    fn description(&self) -> &BackendDescription {
+        &self.description
+    }
+    fn reuse_prefix(
+        &mut self,
+        state: StateId,
+        tokens: &TokenBuffer,
+        maximum: usize,
+    ) -> Result<usize> {
+        self.executor.reuse_prefix(state, tokens, maximum)
+    }
     fn begin_resource(
         &mut self,
         command: infer_spi::ResourceCommand,
@@ -74,77 +154,6 @@ impl BackendProvider for MetalBackend {
         let (ticket, reply) = self.executor.backend.resources.channel()?;
         let _ = reply.send(infer_spi::execute_resource(self, command));
         Ok(ticket)
-    }
-    fn weight_backed_dataflow(&self) -> bool {
-        true
-    }
-    fn identity(&self) -> &str {
-        self.executor.identity()
-    }
-    fn supports_control_checkpoint(&self) -> bool {
-        true
-    }
-    fn supports_multimodal(&self) -> bool {
-        self.executor.backend.vision.is_some()
-    }
-    fn formats(&self) -> infer_ir::BackendFormats {
-        Self::FORMATS
-    }
-    fn device_identity(&self) -> Option<infer_ir::DeviceIdentity> {
-        // One system device, addressed by no PCI slot; its family is the backend itself.
-        Some(infer_ir::DeviceIdentity {
-            ordinal: 0,
-            name: self.device_name().to_owned(),
-            architecture: "metal".into(),
-            pci_address: None,
-            memory_bytes: self.executor.backend.config.memory_bytes,
-        })
-    }
-    fn kernel_matrix(&self) -> Option<HardwareKernelMatrix> {
-        let tier = |name: &str, status: KernelTierStatus| KernelTierCapability {
-            tier: name.to_owned(),
-            status,
-        };
-        Some(HardwareKernelMatrix {
-            architecture: "metal".into(),
-            tiers: vec![
-                tier("metal_shaders", KernelTierStatus::Active),
-                tier("simdgroup_matrix", KernelTierStatus::Active),
-                tier("unified_memory_kv", KernelTierStatus::Active),
-                tier("speculation", KernelTierStatus::Active),
-                tier(
-                    "multimodal",
-                    if self.supports_multimodal() {
-                        KernelTierStatus::Active
-                    } else {
-                        KernelTierStatus::Unsupported
-                    },
-                ),
-            ],
-        })
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        DeviceCapabilities {
-            backend: DeviceBackend::Metal(MetalCapabilities {
-                simd_width: self.executor.device.simd_width(),
-            }),
-            device: DeviceId::ONE,
-            compute_dtypes: vec![DType::F32],
-            memory_bytes: self.executor.backend.config.memory_bytes,
-            unified_memory: true,
-            profiling: true,
-            speculation: self.speculation_capability(),
-        }
-    }
-    fn speculation_capability(&self) -> infer_ir::SpeculationCapability {
-        infer_ir::SpeculationCapability {
-            draft_depth: self.draft_depth(),
-            greedy_only: false,
-            media_prefill: false,
-        }
-    }
-    fn state_recipe(&self) -> Option<&infer_ir::StateRecipe> {
-        self.executor.state_recipe()
     }
     fn state_reservation_bytes(&self, request: StateReservation<'_>) -> Result<Option<u64>> {
         let base = self
@@ -188,21 +197,6 @@ impl BackendProvider for MetalBackend {
     fn state_page_growth(&self, state: StateId) -> Result<Option<PageGrowth>> {
         self.executor.state_page_growth(state)
     }
-    fn supports_recompute_preemption(&self) -> bool {
-        true
-    }
-    fn feature(&self, feature: infer_spi::BackendFeature) -> infer_spi::FeatureSupport {
-        features::feature(feature)
-    }
-    fn reusable_prefix_for(&self, state: StateId, tokens: &[u32], maximum: usize) -> usize {
-        self.executor.reusable_prefix_for(state, tokens, maximum)
-    }
-    fn reusable_prefix(&self, tokens: &[u32], maximum: usize) -> usize {
-        self.executor.reusable_prefix(tokens, maximum)
-    }
-    fn reuse_prefix(&mut self, id: StateId, tokens: &[u32], maximum: usize) -> Result<usize> {
-        self.executor.reuse_prefix(id, tokens, maximum)
-    }
 
     fn set_waker(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
         self.executor.set_waker(wake);
@@ -225,9 +219,9 @@ impl BackendProvider for MetalBackend {
 
     fn reserve_state(&mut self, id: StateId, request: StateReservation<'_>) -> Result<()> {
         self.provider_reserve_state_for(id, request.capacity_tokens, request.readout)?;
-        let depth = self.draft_depth();
+        let depth = self.executor.backend.draft_depth();
         if let Some(sequence) = self.executor.arena.sequence_mut(id) {
-            sequence.session = request.session;
+            sequence.record.session = request.session;
             sequence.speculation = (depth > 0).then(|| SpeculationSession::new(depth));
         }
         if let Some(mtp) = self.executor.backend.mtp.as_mut() {

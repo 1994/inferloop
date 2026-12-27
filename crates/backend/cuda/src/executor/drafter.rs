@@ -568,12 +568,12 @@ fn next_blocks(
         let (Some(token), Some(draft)) = (next, &state.draft) else {
             continue;
         };
-        let position = state.history.len();
+        let position = state.record.tokens.len();
         let candidates = ProposalGate {
             depth: usize::MAX,
             lanes: verified.width,
             position,
-            capacity: state.capacity,
+            capacity: state.record.capacity,
             aligned: !draft.stale && draft.cursor.context == position,
         }
         .candidates(task.sampling.as_ref());
@@ -607,7 +607,7 @@ async fn model_chains(
             .get_mut(&task.state)
             .ok_or_else(|| Error::invariant("pooled draft state"))?;
         chains.push(vec![token]);
-        let capacity = state.capacity;
+        let capacity = state.record.capacity;
         let Some(draft) = state.draft.as_mut() else {
             continue;
         };

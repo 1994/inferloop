@@ -28,6 +28,9 @@ const CONTINUATION_HEAD: usize = 19;
 /// Relative logit tolerance across the two prompt graphs' F32 reduction trees. Quantized
 /// activations already move logits about 5% between batch widths, so only dense models are bound.
 const LOGIT_TOLERANCE: f32 = 5.0e-3;
+/// Relative logit tolerance between lane-batched and per-lane decode attention, whose kernels
+/// round differently: BF16 tensor cores against F32.
+const LANE_TOLERANCE: f32 = 2.0e-2;
 
 fn fixture() -> Result<CudaExecutor> {
     CudaDevice::enable_kernel_cache()?;
@@ -222,12 +225,9 @@ fn trace_from(
     Ok(traces)
 }
 
-/// Every lane through the full-width decode graph at once, after prompts through one graph.
-fn trace_mode(
-    backend: &mut CudaExecutor,
-    together: bool,
-    prompts: usize,
-) -> Result<Vec<Vec<Vec<f32>>>> {
+/// Logits of every lane through the full-width decode graph at once. The decoded tokens are
+/// fixed and differ between lanes, so two traces stay comparable whatever each would have chosen.
+fn trace_lanes(backend: &mut CudaExecutor, prompts: usize) -> Result<Vec<Vec<Vec<f32>>>> {
     let buffers: Vec<_> = (0..prompts)
         .map(|seed| TokenBuffer::from(prompt(seed, 40 + seed * 4)))
         .collect();
@@ -237,18 +237,9 @@ fn trace_mode(
         backend.reserve_state_for(id, 256, OutputReadout::Logits)?;
         tasks.push(prefill_task(id, buffer)?);
     }
-    let first = if together {
-        run(backend, &tasks)?
-    } else {
-        let mut logits = Vec::new();
-        for task in &tasks {
-            logits.extend(run(backend, from_ref(task))?);
-        }
-        logits
-    };
-    let mut tokens = Vec::new();
-    for logits in &first {
-        tokens.push(greedy(logits)?);
+    let mut first = Vec::new();
+    for task in &tasks {
+        first.extend(run(backend, from_ref(task))?);
     }
     let mut traces: Vec<Vec<Vec<f32>>> = first.into_iter().map(|logits| vec![logits]).collect();
     for step in 0..DECODE_STEPS {
@@ -261,7 +252,9 @@ fn trace_mode(
                 request: RequestId::ONE,
                 state: state(index)?,
                 tokens: ExecutionInput::Decode {
-                    token: tokens[index],
+                    token: 1000
+                        + u32::try_from(index * DECODE_STEPS + step)
+                            .map_err(|e| Error::invalid(e.to_string()))?,
                     position: buffer.len() + step,
                 },
                 sampling: None,
@@ -270,7 +263,6 @@ fn trace_mode(
             });
         }
         for (index, logits) in run(backend, &decode)?.into_iter().enumerate() {
-            tokens[index] = greedy(&logits)?;
             traces[index].push(logits);
         }
     }
@@ -282,9 +274,20 @@ fn trace_mode(
 
 /// Worst relative logit difference; dense models must also keep every greedy token.
 fn compare(reference: &[Vec<Vec<f32>>], actual: &[Vec<Vec<f32>>], dense: bool) -> Result<f32> {
+    assert_eq!(reference.len(), actual.len(), "lanes");
     let mut worst = 0.0_f32;
     for (lane, (expected, actual)) in reference.iter().zip(actual).enumerate() {
+        assert_eq!(expected.len(), actual.len(), "lane {lane} steps");
         for (step, (expected, actual)) in expected.iter().zip(actual).enumerate() {
+            assert_eq!(
+                expected.len(),
+                actual.len(),
+                "lane {lane} step {step} logits"
+            );
+            assert!(
+                expected.iter().chain(actual).all(|v| v.is_finite()),
+                "lane {lane} step {step} holds a non-finite logit"
+            );
             if dense {
                 assert_eq!(
                     greedy(expected)?,
@@ -324,7 +327,7 @@ fn bits(traces: &[Vec<Vec<f32>>]) -> Vec<u32> {
         .collect()
 }
 
-/// Lane-batched decode must not move a quantized model further than per-lane launches do.
+/// Lane-batched decode must read each lane's own rows, as per-lane launches do.
 #[test]
 #[ignore = "cuda-model: real CUDA checkpoint; run under safe-run with INFER_TEST_MODEL"]
 fn lane_batched_decode_matches_per_lane_launches() -> Result<()> {
@@ -334,13 +337,15 @@ fn lane_batched_decode_matches_per_lane_launches() -> Result<()> {
         "the pool recorded no lane-batched attention"
     );
     let prompts = shared_prompts(&batched)?;
-    let lanes = trace_mode(&mut batched, false, prompts)?;
+    let lanes = trace_lanes(&mut batched, prompts)?;
     drop(batched);
     LANES_DISABLED.set(true);
     let mut plain = fixture()?;
-    let per_lane = trace_mode(&mut plain, false, prompts)?;
+    let per_lane = trace_lanes(&mut plain, prompts)?;
     LANES_DISABLED.set(false);
-    assert_eq!(bits(&per_lane), bits(&lanes));
+    let worst = compare(&per_lane, &lanes, false)?;
+    println!("worst relative logit difference: {worst}");
+    assert!(worst <= LANE_TOLERANCE, "relative logit error {worst}");
     Ok(())
 }
 

@@ -34,8 +34,7 @@ struct Layer {
 }
 fn layers(loaded: &LoadedModel) -> TestResult<Vec<Layer>> {
     let mut result = Vec::new();
-    for pair in loaded.graph().nodes.windows(2) {
-        let [node, next] = pair else { continue };
+    for [node, next] in loaded.graph().nodes.array_windows() {
         let TensorOp::Norm {
             head_dim,
             epsilon,

@@ -6,6 +6,7 @@ use infer_core::{Error, ErrorCode, ModelId, Result};
 use infer_ir::{FeedForward, Head, Mixer, Modality, StageKind, Tap, TensorStorage};
 use infer_models::PackageProbe;
 use infer_spi::{EncoderTower, ImportedModel, ModalityEncoder, ModelProvider};
+use std::assert_matches;
 use std::collections::BTreeSet;
 use std::env::temp_dir;
 use std::fs::{create_dir_all, remove_dir_all, write};
@@ -421,7 +422,7 @@ fn assert_talker_stage(pipeline: &infer_ir::Pipeline, prefix: &str, dir: Option<
     assert_eq!(talker.model().hidden_size, 1024);
     assert_eq!(talker.model().vocab_size, 3072);
     assert_eq!(talker.model().mixers.len(), 20);
-    assert!(matches!(
+    assert_matches!(
         talker.model().feed_forward,
         FeedForward::Moe {
             experts: 128,
@@ -431,7 +432,7 @@ fn assert_talker_stage(pipeline: &infer_ir::Pipeline, prefix: &str, dir: Option<
             shared_intermediate: Some(768),
             ..
         }
-    ));
+    );
     let talker_rotary = talker.model().position.rotary().unwrap();
     assert_eq!(talker_rotary.multimodal_sections, [24, 20, 20]);
     assert!(talker_rotary.interleaved);
@@ -439,16 +440,16 @@ fn assert_talker_stage(pipeline: &infer_ir::Pipeline, prefix: &str, dir: Option<
 
 fn assert_code2wav_stage(pipeline: &infer_ir::Pipeline, prefix: &str, dir: Option<&str>) {
     let code2wav = pipeline.stage(CODE2WAV_STAGE).unwrap();
-    assert!(matches!(
+    assert_matches!(
         code2wav.kind(),
         StageKind::Streaming { carried_bytes } if carried_bytes > 0
-    ));
+    );
     assert_eq!(code2wav.weight_prefix(), prefix);
     assert_eq!(code2wav.component_dir(), dir);
     assert_eq!(code2wav.model().heads, [Head::Audio]);
     assert_eq!(code2wav.model().vocab_size, 4096);
     assert_eq!(code2wav.model().mixers.len(), 8);
-    assert!(matches!(
+    assert_matches!(
         code2wav.model().mixers[0],
         Mixer::Attention {
             query_heads: 16,
@@ -457,7 +458,7 @@ fn assert_code2wav_stage(pipeline: &infer_ir::Pipeline, prefix: &str, dir: Optio
             sliding_window: Some(72),
             ..
         }
-    ));
+    );
 }
 
 fn assert_omni_three_stage_pipeline(

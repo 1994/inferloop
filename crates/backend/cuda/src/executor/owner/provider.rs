@@ -1,15 +1,13 @@
 use super::CudaBackend;
 use crate::executor::{CudaExecutor, CudaTicket, validation::check_program};
-use crate::features;
-use crate::resident::profile::TIMING_VARIANTS;
 use infer_core::{Error, Result, StateId};
+use infer_executor::check_ownership;
 use infer_ir::ExecutableEncoding::GroupedInt;
 use infer_ir::{
-    DataflowGraph, DeviceCapabilities, ExecutionProgram, ExecutionTask, ExecutionTiming,
-    GroupedIntFormat, ModelIr, PageGrowth, PrefillGeometry, StepPlan, TaskOutput, TimingSource,
+    DataflowGraph, ExecutionProgram, ExecutionTask, ExecutionTiming, GroupedIntFormat, ModelIr,
+    PageGrowth, PrefillGeometry, StepPlan, TaskOutput, TimingSource,
 };
-use infer_spi::{BackendProvider, StateReservation};
-use std::collections::BTreeSet;
+use infer_spi::{BackendDescription, BackendProvider, StateReservation};
 use std::{mem::take, sync::Arc};
 impl CudaBackend {
     /// Checkpoint formats and weight encodings this backend executes.
@@ -38,38 +36,11 @@ impl CudaBackend {
 
 impl BackendProvider for CudaBackend {
     type Ticket = CudaTicket;
-    fn identity(&self) -> &str {
-        &self.view.identity
-    }
-    fn weight_backed_dataflow(&self) -> bool {
-        true
-    }
-    fn supports_multimodal(&self) -> bool {
-        self.view.multimodal
-    }
-    fn image_preprocessing(&self) -> Option<Arc<dyn infer_spi::ImagePreprocessing>> {
-        self.view.image_preprocessing.clone()
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        self.view.capabilities.clone()
-    }
-    fn formats(&self) -> infer_ir::BackendFormats {
-        Self::FORMATS
-    }
-    fn speculation_capability(&self) -> infer_ir::SpeculationCapability {
-        self.view.capabilities.speculation
+    fn description(&self) -> &BackendDescription {
+        &self.view.description
     }
     fn execution_profile(&self) -> Option<infer_ir::ExecutionProfileInspection> {
         Some(self.view.profile.clone())
-    }
-    fn device_identity(&self) -> Option<infer_ir::DeviceIdentity> {
-        Some(self.view.device.clone())
-    }
-    fn kernel_matrix(&self) -> Option<infer_ir::HardwareKernelMatrix> {
-        Some(self.view.kernel_matrix.clone())
-    }
-    fn control_ready(&self) -> bool {
-        self.flight.control_ready()
     }
     fn maintenance(&mut self) -> Result<()> {
         self.flight.maintenance()
@@ -122,12 +93,6 @@ impl BackendProvider for CudaBackend {
             },
         )
     }
-    fn state_recipe(&self) -> Option<&infer_ir::StateRecipe> {
-        Some(&self.view.state_recipe)
-    }
-    fn state_budget_bytes(&self) -> Result<Option<u64>> {
-        Ok(Some(self.idle()?.state_budget_bytes()))
-    }
     fn state_capacity_bytes(&self) -> Result<Option<u64>> {
         Ok(self.view.capacity)
     }
@@ -140,25 +105,11 @@ impl BackendProvider for CudaBackend {
     fn state_page_growth(&self, state: StateId) -> Result<Option<PageGrowth>> {
         Ok(self.view.state(state)?.growth)
     }
-    /// Pooled sequences lease KV pages as they grow, so a full pool can only make progress
-    /// by resetting a sequence and prefilling it again later; reset returns its pages.
-    fn supports_recompute_preemption(&self) -> bool {
-        true
-    }
-    fn supports_control_checkpoint(&self) -> bool {
-        true
-    }
     fn capture_execution_state(&mut self) -> Result<Option<Vec<u8>>> {
         self.control(CudaExecutor::capture_execution_state)
     }
     fn restore_execution_state(&mut self, state: Option<&[u8]>) -> Result<()> {
         self.control(|executor| executor.restore_execution_state(state))
-    }
-    fn snapshots_inside_chunk(&self) -> bool {
-        self.view.snapshots_inside_chunk
-    }
-    fn feature(&self, feature: infer_spi::BackendFeature) -> infer_spi::FeatureSupport {
-        features::feature(feature)
     }
     fn state_prefill_geometry(&self, state: StateId) -> Result<Option<PrefillGeometry>> {
         self.prefill_geometry_for(state).map(Some)
@@ -187,13 +138,13 @@ impl BackendProvider for CudaBackend {
     fn finish_state(&mut self, state: StateId, kept: infer_ir::FinishedState) -> Result<()> {
         self.control(|executor| executor.finish(state, kept))
     }
-    fn reuse_prefix_shared(
+    fn reuse_prefix(
         &mut self,
         state: StateId,
-        tokens: infer_ir::TokenBuffer,
+        tokens: &infer_ir::TokenBuffer,
         maximum: usize,
     ) -> Result<usize> {
-        self.control(|executor| executor.reuse_prefix_shared(state, &tokens, maximum))
+        self.control(|executor| executor.reuse_prefix(state, tokens, maximum))
     }
     fn validate_state_ownership(&self, states: &[(StateId, usize, usize)]) -> Result<()> {
         if !self.flight.is_busy()
@@ -202,22 +153,10 @@ impl BackendProvider for CudaBackend {
             return executor.ownership(states);
         }
 
-        if states.len() != self.view.states.len()
-            || states
-                .iter()
-                .map(|entry| entry.0)
-                .collect::<BTreeSet<_>>()
-                .len()
-                != states.len()
-            || states.iter().any(|(id, capacity, cursor)| {
-                self.view.states.get(id).is_none_or(|state| {
-                    state.poisoned || state.capacity != *capacity || state.cursor != *cursor
-                })
-            })
-        {
-            return Err(Error::invariant("CUDA state ownership mismatch"));
-        }
-        Ok(())
+        check_ownership(states, self.view.states.len(), |id| {
+            let state = self.view.states.get(&id)?;
+            (!state.poisoned).then_some((state.capacity, state.cursor))
+        })
     }
     fn submit(
         &mut self,
@@ -235,12 +174,6 @@ impl BackendProvider for CudaBackend {
     }
     fn device_timing(&self, ticket: &CudaTicket) -> Option<infer_ir::DeviceTimingSample> {
         ticket.0.device_timing()
-    }
-    fn device_timing_variants(&self) -> Vec<String> {
-        TIMING_VARIANTS
-            .iter()
-            .map(|&name| name.to_owned())
-            .collect()
     }
     fn poll(&mut self, ticket: &mut CudaTicket) -> Result<Option<Vec<TaskOutput>>> {
         self.flight.validate_ticket(&ticket.0)?;

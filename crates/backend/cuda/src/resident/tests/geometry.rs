@@ -25,7 +25,7 @@ fn a_wide_prompt_graph_is_stepped_so_long_prompts_pad_little() {
         let width = ladder.iter().copied().filter(|&width| width >= rows).min();
         assert!(width.is_some_and(|width| width - rows < 128), "{rows} rows");
     }
-    assert!(ladder.windows(2).all(|pair| pair[0] > pair[1]));
+    assert!(ladder.array_windows().all(|&[a, b]| a > b));
     assert_eq!(ladder.last(), Some(&128));
     // A narrow ladder only halves, and a lone graph keeps its width.
     assert_eq!(widths(512, 128), [512, 256, 128]);

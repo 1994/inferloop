@@ -16,7 +16,7 @@ pub struct ResidentMlp {
 
 pub fn prepare(model: &Model, pdl: bool) -> Result<BTreeMap<OpId, ResidentMlp>> {
     let mut result = BTreeMap::new();
-    for nodes in model.package.graph.nodes.windows(7) {
+    for nodes in model.package.graph.nodes.array_windows::<7>() {
         if let Some(resident) = lower(model, nodes, pdl)? {
             result.insert(nodes[0].id, resident);
         }
@@ -24,10 +24,8 @@ pub fn prepare(model: &Model, pdl: bool) -> Result<BTreeMap<OpId, ResidentMlp>> 
     Ok(result)
 }
 
-fn lower(model: &Model, nodes: &[TensorNode], pdl: bool) -> Result<Option<ResidentMlp>> {
-    let [norm, gate, up, silu, mul, down, add] = nodes else {
-        return Ok(None);
-    };
+fn lower(model: &Model, nodes: &[TensorNode; 7], pdl: bool) -> Result<Option<ResidentMlp>> {
+    let [norm, gate, up, silu, mul, down, add] = nodes;
     let TensorOp::Norm {
         epsilon,
         offset,
@@ -39,10 +37,6 @@ fn lower(model: &Model, nodes: &[TensorNode], pdl: bool) -> Result<Option<Reside
     if nodes
         .iter()
         .any(|n| n.outputs.len() != 1 || !n.states.is_empty())
-        || norm.inputs.len() != 2
-        || gate.inputs.len() != 2
-        || up.inputs.len() != 2
-        || down.inputs.len() != 2
         || gate.op != TensorOp::Linear
         || up.op != TensorOp::Linear
         || down.op != TensorOp::Linear
@@ -52,12 +46,26 @@ fn lower(model: &Model, nodes: &[TensorNode], pdl: bool) -> Result<Option<Reside
     {
         return Ok(None);
     }
-    if gate.inputs[0] != norm.outputs[0]
-        || up.inputs[0] != norm.outputs[0]
+    let (
+        Some(&[norm_in, norm_weight]),
+        Some(&[gate_in, gate_weight]),
+        Some(&[up_in, up_weight]),
+        Some(&[down_in, down_weight]),
+    ) = (
+        norm.inputs.as_array(),
+        gate.inputs.as_array(),
+        up.inputs.as_array(),
+        down.inputs.as_array(),
+    )
+    else {
+        return Ok(None);
+    };
+    if gate_in != norm.outputs[0]
+        || up_in != norm.outputs[0]
         || silu.inputs != gate.outputs
         || mul.inputs != [silu.outputs[0], up.outputs[0]]
-        || down.inputs[0] != mul.outputs[0]
-        || add.inputs != [norm.inputs[0], down.outputs[0]]
+        || down_in != mul.outputs[0]
+        || add.inputs != [norm_in, down.outputs[0]]
     {
         return Ok(None);
     }
@@ -76,18 +84,18 @@ fn lower(model: &Model, nodes: &[TensorNode], pdl: bool) -> Result<Option<Reside
             return Ok(None);
         }
     }
-    let hidden = model.elements[&norm.inputs[0]];
+    let hidden = model.elements[&norm_in];
     if hidden != head_dim {
         return Ok(None);
     }
-    let Some(weight) = model.constants.get(&norm.inputs[1]) else {
+    let Some(weight) = model.constants.get(&norm_weight) else {
         return Ok(None);
     };
     let weights = MlpWeights {
         norm: model.device.runtime().upload(weight.clone())?,
-        gate: model.projections[&gate.inputs[1]].clone(),
-        up: model.projections[&up.inputs[1]].clone(),
-        down: model.projections[&down.inputs[1]].clone(),
+        gate: model.projections[&gate_weight].clone(),
+        up: model.projections[&up_weight].clone(),
+        down: model.projections[&down_weight].clone(),
     };
     let config = MlpConfig {
         hidden,
@@ -98,7 +106,7 @@ fn lower(model: &Model, nodes: &[TensorNode], pdl: bool) -> Result<Option<Reside
         pdl,
     };
     Ok(Some(ResidentMlp {
-        input: norm.inputs[0],
+        input: norm_in,
         output: add.outputs[0],
         graph: MlpGraph::new(&model.device, &config, &weights)?,
     }))

@@ -4,17 +4,8 @@
 //! Under `--features fatbin` on Linux, each operation executes directly on the CUDA driver via the
 //! embedded multi-arch fatbins; without `fatbin`, each reports unsupported except where an AOT
 //! manifest provides it.
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
-use super::projection::{
-    dense_matvec_direct, fp8_matvec_direct, initialize_fp4_probe_direct, load_rotary_direct,
-    nvfp4_matvec_direct, update_metadata_direct, update_rotary_direct,
-};
-#[cfg(all(feature = "fatbin", target_os = "linux"))]
-use super::recurrent::pack_parameters_direct;
 use super::runtime::{Allocation, DType, Device, Graph, f4e2m1fnx2, f8e4m3fn};
 use crate::contract::{Buffer, MatvecGeometry, ProbeGeometry};
-#[cfg(not(all(feature = "fatbin", target_os = "linux")))]
-use infer_core::Error;
 use infer_core::Result;
 
 /// Fields of one control-metadata row, as the cuTile build writes it.
@@ -22,11 +13,23 @@ const METADATA_FIELDS: usize = 4;
 /// Axes of a rotary position: time, height and width.
 const ROTARY_AXES: usize = 3;
 
-#[cfg(not(all(feature = "fatbin", target_os = "linux")))]
-fn unsupported<T>(operation: &str) -> Result<T> {
-    Err(Error::unsupported(format!(
-        "{operation} is not provided by this kernel source"
-    )))
+cfg_select! {
+    all(feature = "fatbin", target_os = "linux") => {
+        use super::projection::{
+            dense_matvec_direct, fp8_matvec_direct, initialize_fp4_probe_direct,
+            load_rotary_direct, nvfp4_matvec_direct, update_metadata_direct, update_rotary_direct,
+        };
+        use super::recurrent::pack_parameters_direct;
+    }
+    _ => {
+        use infer_core::Error;
+
+        fn unsupported<T>(operation: &str) -> Result<T> {
+            Err(Error::unsupported(format!(
+                "{operation} is not provided by this kernel source"
+            )))
+        }
+    }
 }
 
 /// `w · x` for a row-major `[rows, columns]` weight, as a fresh allocation.
@@ -38,14 +41,12 @@ pub fn dense_matvec<T: DType>(
     w: Buffer<'_, T>,
     geometry: MatvecGeometry,
 ) -> Result<Allocation<f32>> {
-    #[cfg(all(feature = "fatbin", target_os = "linux"))]
-    {
-        dense_matvec_direct(device, x, w, geometry)
-    }
-    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
-    {
-        let _ = (device, x, w, geometry);
-        unsupported("dense_matvec")
+    cfg_select! {
+        all(feature = "fatbin", target_os = "linux") => dense_matvec_direct(device, x, w, geometry),
+        _ => {
+            let _ = (device, x, w, geometry);
+            unsupported("dense_matvec")
+        }
     }
 }
 
@@ -58,14 +59,12 @@ pub fn fp8_matvec(
     weights: (Buffer<'_, f8e4m3fn>, Buffer<'_, f32>),
     geometry: MatvecGeometry,
 ) -> Result<Allocation<f32>> {
-    #[cfg(all(feature = "fatbin", target_os = "linux"))]
-    {
-        fp8_matvec_direct(device, x, weights, geometry)
-    }
-    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
-    {
-        let _ = (device, x, weights, geometry);
-        unsupported("fp8_matvec")
+    cfg_select! {
+        all(feature = "fatbin", target_os = "linux") => fp8_matvec_direct(device, x, weights, geometry),
+        _ => {
+            let _ = (device, x, weights, geometry);
+            unsupported("fp8_matvec")
+        }
     }
 }
 
@@ -79,14 +78,14 @@ pub fn nvfp4_matvec(
     scaling: (f32, usize),
     geometry: MatvecGeometry,
 ) -> Result<Allocation<f32>> {
-    #[cfg(all(feature = "fatbin", target_os = "linux"))]
-    {
-        nvfp4_matvec_direct(device, x, weights, scaling, geometry)
-    }
-    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
-    {
-        let _ = (device, x, weights, scaling, geometry);
-        unsupported("nvfp4_matvec")
+    cfg_select! {
+        all(feature = "fatbin", target_os = "linux") => {
+            nvfp4_matvec_direct(device, x, weights, scaling, geometry)
+        }
+        _ => {
+            let _ = (device, x, weights, scaling, geometry);
+            unsupported("nvfp4_matvec")
+        }
     }
 }
 
@@ -100,14 +99,14 @@ pub fn initialize_fp4_probe(
     scale: f32,
     geometry: ProbeGeometry,
 ) -> Result<()> {
-    #[cfg(all(feature = "fatbin", target_os = "linux"))]
-    {
-        initialize_fp4_probe_direct(device, input, quantized, scale, geometry)
-    }
-    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
-    {
-        let _ = (device, input, quantized, scale, geometry);
-        unsupported("initialize_fp4_probe")
+    cfg_select! {
+        all(feature = "fatbin", target_os = "linux") => {
+            initialize_fp4_probe_direct(device, input, quantized, scale, geometry)
+        }
+        _ => {
+            let _ = (device, input, quantized, scale, geometry);
+            unsupported("initialize_fp4_probe")
+        }
     }
 }
 
@@ -120,14 +119,14 @@ pub fn pack_parameters(
     rate: Buffer<'_, f32>,
     bias: Buffer<'_, f32>,
 ) -> Result<()> {
-    #[cfg(all(feature = "fatbin", target_os = "linux"))]
-    {
-        pack_parameters_direct(device, parameters, rate, bias)
-    }
-    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
-    {
-        let _ = (device, parameters, rate, bias);
-        unsupported("pack_parameters")
+    cfg_select! {
+        all(feature = "fatbin", target_os = "linux") => {
+            pack_parameters_direct(device, parameters, rate, bias)
+        }
+        _ => {
+            let _ = (device, parameters, rate, bias);
+            unsupported("pack_parameters")
+        }
     }
 }
 
@@ -139,14 +138,14 @@ pub fn update_metadata(
     output: Buffer<'_, i32>,
     values: [i32; METADATA_FIELDS],
 ) -> Result<()> {
-    #[cfg(all(feature = "fatbin", target_os = "linux"))]
-    {
-        update_metadata_direct(graph, output, values)
-    }
-    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
-    {
-        let _ = (graph, output, values);
-        unsupported("update_metadata")
+    cfg_select! {
+        all(feature = "fatbin", target_os = "linux") => {
+            update_metadata_direct(graph, output, values)
+        }
+        _ => {
+            let _ = (graph, output, values);
+            unsupported("update_metadata")
+        }
     }
 }
 
@@ -159,14 +158,14 @@ pub fn update_rotary(
     values: [i32; METADATA_FIELDS],
     position: [usize; ROTARY_AXES],
 ) -> Result<()> {
-    #[cfg(all(feature = "fatbin", target_os = "linux"))]
-    {
-        update_rotary_direct(graph, output, values, position)
-    }
-    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
-    {
-        let _ = (graph, output, values, position);
-        unsupported("update_rotary")
+    cfg_select! {
+        all(feature = "fatbin", target_os = "linux") => {
+            update_rotary_direct(graph, output, values, position)
+        }
+        _ => {
+            let _ = (graph, output, values, position);
+            unsupported("update_rotary")
+        }
     }
 }
 
@@ -174,13 +173,11 @@ pub fn update_rotary(
 /// # Errors
 /// Fails when buffer extents disagree or the launch fails.
 pub fn load_rotary(device: &Device, output: Buffer<'_, i32>) -> Result<()> {
-    #[cfg(all(feature = "fatbin", target_os = "linux"))]
-    {
-        load_rotary_direct(device, output)
-    }
-    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
-    {
-        let _ = (device, output);
-        unsupported("load_rotary")
+    cfg_select! {
+        all(feature = "fatbin", target_os = "linux") => load_rotary_direct(device, output),
+        _ => {
+            let _ = (device, output);
+            unsupported("load_rotary")
+        }
     }
 }

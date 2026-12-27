@@ -135,91 +135,91 @@ impl<T: DeviceCopy> PinnedHostBuffer<T> {
 /// Embedded multi-architecture fatbin for CUDA image preprocessing.
 #[must_use]
 pub const fn image_preprocess_image() -> Option<&'static [u8]> {
-    #[cfg(all(feature = "fatbin", target_os = "linux"))]
-    return Some(embedded::IMAGE_PREPROCESS);
-    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
-    None
+    cfg_select! {
+        all(feature = "fatbin", target_os = "linux") => Some(embedded::IMAGE_PREPROCESS),
+        _ => None,
+    }
 }
 
 /// Embedded multi-architecture fatbin for canonical FP8 SIMT attention.
 #[must_use]
 pub const fn simt_attention_image() -> Option<&'static [u8]> {
-    #[cfg(all(feature = "fatbin", target_os = "linux"))]
-    return Some(embedded::SIMT_ATTENTION);
-    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
-    None
+    cfg_select! {
+        all(feature = "fatbin", target_os = "linux") => Some(embedded::SIMT_ATTENTION),
+        _ => None,
+    }
 }
 
 /// Embedded multi-architecture fatbin for shared-KV FP8 SIMT attention.
 #[must_use]
 pub const fn shared_attention_image() -> Option<&'static [u8]> {
-    #[cfg(all(feature = "fatbin", target_os = "linux"))]
-    return Some(embedded::SHARED_ATTENTION);
-    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
-    None
+    cfg_select! {
+        all(feature = "fatbin", target_os = "linux") => Some(embedded::SHARED_ATTENTION),
+        _ => None,
+    }
 }
 
 /// Embedded multi-architecture fatbin for vector-key FP8 SIMT attention.
 #[must_use]
 pub const fn vector_attention_image() -> Option<&'static [u8]> {
-    #[cfg(all(feature = "fatbin", target_os = "linux"))]
-    return Some(embedded::VECTOR_ATTENTION);
-    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
-    None
+    cfg_select! {
+        all(feature = "fatbin", target_os = "linux") => Some(embedded::VECTOR_ATTENTION),
+        _ => None,
+    }
 }
 
 /// Embedded multi-architecture fatbin for combined vector FP8 SIMT attention.
 #[must_use]
 pub const fn combined_attention_image() -> Option<&'static [u8]> {
-    #[cfg(all(feature = "fatbin", target_os = "linux"))]
-    return Some(embedded::COMBINED_ATTENTION);
-    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
-    None
+    cfg_select! {
+        all(feature = "fatbin", target_os = "linux") => Some(embedded::COMBINED_ATTENTION),
+        _ => None,
+    }
 }
 
 /// Embedded multi-architecture fatbin for `FlashInfer` FA2 prefill attention.
 #[must_use]
 pub const fn flashinfer_prefill_image() -> Option<&'static [u8]> {
-    #[cfg(all(feature = "fatbin", target_os = "linux"))]
-    return Some(embedded::FLASHINFER_PREFILL);
-    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
-    None
+    cfg_select! {
+        all(feature = "fatbin", target_os = "linux") => Some(embedded::FLASHINFER_PREFILL),
+        _ => None,
+    }
 }
 
 /// Embedded multi-architecture fatbin for CUTLASS fused multi-head attention.
 #[must_use]
 pub const fn cutlass_fmha_image() -> Option<&'static [u8]> {
-    #[cfg(all(feature = "fatbin", target_os = "linux"))]
-    return Some(embedded::CUTLASS_FMHA);
-    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
-    None
+    cfg_select! {
+        all(feature = "fatbin", target_os = "linux") => Some(embedded::CUTLASS_FMHA),
+        _ => None,
+    }
 }
 
 /// Embedded multi-architecture fatbin for `FlashInfer` QSA sparse paged attention.
 #[must_use]
 pub const fn flashinfer_qsa_image() -> Option<&'static [u8]> {
-    #[cfg(all(feature = "fatbin", target_os = "linux"))]
-    return Some(embedded::FLASHINFER_QSA);
-    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
-    None
+    cfg_select! {
+        all(feature = "fatbin", target_os = "linux") => Some(embedded::FLASHINFER_QSA),
+        _ => None,
+    }
 }
 
 /// Embedded Hopper `sm_90a` fatbin for `FlashInfer` FA3 paged prefill attention.
 #[must_use]
 pub const fn flashinfer_fa3_sm90a_image() -> Option<&'static [u8]> {
-    #[cfg(all(feature = "fatbin", target_os = "linux"))]
-    return Some(embedded::FLASHINFER_FA3_SM90A);
-    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
-    None
+    cfg_select! {
+        all(feature = "fatbin", target_os = "linux") => Some(embedded::FLASHINFER_FA3_SM90A),
+        _ => None,
+    }
 }
 
 /// Embedded Hopper `sm_90a` fatbin for CUTLASS fused multi-head paged prefill attention.
 #[must_use]
 pub const fn cutlass_fmha_sm90a_image() -> Option<&'static [u8]> {
-    #[cfg(all(feature = "fatbin", target_os = "linux"))]
-    return Some(embedded::CUTLASS_FMHA_SM90A);
-    #[cfg(not(all(feature = "fatbin", target_os = "linux")))]
-    None
+    cfg_select! {
+        all(feature = "fatbin", target_os = "linux") => Some(embedded::CUTLASS_FMHA_SM90A),
+        _ => None,
+    }
 }
 
 impl Device {

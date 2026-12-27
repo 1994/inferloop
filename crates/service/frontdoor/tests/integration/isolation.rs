@@ -3,12 +3,12 @@ use infer_test_support::fixtures as support;
 use infer_core::{Error, FinishReason, ModelId, RequestId, Result, StateId};
 use infer_frontdoor::{RuntimeHandle, cpu::CpuConfig};
 use infer_ir::{
-    CanonicalRequest, DeviceCapabilities, ExecutionProgram, ExecutionTask, ModelIr, PrecisionPlan,
-    StepPlan, TaskOutput,
+    CanonicalRequest, ExecutionProgram, ExecutionTask, ModelIr, PrecisionPlan, StepPlan, TaskOutput,
 };
 use infer_kernel_api::KernelRegistry;
 use infer_runtime::{Engine, EngineOutput, RuntimeConfig};
-use infer_spi::BackendProvider;
+use infer_spi::{BackendDescription, BackendProvider};
+use std::assert_matches;
 use std::{
     sync::Arc, sync::atomic::AtomicUsize, sync::atomic::Ordering, sync::mpsc, time::Duration,
 };
@@ -45,14 +45,8 @@ impl Gated {
 }
 impl BackendProvider for Gated {
     type Ticket = <ProtocolBackend as BackendProvider>::Ticket;
-    fn identity(&self) -> &str {
-        self.inner.identity()
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        self.inner.capabilities()
-    }
-    fn formats(&self) -> infer_ir::BackendFormats {
-        self.inner.formats()
+    fn description(&self) -> &BackendDescription {
+        self.inner.description()
     }
     fn validate_program(&self, model: &ModelIr, program: &ExecutionProgram) -> Result<()> {
         self.inner.validate_program(model, program)
@@ -269,7 +263,7 @@ async fn blocked_resource_owner_keeps_controls_live_and_delivers_cancel_or_timeo
         if cancel {
             assert_eq!(reason, FinishReason::Cancelled);
         } else {
-            assert!(matches!(reason, FinishReason::Failed(_)));
+            assert_matches!(reason, FinishReason::Failed(_));
         }
         assert_eq!(handle.delivery_pool().run(32, |_| Ok(7)).await?, 7);
         assert_eq!(owned.load(Ordering::Acquire), 1);

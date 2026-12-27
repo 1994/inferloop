@@ -1,5 +1,6 @@
 use super::super::tuning_worker::*;
 use infer_core::{Error, Fault, Result};
+use std::assert_matches;
 use std::env::{current_exe, temp_dir, var_os};
 use std::error::Error as StdError;
 use std::ffi::{OsStr, OsString};
@@ -137,10 +138,7 @@ fn preparation_timeout_and_nonzero_exit_are_bounded_failures() -> StdResult<(), 
     assert!(error.to_string().contains("timed out"));
     let mut failed = probe_command()?;
     failed.env(PROBE_ENV, "fail");
-    assert!(matches!(
-        run_worker(&mut failed),
-        Err(WorkerFailure::Contained(_))
-    ));
+    assert_matches!(run_worker(&mut failed), Err(WorkerFailure::Contained(_)));
     Ok(())
 }
 

@@ -8,6 +8,7 @@ use infer_ir::*;
 use infer_kernel_api::KernelRegistry;
 use infer_runtime::*;
 use infer_test_support::rank_group::RankGroup;
+use std::assert_matches;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use support::ProtocolBackend;
@@ -97,10 +98,10 @@ fn a_group_step_completes_only_after_every_rank_fences() {
     );
     held.hold_fence.store(false, Ordering::Release);
     assert!(run(&mut engine, 50, TICKS));
-    assert!(matches!(
+    assert_matches!(
         status(&engine, 1),
         RequestStatus::Finished(FinishReason::Length)
-    ));
+    );
     assert_eq!(in_flight.load(Ordering::Acquire), 0);
 }
 
@@ -129,10 +130,10 @@ fn a_reservation_one_rank_refuses_leaves_no_rank_holding_the_state() {
     refusing.fail_reserve.store(false, Ordering::Release);
     engine.submit(request(2)).unwrap();
     assert!(run(&mut engine, TICKS, TICKS));
-    assert!(matches!(
+    assert_matches!(
         status(&engine, 2),
         RequestStatus::Finished(FinishReason::Length)
-    ));
+    );
 }
 
 #[test]
@@ -143,10 +144,10 @@ fn a_reused_prefix_is_the_shortest_any_rank_holds() {
     let mut engine = engine(RankGroup::new(vec![long, short]).unwrap());
     engine.submit(request(1)).unwrap();
     assert!(run(&mut engine, 0, TICKS));
-    assert!(matches!(
+    assert_matches!(
         status(&engine, 1),
         RequestStatus::Finished(FinishReason::Length)
-    ));
+    );
     assert_eq!(*long_log.lock().unwrap(), [2]);
     assert_eq!(*short_log.lock().unwrap(), [2]);
 }
@@ -166,10 +167,10 @@ fn a_failing_rank_fails_the_group_only_after_every_fence() {
     assert_eq!(in_flight.load(Ordering::Acquire), 1);
     held.hold_fence.store(false, Ordering::Release);
     assert!(run(&mut engine, 50, TICKS));
-    assert!(matches!(
+    assert_matches!(
         status(&engine, 1),
         RequestStatus::Finished(FinishReason::Failed(_))
-    ));
+    );
     assert_eq!(in_flight.load(Ordering::Acquire), 0);
     assert_eq!(engine.inspect().state.allocated_pages, 0);
 }

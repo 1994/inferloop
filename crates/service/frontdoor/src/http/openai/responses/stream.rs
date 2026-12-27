@@ -20,7 +20,6 @@ use infer_model_input::{OutputStreamParser, StreamEvent, TextStreamDecoder};
 use infer_runtime::EngineOutput;
 
 use std::collections::VecDeque;
-use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -643,10 +642,7 @@ pub(super) fn stream(
     let events = unfold(stream, |mut stream| async move {
         loop {
             if let Some((name, data)) = stream.queue.pop_front() {
-                return Some((
-                    Ok::<_, Infallible>(Event::default().event(name).data(data)),
-                    stream,
-                ));
+                return Some((Ok::<_, !>(Event::default().event(name).data(data)), stream));
             }
             if stream.phase == Phase::Done {
                 return None;

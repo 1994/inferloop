@@ -1,5 +1,6 @@
 use super::super::{Occupant, assign_destinations};
 use infer_core::{Error, Result, StateId};
+use std::assert_matches;
 
 fn occupant(state: StateId, home: bool, draft: bool, poisoned: bool) -> Occupant {
     Occupant {
@@ -21,7 +22,7 @@ fn homes_take_matching_destinations_before_leases() -> Result<()> {
     let assignments: Vec<(usize, usize)> =
         moves.iter().map(|&(from, _, to, _)| (from, to)).collect();
     assert_eq!(assignments, vec![(3, 2), (1, 0)]);
-    assert!(matches!(free.as_slice(), []));
+    assert_matches!(free.as_slice(), []);
     Ok(())
 }
 
@@ -51,7 +52,7 @@ fn leases_use_lowest_free_slots_and_an_empty_high_set_needs_no_moves() -> Result
     assert_eq!(free, vec![2]);
     let mut untouched = vec![0];
     let empty = assign_destinations(&[], &mut untouched, |_, _| true).unwrap_or_default();
-    assert!(matches!(empty.as_slice(), []));
+    assert_matches!(empty.as_slice(), []);
     assert_eq!(untouched, vec![0]);
     Ok(())
 }

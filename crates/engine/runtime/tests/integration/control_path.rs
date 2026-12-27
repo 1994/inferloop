@@ -3,7 +3,8 @@ use infer_test_support::fixtures as support;
 use std::sync::Arc;
 
 use infer_kernel_api::KernelRegistry;
-use infer_spi::{BackendProvider, SchedulingPolicy};
+use infer_spi::{BackendDescription, BackendProvider, SchedulingPolicy};
+use std::assert_matches;
 use std::collections::BTreeMap;
 use std::sync::Weak;
 use std::sync::atomic::Ordering;
@@ -353,17 +354,8 @@ struct FaultyBackend {
 }
 impl BackendProvider for FaultyBackend {
     type Ticket = <ProtocolBackend as BackendProvider>::Ticket;
-    fn identity(&self) -> &str {
-        self.inner.identity()
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        self.inner.capabilities()
-    }
-    fn formats(&self) -> BackendFormats {
-        self.inner.formats()
-    }
-    fn supports_multimodal(&self) -> bool {
-        self.inner.supports_multimodal()
+    fn description(&self) -> &BackendDescription {
+        self.inner.description()
     }
     fn maintenance(&mut self) -> Result<()> {
         if matches!(
@@ -452,13 +444,6 @@ impl BackendProvider for FaultyBackend {
             inter_step_gap_ns: 1_000,
             ..DeviceTimingSample::default()
         })
-    }
-    fn device_timing_variants(&self) -> Vec<String> {
-        if matches!(self.fault, Fault::Timed) {
-            vec!["test-gemm".into()]
-        } else {
-            Vec::new()
-        }
     }
     fn launch_accepted(&self, _: &Self::Ticket) -> Option<bool> {
         (!matches!(self.fault, Fault::PendingLaunch)).then_some(true)
@@ -749,10 +734,10 @@ fn backend_failures_and_invalid_completions_release_all_owned_state() {
         }
         finish(&mut e, 0);
         for id in 1..=4 {
-            assert!(matches!(
+            assert_matches!(
                 e.request(RequestId::new(id).unwrap()).unwrap().status,
                 RequestStatus::Finished(FinishReason::Failed(_))
-            ));
+            );
         }
         assert_eq!(e.inspect().state.allocated_pages, 0);
     }
@@ -762,7 +747,7 @@ fn backend_failures_and_invalid_completions_release_all_owned_state() {
 #[test]
 fn backend_device_timing_is_retained_raw_with_its_step() -> Result<()> {
     let b = FaultyBackend {
-        inner: backend(),
+        inner: backend().described(|facts| facts.device_timing_variants = vec!["test-gemm".into()]),
         fault: Fault::Timed,
     };
     let model = support::model(ModelId::ONE);
@@ -804,7 +789,7 @@ fn backend_device_timing_is_retained_raw_with_its_step() -> Result<()> {
 #[test]
 fn idle_gap_between_separate_requests_is_not_reported_as_gpu_idle() -> Result<()> {
     let b = FaultyBackend {
-        inner: backend(),
+        inner: backend().described(|facts| facts.device_timing_variants = vec!["test-gemm".into()]),
         fault: Fault::Timed,
     };
     let model = support::model(ModelId::ONE);
@@ -953,14 +938,8 @@ struct DelayedTicket {
 }
 impl BackendProvider for DelayedBackend {
     type Ticket = DelayedTicket;
-    fn identity(&self) -> &str {
-        self.inner.identity()
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        self.inner.capabilities()
-    }
-    fn formats(&self) -> BackendFormats {
-        self.inner.formats()
+    fn description(&self) -> &BackendDescription {
+        self.inner.description()
     }
     fn reserve_state(
         &mut self,
@@ -1029,13 +1008,13 @@ fn in_flight_cancel_retains_state_until_completion() {
     assert_eq!(e.inspect().state.sequence_count, 1);
     let events = e.tick(2).unwrap();
     assert_eq!(e.inspect().state.allocated_pages, 0);
-    assert!(matches!(
+    assert_matches!(
         &events[0],
         EngineOutput::Finished(CompletedRequest {
             reason: FinishReason::Cancelled,
             ..
         })
-    ));
+    );
     e.check_invariants().unwrap();
 }
 struct EmptyPolicy;
@@ -1328,10 +1307,10 @@ fn a_failed_request_keeps_its_error_code() {
         assert!(run_to_idle(&mut e, 0));
     });
     let record = e.request(RequestId::ONE).unwrap();
-    assert!(matches!(
+    assert_matches!(
         record.status,
         RequestStatus::Finished(FinishReason::Failed(_))
-    ));
+    );
     assert_eq!(record.termination.error, Some(ErrorCode::Backend));
     assert_eq!(record.termination.stage, Some(RequestStage::Prefill));
     let logged = lines.request(1);

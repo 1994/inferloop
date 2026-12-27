@@ -196,10 +196,9 @@ impl OutputStreamParser {
             .find(REASONING_CLOSE)
             .map(|i| i + self.text_scan)
         else {
-            self.text_scan = floor_boundary(
-                &self.buffer,
-                self.buffer.len().saturating_sub(REASONING_CLOSE.len() - 1),
-            );
+            self.text_scan = self
+                .buffer
+                .floor_char_boundary(self.buffer.len().saturating_sub(REASONING_CLOSE.len() - 1));
             let hold = if flush {
                 self.buffer.len() - self.whitespace_start
             } else {
@@ -243,10 +242,9 @@ impl OutputStreamParser {
             self.phase = Phase::Call;
             return true;
         }
-        self.text_scan = floor_boundary(
-            &self.buffer,
-            self.buffer.len().saturating_sub(TOOL_CALL_OPEN.len() - 1),
-        );
+        self.text_scan = self
+            .buffer
+            .floor_char_boundary(self.buffer.len().saturating_sub(TOOL_CALL_OPEN.len() - 1));
         let hold = if flush {
             self.buffer.len() - self.whitespace_start
         } else {
@@ -478,15 +476,6 @@ pub fn parse_with(
     let mut events = parser.feed(text)?;
     events.extend(parser.finish()?);
     Ok(assemble(events, parser.truncated()))
-}
-
-/// Largest char boundary at or below `index`.
-fn floor_boundary(text: &str, index: usize) -> usize {
-    let mut index = index.min(text.len());
-    while index > 0 && !text.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
 }
 
 /// Longest suffix of `text` that is a proper prefix of `marker`.

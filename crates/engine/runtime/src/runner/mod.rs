@@ -8,10 +8,10 @@ use crate::set::BoundedSet;
 use infer_core::map::BoundedMap;
 use infer_core::{Error, ErrorCode, Result, StateId, StepId};
 use infer_ir::{
-    DeviceCapabilities, ExecutionProgram, ExecutionTiming, FinishedState, KvCacheInspection,
-    ModelIr, PageGrowth, TaskOutput,
+    ExecutionProgram, ExecutionTiming, FinishedState, KvCacheInspection, ModelIr, PageGrowth,
+    TaskOutput,
 };
-use infer_spi::{BackendFeature, BackendProvider, FeatureSupport};
+use infer_spi::{BackendDescription, BackendProvider};
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::sync::OnceLock;
@@ -89,7 +89,6 @@ impl Snapshot {
 }
 struct Shared {
     config: RunnerConfig,
-    encoding: AtomicBool,
     flight_abandoned: AtomicBool,
     batches: Arc<infer_gpu_api::BatchArena<Result<Completion>>>,
     device_thread: OnceLock<Thread>,
@@ -182,43 +181,17 @@ pub struct RunnerTicket {
     device: Option<infer_ir::DeviceTimingSample>,
     done: bool,
 }
-/// The service uses this adapter; direct CLI/quality execution can retain a synchronous backend.
-#[derive(Clone, Copy)]
-enum Multimodal {
-    Enabled,
-    Disabled,
-}
-impl Multimodal {
-    const fn supported(self) -> bool {
-        matches!(self, Self::Enabled)
-    }
-}
 pub struct ThreadedBackend<B: BackendProvider> {
     recycled: infer_gpu_api::Producer<Recycled>,
-    recipe: Option<infer_ir::StateRecipe>,
     jobs: mpsc::SyncSender<Job>,
     submissions: infer_gpu_api::Producer<infer_gpu_api::BatchLease>,
     completions: infer_gpu_api::Consumer<infer_gpu_api::BatchLease>,
     shared: Arc<Shared>,
     resources: infer_spi::ResourcePool,
     marker: PhantomData<B>,
-    identity: String,
-    timing_variants: Vec<String>,
-    capabilities: DeviceCapabilities,
-    device: Option<infer_ir::DeviceIdentity>,
-    kernel_matrix: Option<infer_ir::HardwareKernelMatrix>,
-    formats: infer_ir::BackendFormats,
-    speculation: infer_ir::SpeculationCapability,
+    description: BackendDescription,
     model: ModelIr,
     program: Arc<ExecutionProgram>,
-    weight_backed: bool,
-    multimodal: Multimodal,
-    image_preprocessing: Option<Arc<dyn infer_spi::ImagePreprocessing>>,
-    recompute: bool,
-    prefix_cut: crate::PrefixCut,
-    /// The backend's feature declarations, by [`BackendFeature::index`].
-    features: [FeatureSupport; BackendFeature::ALL.len()],
-    checkpoint: bool,
     active: Option<StepId>,
     state_ids: BoundedSet<StateId>,
     pending_releases: VecDeque<(StateId, FinishedState)>,
@@ -315,7 +288,6 @@ where
         ];
         let shared = Arc::new(Shared {
             config,
-            encoding: AtomicBool::new(false),
             flight_abandoned: AtomicBool::new(false),
             batches: Arc::new(infer_gpu_api::BatchArena::new(
                 config.batch_slots,
@@ -339,7 +311,6 @@ where
         );
         let program = Arc::new(program);
         let runner = Self {
-            recipe: backend.state_recipe().cloned(),
             recycled,
             resources: infer_spi::ResourcePool::new(
                 config
@@ -349,24 +320,7 @@ where
                     .ok_or_else(|| Error::invalid("resource pool dimensions overflow"))?,
             )?,
             marker: PhantomData,
-            identity: backend.identity().into(),
-            timing_variants: backend.device_timing_variants(),
-            capabilities: backend.capabilities(),
-            device: backend.device_identity(),
-            kernel_matrix: backend.kernel_matrix(),
-            formats: backend.formats(),
-            speculation: backend.speculation_capability(),
-            weight_backed: backend.weight_backed_dataflow(),
-            multimodal: if backend.supports_multimodal() {
-                Multimodal::Enabled
-            } else {
-                Multimodal::Disabled
-            },
-            image_preprocessing: backend.image_preprocessing(),
-            recompute: backend.supports_recompute_preemption(),
-            prefix_cut: crate::PrefixCut::from_backend(backend.snapshots_inside_chunk()),
-            features: BackendFeature::ALL.map(|feature| backend.feature(feature)),
-            checkpoint: backend.supports_control_checkpoint(),
+            description: backend.description().clone(),
             jobs,
             submissions,
             completions,

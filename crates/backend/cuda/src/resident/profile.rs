@@ -27,7 +27,7 @@ const MILLIS_PER_SECOND: f32 = 1000.0;
 /// Slot verification graph name used to classify `TimedPhase::Verify` vs `TimedPhase::Decode`.
 const VERIFY_GRAPH_NAME: &str = "slot_verify";
 
-/// Variant labels reported through `BackendProvider::device_timing_variants`.
+/// Variant labels reported through `BackendDescription::device_timing_variants`.
 pub const TIMING_VARIANTS: &[&str] = &[
     "linear",
     "expert_linear",

@@ -17,7 +17,6 @@ use infer_ir::CanonicalRequest;
 use infer_observe::trace::TraceContext;
 use infer_runtime::{CompletedRequest, EngineOutput, RuntimeInspection};
 use serde::Serialize;
-use std::convert::Infallible;
 
 pub fn router(handle: RuntimeHandle) -> Router {
     Router::new()
@@ -160,7 +159,7 @@ pub(super) async fn stream(
                 }
             };
             (
-                Ok::<_, Infallible>(Event::default().event(name).data(data)),
+                Ok::<_, !>(Event::default().event(name).data(data)),
                 (receiver, finished),
             )
         })

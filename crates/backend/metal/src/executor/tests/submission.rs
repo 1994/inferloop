@@ -49,7 +49,7 @@ fn compile_fixture(backend: &MetalBackend) -> Result<ExecutionProgram> {
             PrecisionPlan::f32(),
         )?,
         &kernels,
-        &backend.capabilities(),
+        &backend.description().capabilities,
         1 << 20,
     )
 }

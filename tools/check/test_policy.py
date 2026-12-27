@@ -1,5 +1,6 @@
 """The algorithm-neutrality rule: code in the common layers must not name one algorithm."""
 
+import copy
 import tempfile
 import unittest
 from pathlib import Path
@@ -492,6 +493,26 @@ class ColdPathTest(unittest.TestCase):
 
     def test_the_tree_respects_cold_path_budget(self):
         policy.check_cold_path()
+
+
+class ManifestLintsTest(unittest.TestCase):
+    def test_dropping_a_required_lint_is_rejected(self):
+        for section, lint in (
+            ("rust", "raw_borrows_via_references"),
+            ("rust", "let_underscore_drop_guard"),
+            ("rust", "dead_code_pub_in_binary"),
+            ("rustdoc", "invalid_markdown_table"),
+            ("rustdoc", "unused_footnote_definition"),
+        ):
+            with self.subTest(section=section, lint=lint):
+                lints = copy.deepcopy(policy.WORKSPACE["lints"])
+                lints[section].pop(lint)
+                with self.assertRaises(SystemExit) as raised:
+                    policy.check_workspace_lints(lints)
+                self.assertIn(f"{section}::{lint}", str(raised.exception))
+
+    def test_the_tree_manifests_pass(self):
+        policy.check_manifests()
 
 
 if __name__ == "__main__":

@@ -83,12 +83,8 @@ pub fn dense_baseline(
     if rows == 0 || columns == 0 {
         return Err(Error::invalid("baseline dimensions must be positive"));
     }
-    let vector: Vec<f32> = (0..columns)
-        .map(|i| sample(i, VECTOR_SAMPLE_SEED))
-        .collect();
-    let values: Vec<bf16> = (0..count)
-        .map(|i| bf16::from_f32(sample(i, WEIGHT_SAMPLE_SEED)))
-        .collect();
+    let vector: Vec<f32> = Vec::from_fn(columns, |i| sample(i, VECTOR_SAMPLE_SEED));
+    let values: Vec<bf16> = Vec::from_fn(count, |i| bf16::from_f32(sample(i, WEIGHT_SAMPLE_SEED)));
     let expected: Vec<f32> = values
         .chunks_exact(columns)
         .map(|row| row.iter().zip(&vector).map(|(w, x)| w.to_f32() * x).sum())

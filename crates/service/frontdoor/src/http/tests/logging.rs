@@ -9,7 +9,6 @@ use axum::middleware::from_fn;
 use axum::routing::get;
 use futures_util::{StreamExt, stream};
 use infer_core::RequestId;
-use std::convert::Infallible;
 use std::io::{Error as IoError, Result as IoResult, Write};
 use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
@@ -70,7 +69,7 @@ fn app() -> Router {
                     };
                     let chunks = stream::iter(["a", "b", "c"]).map(move |chunk| {
                         let _held = &pending;
-                        Ok::<_, Infallible>(chunk)
+                        Ok::<_, !>(chunk)
                     });
                     Body::from_stream(chunks)
                 }

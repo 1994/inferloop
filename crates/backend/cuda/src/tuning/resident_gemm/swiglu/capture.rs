@@ -97,15 +97,13 @@ impl Captured {
         let length = m
             .checked_mul(k)
             .ok_or_else(|| Error::invalid("SwiGLU input extent"))?;
-        let values = (0..length)
-            .map(|i| {
-                (f32::from(
-                    u16::try_from((i % SAMPLE_PERIOD) * SAMPLE_STRIDE % SAMPLE_PERIOD)
-                        .unwrap_or_default(),
-                ) - SAMPLE_CENTER)
-                    / SAMPLE_DIVISOR
-            })
-            .collect();
+        let values = Vec::from_fn(length, |i| {
+            (f32::from(
+                u16::try_from((i % SAMPLE_PERIOD) * SAMPLE_STRIDE % SAMPLE_PERIOD)
+                    .unwrap_or_default(),
+            ) - SAMPLE_CENTER)
+                / SAMPLE_DIVISOR
+        });
         // The graph retains every allocation it records, so only the outputs stay here.
         let runtime = device.runtime();
         let input = runtime.upload::<f32>(values)?;

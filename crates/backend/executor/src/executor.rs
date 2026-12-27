@@ -143,16 +143,6 @@ impl<D: IdleBufferIo, K> Executor<D, K> {
         self.arena.release_sequence(id)
     }
 
-    #[must_use]
-    pub fn reusable_prefix_for(&self, state: StateId, tokens: &[u32], maximum: usize) -> usize {
-        self.arena.reusable_prefix_for(state, tokens, maximum)
-    }
-
-    #[must_use]
-    pub fn reusable_prefix(&self, tokens: &[u32], maximum: usize) -> usize {
-        self.arena.reusable_prefix(tokens, maximum)
-    }
-
     /// # Errors
     /// Rejects a frontier or page transition error from the arena.
     pub fn reuse_prefix(&mut self, id: StateId, tokens: &[u32], maximum: usize) -> Result<usize> {

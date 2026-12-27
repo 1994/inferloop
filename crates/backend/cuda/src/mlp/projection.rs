@@ -230,11 +230,7 @@ impl ProjectionWeight {
                 codes.shape() == code_shape(*format, rows, columns)
             }
         };
-        if valid {
-            Ok(())
-        } else {
-            Err(Error::invalid("MLP projection dimensions/scales"))
-        }
+        valid.ok_or_else(|| Error::invalid("MLP projection dimensions/scales"))
     }
 
     /// The weight in the form the projection contract takes.

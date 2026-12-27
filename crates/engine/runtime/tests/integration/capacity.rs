@@ -3,12 +3,13 @@ use std::sync::Arc;
 
 use infer_core::{Error, ErrorCode, FinishReason, ModelId, RequestId, Result, StateId};
 use infer_ir::{
-    CanonicalRequest, DeviceCapabilities, ExecutionProgram, ExecutionTask, ModelIr, PrecisionPlan,
-    StepPlan, TaskOutput,
+    CanonicalRequest, ExecutionProgram, ExecutionTask, ModelIr, PrecisionPlan, StepPlan, TaskOutput,
 };
 use infer_kernel_api::KernelRegistry;
 use infer_runtime::{Engine, RuntimeConfig};
-use infer_spi::{BackendProvider, ResourceCommand, ResourceTicket, execute_resource};
+use infer_spi::{
+    BackendDescription, BackendProvider, ResourceCommand, ResourceTicket, execute_resource,
+};
 use support::ProtocolBackend;
 
 /// Injects the two resource-lane rejections the scene needs on top of the declared double.
@@ -19,14 +20,8 @@ struct Backpressure {
 }
 impl BackendProvider for Backpressure {
     type Ticket = <ProtocolBackend as BackendProvider>::Ticket;
-    fn identity(&self) -> &str {
-        self.inner.identity()
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        self.inner.capabilities()
-    }
-    fn formats(&self) -> infer_ir::BackendFormats {
-        self.inner.formats()
+    fn description(&self) -> &BackendDescription {
+        self.inner.description()
     }
     fn validate_program(&self, m: &ModelIr, p: &ExecutionProgram) -> Result<()> {
         self.inner.validate_program(m, p)

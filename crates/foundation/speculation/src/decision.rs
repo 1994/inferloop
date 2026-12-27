@@ -189,15 +189,11 @@ fn validate_decisions(
                     offset + 1 < width && stochastic
                 }
             };
-            if lanes
+            lanes
                 .iter()
                 .enumerate()
                 .all(|(offset, decision)| fits(offset, *decision))
-            {
-                Ok(())
-            } else {
-                Err(Error::invariant("a device decision contradicts its lane"))
-            }
+                .ok_or_else(|| Error::invariant("a device decision contradicts its lane"))
         }
     }
 }

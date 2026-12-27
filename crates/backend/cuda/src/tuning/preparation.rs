@@ -70,7 +70,7 @@ pub(super) fn read_stamp(table: &Path, stamp: &Path) -> Option<Prepared> {
 }
 
 pub(super) fn write_stamp(stamp: &Path, prepared: Prepared) -> io::Result<()> {
-    let temporary = stamp.with_extension(format!("{}.tmp", id()));
+    let temporary = stamp.with_added_extension(format!("{}.tmp", id()));
     write(&temporary, prepared.render())?;
     rename(&temporary, stamp)
 }

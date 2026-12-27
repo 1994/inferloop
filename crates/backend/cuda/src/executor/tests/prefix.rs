@@ -2,7 +2,6 @@ use super::super::prefix::*;
 use crate::executor::prefix_state::ProgramSnapshot;
 use infer_core::{Error, ErrorCode, Fault, Result};
 use infer_state::cache::{PrefixReuse, SnapshotScan};
-use std::convert::Infallible;
 use std::result::Result as StdResult;
 
 fn entry(tokens: &[u32], bytes: u64) -> CachedPrefix {
@@ -24,11 +23,11 @@ fn cache(bytes: u64) -> Result<PrefixCache> {
 struct ReadTokens;
 impl PrefixReuse<Snapshot> for ReadTokens {
     type Output = Vec<u32>;
-    type Error = Infallible;
+    type Error = !;
     fn compatible(&self, _: &[u32], _: &Snapshot) -> bool {
         true
     }
-    fn reuse(&mut self, tokens: &[u32], _: &Snapshot) -> StdResult<Vec<u32>, Infallible> {
+    fn reuse(&mut self, tokens: &[u32], _: &Snapshot) -> StdResult<Vec<u32>, !> {
         Ok(tokens.to_vec())
     }
 }

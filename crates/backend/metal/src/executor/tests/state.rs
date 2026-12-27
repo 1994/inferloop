@@ -77,12 +77,12 @@ fn recipe_matches_buffers(kv_cache: KvCacheEncoding) -> Result<()> {
         assert_eq!(host, layout.host_bytes);
         let hidden = sequence.hidden.raw().contents();
         let table = sequence.page_table.raw().contents();
-        let tokens = sequence.tokens.as_ptr();
+        let tokens = sequence.record.tokens.as_ptr();
         backend.reset_state(id)?;
         let sequence = &backend.executor.arena.sequences()[&id];
         assert_eq!(sequence.hidden.raw().contents(), hidden);
         assert_eq!(sequence.page_table.raw().contents(), table);
-        assert_eq!(sequence.tokens.as_ptr(), tokens);
+        assert_eq!(sequence.record.tokens.as_ptr(), tokens);
         assert_eq!(sequence.blocks.len(), 0);
         assert!(sequence.table_mirror.iter().all(|index| *index == u32::MAX));
         backend.release_state(id)?;

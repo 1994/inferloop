@@ -6,7 +6,7 @@ use super::loading::{
     upload_bytes, upload_weight,
 };
 use super::pass::{PassRun, PassTables};
-use super::{MetalBackend, MetalConfig, MetalTicket, u32_size};
+use super::{MetalBackend, MetalConfig, MetalStepBackend, MetalTicket, u32_size};
 use crate::constants::{F32_BYTES, MAX_MTP_DEPTH, MIB, MTP_KV_OFFSET};
 use crate::device::{Bindings, Bound, Dispatch, MetalDevice, Pipeline, RowTables};
 use infer_core::{Error, ErrorCode, RequestId, Result, StageId, StateId, TensorId};
@@ -426,7 +426,7 @@ impl MetalMtpDraft {
             self.encode_draft_body(&command, &tables, state, hidden_width, vocab_size)
         })?;
         if let Some(seq) = self.draft.executor.arena.sequence_mut(state) {
-            seq.tokens.push(token);
+            seq.record.tokens.push(token);
         }
         let hidden = read_f32(&hidden_buf, hidden_width)?;
         let logits = read_f32(&logits_buf, vocab_size)?;
@@ -746,23 +746,18 @@ fn argmax_token(logits: &[f32]) -> Result<u32> {
     u32::try_from(best_idx).map_err(|_| Error::invalid("token index overflow"))
 }
 
-impl MetalBackend {
+impl MetalStepBackend {
+    /// Draft tokens proposed per decode step; zero without a loaded draft.
     pub(super) fn draft_depth(&self) -> usize {
-        self.executor
-            .backend
-            .mtp
+        self.mtp
             .as_deref()
             .map(MetalMtpDraft::depth)
-            .or_else(|| {
-                self.executor
-                    .backend
-                    .block_draft
-                    .as_deref()
-                    .map(MetalBlockDraft::depth)
-            })
+            .or_else(|| self.block_draft.as_deref().map(MetalBlockDraft::depth))
             .unwrap_or(0)
     }
+}
 
+impl MetalBackend {
     pub(super) fn submit_speculative(
         &mut self,
         program: &ExecutionProgram,
@@ -811,8 +806,8 @@ impl MetalBackend {
                 .arena
                 .sequence_mut(task.state)
                 .ok_or_else(|| Error::invariant("speculative sequence missing"))?;
-            let committed_len = seq.tokens.len();
-            let capacity = seq.capacity;
+            let committed_len = seq.record.tokens.len();
+            let capacity = seq.record.capacity;
             let candidates = seq.speculation.as_mut().map_or(0, |spec| {
                 spec.draft_candidates(task, committed_len, capacity, active_sequences)
             });
@@ -841,7 +836,7 @@ impl MetalBackend {
     ) -> Result<(ModelOutput, usize, usize)> {
         let (start, end, new_tokens) = {
             let seq = self.sequence(task.state)?;
-            let start = seq.tokens.len();
+            let start = seq.record.tokens.len();
             let delta = task.tokens.delta(start)?.to_vec();
             (start, task.tokens.len(), delta)
         };
@@ -873,7 +868,7 @@ impl MetalBackend {
                 |spec| (spec.last_hidden().to_vec(), spec.draft_position()),
             );
             let synced = start == 0 || (draft_pos == start && prev.len() == hidden_width);
-            task.tokens.commit(&mut seq.tokens)?;
+            task.tokens.commit(&mut seq.record.tokens)?;
             seq.pending_prefix = None;
             let want_greedy = self.executor.graph.logits.is_some() && greedy_readout(task, seq);
             (prev, synced, want_greedy, task.tokens.readout())
@@ -954,8 +949,8 @@ impl MetalBackend {
         let snapshot = self.snapshot_recurrent(task.state)?;
         let verify_tokens = {
             let seq = self.sequence(task.state)?;
-            let mut tokens = Vec::with_capacity(seq.tokens.len() + chain.len());
-            tokens.extend_from_slice(&seq.tokens);
+            let mut tokens = Vec::with_capacity(seq.record.tokens.len() + chain.len());
+            tokens.extend_from_slice(&seq.record.tokens);
             tokens.extend_from_slice(&chain);
             tokens
         };
@@ -999,7 +994,7 @@ impl MetalBackend {
                 .ok_or_else(|| Error::invariant("speculation session missing"))?;
             let verdict = spec.settle(
                 task,
-                &mut seq.tokens,
+                &mut seq.record.tokens,
                 &chain,
                 TargetDecisions::Host,
                 |idx| &verify_logits[idx],
@@ -1053,8 +1048,8 @@ impl MetalBackend {
         committed_len: usize,
     ) -> Result<(TokenBuffer, ExecutionTask)> {
         let seq = self.sequence(task.state)?;
-        let mut tokens = Vec::with_capacity(seq.tokens.len() + chain.len());
-        tokens.extend_from_slice(&seq.tokens);
+        let mut tokens = Vec::with_capacity(seq.record.tokens.len() + chain.len());
+        tokens.extend_from_slice(&seq.record.tokens);
         tokens.extend_from_slice(chain);
         let buf = TokenBuffer::from(tokens);
         let verify_task = ExecutionTask {
@@ -1120,7 +1115,7 @@ impl MetalBackend {
                 .ok_or_else(|| Error::invariant("speculation session missing"))?;
             let verdict = spec.settle(
                 task,
-                &mut seq.tokens,
+                &mut seq.record.tokens,
                 &chain,
                 TargetDecisions::Host,
                 |idx| &verify_logits[idx],
@@ -1193,8 +1188,8 @@ impl MetalBackend {
             let replay_slice = &chain[..=accepted.len()];
             let replay_tokens = {
                 let seq = self.sequence(state)?;
-                let mut tokens = Vec::with_capacity(seq.tokens.len() + replay_slice.len());
-                tokens.extend_from_slice(&seq.tokens);
+                let mut tokens = Vec::with_capacity(seq.record.tokens.len() + replay_slice.len());
+                tokens.extend_from_slice(&seq.record.tokens);
                 tokens.extend_from_slice(replay_slice);
                 tokens
             };
@@ -1222,7 +1217,7 @@ impl MetalBackend {
                 .arena
                 .sequence_mut(state)
                 .ok_or_else(|| Error::invariant("speculative sequence missing after replay"))?;
-            seq.tokens.extend_from_slice(replay_slice);
+            seq.record.tokens.extend_from_slice(replay_slice);
             Ok(dispatches)
         } else {
             self.executor.arena.truncate_sequence_kv(
@@ -1295,8 +1290,8 @@ impl MetalBackend {
             let replay_slice = &chain[..=accepted.len()];
             let replay_tokens = {
                 let seq = self.sequence(state)?;
-                let mut tokens = Vec::with_capacity(seq.tokens.len() + replay_slice.len());
-                tokens.extend_from_slice(&seq.tokens);
+                let mut tokens = Vec::with_capacity(seq.record.tokens.len() + replay_slice.len());
+                tokens.extend_from_slice(&seq.record.tokens);
                 tokens.extend_from_slice(replay_slice);
                 tokens
             };
@@ -1324,7 +1319,7 @@ impl MetalBackend {
                 .arena
                 .sequence_mut(state)
                 .ok_or_else(|| Error::invariant("speculative sequence missing after replay"))?;
-            seq.tokens.extend_from_slice(replay_slice);
+            seq.record.tokens.extend_from_slice(replay_slice);
             dispatches
         } else {
             self.executor.arena.truncate_sequence_kv(
@@ -1366,7 +1361,7 @@ impl MetalBackend {
                 .speculation
                 .as_ref()
                 .map_or_default(|s| s.last_hidden().to_vec());
-            (seq.tokens.clone(), hidden)
+            (seq.record.tokens.clone(), hidden)
         };
         let mut dispatches = 0usize;
         for step_idx in 0..candidates {

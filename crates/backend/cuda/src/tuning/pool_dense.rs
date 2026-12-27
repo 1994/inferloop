@@ -31,6 +31,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use std::cell::Cell;
 use std::collections::BTreeMap;
+#[cfg(test)]
+use std::mem::DropGuard;
 use std::sync::{Mutex, OnceLock};
 
 /// Name of this family's records in the tuning table.
@@ -519,7 +521,7 @@ std::thread_local! {
 }
 #[cfg(test)]
 pub(crate) fn recorded_choice(choice: Choice) -> Choice {
-    if PRIVATE_REFERENCE.with(Cell::get) {
+    if PRIVATE_REFERENCE.get() {
         Choice::Gemv
     } else {
         choice
@@ -527,13 +529,9 @@ pub(crate) fn recorded_choice(choice: Choice) -> Choice {
 }
 #[cfg(test)]
 pub(crate) fn with_private_reference<T>(run: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            PRIVATE_REFERENCE.with(|enabled| enabled.set(self.0));
-        }
-    }
-    let _restore = Restore(PRIVATE_REFERENCE.with(|enabled| enabled.replace(true)));
+    let _restore = DropGuard::new(PRIVATE_REFERENCE.replace(true), |prev| {
+        PRIVATE_REFERENCE.set(prev);
+    });
     run()
 }
 

@@ -115,20 +115,6 @@ impl<P: KvPrefix> KvPages<P> {
     pub fn contains_prefix_where(&self, tokens: &[u32], compatible: impl Fn(&P) -> bool) -> bool {
         self.prefixes.contains_where(tokens, compatible)
     }
-    #[must_use]
-    pub fn matched_tokens(&self, tokens: &[u32], maximum: usize) -> usize {
-        self.prefixes.matched_tokens(tokens, maximum)
-    }
-    #[must_use]
-    pub fn matched_tokens_where(
-        &self,
-        tokens: &[u32],
-        maximum: usize,
-        compatible: impl Fn(&P) -> bool,
-    ) -> usize {
-        self.prefixes
-            .matched_tokens_where(tokens, maximum, compatible)
-    }
     /// # Errors
     /// Returns stale-lease, reference overflow, or duplicate-table errors.
     pub fn retain(&mut self, leases: &[BlockLease]) -> Result<()> {
