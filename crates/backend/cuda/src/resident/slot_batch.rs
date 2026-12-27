@@ -1001,7 +1001,6 @@ impl SlotPool {
                 width,
                 table_root: None,
                 lanes_attention: None,
-                burst: None,
                 pool_vendor: Some(vendor),
             };
             Self::build_pool_graphs(

@@ -24,7 +24,6 @@ use crate::resident::DeviceProgram;
 use crate::resident::HiddenReadout;
 use crate::resident::LaneReadout;
 use crate::resident::MediaRows;
-use crate::resident::prefill_burst::{self, PromptBurst, SEGMENT_ROWS};
 use crate::resident::self_draft::SelfDraftSlotInput;
 pub(super) use crate::resident::slot_batch::SlotPool;
 use infer_core::{Error, ErrorCode, Result, SessionId, StateId};
@@ -48,10 +47,6 @@ use std::time::Instant;
 /// Spacing of automatic pool widths; at most this many lanes minus one go unused.
 const POOL_WIDTH_STEP: usize = 4;
 const POOL_CAPTURE_ATTEMPTS: usize = 5;
-/// Prompts one step needs before any multi-sequence graph is worth its padded rows.
-const MIN_BURST_PROMPTS: usize = 2;
-/// A rung replays every row: at most this many segments per prompt still beats the worker.
-const MAX_SEGMENTS_PER_PROMPT: usize = 4;
 
 /// Whether opportunistic intermediate prefix snapshots should be skipped to avoid thrashing
 /// the device budget on every `PREFIX_GRANULARITY` boundary.
@@ -747,7 +742,6 @@ impl CudaExecutor {
             .collect();
         // Pool capture belongs to admission; submission only replays prepared graphs.
         while self.run_ragged(tasks, &mut outputs, snapshots).await? {}
-        self.run_burst(tasks, &mut outputs, snapshots).await?;
         let mut index = 0;
         while index < tasks.len() {
             if outputs[index].is_some() {
@@ -1116,7 +1110,6 @@ impl CudaExecutor {
         self.drafter.attach(self.loaded.device(), pool, head)?;
         self.build_homes(attempt, capacity, prompt_width);
         self.build_ragged(baseline, envelope);
-        self.build_burst(baseline, envelope);
         profiling::memory(
             self.profile_output(),
             attempt,
@@ -1219,11 +1212,7 @@ impl CudaExecutor {
         });
         match worker {
             Ok((program, draft)) => {
-                self.worker = Some(super::Worker {
-                    program,
-                    draft,
-                    bursts: Vec::new(),
-                });
+                self.worker = Some(super::Worker { program, draft });
             }
             Err(error) => tracing::warn!(
                 target: "infer::executor",
@@ -1253,194 +1242,6 @@ impl CudaExecutor {
                 }
             }
         }
-    }
-
-    /// Capture the multi-sequence prompt graph over the resident slots. Its absence only means
-    /// concurrent prompts replay one by one on the worker.
-    fn build_burst(&mut self, baseline: u64, envelope: u64) {
-        let Some(pool) = self.slots.as_ref() else {
-            return;
-        };
-        if self.ragged.is_some()
-            || self.worker.is_none()
-            || self.loaded.has_ple()
-            || pool.verify().is_some()
-            || self.drafter.pool().is_some()
-            || !self.draft_pooling().prompt_burst()
-            || self.homes.iter().any(Option::is_none)
-        {
-            return;
-        }
-        let capacity = pool.capacity();
-        let width = pool.width();
-        let remaining = self.allocatable().map_or(0, |free| {
-            envelope.saturating_sub(baseline.saturating_sub(free))
-        });
-        let mut programs: Vec<&mut DeviceProgram> = self
-            .homes
-            .iter_mut()
-            .flatten()
-            .map(|home| &mut home.program)
-            .collect();
-        // The quote funded these graphs; never let the serving pool shrink to pay for them.
-        let rungs = prefill_burst::rungs(width);
-        if rungs.is_empty() {
-            return;
-        }
-        let Some(worker) = self.worker.as_mut() else {
-            return;
-        };
-        let worker_rows = worker.program.prefill_width();
-        let required = self
-            .loaded
-            .prompt_burst_bytes(width, worker_rows)
-            .unwrap_or(u64::MAX);
-        if required > remaining {
-            tracing::info!(target: "infer::executor", required, remaining,
-                "serving envelope leaves no room for multi-sequence prompt graphs");
-            return;
-        }
-        tracing::info!(target: "infer::executor", required, remaining,
-            "capturing multi-sequence prompt graphs");
-        let bursts = capture_bursts(&self.loaded, capacity, &mut programs, worker, &rungs);
-        worker.bursts = bursts;
-        // An estimate can miss capture overhead; the serving pool must not pay for that.
-        let free = self
-            .loaded
-            .device()
-            .allocatable_memory_bytes(ColdPath::legacy_step_boundary());
-        if free.is_ok_and(|free| baseline.saturating_sub(free) > envelope) {
-            tracing::info!(target: "infer::executor", envelope,
-                "multi-sequence prompt graphs exceeded the envelope; prompts replay on the worker");
-            worker.bursts.clear();
-        }
-    }
-
-    /// Whether this task's whole input fits one segment of the multi-sequence prompt graph.
-    fn burst_eligible(&self, task: &ExecutionTask) -> Option<usize> {
-        if task.media.is_some() || matches!(task.tokens, ExecutionInput::Decode { .. }) {
-            return None;
-        }
-        let state = self.states.get(&task.state)?;
-        let home = state.home?;
-        let count = task.tokens.delta(state.history.len()).ok()?.len();
-        (state.slot.is_none()
-            && !state.poisoned
-            && state.speculation.is_none()
-            && state.draft.is_none()
-            && !state.holds_media()
-            && is_compact_readout(state.readout)
-            && task.tokens.readout() != OutputReadout::Full
-            && (1..=SEGMENT_ROWS).contains(&count))
-        .then_some(home)
-    }
-
-    /// Replay every eligible prompt of this step through one graph, reading each weight once.
-    /// A step whose prompts would mostly pad their rung stays on the narrower worker graph.
-    async fn run_burst(
-        &mut self,
-        tasks: &[ExecutionTask],
-        outputs: &mut [Option<TaskOutput>],
-        snapshots: &mut Vec<PendingSnapshot>,
-    ) -> Result<()> {
-        if self.loaded.has_ple() || self.worker.as_ref().is_none_or(|w| w.bursts.is_empty()) {
-            return Ok(());
-        }
-        let selected: Vec<(usize, usize)> = tasks
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| outputs[*index].is_none())
-            .filter_map(|(index, task)| Some((index, self.burst_eligible(task)?)))
-            .collect();
-        let required = selected
-            .iter()
-            .map(|&(_, slot)| slot + 1)
-            .max()
-            .unwrap_or(0);
-        let rung = self.worker.as_ref().and_then(|worker| {
-            worker
-                .bursts
-                .iter()
-                .position(|burst| burst.segments() >= required)
-                .filter(|&rung| burst_pays(selected.len(), worker.bursts[rung].segments()))
-        });
-        let Some(rung) = rung else {
-            return Ok(());
-        };
-        let mut owned = Vec::with_capacity(selected.len());
-        for &(index, segment) in &selected {
-            let state = self
-                .states
-                .get_mut(&tasks[index].state)
-                .ok_or_else(|| Error::invariant("validated CUDA state"))?;
-            let position = state.history.len();
-            if position == 0 {
-                state.program.reset_async().await?;
-            }
-            owned.push((
-                segment,
-                tasks[index].tokens.delta(position)?.to_vec(),
-                position,
-            ));
-        }
-        let lanes: Vec<_> = owned
-            .iter()
-            .zip(&selected)
-            .map(
-                |((segment, tokens, position), &(index, _))| prefill_burst::Lane {
-                    segment: *segment,
-                    tokens,
-                    position: *position,
-                    readout: tasks[index].tokens.readout(),
-                },
-            )
-            .collect();
-        let device = self.loaded.device();
-        let burst = self
-            .worker
-            .as_mut()
-            .and_then(|worker| worker.bursts.get_mut(rung))
-            .ok_or_else(|| Error::invariant("prompt burst"))?;
-        let logits = profiling::phase_async(
-            ExecutionPhase::PrefillBurst,
-            burst.run_async(device, &lanes),
-        )
-        .await?;
-        let inside = self.keeps_rows_inside_replay();
-        for ((&(index, slot), lane), logits) in selected.iter().zip(&lanes).zip(logits) {
-            let task = &tasks[index];
-            let state = self.states.get_mut(&task.state);
-            let state = state.ok_or_else(|| Error::invariant("validated CUDA state"))?;
-            state.program.note_burst(lane.position + lane.tokens.len());
-            task.tokens.commit(&mut state.history)?;
-            let output = state.output(task.tokens.readout(), None, logits);
-            if !should_skip_intermediate_snapshot_for(
-                &self.loaded,
-                &self.ledger,
-                self.slots.is_none(),
-                task,
-            ) && let Some(covered) = reusable_prefix(state, task, inside)
-                && let Some(snapshot) = capture_slot_snapshot(
-                    &self.loaded,
-                    self.slots.as_mut(),
-                    &self.drafter,
-                    state,
-                    (slot, covered),
-                    None,
-                )?
-            {
-                snapshots.push(PendingSnapshot {
-                    snapshot,
-                    coalesce_pin: task.publish_prefix.is_some(),
-                    session: state.session,
-                });
-            }
-            outputs[index] = Some(TaskOutput {
-                request: task.request,
-                output,
-            });
-        }
-        Ok(())
     }
 
     /// Widest pool the device can fund, trying every width down to two.
@@ -1909,41 +1710,6 @@ fn lease_slots(
 /// the reported growth and the ledger disagree.
 pub(super) fn pages_exhausted() -> Error {
     Error::new(ErrorCode::Capacity, "slot KV pages exhausted")
-}
-
-/// Every rung over the first programs, widest first so narrower rungs view its storage. Any
-/// failure leaves no rung: prompts then replay on the worker.
-fn capture_bursts(
-    loaded: &LoadedModel,
-    capacity: usize,
-    programs: &mut [&mut DeviceProgram],
-    worker: &mut super::Worker,
-    rungs: &[usize],
-) -> Vec<PromptBurst> {
-    let mut bursts: Vec<PromptBurst> = Vec::new();
-    for &segments in rungs.iter().rev() {
-        let (nvfp4, worker_external) = worker.program.burst_shared();
-        let shared = prefill_burst::Shared {
-            nvfp4,
-            wider: bursts.first(),
-            worker_external,
-        };
-        let built = loaded.prompt_burst(capacity, &mut programs[..segments], shared);
-        match built {
-            Ok(burst) => bursts.push(burst),
-            Err(error) => {
-                tracing::info!(target: "infer::executor", segments, %error,
-                    "multi-sequence prompt graph unavailable; prompts replay on the worker");
-                return Vec::new();
-            }
-        }
-    }
-    bursts.reverse();
-    bursts
-}
-
-pub(super) const fn burst_pays(prompts: usize, segments: usize) -> bool {
-    prompts >= MIN_BURST_PROMPTS && prompts * MAX_SEGMENTS_PER_PROMPT >= segments
 }
 
 /// Bind newly assigned sequences into their slots, replay one decode step for every

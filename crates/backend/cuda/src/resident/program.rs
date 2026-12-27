@@ -113,7 +113,7 @@ pub struct DeviceProgram {
     sparse_states: BTreeMap<TensorId, usize>,
     fp8_states: narrow_kv::NarrowCaches,
     lane_external: Vec<Allocation<f32>>,
-    // The allocation the external rows view, which a prompt burst views too.
+    // The allocation the external rows view.
     lane_external_memory: Allocation<f32>,
     // Media feature rows the prompt graphs read.
     media: MediaFeatureStore,
@@ -363,7 +363,6 @@ impl DeviceProgram {
             width: weights.batch_width,
             table_root: None,
             lanes_attention: None,
-            burst: None,
             pool_vendor: None,
         };
         self.batch = Some(builder.build()?);
@@ -635,7 +634,6 @@ impl DeviceProgram {
             width: weights.batch_width,
             table_root: None,
             lanes_attention: None,
-            burst: None,
             pool_vendor: None,
         }
         .build_program(geometry, arena, metadata, fusion, forward_captured)
@@ -1164,28 +1162,16 @@ impl DeviceProgram {
         self.next_position = position;
     }
 
-    /// Resident state tensors of this program, one vector per state id.
-    ///
-    /// Prefix caching snapshots these with device-to-device copies and restores them into a
-    /// later sequence, so the buffers must stay reachable after capture.
-    /// A resident slot's state, KV and block table for a multi-sequence prompt capture.
-    pub(super) const fn burst_binding(
-        &mut self,
-    ) -> (&mut States, &mut narrow_kv::NarrowCaches, &Allocation<i32>) {
-        (&mut self.states, &mut self.fp8_states, &self.table)
-    }
-
-    /// The projection workspace multi-sequence prompt graphs share with this worker.
-    pub(crate) const fn burst_shared(&mut self) -> (&mut nvfp4_gemm::Workspace, &Allocation<f32>) {
-        (&mut self.nvfp4, &self.lane_external_memory)
-    }
-
-    /// Record that a multi-sequence prompt graph advanced this resident state to `end`.
-    pub(crate) const fn note_burst(&mut self, end: usize) {
+    /// Record that a graph shared with other sequences advanced this resident state to `end`.
+    pub(crate) const fn advance_shared(&mut self, end: usize) {
         self.next_position = end;
         self.last_batch = None;
     }
 
+    /// Resident state tensors of this program, one vector per state id.
+    ///
+    /// Prefix caching snapshots these with device-to-device copies and restores them into a
+    /// later sequence, so the buffers must stay reachable after capture.
     #[must_use]
     pub const fn states(&self) -> &States {
         &self.states

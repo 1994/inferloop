@@ -48,11 +48,4 @@ impl DraftPooling {
     pub const fn completes_privately(self, states: usize, roofline: Option<usize>) -> bool {
         !self.requires_pool() && (states <= 1 || matches!(roofline, Some(1)))
     }
-
-    /// Whether concurrent prompts may share one multi-sequence prompt graph. A pooled proposal
-    /// follows each prompt through that prompt's own graph and its feature rows.
-    #[must_use]
-    pub const fn prompt_burst(self) -> bool {
-        matches!(self, Self::Separate)
-    }
 }

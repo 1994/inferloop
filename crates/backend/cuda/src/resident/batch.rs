@@ -69,9 +69,7 @@ use crate::resident::weights::exact_lm_head::matches_hidden_lm_head;
 use infer_core::{Error, ErrorCode, Result, TensorId};
 use infer_cuda_kernels::contract::MediaFeatureRowsPlan;
 use infer_cuda_kernels::contract::{DecodePlan, VerifyDecodeBf16Buffers, VerifyDecodeBuffers};
-use infer_cuda_kernels::contract::{
-    EmbeddingBatchPlan, LMHEAD_MAX_BATCH_ROWS, LastRowsKind, LastRowsPlan, Recording,
-};
+use infer_cuda_kernels::contract::{EmbeddingBatchPlan, LMHEAD_MAX_BATCH_ROWS, Recording};
 use infer_ir::{
     DataflowGraph, FusedRun, RouteScoring, StateKind, TensorNode, TensorOp, TensorStorage,
 };
@@ -283,8 +281,6 @@ pub(super) struct BatchBuilder<'a> {
     pub table_root: Option<RowMajor<'a, i32>>,
     /// Scratch of that graph's lane-batched attention.
     pub lanes_attention: Option<&'a mut attention_lanes::Workspace>,
-    /// Set while capturing a multi-sequence prompt graph.
-    pub burst: Option<BurstBinding<'a>>,
 }
 
 /// Decode-only slot graph: lane `i` reads and writes the slot pool's `i`-th state set,
@@ -1547,196 +1543,6 @@ impl BatchBuilder<'_> {
         record_narrow(scope, node, arena, (self.weights, profile))
     }
 
-    /// A sequential node of a multi-sequence prompt graph records once per segment, against
-    /// that segment's rows, slot state and block table. Row-independent nodes never come here.
-    fn record_burst_state(&mut self, scope: &Recording<'_>, node: &TensorNode) -> Result<bool> {
-        let dynamic = !node
-            .inputs
-            .iter()
-            .any(|id| self.weights.constants.contains_key(id));
-        let sequential = match node.op {
-            TensorOp::Conv { .. } | TensorOp::Delta { .. } => true,
-            TensorOp::Rope { .. } | TensorOp::Attention { .. } => dynamic,
-            _ => !node.states.is_empty(),
-        };
-        if !sequential {
-            return Ok(false);
-        }
-        let mut binding = self
-            .burst
-            .take()
-            .ok_or_else(|| error("prompt burst binding"))?;
-        let result = binding.segments.iter_mut().try_for_each(|segment| {
-            if let Some(lowered) = binding.recurrent.lowering(node, self.weights)? {
-                if lowered.1 == RecurrentLowering::Rows {
-                    return Err(error("prompt burst needs the chunked recurrent path"));
-                }
-                return binding.recurrent.record(
-                    scope,
-                    node,
-                    &segment.arena,
-                    self.weights,
-                    segment.states,
-                    segment.info,
-                    lowered,
-                );
-            }
-            let mut no_fusion = None;
-            let (metadata, mode) = match (&node.op, segment.rotary) {
-                (TensorOp::Rope { .. }, Some(rotary)) => (rotary, CaptureMode::PrefillRotary),
-                _ => (segment.info, CaptureMode::Prefill),
-            };
-            Capture {
-                device: self.device,
-                scope,
-                arena: &mut segment.arena,
-                weights: self.weights,
-                nvfp4: self.nvfp4,
-                attention: self.attention,
-                states: segment.states,
-                fp8_states: segment.fp8,
-                metadata: buffer(metadata)?,
-                table: buffer(segment.table)?,
-                external: buffer(self.external)?,
-                capacity: self.capacity,
-                fusion: &mut no_fusion,
-                mode,
-            }
-            .record(node)
-        });
-        self.burst = Some(binding);
-        result.map(|()| true)
-    }
-
-    fn record_prompt_row(
-        &mut self,
-        scope: &Recording<'_>,
-        node: &TensorNode,
-        arena: &ActivationArena,
-        row: &Allocation<f32>,
-        prefill_info: &Allocation<i32>,
-    ) -> Result<()> {
-        if self.burst.is_some() {
-            return self.record_burst_logits(scope, node, arena);
-        }
-        prompt_logits::record(
-            scope,
-            node,
-            arena,
-            self.weights,
-            self.nvfp4,
-            (row, prefill_info),
-        )
-        .map(drop)
-    }
-
-    /// Project only each segment's last row onto the vocabulary, one weight read for all.
-    fn record_burst_logits(
-        &mut self,
-        scope: &Recording<'_>,
-        node: &TensorNode,
-        arena: &ActivationArena,
-    ) -> Result<()> {
-        let binding = self
-            .burst
-            .as_mut()
-            .ok_or_else(|| error("prompt burst binding"))?;
-        let columns = arena.get(node.inputs[0]).map_err(error)?.len() / arena.lanes();
-        let plan = LastRowsPlan {
-            kind: LastRowsKind::Segments {
-                segment_rows: binding.segment_rows,
-            },
-            lanes: arena.lanes(),
-            hidden: columns,
-        };
-        if let Ok(input) = arena.activation_bf16(node.inputs[0]) {
-            self.weights
-                .kernels
-                .projection
-                .last_rows_bf16(
-                    scope,
-                    &plan,
-                    binding.last_rows.operand(),
-                    input,
-                    buffer(binding.info_batch)?,
-                )
-                .map_err(error)?;
-        } else {
-            let input = arena.get(node.inputs[0]).map_err(error)?;
-            self.weights
-                .kernels
-                .projection
-                .last_rows(
-                    scope,
-                    &plan,
-                    binding.last_rows.operand(),
-                    buffer(&input)?,
-                    buffer(binding.info_batch)?,
-                )
-                .map_err(error)?;
-        }
-        let segments = binding.segments.len();
-        let weight = self
-            .weights
-            .projections
-            .get(&node.inputs[1])
-            .ok_or_else(|| error("prompt burst vocabulary weight"))?;
-        let last = binding
-            .last_rows
-            .operand()
-            .slice(0..segments * columns)
-            .map_err(error)?;
-        batch_projection::record_rows(
-            (&self.weights.kernels, scope),
-            self.nvfp4,
-            weight,
-            self.weights.activation_quantization(node.inputs[1]),
-            RowMajor::new(last, segments, columns)?,
-            RowMajor::new(
-                binding.logits.operand(),
-                segments,
-                binding.logits.len() / segments,
-            )?,
-            segments,
-        )
-    }
-
-    /// Capture a multi-sequence prompt graph over `self.width` rows.
-    pub(super) fn capture_burst(
-        &mut self,
-        arena: &mut ActivationArena,
-        metadata: PromptMetadata<'_>,
-        partials: &Partials,
-        prompt_row: &Allocation<f32>,
-        profile: &mut Option<profile::PrefillProfile>,
-    ) -> Result<Graph> {
-        let mut recurrent = recurrent_prefill::Workspace::default();
-        let mut fusion = None;
-        self.capture32(
-            arena,
-            metadata,
-            PromptReadout::Logits,
-            profile.as_mut(),
-            (partials, &mut recurrent, &mut fusion),
-            Some(prompt_row),
-        )
-    }
-
-    pub(super) fn burst_profile(
-        device: &CudaDevice,
-        weights: &ProgramWeights,
-    ) -> Option<profile::PrefillProfile> {
-        profile::PrefillProfile::for_weights(device, weights)
-    }
-
-    pub(super) fn burst_partials(&self) -> Result<Partials> {
-        Partials::allocate(self.device, self.graph, self.weights, self.width)
-    }
-
-    pub(super) fn burst_state_offset(weights: &ProgramWeights) -> i32 {
-        Self::state_offset(weights)
-    }
-
     fn clear_narrow_cache(&mut self) {
         if let Some(delegated) = self.delegated.as_deref_mut() {
             delegated.clear_narrow_cache();
@@ -1926,9 +1732,6 @@ impl BatchBuilder<'_> {
         fused_second: &mut Option<usize>,
         #[cfg(test)] demand: Option<&prefill_demand::StateDemand>,
     ) -> Result<bool> {
-        if self.burst.is_some() {
-            return Ok(false);
-        }
         let Some(consumed) = norm_rope::record_prompt(
             scope,
             (index, self.graph),
@@ -2026,7 +1829,14 @@ impl BatchBuilder<'_> {
         }
         if logits && let Some(row) = prompt_row {
             self.clear_narrow_cache();
-            self.record_prompt_row(scope, node, arena, row, prefill_info)?;
+            prompt_logits::record(
+                scope,
+                node,
+                arena,
+                self.weights,
+                self.nvfp4,
+                (row, prefill_info),
+            )?;
             return Ok(true);
         }
         if let Some(until) = mlp.record_multi_linear(
@@ -2035,10 +1845,7 @@ impl BatchBuilder<'_> {
             arena,
             self.weights,
             self.nvfp4,
-            self.burst
-                .is_none()
-                .then(|| buffer(prefill_info))
-                .transpose()?,
+            Some(buffer(prefill_info)?),
         )? {
             self.clear_narrow_cache();
             *fused_second = Some(until);
@@ -2050,10 +1857,7 @@ impl BatchBuilder<'_> {
             arena,
             self.weights,
             self.nvfp4,
-            self.burst
-                .is_none()
-                .then(|| buffer(prefill_info))
-                .transpose()?,
+            Some(buffer(prefill_info)?),
         )? {
             self.clear_narrow_cache();
             return Ok(true);
@@ -2202,9 +2006,6 @@ impl BatchBuilder<'_> {
     ) -> Result<()> {
         let (metadata, metadata_batch, prefill_info, prefill_rotary) = metadata;
         let (partials, recurrent, fusion) = workspaces;
-        if self.burst.is_some() && self.record_burst_state(scope, node)? {
-            return Ok(());
-        }
         if self.record_prompt_embedding(scope, node, arena, metadata_batch)?
             || self.record_prompt_media_feature(scope, node, arena, metadata_batch)?
         {
@@ -2270,10 +2071,7 @@ impl BatchBuilder<'_> {
                     partials,
                     self.nvfp4,
                     self.delegated.as_deref_mut(),
-                    self.burst
-                        .is_none()
-                        .then(|| buffer(prefill_info))
-                        .transpose()?,
+                    Some(buffer(prefill_info)?),
                 )?;
             }
             Dispatch32::Batched => {
@@ -3548,25 +3346,4 @@ fn slot_arena(
         ActivationArena::bridge_elements_for(graph, weights, weights.activation_dtype, width)?,
     )?;
     Ok(arena)
-}
-
-/// One sequence's view of the graph while it is captured.
-pub(super) struct Segment<'a> {
-    pub arena: ActivationArena,
-    pub states: &'a mut States,
-    pub fp8: &'a mut NarrowCaches,
-    pub table: &'a Allocation<i32>,
-    pub info: &'a Allocation<i32>,
-    /// Per-row `(t, h, w)` when the graph's `RoPE` reads absolute coordinates.
-    pub rotary: Option<&'a Allocation<i32>>,
-}
-
-/// Everything a multi-sequence capture records beyond an ordinary prompt graph.
-pub(super) struct BurstBinding<'a> {
-    pub segments: Vec<Segment<'a>>,
-    pub recurrent: recurrent_prefill::Workspace,
-    pub info_batch: &'a Allocation<i32>,
-    pub last_rows: &'a Allocation<f32>,
-    pub logits: &'a Allocation<f32>,
-    pub segment_rows: usize,
 }
