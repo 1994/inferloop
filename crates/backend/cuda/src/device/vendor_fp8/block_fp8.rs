@@ -314,18 +314,24 @@ impl State {
         }
     }
 
-    pub(super) fn can_record(
+    pub(super) fn can_record_shape(
         &self,
         scratch: Option<&(Allocation<u8>, usize)>,
-        gemm: BlockGemm<'_>,
+        [m, n, k]: [usize; GEMM_OPERANDS],
+        bf16_output: bool,
     ) -> bool {
-        if !self.verified.is_some_and(VerifiedBlockModes::supports_any) || !gemm.aligned() {
+        if !self.verified.is_some_and(VerifiedBlockModes::supports_any)
+            || m == 0
+            || n == 0
+            || k == 0
+            || !m.is_multiple_of(MN_ALIGN)
+            || !n.is_multiple_of(MN_ALIGN)
+            || !k.is_multiple_of(BLOCK_K)
+        {
             return false;
         }
-        let Ok(shape) = gemm.shape() else {
-            return false;
-        };
-        let Some(prepared) = self.prepared.get(&(shape, gemm.output.cu_dtype())) else {
+        let dtype = if bf16_output { TYPE_BF16 } else { TYPE_F32 };
+        let Some(prepared) = self.prepared.get(&(Shape { m, n, k }, dtype)) else {
             return false;
         };
         match (prepared.workspace, scratch) {
@@ -333,6 +339,24 @@ impl State {
             (bytes, Some((_, len))) => *len >= bytes,
             _ => false,
         }
+    }
+
+    pub(super) fn can_record(
+        &self,
+        scratch: Option<&(Allocation<u8>, usize)>,
+        gemm: BlockGemm<'_>,
+    ) -> bool {
+        if !gemm.aligned() {
+            return false;
+        }
+        let Ok(shape) = gemm.shape() else {
+            return false;
+        };
+        self.can_record_shape(
+            scratch,
+            [shape.m, shape.n, shape.k],
+            gemm.output.cu_dtype() == TYPE_BF16,
+        )
     }
 
     pub(super) fn record(

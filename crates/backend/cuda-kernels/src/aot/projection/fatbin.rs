@@ -1702,6 +1702,10 @@ impl Projection for FatbinProjection {
         )
     }
 
+    fn supports_dense_segments(&self) -> bool {
+        dense_gemv::available(self.ordinal)
+    }
+
     fn dense_segments(
         &self,
         recording: &Recording<'_>,

@@ -1,11 +1,12 @@
 //! A prompt RMS norm (optionally preceded by its residual add) fused into the low-precision
 //! quantizer of the projection it feeds.
+use super::super::arena::{operand_elements, tensor_elements};
 #[cfg(test)]
 use super::super::norm_fp4;
 use super::super::norm_lowering::{Consumer, Fusion, Norm, fusion};
 #[cfg(test)]
 use super::super::norm_maximum;
-use super::super::{ActivationArena, ProgramWeights, nvfp4_gemm::Workspace};
+use super::super::{ActivationArena, ActivationDtype, ProgramWeights, nvfp4_gemm::Workspace};
 use super::MlpPlan;
 use crate::buffers::RowMajor;
 use crate::device::device_error as error;
@@ -15,7 +16,7 @@ use crate::resident::weights::ActivationQuantization;
 use crate::resident::weights::format::Format;
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{Buffer, Recording};
-use infer_ir::{TensorNode, TensorOp};
+use infer_ir::{DataflowGraph, TensorNode, TensorOp};
 
 /// A norm (and optional preceding residual add) the prompt plan records fused, with its operands.
 #[derive(Clone, Copy)]
@@ -35,6 +36,12 @@ pub(in crate::resident) struct FusedNorm<'a> {
 }
 
 impl FusedNorm<'_> {
+    /// Fusion variant selected for this norm.
+    #[cfg(test)]
+    pub(in crate::resident) const fn fusion_kind(&self) -> Fusion {
+        self.fusion
+    }
+
     /// Node index absorbed after the initiator when folding `Add -> Norm`.
     pub(in crate::resident) const fn absorbed_node(&self) -> Option<usize> {
         self.absorbed
@@ -94,30 +101,26 @@ fn match_norm_consumer<'a>(
 }
 
 fn fp8_block_transposed(
+    graph: &DataflowGraph,
     linear: &TensorNode,
     (rows, dimension): (usize, usize),
-    arena: &ActivationArena,
     weights: &ProgramWeights,
     workspace: &Workspace,
-) -> Result<Option<bool>> {
+) -> Option<bool> {
     let (Some(&[_, weight_id]), Some(&[output_id])) =
         (linear.inputs.as_array(), linear.outputs.as_array())
     else {
-        return Ok(None);
+        return None;
     };
-    let Some(weight) = weights.projections.get(&weight_id) else {
-        return Ok(None);
+    let weight = weights.projections.get(&weight_id)?;
+    let ProjectionWeight::Fp8Block(_, _, compact) = weight else {
+        return None;
     };
-    if !matches!(weight, ProjectionWeight::Fp8Block(..))
-        || weights.activation_quantization(weight_id) != Some(ActivationQuantization::Fp8Token)
-    {
-        return Ok(None);
+    if weights.activation_quantization(weight_id) != Some(ActivationQuantization::Fp8Token) {
+        return None;
     }
-    let output = arena.activation(output_id).map_err(error)?;
-    let output = RowMajor::new(output, rows, output.len() / rows)?;
-    Ok(Some(
-        workspace.uses_vendor_fp8_block(weight, output, dimension),
-    ))
+    let outputs = tensor_elements(&graph.tensors, output_id)?;
+    Some(workspace.uses_vendor_fp8_block_shape(compact.is_some(), [rows, outputs, dimension]))
 }
 
 /// Whether the norm's F32 output must be written beside the quantized one: unless it is no graph
@@ -157,11 +160,11 @@ fn shares_fp4(linear: &TensorNode, scale: f32, weights: &ProgramWeights) -> bool
         )
 }
 
-/// Whether `linear` reads per-token FP8 rows and writes clear of the norm's output.
+/// Whether `linear` reads per-token FP8 rows and writes clear of the norm's output slot.
 fn shares_fp8_rows(
     linear: &TensorNode,
     results: [Option<TensorId>; 2],
-    norm_out: Buffer<'_, f32>,
+    norm_out_slot: usize,
     arena: &ActivationArena,
     weights: &ProgramWeights,
 ) -> Result<bool> {
@@ -173,7 +176,8 @@ fn shares_fp8_rows(
         )
         && weights.activation_quantization(linear.inputs[1])
             == Some(ActivationQuantization::Fp8Token)
-        && arena.activation(output).map_err(error)?.disjoint(norm_out))
+        && arena.tensor_dtype(output) == Some(ActivationDtype::F32)
+        && arena.slot(output).map_err(error)? != norm_out_slot)
 }
 
 #[expect(
@@ -183,24 +187,25 @@ fn shares_fp8_rows(
 fn resolve_fusion_layout(
     fusion: Fusion,
     results: [Option<TensorId>; 2],
-    (nodes, next, norm_out_id, norm_out): (&[TensorNode], usize, TensorId, Buffer<'_, f32>),
+    (graph, next, norm_out_id, norm_out_slot): (&DataflowGraph, usize, TensorId, usize),
     linear: &TensorNode,
     (rows, head_dim): (usize, usize),
     arena: &ActivationArena,
     weights: &ProgramWeights,
     workspace: &Workspace,
 ) -> Result<Option<(bool, bool)>> {
+    let nodes = &graph.nodes;
     let run = (next, norm_out_id);
     match fusion {
         Fusion::Fp8Block => {
             let Some(transposed) =
-                fp8_block_transposed(linear, (rows, head_dim), arena, weights, workspace)?
+                fp8_block_transposed(graph, linear, (rows, head_dim), weights, workspace)
             else {
                 return Ok(None);
             };
             let write_dense = should_write_dense(results, nodes, run, |consumer| {
                 let layout =
-                    fp8_block_transposed(consumer, (rows, head_dim), arena, weights, workspace)?;
+                    fp8_block_transposed(graph, consumer, (rows, head_dim), weights, workspace);
                 Ok(layout == Some(transposed))
             })?;
             Ok(Some((transposed, write_dense)))
@@ -213,7 +218,7 @@ fn resolve_fusion_layout(
         }
         Fusion::Maximum if weights.kernels.norm.supports_fp8_row() => {
             let write_dense = should_write_dense(results, nodes, run, |consumer| {
-                shares_fp8_rows(consumer, results, norm_out, arena, weights)
+                shares_fp8_rows(consumer, results, norm_out_slot, arena, weights)
             })?;
             Ok(Some((false, write_dense)))
         }
@@ -232,43 +237,74 @@ fn norm_workspace_ready(fusion: Fusion, workspace: &Workspace, rows: usize, dim:
 type NormOperands<'a> = (Buffer<'a, f32>, Option<(Buffer<'a, f32>, Buffer<'a, f32>)>);
 
 fn resolve_norm_operands<'a>(
+    graph: &DataflowGraph,
     node: &TensorNode,
     add_node: Option<&TensorNode>,
     arena: &'a ActivationArena,
-    output: Buffer<'a, f32>,
-    weight: Buffer<'a, f32>,
+    (expected_len, out_slot): (usize, usize),
 ) -> Result<Option<NormOperands<'a>>> {
+    let rows = arena.lanes();
+    let single = arena.single_row();
+    let len_eq =
+        |id| operand_elements(&graph.tensors, false, single, id, rows) == Some(expected_len);
     let Some(add) = add_node else {
+        if !len_eq(node.inputs[0]) || arena.slot(node.inputs[0]).map_err(error)? == out_slot {
+            return Ok(None);
+        }
         let input = arena.activation(node.inputs[0]).map_err(error)?;
-        return Ok((input.len() == output.len() && input.disjoint(output)).then_some((input, None)));
+        return Ok(Some((input, None)));
     };
+    let valid = len_eq(add.inputs[0])
+        && len_eq(add.inputs[1])
+        && len_eq(add.outputs[0])
+        && arena.slot(add.outputs[0]).map_err(error)? != out_slot;
+    if !valid {
+        return Ok(None);
+    }
     let lhs = arena.activation(add.inputs[0]).map_err(error)?;
     let rhs = arena.activation(add.inputs[1]).map_err(error)?;
     let res_out = arena.activation(add.outputs[0]).map_err(error)?;
-    let valid = lhs.len() == output.len()
-        && rhs.len() == output.len()
-        && res_out.len() == output.len()
-        && res_out.disjoint(output)
-        && res_out.disjoint(weight);
-    Ok(valid.then_some((lhs, Some((rhs, res_out)))))
+    Ok(Some((lhs, Some((rhs, res_out)))))
 }
 
 impl MlpPlan {
+    fn norm_consumer(
+        &self,
+        next: usize,
+        linear: &TensorNode,
+        weights: &ProgramWeights,
+    ) -> Option<Consumer> {
+        let projection = weights.projections.get(&linear.inputs[1])?;
+        let activation = weights.activation_quantization(linear.inputs[1]);
+        let format = Format::of(projection);
+        Some(Consumer {
+            fuses: weights.attention_profile.is_bf16() && weights.fusion.is_none(),
+            format,
+            activation,
+            fp8_input: weights.fp8_inputs.contains(&linear.inputs[1]),
+            planned_fp4: self.fused.contains_key(&next)
+                || self.multi_linear.contains_key(&next)
+                || (matches!(format, Format::Fp4)
+                    && matches!(activation, Some(ActivationQuantization::Fp4(_)))),
+        })
+    }
+
     /// The fused lowering of node `index` when it is a norm (or a residual add feeding that norm)
     /// whose only consumer is the next projection, its fusion applies, and the pool's operands
     /// and quantizer buffers fit it.
     pub(in crate::resident) fn fused_norm<'a>(
         &self,
-        (index, nodes): (usize, &[TensorNode]),
+        (index, graph): (usize, &DataflowGraph),
         arena: &'a ActivationArena,
         weights: &'a ProgramWeights,
         workspace: &Workspace,
     ) -> Result<Option<FusedNorm<'a>>> {
-        let Some((norm_idx, node, linear, add_node)) = match_norm_consumer(nodes, index, weights)
+        let Some((norm_idx, node, linear, add_node)) =
+            match_norm_consumer(&graph.nodes, index, weights)
         else {
             return Ok(None);
         };
-        if arena.activation_bf16(node.inputs[0]).is_ok() {
+        if arena.tensor_dtype(node.inputs[0]) == Some(ActivationDtype::Bf16) {
             return Ok(None);
         }
         let TensorOp::Norm {
@@ -279,29 +315,16 @@ impl MlpPlan {
         else {
             return Ok(None);
         };
-        let Some(projection) = weights.projections.get(&linear.inputs[1]) else {
-            return Ok(None);
-        };
         let norm = Norm {
             dimension: head_dim,
             epsilon,
             offset,
         };
         let next = norm_idx + 1;
-        let consumer = Consumer {
-            fuses: weights.attention_profile.is_bf16() && weights.fusion.is_none(),
-            format: Format::of(projection),
-            activation: weights.activation_quantization(linear.inputs[1]),
-            fp8_input: weights.fp8_inputs.contains(&linear.inputs[1]),
-            planned_fp4: self.fused.contains_key(&next)
-                || self.multi_linear.contains_key(&next)
-                || (matches!(Format::of(projection), Format::Fp4)
-                    && matches!(
-                        weights.activation_quantization(linear.inputs[1]),
-                        Some(ActivationQuantization::Fp4(_))
-                    )),
-        };
-        let Some(fusion) = fusion(norm, consumer) else {
+        let Some(fusion) = self
+            .norm_consumer(next, linear, weights)
+            .and_then(|consumer| fusion(norm, consumer))
+        else {
             return Ok(None);
         };
         let allow_add = matches!(fusion, Fusion::Fp8Block | Fusion::Fp4(_))
@@ -315,25 +338,35 @@ impl MlpPlan {
         let Some(weight) = weights.constants.get(&node.inputs[1]) else {
             return Ok(None);
         };
-        let output = arena.activation(node.outputs[0]).map_err(error)?;
         let rows = arena.lanes();
+        let Some(expected_len) = rows.checked_mul(head_dim) else {
+            return Ok(None);
+        };
+        let out_len = operand_elements(
+            &graph.tensors,
+            false,
+            arena.single_row(),
+            node.outputs[0],
+            rows,
+        );
+        let weight_len = tensor_elements(&graph.tensors, node.inputs[1]);
         if !norm_workspace_ready(fusion, workspace, rows, head_dim)
             || rows == 0
-            || Some(output.len()) != rows.checked_mul(head_dim)
-            || weight.len() != head_dim
-            || !weight.buffer().disjoint(output)
+            || out_len != Some(expected_len)
+            || weight_len != Some(head_dim)
         {
             return Ok(None);
         }
+        let out_slot = arena.slot(node.outputs[0]).map_err(error)?;
         let Some((input, residual)) =
-            resolve_norm_operands(node, add_node, arena, output, weight.buffer())?
+            resolve_norm_operands(graph, node, add_node, arena, (expected_len, out_slot))?
         else {
             return Ok(None);
         };
         let Some((transposed, write_dense)) = resolve_fusion_layout(
             fusion,
             self.results,
-            (nodes, next, node.outputs[0], output),
+            (graph, next, node.outputs[0], out_slot),
             linear,
             (rows, head_dim),
             arena,
@@ -343,6 +376,7 @@ impl MlpPlan {
         else {
             return Ok(None);
         };
+        let output = arena.activation(node.outputs[0]).map_err(error)?;
         Ok(Some(FusedNorm {
             fusion,
             norm,

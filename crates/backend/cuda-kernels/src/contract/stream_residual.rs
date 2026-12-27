@@ -2,6 +2,7 @@
 use crate::contract::attention::{KvBuffers, KvCache};
 use crate::contract::buffer::{Bf16, Buffer, FloatBuffer};
 use crate::contract::catalog::{QSA_HEAD_DIM, QSA_MAX_QUERY_GROUP};
+use crate::contract::plan::PoolDeltaPlan;
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
 
@@ -182,6 +183,43 @@ impl SparseAttentionBuffers<'_> {
             QSA_METADATA_FIELDS
         }
     }
+}
+
+/// Vector lane width for `float4` elementwise stream-residual kernels.
+pub const STREAM_VEC4: usize = 4;
+/// Four-element groups each scatter-norm row thread holds (`HC_NORM_QUADS` in `hc.cuh`).
+const SCATTER_NORM_QUADS: usize = 2;
+/// Warp width used to round scatter-norm block sizes.
+const SCATTER_NORM_WARP: usize = 32;
+/// Maximum threads per block for `hc_scatter_norm`.
+const SCATTER_NORM_MAX_THREADS: usize = 1024;
+/// Head dimension supported by the fused GDN lane-verify kernels.
+const GDN_VERIFY_DIM: usize = 128;
+
+/// Whether `hc_scatter_norm` supports a per-stream hidden width `hidden`.
+#[must_use]
+pub const fn scatter_norm_width_supported(hidden: usize) -> bool {
+    let threads = hidden
+        .div_ceil(STREAM_VEC4 * SCATTER_NORM_QUADS)
+        .next_multiple_of(SCATTER_NORM_WARP);
+    hidden > 0 && hidden.is_multiple_of(STREAM_VEC4) && threads <= SCATTER_NORM_MAX_THREADS
+}
+
+/// Whether the inline-staged causal convolution verify kernel accepts `(slots, lanes, channels)`.
+#[must_use]
+pub const fn conv_verify_staged_supported(slots: usize, lanes: usize, channels: usize) -> bool {
+    slots > 0 && lanes > 0 && channels > 0 && channels.is_multiple_of(STREAM_VEC4)
+}
+
+/// Whether the inline-staged GDN delta verify kernel accepts `plan`.
+#[must_use]
+pub const fn delta_verify_staged_supported(plan: &PoolDeltaPlan) -> bool {
+    plan.dim == GDN_VERIFY_DIM
+        && plan.slots != 0
+        && plan.lanes != 0
+        && plan.key_heads != 0
+        && plan.value_heads != 0
+        && plan.key_run != 0
 }
 
 /// Common `[rows, streams, width]` geometry for multi-stream residual launches.
@@ -401,6 +439,11 @@ pub trait StreamResidualOps: Send + Sync {
             recording, out, residual, moe_out, shexp_out, shexp_gate, inject, shape,
         );
         Err(unsupported("StreamResidualOps::gated_add_scatter"))
+    }
+
+    /// Whether the backend provides the fused `scatter_norm` kernel on this device.
+    fn supports_scatter_norm(&self) -> bool {
+        false
     }
 
     /// Fused stream scatter add and grouped RMS norm of its result: writes the updated residual

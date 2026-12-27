@@ -15,6 +15,37 @@ use infer_cuda_kernels::contract::{
     KvBuffers, KvCache, PrefillAppendPlan, PrefillDecodePlan,
 };
 use infer_ir::TensorNode;
+#[cfg(test)]
+use std::cell::Cell;
+
+/// Actual prefill attention branch executed by [`Capture`] for parity verification.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::resident) enum RecordedPrefillAttention {
+    Biased,
+    Sparse,
+    Bf16Mma,
+    Bf16Prefill,
+    Mma,
+    Simt,
+    Tiled(usize),
+    Prefill,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAST_PREFILL_ATTENTION: Cell<Option<RecordedPrefillAttention>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn note_prefill_attention(recorded: RecordedPrefillAttention) {
+    LAST_PREFILL_ATTENTION.set(Some(recorded));
+}
+
+#[cfg(test)]
+pub(in crate::resident) fn take_recorded_prefill_attention() -> Option<RecordedPrefillAttention> {
+    LAST_PREFILL_ATTENTION.take()
+}
 
 impl Capture<'_> {
     /// Borrow `id`'s KV cache (either narrow paged cache or head-major unscaled state tensors)
@@ -313,21 +344,32 @@ impl Capture<'_> {
         let recording = self.scope;
         match lower(mode, None, Prepared::default()) {
             Lowering::Mma => {
+                #[cfg(test)]
+                note_prefill_attention(RecordedPrefillAttention::Mma);
                 let (mma, variant) = self
                     .attention
                     .prefill_mma(node.outputs[0], lanes)
                     .ok_or_else(|| error("selected MMA attention"))?;
                 mma.record(recording, buffers, geometry, decode.window, variant)
             }
-            Lowering::Simt => self
-                .attention
-                .prefill_oxide(node.outputs[0], lanes)
-                .ok_or_else(|| error("selected SIMT attention"))?
-                .record(recording, buffers, geometry, decode.window),
+            Lowering::Simt => {
+                #[cfg(test)]
+                note_prefill_attention(RecordedPrefillAttention::Simt);
+                self.attention
+                    .prefill_oxide(node.outputs[0], lanes)
+                    .ok_or_else(|| error("selected SIMT attention"))?
+                    .record(recording, buffers, geometry, decode.window)
+            }
             Lowering::Tiled(tile) => {
+                #[cfg(test)]
+                note_prefill_attention(RecordedPrefillAttention::Tiled(tile));
                 self.record_prefill_legacy(node, decode, buffers.output, cache, Some(tile))
             }
-            _ => self.record_prefill_legacy(node, decode, buffers.output, cache, None),
+            _ => {
+                #[cfg(test)]
+                note_prefill_attention(RecordedPrefillAttention::Prefill);
+                self.record_prefill_legacy(node, decode, buffers.output, cache, None)
+            }
         }
     }
 
@@ -356,10 +398,14 @@ impl Capture<'_> {
         if let Some((mma, variant)) = self.attention.prefill_mma(node.outputs[0], lanes)
             && mma.accepts_bf16(&bf16, geometry, decode.window)
         {
+            #[cfg(test)]
+            note_prefill_attention(RecordedPrefillAttention::Bf16Mma);
             return mma
                 .record_bf16(self.scope, bf16, geometry, decode.window, variant)
                 .map_err(error);
         }
+        #[cfg(test)]
+        note_prefill_attention(RecordedPrefillAttention::Bf16Prefill);
         self.weights
             .kernels
             .attention

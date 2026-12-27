@@ -13,16 +13,38 @@ use crate::constants::METADATA_FIELDS;
 use crate::constants::MIB;
 use crate::device::PinnedUpload;
 use crate::device::Readbacks;
+#[cfg(test)]
+use crate::device::cublaslt::Support;
 use crate::device::{CudaDevice, ReadbackSource, device_error};
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::Graph;
+#[cfg(test)]
+use crate::resident::attention_lowering::{
+    Lowering as AttentionLowering, Mode as AttentionMode, Prepared as AttentionPrepared,
+    lower as lower_attention, slot_verify_eligibility,
+};
 use crate::resident::batch;
+#[cfg(test)]
+use crate::resident::batch::sparse::shared_index;
 use crate::resident::batch::{
     BatchBuilder, BatchReadout, HiddenReadout, LaneMode, LaneReadout, LaneState,
 };
 use crate::resident::batch_projection;
 use crate::resident::capture::{CaptureMode, RunState};
+#[cfg(test)]
+use crate::resident::dense_attention::AttentionKind;
 use crate::resident::dispatch::{Dispatch32, dispatch32};
+#[cfg(test)]
+use crate::resident::lowered::facts::{ModelFacts, PreparedFacts, SlotVerifyRecurrentPrepared};
+#[cfg(test)]
+use crate::resident::lowered::parity::{
+    CaptureTracker, classify_mlp_launch, is_active as parity_active,
+};
+#[cfg(test)]
+use crate::resident::lowered::{
+    AttentionPlan, FusedLaunch, LoweringMode, NodePlan, ProjectionPlan, RecurrentPlan,
+    SlotVerifyRecurrentKind, VerifySection,
+};
 use crate::resident::narrow_kv::NarrowCaches;
 use crate::resident::nvfp4_gemm::mlp_plan::MlpPlan;
 use crate::resident::pool_vendor::{self, pool_vendor_extents};
@@ -38,6 +60,8 @@ use crate::resident::recurrent_parameters::prepare_parameters;
 use crate::resident::rope;
 use crate::resident::states::States;
 use crate::resident::walk::{GraphWalk, writes_logits};
+#[cfg(test)]
+use crate::resident::weights::activation::ActivationDtype;
 use crate::resident::weights::exact_lm_head::{ExactLmHeadIndex, matches_hidden_lm_head};
 use crate::resident::{ActivationArena, ProgramWeights};
 use infer_core::{Error, Result, TensorId};
@@ -484,6 +508,13 @@ impl BatchBuilder<'_> {
     }
 
     /// Bind one recurrent node to each slot's independent state and commit staging.
+    #[cfg_attr(
+        test,
+        expect(
+            clippy::too_many_arguments,
+            reason = "Forwards test-only parity tracker alongside recurrent capture state"
+        )
+    )]
     fn record_slot_recurrent(
         &self,
         scope: &Recording<'_>,
@@ -492,27 +523,82 @@ impl BatchBuilder<'_> {
         (states, metadata): (&[States], &[Allocation<i32>]),
         (staging, rings, index): (&mut recurrent::Staging, Option<&ReplayRings>, usize),
         (hardware, batch): (ValueDevice, &states::VerifyBatch<'_>),
+        #[cfg(test)] tracker: Option<&mut CaptureTracker>,
     ) -> Result<()> {
         if let Some(rings) = rings
             && states::record_batch_replay(scope, node, (arena, batch, hardware), rings, index)?
         {
+            #[cfg(test)]
+            if let Some(tracker) = tracker {
+                tracker.set(
+                    index,
+                    NodePlan::Recurrent(RecurrentPlan::SlotVerify(SlotVerifyRecurrentKind::Replay)),
+                );
+            }
             return Ok(());
         }
-        if convolution::record_staged(scope, node, arena, batch, self.weights, staging, index)?
-            || states::record_batch_staged(scope, node, arena, batch, hardware, staging, index)?
-        {
+        if convolution::record_staged(scope, node, arena, batch, self.weights, staging, index)? {
+            #[cfg(test)]
+            if let Some(tracker) = tracker {
+                tracker.set(
+                    index,
+                    NodePlan::Recurrent(RecurrentPlan::SlotVerify(
+                        SlotVerifyRecurrentKind::ConvStaged,
+                    )),
+                );
+            }
+            return Ok(());
+        }
+        if states::record_batch_staged(scope, node, arena, batch, hardware, staging, index)? {
+            #[cfg(test)]
+            if let Some(tracker) = tracker {
+                tracker.set(
+                    index,
+                    NodePlan::Recurrent(RecurrentPlan::SlotVerify(
+                        SlotVerifyRecurrentKind::DeltaStaged,
+                    )),
+                );
+            }
             return Ok(());
         }
         staging.record_node(scope, node, arena, &self.weights.kernels, index)?;
-        if convolution::record(scope, node, arena, batch, self.weights)?
-            || states::record_batch(scope, node, arena, batch, hardware)?
-        {
+        if convolution::record(scope, node, arena, batch, self.weights)? {
+            #[cfg(test)]
+            if let Some(tracker) = tracker {
+                tracker.set(
+                    index,
+                    NodePlan::Recurrent(RecurrentPlan::SlotVerify(
+                        SlotVerifyRecurrentKind::ConvBatch,
+                    )),
+                );
+            }
+            return Ok(());
+        }
+        if states::record_batch(scope, node, arena, batch, hardware)? {
+            #[cfg(test)]
+            if let Some(tracker) = tracker {
+                tracker.set(
+                    index,
+                    NodePlan::Recurrent(RecurrentPlan::SlotVerify(
+                        SlotVerifyRecurrentKind::DeltaBatch,
+                    )),
+                );
+            }
             return Ok(());
         }
         if batch.lanes != recurrent::LANES {
             return Err(device_error(
                 "wide slot verification requires the batched recurrent path",
             ));
+        }
+        #[cfg(test)]
+        if let Some(tracker) = tracker {
+            tracker.set(
+                index,
+                NodePlan::Recurrent(RecurrentPlan::SlotVerify(
+                    SlotVerifyRecurrentKind::FusedPerSlot,
+                )),
+            );
         }
         for (slot, states) in states.iter().enumerate() {
             let lanes = slot_lanes(slot, metadata)?;
@@ -571,6 +657,62 @@ impl BatchBuilder<'_> {
         Ok(())
     }
 
+    fn emit_verify_linear(
+        &mut self,
+        scope: &Recording<'_>,
+        (mlp, index, node): (&MlpPlan, usize, &TensorNode),
+        arena: &ActivationArena,
+        #[cfg(test)] tracker: Option<&mut CaptureTracker>,
+    ) -> Result<()> {
+        if mlp.record(
+            scope,
+            (index, &self.graph.nodes),
+            arena,
+            self.weights,
+            self.nvfp4,
+            None,
+        )? {
+            #[cfg(test)]
+            if let Some(tracker) = tracker {
+                tracker.set(
+                    index,
+                    NodePlan::Fused(classify_mlp_launch(mlp, index, node, arena)),
+                );
+            }
+            return Ok(());
+        }
+        let vendor = self
+            .weights
+            .projection(self.graph, node)
+            .and_then(|projection| pool_vendor_extents(self.weights, &projection, arena.lanes()))
+            .and(self.pool_vendor.as_deref_mut());
+        #[cfg(test)]
+        if let Some(tracker) = tracker {
+            let bf16_input = !self.weights.constants.contains_key(&node.inputs[0])
+                && arena.tensor_dtype(node.inputs[0]) == Some(ActivationDtype::Bf16);
+            let vendor_on = vendor.as_deref().is_some_and(Support::is_enabled);
+            tracker.set(
+                index,
+                NodePlan::Projection(ProjectionPlan::Slots {
+                    bf16_input,
+                    vendor: vendor_on,
+                    arithmetic_rows: self.graph.features.map(|_| self.width),
+                    lora_overlay: false,
+                }),
+            );
+        }
+        batch_projection::record_slots(
+            scope,
+            node,
+            arena,
+            self.weights,
+            (self.nvfp4, vendor),
+            // Candidate lanes must not change the target head's reduction policy.
+            // Use the ordinary pool's slot count even in a narrow verification.
+            self.graph.features.map(|_| self.width),
+        )
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "Captures one slot-verify linear, attention, recurrent, or row node"
@@ -593,37 +735,22 @@ impl BatchBuilder<'_> {
             Option<&ReplayRings>,
         ),
         hardware: ValueDevice,
+        #[cfg(test)] tracker: Option<&mut CaptureTracker>,
     ) -> Result<()> {
         if node.op == TensorOp::Linear {
-            if mlp.record(
+            return self.emit_verify_linear(
                 scope,
-                (index, &self.graph.nodes),
+                (mlp, index, node),
                 arena,
-                self.weights,
-                self.nvfp4,
-                None,
-            )? {
-                return Ok(());
-            }
-            let vendor = self
-                .weights
-                .projection(self.graph, node)
-                .and_then(|projection| {
-                    pool_vendor_extents(self.weights, &projection, arena.lanes())
-                })
-                .and(self.pool_vendor.as_deref_mut());
-            return batch_projection::record_slots(
-                scope,
-                node,
-                arena,
-                self.weights,
-                (self.nvfp4, vendor),
-                // Candidate lanes must not change the target head's reduction policy.
-                // Use the ordinary pool's slot count even in a narrow verification.
-                self.graph.features.map(|_| self.width),
+                #[cfg(test)]
+                tracker,
             );
         }
         if rope::record(scope, node, arena, self.weights, batch.metadata)? {
+            #[cfg(test)]
+            if let Some(tracker) = tracker {
+                tracker.set(index, NodePlan::Batched);
+            }
             return Ok(());
         }
         if self.record_pool_verify_attention(
@@ -632,13 +759,30 @@ impl BatchBuilder<'_> {
             (metadata, batch.metadata),
             (verify, batch.roots),
         )? {
+            #[cfg(test)]
+            if let Some(tracker) = tracker {
+                tracker.set(
+                    index,
+                    self.classify_slot_verify_attention_actual(
+                        node,
+                        (lane_states, lane_fp8),
+                        batch.roots,
+                        verify,
+                    ),
+                );
+            }
             return Ok(());
         }
         match dispatch32(node, self.weights) {
             Dispatch32::Linear => Err(device_error("slot verify linear dispatch")),
-            Dispatch32::Batched => self
-                .batch_capture(scope, arena, &metadata[0], &mut None, mode)?
-                .record(node),
+            Dispatch32::Batched => {
+                #[cfg(test)]
+                if let Some(tracker) = tracker {
+                    tracker.set(index, NodePlan::Batched);
+                }
+                self.batch_capture(scope, arena, &metadata[0], &mut None, mode)?
+                    .record(node)
+            }
             Dispatch32::Row if fused && covers(node) => self.record_slot_recurrent(
                 scope,
                 node,
@@ -646,15 +790,135 @@ impl BatchBuilder<'_> {
                 (lane_states, metadata),
                 (staging, rings, index),
                 (hardware, batch),
+                #[cfg(test)]
+                tracker,
             ),
-            Dispatch32::Row => self.record_verify_row_lanes(
-                scope,
-                node,
-                arena,
-                (lane_states, lane_fp8),
-                (verify, metadata, checkpoints),
-            ),
+            Dispatch32::Row => {
+                #[cfg(test)]
+                if let Some(tracker) = tracker {
+                    tracker.set(index, NodePlan::PerLane);
+                }
+                self.record_verify_row_lanes(
+                    scope,
+                    node,
+                    arena,
+                    (lane_states, lane_fp8),
+                    (verify, metadata, checkpoints),
+                )
+            }
         }
+    }
+
+    #[cfg(test)]
+    fn classify_slot_verify_attention_actual(
+        &self,
+        node: &TensorNode,
+        (lane_states, caches): (&[States], &[NarrowCaches]),
+        roots: &States,
+        verify: usize,
+    ) -> NodePlan {
+        let Some((attention, eligibility)) = slot_verify_eligibility(
+            node,
+            self.weights,
+            (self.states, caches),
+            (self.table_root.is_some(), self.lanes_attention.as_deref()),
+            verify,
+        ) else {
+            return NodePlan::PerLane;
+        };
+        let prepared = match attention.kind {
+            AttentionKind::Dense(dense) => {
+                self.attention.prepared(dense.query_heads, dense.head_dim)
+            }
+            _ => AttentionPrepared::default(),
+        };
+        match lower_attention(
+            AttentionMode::SlotVerify(eligibility),
+            attention.kind.window(),
+            prepared,
+        ) {
+            AttentionLowering::Sparse => {
+                let shared_index = self.table_root.is_some()
+                    && shared_index(node, (lane_states, caches), roots).is_some();
+                NodePlan::Attention(AttentionPlan::Sparse { shared_index })
+            }
+            AttentionLowering::Lanes { backing, stacked } => {
+                NodePlan::Attention(AttentionPlan::Lanes { backing, stacked })
+            }
+            AttentionLowering::Grouped => NodePlan::Attention(AttentionPlan::Grouped),
+            _ => NodePlan::PerLane,
+        }
+    }
+
+    #[cfg(test)]
+    fn start_slot_verify_parity(
+        &self,
+        walk: &GraphWalk<'_>,
+        (slots, verify, fused, logits, section): (usize, usize, bool, bool, Section),
+        (lane_states, lane_fp8): (&[States], &[NarrowCaches]),
+        (batch, staging, rings, hardware): (
+            &states::VerifyBatch<'_>,
+            &recurrent::Staging,
+            Option<&ReplayRings>,
+            ValueDevice,
+        ),
+    ) -> Result<Option<CaptureTracker>> {
+        if !parity_active() {
+            return Ok(None);
+        }
+        let lanes = slots * verify;
+        let profile = self.device.profile().map_err(device_error)?;
+        let model = ModelFacts::from_weights(self.weights, profile);
+        let mut prepared =
+            PreparedFacts::from_workspaces(self.graph, &model, self.nvfp4, self.attention, lanes);
+        prepared.pool_vendor_enabled = self.pool_vendor.as_deref().is_some_and(Support::is_enabled);
+        prepared
+            .populate_lanes_attention(self.table_root.is_some(), self.lanes_attention.as_deref());
+        prepared.populate_pool_states(self.graph, &model, batch.roots, lane_states, lane_fp8);
+        prepared.test_overrides.conv_verify_disabled = convolution::disabled();
+        let mut sv = SlotVerifyRecurrentPrepared {
+            has_replay_rings: rings.is_some(),
+            delta_parameters: batch.parameters.keys().copied().collect(),
+            ..SlotVerifyRecurrentPrepared::default()
+        };
+        for (idx, node) in self.graph.nodes.iter().enumerate() {
+            if staging.root(idx, 0).is_some() {
+                sv.staged_conv_nodes.insert(idx);
+            }
+            if staging.root(idx, 0).is_some()
+                && staging.root(idx, 1).is_some()
+                && staging.root(idx, 2).is_some()
+            {
+                sv.staged_delta_nodes.insert(idx);
+            }
+            if let TensorOp::Delta {
+                value_heads,
+                value_dim,
+                ..
+            } = node.op
+                && let Ok(split) = recurrent::value_split(hardware, value_heads, value_dim, slots)
+            {
+                sv.delta_value_blocks
+                    .insert(node.id, recurrent::fused_block(value_dim, split));
+            }
+        }
+        prepared.slot_verify_recurrent = sv;
+        let mode = LoweringMode::SlotVerify {
+            slots,
+            verify,
+            full_pool_slots: self.width,
+            include_logits: logits,
+            section: VerifySection {
+                start: section.start,
+                end: section.end,
+                embeds: section.embeds,
+            },
+            fused_recurrent: fused,
+        };
+        let mut tracker =
+            CaptureTracker::start("slot_verify", self.graph, &model, &prepared, &mode);
+        tracker.mark_mlp_absorbed(&walk.mlp);
+        Ok(Some(tracker))
     }
 
     fn capture_slot_verify(
@@ -690,20 +954,45 @@ impl BatchBuilder<'_> {
                     || !logits && writes_logits(graph, node)
             },
         )?;
+        #[cfg(test)]
+        let mut tracker = self.start_slot_verify_parity(
+            &walk,
+            (lane_states.len(), verify, fused, logits, section),
+            (lane_states, lane_fp8),
+            (batch, staging, rings, hardware),
+        )?;
         self.nvfp4.begin_quant_capture();
         let result = self.device.tile().capture(|scope| {
             while let Some((index, node)) = walk.next(scope, self.nvfp4)? {
+                #[cfg(test)]
+                if let Some((nodes, kind)) =
+                    walk.fused_norm_tracked(scope, index, arena, self.weights, self.nvfp4)?
+                {
+                    if let Some(tracker) = tracker.as_mut() {
+                        tracker.set_fused(
+                            index,
+                            index + nodes - 1,
+                            FusedLaunch::QuantizedNorm { nodes, kind },
+                        );
+                    }
+                    continue;
+                }
+                #[cfg(not(test))]
                 if walk.fused_norm(scope, index, arena, self.weights, self.nvfp4)? {
                     continue;
                 }
-                if walk.readable(index) {
-                    let covered = self
+                if walk.readable(index)
+                    && let Some((kind, covered)) = self
                         .batch_capture(scope, arena, &metadata[0], &mut None, mode)?
-                        .record_fused_run(graph, index, RunState::External)?;
-                    if covered > 0 {
-                        walk.cover_through(scope, index + covered - 1)?;
-                        continue;
+                        .record_fused_run(graph, index, RunState::External)?
+                {
+                    #[cfg(test)]
+                    if let Some(tracker) = tracker.as_mut() {
+                        tracker.set_fused_run(index, kind, covered);
                     }
+                    let _ = kind;
+                    walk.cover_through(scope, index + covered - 1)?;
+                    continue;
                 }
                 self.emit_verify_dispatch(
                     scope,
@@ -713,10 +1002,18 @@ impl BatchBuilder<'_> {
                     arena,
                     (checkpoints, staging, rings),
                     hardware,
+                    #[cfg(test)]
+                    tracker.as_mut(),
                 )?;
             }
             Ok(())
         });
+        #[cfg(test)]
+        if result.is_ok()
+            && let Some(tracker) = tracker
+        {
+            tracker.finish(graph);
+        }
         self.nvfp4.end_quant_capture();
         result
     }

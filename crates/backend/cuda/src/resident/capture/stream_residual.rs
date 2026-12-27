@@ -2,15 +2,17 @@
 use super::{Capture, CaptureMode};
 use crate::buffers::buffer;
 use crate::device::device_error as error;
-use crate::resident::arena::SlotMemory;
+use crate::resident::arena::{SlotMemory, operand_elements, tensor_elements};
 #[cfg(test)]
 use crate::resident::small_gemm;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{
     FloatBuffer, MAX_DENSE_SEGMENT_ROWS, ScatterNormBuffers, StreamShape,
+    hc_up_gate_columns_supported, scatter_norm_width_supported,
 };
 use infer_ir::{
     DataflowGraph, FusedRun, GateActivation, GatedProduct, ScatterNorm, TensorNode, TensorOp,
+    TensorSpec,
 };
 
 /// Nodes covered by the 2-node `[ScaleConst, Silu]` output gate.
@@ -53,6 +55,12 @@ impl Capture<'_> {
         else {
             return Ok(0);
         };
+        let Some(columns) = tensor_elements(&graph.tensors, run.input) else {
+            return Ok(0);
+        };
+        if !hc_up_gate_columns_supported(rows, columns) {
+            return Ok(0);
+        }
         let out_slot = self.arena.slot(run.output).map_err(error)?;
         let lo_slot = self.arena.slot(run.input).map_err(error)?;
         if out_slot == lo_slot
@@ -84,7 +92,9 @@ impl Capture<'_> {
             FusedRun::ScaledSilu(_) | FusedRun::ScaleSplitSilu(_) | FusedRun::ScalePairSilu(_) => {
                 self.try_record_hc_scale_split_silu(&fused)
             }
-            FusedRun::SigmoidGatedNorm(_) => self.try_record_gated_rms_norm_sigmoid(&fused),
+            FusedRun::SigmoidGatedNorm(_) => {
+                self.try_record_gated_rms_norm_sigmoid(&graph.tensors, &fused)
+            }
             FusedRun::ScatterNorm(run) => {
                 if self.try_record_scatter_norm(run)? {
                     return Ok(fused.nodes());
@@ -93,7 +103,7 @@ impl Capture<'_> {
                     .map_or(Ok(0), |gated| self.try_record_hc_gated_add_scatter(&gated))
             }
             FusedRun::GatedAddScatter(_) => self.try_record_hc_gated_add_scatter(&fused),
-            FusedRun::GatedProduct(_) => self.try_record_sigmoid_mul(&fused),
+            FusedRun::GatedProduct(_) => self.try_record_sigmoid_mul(&graph.tensors, &fused),
             _ => Ok(0),
         }
     }
@@ -205,6 +215,9 @@ impl Capture<'_> {
     /// Record the scatter and the next norm as one launch, unless an output shares storage with an
     /// input that the launch reads for more than one stream.
     fn try_record_scatter_norm(&self, run: &ScatterNorm) -> Result<bool> {
+        if !scatter_norm_width_supported(run.head_dim) {
+            return Ok(false);
+        }
         let rows = self.hc_rows();
         let mut spread = vec![run.block, run.inject];
         spread.extend(run.shared.iter().flat_map(|&pair| <[_; 2]>::from(pair)));
@@ -279,20 +292,42 @@ impl Capture<'_> {
         Ok(fused.nodes())
     }
 
-    fn try_record_gated_rms_norm_sigmoid(&self, fused: &FusedRun) -> Result<usize> {
+    fn try_record_gated_rms_norm_sigmoid(
+        &self,
+        tensors: &[TensorSpec],
+        fused: &FusedRun,
+    ) -> Result<usize> {
         let FusedRun::SigmoidGatedNorm(gated) = fused else {
             return Ok(0);
         };
         let rows = self.hc_rows();
+        let single = self.arena.single_row();
+        let x_len = operand_elements(
+            tensors,
+            self.weights.constants.contains_key(&gated.input),
+            single,
+            gated.input,
+            rows,
+        );
+        let weight_len = operand_elements(
+            tensors,
+            self.weights.constants.contains_key(&gated.weight),
+            single,
+            gated.weight,
+            rows,
+        );
+        let (Some(x_len), Some(weight_len)) = (x_len, weight_len) else {
+            return Ok(0);
+        };
+        let width = x_len / rows;
+        let head_dim = gated.head_dim;
+        if head_dim == 0 || !width.is_multiple_of(head_dim) || weight_len != head_dim {
+            return Ok(0);
+        }
         let x = self.input_float(gated.input)?;
         let weight = self.input_buffer(gated.weight)?;
         let gate = self.input_float(gated.gate)?;
         let out = self.arena.float(gated.output).map_err(error)?;
-        let width = x.len() / rows;
-        let head_dim = gated.head_dim;
-        if !width.is_multiple_of(head_dim) || weight.len() != head_dim {
-            return Ok(0);
-        }
         let heads = width / head_dim;
         self.weights
             .kernels
@@ -314,7 +349,7 @@ impl Capture<'_> {
         Ok(fused.nodes())
     }
 
-    fn try_record_sigmoid_mul(&self, fused: &FusedRun) -> Result<usize> {
+    fn try_record_sigmoid_mul(&self, tensors: &[TensorSpec], fused: &FusedRun) -> Result<usize> {
         let FusedRun::GatedProduct(product) = fused else {
             return Ok(0);
         };
@@ -327,12 +362,22 @@ impl Capture<'_> {
         else {
             return Ok(0);
         };
+        let rows = self.hc_rows();
+        let single = self.arena.single_row();
+        let is_const = |id| self.weights.constants.contains_key(&id);
+        let (Some(out_len), Some(x_len), Some(gate_len)) = (
+            operand_elements(tensors, false, single, output, rows),
+            operand_elements(tensors, is_const(value), single, value, rows),
+            operand_elements(tensors, is_const(gate), single, gate, rows),
+        ) else {
+            return Ok(0);
+        };
+        if out_len != x_len || out_len != gate_len {
+            return Ok(0);
+        }
         let out = self.arena.float(output).map_err(error)?;
         let x = self.input_float(value)?;
         let gate = self.input_float(gate)?;
-        if out.len() != x.len() || out.len() != gate.len() {
-            return Ok(0);
-        }
         self.weights
             .kernels
             .stream_residual

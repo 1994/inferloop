@@ -140,16 +140,19 @@ impl Capture<'_> {
         let FusedRun::RouteExpertSwiGLU(run) = &fused else {
             return Ok(None);
         };
-        let Some(scratch) = self.nvfp4.expert_scratch()? else {
-            return Ok(None);
-        };
-        let out = self.arena.activation(run.routes).map_err(error)?;
-        let scores = self.input_buffer(run.scores)?;
         let plan = RoutePlan {
             experts: run.experts,
             active: run.active,
             normalize: run.normalize,
         };
+        if !plan.compact_eligible(self.arena.lanes(), self.nvfp4.expert_scratch_elements()) {
+            return Ok(None);
+        }
+        let Some(scratch) = self.nvfp4.expert_scratch()? else {
+            return Ok(None);
+        };
+        let out = self.arena.activation(run.routes).map_err(error)?;
+        let scores = self.input_buffer(run.scores)?;
         if !self
             .weights
             .kernels

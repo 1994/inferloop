@@ -37,6 +37,7 @@ pub(crate) mod fp8_gemm;
 pub(crate) mod fusion_batch;
 pub(crate) mod kernels;
 pub(crate) mod linear_batch;
+mod lowered;
 
 pub(crate) mod narrow_kv;
 pub(crate) mod norm_rope;
@@ -102,6 +103,9 @@ pub(crate) use small_gemm::kernels as small_gemm_kernels;
 
 #[cfg(test)]
 pub(crate) use prefill_projection::{narrow_dense_captures, with_dense_reference};
+
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) use lowered::parity::{assert_zero_mismatches, verify_captures};
 
 mod norm_lowering;
 mod norm_maximum;

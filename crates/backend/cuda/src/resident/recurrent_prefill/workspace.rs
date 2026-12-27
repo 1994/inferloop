@@ -168,6 +168,42 @@ impl Workspace {
         self.boundary.as_ref()
     }
 
+    /// Whether head-major scratch was allocated for chunked delta prefill.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Consumed by LoweredGraph (T9 Step 1 parity, Step 2 production)"
+        )
+    )]
+    pub(in crate::resident) const fn has_scratch(&self) -> bool {
+        !self.buffers.is_empty()
+    }
+
+    /// Whether the WY chunk path is preferred over untuned scans.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Consumed by LoweredGraph (T9 Step 1 parity, Step 2 production)"
+        )
+    )]
+    pub(in crate::resident) const fn prefers_wy(&self) -> bool {
+        self.prefer_wy
+    }
+
+    /// Prepared WY value-column blocks keyed by delta output tensor ID.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Consumed by LoweredGraph (T9 Step 1 parity, Step 2 production)"
+        )
+    )]
+    pub(in crate::resident) const fn wy_blocks(&self) -> &BTreeMap<TensorId, usize> {
+        &self.wy_blocks
+    }
+
     /// Record, ahead of convolution `node`, the store of its history at the chunk's boundary.
     /// Other nodes, and graphs that store no boundary, record nothing.
     /// # Errors

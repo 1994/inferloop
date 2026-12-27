@@ -12,12 +12,20 @@ use crate::resident::capture::{CaptureMode, FusionWorkspace, checkpoint};
 use crate::resident::dense_attention::DenseAttention;
 use crate::resident::dispatch::{Dispatch32, dispatch32};
 use crate::resident::geometry::ProgramGeometry;
+#[cfg(test)]
+use crate::resident::lowered::facts::{ModelFacts, PreparedFacts};
+#[cfg(test)]
+use crate::resident::lowered::parity::{CaptureTracker, is_active as parity_active};
+#[cfg(test)]
+use crate::resident::lowered::{AttentionPlan, LoweringMode, NodePlan, ProjectionPlan};
 use crate::resident::profile;
 use crate::resident::prompt_scratch::Partials;
 use crate::resident::readout::activations::{readout_graph, take_readout, take_result};
 use crate::resident::readout::token_readout;
 use crate::resident::recurrent_prefill;
 use crate::resident::walk::{GraphWalk, QuantReuse, writes_logits};
+#[cfg(test)]
+use crate::resident::weights::activation::ActivationDtype;
 use crate::resident::{ActivationArena, ProgramWeights};
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
@@ -26,6 +34,8 @@ use infer_cuda_kernels::contract::{
 use infer_ir::{StateKind, TensorNode, TensorOp, TensorStorage};
 use infer_spi::media::mrope::ROTARY_AXES;
 use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::BTreeSet;
 
 impl BatchBuilder<'_> {
     /// Batch graph plus every prompt graph the program captures, narrowest first.
@@ -370,6 +380,91 @@ impl BatchBuilder<'_> {
         )
     }
 
+    #[cfg(test)]
+    fn start_verify_pair_parity(
+        &self,
+        lanes: &[Lane],
+        prefill: Option<bool>,
+        shared_arena: bool,
+    ) -> Result<Option<CaptureTracker>> {
+        if !parity_active() {
+            return Ok(None);
+        }
+        let profile = self.device.profile().map_err(error)?;
+        let model = ModelFacts::from_weights(self.weights, profile);
+        let mut prepared = PreparedFacts::from_workspaces(
+            self.graph,
+            &model,
+            self.nvfp4,
+            self.attention,
+            lanes.len(),
+        );
+        let checkpointed: BTreeSet<TensorId> = lanes
+            .iter()
+            .flat_map(|lane| lane.checkpoints.keys().copied())
+            .collect();
+        prepared.populate_program_states(
+            self.graph,
+            &model,
+            self.states,
+            self.fp8_states,
+            &checkpointed,
+        );
+        Ok(Some(CaptureTracker::start(
+            "verify_pair",
+            self.graph,
+            &model,
+            &prepared,
+            &LoweringMode::VerifyPair {
+                lanes: lanes.len(),
+                prefill,
+                shared_arena,
+            },
+        )))
+    }
+
+    fn record_verify_pair_lanes(
+        &mut self,
+        scope: &Recording<'_>,
+        node: &TensorNode,
+        lanes: &mut [Lane],
+        logits: bool,
+        prefill: Option<bool>,
+    ) -> Result<()> {
+        let width = lanes.len();
+        for (index, lane) in lanes.iter_mut().enumerate() {
+            if logits && prefill.is_some() && index + 1 != width {
+                continue;
+            }
+            let mut capture = self.lane_capture(
+                scope,
+                &mut lane.arena,
+                &lane.metadata,
+                LaneMode::Flat(index),
+                LaneState::Program,
+            )?;
+            let snapshot = prefill
+                .is_none()
+                .then(|| node.states.first())
+                .flatten()
+                .and_then(|id| lane.checkpoints.get_mut(id));
+            if let Some(snapshot) = snapshot {
+                if checkpoint::flat_checkpoint_enabled() {
+                    capture.record_flat_checkpoint(node, snapshot)?;
+                } else {
+                    capture.record(node)?;
+                    let recording = scope;
+                    for (output, input) in snapshot.iter().zip(&capture.states[&node.states[0]]) {
+                        output.record_copy(recording, input).map_err(error)?;
+                    }
+                }
+            } else {
+                capture.record(node)?;
+            }
+        }
+        Ok(())
+    }
+
     fn capture(
         &mut self,
         lanes: &mut [Lane],
@@ -380,6 +475,8 @@ impl BatchBuilder<'_> {
         let width = lanes.len();
         let device = self.device;
         let graph = self.graph;
+        #[cfg(test)]
+        let mut tracker = self.start_verify_pair_parity(lanes, prefill, shared.is_some())?;
         let mut walk = GraphWalk::unmerged(
             graph,
             self.weights,
@@ -389,11 +486,26 @@ impl BatchBuilder<'_> {
         );
         self.nvfp4.end_quant_capture();
         let result = device.tile().capture(|scope| {
-            while let Some((_, node)) = walk.next(scope, self.nvfp4)? {
+            while let Some((node_index, node)) = walk.next(scope, self.nvfp4)? {
                 let logits = writes_logits(graph, node);
                 if let Some(arena) = shared.as_deref_mut()
                     && self.record_shared(scope, node, arena, &lanes[0].metadata)?
                 {
+                    #[cfg(test)]
+                    if let Some(tracker) = tracker.as_mut() {
+                        let plan = match dispatch32(node, self.weights) {
+                            Dispatch32::Linear => NodePlan::Projection(ProjectionPlan::Slots {
+                                bf16_input: arena.tensor_dtype(node.inputs[0])
+                                    == Some(ActivationDtype::Bf16),
+                                vendor: false,
+                                arithmetic_rows: None,
+                                lora_overlay: false,
+                            }),
+                            _ => NodePlan::Batched,
+                        };
+                        tracker.set(node_index, plan);
+                    }
+                    let _ = node_index;
                     continue;
                 }
                 if width > 1
@@ -401,6 +513,13 @@ impl BatchBuilder<'_> {
                     && !(logits && prefill.is_some())
                     && lanes[0].arena.activation_bf16(node.inputs[0]).is_err()
                 {
+                    #[cfg(test)]
+                    if let Some(tracker) = tracker.as_mut() {
+                        tracker.set(
+                            node_index,
+                            NodePlan::Projection(ProjectionPlan::GatheredRows),
+                        );
+                    }
                     batch_projection::record(
                         scope,
                         node,
@@ -412,44 +531,28 @@ impl BatchBuilder<'_> {
                     continue;
                 }
                 if self.verify_lowering(node, lanes, prefill) == Some(Lowering::Grouped) {
+                    #[cfg(test)]
+                    if let Some(tracker) = tracker.as_mut() {
+                        tracker.set(node_index, NodePlan::Attention(AttentionPlan::Grouped));
+                    }
                     self.record_verify_attention(scope, node, lanes)?;
                     continue;
                 }
-                for (index, lane) in lanes.iter_mut().enumerate() {
-                    if logits && prefill.is_some() && index + 1 != width {
-                        continue;
-                    }
-                    let mut capture = self.lane_capture(
-                        scope,
-                        &mut lane.arena,
-                        &lane.metadata,
-                        LaneMode::Flat(index),
-                        LaneState::Program,
-                    )?;
-                    let snapshot = prefill
-                        .is_none()
-                        .then(|| node.states.first())
-                        .flatten()
-                        .and_then(|id| lane.checkpoints.get_mut(id));
-                    if let Some(snapshot) = snapshot {
-                        if checkpoint::flat_checkpoint_enabled() {
-                            capture.record_flat_checkpoint(node, snapshot)?;
-                        } else {
-                            capture.record(node)?;
-                            let recording = scope;
-                            for (output, input) in
-                                snapshot.iter().zip(&capture.states[&node.states[0]])
-                            {
-                                output.record_copy(recording, input).map_err(error)?;
-                            }
-                        }
-                    } else {
-                        capture.record(node)?;
-                    }
+                #[cfg(test)]
+                if let Some(tracker) = tracker.as_mut() {
+                    tracker.set(node_index, NodePlan::PerLane);
                 }
+                let _ = node_index;
+                self.record_verify_pair_lanes(scope, node, lanes, logits, prefill)?;
             }
             Ok(())
         });
+        #[cfg(test)]
+        if result.is_ok()
+            && let Some(tracker) = tracker
+        {
+            tracker.finish(graph);
+        }
         self.nvfp4.end_quant_capture();
         result.map_err(error)
     }

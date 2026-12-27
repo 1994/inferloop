@@ -10,23 +10,17 @@ use crate::aot::driver::Function;
 use crate::aot::runtime::{Argument, LaunchSpec};
 use crate::contract::buffer::Buffer;
 use crate::contract::kernels::{ExpertStaging, ExpertSwigluRecorded, Nvfp4Inputs, RouteCompaction};
-use crate::contract::plan::{ExpertPlan, Fp4InputLayout, RouteTile};
+use crate::contract::plan::{ExpertPlan, Fp4InputLayout, RouteTile, SortedRouteGeometry};
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
 use std::sync::Arc;
 
 /// Weight rows one GEMM tile takes; `rows` must be a multiple (`PROMPT_TILE_ROWS`).
 const TILE_ROWS: usize = 128;
-/// Input columns of one GEMM step; `input` must be a multiple (`PROMPT_TILE_K`).
-const TILE_K: usize = 64;
 /// Threads of one GEMM block (`PROMPT_THREADS`).
 const THREADS: u32 = 256;
 /// Threads of the single sort block (`PROMPT_SORT_THREADS`), one expert each.
 const SORT_THREADS: u32 = 512;
-/// Experts the sort block can count (`PROMPT_MAX_EXPERTS`).
-const MAX_EXPERTS: usize = 512;
-/// Routed pairs, and padded tiles, the sort scans in one packed 16-bit field each.
-const MAX_SORTED: usize = (1 << 15) - 1;
 /// Columns per NVFP4 scale.
 const NVFP4_GROUP: usize = 16;
 /// Byte alignment of the 16-byte `cp.async` reads of codes and inputs.
@@ -35,9 +29,6 @@ const COPY_ALIGN: u64 = 16;
 const SCALE_ALIGN: u64 = 4;
 /// Byte alignment of the 8-byte `cp.async` reads of scales in the W4A4 kernels.
 const FP4_SCALE_ALIGN: u64 = 8;
-/// Input columns of one narrow `SwiGLU` step (`PROMPT_NARROW_SWIGLU_K`); narrow tables also
-/// need their weight rows a multiple, since the layer's down projection reads them as input.
-const NARROW_K: usize = 256;
 /// Dynamic shared memory of the narrow `SwiGLU` kernel (`PROMPT_NARROW_SWIGLU_SMEM`).
 const NARROW_SWIGLU_SMEM: u32 = 90_112;
 /// Dynamic shared memory of the narrow projection kernel (`PROMPT_NARROW_PROJECT_SMEM`).
@@ -67,11 +58,6 @@ const FP4_SWIGLU_SMEM: u32 = 62_208;
 const FP4_PROJECT_SMEM: u32 = 34_560;
 /// Input columns of one W4A4 step (`FP4_STEP`); W4A4 needs `input` a multiple.
 const FP4_STEP: usize = 128;
-/// How many times as many narrow tiles as wide ones a batch may take and still run narrow: a
-/// narrow tile decodes each weight once and reads whole runs of every weight row, so it streams
-/// an expert's weights about twice as fast as a wide tile, which pays only while experts see
-/// enough pairs to fill its 32 slots.
-const NARROW_TILE_RATE: usize = 2;
 
 /// Sizes of one prompt-width batch's sorted route table.
 #[derive(Clone, Copy, Debug)]
@@ -89,47 +75,18 @@ struct PromptRoutes {
 impl PromptRoutes {
     /// The table for `tokens` routed tokens under `plan`, or `None` when its shape does not tile.
     fn new(plan: &ExpertPlan, tokens: usize) -> Option<Self> {
-        let pairs = tokens.checked_mul(plan.active)?;
-        if pairs == 0
-            || plan.rows == 0
-            || plan.input == 0
-            || plan.experts == 0
-            || plan.experts > MAX_EXPERTS
-            || !plan.rows.is_multiple_of(TILE_ROWS)
-            || !plan.input.is_multiple_of(TILE_K)
-        {
-            return None;
-        }
-        let tile = Self::tile(plan, pairs)?;
-        let max_tiles = plan.sorted_route_tiles(pairs, tile)?;
-        if pairs > MAX_SORTED || max_tiles > MAX_SORTED {
-            return None;
-        }
-        let meta_len = plan.sorted_routes_elements_in(tokens, tile)?;
-        i32::try_from(meta_len).ok()?;
+        let SortedRouteGeometry {
+            tile,
+            pairs,
+            max_tiles,
+            meta_len,
+        } = plan.sorted_route_geometry(tokens)?;
         Some(Self {
             tile,
             pairs,
             max_tiles,
             meta_len,
         })
-    }
-
-    /// The tile `pairs` routed pairs sort into. A layer's down projection reads the table its
-    /// gate/up projection sorted, and its `(rows, input)` is gate/up's `(input, rows)`, so this
-    /// reads only what both see alike: the pair count and the unordered pair of extents.
-    fn tile(plan: &ExpertPlan, pairs: usize) -> Option<RouteTile> {
-        let narrow_shape =
-            plan.rows.is_multiple_of(NARROW_K) && plan.input.is_multiple_of(NARROW_K);
-        let narrow = plan.sorted_route_tiles(pairs, RouteTile::Narrow)?;
-        let wide = plan.sorted_route_tiles(pairs, RouteTile::Wide)?;
-        Some(
-            if narrow_shape && narrow < wide.checked_mul(NARROW_TILE_RATE)? {
-                RouteTile::Narrow
-            } else {
-                RouteTile::Wide
-            },
-        )
     }
 
     /// The `(name, dynamic shared memory)` of the kernel for this table over `input` columns:

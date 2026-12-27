@@ -1,5 +1,5 @@
 //! Model-declared W4A4 projection with block-16 E4M3 activation scales.
-pub(super) mod mlp_plan;
+pub(in crate::resident) mod mlp_plan;
 mod quant_reuse;
 mod workspace;
 use super::projection_lowering::Quantized;
@@ -11,7 +11,7 @@ use infer_cuda_kernels::contract::{Buffer, Kernels};
 pub use quant_reuse::QuantPairPlan;
 #[cfg(test)]
 pub use quant_reuse::with_quant_reuse_disabled;
-pub(super) use quant_reuse::{QuantKind, QuantPairRole};
+pub(in crate::resident) use quant_reuse::{QuantKind, QuantPairRole};
 pub use workspace::{MlpExtents, MlpScales, Workspace, required_bytes, scale_tile_bytes};
 
 /// Quantize the activations and record the matching low-precision GEMM. A sibling projection

@@ -844,6 +844,15 @@ impl Support {
         )
     }
 
+    pub(crate) fn can_record_block_shape(
+        &self,
+        extents: [usize; GEMM_RANK],
+        bf16_output: bool,
+    ) -> bool {
+        self.block_fp8
+            .can_record_shape(self.scratch.as_ref(), extents, bf16_output)
+    }
+
     pub(crate) fn can_record_block(&self, gemm: BlockGemm<'_>) -> bool {
         self.block_fp8.can_record(self.scratch.as_ref(), gemm)
     }

@@ -146,6 +146,18 @@ impl Workspace {
         self.buffers.contains_key(&(heads, kv_heads, dim))
     }
 
+    /// Geometries `(heads, kv_heads, dim)` covered by this workspace's lane-batched scratch.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Consumed by LoweredGraph (T9 Step 1 parity, Step 2 production)"
+        )
+    )]
+    pub(super) fn covered_geometries(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+        self.buffers.keys().copied()
+    }
+
     /// The scratch of `decode`'s geometry, the split of a launch over `lanes` lanes in sequences
     /// of `table_group`, and the partial rows it fills. `stacked` is the kernel source's own
     /// choice ([`Attention::stacks_lanes`]): a stacked launch reads a sequence's pages once for

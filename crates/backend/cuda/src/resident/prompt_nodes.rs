@@ -11,6 +11,10 @@
 //!
 //! Only rotary metadata, active-row bounds, and logits handling differ between the two paths.
 use super::arena::ActivationArena;
+#[cfg(test)]
+use super::lowered::parity::{CaptureTracker, classify_mlp_launch};
+#[cfg(test)]
+use super::lowered::{FusedLaunch, NodePlan, ProjectionPlan};
 use super::norm_rope;
 use super::nvfp4_gemm;
 use super::prefill_projection::{self, DensePlan};
@@ -126,9 +130,25 @@ pub(super) struct PromptNodes<'a> {
     pub nvfp4: &'a mut nvfp4_gemm::Workspace,
     pub delegated: Option<&'a mut Support>,
     pub params: PromptNodeParams<'a>,
+    #[cfg(test)]
+    pub tracker: Option<&'a mut CaptureTracker>,
 }
 
 impl PromptNodes<'_> {
+    #[cfg(test)]
+    fn track(&mut self, index: usize, plan: NodePlan) {
+        if let Some(tracker) = self.tracker.as_deref_mut() {
+            tracker.set(index, plan);
+        }
+    }
+
+    #[cfg(test)]
+    fn track_fused(&mut self, start: usize, last: usize, launch: FusedLaunch) {
+        if let Some(tracker) = self.tracker.as_deref_mut() {
+            tracker.set_fused(start, last, launch);
+        }
+    }
+
     /// Try all seven specialized recording steps for `(index, node)` in fixed order.
     ///
     /// Returns `Ok(true)` when a specialized launch covered the node (and any trailing covered
@@ -141,26 +161,80 @@ impl PromptNodes<'_> {
         node: &TensorNode,
     ) -> Result<bool> {
         if let Some(consumed) = self.record_norm_rope(scope, index)? {
+            #[cfg(test)]
+            self.track_fused(
+                index,
+                index + consumed - 1,
+                FusedLaunch::NormRope { nodes: consumed },
+            );
             self.clear_narrow_cache();
             walk.cover_through(scope, index + consumed - 1)?;
             return Ok(true);
         }
-        if walk.fused_norm(scope, index, self.arena, self.weights, self.nvfp4)? {
+        if self.record_quantized_norm(scope, walk, index)? {
             self.clear_narrow_cache();
             return Ok(true);
         }
         if let Some(second) = self.record_pair(scope, walk, index, node)? {
+            #[cfg(test)]
+            self.track_fused(index, second, FusedLaunch::DensePair { second });
             self.clear_narrow_cache();
             walk.cover_through(scope, second)?;
             return Ok(true);
         }
         if self.record_narrow(scope, index, node)? {
+            #[cfg(test)]
+            self.track(index, NodePlan::Projection(ProjectionPlan::PromptNarrow));
             self.clear_narrow_cache();
             return Ok(true);
         }
         if self.record_logits(scope, node)? {
+            #[cfg(test)]
+            {
+                let plan = match self.params.logits {
+                    LogitsAction::PromptRow { .. } => ProjectionPlan::PromptLogits,
+                    LogitsAction::RaggedGather(_) => ProjectionPlan::RaggedLogitsGather,
+                    LogitsAction::Fallthrough => ProjectionPlan::Prompt { bf16_input: false },
+                };
+                self.track(index, NodePlan::Projection(plan));
+            }
             return Ok(true);
         }
+        self.record_mlp_steps(scope, walk, index, node)
+    }
+
+    fn record_quantized_norm(
+        &mut self,
+        scope: &Recording<'_>,
+        walk: &mut GraphWalk<'_>,
+        index: usize,
+    ) -> Result<bool> {
+        #[cfg(test)]
+        {
+            if let Some((nodes, kind)) =
+                walk.fused_norm_tracked(scope, index, self.arena, self.weights, self.nvfp4)?
+            {
+                self.track_fused(
+                    index,
+                    index + nodes - 1,
+                    FusedLaunch::QuantizedNorm { nodes, kind },
+                );
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        #[cfg(not(test))]
+        walk.fused_norm(scope, index, self.arena, self.weights, self.nvfp4)
+    }
+
+    fn record_mlp_steps(
+        &mut self,
+        scope: &Recording<'_>,
+        walk: &mut GraphWalk<'_>,
+        index: usize,
+        node: &TensorNode,
+    ) -> Result<bool> {
+        let _ = node;
         let active_rows = Some(self.params.active_rows);
         if let Some(until) = walk.mlp.record_multi_linear(
             scope,
@@ -170,6 +244,14 @@ impl PromptNodes<'_> {
             self.nvfp4,
             active_rows,
         )? {
+            #[cfg(test)]
+            self.track_fused(
+                index,
+                until,
+                FusedLaunch::MultiLinear {
+                    nodes: until - index + 1,
+                },
+            );
             self.clear_narrow_cache();
             walk.cover_through(scope, until)?;
             return Ok(true);
@@ -182,6 +264,11 @@ impl PromptNodes<'_> {
             self.nvfp4,
             active_rows,
         )? {
+            #[cfg(test)]
+            self.track(
+                index,
+                NodePlan::Fused(classify_mlp_launch(&walk.mlp, index, node, self.arena)),
+            );
             self.clear_narrow_cache();
             return Ok(true);
         }
@@ -239,6 +326,7 @@ impl PromptNodes<'_> {
         let profile = self.device.profile().map_err(error)?;
         Ok(prefill_projection::record_pair(
             scope,
+            &self.graph.tensors,
             node,
             paired,
             self.arena,
@@ -257,7 +345,13 @@ impl PromptNodes<'_> {
             return Ok(false);
         }
         let profile = self.device.profile().map_err(error)?;
-        prefill_projection::record_narrow(scope, node, self.arena, (self.weights, profile))
+        prefill_projection::record_narrow(
+            scope,
+            &self.graph.tensors,
+            node,
+            self.arena,
+            (self.weights, profile),
+        )
     }
 
     fn record_logits(&mut self, scope: &Recording<'_>, node: &TensorNode) -> Result<bool> {

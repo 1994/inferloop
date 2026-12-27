@@ -14,6 +14,7 @@ use crate::contract::kernels::{
     MAX_DENSE_MMA_ROWS, MAX_DENSE_SEGMENT_ROWS, MAX_DENSE_SEGMENTS, SegmentBf16Input, SegmentInput,
     SegmentWeight,
 };
+use crate::contract::plan::{DENSE_GEMV_VECTOR, DENSE_MMA_K_STEP, hc_up_gate_columns_supported};
 use crate::contract::recording::Recording;
 use infer_core::{Error, Result};
 use infer_ir::{CodeOffset, GROUPED_INT_SPAN};
@@ -27,7 +28,7 @@ const THREADS: u32 = 128;
 const THREADS_S8: u32 = 256;
 const WARPS: usize = 4;
 const WARP_WIDTH: usize = 32;
-const VECTOR: usize = 8;
+const VECTOR: usize = DENSE_GEMV_VECTOR;
 const VECTOR_BYTES: u64 = 16;
 const INPUT_ARGUMENTS: usize = 5;
 const INPUT_VECTORS: usize = 2;
@@ -53,7 +54,7 @@ const ROWS_BUCKET_8: usize = 8;
 const MMA_BF16_ROW_BUCKETS: [usize; MMA_BF16_BUCKETS] = [8, 16, 32, MAX_DENSE_MMA_ROWS];
 const MMA_BF16_BUCKETS: usize = 4;
 const MMA_M: usize = 16;
-const MMA_K_STEP: usize = 64;
+const MMA_K_STEP: usize = DENSE_MMA_K_STEP;
 const MIN_MMA_SPLIT_STEPS: usize = 4;
 const MMA_SPLIT_K_CANDIDATES: [usize; 4] = [16, 8, 4, 2];
 const MMA_LAST_BLOCK_COUNTERS: usize = 2048;
@@ -236,6 +237,11 @@ fn load(ordinal: usize) -> Result<Option<Arc<Entries>>> {
 pub(super) fn preload(ordinal: usize) -> Result<()> {
     let _ = entries(ordinal)?;
     Ok(())
+}
+
+/// Whether the `dense-gemv` fatbin module is available on `ordinal`.
+pub(super) fn available(ordinal: usize) -> bool {
+    entries(ordinal).ok().flatten().is_some()
 }
 
 const fn cta_threads(split: usize) -> u32 {
@@ -1320,8 +1326,7 @@ pub(super) fn project_hc_up_gate(
     {
         return Err(Error::invalid("fused hc up-gate buffer lengths disagree"));
     }
-    let required_div = if rows == 1 { VECTOR } else { MMA_K_STEP };
-    if !columns.is_multiple_of(required_div)
+    if !hc_up_gate_columns_supported(rows, columns)
         || !lo.address().is_multiple_of(VECTOR_BYTES)
         || !weight.address().is_multiple_of(VECTOR_BYTES)
     {

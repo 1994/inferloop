@@ -7,7 +7,7 @@ use crate::resident::dense_attention::AttentionKind;
 use crate::resident::weights::activation::ActivationDtype;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{Bf16, Buffer, FloatBuffer};
-use infer_ir::{DataflowGraph, TensorNode, TensorOp};
+use infer_ir::{DataflowGraph, TensorNode, TensorOp, TensorSpec};
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
 
@@ -27,6 +27,142 @@ struct PlannedSlot {
 /// Slots of a planned arena and the slot of every tensor.
 type PlannedArena = (Vec<PlannedSlot>, BTreeMap<TensorId, usize>);
 
+/// Pure load-time slot layout, element dtype, and single-row extent of every activation tensor
+/// in a graph, computed from lifetimes without allocating device memory.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Consumed by LoweredGraph (T9 Step 1 parity, Step 2 production)"
+    )
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::resident) struct ArenaLayout {
+    lanes: usize,
+    dtype: ActivationDtype,
+    single: Option<TensorId>,
+    slot_elements: Vec<usize>,
+    slot_dtypes: Vec<ActivationDtype>,
+    indices: BTreeMap<TensorId, usize>,
+    tensor_elements: BTreeMap<TensorId, usize>,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Consumed by LoweredGraph (T9 Step 1 parity, Step 2 production)"
+    )
+)]
+impl ArenaLayout {
+    /// Plan the activation slots of `graph` at `lanes` rows in `dtype`, keeping `single` at one
+    /// row when set.
+    /// # Errors
+    /// Rejects invalid graphs or overflowing element counts.
+    pub(in crate::resident) fn plan(
+        graph: &DataflowGraph,
+        lanes: usize,
+        single: Option<TensorId>,
+        dtype: ActivationDtype,
+    ) -> Result<Self> {
+        let (planned, indices) = ActivationArena::planned_layout(graph, lanes, single, dtype)?;
+        let tensor_elements = graph
+            .tensors
+            .iter()
+            .map(|tensor| Ok((tensor.id, tensor.elements()?)))
+            .collect::<Result<_>>()?;
+        let slot_elements = planned.iter().map(|slot| slot.elements).collect();
+        let slot_dtypes = planned.iter().map(|slot| slot.dtype).collect();
+        Ok(Self {
+            lanes,
+            dtype,
+            single,
+            slot_elements,
+            slot_dtypes,
+            indices,
+            tensor_elements,
+        })
+    }
+
+    /// Number of logical rows in the arena.
+    #[must_use]
+    pub(in crate::resident) const fn lanes(&self) -> usize {
+        self.lanes
+    }
+
+    /// Primary element dtype of this arena's non-wide slots.
+    #[must_use]
+    pub(in crate::resident) const fn dtype(&self) -> ActivationDtype {
+        self.dtype
+    }
+
+    /// Single-row tensor (e.g. prompt logits), if any.
+    #[must_use]
+    pub(in crate::resident) const fn single_row(&self) -> Option<TensorId> {
+        self.single
+    }
+
+    /// Assigned arena slot index of activation `id`.
+    #[must_use]
+    pub(in crate::resident) fn slot(&self, id: TensorId) -> Option<usize> {
+        self.indices.get(&id).copied()
+    }
+
+    /// Element dtype of activation `id`'s slot.
+    #[must_use]
+    pub(in crate::resident) fn tensor_dtype(&self, id: TensorId) -> Option<ActivationDtype> {
+        self.slot(id)
+            .and_then(|slot| self.slot_dtypes.get(slot).copied())
+    }
+
+    /// Whether activation `id` is stored as BF16 in this arena.
+    #[must_use]
+    pub(in crate::resident) fn is_bf16(&self, id: TensorId) -> bool {
+        self.tensor_dtype(id) == Some(ActivationDtype::Bf16)
+    }
+
+    /// Single-row element count of tensor `id` declared by the graph.
+    #[must_use]
+    pub(in crate::resident) fn row_elements(&self, id: TensorId) -> Option<usize> {
+        self.tensor_elements.get(&id).copied()
+    }
+
+    /// Total elements in the slot holding activation `id` (`lanes * row_elements`, or
+    /// `row_elements` for the single-row tensor).
+    #[must_use]
+    pub(in crate::resident) fn slot_len(&self, id: TensorId) -> Option<usize> {
+        self.slot(id)
+            .and_then(|slot| self.slot_elements.get(slot).copied())
+    }
+}
+
+/// Single-row element count of `id` from `tensors`, without touching any device buffer.
+#[must_use]
+pub(in crate::resident) fn tensor_elements(tensors: &[TensorSpec], id: TensorId) -> Option<usize> {
+    tensors
+        .iter()
+        .find(|tensor| tensor.id == id)
+        .and_then(|tensor| tensor.elements().ok())
+}
+
+/// Element count an operator sees for operand `id` at `rows` lanes (with optional `single_row`
+/// tensor kept at one row): constants always hold one row; activations hold `rows` rows.
+#[must_use]
+pub(in crate::resident) fn operand_elements(
+    tensors: &[TensorSpec],
+    is_constant: bool,
+    single_row: Option<TensorId>,
+    id: TensorId,
+    rows: usize,
+) -> Option<usize> {
+    let per_row = tensor_elements(tensors, id)?;
+    if is_constant || single_row == Some(id) {
+        Some(per_row)
+    } else {
+        per_row.checked_mul(rows)
+    }
+}
+
 /// Reuses equal-sized device buffers after their last consumer.
 ///
 /// Graph results stay live until readback. Batched arenas flatten lanes into one axis: every
@@ -36,6 +172,8 @@ pub struct ActivationArena {
     indices: BTreeMap<TensorId, usize>,
     slots: Vec<Slot>,
     lanes: usize,
+    /// Single-row tensor (e.g. prompt logits) kept at 1 row instead of `lanes`.
+    single: Option<TensorId>,
     /// Whether slots hold concatenated lane rows. A one-lane arena is still batched when the
     /// pool captures a narrow decode rung over it, unlike a scalar `new` arena.
     batched: bool,
@@ -279,6 +417,7 @@ impl ActivationArena {
             indices: self.indices.clone(),
             slots,
             lanes: 1,
+            single: None,
             batched: true,
             dtype: self.dtype,
             bridge: self.bridge.clone(),
@@ -303,6 +442,7 @@ impl ActivationArena {
             indices: self.indices.clone(),
             slots,
             lanes: self.lanes,
+            single: self.single,
             batched: self.batched,
             dtype: self.dtype,
             bridge: self.bridge.clone(),
@@ -342,6 +482,7 @@ impl ActivationArena {
             indices,
             slots,
             lanes,
+            single,
             batched: self.batched,
             dtype: self.dtype,
             bridge: self.bridge.clone(),
@@ -424,6 +565,7 @@ impl ActivationArena {
             indices,
             slots,
             lanes,
+            single,
             batched,
             dtype,
             bridge: None,
@@ -618,6 +760,19 @@ impl ActivationArena {
     #[must_use]
     pub(crate) const fn lanes(&self) -> usize {
         self.lanes
+    }
+
+    /// Single-row tensor (e.g. prompt logits), if this arena keeps one at 1 row.
+    #[must_use]
+    pub(crate) const fn single_row(&self) -> Option<TensorId> {
+        self.single
+    }
+
+    /// Element dtype of activation `id`'s slot, without borrowing its device storage.
+    #[must_use]
+    pub(crate) fn tensor_dtype(&self, id: TensorId) -> Option<ActivationDtype> {
+        let slot = self.indices.get(&id).copied()?;
+        self.slots.get(slot).map(|slot| slot.memory.dtype())
     }
 
     /// Resolve once during graph preparation, not during token execution.

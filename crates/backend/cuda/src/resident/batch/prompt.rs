@@ -6,11 +6,24 @@ use super::{
 use crate::attention_profile::precise_prefix_positions;
 use crate::buffers::buffer;
 use crate::constants::{AUX_KERNEL_TILE, METADATA_FIELDS};
+#[cfg(test)]
+use crate::device::cublaslt::Support;
 use crate::device::{PinnedUpload, Readbacks, device_error as error};
 use crate::kernel_source::runtime::{Allocation, Graph};
+use crate::resident::arena::operand_elements;
 use crate::resident::capture::{CaptureMode, RunState};
 use crate::resident::dispatch::{Dispatch32, dispatch32};
 use crate::resident::fusion_batch;
+#[cfg(test)]
+use crate::resident::lowered::facts::{ModelFacts, PreparedFacts};
+#[cfg(test)]
+use crate::resident::lowered::parity::{
+    CaptureTracker, is_active as parity_active, take_prefill_attention_actual,
+};
+#[cfg(test)]
+use crate::resident::lowered::{
+    FusedLaunch, LoweringMode, NodePlan, ProjectionPlan, RecurrentPlan,
+};
 use crate::resident::prefill_projection::{self, DensePlan};
 use crate::resident::profile;
 use crate::resident::prompt_nodes::{PromptNodeParams, PromptNodes};
@@ -27,6 +40,8 @@ use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{EmbeddingBatchPlan, MediaFeatureRowsPlan, Recording};
 use infer_ir::{FusedRun, RouteScoring, TensorNode, TensorOp};
 use infer_spi::media::mrope::ROTARY_AXES;
+#[cfg(test)]
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 /// Leading nodes of a routed-expert run whose quantized-activation roles rule the run out.
@@ -380,6 +395,161 @@ impl BatchBuilder<'_> {
         }
     }
 
+    #[cfg(test)]
+    fn start_prompt_parity(
+        &self,
+        walk: &GraphWalk<'_>,
+        lanes: usize,
+        (include_logits, profiled, single_row_logits): (bool, bool, bool),
+        (recurrent, has_fusion, demand): (
+            &recurrent_prefill::Workspace,
+            bool,
+            Option<&prefill_demand::StateDemand>,
+        ),
+    ) -> Result<Option<CaptureTracker>> {
+        if !parity_active() {
+            return Ok(None);
+        }
+        let profile = self.device.profile().map_err(error)?;
+        let model = ModelFacts::from_weights(self.weights, profile);
+        let mut prepared =
+            PreparedFacts::from_workspaces(self.graph, &model, self.nvfp4, self.attention, lanes);
+        prepared.delegated_vendor_enabled =
+            self.delegated.as_deref().is_some_and(Support::is_enabled);
+        prepared.pool_vendor_enabled = self.pool_vendor.as_deref().is_some_and(Support::is_enabled);
+        prepared.draft_fusion_vendor_enabled = match &self.delegated {
+            Some(d) => d.is_enabled(),
+            None => prepared.pool_vendor_enabled,
+        };
+        prepared.has_draft_fusion_workspace = has_fusion;
+        prepared.populate_program_states(
+            self.graph,
+            &model,
+            self.states,
+            self.fp8_states,
+            &BTreeSet::new(),
+        );
+        prepared.populate_prefill_attention(
+            self.graph,
+            &model,
+            self.attention,
+            self.states,
+            self.fp8_states,
+            (lanes, self.capacity),
+        );
+        prepared.populate_recurrent_prefill(recurrent, lanes);
+        let retained = demand.map(|plan| {
+            (0..self.graph.nodes.len())
+                .filter(|&idx| plan.retains(idx))
+                .collect()
+        });
+        let external_rows_len = self.lane_external_owner.map_or(0, Allocation::len);
+        let mode = LoweringMode::Prompt {
+            lanes,
+            include_logits,
+            profiled,
+            single_row_logits,
+            has_external_rows: self.lane_external_owner.is_some(),
+            external_rows_len,
+            has_media_features: self.media_features.is_some(),
+            retained,
+        };
+        let mut tracker = CaptureTracker::start("prompt", self.graph, &model, &prepared, &mode);
+        tracker.mark_mlp_absorbed(&walk.mlp);
+        Ok(Some(tracker))
+    }
+
+    fn try_prompt_fused_run(
+        &mut self,
+        scope: &Recording<'_>,
+        walk: &mut GraphWalk<'_>,
+        arena: &mut ActivationArena,
+        metadata_batch: &Allocation<i32>,
+        index: usize,
+        #[cfg(test)] parity: &mut Option<CaptureTracker>,
+    ) -> Result<bool> {
+        let graph = self.graph;
+        let covered = self
+            .batch_capture(
+                scope,
+                arena,
+                metadata_batch,
+                &mut None,
+                CaptureMode::Batched,
+            )?
+            .record_fused_run(graph, index, RunState::External)?;
+        let Some((kind, covered)) = covered else {
+            return Ok(false);
+        };
+        #[cfg(test)]
+        if let Some(tracker) = parity.as_mut() {
+            tracker.set_fused_run(index, kind, covered);
+        }
+        let _ = kind;
+        // The run writes arena slots a cached narrowed input may share.
+        self.clear_narrow_cache();
+        walk.cover_through(scope, index + covered - 1)?;
+        Ok(true)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Dispatches one prompt node through specialized PromptNodes or fallback lowering"
+    )]
+    fn record_prompt_step(
+        &mut self,
+        scope: &Recording<'_>,
+        walk: &mut GraphWalk<'_>,
+        (index, node): (usize, &TensorNode),
+        arena: &mut ActivationArena,
+        (dense, params): (&DensePlan, PromptNodeParams<'_>),
+        metadata: PromptMetadata<'_>,
+        workspaces: (
+            &Partials,
+            &mut recurrent_prefill::Workspace,
+            &mut Option<fusion_batch::Workspace>,
+        ),
+        #[cfg(test)] parity: &mut Option<CaptureTracker>,
+    ) -> Result<()> {
+        let specialized = PromptNodes {
+            device: self.device,
+            graph: self.graph,
+            weights: self.weights,
+            arena,
+            dense,
+            nvfp4: self.nvfp4,
+            delegated: self.delegated.as_deref_mut(),
+            params,
+            #[cfg(test)]
+            tracker: parity.as_mut(),
+        }
+        .record(scope, walk, index, node)?;
+        if specialized {
+            return Ok(());
+        }
+        // Only a projection over an activation manages the narrowed-input cache itself;
+        // a constant-input projection takes the row path and writes arena slots too.
+        if node.op != TensorOp::Linear
+            || node
+                .inputs
+                .first()
+                .is_some_and(|input| self.weights.constants.contains_key(input))
+        {
+            self.clear_narrow_cache();
+        }
+        self.record_prompt_node(
+            scope,
+            node,
+            arena,
+            metadata,
+            workspaces,
+            #[cfg(test)]
+            index,
+            #[cfg(test)]
+            parity,
+        )
+    }
+
     fn capture32(
         &mut self,
         arena: &mut ActivationArena,
@@ -393,7 +563,7 @@ impl BatchBuilder<'_> {
         ),
         prompt_row: Option<&Allocation<f32>>,
     ) -> Result<Graph> {
-        let (metadata, metadata_batch, prefill_info, prefill_rotary) = metadata;
+        let (metadata_rows, metadata_batch, prefill_info, prefill_rotary) = metadata;
         let (partials, recurrent, fusion) = workspaces;
         let last = readout == PromptReadout::Logits;
         #[cfg(test)]
@@ -426,61 +596,52 @@ impl BatchBuilder<'_> {
             profile.map(|profile| profile.graph(last)),
             omit,
         )?;
+        #[cfg(test)]
+        let mut parity = self.start_prompt_parity(
+            &walk,
+            arena.lanes(),
+            (last, profiled, prompt_row.is_some()),
+            (recurrent, fusion.is_some(), demand.as_ref()),
+        )?;
         self.nvfp4.begin_quant_capture();
         self.clear_narrow_cache();
         let result = self.device.tile().capture(|scope| {
             while let Some((index, node)) = walk.next(scope, self.nvfp4)? {
                 // A profiled graph keeps one boundary per node, so it records these per node.
-                if !profiled && self.prompt_fused_run_eligible(&walk, index) {
-                    let covered = self
-                        .batch_capture(
-                            scope,
-                            arena,
-                            metadata_batch,
-                            &mut None,
-                            CaptureMode::Batched,
-                        )?
-                        .record_fused_run(graph, index, RunState::External)?;
-                    if covered > 0 {
-                        // The run writes arena slots a cached narrowed input may share.
-                        self.clear_narrow_cache();
-                        walk.cover_through(scope, index + covered - 1)?;
-                        continue;
-                    }
-                }
-                let specialized = PromptNodes {
-                    device: self.device,
-                    graph: self.graph,
-                    weights: self.weights,
-                    arena,
-                    dense: &dense,
-                    nvfp4: self.nvfp4,
-                    delegated: self.delegated.as_deref_mut(),
-                    params,
-                }
-                .record(scope, &mut walk, index, node)?;
-                if !specialized {
-                    // Only a projection over an activation manages the narrowed-input cache itself;
-                    // a constant-input projection takes the row path and writes arena slots too.
-                    if node.op != TensorOp::Linear
-                        || node
-                            .inputs
-                            .first()
-                            .is_some_and(|input| self.weights.constants.contains_key(input))
-                    {
-                        self.clear_narrow_cache();
-                    }
-                    self.record_prompt_node(
+                if !profiled
+                    && self.prompt_fused_run_eligible(&walk, index)
+                    && self.try_prompt_fused_run(
                         scope,
-                        node,
+                        &mut walk,
                         arena,
-                        (metadata, metadata_batch, prefill_info, prefill_rotary),
-                        (partials, recurrent, fusion),
-                    )?;
+                        metadata_batch,
+                        index,
+                        #[cfg(test)]
+                        &mut parity,
+                    )?
+                {
+                    continue;
                 }
+                self.record_prompt_step(
+                    scope,
+                    &mut walk,
+                    (index, node),
+                    arena,
+                    (&dense, params),
+                    (metadata_rows, metadata_batch, prefill_info, prefill_rotary),
+                    (partials, recurrent, fusion),
+                    #[cfg(test)]
+                    &mut parity,
+                )?;
             }
             Ok(())
         });
+        #[cfg(test)]
+        if result.is_ok()
+            && let Some(tracker) = parity
+        {
+            tracker.finish(graph);
+        }
         self.clear_narrow_cache();
         self.nvfp4.end_quant_capture();
         result.map_err(error)
@@ -537,7 +698,15 @@ impl BatchBuilder<'_> {
             return Ok(false);
         };
         let slot = arena.slot(node.outputs[0]).map_err(error)?;
-        let size = arena.get(node.outputs[0]).map_err(error)?.len();
+        let Some(size) = operand_elements(
+            &self.graph.tensors,
+            false,
+            arena.single_row(),
+            node.outputs[0],
+            lanes,
+        ) else {
+            return Ok(false);
+        };
         let dimension = size / lanes;
         if size != lanes * dimension
             || !dimension.is_multiple_of(AUX_KERNEL_TILE)
@@ -644,6 +813,13 @@ impl BatchBuilder<'_> {
         Ok(true)
     }
 
+    #[cfg_attr(
+        test,
+        expect(
+            clippy::too_many_arguments,
+            reason = "Forwards test-only parity tracker alongside prompt capture operands"
+        )
+    )]
     fn record_prompt_node(
         &mut self,
         scope: &Recording<'_>,
@@ -655,12 +831,18 @@ impl BatchBuilder<'_> {
             &mut recurrent_prefill::Workspace,
             &mut Option<fusion_batch::Workspace>,
         ),
+        #[cfg(test)] index: usize,
+        #[cfg(test)] parity: &mut Option<CaptureTracker>,
     ) -> Result<()> {
         let (metadata, metadata_batch, prefill_info, prefill_rotary) = metadata;
         let (partials, recurrent, fusion) = workspaces;
         if self.record_prompt_embedding(scope, node, arena, metadata_batch)?
             || self.record_prompt_media_feature(scope, node, arena, metadata_batch)?
         {
+            #[cfg(test)]
+            if let Some(tracker) = parity.as_mut() {
+                tracker.set(index, NodePlan::Batched);
+            }
             return Ok(());
         }
         if let Some(workspace) = fusion.as_mut()
@@ -674,6 +856,14 @@ impl BatchBuilder<'_> {
                 workspace,
             )?
         {
+            #[cfg(test)]
+            if let Some(tracker) = parity.as_mut() {
+                let wide = fusion_batch::uses_wide_path(
+                    arena.lanes(),
+                    [workspace.hidden, workspace.columns],
+                );
+                tracker.set(index, NodePlan::Fused(FusedLaunch::DraftFusion { wide }));
+            }
             return Ok(());
         }
         recurrent.record_boundary_history(
@@ -687,6 +877,16 @@ impl BatchBuilder<'_> {
         if let Some(lowered) = recurrent.lowering(node, self.weights)?
             && lowered.1 != RecurrentLowering::Rows
         {
+            #[cfg(test)]
+            if let Some(tracker) = parity.as_mut() {
+                let plan = match lowered.1 {
+                    RecurrentLowering::Chunked { block, wy } => {
+                        RecurrentPlan::DeltaChunked { block, wy }
+                    }
+                    _ => RecurrentPlan::ConvPrefill,
+                };
+                tracker.set(index, NodePlan::Recurrent(plan));
+            }
             return recurrent.record(
                 scope,
                 node,
@@ -697,8 +897,37 @@ impl BatchBuilder<'_> {
                 lowered,
             );
         }
+        #[cfg(test)]
+        let _ = take_prefill_attention_actual();
         if self.record_prompt_dynamic(scope, node, arena, prefill_info, prefill_rotary)? {
+            #[cfg(test)]
+            if let Some(tracker) = parity.as_mut() {
+                let plan = match node.op {
+                    TensorOp::ShortConv { .. } => {
+                        Some(NodePlan::Recurrent(RecurrentPlan::ShortConv))
+                    }
+                    TensorOp::DilatedConv { .. } => {
+                        Some(NodePlan::Recurrent(RecurrentPlan::DilatedConv))
+                    }
+                    TensorOp::Rope { .. } | TensorOp::MoeRoute { .. } => Some(NodePlan::Batched),
+                    _ => take_prefill_attention_actual().map(NodePlan::Attention),
+                };
+                if let Some(plan) = plan {
+                    tracker.set(index, plan);
+                }
+            }
             return Ok(());
+        }
+        #[cfg(test)]
+        if let Some(tracker) = parity.as_mut() {
+            let plan = match dispatch32(node, self.weights) {
+                Dispatch32::Linear => NodePlan::Projection(ProjectionPlan::Prompt {
+                    bf16_input: arena.tensor_dtype(node.inputs[0]) == Some(ActivationDtype::Bf16),
+                }),
+                Dispatch32::Batched => NodePlan::Batched,
+                Dispatch32::Row => NodePlan::PerLane,
+            };
+            tracker.set(index, plan);
         }
         self.record_prompt_dispatch(scope, node, arena, (metadata, prefill_info), partials)
     }

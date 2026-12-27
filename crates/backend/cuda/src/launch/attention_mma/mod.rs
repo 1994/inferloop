@@ -23,6 +23,7 @@ use infer_cuda_kernels::contract::fa3::Fa3Precision;
 use infer_cuda_kernels::contract::{DecodeBf16Buffers, Owner};
 use infer_cuda_kernels::contract::{DecodeBuffers, KvBuffers, Recording};
 use infer_ir::DType;
+use infer_ir::KvCacheEncoding;
 use infer_ir::NVFP4_KV_BLOCK;
 use infer_ir::kernel_catalog::KernelCell;
 use std::sync::Arc;
@@ -281,9 +282,9 @@ impl Support {
         Ok(())
     }
 
-    fn operands_valid(
+    fn shape_valid(
         &self,
-        b: &DecodeBuffers<'_>,
+        cache_rows: Option<usize>,
         (heads, kv_heads, dim, lanes, capacity): Geometry,
         window: i32,
     ) -> bool {
@@ -294,9 +295,12 @@ impl Support {
             && lanes <= self.lanes
             && heads * dim <= self.q_width
             && kv_heads * dim <= self.kv_width
-            && b.cache
-                .rows()
-                .is_some_and(|rows| capacity.min(rows) == self.capacity)
+            && cache_rows.is_some_and(|rows| capacity.min(rows) == self.capacity)
+    }
+
+    fn operands_valid(&self, b: &DecodeBuffers<'_>, shape: Geometry, window: i32) -> bool {
+        let (heads, kv_heads, dim, lanes, capacity) = shape;
+        self.shape_valid(b.cache.rows(), shape, window)
             && b.query.len() == lanes * heads * dim
             && (b.cache.groups, b.cache.dim) == (kv_heads, dim)
             && b.output.len() == lanes * heads * dim
@@ -304,58 +308,86 @@ impl Support {
             && b.table.len() >= capacity / KV_BLOCK_TOKENS
     }
 
+    /// Pure shape, cache encoding, and capacity check matching [`Self::accepts`] without
+    /// inspecting live device buffers.
     #[must_use]
-    pub fn accepts(&self, b: &DecodeBuffers<'_>, shape: Geometry, window: i32) -> bool {
-        let scales = b.cache.scales;
-        let bridge = match (self.arithmetic, b.cache.buffers) {
-            (_, KvBuffers::Fp8 { .. }) => true,
+    pub fn accepts_shape(
+        &self,
+        encoding: KvCacheEncoding,
+        scales: [f32; 2],
+        cache_rows: Option<usize>,
+        shape: Geometry,
+        window: i32,
+    ) -> bool {
+        let (_, _, dim, _, _) = shape;
+        let bridge = match (self.arithmetic, encoding) {
+            (_, KvCacheEncoding::Fp8E4m3) => true,
             // Decoded into FP8 staging pages for the paged FP8 kernel, the only reader.
-            (_, KvBuffers::NvFp4 { .. }) => {
+            (_, KvCacheEncoding::NvFp4) => {
                 self.paged_fp8.is_some()
                     && self.staged_pages.is_some()
-                    && catalog::fp8_paged_launch_params(b.cache.dim).is_some()
+                    && catalog::fp8_paged_launch_params(dim).is_some()
             }
-            (Arithmetic::Bf16, KvBuffers::F32 { .. }) => {
+            (Arithmetic::Bf16, KvCacheEncoding::F32) => {
                 self.prepare_f32.is_some() && scales.iter().all(|v| v.to_bits() == 1.0f32.to_bits())
             }
-            (Arithmetic::Bf16, KvBuffers::Bf16 { .. }) => {
+            (Arithmetic::Bf16, KvCacheEncoding::Bf16) => {
                 self.prepare_bf16.is_some()
                     && scales.iter().all(|v| v.to_bits() == 1.0f32.to_bits())
             }
-            (Arithmetic::F16, KvBuffers::F32 { .. } | KvBuffers::Bf16 { .. })
-            | (_, KvBuffers::F16 { .. }) => false,
+            (Arithmetic::F16, KvCacheEncoding::F32 | KvCacheEncoding::Bf16)
+            | (_, KvCacheEncoding::F16) => false,
         };
         bridge
             && scales.iter().all(|v| v.is_finite() && *v > 0.0)
-            && self.operands_valid(b, shape, window)
+            && self.shape_valid(cache_rows, shape, window)
     }
 
-    pub fn accepts_bf16(
+    #[must_use]
+    pub fn accepts(&self, b: &DecodeBuffers<'_>, shape: Geometry, window: i32) -> bool {
+        self.accepts_shape(
+            b.cache.buffers.encoding(),
+            b.cache.scales,
+            b.cache.rows(),
+            shape,
+            window,
+        ) && self.operands_valid(b, shape, window)
+    }
+
+    /// Pure shape, cache encoding, and capacity check matching [`Self::accepts_bf16`] without
+    /// inspecting live device buffers.
+    #[must_use]
+    pub fn accepts_bf16_shape(
         &self,
-        b: &DecodeBf16Buffers<'_>,
-        (heads, kv_heads, dim, lanes, capacity): Geometry,
+        encoding: KvCacheEncoding,
+        scales: [f32; 2],
+        cache_rows: Option<usize>,
+        shape: Geometry,
         window: i32,
     ) -> bool {
-        let Some(rows) = b.cache.rows() else {
+        let (_, _, dim, _, _) = shape;
+        let Some(rows) = cache_rows else {
             return false;
         };
         self.arithmetic == Arithmetic::Bf16
-            && matches!(b.cache.buffers, KvBuffers::Bf16 { .. })
-            && b.cache
-                .scales
-                .iter()
-                .all(|v| v.to_bits() == 1.0f32.to_bits())
-            && usize::try_from(window)
-                .is_ok_and(|win| catalog::geometry(heads, kv_heads, dim, lanes, win))
-            && lanes <= self.lanes
-            && heads * dim <= self.q_width
-            && kv_heads * dim <= self.kv_width
-            && capacity.min(rows) == self.capacity
+            && encoding == KvCacheEncoding::Bf16
+            && scales.iter().all(|v| v.to_bits() == 1.0f32.to_bits())
+            && self.shape_valid(Some(rows), shape, window)
             && rows
                 .checked_mul(dim)
                 .and_then(|value| u32::try_from(value).ok())
                 .is_some()
-            && b.query.len() == lanes * heads * dim
+    }
+
+    pub fn accepts_bf16(&self, b: &DecodeBf16Buffers<'_>, shape: Geometry, window: i32) -> bool {
+        let (heads, kv_heads, dim, lanes, capacity) = shape;
+        self.accepts_bf16_shape(
+            b.cache.buffers.encoding(),
+            b.cache.scales,
+            b.cache.rows(),
+            shape,
+            window,
+        ) && b.query.len() == lanes * heads * dim
             && (b.cache.groups, b.cache.dim) == (kv_heads, dim)
             && b.output.len() == lanes * heads * dim
             && b.metadata.len() >= catalog::METADATA_FIELDS

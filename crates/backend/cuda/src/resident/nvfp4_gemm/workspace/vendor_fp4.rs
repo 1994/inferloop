@@ -67,6 +67,30 @@ pub fn scale_tile_bytes(
 }
 
 impl Workspace {
+    /// Read-only check matching [`Self::prepare_library_mlp`] after preparation.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Consumed by LoweredGraph (T9 Step 1 parity, Step 2 production)"
+        )
+    )]
+    pub(crate) fn library_mlp_prepared(&self, extents: MlpExtents) -> bool {
+        let MlpExtents {
+            rows,
+            columns,
+            hidden,
+            outputs,
+        } = extents;
+        (rows * hidden * size_of::<bf16>()).is_multiple_of(PRODUCT_ALIGNMENT)
+            && self
+                .vendor_fp4
+                .is_prepared([rows, hidden, columns], ProductType::Bf16)
+            && self
+                .vendor_fp4
+                .is_prepared([rows, outputs, hidden], ProductType::F32)
+    }
+
     /// Whether the library runs every projection of a gated MLP. Asks it for the algorithms, so it
     /// must run before capture.
     pub(crate) fn prepare_library_mlp(&mut self, extents: MlpExtents) -> bool {

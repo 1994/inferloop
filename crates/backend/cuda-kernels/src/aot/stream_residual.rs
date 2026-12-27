@@ -14,7 +14,8 @@ use crate::contract::recording::Recording;
 use crate::contract::stream_residual::{
     QSA_MAX_HEAD_DIM, QSA_MAX_IDX_DIM, QSA_MAX_TOP_BLOCKS, QSA_RAW_RING_SLOTS, ScatterNormBuffers,
     SparseAttentionBuffers, SparseAttentionPlan, SparseQsaScratch, StreamResidualOps, StreamShape,
-    qsa_splits,
+    conv_verify_staged_supported, delta_verify_staged_supported, qsa_splits,
+    scatter_norm_width_supported,
 };
 use infer_core::{Error, Result};
 use std::collections::BTreeMap;
@@ -147,6 +148,11 @@ fn load_module(ordinal: usize) -> Result<Option<Arc<Entries>>> {
 
 pub(super) fn preload(ordinal: usize) {
     let _ = entries(ordinal);
+}
+
+/// Whether the `hyper-ops` fatbin module is available on `ordinal`.
+pub(in crate::aot) fn available(ordinal: usize) -> bool {
+    entries(ordinal).ok().flatten().is_some()
 }
 
 fn entries(ordinal: usize) -> Result<Option<Arc<Entries>>> {
@@ -736,6 +742,10 @@ impl StreamResidualOps for FatbinStreamResidual {
         )
     }
 
+    fn supports_scatter_norm(&self) -> bool {
+        available(self.ordinal)
+    }
+
     fn scatter_norm(
         &self,
         recording: &Recording<'_>,
@@ -748,12 +758,12 @@ impl StreamResidualOps for FatbinStreamResidual {
             streams,
             width: hidden,
         } = shape;
+        if !scatter_norm_width_supported(hidden) {
+            return Ok(false);
+        }
         let threads = hidden
             .div_ceil(VEC4 * ROW_NORM_QUADS)
             .next_multiple_of(WARP as usize);
-        if !hidden.is_multiple_of(VEC4) || threads > MAX_ROW_THREADS as usize {
-            return Ok(false);
-        }
         let ScatterNormBuffers {
             updated,
             normalized,
@@ -1356,7 +1366,7 @@ pub(in crate::aot) fn gdn_conv_verify_lanes_generic<T: Width>(
     staged_input: Option<Buffer<'_, f32>>,
     symbol: &'static str,
 ) -> Result<bool> {
-    if slots == 0 || lanes == 0 || channels == 0 || !channels.is_multiple_of(VEC4) {
+    if !conv_verify_staged_supported(slots, lanes, channels) {
         return Ok(false);
     }
     let [h0, h1, h2] = history;
@@ -1640,12 +1650,7 @@ fn replay_geometry(plan: &PoolDeltaPlan, replay: &ReplayBuffers<'_>) -> Result<(
 
 /// Whether the hand-written GDN kernels cover `plan`.
 const fn gdn_supported(plan: &PoolDeltaPlan) -> bool {
-    plan.dim == GDN_VERIFY_DIM
-        && plan.slots != 0
-        && plan.lanes != 0
-        && plan.key_heads != 0
-        && plan.value_heads != 0
-        && plan.key_run != 0
+    delta_verify_staged_supported(plan)
 }
 
 /// Append a replay ring's operands in kernel argument order.

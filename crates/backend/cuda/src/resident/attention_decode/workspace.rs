@@ -685,6 +685,49 @@ impl Workspace {
         }
     }
 
+    /// Read-only view of the prepared prefill MMA support for `(output, lanes)`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Consumed by LoweredGraph (T9 Step 1 parity, Step 2 production)"
+        )
+    )]
+    pub(in crate::resident) fn prefill_mma_ref(
+        &self,
+        output: TensorId,
+        lanes: usize,
+    ) -> Option<(&attention_mma::Support, Variant)> {
+        match self.prefill_choice(output, lanes)? {
+            Choice::Mma { variant } => Some((&self.mma.as_ref()?.support, variant)),
+            Choice::MmaF16 => Some((&self.mma_f16.as_ref()?.support, Variant::FlashInfer)),
+            _ => None,
+        }
+    }
+
+    /// Prepared split/verify geometries held by this workspace.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Consumed by LoweredGraph (T9 Step 1 parity, Step 2 production)"
+        )
+    )]
+    pub(in crate::resident) fn prepared_geometries(&self) -> BTreeMap<(usize, usize), Prepared> {
+        self.buffers
+            .iter()
+            .map(|(&key, work)| {
+                (
+                    key,
+                    Prepared {
+                        split: true,
+                        grouped_verify: work.grouped.is_some() && work.verify.is_some(),
+                    },
+                )
+            })
+            .collect()
+    }
+
     pub(crate) fn prefill_oxide(
         &self,
         output: TensorId,
@@ -700,7 +743,7 @@ impl Workspace {
     }
 
     /// What this workspace prepared at load for the `(heads, dim)` geometry.
-    pub(crate) fn prepared(&self, heads: usize, dim: usize) -> Prepared {
+    pub(in crate::resident) fn prepared(&self, heads: usize, dim: usize) -> Prepared {
         self.buffers
             .get(&(heads, dim))
             .map_or_else(Prepared::default, |work| Prepared {

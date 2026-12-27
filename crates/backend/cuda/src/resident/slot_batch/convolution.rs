@@ -239,6 +239,11 @@ thread_local! {
 }
 
 #[cfg(test)]
+pub(in crate::resident) fn disabled() -> bool {
+    DISABLED.get()
+}
+
+#[cfg(test)]
 pub fn builds() -> usize {
     BUILDS.get()
 }

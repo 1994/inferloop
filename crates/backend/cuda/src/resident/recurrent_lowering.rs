@@ -13,7 +13,7 @@ const CONV_CHANNEL_WORD: usize = 4;
 
 /// The geometry of a gated delta recurrence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Delta {
+pub(in crate::resident) struct Delta {
     pub key_heads: usize,
     pub value_heads: usize,
     pub key_dim: usize,
@@ -35,7 +35,7 @@ impl Delta {
 
 /// A recurrent node's operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Recurrence {
+pub(in crate::resident) enum Recurrence {
     /// A causal depthwise convolution over `channels` with the resident kernel width.
     Conv {
         channels: usize,
@@ -47,7 +47,7 @@ impl Recurrence {
     /// The recurrence `op` describes, or `None` for any other operation.
     /// # Errors
     /// A convolution width or delta geometry no resident kernel addresses.
-    pub(super) fn of(op: &TensorOp) -> Result<Option<Self>> {
+    pub(in crate::resident) fn of(op: &TensorOp) -> Result<Option<Self>> {
         match *op {
             TensorOp::Conv { channels, kernel } => {
                 if kernel != CONV_KERNEL_SIZE {
@@ -81,7 +81,7 @@ impl Recurrence {
 
 /// The per-row recurrence internal tests compare a chunk against.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum Pinned {
+pub(in crate::resident) enum Pinned {
     /// The measured lowering.
     #[default]
     No,
@@ -93,7 +93,7 @@ pub(super) enum Pinned {
 
 /// What the prompt workspace prepared for one recurrent node of a `lanes`-row chunk.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Chunk {
+pub(in crate::resident) struct Chunk {
     pub lanes: usize,
     /// The node's projected inputs are activations, not constants.
     pub dynamic: bool,
@@ -109,7 +109,7 @@ pub(super) struct Chunk {
 
 /// How a capture mode presents a recurrent node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Mode {
+pub(in crate::resident) enum Mode {
     /// One lane's row against its own state.
     Lane,
     /// The pooled graph over state roots, so one replay advances every busy lane.
@@ -120,7 +120,7 @@ pub(super) enum Mode {
 
 /// The value-column block of a chunked delta.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Block {
+pub(in crate::resident) enum Block {
     /// A measured or ordered block width.
     Fixed(usize),
     /// The per-lane path's value split.
@@ -129,7 +129,7 @@ pub(super) enum Block {
 
 /// What records one recurrent node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Lowering {
+pub(in crate::resident) enum Lowering {
     /// One lane's step.
     Step,
     /// One launch over every lane's pooled state.
@@ -144,7 +144,7 @@ pub(super) enum Lowering {
 }
 
 /// Lower `recurrence` captured in `mode`.
-pub(super) fn lower(recurrence: Recurrence, mode: Mode) -> Lowering {
+pub(in crate::resident) fn lower(recurrence: Recurrence, mode: Mode) -> Lowering {
     match (mode, recurrence) {
         (Mode::Lane, _) => Lowering::Step,
         (Mode::Pooled, _) => Lowering::Lanes,

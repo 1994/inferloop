@@ -181,8 +181,11 @@ mod gpu {
     use crate::resident::pool_gemv;
     use crate::resident::ragged_program::RaggedConfig;
     use crate::resident::slot_batch::LANES_DISABLED;
-    use crate::resident::{lanes_attention_recorded, narrow_dense_captures, with_dense_reference};
-    use infer_core::{Error, ModelId, Result};
+    use crate::resident::{
+        assert_zero_mismatches, lanes_attention_recorded, narrow_dense_captures, verify_captures,
+        with_dense_reference,
+    };
+    use infer_core::{Error, ErrorCode, ModelId, Result};
     use infer_cuda_kernels::runtime::capture_trace::{CaptureTrace, record};
     use infer_model_providers::default_registry;
     use infer_spi::media::MediaLimits;
@@ -199,8 +202,13 @@ mod gpu {
     const CAPTURE_POOL_KV_TOKENS: usize = 512;
     /// Fixed ragged bucket width for deterministic ragged capture comparison.
     const CAPTURE_RAGGED_BUCKET: usize = 32;
+    /// Fixed speculative verification width exercising pooled `SlotVerify` graphs.
+    const CAPTURE_VERIFY_WIDTH: usize = 3;
 
-    fn load_fixture_model() -> Result<LoadedModel> {
+    fn load_fixture_model_with_verify(
+        verification_width: usize,
+        mtp_depth: usize,
+    ) -> Result<LoadedModel> {
         CudaDevice::enable_kernel_cache()?;
         LoadedModel::open(
             default_registry()?,
@@ -209,13 +217,18 @@ mod gpu {
             ModelId::ONE,
             LoadOptions {
                 prefill_width: 0,
-                mtp_depth: 0,
+                verification_width,
+                mtp_depth,
                 autotune: false,
                 attention_profile: AttentionProfile::Canonical,
                 media: MediaLimits::NONE,
                 ..LoadOptions::with_machine_table()
             },
         )
+    }
+
+    fn load_fixture_model() -> Result<LoadedModel> {
+        load_fixture_model_with_verify(0, 0)
     }
 
     fn capture_slot_pool(loaded: &LoadedModel) -> Result<CaptureTrace> {
@@ -404,6 +417,59 @@ mod gpu {
             verified_sensitivity,
             "fixture model exercised none of the toggled fused kernels"
         );
+        Ok(())
+    }
+
+    /// Pure load-time `LoweredGraph` plans must agree 100% node-for-node with actual capture
+    /// decisions across every captured section (`sequence`, `slot_pool`, `ragged`, `draft`, and
+    /// pooled `slot_verify`).
+    #[test]
+    #[ignore = "cuda-model: real CUDA checkpoint; run under safe-run with INFER_TEST_MODEL"]
+    fn lowered_graph_matches_all_model_captures() -> Result<()> {
+        let loaded = load_fixture_model()?;
+        let (sections_res, sections_summary) = verify_captures(|| capture_all_sections(&loaded));
+        drop(sections_res?);
+        assert!(
+            sections_summary.total_graphs() > 0,
+            "sections parity pass captured zero graphs"
+        );
+        println!(
+            "parity[sections]: graphs={} nodes={} per_mode={:?}",
+            sections_summary.total_graphs(),
+            sections_summary.total_nodes(),
+            sections_summary.per_mode_graphs
+        );
+        assert_zero_mismatches(&sections_summary);
+        drop(loaded);
+
+        let verify_loaded =
+            match load_fixture_model_with_verify(CAPTURE_VERIFY_WIDTH, CAPTURE_VERIFY_WIDTH - 1) {
+                Ok(model) => model,
+                Err(error) if error.code == ErrorCode::Unsupported => {
+                    load_fixture_model_with_verify(CAPTURE_VERIFY_WIDTH, 0)?
+                }
+                Err(error) => return Err(error),
+            };
+        let (verify_res, verify_summary) = verify_captures(|| capture_all_sections(&verify_loaded));
+        drop(verify_res?);
+        assert!(
+            verify_summary.total_graphs() > 0,
+            "verify parity pass captured zero graphs"
+        );
+        if verify_loaded.draft_depth() > 0 {
+            assert!(
+                verify_summary.per_mode_graphs.contains_key("slot_verify"),
+                "slot_verify parity pass captured no slot_verify graphs: {:?}",
+                verify_summary.per_mode_graphs
+            );
+        }
+        println!(
+            "parity[verify]: graphs={} nodes={} per_mode={:?}",
+            verify_summary.total_graphs(),
+            verify_summary.total_nodes(),
+            verify_summary.per_mode_graphs
+        );
+        assert_zero_mismatches(&verify_summary);
         Ok(())
     }
 }
