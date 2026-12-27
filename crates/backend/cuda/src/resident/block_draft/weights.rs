@@ -166,9 +166,9 @@ impl DraftWeights {
             clippy::cast_possible_truncation,
             reason = "rotary frequencies are computed in F64 and stored in F32 like the target's"
         )]
-        let frequencies = (0..half)
-            .map(|i| theta.powf(-((2 * i) as f64) / geometry.head_dim as f64) as f32)
-            .collect();
+        let frequencies = Vec::from_fn(half, |i| {
+            theta.powf(-((2 * i) as f64) / geometry.head_dim as f64) as f32
+        });
         let selector = if geometry.spine.is_some() {
             DraftSelector::Spine(Box::new(
                 source.spine_selector(draft.config.num_hidden_layers)?,

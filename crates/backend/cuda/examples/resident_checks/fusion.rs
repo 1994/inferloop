@@ -82,10 +82,14 @@ pub fn run(device: &CudaDevice) -> Result<()> {
         d,
         2,
     )?;
-    for position in 0..16 {
-        let token = u32::from(position % 2 != 0);
+    for position in 0usize..16 {
+        let token = u32::from(!position.is_multiple_of(2));
         let embedded: f32 = if token == 0 { 0.25 } else { -0.5 };
-        let previous: f32 = if position % 3 == 0 { -0.1 } else { 0.3 };
+        let previous: f32 = if position.is_multiple_of(3) {
+            -0.1
+        } else {
+            0.3
+        };
         let expected = (embedded / embedded.mul_add(embedded, 1e-6).sqrt()
             + previous / previous.mul_add(previous, 1e-6).sqrt())
             * 1.5;

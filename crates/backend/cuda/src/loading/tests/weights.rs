@@ -62,8 +62,8 @@ fn every_code_its_midpoints_and_their_neighbours_match_the_reference() {
     let mut points = magnitudes.clone();
     points.extend(
         magnitudes
-            .windows(2)
-            .map(|pair| f32::midpoint(pair[0], pair[1])),
+            .array_windows()
+            .map(|&[a, b]| f32::midpoint(a, b)),
     );
     points.push(448.0 + 16.0);
     for point in points {

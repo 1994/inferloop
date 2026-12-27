@@ -15,6 +15,8 @@ const RESULT_WORDS: usize = SAMPLE_RESULT_WORDS as usize;
 #[cfg(test)]
 use std::cell::Cell;
 #[cfg(test)]
+use std::mem::DropGuard;
+#[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// One `sample_rows` launch over a slot graph's logits, with its parameters and results.
@@ -57,7 +59,7 @@ impl SampleReadout {
         rows: usize,
     ) -> Result<Option<Self>> {
         #[cfg(test)]
-        if !DEVICE_SAMPLING.with(Cell::get) {
+        if !DEVICE_SAMPLING.get() {
             return Ok(None);
         }
         if rows == 0 || logits.is_empty() || !logits.len().is_multiple_of(rows) {
@@ -220,16 +222,10 @@ thread_local! { static DEVICE_SAMPLING: Cell<bool> = const { Cell::new(true) }; 
 /// to the host, restoring the previous choice afterwards.
 #[cfg(test)]
 pub fn with_device_sampling<T>(enabled: bool, run: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            DEVICE_SAMPLING.with(|cell| cell.set(self.0));
-        }
-    }
-    let restore = Restore(DEVICE_SAMPLING.with(|cell| cell.replace(enabled)));
-    let result = run();
-    drop(restore);
-    result
+    let _restore = DropGuard::new(DEVICE_SAMPLING.replace(enabled), |prev| {
+        DEVICE_SAMPLING.set(prev);
+    });
+    run()
 }
 
 /// Rounds of any slot graph decided by device sampling in this process.

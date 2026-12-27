@@ -149,9 +149,6 @@ pub fn encode_tensor_map(map: &TensorMap) -> Result<[u64; TENSOR_MAP_WORDS]> {
 }
 
 fn driver(status: CUresult) -> Result<()> {
-    if status == cudaError_enum_CUDA_SUCCESS {
-        Ok(())
-    } else {
-        Err(backend_error(format!("CUDA driver status {status}")))
-    }
+    (status == cudaError_enum_CUDA_SUCCESS)
+        .ok_or_else(|| backend_error(format!("CUDA driver status {status}")))
 }

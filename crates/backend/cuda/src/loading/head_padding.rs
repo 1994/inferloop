@@ -109,7 +109,11 @@ impl Pad {
                 for (block, chunk) in out.chunks_mut(layout.len() * columns).enumerate() {
                     let source = block * real;
                     // Only a query block is scaled; its gate block keeps its values.
-                    let factor = if block % parts == 0 { *factor } else { 1.0 };
+                    let factor = if block.is_multiple_of(*parts) {
+                        *factor
+                    } else {
+                        1.0
+                    };
                     for (lane, row) in chunk.chunks_mut(columns).enumerate() {
                         if let Some(real_lane) = layout[lane] {
                             let from = &values[(source + real_lane) * columns..][..columns];
@@ -168,15 +172,13 @@ impl Pad {
 /// Rotary frequencies for a `half`-lane table: the first `real / 2` lanes rotate as a
 /// `real`-wide rotary does, padding lanes do not rotate.
 pub fn rotary_frequencies(half: usize, real: usize, theta: f64) -> Vec<f32> {
-    (0..half)
-        .map(|lane| {
-            if lane < real / 2 {
-                theta.powf(-((2 * lane) as f64) / real as f64) as f32
-            } else {
-                0.0
-            }
-        })
-        .collect()
+    Vec::from_fn(half, |lane| {
+        if lane < real / 2 {
+            theta.powf(-((2 * lane) as f64) / real as f64) as f32
+        } else {
+            0.0
+        }
+    })
 }
 
 /// `D / P` for a head of `real` lanes stored in `stored`.

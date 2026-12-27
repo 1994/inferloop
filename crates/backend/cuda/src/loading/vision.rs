@@ -370,9 +370,8 @@ impl GraphVisionTower {
         let emb_out = self.merger_mlp.run(device, &mut mlp_ws, &[merged_rows])?;
 
         // 4. Optional deepstack mergers (each run once into its own workspace).
-        let mut ds_ws_list: Vec<Option<EncoderGraphWorkspace>> = (0..self.deepstack_mergers.len())
-            .map(|_| EncoderGraph::workspace())
-            .collect();
+        let mut ds_ws_list: Vec<Option<EncoderGraphWorkspace>> =
+            Vec::from_fn(self.deepstack_mergers.len(), |_| EncoderGraph::workspace());
         let mut ds_outs = Vec::with_capacity(self.deepstack_mergers.len());
         for ((ds_ws, tap_buf), ds_merger) in ds_ws_list
             .iter_mut()

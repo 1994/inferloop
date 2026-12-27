@@ -1009,7 +1009,7 @@ impl BatchBuilder<'_> {
         let fused = fused_recurrent(self.graph, verify);
         let checkpoint_ids = checkpoint_state_ids(self.graph, fused);
         let mut checkpoints = if checkpoint_ids.is_empty() {
-            (0..slots).map(|_| Vec::new()).collect()
+            Vec::from_fn(slots, |_| Vec::new())
         } else {
             self.slot_checkpoints(lane_states, verify, &checkpoint_ids)?
         };

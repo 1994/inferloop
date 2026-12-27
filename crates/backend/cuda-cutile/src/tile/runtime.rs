@@ -772,11 +772,8 @@ impl DeviceOp for Clear<'_> {
         // SAFETY: the tensor addresses exactly this byte range on the captured stream's device.
         let status =
             unsafe { cuMemsetD8Async(pointer, 0, bytes, context.get_cuda_stream().cu_stream()) };
-        if status == cudaError_enum_CUDA_SUCCESS {
-            Ok(())
-        } else {
-            Err(DeviceError::Launch(format!("state clear: {status:?}")))
-        }
+        (status == cudaError_enum_CUDA_SUCCESS)
+            .ok_or_else(|| DeviceError::Launch(format!("state clear: {status:?}")))
     }
 }
 

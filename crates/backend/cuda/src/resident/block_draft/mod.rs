@@ -499,14 +499,12 @@ impl Engine {
         if rows > 0 {
             let total_rows = self.rings.count * self.rings.ring;
             let row_elems = rows * geometry.head_dim;
-            let runs: Vec<(usize, usize, usize)> = (0..geometry.kv_heads)
-                .map(|head| {
-                    let dst_off = head * rows * geometry.head_dim;
-                    let src_off =
-                        (head * total_rows + cursor.ring * self.rings.ring) * geometry.head_dim;
-                    (dst_off, src_off, row_elems)
-                })
-                .collect();
+            let runs: Vec<(usize, usize, usize)> = Vec::from_fn(geometry.kv_heads, |head| {
+                let dst_off = head * rows * geometry.head_dim;
+                let src_off =
+                    (head * total_rows + cursor.ring * self.rings.ring) * geometry.head_dim;
+                (dst_off, src_off, row_elems)
+            });
             let elements = geometry
                 .kv_heads
                 .checked_mul(rows)
@@ -572,14 +570,12 @@ impl Engine {
             }
             let total_rows = self.rings.count * self.rings.ring;
             let row_elems = snapshot.rows * geometry.head_dim;
-            let runs: Vec<(usize, usize, usize)> = (0..geometry.kv_heads)
-                .map(|head| {
-                    let dst_off =
-                        (head * total_rows + cursor.ring * self.rings.ring) * geometry.head_dim;
-                    let src_off = head * snapshot.rows * geometry.head_dim;
-                    (dst_off, src_off, row_elems)
-                })
-                .collect();
+            let runs: Vec<(usize, usize, usize)> = Vec::from_fn(geometry.kv_heads, |head| {
+                let dst_off =
+                    (head * total_rows + cursor.ring * self.rings.ring) * geometry.head_dim;
+                let src_off = head * snapshot.rows * geometry.head_dim;
+                (dst_off, src_off, row_elems)
+            });
             for ((dst_k, dst_v), (src_k, src_v)) in self
                 .rings
                 .keys

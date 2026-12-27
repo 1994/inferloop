@@ -320,7 +320,7 @@ fn write_atomic(path: &Path, text: &str) -> IoResult<()> {
     static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
     let parent = path
         .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
+        .filter(|parent| !parent.is_empty())
         .unwrap_or_else(|| Path::new("."));
     create_dir_all(parent)?;
     let filename = path
@@ -328,7 +328,7 @@ fn write_atomic(path: &Path, text: &str) -> IoResult<()> {
         .ok_or_else(|| IoError::other("CUDA tuning cache has no filename"))?;
     let temporary = parent.join(format!(
         ".{}.{}.{}.tmp",
-        filename.to_string_lossy(),
+        filename.display(),
         id(),
         NEXT_FILE.fetch_add(1, Ordering::Relaxed)
     ));

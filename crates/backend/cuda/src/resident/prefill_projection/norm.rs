@@ -57,39 +57,39 @@ fn match_norm_consumer<'a>(
     &'a TensorNode,
     Option<&'a TensorNode>,
 )> {
-    let first = nodes.get(index)?;
+    let tail = nodes.get(index..)?;
+    let first = tail.first()?;
     let (norm_idx, norm_node, linear, add_node) = match first.op {
         TensorOp::Norm { .. } => {
-            let linear = nodes.get(index + 1)?;
-            (index, first, linear, None)
+            let [norm, linear] = tail.first_chunk()?;
+            (index, norm, linear, None)
         }
         TensorOp::Add
-            if first.inputs.len() == 2
-                && first.outputs.len() == 1
-                && first.states.is_empty()
-                && !weights.constants.contains_key(&first.inputs[0])
-                && !weights.constants.contains_key(&first.inputs[1]) =>
+            if first.states.is_empty()
+                && let Some(&[lhs, rhs]) = first.inputs.as_array()
+                && let Some(&[_]) = first.outputs.as_array()
+                && !weights.constants.contains_key(&lhs)
+                && !weights.constants.contains_key(&rhs) =>
         {
-            let norm = nodes.get(index + 1)?;
-            let linear = nodes.get(index + 2)?;
-            (index + 1, norm, linear, Some(first))
+            let [add, norm, linear] = tail.first_chunk()?;
+            (index + 1, norm, linear, Some(add))
         }
         _ => return None,
     };
     let TensorOp::Norm { .. } = norm_node.op else {
         return None;
     };
-    if add_node.is_some_and(|add| norm_node.inputs.first().copied() != Some(add.outputs[0])) {
+    let &[norm_in, _] = norm_node.inputs.as_array()?;
+    let &[norm_out] = norm_node.outputs.as_array()?;
+    if add_node.is_some_and(|add| add.outputs != [norm_in]) {
         return None;
     }
-    let feeds = norm_node.inputs.len() == 2
-        && norm_node.outputs.len() == 1
-        && norm_node.states.is_empty()
+    let &[linear_in, _] = linear.inputs.as_array()?;
+    let &[_] = linear.outputs.as_array()?;
+    let feeds = norm_node.states.is_empty()
         && linear.states.is_empty()
         && linear.op == TensorOp::Linear
-        && linear.inputs.len() == 2
-        && linear.outputs.len() == 1
-        && linear.inputs[0] == norm_node.outputs[0];
+        && linear_in == norm_out;
     feeds.then_some((norm_idx, norm_node, linear, add_node))
 }
 
@@ -100,16 +100,20 @@ fn fp8_block_transposed(
     weights: &ProgramWeights,
     workspace: &Workspace,
 ) -> Result<Option<bool>> {
-    let Some(weight) = weights.projections.get(&linear.inputs[1]) else {
+    let (Some(&[_, weight_id]), Some(&[output_id])) =
+        (linear.inputs.as_array(), linear.outputs.as_array())
+    else {
+        return Ok(None);
+    };
+    let Some(weight) = weights.projections.get(&weight_id) else {
         return Ok(None);
     };
     if !matches!(weight, ProjectionWeight::Fp8Block(..))
-        || weights.activation_quantization(linear.inputs[1])
-            != Some(ActivationQuantization::Fp8Token)
+        || weights.activation_quantization(weight_id) != Some(ActivationQuantization::Fp8Token)
     {
         return Ok(None);
     }
-    let output = arena.activation(linear.outputs[0]).map_err(error)?;
+    let output = arena.activation(output_id).map_err(error)?;
     let output = RowMajor::new(output, rows, output.len() / rows)?;
     Ok(Some(
         workspace.uses_vendor_fp8_block(weight, output, dimension),

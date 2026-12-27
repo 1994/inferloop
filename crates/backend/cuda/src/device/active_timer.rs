@@ -23,27 +23,25 @@ thread_local! {
 
 /// Make `timer` the active one, returning the binding it replaces.
 pub fn bind_timer(timer: Option<TimerBinding>) -> Option<TimerBinding> {
-    ACTIVE.with(|slot| slot.replace(timer))
+    ACTIVE.replace(timer)
 }
 
 /// Apply one transition to the bound timer. Timing is diagnostic: a failure is logged and the
 /// step continues unmeasured rather than failing the request.
 pub fn transition(change: impl FnOnce(&mut DeviceTimer, &CudaDevice) -> Result<()>) {
-    ACTIVE.with(|slot| {
-        let Some(binding) = slot.borrow().clone() else {
-            return;
-        };
-        match binding.timer.lock() {
-            Ok(mut timer) => {
-                if let Err(error) = change(&mut timer, &binding.device) {
-                    tracing::warn!(target: "infer::profile", %error, "device phase timing skipped");
-                }
-            }
-            Err(error) => {
-                tracing::error!(target: "infer::profile", %error, "device timer poisoned");
+    let Some(binding) = ACTIVE.with_borrow(Clone::clone) else {
+        return;
+    };
+    match binding.timer.lock() {
+        Ok(mut timer) => {
+            if let Err(error) = change(&mut timer, &binding.device) {
+                tracing::warn!(target: "infer::profile", %error, "device phase timing skipped");
             }
         }
-    });
+        Err(error) => {
+            tracing::error!(target: "infer::profile", %error, "device timer poisoned");
+        }
+    }
 }
 
 /// Forward measured per-node graph segments to the active step timer when sampling.
@@ -51,42 +49,37 @@ pub fn record_node_segments(segments: Vec<TimedSegment>) {
     if segments.is_empty() {
         return;
     }
-    ACTIVE.with(|slot| {
-        let Some(binding) = slot.borrow().clone() else {
-            return;
-        };
-        match binding.timer.lock() {
-            Ok(mut timer) => timer.record_segments(segments),
-            Err(error) => {
-                tracing::error!(target: "infer::profile", %error, "device timer poisoned");
-            }
+    let Some(binding) = ACTIVE.with_borrow(Clone::clone) else {
+        return;
+    };
+    match binding.timer.lock() {
+        Ok(mut timer) => timer.record_segments(segments),
+        Err(error) => {
+            tracing::error!(target: "infer::profile", %error, "device timer poisoned");
         }
-    });
+    }
 }
 
 /// Charge `elapsed` device idle time of the sampled step to `cause`.
 pub fn record_idle_cause(cause: IdleCause, elapsed: Duration) {
-    ACTIVE.with(|slot| {
-        let Some(binding) = slot.borrow().clone() else {
-            return;
-        };
-        if !binding.sampling.load(Ordering::Relaxed) {
-            return;
+    let Some(binding) = ACTIVE.with_borrow(Clone::clone) else {
+        return;
+    };
+    if !binding.sampling.load(Ordering::Relaxed) {
+        return;
+    }
+    match binding.timer.lock() {
+        Ok(mut timer) => timer.record_idle_cause(cause, elapsed),
+        Err(error) => {
+            tracing::error!(target: "infer::profile", %error, "device timer poisoned");
         }
-        match binding.timer.lock() {
-            Ok(mut timer) => timer.record_idle_cause(cause, elapsed),
-            Err(error) => {
-                tracing::error!(target: "infer::profile", %error, "device timer poisoned");
-            }
-        }
-    });
+    }
 }
 
 /// Whether the active step is being sampled; free of locks, so callers may ask every time.
 pub fn sampling_active() -> bool {
-    ACTIVE.with(|slot| {
-        slot.borrow()
-            .as_ref()
+    ACTIVE.with_borrow(|slot| {
+        slot.as_ref()
             .is_some_and(|binding| binding.sampling.load(Ordering::Relaxed))
     })
 }

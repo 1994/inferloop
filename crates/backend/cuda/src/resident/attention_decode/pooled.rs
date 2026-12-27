@@ -17,6 +17,8 @@ use infer_ir::DataflowGraph;
 #[cfg(test)]
 use std::cell::Cell;
 use std::collections::BTreeMap;
+#[cfg(test)]
+use std::mem::DropGuard;
 
 const MAX_BATCH: usize = 4;
 const ATTENTION_INPUTS: usize = 3;
@@ -309,7 +311,7 @@ impl Workspace {
             buffers.insert(geometry, Buffers::new(device, plan)?);
         }
         #[cfg(test)]
-        BUILDS.set(BUILDS.get() + nodes.len());
+        BUILDS.update(|n| n + nodes.len());
         Ok(Self { buffers, nodes })
     }
 
@@ -497,16 +499,8 @@ thread_local! {
 /// Build the unchanged original captures on this thread without a production flag.
 #[cfg(test)]
 pub fn with_row_reference<T>(run: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            DISABLED.set(self.0);
-        }
-    }
-    let restore = Restore(DISABLED.replace(true));
-    let value = run();
-    drop(restore);
-    value
+    let _restore = DropGuard::new(DISABLED.replace(true), |prev| DISABLED.set(prev));
+    run()
 }
 
 #[cfg(test)]

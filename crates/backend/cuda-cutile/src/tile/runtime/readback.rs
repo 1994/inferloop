@@ -95,13 +95,8 @@ impl<T: DType + DeviceCopy> DeviceOp for Readback<T> {
                 context.get_cuda_stream().cu_stream(),
             )
         };
-        if status == cudaError_enum_CUDA_SUCCESS {
-            Ok(())
-        } else {
-            Err(DeviceError::Internal(format!(
-                "pinned D2H CUDA status {status}"
-            )))
-        }
+        (status == cudaError_enum_CUDA_SUCCESS)
+            .ok_or_else(|| DeviceError::Internal(format!("pinned D2H CUDA status {status}")))
     }
 }
 

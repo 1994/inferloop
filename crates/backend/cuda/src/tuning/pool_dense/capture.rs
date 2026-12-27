@@ -52,13 +52,10 @@ impl Captured {
         let length = m
             .checked_mul(k)
             .ok_or_else(|| Error::invalid("pooled dense input extent"))?;
-        let values = (0..length)
-            .map(|i| {
-                (f32::from(u16::try_from((i % PERIOD) * STRIDE % PERIOD).unwrap_or_default())
-                    - CENTER)
-                    / DIVISOR
-            })
-            .collect();
+        let values = Vec::from_fn(length, |i| {
+            (f32::from(u16::try_from((i % PERIOD) * STRIDE % PERIOD).unwrap_or_default()) - CENTER)
+                / DIVISOR
+        });
         let runtime = device.runtime();
         let input = runtime.upload(values)?;
         let output = runtime.zeros(m * n)?;

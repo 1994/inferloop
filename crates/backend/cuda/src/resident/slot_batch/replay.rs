@@ -401,17 +401,10 @@ pub(in crate::resident) fn record_verify_bf16(
     plan: &PoolDeltaPlan,
     (output, buffers): (Buffer<'_, Bf16>, PoolDeltaBf16Buffers<'_>),
 ) -> Result<()> {
-    if kernels.recurrent_pool.delta_verify_pool_replay_bf16(
-        scope,
-        plan,
-        output,
-        buffers,
-        rings.buffers(index)?,
-    )? {
-        Ok(())
-    } else {
-        Err(Error::unsupported("BF16 replay verification kernel"))
-    }
+    kernels
+        .recurrent_pool
+        .delta_verify_pool_replay_bf16(scope, plan, output, buffers, rings.buffers(index)?)?
+        .ok_or_else(|| Error::unsupported("BF16 replay verification kernel"))
 }
 
 /// Record replay verification of one covered delta node.
@@ -424,17 +417,10 @@ pub(in crate::resident) fn record_verify(
     plan: &PoolDeltaPlan,
     (output, buffers): (Buffer<'_, f32>, PoolDeltaBuffers<'_>),
 ) -> Result<()> {
-    if kernels.recurrent_pool.delta_verify_pool_replay(
-        scope,
-        plan,
-        output,
-        buffers,
-        rings.buffers(index)?,
-    )? {
-        Ok(())
-    } else {
-        Err(Error::unsupported("replay verification kernel"))
-    }
+    kernels
+        .recurrent_pool
+        .delta_verify_pool_replay(scope, plan, output, buffers, rings.buffers(index)?)?
+        .ok_or_else(|| Error::unsupported("replay verification kernel"))
 }
 
 /// Capture the graph folding flagged slots' records into every covered delta checkpoint.

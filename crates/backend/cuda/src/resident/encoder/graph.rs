@@ -141,14 +141,12 @@ fn check(node: &TensorNode) -> Result<()> {
         }
         _ => false,
     };
-    if supported {
-        Ok(())
-    } else {
-        Err(Error::unsupported(format!(
+    supported.ok_or_else(|| {
+        Error::unsupported(format!(
             "CUDA encoder graphs do not execute {}",
             node.op.label()
-        )))
-    }
+        ))
+    })
 }
 
 /// Return the native head dimension for `head_dim`, or `Some(128)` when padding is required.

@@ -10,6 +10,7 @@ use cutile::error::tensor_error;
 use cutile::{prelude::*, tile_kernel::CompileOptions};
 use infer_core::Result;
 use std::cell::Cell;
+use std::mem::DropGuard;
 use std::time::Duration;
 
 #[test]
@@ -144,7 +145,7 @@ pub fn model_options(
     rows: usize,
     prepared: JitOptions,
 ) -> JitOptions {
-    if MODEL_BASELINE.with(Cell::get) {
+    if MODEL_BASELINE.get() {
         return JitOptions::default();
     }
     if dimension == 128
@@ -152,21 +153,17 @@ pub fn model_options(
         && [3072, 12288].contains(&rows)
         && prepared.occupancy_hint().is_some()
     {
-        MODEL_SITES.with(|n| n.set(n.get() + 1));
+        MODEL_SITES.update(|n| n + 1);
     }
     prepared
 }
 pub fn model_sites() -> usize {
-    MODEL_SITES.with(Cell::get)
+    MODEL_SITES.get()
 }
 pub fn with_model_baseline<T>(run: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            MODEL_BASELINE.with(|n| n.set(self.0));
-        }
-    }
-    let _restore = Restore(MODEL_BASELINE.with(|n| n.replace(true)));
-    MODEL_SITES.with(|n| n.set(0));
+    let _restore = DropGuard::new(MODEL_BASELINE.replace(true), |prev| {
+        MODEL_BASELINE.set(prev);
+    });
+    MODEL_SITES.set(0);
     run()
 }

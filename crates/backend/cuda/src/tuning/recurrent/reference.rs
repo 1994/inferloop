@@ -30,14 +30,11 @@ pub(super) struct Fixture {
     pub output: Vec<f64>,
 }
 fn values(n: usize, salt: usize) -> Vec<f32> {
-    (0..n)
-        .map(|i| {
-            (f32::from(
-                u16::try_from((i * salt + FIXTURE_OFFSET) % FIXTURE_PERIOD).unwrap_or_default(),
-            ) - FIXTURE_CENTER)
-                / FIXTURE_SCALE
-        })
-        .collect()
+    Vec::from_fn(n, |i| {
+        (f32::from(u16::try_from((i * salt + FIXTURE_OFFSET) % FIXTURE_PERIOD).unwrap_or_default())
+            - FIXTURE_CENTER)
+            / FIXTURE_SCALE
+    })
 }
 /// Widest prompt graph a recurrent fixture covers; the reference spans every one of its rungs.
 const MAX_REFERENCE_LANES: usize = 2048;

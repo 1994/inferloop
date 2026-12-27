@@ -1,6 +1,8 @@
 //! Prime only the immediately following token-FP8 projection's row maximum.
 #[cfg(test)]
 use std::cell::Cell;
+#[cfg(test)]
+use std::mem::DropGuard;
 
 #[derive(Clone, Copy)]
 pub struct Pending {
@@ -38,7 +40,7 @@ pub(super) fn separate() -> bool {
 }
 #[cfg(test)]
 pub(super) fn record_capture() {
-    CAPTURES.set(CAPTURES.get() + 1);
+    CAPTURES.update(|n| n + 1);
 }
 #[cfg(test)]
 pub fn captures() -> usize {
@@ -51,17 +53,11 @@ pub fn consumptions() -> usize {
 #[cfg(test)]
 pub(super) fn record_consumption(ready: bool) {
     if ready {
-        CONSUMPTIONS.set(CONSUMPTIONS.get() + 1);
+        CONSUMPTIONS.update(|n| n + 1);
     }
 }
 #[cfg(test)]
 pub fn with_separate<T>(run: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            DISABLED.set(self.0);
-        }
-    }
-    let _restore = Restore(DISABLED.replace(true));
+    let _restore = DropGuard::new(DISABLED.replace(true), |prev| DISABLED.set(prev));
     run()
 }

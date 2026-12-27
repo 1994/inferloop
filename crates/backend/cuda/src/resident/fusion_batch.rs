@@ -14,6 +14,8 @@ use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{Buffer, NARROW_GRANULE, Recording};
 #[cfg(test)]
 use std::cell::Cell;
+#[cfg(test)]
+use std::mem::DropGuard;
 use std::ops::Range;
 
 pub(super) const ROWS: usize = 128;
@@ -224,16 +226,8 @@ pub fn captures() -> usize {
 /// Builds the unchanged row reference on this thread; no production configuration exists.
 #[cfg(test)]
 pub fn with_row_reference<T>(run: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            DISABLED.set(self.0);
-        }
-    }
-    let restore = Restore(DISABLED.replace(true));
-    let value = run();
-    drop(restore);
-    value
+    let _restore = DropGuard::new(DISABLED.replace(true), |prev| DISABLED.set(prev));
+    run()
 }
 
 /// Captured nodes per fused chunk after the batched gather: one gather, one projection,

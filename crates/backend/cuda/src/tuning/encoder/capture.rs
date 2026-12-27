@@ -53,27 +53,23 @@ const QKV_PROJECTIONS: usize = 3;
 const COORDS_PER_PATCH: usize = 2;
 
 fn pattern_bf16(len: usize, seed: usize) -> Vec<bf16> {
-    (0..len)
-        .map(|i| {
-            let v = u16::try_from(
-                i.wrapping_mul(PATTERN_STRIDE)
-                    .wrapping_add(seed.wrapping_mul(PATTERN_SEED_STEP))
-                    % PATTERN_MOD,
-            )
-            .unwrap_or(0);
-            bf16::from_f32((f32::from(v) - PATTERN_CENTER) * PATTERN_SCALE)
-        })
-        .collect()
+    Vec::from_fn(len, |i| {
+        let v = u16::try_from(
+            i.wrapping_mul(PATTERN_STRIDE)
+                .wrapping_add(seed.wrapping_mul(PATTERN_SEED_STEP))
+                % PATTERN_MOD,
+        )
+        .unwrap_or(0);
+        bf16::from_f32((f32::from(v) - PATTERN_CENTER) * PATTERN_SCALE)
+    })
 }
 
 fn weight_bf16(len: usize, seed: usize) -> Vec<bf16> {
-    (0..len)
-        .map(|i| {
-            let v = u16::try_from(i.wrapping_add(seed.wrapping_mul(WEIGHT_SEED_STEP)) % WEIGHT_MOD)
-                .unwrap_or(0);
-            bf16::from_f32(f32::from(v).mul_add(WEIGHT_STEP, WEIGHT_BASE))
-        })
-        .collect()
+    Vec::from_fn(len, |i| {
+        let v = u16::try_from(i.wrapping_add(seed.wrapping_mul(WEIGHT_SEED_STEP)) % WEIGHT_MOD)
+            .unwrap_or(0);
+        bf16::from_f32(f32::from(v).mul_add(WEIGHT_STEP, WEIGHT_BASE))
+    })
 }
 
 /// Build the complete hardware, driver, PTX digest, and geometry tuning key for `shape`.
@@ -336,9 +332,7 @@ fn alloc_text_qkv(
 ) -> Result<QkvBuffers> {
     let rows = TEXT_ROWS;
     let total_heads = q_heads + 2 * kv_heads;
-    let pos: Vec<u32> = (0..rows)
-        .map(|i| u32::try_from(i % TEXT_SEQ_LEN).unwrap_or(0))
-        .collect();
+    let pos: Vec<u32> = Vec::from_fn(rows, |i| u32::try_from(i % TEXT_SEQ_LEN).unwrap_or(0));
     let rt = device.runtime();
     Ok(QkvBuffers {
         rows,
@@ -411,9 +405,9 @@ fn alloc_elementwise(device: &CudaDevice, shape: Shape) -> Result<ElementwiseBuf
             idx: rt.zeros::<u32>(1).map_err(device_error)?,
         }),
         Shape::EmbedScale { hidden } => {
-            let tokens: Vec<u32> = (0..TEXT_ROWS)
-                .map(|i| u32::try_from(i % EMBED_VOCAB_ROWS).unwrap_or(0))
-                .collect();
+            let tokens: Vec<u32> = Vec::from_fn(TEXT_ROWS, |i| {
+                u32::try_from(i % EMBED_VOCAB_ROWS).unwrap_or(0)
+            });
             Ok(ElementwiseBuffers {
                 rows: TEXT_ROWS,
                 width: hidden,
@@ -427,9 +421,9 @@ fn alloc_elementwise(device: &CudaDevice, shape: Shape) -> Result<ElementwiseBuf
             })
         }
         Shape::Pool { hidden } => {
-            let cu: Vec<u32> = (0..=TEXT_BATCH_SEQS)
-                .map(|s| u32::try_from(s * TEXT_SEQ_LEN).unwrap_or(0))
-                .collect();
+            let cu: Vec<u32> = Vec::from_fn(TEXT_BATCH_SEQS + 1, |s| {
+                u32::try_from(s * TEXT_SEQ_LEN).unwrap_or(0)
+            });
             Ok(ElementwiseBuffers {
                 rows: TEXT_ROWS,
                 width: hidden,

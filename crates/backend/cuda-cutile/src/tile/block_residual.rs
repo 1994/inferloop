@@ -751,9 +751,9 @@ impl BlockResidual for TileBlockResidual {
             let threads = row_threads(hidden.div_ceil(MIX_CLUSTER).div_ceil(CLUSTER_VALUES));
             for (chunk, group) in outs.chunks(MAX_MIX_QUERIES).enumerate() {
                 let first_query = chunk * MAX_MIX_QUERIES;
-                let mut arguments: Vec<Argument> = (0..MAX_MIX_QUERIES)
-                    .map(|q| Argument::Address(group.get(q).map_or(0, |out| out.address())))
-                    .collect();
+                let mut arguments: Vec<Argument> = Vec::from_fn(MAX_MIX_QUERIES, |q| {
+                    Argument::Address(group.get(q).map_or(0, |out| out.address()))
+                });
                 arguments.push(Argument::I32(index(group.len())?));
                 let rows_of_queries = first_query * hidden..(first_query + group.len()) * hidden;
                 arguments.push(Argument::buffer(query.slice(rows_of_queries)?));
