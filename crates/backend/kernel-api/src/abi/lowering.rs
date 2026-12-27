@@ -687,6 +687,11 @@ impl NodeArgs {
                     "norm group has no fused kernel lowering",
                 ));
             }
+            FusedRun::NormConsumer(_) => {
+                return Err(Error::unsupported(
+                    "norm consumer has no fused kernel lowering",
+                ));
+            }
             FusedRun::SigmoidGatedNorm(norm) => Self::GatedNorm(GatedNormArgs {
                 width,
                 head_dim: word(norm.head_dim)?,

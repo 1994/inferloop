@@ -401,6 +401,68 @@ fn prompt_specializations_cover_quantized_norm_multi_linear_dense_pair_and_mlp()
 }
 
 #[test]
+fn prompt_quantized_norm_folds_preceding_residual_add_via_norm_consumer() -> Result<()> {
+    let mut fixture = GraphFixture::new();
+    let [lhs, rhs] = fixture.seed_split([HIDDEN, HIDDEN])?;
+    let norm_w = fixture.constant(&[HIDDEN])?;
+    let proj_w = fixture.constant(&[MULTI_OUT, HIDDEN])?;
+    let updated = fixture.activation(HIDDEN)?;
+    let normed = fixture.activation(HIDDEN)?;
+    let projected = fixture.activation(MULTI_OUT)?;
+    fixture.node(TensorOp::Add, &[lhs, rhs], &[updated], &[])?;
+    fixture.node(
+        TensorOp::Norm {
+            head_dim: HIDDEN,
+            epsilon: NORM_EPSILON,
+            offset: 0.0,
+        },
+        &[updated, norm_w],
+        &[normed],
+        &[],
+    )?;
+    fixture.node(TensorOp::Linear, &[normed, proj_w], &[projected], &[])?;
+    let graph = fixture.finish(Some(projected), None);
+
+    let mut model = default_model();
+    model.constants.insert(norm_w);
+    model.constants.insert(proj_w);
+    model
+        .projections
+        .insert(proj_w, fp8_block_fact(MULTI_OUT, HIDDEN));
+    let mut prepared = default_prepared();
+    prepared.fp8_buffers.insert((WIDE_PROMPT_ROWS, HIDDEN, 2));
+
+    let lowered = LoweredGraph::lower(
+        &graph,
+        &model,
+        &prepared,
+        &LoweringMode::Prompt {
+            lanes: WIDE_PROMPT_ROWS,
+            include_logits: false,
+            profiled: false,
+            single_row_logits: false,
+            has_external_rows: false,
+            external_rows_len: 0,
+            has_media_features: false,
+            retained: None,
+        },
+    )?;
+    assert_eq!(
+        lowered.nodes(),
+        &[
+            NodePlan::Batched,
+            NodePlan::Fused(FusedLaunch::QuantizedNorm {
+                nodes: 2,
+                kind: NormFusionKind::Fp8Block,
+            }),
+            NodePlan::Covered { by: 1 },
+            NodePlan::Projection(ProjectionPlan::Prompt { bf16_input: false }),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn dense_pair_fuses_two_sibling_dense_projections_in_prompt_mode() -> Result<()> {
     let mut fixture = GraphFixture::new();
     let input = fixture.input_activation(HIDDEN)?;

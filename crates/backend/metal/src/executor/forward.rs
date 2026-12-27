@@ -230,6 +230,7 @@ impl MetalBackend {
                 prepared.push(logits);
             }
             FusedRegionKind::NormProjection(_)
+            | FusedRegionKind::NormConsumer(_)
             | FusedRegionKind::SiblingProjections(_)
             | FusedRegionKind::ElementwiseChain(_)
             | FusedRegionKind::StreamGateProjection(_)

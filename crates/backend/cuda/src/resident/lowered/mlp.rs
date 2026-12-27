@@ -21,7 +21,7 @@ use crate::tuning::resident_gemm::QUANTIZATION_ROWS;
 use crate::tuning::resident_gemm::swiglu;
 use infer_core::TensorId;
 use infer_cuda_kernels::contract::{FUSED_THREE_OUTPUTS, FUSED_TWO_OUTPUTS};
-use infer_ir::{DataflowGraph, TensorNode, TensorOp};
+use infer_ir::{DataflowGraph, FusedRun, NormConsumer, TensorNode, TensorOp};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MMA_FP8_FUSED3_MIN_ROWS: usize = 128;
@@ -252,20 +252,17 @@ impl PureMlpPlan {
         model: &ModelFacts,
         prepared: &PreparedFacts,
     ) -> Option<(usize, NormFusionKind, Option<TensorId>)> {
-        let (norm_idx, node, linear, add_node) = find_norm_consumer(&graph.nodes, index, model)?;
-        if layout.is_bf16(node.inputs[0]) {
+        let run = FusedRun::norm_consumer_at(graph, index)?;
+        if run
+            .residual
+            .is_some_and(|(lhs, rhs, _)| model.is_constant(lhs) || model.is_constant(rhs))
+            || layout.is_bf16(run.input)
+        {
             return None;
         }
-        let TensorOp::Norm {
-            head_dim,
-            epsilon,
-            offset,
-        } = node.op
-        else {
-            return None;
-        };
-        let proj = model.projections.get(&linear.inputs[1])?;
-        let next = norm_idx + 1;
+        let proj = model.projections.get(&run.consumer_weight)?;
+        let next = run.consumer_node;
+        let linear = &graph.nodes[next];
         let consumer = Consumer {
             fuses: model.bf16_attention_profile && !model.has_fusion,
             format: proj.format,
@@ -278,31 +275,26 @@ impl PureMlpPlan {
         };
         let kind = fusion(
             Norm {
-                dimension: head_dim,
-                epsilon,
-                offset,
+                dimension: run.head_dim,
+                epsilon: run.epsilon,
+                offset: run.offset,
             },
             consumer,
         )?;
-        if !norm_fusion_allowed(kind, add_node.is_some(), model, prepared)
-            || model.is_constant(node.inputs[0])
-            || !model.is_constant(node.inputs[1])
+        if !norm_fusion_allowed(kind, run.residual.is_some(), model, prepared)
+            || model.is_constant(run.input)
+            || !model.is_constant(run.weight)
         {
             return None;
         }
         let rows = layout.lanes();
-        let expected_len = rows.checked_mul(head_dim)?;
+        let expected_len = rows.checked_mul(run.head_dim)?;
         if rows == 0
-            || !norm_buffers_ready(kind, prepared, rows, head_dim)
-            || operand_elements(
-                &graph.tensors,
-                false,
-                layout.single_row(),
-                node.outputs[0],
-                rows,
-            ) != Some(expected_len)
-            || tensor_elements(&graph.tensors, node.inputs[1]) != Some(head_dim)
-            || !norm_operands_fit(graph, layout, node, add_node, expected_len)
+            || !norm_buffers_ready(kind, prepared, rows, run.head_dim)
+            || operand_elements(&graph.tensors, false, layout.single_row(), run.output, rows)
+                != Some(expected_len)
+            || tensor_elements(&graph.tensors, run.weight) != Some(run.head_dim)
+            || !norm_operands_fit(graph, layout, run, expected_len)
         {
             return None;
         }
@@ -310,15 +302,15 @@ impl PureMlpPlan {
             kind,
             self.results,
             graph,
-            (next, node.outputs[0]),
+            (next, run.output),
             linear,
-            (rows, head_dim),
+            (rows, run.head_dim),
             layout,
             model,
             prepared,
         )?;
-        let nodes = if add_node.is_some() { 2 } else { 1 };
-        let unwritten = (!write_dense).then(|| node.outputs[0]);
+        let nodes = if run.residual.is_some() { 2 } else { 1 };
+        let unwritten = (!write_dense).then_some(run.output);
         Some((nodes, norm_kind_tag(kind), unwritten))
     }
 }
@@ -372,24 +364,20 @@ fn norm_buffers_ready(kind: Fusion, prepared: &PreparedFacts, rows: usize, dim: 
 fn norm_operands_fit(
     graph: &DataflowGraph,
     layout: &ArenaLayout,
-    node: &TensorNode,
-    add_node: Option<&TensorNode>,
+    run: NormConsumer,
     expected_len: usize,
 ) -> bool {
     let rows = layout.lanes();
     let single = layout.single_row();
     let len_eq =
         |id| operand_elements(&graph.tensors, false, single, id, rows) == Some(expected_len);
-    let Some(out_slot) = layout.slot(node.outputs[0]) else {
+    let Some(out_slot) = layout.slot(run.output) else {
         return false;
     };
-    let Some(add) = add_node else {
-        return len_eq(node.inputs[0]) && layout.slot(node.inputs[0]) != Some(out_slot);
+    let Some((lhs, rhs, updated)) = run.residual else {
+        return len_eq(run.input) && layout.slot(run.input) != Some(out_slot);
     };
-    len_eq(add.inputs[0])
-        && len_eq(add.inputs[1])
-        && len_eq(add.outputs[0])
-        && layout.slot(add.outputs[0]) != Some(out_slot)
+    len_eq(lhs) && len_eq(rhs) && len_eq(updated) && layout.slot(updated) != Some(out_slot)
 }
 
 #[expect(
@@ -502,49 +490,6 @@ fn pure_should_write_dense(
             .iter()
             .chain(&nodes[run_end..])
             .any(|node| node.inputs.contains(&norm_out_id))
-}
-
-fn find_norm_consumer<'a>(
-    nodes: &'a [TensorNode],
-    index: usize,
-    model: &ModelFacts,
-) -> Option<(
-    usize,
-    &'a TensorNode,
-    &'a TensorNode,
-    Option<&'a TensorNode>,
-)> {
-    let tail = nodes.get(index..)?;
-    let first = tail.first()?;
-    let (norm_idx, norm_node, linear, add_node) = match first.op {
-        TensorOp::Norm { .. } => {
-            let [norm, linear] = tail.first_chunk()?;
-            (index, norm, linear, None)
-        }
-        TensorOp::Add
-            if first.states.is_empty()
-                && let Some(&[lhs, rhs]) = first.inputs.as_array()
-                && let Some(&[_]) = first.outputs.as_array()
-                && !model.is_constant(lhs)
-                && !model.is_constant(rhs) =>
-        {
-            let [add, norm, linear] = tail.first_chunk()?;
-            (index + 1, norm, linear, Some(add))
-        }
-        _ => return None,
-    };
-    let TensorOp::Norm { .. } = norm_node.op else {
-        return None;
-    };
-    let &[norm_in, _] = norm_node.inputs.as_array()?;
-    let &[norm_out] = norm_node.outputs.as_array()?;
-    if add_node.is_some_and(|add| add.outputs != [norm_in]) {
-        return None;
-    }
-    let linear_in = linear_input(linear)?;
-    let &[_] = linear.outputs.as_array()?;
-    let feeds = norm_node.states.is_empty() && linear.states.is_empty() && linear_in == norm_out;
-    feeds.then_some((norm_idx, norm_node, linear, add_node))
 }
 
 fn check_multi_linear_k<const K: usize>(

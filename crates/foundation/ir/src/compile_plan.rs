@@ -1,6 +1,6 @@
 //! Compiler-owned graph partition plan, analytical cost classification, and audit report.
 use crate::fusion::{AttentionInputs, ExpertSwiGLU, RouteExpertSwiGLU};
-pub use crate::fusion::{NormRope, NormRopePair};
+pub use crate::fusion::{NormConsumer, NormRope, NormRopePair};
 use crate::{
     DepthMixNorm, ExpertDownCombine, GatedAddScatter, GatedProduct, PrecisionPlan, ScalePairSilu,
     ScaleSplitSilu, ScaledSilu, ScatterNorm, SigmoidGatedNorm, StreamGateProjection,
@@ -81,6 +81,7 @@ pub enum FusedRegionKind {
     GatedProduct(GatedProduct),
     SigmoidGatedNorm(SigmoidGatedNorm),
     NormProjection(NormProjectionRun),
+    NormConsumer(NormConsumer),
     SiblingProjections(SiblingProjectionGroup),
     LastRowHead(LastRowHeadChain),
     ElementwiseChain(ElementwiseChain),
@@ -116,6 +117,7 @@ impl FusedRegion {
             FusedRegionKind::GatedProduct(_) => "gated_product",
             FusedRegionKind::SigmoidGatedNorm(_) => "sigmoid_gated_norm",
             FusedRegionKind::NormProjection(_) => "norm_projection",
+            FusedRegionKind::NormConsumer(_) => "norm_consumer",
             FusedRegionKind::SiblingProjections(_) => "sibling_projections",
             FusedRegionKind::LastRowHead(_) => "last_row_head",
             FusedRegionKind::ElementwiseChain(_) => "elementwise_chain",

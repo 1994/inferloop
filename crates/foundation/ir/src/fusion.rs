@@ -39,6 +39,10 @@ const NORM_ROPE_KEY_ROPE_OFFSET: usize = 3;
 const SCALED_SILU_NODES: usize = 2;
 /// Nodes a [`ScaleSplitSilu`] or [`ScalePairSilu`] run covers.
 const SCALE_SILU_NODES: usize = 3;
+/// Nodes a [`NormConsumer`] run covers without a preceding residual add.
+const NORM_CONSUMER_NODES: usize = 1;
+/// Nodes a [`NormConsumer`] run covers when it folds a preceding residual add.
+const NORM_CONSUMER_ADD_NODES: usize = 2;
 
 /// The activation a gate applies before it scales its value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +229,35 @@ pub struct NormGroup {
     pub head_dim: usize,
 }
 
+/// Optional residual `Add` followed by `Norm` whose output feeds the immediately following
+/// `Linear` projection.
+///
+/// The run covers only the `Add` (when present) and `Norm` nodes; the consuming `Linear` stays a
+/// separate step that may read a pre-quantized activation produced alongside `output`. Both the
+/// updated residual (when present) and `output` remain live after the run.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NormConsumer {
+    /// Preceding residual `Add` `(lhs, rhs, updated)`, when fused into the norm.
+    pub residual: Option<(TensorId, TensorId, TensorId)>,
+    /// `Norm` input tensor (equals `updated` when `residual` is `Some`).
+    pub input: TensorId,
+    /// `Norm` scale weight tensor.
+    pub weight: TensorId,
+    /// `Norm` output tensor fed into the consuming `Linear`.
+    pub output: TensorId,
+    /// Weight tensor of the immediately following consuming `Linear`.
+    pub consumer_weight: TensorId,
+    /// Output tensor of the immediately following consuming `Linear`.
+    pub consumer_output: TensorId,
+    /// Node index of the `Norm` node (`index` or `index + 1`).
+    pub norm_node: usize,
+    /// Node index of the immediately following consuming `Linear` (`norm_node + 1`).
+    pub consumer_node: usize,
+    pub head_dim: usize,
+    pub epsilon: f32,
+    pub offset: f32,
+}
+
 /// `StreamScatterAdd(residual, Add(moe, Scale(shared, Sigmoid(gate))), inject)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatedAddScatter {
@@ -277,6 +310,7 @@ pub enum FusedRun {
     ExpertSwiGLU(ExpertSwiGLU),
     DenseGroup(DenseGroup),
     NormGroup(NormGroup),
+    NormConsumer(NormConsumer),
     RouteExpertSwiGLU(RouteExpertSwiGLU),
     AttentionInputs(AttentionInputs),
     NormRope(NormRope),
@@ -303,6 +337,7 @@ impl FusedRun {
             Self::route_expert_swiglu(graph, index).map(Self::RouteExpertSwiGLU),
             Self::attention_inputs(graph, index).map(Self::AttentionInputs),
             Self::norm_rope(graph, index).map(Self::NormRope),
+            Self::norm_consumer(graph, index).map(Self::NormConsumer),
         ];
         candidates.into_iter().flatten().find(|run| {
             graph
@@ -331,6 +366,13 @@ impl FusedRun {
             Self::ExpertSwiGLU(_) => EXPERT_SWIGLU_NODES,
             Self::DenseGroup(run) => run.outputs.len(),
             Self::NormGroup(run) => 1 + run.outputs.len(),
+            Self::NormConsumer(run) => {
+                if run.residual.is_some() {
+                    NORM_CONSUMER_ADD_NODES
+                } else {
+                    NORM_CONSUMER_NODES
+                }
+            }
             Self::RouteExpertSwiGLU(run) => {
                 if run.down.is_some() {
                     ROUTE_SWIGLU_DOWN_NODES
@@ -395,6 +437,10 @@ impl FusedRun {
                 inputs.extend_from_slice(&run.weights);
                 inputs
             }
+            Self::NormConsumer(run) => match run.residual {
+                Some((lhs, rhs, _)) => vec![lhs, rhs, run.weight],
+                None => vec![run.input, run.weight],
+            },
             Self::RouteExpertSwiGLU(run) => {
                 let mut inputs = vec![run.scores, run.input];
                 inputs.extend_from_slice(&run.gate_weights);
@@ -433,6 +479,7 @@ impl FusedRun {
             Self::ExpertSwiGLU(run) => run.output,
             Self::DenseGroup(run) => run.outputs[0],
             Self::NormGroup(run) => run.outputs[0],
+            Self::NormConsumer(run) => run.output,
             Self::RouteExpertSwiGLU(run) => run.output,
             Self::AttentionInputs(run) => run.outputs[0],
             Self::NormRope(run) => run.pairs[0].output,
@@ -660,6 +707,74 @@ impl FusedRun {
             epsilon,
             offset,
             head_dim,
+        })
+    }
+
+    /// The norm (and optional preceding residual `Add`) feeding the next `Linear` at `index`,
+    /// ignoring a wider [`NormGroup`] that shares the leading `Norm`.
+    #[must_use]
+    pub fn norm_consumer_at(graph: &DataflowGraph, index: usize) -> Option<NormConsumer> {
+        let candidate = Self::NormConsumer(Self::norm_consumer(graph, index)?);
+        let members = graph.nodes.get(index..index + candidate.nodes())?;
+        if !candidate.closed(graph, index, members) {
+            return None;
+        }
+        match candidate {
+            Self::NormConsumer(run) => Some(run),
+            _ => None,
+        }
+    }
+
+    fn norm_consumer(graph: &DataflowGraph, index: usize) -> Option<NormConsumer> {
+        let tail = graph.nodes.get(index..)?;
+        let first = tail.first()?;
+        let (norm_node, norm, linear, residual) = match first.op {
+            TensorOp::Norm { .. } => {
+                let [norm, linear] = tail.first_chunk()?;
+                (index, norm, linear, None)
+            }
+            TensorOp::Add if first.states.is_empty() => {
+                let &[lhs, rhs] = first.inputs.as_array()?;
+                let &[updated] = first.outputs.as_array()?;
+                let [_, norm, linear] = tail.first_chunk()?;
+                (index + 1, norm, linear, Some((lhs, rhs, updated)))
+            }
+            _ => return None,
+        };
+        let TensorOp::Norm {
+            head_dim,
+            epsilon,
+            offset,
+        } = norm.op
+        else {
+            return None;
+        };
+        let &[input, weight] = norm.inputs.as_array()?;
+        let &[output] = norm.outputs.as_array()?;
+        if residual.is_some_and(|(_, _, updated)| updated != input) {
+            return None;
+        }
+        let &[linear_in, consumer_weight] = linear.inputs.as_array()?;
+        let &[consumer_output] = linear.outputs.as_array()?;
+        if !norm.states.is_empty()
+            || !linear.states.is_empty()
+            || linear.op != TensorOp::Linear
+            || linear_in != output
+        {
+            return None;
+        }
+        Some(NormConsumer {
+            residual,
+            input,
+            weight,
+            output,
+            consumer_weight,
+            consumer_output,
+            norm_node,
+            consumer_node: norm_node + 1,
+            head_dim,
+            epsilon,
+            offset,
         })
     }
 
@@ -1065,6 +1180,10 @@ impl FusedRun {
             Self::ExpertSwiGLU(run) => vec![run.output],
             Self::DenseGroup(run) => run.outputs.clone(),
             Self::NormGroup(run) => run.outputs.clone(),
+            Self::NormConsumer(run) => match run.residual {
+                Some((_, _, updated)) => vec![updated, run.output],
+                None => vec![run.output],
+            },
             Self::RouteExpertSwiGLU(run) => vec![run.routes, run.output],
             Self::AttentionInputs(run) => run.outputs.clone(),
             Self::NormRope(run) => run.pairs.iter().map(|pair| pair.output).collect(),

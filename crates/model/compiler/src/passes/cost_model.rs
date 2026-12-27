@@ -141,7 +141,9 @@ fn analyze_region(
     let write_bytes = sum_tensor_bytes(&region.outputs, specs, precision);
     let out_elems = sum_elements(&region.outputs, specs);
     let (flops, regime, track, note) = match &region.kind {
-        FusedRegionKind::GatedProduct(_) | FusedRegionKind::SigmoidGatedNorm(_) => (
+        FusedRegionKind::GatedProduct(_)
+        | FusedRegionKind::SigmoidGatedNorm(_)
+        | FusedRegionKind::NormConsumer(_) => (
             out_elems.saturating_mul(NORM_FLOPS_PER_ELEM),
             BoundRegime::Memory,
             DispatchTrack::TrackAAnchor,

@@ -3,7 +3,7 @@
 use infer_core::{OpId, Result, TensorId};
 use infer_ir::{
     AttentionInputKind, DType, DataflowGraph, DenseGroup, DepthMixNorm, ExpertDownCombine,
-    FusedRun, GateActivation, GatedAddScatter, GatedProduct, NormGroup, RouteScoring,
+    FusedRun, GateActivation, GatedAddScatter, GatedProduct, NormConsumer, NormGroup, RouteScoring,
     ScalePairSilu, ScaleSplitSilu, ScaledSilu, ScatterNorm, SigmoidGatedNorm, StateKind,
     StreamGateProjection, TensorNode, TensorOp, TensorSpec, TensorStorage,
 };
@@ -1158,5 +1158,109 @@ fn a_scatter_fuses_with_the_norm_of_its_result() -> Result<()> {
         );
         assert_eq!(FusedRun::gated_add_scatter_at(&graph, 0).is_some(), gated);
     }
+    Ok(())
+}
+
+#[test]
+fn a_norm_and_optional_residual_add_feeding_a_projection_form_a_norm_consumer() -> Result<()> {
+    let mut graph = Graph::default();
+    let (lhs, rhs, norm_weight, linear_weight) = (
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+        graph.input(WIDTH)?,
+    );
+    let updated = graph.node(TensorOp::Add, &[lhs, rhs], WIDTH)?;
+    let normed = graph.node(
+        TensorOp::Norm {
+            epsilon: EPSILON,
+            offset: 1.0,
+            head_dim: WIDTH,
+        },
+        &[updated, norm_weight],
+        WIDTH,
+    )?;
+    let projected = graph.node(TensorOp::Linear, &[normed, linear_weight], WIDTH)?;
+    // Both the updated residual and normalized output remain live after the run.
+    let result = graph.node(TensorOp::Add, &[projected, updated], WIDTH)?;
+    let graph = graph.finish(result)?;
+
+    let expected_add = NormConsumer {
+        residual: Some((lhs, rhs, updated)),
+        input: updated,
+        weight: norm_weight,
+        output: normed,
+        consumer_weight: linear_weight,
+        consumer_output: projected,
+        norm_node: 1,
+        consumer_node: 2,
+        head_dim: WIDTH,
+        epsilon: EPSILON,
+        offset: 1.0,
+    };
+    assert_eq!(
+        FusedRun::at(&graph, 0),
+        Some(FusedRun::NormConsumer(expected_add))
+    );
+    assert_eq!(
+        FusedRun::at(&graph, 0).map(|run| (run.nodes(), run.inputs(), run.outputs())),
+        Some((2, vec![lhs, rhs, norm_weight], vec![updated, normed]))
+    );
+    assert_eq!(FusedRun::norm_consumer_at(&graph, 0), Some(expected_add));
+
+    // At the `Norm` node itself, `FusedRun::at` prefers `NormGroup`, while `norm_consumer_at`
+    // still exposes the single-node norm consumer without an absorbed residual add.
+    assert!(matches!(
+        FusedRun::at(&graph, 1),
+        Some(FusedRun::NormGroup(_))
+    ));
+    assert_eq!(
+        FusedRun::norm_consumer_at(&graph, 1),
+        Some(NormConsumer {
+            residual: None,
+            ..expected_add
+        })
+    );
+
+    // When `norm_out` stays live past the linear, `NormGroup` declines and `FusedRun::at` falls
+    // through directly to the 1-node `NormConsumer`.
+    let mut live_graph = Graph::default();
+    let (input, nw, lw) = (
+        live_graph.input(WIDTH)?,
+        live_graph.input(WIDTH)?,
+        live_graph.input(WIDTH)?,
+    );
+    let normed = live_graph.node(
+        TensorOp::Norm {
+            epsilon: EPSILON,
+            offset: 0.0,
+            head_dim: WIDTH,
+        },
+        &[input, nw],
+        WIDTH,
+    )?;
+    let projected = live_graph.node(TensorOp::Linear, &[normed, lw], WIDTH)?;
+    let out = live_graph.node(TensorOp::Add, &[projected, normed], WIDTH)?;
+    let live_graph = live_graph.finish(out)?;
+    assert_eq!(
+        FusedRun::at(&live_graph, 0),
+        Some(FusedRun::NormConsumer(NormConsumer {
+            residual: None,
+            input,
+            weight: nw,
+            output: normed,
+            consumer_weight: lw,
+            consumer_output: projected,
+            norm_node: 0,
+            consumer_node: 1,
+            head_dim: WIDTH,
+            epsilon: EPSILON,
+            offset: 0.0,
+        }))
+    );
+    assert_eq!(
+        FusedRun::at(&live_graph, 0).map(|run| (run.nodes(), run.inputs(), run.outputs())),
+        Some((1, vec![input, nw], vec![normed]))
+    );
     Ok(())
 }
