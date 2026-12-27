@@ -13,7 +13,49 @@ use crate::device::{CudaDevice, device_error as error};
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::Recording;
 use infer_ir::{DataflowGraph, FusedRun, TensorNode};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// How a [`GraphWalk`] prepares fused gated-MLP launches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MlpMerging {
+    /// Plan fused gated MLPs and prepare library-backed NVFP4 MLPs when eligible.
+    Library,
+    /// Plan fused gated MLPs without preparing library-backed NVFP4 MLPs.
+    Resident,
+}
+
+const fn empty_mlp(graph: &DataflowGraph) -> MlpPlan {
+    MlpPlan {
+        swiglu: BTreeMap::new(),
+        fused: BTreeMap::new(),
+        fused_downs: BTreeSet::new(),
+        native_swiglu: BTreeMap::new(),
+        native_swiglu_downs: BTreeSet::new(),
+        library: BTreeMap::new(),
+        library_downs: BTreeSet::new(),
+        multi_linear: BTreeMap::new(),
+        absorbed: BTreeSet::new(),
+        results: [graph.hidden, graph.logits],
+    }
+}
+
+/// Drop `mlp` and `unwritten` when `reject` matches any node absorbed by `mlp`.
+pub(super) fn clear_mlp_if(
+    graph: &DataflowGraph,
+    mlp: &mut MlpPlan,
+    unwritten: &mut BTreeSet<TensorId>,
+    reject: impl Fn(usize, &TensorNode) -> bool,
+) {
+    if graph
+        .nodes
+        .iter()
+        .enumerate()
+        .any(|(index, node)| mlp.absorbs(index) && reject(index, node))
+    {
+        *mlp = empty_mlp(graph);
+        unwritten.clear();
+    }
+}
 
 /// The nodes of one captured graph, in order, with the launches that cover several of them.
 pub(super) struct GraphWalk<'a> {
@@ -37,9 +79,33 @@ impl<'a> GraphWalk<'a> {
         profile: Option<&'a mut GraphProfile>,
         omit: impl Fn(usize, &TensorNode) -> bool,
     ) -> Result<Self> {
+        Self::with_mlp(
+            (device, graph),
+            weights,
+            arena,
+            nvfp4,
+            MlpMerging::Library,
+            profile,
+            omit,
+        )
+    }
+
+    /// Plan the fused launches of `graph` over `arena`'s rows with `merging`, leaving out the
+    /// nodes `omit` names.
+    pub(super) fn with_mlp(
+        (device, graph): (&CudaDevice, &'a DataflowGraph),
+        weights: &ProgramWeights,
+        arena: &ActivationArena,
+        nvfp4: &mut nvfp4_gemm::Workspace,
+        merging: MlpMerging,
+        profile: Option<&'a mut GraphProfile>,
+        omit: impl Fn(usize, &TensorNode) -> bool,
+    ) -> Result<Self> {
         let mut mlp = MlpPlan::new(graph, weights, (arena.lanes(), &*nvfp4));
-        mlp.prepare_library(device, graph, weights, arena, nvfp4)
-            .map_err(error)?;
+        if merging == MlpMerging::Library {
+            mlp.prepare_library(device, graph, weights, arena, nvfp4)
+                .map_err(error)?;
+        }
         let nodes = graph.nodes.iter().enumerate();
         Ok(Self {
             graph,
@@ -53,6 +119,16 @@ impl<'a> GraphWalk<'a> {
             profile,
             next: 0,
         })
+    }
+
+    /// Drop the planned MLP fusions before walking when `reject` matches any absorbed node,
+    /// leaving every MLP node on its own launch.
+    pub(super) fn without_mlp_merging_if(
+        mut self,
+        reject: impl Fn(usize, &TensorNode) -> bool,
+    ) -> Self {
+        clear_mlp_if(self.graph, &mut self.mlp, &mut self.unwritten, reject);
+        self
     }
 
     /// The next node to record, with its quantized-activation role entered and its profile

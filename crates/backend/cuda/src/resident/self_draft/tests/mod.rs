@@ -1,8 +1,14 @@
+use super::graph::{PassKind, lora_blocks_mlp_node};
 use super::*;
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::bf16;
+use crate::resident::nvfp4_gemm::mlp_plan::MlpPlan;
 use crate::resident::planning::draft_quote::DraftQuote;
+use crate::resident::walk::clear_mlp_if;
+use infer_core::{OpId, Result, TensorId};
+use infer_ir::{DType, DataflowGraph, TensorNode, TensorOp, TensorSpec, TensorStorage};
 use infer_models::{LiteTreeConfig, TensorDtype};
+use std::collections::{BTreeMap, BTreeSet};
 
 fn sample_config() -> LiteTreeConfig {
     LiteTreeConfig {
@@ -189,4 +195,114 @@ fn project_vocab_tables_gpu_matches_scalar_reference() {
     check_gpu_vocab_case(TensorDtype::F32, 32);
     check_gpu_vocab_case(TensorDtype::BF16, 19);
     check_gpu_vocab_case(TensorDtype::F32, 19);
+}
+
+fn gated_mlp_graph() -> Result<DataflowGraph> {
+    let mut graph = DataflowGraph {
+        hidden: Some(TensorId::new(6)?),
+        logits: Some(TensorId::new(7)?),
+        ..DataflowGraph::default()
+    };
+    for id in 1..=7 {
+        graph.tensors.push(TensorSpec {
+            id: TensorId::new(id)?,
+            shape: vec![64],
+            dtype: DType::F32,
+            storage: TensorStorage::Activation,
+        });
+    }
+    for (id, op, inputs, output) in [
+        (1, TensorOp::Linear, vec![1, 10], 2),
+        (2, TensorOp::Linear, vec![1, 11], 3),
+        (3, TensorOp::Silu, vec![2], 4),
+        (4, TensorOp::Multiply, vec![4, 3], 5),
+        (5, TensorOp::Linear, vec![5, 12], 6),
+    ] {
+        graph.nodes.push(TensorNode {
+            id: OpId::new(id)?,
+            layer: None,
+            op,
+            inputs: inputs
+                .into_iter()
+                .map(TensorId::new)
+                .collect::<Result<_>>()?,
+            outputs: vec![TensorId::new(output)?],
+            states: vec![],
+        });
+    }
+    Ok(graph)
+}
+
+fn fused_mlp_plan(graph: &DataflowGraph) -> Result<MlpPlan> {
+    Ok(MlpPlan {
+        swiglu: BTreeMap::from([(4, (2, 3, TensorId::new(2)?, TensorId::new(3)?))]),
+        fused: BTreeMap::from([(0, (0, 1, 4))]),
+        fused_downs: BTreeSet::from([4]),
+        native_swiglu: BTreeMap::new(),
+        native_swiglu_downs: BTreeSet::new(),
+        library: BTreeMap::new(),
+        library_downs: BTreeSet::new(),
+        multi_linear: BTreeMap::new(),
+        absorbed: BTreeSet::from([1, 2, 3]),
+        results: [graph.hidden, graph.logits],
+    })
+}
+
+#[test]
+fn draft_lora_on_absorbed_linear_clears_mlp_plan_and_unwritten() -> Result<()> {
+    let graph = gated_mlp_graph()?;
+    let lora_targets = BTreeMap::from([(TensorId::new(11)?, "layers.0.mlp.up_proj".to_string())]);
+    let mut mlp = fused_mlp_plan(&graph)?;
+    let mut unwritten = mlp.unwritten(&graph.nodes);
+    assert!(!unwritten.is_empty());
+
+    clear_mlp_if(&graph, &mut mlp, &mut unwritten, |_, node| {
+        lora_blocks_mlp_node(PassKind::Draft, node, &lora_targets)
+    });
+
+    assert!(mlp.fused.is_empty());
+    assert!(mlp.swiglu.is_empty());
+    assert!(mlp.fused_downs.is_empty());
+    assert!(!mlp.absorbs(1));
+    assert!(!mlp.absorbs(2));
+    assert!(!mlp.absorbs(3));
+    assert!(unwritten.is_empty());
+    assert_eq!(mlp.results, [graph.hidden, graph.logits]);
+    Ok(())
+}
+
+#[test]
+fn verify_pass_and_unabsorbed_lora_preserve_mlp_plan() -> Result<()> {
+    let graph = gated_mlp_graph()?;
+    let absorbed_lora = BTreeMap::from([(TensorId::new(11)?, "layers.0.mlp.up_proj".to_string())]);
+    for pass in [
+        PassKind::Verify {
+            include_logits: true,
+        },
+        PassKind::Verify {
+            include_logits: false,
+        },
+    ] {
+        let mut mlp = fused_mlp_plan(&graph)?;
+        let mut unwritten = mlp.unwritten(&graph.nodes);
+        clear_mlp_if(&graph, &mut mlp, &mut unwritten, |_, node| {
+            lora_blocks_mlp_node(pass, node, &absorbed_lora)
+        });
+        assert!(mlp.absorbs(1));
+        assert!(mlp.fused.contains_key(&0));
+        assert_eq!(unwritten.len(), 3);
+    }
+
+    let non_absorbed_lora =
+        BTreeMap::from([(TensorId::new(10)?, "layers.0.mlp.gate_proj".to_string())]);
+    let mut mlp = fused_mlp_plan(&graph)?;
+    let mut unwritten = mlp.unwritten(&graph.nodes);
+    clear_mlp_if(&graph, &mut mlp, &mut unwritten, |_, node| {
+        lora_blocks_mlp_node(PassKind::Draft, node, &non_absorbed_lora)
+    });
+    assert!(mlp.absorbs(1));
+    assert!(mlp.absorbs(2));
+    assert!(mlp.fused.contains_key(&0));
+    assert_eq!(unwritten.len(), 3);
+    Ok(())
 }
