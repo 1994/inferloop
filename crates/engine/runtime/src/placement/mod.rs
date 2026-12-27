@@ -122,10 +122,7 @@ impl ThreadPlacement {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn validate_platform(&self) -> Result<()> {
-        if self == &Self::default() {
-            Ok(())
-        } else {
-            Err(Error::unsupported("owner placement unavailable on this OS"))
-        }
+        (self == &Self::default())
+            .ok_or_else(|| Error::unsupported("owner placement unavailable on this OS"))
     }
 }

@@ -449,11 +449,7 @@ pub fn validate_float_bytes(input: &[u8], dtype: TensorDtype) -> Result<()> {
             }),
             _ => return Err(Error::unsupported("float conversion format")),
         };
-    if valid {
-        Ok(())
-    } else {
-        Err(Error::invalid("non-finite weight tensor"))
-    }
+    valid.ok_or_else(|| Error::invalid("non-finite weight tensor"))
 }
 
 /// Convert an aligned, finite floating-point payload to little-endian F32 bytes.

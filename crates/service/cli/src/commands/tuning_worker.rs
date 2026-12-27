@@ -248,7 +248,7 @@ pub(super) fn writable_cache(path: &Path) -> bool {
     }
     let parent = path
         .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
+        .filter(|parent| !parent.is_empty())
         .unwrap_or_else(|| Path::new("."));
     if create_dir_all(parent).is_err() {
         return false;

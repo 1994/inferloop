@@ -24,11 +24,9 @@ pub fn verify(options: VerifyOptions, backend_choice: &backend::Selection) -> Re
             rtol,
         )?;
         print(&report)?;
-        return if report.passed {
-            Ok(())
-        } else {
-            Err(Error::invariant("verification failed"))
-        };
+        return report
+            .passed
+            .ok_or_else(|| Error::invariant("verification failed"));
     }
     #[cfg(native_backend)]
     {
@@ -44,11 +42,8 @@ pub fn verify(options: VerifyOptions, backend_choice: &backend::Selection) -> Re
                 backend_choice,
             )?;
             print(&report)?;
-            return if report["passed"] == true {
-                Ok(())
-            } else {
-                Err(Error::invariant("package golden verification failed"))
-            };
+            return (report["passed"] == true)
+                .ok_or_else(|| Error::invariant("package golden verification failed"));
         }
         {
             Err(Error::invalid(

@@ -317,10 +317,10 @@ impl PleHostTable {
         let scale = match scale_slot.filter(|name| package.slots().contains_key(*name)) {
             Some(scale_name) => {
                 let values = package.dense(scale_name, PLE_SCALE_BUDGET_BYTES)?;
-                if values.len() != 1 || !values[0].is_finite() {
-                    return Err(Error::invalid("invalid PLE table scale tensor"));
+                match values.as_slice() {
+                    &[scale] if scale.is_finite() => scale,
+                    _ => return Err(Error::invalid("invalid PLE table scale tensor")),
                 }
-                values[0]
             }
             None => 1.0,
         };

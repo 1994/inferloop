@@ -156,22 +156,17 @@ impl AudioOutFrame {
     /// Returns an invalid-input error if the header is truncated, `reply_id` is zero, or the
     /// PCM payload byte count is not even.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < AUDIO_HEADER_BYTES {
-            return Err(Error::invalid("outbound audio frame header is truncated"));
-        }
-        let (header, payload) = bytes.split_at(AUDIO_HEADER_BYTES);
-        let (reply_bytes, seq_bytes) = header.split_at(HEADER_U32_BYTES);
-        let reply_raw = u32::from_le_bytes(
-            reply_bytes
-                .try_into()
-                .map_err(|_| Error::invalid("invalid reply_id header"))?,
-        );
-        let frame_seq = u32::from_le_bytes(
-            seq_bytes
-                .try_into()
-                .map_err(|_| Error::invalid("invalid frame_seq header"))?,
-        );
-        let reply_id = ReplyId::new(reply_raw)?;
+        let (header, payload) = bytes
+            .split_first_chunk::<AUDIO_HEADER_BYTES>()
+            .ok_or_else(|| Error::invalid("outbound audio frame header is truncated"))?;
+        let (reply, sequence) = header
+            .split_first_chunk::<HEADER_U32_BYTES>()
+            .ok_or_else(|| Error::invalid("invalid reply_id header"))?;
+        let sequence = sequence
+            .as_array()
+            .ok_or_else(|| Error::invalid("invalid frame_seq header"))?;
+        let reply_id = ReplyId::new(u32::from_le_bytes(*reply))?;
+        let frame_seq = u32::from_le_bytes(*sequence);
         let mut pcm24k = Vec::new();
         decode_pcm16_le_into(payload, &mut pcm24k)?;
         Ok(Self {
@@ -187,16 +182,13 @@ impl AudioOutFrame {
 /// # Errors
 /// Returns an invalid-input error when `bytes.len()` is not a multiple of 2 bytes.
 pub fn decode_pcm16_le_into(bytes: &[u8], out: &mut Vec<i16>) -> Result<()> {
-    if !bytes.len().is_multiple_of(PCM16_SAMPLE_BYTES) {
+    let (chunks, remainder) = bytes.as_chunks::<PCM16_SAMPLE_BYTES>();
+    if !remainder.is_empty() {
         return Err(Error::invalid(
             "PCM16 binary frame byte length must be a multiple of 2",
         ));
     }
     out.clear();
-    out.reserve(bytes.len() / PCM16_SAMPLE_BYTES);
-    let (chunks, _) = bytes.as_chunks::<PCM16_SAMPLE_BYTES>();
-    for &[lo, hi] in chunks {
-        out.push(i16::from_le_bytes([lo, hi]));
-    }
+    out.extend(chunks.iter().copied().map(i16::from_le_bytes));
     Ok(())
 }

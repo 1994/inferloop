@@ -71,19 +71,16 @@ pub fn encode(response: &StoredResponse) -> Result<Vec<u8>> {
 
 /// Split `count` bytes off the front of `rest`.
 fn take<'a>(rest: &mut &'a [u8], count: usize) -> Result<&'a [u8]> {
-    if rest.len() < count {
-        return Err(Error::invariant("stored response record is truncated"));
-    }
-    let (head, tail) = rest.split_at(count);
-    *rest = tail;
-    Ok(head)
+    rest.split_off(..count)
+        .ok_or_else(|| Error::invariant("stored response record is truncated"))
 }
 
 fn take_length(rest: &mut &[u8]) -> Result<usize> {
-    let bytes: [u8; size_of::<u32>()] = take(rest, size_of::<u32>())?
-        .try_into()
-        .map_err(|_| Error::invariant("stored response length is truncated"))?;
-    usize::try_from(u32::from_le_bytes(bytes))
+    let (bytes, tail) = rest
+        .split_first_chunk()
+        .ok_or_else(|| Error::invariant("stored response record is truncated"))?;
+    *rest = tail;
+    usize::try_from(u32::from_le_bytes(*bytes))
         .map_err(|_| Error::invariant("stored response length overflow"))
 }
 
@@ -93,11 +90,10 @@ fn take_length(rest: &mut &[u8]) -> Result<usize> {
 /// Returns an unsupported error for another format, and an invariant error for a truncated or
 /// inconsistent record.
 pub fn decode(value: &[u8]) -> Result<StoredResponse> {
-    let mut rest = value;
-    let format: [u8; size_of::<u16>()] = take(&mut rest, size_of::<u16>())?
-        .try_into()
-        .map_err(|_| Error::invariant("stored response format is truncated"))?;
-    let format = u16::from_le_bytes(format);
+    let (format, mut rest) = value
+        .split_first_chunk()
+        .ok_or_else(|| Error::invariant("stored response record is truncated"))?;
+    let format = u16::from_le_bytes(*format);
     if format != FORMAT {
         return Err(Error::unsupported(format!(
             "stored response record format {format} is not {FORMAT}"

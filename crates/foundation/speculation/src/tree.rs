@@ -527,9 +527,9 @@ fn score_slot(
     let pu = &weights.parent[ptok as usize * rank..(ptok as usize + 1) * rank];
     let gain_row = &weights.g[row_idx * rank..(row_idx + 1) * rank];
     let gate_row = &weights.gh[row_idx * rank..(row_idx + 1) * rank];
-    let q_vec: Vec<f32> = (0..rank)
-        .map(|i| gate_row[i].mul_add(ctx.hp[i], pu[i] * (gain_row[i] + ctx.mixed[i])))
-        .collect();
+    let q_vec: Vec<f32> = Vec::from_fn(rank, |i| {
+        gate_row[i].mul_add(ctx.hp[i], pu[i] * (gain_row[i] + ctx.mixed[i]))
+    });
     let inv_sqrt_r = 1.0 / len_f32(rank)?.sqrt();
     let q_nxt = &weights.q_rank[..num_slots];
     let q_prv = &weights.q_rank[num_slots..];

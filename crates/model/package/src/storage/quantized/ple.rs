@@ -52,15 +52,14 @@ pub(super) fn hydrate_safetensors_ple(
     if ids.is_empty() {
         return Ok(());
     }
-    if ids.len() != 1 {
+    let [id] = ids.as_slice() else {
         return Err(Error::unsupported(format!(
             "ple_layer_ids lists {} layers, only one PLE layer is supported",
             ids.len()
         )));
-    }
+    };
     let raw_id = usize::try_from(
-        ids[0]
-            .as_u64()
+        id.as_u64()
             .ok_or_else(|| Error::invalid("ple_layer_ids entry must be a non-negative integer"))?,
     )
     .map_err(|_| Error::invalid("ple_layer_ids entry exceeds usize"))?;

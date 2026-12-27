@@ -277,8 +277,8 @@ impl SampledVideo {
 
 /// Build a balanced filter tree so selection costs logarithmic comparisons per decoded frame.
 fn selection(indices: &[usize]) -> String {
-    if indices.len() == 1 {
-        return format!("eq(n\\,{})", indices[0]);
+    if let [index] = indices {
+        return format!("eq(n\\,{index})");
     }
     let middle = indices.len() / 2;
     let left = selection(&indices[..middle]);

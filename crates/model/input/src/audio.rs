@@ -251,9 +251,9 @@ fn mel_to_hz(mel: f64) -> f64 {
 fn mel_filters(bins: usize, frequencies: usize, sampling_rate: usize) -> Result<Box<[MelFilter]>> {
     let nyquist = index(sampling_rate / 2);
     let top = hz_to_mel(nyquist);
-    let edges: Vec<f64> = (0..bins + 2)
-        .map(|step| mel_to_hz(top * index(step) / index(bins + 1)))
-        .collect();
+    let edges: Vec<f64> = Vec::from_fn(bins + 2, |step| {
+        mel_to_hz(top * index(step) / index(bins + 1))
+    });
     let bin_hz = |bin: usize| nyquist * index(bin) / index(frequencies - 1);
     let mut filters = Vec::with_capacity(bins);
     for mel in 0..bins {

@@ -596,7 +596,7 @@ fn bind(
         }
         return Ok(DeviceWeight::Float { data: data.clone() });
     }
-    let base = name.strip_suffix(".weight").unwrap_or(name);
+    let base = name.trim_suffix(".weight");
     let [rows, columns] = data.shape.as_slice() else {
         return Err(Error::invalid(format!("{name}: FP8 draft weight rank")));
     };

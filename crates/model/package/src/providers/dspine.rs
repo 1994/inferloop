@@ -455,10 +455,8 @@ pub fn map_weight_name(name: &str, num_layers: usize) -> MappedBridgeWeight {
         };
     }
     let stripped = name
-        .strip_prefix("model.")
-        .unwrap_or(name)
-        .strip_prefix("selected_prefix_bridge.")
-        .unwrap_or_else(|| name.strip_prefix("model.").unwrap_or(name));
+        .trim_prefix("model.")
+        .trim_prefix("selected_prefix_bridge.");
     if stripped == "early_read_weights" {
         return MappedBridgeWeight::Stacked {
             prefix: "injection.readouts",

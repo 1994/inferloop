@@ -196,21 +196,20 @@ fn optional_count(metadata: &Metadata, key: &str) -> Result<Option<usize>> {
 }
 
 fn parse_ple(text: &Metadata, backbone: usize) -> Result<Option<PleNgram>> {
-    let Some(layers_val) = text.get("qwen4exp.ple.layers") else {
+    if text.get("qwen4exp.ple.layers").is_none() {
         return Ok(None);
-    };
+    }
     let layers = u64_array(text, "qwen4exp.ple.layers")?;
     if layers.is_empty() {
-        let _ = layers_val;
         return Ok(None);
     }
-    if layers.len() != 1 {
-        return Err(Error::unsupported(format!(
+    let &[layer] = layers.as_array().ok_or_else(|| {
+        Error::unsupported(format!(
             "qwen4exp.ple.layers lists {} layers, only one PLE layer is supported",
             layers.len()
-        )));
-    }
-    let layer = usize::try_from(layers[0])
+        ))
+    })?;
+    let layer = usize::try_from(layer)
         .map_err(|_| Error::invalid("qwen4exp.ple.layers index exceeds usize"))?;
     if layer >= backbone {
         return Err(Error::invalid(format!(

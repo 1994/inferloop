@@ -152,7 +152,7 @@ impl FunctionScanner {
             self.cursor += close + 1;
             return true;
         }
-        let name = tag.strip_prefix("function=").unwrap_or(tag);
+        let name = tag.trim_prefix("function=");
         match next_is_opener(&tail[close + 1..]) {
             // A bare tag right before another opener wraps it.
             Some(true) => {
@@ -244,8 +244,7 @@ impl FunctionScanner {
         true
     }
     fn append_value(&mut self, raw: &str) {
-        let raw = raw.strip_prefix('\n').unwrap_or(raw);
-        let raw = raw.strip_suffix('\n').unwrap_or(raw);
+        let raw = raw.trim_prefix('\n').trim_suffix('\n');
         let value = serde_json::from_str::<serde_json::Value>(raw)
             .unwrap_or_else(|_| serde_json::Value::String(raw.to_string()));
         if self.keys.len() > 1 {
