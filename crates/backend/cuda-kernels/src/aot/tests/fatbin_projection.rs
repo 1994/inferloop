@@ -626,10 +626,8 @@ fn fatbin_projection_embedding_and_last_rows_parity() {
     let batch_emb_out = device.zeros::<f32>(2 * dim).expect("bemb_out");
     let lr_rows: Vec<f32> = (0..8 * dim).map(|i| idx_f32(i) * 0.5).collect();
     let d_lr_rows = device.upload(lr_rows.clone()).expect("lr_rows");
-    let d_lr_meta = device
-        .upload(vec![0i32, 2, 0, 0, 0, 0, 0, 0])
-        .expect("lr_meta");
-    let d_lr_out = device.zeros::<f32>(2 * dim).expect("lr_out");
+    let d_lr_meta = device.upload(vec![0i32, 2]).expect("lr_meta");
+    let d_lr_out = device.zeros::<f32>(dim).expect("lr_out");
     run_graph(&device, |rec| {
         proj.embedding(
             rec,
@@ -657,7 +655,7 @@ fn fatbin_projection_embedding_and_last_rows_parity() {
         proj.last_rows(
             rec,
             &LastRowsPlan {
-                kind: LastRowsKind::Segments { segment_rows: 4 },
+                kind: LastRowsKind::One,
                 lanes: 8,
                 hidden: dim,
             },
@@ -682,12 +680,9 @@ fn fatbin_projection_embedding_and_last_rows_parity() {
         TOL_F32,
         "embedding_batch",
     );
-    let mut exp_lr = Vec::with_capacity(2 * dim);
-    exp_lr.extend_from_slice(&lr_rows[dim..2 * dim]);
-    exp_lr.extend_from_slice(&lr_rows[4 * dim..5 * dim]);
     assert_close(
         &device.read(&d_lr_out).expect("lro"),
-        &exp_lr,
+        &lr_rows[dim..2 * dim],
         TOL_F32,
         "last_rows",
     );
@@ -3855,33 +3850,6 @@ fn fatbin_last_rows_bf16_matches_reference() {
     let got = device.read(&d_out).expect("read one");
     for col in 0..HIDDEN {
         assert_eq!(got[col], rows_host[2 * HIDDEN + col].to_f32());
-    }
-
-    let segments_out = device.zeros::<f32>(2 * HIDDEN).expect("segments out");
-    let segments_meta = device
-        .upload(vec![0i32, 2, 0, 0, 0, 1, 0, 0])
-        .expect("segments meta");
-    run_graph(&device, |rec| {
-        proj.last_rows_bf16(
-            rec,
-            &LastRowsPlan {
-                kind: LastRowsKind::Segments { segment_rows: 2 },
-                lanes: LANES,
-                hidden: HIDDEN,
-            },
-            segments_out.buffer(),
-            d_rows.bf16_buffer(),
-            segments_meta.buffer(),
-        )
-    })
-    .expect("bf16 last rows segments");
-    let got_segments = device.read(&segments_out).expect("read segments");
-    for col in 0..HIDDEN {
-        assert_eq!(got_segments[col], rows_host[HIDDEN + col].to_f32());
-        assert_eq!(
-            got_segments[HIDDEN + col],
-            rows_host[2 * HIDDEN + col].to_f32()
-        );
     }
 }
 

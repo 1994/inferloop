@@ -1799,12 +1799,6 @@ impl Projection for TileProjection {
                         .generics(vec![hidden.to_string()]),
                 )
                 .map(drop),
-            LastRowsKind::Segments { segment_rows } => scope
-                .record(
-                    prompt_logits::last_rows(tile, &rows, &metadata)
-                        .generics(vec![hidden.to_string(), segment_rows.to_string()]),
-                )
-                .map(drop),
             LastRowsKind::Indices => {
                 return Err(Error::unsupported(
                     "cuTile last_rows does not support ragged indices",
