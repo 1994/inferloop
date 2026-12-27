@@ -3,41 +3,26 @@ use super::fusion;
 use super::sparse::shared_index;
 use super::{BatchBuilder, LaneMode, LaneState, SlotDecodeGraph, batched_metadata};
 use crate::constants::{MAX_POOL_SLOTS, METADATA_FIELDS};
-#[cfg(test)]
 use crate::device::cublaslt::Support;
 use crate::device::{CudaDevice, PinnedUpload, Readbacks, device_error as error};
 use crate::kernel_source::runtime::{Allocation, Graph};
-#[cfg(test)]
-use crate::resident::attention_lowering::{
-    Lowering as AttentionLowering, Mode as AttentionMode, Prepared as AttentionPrepared,
-    lanes_eligibility, lower as lower_attention,
-};
 use crate::resident::batch_projection;
-use crate::resident::capture::{CaptureMode, FusedRunKind, RunState};
-use crate::resident::dispatch::{Dispatch32, dispatch32};
+use crate::resident::capture::{CaptureMode, RunState};
+use crate::resident::dense_attention::{AttentionKind, AttentionNode};
 use crate::resident::fusion_batch;
-#[cfg(test)]
 use crate::resident::lowered::facts::{ModelFacts, PreparedFacts};
-#[cfg(test)]
-use crate::resident::lowered::parity::{
-    CaptureTracker, classify_mlp_launch, is_active as parity_active,
-};
-#[cfg(test)]
 use crate::resident::lowered::{
-    AttentionPlan, FusedLaunch, LoweringMode, NodePlan, ProjectionPlan, RecurrentPlan,
+    AttentionPlan, FusedLaunch, LoweredGraph, LoweringMode, NodePlan, ProjectionPlan, RecurrentPlan,
 };
 use crate::resident::narrow_kv::NarrowCaches;
-use crate::resident::nvfp4_gemm::mlp_plan::MlpPlan;
-use crate::resident::pool_vendor::pool_vendor_extents;
 use crate::resident::profile;
 use crate::resident::readout::activations::{readout_graph, take_readout, take_result};
 use crate::resident::readout::sample_readout::SampleReadout;
 use crate::resident::readout::token_readout;
+use crate::resident::recurrent_lowering::Lowering as RecurrentLowering;
 use crate::resident::rope;
 use crate::resident::states::States;
-use crate::resident::walk::{GraphWalk, writes_logits};
-#[cfg(test)]
-use crate::resident::weights::activation::ActivationDtype;
+use crate::resident::walk::{GraphWalk, MlpMerging, QuantReuse};
 use crate::resident::weights::exact_lm_head::matches_hidden_lm_head;
 use crate::resident::{ActivationArena, ProgramWeights};
 use infer_core::{Error, Result};
@@ -146,232 +131,12 @@ impl BatchBuilder<'_> {
         })
     }
 
-    /// One launch for every lane of a sequential node, where this graph covers it.
-    fn record_lanes_node(
-        &mut self,
-        scope: &Recording<'_>,
-        node: &TensorNode,
-        arena: &mut ActivationArena,
-        caches: &[NarrowCaches],
-        metadata: &Allocation<i32>,
-    ) -> Result<bool> {
-        if self.record_lanes_attention(scope, node, arena, caches, (metadata, 1))? {
-            return Ok(true);
-        }
-        if self.table_root.is_some() && rope::record(scope, node, arena, self.weights, metadata)? {
-            return Ok(true);
-        }
-        // Pooled state roots let state nodes record one lane-batched kernel instead of one launch
-        // per lane. The builder holds those roots in `states` for this graph only; per-lane and
-        // verify graphs keep lane states there.
-        if matches!(node.op, TensorOp::Delta { .. } | TensorOp::Conv { .. })
-            && node
-                .states
-                .first()
-                .is_some_and(|id| self.states.contains_key(id))
-        {
-            self.record_pooled_state(scope, node, arena, metadata)?;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
-    /// Record one node over every pooled row at once: a state node over the pooled roots, or a
-    /// stateless one, addressed through `metadata`.
-    fn record_pooled_state(
-        &mut self,
-        scope: &Recording<'_>,
-        node: &TensorNode,
-        arena: &mut ActivationArena,
-        metadata: &Allocation<i32>,
-    ) -> Result<()> {
-        self.batch_capture(scope, arena, metadata, &mut None, CaptureMode::Pooled)?
-            .record(node)?;
-        Ok(())
-    }
-
-    /// Record the fused run that opens at `index` over the pooled rows, as a flat capture when the
-    /// pool holds one lane; return how many nodes it covered. Fused runs neither take nor feed a
-    /// quantized-activation role, and none reads an unwritten row.
-    fn record_slot_run(
-        &mut self,
-        scope: &Recording<'_>,
-        arena: &mut ActivationArena,
-        metadata: &Allocation<i32>,
-        (walk, index): (&GraphWalk<'_>, usize),
-    ) -> Result<Option<(FusedRunKind, usize)>> {
-        if walk.quantizes(index) || walk.quantizes(index + 1) || !walk.readable(index) {
-            return Ok(None);
-        }
-        let graph = self.graph;
-        let mode = if arena.lanes() == 1 {
-            CaptureMode::Flat
-        } else {
-            CaptureMode::Pooled
-        };
-        self.batch_capture(scope, arena, metadata, &mut None, mode)?
-            .record_fused_run(graph, index, RunState::External)
-    }
-
-    fn emit_slot_linear(
-        &mut self,
-        scope: &Recording<'_>,
-        (mlp, index, node): (&MlpPlan, usize, &TensorNode),
-        arena: &ActivationArena,
-        width: usize,
-        #[cfg(test)] tracker: Option<&mut CaptureTracker>,
-    ) -> Result<()> {
-        if mlp.record(
-            scope,
-            (index, &self.graph.nodes),
-            arena,
-            self.weights,
-            self.nvfp4,
-            None,
-        )? {
-            #[cfg(test)]
-            if let Some(tracker) = tracker {
-                tracker.set(
-                    index,
-                    NodePlan::Fused(classify_mlp_launch(mlp, index, node, arena)),
-                );
-            }
-            return Ok(());
-        }
-        let vendor = self
-            .weights
-            .projection(self.graph, node)
-            .and_then(|projection| pool_vendor_extents(self.weights, &projection, width))
-            .and(self.pool_vendor.as_deref_mut());
-        #[cfg(test)]
-        if let Some(tracker) = tracker {
-            let bf16_input = !self.weights.constants.contains_key(&node.inputs[0])
-                && arena.tensor_dtype(node.inputs[0]) == Some(ActivationDtype::Bf16);
-            let vendor_on = vendor.as_deref().is_some_and(Support::is_enabled);
-            tracker.set(
-                index,
-                NodePlan::Projection(ProjectionPlan::Slots {
-                    bf16_input,
-                    vendor: vendor_on,
-                    arithmetic_rows: None,
-                    lora_overlay: false,
-                }),
-            );
-        }
-        batch_projection::record_slots(scope, node, arena, self.weights, (self.nvfp4, vendor), None)
-    }
-
-    fn emit_slot_dispatch(
-        &mut self,
-        scope: &Recording<'_>,
-        (mlp, index, node): (&MlpPlan, usize, &TensorNode),
-        arena: &mut ActivationArena,
-        (metadata, metadata_owner): (&[Allocation<i32>], &Allocation<i32>),
-        (lane_states, lane_fp8): (&mut [States], &mut [NarrowCaches]),
-        #[cfg(test)] tracker: Option<&mut CaptureTracker>,
-    ) -> Result<()> {
-        let width = lane_states.len();
-        if node.op == TensorOp::Linear {
-            return self.emit_slot_linear(
-                scope,
-                (mlp, index, node),
-                arena,
-                width,
-                #[cfg(test)]
-                tracker,
-            );
-        }
-        if self.record_lanes_node(scope, node, arena, lane_fp8, metadata_owner)? {
-            #[cfg(test)]
-            if let Some(tracker) = tracker {
-                tracker.set(index, self.classify_lanes_node_actual(node, lane_fp8));
-            }
-            return Ok(());
-        }
-        // Pooled roots are bound with the pool's table; narrower graphs keep one launch per lane.
-        if self.table_root.is_some()
-            && let Some(shared) = shared_index(node, (lane_states, lane_fp8), self.states)
-        {
-            #[cfg(test)]
-            if let Some(tracker) = tracker {
-                tracker.set(
-                    index,
-                    NodePlan::Attention(AttentionPlan::Sparse { shared_index: true }),
-                );
-            }
-            return self.record_slots_sparse(
-                (scope, node, arena),
-                (lane_states, lane_fp8),
-                (metadata, metadata_owner),
-                (1, Some(shared)),
-            );
-        }
-        match dispatch32(node, self.weights) {
-            Dispatch32::Linear => Err(error("slot decode linear dispatch")),
-            Dispatch32::Batched => {
-                #[cfg(test)]
-                if let Some(tracker) = tracker {
-                    tracker.set(index, NodePlan::Batched);
-                }
-                self.record_pooled_state(scope, node, arena, &metadata[0])
-            }
-            Dispatch32::Row => {
-                #[cfg(test)]
-                if let Some(tracker) = tracker {
-                    tracker.set(index, NodePlan::PerLane);
-                }
-                for lane in 0..width {
-                    self.lane_capture(
-                        scope,
-                        arena,
-                        &metadata[lane],
-                        LaneMode::Row(lane),
-                        LaneState::Slot {
-                            slot: lane,
-                            states: &mut lane_states[lane],
-                            fp8_states: &mut lane_fp8[lane],
-                        },
-                    )?
-                    .record_row(node, lane)?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    #[cfg(test)]
-    fn classify_lanes_node_actual(&self, node: &TensorNode, caches: &[NarrowCaches]) -> NodePlan {
-        if let Some((attention, eligibility)) = lanes_eligibility(
-            node,
-            self.weights,
-            (self.states, caches),
-            (self.table_root.is_some(), self.lanes_attention.as_deref()),
-            1,
-        ) && let AttentionLowering::Lanes { backing, stacked } = lower_attention(
-            AttentionMode::Slots(eligibility),
-            attention.kind.window(),
-            AttentionPrepared::default(),
-        ) {
-            return NodePlan::Attention(AttentionPlan::Lanes { backing, stacked });
-        }
-        match node.op {
-            TensorOp::Conv { .. } => NodePlan::Recurrent(RecurrentPlan::ConvLanes),
-            TensorOp::Delta { .. } => NodePlan::Recurrent(RecurrentPlan::DeltaLanes),
-            _ => NodePlan::Batched,
-        }
-    }
-
-    #[cfg(test)]
-    fn start_slots_parity(
+    fn lower_slots_graph(
         &self,
-        walk: &GraphWalk<'_>,
         lanes: usize,
         (read_logits, profiled, has_fusion): (bool, bool, bool),
         (lane_states, lane_fp8): (&[States], &[NarrowCaches]),
-    ) -> Result<Option<CaptureTracker>> {
-        if !parity_active() {
-            return Ok(None);
-        }
+    ) -> Result<LoweredGraph> {
         let profile = self.device.profile().map_err(error)?;
         let model = ModelFacts::from_weights(self.weights, profile);
         let mut prepared =
@@ -387,8 +152,7 @@ impl BatchBuilder<'_> {
         prepared
             .populate_lanes_attention(self.table_root.is_some(), self.lanes_attention.as_deref());
         prepared.populate_pool_states(self.graph, &model, self.states, lane_states, lane_fp8);
-        let mut tracker = CaptureTracker::start(
-            "slots",
+        LoweredGraph::lower(
             self.graph,
             &model,
             &prepared,
@@ -398,9 +162,202 @@ impl BatchBuilder<'_> {
                 profiled,
                 has_external_rows: self.lane_external_owner.is_some(),
             },
-        );
-        tracker.mark_mlp_absorbed(&walk.mlp);
-        Ok(Some(tracker))
+        )
+    }
+
+    fn emit_slot_fused(
+        &mut self,
+        scope: &Recording<'_>,
+        walk: &mut GraphWalk<'_>,
+        (index, node, launch): (usize, &TensorNode, FusedLaunch),
+        arena: &mut ActivationArena,
+        (metadata, metadata_owner, fusion): (
+            &[Allocation<i32>],
+            &Allocation<i32>,
+            Option<&fusion_batch::Workspace>,
+        ),
+    ) -> Result<()> {
+        match launch {
+            FusedLaunch::QuantizedNorm { nodes, .. } => {
+                walk.record_fused_norm(scope, index, arena, self.weights, self.nvfp4, nodes)
+            }
+            FusedLaunch::DraftFusion { wide } => {
+                let workspace = fusion.ok_or_else(|| error("missing draft fusion workspace"))?;
+                fusion::record_planned(
+                    self,
+                    scope,
+                    node,
+                    arena,
+                    metadata,
+                    metadata_owner,
+                    workspace,
+                    wide,
+                )
+            }
+            FusedLaunch::MlpGateUp { .. } | FusedLaunch::MlpDown { .. } => {
+                if !walk.mlp.record(
+                    scope,
+                    (index, &self.graph.nodes),
+                    arena,
+                    self.weights,
+                    self.nvfp4,
+                    None,
+                )? {
+                    return Err(error("lowered slot MLP launch declined"));
+                }
+                Ok(())
+            }
+            other => {
+                let (kind, expected) = other
+                    .fused_run()
+                    .ok_or_else(|| error("unexpected slot fused launch"))?;
+                let mode = if arena.lanes() == 1 {
+                    CaptureMode::Flat
+                } else {
+                    CaptureMode::Pooled
+                };
+                let graph = self.graph;
+                let covered = self
+                    .batch_capture(scope, arena, metadata_owner, &mut None, mode)?
+                    .record_fused_run(graph, index, kind, RunState::External)?;
+                if covered != expected {
+                    return Err(error("lowered slot fused run span mismatch"));
+                }
+                walk.cover_through(scope, index + covered - 1)
+            }
+        }
+    }
+
+    fn emit_slot_attention(
+        &mut self,
+        scope: &Recording<'_>,
+        (node, plan): (&TensorNode, AttentionPlan),
+        arena: &mut ActivationArena,
+        (metadata, metadata_owner): (&[Allocation<i32>], &Allocation<i32>),
+        (lane_states, lane_fp8): (&mut [States], &mut [NarrowCaches]),
+    ) -> Result<()> {
+        match plan {
+            AttentionPlan::Lanes { backing, stacked } => {
+                let Some(AttentionKind::Dense(dense)) =
+                    AttentionNode::of(node).map(|attn| attn.kind)
+                else {
+                    return Err(error("expected dense attention for lanes plan"));
+                };
+                self.record_lanes_with(
+                    scope,
+                    (node, dense),
+                    arena,
+                    lane_fp8,
+                    (metadata_owner, 1),
+                    (backing, stacked),
+                )
+            }
+            AttentionPlan::Sparse { shared_index: true } => {
+                let shared = shared_index(node, (lane_states, lane_fp8), self.states)
+                    .ok_or_else(|| error("missing shared sparse index for lowered plan"))?;
+                self.record_slots_sparse(
+                    (scope, node, arena),
+                    (lane_states, lane_fp8),
+                    (metadata, metadata_owner),
+                    (1, Some(shared)),
+                )
+            }
+            AttentionPlan::PerLane(kind) => {
+                let lowering = kind.capture_lowering();
+                for lane in 0..lane_states.len() {
+                    self.lane_capture(
+                        scope,
+                        arena,
+                        &metadata[lane],
+                        LaneMode::Row(lane),
+                        LaneState::Slot {
+                            slot: lane,
+                            states: &mut lane_states[lane],
+                            fp8_states: &mut lane_fp8[lane],
+                        },
+                    )?
+                    .record_row_attention_lowering(node, lane, lowering)?;
+                }
+                Ok(())
+            }
+            _ => Err(error("unexpected slot decode attention plan")),
+        }
+    }
+
+    fn emit_slot_node(
+        &mut self,
+        scope: &Recording<'_>,
+        walk: &mut GraphWalk<'_>,
+        (index, node, plan): (usize, &TensorNode, NodePlan),
+        arena: &mut ActivationArena,
+        (metadata, metadata_owner, fusion): (
+            &[Allocation<i32>],
+            &Allocation<i32>,
+            Option<&fusion_batch::Workspace>,
+        ),
+        (lane_states, lane_fp8): (&mut [States], &mut [NarrowCaches]),
+    ) -> Result<()> {
+        match plan {
+            NodePlan::Fused(launch) => self.emit_slot_fused(
+                scope,
+                walk,
+                (index, node, launch),
+                arena,
+                (metadata, metadata_owner, fusion),
+            ),
+            NodePlan::Projection(ProjectionPlan::Slots { vendor, .. }) => {
+                let vendor = vendor.then_some(()).and(self.pool_vendor.as_deref_mut());
+                batch_projection::record_slots(
+                    scope,
+                    node,
+                    arena,
+                    self.weights,
+                    (self.nvfp4, vendor),
+                    None,
+                )
+            }
+            NodePlan::Attention(attn_plan) => self.emit_slot_attention(
+                scope,
+                (node, attn_plan),
+                arena,
+                (metadata, metadata_owner),
+                (lane_states, lane_fp8),
+            ),
+            NodePlan::Recurrent(RecurrentPlan::ConvLanes | RecurrentPlan::DeltaLanes) => self
+                .batch_capture(scope, arena, metadata_owner, &mut None, CaptureMode::Pooled)?
+                .record_recurrent_lowering(node, RecurrentLowering::Lanes),
+            NodePlan::Batched => {
+                if matches!(node.op, TensorOp::Rope { .. }) {
+                    if !rope::record(scope, node, arena, self.weights, metadata_owner)? {
+                        return Err(error("lowered slot rope declined"));
+                    }
+                    return Ok(());
+                }
+                self.batch_capture(scope, arena, &metadata[0], &mut None, CaptureMode::Pooled)?
+                    .record(node)
+            }
+            NodePlan::PerLane => {
+                for lane in 0..lane_states.len() {
+                    self.lane_capture(
+                        scope,
+                        arena,
+                        &metadata[lane],
+                        LaneMode::Row(lane),
+                        LaneState::Slot {
+                            slot: lane,
+                            states: &mut lane_states[lane],
+                            fp8_states: &mut lane_fp8[lane],
+                        },
+                    )?
+                    .record_row(node, lane)?;
+                }
+                Ok(())
+            }
+            NodePlan::Projection(_) | NodePlan::Recurrent(_) => {
+                Err(error("unexpected slot decode node plan"))
+            }
+            NodePlan::Omitted | NodePlan::Covered { .. } => Ok(()),
+        }
     }
 
     fn capture_slots(
@@ -417,101 +374,48 @@ impl BatchBuilder<'_> {
     ) -> Result<Graph> {
         let (metadata, metadata_owner, fusion) = metadata;
         let (lane_states, lane_fp8) = states;
-        // A profiled graph keeps one boundary per node.
-        let fusable = profile.is_none();
+        let profiled = profile.is_some();
         let graph = self.graph;
-        let mut walk = GraphWalk::new(
+        let mlp = GraphWalk::prepare_mlp(
             (self.device, graph),
             self.weights,
             arena,
             self.nvfp4,
+            MlpMerging::Library,
+        )?;
+        let lowered = self.lower_slots_graph(
+            arena.lanes(),
+            (read_logits, profiled, fusion.is_some()),
+            (lane_states, lane_fp8),
+        )?;
+        let mut walk = GraphWalk::from_lowered(
+            graph,
+            self.weights,
+            lowered,
+            mlp,
+            QuantReuse::Enabled,
             profile
                 .as_mut()
                 .filter(|_| read_logits)
                 .map(profile::SlotProfile::graph),
-            |_, node| !read_logits && writes_logits(graph, node),
-        )?;
-        #[cfg(test)]
-        let mut tracker = self.start_slots_parity(
-            &walk,
-            arena.lanes(),
-            (read_logits, !fusable, fusion.is_some()),
-            (lane_states, lane_fp8),
-        )?;
+        );
         self.nvfp4.begin_quant_capture();
         if let Some(delegated) = self.delegated.as_deref_mut() {
             delegated.clear_narrow_cache();
         }
         let result = self.device.tile().capture(|scope| {
-            while let Some((index, node)) = walk.next(scope, self.nvfp4)? {
-                #[cfg(test)]
-                if let Some((nodes, kind)) =
-                    walk.fused_norm_tracked(scope, index, arena, self.weights, self.nvfp4)?
-                {
-                    if let Some(tracker) = tracker.as_mut() {
-                        tracker.set_fused(
-                            index,
-                            index + nodes - 1,
-                            FusedLaunch::QuantizedNorm { nodes, kind },
-                        );
-                    }
-                    continue;
-                }
-                #[cfg(not(test))]
-                if walk.fused_norm(scope, index, arena, self.weights, self.nvfp4)? {
-                    continue;
-                }
-                if fusable
-                    && let Some((kind, covered)) =
-                        self.record_slot_run(scope, arena, metadata_owner, (&walk, index))?
-                {
-                    #[cfg(test)]
-                    if let Some(tracker) = tracker.as_mut() {
-                        tracker.set_fused_run(index, kind, covered);
-                    }
-                    let _ = kind;
-                    walk.cover_through(scope, index + covered - 1)?;
-                    continue;
-                }
-                if let Some(workspace) = fusion.as_mut()
-                    && fusion::record(
-                        self,
-                        scope,
-                        node,
-                        arena,
-                        metadata,
-                        metadata_owner,
-                        workspace,
-                    )?
-                {
-                    #[cfg(test)]
-                    if let Some(tracker) = tracker.as_mut() {
-                        let wide = fusion_batch::uses_wide_path(
-                            arena.lanes(),
-                            [workspace.hidden, workspace.columns],
-                        );
-                        tracker.set(index, NodePlan::Fused(FusedLaunch::DraftFusion { wide }));
-                    }
-                    continue;
-                }
-                self.emit_slot_dispatch(
+            while let Some((index, node, plan)) = walk.next(scope, self.nvfp4)? {
+                self.emit_slot_node(
                     scope,
-                    (&walk.mlp, index, node),
+                    &mut walk,
+                    (index, node, plan),
                     arena,
-                    (metadata, metadata_owner),
+                    (metadata, metadata_owner, fusion.as_ref()),
                     (lane_states, lane_fp8),
-                    #[cfg(test)]
-                    tracker.as_mut(),
                 )?;
             }
             Ok(())
         });
-        #[cfg(test)]
-        if result.is_ok()
-            && let Some(tracker) = tracker
-        {
-            tracker.finish(graph);
-        }
         self.nvfp4.end_quant_capture();
         result.map_err(error)
     }

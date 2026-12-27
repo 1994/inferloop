@@ -6,12 +6,9 @@ use crate::kernel_source::runtime::Allocation;
 use crate::resident::ActivationArena;
 use crate::resident::attention_decode::VERIFY_LANES;
 use crate::resident::attention_decode::pooled::{Append, Attend};
-use crate::resident::attention_lowering::{
-    Lowering, Mode, Prepared, decode_plan, lower, slot_verify_eligibility,
-};
-use crate::resident::batch::sparse::shared_index;
+use crate::resident::attention_lowering::decode_plan;
 use crate::resident::batch::{BatchBuilder, LaneMode, LaneState};
-use crate::resident::dense_attention::{AttentionKind, DenseAttention};
+use crate::resident::dense_attention::DenseAttention;
 use crate::resident::narrow_kv::{NarrowCaches, NarrowState};
 use crate::resident::states::States;
 use infer_core::{Result, TensorId};
@@ -21,81 +18,8 @@ use infer_cuda_kernels::contract::{
 use infer_ir::TensorNode;
 
 impl BatchBuilder<'_> {
-    /// Record an attention node of a verification graph in one launch over its candidates: the
-    /// stacked tensor-core kernel with each sequence's candidates on its page-table row, else the
-    /// grouped scalar kernel for the width it covers, else one lane-batched launch. False leaves
-    /// the node to one launch per lane.
-    pub(super) fn record_pool_verify_attention(
-        &mut self,
-        (scope, node, arena): (&Recording<'_>, &TensorNode, &mut ActivationArena),
-        (states, caches): (&mut [States], &mut [NarrowCaches]),
-        (metadata, metadata_owner): (&[Allocation<i32>], &Allocation<i32>),
-        (verify, roots): (usize, &States),
-    ) -> Result<bool> {
-        let Some((attention, eligibility)) = slot_verify_eligibility(
-            node,
-            self.weights,
-            (self.states, caches),
-            (self.table_root.is_some(), self.lanes_attention.as_deref()),
-            verify,
-        ) else {
-            return Ok(false);
-        };
-        let prepared = match attention.kind {
-            AttentionKind::Dense(dense) => {
-                self.attention.prepared(dense.query_heads, dense.head_dim)
-            }
-            _ => Prepared::default(),
-        };
-        match lower(
-            Mode::SlotVerify(eligibility),
-            attention.kind.window(),
-            prepared,
-        ) {
-            Lowering::Sparse => {
-                let index = shared_index(node, (states, caches), roots);
-                self.record_slots_sparse(
-                    (scope, node, arena),
-                    (states, caches),
-                    (metadata, metadata_owner),
-                    (verify, index),
-                )?;
-                Ok(true)
-            }
-            Lowering::Lanes { backing, stacked } => {
-                let AttentionKind::Dense(dense) = attention.kind else {
-                    return Err(error("expected dense attention"));
-                };
-                self.record_lanes_with(
-                    scope,
-                    (node, dense),
-                    arena,
-                    caches,
-                    (metadata_owner, verify),
-                    (backing, stacked),
-                )?;
-                Ok(true)
-            }
-            Lowering::Grouped => {
-                let AttentionKind::Dense(dense) = attention.kind else {
-                    return Err(error("expected dense attention"));
-                };
-                self.record_slot_verify_attention(
-                    scope,
-                    (node, dense),
-                    arena,
-                    (states, caches),
-                    (metadata, metadata_owner),
-                )?;
-                Ok(true)
-            }
-            Lowering::PerLane => Ok(false),
-            _ => Err(error("unexpected slot verification attention lowering")),
-        }
-    }
-
     /// Append all candidates before attending; per-lane metadata still enforces causality.
-    fn record_slot_verify_attention(
+    pub(super) fn record_slot_verify_attention(
         &mut self,
         scope: &Recording<'_>,
         (node, dense): (&TensorNode, DenseAttention),

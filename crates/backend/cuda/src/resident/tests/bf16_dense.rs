@@ -286,6 +286,7 @@ fn bf16_dense_record_program_matches_reference() -> TestResult {
     let mut graph = fixture.graph.clone();
     graph.nodes.remove(0);
     graph.nodes.truncate(2);
+    graph.input = Some(id(1));
     let mut nvfp4 = nvfp4_gemm::Workspace::new(&device, &graph, &fixture.weights, &[])?;
     let mut attention = attention_decode::Workspace::new(&device, &graph, 32)?;
     let mut states = BTreeMap::new();

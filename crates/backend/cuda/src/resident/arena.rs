@@ -29,13 +29,6 @@ type PlannedArena = (Vec<PlannedSlot>, BTreeMap<TensorId, usize>);
 
 /// Pure load-time slot layout, element dtype, and single-row extent of every activation tensor
 /// in a graph, computed from lifetimes without allocating device memory.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Consumed by LoweredGraph (T9 Step 1 parity, Step 2 production)"
-    )
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::resident) struct ArenaLayout {
     lanes: usize,
@@ -47,13 +40,6 @@ pub(in crate::resident) struct ArenaLayout {
     tensor_elements: BTreeMap<TensorId, usize>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Consumed by LoweredGraph (T9 Step 1 parity, Step 2 production)"
-    )
-)]
 impl ArenaLayout {
     /// Plan the activation slots of `graph` at `lanes` rows in `dtype`, keeping `single` at one
     /// row when set.

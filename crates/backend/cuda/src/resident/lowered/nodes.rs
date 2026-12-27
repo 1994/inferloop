@@ -1,8 +1,8 @@
 //! Pure load-time lowering of standalone Projection, Attention, Recurrent, Batched, and `PerLane` nodes.
 use super::facts::{ModelFacts, PreparedFacts};
 use super::{
-    AttentionPlan, NodePlan, PrefillAttentionKind, ProjectionPlan, RecurrentPlan,
-    SlotVerifyRecurrentKind,
+    AttentionPlan, NodePlan, PerLaneAttentionKind, PrefillAttentionKind, ProjectionPlan,
+    RecurrentPlan, SlotVerifyRecurrentKind,
 };
 use crate::constants::{AUX_KERNEL_TILE, GDN_PROJECTED_INPUTS, METADATA_FIELDS};
 use crate::resident::arena::{ArenaLayout, operand_elements};
@@ -11,7 +11,7 @@ use crate::resident::attention_lowering::{
     Prepared as AttentionPrepared, lanes_eligibility_from_facts, lower as lower_attention,
     slot_verify_eligibility_from_facts,
 };
-use crate::resident::dense_attention::{AttentionKind, AttentionNode, DenseAttention};
+use crate::resident::dense_attention::{AttentionKind, AttentionNode};
 use crate::resident::dispatch::{Dispatch32, dispatch32_with};
 use crate::resident::nvfp4_gemm::mlp_plan::linear_input;
 use crate::resident::recurrent_lowering::{
@@ -95,11 +95,15 @@ pub(super) fn lower_flat_node(
     match node.op {
         TensorOp::ShortConv { .. } => Ok(NodePlan::Recurrent(RecurrentPlan::ShortConv)),
         TensorOp::DilatedConv { .. } => Ok(NodePlan::Recurrent(RecurrentPlan::DilatedConv)),
-        _ => match Recurrence::of(&node.op)? {
-            Some(Recurrence::Conv { .. }) => Ok(NodePlan::Recurrent(RecurrentPlan::ConvStep)),
-            Some(Recurrence::Delta(_)) => Ok(NodePlan::Recurrent(RecurrentPlan::DeltaStep)),
-            None => Ok(NodePlan::Batched),
-        },
+        _ => Ok(
+            Recurrence::of(&node.op)?.map_or(NodePlan::Batched, |recurrence| {
+                let _ = lower_recurrent(recurrence, RecurrentMode::Lane);
+                match recurrence {
+                    Recurrence::Conv { .. } => NodePlan::Recurrent(RecurrentPlan::ConvStep),
+                    Recurrence::Delta(_) => NodePlan::Recurrent(RecurrentPlan::DeltaStep),
+                }
+            }),
+        ),
     }
 }
 
@@ -137,21 +141,22 @@ pub(super) fn lower_slot_node(
         {
             return NodePlan::Attention(AttentionPlan::Sparse { shared_index: true });
         }
-        return NodePlan::PerLane;
+        return NodePlan::Attention(lower_per_lane_attention(attention, prepared));
     }
     if prepared.has_table_root && is_dynamic_rope(node, model) {
         return NodePlan::Batched;
     }
-    if matches!(node.op, TensorOp::Conv { .. } | TensorOp::Delta { .. })
+    if let Ok(Some(recurrence)) = Recurrence::of(&node.op)
         && node
             .states
             .first()
             .and_then(|id| prepared.states.get(id))
             .is_some_and(|backing| backing.has_pooled_root)
+        && lower_recurrent(recurrence, RecurrentMode::Pooled) == RecurrentLowering::Lanes
     {
-        return match node.op {
-            TensorOp::Conv { .. } => NodePlan::Recurrent(RecurrentPlan::ConvLanes),
-            _ => NodePlan::Recurrent(RecurrentPlan::DeltaLanes),
+        return match recurrence {
+            Recurrence::Conv { .. } => NodePlan::Recurrent(RecurrentPlan::ConvLanes),
+            Recurrence::Delta(_) => NodePlan::Recurrent(RecurrentPlan::DeltaLanes),
         };
     }
     dispatch_batched_or_row(node, model)
@@ -230,23 +235,26 @@ pub(super) fn lower_verify_pair_node(
     {
         return NodePlan::Projection(ProjectionPlan::GatheredRows);
     }
-    if let Some(dense) = DenseAttention::of(node)
-        && let Some(state_id) = dense.state
-    {
-        let backing = prepared.states.get(&state_id).copied().unwrap_or_default();
-        let operands = prefill.is_none()
-            && !model.is_constant(node.inputs[0])
-            && backing.has_fp8_state
-            && !backing.has_checkpoint;
-        let attn_prepared = prepared.attention_prepared_for(dense.query_heads, dense.head_dim);
-        if lower_attention(
-            AttentionMode::Verify { lanes, operands },
-            dense.window,
-            attn_prepared,
-        ) == AttentionLowering::Grouped
+    if let Some(attention) = AttentionNode::of(node) {
+        if let AttentionKind::Dense(dense) = attention.kind
+            && let Some(state_id) = dense.state
         {
-            return NodePlan::Attention(AttentionPlan::Grouped);
+            let backing = prepared.states.get(&state_id).copied().unwrap_or_default();
+            let operands = prefill.is_none()
+                && !model.is_constant(node.inputs[0])
+                && backing.has_fp8_state
+                && !backing.has_checkpoint;
+            let attn_prepared = prepared.attention_prepared_for(dense.query_heads, dense.head_dim);
+            if lower_attention(
+                AttentionMode::Verify { lanes, operands },
+                dense.window,
+                attn_prepared,
+            ) == AttentionLowering::Grouped
+            {
+                return NodePlan::Attention(AttentionPlan::Grouped);
+            }
         }
+        return NodePlan::Attention(lower_per_lane_attention(attention, prepared));
     }
     NodePlan::PerLane
 }
@@ -442,7 +450,9 @@ fn lower_prompt_dynamic(
         .is_some_and(|id| !model.is_constant(*id));
     if let Some(attention) = AttentionNode::of(node) {
         if !rows_dynamic {
-            return None;
+            return Some(NodePlan::Attention(lower_per_lane_attention(
+                attention, prepared,
+            )));
         }
         return Some(NodePlan::Attention(lower_prefill_attention(
             node, attention, layout, prepared,
@@ -615,8 +625,23 @@ fn lower_slot_verify_attention(
             NodePlan::Attention(AttentionPlan::Lanes { backing, stacked })
         }
         AttentionLowering::Grouped => NodePlan::Attention(AttentionPlan::Grouped),
-        _ => NodePlan::PerLane,
+        _ => NodePlan::Attention(lower_per_lane_attention(attention, prepared)),
     }
+}
+
+fn lower_per_lane_attention(attention: AttentionNode, prepared: &PreparedFacts) -> AttentionPlan {
+    let kind = match attention.kind {
+        AttentionKind::Biased(_) => PerLaneAttentionKind::Biased,
+        AttentionKind::Sparse(_) => PerLaneAttentionKind::Sparse,
+        AttentionKind::Dense(dense) => {
+            let attn_prepared = prepared.attention_prepared_for(dense.query_heads, dense.head_dim);
+            match lower_attention(AttentionMode::Decode, dense.window, attn_prepared) {
+                AttentionLowering::Split => PerLaneAttentionKind::Split,
+                _ => PerLaneAttentionKind::Decode,
+            }
+        }
+    };
+    AttentionPlan::PerLane(kind)
 }
 
 fn lower_slot_verify_recurrent(

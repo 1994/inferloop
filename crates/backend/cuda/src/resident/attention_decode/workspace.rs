@@ -686,13 +686,6 @@ impl Workspace {
     }
 
     /// Read-only view of the prepared prefill MMA support for `(output, lanes)`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Consumed by LoweredGraph (T9 Step 1 parity, Step 2 production)"
-        )
-    )]
     pub(in crate::resident) fn prefill_mma_ref(
         &self,
         output: TensorId,
@@ -706,13 +699,6 @@ impl Workspace {
     }
 
     /// Prepared split/verify geometries held by this workspace.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Consumed by LoweredGraph (T9 Step 1 parity, Step 2 production)"
-        )
-    )]
     pub(in crate::resident) fn prepared_geometries(&self) -> BTreeMap<(usize, usize), Prepared> {
         self.buffers
             .iter()
@@ -740,16 +726,6 @@ impl Workspace {
             Some(Choice::VectorSharedKvCombined) => self.combined.as_ref(),
             _ => None,
         }
-    }
-
-    /// What this workspace prepared at load for the `(heads, dim)` geometry.
-    pub(in crate::resident) fn prepared(&self, heads: usize, dim: usize) -> Prepared {
-        self.buffers
-            .get(&(heads, dim))
-            .map_or_else(Prepared::default, |work| Prepared {
-                split: true,
-                grouped_verify: work.grouped.is_some() && work.verify.is_some(),
-            })
     }
 
     /// The tuned prefill choice for `output` at `lanes`.

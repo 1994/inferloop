@@ -4,9 +4,7 @@ use crate::resident::states::States;
 
 use super::super::capture::state;
 use super::super::conv_prefill;
-use super::super::recurrent_lowering::{
-    Block, Chunk, Delta, Lowering, Mode, Pinned, Recurrence, lower,
-};
+use super::super::recurrent_lowering::{Block, Delta, Lowering, Recurrence};
 use super::super::shaped::StateTensor;
 use super::{
     boundary,
@@ -169,37 +167,16 @@ impl Workspace {
     }
 
     /// Whether head-major scratch was allocated for chunked delta prefill.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Consumed by LoweredGraph (T9 Step 1 parity, Step 2 production)"
-        )
-    )]
     pub(in crate::resident) const fn has_scratch(&self) -> bool {
         !self.buffers.is_empty()
     }
 
     /// Whether the WY chunk path is preferred over untuned scans.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Consumed by LoweredGraph (T9 Step 1 parity, Step 2 production)"
-        )
-    )]
     pub(in crate::resident) const fn prefers_wy(&self) -> bool {
         self.prefer_wy
     }
 
     /// Prepared WY value-column blocks keyed by delta output tensor ID.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Consumed by LoweredGraph (T9 Step 1 parity, Step 2 production)"
-        )
-    )]
     pub(in crate::resident) const fn wy_blocks(&self) -> &BTreeMap<TensorId, usize> {
         &self.wy_blocks
     }
@@ -278,44 +255,6 @@ impl Workspace {
             _ => Ok(()),
         }
     }
-    /// How node `node` of this prompt chunk lowers, or `None` when it is not a recurrence.
-    /// # Errors
-    /// A recurrence no resident kernel addresses.
-    pub(in crate::resident) fn lowering(
-        &self,
-        node: &TensorNode,
-        weights: &ProgramWeights,
-    ) -> Result<Option<(Recurrence, Lowering)>> {
-        let Some(recurrence) = Recurrence::of(&node.op)? else {
-            return Ok(None);
-        };
-        let projected = match recurrence {
-            Recurrence::Conv { .. } => 1,
-            Recurrence::Delta(_) => GDN_PROJECTED_INPUTS,
-        };
-        #[cfg(test)]
-        let pinned = if super::LEGACY_CAPTURE.get() {
-            Pinned::Rows
-        } else if super::LEGACY_DELTA_CAPTURE.get() {
-            Pinned::RowsDelta
-        } else {
-            Pinned::No
-        };
-        #[cfg(not(test))]
-        let pinned = Pinned::No;
-        let chunk = Chunk {
-            lanes: self.lanes,
-            dynamic: node.inputs[..projected]
-                .iter()
-                .all(|id| !weights.constants.contains_key(id)),
-            scratch: !self.buffers.is_empty(),
-            prefer_wy: self.prefer_wy,
-            wy_block: self.wy_blocks.get(&node.outputs[0]).copied(),
-            pinned,
-        };
-        Ok(Some((recurrence, lower(recurrence, Mode::Prompt(chunk)))))
-    }
-
     /// Record `node` as `lowering` decided.
     /// # Errors
     /// A lowering this workspace does not record, missing scratch or a capture failure.

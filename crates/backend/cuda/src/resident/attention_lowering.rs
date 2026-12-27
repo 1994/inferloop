@@ -5,15 +5,11 @@
 //! and records the decision.
 use crate::constants::{ATTENTION_SPLIT_THRESHOLD, KV_BLOCK_TOKENS};
 use crate::device::device_error as error;
-use crate::resident::attention_lanes::Workspace as LanesWorkspace;
 use crate::resident::dense_attention::{AttentionKind, AttentionNode, DenseAttention};
-use crate::resident::narrow_kv::NarrowCaches;
-use crate::resident::states::States;
-use crate::resident::weights::ProgramWeights;
 use crate::tuning::attention::Choice;
-use infer_core::{Result, TensorId};
+use infer_core::Result;
 use infer_cuda_kernels::contract::{DecodePlan, KvCache, VERIFY_LANES};
-use infer_ir::{KvCacheEncoding, TensorNode};
+use infer_ir::KvCacheEncoding;
 
 /// What the attention workspace prepared at load for one `(heads, dim)` geometry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -167,25 +163,6 @@ pub(in crate::resident) fn check_decode_geometry(
     Ok(())
 }
 
-/// Shared paged cache encoding when `state` uses scaled narrow KV and every slot shares one
-/// backing allocation.
-fn shared_paged_encoding(
-    state: TensorId,
-    scales: [f32; 2],
-    caches: &[NarrowCaches],
-) -> Option<KvCacheEncoding> {
-    let (first, rest) = caches.split_first()?;
-    let shared = first.get(&state)?;
-    if rest.iter().any(|slot| {
-        !slot
-            .get(&state)
-            .is_some_and(|cache| cache.same_memory(shared))
-    }) {
-        return None;
-    }
-    Some(shared.cache(scales).buffers.encoding())
-}
-
 /// Compute [`LanesEligibility`] from pure load/prep facts without inspecting live device memory.
 pub(in crate::resident) fn lanes_eligibility_from_facts(
     attention: AttentionNode,
@@ -282,135 +259,6 @@ pub(in crate::resident) fn slot_verify_eligibility_from_facts(
             }
         }
     }
-}
-
-fn lane_attention_state(
-    state: TensorId,
-    weights: &ProgramWeights,
-    states: &States,
-    caches: &[NarrowCaches],
-) -> LaneAttentionState {
-    let scales = weights.kv_scales.get(&state).copied();
-    let is_scaled = scales.is_some();
-    let shared_paged = scales.and_then(|s| shared_paged_encoding(state, s, caches));
-    let all_pooled = is_scaled
-        && caches
-            .iter()
-            .all(|cache| cache.get(&state).is_some_and(|kv| kv.pooled().is_some()));
-    let pooled_root = states.contains_key(&state);
-    LaneAttentionState {
-        scaled: is_scaled,
-        shared_paged,
-        all_pooled,
-        pooled_root,
-    }
-}
-
-fn lanes_eligibility_for(
-    node: &TensorNode,
-    attention: AttentionNode,
-    weights: &ProgramWeights,
-    (states, caches): (&States, &[NarrowCaches]),
-    (has_table_root, lanes_workspace): (bool, Option<&LanesWorkspace>),
-    table_group: usize,
-) -> LanesEligibility {
-    let bf16_profile = weights.attention_profile.is_bf16();
-    let has_constant_input = node
-        .inputs
-        .iter()
-        .any(|id| weights.constants.contains_key(id));
-    let (state, covers_geometry) = match attention.kind {
-        AttentionKind::Dense(dense) => (
-            dense.state.map_or_else(LaneAttentionState::default, |id| {
-                lane_attention_state(id, weights, states, caches)
-            }),
-            lanes_workspace
-                .is_some_and(|work| work.covers(dense.query_heads, dense.kv_heads, dense.head_dim)),
-        ),
-        _ => (LaneAttentionState::default(), false),
-    };
-    lanes_eligibility_from_facts(
-        attention,
-        has_constant_input,
-        state,
-        (has_table_root, covers_geometry, bf16_profile),
-        table_group,
-        |decode, group, per_lane, encoding| {
-            weights
-                .kernels
-                .attention
-                .stacks_lanes(decode, group, per_lane, encoding)
-        },
-    )
-}
-
-/// Gather the lane-batched attention eligibility of `node` over `table_group` lanes per
-/// page-table row, or `None` for non-attention operators.
-pub(in crate::resident) fn lanes_eligibility(
-    node: &TensorNode,
-    weights: &ProgramWeights,
-    (states, caches): (&States, &[NarrowCaches]),
-    (has_table_root, lanes_workspace): (bool, Option<&LanesWorkspace>),
-    table_group: usize,
-) -> Option<(AttentionNode, LanesEligibility)> {
-    let attention = AttentionNode::of(node)?;
-    let eligibility = lanes_eligibility_for(
-        node,
-        attention,
-        weights,
-        (states, caches),
-        (has_table_root, lanes_workspace),
-        table_group,
-    );
-    Some((attention, eligibility))
-}
-
-/// Gather the pooled slot-verification eligibility of `node`, or `None` for non-attention
-/// operators.
-pub(in crate::resident) fn slot_verify_eligibility(
-    node: &TensorNode,
-    weights: &ProgramWeights,
-    (states, caches): (&States, &[NarrowCaches]),
-    (has_table_root, lanes_workspace): (bool, Option<&LanesWorkspace>),
-    verify: usize,
-) -> Option<(AttentionNode, SlotVerify)> {
-    let attention = AttentionNode::of(node)?;
-    let has_constant_input = node
-        .inputs
-        .iter()
-        .any(|id| weights.constants.contains_key(id));
-    let query_is_dynamic = node
-        .inputs
-        .first()
-        .is_some_and(|query| !weights.constants.contains_key(query));
-    let (state, covers_geometry) = match attention.kind {
-        AttentionKind::Dense(dense) => (
-            dense.state.map_or_else(LaneAttentionState::default, |id| {
-                lane_attention_state(id, weights, states, caches)
-            }),
-            lanes_workspace
-                .is_some_and(|work| work.covers(dense.query_heads, dense.kv_heads, dense.head_dim)),
-        ),
-        _ => (LaneAttentionState::default(), false),
-    };
-    let verify_eligibility = slot_verify_eligibility_from_facts(
-        attention,
-        (has_constant_input, query_is_dynamic),
-        state,
-        (
-            has_table_root,
-            covers_geometry,
-            weights.attention_profile.is_bf16(),
-        ),
-        verify,
-        |decode, group, per_lane, encoding| {
-            weights
-                .kernels
-                .attention
-                .stacks_lanes(decode, group, per_lane, encoding)
-        },
-    );
-    Some((attention, verify_eligibility))
 }
 
 const fn lower_slots(lane: LanesEligibility, spans: bool) -> Lowering {

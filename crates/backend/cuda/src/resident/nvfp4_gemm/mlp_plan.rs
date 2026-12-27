@@ -136,7 +136,6 @@ pub(in crate::resident) struct MlpPlan {
     pub(in crate::resident) library: BTreeMap<usize, usize>,
     pub(in crate::resident) library_downs: BTreeSet<usize>,
     pub(in crate::resident) multi_linear: BTreeMap<usize, MultiLinear>,
-    pub(in crate::resident) absorbed: BTreeSet<usize>,
     pub(in crate::resident) results: [Option<TensorId>; 2],
 }
 
@@ -164,16 +163,6 @@ impl MlpPlan {
             &excluded_downs,
             geometry.0,
         );
-        let absorbed = swiglu
-            .values()
-            .flat_map(|&(silu, multiply, ..)| [silu, multiply])
-            .chain(
-                fused
-                    .iter()
-                    .chain(native_swiglu.iter())
-                    .map(|(&first, &(gate, up, _))| if first == gate { up } else { gate }),
-            )
-            .collect();
         Self {
             swiglu,
             fused,
@@ -183,7 +172,6 @@ impl MlpPlan {
             library: BTreeMap::new(),
             library_downs: BTreeSet::new(),
             multi_linear,
-            absorbed,
             results: [graph.hidden, graph.logits],
         }
     }
@@ -201,19 +189,6 @@ impl MlpPlan {
             .values()
             .chain(self.native_swiglu.values())
             .any(|&(gate, up, _)| index == gate || index == up)
-    }
-
-    /// Nodes another node of the plan records; the capture skips them.
-    pub(in crate::resident) fn absorbs(&self, index: usize) -> bool {
-        self.absorbed.contains(&index)
-    }
-
-    /// Outputs of the absorbed nodes, whose rows no kernel promises to write.
-    pub(in crate::resident) fn unwritten(&self, nodes: &[TensorNode]) -> BTreeSet<TensorId> {
-        let absorbed = self.absorbed.iter().filter_map(|&index| nodes.get(index));
-        absorbed
-            .flat_map(|node| node.outputs.iter().copied())
-            .collect()
     }
 }
 

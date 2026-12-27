@@ -1,8 +1,4 @@
 mod attention;
-#[cfg(test)]
-pub(in crate::resident) use attention::{
-    RecordedPrefillAttention, take_recorded_prefill_attention,
-};
 mod block_residual;
 pub(in crate::resident) mod checkpoint;
 pub mod ple;
@@ -211,10 +207,6 @@ pub(in crate::resident) const fn quant_blocks_fused_run(
 
 pub(super) struct Capture<'a> {
     pub scope: &'a Recording<'a>,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Retained for capture test harnesses")
-    )]
     pub device: &'a CudaDevice,
     pub arena: &'a mut ActivationArena,
     pub weights: &'a ProgramWeights,
@@ -418,43 +410,34 @@ impl Capture<'_> {
         Ok(())
     }
 
-    /// Record the first fused run in [`FUSED_RUN_ORDER`] eligible for `self.mode` that opens at
-    /// `index`, returning its kind and covered node count when one matches.
+    /// Record the [`FusedRunKind`] lowered at `index`, returning how many nodes it covered.
     pub(in crate::resident) fn record_fused_run(
         &self,
         graph: &DataflowGraph,
         index: usize,
+        kind: FusedRunKind,
         state: RunState,
-    ) -> Result<Option<(FusedRunKind, usize)>> {
-        for &entry in FUSED_RUN_ORDER {
-            if !entry.supports(self.mode) {
-                continue;
-            }
-            let covered = match entry.kind {
-                FusedRunKind::StreamGateProjection => self.record_hc_up_gate(graph, index)?,
-                FusedRunKind::DenseGroup => self.record_dense_group(graph, index)?,
-                FusedRunKind::NormedMix => self.record_normed_mix(graph, index)?,
-                FusedRunKind::NormedGroup => self.record_normed_group(graph, index)?,
-                FusedRunKind::MoeFusedRun => self.record_moe_fused_run(graph, index)?,
-                FusedRunKind::StreamResidualFusedRun => self.record_hc_fused_run(graph, index)?,
-                FusedRunKind::NormRopeFlat if self.arena.lanes() == 1 => norm_rope::record_flat(
-                    self.scope,
-                    (index, graph),
-                    self.arena,
-                    self.weights,
-                    self.metadata,
-                )?,
-                FusedRunKind::NormRopeFlat => 0,
-                FusedRunKind::ProductRun => self.record_product_run(graph, index)?,
-                FusedRunKind::AttentionInputBatch => {
-                    self.record_attention_input_batch(graph, index, state == RunState::Owned)?
-                }
-            };
-            if covered > 0 {
-                return Ok(Some((entry.kind, covered)));
+    ) -> Result<usize> {
+        match kind {
+            FusedRunKind::StreamGateProjection => self.record_hc_up_gate(graph, index),
+            FusedRunKind::DenseGroup => self.record_dense_group(graph, index),
+            FusedRunKind::NormedMix => self.record_normed_mix(graph, index),
+            FusedRunKind::NormedGroup => self.record_normed_group(graph, index),
+            FusedRunKind::MoeFusedRun => self.record_moe_fused_run(graph, index),
+            FusedRunKind::StreamResidualFusedRun => self.record_hc_fused_run(graph, index),
+            FusedRunKind::NormRopeFlat if self.arena.lanes() == 1 => norm_rope::record_flat(
+                self.scope,
+                (index, graph),
+                self.arena,
+                self.weights,
+                self.metadata,
+            ),
+            FusedRunKind::NormRopeFlat => Ok(0),
+            FusedRunKind::ProductRun => self.record_product_run(graph, index),
+            FusedRunKind::AttentionInputBatch => {
+                self.record_attention_input_batch(graph, index, state == RunState::Owned)
             }
         }
-        Ok(None)
     }
 
     /// Record a `SwiGLU` [`GatedProduct`] run as one `mlp.product` launch.
@@ -565,9 +548,11 @@ impl Capture<'_> {
             TensorOp::Rope { .. } => self.record_rope(node, output)?,
             TensorOp::Conv { .. }
             | TensorOp::Delta { .. }
-            | TensorOp::Attention { .. }
             | TensorOp::ShortConv { .. }
             | TensorOp::DilatedConv { .. } => self.record_state(node, output)?,
+            TensorOp::Attention { .. } => {
+                return Err(error("attention recording requires a lowered plan"));
+            }
             TensorOp::DepthMix { .. }
             | TensorOp::HeadClip { .. }
             | TensorOp::UnitNorm { .. }
