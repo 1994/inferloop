@@ -7,12 +7,13 @@ use crate::tuning::attention::decode::{
     stacked_scratch_groups,
 };
 use infer_core::{Error, Result};
+use infer_cuda_kernels::contract::catalog::{
+    ATTENTION_DECODE_LANES, ATTENTION_DECODE_LANES_STACKED,
+};
 use infer_cuda_kernels::contract::{DecodePlan, stacked_mma_shape};
 use infer_ir::DataflowGraph;
+use infer_ir::kernel_catalog::ScratchPlan;
 use std::collections::BTreeMap;
-
-/// Elements of one split's `numerator`, `maxima` and `sums` rows beyond the head dimension.
-const PARTIAL_ROW_SCALARS: usize = 2;
 
 /// Scratch of one geometry's lane-batched splits, sized for every graph width up to the pool's.
 pub struct Buffers {
@@ -30,14 +31,15 @@ pub struct Workspace {
     buffers: BTreeMap<(usize, usize, usize), Buffers>,
 }
 
-/// Partial rows per KV head that every graph of at most `slots` sequences of `table_group` lanes
-/// needs: per-lane splits pad each lane's query group to [`GROUPED_ROWS`], while a stacked launch
-/// (see [`Attention::stacks_lanes`]) splits per sequence and keeps one row per query head.
-fn partial_rows(
+/// Per-lane and stacked partial rows per KV head that every graph of at most `slots` sequences of
+/// `table_group` lanes needs: per-lane splits pad each lane's query group to [`GROUPED_ROWS`],
+/// while a stacked launch (see [`Attention::stacks_lanes`]) splits per sequence and keeps one row
+/// per query head.
+fn partial_rows_split(
     (heads, kv_heads, dim): (usize, usize, usize),
     (slots, table_group): (usize, usize),
     multiprocessors: usize,
-) -> Option<usize> {
+) -> Option<(usize, usize)> {
     let lanes = slots.checked_mul(table_group)?;
     let per_lane =
         lanes_scratch_groups(heads, kv_heads, multiprocessors, lanes)?.checked_mul(GROUPED_ROWS)?;
@@ -49,7 +51,17 @@ fn partial_rows(
     } else {
         0
     };
-    Some(per_lane.max(stacked))
+    Some((per_lane, stacked))
+}
+
+#[cfg(test)]
+fn partial_rows(
+    geometry: (usize, usize, usize),
+    width: (usize, usize),
+    multiprocessors: usize,
+) -> Option<usize> {
+    partial_rows_split(geometry, width, multiprocessors)
+        .map(|(per_lane, stacked)| per_lane.max(stacked))
 }
 
 /// The split and partial rows (over all KV heads) of one launch of `lanes` lanes in sequences of
@@ -73,12 +85,12 @@ fn launch_split(
     Some((parts, lanes.checked_mul(per_head)?.checked_mul(parts)?))
 }
 
-/// `(heads, kv_heads, dim) -> rows` of each covered geometry, `rows` per KV head.
+/// `(heads, kv_heads, dim) -> (per_lane, stacked)` rows per KV head of each covered geometry.
 fn geometries(
     graph: &DataflowGraph,
     width: (usize, usize),
     multiprocessors: usize,
-) -> BTreeMap<(usize, usize, usize), usize> {
+) -> BTreeMap<(usize, usize, usize), (usize, usize)> {
     let mut plans = BTreeMap::new();
     for attention in DenseAttention::all(graph) {
         if partitions(attention.query_heads, attention.window, multiprocessors) == 1 {
@@ -89,29 +101,45 @@ fn geometries(
             attention.kv_heads,
             attention.head_dim,
         );
-        if let Some(rows) = partial_rows(geometry, width, multiprocessors) {
+        if let Some(rows) = partial_rows_split(geometry, width, multiprocessors) {
             plans.insert(geometry, rows);
         }
     }
     plans
 }
 
-/// Device bytes of [`Workspace::new`] for `(slots, table_group)`.
+/// Device bytes of [`Workspace::new`] for `(slots, table_group)`, priced from
+/// [`ATTENTION_DECODE_LANES`] and [`ATTENTION_DECODE_LANES_STACKED`]'s declared formulas.
 /// # Errors
-/// Rejects an unrepresentable multiprocessor count.
+/// Rejects an unrepresentable multiprocessor count or arithmetic overflow.
 pub fn required_bytes(
     graph: &DataflowGraph,
     width: (usize, usize),
     profile: &DeviceProfile,
 ) -> Result<u64> {
     let multiprocessors = usize::try_from(profile.multiprocessors).map_err(error)?;
-    let bytes: usize = geometries(graph, width, multiprocessors)
-        .into_iter()
-        .map(|((_, kv_heads, dim), rows)| {
-            kv_heads * rows * (dim + PARTIAL_ROW_SCALARS) * size_of::<f32>()
-        })
-        .sum();
-    u64::try_from(bytes).map_err(error)
+    let mut plan = ScratchPlan::default();
+    for ((heads, kv_heads, dim), (per_lane, stacked)) in geometries(graph, width, multiprocessors) {
+        let per_lane_rows = kv_heads
+            .checked_mul(per_lane)
+            .ok_or_else(|| Error::invalid("lane attention overflow"))?;
+        plan.add_shared_partial_rows(
+            &ATTENTION_DECODE_LANES,
+            (heads, kv_heads, dim),
+            per_lane_rows,
+        )?;
+        if stacked > 0 {
+            let stacked_rows = kv_heads
+                .checked_mul(stacked)
+                .ok_or_else(|| Error::invalid("lane attention overflow"))?;
+            plan.add_shared_partial_rows(
+                &ATTENTION_DECODE_LANES_STACKED,
+                (heads, kv_heads, dim),
+                stacked_rows,
+            )?;
+        }
+    }
+    Ok(plan.quote()?.fixed_bytes)
 }
 
 impl Workspace {
@@ -123,8 +151,11 @@ impl Workspace {
         let runtime = device.runtime();
         let zeros = |shape: &[usize]| runtime.zeros::<f32>(shape.iter().product());
         let mut buffers = BTreeMap::new();
-        for ((heads, kv_heads, dim), rows) in geometries(graph, width, multiprocessors) {
-            let rows = rows
+        for ((heads, kv_heads, dim), (per_lane, stacked)) in
+            geometries(graph, width, multiprocessors)
+        {
+            let rows = per_lane
+                .max(stacked)
                 .checked_mul(kv_heads)
                 .ok_or_else(|| Error::invalid("lane attention overflow"))?;
             buffers.insert(

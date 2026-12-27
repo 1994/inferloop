@@ -1,7 +1,7 @@
 //! Capture-time split-KV planning and reusable scratch, independent of model identity.
 
 use crate::buffers::buffer;
-use crate::constants::{F32_BYTES, KV_BLOCK_TOKENS};
+use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::device_error as error;
 use crate::device::{CudaDevice, DeviceProfile};
 use crate::kernel_source::runtime::{Allocation, bf16};
@@ -23,8 +23,9 @@ use crate::tuning::attention::vector_combined::select as vector_combined_select;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::catalog::{
     COMBINED_ATTENTION_ARTIFACT, CUTLASS_FMHA_SM90A_ARTIFACT, FLASHINFER_FA3_ARTIFACT,
-    FLASHINFER_HEADER_WORDS, FLASHINFER_PREFILL_ARTIFACT, SHARED_ATTENTION_ARTIFACT,
-    SIMT_ATTENTION_ARTIFACT, SPARSE_ATTENTION_FLASHINFER_QSA, VECTOR_ATTENTION_ARTIFACT,
+    FLASHINFER_HEADER_WORDS, FLASHINFER_PREFILL_ARTIFACT, QSA_HEAD_DIM, SHARED_ATTENTION_ARTIFACT,
+    SIMT_ATTENTION_ARTIFACT, SPARSE_ATTENTION_FLASHINFER_QSA, SPARSE_ATTENTION_PAGED,
+    VECTOR_ATTENTION_ARTIFACT,
 };
 use infer_cuda_kernels::contract::{
     Attention, DecodeBf16Buffers, DecodeBuffers, DecodePlan, Partials as ContractPartials,
@@ -48,7 +49,7 @@ use crate::launch::attention_oxide;
 use crate::launch::attention_oxide::Support as OxideSupport;
 pub use infer_cuda_kernels::contract::VERIFY_LANES;
 pub(super) use infer_cuda_kernels::contract::{STACKED_LANE_ROWS, STACKED_ROWS};
-use infer_ir::kernel_catalog::ArtifactSet;
+use infer_ir::kernel_catalog::{ArtifactSet, ScratchPlan, SparseScratchShape};
 
 struct Buffers {
     /// KV heads of the grouped kernel's partial layout, or `None` for one partial per query head.
@@ -114,19 +115,6 @@ impl SparseQsaExtents {
             partial_heads,
             partials,
         })
-    }
-
-    /// Device bytes of the allocation, whose request table holds one word per row, with the causal
-    /// launch's header, or `None` on overflow.
-    fn bytes(&self, rows: usize) -> Option<usize> {
-        let queries = self.queries.checked_mul(size_of::<bf16>())?;
-        let words = self
-            .indices
-            .checked_add(rows)?
-            .checked_add(FLASHINFER_HEADER_WORDS)?
-            .checked_add(self.partials)?
-            .checked_add(self.partial_heads)?;
-        words.checked_mul(F32_BYTES)?.checked_add(queries)
     }
 }
 
@@ -230,34 +218,58 @@ fn max_sparse_spec(graph: &DataflowGraph) -> Option<SparseSpec> {
     })
 }
 
-/// Device bytes of the sparse attention scratch of `graph` over `rows` concurrent rows, zero
-/// without a sparse node. Counts the `FlashInfer` partials whether or not the device runs them.
+/// Device bytes of the sparse attention scratch of `graph` over `rows` concurrent rows, priced
+/// from [`SPARSE_ATTENTION_PAGED`] and [`SPARSE_ATTENTION_FLASHINFER_QSA`]'s declared formulas.
+/// Counts the `FlashInfer` partials whether or not the device runs them.
 /// # Errors
-/// Reports size overflow.
+/// Reports size overflow or an unrepresentable multiprocessor count.
 pub fn sparse_scratch_bytes(
     graph: &DataflowGraph,
     rows: usize,
     profile: &DeviceProfile,
 ) -> Result<usize> {
-    let Some(spec) = max_sparse_spec(graph) else {
-        return Ok(0);
-    };
     let rows = rows.max(1);
-    let selection = spec
-        .top_blocks
-        .checked_add(1)
-        .and_then(|words| words.checked_mul(rows))
-        .and_then(|words| words.checked_mul(size_of::<i32>()))
-        .ok_or_else(|| Error::invalid("sparse attention scratch overflow"))?;
-    if spec.qsa_query_heads == 0 {
-        return Ok(selection);
+    let mut plan = ScratchPlan::default();
+    for attention in AttentionKind::all(graph) {
+        let AttentionKind::Sparse(sparse) = attention else {
+            continue;
+        };
+        let compress = sparse.spec.compress_ratio.max(1);
+        let node_top = sparse.spec.budget / compress;
+        if node_top == 0 {
+            continue;
+        }
+        plan.add_sparse(
+            &SPARSE_ATTENTION_PAGED,
+            SparseScratchShape {
+                rows,
+                query_heads: 0,
+                head_dim: 0,
+                top_blocks: node_top,
+                topk_tokens: 0,
+                partial_rows: 0,
+            },
+        )?;
+        if sparse.head_dim == QSA_HEAD_DIM {
+            let multiprocessors = usize::try_from(profile.multiprocessors)
+                .map_err(|_| Error::invalid("CUDA multiprocessor count"))?;
+            let topk_tokens = node_top.saturating_mul(compress).saturating_add(compress);
+            let partial_rows = qsa_partial_rows(multiprocessors, rows, sparse.kv_heads);
+            plan.add_sparse(
+                &SPARSE_ATTENTION_FLASHINFER_QSA,
+                SparseScratchShape {
+                    rows,
+                    query_heads: sparse.query_heads,
+                    head_dim: sparse.head_dim,
+                    top_blocks: node_top,
+                    topk_tokens,
+                    partial_rows,
+                },
+            )?;
+        }
     }
-    let multiprocessors = usize::try_from(profile.multiprocessors)
-        .map_err(|_| Error::invalid("CUDA multiprocessor count"))?;
-    SparseQsaExtents::new(rows, spec, multiprocessors)?
-        .bytes(rows)
-        .and_then(|bytes| bytes.checked_add(selection))
-        .ok_or_else(|| Error::invalid("sparse attention scratch overflow"))
+    usize::try_from(plan.quote()?.fixed_bytes)
+        .map_err(|_| Error::invalid("sparse attention scratch overflow"))
 }
 
 pub struct Workspace {

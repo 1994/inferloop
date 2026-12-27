@@ -199,6 +199,21 @@ const NVFP4_SPLIT_PARTIALS: ScratchFormula = ScratchFormula::ProjectionSplitPart
     element_bytes: size_of::<f32>() as u64,
 };
 
+/// Block-selection index table shared across sparse attention nodes (`selected_blocks` + counts).
+const SPARSE_SELECTION_SCRATCH: ScratchFormula = ScratchFormula::SparseSelection {
+    index_bytes: size_of::<i32>() as u64,
+};
+
+/// `FlashInfer` QSA staging, expanded token indices, causal header, and split-KV partials.
+const SPARSE_QSA_SCRATCH: ScratchFormula = ScratchFormula::SparseAttention {
+    query_element_bytes: size_of::<u16>() as u64,
+    index_bytes: size_of::<i32>() as u64,
+    row_meta_words: 1,
+    header_bytes: (FLASHINFER_HEADER_WORDS * size_of::<i32>()) as u64,
+    partial_scalars: 1,
+    partial_element_bytes: size_of::<f32>() as u64,
+};
+
 const fn cuda(requirements: CudaCellRequirements) -> CellRequirements {
     CellRequirements::Cuda(requirements)
 }
@@ -756,7 +771,8 @@ pub const SPARSE_ATTENTION_FLASHINFER_QSA: KernelCell = KernelCell::new(
     query_group: DimSet::UpTo(QSA_MAX_QUERY_GROUP),
     ..CellGeometry::ANY
 })
-.loads(FLASHINFER_QSA_ARTIFACT);
+.loads(FLASHINFER_QSA_ARTIFACT)
+.allocates(SPARSE_QSA_SCRATCH);
 
 pub const SPARSE_ATTENTION_PAGED: KernelCell = KernelCell::new(
     CellId::new("sparse_attention.paged"),
@@ -766,7 +782,8 @@ pub const SPARSE_ATTENTION_PAGED: KernelCell = KernelCell::new(
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
 )
 .serves(SPARSE_PHASES, BF16)
-.reads_kv(PAGED_KV);
+.reads_kv(PAGED_KV)
+.allocates(SPARSE_SELECTION_SCRATCH);
 
 pub const DRAFT_FUSION_BATCHED: KernelCell = KernelCell::new(
     CellId::new("draft_fusion.batched"),

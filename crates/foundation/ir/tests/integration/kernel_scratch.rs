@@ -3,7 +3,7 @@ use infer_ir::ComputeCapability;
 use infer_ir::kernel_catalog::{
     CellFamily, CellId, CellRequirements, CudaCellRequirements, KernelCell, KernelFramework,
     NumericProfile, Phase, Phases, ProjectionGeometry, ScratchFormula, ScratchPlan, ScratchQuote,
-    ScratchShape,
+    ScratchShape, SparseScratchShape,
 };
 
 const REQUIREMENTS: CellRequirements = CellRequirements::Cuda(CudaCellRequirements::portable(
@@ -217,6 +217,114 @@ fn projection_split_partials_share_by_output_width_and_reject_overflow() -> Resu
                 rows: usize::MAX,
                 outputs: 256,
                 columns: 64,
+            })
+            .is_err()
+    );
+    Ok(())
+}
+
+const LANE_B_PROBE: KernelCell = cell(
+    "attention.partials_b",
+    ScratchFormula::Partials {
+        query_head_rows: 128,
+        kv_head_rows: 0,
+        scalars: 2,
+        element_bytes: 4,
+    },
+);
+const SPARSE_SEL_PROBE: KernelCell = cell(
+    "sparse.selection_probe",
+    ScratchFormula::SparseSelection { index_bytes: 4 },
+);
+const SPARSE_ATTN_PROBE: KernelCell = cell(
+    "sparse.attention_probe",
+    ScratchFormula::SparseAttention {
+        query_element_bytes: 2,
+        index_bytes: 4,
+        row_meta_words: 1,
+        header_bytes: 32,
+        partial_scalars: 1,
+        partial_element_bytes: 4,
+    },
+);
+
+#[test]
+fn shared_partial_rows_planes_and_sparse_scratch_merge_peak_dimensions() -> Result<()> {
+    assert_eq!(
+        PARTIALS.scratch().quote_partial_rows(128, 256)?,
+        128 * 258 * 4
+    );
+    assert_eq!(
+        PARTIALS.scratch().quote_partial_planes(128, 256)?,
+        Some((128 * 256 * 4, 128 * 4, 2))
+    );
+    assert_eq!(NONE.scratch().quote_partial_planes(128, 256)?, None);
+
+    let mut shared = ScratchPlan::default();
+    shared.add_shared_partial_rows(&PARTIALS, (8, 2, 128), 512)?;
+    shared.add_shared_partial_rows(&LANE_B_PROBE, (8, 2, 128), 768)?;
+    shared.add_shared_partial_rows(&PARTIALS, (16, 4, 256), 256)?;
+    assert_eq!(
+        shared.quote()?,
+        ScratchQuote {
+            fixed_bytes: 768 * 130 * 4 + 256 * 258 * 4,
+            per_token_bytes: 0,
+        }
+    );
+
+    let mut sparse = ScratchPlan::default();
+    sparse.add_sparse(
+        &SPARSE_SEL_PROBE,
+        SparseScratchShape {
+            rows: 2,
+            query_heads: 0,
+            head_dim: 0,
+            top_blocks: 4,
+            topk_tokens: 0,
+            partial_rows: 0,
+        },
+    )?;
+    sparse.add_sparse(
+        &SPARSE_SEL_PROBE,
+        SparseScratchShape {
+            rows: 2,
+            query_heads: 0,
+            head_dim: 0,
+            top_blocks: 2,
+            topk_tokens: 0,
+            partial_rows: 0,
+        },
+    )?;
+    sparse.add_sparse(
+        &SPARSE_ATTN_PROBE,
+        SparseScratchShape {
+            rows: 2,
+            query_heads: 1,
+            head_dim: 256,
+            top_blocks: 2,
+            topk_tokens: 96,
+            partial_rows: 10,
+        },
+    )?;
+    // Selection: 2 * (4 + 1) * 4 = 40.
+    // Attention: 2*1*256*2 (1024) + 2*(96+2)*4 (784) + 32 + 10*1*(256+1)*4 (10280) = 12120.
+    assert_eq!(
+        sparse.quote()?,
+        ScratchQuote {
+            fixed_bytes: 40 + 12_120,
+            per_token_bytes: 0,
+        }
+    );
+    assert!(
+        SPARSE_SEL_PROBE
+            .scratch()
+            .quote_sparse(SparseScratchShape {
+                rows: usize::MAX,
+                query_heads: 0,
+                head_dim: 0,
+                top_blocks: 4,
+                topk_tokens: 0,
+                partial_rows: 0,
             })
             .is_err()
     );

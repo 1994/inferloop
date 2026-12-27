@@ -250,15 +250,41 @@ KERNEL_CATALOG_TOKENS = (
     (re.compile(r"\bKernelCell::new\s*\("), "declare cells only in a catalog"),
     (re.compile(r"\bCellFamily::new\s*\("), "name cell families only in a catalog"),
     (
-        re.compile(r"\bScratchFormula::(?:Staging|Partials|ProjectionSplitPartials)\b"),
+        re.compile(
+            r"\bScratchFormula::(?:Staging|StagingWithLse|Partials|ProjectionSplitPartials"
+            r"|SparseSelection|SparseAttention)\b"
+        ),
         "declare cell scratch only in a catalog",
     ),
 )
-# Admission prices attention scratch from the formulas the cells declare, never from the kernels'
-# partition and row bounds, so a kernel layout change cannot leave the quote behind.
-ADMISSION_SOURCE = "crates/backend/cuda/src/loading/budget.rs"
+# Admission and budget modules price attention/projection scratch from the formulas the cells
+# declare, never from the kernels' partition, split, or row bounds, so a kernel layout change
+# cannot leave the quote behind.
+ADMISSION_SCRATCH_SOURCES = frozenset(
+    {
+        "crates/backend/cuda/src/loading/budget.rs",
+        "crates/backend/cuda/src/resident/program/budget.rs",
+        "crates/backend/cuda/src/resident/slot_batch/budget.rs",
+        "crates/backend/cuda/src/resident/attention_decode/budget.rs",
+    }
+)
 ADMISSION_SCRATCH_TOKENS = re.compile(
-    r"\b(?:MAX_GROUPED_PARTS|SPLIT_MAX_PARTS|GROUPED_ROWS|STACKED_ROWS|workspace_bytes_for)\b"
+    r"\b(?:MAX_GROUPED_PARTS|SPLIT_MAX_PARTS|MAX_STACKED_PARTS|GROUPED_ROWS|STACKED_ROWS"
+    r"|PARTIAL_SCALARS|PARTIAL_ROW_SCALARS|PREFILL_SPLIT_K|workspace_bytes_for)\b"
+)
+# Workspaces whose scratch is priced from declared catalog cell formulas instead of duplicated
+# split/scalar constants.
+CATALOG_PRICED_WORKSPACES = (
+    (
+        "crates/backend/cuda/src/resident/prompt_scratch.rs",
+        re.compile(r"\bPREFILL_SPLIT_K\b"),
+        "price and size NVFP4 split partials from PROJECTION_NVFP4_LEGACY_SPLIT's formula",
+    ),
+    (
+        "crates/backend/cuda/src/resident/attention_lanes.rs",
+        re.compile(r"\b(?:PARTIAL_ROW_SCALARS|PARTIAL_SCALARS)\b"),
+        "price lane attention partials from ATTENTION_DECODE_LANES* cells' declared formulas",
+    ),
 )
 
 # Model providers, recipes and input preparation: layers below the model layer must not reach them
@@ -1208,9 +1234,15 @@ def check_kernel_catalog_declarations(root=ROOT):
             for pattern, advice in KERNEL_CATALOG_TOKENS:
                 require(pattern.search(code) is None, f"{relative}:{lineno}: {advice}")
             require(
-                relative != ADMISSION_SOURCE or ADMISSION_SCRATCH_TOKENS.search(code) is None,
+                relative not in ADMISSION_SCRATCH_SOURCES
+                or ADMISSION_SCRATCH_TOKENS.search(code) is None,
                 f"{relative}:{lineno}: price attention scratch from the cells' declared formulas",
             )
+            for workspace_path, pattern, advice in CATALOG_PRICED_WORKSPACES:
+                require(
+                    relative != workspace_path or pattern.search(code) is None,
+                    f"{relative}:{lineno}: {advice}",
+                )
     print("Kernel catalog: cells are declared once and never selected by framework")
 
 

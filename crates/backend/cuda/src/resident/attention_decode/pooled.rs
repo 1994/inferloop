@@ -2,13 +2,14 @@
 use super::workspace;
 use super::workspace::{STACKED_LANE_ROWS, STACKED_ROWS, VERIFY_LANES};
 use crate::buffers::buffer;
-use crate::constants::{F32_BYTES, KV_BLOCK_TOKENS, METADATA_FIELDS};
+use crate::constants::{KV_BLOCK_TOKENS, METADATA_FIELDS};
 use crate::device::{CudaDevice, DeviceProfile, device_error as error};
 use crate::kernel_source::runtime::Allocation;
 use crate::resident::ProgramWeights;
 use crate::resident::dense_attention::DenseAttention;
 use crate::tuning::attention::decode::{lanes_parts_for, partitions};
 use infer_core::{Error, OpId, Result};
+use infer_cuda_kernels::contract::catalog::ATTENTION_VERIFY_POOLED;
 use infer_cuda_kernels::contract::{
     Attention, Buffer, KvBuffers, Partials, PooledAppendBuffers, PooledDecodeBuffers, PooledPlan,
     Recording,
@@ -54,12 +55,12 @@ fn product(factors: &[usize]) -> Result<usize> {
     })
 }
 
-fn aligned(bytes: usize) -> Result<u64> {
-    let bytes = bytes
-        .checked_add(ALIGNMENT - 1)
-        .map(|value| value / ALIGNMENT * ALIGNMENT)
-        .ok_or_else(|| Error::invalid("pooled attention alignment overflow"))?;
-    u64::try_from(bytes).map_err(error)
+fn aligned(bytes: u64) -> Result<u64> {
+    let align = ALIGNMENT as u64;
+    bytes
+        .checked_add(align - 1)
+        .map(|value| value / align * align)
+        .ok_or_else(|| Error::invalid("pooled attention alignment overflow"))
 }
 
 impl Layout {
@@ -99,20 +100,26 @@ impl Layout {
 
     fn bytes(self, parameters: usize) -> Result<u64> {
         let g = self.geometry;
+        let partial_rows = product(&[self.blocks, STACKED_ROWS])?;
+        let (numerator_bytes, scalar_bytes, scalar_planes) = ATTENTION_VERIFY_POOLED
+            .scratch()
+            .quote_partial_planes(partial_rows, g.dim)?
+            .ok_or_else(|| Error::invariant("pooled verify cell missing partials formula"))?;
+        let control_bytes =
+            u64::try_from(product(&[CONTROL_ROWS, self.columns, size_of::<i32>()])?)
+                .map_err(error)?;
+        let param_bytes = (CONTROL_TILE * size_of::<i32>()) as u64;
         let allocations = [
-            (product(&[self.blocks, STACKED_ROWS, g.dim, F32_BYTES])?, 1),
-            (product(&[self.blocks, STACKED_ROWS, F32_BYTES])?, 2),
-            (
-                product(&[CONTROL_ROWS, self.columns, size_of::<i32>()])?,
-                self.groups,
-            ),
-            (CONTROL_TILE * size_of::<i32>(), parameters),
+            (numerator_bytes, 1_u64),
+            (scalar_bytes, scalar_planes),
+            (control_bytes, self.groups as u64),
+            (param_bytes, parameters as u64),
         ];
         allocations
             .into_iter()
             .try_fold(0u64, |total, (bytes, count)| {
                 let bytes = aligned(bytes)?
-                    .checked_mul(count as u64)
+                    .checked_mul(count)
                     .ok_or_else(|| Error::invalid("pooled attention allocation count overflow"))?;
                 total
                     .checked_add(bytes)

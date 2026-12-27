@@ -74,3 +74,40 @@ fn sparse_scratch_is_priced_for_every_prompt_row() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn sparse_scratch_handles_non_qsa_only_and_heterogeneous_layers() -> Result<()> {
+    let mut non_qsa = sparse_graph()?;
+    if let TensorOp::Attention {
+        head_dim,
+        sparse: Some(spec),
+        ..
+    } = &mut non_qsa.nodes[0].op
+    {
+        *head_dim = 128;
+        spec.budget = 128;
+    }
+    let zero_sm = DeviceProfile {
+        multiprocessors: 0,
+        ..four_sm_device()
+    };
+    // 4 blocks (128 / 32) + 1 count word per row, 4 bytes per i32, zero QSA scratch.
+    assert_eq!(
+        sparse_scratch_bytes(&non_qsa, 3, &zero_sm)?,
+        3 * (4 + 1) * 4
+    );
+
+    // Heterogeneous graph: non-256D layer has larger top_blocks (4), 256D layer adds QSA (2 blocks).
+    let mut mixed = sparse_graph()?;
+    let mut wide_sel = non_qsa.nodes[0].clone();
+    wide_sel.id = OpId::new(2)?;
+    mixed.nodes.push(wide_sel);
+    let profile = four_sm_device();
+    let base_qsa = sparse_scratch_bytes(&sparse_graph()?, 2, &profile)?;
+    // Selection grows from 2 blocks to 4 blocks (+2 i32 words per row = +16 bytes across 2 rows).
+    assert_eq!(
+        sparse_scratch_bytes(&mixed, 2, &profile)?,
+        base_qsa + 2 * 2 * 4
+    );
+    Ok(())
+}
