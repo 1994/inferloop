@@ -119,6 +119,17 @@ pub struct AttentionGeometry {
     pub window: Option<NonZeroUsize>,
 }
 
+/// Projection geometry a scenario presents (`[rows, outputs, columns]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProjectionGeometry {
+    /// Input rows recorded per launch (batch or prompt width).
+    pub rows: usize,
+    /// Output channels (`N`).
+    pub outputs: usize,
+    /// Logical input columns (`K`).
+    pub columns: usize,
+}
+
 /// One point a family must be resolved for: the phase, numeric contract and geometry a step
 /// presents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +141,44 @@ pub struct CellScenario {
     /// KV cache encoding the step reads, if any.
     pub kv: Option<KvCacheEncoding>,
     pub attention: Option<AttentionGeometry>,
+    /// Projection shape the step launches, if any.
+    pub projection: Option<ProjectionGeometry>,
+}
+
+impl CellScenario {
+    /// Construct a scenario without KV or shape constraints.
+    #[must_use]
+    pub const fn new(family: CellFamily, phase: Phase, profile: NumericProfile) -> Self {
+        Self {
+            family,
+            phase,
+            profile,
+            kv: None,
+            attention: None,
+            projection: None,
+        }
+    }
+
+    /// Attach the KV cache encoding read by this step.
+    #[must_use]
+    pub const fn with_kv(mut self, kv: KvCacheEncoding) -> Self {
+        self.kv = Some(kv);
+        self
+    }
+
+    /// Attach attention geometry to this scenario.
+    #[must_use]
+    pub const fn with_attention(mut self, attention: AttentionGeometry) -> Self {
+        self.attention = Some(attention);
+        self
+    }
+
+    /// Attach projection geometry to this scenario.
+    #[must_use]
+    pub const fn with_projection(mut self, projection: ProjectionGeometry) -> Self {
+        self.projection = Some(projection);
+        self
+    }
 }
 
 /// Why a cell cannot serve a device or scenario.
@@ -163,6 +212,8 @@ pub enum Rejection {
     },
     HeadDim(usize),
     Lanes(usize),
+    Outputs(usize),
+    Columns(usize),
     PageTokens(usize),
     SlidingWindow(usize),
 }
@@ -211,6 +262,8 @@ impl fmt::Display for Rejection {
             ),
             Self::HeadDim(dim) => write!(f, "head dim {dim} not instantiated"),
             Self::Lanes(lanes) => write!(f, "{lanes} rows per launch not supported"),
+            Self::Outputs(outputs) => write!(f, "{outputs} output channels not supported"),
+            Self::Columns(columns) => write!(f, "{columns} input columns not supported"),
             Self::PageTokens(tokens) => write!(f, "page size {tokens} not supported"),
             Self::SlidingWindow(window) => write!(f, "sliding window of {window} not supported"),
         }
@@ -278,6 +331,31 @@ impl CellGeometry {
                 .page_tokens
                 .is_none_or(|tokens| self.page_tokens.contains(tokens))
             && (shape.window.is_none() || self.sliding_window)
+    }
+
+    /// Appends the dimensions of projection `shape` this geometry does not accept.
+    pub(super) fn projection_rejections(
+        &self,
+        shape: &ProjectionGeometry,
+        rejections: &mut Vec<Rejection>,
+    ) {
+        if !self.lanes.contains(shape.rows) {
+            rejections.push(Rejection::Lanes(shape.rows));
+        }
+        if !self.outputs.contains(shape.outputs) {
+            rejections.push(Rejection::Outputs(shape.outputs));
+        }
+        if !self.columns.contains(shape.columns) {
+            rejections.push(Rejection::Columns(shape.columns));
+        }
+    }
+
+    /// Whether this geometry accepts projection `shape`.
+    #[must_use]
+    pub fn accepts_projection(&self, shape: &ProjectionGeometry) -> bool {
+        self.lanes.contains(shape.rows)
+            && self.outputs.contains(shape.outputs)
+            && self.columns.contains(shape.columns)
     }
 }
 
@@ -366,6 +444,10 @@ impl KernelCell {
         }
         if let Some(shape) = scenario.attention {
             self.geometry().rejections(&shape, &mut rejections);
+        }
+        if let Some(shape) = scenario.projection {
+            self.geometry()
+                .projection_rejections(&shape, &mut rejections);
         }
         rejections
     }

@@ -17,8 +17,8 @@ pub use cell::{
     KernelCell, KernelFramework, MetalCellRequirements, NumericProfile, Phase, Phases,
 };
 pub use evaluate::{
-    ArtifactSet, AttentionGeometry, CellScenario, CellTarget, CudaTarget, MetalTarget, Rejection,
-    TargetDevice,
+    ArtifactSet, AttentionGeometry, CellScenario, CellTarget, CudaTarget, MetalTarget,
+    ProjectionGeometry, Rejection, TargetDevice,
 };
 pub use provenance::{CellProvenance, CellSource};
 pub use scratch::{ScratchFormula, ScratchPlan, ScratchQuote, ScratchShape};

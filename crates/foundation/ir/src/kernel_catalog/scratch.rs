@@ -2,6 +2,7 @@
 //! admission prices what allocation creates from one formula.
 
 use super::cell::{CellId, KernelCell};
+use super::evaluate::ProjectionGeometry;
 use infer_core::{Error, Result};
 use std::collections::BTreeMap;
 
@@ -37,6 +38,9 @@ pub enum ScratchFormula {
         scalars: u64,
         element_bytes: u64,
     },
+    /// Split-K projection partials shared across projections of the same output width:
+    /// `splits * rows * outputs * element_bytes` bytes.
+    ProjectionSplitPartials { splits: u64, element_bytes: u64 },
 }
 
 /// The attention dimensions a scratch formula reads.
@@ -89,7 +93,7 @@ impl ScratchFormula {
     /// Fails when a size overflows.
     pub fn quote(self, shape: ScratchShape) -> Result<ScratchQuote> {
         match self {
-            Self::None => Ok(ScratchQuote::default()),
+            Self::None | Self::ProjectionSplitPartials { .. } => Ok(ScratchQuote::default()),
             Self::Staging {
                 element_bytes,
                 header_bytes,
@@ -126,6 +130,26 @@ impl ScratchFormula {
             }
         }
     }
+
+    /// The scratch one projection node at `shape` needs on its own, before any sharing.
+    ///
+    /// # Errors
+    /// Fails when a size overflows.
+    pub fn quote_projection(self, shape: ProjectionGeometry) -> Result<u64> {
+        match self {
+            Self::ProjectionSplitPartials {
+                splits,
+                element_bytes,
+            } => scaled(splits, shape.rows)?
+                .checked_mul(u64::try_from(shape.outputs).map_err(|_| overflow())?)
+                .and_then(|elements| elements.checked_mul(element_bytes))
+                .ok_or_else(overflow),
+            Self::None
+            | Self::Staging { .. }
+            | Self::StagingWithLse { .. }
+            | Self::Partials { .. } => Ok(0),
+        }
+    }
 }
 
 /// The scratch one program allocates for the cells its nodes run.
@@ -138,6 +162,7 @@ impl ScratchFormula {
 pub struct ScratchPlan {
     staging: BTreeMap<CellId, (u64, u64, u64, Widths)>,
     partials: BTreeMap<(CellId, usize, usize), u64>,
+    projection_partials: BTreeMap<(CellId, usize), u64>,
 }
 
 impl ScratchPlan {
@@ -147,7 +172,7 @@ impl ScratchPlan {
     /// Fails when a size overflows.
     pub fn add(&mut self, cell: &KernelCell, shape: ScratchShape) -> Result<()> {
         match cell.scratch() {
-            ScratchFormula::None => {}
+            ScratchFormula::None | ScratchFormula::ProjectionSplitPartials { .. } => {}
             ScratchFormula::Staging {
                 element_bytes,
                 header_bytes,
@@ -180,6 +205,22 @@ impl ScratchPlan {
         Ok(())
     }
 
+    /// Records that the program runs projection `cell` at `shape`, sharing split-K partials across
+    /// projections of the same output width.
+    ///
+    /// # Errors
+    /// Fails when a size overflows.
+    pub fn add_projection(&mut self, cell: &KernelCell, shape: ProjectionGeometry) -> Result<()> {
+        if let formula @ ScratchFormula::ProjectionSplitPartials { .. } = cell.scratch() {
+            let bytes = formula.quote_projection(shape)?;
+            self.projection_partials
+                .entry((cell.id(), shape.outputs))
+                .and_modify(|largest| *largest = (*largest).max(bytes))
+                .or_insert(bytes);
+        }
+        Ok(())
+    }
+
     /// The scratch the recorded dispatches allocate.
     ///
     /// # Errors
@@ -188,6 +229,7 @@ impl ScratchPlan {
         let partials = self
             .partials
             .values()
+            .chain(self.projection_partials.values())
             .try_fold(0_u64, |sum, &bytes| sum.checked_add(bytes))
             .ok_or_else(overflow)?;
         self.staging.values().try_fold(

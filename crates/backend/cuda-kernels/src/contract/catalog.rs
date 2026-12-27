@@ -5,9 +5,11 @@
 //! implementation (another library, a specialized artifact) is a new cell here, not a branch in
 //! the host.
 use super::attention::{
-    GROUPED_ROWS, MAX_GROUPED_PARTS, PARTIAL_SCALARS, SPLIT_MAX_PARTS, STACKED_LANE_ROWS,
+    GROUPED_ROWS, MAX_GROUPED_PARTS, MAX_STACKED_PARTS, PARTIAL_SCALARS, POOLED_TABLES,
+    SPLIT_MAX_PARTS, STACKED_LANE_ROWS, STACKED_MMA_HEAD_DIMS, STACKED_MMA_KV, STACKED_MMA_ROWS,
     STACKED_ROWS, VERIFY_LANES,
 };
+use super::kernels::LMHEAD_MAX_BATCH_ROWS;
 use super::target::{CUDA_11_8, CUDA_12_0, CUDA_12_4, CUDA_12_8};
 use super::target::{FATBIN_SM75, FATBIN_SM80, NATIVE_FP4, NATIVE_FP8, SM90A};
 use infer_core::Result;
@@ -54,6 +56,30 @@ pub const COMBINED_ATTENTION_ARTIFACT: &str = "vector-attention-combined";
 pub const KV_PAGE_TOKENS: usize = 32;
 /// Largest head dimension the canonical paged attention kernels accept.
 pub const CANONICAL_MAX_HEAD_DIM: usize = 512;
+/// Smallest head dimension accepted by the pooled verification attention kernel.
+pub const POOLED_VERIFY_MIN_HEAD_DIM: usize = 32;
+/// Column multiple loaded by the dense BF16 matrix-vector kernel.
+pub const DENSE_GEMV_COLUMNS: usize = 8;
+/// Minimum batch/prompt rows where dense BF16 MMA/narrow/skinny kernels activate.
+pub const DENSE_MMA_MIN_ROWS: usize = LMHEAD_MAX_BATCH_ROWS + 1;
+/// Maximum output channels accepted by the narrow BF16 prompt MMA kernel.
+pub const NARROW_DENSE_MAX_OUTPUTS: usize = 64;
+/// Maximum output channels accepted by the CUDA-core skinny BF16 projection kernel.
+pub const SKINNY_DENSE_MAX_OUTPUTS: usize = 8;
+/// Input column multiple loaded by the CUDA-core skinny BF16 projection kernel.
+pub const SKINNY_DENSE_COLUMNS: usize = 4;
+/// Input column alignment required for vectorized block-128 FP8 decode GEMV and `cublasLt` block FP8.
+pub const FP8_BLOCK_GEMV_ALIGN: usize = 128;
+/// Input column alignment required for vectorized per-channel FP8 decode GEMV.
+pub const FP8_CHANNEL_GEMV_ALIGN: usize = 16;
+/// Maximum rows served by the vectorized FP8 decode GEMV kernels (`m1`/`m8`).
+pub const FP8_GEMV_MAX_ROWS: usize = 8;
+/// Maximum rows served by the vectorized NVFP4 decode GEMV kernels (`m1`/`m4`/`m8`).
+pub const NVFP4_GEMV_MAX_ROWS: usize = 8;
+/// Prompt width required by the legacy unquantized-activation NVFP4 split-K kernel.
+pub const NVFP4_LEGACY_SPLIT_LANES: usize = 32;
+/// Split-K partition count of the legacy unquantized-activation NVFP4 prompt kernel.
+pub const NVFP4_LEGACY_SPLIT_K: usize = 4;
 /// Head dimensions the `FlashInfer` prefill fatbin instantiates.
 const FLASHINFER_HEAD_DIMS: &[usize] = &[64, 128, 256];
 /// Query rows of one `FlashInfer` prefill CTA tile; a launch covers whole tiles.
@@ -123,12 +149,30 @@ const FA3_STAGING: ScratchFormula = ScratchFormula::StagingWithLse {
 
 /// KV encodings the Hopper `sm_90a` FA3 FP8 prefill kernel consumes directly or via staging.
 const FA3_FP8_KV: &[KvCacheEncoding] = &[KvCacheEncoding::Fp8E4m3, KvCacheEncoding::NvFp4];
+/// Block-quantized paged KV encodings read by pooled verification attention.
+const POOLED_VERIFY_KV: &[KvCacheEncoding] = &[KvCacheEncoding::Fp8E4m3, KvCacheEncoding::NvFp4];
 
 /// F32 split-decode partials: one row per query head and partition, or the grouped layout of
 /// padded query rows per KV head and partition, whichever is larger.
 const DECODE_PARTIALS: ScratchFormula = ScratchFormula::Partials {
     query_head_rows: SPLIT_MAX_PARTS as u64,
     kv_head_rows: (MAX_GROUPED_PARTS * GROUPED_ROWS) as u64,
+    scalars: PARTIAL_SCALARS as u64,
+    element_bytes: size_of::<f32>() as u64,
+};
+
+/// F32 lane-batched decode partials: padded query rows per KV head and partition.
+const LANE_DECODE_PARTIALS: ScratchFormula = ScratchFormula::Partials {
+    query_head_rows: 0,
+    kv_head_rows: (MAX_GROUPED_PARTS * GROUPED_ROWS) as u64,
+    scalars: PARTIAL_SCALARS as u64,
+    element_bytes: size_of::<f32>() as u64,
+};
+
+/// F32 stacked tensor-core lane-batched partials: one row per query head and partition.
+const LANE_STACKED_PARTIALS: ScratchFormula = ScratchFormula::Partials {
+    query_head_rows: MAX_STACKED_PARTS as u64,
+    kv_head_rows: 0,
     scalars: PARTIAL_SCALARS as u64,
     element_bytes: size_of::<f32>() as u64,
 };
@@ -141,6 +185,20 @@ const VERIFY_PARTIALS: ScratchFormula = ScratchFormula::Partials {
     element_bytes: size_of::<f32>() as u64,
 };
 
+/// F32 pooled verification partials across one control batch of up to [`POOLED_TABLES`] slots.
+const POOLED_VERIFY_PARTIALS: ScratchFormula = ScratchFormula::Partials {
+    query_head_rows: 0,
+    kv_head_rows: (POOLED_TABLES * MAX_GROUPED_PARTS * STACKED_ROWS) as u64,
+    scalars: PARTIAL_SCALARS as u64,
+    element_bytes: size_of::<f32>() as u64,
+};
+
+/// F32 split-K partials of the legacy unquantized-activation NVFP4 prompt projection.
+const NVFP4_SPLIT_PARTIALS: ScratchFormula = ScratchFormula::ProjectionSplitPartials {
+    splits: NVFP4_LEGACY_SPLIT_K as u64,
+    element_bytes: size_of::<f32>() as u64,
+};
+
 const fn cuda(requirements: CudaCellRequirements) -> CellRequirements {
     CellRequirements::Cuda(requirements)
 }
@@ -150,8 +208,8 @@ const DECODE: Phases = Phases::of(&[Phase::Decode]);
 const VERIFY: Phases = Phases::of(&[Phase::Verify]);
 const DRAFT: Phases = Phases::of(&[Phase::Draft]);
 const ENCODE: Phases = Phases::of(&[Phase::Encoder]);
-/// Single-row steps: decode, and the prompt-logits row a prefill projects on its own.
-const SINGLE_ROW: Phases = Phases::of(&[Phase::Prefill, Phase::Decode]);
+/// Phases served by matrix projections (prompt prefill, pooled decode, and unaligned decode).
+const PREFILL_OR_DECODE: Phases = Phases::of(&[Phase::Prefill, Phase::Decode]);
 
 const BF16: &[NumericProfile] = &[NumericProfile::BF16];
 const FP16: &[NumericProfile] = &[NumericProfile::FP16];
@@ -161,6 +219,7 @@ const FP8_CHANNEL: &[NumericProfile] = &[NumericProfile::FP8_CHANNEL];
 const FP8_WEIGHTS: &[NumericProfile] =
     &[NumericProfile::FP8_BLOCK_128, NumericProfile::FP8_CHANNEL];
 const NVFP4: &[NumericProfile] = &[NumericProfile::NVFP4];
+const GROUPED_INT: &[NumericProfile] = &[NumericProfile::GROUPED_INT];
 const RGB8: &[NumericProfile] = &[NumericProfile::RGB8];
 /// The canonical paged attention reads every KV encoding into F32 arithmetic, so it serves
 /// both the BF16 and FP16 activation profiles.
@@ -191,6 +250,7 @@ const fn simt_geometry(lanes: &'static [usize]) -> CellGeometry {
         lanes: DimSet::OneOf(lanes),
         page_tokens: PAGED,
         sliding_window: true,
+        ..CellGeometry::ANY
     }
 }
 
@@ -204,7 +264,7 @@ pub const PROJECTION_BF16_CUBLAS: KernelCell = KernelCell::new(
     "cublas_dense",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8).calls(VendorLib::Cublas)),
 )
-.serves(PREFILL, BF16);
+.serves(PREFILL_OR_DECODE, BF16);
 
 pub const PROJECTION_BF16_MMA: KernelCell = KernelCell::new(
     CellId::new("projection.bf16.mma"),
@@ -213,7 +273,7 @@ pub const PROJECTION_BF16_MMA: KernelCell = KernelCell::new(
     "proj_dense_bf16_mma (bf16 wmma)",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
 )
-.serves(PREFILL, BF16);
+.serves(PREFILL_OR_DECODE, BF16);
 
 pub const PROJECTION_BF16_NARROW: KernelCell = KernelCell::new(
     CellId::new("projection.bf16.narrow"),
@@ -222,7 +282,12 @@ pub const PROJECTION_BF16_NARROW: KernelCell = KernelCell::new(
     "proj_dense_bf16_mma_narrow",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
 )
-.serves(PREFILL, BF16);
+.serves(PREFILL, BF16)
+.accepts(CellGeometry {
+    lanes: DimSet::AtLeast(DENSE_MMA_MIN_ROWS),
+    outputs: DimSet::UpTo(NARROW_DENSE_MAX_OUTPUTS),
+    ..CellGeometry::ANY
+});
 
 /// Dense BF16 projections with at most eight outputs over many rows, on CUDA cores.
 pub const PROJECTION_BF16_SKINNY: KernelCell = KernelCell::new(
@@ -232,10 +297,15 @@ pub const PROJECTION_BF16_SKINNY: KernelCell = KernelCell::new(
     "proj_dense_bf16_skinny",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
 )
-.serves(PREFILL, BF16);
+.serves(PREFILL, BF16)
+.accepts(CellGeometry {
+    lanes: DimSet::AtLeast(DENSE_MMA_MIN_ROWS),
+    outputs: DimSet::UpTo(SKINNY_DENSE_MAX_OUTPUTS),
+    columns: DimSet::MultipleOf(SKINNY_DENSE_COLUMNS),
+    ..CellGeometry::ANY
+});
 
-/// The dense matrix-vector kernel serves every single-row step: decode, and the prompt-logits row
-/// of a prefill.
+/// The dense matrix-vector kernel serves single-row decode and single-row prompt logits.
 pub const PROJECTION_BF16_GEMV: KernelCell = KernelCell::new(
     CellId::new("projection.bf16.gemv"),
     CellFamily::PROJECTION,
@@ -243,7 +313,12 @@ pub const PROJECTION_BF16_GEMV: KernelCell = KernelCell::new(
     "dense_gemv (mma.sync)",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
 )
-.serves(SINGLE_ROW, BF16);
+.serves(DECODE, BF16)
+.accepts(CellGeometry {
+    lanes: DimSet::OneOf(&[1]),
+    columns: DimSet::MultipleOf(DENSE_GEMV_COLUMNS),
+    ..CellGeometry::ANY
+});
 
 pub const PROJECTION_FP8_BLOCK_NATIVE: KernelCell = KernelCell::new(
     CellId::new("projection.fp8_block.native"),
@@ -252,7 +327,7 @@ pub const PROJECTION_FP8_BLOCK_NATIVE: KernelCell = KernelCell::new(
     "proj_gemm_fp8_mma (native m16n8k32)",
     cuda(CudaCellRequirements::portable(NATIVE_FP8, CUDA_12_4)),
 )
-.serves(PREFILL, FP8_BLOCK);
+.serves(PREFILL_OR_DECODE, FP8_BLOCK);
 
 pub const PROJECTION_FP8_BLOCK_WMMA: KernelCell = KernelCell::new(
     CellId::new("projection.fp8_block.wmma"),
@@ -261,7 +336,21 @@ pub const PROJECTION_FP8_BLOCK_WMMA: KernelCell = KernelCell::new(
     "proj_gemm_fp8_mma (bf16 wmma)",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
 )
-.serves(PREFILL, FP8_BLOCK);
+.serves(PREFILL_OR_DECODE, FP8_BLOCK);
+
+/// Self-verified `cublasLt` block-128 FP8 GEMM for compact scale layouts.
+pub const PROJECTION_FP8_BLOCK_CUBLASLT: KernelCell = KernelCell::new(
+    CellId::new("projection.fp8_block.cublaslt"),
+    CellFamily::PROJECTION,
+    KernelFramework::CublasLt,
+    "cublasLt_fp8_block",
+    cuda(CudaCellRequirements::portable(NATIVE_FP8, CUDA_12_4).calls(VendorLib::CublasLt)),
+)
+.serves(PREFILL_OR_DECODE, FP8_BLOCK)
+.accepts(CellGeometry {
+    columns: DimSet::MultipleOf(FP8_BLOCK_GEMV_ALIGN),
+    ..CellGeometry::ANY
+});
 
 pub const PROJECTION_FP8_CHANNEL_CUBLASLT: KernelCell = KernelCell::new(
     CellId::new("projection.fp8_channel.cublaslt"),
@@ -270,7 +359,7 @@ pub const PROJECTION_FP8_CHANNEL_CUBLASLT: KernelCell = KernelCell::new(
     "cublasLt_fp8",
     cuda(CudaCellRequirements::portable(NATIVE_FP8, CUDA_12_0).calls(VendorLib::CublasLt)),
 )
-.serves(PREFILL, FP8_CHANNEL);
+.serves(PREFILL_OR_DECODE, FP8_CHANNEL);
 
 pub const PROJECTION_FP8_CHANNEL_MMA: KernelCell = KernelCell::new(
     CellId::new("projection.fp8_channel.mma"),
@@ -279,7 +368,7 @@ pub const PROJECTION_FP8_CHANNEL_MMA: KernelCell = KernelCell::new(
     "proj_gemm_fp8_mma fallback",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
 )
-.serves(PREFILL, FP8_CHANNEL);
+.serves(PREFILL_OR_DECODE, FP8_CHANNEL);
 
 pub const PROJECTION_FP8_GEMV_NATIVE: KernelCell = KernelCell::new(
     CellId::new("projection.fp8.gemv_native"),
@@ -288,7 +377,12 @@ pub const PROJECTION_FP8_GEMV_NATIVE: KernelCell = KernelCell::new(
     "proj_gemv_fp8 (uint4 + hw cvt)",
     cuda(CudaCellRequirements::portable(NATIVE_FP8, CUDA_12_4)),
 )
-.serves(DECODE, FP8_WEIGHTS);
+.serves(DECODE, FP8_WEIGHTS)
+.accepts(CellGeometry {
+    lanes: DimSet::UpTo(FP8_GEMV_MAX_ROWS),
+    columns: DimSet::MultipleOf(FP8_CHANNEL_GEMV_ALIGN),
+    ..CellGeometry::ANY
+});
 
 pub const PROJECTION_FP8_GEMV_SOFTWARE: KernelCell = KernelCell::new(
     CellId::new("projection.fp8.gemv_software"),
@@ -297,7 +391,12 @@ pub const PROJECTION_FP8_GEMV_SOFTWARE: KernelCell = KernelCell::new(
     "proj_gemv_fp8 (sw cvt)",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
 )
-.serves(DECODE, FP8_WEIGHTS);
+.serves(DECODE, FP8_WEIGHTS)
+.accepts(CellGeometry {
+    lanes: DimSet::UpTo(FP8_GEMV_MAX_ROWS),
+    columns: DimSet::MultipleOf(FP8_CHANNEL_GEMV_ALIGN),
+    ..CellGeometry::ANY
+});
 
 pub const PROJECTION_NVFP4_CUBLASLT: KernelCell = KernelCell::new(
     CellId::new("projection.nvfp4.cublaslt"),
@@ -306,7 +405,7 @@ pub const PROJECTION_NVFP4_CUBLASLT: KernelCell = KernelCell::new(
     "cublasLt_fp4",
     cuda(CudaCellRequirements::portable(NATIVE_FP4, CUDA_12_8).calls(VendorLib::CublasLt)),
 )
-.serves(PREFILL, NVFP4);
+.serves(PREFILL_OR_DECODE, NVFP4);
 
 pub const PROJECTION_NVFP4_MMA: KernelCell = KernelCell::new(
     CellId::new("projection.nvfp4.mma"),
@@ -315,7 +414,22 @@ pub const PROJECTION_NVFP4_MMA: KernelCell = KernelCell::new(
     "proj_gemm_fp4_mma_m{16,32,64} (block_scale on sm_120a/121a) / decoded_bf16",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
 )
-.serves(PREFILL, NVFP4);
+.serves(PREFILL_OR_DECODE, NVFP4);
+
+/// Legacy unquantized-activation split-K NVFP4 prompt projection at width 32.
+pub const PROJECTION_NVFP4_LEGACY_SPLIT: KernelCell = KernelCell::new(
+    CellId::new("projection.nvfp4.legacy_split"),
+    CellFamily::PROJECTION,
+    KernelFramework::Aot,
+    "prompt_fp4_split (legacy split-K)",
+    cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
+)
+.serves(PREFILL, NVFP4)
+.accepts(CellGeometry {
+    lanes: DimSet::OneOf(&[NVFP4_LEGACY_SPLIT_LANES]),
+    ..CellGeometry::ANY
+})
+.allocates(NVFP4_SPLIT_PARTIALS);
 
 pub const PROJECTION_NVFP4_GEMV: KernelCell = KernelCell::new(
     CellId::new("projection.nvfp4.gemv"),
@@ -324,7 +438,35 @@ pub const PROJECTION_NVFP4_GEMV: KernelCell = KernelCell::new(
     "proj_gemv_fp4_m{1,4,8} (uint4 + half2/cvt)",
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
 )
-.serves(DECODE, NVFP4);
+.serves(DECODE, NVFP4)
+.accepts(CellGeometry {
+    lanes: DimSet::UpTo(NVFP4_GEMV_MAX_ROWS),
+    ..CellGeometry::ANY
+});
+
+/// Single-row matrix-vector projection for GGML grouped-integer weights.
+pub const PROJECTION_GROUPED_INT_GEMV: KernelCell = KernelCell::new(
+    CellId::new("projection.grouped_int.gemv"),
+    CellFamily::PROJECTION,
+    KernelFramework::Aot,
+    "grouped_int_gemv",
+    cuda(CudaCellRequirements::portable(FATBIN_SM75, CUDA_11_8)),
+)
+.serves(DECODE, GROUPED_INT)
+.accepts(CellGeometry {
+    lanes: DimSet::OneOf(&[1]),
+    ..CellGeometry::ANY
+});
+
+/// Multi-row batched projection for GGML grouped-integer weights.
+pub const PROJECTION_GROUPED_INT_ROWS: KernelCell = KernelCell::new(
+    CellId::new("projection.grouped_int.rows"),
+    CellFamily::PROJECTION,
+    KernelFramework::Aot,
+    "proj_grouped_int (batched rows)",
+    cuda(CudaCellRequirements::portable(FATBIN_SM75, CUDA_11_8)),
+)
+.serves(PREFILL_OR_DECODE, GROUPED_INT);
 
 const FA3_BF16_GEOMETRY: CellGeometry = CellGeometry {
     head_dims: DimSet::OneOf(FA3_BF16_HEAD_DIMS),
@@ -488,6 +630,56 @@ pub const ATTENTION_DECODE_SPLIT_KV: KernelCell = KernelCell::new(
 .accepts(CANONICAL_GEOMETRY)
 .allocates(DECODE_PARTIALS);
 
+/// Single-block paged decode without split partials, for short windows or single-partition shapes.
+pub const ATTENTION_DECODE_SINGLE_BLOCK: KernelCell = KernelCell::new(
+    CellId::new("attention.decode.single_block"),
+    CellFamily::ATTENTION,
+    KernelFramework::Aot,
+    "single-block paged decode",
+    cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
+)
+.serves(DECODE, CANONICAL_PROFILES)
+.reads_kv(DENSE_PAGED_KV)
+.accepts(CellGeometry {
+    lanes: DimSet::OneOf(&[1]),
+    ..CANONICAL_GEOMETRY
+});
+
+/// Lane-batched split-KV decode across a pool's slots in one launch.
+pub const ATTENTION_DECODE_LANES: KernelCell = KernelCell::new(
+    CellId::new("attention.decode.lanes"),
+    CellFamily::ATTENTION,
+    KernelFramework::Aot,
+    "lane-batched split-KV decode + merge",
+    cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
+)
+.serves(DECODE, CANONICAL_PROFILES)
+.reads_kv(DENSE_PAGED_KV)
+.accepts(CellGeometry {
+    query_group: DimSet::UpTo(GROUPED_ROWS),
+    ..CANONICAL_GEOMETRY
+})
+.allocates(LANE_DECODE_PARTIALS);
+
+/// Stacked tensor-core lane-batched split-KV decode sharing each sequence's KV pages across its
+/// query group and candidate lanes.
+pub const ATTENTION_DECODE_LANES_STACKED: KernelCell = KernelCell::new(
+    CellId::new("attention.decode.lanes_stacked"),
+    CellFamily::ATTENTION,
+    KernelFramework::Aot,
+    "stacked tensor-core lane-batched decode + merge",
+    cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
+)
+.serves(DECODE, CANONICAL_PROFILES)
+.reads_kv(&STACKED_MMA_KV)
+.accepts(CellGeometry {
+    head_dims: DimSet::OneOf(&STACKED_MMA_HEAD_DIMS),
+    query_group: DimSet::UpTo(STACKED_MMA_ROWS),
+    page_tokens: PAGED,
+    ..CellGeometry::ANY
+})
+.allocates(LANE_STACKED_PARTIALS);
+
 /// Grouped verification of the fixed verify lane count.
 ///
 /// Each lane writes its split partials into its own rows of one stacked scratch, so a lane's
@@ -507,6 +699,29 @@ pub const ATTENTION_VERIFY_GROUPED: KernelCell = KernelCell::new(
     ..CANONICAL_GEOMETRY
 })
 .allocates(VERIFY_PARTIALS);
+
+/// Pooled multi-slot verification over block-quantized paged KV caches (batches of up to four
+/// slots × [`VERIFY_LANES`] candidate rows).
+pub const ATTENTION_VERIFY_POOLED: KernelCell = KernelCell::new(
+    CellId::new("attention.verify.pooled"),
+    CellFamily::ATTENTION,
+    KernelFramework::Aot,
+    "pooled split-KV verify + merge",
+    cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
+)
+.serves(VERIFY, CANONICAL_PROFILES)
+.reads_kv(POOLED_VERIFY_KV)
+.accepts(CellGeometry {
+    head_dims: DimSet::Range {
+        min: POOLED_VERIFY_MIN_HEAD_DIM,
+        max: CANONICAL_MAX_HEAD_DIM,
+    },
+    lanes: DimSet::MultipleOf(VERIFY_LANES),
+    query_group: DimSet::UpTo(STACKED_LANE_ROWS),
+    page_tokens: PAGED,
+    ..CellGeometry::ANY
+})
+.allocates(POOLED_VERIFY_PARTIALS);
 
 /// The geometry a grouped verification step presents for heads of this shape, which decides
 /// whether verification partials are allocated and priced.
@@ -621,21 +836,29 @@ pub const IMAGE_PREPROCESS_FATBIN: KernelCell = KernelCell::new(
 .serves(ENCODE, RGB8);
 
 /// Every CUDA cell in baseline preference order.
+///
+/// Within each projection profile, decode-only GEMV cells precede matrix cells so decode resolves
+/// to GEMV first while multi-row or unaligned decode steps fall through cleanly to matrix cells
+/// without changing prefill baseline order.
 pub static CELLS: &[&KernelCell] = &[
+    &PROJECTION_BF16_GEMV,
     &PROJECTION_BF16_CUBLAS,
     &PROJECTION_BF16_MMA,
     &PROJECTION_BF16_NARROW,
     &PROJECTION_BF16_SKINNY,
-    &PROJECTION_BF16_GEMV,
-    &PROJECTION_FP8_BLOCK_NATIVE,
-    &PROJECTION_FP8_BLOCK_WMMA,
-    &PROJECTION_FP8_CHANNEL_CUBLASLT,
-    &PROJECTION_FP8_CHANNEL_MMA,
     &PROJECTION_FP8_GEMV_NATIVE,
     &PROJECTION_FP8_GEMV_SOFTWARE,
+    &PROJECTION_FP8_BLOCK_NATIVE,
+    &PROJECTION_FP8_BLOCK_WMMA,
+    &PROJECTION_FP8_BLOCK_CUBLASLT,
+    &PROJECTION_FP8_CHANNEL_CUBLASLT,
+    &PROJECTION_FP8_CHANNEL_MMA,
+    &PROJECTION_NVFP4_GEMV,
     &PROJECTION_NVFP4_CUBLASLT,
     &PROJECTION_NVFP4_MMA,
-    &PROJECTION_NVFP4_GEMV,
+    &PROJECTION_NVFP4_LEGACY_SPLIT,
+    &PROJECTION_GROUPED_INT_GEMV,
+    &PROJECTION_GROUPED_INT_ROWS,
     &ATTENTION_PREFILL_FA3_BF16,
     &ATTENTION_PREFILL_FA3_FP8,
     &ATTENTION_PREFILL_CUTLASS_FMHA_SM90A,
@@ -647,7 +870,11 @@ pub static CELLS: &[&KernelCell] = &[
     &ATTENTION_PREFILL_RUST_SIMT,
     &ATTENTION_PREFILL_CANONICAL,
     &ATTENTION_DECODE_SPLIT_KV,
+    &ATTENTION_DECODE_SINGLE_BLOCK,
+    &ATTENTION_DECODE_LANES,
+    &ATTENTION_DECODE_LANES_STACKED,
     &ATTENTION_VERIFY_GROUPED,
+    &ATTENTION_VERIFY_POOLED,
     &SPARSE_ATTENTION_FLASHINFER_QSA,
     &SPARSE_ATTENTION_PAGED,
     &DRAFT_FUSION_BATCHED,

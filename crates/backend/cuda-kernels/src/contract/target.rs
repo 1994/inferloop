@@ -8,9 +8,9 @@ use super::catalog::{
     ENCODER_ATTENTION_NATIVE, ENCODER_OPS, IMAGE_PREPROCESS_FATBIN, PROJECTION_BF16_CUBLAS,
     PROJECTION_BF16_GEMV, PROJECTION_BF16_MMA, PROJECTION_BF16_NARROW, PROJECTION_FP8_BLOCK_NATIVE,
     PROJECTION_FP8_BLOCK_WMMA, PROJECTION_FP8_CHANNEL_CUBLASLT, PROJECTION_FP8_CHANNEL_MMA,
-    PROJECTION_FP8_GEMV_NATIVE, PROJECTION_FP8_GEMV_SOFTWARE, PROJECTION_NVFP4_CUBLASLT,
-    PROJECTION_NVFP4_GEMV, PROJECTION_NVFP4_MMA, SPARSE_ATTENTION_FLASHINFER_QSA,
-    SPARSE_ATTENTION_PAGED,
+    PROJECTION_FP8_GEMV_NATIVE, PROJECTION_FP8_GEMV_SOFTWARE, PROJECTION_GROUPED_INT_GEMV,
+    PROJECTION_GROUPED_INT_ROWS, PROJECTION_NVFP4_CUBLASLT, PROJECTION_NVFP4_GEMV,
+    PROJECTION_NVFP4_MMA, SPARSE_ATTENTION_FLASHINFER_QSA, SPARSE_ATTENTION_PAGED,
 };
 use infer_core::{Error, Result};
 use infer_ir::kernel_catalog::{
@@ -218,6 +218,16 @@ pub const COMPATIBILITY: &[CompatibilityRow] = &[
         family: "nvfp4_gemv",
         recipe: "nvfp4",
         cells: &[&PROJECTION_NVFP4_GEMV],
+    },
+    CompatibilityRow::Cells {
+        family: "grouped_int_gemm",
+        recipe: "grouped-int",
+        cells: &[&PROJECTION_GROUPED_INT_ROWS],
+    },
+    CompatibilityRow::Cells {
+        family: "grouped_int_gemv",
+        recipe: "grouped-int",
+        cells: &[&PROJECTION_GROUPED_INT_GEMV],
     },
     CompatibilityRow::Cells {
         family: "flashinfer_prefill",

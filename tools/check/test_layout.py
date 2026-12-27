@@ -204,6 +204,10 @@ class HostBoundaryTests(unittest.TestCase):
             ('const F: CellFamily = CellFamily::new("f");', "families only"),
             ("use infer_ir::kernel_catalog::KernelFramework;", "not on a cell's framework"),
             ("const S: ScratchFormula = ScratchFormula::Staging { a: 1 };", "cell scratch only"),
+            (
+                "const P: ScratchFormula = ScratchFormula::ProjectionSplitPartials { splits: 2 };",
+                "cell scratch only",
+            ),
         ):
             (host / "bad.rs").write_text(code)
             with self.assertRaisesRegex(SystemExit, advice):
@@ -497,6 +501,21 @@ class BackflowRatchetTests(unittest.TestCase):
                 "pub const FUSED_RUN_ORDER: &[usize] = &[];\n"
                 "fn run() { for _ in FUSED_RUN_ORDER {} }\n",
                 "uses FUSED_RUN_ORDER outside its declaration",
+            ),
+            (
+                "resident/planning/dispatch_audit.rs",
+                "let _ = catalog.provenance(candidates, &scenario, target);\n",
+                "catalog.provenance",
+            ),
+            (
+                "resident/planning/dispatch_audit.rs",
+                "use crate::resident::projection_lowering::candidates;\n",
+                "projection_lowering::candidates",
+            ),
+            (
+                "resident/planning/dispatch_audit.rs",
+                "use crate::resident::attention_lowering::prefill_candidates;\n",
+                "attention_lowering::candidates",
             ),
         ):
             root = self.tree({**allowed, f"{CUDA_HOST}/{relative}": text})

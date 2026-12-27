@@ -17,11 +17,15 @@ use crate::resident::weights::format::Format;
 use crate::tuning::attention::Choice as AttentionChoice;
 use infer_core::{Error, ModelId, OpId, Result, TensorId};
 use infer_cuda_kernels::contract::catalog::{
-    ATTENTION_DECODE_SPLIT_KV, ATTENTION_PREFILL_CANONICAL, ATTENTION_PREFILL_FLASHINFER_BF16,
-    PROJECTION_BF16_CUBLAS, PROJECTION_BF16_GEMV, SPARSE_ATTENTION_FLASHINFER_QSA,
-    SPARSE_ATTENTION_PAGED, catalog,
+    ATTENTION_DECODE_SINGLE_BLOCK, ATTENTION_DECODE_SPLIT_KV, ATTENTION_PREFILL_CANONICAL,
+    ATTENTION_PREFILL_FA3_FP8, ATTENTION_PREFILL_FLASHINFER_BF16,
+    ATTENTION_PREFILL_VECTOR_COMBINED, PROJECTION_BF16_CUBLAS, PROJECTION_BF16_GEMV,
+    PROJECTION_BF16_NARROW, PROJECTION_FP8_BLOCK_CUBLASLT, PROJECTION_FP8_BLOCK_NATIVE,
+    PROJECTION_FP8_CHANNEL_CUBLASLT, PROJECTION_FP8_GEMV_NATIVE, PROJECTION_GROUPED_INT_GEMV,
+    PROJECTION_GROUPED_INT_ROWS, PROJECTION_NVFP4_GEMV, PROJECTION_NVFP4_MMA,
+    SPARSE_ATTENTION_FLASHINFER_QSA, SPARSE_ATTENTION_PAGED, catalog,
 };
-use infer_ir::kernel_catalog::CellTarget;
+use infer_ir::kernel_catalog::{CellSource, CellTarget};
 use infer_ir::{
     ComputeCapability, DType, DataflowGraph, GroupedIntFormat, KernelDispatchEntry,
     KvCacheEncoding, RouteScoring, SparseAttention, StateKind, TensorNode, TensorOp, TensorSpec,
@@ -110,11 +114,15 @@ fn base_model() -> ModelFacts {
         rope_frequencies: BTreeSet::new(),
         kv_scales: BTreeMap::new(),
         activation_dtype: ActivationDtype::F32,
+        attention_profile: AttentionProfile::Bf16,
         bf16_attention_profile: true,
+        kv_encoding: KvCacheEncoding::F32,
         has_fusion: false,
         fusion_shape: None,
         fusion_tiling: None,
         architecture: "sm_120a".to_owned(),
+        cell_target: Some(sm120_target()),
+        block_fp8_lt: false,
         kernels: KernelSupport::default(),
     }
 }
@@ -215,15 +223,24 @@ fn run_audit(
     model: &ModelFacts,
     (prefill_prep, decode_prep): (&PreparedFacts, &PreparedFacts),
     facts: AuditFacts,
+    width: usize,
     single_row_logits: bool,
     cells: Option<CellContext<'_>>,
 ) -> Result<Vec<KernelDispatchEntry>> {
-    let prefill = LoweredGraph::lower(
+    let mut audit_model = model.clone();
+    audit_model.attention_profile = facts.attention_profile;
+    audit_model.bf16_attention_profile = facts.attention_profile.is_bf16();
+    audit_model.kv_encoding = facts.kv_encoding;
+    audit_model.block_fp8_lt = facts.libraries.block_fp8_lt;
+    audit_model.cell_target = cells.map(|context| context.target.clone());
+    let catalog = cells.map(|context| context.catalog);
+    let target = cells.map(|context| context.target);
+    let prefill = LoweredGraph::lower_with_catalog(
         graph,
-        model,
+        &audit_model,
         prefill_prep,
         &LoweringMode::Prompt {
-            lanes: facts.width,
+            lanes: width,
             include_logits: true,
             profiled: false,
             single_row_logits,
@@ -232,20 +249,23 @@ fn run_audit(
             has_media_features: false,
             retained: None,
         },
+        catalog,
+        target,
     )?;
-    let decode = LoweredGraph::lower(
+    let decode = LoweredGraph::lower_with_catalog(
         graph,
-        model,
+        &audit_model,
         decode_prep,
         &LoweringMode::Flat { skip_logits: false },
+        catalog,
+        target,
     )?;
     Ok(summarize_lowered(
         "target",
         graph,
-        model,
+        &audit_model,
         facts,
         (&prefill, &decode),
-        cells,
     ))
 }
 
@@ -323,6 +343,92 @@ fn build_linear_suite() -> Result<(DataflowGraph, ModelFacts)> {
     Ok((graph, model))
 }
 
+fn assert_linear_cell_table(report: &[KernelDispatchEntry]) -> Result<()> {
+    let expected = [
+        (
+            "target:prefill",
+            "linear:prompt_dense_tile",
+            1,
+            PROJECTION_BF16_NARROW.id().as_str(),
+        ),
+        (
+            "target:prefill",
+            "linear:fp8_block_cublaslt",
+            1,
+            PROJECTION_FP8_BLOCK_CUBLASLT.id().as_str(),
+        ),
+        (
+            "target:prefill",
+            "linear:fp8_block_gemm",
+            1,
+            PROJECTION_FP8_BLOCK_NATIVE.id().as_str(),
+        ),
+        (
+            "target:prefill",
+            "linear:fp8_channel_lt_or_mma",
+            2,
+            PROJECTION_FP8_CHANNEL_CUBLASLT.id().as_str(),
+        ),
+        (
+            "target:prefill",
+            "linear:nvfp4_mma",
+            1,
+            PROJECTION_NVFP4_MMA.id().as_str(),
+        ),
+        (
+            "target:prefill",
+            "linear:grouped_int_rows",
+            1,
+            PROJECTION_GROUPED_INT_ROWS.id().as_str(),
+        ),
+        (
+            "target:decode",
+            "linear:fp8_block_gemv",
+            1,
+            PROJECTION_FP8_GEMV_NATIVE.id().as_str(),
+        ),
+        (
+            "target:decode",
+            "linear:fp8_block_gemm",
+            1,
+            PROJECTION_FP8_BLOCK_NATIVE.id().as_str(),
+        ),
+        (
+            "target:decode",
+            "linear:fp8_channel_gemv",
+            2,
+            PROJECTION_FP8_GEMV_NATIVE.id().as_str(),
+        ),
+        (
+            "target:decode",
+            "linear:fp8_channel_lt",
+            1,
+            PROJECTION_FP8_CHANNEL_CUBLASLT.id().as_str(),
+        ),
+        (
+            "target:decode",
+            "linear:nvfp4_gemv",
+            1,
+            PROJECTION_NVFP4_GEMV.id().as_str(),
+        ),
+    ];
+    for (phase, variant, expected_count, expected_cell) in expected {
+        let entry = find_entry(report, phase, "linear", variant)
+            .ok_or_else(|| Error::invariant(format!("missing {phase}/{variant}")))?;
+        assert_eq!(
+            (entry.count, entry.cell.as_deref()),
+            (expected_count, Some(expected_cell)),
+            "unexpected audit entry for {phase}/{variant}"
+        );
+        assert_ne!(
+            entry.source,
+            Some(CellSource::Ineligible),
+            "{phase}/{variant} must not report Ineligible"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn dispatch_audit_linear_prefill_and_decode_follow_lowered_graph() -> Result<()> {
     let (graph, model) = build_linear_suite()?;
@@ -337,9 +443,16 @@ fn dispatch_audit_linear_prefill_and_decode_follow_lowered_graph() -> Result<()>
         attention_profile: AttentionProfile::Bf16,
         kv_encoding: KvCacheEncoding::F32,
         libraries: all_libs(),
-        width: PREFILL_WIDTH,
     };
-    let report = run_audit(&graph, &model, (&prep, &prep), facts, true, ctx)?;
+    let report = run_audit(
+        &graph,
+        &model,
+        (&prep, &prep),
+        facts,
+        PREFILL_WIDTH,
+        true,
+        ctx,
+    )?;
 
     let cublas = find_entry(&report, "target:prefill", "linear", "linear:cublas_dense")
         .ok_or_else(|| Error::invariant("missing cublas_dense"))?;
@@ -357,26 +470,21 @@ fn dispatch_audit_linear_prefill_and_decode_follow_lowered_graph() -> Result<()>
         logits_gemv.cell.as_deref(),
         Some(PROJECTION_BF16_GEMV.id().as_str())
     );
+    assert_linear_cell_table(&report)?;
 
-    for (phase, variant, expected_count) in [
-        ("target:prefill", "linear:prompt_dense_tile", 1),
-        ("target:prefill", "linear:fp8_block_cublaslt", 1),
-        ("target:prefill", "linear:fp8_block_gemm", 1),
-        ("target:prefill", "linear:fp8_channel_lt_or_mma", 2),
-        ("target:prefill", "linear:nvfp4_mma", 1),
-        ("target:prefill", "linear:grouped_int_rows", 1),
-        ("target:decode", "linear:fp8_block_gemv", 1),
-        ("target:decode", "linear:fp8_block_gemm", 1),
-        ("target:decode", "linear:fp8_channel_gemv", 2),
-        ("target:decode", "linear:fp8_channel_lt", 1),
-        ("target:decode", "linear:nvfp4_gemv", 1),
-    ] {
-        assert_eq!(
-            find_entry(&report, phase, "linear", variant).map(|e| e.count),
-            Some(expected_count),
-            "unexpected count for {phase}/{variant}"
-        );
-    }
+    let gi_decode = report
+        .iter()
+        .find(|e| {
+            e.graph == "target:decode"
+                && e.op == "linear"
+                && e.format == "q4_k"
+                && e.variant == "linear:dense_gemv"
+        })
+        .ok_or_else(|| Error::invariant("missing q4_k decode gemv"))?;
+    assert_eq!(
+        gi_decode.cell.as_deref(),
+        Some(PROJECTION_GROUPED_INT_GEMV.id().as_str())
+    );
     let fp8_unq = find_entry(
         &report,
         "target:prefill",
@@ -417,9 +525,16 @@ fn dispatch_audit_linear_reports_vendor_library_fallbacks() -> Result<()> {
             cublaslt: false,
             block_fp8_lt: false,
         },
-        width: PREFILL_WIDTH,
     };
-    let report = run_audit(&graph, &model, (&prep, &prep), no_libs, true, None)?;
+    let report = run_audit(
+        &graph,
+        &model,
+        (&prep, &prep),
+        no_libs,
+        PREFILL_WIDTH,
+        true,
+        None,
+    )?;
     let dense_fb = find_entry(
         &report,
         "target:prefill",
@@ -653,13 +768,13 @@ fn dispatch_audit_attention_reads_lowered_prefill_decode_and_sparse_plans() -> R
         attention_profile: AttentionProfile::Bf16,
         kv_encoding: KvCacheEncoding::F32,
         libraries: all_libs(),
-        width: PREFILL_WIDTH,
     };
     let report = run_audit(
         &graph,
         &model,
         (&prefill_prep, &decode_prep),
         facts,
+        PREFILL_WIDTH,
         false,
         ctx,
     )?;
@@ -710,16 +825,19 @@ fn dispatch_audit_attention_reads_lowered_prefill_decode_and_sparse_plans() -> R
         split_dec.cell.as_deref(),
         Some(ATTENTION_DECODE_SPLIT_KV.id().as_str())
     );
+    let single_dec = find_entry(
+        &report,
+        "target:decode",
+        "attention",
+        "attn:single_pass_decode",
+    )
+    .ok_or_else(|| Error::invariant("missing single_pass_decode"))?;
+    assert_eq!(single_dec.count, 1);
     assert_eq!(
-        find_entry(
-            &report,
-            "target:decode",
-            "attention",
-            "attn:single_pass_decode"
-        )
-        .map(|e| e.count),
-        Some(1)
+        single_dec.cell.as_deref(),
+        Some(ATTENTION_DECODE_SINGLE_BLOCK.id().as_str())
     );
+    assert_eq!(single_dec.source, Some(CellSource::Selected));
     assert_eq!(
         find_entry(&report, "target:decode", "attention", "attn:sparse_qsa").map(|e| e.count),
         Some(1)
@@ -743,7 +861,6 @@ fn dispatch_audit_attention_profiles_and_paged_kv_provenance() -> Result<()> {
         attention_profile: AttentionProfile::Bf16,
         kv_encoding: KvCacheEncoding::F32,
         libraries: all_libs(),
-        width: PREFILL_WIDTH,
     };
     let get = |report: &[KernelDispatchEntry], variant: &str| {
         find_entry(report, "target:prefill", "attention", variant)
@@ -761,6 +878,7 @@ fn dispatch_audit_attention_profiles_and_paged_kv_provenance() -> Result<()> {
         &model,
         (&prefill_prep, &decode_prep),
         fp16_facts,
+        PREFILL_WIDTH,
         false,
         ctx,
     )?;
@@ -781,13 +899,17 @@ fn dispatch_audit_attention_profiles_and_paged_kv_provenance() -> Result<()> {
         &fp8_model,
         (&prefill_prep, &decode_prep),
         fp8_facts,
+        PREFILL_WIDTH,
         false,
         ctx,
     )?;
     let fi_fp8 = get(&fp8_report, "attn:flashinfer_bf16")?;
     assert_eq!(
         (fi_fp8.format.as_str(), fi_fp8.cell.as_deref()),
-        ("fp8-kv", None)
+        (
+            "fp8-kv",
+            Some(ATTENTION_PREFILL_FLASHINFER_BF16.id().as_str())
+        )
     );
     assert_eq!(
         get(&fp8_report, "attn:sparse_qsa")?.cell.as_deref(),
@@ -804,6 +926,7 @@ fn dispatch_audit_attention_profiles_and_paged_kv_provenance() -> Result<()> {
         &model,
         (&empty_prep, &decode_prep),
         canon_facts,
+        PREFILL_WIDTH,
         false,
         ctx,
     )?;
@@ -812,6 +935,139 @@ fn dispatch_audit_attention_profiles_and_paged_kv_provenance() -> Result<()> {
         (canon_all.count, canon_all.reason.as_deref()),
         (2, Some("canonical_attention_profile"))
     );
+    Ok(())
+}
+
+fn simt_attention_fixture_graph() -> Result<(DataflowGraph, TensorId, TensorId)> {
+    const Q: usize = 24;
+    const KV: usize = 4;
+    const D: usize = 256;
+    const W: usize = 256;
+    let [q, kv_in, tail, state, out] = [tid(1)?, tid(2)?, tid(3)?, tid(4)?, tid(5)?];
+    let mut graph = DataflowGraph {
+        input: Some(q),
+        hidden: Some(out),
+        tensors: vec![
+            act(q, vec![Q * D]),
+            act(kv_in, vec![KV * D]),
+            act(tail, vec![(Q - KV) * D]),
+            state_spec(state, vec![KV, W, D], 0, StateKind::AttentionKv),
+            act(out, vec![Q * D]),
+        ],
+        nodes: vec![
+            node(
+                oid(1)?,
+                0,
+                TensorOp::Split {
+                    widths: vec![KV * D, (Q - KV) * D],
+                    heads: 1,
+                },
+                vec![q],
+                vec![kv_in, tail],
+                Vec::new(),
+            ),
+            node(
+                oid(2)?,
+                0,
+                dense_attn_op(Q, KV, D, None),
+                vec![q, kv_in, kv_in],
+                vec![out],
+                vec![state],
+            ),
+        ],
+        ..DataflowGraph::default()
+    };
+    graph.plan_lifetimes()?;
+    Ok((graph, state, out))
+}
+
+#[test]
+fn dispatch_audit_attention_reports_tuned_fa3_and_simt_cells() -> Result<()> {
+    const SIMT_WIDTH: usize = 256;
+    let (graph, out_full, state_full, state_sparse) = attention_fixture_graph()?;
+    let mut fp8_model = base_model();
+    fp8_model.kv_scales.insert(state_full, [1.0, 1.0]);
+    fp8_model.kv_scales.insert(state_sparse, [1.0, 1.0]);
+    let cat = catalog()?;
+    let hopper_target = CellTarget::cuda_architecture(ComputeCapability::new(9, 0));
+    let hopper_ctx = Some(CellContext {
+        catalog: &cat,
+        target: &hopper_target,
+    });
+    let decode_prep = PreparedFacts::for_audit_decode(&graph, 128);
+    let fp8_facts = AuditFacts {
+        attention_profile: AttentionProfile::Bf16,
+        kv_encoding: KvCacheEncoding::Fp8E4m3,
+        libraries: all_libs(),
+    };
+
+    let mut fa3_prep = PreparedFacts::default();
+    fa3_prep.prefill_attention.insert(
+        (out_full, PREFILL_WIDTH),
+        PrefillAttentionPrepared {
+            selected: Some(AttentionChoice::Mma {
+                variant: Variant::FlashInferFa3,
+            }),
+            quantized: true,
+            fits_f32: true,
+            fits_bf16_mma: true,
+        },
+    );
+    let fa3_report = run_audit(
+        &graph,
+        &fp8_model,
+        (&fa3_prep, &decode_prep),
+        fp8_facts,
+        PREFILL_WIDTH,
+        false,
+        hopper_ctx,
+    )?;
+    let fa3_entry = find_entry(
+        &fa3_report,
+        "target:prefill",
+        "attention",
+        "attn:flashinfer_bf16",
+    )
+    .ok_or_else(|| Error::invariant("missing tuned fa3 entry"))?;
+    assert_eq!(
+        fa3_entry.cell.as_deref(),
+        Some(ATTENTION_PREFILL_FA3_FP8.id().as_str())
+    );
+
+    let (simt_graph, state, out) = simt_attention_fixture_graph()?;
+    let mut simt_model = base_model();
+    simt_model.kv_scales.insert(state, [1.0, 1.0]);
+    let mut simt_prep = PreparedFacts::default();
+    simt_prep.prefill_attention.insert(
+        (out, SIMT_WIDTH),
+        PrefillAttentionPrepared {
+            selected: Some(AttentionChoice::VectorSharedKvCombined),
+            quantized: true,
+            fits_f32: true,
+            fits_bf16_mma: false,
+        },
+    );
+    let target = sm120_target();
+    let simt_report = run_audit(
+        &simt_graph,
+        &simt_model,
+        (&simt_prep, &PreparedFacts::default()),
+        fp8_facts,
+        SIMT_WIDTH,
+        false,
+        Some(CellContext {
+            catalog: &cat,
+            target: &target,
+        }),
+    )?;
+    let simt_entry = find_entry(&simt_report, "target:prefill", "attention", "attn:simt")
+        .ok_or_else(|| Error::invariant("missing tuned attn:simt entry"))?;
+    assert!(!simt_entry.fallback);
+    assert_eq!(
+        simt_entry.cell.as_deref(),
+        Some(ATTENTION_PREFILL_VECTOR_COMBINED.id().as_str())
+    );
+    assert_eq!(simt_entry.source, Some(CellSource::Selected));
     Ok(())
 }
 
@@ -1014,13 +1270,13 @@ fn dispatch_audit_delta_and_experts_read_lowered_graph_decisions() -> Result<()>
         attention_profile: AttentionProfile::Bf16,
         kv_encoding: KvCacheEncoding::F32,
         libraries: all_libs(),
-        width: PREFILL_WIDTH,
     };
     let report = run_audit(
         &graph,
         &model,
         (&chunked_prep, &empty_prep),
         facts,
+        PREFILL_WIDTH,
         false,
         None,
     )?;
@@ -1081,13 +1337,13 @@ fn dispatch_audit_delta_fallback_distinguishes_moe_and_dense_models() -> Result<
         attention_profile: AttentionProfile::Bf16,
         kv_encoding: KvCacheEncoding::F32,
         libraries: all_libs(),
-        width: PREFILL_WIDTH,
     };
     let disabled = run_audit(
         &graph,
         &moe_model,
         (&empty_prep, &empty_prep),
         facts,
+        PREFILL_WIDTH,
         false,
         None,
     )?;
@@ -1106,6 +1362,7 @@ fn dispatch_audit_delta_fallback_distinguishes_moe_and_dense_models() -> Result<
         &dense_model,
         (&empty_prep, &empty_prep),
         facts,
+        PREFILL_WIDTH,
         false,
         None,
     )?;
@@ -1182,6 +1439,11 @@ fn model_execution_profile_dispatch_audit_covers_every_audited_node() -> Result<
         assert_ne!(
             entry.variant, "linear:decode_fallback",
             "unexpected decode fallback: {entry:?}"
+        );
+        assert_ne!(
+            entry.source,
+            Some(CellSource::Ineligible),
+            "unexpected ineligible catalog cell: {entry:?}"
         );
     }
     Ok(())

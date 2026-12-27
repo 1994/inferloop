@@ -16,6 +16,18 @@ use crate::tuning::pool_dense::{self, Choice as PoolDense};
 use crate::tuning::projection_budget::ProjectionShape;
 use infer_core::Result;
 use infer_cuda_kernels::contract::RowsKernel;
+use infer_cuda_kernels::contract::catalog::{
+    DENSE_MMA_MIN_ROWS, FP8_BLOCK_GEMV_ALIGN, FP8_CHANNEL_GEMV_ALIGN, FP8_GEMV_MAX_ROWS,
+    NARROW_DENSE_MAX_OUTPUTS, NVFP4_GEMV_MAX_ROWS, NVFP4_LEGACY_SPLIT_LANES,
+    PROJECTION_BF16_CUBLAS, PROJECTION_BF16_GEMV, PROJECTION_BF16_MMA, PROJECTION_BF16_NARROW,
+    PROJECTION_BF16_SKINNY, PROJECTION_FP8_BLOCK_CUBLASLT, PROJECTION_FP8_BLOCK_NATIVE,
+    PROJECTION_FP8_BLOCK_WMMA, PROJECTION_FP8_CHANNEL_CUBLASLT, PROJECTION_FP8_CHANNEL_MMA,
+    PROJECTION_FP8_GEMV_NATIVE, PROJECTION_FP8_GEMV_SOFTWARE, PROJECTION_GROUPED_INT_GEMV,
+    PROJECTION_GROUPED_INT_ROWS, PROJECTION_NVFP4_CUBLASLT, PROJECTION_NVFP4_GEMV,
+    PROJECTION_NVFP4_LEGACY_SPLIT, PROJECTION_NVFP4_MMA, SKINNY_DENSE_COLUMNS,
+    SKINNY_DENSE_MAX_OUTPUTS,
+};
+use infer_ir::kernel_catalog::KernelCell;
 
 /// Rows of one verify tile: one row group of the fused GEMV. The kernel walks row groups
 /// on grid dim 0, so any row count works; a partial group is predicated out.
@@ -222,5 +234,143 @@ const fn rows_lowering(
             tile_columns: VERIFY_TILE_DEPTH,
             fp4_depths: [VERIFY_PACKED_DEPTH, VERIFY_SCALE_DEPTH],
         })
+    }
+}
+
+/// Pure lowering and shape facts selecting a projection's ordered catalog cell candidates.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent lowering policy booleans forwarded once during load-time cell resolution"
+)]
+#[derive(Clone, Copy, Debug)]
+pub(in crate::resident) struct ProjectionCellChoice {
+    pub format: Format,
+    pub lowering: Lowering,
+    pub shape: ProjectionShape,
+    pub narrow: bool,
+    pub vendor: bool,
+    pub block_fp8_lt: bool,
+    pub library_fp4: bool,
+    pub has_experts: bool,
+}
+
+/// Ordered catalog cell candidates for one lowered projection step.
+#[must_use]
+pub(in crate::resident) const fn candidates(
+    choice: ProjectionCellChoice,
+) -> &'static [&'static KernelCell] {
+    let [rows, outputs, columns] = choice.shape;
+    match choice.format {
+        Format::Dense => dense_candidates(choice, [rows, outputs, columns]),
+        Format::Fp8Block => fp8_block_candidates(choice, rows, columns),
+        Format::Fp8 => fp8_channel_candidates(choice, rows, columns),
+        Format::Fp4 => fp4_candidates(choice, rows),
+        Format::GroupedInt => {
+            if rows == 1 {
+                &[&PROJECTION_GROUPED_INT_GEMV, &PROJECTION_GROUPED_INT_ROWS]
+            } else {
+                &[&PROJECTION_GROUPED_INT_ROWS]
+            }
+        }
+    }
+}
+
+const fn dense_candidates(
+    choice: ProjectionCellChoice,
+    [rows, outputs, columns]: ProjectionShape,
+) -> &'static [&'static KernelCell] {
+    if choice.narrow {
+        return &[&PROJECTION_BF16_NARROW, &PROJECTION_BF16_MMA];
+    }
+    if choice.vendor {
+        return &[&PROJECTION_BF16_CUBLAS, &PROJECTION_BF16_MMA];
+    }
+    match choice.lowering {
+        Lowering::Matvec => &[&PROJECTION_BF16_GEMV, &PROJECTION_BF16_MMA],
+        Lowering::PromptDense
+            if !choice.has_experts
+                && rows >= DENSE_MMA_MIN_ROWS
+                && outputs <= SKINNY_DENSE_MAX_OUTPUTS
+                && columns.is_multiple_of(SKINNY_DENSE_COLUMNS) =>
+        {
+            &[&PROJECTION_BF16_SKINNY, &PROJECTION_BF16_MMA]
+        }
+        Lowering::PromptDense
+            if !choice.has_experts
+                && rows >= DENSE_MMA_MIN_ROWS
+                && outputs <= NARROW_DENSE_MAX_OUTPUTS =>
+        {
+            &[&PROJECTION_BF16_NARROW, &PROJECTION_BF16_MMA]
+        }
+        _ => &[&PROJECTION_BF16_MMA],
+    }
+}
+
+const fn fp8_block_candidates(
+    choice: ProjectionCellChoice,
+    rows: usize,
+    columns: usize,
+) -> &'static [&'static KernelCell] {
+    if rows == 1
+        && matches!(
+            choice.lowering,
+            Lowering::Quantized(Quantized::Fp8Token) | Lowering::Matvec
+        )
+        && columns.is_multiple_of(FP8_BLOCK_GEMV_ALIGN)
+    {
+        return &[&PROJECTION_FP8_GEMV_NATIVE, &PROJECTION_FP8_GEMV_SOFTWARE];
+    }
+    if choice.block_fp8_lt && rows > 1 {
+        &[
+            &PROJECTION_FP8_BLOCK_CUBLASLT,
+            &PROJECTION_FP8_BLOCK_NATIVE,
+            &PROJECTION_FP8_BLOCK_WMMA,
+        ]
+    } else {
+        &[&PROJECTION_FP8_BLOCK_NATIVE, &PROJECTION_FP8_BLOCK_WMMA]
+    }
+}
+
+const fn fp8_channel_candidates(
+    choice: ProjectionCellChoice,
+    rows: usize,
+    columns: usize,
+) -> &'static [&'static KernelCell] {
+    if rows <= FP8_GEMV_MAX_ROWS
+        && matches!(
+            choice.lowering,
+            Lowering::Quantized(Quantized::Fp8Token) | Lowering::Matvec | Lowering::Rows(_)
+        )
+        && columns.is_multiple_of(FP8_CHANNEL_GEMV_ALIGN)
+    {
+        return &[&PROJECTION_FP8_GEMV_NATIVE, &PROJECTION_FP8_GEMV_SOFTWARE];
+    }
+    if matches!(choice.lowering, Lowering::PromptFp8) {
+        &[&PROJECTION_FP8_CHANNEL_MMA]
+    } else {
+        &[
+            &PROJECTION_FP8_CHANNEL_CUBLASLT,
+            &PROJECTION_FP8_CHANNEL_MMA,
+        ]
+    }
+}
+
+const fn fp4_candidates(
+    choice: ProjectionCellChoice,
+    rows: usize,
+) -> &'static [&'static KernelCell] {
+    if matches!(choice.lowering, Lowering::PromptFp4) {
+        return if rows == NVFP4_LEGACY_SPLIT_LANES {
+            &[&PROJECTION_NVFP4_LEGACY_SPLIT]
+        } else {
+            &[]
+        };
+    }
+    if rows <= NVFP4_GEMV_MAX_ROWS {
+        &[&PROJECTION_NVFP4_GEMV, &PROJECTION_NVFP4_MMA]
+    } else if choice.library_fp4 {
+        &[&PROJECTION_NVFP4_CUBLASLT, &PROJECTION_NVFP4_MMA]
+    } else {
+        &[&PROJECTION_NVFP4_MMA]
     }
 }

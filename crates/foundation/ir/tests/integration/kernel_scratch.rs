@@ -2,7 +2,8 @@ use infer_core::Result;
 use infer_ir::ComputeCapability;
 use infer_ir::kernel_catalog::{
     CellFamily, CellId, CellRequirements, CudaCellRequirements, KernelCell, KernelFramework,
-    NumericProfile, Phase, Phases, ScratchFormula, ScratchPlan, ScratchQuote, ScratchShape,
+    NumericProfile, Phase, Phases, ProjectionGeometry, ScratchFormula, ScratchPlan, ScratchQuote,
+    ScratchShape,
 };
 
 const REQUIREMENTS: CellRequirements = CellRequirements::Cuda(CudaCellRequirements::portable(
@@ -163,5 +164,61 @@ fn partials_take_the_largest_node_of_a_geometry_in_any_order() -> Result<()> {
     };
     assert_eq!(quote(narrow, wide)?, expected);
     assert_eq!(quote(wide, narrow)?, expected);
+    Ok(())
+}
+
+#[test]
+fn projection_split_partials_share_by_output_width_and_reject_overflow() -> Result<()> {
+    const SPLIT_PROJ: KernelCell = KernelCell::new(
+        CellId::new("projection.split_probe"),
+        CellFamily::PROJECTION,
+        KernelFramework::Aot,
+        "split projection probe",
+        REQUIREMENTS,
+    )
+    .serves(Phases::of(&[Phase::Prefill]), &[NumericProfile::NVFP4])
+    .allocates(ScratchFormula::ProjectionSplitPartials {
+        splits: 4,
+        element_bytes: 4,
+    });
+
+    let mut plan = ScratchPlan::default();
+    let shape_a = ProjectionGeometry {
+        rows: 32,
+        outputs: 256,
+        columns: 1024,
+    };
+    let shape_b = ProjectionGeometry {
+        rows: 32,
+        outputs: 512,
+        columns: 1024,
+    };
+    plan.add_projection(&SPLIT_PROJ, shape_a)?;
+    // Second projection with the same output width shares the buffer.
+    plan.add_projection(&SPLIT_PROJ, shape_a)?;
+    plan.add_projection(&SPLIT_PROJ, shape_b)?;
+    // (4 * 32 * 256 * 4) + (4 * 32 * 512 * 4) = 131_072 + 262_144 = 393_216
+    assert_eq!(
+        plan.quote()?,
+        ScratchQuote {
+            fixed_bytes: 393_216,
+            per_token_bytes: 0,
+        }
+    );
+    assert_eq!(SPLIT_PROJ.scratch().quote_projection(shape_a)?, 131_072);
+    assert_eq!(
+        SPLIT_PROJ.scratch().quote(shape(8, 2, 128, 32))?,
+        ScratchQuote::default()
+    );
+    assert!(
+        SPLIT_PROJ
+            .scratch()
+            .quote_projection(ProjectionGeometry {
+                rows: usize::MAX,
+                outputs: 256,
+                columns: 64,
+            })
+            .is_err()
+    );
     Ok(())
 }

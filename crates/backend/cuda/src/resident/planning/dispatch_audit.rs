@@ -1,12 +1,11 @@
 //! Load-time summary of kernel dispatch choices and optional vendor library availability.
 //!
-//! Reads the pure [`LoweredGraph`] decisions computed for prefill ([`LoweringMode::Prompt`]) and
-//! decode ([`LoweringMode::Flat`]) instead of re-deriving kernel choices independently, then
-//! resolves catalog provenance for each reported bucket.
+//! Reads the pure [`LoweredGraph`] decisions and resolved catalog cells computed for prefill
+//! ([`LoweringMode::Prompt`]) and decode ([`LoweringMode::Flat`]) instead of re-deriving kernel
+//! choices or catalog provenance independently.
 use crate::AttentionProfile;
 use crate::constants::PREFILL_LANES;
-use crate::device::{cublaslt, vendor_fp8};
-use crate::resident::dense_attention::{AttentionKind, AttentionNode};
+use crate::device::{CudaDevice, cublaslt, vendor_fp8};
 use crate::resident::lowered::facts::{
     ExpertAuditStorage, ModelFacts, PreparedFacts, ProjectionFact,
 };
@@ -17,32 +16,16 @@ use crate::resident::lowered::{
 use crate::resident::readout::prompt_logits;
 use crate::resident::weights::ProgramWeights;
 use crate::resident::weights::format::Format;
-use infer_cuda_kernels::contract::catalog::{
-    ATTENTION_DECODE_SPLIT_KV, ATTENTION_PREFILL_CANONICAL, ATTENTION_PREFILL_FLASHINFER_BF16,
-    ATTENTION_PREFILL_FLASHINFER_F16, KV_PAGE_TOKENS, PROJECTION_BF16_CUBLAS, PROJECTION_BF16_GEMV,
-    SPARSE_ATTENTION_FLASHINFER_QSA, SPARSE_ATTENTION_PAGED,
-};
-use infer_ir::kernel_catalog::{
-    AttentionGeometry, CellFamily, CellScenario, CellSource, CellTarget, KernelCatalog, KernelCell,
-    NumericProfile, Phase,
-};
+use infer_cuda_kernels::contract::catalog::{FP8_BLOCK_GEMV_ALIGN, FP8_CHANNEL_GEMV_ALIGN};
+use infer_ir::kernel_catalog::{CellProvenance, CellSource, CellTarget, KernelCatalog};
 use infer_ir::{
     DataflowGraph, KernelDispatchEntry, KvCacheEncoding, TensorNode, TensorOp, VendorLibraryStatus,
 };
 use std::collections::BTreeMap;
-use std::num::NonZeroUsize;
+use std::fmt;
 
 /// Graph input slot holding the expert weight bank in `TensorOp::ExpertLinear`.
 const EXPERT_BANK_INPUT: usize = 2;
-/// Minimum block alignment for vectorized decode FP8 block GEMV.
-const DECODE_GEMV_FP8_BLOCK_ALIGN: usize = 128;
-/// Minimum column alignment for vectorized decode FP8 channel GEMV.
-const DECODE_GEMV_FP8_CHANNEL_ALIGN: usize = 16;
-
-/// Rows one decode step records per sequence.
-const DECODE_LANES: usize = 1;
-/// Column multiple the dense matrix-vector kernel loads; other widths run the dense rows kernel.
-const DENSE_GEMV_COLUMNS: usize = 8;
 
 /// Which optional vendor paths resolved on this host.
 #[derive(Debug, Clone, Copy)]
@@ -54,10 +37,22 @@ pub struct Libraries {
 }
 
 /// The device facts the lowering reads when it chooses between kernels.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct AuditDevice<'a> {
     pub architecture: &'a str,
     pub multiprocessors: usize,
+    /// Live CUDA device for reading cached/tuned attention choices without running new searches.
+    pub device: Option<&'a CudaDevice>,
+}
+
+impl fmt::Debug for AuditDevice<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuditDevice")
+            .field("architecture", &self.architecture)
+            .field("multiprocessors", &self.multiprocessors)
+            .field("has_device", &self.device.is_some())
+            .finish()
+    }
 }
 
 /// The catalog and device a dispatch's cells are resolved against.
@@ -73,19 +68,9 @@ pub(super) struct AuditFacts {
     pub attention_profile: AttentionProfile,
     pub kv_encoding: KvCacheEncoding,
     pub libraries: Libraries,
-    pub width: usize,
 }
 
-/// The cells a dispatch variant runs, which it chooses among by device facts alone, and the
-/// scenario the step presents. Variants whose cell a measurement chooses name none, so the
-/// audit never names a cell that may not run.
-#[derive(Debug, Clone, Copy)]
-struct Cells {
-    candidates: &'static [&'static KernelCell],
-    scenario: CellScenario,
-}
-
-/// One classified node of one step.
+/// One classified node of one step, carrying the catalog cell resolved by [`LoweredGraph`].
 #[derive(Debug, Clone)]
 struct OpAudit {
     op: &'static str,
@@ -93,7 +78,7 @@ struct OpAudit {
     variant: String,
     fallback: bool,
     reason: Option<&'static str>,
-    cells: Option<Cells>,
+    cell: Option<CellProvenance>,
 }
 
 impl OpAudit {
@@ -104,7 +89,7 @@ impl OpAudit {
             variant: variant.into(),
             fallback: false,
             reason: None,
-            cells: None,
+            cell: None,
         }
     }
 
@@ -114,8 +99,8 @@ impl OpAudit {
         self
     }
 
-    const fn runs(mut self, cells: Option<Cells>) -> Self {
-        self.cells = cells;
+    const fn with_cell(mut self, cell: Option<CellProvenance>) -> Self {
+        self.cell = cell;
         self
     }
 }
@@ -150,8 +135,8 @@ pub fn vendor_libraries() -> Vec<VendorLibraryStatus> {
     ]
 }
 
-/// Summarizes which kernel family each graph node resolves to under `weights`, and the catalog
-/// cell each bucket runs when `cells` is given.
+/// Summarizes which kernel family each graph node resolves to under `weights`, reading the
+/// catalog cell resolved by [`LoweredGraph`] when `cells` is given.
 pub fn summarize(
     (graph_name, device): (&str, AuditDevice<'_>),
     graph: &DataflowGraph,
@@ -160,12 +145,22 @@ pub fn summarize(
     cells: Option<CellContext<'_>>,
 ) -> Vec<KernelDispatchEntry> {
     let width = weights.widest_prompt_width().max(PREFILL_LANES);
-    let model = ModelFacts::from_weights_and_arch(weights, device.architecture);
-    let prefill_prepared =
-        PreparedFacts::for_audit_prompt(graph, weights, device.architecture, width);
+    let mut model = ModelFacts::from_weights_and_arch(weights, device.architecture);
+    model.block_fp8_lt = libraries.block_fp8_lt;
+    model.cell_target = cells.map(|context| context.target.clone());
+    let prefill_prepared = PreparedFacts::for_audit_prompt(
+        graph,
+        weights,
+        device.architecture,
+        width,
+        device.device,
+        cells.map(|context| context.target),
+    );
     let decode_prepared = PreparedFacts::for_audit_decode(graph, device.multiprocessors);
     let one_logits_row = prompt_logits::supported(graph, weights);
-    let Ok(prefill) = LoweredGraph::lower(
+    let catalog = cells.map(|context| context.catalog);
+    let target = cells.map(|context| context.target);
+    let Ok(prefill) = LoweredGraph::lower_with_catalog(
         graph,
         &model,
         &prefill_prepared,
@@ -179,14 +174,18 @@ pub fn summarize(
             has_media_features: false,
             retained: None,
         },
+        catalog,
+        target,
     ) else {
         return Vec::new();
     };
-    let Ok(decode) = LoweredGraph::lower(
+    let Ok(decode) = LoweredGraph::lower_with_catalog(
         graph,
         &model,
         &decode_prepared,
         &LoweringMode::Flat { skip_logits: false },
+        catalog,
+        target,
     ) else {
         return Vec::new();
     };
@@ -194,29 +193,27 @@ pub fn summarize(
         attention_profile: weights.attention_profile,
         kv_encoding: weights.kv_element.encoding(),
         libraries,
-        width,
     };
-    summarize_lowered(graph_name, graph, &model, facts, (&prefill, &decode), cells)
+    summarize_lowered(graph_name, graph, &model, facts, (&prefill, &decode))
 }
 
-/// Pure audit summary driven directly by lowered prefill and decode graphs.
+/// Pure audit summary driven directly by lowered prefill and decode graphs and their resolved cells.
 pub(super) fn summarize_lowered(
     graph_name: &str,
     graph: &DataflowGraph,
     model: &ModelFacts,
     facts: AuditFacts,
     (prefill, decode): (&LoweredGraph, &LoweredGraph),
-    cells: Option<CellContext<'_>>,
 ) -> Vec<KernelDispatchEntry> {
     let prefill_graph = format!("{graph_name}:prefill");
     let decode_graph = format!("{graph_name}:decode");
     let mut counts: BTreeMap<AuditKey, usize> = BTreeMap::new();
     for (index, node) in graph.nodes.iter().enumerate() {
         if let Some(audit) = audit_prefill_node((index, node), (graph, model), prefill, facts) {
-            *counts.entry(key(&prefill_graph, audit, cells)).or_default() += 1;
+            *counts.entry(key(&prefill_graph, audit)).or_default() += 1;
         }
         if let Some(audit) = audit_decode_node((index, node), (graph, model), decode, facts) {
-            *counts.entry(key(&decode_graph, audit, cells)).or_default() += 1;
+            *counts.entry(key(&decode_graph, audit)).or_default() += 1;
         }
     }
     counts
@@ -243,15 +240,18 @@ fn audit_prefill_node(
     facts: AuditFacts,
 ) -> Option<OpAudit> {
     let plan = lowered.node(index)?;
+    let cell = lowered.cell(index);
     if let Some(lowering) = lowered.linear_lowering(index, graph, model) {
         let &proj = node
             .inputs
             .get(1)
             .and_then(|id| model.projections.get(id))?;
-        return Some(audit_prefill_linear(proj, lowering, model, facts.libraries));
+        return Some(audit_prefill_linear(proj, lowering, model, facts.libraries).with_cell(cell));
     }
     match plan {
-        NodePlan::Attention(attn) => Some(audit_prefill_attention(node, attn, model, facts)),
+        NodePlan::Attention(attn) => {
+            Some(audit_prefill_attention(node, attn, model, facts).with_cell(cell))
+        }
         NodePlan::Recurrent(RecurrentPlan::DeltaChunked { .. }) => {
             Some(OpAudit::new("delta", "", "delta:chunked_wy"))
         }
@@ -273,19 +273,18 @@ fn audit_decode_node(
     facts: AuditFacts,
 ) -> Option<OpAudit> {
     let plan = lowered.node(index)?;
+    let cell = lowered.cell(index);
     if let Some(lowering) = lowered.linear_lowering(index, graph, model) {
         let &proj = node
             .inputs
             .get(1)
             .and_then(|id| model.projections.get(id))?;
-        return Some(audit_decode_linear(
-            proj,
-            lowering,
-            facts.libraries.cublaslt,
-        ));
+        return Some(audit_decode_linear(proj, lowering, facts.libraries.cublaslt).with_cell(cell));
     }
     match plan {
-        NodePlan::Attention(attn) => Some(audit_decode_attention(node, attn, model, facts)),
+        NodePlan::Attention(attn) => {
+            Some(audit_decode_attention(node, attn, model, facts).with_cell(cell))
+        }
         NodePlan::Recurrent(RecurrentPlan::DeltaStep) => {
             Some(OpAudit::new("delta", "", "delta:step"))
         }
@@ -297,18 +296,14 @@ fn audit_decode_node(
     }
 }
 
-/// The bucket `audit` counts toward in `graph`, with the cell it runs resolved against `cells`.
-fn key(graph: &str, audit: OpAudit, cells: Option<CellContext<'_>>) -> AuditKey {
-    let cell = cells.zip(audit.cells).and_then(|(context, run)| {
-        let provenance =
-            context
-                .catalog
-                .provenance(run.candidates, &run.scenario, context.target)?;
-        Some((
+/// The bucket `audit` counts toward in `graph`, using the cell already resolved by [`LoweredGraph`].
+fn key(graph: &str, audit: OpAudit) -> AuditKey {
+    let cell = audit.cell.map(|provenance| {
+        (
             provenance.cell.id().as_str(),
             provenance.cell.framework().label(),
             provenance.source,
-        ))
+        )
     });
     AuditKey {
         graph: graph.to_owned(),
@@ -321,136 +316,20 @@ fn key(graph: &str, audit: OpAudit, cells: Option<CellContext<'_>>) -> AuditKey 
     }
 }
 
-/// `candidates` serving the projection `fact` in `phase`.
-fn projection_cells(
-    fact: ProjectionFact,
-    phase: Phase,
-    candidates: &'static [&'static KernelCell],
-) -> Option<Cells> {
-    let profile = fact.numeric_profile()?;
-    Some(Cells {
-        candidates,
-        scenario: CellScenario {
-            family: CellFamily::PROJECTION,
-            phase,
-            profile,
-            kv: None,
-            attention: None,
-        },
-    })
-}
-
-/// The KV encoding the attention state of `node` stores.
-fn kv_encoding(
-    node: &TensorNode,
-    model: &ModelFacts,
-    facts: AuditFacts,
-) -> Option<KvCacheEncoding> {
-    let state = node.states.first()?;
-    if !model.kv_scales.contains_key(state) {
-        return Some(KvCacheEncoding::F32);
-    }
-    Some(facts.kv_encoding)
-}
-
 /// Audit label for the KV cache format of `node`.
 fn kv_format_label(node: &TensorNode, model: &ModelFacts, facts: AuditFacts) -> &'static str {
-    match kv_encoding(node, model, facts) {
+    let encoding = node.states.first().map(|state| {
+        if model.kv_scales.contains_key(state) {
+            facts.kv_encoding
+        } else {
+            KvCacheEncoding::F32
+        }
+    });
+    match encoding {
         Some(KvCacheEncoding::Fp8E4m3) => "fp8-kv",
         Some(KvCacheEncoding::NvFp4) => "nvfp4-kv",
         _ => "dense-kv",
     }
-}
-
-/// The activation profile attention steps present. The canonical profile computes in F32 over
-/// BF16 activations, which the BF16 cells declare, and a draft always runs the BF16 profile.
-const fn attention_profile(model: &ModelFacts, facts: AuditFacts) -> NumericProfile {
-    match facts.attention_profile {
-        AttentionProfile::Fp16 if !model.has_fusion => NumericProfile::FP16,
-        _ => NumericProfile::BF16,
-    }
-}
-
-/// `candidates` serving dense causal attention `node` in `phase` at `lanes` rows per launch.
-/// Relative-bias and sink attention run kernels no cell declares yet.
-fn attention_cells(
-    node: &TensorNode,
-    model: &ModelFacts,
-    facts: AuditFacts,
-    (phase, lanes): (Phase, usize),
-    candidates: &'static [&'static KernelCell],
-) -> Option<Cells> {
-    let Some(AttentionNode {
-        kind: AttentionKind::Dense(dense),
-        bidirectional: false,
-        ..
-    }) = AttentionNode::of(node)
-    else {
-        return None;
-    };
-    Some(Cells {
-        candidates,
-        scenario: CellScenario {
-            family: CellFamily::ATTENTION,
-            phase,
-            profile: attention_profile(model, facts),
-            kv: kv_encoding(node, model, facts),
-            attention: Some(AttentionGeometry {
-                query_heads: dense.query_heads,
-                kv_heads: dense.kv_heads,
-                head_dim: dense.head_dim,
-                lanes: Some(lanes),
-                page_tokens: Some(KV_PAGE_TOKENS),
-                window: dense.window.and_then(NonZeroUsize::new),
-            }),
-        },
-    })
-}
-
-/// Sparse attention runs `FlashInfer` QSA where its artifact loads and the cell accepts the
-/// cache and heads, else the paged kernel.
-fn sparse_cells(
-    node: &TensorNode,
-    model: &ModelFacts,
-    facts: AuditFacts,
-    phase: Phase,
-) -> Option<Cells> {
-    let Some(AttentionKind::Sparse(sparse)) = AttentionNode::of(node).map(|attn| attn.kind) else {
-        return None;
-    };
-    Some(Cells {
-        candidates: &[&SPARSE_ATTENTION_FLASHINFER_QSA, &SPARSE_ATTENTION_PAGED],
-        scenario: CellScenario {
-            family: CellFamily::SPARSE_ATTENTION,
-            phase,
-            profile: NumericProfile::BF16,
-            kv: kv_encoding(node, model, facts),
-            attention: Some(AttentionGeometry {
-                query_heads: sparse.query_heads,
-                kv_heads: sparse.kv_heads,
-                head_dim: sparse.head_dim,
-                lanes: None,
-                page_tokens: None,
-                window: sparse.window.and_then(NonZeroUsize::new),
-            }),
-        },
-    })
-}
-
-/// Whether load-time measurement chooses the prefill of `node`: FP8 and NVFP4 caches are
-/// measured against their SIMT ladder or the canonical prefill, which may reject `FlashInfer`.
-fn measured_prefill(node: &TensorNode, model: &ModelFacts, facts: AuditFacts) -> bool {
-    matches!(
-        kv_encoding(node, model, facts),
-        Some(KvCacheEncoding::Fp8E4m3 | KvCacheEncoding::NvFp4)
-    )
-}
-
-/// The dense matrix-vector cell, when `fact` is dense and wide enough for its vector loads.
-fn dense_gemv(fact: ProjectionFact, phase: Phase) -> Option<Cells> {
-    (fact.format == Format::Dense && fact.logical_columns().is_multiple_of(DENSE_GEMV_COLUMNS))
-        .then(|| projection_cells(fact, phase, &[&PROJECTION_BF16_GEMV]))
-        .flatten()
 }
 
 fn audit_prefill_linear(
@@ -462,9 +341,7 @@ fn audit_prefill_linear(
     let fmt = fact.format_label();
     let linear = |variant: &'static str| OpAudit::new("linear", fmt, variant);
     match lowering {
-        LinearLowering::Matvec => {
-            linear("linear:dense_gemv").runs(dense_gemv(fact, Phase::Prefill))
-        }
+        LinearLowering::Matvec => linear("linear:dense_gemv"),
         LinearLowering::PromptDense { delegated } => {
             audit_dense_prompt(fact, delegated, model.has_experts(), libraries.cublas)
         }
@@ -493,11 +370,7 @@ fn audit_dense_prompt(
 ) -> OpAudit {
     let linear = |variant: &'static str| OpAudit::new("linear", fact.format_label(), variant);
     if delegated && cublas {
-        linear("linear:cublas_dense").runs(projection_cells(
-            fact,
-            Phase::Prefill,
-            &[&PROJECTION_BF16_CUBLAS],
-        ))
+        linear("linear:cublas_dense")
     } else if delegated {
         linear("linear:prompt_dense_fallback").fallback(true, Some("cublas_unavailable"))
     } else if has_experts {
@@ -525,19 +398,16 @@ fn audit_fp8_prompt(fact: ProjectionFact, cublaslt: bool, block_fp8_lt: bool) ->
 fn audit_decode_linear(fact: ProjectionFact, lowering: LinearLowering, cublaslt: bool) -> OpAudit {
     let columns = fact.logical_columns();
     let linear = |variant: &'static str| OpAudit::new("linear", fact.format_label(), variant);
-    // Single-row FP8 decode runs the flat W8A32 vector kernel or, in pooled lanes, the W8A8
-    // one; unaligned rows run the plain tiled kernel. The audit cannot tell the first two apart
-    // and no cell declares the others, so FP8 decode names no cell.
     match (fact.format, lowering) {
         (Format::Fp8Block, other) if other != LinearLowering::Fallback => {
-            if columns.is_multiple_of(DECODE_GEMV_FP8_BLOCK_ALIGN) {
+            if columns.is_multiple_of(FP8_BLOCK_GEMV_ALIGN) {
                 linear("linear:fp8_block_gemv")
             } else {
                 linear("linear:fp8_block_gemm")
             }
         }
         (Format::Fp8, other) if other != LinearLowering::Fallback => {
-            if columns.is_multiple_of(DECODE_GEMV_FP8_CHANNEL_ALIGN) {
+            if columns.is_multiple_of(FP8_CHANNEL_GEMV_ALIGN) {
                 linear("linear:fp8_channel_gemv")
             } else if cublaslt {
                 linear("linear:fp8_channel_lt")
@@ -547,7 +417,7 @@ fn audit_decode_linear(fact: ProjectionFact, lowering: LinearLowering, cublaslt:
         }
         (Format::Fp4, LinearLowering::Fp4) => linear("linear:nvfp4_gemv"),
         (_, LinearLowering::Matvec | LinearLowering::PoolDense | LinearLowering::Rows) => {
-            linear("linear:dense_gemv").runs(dense_gemv(fact, Phase::Decode))
+            linear("linear:dense_gemv")
         }
         _ => linear("linear:decode_fallback").fallback(true, Some("lowering_fallback")),
     }
@@ -611,24 +481,11 @@ fn audit_decode_attention(
     facts: AuditFacts,
 ) -> OpAudit {
     if matches!(plan, AttentionPlan::Sparse { .. }) {
-        return OpAudit::new("attention", "kv", "attn:sparse_qsa").runs(sparse_cells(
-            node,
-            model,
-            facts,
-            Phase::Decode,
-        ));
+        return OpAudit::new("attention", "kv", "attn:sparse_qsa");
     }
     let kv_format = kv_format_label(node, model, facts);
     if matches!(plan, AttentionPlan::Split) {
-        return OpAudit::new("attention", kv_format, "attn:split_gqa_decode").runs(
-            attention_cells(
-                node,
-                model,
-                facts,
-                (Phase::Decode, DECODE_LANES),
-                &[&ATTENTION_DECODE_SPLIT_KV],
-            ),
-        );
+        return OpAudit::new("attention", kv_format, "attn:split_gqa_decode");
     }
     OpAudit::new("attention", kv_format, "attn:single_pass_decode")
 }
@@ -640,63 +497,31 @@ fn audit_prefill_attention(
     facts: AuditFacts,
 ) -> OpAudit {
     if matches!(plan, AttentionPlan::Sparse { .. }) {
-        return OpAudit::new("attention", "kv", "attn:sparse_qsa").runs(sparse_cells(
-            node,
-            model,
-            facts,
-            Phase::Prefill,
-        ));
+        return OpAudit::new("attention", "kv", "attn:sparse_qsa");
     }
     let kv_format = kv_format_label(node, model, facts);
-    // Where measurement chooses among the SIMT ladder the audit names no cell.
-    let cells = |candidates| {
-        (!measured_prefill(node, model, facts))
-            .then(|| {
-                attention_cells(
-                    node,
-                    model,
-                    facts,
-                    (Phase::Prefill, facts.width),
-                    candidates,
-                )
-            })
-            .flatten()
-    };
-    if matches!(
-        plan,
-        AttentionPlan::Prefill(PrefillAttentionKind::Mma | PrefillAttentionKind::Bf16Mma)
-    ) {
-        // A `FlashInfer` prefill the cache or a missing artifact rules out demotes to the
-        // canonical prefill.
-        let ladder: &'static [&'static KernelCell] =
-            if attention_profile(model, facts) == NumericProfile::FP16 {
-                &[
-                    &ATTENTION_PREFILL_FLASHINFER_F16,
-                    &ATTENTION_PREFILL_CANONICAL,
-                ]
+    match plan {
+        AttentionPlan::Prefill(PrefillAttentionKind::Mma | PrefillAttentionKind::Bf16Mma) => {
+            OpAudit::new(
+                "attention",
+                kv_format,
+                format!("attn:flashinfer_{}", facts.attention_profile.name()),
+            )
+        }
+        AttentionPlan::Prefill(PrefillAttentionKind::Simt) => {
+            OpAudit::new("attention", kv_format, "attn:simt")
+        }
+        _ => {
+            let reason = if !facts.attention_profile.is_target_mma() {
+                "canonical_attention_profile"
+            } else if node.states.is_empty() {
+                "attention_node_missing_states"
             } else {
-                &[
-                    &ATTENTION_PREFILL_FLASHINFER_BF16,
-                    &ATTENTION_PREFILL_CANONICAL,
-                ]
+                "attention_geometry_or_arch_unsupported"
             };
-        return OpAudit::new(
-            "attention",
-            kv_format,
-            format!("attn:flashinfer_{}", facts.attention_profile.name()),
-        )
-        .runs(cells(ladder));
+            OpAudit::new("attention", kv_format, "attn:canonical").fallback(true, Some(reason))
+        }
     }
-    let reason = if !facts.attention_profile.is_target_mma() {
-        "canonical_attention_profile"
-    } else if node.states.is_empty() {
-        "attention_node_missing_states"
-    } else {
-        "attention_geometry_or_arch_unsupported"
-    };
-    OpAudit::new("attention", kv_format, "attn:canonical")
-        .fallback(true, Some(reason))
-        .runs(cells(&[&ATTENTION_PREFILL_CANONICAL]))
 }
 
 fn audit_prefill_delta_fallback(model: &ModelFacts) -> OpAudit {

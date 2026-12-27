@@ -165,6 +165,26 @@ LOWERING_OWNERS = (
         re.compile(r"\bFUSED_RUN_ORDER\b"),
         re.compile(r"(?:^|::)FUSED_RUN_ORDER$"),
     ),
+    (
+        "catalog.provenance",
+        "resident/lowered/cells.rs",
+        re.compile(r"\.\s*provenance\s*\("),
+        re.compile(r"$^"),
+    ),
+    (
+        "projection_lowering::candidates",
+        "resident/projection_lowering.rs",
+        re.compile(r"\bprojection_lowering::candidates\b"),
+        re.compile(r"(?:^|::)projection_lowering::(?:candidates|\*)$"),
+    ),
+    (
+        "attention_lowering::candidates",
+        "resident/attention_lowering.rs",
+        re.compile(r"\battention_lowering::(?:prefill_candidates|decode_verify_candidates)\b"),
+        re.compile(
+            r"(?:^|::)attention_lowering::(?:prefill_candidates|decode_verify_candidates|\*)$"
+        ),
+    ),
 )
 FUSED_RUN_ORDER_DECL = re.compile(r"\bconst\s+FUSED_RUN_ORDER\b")
 # Attributes, name and fields of a struct that rustfmt laid out, at any indentation.
@@ -230,7 +250,7 @@ KERNEL_CATALOG_TOKENS = (
     (re.compile(r"\bKernelCell::new\s*\("), "declare cells only in a catalog"),
     (re.compile(r"\bCellFamily::new\s*\("), "name cell families only in a catalog"),
     (
-        re.compile(r"\bScratchFormula::(?:Staging|Partials)\b"),
+        re.compile(r"\bScratchFormula::(?:Staging|Partials|ProjectionSplitPartials)\b"),
         "declare cell scratch only in a catalog",
     ),
 )
