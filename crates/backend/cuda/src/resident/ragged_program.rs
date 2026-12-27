@@ -630,6 +630,9 @@ fn check_delta_node(
 
 /// Validate whether `graph` and `weights` can be lowered into a [`RaggedProgram`].
 ///
+/// A media node is covered: a sequence with media never joins a ragged step, and for the others
+/// the node copies its input.
+///
 /// # Errors
 /// Returns `Error::unsupported` for unsupported operators, fusion modes, KV cache layouts, or
 /// mismatched attention/recurrent geometries.
@@ -674,7 +677,6 @@ pub fn check_eligible(
             | TensorOp::CausalConv1d { .. }
             | TensorOp::CausalConvTranspose1d { .. }
             | TensorOp::SnakeBeta { .. }
-            | TensorOp::MediaFeature { .. }
             | TensorOp::PleEmbed { .. }
             | TensorOp::PleGate { .. }
             | TensorOp::HeadClip {

@@ -145,7 +145,8 @@ struct Sequence {
     history: Vec<u32>,
     hidden: Vec<Vec<f32>>,
     media: Option<CachedMedia>,
-    /// Rotary coordinate of the first decoded token and the prompt length it starts after.
+    /// Rotary coordinate of the first token after the last media item, and the rows up to it;
+    /// after a restore, those of the restored prefix.
     rotary_base: usize,
     media_prompt_len: usize,
     budget: u64,
