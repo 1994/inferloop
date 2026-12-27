@@ -23,10 +23,8 @@ use crate::resident::batch_projection;
 use crate::resident::capture::{Capture, CaptureMode};
 use crate::resident::dispatch::{Dispatch32, dispatch32};
 use crate::resident::narrow_kv::NarrowCaches;
-use crate::resident::nvfp4_gemm;
 use crate::resident::nvfp4_gemm::mlp_plan::MlpPlan;
 use crate::resident::pool_vendor::{self, pool_vendor_extents};
-use crate::resident::prefill_projection::record_fused_norm;
 use crate::resident::profile;
 use crate::resident::readout::activations::{
     BatchOutput, readout_graph, take_readout, take_result,
@@ -38,6 +36,7 @@ use crate::resident::recurrent_parameters::covers;
 use crate::resident::recurrent_parameters::prepare_parameters;
 use crate::resident::rope;
 use crate::resident::states::States;
+use crate::resident::walk::{GraphWalk, writes_logits};
 use crate::resident::weights::exact_lm_head::{ExactLmHeadIndex, matches_hidden_lm_head};
 use crate::resident::{ActivationArena, ProgramWeights};
 use infer_core::{Error, Result, TensorId};
@@ -623,30 +622,6 @@ impl BatchBuilder<'_> {
         Ok(())
     }
 
-    fn emit_verify_fused_norm(
-        &mut self,
-        scope: &Recording<'_>,
-        (mlp, index, node): (&MlpPlan, usize, &TensorNode),
-        arena: &ActivationArena,
-        profile: &mut Option<&mut profile::SlotProfile>,
-    ) -> Result<(bool, Option<usize>)> {
-        let Some(fused_norm) =
-            mlp.fused_norm((index, &self.graph.nodes), arena, self.weights, self.nvfp4)?
-        else {
-            return Ok((false, None));
-        };
-        if let Some(profile) = profile.as_mut() {
-            profile.graph().boundary(scope, index, node)?;
-            if let Some(second) = fused_norm.absorbed_node() {
-                profile
-                    .graph()
-                    .boundary(scope, second, &self.graph.nodes[second])?;
-            }
-        }
-        record_fused_norm(scope, fused_norm, self.weights, self.nvfp4)?;
-        Ok((true, fused_norm.absorbed_node()))
-    }
-
     #[expect(
         clippy::too_many_arguments,
         reason = "Captures one slot-verify linear, attention, recurrent, or row node"
@@ -765,68 +740,45 @@ impl BatchBuilder<'_> {
         let fused = fused_recurrent(self.graph, verify);
         let hardware = ValueDevice::new(self.device)?;
         let mode = self.verification_mode();
-        let quant_plan = nvfp4_gemm::QuantPairPlan::new(self.graph, self.weights);
-        let mut mlp = MlpPlan::new(self.graph, self.weights, (arena.lanes(), &*self.nvfp4));
-        mlp.prepare_library(self.device, self.graph, self.weights, arena, self.nvfp4)
-            .map_err(device_error)?;
+        let logits = logits_capture == LogitsCapture::Include;
+        let graph = self.graph;
+        let mut walk = GraphWalk::new(
+            (self.device, graph),
+            self.weights,
+            arena,
+            self.nvfp4,
+            profile
+                .as_mut()
+                .filter(|_| logits)
+                .map(profile::SlotProfile::graph),
+            |index, node| {
+                !section.holds(index, is_embedding(&node.op))
+                    || !logits && writes_logits(graph, node)
+            },
+        )?;
         self.nvfp4.begin_quant_capture();
         let result = self.device.tile().capture(|scope| {
-            let mut covered = 0usize;
-            let mut skip_through: Option<usize> = None;
-            for (index, node) in self.graph.nodes.iter().enumerate() {
-                if skip_through.is_some_and(|until| index <= until)
-                    || mlp.absorbs(index)
-                    || index < covered
-                    || !section.holds(index, is_embedding(&node.op))
-                {
+            while let Some((index, node)) = walk.next(scope, self.nvfp4)? {
+                if walk.fused_norm(scope, index, arena, self.weights, self.nvfp4)? {
                     continue;
                 }
-                self.nvfp4.enter_quant_node(index, quant_plan.role(index));
-                if logits_capture == LogitsCapture::Skip
-                    && node.outputs.iter().any(|id| Some(*id) == self.graph.logits)
-                {
-                    self.nvfp4.clear_quant_reuse();
-                    continue;
-                }
-                let mut active_profile = if logits_capture == LogitsCapture::Include {
-                    profile.as_mut()
-                } else {
-                    None
-                };
-                let (emitted, absorbed) = self.emit_verify_fused_norm(
-                    scope,
-                    (&mlp, index, node),
-                    arena,
-                    &mut active_profile,
-                )?;
-                if emitted {
-                    skip_through = absorbed;
-                    continue;
-                }
-                if logits_capture == LogitsCapture::Include
-                    && let Some(profile) = profile.as_mut()
-                {
-                    profile.graph().boundary(scope, index, node)?;
-                }
-                let run = self.record_verify_fused_run(scope, arena, &metadata[0], mode, index)?;
-                if run > 0 {
-                    covered = index + run;
-                    continue;
+                if walk.readable(index) {
+                    let covered =
+                        self.record_verify_fused_run(scope, arena, &metadata[0], mode, index)?;
+                    if covered > 0 {
+                        walk.cover_through(scope, index + covered - 1)?;
+                        continue;
+                    }
                 }
                 self.emit_verify_dispatch(
                     scope,
-                    (&mlp, index, node, mode),
+                    (&walk.mlp, index, node, mode),
                     (lane_states, lane_fp8),
                     (verify, fused, metadata, batch),
                     arena,
                     (checkpoints, staging, rings),
                     hardware,
                 )?;
-            }
-            if logits_capture == LogitsCapture::Include
-                && let Some(profile) = profile.as_mut()
-            {
-                profile.graph().finish(scope)?;
             }
             Ok(())
         });

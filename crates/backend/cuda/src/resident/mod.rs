@@ -55,6 +55,7 @@ pub(crate) mod self_draft;
 pub(crate) mod shaped;
 pub(crate) mod slot_batch;
 mod small_gemm;
+mod walk;
 
 pub use arena::ActivationArena;
 #[cfg(test)]
