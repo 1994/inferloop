@@ -46,6 +46,8 @@ pub enum Recording<'a> {
         handle: *mut c_void,
         /// Filled with what a captured graph must keep alive; `None` when the caller owns it.
         owners: Option<&'a RefCell<Vec<Owner>>>,
+        /// Optional capture-trace hook invoked for [`Foreign`] calls that supply [`ForeignTrace`].
+        foreign_hook: Option<fn(*mut c_void, ForeignTrace)>,
         /// Ties the handle to the caller's borrow of its stream.
         stream: PhantomData<&'a ()>,
     },
@@ -80,6 +82,19 @@ impl<'a> Recording<'a> {
     }
 }
 
+/// Address-free summary of a [`Foreign`] call for capture-sequence digests.
+///
+/// Vendor library calls (such as cuBLAS or cuBLASLt) bypass the driver kernel-launch hook;
+/// returning a [`ForeignTrace`] lets capture comparisons record their operation name and scalar
+/// parameters without exposing device addresses.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ForeignTrace {
+    /// Operation label (for example `"cublas::gemm_bf16"`).
+    pub name: &'static str,
+    /// Deterministic scalar parameters (extents, dtypes, flags, bit patterns); never addresses.
+    pub scalars: Vec<u64>,
+}
+
 /// A library call that enqueues its device work on the stream it is handed, as cuBLAS does.
 ///
 /// The implementation owns its FFI. It must enqueue only on `stream` and only over memory that
@@ -90,6 +105,12 @@ pub trait Foreign: Send {
     /// # Errors
     /// Returns the library's refusal to enqueue.
     fn enqueue(self, stream: *mut c_void) -> Result<()>;
+
+    /// Address-free trace summary for capture comparisons when this call records device work
+    /// outside the driver's own kernel and copy hooks.
+    fn trace(&self) -> Option<ForeignTrace> {
+        None
+    }
 }
 
 impl Recording<'_> {
@@ -122,10 +143,21 @@ impl Recording<'_> {
     /// Returns what `call` returns, or a capture failure.
     pub fn foreign(&self, call: impl Foreign, keep: Vec<Owner>) -> Result<()> {
         match self {
-            Self::Stream { handle, owners, .. } => {
+            Self::Stream {
+                handle,
+                owners,
+                foreign_hook,
+                ..
+            } => {
+                let trace = foreign_hook.and_then(|_| call.trace());
                 let enqueued = call.enqueue(*handle);
                 if let Some(owners) = owners {
                     owners.borrow_mut().extend(keep);
+                }
+                if enqueued.is_ok()
+                    && let (Some(hook), Some(trace)) = (*foreign_hook, trace)
+                {
+                    hook(*handle, trace);
                 }
                 enqueued
             }

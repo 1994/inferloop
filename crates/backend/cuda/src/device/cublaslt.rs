@@ -22,8 +22,9 @@ use crate::strategy::projection::vendor_dense;
 use infer_core::Result;
 use infer_core::{Error, ErrorCode};
 use infer_cuda_kernels::contract::{
-    Bf16, Buffer, Foreign, Kernels, NARROW_GRANULE, Owner, Recording,
+    Bf16, Buffer, Foreign, ForeignTrace, Kernels, NARROW_GRANULE, Owner, Recording,
 };
+use infer_cuda_kernels::runtime::capture_trace;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt::Display;
@@ -579,24 +580,27 @@ impl Support {
             && weight_bytes > self.device.profile()?.l2_cache_bytes as usize
             && context.choices.unsettled(key, product.pointers)
         {
-            let keep: Vec<Owner> = [activations.owner(), weight.owner(), out.owner()]
-                .into_iter()
-                .flatten()
-                .cloned()
-                .collect();
-            let op = GemmBf16 {
-                context: Arc::clone(context),
-                product,
-                out_datatype,
-                accumulate: false,
-            };
-            let default = self
-                .device
-                .tile()
-                .capture(|scope| scope.foreign(op, keep.clone()))?;
-            context
-                .choices
-                .settle(&self.device, key, (product.pointers, &keep), &default)?;
+            capture_trace::suspend(|| -> Result<()> {
+                let keep: Vec<Owner> = [activations.owner(), weight.owner(), out.owner()]
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .collect();
+                let op = GemmBf16 {
+                    context: Arc::clone(context),
+                    product,
+                    out_datatype,
+                    accumulate: false,
+                };
+                let default = self
+                    .device
+                    .tile()
+                    .capture(|scope| scope.foreign(op, keep.clone()))?;
+                context
+                    .choices
+                    .settle(&self.device, key, (product.pointers, &keep), &default)?;
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -922,5 +926,19 @@ impl Foreign for GemmBf16 {
             self.out_datatype,
             self.accumulate,
         )
+    }
+
+    fn trace(&self) -> Option<ForeignTrace> {
+        let [m, n, k] = self.product.extents;
+        Some(ForeignTrace {
+            name: "cublas::gemm_bf16",
+            scalars: vec![
+                u64::try_from(m).unwrap_or(u64::MAX),
+                u64::try_from(n).unwrap_or(u64::MAX),
+                u64::try_from(k).unwrap_or(u64::MAX),
+                u64::from(self.out_datatype.cast_unsigned()),
+                u64::from(self.accumulate),
+            ],
+        })
     }
 }

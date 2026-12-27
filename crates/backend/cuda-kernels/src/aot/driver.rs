@@ -9,7 +9,7 @@
 )]
 
 use crate::contract::buffer::Owner;
-use crate::contract::recording::Recording;
+use crate::contract::recording::{ForeignTrace, Recording};
 use crate::contract::target::Arch;
 use infer_core::{Error, ErrorCode, Fault, Result};
 use libloading::Library;
@@ -26,6 +26,7 @@ use std::sync::{OnceLock, RwLock, TryLockError};
 
 mod ordered;
 mod tensor_map;
+pub mod trace;
 
 pub use tensor_map::encode_tensor_map;
 
@@ -462,9 +463,13 @@ impl Device {
             unsafe { (session.driver.begin_capture)(session.stream, CAPTURE_MODE_THREAD_LOCAL) };
         session.driver.check(status)?;
         let owners = RefCell::new(Vec::new());
+        let foreign_hook =
+            trace::is_active().then_some(trace::record_foreign as fn(*mut c_void, ForeignTrace));
+        let trace_guard = trace::begin_graph(session.stream as usize);
         let recorded = record(&Recording::Stream {
             handle: session.stream,
             owners: Some(&owners),
+            foreign_hook,
             stream: PhantomData,
         });
         let mut graph = ptr::null_mut();
@@ -486,6 +491,9 @@ impl Device {
         let status =
             unsafe { (session.driver.graph_instantiate)(&raw mut owned.exec, owned.captured, 0) };
         session.driver.check(status)?;
+        if let Some(guard) = trace_guard {
+            guard.commit();
+        }
         Ok(owned)
     }
 
@@ -992,9 +1000,11 @@ impl Module {
             )
         };
         session.driver.check(status)?;
+        let resolved_name = name.to_string_lossy().into_owned().into_boxed_str();
         Ok(Function {
             module: Arc::clone(&self.inner),
-            function,
+            handle: function,
+            name: resolved_name,
         })
     }
 }
@@ -1002,10 +1012,16 @@ impl Module {
 /// Resolved kernel ready to launch.
 pub struct Function {
     module: Arc<LoadedModule>,
-    function: CuFunction,
+    handle: CuFunction,
+    name: Box<str>,
 }
 
 impl Function {
+    /// Symbol name this function was resolved with.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
     /// Set the maximum dynamic shared memory allocation allowed per block for this kernel.
     /// # Errors
     /// Fails if `bytes` exceeds `i32::MAX` or the driver rejects the attribute.
@@ -1014,10 +1030,10 @@ impl Function {
         session.bind()?;
         let bytes = i32::try_from(bytes)
             .map_err(|_| backend("shared memory limit exceeds i32".to_owned()))?;
-        // SAFETY: `self.function` is live while `self.module` is retained.
+        // SAFETY: `self.handle` is live while `self.module` is retained.
         let status = unsafe {
             (session.driver.function_set_attribute)(
-                self.function,
+                self.handle,
                 ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                 bytes,
             )
@@ -1038,11 +1054,11 @@ impl Function {
         let block_size =
             i32::try_from(block_size).map_err(|_| backend("block size exceeds i32".to_owned()))?;
         let mut blocks = 0i32;
-        // SAFETY: `self.function` is live while `self.module` is retained and `blocks` is writable.
+        // SAFETY: `self.handle` is live while `self.module` is retained and `blocks` is writable.
         let status = unsafe {
             (session.driver.occupancy_max_active_blocks)(
                 &raw mut blocks,
-                self.function,
+                self.handle,
                 block_size,
                 dynamic_smem_bytes,
             )
@@ -1137,18 +1153,30 @@ impl Function {
             let status = unsafe {
                 launch_ex(
                     &raw const config,
-                    self.function,
+                    self.handle,
                     parameters.as_mut_ptr(),
                     ptr::null_mut(),
                 )
             };
-            return session.driver.check(status);
+            session.driver.check(status)?;
+            if trace::is_active() {
+                trace::record_raw_launch(
+                    stream as usize,
+                    &self.name,
+                    grid,
+                    block,
+                    shared_mem_bytes,
+                    true,
+                    parameters.len(),
+                );
+            }
+            return Ok(());
         }
         // SAFETY: the caller upholds the parameter contract and names a live stream of this
         // context; `self.module` keeps the function loaded.
         let status = unsafe {
             (session.driver.launch)(
-                self.function,
+                self.handle,
                 grid.0,
                 grid.1,
                 grid.2,
@@ -1161,7 +1189,19 @@ impl Function {
                 ptr::null_mut(),
             )
         };
-        session.driver.check(status)
+        session.driver.check(status)?;
+        if trace::is_active() {
+            trace::record_raw_launch(
+                stream as usize,
+                &self.name,
+                grid,
+                block,
+                shared_mem_bytes,
+                false,
+                parameters.len(),
+            );
+        }
+        Ok(())
     }
 
     /// Launch on `stream` with `shared_mem_bytes` bytes of dynamic shared memory.
@@ -1362,7 +1402,11 @@ pub unsafe fn copy_on(
     let driver = shared()?;
     // SAFETY: the caller guarantees the stream and both ranges.
     let status = unsafe { (driver.memcpy_dtod)(destination, source, bytes, stream) };
-    driver.check(status)
+    driver.check(status)?;
+    if trace::is_active() {
+        trace::record_memcpy(stream as usize, bytes);
+    }
+    Ok(())
 }
 
 /// The installed driver's CUDA API version, without opening a device.

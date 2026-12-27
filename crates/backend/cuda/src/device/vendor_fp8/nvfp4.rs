@@ -11,7 +11,7 @@ use super::{
 use crate::constants::NVFP4_GROUP_SIZE;
 use infer_core::{Error, ErrorCode, Result};
 use infer_cuda_kernels::contract::{
-    Bf16, Buffer, Foreign, Fp4Pair, Fp4ScalePlan, Fp8, Kernels, Owner, Recording,
+    Bf16, Buffer, Foreign, ForeignTrace, Fp4Pair, Fp4ScalePlan, Fp8, Kernels, Owner, Recording,
 };
 use infer_ir::DType;
 use std::{collections::BTreeMap, ffi::c_void, ptr::null_mut, sync::Arc};
@@ -215,6 +215,8 @@ impl Support {
         let node = Node {
             context: Arc::clone(context),
             prepared: Arc::clone(prepared),
+            extents: gemm.extents,
+            product_kind: gemm.product.kind(),
             weight: weight.address(),
             input: gemm.codes.address(),
             product: gemm.product.address(),
@@ -308,6 +310,8 @@ fn algorithm(context: &Context, (shape, product): PlanKey) -> Result<Option<Arc<
 struct Node {
     context: Arc<Context>,
     prepared: Arc<Prepared>,
+    extents: [usize; GEMM_RANK],
+    product_kind: ProductType,
     weight: u64,
     input: u64,
     product: u64,
@@ -338,6 +342,20 @@ impl Foreign for Node {
     fn enqueue(self, stream: *mut c_void) -> Result<()> {
         self.matmul(stream)
             .map_err(|error| Error::new(ErrorCode::Backend, error.to_string()))
+    }
+
+    fn trace(&self) -> Option<ForeignTrace> {
+        let [m, n, k] = self.extents;
+        Some(ForeignTrace {
+            name: "cublaslt::gemm_nvfp4",
+            scalars: vec![
+                u64::try_from(m).unwrap_or(u64::MAX),
+                u64::try_from(n).unwrap_or(u64::MAX),
+                u64::try_from(k).unwrap_or(u64::MAX),
+                u64::from(matches!(self.product_kind, ProductType::Bf16)),
+                u64::from(self.alpha.to_bits()),
+            ],
+        })
     }
 }
 

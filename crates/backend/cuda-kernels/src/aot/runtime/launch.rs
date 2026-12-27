@@ -2,7 +2,7 @@
 //!
 //! Hand-written kernels outside the kernel families launch through this, so their callers pass
 //! buffers and the graph keeps their memory alive through each buffer's owner.
-use super::super::driver::Function;
+use super::super::driver::{Function, trace};
 use crate::contract::buffer::{Buffer, Owner};
 use crate::contract::recording::{Foreign, Recording};
 use infer_core::{Error, Result};
@@ -39,6 +39,7 @@ pub struct KernelLaunch {
     shared_mem_bytes: u32,
     arguments: Vec<Argument>,
     blobs: Vec<Vec<u64>>,
+    blob_bytes: Vec<usize>,
     dependent: bool,
 }
 
@@ -70,6 +71,7 @@ impl KernelLaunch {
             shared_mem_bytes: 0,
             arguments,
             blobs: Vec::new(),
+            blob_bytes: Vec::new(),
             dependent: false,
         }
     }
@@ -107,6 +109,7 @@ impl KernelLaunch {
     pub unsafe fn with_struct_argument(mut self, bytes: &[u8]) -> Self {
         let index = self.blobs.len();
         self.blobs.push(pack_aligned_words(bytes));
+        self.blob_bytes.push(bytes.len());
         self.arguments.push(Argument::Blob(index));
         self
     }
@@ -148,11 +151,14 @@ impl KernelLaunch {
             shared_mem_bytes,
             mut arguments,
             mut blobs,
+            blob_bytes,
             dependent,
         } = self;
         if stream as usize != expected_stream {
             return Err(Error::invalid("kernel launch stream mismatch"));
         }
+        let tracing = trace::is_capturing_stream(stream as usize);
+        let recorded_args = tracing.then(|| recorded_arguments(&arguments, &blob_bytes));
         let mut parameters: Vec<*mut c_void> = arguments
             .iter_mut()
             .map(|argument| match argument {
@@ -163,10 +169,11 @@ impl KernelLaunch {
                 Argument::Blob(index) => blobs[*index].as_mut_ptr().cast(),
             })
             .collect();
+        let typed_guard = tracing.then(trace::enter_typed_launch);
         // SAFETY: `parameters` points into `arguments` and `blobs`, both alive for the call, and
         // `new` / `with_struct_argument`'s contracts cover their types and addresses; the stream
         // is the one `new` was given, which its caller took from a live device.
-        unsafe {
+        let outcome = unsafe {
             function.launch_on_with_options(
                 stream.cast(),
                 grid,
@@ -175,8 +182,39 @@ impl KernelLaunch {
                 dependent,
                 &mut parameters,
             )
+        };
+        drop(typed_guard);
+        outcome?;
+        if let Some(args) = recorded_args {
+            trace::record_typed_launch(
+                stream as usize,
+                function.name(),
+                grid,
+                threads,
+                shared_mem_bytes,
+                dependent,
+                args,
+            );
         }
+        Ok(())
     }
+}
+
+fn recorded_arguments(arguments: &[Argument], blob_bytes: &[usize]) -> Vec<trace::RecordedArg> {
+    arguments
+        .iter()
+        .map(|argument| match *argument {
+            Argument::Address(value) => trace::RecordedArg::Address {
+                non_null: value != 0,
+            },
+            Argument::U32(value) => trace::RecordedArg::U32(value),
+            Argument::I32(value) => trace::RecordedArg::I32(value),
+            Argument::F32(value) => trace::RecordedArg::F32Bits(value.to_bits()),
+            Argument::Blob(index) => {
+                trace::RecordedArg::StructBytes(blob_bytes.get(index).copied().unwrap_or(0))
+            }
+        })
+        .collect()
 }
 
 impl Foreign for KernelLaunch {

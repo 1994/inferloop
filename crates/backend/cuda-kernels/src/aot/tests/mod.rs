@@ -1,4 +1,5 @@
 mod artifact;
+mod capture_trace;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
 mod fatbin_attention;
 #[cfg(all(feature = "fatbin", target_os = "linux"))]
