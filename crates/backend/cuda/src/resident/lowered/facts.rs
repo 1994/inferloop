@@ -481,6 +481,7 @@ pub(in crate::resident) struct PreparedFacts {
     pub native_fp4_mma: bool,
     pub expert_scratch_elements: usize,
     pub vendor_fp8_block_shapes: BTreeSet<ProjectionShape>,
+    pub vendor_fp8_block_bf16_shapes: BTreeSet<ProjectionShape>,
     pub library_fp4_mlp_shapes: BTreeSet<[usize; LIBRARY_MLP_RANK]>,
     pub pool_vendor_enabled: bool,
     pub delegated_vendor_enabled: bool,
@@ -510,11 +511,15 @@ impl PreparedFacts {
         lanes: usize,
     ) -> Self {
         let mut vendor_fp8_block_shapes = BTreeSet::new();
+        let mut vendor_fp8_block_bf16_shapes = BTreeSet::new();
         for fact in model.projections.values() {
             if fact.format == Format::Fp8Block && fact.has_compact_fp8_scale {
                 let shape = [lanes, fact.shape[0], fact.shape[1]];
                 if nvfp4.uses_vendor_fp8_block_shape(true, shape) {
                     vendor_fp8_block_shapes.insert(shape);
+                }
+                if nvfp4.uses_vendor_fp8_block_bf16_shape(true, shape) {
+                    vendor_fp8_block_bf16_shapes.insert(shape);
                 }
             }
         }
@@ -526,6 +531,7 @@ impl PreparedFacts {
             native_fp4_mma: nvfp4.native_fp4_mma(),
             expert_scratch_elements: nvfp4.expert_scratch_elements(),
             vendor_fp8_block_shapes,
+            vendor_fp8_block_bf16_shapes,
             library_fp4_mlp_shapes,
             attention_prepared,
             #[cfg(test)]
@@ -791,6 +797,13 @@ impl PreparedFacts {
     #[must_use]
     pub(in crate::resident) fn uses_vendor_fp8_block(&self, shape: ProjectionShape) -> bool {
         self.vendor_fp8_block_shapes.contains(&shape)
+    }
+
+    /// Whether either F32 or BF16 cuBLASLt block-FP8 is prepared for `shape`.
+    #[must_use]
+    pub(in crate::resident) fn uses_vendor_fp8_block_any(&self, shape: ProjectionShape) -> bool {
+        self.vendor_fp8_block_shapes.contains(&shape)
+            || self.vendor_fp8_block_bf16_shapes.contains(&shape)
     }
 
     /// Whether the library FP4 MLP was prepared for `extents`.

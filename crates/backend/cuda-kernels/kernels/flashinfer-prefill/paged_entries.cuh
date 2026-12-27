@@ -207,16 +207,7 @@ __global__ void zero_fi_inactive_bf16(
     unsigned lanes,
     unsigned heads,
     unsigned dim) {
-    const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t row_elems = size_t(heads) * dim;
-    if (index >= size_t(lanes) * row_elems) {
-        return;
-    }
-    const int row = int(index / row_elems);
-    const int position = metadata[0] + metadata[2] + row;
-    if (row >= metadata[1] || position < 0) {
-        output[index] = __float2bfloat16(0.0f);
-    }
+    zero_bf16_inactive_impl(output, metadata, lanes, heads, dim);
 }
 
 __global__ void prepare_fi_q_bf16(

@@ -278,6 +278,7 @@ impl Capture<'_> {
             profile.map(SlotProfile::graph),
         );
         self.nvfp4.begin_quant_capture();
+        self.attention.begin_prefill_capture();
         let result = (|| {
             while let Some((index, node, plan)) = walk.next(self.scope, self.nvfp4)? {
                 match plan {
@@ -317,6 +318,7 @@ impl Capture<'_> {
             }
             Ok(())
         })();
+        self.attention.end_prefill_capture();
         self.nvfp4.end_quant_capture();
         result
     }

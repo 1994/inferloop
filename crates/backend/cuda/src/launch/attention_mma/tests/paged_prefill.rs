@@ -1,6 +1,6 @@
 use super::super::catalog::Variant;
 use super::super::ragged::{RaggedBf16Buffers, RaggedBuffers, RaggedDescriptor};
-use super::super::{Arithmetic, Support};
+use super::super::{Arithmetic, Support, UsedHeader};
 use crate::buffers::{buffer, kv_cache};
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::CudaDevice;
@@ -10,6 +10,7 @@ use crate::launch::ragged_batch::{
 };
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{DecodeBf16Buffers, DecodeBuffers, KvBuffers, KvCache};
+use infer_cuda_kernels::runtime::capture_trace;
 
 #[derive(Clone, Copy)]
 struct Case {
@@ -177,9 +178,10 @@ fn verify_direct_bf16(device: &CudaDevice, support: &Support, case: Case) -> Res
     let meta_dev = device
         .runtime()
         .upload(vec![case.start, case.count, case.offset])?;
-    let out = device
-        .runtime()
-        .zeros::<bf16>(case.lanes * case.heads * case.dim)?;
+    let out = device.runtime().upload(vec![
+        bf16::from_f32(123.0);
+        case.lanes * case.heads * case.dim
+    ])?;
     let geometry = (
         case.heads,
         case.kv_heads,
@@ -200,6 +202,7 @@ fn verify_direct_bf16(device: &CudaDevice, support: &Support, case: Case) -> Res
             geometry,
             case.window,
             settled(device)?,
+            UsedHeader::Emit,
         )
     })?;
     device.tile().sync(graph.launch())?;
@@ -1321,6 +1324,168 @@ fn check_ragged_fp8_case(device: &CudaDevice, dim: usize, window: i32) -> Result
         window,
         "ragged FP8",
     );
+    Ok(())
+}
+
+fn verify_hoisted_bf16_case(
+    device: &CudaDevice,
+    support: &Support,
+    (q_host, k_host, v_host, table_host): (&[f32], &[bf16], &[bf16], &[i32]),
+    (q_dev, k_dev, v_dev, table_dev): (
+        &Allocation<bf16>,
+        &Allocation<bf16>,
+        &Allocation<bf16>,
+        &Allocation<i32>,
+    ),
+    case: Case,
+    variant: Variant,
+) -> Result<()> {
+    let geometry = (
+        case.heads,
+        case.kv_heads,
+        case.dim,
+        case.lanes,
+        case.capacity,
+    );
+    let meta_dev = device
+        .runtime()
+        .upload(vec![case.start, case.count, case.offset])?;
+    let sentinel = vec![bf16::from_f32(77.0); case.lanes * case.heads * case.dim];
+    let out_layer0 = device.runtime().upload(sentinel.clone())?;
+    let out_layer1 = device.runtime().upload(sentinel)?;
+    let (graph_res, trace) = capture_trace::record(|| {
+        device.tile().capture(|scope| {
+            let cache0 = kv_cache((k_dev, v_dev), case.kv_heads, case.dim, [1.0, 1.0])?;
+            support.record_bf16(
+                scope,
+                DecodeBf16Buffers {
+                    output: buffer(&out_layer0)?,
+                    query: buffer(q_dev)?,
+                    cache: cache0,
+                    metadata: buffer(&meta_dev)?,
+                    table: buffer(table_dev)?,
+                },
+                geometry,
+                case.window,
+                variant,
+                UsedHeader::Emit,
+            )?;
+            let cache1 = kv_cache((k_dev, v_dev), case.kv_heads, case.dim, [1.0, 1.0])?;
+            support.record_bf16(
+                scope,
+                DecodeBf16Buffers {
+                    output: buffer(&out_layer1)?,
+                    query: buffer(q_dev)?,
+                    cache: cache1,
+                    metadata: buffer(&meta_dev)?,
+                    table: buffer(table_dev)?,
+                },
+                geometry,
+                case.window,
+                variant,
+                UsedHeader::Prepared,
+            )
+        })
+    });
+    let graph = graph_res?;
+    // Layer 0 emits [prepare_fi_used, prefill, zero_inactive] (3) and layer 1 skips prepare_fi_used (2).
+    assert_eq!(
+        trace.total_launches(),
+        5,
+        "expected hoisted prepare_fi_used to reduce 2-layer BF16 graph from 6 to 5 launches"
+    );
+    device.tile().sync(graph.launch())?;
+    let actual0 = device.runtime().read(&out_layer0)?;
+    let actual1 = device.runtime().read(&out_layer1)?;
+    assert_eq!(
+        actual0, actual1,
+        "hoisted UsedHeader::Prepared diverged from UsedHeader::Emit for count={} offset={}",
+        case.count, case.offset
+    );
+    let expected = causal_window_reference(q_host, k_host, v_host, table_host, case);
+    let row_elems = case.heads * case.dim;
+    for (idx, (&got, &want)) in actual1.iter().zip(&expected).enumerate() {
+        let row = i32::try_from(idx / row_elems).expect("row fits i32");
+        let pos = case.start + case.offset + row;
+        if row >= case.count || pos < 0 {
+            assert_eq!(
+                got.to_bits(),
+                0,
+                "inactive row {row} pos {pos} not zeroed at {idx}: {}",
+                got.to_f32()
+            );
+        } else {
+            assert!(
+                (f64::from(got.to_f32()) - want).abs() <= 0.05,
+                "active row {row} pos {pos} drift at {idx}: {} vs {want}",
+                got.to_f32()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "cuda-device: requires CUDA; run inside safe-run with --test-threads 1"]
+fn direct_bf16_hoisted_prepare_used_and_zero_inactive_fast_path_match_reference() -> Result<()> {
+    CudaDevice::enable_kernel_cache()?;
+    let device = CudaDevice::new(0)?;
+    let (heads, kv_heads, dim, lanes, capacity) = (16, 4, 128, 64, 256);
+    let support = Support::load(
+        &device,
+        capacity,
+        lanes,
+        heads * dim,
+        kv_heads * dim,
+        Arithmetic::Bf16,
+    )?;
+    let q_host: Vec<f32> = (0..lanes * heads * dim)
+        .map(|i| deterministic_value(i + 5, 0.05))
+        .collect();
+    let k_host: Vec<bf16> = (0..kv_heads * capacity * dim)
+        .map(|i| bf16::from_f32(deterministic_value(i * 3 + 11, 0.04)))
+        .collect();
+    let v_host: Vec<bf16> = (0..kv_heads * capacity * dim)
+        .map(|i| bf16::from_f32(deterministic_value(i * 7 + 13, 0.05)))
+        .collect();
+    let table_host = ensure_bijection(capacity / KV_BLOCK_TOKENS);
+    let q_dev = device
+        .runtime()
+        .upload(q_host.iter().map(|&v| bf16::from_f32(v)).collect())?;
+    let k_dev = device.runtime().upload(k_host.clone())?;
+    let v_dev = device.runtime().upload(v_host.clone())?;
+    let table_dev = device.runtime().upload(table_host.clone())?;
+    let variant = settled(&device)?;
+    // Covers: full chunk (fast-path early exit), partial tail, negative offset with non-negative
+    // base position, all-negative lead positions (both lead == count and lead > count), and empty.
+    for (start, count, offset) in [
+        (64, 64, 0),
+        (32, 37, 0),
+        (16, 48, -3),
+        (0, 3, -3),
+        (0, 1, -5),
+        (0, 0, 0),
+    ] {
+        let case = Case {
+            heads,
+            kv_heads,
+            dim,
+            lanes,
+            capacity,
+            start,
+            count,
+            offset,
+            window: 0,
+        };
+        verify_hoisted_bf16_case(
+            &device,
+            &support,
+            (&q_host, &k_host, &v_host, &table_host),
+            (&q_dev, &k_dev, &v_dev, &table_dev),
+            case,
+            variant,
+        )?;
+    }
     Ok(())
 }
 

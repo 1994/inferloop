@@ -74,16 +74,71 @@ impl VerifiedBlockModes {
         self.f32.any() || self.bf16.any()
     }
 
+    pub(super) const fn supports_f32(self) -> bool {
+        self.f32.any()
+    }
+
     pub(super) const fn supports_bf16(self) -> bool {
         self.bf16.any()
     }
 
-    const fn fast_accum_modes(self, is_bf16: bool) -> [Option<bool>; 2] {
+    pub(super) const fn fast_accum_modes(self, is_bf16: bool) -> [Option<bool>; 2] {
         let mode = if is_bf16 { self.bf16 } else { self.f32 };
         [
             if mode.standard { Some(false) } else { None },
             if mode.fast_accum { Some(true) } else { None },
         ]
+    }
+}
+
+/// Outcome of probing one `(output_dtype, fast_accum)` block-scaled FP8 cuBLASLt mode.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum ProbeOutcome {
+    Supported,
+    DescriptorError(String),
+    HeuristicError(String),
+    NoCandidates,
+    LaunchFailed {
+        tried: usize,
+        last_error: String,
+    },
+    ReadbackError(String),
+    NonFinite,
+    SignalTooLow {
+        max_abs_ref: f32,
+    },
+    ToleranceExceeded {
+        max_abs_err: f32,
+        max_abs_ref: f32,
+        rel_tol: f32,
+    },
+}
+
+impl ProbeOutcome {
+    pub(super) const fn is_supported(&self) -> bool {
+        matches!(self, Self::Supported)
+    }
+
+    pub(super) fn summary(&self) -> String {
+        match self {
+            Self::Supported => "ok".to_owned(),
+            Self::DescriptorError(err) => format!("descriptor_error({err})"),
+            Self::HeuristicError(err) => format!("heuristic_error({err})"),
+            Self::NoCandidates => "no_candidates".to_owned(),
+            Self::LaunchFailed { tried, last_error } => {
+                format!("launch_failed(tried={tried}, last={last_error})")
+            }
+            Self::ReadbackError(err) => format!("readback_error({err})"),
+            Self::NonFinite => "non_finite".to_owned(),
+            Self::SignalTooLow { max_abs_ref } => format!("low_signal(ref={max_abs_ref:.3e})"),
+            Self::ToleranceExceeded {
+                max_abs_err,
+                max_abs_ref,
+                rel_tol,
+            } => format!(
+                "tolerance_exceeded(err={max_abs_err:.3e}, ref={max_abs_ref:.3e}, tol={rel_tol:.3e})"
+            ),
+        }
     }
 }
 
@@ -249,6 +304,12 @@ impl State {
             return cached;
         }
         let Some(context) = context else {
+            tracing::info!(
+                target: "infer::cuda",
+                ordinal = self.ordinal,
+                reason = "cublaslt_unavailable_or_arch_unsupported",
+                "cuBLASLt BLK128x128_32F x VEC128_32F unavailable; using native MMA"
+            );
             let none = VerifiedBlockModes::default();
             self.record_verified(none);
             return none;
@@ -256,11 +317,11 @@ impl State {
         let verified = match verify_block_fp8_on_device(context, device, kernels, scratch) {
             Ok(modes) => modes,
             Err(reason) => {
-                tracing::debug!(
-                    target: "infer::tuning",
+                tracing::warn!(
+                    target: "infer::cuda",
                     ordinal = self.ordinal,
                     %reason,
-                    "cuBLASLt block-scaled FP8 probe declined; using native MMA"
+                    "cuBLASLt BLK128x128_32F x VEC128_32F probe failed before mode checks; using native MMA"
                 );
                 VerifiedBlockModes::default()
             }
@@ -465,6 +526,77 @@ fn capture_block_candidate_graph(
     Ok(Some(graph))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Evaluates heuristic candidates for one accumulation mode against the current best"
+)]
+fn benchmark_mode_candidates(
+    context: &Arc<Context>,
+    device: &CudaDevice,
+    scratch: &mut Option<(Allocation<u8>, usize)>,
+    gemm: BlockGemm<'_>,
+    shape: Shape,
+    (fast_accum, max_ws): (bool, u64),
+    baseline_graph: &mut Option<Graph>,
+    best: &mut Option<(Arc<Prepared>, f32, bool)>,
+) -> Result<()> {
+    let descriptors = match make_descriptors_with_scales(
+        context,
+        shape,
+        (BLK128X128_32F, VEC128_32F),
+        Some(gemm.scale_pointers()),
+        gemm.output.cu_dtype(),
+        fast_accum,
+    ) {
+        Ok(descriptors) => descriptors,
+        Err(reason) => {
+            tracing::debug!(
+                target: "infer::tuning",
+                m = shape.m,
+                n = shape.n,
+                k = shape.k,
+                bf16 = gemm.output.is_bf16(),
+                fast_accum,
+                %reason,
+                "block FP8 cuBLASLt descriptor declined for shape"
+            );
+            return Ok(());
+        }
+    };
+    let Ok(candidates) = heuristic_candidates_with_workspace(context, &descriptors, max_ws) else {
+        return Ok(());
+    };
+    for candidate in &candidates {
+        if candidate.state != SUCCESS || candidate.workspace > MAX_WORKSPACE_BYTES {
+            continue;
+        }
+        let prepared = Arc::new(Prepared {
+            descriptors: Arc::clone(&descriptors),
+            algo: candidate.algo,
+            workspace: candidate.workspace,
+        });
+        let Some(graph) = capture_block_candidate_graph(context, device, scratch, gemm, &prepared)?
+        else {
+            continue;
+        };
+        match baseline_graph.as_ref() {
+            None => {
+                *baseline_graph = Some(graph);
+                *best = Some((prepared, 1.0, fast_accum));
+            }
+            Some(base) => {
+                if let Ok(times) = measure_streaming(device, base, &graph) {
+                    let prev = best.as_ref().map_or(1.0, |(_, speedup, _)| *speedup);
+                    if times.speedup >= MIN_BLOCK_FP8_SPEEDUP && times.speedup > prev {
+                        *best = Some((prepared, times.speedup, fast_accum));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn select_best_candidate(
     context: &Arc<Context>,
     device: &CudaDevice,
@@ -480,53 +612,25 @@ fn select_best_candidate(
         same_context(context, pointer)?;
     }
     let max_ws = u64::try_from(MAX_WORKSPACE_BYTES).map_err(|e| error(e.to_string()))?;
-    let mut best: Option<(Arc<Prepared>, f32)> = None;
+    let mut best: Option<(Arc<Prepared>, f32, bool)> = None;
     let mut baseline_graph = None;
     for fast_accum in modes
         .fast_accum_modes(gemm.output.is_bf16())
         .into_iter()
         .flatten()
     {
-        let descriptors = make_descriptors_with_scales(
+        benchmark_mode_candidates(
             context,
+            device,
+            scratch,
+            gemm,
             shape,
-            (BLK128X128_32F, VEC128_32F),
-            Some(gemm.scale_pointers()),
-            gemm.output.cu_dtype(),
-            fast_accum,
+            (fast_accum, max_ws),
+            &mut baseline_graph,
+            &mut best,
         )?;
-        let candidates = heuristic_candidates_with_workspace(context, &descriptors, max_ws)?;
-        for candidate in &candidates {
-            if candidate.state != SUCCESS || candidate.workspace > MAX_WORKSPACE_BYTES {
-                continue;
-            }
-            let prepared = Arc::new(Prepared {
-                descriptors: Arc::clone(&descriptors),
-                algo: candidate.algo,
-                workspace: candidate.workspace,
-            });
-            let Some(graph) =
-                capture_block_candidate_graph(context, device, scratch, gemm, &prepared)?
-            else {
-                continue;
-            };
-            match &baseline_graph {
-                None => {
-                    baseline_graph = Some(graph);
-                    best = Some((prepared, 1.0));
-                }
-                Some(base) => {
-                    if let Ok(times) = measure_streaming(device, base, &graph) {
-                        let prev = best.as_ref().map_or(1.0, |(_, speedup)| *speedup);
-                        if times.speedup >= MIN_BLOCK_FP8_SPEEDUP && times.speedup > prev {
-                            best = Some((prepared, times.speedup));
-                        }
-                    }
-                }
-            }
-        }
     }
-    if let Some((_, speedup)) = &best
+    if let Some((_, speedup, fast_accum)) = &best
         && *speedup > 1.0
     {
         tracing::debug!(
@@ -535,11 +639,12 @@ fn select_best_candidate(
             n = shape.n,
             k = shape.k,
             bf16 = gemm.output.is_bf16(),
+            fast_accum = *fast_accum,
             speedup,
             "block FP8 cuBLASLt candidate replaced heuristic default"
         );
     }
-    Ok(best.map(|(prepared, _)| prepared))
+    Ok(best.map(|(prepared, _, _)| prepared))
 }
 
 struct GemmFp8Block {
@@ -619,6 +724,47 @@ fn run_native_verify_ref(
     device.runtime().read(&d_out_ref)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Probes standard and FAST_ACCUM modes for one output dtype"
+)]
+fn probe_output_modes(
+    context: &Arc<Context>,
+    device: &CudaDevice,
+    scratch: &mut Option<(Allocation<u8>, usize)>,
+    shape: Shape,
+    ptrs: ([u64; GEMM_OPERANDS], [u64; 2]),
+    expected: &[f32],
+    (output_dtype, rel_tol): (i32, f32),
+    read_output: &dyn Fn() -> Result<Vec<f32>>,
+) -> (BlockAccumModes, ProbeOutcome, ProbeOutcome) {
+    let standard = probe_block_mode(
+        context,
+        device,
+        scratch,
+        shape,
+        ptrs,
+        expected,
+        (output_dtype, false, rel_tol),
+        read_output,
+    );
+    let fast_accum = probe_block_mode(
+        context,
+        device,
+        scratch,
+        shape,
+        ptrs,
+        expected,
+        (output_dtype, true, rel_tol),
+        read_output,
+    );
+    let modes = BlockAccumModes {
+        standard: standard.is_supported(),
+        fast_accum: fast_accum.is_supported(),
+    };
+    (modes, standard, fast_accum)
+}
+
 fn verify_block_fp8_on_device(
     context: &Arc<Context>,
     device: &CudaDevice,
@@ -661,19 +807,6 @@ fn verify_block_fp8_on_device(
         d_w.operand().address(),
         d_out_bf16.buffer().address(),
     ];
-    let mut probe =
-        |ptrs, out_dtype, fast_accum, rel_tol, out_reader: &dyn Fn() -> Result<Vec<f32>>| {
-            probe_block_mode(
-                context,
-                device,
-                scratch,
-                shape,
-                (ptrs, scale_ptrs),
-                &got_ref,
-                (out_dtype, fast_accum, rel_tol),
-                out_reader,
-            )
-        };
     let read_f32 = || device.runtime().read(&d_out_f32);
     let read_bf16 = || {
         device
@@ -681,40 +814,27 @@ fn verify_block_fp8_on_device(
             .read(&d_out_bf16)
             .map(|vals| vals.into_iter().map(bf16::to_f32).collect())
     };
-    let modes = VerifiedBlockModes {
-        f32: BlockAccumModes {
-            standard: probe(
-                f32_ptrs,
-                TYPE_F32,
-                false,
-                VERIFY_RELATIVE_TOLERANCE_F32,
-                &read_f32,
-            )?,
-            fast_accum: probe(
-                f32_ptrs,
-                TYPE_F32,
-                true,
-                VERIFY_RELATIVE_TOLERANCE_F32,
-                &read_f32,
-            )?,
-        },
-        bf16: BlockAccumModes {
-            standard: probe(
-                bf16_ptrs,
-                TYPE_BF16,
-                false,
-                VERIFY_RELATIVE_TOLERANCE_BF16,
-                &read_bf16,
-            )?,
-            fast_accum: probe(
-                bf16_ptrs,
-                TYPE_BF16,
-                true,
-                VERIFY_RELATIVE_TOLERANCE_BF16,
-                &read_bf16,
-            )?,
-        },
-    };
+    let (f32, f32_std, f32_fast) = probe_output_modes(
+        context,
+        device,
+        scratch,
+        shape,
+        (f32_ptrs, scale_ptrs),
+        &got_ref,
+        (TYPE_F32, VERIFY_RELATIVE_TOLERANCE_F32),
+        &read_f32,
+    );
+    let (bf16, bf16_std, bf16_fast) = probe_output_modes(
+        context,
+        device,
+        scratch,
+        shape,
+        (bf16_ptrs, scale_ptrs),
+        &got_ref,
+        (TYPE_BF16, VERIFY_RELATIVE_TOLERANCE_BF16),
+        &read_bf16,
+    );
+    let modes = VerifiedBlockModes { f32, bf16 };
     tracing::info!(
         target: "infer::cuda",
         ordinal = device.ordinal(),
@@ -722,6 +842,10 @@ fn verify_block_fp8_on_device(
         f32_fast_accum = modes.f32.fast_accum,
         bf16 = modes.bf16.standard,
         bf16_fast_accum = modes.bf16.fast_accum,
+        f32_status = %f32_std.summary(),
+        f32_fast_accum_status = %f32_fast.summary(),
+        bf16_status = %bf16_std.summary(),
+        bf16_fast_accum_status = %bf16_fast.summary(),
         "probed cuBLASLt BLK128x128_32F x VEC128_32F modes"
     );
     Ok(modes)
@@ -740,53 +864,96 @@ fn probe_block_mode(
     expected: &[f32],
     (output_dtype, fast_accum, rel_tol): (i32, bool, f32),
     read_output: &dyn Fn() -> Result<Vec<f32>>,
-) -> Result<bool> {
-    device
-        .reclaim_barrier(ColdPath::tuning())
-        .map_err(|e| error(e.to_string()))?;
-    let descriptors = make_descriptors_with_scales(
+) -> ProbeOutcome {
+    if let Err(err) = device.reclaim_barrier(ColdPath::tuning()) {
+        return ProbeOutcome::LaunchFailed {
+            tried: 0,
+            last_error: err.to_string(),
+        };
+    }
+    let descriptors = match make_descriptors_with_scales(
         context,
         shape,
         (BLK128X128_32F, VEC128_32F),
         Some(scale_ptrs),
         output_dtype,
         fast_accum,
-    )?;
-    let max_ws = u64::try_from(MAX_WORKSPACE_BYTES).map_err(|e| error(e.to_string()))?;
-    let candidates = heuristic_candidates_with_workspace(context, &descriptors, max_ws)?;
+    ) {
+        Ok(descriptors) => descriptors,
+        Err(err) => return ProbeOutcome::DescriptorError(err.to_string()),
+    };
+    let Ok(max_ws) = u64::try_from(MAX_WORKSPACE_BYTES) else {
+        return ProbeOutcome::HeuristicError("workspace bound overflow".to_owned());
+    };
+    let candidates = match heuristic_candidates_with_workspace(context, &descriptors, max_ws) {
+        Ok(candidates) => candidates,
+        Err(err) => return ProbeOutcome::HeuristicError(err.to_string()),
+    };
+    let mut tried = 0_usize;
+    let mut last_error = String::new();
     let mut ran = false;
     for candidate in &candidates {
         if candidate.state != SUCCESS || candidate.workspace > MAX_WORKSPACE_BYTES {
             continue;
         }
+        tried += 1;
         let prepared = Prepared {
             descriptors: Arc::clone(&descriptors),
             algo: candidate.algo,
             workspace: candidate.workspace,
         };
-        let workspace = ensure_workspace_slot(device, scratch, prepared.workspace)?;
-        if launch(context, &prepared, pointers, Some(scale_ptrs), workspace).is_ok() {
-            device
-                .reclaim_barrier(ColdPath::tuning())
-                .map_err(|e| error(e.to_string()))?;
-            ran = true;
-            break;
+        let workspace = match ensure_workspace_slot(device, scratch, prepared.workspace) {
+            Ok(ws) => ws,
+            Err(err) => {
+                last_error = err.to_string();
+                continue;
+            }
+        };
+        match launch(context, &prepared, pointers, Some(scale_ptrs), workspace) {
+            Ok(()) => match device.reclaim_barrier(ColdPath::tuning()) {
+                Ok(()) => {
+                    ran = true;
+                    break;
+                }
+                Err(err) => last_error = err.to_string(),
+            },
+            Err(err) => last_error = err.to_string(),
         }
     }
-    if !ran {
-        return Ok(false);
+    if tried == 0 {
+        return ProbeOutcome::NoCandidates;
     }
-    let got = read_output()?;
+    if !ran {
+        return ProbeOutcome::LaunchFailed { tried, last_error };
+    }
+    let got = match read_output() {
+        Ok(got) => got,
+        Err(err) => return ProbeOutcome::ReadbackError(err.to_string()),
+    };
+    check_probe_numerics(&got, expected, rel_tol)
+}
+
+pub(super) fn check_probe_numerics(got: &[f32], expected: &[f32], rel_tol: f32) -> ProbeOutcome {
     let mut max_abs_err = 0.0_f32;
     let mut max_abs_ref = 0.0_f32;
     for (&actual, &ref_val) in got.iter().zip(expected) {
         if !actual.is_finite() || !ref_val.is_finite() {
-            return Ok(false);
+            return ProbeOutcome::NonFinite;
         }
         max_abs_err = max_abs_err.max((actual - ref_val).abs());
         max_abs_ref = max_abs_ref.max(ref_val.abs());
     }
-    Ok(max_abs_ref >= VERIFY_MIN_SIGNAL && max_abs_err <= rel_tol * max_abs_ref)
+    if max_abs_ref < VERIFY_MIN_SIGNAL {
+        return ProbeOutcome::SignalTooLow { max_abs_ref };
+    }
+    if max_abs_err > rel_tol * max_abs_ref {
+        return ProbeOutcome::ToleranceExceeded {
+            max_abs_err,
+            max_abs_ref,
+            rel_tol,
+        };
+    }
+    ProbeOutcome::Supported
 }
 
 #[expect(

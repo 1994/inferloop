@@ -135,7 +135,7 @@ fn resolve_projection_cell(
     };
     let block_fp8_lt = fact.format == Format::Fp8Block
         && fact.has_compact_fp8_scale
-        && (model.block_fp8_lt || prepared.uses_vendor_fp8_block(shape));
+        && (model.block_fp8_lt || prepared.uses_vendor_fp8_block_any(shape));
     let owner_plan = match plan {
         NodePlan::Covered { by } => plans.get(by).copied().unwrap_or(plan),
         other => other,

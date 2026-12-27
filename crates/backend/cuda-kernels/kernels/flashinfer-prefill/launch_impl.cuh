@@ -503,4 +503,55 @@ __device__ __forceinline__ void stage_nvfp4_block(
 }
 #endif
 
+// Zero disjoint inactive BF16 row ranges [0, lead_end) and [tail_start, lanes) in a grid-stride
+// loop with 128-bit vector stores when 16-byte aligned; returns immediately on full chunks.
+__device__ __forceinline__ void zero_bf16_inactive_impl(
+    __nv_bfloat16* __restrict__ output,
+    const int* __restrict__ metadata,
+    unsigned lanes,
+    unsigned heads,
+    unsigned dim) {
+    const int lanes_i = int(lanes);
+    const int count = metadata[1];
+    const int base_pos = metadata[0] + metadata[2];
+    if (count >= lanes_i && base_pos >= 0) {
+        return;
+    }
+    const int lead_end = base_pos < 0
+        ? (base_pos <= -lanes_i ? lanes_i : -base_pos)
+        : 0;
+    const int active_end = count <= 0 ? 0 : (count >= lanes_i ? lanes_i : count);
+    const int tail_start = lead_end > active_end ? lead_end : active_end;
+
+    const size_t row_elems = size_t(heads) * dim;
+    const size_t lead_elems = size_t(lead_end) * row_elems;
+    const size_t tail_begin = size_t(tail_start) * row_elems;
+    const size_t total_elems = size_t(lanes) * row_elems;
+    const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = size_t(gridDim.x) * blockDim.x;
+
+    if ((reinterpret_cast<size_t>(output) & 15u) == 0u && (row_elems & 7u) == 0u) {
+        uint4* __restrict__ out_v = reinterpret_cast<uint4*>(output);
+        const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+        const size_t lead_vecs = lead_elems >> 3u;
+        const size_t tail_begin_vecs = tail_begin >> 3u;
+        const size_t total_vecs = total_elems >> 3u;
+        for (size_t i = index; i < lead_vecs; i += stride) {
+            out_v[i] = zero4;
+        }
+        for (size_t i = tail_begin_vecs + index; i < total_vecs; i += stride) {
+            out_v[i] = zero4;
+        }
+        return;
+    }
+
+    const __nv_bfloat16 zero = __float2bfloat16(0.0f);
+    for (size_t i = index; i < lead_elems; i += stride) {
+        output[i] = zero;
+    }
+    for (size_t i = tail_begin + index; i < total_elems; i += stride) {
+        output[i] = zero;
+    }
+}
+
 }  // namespace

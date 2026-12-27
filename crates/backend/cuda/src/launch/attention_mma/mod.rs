@@ -33,6 +33,10 @@ const RESIDENT_BLOCKS_PER_SM: u32 = 8;
 const CTA_TILE_Q: u32 = 64;
 const PREFILL_WARPS_Q: u32 = 4;
 const WARP_THREADS: u32 = 32;
+/// BF16 elements zeroed per 128-bit `uint4` store in `zero_fi_inactive_bf16`.
+const ZERO_INACTIVE_VEC_ELEMS: usize = 8;
+/// Maximum launches emitted by one direct-BF16 prefill recording (`prepare_used`, `prefill`, `zero_inactive`).
+const BF16_MAX_LAUNCHES: usize = 3;
 /// Version of the `FlashInfer` host launch contract.
 const HOST_CONTRACT: &str = "flashinfer-prefill-launch-v4";
 /// Version of the F32-cache bridge contract.
@@ -43,6 +47,16 @@ const F32_HOST_CONTRACT: &str = "flashinfer-prefill-f32-launch-v1";
 pub enum Arithmetic {
     Bf16,
     F16,
+}
+
+/// Whether [`Support::record_bf16`] launches `prepare_fi_used` or reuses the `used` header
+/// already populated earlier in the same graph capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsedHeader {
+    /// Emit `prepare_fi_used` immediately before the prefill kernel.
+    Emit,
+    /// Reuse `scratch.used` already written for the same `(metadata, rows, lanes)` in this graph.
+    Prepared,
 }
 
 impl Arithmetic {
@@ -714,6 +728,10 @@ impl Support {
     }
 
     /// Record direct BF16 paged prefill without the F32 Q/O bridge.
+    ///
+    /// Pass [`UsedHeader::Prepared`] only when an earlier layer in the same captured graph already
+    /// launched `prepare_fi_used` for identical `(metadata, cache.rows(), lanes)` without an
+    /// intervening overwrite of `scratch.used`.
     /// # Errors
     /// Rejects operands the direct BF16 path does not cover or a capture failure.
     pub fn record_bf16(
@@ -723,6 +741,7 @@ impl Support {
         shape: Geometry,
         window: i32,
         variant: Variant,
+        used_header: UsedHeader,
     ) -> Result<()> {
         if !self.accepts_bf16(&b, shape, window) || self.paged_bf16.is_none() {
             return Err(rejected());
@@ -735,18 +754,6 @@ impl Support {
         let [_, _, _, _, used_ptr] = self.scratch.pointers();
         let window_left = if window > 0 { window - 1 } else { -1 };
         let sm_scale = 1.0f32 / f32::from(u16::try_from(dim).map_err(device_error)?).sqrt();
-        let prepare_used = LaunchSpec::grid_1d(
-            Arc::clone(&paged.prepare_used),
-            1,
-            1,
-            vec![
-                Argument::buffer(b.metadata),
-                Argument::Address(used_ptr),
-                Argument::U32(u32_of(rows)?),
-                Argument::U32(u32_of(lanes)?),
-            ],
-        )
-        .pinned_to_stream(self.stream);
         let (prefill_fn, smem_bytes) = Self::paged_prefill_kernel(paged, dim)?;
         let group_size = u32_of(heads / kv_heads)?;
         let prefill_grid_x = u32_of(lanes)?
@@ -785,19 +792,13 @@ impl Support {
             .pinned_to_stream(self.stream)
             .with_shared_mem(smem_bytes)
         };
-        let zero_inactive = LaunchSpec::grid_1d(
-            Arc::clone(&paged.zero_inactive),
-            u32_of((lanes * heads * dim).div_ceil(THREADS as usize))?,
-            THREADS,
-            vec![
-                Argument::buffer(b.output),
-                Argument::buffer(b.metadata),
-                Argument::U32(u32_of(lanes)?),
-                Argument::U32(u32_of(heads)?),
-                Argument::U32(u32_of(dim)?),
-            ],
-        )
-        .pinned_to_stream(self.stream);
+        let zero_inactive = self.build_zero_inactive_launch(paged, &b, (lanes, heads, dim))?;
+        let mut launches = Vec::with_capacity(BF16_MAX_LAUNCHES);
+        if used_header == UsedHeader::Emit {
+            launches.push(self.build_prepare_used_launch(paged, &b, used_ptr, rows, lanes)?);
+        }
+        launches.push(prefill);
+        launches.push(zero_inactive);
         let [keys, values] = b.cache.buffers.owners();
         let keep: Vec<Owner> = [
             b.output.owner(),
@@ -812,8 +813,61 @@ impl Support {
         .cloned()
         .chain(self.scratch.owners())
         .collect();
-        LaunchSpec::record_sequence(vec![prepare_used, prefill, zero_inactive], recording, keep)
-            .map_err(device_error)
+        LaunchSpec::record_sequence(launches, recording, keep).map_err(device_error)
+    }
+
+    fn build_prepare_used_launch(
+        &self,
+        paged: &PagedBf16Kernels,
+        b: &DecodeBf16Buffers<'_>,
+        used_ptr: u64,
+        rows: usize,
+        lanes: usize,
+    ) -> Result<LaunchSpec> {
+        let u32_of = |value: usize| u32::try_from(value).map_err(device_error);
+        Ok(LaunchSpec::grid_1d(
+            Arc::clone(&paged.prepare_used),
+            1,
+            1,
+            vec![
+                Argument::buffer(b.metadata),
+                Argument::Address(used_ptr),
+                Argument::U32(u32_of(rows)?),
+                Argument::U32(u32_of(lanes)?),
+            ],
+        )
+        .pinned_to_stream(self.stream))
+    }
+
+    fn build_zero_inactive_launch(
+        &self,
+        paged: &PagedBf16Kernels,
+        b: &DecodeBf16Buffers<'_>,
+        (lanes, heads, dim): (usize, usize, usize),
+    ) -> Result<LaunchSpec> {
+        let u32_of = |value: usize| u32::try_from(value).map_err(device_error);
+        let total_elems = lanes * heads * dim;
+        let vec_elems = if total_elems.is_multiple_of(ZERO_INACTIVE_VEC_ELEMS) {
+            total_elems / ZERO_INACTIVE_VEC_ELEMS
+        } else {
+            total_elems
+        };
+        let grid = u32_of(vec_elems.div_ceil(THREADS as usize))?
+            .min(self.grid)
+            .max(1);
+        Ok(LaunchSpec::grid_1d(
+            Arc::clone(&paged.zero_inactive),
+            grid,
+            THREADS,
+            vec![
+                Argument::buffer(b.output),
+                Argument::buffer(b.metadata),
+                Argument::U32(u32_of(lanes)?),
+                Argument::U32(u32_of(heads)?),
+                Argument::U32(u32_of(dim)?),
+            ],
+        )
+        .pinned_to_stream(self.stream))
     }
 
     fn build_finish_launch(
