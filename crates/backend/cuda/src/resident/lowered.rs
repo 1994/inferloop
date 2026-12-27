@@ -16,6 +16,7 @@ use crate::resident::capture::{CaptureMode, FusedRunKind, RunState, quant_blocks
 use crate::resident::nvfp4_gemm::mlp_plan::linear_input;
 use crate::resident::nvfp4_gemm::{QuantPairPlan, QuantPairRole};
 use crate::resident::prefill_projection::DensePlan;
+use crate::resident::projection_lowering::Mode as ProjectionMode;
 use crate::resident::recurrent_lowering::Block as RecurrentBlock;
 use facts::{ModelFacts, PreparedFacts, is_ple_embedding};
 use fused::{
@@ -25,8 +26,8 @@ use infer_core::{Result, TensorId};
 use infer_ir::{DataflowGraph, FusedRun, TensorNode, TensorOp};
 use mlp::{PureMlpMerging, PureMlpPlan};
 use nodes::{
-    lower_flat_node, lower_prompt_node, lower_ragged_node, lower_self_draft_node, lower_slot_node,
-    lower_slot_verify_node, lower_verify_pair_node,
+    lower_flat_node, lower_linear_kind, lower_prompt_node, lower_ragged_node,
+    lower_self_draft_node, lower_slot_node, lower_slot_verify_node, lower_verify_pair_node,
 };
 use std::collections::BTreeSet;
 
@@ -37,6 +38,8 @@ const ROUTED_RUN_ROLES: usize = 2;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::resident) struct LoweredGraph {
     nodes: Box<[NodePlan]>,
+    lanes: usize,
+    is_prompt: bool,
 }
 
 impl LoweredGraph {
@@ -50,19 +53,25 @@ impl LoweredGraph {
         prepared: &PreparedFacts,
         mode: &LoweringMode,
     ) -> Result<Self> {
-        let nodes = match mode {
-            LoweringMode::Flat { skip_logits } => lower_flat(graph, model, prepared, *skip_logits)?,
+        let (nodes, lanes, is_prompt) = match mode {
+            LoweringMode::Flat { skip_logits } => {
+                (lower_flat(graph, model, prepared, *skip_logits)?, 1, false)
+            }
             LoweringMode::Slots {
                 lanes,
                 read_logits,
                 profiled,
                 has_external_rows,
-            } => lower_slots(
-                graph,
-                model,
-                prepared,
-                (*lanes, *read_logits, *profiled, *has_external_rows),
-            )?,
+            } => (
+                lower_slots(
+                    graph,
+                    model,
+                    prepared,
+                    (*lanes, *read_logits, *profiled, *has_external_rows),
+                )?,
+                *lanes,
+                false,
+            ),
             LoweringMode::SlotVerify {
                 slots,
                 verify,
@@ -70,18 +79,26 @@ impl LoweredGraph {
                 include_logits,
                 section,
                 fused_recurrent,
-            } => lower_slot_verify(
-                graph,
-                model,
-                prepared,
-                (*slots, *verify, *full_pool_slots),
-                (*include_logits, *section, *fused_recurrent),
-            )?,
+            } => (
+                lower_slot_verify(
+                    graph,
+                    model,
+                    prepared,
+                    (*slots, *verify, *full_pool_slots),
+                    (*include_logits, *section, *fused_recurrent),
+                )?,
+                slots * verify,
+                false,
+            ),
             LoweringMode::VerifyPair {
                 lanes,
                 prefill,
                 shared_arena,
-            } => lower_verify_pair(graph, model, prepared, (*lanes, *prefill, *shared_arena))?,
+            } => (
+                lower_verify_pair(graph, model, prepared, (*lanes, *prefill, *shared_arena))?,
+                *lanes,
+                false,
+            ),
             LoweringMode::Prompt {
                 lanes,
                 include_logits,
@@ -91,31 +108,45 @@ impl LoweredGraph {
                 external_rows_len,
                 has_media_features,
                 retained,
-            } => lower_prompt(
-                graph,
-                model,
-                prepared,
-                (*lanes, *include_logits, *profiled, *single_row_logits),
-                (*has_external_rows, *external_rows_len, *has_media_features),
-                retained.as_ref(),
-            )?,
-            LoweringMode::Ragged { bucket } => lower_ragged(graph, model, prepared, *bucket)?,
+            } => (
+                lower_prompt(
+                    graph,
+                    model,
+                    prepared,
+                    (*lanes, *include_logits, *profiled, *single_row_logits),
+                    (*has_external_rows, *external_rows_len, *has_media_features),
+                    retained.as_ref(),
+                )?,
+                *lanes,
+                true,
+            ),
+            LoweringMode::Ragged { bucket } => (
+                lower_ragged(graph, model, prepared, *bucket)?,
+                *bucket,
+                true,
+            ),
             LoweringMode::SelfDraft {
                 slots,
                 budget,
                 is_draft,
                 include_logits,
                 lora_targets,
-            } => lower_self_draft(
-                graph,
-                model,
-                prepared,
-                (*slots, *budget, *is_draft, *include_logits),
-                lora_targets,
-            )?,
+            } => (
+                lower_self_draft(
+                    graph,
+                    model,
+                    prepared,
+                    (*slots, *budget, *is_draft, *include_logits),
+                    lora_targets,
+                )?,
+                slots * budget,
+                false,
+            ),
         };
         Ok(Self {
             nodes: nodes.into_boxed_slice(),
+            lanes,
+            is_prompt,
         })
     }
 
@@ -130,6 +161,37 @@ impl LoweredGraph {
     #[must_use]
     pub(in crate::resident) fn node(&self, index: usize) -> Option<NodePlan> {
         self.nodes.get(index).copied()
+    }
+
+    /// Pure projection lowering for a linear node at `index`, derived from this lowered graph's
+    /// plan and capture width. Returns `None` when `index` is not a loaded linear projection.
+    #[must_use]
+    pub(in crate::resident) fn linear_lowering(
+        &self,
+        index: usize,
+        graph: &DataflowGraph,
+        model: &ModelFacts,
+    ) -> Option<LinearLowering> {
+        let plan = self.node(index)?;
+        let node = graph.nodes.get(index)?;
+        if !node.states.is_empty() || node.outputs.len() != 1 {
+            return None;
+        }
+        let _ = linear_input(node)?;
+        let &fact = node
+            .inputs
+            .get(1)
+            .and_then(|id| model.projections.get(id))?;
+        let [outputs, _] = fact.shape;
+        let columns = fact.logical_columns();
+        let (mode, rows) = if matches!(plan, NodePlan::Projection(ProjectionPlan::PromptLogits)) {
+            (ProjectionMode::Logits, 1)
+        } else if self.is_prompt {
+            (ProjectionMode::Prompt, self.lanes)
+        } else {
+            (ProjectionMode::Single, 1)
+        };
+        Some(lower_linear_kind(fact, mode, [rows, outputs, columns]))
     }
 
     /// Number of lowered graph nodes.
@@ -240,6 +302,21 @@ pub(in crate::resident) enum MlpDownKind {
     NativePrequantized,
     Swiglu,
     SwigluFp8Bf16,
+}
+
+/// Pure projection kernel family produced by `projection_lowering::lower` for one linear node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::resident) enum LinearLowering {
+    Matvec,
+    PoolDense,
+    Rows,
+    PromptDense { delegated: bool },
+    Fp8Token { logits_row: bool },
+    Fp4,
+    PromptFp8,
+    PromptFp4,
+    PromptGrouped,
+    Fallback,
 }
 
 /// Standalone linear projection lowering plan.

@@ -19,6 +19,7 @@ from layout import (
     check_host_architecture_names,
     check_kernel_catalog_declarations,
     check_launcher_blindness,
+    check_lowering_ownership,
     check_model_name_ratchet,
     check_node_views,
     check_ownership,
@@ -409,6 +410,98 @@ class BackflowRatchetTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(SystemExit, "use resident/walk.rs"):
             check_graph_walks(root)
+
+    def test_lowering_primitives_stay_inside_resident_lowered(self):
+        allowed = {
+            f"{CUDA_HOST}/resident/lowered.rs": "use super::dispatch::dispatch32_with;\n",
+            f"{CUDA_HOST}/resident/lowered/nodes.rs": (
+                "use crate::resident::attention_lowering::lower as lower_attn;\n"
+                "use crate::resident::recurrent_lowering::lower as lower_rec;\n"
+                "let _ = dispatch32_with(node, f, g);\n"
+            ),
+            f"{CUDA_HOST}/resident/lowered/fused.rs": (
+                "use crate::resident::capture::FUSED_RUN_ORDER;\nfor entry in FUSED_RUN_ORDER {}\n"
+            ),
+            f"{CUDA_HOST}/resident/attention_lowering.rs": "pub fn lower() {}\n",
+            f"{CUDA_HOST}/resident/recurrent_lowering.rs": "pub fn lower() {}\n",
+            f"{CUDA_HOST}/resident/dispatch.rs": "pub fn dispatch32_with() {}\n",
+            f"{CUDA_HOST}/resident/capture.rs": (
+                "/// Docs mention FUSED_RUN_ORDER.\npub const FUSED_RUN_ORDER: &[usize] = &[];\n"
+            ),
+            f"{CUDA_HOST}/resident/capture/attention.rs": (
+                "use crate::resident::attention_lowering::{Lowering, decode_plan};\n"
+                "#[cfg(test)] use crate::resident::attention_lowering::lower;\n"
+            ),
+            f"{CUDA_HOST}/resident/capture/state.rs": (
+                "use crate::resident::recurrent_lowering::{Delta, Lowering, Recurrence};\n"
+            ),
+            f"{CUDA_HOST}/registry.rs": (
+                'const MAP: (&str, &str) = ("attention_lowering::lower", '
+                '"recurrent_lowering::lower");\n'
+            ),
+            f"{CUDA_HOST}/resident/tests/lowering.rs": (
+                "use super::super::attention_lowering::lower;\n"
+                "let _ = dispatch32(node, weights);\n"
+                "let _ = FUSED_RUN_ORDER;\n"
+            ),
+        }
+        check_lowering_ownership(self.tree(allowed))
+        for relative, text, expected in (
+            (
+                "resident/capture/attention.rs",
+                "let _ = attention_lowering::lower(mode, None, prep);\n",
+                "attention_lowering::lower",
+            ),
+            (
+                "resident/capture/attention.rs",
+                "use crate::resident::attention_lowering::{Lowering, lower as l};\n",
+                "attention_lowering::lower",
+            ),
+            (
+                "resident/capture/attention.rs",
+                "use crate::resident::attention_lowering::*;\n",
+                "attention_lowering::lower",
+            ),
+            (
+                "resident/capture/state.rs",
+                "let _ = recurrent_lowering::lower(rec, mode);\n",
+                "recurrent_lowering::lower",
+            ),
+            (
+                "resident/recurrent_prefill/workspace.rs",
+                "use super::super::recurrent_lowering::{Lowering, lower};\n",
+                "recurrent_lowering::lower",
+            ),
+            (
+                "resident/planning/dispatch_audit.rs",
+                "use crate::resident::dispatch::{Dispatch32, dispatch32};\n",
+                "dispatch32",
+            ),
+            (
+                "resident/batch/prompt.rs",
+                "let _ = dispatch32_with(node, f, g);\n",
+                "dispatch32",
+            ),
+            (
+                "resident/batch/slots.rs",
+                "use super::dispatch::*;\n",
+                "dispatch32",
+            ),
+            (
+                "resident/batch/slots.rs",
+                "for entry in FUSED_RUN_ORDER {}\n",
+                "FUSED_RUN_ORDER",
+            ),
+            (
+                "resident/capture.rs",
+                "pub const FUSED_RUN_ORDER: &[usize] = &[];\n"
+                "fn run() { for _ in FUSED_RUN_ORDER {} }\n",
+                "uses FUSED_RUN_ORDER outside its declaration",
+            ),
+        ):
+            root = self.tree({**allowed, f"{CUDA_HOST}/{relative}": text})
+            with self.subTest((relative, expected)), self.assertRaisesRegex(SystemExit, expected):
+                check_lowering_ownership(root)
 
     def test_capture_literals_stay_in_constructors_and_may_only_shrink(self):
         home = (

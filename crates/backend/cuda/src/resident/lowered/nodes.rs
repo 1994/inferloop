@@ -1,8 +1,8 @@
 //! Pure load-time lowering of standalone Projection, Attention, Recurrent, Batched, and `PerLane` nodes.
-use super::facts::{ModelFacts, PreparedFacts};
+use super::facts::{ModelFacts, PreparedFacts, ProjectionFact};
 use super::{
-    AttentionPlan, NodePlan, PerLaneAttentionKind, PrefillAttentionKind, ProjectionPlan,
-    RecurrentPlan, SlotVerifyRecurrentKind,
+    AttentionPlan, LinearLowering, NodePlan, PerLaneAttentionKind, PrefillAttentionKind,
+    ProjectionPlan, RecurrentPlan, SlotVerifyRecurrentKind,
 };
 use crate::constants::{AUX_KERNEL_TILE, GDN_PROJECTED_INPUTS, METADATA_FIELDS};
 use crate::resident::arena::{ArenaLayout, operand_elements};
@@ -14,6 +14,9 @@ use crate::resident::attention_lowering::{
 use crate::resident::dense_attention::{AttentionKind, AttentionNode};
 use crate::resident::dispatch::{Dispatch32, dispatch32_with};
 use crate::resident::nvfp4_gemm::mlp_plan::linear_input;
+use crate::resident::projection_lowering::{
+    Lowering as ProjectionLowering, Mode as ProjectionMode, Quantized, lower as lower_projection,
+};
 use crate::resident::recurrent_lowering::{
     Block as RecurrentBlock, Chunk, Lowering as RecurrentLowering, Mode as RecurrentMode,
     Recurrence, lower as lower_recurrent,
@@ -22,6 +25,7 @@ use crate::resident::recurrent_parameters::covers;
 use crate::resident::weights::activation::ActivationDtype;
 use crate::resident::weights::format::Format;
 use crate::strategy::projection::vendor_dense;
+use crate::tuning::projection_budget::ProjectionShape;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
     MAX_DENSE_SEGMENT_ROWS, NARROW_GRANULE, PoolDeltaPlan, VERIFY_LANES,
@@ -739,5 +743,31 @@ fn dispatch_batched_or_row(node: &TensorNode, model: &ModelFacts) -> NodePlan {
     match dispatch_node(node, model) {
         Dispatch32::Batched => NodePlan::Batched,
         Dispatch32::Linear | Dispatch32::Row => NodePlan::PerLane,
+    }
+}
+
+/// Pure projection lowering for one linear node in `mode` at `[rows, outputs, columns]`.
+pub(super) fn lower_linear_kind(
+    fact: ProjectionFact,
+    mode: ProjectionMode,
+    shape: ProjectionShape,
+) -> LinearLowering {
+    let [rows, outputs, columns] = shape;
+    match lower_projection(fact.format, fact.activation, mode, shape) {
+        Ok(ProjectionLowering::Matvec) => LinearLowering::Matvec,
+        Ok(ProjectionLowering::PoolDense(_)) => LinearLowering::PoolDense,
+        Ok(ProjectionLowering::Rows(_)) => LinearLowering::Rows,
+        Ok(ProjectionLowering::PromptDense) => LinearLowering::PromptDense {
+            delegated: vendor_dense(rows, outputs, columns)
+                && rows.saturating_mul(columns).is_multiple_of(NARROW_GRANULE),
+        },
+        Ok(ProjectionLowering::Quantized(Quantized::Fp8Token)) => LinearLowering::Fp8Token {
+            logits_row: matches!(mode, ProjectionMode::Logits),
+        },
+        Ok(ProjectionLowering::Quantized(Quantized::Fp4(_))) => LinearLowering::Fp4,
+        Ok(ProjectionLowering::PromptFp8) => LinearLowering::PromptFp8,
+        Ok(ProjectionLowering::PromptFp4) => LinearLowering::PromptFp4,
+        Ok(ProjectionLowering::PromptGrouped) => LinearLowering::PromptGrouped,
+        _ => LinearLowering::Fallback,
     }
 }

@@ -5,3 +5,6 @@ pub mod dispatch_audit;
 pub mod draft_quote;
 pub mod state_recipe;
 pub(in crate::resident) mod validation;
+
+#[cfg(test)]
+mod tests;

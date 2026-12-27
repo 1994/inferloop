@@ -1,7 +1,4 @@
 //! How a prompt capture records each graph node.
-use super::ProgramWeights;
-use super::weights::experts::ExpertStorage;
-use crate::mlp::ProjectionWeight;
 use infer_core::TensorId;
 use infer_ir::{TensorNode, TensorOp};
 
@@ -13,7 +10,7 @@ pub(in crate::resident) enum Dispatch32 {
     Row,
 }
 
-/// Pure form of [`dispatch32`] reading constant-input and batched-expert predicates directly.
+/// Pure batched-vs-row node dispatch reading constant-input and batched-expert predicates directly.
 pub(in crate::resident) fn dispatch32_with(
     node: &TensorNode,
     is_constant: impl Fn(TensorId) -> bool,
@@ -64,28 +61,4 @@ pub(in crate::resident) fn dispatch32_with(
     } else {
         Dispatch32::Row
     }
-}
-
-/// Batched recording needs every data input as a `[32, size]` slot; a constant
-/// data input is a single row and degrades the node to per-lane recording.
-/// Norm weights stay shared constants and never degrade the node.
-pub(super) fn dispatch32(node: &TensorNode, weights: &ProgramWeights) -> Dispatch32 {
-    dispatch32_with(
-        node,
-        |id| weights.constants.contains_key(&id),
-        |bank_id| {
-            weights
-                .expert_banks
-                .get(&bank_id)
-                .is_some_and(|bank| match &bank.projection {
-                    ExpertStorage::Projection(
-                        ProjectionWeight::Dense(_)
-                        | ProjectionWeight::Fp8(..)
-                        | ProjectionWeight::Fp8Block(..),
-                    ) => true,
-                    ExpertStorage::Projection(_) => false,
-                    _ => true,
-                })
-        },
-    )
 }

@@ -5,7 +5,8 @@ mod modes;
 mod shapes;
 
 use super::facts::{
-    ExpertBankFact, ExpertBankKind, KernelSupport, ModelFacts, PreparedFacts, ProjectionFact,
+    ExpertAuditStorage, ExpertBankFact, ExpertBankKind, KernelSupport, ModelFacts, PreparedFacts,
+    ProjectionFact,
 };
 use crate::resident::weights::ActivationQuantization;
 use crate::resident::weights::activation::ActivationDtype;
@@ -236,6 +237,7 @@ fn fp4_fact(outputs: usize, columns: usize) -> ProjectionFact {
 fn nvfp4_bank(experts: usize) -> ExpertBankFact {
     ExpertBankFact {
         kind: ExpertBankKind::Nvfp4,
+        audit_storage: ExpertAuditStorage::Nvfp4,
         experts,
         quantized_inputs: true,
         batched_dispatch: true,
