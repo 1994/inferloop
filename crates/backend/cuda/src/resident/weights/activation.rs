@@ -4,6 +4,7 @@ use crate::constants::CONV_KERNEL_SIZE;
 use crate::constants::F32_BYTES;
 use crate::kernel_source::runtime::bf16;
 use crate::mlp::ProjectionWeight;
+use crate::resident::dense_attention::AttentionKind;
 use infer_ir::DataflowGraph;
 use infer_ir::RouteScoring;
 use infer_ir::TensorOp;
@@ -59,44 +60,45 @@ impl ActivationDtype {
         {
             return Self::F32;
         }
-        let all_supported = graph.nodes.iter().all(|node| match &node.op {
-            TensorOp::Conv { kernel, .. } => *kernel == CONV_KERNEL_SIZE,
-            TensorOp::Embedding
-            | TensorOp::Linear
-            | TensorOp::Norm { .. }
-            | TensorOp::GatedNorm { .. }
-            | TensorOp::Rope { .. }
-            | TensorOp::Silu
-            | TensorOp::Sigmoid
-            | TensorOp::Add
-            | TensorOp::Multiply
-            | TensorOp::MediaFeature { .. }
-            | TensorOp::Delta { .. }
-            | TensorOp::Attention {
-                bias: None,
-                sinks: false,
-                ..
+        let all_supported = graph.nodes.iter().all(|node| {
+            if let Some(kind) = AttentionKind::of(node) {
+                return !kind.has_bias_or_sinks();
             }
-            | TensorOp::Split { .. }
-            | TensorOp::Scale
-            | TensorOp::ScaleConst { .. }
-            | TensorOp::StreamBroadcast { .. }
-            | TensorOp::GroupedRmsNorm { .. }
-            | TensorOp::StreamGateMean { .. }
-            | TensorOp::StreamScatterAdd { .. }
-            | TensorOp::PleEmbed { .. }
-            | TensorOp::PleGate { .. }
-            | TensorOp::DilatedConv { .. }
-            | TensorOp::ExpertLinear { .. }
-            | TensorOp::MoeCombine { .. } => true,
-            // Softmax routing reads the F32 scores a projection writes for it.
-            TensorOp::MoeRoute {
-                scoring: RouteScoring::Softmax,
-                ..
-            } => graph.nodes.iter().any(|producer| {
-                producer.op == TensorOp::Linear && producer.outputs.first() == node.inputs.first()
-            }),
-            _ => false,
+            match &node.op {
+                TensorOp::Conv { kernel, .. } => *kernel == CONV_KERNEL_SIZE,
+                TensorOp::Embedding
+                | TensorOp::Linear
+                | TensorOp::Norm { .. }
+                | TensorOp::GatedNorm { .. }
+                | TensorOp::Rope { .. }
+                | TensorOp::Silu
+                | TensorOp::Sigmoid
+                | TensorOp::Add
+                | TensorOp::Multiply
+                | TensorOp::MediaFeature { .. }
+                | TensorOp::Delta { .. }
+                | TensorOp::Split { .. }
+                | TensorOp::Scale
+                | TensorOp::ScaleConst { .. }
+                | TensorOp::StreamBroadcast { .. }
+                | TensorOp::GroupedRmsNorm { .. }
+                | TensorOp::StreamGateMean { .. }
+                | TensorOp::StreamScatterAdd { .. }
+                | TensorOp::PleEmbed { .. }
+                | TensorOp::PleGate { .. }
+                | TensorOp::DilatedConv { .. }
+                | TensorOp::ExpertLinear { .. }
+                | TensorOp::MoeCombine { .. } => true,
+                // Softmax routing reads the F32 scores a projection writes for it.
+                TensorOp::MoeRoute {
+                    scoring: RouteScoring::Softmax,
+                    ..
+                } => graph.nodes.iter().any(|producer| {
+                    producer.op == TensorOp::Linear
+                        && producer.outputs.first() == node.inputs.first()
+                }),
+                _ => false,
+            }
         });
         if all_supported { Self::Bf16 } else { Self::F32 }
     }

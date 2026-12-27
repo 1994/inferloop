@@ -60,52 +60,6 @@ pub enum AttentionProfile {
     Fp16,
 }
 impl AttentionProfile {
-    /// Whether every target attention node has an available BF16 prefill implementation.
-    /// This is an allocation-free geometry/artifact check; the CLI separately requires a
-    /// native FP4 package, declared FP8 KV and a complete supported optional head.
-    /// A zero width denotes the loader's automatic, lane-aligned prompt geometry.
-    #[must_use]
-    pub fn supports_bf16_prefill(
-        architecture: &str,
-        graph: &infer_ir::DataflowGraph,
-        width: usize,
-    ) -> bool {
-        use crate::launch::attention_mma::catalog;
-        use infer_cuda_kernels::contract::catalog::FLASHINFER_LANE_MULTIPLE;
-        let width = if width == 0 {
-            FLASHINFER_LANE_MULTIPLE
-        } else {
-            width
-        };
-        let mut found = false;
-        for node in &graph.nodes {
-            if let infer_ir::TensorOp::Attention {
-                query_heads,
-                kv_heads,
-                head_dim,
-                window,
-                ..
-            } = node.op
-            {
-                found = true;
-                // vLLM's FlashAttention backend gates on head size, dtype and capability
-                // only; a node whose KV state is attached elsewhere must not force the
-                // canonical fallback.
-                if !catalog::supported(
-                    architecture,
-                    query_heads,
-                    kv_heads,
-                    head_dim,
-                    width,
-                    window.unwrap_or(0),
-                ) {
-                    return false;
-                }
-            }
-        }
-        found
-    }
-
     /// Stable readback/log name.
     #[must_use]
     pub const fn name(self) -> &'static str {

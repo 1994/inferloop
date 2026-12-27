@@ -6,7 +6,7 @@ use crate::device::device_error as error;
 use crate::device::{CudaDevice, DeviceProfile};
 use crate::kernel_source::runtime::{Allocation, bf16};
 use crate::resident::attention_lowering::Prepared;
-use crate::resident::dense_attention::DenseAttention;
+use crate::resident::dense_attention::{AttentionKind, DenseAttention};
 
 use crate::resident::launch_eligibility::{self, takes_f16, takes_oxide};
 use crate::tuning::attention::Choice;
@@ -31,7 +31,7 @@ use infer_cuda_kernels::contract::{
     Recording, SparseQsaScratch, SplitDecodePlan, VerifyDecodeBf16Buffers, VerifyDecodeBuffers,
     qsa_partial_rows,
 };
-use infer_ir::{DataflowGraph, TensorOp};
+use infer_ir::DataflowGraph;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -208,23 +208,16 @@ fn max_sparse_spec(graph: &DataflowGraph) -> Option<SparseSpec> {
     let mut qsa_query_heads = 0usize;
     let mut qsa_kv_heads = usize::MAX;
     let mut qsa_topk_tokens = 0usize;
-    for node in &graph.nodes {
-        let TensorOp::Attention {
-            query_heads,
-            kv_heads,
-            head_dim,
-            sparse: Some(sparse),
-            ..
-        } = node.op
-        else {
+    for attention in AttentionKind::all(graph) {
+        let AttentionKind::Sparse(sparse) = attention else {
             continue;
         };
-        let compress = sparse.compress_ratio.max(1);
-        let node_top = sparse.budget / compress;
+        let compress = sparse.spec.compress_ratio.max(1);
+        let node_top = sparse.spec.budget / compress;
         top_blocks = top_blocks.max(node_top);
-        if head_dim == catalog::HEAD_DIM_256 && node_top > 0 {
-            qsa_query_heads = qsa_query_heads.max(query_heads);
-            qsa_kv_heads = qsa_kv_heads.min(kv_heads);
+        if sparse.head_dim == catalog::HEAD_DIM_256 && node_top > 0 {
+            qsa_query_heads = qsa_query_heads.max(sparse.query_heads);
+            qsa_kv_heads = qsa_kv_heads.min(sparse.kv_heads);
             qsa_topk_tokens =
                 qsa_topk_tokens.max(node_top.saturating_mul(compress).saturating_add(compress));
         }

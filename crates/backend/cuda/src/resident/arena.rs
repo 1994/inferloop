@@ -3,10 +3,11 @@ use crate::constants::F32_BYTES;
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::bf16;
+use crate::resident::dense_attention::AttentionKind;
 use crate::resident::weights::activation::ActivationDtype;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{Bf16, Buffer, FloatBuffer};
-use infer_ir::{DataflowGraph, TensorOp};
+use infer_ir::{DataflowGraph, TensorNode, TensorOp};
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
 
@@ -456,65 +457,40 @@ impl ActivationArena {
         let wide = Self::wide_tensors(graph);
         let mut peak = 0usize;
         for node in &graph.nodes {
-            let needed = match &node.op {
-                TensorOp::ExpertLinear { .. } if !wide.contains(&node.inputs[0]) => {
-                    row_elems(node.inputs[0])?
-                }
-                TensorOp::MoeCombine { .. } => row_elems(node.outputs[0])?,
-                TensorOp::Scale if !weights.constants.contains_key(&node.inputs[1]) => {
-                    row_elems(node.inputs[1])?
-                }
-                TensorOp::Linear => {
-                    let encoded = weights.projection(graph, node).is_some_and(|projection| {
-                        !projection.constant_input
-                            && projection
-                                .weight
-                                .is_some_and(|weight| weight.dense().is_none())
-                    });
-                    if encoded {
-                        let input = row_elems(node.inputs[0])?;
-                        let output = if graph.logits == Some(node.outputs[0]) {
-                            0
+            let needed = if let Some(kind) = AttentionKind::of(node) {
+                Self::attention_bridge_elements(kind, node, weights, &sizes)?
+            } else {
+                match &node.op {
+                    TensorOp::ExpertLinear { .. } if !wide.contains(&node.inputs[0]) => {
+                        row_elems(node.inputs[0])?
+                    }
+                    TensorOp::MoeCombine { .. } => row_elems(node.outputs[0])?,
+                    TensorOp::Scale if !weights.constants.contains_key(&node.inputs[1]) => {
+                        row_elems(node.inputs[1])?
+                    }
+                    TensorOp::Linear => {
+                        let encoded = weights.projection(graph, node).is_some_and(|projection| {
+                            !projection.constant_input
+                                && projection
+                                    .weight
+                                    .is_some_and(|weight| weight.dense().is_none())
+                        });
+                        if encoded {
+                            let input = row_elems(node.inputs[0])?;
+                            let output = if graph.logits == Some(node.outputs[0]) {
+                                0
+                            } else {
+                                row_elems(node.outputs[0])?
+                            };
+                            input
+                                .checked_add(output)
+                                .ok_or_else(|| Error::invalid("BF16 bridge size overflow"))?
                         } else {
-                            row_elems(node.outputs[0])?
-                        };
-                        input
-                            .checked_add(output)
-                            .ok_or_else(|| Error::invalid("BF16 bridge size overflow"))?
-                    } else {
-                        0
+                            0
+                        }
                     }
+                    _ => 0,
                 }
-                TensorOp::Attention {
-                    sparse: Some(_), ..
-                } => {
-                    let mut sum = row_elems(node.outputs[0])?
-                        .checked_add(row_elems(node.inputs[0])?)
-                        .and_then(|s| s.checked_add(row_elems(node.inputs[3]).ok()?))
-                        .and_then(|s| s.checked_add(row_elems(node.inputs[4]).ok()?))
-                        .ok_or_else(|| Error::invalid("BF16 sparse bridge size overflow"))?;
-                    if !weights.constants.contains_key(&node.inputs[5]) {
-                        sum = sum
-                            .checked_add(row_elems(node.inputs[5])?)
-                            .ok_or_else(|| Error::invalid("BF16 sparse bridge size overflow"))?;
-                    }
-                    sum
-                }
-                TensorOp::Attention { sparse: None, .. }
-                    if matches!(
-                        weights.kv_element,
-                        super::NarrowElement::Fp8 | super::NarrowElement::NvFp4
-                    ) =>
-                {
-                    let kv = row_elems(node.inputs[1])?
-                        .checked_add(row_elems(node.inputs[2])?)
-                        .ok_or_else(|| Error::invalid("BF16 attention bridge size overflow"))?;
-                    let qo = row_elems(node.inputs[0])?
-                        .checked_add(row_elems(node.outputs[0])?)
-                        .ok_or_else(|| Error::invalid("BF16 attention bridge size overflow"))?;
-                    kv.max(qo)
-                }
-                _ => 0,
             };
             let scaled = needed
                 .checked_mul(lanes)
@@ -522,6 +498,50 @@ impl ActivationArena {
             peak = peak.max(scaled);
         }
         Ok(peak)
+    }
+
+    fn attention_bridge_elements(
+        kind: AttentionKind,
+        node: &TensorNode,
+        weights: &super::ProgramWeights,
+        sizes: &BTreeMap<TensorId, usize>,
+    ) -> Result<usize> {
+        let row_elems = |id: TensorId| {
+            sizes
+                .get(&id)
+                .copied()
+                .ok_or_else(|| Error::invalid("missing bridge tensor size"))
+        };
+        match kind {
+            AttentionKind::Sparse(_) => {
+                let mut sum = row_elems(node.outputs[0])?
+                    .checked_add(row_elems(node.inputs[0])?)
+                    .and_then(|s| s.checked_add(row_elems(node.inputs[3]).ok()?))
+                    .and_then(|s| s.checked_add(row_elems(node.inputs[4]).ok()?))
+                    .ok_or_else(|| Error::invalid("BF16 sparse bridge size overflow"))?;
+                if !weights.constants.contains_key(&node.inputs[5]) {
+                    sum = sum
+                        .checked_add(row_elems(node.inputs[5])?)
+                        .ok_or_else(|| Error::invalid("BF16 sparse bridge size overflow"))?;
+                }
+                Ok(sum)
+            }
+            AttentionKind::Dense(_) | AttentionKind::Biased(_)
+                if matches!(
+                    weights.kv_element,
+                    super::NarrowElement::Fp8 | super::NarrowElement::NvFp4
+                ) =>
+            {
+                let kv = row_elems(node.inputs[1])?
+                    .checked_add(row_elems(node.inputs[2])?)
+                    .ok_or_else(|| Error::invalid("BF16 attention bridge size overflow"))?;
+                let qo = row_elems(node.inputs[0])?
+                    .checked_add(row_elems(node.outputs[0])?)
+                    .ok_or_else(|| Error::invalid("BF16 attention bridge size overflow"))?;
+                Ok(kv.max(qo))
+            }
+            AttentionKind::Dense(_) | AttentionKind::Biased(_) => Ok(0),
+        }
     }
 
     /// Pre-allocate reusable F32 bridge scratch outside CUDA stream capture.

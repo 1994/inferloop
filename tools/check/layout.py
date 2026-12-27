@@ -122,7 +122,7 @@ QUOTE_PRODUCTS = 35
 # code that dispatches on the operator to record it, which is fine. Only lower the counts.
 NODE_VIEWS = {
     "Linear": ("resident/weights/projection.rs", 33),
-    "Attention": ("resident/dense_attention.rs", 64),
+    "Attention": ("resident/dense_attention.rs", 47),
 }
 # Attributes, name and fields of a struct that rustfmt laid out, at any indentation.
 RUST_STRUCT = re.compile(

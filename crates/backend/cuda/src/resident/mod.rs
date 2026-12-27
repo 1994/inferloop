@@ -1,7 +1,7 @@
 //! Fixed device activations and captured, model-independent tensor operations.
 pub(crate) mod arena;
 mod batch;
-mod dense_attention;
+pub(crate) mod dense_attention;
 mod dispatch;
 mod extent;
 mod geometry;

@@ -4,12 +4,13 @@ use crate::kernel_source::runtime::DType;
 use crate::kernel_source::runtime::{
     Allocation, Element, HeadMajor, Transfers, bf16, f8e4m3fn, f16,
 };
+use crate::resident::dense_attention::AttentionKind;
 use crate::resident::extent::{bytes_of, elements, total};
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
     Bf16, Buffer, F16, Fp8, KvBuffers, KvCache, KvElement, NvFp4Kv, kv_row_len,
 };
-use infer_ir::{DataflowGraph, KvCacheEncoding, StateKind, TensorOp, TensorStorage};
+use infer_ir::{DataflowGraph, KvCacheEncoding, StateKind, TensorStorage};
 use std::collections::BTreeMap;
 
 /// Every narrow KV cache of a program or slot, by state.
@@ -359,15 +360,9 @@ pub(super) fn bytes(caches: &NarrowCaches) -> u64 {
 /// # Errors
 /// Rejects a state no attention binds.
 pub fn kv_geometry(graph: &DataflowGraph, state: TensorId) -> Result<(usize, usize)> {
-    graph
-        .nodes
-        .iter()
-        .find_map(|node| match node.op {
-            TensorOp::Attention {
-                kv_heads, head_dim, ..
-            } if node.states.first() == Some(&state) => Some((kv_heads, head_dim)),
-            _ => None,
-        })
+    AttentionKind::all(graph)
+        .find(|attention| attention.state() == Some(state))
+        .map(|attention| (attention.kv_heads(), attention.head_dim()))
         .ok_or_else(|| Error::invalid("KV state without attention"))
 }
 
