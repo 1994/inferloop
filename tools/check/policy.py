@@ -1100,7 +1100,8 @@ COLD_PATH_ALLOWED = {
 # (tracked in #684). This table may only shrink; drive entries to zero as callers move to the
 # device memory ledger or non-blocking stream transfers.
 COLD_PATH_LEGACY_BUDGET = {
-    "crates/backend/cuda/src/executor/execution.rs": 5,
+    "crates/backend/cuda/src/executor/execution/pool.rs": 3,
+    "crates/backend/cuda/src/executor/execution/snapshot.rs": 2,
     "crates/backend/cuda/src/executor/prefix.rs": 1,
     "crates/backend/cuda/src/executor/prefix_state.rs": 1,
     "crates/backend/cuda/src/executor/ragged.rs": 1,
