@@ -1,5 +1,8 @@
 mod completion;
+mod concurrency;
 mod record;
+mod replay;
+mod sampling;
 mod speculation;
 use super::*;
 use crate::checkpoint::validate_saved_sequence;

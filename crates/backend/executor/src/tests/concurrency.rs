@@ -1,0 +1,134 @@
+use crate::{
+    EncoderConcurrency, MAX_ENCODER_CONCURRENT_SEQS, PoolCaptureFallback, candidate_pool_capacity,
+    derive_encoder_concurrency, effective_pool_envelope, logical_kv_blocks, pool_capture_fallback,
+    pool_retry_budget, pooled_envelope, roofline_concurrency_bound, should_restore_baseline_pool,
+};
+use infer_core::Result;
+use infer_ir::OutputReadout;
+
+#[test]
+fn roofline_concurrency_bound_scales_monotonically_and_guards_bounds() -> Result<()> {
+    assert_eq!(roofline_concurrency_bound(160, 20, 100, 10, 1)?, Some(80));
+    assert_eq!(roofline_concurrency_bound(160, 20, 200, 10, 1)?, Some(160));
+    assert_eq!(roofline_concurrency_bound(160, 20, 100, 20, 1)?, Some(40));
+    assert_eq!(roofline_concurrency_bound(160, 20, 100, 10, 3)?, Some(27));
+    assert_eq!(roofline_concurrency_bound(1, 1000, 1, 1000, 8)?, Some(1));
+    assert_eq!(roofline_concurrency_bound(0, 0, 0, 0, 0)?, None);
+
+    for invalid in [
+        (0, 1, 1, 1, 1),
+        (1, 1, 0, 1, 1),
+        (1, 1, 1, 0, 1),
+        (1, 1, 1, 1, 0),
+        (u128::MAX, 1, 2, 1, 1),
+    ] {
+        assert!(
+            roofline_concurrency_bound(invalid.0, invalid.1, invalid.2, invalid.3, invalid.4)
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn derive_encoder_concurrency_clamps_by_memory_compute_and_protocol_cap() -> Result<()> {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let bytes_per_tok = 57_352;
+
+    let small = derive_encoder_concurrency(6 * GIB, 46, bytes_per_tok)?;
+    assert_eq!(small.compute_bound, 128);
+    assert!(small.memory_bound < small.compute_bound);
+    assert_eq!(small.selected, small.memory_bound);
+
+    let mid = derive_encoder_concurrency(14 * GIB, 58, bytes_per_tok)?;
+    assert_eq!(mid.compute_bound, 128);
+    assert_eq!(mid.selected, 128);
+
+    let high = derive_encoder_concurrency(27 * GIB, 170, bytes_per_tok)?;
+    assert_eq!(
+        high,
+        EncoderConcurrency {
+            selected: MAX_ENCODER_CONCURRENT_SEQS,
+            memory_bound: high.memory_bound,
+            compute_bound: MAX_ENCODER_CONCURRENT_SEQS,
+        }
+    );
+
+    assert!(derive_encoder_concurrency(0, 64, bytes_per_tok).is_err());
+    assert!(derive_encoder_concurrency(8 * GIB, 64, 0).is_err());
+    assert!(derive_encoder_concurrency(8 * GIB, 64, usize::MAX).is_err());
+    Ok(())
+}
+
+#[test]
+fn pool_capacity_envelope_retry_and_fallback_policies_hold() {
+    const LIMIT: usize = 8192;
+    assert_eq!(
+        candidate_pool_capacity(
+            [(128, OutputReadout::Logits), (129, OutputReadout::Full)].into_iter(),
+            LIMIT,
+        ),
+        None
+    );
+    assert_eq!(
+        candidate_pool_capacity(
+            [
+                (128, OutputReadout::Logits),
+                (LIMIT + 1, OutputReadout::Logits),
+                (129, OutputReadout::Logits),
+            ]
+            .into_iter(),
+            LIMIT,
+        ),
+        Some(256)
+    );
+    assert_eq!(
+        candidate_pool_capacity(
+            [
+                (40_959, OutputReadout::Logits),
+                (40_959, OutputReadout::Logits)
+            ]
+            .into_iter(),
+            40_960,
+        ),
+        Some(40_960)
+    );
+
+    assert_eq!(pooled_envelope(1_000, 100, 40, 20), 60);
+    assert_eq!(pooled_envelope(1_000, 100, 0, 20), 120);
+    assert_eq!(pooled_envelope(50, 100, 0, 20), 50);
+    assert_eq!(pooled_envelope(1_000, 100, 101, 20), 0);
+
+    // Retry budget does not double-subtract unquoted overhead across attempts and shrinks monotonically.
+    let first = pool_retry_budget(100, 100, 99, 119, 8);
+    assert_eq!(first, 80);
+    let second = pool_retry_budget(100, first, 79, 99, 8);
+    assert_eq!(second, 72);
+    assert_eq!(pool_retry_budget(100, 100, 100, 100, 0), 99);
+
+    assert_eq!(effective_pool_envelope(true, 100, 80), 100);
+    assert_eq!(effective_pool_envelope(false, 100, 80), 80);
+
+    assert_eq!(
+        pool_capture_fallback(true, false),
+        PoolCaptureFallback::Fatal
+    );
+    assert_eq!(
+        pool_capture_fallback(false, true),
+        PoolCaptureFallback::RejectCapacity
+    );
+    assert_eq!(
+        pool_capture_fallback(false, false),
+        PoolCaptureFallback::ContinuePrivate
+    );
+
+    assert!(!should_restore_baseline_pool(0, true, false));
+    assert!(should_restore_baseline_pool(512, true, true));
+    assert!(should_restore_baseline_pool(512, false, false));
+    assert!(!should_restore_baseline_pool(512, false, true));
+
+    assert_eq!(logical_kv_blocks(0, Some((16, 8192)), 32_768, 32), 4096);
+    assert_eq!(logical_kv_blocks(5000, None, 32_768, 32), 5000);
+    assert_eq!(logical_kv_blocks(0, None, 32_768, 32), 1024);
+    assert_eq!(logical_kv_blocks(42, Some((4, 64)), 64, 0), 42);
+}
