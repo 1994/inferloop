@@ -1,5 +1,6 @@
 //! Step execution coordinator over pool creation, slot/serial/ragged paths, speculation, media,
 //! and prefix snapshots.
+mod dispatch;
 mod media;
 mod pool;
 mod serial;
@@ -12,13 +13,17 @@ use super::prompt_cut::CutTasks;
 pub(super) use super::{CudaExecutor, prefix};
 #[cfg(test)]
 pub(super) use crate::resident::slot_batch::SlotPool;
+use dispatch::BatchDispatch;
 use infer_core::{Error, Result};
 use infer_ir::{ExecutionTask, IdleCause, TaskOutput};
 
+#[cfg(test)]
+pub(super) use dispatch::pending_run;
+pub(super) use dispatch::{MIN_RAGGED_TASKS, RaggedItem};
 #[cfg(all(test, feature = "cuda-tile"))]
 pub(super) use pool::{candidate_pool_capacity, pool_retry_budget};
 pub(super) use pool::{pooled_envelope, widest_funded};
-pub(super) use slot::{pages_exhausted, pending_run};
+pub(super) use slot::pages_exhausted;
 pub(super) use snapshot::{
     DraftRingExport, PendingSnapshot, SnapshotPositions, SnapshotSync, cacheable_prefix,
     export_draft_ring, reusable_prefix, should_skip_intermediate_snapshot_for, slot_prefix,
@@ -112,8 +117,8 @@ impl CudaExecutor {
         Ok(())
     }
 
-    /// Execute one step's tasks in order, replaying each consecutive run of eligible
-    /// decode tasks through the shared slot graph and everything else serially.
+    /// Execute one step's tasks by repeatedly selecting the next wave (`Ragged -> Slot -> Serial`)
+    /// and dispatching strictly on the chosen variant.
     async fn run_grouped(
         &mut self,
         tasks: &[ExecutionTask],
@@ -124,28 +129,29 @@ impl CudaExecutor {
             self.slots_dirty = false;
         }
         let mut outputs: Vec<Option<TaskOutput>> = tasks.iter().map(|_| None).collect();
-        let eligible: Vec<bool> = tasks
-            .iter()
-            .map(|task| self.decode_eligible(task))
-            .collect();
+        let (dispatch_tasks, mut slot_eligible) = self.classify_dispatch_tasks(tasks);
         // Pool capture belongs to admission; submission only replays prepared graphs.
-        while self.run_ragged(tasks, &mut outputs, snapshots).await? {}
-        let mut index = 0;
-        while index < tasks.len() {
-            if outputs[index].is_some() {
-                index += 1;
-                continue;
+        while let Some(dispatch) = self.next_dispatch(&dispatch_tasks, &slot_eligible, &outputs) {
+            match dispatch {
+                BatchDispatch::Ragged(items) => {
+                    self.execute_ragged(tasks, &items, &mut outputs, snapshots)
+                        .await?;
+                }
+                BatchDispatch::Slot(segment) => {
+                    let batched = self
+                        .execute_slot_segment(tasks, segment.clone(), &mut outputs)
+                        .await?;
+                    for index in segment {
+                        if !batched.contains(&index) {
+                            slot_eligible[index] = false;
+                        }
+                    }
+                }
+                BatchDispatch::Serial(index) => {
+                    self.run_serial(tasks, index, &mut outputs, snapshots)
+                        .await?;
+                }
             }
-            if !eligible[index] {
-                self.run_serial(tasks, index, &mut outputs, snapshots)
-                    .await?;
-                index += 1;
-                continue;
-            }
-            let segment = pending_run(index, &eligible, &outputs);
-            index = segment.end;
-            self.run_segment(tasks, segment, &mut outputs, snapshots)
-                .await?;
         }
         outputs
             .into_iter()

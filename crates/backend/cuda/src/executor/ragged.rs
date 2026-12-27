@@ -4,22 +4,21 @@
 //! over shared `SlotPool` paged KV and recurrent roots, avoiding separate weight passes while
 //! keeping pure decode on `SlotDecodeGraph` and solo wide prefill on the chunked worker.
 use super::execution::{
-    PendingSnapshot, SnapshotPositions, SnapshotSync, pages_exhausted, reusable_prefix,
-    should_skip_intermediate_snapshot_for, slot_prefix,
+    MIN_RAGGED_TASKS, PendingSnapshot, RaggedItem, SnapshotPositions, SnapshotSync,
+    pages_exhausted, reusable_prefix, should_skip_intermediate_snapshot_for, slot_prefix,
 };
 use super::profiling::{self, ExecutionPhase};
-use super::{CudaExecutor, SlotLease, is_compact_readout};
-use crate::constants::{F32_BYTES, KV_BLOCK_TOKENS, MAX_POOL_SLOTS};
+use super::{CudaExecutor, SlotLease};
+use crate::constants::{F32_BYTES, MAX_POOL_SLOTS};
 use crate::device::ColdPath;
-use crate::launch::ragged_batch::{RAGGED_BUCKETS, SegmentInput, SegmentRole, pack_into};
+use crate::launch::ragged_batch::{RAGGED_BUCKETS, SegmentInput, pack_into};
 use crate::loading::LoadedModel;
 use crate::resident::ragged_program::{
     MAX_LOGITS_READBACK_BYTES, RaggedAttentionInfo, RaggedConfig, RaggedProgram,
 };
 use crate::resident::slot_batch::SlotPool;
 use infer_core::{Error, Result};
-use infer_ir::{ExecutionInput, ExecutionTask, IdleCause, ModelOutput, OutputReadout, TaskOutput};
-use std::collections::BTreeSet;
+use infer_ir::{ExecutionTask, IdleCause, ModelOutput, TaskOutput};
 use std::mem::take;
 
 /// Default descriptor page headroom per slot when KV staging does not scale with page count.
@@ -27,46 +26,11 @@ const DEFAULT_RAGGED_KV_PAGES_PER_SLOT: usize = 128;
 /// Minimum NVFP4 staging pages per slot before declining ragged capture to protect VRAM.
 const MIN_NVFP4_KV_PAGES_PER_SLOT: usize = 2;
 
-/// Fewest tasks a ragged step co-schedules; a lone task replays its own narrower graph.
-const MIN_RAGGED_TASKS: usize = 2;
-
-/// One task selected for a unified ragged step.
-struct RaggedItem {
-    task_index: usize,
-    slot: usize,
-    role: SegmentRole,
-    start_pos: usize,
-    readout_count: usize,
-    pages_needed: usize,
-    token_count: usize,
-    is_decode: bool,
-}
-
 /// Owned token and rotary-position storage borrowed by [`SegmentInput`] during packing.
 struct OwnedSegment {
     tokens: Vec<u32>,
     rotary: Vec<u32>,
     pages: Vec<u32>,
-}
-
-/// Packing budgets of the captured [`RaggedProgram`].
-#[derive(Clone, Copy)]
-struct RaggedLimits {
-    bucket: usize,
-    segments: usize,
-    readouts: usize,
-    kv_pages: usize,
-}
-
-impl RaggedLimits {
-    const fn of(program: &RaggedProgram) -> Self {
-        Self {
-            bucket: program.max_bucket(),
-            segments: program.max_segments(),
-            readouts: program.max_readouts(),
-            kv_pages: program.max_kv_pages(),
-        }
-    }
 }
 
 fn select_config(
@@ -252,155 +216,18 @@ impl CudaExecutor {
         self.ragged = Some(program);
     }
 
-    fn ragged_prefill_candidate(
-        &self,
-        index: usize,
-        task: &ExecutionTask,
-        max_bucket: usize,
-    ) -> Option<RaggedItem> {
-        if task.media.is_some() || matches!(task.tokens, ExecutionInput::Decode { .. }) {
-            return None;
-        }
-        let state = self.states.get(&task.state)?;
-        let slot = state.home?;
-        if state.slot.is_some()
-            || state.poisoned
-            || state.speculation.is_some()
-            || state.draft.is_some()
-            || state.holds_media()
-            || !is_compact_readout(state.record.readout)
-            || task.tokens.readout() == OutputReadout::Full
-        {
-            return None;
-        }
-        let start_pos = state.record.tokens.len();
-        let token_count = task.tokens.delta(start_pos).ok()?.len();
-        if token_count == 0 || token_count > max_bucket {
-            return None;
-        }
-        let end_pos = start_pos.checked_add(token_count)?;
-        if end_pos > state.record.capacity {
-            return None;
-        }
-        Some(RaggedItem {
-            task_index: index,
-            slot,
-            role: SegmentRole::Prefill,
-            start_pos,
-            readout_count: usize::from(task.tokens.readout() != OutputReadout::None),
-            pages_needed: end_pos.div_ceil(KV_BLOCK_TOKENS),
-            token_count,
-            is_decode: false,
-        })
-    }
-
-    fn ragged_decode_candidate(&self, index: usize, task: &ExecutionTask) -> Option<RaggedItem> {
-        if !self.decode_eligible(task) {
-            return None;
-        }
-        let state = self.states.get(&task.state)?;
-        if state.poisoned
-            || state.speculation.is_some()
-            || state.draft.is_some()
-            || state.holds_media()
-        {
-            return None;
-        }
-        let slot = state.slot.as_ref().map(|lease| lease.slot).or(state.home)?;
-        let start_pos = state.record.tokens.len();
-        let end_pos = start_pos.checked_add(1)?;
-        if end_pos > state.record.capacity {
-            return None;
-        }
-        Some(RaggedItem {
-            task_index: index,
-            slot,
-            role: SegmentRole::Decode,
-            start_pos,
-            readout_count: 1,
-            pages_needed: end_pos.div_ceil(KV_BLOCK_TOKENS),
-            token_count: 1,
-            is_decode: true,
-        })
-    }
-
-    fn select_ragged_items(
-        &self,
-        tasks: &[ExecutionTask],
-        outputs: &[Option<TaskOutput>],
-        limits: RaggedLimits,
-    ) -> Vec<RaggedItem> {
-        let mut decodes = Vec::new();
-        let mut prefills = Vec::new();
-        for (index, task) in tasks.iter().enumerate() {
-            if outputs[index].is_some() {
-                continue;
-            }
-            if let Some(item) = self.ragged_decode_candidate(index, task) {
-                decodes.push(item);
-            } else if let Some(item) = self.ragged_prefill_candidate(index, task, limits.bucket) {
-                prefills.push(item);
-            }
-        }
-        if prefills.is_empty() || decodes.len() + prefills.len() < MIN_RAGGED_TASKS {
-            return Vec::new();
-        }
-        let mut used_tokens = 0usize;
-        let mut used_readouts = 0usize;
-        let mut used_pages = 0usize;
-        let mut used_slots = BTreeSet::new();
-        let mut selected = Vec::new();
-        let mut try_push = |item: RaggedItem| -> bool {
-            if selected.len() >= limits.segments
-                || used_slots.contains(&item.slot)
-                || used_tokens.saturating_add(item.token_count) > limits.bucket
-                || used_readouts.saturating_add(item.readout_count) > limits.readouts
-                || used_pages.saturating_add(item.pages_needed) > limits.kv_pages
-            {
-                return false;
-            }
-            used_slots.insert(item.slot);
-            used_tokens += item.token_count;
-            used_readouts += item.readout_count;
-            used_pages += item.pages_needed;
-            selected.push(item);
-            true
-        };
-        // Pack decodes first: each costs one row and removes an entire second weight pass.
-        for item in decodes {
-            let _ = try_push(item);
-        }
-        let mut prefill_count = 0usize;
-        for item in prefills {
-            if try_push(item) {
-                prefill_count += 1;
-            }
-        }
-        if prefill_count == 0 || selected.len() < MIN_RAGGED_TASKS {
-            return Vec::new();
-        }
-        selected.sort_unstable_by_key(|item| item.task_index);
-        selected
-    }
-
-    /// Execute one mixed Prefill+Decode or multi-prompt Prefill batch through the shared
-    /// [`RaggedProgram`] when eligible, returning `Ok(true)` if a ragged wave ran.
-    pub(super) async fn run_ragged(
+    /// Execute one selected mixed Prefill+Decode or multi-prompt Prefill wave through the shared
+    /// [`RaggedProgram`].
+    pub(super) async fn execute_ragged(
         &mut self,
         tasks: &[ExecutionTask],
+        selected: &[RaggedItem],
         outputs: &mut [Option<TaskOutput>],
         snapshots: &mut Vec<PendingSnapshot>,
-    ) -> Result<bool> {
-        let Some(limits) = self.ragged.as_ref().map(RaggedLimits::of) else {
-            return Ok(false);
-        };
-        let selected = self.select_ragged_items(tasks, outputs, limits);
-        if selected.is_empty() {
-            return Ok(false);
-        }
+    ) -> Result<()> {
         let owned = profiling::idle_cause_async(
             IdleCause::InputPreparation,
-            self.prepare_ragged_segments(tasks, &selected),
+            self.prepare_ragged_segments(tasks, selected),
         )
         .await?;
         let active_readouts: usize = selected.iter().map(|item| item.readout_count).sum();
@@ -471,18 +298,18 @@ impl CudaExecutor {
         let (greedy_tokens, logits) = match outcome {
             Ok(result) => result,
             Err(error) => {
-                self.release_failed_ragged_items(tasks, &selected);
+                self.release_failed_ragged_items(tasks, selected);
                 return Err(error);
             }
         };
         self.commit_ragged_outputs(
             tasks,
-            &selected,
+            selected,
             (active_readouts, all_plain_greedy, greedy_tokens, logits),
             outputs,
             snapshots,
         )?;
-        Ok(true)
+        Ok(())
     }
 
     fn release_failed_ragged_items(&mut self, tasks: &[ExecutionTask], selected: &[RaggedItem]) {

@@ -2,33 +2,18 @@
 use super::super::drafter::Drafter;
 use super::super::profiling::{self, ExecutionPhase};
 use super::super::{CudaExecutor, ModelOutput, Sequence, SlotLease, sample_rows};
-use super::snapshot::PendingSnapshot;
+use super::dispatch::SlotPoolDispatch;
 use super::speculation::{slot_speculate, slot_speculate_tree};
 use crate::device::CudaDevice;
 use crate::loading::LoadedModel;
 use crate::resident::slot_batch::SlotPool;
 use crate::resident::{HiddenReadout, LaneReadout};
 use infer_core::{Error, ErrorCode, Result, StateId};
-use infer_ir::{ExecutionInput, ExecutionTask, IdleCause, OutputReadout, TaskOutput};
+use infer_ir::{ExecutionInput, ExecutionTask, IdleCause, TaskOutput};
 use infer_speculation::StepTimingCalibrator;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::time::Instant;
-
-/// The consecutive pooled decodes starting at `start` that still lack an output. A mixed step may
-/// have completed tasks in the middle of a run, and running one twice would move its cursor twice.
-pub(in crate::executor) fn pending_run<T>(
-    start: usize,
-    eligible: &[bool],
-    outputs: &[Option<T>],
-) -> Range<usize> {
-    let length = eligible[start..]
-        .iter()
-        .zip(&outputs[start..])
-        .take_while(|(eligible, output)| **eligible && output.is_none())
-        .count();
-    start..start + length
-}
 
 /// Positions a task writes through its slot: a decode step's verify lanes, or a prompt
 /// chunk's end, within the sequence's capacity.
@@ -269,61 +254,12 @@ async fn slot_replay(
 }
 
 impl CudaExecutor {
-    /// A task rides the slot graph when it is a decode at the sequence cursor, the
-    /// sequence reads logits only, and it either already leases a
-    /// slot or its KV fits the slot capacity. Sampling is irrelevant: the batched path
-    /// leaves token decisions to the engine, exactly like a non-speculative serial step.
-    pub(in crate::executor) fn decode_eligible(&self, task: &ExecutionTask) -> bool {
-        let Some(state) = self.states.get(&task.state) else {
-            return false;
-        };
-        if !matches!(task.tokens, ExecutionInput::Decode { position, .. } if position == state.record.tokens.len())
-            || state.record.readout != OutputReadout::Logits
-        {
-            return false;
-        }
-        state.slot.as_ref().map_or_else(
-            || {
-                self.slots
-                    .as_ref()
-                    .is_none_or(|pool| pool.admits(state.record.capacity))
-            },
-            |lease| lease.batched && lease.position == state.record.tokens.len(),
-        )
-    }
-
-    /// One consecutive run of eligible decode tasks: batched through the slot pool when
-    /// one exists, serial otherwise.
-    pub(super) async fn run_segment(
-        &mut self,
-        tasks: &[ExecutionTask],
-        segment: Range<usize>,
-        outputs: &mut [Option<TaskOutput>],
-        snapshots: &mut Vec<PendingSnapshot>,
-    ) -> Result<()> {
-        if self.slots.is_none() {
-            for index in segment {
-                self.run_serial(tasks, index, outputs, snapshots).await?;
-            }
-            return Ok(());
-        }
-        let batched = self
-            .execute_slot_segment(tasks, segment.clone(), outputs)
-            .await?;
-        for index in segment {
-            if !batched.contains(&index) {
-                self.run_serial(tasks, index, outputs, snapshots).await?;
-            }
-        }
-        Ok(())
-    }
-
     /// Assign slots to one eligible segment, replay it and commit the results.
     /// Returns the batched task indices; unassigned tasks are left for the serial path.
     /// Bound sequences always batch (their state lives in the slot), while unbound ones
     /// only bind when at least two lanes share a plain decode replay. An existing
     /// verification pool can accept one lane without recreating private checkpoints.
-    async fn execute_slot_segment(
+    pub(super) async fn execute_slot_segment(
         &mut self,
         tasks: &[ExecutionTask],
         segment: Range<usize>,
@@ -360,11 +296,7 @@ impl CudaExecutor {
             (&self.states, tasks, &unbound),
             (participants.len() + homed.len(), lanes, device),
         )?;
-        let minimum = if pool.verify().is_some() || pool.has_self_draft() {
-            1
-        } else {
-            2
-        };
+        let minimum = SlotPoolDispatch::of(pool).minimum_unbound;
         if participants.is_empty() && homed.is_empty() && newly.len() < minimum {
             for (_, slot) in newly {
                 pool.release(slot);
