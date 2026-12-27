@@ -60,6 +60,34 @@ fn draft_quotes_reject_overflow_before_allocation() {
     }
 }
 
+#[test]
+fn prompt_uploads_scales_with_runtime_prefill_width() {
+    assert_eq!(prompt_uploads(0), 3);
+    assert_eq!(prompt_uploads(64), 3);
+    assert_eq!(prompt_uploads(1024), 6);
+    assert_eq!(prompt_uploads(2048), 10);
+    assert_eq!(prompt_uploads(3072), 14);
+    assert_eq!(prompt_uploads(4096), 18);
+    // Every chunk split at any internal prefix boundary must fit within the derived slot ring.
+    for width in [32, 64, 128, 256, 512, 1024, 2048, 3072, 4096] {
+        let slots = prompt_uploads(width);
+        for boundary in [
+            0,
+            1,
+            64.min(width),
+            width / 2,
+            width.saturating_sub(1),
+            width,
+        ] {
+            let replays = boundary.div_ceil(PROMPT_ROWS) + (width - boundary).div_ceil(PROMPT_ROWS);
+            assert!(
+                replays <= slots,
+                "width {width} boundary {boundary}: {replays} replays exceed {slots} slots"
+            );
+        }
+    }
+}
+
 fn bytes<T: DType>(memory: &Allocation<T>) -> u64 {
     (memory.len() * size_of::<T>()) as u64
 }

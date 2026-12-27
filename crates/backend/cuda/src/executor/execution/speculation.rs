@@ -32,6 +32,53 @@ pub(super) struct IngestTiming {
     pub draft_ingest_submit_us: u64,
 }
 
+/// Whether a prompt chunk `[position, position + count)` with snapshot `boundary` will read
+/// device-resident widened draft features during [`Sequence::ingest_chunk`].
+///
+/// Mirrors [`Sequence::ingest_rows`]'s exact `draft_ingest_skip` sliding-window check so chunks
+/// ending strictly before `draft_window_start` can skip launching the BF16→F32 widen graph.
+#[must_use]
+pub(in crate::executor) const fn chunk_needs_draft_features(
+    ingest: bool,
+    ring_capacity: usize,
+    (position, count): (usize, usize),
+    (boundary, window_end): (usize, usize),
+) -> bool {
+    if !ingest || count == 0 || ring_capacity == 0 {
+        return false;
+    }
+    if boundary > 0 {
+        let covered = position.saturating_add(boundary);
+        let skip = draft_ingest_skip(position, boundary, covered.saturating_sub(ring_capacity));
+        if skip < boundary {
+            return true;
+        }
+    }
+    let tail_skip = draft_ingest_skip(position, count, window_end.saturating_sub(ring_capacity));
+    let effective_skip = if tail_skip > boundary {
+        tail_skip
+    } else {
+        boundary
+    };
+    effective_skip < count
+}
+
+/// Choose how a prompt chunk replay handles BF16→F32 hidden/feature widening and host readback.
+#[must_use]
+pub(in crate::executor) const fn prompt_chunk_hidden_readout(
+    read_hidden: bool,
+    device_prime: bool,
+    needs_features: bool,
+) -> HiddenReadout {
+    if read_hidden {
+        HiddenReadout::Host
+    } else if device_prime || needs_features {
+        HiddenReadout::Device
+    } else {
+        HiddenReadout::None
+    }
+}
+
 impl CudaExecutor {
     /// Queue the draft work that follows a step of `tasks`, which succeeded if `ended`. When it
     /// fails, heads no longer match their sequences, so those are poisoned as by a failed step.

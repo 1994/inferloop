@@ -45,6 +45,7 @@ fn weights_for(profile: AttentionProfile, fp8_state: Option<TensorId>) -> Progra
         prompt_boundary: PromptBoundary::SplitsReplay,
         activation_dtype: ActivationDtype::F32,
         projections: BTreeMap::new(),
+        test_formats: BTreeMap::new(),
         fp8_inputs: BTreeSet::new(),
         input_scales: BTreeMap::new(),
         reencoded_fp4: BTreeSet::new(),

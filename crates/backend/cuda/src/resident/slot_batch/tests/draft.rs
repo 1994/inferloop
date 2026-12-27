@@ -119,6 +119,7 @@ fn fixture(device: &CudaDevice) -> Result<(DataflowGraph, ProgramWeights)> {
         }),
         embeddings: BTreeMap::from([(TensorId::ONE, device.runtime().upload(values(32 * 32))?)]),
         projections: BTreeMap::new(),
+        test_formats: BTreeMap::new(),
         expert_banks: BTreeMap::new(),
         constants: BTreeMap::new(),
         fp8_inputs: BTreeSet::new(),

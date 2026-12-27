@@ -67,8 +67,11 @@ pub const WIDE_PREFILL_LANES: usize = 256;
 pub const EXTRA_WIDE_PREFILL_LANES: usize = 512;
 /// Prompt rung above `EXTRA_WIDE_PREFILL_LANES`, taken only when the arena funds it.
 pub const WIDER_PREFILL_LANES: usize = 1024;
-/// Widest prompt rung, matching vLLM's 2048-token prefill step.
-pub const WIDEST_PREFILL_LANES: usize = 2048;
+/// Standard wide prompt rung, matching vLLM's 2048-token prefill step.
+pub const BASE_WIDEST_PREFILL_LANES: usize = 2048;
+/// Widest prompt rung, unlocked above [`BASE_WIDEST_PREFILL_LANES`] when funded VRAM headroom
+/// covers its incremental prompt scratch and capture overhead without shrinking serving capacity.
+pub const WIDEST_PREFILL_LANES: usize = 4096;
 /// Column tile of the batched prefill GEMM.
 pub const PREFILL_GEMM_TILE_N: usize = 64;
 /// K tile of the batched prefill GEMM: columns of input per loop iteration.
@@ -103,5 +106,10 @@ pub const MAX_HIDDEN_SIZE: usize = 32768;
 pub const CB_DECODE_SLOTS: usize = 16;
 /// Shared pools cannot exceed the protocol's completion-cell capacity.
 pub const MAX_POOL_SLOTS: usize = infer_gpu_api::MAX_SUBMISSION_BATCH;
+/// Spacing of automatic pool widths; at most this many lanes minus one go unused.
+pub const POOL_WIDTH_STEP: usize = 4;
+/// Whole contexts a pool may page however few slots it has: pages no slot holds keep the
+/// prefixes of earlier requests, which one client returning to several conversations needs too.
+pub const CACHED_CONTEXTS: usize = 8;
 /// Metadata state-position sentinel masking one lane's state writes in a batched replay.
 pub const INACTIVE_LANE_STATE_POSITION: i32 = -1;

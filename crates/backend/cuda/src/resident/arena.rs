@@ -5,6 +5,7 @@ use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::bf16;
 use crate::resident::dense_attention::AttentionKind;
 use crate::resident::weights::activation::ActivationDtype;
+use crate::resident::weights::format::Format;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{Bf16, Buffer, FloatBuffer};
 use infer_ir::{DataflowGraph, TensorNode, TensorOp, TensorSpec};
@@ -600,8 +601,8 @@ impl ActivationArena {
                         let encoded = weights.projection(graph, node).is_some_and(|projection| {
                             !projection.constant_input
                                 && projection
-                                    .weight
-                                    .is_some_and(|weight| weight.dense().is_none())
+                                    .format()
+                                    .is_some_and(|format| format != Format::Dense)
                         });
                         if encoded {
                             let input = row_elems(node.inputs[0])?;

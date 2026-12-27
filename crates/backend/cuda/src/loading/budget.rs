@@ -1,8 +1,11 @@
 //! Admission accounting for allocated tensor storage, plus driver graph headroom.
 use super::LoadedModel;
-use crate::constants::{GIB, KV_BLOCK_TOKENS, MIB};
+use crate::constants::{
+    CACHED_CONTEXTS, GIB, KV_BLOCK_TOKENS, MAX_POOL_SLOTS, MIB, POOL_WIDTH_STEP,
+};
 use crate::device::DeviceProfile;
-use crate::resident::planning::capacity::for_model;
+use crate::resident::planning::capacity::{for_model, paged_tokens};
+use crate::resident::planning::draft_quote::DraftQuote;
 pub(super) use crate::resident::planning::state_recipe::{
     compile_state_recipe, empty_state_recipe, recurrent_state_bytes,
 };
@@ -11,8 +14,19 @@ use crate::resident::slot_batch::{PoolStorage, SlotPool, narrow_widths};
 use crate::resident::{DeviceProgram, ProgramGeometry, ProgramWeights};
 use infer_core::{Error, Result};
 use infer_ir::{DataflowGraph, OutputReadout, StateRecipe};
+use infer_speculation::DraftPooling;
 use std::array::from_fn;
 use std::sync::OnceLock;
+
+/// Maximum share (`1/8 = 12.5%`) of the funded serving envelope that a prompt worker wider than
+/// [`BASE_WIDEST_PREFILL_LANES`] may consume in total worker, prompt scratch, and graph headroom.
+const WIDER_PREFILL_TOTAL_DIVISOR: u64 = 8;
+/// Maximum share (`1/16 = 6.25%`) of the funded serving envelope that widening above
+/// [`BASE_WIDEST_PREFILL_LANES`] may add in incremental prompt worker, scratch, and graph bytes.
+const WIDER_PREFILL_INCREMENTAL_DIVISOR: u64 = 16;
+/// Maximum share (`1/16 = 6.25%`) of funded KV token capacity that widening above
+/// [`BASE_WIDEST_PREFILL_LANES`] may displace while preserving active serving slot concurrency.
+const WIDER_PREFILL_KV_LOSS_DIVISOR: usize = 16;
 
 /// Driver instantiation overhead for captured CUDA graphs.
 ///
@@ -99,6 +113,7 @@ impl GraphHeadroom {
 
     /// Estimate pooled CUDA graph driver storage alongside tensor quotes so initial pool planning
     /// lands inside the serving envelope even with wide (`64`-slot) pools and MTP draft homes.
+    #[cfg(test)]
     pub(super) fn pooled(
         profile: &DeviceProfile,
         graph_nodes: usize,
@@ -117,6 +132,7 @@ impl GraphHeadroom {
     }
 
     /// Pooled CUDA graph driver headroom plus stepped prompt graphs for the prompt worker.
+    #[cfg(test)]
     pub(super) fn pooled_with_steps(
         profile: &DeviceProfile,
         graph_nodes: usize,
@@ -127,6 +143,32 @@ impl GraphHeadroom {
     ) -> Result<u64> {
         let base = Self::pooled(profile, graph_nodes, width, narrow_count, has_draft)?;
         add(base, Self::stepped_bytes(graph_nodes, steps)?)
+    }
+
+    /// Pooled CUDA graph driver headroom for a prompt worker's exact geometry: all stepped prompt
+    /// graphs plus any extra full prompt widths captured above `BASE_WIDEST_PREFILL_LANES`.
+    pub(super) fn pooled_for_worker(
+        profile: &DeviceProfile,
+        graph_nodes: usize,
+        width: usize,
+        narrow_count: usize,
+        has_draft: bool,
+        worker: ProgramGeometry,
+    ) -> Result<u64> {
+        let mut headroom = Self::new(profile);
+        let graphs = Self::BASE_POOLED_GRAPHS.saturating_add(narrow_count as u64);
+        headroom.add_graphs(
+            graphs.saturating_add(worker.extra_wide_prompt_graphs()),
+            graph_nodes,
+        )?;
+        if has_draft {
+            headroom.add_fixed_graphs(graphs)?;
+            headroom.add_draft_homes(width)?;
+        }
+        add(
+            headroom.total()?,
+            Self::stepped_bytes(graph_nodes, worker.stepped_graphs())?,
+        )
     }
 
     /// Estimate private sequence CUDA graph driver storage alongside tensor quotes so admission
@@ -353,6 +395,268 @@ pub(super) fn shared_scratch_bytes(
     Ok(bytes)
 }
 
+/// Model components needed to price a pooled serving plan without a live device handle.
+pub(super) struct PooledServingModel<'a> {
+    pub(super) state_recipe: &'a StateRecipe,
+    pub(super) graph: &'a DataflowGraph,
+    pub(super) weights: &'a ProgramWeights,
+    pub(super) draft: Option<(&'a StateRecipe, &'a DataflowGraph, &'a ProgramWeights)>,
+    pub(super) draft_quote: Option<&'a dyn DraftQuote>,
+    pub(super) hidden: usize,
+    pub(super) vocabulary: usize,
+    pub(super) verify: usize,
+    pub(super) self_draft_tree_budget: Option<usize>,
+    pub(super) ragged_eligible: bool,
+}
+
+/// Pure pooled serving quote shared by [`LoadedModel::pooled_serving_quote`] and load-time
+/// headroom-derived `prefill_width` evaluation.
+pub(super) fn pooled_serving_quote_for(
+    model: &PooledServingModel<'_>,
+    profile: &DeviceProfile,
+    (width, capacity, kv_tokens, prompt_width): (usize, usize, usize, usize),
+) -> Result<PooledServingQuote> {
+    let ragged = model
+        .ragged_eligible
+        .then_some((model.vocabulary, prompt_width));
+    let target_pool = SlotPool::required_bytes(
+        model.state_recipe,
+        model.graph,
+        model.weights,
+        (width, capacity, kv_tokens),
+        (model.verify, model.self_draft_tree_budget),
+        (model.hidden, ragged),
+        profile,
+    )?;
+    let target_pool_bytes = target_pool.total()?;
+    let target_homes_bytes = DeviceProgram::target_slot_homes_bytes(
+        model.graph,
+        model.weights,
+        (capacity, model.hidden, model.vocabulary),
+        width,
+        profile,
+    )?;
+    let target_worker_bytes = DeviceProgram::worker_storage_bytes(
+        model.state_recipe,
+        model.graph,
+        model.weights,
+        (capacity, model.hidden, model.vocabulary),
+        (prompt_width, kv_tokens),
+        profile,
+    )?;
+    let (draft_pool_bytes, draft_homes_bytes, draft_worker_bytes) =
+        draft_quote_bytes_for(model, (width, capacity, kv_tokens), prompt_width, profile)?;
+    let narrow_count = narrow_widths(model.graph, width, model.verify).len();
+    let worker = ProgramGeometry::worker(model.weights, prompt_width);
+    let graph_headroom_bytes = GraphHeadroom::pooled_for_worker(
+        profile,
+        model.graph.nodes.len(),
+        width,
+        narrow_count,
+        model.draft.is_some(),
+        worker,
+    )?;
+    // Captures and allocator metadata are not tensor storage.
+    let total_bytes = [
+        target_homes_bytes,
+        target_worker_bytes,
+        draft_pool_bytes,
+        draft_homes_bytes,
+        draft_worker_bytes,
+        graph_headroom_bytes,
+    ]
+    .into_iter()
+    .try_fold(target_pool_bytes, add)?;
+    Ok(PooledServingQuote {
+        width,
+        capacity,
+        kv_tokens,
+        prompt_width,
+        target_pool,
+        target_pool_bytes,
+        draft_pool_bytes,
+        target_worker_bytes,
+        draft_worker_bytes,
+        target_homes_bytes,
+        draft_homes_bytes,
+        graph_headroom_bytes,
+        total_bytes,
+    })
+}
+
+fn draft_quote_bytes_for(
+    model: &PooledServingModel<'_>,
+    (width, capacity, kv_tokens): (usize, usize, usize),
+    prompt_width: usize,
+    profile: &DeviceProfile,
+) -> Result<(u64, u64, u64)> {
+    let (pool_bytes, homes_bytes, worker_bytes) =
+        if let Some((recipe, graph, weights)) = model.draft {
+            // The draft pages its KV from a ledger as large as the target's.
+            let pool = SlotPool::required_bytes(
+                recipe,
+                graph,
+                weights,
+                (width, capacity, kv_tokens),
+                (1, None),
+                (model.hidden, None),
+                profile,
+            )?
+            .total()?;
+            let homes = DeviceProgram::draft_slot_homes_bytes(
+                recipe,
+                graph,
+                weights,
+                (model.hidden, model.vocabulary),
+                width,
+                profile,
+            )?;
+            let worker = DeviceProgram::worker_storage_bytes(
+                recipe,
+                graph,
+                weights,
+                (capacity, model.hidden, model.vocabulary),
+                (prompt_width, kv_tokens),
+                profile,
+            )?;
+            (pool, homes, worker)
+        } else {
+            (0, 0, 0)
+        };
+    let draft_bytes = draft_pool_bytes_for(model, width, profile)?;
+    Ok((add(pool_bytes, draft_bytes)?, homes_bytes, worker_bytes))
+}
+
+fn draft_pool_bytes_for(
+    model: &PooledServingModel<'_>,
+    width: usize,
+    profile: &DeviceProfile,
+) -> Result<u64> {
+    let Some(draft) = model.draft_quote else {
+        return Ok(0);
+    };
+    let multiprocessors = usize::try_from(profile.multiprocessors)
+        .map_err(|_| Error::invalid("draft multiprocessor count"))?;
+    narrow_widths(model.graph, width, model.verify)
+        .into_iter()
+        .chain([width])
+        .try_fold(0, |bytes, slots| {
+            add(bytes, draft.pooled_bytes(slots, multiprocessors)?)
+        })
+}
+
+/// Widest serving pool funded by `envelope` at a fixed `prompt_width` over the standard slot
+/// ladder, using the exact same piecewise-affine KV funding rule as the executor.
+pub(super) fn widest_funded_at_prompt_width(
+    model: &PooledServingModel<'_>,
+    profile: &DeviceProfile,
+    pooling: DraftPooling,
+    (capacity, max_sequence, maximum): (usize, usize, usize),
+    envelope: u64,
+    prompt_width: usize,
+) -> Result<Option<PooledServingQuote>> {
+    let padded = for_model(capacity, max_sequence)?;
+    let arena_limit = profile.arena_budget_bytes();
+    let ladder = move |width: &usize| {
+        *width == maximum || *width < POOL_WIDTH_STEP || width.is_multiple_of(POOL_WIDTH_STEP)
+    };
+    let minimum = pooling.minimum_pool_width(maximum);
+    for width in (minimum..=maximum).rev().filter(ladder) {
+        let max_kv = paged_tokens(width, capacity, CACHED_CONTEXTS);
+        if let Some(quote) = funded_pooled_serving_with(
+            (width, capacity, padded),
+            (max_kv, 0, prompt_width),
+            (envelope, arena_limit),
+            |kv_tokens| {
+                pooled_serving_quote_for(model, profile, (width, padded, kv_tokens, prompt_width))
+            },
+        )? {
+            return Ok(Some(quote));
+        }
+    }
+    Ok(None)
+}
+
+/// Evaluate whether funded remaining VRAM headroom (`remaining_vram`) comfortably covers promoting
+/// `prefill_width` from `base_width` to `candidate_width` without shrinking active serving
+/// concurrency or starving funded KV pages.
+///
+/// `evaluate_base` and `evaluate_wide` price the model at `base_width` and `candidate_width`
+/// respectively over the derived serving pool envelope.
+pub(super) fn prefill_width_headroom_allows(
+    draft_quote: Option<&dyn DraftQuote>,
+    profile: &DeviceProfile,
+    (slot_capacity, remaining_vram): (usize, u64),
+    (base_width, candidate_width): (usize, usize),
+    evaluate_plans: impl FnOnce(
+        usize,
+        u64,
+    ) -> Result<(Option<PooledServingQuote>, Option<PooledServingQuote>)>,
+) -> Result<bool> {
+    if slot_capacity < candidate_width || remaining_vram == 0 {
+        return Ok(false);
+    }
+    let maximum = profile.resident_states().min(MAX_POOL_SLOTS);
+    let draft_rings = draft_quote.map_or(Ok(0), |quote| quote.fixed_bytes(maximum))?;
+    let Some(envelope) = remaining_vram
+        .checked_sub(draft_rings)
+        .filter(|&bytes| bytes > 0)
+    else {
+        return Ok(false);
+    };
+    let (Some(base_plan), Some(wide_plan)) = evaluate_plans(maximum, envelope)? else {
+        return Ok(false);
+    };
+    Ok(plans_allow_wider_prefill(
+        &base_plan,
+        &wide_plan,
+        envelope,
+        base_width,
+        candidate_width,
+    ))
+}
+
+/// Pure concurrency, KV-retention, and headroom-share comparison between baseline and wider
+/// serving pool quotes under the same `envelope`.
+pub(super) fn plans_allow_wider_prefill(
+    base_plan: &PooledServingQuote,
+    wide_plan: &PooledServingQuote,
+    envelope: u64,
+    base_width: usize,
+    candidate_width: usize,
+) -> bool {
+    let preserves_slots = wide_plan.width >= base_plan.width;
+    let max_kv_loss = base_plan.kv_tokens / WIDER_PREFILL_KV_LOSS_DIVISOR;
+    let preserves_kv = wide_plan.kv_tokens >= base_plan.kv_tokens.saturating_sub(max_kv_loss);
+    let base_prompt_bytes = base_plan
+        .target_worker_bytes
+        .saturating_add(base_plan.draft_worker_bytes)
+        .saturating_add(base_plan.graph_headroom_bytes);
+    let wide_prompt_bytes = wide_plan
+        .target_worker_bytes
+        .saturating_add(wide_plan.draft_worker_bytes)
+        .saturating_add(wide_plan.graph_headroom_bytes);
+    let incremental_bytes = wide_prompt_bytes.saturating_sub(base_prompt_bytes);
+    let within_headroom = wide_prompt_bytes <= envelope / WIDER_PREFILL_TOTAL_DIVISOR
+        && incremental_bytes <= envelope / WIDER_PREFILL_INCREMENTAL_DIVISOR;
+    let allowed = preserves_slots && preserves_kv && within_headroom;
+    tracing::info!(
+        target: "infer::load",
+        base_width,
+        candidate_width,
+        envelope_bytes = envelope,
+        base_slots = base_plan.width,
+        wide_slots = wide_plan.width,
+        base_kv_tokens = base_plan.kv_tokens,
+        wide_kv_tokens = wide_plan.kv_tokens,
+        wide_prompt_bytes,
+        incremental_bytes,
+        allowed,
+        "evaluated wider prompt headroom guardrail"
+    );
+    allowed
+}
+
 /// Joint quote for the pooled target, draft, prompt worker and resident slot homes.
 /// The shared scratch is charged at the worker's geometry, rather than the private
 /// sequence's maximum prompt width. No graph is captured while evaluating a plan.
@@ -366,127 +670,25 @@ impl LoadedModel {
     ) -> Result<PooledServingQuote> {
         let capacity = self.validate_capacity(capacity)?;
         let profile = self.device.profile()?;
-        let hidden = self.model.hidden_size;
-        let vocabulary = self.model.vocab_size;
-        let verify = self.speculation_width().max(1);
-        let ragged = self
-            .ragged_pool_prompt_width(prompt_width)
-            .map(|rows| (vocabulary, rows));
-        let target_pool = SlotPool::required_bytes(
-            &self.state_recipe,
-            &self.graph,
-            &self.weights,
-            (width, capacity, kv_tokens),
-            (
-                verify,
-                self.self_draft
-                    .as_ref()
-                    .map(|draft| draft.weights().tree_budget),
-            ),
-            (hidden, ragged),
-            profile,
-        )?;
-        let target_pool_bytes = target_pool.total()?;
-        let target_homes_bytes = DeviceProgram::target_slot_homes_bytes(
-            &self.graph,
-            &self.weights,
-            (capacity, hidden, vocabulary),
-            width,
-            profile,
-        )?;
-        let target_worker_bytes = DeviceProgram::worker_storage_bytes(
-            &self.state_recipe,
-            &self.graph,
-            &self.weights,
-            (capacity, hidden, vocabulary),
-            (prompt_width, kv_tokens),
-            profile,
-        )?;
-        let (draft_pool_bytes, draft_homes_bytes, draft_worker_bytes) = self.draft_quote_bytes(
-            (width, capacity, kv_tokens),
-            (hidden, vocabulary, prompt_width),
-            verify,
-            profile,
-        )?;
-        let narrow_count = narrow_widths(&self.graph, width, verify).len();
-        let steps = ProgramGeometry::worker(&self.weights, prompt_width).stepped_graphs();
-        let graph_headroom_bytes = GraphHeadroom::pooled_with_steps(
-            profile,
-            self.graph.nodes.len(),
-            width,
-            narrow_count,
-            self.draft.is_some(),
-            steps,
-        )?;
-        // Captures and allocator metadata are not tensor storage.
-        let total_bytes = [
-            target_homes_bytes,
-            target_worker_bytes,
-            draft_pool_bytes,
-            draft_homes_bytes,
-            draft_worker_bytes,
-            graph_headroom_bytes,
-        ]
-        .into_iter()
-        .try_fold(target_pool_bytes, add)?;
-        Ok(PooledServingQuote {
-            width,
-            capacity,
-            kv_tokens,
-            prompt_width,
-            target_pool,
-            target_pool_bytes,
-            draft_pool_bytes,
-            target_worker_bytes,
-            draft_worker_bytes,
-            target_homes_bytes,
-            draft_homes_bytes,
-            graph_headroom_bytes,
-            total_bytes,
-        })
-    }
-
-    fn draft_quote_bytes(
-        &self,
-        (width, capacity, kv_tokens): (usize, usize, usize),
-        (hidden, vocabulary, prompt_width): (usize, usize, usize),
-        verify: usize,
-        profile: &DeviceProfile,
-    ) -> Result<(u64, u64, u64)> {
-        let (pool_bytes, homes_bytes, worker_bytes) = if let Some(draft) = &self.draft {
-            // The draft pages its KV from a ledger as large as the target's.
-            let pool = SlotPool::required_bytes(
-                &draft.state_recipe,
-                &draft.graph,
-                &draft.weights,
-                (width, capacity, kv_tokens),
-                (1, None),
-                (hidden, None),
-                profile,
-            )?
-            .total()?;
-            let homes = DeviceProgram::draft_slot_homes_bytes(
-                &draft.state_recipe,
-                &draft.graph,
-                &draft.weights,
-                (hidden, vocabulary),
-                width,
-                profile,
-            )?;
-            let worker = DeviceProgram::worker_storage_bytes(
-                &draft.state_recipe,
-                &draft.graph,
-                &draft.weights,
-                (capacity, hidden, vocabulary),
-                (prompt_width, kv_tokens),
-                profile,
-            )?;
-            (pool, homes, worker)
-        } else {
-            (0, 0, 0)
+        let model = PooledServingModel {
+            state_recipe: &self.state_recipe,
+            graph: &self.graph,
+            weights: &self.weights,
+            draft: self
+                .draft
+                .as_ref()
+                .map(|draft| (&draft.state_recipe, &draft.graph, &draft.weights)),
+            draft_quote: self.draft_quote.as_deref(),
+            hidden: self.model.hidden_size,
+            vocabulary: self.model.vocab_size,
+            verify: self.speculation_width().max(1),
+            self_draft_tree_budget: self
+                .self_draft
+                .as_ref()
+                .map(|draft| draft.weights().tree_budget),
+            ragged_eligible: self.ragged_pool_prompt_width(prompt_width).is_some(),
         };
-        let draft_bytes = self.draft_pool_bytes(width, verify, profile)?;
-        Ok((add(pool_bytes, draft_bytes)?, homes_bytes, worker_bytes))
+        pooled_serving_quote_for(&model, profile, (width, capacity, kv_tokens, prompt_width))
     }
 
     /// Prompt width for quoting the pool's unified ragged batch program, or `None` when
@@ -502,26 +704,6 @@ impl LoadedModel {
         } else {
             Some(prompt_width)
         }
-    }
-
-    /// Draft proposal/ingestion pairs at the exact target graph widths.
-    fn draft_pool_bytes(
-        &self,
-        width: usize,
-        verify: usize,
-        profile: &DeviceProfile,
-    ) -> Result<u64> {
-        let Some(draft) = &self.draft_quote else {
-            return Ok(0);
-        };
-        let multiprocessors = usize::try_from(profile.multiprocessors)
-            .map_err(|_| Error::invalid("draft multiprocessor count"))?;
-        narrow_widths(&self.graph, width, verify)
-            .into_iter()
-            .chain([width])
-            .try_fold(0, |bytes, slots| {
-                add(bytes, draft.pooled_bytes(slots, multiprocessors)?)
-            })
     }
 
     /// Fund physical KV pages from the remaining whole-serving budget. Logical slot

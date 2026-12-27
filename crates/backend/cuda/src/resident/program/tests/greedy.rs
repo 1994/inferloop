@@ -63,6 +63,7 @@ fn fixture_weights(device: &CudaDevice, width: usize) -> Result<ProgramWeights> 
         input_scales: BTreeMap::new(),
         reencoded_fp4: BTreeSet::new(),
         projections: BTreeMap::new(),
+        test_formats: BTreeMap::new(),
         expert_banks: BTreeMap::new(),
         constants: BTreeMap::new(),
         rope_frequencies: BTreeMap::new(),

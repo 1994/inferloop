@@ -25,3 +25,10 @@ pub fn for_model(capacity: usize, model_limit: usize) -> Result<usize> {
     }
     padded(capacity)
 }
+
+/// Most KV positions a pool of `width` slots of `capacity` tokens shares, keeping at least
+/// `cached_contexts` full contexts available for prefix caching even on narrow pools.
+#[must_use]
+pub fn paged_tokens(width: usize, capacity: usize, cached_contexts: usize) -> usize {
+    width.max(cached_contexts).saturating_mul(capacity)
+}

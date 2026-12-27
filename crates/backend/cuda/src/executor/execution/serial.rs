@@ -8,10 +8,11 @@ use super::snapshot::{
     DraftRingExport, PendingSnapshot, cacheable_prefix, capture_slot_snapshot,
     export_draft_ring_timed, reusable_prefix, should_skip_intermediate_snapshot_for,
 };
-use super::speculation::IngestTiming;
+use super::speculation::{IngestTiming, chunk_needs_draft_features, prompt_chunk_hidden_readout};
 use crate::constants::PREFILL_LANES;
 use crate::diagnostics::{PrefillReplayTiming, duration_us};
 use crate::loading::LoadedModel;
+use crate::resident::HiddenReadout;
 use infer_core::{Error, Result};
 use infer_executor::{draft_window_end, is_compact_readout, task_token_reach};
 use infer_ir::{ExecutionInput, ExecutionTask, IdleCause, OutputReadout, TaskOutput};
@@ -376,6 +377,24 @@ impl Sequence {
         let read_hidden =
             self.record.readout == OutputReadout::Full || (ctx.speculate && !device_prime);
         let boundary = self.boundary_rows(ctx.publish, (position, count), ctx.chunk_total_end);
+        let window_end = draft_window_end(
+            ctx.publish,
+            position + count,
+            ctx.prompt_end,
+            ctx.granularity,
+        );
+        let draft_aligned = self
+            .draft
+            .as_ref()
+            .is_some_and(|draft| !draft.stale && draft.cursor.context == position);
+        let ring_capacity = engine.as_deref().map_or(0, DraftModelEngine::ring_capacity);
+        let needs_features = chunk_needs_draft_features(
+            ctx.ingest && draft_aligned,
+            ring_capacity,
+            (position, count),
+            (boundary, window_end),
+        );
+        let hidden_readout = prompt_chunk_hidden_readout(read_hidden, device_prime, needs_features);
         let chunk = &tokens[offset..offset + count];
         let track_chunk = !ctx.is_decode && profiling::is_active();
         let chunk_seq = self.next_chunk_seq(ctx.is_decode);
@@ -402,14 +421,14 @@ impl Sequence {
                 ctx,
                 chunk,
                 (position, boundary),
-                (read_logits, read_hidden),
+                (read_logits, hidden_readout),
                 out.next_token,
                 record.as_mut(),
             )
             .await?;
         self.finish_chunk_draft_and_rows(
             ctx,
-            (chunk, position, boundary, device_prime),
+            (chunk, position, boundary, window_end, device_prime),
             engine,
             results,
             out,
@@ -436,17 +455,18 @@ impl Sequence {
         ctx: &ChunkLoopContext<'_>,
         chunk: &[u32],
         (position, boundary): (usize, usize),
-        (read_logits, read_hidden): (bool, bool),
+        (read_logits, hidden_readout): (bool, HiddenReadout),
         next_token: &mut Option<u32>,
         record: Option<&mut ChunkProfileRecord>,
     ) -> Result<Vec<(Vec<f32>, Vec<f32>)>> {
         let mut replay_timing = record.is_some().then(PrefillReplayTiming::default);
         let started = record.is_some().then(Instant::now);
+        let read_hidden = hidden_readout == HiddenReadout::Host;
         let results = if chunk.len() > 1 || ctx.ingest {
             let replay = self.program.prefill_boundary_timed_async(
                 chunk,
                 position,
-                (read_logits, read_hidden),
+                (read_logits, hidden_readout),
                 boundary,
                 replay_timing.as_mut(),
             );
@@ -479,7 +499,7 @@ impl Sequence {
     async fn finish_chunk_draft_and_rows(
         &mut self,
         ctx: &ChunkLoopContext<'_>,
-        (chunk, position, boundary, device_prime): (&[u32], usize, usize, bool),
+        (chunk, position, boundary, window_end, device_prime): (&[u32], usize, usize, usize, bool),
         engine: Option<&mut DraftModelEngine>,
         results: Vec<(Vec<f32>, Vec<f32>)>,
         out: &mut ChunkLoopOutputs<'_>,
@@ -497,17 +517,11 @@ impl Sequence {
         if ctx.ingest {
             let mut ingest_timing = track.then(IngestTiming::default);
             let ingest_started = track.then(Instant::now);
-            let end = draft_window_end(
-                ctx.publish,
-                position + chunk.len(),
-                ctx.prompt_end,
-                ctx.granularity,
-            );
             self.ingest_chunk(
                 engine,
                 ctx.loaded.device(),
                 (position, chunk.len()),
-                (boundary, end),
+                (boundary, window_end),
                 ingest_timing.as_mut(),
             )?;
             if let (Some(rec), Some(started)) = (record.as_deref_mut(), ingest_started) {

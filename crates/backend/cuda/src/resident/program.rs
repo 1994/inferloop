@@ -1570,7 +1570,12 @@ impl DeviceProgram {
         read_logits: bool,
         read_hidden: bool,
     ) -> Result<super::BatchOutput> {
-        self.prefill_boundary_async(tokens, position, (read_logits, read_hidden), 0)
+        let hidden_readout = if read_hidden {
+            batch::HiddenReadout::Host
+        } else {
+            batch::HiddenReadout::None
+        };
+        self.prefill_boundary_async(tokens, position, (read_logits, hidden_readout), 0)
             .await
     }
 
@@ -1582,13 +1587,13 @@ impl DeviceProgram {
         &mut self,
         tokens: &[u32],
         position: usize,
-        (read_logits, read_hidden): (bool, bool),
+        (read_logits, hidden_readout): (bool, batch::HiddenReadout),
         boundary: usize,
     ) -> Result<super::BatchOutput> {
         self.prefill_boundary_timed_async(
             tokens,
             position,
-            (read_logits, read_hidden),
+            (read_logits, hidden_readout),
             boundary,
             None,
         )
@@ -1602,7 +1607,7 @@ impl DeviceProgram {
         &mut self,
         tokens: &[u32],
         position: usize,
-        (read_logits, read_hidden): (bool, bool),
+        (read_logits, hidden_readout): (bool, batch::HiddenReadout),
         boundary: usize,
         mut timing: Option<&mut PrefillReplayTiming>,
     ) -> Result<super::BatchOutput> {
@@ -1643,7 +1648,7 @@ impl DeviceProgram {
             .run_prompt_timed_async(
                 &self.device,
                 (tokens, position),
-                (read_logits, read_hidden),
+                (read_logits, hidden_readout),
                 boundary,
                 timing,
             )
