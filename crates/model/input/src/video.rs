@@ -288,9 +288,9 @@ impl VideoProcessor {
         }
         let last = (total - 1) as f64;
         let step = last / (count - 1) as f64;
-        Ok((0..count)
-            .map(|index| (index as f64 * step).round_ties_even() as usize)
-            .collect())
+        Ok(Vec::from_fn(count, |index| {
+            (index as f64 * step).round_ties_even() as usize
+        }))
     }
 
     /// Plan sampling and resizing once for incremental video processing.

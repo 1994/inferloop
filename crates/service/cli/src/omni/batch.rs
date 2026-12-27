@@ -295,8 +295,7 @@ impl CudaBatchedEngine {
         };
         let user_tokens = job
             .user_prompt_tokens
-            .strip_suffix(&self.special.assistant_header)
-            .unwrap_or(&job.user_prompt_tokens);
+            .trim_suffix(&self.special.assistant_header);
         let user_len = user_tokens.len();
         let user_pos: Vec<usize> = (0..user_len).collect();
         let user_mask = vec![false; user_len];

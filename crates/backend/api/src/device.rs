@@ -31,11 +31,7 @@ impl DeviceIdentity {
     /// # Errors
     /// Rejects a handle from another device.
     pub fn check(self, owner: Self, what: &'static str) -> Result<()> {
-        if self == owner {
-            Ok(())
-        } else {
-            Err(Error::invalid(what))
-        }
+        (self == owner).ok_or_else(|| Error::invalid(what))
     }
 }
 

@@ -107,9 +107,9 @@ impl OutputPool {
                 next_token: None,
                 logits: Vec::with_capacity(if has_lm_head { vocabulary } else { 0 }),
                 hidden: match task.readout {
-                    OutputReadout::Full => (0..sequence.capacity)
-                        .map(|_| vec![0.0; hidden_width])
-                        .collect(),
+                    OutputReadout::Full => {
+                        Vec::from_fn(sequence.capacity, |_| vec![0.0; hidden_width])
+                    }
                     OutputReadout::Pooled(_) => vec![vec![0.0; hidden_width]],
                     OutputReadout::Logits | OutputReadout::None => Vec::new(),
                 },

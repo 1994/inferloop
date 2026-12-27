@@ -27,9 +27,9 @@ pub fn pool(hidden: &[Vec<f32>], pooling: Pooling) -> Result<Vec<f32>> {
             .ok_or_else(|| Error::invariant("nonempty hidden"))?
             .clone());
     }
-    Ok((0..width)
-        .map(|i| (hidden.iter().map(|v| f64::from(v[i])).sum::<f64>() / hidden.len() as f64) as f32)
-        .collect())
+    Ok(Vec::from_fn(width, |i| {
+        (hidden.iter().map(|v| f64::from(v[i])).sum::<f64>() / hidden.len() as f64) as f32
+    }))
 }
 /// # Errors
 /// Returns an invalid-input error for empty or non-finite logits, invalid temperature, or a non-finite normalization sum.

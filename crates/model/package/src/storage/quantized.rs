@@ -1090,7 +1090,7 @@ impl QuantizedPackage {
             }
             return Ok(DeviceWeight::Float { data });
         }
-        let scale_base = base.strip_suffix(".weight").unwrap_or(&base);
+        let scale_base = base.trim_suffix(".weight");
         let token_input = activations::Rule::for_module(&self.activation_rules, scale_base)?;
         if let Some([block_rows, block_columns]) =
             activations::Rule::weight_block_for_module(&self.activation_rules, scale_base)?
@@ -1301,7 +1301,7 @@ impl QuantizedPackage {
     }
 
     fn bind(&self, name: &str, shape: &[usize]) -> Result<DeviceWeight> {
-        let base = name.strip_suffix(".weight").unwrap_or(name);
+        let base = name.trim_suffix(".weight");
         if self
             .tensor_map
             .contains_key(&format!("{base}.weight_packed"))

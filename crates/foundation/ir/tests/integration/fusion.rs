@@ -851,6 +851,13 @@ fn a_route_and_compacted_expert_swiglu_fuse() -> Result<()> {
     assert_eq!(run.output, output);
     assert!(run.routed_input);
     assert!(run.down.is_none());
+
+    let mut mismatched = graph.clone();
+    mismatched.nodes[2].inputs[1] = scores;
+    assert!(FusedRun::at(&mismatched, 0).is_none());
+    let mut extra = graph;
+    extra.nodes[3].inputs.push(input);
+    assert!(FusedRun::at(&extra, 0).is_none());
     Ok(())
 }
 

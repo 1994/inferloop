@@ -40,11 +40,11 @@ impl WorkQueue {
             state: Mutex::new(State {
                 jobs: VecDeque::new(),
                 device_jobs: VecDeque::new(),
-                workers: (0..workers).map(|_| Worker::default()).collect(),
+                workers: Vec::from_fn(workers, |_| Worker::default()),
                 preferred: 0,
                 closed: false,
             }),
-            ready: (0..workers).map(|_| Condvar::new()).collect(),
+            ready: Vec::from_fn(workers, |_| Condvar::new()),
             capacity,
         }
     }

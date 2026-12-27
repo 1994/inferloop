@@ -109,9 +109,8 @@ impl TextSpecialIds {
     pub(crate) fn resolve(assets: &TextAssets) -> Result<Self> {
         let one = |marker: &str| -> Result<u32> {
             let ids = assets.encode(marker, false)?;
-            ids.first()
-                .copied()
-                .filter(|_| ids.len() == 1)
+            ids.as_array()
+                .map(|&[id]| id)
                 .ok_or_else(|| Error::invalid(format!("expected single token for {marker}")))
         };
         let im_start = one(IM_START_TOKEN)?;
@@ -409,8 +408,7 @@ impl SpeechSynthesizer {
         };
         let user_tokens = job
             .user_prompt_tokens
-            .strip_suffix(&self.special.assistant_header)
-            .unwrap_or(&job.user_prompt_tokens);
+            .trim_suffix(&self.special.assistant_header);
         let user_len = user_tokens.len();
         let user_pos: Vec<usize> = (0..user_len).collect();
         let user_mask = vec![false; user_len];

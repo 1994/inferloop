@@ -60,7 +60,7 @@ impl QuantizedPackage {
         stored: &str,
         shape: &[usize],
     ) -> Result<DeviceWeight> {
-        let module = stored.strip_suffix(".weight").unwrap_or(stored);
+        let module = stored.trim_suffix(".weight");
         let scales_name = format!("{module}.scales");
         if self.tensor_map.contains_key(&scales_name) {
             return self.bind_mlx_affine(quantization, module, stored, shape);
@@ -167,7 +167,7 @@ impl QuantizedPackage {
                 "{stored}: MLX expert weight must be a matrix"
             )));
         };
-        let module = stored.strip_suffix(".weight").unwrap_or(stored);
+        let module = stored.trim_suffix(".weight");
         let data = self.source(stored)?;
         if !self.tensor_map.contains_key(&format!("{module}.scales")) {
             if !data.dtype.is_host_float() {

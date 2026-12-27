@@ -15,8 +15,6 @@ const SIGMOID_GATED_NORM_NODES: usize = 3;
 const GATED_ADD_SCATTER_NODES: usize = 4;
 /// Nodes a [`ScatterNorm`] run covers when it adds one block output.
 const SCATTER_NORM_NODES: usize = 2;
-/// Inputs of the closing `StreamScatterAdd` node.
-const STREAM_SCATTER_INPUTS: usize = 3;
 /// Nodes a [`ExpertSwiGLU`] run covers.
 const EXPERT_SWIGLU_NODES: usize = 4;
 /// Maximum consecutive same-input projections in a [`DenseGroup`].
@@ -300,7 +298,7 @@ impl FusedRun {
             Self::scaled_silu(graph, index).map(Self::ScaledSilu),
             Self::expert_down_combine(graph, index).map(Self::ExpertDownCombine),
             Self::expert_swiglu(graph, index).map(Self::ExpertSwiGLU),
-            Self::dense_group_at(graph, index).map(Self::DenseGroup),
+            Self::dense_group(graph, index).map(Self::DenseGroup),
             Self::norm_group(graph, index).map(Self::NormGroup),
             Self::route_expert_swiglu(graph, index).map(Self::RouteExpertSwiGLU),
             Self::attention_inputs(graph, index).map(Self::AttentionInputs),
@@ -442,9 +440,10 @@ impl FusedRun {
     }
 
     fn gated_product(graph: &DataflowGraph, index: usize) -> Option<GatedProduct> {
-        let [gate, multiply] = graph.nodes.get(index..index + GATED_PRODUCT_NODES)? else {
-            return None;
-        };
+        let [gate, multiply] = graph
+            .nodes
+            .get(index..)?
+            .first_chunk::<GATED_PRODUCT_NODES>()?;
         let activation = match gate.op {
             TensorOp::Silu => GateActivation::Silu,
             TensorOp::Sigmoid => GateActivation::Sigmoid,
@@ -461,10 +460,10 @@ impl FusedRun {
     }
 
     fn sigmoid_gated_norm(graph: &DataflowGraph, index: usize) -> Option<SigmoidGatedNorm> {
-        let [norm, sigmoid, multiply] = graph.nodes.get(index..index + SIGMOID_GATED_NORM_NODES)?
-        else {
-            return None;
-        };
+        let [norm, sigmoid, multiply] = graph
+            .nodes
+            .get(index..)?
+            .first_chunk::<SIGMOID_GATED_NORM_NODES>()?;
         let TensorOp::Norm {
             epsilon,
             offset,
@@ -480,9 +479,7 @@ impl FusedRun {
         if other_factor(multiply, *norm.outputs.first()?)? != gated {
             return None;
         }
-        let [input, weight] = norm.inputs[..] else {
-            return None;
-        };
+        let &[input, weight] = norm.inputs.as_array()?;
         let run = SigmoidGatedNorm {
             input,
             weight,
@@ -499,9 +496,7 @@ impl FusedRun {
     }
 
     fn expert_down_combine(graph: &DataflowGraph, index: usize) -> Option<ExpertDownCombine> {
-        let [down, combine] = graph.nodes.get(index..index + 2)? else {
-            return None;
-        };
+        let [down, combine] = graph.nodes.get(index..)?.first_chunk::<2>()?;
         let TensorOp::ExpertLinear {
             experts,
             active,
@@ -519,15 +514,16 @@ impl FusedRun {
         else {
             return None;
         };
+        let &[projected] = down.outputs.as_array()?;
+        let &[output] = combine.outputs.as_array()?;
+        let &[source, routes, ref weights @ ..] = down.inputs.as_slice() else {
+            return None;
+        };
         if combine_active != active
             || hidden != rows
             || experts == 0
-            || down.inputs.len() != 2 + experts
-            || down.outputs.len() != 1
-            || combine.inputs.len() != 2
-            || combine.outputs.len() != 1
-            || combine.inputs[0] != down.outputs[0]
-            || combine.inputs[1] != down.inputs[1]
+            || weights.len() != experts
+            || combine.inputs != [projected, routes]
         {
             return None;
         }
@@ -535,19 +531,19 @@ impl FusedRun {
             experts,
             active,
             rows,
-            input: down.inputs[0],
+            input: source,
             expert_input: input,
-            routes: down.inputs[1],
-            weights: down.inputs[2..].to_vec(),
-            output: combine.outputs[0],
+            routes,
+            weights: weights.to_vec(),
+            output,
         })
     }
 
     fn expert_swiglu(graph: &DataflowGraph, index: usize) -> Option<ExpertSwiGLU> {
-        let [gate, up, silu, multiply] = graph.nodes.get(index..index + EXPERT_SWIGLU_NODES)?
-        else {
-            return None;
-        };
+        let [gate, up, silu, multiply] = graph
+            .nodes
+            .get(index..)?
+            .first_chunk::<EXPERT_SWIGLU_NODES>()?;
         let TensorOp::ExpertLinear {
             experts,
             active,
@@ -558,23 +554,22 @@ impl FusedRun {
         else {
             return None;
         };
+        let &[gate_out] = gate.outputs.as_array()?;
+        let &[up_out] = up.outputs.as_array()?;
+        let &[activated] = silu.outputs.as_array()?;
+        let &[output] = multiply.outputs.as_array()?;
+        let &[source, routes, ref gate_weights @ ..] = gate.inputs.as_slice() else {
+            return None;
+        };
+        let up_weights = up.inputs.strip_prefix(&[source, routes])?;
         if up.op != gate.op
             || silu.op != TensorOp::Silu
             || multiply.op != TensorOp::Multiply
             || experts == 0
-            || gate.inputs.len() != 2 + experts
-            || up.inputs.len() != 2 + experts
-            || gate.outputs.len() != 1
-            || up.outputs.len() != 1
-            || silu.inputs.len() != 1
-            || silu.outputs.len() != 1
-            || multiply.inputs.len() != 2
-            || multiply.outputs.len() != 1
-            || gate.inputs[0] != up.inputs[0]
-            || gate.inputs[1] != up.inputs[1]
-            || silu.inputs[0] != gate.outputs[0]
-            || multiply.inputs[0] != silu.outputs[0]
-            || multiply.inputs[1] != up.outputs[0]
+            || gate_weights.len() != experts
+            || up_weights.len() != experts
+            || silu.inputs != [gate_out]
+            || multiply.inputs != [activated, up_out]
         {
             return None;
         }
@@ -582,12 +577,12 @@ impl FusedRun {
             experts,
             active,
             rows,
-            input: gate.inputs[0],
+            input: source,
             expert_input: input,
-            routes: gate.inputs[1],
-            gate_weights: gate.inputs[2..].to_vec(),
-            up_weights: up.inputs[2..].to_vec(),
-            output: multiply.outputs[0],
+            routes,
+            gate_weights: gate_weights.to_vec(),
+            up_weights: up_weights.to_vec(),
+            output,
             routed_input,
         })
     }
@@ -596,44 +591,47 @@ impl FusedRun {
     /// its leading projection (the hyper-connection up-gate).
     #[must_use]
     pub fn dense_group_at(graph: &DataflowGraph, index: usize) -> Option<DenseGroup> {
-        let run = Self::dense_group(graph, index)?;
-        Self::DenseGroup(run.clone())
-            .closed(
-                graph,
-                index,
-                graph.nodes.get(index..index + run.outputs.len())?,
-            )
-            .then_some(run)
+        let candidate = Self::DenseGroup(Self::dense_group(graph, index)?);
+        let members = graph.nodes.get(index..index + candidate.nodes())?;
+        if !candidate.closed(graph, index, members) {
+            return None;
+        }
+        match candidate {
+            Self::DenseGroup(run) => Some(run),
+            _ => None,
+        }
     }
 
     fn dense_group(graph: &DataflowGraph, index: usize) -> Option<DenseGroup> {
-        let mut input = None;
-        let mut weights = Vec::new();
-        let mut outputs = Vec::new();
-        for node in graph.nodes.get(index..)?.iter().take(MAX_DENSE_GROUP_NODES) {
-            if node.op != TensorOp::Linear
-                || node.inputs.len() != 2
-                || node.outputs.len() != 1
-                || Some(node.outputs[0]) == graph.logits
-            {
-                break;
-            }
-            if let Some(existing) = input {
-                if node.inputs[0] != existing {
-                    break;
-                }
-            } else {
-                input = Some(node.inputs[0]);
-            }
-            weights.push(node.inputs[1]);
-            outputs.push(node.outputs[0]);
-        }
-        let input = input?;
-        (!outputs.is_empty()).then_some(DenseGroup {
+        let nodes = graph.nodes.get(index..)?;
+        let input = *nodes.first()?.inputs.first()?;
+        let (weights, outputs) = Self::linear_group(nodes, input, graph.logits)?;
+        Some(DenseGroup {
             input,
             weights,
             outputs,
         })
+    }
+
+    fn linear_group(
+        nodes: &[TensorNode],
+        input: TensorId,
+        logits: Option<TensorId>,
+    ) -> Option<(Vec<TensorId>, Vec<TensorId>)> {
+        let mut weights = Vec::new();
+        let mut outputs = Vec::new();
+        for node in nodes.iter().take(MAX_DENSE_GROUP_NODES) {
+            let ([source, weight], [output]) = (node.inputs.as_slice(), node.outputs.as_slice())
+            else {
+                break;
+            };
+            if node.op != TensorOp::Linear || *source != input || Some(*output) == logits {
+                break;
+            }
+            weights.push(*weight);
+            outputs.push(*output);
+        }
+        (!outputs.is_empty()).then_some((weights, outputs))
     }
 
     fn norm_group(graph: &DataflowGraph, index: usize) -> Option<NormGroup> {
@@ -646,35 +644,16 @@ impl FusedRun {
         else {
             return None;
         };
-        if norm.inputs.len() != 2 || norm.outputs.len() != 1 || !norm.states.is_empty() {
+        let &[input, norm_weight] = norm.inputs.as_array()?;
+        let &[intermediate] = norm.outputs.as_array()?;
+        if !norm.states.is_empty() {
             return None;
         }
-        let intermediate = norm.outputs[0];
-        let mut weights = Vec::new();
-        let mut outputs = Vec::new();
-        for node in graph
-            .nodes
-            .get(index + 1..)?
-            .iter()
-            .take(MAX_DENSE_GROUP_NODES)
-        {
-            if node.op != TensorOp::Linear
-                || node.inputs.len() != 2
-                || node.outputs.len() != 1
-                || node.inputs[0] != intermediate
-                || Some(node.outputs[0]) == graph.logits
-            {
-                break;
-            }
-            weights.push(node.inputs[1]);
-            outputs.push(node.outputs[0]);
-        }
-        if outputs.is_empty() {
-            return None;
-        }
+        let (weights, outputs) =
+            Self::linear_group(graph.nodes.get(index + 1..)?, intermediate, graph.logits)?;
         Some(NormGroup {
-            input: norm.inputs[0],
-            norm_weight: norm.inputs[1],
+            input,
+            norm_weight,
             intermediate,
             weights,
             outputs,
@@ -685,11 +664,7 @@ impl FusedRun {
     }
 
     fn route_expert_swiglu(graph: &DataflowGraph, index: usize) -> Option<RouteExpertSwiGLU> {
-        let [route, gate, up, silu, multiply] =
-            graph.nodes.get(index..index + ROUTE_SWIGLU_NODES)?
-        else {
-            return None;
-        };
+        let route = graph.nodes.get(index)?;
         let TensorOp::MoeRoute {
             experts,
             active,
@@ -699,54 +674,35 @@ impl FusedRun {
         else {
             return None;
         };
+        let &[scores] = route.inputs.as_array()?;
+        let &[routes] = route.outputs.as_array()?;
+        let gate = graph.nodes.get(index + 1)?;
         let TensorOp::ExpertLinear {
             experts: gate_experts,
             active: gate_active,
-            input: gate_input,
-            output: rows,
-            routed_input,
+            ..
         } = gate.op
         else {
             return None;
         };
-        if route.inputs.len() != 1
-            || route.outputs.len() != 1
-            || gate_experts != experts
-            || gate_active != active
-            || experts == 0
-            || gate.outputs.len() != 1
-            || up.outputs.len() != 1
-            || gate.inputs.len() != 2 + experts
-            || up.op != gate.op
-            || up.inputs.len() != 2 + experts
-            || silu.op != TensorOp::Silu
-            || silu.inputs.len() != 1
-            || silu.outputs.len() != 1
-            || multiply.op != TensorOp::Multiply
-            || multiply.inputs.len() != 2
-            || multiply.outputs.len() != 1
-            || gate.inputs[0] != up.inputs[0]
-            || gate.inputs[1] != route.outputs[0]
-            || up.inputs[1] != route.outputs[0]
-            || silu.inputs[0] != gate.outputs[0]
-            || multiply.inputs[0] != silu.outputs[0]
-            || multiply.inputs[1] != up.outputs[0]
-        {
+        if gate_experts != experts || gate_active != active || gate.inputs.get(1) != Some(&routes) {
             return None;
         }
-        let swiglu_output = multiply.outputs[0];
+        let swiglu = Self::expert_swiglu(graph, index + 1)?;
+        let swiglu_output = swiglu.output;
+        let rows = swiglu.rows;
         let mut run = RouteExpertSwiGLU {
-            scores: route.inputs[0],
+            scores,
             experts,
             active,
             normalize,
-            input: gate.inputs[0],
-            expert_input: gate_input,
-            routes: route.outputs[0],
-            gate_weights: gate.inputs[2..].to_vec(),
-            up_weights: up.inputs[2..].to_vec(),
+            input: swiglu.input,
+            expert_input: swiglu.expert_input,
+            routes,
+            gate_weights: swiglu.gate_weights,
+            up_weights: swiglu.up_weights,
             swiglu_output,
-            routed_input,
+            routed_input: swiglu.routed_input,
             down: None,
             output: swiglu_output,
         };
@@ -774,60 +730,27 @@ impl FusedRun {
         routes: TensorId,
         swiglu_output: TensorId,
     ) -> Option<ExpertDownCombine> {
-        let [down, combine] = graph
-            .nodes
-            .get(index + ROUTE_SWIGLU_NODES..index + ROUTE_SWIGLU_DOWN_NODES)?
-        else {
-            return None;
-        };
+        let down_index = index + ROUTE_SWIGLU_NODES;
+        let down = graph.nodes.get(down_index)?;
         let TensorOp::ExpertLinear {
             experts: down_experts,
             active: down_active,
-            input: down_input,
-            output: down_rows,
+            input,
             routed_input: true,
+            ..
         } = down.op
         else {
             return None;
         };
-        let TensorOp::MoeCombine {
-            active: combine_active,
-            hidden,
-        } = combine.op
-        else {
-            return None;
-        };
-        let last = index + ROUTE_SWIGLU_DOWN_NODES - 1;
-        if !dead_by(graph, swiglu_output, last) {
-            return None;
-        }
-        if down_experts == experts
-            && down_active == active
-            && combine_active == active
-            && down_input == rows
-            && hidden == down_rows
-            && down.inputs.len() == 2 + experts
-            && down.outputs.len() == 1
-            && combine.inputs.len() == 2
-            && combine.outputs.len() == 1
-            && down.inputs[0] == swiglu_output
-            && down.inputs[1] == routes
-            && combine.inputs[0] == down.outputs[0]
-            && combine.inputs[1] == routes
+        if down_experts != experts
+            || down_active != active
+            || input != rows
+            || !down.inputs.starts_with(&[swiglu_output, routes])
+            || !dead_by(graph, swiglu_output, index + ROUTE_SWIGLU_DOWN_NODES - 1)
         {
-            Some(ExpertDownCombine {
-                experts,
-                active,
-                rows: down_rows,
-                input: swiglu_output,
-                expert_input: down_input,
-                routes,
-                weights: down.inputs[2..].to_vec(),
-                output: combine.outputs[0],
-            })
-        } else {
-            None
+            return None;
         }
+        Self::expert_down_combine(graph, down_index)
     }
 
     fn attention_inputs(graph: &DataflowGraph, index: usize) -> Option<AttentionInputs> {
@@ -837,7 +760,6 @@ impl FusedRun {
             TensorOp::ShortConv { .. } => (AttentionInputKind::ShortConv, MAX_SHORT_CONV_NODES),
             _ => return None,
         };
-        let mut written = Vec::new();
         let mut inputs = Vec::new();
         let mut outputs = Vec::new();
         let mut seen_states = Vec::new();
@@ -853,18 +775,19 @@ impl FusedRun {
                     });
                 }
             };
+            let &[output] = node.outputs.as_slice() else {
+                break;
+            };
             if node_kind != kind
-                || node.outputs.len() != 1
-                || node.inputs.iter().any(|id| written.contains(id))
+                || node.inputs.iter().any(|id| outputs.contains(id))
                 || node.states.iter().any(|id| seen_states.contains(id))
                 || (kind == AttentionInputKind::HeadClip && !node.states.is_empty())
             {
                 break;
             }
             inputs.extend(node.inputs.iter().copied());
-            written.extend(node.outputs.iter().copied());
             seen_states.extend(node.states.iter().copied());
-            outputs.push(node.outputs[0]);
+            outputs.push(output);
         }
         if outputs.len() < 2 {
             return None;
@@ -907,10 +830,10 @@ impl FusedRun {
         else {
             return None;
         };
-        if norm.inputs.len() != 2
-            || norm.outputs.len() != 1
-            || !norm.states.is_empty()
-            || !Self::single_consumer(graph, norm.outputs[0], norm_index, rope_index)
+        let &[input, norm_weight] = norm.inputs.as_array()?;
+        let &[intermediate] = norm.outputs.as_array()?;
+        if !norm.states.is_empty()
+            || !Self::single_consumer(graph, intermediate, norm_index, rope_index)
         {
             return None;
         }
@@ -924,12 +847,10 @@ impl FusedRun {
             return None;
         };
         let half = rotary_dim / 2;
-        let intermediate = norm.outputs[0];
-        if rope.inputs.len() != 1
-            || rope.outputs.len() != 1
-            || !rope.states.is_empty()
-            || rope.inputs[0] != intermediate
-            || rope.outputs[0] == intermediate
+        let &[output] = rope.outputs.as_array()?;
+        if !rope.states.is_empty()
+            || rope.inputs != [intermediate]
+            || output == intermediate
             || norm_dim != head_dim
             || head_dim == 0
             || head_dim > MAX_NORM_ROPE_HEAD_DIM
@@ -941,10 +862,10 @@ impl FusedRun {
             return None;
         }
         Some(NormRopePair {
-            input: norm.inputs[0],
-            norm_weight: norm.inputs[1],
+            input,
+            norm_weight,
             intermediate,
-            output: rope.outputs[0],
+            output,
             rope: rope.id,
             epsilon,
             offset,
@@ -977,37 +898,37 @@ impl FusedRun {
     }
 
     fn gated_add_scatter(graph: &DataflowGraph, index: usize) -> Option<GatedAddScatter> {
-        let [sig, scale, add, scatter] = graph.nodes.get(index..index + GATED_ADD_SCATTER_NODES)?
-        else {
-            return None;
-        };
+        let [sig, scale, add, scatter] = graph
+            .nodes
+            .get(index..)?
+            .first_chunk::<GATED_ADD_SCATTER_NODES>()?;
         let TensorOp::StreamScatterAdd { streams } = scatter.op else {
             return None;
         };
+        let &[gate] = sig.inputs.as_array()?;
+        let &[sigmoid] = sig.outputs.as_array()?;
+        let &[shared, coefficient] = scale.inputs.as_array()?;
+        let &[scaled] = scale.outputs.as_array()?;
+        let &[moe, contribution] = add.inputs.as_array()?;
+        let &[sum] = add.outputs.as_array()?;
+        let &[residual, block, inject] = scatter.inputs.as_array()?;
+        let &[output] = scatter.outputs.as_array()?;
         if sig.op != TensorOp::Sigmoid
             || scale.op != TensorOp::Scale
             || add.op != TensorOp::Add
-            || sig.inputs.len() != 1
-            || sig.outputs.len() != 1
-            || scale.inputs.len() != 2
-            || scale.outputs.len() != 1
-            || add.inputs.len() != 2
-            || add.outputs.len() != 1
-            || scatter.inputs.len() != STREAM_SCATTER_INPUTS
-            || scatter.outputs.len() != 1
-            || scale.inputs[1] != sig.outputs[0]
-            || add.inputs[1] != scale.outputs[0]
-            || scatter.inputs[1] != add.outputs[0]
+            || coefficient != sigmoid
+            || contribution != scaled
+            || block != sum
         {
             return None;
         }
         Some(GatedAddScatter {
-            gate: sig.inputs[0],
-            shared: scale.inputs[0],
-            moe: add.inputs[0],
-            residual: scatter.inputs[0],
-            inject: scatter.inputs[2],
-            output: scatter.outputs[0],
+            gate,
+            shared,
+            moe,
+            residual,
+            inject,
+            output,
             streams,
         })
     }
@@ -1030,9 +951,10 @@ impl FusedRun {
             ),
             None => (*graph.nodes.get(index)?.inputs.get(1)?, None, index),
         };
-        let [scatter, norm] = graph.nodes.get(scatter..scatter + SCATTER_NORM_NODES)? else {
-            return None;
-        };
+        let [scatter, norm] = graph
+            .nodes
+            .get(scatter..)?
+            .first_chunk::<SCATTER_NORM_NODES>()?;
         let TensorOp::StreamScatterAdd { streams } = scatter.op else {
             return None;
         };
@@ -1045,15 +967,10 @@ impl FusedRun {
         else {
             return None;
         };
-        let (&[residual, _, inject], &[updated]) =
-            (scatter.inputs.as_slice(), scatter.outputs.as_slice())
-        else {
-            return None;
-        };
-        let (&[normed, weight], &[normalized]) = (norm.inputs.as_slice(), norm.outputs.as_slice())
-        else {
-            return None;
-        };
+        let &[residual, _, inject] = scatter.inputs.as_array()?;
+        let &[updated] = scatter.outputs.as_array()?;
+        let &[normed, weight] = norm.inputs.as_array()?;
+        let &[normalized] = norm.outputs.as_array()?;
         (groups == streams && normed == updated).then_some(ScatterNorm {
             block,
             shared,
@@ -1069,9 +986,7 @@ impl FusedRun {
     }
 
     fn depth_mix_norm(graph: &DataflowGraph, index: usize) -> Option<DepthMixNorm> {
-        let [mix, norm] = graph.nodes.get(index..index + 2)? else {
-            return None;
-        };
+        let [mix, norm] = graph.nodes.get(index..)?.first_chunk::<2>()?;
         let (
             TensorOp::DepthMix {
                 queries: 1,
@@ -1087,20 +1002,18 @@ impl FusedRun {
         else {
             return None;
         };
-        if head_dim != hidden
-            || mix.inputs.is_empty()
-            || mix.outputs.len() != 1
-            || norm.inputs.len() != 2
-            || norm.outputs.len() != 1
-            || norm.inputs[0] != mix.outputs[0]
-        {
+        let (&query, sources) = mix.inputs.split_first()?;
+        let &[mixed] = mix.outputs.as_array()?;
+        let &[norm_input, weight] = norm.inputs.as_array()?;
+        let &[output] = norm.outputs.as_array()?;
+        if head_dim != hidden || norm_input != mixed {
             return None;
         }
         let run = DepthMixNorm {
-            query: mix.inputs[0],
-            sources: mix.inputs[1..].to_vec(),
-            weight: norm.inputs[1],
-            output: norm.outputs[0],
+            query,
+            sources: sources.to_vec(),
+            weight,
+            output,
             hidden: *hidden,
             epsilon: *epsilon,
             norm_epsilon: *norm_epsilon,
@@ -1111,33 +1024,28 @@ impl FusedRun {
     }
 
     fn stream_gate_projection(graph: &DataflowGraph, index: usize) -> Option<StreamGateProjection> {
-        let [linear, gate] = graph.nodes.get(index..index + 2)? else {
-            return None;
-        };
+        let [linear, gate] = graph.nodes.get(index..)?.first_chunk::<2>()?;
         let TensorOp::StreamGateMean { streams } = gate.op else {
             return None;
         };
-        let &[output] = gate.outputs.as_slice() else {
-            return None;
-        };
+        let &[input, weight] = linear.inputs.as_array()?;
+        let &[projection] = linear.outputs.as_array()?;
+        let &[residual, gate_input] = gate.inputs.as_array()?;
+        let &[output] = gate.outputs.as_array()?;
         if linear.op != TensorOp::Linear
-            || linear.inputs.len() != 2
-            || linear.outputs.len() != 1
-            || gate.inputs.len() != 2
-            || gate.inputs[1] != linear.outputs[0]
-            || graph.logits == Some(linear.outputs[0])
+            || gate_input != projection
+            || graph.logits == Some(projection)
         {
             return None;
         }
-        let run = StreamGateProjection {
-            input: linear.inputs[0],
-            weight: linear.inputs[1],
-            residual: gate.inputs[0],
-            gate: linear.outputs[0],
+        Some(StreamGateProjection {
+            input,
+            weight,
+            residual,
+            gate: projection,
             output,
             streams,
-        };
-        Some(run)
+        })
     }
 
     /// The tensors the run writes, in final-output order.
@@ -1164,87 +1072,78 @@ impl FusedRun {
     }
 
     fn scaled_silu(graph: &DataflowGraph, index: usize) -> Option<ScaledSilu> {
-        let [scale_n, silu_n] = graph.nodes.get(index..index + SCALED_SILU_NODES)? else {
-            return None;
-        };
+        let [scale_n, silu_n] = graph
+            .nodes
+            .get(index..)?
+            .first_chunk::<SCALED_SILU_NODES>()?;
         let TensorOp::ScaleConst { scale } = scale_n.op else {
             return None;
         };
-        if silu_n.op != TensorOp::Silu
-            || scale_n.inputs.len() != 1
-            || scale_n.outputs.len() != 1
-            || silu_n.inputs.len() != 1
-            || silu_n.outputs.len() != 1
-            || silu_n.inputs[0] != scale_n.outputs[0]
-        {
-            return None;
-        }
-        Some(ScaledSilu {
-            input: scale_n.inputs[0],
-            output: silu_n.outputs[0],
+        let &[input] = scale_n.inputs.as_array()?;
+        let &[scaled] = scale_n.outputs.as_array()?;
+        let &[output] = silu_n.outputs.as_array()?;
+        (silu_n.op == TensorOp::Silu && silu_n.inputs == [scaled]).then_some(ScaledSilu {
+            input,
+            output,
             scale,
         })
     }
 
     fn scale_split_silu(graph: &DataflowGraph, index: usize) -> Option<ScaleSplitSilu> {
-        let [scale_n, split_n, silu_n] = graph.nodes.get(index..index + SCALE_SILU_NODES)? else {
-            return None;
-        };
+        let [scale_n, split_n, silu_n] = graph
+            .nodes
+            .get(index..)?
+            .first_chunk::<SCALE_SILU_NODES>()?;
         let TensorOp::ScaleConst { scale } = scale_n.op else {
             return None;
         };
         let TensorOp::Split { widths, heads: 1 } = &split_n.op else {
             return None;
         };
-        if widths.len() != 2
-            || scale_n.inputs.len() != 1
-            || scale_n.outputs.len() != 1
-            || split_n.inputs.len() != 1
-            || split_n.outputs.len() != 2
-            || split_n.inputs[0] != scale_n.outputs[0]
-            || silu_n.op != TensorOp::Silu
-            || silu_n.inputs.len() != 1
-            || silu_n.outputs.len() != 1
-            || silu_n.inputs[0] != split_n.outputs[0]
-        {
+        let &[split_width, _] = widths.as_array()?;
+        let &[input] = scale_n.inputs.as_array()?;
+        let &[scaled] = scale_n.outputs.as_array()?;
+        let &[first, split_output] = split_n.outputs.as_array()?;
+        let &[silu_output] = silu_n.outputs.as_array()?;
+        if split_n.inputs != [scaled] || silu_n.op != TensorOp::Silu || silu_n.inputs != [first] {
             return None;
         }
         Some(ScaleSplitSilu {
-            input: scale_n.inputs[0],
-            silu_output: silu_n.outputs[0],
-            split_output: split_n.outputs[1],
+            input,
+            silu_output,
+            split_output,
             scale,
-            split_width: widths[0],
+            split_width,
         })
     }
 
     fn scale_pair_silu(graph: &DataflowGraph, index: usize) -> Option<ScalePairSilu> {
-        let [scale_n, silu_n, scale_b_n] = graph.nodes.get(index..index + SCALE_SILU_NODES)? else {
-            return None;
-        };
+        let [scale_n, silu_n, scale_b_n] = graph
+            .nodes
+            .get(index..)?
+            .first_chunk::<SCALE_SILU_NODES>()?;
         let TensorOp::ScaleConst { scale } = scale_n.op else {
             return None;
         };
         let TensorOp::ScaleConst { scale: scale_b } = scale_b_n.op else {
             return None;
         };
+        let &[input] = scale_n.inputs.as_array()?;
+        let &[scaled] = scale_n.outputs.as_array()?;
+        let &[second_input] = scale_b_n.inputs.as_array()?;
+        let &[pair_output] = scale_b_n.outputs.as_array()?;
+        let &[silu_output] = silu_n.outputs.as_array()?;
         if scale_b.to_bits() != scale.to_bits()
-            || scale_n.inputs.len() != 1
-            || scale_n.outputs.len() != 1
             || silu_n.op != TensorOp::Silu
-            || silu_n.inputs.len() != 1
-            || silu_n.outputs.len() != 1
-            || silu_n.inputs[0] != scale_n.outputs[0]
-            || scale_b_n.inputs.len() != 1
-            || scale_b_n.outputs.len() != 1
+            || silu_n.inputs != [scaled]
         {
             return None;
         }
         Some(ScalePairSilu {
-            input: scale_n.inputs[0],
-            second_input: scale_b_n.inputs[0],
-            silu_output: silu_n.outputs[0],
-            pair_output: scale_b_n.outputs[0],
+            input,
+            second_input,
+            silu_output,
+            pair_output,
             scale,
         })
     }

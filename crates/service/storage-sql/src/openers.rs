@@ -30,7 +30,7 @@ impl RecordOpener for SqliteOpener {
     fn open<'a>(&'a self, location: &'a StorageLocation) -> RecordFuture<'a, Arc<dyn RecordStore>> {
         Box::pin(async move {
             let path = location.rest();
-            let path = path.strip_prefix("//").unwrap_or(path);
+            let path = path.trim_prefix("//");
             if path.is_empty() {
                 return Err(Error::invalid(
                     "a sqlite location needs a file path: sqlite:PATH",

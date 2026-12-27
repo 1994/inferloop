@@ -524,9 +524,7 @@ impl<D: IdleBufferIo> StateArena<D> {
             readback: Some(ModelOutput {
                 next_token: None,
                 logits: Vec::with_capacity(logits_width),
-                hidden: (0..rows)
-                    .map(|_| vec![0.0; self.config.embedding_width])
-                    .collect(),
+                hidden: Vec::from_fn(rows, |_| vec![0.0; self.config.embedding_width]),
                 tokens: Vec::new(),
                 audio_pcm24k: Vec::new(),
             }),
