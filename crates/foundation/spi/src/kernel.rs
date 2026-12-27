@@ -15,6 +15,15 @@ pub trait KernelProvider {
         Ok(None)
     }
 }
+/// Backend operation registration binding an [`Operation`] to its capability, shape, and
+/// workspace contract.
+///
+/// Competing implementations within an operator family are declared as [`KernelCell`]s in
+/// [`KernelProvider::catalog`] and selected via compiler-bound [`SelectionGroup`]s rather than
+/// numeric priority or placeholder cost scores here.
+///
+/// [`KernelCell`]: infer_ir::kernel_catalog::KernelCell
+/// [`SelectionGroup`]: infer_ir::kernel_catalog::SelectionGroup
 #[derive(Debug, Clone)]
 pub struct KernelRegistration {
     pub backend: BackendKind,
@@ -24,8 +33,6 @@ pub struct KernelRegistration {
     pub requirements: CapabilityRequirements,
     pub max_shape_elements: usize,
     pub workspace_bytes: u64,
-    pub priority: i32,
-    pub estimated_ns: u64,
     pub source: SourceLocation,
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

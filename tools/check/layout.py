@@ -231,8 +231,9 @@ CUDA_LAYERS = (
     "benchmark",
 )
 
-# Artifact catalogs name the architectures they ship; everything else asks `Arch` what it can do.
-ARCHITECTURE_CATALOGS = ("launch/attention_mma/",)
+# No host module hardcodes architecture names or `Arch::Sm*` variants; every capability check
+# queries `KernelCatalog` or `Arch` methods in `cuda-kernels/src/contract/target.rs`.
+ARCHITECTURE_CATALOGS: tuple[str, ...] = ()
 ARCH_VARIANT_WHITELIST_ALLOW = "contract/target.rs"
 ARCH_VARIANT_PATTERN = re.compile(r"\bArch::Sm\d+")
 # Workload meaning stays in `infer-workloads`; these layers execute programs and never branch on it.
@@ -272,8 +273,8 @@ ADMISSION_SCRATCH_TOKENS = re.compile(
     r"\b(?:MAX_GROUPED_PARTS|SPLIT_MAX_PARTS|MAX_STACKED_PARTS|GROUPED_ROWS|STACKED_ROWS"
     r"|PARTIAL_SCALARS|PARTIAL_ROW_SCALARS|PREFILL_SPLIT_K|workspace_bytes_for)\b"
 )
-# Workspaces whose scratch is priced from declared catalog cell formulas instead of duplicated
-# split/scalar constants.
+# Workspaces and registries whose selection or scratch is catalog-driven instead of duplicated
+# split/scalar constants, placeholder priority/cost scores, or ad-hoc `Arch::admits` lists.
 CATALOG_PRICED_WORKSPACES = (
     (
         "crates/backend/cuda/src/resident/prompt_scratch.rs",
@@ -284,6 +285,31 @@ CATALOG_PRICED_WORKSPACES = (
         "crates/backend/cuda/src/resident/attention_lanes.rs",
         re.compile(r"\b(?:PARTIAL_ROW_SCALARS|PARTIAL_SCALARS)\b"),
         "price lane attention partials from ATTENTION_DECODE_LANES* cells' declared formulas",
+    ),
+    (
+        "crates/backend/cuda/src/launch/attention_mma/catalog.rs",
+        re.compile(r"\.\s*admits\s*\("),
+        "derive MMA attention candidates from KernelCatalog::eligible instead of Arch::admits",
+    ),
+    (
+        "crates/foundation/spi/src/kernel.rs",
+        re.compile(r"\b(?:priority|estimated_ns)\b"),
+        "select competing kernels via KernelCatalog and SelectionGroup, not placeholder scores",
+    ),
+    (
+        "crates/backend/kernel-api/src/registry.rs",
+        re.compile(r"\b(?:priority|estimated_ns)\b"),
+        "select competing kernels via KernelCatalog and SelectionGroup, not placeholder scores",
+    ),
+    (
+        "crates/backend/cuda/src/registry.rs",
+        re.compile(r"\b(?:priority|estimated_ns)\b"),
+        "select competing kernels via KernelCatalog and SelectionGroup, not placeholder scores",
+    ),
+    (
+        "crates/backend/metal/src/registry.rs",
+        re.compile(r"\b(?:priority|estimated_ns)\b"),
+        "select competing kernels via KernelCatalog and SelectionGroup, not placeholder scores",
     ),
 )
 

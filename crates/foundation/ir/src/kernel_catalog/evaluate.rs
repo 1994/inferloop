@@ -7,17 +7,19 @@ use crate::hardware::{
     ComputeCapability, DeviceBackend, DeviceCapabilities, KvCacheEncoding, VendorLib,
     VendorLibAvailability, format_cuda_driver,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::num::NonZeroUsize;
 
-/// Build artifacts present in this process.
+/// Build artifacts present in this process, with optional content digests for evidence validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArtifactSet {
-    /// Every artifact counts as present, for static hardware projections.
+    /// Every artifact counts as present without a content digest, for static hardware projections.
     Assumed,
-    /// Exactly these artifacts are present.
+    /// Exactly these artifacts are present, without content digests.
     Present(BTreeSet<&'static str>),
+    /// Exactly these artifacts are present, each paired with its content digest.
+    Digested(BTreeMap<&'static str, String>),
 }
 
 impl ArtifactSet {
@@ -26,6 +28,25 @@ impl ArtifactSet {
         match self {
             Self::Assumed => true,
             Self::Present(present) => present.contains(name),
+            Self::Digested(digests) => digests.contains_key(name),
+        }
+    }
+
+    /// Content digest of `name`, when this set carries digests and holds `name`.
+    #[must_use]
+    pub fn digest(&self, name: &str) -> Option<&str> {
+        match self {
+            Self::Assumed | Self::Present(_) => None,
+            Self::Digested(digests) => digests.get(name).map(String::as_str),
+        }
+    }
+
+    /// Keep only artifacts for which `keep` returns true; `Assumed` is unchanged.
+    pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        match self {
+            Self::Assumed => {}
+            Self::Present(present) => present.retain(|name| keep(name)),
+            Self::Digested(digests) => digests.retain(|name, _| keep(name)),
         }
     }
 }
@@ -101,6 +122,16 @@ impl CellTarget {
             }),
             artifacts: ArtifactSet::Assumed,
         }
+    }
+
+    /// Content digest carried on this target for `cell`: its declared artifact's digest when it
+    /// loads a named artifact, otherwise any digest registered under `cell.id().as_str()`.
+    #[must_use]
+    pub fn artifact_digest(&self, cell: &KernelCell) -> Option<&str> {
+        let key = cell.artifact().unwrap_or_else(|| cell.id().as_str());
+        self.artifacts
+            .digest(key)
+            .filter(|digest| !digest.is_empty())
     }
 }
 

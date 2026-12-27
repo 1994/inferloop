@@ -15,12 +15,83 @@ pub struct RejectedCell {
     pub reasons: Vec<Rejection>,
 }
 
+/// Measured preference for one catalog cell, invalidated when its artifact or kernel digest
+/// changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeasuredEvidence {
+    /// Stable [`CellId`] of the measured winner.
+    pub cell: String,
+    /// Content digest of the cell's declared artifact (or kernel identity when the cell loads no
+    /// named artifact) when the measurement was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_digest: Option<String>,
+}
+
+impl MeasuredEvidence {
+    /// Construct measured evidence naming `cell` with an optional `artifact_digest`.
+    #[must_use]
+    pub fn new(cell: CellId, artifact_digest: Option<String>) -> Self {
+        Self {
+            cell: cell.as_str().to_owned(),
+            artifact_digest,
+        }
+    }
+
+    /// Capture measured evidence for `cell` against `target`. Returns `None` when `cell` loads a
+    /// named artifact whose digest `target` does not carry, so artifact-backed evidence is always
+    /// digest-bound.
+    #[must_use]
+    pub fn for_cell(cell: &KernelCell, target: &CellTarget) -> Option<Self> {
+        let digest = target.artifact_digest(cell).map(str::to_owned);
+        if cell.artifact().is_some() && digest.is_none() {
+            return None;
+        }
+        Some(Self::new(cell.id(), digest))
+    }
+
+    /// Whether this evidence is fresh for `cell` on `target`.
+    ///
+    /// Artifact-backed cells require a non-empty matching digest on both sides. Cells without a
+    /// named artifact compare against any digest registered under `cell.id().as_str()`, rejecting
+    /// mismatches and digest presence disagreements.
+    #[must_use]
+    pub fn is_fresh_for(&self, cell: &KernelCell, target: &CellTarget) -> bool {
+        if self.cell != cell.id().as_str() {
+            return false;
+        }
+        let expected = target.artifact_digest(cell);
+        if cell.artifact().is_some() {
+            return expected.is_some_and(|digest| self.artifact_digest.as_deref() == Some(digest));
+        }
+        match (self.artifact_digest.as_deref(), expected) {
+            (Some(recorded), Some(current)) => recorded == current,
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
 /// The cell a scenario resolved to, and why the family's other cells were excluded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolution {
     pub cell: &'static KernelCell,
+    /// How `cell` relates to declaration order: `Baseline` when first eligible, `Selected` when
+    /// promoted by fresh measured evidence.
+    pub source: CellSource,
     /// Cells of the family that failed a hard constraint, in declaration order.
     pub rejected: Vec<RejectedCell>,
+}
+
+impl Resolution {
+    /// Provenance summary pairing the resolved cell with its selection source.
+    #[must_use]
+    pub const fn provenance(&self) -> CellProvenance {
+        CellProvenance {
+            cell: self.cell,
+            source: self.source,
+        }
+    }
 }
 
 /// How one `(family, phase, profile)` point resolves on a device, for
@@ -170,15 +241,33 @@ impl KernelCatalog {
             .collect()
     }
 
-    /// Resolve `scenario` on `target`: the first cell in declaration order that passes every
-    /// hard constraint. Measured evidence joins this rule with the tuning migration, once cell
-    /// artifacts carry digests that can invalidate it.
+    /// Resolve `scenario` on `target` without measured evidence: the first cell in declaration
+    /// order that passes every hard constraint.
+    ///
     /// # Errors
     /// Returns an unsupported error listing every cell's reasons when no cell is eligible; a
     /// cell of another numeric contract is never substituted.
     pub fn resolve(&self, scenario: &CellScenario, target: &CellTarget) -> Result<Resolution> {
+        self.resolve_with_evidence(scenario, target, &[])
+    }
+
+    /// Resolve `scenario` on `target`: hard constraints first, fresh measured `evidence` second,
+    /// declaration order third.
+    ///
+    /// Stale evidence (mismatched or missing artifact digest) and evidence naming an ineligible
+    /// cell are ignored so resolution can never select an ineligible or changed kernel.
+    ///
+    /// # Errors
+    /// Returns an unsupported error listing every cell's reasons when no cell is eligible; a
+    /// cell of another numeric contract is never substituted.
+    pub fn resolve_with_evidence(
+        &self,
+        scenario: &CellScenario,
+        target: &CellTarget,
+        evidence: &[MeasuredEvidence],
+    ) -> Result<Resolution> {
         let (eligible, rejected) = self.partition(scenario, target);
-        let Some(&cell) = eligible.first() else {
+        let Some(&baseline) = eligible.first() else {
             return Err(Error::unsupported(format!(
                 "no {} cell for {} {}: {}",
                 scenario.family.as_str(),
@@ -187,7 +276,57 @@ impl KernelCatalog {
                 describe(&rejected)
             )));
         };
-        Ok(Resolution { cell, rejected })
+        let promoted = evidence.iter().find_map(|entry| {
+            eligible
+                .iter()
+                .copied()
+                .find(|cell| entry.is_fresh_for(cell, target))
+        });
+        let (cell, source) = match promoted {
+            Some(cell) if cell.id() != baseline.id() => (cell, CellSource::Selected),
+            _ => (baseline, CellSource::Baseline),
+        };
+        Ok(Resolution {
+            cell,
+            source,
+            rejected,
+        })
+    }
+
+    /// Resolve a compiler-bound [`SelectionGroup`] against load-time `scenario` facts on `target`,
+    /// preferring fresh `evidence` after hard constraints and before declaration order.
+    ///
+    /// # Errors
+    /// Returns an invalid-input error if `scenario` disagrees with `group`'s family or fixed
+    /// attention constraints, or an unsupported error if no cell is eligible.
+    pub fn resolve_group(
+        &self,
+        group: &SelectionGroup,
+        scenario: &CellScenario,
+        target: &CellTarget,
+        evidence: &[MeasuredEvidence],
+    ) -> Result<Resolution> {
+        if scenario.family != group.family() {
+            return Err(Error::invalid(format!(
+                "selection group family {} disagrees with scenario family {}",
+                group.family().as_str(),
+                scenario.family.as_str()
+            )));
+        }
+        if let Some(fixed) = group.attention() {
+            let matches = scenario.attention.is_some_and(|shape| {
+                shape.query_heads == fixed.query_heads
+                    && shape.kv_heads == fixed.kv_heads
+                    && shape.head_dim == fixed.head_dim
+                    && shape.window == fixed.window
+            });
+            if !matches {
+                return Err(Error::invalid(
+                    "selection group attention constraints disagree with scenario geometry",
+                ));
+            }
+        }
+        self.resolve_with_evidence(scenario, target, evidence)
     }
 
     /// The cell a dispatch runs for `scenario` on `target`, and how it relates to the baseline.

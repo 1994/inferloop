@@ -121,6 +121,7 @@ fn entry(selected: i32) -> Entry {
             rejected: Some(Vec::new()),
             confirmation: trial(selected, MeasurementOrder::CandidateFirst),
             max_error: None,
+            cell: None,
         },
     }
 }

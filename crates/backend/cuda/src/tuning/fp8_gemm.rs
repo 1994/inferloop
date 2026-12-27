@@ -2,7 +2,7 @@
 //! Every candidate uses the original quantizer and passes full-output finite/relative-L2 gates.
 
 use super::engine::{FamilyMemo, ResolutionSource, TunableFamily, TuningEngine};
-use super::hardware::{FAMILY_FP8_BLOCK, HardwareContext};
+use super::hardware::HardwareContext;
 use super::measure::{measure_cold_warm, require_release_jit};
 use super::projection_budget::{GEMM_RANK, ProjectionKind};
 use super::resident_gemm::{MeasurementOrder, ResidentGemmKey, ResidentTuningSession};
@@ -14,6 +14,7 @@ pub use crate::device::vendor_fp8::{AlgorithmConfig, LibraryIdentity};
 use crate::kernel_source::identity;
 use crate::kernel_source::runtime::f8e4m3fn;
 use crate::kernel_source::runtime::{Allocation, Graph, Watch};
+use crate::launch::attention_mma::catalog::shared_catalog;
 use crate::tuning::jit_identity::JitIdentity;
 use crate::tuning::resident_gemm::prompt_tile_rows;
 use crate::tuning::tiles::{
@@ -26,9 +27,15 @@ use crate::{
     mlp::{Matrix, ProjectionWeight},
 };
 use infer_core::{Error, Result};
+use infer_cuda_kernels::contract::catalog::{
+    PROJECTION_FP8_CHANNEL_CUBLASLT, PROJECTION_FP8_CHANNEL_MMA,
+};
 use infer_cuda_kernels::contract::{
     Bf16, Buffer, Fp8, Fp8QuantKind, Fp8QuantPlan, GemmLoop, GemmPlan, Kernels, Recording,
     WeightRef,
+};
+use infer_ir::kernel_catalog::{
+    CellFamily, CellScenario, KernelCell, NumericProfile, Phase, ProjectionGeometry,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
@@ -93,6 +100,15 @@ impl Choice {
     pub(crate) const fn baseline(m: usize) -> Self {
         Self::Native(NativeConfig::baseline(m))
     }
+
+    /// Catalog cell backing this FP8 channel projection choice.
+    pub(crate) const fn cell(self) -> &'static KernelCell {
+        match self {
+            Self::Lt(_) => &PROJECTION_FP8_CHANNEL_CUBLASLT,
+            Self::Native(_) => &PROJECTION_FP8_CHANNEL_MMA,
+        }
+    }
+
     fn valid(self) -> bool {
         match self {
             Self::Native(config) => config.valid(),
@@ -703,6 +719,24 @@ fn ranked_native_choices(rows: usize, outputs: usize, hw: &HardwareContext) -> V
         .collect()
 }
 
+const fn fp8_channel_scenario(shape: [usize; GEMM_RANK]) -> CellScenario {
+    CellScenario::new(
+        CellFamily::PROJECTION,
+        Phase::Prefill,
+        NumericProfile::FP8_CHANNEL,
+    )
+    .with_projection(ProjectionGeometry {
+        rows: shape[0],
+        outputs: shape[1],
+        columns: shape[2],
+    })
+}
+
+fn eligible_cells(hw: &HardwareContext, shape: [usize; GEMM_RANK]) -> Vec<&'static KernelCell> {
+    let scenario = fp8_channel_scenario(shape);
+    shared_catalog().map_or_default(|catalog| catalog.eligible(&scenario, &hw.cell_target()))
+}
+
 fn candidates(
     device_hw: &HardwareContext,
     support: &mut vendor_fp8::Support,
@@ -712,8 +746,15 @@ fn candidates(
     session: &ResidentTuningSession,
     vendor_candidates: bool,
 ) -> Option<Vec<Choice>> {
+    let eligible = eligible_cells(device_hw, shape);
+    let lt_eligible = eligible
+        .iter()
+        .any(|cell| cell.id() == PROJECTION_FP8_CHANNEL_CUBLASLT.id());
+    let native_eligible = eligible
+        .iter()
+        .any(|cell| cell.id() == PROJECTION_FP8_CHANNEL_MMA.id());
     let mut choices = Vec::new();
-    let probe_lt = vendor_candidates && device_hw.prefers_fp8_channel_lt();
+    let probe_lt = vendor_candidates && lt_eligible;
     if probe_lt && let ProjectionWeight::Fp8(w, _) = weight {
         if permits(session, shape) {
             let gemm = buffer(&base.codes)
@@ -736,7 +777,9 @@ fn candidates(
             return None;
         }
     }
-    choices.extend(ranked_native_choices(shape[0], shape[1], device_hw));
+    if native_eligible {
+        choices.extend(ranked_native_choices(shape[0], shape[1], device_hw));
+    }
     Some(choices)
 }
 
@@ -790,8 +833,19 @@ impl TunableFamily for Fp8GemmFamily<'_> {
         FAMILY
     }
 
-    fn compatibility_family(&self) -> Option<&'static str> {
-        Some(FAMILY_FP8_BLOCK)
+    fn catalog_scenario(&self, key: &Self::Key) -> Option<CellScenario> {
+        Some(fp8_channel_scenario(key.native.shape.dims()))
+    }
+
+    fn choice_cell(&self, choice: Self::Choice) -> Option<&'static KernelCell> {
+        Some(choice.cell())
+    }
+
+    fn artifact_digest(&self, key: &Self::Key, choice: Self::Choice) -> Option<String> {
+        match choice {
+            Choice::Native(_) => Some(key.native.kernels.clone()),
+            Choice::Lt(_) => Some(format!("{}:{:?}", key.native.kernels, key.library)),
+        }
     }
 
     fn is_persistable(&self, key: &Self::Key) -> bool {
@@ -816,28 +870,6 @@ impl TunableFamily for Fp8GemmFamily<'_> {
 
     fn invalid_cache_error(&self) -> &'static str {
         "FP8 invalid persistent evidence"
-    }
-
-    fn prioritize_candidates(
-        &self,
-        hw: &HardwareContext,
-        candidates: Vec<Self::Choice>,
-    ) -> Vec<Self::Choice> {
-        let mut lt = Vec::new();
-        let mut native_tiles = Vec::new();
-        for choice in candidates {
-            match choice {
-                Choice::Lt(_) => lt.push(choice),
-                Choice::Native(cfg) => native_tiles.push(cfg.tile()),
-            }
-        }
-        rank_tiles_for_hardware(&mut native_tiles, self.shape[0], self.shape[1], hw);
-        lt.extend(
-            native_tiles
-                .into_iter()
-                .map(|[tile_m, tile_n]| Choice::Native(NativeConfig { tile_m, tile_n })),
-        );
-        lt
     }
 
     fn permits_search(&self) -> bool {
@@ -1006,7 +1038,10 @@ pub(crate) fn library_choice(
     shape: [usize; GEMM_RANK],
 ) -> Result<Option<Choice>> {
     let hw = HardwareContext::for_device(device)?;
-    if shape[0] < FP8_MMA_MIN_ROWS || !hw.prefers_fp8_channel_lt() {
+    let lt_eligible = eligible_cells(&hw, shape)
+        .iter()
+        .any(|cell| cell.id() == PROJECTION_FP8_CHANNEL_CUBLASLT.id());
+    if shape[0] < FP8_MMA_MIN_ROWS || !lt_eligible {
         return Ok(None);
     }
     if let Some(known) = support.known_default(shape) {

@@ -2,10 +2,15 @@
 use super::hardware::HardwareContext;
 use super::search::Record;
 use super::store::TuningStore;
+use crate::launch::attention_mma::catalog::shared_catalog;
 use infer_core::{Error, Result};
+use infer_ir::kernel_catalog::{
+    ArtifactSet, CellScenario, CellTarget, KernelCell, MeasuredEvidence,
+};
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 use std::fmt::Debug;
+use std::slice::from_ref;
 use std::sync::{Mutex, OnceLock};
 
 /// Where a resolved tuning choice originated for one shape/hardware query.
@@ -121,8 +126,18 @@ pub trait TunableFamily {
     /// Table section key under [`super::TilingTable::records`].
     fn family_name(&self) -> &'static str;
 
-    /// Optional compatibility registry family key if gated directly in [`HardwareContext`].
-    fn compatibility_family(&self) -> Option<&'static str> {
+    /// Catalog scenario this family tunes when backed by declared catalog cells.
+    fn catalog_scenario(&self, _key: &Self::Key) -> Option<CellScenario> {
+        None
+    }
+
+    /// Catalog cell corresponding to `choice`, when backed by declared catalog cells.
+    fn choice_cell(&self, _choice: Self::Choice) -> Option<&'static KernelCell> {
+        None
+    }
+
+    /// Artifact or kernel identity digest binding cached evidence to the exact measured code.
+    fn artifact_digest(&self, _key: &Self::Key, _choice: Self::Choice) -> Option<String> {
         None
     }
 
@@ -143,15 +158,6 @@ pub trait TunableFamily {
     /// Error message used when [`Self::reject_invalid_cached`] rejects a corrupt cached entry.
     fn invalid_cache_error(&self) -> &'static str {
         "invalid cached tuning evidence"
-    }
-
-    /// Hook allowing families to order candidate variants hardware-first from `hw`.
-    fn prioritize_candidates(
-        &self,
-        _hw: &HardwareContext,
-        candidates: Vec<Self::Choice>,
-    ) -> Vec<Self::Choice> {
-        candidates
     }
 
     /// Whether the active session allowance permits launching a new benchmark search now.
@@ -230,13 +236,13 @@ impl<'a> TuningEngine<'a> {
                 family.family_name(),
                 &key,
                 persistable,
-                |entry| family.validate_record(entry),
+                |entry| record_valid(family, self.hw, entry),
                 family.invalid_cache_error(),
             )?
         } else {
             self.store
                 .lookup(family.family_name(), &key, persistable, |entry| {
-                    family.validate_record(entry)
+                    record_valid(family, self.hw, entry)
                 })?
         };
         if let Some(entry) = cached {
@@ -266,14 +272,15 @@ impl<'a> TuningEngine<'a> {
                 persisted: false,
             });
         }
-        let Some(entry) = family.measure(self.hw, key.clone())? else {
+        let Some(mut entry) = family.measure(self.hw, key.clone())? else {
             return Ok(TuningOutcome {
                 choice: family.hardware_default(self.hw),
                 source: ResolutionSource::HardwareDefault,
                 persisted: false,
             });
         };
-        if !family.validate_record(&entry) {
+        stamp_catalog_evidence(family, &mut entry);
+        if !record_valid(family, self.hw, &entry) {
             return Err(Error::invariant(format!(
                 "incomplete {} tuning confirmation evidence",
                 family.family_name()
@@ -304,4 +311,74 @@ impl<'a> TuningEngine<'a> {
             persisted,
         })
     }
+}
+
+fn target_for_cell(hw: &HardwareContext, cell: &KernelCell, digest: Option<&str>) -> CellTarget {
+    let mut target = hw.cell_target();
+    let Some(digest) = digest.filter(|value| !value.is_empty()) else {
+        return target;
+    };
+    let key = cell.artifact().unwrap_or_else(|| cell.id().as_str());
+    match &mut target.artifacts {
+        ArtifactSet::Digested(map) => {
+            map.entry(key).or_insert_with(|| digest.to_owned());
+        }
+        ArtifactSet::Assumed | ArtifactSet::Present(_) => {
+            target.artifacts = ArtifactSet::Digested(BTreeMap::from([(key, digest.to_owned())]));
+        }
+    }
+    target
+}
+
+fn stamp_catalog_evidence<F: TunableFamily>(family: &F, entry: &mut Record<F::Key, F::Choice>) {
+    if entry.evidence.cell.is_some() {
+        return;
+    }
+    let Some(cell) = family.choice_cell(entry.evidence.selected) else {
+        return;
+    };
+    let digest = family.artifact_digest(&entry.key, entry.evidence.selected);
+    if cell.artifact().is_none() || digest.is_some() {
+        entry.evidence.cell = Some(MeasuredEvidence::new(cell.id(), digest));
+    }
+}
+
+fn record_valid<F: TunableFamily>(
+    family: &F,
+    hw: &HardwareContext,
+    entry: &Record<F::Key, F::Choice>,
+) -> bool {
+    family.validate_record(entry) && validate_catalog_evidence(family, hw, &entry.key, entry)
+}
+
+fn validate_catalog_evidence<F: TunableFamily>(
+    family: &F,
+    hw: &HardwareContext,
+    key: &F::Key,
+    record: &Record<F::Key, F::Choice>,
+) -> bool {
+    let Some(scenario) = family.catalog_scenario(key) else {
+        return true;
+    };
+    let Some(selected_cell) = family.choice_cell(record.evidence.selected) else {
+        return true;
+    };
+    let Some(catalog) = shared_catalog() else {
+        return false;
+    };
+    let digest = family.artifact_digest(key, record.evidence.selected);
+    let target = target_for_cell(hw, selected_cell, digest.as_deref());
+    let eligible = catalog.eligible(&scenario, &target);
+    if !eligible.iter().any(|cell| cell.id() == selected_cell.id()) {
+        return false;
+    }
+    let Some(evidence) = record.evidence.cell.as_ref() else {
+        return true;
+    };
+    if !evidence.is_fresh_for(selected_cell, &target) {
+        return false;
+    }
+    catalog
+        .resolve_with_evidence(&scenario, &target, from_ref(evidence))
+        .is_ok_and(|resolved| resolved.cell.id() == selected_cell.id())
 }

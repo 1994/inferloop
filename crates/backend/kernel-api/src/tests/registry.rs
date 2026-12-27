@@ -1,19 +1,18 @@
 use super::super::registry::*;
-use infer_core::ErrorCode;
-use infer_core::KernelId;
-use infer_core::OpId;
-use infer_ir::ComputeCapability;
+use infer_core::{DeviceId, ErrorCode, KernelId, OpId};
 use infer_ir::kernel_catalog::{
-    CellFamily, CellId, CellRequirements, CudaCellRequirements, KernelCatalog, KernelCell,
-    KernelFramework, NumericProfile, Phase, Phases,
+    ArtifactSet, CellFamily, CellId, CellRequirements, CellSource, CellTarget,
+    CudaCellRequirements, CudaTarget, KernelCatalog, KernelCell, KernelFramework, MeasuredEvidence,
+    MetalCellRequirements, NumericProfile, Phase, Phases, SelectionGroup, TargetDevice,
 };
 use infer_ir::{
-    BackendKind, BackendRequirements, CapabilityRequirements, CudaRequirements, DeviceBackend,
-    NvidiaArchitecture, NvidiaCapabilities, Operation, SpeculationCapability,
+    BackendKind, BackendRequirements, CapabilityRequirements, ComputeCapability, CudaRequirements,
+    DType, DeviceBackend, DeviceCapabilities, NvidiaArchitecture, NvidiaCapabilities, Operation,
+    OperationIr, PrecisionPlan, SpeculationCapability, VendorLibAvailability,
 };
-use infer_ir::{DeviceCapabilities, OperationIr, PrecisionPlan};
-use infer_spi::SourceLocation;
-use infer_spi::{KernelProvider, KernelRegistration};
+use infer_spi::{KernelProvider, KernelRegistration, SourceLocation};
+use std::collections::BTreeMap;
+
 /// A device-free capability sample: the tests check selection, not a device.
 fn capabilities() -> DeviceCapabilities {
     DeviceCapabilities {
@@ -33,8 +32,8 @@ fn capabilities() -> DeviceCapabilities {
             nvlink: false,
             gpu_direct: false,
         }),
-        device: infer_core::DeviceId::ONE,
-        compute_dtypes: vec![infer_ir::DType::F32],
+        device: DeviceId::ONE,
+        compute_dtypes: vec![DType::F32],
         memory_bytes: 0,
         unified_memory: true,
         profiling: false,
@@ -60,8 +59,6 @@ impl KernelProvider for Provider {
                 },
                 max_shape_elements: 100,
                 workspace_bytes: 0,
-                priority: 1,
-                estimated_ns: id,
                 source: SourceLocation {
                     crate_name: "test".into(),
                     file: "test.rs".into(),
@@ -71,6 +68,7 @@ impl KernelProvider for Provider {
             .collect()
     }
 }
+
 #[test]
 fn filters_capability_and_shape() {
     let mut registry = KernelRegistry::default();
@@ -90,6 +88,19 @@ fn filters_capability_and_shape() {
             .get(),
         2
     );
+    // When both kernels satisfy capabilities, declaration order selects the first (id 1).
+    let mut with_tma = capabilities();
+    if let DeviceBackend::Cuda(cuda) = &mut with_tma.backend {
+        cuda.tma = true;
+    }
+    assert_eq!(
+        registry
+            .select(&op, &PrecisionPlan::f32(), &with_tma, 0)
+            .unwrap()
+            .id
+            .get(),
+        1
+    );
     op.shape = vec![101];
     assert!(
         registry
@@ -99,19 +110,42 @@ fn filters_capability_and_shape() {
     assert!(registry.register(&Provider).is_err());
 }
 
-static CELL: KernelCell = KernelCell::new(
-    CellId::new("test.projection"),
+static FAST_CELL: KernelCell = KernelCell::new(
+    CellId::new("test.projection.fast"),
     CellFamily::PROJECTION,
     KernelFramework::Aot,
-    "test projection",
+    "test fast projection",
     CellRequirements::Cuda(CudaCellRequirements::portable(
         ComputeCapability::new(8, 0),
         12_000,
     )),
 )
-.serves(Phases::of(&[Phase::Prefill]), &[NumericProfile::BF16]);
+.serves(Phases::of(&[Phase::Prefill]), &[NumericProfile::BF16])
+.loads("fast-proj");
 
-/// The test provider's kernels with a one-cell catalog; `offset` keeps kernel ids distinct.
+static ALT_CELL: KernelCell = KernelCell::new(
+    CellId::new("test.projection.alt"),
+    CellFamily::PROJECTION,
+    KernelFramework::Aot,
+    "test alt projection",
+    CellRequirements::Cuda(CudaCellRequirements::portable(
+        ComputeCapability::new(8, 0),
+        12_000,
+    )),
+)
+.serves(Phases::of(&[Phase::Prefill]), &[NumericProfile::BF16])
+.loads("alt-proj");
+
+static METAL_CELL: KernelCell = KernelCell::new(
+    CellId::new("test.metal.projection"),
+    CellFamily::PROJECTION,
+    KernelFramework::Msl,
+    "test metal projection",
+    CellRequirements::Metal(MetalCellRequirements::portable(32)),
+)
+.serves(Phases::of(&[Phase::Prefill]), &[NumericProfile::F32]);
+
+/// The test provider's kernels with a two-cell catalog; `offset` keeps kernel ids distinct.
 struct Cataloged(u64);
 impl KernelProvider for Cataloged {
     fn kernels(&self) -> Vec<KernelRegistration> {
@@ -125,7 +159,7 @@ impl KernelProvider for Cataloged {
             .collect()
     }
     fn catalog(&self) -> infer_core::Result<Option<KernelCatalog>> {
-        KernelCatalog::new([&CELL]).map(Some)
+        KernelCatalog::new([&FAST_CELL, &ALT_CELL]).map(Some)
     }
 }
 
@@ -143,6 +177,56 @@ fn a_catalog_registers_once_per_backend_with_its_kernels() {
     assert!(registry.get(KernelId::new(11).unwrap()).is_none());
 }
 
+#[test]
+fn registry_proves_and_resolves_selection_groups_with_evidence() {
+    let mut registry = KernelRegistry::default();
+    registry.register(&Cataloged(0)).unwrap();
+    let group = SelectionGroup::new(CellFamily::PROJECTION, Phases::of(&[Phase::Prefill]), None);
+    let target = CellTarget {
+        device: TargetDevice::Cuda(CudaTarget {
+            capability: ComputeCapability::new(9, 0),
+            driver_api: Some(12_800),
+            libraries: VendorLibAvailability::all(),
+        }),
+        artifacts: ArtifactSet::Digested(BTreeMap::from([
+            ("fast-proj", "digest-fast".to_owned()),
+            ("alt-proj", "digest-alt".to_owned()),
+        ])),
+    };
+    registry
+        .prove_selection(BackendKind::Cuda, &group, &target)
+        .unwrap();
+    let scenario = group.scenario(Phase::Prefill, NumericProfile::BF16);
+    let baseline = registry
+        .resolve_selection(BackendKind::Cuda, &group, &scenario, &target, &[])
+        .unwrap();
+    assert_eq!(baseline.cell.id(), FAST_CELL.id());
+    assert_eq!(baseline.source, CellSource::Baseline);
+
+    // Fresh evidence promotes ALT_CELL; stale digest falls back to FAST_CELL.
+    let fresh = MeasuredEvidence::for_cell(&ALT_CELL, &target).unwrap();
+    let selected = registry
+        .resolve_selection(BackendKind::Cuda, &group, &scenario, &target, &[fresh])
+        .unwrap();
+    assert_eq!(selected.cell.id(), ALT_CELL.id());
+    assert_eq!(selected.source, CellSource::Selected);
+
+    let stale = MeasuredEvidence::new(ALT_CELL.id(), Some("digest-old".to_owned()));
+    let invalidated = registry
+        .resolve_selection(BackendKind::Cuda, &group, &scenario, &target, &[stale])
+        .unwrap();
+    assert_eq!(invalidated.cell.id(), FAST_CELL.id());
+    assert_eq!(invalidated.source, CellSource::Baseline);
+
+    assert_eq!(
+        registry
+            .prove_selection(BackendKind::Metal, &group, &target)
+            .unwrap_err()
+            .code,
+        ErrorCode::Unsupported
+    );
+}
+
 /// A catalog with no kernels names no backend.
 struct EmptyCataloged;
 impl KernelProvider for EmptyCataloged {
@@ -150,7 +234,18 @@ impl KernelProvider for EmptyCataloged {
         Vec::new()
     }
     fn catalog(&self) -> infer_core::Result<Option<KernelCatalog>> {
-        KernelCatalog::new([&CELL]).map(Some)
+        KernelCatalog::new([&FAST_CELL]).map(Some)
+    }
+}
+
+/// A CUDA provider that tries to register a Metal cell catalog must be rejected transactionally.
+struct MismatchedCatalog;
+impl KernelProvider for MismatchedCatalog {
+    fn kernels(&self) -> Vec<KernelRegistration> {
+        Provider.kernels()
+    }
+    fn catalog(&self) -> infer_core::Result<Option<KernelCatalog>> {
+        KernelCatalog::new([&METAL_CELL]).map(Some)
     }
 }
 
@@ -159,5 +254,10 @@ fn a_catalog_without_kernels_names_no_backend() {
     let mut registry = KernelRegistry::default();
     let error = registry.register(&EmptyCataloged).unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidInput);
+    assert!(registry.catalog(BackendKind::Cuda).is_none());
+
+    let mismatch = registry.register(&MismatchedCatalog).unwrap_err();
+    assert_eq!(mismatch.code, ErrorCode::InvalidInput);
+    assert!(registry.get(KernelId::ONE).is_none());
     assert!(registry.catalog(BackendKind::Cuda).is_none());
 }

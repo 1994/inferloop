@@ -49,7 +49,7 @@ use crate::launch::attention_oxide;
 use crate::launch::attention_oxide::Support as OxideSupport;
 pub use infer_cuda_kernels::contract::VERIFY_LANES;
 pub(super) use infer_cuda_kernels::contract::{STACKED_LANE_ROWS, STACKED_ROWS};
-use infer_ir::kernel_catalog::{ArtifactSet, ScratchPlan, SparseScratchShape};
+use infer_ir::kernel_catalog::{ScratchPlan, SparseScratchShape};
 
 struct Buffers {
     /// KV heads of the grouped kernel's partial layout, or `None` for one partial per query head.
@@ -617,9 +617,9 @@ impl Workspace {
     fn prepare_modules(&mut self, device: &CudaDevice) {
         let mut target = device.cell_target();
         loop {
-            if let ArtifactSet::Present(present) = &mut target.artifacts {
-                present.retain(|artifact| !self.failed_artifacts.contains(artifact));
-            }
+            target
+                .artifacts
+                .retain(|artifact| !self.failed_artifacts.contains(artifact));
             for ladder in self
                 .prefill
                 .values_mut()

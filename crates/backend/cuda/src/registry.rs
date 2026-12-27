@@ -1,8 +1,9 @@
-//! Compiler registrations for the resident graph dispatcher; costs are bootstrap placeholders.
+//! Compiler operation registrations for the CUDA resident graph dispatcher.
 //!
-//! Each registration names the lowering that decides what records for its operation, so a
-//! registration points at the code that runs. Shapes no cell records are refused when the
-//! model loads (`resident::require_kernel_geometry`), after narrow heads are padded.
+//! Each registration names the lowering entrypoint for its operation; competing implementations
+//! within an operator family are declared as cells in [`catalog`] and selected via compiler-bound
+//! `SelectionGroup`s rather than placeholder priority scores. Shapes no cell records are refused
+//! when the model loads (`resident::require_kernel_geometry`), after narrow heads are padded.
 use infer_core::{KernelId, Result};
 use infer_cuda_kernels::contract::catalog::catalog;
 use infer_ir::kernel_catalog::KernelCatalog;
@@ -77,8 +78,6 @@ impl KernelProvider for CudaKernels {
             },
             max_shape_elements: usize::MAX,
             workspace_bytes: 0,
-            priority: 0,
-            estimated_ns: 1,
             source: {
                 let (file, function) = lowering(operation);
                 SourceLocation {

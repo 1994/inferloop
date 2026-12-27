@@ -42,28 +42,28 @@ Runtime 通过静态的 `BackendProvider` 协调资源与 ticket。设备 buffer
 
 求值分两类硬约束：设备约束（架构、驱动、厂商库、制品）对照 `CellTarget`，场景约束（family、phase、profile、KV 编码、几何）对照 `CellScenario`。每条不满足都是带类型的 `Rejection`，诊断原样显示原因。
 
-`KernelCatalog::resolve` 是唯一的解析规则：取声明顺序中第一个通过全部硬约束的 cell。声明顺序就是基线偏好，顺序全序，解析结果确定。无合格 cell 时返回 Unsupported 并列出每个 cell 的原因，不会落到另一个数值契约。
+`KernelCatalog::resolve_with_evidence`（无实测证据时简写为 `resolve`）是唯一的解析规则：先按硬约束过滤出合格 cell，再取首条与目标制品摘要一致且仍在合格集内的实测证据（`MeasuredEvidence`），无有效实测证据时取声明顺序中的首个合格 cell。声明顺序即基线偏好，顺序全序，解析结果确定；制品摘要变化（`ArtifactSet::Digested`）或硬约束不再满足时，旧实测证据自动失效，绝不选出不合规或已变更的 kernel。无合格 cell 时返回 Unsupported 并列出每个 cell 的原因，不会落到另一个数值契约。
 
-加载期的实现选择也按 cell 判定。以 CUDA 注意力 prefill 为例：tuning 链的每一级都对照下一级测过，每个节点因此得到一架按偏好排序的“资格梯”（如 FlashInfer → 向量合并 → 向量 → 共享 KV → 精确 SIMT → canonical paged prefill），最后一级是任何节点都能跑的 canonical 实现：它读取所有分页 KV 编码，在 F32 中计算，同时服务 BF16 与 FP16 两种激活 profile。加载时先丢掉梯顶上不能运行的 cell（制品未构建、架构不符或模块加载失败），再只加载梯顶 cell 的模块；模块加载失败记作制品不可用，节点退到梯上下一级。回退只会落在该节点测过的实现或 canonical 实现上，也不会让读 BF16 KV 的节点落到只读 FP8 KV 的 kernel。个别架构上有公认的既定实现（Hopper 的 FlashInfer FA3），不要求它在测速中胜出：FP8 KV 的形状由调优核验数值，不合格退回基线；BF16 KV 的形状直接选用，数值由 `hopper-attention-check` 在真机上核验。FA3 不读的 KV 编码（NVFP4、F32）继续走 FA2。
+加载期的实现选择与调优候选统一由目录驱动：`KernelCatalog::eligible` 产出每个场景的合格候选，`TuningEngine` 与注意力调优将实测胜出者的 `CellId` 及制品/kernel 摘要写入 `MeasuredEvidence`，并在复用缓存时经 `resolve_with_evidence` 核验硬约束与摘要一致性。以 CUDA 注意力 prefill 为例：tuning 链的每一级都对照下一级测过，每个节点因此得到一架按偏好排序的“资格梯”（如 FlashInfer → 向量合并 → 向量 → 共享 KV → 精确 SIMT → canonical paged prefill），最后一级是任何节点都能跑的 canonical 实现：它读取所有分页 KV 编码，在 F32 中计算，同时服务 BF16 与 FP16 两种激活 profile。加载时先丢掉梯顶上不能运行的 cell（制品未构建、架构不符或模块加载失败），再只加载梯顶 cell 的模块；模块加载失败记作制品不可用，节点退到梯上下一级。回退只会落在该节点测过的实现或 canonical 实现上，也不会让读 BF16 KV 的节点落到只读 FP8 KV 的 kernel。个别架构上有公认的既定实现（Hopper 的 FlashInfer FA3），不要求它在测速中胜出：FP8 KV 的形状由调优核验数值，不合格退回基线；BF16 KV 的形状直接选用，数值由 `hopper-attention-check` 在真机上核验。FA3 不读的 KV 编码（NVFP4、F32）继续走 FA2。
 
-注意力的每个阶段都有 cell：除 prefill 外，分页 split-KV decode 读所有分页 KV 编码；grouped verify 只接受固定的验证 lane 数，且每个 KV 头对应的查询头数不超过一个 lane 在叠放 scratch 中的行数。带几何的解析（`KernelCatalog::resolve`）因此把其它宽度或更大的分组报为 Unsupported 并给出原因；decode 与 verify 的 lowering 尚未读取这些 cell。lane 批量 decode 的 cell 内，同一序列有多个候选 lane、且一个 KV 头上的“候选 × 查询组”行数不超过 64 时（head 宽 128 或 256，KV 为 BF16、FP8 或 NVFP4），合约谓词选择叠放张量核变体：每个 CTA 处理一个 (KV 头, split, 序列)，partials 按每查询头一行写出，split 数按该图自己的宽度取。
+注意力的每个阶段以及投影与稀疏路径都有声明好的 cell：除 prefill 外，单块 decode、分页 split-KV decode、普通与叠放张量核 lane 批量 decode、分组 verify、pooled 多槽 verify、稀疏 QSA / 分页回退、以及按行数档位与输出宽度区分的投影（含窄 prompt、skinny 投影、FP8/NVFP4 GEMV、cuBLASLt 与 legacy split-K）均在加载期的 `LoweredGraph` 中一次解析完成并固化，稳态图回放不做选择。lane 批量 decode 的 cell 内，同一序列有多个候选 lane、且一个 KV 头上的“候选 × 查询组”行数不超过 64 时（head 宽 128 或 256，KV 为 BF16、FP8 或 NVFP4），合约谓词选择叠放张量核变体：每个 CTA 处理一个 (KV 头, split, 序列)，partials 按每查询头一行写出，split 数按该图自己的宽度取。
 
-cell 在声明里写出它在激活 arena 之外分配的 scratch（`ScratchFormula`），准入按这份公式报价：FlashInfer workspace 的尺寸校验用同一公式，decode workspace 是否分配 verify partials 也读 verify cell 的几何。FlashInfer prefill 声明一块由程序内所有层共享的 16 位 staging：按最宽节点计 Q/O 行、按每个缓存 token 计 K/V，加固定的描述字；split-KV decode 与分组 verify 声明 F32 partials，每种 `(query_heads, head_dim)` 一份，行数取每查询头与每 KV 头两种布局中的较大者，分区数取与设备无关的上限。`ScratchPlan` 汇总一个程序派发的 (cell, 形状)，按各公式的共享方式计价；verify 几何不接受的分组（每 KV 头的查询头超过一个 lane 的叠放行）不分配也不计价。准入代码不得自行写出分区与行数的上限，`tools/check/layout.py` 检查这一点。
+cell 在声明里写出它在激活 arena 之外分配的 scratch（`ScratchFormula`），准入与 workspace 尺寸校验共享同一公式：FlashInfer prefill 与 Hopper FA3 分别声明 `Staging` 与带逐行 LSE 的 `StagingWithLse`；split-KV decode、lane 批量 decode、分组 verify 与 pooled verify 声明 `Partials`；稀疏注意力声明 `SparseSelection` 与 `SparseAttention`；legacy NVFP4 split-K 投影声明 `ProjectionSplitPartials`。`ScratchPlan` 汇总一个程序派发的 (cell, 形状)，按各公式的共享方式计价；verify 几何不接受的分组不分配也不计价。准入与 catalog 报价的 workspace 不得自行写出分区、split 或行数的上限，`tools/check/layout.py` 检查这一点。
 
-编码器的 packed 双向 attention 有两个 cell：原生 FA2 tile 覆盖全部实例化的 head dim 与滑动窗口；CUTLASS FMHA 只声明 head dim 64、全注意力，并加载 `cutlass-fmha` 制品。编码器调优只在 CUTLASS cell 的几何接受该形状时把它的两档 tile 加入候选；它的归约顺序与原生 kernel 不同，所以按容差核验而不是逐位核验，是否选中由冷热两种状态的实测决定。缓存的调优记录以两个模块的内容摘要为键，任一模块变化都会重新测量。外部库头文件的 vendoring 与升级流程见 [kernel 源码说明](../../crates/backend/cuda-kernels/kernels/README.md)。
+编码器的 packed 双向 attention 有两个 cell：原生 FA2 tile 覆盖全部实例化的 head dim 与滑动窗口；CUTLASS FMHA 只声明 head dim 64、全注意力，并加载 `cutlass-fmha` 制品。编码器调优经 `KernelCatalog::eligible` 判定 CUTLASS cell 合格后将其两档 tile 加入候选；它的归约顺序与原生 kernel 不同，所以按容差核验而不是逐位核验，是否选中由冷热两种状态的实测决定。缓存的调优记录以两个模块的内容摘要为键，任一模块变化都会重新测量。外部库头文件的 vendoring 与升级流程见 [kernel 源码说明](../../crates/backend/cuda-kernels/kernels/README.md)。
 
-编译器为每个属于目录 family 的算子绑定一个选择组（`CompiledOp.selection`，类型 `SelectionGroup`），并在编译期证明组内有可运行的 cell。选择组记下 family、算子运行的 phase，以及注意力的头数、head dim 与窗口：
+编译器为每个属于目录 family 的算子绑定一个选择组（`CompiledOp.selection`，类型 `SelectionGroup`），并在编译期证明组内有可运行的 cell；`KernelRegistration` 不再保留占位优先级或耗时估计，注册表按声明顺序绑定算子级契约，并通过 `KernelRegistry::prove_selection` / `resolve_selection` 将算子族内竞争实现的选择交由目录完成。选择组记下 family、算子运行的 phase，以及注意力的头数、head dim 与窗口：
 - decoder 算子的 phase 是 prefill 与 decode；verify 只在加载期选定推测草稿时才需要。
 - 双向编码器的线性层与注意力归入 encoder 两个 family，phase 为 encoder。
 
-编译期的证明对照只由设备能力导出的 `CellTarget`：只看架构，不探测驱动、厂商库与制品。它要求每个 phase 至少有一个 cell 接受这些约束，否则返回 Unsupported，并列出每个 cell 的原因。同一份程序被编译两次时结果一致。数值契约与 launch 几何（行数、KV 页大小）在加载期随权重与 KV 编码确定，由加载期解析把选择组收窄到每个 phase 一个 cell。后端没有声明该 family 时，selection 为空，不伪造选择组；没有目录的后端（如 Metal）也一样。family 与 profile 一样，是 `infer-ir` 中跨后端共享的固定集合。
+编译期的证明对照只由设备能力导出的 `CellTarget`：只看架构或 SIMD 宽度，不探测驱动、厂商库与制品。它要求每个 phase 至少有一个 cell 接受这些约束，否则返回 Unsupported，并列出每个 cell 的原因。同一份程序被编译两次时结果一致。数值契约与 launch 几何（行数、KV 页大小）在加载期随权重与 KV 编码确定，由加载期解析把选择组收窄到每个 phase 一个 cell（CUDA 与 Metal 均已提供各自目录）。后端没有声明该 family 时，selection 为空，不伪造选择组。family 与 profile 一样，是 `infer-ir` 中跨后端共享的固定集合。
 
-加载后的派发审计（`ExecutionProfileInspection.kernel_dispatches`）为每个桶记下它运行的 cell、框架与来源（`CellSource`）。审计按 lowering 的实际规则给每个变体列出候选 cell，派发只按设备事实在候选中取第一个合格者；目录再拿同一场景（family、phase、profile、KV 编码，注意力还带头数、head dim、行数、页大小与窗口）的首个合格 cell 作对照：
+加载后的派发审计（`ExecutionProfileInspection.kernel_dispatches`）直接读取 `LoweredGraph` 为每个节点解析好的 cell、框架与来源（`CellSource`），含经调优选出的变体，不再独立重算候选或重新调用 lowering：
 - `baseline`：派发运行的就是目录的首选。
-- `selected`：派发按形状规则或实测选了另一个合格 cell，例如 prefill 里单独投影的 prompt-logits 行走矩阵-向量 kernel。
+- `selected`：派发按形状规则或实测选了另一个合格 cell，例如 prefill 里单独投影的 prompt-logits 行走矩阵-向量 kernel，或实测胜出者。
 - `ineligible`：目录判定该 cell 不能服务这一步，说明声明与派发不一致；启动报告对此逐桶告警。
 
-由实测决定的变体（channel FP8 的 cuBLASLt / MMA、NVFP4 的策略、窄 prompt 档、FP8 block GEMM、FP8 KV 的注意力 prefill）在审计读到调优结果之前不报 cell，所以报出的 cell 一定是实际运行的；尚无 cell 的实现（FP8 单行 decode、只有一个分区的单遍 decode、专家层、递推、分组整数权重、带相对偏置或 sink 的注意力）同样不报。`infer diagnose` 在每个桶后列出 cell 与来源。
+尚无 cell 的长尾实现（专家层、递推、带相对偏置或 sink 的注意力等）不伪造 cell。`infer diagnose` 在每个桶后列出 cell 与来源。
 
 能力报告是同一份声明的投影：CUDA 的兼容性摘要每一行都是一组有序 cell（第一个为快路径），能力 tier 由 cell 是否能在该架构运行得出；PDL / cluster 这类不是实现的架构特性保留为显式条目。`infer diagnose` 列出每个 `(family, phase, profile)` 在本机的基线解析结果与被拒 cell 的原因。
 

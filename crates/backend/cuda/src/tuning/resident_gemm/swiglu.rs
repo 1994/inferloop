@@ -3,12 +3,12 @@ mod capture;
 mod evidence;
 use super::{
     GemmConfig, GemmTrial, MeasurementOrder, ResidentGemmKey, ResidentTuningSession, Verification,
-    WeightKey, measure_cold_warm, require_release_jit,
+    WeightKey, measure_cold_warm, nvfp4_cell, nvfp4_scenario, require_release_jit,
 };
 use crate::device::CudaDevice;
 use crate::mlp::ProjectionWeight;
 use crate::tuning::engine::{FamilyMemo, ResolutionSource, TunableFamily, TuningEngine};
-use crate::tuning::hardware::{FAMILY_NVFP4, HardwareContext};
+use crate::tuning::hardware::HardwareContext;
 use crate::tuning::projection_budget::{ProjectionKind, ProjectionShape};
 use crate::tuning::search::{self, Record};
 use crate::tuning::tiles::rank_tiles_for_hardware;
@@ -18,6 +18,7 @@ pub use evidence::Entry;
 pub use evidence::{baseline, compatible};
 use evidence::{candidates, protocol, valid};
 use infer_core::{Error, Result};
+use infer_ir::kernel_catalog::{CellScenario, KernelCell};
 #[cfg(test)]
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -158,8 +159,16 @@ impl TunableFamily for SwigluFamily<'_> {
         FAMILY
     }
 
-    fn compatibility_family(&self) -> Option<&'static str> {
-        Some(FAMILY_NVFP4)
+    fn catalog_scenario(&self, key: &Self::Key) -> Option<CellScenario> {
+        Some(nvfp4_scenario(key.shape.dims()))
+    }
+
+    fn choice_cell(&self, _choice: Self::Choice) -> Option<&'static KernelCell> {
+        Some(nvfp4_cell(self.shape[0]))
+    }
+
+    fn artifact_digest(&self, key: &Self::Key, _choice: Self::Choice) -> Option<String> {
+        Some(key.kernels.clone())
     }
 
     fn is_persistable(&self, key: &Self::Key) -> bool {
@@ -172,24 +181,6 @@ impl TunableFamily for SwigluFamily<'_> {
 
     fn validate_record(&self, record: &Record<Self::Key, Self::Choice>) -> bool {
         valid(record)
-    }
-
-    fn prioritize_candidates(
-        &self,
-        hw: &HardwareContext,
-        candidates: Vec<Self::Choice>,
-    ) -> Vec<Self::Choice> {
-        let mut tiles: Vec<[usize; 2]> = candidates.iter().map(|c| c.tile()).collect();
-        rank_tiles_for_hardware(&mut tiles, self.shape[0], self.shape[1], hw);
-        let mut ordered = Vec::with_capacity(candidates.len());
-        for tile in tiles {
-            for &candidate in &candidates {
-                if candidate.tile() == tile && !ordered.contains(&candidate) {
-                    ordered.push(candidate);
-                }
-            }
-        }
-        ordered
     }
 
     fn permits_search(&self) -> bool {

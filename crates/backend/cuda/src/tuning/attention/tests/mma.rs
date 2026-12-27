@@ -69,6 +69,7 @@ fn entry_for(architecture: &str, dim: usize) -> Entry {
             variant: Variant::FlashInfer,
         },
         trials: vec![trial(Variant::FlashInfer)],
+        cell: None,
     }
 }
 
@@ -240,4 +241,26 @@ fn hopper_keeps_fa3_on_numerics_alone() {
     assert!(!slower("sm_90", Variant::FlashInfer).valid());
     // Elsewhere a variant that loses the timing is still refused.
     assert!(!slower("sm_120", Variant::FlashInfer).valid());
+}
+
+#[test]
+fn mma_entry_rejects_mismatched_catalog_cell_evidence() {
+    use infer_cuda_kernels::contract::catalog::{
+        ATTENTION_PREFILL_FA3_BF16, ATTENTION_PREFILL_FLASHINFER_BF16,
+    };
+    use infer_ir::kernel_catalog::MeasuredEvidence;
+
+    let mut matching = entry();
+    matching.cell = Some(MeasuredEvidence::new(
+        ATTENTION_PREFILL_FLASHINFER_BF16.id(),
+        Some("digest-v1".to_owned()),
+    ));
+    assert!(matching.valid());
+
+    let mut mismatched = entry();
+    mismatched.cell = Some(MeasuredEvidence::new(
+        ATTENTION_PREFILL_FA3_BF16.id(),
+        Some("digest-v1".to_owned()),
+    ));
+    assert!(!mismatched.valid());
 }

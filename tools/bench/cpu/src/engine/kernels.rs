@@ -48,8 +48,6 @@ impl KernelProvider for DeclaredKernels {
                 },
                 max_shape_elements: usize::MAX,
                 workspace_bytes: 0,
-                priority: 0,
-                estimated_ns: 1,
                 source: SourceLocation {
                     crate_name: "infer-cpu-bench".into(),
                     file: "tools/bench/cpu/src/engine/kernels.rs".into(),

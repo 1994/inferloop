@@ -1,6 +1,17 @@
 use crate::launch::attention_mma::Arithmetic;
 use crate::launch::attention_mma::catalog::*;
 use infer_core::Result;
+use infer_cuda_kernels::contract::catalog::{
+    ATTENTION_PREFILL_CUTLASS_FMHA_SM90A, ATTENTION_PREFILL_FA3_BF16,
+    ATTENTION_PREFILL_FLASHINFER_BF16, CUTLASS_FMHA_SM90A_ARTIFACT, FLASHINFER_FA3_ARTIFACT,
+    FLASHINFER_PREFILL_ARTIFACT, KV_PAGE_TOKENS,
+};
+use infer_ir::kernel_catalog::{
+    ArtifactSet, AttentionGeometry, CellTarget, CudaTarget, MeasuredEvidence, TargetDevice,
+};
+use infer_ir::{ComputeCapability, KvCacheEncoding, VendorLibAvailability};
+use std::collections::BTreeMap;
+
 #[test]
 fn hardware_candidates_cover_sm80_plus_architectures() {
     for supported_arch in [
@@ -37,6 +48,108 @@ fn hopper_settles_on_fa3_without_a_timing_search() {
     }
     assert!(!Variant::FlashInfer.settled());
     assert!(!Variant::CutlassFmha.settled());
+}
+
+#[test]
+fn catalog_eligibility_filters_artifacts_geometry_and_evidence_digests() {
+    let hopper = CellTarget {
+        device: TargetDevice::Cuda(CudaTarget {
+            capability: ComputeCapability::new(9, 0),
+            driver_api: Some(12_800),
+            libraries: VendorLibAvailability::all(),
+        }),
+        artifacts: ArtifactSet::Digested(BTreeMap::from([
+            (FLASHINFER_PREFILL_ARTIFACT, "fi-v1".to_owned()),
+            (FLASHINFER_FA3_ARTIFACT, "fa3-v1".to_owned()),
+            (CUTLASS_FMHA_SM90A_ARTIFACT, "cutlass-v1".to_owned()),
+        ])),
+    };
+    let dim256 = AttentionGeometry {
+        query_heads: 24,
+        kv_heads: 4,
+        head_dim: 256,
+        lanes: Some(256),
+        page_tokens: Some(KV_PAGE_TOKENS),
+        window: None,
+    };
+    let dim128 = AttentionGeometry {
+        head_dim: 128,
+        ..dim256
+    };
+    // At dim 256 CUTLASS FMHA is filtered out by catalog geometry; at dim 128 all three qualify.
+    assert_eq!(
+        Variant::eligible_on(&hopper, Some(dim256), Some(KvCacheEncoding::Fp8E4m3)),
+        vec![Variant::FlashInferFa3, Variant::FlashInfer]
+    );
+    assert_eq!(
+        Variant::eligible_on(&hopper, Some(dim128), Some(KvCacheEncoding::Fp8E4m3)),
+        vec![
+            Variant::FlashInferFa3,
+            Variant::CutlassFmha,
+            Variant::FlashInfer,
+        ]
+    );
+
+    // Without evidence Hopper picks FA3; fresh FlashInfer evidence promotes it; stale digest falls back.
+    assert_eq!(
+        Variant::resolve_on(&hopper, Some(dim256), Some(KvCacheEncoding::Fp8E4m3), &[]),
+        Some(Variant::FlashInferFa3)
+    );
+    let fresh_fi = MeasuredEvidence::for_cell(&ATTENTION_PREFILL_FLASHINFER_BF16, &hopper).unwrap();
+    assert_eq!(
+        Variant::resolve_on(
+            &hopper,
+            Some(dim256),
+            Some(KvCacheEncoding::Fp8E4m3),
+            &[fresh_fi],
+        ),
+        Some(Variant::FlashInfer)
+    );
+    let stale_fi = MeasuredEvidence::new(
+        ATTENTION_PREFILL_FLASHINFER_BF16.id(),
+        Some("fi-stale".to_owned()),
+    );
+    assert_eq!(
+        Variant::resolve_on(
+            &hopper,
+            Some(dim256),
+            Some(KvCacheEncoding::Fp8E4m3),
+            &[stale_fi],
+        ),
+        Some(Variant::FlashInferFa3)
+    );
+    // Ineligible CUTLASS evidence at dim 256 cannot bypass hard constraints even with a fresh digest.
+    let ineligible_cutlass =
+        MeasuredEvidence::for_cell(&ATTENTION_PREFILL_CUTLASS_FMHA_SM90A, &hopper).unwrap();
+    assert_eq!(
+        Variant::resolve_on(
+            &hopper,
+            Some(dim256),
+            Some(KvCacheEncoding::Fp8E4m3),
+            &[ineligible_cutlass],
+        ),
+        Some(Variant::FlashInferFa3)
+    );
+    // Missing FA3 artifact excludes FA3 and lets FlashInfer win cleanly.
+    let mut no_fa3 = hopper;
+    no_fa3
+        .artifacts
+        .retain(|name| name != FLASHINFER_FA3_ARTIFACT);
+    assert_eq!(
+        Variant::eligible_on(&no_fa3, Some(dim256), Some(KvCacheEncoding::Fp8E4m3)),
+        vec![Variant::FlashInfer]
+    );
+    let stale_fa3 =
+        MeasuredEvidence::new(ATTENTION_PREFILL_FA3_BF16.id(), Some("fa3-v1".to_owned()));
+    assert_eq!(
+        Variant::resolve_on(
+            &no_fa3,
+            Some(dim256),
+            Some(KvCacheEncoding::Fp8E4m3),
+            &[stale_fa3],
+        ),
+        Some(Variant::FlashInfer)
+    );
 }
 
 #[test]

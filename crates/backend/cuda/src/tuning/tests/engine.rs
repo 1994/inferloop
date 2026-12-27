@@ -6,8 +6,12 @@ use super::super::store::{SCHEMA_VERSION, TilingTable, TuningStore, update_table
 use crate::device::paired_timing::paired_times;
 use crate::device::{DeviceProfile, device_error};
 use infer_core::Result;
+use infer_cuda_kernels::contract::catalog::{
+    PROJECTION_FP8_CHANNEL_CUBLASLT, PROJECTION_FP8_CHANNEL_MMA,
+};
 use infer_cuda_kernels::contract::target::{Arch, CUDA_12_8};
 use infer_ir::VendorLibAvailability;
+use infer_ir::kernel_catalog::{CellFamily, CellScenario, KernelCell, NumericProfile, Phase};
 use std::env::temp_dir;
 use std::fs::{create_dir, remove_dir_all, write};
 use std::path::PathBuf;
@@ -115,6 +119,7 @@ impl TunableFamily for MockFamily {
                 rejected: Some(Vec::new()),
                 confirmation: make_trial(MeasurementOrder::CandidateFirst),
                 max_error: None,
+                cell: None,
             },
         }))
     }
@@ -265,6 +270,7 @@ fn engine_rejects_or_remeasures_invalid_cached_records_per_policy() -> Result<()
             rejected: Some(Vec::new()),
             confirmation: make_trial(MeasurementOrder::CandidateFirst),
             max_error: None,
+            cell: None,
         },
     };
     let mut table = TilingTable::default();
@@ -295,5 +301,159 @@ fn engine_rejects_or_remeasures_invalid_cached_records_per_policy() -> Result<()
     let outcome = engine.resolve_uncached(&mut lenient, key)?;
     assert_eq!(outcome.choice, 42);
     assert_eq!(outcome.source, ResolutionSource::Measured);
+    Ok(())
+}
+
+/// Catalog-backed mock family selecting between FP8 channel cuBLASLt (0) and native MMA (1).
+struct CatalogMockFamily {
+    digest: String,
+    measured_choice: u8,
+    measure_calls: usize,
+    reject_invalid: bool,
+}
+
+impl TunableFamily for CatalogMockFamily {
+    type Key = MockKey;
+    type Choice = u8;
+
+    fn family_name(&self) -> &'static str {
+        "catalog_mock"
+    }
+
+    fn catalog_scenario(&self, _key: &Self::Key) -> Option<CellScenario> {
+        Some(CellScenario::new(
+            CellFamily::PROJECTION,
+            Phase::Prefill,
+            NumericProfile::FP8_CHANNEL,
+        ))
+    }
+
+    fn choice_cell(&self, choice: Self::Choice) -> Option<&'static KernelCell> {
+        Some(if choice == 0 {
+            &PROJECTION_FP8_CHANNEL_CUBLASLT
+        } else {
+            &PROJECTION_FP8_CHANNEL_MMA
+        })
+    }
+
+    fn artifact_digest(&self, _key: &Self::Key, _choice: Self::Choice) -> Option<String> {
+        Some(self.digest.clone())
+    }
+
+    fn is_persistable(&self, key: &Self::Key) -> bool {
+        key.persistable
+    }
+
+    fn hardware_default(&self, _hw: &HardwareContext) -> Self::Choice {
+        1
+    }
+
+    fn validate_record(&self, record: &Record<Self::Key, Self::Choice>) -> bool {
+        record.evidence.exact_candidates_verified
+    }
+
+    fn reject_invalid_cached(&self) -> bool {
+        self.reject_invalid
+    }
+
+    fn permits_search(&self) -> bool {
+        true
+    }
+
+    fn measure(
+        &mut self,
+        _hw: &HardwareContext,
+        key: Self::Key,
+    ) -> Result<Option<Record<Self::Key, Self::Choice>>> {
+        self.measure_calls += 1;
+        let times = paired_times(&[2.0; MIN_REPS], &[1.0; MIN_REPS]).unwrap();
+        let make_trial = |order| Trial {
+            choice: self.measured_choice,
+            order,
+            cold: times.clone(),
+            warm: times.clone(),
+        };
+        Ok(Some(Record {
+            key,
+            evidence: Evidence {
+                selected: self.measured_choice,
+                exact_candidates_verified: true,
+                trials: vec![make_trial(MeasurementOrder::BaselineFirst)],
+                rejected: Some(Vec::new()),
+                confirmation: make_trial(MeasurementOrder::CandidateFirst),
+                max_error: None,
+                cell: None,
+            },
+        }))
+    }
+}
+
+#[test]
+fn engine_stamps_catalog_evidence_invalidates_stale_digests_and_rejects_ineligible_cells()
+-> Result<()> {
+    let dir = TempDir::new()?;
+    let path = dir.0.join("tuning.json");
+    let hw = mock_hw()?;
+    let key = MockKey {
+        id: 11,
+        persistable: true,
+    };
+
+    // Measure choice 1 (MMA) on H200 where cuBLASLt is baseline: stamps MeasuredEvidence.
+    let mut family = CatalogMockFamily {
+        digest: "kernel-v1".into(),
+        measured_choice: 1,
+        measure_calls: 0,
+        reject_invalid: false,
+    };
+    let engine = TuningEngine::new(&hw, TuningStore::at(Some(path.clone())), true);
+    let measured = engine.resolve_uncached(&mut family, key.clone())?;
+    assert_eq!(measured.choice, 1);
+    assert_eq!(measured.source, ResolutionSource::Measured);
+    assert!(measured.persisted);
+    let table = TilingTable::load(&path)?;
+    let stored = table.records["catalog_mock"][0].clone();
+    assert_eq!(
+        stored["cell"]["cell"],
+        PROJECTION_FP8_CHANNEL_MMA.id().as_str()
+    );
+    assert_eq!(stored["cell"]["artifact_digest"], "kernel-v1");
+
+    // Matching digest hits table cache without re-measuring.
+    let cached = engine.resolve_uncached(&mut family, key.clone())?;
+    assert_eq!(cached.choice, 1);
+    assert_eq!(cached.source, ResolutionSource::TableCache);
+    assert_eq!(family.measure_calls, 1);
+
+    // Changing kernel/artifact digest invalidates the cached record (lenient re-measures; strict errors).
+    family.digest = "kernel-v2".into();
+    family.reject_invalid = true;
+    assert!(engine.resolve_uncached(&mut family, key.clone()).is_err());
+    family.reject_invalid = false;
+    let remeasured = engine.resolve_uncached(&mut family, key)?;
+    assert_eq!(remeasured.source, ResolutionSource::Measured);
+    assert_eq!(family.measure_calls, 2);
+
+    // Cache cuBLASLt (choice 0) on H200, then resolve on H200 without cublasLt -> ineligible!
+    family.measured_choice = 0;
+    let lt_key = MockKey {
+        id: 12,
+        persistable: true,
+    };
+    let lt_measured = engine.resolve_uncached(&mut family, lt_key.clone())?;
+    assert_eq!(lt_measured.choice, 0);
+    let no_lt_hw = HardwareContext::from_parts(
+        hw.profile().clone(),
+        Arch::Sm90,
+        CUDA_12_8,
+        Some("driver-570".into()),
+        VendorLibAvailability {
+            cublas: true,
+            cublas_lt: false,
+        },
+    )?;
+    family.reject_invalid = true;
+    let no_lt_engine = TuningEngine::new(&no_lt_hw, TuningStore::at(Some(path)), false);
+    assert!(no_lt_engine.resolve_uncached(&mut family, lt_key).is_err());
     Ok(())
 }

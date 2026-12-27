@@ -11,6 +11,7 @@ use crate::device::CudaDevice;
 use crate::device::device_error;
 use crate::kernel_source::runtime::Watch;
 use crate::kernel_source::runtime::bf16;
+use crate::launch::attention_mma::catalog::shared_catalog;
 use crate::mlp::Matrix;
 use crate::strategy::LinearTiling;
 use crate::tuning::engine::{FamilyMemo, ResolutionSource, TunableFamily, TuningEngine};
@@ -26,7 +27,13 @@ use capture::{Captured, key, verify};
 use evidence::protocol;
 pub use evidence::{Entry, Trial};
 use infer_core::{Error, Result};
+use infer_cuda_kernels::contract::catalog::{
+    DENSE_GEMV_COLUMNS, PROJECTION_BF16_GEMV, PROJECTION_BF16_MMA,
+};
 use infer_cuda_kernels::contract::{Buffer, DenseKernel, DenseRowsPlan, Kernels, Recording};
+use infer_ir::kernel_catalog::{
+    CellFamily, CellScenario, KernelCell, NumericProfile, Phase, ProjectionGeometry,
+};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use std::cell::Cell;
@@ -347,9 +354,36 @@ pub(crate) fn select(
         }
     }
 }
+const fn pool_dense_scenario(shape: ProjectionShape, prompt: bool) -> CellScenario {
+    let phase = if prompt {
+        Phase::Prefill
+    } else {
+        Phase::Decode
+    };
+    CellScenario::new(CellFamily::PROJECTION, phase, NumericProfile::BF16).with_projection(
+        ProjectionGeometry {
+            rows: shape[0],
+            outputs: shape[1],
+            columns: shape[2],
+        },
+    )
+}
+
+const fn choice_cell_for(choice: Choice, shape: ProjectionShape) -> &'static KernelCell {
+    if matches!(choice, Choice::Gemv)
+        && shape[0] == 1
+        && shape[2].is_multiple_of(DENSE_GEMV_COLUMNS)
+    {
+        &PROJECTION_BF16_GEMV
+    } else {
+        &PROJECTION_BF16_MMA
+    }
+}
+
 struct PoolDenseFamily<'a> {
     device: &'a CudaDevice,
     weight: &'a Matrix<bf16>,
+    shape: ProjectionShape,
     baseline: Choice,
     session: &'a ResidentTuningSession,
 }
@@ -360,6 +394,21 @@ impl TunableFamily for PoolDenseFamily<'_> {
 
     fn family_name(&self) -> &'static str {
         FAMILY
+    }
+
+    fn catalog_scenario(&self, key: &Self::Key) -> Option<CellScenario> {
+        Some(pool_dense_scenario(
+            key.native.shape.dims(),
+            key.baseline.prompt_family(),
+        ))
+    }
+
+    fn choice_cell(&self, choice: Self::Choice) -> Option<&'static KernelCell> {
+        Some(choice_cell_for(choice, self.shape))
+    }
+
+    fn artifact_digest(&self, key: &Self::Key, _choice: Self::Choice) -> Option<String> {
+        Some(key.native.kernels.clone())
     }
 
     fn is_persistable(&self, key: &Self::Key) -> bool {
@@ -380,9 +429,15 @@ impl TunableFamily for PoolDenseFamily<'_> {
 
     fn measure(
         &mut self,
-        _hw: &HardwareContext,
+        hw: &HardwareContext,
         key: Self::Key,
     ) -> Result<Option<Record<Self::Key, Self::Choice>>> {
+        let scenario = pool_dense_scenario(key.native.shape.dims(), key.baseline.prompt_family());
+        let eligible = shared_catalog()
+            .map_or_default(|catalog| catalog.eligible(&scenario, &hw.cell_target()));
+        if eligible.is_empty() {
+            return Ok(None);
+        }
         tune(self.device, self.weight, key, self.session)
     }
 }
@@ -409,6 +464,7 @@ fn resolve(
     let mut family = PoolDenseFamily {
         device,
         weight,
+        shape,
         baseline: key.baseline,
         session,
     };

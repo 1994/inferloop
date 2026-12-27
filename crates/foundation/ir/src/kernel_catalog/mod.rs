@@ -11,7 +11,9 @@ mod provenance;
 mod scratch;
 mod selection;
 
-pub use catalog::{KernelCatalog, KernelSelectionStatus, RejectedCell, Resolution};
+pub use catalog::{
+    KernelCatalog, KernelSelectionStatus, MeasuredEvidence, RejectedCell, Resolution,
+};
 pub use cell::{
     CellFamily, CellGeometry, CellId, CellRequirements, CudaCellRequirements, CudaTargets, DimSet,
     KernelCell, KernelFramework, MetalCellRequirements, NumericProfile, Phase, Phases,

@@ -1,7 +1,7 @@
 //! What a compiled operation selects among: a family of interchangeable cells, the phases it
 //! runs in and the constraints the operation itself fixes.
-use super::cell::{CellFamily, Phase, Phases};
-use super::evaluate::AttentionGeometry;
+use super::cell::{CellFamily, NumericProfile, Phase, Phases};
+use super::evaluate::{AttentionGeometry, CellScenario};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::num::NonZeroUsize;
@@ -81,6 +81,17 @@ impl SelectionGroup {
     #[must_use]
     pub const fn attention(&self) -> Option<AttentionConstraints> {
         self.attention
+    }
+
+    /// Base scenario for resolving this selection group at `phase` under `profile`, carrying any
+    /// compile-time attention constraints so load-time lowering only adds launch geometry and KV.
+    #[must_use]
+    pub const fn scenario(&self, phase: Phase, profile: NumericProfile) -> CellScenario {
+        let mut scenario = CellScenario::new(self.family, phase, profile);
+        if let Some(constraints) = self.attention {
+            scenario = scenario.with_attention(constraints.geometry());
+        }
+        scenario
     }
 }
 

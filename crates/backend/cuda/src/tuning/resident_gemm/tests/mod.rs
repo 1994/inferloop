@@ -88,6 +88,7 @@ fn entry(key: ResidentGemmKey) -> ResidentGemmEntry {
                 warm: times(1.03),
             },
             max_error: None,
+            cell: None,
         },
     }
 }

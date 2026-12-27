@@ -57,6 +57,7 @@ fn entry() -> Entry {
             rejected: Some(vec![]),
             confirmation: trial(MeasurementOrder::CandidateFirst),
             max_error: None,
+            cell: None,
         },
     }
 }

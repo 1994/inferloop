@@ -52,6 +52,7 @@ fn trial(rows: usize, columns: usize, selected: LinearTiling) -> ProjectionTrial
                 warm: unit_times(),
             },
             max_error: None,
+            cell: None,
         },
     }
 }

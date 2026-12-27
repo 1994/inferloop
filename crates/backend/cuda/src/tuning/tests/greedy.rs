@@ -47,6 +47,7 @@ fn entry(hardware: &str, tile: usize) -> Entry {
             rejected: Some(rejected),
             confirmation: trial(MeasurementOrder::CandidateFirst),
             max_error: None,
+            cell: None,
         },
     }
 }

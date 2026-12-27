@@ -46,6 +46,7 @@ fn entry() -> Entry {
             rejected: Some(Vec::new()),
             confirmation: trial(16, MeasurementOrder::CandidateFirst),
             max_error: Some(1e-7),
+            cell: None,
         },
     }
 }
