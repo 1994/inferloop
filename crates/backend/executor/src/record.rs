@@ -2,6 +2,7 @@
 use infer_core::{Error, Result, SessionId, StateId};
 use infer_ir::{ExecutionTask, OutputReadout};
 use std::collections::BTreeSet;
+use std::mem::take;
 
 /// The logical side of one sequence: how far it has run and what it was reserved for.
 ///
@@ -28,6 +29,16 @@ impl SequenceRecord {
             session: None,
             tokens: Vec::new(),
         }
+    }
+
+    /// Start over as an empty sequence with no session, keeping the token storage.
+    pub fn restart(&mut self, capacity: usize, readout: OutputReadout) {
+        let mut tokens = take(&mut self.tokens);
+        tokens.clear();
+        *self = Self {
+            tokens,
+            ..Self::new(capacity, readout)
+        };
     }
 
     /// Validate that `task` continues this sequence by exactly `token_count` tokens and asks for

@@ -1,5 +1,5 @@
 use crate::{SequenceRecord, check_ownership, check_saved_tokens};
-use infer_core::{ErrorCode, RequestId, Result, StageId, StateId};
+use infer_core::{ErrorCode, RequestId, Result, SessionId, StageId, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask, OutputReadout};
 
 const VOCABULARY: usize = 100;
@@ -43,6 +43,15 @@ fn a_task_must_continue_the_record_it_names() -> Result<()> {
     ] {
         assert!(sequence.admit(&task, count, VOCABULARY).is_err(), "{name}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_restarted_record_keeps_nothing_of_the_last_sequence() -> Result<()> {
+    let mut reused = record(&[1, 2], 4, OutputReadout::Full);
+    reused.session = Some(SessionId::new(7)?);
+    reused.restart(8, OutputReadout::Logits);
+    assert_eq!(reused, SequenceRecord::new(8, OutputReadout::Logits));
     Ok(())
 }
 

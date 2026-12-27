@@ -406,13 +406,24 @@ class BackflowRatchetTests(unittest.TestCase):
                 {
                     "crates/backend/executor/src/record.rs": f"pub struct SequenceRecord {fields}",
                     "crates/backend/x/src/saved.rs": f"#[derive(Serialize)]\nstruct Saved {fields}",
-                    "crates/backend/x/src/view.rs": "struct View {\n    capacity: usize,\n}\n",
+                    "crates/backend/x/src/view.rs": (
+                        "mod a {\n    struct View {\n        capacity: usize,\n    }\n"
+                        "    struct Rows {\n        rows: Vec<u32>,\n    }\n}\n"
+                    ),
                 }
             )
         )
-        copy = self.tree({"crates/backend/x/src/state.rs": f"struct State<B> {fields}"})
-        with self.assertRaisesRegex(SystemExit, "state.rs: State.*hold a `SequenceRecord`"):
-            check_sequence_record(copy)
+        for text in (
+            f"struct State<B> {fields}",
+            f"struct State<F: Fn()> {fields}",
+            f"mod a {{\n    #[derive(Serialize)]\n    struct Saved {{\n    }}\nstruct State {fields}}}",
+        ):
+            copy = self.tree({"crates/backend/x/src/state.rs": text})
+            with (
+                self.subTest(text),
+                self.assertRaisesRegex(SystemExit, "state.rs: State.*hold a `SequenceRecord`"),
+            ):
+                check_sequence_record(copy)
 
     def test_the_layout_chapter_lists_exactly_the_workspace_crates(self):
         manifest = '[workspace]\nmembers = ["crates/a/x", "crates/a/y", "tools/z"]\n'

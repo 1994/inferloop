@@ -430,8 +430,7 @@ impl CudaExecutor {
         if state.slot.is_some() {
             return Err(Error::invariant("pooled CUDA state holds a slot lease"));
         }
-        state.record.capacity = capacity;
-        state.record.readout = readout;
+        state.record.restart(capacity, readout);
         // The reused program's verification storage must match the price just charged:
         // a serial-priced program may still hold one (a later slot lease credits its
         // release), while the pooled price never included one.
@@ -441,7 +440,6 @@ impl CudaExecutor {
         state.verification_priced = private_verification;
         state.budget = budget;
         state.media_budget = media_budget;
-        state.record.tokens.clear();
         state.hidden.clear();
         state.media = None;
         state.rotary_base = 0;

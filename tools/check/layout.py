@@ -124,8 +124,10 @@ NODE_VIEWS = {
     "Linear": ("resident/weights/projection.rs", 33),
     "Attention": ("resident/dense_attention.rs", 64),
 }
+# Attributes, name and fields of a struct that rustfmt laid out, at any indentation.
 RUST_STRUCT = re.compile(
-    r"((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))? )?struct (\w+)[^{};(]*\{(.*?)\n\}", re.DOTALL
+    r"^([ \t]*)((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?struct (\w+)[^{};]*\{\n(.*?)\n\1\}",
+    re.DOTALL | re.MULTILINE,
 )
 TEST_IMPORT = re.compile(r"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))? )?use [^;]*;")
 GRAPH_TYPES = re.compile(r"\b(?:DataflowGraph|TensorNode|TensorOp|ProgramWeights)\b")
@@ -767,12 +769,12 @@ def check_sequence_record(root=ROOT):
     for path in production_sources(root / "crates/backend"):
         name = path.relative_to(root).as_posix()
         text = strip_rust_non_code(path.read_text())
-        for attributes, struct, fields in RUST_STRUCT.findall(text):
+        for _, attributes, struct, fields in RUST_STRUCT.findall(text):
             if (
                 name != owner
                 and "Serialize" not in attributes
                 and re.search(r"\bcapacity: usize\b", fields)
-                and re.search(r": Vec<u32>", fields)
+                and re.search(r":\s*Vec<u32>", fields)
             ):
                 copies.append(f"{name}: {struct}")
     require(not copies, f"{sorted(copies)} repeat a sequence's record; hold a `SequenceRecord`")
