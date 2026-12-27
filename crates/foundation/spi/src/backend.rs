@@ -269,13 +269,9 @@ pub trait BackendProvider {
     /// Returns an unsupported, validation, or capacity error when the backend cannot bind the
     /// declared stages and links.
     fn bind_pipeline(&mut self, pipeline: &Pipeline, _programs: &[ExecutionProgram]) -> Result<()> {
-        if pipeline.is_single_stage() {
-            Ok(())
-        } else {
-            Err(Error::unsupported(
-                "backend does not support multi-stage pipelines",
-            ))
-        }
+        pipeline
+            .is_single_stage()
+            .ok_or_else(|| Error::unsupported("backend does not support multi-stage pipelines"))
     }
 
     /// Reserve persistent device state matching `request` (capacity, readout contract, and

@@ -77,15 +77,14 @@ impl CpuTopology {
     /// # Errors
     /// Returns unavailable affinity/cpuset or malformed OS topology data.
     pub fn discover() -> Result<Self> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let allowed_cpus = native::allowed_cpus()?;
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let allowed_cpus =
-            (0..thread::available_parallelism().map_or(1, NonZeroUsize::get)).collect();
-        #[cfg(target_os = "linux")]
-        let (physical_cores, allowed_nodes) = (physical_cores(&allowed_cpus)?, allowed_nodes()?);
-        #[cfg(not(target_os = "linux"))]
-        let (physical_cores, allowed_nodes) = (Vec::new(), Vec::new());
+        let allowed_cpus = cfg_select! {
+            any(target_os = "linux", target_os = "macos") => native::allowed_cpus()?,
+            _ => (0..thread::available_parallelism().map_or(1, NonZeroUsize::get)).collect(),
+        };
+        let (physical_cores, allowed_nodes) = cfg_select! {
+            target_os = "linux" => (physical_cores(&allowed_cpus)?, allowed_nodes()?),
+            _ => (Vec::new(), Vec::new()),
+        };
         Ok(Self {
             allowed_cpus,
             allowed_nodes,
@@ -99,45 +98,45 @@ impl PlacementPair {
     /// Rejects invalid PCI identities, unknown nodes, or fewer than two available physical cores.
     pub fn for_gpu(pci_address: &str) -> Result<Self> {
         validate_pci(pci_address)?;
-        #[cfg(target_os = "linux")]
-        {
-            let topology = CpuTopology::discover()?;
-            let node = read_to_string(format!("/sys/bus/pci/devices/{pci_address}/numa_node"))
-                .map_err(|error| Error::invalid(error.to_string()))?
-                .trim()
-                .parse::<usize>()
-                .map_err(|_| Error::invalid("GPU NUMA node unavailable"))?;
-            if !topology.allowed_nodes.contains(&node) {
-                return Err(Error::invalid("GPU NUMA node outside memory cpuset"));
+        cfg_select! {
+            target_os = "linux" => {
+                let topology = CpuTopology::discover()?;
+                let node = read_to_string(format!("/sys/bus/pci/devices/{pci_address}/numa_node"))
+                    .map_err(|error| Error::invalid(error.to_string()))?
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| Error::invalid("GPU NUMA node unavailable"))?;
+                if !topology.allowed_nodes.contains(&node) {
+                    return Err(Error::invalid("GPU NUMA node outside memory cpuset"));
+                }
+                let node_cpus = read_list(&format!("/sys/devices/system/node/node{node}/cpulist"))?;
+                let mut cores = topology
+                    .physical_cores
+                    .into_iter()
+                    .filter(|cpu| node_cpus.contains(cpu));
+                let scheduler = cores
+                    .next()
+                    .ok_or_else(|| Error::invalid("GPU node has no allowed core"))?;
+                let device = cores.next().ok_or_else(|| {
+                    Error::invalid("GPU node needs two distinct allowed physical cores")
+                })?;
+                Ok(Self {
+                    scheduler: ThreadPlacement {
+                        cpus: vec![scheduler],
+                        numa: Some(NumaPolicy::Bind(node)),
+                        ..ThreadPlacement::default()
+                    },
+                    device: ThreadPlacement {
+                        cpus: vec![device],
+                        numa: Some(NumaPolicy::Bind(node)),
+                        ..ThreadPlacement::default()
+                    },
+                })
             }
-            let node_cpus = read_list(&format!("/sys/devices/system/node/node{node}/cpulist"))?;
-            let mut cores = topology
-                .physical_cores
-                .into_iter()
-                .filter(|cpu| node_cpus.contains(cpu));
-            let scheduler = cores
-                .next()
-                .ok_or_else(|| Error::invalid("GPU node has no allowed core"))?;
-            let device = cores.next().ok_or_else(|| {
-                Error::invalid("GPU node needs two distinct allowed physical cores")
-            })?;
-            Ok(Self {
-                scheduler: ThreadPlacement {
-                    cpus: vec![scheduler],
-                    numa: Some(NumaPolicy::Bind(node)),
-                    ..ThreadPlacement::default()
-                },
-                device: ThreadPlacement {
-                    cpus: vec![device],
-                    numa: Some(NumaPolicy::Bind(node)),
-                    ..ThreadPlacement::default()
-                },
-            })
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = pci_address;
-            Err(Error::unsupported("GPU PCI NUMA topology requires Linux"))
+            _ => {
+                let _ = pci_address;
+                Err(Error::unsupported("GPU PCI NUMA topology requires Linux"))
+            }
         }
     }
 }

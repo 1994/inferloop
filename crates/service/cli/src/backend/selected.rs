@@ -168,13 +168,8 @@ impl SelectedBackend {
             #[cfg(metal_backend)]
             Self::Metal(b) => b.enable_layer_probes(bytes),
             #[cfg(cuda_backend)]
-            Self::Cuda(_) => {
-                if bytes == 0 {
-                    Ok(())
-                } else {
-                    Err(Error::unsupported("CUDA layer probes are not installed"))
-                }
-            }
+            Self::Cuda(_) => (bytes == 0)
+                .ok_or_else(|| Error::unsupported("CUDA layer probes are not installed")),
         }
     }
     pub fn profile(&self) -> serde_json::Value {

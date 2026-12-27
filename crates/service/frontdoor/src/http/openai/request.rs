@@ -788,14 +788,13 @@ fn wire_part<'a>(part: &'a Value, path: &str) -> StdResult<WirePart<'a>, Request
 }
 
 fn validate_public_media_url(url: &str, path: String) -> StdResult<(), RequestError> {
-    if url.starts_with("data:") || url.starts_with("http://") || url.starts_with("https://") {
-        Ok(())
-    } else {
-        Err(RequestError::unsupported(
-            path,
-            "public media URLs must be data:, http:// or https://; server-local paths are not allowed",
-        ))
-    }
+    (url.starts_with("data:") || url.starts_with("http://") || url.starts_with("https://"))
+        .ok_or_else(|| {
+            RequestError::unsupported(
+                path,
+                "public media URLs must be data:, http:// or https://; server-local paths are not allowed",
+            )
+        })
 }
 
 fn image_request<'a>(

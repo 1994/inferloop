@@ -154,14 +154,12 @@ impl MemoryRecordStore {
             }
             Self::remove(records, &key);
         }
-        if fits(records) {
-            Ok(())
-        } else {
-            Err(Error::new(
+        fits(records).ok_or_else(|| {
+            Error::new(
                 ErrorCode::Capacity,
                 "memory record store is full of pinned records",
-            ))
-        }
+            )
+        })
     }
 
     fn put_now(&self, key: &RecordKey, write: RecordWrite<'_>) -> Result<PutOutcome> {

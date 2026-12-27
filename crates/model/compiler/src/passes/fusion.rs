@@ -155,9 +155,7 @@ pub fn sibling_projection_pairs(
         .collect();
     let mut pairs = Vec::new();
     let mut index = 0usize;
-    while index + 1 < graph.nodes.len() {
-        let first = &graph.nodes[index];
-        let second = &graph.nodes[index + 1];
+    while let Some([first, second]) = graph.nodes[index..].first_chunk::<2>() {
         if shapes[index].is_some()
             && shapes[index] == shapes[index + 1]
             && first.layer == second.layer
@@ -253,19 +251,16 @@ impl FusionRule for LastRowHeadRule {
         claimed: &[bool],
     ) -> Option<FusedRegion> {
         let logits_tensor = graph.logits?;
-        let linear = graph.nodes.get(index)?;
-        let next = graph.nodes.get(index + 1)?;
-        if claimed[index]
-            || claimed[index + 1]
+        let [linear, next] = graph.nodes.get(index..)?.first_chunk::<2>()?;
+        let &[intermediate] = linear.outputs.as_array()?;
+        let &[linear_input, linear_weight] = linear.inputs.as_array()?;
+        if !all_unclaimed(claimed, index..index + 2)
             || linear.op != TensorOp::Linear
-            || linear.outputs.len() != 1
-            || linear.inputs.len() != 2
             || !linear.states.is_empty()
             || !next.outputs.contains(&logits_tensor)
         {
             return None;
         }
-        let intermediate = linear.outputs[0];
         if graph.hidden == Some(intermediate)
             || graph.features == Some(intermediate)
             || !next.inputs.contains(&intermediate)
@@ -280,7 +275,7 @@ impl FusionRule for LastRowHeadRule {
         if total_readers != 1 {
             return None;
         }
-        let mut inputs = linear.inputs.clone();
+        let mut inputs = vec![linear_input, linear_weight];
         for &id in &next.inputs {
             if id != intermediate && !inputs.contains(&id) {
                 inputs.push(id);
@@ -744,8 +739,9 @@ impl FusionRule for SiblingProjectionRule {
         let specs: BTreeMap<TensorId, &TensorSpec> =
             graph.tensors.iter().map(|spec| (spec.id, spec)).collect();
         let first_shape = linear_geometry(first, &specs)?;
+        let &[first_output] = first.outputs.as_array()?;
         let input = group.input;
-        if claimed[index] || is_graph_result(graph, first.outputs[0]) {
+        if claimed[index] || is_graph_result(graph, first_output) {
             return None;
         }
 
@@ -817,17 +813,19 @@ impl FusionRule for ElementwiseChainRule {
         }
         let specs: BTreeMap<TensorId, &TensorSpec> =
             graph.tensors.iter().map(|spec| (spec.id, spec)).collect();
-        let first_elems = specs.get(&first.outputs[0])?.elements().ok()?;
+        let &[first_output] = first.outputs.as_array()?;
+        let first_elems = specs.get(&first_output)?.elements().ok()?;
         let mut end = index;
         while let Some(node) = graph.nodes.get(end) {
-            if claimed[end]
-                || !is_elementwise_node(node)
-                || node.layer != first.layer
-                || specs.get(&node.outputs[0]).and_then(|s| s.elements().ok()) != Some(first_elems)
-            {
+            if claimed[end] || !is_elementwise_node(node) || node.layer != first.layer {
                 break;
             }
-            if end > index && !connected_to_chain(&graph.nodes[index..end], node) {
+            let Some(&[output]) = node.outputs.as_array() else {
+                break;
+            };
+            if specs.get(&output).and_then(|s| s.elements().ok()) != Some(first_elems)
+                || (end > index && !connected_to_chain(&graph.nodes[index..end], node))
+            {
                 break;
             }
             end += 1;
@@ -898,11 +896,14 @@ fn connected_to_chain(prefix: &[TensorNode], next: &TensorNode) -> bool {
 
 fn chain_closed(graph: &DataflowGraph, start: usize, end: usize, members: &[TensorNode]) -> bool {
     let last = end - 1;
-    let final_out = members[members.len() - 1].outputs[0];
+    let Some((final_node, prefix)) = members.split_last() else {
+        return false;
+    };
+    let final_out = final_node.outputs[0];
     if graph.logits == Some(final_out) {
         return false;
     }
-    members[..members.len() - 1].iter().all(|node| {
+    prefix.iter().all(|node| {
         let out = node.outputs[0];
         !is_graph_result(graph, out)
             && !graph.nodes[..start].iter().any(|n| n.inputs.contains(&out))
@@ -936,16 +937,14 @@ fn linear_geometry(
     node: &TensorNode,
     specs: &BTreeMap<TensorId, &TensorSpec>,
 ) -> Option<[usize; 2]> {
-    if node.op != TensorOp::Linear
-        || node.inputs.len() != 2
-        || node.outputs.len() != 1
-        || !node.states.is_empty()
-    {
+    if node.op != TensorOp::Linear || !node.states.is_empty() {
         return None;
     }
-    let input = specs.get(&node.inputs[0])?;
-    let weight = specs.get(&node.inputs[1])?;
-    let output = specs.get(&node.outputs[0])?;
+    let &[input_id, weight_id] = node.inputs.as_array()?;
+    let &[output_id] = node.outputs.as_array()?;
+    let input = specs.get(&input_id)?;
+    let weight = specs.get(&weight_id)?;
+    let output = specs.get(&output_id)?;
     let columns = input.elements().ok()?;
     let rows = output.elements().ok()?;
     if rows == 0

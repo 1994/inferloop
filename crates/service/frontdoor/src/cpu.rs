@@ -5,6 +5,7 @@ use self::queue::{WorkQueue, WorkSender};
 use infer_core::{Error, ErrorCode, Result};
 use infer_runtime::placement::ThreadPlacement;
 use serde::{Deserialize, Serialize};
+use std::mem::DropGuard;
 use std::num::NonZeroUsize;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
@@ -147,12 +148,6 @@ pub(crate) fn cancelled_context() -> CpuContext {
     }
 }
 
-struct CancelOnDrop(Arc<AtomicBool>);
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
 type Job = Box<dyn FnOnce(&dyn Fn() -> Result<()>) + Send>;
 #[derive(Clone)]
 pub struct CpuPool {
@@ -294,7 +289,9 @@ impl CpuPool {
             deadline: now + timeout,
             runtime: Handle::try_current().ok(),
         };
-        let _cancel = CancelOnDrop(context.cancelled.clone());
+        let _cancel = DropGuard::new(context.cancelled.clone(), |cancelled| {
+            cancelled.store(true, Ordering::Release);
+        });
         let (reply, response) = oneshot::channel();
         self.jobs.submit(Box::new(move |available| {
             let admission_credit = credit;

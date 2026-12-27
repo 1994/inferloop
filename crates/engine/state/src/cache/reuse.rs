@@ -1,5 +1,4 @@
 //! Typed publication and backend reuse hooks; no device calls in the shared cache.
-use std::convert::Infallible;
 use std::iter::Chain;
 use std::option::IntoIter as One;
 use std::result::Result;
@@ -30,11 +29,11 @@ pub trait PrefixReuse<V> {
 pub(super) struct CloneReuse<F>(pub F);
 impl<V: Clone, F: Fn(&V) -> bool> PrefixReuse<V> for CloneReuse<F> {
     type Output = V;
-    type Error = Infallible;
+    type Error = !;
     fn compatible(&self, _: &[u32], value: &V) -> bool {
         (self.0)(value)
     }
-    fn reuse(&mut self, _: &[u32], value: &V) -> Result<V, Infallible> {
+    fn reuse(&mut self, _: &[u32], value: &V) -> Result<V, !> {
         Ok(value.clone())
     }
 }

@@ -417,12 +417,10 @@ impl GgufArchitecture for Qwen4Gguf {
             field,
         } = layers.block(name)?;
         let layer = match draft {
-            Some(draft) => {
-                if let Some(nextn) = field.strip_prefix("nextn.") {
-                    return Some(MappedTensor::named(format!("{MTP}nextn.{nextn}")));
-                }
-                format!("{MTP}layers.{draft}.")
+            Some(_) if let Some(nextn) = field.strip_prefix("nextn.") => {
+                return Some(MappedTensor::named(format!("{MTP}nextn.{nextn}")));
             }
+            Some(draft) => format!("{MTP}layers.{draft}."),
             None => format!("{BACKBONE}layers.{index}."),
         };
         map_block_tensor(&layer, field, &tensor.shape)

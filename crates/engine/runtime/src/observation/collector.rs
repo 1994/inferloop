@@ -153,21 +153,17 @@ impl Collector {
         Ok(CollectionTicket { receiver })
     }
     pub fn parent(&mut self, id: u64, context: TraceContext) -> bool {
-        let mut used = self.shared.parents.load(Ordering::Acquire);
-        loop {
-            if used >= self.shared.parent_capacity {
-                self.drop_metadata();
-                return false;
-            }
-            match self.shared.parents.compare_exchange_weak(
-                used,
-                used + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => used = actual,
-            }
+        if self
+            .shared
+            .parents
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(1)
+                    .filter(|&next| next <= self.shared.parent_capacity)
+            })
+            .is_err()
+        {
+            self.drop_metadata();
+            return false;
         }
         let credit = ParentCredit(self.shared.clone());
         if self
