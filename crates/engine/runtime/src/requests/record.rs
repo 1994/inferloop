@@ -98,7 +98,7 @@ pub enum PrefixCut {
 }
 
 impl PrefixCut {
-    /// The cut a backend supports, from `Backend::snapshots_inside_chunk`.
+    /// The cut a backend supports, from `BackendDescription::snapshots_inside_chunk`.
     #[must_use]
     pub const fn from_backend(inside: bool) -> Self {
         if inside {

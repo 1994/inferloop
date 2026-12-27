@@ -218,7 +218,7 @@ pub fn execute_resource<B: BackendProvider + ?Sized>(
             tokens,
             maximum,
         } => backend
-            .reuse_prefix_shared(state, tokens, maximum)
+            .reuse_prefix(state, &tokens, maximum)
             .map(ResourceReply::Prefix),
     }
 }

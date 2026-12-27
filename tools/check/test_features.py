@@ -56,6 +56,18 @@ class FeaturesTest(unittest.TestCase):
         )
         self.assertIn("Multimodal is declared unsupported", self.rejected(root))
 
+    def test_a_wrapper_that_leaves_a_method_to_its_default_is_rejected(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        for source in [features.PROVIDER, *features.WRAPPERS]:
+            (root / source).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(features.ROOT / source, root / source)
+        features.check_wrappers(root)
+        self.edit(root / features.WRAPPERS[0], "    fn free_state_bytes(", "    fn free_bytes(")
+        with self.assertRaises(SystemExit) as raised:
+            features.check_wrappers(root)
+        self.assertIn("define free_state_bytes", str(raised.exception))
+
     def test_the_unsupported_count_is_exact(self):
         actual = features.UNSUPPORTED_COUNT["cuda"]
         expected = dict(features.UNSUPPORTED_COUNT)

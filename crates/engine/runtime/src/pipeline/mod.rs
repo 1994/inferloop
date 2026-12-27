@@ -9,7 +9,7 @@ use crate::{Engine, EngineOutput};
 use infer_core::{Error, Result};
 use infer_observe::DiagnosticCode;
 use infer_spi::event::{CpuStage, EventKind, ObjectKind};
-use infer_spi::{BackendFeature, BackendProvider, FeatureSupport, SchedulingPolicy};
+use infer_spi::{BackendFeature, BackendProvider, SchedulingPolicy};
 use std::time::Instant;
 
 #[derive(Clone, Copy)]
@@ -201,6 +201,9 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
 /// speculating backend decides verified tokens, and a device-sampling backend draws with the
 /// output stage's sampling rule and uniform.
 fn decides_sampled_tokens<B: BackendProvider>(backend: &B) -> bool {
-    backend.speculation_capability().draft_depth > 0
-        || backend.feature(BackendFeature::DeviceSampling) == FeatureSupport::Implemented
+    backend.description().capabilities.speculation.draft_depth > 0
+        || backend
+            .description()
+            .features
+            .implements(BackendFeature::DeviceSampling)
 }

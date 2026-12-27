@@ -2,13 +2,10 @@
 //! the CUDA pool decision answers `Wait` while a solo sequence holds its private program.
 use super::{deadline, request, support};
 use infer_core::{Error, ErrorCode, FinishReason, ModelId, RequestId, Result, StateId};
-use infer_ir::{
-    DeviceCapabilities, ExecutionProgram, ExecutionTask, ModelIr, PrecisionPlan, StepPlan,
-    TaskOutput,
-};
+use infer_ir::{ExecutionProgram, ExecutionTask, ModelIr, PrecisionPlan, StepPlan, TaskOutput};
 use infer_kernel_api::KernelRegistry;
 use infer_runtime::{Engine, RuntimeConfig};
-use infer_spi::BackendProvider;
+use infer_spi::{BackendDescription, BackendProvider};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -35,14 +32,8 @@ impl SoloBackend {
 }
 impl BackendProvider for SoloBackend {
     type Ticket = <support::ProtocolBackend as BackendProvider>::Ticket;
-    fn identity(&self) -> &str {
-        self.inner.identity()
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        self.inner.capabilities()
-    }
-    fn formats(&self) -> infer_ir::BackendFormats {
-        self.inner.formats()
+    fn description(&self) -> &BackendDescription {
+        self.inner.description()
     }
     fn validate_program(&self, model: &ModelIr, program: &ExecutionProgram) -> Result<()> {
         self.inner.validate_program(model, program)

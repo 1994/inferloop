@@ -2,7 +2,8 @@
 use crate::{Engine, RuntimeSnapshot};
 use infer_core::{Error, ErrorCode, Result};
 use infer_spi::{
-    BackendProvider, ResourceCommand, ResourceReply, ResourceTicket, SchedulingPolicy,
+    BackendFeature, BackendProvider, ResourceCommand, ResourceReply, ResourceTicket,
+    SchedulingPolicy,
 };
 
 pub struct CheckpointFlight {
@@ -13,7 +14,12 @@ pub struct CheckpointFlight {
 }
 impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
     pub(crate) fn poll_checkpoint(&mut self) -> Result<Option<RuntimeSnapshot>> {
-        if !self.backend.supports_control_checkpoint() {
+        if !self
+            .backend
+            .description()
+            .features
+            .implements(BackendFeature::ControlCheckpoint)
+        {
             return Err(Error::unsupported("backend does not support checkpoints"));
         }
         let Some(mut flight) = self.host.checkpoint.take() else {

@@ -172,7 +172,7 @@ impl CudaExecutor {
     ///
     /// Returns zero whenever the snapshot cannot be used verbatim (no match, non-logits readout,
     /// unknown state) or restored safely, which makes the engine fall back to a full prefill.
-    pub(super) fn reuse_prefix_shared(
+    pub(super) fn reuse_prefix(
         &mut self,
         state: StateId,
         tokens: &TokenBuffer,

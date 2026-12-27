@@ -1,9 +1,9 @@
-use infer_ir::FinishedState;
+use infer_ir::{FinishedState, TokenBuffer};
 use infer_test_support::fixtures as support;
 use std::sync::Arc;
 
 use infer_kernel_api::KernelRegistry;
-use infer_spi::{AdmissionPolicy, BackendProvider, SchedulingPolicy};
+use infer_spi::{AdmissionPolicy, BackendDescription, BackendProvider, SchedulingPolicy};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::slice::from_ref;
@@ -219,7 +219,7 @@ fn admission_provider_is_installed_before_requests_and_bound_to_checkpoint() {
     assert!(Engine::restore(backend(), &registry(), snapshot.clone()).is_err());
     let b = backend();
     let costs = infer_scheduler::CalibratedCosts::new(
-        format!("{}:{}", b.identity(), snapshot.program.id),
+        format!("{}:{}", b.description().identity, snapshot.program.id),
         snapshot.config.cost_model.clone(),
     )
     .unwrap();
@@ -424,17 +424,8 @@ struct TimedTicket {
 }
 impl BackendProvider for TimedBackend {
     type Ticket = TimedTicket;
-    fn identity(&self) -> &str {
-        self.inner.identity()
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        self.inner.capabilities()
-    }
-    fn formats(&self) -> BackendFormats {
-        self.inner.formats()
-    }
-    fn supports_control_checkpoint(&self) -> bool {
-        true
+    fn description(&self) -> &BackendDescription {
+        self.inner.description()
     }
     fn reserve_state(
         &mut self,
@@ -455,7 +446,12 @@ impl BackendProvider for TimedBackend {
     fn release_state(&mut self, state: StateId) -> Result<()> {
         self.inner.release_state(state)
     }
-    fn reuse_prefix(&mut self, state: StateId, tokens: &[u32], maximum: usize) -> Result<usize> {
+    fn reuse_prefix(
+        &mut self,
+        state: StateId,
+        tokens: &TokenBuffer,
+        maximum: usize,
+    ) -> Result<usize> {
         self.inner.reuse_prefix(state, tokens, maximum)
     }
     fn capture_execution_state(&mut self) -> Result<Option<Vec<u8>>> {
@@ -812,14 +808,8 @@ struct PressureBackend {
 }
 impl BackendProvider for PressureBackend {
     type Ticket = <ProtocolBackend as BackendProvider>::Ticket;
-    fn identity(&self) -> &str {
-        self.inner.identity()
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        self.inner.capabilities()
-    }
-    fn formats(&self) -> BackendFormats {
-        self.inner.formats()
+    fn description(&self) -> &BackendDescription {
+        self.inner.description()
     }
     fn execution_graph(&self, model: &ModelIr) -> Result<DataflowGraph> {
         self.inner.execution_graph(model)
@@ -837,7 +827,12 @@ impl BackendProvider for PressureBackend {
     fn release_state(&mut self, state: StateId) -> Result<()> {
         self.inner.release_state(state)
     }
-    fn reuse_prefix(&mut self, state: StateId, tokens: &[u32], maximum: usize) -> Result<usize> {
+    fn reuse_prefix(
+        &mut self,
+        state: StateId,
+        tokens: &TokenBuffer,
+        maximum: usize,
+    ) -> Result<usize> {
         self.inner.reuse_prefix(state, tokens, maximum)
     }
     fn submit(
@@ -867,7 +862,7 @@ impl BackendProvider for PressureBackend {
 #[test]
 fn all_blocked_priority_candidates_do_not_hide_a_feasible_request() -> Result<()> {
     let b = PressureBackend {
-        inner: backend(),
+        inner: backend().described(|facts| facts.features = support::features(&[])),
         blocked: BTreeSet::new(),
     };
     let mut e = Engine::new(

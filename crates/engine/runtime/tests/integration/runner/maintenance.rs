@@ -1,12 +1,13 @@
 use super::support::{self, ProtocolBackend};
 use infer_core::{Error, ErrorCode, ModelId, Result, StateId};
 use infer_ir::{
-    DeviceCapabilities, ExecutionProgram, ExecutionTask, ModelIr, OutputReadout, PrecisionPlan,
-    StepPlan, TaskOutput,
+    ExecutionProgram, ExecutionTask, ModelIr, OutputReadout, PrecisionPlan, StepPlan, TaskOutput,
 };
 use infer_kernel_api::KernelRegistry;
 use infer_runtime::{Engine, RuntimeConfig, runner::ThreadedBackend};
-use infer_spi::{BackendProvider, ResourceCommand};
+use infer_spi::{
+    BackendDescription, BackendFeature, BackendProvider, FeatureSupport, ResourceCommand,
+};
 use std::{
     sync::{
         Arc, Mutex, Weak,
@@ -76,14 +77,8 @@ impl Drop for MaintainedBackend {
 }
 impl BackendProvider for MaintainedBackend {
     type Ticket = MaintainedTicket;
-    fn identity(&self) -> &str {
-        self.inner.identity()
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        self.inner.capabilities()
-    }
-    fn formats(&self) -> infer_ir::BackendFormats {
-        self.inner.formats()
+    fn description(&self) -> &BackendDescription {
+        self.inner.description()
     }
     fn validate_program(&self, model: &ModelIr, program: &ExecutionProgram) -> Result<()> {
         self.inner.validate_program(model, program)
@@ -98,14 +93,6 @@ impl BackendProvider for MaintainedBackend {
         match self.observed.wake.lock() {
             Ok(mut slot) => *slot = Some(wake),
             Err(_) => self.observed.failure.store(true, Ordering::Release),
-        }
-    }
-    fn feature(&self, feature: infer_spi::BackendFeature) -> infer_spi::FeatureSupport {
-        match feature {
-            infer_spi::BackendFeature::CompletionWaker => infer_spi::FeatureSupport::Implemented,
-            _ => infer_spi::FeatureSupport::Unsupported {
-                reason: "test double",
-            },
         }
     }
     fn maintenance(&mut self) -> Result<()> {
@@ -188,7 +175,9 @@ impl Fixture {
         let observed = Arc::new(Observed::default());
         observed.advance.store(advance, Ordering::Release);
         let backend = MaintainedBackend {
-            inner: ProtocolBackend::new(16, 8, &model)?,
+            inner: ProtocolBackend::new(16, 8, &model)?.described(|facts| {
+                facts.features = support::features(&[BackendFeature::CompletionWaker]);
+            }),
             observed: observed.clone(),
             caller: thread::current().id(),
             pending: None,
@@ -388,12 +377,18 @@ fn the_threaded_backend_reports_the_owned_backend_features() -> Result<()> {
     let fixture = Fixture::new(false)?;
     let backend = fixture.engine.backend();
     assert_eq!(
-        backend.feature(infer_spi::BackendFeature::CompletionWaker),
-        infer_spi::FeatureSupport::Implemented
+        backend
+            .description()
+            .features
+            .support(BackendFeature::CompletionWaker),
+        FeatureSupport::Implemented
     );
     assert_eq!(
-        backend.feature(infer_spi::BackendFeature::Speculation),
-        infer_spi::FeatureSupport::Unsupported {
+        backend
+            .description()
+            .features
+            .support(BackendFeature::Speculation),
+        FeatureSupport::Unsupported {
             reason: "test double"
         }
     );

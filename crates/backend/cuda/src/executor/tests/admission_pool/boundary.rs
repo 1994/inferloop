@@ -75,7 +75,7 @@ fn passed_boundary_snapshot_matches_a_prompt_ending_there() -> Result<()> {
 
     backend.reserve_state_for(restored, CAPACITY, OutputReadout::Logits)?;
     assert_eq!(
-        backend.reuse_prefix_shared(restored, &prompt, PROMPT - 1)?,
+        backend.reuse_prefix(restored, &prompt, PROMPT - 1)?,
         boundary
     );
     let hidden = worst(&draft_hidden(&backend, restored), &reference_hidden);

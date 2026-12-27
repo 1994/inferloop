@@ -356,7 +356,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             (
                 self.now_us,
                 self.config.block_size,
-                PrefixCut::from_backend(self.backend.snapshots_inside_chunk()),
+                PrefixCut::from_backend(self.backend.description().snapshots_inside_chunk),
             ),
             credit,
             byte_credit,
@@ -658,7 +658,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         prepared: &PreparedAdmission,
         mut bytes: usize,
     ) -> Result<usize> {
-        if let Some(recipe) = self.backend.state_recipe() {
+        if let Some(recipe) = &self.backend.description().state_recipe {
             recipe.visit(
                 prepared.plan.reserved_tokens,
                 retained_readout(&prepared.request.workload, &self.model.backbone),

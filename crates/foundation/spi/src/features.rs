@@ -22,19 +22,19 @@ pub enum BackendFeature {
     /// Draws sampled decode tokens on the device and returns them as `ModelOutput::next_token`,
     /// with the output stage's sampling rule and uniform for the task's sampling index.
     DeviceSampling,
-    /// Attaches cached prefix blocks to a new sequence (`reuse_prefix` or `reuse_prefix_shared`).
+    /// Attaches cached prefix blocks to a new sequence (`reuse_prefix`).
     PrefixReuse,
     /// Drops a preempted sequence's state so it can be recomputed later.
     RecomputePreemption,
     /// Captures and restores execution state for engine checkpoints.
     ExecutionCheckpoint,
-    /// Serves control-plane checkpoint commands (`supports_control_checkpoint`).
+    /// Serves control-plane checkpoint commands from captured execution state.
     ControlCheckpoint,
-    /// Prefills media inputs (`supports_multimodal`, `image_preprocessing`).
+    /// Prefills media inputs (`BackendDescription::multimodal`).
     Multimodal,
-    /// Speculative decoding with draft tokens (`speculation_capability`).
+    /// Speculative decoding with draft tokens (`DeviceCapabilities::speculation`).
     Speculation,
-    /// Describes per-sequence state layout for admission planning (`state_recipe`).
+    /// Describes per-sequence state layout for admission planning (`BackendDescription::state_recipe`).
     StateRecipe,
 }
 
@@ -71,4 +71,28 @@ pub enum FeatureSupport {
     Unsupported {
         reason: &'static str,
     },
+}
+
+/// Every [`BackendFeature`] with whether one backend implements it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackendFeatures([FeatureSupport; BackendFeature::ALL.len()]);
+
+impl BackendFeatures {
+    /// Ask `declare` about every feature.
+    #[must_use]
+    pub fn declare(declare: impl FnMut(BackendFeature) -> FeatureSupport) -> Self {
+        Self(BackendFeature::ALL.map(declare))
+    }
+
+    /// The declaration for `feature`, with the reason when it is unsupported.
+    #[must_use]
+    pub const fn support(&self, feature: BackendFeature) -> FeatureSupport {
+        self.0[feature.index()]
+    }
+
+    /// Whether the backend implements `feature`.
+    #[must_use]
+    pub const fn implements(&self, feature: BackendFeature) -> bool {
+        matches!(self.support(feature), FeatureSupport::Implemented)
+    }
 }

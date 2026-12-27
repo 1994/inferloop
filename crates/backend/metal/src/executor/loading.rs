@@ -1,6 +1,7 @@
 use super::block_draft::MetalBlockDraft;
 use super::hazards::Hazards;
 use super::pass::StepTables;
+use super::provider::describe;
 use super::speculation::MetalMtpDraft;
 use super::state::fixed_device_bytes;
 use super::timing::DeviceTimer;
@@ -659,25 +660,27 @@ impl MetalBackend {
             timer,
             attachments,
         )?;
+        let executor = Executor::new(
+            RuntimeState {
+                device: gpu,
+                arena,
+                flight: StepFlight::new(),
+                completion_pool: OutputPool::new(COMPLETION_POOL_SIZE, MAX_TICKET_TASKS),
+                probes,
+                greedy,
+            },
+            ModelBinding {
+                model,
+                graph,
+                specs,
+                identity: backend.identity_clone,
+            },
+            backend.step,
+            kv_element,
+        )?;
         let mut backend = Self {
-            executor: Executor::new(
-                RuntimeState {
-                    device: gpu,
-                    arena,
-                    flight: StepFlight::new(),
-                    completion_pool: OutputPool::new(COMPLETION_POOL_SIZE, MAX_TICKET_TASKS),
-                    probes,
-                    greedy,
-                },
-                ModelBinding {
-                    model,
-                    graph,
-                    specs,
-                    identity: backend.identity_clone,
-                },
-                backend.step,
-                kv_element,
-            )?,
+            description: describe(&executor),
+            executor,
         };
         backend.prepare_forward()?;
         Ok(backend)

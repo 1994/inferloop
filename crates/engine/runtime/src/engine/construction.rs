@@ -139,7 +139,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         workspace_bytes: u64,
     ) -> Result<(BTreeMap<StageId, ExecutionProgram>, ExecutionProgram)> {
         pipeline.validate()?;
-        let caps = backend.capabilities();
+        let caps = backend.description().capabilities.clone();
         let mut stage_programs = BTreeMap::new();
         let mut compiled_list = Vec::with_capacity(pipeline.stages().len());
         let mut default_precision = Some(precision);
@@ -218,12 +218,14 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
         let guard = ProgressGuard::new(config.progress_limit)?;
         let (events, event_reader) = event_ring(config.event_capacity);
         let costs = CalibratedCosts::new(
-            format!("{}:{}", backend.identity(), program.id),
+            format!("{}:{}", backend.description().identity, program.id),
             config.cost_model.clone(),
         )?;
         let admission_policy = ResourceAdmission::new(config.admission.clone())?;
         let mut observations = Observations::new(config.history_capacity)?;
-        observations.device = infer_observe::DeviceTimelines::new(backend.device_timing_variants());
+        observations.device = infer_observe::DeviceTimelines::new(
+            backend.description().device_timing_variants.clone(),
+        );
         let host = HostStorage::new(&config, program.id, program.backend, model.vocab_size)?;
         let mut planning_workspace = P::Workspace::default();
         policy.reserve_workspace(

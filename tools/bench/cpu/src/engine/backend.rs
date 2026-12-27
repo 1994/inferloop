@@ -5,7 +5,9 @@ use infer_ir::{
     StepPlan, TaskOutput,
 };
 use infer_model_recipes::decoder::lower;
-use infer_spi::BackendProvider;
+use infer_spi::{
+    BackendDescription, BackendFeature, BackendFeatures, BackendProvider, FeatureSupport,
+};
 use std::sync::Arc;
 struct State {
     output: Option<ModelOutput>,
@@ -16,6 +18,7 @@ pub struct Backend {
     batches: Vec<Vec<TaskOutput>>,
     resources: infer_spi::ResourcePool,
     vocabulary: usize,
+    description: BackendDescription,
 }
 pub struct Ticket(Option<Vec<TaskOutput>>);
 impl Backend {
@@ -36,56 +39,73 @@ impl Backend {
             batches: (0..4).map(|_| Vec::with_capacity(batch)).collect(),
             resources: infer_spi::ResourcePool::new(requests + 4)?,
             vocabulary,
+            description: describe(),
         })
+    }
+}
+fn capabilities() -> DeviceCapabilities {
+    // A planning sample, not a claim that a device exists: this backend is a device-contract
+    // double that runs no model, and the engine only reads the descriptor to plan.
+    DeviceCapabilities {
+        backend: infer_ir::DeviceBackend::Cuda(infer_ir::NvidiaCapabilities {
+            architecture: infer_ir::NvidiaArchitecture {
+                compute_major: 12,
+                compute_minor: 0,
+                multiprocessors: 170,
+            },
+            tensor_core_generation: Some(5),
+            warp_size: 32,
+            graphs: true,
+            tma: true,
+            clusters: true,
+            pinned_transfer: true,
+            cuda_ipc: true,
+            nvlink: false,
+            gpu_direct: false,
+        }),
+        device: DeviceId::ONE,
+        // These three match what this backend reported before, so the measured allocation
+        // profile stays comparable.
+        compute_dtypes: vec![infer_ir::DType::F32],
+        memory_bytes: 0,
+        unified_memory: true,
+        profiling: false,
+        speculation: infer_ir::SpeculationCapability::default(),
+    }
+}
+/// The facts of a device-contract double that loads no checkpoint and binds no model.
+fn describe() -> BackendDescription {
+    BackendDescription {
+        identity: "persistent-device-contract-double".to_owned(),
+        capabilities: capabilities(),
+        formats: infer_ir::BackendFormats::default(),
+        features: BackendFeatures::declare(|feature| match feature {
+            BackendFeature::RecomputePreemption => FeatureSupport::Implemented,
+            _ => FeatureSupport::Unsupported {
+                reason: "device-contract double",
+            },
+        }),
+        device: None,
+        kernel_matrix: None,
+        state_recipe: None,
+        state_budget_bytes: None,
+        weight_backed_dataflow: false,
+        multimodal: false,
+        snapshots_inside_chunk: false,
+        image_preprocessing: None,
+        device_timing_variants: Vec::new(),
     }
 }
 impl BackendProvider for Backend {
     type Ticket = Ticket;
-    fn identity(&self) -> &'static str {
-        "persistent-device-contract-double"
-    }
-    fn formats(&self) -> infer_ir::BackendFormats {
-        // A device-contract double that loads no checkpoint.
-        infer_ir::BackendFormats::default()
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        // A planning sample, not a claim that a device exists: this backend is a device-contract
-        // double that runs no model, and the engine only reads the descriptor to plan.
-        DeviceCapabilities {
-            backend: infer_ir::DeviceBackend::Cuda(infer_ir::NvidiaCapabilities {
-                architecture: infer_ir::NvidiaArchitecture {
-                    compute_major: 12,
-                    compute_minor: 0,
-                    multiprocessors: 170,
-                },
-                tensor_core_generation: Some(5),
-                warp_size: 32,
-                graphs: true,
-                tma: true,
-                clusters: true,
-                pinned_transfer: true,
-                cuda_ipc: true,
-                nvlink: false,
-                gpu_direct: false,
-            }),
-            device: DeviceId::ONE,
-            // These three match what this backend reported before, so the measured allocation
-            // profile stays comparable.
-            compute_dtypes: vec![infer_ir::DType::F32],
-            memory_bytes: 0,
-            unified_memory: true,
-            profiling: false,
-            speculation: infer_ir::SpeculationCapability::default(),
-        }
+    fn description(&self) -> &BackendDescription {
+        &self.description
     }
     fn execution_graph(&self, model: &ModelIr) -> Result<infer_ir::DataflowGraph> {
         lower(model)
     }
     fn validate_program(&self, _: &ModelIr, _: &ExecutionProgram) -> Result<()> {
         Ok(())
-    }
-    fn supports_recompute_preemption(&self) -> bool {
-        true
     }
     fn begin_resource(
         &mut self,

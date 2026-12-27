@@ -6,8 +6,8 @@ mod queue_deadline;
 mod reservation;
 use infer_core::{Error, ErrorCode, FinishReason, ModelId, Result, StateId};
 use infer_ir::{
-    CanonicalRequest, DeviceCapabilities, ExecutionInput, ExecutionProgram, ExecutionTask,
-    FinishedState, ModelIr, ModelOutput, OutputReadout, PrecisionPlan, StepPlan, TaskOutput,
+    CanonicalRequest, ExecutionInput, ExecutionProgram, ExecutionTask, FinishedState, ModelIr,
+    ModelOutput, OutputReadout, PrecisionPlan, StepPlan, TaskOutput,
 };
 use infer_kernel_api::KernelRegistry;
 use infer_runtime::{Engine, RuntimeConfig, runner::ThreadedBackend};
@@ -15,16 +15,20 @@ use infer_test_support::fixtures as support;
 use std::collections::{BTreeMap, BTreeSet};
 use std::thread::sleep;
 
-use infer_spi::{BackendProvider, ResourceCommand, ResourceReply, ResourceTicket};
+use infer_spi::{
+    BackendDescription, BackendFeature, BackendProvider, ResourceCommand, ResourceReply,
+    ResourceTicket,
+};
 use std::{
     sync::Arc, sync::Mutex, sync::atomic::AtomicBool, sync::atomic::AtomicUsize,
     sync::atomic::Ordering, sync::mpsc, time::Duration, time::Instant,
 };
 use support::ProtocolBackend;
 
+/// State bytes the gated backend says one request may ever reserve.
+const STATE_BUDGET_BYTES: u64 = 2048;
 struct ReserveGate {
     inner: ProtocolBackend,
-    draft_depth: usize,
     gate: Option<mpsc::Receiver<()>>,
     entered: mpsc::Sender<()>,
     owned: Arc<AtomicUsize>,
@@ -41,21 +45,8 @@ struct ReserveGate {
 }
 impl BackendProvider for ReserveGate {
     type Ticket = <ProtocolBackend as BackendProvider>::Ticket;
-    fn identity(&self) -> &str {
-        self.inner.identity()
-    }
-    fn speculation_capability(&self) -> infer_ir::SpeculationCapability {
-        infer_ir::SpeculationCapability {
-            draft_depth: self.draft_depth,
-            greedy_only: true,
-            media_prefill: self.inner.speculation_capability().media_prefill,
-        }
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        self.inner.capabilities()
-    }
-    fn formats(&self) -> infer_ir::BackendFormats {
-        self.inner.formats()
+    fn description(&self) -> &BackendDescription {
+        self.inner.description()
     }
     fn validate_program(&self, model: &ModelIr, program: &ExecutionProgram) -> Result<()> {
         self.inner.validate_program(model, program)
@@ -208,8 +199,11 @@ impl Fixture {
         let quote_gate = Arc::new(AtomicBool::new(false));
         let (quote_release, quote_receiver) = mpsc::channel();
         let backend = ReserveGate {
-            inner: ProtocolBackend::new(16, 8, &ir)?,
-            draft_depth,
+            inner: ProtocolBackend::new(16, 8, &ir)?.described(|facts| {
+                facts.capabilities.speculation.draft_depth = draft_depth;
+                facts.capabilities.speculation.greedy_only = true;
+                facts.state_budget_bytes = Some(STATE_BUDGET_BYTES);
+            }),
             gate: gated.then_some(gate),
             entered,
             owned: owned.clone(),
@@ -768,7 +762,9 @@ fn threaded_dispatch_preserves_speculation_and_supplies_decode_sampling() -> Res
             fixture
                 .engine
                 .backend()
-                .speculation_capability()
+                .description()
+                .capabilities
+                .speculation
                 .draft_depth,
             depth
         );
@@ -899,14 +895,8 @@ struct InlineReservationIntent {
 }
 impl BackendProvider for InlineReservationIntent {
     type Ticket = <ProtocolBackend as BackendProvider>::Ticket;
-    fn identity(&self) -> &str {
-        self.inner.identity()
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        self.inner.capabilities()
-    }
-    fn formats(&self) -> infer_ir::BackendFormats {
-        self.inner.formats()
+    fn description(&self) -> &BackendDescription {
+        self.inner.description()
     }
     fn tracks_reservation_intent(&self) -> bool {
         true
@@ -1035,14 +1025,8 @@ impl DelayedBusyReservation {
 }
 impl BackendProvider for DelayedBusyReservation {
     type Ticket = <ProtocolBackend as BackendProvider>::Ticket;
-    fn identity(&self) -> &str {
-        self.inner.identity()
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        self.inner.capabilities()
-    }
-    fn formats(&self) -> infer_ir::BackendFormats {
-        self.inner.formats()
+    fn description(&self) -> &BackendDescription {
+        self.inner.description()
     }
     fn tracks_reservation_intent(&self) -> bool {
         true
@@ -1496,19 +1480,12 @@ struct DeviceTokenBackend {
     inner: ProtocolBackend,
     token: u32,
     sampling: bool,
-    declared: bool,
     decoding: BTreeSet<infer_core::RequestId>,
 }
 impl BackendProvider for DeviceTokenBackend {
     type Ticket = <ProtocolBackend as BackendProvider>::Ticket;
-    fn identity(&self) -> &str {
-        self.inner.identity()
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        self.inner.capabilities()
-    }
-    fn formats(&self) -> infer_ir::BackendFormats {
-        self.inner.formats()
+    fn description(&self) -> &BackendDescription {
+        self.inner.description()
     }
     fn validate_program(&self, model: &ModelIr, program: &ExecutionProgram) -> Result<()> {
         self.inner.validate_program(model, program)
@@ -1542,12 +1519,6 @@ impl BackendProvider for DeviceTokenBackend {
             .collect();
         self.inner.submit(program, step, tasks)
     }
-    fn feature(&self, feature: infer_spi::BackendFeature) -> infer_spi::FeatureSupport {
-        if self.declared && feature == infer_spi::BackendFeature::DeviceSampling {
-            return infer_spi::FeatureSupport::Implemented;
-        }
-        self.inner.feature(feature)
-    }
     fn poll(&mut self, ticket: &mut Self::Ticket) -> Result<Option<Vec<TaskOutput>>> {
         let Some(mut outputs) = self.inner.poll(ticket)? else {
             return Ok(None);
@@ -1573,7 +1544,6 @@ fn device_token_commits_inline_and_dispatches_next_step_same_tick() -> Result<()
         inner: ProtocolBackend::new(16, 8, &ir)?,
         token: 1,
         sampling: false,
-        declared: false,
         decoding: BTreeSet::new(),
     };
     let mut engine = Engine::new(
@@ -1634,10 +1604,13 @@ fn sampled_device_tokens(declared: bool) -> Result<Vec<u32>> {
     let mut kernels = KernelRegistry::default();
     kernels.register(&support::DeclaredKernels)?;
     let backend = DeviceTokenBackend {
-        inner: ProtocolBackend::new(16, 8, &ir)?,
+        inner: ProtocolBackend::new(16, 8, &ir)?.described(|facts| {
+            if declared {
+                facts.features = support::features(&[BackendFeature::DeviceSampling]);
+            }
+        }),
         token: 1,
         sampling: true,
-        declared,
         decoding: BTreeSet::new(),
     };
     let mut engine = Engine::new(

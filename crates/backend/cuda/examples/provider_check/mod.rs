@@ -96,8 +96,8 @@ pub fn run() -> Result<(), Box<dyn StdError>> {
     }
     check_reset_replay(&mut backend, &program, states[0], &prompt, &baseline)?;
     let pool = pool::check(&mut backend, &program, &prompt, &baseline, states, capacity)?;
-    let identity = backend.identity().to_owned();
-    let capabilities = backend.capabilities();
+    let identity = backend.description().identity.clone();
+    let capabilities = backend.description().capabilities.clone();
     engine::run(backend, &prompt, &sampling, &sequences[0])?;
     println!(
         "{}",

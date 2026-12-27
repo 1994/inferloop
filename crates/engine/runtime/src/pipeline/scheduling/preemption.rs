@@ -3,7 +3,7 @@ use crate::Engine;
 use crate::RequestStatus;
 use infer_core::{Error, Result};
 use infer_spi::event::{EventKind, ObjectKind};
-use infer_spi::{BackendProvider, SchedulingPolicy};
+use infer_spi::{BackendFeature, BackendProvider, SchedulingPolicy};
 use std::mem::take;
 
 impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
@@ -17,7 +17,13 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             self.preemption_focus = None;
         }
         self.ready_work_into(ready)?;
-        if ready.is_empty() || !self.backend.supports_recompute_preemption() {
+        if ready.is_empty()
+            || !self
+                .backend
+                .description()
+                .features
+                .implements(BackendFeature::RecomputePreemption)
+        {
             return Ok(());
         }
         let resources = self.resources()?;

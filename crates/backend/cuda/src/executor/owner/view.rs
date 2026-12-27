@@ -1,14 +1,16 @@
 //! Committed host inspection remains available while the executor is suspended.
 use super::super::{CudaExecutor, PoolInspection};
+use super::CudaBackend;
+use crate::features::feature;
 use crate::loading::LoadedVision;
+use crate::resident::profile::TIMING_VARIANTS;
 use infer_core::{Error, ProgramId, Result, StateId};
 use infer_ir::{
-    DeviceCapabilities, ExecutionProfileInspection, ExecutionProgram, HardwareKernelMatrix,
-    KvCacheInspection, ModelIr, PageGrowth, PrefillGeometry, StateRecipe,
+    ExecutionProfileInspection, ExecutionProgram, KvCacheInspection, ModelIr, PageGrowth,
+    PrefillGeometry,
 };
-use infer_spi::ImagePreprocessing;
+use infer_spi::{BackendDescription, BackendFeatures};
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 pub(super) struct StateView {
     pub capacity: usize,
@@ -21,11 +23,7 @@ pub(super) struct StateView {
 pub(super) struct View {
     pub model: ModelIr,
     pub program: ExecutionProgram,
-    pub state_recipe: StateRecipe,
-    pub identity: String,
-    pub capabilities: DeviceCapabilities,
-    pub device: infer_ir::DeviceIdentity,
-    pub kernel_matrix: HardwareKernelMatrix,
+    pub description: BackendDescription,
     pub profile: ExecutionProfileInspection,
     pub free: Option<u64>,
     pub capacity: Option<u64>,
@@ -33,22 +31,39 @@ pub(super) struct View {
     pub kv: Option<KvCacheInspection>,
     pub pool: PoolInspection,
     pub prefix: (u64, u64, u64, usize),
-    pub multimodal: bool,
-    pub snapshots_inside_chunk: bool,
     pub starts_without_pool: bool,
-    pub image_preprocessing: Option<Arc<dyn ImagePreprocessing>>,
     pub states: BTreeMap<StateId, StateView>,
+}
+/// The facts of `executor` that hold until it is dropped.
+fn describe(executor: &CudaExecutor) -> Result<BackendDescription> {
+    Ok(BackendDescription {
+        identity: executor.identity.clone(),
+        capabilities: executor.capabilities.clone(),
+        formats: CudaBackend::FORMATS,
+        features: BackendFeatures::declare(feature),
+        device: Some(executor.device_identity()?),
+        kernel_matrix: Some(executor.kernel_matrix()),
+        state_recipe: Some(executor.loaded.state_recipe().clone()),
+        state_budget_bytes: Some(executor.state_budget_bytes()),
+        weight_backed_dataflow: true,
+        multimodal: executor.loaded.encodes_media(),
+        snapshots_inside_chunk: executor.snapshots_inside_chunk(),
+        image_preprocessing: executor
+            .loaded
+            .vision()
+            .and_then(LoadedVision::image_preprocessing),
+        device_timing_variants: TIMING_VARIANTS
+            .iter()
+            .map(|&name| name.to_owned())
+            .collect(),
+    })
 }
 impl View {
     pub(super) fn new(executor: &CudaExecutor) -> Result<Self> {
         let mut view = Self {
             model: executor.model().clone(),
             program: executor.compile(ProgramId::ONE)?,
-            state_recipe: executor.loaded.state_recipe().clone(),
-            identity: executor.identity.clone(),
-            capabilities: executor.capabilities.clone(),
-            device: executor.device_identity()?,
-            kernel_matrix: executor.kernel_matrix(),
+            description: describe(executor)?,
             profile: executor.execution_profile(),
             free: None,
             capacity: None,
@@ -56,13 +71,7 @@ impl View {
             kv: None,
             pool: executor.pool_inspection(),
             prefix: executor.prefix_inspection(),
-            multimodal: executor.loaded.encodes_media(),
-            snapshots_inside_chunk: executor.snapshots_inside_chunk(),
             starts_without_pool: executor.starts_without_pool(),
-            image_preprocessing: executor
-                .loaded
-                .vision()
-                .and_then(LoadedVision::image_preprocessing),
             states: BTreeMap::new(),
         };
         view.refresh(executor)?;
@@ -85,7 +94,6 @@ impl View {
         };
         self.pool = executor.pool_inspection();
         self.prefix = executor.prefix_inspection();
-        self.multimodal = executor.loaded.encodes_media();
         executor.refresh_execution_profile(&mut self.profile);
         self.refresh_states(executor)
     }

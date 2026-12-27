@@ -34,7 +34,6 @@ use infer_kernel_api::abi::{
     INPUT_SLOTS, KvAppendArgs, LinearArgs, NodeArgs, PageGeometry, RowSpan, ScaleConstArgs,
     StorageEncoding,
 };
-use infer_spi::BackendProvider;
 use metal::{Buffer, MTLResourceUsage, ResourceRef};
 use std::array::from_fn;
 use std::collections::BTreeMap;
@@ -166,13 +165,13 @@ impl MetalBackend {
             page_tokens: self.executor.backend.config.block_size,
             pool_pages: self.executor.arena.kv_capacity(),
         };
-        let caps = BackendProvider::capabilities(self);
+        let caps = &self.description.capabilities;
         let precision = inferred_precision(&self.executor.backend.weight_formats);
         let (plan, report) = infer_compiler::plan_graph(
             Some(&self.executor.model),
             &self.executor.graph,
             &precision,
-            &caps,
+            caps,
         )?;
         let mut prepared = Vec::with_capacity(self.executor.graph.nodes.len());
         for entry in &plan.steps {

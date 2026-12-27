@@ -49,7 +49,7 @@ pub fn derive_config(
     registry: &KernelRegistry,
 ) -> Result<()> {
     config.resolve_concurrency(backend.execution_profile().as_ref())?;
-    let capabilities = backend.capabilities();
+    let capabilities = &backend.description().capabilities;
     let budget = program_workspace_limit(
         backend.state_capacity_bytes()?,
         backend.free_state_bytes()?,
@@ -59,7 +59,7 @@ pub fn derive_config(
         ProgramId::ONE,
         infer_compiler::lower(model, backend.execution_graph(model)?, PrecisionPlan::f32())?,
         registry,
-        &capabilities,
+        capabilities,
         budget,
     )?;
     config.workspace_bytes = program.workspace_bytes.max(1);

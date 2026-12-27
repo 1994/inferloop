@@ -261,7 +261,13 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
     fn resource_gauges(&self) -> ResourceGauges {
         let kv = self.backend.kv_cache();
         ResourceGauges {
-            backend: self.backend.capabilities().backend_kind().label().into(),
+            backend: self
+                .backend
+                .description()
+                .capabilities
+                .backend_kind()
+                .label()
+                .into(),
             ready: self.fault.is_none(),
             active_requests: self
                 .host

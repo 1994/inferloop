@@ -181,6 +181,7 @@ impl<B: BackendProvider> Worker<B> {
         // is O(retired x tracked states) of backend growth queries for a view no reader can
         // observe between iterations, because this owner is the only writer of `states`.
         let mut drained = false;
+        let mut released = 0;
         for _ in 0..ABANDONED_DRAIN_BATCH {
             let Some(state) = self
                 .shared
@@ -200,8 +201,7 @@ impl<B: BackendProvider> Worker<B> {
             match result {
                 Ok(()) => {
                     self.states.remove(&state);
-                    self.shared.epoch.fetch_add(1, Ordering::AcqRel);
-                    self.shared.releases.fetch_sub(1, Ordering::AcqRel);
+                    released += 1;
                 }
                 Err(error) => {
                     if let Ok(mut snapshot) = self.shared.snapshot.lock() {
@@ -216,6 +216,7 @@ impl<B: BackendProvider> Worker<B> {
         if drained {
             self.refresh_profile();
             self.refresh();
+            self.settle_releases(released);
         }
     }
     fn execute(&mut self, job: Job) {
@@ -251,6 +252,7 @@ impl<B: BackendProvider> Worker<B> {
                 let _ = reply.send(result);
             }
             Job::Release(state, kept) => {
+                let mut released = 0;
                 let result = if self.states.contains(&state) {
                     self.backend.finish_state(state, kept)
                 } else {
@@ -259,8 +261,7 @@ impl<B: BackendProvider> Worker<B> {
                 match result {
                     Ok(()) => {
                         self.states.remove(&state);
-                        self.shared.epoch.fetch_add(1, Ordering::AcqRel);
-                        self.shared.releases.fetch_sub(1, Ordering::AcqRel);
+                        released = 1;
                     }
                     Err(error) => {
                         self.fail(error);
@@ -271,7 +272,16 @@ impl<B: BackendProvider> Worker<B> {
                 }
                 self.refresh_profile();
                 self.refresh();
+                self.settle_releases(released);
             }
+        }
+    }
+    /// Report `released` states as gone, after the snapshot that shows their memory as free: an
+    /// engine that sees no pending release then reads capacity nothing else will add to.
+    fn settle_releases(&self, released: usize) {
+        if released > 0 {
+            self.shared.releases.fetch_sub(released, Ordering::AcqRel);
+            self.shared.epoch.fetch_add(1, Ordering::AcqRel);
         }
     }
     pub fn run(mut self) {
@@ -363,14 +373,12 @@ impl<B: BackendProvider> Worker<B> {
             Err(error) => self.publish(handle, Err(error)),
         }
         self.refresh();
-        self.shared.encoding.store(false, Ordering::Release);
         self.shared.notify();
     }
     fn poll(&mut self) -> bool {
         let Some(mut flight) = self.flight.take() else {
             return false;
         };
-        self.shared.encoding.store(true, Ordering::Release);
         match self.backend.poll(&mut flight.ticket) {
             Ok(None) => self.flight = Some(flight),
             result => {
@@ -386,11 +394,9 @@ impl<B: BackendProvider> Worker<B> {
                         })
                         .ok_or_else(|| Error::invariant("completion disappeared"))
                 });
-                self.shared.encoding.store(false, Ordering::Release);
                 self.publish(flight.handle, result);
             }
         }
-        self.shared.encoding.store(false, Ordering::Release);
         self.flight.is_none()
     }
 }

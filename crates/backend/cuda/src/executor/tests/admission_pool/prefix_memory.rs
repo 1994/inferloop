@@ -43,15 +43,12 @@ fn a_host_prefix_is_restored_only_into_spare_memory() -> Result<()> {
         )?;
     backend.sync_ledger_cold()?;
     let before = backend.allocatable()?;
-    assert_eq!(backend.reuse_prefix_shared(second, &prompt, PROMPT - 1)?, 0);
+    assert_eq!(backend.reuse_prefix(second, &prompt, PROMPT - 1)?, 0);
     assert!(backend.allocatable()? >= before, "the refusal took memory");
     drop(ballast);
     backend.sync_ledger_cold()?;
 
-    assert_eq!(
-        backend.reuse_prefix_shared(second, &prompt, PROMPT - 1)?,
-        boundary
-    );
+    assert_eq!(backend.reuse_prefix(second, &prompt, PROMPT - 1)?, boundary);
     for state in [first, second] {
         backend.release_state(state)?;
     }

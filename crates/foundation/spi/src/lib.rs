@@ -7,6 +7,7 @@ pub const SPI_VERSION: u32 = 1;
 mod backend;
 mod constraint;
 mod cost;
+mod description;
 pub mod event;
 mod extensions;
 mod features;
@@ -25,11 +26,12 @@ mod workload;
 pub use backend::{BackendProvider, DeviceHostExecutor, ImagePreprocessing, StateReservation};
 pub use constraint::{ConstraintHandle, GenerationConstraint};
 pub use cost::{BatchCostSummary, CostModelProvider};
+pub use description::BackendDescription;
 pub use extensions::{
     FeatureProvider, FusionProvider, ModalityProvider, PrecisionProvider, PreparedMedia,
     SpeculationProvider,
 };
-pub use features::{BackendFeature, FeatureSupport};
+pub use features::{BackendFeature, BackendFeatures, FeatureSupport};
 pub use generation::{GenerationPolicy, GenerationPreset, GreedyPreset};
 pub use kernel::{KernelProvider, KernelRegistration, SourceLocation};
 pub use model::{

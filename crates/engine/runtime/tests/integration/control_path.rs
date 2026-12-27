@@ -3,7 +3,7 @@ use infer_test_support::fixtures as support;
 use std::sync::Arc;
 
 use infer_kernel_api::KernelRegistry;
-use infer_spi::{BackendProvider, SchedulingPolicy};
+use infer_spi::{BackendDescription, BackendProvider, SchedulingPolicy};
 use std::collections::BTreeMap;
 use std::sync::Weak;
 use std::sync::atomic::Ordering;
@@ -353,17 +353,8 @@ struct FaultyBackend {
 }
 impl BackendProvider for FaultyBackend {
     type Ticket = <ProtocolBackend as BackendProvider>::Ticket;
-    fn identity(&self) -> &str {
-        self.inner.identity()
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        self.inner.capabilities()
-    }
-    fn formats(&self) -> BackendFormats {
-        self.inner.formats()
-    }
-    fn supports_multimodal(&self) -> bool {
-        self.inner.supports_multimodal()
+    fn description(&self) -> &BackendDescription {
+        self.inner.description()
     }
     fn maintenance(&mut self) -> Result<()> {
         if matches!(
@@ -452,13 +443,6 @@ impl BackendProvider for FaultyBackend {
             inter_step_gap_ns: 1_000,
             ..DeviceTimingSample::default()
         })
-    }
-    fn device_timing_variants(&self) -> Vec<String> {
-        if matches!(self.fault, Fault::Timed) {
-            vec!["test-gemm".into()]
-        } else {
-            Vec::new()
-        }
     }
     fn launch_accepted(&self, _: &Self::Ticket) -> Option<bool> {
         (!matches!(self.fault, Fault::PendingLaunch)).then_some(true)
@@ -762,7 +746,7 @@ fn backend_failures_and_invalid_completions_release_all_owned_state() {
 #[test]
 fn backend_device_timing_is_retained_raw_with_its_step() -> Result<()> {
     let b = FaultyBackend {
-        inner: backend(),
+        inner: backend().described(|facts| facts.device_timing_variants = vec!["test-gemm".into()]),
         fault: Fault::Timed,
     };
     let model = support::model(ModelId::ONE);
@@ -804,7 +788,7 @@ fn backend_device_timing_is_retained_raw_with_its_step() -> Result<()> {
 #[test]
 fn idle_gap_between_separate_requests_is_not_reported_as_gpu_idle() -> Result<()> {
     let b = FaultyBackend {
-        inner: backend(),
+        inner: backend().described(|facts| facts.device_timing_variants = vec!["test-gemm".into()]),
         fault: Fault::Timed,
     };
     let model = support::model(ModelId::ONE);
@@ -953,14 +937,8 @@ struct DelayedTicket {
 }
 impl BackendProvider for DelayedBackend {
     type Ticket = DelayedTicket;
-    fn identity(&self) -> &str {
-        self.inner.identity()
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        self.inner.capabilities()
-    }
-    fn formats(&self) -> BackendFormats {
-        self.inner.formats()
+    fn description(&self) -> &BackendDescription {
+        self.inner.description()
     }
     fn reserve_state(
         &mut self,

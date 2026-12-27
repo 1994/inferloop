@@ -104,8 +104,8 @@ pub fn serve(options: ServeOptions, backend_choice: backend::Selection) -> Resul
     let assets = text_assets(engine.model().max_sequence, source.as_ref())?;
     // Text only when the loaded model encodes no media: it has no encoder, or every one it has
     // was left unloaded because its modalities are limited to zero.
-    let text_only = !engine.backend().supports_multimodal();
-    let image_preprocessing = engine.backend().image_preprocessing();
+    let text_only = !engine.backend().description().multimodal;
+    let image_preprocessing = engine.backend().description().image_preprocessing.clone();
     if !text_only
         && image_decoder == super::ImageDecoder::Auto
         && let Some(capability) = &image_preprocessing

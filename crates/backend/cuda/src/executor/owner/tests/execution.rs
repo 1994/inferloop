@@ -250,12 +250,12 @@ pub(super) fn drive(
     assert_eq!(&compiled, program);
     backend.validate_program(backend.model(), &compiled)?;
     backend.validate_state_ownership(&before)?;
-    assert!(!backend.control_ready());
+    assert!(!backend.flight.control_ready());
     assert!(backend.reset_state(tasks[0].state).is_err());
     assert!(backend.release_state(tasks[0].state).is_err());
     assert!(
         backend
-            .reuse_prefix_shared(tasks[0].state, vec![1_u32].into(), 1)
+            .reuse_prefix(tasks[0].state, &vec![1_u32].into(), 1)
             .is_err()
     );
     assert!(backend.submit(program, &plan, tasks).is_err());
@@ -272,7 +272,7 @@ pub(super) fn drive(
         yield_now();
     };
     assert!(backend.poll(&mut ticket).is_err());
-    assert!(backend.control_ready());
+    assert!(backend.flight.control_ready());
     Ok((output, Some(ticket)))
 }
 
@@ -407,7 +407,7 @@ fn async_abandoned_ticket_keeps_state_owned_until_backend_drop() -> TestResult {
     let gate = Gate::new(&device)?;
     let ticket = backend.submit(&program, &plan, &tasks)?;
     drop(ticket);
-    assert!(!backend.control_ready());
+    assert!(!backend.flight.control_ready());
     assert!(backend.reset_state(states[0]).is_err());
     assert!(backend.release_state(states[0]).is_err());
     gate.open();
@@ -435,7 +435,7 @@ fn async_fatal_completion_reports_error_and_retains_flight() -> TestResult {
         backend.poll(&mut ticket).unwrap_err().code,
         ErrorCode::InvalidInput
     );
-    assert!(!backend.control_ready());
+    assert!(!backend.flight.control_ready());
     assert!(backend.running.is_some());
     assert!(backend.release_state(states[0]).is_err());
     assert!(backend.reset_state(states[0]).is_err());
