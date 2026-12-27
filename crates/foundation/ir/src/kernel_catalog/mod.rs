@@ -21,5 +21,5 @@ pub use evaluate::{
     ProjectionGeometry, Rejection, TargetDevice,
 };
 pub use provenance::{CellProvenance, CellSource};
-pub use scratch::{ScratchFormula, ScratchPlan, ScratchQuote, ScratchShape};
+pub use scratch::{ScratchFormula, ScratchPlan, ScratchQuote, ScratchShape, SparseScratchShape};
 pub use selection::{AttentionConstraints, SelectionGroup};

@@ -208,17 +208,55 @@ class HostBoundaryTests(unittest.TestCase):
                 "const P: ScratchFormula = ScratchFormula::ProjectionSplitPartials { splits: 2 };",
                 "cell scratch only",
             ),
+            (
+                "const Q: ScratchFormula = ScratchFormula::SparseSelection { index_bytes: 4 };",
+                "cell scratch only",
+            ),
+            (
+                "const R: ScratchFormula = ScratchFormula::SparseAttention { index_bytes: 4 };",
+                "cell scratch only",
+            ),
         ):
             (host / "bad.rs").write_text(code)
             with self.assertRaisesRegex(SystemExit, advice):
                 check_kernel_catalog_declarations(root)
         (host / "bad.rs").unlink()
-        budget = root / "crates/backend/cuda/src/loading/budget.rs"
-        budget.parent.mkdir(parents=True)
-        budget.write_text("let rows = kv_heads * MAX_GROUPED_PARTS * GROUPED_ROWS;\n")
-        with self.assertRaisesRegex(SystemExit, "declared formulas"):
+        for relative, forbidden, ok in (
+            (
+                "crates/backend/cuda/src/loading/budget.rs",
+                "let rows = kv_heads * MAX_GROUPED_PARTS * GROUPED_ROWS;\n",
+                "plan.add(&ATTENTION_DECODE_SPLIT_KV, shape(1))?;\n",
+            ),
+            (
+                "crates/backend/cuda/src/resident/slot_batch/budget.rs",
+                "let rows = kv_heads * MAX_STACKED_PARTS;\n",
+                "attention_decode::cell_scratch(graph, weights, arch, 0)?;\n",
+            ),
+            (
+                "crates/backend/cuda/src/resident/attention_decode/budget.rs",
+                "let n = kv_heads * PARTIAL_SCALARS;\n",
+                "plan.add(&ATTENTION_PREFILL_FA3_BF16, shape(64))?;\n",
+            ),
+        ):
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(forbidden)
+            with self.assertRaisesRegex(SystemExit, "declared formulas"):
+                check_kernel_catalog_declarations(root)
+            path.write_text(ok)
             check_kernel_catalog_declarations(root)
-        budget.write_text("plan.add(&ATTENTION_DECODE_SPLIT_KV, shape(1))?;\n")
+        prompt = root / "crates/backend/cuda/src/resident/prompt_scratch.rs"
+        prompt.parent.mkdir(parents=True, exist_ok=True)
+        prompt.write_text("let elems = PREFILL_SPLIT_K * lanes * rows;\n")
+        with self.assertRaisesRegex(SystemExit, "PROJECTION_NVFP4_LEGACY_SPLIT"):
+            check_kernel_catalog_declarations(root)
+        prompt.write_text("plan.add_projection(&PROJECTION_NVFP4_LEGACY_SPLIT, shape)?;\n")
+        check_kernel_catalog_declarations(root)
+        lanes = root / "crates/backend/cuda/src/resident/attention_lanes.rs"
+        lanes.write_text("const PARTIAL_ROW_SCALARS: usize = 2;\n")
+        with self.assertRaisesRegex(SystemExit, "ATTENTION_DECODE_LANES"):
+            check_kernel_catalog_declarations(root)
+        lanes.write_text("plan.add_shared_partial_rows(&ATTENTION_DECODE_LANES, geom, rows)?;\n")
         check_kernel_catalog_declarations(root)
 
 

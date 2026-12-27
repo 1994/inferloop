@@ -1,5 +1,5 @@
 use super::super::budget::*;
-use crate::constants::{F32_BYTES, KV_BLOCK_TOKENS, MIB};
+use crate::constants::{F32_BYTES, KV_BLOCK_TOKENS, MIB, PREFILL_SPLIT_K};
 use crate::diagnostics::GraphProfileScope;
 use crate::kernel_source::kernels as tile_kernels;
 use crate::kernel_source::runtime::bf16;
@@ -1451,7 +1451,31 @@ fn bf16_pooled_attention_bridge_covers_fp8_and_nvfp4() -> Result<()> {
     weights.kv_element = NarrowElement::Bf16;
     let bf16 = ActivationArena::required_bridge_bytes(&graph, &weights, ActivationDtype::Bf16, 4)?;
     assert!(fp8 > 0);
-    assert_eq!(nvfp4, fp8);
+    assert_eq!(fp8, nvfp4);
     assert_eq!(bf16, 0);
+    Ok(())
+}
+
+#[test]
+fn nvfp4_legacy_split_cell_formula_matches_prefill_split_k_layout() -> Result<()> {
+    use infer_cuda_kernels::contract::catalog::PROJECTION_NVFP4_LEGACY_SPLIT;
+    use infer_ir::kernel_catalog::{ProjectionGeometry, ScratchPlan};
+
+    let mut plan = ScratchPlan::default();
+    let shape_a = ProjectionGeometry {
+        rows: 32,
+        outputs: 256,
+        columns: 1024,
+    };
+    let shape_b = ProjectionGeometry {
+        rows: 32,
+        outputs: 512,
+        columns: 1024,
+    };
+    plan.add_projection(&PROJECTION_NVFP4_LEGACY_SPLIT, shape_a)?;
+    plan.add_projection(&PROJECTION_NVFP4_LEGACY_SPLIT, shape_a)?;
+    plan.add_projection(&PROJECTION_NVFP4_LEGACY_SPLIT, shape_b)?;
+    let expected = (PREFILL_SPLIT_K * 32 * (256 + 512)) as u64 * F32;
+    assert_eq!(plan.quote()?.fixed_bytes, expected);
     Ok(())
 }

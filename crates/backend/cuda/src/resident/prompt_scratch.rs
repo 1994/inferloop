@@ -5,7 +5,6 @@
 //! target and as much again for the draft. Sequences replay their prompt graphs one at a time on
 //! the device stream and read nothing from this scratch after their own replay, so one
 //! allocation per prompt width serves every admitted sequence instead of one per sequence.
-use crate::constants::PREFILL_SPLIT_K;
 use crate::device::{ColdPath, CudaDevice, DeviceProfile};
 use crate::kernel_source::runtime::Allocation;
 use crate::mlp::ProjectionWeight;
@@ -20,16 +19,18 @@ use crate::resident::weights::ActivationQuantization;
 use crate::resident::{ActivationArena, ActivationDtype, ProgramWeights};
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::Buffer;
+use infer_cuda_kernels::contract::catalog::PROJECTION_NVFP4_LEGACY_SPLIT;
 use infer_ir::DataflowGraph;
+use infer_ir::kernel_catalog::{ProjectionGeometry, ScratchPlan};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 /// F32 copies of activation readouts, by the tensor they copy.
 type Readouts = BTreeMap<TensorId, Allocation<f32>>;
 
-/// NVFP4 split-K partials the prompt GEMMs accumulate into: one `[PREFILL_SPLIT_K * lanes, rows]`
-/// window per projection output width. A narrower prompt rung shares a wider rung's memory and
-/// addresses only its leading windows.
+/// NVFP4 split-K partials the prompt GEMMs accumulate into, sized from
+/// [`PROJECTION_NVFP4_LEGACY_SPLIT`]'s declared scratch formula per projection output width. A
+/// narrower prompt rung shares a wider rung's memory and addresses only its leading windows.
 #[derive(Clone, Default)]
 pub(super) struct Partials {
     memory: BTreeMap<usize, Allocation<f32>>,
@@ -37,6 +38,19 @@ pub(super) struct Partials {
 }
 
 impl Partials {
+    fn elements_for(lanes: usize, outputs: usize, columns: usize) -> Result<usize> {
+        let bytes =
+            PROJECTION_NVFP4_LEGACY_SPLIT
+                .scratch()
+                .quote_projection(ProjectionGeometry {
+                    rows: lanes,
+                    outputs,
+                    columns,
+                })?;
+        usize::try_from(bytes / size_of::<f32>() as u64)
+            .map_err(|_| Error::invalid("prefill split partials overflow"))
+    }
+
     /// Zeroed partials of `lanes` prompt lanes for every split projection of `graph`.
     /// # Errors
     /// Rejects overflowing sizes and failed allocation.
@@ -53,7 +67,29 @@ impl Partials {
         Ok(Self { memory, lanes })
     }
 
-    /// Device bytes of [`Self::allocate`].
+    fn legacy_nvfp4_shapes(
+        graph: &DataflowGraph,
+        weights: &ProgramWeights,
+        lanes: usize,
+    ) -> Result<Vec<ProjectionGeometry>> {
+        let mut shapes = Vec::new();
+        for projection in weights.projections_of(graph) {
+            if matches!(projection.activation, Some(ActivationQuantization::Fp4(_)))
+                || !projection.weight.is_some_and(ProjectionWeight::is_nvfp4)
+            {
+                continue;
+            }
+            let [_, outputs, columns] = projection.shape(lanes)?;
+            shapes.push(ProjectionGeometry {
+                rows: lanes,
+                outputs,
+                columns,
+            });
+        }
+        Ok(shapes)
+    }
+
+    /// Device bytes of [`Self::allocate`], priced from [`PROJECTION_NVFP4_LEGACY_SPLIT`].
     /// # Errors
     /// Rejects overflowing sizes.
     fn required_bytes(
@@ -61,7 +97,11 @@ impl Partials {
         weights: &ProgramWeights,
         lanes: usize,
     ) -> Result<u64> {
-        bytes_of::<f32>(Self::extents(graph, weights, lanes)?.into_values())
+        let mut plan = ScratchPlan::default();
+        for shape in Self::legacy_nvfp4_shapes(graph, weights, lanes)? {
+            plan.add_projection(&PROJECTION_NVFP4_LEGACY_SPLIT, shape)?;
+        }
+        Ok(plan.quote()?.fixed_bytes)
     }
 
     /// Elements per output width: one buffer for all NVFP4 projections of that width.
@@ -71,14 +111,11 @@ impl Partials {
         lanes: usize,
     ) -> Result<BTreeMap<usize, usize>> {
         let mut extents = BTreeMap::new();
-        for projection in weights.projections_of(graph) {
-            if matches!(projection.activation, Some(ActivationQuantization::Fp4(_)))
-                || !projection.weight.is_some_and(ProjectionWeight::is_nvfp4)
-            {
-                continue;
-            }
-            let [_, rows, _] = projection.shape(lanes)?;
-            extents.insert(rows, elements(&[PREFILL_SPLIT_K, lanes, rows])?);
+        for shape in Self::legacy_nvfp4_shapes(graph, weights, lanes)? {
+            extents.insert(
+                shape.outputs,
+                Self::elements_for(shape.rows, shape.outputs, shape.columns)?,
+            );
         }
         Ok(extents)
     }
@@ -104,9 +141,8 @@ impl Partials {
             .memory
             .get(&rows)
             .ok_or_else(|| Error::invalid("prefill split partials"))?;
-        memory
-            .buffer()
-            .slice(0..PREFILL_SPLIT_K * self.lanes * rows)
+        let len = Self::elements_for(self.lanes, rows, 0)?;
+        memory.buffer().slice(0..len)
     }
 }
 

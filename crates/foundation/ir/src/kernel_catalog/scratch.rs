@@ -41,6 +41,49 @@ pub enum ScratchFormula {
     /// Split-K projection partials shared across projections of the same output width:
     /// `splits * rows * outputs * element_bytes` bytes.
     ProjectionSplitPartials { splits: u64, element_bytes: u64 },
+    /// Block-selection index table shared across sparse attention nodes:
+    /// `rows * (top_blocks + 1) * index_bytes` bytes.
+    SparseSelection { index_bytes: u64 },
+    /// Sparse attention staging, expanded token indices, launch header, and split partials:
+    /// `rows * query_heads * head_dim * query_element_bytes`
+    /// `+ rows * (topk_tokens + 1 + row_meta_words) * index_bytes`
+    /// `+ header_bytes`
+    /// `+ partial_rows * query_heads * (head_dim + partial_scalars) * partial_element_bytes`.
+    SparseAttention {
+        query_element_bytes: u64,
+        index_bytes: u64,
+        row_meta_words: u64,
+        header_bytes: u64,
+        partial_scalars: u64,
+        partial_element_bytes: u64,
+    },
+}
+
+/// Sparse-attention dimensions a sparse scratch formula reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SparseScratchShape {
+    pub rows: usize,
+    pub query_heads: usize,
+    pub head_dim: usize,
+    /// Selected KV blocks per query row.
+    pub top_blocks: usize,
+    /// Expanded KV tokens per query row (selected blocks plus local window).
+    pub topk_tokens: usize,
+    /// Split-KV partial rows covering every launch up to `rows`.
+    pub partial_rows: usize,
+}
+
+impl SparseScratchShape {
+    fn max(self, other: Self) -> Self {
+        Self {
+            rows: self.rows.max(other.rows),
+            query_heads: self.query_heads.max(other.query_heads),
+            head_dim: self.head_dim.max(other.head_dim),
+            top_blocks: self.top_blocks.max(other.top_blocks),
+            topk_tokens: self.topk_tokens.max(other.topk_tokens),
+            partial_rows: self.partial_rows.max(other.partial_rows),
+        }
+    }
 }
 
 /// The attention dimensions a scratch formula reads.
@@ -93,7 +136,10 @@ impl ScratchFormula {
     /// Fails when a size overflows.
     pub fn quote(self, shape: ScratchShape) -> Result<ScratchQuote> {
         match self {
-            Self::None | Self::ProjectionSplitPartials { .. } => Ok(ScratchQuote::default()),
+            Self::None
+            | Self::ProjectionSplitPartials { .. }
+            | Self::SparseSelection { .. }
+            | Self::SparseAttention { .. } => Ok(ScratchQuote::default()),
             Self::Staging {
                 element_bytes,
                 header_bytes,
@@ -147,7 +193,116 @@ impl ScratchFormula {
             Self::None
             | Self::Staging { .. }
             | Self::StagingWithLse { .. }
-            | Self::Partials { .. } => Ok(0),
+            | Self::Partials { .. }
+            | Self::SparseSelection { .. }
+            | Self::SparseAttention { .. } => Ok(0),
+        }
+    }
+
+    /// Bytes of `rows` partial rows of width `head_dim` priced from a [`Self::Partials`] formula.
+    ///
+    /// # Errors
+    /// Fails when a size overflows.
+    pub fn quote_partial_rows(self, rows: usize, head_dim: usize) -> Result<u64> {
+        match self {
+            Self::Partials {
+                scalars,
+                element_bytes,
+                ..
+            } => {
+                let values = u64::try_from(head_dim)
+                    .ok()
+                    .and_then(|dim| dim.checked_add(scalars))
+                    .ok_or_else(overflow)?;
+                scaled(values, rows)?
+                    .checked_mul(element_bytes)
+                    .ok_or_else(overflow)
+            }
+            Self::None
+            | Self::Staging { .. }
+            | Self::StagingWithLse { .. }
+            | Self::ProjectionSplitPartials { .. }
+            | Self::SparseSelection { .. }
+            | Self::SparseAttention { .. } => Ok(0),
+        }
+    }
+
+    /// Byte size of one numerator plane, one scalar reduction plane, and the number of scalar
+    /// planes declared by a [`Self::Partials`] formula over `rows` rows of width `head_dim`.
+    ///
+    /// Returns `Ok(None)` when this formula is not [`Self::Partials`].
+    ///
+    /// # Errors
+    /// Fails when a size overflows.
+    pub fn quote_partial_planes(
+        self,
+        rows: usize,
+        head_dim: usize,
+    ) -> Result<Option<(u64, u64, u64)>> {
+        let Self::Partials {
+            scalars,
+            element_bytes,
+            ..
+        } = self
+        else {
+            return Ok(None);
+        };
+        let scalar_plane = scaled(element_bytes, rows)?;
+        let numerator_plane = scaled(scalar_plane, head_dim)?;
+        Ok(Some((numerator_plane, scalar_plane, scalars)))
+    }
+
+    /// The scratch one sparse attention node at `shape` needs on its own, before any sharing.
+    ///
+    /// # Errors
+    /// Fails when a size overflows.
+    pub fn quote_sparse(self, shape: SparseScratchShape) -> Result<u64> {
+        match self {
+            Self::SparseSelection { index_bytes } => {
+                let per_row = u64::try_from(shape.top_blocks)
+                    .ok()
+                    .and_then(|blocks| blocks.checked_add(1))
+                    .and_then(|words| words.checked_mul(index_bytes))
+                    .ok_or_else(overflow)?;
+                scaled(per_row, shape.rows)
+            }
+            Self::SparseAttention {
+                query_element_bytes,
+                index_bytes,
+                row_meta_words,
+                header_bytes,
+                partial_scalars,
+                partial_element_bytes,
+            } => {
+                let query_row = scaled(query_element_bytes, shape.head_dim)?;
+                let queries = scaled(scaled(query_row, shape.query_heads)?, shape.rows)?;
+                let idx_words = u64::try_from(shape.topk_tokens)
+                    .ok()
+                    .and_then(|tokens| tokens.checked_add(1))
+                    .and_then(|words| words.checked_add(row_meta_words))
+                    .ok_or_else(overflow)?;
+                let indices = scaled(idx_words, shape.rows)?
+                    .checked_mul(index_bytes)
+                    .ok_or_else(overflow)?;
+                let partial_width = u64::try_from(shape.head_dim)
+                    .ok()
+                    .and_then(|dim| dim.checked_add(partial_scalars))
+                    .ok_or_else(overflow)?;
+                let partials = scaled(partial_width, shape.query_heads)?
+                    .checked_mul(u64::try_from(shape.partial_rows).map_err(|_| overflow())?)
+                    .and_then(|elems| elems.checked_mul(partial_element_bytes))
+                    .ok_or_else(overflow)?;
+                queries
+                    .checked_add(indices)
+                    .and_then(|bytes| bytes.checked_add(header_bytes))
+                    .and_then(|bytes| bytes.checked_add(partials))
+                    .ok_or_else(overflow)
+            }
+            Self::None
+            | Self::Staging { .. }
+            | Self::StagingWithLse { .. }
+            | Self::Partials { .. }
+            | Self::ProjectionSplitPartials { .. } => Ok(0),
         }
     }
 }
@@ -162,7 +317,9 @@ impl ScratchFormula {
 pub struct ScratchPlan {
     staging: BTreeMap<CellId, (u64, u64, u64, Widths)>,
     partials: BTreeMap<(CellId, usize, usize), u64>,
+    shared_partials: BTreeMap<(usize, usize, usize), u64>,
     projection_partials: BTreeMap<(CellId, usize), u64>,
+    sparse: BTreeMap<CellId, (ScratchFormula, SparseScratchShape)>,
 }
 
 impl ScratchPlan {
@@ -172,7 +329,10 @@ impl ScratchPlan {
     /// Fails when a size overflows.
     pub fn add(&mut self, cell: &KernelCell, shape: ScratchShape) -> Result<()> {
         match cell.scratch() {
-            ScratchFormula::None | ScratchFormula::ProjectionSplitPartials { .. } => {}
+            ScratchFormula::None
+            | ScratchFormula::ProjectionSplitPartials { .. }
+            | ScratchFormula::SparseSelection { .. }
+            | ScratchFormula::SparseAttention { .. } => {}
             ScratchFormula::Staging {
                 element_bytes,
                 header_bytes,
@@ -205,6 +365,29 @@ impl ScratchPlan {
         Ok(())
     }
 
+    /// Records dynamic-split partials for `cell` sharing one physical buffer per
+    /// `(query_heads, kv_heads, head_dim)` geometry across cells (such as lane-batched and
+    /// stacked decode), keeping the largest row count needed for that geometry.
+    ///
+    /// # Errors
+    /// Fails when a size overflows.
+    pub fn add_shared_partial_rows(
+        &mut self,
+        cell: &KernelCell,
+        geometry: (usize, usize, usize),
+        rows: usize,
+    ) -> Result<()> {
+        let formula = cell.scratch();
+        if matches!(formula, ScratchFormula::Partials { .. }) {
+            let bytes = formula.quote_partial_rows(rows, geometry.2)?;
+            self.shared_partials
+                .entry(geometry)
+                .and_modify(|largest| *largest = (*largest).max(bytes))
+                .or_insert(bytes);
+        }
+        Ok(())
+    }
+
     /// Records that the program runs projection `cell` at `shape`, sharing split-K partials across
     /// projections of the same output width.
     ///
@@ -221,20 +404,46 @@ impl ScratchPlan {
         Ok(())
     }
 
+    /// Records that the program runs sparse attention `cell` at `shape`, sharing one buffer per
+    /// sparse cell sized to the peak dimensions across every sparse node.
+    ///
+    /// # Errors
+    /// Fails when a size overflows.
+    pub fn add_sparse(&mut self, cell: &KernelCell, shape: SparseScratchShape) -> Result<()> {
+        let formula = cell.scratch();
+        if matches!(
+            formula,
+            ScratchFormula::SparseSelection { .. } | ScratchFormula::SparseAttention { .. }
+        ) {
+            formula.quote_sparse(shape)?;
+            self.sparse
+                .entry(cell.id())
+                .and_modify(|(_, widest)| *widest = widest.max(shape))
+                .or_insert((formula, shape));
+        }
+        Ok(())
+    }
+
     /// The scratch the recorded dispatches allocate.
     ///
     /// # Errors
     /// Fails when a total overflows.
     pub fn quote(&self) -> Result<ScratchQuote> {
-        let partials = self
+        let mut fixed = self
             .partials
             .values()
+            .chain(self.shared_partials.values())
             .chain(self.projection_partials.values())
             .try_fold(0_u64, |sum, &bytes| sum.checked_add(bytes))
             .ok_or_else(overflow)?;
+        for &(formula, shape) in self.sparse.values() {
+            fixed = fixed
+                .checked_add(formula.quote_sparse(shape)?)
+                .ok_or_else(overflow)?;
+        }
         self.staging.values().try_fold(
             ScratchQuote {
-                fixed_bytes: partials,
+                fixed_bytes: fixed,
                 per_token_bytes: 0,
             },
             |quote, &(element_bytes, header_bytes, lse_element_bytes, widths)| {

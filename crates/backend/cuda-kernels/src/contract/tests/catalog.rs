@@ -18,7 +18,7 @@ use infer_core::Result;
 use infer_ir::kernel_catalog::{
     ArtifactSet, AttentionConstraints, AttentionGeometry, CellFamily, CellScenario, CellTarget,
     CudaTarget, KernelCatalog, KernelCell, NumericProfile, Phase, Phases, ProjectionGeometry,
-    Rejection, ScratchShape, SelectionGroup, TargetDevice,
+    Rejection, ScratchPlan, ScratchShape, SelectionGroup, SparseScratchShape, TargetDevice,
 };
 use infer_ir::{
     ComputeCapability, KernelCompatibilityEntry, KernelTierStatus, KvCacheEncoding,
@@ -725,6 +725,32 @@ fn specialized_fp8_nvfp4_and_grouped_int_cells_resolve_and_quote() -> Result<()>
     assert_eq!(
         catalog.resolve(&gi_prefill, &sm120)?.cell.id(),
         PROJECTION_GROUPED_INT_ROWS.id()
+    );
+    Ok(())
+}
+
+/// Sparse selection and QSA attention cells declare exact per-row, header, and partial formulas.
+#[test]
+fn sparse_attention_and_pooled_verify_cells_quote_exact_scratch() -> Result<()> {
+    let shape = SparseScratchShape {
+        rows: 2,
+        query_heads: 1,
+        head_dim: QSA_HEAD_DIM,
+        top_blocks: 2,
+        topk_tokens: 96,
+        partial_rows: 10,
+    };
+    let mut plan = ScratchPlan::default();
+    plan.add_sparse(&SPARSE_ATTENTION_PAGED, shape)?;
+    plan.add_sparse(&SPARSE_ATTENTION_FLASHINFER_QSA, shape)?;
+    // Selection: 2 * (2 + 1) * 4 = 24.
+    // QSA: queries 2*256*2 (1024) + indices 2*(96+2)*4 (784) + header 32 + partials 10*257*4 (10280).
+    assert_eq!(plan.quote()?.fixed_bytes, 24 + 1024 + 784 + 32 + 10_280);
+    assert_eq!(
+        ATTENTION_VERIFY_POOLED
+            .scratch()
+            .quote_partial_planes(128, 256)?,
+        Some((128 * 256 * 4, 128 * 4, 2))
     );
     Ok(())
 }
