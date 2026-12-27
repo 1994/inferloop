@@ -19,6 +19,7 @@ use crate::resident::readout::activations::{readout_graph, take_readout, take_re
 use crate::resident::readout::token_readout::TokenReadout;
 use crate::resident::rope;
 use crate::resident::states::States;
+use crate::resident::walk::{GraphWalk, MlpMerging, writes_logits};
 use crate::resident::weights::exact_lm_head::matches_hidden_lm_head;
 use crate::resident::{
     ActivationArena, ActivationDtype, ProgramWeights, batch_projection, nvfp4_gemm,
@@ -31,7 +32,7 @@ use infer_cuda_kernels::contract::{
     TreeDeltaCommit, TreeDeltaPlan, TreeDeltaVerify, TreeKvCompactBuffers, TreeKvCompactPlan,
 };
 use infer_ir::{DataflowGraph, TensorNode, TensorOp};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::slice::from_ref;
 
 /// Slot index of the reserved fourth field in per-lane metadata records.
@@ -79,7 +80,7 @@ pub(in crate::resident) struct SelfDraftPoolRefs<'a> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PassKind {
+pub(super) enum PassKind {
     Draft,
     Verify { include_logits: bool },
 }
@@ -671,23 +672,17 @@ fn record_other_node(
     }
 }
 
-fn mlp_plan_for_pass(
-    refs: &SelfDraftPoolRefs<'_>,
-    buffers: &SelfDraftBuffers,
-    lanes: usize,
+pub(super) fn lora_blocks_mlp_node(
     pass: PassKind,
-) -> Option<MlpPlan> {
-    let mlp = MlpPlan::new(refs.graph, refs.weights, (lanes, refs.nvfp4));
-    if matches!(pass, PassKind::Draft)
-        && refs.graph.nodes.iter().enumerate().any(|(i, n)| {
-            n.op == TensorOp::Linear
-                && mlp.absorbs(i)
-                && buffers.lora_targets.contains_key(&n.inputs[1])
-        })
-    {
-        return None;
-    }
-    Some(mlp)
+    node: &TensorNode,
+    lora_targets: &BTreeMap<TensorId, String>,
+) -> bool {
+    matches!(pass, PassKind::Draft)
+        && node.op == TensorOp::Linear
+        && node
+            .inputs
+            .get(1)
+            .is_some_and(|weight| lora_targets.contains_key(weight))
 }
 
 #[expect(
@@ -701,22 +696,17 @@ fn record_pass_linear(
     arena: &ActivationArena,
     refs: &mut SelfDraftPoolRefs<'_>,
     buffers: &SelfDraftBuffers,
-    mlp: Option<&MlpPlan>,
+    mlp: &MlpPlan,
     (pass, lanes): (PassKind, usize),
 ) -> Result<()> {
-    let fused = if let Some(plan) = mlp {
-        plan.record(
-            scope,
-            (index, &refs.graph.nodes),
-            arena,
-            refs.weights,
-            refs.nvfp4,
-            None,
-        )?
-    } else {
-        false
-    };
-    if !fused {
+    if !mlp.record(
+        scope,
+        (index, &refs.graph.nodes),
+        arena,
+        refs.weights,
+        refs.nvfp4,
+        None,
+    )? {
         let vendor = refs
             .weights
             .projection(refs.graph, node)
@@ -763,25 +753,26 @@ fn capture_pass(
         PassKind::Verify { .. } => &buffers.verify_metadata,
     };
     let stage = matches!(pass, PassKind::Verify { .. });
-    let quant_plan = nvfp4_gemm::QuantPairPlan::new(refs.graph, refs.weights);
-    let mlp = mlp_plan_for_pass(refs, buffers, lanes, pass);
+    let skip_logits = matches!(
+        pass,
+        PassKind::Verify {
+            include_logits: false
+        }
+    );
+    let graph = refs.graph;
+    let mut walk = GraphWalk::with_mlp(
+        (device, graph),
+        refs.weights,
+        arena,
+        refs.nvfp4,
+        MlpMerging::Resident,
+        None,
+        |_, node| skip_logits && writes_logits(graph, node),
+    )?
+    .without_mlp_merging_if(|_, node| lora_blocks_mlp_node(pass, node, &buffers.lora_targets));
     refs.nvfp4.begin_quant_capture();
     let result = device.tile().capture(|scope| {
-        for (index, node) in refs.graph.nodes.iter().enumerate() {
-            if mlp.as_ref().is_some_and(|plan| plan.absorbs(index)) {
-                continue;
-            }
-            refs.nvfp4.enter_quant_node(index, quant_plan.role(index));
-            if matches!(
-                pass,
-                PassKind::Verify {
-                    include_logits: false
-                }
-            ) && node.outputs.iter().any(|id| Some(*id) == refs.graph.logits)
-            {
-                refs.nvfp4.clear_quant_reuse();
-                continue;
-            }
+        while let Some((index, node)) = walk.next(scope, refs.nvfp4)? {
             match node.op {
                 TensorOp::Linear => record_pass_linear(
                     device,
@@ -790,7 +781,7 @@ fn capture_pass(
                     arena,
                     refs,
                     buffers,
-                    mlp.as_ref(),
+                    &walk.mlp,
                     (pass, lanes),
                 )?,
                 TensorOp::Rope { .. } => {

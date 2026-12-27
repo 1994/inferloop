@@ -129,10 +129,10 @@ RUST_STRUCT = re.compile(
     r"^([ \t]*)((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?struct (\w+)[^{};]*\{\n(.*?)\n\1\}",
     re.DOTALL | re.MULTILINE,
 )
-# Captures that still track covered, omitted and quantized nodes themselves: the single-lane program
-# and the shared-weight draft. Only lower this.
+# Captures that still track covered, omitted and quantized nodes themselves: the single-lane
+# program. Only lower this.
 GRAPH_WALK = "resident/walk.rs"
-OWN_WALKS = 2
+OWN_WALKS = 1
 # `Capture {` construction goes through `BatchBuilder`'s two constructors in `resident/batch/mod.rs`
 # (whole-batch and per-lane); remaining hand-written literals live only in `ragged_program.rs` (1)
 # and `self_draft/graph.rs` (2). Only lower these counts.
