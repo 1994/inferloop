@@ -8,7 +8,7 @@ use crate::buffers::buffer;
 use crate::constants::{AUX_KERNEL_TILE, METADATA_FIELDS};
 use crate::device::{PinnedUpload, Readbacks, device_error as error};
 use crate::kernel_source::runtime::{Allocation, Graph};
-use crate::resident::capture::CaptureMode;
+use crate::resident::capture::{CaptureMode, RunState};
 use crate::resident::dispatch::{Dispatch32, dispatch32};
 use crate::resident::fusion_batch;
 use crate::resident::norm_rope;
@@ -454,9 +454,16 @@ impl BatchBuilder<'_> {
         let result = self.device.tile().capture(|scope| {
             while let Some((index, node)) = walk.next(scope, self.nvfp4)? {
                 // A profiled graph keeps one boundary per node, so it records these per node.
-                if !profiled {
-                    let covered =
-                        self.record_prompt_row_run(scope, arena, (&walk, index), metadata_batch)?;
+                if !profiled && self.prompt_fused_run_eligible(&walk, index) {
+                    let covered = self
+                        .batch_capture(
+                            scope,
+                            arena,
+                            metadata_batch,
+                            &mut None,
+                            CaptureMode::Batched,
+                        )?
+                        .record_fused_run(graph, index, RunState::External)?;
                     if covered > 0 {
                         // The run writes arena slots a cached narrowed input may share.
                         self.clear_narrow_cache();
@@ -504,16 +511,10 @@ impl BatchBuilder<'_> {
         result.map_err(error)
     }
 
-    /// Record the fused routed-expert, stream-residual or gated-product run that opens at `index` over every
-    /// prompt row; return how many nodes it covered. The run neither takes nor feeds a
-    /// quantized-activation role, and holds no node of a planned MLP.
-    fn record_prompt_row_run(
-        &mut self,
-        scope: &Recording<'_>,
-        arena: &mut ActivationArena,
-        (walk, index): (&GraphWalk<'_>, usize),
-        metadata: &Allocation<i32>,
-    ) -> Result<usize> {
+    /// Whether a fused run opening at `index` may run over every prompt row: it neither takes
+    /// nor feeds a quantized-activation role, holds no node of a planned MLP, and reads no
+    /// single-row constant or logits tensor.
+    fn prompt_fused_run_eligible(&self, walk: &GraphWalk<'_>, index: usize) -> bool {
         let experts = matches!(
             self.graph.nodes[index].op,
             TensorOp::MoeRoute { .. } | TensorOp::ExpertLinear { .. }
@@ -534,25 +535,11 @@ impl BatchBuilder<'_> {
                     .first()
                     .is_some_and(|id| self.weights.constants.contains_key(id))
         };
-        if nodes == 0
-            || !walk.readable(index)
-            || (index..index + nodes).any(|member| {
+        nodes > 0
+            && walk.readable(index)
+            && !(index..index + nodes).any(|member| {
                 walk.quantizes(member) || walk.mlp.absorbs(member) || single_row(member)
             })
-        {
-            return Ok(0);
-        }
-        let graph = self.graph;
-        let mut no_fusion = None;
-        let capture =
-            self.batch_capture(scope, arena, metadata, &mut no_fusion, CaptureMode::Batched)?;
-        if experts {
-            return capture.record_moe_fused_run(graph, index);
-        }
-        match capture.record_hc_fused_run(graph, index)? {
-            0 => capture.record_product_run(graph, index),
-            covered => Ok(covered),
-        }
     }
 
     fn capture32_specialized_node(

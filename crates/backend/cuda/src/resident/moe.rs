@@ -1,6 +1,6 @@
 //! Device-resident routing and selected-expert projections.
 use super::arena::SlotMemory;
-use super::capture::{Capture, CaptureMode};
+use super::capture::Capture;
 use crate::buffers::buffer;
 use crate::device::device_error as error;
 use infer_core::{Error, Result, TensorId};
@@ -99,15 +99,6 @@ impl Capture<'_> {
         graph: &DataflowGraph,
         index: usize,
     ) -> Result<usize> {
-        if !matches!(
-            self.mode,
-            CaptureMode::Flat
-                | CaptureMode::Pooled
-                | CaptureMode::Batched
-                | CaptureMode::Verification { .. }
-        ) {
-            return Ok(0);
-        }
         let Some(fused) = FusedRun::at(graph, index) else {
             return Ok(0);
         };

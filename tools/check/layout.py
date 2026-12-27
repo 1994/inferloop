@@ -92,13 +92,25 @@ DFLASH2_REACH = re.compile(
 DFLASH2_ENTRY = {"loading/draft.rs", "executor/drafter.rs"}
 DFLASH2_IMPORTERS = set()
 # A new fusion is declared once in the shared IR (`FusedRun`) or the compiler (`FusionRule`) and the
-# backend only records it; hand-written structural matching in CUDA capture does not grow. Each
-# dispatcher tries only the listed hand-written matchers (recorders that ask `FusedRun::at` for a
-# declared pattern are free), and entries leave as #501 item 1 migrates them.
+# backend only records it; hand-written structural matching in CUDA capture does not grow. One
+# ordered dispatcher tries every fused run (recorders that ask `FusedRun::at` for a declared
+# pattern are free), and no other resident function may call those recorders directly.
 FUSION_DISPATCHERS = {
-    "resident/capture.rs:record_run": {},
-    "resident/slot_batch/verify.rs:record_verify_fused_run": {},
+    "resident/capture.rs:record_fused_run": {},
 }
+FUSED_RUN_RECORDERS = frozenset(
+    {
+        "record_hc_up_gate",
+        "record_dense_group",
+        "record_normed_mix",
+        "record_normed_group",
+        "record_moe_fused_run",
+        "record_hc_fused_run",
+        "record_flat",
+        "record_product_run",
+        "record_attention_input_batch",
+    }
+)
 # A dispatcher call that tries a matcher.
 FUSION_CALL = re.compile(r"\b((?:try_)?record_\w+|match_\w+)\s*\(")
 # Hand-written graph matchers anywhere in the resident capture: a matcher-named function that reads
@@ -999,6 +1011,15 @@ def check_fusion_matchers(root=ROOT, dispatchers=None, functions=None):
         require(dispatcher in defined, f"{CUDA_HOST}: fusion dispatcher {dispatcher} is gone")
         tried = set(FUSION_CALL.findall(defined[dispatcher][1])) - declared
         checks.append((f"{dispatcher} matchers", tried, set(allowed)))
+    for key, (_, body) in defined.items():
+        if key in dispatchers:
+            continue
+        direct = sorted(set(FUSION_CALL.findall(body)) & FUSED_RUN_RECORDERS)
+        require(
+            not direct,
+            f"{CUDA_HOST}: {key} calls fused-run recorder(s) {direct} directly; "
+            f"route through {', '.join(sorted(dispatchers))}",
+        )
     handwritten = {
         key
         for key, (signature, body) in defined.items()

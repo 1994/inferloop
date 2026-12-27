@@ -21,7 +21,7 @@ use crate::resident::batch::{
     BatchBuilder, BatchReadout, HiddenReadout, LaneMode, LaneReadout, LaneState,
 };
 use crate::resident::batch_projection;
-use crate::resident::capture::CaptureMode;
+use crate::resident::capture::{CaptureMode, RunState};
 use crate::resident::dispatch::{Dispatch32, dispatch32};
 use crate::resident::narrow_kv::NarrowCaches;
 use crate::resident::nvfp4_gemm::mlp_plan::MlpPlan;
@@ -529,38 +529,6 @@ impl BatchBuilder<'_> {
             })
     }
 
-    /// Try recording a batched stateless fused run (packed `MoE` `SwiGLU`/down+combine or
-    /// stream-residual scale-split-silu / gated-add-scatter) opening at `index`.
-    fn record_verify_fused_run(
-        &mut self,
-        scope: &Recording<'_>,
-        arena: &mut ActivationArena,
-        metadata: &Allocation<i32>,
-        mode: CaptureMode,
-        index: usize,
-    ) -> Result<usize> {
-        let graph = self.graph;
-        let mut no_fusion = None;
-        let capture = self.batch_capture(scope, arena, metadata, &mut no_fusion, mode)?;
-        let up_gate = capture.record_hc_up_gate(graph, index)?;
-        if up_gate > 0 {
-            return Ok(up_gate);
-        }
-        let grouped = capture.record_dense_group(graph, index)?;
-        if grouped > 0 {
-            return Ok(grouped);
-        }
-        let experts = capture.record_moe_fused_run(graph, index)?;
-        if experts > 0 {
-            return Ok(experts);
-        }
-        let hc = capture.record_hc_fused_run(graph, index)?;
-        if hc > 0 {
-            return Ok(hc);
-        }
-        capture.record_product_run(graph, index)
-    }
-
     /// Record a per-lane row operation across every verification lane, checkpointing
     /// non-final lanes that mutate an uncovered recurrent state.
     fn record_verify_row_lanes(
@@ -729,8 +697,9 @@ impl BatchBuilder<'_> {
                     continue;
                 }
                 if walk.readable(index) {
-                    let covered =
-                        self.record_verify_fused_run(scope, arena, &metadata[0], mode, index)?;
+                    let covered = self
+                        .batch_capture(scope, arena, &metadata[0], &mut None, mode)?
+                        .record_fused_run(graph, index, RunState::External)?;
                     if covered > 0 {
                         walk.cover_through(scope, index + covered - 1)?;
                         continue;
