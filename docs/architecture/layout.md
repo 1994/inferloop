@@ -13,7 +13,7 @@
 | `crates/foundation/sampling` | `infer-sampling` | 确定性 token 采样原语，由 workload、runtime 与各后端共用 |
 | `crates/foundation/speculation` | `infer-speculation` | 与设备无关的推测解码语义：提议门控与预算、序列采样时间线、验证接受判定、拒绝采样与草稿 pool 策略；各后端只实现草稿/验证执行与物理状态提交 |
 | `crates/backend/api` | `infer-gpu-api` | 设备描述、传输、批次槽协议与跨后端复用的 slot pool 准入/淘汰状态机 |
-| `crates/backend/executor` | `infer-executor` | 设备无关的物理编排：`StateArena<D>` 持有序列缓冲、KV 页与 prefix 生命周期，提供空闲主机读写与同 command buffer 拷贝的边界；`OutputPool`/`ProbeRing` 汇编完成步骤的 readout 与 layer probes，`StepFlight`/`StepTicket` 与 `CompletionFlight`/`CompletionTicket`/`CompletionNotification` 持有提交状态、唤醒门控、批次形状校验与 fence 生命周期，checkpoint 捕获/恢复编排与通用 KV 读写也在该层；`Executor<D>` 持有设备、模型绑定、arena、flight、readout/probe 池与贪心缓冲，后端的 `BackendProvider` 适配可以薄封装在该执行器之上 |
+| `crates/backend/executor` | `infer-executor` | 设备无关的物理编排：`SequenceRecord` 是运行时与后端对一个序列的共同记录（容量、已提交 token、readout、会话），任务续接、状态归属与 checkpoint 游标的校验只在这里写一次；`StateArena<D>` 持有序列缓冲、KV 页与 prefix 生命周期，提供空闲主机读写与同 command buffer 拷贝的边界；`OutputPool`/`ProbeRing` 汇编完成步骤的 readout 与 layer probes，`StepFlight`/`StepTicket` 与 `CompletionFlight`/`CompletionTicket`/`CompletionNotification` 持有提交状态、唤醒门控、批次形状校验与 fence 生命周期，checkpoint 捕获/恢复编排与通用 KV 读写也在该层；`Executor<D>` 持有设备、模型绑定、arena、flight、readout/probe 池与贪心缓冲，后端的 `BackendProvider` 适配可以薄封装在该执行器之上 |
 | `crates/backend/kernel-api` | `infer-kernel-api` | 通用算子描述（含 attention）、kernel 注册与能力选择 |
 | `crates/backend/cuda-kernels` | `infer-cuda-kernels` | CUDA kernel 契约（`contract`）与预编译制品的驱动 launcher（`aot`），按算子族组织；非默认成员 |
 | `crates/backend/cuda-cutile` | `infer-cuda-cutile` | 同一契约的可选 cuTile 实现，运行期 JIT；仅 `cuda-tile` 构建使用，默认产品不包含 |

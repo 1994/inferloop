@@ -1,5 +1,5 @@
 //! Per-sequence physical state and the prefix snapshot it may shadow.
-use crate::SpeculationSession;
+use crate::{SequenceRecord, SpeculationSession};
 use infer_core::{SessionId, TensorId};
 use infer_gpu_api::DeviceBuffer;
 use infer_ir::{ModelOutput, OutputReadout};
@@ -42,12 +42,8 @@ pub struct PendingPrefix<B: DeviceBuffer> {
 pub struct SequenceState<B: DeviceBuffer> {
     pub readback: Option<ModelOutput>,
     pub hidden_spares: Vec<Vec<f32>>,
-    pub readout: OutputReadout,
-    /// Optional workspace/cache session anchor for multi-turn prefix supersession.
-    pub session: Option<SessionId>,
-    pub capacity: usize,
+    pub record: SequenceRecord,
     pub reserved_bytes: u64,
-    pub tokens: Vec<u32>,
     pub tensors: BTreeMap<TensorId, B>,
     pub hidden: B,
     pub logits: B,

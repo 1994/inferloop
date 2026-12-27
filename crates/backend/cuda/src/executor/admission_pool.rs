@@ -241,9 +241,11 @@ impl CudaExecutor {
     fn pool_demand(&self, state: StateId, tokens: usize) -> PoolDemand {
         let live = match (self.states.len(), self.states.values().next()) {
             (0, _) => LiveStates::Empty,
-            (1, Some(solo)) if super::is_compact_readout(solo.readout) && solo.media.is_none() => {
+            (1, Some(solo))
+                if super::is_compact_readout(solo.record.readout) && solo.media.is_none() =>
+            {
                 LiveStates::Solo {
-                    capacity: solo.capacity,
+                    capacity: solo.record.capacity,
                 }
             }
             _ => LiveStates::Other,

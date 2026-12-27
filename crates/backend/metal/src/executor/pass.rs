@@ -109,7 +109,7 @@ impl MetalBackend {
                 .arena
                 .sequence(task.state)
                 .ok_or_else(|| Error::invariant("step task sequence missing"))?;
-            let new = task.tokens.len().saturating_sub(s.tokens.len());
+            let new = task.tokens.len().saturating_sub(s.record.tokens.len());
             new.checked_mul(per_row)
                 .and_then(|rows| rows.checked_add(s.table_mirror.len()))
                 .and_then(|task_words| sum.checked_add(task_words))
@@ -156,12 +156,13 @@ impl MetalBackend {
         let mut prev_buf = [0u32; infer_ir::MAX_PLE_NGRAM];
         for run in runs {
             let s = self.sequence(run.task.state)?;
-            let committed = s.tokens.len();
+            let committed = s.record.tokens.len();
             let delta = run.task.tokens.delta(committed)?;
             for pos in run.chunk.clone() {
                 let tok_at = |idx: usize| -> Result<u32> {
                     if idx < committed {
-                        s.tokens
+                        s.record
+                            .tokens
                             .get(idx)
                             .copied()
                             .ok_or_else(|| Error::invariant("PLE committed token index"))
@@ -218,7 +219,7 @@ impl MetalBackend {
         let mut run_words = Vec::with_capacity(runs.len() * RunInfo::WORDS);
         for (index, (run, base)) in runs.iter().zip(&bases).enumerate() {
             let s = self.sequence(run.task.state)?;
-            let committed = s.tokens.len();
+            let committed = s.record.tokens.len();
             let rotary_offset = self
                 .executor
                 .backend

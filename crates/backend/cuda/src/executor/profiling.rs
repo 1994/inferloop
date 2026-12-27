@@ -178,7 +178,7 @@ impl StepProfile {
             .iter()
             .map(|task| {
                 let state = backend.states.get(&task.state);
-                let position = state.map_or(0, |state| state.history.len());
+                let position = state.map_or(0, |state| state.record.tokens.len());
                 let kind = match &task.tokens {
                     ExecutionInput::Decode { .. } => "decode",
                     ExecutionInput::Prefill { .. } => "prefill",
@@ -191,7 +191,7 @@ impl StepProfile {
                     "kind": kind,
                     "position": position,
                     "input_tokens": task.tokens.delta(position).map_or(0, <[u32]>::len),
-                    "capacity": state.map(|state| state.capacity),
+                    "capacity": state.map(|state| state.record.capacity),
                     "slot_before": state.and_then(|state| state.slot.as_ref().map(|lease| lease.slot)),
                 })
             })

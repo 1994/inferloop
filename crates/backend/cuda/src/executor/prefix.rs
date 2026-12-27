@@ -567,7 +567,9 @@ impl Restore<'_> {
     pub(super) const fn supports(sequence: &Sequence) -> bool {
         // A leased slot's state already belongs to the pooled timeline; a slot-resident
         // sequence (`home`) owns its slot and binds the snapshot into it instead.
-        !sequence.poisoned && super::is_compact_readout(sequence.readout) && sequence.slot.is_none()
+        !sequence.poisoned
+            && super::is_compact_readout(sequence.record.readout)
+            && sequence.slot.is_none()
     }
 }
 impl PrefixReuse<Snapshot> for Restore<'_> {
@@ -586,8 +588,8 @@ impl PrefixReuse<Snapshot> for Restore<'_> {
             _ => false,
         };
         pages
-            && tokens.len() > self.sequence.history.len()
-            && tokens.len() <= self.sequence.capacity
+            && tokens.len() > self.sequence.record.tokens.len()
+            && tokens.len() <= self.sequence.record.capacity
             && self.sequence.speculation.is_some() == snapshot.draft.is_some()
             && ring_matches
     }
@@ -670,8 +672,8 @@ impl PrefixReuse<Snapshot> for Restore<'_> {
             self.device.drain(ColdPath::legacy_step_boundary())?;
             return Err(error);
         }
-        self.sequence.history.clear();
-        self.sequence.history.extend_from_slice(tokens);
+        self.sequence.record.tokens.clear();
+        self.sequence.record.tokens.extend_from_slice(tokens);
         apply_restored_rotary(self.sequence, matched, snapshot.rotary_base);
         Ok(matched)
     }
@@ -711,8 +713,8 @@ impl PrefixTier<Snapshot, HostSnapshot> for Restore<'_> {
             (None, None) => true,
             _ => false,
         };
-        tokens.len() > self.sequence.history.len()
-            && tokens.len() <= self.sequence.capacity
+        tokens.len() > self.sequence.record.tokens.len()
+            && tokens.len() <= self.sequence.record.capacity
             && self.sequence.speculation.is_some() == cold.draft.is_some()
             && ring_matches
     }

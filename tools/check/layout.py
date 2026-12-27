@@ -124,6 +124,9 @@ NODE_VIEWS = {
     "Linear": ("resident/weights/projection.rs", 33),
     "Attention": ("resident/dense_attention.rs", 64),
 }
+RUST_STRUCT = re.compile(
+    r"((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))? )?struct (\w+)[^{};(]*\{(.*?)\n\}", re.DOTALL
+)
 TEST_IMPORT = re.compile(r"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))? )?use [^;]*;")
 GRAPH_TYPES = re.compile(r"\b(?:DataflowGraph|TensorNode|TensorOp|ProgramWeights)\b")
 # The CUDA host's modules, lowest first: a module uses only the ones before it. Every module is
@@ -754,6 +757,27 @@ def check_node_views(root=ROOT, views=None):
         print(f"CUDA node views: {count} matches of {operator} outside {view}")
 
 
+def check_sequence_record(root=ROOT):
+    """Backends keep a sequence's capacity and tokens in `SequenceRecord`, not in fields again.
+
+    A serialized struct is a checkpoint's wire format, which stays independent of the record.
+    """
+    owner = "crates/backend/executor/src/record.rs"
+    copies = []
+    for path in production_sources(root / "crates/backend"):
+        name = path.relative_to(root).as_posix()
+        text = strip_rust_non_code(path.read_text())
+        for attributes, struct, fields in RUST_STRUCT.findall(text):
+            if (
+                name != owner
+                and "Serialize" not in attributes
+                and re.search(r"\bcapacity: usize\b", fields)
+                and re.search(r": Vec<u32>", fields)
+            ):
+                copies.append(f"{name}: {struct}")
+    require(not copies, f"{sorted(copies)} repeat a sequence's record; hold a `SequenceRecord`")
+
+
 def check_launcher_blindness(root=ROOT):
     """Launchers and tuning take shapes and buffers; only `resident` reads a model's graph."""
     host = root / CUDA_HOST
@@ -1037,6 +1061,7 @@ if __name__ == "__main__":
     check_resident_order()
     check_quote_ownership()
     check_node_views()
+    check_sequence_record()
     check_model_name_ratchet()
     check_dflash2_containment()
     check_fusion_matchers()

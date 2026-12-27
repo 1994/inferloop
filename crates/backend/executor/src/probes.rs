@@ -74,6 +74,7 @@ impl ProbeRing {
             return Ok(());
         };
         let len = sequence
+            .record
             .tokens
             .len()
             .checked_mul(self.mixer_count)
@@ -90,7 +91,7 @@ impl ProbeRing {
         if capacity == 0 {
             return Ok(());
         }
-        for position in start..sequence.tokens.len() {
+        for position in start..sequence.record.tokens.len() {
             for (op, layer) in &self.layers {
                 let offset = (position * self.mixer_count + layer) * self.hidden_size;
                 if self.samples.len() as u64 == capacity {

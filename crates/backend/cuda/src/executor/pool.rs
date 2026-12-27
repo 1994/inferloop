@@ -87,7 +87,7 @@ impl Sequence {
         Shell {
             capacity,
             budget: self.budget,
-            readout: self.readout,
+            readout: self.record.readout,
             poisoned: self.poisoned,
         }
     }

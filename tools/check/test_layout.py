@@ -19,6 +19,7 @@ from layout import (
     check_launcher_blindness,
     check_model_name_ratchet,
     check_node_views,
+    check_sequence_record,
     check_ownership,
     check_quote_ownership,
     check_resident_order,
@@ -397,6 +398,21 @@ class BackflowRatchetTests(unittest.TestCase):
         for baseline, message in ((1, "read the node through"), (3, "lower NODE_VIEWS")):
             with self.subTest(baseline), self.assertRaisesRegex(SystemExit, message):
                 check_node_views(root, {"Linear": (view, baseline)})
+
+    def test_only_the_record_holds_a_sequences_capacity_and_tokens(self):
+        fields = "{\n    capacity: usize,\n    history: Vec<u32>,\n}\n"
+        check_sequence_record(
+            self.tree(
+                {
+                    "crates/backend/executor/src/record.rs": f"pub struct SequenceRecord {fields}",
+                    "crates/backend/x/src/saved.rs": f"#[derive(Serialize)]\nstruct Saved {fields}",
+                    "crates/backend/x/src/view.rs": "struct View {\n    capacity: usize,\n}\n",
+                }
+            )
+        )
+        copy = self.tree({"crates/backend/x/src/state.rs": f"struct State<B> {fields}"})
+        with self.assertRaisesRegex(SystemExit, "state.rs: State.*hold a `SequenceRecord`"):
+            check_sequence_record(copy)
 
     def test_the_layout_chapter_lists_exactly_the_workspace_crates(self):
         manifest = '[workspace]\nmembers = ["crates/a/x", "crates/a/y", "tools/z"]\n'

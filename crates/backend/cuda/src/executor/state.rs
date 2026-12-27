@@ -8,10 +8,9 @@ use crate::device::ColdPath;
 use crate::device::asynchronous::block_on;
 use crate::loading::LoadedModel;
 use crate::resident::DeviceProgram;
-use crate::resident::encoder::EncoderState;
 use infer_core::{Error, ErrorCode, Result, SessionId, StateId};
+use infer_executor::{SequenceRecord, check_ownership};
 use infer_ir::{FinishedState, OutputReadout};
-use std::collections::BTreeSet;
 use std::path::Path;
 
 /// Pipelined headroom multiplier for host-only encoder state slots so an incoming batch's
@@ -228,14 +227,8 @@ impl CudaExecutor {
                 "CUDA encoder state slots exhausted",
             ));
         }
-        self.encoder_states.insert(
-            id,
-            EncoderState {
-                capacity,
-                readout,
-                history: Vec::new(),
-            },
-        );
+        self.encoder_states
+            .insert(id, SequenceRecord::new(capacity, readout));
         Ok(())
     }
 
@@ -333,12 +326,9 @@ impl CudaExecutor {
                 home: None,
                 program,
                 speculation,
-                capacity,
-                readout,
-                session: None,
+                record: SequenceRecord::new(capacity, readout),
                 budget,
                 media_budget: media_bytes,
-                history: Vec::new(),
                 hidden: Vec::new(),
                 media: None,
                 rotary_base: 0,
@@ -440,8 +430,8 @@ impl CudaExecutor {
         if state.slot.is_some() {
             return Err(Error::invariant("pooled CUDA state holds a slot lease"));
         }
-        state.capacity = capacity;
-        state.readout = readout;
+        state.record.capacity = capacity;
+        state.record.readout = readout;
         // The reused program's verification storage must match the price just charged:
         // a serial-priced program may still hold one (a later slot lease credits its
         // release), while the pooled price never included one.
@@ -451,7 +441,7 @@ impl CudaExecutor {
         state.verification_priced = private_verification;
         state.budget = budget;
         state.media_budget = media_budget;
-        state.history.clear();
+        state.record.tokens.clear();
         state.hidden.clear();
         state.media = None;
         state.rotary_base = 0;
@@ -468,7 +458,7 @@ impl CudaExecutor {
                 .encoder_states
                 .get_mut(&id)
                 .ok_or_else(|| Error::invalid("unknown CUDA state"))?;
-            state.history.clear();
+            state.tokens.clear();
             return Ok(());
         }
         let restore = self
@@ -512,7 +502,7 @@ impl CudaExecutor {
         // Reset has restored the original private charge and retired the slot lease.
         // Prepare before returning to compute; decode must never capture a graph.
         state.prepare_verification(&self.loaded)?;
-        state.history.clear();
+        state.record.tokens.clear();
         state.hidden.clear();
         state.passed = None;
         state.media = None;
@@ -540,7 +530,7 @@ impl CudaExecutor {
         let Some(state) = self.states.get_mut(&id) else {
             return;
         };
-        let covered = state.history.len();
+        let covered = state.record.tokens.len();
         // A slot-resident sequence decodes in its slot, so its prompt program stops at the
         // prompt; the slot holds the state after the last forwarded token, which `history`
         // counts. A private sequence's program is its state.
@@ -553,10 +543,10 @@ impl CudaExecutor {
                 }));
         if state.poisoned
             || state.media.is_some()
-            || !super::is_compact_readout(state.readout)
+            || !super::is_compact_readout(state.record.readout)
             || covered < state.media_prompt_len
             || covered == 0
-            || covered > state.capacity
+            || covered > state.record.capacity
             || !position_agrees
         {
             tracing::debug!(
@@ -601,7 +591,7 @@ impl CudaExecutor {
                 },
             ),
         };
-        let session = state.session;
+        let session = state.record.session;
         let snapshot_bytes = snapshot
             .as_ref()
             .ok()
@@ -653,7 +643,7 @@ impl CudaExecutor {
 
     pub(super) fn set_session(&mut self, id: StateId, session: Option<SessionId>) {
         if let Some(sequence) = self.states.get_mut(&id) {
-            sequence.session = session;
+            sequence.record.session = session;
         }
     }
 
@@ -712,7 +702,7 @@ impl CudaExecutor {
             return Ok(());
         }
         if !state.poisoned {
-            state.history.clear();
+            state.record.tokens.clear();
             state.hidden.clear();
             self.pool.retain(state);
         }
@@ -833,13 +823,10 @@ impl CudaExecutor {
                 speculation: home
                     .draft
                     .map(|program| super::Speculation::new(program, depth)),
-                capacity,
-                readout,
-                session: None,
+                record: SequenceRecord::new(capacity, readout),
                 // The pool paid for the slot's storage and programs when it was built.
                 budget: 0,
                 media_budget: 0,
-                history: Vec::new(),
                 hidden: Vec::new(),
                 media: None,
                 rotary_base: 0,
@@ -852,35 +839,19 @@ impl CudaExecutor {
         Ok(true)
     }
 
-    pub(super) fn ownership(&self, states: &[(StateId, usize, usize)]) -> Result<()> {
+    pub(super) fn ownership(&self, claims: &[(StateId, usize, usize)]) -> Result<()> {
         if self.loaded.is_encoder() {
-            if states.len() != self.encoder_states.len()
-                || states.iter().map(|s| s.0).collect::<BTreeSet<_>>().len() != states.len()
-                || states.iter().any(|(id, capacity, cursor)| {
-                    !self
-                        .encoder_states
-                        .get(id)
-                        .is_some_and(|s| s.capacity == *capacity && s.history.len() == *cursor)
-                })
-            {
-                return Err(Error::invariant("CUDA state ownership mismatch"));
-            }
-            return Ok(());
+            return check_ownership(claims, self.encoder_states.len(), |id| {
+                let record = self.encoder_states.get(&id)?;
+                Some((record.capacity, record.tokens.len()))
+            });
         }
-        if states.len() != self.states.len()
-            || states.iter().map(|s| s.0).collect::<BTreeSet<_>>().len() != states.len()
-            || states.iter().any(|(id, capacity, cursor)| {
-                !self.states.get(id).is_some_and(|s| {
-                    !s.poisoned
-                        && s.capacity == *capacity
-                        && s.history.len() == *cursor
-                        && self.cursor_matches(s, *cursor)
-                })
-            })
-        {
-            return Err(Error::invariant("CUDA state ownership mismatch"));
-        }
-        Ok(())
+        check_ownership(claims, self.states.len(), |id| {
+            let state = self.states.get(&id)?;
+            let cursor = state.record.tokens.len();
+            (!state.poisoned && self.cursor_matches(state, cursor))
+                .then_some((state.record.capacity, cursor))
+        })
     }
 
     /// Device cursor agreement: slot-leased sequences track the pool cursor, unbound

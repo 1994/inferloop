@@ -221,7 +221,7 @@ impl BackendProvider for MetalBackend {
         self.provider_reserve_state_for(id, request.capacity_tokens, request.readout)?;
         let depth = self.executor.backend.draft_depth();
         if let Some(sequence) = self.executor.arena.sequence_mut(id) {
-            sequence.session = request.session;
+            sequence.record.session = request.session;
             sequence.speculation = (depth > 0).then(|| SpeculationSession::new(depth));
         }
         if let Some(mtp) = self.executor.backend.mtp.as_mut() {

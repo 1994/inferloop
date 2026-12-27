@@ -7,7 +7,7 @@ use crate::constants::MTP_KV_OFFSET;
 use crate::device::ColdPath;
 use crate::device::asynchronous::block_on;
 use infer_core::{Error, ErrorCode, Result, SessionId, StateId};
-use infer_executor::check_checkpoint_size;
+use infer_executor::{check_checkpoint_size, check_saved_tokens};
 use infer_ir::OutputReadout;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -83,16 +83,7 @@ fn validate_and_stage_sequence(
     saved: &SavedCudaSequence,
     vocab_size: usize,
 ) -> Result<StagedSequence> {
-    if saved.capacity == 0 || saved.history.len() > saved.capacity {
-        return Err(Error::invalid("CUDA checkpoint sequence capacity mismatch"));
-    }
-    if saved
-        .history
-        .iter()
-        .any(|&token| token as usize >= vocab_size)
-    {
-        return Err(Error::invalid("CUDA checkpoint token exceeds vocabulary"));
-    }
+    check_saved_tokens(saved.capacity, &saved.history, vocab_size)?;
     let hidden = saved
         .hidden_bits
         .iter()
@@ -255,7 +246,7 @@ impl CudaExecutor {
             .map(|row| encode_f32_slice(row))
             .collect::<Result<Vec<_>>>()?;
         let device = self.loaded.device();
-        let covered = sequence.history.len();
+        let covered = sequence.record.tokens.len();
         let target = if covered == 0 {
             None
         } else {
@@ -286,11 +277,11 @@ impl CudaExecutor {
         };
         let draft = self.export_draft_snapshot(sequence, covered)?;
         Ok(SavedCudaSequence {
-            capacity: sequence.capacity,
-            readout: sequence.readout,
+            capacity: sequence.record.capacity,
+            readout: sequence.record.readout,
             allow_speculation: sequence.speculation.is_some(),
-            session: sequence.session,
-            history: sequence.history.clone(),
+            session: sequence.record.session,
+            history: sequence.record.tokens.clone(),
             hidden_bits,
             rotary_base: sequence.rotary_base,
             media_prompt_len: sequence.media_prompt_len,
@@ -416,7 +407,7 @@ impl CudaExecutor {
             spec.timeline.reset();
             spec.adaptive.reset();
         }
-        sequence.history = saved.history;
+        sequence.record.tokens = saved.history;
         sequence.hidden = hidden;
         sequence.rotary_base = saved.rotary_base;
         sequence.media_prompt_len = saved.media_prompt_len;
