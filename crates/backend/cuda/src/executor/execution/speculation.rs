@@ -2,7 +2,7 @@
 use super::super::drafter::{DraftModelEngine, DraftVerifiedRows, Drafter, Verified};
 use super::super::profiling::{self, ExecutionPhase};
 use super::super::prompt_cut::{PassedBoundary, PassedDraft};
-use super::super::{CudaExecutor, ModelOutput, Sequence, Speculation, sample_rows};
+use super::super::{CudaExecutor, ModelOutput, Sequence, Speculation};
 use crate::constants::{MTP_KV_OFFSET, PREFILL_LANES};
 use crate::device::CudaDevice;
 use crate::loading::LoadedModel;
@@ -10,51 +10,19 @@ use crate::resident::self_draft::SelfDraftSlotInput;
 use crate::resident::slot_batch::SlotPool;
 use crate::resident::{BatchReadout, DeviceProgram, HiddenReadout, LaneReadout};
 use infer_core::{Error, ErrorCode, Result, StateId};
+use infer_executor::{
+    draft_ingest_skip, settle_verify, verified_model_output, verify_sample_rows,
+    verify_target_decisions,
+};
 use infer_ir::{ExecutionInput, ExecutionTask, IdleCause, OutputReadout, TaskOutput};
 use infer_kernel_api::abi::SampleRow;
 use infer_speculation::{
-    DraftTree, LaneDecision, ProposalGate, SequenceSampler, StepTimingCalibrator, TargetChoices,
-    TargetDecisions, decide,
+    DraftTree, ProposalGate, SequenceSampler, StepTimingCalibrator, TargetDecisions,
 };
 use std::collections::BTreeMap;
 use std::mem::take;
 use std::ops::Range;
 use std::time::Instant;
-
-/// Number of leading rows in a prompt chunk at `[position..position + count)` that sit before
-/// the draft sliding-window ring floor (`ingest_from`) and will be overwritten before proposal.
-pub(in crate::executor) const fn draft_ingest_skip(
-    position: usize,
-    count: usize,
-    ingest_from: usize,
-) -> usize {
-    let end = ingest_from.saturating_sub(position);
-    if end < count { end } else { count }
-}
-
-/// The next position at or after `chunk_end` whose draft ring window this chunk must fill:
-/// an explicit snapshot `boundary`, an opportunistic `granularity` checkpoint, or the prompt's
-/// own end `total_end`.
-pub(in crate::executor) fn draft_window_end(
-    boundary: Option<usize>,
-    chunk_end: usize,
-    total_end: usize,
-    granularity: Option<usize>,
-) -> usize {
-    let mut target = boundary
-        .filter(|&boundary| boundary > chunk_end)
-        .map_or(total_end, |boundary| boundary.min(total_end));
-    if let Some(step) = granularity
-        && step > 0
-        && chunk_end > 0
-    {
-        let next = chunk_end.div_ceil(step).saturating_mul(step);
-        if next < target {
-            target = next;
-        }
-    }
-    target
-}
 
 impl CudaExecutor {
     /// Queue the draft work that follows a step of `tasks`, which succeeded if `ended`. When it
@@ -102,28 +70,15 @@ fn record_speculative_timing(
         && let Some(state) = states.get_mut(&state_id)
     {
         if let Some(draft) = state.draft.as_mut() {
-            draft.adaptive.set_breakeven(breakeven);
+            draft.session.set_breakeven(breakeven);
         }
         if let Some(spec) = state.speculation.as_mut() {
-            spec.adaptive.set_breakeven(breakeven);
+            spec.session.set_breakeven(breakeven);
         }
     }
 }
 
 type VerifyLane = (usize, usize, u32, usize, usize);
-
-/// What a verification readout decided on the device for `lanes`.
-fn lane_decisions<'a>(
-    tokens: Option<&'a [Option<u32>]>,
-    decisions: Option<&'a [LaneDecision]>,
-    lanes: Range<usize>,
-) -> TargetDecisions<'a> {
-    match (decisions, tokens) {
-        (Some(decisions), _) => TargetDecisions::Sampled(&decisions[lanes]),
-        (None, Some(tokens)) => TargetDecisions::Greedy(&tokens[lanes]),
-        (None, None) => TargetDecisions::Host,
-    }
-}
 
 /// Build verify lane coordinates and upload PLE rows for every candidate chain.
 fn prepare_verify_lanes(
@@ -295,7 +250,7 @@ async fn restore_device_hidden_for_serial(
             .get_mut(&tasks[index].state)
             .and_then(|state| state.speculation.as_mut())
         {
-            spec.last_hidden = hidden;
+            spec.session.set_last_hidden(hidden);
         }
         draft_pool.clear_device_hidden(slot);
     }
@@ -328,7 +283,7 @@ async fn finish_verify_step(
                 &tasks[index],
                 &chain,
                 &mut rows[slot * width..][..chain.len()],
-                lane_decisions(
+                verify_target_decisions(
                     readout.tokens.as_deref(),
                     readout.decisions.as_deref(),
                     slot * width..slot * width + chain.len(),
@@ -384,7 +339,12 @@ fn prepare_verify_inputs(
         let sample_rows = if plain_greedy || !pool.samples_on_device() {
             None
         } else {
-            sample_rows::verify(states, tasks, participants, candidates, width)?
+            verify_sample_rows(tasks, participants, candidates, width, |state| {
+                states
+                    .get(&state)
+                    .map(|seq| seq.record.tokens.len())
+                    .ok_or_else(|| Error::invariant("device sampling state"))
+            })?
         };
         Ok((lanes, plain_greedy, sample_rows))
     })
@@ -518,32 +478,28 @@ impl Sequence {
         let Some(spec) = self.speculation.as_mut() else {
             return Ok(chain);
         };
-        spec.timeline.anchor(position);
-        let count = if spec.adaptive.should_propose() {
-            ProposalGate {
-                depth: spec.depth,
-                lanes: width,
-                position,
-                capacity: self.record.capacity,
-                aligned: true,
-            }
-            .candidates(task.sampling.as_ref())
-        } else {
-            0
-        };
+        let count = spec.session.draft_candidates_for_lanes(
+            task,
+            position,
+            self.record.capacity,
+            width,
+            true,
+        );
         if let Some(sampling) = task.sampling.as_ref().filter(|_| count > 0) {
             let mut pending = Vec::with_capacity(count + 1);
             pending.push(token);
-            let mut sampler =
-                spec.timeline
-                    .sampler(sampling, task.request.get(), &self.record.tokens)?;
+            let (mut sampler, last_hidden) = spec.session.sampler_with_hidden(
+                sampling,
+                task.request.get(),
+                &self.record.tokens,
+            )?;
             chain.extend(
                 propose(
                     &mut spec.program,
                     &mut sampler,
                     &mut pending,
                     (token, position),
-                    &spec.last_hidden,
+                    last_hidden,
                     count,
                 )
                 .await?,
@@ -554,7 +510,7 @@ impl Sequence {
                     token,
                     position,
                     position - MTP_KV_OFFSET,
-                    Some(&spec.last_hidden),
+                    Some(spec.session.last_hidden()),
                     false,
                 )
                 .await?;
@@ -576,31 +532,23 @@ impl Sequence {
         // A draft model decides through its own timeline only when it proposed; the head's
         // timeline also follows steps without candidates.
         let model_decides = chain.len() > 1 && self.draft.is_some();
-        let timeline = if model_decides {
-            self.draft.as_mut().map(|draft| &mut draft.timeline)
-        } else {
-            self.speculation.as_mut().map(|spec| &mut spec.timeline)
-        };
-        let verdict = profiling::idle_cause(IdleCause::Completion, || {
-            decide(
+        let (verdict, transition) = profiling::idle_cause(IdleCause::Completion, || {
+            let session = if model_decides {
+                self.draft.as_mut().map(|draft| &mut draft.session)
+            } else {
+                self.speculation.as_mut().map(|spec| &mut spec.session)
+            };
+            settle_verify(
+                session,
                 task,
                 &mut self.record.tokens,
-                timeline,
-                TargetChoices {
-                    chain,
-                    decided,
-                    logits: |lane| rows[lane].1.as_slice(),
-                },
+                chain,
+                decided,
+                |lane| rows[lane].1.as_slice(),
             )
         })?;
-        let next = verdict.next_lane();
-        let proposed = chain.len().saturating_sub(1);
-        if model_decides {
-            if let Some(draft) = self.draft.as_mut() {
-                draft.adaptive.observe(proposed, verdict.accepted.len());
-            }
-        } else if let Some(spec) = self.speculation.as_mut() {
-            spec.adaptive.observe(proposed, verdict.accepted.len());
+        let next = transition.next_lane;
+        if !model_decides && let Some(spec) = self.speculation.as_mut() {
             if !settles_after {
                 // Even fully accepted proposals used draft hidden rows during drafting.
                 // Replace their KV with target-conditioned rows before the next proposal.
@@ -609,25 +557,16 @@ impl Sequence {
                     spec.replay(&verdict.accepted, &rows[..next], position + 1),
                 )
                 .await?;
-                spec.last_hidden.clone_from(&rows[next].0);
+                spec.session.last_hidden_mut().clone_from(&rows[next].0);
             } else if rows[next].0.is_empty() {
-                spec.last_hidden.clear();
+                spec.session.last_hidden_mut().clear();
             } else {
-                spec.last_hidden.clone_from(&rows[next].0);
+                spec.session.last_hidden_mut().clone_from(&rows[next].0);
             }
         }
-        let logits = if verdict.next_token.is_some() {
-            Vec::new()
-        } else {
-            take(&mut rows[next].1)
-        };
-        Ok(ModelOutput {
-            next_token: verdict.next_token,
-            logits,
-            hidden: Vec::new(),
-            tokens: verdict.accepted,
-            audio_pcm24k: Vec::new(),
-        })
+        Ok(verified_model_output(verdict, |lane| {
+            take(&mut rows[lane].1)
+        }))
     }
 
     pub(super) fn should_ingest_draft(&self, has_engine: bool, task: &ExecutionTask) -> bool {
@@ -639,11 +578,12 @@ impl Sequence {
 
     pub(super) async fn read_primed_hidden(&mut self) -> Result<()> {
         if let Some(spec) = self.speculation.as_mut() {
-            spec.last_hidden = profiling::phase_async(
+            let hidden = profiling::phase_async(
                 ExecutionPhase::PrimeReadback,
                 spec.program.primed_hidden_async(),
             )
             .await?;
+            spec.session.set_last_hidden(hidden);
         }
         Ok(())
     }
@@ -765,7 +705,7 @@ impl Sequence {
             .ok_or_else(|| Error::invariant("draft priming"))?;
         // A host-held row (from decode or a previous host-primed chunk) seeds the draft once;
         // afterwards the draft keeps the previous row on the device.
-        let previous = take(&mut spec.last_hidden);
+        let previous = take(spec.session.last_hidden_mut());
         profiling::phase_async(ExecutionPhase::PrimeDraft, async {
             spec.program
                 .prime_from_target_async(
@@ -800,7 +740,7 @@ impl Sequence {
         let Some(spec) = self.speculation.as_mut() else {
             return Ok(());
         };
-        let mut previous = take(&mut spec.last_hidden);
+        let mut previous = take(spec.session.last_hidden_mut());
         let mut result = Ok(());
         // Chunk by the width the draft graph actually captured, not a fixed constant: the graph
         // is fixed-width, so a chunk wider than it is rejected and a narrower one wastes a replay.
@@ -865,7 +805,7 @@ impl Sequence {
             start += 1;
         }
         if result.is_ok() {
-            spec.last_hidden = previous;
+            spec.session.set_last_hidden(previous);
         }
         result
     }
@@ -885,9 +825,10 @@ impl Sequence {
         let Some(speculation) = &self.speculation else {
             return Ok(None);
         };
-        let width = speculation.depth + 1;
+        let depth = speculation.session.depth();
+        let width = depth + 1;
         let gate = ProposalGate {
-            depth: speculation.depth,
+            depth,
             lanes: width,
             position,
             capacity: self.record.capacity,
@@ -922,7 +863,7 @@ impl Sequence {
                 task,
                 &chain,
                 &mut readout.rows,
-                lane_decisions(
+                verify_target_decisions(
                     readout.tokens.as_deref(),
                     readout.decisions.as_deref(),
                     0..chain.len(),

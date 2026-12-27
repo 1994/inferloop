@@ -9,27 +9,19 @@ mod snapshot;
 mod speculation;
 
 use super::profiling;
-use super::prompt_cut::CutTasks;
 pub(super) use super::{CudaExecutor, prefix};
 #[cfg(test)]
 pub(super) use crate::resident::slot_batch::SlotPool;
-use dispatch::BatchDispatch;
 use infer_core::{Error, Result};
+use infer_executor::{BatchDispatch, CutTasks};
 use infer_ir::{ExecutionTask, IdleCause, TaskOutput};
 
-#[cfg(test)]
-pub(super) use dispatch::pending_run;
-pub(super) use dispatch::{MIN_RAGGED_TASKS, RaggedItem};
-#[cfg(all(test, feature = "cuda-tile"))]
-pub(super) use pool::{candidate_pool_capacity, pool_retry_budget};
-pub(super) use pool::{pooled_envelope, widest_funded};
+pub(super) use pool::widest_funded;
 pub(super) use slot::pages_exhausted;
 pub(super) use snapshot::{
     DraftRingExport, PendingSnapshot, SnapshotPositions, SnapshotSync, cacheable_prefix,
     export_draft_ring, reusable_prefix, should_skip_intermediate_snapshot_for, slot_prefix,
 };
-#[cfg(test)]
-pub(super) use speculation::{draft_ingest_skip, draft_window_end};
 
 impl CudaExecutor {
     pub(super) async fn execute(&mut self, tasks: &[ExecutionTask]) -> Result<Vec<TaskOutput>> {

@@ -794,14 +794,14 @@ impl MetalBackend {
     /// reusable by a longer or identical prompt, while a wide chunk is no longer split at every
     /// block (each split re-reads every weight).
     pub(super) fn next_chunk(&self, start: usize, end: usize) -> Range<usize> {
-        let maximum =
-            end.min(start.saturating_add(self.executor.backend.config.prefill_chunk_tokens));
-        if self.executor.backend.config.prefix_cache_bytes == 0 {
-            return start..maximum;
-        }
-        let limit = if maximum == end { end - 1 } else { maximum };
-        let boundary = limit - limit % self.executor.backend.config.block_size;
-        start..if boundary > start { boundary } else { maximum }
+        let prefix_block = (self.executor.backend.config.prefix_cache_bytes > 0)
+            .then_some(self.executor.backend.config.block_size);
+        infer_executor::next_prefill_chunk(
+            start,
+            end,
+            self.executor.backend.config.prefill_chunk_tokens,
+            prefix_block,
+        )
     }
 }
 

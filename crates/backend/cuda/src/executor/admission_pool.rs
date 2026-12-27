@@ -2,64 +2,13 @@
 use super::CudaExecutor;
 use crate::constants::{KV_BLOCK_TOKENS, MAX_POOL_SLOTS};
 use crate::device::ColdPath;
-use crate::executor::execution::pooled_envelope;
 use infer_core::{Error, ErrorCode, Result, StateId};
+use infer_executor::{
+    PoolCaptureFallback, effective_pool_envelope, is_compact_readout, pool_capture_fallback,
+    pooled_envelope, should_restore_baseline_pool,
+};
 use infer_gpu_api::{LiveStates, PoolAction, PoolDemand, PoolFacts, decide_pool};
 use infer_ir::OutputReadout;
-
-/// Effective serving envelope for a pool decision.
-///
-/// While a pool is resident, its recorded envelope stays an upper bound so an idle replacement can
-/// reclaim that pool's own memory. Without a resident pool, use live free funding directly so a
-/// stale higher envelope cannot trigger repeated futile retirements and captures.
-pub(super) const fn effective_pool_envelope(
-    has_pool: bool,
-    recorded_envelope: u64,
-    current_funding: u64,
-) -> u64 {
-    if has_pool && recorded_envelope > current_funding {
-        recorded_envelope
-    } else {
-        current_funding
-    }
-}
-
-/// Recovery disposition when a funded request-length pool capture leaves no resident pool.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PoolCaptureFallback {
-    Fatal,
-    RejectCapacity,
-    ContinuePrivate,
-}
-
-/// Map an unfunded pool-capture outcome to its recovery action without quarantining healthy state.
-pub(super) const fn pool_capture_fallback(
-    has_fatal: bool,
-    requires_pool: bool,
-) -> PoolCaptureFallback {
-    if has_fatal {
-        PoolCaptureFallback::Fatal
-    } else if requires_pool {
-        PoolCaptureFallback::RejectCapacity
-    } else {
-        PoolCaptureFallback::ContinuePrivate
-    }
-}
-
-/// Whether an unfunded request-length pool capture should immediately rebuild the baseline
-/// zero-demand pool before returning from `resolve_request_pool`.
-///
-/// When the request cannot run privately (`requires_pool`) or its private state quote exceeds
-/// the executor budget, rebuilding immediately restores pooled serving before the caller rejects
-/// the request. When the request can fall back to private admission within budget, deferring the
-/// rebuild avoids capturing a pool that `prepare_reservation_for` would immediately retire.
-pub(super) const fn should_restore_baseline_pool(
-    demand: usize,
-    requires_pool: bool,
-    private_within_budget: bool,
-) -> bool {
-    demand > 0 && (requires_pool || !private_within_budget)
-}
 
 impl CudaExecutor {
     pub(super) fn pool_funding(&self) -> Result<(u64, u64)> {
@@ -134,7 +83,7 @@ impl CudaExecutor {
         readout: OutputReadout,
     ) -> Result<()> {
         let capacity = self.slot_capacity();
-        if !super::is_compact_readout(readout) || tokens > capacity {
+        if !is_compact_readout(readout) || tokens > capacity {
             return Ok(());
         }
         self.idle()?;
@@ -241,9 +190,7 @@ impl CudaExecutor {
     fn pool_demand(&self, state: StateId, tokens: usize) -> PoolDemand {
         let live = match (self.states.len(), self.states.values().next()) {
             (0, _) => LiveStates::Empty,
-            (1, Some(solo))
-                if super::is_compact_readout(solo.record.readout) && solo.media.is_none() =>
-            {
+            (1, Some(solo)) if is_compact_readout(solo.record.readout) && solo.media.is_none() => {
                 LiveStates::Solo {
                     capacity: solo.record.capacity,
                 }

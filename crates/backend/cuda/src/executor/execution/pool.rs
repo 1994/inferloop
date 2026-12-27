@@ -6,6 +6,7 @@ use crate::device::ColdPath;
 use crate::loading::{LoadedModel, PooledServingQuote};
 use crate::resident::slot_batch::SlotPool;
 use infer_core::{Error, ErrorCode, Result};
+use infer_executor::{candidate_pool_capacity, pool_retry_budget};
 use infer_ir::OutputReadout;
 use infer_speculation::DraftPooling;
 
@@ -70,55 +71,6 @@ pub(in crate::executor) fn widest_funded(
 /// Most KV positions a pool of `width` slots of `capacity` tokens shares, memory permitting.
 fn paged_tokens(width: usize, capacity: usize) -> usize {
     width.max(CACHED_CONTEXTS).saturating_mul(capacity)
-}
-
-/// Plan only for requests that fit a slot of at most `limit` positions and request its logits
-/// readout. The bucket rounds up to a power of two but never past `limit`.
-pub(in crate::executor) fn candidate_pool_capacity(
-    states: impl Iterator<Item = (usize, OutputReadout)>,
-    limit: usize,
-) -> Option<usize> {
-    let (count, capacity) = states
-        .filter(|&(capacity, readout)| readout == OutputReadout::Logits && capacity <= limit)
-        .fold((0, 1), |(count, maximum), (capacity, _)| {
-            (count + 1, maximum.max(capacity))
-        });
-    (count >= 2).then(|| capacity.next_power_of_two().min(limit))
-}
-
-// Private programs keep their reservation and shared prompt scratch while a lazy
-// pool is constructed. Only an empty backend can spend the scratch reservation
-// on the pool's worker; physically reclaimable allocator storage is capped above.
-pub(in crate::executor) fn pooled_envelope(
-    physical: u64,
-    budget: u64,
-    active: u64,
-    scratch: u64,
-) -> u64 {
-    let credit = if active == 0 { scratch } else { 0 };
-    physical.min(budget.saturating_sub(active).saturating_add(credit))
-}
-
-/// Cover observed unquoted storage and one physical KV allocation quantum.
-///
-/// `allocated` is always measured against the frozen pre-pool baseline, so
-/// `unquoted = allocated - quoted` already includes all unquoted graph/driver storage.
-/// Subtracting `unquoted` from `envelope` (rather than from `funding`) prevents
-/// double-subtracting that overhead across retries, while requiring at least one
-/// overshoot/quantum reduction from `funding` guarantees monotonic termination.
-pub(in crate::executor) fn pool_retry_budget(
-    envelope: u64,
-    funding: u64,
-    quoted: u64,
-    allocated: u64,
-    kv_block: u64,
-) -> u64 {
-    let unquoted = allocated.saturating_sub(quoted);
-    let overshoot = allocated.saturating_sub(envelope);
-    let quantum = kv_block.max(1);
-    let by_envelope = envelope.saturating_sub(unquoted);
-    let by_progress = funding.saturating_sub(overshoot.max(quantum));
-    by_envelope.min(by_progress)
 }
 
 impl CudaExecutor {

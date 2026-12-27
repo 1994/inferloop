@@ -275,7 +275,7 @@ impl CudaExecutor {
             (Some(slot), Some(pool)) if pool.has_device_hidden(slot) => {
                 block_on(pool.read_slot_hidden_async(self.loaded.device(), slot))?
             }
-            _ => spec.last_hidden.clone(),
+            _ => spec.session.last_hidden().to_vec(),
         };
         Ok(Some(SerializedDraftSnapshot {
             program,
@@ -462,9 +462,8 @@ impl CudaExecutor {
                     snap.restore(&device, &mut spec.program, draft_covered)?;
                 }
             }
-            spec.last_hidden = staged_draft.hidden;
-            spec.timeline.reset();
-            spec.adaptive.reset();
+            spec.session.set_last_hidden(staged_draft.hidden);
+            spec.session.reset_tracking();
         }
         sequence.record.tokens = saved.history;
         sequence.hidden = hidden;

@@ -10,7 +10,10 @@ use super::{MetalBackend, MetalConfig, MetalStepBackend, MetalTicket, u32_size};
 use crate::constants::{F32_BYTES, MAX_MTP_DEPTH, MIB, MTP_KV_OFFSET};
 use crate::device::{Bindings, Bound, Dispatch, MetalDevice, Pipeline, RowTables};
 use infer_core::{Error, ErrorCode, RequestId, Result, StageId, StateId, TensorId};
-use infer_executor::{committed_len_after_verify, greedy_readout, unaccepted_tail};
+use infer_executor::{
+    TargetRollback, VerifyTransition, greedy_argmax, greedy_readout, settle_verify,
+    verified_model_output,
+};
 use infer_ir::{
     DataflowGraph, ExecutionInput, ExecutionProgram, ExecutionTask, FeedForward, ModelIr,
     ModelOutput, OutputReadout, StepPlan, TaskOutput, TensorOp, TensorStorage, TokenBuffer,
@@ -728,24 +731,6 @@ const fn decode_task(
     }
 }
 
-fn argmax_token(logits: &[f32]) -> Result<u32> {
-    let mut best_idx = 0usize;
-    let mut best_val = f32::NEG_INFINITY;
-    for (idx, &value) in logits.iter().enumerate() {
-        if !value.is_finite() {
-            return Err(Error::new(
-                ErrorCode::InvalidInput,
-                "non-finite logit in Metal greedy readout",
-            ));
-        }
-        if value > best_val {
-            best_val = value;
-            best_idx = idx;
-        }
-    }
-    u32::try_from(best_idx).map_err(|_| Error::invalid("token index overflow"))
-}
-
 impl MetalStepBackend {
     /// Draft tokens proposed per decode step; zero without a loaded draft.
     pub(super) fn draft_depth(&self) -> usize {
@@ -905,7 +890,7 @@ impl MetalBackend {
             && !logit_rows.is_empty();
         let (next_token, logits) = if has_logits && want_greedy {
             (
-                Some(argmax_token(&logit_rows[logit_rows.len() - 1])?),
+                Some(greedy_argmax(&logit_rows[logit_rows.len() - 1])?),
                 Vec::new(),
             )
         } else if has_logits {
@@ -982,7 +967,7 @@ impl MetalBackend {
             true,
             FeatureAction::None,
         )?;
-        let (verdict, new_committed) = {
+        let (verdict, transition) = {
             let seq = self
                 .executor
                 .arena
@@ -992,17 +977,15 @@ impl MetalBackend {
                 .speculation
                 .as_mut()
                 .ok_or_else(|| Error::invariant("speculation session missing"))?;
-            let verdict = spec.settle(
+            settle_verify(
+                Some(spec),
                 task,
                 &mut seq.record.tokens,
                 &chain,
                 TargetDecisions::Host,
                 |idx| &verify_logits[idx],
-            )?;
-            let new_committed = committed_len_after_verify(committed_len, verdict.accepted.len());
-            (verdict, new_committed)
+            )?
         };
-        let rollback = unaccepted_tail(chain.len(), verdict.accepted.len());
         let extra_dispatches = self.rollback_and_refresh_draft(
             program,
             step,
@@ -1011,32 +994,18 @@ impl MetalBackend {
             &verdict.accepted,
             &verify_hidden,
             &snapshot,
-            committed_len,
-            new_committed,
-            rollback,
+            transition,
         )?;
-        let next_lane = verdict.next_lane();
         if let Some(seq) = self.executor.arena.sequence_mut(task.state)
             && let Some(spec) = seq.speculation.as_mut()
         {
-            spec.set_draft_position(new_committed);
-            spec.set_last_hidden(verify_hidden[next_lane].clone());
+            spec.set_draft_position(transition.committed_len);
+            spec.set_last_hidden(verify_hidden[transition.next_lane].clone());
         }
-        let logits = if verdict.next_token.is_some() {
-            Vec::new()
-        } else {
-            verify_logits[next_lane].clone()
-        };
-        let committed_tokens = 1 + verdict.accepted.len();
+        let output = verified_model_output(verdict, |lane| verify_logits[lane].clone());
         Ok((
-            ModelOutput {
-                next_token: verdict.next_token,
-                logits,
-                hidden: Vec::new(),
-                tokens: verdict.accepted,
-                audio_pcm24k: Vec::new(),
-            },
-            committed_tokens,
+            output,
+            transition.committed_tokens,
             draft_dispatches + verify_dispatches + extra_dispatches,
         ))
     }
@@ -1103,7 +1072,7 @@ impl MetalBackend {
             true,
             FeatureAction::CopyVerified,
         )?;
-        let (verdict, new_committed) = {
+        let (verdict, transition) = {
             let seq = self
                 .executor
                 .arena
@@ -1113,119 +1082,96 @@ impl MetalBackend {
                 .speculation
                 .as_mut()
                 .ok_or_else(|| Error::invariant("speculation session missing"))?;
-            let verdict = spec.settle(
+            settle_verify(
+                Some(spec),
                 task,
                 &mut seq.record.tokens,
                 &chain,
                 TargetDecisions::Host,
                 |idx| &verify_logits[idx],
-            )?;
-            let new_committed = committed_len_after_verify(committed_len, verdict.accepted.len());
-            (verdict, new_committed)
+            )?
         };
-        let rollback = unaccepted_tail(chain.len(), verdict.accepted.len());
-        let extra_dispatches = self.rollback_target_only(
-            program,
-            step,
-            &verify_task,
-            &chain,
-            &verdict.accepted,
-            &snapshot,
-            committed_len,
-            new_committed,
-            rollback,
-        )?;
-        let accepted_rows = 1 + verdict.accepted.len();
-        self.ingest_verified_block(task.state, committed_len, accepted_rows)?;
+        let extra_dispatches =
+            self.rollback_target_only(program, step, &verify_task, &chain, &snapshot, transition)?;
+        self.ingest_verified_block(task.state, committed_len, transition.committed_tokens)?;
         if let Some(seq) = self.executor.arena.sequence_mut(task.state)
             && let Some(spec) = seq.speculation.as_mut()
         {
-            spec.set_draft_position(new_committed);
+            spec.set_draft_position(transition.committed_len);
         }
-        let next_lane = verdict.next_lane();
-        let logits = if verdict.next_token.is_some() {
-            Vec::new()
-        } else {
-            verify_logits[next_lane].clone()
-        };
+        let output = verified_model_output(verdict, |lane| verify_logits[lane].clone());
         Ok((
-            ModelOutput {
-                next_token: verdict.next_token,
-                logits,
-                hidden: Vec::new(),
-                tokens: verdict.accepted,
-                audio_pcm24k: Vec::new(),
-            },
-            accepted_rows,
+            output,
+            transition.committed_tokens,
             1 + verify_dispatches + extra_dispatches,
         ))
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Rollback coordinates target KV truncation and optional recurrent replay"
-    )]
     fn rollback_target_only(
         &mut self,
         program: &ExecutionProgram,
         step: &StepPlan,
         verify_task: &ExecutionTask,
         chain: &[u32],
-        accepted: &[u32],
         snapshot: &[(TensorId, Vec<u8>)],
-        committed_len: usize,
-        new_committed: usize,
-        rollback: usize,
+        transition: VerifyTransition,
     ) -> Result<usize> {
         let state = verify_task.state;
-        if rollback > 0 && !snapshot.is_empty() {
-            self.executor.arena.truncate_sequence_kv(
-                &self.executor.device,
-                state,
+        match transition.target_rollback(!snapshot.is_empty()) {
+            TargetRollback::ReplayAccepted {
+                start_position,
                 committed_len,
-            )?;
-            self.restore_recurrent(state, snapshot)?;
-            let replay_slice = &chain[..=accepted.len()];
-            let replay_tokens = {
-                let seq = self.sequence(state)?;
-                let mut tokens = Vec::with_capacity(seq.record.tokens.len() + replay_slice.len());
-                tokens.extend_from_slice(&seq.record.tokens);
-                tokens.extend_from_slice(replay_slice);
-                tokens
-            };
-            let replay_buf = TokenBuffer::from(replay_tokens);
-            let replay_task = ExecutionTask {
-                tokens: ExecutionInput::Prefill {
-                    span: replay_buf.span(committed_len..replay_buf.len())?,
-                    readout: OutputReadout::None,
-                },
-                ..verify_task.clone()
-            };
-            let dispatches = self
-                .run_target_raw(
-                    program,
-                    step,
-                    &replay_task,
+                committed_tokens,
+            } => {
+                self.executor.arena.truncate_sequence_kv(
+                    &self.executor.device,
+                    state,
+                    start_position,
+                )?;
+                self.restore_recurrent(state, snapshot)?;
+                let replay_slice = &chain[..committed_tokens];
+                let replay_tokens = {
+                    let seq = self.sequence(state)?;
+                    let mut tokens =
+                        Vec::with_capacity(seq.record.tokens.len() + replay_slice.len());
+                    tokens.extend_from_slice(&seq.record.tokens);
+                    tokens.extend_from_slice(replay_slice);
+                    tokens
+                };
+                let replay_buf = TokenBuffer::from(replay_tokens);
+                let replay_task = ExecutionTask {
+                    tokens: ExecutionInput::Prefill {
+                        span: replay_buf.span(start_position..replay_buf.len())?,
+                        readout: OutputReadout::None,
+                    },
+                    ..verify_task.clone()
+                };
+                let dispatches = self
+                    .run_target_raw(
+                        program,
+                        step,
+                        &replay_task,
+                        start_position,
+                        committed_len,
+                        false,
+                        FeatureAction::None,
+                    )?
+                    .dispatches;
+                let seq =
+                    self.executor.arena.sequence_mut(state).ok_or_else(|| {
+                        Error::invariant("speculative sequence missing after replay")
+                    })?;
+                seq.record.tokens.extend_from_slice(replay_slice);
+                Ok(dispatches)
+            }
+            TargetRollback::TruncateKv { committed_len } => {
+                self.executor.arena.truncate_sequence_kv(
+                    &self.executor.device,
+                    state,
                     committed_len,
-                    new_committed,
-                    false,
-                    FeatureAction::None,
-                )?
-                .dispatches;
-            let seq = self
-                .executor
-                .arena
-                .sequence_mut(state)
-                .ok_or_else(|| Error::invariant("speculative sequence missing after replay"))?;
-            seq.record.tokens.extend_from_slice(replay_slice);
-            Ok(dispatches)
-        } else {
-            self.executor.arena.truncate_sequence_kv(
-                &self.executor.device,
-                state,
-                new_committed,
-            )?;
-            Ok(0)
+                )?;
+                Ok(0)
+            }
         }
     }
 
@@ -1264,7 +1210,7 @@ impl MetalBackend {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "Rollback coordinates target replay, draft KV refresh, and position bounds"
+        reason = "Rollback coordinates target replay, draft KV refresh, and transition bounds"
     )]
     fn rollback_and_refresh_draft(
         &mut self,
@@ -1275,60 +1221,11 @@ impl MetalBackend {
         accepted: &[u32],
         verify_hidden: &[Vec<f32>],
         snapshot: &[(TensorId, Vec<u8>)],
-        committed_len: usize,
-        new_committed: usize,
-        rollback: usize,
+        transition: VerifyTransition,
     ) -> Result<usize> {
         let state = verify_task.state;
-        let extra_dispatches = if rollback > 0 && !snapshot.is_empty() {
-            self.executor.arena.truncate_sequence_kv(
-                &self.executor.device,
-                state,
-                committed_len,
-            )?;
-            self.restore_recurrent(state, snapshot)?;
-            let replay_slice = &chain[..=accepted.len()];
-            let replay_tokens = {
-                let seq = self.sequence(state)?;
-                let mut tokens = Vec::with_capacity(seq.record.tokens.len() + replay_slice.len());
-                tokens.extend_from_slice(&seq.record.tokens);
-                tokens.extend_from_slice(replay_slice);
-                tokens
-            };
-            let replay_buf = TokenBuffer::from(replay_tokens);
-            let replay_task = ExecutionTask {
-                tokens: ExecutionInput::Prefill {
-                    span: replay_buf.span(committed_len..replay_buf.len())?,
-                    readout: OutputReadout::None,
-                },
-                ..verify_task.clone()
-            };
-            let dispatches = self
-                .run_target_raw(
-                    program,
-                    step,
-                    &replay_task,
-                    committed_len,
-                    new_committed,
-                    false,
-                    FeatureAction::None,
-                )?
-                .dispatches;
-            let seq = self
-                .executor
-                .arena
-                .sequence_mut(state)
-                .ok_or_else(|| Error::invariant("speculative sequence missing after replay"))?;
-            seq.record.tokens.extend_from_slice(replay_slice);
-            dispatches
-        } else {
-            self.executor.arena.truncate_sequence_kv(
-                &self.executor.device,
-                state,
-                new_committed,
-            )?;
-            0
-        };
+        let extra_dispatches =
+            self.rollback_target_only(program, step, verify_task, chain, snapshot, transition)?;
         // Refresh draft KV for the submitted token and accepted candidates with true target hidden rows.
         if let Some(mtp) = self.executor.backend.mtp.as_mut() {
             let last_h = self
@@ -1337,11 +1234,20 @@ impl MetalBackend {
                 .sequence(state)
                 .and_then(|s| s.speculation.as_ref())
                 .map_or_default(|s| s.last_hidden().to_vec());
-            let _ = mtp.step_one(state, chain[0], committed_len - MTP_KV_OFFSET, &last_h)?;
+            let _ = mtp.step_one(
+                state,
+                chain[0],
+                transition.start_position - MTP_KV_OFFSET,
+                &last_h,
+            )?;
             for (j, &tok) in accepted.iter().enumerate() {
-                let _ = mtp.step_one(state, tok, committed_len + j, &verify_hidden[j])?;
+                let _ =
+                    mtp.step_one(state, tok, transition.start_position + j, &verify_hidden[j])?;
             }
-            mtp.truncate_kv(state, new_committed.saturating_sub(MTP_KV_OFFSET))?;
+            mtp.truncate_kv(
+                state,
+                transition.committed_len.saturating_sub(MTP_KV_OFFSET),
+            )?;
         }
         Ok(extra_dispatches)
     }

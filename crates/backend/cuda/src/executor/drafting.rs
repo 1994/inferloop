@@ -1,9 +1,10 @@
 //! Batch draft steps across sequences, then return state to each request for verification.
+use super::Sequence;
 use super::drafter::Verified;
-use super::{Sequence, sample_rows};
 use crate::resident::{BatchReadout, HiddenReadout, LaneReadout, SlotLane};
 use crate::{device::CudaDevice, resident::slot_batch::SlotPool};
 use infer_core::{Error, Result, StateId};
+use infer_executor::{device_sample_token, draft_sample_rows};
 use infer_ir::{ExecutionInput, ExecutionTask};
 use infer_speculation::{ProposalGate, SharedProposal, settle_shared};
 use std::collections::BTreeMap;
@@ -82,7 +83,12 @@ pub(super) async fn propose(
             .iter()
             .all(|&i| tasks[participants[i].0].plain_greedy);
         let draws = if device_draws && !greedy {
-            sample_rows::draft(states, tasks, participants, &active, step)?
+            draft_sample_rows(tasks, participants, &active, step, |state| {
+                states
+                    .get(&state)
+                    .map(|seq| seq.record.tokens.len())
+                    .ok_or_else(|| Error::invariant("device sampling state"))
+            })?
         } else {
             None
         };
@@ -104,13 +110,10 @@ pub(super) async fn propose(
             .run_external_staged_selected_async(device, &lanes, lane_readout, hidden_readout)
             .await?;
         for (row, (&i, (_, logits))) in active.iter().zip(rows).enumerate() {
-            let token =
-                match sample_rows::device_token(decisions.as_deref(), tokens.as_deref(), row)? {
-                    Some(token) => token,
-                    None => {
-                        host_pick(states, &tasks[participants[i].0], &logits, step, &chains[i])?
-                    }
-                };
+            let token = match device_sample_token(decisions.as_deref(), tokens.as_deref(), row)? {
+                Some(token) => token,
+                None => host_pick(states, &tasks[participants[i].0], &logits, step, &chains[i])?,
+            };
             chains[i].push(token);
         }
     }
@@ -143,7 +146,7 @@ fn stage_initial_rows(
                 .as_ref()
                 .ok_or_else(|| Error::invariant("draft program"))?;
             host_lanes.push((slot, chains[i][0], position, position - 1));
-            host_hidden.push(spec.last_hidden.as_slice());
+            host_hidden.push(spec.session.last_hidden());
         }
     }
     if !host_lanes.is_empty() {
@@ -185,7 +188,7 @@ fn bind(
             .speculation
             .as_mut()
             .ok_or_else(|| Error::invariant("draft program"))?;
-        spec.timeline.anchor(position);
+        spec.session.anchor(position);
         pool.bind(
             slot,
             spec.program.states(),
@@ -194,7 +197,7 @@ fn bind(
             device,
         )?;
         chains.push(vec![token]);
-        let paused = !spec.adaptive.should_propose();
+        let paused = !spec.session.should_propose();
         let base = gate(state, width).map_or(0, |gate| gate.candidates(task.sampling.as_ref()));
         proposals.push(SharedProposal {
             candidates: base,
@@ -235,13 +238,8 @@ fn host_pick(
         .speculation
         .as_mut()
         .ok_or_else(|| Error::invariant("draft sampling program"))?;
-    let sampling = task
-        .sampling
-        .as_ref()
-        .ok_or_else(|| Error::invariant("draft sampling"))?;
-    spec.timeline
-        .sampler(sampling, task.request.get(), &state.record.tokens)?
-        .pick(logits, state.record.tokens.len() + step + 1, pending)
+    spec.session
+        .pick_draft_token(task, &state.record.tokens, logits, step, pending)
 }
 
 /// Whether several participants draft in one batch: every head consumed each committed token
@@ -274,7 +272,7 @@ fn gate(state: &Sequence, width: usize) -> Option<ProposalGate> {
     let spec = state.speculation.as_ref()?;
     let position = state.record.tokens.len();
     Some(ProposalGate {
-        depth: spec.depth,
+        depth: spec.session.depth(),
         lanes: width,
         position,
         capacity: state.record.capacity,

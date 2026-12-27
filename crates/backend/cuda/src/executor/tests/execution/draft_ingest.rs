@@ -1,4 +1,4 @@
-use super::super::super::execution::{draft_ingest_skip, draft_window_end};
+use infer_executor::{draft_ingest_skip, draft_window_end};
 
 #[test]
 fn draft_ingest_skip_only_ingests_sliding_window_tail() {

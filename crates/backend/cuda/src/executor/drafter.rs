@@ -611,11 +611,11 @@ async fn model_chains(
         let Some(draft) = state.draft.as_mut() else {
             continue;
         };
-        draft.timeline.anchor(position);
+        draft.session.anchor(position);
         // Parallel fixed-graph drafting generates all `width - 1` candidates in one pass and
         // replays the same fixed-width verify graph, so scaling depth down with batch size would
         // discard free candidates without reducing graph work (unlike serial MTP drafting).
-        let paused = !draft.adaptive.should_propose();
+        let paused = !draft.session.should_propose();
         let candidates = ProposalGate {
             depth: usize::MAX,
             lanes: width,

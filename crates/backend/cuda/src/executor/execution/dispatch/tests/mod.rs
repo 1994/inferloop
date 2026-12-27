@@ -1,11 +1,10 @@
 //! Host-side unit tests for `Ragged -> Slot -> Serial` batch dispatch selection.
-use super::{
-    BatchDispatch, RaggedLimits, RaggedSequenceState, SequenceFacts, SlotBinding, SlotPoolDispatch,
-    TaskDispatch, classify_task, select_dispatch,
-};
 use crate::constants::KV_BLOCK_TOKENS;
-use crate::launch::ragged_batch::SegmentRole;
 use infer_core::{Error, RequestId, Result, StageId, StateId};
+use infer_executor::{
+    BatchDispatch, RaggedLimits, RaggedRole, RaggedSequenceState, SequenceDispatchFacts,
+    SlotBinding, SlotPoolDispatch, TaskDispatch, classify_dispatch_task, select_dispatch,
+};
 use infer_ir::{
     ExecutionInput, ExecutionTask, MediaItem, MediaPlan, Modality, OutputReadout, TokenBuffer,
 };
@@ -82,8 +81,8 @@ fn media_prefill_task(id: u64, length: usize) -> Result<ExecutionTask> {
     Ok(task)
 }
 
-const fn homed_state(slot: usize, cursor: usize, capacity: usize) -> SequenceFacts {
-    SequenceFacts {
+const fn homed_state(slot: usize, cursor: usize, capacity: usize) -> SequenceDispatchFacts {
+    SequenceDispatchFacts {
         cursor,
         capacity,
         readout: OutputReadout::Logits,
@@ -94,8 +93,8 @@ const fn homed_state(slot: usize, cursor: usize, capacity: usize) -> SequenceFac
     }
 }
 
-const fn leased_state(slot: usize, cursor: usize, capacity: usize) -> SequenceFacts {
-    SequenceFacts {
+const fn leased_state(slot: usize, cursor: usize, capacity: usize) -> SequenceDispatchFacts {
+    SequenceDispatchFacts {
         cursor,
         capacity,
         readout: OutputReadout::Logits,
@@ -106,8 +105,8 @@ const fn leased_state(slot: usize, cursor: usize, capacity: usize) -> SequenceFa
     }
 }
 
-const fn unbound_state(cursor: usize, capacity: usize) -> SequenceFacts {
-    SequenceFacts {
+const fn unbound_state(cursor: usize, capacity: usize) -> SequenceDispatchFacts {
+    SequenceDispatchFacts {
         cursor,
         capacity,
         readout: OutputReadout::Logits,
@@ -118,14 +117,23 @@ const fn unbound_state(cursor: usize, capacity: usize) -> SequenceFacts {
     }
 }
 
+fn classify(
+    index: usize,
+    task: &ExecutionTask,
+    state: Option<SequenceDispatchFacts>,
+    ragged_bucket: Option<usize>,
+) -> (TaskDispatch, bool) {
+    classify_dispatch_task(index, task, state, ragged_bucket, KV_BLOCK_TOKENS)
+}
+
 fn classify_all(
-    entries: &[(ExecutionTask, Option<SequenceFacts>)],
+    entries: &[(ExecutionTask, Option<SequenceDispatchFacts>)],
     ragged_bucket: Option<usize>,
 ) -> (Vec<TaskDispatch>, Vec<bool>) {
     let mut tasks = Vec::with_capacity(entries.len());
     let mut eligible = Vec::with_capacity(entries.len());
     for (index, (task, state)) in entries.iter().enumerate() {
-        let (dispatch, decode_eligible) = classify_task(index, task, *state, ragged_bucket);
+        let (dispatch, decode_eligible) = classify(index, task, *state, ragged_bucket);
         tasks.push(dispatch);
         eligible.push(decode_eligible);
     }
@@ -154,9 +162,9 @@ fn ragged_selected_for_mixed_prefill_and_decode_ahead_of_slot_and_serial() -> Re
     };
     let indices: Vec<usize> = items.iter().map(|item| item.task_index).collect();
     assert_eq!(indices, vec![1, 2, 3]);
-    assert_eq!(items[0].role, SegmentRole::Decode);
-    assert_eq!(items[1].role, SegmentRole::Prefill);
-    assert_eq!(items[2].role, SegmentRole::Decode);
+    assert_eq!(items[0].role, RaggedRole::Decode);
+    assert_eq!(items[1].role, RaggedRole::Prefill);
+    assert_eq!(items[2].role, RaggedRole::Decode);
 
     for item in items {
         outputs[item.task_index] = Some(());
@@ -449,29 +457,29 @@ fn interleaved_slot_and_serial_stay_separate_and_declined_slot_falls_back_to_ser
 fn classify_task_filters_ineligible_states_and_computes_paged_counts() -> Result<()> {
     // Missing state -> Unbound, not decode eligible, no ragged item.
     let task = decode_task(1, 4)?;
-    let (missing, eligible) = classify_task(0, &task, None, Some(LIMITS.bucket));
+    let (missing, eligible) = classify(0, &task, None, Some(LIMITS.bucket));
     assert_eq!(missing.binding, SlotBinding::Unbound);
     assert!(missing.ragged.is_none());
     assert!(!eligible);
 
     // Mismatched cursor, full readout, unbatched lease, or unadmitted capacity fail decode_eligible.
     let mut mismatched = leased_state(0, 5, 256);
-    assert!(!classify_task(0, &task, Some(mismatched), Some(LIMITS.bucket)).1);
+    assert!(!classify(0, &task, Some(mismatched), Some(LIMITS.bucket)).1);
     mismatched.cursor = 4;
     mismatched.slot_lease = Some((0, 4, false));
-    assert!(!classify_task(0, &task, Some(mismatched), Some(LIMITS.bucket)).1);
+    assert!(!classify(0, &task, Some(mismatched), Some(LIMITS.bucket)).1);
 
-    let full_readout = SequenceFacts {
+    let full_readout = SequenceDispatchFacts {
         readout: OutputReadout::Full,
         ..homed_state(0, 4, 256)
     };
-    assert!(!classify_task(0, &task, Some(full_readout), Some(LIMITS.bucket)).1);
+    assert!(!classify(0, &task, Some(full_readout), Some(LIMITS.bucket)).1);
 
-    let unadmitted = SequenceFacts {
+    let unadmitted = SequenceDispatchFacts {
         slot_admitted: false,
         ..unbound_state(4, 256)
     };
-    assert!(!classify_task(0, &task, Some(unadmitted), Some(LIMITS.bucket)).1);
+    assert!(!classify(0, &task, Some(unadmitted), Some(LIMITS.bucket)).1);
 
     // Poisoned, drafting, or media-held decode stays slot-eligible if leased/homed but skips ragged.
     for ragged_state in [
@@ -479,11 +487,11 @@ fn classify_task_filters_ineligible_states_and_computes_paged_counts() -> Result
         RaggedSequenceState::Speculative,
         RaggedSequenceState::MediaHeld,
     ] {
-        let excluded = SequenceFacts {
+        let excluded = SequenceDispatchFacts {
             ragged_state,
             ..leased_state(0, 4, 256)
         };
-        let (dispatch, dec_ok) = classify_task(0, &task, Some(excluded), Some(LIMITS.bucket));
+        let (dispatch, dec_ok) = classify(0, &task, Some(excluded), Some(LIMITS.bucket));
         assert!(dec_ok);
         assert!(dispatch.ragged.is_none());
     }
@@ -491,14 +499,14 @@ fn classify_task_filters_ineligible_states_and_computes_paged_counts() -> Result
     // Prefill exceeding bucket or lacking a home slot skips ragged; valid prefill computes pages.
     let wide = prefill_task(2, LIMITS.bucket + 1, OutputReadout::Logits)?;
     assert!(
-        classify_task(0, &wide, Some(homed_state(0, 0, 512)), Some(LIMITS.bucket))
+        classify(0, &wide, Some(homed_state(0, 0, 512)), Some(LIMITS.bucket))
             .0
             .ragged
             .is_none()
     );
     let exact = prefill_task(3, KV_BLOCK_TOKENS + 1, OutputReadout::None)?;
     let (ok_prefill, dec_ok) =
-        classify_task(2, &exact, Some(homed_state(3, 0, 256)), Some(LIMITS.bucket));
+        classify(2, &exact, Some(homed_state(3, 0, 256)), Some(LIMITS.bucket));
     assert!(!dec_ok);
     let item = ok_prefill
         .ragged

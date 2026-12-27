@@ -3,6 +3,7 @@ use super::{MetalBackend, PendingPrefix};
 use crate::constants::MAX_DECODE_BATCH;
 use crate::constants::MAX_PREFIX_ENTRIES;
 use infer_core::{Error, Result};
+use infer_executor::select_batched_decode_indices;
 use infer_ir::{BackboneKind, ExecutionProgram, ExecutionTask, StepPlan};
 
 pub(super) struct EncodedBatch {
@@ -89,10 +90,7 @@ impl MetalBackend {
                 pending_cache: pending.entries,
             });
         }
-        let decodes: Vec<usize> = (0..tasks.len())
-            .filter(|&index| !probing && tasks[index].tokens.len() == starts[index] + 1)
-            .collect();
-        let batched = if decodes.len() > 1 { decodes } else { vec![] };
+        let batched = select_batched_decode_indices(tasks, &starts, !probing);
         let width = self.decode_width();
         for group in batched.chunks(width) {
             let runs: Vec<PassRun<'_>> = group

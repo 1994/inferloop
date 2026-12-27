@@ -568,7 +568,7 @@ impl Restore<'_> {
         // A leased slot's state already belongs to the pooled timeline; a slot-resident
         // sequence (`home`) owns its slot and binds the snapshot into it instead.
         !sequence.poisoned
-            && super::is_compact_readout(sequence.record.readout)
+            && infer_executor::is_compact_readout(sequence.record.readout)
             && sequence.slot.is_none()
     }
 }
@@ -644,14 +644,13 @@ impl PrefixReuse<Snapshot> for Restore<'_> {
                 }
             }
             if let (Some(spec), Some(draft)) = (&mut self.sequence.speculation, &snapshot.draft) {
-                spec.last_hidden.clone_from(&draft.hidden);
+                spec.session.last_hidden_mut().clone_from(&draft.hidden);
                 if let (Some(slot), Some((_, Some(draft_pool)))) =
                     (self.sequence.home, self.pools.as_mut())
                 {
                     draft_pool.clear_device_hidden(slot);
                 }
-                spec.timeline.reset();
-                spec.adaptive.reset();
+                spec.session.reset_tracking();
             }
             if let (Some(draft), Some(ring_snapshot)) = (&mut self.sequence.draft, &snapshot.ring) {
                 let engine = self
@@ -661,8 +660,7 @@ impl PrefixReuse<Snapshot> for Restore<'_> {
                 engine.restore_ring(self.device, &mut draft.cursor, ring_snapshot)?;
                 draft.stale = false;
                 draft.ring_start = matched.saturating_sub(ring_snapshot.rows());
-                draft.timeline.reset();
-                draft.adaptive.reset();
+                draft.session.reset_tracking();
             }
             Ok(())
         })();

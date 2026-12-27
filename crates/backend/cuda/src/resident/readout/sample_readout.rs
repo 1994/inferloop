@@ -7,7 +7,8 @@ use crate::resident::extent::{bytes_of, elements};
 use crate::resident::readout::activations::BatchOutput;
 use infer_core::{Error, ErrorCode, Result};
 use infer_cuda_kernels::contract::SamplePlan;
-use infer_kernel_api::abi::{SAMPLE_RESULT_WORDS, SampleMode, SampleRow, SampleStatus};
+use infer_executor::{decode_sample_decisions, pack_sample_rows_into};
+use infer_kernel_api::abi::{SAMPLE_RESULT_WORDS, SampleRow};
 use infer_speculation::LaneDecision;
 
 /// The `(token, status)` words the kernel writes per lane.
@@ -113,15 +114,7 @@ impl SampleReadout {
         rows: &[SampleRow],
         active: impl Fn(usize) -> bool,
     ) -> Result<()> {
-        if rows.len() > self.rows {
-            return Err(Error::invalid("sample readout row count"));
-        }
-        self.upload.clear();
-        let skip = SampleRow::skip();
-        for lane in 0..self.rows {
-            let row = rows.get(lane).filter(|_| active(lane)).unwrap_or(&skip);
-            self.upload.extend_from_slice(&row.words());
-        }
+        pack_sample_rows_into(rows, self.rows, active, &mut self.upload)?;
         self.staging.copy(device, &self.params, &self.upload)
     }
 
@@ -142,38 +135,14 @@ impl SampleReadout {
         words: &[u32],
         active: impl Fn(usize) -> bool,
     ) -> Result<Vec<LaneDecision>> {
-        if words.len() < rows.len() * RESULT_WORDS {
-            return Err(Error::invariant("sample readout results"));
+        let (decisions, fallbacks) = decode_sample_decisions(rows, words, self.vocabulary, active)?;
+        #[cfg(test)]
+        if fallbacks > 0 {
+            FALLBACK_LANES.fetch_add(fallbacks, Ordering::AcqRel);
         }
-        rows.iter()
-            .zip(words.as_chunks::<RESULT_WORDS>().0)
-            .enumerate()
-            .map(|(lane, (row, &[token, status]))| {
-                if !active(lane) || row.mode == SampleMode::Skip.code() {
-                    return Ok(LaneDecision::Fallback);
-                }
-                let status = SampleStatus::from_code(status)
-                    .ok_or_else(|| Error::invariant("sample readout status"))?;
-                let token = || {
-                    usize::try_from(token)
-                        .ok()
-                        .filter(|&index| index < self.vocabulary)
-                        .map(|_| token)
-                        .ok_or_else(|| Error::invariant("sample readout token"))
-                };
-                Ok(match status {
-                    SampleStatus::Drawn => LaneDecision::Drawn(token()?),
-                    SampleStatus::Accepted => LaneDecision::Accepted,
-                    SampleStatus::Replaced => LaneDecision::Replaced(token()?),
-                    // The host decides from the logits, and rejects non-finite ones itself.
-                    SampleStatus::Fallback | SampleStatus::Invalid => {
-                        #[cfg(test)]
-                        FALLBACK_LANES.fetch_add(1, Ordering::AcqRel);
-                        LaneDecision::Fallback
-                    }
-                })
-            })
-            .collect()
+        #[cfg(not(test))]
+        let _ = fallbacks;
+        Ok(decisions)
     }
 }
 

@@ -1,4 +1,7 @@
-use crate::{SpeculationSession, committed_len_after_verify, unaccepted_tail};
+use crate::{
+    SpeculationSession, TargetRollback, VerifyTransition, committed_len_after_verify,
+    draft_ingest_skip, draft_window_end, settle_verify, unaccepted_tail, verified_model_output,
+};
 use infer_core::{RequestId, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask, OutputReadout, Sampling, TokenBuffer};
 use infer_speculation::TargetDecisions;
@@ -186,4 +189,146 @@ fn draft_candidates_enforces_alignment_capacity_cooldown_and_reset() -> Result<(
         3
     );
     Ok(())
+}
+
+#[test]
+fn settle_verify_rollback_plan_and_verified_output_cover_all_paths() -> Result<()> {
+    let task = decode_task(10, 5, Some(greedy_sampling()));
+    let chain = [10, 20, 30];
+
+    // Full acceptance: no rollback lanes, so recurrent models still truncate KV directly.
+    let mut session = SpeculationSession::new(2);
+    let mut history = vec![1, 2, 3, 4, 5];
+    let lanes = [one_hot(32, 20), one_hot(32, 30), one_hot(32, 4)];
+    let (verdict, transition) = settle_verify(
+        Some(&mut session),
+        &task,
+        &mut history,
+        &chain,
+        TargetDecisions::Host,
+        |i| &lanes[i],
+    )?;
+    assert_eq!(
+        transition,
+        VerifyTransition {
+            start_position: 5,
+            proposed: 2,
+            accepted: 2,
+            next_lane: 2,
+            committed_tokens: 3,
+            committed_len: 8,
+            rollback_lanes: 0,
+        }
+    );
+    assert_eq!(
+        transition.target_rollback(true),
+        TargetRollback::TruncateKv { committed_len: 8 }
+    );
+    let out = verified_model_output(verdict, |lane| lanes[lane].clone());
+    assert_eq!(out.tokens, [20, 30]);
+    assert_eq!(out.next_token, None);
+    assert_eq!(out.logits, lanes[2]);
+
+    // Partial acceptance with recurrent state requires snapshot restore + accepted prefix replay.
+    let mut history = vec![1, 2, 3, 4, 5];
+    let partial_lanes = [one_hot(32, 20), one_hot(32, 7), one_hot(32, 4)];
+    let (verdict, partial) = settle_verify(
+        Some(&mut session),
+        &task,
+        &mut history,
+        &chain,
+        TargetDecisions::Host,
+        |i| &partial_lanes[i],
+    )?;
+    assert_eq!(partial.rollback_lanes, 1);
+    assert_eq!(
+        partial.target_rollback(true),
+        TargetRollback::ReplayAccepted {
+            start_position: 5,
+            committed_len: 7,
+            committed_tokens: 2,
+        }
+    );
+    assert_eq!(
+        partial.target_rollback(false),
+        TargetRollback::TruncateKv { committed_len: 7 }
+    );
+    let _ = verdict;
+
+    // Device-decided greedy next_token skips reading fallback logits.
+    let mut history = vec![1, 2, 3, 4, 5];
+    let greedy_tokens = [Some(20), Some(7), Some(4)];
+    let (verdict, _) = settle_verify(
+        Some(&mut session),
+        &task,
+        &mut history,
+        &chain,
+        TargetDecisions::Greedy(&greedy_tokens),
+        |_| &[],
+    )?;
+    let out = verified_model_output(verdict, |_| vec![99.0]);
+    assert_eq!(out.next_token, Some(7));
+    assert_eq!(out.logits, [] as [f32; 0]);
+
+    // Without a session, settle_verify commits only the submitted token and accepts no candidates.
+    let mut history = vec![1, 2, 3, 4, 5];
+    let (verdict, no_session) = settle_verify(
+        None,
+        &task,
+        &mut history,
+        &chain,
+        TargetDecisions::Host,
+        |i| &lanes[i],
+    )?;
+    assert_eq!(verdict.accepted, [] as [u32; 0]);
+    assert_eq!(no_session.committed_tokens, 1);
+    assert_eq!(no_session.rollback_lanes, 2);
+    assert_eq!(history, [1, 2, 3, 4, 5, 10]);
+    Ok(())
+}
+
+#[test]
+fn session_fixed_lanes_sampler_with_hidden_and_reset_tracking() -> Result<()> {
+    let sampling = greedy_sampling();
+    let task = decode_task(10, 4, Some(sampling.clone()));
+    let mut session = SpeculationSession::new(3);
+    session.set_draft_position(4);
+    session.set_last_hidden(vec![0.5, -0.25]);
+
+    assert_eq!(session.draft_candidates_for_lanes(&task, 4, 16, 4, true), 3);
+    assert_eq!(session.draft_candidates_for_lanes(&task, 4, 6, 4, true), 1);
+    assert_eq!(
+        session.draft_candidates_for_lanes(&task, 4, 16, 4, false),
+        0
+    );
+
+    // sampler_with_hidden borrows timeline and retained hidden state simultaneously.
+    let history = [1, 2, 3, 4];
+    let (mut sampler, hidden) = session.sampler_with_hidden(&sampling, 1, &history)?;
+    assert_eq!(hidden, &[0.5, -0.25]);
+    assert_eq!(sampler.pick(&one_hot(16, 9), 5, &[])?, 9);
+
+    // reset_tracking clears cooldown and anchor while preserving draft_position and last_hidden.
+    session.set_breakeven(1.5);
+    assert_eq!(session.adaptive().breakeven_accepted(), 1.5);
+    session.reset_tracking();
+    assert_eq!(session.draft_position(), 4);
+    assert_eq!(session.last_hidden(), &[0.5, -0.25]);
+    Ok(())
+}
+
+#[test]
+fn draft_ingest_skip_and_window_end_cover_ring_windows_and_boundaries() {
+    assert_eq!(draft_ingest_skip(0, 512, 0), 0);
+    assert_eq!(draft_ingest_skip(0, 2048, 10_000), 2048);
+    assert_eq!(draft_ingest_skip(18_432, 2048, 18_888), 456);
+    assert_eq!(draft_ingest_skip(20_480, 520, 18_888), 0);
+
+    // Explicit boundary ahead of chunk_end caps target; past boundary falls back to total_end.
+    assert_eq!(draft_window_end(Some(4096), 2048, 10_000, None), 4096);
+    assert_eq!(draft_window_end(Some(1024), 2048, 10_000, None), 10_000);
+    // Opportunistic granularity snaps to next multiple strictly below total/boundary.
+    assert_eq!(draft_window_end(None, 1024, 10_000, Some(4096)), 4096);
+    assert_eq!(draft_window_end(None, 5120, 10_000, Some(4096)), 8192);
+    assert_eq!(draft_window_end(None, 9000, 10_000, Some(4096)), 10_000);
 }

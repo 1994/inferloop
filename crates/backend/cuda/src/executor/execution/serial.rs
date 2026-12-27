@@ -1,16 +1,17 @@
 //! Serial single-sequence execution and wide prompt-worker handoff.
 use super::super::drafter::DraftModelEngine;
 use super::super::profiling::{self, ExecutionPhase};
-use super::super::{CudaExecutor, ModelOutput, Sequence, Worker, is_compact_readout, prefix};
-use super::slot::{pages_exhausted, reach};
+use super::super::prompt_cut::PassedBoundary;
+use super::super::{CudaExecutor, ModelOutput, Sequence, Worker, prefix};
+use super::slot::pages_exhausted;
 use super::snapshot::{
     DraftRingExport, PendingSnapshot, cacheable_prefix, capture_slot_snapshot,
     export_draft_ring_timed, reusable_prefix, should_skip_intermediate_snapshot_for,
 };
-use super::speculation::draft_window_end;
 use crate::constants::PREFILL_LANES;
 use crate::loading::LoadedModel;
 use infer_core::{Error, Result};
+use infer_executor::{draft_window_end, is_compact_readout, task_token_reach};
 use infer_ir::{ExecutionInput, ExecutionTask, IdleCause, OutputReadout, TaskOutput};
 use infer_spi::media::mrope::ROTARY_AXES;
 use std::mem::swap;
@@ -107,7 +108,8 @@ impl CudaExecutor {
             ));
         }
         if let (Some(slot), Some(pool)) = (state.home, self.slots.as_mut()) {
-            let (tokens, device) = (reach(task, 1, state.record.capacity), self.loaded.device());
+            let tokens = task_token_reach(task, 1, state.record.capacity);
+            let device = self.loaded.device();
             // The home program reads the slot's checkpoint in place, so pooled verification's
             // committed records fold into it first.
             pool.settle(slot, device)?;
@@ -146,57 +148,68 @@ impl CudaExecutor {
             || passed
                 .as_ref()
                 .is_some_and(|passed| task.publish_prefix == Some(passed.covered));
-        let snapshot = if skip_snapshot {
-            None
-        } else {
-            match (reusable_prefix(state, task, inside), state.home) {
-                (Some(covered), Some(slot)) => capture_slot_snapshot(
-                    &self.loaded,
-                    self.slots.as_mut(),
-                    &self.drafter,
-                    state,
-                    (slot, covered),
-                    passed.filter(|passed| passed.covered == covered),
-                )?,
-                (Some(covered), None) => {
-                    match export_draft_ring_timed(
-                        self.loaded.device(),
-                        self.drafter.model_ref(),
-                        state,
-                        covered,
-                    ) {
-                        DraftRingExport::Skip => None,
-                        export => {
-                            let ring = match export {
-                                DraftRingExport::Captured(ring) => Some(ring),
-                                DraftRingExport::None | DraftRingExport::Skip => None,
-                            };
-                            let fut = cacheable_prefix(
-                                self.loaded.device(),
-                                &self.loaded,
-                                state,
-                                covered,
-                                ring,
-                            );
-                            profiling::idle_cause_async(IdleCause::Transfer, fut).await
-                        }
-                    }
-                }
-                (None, _) => None,
-            }
-        };
-        if let Some(snapshot) = snapshot {
-            snapshots.push(PendingSnapshot {
-                snapshot,
-                coalesce_pin: task.publish_prefix.is_some(),
-                session: state.record.session,
-            });
+        if !skip_snapshot
+            && let Some(snapshot) = self.capture_serial_snapshot(task, inside, passed).await?
+        {
+            snapshots.push(snapshot);
         }
         outputs[index] = Some(TaskOutput {
             request: task.request,
             output,
         });
         Ok(())
+    }
+
+    async fn capture_serial_snapshot(
+        &mut self,
+        task: &ExecutionTask,
+        inside: bool,
+        passed: Option<PassedBoundary>,
+    ) -> Result<Option<PendingSnapshot>> {
+        let state = self
+            .states
+            .get_mut(&task.state)
+            .ok_or_else(|| Error::invariant("validated CUDA state"))?;
+        let snapshot = match (reusable_prefix(state, task, inside), state.home) {
+            (Some(covered), Some(slot)) => capture_slot_snapshot(
+                &self.loaded,
+                self.slots.as_mut(),
+                &self.drafter,
+                state,
+                (slot, covered),
+                passed.filter(|passed| passed.covered == covered),
+            )?,
+            (Some(covered), None) => {
+                match export_draft_ring_timed(
+                    self.loaded.device(),
+                    self.drafter.model_ref(),
+                    state,
+                    covered,
+                ) {
+                    DraftRingExport::Skip => None,
+                    export => {
+                        let ring = match export {
+                            DraftRingExport::Captured(ring) => Some(ring),
+                            DraftRingExport::None | DraftRingExport::Skip => None,
+                        };
+                        let fut = cacheable_prefix(
+                            self.loaded.device(),
+                            &self.loaded,
+                            state,
+                            covered,
+                            ring,
+                        );
+                        profiling::idle_cause_async(IdleCause::Transfer, fut).await
+                    }
+                }
+            }
+            (None, _) => None,
+        };
+        Ok(snapshot.map(|snapshot| PendingSnapshot {
+            snapshot,
+            coalesce_pin: task.publish_prefix.is_some(),
+            session: state.record.session,
+        }))
     }
 }
 

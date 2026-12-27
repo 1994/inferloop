@@ -69,8 +69,8 @@ pub(super) fn select_shell(
         .filter(|(_, shell)| {
             !shell.poisoned
                 && (shell.readout == readout
-                    || (super::is_compact_readout(shell.readout)
-                        && super::is_compact_readout(readout)))
+                    || (infer_executor::is_compact_readout(shell.readout)
+                        && infer_executor::is_compact_readout(readout)))
                 && shell.capacity >= capacity
                 && shell.budget < limit
         })
