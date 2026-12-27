@@ -4,17 +4,17 @@
 //! what does not differ: which nodes a graph leaves out, which an earlier launch already
 //! covered, which activations no launch has written, and where a profile marks its boundaries.
 use super::arena::ActivationArena;
+use super::capture::{Capture, CaptureMode, RunState, quant_blocks_fused_run};
 use super::nvfp4_gemm::mlp_plan::MlpPlan;
-use super::nvfp4_gemm::{self, QuantPairPlan};
+use super::nvfp4_gemm::{self, QuantPairPlan, QuantPairRole};
 use super::prefill_projection::record_fused_norm;
-use super::profile::GraphProfile;
+use super::profile::{GraphProfile, SlotProfile};
 use super::weights::ProgramWeights;
 use crate::device::{CudaDevice, device_error as error};
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::Recording;
 use infer_ir::{DataflowGraph, FusedRun, TensorNode};
 use std::collections::{BTreeMap, BTreeSet};
-
 /// How a [`GraphWalk`] prepares fused gated-MLP launches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MlpMerging {
@@ -61,7 +61,7 @@ pub(super) fn clear_mlp_if(
 pub(super) struct GraphWalk<'a> {
     graph: &'a DataflowGraph,
     pub mlp: MlpPlan,
-    quant: QuantPairPlan,
+    quant: Option<QuantPairPlan>,
     omitted: BTreeSet<usize>,
     /// Outputs of covered nodes whose kernel leaves only their codes, or nothing.
     unwritten: BTreeSet<TensorId>,
@@ -109,7 +109,7 @@ impl<'a> GraphWalk<'a> {
         let nodes = graph.nodes.iter().enumerate();
         Ok(Self {
             graph,
-            quant: QuantPairPlan::new(graph, weights),
+            quant: Some(QuantPairPlan::new(graph, weights)),
             omitted: nodes
                 .filter(|&(index, node)| omit(index, node))
                 .map(|(index, _)| index)
@@ -148,7 +148,7 @@ impl<'a> GraphWalk<'a> {
                 nvfp4.clear_quant_reuse();
                 continue;
             }
-            nvfp4.enter_quant_node(index, self.quant.role(index));
+            nvfp4.enter_quant_node(index, self.quant_role(index));
             self.mark(scope, index)?;
             return Ok(Some((index, node)));
         }
@@ -163,9 +163,14 @@ impl<'a> GraphWalk<'a> {
         self.omitted.contains(&index)
     }
 
+    /// Quantized-activation CSE role of node `index`, when this walk plans quantization reuse.
+    pub(super) fn quant_role(&self, index: usize) -> Option<QuantPairRole> {
+        self.quant.as_ref().and_then(|plan| plan.role(index))
+    }
+
     /// Whether node `index` produces or consumes a shared quantized activation.
     pub(super) fn quantizes(&self, index: usize) -> bool {
-        self.quant.role(index).is_some()
+        self.quant_role(index).is_some()
     }
 
     /// Whether every input of the fused run that opens at `index` has been written.
@@ -214,7 +219,94 @@ impl<'a> GraphWalk<'a> {
     }
 }
 
+/// Whether a [`GraphWalk`] plans capture-local quantized-activation reuse across adjacent
+/// projections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum QuantReuse {
+    Enabled,
+    Disabled,
+}
+
+impl<'a> GraphWalk<'a> {
+    /// Walk `graph` without MLP merging, optionally planning quantized-activation reuse and
+    /// leaving out the nodes `omit` names.
+    pub(super) fn unmerged(
+        graph: &'a DataflowGraph,
+        weights: &ProgramWeights,
+        quant_reuse: QuantReuse,
+        profile: Option<&'a mut GraphProfile>,
+        omit: impl Fn(usize, &TensorNode) -> bool,
+    ) -> Self {
+        let nodes = graph.nodes.iter().enumerate();
+        Self {
+            graph,
+            mlp: empty_mlp(graph),
+            quant: (quant_reuse == QuantReuse::Enabled).then(|| QuantPairPlan::new(graph, weights)),
+            omitted: nodes
+                .filter(|&(index, node)| omit(index, node))
+                .map(|(index, _)| index)
+                .collect(),
+            unwritten: BTreeSet::new(),
+            profile,
+            next: 0,
+        }
+    }
+}
+
 /// Whether `node` writes the graph's logits.
 pub(super) fn writes_logits(graph: &DataflowGraph, node: &TensorNode) -> bool {
     node.outputs.iter().any(|id| Some(*id) == graph.logits)
+}
+
+impl Capture<'_> {
+    /// Record every node of a program graph through [`GraphWalk`], optionally skipping the
+    /// logits-producing node (a prefill graph leaves the logits readout to its `_last` twin).
+    pub(super) fn record_program(
+        &mut self,
+        graph: &DataflowGraph,
+        skip_logits: bool,
+        profile: Option<&mut SlotProfile>,
+    ) -> Result<()> {
+        let quant_reuse = if self.mode == CaptureMode::Flat {
+            QuantReuse::Enabled
+        } else {
+            QuantReuse::Disabled
+        };
+        let mut walk = GraphWalk::unmerged(
+            graph,
+            self.weights,
+            quant_reuse,
+            profile.map(SlotProfile::graph),
+            |_, node| skip_logits && writes_logits(graph, node),
+        );
+        self.nvfp4.begin_quant_capture();
+        let mode = self.mode;
+        let lanes = self.arena.lanes();
+        let mut record = || {
+            while let Some((index, node)) = walk.next(self.scope, self.nvfp4)? {
+                let blocks_run = |member| {
+                    quant_blocks_fused_run(
+                        mode,
+                        lanes,
+                        walk.quant_role(member).map(QuantPairRole::kind),
+                    )
+                };
+                let grouped = if !blocks_run(index) && !blocks_run(index + 1) {
+                    self.record_fused_run(graph, index, RunState::Owned)?
+                } else {
+                    0
+                };
+                if grouped == 0 {
+                    self.record(node)?;
+                } else {
+                    self.nvfp4.clear_quant_reuse();
+                    walk.cover_through(self.scope, index + grouped - 1)?;
+                }
+            }
+            Ok(())
+        };
+        let result = record();
+        self.nvfp4.end_quant_capture();
+        result
+    }
 }

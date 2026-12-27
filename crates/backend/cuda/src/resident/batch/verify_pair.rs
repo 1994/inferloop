@@ -17,6 +17,7 @@ use crate::resident::prompt_scratch::Partials;
 use crate::resident::readout::activations::{readout_graph, take_readout, take_result};
 use crate::resident::readout::token_readout;
 use crate::resident::recurrent_prefill;
+use crate::resident::walk::{GraphWalk, QuantReuse, writes_logits};
 use crate::resident::{ActivationArena, ProgramWeights};
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
@@ -378,13 +379,18 @@ impl BatchBuilder<'_> {
     ) -> Result<Graph> {
         let width = lanes.len();
         let device = self.device;
+        let graph = self.graph;
+        let mut walk = GraphWalk::unmerged(
+            graph,
+            self.weights,
+            QuantReuse::Disabled,
+            None,
+            |_, node| prefill == Some(false) && writes_logits(graph, node),
+        );
         self.nvfp4.end_quant_capture();
         let result = device.tile().capture(|scope| {
-            for node in &self.graph.nodes {
-                let logits = node.outputs.iter().any(|id| Some(*id) == self.graph.logits);
-                if logits && prefill == Some(false) {
-                    continue;
-                }
+            while let Some((_, node)) = walk.next(scope, self.nvfp4)? {
+                let logits = writes_logits(graph, node);
                 if let Some(arena) = shared.as_deref_mut()
                     && self.record_shared(scope, node, arena, &lanes[0].metadata)?
                 {

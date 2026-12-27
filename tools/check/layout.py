@@ -92,13 +92,25 @@ DFLASH2_REACH = re.compile(
 DFLASH2_ENTRY = {"loading/draft.rs", "executor/drafter.rs"}
 DFLASH2_IMPORTERS = set()
 # A new fusion is declared once in the shared IR (`FusedRun`) or the compiler (`FusionRule`) and the
-# backend only records it; hand-written structural matching in CUDA capture does not grow. Each
-# dispatcher tries only the listed hand-written matchers (recorders that ask `FusedRun::at` for a
-# declared pattern are free), and entries leave as #501 item 1 migrates them.
+# backend only records it; hand-written structural matching in CUDA capture does not grow. One
+# ordered dispatcher tries every fused run (recorders that ask `FusedRun::at` for a declared
+# pattern are free), and no other resident function may call those recorders directly.
 FUSION_DISPATCHERS = {
-    "resident/capture.rs:record_run": {},
-    "resident/slot_batch/verify.rs:record_verify_fused_run": {},
+    "resident/capture.rs:record_fused_run": {},
 }
+FUSED_RUN_RECORDERS = frozenset(
+    {
+        "record_hc_up_gate",
+        "record_dense_group",
+        "record_normed_mix",
+        "record_normed_group",
+        "record_moe_fused_run",
+        "record_hc_fused_run",
+        "record_flat",
+        "record_product_run",
+        "record_attention_input_batch",
+    }
+)
 # A dispatcher call that tries a matcher.
 FUSION_CALL = re.compile(r"\b((?:try_)?record_\w+|match_\w+)\s*\(")
 # Hand-written graph matchers anywhere in the resident capture: a matcher-named function that reads
@@ -108,7 +120,7 @@ FUSION_MATCHER_NAME = re.compile(r"(?:try_)?record_\w+|match_\w+")
 FUSION_MATCHER_INPUT = re.compile(
     r"\w+:\s*&(?:'\w+\s+)?(?:DataflowGraph|\[TensorNode\])|\(\s*usize,\s*&\[TensorNode\]\)"
 )
-FUSION_DRIVERS = {"resident/capture.rs:record_program", *FUSION_DISPATCHERS}
+FUSION_DRIVERS = {"resident/walk.rs:record_program", *FUSION_DISPATCHERS}
 FUSION_MATCHER_FUNCTIONS = {
     "resident/prefill_projection/norm.rs:match_norm_consumer",
 }
@@ -129,10 +141,9 @@ RUST_STRUCT = re.compile(
     r"^([ \t]*)((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?struct (\w+)[^{};]*\{\n(.*?)\n\1\}",
     re.DOTALL | re.MULTILINE,
 )
-# Captures that still track covered, omitted and quantized nodes themselves: the single-lane
-# program. Only lower this.
+# Every capture walks the graph through `GraphWalk`; no other production module may build its
+# own `QuantPairPlan`.
 GRAPH_WALK = "resident/walk.rs"
-OWN_WALKS = 1
 # `Capture {` construction goes through `BatchBuilder`'s two constructors in `resident/batch/mod.rs`
 # (whole-batch and per-lane); remaining hand-written literals live only in `ragged_program.rs` (1)
 # and `self_draft/graph.rs` (2). Only lower these counts.
@@ -770,21 +781,20 @@ def check_node_views(root=ROOT, views=None):
         print(f"CUDA node views: {count} matches of {operator} outside {view}")
 
 
-def check_graph_walks(root=ROOT, baseline=OWN_WALKS):
-    """A capture visits the graph through `GraphWalk` instead of keeping its own bookkeeping."""
+def check_graph_walks(root=ROOT):
+    """Every capture visits the graph through `GraphWalk`; no other module walks it itself."""
     host = root / CUDA_HOST
-    count = sum(
-        strip_rust_non_code(path.read_text()).count("QuantPairPlan::new(")
+    found = sorted(
+        path.relative_to(host).as_posix()
         for path in production_sources(host)
         if path.relative_to(host).as_posix() != GRAPH_WALK
+        and "QuantPairPlan::new(" in strip_rust_non_code(path.read_text())
     )
     require(
-        count <= baseline,
-        f"{CUDA_HOST}: {count} captures walk the graph themselves, above the baseline {baseline}; "
-        f"use {GRAPH_WALK}",
+        not found,
+        f"{CUDA_HOST}: {found} walk the graph themselves; use {GRAPH_WALK}",
     )
-    require(count == baseline, f"{CUDA_HOST}: own walks fell to {count}; lower OWN_WALKS")
-    print(f"CUDA graph walks: {count} captures outside {GRAPH_WALK}")
+    print(f"CUDA graph walks: every capture walks through {GRAPH_WALK}")
 
 
 def check_capture_literals(
@@ -999,6 +1009,15 @@ def check_fusion_matchers(root=ROOT, dispatchers=None, functions=None):
         require(dispatcher in defined, f"{CUDA_HOST}: fusion dispatcher {dispatcher} is gone")
         tried = set(FUSION_CALL.findall(defined[dispatcher][1])) - declared
         checks.append((f"{dispatcher} matchers", tried, set(allowed)))
+    for key, (_, body) in defined.items():
+        if key in dispatchers:
+            continue
+        direct = sorted(set(FUSION_CALL.findall(body)) & FUSED_RUN_RECORDERS)
+        require(
+            not direct,
+            f"{CUDA_HOST}: {key} calls fused-run recorder(s) {direct} directly; "
+            f"route through {', '.join(sorted(dispatchers))}",
+        )
     handwritten = {
         key
         for key, (signature, body) in defined.items()

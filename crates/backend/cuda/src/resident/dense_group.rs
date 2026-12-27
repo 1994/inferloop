@@ -35,15 +35,13 @@ impl Capture<'_> {
     }
 
     /// Whether this capture records shared-input BF16 multi-row runs (`2..=MAX_DENSE_SEGMENT_ROWS`).
+    /// Mode eligibility is gated by `capture::FUSED_RUN_ORDER`.
     fn multi_row_runs_enabled(&self) -> bool {
         #[cfg(test)]
         if small_gemm::precise_dense_enabled() {
             return false;
         }
-        matches!(
-            self.mode,
-            CaptureMode::Flat | CaptureMode::Pooled | CaptureMode::Verification { .. }
-        ) && (2..=MAX_DENSE_SEGMENT_ROWS).contains(&self.arena.lanes())
+        (2..=MAX_DENSE_SEGMENT_ROWS).contains(&self.arena.lanes())
     }
 
     /// Filter the declared dense-group members by their weights and output geometry, stopping

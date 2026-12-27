@@ -285,7 +285,7 @@ class ClosureTests(unittest.TestCase):
             check_dependency_closure(root, {"infer-ir -> infer-state"})
 
 
-DISPATCH = "resident/capture.rs:record_run"
+DISPATCH = "resident/capture.rs:record_fused_run"
 
 
 class BackflowRatchetTests(unittest.TestCase):
@@ -401,15 +401,14 @@ class BackflowRatchetTests(unittest.TestCase):
             with self.subTest(baseline), self.assertRaisesRegex(SystemExit, message):
                 check_node_views(root, {"Linear": (view, baseline)})
 
-    def test_captures_walking_the_graph_themselves_may_only_shrink(self):
+    def test_captures_walking_the_graph_themselves_are_rejected(self):
         plan = "let plan = QuantPairPlan::new(graph, weights);\n// QuantPairPlan::new(\n"
+        check_graph_walks(self.tree({f"{CUDA_HOST}/resident/walk.rs": plan}))
         root = self.tree(
             {f"{CUDA_HOST}/resident/walk.rs": plan, f"{CUDA_HOST}/resident/capture.rs": plan}
         )
-        check_graph_walks(root, baseline=1)
-        for baseline, message in ((0, "use resident/walk.rs"), (2, "lower OWN_WALKS")):
-            with self.subTest(baseline), self.assertRaisesRegex(SystemExit, message):
-                check_graph_walks(root, baseline=baseline)
+        with self.assertRaisesRegex(SystemExit, "use resident/walk.rs"):
+            check_graph_walks(root)
 
     def test_capture_literals_stay_in_constructors_and_may_only_shrink(self):
         home = (
@@ -500,7 +499,7 @@ class BackflowRatchetTests(unittest.TestCase):
 
     def test_a_dispatcher_may_not_try_a_new_matcher(self):
         capture = (
-            "fn record_run(&self, graph: &DataflowGraph, index: usize, stateful: bool)\n"
+            "fn record_fused_run(&self, graph: &DataflowGraph, index: usize, state: RunState)\n"
             "    -> Result<usize> {\n"
             "    // record_mentioned(graph) in a comment is not a call\n"
             "    let a = self.record_known(graph, index)?;\n"
@@ -527,7 +526,7 @@ class BackflowRatchetTests(unittest.TestCase):
         )
         root = self.tree(
             {
-                f"{CUDA_HOST}/resident/capture.rs": "fn record_run() {}\n",
+                f"{CUDA_HOST}/resident/capture.rs": "fn record_fused_run() {}\n",
                 f"{CUDA_HOST}/resident/fresh.rs": matcher,
                 f"{CUDA_HOST}/resident/tests/mod.rs": matcher.replace("fresh", "test_only"),
             }
@@ -541,7 +540,7 @@ class BackflowRatchetTests(unittest.TestCase):
 
     def test_a_recorder_of_a_declared_fused_run_pattern_is_allowed(self):
         capture = (
-            "fn record_run(&self, graph: &DataflowGraph, index: usize, stateful: bool)\n"
+            "fn record_fused_run(&self, graph: &DataflowGraph, index: usize, state: RunState)\n"
             "    -> Result<usize> {\n"
             "    self.record_declared(graph, index)\n"
             "}\n"
@@ -555,7 +554,7 @@ class BackflowRatchetTests(unittest.TestCase):
 
     def test_mentioning_fused_run_in_a_comment_does_not_exempt_a_matcher(self):
         capture = (
-            "fn record_run(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {\n"
+            "fn record_fused_run(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {\n"
             "    self.record_sneaky(graph, index)\n"
             "}\n"
             "fn record_sneaky(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {\n"
@@ -566,6 +565,38 @@ class BackflowRatchetTests(unittest.TestCase):
         root = self.tree({f"{CUDA_HOST}/resident/capture.rs": capture})
         with self.assertRaisesRegex(SystemExit, "record_sneaky"):
             check_fusion_matchers(root, {DISPATCH: set()}, set())
+
+    def test_fused_run_recorders_only_called_through_single_dispatcher(self):
+        capture = (
+            "fn record_fused_run(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {\n"
+            "    self.record_dense_group(graph, index)\n"
+            "}\n"
+            "fn record_dense_group(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {\n"
+            "    let _ = FusedRun::at(graph, index);\n"
+            "    Ok(0)\n"
+            "}\n"
+        )
+        bypass = (
+            "fn other(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {\n"
+            "    self.record_dense_group(graph, index)\n"
+            "}\n"
+        )
+        check_fusion_matchers(
+            self.tree({f"{CUDA_HOST}/resident/capture.rs": capture}), {DISPATCH: set()}, set()
+        )
+        with self.assertRaisesRegex(
+            SystemExit, "route through resident/capture.rs:record_fused_run"
+        ):
+            check_fusion_matchers(
+                self.tree(
+                    {
+                        f"{CUDA_HOST}/resident/capture.rs": capture,
+                        f"{CUDA_HOST}/resident/slot_batch/verify.rs": bypass,
+                    }
+                ),
+                {DISPATCH: set()},
+                set(),
+            )
 
 
 if __name__ == "__main__":

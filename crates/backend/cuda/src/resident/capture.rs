@@ -12,8 +12,7 @@ use super::attention_decode;
 use super::narrow_kv;
 use super::norm_lowering::layout;
 use super::norm_rope;
-use super::nvfp4_gemm;
-use super::profile;
+use super::nvfp4_gemm::{self, QuantKind};
 use super::projection_lowering::Lowering;
 use super::projection_lowering::Mode;
 use super::projection_lowering::lower;
@@ -66,6 +65,144 @@ pub(super) enum CaptureMode {
     /// Prefill width 32, one lane at a time: slots stay `[32, size]`, kernels
     /// with per-lane metadata or ordered state read and write single rows.
     Row(usize),
+}
+
+/// Whether a fused-run capture owns the sequential states its nodes advance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RunState {
+    /// This capture owns the sequence's states (single-lane program capture).
+    Owned,
+    /// States are managed outside this whole-batch capture (slot, verify, or prompt capture).
+    External,
+}
+
+/// Capture mode categories declared on each [`FUSED_RUN_ORDER`] entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FusedRunMode {
+    Flat,
+    Pooled,
+    Batched,
+    Verification,
+}
+
+impl FusedRunMode {
+    const fn of(mode: CaptureMode) -> Option<Self> {
+        match mode {
+            CaptureMode::Flat => Some(Self::Flat),
+            CaptureMode::Pooled => Some(Self::Pooled),
+            CaptureMode::Batched => Some(Self::Batched),
+            CaptureMode::Verification { .. } => Some(Self::Verification),
+            CaptureMode::Prefill | CaptureMode::PrefillRotary | CaptureMode::Row(_) => None,
+        }
+    }
+}
+
+/// One fused-run kernel family in [`FUSED_RUN_ORDER`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FusedRunKind {
+    StreamGateProjection,
+    DenseGroup,
+    NormedMix,
+    NormedGroup,
+    MoeFusedRun,
+    StreamResidualFusedRun,
+    NormRopeFlat,
+    ProductRun,
+    AttentionInputBatch,
+}
+
+/// One entry of [`FUSED_RUN_ORDER`], pairing a fused-run family with the modes that try it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FusedRunEntry {
+    pub(super) kind: FusedRunKind,
+    pub(super) modes: &'static [FusedRunMode],
+}
+
+impl FusedRunEntry {
+    /// Whether this fused run may record under `mode`.
+    pub(super) fn supports(self, mode: CaptureMode) -> bool {
+        FusedRunMode::of(mode).is_some_and(|tag| self.modes.contains(&tag))
+    }
+}
+
+/// Modes that accept the row-independent stateless and routed-expert fused runs.
+const ROW_INDEPENDENT_RUN_MODES: &[FusedRunMode] = &[
+    FusedRunMode::Flat,
+    FusedRunMode::Pooled,
+    FusedRunMode::Batched,
+    FusedRunMode::Verification,
+];
+
+/// Modes that accept shared-input dense projection groups and stream-gate projections.
+const DENSE_GROUP_RUN_MODES: &[FusedRunMode] = &[
+    FusedRunMode::Flat,
+    FusedRunMode::Pooled,
+    FusedRunMode::Verification,
+];
+
+/// Single ordered fused-run table shared by flat, pooled, verification, and prompt captures.
+///
+/// Order is significant:
+/// - `StreamGateProjection` precedes `DenseGroup` so a stream-gate projection claims its
+///   leading `Linear` before a standalone dense group does.
+/// - `NormedMix` precedes `NormedGroup` so a depth mix keeps its norm before projections
+///   after it.
+pub(super) const FUSED_RUN_ORDER: &[FusedRunEntry] = &[
+    FusedRunEntry {
+        kind: FusedRunKind::StreamGateProjection,
+        modes: DENSE_GROUP_RUN_MODES,
+    },
+    FusedRunEntry {
+        kind: FusedRunKind::DenseGroup,
+        modes: DENSE_GROUP_RUN_MODES,
+    },
+    FusedRunEntry {
+        kind: FusedRunKind::NormedMix,
+        modes: &[FusedRunMode::Flat, FusedRunMode::Pooled],
+    },
+    FusedRunEntry {
+        kind: FusedRunKind::NormedGroup,
+        modes: &[FusedRunMode::Flat],
+    },
+    FusedRunEntry {
+        kind: FusedRunKind::MoeFusedRun,
+        modes: ROW_INDEPENDENT_RUN_MODES,
+    },
+    FusedRunEntry {
+        kind: FusedRunKind::StreamResidualFusedRun,
+        modes: ROW_INDEPENDENT_RUN_MODES,
+    },
+    FusedRunEntry {
+        kind: FusedRunKind::NormRopeFlat,
+        modes: &[FusedRunMode::Flat],
+    },
+    FusedRunEntry {
+        kind: FusedRunKind::ProductRun,
+        modes: ROW_INDEPENDENT_RUN_MODES,
+    },
+    FusedRunEntry {
+        kind: FusedRunKind::AttentionInputBatch,
+        modes: &[FusedRunMode::Flat],
+    },
+];
+
+/// Whether a quantized-activation CSE role of `kind` takes priority over a fused run on
+/// [`Capture::record_program`].
+///
+/// Single-row flat decode only defers to FP4 quantized pairs so dense BF16/FP8 grouped GEMVs
+/// still fire; multi-row flat widths defer to all quantized pairs where shared activation
+/// quantization applies.
+pub(super) const fn quant_blocks_fused_run(
+    mode: CaptureMode,
+    lanes: usize,
+    kind: Option<QuantKind>,
+) -> bool {
+    let single_flat = matches!(mode, CaptureMode::Flat) && lanes == 1;
+    match kind {
+        None => false,
+        Some(QuantKind::Fp4(_)) => true,
+        Some(_) => !single_flat,
+    }
 }
 
 pub(super) struct Capture<'a> {
@@ -274,134 +411,47 @@ impl Capture<'_> {
         Ok(())
     }
 
-    /// Record every node of a program graph, optionally skipping the logits-producing
-    /// node (a prefill graph leaves the logits readout to its `_last` twin).
-    pub(super) fn record_program(
-        &mut self,
-        graph: &DataflowGraph,
-        skip_logits: bool,
-        mut profile: Option<&mut profile::SlotProfile>,
-    ) -> Result<()> {
-        let quant_plan = (self.mode == CaptureMode::Flat)
-            .then(|| nvfp4_gemm::QuantPairPlan::new(graph, self.weights));
-        self.nvfp4.begin_quant_capture();
-        let flat = self.mode == CaptureMode::Flat;
-        let role = |index| {
-            flat.then(|| quant_plan.as_ref().and_then(|plan| plan.role(index)))
-                .flatten()
-        };
-        let mut record = || {
-            let mut index = 0;
-            while let Some(node) = graph.nodes.get(index) {
-                if skip_logits && node.outputs.iter().any(|id| Some(*id) == graph.logits) {
-                    self.nvfp4.enter_quant_node(index, None);
-                    index += 1;
-                    continue;
-                }
-                self.nvfp4.enter_quant_node(index, role(index));
-                if let Some(active_profile) = profile.as_deref_mut() {
-                    active_profile.graph().boundary(self.scope, index, node)?;
-                }
-                // Fused runs (dense BF16 or FP8 projections, or a normed depth mix) only defer to
-                // activation-quantized CSE pairs for FP4 on single-row flat decode, or for all
-                // quantized pairs at multi-row widths where shared activation quantization applies.
-                let single_flat = self.mode == CaptureMode::Flat && self.arena.lanes() == 1;
-                let blocks_run = |entry: Option<nvfp4_gemm::QuantPairRole>| match entry {
-                    None => false,
-                    Some(entry) if single_flat => {
-                        matches!(entry.kind(), nvfp4_gemm::QuantKind::Fp4(_))
-                    }
-                    Some(_) => true,
-                };
-                let grouped = if !blocks_run(role(index)) && !blocks_run(role(index + 1)) {
-                    self.record_run(graph, index, true)?
-                } else {
-                    0
-                };
-                if grouped == 0 {
-                    self.record(node)?;
-                    index += 1;
-                } else {
-                    self.nvfp4.clear_quant_reuse();
-                    for member in index + 1..index + grouped {
-                        self.nvfp4.enter_quant_node(member, None);
-                    }
-                    index += grouped;
-                }
-            }
-            if let Some(active_profile) = profile.as_deref_mut() {
-                active_profile.graph().finish(self.scope)?;
-            }
-            Ok(())
-        };
-        let result = record();
-        self.nvfp4.end_quant_capture();
-        result
-    }
-
-    /// Record the fused run that opens at `index` and return how many nodes it covered; zero
-    /// when none opens there. `stateful` says this capture owns the states its nodes advance.
-    pub(super) fn record_run(
+    /// Record the first fused run in [`FUSED_RUN_ORDER`] eligible for `self.mode` that opens at
+    /// `index`, returning how many nodes it covered (zero when none matches).
+    pub(super) fn record_fused_run(
         &self,
         graph: &DataflowGraph,
         index: usize,
-        stateful: bool,
+        state: RunState,
     ) -> Result<usize> {
-        let up_gate = self.record_hc_up_gate(graph, index)?;
-        if up_gate > 0 {
-            return Ok(up_gate);
-        }
-        let grouped = self.record_dense_group(graph, index)?;
-        if grouped > 0 {
-            return Ok(grouped);
-        }
-        // A depth mix keeps its norm before the norm can join the projections after it.
-        let mixed = self.record_normed_mix(graph, index)?;
-        if mixed > 0 {
-            return Ok(mixed);
-        }
-        let normed = self.record_normed_group(graph, index)?;
-        if normed > 0 {
-            return Ok(normed);
-        }
-        let moe = self.record_moe_fused_run(graph, index)?;
-        if moe > 0 {
-            return Ok(moe);
-        }
-        let hc = self.record_hc_fused_run(graph, index)?;
-        if hc > 0 {
-            return Ok(hc);
-        }
-        if self.mode == CaptureMode::Flat && self.arena.lanes() == 1 {
-            let fused = norm_rope::record_flat(
-                self.scope,
-                (index, graph),
-                self.arena,
-                self.weights,
-                self.metadata,
-            )?;
-            if fused > 0 {
-                return Ok(fused);
+        for &entry in FUSED_RUN_ORDER {
+            if !entry.supports(self.mode) {
+                continue;
+            }
+            let covered = match entry.kind {
+                FusedRunKind::StreamGateProjection => self.record_hc_up_gate(graph, index)?,
+                FusedRunKind::DenseGroup => self.record_dense_group(graph, index)?,
+                FusedRunKind::NormedMix => self.record_normed_mix(graph, index)?,
+                FusedRunKind::NormedGroup => self.record_normed_group(graph, index)?,
+                FusedRunKind::MoeFusedRun => self.record_moe_fused_run(graph, index)?,
+                FusedRunKind::StreamResidualFusedRun => self.record_hc_fused_run(graph, index)?,
+                FusedRunKind::NormRopeFlat if self.arena.lanes() == 1 => norm_rope::record_flat(
+                    self.scope,
+                    (index, graph),
+                    self.arena,
+                    self.weights,
+                    self.metadata,
+                )?,
+                FusedRunKind::NormRopeFlat => 0,
+                FusedRunKind::ProductRun => self.record_product_run(graph, index)?,
+                FusedRunKind::AttentionInputBatch => {
+                    self.record_attention_input_batch(graph, index, state == RunState::Owned)?
+                }
+            };
+            if covered > 0 {
+                return Ok(covered);
             }
         }
-        let product = self.record_product_run(graph, index)?;
-        if product > 0 {
-            return Ok(product);
-        }
-        self.record_attention_input_batch(graph, index, stateful)
+        Ok(0)
     }
 
     /// Record a `SwiGLU` [`GatedProduct`] run as one `mlp.product` launch.
-    pub(super) fn record_product_run(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
-        if !matches!(
-            self.mode,
-            CaptureMode::Flat
-                | CaptureMode::Pooled
-                | CaptureMode::Batched
-                | CaptureMode::Verification { .. }
-        ) {
-            return Ok(0);
-        }
+    fn record_product_run(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
         let Some(FusedRun::GatedProduct(GatedProduct {
             activation: GateActivation::Silu,
             gate,
@@ -1125,3 +1175,6 @@ impl FusionWorkspace {
         Ok(fusion)
     }
 }
+
+#[cfg(test)]
+mod tests;

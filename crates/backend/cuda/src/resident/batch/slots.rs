@@ -6,7 +6,7 @@ use crate::constants::{MAX_POOL_SLOTS, METADATA_FIELDS};
 use crate::device::{CudaDevice, PinnedUpload, Readbacks, device_error as error};
 use crate::kernel_source::runtime::{Allocation, Graph};
 use crate::resident::batch_projection;
-use crate::resident::capture::CaptureMode;
+use crate::resident::capture::{CaptureMode, RunState};
 use crate::resident::dispatch::{Dispatch32, dispatch32};
 use crate::resident::fusion_batch;
 use crate::resident::narrow_kv::NarrowCaches;
@@ -191,7 +191,7 @@ impl BatchBuilder<'_> {
             CaptureMode::Pooled
         };
         self.batch_capture(scope, arena, metadata, &mut None, mode)?
-            .record_run(graph, index, false)
+            .record_fused_run(graph, index, RunState::External)
     }
 
     fn emit_slot_dispatch(

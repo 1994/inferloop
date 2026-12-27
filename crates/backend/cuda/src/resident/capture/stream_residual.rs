@@ -27,24 +27,14 @@ impl Capture<'_> {
 
     /// Try recording a fused `[Linear(lo, up_weight), StreamGateMean(xn, gate)]` run opening at
     /// `index` before standalone `record_dense_group` claims the projection alone.
-    pub(in crate::resident) fn record_hc_up_gate(
-        &self,
-        graph: &DataflowGraph,
-        index: usize,
-    ) -> Result<usize> {
+    pub(super) fn record_hc_up_gate(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
         #[cfg(test)]
         if small_gemm::precise_dense_enabled() {
             return Ok(0);
         }
         let rows = self.hc_rows();
-        let enabled = match self.mode {
-            CaptureMode::Flat => (1..=MAX_DENSE_SEGMENT_ROWS).contains(&rows),
-            CaptureMode::Pooled | CaptureMode::Verification { .. } => {
-                (2..=MAX_DENSE_SEGMENT_ROWS).contains(&rows)
-            }
-            _ => false,
-        };
-        if !enabled {
+        let min_rows = if self.mode == CaptureMode::Flat { 1 } else { 2 };
+        if !(min_rows..=MAX_DENSE_SEGMENT_ROWS).contains(&rows) {
             return Ok(0);
         }
         let Some(fused @ FusedRun::StreamGateProjection(run)) = FusedRun::at(graph, index) else {
@@ -86,20 +76,7 @@ impl Capture<'_> {
     /// Try recording a fused stream-residual or output-gate run opening at `index`, dispatching
     /// on the declared run: split/pair/single scaled Silu, gated norm, gated product, or gated
     /// add/scatter.
-    pub(in crate::resident) fn record_hc_fused_run(
-        &self,
-        graph: &DataflowGraph,
-        index: usize,
-    ) -> Result<usize> {
-        if !matches!(
-            self.mode,
-            CaptureMode::Flat
-                | CaptureMode::Pooled
-                | CaptureMode::Batched
-                | CaptureMode::Verification { .. }
-        ) {
-            return Ok(0);
-        }
+    pub(super) fn record_hc_fused_run(&self, graph: &DataflowGraph, index: usize) -> Result<usize> {
         let Some(fused) = FusedRun::at(graph, index) else {
             return Ok(0);
         };
