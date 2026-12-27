@@ -1,19 +1,19 @@
-use infer_core::DeviceId;
-use infer_core::Result;
+use infer_core::{DeviceId, Error, Result};
 use infer_ir::kernel_catalog::{
     ArtifactSet, AttentionConstraints, AttentionGeometry, CellFamily, CellGeometry, CellId,
     CellRequirements, CellScenario, CellSource, CellTarget, CudaCellRequirements, CudaTarget,
-    CudaTargets, DimSet, KernelCatalog, KernelCell, KernelFramework, MetalCellRequirements,
-    MetalTarget, NumericProfile, Phase, Phases, ProjectionGeometry, Rejection, SelectionGroup,
-    TargetDevice,
+    CudaTargets, DimSet, KernelCatalog, KernelCell, KernelFramework, MeasuredEvidence,
+    MetalCellRequirements, MetalTarget, NumericProfile, Phase, Phases, ProjectionGeometry,
+    Rejection, SelectionGroup, TargetDevice,
 };
 use infer_ir::{
     CapabilityRequirements, CompiledOp, ComputeCapability, DType, DeviceBackend,
     DeviceCapabilities, KernelCompatibilityEntry, KernelTierStatus, KvCacheEncoding,
     MetalCapabilities, SpeculationCapability, VendorLib, VendorLibAvailability,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
+use std::slice::from_ref;
 
 const ATTENTION: CellFamily = CellFamily::ATTENTION;
 const AMPERE: ComputeCapability = ComputeCapability::new(8, 0);
@@ -409,12 +409,11 @@ fn a_selection_group_round_trips_and_older_programs_have_none() -> Result<()> {
             window: NonZeroUsize::new(4096),
         }),
     );
-    let encoded =
-        serde_json::to_value(&group).map_err(|e| infer_core::Error::invalid(e.to_string()))?;
+    let encoded = serde_json::to_value(&group).map_err(|e| Error::invalid(e.to_string()))?;
     assert_eq!(encoded["family"], "attention");
     assert_eq!(encoded["phases"], serde_json::json!(["prefill", "decode"]));
     let decoded: SelectionGroup =
-        serde_json::from_value(encoded).map_err(|e| infer_core::Error::invalid(e.to_string()))?;
+        serde_json::from_value(encoded).map_err(|e| Error::invalid(e.to_string()))?;
     assert_eq!(decoded, group);
     let unknown = serde_json::json!({ "family": "matrix_magic", "phases": ["prefill"] });
     assert!(serde_json::from_value::<SelectionGroup>(unknown).is_err());
@@ -425,12 +424,12 @@ fn a_selection_group_round_trips_and_older_programs_have_none() -> Result<()> {
             "shape": [4],
             "layer": null,
             "requirements": serde_json::to_value(CapabilityRequirements::default())
-                .map_err(|e| infer_core::Error::invalid(e.to_string()))?,
+                .map_err(|e| Error::invalid(e.to_string()))?,
         },
         "kernel": 1,
     });
     let op: CompiledOp =
-        serde_json::from_value(older).map_err(|e| infer_core::Error::invalid(e.to_string()))?;
+        serde_json::from_value(older).map_err(|e| Error::invalid(e.to_string()))?;
     assert_eq!(op.selection, None);
     Ok(())
 }
@@ -448,7 +447,7 @@ fn proof_needs_a_runnable_cell_for_every_phase() -> Result<()> {
     let error = catalog
         .prove(&decode, &CellTarget::cuda_architecture(AMPERE))
         .err()
-        .ok_or_else(|| infer_core::Error::invariant("decode was proven without a cell"))?;
+        .ok_or_else(|| Error::invariant("decode was proven without a cell"))?;
     assert!(
         error.message.contains("no attention cell for decode"),
         "{error}"
@@ -559,7 +558,7 @@ fn metal_requirements_and_backend_mismatches_are_checked() -> Result<()> {
         })
     );
     let Some(apple) = from_caps else {
-        return Err(infer_core::Error::invariant("missing metal cell target"));
+        return Err(Error::invariant("missing metal cell target"));
     };
     assert_eq!(
         catalog.resolve(&scenario, &apple)?.cell.id(),
@@ -719,6 +718,106 @@ fn dim_set_bounds_and_projection_geometry_filter_cells_and_classify_provenance()
     assert_eq!(
         catalog.classify(&GENERAL_PROBE, &rejected, &hopper).source,
         CellSource::Baseline
+    );
+    Ok(())
+}
+
+#[test]
+fn evidence_wins_after_hard_constraints_and_invalidates_on_digest_change() -> Result<()> {
+    let catalog = catalog()?;
+    let scenario = prefill(128, KvCacheEncoding::Fp8E4m3);
+    let mut hopper = CellTarget {
+        device: TargetDevice::Cuda(CudaTarget {
+            capability: HOPPER,
+            driver_api: Some(13_000),
+            libraries: VendorLibAvailability::all(),
+        }),
+        artifacts: ArtifactSet::Digested(BTreeMap::from([
+            (SPECIALIZED, "digest-v1".to_owned()),
+            (PORTABLE.id().as_str(), "portable-v1".to_owned()),
+        ])),
+    };
+
+    // Baseline without evidence picks declaration order (SPECIALIZED_PREFILL).
+    let baseline = catalog.resolve_with_evidence(&scenario, &hopper, &[])?;
+    assert_eq!(baseline.cell.id(), SPECIALIZED_PREFILL.id());
+    assert_eq!(baseline.source, CellSource::Baseline);
+
+    // Fresh evidence promotes PORTABLE over declaration order.
+    let portable_ev = MeasuredEvidence::for_cell(&PORTABLE, &hopper)
+        .ok_or_else(|| Error::invariant("portable evidence"))?;
+    let promoted = catalog.resolve_with_evidence(&scenario, &hopper, from_ref(&portable_ev))?;
+    assert_eq!(promoted.cell.id(), PORTABLE.id());
+    assert_eq!(promoted.source, CellSource::Selected);
+    assert_eq!(promoted.provenance().source, CellSource::Selected);
+
+    // Evidence naming an ineligible cell (wrong numeric profile) is ignored.
+    let wrong_contract = MeasuredEvidence::new(HALF.id(), None);
+    let kept = catalog.resolve_with_evidence(&scenario, &hopper, &[wrong_contract])?;
+    assert_eq!(kept.cell.id(), SPECIALIZED_PREFILL.id());
+    assert_eq!(kept.source, CellSource::Baseline);
+
+    // Changing the kernel/artifact digest invalidates stale evidence back to declaration order.
+    let stale_portable = MeasuredEvidence::new(PORTABLE.id(), Some("portable-old".to_owned()));
+    let fell_back = catalog.resolve_with_evidence(&scenario, &hopper, &[stale_portable])?;
+    assert_eq!(fell_back.cell.id(), SPECIALIZED_PREFILL.id());
+    assert_eq!(fell_back.source, CellSource::Baseline);
+
+    // Artifact-backed evidence requires a matching digest on target.
+    let specialized_ev = MeasuredEvidence::for_cell(&SPECIALIZED_PREFILL, &hopper)
+        .ok_or_else(|| Error::invariant("specialized evidence"))?;
+    assert!(specialized_ev.is_fresh_for(&SPECIALIZED_PREFILL, &hopper));
+    assert!(
+        !MeasuredEvidence::new(SPECIALIZED_PREFILL.id(), None)
+            .is_fresh_for(&SPECIALIZED_PREFILL, &hopper)
+    );
+    assert!(MeasuredEvidence::for_cell(&SPECIALIZED_PREFILL, &target(HOPPER)).is_none());
+
+    // Dropping the artifact from Digested removes it cleanly via retain.
+    hopper.artifacts.retain(|name| name != SPECIALIZED);
+    assert!(!hopper.artifacts.contains(SPECIALIZED));
+    assert!(!specialized_ev.is_fresh_for(&SPECIALIZED_PREFILL, &hopper));
+    let after_drop = catalog.resolve_with_evidence(&scenario, &hopper, &[specialized_ev])?;
+    assert_eq!(after_drop.cell.id(), PORTABLE.id());
+    assert_eq!(after_drop.source, CellSource::Baseline);
+    Ok(())
+}
+
+#[test]
+fn selection_group_builds_scenario_and_validates_constraints() -> Result<()> {
+    let catalog = catalog()?;
+    let group = SelectionGroup::new(
+        CellFamily::ATTENTION,
+        Phases::of(&[Phase::Prefill, Phase::Decode]),
+        Some(AttentionConstraints {
+            query_heads: 8,
+            kv_heads: 2,
+            head_dim: 128,
+            window: None,
+        }),
+    );
+    let mut scenario = group.scenario(Phase::Prefill, NumericProfile::BF16);
+    scenario = scenario.with_kv(KvCacheEncoding::Fp8E4m3);
+    if let Some(attention) = scenario.attention.as_mut() {
+        attention.lanes = Some(128);
+        attention.page_tokens = Some(32);
+    }
+    let resolved = catalog.resolve_group(&group, &scenario, &target(HOPPER), &[])?;
+    assert_eq!(resolved.cell.id(), SPECIALIZED_PREFILL.id());
+
+    // Family or fixed attention constraint mismatch is rejected explicitly.
+    let wrong_family =
+        CellScenario::new(CellFamily::PROJECTION, Phase::Prefill, NumericProfile::BF16);
+    assert!(
+        catalog
+            .resolve_group(&group, &wrong_family, &target(HOPPER), &[])
+            .is_err()
+    );
+    let wrong_dim = prefill(256, KvCacheEncoding::Fp8E4m3);
+    assert!(
+        catalog
+            .resolve_group(&group, &wrong_dim, &target(HOPPER), &[])
+            .is_err()
     );
     Ok(())
 }

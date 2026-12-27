@@ -150,7 +150,8 @@ class HostBoundaryTests(unittest.TestCase):
         directory = catalog / CUDA_HOST / "launch/attention_mma"
         directory.mkdir(parents=True)
         (directory / "catalog.rs").write_text('"sm_120" => &[Self::Sm120],')
-        check_host_architecture_names(catalog)
+        with self.assertRaisesRegex(SystemExit, "ask contract::target::Arch"):
+            check_host_architecture_names(catalog)
 
     def test_workload_branches_fail_but_comments_pass(self):
         check_workload_blindness(self.tree("// WorkloadKind stays elsewhere"))
@@ -258,6 +259,42 @@ class HostBoundaryTests(unittest.TestCase):
             check_kernel_catalog_declarations(root)
         lanes.write_text("plan.add_shared_partial_rows(&ATTENTION_DECODE_LANES, geom, rows)?;\n")
         check_kernel_catalog_declarations(root)
+        mma = root / "crates/backend/cuda/src/launch/attention_mma/catalog.rs"
+        mma.parent.mkdir(parents=True, exist_ok=True)
+        mma.write_text("if arch.admits(&ATTENTION_PREFILL_FA3_BF16) {}\n")
+        with self.assertRaisesRegex(SystemExit, "KernelCatalog::eligible"):
+            check_kernel_catalog_declarations(root)
+        mma.write_text("let cells = catalog.eligible(&scenario, target);\n")
+        check_kernel_catalog_declarations(root)
+        for reg_path, forbidden, ok in (
+            (
+                "crates/foundation/spi/src/kernel.rs",
+                "pub struct KernelRegistration { pub priority: i32 }\n",
+                "pub struct KernelRegistration { pub workspace_bytes: u64 }\n",
+            ),
+            (
+                "crates/backend/kernel-api/src/registry.rs",
+                "let _ = k.estimated_ns;\n",
+                "catalog.resolve_group(group, scenario, target, evidence)\n",
+            ),
+            (
+                "crates/backend/cuda/src/registry.rs",
+                "let _ = KernelRegistration { priority: 0 };\n",
+                "let _ = KernelRegistration { workspace_bytes: 0 };\n",
+            ),
+            (
+                "crates/backend/metal/src/registry.rs",
+                "let _ = KernelRegistration { estimated_ns: 1 };\n",
+                "let _ = KernelRegistration { workspace_bytes: 0 };\n",
+            ),
+        ):
+            path = root / reg_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(forbidden)
+            with self.assertRaisesRegex(SystemExit, "placeholder scores"):
+                check_kernel_catalog_declarations(root)
+            path.write_text(ok)
+            check_kernel_catalog_declarations(root)
 
 
 class ClosureTests(unittest.TestCase):

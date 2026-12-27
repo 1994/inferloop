@@ -2,7 +2,7 @@
 pub(crate) mod swiglu;
 use super::TilingTable;
 use super::engine::{FamilyMemo, ResolutionSource, TunableFamily, TuningEngine};
-use super::hardware::{FAMILY_NVFP4, HardwareContext};
+use super::hardware::HardwareContext;
 pub use super::measure::{MeasurementOrder, PairedTimes};
 pub(crate) use super::measure::{measure_cold_warm, require_release_jit, times_valid};
 use super::projection_budget::{
@@ -23,6 +23,7 @@ use crate::kernel_source::identity;
 use crate::kernel_source::jit::JitOptions;
 use crate::kernel_source::runtime::{Allocation, Graph, Watch};
 use crate::kernel_source::runtime::{f4e2m1fnx2, f8e4m3fn};
+use crate::launch::attention_mma::catalog::shared_catalog;
 use crate::tuning::jit_identity::JitIdentity;
 use crate::tuning::tiles::{
     COLUMN_TILES, PROMPT_GEMM_TILE_ROWS, QUANT_GEMM_TILE, ROW_TILES, WIDE_PROMPT_COLUMNS,
@@ -34,8 +35,12 @@ use crate::{
     mlp::ProjectionWeight,
 };
 use infer_core::{Error, Result};
+use infer_cuda_kernels::contract::catalog::{PROJECTION_NVFP4_GEMV, PROJECTION_NVFP4_MMA};
 use infer_cuda_kernels::contract::{
     Buffer, Fp4Pair, Fp4QuantKind, Fp4QuantPlan, Fp8, GemmLoop, GemmPlan, Kernels, Recording,
+};
+use infer_ir::kernel_catalog::{
+    CellFamily, CellScenario, KernelCell, NumericProfile, Phase, ProjectionGeometry,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt::Display;
@@ -734,6 +739,29 @@ fn key_with_hardware(
     ResidentGemmKey::new(hw, kernel_fingerprint, &native_protocol(), shape.into())
 }
 
+pub(super) const fn nvfp4_scenario(shape: ProjectionShape) -> CellScenario {
+    let phase = if shape[0] < FP4_MMA_MIN_ROWS {
+        Phase::Decode
+    } else {
+        Phase::Prefill
+    };
+    CellScenario::new(CellFamily::PROJECTION, phase, NumericProfile::NVFP4).with_projection(
+        ProjectionGeometry {
+            rows: shape[0],
+            outputs: shape[1],
+            columns: shape[2],
+        },
+    )
+}
+
+pub(super) const fn nvfp4_cell(rows: usize) -> &'static KernelCell {
+    if rows < FP4_MMA_MIN_ROWS {
+        &PROJECTION_NVFP4_GEMV
+    } else {
+        &PROJECTION_NVFP4_MMA
+    }
+}
+
 struct ResidentGemmFamily<'a> {
     device: &'a CudaDevice,
     weight: &'a ProjectionWeight,
@@ -750,8 +778,16 @@ impl TunableFamily for ResidentGemmFamily<'_> {
         FAMILY
     }
 
-    fn compatibility_family(&self) -> Option<&'static str> {
-        Some(FAMILY_NVFP4)
+    fn catalog_scenario(&self, key: &Self::Key) -> Option<CellScenario> {
+        Some(nvfp4_scenario(key.shape.dims()))
+    }
+
+    fn choice_cell(&self, _choice: Self::Choice) -> Option<&'static KernelCell> {
+        Some(nvfp4_cell(self.shape[0]))
+    }
+
+    fn artifact_digest(&self, key: &Self::Key, _choice: Self::Choice) -> Option<String> {
+        Some(key.kernels.clone())
     }
 
     fn is_persistable(&self, key: &Self::Key) -> bool {
@@ -990,6 +1026,16 @@ fn tune_with_hw(
     hw: &HardwareContext,
 ) -> Result<Option<ResidentGemmEntry>> {
     let shape = key.shape.dims();
+    let scenario = nvfp4_scenario(shape);
+    let cell = nvfp4_cell(shape[0]);
+    if !shared_catalog().is_some_and(|catalog| {
+        catalog
+            .eligible(&scenario, &hw.cell_target())
+            .iter()
+            .any(|candidate| candidate.id() == cell.id())
+    }) {
+        return Ok(None);
+    }
     session.plan_projection(ProjectionKind::Fp4, shape, search_trials(shape))?;
     let _search = session.projection_search()?;
     if session.exhausted(&key) {

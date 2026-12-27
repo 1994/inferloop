@@ -108,8 +108,6 @@ impl KernelProvider for Provider {
             },
             max_shape_elements: self.0,
             workspace_bytes: 0,
-            priority: 0,
-            estimated_ns: 1,
             source: SourceLocation {
                 crate_name: env!("CARGO_PKG_NAME").into(),
                 file: file!().into(),

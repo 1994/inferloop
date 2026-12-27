@@ -70,6 +70,7 @@ fn sample_entry(shape: Shape, selected: Choice, fingerprint: &str) -> Entry {
                 warm: sample_times(1.0, confirm_ms),
             },
             max_error: shape.uses_tolerance().then_some(0.004),
+            cell: None,
         },
     }
 }

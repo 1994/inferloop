@@ -1,15 +1,19 @@
-//! `FlashInfer` FA2 Tensor-Core prefill numerical profile and hardware candidates.
+//! `FlashInfer` FA2/FA3 and CUTLASS FMHA prefill numerical profile and catalog-driven candidates.
 use super::Arithmetic;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::Arch;
 use infer_cuda_kernels::contract::catalog::{
-    ATTENTION_PREFILL_CUTLASS_FMHA_SM90A, ATTENTION_PREFILL_FA3_BF16,
-    ATTENTION_PREFILL_FLASHINFER_BF16,
+    ATTENTION_PREFILL_CUTLASS_FMHA_SM90A, ATTENTION_PREFILL_FA3_BF16, ATTENTION_PREFILL_FA3_FP8,
+    ATTENTION_PREFILL_FLASHINFER_BF16, KV_PAGE_TOKENS, catalog as cuda_catalog,
 };
-use infer_ir::DType;
-use infer_ir::kernel_catalog::{AttentionGeometry, ScratchShape};
+use infer_ir::kernel_catalog::{
+    AttentionGeometry, CellFamily, CellScenario, CellTarget, KernelCatalog, KernelCell,
+    MeasuredEvidence, NumericProfile, Phase, ScratchShape,
+};
+use infer_ir::{DType, KvCacheEncoding};
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroUsize;
+use std::sync::OnceLock;
 
 #[cfg(test)]
 pub const HEADS: usize = 24;
@@ -38,6 +42,12 @@ const FP8_WARPS_KV_D128: u32 = 2;
 const FP8_WARPS_KV_D256: u32 = 4;
 pub const PROFILE: &str = "flashinfer-bf16-qkv:f32-acc:bf16-output:gpu-seqlen-v1";
 pub const FP8_PROFILE: &str = "flashinfer-fp8-qkv:f32-acc:bf16-output:gpu-seqlen-v1";
+
+/// Cached validated CUDA [`KernelCatalog`] used by MMA candidate and eligibility queries.
+pub fn shared_catalog() -> Option<&'static KernelCatalog> {
+    static CATALOG: OnceLock<Option<KernelCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(|| cuda_catalog().ok()).as_ref()
+}
 
 /// Whether `architecture` executes paged prefill at `dim` directly on FP8 E4M3 tensor cores.
 #[must_use]
@@ -73,30 +83,76 @@ impl Variant {
         }
     }
 
+    /// The primary BF16 prefill [`KernelCell`] representing this variant.
     #[must_use]
-    pub const fn supports_geometry(self, dim: usize) -> bool {
+    pub const fn cell(self) -> &'static KernelCell {
         match self {
-            Self::FlashInfer | Self::FlashInferFa3 => {
-                matches!(dim, HEAD_DIM_64 | HEAD_DIM_128 | HEAD_DIM_256)
-            }
-            Self::CutlassFmha => matches!(dim, HEAD_DIM_64 | HEAD_DIM_128),
+            Self::FlashInfer => &ATTENTION_PREFILL_FLASHINFER_BF16,
+            Self::FlashInferFa3 => &ATTENTION_PREFILL_FA3_BF16,
+            Self::CutlassFmha => &ATTENTION_PREFILL_CUTLASS_FMHA_SM90A,
         }
     }
 
+    /// Map a catalog [`KernelCell`] to its tensor-core prefill variant, if it is one.
     #[must_use]
-    pub fn candidates(architecture: &str) -> &'static [Self] {
-        let Some(arch) = Arch::from_sm_name(architecture) else {
-            return &[];
-        };
-        if arch.admits(&ATTENTION_PREFILL_FA3_BF16)
-            && arch.admits(&ATTENTION_PREFILL_CUTLASS_FMHA_SM90A)
-        {
-            &[Self::FlashInferFa3, Self::CutlassFmha, Self::FlashInfer]
-        } else if arch.admits(&ATTENTION_PREFILL_FLASHINFER_BF16) {
-            &[Self::FlashInfer]
+    pub fn from_cell(cell: &KernelCell) -> Option<Self> {
+        let id = cell.id();
+        if id == ATTENTION_PREFILL_FA3_BF16.id() || id == ATTENTION_PREFILL_FA3_FP8.id() {
+            Some(Self::FlashInferFa3)
+        } else if id == ATTENTION_PREFILL_CUTLASS_FMHA_SM90A.id() {
+            Some(Self::CutlassFmha)
+        } else if id == ATTENTION_PREFILL_FLASHINFER_BF16.id() {
+            Some(Self::FlashInfer)
         } else {
-            &[]
+            None
         }
+    }
+
+    /// Whether this variant's declared catalog cell accepts equal-dimension `dim` within the
+    /// `FlashInfer` prefill geometry contract.
+    #[must_use]
+    pub fn supports_geometry(self, dim: usize) -> bool {
+        self.cell().geometry().head_dims.contains(dim)
+            && ATTENTION_PREFILL_FLASHINFER_BF16
+                .geometry()
+                .head_dims
+                .contains(dim)
+    }
+
+    /// Every tensor-core prefill variant whose catalog cell passes all hard constraints on
+    /// `target` (with optional `shape` and `kv`), in catalog declaration order.
+    #[must_use]
+    pub fn eligible_on(
+        target: &CellTarget,
+        shape: Option<AttentionGeometry>,
+        kv: Option<KvCacheEncoding>,
+    ) -> Vec<Self> {
+        let Some(catalog) = shared_catalog() else {
+            return Vec::new();
+        };
+        let scenario = prefill_bf16_scenario(shape, kv);
+        let mut variants = Vec::new();
+        for cell in catalog.eligible(&scenario, target) {
+            if let Some(variant) = Self::from_cell(cell)
+                && !variants.contains(&variant)
+            {
+                variants.push(variant);
+            }
+        }
+        variants
+    }
+
+    /// Architecture-level eligible tensor-core prefill variants in catalog declaration order.
+    #[must_use]
+    pub fn candidates(architecture: &str) -> Vec<Self> {
+        let Some(arch) = Arch::from_sm_name(architecture) else {
+            return Vec::new();
+        };
+        Self::eligible_on(
+            &CellTarget::cuda_architecture(arch.capability()),
+            None,
+            None,
+        )
     }
 
     /// Whether this variant is its architecture's settled choice: it runs wherever its numerics
@@ -106,16 +162,65 @@ impl Variant {
         matches!(self, Self::FlashInferFa3)
     }
 
-    /// The candidates a load-time search measures on `architecture`: the settled one alone where
-    /// there is one, otherwise every candidate.
+    /// The candidates a load-time search measures on `target`: the settled one alone where the
+    /// catalog's first eligible variant is settled, otherwise every eligible variant.
     #[must_use]
-    pub fn contenders(architecture: &str) -> &'static [Self] {
-        let candidates = Self::candidates(architecture);
-        match candidates {
-            [first, ..] if first.settled() => &candidates[..1],
-            _ => candidates,
+    pub fn contenders_on(
+        target: &CellTarget,
+        shape: Option<AttentionGeometry>,
+        kv: Option<KvCacheEncoding>,
+    ) -> Vec<Self> {
+        let mut candidates = Self::eligible_on(target, shape, kv);
+        if candidates.first().is_some_and(|first| first.settled()) {
+            candidates.truncate(1);
         }
+        candidates
     }
+
+    /// Architecture-level contenders measured by a load-time search on `architecture`.
+    #[must_use]
+    pub fn contenders(architecture: &str) -> Vec<Self> {
+        let Some(arch) = Arch::from_sm_name(architecture) else {
+            return Vec::new();
+        };
+        Self::contenders_on(
+            &CellTarget::cuda_architecture(arch.capability()),
+            None,
+            None,
+        )
+    }
+
+    /// Resolve the active tensor-core prefill variant through [`KernelCatalog::resolve_with_evidence`]:
+    /// hard constraints first, fresh measured `evidence` second, declaration order third.
+    #[must_use]
+    pub fn resolve_on(
+        target: &CellTarget,
+        shape: Option<AttentionGeometry>,
+        kv: Option<KvCacheEncoding>,
+        evidence: &[MeasuredEvidence],
+    ) -> Option<Self> {
+        let catalog = shared_catalog()?;
+        let scenario = prefill_bf16_scenario(shape, kv);
+        let resolved = catalog
+            .resolve_with_evidence(&scenario, target, evidence)
+            .ok()?;
+        Self::from_cell(resolved.cell)
+    }
+}
+
+const fn prefill_bf16_scenario(
+    shape: Option<AttentionGeometry>,
+    kv: Option<KvCacheEncoding>,
+) -> CellScenario {
+    let mut scenario =
+        CellScenario::new(CellFamily::ATTENTION, Phase::Prefill, NumericProfile::BF16);
+    if let Some(encoding) = kv {
+        scenario = scenario.with_kv(encoding);
+    }
+    if let Some(geometry) = shape {
+        scenario = scenario.with_attention(geometry);
+    }
+    scenario
 }
 
 #[must_use]
@@ -139,7 +244,7 @@ pub fn geometry(heads: usize, kv_heads: usize, dim: usize, lanes: usize, window:
         kv_heads,
         head_dim: dim,
         lanes: Some(lanes),
-        page_tokens: None,
+        page_tokens: Some(KV_PAGE_TOKENS),
         window: NonZeroUsize::new(window),
     };
     heads > 0

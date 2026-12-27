@@ -4,9 +4,17 @@
 //! family compatibility directly from the kernel compatibility registry without per-GPU branches.
 use crate::device::driver::driver_build;
 use crate::device::{CudaDevice, DeviceProfile, device_error};
-use crate::launch::capability::vendor_availability;
+use crate::launch::attention_mma::catalog::shared_catalog;
+use crate::launch::capability::{artifact_digests, vendor_availability};
 use infer_core::{Error, Result};
+use infer_cuda_kernels::contract::catalog::{
+    PROJECTION_FP8_BLOCK_NATIVE, PROJECTION_FP8_CHANNEL_CUBLASLT, PROJECTION_NVFP4_CUBLASLT,
+};
 use infer_cuda_kernels::contract::target::{Arch, HardwareSupport};
+use infer_ir::kernel_catalog::{
+    ArtifactSet, CellFamily, CellScenario, CellTarget, CudaTarget, KernelCell, NumericProfile,
+    Phase, TargetDevice,
+};
 use infer_ir::{KernelCompatibilityEntry, KernelTierStatus, VendorLibAvailability};
 use std::{
     collections::BTreeMap,
@@ -45,6 +53,7 @@ pub struct HardwareContext {
     driver_api: u32,
     driver_build: Option<String>,
     vendor_libs: VendorLibAvailability,
+    artifacts: ArtifactSet,
     compatibility: Box<[KernelCompatibilityEntry]>,
 }
 
@@ -67,6 +76,24 @@ impl HardwareContext {
         driver_build: Option<String>,
         vendor_libs: VendorLibAvailability,
     ) -> Result<Self> {
+        Self::from_parts_with_artifacts(
+            profile,
+            arch,
+            driver_api,
+            driver_build,
+            vendor_libs,
+            ArtifactSet::Assumed,
+        )
+    }
+
+    fn from_parts_with_artifacts(
+        profile: DeviceProfile,
+        arch: Arch,
+        driver_api: u32,
+        driver_build: Option<String>,
+        vendor_libs: VendorLibAvailability,
+        artifacts: ArtifactSet,
+    ) -> Result<Self> {
         let hardware_json: Arc<str> = serde_json::to_string(&profile)
             .map_err(device_error)?
             .into();
@@ -82,6 +109,7 @@ impl HardwareContext {
             driver_api,
             driver_build,
             vendor_libs,
+            artifacts,
             compatibility,
         })
     }
@@ -104,12 +132,13 @@ impl HardwareContext {
         }
         let vendor_libs = vendor_availability();
         let profile = device.profile()?.clone();
-        let context = Arc::new(Self::from_parts(
+        let context = Arc::new(Self::from_parts_with_artifacts(
             profile,
             device.target(),
             driver_api,
             driver_build(),
             vendor_libs,
+            ArtifactSet::Digested(artifact_digests().clone()),
         )?);
         let mut guard = cache
             .lock()
@@ -278,21 +307,59 @@ impl HardwareContext {
         }
     }
 
-    /// Prefer native block-FP8 MMA fast paths when both architecture and driver qualify them.
+    /// Catalog evaluation target reflecting this hardware, driver, vendor libraries, and artifacts.
+    #[must_use]
+    pub fn cell_target(&self) -> CellTarget {
+        CellTarget {
+            device: TargetDevice::Cuda(CudaTarget {
+                capability: self.arch.capability(),
+                driver_api: Some(self.driver_api),
+                libraries: self.vendor_libs,
+            }),
+            artifacts: self.artifacts.clone(),
+        }
+    }
+
+    fn cell_eligible(&self, scenario: &CellScenario, cell: &KernelCell) -> bool {
+        shared_catalog().is_some_and(|catalog| {
+            catalog
+                .eligible(scenario, &self.cell_target())
+                .iter()
+                .any(|candidate| candidate.id() == cell.id())
+        })
+    }
+
+    /// Prefer native block-FP8 MMA fast paths when the catalog admits `PROJECTION_FP8_BLOCK_NATIVE`.
     #[must_use]
     pub fn prefers_fp8_fast_path(&self) -> bool {
-        self.supports_native_fp8() && self.is_family_active(FAMILY_FP8_BLOCK)
+        let scenario = CellScenario::new(
+            CellFamily::PROJECTION,
+            Phase::Prefill,
+            NumericProfile::FP8_BLOCK_128,
+        );
+        self.cell_eligible(&scenario, &PROJECTION_FP8_BLOCK_NATIVE)
     }
 
-    /// Prefer cuBLASLt channel-FP8 fast paths when hardware, driver, and `cublasLt` qualify them.
+    /// Prefer cuBLASLt channel-FP8 fast paths when the catalog admits
+    /// `PROJECTION_FP8_CHANNEL_CUBLASLT`.
     #[must_use]
     pub fn prefers_fp8_channel_lt(&self) -> bool {
-        self.supports_native_fp8() && self.is_family_active(FAMILY_FP8_CHANNEL)
+        let scenario = CellScenario::new(
+            CellFamily::PROJECTION,
+            Phase::Prefill,
+            NumericProfile::FP8_CHANNEL,
+        );
+        self.cell_eligible(&scenario, &PROJECTION_FP8_CHANNEL_CUBLASLT)
     }
 
-    /// Prefer native NVFP4 fast paths when hardware, driver, and `cublasLt` qualify them.
+    /// Prefer native NVFP4 fast paths when the catalog admits `PROJECTION_NVFP4_CUBLASLT`.
     #[must_use]
     pub fn prefers_nvfp4_fast_path(&self) -> bool {
-        self.supports_native_nvfp4() && self.is_family_active(FAMILY_NVFP4)
+        let scenario = CellScenario::new(
+            CellFamily::PROJECTION,
+            Phase::Prefill,
+            NumericProfile::NVFP4,
+        );
+        self.cell_eligible(&scenario, &PROJECTION_NVFP4_CUBLASLT)
     }
 }

@@ -56,6 +56,7 @@ fn entry() -> Entry {
         forward: cases(),
         reverse: cases(),
         history_verified_elements: 0,
+        cell: None,
     }
 }
 #[test]

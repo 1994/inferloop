@@ -146,6 +146,8 @@ impl MetalBackend {
         p: &ExecutionProgram,
     ) -> Result<()> {
         let kernels = MetalKernels.kernels();
+        let catalog = MetalKernels.catalog()?;
+        let target = self.cell_target();
         if model != &self.executor.model
             || p.backend != BackendKind::Metal
             || p.model != model.id
@@ -170,6 +172,13 @@ impl MetalBackend {
                 })
         {
             return Err(Error::invalid("Metal program/model/kernel target mismatch"));
+        }
+        if let Some(catalog) = catalog.as_ref() {
+            for op in p.operations.iter() {
+                if let Some(group) = op.selection.as_ref() {
+                    catalog.prove(group, &target)?;
+                }
+            }
         }
         Ok(())
     }

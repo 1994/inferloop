@@ -129,8 +129,6 @@ impl KernelProvider for DeclaredKernels {
                 },
                 max_shape_elements: usize::MAX,
                 workspace_bytes: 0,
-                priority: 0,
-                estimated_ns: 1,
                 // Report the crate and file this module was compiled into, so a suite in another
                 // crate that includes it does not claim to be the runtime's.
                 source: SourceLocation {

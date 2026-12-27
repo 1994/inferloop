@@ -18,6 +18,9 @@ use crate::{
 };
 use capture::{Captured, Proof};
 use infer_core::{Error, Result};
+use infer_cuda_kernels::contract::Arch;
+use infer_ir::KvCacheEncoding;
+use infer_ir::kernel_catalog::{CellTarget, MeasuredEvidence};
 use reference::Fixture;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -42,13 +45,29 @@ pub struct Entry {
     pub trials: Vec<Trial>,
     pub max_relative_l2: f64,
     pub history_f64_rows: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell: Option<MeasuredEvidence>,
 }
 impl Entry {
     pub(crate) fn valid(&self) -> bool {
         let s = self.key.shape;
-        let variants = Variant::contenders(&self.architecture);
+        let Some(arch) = Arch::from_sm_name(&self.architecture) else {
+            return false;
+        };
+        let target = CellTarget::cuda_architecture(arch.capability());
+        let variants = Variant::contenders_on(
+            &target,
+            Some(s.attention_geometry()),
+            Some(KvCacheEncoding::F32),
+        );
+        let cell_ok = self.cell.as_ref().is_none_or(|ev| {
+            self.selected
+                .cell()
+                .is_some_and(|cell| ev.cell == cell.id().as_str())
+        });
         current_digest(&self.key, SCHEMA)
             && self.profile == PROFILE
+            && cell_ok
             && catalog::supported(
                 &self.architecture,
                 s.heads,
@@ -69,7 +88,7 @@ impl Entry {
             && self
                 .trials
                 .iter()
-                .zip(variants)
+                .zip(&variants)
                 .all(|(t, v)| t.variant == *v && t.valid(s, reference::MAX_ERROR))
             && self.history_f64_rows
                 == variants.len()
@@ -146,12 +165,23 @@ fn resolve(
     } else {
         None
     };
+    let target = device.cell_target();
+    let geom = Some(shape.attention_geometry());
+    let kv = Some(KvCacheEncoding::F32);
+    let contenders = Variant::contenders_on(&target, geom, kv);
     if let Some(e) = table.and_then(|table| {
         search::find(&table, FAMILY, &key, |e: &Entry| {
             e.trials
                 .iter()
                 .map(|trial| trial.variant)
-                .eq(Variant::contenders(architecture).iter().copied())
+                .eq(contenders.iter().copied())
+                && super::evidence_admits_choice(
+                    device,
+                    shape,
+                    KvCacheEncoding::F32,
+                    e.selected,
+                    e.cell.as_ref(),
+                )
         })
     }) {
         if !e.valid() {
@@ -167,16 +197,15 @@ fn resolve(
         tracing::debug!(target:"infer::tuning",?shape,?choice,profile=PROFILE,source="table-cache","F32 KV MMA selected");
         return Ok(choice);
     }
-    // An unmeasured shape takes the architecture's first FA4 variant: the scalar path is several
+    // An unmeasured shape takes the catalog's baseline FA4 variant: the scalar path is several
     // times slower, and a source-fingerprint change must not silently fall back to it.
     let untuned = || {
-        let choice = Variant::candidates(architecture)
-            .first()
-            .map_or(Choice::Simt, |&variant| Choice::Mma { variant });
+        let choice = Variant::resolve_on(&target, geom, kv, &[])
+            .map_or(Choice::Simt, |variant| Choice::Mma { variant });
         tracing::debug!(target:"infer::tuning",?shape,?choice,profile=PROFILE,source="default","F32 KV MMA selected");
         choice
     };
-    if Variant::contenders(architecture).len() <= 1 {
+    if contenders.len() <= 1 {
         return Ok(untuned());
     }
     if !autotune || !session.permits_attention_search() {
@@ -234,12 +263,17 @@ pub(super) fn tune(
 ) -> Result<Option<Entry>> {
     require_release_jit("F32 KV MMA")?;
     let architecture = device.profile()?.architecture.clone();
+    let target = device.cell_target();
     let mut trials = Vec::new();
     let mut selected = Choice::Simt;
     let mut best = 1.0;
     let mut overall = Proof::default();
     let mut history_rows = 0;
-    for &variant in Variant::contenders(&architecture) {
+    for variant in Variant::contenders_on(
+        &target,
+        Some(key.shape.attention_geometry()),
+        Some(KvCacheEncoding::F32),
+    ) {
         let mut proof = Proof::default();
         for i in 0..reference::FIXTURES {
             if !session.permits_attention_search() {
@@ -288,6 +322,9 @@ pub(super) fn tune(
         trials.push(trial);
         merge(&mut overall, &proof);
     }
+    let cell = selected
+        .cell()
+        .and_then(|cell| MeasuredEvidence::for_cell(cell, &target));
     let entry = Entry {
         key,
         architecture,
@@ -296,6 +333,7 @@ pub(super) fn tune(
         trials,
         max_relative_l2: overall.relative_l2,
         history_f64_rows: history_rows,
+        cell,
     };
     if !entry.valid() {
         return Err(Error::invariant("incomplete F32 KV MMA evidence"));

@@ -75,6 +75,7 @@ fn entry() -> Entry {
                 warm: times(1.03),
             },
             max_error: None,
+            cell: None,
         },
     }
 }

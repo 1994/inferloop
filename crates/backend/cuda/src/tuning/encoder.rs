@@ -18,13 +18,21 @@ use super::hardware::HardwareContext;
 use super::search::{self, Record};
 use super::store::TuningStore;
 use crate::device::CudaDevice;
+use crate::launch::attention_mma::catalog::shared_catalog;
+use crate::launch::capability::artifact_digest;
 use infer_core::{Error, Result};
-use infer_cuda_kernels::contract::catalog::ENCODER_ATTENTION_CUTLASS;
+use infer_cuda_kernels::contract::catalog::{
+    CUTLASS_FMHA_ARTIFACT, ENCODER_ATTENTION_CUTLASS, ENCODER_ATTENTION_NATIVE,
+};
 use infer_cuda_kernels::contract::{
-    EncoderAttentionChoice, EncoderBlockThreads, EncoderNormVariant, EncoderQkvVariant,
-    EncoderVisionRopeWarps,
+    ENCODER_ATTN_BR, EncoderAttentionChoice, EncoderBlockThreads, EncoderNormVariant,
+    EncoderQkvVariant, EncoderVisionRopeWarps,
+};
+use infer_ir::kernel_catalog::{
+    AttentionGeometry, CellFamily, CellScenario, KernelCell, NumericProfile, Phase,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 use std::path::Path;
 
 /// Resolved hardware-optimal kernel choices an encoder applies at load time.
@@ -117,16 +125,57 @@ impl EncoderKernelPlan {
 /// Cached entries in `table` (the load's machine-local tuning table) are reused in sub-millisecond time when
 /// the GPU profile, driver build, and PTX digest match. Missing shapes are measured and confirmed
 /// when `autotune` is enabled in a release build; otherwise their conservative baseline is kept.
+const fn encoder_attention_scenario(
+    q_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    window: usize,
+) -> CellScenario {
+    CellScenario::new(
+        CellFamily::ENCODER_ATTENTION,
+        Phase::Encoder,
+        NumericProfile::BF16,
+    )
+    .with_attention(AttentionGeometry {
+        query_heads: q_heads,
+        kv_heads,
+        head_dim,
+        lanes: Some(ENCODER_ATTN_BR),
+        page_tokens: None,
+        window: NonZeroUsize::new(window),
+    })
+}
+
 pub(crate) fn prepare(
     device: &CudaDevice,
     shapes: BTreeSet<Shape>,
     autotune: bool,
     table: Option<&Path>,
 ) -> (EncoderKernelPlan, TuningReport) {
-    let cutlass_runs = ENCODER_ATTENTION_CUTLASS.runs_on(&device.cell_target());
+    let target = device.cell_target();
     let shapes: BTreeSet<Shape> = shapes
         .into_iter()
-        .map(|shape| shape.admit_cutlass(cutlass_runs))
+        .map(|shape| {
+            let cutlass_eligible = match shape {
+                Shape::Attention {
+                    q_heads,
+                    kv_heads,
+                    head_dim,
+                    window,
+                    ..
+                } => {
+                    let scenario = encoder_attention_scenario(q_heads, kv_heads, head_dim, window);
+                    shared_catalog().is_some_and(|catalog| {
+                        catalog
+                            .eligible(&scenario, &target)
+                            .iter()
+                            .any(|cell| cell.id() == ENCODER_ATTENTION_CUTLASS.id())
+                    })
+                }
+                _ => false,
+            };
+            shape.admit_cutlass(cutlass_eligible)
+        })
         .collect();
     let mut plan = EncoderKernelPlan::default();
     let mut report = TuningReport::default();
@@ -221,6 +270,45 @@ impl TunableFamily for EncoderFamily<'_> {
 
     fn family_name(&self) -> &'static str {
         FAMILY
+    }
+
+    fn catalog_scenario(&self, key: &Self::Key) -> Option<CellScenario> {
+        match key.shape {
+            Shape::Attention {
+                q_heads,
+                kv_heads,
+                head_dim,
+                window,
+                ..
+            } => Some(encoder_attention_scenario(
+                q_heads, kv_heads, head_dim, window,
+            )),
+            _ => None,
+        }
+    }
+
+    fn choice_cell(&self, choice: Self::Choice) -> Option<&'static KernelCell> {
+        match choice {
+            Choice::Attention(AttentionChoice::Wide | AttentionChoice::Compact) => {
+                Some(&ENCODER_ATTENTION_NATIVE)
+            }
+            Choice::Attention(AttentionChoice::CutlassWide | AttentionChoice::CutlassCompact) => {
+                Some(&ENCODER_ATTENTION_CUTLASS)
+            }
+            _ => None,
+        }
+    }
+
+    fn artifact_digest(&self, key: &Self::Key, choice: Self::Choice) -> Option<String> {
+        match choice {
+            Choice::Attention(AttentionChoice::CutlassWide | AttentionChoice::CutlassCompact) => {
+                artifact_digest(CUTLASS_FMHA_ARTIFACT).map(str::to_owned)
+            }
+            Choice::Attention(AttentionChoice::Wide | AttentionChoice::Compact) => {
+                Some(key.kernels.clone())
+            }
+            _ => None,
+        }
     }
 
     fn is_persistable(&self, key: &Self::Key) -> bool {

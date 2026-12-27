@@ -10,6 +10,7 @@
 use super::resident_gemm::{MeasurementOrder, PairedTimes, times_valid};
 use super::{MIN_CONFIRM_SPEEDUP, TilingTable, median, update_table};
 use infer_core::{Error, Result};
+use infer_ir::kernel_catalog::MeasuredEvidence;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -68,6 +69,10 @@ pub struct Evidence<C> {
     /// the family's tolerance is rejected when measured, so one bound covers the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_error: Option<f64>,
+    /// Catalog cell and artifact/kernel digest recorded when this evidence was measured, so
+    /// artifact or code changes invalidate stale records before they can steer selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell: Option<MeasuredEvidence>,
 }
 
 impl<C> Evidence<C> {
@@ -193,6 +198,7 @@ pub(crate) fn run<C: Copy + PartialEq>(
         rejected: Some(rejected),
         confirmation,
         max_error: None,
+        cell: None,
     }))
 }
 

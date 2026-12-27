@@ -1,7 +1,7 @@
 //! Target selection of the plain-FP16 `FlashInfer` profile.
 use super::{Choice, Shape};
 use crate::device::CudaDevice;
-use crate::launch::attention_mma::f16::{PROFILE, SCHEMA, VARIANT, artifact_identity, supported};
+use crate::launch::attention_mma::f16::{PROFILE, SCHEMA, VARIANT, artifact_identity, eligible_on};
 use infer_core::digest::lower_hex;
 use infer_core::{Error, Result};
 use sha2::{Digest, Sha256};
@@ -24,11 +24,10 @@ pub fn fingerprint(device: &CudaDevice, shape: Shape) -> Result<String> {
 
 /// Deterministic target selection for the validated `FlashInfer` FP16 profile.
 /// # Errors
-/// Rejects a geometry the profile does not serve.
+/// Rejects a geometry or device the `ATTENTION_PREFILL_FLASHINFER_F16` cell does not serve.
 pub fn select(device: &CudaDevice, shape: Shape) -> Result<Choice> {
-    let architecture = &device.profile()?.architecture;
-    if !supported(
-        architecture,
+    if !eligible_on(
+        &device.cell_target(),
         shape.heads,
         shape.kv_heads,
         shape.dim,

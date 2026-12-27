@@ -1,3 +1,7 @@
+//! Compiler operation registrations and [`KernelCatalog`] provider for the Metal backend.
+//!
+//! Competing MSL implementations are declared in [`crate::catalog`] and selected through
+//! compiler-bound `SelectionGroup`s rather than placeholder priority scores.
 use crate::catalog::catalog;
 use infer_core::{KernelId, Result};
 use infer_ir::kernel_catalog::KernelCatalog;
@@ -70,8 +74,6 @@ impl KernelProvider for MetalKernels {
             },
             max_shape_elements: usize::MAX,
             workspace_bytes: 0,
-            priority: 0,
-            estimated_ns: 1,
             source: SourceLocation {
                 crate_name: "infer-backend-metal".into(),
                 file: format!(

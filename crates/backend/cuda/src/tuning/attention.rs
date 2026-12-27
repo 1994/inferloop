@@ -19,22 +19,27 @@ use super::search::{self, Protocol, Record};
 use crate::constants::PREFILL_LANES;
 use crate::device::CudaDevice;
 use crate::kernel_source::runtime::Graph;
-use crate::launch::attention_mma::catalog::Variant;
+use crate::launch::attention_mma::catalog::{Variant, shared_catalog};
 use capture::Captured;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::catalog::{
     ATTENTION_PREFILL_CANONICAL, ATTENTION_PREFILL_CUTLASS_FMHA_SM90A, ATTENTION_PREFILL_FA3_BF16,
     ATTENTION_PREFILL_FLASHINFER_BF16, ATTENTION_PREFILL_FLASHINFER_F16,
     ATTENTION_PREFILL_RUST_SIMT, ATTENTION_PREFILL_SHARED, ATTENTION_PREFILL_VECTOR,
-    ATTENTION_PREFILL_VECTOR_COMBINED,
+    ATTENTION_PREFILL_VECTOR_COMBINED, KV_PAGE_TOKENS,
 };
-use infer_ir::kernel_catalog::{AttentionGeometry, KernelCell};
+use infer_ir::KvCacheEncoding;
+use infer_ir::kernel_catalog::{
+    AttentionGeometry, CellFamily, CellScenario, KernelCell, MeasuredEvidence, NumericProfile,
+    Phase,
+};
 use reference::Fixture;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 #[cfg(test)]
 use std::env::var;
 use std::num::NonZeroUsize;
+use std::slice::from_ref;
 
 pub(crate) const SCHEMA: &str = "prefill-fp8-kv:precise-bf16-products6:f32-accum:original-append:gqa:query-causal-bound:qt16-32:f64-full1e-4:tail-history-window-permuted:ab-ba-v2";
 const QUERY_TILES: [usize; 2] = [16, 32];
@@ -49,16 +54,35 @@ pub struct Shape {
     pub window: usize,
 }
 impl Shape {
-    /// Whether `cell` accepts this shape. A window must also fit the kernels' 32-bit field.
-    pub(crate) fn runs(self, cell: &KernelCell) -> bool {
-        cell.geometry().accepts(&AttentionGeometry {
+    /// Paged attention geometry presented by this shape.
+    pub(crate) const fn attention_geometry(self) -> AttentionGeometry {
+        AttentionGeometry {
             query_heads: self.heads,
             kv_heads: self.kv_heads,
             head_dim: self.dim,
             lanes: Some(self.lanes),
-            page_tokens: None,
+            page_tokens: Some(KV_PAGE_TOKENS),
             window: NonZeroUsize::new(self.window),
-        }) && i32::try_from(self.window).is_ok()
+        }
+    }
+
+    /// Catalog prefill scenario for this shape under `profile` and optional `kv` encoding.
+    pub(crate) const fn prefill_scenario(
+        self,
+        profile: NumericProfile,
+        kv: Option<KvCacheEncoding>,
+    ) -> CellScenario {
+        let mut scenario = CellScenario::new(CellFamily::ATTENTION, Phase::Prefill, profile)
+            .with_attention(self.attention_geometry());
+        if let Some(encoding) = kv {
+            scenario = scenario.with_kv(encoding);
+        }
+        scenario
+    }
+
+    /// Whether `cell` accepts this shape. A window must also fit the kernels' 32-bit field.
+    pub(crate) fn runs(self, cell: &KernelCell) -> bool {
+        cell.geometry().accepts(&self.attention_geometry()) && i32::try_from(self.window).is_ok()
     }
     fn supported(self) -> bool {
         self.heads > 0
@@ -126,6 +150,7 @@ impl Choice {
             Self::Tiled { .. } => None,
         }
     }
+
     fn valid(self) -> bool {
         matches!(self, Self::Simt) || self.query_tile().is_some_and(|q| QUERY_TILES.contains(&q))
     }
@@ -175,12 +200,79 @@ struct AttentionFamily<'a> {
     session: &'a ResidentTuningSession,
 }
 
+/// Whether `cell` passes all catalog hard constraints for `(shape, kv)` on `device`.
+pub(super) fn cell_eligible_on_device(
+    device: &CudaDevice,
+    shape: Shape,
+    kv: KvCacheEncoding,
+    cell: &KernelCell,
+) -> bool {
+    let Some(catalog) = shared_catalog() else {
+        return false;
+    };
+    let scenario = shape.prefill_scenario(NumericProfile::BF16, Some(kv));
+    catalog
+        .eligible(&scenario, &device.cell_target())
+        .iter()
+        .any(|candidate| candidate.id() == cell.id())
+}
+
+/// Verify that `choice` is still catalog-eligible on `device` and that any recorded
+/// [`MeasuredEvidence`] matches the live artifact digest and resolves to the same cell.
+pub(super) fn evidence_admits_choice(
+    device: &CudaDevice,
+    shape: Shape,
+    kv: KvCacheEncoding,
+    choice: Choice,
+    evidence: Option<&MeasuredEvidence>,
+) -> bool {
+    let Some(selected_cell) = choice.cell() else {
+        return true;
+    };
+    let Some(catalog) = shared_catalog() else {
+        return false;
+    };
+    let target = device.cell_target();
+    let scenario = shape.prefill_scenario(NumericProfile::BF16, Some(kv));
+    if !catalog
+        .eligible(&scenario, &target)
+        .iter()
+        .any(|candidate| candidate.id() == selected_cell.id())
+    {
+        return false;
+    }
+    let Some(evidence) = evidence else {
+        return true;
+    };
+    if !evidence.is_fresh_for(selected_cell, &target) {
+        return false;
+    }
+    catalog
+        .resolve_with_evidence(&scenario, &target, from_ref(evidence))
+        .is_ok_and(|resolved| resolved.cell.id() == selected_cell.id())
+}
+
 impl TunableFamily for AttentionFamily<'_> {
     type Key = Key;
     type Choice = Choice;
 
     fn family_name(&self) -> &'static str {
         FAMILY
+    }
+
+    fn catalog_scenario(&self, key: &Self::Key) -> Option<CellScenario> {
+        Some(
+            key.shape
+                .prefill_scenario(NumericProfile::BF16, Some(KvCacheEncoding::Fp8E4m3)),
+        )
+    }
+
+    fn choice_cell(&self, choice: Self::Choice) -> Option<&'static KernelCell> {
+        choice.cell()
+    }
+
+    fn artifact_digest(&self, key: &Self::Key, _choice: Self::Choice) -> Option<String> {
+        Some(key.kernels.clone())
     }
 
     fn is_persistable(&self, key: &Self::Key) -> bool {

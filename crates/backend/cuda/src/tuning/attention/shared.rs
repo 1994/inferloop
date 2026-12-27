@@ -17,6 +17,8 @@ use crate::{device::CudaDevice, tuning::resident_gemm::ResidentTuningSession};
 use infer_core::digest::lower_hex;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::catalog::{ATTENTION_PREFILL_SHARED, SHARED_LANES};
+use infer_ir::KvCacheEncoding;
+use infer_ir::kernel_catalog::MeasuredEvidence;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -51,8 +53,15 @@ pub(super) fn valid(entry: &Entry) -> bool {
     if !supported(entry.key.shape) {
         return false;
     }
+    let cell_ok = entry.cell.as_ref().is_none_or(|ev| {
+        entry
+            .selected
+            .cell()
+            .is_some_and(|cell| ev.cell == cell.id().as_str())
+    });
     let elements = entry.key.shape.lanes * entry.key.shape.heads * entry.key.shape.dim;
     current_digest(&entry.key, SCHEMA)
+        && cell_ok
         && entry.verified_fixtures == reference::FIXTURES
         && entry.verified_elements == reference::FIXTURES * elements
         && entry.history_verified_elements == HISTORY_CASES * elements
@@ -100,7 +109,12 @@ fn resolve(
     autotune: bool,
     session: &ResidentTuningSession,
 ) -> Result<Choice> {
-    if !device.target().has_simt_artifacts() {
+    if !super::cell_eligible_on_device(
+        device,
+        shape,
+        KvCacheEncoding::Fp8E4m3,
+        &ATTENTION_PREFILL_SHARED,
+    ) {
         return Ok(Choice::RustSimt);
     }
     let key = key(device, shape)?;
@@ -123,7 +137,17 @@ fn resolve(
     {
         if let Some(entry) = key
             .is_persistable()
-            .then(|| search::find::<Key, Entry>(table, FAMILY, &key, |_| true))
+            .then(|| {
+                search::find::<Key, Entry>(table, FAMILY, &key, |entry| {
+                    super::evidence_admits_choice(
+                        device,
+                        shape,
+                        KvCacheEncoding::Fp8E4m3,
+                        entry.selected,
+                        entry.cell.as_ref(),
+                    )
+                })
+            })
             .flatten()
         {
             if !valid(&entry) {
@@ -219,6 +243,10 @@ pub(super) fn tune(
     };
     let history_verified_elements =
         fixtures.len() * key.shape.heads * key.shape.dim * key.shape.lanes;
+    let target = device.cell_target();
+    let cell = selected
+        .cell()
+        .and_then(|cell| MeasuredEvidence::for_cell(cell, &target));
     let entry = Entry {
         key,
         selected,
@@ -228,6 +256,7 @@ pub(super) fn tune(
         max_f64_error,
         forward,
         reverse,
+        cell,
     };
     if !valid(&entry) {
         return Err(Error::invariant("incomplete shared KV proof"));

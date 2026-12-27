@@ -6,6 +6,7 @@
 //! history lengths), so its record keeps one paired measurement per case and order. Records
 //! live in the shared table section under their family's name, like search records.
 use super::{MAX_REPS, MIN_CONFIRM_SPEEDUP, MIN_REPS, median};
+use infer_ir::kernel_catalog::MeasuredEvidence;
 use serde::{Deserialize, Serialize};
 
 /// Unpaired samples of one case in one cache state.
@@ -69,6 +70,9 @@ pub struct Qualification<K, C> {
     pub forward: Vec<Case>,
     /// The same cases timed candidate-first.
     pub reverse: Vec<Case>,
+    /// Catalog cell and artifact digest recorded when this qualification was measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell: Option<MeasuredEvidence>,
 }
 
 impl<K, C> Qualification<K, C> {

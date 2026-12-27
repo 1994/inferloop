@@ -19,6 +19,7 @@ use crate::tuning::shipped_table;
 use infer_core::digest::lower_hex;
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::catalog::ATTENTION_PREFILL_VECTOR_COMBINED;
+use infer_ir::KvCacheEncoding;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -48,8 +49,15 @@ pub(super) fn valid(entry: &Entry) -> bool {
     if !supported(entry.key.shape) {
         return false;
     }
+    let cell_ok = entry.cell.as_ref().is_none_or(|ev| {
+        entry
+            .selected
+            .cell()
+            .is_some_and(|cell| ev.cell == cell.id().as_str())
+    });
     let elements = entry.key.shape.lanes * entry.key.shape.heads * entry.key.shape.dim;
     current_digest(&entry.key, SCHEMA)
+        && cell_ok
         && entry.verified_fixtures == reference::FIXTURES
         && entry.verified_elements == reference::FIXTURES * elements
         && entry.history_verified_elements == HISTORIES.len() * elements
@@ -113,7 +121,12 @@ fn resolve(
     session: &ResidentTuningSession,
     baseline: Choice,
 ) -> Result<Choice> {
-    if !device.target().has_simt_artifacts() {
+    if !super::cell_eligible_on_device(
+        device,
+        shape,
+        KvCacheEncoding::Fp8E4m3,
+        &ATTENTION_PREFILL_VECTOR_COMBINED,
+    ) {
         return Ok(baseline);
     }
     let key = key(device, shape)?;
@@ -136,7 +149,17 @@ fn resolve(
     {
         if let Some(entry) = key
             .is_persistable()
-            .then(|| search::find::<Key, Entry>(table, FAMILY, &key, |_| true))
+            .then(|| {
+                search::find::<Key, Entry>(table, FAMILY, &key, |entry| {
+                    super::evidence_admits_choice(
+                        device,
+                        shape,
+                        KvCacheEncoding::Fp8E4m3,
+                        entry.selected,
+                        entry.cell.as_ref(),
+                    )
+                })
+            })
             .flatten()
         {
             let choice = decide(baseline, Some(&entry))?;

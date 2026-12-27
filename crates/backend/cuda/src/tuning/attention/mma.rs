@@ -22,9 +22,13 @@ use crate::{
 };
 use infer_core::digest::lower_hex;
 use infer_core::{Error, Result};
+use infer_cuda_kernels::contract::Arch;
+use infer_ir::KvCacheEncoding;
+use infer_ir::kernel_catalog::{CellTarget, MeasuredEvidence};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::{
     collections::BTreeMap,
     sync::{Mutex, OnceLock},
@@ -126,6 +130,8 @@ pub struct Entry {
     pub baseline: Choice,
     pub selected: Choice,
     pub trials: Vec<Trial>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell: Option<MeasuredEvidence>,
 }
 impl Entry {
     pub(crate) fn valid(&self) -> bool {
@@ -133,8 +139,14 @@ impl Entry {
         let schema = schema_for(&self.architecture, shape.dim);
         let profile = catalog::profile_for(&self.architecture, shape.dim);
         let max_error = max_error_for(&self.architecture, shape.dim);
+        let cell_ok = self.cell.as_ref().is_none_or(|ev| {
+            self.selected
+                .cell()
+                .is_some_and(|cell| ev.cell == cell.id().as_str())
+        });
         current_digest(&self.key, schema)
             && self.profile == profile
+            && cell_ok
             && serde_json::from_str::<serde_json::Value>(&self.key.device.hardware)
                 .ok()
                 .and_then(|v| {
@@ -166,15 +178,18 @@ impl Entry {
                         && trial.selectable()
                 }))
     }
-    /// Whether the trials are exactly the variants a search on this architecture measures now.
+    /// Whether the trials are exactly the catalog-eligible contenders on this architecture and shape.
     fn covers_contenders(&self) -> bool {
-        self.trials
-            .iter()
-            .map(|trial| trial.variant)
-            .eq(Variant::contenders(&self.architecture)
-                .iter()
-                .copied()
-                .filter(|variant| variant.supports_geometry(self.key.shape.dim)))
+        let Some(arch) = Arch::from_sm_name(&self.architecture) else {
+            return false;
+        };
+        let target = CellTarget::cuda_architecture(arch.capability());
+        let expected = Variant::contenders_on(
+            &target,
+            Some(self.key.shape.attention_geometry()),
+            Some(KvCacheEncoding::Fp8E4m3),
+        );
+        self.trials.iter().map(|trial| trial.variant).eq(expected)
     }
 }
 pub(super) fn capacity(shape: Shape) -> usize {
@@ -199,11 +214,12 @@ fn refused() -> &'static Mutex<BTreeMap<Key, Choice>> {
 /// `FlashInfer` prefill where its own numerics hold on `shape`, which is still several times
 /// faster than the scalar baseline.
 fn stand_in(device: &CudaDevice, shape: Shape) -> Result<Option<Choice>> {
-    let architecture = &device.profile()?.architecture;
+    let target = device.cell_target();
+    let geom = Some(shape.attention_geometry());
+    let kv = Some(KvCacheEncoding::Fp8E4m3);
     let variant = Variant::FlashInfer;
-    if Variant::contenders(architecture).contains(&variant)
-        || !Variant::candidates(architecture).contains(&variant)
-        || !variant.supports_geometry(shape.dim)
+    if Variant::contenders_on(&target, geom, kv).contains(&variant)
+        || !Variant::eligible_on(&target, geom, kv).contains(&variant)
     {
         return Ok(None);
     }
@@ -282,6 +298,39 @@ pub(crate) fn select(
         }
     }
 }
+fn cached_entry(
+    device: &CudaDevice,
+    shape: Shape,
+    key: &Key,
+    baseline: Choice,
+    path: Option<&Path>,
+) -> Result<Option<Entry>> {
+    let table = if key.is_persistable() {
+        resolve_table(path)?
+    } else {
+        None
+    };
+    let Some(entry) = table.and_then(|table| {
+        search::find(&table, FAMILY, key, |e: &Entry| {
+            e.baseline == baseline
+                && e.covers_contenders()
+                && super::evidence_admits_choice(
+                    device,
+                    shape,
+                    KvCacheEncoding::Fp8E4m3,
+                    e.selected,
+                    e.cell.as_ref(),
+                )
+        })
+    }) else {
+        return Ok(None);
+    };
+    if !entry.valid() {
+        return Err(Error::invalid("incomplete MMA profile/cluster evidence"));
+    }
+    Ok(Some(entry))
+}
+
 fn resolve(
     device: &CudaDevice,
     shape: Shape,
@@ -327,19 +376,10 @@ fn resolve(
         return Ok(choice);
     }
     let path = session.store().path();
-    let table = if key.is_persistable() {
-        resolve_table(path)?
-    } else {
-        None
-    };
-    if let Some(entry) = table.and_then(|table| {
-        search::find(&table, FAMILY, &key, |e: &Entry| {
-            e.baseline == baseline && e.covers_contenders()
-        })
-    }) {
-        if !entry.valid() {
-            return Err(Error::invalid("incomplete MMA profile/cluster evidence"));
-        }
+    let target = device.cell_target();
+    let geom = Some(shape.attention_geometry());
+    let kv = Some(KvCacheEncoding::Fp8E4m3);
+    if let Some(entry) = cached_entry(device, shape, &key, baseline, path)? {
         let choice = entry.selected;
         memo()
             .lock()
@@ -349,12 +389,11 @@ fn resolve(
         return Ok(choice);
     }
     // Tensor-core attention is the default arithmetic for these programs; a shape without a
-    // measured entry takes the architecture's first variant instead of the scalar baseline,
-    // which is several times slower at every prompt width.
+    // measured entry resolves through the catalog's baseline preference instead of the scalar
+    // baseline, which is several times slower at every prompt width.
     let untuned = || {
-        let choice = Variant::candidates(architecture)
-            .first()
-            .map_or(baseline, |&variant| Choice::Mma { variant });
+        let choice = Variant::resolve_on(&target, geom, kv, &[])
+            .map_or(baseline, |variant| Choice::Mma { variant });
         tracing::debug!(target:"infer::tuning",?shape,?choice,profile,source="default","MMA attention selected");
         choice
     };
@@ -419,15 +458,17 @@ pub(super) fn tune(
     baseline: Choice,
 ) -> Result<Option<Entry>> {
     let architecture = device.profile()?.architecture.clone();
+    let target = device.cell_target();
     let limit = max_error_for(&architecture, key.shape.dim);
     let profile = catalog::profile_for(&architecture, key.shape.dim);
     let mut trials = Vec::new();
     let mut selected = baseline;
     let mut best = 1.0;
-    for &variant in Variant::contenders(&architecture) {
-        if !variant.supports_geometry(key.shape.dim) {
-            continue;
-        }
+    for variant in Variant::contenders_on(
+        &target,
+        Some(key.shape.attention_geometry()),
+        Some(KvCacheEncoding::Fp8E4m3),
+    ) {
         let mut max_error = 0.0_f64;
         let mut elements = 0;
         for index in 0..reference::FIXTURES {
@@ -459,6 +500,9 @@ pub(super) fn tune(
         }
         trials.push(trial);
     }
+    let cell = selected
+        .cell()
+        .and_then(|cell| MeasuredEvidence::for_cell(cell, &target));
     let entry = Entry {
         key,
         architecture,
@@ -466,6 +510,7 @@ pub(super) fn tune(
         baseline,
         selected,
         trials,
+        cell,
     };
     if !entry.valid() {
         return Err(Error::invariant("incomplete MMA tuning evidence"));

@@ -8,6 +8,7 @@ use crate::kernel_source::runtime::{
     shared_attention_image, simt_attention_image, vector_attention_image,
 };
 use infer_core::Result;
+use infer_core::digest::lower_hex;
 use infer_cuda_kernels::contract::catalog::{
     COMBINED_ATTENTION_ARTIFACT, CUTLASS_FMHA_ARTIFACT, CUTLASS_FMHA_SM90A_ARTIFACT,
     FLASHINFER_FA3_ARTIFACT, FLASHINFER_PREFILL_ARTIFACT, FLASHINFER_QSA_ARTIFACT,
@@ -17,7 +18,9 @@ use infer_ir::kernel_catalog::{
     ArtifactSet, CellTarget, CudaTarget, KernelSelectionStatus, TargetDevice,
 };
 use infer_ir::{VendorLib, VendorLibAvailability};
-use std::collections::BTreeSet;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 /// Probe status for all runtime-loaded CUDA vendor shared libraries (`cublas`, `cublasLt`, `nvjpeg`).
 #[must_use]
@@ -44,28 +47,38 @@ pub fn vendor_availability() -> VendorLibAvailability {
     }
 }
 
-/// Named kernel artifacts this build carries.
-fn built_artifacts() -> BTreeSet<&'static str> {
-    [
-        (FLASHINFER_PREFILL_ARTIFACT, flashinfer_prefill_image()),
-        (FLASHINFER_FA3_ARTIFACT, flashinfer_fa3_sm90a_image()),
-        (CUTLASS_FMHA_SM90A_ARTIFACT, cutlass_fmha_sm90a_image()),
-        (FLASHINFER_QSA_ARTIFACT, flashinfer_qsa_image()),
-        (CUTLASS_FMHA_ARTIFACT, cutlass_fmha_image()),
-        (SIMT_ATTENTION_ARTIFACT, simt_attention_image()),
-        (SHARED_ATTENTION_ARTIFACT, shared_attention_image()),
-        (VECTOR_ATTENTION_ARTIFACT, vector_attention_image()),
-        (COMBINED_ATTENTION_ARTIFACT, combined_attention_image()),
-    ]
-    .into_iter()
-    .filter_map(|(name, image)| image.map(|_| name))
-    .collect()
+/// Named kernel artifacts this build carries, paired with their SHA-256 content digests.
+#[must_use]
+pub(crate) fn artifact_digests() -> &'static BTreeMap<&'static str, String> {
+    static DIGESTS: OnceLock<BTreeMap<&'static str, String>> = OnceLock::new();
+    DIGESTS.get_or_init(|| {
+        [
+            (FLASHINFER_PREFILL_ARTIFACT, flashinfer_prefill_image()),
+            (FLASHINFER_FA3_ARTIFACT, flashinfer_fa3_sm90a_image()),
+            (CUTLASS_FMHA_SM90A_ARTIFACT, cutlass_fmha_sm90a_image()),
+            (FLASHINFER_QSA_ARTIFACT, flashinfer_qsa_image()),
+            (CUTLASS_FMHA_ARTIFACT, cutlass_fmha_image()),
+            (SIMT_ATTENTION_ARTIFACT, simt_attention_image()),
+            (SHARED_ATTENTION_ARTIFACT, shared_attention_image()),
+            (VECTOR_ATTENTION_ARTIFACT, vector_attention_image()),
+            (COMBINED_ATTENTION_ARTIFACT, combined_attention_image()),
+        ]
+        .into_iter()
+        .filter_map(|(name, image)| image.map(|bytes| (name, lower_hex(&Sha256::digest(bytes)))))
+        .collect()
+    })
+}
+
+/// Content digest of one named build artifact when this build carries it.
+#[must_use]
+pub(crate) fn artifact_digest(name: &str) -> Option<&'static str> {
+    artifact_digests().get(name).map(String::as_str)
 }
 
 impl CudaDevice {
     /// What this process can run: this GPU, the running driver (absent when it cannot be
-    /// read), the vendor libraries that load, and the kernel artifacts this build carries.
-    /// Runtime admission of a cell asks `cell.runs_on(&device.cell_target())`.
+    /// read), the vendor libraries that load, and the kernel artifacts this build carries with
+    /// their content digests. Runtime admission of a cell asks `cell.runs_on(&device.cell_target())`.
     #[must_use]
     pub fn cell_target(&self) -> CellTarget {
         CellTarget {
@@ -74,7 +87,7 @@ impl CudaDevice {
                 driver_api: driver_version().ok(),
                 libraries: vendor_availability(),
             }),
-            artifacts: ArtifactSet::Present(built_artifacts()),
+            artifacts: ArtifactSet::Digested(artifact_digests().clone()),
         }
     }
 

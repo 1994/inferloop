@@ -47,6 +47,7 @@ fn entry() -> Entry {
         }],
         max_relative_l2: 0.003,
         history_f64_rows: 72,
+        cell: None,
     }
 }
 #[test]

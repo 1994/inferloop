@@ -55,6 +55,7 @@ fn entry() -> Entry {
         max_f64_error: 1e-7,
         forward: cases(),
         reverse: cases(),
+        cell: None,
     }
 }
 #[test]
