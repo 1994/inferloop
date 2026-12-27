@@ -16,7 +16,7 @@ use crate::resident::weights::ActivationQuantization;
 use crate::resident::weights::format::Format;
 use infer_core::{Result, TensorId};
 use infer_cuda_kernels::contract::{Buffer, Recording};
-use infer_ir::{DataflowGraph, TensorNode, TensorOp};
+use infer_ir::{DataflowGraph, FusedRun, NormConsumer, TensorNode};
 
 /// A norm (and optional preceding residual add) the prompt plan records fused, with its operands.
 #[derive(Clone, Copy)]
@@ -40,52 +40,6 @@ impl FusedNorm<'_> {
     pub(in crate::resident) const fn absorbed_node(&self) -> Option<usize> {
         self.absorbed
     }
-}
-
-fn match_norm_consumer<'a>(
-    nodes: &'a [TensorNode],
-    index: usize,
-    weights: &ProgramWeights,
-) -> Option<(
-    usize,
-    &'a TensorNode,
-    &'a TensorNode,
-    Option<&'a TensorNode>,
-)> {
-    let tail = nodes.get(index..)?;
-    let first = tail.first()?;
-    let (norm_idx, norm_node, linear, add_node) = match first.op {
-        TensorOp::Norm { .. } => {
-            let [norm, linear] = tail.first_chunk()?;
-            (index, norm, linear, None)
-        }
-        TensorOp::Add
-            if first.states.is_empty()
-                && let Some(&[lhs, rhs]) = first.inputs.as_array()
-                && let Some(&[_]) = first.outputs.as_array()
-                && !weights.constants.contains_key(&lhs)
-                && !weights.constants.contains_key(&rhs) =>
-        {
-            let [add, norm, linear] = tail.first_chunk()?;
-            (index + 1, norm, linear, Some(add))
-        }
-        _ => return None,
-    };
-    let TensorOp::Norm { .. } = norm_node.op else {
-        return None;
-    };
-    let &[norm_in, _] = norm_node.inputs.as_array()?;
-    let &[norm_out] = norm_node.outputs.as_array()?;
-    if add_node.is_some_and(|add| add.outputs != [norm_in]) {
-        return None;
-    }
-    let &[linear_in, _] = linear.inputs.as_array()?;
-    let &[_] = linear.outputs.as_array()?;
-    let feeds = norm_node.states.is_empty()
-        && linear.states.is_empty()
-        && linear.op == TensorOp::Linear
-        && linear_in == norm_out;
-    feeds.then_some((norm_idx, norm_node, linear, add_node))
 }
 
 fn fp8_block_transposed(
@@ -226,8 +180,7 @@ type NormOperands<'a> = (Buffer<'a, f32>, Option<(Buffer<'a, f32>, Buffer<'a, f3
 
 fn resolve_norm_operands<'a>(
     graph: &DataflowGraph,
-    node: &TensorNode,
-    add_node: Option<&TensorNode>,
+    run: NormConsumer,
     arena: &'a ActivationArena,
     (expected_len, out_slot): (usize, usize),
 ) -> Result<Option<NormOperands<'a>>> {
@@ -235,23 +188,23 @@ fn resolve_norm_operands<'a>(
     let single = arena.single_row();
     let len_eq =
         |id| operand_elements(&graph.tensors, false, single, id, rows) == Some(expected_len);
-    let Some(add) = add_node else {
-        if !len_eq(node.inputs[0]) || arena.slot(node.inputs[0]).map_err(error)? == out_slot {
+    let Some((lhs_id, rhs_id, res_out_id)) = run.residual else {
+        if !len_eq(run.input) || arena.slot(run.input).map_err(error)? == out_slot {
             return Ok(None);
         }
-        let input = arena.activation(node.inputs[0]).map_err(error)?;
+        let input = arena.activation(run.input).map_err(error)?;
         return Ok(Some((input, None)));
     };
-    let valid = len_eq(add.inputs[0])
-        && len_eq(add.inputs[1])
-        && len_eq(add.outputs[0])
-        && arena.slot(add.outputs[0]).map_err(error)? != out_slot;
+    let valid = len_eq(lhs_id)
+        && len_eq(rhs_id)
+        && len_eq(res_out_id)
+        && arena.slot(res_out_id).map_err(error)? != out_slot;
     if !valid {
         return Ok(None);
     }
-    let lhs = arena.activation(add.inputs[0]).map_err(error)?;
-    let rhs = arena.activation(add.inputs[1]).map_err(error)?;
-    let res_out = arena.activation(add.outputs[0]).map_err(error)?;
+    let lhs = arena.activation(lhs_id).map_err(error)?;
+    let rhs = arena.activation(rhs_id).map_err(error)?;
+    let res_out = arena.activation(res_out_id).map_err(error)?;
     Ok(Some((lhs, Some((rhs, res_out)))))
 }
 
@@ -259,17 +212,17 @@ impl MlpPlan {
     fn norm_consumer(
         &self,
         next: usize,
-        linear: &TensorNode,
+        weight_id: TensorId,
         weights: &ProgramWeights,
     ) -> Option<Consumer> {
-        let projection = weights.projections.get(&linear.inputs[1])?;
-        let activation = weights.activation_quantization(linear.inputs[1]);
+        let projection = weights.projections.get(&weight_id)?;
+        let activation = weights.activation_quantization(weight_id);
         let format = Format::of(projection);
         Some(Consumer {
             fuses: weights.attention_profile.is_bf16() && weights.fusion.is_none(),
             format,
             activation,
-            fp8_input: weights.fp8_inputs.contains(&linear.inputs[1]),
+            fp8_input: weights.fp8_inputs.contains(&weight_id),
             planned_fp4: self.fused.contains_key(&next)
                 || self.multi_linear.contains_key(&next)
                 || (matches!(format, Format::Fp4)
@@ -287,76 +240,64 @@ impl MlpPlan {
         weights: &'a ProgramWeights,
         workspace: &Workspace,
     ) -> Result<Option<FusedNorm<'a>>> {
-        let Some((norm_idx, node, linear, add_node)) =
-            match_norm_consumer(&graph.nodes, index, weights)
-        else {
+        let Some(run) = FusedRun::norm_consumer_at(graph, index) else {
             return Ok(None);
         };
-        if arena.tensor_dtype(node.inputs[0]) == Some(ActivationDtype::Bf16) {
+        if run.residual.is_some_and(|(lhs, rhs, _)| {
+            weights.constants.contains_key(&lhs) || weights.constants.contains_key(&rhs)
+        }) || arena.tensor_dtype(run.input) == Some(ActivationDtype::Bf16)
+        {
             return Ok(None);
         }
-        let TensorOp::Norm {
-            head_dim,
-            epsilon,
-            offset,
-        } = node.op
-        else {
-            return Ok(None);
-        };
         let norm = Norm {
-            dimension: head_dim,
-            epsilon,
-            offset,
+            dimension: run.head_dim,
+            epsilon: run.epsilon,
+            offset: run.offset,
         };
-        let next = norm_idx + 1;
+        let next = run.consumer_node;
+        let linear = &graph.nodes[next];
         let Some(fusion) = self
-            .norm_consumer(next, linear, weights)
+            .norm_consumer(next, run.consumer_weight, weights)
             .and_then(|consumer| fusion(norm, consumer))
         else {
             return Ok(None);
         };
         let allow_add = matches!(fusion, Fusion::Fp8Block | Fusion::Fp4(_))
             || (matches!(fusion, Fusion::Maximum) && weights.kernels.norm.supports_fp8_row());
-        if (add_node.is_some() && !allow_add)
+        if (run.residual.is_some() && !allow_add)
             || separate(fusion)
-            || weights.constants.contains_key(&node.inputs[0])
+            || weights.constants.contains_key(&run.input)
         {
             return Ok(None);
         }
-        let Some(weight) = weights.constants.get(&node.inputs[1]) else {
+        let Some(weight) = weights.constants.get(&run.weight) else {
             return Ok(None);
         };
         let rows = arena.lanes();
-        let Some(expected_len) = rows.checked_mul(head_dim) else {
+        let Some(expected_len) = rows.checked_mul(run.head_dim) else {
             return Ok(None);
         };
-        let out_len = operand_elements(
-            &graph.tensors,
-            false,
-            arena.single_row(),
-            node.outputs[0],
-            rows,
-        );
-        let weight_len = tensor_elements(&graph.tensors, node.inputs[1]);
-        if !norm_workspace_ready(fusion, workspace, rows, head_dim)
+        let out_len = operand_elements(&graph.tensors, false, arena.single_row(), run.output, rows);
+        let weight_len = tensor_elements(&graph.tensors, run.weight);
+        if !norm_workspace_ready(fusion, workspace, rows, run.head_dim)
             || rows == 0
             || out_len != Some(expected_len)
-            || weight_len != Some(head_dim)
+            || weight_len != Some(run.head_dim)
         {
             return Ok(None);
         }
-        let out_slot = arena.slot(node.outputs[0]).map_err(error)?;
+        let out_slot = arena.slot(run.output).map_err(error)?;
         let Some((input, residual)) =
-            resolve_norm_operands(graph, node, add_node, arena, (expected_len, out_slot))?
+            resolve_norm_operands(graph, run, arena, (expected_len, out_slot))?
         else {
             return Ok(None);
         };
         let Some((transposed, write_dense)) = resolve_fusion_layout(
             fusion,
             self.results,
-            (graph, next, node.outputs[0], out_slot),
+            (graph, next, run.output, out_slot),
             linear,
-            (rows, head_dim),
+            (rows, run.head_dim),
             arena,
             weights,
             workspace,
@@ -364,16 +305,16 @@ impl MlpPlan {
         else {
             return Ok(None);
         };
-        let output = arena.activation(node.outputs[0]).map_err(error)?;
+        let output = arena.activation(run.output).map_err(error)?;
         Ok(Some(FusedNorm {
             fusion,
             norm,
             next,
-            absorbed: add_node.map(|_| norm_idx),
+            absorbed: run.residual.map(|_| run.norm_node),
             input,
             residual,
             weight: weight.buffer(),
-            output: RowMajor::new(output, rows, head_dim)?,
+            output: RowMajor::new(output, rows, run.head_dim)?,
             transposed,
             write_dense,
         }))

@@ -1,7 +1,8 @@
 //! Identify same-input dense projection siblings from graph geometry.
 use crate::constants::PREFILL_GEMM_TILE_N;
+use crate::resident::nvfp4_gemm::mlp_plan::linear_input;
 use infer_core::TensorId;
-use infer_ir::{DataflowGraph, TensorNode, TensorOp, TensorSpec, TensorStorage};
+use infer_ir::{DataflowGraph, TensorNode, TensorSpec, TensorStorage};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
@@ -47,9 +48,10 @@ impl DensePlan {
 }
 
 fn geometry(node: &TensorNode, specs: &BTreeMap<TensorId, &TensorSpec>) -> Option<[usize; 2]> {
-    let &[input_id, weight_id] = node.inputs.as_array()?;
+    let input_id = linear_input(node)?;
+    let &[_, weight_id] = node.inputs.as_array()?;
     let &[output_id] = node.outputs.as_array()?;
-    if node.op != TensorOp::Linear || !node.states.is_empty() {
+    if !node.states.is_empty() {
         return None;
     }
     let input = specs.get(&input_id)?;

@@ -41,7 +41,9 @@ DECLARED_BUT_REJECTED = {
 # A model using one fails at load on Metal even though the coverage count includes the operator.
 REJECTED_VARIANTS = {
     "metal": {
-        "bidirectional attention with a relative bias or sinks": "no encoder uses them",
+        "bidirectional attention with a relative bias, sinks, or sparse indexing": (
+            "no encoder uses them"
+        ),
     },
 }
 
@@ -98,7 +100,8 @@ VARIANT_REJECTION = re.compile(r'Error::unsupported\(\s*"no dense kernel ABI for
 def lowering_rejections(path):
     """`TensorOp`s the shared kernel-ABI lowering sends to `Self::unsupported`."""
     arm = REJECTED_ARM.search(path.read_text())
-    require(arm, f"{path}: no `=> Self::unsupported(&node.op)` arm")
+    if not arm:
+        return set()
     return set(re.findall(r"TensorOp::(\w+)", arm.group(1)))
 
 

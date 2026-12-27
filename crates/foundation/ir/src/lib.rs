@@ -1,4 +1,5 @@
 //! Protocol-independent, serializable planning and execution representations.
+mod buffer;
 mod compile_plan;
 mod dataflow;
 mod device_timing;
@@ -23,8 +24,8 @@ mod workload;
 pub use compile_plan::{
     AnalyticalCost, BoundRegime, CompileReport, CompileWarning, CompiledGraphPlan,
     CompiledRegionSummary, DispatchTrack, ElementwiseChain, FusedRegion, FusedRegionKind,
-    LastRowHeadChain, NormProjectionRun, NormRope, NormRopePair, PassSummary, PlanStep,
-    PlannedStep, SiblingProjectionGroup,
+    LastRowHeadChain, NormConsumer, NormProjectionRun, NormRope, NormRopePair, PassSummary,
+    PlanStep, PlannedStep, SiblingProjectionGroup,
 };
 pub use dataflow::{
     BufferLifetime, DataflowGraph, LogScale, RelativeBias, RouteScoring, SparseAttention,
@@ -81,6 +82,10 @@ pub use scheduling::{
     CostModelInspection, CostObservation, CostQuery, ExecutionTiming, PageGrowth, PrefillGeometry,
     SchedulerConfig, SelectionEvidence, SelectionReason, TenantQuota, TimingSource,
 };
+pub use state_recipe::{
+    StateExtent, StateLayout, StateMemory, StateRecipe, StateRecipeOptions, StateRegion,
+    StateRegionKind, StateRegionLayout, StateReset,
+};
 pub use stem::{ConvStem, StemActivation, StemLayer, StemPositions};
 pub use tokens::{ExecutionInput, OutputReadout, TokenBuffer, TokenSpan};
 pub use topology::{
@@ -90,11 +95,6 @@ pub use topology::{
 pub use workload::{
     DecisionAnswer, DecisionQuestion, DecisionReadout, DecisionSchema, FeaturePlan, Pooling,
     RankedDocument, SharedOutput, SpeculationPlan, Workload, WorkloadOutput, WorkloadPlan,
-};
-mod buffer;
-pub use state_recipe::{
-    StateExtent, StateLayout, StateMemory, StateRecipe, StateRecipeOptions, StateRegion,
-    StateRegionKind, StateRegionLayout, StateReset,
 };
 #[cfg(test)]
 mod tests;

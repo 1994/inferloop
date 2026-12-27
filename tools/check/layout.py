@@ -121,9 +121,7 @@ FUSION_MATCHER_INPUT = re.compile(
     r"\w+:\s*&(?:'\w+\s+)?(?:DataflowGraph|\[TensorNode\])|\(\s*usize,\s*&\[TensorNode\]\)"
 )
 FUSION_DRIVERS = {"resident/walk.rs:record_program", *FUSION_DISPATCHERS}
-FUSION_MATCHER_FUNCTIONS = {
-    "resident/prefill_projection/norm.rs:match_norm_consumer",
-}
+FUSION_MATCHER_FUNCTIONS: set[str] = set()
 # Layers that launch and compare kernels by shape, and the graph types they may not read.
 GRAPH_BLIND_LAYERS = {"launch", "tuning"}
 # Multiplications in `loading/budget.rs`: scaling a quote by lanes or tokens, and the sizes it
@@ -133,8 +131,8 @@ QUOTE_PRODUCTS = 20
 # Operators with one shared view, and how often other modules match their nodes themselves: mostly
 # code that dispatches on the operator to record it, which is fine. Only lower the counts.
 NODE_VIEWS = {
-    "Linear": ("resident/weights/projection.rs", 24),
-    "Attention": ("resident/dense_attention.rs", 19),
+    "Linear": ("resident/weights/projection.rs", 19),
+    "Attention": ("resident/dense_attention.rs", 6),
 }
 # Graph-level lowering decisions live exclusively in `resident/lowered`: capture loops and
 # dispatch audit read `LoweredGraph` instead of calling operator-family lowerers, `dispatch32`,

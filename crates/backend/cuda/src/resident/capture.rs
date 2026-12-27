@@ -45,7 +45,10 @@ use infer_cuda_kernels::contract::{
     FusionNormBuffers, FusionNormPlan, FusionShape, Kernels, NormBf16Buffers, NormBuffers,
     NormPlan, ProductBf16Buffers, ProductBuffers, Recording, SplitPlan, UnaryOp,
 };
-use infer_ir::{DataflowGraph, FusedRun, GateActivation, GatedProduct, TensorNode, TensorOp};
+use infer_ir::{DataflowGraph, FusedRun, GateActivation, GatedProduct, TensorNode};
+use infer_kernel_api::abi::{
+    BinaryArgs, BinaryFunction, NodeArgs, SplitArgs, UnaryArgs, UnaryFunction,
+};
 
 /// How activation slots are bound for one captured node.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -271,15 +274,15 @@ fn record_fusion_norm(
 }
 
 /// One part of a split, which must sit on a multiple of its power-of-two width.
-fn split_plan(widths: &[usize], part: usize, elements: usize) -> Result<SplitPlan> {
-    let width = widths[part];
-    let offset: usize = widths[..part].iter().sum();
-    if !width.is_power_of_two() || !offset.is_multiple_of(width) {
+fn split_plan(part: &SplitArgs, elements: usize) -> Result<SplitPlan> {
+    let width = part.part_width as usize;
+    let offset = part.offset as usize;
+    if width == 0 || !width.is_power_of_two() || !offset.is_multiple_of(width) {
         return Err(error("unsupported device split alignment"));
     }
     Ok(SplitPlan {
         rows: elements / width,
-        stride: widths.iter().sum(),
+        stride: part.source_width as usize,
         width,
         part: offset / width,
     })
@@ -368,13 +371,13 @@ impl Capture<'_> {
         }
     }
 
-    pub fn record(&mut self, node: &TensorNode) -> Result<()> {
+    pub fn record(&mut self, node: &TensorNode, args: &NodeArgs) -> Result<()> {
         for (part, id) in node.outputs.iter().enumerate() {
             let index = self.arena.slot(*id).map_err(error)?;
             let output = self.arena.memory(index).map_err(error)?;
             #[cfg(test)]
             if self.mode == CaptureMode::Prefill
-                && matches!(node.op, TensorOp::Attention { .. })
+                && matches!(args, NodeArgs::Attention { .. })
                 && !self.attention.taps.buffers.is_empty()
             {
                 let input = |id| {
@@ -394,10 +397,10 @@ impl Capture<'_> {
                     (self.metadata, self.table),
                 )?;
             }
-            self.operation(node, &output, part)?;
+            self.operation(node, args, &output, part)?;
             #[cfg(test)]
             if self.mode == CaptureMode::Prefill
-                && matches!(node.op, TensorOp::Attention { .. })
+                && matches!(args, NodeArgs::Attention { .. })
                 && !self.attention.taps.buffers.is_empty()
             {
                 self.attention.taps.output(
@@ -415,6 +418,7 @@ impl Capture<'_> {
         &self,
         graph: &DataflowGraph,
         index: usize,
+        args: &[Option<NodeArgs>],
         kind: FusedRunKind,
         state: RunState,
     ) -> Result<usize> {
@@ -435,7 +439,7 @@ impl Capture<'_> {
             FusedRunKind::NormRopeFlat => Ok(0),
             FusedRunKind::ProductRun => self.record_product_run(graph, index),
             FusedRunKind::AttentionInputBatch => {
-                self.record_attention_input_batch(graph, index, state == RunState::Owned)
+                self.record_attention_input_batch(graph, index, args, state == RunState::Owned)
             }
         }
     }
@@ -492,101 +496,124 @@ impl Capture<'_> {
 
     /// Row-mode twin of [`Self::record`]: kernels write one lane of each batched slot
     /// through a view of that row.
-    pub fn record_row(&mut self, node: &TensorNode, lane: usize) -> Result<()> {
+    pub fn record_row(&mut self, node: &TensorNode, args: &NodeArgs, lane: usize) -> Result<()> {
         if self.mode != CaptureMode::Row(lane) {
             return Err(error("row capture mode mismatch"));
         }
         for (part, id) in node.outputs.iter().enumerate() {
             let index = self.arena.slot(*id).map_err(error)?;
             let row = self.arena.row_memory(index, lane).map_err(error)?;
-            self.operation(node, &row, part)?;
+            self.operation(node, args, &row, part)?;
         }
         Ok(())
     }
 
     /// Record `node`'s part `part` into the slot `output`.
-    fn operation(&mut self, node: &TensorNode, output: &SlotMemory, part: usize) -> Result<()> {
-        match &node.op {
-            TensorOp::MoeRoute { .. }
-            | TensorOp::ExpertLinear { .. }
-            | TensorOp::MoeCombine { .. } => {
-                self.record_moe(node, output)?;
+    fn operation(
+        &mut self,
+        node: &TensorNode,
+        args: &NodeArgs,
+        output: &SlotMemory,
+        part: usize,
+    ) -> Result<()> {
+        match args {
+            NodeArgs::MoeRoute(_) | NodeArgs::ExpertLinear(_) | NodeArgs::MoeCombine(_) => {
+                self.record_moe(node, args, output)?;
             }
-            TensorOp::Scale => self.record_scale(node, output)?,
-            TensorOp::Embedding => {
+            NodeArgs::Scale(_) => self.record_scale(node, output)?,
+            NodeArgs::Embedding(_) => {
                 self.embedding(node, output)?;
             }
             // Outside a media prompt no lane carries media; the prompt graph records the feature
             // rows itself.
-            TensorOp::MediaFeature { .. } => self.record_copy(node, output)?,
-            TensorOp::Linear => {
+            NodeArgs::MediaFeature(_) => self.record_copy(node, output)?,
+            NodeArgs::Linear(_) => {
                 self.linear(node, output)?;
             }
-            TensorOp::Silu | TensorOp::Sigmoid => self.record_unary(node, output)?,
-            TensorOp::Add | TensorOp::Multiply => self.record_binary(node, output)?,
-            TensorOp::Norm {
-                head_dim,
-                epsilon,
-                offset,
-            } => {
-                self.norm(node, output, *head_dim, *epsilon, *offset, false)?;
+            NodeArgs::Unary(unary) => self.record_unary(node, *unary, output)?,
+            NodeArgs::Binary(binary) if binary.function == BinaryFunction::Subtract.code() => {
+                self.record_block_residual(node, args, output, part)?;
             }
-            TensorOp::GatedNorm { head_dim, epsilon } => {
-                self.norm(node, output, *head_dim, *epsilon, 0.0, true)?;
+            NodeArgs::Binary(binary) => self.record_binary(node, *binary, output)?,
+            NodeArgs::Norm(norm) => {
+                self.norm(
+                    node,
+                    output,
+                    norm.head_dim as usize,
+                    norm.epsilon,
+                    norm.offset,
+                    false,
+                )?;
             }
-            TensorOp::Split { widths, .. } => match split_plan(widths, part, output.len()) {
-                Ok(plan)
-                    if output.dtype() == ActivationDtype::Bf16
-                        || plan.width >= TILED_SPLIT_WIDTH =>
-                {
-                    self.record_split(node, output, &plan)?;
+            NodeArgs::GatedNorm(norm) => {
+                self.norm(
+                    node,
+                    output,
+                    norm.head_dim as usize,
+                    norm.epsilon,
+                    0.0,
+                    true,
+                )?;
+            }
+            NodeArgs::Split(parts) => {
+                let split = parts
+                    .get(part)
+                    .ok_or_else(|| error("split part out of range"))?;
+                match split_plan(split, output.len()) {
+                    Ok(plan)
+                        if output.dtype() == ActivationDtype::Bf16
+                            || plan.width >= TILED_SPLIT_WIDTH =>
+                    {
+                        self.record_split(node, output, &plan)?;
+                    }
+                    // Parts off a power-of-two grid, or too narrow for a tile, copy their columns
+                    // directly: a one-column tile per row left interleaved gate/up splits launch-bound.
+                    _ => self.record_split_columns(node, output, split)?,
                 }
-                // Parts off a power-of-two grid, or too narrow for a tile, copy their columns
-                // directly: a one-column tile per row left interleaved gate/up splits launch-bound.
-                _ => self.record_split_columns(node, output, widths, part)?,
-            },
-            TensorOp::Rope { .. } => self.record_rope(node, output)?,
-            TensorOp::Conv { .. }
-            | TensorOp::Delta { .. }
-            | TensorOp::ShortConv { .. }
-            | TensorOp::DilatedConv { .. } => self.record_state(node, output)?,
-            TensorOp::Attention { .. } => {
+            }
+            NodeArgs::Rope(rope) => self.record_rope(node, rope, output)?,
+            NodeArgs::Conv(_)
+            | NodeArgs::Delta(_)
+            | NodeArgs::ShortConv(_)
+            | NodeArgs::DilatedConv(_) => self.record_state(node, args, output)?,
+            NodeArgs::Attention { .. } | NodeArgs::BidirectionalAttention(_) => {
                 return Err(error("attention recording requires a lowered plan"));
             }
-            TensorOp::DepthMix { .. }
-            | TensorOp::HeadClip { .. }
-            | TensorOp::UnitNorm { .. }
-            | TensorOp::Softcap { .. }
-            | TensorOp::Concat
-            | TensorOp::Subtract
-            | TensorOp::GatedUpdate
-            | TensorOp::SoftcapGlu { .. } => self.record_block_residual(node, output, part)?,
-            TensorOp::ScaleConst { .. }
-            | TensorOp::StreamBroadcast { .. }
-            | TensorOp::GroupedRmsNorm { .. }
-            | TensorOp::StreamGateMean { .. }
-            | TensorOp::StreamScatterAdd { .. } => self.record_stream_residual(node, output)?,
-            TensorOp::PleEmbed { .. } | TensorOp::PleGate { .. } => {
-                self.record_ple(node, output)?;
+            NodeArgs::DepthMix(_)
+            | NodeArgs::HeadClip(_)
+            | NodeArgs::UnitNorm(_)
+            | NodeArgs::Softcap(_)
+            | NodeArgs::Concat(_)
+            | NodeArgs::GatedUpdate(_)
+            | NodeArgs::SoftcapGlu(_) => self.record_block_residual(node, args, output, part)?,
+            NodeArgs::ScaleConst(_)
+            | NodeArgs::StreamBroadcast(_)
+            | NodeArgs::GroupedRmsNorm(_)
+            | NodeArgs::StreamGateMean(_)
+            | NodeArgs::StreamScatterAdd(_) => self.record_stream_residual(node, args, output)?,
+            NodeArgs::PleEmbed(_) | NodeArgs::PleGate(_) => {
+                self.record_ple(node, args, output)?;
             }
-            TensorOp::GeluTanh
-            | TensorOp::GeluErf
-            | TensorOp::LayerNorm { .. }
-            | TensorOp::Bias => return Err(encoder_only()),
-            TensorOp::CausalConv1d { .. }
-            | TensorOp::CausalConvTranspose1d { .. }
-            | TensorOp::SnakeBeta { .. } => {
+            NodeArgs::LayerNorm(_) | NodeArgs::Bias(_) => return Err(encoder_only()),
+            NodeArgs::CausalConv1d(_)
+            | NodeArgs::CausalConvTranspose1d(_)
+            | NodeArgs::SnakeBeta(_) => {
                 return Err(error("vocoder operators run through CudaVocoder"));
+            }
+            NodeArgs::GatedProduct(_) => {
+                return Err(error("fused product runs record through record_fused_run"));
             }
         }
         Ok(())
     }
 
-    fn record_unary(&self, node: &TensorNode, output: &SlotMemory) -> Result<()> {
-        let op = if node.op == TensorOp::Sigmoid {
+    fn record_unary(&self, node: &TensorNode, unary: UnaryArgs, output: &SlotMemory) -> Result<()> {
+        let op = if unary.function == UnaryFunction::Sigmoid.code() {
             UnaryOp::Sigmoid
-        } else {
+        } else if unary.function == UnaryFunction::Silu.code() {
             UnaryOp::Silu
+        } else {
+            return Err(encoder_only());
         };
         if output.dtype() == ActivationDtype::Bf16 {
             return self
@@ -613,11 +640,18 @@ impl Capture<'_> {
             .map_err(error)
     }
 
-    fn record_binary(&self, node: &TensorNode, output: &SlotMemory) -> Result<()> {
-        let op = if node.op == TensorOp::Multiply {
+    fn record_binary(
+        &self,
+        node: &TensorNode,
+        binary: BinaryArgs,
+        output: &SlotMemory,
+    ) -> Result<()> {
+        let op = if binary.function == BinaryFunction::Multiply.code() {
             BinaryOp::Multiply
-        } else {
+        } else if binary.function == BinaryFunction::Add.code() {
             BinaryOp::Add
+        } else {
+            return Err(error("unsupported binary operation"));
         };
         if output.dtype() == ActivationDtype::Bf16 {
             return self
@@ -700,11 +734,10 @@ impl Capture<'_> {
         &self,
         node: &TensorNode,
         output: &SlotMemory,
-        widths: &[usize],
-        part: usize,
+        part: &SplitArgs,
     ) -> Result<()> {
-        let stride: usize = widths.iter().sum();
-        let offset: usize = widths[..part].iter().sum();
+        let stride = part.source_width as usize;
+        let offset = part.offset as usize;
         if output.dtype() == ActivationDtype::Bf16 {
             return self
                 .weights

@@ -14,6 +14,7 @@ use crate::mlp::{Matrix, ProjectionWeight};
 use crate::resident::attention_decode;
 use crate::resident::batch_projection;
 use crate::resident::capture::{Capture, CaptureMode};
+use crate::resident::lowered::lower_node_args;
 use crate::resident::narrow_kv::NarrowCaches;
 use crate::resident::slot_batch::SlotPool;
 use crate::resident::states::States;
@@ -340,8 +341,12 @@ fn run_fp8_single_nodes(
         if fused {
             capture.record_program(graph, false, None)
         } else {
-            for node in &graph.nodes {
-                capture.record(node)?;
+            let node_args = lower_node_args(graph);
+            for (node, args) in graph.nodes.iter().zip(node_args.iter()) {
+                let args = args
+                    .as_ref()
+                    .ok_or_else(|| Error::invariant("missing lowered node args"))?;
+                capture.record(node, args)?;
             }
             Ok(())
         }

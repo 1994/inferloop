@@ -17,6 +17,7 @@ use crate::device::{CudaDevice, device_error as error};
 use infer_core::Result;
 use infer_cuda_kernels::contract::Recording;
 use infer_ir::{DataflowGraph, TensorNode};
+use infer_kernel_api::abi::NodeArgs;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// How a capture prepares fused gated-MLP bindings before lowering.
@@ -152,6 +153,18 @@ impl<'a> GraphWalk<'a> {
         self.quant.as_ref().and_then(|plan| plan.role(index))
     }
 
+    /// Pre-lowered kernel ABI arguments for node `index`.
+    pub(super) fn args(&self, index: usize) -> Result<&NodeArgs> {
+        self.lowered
+            .args(index)
+            .ok_or_else(|| error("missing lowered node args"))
+    }
+
+    /// Pre-lowered kernel ABI arguments for every node in graph order.
+    pub(super) fn all_args(&self) -> &[Option<NodeArgs>] {
+        self.lowered.all_args()
+    }
+
     /// Resume after node `last`, which the launch just recorded covered.
     pub(super) fn cover_through(&mut self, scope: &Recording<'_>, last: usize) -> Result<()> {
         while self.next <= last {
@@ -272,7 +285,13 @@ impl Capture<'_> {
                         let (kind, expected) = launch
                             .fused_run()
                             .ok_or_else(|| error("unexpected flat fused launch"))?;
-                        let covered = self.record_fused_run(graph, index, kind, RunState::Owned)?;
+                        let covered = self.record_fused_run(
+                            graph,
+                            index,
+                            walk.all_args(),
+                            kind,
+                            RunState::Owned,
+                        )?;
                         if covered != expected {
                             return Err(error("lowered flat fused run span mismatch"));
                         }
@@ -286,10 +305,12 @@ impl Capture<'_> {
                         self.record_attention_lowering(node, lowering)?;
                     }
                     NodePlan::Recurrent(_) => {
-                        self.record_recurrent_lowering(node, RecurrentLowering::Step)?;
+                        let args = walk.args(index)?;
+                        self.record_recurrent_lowering(node, args, RecurrentLowering::Step)?;
                     }
                     NodePlan::Projection(_) | NodePlan::Batched | NodePlan::PerLane => {
-                        self.record(node)?;
+                        let args = walk.args(index)?;
+                        self.record(node, args)?;
                     }
                     NodePlan::Omitted | NodePlan::Covered { .. } => {}
                 }

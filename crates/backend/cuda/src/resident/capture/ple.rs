@@ -6,7 +6,8 @@ use crate::device::device_error as error;
 use crate::resident::{arena::SlotMemory, shaped::StateTensor};
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{DilatedConvPlan, FloatBuffer, StreamShape};
-use infer_ir::{TensorNode, TensorOp};
+use infer_ir::TensorNode;
+use infer_kernel_api::abi::{DilatedConvArgs, NodeArgs};
 
 /// Rows one full pooled verification batch stages: every slot's verification lanes.
 pub const PLE_VERIFY_STAGING_ROWS: usize = MAX_POOL_SLOTS * MAX_VERIFICATION_WIDTH;
@@ -32,11 +33,17 @@ impl Capture<'_> {
     }
 
     /// Record a stateless PLE operator (`PleEmbed` or `PleGate`) into `output`.
-    pub(super) fn record_ple(&self, node: &TensorNode, output: &SlotMemory) -> Result<()> {
+    pub(super) fn record_ple(
+        &self,
+        node: &TensorNode,
+        args: &NodeArgs,
+        output: &SlotMemory,
+    ) -> Result<()> {
         let out = output.float().map_err(error)?;
         let rows = self.ple_rows();
-        match node.op {
-            TensorOp::PleEmbed { width } => {
+        match args {
+            NodeArgs::PleEmbed(embed) => {
+                let width = embed.width as usize;
                 let staging = self
                     .weights
                     .ple_staging
@@ -57,7 +64,7 @@ impl Capture<'_> {
                 }
                 .map_err(error)?;
             }
-            TensorOp::PleGate { streams, hidden } => {
+            NodeArgs::PleGate(gate) => {
                 self.weights
                     .kernels
                     .ple
@@ -69,8 +76,8 @@ impl Capture<'_> {
                         self.input_float(node.inputs[2])?,
                         StreamShape {
                             rows,
-                            streams,
-                            width: hidden,
+                            streams: gate.streams as usize,
+                            width: gate.hidden as usize,
                         },
                     )
                     .map_err(error)?;
@@ -84,21 +91,14 @@ impl Capture<'_> {
     pub(super) fn record_dilated_conv(
         &self,
         node: &TensorNode,
+        conv: &DilatedConvArgs,
         output: &SlotMemory,
         state_id: TensorId,
     ) -> Result<()> {
-        let TensorOp::DilatedConv {
-            channels,
-            kernel,
-            dilation,
-        } = node.op
-        else {
-            return Err(error("expected DilatedConv"));
-        };
         let plan = DilatedConvPlan {
-            channels,
-            kernel,
-            dilation,
+            channels: conv.channels as usize,
+            kernel: conv.taps as usize,
+            dilation: conv.dilation as usize,
         };
         let state = self
             .states
@@ -158,6 +158,7 @@ impl Capture<'_> {
     pub(super) fn checkpoint_dilated_conv(
         &self,
         node: &TensorNode,
+        conv: &DilatedConvArgs,
         output: &SlotMemory,
         state: &[StateTensor],
         snapshot: &[StateTensor],
@@ -165,7 +166,7 @@ impl Capture<'_> {
         if state.len() != snapshot.len() {
             return Err(error("dilated convolution snapshot layout"));
         }
-        self.record_dilated_conv(node, output, node.states[0])?;
+        self.record_dilated_conv(node, conv, output, node.states[0])?;
         for (history, copy) in state.iter().zip(snapshot) {
             self.weights
                 .kernels

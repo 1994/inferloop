@@ -55,6 +55,7 @@ typedef uint32_t infer_u32;
 #define INFER_UNARY_GELU_ERF 3u
 #define INFER_BINARY_ADD 0u
 #define INFER_BINARY_MULTIPLY 1u
+#define INFER_BINARY_SUBTRACT 2u
 #define INFER_SAMPLE_MODE_SKIP 0u
 #define INFER_SAMPLE_MODE_DRAW 1u
 #define INFER_SAMPLE_MODE_VERIFY 2u
@@ -107,6 +108,7 @@ typedef struct BiasArgs {
 typedef struct MediaFeatureArgs {
   infer_u32 width;
   infer_u32 active;
+  infer_u32 index;
 } MediaFeatureArgs;
 typedef struct VisionRopeArgs {
   infer_u32 width;
@@ -177,6 +179,9 @@ typedef struct BinaryArgs {
   infer_u32 width;
   infer_u32 function;
 } BinaryArgs;
+typedef struct ConcatArgs {
+  infer_u32 width;
+} ConcatArgs;
 typedef struct GatedProductArgs {
   infer_u32 width;
   infer_u32 activation;

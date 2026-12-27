@@ -12,7 +12,8 @@ use crate::resident::capture::FusionWorkspace;
 use crate::resident::capture::{Capture, CaptureMode};
 use crate::resident::lowered::facts::{ModelFacts, PreparedFacts};
 use crate::resident::lowered::{
-    AttentionPlan, FusedLaunch, LoweredGraph, LoweringMode, NodePlan, ProjectionPlan, RecurrentPlan,
+    AttentionPlan, FusedLaunch, LoweredGraph, LoweringMode, NodePlan, ProjectionPlan,
+    RecurrentPlan, lower_node_args,
 };
 use crate::resident::narrow_kv::NarrowCaches;
 use crate::resident::nvfp4_gemm::mlp_plan::MlpPlan;
@@ -33,7 +34,8 @@ use infer_cuda_kernels::contract::{
     TreeConvPlan, TreeConvVerify, TreeDecodeBf16Buffers, TreeDecodeBuffers, TreeDecodePlan,
     TreeDeltaCommit, TreeDeltaPlan, TreeDeltaVerify, TreeKvCompactBuffers, TreeKvCompactPlan,
 };
-use infer_ir::{DataflowGraph, TensorNode, TensorOp};
+use infer_ir::{DataflowGraph, TensorNode};
+use infer_kernel_api::abi::NodeArgs;
 use std::collections::BTreeSet;
 use std::slice::from_ref;
 
@@ -365,22 +367,18 @@ fn record_tree_attention_append(
 
 fn record_tree_attention(
     scope: &Recording<'_>,
-    node: &TensorNode,
+    (node, args): (&TensorNode, &NodeArgs),
     arena: &ActivationArena,
     refs: &SelfDraftPoolRefs<'_>,
     buffers: &SelfDraftBuffers,
     (pass, slots, budget): (PassKind, usize, usize),
 ) -> Result<()> {
-    let TensorOp::Attention {
-        query_heads,
-        kv_heads,
-        head_dim,
-        window,
-        ..
-    } = node.op
-    else {
+    let NodeArgs::Attention { attention, .. } = args else {
         return Err(error("expected attention node"));
     };
+    let query_heads = attention.query_heads as usize;
+    let kv_heads = attention.kv_heads as usize;
+    let head_dim = attention.head_dim as usize;
     let cache = slot_kv_cache(
         refs.weights,
         refs.roots,
@@ -417,7 +415,7 @@ fn record_tree_attention(
             heads: query_heads,
             kv_heads,
             dim: head_dim,
-            window: i32::try_from(window.unwrap_or(0)).map_err(error)?,
+            window: i32::try_from(attention.window).map_err(error)?,
             block: KV_BLOCK_TOKENS,
         },
         slots,
@@ -460,16 +458,16 @@ fn record_tree_attention(
 
 fn record_tree_conv(
     scope: &Recording<'_>,
-    index: usize,
-    node: &TensorNode,
+    (index, node, args): (usize, &TensorNode, &NodeArgs),
     arena: &ActivationArena,
     refs: &SelfDraftPoolRefs<'_>,
     buffers: &SelfDraftBuffers,
     (stage, slots, budget): (bool, usize, usize),
 ) -> Result<()> {
-    let TensorOp::Conv { channels, .. } = node.op else {
+    let NodeArgs::Conv(conv) = args else {
         return Err(error("expected conv node"));
     };
+    let channels = conv.channels as usize;
     let [h0, h1, h2] = refs
         .roots
         .get(&node.states[0])
@@ -534,21 +532,13 @@ fn record_tree_conv(
 
 fn record_tree_delta(
     scope: &Recording<'_>,
-    index: usize,
-    node: &TensorNode,
+    (index, node, args): (usize, &TensorNode, &NodeArgs),
     arena: &ActivationArena,
     refs: &SelfDraftPoolRefs<'_>,
     buffers: &SelfDraftBuffers,
     (stage, slots, budget): (bool, usize, usize),
 ) -> Result<()> {
-    let TensorOp::Delta {
-        key_heads,
-        value_heads,
-        key_dim,
-        value_order,
-        ..
-    } = node.op
-    else {
+    let NodeArgs::Delta(delta) = args else {
         return Err(error("expected delta node"));
     };
     let [delta_state] = refs
@@ -571,10 +561,10 @@ fn record_tree_delta(
     let plan = TreeDeltaPlan {
         slots,
         nodes: budget,
-        key_heads,
-        value_heads,
-        key_run: value_order.key_run(key_heads, value_heads),
-        dim: key_dim,
+        key_heads: delta.key_heads as usize,
+        value_heads: delta.value_heads as usize,
+        key_run: delta.key_run as usize,
+        dim: delta.key_dim as usize,
     };
     let pool = &refs.weights.kernels.recurrent_pool;
     if arena.activation_bf16(node.outputs[0]).is_ok() {
@@ -621,14 +611,14 @@ fn record_tree_delta(
 fn record_batched_node(
     device: &CudaDevice,
     scope: &Recording<'_>,
-    node: &TensorNode,
+    (node, args): (&TensorNode, &NodeArgs),
     arena: &mut ActivationArena,
     refs: &mut SelfDraftPoolRefs<'_>,
     metadata: &Allocation<i32>,
     slots: usize,
 ) -> Result<()> {
-    if matches!(node.op, TensorOp::Rope { .. }) {
-        if !rope::record(scope, node, arena, refs.weights, metadata)? {
+    if let NodeArgs::Rope(rope) = args {
+        if !rope::record(scope, node, rope, arena, refs.weights, metadata)? {
             return Err(error("lowered self-draft rope declined"));
         }
         return Ok(());
@@ -650,13 +640,13 @@ fn record_batched_node(
         fusion: &mut refs.lane_fusion[0],
         mode: CaptureMode::Verification { slots },
     }
-    .record(node)
+    .record(node, args)
 }
 
 fn record_per_lane_node(
     device: &CudaDevice,
     scope: &Recording<'_>,
-    node: &TensorNode,
+    (node, args): (&TensorNode, &NodeArgs),
     arena: &mut ActivationArena,
     refs: &mut SelfDraftPoolRefs<'_>,
     metadata: &Allocation<i32>,
@@ -682,7 +672,7 @@ fn record_per_lane_node(
             fusion: &mut refs.lane_fusion[lane],
             mode: CaptureMode::Row(lane),
         }
-        .record_row(node, lane)?;
+        .record_row(node, args, lane)?;
     }
     Ok(())
 }
@@ -722,6 +712,33 @@ fn lower_self_draft_pass(
     )
 }
 
+fn maybe_record_lora_overlay(
+    device: &CudaDevice,
+    scope: &Recording<'_>,
+    node: &TensorNode,
+    arena: &ActivationArena,
+    refs: &SelfDraftPoolRefs<'_>,
+    buffers: &SelfDraftBuffers,
+    lanes: usize,
+) -> Result<()> {
+    if let Some(target_key) = buffers.lora_targets.get(&node.inputs[1])
+        && let Some(lora) = buffers.lora.as_ref()
+    {
+        record_lora_overlay(
+            device,
+            scope,
+            node,
+            arena,
+            &refs.draft.adapter,
+            target_key,
+            lora,
+            refs.vendor,
+            lanes,
+        )?;
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Emits one lowered node in a self-draft tree pass across shared pool buffers"
@@ -729,7 +746,7 @@ fn lower_self_draft_pass(
 fn emit_pass_node(
     device: &CudaDevice,
     scope: &Recording<'_>,
-    (index, node, plan): (usize, &TensorNode, NodePlan),
+    (index, node, args, plan): (usize, &TensorNode, &NodeArgs, NodePlan),
     arena: &mut ActivationArena,
     refs: &mut SelfDraftPoolRefs<'_>,
     buffers: &SelfDraftBuffers,
@@ -749,21 +766,8 @@ fn emit_pass_node(
             )? {
                 return Err(error("lowered self-draft MLP declined"));
             }
-            if matches!(pass, PassKind::Draft)
-                && let Some(target_key) = buffers.lora_targets.get(&node.inputs[1])
-                && let Some(lora) = buffers.lora.as_ref()
-            {
-                record_lora_overlay(
-                    device,
-                    scope,
-                    node,
-                    arena,
-                    &refs.draft.adapter,
-                    target_key,
-                    lora,
-                    refs.vendor,
-                    lanes,
-                )?;
+            if matches!(pass, PassKind::Draft) {
+                maybe_record_lora_overlay(device, scope, node, arena, refs, buffers, lanes)?;
             }
             Ok(())
         }
@@ -781,31 +785,22 @@ fn emit_pass_node(
                 (refs.nvfp4, vendor_ref),
                 None,
             )?;
-            if lora_overlay
-                && let Some(target_key) = buffers.lora_targets.get(&node.inputs[1])
-                && let Some(lora) = buffers.lora.as_ref()
-            {
-                record_lora_overlay(
-                    device,
-                    scope,
-                    node,
-                    arena,
-                    &refs.draft.adapter,
-                    target_key,
-                    lora,
-                    refs.vendor,
-                    lanes,
-                )?;
+            if lora_overlay {
+                maybe_record_lora_overlay(device, scope, node, arena, refs, buffers, lanes)?;
             }
             Ok(())
         }
-        NodePlan::Attention(AttentionPlan::Tree) => {
-            record_tree_attention(scope, node, arena, refs, buffers, (pass, slots, budget))
-        }
+        NodePlan::Attention(AttentionPlan::Tree) => record_tree_attention(
+            scope,
+            (node, args),
+            arena,
+            refs,
+            buffers,
+            (pass, slots, budget),
+        ),
         NodePlan::Recurrent(RecurrentPlan::TreeConv { stage }) => record_tree_conv(
             scope,
-            index,
-            node,
+            (index, node, args),
             arena,
             refs,
             buffers,
@@ -813,17 +808,24 @@ fn emit_pass_node(
         ),
         NodePlan::Recurrent(RecurrentPlan::TreeDelta { stage }) => record_tree_delta(
             scope,
-            index,
-            node,
+            (index, node, args),
             arena,
             refs,
             buffers,
             (stage, slots, budget),
         ),
-        NodePlan::Batched => record_batched_node(device, scope, node, arena, refs, metadata, slots),
-        NodePlan::PerLane => {
-            record_per_lane_node(device, scope, node, arena, refs, metadata, (slots, budget))
+        NodePlan::Batched => {
+            record_batched_node(device, scope, (node, args), arena, refs, metadata, slots)
         }
+        NodePlan::PerLane => record_per_lane_node(
+            device,
+            scope,
+            (node, args),
+            arena,
+            refs,
+            metadata,
+            (slots, budget),
+        ),
         NodePlan::Fused(_)
         | NodePlan::Projection(_)
         | NodePlan::Attention(_)
@@ -857,10 +859,11 @@ fn capture_pass(
     refs.nvfp4.begin_quant_capture();
     let result = device.tile().capture(|scope| {
         while let Some((index, node, plan)) = walk.next(scope, refs.nvfp4)? {
+            let args = walk.args(index)?;
             emit_pass_node(
                 device,
                 scope,
-                (index, node, plan),
+                (index, node, args, plan),
                 arena,
                 refs,
                 buffers,
@@ -980,17 +983,16 @@ fn record_draft_tail(
 
 fn record_commit_attention(
     scope: &Recording<'_>,
-    node: &TensorNode,
+    (node, args): (&TensorNode, &NodeArgs),
     refs: &SelfDraftPoolRefs<'_>,
     buffers: &SelfDraftBuffers,
     (slots, budget): (usize, usize),
 ) -> Result<()> {
-    let TensorOp::Attention {
-        kv_heads, head_dim, ..
-    } = node.op
-    else {
+    let NodeArgs::Attention { attention, .. } = args else {
         return Ok(());
     };
+    let kv_heads = attention.kv_heads as usize;
+    let head_dim = attention.head_dim as usize;
     let cache = slot_kv_cache(
         refs.weights,
         refs.roots,
@@ -1024,14 +1026,13 @@ fn record_commit_attention(
 
 fn record_commit_recurrent(
     scope: &Recording<'_>,
-    index: usize,
-    node: &TensorNode,
+    (index, node, args): (usize, &TensorNode, &NodeArgs),
     refs: &SelfDraftPoolRefs<'_>,
     buffers: &SelfDraftBuffers,
     (slots, budget): (usize, usize),
 ) -> Result<()> {
-    match node.op {
-        TensorOp::Conv { channels, .. } => {
+    match args {
+        NodeArgs::Conv(conv) => {
             let Some(staged) = buffers.recurrent.conv.get(&index) else {
                 return Ok(());
             };
@@ -1051,7 +1052,7 @@ fn record_commit_recurrent(
                     TreeConvPlan {
                         slots,
                         nodes: budget,
-                        channels,
+                        channels: conv.channels as usize,
                     },
                     TreeConvCommit {
                         history: [buffer(h0)?, buffer(h1)?, buffer(h2)?],
@@ -1062,13 +1063,7 @@ fn record_commit_recurrent(
                 )
                 .map_err(error)
         }
-        TensorOp::Delta {
-            key_heads,
-            value_heads,
-            key_dim,
-            value_order,
-            ..
-        } => {
+        NodeArgs::Delta(delta) => {
             let Some([qkv, beta, alpha]) = buffers.recurrent.delta.get(&index) else {
                 return Ok(());
             };
@@ -1089,10 +1084,10 @@ fn record_commit_recurrent(
                     TreeDeltaPlan {
                         slots,
                         nodes: budget,
-                        key_heads,
-                        value_heads,
-                        key_run: value_order.key_run(key_heads, value_heads),
-                        dim: key_dim,
+                        key_heads: delta.key_heads as usize,
+                        value_heads: delta.value_heads as usize,
+                        key_run: delta.key_run as usize,
+                        dim: delta.key_dim as usize,
                     },
                     TreeDeltaCommit {
                         state: delta_state.buffer(),
@@ -1112,16 +1107,17 @@ fn record_commit_recurrent(
 
 fn record_commit_node(
     scope: &Recording<'_>,
-    index: usize,
-    node: &TensorNode,
+    (index, node, args): (usize, &TensorNode, &NodeArgs),
     refs: &SelfDraftPoolRefs<'_>,
     buffers: &SelfDraftBuffers,
     dims: (usize, usize),
 ) -> Result<()> {
-    match node.op {
-        TensorOp::Attention { .. } => record_commit_attention(scope, node, refs, buffers, dims),
-        TensorOp::Conv { .. } | TensorOp::Delta { .. } => {
-            record_commit_recurrent(scope, index, node, refs, buffers, dims)
+    match args {
+        NodeArgs::Attention { .. } => {
+            record_commit_attention(scope, (node, args), refs, buffers, dims)
+        }
+        NodeArgs::Conv(_) | NodeArgs::Delta(_) => {
+            record_commit_recurrent(scope, (index, node, args), refs, buffers, dims)
         }
         _ => Ok(()),
     }
@@ -1323,9 +1319,18 @@ impl SelfDraftGraph {
             (&hidden, &logits),
             (slots, budget),
         )?;
+        let node_args = lower_node_args(refs.graph);
         let commit_graph = device.tile().capture(|scope| {
-            for (index, node) in refs.graph.nodes.iter().enumerate() {
-                record_commit_node(scope, index, node, refs, &buffers, (slots, budget))?;
+            for (index, (node, args)) in refs.graph.nodes.iter().zip(node_args.iter()).enumerate() {
+                if let Some(args) = args {
+                    record_commit_node(
+                        scope,
+                        (index, node, args),
+                        refs,
+                        &buffers,
+                        (slots, budget),
+                    )?;
+                }
             }
             Ok(())
         })?;

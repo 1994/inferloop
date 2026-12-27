@@ -128,6 +128,7 @@ pub fn default_rules() -> Vec<Box<dyn FusionRule>> {
         Box::new(RouteExpertSwiGLURule),
         Box::new(AttentionInputsRule),
         Box::new(NormRopeRule),
+        Box::new(NormConsumerRule),
         Box::new(NormProjectionRule),
         Box::new(SiblingProjectionRule),
         Box::new(ElementwiseChainRule),
@@ -627,6 +628,35 @@ impl FusionRule for NormRopeRule {
             inputs,
             outputs,
             kind: FusedRegionKind::NormRope(rope),
+        })
+    }
+}
+
+struct NormConsumerRule;
+
+impl FusionRule for NormConsumerRule {
+    fn name(&self) -> &'static str {
+        "norm_consumer"
+    }
+
+    fn try_match(
+        &self,
+        graph: &DataflowGraph,
+        index: usize,
+        claimed: &[bool],
+    ) -> Option<FusedRegion> {
+        let run = FusedRun::at(graph, index)?;
+        let FusedRun::NormConsumer(consumer) = run else {
+            return None;
+        };
+        consumer.residual?;
+        let end = index + run.nodes();
+        all_unclaimed(claimed, index..end).then(|| FusedRegion {
+            anchor: index,
+            nodes: (index..end).collect(),
+            inputs: run.inputs(),
+            outputs: run.outputs(),
+            kind: FusedRegionKind::NormConsumer(consumer),
         })
     }
 }

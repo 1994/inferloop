@@ -11,9 +11,9 @@ use infer_cuda_kernels::contract::{
     hc_up_gate_columns_supported, scatter_norm_width_supported,
 };
 use infer_ir::{
-    DataflowGraph, FusedRun, GateActivation, GatedProduct, ScatterNorm, TensorNode, TensorOp,
-    TensorSpec,
+    DataflowGraph, FusedRun, GateActivation, GatedProduct, ScatterNorm, TensorNode, TensorSpec,
 };
+use infer_kernel_api::abi::NodeArgs;
 
 /// Nodes covered by the 2-node `[ScaleConst, Silu]` output gate.
 const SCALED_SILU_NODES: usize = 2;
@@ -390,6 +390,7 @@ impl Capture<'_> {
     pub(super) fn record_stream_residual(
         &self,
         node: &TensorNode,
+        args: &NodeArgs,
         output: &SlotMemory,
     ) -> Result<()> {
         let kernels = &*self.weights.kernels.stream_residual;
@@ -400,47 +401,52 @@ impl Capture<'_> {
             streams,
             width,
         };
-        match node.op {
-            TensorOp::ScaleConst { scale } => {
+        match args {
+            NodeArgs::ScaleConst(scale) => {
                 kernels
-                    .scale_const(self.scope, out, self.input_float(node.inputs[0])?, scale)
+                    .scale_const(
+                        self.scope,
+                        out,
+                        self.input_float(node.inputs[0])?,
+                        scale.scale,
+                    )
                     .map_err(error)?;
             }
-            TensorOp::StreamBroadcast { streams } => {
+            NodeArgs::StreamBroadcast(broadcast) => {
                 let x = self.input_float(node.inputs[0])?;
                 kernels
-                    .stream_broadcast(self.scope, out, x, shape(streams, x.len() / rows))
+                    .stream_broadcast(
+                        self.scope,
+                        out,
+                        x,
+                        shape(broadcast.streams as usize, x.len() / rows),
+                    )
                     .map_err(error)?;
             }
-            TensorOp::GroupedRmsNorm {
-                streams,
-                head_dim,
-                epsilon,
-                ..
-            } => {
+            NodeArgs::GroupedRmsNorm(norm) => {
                 kernels
                     .grouped_rms_norm(
                         self.scope,
                         out,
                         self.input_float(node.inputs[0])?,
                         self.input_buffer(node.inputs[1])?,
-                        shape(streams, head_dim),
-                        epsilon,
+                        shape(norm.streams as usize, norm.head_dim as usize),
+                        norm.epsilon,
                     )
                     .map_err(error)?;
             }
-            TensorOp::StreamGateMean { streams } => {
+            NodeArgs::StreamGateMean(gate) => {
                 kernels
                     .stream_gate_mean(
                         self.scope,
                         out,
                         self.input_float(node.inputs[0])?,
                         self.input_float(node.inputs[1])?,
-                        shape(streams, out.len() / rows),
+                        shape(gate.streams as usize, out.len() / rows),
                     )
                     .map_err(error)?;
             }
-            TensorOp::StreamScatterAdd { streams } => {
+            NodeArgs::StreamScatterAdd(scatter) => {
                 let block_out = self.input_float(node.inputs[1])?;
                 kernels
                     .stream_scatter_add(
@@ -449,7 +455,7 @@ impl Capture<'_> {
                         self.input_float(node.inputs[0])?,
                         block_out,
                         self.input_float(node.inputs[2])?,
-                        shape(streams, block_out.len() / rows),
+                        shape(scatter.streams as usize, block_out.len() / rows),
                     )
                     .map_err(error)?;
             }

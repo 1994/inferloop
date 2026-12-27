@@ -761,3 +761,41 @@ fn partitioner_recognizes_attention_inputs() -> Result<()> {
     assert_eq!(second, second);
     Ok(())
 }
+
+#[test]
+fn partitioner_recognizes_norm_consumer_with_residual_add() -> Result<()> {
+    let mut b = GraphBuilder::new();
+    let lhs = b.weight("lhs", &[16])?;
+    let rhs = b.weight("rhs", &[16])?;
+    let norm_w = b.weight("norm", &[16])?;
+    let w_q = b.weight("wq", &[16, 16])?;
+    let w_k = b.weight("wk", &[16, 16])?;
+    let updated = b.push(Some(0), TensorOp::Add, vec![lhs, rhs], 16)?;
+    let normed = b.push(
+        Some(0),
+        TensorOp::Norm {
+            head_dim: 16,
+            epsilon: 1e-6,
+            offset: 0.0,
+        },
+        vec![updated, norm_w],
+        16,
+    )?;
+    let q = b.push(Some(0), TensorOp::Linear, vec![normed, w_q], 16)?;
+    let k = b.push(Some(0), TensorOp::Linear, vec![normed, w_k], 16)?;
+    let out = b.push(Some(0), TensorOp::Add, vec![q, k], 16)?;
+    let graph = b.finish(out, None)?;
+    let (plan, _) = plan_graph(None, &graph, &PrecisionPlan::f32(), &device_caps())?;
+    assert_complete_partition(graph.nodes.len(), &plan);
+    let step = plan.step_at(0).expect("norm consumer anchor at node 0");
+    match &step.step {
+        PlanStep::Fused(region) => {
+            assert_eq!(region.kind_label(), "norm_consumer");
+            assert_eq!(region.nodes, vec![0, 1]);
+            assert_eq!(region.outputs, vec![updated, normed]);
+        }
+        PlanStep::Single { .. } => panic!("expected NormConsumer at node 0"),
+    }
+    assert_eq!(plan.sibling_projection_pairs(), vec![(2, 3)]);
+    Ok(())
+}

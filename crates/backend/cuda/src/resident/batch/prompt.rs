@@ -30,7 +30,8 @@ use crate::resident::walk::{GraphWalk, MlpMerging, QuantReuse};
 use crate::resident::{ActivationArena, ActivationDtype};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::{EmbeddingBatchPlan, MediaFeatureRowsPlan, Recording};
-use infer_ir::{RouteScoring, TensorNode, TensorOp};
+use infer_ir::TensorNode;
+use infer_kernel_api::abi::{MediaFeatureArgs, NodeArgs};
 use infer_spi::media::mrope::ROTARY_AXES;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -487,7 +488,13 @@ impl BatchBuilder<'_> {
                             &mut None,
                             CaptureMode::Batched,
                         )?
-                        .record_fused_run(graph, index, kind, RunState::External)?;
+                        .record_fused_run(
+                            graph,
+                            index,
+                            walk.all_args(),
+                            kind,
+                            RunState::External,
+                        )?;
                     if covered != expected {
                         return Err(error("lowered prompt fused run span mismatch"));
                     }
@@ -532,9 +539,10 @@ impl BatchBuilder<'_> {
             }
             other => {
                 self.clear_narrow_cache();
+                let args = walk.args(index)?;
                 self.emit_prompt_non_fused(
                     scope,
-                    (node, other),
+                    (node, args, other),
                     arena,
                     (metadata_rows, metadata_batch, prefill_info, prefill_rotary),
                     recurrent,
@@ -623,9 +631,7 @@ impl BatchBuilder<'_> {
         metadata_batch: &Allocation<i32>,
     ) -> Result<bool> {
         let lanes = arena.lanes();
-        let (TensorOp::Embedding, None, Some(external)) =
-            (&node.op, &self.weights.fusion, self.lane_external_owner)
-        else {
+        let (None, Some(external)) = (&self.weights.fusion, self.lane_external_owner) else {
             return Ok(false);
         };
         let Some(weight) = self.weights.embeddings.get(&node.inputs[0]) else {
@@ -693,19 +699,20 @@ impl BatchBuilder<'_> {
         &self,
         scope: &Recording<'_>,
         node: &TensorNode,
+        media: &MediaFeatureArgs,
         arena: &ActivationArena,
         metadata_batch: &Allocation<i32>,
     ) -> Result<bool> {
-        let (TensorOp::MediaFeature { index }, Some(store)) = (&node.op, self.media_features)
-        else {
+        let Some(store) = self.media_features else {
             return Ok(false);
         };
+        let index = media.index as usize;
         let lanes = arena.lanes();
         let size = arena.get(node.outputs[0]).map_err(error)?.len();
         let dimension = size / lanes;
         let levels = self.graph.media_features();
         let store_lanes = store.len() / (levels * dimension).max(1);
-        if size != lanes * dimension || lanes > store_lanes || *index >= levels {
+        if size != lanes * dimension || lanes > store_lanes || index >= levels {
             return Err(error("media feature store geometry"));
         }
         let start = index * store_lanes * dimension;
@@ -750,7 +757,7 @@ impl BatchBuilder<'_> {
     fn emit_prompt_recurrent(
         &mut self,
         scope: &Recording<'_>,
-        (node, rec_plan): (&TensorNode, RecurrentPlan),
+        (node, args, rec_plan): (&TensorNode, &NodeArgs, RecurrentPlan),
         arena: &mut ActivationArena,
         prefill_info: &Allocation<i32>,
         recurrent: &mut recurrent_prefill::Workspace,
@@ -765,7 +772,7 @@ impl BatchBuilder<'_> {
         )?;
         match rec_plan {
             RecurrentPlan::ConvPrefill => {
-                let recurrence = Recurrence::of(&node.op)?
+                let recurrence = Recurrence::from_args(args)?
                     .ok_or_else(|| error("expected conv recurrence for ConvPrefill"))?;
                 recurrent.record(
                     scope,
@@ -778,7 +785,7 @@ impl BatchBuilder<'_> {
                 )
             }
             RecurrentPlan::DeltaChunked { block, wy } => {
-                let recurrence = Recurrence::of(&node.op)?
+                let recurrence = Recurrence::from_args(args)?
                     .ok_or_else(|| error("expected delta recurrence for DeltaChunked"))?;
                 recurrent.record(
                     scope,
@@ -792,7 +799,7 @@ impl BatchBuilder<'_> {
             }
             RecurrentPlan::ShortConv | RecurrentPlan::DilatedConv => self
                 .batch_capture(scope, arena, prefill_info, &mut None, CaptureMode::Prefill)?
-                .record_recurrent_lowering(node, RecurrentLowering::Step),
+                .record_recurrent_lowering(node, args, RecurrentLowering::Step),
             _ => Err(error("unexpected prompt recurrent plan")),
         }
     }
@@ -800,16 +807,20 @@ impl BatchBuilder<'_> {
     fn emit_prompt_non_fused(
         &mut self,
         scope: &Recording<'_>,
-        (node, plan): (&TensorNode, NodePlan),
+        (node, args, plan): (&TensorNode, &NodeArgs, NodePlan),
         arena: &mut ActivationArena,
         metadata: PromptMetadata<'_>,
         recurrent: &mut recurrent_prefill::Workspace,
     ) -> Result<()> {
         let (metadata_rows, metadata_batch, prefill_info, prefill_rotary) = metadata;
         match plan {
-            NodePlan::Recurrent(rec_plan) => {
-                self.emit_prompt_recurrent(scope, (node, rec_plan), arena, prefill_info, recurrent)
-            }
+            NodePlan::Recurrent(rec_plan) => self.emit_prompt_recurrent(
+                scope,
+                (node, args, rec_plan),
+                arena,
+                prefill_info,
+                recurrent,
+            ),
             NodePlan::Attention(attn_plan) => {
                 if let AttentionPlan::PerLane(kind) = attn_plan {
                     let lowering = kind.capture_lowering();
@@ -835,6 +846,7 @@ impl BatchBuilder<'_> {
             NodePlan::Batched => self.emit_prompt_batched(
                 scope,
                 node,
+                args,
                 arena,
                 (metadata_rows, metadata_batch, prefill_info, prefill_rotary),
             ),
@@ -849,7 +861,7 @@ impl BatchBuilder<'_> {
                 )?;
                 for (lane, meta) in metadata_rows.iter().enumerate().take(self.width) {
                     self.lane_capture(scope, arena, meta, LaneMode::Row(lane), LaneState::Program)?
-                        .record_row(node, lane)?;
+                        .record_row(node, args, lane)?;
                 }
                 Ok(())
             }
@@ -861,36 +873,34 @@ impl BatchBuilder<'_> {
         &mut self,
         scope: &Recording<'_>,
         node: &TensorNode,
+        args: &NodeArgs,
         arena: &mut ActivationArena,
         (metadata_rows, metadata_batch, prefill_info, prefill_rotary): PromptMetadata<'_>,
     ) -> Result<()> {
-        match node.op {
-            TensorOp::Embedding => {
+        match args {
+            NodeArgs::Embedding(_) => {
                 if !self.record_prompt_embedding(scope, node, arena, metadata_batch)? {
                     return Err(error("lowered prompt embedding declined"));
                 }
                 Ok(())
             }
-            TensorOp::MediaFeature { .. } if self.media_features.is_some() => {
-                if !self.record_prompt_media_feature(scope, node, arena, metadata_batch)? {
+            NodeArgs::MediaFeature(media) if self.media_features.is_some() => {
+                if !self.record_prompt_media_feature(scope, node, media, arena, metadata_batch)? {
                     return Err(error("lowered prompt media feature declined"));
                 }
                 Ok(())
             }
-            TensorOp::Rope { .. } => {
+            NodeArgs::Rope(_) => {
                 let (metadata, mode) = prefill_rotary
                     .map_or((prefill_info, CaptureMode::Prefill), |rotary| {
                         (rotary, CaptureMode::PrefillRotary)
                     });
                 self.batch_capture(scope, arena, metadata, &mut None, mode)?
-                    .record(node)
+                    .record(node, args)
             }
-            TensorOp::MoeRoute {
-                scoring: RouteScoring::Sigmoid { .. },
-                ..
-            } => self
+            NodeArgs::MoeRoute(route) if route.sigmoid != 0 => self
                 .batch_capture(scope, arena, prefill_info, &mut None, CaptureMode::Prefill)?
-                .record(node),
+                .record(node, args),
             _ => self
                 .batch_capture(
                     scope,
@@ -899,7 +909,7 @@ impl BatchBuilder<'_> {
                     &mut None,
                     CaptureMode::Batched,
                 )?
-                .record(node),
+                .record(node, args),
         }
     }
 }

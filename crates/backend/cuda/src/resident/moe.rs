@@ -8,7 +8,8 @@ use infer_cuda_kernels::contract::{
     Buffer, ExpertPlan, ExpertStaging, ExpertSwigluRecorded, FloatBuffer, RouteCompaction,
     RoutePlan,
 };
-use infer_ir::{DataflowGraph, FusedRun, RouteScoring, TensorNode, TensorOp};
+use infer_ir::{DataflowGraph, FusedRun, TensorNode, TensorOp};
+use infer_kernel_api::abi::NodeArgs;
 use std::collections::BTreeMap;
 
 /// Existing supported routing reduction extent; this is a shape legality bound.
@@ -17,52 +18,58 @@ const MAX_ROUTING_EXPERTS: usize = 4096;
 const SWIGLU_FUSED_NODES: usize = 4;
 
 impl Capture<'_> {
-    pub(super) fn record_moe(&self, node: &TensorNode, output: &SlotMemory) -> Result<()> {
-        match node.op {
-            TensorOp::MoeRoute {
-                scoring: RouteScoring::Sigmoid { .. },
-                ..
-            } => self.record_sigmoid_route(node, output),
-            TensorOp::MoeRoute {
-                experts,
-                active,
-                normalize,
-                scoring: RouteScoring::Softmax,
-            } => self
+    pub(super) fn record_moe(
+        &self,
+        node: &TensorNode,
+        args: &NodeArgs,
+        output: &SlotMemory,
+    ) -> Result<()> {
+        match args {
+            NodeArgs::MoeRoute(route) if route.sigmoid != 0 => {
+                self.record_sigmoid_route(node, route, output)
+            }
+            NodeArgs::MoeRoute(route) => self
                 .weights
                 .kernels
                 .moe
                 .route(
                     self.scope,
                     &RoutePlan {
-                        experts,
-                        active,
-                        normalize,
+                        experts: route.experts as usize,
+                        active: route.active as usize,
+                        normalize: route.normalize != 0,
                     },
                     buffer(output)?,
                     self.input_buffer(node.inputs[0])?,
                 )
                 .map_err(error),
-            TensorOp::MoeCombine { active, hidden } => {
+            NodeArgs::MoeCombine(combine) => {
                 let combined = self.input_buffer(node.inputs[0])?;
                 let routes = self.input_buffer(node.inputs[1])?;
                 self.leave_expert_island(output, |out| {
                     self.weights
                         .kernels
                         .moe
-                        .combine(self.scope, (active, hidden), out, combined, routes)
+                        .combine(
+                            self.scope,
+                            (combine.active as usize, combine.hidden as usize),
+                            out,
+                            combined,
+                            routes,
+                        )
                         .map(|()| true)
                         .map_err(error)
                 })
                 .map(|_| ())
             }
-            TensorOp::ExpertLinear {
-                experts: _,
-                active,
-                input,
-                output: rows,
-                routed_input,
-            } => self.record_experts(node, output, active, input, rows, routed_input),
+            NodeArgs::ExpertLinear(expert) => self.record_experts(
+                node,
+                output,
+                expert.active as usize,
+                expert.inputs as usize,
+                expert.outputs as usize,
+                expert.routed != 0,
+            ),
             _ => Err(error("MoE capture operation")),
         }
     }

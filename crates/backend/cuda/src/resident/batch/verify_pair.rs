@@ -25,7 +25,8 @@ use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{
     DecodePlan, Recording, VerifyDecodeBf16Buffers, VerifyDecodeBuffers,
 };
-use infer_ir::{StateKind, TensorNode, TensorOp, TensorStorage};
+use infer_ir::{StateKind, TensorNode, TensorStorage};
+use infer_kernel_api::abi::NodeArgs;
 use infer_spi::media::mrope::ROTARY_AXES;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -241,16 +242,10 @@ impl BatchBuilder<'_> {
         &mut self,
         scope: &Recording<'_>,
         node: &TensorNode,
+        args: &NodeArgs,
         lanes: &mut [Lane],
     ) -> Result<()> {
-        let TensorOp::Attention {
-            query_heads,
-            kv_heads,
-            head_dim,
-            window,
-            ..
-        } = node.op
-        else {
+        let NodeArgs::Attention { attention, .. } = args else {
             return Err(error("expected attention"));
         };
         let id = *node
@@ -273,10 +268,10 @@ impl BatchBuilder<'_> {
             .ok_or_else(|| error("verification FP8 state"))?;
         let (query, output) = (node.inputs[0], node.outputs[0]);
         let decode = DecodePlan {
-            heads: query_heads,
-            kv_heads,
-            dim: head_dim,
-            window: i32::try_from(window.unwrap_or(0)).map_err(error)?,
+            heads: attention.query_heads as usize,
+            kv_heads: attention.kv_heads as usize,
+            dim: attention.head_dim as usize,
+            window: i32::try_from(attention.window).map_err(error)?,
             block: KV_BLOCK_TOKENS,
         };
         if lanes[0].arena.activation_bf16(output).is_ok() {
@@ -358,7 +353,7 @@ impl BatchBuilder<'_> {
     fn record_verify_pair_lanes(
         &mut self,
         scope: &Recording<'_>,
-        node: &TensorNode,
+        (node, args): (&TensorNode, &NodeArgs),
         lanes: &mut [Lane],
         logits: bool,
         prefill: Option<bool>,
@@ -387,16 +382,16 @@ impl BatchBuilder<'_> {
                 .and_then(|id| lane.checkpoints.get_mut(id));
             if let Some(snapshot) = snapshot {
                 if checkpoint::flat_checkpoint_enabled() {
-                    capture.record_flat_checkpoint(node, snapshot)?;
+                    capture.record_flat_checkpoint(node, args, snapshot)?;
                 } else {
-                    capture.record(node)?;
+                    capture.record(node, args)?;
                     let recording = scope;
                     for (output, input) in snapshot.iter().zip(&capture.states[&node.states[0]]) {
                         output.record_copy(recording, input).map_err(error)?;
                     }
                 }
             } else {
-                capture.record(node)?;
+                capture.record(node, args)?;
             }
         }
         Ok(())
@@ -416,7 +411,7 @@ impl BatchBuilder<'_> {
             GraphWalk::unmerged(graph, self.weights, lowered, QuantReuse::Disabled, None);
         self.nvfp4.end_quant_capture();
         let result = device.tile().capture(|scope| {
-            while let Some((_, node, plan)) = walk.next(scope, self.nvfp4)? {
+            while let Some((index, node, plan)) = walk.next(scope, self.nvfp4)? {
                 let logits = writes_logits(graph, node);
                 match plan {
                     NodePlan::Projection(ProjectionPlan::Slots { .. }) => {
@@ -433,6 +428,7 @@ impl BatchBuilder<'_> {
                         )?;
                     }
                     NodePlan::Batched => {
+                        let args = walk.args(index)?;
                         let arena = shared.as_deref_mut().ok_or_else(|| {
                             error("missing shared arena for lowered verify batch")
                         })?;
@@ -443,7 +439,7 @@ impl BatchBuilder<'_> {
                             &mut None,
                             CaptureMode::Batched,
                         )?
-                        .record(node)?;
+                        .record(node, args)?;
                     }
                     NodePlan::Projection(ProjectionPlan::GatheredRows) => {
                         batch_projection::record(
@@ -456,12 +452,14 @@ impl BatchBuilder<'_> {
                         )?;
                     }
                     NodePlan::Attention(AttentionPlan::Grouped) => {
-                        self.record_verify_attention(scope, node, lanes)?;
+                        let args = walk.args(index)?;
+                        self.record_verify_attention(scope, node, args, lanes)?;
                     }
                     NodePlan::Attention(AttentionPlan::PerLane(kind)) => {
+                        let args = walk.args(index)?;
                         self.record_verify_pair_lanes(
                             scope,
-                            node,
+                            (node, args),
                             lanes,
                             logits,
                             prefill,
@@ -469,7 +467,15 @@ impl BatchBuilder<'_> {
                         )?;
                     }
                     NodePlan::PerLane => {
-                        self.record_verify_pair_lanes(scope, node, lanes, logits, prefill, None)?;
+                        let args = walk.args(index)?;
+                        self.record_verify_pair_lanes(
+                            scope,
+                            (node, args),
+                            lanes,
+                            logits,
+                            prefill,
+                            None,
+                        )?;
                     }
                     NodePlan::Fused(_)
                     | NodePlan::Projection(_)

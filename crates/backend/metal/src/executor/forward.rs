@@ -30,9 +30,9 @@ use infer_ir::{
     TensorOp,
 };
 use infer_kernel_api::abi::{
-    AttentionArgs, EXPERT_BANK_SLOT, EXPERT_SCALE_SLOT, ExpertLinearArgs, GreedyTokenArgs,
-    INPUT_SLOTS, KvAppendArgs, LinearArgs, NodeArgs, PageGeometry, RowSpan, ScaleConstArgs,
-    StorageEncoding,
+    AttentionArgs, BinaryFunction, EXPERT_BANK_SLOT, EXPERT_SCALE_SLOT, ExpertLinearArgs,
+    GreedyTokenArgs, INPUT_SLOTS, KvAppendArgs, LinearArgs, NodeArgs, PageGeometry, RowSpan,
+    ScaleConstArgs, StorageEncoding,
 };
 use metal::{Buffer, MTLResourceUsage, ResourceRef};
 use std::array::from_fn;
@@ -230,6 +230,7 @@ impl MetalBackend {
                 prepared.push(logits);
             }
             FusedRegionKind::NormProjection(_)
+            | FusedRegionKind::NormConsumer(_)
             | FusedRegionKind::SiblingProjections(_)
             | FusedRegionKind::ElementwiseChain(_)
             | FusedRegionKind::StreamGateProjection(_)
@@ -471,7 +472,13 @@ impl MetalBackend {
                 vec![(Pipeline::GatedNorm, a.words().into(), groups, threads)]
             }
             NodeArgs::Unary(a) => vec![(Pipeline::Unary, a.words().into(), a.width, 0)],
-            NodeArgs::Binary(a) => vec![(Pipeline::Binary, a.words().into(), a.width, 0)],
+            NodeArgs::Binary(a) => {
+                if a.function == BinaryFunction::Subtract.code() {
+                    return Err(Error::unsupported("Metal binary subtract"));
+                }
+                vec![(Pipeline::Binary, a.words().into(), a.width, 0)]
+            }
+            NodeArgs::Concat(_) => return Err(Error::unsupported("Metal concat")),
             NodeArgs::ShortConv(_)
             | NodeArgs::DepthMix(_)
             | NodeArgs::HeadClip(_)

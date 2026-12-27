@@ -63,6 +63,12 @@ macro_rules! parameter_blocks {
             pub struct $name {
                 $( $(#[$field_meta])* pub $field: $ty, )*
             }
+            impl PartialEq for $name {
+                fn eq(&self, other: &Self) -> bool {
+                    self.words() == other.words()
+                }
+            }
+            impl Eq for $name {}
             impl $name {
                 /// Parameter words in declaration order.
                 pub const WORDS: usize = [$(stringify!($field)),*].len();
@@ -148,10 +154,12 @@ parameter_blocks! {
         width: u32,
         encodings: u32,
     }
-    /// Optional residual addition of externally encoded media features (`active != 0`).
+    /// Optional residual addition of externally encoded media features (`active != 0`) at level
+    /// `index`.
     MediaFeatureArgs {
         width: u32,
         active: u32,
+        index: u32,
     }
     /// Half-head paired 2D axial rotary embedding reading per-row `cos` (slot 1) and `sin` (slot 2).
     VisionRopeArgs {
@@ -241,6 +249,10 @@ parameter_blocks! {
     BinaryArgs {
         width: u32,
         function: u32,
+    }
+    /// Row-wise concatenation of two inputs into a `width`-wide output row.
+    ConcatArgs {
+        width: u32,
     }
     /// Elementwise product of the [`UnaryFunction`] `activation` of slot 0 with slot 1.
     GatedProductArgs {
@@ -753,9 +765,10 @@ impl UnaryFunction {
 pub enum BinaryFunction {
     Add,
     Multiply,
+    Subtract,
 }
 impl BinaryFunction {
-    const ALL: [Self; 2] = [Self::Add, Self::Multiply];
+    const ALL: [Self; 3] = [Self::Add, Self::Multiply, Self::Subtract];
     /// The function code kernels compare against.
     #[must_use]
     pub const fn code(self) -> u32 {
@@ -765,6 +778,7 @@ impl BinaryFunction {
         match self {
             Self::Add => "INFER_BINARY_ADD",
             Self::Multiply => "INFER_BINARY_MULTIPLY",
+            Self::Subtract => "INFER_BINARY_SUBTRACT",
         }
     }
 }

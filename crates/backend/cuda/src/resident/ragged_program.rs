@@ -7,6 +7,7 @@ use super::arena::ActivationArena;
 use super::attention_decode;
 use super::batch_projection;
 use super::capture::{Capture, CaptureMode};
+use super::dense_attention::{AttentionKind, AttentionNode};
 use super::lowered::facts::{ModelFacts, PreparedFacts};
 use super::lowered::{AttentionPlan, LoweredGraph, LoweringMode, NodePlan, RecurrentPlan};
 use super::narrow_kv::{NarrowCaches, NarrowElement};
@@ -52,6 +53,7 @@ use infer_cuda_kernels::contract::{
     Recording, RopeBf16Buffers, RopeBuffers, RopeMode, RopePlan,
 };
 use infer_ir::{DType, DataflowGraph, TensorNode, TensorOp};
+use infer_kernel_api::abi::{AttentionArgs, ConvArgs, DeltaArgs, NodeArgs, RopeArgs};
 use std::sync::Arc;
 
 /// Word offset of the two-word active-row header slice (`[max_kv_len, total_tokens]`).
@@ -477,25 +479,17 @@ fn attention_tile_config(
 fn check_attention_node(
     arch: Option<Arch>,
     node: &TensorNode,
+    attention: AttentionNode,
     weights: &ProgramWeights,
     binding: Option<&RaggedStateBinding<'_>>,
     info: &mut RaggedAttentionInfo,
 ) -> Result<()> {
-    let TensorOp::Attention {
-        query_heads,
-        kv_heads,
-        head_dim,
-        window,
-        bias,
-        sinks,
-        bidirectional,
-        scale,
-        sparse,
-    } = &node.op
-    else {
-        return Ok(());
+    let AttentionKind::Dense(dense) = attention.kind else {
+        return Err(Error::unsupported(
+            "ragged attention rejects bias, sinks, bidirectional, custom scale, or sparse",
+        ));
     };
-    if bias.is_some() || *sinks || *bidirectional || scale.is_some() || sparse.is_some() {
+    if attention.bidirectional || attention.scale.is_some() {
         return Err(Error::unsupported(
             "ragged attention rejects bias, sinks, bidirectional, custom scale, or sparse",
         ));
@@ -517,16 +511,16 @@ fn check_attention_node(
         .get(state_id)
         .ok_or_else(|| Error::unsupported("ragged attention requires KV scales"))?;
     if !catalog::geometry(
-        *query_heads,
-        *kv_heads,
-        *head_dim,
+        dense.query_heads,
+        dense.kv_heads,
+        dense.head_dim,
         FLASHINFER_LANE_MULTIPLE,
-        window.unwrap_or(0),
+        dense.window.unwrap_or(0),
     ) {
         return Err(Error::unsupported("ragged attention geometry unsupported"));
     }
-    let (cta_tile_q, is_nvfp4) = attention_tile_config(arch, element, *head_dim, *scales)?;
-    let group_size = query_heads / kv_heads;
+    let (cta_tile_q, is_nvfp4) = attention_tile_config(arch, element, dense.head_dim, *scales)?;
+    let group_size = dense.query_heads / dense.kv_heads;
     if info.has_attention && (info.group_size != group_size || info.cta_tile_q != cta_tile_q) {
         return Err(Error::unsupported(
             "ragged attention layers must share group_size and cta_tile_q",
@@ -535,8 +529,8 @@ fn check_attention_node(
     info.has_attention = true;
     info.group_size = group_size;
     info.cta_tile_q = cta_tile_q;
-    info.max_q_width = info.max_q_width.max(*query_heads * *head_dim);
-    info.max_kv_width = info.max_kv_width.max(*kv_heads * *head_dim);
+    info.max_q_width = info.max_q_width.max(dense.query_heads * dense.head_dim);
+    info.max_kv_width = info.max_kv_width.max(dense.kv_heads * dense.head_dim);
     info.uses_nvfp4_kv |= is_nvfp4;
     Ok(())
 }
@@ -678,6 +672,10 @@ fn check_eligible_graph(
         uses_nvfp4_kv: false,
     };
     for node in &graph.nodes {
+        if let Some(attention) = AttentionNode::of(node) {
+            check_attention_node(arch, node, attention, weights, binding, &mut info)?;
+            continue;
+        }
         match &node.op {
             TensorOp::ShortConv { .. }
             | TensorOp::DilatedConv { .. }
@@ -693,9 +691,6 @@ fn check_eligible_graph(
                 return Err(Error::unsupported(
                     "ragged program does not support this operator",
                 ));
-            }
-            TensorOp::Attention { .. } => {
-                check_attention_node(arch, node, weights, binding, &mut info)?;
             }
             TensorOp::Conv { .. } => check_conv_node(node, binding)?,
             TensorOp::Delta { .. } => check_delta_node(node, weights, binding)?,
@@ -928,19 +923,20 @@ impl CaptureContext<'_> {
         &self,
         scope: &Recording<'_>,
         node: &TensorNode,
+        rope: &RopeArgs,
         arena: &ActivationArena,
     ) -> Result<()> {
-        let TensorOp::Rope {
-            heads,
-            head_dim,
-            rotary_dim,
-            ..
-        } = node.op
-        else {
-            return Err(error("expected rope node"));
-        };
-        let half = rotary_dim / 2;
-        if heads == 0 || !half.is_power_of_two() || !head_dim.is_multiple_of(half) {
+        let head_dim = rope.head_dim as usize;
+        let half = (rope.rotary_dim as usize) / 2;
+        if head_dim == 0
+            || !rope.width.is_multiple_of(rope.head_dim)
+            || !half.is_power_of_two()
+            || !head_dim.is_multiple_of(half)
+        {
+            return Err(error("unsupported ragged rotary dimensions"));
+        }
+        let heads = (rope.width / rope.head_dim) as usize;
+        if heads == 0 {
             return Err(error("unsupported ragged rotary dimensions"));
         }
         let frequencies = self
@@ -1061,18 +1057,12 @@ impl CaptureContext<'_> {
         &self,
         scope: &Recording<'_>,
         node: &TensorNode,
+        attn: &AttentionArgs,
         arena: &ActivationArena,
     ) -> Result<()> {
-        let TensorOp::Attention {
-            query_heads,
-            kv_heads,
-            head_dim,
-            window,
-            ..
-        } = node.op
-        else {
-            return Err(error("expected attention node"));
-        };
+        let query_heads = attn.query_heads as usize;
+        let kv_heads = attn.kv_heads as usize;
+        let head_dim = attn.head_dim as usize;
         let mma = self
             .mma
             .ok_or_else(|| error("ragged MMA support missing"))?;
@@ -1094,7 +1084,7 @@ impl CaptureContext<'_> {
         let cache = kv_state.cache(scales);
         self.record_attention_append(scope, node, arena, cache, kv_heads)?;
         let descriptor = self.descriptors.attention_descriptor(self.bucket)?;
-        let win = i32::try_from(window.unwrap_or(0)).map_err(error)?;
+        let win = i32::try_from(attn.window).map_err(error)?;
         let shape = (query_heads, kv_heads, head_dim, self.bucket);
         let out_slot = arena.slot(node.outputs[0]).map_err(error)?;
         let out_mem = arena.memory(out_slot).map_err(error)?;
@@ -1162,11 +1152,10 @@ impl CaptureContext<'_> {
         &self,
         scope: &Recording<'_>,
         node: &TensorNode,
+        conv: &ConvArgs,
         arena: &ActivationArena,
     ) -> Result<()> {
-        let TensorOp::Conv { channels, .. } = node.op else {
-            return Err(error("expected conv node"));
-        };
+        let channels = conv.channels as usize;
         let state_id = node
             .states
             .first()
@@ -1238,18 +1227,9 @@ impl CaptureContext<'_> {
         &self,
         scope: &Recording<'_>,
         node: &TensorNode,
+        delta: &DeltaArgs,
         arena: &ActivationArena,
     ) -> Result<()> {
-        let TensorOp::Delta {
-            key_heads,
-            value_heads,
-            key_dim,
-            value_order,
-            ..
-        } = node.op
-        else {
-            return Err(error("expected delta node"));
-        };
         let state_id = node
             .states
             .first()
@@ -1273,10 +1253,10 @@ impl CaptureContext<'_> {
             .get(&node.inputs[DELTA_BIAS_INPUT])
             .ok_or_else(|| error("ragged delta bias missing"))?;
         let plan = RaggedDeltaPlan {
-            key_heads,
-            value_heads,
-            key_run: value_order.key_run(key_heads, value_heads),
-            dim: key_dim,
+            key_heads: delta.key_heads as usize,
+            value_heads: delta.value_heads as usize,
+            key_run: delta.key_run as usize,
+            dim: delta.key_dim as usize,
             rows: self.bucket,
             slots: self.binding.slots,
             max_segments: self.descriptors.layout.max_segments,
@@ -1377,21 +1357,31 @@ impl CaptureContext<'_> {
             }
             NodePlan::Attention(AttentionPlan::Ragged) => {
                 self.delegated.clear_narrow_cache();
-                self.record_attention(scope, node, arena)
+                let NodeArgs::Attention { attention, .. } = walk.args(index)? else {
+                    return Err(error("expected attention node args"));
+                };
+                self.record_attention(scope, node, attention, arena)
             }
             NodePlan::Recurrent(RecurrentPlan::RaggedConv) => {
                 self.delegated.clear_narrow_cache();
-                self.record_conv(scope, node, arena)
+                let NodeArgs::Conv(conv) = walk.args(index)? else {
+                    return Err(error("expected conv node args"));
+                };
+                self.record_conv(scope, node, conv, arena)
             }
             NodePlan::Recurrent(RecurrentPlan::RaggedDelta) => {
                 self.delegated.clear_narrow_cache();
-                self.record_delta(scope, node, arena)
+                let NodeArgs::Delta(delta) = walk.args(index)? else {
+                    return Err(error("expected delta node args"));
+                };
+                self.record_delta(scope, node, delta, arena)
             }
             NodePlan::Batched => {
                 self.delegated.clear_narrow_cache();
-                match node.op {
-                    TensorOp::Embedding => self.record_embedding(scope, node, arena),
-                    TensorOp::Rope { .. } => self.record_rope(scope, node, arena),
+                let args = walk.args(index)?;
+                match args {
+                    NodeArgs::Embedding(_) => self.record_embedding(scope, node, arena),
+                    NodeArgs::Rope(rope) => self.record_rope(scope, node, rope, arena),
                     _ => {
                         let mut no_fusion = None;
                         Capture {
@@ -1410,7 +1400,7 @@ impl CaptureContext<'_> {
                             fusion: &mut no_fusion,
                             mode: CaptureMode::Batched,
                         }
-                        .record(node)
+                        .record(node, args)
                     }
                 }
             }

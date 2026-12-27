@@ -1,5 +1,8 @@
 //! Edge-case tests for converted pure shape checks and [`LoweredGraph`] dispatch contracts.
-use super::{GraphFixture, HIDDEN, NORM_EPSILON, default_model, default_prepared};
+use super::{
+    GraphFixture, HEAD_DIM, HIDDEN, KV_HEADS, NORM_EPSILON, Q_HEADS, default_model,
+    default_prepared,
+};
 use crate::resident::attention_lowering::Lowering as AttentionLowering;
 use crate::resident::capture::FusedRunKind;
 use crate::resident::lowered::{
@@ -11,7 +14,8 @@ use infer_cuda_kernels::contract::{
     ExpertPlan, RoutePlan, hc_up_gate_columns_supported, moe_raw_fused_format,
     scatter_norm_width_supported,
 };
-use infer_ir::{GroupedIntFormat, TensorOp};
+use infer_ir::{GroupedIntFormat, RouteScoring, TensorOp, ValueHeadOrder};
+use infer_kernel_api::abi::{BinaryFunction, NodeArgs, UnaryFunction};
 
 /// Multi-row batch width for testing constant-input shape rejection at `rows > 1`.
 const MULTI_ROWS: usize = 4;
@@ -190,4 +194,231 @@ fn lowered_graph_fused_run_and_attention_lowering_mappings_are_total() {
         Some(AttentionLowering::Tiled(16))
     );
     assert_eq!(AttentionPlan::Grouped.capture_lowering(), None);
+}
+
+#[test]
+fn lowered_graph_prelowers_attention_norm_rope_and_media_node_args() -> Result<()> {
+    let mut fixture = GraphFixture::new();
+    let q_width = Q_HEADS * HEAD_DIM;
+    let kv_width = KV_HEADS * HEAD_DIM;
+    let [q_in, k_in, v_in, res_in] = fixture.seed_split([q_width, kv_width, kv_width, HIDDEN])?;
+    let norm_w = fixture.constant(&[HIDDEN])?;
+    let q_rot = fixture.activation(q_width)?;
+    let attn_out = fixture.activation(q_width)?;
+    let kv_state = fixture.state(&[kv_width])?;
+    let normed = fixture.activation(HIDDEN)?;
+    let first_media = fixture.activation(HIDDEN)?;
+    let second_media = fixture.activation(HIDDEN)?;
+
+    let (rope_idx, _) = fixture.node(
+        TensorOp::Rope {
+            heads: Q_HEADS,
+            head_dim: HEAD_DIM,
+            rotary_dim: HEAD_DIM,
+            theta: 10_000.0,
+        },
+        &[q_in],
+        &[q_rot],
+        &[],
+    )?;
+    let (attn_idx, _) = fixture.node(
+        TensorOp::Attention {
+            query_heads: Q_HEADS,
+            kv_heads: KV_HEADS,
+            head_dim: HEAD_DIM,
+            window: Some(128),
+            bias: None,
+            sinks: false,
+            bidirectional: false,
+            scale: None,
+            sparse: None,
+        },
+        &[q_rot, k_in, v_in],
+        &[attn_out],
+        &[kv_state],
+    )?;
+    let (norm_idx, _) = fixture.node(
+        TensorOp::Norm {
+            epsilon: NORM_EPSILON,
+            offset: 1.0,
+            head_dim: 0,
+        },
+        &[res_in, norm_w],
+        &[normed],
+        &[],
+    )?;
+    let (first_idx, _) = fixture.node(
+        TensorOp::MediaFeature { index: 0 },
+        &[normed],
+        &[first_media],
+        &[],
+    )?;
+    let (second_idx, _) = fixture.node(
+        TensorOp::MediaFeature { index: 1 },
+        &[first_media],
+        &[second_media],
+        &[],
+    )?;
+
+    let graph = fixture.finish(Some(second_media), None);
+    let mut model = default_model();
+    model.constants.insert(norm_w);
+    let lowered = LoweredGraph::lower(
+        &graph,
+        &model,
+        &default_prepared(),
+        &LoweringMode::Flat { skip_logits: false },
+    )?;
+
+    assert_eq!(lowered.all_args().len(), graph.nodes.len());
+    assert!(matches!(lowered.args(0), Some(NodeArgs::Split(parts)) if parts.len() == 4));
+    assert!(matches!(
+        lowered.args(rope_idx),
+        Some(NodeArgs::Rope(rope))
+            if rope.width as usize == q_width && rope.head_dim as usize == HEAD_DIM
+    ));
+    assert!(matches!(
+        lowered.args(attn_idx),
+        Some(NodeArgs::Attention { attention, .. })
+            if attention.query_heads as usize == Q_HEADS
+                && attention.kv_heads as usize == KV_HEADS
+                && attention.window == 128
+    ));
+    assert!(matches!(
+        lowered.args(norm_idx),
+        Some(NodeArgs::Norm(norm)) if (norm.offset - 1.0).abs() < f32::EPSILON
+    ));
+    assert!(matches!(
+        lowered.args(first_idx),
+        Some(NodeArgs::MediaFeature(media)) if media.index == 0
+    ));
+    assert!(matches!(
+        lowered.args(second_idx),
+        Some(NodeArgs::MediaFeature(media)) if media.index == 1
+    ));
+    Ok(())
+}
+
+#[test]
+fn lowered_graph_prelowers_subtract_and_concat_node_args() -> Result<()> {
+    let mut fixture = GraphFixture::new();
+    let [left, right] = fixture.seed_split([HIDDEN, HIDDEN])?;
+    let diff = fixture.activation(HIDDEN)?;
+    let concat = fixture.activation(2 * HIDDEN)?;
+    let (sub_idx, _) = fixture.node(TensorOp::Subtract, &[left, right], &[diff], &[])?;
+    let (concat_idx, _) = fixture.node(TensorOp::Concat, &[diff, right], &[concat], &[])?;
+    let graph = fixture.finish(Some(concat), None);
+    let lowered = LoweredGraph::lower(
+        &graph,
+        &default_model(),
+        &default_prepared(),
+        &LoweringMode::Flat { skip_logits: false },
+    )?;
+    assert!(matches!(
+        lowered.args(sub_idx),
+        Some(NodeArgs::Binary(binary)) if binary.function == BinaryFunction::Subtract.code()
+    ));
+    assert!(matches!(
+        lowered.args(concat_idx),
+        Some(NodeArgs::Concat(c)) if c.width as usize == 2 * HIDDEN
+    ));
+    Ok(())
+}
+
+#[test]
+fn lowered_graph_prelowers_moe_and_recurrent_node_args() -> Result<()> {
+    let mut fixture = GraphFixture::new();
+    let q_width = Q_HEADS * HEAD_DIM;
+    let [delta_in, res_in] = fixture.seed_split([q_width, HIDDEN])?;
+    let route_out = fixture.activation(4)?;
+    let expert_out = fixture.activation(HIDDEN)?;
+    let expert_w = fixture.constant(&[HIDDEN, HIDDEN])?;
+    let conv_w = fixture.constant(&[HIDDEN, 4])?;
+    let conv_out = fixture.activation(HIDDEN)?;
+    let conv_state = fixture.state(&[HIDDEN])?;
+    let delta_out = fixture.activation(q_width)?;
+    let delta_state = fixture.state(&[q_width])?;
+    let silu_out = fixture.activation(HIDDEN)?;
+
+    let (route_idx, _) = fixture.node(
+        TensorOp::MoeRoute {
+            experts: 8,
+            active: 2,
+            normalize: true,
+            scoring: RouteScoring::Sigmoid { scale: 2.5 },
+        },
+        &[res_in],
+        &[route_out],
+        &[],
+    )?;
+    let (expert_idx, _) = fixture.node(
+        TensorOp::ExpertLinear {
+            experts: 8,
+            active: 2,
+            input: HIDDEN,
+            output: HIDDEN,
+            routed_input: false,
+        },
+        &[res_in, route_out, expert_w],
+        &[expert_out],
+        &[],
+    )?;
+    let (conv_idx, _) = fixture.node(
+        TensorOp::Conv {
+            channels: HIDDEN,
+            kernel: 4,
+        },
+        &[expert_out, conv_w],
+        &[conv_out],
+        &[conv_state],
+    )?;
+    let (delta_idx, _) = fixture.node(
+        TensorOp::Delta {
+            key_heads: KV_HEADS,
+            value_heads: Q_HEADS,
+            key_dim: HEAD_DIM,
+            value_dim: HEAD_DIM,
+            value_order: ValueHeadOrder::Tiled,
+        },
+        &[delta_in],
+        &[delta_out],
+        &[delta_state],
+    )?;
+    let (silu_idx, _) = fixture.node(TensorOp::Silu, &[conv_out], &[silu_out], &[])?;
+
+    let graph = fixture.finish(Some(silu_out), None);
+    let mut model = default_model();
+    model.constants.insert(conv_w);
+    let lowered = LoweredGraph::lower(
+        &graph,
+        &model,
+        &default_prepared(),
+        &LoweringMode::Flat { skip_logits: false },
+    )?;
+
+    assert!(matches!(
+        lowered.args(route_idx),
+        Some(NodeArgs::MoeRoute(route))
+            if route.sigmoid == 1 && (route.scale - 2.5).abs() < f32::EPSILON
+    ));
+    assert!(matches!(
+        lowered.args(expert_idx),
+        Some(NodeArgs::ExpertLinear(expert)) if expert.experts == 8 && expert.active == 2
+    ));
+    assert!(matches!(
+        lowered.args(conv_idx),
+        Some(NodeArgs::Conv(conv)) if conv.channels as usize == HIDDEN && conv.taps == 4
+    ));
+    assert!(matches!(
+        lowered.args(delta_idx),
+        Some(NodeArgs::Delta(delta))
+            if delta.key_heads as usize == KV_HEADS
+                && delta.value_heads as usize == Q_HEADS
+                && delta.key_run == 1
+    ));
+    assert!(matches!(
+        lowered.args(silu_idx),
+        Some(NodeArgs::Unary(u)) if u.function == UnaryFunction::Silu.code()
+    ));
+    Ok(())
 }
