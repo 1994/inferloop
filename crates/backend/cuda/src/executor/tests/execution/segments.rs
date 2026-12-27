@@ -1,5 +1,5 @@
 //! Which tasks a pooled decode segment may run after a mixed step completed some of them.
-use super::super::super::execution::pending_run;
+use infer_executor::pending_run;
 
 const DONE: Option<()> = Some(());
 

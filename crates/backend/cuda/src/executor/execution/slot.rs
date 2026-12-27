@@ -1,29 +1,20 @@
 //! Pooled slot decode execution, slot leasing, and segment batching.
 use super::super::drafter::Drafter;
 use super::super::profiling::{self, ExecutionPhase};
-use super::super::{CudaExecutor, ModelOutput, Sequence, SlotLease, sample_rows};
-use super::dispatch::SlotPoolDispatch;
+use super::super::{CudaExecutor, ModelOutput, Sequence, SlotLease};
+use super::dispatch::slot_pool_dispatch;
 use super::speculation::{slot_speculate, slot_speculate_tree};
 use crate::device::CudaDevice;
 use crate::loading::LoadedModel;
 use crate::resident::slot_batch::SlotPool;
 use crate::resident::{HiddenReadout, LaneReadout};
 use infer_core::{Error, ErrorCode, Result, StateId};
+use infer_executor::{decode_sample_rows, device_sample_token, task_token_reach};
 use infer_ir::{ExecutionInput, ExecutionTask, IdleCause, TaskOutput};
 use infer_speculation::StepTimingCalibrator;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::time::Instant;
-
-/// Positions a task writes through its slot: a decode step's verify lanes, or a prompt
-/// chunk's end, within the sequence's capacity.
-pub(super) fn reach(task: &ExecutionTask, lanes: usize, capacity: usize) -> usize {
-    match task.tokens {
-        ExecutionInput::Decode { position, .. } => position.saturating_add(lanes),
-        _ => task.tokens.len(),
-    }
-    .min(capacity)
-}
 
 /// The engine schedules a step only when its pages are free, so a slot that cannot grow means
 /// the reported growth and the ledger disagree.
@@ -51,7 +42,7 @@ fn lease_slots(
         } else {
             states[&tasks[index].state].record.capacity
         };
-        let tokens = reach(&tasks[index], lanes, cap);
+        let tokens = task_token_reach(&tasks[index], lanes, cap);
         let assigned = pool
             .assign(slot, tokens, device)
             .and_then(|assigned| Ok(assigned && drafter.assign_pages(slot, tokens, device)?));
@@ -203,7 +194,7 @@ async fn slot_replay(
         let draws = if plain_greedy || !pool.decode_samples_on_device() {
             None
         } else {
-            sample_rows::decode(tasks, participants)?
+            decode_sample_rows(tasks, participants)?
         };
         Ok((lanes, plain_greedy, draws))
     })?;
@@ -221,11 +212,8 @@ async fn slot_replay(
         for (row, ((_, logits), &(index, _))) in
             readout.rows.into_iter().zip(participants).enumerate()
         {
-            let next_token = sample_rows::device_token(
-                readout.decisions.as_deref(),
-                readout.tokens.as_deref(),
-                row,
-            )?;
+            let next_token =
+                device_sample_token(readout.decisions.as_deref(), readout.tokens.as_deref(), row)?;
             let state = states
                 .get_mut(&tasks[index].state)
                 .ok_or_else(|| Error::invariant("validated CUDA state"))?;
@@ -280,7 +268,7 @@ impl CudaExecutor {
         let self_draft_cap = pool.has_self_draft().then(|| pool.capacity());
         for &(index, slot) in participants.iter().chain(&homed) {
             let state = &self.states[&tasks[index].state];
-            let tokens = reach(
+            let tokens = task_token_reach(
                 &tasks[index],
                 lanes,
                 self_draft_cap.unwrap_or(state.record.capacity),
@@ -296,7 +284,7 @@ impl CudaExecutor {
             (&self.states, tasks, &unbound),
             (participants.len() + homed.len(), lanes, device),
         )?;
-        let minimum = SlotPoolDispatch::of(pool).minimum_unbound;
+        let minimum = slot_pool_dispatch(pool).minimum_unbound;
         if participants.is_empty() && homed.is_empty() && newly.len() < minimum {
             for (_, slot) in newly {
                 pool.release(slot);

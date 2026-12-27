@@ -4,20 +4,21 @@
 //! over shared `SlotPool` paged KV and recurrent roots, avoiding separate weight passes while
 //! keeping pure decode on `SlotDecodeGraph` and solo wide prefill on the chunked worker.
 use super::execution::{
-    MIN_RAGGED_TASKS, PendingSnapshot, RaggedItem, SnapshotPositions, SnapshotSync,
-    pages_exhausted, reusable_prefix, should_skip_intermediate_snapshot_for, slot_prefix,
+    PendingSnapshot, SnapshotPositions, SnapshotSync, pages_exhausted, reusable_prefix,
+    should_skip_intermediate_snapshot_for, slot_prefix,
 };
 use super::profiling::{self, ExecutionPhase};
 use super::{CudaExecutor, SlotLease};
 use crate::constants::{F32_BYTES, MAX_POOL_SLOTS};
 use crate::device::ColdPath;
-use crate::launch::ragged_batch::{RAGGED_BUCKETS, SegmentInput, pack_into};
+use crate::launch::ragged_batch::{RAGGED_BUCKETS, SegmentInput, SegmentRole, pack_into};
 use crate::loading::LoadedModel;
 use crate::resident::ragged_program::{
     MAX_LOGITS_READBACK_BYTES, RaggedAttentionInfo, RaggedConfig, RaggedProgram,
 };
 use crate::resident::slot_batch::SlotPool;
 use infer_core::{Error, Result};
+use infer_executor::{MIN_RAGGED_TASKS, RaggedItem, RaggedRole};
 use infer_ir::{ExecutionTask, IdleCause, ModelOutput, TaskOutput};
 use std::mem::take;
 
@@ -257,7 +258,10 @@ impl CudaExecutor {
                         Ok(SegmentInput {
                             slot_id: u32::try_from(item.slot)
                                 .map_err(|_| Error::invalid("ragged slot id overflows u32"))?,
-                            role: item.role,
+                            role: match item.role {
+                                RaggedRole::Decode => SegmentRole::Decode,
+                                RaggedRole::Prefill => SegmentRole::Prefill,
+                            },
                             tokens: &data.tokens,
                             rotary_positions: &data.rotary,
                             readout_count: item.readout_count,

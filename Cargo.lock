@@ -1823,6 +1823,8 @@ dependencies = [
  "infer-core",
  "infer-gpu-api",
  "infer-ir",
+ "infer-kernel-api",
+ "infer-sampling",
  "infer-speculation",
  "infer-state",
  "serde",

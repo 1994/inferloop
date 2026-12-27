@@ -568,7 +568,7 @@ impl Restore<'_> {
         // A leased slot's state already belongs to the pooled timeline; a slot-resident
         // sequence (`home`) owns its slot and binds the snapshot into it instead.
         !sequence.poisoned
-            && super::is_compact_readout(sequence.record.readout)
+            && infer_executor::is_compact_readout(sequence.record.readout)
             && sequence.slot.is_none()
     }
 }

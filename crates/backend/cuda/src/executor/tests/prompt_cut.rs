@@ -1,6 +1,6 @@
 //! Splitting prompt chunks at their snapshot boundary within one step.
-use super::super::prompt_cut::CutTasks;
 use infer_core::{RequestId, Result, StateId};
+use infer_executor::CutTasks;
 use infer_ir::{
     ExecutionInput, ExecutionTask, ModelOutput, OutputReadout, TaskOutput, TokenBuffer,
 };

@@ -27,7 +27,6 @@ pub(crate) mod profiling;
 mod prompt_cut;
 use prompt_cut::PassedBoundary;
 mod provider;
-mod sample_rows;
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::registry::CudaKernels;
 pub use pool::PoolInspection;
@@ -44,7 +43,7 @@ use crate::{
 use infer_core::{Error, ProgramId, Result, StateId};
 use infer_ir::{
     CompileReport, CompiledOp, DataflowGraph, DeviceCapabilities, ExecutionProgram, ModelIr,
-    ModelOutput, OutputReadout, PrecisionPlan, Shared,
+    ModelOutput, PrecisionPlan, Shared,
 };
 use infer_kernel_api::KernelRegistry;
 use infer_speculation::{AdaptiveSpeculation, StepTimingCalibrator, Timeline};
@@ -174,11 +173,6 @@ fn initial_memory_ledger(loaded: &LoadedModel) -> Result<memory_ledger::DeviceMe
         loaded.memory_budget(),
         initial_used_bytes,
     ))
-}
-
-/// Readouts that retain no per-token hidden history (`Logits` and `None`).
-pub(super) const fn is_compact_readout(readout: OutputReadout) -> bool {
-    matches!(readout, OutputReadout::Logits | OutputReadout::None)
 }
 
 /// A sequence's block-draft ring and the sampling state its acceptance needs.

@@ -203,3 +203,36 @@ pub const fn unaccepted_tail(chain_len: usize, accepted: usize) -> usize {
 pub const fn committed_len_after_verify(start_pos: usize, accepted: usize) -> usize {
     start_pos.saturating_add(1).saturating_add(accepted)
 }
+
+/// Number of leading rows in a prompt chunk at `[position..position + count)` that sit before a
+/// draft sliding-window ring floor (`ingest_from`) and will be overwritten before proposal.
+#[must_use]
+pub const fn draft_ingest_skip(position: usize, count: usize, ingest_from: usize) -> usize {
+    let end = ingest_from.saturating_sub(position);
+    if end < count { end } else { count }
+}
+
+/// The next position at or after `chunk_end` whose draft ring window this chunk must fill: an
+/// explicit snapshot `boundary`, an opportunistic `granularity` checkpoint, or the prompt's own
+/// end `total_end`.
+#[must_use]
+pub fn draft_window_end(
+    boundary: Option<usize>,
+    chunk_end: usize,
+    total_end: usize,
+    granularity: Option<usize>,
+) -> usize {
+    let mut target = boundary
+        .filter(|&boundary| boundary > chunk_end)
+        .map_or(total_end, |boundary| boundary.min(total_end));
+    if let Some(step) = granularity
+        && step > 0
+        && chunk_end > 0
+    {
+        let next = chunk_end.div_ceil(step).saturating_mul(step);
+        if next < target {
+            target = next;
+        }
+    }
+    target
+}

@@ -605,9 +605,7 @@ fn a_model_context_off_a_power_of_two_funds_a_pool() -> Result<()> {
 
 #[test]
 fn unfunded_request_pool_envelope_and_fallback_avoid_backend_quarantine() {
-    use crate::executor::admission_pool::{
-        PoolCaptureFallback, effective_pool_envelope, pool_capture_fallback,
-    };
+    use infer_executor::{PoolCaptureFallback, effective_pool_envelope, pool_capture_fallback};
     assert_eq!(effective_pool_envelope(true, 100, 80), 100);
     assert_eq!(effective_pool_envelope(true, 80, 100), 100);
     assert_eq!(effective_pool_envelope(false, 100, 80), 80);
@@ -633,7 +631,7 @@ fn unfunded_request_pool_envelope_and_fallback_avoid_backend_quarantine() {
 
 #[test]
 fn should_restore_baseline_pool_defers_rebuild_only_for_fitting_private_fallback() {
-    use crate::executor::admission_pool::should_restore_baseline_pool;
+    use infer_executor::should_restore_baseline_pool;
 
     // Zero demand never triggers a baseline rebuild.
     assert!(!should_restore_baseline_pool(0, false, false));

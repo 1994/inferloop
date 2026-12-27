@@ -4,13 +4,14 @@ use super::super::memory_ledger::DeviceMemoryLedger;
 use super::super::prefix_state::{DraftSnapshot, ProgramSnapshot};
 use super::super::profiling;
 use super::super::prompt_cut::{PassedBoundary, PassedDraft};
-use super::super::{CudaExecutor, Sequence, is_compact_readout, prefix};
+use super::super::{CudaExecutor, Sequence, prefix};
 use crate::constants::{KV_BLOCK_TOKENS, MTP_KV_OFFSET};
 use crate::device::asynchronous::block_on;
 use crate::device::{ColdPath, CudaDevice};
 use crate::loading::LoadedModel;
 use crate::resident::slot_batch::SlotPool;
 use infer_core::{Result, SessionId};
+use infer_executor::is_compact_readout;
 use infer_ir::{ExecutionInput, ExecutionTask, IdleCause};
 
 /// Whether opportunistic intermediate prefix snapshots should be skipped to avoid thrashing

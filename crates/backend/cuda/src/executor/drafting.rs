@@ -1,9 +1,10 @@
 //! Batch draft steps across sequences, then return state to each request for verification.
+use super::Sequence;
 use super::drafter::Verified;
-use super::{Sequence, sample_rows};
 use crate::resident::{BatchReadout, HiddenReadout, LaneReadout, SlotLane};
 use crate::{device::CudaDevice, resident::slot_batch::SlotPool};
 use infer_core::{Error, Result, StateId};
+use infer_executor::{device_sample_token, draft_sample_rows};
 use infer_ir::{ExecutionInput, ExecutionTask};
 use infer_speculation::{ProposalGate, SharedProposal, settle_shared};
 use std::collections::BTreeMap;
@@ -82,7 +83,12 @@ pub(super) async fn propose(
             .iter()
             .all(|&i| tasks[participants[i].0].plain_greedy);
         let draws = if device_draws && !greedy {
-            sample_rows::draft(states, tasks, participants, &active, step)?
+            draft_sample_rows(tasks, participants, &active, step, |state| {
+                states
+                    .get(&state)
+                    .map(|seq| seq.record.tokens.len())
+                    .ok_or_else(|| Error::invariant("device sampling state"))
+            })?
         } else {
             None
         };
@@ -104,13 +110,10 @@ pub(super) async fn propose(
             .run_external_staged_selected_async(device, &lanes, lane_readout, hidden_readout)
             .await?;
         for (row, (&i, (_, logits))) in active.iter().zip(rows).enumerate() {
-            let token =
-                match sample_rows::device_token(decisions.as_deref(), tokens.as_deref(), row)? {
-                    Some(token) => token,
-                    None => {
-                        host_pick(states, &tasks[participants[i].0], &logits, step, &chains[i])?
-                    }
-                };
+            let token = match device_sample_token(decisions.as_deref(), tokens.as_deref(), row)? {
+                Some(token) => token,
+                None => host_pick(states, &tasks[participants[i].0], &logits, step, &chains[i])?,
+            };
             chains[i].push(token);
         }
     }

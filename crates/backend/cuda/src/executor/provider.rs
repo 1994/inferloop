@@ -5,6 +5,7 @@ use super::{
 use crate::constants::KV_BLOCK_TOKENS;
 use crate::resident::slot_batch::SlotPool;
 use infer_core::{Result, StateId};
+use infer_executor::logical_kv_blocks as platform_logical_kv_blocks;
 use infer_ir::{KvCacheInspection, OutputReadout, PageGrowth, TokenBuffer};
 use std::result::Result as StdResult;
 
@@ -250,13 +251,10 @@ impl CudaExecutor {
 
 /// The runtime allocates logical descriptors once, before a demand-driven pool exists.
 /// Its ceiling must cover any funded future slot layout; these are not free physical pages.
-pub(super) fn logical_kv_blocks(
+pub(super) const fn logical_kv_blocks(
     physical: usize,
     pending: Option<(usize, usize)>,
     private_capacity: usize,
 ) -> usize {
-    let pooled = pending.map_or(physical, |(width, capacity)| {
-        width.saturating_mul(capacity).div_ceil(KV_BLOCK_TOKENS)
-    });
-    pooled.max(private_capacity.div_ceil(KV_BLOCK_TOKENS))
+    platform_logical_kv_blocks(physical, pending, private_capacity, KV_BLOCK_TOKENS)
 }

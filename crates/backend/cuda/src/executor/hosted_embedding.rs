@@ -4,11 +4,12 @@
 //! kilobytes of bus traffic per generated token, while on the device it occupies as much memory as
 //! several resident sequences.
 use super::drafter::Drafter;
-use super::execution::{pooled_envelope, widest_funded};
+use super::execution::widest_funded;
 use super::state::physical_after_release;
 use crate::constants::MAX_POOL_SLOTS;
 use crate::loading::LoadedModel;
 use infer_core::{ErrorCode, Result};
+use infer_executor::pooled_envelope;
 
 /// Move `loaded`'s embedding to host RAM if `budget` funds fewer slots than wanted and its memory
 /// would fund more. Returns the budget for request state, which then includes the freed memory.

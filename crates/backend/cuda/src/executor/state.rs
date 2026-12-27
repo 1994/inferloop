@@ -9,7 +9,7 @@ use crate::device::asynchronous::block_on;
 use crate::loading::LoadedModel;
 use crate::resident::DeviceProgram;
 use infer_core::{Error, ErrorCode, Result, SessionId, StateId};
-use infer_executor::{SequenceRecord, check_ownership};
+use infer_executor::{SequenceRecord, check_ownership, is_compact_readout};
 use infer_ir::{FinishedState, OutputReadout};
 use std::path::Path;
 
@@ -138,7 +138,7 @@ impl CudaExecutor {
         if !self.states.is_empty()
             || !Self::pool_incompatible_for_reservation(
                 allow_home,
-                super::is_compact_readout(readout),
+                is_compact_readout(readout),
                 pool.admits(capacity),
             )
             || pool.free_slots() != pool.width()
@@ -541,7 +541,7 @@ impl CudaExecutor {
                 }));
         if state.poisoned
             || state.media.is_some()
-            || !super::is_compact_readout(state.record.readout)
+            || !is_compact_readout(state.record.readout)
             || covered < state.media_prompt_len
             || covered == 0
             || covered > state.record.capacity
@@ -722,7 +722,7 @@ impl CudaExecutor {
         readout: OutputReadout,
         allow_speculation: bool,
     ) -> bool {
-        super::is_compact_readout(readout)
+        is_compact_readout(readout)
             && self
                 .slots
                 .as_ref()
@@ -759,7 +759,7 @@ impl CudaExecutor {
         let Some(pool) = self.slots.as_mut() else {
             return Ok(false);
         };
-        if !super::is_compact_readout(readout)
+        if !is_compact_readout(readout)
             || !pool.admits(capacity)
             || self.states.len() >= self.maximum_states
         {

@@ -2,7 +2,7 @@
 use super::super::drafter::{DraftModelEngine, DraftVerifiedRows, Drafter, Verified};
 use super::super::profiling::{self, ExecutionPhase};
 use super::super::prompt_cut::{PassedBoundary, PassedDraft};
-use super::super::{CudaExecutor, ModelOutput, Sequence, Speculation, sample_rows};
+use super::super::{CudaExecutor, ModelOutput, Sequence, Speculation};
 use crate::constants::{MTP_KV_OFFSET, PREFILL_LANES};
 use crate::device::CudaDevice;
 use crate::loading::LoadedModel;
@@ -10,51 +10,17 @@ use crate::resident::self_draft::SelfDraftSlotInput;
 use crate::resident::slot_batch::SlotPool;
 use crate::resident::{BatchReadout, DeviceProgram, HiddenReadout, LaneReadout};
 use infer_core::{Error, ErrorCode, Result, StateId};
+use infer_executor::{draft_ingest_skip, verify_sample_rows, verify_target_decisions};
 use infer_ir::{ExecutionInput, ExecutionTask, IdleCause, OutputReadout, TaskOutput};
 use infer_kernel_api::abi::SampleRow;
 use infer_speculation::{
-    DraftTree, LaneDecision, ProposalGate, SequenceSampler, StepTimingCalibrator, TargetChoices,
-    TargetDecisions, decide,
+    DraftTree, ProposalGate, SequenceSampler, StepTimingCalibrator, TargetChoices, TargetDecisions,
+    decide,
 };
 use std::collections::BTreeMap;
 use std::mem::take;
 use std::ops::Range;
 use std::time::Instant;
-
-/// Number of leading rows in a prompt chunk at `[position..position + count)` that sit before
-/// the draft sliding-window ring floor (`ingest_from`) and will be overwritten before proposal.
-pub(in crate::executor) const fn draft_ingest_skip(
-    position: usize,
-    count: usize,
-    ingest_from: usize,
-) -> usize {
-    let end = ingest_from.saturating_sub(position);
-    if end < count { end } else { count }
-}
-
-/// The next position at or after `chunk_end` whose draft ring window this chunk must fill:
-/// an explicit snapshot `boundary`, an opportunistic `granularity` checkpoint, or the prompt's
-/// own end `total_end`.
-pub(in crate::executor) fn draft_window_end(
-    boundary: Option<usize>,
-    chunk_end: usize,
-    total_end: usize,
-    granularity: Option<usize>,
-) -> usize {
-    let mut target = boundary
-        .filter(|&boundary| boundary > chunk_end)
-        .map_or(total_end, |boundary| boundary.min(total_end));
-    if let Some(step) = granularity
-        && step > 0
-        && chunk_end > 0
-    {
-        let next = chunk_end.div_ceil(step).saturating_mul(step);
-        if next < target {
-            target = next;
-        }
-    }
-    target
-}
 
 impl CudaExecutor {
     /// Queue the draft work that follows a step of `tasks`, which succeeded if `ended`. When it
@@ -111,19 +77,6 @@ fn record_speculative_timing(
 }
 
 type VerifyLane = (usize, usize, u32, usize, usize);
-
-/// What a verification readout decided on the device for `lanes`.
-fn lane_decisions<'a>(
-    tokens: Option<&'a [Option<u32>]>,
-    decisions: Option<&'a [LaneDecision]>,
-    lanes: Range<usize>,
-) -> TargetDecisions<'a> {
-    match (decisions, tokens) {
-        (Some(decisions), _) => TargetDecisions::Sampled(&decisions[lanes]),
-        (None, Some(tokens)) => TargetDecisions::Greedy(&tokens[lanes]),
-        (None, None) => TargetDecisions::Host,
-    }
-}
 
 /// Build verify lane coordinates and upload PLE rows for every candidate chain.
 fn prepare_verify_lanes(
@@ -328,7 +281,7 @@ async fn finish_verify_step(
                 &tasks[index],
                 &chain,
                 &mut rows[slot * width..][..chain.len()],
-                lane_decisions(
+                verify_target_decisions(
                     readout.tokens.as_deref(),
                     readout.decisions.as_deref(),
                     slot * width..slot * width + chain.len(),
@@ -384,7 +337,12 @@ fn prepare_verify_inputs(
         let sample_rows = if plain_greedy || !pool.samples_on_device() {
             None
         } else {
-            sample_rows::verify(states, tasks, participants, candidates, width)?
+            verify_sample_rows(tasks, participants, candidates, width, |state| {
+                states
+                    .get(&state)
+                    .map(|seq| seq.record.tokens.len())
+                    .ok_or_else(|| Error::invariant("device sampling state"))
+            })?
         };
         Ok((lanes, plain_greedy, sample_rows))
     })
@@ -922,7 +880,7 @@ impl Sequence {
                 task,
                 &chain,
                 &mut readout.rows,
-                lane_decisions(
+                verify_target_decisions(
                     readout.tokens.as_deref(),
                     readout.decisions.as_deref(),
                     0..chain.len(),
