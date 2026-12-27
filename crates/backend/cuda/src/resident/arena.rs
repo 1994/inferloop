@@ -347,50 +347,6 @@ impl ActivationArena {
         })
     }
 
-    /// Views of rows `start..start + rows` of every slot, as an arena of `rows` lanes.
-    ///
-    /// A slot holding one row whatever the lane count (the prompt logits row) is viewed whole.
-    /// Replays through the views must be serialized on one stream.
-    /// # Errors
-    /// Rejects a layout that differs from this arena's or a segment outside it.
-    pub(super) fn segment(
-        &self,
-        graph: &DataflowGraph,
-        rows: usize,
-        start: usize,
-        single: Option<TensorId>,
-    ) -> Result<Self> {
-        let (planned, indices) = Self::planned_layout(graph, rows, single, self.dtype)?;
-        if rows == 0 || start + rows > self.lanes || indices != self.indices {
-            return Err(Error::invalid("arena segment layout"));
-        }
-        let slots = self
-            .slots
-            .iter()
-            .zip(&planned)
-            .map(|(slot, planned)| {
-                let size = planned.elements;
-                let offset = if size == slot.len {
-                    0
-                } else {
-                    start * (size / rows)
-                };
-                if offset + size > slot.len {
-                    return Err(Error::invalid("arena segment slot"));
-                }
-                slot.range(offset, size)
-            })
-            .collect::<Result<_>>()?;
-        Ok(Self {
-            indices,
-            slots,
-            lanes: rows,
-            batched: self.batched,
-            dtype: self.dtype,
-            bridge: self.bridge.clone(),
-        })
-    }
-
     /// Batched prompt arena whose logits slot holds only the final row: prompt graphs project
     /// just the last active lane onto the vocabulary.
     /// # Errors

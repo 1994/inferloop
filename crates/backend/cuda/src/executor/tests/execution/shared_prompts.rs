@@ -6,7 +6,6 @@ use crate::device::{CudaDevice, asynchronous::block_on};
 use crate::loading::{LoadOptions, LoadedModel};
 use crate::mlp::ProjectionWeight;
 use crate::resident::lanes_attention_recorded;
-use crate::resident::prefill_burst::{self};
 use crate::resident::slot_batch::LANES_DISABLED;
 use infer_core::{Error, Result, StateId};
 use infer_core::{ModelId, RequestId};
@@ -24,7 +23,7 @@ const PROMPTS: usize = 6;
 const DECODE_STEPS: usize = 4;
 /// Head length added per prompt seed, so continuing segments start at distinct positions.
 const HEAD_STEP: usize = 3;
-/// Shortest first chunk of a two-chunk prompt; every first chunk fits one segment.
+/// Shortest first chunk of a two-chunk prompt; every first chunk is short.
 const CONTINUATION_HEAD: usize = 19;
 /// Relative logit tolerance across the two prompt graphs' F32 reduction trees. Quantized
 /// activations already move logits about 5% between batch widths, so only dense models are bound.
@@ -115,13 +114,13 @@ fn greedy(logits: &[f32]) -> Result<u32> {
 
 /// Logits of every prompt and of `DECODE_STEPS` single-sequence decodes after it.
 fn trace(backend: &mut CudaExecutor, together: bool) -> Result<Vec<Vec<Vec<f32>>>> {
-    // One slot stays free for the idle-segment check.
-    let prompts = burst_prompts(backend)?.saturating_sub(1).max(2);
+    // One slot stays free for the idle-sequence check.
+    let prompts = shared_prompts(backend)?.saturating_sub(1).max(2);
     trace_from(backend, together, (prompts, 0))
 }
 
 /// Each task's logits, from one step of all of them or, `together == false`, one step each: a
-/// single task per step never reaches the multi-sequence graph.
+/// single task per step never reaches the ragged graph.
 fn run_round(
     backend: &mut CudaExecutor,
     tasks: &[ExecutionTask],
@@ -139,18 +138,14 @@ fn run_round(
     }
     let logits = run(backend, tasks)?;
     assert!(
-        backend.ragged.is_some()
-            || backend
-                .worker
-                .as_ref()
-                .is_some_and(|w| !w.bursts.is_empty()),
-        "fixture has neither a ragged program nor a multi-sequence prompt graph"
+        backend.ragged.is_some(),
+        "fixture captured no ragged program"
     );
     Ok(logits)
 }
 
 /// Prompts one replay carries: [`PROMPTS`], bounded by the pool's slots.
-fn burst_prompts(backend: &CudaExecutor) -> Result<usize> {
+fn shared_prompts(backend: &CudaExecutor) -> Result<usize> {
     let width = backend.slots.as_ref().map_or(0, SlotPool::width);
     if width < 2 {
         return Err(Error::invalid("fixture pool holds fewer than two slots"));
@@ -230,7 +225,7 @@ fn trace_from(
 /// Every lane through the full-width decode graph at once, after prompts through one graph.
 fn trace_mode(
     backend: &mut CudaExecutor,
-    burst: bool,
+    together: bool,
     prompts: usize,
 ) -> Result<Vec<Vec<Vec<f32>>>> {
     let buffers: Vec<_> = (0..prompts)
@@ -242,7 +237,7 @@ fn trace_mode(
         backend.reserve_state_for(id, 256, OutputReadout::Logits)?;
         tasks.push(prefill_task(id, buffer)?);
     }
-    let first = if burst {
+    let first = if together {
         run(backend, &tasks)?
     } else {
         let mut logits = Vec::new();
@@ -338,7 +333,7 @@ fn lane_batched_decode_matches_per_lane_launches() -> Result<()> {
         lanes_attention_recorded() > 0,
         "the pool recorded no lane-batched attention"
     );
-    let prompts = burst_prompts(&batched)?;
+    let prompts = shared_prompts(&batched)?;
     let lanes = trace_mode(&mut batched, false, prompts)?;
     drop(batched);
     LANES_DISABLED.set(true);
@@ -350,7 +345,7 @@ fn lane_batched_decode_matches_per_lane_launches() -> Result<()> {
 }
 
 /// Prompts through one graph must leave the same logits and the same state as one at a time,
-/// and must not disturb a resident sequence whose segment is idle during the replay.
+/// and must not disturb a resident sequence that is idle during the replay.
 #[test]
 #[ignore = "cuda-model: real CUDA checkpoint; run under safe-run with INFER_TEST_MODEL"]
 fn multi_sequence_prompts_match_one_at_a_time() -> Result<()> {
@@ -359,15 +354,15 @@ fn multi_sequence_prompts_match_one_at_a_time() -> Result<()> {
     let reference = trace(&mut backend, false)?;
     let control = trace(&mut backend, false)?;
     assert_eq!(bits(&reference), bits(&control));
-    let burst = trace(&mut backend, true)?;
-    let worst = compare(&reference, &burst, dense)?;
+    let shared = trace(&mut backend, true)?;
+    let worst = compare(&reference, &shared, dense)?;
     println!("worst relative logit difference: {worst}");
     assert!(
         !dense || worst <= LOGIT_TOLERANCE,
         "relative logit error {worst}"
     );
 
-    // A resident sequence keeps its state while other segments replay.
+    // A resident sequence keeps its state while other sequences replay.
     let quiet = state(PROMPTS)?;
     let buffer = TokenBuffer::from(prompt(99, 48));
     backend.reserve_state_for(quiet, 256, OutputReadout::Logits)?;
@@ -410,7 +405,7 @@ fn multi_sequence_prompts_match_one_at_a_time() -> Result<()> {
     assert_eq!(
         expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
         after.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-        "an idle segment changed a resident sequence"
+        "a replay changed an idle resident sequence"
     );
     Ok(())
 }
@@ -422,26 +417,14 @@ fn multi_sequence_prompts_match_one_at_a_time() -> Result<()> {
 fn continuing_prompts_match_one_at_a_time() -> Result<()> {
     let mut backend = fixture()?;
     let dense = dense_model(&backend);
-    let prompts = burst_prompts(&backend)?;
+    let prompts = shared_prompts(&backend)?;
     let reference = trace_from(&mut backend, false, (prompts, CONTINUATION_HEAD))?;
-    let burst = trace_from(&mut backend, true, (prompts, CONTINUATION_HEAD))?;
-    let worst = compare(&reference, &burst, dense)?;
+    let shared = trace_from(&mut backend, true, (prompts, CONTINUATION_HEAD))?;
+    let worst = compare(&reference, &shared, dense)?;
     println!("worst relative logit difference: {worst}");
     assert!(
         !dense || worst <= LOGIT_TOLERANCE,
         "relative logit error {worst}"
     );
     Ok(())
-}
-
-#[test]
-fn rungs_cover_the_pool_and_padding_stays_bounded() {
-    assert_eq!(prefill_burst::rungs(16), [4, 8, 16]);
-    assert_eq!(prefill_burst::rungs(20), [4, 8, 16, 20]);
-    assert_eq!(prefill_burst::rungs(4), [4]);
-    assert_eq!(prefill_burst::rungs(2), [2]);
-    assert!(burst_pays(2, 8));
-    assert!(burst_pays(4, 16));
-    assert!(!burst_pays(1, 4));
-    assert!(!burst_pays(3, 16));
 }

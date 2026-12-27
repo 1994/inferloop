@@ -86,10 +86,6 @@ fn bf16_arena_keeps_logits_f32_and_views_exact() -> Result<()> {
         bf16.narrowed(&graph, 2, None)?.bytes(),
         ActivationArena::required_bytes_for(&graph, 2, ActivationDtype::Bf16)?
     );
-    assert_eq!(
-        bf16.segment(&graph, 2, 1, None)?.bytes(),
-        ActivationArena::required_bytes_for(&graph, 2, ActivationDtype::Bf16)?
-    );
     let prompt =
         ActivationArena::new_prompt_with_dtype(&device, &graph, 4, 1 << 20, ActivationDtype::Bf16)?;
     assert_eq!(

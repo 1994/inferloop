@@ -28,9 +28,8 @@ const DEVICE_STEP_BUDGET_US: u64 = 60_000_000;
 /// this leaves about twice that. A reservation whose owner never answers still fails.
 const CUDA_RESOURCE_TIMEOUT_US: u64 = 120_000_000;
 
-/// Tokens of one sequence in the backend's multi-sequence prompt graph. An automatic round
-/// funds one for every sequence, so a burst of short prompts enters together and shares one
-/// weight pass; a model whose chunk is already that wide keeps its one-chunk round.
+/// Prompt tokens an automatic round funds for every sequence on a backend whose step serves
+/// several prompts, so short prompts that arrive together enter together and share one weight pass; a model whose chunk is already that wide keeps its one-chunk round.
 pub(super) const CUDA_PROMPT_SEGMENT_TOKENS: usize = 64;
 
 /// What a program's workspace is checked against: the device's state capacity. What a pool already
@@ -79,7 +78,7 @@ pub fn derive_config(
         let automatic = profile
             .as_ref()
             .is_some_and(|profile| profile.automatic_prefill);
-        // Only CUDA replays several prompts through one multi-sequence graph.
+        // Only CUDA serves several prompts in one weight pass.
         let segment = if capabilities.backend_kind() == BackendKind::Cuda {
             CUDA_PROMPT_SEGMENT_TOKENS
         } else {

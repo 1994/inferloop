@@ -631,7 +631,7 @@ impl CudaExecutor {
                         None,
                     ))
                 } else {
-                    state.program.note_burst(new_pos);
+                    state.program.advance_shared(new_pos);
                     let out = state.output(task.tokens.readout(), next_token, row_logits);
                     let covered = (!should_skip_intermediate_snapshot_for(
                         &self.loaded,

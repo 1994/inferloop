@@ -90,7 +90,7 @@ fn automatic_round_funds_one_prompt_segment_per_sequence() {
 #[test]
 fn a_single_graph_backend_funds_its_decodes_beside_one_prompt_chunk() {
     // Metal: a derived 256-row chunk alone used to fill the round, so every decode waited
-    // for the whole prompt. Without multi-sequence segments the round holds one chunk plus
+    // for the whole prompt. Without a share per sequence the round holds one chunk plus
     // one row per other sequence, not a second prompt chunk.
     let mut config = RuntimeConfig {
         max_num_seqs: 16,

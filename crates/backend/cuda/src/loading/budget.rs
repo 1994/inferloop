@@ -25,10 +25,6 @@ use infer_ir::{DataflowGraph, OutputReadout, StateRecipe};
 use std::array::from_fn;
 use std::sync::OnceLock;
 
-/// Envelope reserved per priced byte of multi-sequence prompt graphs. On the measured 27B pool
-/// 29 MB of tensors took about 250 MB once capture, allocator and projection workspace overhead
-/// counted. Without room for them `build_burst` drops the graphs and keeps the pool.
-const BURST_QUOTE_MARGIN: u64 = 10;
 /// Bytes per F32 element in u64 budget arithmetic.
 pub(super) const F32: u64 = F32_BYTES as u64;
 /// Full-history readback stages a device copy and returns a second host copy.
@@ -312,10 +308,6 @@ impl LoadedModel {
             verify,
             profile,
         )?;
-        let target_worker_bytes = add(
-            target_worker_bytes,
-            self.burst_quote_bytes(width, verify, prompt_width)?,
-        )?;
         let narrow_count = narrow_widths(&self.graph, width, verify).len();
         let graph_headroom_bytes = pooled_graph_headroom_bytes(
             profile,
@@ -443,22 +435,6 @@ impl LoadedModel {
         let readout = mul(add(hidden as u64, vocabulary as u64)?, F32)?;
         let prime_previous = mul(hidden as u64, F32)?;
         add(add(state, table)?, add(readout, prime_previous)?)
-    }
-
-    /// Multi-sequence prompt graphs cover plain text pools; see `build_burst`.
-    fn burst_quote_bytes(&self, width: usize, verify: usize, prompt_width: usize) -> Result<u64> {
-        if self.draft.is_some()
-            || self.draft_quote.is_some()
-            || verify >= 2
-            || self.weights.fusion.is_some()
-            || self.weights.attention_profile.is_bf16()
-        {
-            return Ok(0);
-        }
-        mul(
-            self.prompt_burst_bytes(width, prompt_width)?,
-            BURST_QUOTE_MARGIN,
-        )
     }
 
     /// Draft proposal/ingestion pairs at the exact target graph widths.

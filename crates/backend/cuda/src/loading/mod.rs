@@ -4,7 +4,6 @@ use crate::constants::EXTRA_WIDE_PREFILL_LANES;
 use crate::constants::WIDER_PREFILL_LANES;
 use crate::constants::WIDEST_PREFILL_LANES;
 use crate::device::ColdPath;
-use crate::resident::prefill_burst::{self, PromptBurst};
 use crate::resident::ragged_program::{
     RaggedAttentionInfo, RaggedConfig, RaggedProgram, RaggedStateBinding, check_eligible,
 };
@@ -1211,41 +1210,9 @@ impl LoadedModel {
         RaggedProgram::new(&self.device, &self.graph, &self.weights, binding, config)
     }
 
-    /// One prompt graph over every resident program.
-    /// # Safety
-    /// # Errors
-    /// Rejects geometries the graph does not cover or CUDA capture failures.
-    pub(crate) fn prompt_burst(
-        &self,
-        capacity: usize,
-        programs: &mut [&mut DeviceProgram],
-        shared: prefill_burst::Shared<'_>,
-    ) -> Result<PromptBurst> {
-        PromptBurst::new(
-            &self.device,
-            &self.graph,
-            (&self.weights, &self.prompt_scratch),
-            (capacity, self.model.hidden_size, self.model.vocab_size),
-            programs,
-            shared,
-        )
-    }
-
     #[cfg(test)]
     pub(crate) const fn test_weights(&self) -> &ProgramWeights {
         &self.weights
-    }
-
-    /// Device bytes multi-sequence prompt graphs add to a pool beside a worker of `worker_rows`.
-    /// # Errors
-    /// Rejects invalid graphs or overflowing sizes.
-    pub(crate) fn prompt_burst_bytes(&self, width: usize, worker_rows: usize) -> Result<u64> {
-        prefill_burst::required_bytes(
-            &self.graph,
-            &self.weights,
-            (width, worker_rows),
-            (self.model.hidden_size, self.model.vocab_size),
-        )
     }
 
     /// Target and draft programs that prefill straight into `slot` of the target and draft

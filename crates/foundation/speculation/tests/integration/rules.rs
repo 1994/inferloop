@@ -123,7 +123,6 @@ fn a_pool_never_exceeds_the_roofline_reported_for_it() {
 #[test]
 fn only_a_plan_of_one_sequence_is_complete_without_a_pool() {
     let (separate, pooled) = (DraftPooling::Separate, DraftPooling::Pooled);
-    assert!(separate.prompt_burst() && !pooled.prompt_burst());
     assert!(pooled.requires_pool() && !separate.requires_pool());
     assert!(separate.completes_privately(1, None) && separate.completes_privately(4, Some(1)));
     assert!(!separate.completes_privately(4, None) && !separate.completes_privately(4, Some(2)));

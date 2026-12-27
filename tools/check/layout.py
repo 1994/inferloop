@@ -117,12 +117,12 @@ GRAPH_BLIND_LAYERS = {"launch", "tuning"}
 # Multiplications in `loading/budget.rs`: scaling a quote by lanes or tokens, and the sizes it
 # still works out for buffers it does not allocate. Whether a workspace allocates by the extents
 # it quotes needs types, so review holds that half of the rule. Only lower this.
-QUOTE_PRODUCTS = 36
+QUOTE_PRODUCTS = 35
 # Operators with one shared view, and how often other modules match their nodes themselves: mostly
 # code that dispatches on the operator to record it, which is fine. Only lower the counts.
 NODE_VIEWS = {
     "Linear": ("resident/weights/projection.rs", 33),
-    "Attention": ("resident/dense_attention.rs", 65),
+    "Attention": ("resident/dense_attention.rs", 64),
 }
 TEST_IMPORT = re.compile(r"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))? )?use [^;]*;")
 GRAPH_TYPES = re.compile(r"\b(?:DataflowGraph|TensorNode|TensorOp|ProgramWeights)\b")

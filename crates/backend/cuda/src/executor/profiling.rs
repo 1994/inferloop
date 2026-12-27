@@ -27,7 +27,6 @@ pub(super) type PhaseRecords = Arc<Mutex<Vec<(&'static str, Duration)>>>;
 /// time is reported under, so naming a new phase is also deciding where its time goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ExecutionPhase {
-    PrefillBurst,
     RaggedBatch,
     PrefillChunk,
     /// One private-program token whose greedy choice the device selects.
@@ -49,7 +48,6 @@ impl ExecutionPhase {
     /// Name in the execution profile JSONL.
     pub(super) const fn label(self) -> &'static str {
         match self {
-            Self::PrefillBurst => "prefill_burst",
             Self::RaggedBatch => "ragged_batch",
             Self::PrefillChunk => "prefill_chunk",
             Self::SelectedStep => "selected_step",
@@ -68,7 +66,7 @@ impl ExecutionPhase {
     /// The phase its device time is reported under.
     pub(super) const fn timed(self) -> TimedPhase {
         match self {
-            Self::PrefillBurst | Self::RaggedBatch | Self::PrefillChunk => TimedPhase::Prefill,
+            Self::RaggedBatch | Self::PrefillChunk => TimedPhase::Prefill,
             Self::SelectedStep | Self::PrefillStep | Self::SlotDecode => TimedPhase::Decode,
             Self::DraftPropose | Self::DraftIngest | Self::PrimeDraft | Self::PrimeReadback => {
                 TimedPhase::Draft
