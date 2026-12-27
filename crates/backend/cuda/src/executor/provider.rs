@@ -238,7 +238,13 @@ impl CudaExecutor {
             refusal: None,
         };
         match self.prefix.reuse(tokens, maximum, &mut restore) {
-            Ok(matched) => Ok(Ok(matched.unwrap_or(0))),
+            Ok(matched) => {
+                let reused = matched.unwrap_or(0);
+                if reused > 0 {
+                    restore.sequence.prefix_reused = true;
+                }
+                Ok(Ok(reused))
+            }
             Err(error) => restore.refusal.map(Err).ok_or(error),
         }
     }

@@ -21,6 +21,7 @@ pub(super) use slot::pages_exhausted;
 pub(super) use snapshot::{
     DraftRingExport, PendingSnapshot, SnapshotPositions, SnapshotSync, cacheable_prefix,
     export_draft_ring, reusable_prefix, should_skip_intermediate_snapshot_for, slot_prefix,
+    slot_prefix_observed,
 };
 
 impl CudaExecutor {
@@ -41,48 +42,60 @@ impl CudaExecutor {
         let step_snapshot_bytes = snapshots.iter().fold(0_u64, |sum, pending| {
             sum.saturating_add(pending.snapshot.bytes)
         });
-        self.sync_ledger_dynamic();
-        let device = self.loaded.device();
-        let published = profiling::idle_cause(IdleCause::Transfer, || {
-            snapshots.into_iter().try_for_each(|pending| {
-                let available = self.ledger.available_bytes();
-                let outcome = if pending.coalesce_pin {
-                    self.prefix.publish_pinned_for_session(
-                        device,
-                        self.slots.as_mut(),
-                        pending.snapshot,
-                        pending.session,
-                        available,
-                    )
-                } else {
-                    self.prefix.publish_for_session(
-                        device,
-                        self.slots.as_mut(),
-                        pending.snapshot,
-                        pending.session,
-                        available,
-                    )
-                };
-                self.ledger.set_hot_prefix_bytes(self.prefix.bytes());
-                match outcome {
-                    Err(error) if prefix::classify_best_effort_prefix_error(&error) => {
-                        tracing::warn!(
-                            target: "infer::cuda",
-                            %error,
-                            "prefix snapshot publication skipped due to capacity; keeping completed step output"
-                        );
-                        Ok(())
-                    }
-                    other => other,
-                }
-            })
-        });
+        let published = profiling::span(
+            |spans, us| spans.snapshot_publish_us = spans.snapshot_publish_us.saturating_add(us),
+            || {
+                self.sync_ledger_dynamic();
+                let device = self.loaded.device();
+                profiling::idle_cause(IdleCause::Transfer, || {
+                    snapshots.into_iter().try_for_each(|pending| {
+                        let available = self.ledger.available_bytes();
+                        let outcome = if pending.coalesce_pin {
+                            self.prefix.publish_pinned_for_session(
+                                device,
+                                self.slots.as_mut(),
+                                pending.snapshot,
+                                pending.session,
+                                available,
+                            )
+                        } else {
+                            self.prefix.publish_for_session(
+                                device,
+                                self.slots.as_mut(),
+                                pending.snapshot,
+                                pending.session,
+                                available,
+                            )
+                        };
+                        self.ledger.set_hot_prefix_bytes(self.prefix.bytes());
+                        match outcome {
+                            Err(error) if prefix::classify_best_effort_prefix_error(&error) => {
+                                tracing::warn!(
+                                    target: "infer::cuda",
+                                    %error,
+                                    "prefix snapshot publication skipped due to capacity; keeping completed step output"
+                                );
+                                Ok(())
+                            }
+                            other => other,
+                        }
+                    })
+                })
+            },
+        );
         let result = result
             .and_then(|outputs| published.map(|()| outputs))
             .and_then(|outputs| {
-                profiling::idle_cause(IdleCause::Memory, || {
-                    self.relieve_prefix_pressure(step_snapshot_bytes)
-                })
+                profiling::span(
+                    |spans, us| {
+                        spans.prefix_relieve_us = spans.prefix_relieve_us.saturating_add(us);
+                    },
+                    || {
+                        profiling::idle_cause(IdleCause::Memory, || {
+                            self.relieve_prefix_pressure(step_snapshot_bytes)
+                        })
+                    },
+                )
                 .map(|()| outputs)
             });
         if result.is_err() {

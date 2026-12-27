@@ -323,6 +323,8 @@ impl CudaExecutor {
             Sequence {
                 draft,
                 passed: None,
+                prefill_chunk_seq: 0,
+                prefix_reused: false,
                 home: None,
                 program,
                 speculation,
@@ -503,6 +505,8 @@ impl CudaExecutor {
         state.record.tokens.clear();
         state.hidden.clear();
         state.passed = None;
+        state.prefill_chunk_seq = 0;
+        state.prefix_reused = false;
         state.media = None;
         state.rotary_base = 0;
         state.media_prompt_len = 0;
@@ -816,6 +820,8 @@ impl CudaExecutor {
             Sequence {
                 draft,
                 passed: None,
+                prefill_chunk_seq: 0,
+                prefix_reused: false,
                 home: Some(slot),
                 program: home.program,
                 speculation: home

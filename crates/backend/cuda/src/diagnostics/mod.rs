@@ -7,6 +7,9 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+mod timing;
+pub(crate) use timing::{OpClassTotals, PrefillReplayTiming, duration_us, millis_to_micros};
+
 #[cfg(test)]
 mod tests;
 

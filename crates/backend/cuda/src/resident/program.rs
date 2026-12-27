@@ -4,6 +4,7 @@ use crate::device::ReadbackSource;
 use crate::device::asynchronous::block_on;
 use crate::device::cublaslt::Support;
 use crate::device::{ColdPath, PinnedUpload, Readbacks};
+use crate::diagnostics::{PrefillReplayTiming, duration_us};
 use crate::kernel_source::runtime::Graph;
 use crate::resident::capture::FusionWorkspace;
 use crate::resident::geometry::ProgramGeometry;
@@ -1584,6 +1585,27 @@ impl DeviceProgram {
         (read_logits, read_hidden): (bool, bool),
         boundary: usize,
     ) -> Result<super::BatchOutput> {
+        self.prefill_boundary_timed_async(
+            tokens,
+            position,
+            (read_logits, read_hidden),
+            boundary,
+            None,
+        )
+        .await
+    }
+
+    /// Ingest a prompt chunk with optional structured host/device timing breakdown.
+    /// # Errors
+    /// As [`Self::prefill_boundary_async`].
+    pub(crate) async fn prefill_boundary_timed_async(
+        &mut self,
+        tokens: &[u32],
+        position: usize,
+        (read_logits, read_hidden): (bool, bool),
+        boundary: usize,
+        mut timing: Option<&mut PrefillReplayTiming>,
+    ) -> Result<super::BatchOutput> {
         if boundary > tokens.len() || (boundary > 0 && !self.stores_boundary(tokens.len())) {
             return Err(Error::invalid("prompt boundary outside its chunk"));
         }
@@ -1603,7 +1625,11 @@ impl DeviceProgram {
         }
         let lag = self.batch_state_lag()?;
         if position == 0 {
+            let reset_started = timing.as_ref().map(|_| Instant::now());
             self.reset_async().await?;
+            if let (Some(t), Some(started)) = (timing.as_deref_mut(), reset_started) {
+                t.reset_us = duration_us(started.elapsed());
+            }
         }
         if position.saturating_sub(lag) != self.next_position {
             return Err(Error::invalid("prefill state position"));
@@ -1614,11 +1640,12 @@ impl DeviceProgram {
             .and_then(|index| self.prompts.get_mut(index))
             .or(self.batch.as_mut())
             .ok_or_else(|| Error::invariant("prefill batch graph"))?
-            .run_prompt_async(
+            .run_prompt_timed_async(
                 &self.device,
                 (tokens, position),
                 (read_logits, read_hidden),
                 boundary,
+                timing,
             )
             .await?;
         let end = position

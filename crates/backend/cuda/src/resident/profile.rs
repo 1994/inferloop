@@ -4,9 +4,9 @@
 //! for `infer diagnose`) or by a load whose diagnostics name a graph-profile JSONL file. When neither is active no events are created, no graph nodes change, and
 //! runtime overhead is zero.
 
-use crate::device::active_timer::record_node_segments;
+use crate::device::active_timer::{record_node_segments, sampling_active};
 use crate::device::{CudaDevice, device_error};
-use crate::diagnostics::GraphProfileScope;
+use crate::diagnostics::{GraphProfileScope, OpClassTotals};
 use crate::kernel_source::runtime::{CudaEvent, Device as Runtime};
 use crate::kernel_source::runtime::{record_event, timing_event};
 use crate::resident::ProgramWeights;
@@ -286,9 +286,23 @@ impl PrefillProfile {
         }
     }
 
-    /// Publish one JSONL record and/or structured step segments for the completed replay.
+    /// Whether this replay needs host event readback after completion (file output or active
+    /// node-timing sample). Unsampled steps skip reading per-node events and stay on the fast
+    /// unprofiled replay path.
+    #[must_use]
+    pub(super) fn needs_report(&self) -> bool {
+        self.path.is_some() || (self.node_timing && sampling_active())
+    }
+
+    /// Publish one JSONL record and/or structured step segments for the completed replay,
+    /// returning per-chunk [`OpClassTotals`] when node timing sampled this step.
     /// Best effort: a profiling failure never fails the request.
-    pub(super) fn report(&self, last: bool, tokens: usize, position: usize) {
+    pub(super) fn report(
+        &self,
+        last: bool,
+        tokens: usize,
+        position: usize,
+    ) -> Option<OpClassTotals> {
         let (graph, profile) = if last {
             ("prefill_last", &self.prefill_last)
         } else {
@@ -301,14 +315,19 @@ impl PrefillProfile {
         {
             tracing::warn!(target: "infer::profile", %error, "prefill profile write failed");
         }
-        if self.node_timing {
+        if self.node_timing && sampling_active() {
             match profile.timed_segments(TimedPhase::Prefill, self.timed_graph) {
-                Ok(segments) => record_node_segments(segments),
+                Ok(segments) => {
+                    let totals = OpClassTotals::from_segments(&segments);
+                    record_node_segments(segments);
+                    return totals;
+                }
                 Err(error) => {
                     tracing::warn!(target: "infer::profile", %error, "prefill node timing read failed");
                 }
             }
         }
+        None
     }
 }
 
@@ -353,7 +372,7 @@ impl SlotProfile {
         {
             tracing::warn!(target: "infer::profile", %error, "slot profile write failed");
         }
-        if self.node_timing {
+        if self.node_timing && sampling_active() {
             let phase = if name == VERIFY_GRAPH_NAME {
                 TimedPhase::Verify
             } else {

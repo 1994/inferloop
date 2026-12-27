@@ -68,8 +68,8 @@ GEMM 新搜索在每次模型加载共享约 30 秒软预算，attention、recur
 | `tools/bench/graph-profile-summary.py` | 按图（prefill、slot_verify、slot_decode…）与算子类型汇总事件 |
 | `tools/bench/cuda-baseline.sh` | 投影基线（含分配、清零与提交成本，不是裸 kernel 时间） |
 | `tools/bench/safe-run.sh` | 带主机内存上限、GPU 互斥与时长保护运行 GPU 进程 |
-| `--device-timing node` | 每个采样 step 为每个节点单独计时，从 `/native/v1/device/timelines` 读取；只用于定位瓶颈 |
-| `INFER_CUDA_PREFILL_PROFILE`、`INFER_CUDA_EXECUTION_PROFILE`、`INFER_CUDA_PROFILE_GRAPH_ONLY` | 逐节点 CUDA 事件与 host 阶段记录（由 `--profile` 设置） |
+| `--device-timing node`、`--device-timing-sample-every 1` | 每个采样 step 为每个节点单独计时，从 `/native/v1/device/timelines` 读取；默认每 16 个 step 采 1 次，长上下文 TTFT 归因时设 `--device-timing-sample-every 1` 覆盖每个 prefill chunk；只用于定位瓶颈 |
+| `INFER_CUDA_PREFILL_PROFILE`、`INFER_CUDA_EXECUTION_PROFILE`、`INFER_CUDA_PROFILE_GRAPH_ONLY` | 逐节点 CUDA 事件与逐 chunk host/device 阶段记录（含 `step_id`、`device_sampled`、每 chunk 耗时拆解与 `op_class_ns`，由 `--profile` 设置） |
 | `INFER_CUDA_TUNING_TABLE` | 隔离的调优缓存路径 |
 
 这些只用于开发诊断。三个 profile 变量由 `infer` 命令行读取并映射成 `LoadOptions` 里的 `DiagnosticsConfig`，backend 的 profile 路径不读进程环境，所以同一进程里的两个模型可以写到不同文件。调优表路径同理：`infer` 读取 `INFER_CUDA_TUNING_TABLE`（未设置时为用户缓存目录下的 `infer-cuda/tuning.json`），经 `LoadOptions::tuning_table` 交给模型的 tuning session，所有调优族都从这里读写；不传则只用随附基线，不读写本机表。进程内的调优记忆仍按族全局共享。kernel 身份缓存（`infer-cuda/kernel-identities`）也由 `infer` 在同一缓存根下推导，经 `CudaDevice::enable_identity_cache` 传入；调优键里的 JIT 身份（编译器指纹、选项和 cuTile 检查开关）由一个 `JitIdentity` 统一构造（门控 norm 族沿用自己较早的键），cuTile 检查开关只在编译器所在的 toolchain 模块读取。预编译 kernel 的身份以一个 fatbin 摘要开头：构建脚本为每个 fatbin 记录摘要，每个调优族只取它的 kernel 所在的那几个 fatbin。某个 fatbin 变化后，用到它的族的记录失配，在下一次准备时重新测量；不相关的族沿用原记录。缓存命中本来就会对当前权重重做数值验收，所以旧记录只影响速度，摘要保证的是测量结果对应正在运行的二进制。`tuning::scope::ScenarioKey` 把一条调优记录的键分成四部分：设备范围（硬件 profile、driver 版本和 build）、kernel 身份、协议和形状。协议是族自己的数值契约与搜索协议，后面接上共享的测量策略（确认阈值、预热、测量窗口和重复次数），所以调整测量策略会让用这个键的族全部重新测量。driver 报不出 build 时，记录只在进程内复用，不写入表。生产程序不读取任何选择算法的环境变量；算法对照开关（精确前缀 attention、vendor FP8 搜索、tiled attention 等）只存在于内部 CUDA 测试程序。

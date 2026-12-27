@@ -5,6 +5,7 @@ use super::super::prompt_cut::{PassedBoundary, PassedDraft};
 use super::super::{CudaExecutor, ModelOutput, Sequence, Speculation};
 use crate::constants::{MTP_KV_OFFSET, PREFILL_LANES};
 use crate::device::CudaDevice;
+use crate::diagnostics::duration_us;
 use crate::loading::LoadedModel;
 use crate::resident::self_draft::SelfDraftSlotInput;
 use crate::resident::slot_batch::SlotPool;
@@ -23,6 +24,13 @@ use std::collections::BTreeMap;
 use std::mem::take;
 use std::ops::Range;
 use std::time::Instant;
+
+/// Breakdown of one block-draft `ingest_chunk` call (microseconds).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct IngestTiming {
+    pub draft_ring_export_us: u64,
+    pub draft_ingest_submit_us: u64,
+}
 
 impl CudaExecutor {
     /// Queue the draft work that follows a step of `tasks`, which succeeded if `ended`. When it
@@ -597,6 +605,7 @@ impl Sequence {
         device: &CudaDevice,
         (position, count): (usize, usize),
         (boundary, window_end): (usize, usize),
+        mut timing: Option<&mut IngestTiming>,
     ) -> Result<()> {
         if boundary > 0 {
             let covered = position + boundary;
@@ -606,6 +615,7 @@ impl Sequence {
                 (position, count),
                 0..boundary,
                 covered,
+                timing.as_deref_mut(),
             )?;
             self.passed = self
                 .program
@@ -616,7 +626,14 @@ impl Sequence {
                 .filter(|((_, draft), engine)| draft.ring_covers(covered, engine.ring_capacity()))
                 // A ring that cannot be copied only costs the snapshot.
                 .and_then(|((states, draft), engine)| {
-                    let ring = engine.export_ring(device, &draft.cursor).ok()?;
+                    let started = timing.as_ref().map(|_| Instant::now());
+                    let ring = engine.export_ring(device, &draft.cursor).ok();
+                    if let (Some(t), Some(started)) = (timing.as_deref_mut(), started) {
+                        t.draft_ring_export_us = t
+                            .draft_ring_export_us
+                            .saturating_add(duration_us(started.elapsed()));
+                    }
+                    let ring = ring?;
                     Some(PassedBoundary {
                         covered,
                         states,
@@ -630,6 +647,7 @@ impl Sequence {
             (position, count),
             boundary..count,
             window_end,
+            timing,
         )
     }
 
@@ -642,6 +660,7 @@ impl Sequence {
         (position, count): (usize, usize),
         rows: Range<usize>,
         end: usize,
+        timing: Option<&mut IngestTiming>,
     ) -> Result<()> {
         let Some(draft) = self.draft.as_mut() else {
             return Ok(());
@@ -667,7 +686,8 @@ impl Sequence {
             draft.stale = true;
             return Ok(());
         };
-        profiling::phase(ExecutionPhase::DraftIngest, || {
+        let started = timing.as_ref().map(|_| Instant::now());
+        let outcome = profiling::phase(ExecutionPhase::DraftIngest, || {
             engine.ingest_prompt_slice(
                 device,
                 &features,
@@ -675,7 +695,13 @@ impl Sequence {
                 &mut draft.cursor,
                 position,
             )
-        })
+        });
+        if let (Some(t), Some(started)) = (timing, started) {
+            t.draft_ingest_submit_us = t
+                .draft_ingest_submit_us
+                .saturating_add(duration_us(started.elapsed()));
+        }
+        outcome
     }
 
     /// Only a prompt graph writes its rows to one tensor; a private verification graph keeps one

@@ -5,11 +5,13 @@ use super::{
 };
 use crate::attention_profile::precise_prefix_positions;
 use crate::constants::{INACTIVE_LANE_STATE_POSITION, METADATA_FIELDS, PREFILL_LANES};
-use crate::device::{CudaDevice, PinnedUpload, ReadbackSource, device_error as error};
-use crate::kernel_source::runtime::{Allocation, Graph};
+use crate::device::{CudaDevice, PinnedUpload, ReadbackSource, Readbacks, device_error as error};
+use crate::diagnostics::{PrefillReplayTiming, duration_us, millis_to_micros};
+use crate::kernel_source::runtime::{Allocation, Event, Graph};
 #[cfg(test)]
 use crate::resident::fusion_batch;
 use crate::resident::metadata;
+use crate::resident::profile::PrefillProfile;
 use crate::resident::readout::activations::BatchOutput;
 #[cfg(test)]
 use crate::resident::readout::sample_readout::count_decode_round;
@@ -23,6 +25,19 @@ use infer_speculation::LaneDecision;
 use infer_spi::media::mrope::ROTARY_AXES;
 use std::future::Future;
 use std::mem::take;
+use std::time::Instant;
+
+/// Chunk replay parameters grouped to keep timed and untimed helpers concise.
+struct ChunkReplay<'a> {
+    graph: &'a Graph,
+    readout: Option<&'a Graph>,
+    profile: Option<&'a PrefillProfile>,
+    report_last: bool,
+    lanes: usize,
+    position: usize,
+    hidden_dim: usize,
+    read_hidden: bool,
+}
 
 impl BatchGraph {
     /// Device hidden rows of this graph's prompt lanes, valid after a replay.
@@ -40,33 +55,161 @@ impl BatchGraph {
         self.boundary.as_ref()
     }
 
-    /// Replay one prompt chunk, storing the recurrent state after its first `boundary` rows.
-    pub(crate) async fn run_prompt_async(
+    /// Replay one prompt chunk, storing the recurrent state after its first `boundary` rows,
+    /// with optional structured host/device timing breakdown.
+    pub(crate) async fn run_prompt_timed_async(
         &mut self,
         device: &CudaDevice,
         (tokens, position): (&[u32], usize),
         (read_logits, read_hidden): (bool, bool),
         boundary: usize,
+        timing: Option<&mut PrefillReplayTiming>,
     ) -> Result<BatchOutput> {
-        if boundary == 0 {
+        if self.width >= PREFILL_LANES {
+            let overrides = PromptOverrides {
+                lanes: &[],
+                rotary: None,
+                boundary,
+            };
             return self
-                .run_async(device, tokens, position, Some(read_logits), read_hidden)
+                .run32_timed_async(
+                    device,
+                    (tokens, position),
+                    Some(read_logits),
+                    read_hidden,
+                    overrides,
+                    timing,
+                )
                 .await;
         }
-        let overrides = PromptOverrides {
-            lanes: &[],
-            rotary: None,
-            boundary,
+        if let Some(timing) = timing {
+            return self
+                .run_narrow_prompt_timed_async(
+                    device,
+                    (tokens, position),
+                    (read_logits, read_hidden),
+                    timing,
+                )
+                .await;
+        }
+        self.run_async(device, tokens, position, Some(read_logits), read_hidden)
+            .await
+    }
+
+    fn ensure_chunk_events(&mut self, device: &CudaDevice) -> Result<()> {
+        if self.chunk_events.is_none() {
+            let start = device.tile().event()?;
+            let end = device.tile().event()?;
+            self.chunk_events = Some((start, end));
+        }
+        Ok(())
+    }
+
+    /// Narrow (`width < PREFILL_LANES`) prompt chunk replay with host/device timing breakdown.
+    async fn run_narrow_prompt_timed_async(
+        &mut self,
+        device: &CudaDevice,
+        (tokens, position): (&[u32], usize),
+        (read_logits, read_hidden): (bool, bool),
+        timing: &mut PrefillReplayTiming,
+    ) -> Result<BatchOutput> {
+        self.ensure_chunk_events(device)?;
+        let prep_started = Instant::now();
+        let graph = if read_logits {
+            &self.prefill_last
+        } else {
+            self.prefill.as_ref().unwrap_or(&self.prefill_last)
         };
-        self.run32_async(
-            device,
+        Self::update_metadata(
+            graph,
+            &mut self.metadata,
+            self.width,
+            self.capacity,
             tokens,
             position,
-            Some(read_logits),
-            read_hidden,
-            overrides,
+            self.state_offset,
+            PromptOverrides {
+                lanes: &[],
+                rotary: None,
+                boundary: 0,
+            },
+        )?;
+        Self::validate_prefill_state(tokens.len(), position, self.state_offset, self.capacity)?;
+        if let Some(info) = self.prefill_info.as_ref() {
+            metadata::update(
+                graph,
+                info.buffer(),
+                [
+                    i32::try_from(position).map_err(error)?,
+                    i32::try_from(tokens.len()).map_err(error)?,
+                    self.state_offset,
+                    0,
+                ],
+            )?;
+        }
+        let mut sources = Vec::with_capacity(2 * tokens.len());
+        for lane in 0..tokens.len() {
+            let logits = read_logits && lane + 1 == tokens.len();
+            sources.push(read_hidden.then(|| ReadbackSource::all(&self.hidden[lane])));
+            sources.push(logits.then(|| ReadbackSource::all(&self.logits[lane])));
+        }
+        timing.host_prep_us = duration_us(prep_started.elapsed());
+        Self::submit_and_fence_chunk(
+            device,
+            graph,
+            self.readout.as_ref(),
+            self.chunk_events.as_ref(),
+            timing,
         )
-        .await
+        .await?;
+        let readback_started = Instant::now();
+        let mut rows = self
+            .readbacks
+            .read_sources_async(device, &sources)
+            .await?
+            .into_iter();
+        let output = (0..tokens.len())
+            .map(|_| {
+                Ok((
+                    rows.next()
+                        .ok_or_else(|| Error::invariant("batch hidden readback"))?,
+                    rows.next()
+                        .ok_or_else(|| Error::invariant("batch logits readback"))?,
+                ))
+            })
+            .collect::<Result<BatchOutput>>()?;
+        timing.readback_d2h_us = duration_us(readback_started.elapsed());
+        Ok(output)
+    }
+
+    /// Bracket graph + optional widen with two stream events, fence, and record device/wait times.
+    async fn submit_and_fence_chunk(
+        device: &CudaDevice,
+        graph: &Graph,
+        readout: Option<&Graph>,
+        events: Option<&(Event, Event)>,
+        timing: &mut PrefillReplayTiming,
+    ) -> Result<()> {
+        let submit_started = Instant::now();
+        let started_ev = events.is_some_and(|(start, _)| start.record(device.tile()).is_ok());
+        device.tile().submit(graph)?;
+        if let Some(widen) = readout {
+            device.tile().submit(widen)?;
+        }
+        let ended_ev =
+            started_ev && events.is_some_and(|(_, end)| end.record(device.tile()).is_ok());
+        timing.graph_submit_us = duration_us(submit_started.elapsed());
+        let wait_started = Instant::now();
+        device.fence().await?;
+        let await_us = duration_us(wait_started.elapsed());
+        let chunk_device_us = if ended_ev && let Some((start, end)) = events {
+            start.elapsed_ms(end).ok().map_or(0, millis_to_micros)
+        } else {
+            0
+        };
+        timing.chunk_device_us = chunk_device_us;
+        timing.cuda_wait_us = await_us.saturating_sub(chunk_device_us);
+        Ok(())
     }
 
     pub(crate) async fn run_async(
@@ -368,6 +511,59 @@ impl BatchGraph {
         read_hidden: bool,
         overrides: PromptOverrides<'_>,
     ) -> Result<BatchOutput> {
+        self.run32_timed_async(
+            device,
+            (tokens, position),
+            prefill,
+            read_hidden,
+            overrides,
+            None,
+        )
+        .await
+    }
+
+    /// Build `[hidden, logits]` readback source descriptors for one wide prompt replay.
+    fn prompt_readback_sources(
+        &self,
+        lanes: usize,
+        prefill: Option<bool>,
+        read_hidden: bool,
+    ) -> ([Option<ReadbackSource>; 2], usize) {
+        let hidden_dim = self.hidden[0].len() / self.width;
+        // A one-row logits slot already holds the final lane.
+        let single_logits = self.prompt_row.is_some();
+        let vocabulary = self.logits[0].len() / if single_logits { 1 } else { self.width };
+        let sources = [
+            read_hidden.then(|| ReadbackSource::slice(&self.hidden[0], 0, lanes * hidden_dim)),
+            (prefill == Some(true)).then(|| {
+                ReadbackSource::slice(
+                    &self.logits[0],
+                    if single_logits {
+                        0
+                    } else {
+                        (lanes - 1) * vocabulary
+                    },
+                    vocabulary,
+                )
+            }),
+        ];
+        (sources, hidden_dim)
+    }
+
+    /// Batched prompt chunk replay with optional structured host/device timing breakdown.
+    async fn run32_timed_async(
+        &mut self,
+        device: &CudaDevice,
+        (tokens, position): (&[u32], usize),
+        prefill: Option<bool>,
+        read_hidden: bool,
+        overrides: PromptOverrides<'_>,
+        mut timing: Option<&mut PrefillReplayTiming>,
+    ) -> Result<BatchOutput> {
+        if timing.is_some() {
+            self.ensure_chunk_events(device)?;
+        }
+        let host_prep_started = timing.as_ref().map(|_| Instant::now());
         self.validate_prompt_positions(tokens.len(), position)?;
         self.update_prompt_rotary(device, tokens.len(), position, overrides.rotary)?;
         // Stage batched metadata before taking the graph borrow; the owner is a disjoint
@@ -416,52 +612,91 @@ impl BatchGraph {
                 i32::try_from(overrides.boundary).map_err(error)?,
             ],
         )?;
-        let hidden_dim = self.hidden[0].len() / self.width;
-        // A one-row logits slot already holds the final lane.
-        let single_logits = self.prompt_row.is_some();
-        let vocabulary = self.logits[0].len() / if single_logits { 1 } else { self.width };
-        let sources = [
-            read_hidden
-                .then(|| ReadbackSource::slice(&self.hidden[0], 0, tokens.len() * hidden_dim)),
-            (prefill == Some(true)).then(|| {
-                ReadbackSource::slice(
-                    &self.logits[0],
-                    if single_logits {
-                        0
-                    } else {
-                        (tokens.len() - 1) * vocabulary
-                    },
-                    vocabulary,
-                )
-            }),
-        ];
+        let (sources, hidden_dim) =
+            self.prompt_readback_sources(tokens.len(), prefill, read_hidden);
+        if let (Some(t), Some(started)) = (timing.as_deref_mut(), host_prep_started) {
+            t.host_prep_us = duration_us(started.elapsed());
+        }
         let profile = if precise {
             &self.precise_profile
         } else {
             &self.profile
         };
-        if sources.iter().all(Option::is_none) && profile.is_none() {
+        let replay = ChunkReplay {
+            graph,
+            readout: self.readout.as_ref(),
+            profile: profile.as_ref().filter(|p| p.needs_report()),
+            report_last: prefill == Some(true) || self.prefill.is_none(),
+            lanes: tokens.len(),
+            position,
+            hidden_dim,
+            read_hidden,
+        };
+        if let Some(timing) = timing {
+            return Self::replay_chunk_timed_async(
+                device,
+                &mut self.readbacks,
+                self.chunk_events.as_ref(),
+                &replay,
+                &sources,
+                timing,
+            )
+            .await;
+        }
+        Self::replay_chunk_unprofiled_async(device, &mut self.readbacks, &replay, &sources).await
+    }
+
+    async fn replay_chunk_unprofiled_async(
+        device: &CudaDevice,
+        readbacks: &mut Readbacks,
+        replay: &ChunkReplay<'_>,
+        sources: &[Option<ReadbackSource>],
+    ) -> Result<BatchOutput> {
+        if sources.iter().all(Option::is_none) && replay.profile.is_none() {
             // The host reads nothing, but a draft on the device reads every chunk's widened rows.
-            match self.readout.as_ref() {
+            match replay.readout {
                 Some(widen) => {
-                    device.tile().submit(graph)?;
+                    device.tile().submit(replay.graph)?;
                     device.tile().run(widen.launch()).await?;
                 }
-                None => device.tile().run(graph.launch()).await?,
+                None => device.tile().run(replay.graph.launch()).await?,
             }
-            return Ok(vec![(Vec::new(), Vec::new()); tokens.len()]);
+            return Ok(vec![(Vec::new(), Vec::new()); replay.lanes]);
         }
-        let rows = self
-            .readbacks
-            .run_async(device, graph, self.readout.as_ref(), &sources)
+        let rows = readbacks
+            .run_async(device, replay.graph, replay.readout, sources)
             .await;
         if rows.is_ok()
-            && let Some(profile) = profile
+            && let Some(profile) = replay.profile
         {
-            let last = prefill == Some(true) || self.prefill.is_none();
-            profile.report(last, tokens.len(), position);
+            let _ = profile.report(replay.report_last, replay.lanes, replay.position);
         }
-        Self::prompt_rows(rows?, (tokens.len(), hidden_dim), read_hidden)
+        Self::prompt_rows(rows?, (replay.lanes, replay.hidden_dim), replay.read_hidden)
+    }
+
+    async fn replay_chunk_timed_async(
+        device: &CudaDevice,
+        readbacks: &mut Readbacks,
+        events: Option<&(Event, Event)>,
+        replay: &ChunkReplay<'_>,
+        sources: &[Option<ReadbackSource>],
+        timing: &mut PrefillReplayTiming,
+    ) -> Result<BatchOutput> {
+        Self::submit_and_fence_chunk(device, replay.graph, replay.readout, events, timing).await?;
+        if let Some(profile) = replay.profile {
+            let report_started = Instant::now();
+            timing.op_class_ns = profile.report(replay.report_last, replay.lanes, replay.position);
+            timing.profile_report_us = duration_us(report_started.elapsed());
+        }
+        if sources.iter().all(Option::is_none) {
+            return Ok(vec![(Vec::new(), Vec::new()); replay.lanes]);
+        }
+        let readback_started = Instant::now();
+        let rows = readbacks.read_sources_async(device, sources).await?;
+        let output =
+            Self::prompt_rows(rows, (replay.lanes, replay.hidden_dim), replay.read_hidden)?;
+        timing.readback_d2h_us = duration_us(readback_started.elapsed());
+        Ok(output)
     }
 
     fn prompt_rows(
