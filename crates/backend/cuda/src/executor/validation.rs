@@ -3,7 +3,7 @@ use infer_core::{Error, Result};
 use infer_executor::validate_step_batch;
 use infer_ir::{
     BackendKind, CompiledOp, DataflowGraph, ExecutionProgram, ExecutionTask, ModelIr,
-    OutputReadout, PrecisionPlan, Shared, StepPlan,
+    PrecisionPlan, Shared, StepPlan,
 };
 use std::ptr;
 
@@ -53,17 +53,7 @@ impl CudaExecutor {
                     .encoder_states
                     .get(&task.state)
                     .ok_or_else(|| Error::invalid("unknown CUDA state"))?;
-                let delta = task.tokens.validate(
-                    &state.history,
-                    state.capacity,
-                    self.model().vocab_size,
-                )?;
-                if work.token_count != delta.len()
-                    || task.tokens.readout() == OutputReadout::Full
-                        && state.readout != OutputReadout::Full
-                {
-                    return Err(Error::invalid("CUDA task/state/cursor/readout mismatch"));
-                }
+                state.admit(task, work.token_count, self.model().vocab_size)?;
             }
             return Ok(());
         }
@@ -72,22 +62,17 @@ impl CudaExecutor {
                 .states
                 .get(&task.state)
                 .ok_or_else(|| Error::invalid("unknown CUDA state"))?;
-            let delta =
-                task.tokens
-                    .validate(&state.history, state.capacity, self.model().vocab_size)?;
+            state
+                .record
+                .admit(task, work.token_count, self.model().vocab_size)?;
             // A slot-leased sequence decodes through the shared pool graph, so its own
             // program position is frozen at bind time and the lease cursor is authoritative.
             let position = state
                 .slot
                 .as_ref()
                 .map_or_else(|| state.program.position(), |lease| lease.position);
-            if state.poisoned
-                || position != state.history.len()
-                || work.token_count != delta.len()
-                || task.tokens.readout() == OutputReadout::Full
-                    && state.readout != OutputReadout::Full
-            {
-                return Err(Error::invalid("CUDA task/state/cursor/readout mismatch"));
+            if state.poisoned || position != state.record.tokens.len() {
+                return Err(Error::invalid("CUDA task/device cursor mismatch"));
             }
         }
         Ok(())

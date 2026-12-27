@@ -1,6 +1,7 @@
 //! Physical per-sequence state and the shared KV page/prefix ledger owned by an executor.
 use super::io::IdleBufferIo;
 use super::sequence::{CachedPrefix, PendingPrefix, SequenceState};
+use crate::SequenceRecord;
 use infer_core::{Error, ErrorCode, Result, SessionId, StateId, TensorId};
 use infer_gpu_api::{BufferCopy, CopyRun, Device, DeviceBuffer, FenceStatus};
 use infer_ir::{
@@ -426,7 +427,8 @@ impl<D: Device> StateArena<D> {
         let sequence = self
             .sequence(state)
             .ok_or_else(|| Error::invalid("unknown KV sequence"))?;
-        self.kv.page_growth(&sequence.blocks, sequence.tokens.len())
+        self.kv
+            .page_growth(&sequence.blocks, sequence.record.tokens.len())
     }
 
     /// # Errors
@@ -531,11 +533,11 @@ impl<D: IdleBufferIo> StateArena<D> {
                 audio_pcm24k: Vec::new(),
             }),
             hidden_spares: Vec::with_capacity(rows),
-            readout,
-            session: None,
-            capacity,
+            record: SequenceRecord {
+                tokens: Vec::with_capacity(capacity),
+                ..SequenceRecord::new(capacity, readout)
+            },
             reserved_bytes: layout.private_bytes,
-            tokens: Vec::with_capacity(capacity),
             tensors,
             hidden: Self::zero_f32(device, self.hidden_elements(capacity, readout)?)?,
             logits: Self::zero_f32(device, logits_width)?,
@@ -592,9 +594,9 @@ impl<D: IdleBufferIo> StateArena<D> {
                 .sequences
                 .get_mut(&id)
                 .ok_or_else(|| Error::invariant("sequence disappeared"))?;
-            let copy = self
-                .kv
-                .prepare_append(&mut sequence.blocks, sequence.tokens.len(), end)?;
+            let copy =
+                self.kv
+                    .prepare_append(&mut sequence.blocks, sequence.record.tokens.len(), end)?;
             (copy, self.kv.capacity())
         };
         if let Some(copy) = copy {
@@ -656,17 +658,17 @@ impl<D: IdleBufferIo> StateArena<D> {
             let original = self
                 .sequence(source)
                 .ok_or_else(|| Error::invalid("fork source missing"))?;
-            if original.tokens.len() > capacity {
+            if original.record.tokens.len() > capacity {
                 return Err(Error::invalid("fork capacity shorter than source"));
             }
             (
-                original.readout,
-                original.tokens.clone(),
+                original.record.readout,
+                original.record.tokens.clone(),
                 original.blocks.clone(),
             )
         };
         let mut child = self.empty(device, capacity, readout)?;
-        child.tokens.clone_from(&source_tokens);
+        child.record.tokens.clone_from(&source_tokens);
         child.blocks = self.kv.fork_pages(&source_blocks)?;
         if let Err(error) = Self::write_table(device, &mut child) {
             let _ = self.kv.release(&child.blocks);
@@ -739,19 +741,22 @@ impl<D: IdleBufferIo> StateArena<D> {
         let source_readout = original
             .pending_prefix
             .as_ref()
-            .map_or(original.readout, |cache| cache.readout);
-        let hidden_offset =
-            if source_readout == OutputReadout::Full && child.readout != OutputReadout::Full {
-                original
-                    .tokens
-                    .len()
-                    .saturating_sub(1)
-                    .checked_mul(self.config.embedding_width)
-                    .ok_or_else(|| Error::invalid("fork hidden offset overflow"))?
-            } else {
-                0
-            };
-        let hidden_count = self.hidden_elements(original.tokens.len(), child.readout)?;
+            .map_or(original.record.readout, |cache| cache.readout);
+        let hidden_offset = if source_readout == OutputReadout::Full
+            && child.record.readout != OutputReadout::Full
+        {
+            original
+                .record
+                .tokens
+                .len()
+                .saturating_sub(1)
+                .checked_mul(self.config.embedding_width)
+                .ok_or_else(|| Error::invalid("fork hidden offset overflow"))?
+        } else {
+            0
+        };
+        let hidden_count =
+            self.hidden_elements(original.record.tokens.len(), child.record.readout)?;
         if hidden_count > 0 {
             copies.push((
                 hidden,
@@ -769,7 +774,7 @@ impl<D: IdleBufferIo> StateArena<D> {
                 },
             ));
         }
-        if !original.tokens.is_empty() && self.config.has_lm_head {
+        if !original.record.tokens.is_empty() && self.config.has_lm_head {
             copies.push((
                 logits,
                 &child.logits,
@@ -799,7 +804,7 @@ impl<D: IdleBufferIo> StateArena<D> {
             .ok_or_else(|| Error::invalid("unknown state"))?;
         self.kv.release(&sequence.blocks)?;
         sequence.blocks.clear();
-        sequence.tokens.clear();
+        sequence.record.tokens.clear();
         sequence.pending_prefix = None;
         if let Some(spec) = sequence.speculation.as_mut() {
             spec.reset();
@@ -834,7 +839,7 @@ impl<D: IdleBufferIo> StateArena<D> {
                 .sequences
                 .get_mut(&id)
                 .ok_or_else(|| Error::invalid("unknown state"))?;
-            sequence.tokens.truncate(committed_len);
+            sequence.record.tokens.truncate(committed_len);
             if sequence.blocks.len() > needed_blocks {
                 sequence.blocks.drain(needed_blocks..).collect()
             } else {
@@ -861,11 +866,11 @@ impl<D: IdleBufferIo> StateArena<D> {
         let Some(sequence) = self.sequence(id) else {
             return Ok(0);
         };
-        let current_len = sequence.tokens.len();
+        let current_len = sequence.record.tokens.len();
         if current_len > 0 && sequence.pending_prefix.is_none() {
             return Ok(0);
         }
-        let readout = sequence.readout;
+        let readout = sequence.record.readout;
         let Some(cached) = self.kv.attach_prefix_where(tokens, maximum, |cache| {
             cache.tokens.len() > current_len
                 && (readout != OutputReadout::Full || cache.readout == OutputReadout::Full)
@@ -882,7 +887,7 @@ impl<D: IdleBufferIo> StateArena<D> {
         let sequence = self
             .sequence_mut(id)
             .ok_or_else(|| Error::invariant("sequence disappeared"))?;
-        sequence.tokens.clone_from(&cached.tokens);
+        sequence.record.tokens.clone_from(&cached.tokens);
         sequence.blocks.clone_from(&cached.blocks);
         sequence.pending_prefix = Some(cached);
         if let Some(spec) = sequence.speculation.as_mut() {
@@ -890,7 +895,7 @@ impl<D: IdleBufferIo> StateArena<D> {
         }
         self.update_table(device, id)?;
         self.prefix_hits = self.prefix_hits.saturating_add(1);
-        Ok(self.sequence(id).map_or(0, |s| s.tokens.len()))
+        Ok(self.sequence(id).map_or(0, |s| s.record.tokens.len()))
     }
 
     /// Emit the same-command-buffer copies that materialize a pending prefix into the sequence.
@@ -920,8 +925,8 @@ impl<D: IdleBufferIo> StateArena<D> {
                     },
                 )?;
             }
-            let count = self.hidden_elements(cache.tokens.len(), sequence.readout)?;
-            let offset = if sequence.readout != OutputReadout::Full
+            let count = self.hidden_elements(cache.tokens.len(), sequence.record.readout)?;
+            let offset = if sequence.record.readout != OutputReadout::Full
                 && cache.readout == OutputReadout::Full
             {
                 cache
@@ -988,12 +993,13 @@ impl<D: IdleBufferIo> StateArena<D> {
         if self.config.prefix_cache_bytes == 0
             || !tokens.len().is_multiple_of(self.config.block_size)
             || self.kv.contains_prefix_where(tokens, |cache| {
-                sequence.readout != OutputReadout::Full || cache.readout == OutputReadout::Full
+                sequence.record.readout != OutputReadout::Full
+                    || cache.readout == OutputReadout::Full
             })
         {
             return Ok(None);
         }
-        let hidden_elements = self.hidden_elements(tokens.len(), sequence.readout)?;
+        let hidden_elements = self.hidden_elements(tokens.len(), sequence.record.readout)?;
         let logits_elements = if self.config.has_lm_head {
             self.config.vocab_size
         } else {
@@ -1067,7 +1073,7 @@ impl<D: IdleBufferIo> StateArena<D> {
             )?;
         }
         Ok(Some(CachedPrefix {
-            readout: sequence.readout,
+            readout: sequence.record.readout,
             tokens: tokens.to_vec(),
             blocks: sequence.blocks[..tokens.len() / self.config.block_size].to_vec(),
             tensors,
@@ -1110,7 +1116,7 @@ impl<D: IdleBufferIo> StateArena<D> {
         }
         let pinned_tails = self.kv.pin_shared_tails(pages.iter().map(|(id, blocks)| {
             let sequence = &self.sequences[id];
-            (blocks.as_slice(), sequence.tokens.len())
+            (blocks.as_slice(), sequence.record.tokens.len())
         }))?;
         Ok(EncodingUndo {
             pages,
@@ -1162,7 +1168,7 @@ impl<D: IdleBufferIo> StateArena<D> {
     /// The sequence's active tokens as a session anchor.
     pub fn set_session(&mut self, id: StateId, session: Option<SessionId>) {
         if let Some(sequence) = self.sequence_mut(id) {
-            sequence.session = session;
+            sequence.record.session = session;
         }
     }
 }

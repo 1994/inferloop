@@ -63,7 +63,8 @@ fn history_len(states: &BTreeMap<StateId, Sequence>, task: &ExecutionTask) -> Re
     Ok(states
         .get(&task.state)
         .ok_or_else(|| Error::invariant("device sampling state"))?
-        .history
+        .record
+        .tokens
         .len())
 }
 

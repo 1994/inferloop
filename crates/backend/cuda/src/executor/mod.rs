@@ -18,6 +18,7 @@ use crate::device::ColdPath;
 use crate::device::device_timer::DeviceTimer;
 use crate::device::step_clock::StepClock;
 use crate::kernel_source::runtime::Allocation;
+use infer_executor::SequenceRecord;
 pub use owner::CudaBackend;
 mod pool;
 pub mod prefix;
@@ -33,7 +34,7 @@ pub use pool::PoolInspection;
 mod state;
 mod validation;
 use crate::launch::ragged_batch::PackedRaggedBuffers;
-use crate::resident::encoder::{EncoderRunner, EncoderState};
+use crate::resident::encoder::EncoderRunner;
 use crate::resident::ragged_program::RaggedProgram;
 use crate::{
     loading::{LoadedModel, PooledServingQuote},
@@ -65,7 +66,7 @@ pub(super) struct CudaExecutor {
     identity: String,
     states: BTreeMap<StateId, Sequence>,
     encoder_runner: Option<EncoderRunner>,
-    encoder_states: BTreeMap<StateId, EncoderState>,
+    encoder_states: BTreeMap<StateId, SequenceRecord>,
     budget: u64,
     maximum_states: usize,
     roofline_bound: Option<usize>,
@@ -134,11 +135,7 @@ struct Sequence {
     home: Option<usize>,
     program: DeviceProgram,
     speculation: Option<Speculation>,
-    capacity: usize,
-    readout: OutputReadout,
-    /// Optional workspace/cache session anchor for multi-turn prefix supersession.
-    session: Option<infer_core::SessionId>,
-    history: Vec<u32>,
+    record: SequenceRecord,
     hidden: Vec<Vec<f32>>,
     media: Option<CachedMedia>,
     /// Rotary coordinate of the first token after the last media item, and the rows up to it;

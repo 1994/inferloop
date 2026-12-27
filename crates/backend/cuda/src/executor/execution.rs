@@ -78,7 +78,7 @@ pub(super) fn reusable_prefix(
 ) -> Option<usize> {
     if state.poisoned
         || state.media.is_some()
-        || !is_compact_readout(state.readout)
+        || !is_compact_readout(state.record.readout)
         || !matches!(
             task.tokens,
             ExecutionInput::Full(_) | ExecutionInput::Prefill { .. }
@@ -86,7 +86,7 @@ pub(super) fn reusable_prefix(
     {
         return None;
     }
-    let end = state.history.len();
+    let end = state.record.tokens.len();
     let covered = match task.publish_prefix {
         Some(boundary) if boundary == end => boundary,
         Some(boundary) if boundary < end && inside => boundary,
@@ -98,7 +98,7 @@ pub(super) fn reusable_prefix(
     // Rotary positions up to the last media item are not kept once the prompt finished, so
     // nothing could resume there.
     let resumable = covered > 0 && covered >= state.media_prompt_len;
-    (resumable && covered <= state.capacity && covered.is_multiple_of(KV_BLOCK_TOKENS))
+    (resumable && covered <= state.record.capacity && covered.is_multiple_of(KV_BLOCK_TOKENS))
         .then_some(covered)
 }
 
@@ -244,7 +244,7 @@ impl SnapshotPositions {
     /// when the chunk ends there, else (a boundary inside the chunk of a sequence that does not
     /// speculate) the target position `covered`.
     pub fn chunk(state: &Sequence, covered: usize) -> Self {
-        if covered == state.history.len() {
+        if covered == state.record.tokens.len() {
             Self::programs(state)
         } else {
             Self::after(covered)
@@ -313,7 +313,7 @@ pub(super) fn slot_prefix(
         target_pool.settle(slot, device)?;
         let recurrent = recurrent.as_ref();
         // A paged pool keeps the prefix's KV in its pages; only unpaged state is copied out.
-        let target = if target_pool.publish_pages(slot, &state.history[..covered])? {
+        let target = if target_pool.publish_pages(slot, &state.record.tokens[..covered])? {
             let states = target_pool.export_unpaged(slot, covered, recurrent, device)?;
             ProgramSnapshot::with_pages(states, loaded.graph(), position)?
         } else {
@@ -371,7 +371,7 @@ fn cached(
         .saturating_add(ring.as_ref().map_or(0, |r| r.bytes));
     let rotary_base = state.rotary_at(covered);
     prefix::CachedPrefix {
-        tokens: state.history[..covered].to_vec(),
+        tokens: state.record.tokens[..covered].to_vec(),
         value: prefix::Snapshot {
             target,
             draft,
@@ -452,9 +452,9 @@ impl CudaExecutor {
         ) else {
             return false;
         };
-        let position = state.history.len();
+        let position = state.record.tokens.len();
         let follows = match (&state.speculation, &state.draft) {
-            (Some(_), None) => state.readout != OutputReadout::Full,
+            (Some(_), None) => state.record.readout != OutputReadout::Full,
             (None, Some(draft)) => !draft.stale,
             _ => false,
         };
@@ -786,8 +786,8 @@ impl CudaExecutor {
         let Some(state) = self.states.get(&task.state) else {
             return false;
         };
-        if !matches!(task.tokens, ExecutionInput::Decode { position, .. } if position == state.history.len())
-            || state.readout != OutputReadout::Logits
+        if !matches!(task.tokens, ExecutionInput::Decode { position, .. } if position == state.record.tokens.len())
+            || state.record.readout != OutputReadout::Logits
         {
             return false;
         }
@@ -795,9 +795,9 @@ impl CudaExecutor {
             || {
                 self.slots
                     .as_ref()
-                    .is_none_or(|pool| pool.admits(state.capacity))
+                    .is_none_or(|pool| pool.admits(state.record.capacity))
             },
-            |lease| lease.batched && lease.position == state.history.len(),
+            |lease| lease.batched && lease.position == state.record.tokens.len(),
         )
     }
 
@@ -816,7 +816,7 @@ impl CudaExecutor {
             self.states
                 .values()
                 .filter(|state| !state.poisoned)
-                .map(|state| (state.capacity, state.readout)),
+                .map(|state| (state.record.capacity, state.record.readout)),
             self.slot_capacity(),
         ) else {
             return;
@@ -838,10 +838,10 @@ impl CudaExecutor {
             .values()
             .filter(|state| {
                 !state.poisoned
-                    && state.readout == OutputReadout::Logits
-                    && state.capacity <= capacity
+                    && state.record.readout == OutputReadout::Logits
+                    && state.record.capacity <= capacity
             })
-            .map(|state| state.capacity)
+            .map(|state| state.record.capacity)
             .max()
             .unwrap_or(capacity);
         self.warm_slot_pool_for(capacity, request_tokens);
@@ -859,9 +859,9 @@ impl CudaExecutor {
             return;
         };
         for state in self.states.values_mut() {
-            if pool.admits(state.capacity)
+            if pool.admits(state.record.capacity)
                 && state.speculation.is_some()
-                && state.readout == OutputReadout::Logits
+                && state.record.readout == OutputReadout::Logits
             {
                 state.program.discard_verification();
             }
@@ -1435,7 +1435,7 @@ impl CudaExecutor {
             let tokens = reach(
                 &tasks[index],
                 lanes,
-                self_draft_cap.unwrap_or(state.capacity),
+                self_draft_cap.unwrap_or(state.record.capacity),
             );
             if !pool.grow(slot, tokens, device)?
                 || !self.drafter.grow_pages(slot, tokens, device)?
@@ -1475,7 +1475,7 @@ impl CudaExecutor {
                 };
                 self.loaded.check_sparse_budget(position + 1)?;
                 if !verifying {
-                    ple_entries.push((slot, state.history.as_slice(), token));
+                    ple_entries.push((slot, state.record.tokens.as_slice(), token));
                 }
             }
             if !verifying {
@@ -1537,7 +1537,7 @@ impl CudaExecutor {
             ));
         }
         if let (Some(slot), Some(pool)) = (state.home, self.slots.as_mut()) {
-            let (tokens, device) = (reach(task, 1, state.capacity), self.loaded.device());
+            let (tokens, device) = (reach(task, 1, state.record.capacity), self.loaded.device());
             // The home program reads the slot's checkpoint in place, so pooled verification's
             // committed records fold into it first.
             pool.settle(slot, device)?;
@@ -1619,7 +1619,7 @@ impl CudaExecutor {
             snapshots.push(PendingSnapshot {
                 snapshot,
                 coalesce_pin: task.publish_prefix.is_some(),
-                session: state.session,
+                session: state.record.session,
             });
         }
         outputs[index] = Some(TaskOutput {
@@ -1705,7 +1705,7 @@ fn lease_slots(
         let cap = if pool.has_self_draft() {
             pool.capacity()
         } else {
-            states[&tasks[index].state].capacity
+            states[&tasks[index].state].record.capacity
         };
         let tokens = reach(&tasks[index], lanes, cap);
         let assigned = pool
@@ -1813,7 +1813,8 @@ fn can_self_draft(
     participants.iter().all(|&(i, _)| tasks[i].plain_greedy)
         && participants.iter().all(|&(i, _)| {
             states.get(&tasks[i].state).is_some_and(|s| {
-                s.history.len() < s.capacity && s.history.len() + budget <= pool.capacity()
+                s.record.tokens.len() < s.record.capacity
+                    && s.record.tokens.len() + budget <= pool.capacity()
             })
         })
 }
@@ -1838,7 +1839,7 @@ fn bind_new_slots(
         let state = states
             .get_mut(&tasks[index].state)
             .ok_or_else(|| Error::invariant("validated CUDA state"))?;
-        let rows = state.history.len();
+        let rows = state.record.tokens.len();
         pool.bind(
             slot,
             state.program.states(),
@@ -1905,7 +1906,7 @@ async fn slot_replay(
             let &ExecutionInput::Decode { token, .. } = &tasks[index].tokens else {
                 return Err(Error::invariant("slot decode task"));
             };
-            let position = state.history.len();
+            let position = state.record.tokens.len();
             // Media prompts use an independent rotary coordinate after their visual span.
             lanes.push((slot, token, state.rotary_at(position), position));
         }
@@ -1941,7 +1942,7 @@ async fn slot_replay(
             let state = states
                 .get_mut(&tasks[index].state)
                 .ok_or_else(|| Error::invariant("validated CUDA state"))?;
-            tasks[index].tokens.commit(&mut state.history)?;
+            tasks[index].tokens.commit(&mut state.record.tokens)?;
             if let Some(lease) = &mut state.slot {
                 lease.position += 1;
             }
@@ -2018,7 +2019,7 @@ fn prepare_verify_lanes(
     let mut lanes = Vec::with_capacity(candidates.iter().map(Vec::len).sum());
     for (&(index, slot), chain) in participants.iter().zip(candidates) {
         let state = &states[&tasks[index].state];
-        let position = state.history.len();
+        let position = state.record.tokens.len();
         loaded.check_sparse_budget(position + chain.len())?;
         for (offset, &token) in chain.iter().enumerate() {
             let cursor = position + offset;
@@ -2044,7 +2045,7 @@ fn stage_verify_rows(
         .iter()
         .zip(candidates)
         .map(|(&(index, slot), chain)| {
-            let history = states[&tasks[index].state].history.as_slice();
+            let history = states[&tasks[index].state].record.tokens.as_slice();
             (slot, history, chain.as_slice())
         })
         .collect();
@@ -2204,7 +2205,7 @@ async fn finish_verify_step(
         let state = states
             .get_mut(&tasks[index].state)
             .ok_or_else(|| Error::invariant("slot speculation state"))?;
-        let position = state.history.len();
+        let position = state.record.tokens.len();
         let output = state
             .slot_decide(
                 &tasks[index],
@@ -2220,7 +2221,7 @@ async fn finish_verify_step(
             .await?;
         commits.push((slot, output.tokens.len()));
         if let Some(lease) = &mut state.slot {
-            lease.position = state.history.len();
+            lease.position = state.record.tokens.len();
         }
         if let Some(run) = state.verified_run(slot * width, position) {
             verified.push(run);
@@ -2318,10 +2319,10 @@ async fn slot_speculate_tree(
             let state = states
                 .get_mut(&tasks[index].state)
                 .ok_or_else(|| Error::invariant("self-draft slot state"))?;
-            state.history.push(input.root_token);
-            state.history.extend_from_slice(&accepted);
+            state.record.tokens.push(input.root_token);
+            state.record.tokens.extend_from_slice(&accepted);
             if let Some(lease) = &mut state.slot {
-                lease.position = state.history.len();
+                lease.position = state.record.tokens.len();
             }
             owned_commits.push((slot, accepted_path));
             outputs[index] = Some(TaskOutput {
@@ -2381,7 +2382,7 @@ impl Sequence {
     /// `position` are now target history: their feature rows, from verify lane `lane` on,
     /// become draft context. A ring that missed a position goes stale instead.
     fn verified_run(&mut self, lane: usize, position: usize) -> Option<DraftVerifiedRows> {
-        let committed = self.history.len();
+        let committed = self.record.tokens.len();
         let draft = self.draft.as_mut()?;
         if draft.stale || draft.cursor.context != position {
             draft.stale = true;
@@ -2406,7 +2407,7 @@ impl Sequence {
                 depth: spec.depth,
                 lanes: width,
                 position,
-                capacity: self.capacity,
+                capacity: self.record.capacity,
                 aligned: true,
             }
             .candidates(task.sampling.as_ref())
@@ -2416,9 +2417,9 @@ impl Sequence {
         if let Some(sampling) = task.sampling.as_ref().filter(|_| count > 0) {
             let mut pending = Vec::with_capacity(count + 1);
             pending.push(token);
-            let mut sampler = spec
-                .timeline
-                .sampler(sampling, task.request.get(), &self.history)?;
+            let mut sampler =
+                spec.timeline
+                    .sampler(sampling, task.request.get(), &self.record.tokens)?;
             chain.extend(
                 propose(
                     &mut spec.program,
@@ -2454,7 +2455,7 @@ impl Sequence {
         decided: TargetDecisions<'_>,
         settles_after: bool,
     ) -> Result<ModelOutput> {
-        let position = self.history.len();
+        let position = self.record.tokens.len();
         // A draft model decides through its own timeline only when it proposed; the head's
         // timeline also follows steps without candidates.
         let model_decides = chain.len() > 1 && self.draft.is_some();
@@ -2466,7 +2467,7 @@ impl Sequence {
         let verdict = profiling::idle_cause(IdleCause::Completion, || {
             decide(
                 task,
-                &mut self.history,
+                &mut self.record.tokens,
                 timeline,
                 TargetChoices {
                     chain,
@@ -2523,7 +2524,7 @@ impl Sequence {
         if let Some(plan) = task.media.as_ref() {
             return self.run_media(task, plan, loaded).await;
         }
-        let tokens = task.tokens.delta(self.history.len())?;
+        let tokens = task.tokens.delta(self.record.tokens.len())?;
         let readout = task.tokens.readout();
         if let Some(output) = self.speculate(task, readout).await? {
             return Ok(output);
@@ -2542,18 +2543,18 @@ impl Sequence {
         // leaves a gap instead: the sequence then decodes without proposals.
         let ingest = self.should_ingest_draft(engine.is_some(), task);
         // Only a slot snapshot takes the state a passed boundary left ([`slot_prefix`]).
-        let primes = speculate && self.home.is_some() && self.readout != OutputReadout::Full;
+        let primes = speculate && self.home.is_some() && self.record.readout != OutputReadout::Full;
         let publish = task.publish_prefix.filter(|_| ingest || primes);
-        let chunk_total_end = self.history.len() + tokens.len();
+        let chunk_total_end = self.record.tokens.len() + tokens.len();
         let prompt_end = task.tokens.prompt_end(chunk_total_end);
         let granularity = self.intermediate_granularity(cache_intermediate);
         while offset < tokens.len() {
             let count = self.chunk_len(tokens.len() - offset);
-            let position = self.history.len() + offset;
+            let position = self.record.tokens.len() + offset;
             loaded.check_sparse_budget(position + count)?;
             profiling::idle_cause(IdleCause::InputPreparation, || {
                 loaded.upload_ple_chunk(
-                    &self.history,
+                    &self.record.tokens,
                     &tokens[..offset],
                     &tokens[offset..offset + count],
                 )
@@ -2561,7 +2562,8 @@ impl Sequence {
             let last = offset + count == tokens.len();
             let read_logits = last && readout != OutputReadout::None;
             let device_prime = speculate && self.primes_on_device(count);
-            let read_hidden = self.readout == OutputReadout::Full || (speculate && !device_prime);
+            let read_hidden =
+                self.record.readout == OutputReadout::Full || (speculate && !device_prime);
             let boundary = self.boundary_rows(publish, (position, count), chunk_total_end);
             let chunk = &tokens[offset..offset + count];
             let results = if count > 1 || ingest {
@@ -2573,7 +2575,7 @@ impl Sequence {
             } else if read_logits
                 && task.plain_greedy
                 && readout == OutputReadout::Logits
-                && self.readout != OutputReadout::Full
+                && self.record.readout != OutputReadout::Full
                 && self.media_prompt_len == 0
             {
                 let (rows, token) = self
@@ -2632,7 +2634,7 @@ impl Sequence {
         logits: Vec<f32>,
     ) -> Result<ModelOutput> {
         profiling::idle_cause(IdleCause::Completion, || {
-            task.tokens.commit(&mut self.history)?;
+            task.tokens.commit(&mut self.record.tokens)?;
             Ok(self.output(readout, next_token, logits))
         })
     }
@@ -2647,8 +2649,8 @@ impl Sequence {
     fn intermediate_granularity(&self, cache_intermediate: bool) -> Option<usize> {
         (cache_intermediate
             && self.media.is_none()
-            && is_compact_readout(self.readout)
-            && prefix::PREFIX_GRANULARITY <= self.capacity)
+            && is_compact_readout(self.record.readout)
+            && prefix::PREFIX_GRANULARITY <= self.record.capacity)
             .then_some(prefix::PREFIX_GRANULARITY)
     }
 
@@ -2666,7 +2668,7 @@ impl Sequence {
                 if queue_priming {
                     priming.push((position + lane, chunk_tokens[lane], hidden.clone()));
                 }
-                if self.readout == OutputReadout::Full {
+                if self.record.readout == OutputReadout::Full {
                     self.hidden.push(hidden);
                 }
                 if !row_logits.is_empty() {
@@ -2805,7 +2807,7 @@ impl Sequence {
                 "multimodal prefill with MTP speculation is not supported",
             ));
         }
-        let tokens = task.tokens.delta(self.history.len())?;
+        let tokens = task.tokens.delta(self.record.tokens.len())?;
         let readout = task.tokens.readout();
         if readout == OutputReadout::Full {
             return Err(Error::unsupported(
@@ -2815,7 +2817,8 @@ impl Sequence {
         let prompt_len = plan.prompt().len();
         if tokens.is_empty()
             || self
-                .history
+                .record
+                .tokens
                 .len()
                 .checked_add(tokens.len())
                 .is_none_or(|end| end > prompt_len)
@@ -2847,9 +2850,9 @@ impl Sequence {
         let mut logits = Vec::new();
         while offset < tokens.len() {
             let count = self.program.optimal_chunk_len(tokens.len() - offset);
-            let position = self.history.len() + offset;
+            let position = self.record.tokens.len() + offset;
             let chunk = &tokens[offset..offset + count];
-            let last = self.history.len() + offset + count == prompt_len;
+            let last = self.record.tokens.len() + offset + count == prompt_len;
             let read_logits = last && readout != OutputReadout::None;
             let rows = chunk_rows(plan.items(), &media.bases, position..position + count);
             let rotary = media
@@ -2883,7 +2886,7 @@ impl Sequence {
             }
             offset += count;
         }
-        if self.history.len() + tokens.len() == prompt_len {
+        if self.record.tokens.len() + tokens.len() == prompt_len {
             let next_rotary = media.layout.next_rotary;
             let items_end = plan.items().iter().map(|item| item.span.end).max();
             self.anchor_rotary(items_end.unwrap_or(prompt_len), prompt_len, next_rotary)?;
@@ -2891,12 +2894,12 @@ impl Sequence {
         }
         // A media sequence's history holds the prompt's identity keys, so its snapshots never
         // match a prompt whose media content differs.
-        let start = self.history.len();
+        let start = self.record.tokens.len();
         let keys = plan
             .identity()
             .get(start..start + tokens.len())
             .ok_or_else(|| Error::invariant("media identity is shorter than its prompt"))?;
-        self.history.extend_from_slice(keys);
+        self.record.tokens.extend_from_slice(keys);
         Ok(self.output(readout, None, logits))
     }
 
@@ -2916,7 +2919,7 @@ impl Sequence {
         let mut data = Vec::new();
         let mut features = vec![Vec::new(); levels];
         let mut bases = Vec::with_capacity(plan.items().len());
-        let from = self.history.len();
+        let from = self.record.tokens.len();
         for image in plan.items() {
             bases.push(data.len() / hidden);
             if image.span.end <= from {
@@ -2990,7 +2993,7 @@ impl Sequence {
         if layout.spans.len() != plan.items().len() {
             return Err(Error::invalid("media layout does not cover every item"));
         }
-        let (rows, bases) = tower.encode(loaded.device(), plan, self.history.len())?;
+        let (rows, bases) = tower.encode(loaded.device(), plan, self.record.tokens.len())?;
         let hidden = loaded.model().hidden_size;
         let count = rows.len() / hidden;
         let levels = loaded.graph().media_features();
@@ -3128,7 +3131,7 @@ impl Sequence {
     /// tensor per lane, so its chunks prime the draft through the host.
     fn primes_on_device(&self, count: usize) -> bool {
         count > 1
-            && self.readout != OutputReadout::Full
+            && self.record.readout != OutputReadout::Full
             && self.program.prompt_hidden(count).is_some()
     }
 
@@ -3276,8 +3279,8 @@ impl Sequence {
             depth: speculation.depth,
             lanes: width,
             position,
-            capacity: self.capacity,
-            aligned: position == self.history.len(),
+            capacity: self.record.capacity,
+            aligned: position == self.record.tokens.len(),
         };
         if readout != OutputReadout::Logits || !gate.fills_lanes(Some(sampling)) {
             return Ok(None);

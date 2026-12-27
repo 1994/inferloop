@@ -1,13 +1,13 @@
 use super::CudaBackend;
 use crate::executor::{CudaExecutor, CudaTicket, validation::check_program};
 use infer_core::{Error, Result, StateId};
+use infer_executor::check_ownership;
 use infer_ir::ExecutableEncoding::GroupedInt;
 use infer_ir::{
     DataflowGraph, ExecutionProgram, ExecutionTask, ExecutionTiming, GroupedIntFormat, ModelIr,
     PageGrowth, PrefillGeometry, StepPlan, TaskOutput, TimingSource,
 };
 use infer_spi::{BackendDescription, BackendProvider, StateReservation};
-use std::collections::BTreeSet;
 use std::{mem::take, sync::Arc};
 impl CudaBackend {
     /// Checkpoint formats and weight encodings this backend executes.
@@ -153,22 +153,10 @@ impl BackendProvider for CudaBackend {
             return executor.ownership(states);
         }
 
-        if states.len() != self.view.states.len()
-            || states
-                .iter()
-                .map(|entry| entry.0)
-                .collect::<BTreeSet<_>>()
-                .len()
-                != states.len()
-            || states.iter().any(|(id, capacity, cursor)| {
-                self.view.states.get(id).is_none_or(|state| {
-                    state.poisoned || state.capacity != *capacity || state.cursor != *cursor
-                })
-            })
-        {
-            return Err(Error::invariant("CUDA state ownership mismatch"));
-        }
-        Ok(())
+        check_ownership(states, self.view.states.len(), |id| {
+            let state = self.view.states.get(&id)?;
+            (!state.poisoned).then_some((state.capacity, state.cursor))
+        })
     }
     fn submit(
         &mut self,

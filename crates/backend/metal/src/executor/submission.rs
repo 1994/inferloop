@@ -49,7 +49,7 @@ impl MetalBackend {
                 .sequence(task.state)
                 .ok_or_else(|| Error::invariant("encoding sequence missing"))?;
             self.encode_pending_prefix(command, s)?;
-            starts.push(s.tokens.len());
+            starts.push(s.record.tokens.len());
         }
         let mut dispatches = 0;
         let mut pending = PendingCache::default();
@@ -193,7 +193,7 @@ impl MetalBackend {
             && let Some(cached) = self.cache_boundary(
                 command,
                 s,
-                &task.tokens.prefix(&s.tokens, end)?,
+                &task.tokens.prefix(&s.record.tokens, end)?,
                 self.executor.backend.config.prefix_cache_bytes - pending.bytes,
             )?
         {
@@ -201,7 +201,7 @@ impl MetalBackend {
             pending.entries.push(PendingPrefix {
                 cached,
                 coalesce_pin: task.publish_prefix == Some(end),
-                session: s.session,
+                session: s.record.session,
             });
         }
         Ok(())

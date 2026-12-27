@@ -78,7 +78,7 @@ impl CudaExecutor {
             .states
             .values()
             .filter(|state| state.slot.is_some() || state.home.is_some())
-            .map(|state| state.history.len().div_ceil(block))
+            .map(|state| state.record.tokens.len().div_ceil(block))
             .sum();
         let pending = self
             .pool_quote
@@ -149,7 +149,7 @@ impl CudaExecutor {
             // of them out of the report so the engine never under-charges a step.
             Some(pages.saturating_sub(usize::from(pool.verify().is_some_and(|lanes| lanes > 1))))
         });
-        let allocated_pages = paged.unwrap_or_else(|| sequence.capacity.div_ceil(block));
+        let allocated_pages = paged.unwrap_or_else(|| sequence.record.capacity.div_ceil(block));
         Ok(Some(PageGrowth {
             block_size: block,
             allocated_pages,
@@ -214,7 +214,7 @@ impl CudaExecutor {
         if !Restore::supports(sequence) {
             return Ok(Ok(0));
         }
-        let maximum = maximum.min(sequence.capacity);
+        let maximum = maximum.min(sequence.record.capacity);
         // A slot-resident sequence's pages are leased by the restore itself: a page-backed
         // prefix maps its own pages, and a copied one leases only the rows it covers. Leasing the
         // whole prompt first would reclaim the very pages a cached prefix holds.

@@ -73,7 +73,7 @@ pub(super) async fn propose(
             .iter()
             .map(|&i| {
                 let (index, slot) = participants[i];
-                let position = states[&tasks[index].state].history.len() + step;
+                let position = states[&tasks[index].state].record.tokens.len() + step;
                 (slot, chains[i][step], position, position - 1)
             })
             .collect();
@@ -137,7 +137,7 @@ fn stage_initial_rows(
             device_slots.push(slot);
         } else {
             let state = &states[&tasks[index].state];
-            let position = state.history.len();
+            let position = state.record.tokens.len();
             let spec = state
                 .speculation
                 .as_ref()
@@ -240,8 +240,8 @@ fn host_pick(
         .as_ref()
         .ok_or_else(|| Error::invariant("draft sampling"))?;
     spec.timeline
-        .sampler(sampling, task.request.get(), &state.history)?
-        .pick(logits, state.history.len() + step + 1, pending)
+        .sampler(sampling, task.request.get(), &state.record.tokens)?
+        .pick(logits, state.record.tokens.len() + step + 1, pending)
 }
 
 /// Whether several participants draft in one batch: every head consumed each committed token
@@ -272,12 +272,12 @@ fn batchable(
 /// every committed token before the submitted one.
 fn gate(state: &Sequence, width: usize) -> Option<ProposalGate> {
     let spec = state.speculation.as_ref()?;
-    let position = state.history.len();
+    let position = state.record.tokens.len();
     Some(ProposalGate {
         depth: spec.depth,
         lanes: width,
         position,
-        capacity: state.capacity,
+        capacity: state.record.capacity,
         aligned: position.checked_sub(1) == Some(spec.program.position()),
     })
 }
@@ -403,7 +403,7 @@ fn first_lane(
     i: usize,
 ) -> (usize, u32, usize, usize) {
     let (index, slot) = participants[i];
-    let position = states[&tasks[index].state].history.len();
+    let position = states[&tasks[index].state].record.tokens.len();
     (slot, chains[i][0], position, position - 1)
 }
 

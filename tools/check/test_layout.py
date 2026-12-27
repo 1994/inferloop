@@ -22,6 +22,7 @@ from layout import (
     check_ownership,
     check_quote_ownership,
     check_resident_order,
+    check_sequence_record,
     check_single_public_paths,
     check_workload_blindness,
     production_dependencies,
@@ -397,6 +398,33 @@ class BackflowRatchetTests(unittest.TestCase):
         for baseline, message in ((1, "read the node through"), (3, "lower NODE_VIEWS")):
             with self.subTest(baseline), self.assertRaisesRegex(SystemExit, message):
                 check_node_views(root, {"Linear": (view, baseline)})
+
+    def test_only_the_record_holds_a_sequences_capacity_and_tokens(self):
+        fields = "{\n    capacity: usize,\n    history: Vec<u32>,\n}\n"
+        check_sequence_record(
+            self.tree(
+                {
+                    "crates/backend/executor/src/record.rs": f"pub struct SequenceRecord {fields}",
+                    "crates/backend/x/src/saved.rs": f"#[derive(Serialize)]\nstruct Saved {fields}",
+                    "crates/backend/x/src/view.rs": (
+                        "mod a {\n    struct View {\n        capacity: usize,\n    }\n"
+                        "    struct Rows {\n        rows: Vec<u32>,\n    }\n}\n"
+                    ),
+                }
+            )
+        )
+        for text in (
+            f"struct State<B> {fields}",
+            f"struct State<F: Fn()> {fields}",
+            "mod a {\n    #[derive(Serialize)]\n    struct Saved {\n        id: u64,\n    }\n"
+            f"struct State {fields}}}",
+        ):
+            copy = self.tree({"crates/backend/x/src/state.rs": text})
+            with (
+                self.subTest(text),
+                self.assertRaisesRegex(SystemExit, "state.rs: State.*hold a `SequenceRecord`"),
+            ):
+                check_sequence_record(copy)
 
     def test_the_layout_chapter_lists_exactly_the_workspace_crates(self):
         manifest = '[workspace]\nmembers = ["crates/a/x", "crates/a/y", "tools/z"]\n'

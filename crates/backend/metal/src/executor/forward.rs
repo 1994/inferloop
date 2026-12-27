@@ -668,7 +668,7 @@ impl MetalBackend {
             .ok_or_else(|| Error::invariant("compiled hidden"))?;
         let hidden_width = self.executor.model.embedding_width();
         let source = &self.executor.backend.scratch[self.executor.backend.slots[&hidden]];
-        if matches!(s.readout, OutputReadout::Pooled(Pooling::Mean)) {
+        if matches!(s.record.readout, OutputReadout::Pooled(Pooling::Mean)) {
             let width = super::u32_size(hidden_width)?;
             let count = super::u32_size(chunk.len())?;
             let first_row = super::u32_size(row)?;
@@ -707,11 +707,12 @@ impl MetalBackend {
             encoder.end_encoding();
             result?;
         } else {
-            let (source_offset, destination_offset, rows) = if s.readout == OutputReadout::Full {
-                (row * hidden_width, chunk.start * hidden_width, chunk.len())
-            } else {
-                ((row + chunk.len() - 1) * hidden_width, 0, 1)
-            };
+            let (source_offset, destination_offset, rows) =
+                if s.record.readout == OutputReadout::Full {
+                    (row * hidden_width, chunk.start * hidden_width, chunk.len())
+                } else {
+                    ((row + chunk.len() - 1) * hidden_width, 0, 1)
+                };
             MetalDevice::copy_range(
                 command,
                 source,

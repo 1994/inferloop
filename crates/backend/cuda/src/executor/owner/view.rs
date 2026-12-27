@@ -132,7 +132,7 @@ impl View {
             for (id, state) in &executor.encoder_states {
                 if let Some(existing) = self.states.get_mut(id) {
                     existing.capacity = state.capacity;
-                    existing.cursor = state.history.len();
+                    existing.cursor = state.tokens.len();
                     existing.growth = None;
                     existing.geometry = PrefillGeometry {
                         width: state.capacity,
@@ -145,7 +145,7 @@ impl View {
                         *id,
                         StateView {
                             capacity: state.capacity,
-                            cursor: state.history.len(),
+                            cursor: state.tokens.len(),
                             growth: None,
                             geometry: PrefillGeometry {
                                 width: state.capacity,
@@ -165,8 +165,8 @@ impl View {
             let geometry = executor.prefill_geometry_for(*id)?;
             let program_width = executor.prefill_width_for(*id)?;
             if let Some(existing) = self.states.get_mut(id) {
-                existing.capacity = state.capacity;
-                existing.cursor = state.history.len();
+                existing.capacity = state.record.capacity;
+                existing.cursor = state.record.tokens.len();
                 existing.growth = growth;
                 existing.geometry = geometry;
                 existing.program_width = program_width;
@@ -175,8 +175,8 @@ impl View {
                 self.states.insert(
                     *id,
                     StateView {
-                        capacity: state.capacity,
-                        cursor: state.history.len(),
+                        capacity: state.record.capacity,
+                        cursor: state.record.tokens.len(),
                         growth,
                         geometry,
                         program_width,
