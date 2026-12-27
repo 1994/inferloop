@@ -208,6 +208,10 @@ pub enum DimSet {
     OneOf(&'static [usize]),
     /// Every value up to and including the bound.
     UpTo(usize),
+    /// Every value at or above the lower bound.
+    AtLeast(usize),
+    /// Every value inside the inclusive range `[min, max]`.
+    Range { min: usize, max: usize },
     /// Every positive multiple of the step, such as whole query tiles.
     MultipleOf(usize),
 }
@@ -221,6 +225,8 @@ impl DimSet {
                 Self::Any => true,
                 Self::OneOf(values) => values.contains(&value),
                 Self::UpTo(bound) => value <= bound,
+                Self::AtLeast(bound) => value >= bound,
+                Self::Range { min, max } => value >= min && value <= max,
                 Self::MultipleOf(step) => value.is_multiple_of(step),
             }
     }
@@ -239,8 +245,12 @@ pub struct CellGeometry {
     pub query_group: DimSet,
     /// Attention head dimensions.
     pub head_dims: DimSet,
-    /// Rows recorded per launch.
+    /// Rows recorded per launch (attention lanes or projection input rows).
     pub lanes: DimSet,
+    /// Projection output channels (`N`).
+    pub outputs: DimSet,
+    /// Projection logical input columns (`K`).
+    pub columns: DimSet,
     /// KV cache page sizes, in tokens.
     pub page_tokens: DimSet,
     /// Whether the cell implements sliding-window masks; full attention is always accepted.
@@ -255,6 +265,8 @@ impl CellGeometry {
         query_group: DimSet::Any,
         head_dims: DimSet::Any,
         lanes: DimSet::Any,
+        outputs: DimSet::Any,
+        columns: DimSet::Any,
         page_tokens: DimSet::Any,
         sliding_window: true,
     };
@@ -267,12 +279,15 @@ impl CellGeometry {
             self.query_group,
             self.head_dims,
             self.lanes,
+            self.outputs,
+            self.columns,
             self.page_tokens,
         ]
         .into_iter()
         .all(|set| match set {
             DimSet::OneOf(values) => !values.is_empty() && !values.contains(&0),
-            DimSet::UpTo(bound) | DimSet::MultipleOf(bound) => bound > 0,
+            DimSet::UpTo(bound) | DimSet::AtLeast(bound) | DimSet::MultipleOf(bound) => bound > 0,
+            DimSet::Range { min, max } => min > 0 && min <= max,
             DimSet::Any => true,
         })
     }

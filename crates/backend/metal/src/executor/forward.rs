@@ -1075,6 +1075,7 @@ fn dispatch_cell(
                 profile: NumericProfile::F32,
                 kv: Some(ctx.kv_cache),
                 attention: attention_geometry(node, ctx.block_size),
+                projection: None,
             };
             resolve_cell(ctx, &[candidate], &scenario)
         }
@@ -1085,6 +1086,7 @@ fn dispatch_cell(
                 profile: NumericProfile::F32,
                 kv: None,
                 attention: attention_geometry(node, ctx.block_size),
+                projection: None,
             };
             resolve_cell(ctx, &[&ENCODER_ATTENTION_BIDIR], &scenario)
         }
@@ -1109,13 +1111,7 @@ fn dispatch_cell(
                 };
                 (CellFamily::PROJECTION, Phase::Decode, cell)
             };
-            let scenario = CellScenario {
-                family,
-                phase,
-                profile: storage_profile(encoding),
-                kv: None,
-                attention: None,
-            };
+            let scenario = CellScenario::new(family, phase, storage_profile(encoding));
             resolve_cell(ctx, &[candidate], &scenario)
         }
         _ => None,
@@ -1154,13 +1150,7 @@ fn prefill_matrix_entry(
             "linear_matrix",
         )
     };
-    let scenario = CellScenario {
-        family,
-        phase,
-        profile: storage_profile(encoding),
-        kv: None,
-        attention: None,
-    };
+    let scenario = CellScenario::new(family, phase, storage_profile(encoding));
     Some((
         "metal_prefill",
         variant.to_owned(),
@@ -1213,6 +1203,7 @@ fn summarize_dispatches(
                     profile: NumericProfile::F32,
                     kv: Some(ctx.kv_cache),
                     attention: attention_geometry(node, ctx.block_size),
+                    projection: None,
                 };
                 let key = DispatchKey {
                     graph: "metal_prefill",

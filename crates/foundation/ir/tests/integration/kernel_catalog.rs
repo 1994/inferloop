@@ -4,7 +4,8 @@ use infer_ir::kernel_catalog::{
     ArtifactSet, AttentionConstraints, AttentionGeometry, CellFamily, CellGeometry, CellId,
     CellRequirements, CellScenario, CellSource, CellTarget, CudaCellRequirements, CudaTarget,
     CudaTargets, DimSet, KernelCatalog, KernelCell, KernelFramework, MetalCellRequirements,
-    MetalTarget, NumericProfile, Phase, Phases, Rejection, SelectionGroup, TargetDevice,
+    MetalTarget, NumericProfile, Phase, Phases, ProjectionGeometry, Rejection, SelectionGroup,
+    TargetDevice,
 };
 use infer_ir::{
     CapabilityRequirements, CompiledOp, ComputeCapability, DType, DeviceBackend,
@@ -102,6 +103,7 @@ const fn prefill(head_dim: usize, kv: KvCacheEncoding) -> CellScenario {
             page_tokens: Some(32),
             window: None,
         }),
+        projection: None,
     }
 }
 
@@ -534,13 +536,7 @@ fn metal_requirements_and_backend_mismatches_are_checked() -> Result<()> {
     );
 
     let catalog = KernelCatalog::new([&METAL_MATRIX, &METAL_PORTABLE])?;
-    let scenario = CellScenario {
-        family: CellFamily::PROJECTION,
-        phase: Phase::Prefill,
-        profile: NumericProfile::F32,
-        kv: None,
-        attention: None,
-    };
+    let scenario = CellScenario::new(CellFamily::PROJECTION, Phase::Prefill, NumericProfile::F32);
 
     let caps = DeviceCapabilities {
         backend: DeviceBackend::Metal(MetalCapabilities { simd_width: 32 }),
@@ -606,5 +602,123 @@ fn metal_requirements_and_backend_mismatches_are_checked() -> Result<()> {
         "cell targets a different backend"
     );
     assert_eq!(KernelFramework::Msl.label(), "msl");
+    Ok(())
+}
+
+const NARROW_PROBE: KernelCell = KernelCell::new(
+    CellId::new("projection.bf16.narrow_probe"),
+    CellFamily::PROJECTION,
+    KernelFramework::Aot,
+    "narrow probe",
+    PORTABLE_REQUIREMENTS,
+)
+.serves(Phases::of(&[Phase::Prefill]), BF16)
+.accepts(CellGeometry {
+    lanes: DimSet::AtLeast(9),
+    outputs: DimSet::Range { min: 1, max: 64 },
+    columns: DimSet::MultipleOf(8),
+    ..CellGeometry::ANY
+});
+
+const GENERAL_PROBE: KernelCell = KernelCell::new(
+    CellId::new("projection.bf16.general_probe"),
+    CellFamily::PROJECTION,
+    KernelFramework::Aot,
+    "general probe",
+    PORTABLE_REQUIREMENTS,
+)
+.serves(Phases::of(&[Phase::Prefill]), BF16);
+
+#[test]
+fn dim_set_bounds_and_projection_geometry_filter_cells_and_classify_provenance() -> Result<()> {
+    static BAD_AT_LEAST: KernelCell = KernelCell::new(
+        CellId::new("projection.bad.at_least"),
+        CellFamily::PROJECTION,
+        KernelFramework::Aot,
+        "bad at least",
+        PORTABLE_REQUIREMENTS,
+    )
+    .serves(Phases::of(&[Phase::Prefill]), BF16)
+    .accepts(CellGeometry {
+        lanes: DimSet::AtLeast(0),
+        ..CellGeometry::ANY
+    });
+    static BAD_RANGE: KernelCell = KernelCell::new(
+        CellId::new("projection.bad.range"),
+        CellFamily::PROJECTION,
+        KernelFramework::Aot,
+        "bad range",
+        PORTABLE_REQUIREMENTS,
+    )
+    .serves(Phases::of(&[Phase::Prefill]), BF16)
+    .accepts(CellGeometry {
+        outputs: DimSet::Range { min: 16, max: 8 },
+        ..CellGeometry::ANY
+    });
+
+    assert!(KernelCatalog::new([&BAD_AT_LEAST]).is_err());
+    assert!(KernelCatalog::new([&BAD_RANGE]).is_err());
+    assert!(!DimSet::AtLeast(9).contains(0));
+    assert!(!DimSet::AtLeast(9).contains(8));
+    assert!(DimSet::AtLeast(9).contains(9));
+    assert!(!DimSet::Range { min: 2, max: 8 }.contains(1));
+    assert!(DimSet::Range { min: 2, max: 8 }.contains(8));
+    assert!(!DimSet::Range { min: 2, max: 8 }.contains(9));
+
+    let catalog = KernelCatalog::new([&NARROW_PROBE, &GENERAL_PROBE])?;
+    assert_eq!(catalog.by_id(NARROW_PROBE.id()), Some(&NARROW_PROBE));
+    assert_eq!(catalog.by_id(HALF.id()), None);
+
+    let hopper = target(HOPPER);
+    let fits = CellScenario::new(CellFamily::PROJECTION, Phase::Prefill, NumericProfile::BF16)
+        .with_projection(ProjectionGeometry {
+            rows: 64,
+            outputs: 32,
+            columns: 128,
+        });
+    assert_eq!(
+        catalog.eligible(&fits, &hopper),
+        vec![&NARROW_PROBE, &GENERAL_PROBE]
+    );
+    assert_eq!(
+        catalog.classify(&NARROW_PROBE, &fits, &hopper).source,
+        CellSource::Baseline
+    );
+    assert_eq!(
+        catalog.classify(&GENERAL_PROBE, &fits, &hopper).source,
+        CellSource::Selected
+    );
+
+    let rejected = CellScenario::new(CellFamily::PROJECTION, Phase::Prefill, NumericProfile::BF16)
+        .with_projection(ProjectionGeometry {
+            rows: 4,
+            outputs: 128,
+            columns: 12,
+        });
+    assert_eq!(
+        NARROW_PROBE.scenario_rejections(&rejected),
+        vec![
+            Rejection::Lanes(4),
+            Rejection::Outputs(128),
+            Rejection::Columns(12),
+        ]
+    );
+    assert_eq!(
+        Rejection::Outputs(128).to_string(),
+        "128 output channels not supported"
+    );
+    assert_eq!(
+        Rejection::Columns(12).to_string(),
+        "12 input columns not supported"
+    );
+    assert_eq!(catalog.eligible(&rejected, &hopper), vec![&GENERAL_PROBE]);
+    assert_eq!(
+        catalog.classify(&NARROW_PROBE, &rejected, &hopper).source,
+        CellSource::Ineligible
+    );
+    assert_eq!(
+        catalog.classify(&GENERAL_PROBE, &rejected, &hopper).source,
+        CellSource::Baseline
+    );
     Ok(())
 }

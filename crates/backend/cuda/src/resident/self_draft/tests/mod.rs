@@ -239,11 +239,15 @@ fn gated_mlp_facts(
         rope_frequencies: BTreeSet::new(),
         kv_scales: BTreeMap::new(),
         activation_dtype: ActivationDtype::F32,
+        attention_profile: crate::AttentionProfile::Bf16,
         bf16_attention_profile: true,
+        kv_encoding: infer_ir::KvCacheEncoding::F32,
         has_fusion: false,
         fusion_shape: None,
         fusion_tiling: None,
         architecture: String::new(),
+        cell_target: None,
+        block_fp8_lt: false,
         kernels: KernelSupport::default(),
     };
     let mut prepared = PreparedFacts {

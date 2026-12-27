@@ -171,7 +171,7 @@ fn max_eligible_widths(
 }
 
 /// Whether any attention node of `graph` has the geometry the SIMT launcher serves here.
-pub(super) fn takes_oxide(device: &CudaDevice, graph: &DataflowGraph) -> bool {
+pub(in crate::resident) fn takes_oxide(device: &CudaDevice, graph: &DataflowGraph) -> bool {
     #[cfg(test)]
     if attention_oxide::disabled() {
         return false;

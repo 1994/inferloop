@@ -86,6 +86,47 @@ impl KernelCatalog {
             .find(|cell| cell.id().as_str() == id)
     }
 
+    /// Look up a cell by its typed [`CellId`].
+    #[must_use]
+    pub fn by_id(&self, id: CellId) -> Option<&'static KernelCell> {
+        self.cells.iter().copied().find(|cell| cell.id() == id)
+    }
+
+    /// Every cell of `scenario.family` that passes all scenario and device hard constraints on
+    /// `target`, in declaration order.
+    #[must_use]
+    pub fn eligible(
+        &self,
+        scenario: &CellScenario,
+        target: &CellTarget,
+    ) -> Vec<&'static KernelCell> {
+        self.partition(scenario, target).0
+    }
+
+    /// Classify one already-chosen `cell` against `scenario` on `target`: [`CellSource::Baseline`]
+    /// when it is the catalog's first eligible cell, [`CellSource::Selected`] when it is another
+    /// eligible cell, or [`CellSource::Ineligible`] when declarations exclude it.
+    #[must_use]
+    pub fn classify(
+        &self,
+        cell: &'static KernelCell,
+        scenario: &CellScenario,
+        target: &CellTarget,
+    ) -> CellProvenance {
+        let (eligible, _) = self.partition(scenario, target);
+        let source = if eligible
+            .first()
+            .is_some_and(|first| first.id() == cell.id())
+        {
+            CellSource::Baseline
+        } else if eligible.iter().any(|ready| ready.id() == cell.id()) {
+            CellSource::Selected
+        } else {
+            CellSource::Ineligible
+        };
+        CellProvenance { cell, source }
+    }
+
     /// Baseline resolution of every `(family, phase, profile)` point some cell declares, in
     /// declaration order of its first cell.
     #[must_use]
@@ -104,13 +145,7 @@ impl KernelCatalog {
         points
             .into_iter()
             .map(|(family, phase, profile)| {
-                let scenario = CellScenario {
-                    family,
-                    phase,
-                    profile,
-                    kv: None,
-                    attention: None,
-                };
+                let scenario = CellScenario::new(family, phase, profile);
                 let (eligible, rejected) = self.partition(&scenario, target);
                 let chosen = eligible.first().copied();
                 KernelSelectionStatus {

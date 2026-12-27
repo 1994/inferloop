@@ -1,19 +1,24 @@
 use crate::contract::attention::{STACKED_LANE_ROWS, VERIFY_LANES};
 use crate::contract::catalog::{
+    ATTENTION_DECODE_LANES, ATTENTION_DECODE_LANES_STACKED, ATTENTION_DECODE_SINGLE_BLOCK,
     ATTENTION_DECODE_SPLIT_KV, ATTENTION_PREFILL_CUTLASS_FMHA_SM90A, ATTENTION_PREFILL_FA3_BF16,
     ATTENTION_PREFILL_FA3_FP8, ATTENTION_PREFILL_FLASHINFER_BF16, ATTENTION_PREFILL_FLASHINFER_F16,
-    ATTENTION_VERIFY_GROUPED, CANONICAL_MAX_HEAD_DIM, CELLS, CUTLASS_FMHA_ARTIFACT,
-    CUTLASS_FMHA_SM90A_DIM_PAIRS, ENCODER_ATTENTION_CUTLASS, ENCODER_ATTENTION_NATIVE,
-    KV_PAGE_TOKENS, PROJECTION_FP8_GEMV_NATIVE, QSA_HEAD_DIM, QSA_MAX_QUERY_GROUP,
-    SPARSE_ATTENTION_FLASHINFER_QSA, SPARSE_ATTENTION_PAGED, catalog,
+    ATTENTION_VERIFY_GROUPED, ATTENTION_VERIFY_POOLED, CANONICAL_MAX_HEAD_DIM, CELLS,
+    CUTLASS_FMHA_ARTIFACT, CUTLASS_FMHA_SM90A_DIM_PAIRS, ENCODER_ATTENTION_CUTLASS,
+    ENCODER_ATTENTION_NATIVE, KV_PAGE_TOKENS, PROJECTION_BF16_CUBLAS, PROJECTION_BF16_GEMV,
+    PROJECTION_BF16_MMA, PROJECTION_BF16_NARROW, PROJECTION_BF16_SKINNY,
+    PROJECTION_FP8_BLOCK_CUBLASLT, PROJECTION_FP8_CHANNEL_CUBLASLT, PROJECTION_FP8_GEMV_NATIVE,
+    PROJECTION_GROUPED_INT_GEMV, PROJECTION_GROUPED_INT_ROWS, PROJECTION_NVFP4_LEGACY_SPLIT,
+    QSA_HEAD_DIM, QSA_MAX_QUERY_GROUP, SPARSE_ATTENTION_FLASHINFER_QSA, SPARSE_ATTENTION_PAGED,
+    catalog,
 };
 use crate::contract::encoder::ENCODER_ATTN_BR;
 use crate::contract::target::{Arch, COMPATIBILITY, CompatibilityRow};
 use infer_core::Result;
 use infer_ir::kernel_catalog::{
     ArtifactSet, AttentionConstraints, AttentionGeometry, CellFamily, CellScenario, CellTarget,
-    CudaTarget, KernelCatalog, KernelCell, NumericProfile, Phase, Phases, Rejection, ScratchShape,
-    SelectionGroup, TargetDevice,
+    CudaTarget, KernelCatalog, KernelCell, NumericProfile, Phase, Phases, ProjectionGeometry,
+    Rejection, ScratchShape, SelectionGroup, TargetDevice,
 };
 use infer_ir::{
     ComputeCapability, KernelCompatibilityEntry, KernelTierStatus, KvCacheEncoding,
@@ -134,13 +139,7 @@ fn check_summarized_point(
     phase: Phase,
     profile: NumericProfile,
 ) {
-    let scenario = CellScenario {
-        family: first.family(),
-        phase,
-        profile,
-        kv: None,
-        attention: None,
-    };
+    let scenario = CellScenario::new(first.family(), phase, profile);
     let leads = catalog.cells().iter().find(|cell| {
         cell.family() == first.family()
             && cell.phases().contains(phase)
@@ -168,13 +167,7 @@ fn decode_gemv_serves_block_and_channel_fp8_weights() -> Result<()> {
     let catalog = catalog()?;
     let target = CellTarget::cuda_architecture(Arch::from_sm(9, 0).capability());
     for profile in [NumericProfile::FP8_BLOCK_128, NumericProfile::FP8_CHANNEL] {
-        let scenario = CellScenario {
-            family: CellFamily::PROJECTION,
-            phase: Phase::Decode,
-            profile,
-            kv: None,
-            attention: None,
-        };
+        let scenario = CellScenario::new(CellFamily::PROJECTION, Phase::Decode, profile);
         assert_eq!(
             catalog.resolve(&scenario, &target)?.cell.id(),
             PROJECTION_FP8_GEMV_NATIVE.id(),
@@ -191,13 +184,9 @@ fn attention_point(
     kv: KvCacheEncoding,
     shape: AttentionGeometry,
 ) -> (CellScenario, CellTarget) {
-    let scenario = CellScenario {
-        family: CellFamily::ATTENTION,
-        phase,
-        profile,
-        kv: Some(kv),
-        attention: Some(shape),
-    };
+    let scenario = CellScenario::new(CellFamily::ATTENTION, phase, profile)
+        .with_kv(kv)
+        .with_attention(shape);
     (
         scenario,
         CellTarget::cuda_architecture(Arch::from_sm(8, 0).capability()),
@@ -298,20 +287,19 @@ fn encoder_attention(
     head_dim: usize,
     window: usize,
 ) -> CellScenario {
-    CellScenario {
-        family: CellFamily::ENCODER_ATTENTION,
-        phase: Phase::Encoder,
-        profile: NumericProfile::BF16,
-        kv: None,
-        attention: Some(AttentionGeometry {
-            query_heads,
-            kv_heads,
-            head_dim,
-            lanes: Some(ENCODER_ATTN_BR),
-            page_tokens: None,
-            window: NonZeroUsize::new(window),
-        }),
-    }
+    CellScenario::new(
+        CellFamily::ENCODER_ATTENTION,
+        Phase::Encoder,
+        NumericProfile::BF16,
+    )
+    .with_attention(AttentionGeometry {
+        query_heads,
+        kv_heads,
+        head_dim,
+        lanes: Some(ENCODER_ATTN_BR),
+        page_tokens: None,
+        window: NonZeroUsize::new(window),
+    })
 }
 
 /// The native tiles stay the baseline for every encoder attention shape; CUTLASS is a measured
@@ -420,20 +408,20 @@ fn sparse_attention_resolves_qsa_within_its_limits_and_paged_otherwise() -> Resu
     let catalog = catalog()?;
     let target = CellTarget::cuda_architecture(Arch::from_sm(8, 0).capability());
     let resolve = |kv, query_heads, head_dim| {
-        let scenario = CellScenario {
-            family: CellFamily::SPARSE_ATTENTION,
-            phase: Phase::Decode,
-            profile: NumericProfile::BF16,
-            kv: Some(kv),
-            attention: Some(AttentionGeometry {
-                query_heads,
-                kv_heads: 2,
-                head_dim,
-                lanes: None,
-                page_tokens: None,
-                window: None,
-            }),
-        };
+        let scenario = CellScenario::new(
+            CellFamily::SPARSE_ATTENTION,
+            Phase::Decode,
+            NumericProfile::BF16,
+        )
+        .with_kv(kv)
+        .with_attention(AttentionGeometry {
+            query_heads,
+            kv_heads: 2,
+            head_dim,
+            lanes: None,
+            page_tokens: None,
+            window: None,
+        });
         catalog
             .resolve(&scenario, &target)
             .map(|resolution| resolution.cell.id())
@@ -506,5 +494,237 @@ fn hopper_fa3_and_cutlass_fmha_cells_specialize_on_sm90_and_quote_lse() -> Resul
     // LSE adds 64 * 16 * 4 = 4096 bytes in fixed scratch.
     assert_eq!(fa3_quote.fixed_bytes - fa2_quote.fixed_bytes, 64 * 16 * 4);
     assert_eq!(fa3_quote.per_token_bytes, fa2_quote.per_token_bytes);
+    Ok(())
+}
+
+/// Single-block decode, lane-batched decode (standard + stacked), and pooled verify cells enforce
+/// their lane, query-group, head-dim, KV-encoding, and scratch contracts.
+#[test]
+fn decode_lane_and_pooled_verify_cells_enforce_geometry_and_scratch() -> Result<()> {
+    let catalog = catalog()?;
+    let sm80 = CellTarget::cuda_architecture(Arch::Sm80.capability());
+
+    // Single-block decode accepts 1 lane and allocates zero scratch; rejects multi-lane steps.
+    let single = CellScenario::new(CellFamily::ATTENTION, Phase::Decode, NumericProfile::BF16)
+        .with_kv(KvCacheEncoding::Fp8E4m3)
+        .with_attention(shape(8, 2, 128, 1));
+    assert_eq!(
+        ATTENTION_DECODE_SINGLE_BLOCK.scenario_rejections(&single),
+        []
+    );
+    assert_eq!(
+        ATTENTION_DECODE_SINGLE_BLOCK
+            .scratch()
+            .quote(ScratchShape {
+                query_heads: 8,
+                kv_heads: 2,
+                head_dim: 128,
+                lanes: 1,
+            })?
+            .fixed_bytes,
+        0
+    );
+    let multi = CellScenario::new(CellFamily::ATTENTION, Phase::Decode, NumericProfile::BF16)
+        .with_kv(KvCacheEncoding::Fp8E4m3)
+        .with_attention(shape(8, 2, 128, 4));
+    assert_eq!(
+        ATTENTION_DECODE_SINGLE_BLOCK.scenario_rejections(&multi),
+        [Rejection::Lanes(4)]
+    );
+    assert_eq!(ATTENTION_DECODE_LANES.scenario_rejections(&multi), []);
+    assert_eq!(
+        ATTENTION_DECODE_LANES_STACKED.scenario_rejections(&multi),
+        []
+    );
+    // Stacked lane-batched decode rejects F32 KV and head_dim 64.
+    let f32_d64 = CellScenario::new(CellFamily::ATTENTION, Phase::Decode, NumericProfile::BF16)
+        .with_kv(KvCacheEncoding::F32)
+        .with_attention(shape(8, 2, 64, 4));
+    assert_eq!(
+        ATTENTION_DECODE_LANES_STACKED.scenario_rejections(&f32_d64),
+        [
+            Rejection::KvEncoding(KvCacheEncoding::F32),
+            Rejection::HeadDim(64)
+        ]
+    );
+
+    // Pooled verify accepts multi-slot verify batches over FP8/NVFP4 KV and quotes 4x grouped partials.
+    let pooled = CellScenario::new(CellFamily::ATTENTION, Phase::Verify, NumericProfile::BF16)
+        .with_kv(KvCacheEncoding::Fp8E4m3)
+        .with_attention(shape(8, 2, 128, VERIFY_LANES * 4));
+    assert_eq!(
+        catalog.resolve(&pooled, &sm80)?.cell.id(),
+        ATTENTION_VERIFY_POOLED.id()
+    );
+    let verify_shape = ScratchShape {
+        query_heads: 8,
+        kv_heads: 2,
+        head_dim: 128,
+        lanes: VERIFY_LANES * 4,
+    };
+    assert_eq!(
+        ATTENTION_VERIFY_POOLED
+            .scratch()
+            .quote(verify_shape)?
+            .fixed_bytes,
+        4 * ATTENTION_VERIFY_GROUPED
+            .scratch()
+            .quote(verify_shape)?
+            .fixed_bytes
+    );
+    Ok(())
+}
+
+/// Projection row-rung geometry distinguishes narrow/skinny/GEMV/unaligned/grouped-int/legacy-split cells.
+#[test]
+fn projection_row_rungs_and_specialized_cells_resolve_and_reject_accurately() -> Result<()> {
+    let catalog = catalog()?;
+    let sm120 = CellTarget::cuda_architecture(Arch::Sm120.capability());
+
+    // Unaligned single-row BF16 decode rejects GEMV by column multiple and falls through to cuBLAS/MMA.
+    let unaligned_bf16 =
+        CellScenario::new(CellFamily::PROJECTION, Phase::Decode, NumericProfile::BF16)
+            .with_projection(ProjectionGeometry {
+                rows: 1,
+                outputs: 64,
+                columns: 12,
+            });
+    assert_eq!(
+        PROJECTION_BF16_GEMV.scenario_rejections(&unaligned_bf16),
+        [Rejection::Columns(12)]
+    );
+    assert_eq!(
+        catalog.resolve(&unaligned_bf16, &sm120)?.cell.id(),
+        PROJECTION_BF16_CUBLAS.id()
+    );
+
+    // Narrow and skinny BF16 prompt cells enforce row-rung, output-width, and column-alignment bounds.
+    let narrow_ok = CellScenario::new(CellFamily::PROJECTION, Phase::Prefill, NumericProfile::BF16)
+        .with_projection(ProjectionGeometry {
+            rows: 64,
+            outputs: 32,
+            columns: 256,
+        });
+    assert_eq!(PROJECTION_BF16_NARROW.scenario_rejections(&narrow_ok), []);
+    assert_eq!(
+        PROJECTION_BF16_SKINNY.scenario_rejections(&narrow_ok),
+        [Rejection::Outputs(32)]
+    );
+    let skinny_ok = CellScenario::new(CellFamily::PROJECTION, Phase::Prefill, NumericProfile::BF16)
+        .with_projection(ProjectionGeometry {
+            rows: 64,
+            outputs: 8,
+            columns: 256,
+        });
+    assert_eq!(PROJECTION_BF16_SKINNY.scenario_rejections(&skinny_ok), []);
+    let too_few_rows =
+        CellScenario::new(CellFamily::PROJECTION, Phase::Prefill, NumericProfile::BF16)
+            .with_projection(ProjectionGeometry {
+                rows: 4,
+                outputs: 8,
+                columns: 256,
+            });
+    assert_eq!(
+        PROJECTION_BF16_NARROW.scenario_rejections(&too_few_rows),
+        [Rejection::Lanes(4)]
+    );
+    assert_eq!(
+        PROJECTION_BF16_SKINNY.scenario_rejections(&too_few_rows),
+        [Rejection::Lanes(4)]
+    );
+    assert_eq!(PROJECTION_BF16_MMA.scenario_rejections(&too_few_rows), []);
+
+    // Unaligned FP8 channel decode rejects GEMV and resolves to cublasLt on sm_120.
+    let unaligned_fp8 = CellScenario::new(
+        CellFamily::PROJECTION,
+        Phase::Decode,
+        NumericProfile::FP8_CHANNEL,
+    )
+    .with_projection(ProjectionGeometry {
+        rows: 1,
+        outputs: 256,
+        columns: 12,
+    });
+    assert_eq!(
+        catalog.resolve(&unaligned_fp8, &sm120)?.cell.id(),
+        PROJECTION_FP8_CHANNEL_CUBLASLT.id()
+    );
+    Ok(())
+}
+
+/// Specialized FP8 block cublasLt, legacy NVFP4 split-K, and grouped-int cells resolve and quote.
+#[test]
+fn specialized_fp8_nvfp4_and_grouped_int_cells_resolve_and_quote() -> Result<()> {
+    let catalog = catalog()?;
+    let sm120 = CellTarget::cuda_architecture(Arch::Sm120.capability());
+
+    // Block-128 FP8 cublasLt requires 128-aligned columns and cublasLt library.
+    let fp8_blk = CellScenario::new(
+        CellFamily::PROJECTION,
+        Phase::Prefill,
+        NumericProfile::FP8_BLOCK_128,
+    )
+    .with_projection(ProjectionGeometry {
+        rows: 64,
+        outputs: 256,
+        columns: 256,
+    });
+    assert_eq!(
+        PROJECTION_FP8_BLOCK_CUBLASLT.scenario_rejections(&fp8_blk),
+        []
+    );
+
+    // Legacy NVFP4 split-K accepts width 32 and quotes 4 * 32 * outputs * 4 bytes.
+    let split_shape = ProjectionGeometry {
+        rows: 32,
+        outputs: 256,
+        columns: 1024,
+    };
+    let legacy_fp4 = CellScenario::new(
+        CellFamily::PROJECTION,
+        Phase::Prefill,
+        NumericProfile::NVFP4,
+    )
+    .with_projection(split_shape);
+    assert_eq!(
+        PROJECTION_NVFP4_LEGACY_SPLIT.scenario_rejections(&legacy_fp4),
+        []
+    );
+    assert_eq!(
+        PROJECTION_NVFP4_LEGACY_SPLIT
+            .scratch()
+            .quote_projection(split_shape)?,
+        4 * 32 * 256 * 4
+    );
+
+    // Grouped-int resolves to GEMV for single-row decode and rows for prefill.
+    let gi_decode = CellScenario::new(
+        CellFamily::PROJECTION,
+        Phase::Decode,
+        NumericProfile::GROUPED_INT,
+    )
+    .with_projection(ProjectionGeometry {
+        rows: 1,
+        outputs: 256,
+        columns: 256,
+    });
+    assert_eq!(
+        catalog.resolve(&gi_decode, &sm120)?.cell.id(),
+        PROJECTION_GROUPED_INT_GEMV.id()
+    );
+    let gi_prefill = CellScenario::new(
+        CellFamily::PROJECTION,
+        Phase::Prefill,
+        NumericProfile::GROUPED_INT,
+    )
+    .with_projection(ProjectionGeometry {
+        rows: 64,
+        outputs: 256,
+        columns: 256,
+    });
+    assert_eq!(
+        catalog.resolve(&gi_prefill, &sm120)?.cell.id(),
+        PROJECTION_GROUPED_INT_ROWS.id()
+    );
     Ok(())
 }

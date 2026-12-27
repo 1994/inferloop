@@ -8,12 +8,14 @@ use crate::AttentionProfile;
 use crate::RecurrentProfile;
 use crate::buffers::Matrix;
 use crate::constants::GDN_PROJECTED_INPUTS;
-use crate::device::DeviceProfile;
+use crate::device::{CudaDevice, DeviceProfile};
 use crate::launch::attention_mma::catalog::Variant;
 use crate::mlp::ProjectionWeight;
 use crate::resident::attention_decode;
 use crate::resident::attention_lanes;
-use crate::resident::attention_lowering::{LaneAttentionState, Prepared as AttentionPrepared};
+use crate::resident::attention_lowering::{
+    LaneAttentionState, Prepared as AttentionPrepared, prefill_candidates,
+};
 use crate::resident::dense_attention::{AttentionKind, DenseAttention};
 use crate::resident::launch_eligibility;
 use crate::resident::narrow_kv::NarrowCaches;
@@ -28,12 +30,16 @@ use crate::resident::weights::{ActivationQuantization, ProgramWeights};
 #[cfg(test)]
 use crate::resident::{fusion_batch, norm_fp4, norm_maximum, prefill_projection, small_gemm};
 use crate::strategy::LinearTiling;
-use crate::tuning::attention::Choice as AttentionChoice;
 use crate::tuning::attention::decode::partitions;
+use crate::tuning::attention::{
+    Choice as AttentionChoice, Shape as AttentionShape, exact, mma, mma_f32, shared, vector,
+    vector_combined,
+};
 use crate::tuning::projection_budget::ProjectionShape;
 use infer_core::{OpId, TensorId};
+use infer_cuda_kernels::contract::target::Arch;
 use infer_cuda_kernels::contract::{DecodePlan, STACKED_MMA_HEAD_DIMS};
-use infer_ir::kernel_catalog::NumericProfile;
+use infer_ir::kernel_catalog::{CellTarget, NumericProfile};
 use infer_ir::{DataflowGraph, GroupedIntFormat, KvCacheEncoding, TensorOp};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -161,15 +167,15 @@ impl ProjectionFact {
         }
     }
 
-    /// Numeric profile declared by catalog cells for this projection format, if any.
+    /// Numeric profile declared by catalog cells for this projection format.
     #[must_use]
-    pub(in crate::resident) const fn numeric_profile(self) -> Option<NumericProfile> {
+    pub(in crate::resident) const fn numeric_profile(self) -> NumericProfile {
         match self.format {
-            Format::Dense => Some(NumericProfile::BF16),
-            Format::Fp8Block => Some(NumericProfile::FP8_BLOCK_128),
-            Format::Fp8 => Some(NumericProfile::FP8_CHANNEL),
-            Format::Fp4 => Some(NumericProfile::NVFP4),
-            Format::GroupedInt => None,
+            Format::Dense => NumericProfile::BF16,
+            Format::Fp8Block => NumericProfile::FP8_BLOCK_128,
+            Format::Fp8 => NumericProfile::FP8_CHANNEL,
+            Format::Fp4 => NumericProfile::NVFP4,
+            Format::GroupedInt => NumericProfile::GROUPED_INT,
         }
     }
 }
@@ -215,11 +221,15 @@ pub(in crate::resident) struct ModelFacts {
     pub rope_frequencies: BTreeSet<OpId>,
     pub kv_scales: BTreeMap<TensorId, [f32; KV_SCALE_COUNT]>,
     pub activation_dtype: ActivationDtype,
+    pub attention_profile: AttentionProfile,
     pub bf16_attention_profile: bool,
+    pub kv_encoding: KvCacheEncoding,
     pub has_fusion: bool,
     pub fusion_shape: Option<[usize; MATRIX_RANK]>,
     pub fusion_tiling: Option<LinearTiling>,
     pub architecture: String,
+    pub cell_target: Option<CellTarget>,
+    pub block_fp8_lt: bool,
     pub kernels: KernelSupport,
 }
 
@@ -318,11 +328,16 @@ impl ModelFacts {
             rope_frequencies: weights.rope_frequencies.keys().copied().collect(),
             kv_scales: weights.kv_scales.clone(),
             activation_dtype: weights.activation_dtype,
+            attention_profile: weights.attention_profile,
             bf16_attention_profile: weights.attention_profile.is_bf16(),
+            kv_encoding: weights.kv_element.encoding(),
             has_fusion: weights.fusion.is_some(),
             fusion_shape,
             fusion_tiling,
             architecture: architecture.to_owned(),
+            cell_target: Arch::from_sm_name(architecture)
+                .map(|arch| CellTarget::cuda_architecture(arch.capability())),
+            block_fp8_lt: false,
             kernels: KernelSupport::from_weights(weights),
         }
     }
@@ -546,40 +561,19 @@ impl PreparedFacts {
         }
     }
 
-    /// Load-time prefill audit facts derived from weights, architecture, and prompt width alone.
+    /// Load-time prefill audit facts derived from weights, architecture, prompt width, and
+    /// optional live device tuning memos (read-only; never runs new searches).
     #[must_use]
     pub(in crate::resident) fn for_audit_prompt(
         graph: &DataflowGraph,
         weights: &ProgramWeights,
         architecture: &str,
         width: usize,
+        device: Option<&CudaDevice>,
+        target: Option<&CellTarget>,
     ) -> Self {
-        let mut prefill_attention = BTreeMap::new();
-        let draft = weights.fusion.is_some();
-        for node in &graph.nodes {
-            let Some(dense) = DenseAttention::of(node) else {
-                continue;
-            };
-            if launch_eligibility::node_eligible(architecture, node, weights, draft, width) {
-                let selected = if weights.attention_profile == AttentionProfile::Fp16 && !draft {
-                    AttentionChoice::MmaF16
-                } else {
-                    AttentionChoice::Mma {
-                        variant: Variant::FlashInfer,
-                    }
-                };
-                let quantized = dense.state.is_some_and(|id| weights.paged_kv(&id));
-                prefill_attention.insert(
-                    (node.outputs[0], width),
-                    PrefillAttentionPrepared {
-                        selected: Some(selected),
-                        quantized,
-                        fits_f32: true,
-                        fits_bf16_mma: true,
-                    },
-                );
-            }
-        }
+        let prefill_attention =
+            collect_audit_prefill_attention(graph, weights, architecture, width, device, target);
         let opted_in = weights.chunked_recurrent;
         let legacy_shapes = delta_chunk_enabled(weights, opted_in);
         let mut wy_blocks = BTreeMap::new();
@@ -1073,4 +1067,126 @@ fn resolve_cache_shape(
 #[must_use]
 pub(super) const fn is_ple_embedding(op: &TensorOp) -> bool {
     matches!(op, TensorOp::PleEmbed { .. })
+}
+
+fn collect_audit_prefill_attention(
+    graph: &DataflowGraph,
+    weights: &ProgramWeights,
+    architecture: &str,
+    width: usize,
+    device: Option<&CudaDevice>,
+    target: Option<&CellTarget>,
+) -> BTreeMap<(TensorId, usize), PrefillAttentionPrepared> {
+    let mut prefill_attention = BTreeMap::new();
+    let draft = weights.fusion.is_some();
+    let oxide_available = device.is_some_and(|dev| launch_eligibility::takes_oxide(dev, graph));
+    let profile = match weights.attention_profile {
+        AttentionProfile::Fp16 if !draft => NumericProfile::FP16,
+        _ => NumericProfile::BF16,
+    };
+    let mut memo = BTreeMap::new();
+    for node in &graph.nodes {
+        let Some(dense) = DenseAttention::of(node) else {
+            continue;
+        };
+        let quantized = dense.state.is_some_and(|id| weights.paged_kv(&id));
+        let fp8 = dense.state.is_some_and(|id| weights.fp8_kv(&id));
+        let kv = dense.state.map(|id| {
+            if weights.kv_scales.contains_key(&id) {
+                weights.kv_element.encoding()
+            } else {
+                KvCacheEncoding::F32
+            }
+        });
+        let mma_eligible =
+            launch_eligibility::node_eligible(architecture, node, weights, draft, width);
+        let f16_eligible = launch_eligibility::takes_f16(architecture, &dense, weights, width);
+        if !(mma_eligible || (fp8 && oxide_available)) {
+            continue;
+        }
+        let shape = dense.shape(width);
+        let key = (shape, quantized, mma_eligible, f16_eligible, kv);
+        let selected = *memo.entry(key).or_insert_with(|| {
+            resolve_audit_prefill_choice(
+                (device, target, architecture),
+                weights,
+                (shape, profile, kv),
+                (quantized, mma_eligible, f16_eligible, oxide_available),
+            )
+        });
+        prefill_attention.insert(
+            (node.outputs[0], width),
+            PrefillAttentionPrepared {
+                selected: Some(selected),
+                quantized,
+                fits_f32: true,
+                fits_bf16_mma: matches!(
+                    selected,
+                    AttentionChoice::Mma { .. } | AttentionChoice::MmaF16
+                ),
+            },
+        );
+    }
+    prefill_attention
+}
+
+fn resolve_audit_prefill_choice(
+    (device, target, architecture): (Option<&CudaDevice>, Option<&CellTarget>, &str),
+    weights: &ProgramWeights,
+    (shape, profile, kv): (AttentionShape, NumericProfile, Option<KvCacheEncoding>),
+    (quantized, mma_eligible, f16_eligible, oxide_available): (bool, bool, bool, bool),
+) -> AttentionChoice {
+    let demote = |choices: &[AttentionChoice]| -> AttentionChoice {
+        let Some(target) = target else {
+            return choices.first().copied().unwrap_or(AttentionChoice::Simt);
+        };
+        choices
+            .iter()
+            .copied()
+            .find(|&choice| {
+                let candidates = prefill_candidates(Some(choice), profile, kv, shape.dim);
+                candidates.first().is_none_or(|cell| cell.runs_on(target))
+            })
+            .unwrap_or(AttentionChoice::Simt)
+    };
+    if f16_eligible {
+        return demote(&[AttentionChoice::MmaF16, AttentionChoice::Simt]);
+    }
+    let Some(dev) = device else {
+        let variant = Variant::candidates(architecture)
+            .first()
+            .copied()
+            .unwrap_or(Variant::FlashInfer);
+        return demote(&[AttentionChoice::Mma { variant }, AttentionChoice::Simt]);
+    };
+    let tuning = &weights.resident_tuning;
+    if !quantized {
+        let choice = mma_f32::select(dev, shape, false, tuning);
+        return demote(&[choice, AttentionChoice::Simt]);
+    }
+    let exact_choice = if oxide_available {
+        exact::select(dev, shape, false, tuning)
+    } else {
+        AttentionChoice::Simt
+    };
+    let shared_choice = if oxide_available {
+        shared::select(dev, shape, false, tuning, exact_choice)
+    } else {
+        exact_choice
+    };
+    let vector_choice = vector::select(dev, shape, false, tuning, shared_choice);
+    let combined_choice = vector_combined::select(dev, shape, tuning, vector_choice);
+    let top = if mma_eligible {
+        mma::select(dev, shape, false, tuning, combined_choice)
+    } else {
+        combined_choice
+    };
+    demote(&[
+        top,
+        combined_choice,
+        vector_choice,
+        shared_choice,
+        exact_choice,
+        AttentionChoice::Simt,
+    ])
 }

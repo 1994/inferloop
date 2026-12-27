@@ -27,6 +27,7 @@ const fn attention_scenario(phase: Phase, head_dim: usize, kv: KvCacheEncoding) 
             page_tokens: Some(16),
             window: None,
         }),
+        projection: None,
     }
 }
 
@@ -162,13 +163,8 @@ fn metal_catalog_resolves_projection_and_encoder_scenarios() -> Result<()> {
     let catalog = catalog()?;
     let apple = CellTarget::metal(32, true);
 
-    let dense_prefill = CellScenario {
-        family: CellFamily::PROJECTION,
-        phase: Phase::Prefill,
-        profile: NumericProfile::BF16,
-        kv: None,
-        attention: None,
-    };
+    let dense_prefill =
+        CellScenario::new(CellFamily::PROJECTION, Phase::Prefill, NumericProfile::BF16);
     assert_eq!(
         catalog.resolve(&dense_prefill, &apple)?.cell.id(),
         PROJECTION_DENSE_MATRIX.id()
@@ -181,13 +177,11 @@ fn metal_catalog_resolves_projection_and_encoder_scenarios() -> Result<()> {
         vec![Rejection::SimdgroupMatrix]
     );
 
-    let block_prefill = CellScenario {
-        family: CellFamily::PROJECTION,
-        phase: Phase::Prefill,
-        profile: NumericProfile::GROUPED_INT,
-        kv: None,
-        attention: None,
-    };
+    let block_prefill = CellScenario::new(
+        CellFamily::PROJECTION,
+        Phase::Prefill,
+        NumericProfile::GROUPED_INT,
+    );
     assert_eq!(
         catalog.resolve(&block_prefill, &apple)?.cell.id(),
         PROJECTION_BLOCKS_MATRIX.id()
@@ -215,6 +209,7 @@ fn metal_catalog_resolves_projection_and_encoder_scenarios() -> Result<()> {
             page_tokens: None,
             window: None,
         }),
+        projection: None,
     };
     assert_eq!(
         catalog.resolve(&bidir, &apple)?.cell.id(),

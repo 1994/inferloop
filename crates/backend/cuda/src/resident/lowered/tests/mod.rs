@@ -1,5 +1,6 @@
 //! Pure host unit tests for [`LoweredGraph`](super::LoweredGraph) across every capture mode,
-//! fused run, and converted shape-eligibility check.
+//! fused run, catalog cell resolution, and converted shape-eligibility check.
+mod cells;
 mod fused;
 mod modes;
 mod shapes;
@@ -8,13 +9,14 @@ use super::facts::{
     ExpertAuditStorage, ExpertBankFact, ExpertBankKind, KernelSupport, ModelFacts, PreparedFacts,
     ProjectionFact,
 };
+use crate::AttentionProfile;
 use crate::resident::weights::ActivationQuantization;
 use crate::resident::weights::activation::ActivationDtype;
 use crate::resident::weights::format::Format;
 use infer_core::{OpId, Result, TensorId};
 use infer_ir::{
-    BufferLifetime, DType, DataflowGraph, StateKind, TensorNode, TensorOp, TensorSpec,
-    TensorStorage,
+    BufferLifetime, DType, DataflowGraph, KvCacheEncoding, StateKind, TensorNode, TensorOp,
+    TensorSpec, TensorStorage,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -181,11 +183,15 @@ fn default_model() -> ModelFacts {
         rope_frequencies: BTreeSet::new(),
         kv_scales: BTreeMap::new(),
         activation_dtype: ActivationDtype::F32,
+        attention_profile: AttentionProfile::Bf16,
         bf16_attention_profile: true,
+        kv_encoding: KvCacheEncoding::F32,
         has_fusion: false,
         fusion_shape: None,
         fusion_tiling: None,
         architecture: String::new(),
+        cell_target: None,
+        block_fp8_lt: false,
         kernels: KernelSupport {
             fp8_row_norm: true,
             dense_segments: true,

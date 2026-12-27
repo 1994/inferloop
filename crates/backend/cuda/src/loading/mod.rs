@@ -584,6 +584,7 @@ impl LoadedModel {
         let device = dispatch_audit::AuditDevice {
             architecture: self.profile.architecture.as_str(),
             multiprocessors: usize::try_from(self.profile.multiprocessors).unwrap_or(usize::MAX),
+            device: Some(&self.device),
         };
         let mut kernel_dispatches = dispatch_audit::summarize(
             ("target", device),

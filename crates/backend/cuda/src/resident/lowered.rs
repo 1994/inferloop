@@ -3,6 +3,7 @@
 //! Computes a complete [`NodePlan`] table from immutable load/prep inputs ([`DataflowGraph`],
 //! [`ModelFacts`], [`PreparedFacts`], and [`LoweringMode`]) without touching live device buffers,
 //! mutable workspaces, or CUDA stream recordings.
+mod cells;
 pub(in crate::resident) mod facts;
 mod fused;
 mod mlp;
@@ -18,11 +19,13 @@ use crate::resident::nvfp4_gemm::{QuantPairPlan, QuantPairRole};
 use crate::resident::prefill_projection::DensePlan;
 use crate::resident::projection_lowering::Mode as ProjectionMode;
 use crate::resident::recurrent_lowering::Block as RecurrentBlock;
+use cells::{cuda_catalog, resolve_graph_cells};
 use facts::{ModelFacts, PreparedFacts, is_ple_embedding};
 use fused::{
     check_dense_narrow, check_dense_pair, check_draft_fusion, check_norm_rope, lower_fused_run,
 };
 use infer_core::{Result, TensorId};
+use infer_ir::kernel_catalog::{CellProvenance, CellTarget, KernelCatalog};
 use infer_ir::{DataflowGraph, FusedRun, TensorNode, TensorOp};
 use mlp::{PureMlpMerging, PureMlpPlan};
 use nodes::{
@@ -38,12 +41,13 @@ const ROUTED_RUN_ROLES: usize = 2;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::resident) struct LoweredGraph {
     nodes: Box<[NodePlan]>,
+    cells: Box<[Option<CellProvenance>]>,
     lanes: usize,
     is_prompt: bool,
 }
 
 impl LoweredGraph {
-    /// Lower `graph` for `mode` using only pure load/prep inputs.
+    /// Lower `graph` for `mode` using only pure load/prep inputs and the process CUDA catalog.
     ///
     /// # Errors
     /// Fails when arena layout planning or an operator's geometry validation fails.
@@ -53,98 +57,35 @@ impl LoweredGraph {
         prepared: &PreparedFacts,
         mode: &LoweringMode,
     ) -> Result<Self> {
-        let (nodes, lanes, is_prompt) = match mode {
-            LoweringMode::Flat { skip_logits } => {
-                (lower_flat(graph, model, prepared, *skip_logits)?, 1, false)
-            }
-            LoweringMode::Slots {
-                lanes,
-                read_logits,
-                profiled,
-                has_external_rows,
-            } => (
-                lower_slots(
-                    graph,
-                    model,
-                    prepared,
-                    (*lanes, *read_logits, *profiled, *has_external_rows),
-                )?,
-                *lanes,
-                false,
-            ),
-            LoweringMode::SlotVerify {
-                slots,
-                verify,
-                full_pool_slots,
-                include_logits,
-                section,
-                fused_recurrent,
-            } => (
-                lower_slot_verify(
-                    graph,
-                    model,
-                    prepared,
-                    (*slots, *verify, *full_pool_slots),
-                    (*include_logits, *section, *fused_recurrent),
-                )?,
-                slots * verify,
-                false,
-            ),
-            LoweringMode::VerifyPair {
-                lanes,
-                prefill,
-                shared_arena,
-            } => (
-                lower_verify_pair(graph, model, prepared, (*lanes, *prefill, *shared_arena))?,
-                *lanes,
-                false,
-            ),
-            LoweringMode::Prompt {
-                lanes,
-                include_logits,
-                profiled,
-                single_row_logits,
-                has_external_rows,
-                external_rows_len,
-                has_media_features,
-                retained,
-            } => (
-                lower_prompt(
-                    graph,
-                    model,
-                    prepared,
-                    (*lanes, *include_logits, *profiled, *single_row_logits),
-                    (*has_external_rows, *external_rows_len, *has_media_features),
-                    retained.as_ref(),
-                )?,
-                *lanes,
-                true,
-            ),
-            LoweringMode::Ragged { bucket } => (
-                lower_ragged(graph, model, prepared, *bucket)?,
-                *bucket,
-                true,
-            ),
-            LoweringMode::SelfDraft {
-                slots,
-                budget,
-                is_draft,
-                include_logits,
-                lora_targets,
-            } => (
-                lower_self_draft(
-                    graph,
-                    model,
-                    prepared,
-                    (*slots, *budget, *is_draft, *include_logits),
-                    lora_targets,
-                )?,
-                slots * budget,
-                false,
-            ),
-        };
+        Self::lower_with_catalog(
+            graph,
+            model,
+            prepared,
+            mode,
+            cuda_catalog(),
+            model.cell_target.as_ref(),
+        )
+    }
+
+    /// Lower `graph` for `mode`, resolving catalog cell provenance against an explicit `catalog`
+    /// and `target` (or skipping cell resolution when either is `None`).
+    ///
+    /// # Errors
+    /// Fails when arena layout planning or an operator's geometry validation fails.
+    pub(in crate::resident) fn lower_with_catalog(
+        graph: &DataflowGraph,
+        model: &ModelFacts,
+        prepared: &PreparedFacts,
+        mode: &LoweringMode,
+        catalog: Option<&KernelCatalog>,
+        target: Option<&CellTarget>,
+    ) -> Result<Self> {
+        let (nodes, lanes, is_prompt) = lower_mode(graph, model, prepared, mode)?;
+        let nodes = nodes.into_boxed_slice();
+        let cells = resolve_graph_cells(graph, &nodes, model, prepared, mode, catalog, target);
         Ok(Self {
-            nodes: nodes.into_boxed_slice(),
+            nodes,
+            cells,
             lanes,
             is_prompt,
         })
@@ -161,6 +102,19 @@ impl LoweredGraph {
     #[must_use]
     pub(in crate::resident) fn node(&self, index: usize) -> Option<NodePlan> {
         self.nodes.get(index).copied()
+    }
+
+    /// Resolved catalog cell and provenance for node `index`, if it belongs to a catalog family.
+    #[must_use]
+    pub(in crate::resident) fn cell(&self, index: usize) -> Option<CellProvenance> {
+        self.cells.get(index).copied().flatten()
+    }
+
+    /// Resolved catalog cells for every node in graph order.
+    #[cfg(test)]
+    #[must_use]
+    pub(in crate::resident) fn cells(&self) -> &[Option<CellProvenance>] {
+        &self.cells
     }
 
     /// Pure projection lowering for a linear node at `index`, derived from this lowered graph's
@@ -533,6 +487,104 @@ pub(in crate::resident) enum LoweringMode {
         include_logits: bool,
         lora_targets: BTreeSet<TensorId>,
     },
+}
+
+fn lower_mode(
+    graph: &DataflowGraph,
+    model: &ModelFacts,
+    prepared: &PreparedFacts,
+    mode: &LoweringMode,
+) -> Result<(Vec<NodePlan>, usize, bool)> {
+    match mode {
+        LoweringMode::Flat { skip_logits } => {
+            Ok((lower_flat(graph, model, prepared, *skip_logits)?, 1, false))
+        }
+        LoweringMode::Slots {
+            lanes,
+            read_logits,
+            profiled,
+            has_external_rows,
+        } => Ok((
+            lower_slots(
+                graph,
+                model,
+                prepared,
+                (*lanes, *read_logits, *profiled, *has_external_rows),
+            )?,
+            *lanes,
+            false,
+        )),
+        LoweringMode::SlotVerify {
+            slots,
+            verify,
+            full_pool_slots,
+            include_logits,
+            section,
+            fused_recurrent,
+        } => Ok((
+            lower_slot_verify(
+                graph,
+                model,
+                prepared,
+                (*slots, *verify, *full_pool_slots),
+                (*include_logits, *section, *fused_recurrent),
+            )?,
+            slots * verify,
+            false,
+        )),
+        LoweringMode::VerifyPair {
+            lanes,
+            prefill,
+            shared_arena,
+        } => Ok((
+            lower_verify_pair(graph, model, prepared, (*lanes, *prefill, *shared_arena))?,
+            *lanes,
+            false,
+        )),
+        LoweringMode::Prompt {
+            lanes,
+            include_logits,
+            profiled,
+            single_row_logits,
+            has_external_rows,
+            external_rows_len,
+            has_media_features,
+            retained,
+        } => Ok((
+            lower_prompt(
+                graph,
+                model,
+                prepared,
+                (*lanes, *include_logits, *profiled, *single_row_logits),
+                (*has_external_rows, *external_rows_len, *has_media_features),
+                retained.as_ref(),
+            )?,
+            *lanes,
+            true,
+        )),
+        LoweringMode::Ragged { bucket } => Ok((
+            lower_ragged(graph, model, prepared, *bucket)?,
+            *bucket,
+            true,
+        )),
+        LoweringMode::SelfDraft {
+            slots,
+            budget,
+            is_draft,
+            include_logits,
+            lora_targets,
+        } => Ok((
+            lower_self_draft(
+                graph,
+                model,
+                prepared,
+                (*slots, *budget, *is_draft, *include_logits),
+                lora_targets,
+            )?,
+            slots * budget,
+            false,
+        )),
+    }
 }
 
 fn writes_logits(graph: &DataflowGraph, node: &TensorNode) -> bool {

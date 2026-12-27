@@ -5,11 +5,22 @@
 //! and records the decision.
 use crate::constants::{ATTENTION_SPLIT_THRESHOLD, KV_BLOCK_TOKENS};
 use crate::device::device_error as error;
+use crate::launch::attention_mma::catalog::Variant;
 use crate::resident::dense_attention::{AttentionKind, AttentionNode, DenseAttention};
 use crate::tuning::attention::Choice;
 use infer_core::Result;
+use infer_cuda_kernels::contract::catalog::{
+    ATTENTION_DECODE_LANES, ATTENTION_DECODE_LANES_STACKED, ATTENTION_DECODE_SINGLE_BLOCK,
+    ATTENTION_DECODE_SPLIT_KV, ATTENTION_PREFILL_CANONICAL, ATTENTION_PREFILL_CUTLASS_FMHA_SM90A,
+    ATTENTION_PREFILL_FA3_BF16, ATTENTION_PREFILL_FA3_FP8, ATTENTION_PREFILL_FLASHINFER_BF16,
+    ATTENTION_PREFILL_FLASHINFER_F16, ATTENTION_PREFILL_RUST_SIMT, ATTENTION_PREFILL_SHARED,
+    ATTENTION_PREFILL_VECTOR, ATTENTION_PREFILL_VECTOR_COMBINED, ATTENTION_VERIFY_GROUPED,
+    ATTENTION_VERIFY_POOLED, FA3_FP8_HEAD_DIMS, SPARSE_ATTENTION_FLASHINFER_QSA,
+    SPARSE_ATTENTION_PAGED,
+};
 use infer_cuda_kernels::contract::{DecodePlan, KvCache, VERIFY_LANES};
 use infer_ir::KvCacheEncoding;
+use infer_ir::kernel_catalog::{KernelCell, NumericProfile};
 
 /// What the attention workspace prepared at load for one `(heads, dim)` geometry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -335,5 +346,94 @@ pub(in crate::resident) fn lower(
                 .map_or(Lowering::Prefill, Lowering::Tiled),
             _ => Lowering::Prefill,
         },
+    }
+}
+
+/// Ordered catalog cell candidates for one decode, verify, or sparse attention [`Lowering`].
+#[must_use]
+pub(in crate::resident) const fn decode_verify_candidates(
+    lowering: Lowering,
+    pooled_verify: bool,
+) -> &'static [&'static KernelCell] {
+    match lowering {
+        Lowering::Split => &[&ATTENTION_DECODE_SPLIT_KV, &ATTENTION_DECODE_SINGLE_BLOCK],
+        Lowering::Decode => &[&ATTENTION_DECODE_SINGLE_BLOCK],
+        Lowering::Lanes { stacked: true, .. } => {
+            &[&ATTENTION_DECODE_LANES_STACKED, &ATTENTION_DECODE_LANES]
+        }
+        Lowering::Lanes { stacked: false, .. } => &[&ATTENTION_DECODE_LANES],
+        Lowering::Grouped if pooled_verify => {
+            &[&ATTENTION_VERIFY_POOLED, &ATTENTION_VERIFY_GROUPED]
+        }
+        Lowering::Grouped => &[&ATTENTION_VERIFY_GROUPED],
+        Lowering::Sparse => &[&SPARSE_ATTENTION_FLASHINFER_QSA, &SPARSE_ATTENTION_PAGED],
+        Lowering::PerLane
+        | Lowering::Mma
+        | Lowering::Simt
+        | Lowering::Tiled(_)
+        | Lowering::Prefill => &[],
+    }
+}
+
+/// Ordered catalog cell candidates for one prefill dense attention [`Choice`], falling back to the
+/// canonical paged prefill when a specialized artifact or cache contract excludes the primary cell.
+#[must_use]
+pub(in crate::resident) fn prefill_candidates(
+    choice: Option<Choice>,
+    profile: NumericProfile,
+    kv: Option<KvCacheEncoding>,
+    head_dim: usize,
+) -> &'static [&'static KernelCell] {
+    match choice {
+        Some(Choice::MmaF16) => &[
+            &ATTENTION_PREFILL_FLASHINFER_F16,
+            &ATTENTION_PREFILL_CANONICAL,
+        ],
+        Some(Choice::Mma { .. }) if profile == NumericProfile::FP16 => &[
+            &ATTENTION_PREFILL_FLASHINFER_F16,
+            &ATTENTION_PREFILL_CANONICAL,
+        ],
+        Some(Choice::Mma {
+            variant: Variant::FlashInferFa3,
+        }) => {
+            if matches!(kv, Some(KvCacheEncoding::Fp8E4m3 | KvCacheEncoding::NvFp4))
+                && FA3_FP8_HEAD_DIMS.contains(&head_dim)
+            {
+                &[
+                    &ATTENTION_PREFILL_FA3_FP8,
+                    &ATTENTION_PREFILL_FA3_BF16,
+                    &ATTENTION_PREFILL_FLASHINFER_BF16,
+                    &ATTENTION_PREFILL_CANONICAL,
+                ]
+            } else {
+                &[
+                    &ATTENTION_PREFILL_FA3_BF16,
+                    &ATTENTION_PREFILL_FLASHINFER_BF16,
+                    &ATTENTION_PREFILL_CANONICAL,
+                ]
+            }
+        }
+        Some(Choice::Mma {
+            variant: Variant::CutlassFmha,
+        }) => &[
+            &ATTENTION_PREFILL_CUTLASS_FMHA_SM90A,
+            &ATTENTION_PREFILL_FLASHINFER_BF16,
+            &ATTENTION_PREFILL_CANONICAL,
+        ],
+        Some(Choice::Mma {
+            variant: Variant::FlashInfer,
+        }) => &[
+            &ATTENTION_PREFILL_FLASHINFER_BF16,
+            &ATTENTION_PREFILL_CANONICAL,
+        ],
+        Some(Choice::VectorSharedKvCombined) => &[
+            &ATTENTION_PREFILL_VECTOR_COMBINED,
+            &ATTENTION_PREFILL_CANONICAL,
+        ],
+        Some(Choice::VectorSharedKv) => &[&ATTENTION_PREFILL_VECTOR, &ATTENTION_PREFILL_CANONICAL],
+        Some(Choice::SharedKv) => &[&ATTENTION_PREFILL_SHARED, &ATTENTION_PREFILL_CANONICAL],
+        Some(Choice::RustSimt) => &[&ATTENTION_PREFILL_RUST_SIMT, &ATTENTION_PREFILL_CANONICAL],
+        Some(Choice::Tiled { .. }) => &[],
+        Some(Choice::Simt) | None => &[&ATTENTION_PREFILL_CANONICAL],
     }
 }
