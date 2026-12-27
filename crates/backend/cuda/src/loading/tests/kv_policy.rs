@@ -108,6 +108,50 @@ fn graph_ineligible_rejects_empty_and_unsupported_kv_readers() -> Result<()> {
     );
     assert!(graph_ineligible(&graph_with_kv_reader(sparse)?).is_some());
 
+    let sparse_and_biased = attention(
+        128,
+        Some(RelativeBias { rank: 1, extent: 8 }),
+        false,
+        true,
+        Some(SparseAttention {
+            query_heads: 4,
+            kv_heads: 1,
+            head_dim: 64,
+            compress_ratio: 16,
+            budget: 128,
+            rotary_dim: 32,
+            rope_theta: 10_000.0,
+            norm_epsilon: 1e-6,
+            norm_offset: 0.0,
+        }),
+    );
+    assert_eq!(
+        graph_ineligible(&graph_with_kv_reader(sparse_and_biased)?),
+        Some("biased or sink attention reads KV without an NVFP4 kernel")
+    );
+
+    let sparse_and_bidir = attention(
+        128,
+        None,
+        false,
+        true,
+        Some(SparseAttention {
+            query_heads: 4,
+            kv_heads: 1,
+            head_dim: 64,
+            compress_ratio: 16,
+            budget: 128,
+            rotary_dim: 32,
+            rope_theta: 10_000.0,
+            norm_epsilon: 1e-6,
+            norm_offset: 0.0,
+        }),
+    );
+    assert_eq!(
+        graph_ineligible(&graph_with_kv_reader(sparse_and_bidir)?),
+        Some("bidirectional attention reads KV without an NVFP4 kernel")
+    );
+
     assert!(graph_ineligible(&graph_with_kv_reader(TensorOp::Linear)?).is_some());
     Ok(())
 }

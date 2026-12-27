@@ -1,5 +1,6 @@
 use crate::constants::{KV_BLOCK_TOKENS, MAX_HIDDEN_SIZE};
 use crate::resident::ProgramWeights;
+use crate::resident::dense_attention::{AttentionKind, SparseNode};
 use crate::resident::moe;
 use crate::resident::recurrent_lowering::Recurrence;
 use infer_core::{Error, Result};
@@ -37,42 +38,10 @@ pub fn require_kernel_geometry(graph: &DataflowGraph) -> Result<()> {
 }
 
 pub(in crate::resident) fn check_kernel_geometry(op: &TensorOp) -> Result<()> {
+    if let Some(kind) = AttentionKind::from_op(op) {
+        return check_attention_geometry(kind);
+    }
     match *op {
-        TensorOp::Attention {
-            query_heads,
-            kv_heads,
-            head_dim,
-            sparse: Some(sparse),
-            bias,
-            sinks,
-            ..
-        } => check_sparse_attention_geometry(
-            query_heads,
-            kv_heads,
-            head_dim,
-            sparse,
-            bias.is_some() || sinks,
-        ),
-        TensorOp::Attention {
-            head_dim,
-            bias,
-            sinks,
-            ..
-        } if bias.is_some() || sinks => match bias {
-            Some(bias)
-                if sinks
-                    && head_dim.is_multiple_of(WARP)
-                    && head_dim <= MAX_HEAD_DIM
-                    && bias.extent > 0
-                    && bias.extent <= MAX_EXTENT =>
-            {
-                Ok(())
-            }
-            _ => Err(Error::unsupported(format!(
-                "CUDA biased attention needs both a relative bias and sinks, a head_dim that is a \
-                 multiple of {WARP} up to {MAX_HEAD_DIM} and an extent up to {MAX_EXTENT}"
-            ))),
-        },
         TensorOp::MoeRoute {
             experts,
             active,
@@ -94,20 +63,6 @@ pub(in crate::resident) fn check_kernel_geometry(op: &TensorOp) -> Result<()> {
             Err(Error::unsupported(format!(
                 "CUDA rotary kernels need a power-of-two half dimension dividing head_dim; \
                  got rotary_dim {rotary_dim}, head_dim {head_dim}"
-            )))
-        }
-        TensorOp::Attention {
-            query_heads,
-            kv_heads,
-            head_dim,
-            ..
-        } if kv_heads == 0
-            || !query_heads.is_multiple_of(kv_heads)
-            || !head_dim.is_power_of_two() =>
-        {
-            Err(Error::unsupported(format!(
-                "CUDA attention kernels need a power-of-two head_dim and heads divisible by \
-                 kv_heads; got head_dim {head_dim}, heads {query_heads}/{kv_heads}"
             )))
         }
         TensorOp::DilatedConv {
@@ -138,11 +93,70 @@ pub(in crate::resident) fn check_kernel_geometry(op: &TensorOp) -> Result<()> {
     }
 }
 
+fn check_attention_geometry(kind: AttentionKind) -> Result<()> {
+    match kind {
+        AttentionKind::Sparse(sparse) => check_sparse_attention_geometry(sparse),
+        AttentionKind::Biased(biased) => match biased.bias {
+            Some(bias)
+                if biased.sinks
+                    && biased.head_dim.is_multiple_of(WARP)
+                    && biased.head_dim <= MAX_HEAD_DIM
+                    && bias.extent > 0
+                    && bias.extent <= MAX_EXTENT =>
+            {
+                Ok(())
+            }
+            _ => Err(Error::unsupported(format!(
+                "CUDA biased attention needs both a relative bias and sinks, a head_dim that is a \
+                 multiple of {WARP} up to {MAX_HEAD_DIM} and an extent up to {MAX_EXTENT}"
+            ))),
+        },
+        AttentionKind::Dense(dense) => {
+            if dense.kv_heads == 0
+                || !dense.query_heads.is_multiple_of(dense.kv_heads)
+                || !dense.head_dim.is_power_of_two()
+            {
+                return Err(Error::unsupported(format!(
+                    "CUDA attention kernels need a power-of-two head_dim and heads divisible by \
+                     kv_heads; got head_dim {}, heads {}/{}",
+                    dense.head_dim, dense.query_heads, dense.kv_heads
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Input count of `SnakeBeta` (`x`, `alpha`, `beta`).
 const SNAKE_BETA_INPUTS: usize = 3;
 
+/// Inputs, outputs and states an attention node binds.
+const fn attention_binding_counts(kind: AttentionKind) -> (usize, usize, usize) {
+    match kind {
+        AttentionKind::Dense(_) => (ATTENTION_INPUTS, 1, 1),
+        AttentionKind::Biased(biased) => (
+            ATTENTION_INPUTS
+                + if biased.bias.is_some() { 2 } else { 0 }
+                + if biased.sinks { 1 } else { 0 },
+            1,
+            1,
+        ),
+        AttentionKind::Sparse(sparse) => (
+            ATTENTION_INPUTS
+                + if sparse.bias.is_some() { 2 } else { 0 }
+                + if sparse.sinks { 1 } else { 0 }
+                + SPARSE_ATTENTION_EXTRA_INPUTS,
+            1,
+            2,
+        ),
+    }
+}
+
 /// Inputs, outputs and states a resident operation binds.
 fn binding_counts(node: &TensorNode) -> Result<(usize, usize, usize)> {
+    if let Some(kind) = AttentionKind::of(node) {
+        return Ok(attention_binding_counts(kind));
+    }
     Ok(match &node.op {
         TensorOp::Embedding
         | TensorOp::Silu
@@ -197,19 +211,6 @@ fn binding_counts(node: &TensorNode) -> Result<(usize, usize, usize)> {
         | TensorOp::CausalConvTranspose1d { .. } => (2, 1, 1),
         TensorOp::SnakeBeta { .. } => (SNAKE_BETA_INPUTS, 1, 0),
         TensorOp::Delta { .. } => (DELTA_INPUTS, 1, 1),
-        TensorOp::Attention {
-            bias,
-            sinks,
-            sparse,
-            ..
-        } => (
-            ATTENTION_INPUTS
-                + usize::from(bias.is_some()) * 2
-                + usize::from(*sinks)
-                + usize::from(sparse.is_some()) * SPARSE_ATTENTION_EXTRA_INPUTS,
-            1,
-            1 + usize::from(sparse.is_some()),
-        ),
         TensorOp::ShortConv { dynamic_heads, .. } => {
             (2 + usize::from(dynamic_heads.is_some()), 1, 1)
         }
@@ -224,6 +225,8 @@ fn binding_counts(node: &TensorNode) -> Result<(usize, usize, usize)> {
             }
             (node.inputs.len(), *queries, 0)
         }
+        // Attention is classified and returned above via `AttentionKind::of`.
+        _ => return Err(Error::invariant("unhandled resident operation")),
     })
 }
 
@@ -279,22 +282,22 @@ pub(in crate::resident) fn validate(graph: &DataflowGraph, weights: &ProgramWeig
         if let TensorOp::GatedNorm { head_dim, epsilon } = node.op {
             validate_norm(head_dim, input, output, epsilon, 0.0)?;
         }
-        if let TensorOp::Attention {
-            kv_heads,
-            head_dim,
-            sparse,
-            ..
-        } = node.op
-        {
-            let state = specs[&node.states[0]];
+        if let Some(kind) = AttentionKind::of(node) {
+            let state_id = kind
+                .state()
+                .ok_or_else(|| Error::invalid("resident operation binding count"))?;
+            let state = specs[&state_id];
             if state.shape.len() != 2
-                || kv_heads.checked_mul(head_dim) != state.shape.get(1).copied()
+                || kind.kv_heads().checked_mul(kind.head_dim()) != state.shape.get(1).copied()
             {
                 return Err(Error::invalid("resident KV geometry"));
             }
-            if let Some(sparse) = sparse {
-                let idx_state = specs[&node.states[1]];
-                if idx_state.shape != [sparse.compress_ratio, sparse.head_dim] {
+            if let AttentionKind::Sparse(sparse) = kind {
+                let idx_id = sparse
+                    .index_state
+                    .ok_or_else(|| Error::invalid("resident operation binding count"))?;
+                let idx_state = specs[&idx_id];
+                if idx_state.shape != [sparse.spec.compress_ratio, sparse.spec.head_dim] {
                     return Err(Error::invalid("resident sparse-index geometry"));
                 }
             }
@@ -339,33 +342,28 @@ fn validate_norm(
     Ok(())
 }
 
-fn check_sparse_attention_geometry(
-    query_heads: usize,
-    kv_heads: usize,
-    head_dim: usize,
-    sparse: infer_ir::SparseAttention,
-    has_bias_or_sinks: bool,
-) -> Result<()> {
-    let top_blocks = sparse.budget / sparse.compress_ratio.max(1);
-    if has_bias_or_sinks
-        || kv_heads == 0
-        || !query_heads.is_multiple_of(kv_heads)
-        || !head_dim.is_power_of_two()
-        || head_dim > QSA_MAX_HEAD_DIM
-        || sparse.kv_heads != 1
-        || sparse.query_heads == 0
-        || sparse.head_dim == 0
-        || sparse.head_dim > QSA_MAX_IDX_DIM
-        || !sparse.head_dim.is_multiple_of(2)
-        || sparse.compress_ratio == 0
-        || !KV_BLOCK_TOKENS.is_multiple_of(sparse.compress_ratio)
-        || sparse.budget == 0
-        || !sparse.budget.is_multiple_of(sparse.compress_ratio)
+fn check_sparse_attention_geometry(sparse: SparseNode) -> Result<()> {
+    let spec = sparse.spec;
+    let top_blocks = spec.budget / spec.compress_ratio.max(1);
+    if sparse.has_bias_or_sinks()
+        || sparse.kv_heads == 0
+        || !sparse.query_heads.is_multiple_of(sparse.kv_heads)
+        || !sparse.head_dim.is_power_of_two()
+        || sparse.head_dim > QSA_MAX_HEAD_DIM
+        || spec.kv_heads != 1
+        || spec.query_heads == 0
+        || spec.head_dim == 0
+        || spec.head_dim > QSA_MAX_IDX_DIM
+        || !spec.head_dim.is_multiple_of(2)
+        || spec.compress_ratio == 0
+        || !KV_BLOCK_TOKENS.is_multiple_of(spec.compress_ratio)
+        || spec.budget == 0
+        || !spec.budget.is_multiple_of(spec.compress_ratio)
         || top_blocks == 0
         || top_blocks > QSA_MAX_TOP_BLOCKS
-        || sparse.rotary_dim == 0
-        || sparse.rotary_dim > sparse.head_dim
-        || !sparse.rotary_dim.is_multiple_of(2)
+        || spec.rotary_dim == 0
+        || spec.rotary_dim > spec.head_dim
+        || !spec.rotary_dim.is_multiple_of(2)
     {
         return Err(Error::unsupported(format!(
             "CUDA sparse attention requires head_dim <= {QSA_MAX_HEAD_DIM}, idx_dim <= {QSA_MAX_IDX_DIM}, \

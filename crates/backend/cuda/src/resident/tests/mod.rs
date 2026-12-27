@@ -22,6 +22,7 @@ mod capture_sparse_attention;
 mod capture_state_cell;
 #[cfg(feature = "cuda-tile")]
 mod conv_prefill;
+mod dense_attention;
 #[cfg(feature = "cuda-tile")]
 mod dense_group;
 mod encoder;

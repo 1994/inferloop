@@ -1,7 +1,7 @@
 //! Provider-specific source names are resolved at load time, outside device execution.
+use crate::resident::dense_attention::AttentionKind;
 use crate::stored_weights::floats;
 use infer_core::{Error, Result};
-use infer_ir::TensorOp;
 use infer_models::QuantizedPackage;
 use std::collections::BTreeMap;
 
@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 pub fn load(package: &mut QuantizedPackage) -> Result<BTreeMap<infer_core::TensorId, [f32; 2]>> {
     let mut result = BTreeMap::new();
     for node in package.graph.nodes.clone() {
-        if !matches!(node.op, TensorOp::Attention { .. }) {
+        if AttentionKind::of(&node).is_none() {
             continue;
         }
         let layer = node

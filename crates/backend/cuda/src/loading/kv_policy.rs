@@ -5,8 +5,9 @@
 //! default applies. An explicit `--kv-cache-dtype nvfp4` that these readers cannot serve fails
 //! with the reason instead of falling back.
 use crate::Arch;
+use crate::resident::dense_attention::{AttentionKind, AttentionNode};
 use infer_core::{Error, Result};
-use infer_ir::{DType, DataflowGraph, KvCacheEncoding, StateKind, TensorOp, TensorStorage};
+use infer_ir::{DType, DataflowGraph, KvCacheEncoding, StateKind, TensorStorage};
 use infer_models::QuantizedPackage;
 use std::collections::BTreeSet;
 
@@ -84,36 +85,29 @@ pub fn graph_ineligible(graph: &DataflowGraph) -> Option<&'static str> {
         if !node.states.iter().any(|state| kv.contains(state)) {
             continue;
         }
-        match node.op {
-            TensorOp::Attention {
-                sparse: None,
-                bias: None,
-                sinks: false,
-                bidirectional: false,
-                head_dim,
-                ..
-            } => {
-                if !head_dim.is_power_of_two()
-                    || !(NVFP4_HEAD_ALIGN..=NVFP4_MAX_HEAD_DIM).contains(&head_dim)
+        let Some(attention) = AttentionNode::of(node) else {
+            return Some("a non-attention operator reads the KV cache");
+        };
+        if attention.has_bias_or_sinks() {
+            return Some("biased or sink attention reads KV without an NVFP4 kernel");
+        }
+        if attention.bidirectional {
+            return Some("bidirectional attention reads KV without an NVFP4 kernel");
+        }
+        match attention.kind {
+            AttentionKind::Dense(dense) => {
+                if !dense.head_dim.is_power_of_two()
+                    || !(NVFP4_HEAD_ALIGN..=NVFP4_MAX_HEAD_DIM).contains(&dense.head_dim)
                 {
                     return Some("an attention head width has no NVFP4 kernel");
                 }
             }
-            TensorOp::Attention { bias: Some(_), .. } | TensorOp::Attention { sinks: true, .. } => {
-                return Some("biased or sink attention reads KV without an NVFP4 kernel");
-            }
-            TensorOp::Attention {
-                bidirectional: true,
-                ..
-            } => {
-                return Some("bidirectional attention reads KV without an NVFP4 kernel");
-            }
-            TensorOp::Attention {
-                sparse: Some(_), ..
-            } => {
+            AttentionKind::Sparse(_) => {
                 return Some("sparse attention reads KV without an NVFP4 kernel");
             }
-            _ => return Some("a non-attention operator reads the KV cache"),
+            AttentionKind::Biased(_) => {
+                return Some("biased or sink attention reads KV without an NVFP4 kernel");
+            }
         }
     }
     None
