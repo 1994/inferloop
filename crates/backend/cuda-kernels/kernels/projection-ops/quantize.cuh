@@ -195,25 +195,46 @@ extern "C" __global__ void proj_quantize_fp8_row_bf16(
     quantize_fp8_row(codes, scales, input, rows, cols, write_scale, warp_maxes, shared_scale);
 }
 
-template <bool SWIGLU>
+struct alignas(8) Bf16x4 {
+    __nv_bfloat162 lo;
+    __nv_bfloat162 hi;
+};
+
+__device__ __forceinline__ float4 load_fp8_block_vec4(const float* ptr) {
+    return *reinterpret_cast<const float4*>(ptr);
+}
+
+__device__ __forceinline__ float4 load_fp8_block_vec4(const __nv_bfloat16* ptr) {
+    const Bf16x4 packed = *reinterpret_cast<const Bf16x4*>(ptr);
+    const float2 lo = __bfloat1622float2(packed.lo);
+    const float2 hi = __bfloat1622float2(packed.hi);
+    return make_float4(lo.x, lo.y, hi.x, hi.y);
+}
+
+template <typename Element>
+__device__ __forceinline__ uintptr_t fp8_block_vec_align_mask() {
+    return static_cast<uintptr_t>(sizeof(Element) * 4u - 1u);
+}
+
+template <bool SWIGLU, typename Element>
 __device__ __forceinline__ float read_fp8_block_elem(
-    const float* input,
-    const float* up,
+    const Element* input,
+    const Element* up,
     size_t idx
 ) {
-    const float val = input[idx];
+    const float val = as_float(input[idx]);
     if constexpr (SWIGLU) {
-        return (val / (1.0f + expf(-val))) * up[idx];
+        return (val / (1.0f + expf(-val))) * as_float(up[idx]);
     }
     return val;
 }
 
-template <bool SWIGLU>
+template <bool SWIGLU, typename Element>
 __device__ __forceinline__ void quantize_fp8_block_impl(
     uint8_t* codes,
     float* scales,
-    const float* input,
-    const float* up,
+    const Element* input,
+    const Element* up,
     int rows,
     int cols,
     int block,
@@ -237,10 +258,11 @@ __device__ __forceinline__ void quantize_fp8_block_impl(
         const uintptr_t in_addr = reinterpret_cast<uintptr_t>(input + base);
         const uintptr_t up_addr = SWIGLU ? reinterpret_cast<uintptr_t>(up + base) : 0u;
         const uintptr_t out_addr = reinterpret_cast<uintptr_t>(codes + base);
-        if ((in_addr & 15u) == 0u && (up_addr & 15u) == 0u && (out_addr & 3u) == 0u) {
-            float4 v = *reinterpret_cast<const float4*>(&input[base + lane * 4]);
+        const uintptr_t mask = fp8_block_vec_align_mask<Element>();
+        if ((in_addr & mask) == 0u && (up_addr & mask) == 0u && (out_addr & 3u) == 0u) {
+            float4 v = load_fp8_block_vec4(&input[base + lane * 4]);
             if constexpr (SWIGLU) {
-                const float4 u = *reinterpret_cast<const float4*>(&up[base + lane * 4]);
+                const float4 u = load_fp8_block_vec4(&up[base + lane * 4]);
                 v.x = __fdividef(v.x, 1.0f + __expf(-v.x)) * u.x;
                 v.y = __fdividef(v.y, 1.0f + __expf(-v.y)) * u.y;
                 v.z = __fdividef(v.z, 1.0f + __expf(-v.z)) * u.z;
@@ -329,7 +351,21 @@ extern "C" __global__ void proj_quantize_fp8_block(
     int transposed
 ) {
     quantize_fp8_block_impl<false>(
-        codes, scales, input, nullptr, rows, cols, block, transposed);
+        codes, scales, input, static_cast<const float*>(nullptr), rows, cols, block, transposed);
+}
+
+extern "C" __global__ void proj_quantize_fp8_block_bf16(
+    uint8_t* codes,
+    float* scales,
+    const __nv_bfloat16* input,
+    int rows,
+    int cols,
+    int block,
+    int transposed
+) {
+    quantize_fp8_block_impl<false>(
+        codes, scales, input, static_cast<const __nv_bfloat16*>(nullptr), rows, cols, block,
+        transposed);
 }
 
 extern "C" __global__ void proj_quantize_swiglu_fp8_block(
@@ -337,6 +373,20 @@ extern "C" __global__ void proj_quantize_swiglu_fp8_block(
     float* scales,
     const float* gate,
     const float* up,
+    int rows,
+    int cols,
+    int block,
+    int transposed
+) {
+    quantize_fp8_block_impl<true>(
+        codes, scales, gate, up, rows, cols, block, transposed);
+}
+
+extern "C" __global__ void proj_quantize_swiglu_fp8_block_bf16(
+    uint8_t* codes,
+    float* scales,
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* up,
     int rows,
     int cols,
     int block,

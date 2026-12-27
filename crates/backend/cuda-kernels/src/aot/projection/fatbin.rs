@@ -37,7 +37,7 @@ const PROJECTION_FP8_FATBIN: &[u8] =
 const PROJECTION_FP4_FATBIN: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/projection-fp4.fatbin"));
 
-const DENSE_ENTRIES: [&str; 39] = [
+const DENSE_ENTRIES: [&str; 41] = [
     "proj_pack_row",
     "proj_unpack_row",
     "proj_pack_three",
@@ -64,7 +64,9 @@ const DENSE_ENTRIES: [&str; 39] = [
     "proj_quantize_fp8_row_bf16",
     "proj_quantize_fp4_bf16",
     "proj_quantize_fp8_block",
+    "proj_quantize_fp8_block_bf16",
     "proj_quantize_swiglu_fp8_block",
+    "proj_quantize_swiglu_fp8_block_bf16",
     "proj_dense_bf16",
     "proj_dense_bf16_io",
     "proj_dense_bf16_f32",
@@ -713,12 +715,13 @@ fn launch_quantize_fp4<T>(
     )
 }
 
-fn launch_quantize_fp8_block(
+fn launch_quantize_fp8_block_typed<T>(
     ordinal: usize,
     recording: &Recording<'_>,
     (rows, columns, block, transposed): (usize, usize, usize, bool),
     (codes, scales): (Buffer<'_, Fp8>, Buffer<'_, f32>),
-    (primary, up): (Buffer<'_, f32>, Option<Buffer<'_, f32>>),
+    (primary, up): (Buffer<'_, T>, Option<Buffer<'_, T>>),
+    (single_entry, swiglu_entry): (&'static str, &'static str),
 ) -> Result<()> {
     if rows == 0 || columns == 0 || block == 0 || !columns.is_multiple_of(block) {
         return Err(Error::invalid("FP8 block quantize geometry"));
@@ -747,9 +750,9 @@ fn launch_quantize_fp8_block(
         let _ = up.require("FP8 SwiGLU up", rows * columns)?;
         recording.retain(up);
         args.push(Argument::buffer(up));
-        "proj_quantize_swiglu_fp8_block"
+        swiglu_entry
     } else {
-        "proj_quantize_fp8_block"
+        single_entry
     };
     args.extend([
         Argument::I32(idx(rows)?),
@@ -765,6 +768,43 @@ fn launch_quantize_fp8_block(
         threads,
         false,
         args,
+    )
+}
+
+fn launch_quantize_fp8_block(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    geometry: (usize, usize, usize, bool),
+    outputs: (Buffer<'_, Fp8>, Buffer<'_, f32>),
+    inputs: (Buffer<'_, f32>, Option<Buffer<'_, f32>>),
+) -> Result<()> {
+    launch_quantize_fp8_block_typed(
+        ordinal,
+        recording,
+        geometry,
+        outputs,
+        inputs,
+        ("proj_quantize_fp8_block", "proj_quantize_swiglu_fp8_block"),
+    )
+}
+
+fn launch_quantize_fp8_block_bf16(
+    ordinal: usize,
+    recording: &Recording<'_>,
+    geometry: (usize, usize, usize, bool),
+    outputs: (Buffer<'_, Fp8>, Buffer<'_, f32>),
+    inputs: (Buffer<'_, Bf16>, Option<Buffer<'_, Bf16>>),
+) -> Result<()> {
+    launch_quantize_fp8_block_typed(
+        ordinal,
+        recording,
+        geometry,
+        outputs,
+        inputs,
+        (
+            "proj_quantize_fp8_block_bf16",
+            "proj_quantize_swiglu_fp8_block_bf16",
+        ),
     )
 }
 
@@ -3027,6 +3067,58 @@ impl Projection for FatbinProjection {
             }
         };
         launch_quantize_fp8_block(
+            self.ordinal,
+            recording,
+            (plan.rows, plan.columns, block, transposed),
+            (codes, scales),
+            (gate, Some(up)),
+        )
+    }
+
+    fn quantize_fp8_block_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &Fp8QuantPlan,
+        codes: Buffer<'_, Fp8>,
+        scales: Buffer<'_, f32>,
+        input: Buffer<'_, Bf16>,
+    ) -> Result<()> {
+        let (block, transposed) = match plan.kind {
+            Fp8QuantKind::Block { block } => (block, false),
+            Fp8QuantKind::BlockTransposed { block } => (block, true),
+            Fp8QuantKind::Whole | Fp8QuantKind::Parallel { .. } => {
+                return Err(Error::invalid(
+                    "BF16 FP8 block quantize requires block mode",
+                ));
+            }
+        };
+        launch_quantize_fp8_block_bf16(
+            self.ordinal,
+            recording,
+            (plan.rows, plan.columns, block, transposed),
+            (codes, scales),
+            (input, None),
+        )
+    }
+
+    fn quantize_swiglu_fp8_bf16(
+        &self,
+        recording: &Recording<'_>,
+        plan: &Fp8QuantPlan,
+        codes: Buffer<'_, Fp8>,
+        scales: Buffer<'_, f32>,
+        (gate, up): (Buffer<'_, Bf16>, Buffer<'_, Bf16>),
+    ) -> Result<()> {
+        let (block, transposed) = match plan.kind {
+            Fp8QuantKind::Block { block } => (block, false),
+            Fp8QuantKind::BlockTransposed { block } => (block, true),
+            Fp8QuantKind::Whole | Fp8QuantKind::Parallel { .. } => {
+                return Err(Error::invalid(
+                    "SwiGLU FP8 BF16 quantize requires block mode",
+                ));
+            }
+        };
+        launch_quantize_fp8_block_bf16(
             self.ordinal,
             recording,
             (plan.rows, plan.columns, block, transposed),

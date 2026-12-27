@@ -51,7 +51,7 @@ use infer_ir::{DataflowGraph, StateKind, TensorStorage};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-type SlotState = (States, narrow_kv::NarrowCaches, Allocation<i32>);
+pub type SlotState = (States, narrow_kv::NarrowCaches, Allocation<i32>);
 type InitialState = (States, narrow_kv::NarrowCaches, Option<Allocation<i32>>);
 
 /// Activations of one lane, with the bridge that narrows between their dtype and F32.
@@ -469,6 +469,26 @@ impl DeviceProgram {
         Self::new_impl(device, graph, weights, scratch, geometry, wide, slot)
     }
 
+    /// A pooled prompt worker that reads and writes `slot`'s storage directly, eliminating
+    /// state copies on single-slot pools (`pool.width() == 1`).
+    /// # Errors
+    /// Rejects invalid capacity, mismatched slot layouts or CUDA graph capture failures.
+    pub(crate) fn new_worker_on_slot(
+        device: &CudaDevice,
+        graph: &DataflowGraph,
+        weights: &ProgramWeights,
+        scratch: &prompt_scratch::Registry,
+        geometry: (usize, usize, usize),
+        slot: SlotState,
+        prompt_width: usize,
+    ) -> Result<Self> {
+        let wide = ProgramGeometry::worker(weights, prompt_width);
+        if wide.prompts[0] == 0 {
+            return Err(Error::invalid("prompt worker width"));
+        }
+        Self::new_impl(device, graph, weights, scratch, geometry, wide, Some(slot))
+    }
+
     /// Copy `source`'s recurrent states and its first `rows` KV positions into this program,
     /// whose capacity must match, and continue from `rows`.
     /// # Errors
@@ -534,9 +554,11 @@ impl DeviceProgram {
         if self.table.len() != source.table.len() {
             return Err(Error::invariant("program block table length"));
         }
-        device
-            .runtime()
-            .enqueue(|transfers| transfers.copy(self.table.buffer(), source.table.buffer()))?;
+        if self.table.buffer().address() != source.table.buffer().address() {
+            device
+                .runtime()
+                .enqueue(|transfers| transfers.copy(self.table.buffer(), source.table.buffer()))?;
+        }
         self.next_position = rows;
         self.last_batch = None;
         Ok(())

@@ -4,10 +4,11 @@ use crate::buffers::buffer;
 use crate::constants::{
     DEFAULT_TILE_COLUMNS, DEFAULT_TILE_ROWS, FP8_BLOCK_COLUMNS, NVFP4_GROUP_SIZE, PREFILL_LANES,
 };
-use crate::device::vendor_fp8::{BlockGemm, Gemm};
+use crate::device::vendor_fp8::{BlockGemm, BlockOutput, Gemm};
 use crate::device::{CudaDevice, device_error};
-use crate::kernel_source::runtime::{f4e2m1fnx2, f8e4m3fn};
+use crate::kernel_source::runtime::{bf16, f4e2m1fnx2, f8e4m3fn};
 use crate::mlp::ProjectionWeight;
+use crate::resident::ActivationDtype;
 use crate::resident::ProgramWeights;
 use crate::resident::extent::{bytes_of, elements as product, total};
 use crate::resident::nvfp4_gemm::mlp_plan::MlpPlan;
@@ -607,6 +608,8 @@ impl Workspace {
         if shapes.is_empty() || !self.vendor_fp8.verify_block_support() {
             return Ok(());
         }
+        let use_bf16_output = weights.activation_dtype == ActivationDtype::Bf16
+            && self.vendor_fp8.verify_block_bf16_support();
         for ([rows, outputs, columns], weight_id) in shapes {
             let Some(ProjectionWeight::Fp8Block(codes, _, Some(compact))) =
                 weights.projections.get(&weight_id)
@@ -617,13 +620,22 @@ impl Workspace {
             let Some((q, qs)) = self.fp8.get(&(rows, columns, scale_columns)) else {
                 continue;
             };
-            let out = device.runtime().zeros::<f32>(rows * outputs)?;
+            let (out_f32, out_bf16) = if use_bf16_output {
+                (None, Some(device.runtime().zeros::<bf16>(rows * outputs)?))
+            } else {
+                (Some(device.runtime().zeros::<f32>(rows * outputs)?), None)
+            };
+            let output = match (out_bf16.as_ref(), out_f32.as_ref()) {
+                (Some(buf), _) => BlockOutput::Bf16(buf.operand()),
+                (_, Some(buf)) => BlockOutput::F32(buffer(buf).map_err(device_error)?),
+                (None, None) => continue,
+            };
             let gemm = BlockGemm {
                 input: buffer(q).map_err(device_error)?,
                 input_scales: buffer(qs).map_err(device_error)?,
                 weight: buffer(codes).map_err(device_error)?,
                 weight_scales: buffer(compact).map_err(device_error)?,
-                output: buffer(&out).map_err(device_error)?,
+                output,
                 extents: [rows, outputs, columns],
             };
             let _ = self.vendor_fp8.prepare_block(gemm)?;

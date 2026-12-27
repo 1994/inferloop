@@ -74,6 +74,10 @@ pub struct Cli {
     /// dataflow node, at the cost of kernel overlap; `off` measures nothing.
     #[arg(long, global = true, value_enum, default_value = "graph")]
     pub(super) device_timing: backend::DeviceTiming,
+    /// Sample one out of every N executed steps into `/native/v1/device/timelines` (default 16;
+    /// set to 1 to capture every prefill and decode step for TTFT/E2E breakdowns).
+    #[arg(long, global = true, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    pub(super) device_timing_sample_every: Option<u32>,
     /// Target prefill attention profile. Omit both execution options for automatic selection;
     /// an explicit override keeps the other option at canonical/depth0.
     #[arg(long, global = true, value_enum)]

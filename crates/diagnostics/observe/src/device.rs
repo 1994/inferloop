@@ -10,9 +10,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 /// Sampled steps retained; older ones are evicted and counted.
-pub const DEVICE_TIMELINE_CAPACITY: usize = 64;
-/// Records one query returns at most.
-pub const MAX_DEVICE_TIMELINE_QUERY: usize = DEVICE_TIMELINE_CAPACITY;
+pub const DEVICE_TIMELINE_CAPACITY: usize = 256;
+/// Records one query returns at most (bounded independently of retention so HTTP staging stays
+/// small while callers paginate across a full long-prompt run).
+pub const MAX_DEVICE_TIMELINE_QUERY: usize = 64;
 
 /// One sampled step's device timeline and where it sits in the runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

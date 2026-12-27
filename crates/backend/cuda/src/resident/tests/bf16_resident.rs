@@ -17,7 +17,7 @@ use crate::resident::capture::{Capture, CaptureMode};
 use crate::resident::narrow_kv::NarrowCaches;
 use crate::resident::slot_batch::SlotPool;
 use crate::resident::states::States;
-use crate::resident::weights::activation::ActivationDtype;
+use crate::resident::weights::activation::{ActivationDtype, BlockFp8Bf16};
 use crate::resident::weights::experts::{ExpertBank, ExpertStorage};
 use crate::resident::{
     ActivationArena, DeviceProgram, NarrowElement, ProgramWeights, PromptBoundary,
@@ -1405,7 +1405,13 @@ fn run_expert_streams(
     fused: bool,
 ) -> Result<Vec<f32>> {
     let weights = expert_stream_weights(device, graph, dtype)?;
-    let resolved = ActivationDtype::resolve(graph, &weights, AttentionProfile::Bf16, None);
+    let resolved = ActivationDtype::resolve(
+        graph,
+        &weights,
+        AttentionProfile::Bf16,
+        BlockFp8Bf16::Unsupported,
+        None,
+    );
     assert_eq!(resolved, ActivationDtype::Bf16, "the graph has a BF16 form");
     let mut arena = ActivationArena::new_with_dtype(device, graph, ARENA_BUDGET_BYTES, dtype)?;
     let bridge = ActivationArena::bridge_elements_for(graph, &weights, dtype, 1)?;

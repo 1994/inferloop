@@ -18,7 +18,7 @@ use crate::resident::slot_batch::PoolStorage;
 use crate::resident::slot_batch::SlotPool;
 use crate::resident::slot_batch::pool_widths;
 use crate::resident::weights::ActivationQuantization;
-use crate::resident::weights::activation::ActivationDtype;
+use crate::resident::weights::activation::{ActivationDtype, BlockFp8Bf16};
 use crate::resident::{batch_projection, lane_inputs, nvfp4_gemm, prompt_scratch};
 use crate::tests::support::fixture_graph;
 use crate::tuning::resident_gemm::ResidentTuningSession;
@@ -1161,7 +1161,13 @@ fn bf16_activation_dtype_bridge_and_resolution_follow_graph_coverage() -> Result
     let graph = fixture_graph(128)?;
     let weights = fixture_weights();
     assert_eq!(
-        ActivationDtype::resolve(&graph, &weights, crate::AttentionProfile::Canonical, None),
+        ActivationDtype::resolve(
+            &graph,
+            &weights,
+            crate::AttentionProfile::Canonical,
+            BlockFp8Bf16::Unsupported,
+            None,
+        ),
         ActivationDtype::F32
     );
     assert_eq!(
@@ -1169,7 +1175,8 @@ fn bf16_activation_dtype_bridge_and_resolution_follow_graph_coverage() -> Result
             &graph,
             &weights,
             crate::AttentionProfile::Canonical,
-            Some(ActivationDtype::Bf16)
+            BlockFp8Bf16::Unsupported,
+            Some(ActivationDtype::Bf16),
         ),
         ActivationDtype::Bf16
     );

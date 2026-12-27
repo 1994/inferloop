@@ -1175,6 +1175,47 @@ impl LoadedModel {
         Ok((program, draft))
     }
 
+    /// Wide-prompt target and draft programs that alias slot 0 of single-slot pools directly,
+    /// avoiding `WorkerLoad`/`WorkerStore` state copies across prompt chunks.
+    /// # Errors
+    /// Rejects invalid capacity, unknown slot views or CUDA graph capture failures.
+    pub(crate) fn prompt_worker_on_slot(
+        &self,
+        capacity: usize,
+        target: &SlotPool,
+        draft: Option<&SlotPool>,
+        prompt_width: usize,
+    ) -> Result<(DeviceProgram, Option<DeviceProgram>)> {
+        self.validate_capacity(capacity)?;
+        let geometry = (capacity, self.model.hidden_size, self.model.vocab_size);
+        let views = target.slot_views(0)?;
+        let program = DeviceProgram::new_worker_on_slot(
+            &self.device,
+            &self.graph,
+            &self.weights,
+            &self.prompt_scratch,
+            geometry,
+            views,
+            prompt_width,
+        )?;
+        let draft = match (&self.draft, draft) {
+            (Some(model), Some(pool)) => {
+                let views = pool.slot_views(0)?;
+                Some(DeviceProgram::new_worker_on_slot(
+                    &self.device,
+                    &model.graph,
+                    &model.weights,
+                    &model.prompt_scratch,
+                    geometry,
+                    views,
+                    prompt_width,
+                )?)
+            }
+            _ => None,
+        };
+        Ok((program, draft))
+    }
+
     /// Validate whether the loaded target graph can lower into a [`RaggedProgram`].
     ///
     /// # Errors

@@ -2193,6 +2193,120 @@ fn fatbin_projection_fp8_block_transposed_quant_parity() {
     }
 }
 
+fn read_fp8_bits(device: &Device, alloc: &Allocation<f8e4m3fn>) -> Vec<u8> {
+    device
+        .read(alloc)
+        .expect("read fp8")
+        .into_iter()
+        .map(f8e4m3fn::to_bits)
+        .collect()
+}
+
+fn check_fp8_block_bf16_case(
+    device: &Device,
+    proj: &dyn Projection,
+    (rows, cols, block, transposed): (usize, usize, usize, bool),
+    (d_gate_bf16, d_up_bf16): (&Allocation<bf16>, &Allocation<bf16>),
+    (d_gate_f32, d_up_f32): (&Allocation<f32>, &Allocation<f32>),
+) {
+    let blocks = cols / block;
+    let kind = if transposed {
+        Fp8QuantKind::BlockTransposed { block }
+    } else {
+        Fp8QuantKind::Block { block }
+    };
+    let plan = Fp8QuantPlan {
+        kind,
+        rows,
+        columns: cols,
+    };
+    let plain_codes_ref = device.zeros::<f8e4m3fn>(rows * cols).expect("codes");
+    let plain_scales_ref = device.zeros::<f32>(rows * blocks).expect("scales");
+    let plain_codes_bf16 = device.zeros::<f8e4m3fn>(rows * cols).expect("codes");
+    let plain_scales_bf16 = device.zeros::<f32>(rows * blocks).expect("scales");
+    let swiglu_codes_ref = device.zeros::<f8e4m3fn>(rows * cols).expect("codes");
+    let swiglu_scales_ref = device.zeros::<f32>(rows * blocks).expect("scales");
+    let swiglu_codes_bf16 = device.zeros::<f8e4m3fn>(rows * cols).expect("codes");
+    let swiglu_scales_bf16 = device.zeros::<f32>(rows * blocks).expect("scales");
+    run_graph(device, |rec| {
+        proj.quantize_fp8(
+            rec,
+            &plan,
+            plain_codes_ref.operand(),
+            plain_scales_ref.buffer(),
+            d_gate_f32.buffer(),
+        )?;
+        proj.quantize_fp8_block_bf16(
+            rec,
+            &plan,
+            plain_codes_bf16.operand(),
+            plain_scales_bf16.buffer(),
+            d_gate_bf16.operand(),
+        )?;
+        proj.quantize_swiglu_fp8(
+            rec,
+            &plan,
+            swiglu_codes_ref.operand(),
+            swiglu_scales_ref.buffer(),
+            (d_gate_f32.buffer(), d_up_f32.buffer()),
+        )?;
+        proj.quantize_swiglu_fp8_bf16(
+            rec,
+            &plan,
+            swiglu_codes_bf16.operand(),
+            swiglu_scales_bf16.buffer(),
+            (d_gate_bf16.operand(), d_up_bf16.operand()),
+        )
+    })
+    .expect("bf16 block fp8 quantize");
+    assert_eq!(
+        read_fp8_bits(device, &plain_codes_ref),
+        read_fp8_bits(device, &plain_codes_bf16)
+    );
+    assert_eq!(
+        device.read(&plain_scales_ref).expect("r"),
+        device.read(&plain_scales_bf16).expect("r")
+    );
+    assert_eq!(
+        read_fp8_bits(device, &swiglu_codes_ref),
+        read_fp8_bits(device, &swiglu_codes_bf16)
+    );
+    assert_eq!(
+        device.read(&swiglu_scales_ref).expect("r"),
+        device.read(&swiglu_scales_bf16).expect("r")
+    );
+}
+
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn fatbin_proj_quantize_fp8_block_bf16_parity() {
+    let (device, _) = Device::open(0).expect("CUDA device");
+    let proj = kernels(0).projection;
+    for (rows, cols, block) in [(3, 256, 128), (5, 192, 64)] {
+        let gate_bf16: Vec<bf16> = (0..rows * cols)
+            .map(|i| bf16::from_f32((idx_f32(i % 29) - 14.0) * 0.25))
+            .collect();
+        let up_bf16: Vec<bf16> = (0..rows * cols)
+            .map(|i| bf16::from_f32((idx_f32(i % 19) - 9.0) * 0.3))
+            .collect();
+        let gate_f32: Vec<f32> = gate_bf16.iter().map(|v| v.to_f32()).collect();
+        let up_f32: Vec<f32> = up_bf16.iter().map(|v| v.to_f32()).collect();
+        let d_gate_bf16 = device.upload(gate_bf16).expect("gate_bf16");
+        let d_up_bf16 = device.upload(up_bf16).expect("up_bf16");
+        let d_gate_f32 = device.upload(gate_f32).expect("gate_f32");
+        let d_up_f32 = device.upload(up_f32).expect("up_f32");
+        for transposed in [false, true] {
+            check_fp8_block_bf16_case(
+                &device,
+                proj.as_ref(),
+                (rows, cols, block, transposed),
+                (&d_gate_bf16, &d_up_bf16),
+                (&d_gate_f32, &d_up_f32),
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "cuda-device: requires a CUDA device"]
 fn fatbin_projection_fp4_quant_parity() {
