@@ -4,15 +4,16 @@ use crate::device::image_preprocess::nvjpeg_probe_status;
 use crate::device::{CudaDevice, LibraryProbeStatus, cublaslt, vendor_fp8};
 use crate::kernel_source::runtime::{
     combined_attention_image, cutlass_fmha_image, cutlass_fmha_sm90a_image, driver_version,
-    flashinfer_fa3_sm90a_image, flashinfer_prefill_image, flashinfer_qsa_image,
-    shared_attention_image, simt_attention_image, vector_attention_image,
+    flash_attention_sm90a_image, flashinfer_fa3_sm90a_image, flashinfer_prefill_image,
+    flashinfer_qsa_image, shared_attention_image, simt_attention_image, vector_attention_image,
 };
 use infer_core::Result;
 use infer_core::digest::lower_hex;
 use infer_cuda_kernels::contract::catalog::{
     COMBINED_ATTENTION_ARTIFACT, CUTLASS_FMHA_ARTIFACT, CUTLASS_FMHA_SM90A_ARTIFACT,
-    FLASHINFER_FA3_ARTIFACT, FLASHINFER_PREFILL_ARTIFACT, FLASHINFER_QSA_ARTIFACT,
-    SHARED_ATTENTION_ARTIFACT, SIMT_ATTENTION_ARTIFACT, VECTOR_ATTENTION_ARTIFACT, catalog,
+    FLASH_ATTENTION_ARTIFACT, FLASHINFER_FA3_ARTIFACT, FLASHINFER_PREFILL_ARTIFACT,
+    FLASHINFER_QSA_ARTIFACT, SHARED_ATTENTION_ARTIFACT, SIMT_ATTENTION_ARTIFACT,
+    VECTOR_ATTENTION_ARTIFACT, catalog,
 };
 use infer_ir::kernel_catalog::{
     ArtifactSet, CellTarget, CudaTarget, KernelSelectionStatus, TargetDevice,
@@ -55,6 +56,7 @@ pub(crate) fn artifact_digests() -> &'static BTreeMap<&'static str, String> {
         [
             (FLASHINFER_PREFILL_ARTIFACT, flashinfer_prefill_image()),
             (FLASHINFER_FA3_ARTIFACT, flashinfer_fa3_sm90a_image()),
+            (FLASH_ATTENTION_ARTIFACT, flash_attention_sm90a_image()),
             (CUTLASS_FMHA_SM90A_ARTIFACT, cutlass_fmha_sm90a_image()),
             (FLASHINFER_QSA_ARTIFACT, flashinfer_qsa_image()),
             (CUTLASS_FMHA_ARTIFACT, cutlass_fmha_image()),

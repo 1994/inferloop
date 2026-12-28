@@ -2,9 +2,9 @@ use crate::launch::attention_mma::Arithmetic;
 use crate::launch::attention_mma::catalog::*;
 use infer_core::Result;
 use infer_cuda_kernels::contract::catalog::{
-    ATTENTION_PREFILL_CUTLASS_FMHA_SM90A, ATTENTION_PREFILL_FA3_BF16,
-    ATTENTION_PREFILL_FLASHINFER_BF16, CUTLASS_FMHA_SM90A_ARTIFACT, FLASHINFER_FA3_ARTIFACT,
-    FLASHINFER_PREFILL_ARTIFACT, KV_PAGE_TOKENS,
+    ATTENTION_PREFILL_CUTLASS_FMHA_SM90A, ATTENTION_PREFILL_FA3_BF16, ATTENTION_PREFILL_FA3_WIDE,
+    ATTENTION_PREFILL_FLASHINFER_BF16, CUTLASS_FMHA_SM90A_ARTIFACT, FLASH_ATTENTION_ARTIFACT,
+    FLASHINFER_FA3_ARTIFACT, FLASHINFER_PREFILL_ARTIFACT, KV_PAGE_TOKENS,
 };
 use infer_ir::kernel_catalog::{
     ArtifactSet, AttentionGeometry, CellTarget, CudaTarget, MeasuredEvidence, TargetDevice,
@@ -23,6 +23,7 @@ fn hardware_candidates_cover_sm80_plus_architectures() {
         Variant::candidates("sm_90"),
         &[
             Variant::FlashInferFa3,
+            Variant::Fa3Wide,
             Variant::CutlassFmha,
             Variant::FlashInfer,
         ]
@@ -50,9 +51,9 @@ fn hopper_settles_on_fa3_without_a_timing_search() {
     assert!(!Variant::CutlassFmha.settled());
 }
 
-#[test]
-fn catalog_eligibility_filters_artifacts_geometry_and_evidence_digests() {
-    let hopper = CellTarget {
+/// Hopper with every prefill artifact this build can carry.
+fn hopper() -> CellTarget {
+    CellTarget {
         device: TargetDevice::Cuda(CudaTarget {
             capability: ComputeCapability::new(9, 0),
             driver_api: Some(12_800),
@@ -61,9 +62,14 @@ fn catalog_eligibility_filters_artifacts_geometry_and_evidence_digests() {
         artifacts: ArtifactSet::Digested(BTreeMap::from([
             (FLASHINFER_PREFILL_ARTIFACT, "fi-v1".to_owned()),
             (FLASHINFER_FA3_ARTIFACT, "fa3-v1".to_owned()),
+            (FLASH_ATTENTION_ARTIFACT, "wide-v1".to_owned()),
             (CUTLASS_FMHA_SM90A_ARTIFACT, "cutlass-v1".to_owned()),
         ])),
-    };
+    }
+}
+
+/// The same head counts at 256 and at 128 columns.
+fn query_heads() -> [AttentionGeometry; 2] {
     let dim256 = AttentionGeometry {
         query_heads: 24,
         kv_heads: 4,
@@ -76,6 +82,38 @@ fn catalog_eligibility_filters_artifacts_geometry_and_evidence_digests() {
         head_dim: 128,
         ..dim256
     };
+    [dim256, dim128]
+}
+
+#[test]
+fn only_measured_evidence_puts_the_wide_tile_ahead_of_the_default() {
+    let hopper = hopper();
+    let [dim256, dim128] = query_heads();
+    let bf16 = Some(KvCacheEncoding::Bf16);
+    assert_eq!(
+        Variant::eligible_on(&hopper, Some(dim256), bf16),
+        vec![
+            Variant::FlashInferFa3,
+            Variant::Fa3Wide,
+            Variant::FlashInfer
+        ]
+    );
+    assert!(!Variant::eligible_on(&hopper, Some(dim128), bf16).contains(&Variant::Fa3Wide));
+    assert_eq!(
+        Variant::resolve_on(&hopper, Some(dim256), bf16, &[]),
+        Some(Variant::FlashInferFa3)
+    );
+    let wide = MeasuredEvidence::for_cell(&ATTENTION_PREFILL_FA3_WIDE, &hopper).unwrap();
+    assert_eq!(
+        Variant::resolve_on(&hopper, Some(dim256), bf16, &[wide]),
+        Some(Variant::Fa3Wide)
+    );
+}
+
+#[test]
+fn catalog_eligibility_filters_artifacts_geometry_and_evidence_digests() {
+    let hopper = hopper();
+    let [dim256, dim128] = query_heads();
     // At dim 256 CUTLASS FMHA is filtered out by catalog geometry; at dim 128 all three qualify.
     assert_eq!(
         Variant::eligible_on(&hopper, Some(dim256), Some(KvCacheEncoding::Fp8E4m3)),

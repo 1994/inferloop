@@ -115,6 +115,39 @@ class ArtifactTests(unittest.TestCase):
                     kernels_root=kernels_dir,
                 )
 
+    def test_flash_attention_closure_leaves_cutlass_to_its_own_library(self):
+        sync_mod = _load("sync_vendored", "sync_vendored.py")
+        library = sync_mod.LIBRARIES["flash-attention"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream = root / "upstream"
+            kernels_dir = root / "kernels"
+            (upstream / "hopper").mkdir(parents=True)
+            (kernels_dir / "flash-attention").mkdir(parents=True)
+            (upstream / "LICENSE").write_text("BSD-3-Clause")
+            (upstream / "hopper/kernel.h").write_text(
+                '#include "cute/tensor.hpp"\n#include <cutlass/cutlass.h>\n#include "mask.h"\n'
+            )
+            (upstream / "hopper/mask.h").write_text("// mask")
+            (upstream / "hopper/unused.h").write_text("// unused")
+            (kernels_dir / "flash-attention/wide.cu").write_text('#include "hopper/kernel.h"\n')
+            dest = root / "vendored"
+            sync_mod.apply_sync(
+                library, upstream, "deadbeef", "deadbeef", dest=dest, kernels_root=kernels_dir
+            )
+            vendored = {p.name for p in dest.rglob("*") if p.is_file()}
+            self.assertEqual(vendored, {"LICENSE", "kernel.h", "mask.h", "upstream.json"})
+            (upstream / "hopper/mask.h").unlink()
+            with self.assertRaisesRegex(FileNotFoundError, "mask.h"):
+                sync_mod.apply_sync(
+                    library,
+                    upstream,
+                    "deadbeef",
+                    "deadbeef",
+                    dest=root / "missing",
+                    kernels_root=kernels_dir,
+                )
+
     def test_flashinfer_closure_and_tamper_detection(self):
         sync_mod = _load("sync_vendored", "sync_vendored.py")
         library = sync_mod.LIBRARIES["flashinfer"]

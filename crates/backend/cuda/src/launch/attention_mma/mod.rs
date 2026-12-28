@@ -11,7 +11,7 @@ use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::{
     Allocation, Argument, Function, LaunchSpec, Module, cutlass_fmha_sm90a_image,
-    flashinfer_fa3_sm90a_image, flashinfer_prefill_image,
+    flash_attention_sm90a_image, flashinfer_fa3_sm90a_image, flashinfer_prefill_image,
 };
 use catalog::Variant;
 use infer_core::digest::lower_hex;
@@ -142,8 +142,7 @@ pub struct Support {
     prefill_d256: Arc<Function>,
     paged_bf16: Option<PagedBf16Kernels>,
     paged_fp8: Option<PagedFp8Kernels>,
-    hopper_fa3: Option<hopper::Fa3Kernels>,
-    hopper_cutlass: Option<hopper::CutlassFmhaKernels>,
+    hopper: HopperKernels,
     ragged: Option<ragged::RaggedKernels>,
     /// Page `i` maps to page `i`: the table of NVFP4 caches staged at logical positions.
     staged_pages: Option<Allocation<i32>>,
@@ -235,7 +234,7 @@ impl Support {
         };
         let supports_fp8_mma = device.target().supports_compute(DType::Fp8E4M3);
         let paged_fp8 = PagedFp8Kernels::load(&module, arithmetic, supports_fp8_mma)?;
-        let (hopper_fa3, hopper_cutlass) = load_hopper_kernels(device, arithmetic)?;
+        let hopper = HopperKernels::load(device, arithmetic)?;
         let ragged = ragged::RaggedKernels::load(&module, arithmetic, supports_fp8_mma)?;
         let staged_pages = if paged_fp8.is_some() {
             let pages = i32::try_from(capacity / KV_BLOCK_TOKENS).map_err(device_error)?;
@@ -255,8 +254,7 @@ impl Support {
             prefill_d256: load_prefill(d256_name, catalog::SMEM_D256_BYTES)?,
             paged_bf16,
             paged_fp8,
-            hopper_fa3,
-            hopper_cutlass,
+            hopper,
             ragged,
             staged_pages,
             scratch: scratch::Scratch::new(device, capacity, lanes, q_width, kv_width, arithmetic)?,
@@ -952,12 +950,21 @@ impl Support {
     ) -> Result<Option<LaunchSpec>> {
         match (variant, precision) {
             (Variant::FlashInferFa3, _) => self
-                .hopper_fa3
+                .hopper
+                .fa3
                 .as_ref()
                 .map(|k| k.build_launch(self.stream, precision, dim, args))
                 .transpose(),
+            (Variant::Fa3Wide, Fa3Precision::Bf16) => self
+                .hopper
+                .wide
+                .as_ref()
+                .filter(|_| variant.supports_geometry(dim))
+                .map(|k| k.build_launch(self.stream, dim, args))
+                .transpose(),
             (Variant::CutlassFmha, Fa3Precision::Bf16) => self
-                .hopper_cutlass
+                .hopper
+                .cutlass
                 .as_ref()
                 .filter(|_| variant.supports_geometry(dim))
                 .map(|k| k.build_launch(self.stream, dim, dim, args))
@@ -1117,20 +1124,24 @@ impl Support {
     }
 }
 
-fn load_hopper_kernels(
-    device: &CudaDevice,
-    arithmetic: Arithmetic,
-) -> Result<(
-    Option<hopper::Fa3Kernels>,
-    Option<hopper::CutlassFmhaKernels>,
-)> {
-    if arithmetic == Arithmetic::Bf16 {
-        Ok((
-            hopper::Fa3Kernels::load(device)?,
-            hopper::CutlassFmhaKernels::load(device)?,
-        ))
-    } else {
-        Ok((None, None))
+/// The `sm_90a` prefill kernels of a BF16 program on Hopper; empty anywhere else.
+#[derive(Default)]
+struct HopperKernels {
+    fa3: Option<hopper::Fa3Kernels>,
+    wide: Option<hopper::Fa3WideKernels>,
+    cutlass: Option<hopper::CutlassFmhaKernels>,
+}
+
+impl HopperKernels {
+    fn load(device: &CudaDevice, arithmetic: Arithmetic) -> Result<Self> {
+        if arithmetic != Arithmetic::Bf16 {
+            return Ok(Self::default());
+        }
+        Ok(Self {
+            fa3: hopper::Fa3Kernels::load(device)?,
+            wide: hopper::Fa3WideKernels::load(device)?,
+            cutlass: hopper::CutlassFmhaKernels::load(device)?,
+        })
     }
 }
 
@@ -1140,6 +1151,7 @@ pub fn artifact_identity() -> String {
     let mut hash = Sha256::new();
     hash.update(flashinfer_prefill_image().unwrap_or(b"aot-unavailable"));
     hash.update(flashinfer_fa3_sm90a_image().unwrap_or(b"fa3-unavailable"));
+    hash.update(flash_attention_sm90a_image().unwrap_or(b"fa3-wide-unavailable"));
     hash.update(cutlass_fmha_sm90a_image().unwrap_or(b"cutlass-sm90a-unavailable"));
     hash.update(catalog::PROFILE);
     hash.update(HOST_CONTRACT);

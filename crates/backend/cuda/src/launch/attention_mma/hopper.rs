@@ -3,13 +3,14 @@ use super::catalog;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::{
     Argument, Function, LaunchSpec, Module, cutlass_fmha_sm90a_image, encode_tensor_map,
-    flashinfer_fa3_sm90a_image,
+    flash_attention_sm90a_image, flashinfer_fa3_sm90a_image,
 };
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::catalog::{
-    ATTENTION_PREFILL_CUTLASS_FMHA_SM90A, ATTENTION_PREFILL_FA3_BF16,
+    ATTENTION_PREFILL_CUTLASS_FMHA_SM90A, ATTENTION_PREFILL_FA3_BF16, ATTENTION_PREFILL_FA3_WIDE,
 };
 use infer_cuda_kernels::contract::fa3::{Fa3Kernel, Fa3Operands, Fa3Precision};
+use infer_cuda_kernels::contract::fa3_wide::{FA3_WIDE_HEAD_DIM, Fa3WideKernel};
 use std::sync::Arc;
 
 /// Head dimensions instantiated by Hopper `sm_90a` CUTLASS FMHA kernels.
@@ -23,6 +24,13 @@ pub const CUTLASS_CTA_Q: u32 = 128;
 #[derive(Clone)]
 pub struct Fa3Kernels {
     kernels: Vec<(Fa3Kernel, Arc<Function>)>,
+    multiprocessors: u32,
+}
+
+/// The wide-tile FA3 paged prefill kernels, causal and windowed.
+#[derive(Clone)]
+pub struct Fa3WideKernels {
+    kernels: [(Fa3WideKernel, Arc<Function>); 2],
     multiprocessors: u32,
 }
 
@@ -115,24 +123,12 @@ impl Fa3Kernels {
             .iter()
             .find(|(kernel, _)| Some(*kernel) == wanted)
             .ok_or_else(|| Error::unsupported(format!("no FA3 {precision:?} kernel for {dim}")))?;
-        let (heads, kv_heads) = args.head_counts()?;
         let operands = Fa3Operands {
-            query: args.q_ptr,
-            keys: args.k_ptr,
-            values: args.v_ptr,
-            pages: args.page_table_ptr,
-            output: args.o_ptr,
             lse: 0,
-            used: args.used_ptr,
-            lanes: args.lanes,
-            heads,
-            kv_heads,
-            capacity: args.capacity,
-            window_left: args.window_left,
-            sm_scale: args.sm_scale,
+            ..args.operands()?
         };
         let descriptor = encode_tensor_map(&kernel.query_map(&operands))?;
-        let grid = kernel.grid(self.multiprocessors, args.lanes, heads);
+        let grid = kernel.grid(self.multiprocessors, args.lanes, operands.heads);
         let launch = LaunchSpec::grid_1d(Arc::clone(function), grid, kernel.threads(), Vec::new())
             .pinned_to_stream(stream)
             .with_shared_mem(kernel.shared_memory());
@@ -143,7 +139,84 @@ impl Fa3Kernels {
     }
 }
 
+impl Fa3WideKernels {
+    /// Load the wide-tile fatbin when running on Hopper (`sm_90`).
+    ///
+    /// # Errors
+    /// Returns an error if the fatbin fails to load or resolve symbols on `sm_90`.
+    pub fn load(device: &CudaDevice) -> Result<Option<Self>> {
+        if !device.target().admits(&ATTENTION_PREFILL_FA3_WIDE) {
+            return Ok(None);
+        }
+        let Some(image) = flash_attention_sm90a_image() else {
+            return Ok(None);
+        };
+        let module = device.tile().load_image(image).map_err(device_error)?;
+        let load = |windowed| -> Result<_> {
+            let kernel = Fa3WideKernel::new(windowed);
+            let function = load_fn(&module, kernel.symbol(), kernel.shared_memory())?;
+            Ok((kernel, function))
+        };
+        Ok(Some(Self {
+            kernels: [load(false)?, load(true)?],
+            multiprocessors: device.profile()?.multiprocessors,
+        }))
+    }
+
+    /// Build the launch over a BF16 cache in pages of the catalog's KV page size.
+    ///
+    /// # Errors
+    /// Rejects other head dimensions, invalid head counts, and a missing log-sum-exp buffer,
+    /// which these kernels always write.
+    pub fn build_launch(
+        &self,
+        stream: usize,
+        dim: usize,
+        args: PagedLaunchArgs,
+    ) -> Result<LaunchSpec> {
+        if dim != FA3_WIDE_HEAD_DIM {
+            return Err(Error::unsupported(format!("no wide FA3 kernel for {dim}")));
+        }
+        if args.lse_ptr == 0 {
+            return Err(Error::invalid("wide FA3 needs a log-sum-exp buffer"));
+        }
+        let operands = args.operands()?;
+        let [causal, windowed] = &self.kernels;
+        let (kernel, function) = if args.window_left >= 0 {
+            windowed
+        } else {
+            causal
+        };
+        let grid = kernel.grid(self.multiprocessors, &operands);
+        Ok(
+            LaunchSpec::grid_1d(Arc::clone(function), grid, kernel.threads(), Vec::new())
+                .pinned_to_stream(stream)
+                .with_shared_mem(kernel.shared_memory())
+                .with_struct_argument(kernel.parameters(&operands)),
+        )
+    }
+}
+
 impl PagedLaunchArgs {
+    fn operands(&self) -> Result<Fa3Operands> {
+        let (heads, kv_heads) = self.head_counts()?;
+        Ok(Fa3Operands {
+            query: self.q_ptr,
+            keys: self.k_ptr,
+            values: self.v_ptr,
+            pages: self.page_table_ptr,
+            output: self.o_ptr,
+            lse: self.lse_ptr,
+            used: self.used_ptr,
+            lanes: self.lanes,
+            heads,
+            kv_heads,
+            capacity: self.capacity,
+            window_left: self.window_left,
+            sm_scale: self.sm_scale,
+        })
+    }
+
     /// Query and KV head counts, with every KV head serving a whole group of query heads.
     fn head_counts(&self) -> Result<(u32, u32)> {
         if self.heads <= 0 || self.kv_heads <= 0 || self.heads % self.kv_heads != 0 {

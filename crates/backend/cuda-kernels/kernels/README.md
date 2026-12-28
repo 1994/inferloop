@@ -12,6 +12,7 @@
 | 通用 tile 算子、投影、融合 | cuTile Rust | 沿用现有 Cargo 工具链 |
 | 必须控制 warp、共享内存、向量访存和运算顺序的 SIMT | CUDA C++ / nvcc Fatbin | 手写 SIMT 的唯一入口；构建期编成多架构 fatbin（原生 cubin + PTX 兜底），无 C++ host runtime |
 | Attention tensor-core（Prefill / QSA） | Vendored FlashInfer v0.7.7 头文件 + C++ Wrapper (`nvcc --fatbin`) | `third_party/flashinfer` + `kernels/flashinfer-{prefill,qsa}` |
+| Hopper 上 256 维 BF16 分页 prefill 候选 | Vendored FlashAttention-3 头文件（sgl-attn，按 commit 固定）+ C++ Wrapper | `third_party/flash-attention` + `kernels/flash-attention`；mainloop、epilogue 与 kernel 主体不改，只加读取设备侧长度的 tile 调度器 |
 | 编码器双向 attention 候选 | Vendored CUTLASS v4.9.0 FMHA（SM80 `mma.sync` 前向核）+ C++ Wrapper | `third_party/cutlass` + `kernels/cutlass-fmha`；wrapper 只做参数装配，核体不改 |
 | cuBLASLt 等厂商库 | 已有 Rust adapter | 使用库算法，不复制为新的自研 kernel 系统 |
 
@@ -63,7 +64,7 @@ make check-vendored
 
 ## 重建与同步
 
-`tools/cuda/sync_vendored.py` 为每个库（`flashinfer`、`cutlass`）登记上游地址、include 目录与所属路径；
+`tools/cuda/sync_vendored.py` 为每个库（`flashinfer`、`flash-attention`、`cutlass`）登记上游地址、include 目录与所属路径；
 升级或重同步时从该库 wrapper（`kernels/flashinfer-*/*.cu`、`kernels/cutlass-*/*.cu`）的 include 解析
 完整头文件闭包并更新 `upstream.json`，校验时拒绝缺失、篡改或无 wrapper 引用的头文件（支持 `--check-latest`
 检查新版、`--from-local` 离线同步及 `--compile-check` 本地 `nvcc` 冒烟）：
@@ -71,12 +72,15 @@ make check-vendored
 ```sh
 make check-vendored-latest
 make update-vendored LIBRARY=flashinfer REV=v0.7.7
+make update-vendored LIBRARY=flash-attention REV=<commit>
 make update-vendored LIBRARY=cutlass REV=v4.9.0
 ```
 
 活跃手写 CUDA C++ 内核固定不使用 fast-math，见 [NVIDIA 浮点说明](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/mathematical-functions.html)；
 `flashinfer-prefill` 与 `flashinfer-qsa` 按 FlashInfer 合同由 `build.rs` 显式传入 `--use_fast_math`
-与 `-std=c++17`，并在启动期通过 `tuning` 和算子数值门禁验证。
+与 `-std=c++17`，并在启动期通过 `tuning` 和算子数值门禁验证。`sm_90a` 的 FA3 制品（`flashinfer-fa3`、
+`flash-attention`）再加 `-DNDEBUG`：设备侧 `assert` 是一次函数调用，`ptxas` 会因此把整个 kernel 的
+异步张量核指令（`wgmma`）串行化（编译提示 C7510）。
 
 ## 修改与准入
 

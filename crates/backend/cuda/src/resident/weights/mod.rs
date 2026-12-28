@@ -15,7 +15,7 @@ use crate::tuning::resident_gemm::ResidentTuningSession;
 use crate::{mlp::ProjectionWeight, strategy::LinearTiling};
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::{Kernels, Owner};
-use infer_ir::DeviceTimingMode;
+use infer_ir::{DeviceTimingMode, KvCacheEncoding};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -125,6 +125,16 @@ impl ProgramWeights {
     #[must_use]
     pub fn fp8_kv(&self, state: &TensorId) -> bool {
         self.kv_element == narrow_kv::NarrowElement::Fp8 && self.kv_scales.contains_key(state)
+    }
+
+    /// How `state` stores its keys and values.
+    #[must_use]
+    pub fn kv_encoding(&self, state: &TensorId) -> KvCacheEncoding {
+        if self.kv_scales.contains_key(state) {
+            self.kv_element.encoding()
+        } else {
+            KvCacheEncoding::F32
+        }
     }
 
     /// Whether `state` is a block-quantized paged cache, FP8 or NVFP4: the layouts the pooled

@@ -32,7 +32,7 @@ use crate::resident::{fusion_batch, norm_fp4, norm_maximum, prefill_projection, 
 use crate::strategy::LinearTiling;
 use crate::tuning::attention::decode::partitions;
 use crate::tuning::attention::{
-    Choice as AttentionChoice, Shape as AttentionShape, exact, mma, mma_f32, shared, vector,
+    Choice as AttentionChoice, Shape as AttentionShape, exact, float_kv, mma, shared, vector,
     vector_combined,
 };
 use crate::tuning::projection_budget::ProjectionShape;
@@ -1104,13 +1104,7 @@ fn collect_audit_prefill_attention(
         };
         let quantized = dense.state.is_some_and(|id| weights.paged_kv(&id));
         let fp8 = dense.state.is_some_and(|id| weights.fp8_kv(&id));
-        let kv = dense.state.map(|id| {
-            if weights.kv_scales.contains_key(&id) {
-                weights.kv_element.encoding()
-            } else {
-                KvCacheEncoding::F32
-            }
-        });
+        let kv = dense.state.map(|id| weights.kv_encoding(&id));
         let mma_eligible =
             launch_eligibility::node_eligible(architecture, node, weights, draft, width);
         let f16_eligible = launch_eligibility::takes_f16(architecture, &dense, weights, width);
@@ -1174,7 +1168,13 @@ fn resolve_audit_prefill_choice(
     };
     let tuning = &weights.resident_tuning;
     if !quantized {
-        let choice = mma_f32::select(dev, shape, false, tuning);
+        let choice = float_kv::select(
+            dev,
+            shape,
+            kv.unwrap_or(KvCacheEncoding::F32),
+            false,
+            tuning,
+        );
         return demote(&[choice, AttentionChoice::Simt]);
     }
     let exact_choice = if oxide_available {

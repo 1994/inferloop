@@ -8,7 +8,7 @@ use crate::resident::dense_attention::DenseAttention;
 use crate::tuning::attention::mma::{self, Demand};
 use crate::tuning::gated_norm;
 use infer_core::Result;
-use infer_ir::{DataflowGraph, TensorOp};
+use infer_ir::{DataflowGraph, KvCacheEncoding, TensorOp};
 use std::collections::BTreeSet;
 
 /// Every gated norm shape the program's prompt graphs of `widths` rows capture.
@@ -73,7 +73,9 @@ pub fn prompt_attention(
                     shape: attention.shape(lanes),
                     // NVFP4 pages are staged as FP8 for the same paged kernels, so they are
                     // measured with the FP8 fixtures; the FP16 profile reads FP8 pages only.
-                    block_kv: attention.state.is_some_and(|id| weights.paged_kv(&id)),
+                    kv: attention
+                        .state
+                        .map_or(KvCacheEncoding::F32, |id| weights.kv_encoding(&id)),
                     mma: mma_eligible && !target_f16,
                     fp16: takes_f16(architecture, &attention, weights, lanes),
                 });

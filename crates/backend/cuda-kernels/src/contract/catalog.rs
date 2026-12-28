@@ -9,6 +9,7 @@ use super::attention::{
     SPLIT_MAX_PARTS, STACKED_LANE_ROWS, STACKED_MMA_HEAD_DIMS, STACKED_MMA_KV, STACKED_MMA_ROWS,
     STACKED_ROWS, VERIFY_LANES,
 };
+use super::fa3_wide::FA3_WIDE_HEAD_DIM;
 use super::kernels::LMHEAD_MAX_BATCH_ROWS;
 use super::target::{CUDA_11_8, CUDA_12_0, CUDA_12_4, CUDA_12_8};
 use super::target::{FATBIN_SM75, FATBIN_SM80, NATIVE_FP4, NATIVE_FP8, SM90A};
@@ -24,6 +25,8 @@ use infer_ir::{KvCacheEncoding, VendorLib};
 pub const FLASHINFER_PREFILL_ARTIFACT: &str = "flashinfer-prefill";
 /// Name of the Hopper `sm_90a` build artifact holding the `FlashInfer` FA3 WGMMA prefill kernels.
 pub const FLASHINFER_FA3_ARTIFACT: &str = "flashinfer-fa3-sm90a";
+/// Name of the Hopper `sm_90a` build artifact holding the wide-tile FA3 prefill kernels.
+pub const FLASH_ATTENTION_ARTIFACT: &str = "flash-attention-sm90a";
 /// Name of the Hopper `sm_90a` build artifact holding the CUTLASS WGMMA FMHA kernels.
 pub const CUTLASS_FMHA_SM90A_ARTIFACT: &str = "cutlass-fmha-sm90a";
 /// Head dimensions instantiated by the Hopper `sm_90a` FA3 BF16 prefill kernels.
@@ -530,6 +533,23 @@ pub const ATTENTION_PREFILL_FA3_FP8: KernelCell = KernelCell::new(
 .loads(FLASHINFER_FA3_ARTIFACT)
 .allocates(FA3_STAGING);
 
+/// Declared after the default FA3 kernel, so only fresh measured evidence selects it.
+pub const ATTENTION_PREFILL_FA3_WIDE: KernelCell = KernelCell::new(
+    CellId::new("attention.prefill.fa3_sm90a_wide"),
+    CellFamily::ATTENTION,
+    KernelFramework::FlashAttention,
+    "FlashAttnFwdSm90 (FA3 BF16 paged, wide KV tile)",
+    cuda(CudaCellRequirements::specialized(SM90A, CUDA_12_0)),
+)
+.serves(PREFILL, BF16)
+.reads_kv(&[KvCacheEncoding::Bf16])
+.accepts(CellGeometry {
+    head_dims: DimSet::OneOf(&[FA3_WIDE_HEAD_DIM]),
+    ..FA3_BF16_GEOMETRY
+})
+.loads(FLASH_ATTENTION_ARTIFACT)
+.allocates(FA3_STAGING);
+
 pub const ATTENTION_PREFILL_CUTLASS_FMHA_SM90A: KernelCell = KernelCell::new(
     CellId::new("attention.prefill.cutlass_fmha_sm90a"),
     CellFamily::ATTENTION,
@@ -878,6 +898,7 @@ pub static CELLS: &[&KernelCell] = &[
     &PROJECTION_GROUPED_INT_ROWS,
     &ATTENTION_PREFILL_FA3_BF16,
     &ATTENTION_PREFILL_FA3_FP8,
+    &ATTENTION_PREFILL_FA3_WIDE,
     &ATTENTION_PREFILL_CUTLASS_FMHA_SM90A,
     &ATTENTION_PREFILL_FLASHINFER_BF16,
     &ATTENTION_PREFILL_FLASHINFER_F16,

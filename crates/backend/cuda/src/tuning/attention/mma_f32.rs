@@ -1,6 +1,6 @@
 //! Separate F32-cache input contract; reuses the same BF16 AOT architecture cores.
 mod capture;
-mod reference;
+pub(super) mod reference;
 use super::{
     Choice, Key, Shape, current_digest,
     mma::{self, Case, Trial},

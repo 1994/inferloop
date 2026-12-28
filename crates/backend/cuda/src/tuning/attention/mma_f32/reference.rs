@@ -22,8 +22,8 @@ const QUERY_SCALE: f32 = 0.125;
 const TABLE_SHIFT: usize = 3;
 const UNIFORM: usize = 3;
 pub(super) const FIXTURES: usize = 4;
-pub(super) const MAX_ERROR: f64 = 0.01;
-pub(super) const MAX_RELATIVE_L2: f64 = 0.02;
+pub const MAX_ERROR: f64 = 0.01;
+pub const MAX_RELATIVE_L2: f64 = 0.02;
 pub(super) struct Fixture {
     pub shape: Shape,
     pub capacity: usize,
@@ -39,7 +39,7 @@ pub(super) struct Fixture {
     rounded_keys: Vec<f32>,
     rounded_values: Vec<f32>,
 }
-fn values(count: usize, phase: usize) -> Result<Vec<f32>> {
+pub fn values(count: usize, phase: usize) -> Result<Vec<f32>> {
     (0..count)
         .map(|i| {
             let mut value = u64::try_from(i).map_err(device_error)?.wrapping_add(

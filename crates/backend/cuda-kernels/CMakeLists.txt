@@ -5,6 +5,7 @@ set(INFER_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../..")
 set(INFER_KERNELS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/kernels")
 set(INFER_KERNEL_API_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../kernel-api/include")
 set(INFER_FLASHINFER_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/flashinfer/include")
+set(INFER_FLASH_ATTENTION_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/flash-attention")
 set(INFER_CUTLASS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cutlass")
 set(INFER_NVCC_COMPILE_SCRIPT "${INFER_REPO_ROOT}/tools/cuda/nvcc_compile.py")
 
@@ -314,7 +315,7 @@ endfunction()
 
 function(infer_add_fatbin)
     cmake_parse_arguments(ARG
-        "SM90_PTX;ONLY_SM90A;INCLUDE_KERNEL_API;FLASHINFER;CUTLASS"
+        "SM90_PTX;ONLY_SM90A;INCLUDE_KERNEL_API;NO_ASSERT;FLASHINFER;FLASH_ATTENTION;CUTLASS"
         "NAME;SOURCE;MIN_SM;FP_MODE;SPILL_BYTES"
         ""
         ${ARGN}
@@ -362,6 +363,14 @@ function(infer_add_fatbin)
             -isystem "${INFER_FLASHINFER_INCLUDE_DIR}"
             -isystem "${INFER_KERNELS_DIR}/flashinfer-prefill"
         )
+    endif()
+    if(ARG_FLASH_ATTENTION)
+        list(APPEND _flags -isystem "${INFER_FLASH_ATTENTION_DIR}")
+    endif()
+    if(ARG_NO_ASSERT)
+        # A device `assert` is a call, and `ptxas` serializes every asynchronous tensor-core
+        # operation of a kernel that contains one (advisory C7510).
+        list(APPEND _flags -DNDEBUG)
     endif()
     if(ARG_CUTLASS)
         list(APPEND _flags
@@ -447,7 +456,8 @@ infer_add_fatbin(NAME flashinfer-qsa SOURCE "flashinfer-qsa/flashinfer_qsa.cu" M
 infer_add_fatbin(NAME cutlass-fmha SOURCE "cutlass-fmha/cutlass_fmha.cu" MIN_SM 80 FP_MODE PROD CUTLASS)
 
 # Upstream's own `d128` kernels hold four 4B values on the stack, with upstream's scheduler as well.
-infer_add_fatbin(NAME flashinfer-fa3-sm90a SOURCE "flashinfer-fa3/flashinfer_fa3_sm90a.cu" MIN_SM 90 FP_MODE FAST_MATH SPILL_BYTES 16 ONLY_SM90A FLASHINFER CUTLASS)
+infer_add_fatbin(NAME flashinfer-fa3-sm90a SOURCE "flashinfer-fa3/flashinfer_fa3_sm90a.cu" MIN_SM 90 FP_MODE FAST_MATH SPILL_BYTES 16 ONLY_SM90A NO_ASSERT FLASHINFER CUTLASS)
+infer_add_fatbin(NAME flash-attention-sm90a SOURCE "flash-attention/flash_attention_sm90a.cu" MIN_SM 90 FP_MODE FAST_MATH ONLY_SM90A NO_ASSERT FLASH_ATTENTION CUTLASS)
 infer_add_fatbin(NAME cutlass-fmha-sm90a SOURCE "cutlass-fmha-sm90a/cutlass_fmha_sm90a.cu" MIN_SM 90 FP_MODE PROD ONLY_SM90A CUTLASS)
 
 # Compile-check all shared CUDA device headers across target architectures without embedding an
