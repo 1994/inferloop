@@ -11,7 +11,7 @@ use crate::constants::KV_BLOCK_TOKENS;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::{
     Allocation, Argument, Function, LaunchSpec, Module, cutlass_fmha_sm90a_image,
-    flash_attention_sm90a_image, flashinfer_fa3_sm90a_image, flashinfer_prefill_image,
+    flash_attention_3_sm90a_image, flashinfer_fa3_sm90a_image, flashinfer_prefill_image,
 };
 use catalog::Variant;
 use infer_core::digest::lower_hex;
@@ -290,6 +290,10 @@ impl Support {
     pub fn prepare_variant(device: &CudaDevice, variant: Variant) -> Result<()> {
         if !Variant::candidates(&device.profile()?.architecture).contains(&variant) {
             return Err(Error::invalid("MMA variant architecture mismatch"));
+        }
+        // Its load failure leaves the other kernels usable, so only this check reports it.
+        if variant == Variant::Fa3Wide && hopper::Fa3WideKernels::load(device)?.is_none() {
+            return Err(Error::unsupported("wide FA3 kernels are not built"));
         }
         Ok(())
     }
@@ -955,13 +959,14 @@ impl Support {
                 .as_ref()
                 .map(|k| k.build_launch(self.stream, precision, dim, args))
                 .transpose(),
+            // Never `None`: the caller would record another kernel under this one's name.
             (Variant::Fa3Wide, Fa3Precision::Bf16) => self
                 .hopper
                 .wide
                 .as_ref()
-                .filter(|_| variant.supports_geometry(dim))
-                .map(|k| k.build_launch(self.stream, dim, args))
-                .transpose(),
+                .ok_or_else(|| Error::unsupported("wide FA3 kernels are not loaded"))?
+                .build_launch(self.stream, dim, args)
+                .map(Some),
             (Variant::CutlassFmha, Fa3Precision::Bf16) => self
                 .hopper
                 .cutlass
@@ -1137,9 +1142,14 @@ impl HopperKernels {
         if arithmetic != Arithmetic::Bf16 {
             return Ok(Self::default());
         }
+        // An optional kernel: without it the default still serves, and selecting it is an error.
+        let wide = hopper::Fa3WideKernels::load(device).unwrap_or_else(|error| {
+            tracing::warn!(target:"infer::attention",%error,"wide FA3 attention unavailable");
+            None
+        });
         Ok(Self {
             fa3: hopper::Fa3Kernels::load(device)?,
-            wide: hopper::Fa3WideKernels::load(device)?,
+            wide,
             cutlass: hopper::CutlassFmhaKernels::load(device)?,
         })
     }
@@ -1151,7 +1161,7 @@ pub fn artifact_identity() -> String {
     let mut hash = Sha256::new();
     hash.update(flashinfer_prefill_image().unwrap_or(b"aot-unavailable"));
     hash.update(flashinfer_fa3_sm90a_image().unwrap_or(b"fa3-unavailable"));
-    hash.update(flash_attention_sm90a_image().unwrap_or(b"fa3-wide-unavailable"));
+    hash.update(flash_attention_3_sm90a_image().unwrap_or(b"fa3-wide-unavailable"));
     hash.update(cutlass_fmha_sm90a_image().unwrap_or(b"cutlass-sm90a-unavailable"));
     hash.update(catalog::PROFILE);
     hash.update(HOST_CONTRACT);

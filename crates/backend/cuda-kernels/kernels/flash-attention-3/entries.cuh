@@ -1,7 +1,7 @@
 // Instantiations of the vendored kernel, one per window mode.
 #pragma once
 
-namespace infer_flash {
+namespace infer_fa3_wide {
 
 constexpr int kStages = 2;
 constexpr int kDim = 256;
@@ -42,20 +42,22 @@ __device__ __forceinline__ void run_wide(typename Attention::Params const& param
     kernel(params, shared);
 }
 
-}  // namespace infer_flash
+}  // namespace infer_fa3_wide
 
 // The launch bounds tell `ptxas` the register count at entry, without which it drops the
 // producer/consumer register split the warpgroups run on.
-#define INFER_FLASH_BOUNDS(ATTENTION)                                                             \
-    __launch_bounds__(ATTENTION::Kernel::MaxThreadsPerBlock,                                      \
+#define INFER_FA3_WIDE_BOUNDS(ATTENTION)                         \
+    __launch_bounds__(ATTENTION::Kernel::MaxThreadsPerBlock,     \
                       ATTENTION::Kernel::MinBlocksPerMultiprocessor)
 
-extern "C" __global__ INFER_FLASH_BOUNDS(infer_flash::Wide<false>) void infer_flash_bf16_256_causal(
-    CUTE_GRID_CONSTANT infer_flash::Wide<false>::Params const params) {
-    infer_flash::run_wide<infer_flash::Wide<false>>(params);
+extern "C" __global__ INFER_FA3_WIDE_BOUNDS(infer_fa3_wide::Wide<false>)
+void infer_fa3_wide_bf16_256_causal(
+    CUTE_GRID_CONSTANT infer_fa3_wide::Wide<false>::Params const params) {
+    infer_fa3_wide::run_wide<infer_fa3_wide::Wide<false>>(params);
 }
 
-extern "C" __global__ INFER_FLASH_BOUNDS(infer_flash::Wide<true>) void infer_flash_bf16_256_window(
-    CUTE_GRID_CONSTANT infer_flash::Wide<true>::Params const params) {
-    infer_flash::run_wide<infer_flash::Wide<true>>(params);
+extern "C" __global__ INFER_FA3_WIDE_BOUNDS(infer_fa3_wide::Wide<true>)
+void infer_fa3_wide_bf16_256_window(
+    CUTE_GRID_CONSTANT infer_fa3_wide::Wide<true>::Params const params) {
+    infer_fa3_wide::run_wide<infer_fa3_wide::Wide<true>>(params);
 }

@@ -3,7 +3,7 @@ use super::catalog;
 use crate::device::{CudaDevice, device_error};
 use crate::kernel_source::runtime::{
     Argument, Function, LaunchSpec, Module, cutlass_fmha_sm90a_image, encode_tensor_map,
-    flash_attention_sm90a_image, flashinfer_fa3_sm90a_image,
+    flash_attention_3_sm90a_image, flashinfer_fa3_sm90a_image,
 };
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::catalog::{
@@ -148,7 +148,7 @@ impl Fa3WideKernels {
         if !device.target().admits(&ATTENTION_PREFILL_FA3_WIDE) {
             return Ok(None);
         }
-        let Some(image) = flash_attention_sm90a_image() else {
+        let Some(image) = flash_attention_3_sm90a_image() else {
             return Ok(None);
         };
         let module = device.tile().load_image(image).map_err(device_error)?;

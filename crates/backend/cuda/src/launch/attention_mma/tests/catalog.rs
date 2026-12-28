@@ -3,7 +3,7 @@ use crate::launch::attention_mma::catalog::*;
 use infer_core::Result;
 use infer_cuda_kernels::contract::catalog::{
     ATTENTION_PREFILL_CUTLASS_FMHA_SM90A, ATTENTION_PREFILL_FA3_BF16, ATTENTION_PREFILL_FA3_WIDE,
-    ATTENTION_PREFILL_FLASHINFER_BF16, CUTLASS_FMHA_SM90A_ARTIFACT, FLASH_ATTENTION_ARTIFACT,
+    ATTENTION_PREFILL_FLASHINFER_BF16, CUTLASS_FMHA_SM90A_ARTIFACT, FLASH_ATTENTION_3_ARTIFACT,
     FLASHINFER_FA3_ARTIFACT, FLASHINFER_PREFILL_ARTIFACT, KV_PAGE_TOKENS,
 };
 use infer_ir::kernel_catalog::{
@@ -62,7 +62,7 @@ fn hopper() -> CellTarget {
         artifacts: ArtifactSet::Digested(BTreeMap::from([
             (FLASHINFER_PREFILL_ARTIFACT, "fi-v1".to_owned()),
             (FLASHINFER_FA3_ARTIFACT, "fa3-v1".to_owned()),
-            (FLASH_ATTENTION_ARTIFACT, "wide-v1".to_owned()),
+            (FLASH_ATTENTION_3_ARTIFACT, "wide-v1".to_owned()),
             (CUTLASS_FMHA_SM90A_ARTIFACT, "cutlass-v1".to_owned()),
         ])),
     }

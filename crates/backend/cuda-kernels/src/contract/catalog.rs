@@ -26,7 +26,7 @@ pub const FLASHINFER_PREFILL_ARTIFACT: &str = "flashinfer-prefill";
 /// Name of the Hopper `sm_90a` build artifact holding the `FlashInfer` FA3 WGMMA prefill kernels.
 pub const FLASHINFER_FA3_ARTIFACT: &str = "flashinfer-fa3-sm90a";
 /// Name of the Hopper `sm_90a` build artifact holding the wide-tile FA3 prefill kernels.
-pub const FLASH_ATTENTION_ARTIFACT: &str = "flash-attention-sm90a";
+pub const FLASH_ATTENTION_3_ARTIFACT: &str = "flash-attention-3-sm90a";
 /// Name of the Hopper `sm_90a` build artifact holding the CUTLASS WGMMA FMHA kernels.
 pub const CUTLASS_FMHA_SM90A_ARTIFACT: &str = "cutlass-fmha-sm90a";
 /// Head dimensions instantiated by the Hopper `sm_90a` FA3 BF16 prefill kernels.
@@ -547,7 +547,7 @@ pub const ATTENTION_PREFILL_FA3_WIDE: KernelCell = KernelCell::new(
     head_dims: DimSet::OneOf(&[FA3_WIDE_HEAD_DIM]),
     ..FA3_BF16_GEOMETRY
 })
-.loads(FLASH_ATTENTION_ARTIFACT)
+.loads(FLASH_ATTENTION_3_ARTIFACT)
 .allocates(FA3_STAGING);
 
 pub const ATTENTION_PREFILL_CUTLASS_FMHA_SM90A: KernelCell = KernelCell::new(

@@ -1175,7 +1175,8 @@ fn resolve_audit_prefill_choice(
             false,
             tuning,
         );
-        return demote(&[choice, AttentionChoice::Simt]);
+        let stages: Vec<_> = float_kv::stages(choice).collect();
+        return demote(&stages);
     }
     let exact_choice = if oxide_available {
         exact::select(dev, shape, false, tuning)

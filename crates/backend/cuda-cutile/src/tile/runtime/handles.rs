@@ -146,8 +146,8 @@ pub const fn flashinfer_fa3_sm90a_image() -> Option<&'static [u8]> {
 
 /// Embedded Hopper `sm_90a` fatbin for the wide-tile FA3 paged prefill attention when built with `tile`.
 #[must_use]
-pub const fn flash_attention_sm90a_image() -> Option<&'static [u8]> {
-    Some(embedded::FLASH_ATTENTION_SM90A)
+pub const fn flash_attention_3_sm90a_image() -> Option<&'static [u8]> {
+    Some(embedded::FLASH_ATTENTION_3_SM90A)
 }
 
 /// Embedded Hopper `sm_90a` fatbin for CUTLASS fused multi-head paged prefill attention when built with `tile`.

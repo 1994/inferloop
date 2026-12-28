@@ -65,6 +65,13 @@ fn the_wide_tile_needs_a_win_on_every_cached_history() {
 }
 
 #[test]
+fn an_unloadable_wide_kernel_falls_back_to_the_default_checked_with_it() {
+    assert!(stages(CANDIDATE).eq([CANDIDATE, DEFAULT]));
+    assert!(stages(DEFAULT).eq([DEFAULT]));
+    assert!(stages(Choice::Simt).eq([Choice::Simt]));
+}
+
+#[test]
 fn incomplete_or_foreign_evidence_is_measured_again() {
     let mut unverified = entry([1.4; 3]);
     unverified.verified_fixtures = 0;

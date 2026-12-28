@@ -24,7 +24,7 @@ const INCLUDE_DIR: &str = "../kernel-api/include";
 const THIRD_PARTY_DIR: &str = "third_party";
 /// Vendored header libraries and one header each that proves its snapshot is present.
 const VENDORED: [(&str, &str); 3] = [
-    ("flash-attention", "hopper/flash_fwd_kernel_sm90.h"),
+    ("flash-attention-3", "hopper/flash_fwd_kernel_sm90.h"),
     ("flashinfer", "include/flashinfer/attention/prefill.cuh"),
     (
         "cutlass",

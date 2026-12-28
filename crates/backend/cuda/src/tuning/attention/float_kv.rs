@@ -17,9 +17,12 @@ use crate::tuning::resident_gemm::{MeasurementOrder, ResidentTuningSession};
 use crate::tuning::{resolve_table, search};
 use fixture::{Fixture, Span};
 use infer_core::{Error, Result};
-use infer_cuda_kernels::contract::catalog::ATTENTION_PREFILL_FA3_WIDE;
+use infer_cuda_kernels::contract::catalog::{
+    ATTENTION_PREFILL_FA3_BF16, ATTENTION_PREFILL_FA3_WIDE,
+};
 use infer_ir::KvCacheEncoding;
 use infer_ir::kernel_catalog::MeasuredEvidence;
+use std::iter::once;
 
 const SCHEMA: &str = "prefill-bf16-kv:direct-bf16-qkv:f64-rows1e-2-l2-2e-2:all-rows-vs-default:permuted-pages:tail-history-window:cold-warm-ab-ba-v1";
 /// The family's records in the shared table section.
@@ -65,7 +68,9 @@ pub(crate) fn select(
     session: &ResidentTuningSession,
 ) -> Choice {
     let contested = kv == KvCacheEncoding::Bf16
-        && cell_eligible_on_device(device, shape, kv, &ATTENTION_PREFILL_FA3_WIDE);
+        && [&ATTENTION_PREFILL_FA3_BF16, &ATTENTION_PREFILL_FA3_WIDE]
+            .into_iter()
+            .all(|cell| cell_eligible_on_device(device, shape, kv, cell));
     if !contested {
         return mma_f32::select(device, shape, autotune, session);
     }
@@ -76,6 +81,12 @@ pub(crate) fn select(
             DEFAULT
         }
     }
+}
+
+/// `choice` and what replaces it if its module does not load, most preferred first: the wide
+/// kernel is only ever chosen after the default passed the same check.
+pub(crate) fn stages(choice: Choice) -> impl Iterator<Item = Choice> {
+    once(choice).chain((choice == CANDIDATE).then_some(DEFAULT))
 }
 
 fn resolve(
@@ -120,7 +131,9 @@ fn resolve(
 }
 
 /// Settle `key` by measurement. A kernel that fails its numerics is never returned: a failing
-/// candidate leaves the default, and a failing default leaves the portable kernel.
+/// candidate leaves the default, a failing default leaves the portable kernel, and that one
+/// failing too leaves the canonical prefill. The default is checked whatever is left of the load's
+/// search allowance.
 fn search_kernel(
     device: &CudaDevice,
     key: &Key,
@@ -133,8 +146,13 @@ fn search_kernel(
             variant: Variant::FlashInfer,
         };
         tracing::warn!(target:"infer::tuning",?shape,%error,"default BF16 KV attention failed its numerics: portable kernel");
-        fixture.verify(portable)?;
-        return Ok(portable);
+        return Ok(match fixture.verify(portable) {
+            Ok(_) => portable,
+            Err(error) => {
+                tracing::warn!(target:"infer::tuning",?shape,%error,"portable BF16 KV attention failed its numerics: canonical prefill");
+                Choice::Simt
+            }
+        });
     }
     let entry = match qualify(device, key, &fixture, session) {
         Ok(Some(entry)) => entry,
@@ -152,13 +170,16 @@ fn search_kernel(
 }
 
 /// Check the candidate against the reference and the default, then time both over every history.
-/// `None` once the load's search allowance is spent.
+/// `None` once the load's search allowance is spent, and in debug builds, whose times say nothing.
 fn qualify(
     device: &CudaDevice,
     key: &Key,
     fixture: &Fixture<'_>,
     session: &ResidentTuningSession,
 ) -> Result<Option<Entry>> {
+    if cfg!(debug_assertions) || !session.permits_attention_search() {
+        return Ok(None);
+    }
     let shape = key.shape;
     let max_f64_error = fixture
         .verify(CANDIDATE)?

@@ -33,7 +33,7 @@ help:
 	@echo '  make accept PACKAGE_FILE=... MODEL=... GOLDEN=...'
 	@echo '  DIST_DIR=artifacts/packages overrides the artifact directory.'
 	@echo 'CUDA artifacts: make check-cuda-artifacts | list-cuda-kernels | build-kernels-aot ARCH=sm_89'
-	@echo 'Vendored headers: make check-vendored | check-vendored-latest | update-vendored LIBRARY=flashinfer|flash-attention|cutlass REV=<tag|commit>'
+	@echo 'Vendored headers: make check-vendored | check-vendored-latest | update-vendored LIBRARY=flashinfer|flash-attention-3|cutlass REV=<tag|commit>'
 	@echo 'Iteration: check-iteration (performance + 64 tasks, <=10min); release: check-release'
 	@echo 'Quality gates: check, check-rust, check-tools, check-security,'
 	@echo '  test-cuda, test-cuda-hosted (CUDA compile/lint/tests, no GPU), test-kernels-aot, test-metal, bench'
@@ -157,7 +157,7 @@ list-cuda-kernels:
 build-kernels-aot:
 	$(PYTHON) tools/cuda/build_aot.py --arch $(ARCH) --out $(KERNELS_OUT)
 
-# Vendored third-party CUDA C++ header lifecycle (FlashInfer, FlashAttention, CUTLASS).
+# Vendored third-party CUDA C++ header lifecycle (FlashInfer, FlashAttention-3, CUTLASS).
 .PHONY: check-vendored check-vendored-latest update-vendored
 check-vendored:
 	$(PYTHON) tools/cuda/sync_vendored.py --verify

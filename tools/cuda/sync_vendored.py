@@ -83,10 +83,10 @@ LIBRARIES = {
         optional=frozenset({"include/flashinfer/fp16.h"}),
         foreign=("cute/", "cutlass/"),
     ),
-    "flash-attention": Library(
-        name="flash-attention",
+    "flash-attention-3": Library(
+        name="flash-attention-3",
         url="https://github.com/sgl-project/sgl-attn.git",
-        wrapper_globs=("flash-attention/*.cu",),
+        wrapper_globs=("flash-attention-3/*.cu",),
         sparse_paths=("LICENSE", "hopper"),
         include_dirs=(".",),
         owned=("hopper/",),
@@ -99,7 +99,7 @@ LIBRARIES = {
         wrapper_globs=(
             "cutlass-*/*.cu",
             "flashinfer-fa3/cutlass_subset.cuh",
-            "flash-attention/cutlass_subset.cuh",
+            "flash-attention-3/cutlass_subset.cuh",
         ),
         sparse_paths=("LICENSE.txt", "include/cutlass", "include/cute", CUTLASS_FMHA_DIR),
         include_dirs=("include", CUTLASS_FMHA_DIR),

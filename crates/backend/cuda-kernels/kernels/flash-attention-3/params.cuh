@@ -3,7 +3,7 @@
 
 #include <stddef.h>
 
-namespace infer_flash {
+namespace infer_fa3_wide {
 
 constexpr size_t kParamsBytes = 2560;
 constexpr size_t kMainloop = 0;
@@ -32,6 +32,8 @@ constexpr bool matches_host() {
     static_assert(offsetof(Load, ptr_V) == 152);
     static_assert(offsetof(Load, headdim_v) == 160);
     static_assert(offsetof(Load, stride_V) == 168);
+    static_assert(offsetof(Load, shape_K_new) == 200);
+    static_assert(offsetof(Load, shape_Qv_packed) == 304);
     static_assert(offsetof(Load, ptr_pagetable) == 408);
     static_assert(offsetof(Load, shape_pagetable) == 416);
     static_assert(offsetof(Load, page_size_divmod) == 432);
@@ -61,4 +63,4 @@ constexpr bool matches_host() {
 static_assert(matches_host<Wide<false>, 232448>());
 static_assert(matches_host<Wide<true>, 199680>());
 
-}  // namespace infer_flash
+}  // namespace infer_fa3_wide

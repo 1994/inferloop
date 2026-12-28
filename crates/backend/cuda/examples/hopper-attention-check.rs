@@ -11,7 +11,7 @@ mod bench {
     use infer_core::{Error, Result};
     use infer_cuda_kernels::aot::runtime::{
         Allocation, Argument, Attribute, Device, Function, LaunchSpec, Module, Samples, Timing,
-        bf16, cutlass_fmha_sm90a_image, encode_tensor_map, f8e4m3fn, flash_attention_sm90a_image,
+        bf16, cutlass_fmha_sm90a_image, encode_tensor_map, f8e4m3fn, flash_attention_3_sm90a_image,
         flashinfer_fa3_sm90a_image, flashinfer_prefill_image,
     };
     use infer_cuda_kernels::contract::Owner;
@@ -990,7 +990,7 @@ mod bench {
             flashinfer_prefill_image().ok_or_else(|| Error::unsupported("no fa2 image"))?,
         )?;
         let wide_mod = device.load_image(
-            flash_attention_sm90a_image().ok_or_else(|| Error::unsupported("no wide image"))?,
+            flash_attention_3_sm90a_image().ok_or_else(|| Error::unsupported("no wide image"))?,
         )?;
         run_parity_suite(&device, &fa3_mod, &cut_mod)?;
         wide_parity_suite(&device, &wide_mod)?;

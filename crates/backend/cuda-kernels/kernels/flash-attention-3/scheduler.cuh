@@ -1,7 +1,7 @@
 // Tile schedule of one request whose lengths live in device memory.
 #pragma once
 
-namespace infer_flash {
+namespace infer_fa3_wide {
 
 // Every block of a persistent grid walks the (packed query tile, KV head) pairs with its own
 // stride. Upstream sizes its schedule on the host; a captured graph replays with a different query
@@ -52,4 +52,4 @@ public:
     }
 };
 
-}  // namespace infer_flash
+}  // namespace infer_fa3_wide

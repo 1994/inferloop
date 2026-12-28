@@ -1,6 +1,6 @@
 //! Launch geometry and by-value parameters of the wide-tile FlashAttention-3 paged prefill.
 //!
-//! `kernels/flash-attention` instantiates the vendored kernel templates for 256-column BF16 heads.
+//! `kernels/flash-attention-3` instantiates the vendored kernel templates for 256-column BF16 heads.
 //! A launch passes the single parameter struct upstream's host code would build; this module writes
 //! those bytes without a C++ host, at the offsets `params.cuh` checks when the kernels compile.
 use super::catalog::KV_PAGE_TOKENS;
@@ -73,9 +73,9 @@ impl Fa3WideKernel {
     #[must_use]
     pub const fn symbol(self) -> &'static str {
         if self.windowed {
-            "infer_flash_bf16_256_window"
+            "infer_fa3_wide_bf16_256_window"
         } else {
-            "infer_flash_bf16_256_causal"
+            "infer_fa3_wide_bf16_256_causal"
         }
     }
 
