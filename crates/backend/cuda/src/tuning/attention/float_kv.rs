@@ -97,8 +97,16 @@ fn fastest(entries: &[Entry]) -> Choice {
         .map_or(DEFAULT, |entry| entry.selected)
 }
 
-fn memo() -> &'static FamilyMemo<Key, Choice> {
-    static MEMO: FamilyMemo<Key, Choice> = FamilyMemo::new("BF16 KV attention memo poisoned");
+/// What a search left for one graph shape.
+#[derive(Clone, Copy, Debug)]
+struct Outcome {
+    choice: Choice,
+    /// Every contender was judged. Otherwise a later load may still measure the rest.
+    finished: bool,
+}
+
+fn memo() -> &'static FamilyMemo<Key, Outcome> {
+    static MEMO: FamilyMemo<Key, Outcome> = FamilyMemo::new("BF16 KV attention memo poisoned");
     &MEMO
 }
 
@@ -106,7 +114,7 @@ fn memo() -> &'static FamilyMemo<Key, Choice> {
 /// heads, cache and device. Loading settles only the widest and the narrowest prompt graph; the
 /// ones between them run the same tiles over fewer rows. Without a narrower settled graph, `key`
 /// may be the narrowest one itself, whose own search did not finish: it keeps the default.
-fn between(memo: &FamilyMemo<Key, Choice>, key: &Key) -> Result<Option<Choice>> {
+fn between(memo: &FamilyMemo<Key, Outcome>, key: &Key) -> Result<Option<Choice>> {
     let own = key.shape.lanes;
     let lanes_beside = |settled: &Key| {
         let lanes = settled.shape.lanes;
@@ -117,10 +125,16 @@ fn between(memo: &FamilyMemo<Key, Choice>, key: &Key) -> Result<Option<Choice>> 
         (*settled == same).then_some(lanes)
     };
     let narrower = memo.nearest(|settled| lanes_beside(settled).filter(|&lanes| lanes < own))?;
-    if narrower.is_none() {
+    if !narrower.is_some_and(|outcome| outcome.finished) {
         return Ok(None);
     }
-    memo.nearest(|settled| lanes_beside(settled).filter(|&lanes| lanes > own))
+    let wider = memo.nearest(|settled| lanes_beside(settled).filter(|&lanes| lanes > own))?;
+    Ok(wider.map(|outcome| outcome.choice))
+}
+
+/// Whether this load may still time kernels; the times of a debug build say nothing.
+fn may_measure(session: &ResidentTuningSession) -> bool {
+    !cfg!(debug_assertions) && session.permits_attention_search()
 }
 
 /// The prefill of `shape` over a cache stored as `kv`, F32 or BF16. Measures only with `autotune`,
@@ -165,8 +179,10 @@ fn resolve(
 ) -> Result<Choice> {
     let hw = HardwareContext::for_device(device)?;
     let key = Key::new(&hw, artifact_identity(), SCHEMA, shape);
-    if let Some(choice) = memo().get(&key)? {
-        return Ok(choice);
+    if let Some(known) = memo().get(&key)?
+        && (known.finished || !autotune || !may_measure(session))
+    {
+        return Ok(known.choice);
     }
     let path = session.store().path();
     let table = if key.is_persistable() {
@@ -187,11 +203,13 @@ fn resolve(
         })
     });
     let complete = stored.iter().all(Option::is_some);
-    let (choice, source) = if autotune && !complete {
+    let (outcome, source) = if autotune && !complete {
         (search_kernels(device, &key, stored, session)?, "measured")
     } else if stored.iter().any(Option::is_some) {
         let entries: Vec<_> = stored.into_iter().flatten().collect();
-        (fastest(&entries), "table-cache")
+        let choice = fastest(&entries);
+        let finished = complete;
+        (Outcome { choice, finished }, "table-cache")
     } else if let Some(choice) = between(memo(), &key)? {
         // Not remembered: a later load may measure this width as its widest.
         tracing::info!(target:"infer::tuning",?shape,?choice,source="wider-graph","BF16 KV attention selected");
@@ -199,8 +217,9 @@ fn resolve(
     } else {
         return Ok(DEFAULT);
     };
-    tracing::info!(target:"infer::tuning",?shape,?choice,source,"BF16 KV attention selected");
-    memo().insert(key, choice)?;
+    let Outcome { choice, finished } = outcome;
+    tracing::info!(target:"infer::tuning",?shape,?choice,source,finished,"BF16 KV attention selected");
+    memo().insert(key, outcome)?;
     Ok(choice)
 }
 
@@ -213,7 +232,7 @@ fn search_kernels(
     key: &Key,
     stored: [Option<Entry>; CONTENDERS.len()],
     session: &ResidentTuningSession,
-) -> Result<Choice> {
+) -> Result<Outcome> {
     let shape = key.shape;
     let fixture = Fixture::new(device, shape)?;
     if let Err(error) = fixture.verify(DEFAULT) {
@@ -221,15 +240,18 @@ fn search_kernels(
             variant: Variant::FlashInfer,
         };
         tracing::warn!(target:"infer::tuning",?shape,%error,"default BF16 KV attention failed its numerics: portable kernel");
-        return Ok(match fixture.verify(portable) {
+        let choice = match fixture.verify(portable) {
             Ok(_) => portable,
             Err(error) => {
                 tracing::warn!(target:"infer::tuning",?shape,%error,"portable BF16 KV attention failed its numerics: canonical prefill");
                 Choice::Simt
             }
-        });
+        };
+        let finished = true;
+        return Ok(Outcome { choice, finished });
     }
     let mut entries = Vec::with_capacity(CONTENDERS.len());
+    let mut finished = true;
     for (contender, stored) in CONTENDERS.iter().zip(stored) {
         if let Some(entry) = stored {
             entries.push(entry);
@@ -241,13 +263,17 @@ fn search_kernels(
                 entries.push(entry);
             }
             // The load's search allowance is spent.
-            Ok(None) => break,
+            Ok(None) => {
+                finished = false;
+                break;
+            }
             Err(error) => {
                 tracing::warn!(target:"infer::tuning",?shape,candidate=?contender.choice,%error,"BF16 KV attention candidate rejected");
             }
         }
     }
-    Ok(fastest(&entries))
+    let choice = fastest(&entries);
+    Ok(Outcome { choice, finished })
 }
 
 /// Keep a finished measurement for later loads and log what it found.
@@ -268,7 +294,7 @@ fn qualify(
     fixture: &Fixture<'_>,
     session: &ResidentTuningSession,
 ) -> Result<Option<Entry>> {
-    if cfg!(debug_assertions) || !session.permits_attention_search() {
+    if !may_measure(session) {
         return Ok(None);
     }
     let shape = key.shape;

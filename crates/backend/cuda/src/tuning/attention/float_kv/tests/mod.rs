@@ -122,10 +122,20 @@ fn graphs_between_the_measured_widths_follow_the_next_wider_one() -> Result<()> 
         key
     };
     let memo = FamilyMemo::new("test memo poisoned");
-    memo.insert(at(4096), CANDIDATE)?;
+    let settled = |choice| Outcome {
+        choice,
+        finished: true,
+    };
+    memo.insert(at(4096), settled(CANDIDATE))?;
     // The narrowest graph, its own search unfinished, takes nothing from the wide one.
     assert_eq!(between(&memo, &at(256))?, None);
-    memo.insert(at(256), DEFAULT)?;
+    let unfinished = Outcome {
+        choice: DEFAULT,
+        finished: false,
+    };
+    memo.insert(at(256), unfinished)?;
+    assert_eq!(between(&memo, &at(3072))?, None);
+    memo.insert(at(256), settled(DEFAULT))?;
     assert_eq!(between(&memo, &at(3072))?, Some(CANDIDATE));
     assert_eq!(between(&memo, &at(128))?, None);
     assert_eq!(between(&memo, &at(4096))?, None);
