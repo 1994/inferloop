@@ -457,7 +457,9 @@ infer_add_fatbin(NAME cutlass-fmha SOURCE "cutlass-fmha/cutlass_fmha.cu" MIN_SM 
 
 # Upstream's own `d128` kernels hold four 4B values on the stack, with upstream's scheduler as well.
 infer_add_fatbin(NAME flashinfer-fa3-sm90a SOURCE "flashinfer-fa3/flashinfer_fa3_sm90a.cu" MIN_SM 90 FP_MODE FAST_MATH SPILL_BYTES 16 ONLY_SM90A NO_ASSERT FLASHINFER CUTLASS)
-infer_add_fatbin(NAME flash-attention-3-sm90a SOURCE "flash-attention-3/flash_attention_3_sm90a.cu" MIN_SM 90 FP_MODE FAST_MATH ONLY_SM90A NO_ASSERT FLASH_ATTENTION_3 CUTLASS)
+# The producer threads of the gathered kernels keep up to 72 bytes on the stack between tiles: upstream
+# gives them 24 registers. The threads that compute spill nothing.
+infer_add_fatbin(NAME flash-attention-3-sm90a SOURCE "flash-attention-3/flash_attention_3_sm90a.cu" MIN_SM 90 FP_MODE FAST_MATH SPILL_BYTES 72 ONLY_SM90A NO_ASSERT FLASH_ATTENTION_3 CUTLASS)
 infer_add_fatbin(NAME cutlass-fmha-sm90a SOURCE "cutlass-fmha-sm90a/cutlass_fmha_sm90a.cu" MIN_SM 90 FP_MODE PROD ONLY_SM90A CUTLASS)
 
 # Compile-check all shared CUDA device headers across target architectures without embedding an

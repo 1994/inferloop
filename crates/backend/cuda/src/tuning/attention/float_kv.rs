@@ -1,7 +1,9 @@
 //! Prefill choice of an unquantized cache.
 //!
-//! A BF16 cache whose shape a faster specialized kernel covers is settled here: the kernel replaces
-//! the catalog default only after both match an independent F64 reference and it wins the timing.
+//! A BF16 cache whose shape faster specialized kernels cover is settled here: one replaces the
+//! catalog default only after both match an independent F64 reference and it wins the timing. Each
+//! contender is measured against the default alone, under its own record; of several that win, the
+//! one that spends the smallest share of the default's time serves.
 //! Every other cache keeps the bridge search of [`mma_f32`].
 mod fixture;
 use super::mma::{accepted, histories};
@@ -14,43 +16,85 @@ use crate::tuning::engine::FamilyMemo;
 use crate::tuning::hardware::HardwareContext;
 use crate::tuning::qualify::{Case, Qualification};
 use crate::tuning::resident_gemm::{MeasurementOrder, ResidentTuningSession};
-use crate::tuning::{resolve_table, search};
+use crate::tuning::{median, resolve_table, search};
 use fixture::{Fixture, Span};
 use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::catalog::{
-    ATTENTION_PREFILL_FA3_BF16, ATTENTION_PREFILL_FA3_WIDE,
+    ATTENTION_PREFILL_FA3_BF16, ATTENTION_PREFILL_FA3_GATHERED, ATTENTION_PREFILL_FA3_WIDE,
 };
 use infer_ir::KvCacheEncoding;
-use infer_ir::kernel_catalog::MeasuredEvidence;
+use infer_ir::kernel_catalog::{KernelCell, MeasuredEvidence};
 use std::iter::once;
 
 const SCHEMA: &str = "prefill-bf16-kv:direct-bf16-qkv:f64-rows1e-2-l2-2e-2:all-rows-vs-default:permuted-pages:tail-history-window:cold-warm-ab-ba-v1";
-/// The family's records in the shared table section.
-pub const FAMILY: &str = "bf16_kv_attention";
-/// The kernel that has to win its place, and the default it is measured against.
-const CANDIDATE: Choice = Choice::Mma {
-    variant: Variant::Fa3Wide,
-};
+/// A kernel that has to win its place.
+#[derive(Debug)]
+struct Contender {
+    choice: Choice,
+    cell: &'static KernelCell,
+    /// Its records in the shared table section.
+    family: &'static str,
+}
+
+const CONTENDERS: [Contender; 2] = [
+    Contender {
+        choice: Choice::Mma {
+            variant: Variant::Fa3Wide,
+        },
+        cell: &ATTENTION_PREFILL_FA3_WIDE,
+        family: "bf16_kv_attention",
+    },
+    Contender {
+        choice: Choice::Mma {
+            variant: Variant::Fa3Gathered,
+        },
+        cell: &ATTENTION_PREFILL_FA3_GATHERED,
+        family: "bf16_kv_attention_gathered",
+    },
+];
+/// The kernel every contender is measured against.
 const DEFAULT: Choice = Choice::Mma {
     variant: Variant::FlashInferFa3,
 };
 pub type Entry = Qualification<Key, Choice>;
 
-fn valid(entry: &Entry) -> bool {
+fn valid(contender: &Contender, entry: &Entry) -> bool {
     let shape = entry.key.shape;
     let timed = histories(shape, fixture::capacity(shape));
     current_digest(&entry.key, SCHEMA)
-        && shape.runs(&ATTENTION_PREFILL_FA3_WIDE)
+        && shape.runs(contender.cell)
         && entry.verified_fixtures == fixture::SPANS
         && entry.verified_elements == fixture::SPANS * shape.lanes * shape.heads * shape.dim
         && entry.within(fixture::MAX_ERROR)
         && entry.timed(&timed)
-        && (entry.selected == DEFAULT || entry.selected == CANDIDATE && wins(entry))
+        && (entry.selected == DEFAULT || entry.selected == contender.choice && wins(entry))
 }
 
 /// No timed history regresses past the short-prompt bound, and every cached one confirms.
 fn wins(entry: &Entry) -> bool {
     entry.forward.iter().chain(&entry.reverse).all(accepted)
+}
+
+/// Share of the default's time the measured kernel took, over every timed history: the long ones,
+/// where a prompt spends its time, weigh the most.
+fn time_share(entry: &Entry) -> f32 {
+    let (mut baseline, mut candidate) = (0.0, 0.0);
+    for case in entry.forward.iter().chain(&entry.reverse) {
+        for times in [&case.cold, &case.warm] {
+            baseline += median(&times.baseline_ms);
+            candidate += median(&times.candidate_ms);
+        }
+    }
+    candidate / baseline
+}
+
+/// The fastest contender that won its place, or the default.
+fn fastest(entries: &[Entry]) -> Choice {
+    entries
+        .iter()
+        .filter(|entry| entry.selected != DEFAULT)
+        .min_by(|a, b| time_share(a).total_cmp(&time_share(b)))
+        .map_or(DEFAULT, |entry| entry.selected)
 }
 
 fn memo() -> &'static FamilyMemo<Key, Choice> {
@@ -89,8 +133,8 @@ pub(crate) fn select(
     session: &ResidentTuningSession,
 ) -> Choice {
     let contested = kv == KvCacheEncoding::Bf16
-        && [&ATTENTION_PREFILL_FA3_BF16, &ATTENTION_PREFILL_FA3_WIDE]
-            .into_iter()
+        && once(&ATTENTION_PREFILL_FA3_BF16)
+            .chain(CONTENDERS.iter().map(|contender| contender.cell))
             .all(|cell| cell_eligible_on_device(device, shape, kv, cell));
     if !contested {
         return mma_f32::select(device, shape, autotune, session);
@@ -104,10 +148,13 @@ pub(crate) fn select(
     }
 }
 
-/// `choice` and what replaces it if its module does not load, most preferred first: the wide
-/// kernel is only ever chosen after the default passed the same check.
+/// `choice` and what replaces it if its module does not load, most preferred first: a contender is
+/// only ever chosen after the default passed the same check.
 pub(crate) fn stages(choice: Choice) -> impl Iterator<Item = Choice> {
-    once(choice).chain((choice == CANDIDATE).then_some(DEFAULT))
+    let contends = CONTENDERS
+        .iter()
+        .any(|contender| contender.choice == choice);
+    once(choice).chain(contends.then_some(DEFAULT))
 }
 
 fn resolve(
@@ -127,9 +174,9 @@ fn resolve(
     } else {
         None
     };
-    let stored = table.and_then(|table| {
-        search::find(&table, FAMILY, &key, |entry: &Entry| {
-            valid(entry)
+    let stored = CONTENDERS.each_ref().map(|contender| {
+        search::find(table.as_ref()?, contender.family, &key, |entry: &Entry| {
+            valid(contender, entry)
                 && evidence_admits_choice(
                     device,
                     shape,
@@ -139,10 +186,12 @@ fn resolve(
                 )
         })
     });
-    let (choice, source) = if let Some(entry) = stored {
-        (entry.selected, "table-cache")
-    } else if autotune {
-        (search_kernel(device, &key, session)?, "measured")
+    let complete = stored.iter().all(Option::is_some);
+    let (choice, source) = if autotune && !complete {
+        (search_kernels(device, &key, stored, session)?, "measured")
+    } else if stored.iter().any(Option::is_some) {
+        let entries: Vec<_> = stored.into_iter().flatten().collect();
+        (fastest(&entries), "table-cache")
     } else if let Some(choice) = between(memo(), &key)? {
         // Not remembered: a later load may measure this width as its widest.
         tracing::info!(target:"infer::tuning",?shape,?choice,source="wider-graph","BF16 KV attention selected");
@@ -155,13 +204,14 @@ fn resolve(
     Ok(choice)
 }
 
-/// Settle `key` by measurement. A kernel that fails its numerics is never returned: a failing
-/// candidate leaves the default, a failing default leaves the portable kernel, and that one
-/// failing too leaves the canonical prefill. The default is checked whatever is left of the load's
-/// search allowance.
-fn search_kernel(
+/// Settle `key`, measuring the contenders without a `stored` record. A kernel that fails its
+/// numerics is never returned: a failing contender leaves the others and the default, a failing
+/// default leaves the portable kernel, and that one failing too leaves the canonical prefill. The
+/// default is checked whatever is left of the load's search allowance.
+fn search_kernels(
     device: &CudaDevice,
     key: &Key,
+    stored: [Option<Entry>; CONTENDERS.len()],
     session: &ResidentTuningSession,
 ) -> Result<Choice> {
     let shape = key.shape;
@@ -179,26 +229,42 @@ fn search_kernel(
             }
         });
     }
-    let entry = match qualify(device, key, &fixture, session) {
-        Ok(Some(entry)) => entry,
-        Ok(None) => return Ok(DEFAULT),
-        Err(error) => {
-            tracing::warn!(target:"infer::tuning",?shape,%error,"wide BF16 KV attention rejected: default kernel");
-            return Ok(DEFAULT);
+    let mut entries = Vec::with_capacity(CONTENDERS.len());
+    for (contender, stored) in CONTENDERS.iter().zip(stored) {
+        if let Some(entry) = stored {
+            entries.push(entry);
+            continue;
         }
-    };
-    let cached = key.is_persistable() && search::put(session.store().path(), FAMILY, key, &entry);
-    for case in entry.forward.iter().chain(&entry.reverse) {
-        tracing::info!(target:"infer::tuning",?shape,history=case.case,cold=case.cold.speedup(),warm=case.warm.speedup(),cached,"wide BF16 KV attention speedup");
+        match qualify(device, key, contender, &fixture, session) {
+            Ok(Some(entry)) => {
+                report(key, contender, &entry, session);
+                entries.push(entry);
+            }
+            // The load's search allowance is spent.
+            Ok(None) => break,
+            Err(error) => {
+                tracing::warn!(target:"infer::tuning",?shape,candidate=?contender.choice,%error,"BF16 KV attention candidate rejected");
+            }
+        }
     }
-    Ok(entry.selected)
+    Ok(fastest(&entries))
 }
 
-/// Check the candidate against the reference and the default, then time both over every history.
+/// Keep a finished measurement for later loads and log what it found.
+fn report(key: &Key, contender: &Contender, entry: &Entry, session: &ResidentTuningSession) {
+    let cached =
+        key.is_persistable() && search::put(session.store().path(), contender.family, key, entry);
+    for case in entry.forward.iter().chain(&entry.reverse) {
+        tracing::info!(target:"infer::tuning",shape=?key.shape,candidate=?contender.choice,history=case.case,cold=case.cold.speedup(),warm=case.warm.speedup(),cached,"BF16 KV attention speedup");
+    }
+}
+
+/// Check `contender` against the reference and the default, then time both over every history.
 /// `None` once the load's search allowance is spent, and in debug builds, whose times say nothing.
 fn qualify(
     device: &CudaDevice,
     key: &Key,
+    contender: &Contender,
     fixture: &Fixture<'_>,
     session: &ResidentTuningSession,
 ) -> Result<Option<Entry>> {
@@ -207,8 +273,8 @@ fn qualify(
     }
     let shape = key.shape;
     let max_f64_error = fixture
-        .verify(CANDIDATE)?
-        .max(fixture.agree(DEFAULT, CANDIDATE)?);
+        .verify(contender.choice)?
+        .max(fixture.agree(DEFAULT, contender.choice)?);
     let timed = |order| -> Result<Option<Vec<Case>>> {
         let mut cases = Vec::new();
         for history in histories(shape, fixture::capacity(shape)) {
@@ -218,7 +284,7 @@ fn qualify(
             let span = Span::full(shape, history);
             let (base, candidate) = (
                 fixture.capture(DEFAULT, span)?,
-                fixture.capture(CANDIDATE, span)?,
+                fixture.capture(contender.choice, span)?,
             );
             let time = |cold| {
                 super::qualification_times(device, base.graph(), candidate.graph(), cold, order)
@@ -249,13 +315,13 @@ fn qualify(
         cell: None,
     };
     if wins(&entry) {
-        entry.selected = CANDIDATE;
+        entry.selected = contender.choice;
     }
     entry.cell = entry
         .selected
         .cell()
         .and_then(|cell| MeasuredEvidence::for_cell(cell, &device.cell_target()));
-    if !valid(&entry) {
+    if !valid(contender, &entry) {
         return Err(Error::invariant("incomplete BF16 KV attention evidence"));
     }
     Ok(Some(entry))

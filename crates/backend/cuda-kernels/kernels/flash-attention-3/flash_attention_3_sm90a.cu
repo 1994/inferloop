@@ -2,8 +2,8 @@
 //
 // The mainloop, epilogue and kernel body are the vendored upstream templates, instantiated
 // unmodified. This file adds what upstream's host launcher provides: a tile scheduler that reads
-// the lengths a captured graph only learns at replay, and the checked layout of the by-value
-// launch parameters.
+// the lengths a captured graph only learns at replay, the checked layout of the by-value launch
+// parameters, and the gather that lets a paged cache use the hardware tensor copies.
 
 #include "cutlass_subset.cuh"
 
@@ -25,3 +25,4 @@ struct SM100_MMA_F8F6F4_SS;
 #include "scheduler.cuh"
 #include "entries.cuh"
 #include "params.cuh"
+#include "gather.cuh"

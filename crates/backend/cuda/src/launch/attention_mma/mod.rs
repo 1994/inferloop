@@ -26,6 +26,7 @@ use infer_ir::DType;
 use infer_ir::KvCacheEncoding;
 use infer_ir::NVFP4_KV_BLOCK;
 use infer_ir::kernel_catalog::KernelCell;
+use std::iter::once;
 use std::sync::Arc;
 
 const THREADS: u32 = 256;
@@ -35,8 +36,9 @@ const PREFILL_WARPS_Q: u32 = 4;
 const WARP_THREADS: u32 = 32;
 /// BF16 elements zeroed per 128-bit `uint4` store in `zero_fi_inactive_bf16`.
 const ZERO_INACTIVE_VEC_ELEMS: usize = 8;
-/// Maximum launches emitted by one direct-BF16 prefill recording (`prepare_used`, `prefill`, `zero_inactive`).
-const BF16_MAX_LAUNCHES: usize = 3;
+/// Maximum launches emitted by one direct-BF16 prefill recording (`prepare_used`,
+/// the gather of a gathered prefill, `prefill`, `zero_inactive`).
+const BF16_MAX_LAUNCHES: usize = 4;
 /// Version of the `FlashInfer` host launch contract.
 const HOST_CONTRACT: &str = "flashinfer-prefill-launch-v4";
 /// Version of the F32-cache bridge contract.
@@ -292,7 +294,9 @@ impl Support {
             return Err(Error::invalid("MMA variant architecture mismatch"));
         }
         // Its load failure leaves the other kernels usable, so only this check reports it.
-        if variant == Variant::Fa3Wide && hopper::Fa3WideKernels::load(device)?.is_none() {
+        if matches!(variant, Variant::Fa3Wide | Variant::Fa3Gathered)
+            && hopper::Fa3WideKernels::load(device)?.is_none()
+        {
             return Err(Error::unsupported("wide FA3 kernels are not built"));
         }
         Ok(())
@@ -770,36 +774,38 @@ impl Support {
             used_ptr,
             (window_left, sm_scale),
         )?;
-        let prefill = if let Some(spec) = hopper_prefill {
-            spec
+        let prefill = if let Some(specs) = hopper_prefill {
+            specs
         } else {
-            LaunchSpec::new(
-                Arc::clone(prefill_fn),
-                (prefill_grid_x.max(1), 1, u32_of(kv_heads)?),
-                (WARP_THREADS, PREFILL_WARPS_Q, 1),
-                vec![
-                    Argument::buffer(b.query),
-                    Argument::Address(k_addr),
-                    Argument::Address(v_addr),
-                    Argument::buffer(b.table),
-                    Argument::buffer(b.output),
-                    Argument::Address(used_ptr),
-                    Argument::U32(u32_of(rows)?),
-                    Argument::I32(i32_of(heads)?),
-                    Argument::I32(i32_of(kv_heads)?),
-                    Argument::I32(window_left),
-                    Argument::F32(sm_scale),
-                ],
-            )
-            .pinned_to_stream(self.stream)
-            .with_shared_mem(smem_bytes)
+            vec![
+                LaunchSpec::new(
+                    Arc::clone(prefill_fn),
+                    (prefill_grid_x.max(1), 1, u32_of(kv_heads)?),
+                    (WARP_THREADS, PREFILL_WARPS_Q, 1),
+                    vec![
+                        Argument::buffer(b.query),
+                        Argument::Address(k_addr),
+                        Argument::Address(v_addr),
+                        Argument::buffer(b.table),
+                        Argument::buffer(b.output),
+                        Argument::Address(used_ptr),
+                        Argument::U32(u32_of(rows)?),
+                        Argument::I32(i32_of(heads)?),
+                        Argument::I32(i32_of(kv_heads)?),
+                        Argument::I32(window_left),
+                        Argument::F32(sm_scale),
+                    ],
+                )
+                .pinned_to_stream(self.stream)
+                .with_shared_mem(smem_bytes),
+            ]
         };
         let zero_inactive = self.build_zero_inactive_launch(paged, &b, (lanes, heads, dim))?;
         let mut launches = Vec::with_capacity(BF16_MAX_LAUNCHES);
         if used_header == UsedHeader::Emit {
             launches.push(self.build_prepare_used_launch(paged, &b, used_ptr, rows, lanes)?);
         }
-        launches.push(prefill);
+        launches.extend(prefill);
         launches.push(zero_inactive);
         let [keys, values] = b.cache.buffers.owners();
         let keep: Vec<Owner> = [
@@ -924,7 +930,7 @@ impl Support {
         rows: usize,
         used_ptr: u64,
         (window_left, sm_scale): (i32, f32),
-    ) -> Result<Option<LaunchSpec>> {
+    ) -> Result<Option<Vec<LaunchSpec>>> {
         let (heads, kv_heads, dim, lanes, _capacity) = shape;
         let [k_ptr, v_ptr] = b.cache.buffers.addresses();
         let args = hopper::PagedLaunchArgs {
@@ -945,34 +951,46 @@ impl Support {
         self.build_hopper_prefill_spec(variant, dim, args, Fa3Precision::Bf16)
     }
 
+    /// The launches of `variant`, in order, or `None` where the portable prefill stands in.
     fn build_hopper_prefill_spec(
         &self,
         variant: Variant,
         dim: usize,
         args: hopper::PagedLaunchArgs,
         precision: Fa3Precision,
-    ) -> Result<Option<LaunchSpec>> {
+    ) -> Result<Option<Vec<LaunchSpec>>> {
         match (variant, precision) {
             (Variant::FlashInferFa3, _) => self
                 .hopper
                 .fa3
                 .as_ref()
-                .map(|k| k.build_launch(self.stream, precision, dim, args))
+                .map(|k| Ok(vec![k.build_launch(self.stream, precision, dim, args)?]))
                 .transpose(),
             // Never `None`: the caller would record another kernel under this one's name.
-            (Variant::Fa3Wide, Fa3Precision::Bf16) => self
-                .hopper
-                .wide
-                .as_ref()
-                .ok_or_else(|| Error::unsupported("wide FA3 kernels are not loaded"))?
-                .build_launch(self.stream, dim, args)
-                .map(Some),
+            (Variant::Fa3Wide | Variant::Fa3Gathered, Fa3Precision::Bf16) => {
+                let wide = self
+                    .hopper
+                    .wide
+                    .as_ref()
+                    .ok_or_else(|| Error::unsupported("wide FA3 kernels are not loaded"))?;
+                if variant == Variant::Fa3Wide {
+                    return Ok(Some(vec![wide.build_launch(self.stream, dim, args)?]));
+                }
+                let [_, keys, values, _, _] = self.scratch.pointers();
+                let gathered = hopper::GatheredCache {
+                    keys,
+                    values,
+                    capacity: u32::try_from(self.capacity).map_err(device_error)?,
+                };
+                let launches = wide.build_gathered_launches(self.stream, dim, args, gathered)?;
+                Ok(Some(launches.into()))
+            }
             (Variant::CutlassFmha, Fa3Precision::Bf16) => self
                 .hopper
                 .cutlass
                 .as_ref()
                 .filter(|_| variant.supports_geometry(dim))
-                .map(|k| k.build_launch(self.stream, dim, dim, args))
+                .map(|k| Ok(vec![k.build_launch(self.stream, dim, dim, args)?]))
                 .transpose(),
             _ => Ok(None),
         }
@@ -986,7 +1004,7 @@ impl Support {
         rows: usize,
         (window_left, sm_scale): (i32, f32),
         pointers: [u64; catalog::OPERANDS],
-    ) -> Result<Option<LaunchSpec>> {
+    ) -> Result<Option<Vec<LaunchSpec>>> {
         let (heads, kv_heads, dim, lanes, _capacity) = shape;
         let direct = b.cache.buffers.addresses();
         let table = b.table.address();
@@ -1046,7 +1064,7 @@ impl Support {
         let window_left = if window > 0 { window - 1 } else { -1 };
         let sm_scale = 1.0f32 / f32::from(u16::try_from(dim).map_err(device_error)?).sqrt();
         let mut value_scale = None;
-        let (prepare, mut prefill) = match (
+        let (prepare, portable) = match (
             &self.paged_fp8,
             &self.paged_bf16,
             b.cache.buffers,
@@ -1091,16 +1109,9 @@ impl Support {
                 self.record_legacy_contiguous(&b, shape, rows, window_left, sm_scale, pointers)?
             }
         };
-        if let Some(hopper_prefill) = self.maybe_replace_with_hopper(
-            variant,
-            &b,
-            shape,
-            rows,
-            (window_left, sm_scale),
-            pointers,
-        )? {
-            prefill = hopper_prefill;
-        }
+        let prefill = self
+            .maybe_replace_with_hopper(variant, &b, shape, rows, (window_left, sm_scale), pointers)?
+            .unwrap_or_else(|| vec![portable]);
         let finish = self.build_finish_launch(&b, shape, o_ptr, value_scale)?;
         if self.arithmetic == Arithmetic::F16 {
             tracing::debug!(
@@ -1124,8 +1135,8 @@ impl Support {
                 .iter()
                 .filter_map(|pages| pages.buffer().owner().cloned()),
         );
-        LaunchSpec::record_sequence(vec![prepare, prefill, finish], recording, keep)
-            .map_err(device_error)
+        let launches = once(prepare).chain(prefill).chain(once(finish)).collect();
+        LaunchSpec::record_sequence(launches, recording, keep).map_err(device_error)
     }
 }
 

@@ -1,6 +1,6 @@
 use crate::contract::catalog::KV_PAGE_TOKENS;
-use crate::contract::fa3::Fa3Operands;
-use crate::contract::fa3_wide::{FA3_WIDE_HEAD_DIM, Fa3WideKernel};
+use crate::contract::fa3::{Fa3Operands, TensorMapElement};
+use crate::contract::fa3_wide::{CacheRows, FA3_WIDE_HEAD_DIM, Fa3WideKernel, GatherOperands};
 use std::collections::BTreeMap;
 
 const CAPACITY: u32 = 4096;
@@ -113,16 +113,71 @@ fn upstream(windowed: bool) -> BTreeMap<usize, u64> {
 #[test]
 fn parameters_equal_the_words_upstream_builds() {
     for (windowed, window_left) in [(false, -1), (true, 100)] {
-        let built = Fa3WideKernel::new(windowed).parameters(&operands(window_left));
+        let built =
+            Fa3WideKernel::new(windowed, CacheRows::Paged).parameters(&operands(window_left), None);
         assert_eq!(built.len(), 2560);
         assert_eq!(words(&built), upstream(windowed), "windowed={windowed}");
     }
 }
 
+/// The words upstream's host launcher wrote for a contiguous cache differ from the paged ones only
+/// where the cache is described, and hold the two encoded copies.
+#[test]
+fn gathered_parameters_equal_the_words_upstream_builds() {
+    let copies = [[7_u64; 16], [9; 16]];
+    for (windowed, window_left) in [(false, -1), (true, 100)] {
+        let mut expected = upstream(windowed);
+        for paged_only in [120, 144, 184, 408, 416] {
+            expected.remove(&paged_only);
+        }
+        expected.extend([
+            (112, 0x0000_0100_0000_1000),
+            (120, 0x0000_0001_0000_0004),
+            (432, 0x1),
+            (440, 0x0000_0001_0000_0000),
+        ]);
+        expected.extend((0..16).map(|word| (768 + word * 8, 7)));
+        expected.extend((0..16).map(|word| (1024 + word * 8, 9)));
+        let built = Fa3WideKernel::new(windowed, CacheRows::Gathered)
+            .parameters(&operands(window_left), Some(&copies));
+        assert_eq!(words(&built), expected, "windowed={windowed}");
+    }
+}
+
+/// The arguments CUTLASS passed to `cuTensorMapEncodeTiled` for the same cache.
+#[test]
+fn cache_maps_describe_the_copies_upstream_encodes() {
+    for (windowed, tile_keys) in [(false, 80), (true, 64)] {
+        let kernel = Fa3WideKernel::new(windowed, CacheRows::Gathered);
+        let maps = kernel.cache_maps(&operands(-1)).unwrap();
+        assert_eq!(maps.map(|map| map.address), [0x2000_0000, 0x2800_0000]);
+        for map in maps {
+            assert_eq!(map.element, TensorMapElement::Bf16);
+            assert_eq!(map.extents, [256, 4096, 4, 1]);
+            assert_eq!(map.strides[..3], [2, 512, 2_097_152]);
+            assert_eq!(map.tile, [64, tile_keys, 1, 1]);
+        }
+    }
+    let paged = Fa3WideKernel::new(false, CacheRows::Paged);
+    assert_eq!(paged.cache_maps(&operands(-1)), None);
+}
+
+#[test]
+fn a_gathering_grid_never_exceeds_the_device_or_the_pages() {
+    let gather = |capacity| GatherOperands {
+        source_capacity: capacity,
+        capacity,
+        kv_heads: 4,
+    };
+    assert_eq!(gather(65_536).grid(132), 132 * 8);
+    assert_eq!(gather(64).grid(132), 8);
+    assert_eq!(gather(0).grid(132), 1);
+}
+
 /// The cache is stored one KV head after another in whole pages, as every paged prefill reads it.
 #[test]
 fn cache_strides_address_one_head_after_another() {
-    let built = words(&Fa3WideKernel::new(false).parameters(&operands(-1)));
+    let built = words(&Fa3WideKernel::new(false, CacheRows::Paged).parameters(&operands(-1), None));
     let (page_rows, dim) = (KV_PAGE_TOKENS as u64, FA3_WIDE_HEAD_DIM as u64);
     for base in [128, 168] {
         let [row, head, page] = [built[&base], built[&(base + 8)], built[&(base + 16)]];
@@ -135,7 +190,7 @@ fn cache_strides_address_one_head_after_another() {
 
 #[test]
 fn a_persistent_grid_never_exceeds_the_device_or_the_work() {
-    let kernel = Fa3WideKernel::new(false);
+    let kernel = Fa3WideKernel::new(false, CacheRows::Paged);
     let sized = |lanes| Fa3Operands {
         lanes,
         ..operands(-1)
@@ -151,6 +206,6 @@ fn shared_memory_fits_the_device_limit() {
     // Largest dynamic shared memory of one `sm_90` block (227 KiB).
     const LIMIT: u32 = 232_448;
     for windowed in [false, true] {
-        assert!(Fa3WideKernel::new(windowed).shared_memory() <= LIMIT);
+        assert!(Fa3WideKernel::new(windowed, CacheRows::Gathered).shared_memory() <= LIMIT);
     }
 }

@@ -4,6 +4,11 @@ use crate::kernel_source::runtime::bf16;
 use crate::tuning::qualify::Times;
 use crate::tuning::scope::DeviceScope;
 use fixture::{Host, within};
+use std::slice::from_ref;
+
+const WIDE: &Contender = &CONTENDERS[0];
+const GATHERED: &Contender = &CONTENDERS[1];
+const CANDIDATE: Choice = WIDE.choice;
 
 fn shape(window: usize) -> Shape {
     Shape {
@@ -54,19 +59,56 @@ fn entry(speedups: [f32; 3]) -> Entry {
 
 #[test]
 fn the_wide_tile_needs_a_win_on_every_cached_history() {
-    assert!(valid(&entry([1.0, 1.4, 1.5])));
+    assert!(valid(WIDE, &entry([1.0, 1.4, 1.5])));
     // An empty history may cost up to the short-prompt bound, not more.
-    assert!(valid(&entry([0.97, 1.4, 1.5])));
-    assert!(!valid(&entry([0.8, 1.4, 1.5])));
-    assert!(!valid(&entry([1.4, 1.0, 1.5])));
+    assert!(valid(WIDE, &entry([0.97, 1.4, 1.5])));
+    assert!(!valid(WIDE, &entry([0.8, 1.4, 1.5])));
+    assert!(!valid(WIDE, &entry([1.4, 1.0, 1.5])));
     let mut kept = entry([1.4, 1.0, 1.5]);
     kept.selected = DEFAULT;
-    assert!(valid(&kept));
+    assert!(valid(WIDE, &kept));
+}
+
+/// A record names the kernel it measured: neither contender may be served on the other's.
+#[test]
+fn a_contender_is_not_admitted_on_the_record_of_the_other() {
+    let wide = entry([1.4; 3]);
+    assert!(!valid(GATHERED, &wide));
+    let mut gathered = entry([1.4; 3]);
+    gathered.selected = GATHERED.choice;
+    assert!(valid(GATHERED, &gathered));
+    assert!(!valid(WIDE, &gathered));
+}
+
+#[test]
+fn the_contender_that_saves_the_most_time_serves() {
+    let wide = |speedups| entry(speedups);
+    let gathered = |speedups| Entry {
+        selected: GATHERED.choice,
+        ..entry(speedups)
+    };
+    let lost = Entry {
+        selected: DEFAULT,
+        ..entry([9.0; 3])
+    };
+    assert_eq!(fastest(&[]), DEFAULT);
+    assert_eq!(fastest(from_ref(&lost)), DEFAULT);
+    assert_eq!(fastest(&[wide([1.2; 3]), lost]), WIDE.choice);
+    assert_eq!(
+        fastest(&[wide([1.2; 3]), gathered([1.0, 1.3, 1.5])]),
+        GATHERED.choice
+    );
+    assert_eq!(
+        fastest(&[wide([1.2, 1.4, 1.5]), gathered([1.0, 1.3, 1.4])]),
+        WIDE.choice
+    );
 }
 
 #[test]
 fn an_unloadable_wide_kernel_falls_back_to_the_default_checked_with_it() {
-    assert!(stages(CANDIDATE).eq([CANDIDATE, DEFAULT]));
+    for contender in &CONTENDERS {
+        assert!(stages(contender.choice).eq([contender.choice, DEFAULT]));
+    }
     assert!(stages(DEFAULT).eq([DEFAULT]));
     assert!(stages(Choice::Simt).eq([Choice::Simt]));
 }
@@ -100,19 +142,19 @@ fn graphs_between_the_measured_widths_follow_the_next_wider_one() -> Result<()> 
 fn incomplete_or_foreign_evidence_is_measured_again() {
     let mut unverified = entry([1.4; 3]);
     unverified.verified_fixtures = 0;
-    assert!(!valid(&unverified));
+    assert!(!valid(WIDE, &unverified));
     let mut inexact = entry([1.4; 3]);
     inexact.max_f64_error = f64::NAN;
-    assert!(!valid(&inexact));
+    assert!(!valid(WIDE, &inexact));
     let mut one_order = entry([1.4; 3]);
     one_order.reverse.pop();
-    assert!(!valid(&one_order));
+    assert!(!valid(WIDE, &one_order));
     let mut other_kernel = entry([1.4; 3]);
     other_kernel.selected = Choice::Simt;
-    assert!(!valid(&other_kernel));
+    assert!(!valid(WIDE, &other_kernel));
     let mut other_dim = entry([1.4; 3]);
     other_dim.key.shape.dim = 128;
-    assert!(!valid(&other_dim));
+    assert!(!valid(WIDE, &other_dim));
 }
 
 #[test]

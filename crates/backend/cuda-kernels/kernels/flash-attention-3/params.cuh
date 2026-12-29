@@ -3,6 +3,8 @@
 
 #include <stddef.h>
 
+#include <type_traits>
+
 namespace infer_fa3_wide {
 
 constexpr size_t kParamsBytes = 2560;
@@ -39,6 +41,11 @@ constexpr bool matches_host() {
     static_assert(offsetof(Load, page_size_divmod) == 432);
     static_assert(offsetof(Load, blockN_per_page_size_divmod) == 444);
     static_assert(offsetof(Load, qhead_per_khead_divmod) == 456);
+    // Each copy is its 128-byte descriptor and coordinate strides known at compile time.
+    static_assert(offsetof(Load, tma_load_K) == 768);
+    static_assert(offsetof(Load, tma_load_V) == 1024);
+    static_assert(std::is_empty_v<decltype(Load::tma_load_K.aux_params_.g_stride_)>);
+    static_assert(std::is_empty_v<decltype(Load::tma_load_V.aux_params_.g_stride_)>);
     static_assert(offsetof(Load, softmax_scale_log2) == 1800);
     static_assert(offsetof(Load, window_size_left) == 1884);
     static_assert(offsetof(Load, window_size_right) == 1888);
@@ -60,7 +67,9 @@ constexpr bool matches_host() {
     return true;
 }
 
-static_assert(matches_host<Wide<false>, 232448>());
-static_assert(matches_host<Wide<true>, 199680>());
+static_assert(matches_host<Wide<false, false>, 232448>());
+static_assert(matches_host<Wide<true, false>, 199680>());
+static_assert(matches_host<Wide<false, true>, 232448>());
+static_assert(matches_host<Wide<true, true>, 199680>());
 
 }  // namespace infer_fa3_wide

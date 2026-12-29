@@ -550,6 +550,24 @@ pub const ATTENTION_PREFILL_FA3_WIDE: KernelCell = KernelCell::new(
 .loads(FLASH_ATTENTION_3_ARTIFACT)
 .allocates(FA3_STAGING);
 
+/// The wide KV tile over rows gathered into the program's staging first, where hardware tensor
+/// copies load them.
+pub const ATTENTION_PREFILL_FA3_GATHERED: KernelCell = KernelCell::new(
+    CellId::new("attention.prefill.fa3_sm90a_gathered"),
+    CellFamily::ATTENTION,
+    KernelFramework::FlashAttention,
+    "FlashAttnFwdSm90 (FA3 BF16 gathered KV, wide KV tile)",
+    cuda(CudaCellRequirements::specialized(SM90A, CUDA_12_0)),
+)
+.serves(PREFILL, BF16)
+.reads_kv(&[KvCacheEncoding::Bf16])
+.accepts(CellGeometry {
+    head_dims: DimSet::OneOf(&[FA3_WIDE_HEAD_DIM]),
+    ..FA3_BF16_GEOMETRY
+})
+.loads(FLASH_ATTENTION_3_ARTIFACT)
+.allocates(FA3_STAGING);
+
 pub const ATTENTION_PREFILL_CUTLASS_FMHA_SM90A: KernelCell = KernelCell::new(
     CellId::new("attention.prefill.cutlass_fmha_sm90a"),
     CellFamily::ATTENTION,
@@ -899,6 +917,7 @@ pub static CELLS: &[&KernelCell] = &[
     &ATTENTION_PREFILL_FA3_BF16,
     &ATTENTION_PREFILL_FA3_FP8,
     &ATTENTION_PREFILL_FA3_WIDE,
+    &ATTENTION_PREFILL_FA3_GATHERED,
     &ATTENTION_PREFILL_CUTLASS_FMHA_SM90A,
     &ATTENTION_PREFILL_FLASHINFER_BF16,
     &ATTENTION_PREFILL_FLASHINFER_F16,
