@@ -157,6 +157,7 @@ fn resolve_projection_cell(
         narrow,
         vendor,
         block_fp8_lt,
+        block_fp8_tile: prepared.fp8_block_tile_shapes.contains(&shape),
         library_fp4,
         has_experts: model.has_experts(),
     });

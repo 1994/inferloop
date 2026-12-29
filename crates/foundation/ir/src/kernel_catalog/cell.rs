@@ -100,6 +100,8 @@ pub enum KernelFramework {
     FlashInfer,
     /// `FlashAttention` kernels built into a project fatbin.
     FlashAttention,
+    /// `DeepGEMM` kernels built into a project fatbin.
+    DeepGemm,
     /// CUTLASS kernels built into a project fatbin.
     Cutlass,
     /// Project Metal Shading Language kernels compiled at load time.
@@ -116,6 +118,7 @@ impl KernelFramework {
             Self::CublasLt => "cublaslt",
             Self::FlashInfer => "flashinfer",
             Self::FlashAttention => "flash_attention",
+            Self::DeepGemm => "deepgemm",
             Self::Cutlass => "cutlass",
             Self::Msl => "msl",
         }

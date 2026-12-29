@@ -1,4 +1,6 @@
 //! Reproducible paired measurements of the synchronous dense launch path.
+pub use crate::device::vendor_fp8::{BlockComparison, TileTime};
+use crate::device::vendor_fp8::{GEMM_RANK, Support};
 use crate::kernel_source::runtime::Allocation;
 use crate::kernel_source::runtime::Timing;
 use crate::kernel_source::runtime::bf16;
@@ -137,6 +139,23 @@ pub fn dense_baseline(
         clear_l2: true,
         trials,
     })
+}
+
+/// Compares the block-128 FP8 kernels of an `sm_90` card on synthetic BF16-output products.
+///
+/// Each tile kernel is checked against the native kernel, then against `cublasLt` on every shape.
+/// Times are device times of captured graphs.
+/// # Errors
+/// Fails without `cublasLt` block FP8 support, or when a tile kernel is missing or disagrees.
+pub fn block_fp8_products(
+    device: &CudaDevice,
+    shapes: &[[usize; GEMM_RANK]],
+) -> Result<Vec<BlockComparison>> {
+    let mut support = Support::new_with(device, true);
+    shapes
+        .iter()
+        .map(|&extents| support.compare_block(extents))
+        .collect()
 }
 
 fn sample(i: usize, multiplier: usize) -> f32 {

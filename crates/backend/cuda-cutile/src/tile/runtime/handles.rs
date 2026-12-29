@@ -150,6 +150,12 @@ pub const fn flash_attention_3_sm90a_image() -> Option<&'static [u8]> {
     Some(embedded::FLASH_ATTENTION_3_SM90A)
 }
 
+/// Embedded Hopper `sm_90a` fatbin for the `DeepGEMM` block-scaled FP8 product when built with `tile`.
+#[must_use]
+pub const fn deepgemm_sm90a_image() -> Option<&'static [u8]> {
+    Some(embedded::DEEPGEMM_SM90A)
+}
+
 /// Embedded Hopper `sm_90a` fatbin for CUTLASS fused multi-head paged prefill attention when built with `tile`.
 #[must_use]
 pub const fn cutlass_fmha_sm90a_image() -> Option<&'static [u8]> {

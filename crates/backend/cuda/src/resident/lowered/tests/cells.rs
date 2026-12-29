@@ -20,10 +20,10 @@ use infer_cuda_kernels::contract::catalog::{
     ATTENTION_PREFILL_FA3_FP8, ATTENTION_PREFILL_FLASHINFER_BF16,
     ATTENTION_PREFILL_VECTOR_COMBINED, ATTENTION_VERIFY_GROUPED, ATTENTION_VERIFY_POOLED,
     DRAFT_FUSION_BATCHED, PROJECTION_BF16_CUBLAS, PROJECTION_BF16_GEMV, PROJECTION_BF16_NARROW,
-    PROJECTION_BF16_SKINNY, PROJECTION_FP8_BLOCK_CUBLASLT, PROJECTION_FP8_BLOCK_NATIVE,
-    PROJECTION_FP8_GEMV_NATIVE, PROJECTION_GROUPED_INT_GEMV, PROJECTION_GROUPED_INT_ROWS,
-    PROJECTION_NVFP4_GEMV, PROJECTION_NVFP4_MMA, SPARSE_ATTENTION_FLASHINFER_QSA,
-    SPARSE_ATTENTION_PAGED,
+    PROJECTION_BF16_SKINNY, PROJECTION_FP8_BLOCK_CUBLASLT, PROJECTION_FP8_BLOCK_DEEPGEMM,
+    PROJECTION_FP8_BLOCK_NATIVE, PROJECTION_FP8_GEMV_NATIVE, PROJECTION_GROUPED_INT_GEMV,
+    PROJECTION_GROUPED_INT_ROWS, PROJECTION_NVFP4_GEMV, PROJECTION_NVFP4_MMA,
+    SPARSE_ATTENTION_FLASHINFER_QSA, SPARSE_ATTENTION_PAGED,
 };
 use infer_ir::kernel_catalog::{CellSource, CellTarget};
 use infer_ir::{
@@ -344,6 +344,36 @@ fn projection_fixture() -> Result<(DataflowGraph, ModelFacts)> {
         .projections
         .insert(w_logits, dense_fact(FUSION_ROWS, HIDDEN));
     Ok((graph, model))
+}
+
+#[test]
+fn a_tile_kernel_is_reported_only_for_the_shape_it_computes() -> Result<()> {
+    let (graph, model) = projection_fixture()?;
+    let mut prep = default_prepared();
+    prep.fp8_block_tile_shapes
+        .insert([PROMPT_LANES, HIDDEN, HIDDEN]);
+    for (lanes, expected) in [
+        (PROMPT_LANES, PROJECTION_FP8_BLOCK_DEEPGEMM.id()),
+        (WIDE_PROMPT_LANES, PROJECTION_FP8_BLOCK_CUBLASLT.id()),
+    ] {
+        let prompt = LoweredGraph::lower(
+            &graph,
+            &model,
+            &prep,
+            &LoweringMode::Prompt {
+                lanes,
+                include_logits: false,
+                profiled: false,
+                single_row_logits: false,
+                has_external_rows: false,
+                external_rows_len: 0,
+                has_media_features: false,
+                retained: None,
+            },
+        )?;
+        assert_eq!(prompt.cell(3).map(|p| p.cell.id()), Some(expected));
+    }
+    Ok(())
 }
 
 #[test]

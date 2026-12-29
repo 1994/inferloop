@@ -1,6 +1,7 @@
 //! Self-verified cuBLASLt `BLK128x128_32F x VEC128_32F` block-scaled FP8 GEMM support.
 //! Validates F32/BF16 output and `FAST_ACCUM` modes against the native MMA kernel once per device,
-//! then benchmarks working heuristic candidates per shape before graph capture.
+//! then benchmarks working heuristic candidates per shape before graph capture. On Hopper the tile
+//! kernels of [`tile`] compete with them for every BF16 product.
 
 use super::{
     ALIGNMENT, BLK128X128_32F, Context, GEMM_OPERANDS, MAX_WORKSPACE_BYTES, Prepared, SUCCESS,
@@ -12,14 +13,19 @@ use crate::device::paired_timing::measure_streaming;
 use crate::device::{ColdPath, CudaDevice, device_error};
 use crate::kernel_source::runtime::{Allocation, Graph, bf16, f8e4m3fn};
 use infer_core::{Error, ErrorCode, Result};
+use infer_cuda_kernels::contract::fp8_block_tile::TILES;
 use infer_cuda_kernels::contract::{
     Bf16, Buffer, Foreign, ForeignTrace, Fp8, GemmLoop, GemmPlan, Kernels, Owner, Recording,
     WeightRef,
 };
 use infer_cuda_kernels::runtime::capture_trace;
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
+use tile::TileKernel;
+
+mod tile;
 
 const BLOCK_K: usize = 128;
 const SCALE_K_ALIGN: usize = 4;
@@ -27,9 +33,8 @@ const MN_ALIGN: usize = 4;
 const SCALE_ALIGNMENT: u64 = 16;
 const TILE_PLACEHOLDER: [usize; 2] = [32, 64];
 
-const VERIFY_M: usize = 128;
-const VERIFY_N: usize = 256;
-const VERIFY_K: usize = 256;
+/// `[m, n, k]` of the product every `cublasLt` mode is checked on.
+const VERIFY_EXTENTS: [usize; GEMM_OPERANDS] = [128, 256, 256];
 /// Relative tolerance for F32-output block FP8 against native MMA (`~14`-bit Hopper accumulation).
 const VERIFY_RELATIVE_TOLERANCE_F32: f32 = 1.0 / 256.0;
 /// Relative tolerance for BF16-output block FP8 (adds BF16 output rounding).
@@ -270,10 +275,38 @@ impl BlockGemm<'_> {
 
 type PreparedKey = (Shape, i32);
 
+/// One synthetic BF16 block-FP8 product timed on `cublasLt` and on each tile kernel.
+#[derive(Clone, Debug, Serialize)]
+pub struct BlockComparison {
+    /// `[m, n, k]`.
+    pub extents: [usize; GEMM_OPERANDS],
+    /// Median time of the fastest `cublasLt` algorithm.
+    pub library_ms: f32,
+    pub tiles: Vec<TileTime>,
+}
+
+/// The median time of one tile kernel, paired with the `cublasLt` product.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct TileTime {
+    /// Input rows and output columns of the tile.
+    pub tile: [u32; 2],
+    pub ms: f32,
+    pub speedup: f32,
+}
+
+/// What computes one prepared product.
+#[derive(Clone)]
+enum Engine {
+    Library(Arc<Prepared>),
+    Tile(Arc<TileKernel>),
+}
+
 pub(super) struct State {
     ordinal: usize,
     verified: Option<VerifiedBlockModes>,
-    prepared: BTreeMap<PreparedKey, Arc<Prepared>>,
+    /// Checked tile kernels, loaded with the first shape one could compute.
+    tiles: Option<Vec<Arc<TileKernel>>>,
+    prepared: BTreeMap<PreparedKey, Engine>,
     rejected: BTreeSet<PreparedKey>,
 }
 
@@ -282,6 +315,7 @@ impl State {
         Self {
             ordinal,
             verified: None,
+            tiles: None,
             prepared: BTreeMap::new(),
             rejected: BTreeSet::new(),
         }
@@ -365,14 +399,113 @@ impl State {
         if self.rejected.contains(&key) {
             return Ok(false);
         }
-        let chosen = select_best_candidate(context, device, scratch, gemm, shape, modes)?;
-        if let Some(prepared) = chosen {
-            self.prepared.insert(key, prepared);
+        let tiles = if gemm.output.is_bf16() {
+            self.tiles(device, kernels)
+        } else {
+            &[]
+        };
+        let chosen = select_best_candidate(context, device, scratch, gemm, shape, modes, tiles)?;
+        if let Some(engine) = chosen {
+            self.prepared.insert(key, engine);
             Ok(true)
         } else {
             self.rejected.insert(key);
             Ok(false)
         }
+    }
+
+    /// The checked tile kernels; a device where they do not load runs `cublasLt` alone.
+    fn tiles(&mut self, device: &CudaDevice, kernels: &Kernels) -> &[Arc<TileKernel>] {
+        self.tiles.get_or_insert_with(|| {
+            tile::load(device, kernels).unwrap_or_else(|reason| {
+                tracing::warn!(
+                    target: "infer::cuda",
+                    %reason,
+                    "block FP8 tile kernels are unavailable; using cuBLASLt"
+                );
+                Vec::new()
+            })
+        })
+    }
+
+    /// Time every tile kernel against the best `cublasLt` algorithm on one synthetic BF16 product,
+    /// and check that both compute the same values.
+    ///
+    /// # Errors
+    /// Fails without a working `cublasLt` product, or when a tile kernel is missing or disagrees.
+    pub(super) fn compare(
+        &mut self,
+        context: Option<&Arc<Context>>,
+        device: &CudaDevice,
+        kernels: &Arc<Kernels>,
+        scratch: &mut Option<(Allocation<u8>, usize)>,
+        extents: [usize; GEMM_OPERANDS],
+    ) -> Result<BlockComparison> {
+        let modes = self.verify_support(context, device, kernels, scratch);
+        let context = context.ok_or_else(|| Error::unsupported("cuBLASLt is unavailable"))?;
+        let [m, n, k] = extents;
+        let fixture = VerifyFixture::upload(device, extents)?;
+        let output = device.runtime().zeros::<bf16>(m * n)?;
+        let gemm = fixture.gemm(BlockOutput::Bf16(output.operand()));
+        let shape = gemm.shape()?;
+        let Some(Engine::Library(prepared)) =
+            select_best_candidate(context, device, scratch, gemm, shape, modes, &[])?
+        else {
+            return Err(Error::unsupported(format!(
+                "cuBLASLt has no BF16 block FP8 product of {m}x{n}x{k}"
+            )));
+        };
+        let library = capture_block_candidate_graph(context, device, scratch, gemm, &prepared)?
+            .ok_or_else(|| error("cuBLASLt declined its own algorithm"))?;
+        let read = |graph: &Graph| -> Result<Vec<f32>> {
+            device.tile().sync(graph.launch())?;
+            let values = device.runtime().read(&output)?;
+            Ok(values.into_iter().map(bf16::to_f32).collect())
+        };
+        let expected = read(&library)?;
+        let mut comparison = BlockComparison {
+            extents,
+            library_ms: f32::NAN,
+            tiles: Vec::with_capacity(TILES.len()),
+        };
+        let tiles = self.tiles(device, kernels);
+        if tiles.len() != TILES.len() {
+            return Err(Error::invariant(format!(
+                "{} of {} block FP8 tile kernels passed their check",
+                tiles.len(),
+                TILES.len()
+            )));
+        }
+        for kernel in tiles {
+            let Some(graph) = kernel.capture(device, gemm)? else {
+                continue;
+            };
+            let outcome =
+                check_probe_numerics(&read(&graph)?, &expected, VERIFY_RELATIVE_TOLERANCE_BF16);
+            if !outcome.is_supported() {
+                return Err(Error::invariant(format!(
+                    "block FP8 tile {:?} on {m}x{n}x{k}: {}",
+                    kernel.extents(),
+                    outcome.summary()
+                )));
+            }
+            let paired = measure_streaming(device, &library, &graph)?;
+            comparison.library_ms = paired.baseline_median_ms;
+            comparison.tiles.push(TileTime {
+                tile: kernel.extents(),
+                ms: paired.candidate_median_ms,
+                speedup: paired.speedup,
+            });
+        }
+        Ok(comparison)
+    }
+
+    /// Whether a tile kernel computes the BF16 product of this shape.
+    pub(super) fn uses_tile(&self, [m, n, k]: [usize; GEMM_OPERANDS]) -> bool {
+        matches!(
+            self.prepared.get(&(Shape { m, n, k }, TYPE_BF16)),
+            Some(Engine::Tile(_))
+        )
     }
 
     pub(super) fn can_record_shape(
@@ -392,8 +525,11 @@ impl State {
             return false;
         }
         let dtype = if bf16_output { TYPE_BF16 } else { TYPE_F32 };
-        let Some(prepared) = self.prepared.get(&(Shape { m, n, k }, dtype)) else {
+        let Some(engine) = self.prepared.get(&(Shape { m, n, k }, dtype)) else {
             return false;
+        };
+        let Engine::Library(prepared) = engine else {
+            return true;
         };
         match (prepared.workspace, scratch) {
             (0, _) => true,
@@ -434,12 +570,16 @@ impl State {
             return Ok(false);
         }
         let shape = gemm.shape()?;
-        let Some(prepared) = self.prepared.get(&(shape, gemm.output.cu_dtype())) else {
+        let Some(engine) = self.prepared.get(&(shape, gemm.output.cu_dtype())) else {
             return Ok(false);
         };
         for pointer in gemm.pointers().into_iter().chain(gemm.scale_pointers()) {
             same_context(context, pointer)?;
         }
+        let prepared = match engine {
+            Engine::Library(prepared) => prepared,
+            Engine::Tile(kernel) => return kernel.record(recording, gemm),
+        };
         let workspace = match (prepared.workspace, scratch) {
             (0, _) => (0, 0),
             (bytes, Some((allocation, len))) if *len >= bytes => {
@@ -604,7 +744,8 @@ fn select_best_candidate(
     gemm: BlockGemm<'_>,
     shape: Shape,
     modes: VerifiedBlockModes,
-) -> Result<Option<Arc<Prepared>>> {
+    tiles: &[Arc<TileKernel>],
+) -> Result<Option<Engine>> {
     device
         .reclaim_barrier(ColdPath::tuning())
         .map_err(|e| error(e.to_string()))?;
@@ -644,7 +785,48 @@ fn select_best_candidate(
             "block FP8 cuBLASLt candidate replaced heuristic default"
         );
     }
-    Ok(best.map(|(prepared, _, _)| prepared))
+    let Some((prepared, speedup, _)) = best else {
+        return Ok(None);
+    };
+    let tile = baseline_graph
+        .map(|baseline| fastest_tile(device, gemm, tiles, &baseline, speedup))
+        .transpose()?
+        .flatten();
+    Ok(Some(tile.map_or(Engine::Library(prepared), Engine::Tile)))
+}
+
+/// The tile kernel that beats the chosen `cublasLt` algorithm by the margin a replacement needs;
+/// `library_speedup` is that algorithm's speed against `baseline`.
+fn fastest_tile(
+    device: &CudaDevice,
+    gemm: BlockGemm<'_>,
+    tiles: &[Arc<TileKernel>],
+    baseline: &Graph,
+    library_speedup: f32,
+) -> Result<Option<Arc<TileKernel>>> {
+    let mut best: Option<(&Arc<TileKernel>, f32)> = None;
+    for kernel in tiles {
+        let Some(graph) = kernel.capture(device, gemm)? else {
+            continue;
+        };
+        let speedup = measure_streaming(device, baseline, &graph)?.speedup;
+        let bar = best.map_or(library_speedup * MIN_BLOCK_FP8_SPEEDUP, |(_, best)| best);
+        if speedup > bar {
+            best = Some((kernel, speedup));
+        }
+    }
+    let [m, n, k] = gemm.extents;
+    tracing::info!(
+        target: "infer::tuning",
+        m,
+        n,
+        k,
+        tile = ?best.map(|(kernel, _)| kernel.extents()),
+        tile_speedup = best.map(|(_, speedup)| speedup),
+        library_speedup,
+        "chose the block FP8 product kernel"
+    );
+    Ok(best.map(|(kernel, _)| Arc::clone(kernel)))
 }
 
 struct GemmFp8Block {
@@ -689,39 +871,72 @@ impl Foreign for GemmFp8Block {
     }
 }
 
-fn run_native_verify_ref(
-    device: &CudaDevice,
-    kernels: &Kernels,
-    (d_x, d_xs_rm): (&Allocation<f8e4m3fn>, &Allocation<f32>),
-    (d_w, d_ws): (&Allocation<f8e4m3fn>, &Allocation<f32>),
-    blocks_padded: usize,
-) -> Result<Vec<f32>> {
-    let d_out_ref = device.runtime().zeros::<f32>(VERIFY_M * VERIFY_N)?;
-    let ref_graph = capture_trace::suspend(|| {
-        device.tile().capture(|scope| {
-            let plan = GemmPlan {
-                main_loop: GemmLoop::Plain,
-                rows: VERIFY_M,
-                outputs: VERIFY_N,
-                columns: VERIFY_K,
-                tile: TILE_PLACEHOLDER,
-            };
-            kernels.projection.gemm_fp8_mma(
-                scope,
-                &plan,
-                d_out_ref.buffer(),
-                (d_x.operand(), d_xs_rm.buffer()),
-                WeightRef::Fp8Block128 {
-                    weight: d_w.operand(),
-                    scales: d_ws.buffer(),
-                    scale_stride: blocks_padded,
-                },
-                Some(BLOCK_K),
-            )
+/// Operands of one deterministic product whose exact result the native kernel supplies.
+struct VerifyFixture {
+    extents: [usize; GEMM_OPERANDS],
+    input: Allocation<f8e4m3fn>,
+    /// Row-major activation scales, as the native kernel reads them.
+    input_scales_by_row: Allocation<f32>,
+    /// The same scales one column block after another, as [`BlockGemm`] takes them.
+    input_scales: Allocation<f32>,
+    weight: Allocation<f8e4m3fn>,
+    weight_scales: Allocation<f32>,
+}
+
+impl VerifyFixture {
+    fn upload(device: &CudaDevice, extents: [usize; GEMM_OPERANDS]) -> Result<Self> {
+        let host = build_verify_fixtures(extents)?;
+        let runtime = device.runtime();
+        Ok(Self {
+            extents,
+            input: runtime.upload(host.input)?,
+            input_scales_by_row: runtime.upload(host.input_scales_by_row)?,
+            input_scales: runtime.upload(host.input_scales)?,
+            weight: runtime.upload(host.weight)?,
+            weight_scales: runtime.upload(host.weight_scales)?,
         })
-    })?;
-    device.tile().sync(ref_graph.launch())?;
-    device.runtime().read(&d_out_ref)
+    }
+
+    fn gemm<'a>(&'a self, output: BlockOutput<'a>) -> BlockGemm<'a> {
+        BlockGemm {
+            input: self.input.operand(),
+            input_scales: self.input_scales.buffer(),
+            weight: self.weight.operand(),
+            weight_scales: self.weight_scales.buffer(),
+            output,
+            extents: self.extents,
+        }
+    }
+
+    fn native_product(&self, device: &CudaDevice, kernels: &Kernels) -> Result<Vec<f32>> {
+        let [rows, outputs, columns] = self.extents;
+        let product = device.runtime().zeros::<f32>(rows * outputs)?;
+        let graph = capture_trace::suspend(|| {
+            device.tile().capture(|scope| {
+                let plan = GemmPlan {
+                    main_loop: GemmLoop::Plain,
+                    rows,
+                    outputs,
+                    columns,
+                    tile: TILE_PLACEHOLDER,
+                };
+                kernels.projection.gemm_fp8_mma(
+                    scope,
+                    &plan,
+                    product.buffer(),
+                    (self.input.operand(), self.input_scales_by_row.buffer()),
+                    WeightRef::Fp8Block128 {
+                        weight: self.weight.operand(),
+                        scales: self.weight_scales.buffer(),
+                        scale_stride: (columns / BLOCK_K).next_multiple_of(SCALE_K_ALIGN),
+                    },
+                    Some(BLOCK_K),
+                )
+            })
+        })?;
+        device.tile().sync(graph.launch())?;
+        device.runtime().read(&product)
+    }
 }
 
 #[expect(
@@ -771,42 +986,16 @@ fn verify_block_fp8_on_device(
     kernels: &Arc<Kernels>,
     scratch: &mut Option<(Allocation<u8>, usize)>,
 ) -> Result<VerifiedBlockModes> {
-    let blocks = VERIFY_K / BLOCK_K;
-    let blocks_padded = blocks.next_multiple_of(SCALE_K_ALIGN);
-    let row_blocks = VERIFY_N.div_ceil(BLOCK_K);
-    let shape = Shape {
-        m: VERIFY_M,
-        n: VERIFY_N,
-        k: VERIFY_K,
-    };
-    let (x_codes, w_codes, x_scales_rm, x_scales_t, w_scales_compact) =
-        build_verify_fixtures(blocks, blocks_padded, row_blocks)?;
-    let runtime = device.runtime();
-    let d_x = runtime.upload(x_codes)?;
-    let d_w = runtime.upload(w_codes)?;
-    let d_xs_rm = runtime.upload(x_scales_rm)?;
-    let d_xs_t = runtime.upload(x_scales_t)?;
-    let d_ws = runtime.upload(w_scales_compact)?;
-    let d_out_f32 = runtime.zeros::<f32>(VERIFY_M * VERIFY_N)?;
-    let d_out_bf16 = runtime.zeros::<bf16>(VERIFY_M * VERIFY_N)?;
-    let got_ref = run_native_verify_ref(
-        device,
-        kernels,
-        (&d_x, &d_xs_rm),
-        (&d_w, &d_ws),
-        blocks_padded,
-    )?;
-    let scale_ptrs = [d_ws.buffer().address(), d_xs_t.buffer().address()];
-    let f32_ptrs = [
-        d_x.operand().address(),
-        d_w.operand().address(),
-        d_out_f32.buffer().address(),
-    ];
-    let bf16_ptrs = [
-        d_x.operand().address(),
-        d_w.operand().address(),
-        d_out_bf16.buffer().address(),
-    ];
+    let [m, n, k] = VERIFY_EXTENTS;
+    let shape = Shape { m, n, k };
+    let fixture = VerifyFixture::upload(device, VERIFY_EXTENTS)?;
+    let d_out_f32 = device.runtime().zeros::<f32>(m * n)?;
+    let d_out_bf16 = device.runtime().zeros::<bf16>(m * n)?;
+    let got_ref = fixture.native_product(device, kernels)?;
+    let f32_gemm = fixture.gemm(BlockOutput::F32(d_out_f32.buffer()));
+    let bf16_gemm = fixture.gemm(BlockOutput::Bf16(d_out_bf16.operand()));
+    let scale_ptrs = f32_gemm.scale_pointers();
+    let (f32_ptrs, bf16_ptrs) = (f32_gemm.pointers(), bf16_gemm.pointers());
     let read_f32 = || device.runtime().read(&d_out_f32);
     let read_bf16 = || {
         device
@@ -956,15 +1145,19 @@ pub(super) fn check_probe_numerics(got: &[f32], expected: &[f32], rel_tol: f32) 
     ProbeOutcome::Supported
 }
 
-#[expect(
-    clippy::type_complexity,
-    reason = "Deterministic self-verification builds five distinct host fixture buffers in one pass"
-)]
-fn build_verify_fixtures(
-    blocks: usize,
-    blocks_padded: usize,
-    row_blocks: usize,
-) -> Result<(Vec<f8e4m3fn>, Vec<f8e4m3fn>, Vec<f32>, Vec<f32>, Vec<f32>)> {
+/// Host values of a [`VerifyFixture`].
+struct HostFixture {
+    input: Vec<f8e4m3fn>,
+    input_scales_by_row: Vec<f32>,
+    input_scales: Vec<f32>,
+    weight: Vec<f8e4m3fn>,
+    weight_scales: Vec<f32>,
+}
+
+fn build_verify_fixtures([rows, outputs, columns]: [usize; GEMM_OPERANDS]) -> Result<HostFixture> {
+    let blocks = columns / BLOCK_K;
+    let blocks_padded = blocks.next_multiple_of(SCALE_K_ALIGN);
+    let row_blocks = outputs.div_ceil(BLOCK_K);
     let code_for = |idx: usize| -> Result<f8e4m3fn> {
         let sign = if idx.is_multiple_of(2) {
             0
@@ -974,32 +1167,37 @@ fn build_verify_fixtures(
         let mantissa = u8::try_from(idx % FP8_CODE_SPAN).map_err(|e| error(e.to_string()))?;
         Ok(f8e4m3fn(FP8_BASE_CODE.wrapping_add(mantissa) | sign))
     };
-    let x_codes: Vec<f8e4m3fn> = (0..VERIFY_M * VERIFY_K)
+    let scale = |index: usize, modulus: usize, step: f32| -> Result<f32> {
+        let steps = u16::try_from(index % modulus).map_err(|e| error(e.to_string()))?;
+        Ok(step.mul_add(f32::from(steps), SCALE_BASE))
+    };
+    let input = (0..rows * columns)
         .map(|i| code_for(i.wrapping_mul(X_CODE_MUL)))
         .collect::<Result<_>>()?;
-    let w_codes: Vec<f8e4m3fn> = (0..VERIFY_N * VERIFY_K)
+    let weight = (0..outputs * columns)
         .map(|i| code_for(i.wrapping_mul(W_CODE_MUL)))
         .collect::<Result<_>>()?;
-    let mut x_scales_rm = vec![0.0_f32; VERIFY_M * blocks];
-    let mut x_scales_t = vec![0.0_f32; blocks * VERIFY_M];
-    for m in 0..VERIFY_M {
+    let mut input_scales_by_row = vec![0.0_f32; rows * blocks];
+    let mut input_scales = vec![0.0_f32; blocks * rows];
+    for m in 0..rows {
         for b in 0..blocks {
-            let step = f32::from(
-                u16::try_from((m * blocks + b) % SCALE_MOD_X).map_err(|e| error(e.to_string()))?,
-            );
-            let val = SCALE_STEP_X.mul_add(step, SCALE_BASE);
-            x_scales_rm[m * blocks + b] = val;
-            x_scales_t[b * VERIFY_M + m] = val;
+            let value = scale(m * blocks + b, SCALE_MOD_X, SCALE_STEP_X)?;
+            input_scales_by_row[m * blocks + b] = value;
+            input_scales[b * rows + m] = value;
         }
     }
-    let mut w_scales_compact = vec![0.0_f32; row_blocks * blocks_padded];
+    let mut weight_scales = vec![0.0_f32; row_blocks * blocks_padded];
     for rb in 0..row_blocks {
         for b in 0..blocks {
-            let step = f32::from(
-                u16::try_from((rb * blocks + b) % SCALE_MOD_W).map_err(|e| error(e.to_string()))?,
-            );
-            w_scales_compact[rb * blocks_padded + b] = SCALE_STEP_W.mul_add(step, SCALE_BASE);
+            weight_scales[rb * blocks_padded + b] =
+                scale(rb * blocks + b, SCALE_MOD_W, SCALE_STEP_W)?;
         }
     }
-    Ok((x_codes, w_codes, x_scales_rm, x_scales_t, w_scales_compact))
+    Ok(HostFixture {
+        input,
+        input_scales_by_row,
+        input_scales,
+        weight,
+        weight_scales,
+    })
 }

@@ -482,6 +482,8 @@ pub(in crate::resident) struct PreparedFacts {
     pub expert_scratch_elements: usize,
     pub vendor_fp8_block_shapes: BTreeSet<ProjectionShape>,
     pub vendor_fp8_block_bf16_shapes: BTreeSet<ProjectionShape>,
+    /// The BF16 block shapes a Hopper tile kernel computes.
+    pub fp8_block_tile_shapes: BTreeSet<ProjectionShape>,
     pub library_fp4_mlp_shapes: BTreeSet<[usize; LIBRARY_MLP_RANK]>,
     pub pool_vendor_enabled: bool,
     pub delegated_vendor_enabled: bool,
@@ -512,6 +514,7 @@ impl PreparedFacts {
     ) -> Self {
         let mut vendor_fp8_block_shapes = BTreeSet::new();
         let mut vendor_fp8_block_bf16_shapes = BTreeSet::new();
+        let mut fp8_block_tile_shapes = BTreeSet::new();
         for fact in model.projections.values() {
             if fact.format == Format::Fp8Block && fact.has_compact_fp8_scale {
                 let shape = [lanes, fact.shape[0], fact.shape[1]];
@@ -520,6 +523,9 @@ impl PreparedFacts {
                 }
                 if nvfp4.uses_vendor_fp8_block_bf16_shape(true, shape) {
                     vendor_fp8_block_bf16_shapes.insert(shape);
+                }
+                if nvfp4.uses_fp8_block_tile(shape) {
+                    fp8_block_tile_shapes.insert(shape);
                 }
             }
         }
@@ -532,6 +538,7 @@ impl PreparedFacts {
             expert_scratch_elements: nvfp4.expert_scratch_elements(),
             vendor_fp8_block_shapes,
             vendor_fp8_block_bf16_shapes,
+            fp8_block_tile_shapes,
             library_fp4_mlp_shapes,
             attention_prepared,
             #[cfg(test)]

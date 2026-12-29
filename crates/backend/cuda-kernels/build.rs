@@ -23,9 +23,13 @@ const KERNELS_DIR: &str = "kernels";
 const INCLUDE_DIR: &str = "../kernel-api/include";
 const THIRD_PARTY_DIR: &str = "third_party";
 /// Vendored header libraries and one header each that proves its snapshot is present.
-const VENDORED: [(&str, &str); 3] = [
+const VENDORED: [(&str, &str); 4] = [
     ("flash-attention-3", "hopper/flash_fwd_kernel_sm90.h"),
     ("flashinfer", "include/flashinfer/attention/prefill.cuh"),
+    (
+        "deepgemm",
+        "deep_gemm/include/deep_gemm/impls/sm90_fp8_gemm_1d2d.cuh",
+    ),
     (
         "cutlass",
         "examples/41_fused_multi_head_attention/kernel_forward.h",

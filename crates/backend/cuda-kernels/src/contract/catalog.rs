@@ -27,6 +27,7 @@ pub const FLASHINFER_PREFILL_ARTIFACT: &str = "flashinfer-prefill";
 pub const FLASHINFER_FA3_ARTIFACT: &str = "flashinfer-fa3-sm90a";
 /// Name of the Hopper `sm_90a` build artifact holding the wide-tile FA3 prefill kernels.
 pub const FLASH_ATTENTION_3_ARTIFACT: &str = "flash-attention-3-sm90a";
+pub const DEEPGEMM_ARTIFACT: &str = "deepgemm-sm90a";
 /// Name of the Hopper `sm_90a` build artifact holding the CUTLASS WGMMA FMHA kernels.
 pub const CUTLASS_FMHA_SM90A_ARTIFACT: &str = "cutlass-fmha-sm90a";
 /// Head dimensions instantiated by the Hopper `sm_90a` FA3 BF16 prefill kernels.
@@ -369,6 +370,21 @@ pub const PROJECTION_FP8_BLOCK_CUBLASLT: KernelCell = KernelCell::new(
     columns: DimSet::MultipleOf(FP8_BLOCK_GEMV_ALIGN),
     ..CellGeometry::ANY
 });
+
+/// The Hopper tile kernels that replace `cublasLt` for the block-128 FP8 shapes they run faster.
+pub const PROJECTION_FP8_BLOCK_DEEPGEMM: KernelCell = KernelCell::new(
+    CellId::new("projection.fp8_block.deepgemm_sm90a"),
+    CellFamily::PROJECTION,
+    KernelFramework::DeepGemm,
+    "sm90_fp8_gemm_1d2d",
+    cuda(CudaCellRequirements::specialized(SM90A, CUDA_12_4).calls(VendorLib::CublasLt)),
+)
+.serves(PREFILL_OR_DECODE, FP8_BLOCK)
+.accepts(CellGeometry {
+    columns: DimSet::MultipleOf(FP8_BLOCK_GEMV_ALIGN),
+    ..CellGeometry::ANY
+})
+.loads(DEEPGEMM_ARTIFACT);
 
 pub const PROJECTION_FP8_CHANNEL_CUBLASLT: KernelCell = KernelCell::new(
     CellId::new("projection.fp8_channel.cublaslt"),
@@ -906,6 +922,7 @@ pub static CELLS: &[&KernelCell] = &[
     &PROJECTION_FP8_BLOCK_NATIVE,
     &PROJECTION_FP8_BLOCK_WMMA,
     &PROJECTION_FP8_BLOCK_CUBLASLT,
+    &PROJECTION_FP8_BLOCK_DEEPGEMM,
     &PROJECTION_FP8_CHANNEL_CUBLASLT,
     &PROJECTION_FP8_CHANNEL_MMA,
     &PROJECTION_NVFP4_GEMV,
