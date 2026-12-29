@@ -80,18 +80,19 @@ fn graphs_between_the_measured_widths_follow_the_next_wider_one() -> Result<()> 
         key
     };
     let memo = FamilyMemo::new("test memo poisoned");
-    memo.insert(at(256), DEFAULT)?;
-    assert_eq!(wider(&memo, &at(3072))?, None);
     memo.insert(at(4096), CANDIDATE)?;
-    assert_eq!(wider(&memo, &at(3072))?, Some(CANDIDATE));
-    assert_eq!(wider(&memo, &at(128))?, Some(DEFAULT));
-    assert_eq!(wider(&memo, &at(4096))?, None);
+    // The narrowest graph, its own search unfinished, takes nothing from the wide one.
+    assert_eq!(between(&memo, &at(256))?, None);
+    memo.insert(at(256), DEFAULT)?;
+    assert_eq!(between(&memo, &at(3072))?, Some(CANDIDATE));
+    assert_eq!(between(&memo, &at(128))?, None);
+    assert_eq!(between(&memo, &at(4096))?, None);
     let mut windowed = at(3072);
     windowed.shape.window = 1024;
-    assert_eq!(wider(&memo, &windowed)?, None);
+    assert_eq!(between(&memo, &windowed)?, None);
     let mut rebuilt = at(3072);
     rebuilt.kernels = "c".repeat(64);
-    assert_eq!(wider(&memo, &rebuilt)?, None);
+    assert_eq!(between(&memo, &rebuilt)?, None);
     Ok(())
 }
 

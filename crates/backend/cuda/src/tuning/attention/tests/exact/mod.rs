@@ -60,7 +60,7 @@ fn entry() -> Entry {
     }
 }
 #[test]
-fn cache_rejects_missing_bit_proof_history_and_reverse_confirmation() {
+fn cache_rejects_missing_reference_proof_history_and_reverse_confirmation() {
     let good = entry();
     assert!(valid(&good));
     for index in 0..10 {

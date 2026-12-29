@@ -10,7 +10,7 @@ fn omitted_cli_options_require_the_complete_fast_capability_gate() {
         resolve(cli.num_speculative_tokens, cli.cuda_attention_profile, true),
         (SpeculativeTokens::Auto, CudaAttentionProfile::Bf16),
     );
-    // A missing head, unsupported geometry/device or non-FP8 KV cannot change prior loadability.
+    // A geometry or device without the fast kernel keeps the canonical one.
     assert_eq!(
         resolve(
             cli.num_speculative_tokens,

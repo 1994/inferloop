@@ -42,14 +42,10 @@ pub(super) fn next_conservative_selection(
     auto: AutoProfileState,
 ) -> Option<(Selection, &'static str)> {
     if auto.mtp_active {
-        let preserved_attention = selection.attention_profile.or_else(|| {
-            auto.bf16_attention
-                .then_some(super::CudaAttentionProfile::Bf16)
-        });
+        // The attention profile stays automatic, so the next shortage can still lower it.
         return Some((
             Selection {
                 num_speculative_tokens: Some(super::SpeculativeTokens::Depth(0)),
-                attention_profile: preserved_attention,
                 ..selection.clone()
             },
             "automatic execution profile with MTP did not fit; retrying without MTP while preserving fast BF16 attention",
@@ -58,9 +54,6 @@ pub(super) fn next_conservative_selection(
     if auto.bf16_attention {
         return Some((
             Selection {
-                num_speculative_tokens: selection
-                    .num_speculative_tokens
-                    .or(Some(super::SpeculativeTokens::Depth(0))),
                 attention_profile: Some(super::CudaAttentionProfile::Canonical),
                 ..selection.clone()
             },

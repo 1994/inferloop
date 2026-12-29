@@ -302,8 +302,8 @@ impl DenseAttention {
 
 impl AttentionProfile {
     /// Whether every target attention node has an available BF16 prefill implementation.
-    /// This is an allocation-free geometry/artifact check; the CLI separately requires a
-    /// native FP4 package, declared FP8 KV and a complete supported optional head.
+    /// This is an allocation-free geometry/artifact check, and the CLI's only condition for
+    /// defaulting to the BF16 profile.
     /// A zero width denotes the loader's automatic, lane-aligned prompt geometry.
     #[must_use]
     pub fn supports_bf16_prefill(architecture: &str, graph: &DataflowGraph, width: usize) -> bool {
