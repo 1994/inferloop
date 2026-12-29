@@ -21,21 +21,34 @@ fn omitted_cli_options_require_the_complete_fast_capability_gate() {
     );
 }
 
+/// Turning speculation off once also turned the prefill to the scalar kernel, 17 times slower.
 #[test]
-fn explicit_cli_execution_overrides_preserve_the_other_conservative_option() {
+fn an_explicit_depth_keeps_the_fast_attention_profile() {
+    for (value, depth) in [
+        ("0", SpeculativeTokens::Depth(0)),
+        ("2", SpeculativeTokens::Depth(2)),
+        ("auto", SpeculativeTokens::Auto),
+    ] {
+        let cli = parse(&["--num-speculative-tokens", value]);
+        for (supported, profile) in [
+            (true, CudaAttentionProfile::Bf16),
+            (false, CudaAttentionProfile::Canonical),
+        ] {
+            assert_eq!(
+                resolve(
+                    cli.num_speculative_tokens,
+                    cli.cuda_attention_profile,
+                    supported
+                ),
+                (depth, profile),
+            );
+        }
+    }
+}
+
+#[test]
+fn an_explicit_profile_is_kept_and_leaves_speculation_to_the_caller() {
     for (args, expected) in [
-        (
-            vec!["--num-speculative-tokens", "0"],
-            (SpeculativeTokens::Depth(0), CudaAttentionProfile::Canonical),
-        ),
-        (
-            vec!["--num-speculative-tokens", "2"],
-            (SpeculativeTokens::Depth(2), CudaAttentionProfile::Canonical),
-        ),
-        (
-            vec!["--num-speculative-tokens", "auto"],
-            (SpeculativeTokens::Auto, CudaAttentionProfile::Canonical),
-        ),
         (
             vec!["--cuda-attention-profile", "canonical"],
             (SpeculativeTokens::Depth(0), CudaAttentionProfile::Canonical),
@@ -53,22 +66,25 @@ fn explicit_cli_execution_overrides_preserve_the_other_conservative_option() {
                 "--num-speculative-tokens",
                 "2",
                 "--cuda-attention-profile",
-                "bf16",
+                "canonical",
             ],
-            (SpeculativeTokens::Depth(2), CudaAttentionProfile::Bf16),
+            (SpeculativeTokens::Depth(2), CudaAttentionProfile::Canonical),
         ),
     ] {
-        let cli =
-            Cli::try_parse_from(["infer", "/models/example"].into_iter().chain(args)).unwrap();
-        for eligible in [false, true] {
+        let cli = parse(&args);
+        for supported in [false, true] {
             assert_eq!(
                 resolve(
                     cli.num_speculative_tokens,
                     cli.cuda_attention_profile,
-                    eligible
+                    supported
                 ),
                 expected
             );
         }
     }
+}
+
+fn parse(args: &[&str]) -> Cli {
+    Cli::try_parse_from(["infer", "/models/example"].iter().chain(args)).unwrap()
 }

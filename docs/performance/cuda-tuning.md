@@ -55,7 +55,7 @@ GEMM 新搜索在每次模型加载共享约 30 秒软预算，attention、recur
 
 ## 28.5 自动执行 profile
 
-不传 `--num-speculative-tokens` 与 `--cuda-attention-profile` 时，package 与设备都支持则自动选 MTP 深度 2 与目标 attention `bf16`；加载时容量不足，会以 canonical attention、无 MTP 重新加载一次并在日志中给出原因。显式数值走 loader 校验，不静默降级。`--draft-model PATH` 使用独立的 DFlash2 草稿。
+不传 `--cuda-attention-profile` 时，设备与几何都支持就用目标 attention `bf16`，与是否投机、投机多深无关；再不传 `--num-speculative-tokens`，则 package 支持时自动选 MTP 深度 2。显式给出 attention profile 会关闭自动 MTP。加载时容量不足，先去掉自动 MTP，再把自动选的 `bf16` 换成 canonical，各重新加载一次并在日志中给出原因。显式数值走 loader 校验，不静默降级。`--draft-model PATH` 使用独立的 DFlash2 草稿。
 
 - `canonical`：F32 精确 attention。
 - `bf16`：目标图的 FP8-KV prefill 使用 BF16 QKV / F32 累加的 FA4 kernel，不支持的几何按节点资格回退；它通过了任务质量非劣检验才成为默认。调参使用独立 schema 与缓存段，不与 canonical 条目混用；加载期 tuning、workspace 定价与准入共用同一 eligibility 判断。

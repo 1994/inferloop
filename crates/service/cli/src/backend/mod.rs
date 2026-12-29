@@ -91,8 +91,8 @@ impl From<DeviceTiming> for infer_ir::DeviceTimingMode {
 }
 /// Explicit target attention numerical profile.
 ///
-/// `Canonical` retains F32 attention. The omitted-option resolver pairs `Bf16` with MTP
-/// on supported native-FP4/FP8-KV packages; its initial context remains canonical.
+/// `Canonical` retains F32 attention. Omitted, `Bf16` serves wherever the device and the model's
+/// attention geometry support it.
 /// `Fp16` remains an explicit experimental override.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum CudaAttentionProfile {
@@ -212,11 +212,11 @@ pub struct Selection {
     /// Name clients address this deployment by (`--served-model-name`).
     pub served_model_name: Option<String>,
     pub upload_staging_mib: Option<usize>,
-    /// Omitted execution options select a qualified pair or fall back to canonical/depth0.
+    /// Absence selects automatic MTP with the automatic fast attention profile, else no MTP.
     pub num_speculative_tokens: Option<SpeculativeTokens>,
     /// Separate `DFlash2` draft package (`--draft-model`); excludes an MTP depth.
     pub draft_model: Option<PathBuf>,
-    /// Explicit target attention profile; absence allows paired automatic selection.
+    /// Explicit target attention profile; absence selects the fast one where it is supported.
     #[cfg(cuda_backend)]
     pub attention_profile: Option<CudaAttentionProfile>,
     /// KV cache storage (`--kv-cache-dtype`); `None` follows the package.

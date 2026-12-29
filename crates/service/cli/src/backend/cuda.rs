@@ -64,7 +64,7 @@ pub(super) fn next_conservative_selection(
                 attention_profile: Some(super::CudaAttentionProfile::Canonical),
                 ..selection.clone()
             },
-            "automatic BF16 attention profile did not fit; retrying canonical attention without MTP",
+            "automatic BF16 attention profile did not fit; retrying with canonical attention",
         ));
     }
     None

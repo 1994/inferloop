@@ -58,8 +58,22 @@ fn memo() -> &'static FamilyMemo<Key, Choice> {
     &MEMO
 }
 
+/// The choice of the narrowest settled graph wider than `key`'s, on the same heads, cache and
+/// device. Loading settles only the widest and the narrowest prompt graph; the ones between them
+/// run the same tiles over fewer rows, so they follow the wider one.
+fn wider(memo: &FamilyMemo<Key, Choice>, key: &Key) -> Result<Option<Choice>> {
+    memo.nearest(|settled| {
+        let lanes = settled.shape.lanes;
+        let same = Key {
+            shape: Shape { lanes, ..key.shape },
+            ..key.clone()
+        };
+        (lanes > key.shape.lanes && *settled == same).then_some(lanes)
+    })
+}
+
 /// The prefill of `shape` over a cache stored as `kv`, F32 or BF16. Measures only with `autotune`,
-/// at model load; later calls reuse that choice.
+/// at model load; later calls reuse that choice, or the one of the next wider prompt graph.
 pub(crate) fn select(
     device: &CudaDevice,
     shape: Shape,
@@ -122,6 +136,8 @@ fn resolve(
         (entry.selected, "table-cache")
     } else if autotune {
         (search_kernel(device, &key, session)?, "measured")
+    } else if let Some(choice) = wider(memo(), &key)? {
+        (choice, "wider-graph")
     } else {
         return Ok(DEFAULT);
     };
