@@ -99,6 +99,23 @@ impl<K, V> FamilyMemo<K, V> {
         Ok(())
     }
 
+    /// The value whose key has the lowest `rank`, among the keys that have one.
+    pub(crate) fn nearest<R: Ord>(&self, rank: impl Fn(&K) -> Option<R>) -> Result<Option<V>>
+    where
+        V: Clone,
+    {
+        let map = self
+            .cache
+            .get_or_init(|| Mutex::new(BTreeMap::new()))
+            .lock()
+            .map_err(|_| Error::invariant(self.poison_label))?;
+        Ok(map
+            .iter()
+            .filter_map(|(key, value)| rank(key).map(|rank| (rank, value)))
+            .min_by(|(left, _), (right, _)| left.cmp(right))
+            .map(|(_, value)| value.clone()))
+    }
+
     /// Find a stored value matching `predicate` (used by hardware tuning tests).
     #[cfg(test)]
     pub(crate) fn find_value(&self, predicate: impl Fn(&V) -> bool) -> Result<Option<V>>

@@ -1,4 +1,5 @@
 use super::super::cuda::{AutoProfileState, may_be_device_shortage, next_conservative_selection};
+use super::super::defaults::resolve;
 use super::super::{
     BackendChoice, CudaAttentionProfile, PoolCapture, Selection, SpeculativeTokens,
 };
@@ -33,50 +34,65 @@ fn sample_cuda_selection() -> Selection {
     }
 }
 
-#[test]
-fn staged_retry_drops_mtp_before_downgrading_bf16_attention() -> infer_core::Result<()> {
-    let selection = sample_cuda_selection();
-    let step1 = next_conservative_selection(
-        &selection,
-        AutoProfileState {
-            mtp_active: true,
-            bf16_attention: true,
-        },
+/// What the load reports for `selection` where MTP and BF16 attention are both supported.
+fn automatic(selection: &Selection) -> AutoProfileState {
+    let (depth, profile) = resolve(
+        selection.num_speculative_tokens,
+        selection.attention_profile,
+        true,
     );
-    let (without_mtp, _) =
-        step1.ok_or_else(|| Error::invalid("expected first fallback to drop MTP"))?;
-    assert_eq!(
-        without_mtp.num_speculative_tokens,
-        Some(SpeculativeTokens::Depth(0))
-    );
-    assert_eq!(
-        without_mtp.attention_profile,
-        Some(CudaAttentionProfile::Bf16)
-    );
+    AutoProfileState {
+        mtp_active: selection.num_speculative_tokens.is_none()
+            && selection.draft_model.is_none()
+            && depth == SpeculativeTokens::Auto,
+        bf16_attention: selection.attention_profile.is_none()
+            && profile == CudaAttentionProfile::Bf16,
+    }
+}
 
-    // If a non-MTP or post-MTP Bf16 attempt still fails on capacity, only then fall back to canonical.
-    let selection_no_auto_bf16 = Selection {
-        num_speculative_tokens: Some(SpeculativeTokens::Depth(0)),
-        ..selection
+/// Every configuration tried after `selection` while the device stays too small.
+fn retries(
+    mut selection: Selection,
+) -> Vec<(Option<SpeculativeTokens>, Option<CudaAttentionProfile>)> {
+    let mut tried = Vec::new();
+    while let Some((next, _)) = next_conservative_selection(&selection, automatic(&selection)) {
+        tried.push((next.num_speculative_tokens, next.attention_profile));
+        assert!(tried.len() < 4, "the fallback does not end: {tried:?}");
+        selection = next;
+    }
+    tried
+}
+
+#[test]
+fn a_shortage_drops_mtp_then_bf16_attention() {
+    let none = Some(SpeculativeTokens::Depth(0));
+    let canonical = Some(CudaAttentionProfile::Canonical);
+    assert_eq!(
+        retries(sample_cuda_selection()),
+        [(none, None), (none, canonical)]
+    );
+}
+
+#[test]
+fn a_shortage_keeps_what_the_caller_named() {
+    let canonical = Some(CudaAttentionProfile::Canonical);
+    let depth = Some(SpeculativeTokens::Depth(2));
+    let explicit_depth = Selection {
+        num_speculative_tokens: depth,
+        ..sample_cuda_selection()
     };
-    let step2 = next_conservative_selection(
-        &selection_no_auto_bf16,
-        AutoProfileState {
-            mtp_active: false,
-            bf16_attention: true,
-        },
-    );
-    let (canonical, _) =
-        step2.ok_or_else(|| Error::invalid("expected second fallback to canonical"))?;
-    assert_eq!(
-        canonical.num_speculative_tokens,
-        Some(SpeculativeTokens::Depth(0))
-    );
-    assert_eq!(
-        canonical.attention_profile,
-        Some(CudaAttentionProfile::Canonical)
-    );
-    Ok(())
+    assert_eq!(retries(explicit_depth), [(depth, canonical)]);
+    // An explicit depth 0 beside a draft package is rejected, so the retry must not add one.
+    let draft = Selection {
+        draft_model: Some("/models/draft".into()),
+        ..sample_cuda_selection()
+    };
+    assert_eq!(retries(draft), [(None, canonical)]);
+    let explicit_profile = Selection {
+        attention_profile: Some(CudaAttentionProfile::Bf16),
+        ..sample_cuda_selection()
+    };
+    assert_eq!(retries(explicit_profile), []);
 }
 
 #[test]

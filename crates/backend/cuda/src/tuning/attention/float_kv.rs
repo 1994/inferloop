@@ -58,8 +58,29 @@ fn memo() -> &'static FamilyMemo<Key, Choice> {
     &MEMO
 }
 
+/// The choice of the next wider settled graph, for a graph between two settled ones on the same
+/// heads, cache and device. Loading settles only the widest and the narrowest prompt graph; the
+/// ones between them run the same tiles over fewer rows. Without a narrower settled graph, `key`
+/// may be the narrowest one itself, whose own search did not finish: it keeps the default.
+fn between(memo: &FamilyMemo<Key, Choice>, key: &Key) -> Result<Option<Choice>> {
+    let own = key.shape.lanes;
+    let lanes_beside = |settled: &Key| {
+        let lanes = settled.shape.lanes;
+        let same = Key {
+            shape: Shape { lanes, ..key.shape },
+            ..key.clone()
+        };
+        (*settled == same).then_some(lanes)
+    };
+    let narrower = memo.nearest(|settled| lanes_beside(settled).filter(|&lanes| lanes < own))?;
+    if narrower.is_none() {
+        return Ok(None);
+    }
+    memo.nearest(|settled| lanes_beside(settled).filter(|&lanes| lanes > own))
+}
+
 /// The prefill of `shape` over a cache stored as `kv`, F32 or BF16. Measures only with `autotune`,
-/// at model load; later calls reuse that choice.
+/// at model load; later calls reuse that choice, and graphs between two measured ones the wider one's.
 pub(crate) fn select(
     device: &CudaDevice,
     shape: Shape,
@@ -122,6 +143,10 @@ fn resolve(
         (entry.selected, "table-cache")
     } else if autotune {
         (search_kernel(device, &key, session)?, "measured")
+    } else if let Some(choice) = between(memo(), &key)? {
+        // Not remembered: a later load may measure this width as its widest.
+        tracing::info!(target:"infer::tuning",?shape,?choice,source="wider-graph","BF16 KV attention selected");
+        return Ok(choice);
     } else {
         return Ok(DEFAULT);
     };

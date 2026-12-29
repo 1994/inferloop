@@ -1,4 +1,7 @@
 //! Exact Rust SIMT alternatives use the same device-scoped pre-capture tuning contract.
+//!
+//! The canonical kernel and the Rust SIMT one accumulate in different orders and use different
+//! exponentials, so their bits differ; each is held to the F64 reference over its full output.
 use super::capture;
 use super::{
     Choice, Key, Shape,
@@ -25,7 +28,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-pub(super) const SCHEMA: &str = "simt-cu:fp8-e4m3-kv:f32-q-out:canonical-d256:original-append:full-bits-and-f64:fixtures4:history-cold-warm-ab-ba-v1";
+pub(super) const SCHEMA: &str = "simt-cu:fp8-e4m3-kv:f32-q-out:canonical-d256:original-append:full-f64-each:fixtures4:history-cold-warm-ab-ba-v2";
 const SUPPORTED_LANES: [usize; 4] = [64, 256, 1024, 2048];
 pub(super) const TIMED_FIXTURES: [usize; 2] = [0, 1];
 
@@ -82,7 +85,7 @@ pub(crate) fn select(
     match resolve(device, shape, autotune, session) {
         Ok(choice) => choice,
         Err(error) => {
-            tracing::warn!(target:"infer::tuning",?shape,%error,"exact attention tuning failed: cuTile fallback");
+            tracing::warn!(target:"infer::tuning",?shape,%error,"exact attention tuning failed: canonical fallback");
             Choice::Simt
         }
     }
@@ -176,7 +179,6 @@ fn cases(
         }
         let native = Captured::new(device, &fixtures[index], Choice::Simt)?;
         let rust = Captured::new(device, &fixtures[index], Choice::RustSimt)?;
-        rust.exact_match(device, &native)?;
         cases.push(Case {
             case: index,
             cold: super::measure(device, &native, &rust, true, reverse)?,
@@ -210,7 +212,7 @@ pub(super) fn tune(
         max_error = max_error
             .max(native.verify(device, &fixture)?)
             .max(rust.verify(device, &fixture)?);
-        verified_elements += rust.exact_match(device, &native)?;
+        verified_elements += fixture.expected.len();
         fixtures.push(fixture);
     }
     let Some(forward) = cases(device, &key, &fixtures, false, session)? else {

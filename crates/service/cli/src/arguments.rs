@@ -62,7 +62,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub(super) no_autotune: bool,
     /// Draft tokens per step; 0 disables MTP, 'auto' selects a complete supported head.
-    /// With both execution options omitted, CUDA may select a validated fast profile.
+    /// Omitted, CUDA selects 'auto' when the attention profile is also automatic and fast.
     #[arg(long, global = true, value_name = "COUNT|auto")]
     pub(super) num_speculative_tokens: Option<backend::SpeculativeTokens>,
     /// Separate `DFlash2` or `DSpine` draft package to speculate with (CUDA); replaces the MTP head.
@@ -78,8 +78,8 @@ pub struct Cli {
     /// set to 1 to capture every prefill and decode step for TTFT/E2E breakdowns).
     #[arg(long, global = true, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     pub(super) device_timing_sample_every: Option<u32>,
-    /// Target prefill attention profile. Omit both execution options for automatic selection;
-    /// an explicit override keeps the other option at canonical/depth0.
+    /// Target prefill attention profile. Omitted, the fast BF16 profile wherever the device and
+    /// model support it, whatever the speculation depth; naming one turns off automatic MTP.
     #[arg(long, global = true, value_enum)]
     pub(super) cuda_attention_profile: Option<backend::CudaAttentionProfile>,
     /// KV cache storage: `f32`, `f16`, `bf16`, `fp8` or `nvfp4` (the last two need the checkpoint's

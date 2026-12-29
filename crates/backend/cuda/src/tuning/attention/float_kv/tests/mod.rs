@@ -71,6 +71,31 @@ fn an_unloadable_wide_kernel_falls_back_to_the_default_checked_with_it() {
     assert!(stages(Choice::Simt).eq([Choice::Simt]));
 }
 
+/// A 2686-row prompt tail replays on the 3072-row graph, which loading never measures.
+#[test]
+fn graphs_between_the_measured_widths_follow_the_next_wider_one() -> Result<()> {
+    let at = |lanes| {
+        let mut key = entry([1.4; 3]).key;
+        key.shape.lanes = lanes;
+        key
+    };
+    let memo = FamilyMemo::new("test memo poisoned");
+    memo.insert(at(4096), CANDIDATE)?;
+    // The narrowest graph, its own search unfinished, takes nothing from the wide one.
+    assert_eq!(between(&memo, &at(256))?, None);
+    memo.insert(at(256), DEFAULT)?;
+    assert_eq!(between(&memo, &at(3072))?, Some(CANDIDATE));
+    assert_eq!(between(&memo, &at(128))?, None);
+    assert_eq!(between(&memo, &at(4096))?, None);
+    let mut windowed = at(3072);
+    windowed.shape.window = 1024;
+    assert_eq!(between(&memo, &windowed)?, None);
+    let mut rebuilt = at(3072);
+    rebuilt.kernels = "c".repeat(64);
+    assert_eq!(between(&memo, &rebuilt)?, None);
+    Ok(())
+}
+
 #[test]
 fn incomplete_or_foreign_evidence_is_measured_again() {
     let mut unverified = entry([1.4; 3]);
