@@ -62,7 +62,7 @@ const CAPACITY: usize = 32768;
 const MAX_SHORT_REGRESSION: f32 = 1.05;
 use super::exact;
 use super::f16;
-use super::mma_f32;
+use super::float_kv;
 use super::shared;
 use super::vector;
 use super::vector_combined;
@@ -242,8 +242,9 @@ fn verified_error(device: &CudaDevice, shape: Shape, choice: Choice) -> Result<f
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Demand {
     pub shape: Shape,
-    /// The state is a block-quantized paged cache, measured with the FP8 fixtures.
-    pub block_kv: bool,
+    /// How the state stores keys and values. Block-quantized caches are measured with the FP8
+    /// fixtures.
+    pub kv: KvCacheEncoding,
     /// The BF16 tensor-core profile may serve this shape.
     pub mma: bool,
     /// The FP16 tensor-core profile serves this shape.
@@ -261,10 +262,10 @@ pub(crate) fn prepare(
     // Shape order prepares narrow graphs first, matching resident capture order.
     for demand in demands {
         let shape = demand.shape;
-        if !demand.block_kv && demand.mma {
-            mma_f32::select(device, shape, autotune, session);
-        }
-        if !demand.block_kv {
+        if !matches!(demand.kv, KvCacheEncoding::Fp8E4m3 | KvCacheEncoding::NvFp4) {
+            if demand.mma {
+                float_kv::select(device, shape, demand.kv, autotune, session);
+            }
             continue;
         }
         let baseline = exact::select(device, shape, autotune, session);

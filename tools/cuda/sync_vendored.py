@@ -83,10 +83,24 @@ LIBRARIES = {
         optional=frozenset({"include/flashinfer/fp16.h"}),
         foreign=("cute/", "cutlass/"),
     ),
+    "flash-attention-3": Library(
+        name="flash-attention-3",
+        url="https://github.com/sgl-project/sgl-attn.git",
+        wrapper_globs=("flash-attention-3/*.cu",),
+        sparse_paths=("LICENSE", "hopper"),
+        include_dirs=(".",),
+        owned=("hopper/",),
+        license="LICENSE",
+        foreign=("cute/", "cutlass/"),
+    ),
     "cutlass": Library(
         name="cutlass",
         url="https://github.com/NVIDIA/cutlass.git",
-        wrapper_globs=("cutlass-*/*.cu", "flashinfer-fa3/cutlass_subset.cuh"),
+        wrapper_globs=(
+            "cutlass-*/*.cu",
+            "flashinfer-fa3/cutlass_subset.cuh",
+            "flash-attention-3/cutlass_subset.cuh",
+        ),
         sparse_paths=("LICENSE.txt", "include/cutlass", "include/cute", CUTLASS_FMHA_DIR),
         include_dirs=("include", CUTLASS_FMHA_DIR),
         owned=("include/cutlass/", "include/cute/", f"{CUTLASS_FMHA_DIR}/"),
@@ -257,9 +271,7 @@ def sync(library: Library, rev: str, from_local: Path | None = None) -> dict:
                 "--depth",
                 "1",
                 "--filter=blob:none",
-                "--sparse",
-                "--branch",
-                rev,
+                "--no-checkout",
                 library.url,
                 str(checkout),
             ],
@@ -277,6 +289,9 @@ def sync(library: Library, rev: str, from_local: Path | None = None) -> dict:
             ],
             check=True,
         )
+        # A fetch, unlike `clone --branch`, also takes a commit no upstream tag names.
+        for command in (["fetch", "--depth", "1", "origin", rev], ["checkout", "FETCH_HEAD"]):
+            subprocess.run(["git", "-C", str(checkout), *command], check=True)
         commit = subprocess.check_output(
             ["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True
         ).strip()

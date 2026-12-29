@@ -14,18 +14,18 @@ use crate::tuning::attention::Shape;
 use crate::tuning::attention::decode::{GROUPED_ROWS as GQA_ROWS, grouped_parts, partitions};
 use crate::tuning::attention::enabled as attention_enabled;
 use crate::tuning::attention::exact::select;
+use crate::tuning::attention::float_kv::{select as float_kv_select, stages as float_kv_stages};
 use crate::tuning::attention::mma::select as mma_select;
-use crate::tuning::attention::mma_f32::select as mma_f32_select;
 use crate::tuning::attention::select as attention_select;
 use crate::tuning::attention::shared::select as shared_select;
 use crate::tuning::attention::vector::select as vector_select;
 use crate::tuning::attention::vector_combined::select as vector_combined_select;
 use infer_core::{Error, Result, TensorId};
 use infer_cuda_kernels::contract::catalog::{
-    COMBINED_ATTENTION_ARTIFACT, CUTLASS_FMHA_SM90A_ARTIFACT, FLASHINFER_FA3_ARTIFACT,
-    FLASHINFER_HEADER_WORDS, FLASHINFER_PREFILL_ARTIFACT, QSA_HEAD_DIM, SHARED_ATTENTION_ARTIFACT,
-    SIMT_ATTENTION_ARTIFACT, SPARSE_ATTENTION_FLASHINFER_QSA, SPARSE_ATTENTION_PAGED,
-    VECTOR_ATTENTION_ARTIFACT,
+    COMBINED_ATTENTION_ARTIFACT, CUTLASS_FMHA_SM90A_ARTIFACT, FLASH_ATTENTION_3_ARTIFACT,
+    FLASHINFER_FA3_ARTIFACT, FLASHINFER_HEADER_WORDS, FLASHINFER_PREFILL_ARTIFACT, QSA_HEAD_DIM,
+    SHARED_ATTENTION_ARTIFACT, SIMT_ATTENTION_ARTIFACT, SPARSE_ATTENTION_FLASHINFER_QSA,
+    SPARSE_ATTENTION_PAGED, VECTOR_ATTENTION_ARTIFACT,
 };
 use infer_cuda_kernels::contract::{
     Attention, DecodeBf16Buffers, DecodeBuffers, DecodePlan, Partials as ContractPartials,
@@ -622,6 +622,7 @@ impl Workspace {
             };
             let fp8 = weights.fp8_kv(&state);
             let paged = weights.paged_kv(&state);
+            let kv = weights.kv_encoding(&state);
             if self.mma_f16.is_some() && takes_f16(&architecture, &attention, weights, lanes) {
                 self.prefill
                     .insert((node.outputs[0], lanes), Ladder::new([Choice::MmaF16]));
@@ -635,18 +636,22 @@ impl Workspace {
             }
             let shape = attention.shape(lanes);
             let (choice, precise) = choices
-                .entry((shape, paged))
+                .entry((shape, kv))
                 .or_insert_with(|| {
                     if paged {
                         self.fp8_prefill_ladders(device, shape, weights)
                     } else {
-                        let choice = mma_f32_select(device, shape, false, &weights.resident_tuning);
+                        let choice =
+                            float_kv_select(device, shape, kv, false, &weights.resident_tuning);
                         let precise = if weights.fusion.is_none() {
                             Choice::Simt
                         } else {
                             choice
                         };
-                        (Ladder::new([choice]), Ladder::new([precise]))
+                        (
+                            Ladder::new(float_kv_stages(choice)),
+                            Ladder::new(float_kv_stages(precise)),
+                        )
                     }
                 })
                 .clone();
@@ -764,6 +769,7 @@ impl Workspace {
         match artifact {
             FLASHINFER_PREFILL_ARTIFACT => MmaSupport::prepare_variant(device, Variant::FlashInfer),
             FLASHINFER_FA3_ARTIFACT => MmaSupport::prepare_variant(device, Variant::FlashInferFa3),
+            FLASH_ATTENTION_3_ARTIFACT => MmaSupport::prepare_variant(device, Variant::Fa3Wide),
             CUTLASS_FMHA_SM90A_ARTIFACT => {
                 MmaSupport::prepare_variant(device, Variant::CutlassFmha)
             }

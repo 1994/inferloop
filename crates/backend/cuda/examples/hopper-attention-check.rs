@@ -2,22 +2,24 @@
 //!
 //! Verifies every `sm_90a` paged attention kernel against an independent F64 scalar reference
 //! (shuffled page tables, GQA, causal masking with and without a sliding window, GPU-resident
-//! `used`, launches sized for more rows than are in use, and base-e `logsumexp`), then runs paired CUDA-Graph AB-BA timings against `FlashInfer`
-//! FA2 across `history = [0, 8192, 32768]`.
+//! `used`, launches sized for more rows than are in use, and base-e `logsumexp`), then runs paired
+//! CUDA-Graph AB-BA timings against `FlashInfer` FA2 across `history = [0, 8192, 32768]`, and of the
+//! wide-tile FA3 kernel against the default one at full prompt width up to 61440 cached tokens.
 
 #[cfg(cuda_backend)]
 mod bench {
     use infer_core::{Error, Result};
     use infer_cuda_kernels::aot::runtime::{
         Allocation, Argument, Attribute, Device, Function, LaunchSpec, Module, Samples, Timing,
-        bf16, cutlass_fmha_sm90a_image, encode_tensor_map, f8e4m3fn, flashinfer_fa3_sm90a_image,
-        flashinfer_prefill_image,
+        bf16, cutlass_fmha_sm90a_image, encode_tensor_map, f8e4m3fn, flash_attention_3_sm90a_image,
+        flashinfer_fa3_sm90a_image, flashinfer_prefill_image,
     };
     use infer_cuda_kernels::contract::Owner;
     use infer_cuda_kernels::contract::catalog::{
         ATTENTION_PREFILL_CUTLASS_FMHA_SM90A, ATTENTION_PREFILL_FA3_BF16,
     };
     use infer_cuda_kernels::contract::fa3::{Fa3Kernel, Fa3Operands, Fa3Precision};
+    use infer_cuda_kernels::contract::fa3_wide::{FA3_WIDE_HEAD_DIM, Fa3WideKernel};
     use infer_ir::kernel_catalog::CellTarget;
     use std::f64::consts::LN_2;
     use std::sync::Arc;
@@ -48,6 +50,11 @@ mod bench {
     const BENCH_HEADS: usize = 16;
     const BENCH_KV_HEADS: usize = 2;
     const BENCH_LANES: usize = 1024;
+    /// The wide-tile comparison runs one full prompt chunk of 24 query and 4 KV heads.
+    const WIDE_LANES: usize = 4096;
+    const WIDE_HEADS: usize = 24;
+    const WIDE_KV_HEADS: usize = 4;
+    const WIDE_HISTORIES: [usize; 5] = [0, 4096, 12_288, 28_672, 61_440];
     const BENCH_HISTORIES: [usize; 3] = [0, 8192, 32_768];
 
     /// `q_len` rows are in use of the `lanes` a launch is sized for.
@@ -76,6 +83,7 @@ mod bench {
     #[derive(Clone)]
     enum Candidate {
         Fa3(Fa3Kernel, Arc<Function>),
+        Wide(Fa3WideKernel, Arc<Function>),
         Cutlass(Arc<Function>, u32),
     }
 
@@ -92,14 +100,28 @@ mod bench {
             Ok(Self::Fa3(kernel, function))
         }
 
-        /// Log-sum-exp in base e: upstream's FA3 writes it in base 2.
-        fn natural_lse(&self, lse: Vec<f32>) -> Vec<f64> {
+        fn wide(module: &Module, windowed: bool) -> Result<Self> {
+            let kernel = Fa3WideKernel::new(windowed);
+            let function = load_fn(module, kernel.symbol(), kernel.shared_memory())?;
+            Ok(Self::Wide(kernel, function))
+        }
+
+        /// Base-e log-sum-exp of the rows in use, `[row][head]`: `FlashInfer`'s FA3 writes base 2,
+        /// and the wide tile stores one head after another.
+        fn natural_lse(&self, lse: &[f32], geom: CaseGeom) -> Vec<f64> {
             let base = match self {
                 Self::Fa3(..) => LN_2,
-                Self::Cutlass(..) => 1.0,
+                Self::Wide(..) | Self::Cutlass(..) => 1.0,
             };
-            lse.into_iter()
-                .map(|value| f64::from(value) * base)
+            (0..geom.q_len * geom.heads)
+                .map(|index| {
+                    let (row, head) = (index / geom.heads, index % geom.heads);
+                    let stored = match self {
+                        Self::Wide(..) => head * geom.lanes + row,
+                        Self::Fa3(..) | Self::Cutlass(..) => index,
+                    };
+                    f64::from(lse[stored]) * base
+                })
                 .collect()
         }
 
@@ -112,23 +134,30 @@ mod bench {
         ) -> Result<LaunchSpec> {
             let lanes = u32_of(geom.lanes)?;
             let (heads, kv_heads) = (u32_of(geom.heads)?, u32_of(geom.kv_heads)?);
+            let operands = Fa3Operands {
+                query: ptrs.q,
+                keys: ptrs.k,
+                values: ptrs.v,
+                pages: ptrs.table,
+                output: ptrs.o,
+                lse: ptrs.lse,
+                used: ptrs.used,
+                lanes,
+                heads,
+                kv_heads,
+                capacity: u32_of(geom.capacity)?,
+                window_left: geom.window_left,
+                sm_scale,
+            };
             let spec = match self {
+                Self::Wide(kernel, function) => {
+                    let grid =
+                        kernel.grid(device.attribute(Attribute::Multiprocessors)?, &operands);
+                    LaunchSpec::grid_1d(Arc::clone(function), grid, kernel.threads(), vec![])
+                        .with_shared_mem(kernel.shared_memory())
+                        .with_struct_argument(kernel.parameters(&operands))
+                }
                 Self::Fa3(kernel, function) => {
-                    let operands = Fa3Operands {
-                        query: ptrs.q,
-                        keys: ptrs.k,
-                        values: ptrs.v,
-                        pages: ptrs.table,
-                        output: ptrs.o,
-                        lse: ptrs.lse,
-                        used: ptrs.used,
-                        lanes,
-                        heads,
-                        kv_heads,
-                        capacity: u32_of(geom.capacity)?,
-                        window_left: geom.window_left,
-                        sm_scale,
-                    };
                     let descriptor = encode_tensor_map(&kernel.query_map(&operands))?;
                     let grid =
                         kernel.grid(device.attribute(Attribute::Multiprocessors)?, lanes, heads);
@@ -477,7 +506,7 @@ mod bench {
             .into_iter()
             .map(|val| f64::from(val.to_f32()))
             .collect();
-        let lse_out = candidate.natural_lse(device.read(&lse_dev)?);
+        let lse_out = candidate.natural_lse(&device.read(&lse_dev)?, geom);
         verify_parity_result(
             name,
             max_err(&o_out, &ref_o),
@@ -554,7 +583,7 @@ mod bench {
             .into_iter()
             .map(|val| f64::from(val.to_f32()))
             .collect();
-        let lse_out = candidate.natural_lse(device.read(&lse_dev)?);
+        let lse_out = candidate.natural_lse(&device.read(&lse_dev)?, geom);
         verify_parity_result(
             name,
             max_err(&o_out, &ref_o),
@@ -581,6 +610,17 @@ mod bench {
         )
         .pinned_to_stream(device.stream_id())
         .with_shared_mem(base.smem);
+        bench_specs(device, label, "fa2", base_spec, cand_spec, owners)
+    }
+
+    fn bench_specs(
+        device: &Device,
+        label: &str,
+        base_name: &str,
+        base_spec: LaunchSpec,
+        cand_spec: LaunchSpec,
+        owners: &[Owner],
+    ) -> Result<()> {
         let g_base = device.capture(|r| base_spec.record(r, owners.to_vec()))?;
         let g_cand = device.capture(|r| cand_spec.record(r, owners.to_vec()))?;
         let timing = Timing {
@@ -609,7 +649,7 @@ mod bench {
             "SLOWER"
         };
         println!(
-            "BENCH  {label:42} fa2={base_ms:.4}ms cand={cand_ms:.4}ms speedup={speedup:.3}x {tag}"
+            "BENCH  {label:42} {base_name}={base_ms:.4}ms cand={cand_ms:.4}ms speedup={speedup:.3}x {tag}"
         );
         Ok(())
     }
@@ -842,6 +882,90 @@ mod bench {
         Ok(())
     }
 
+    /// The wide tile over the head counts it serves: chunks that end inside a tile, a page and a
+    /// packed row group, with and without cached history and a window.
+    fn wide_parity_suite(device: &Device, wide_mod: &Module) -> Result<()> {
+        for window_left in [-1, 191] {
+            let candidate = Candidate::wide(wide_mod, window_left >= 0)?;
+            for (q_len, kv_len) in [(256, 256), (1, 1), (21, 53), (107, 640), (256, 1000)] {
+                let geom = CaseGeom {
+                    q_len,
+                    lanes: 256,
+                    kv_len,
+                    capacity: 1024,
+                    page_size: 32,
+                    heads: WIDE_HEADS,
+                    kv_heads: WIDE_KV_HEADS,
+                    qk_dim: FA3_WIDE_HEAD_DIM,
+                    vo_dim: FA3_WIDE_HEAD_DIM,
+                    window_left,
+                };
+                let name = format!("fa3_wide_q{q_len}_kv{kv_len}_w{window_left}");
+                check_bf16_kernel(device, &name, &candidate, geom)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The wide tile against the default FA3 kernel on the load a long prompt puts on one layer.
+    fn bench_wide_suite(device: &Device, fa3_mod: &Module, wide_mod: &Module) -> Result<()> {
+        let dim = FA3_WIDE_HEAD_DIM;
+        let capacity = WIDE_HISTORIES.into_iter().max().unwrap_or(0) + WIDE_LANES;
+        let default = Candidate::fa3(fa3_mod, Fa3Precision::Bf16, dim, false)?;
+        let wide = Candidate::wide(wide_mod, false)?;
+        let rows = WIDE_LANES * WIDE_HEADS;
+        let queries: Allocation<bf16> = device.zeros(rows * dim)?;
+        let keys: Allocation<bf16> = device.zeros(capacity * WIDE_KV_HEADS * dim)?;
+        let values: Allocation<bf16> = device.zeros(capacity * WIDE_KV_HEADS * dim)?;
+        let output: Allocation<bf16> = device.zeros(rows * dim)?;
+        let lse: Allocation<f32> = device.zeros(rows)?;
+        let table = device.upload(shuffled_page_table(capacity, 32)?)?;
+        let sm_scale = sm_scale_for(dim)?;
+        for history in WIDE_HISTORIES {
+            let kv_len = history + WIDE_LANES;
+            let used = device.upload(vec![i32_of(WIDE_LANES)?, i32_of(kv_len)?])?;
+            let owners = collect_owners([
+                queries.buffer().owner(),
+                keys.buffer().owner(),
+                values.buffer().owner(),
+                table.buffer().owner(),
+                output.buffer().owner(),
+                lse.buffer().owner(),
+                used.buffer().owner(),
+            ]);
+            let ptrs = Ptrs {
+                q: queries.buffer().address(),
+                k: keys.buffer().address(),
+                v: values.buffer().address(),
+                table: table.buffer().address(),
+                o: output.buffer().address(),
+                lse: lse.buffer().address(),
+                used: used.buffer().address(),
+            };
+            let geom = CaseGeom {
+                q_len: WIDE_LANES,
+                lanes: WIDE_LANES,
+                kv_len,
+                capacity,
+                page_size: 32,
+                heads: WIDE_HEADS,
+                kv_heads: WIDE_KV_HEADS,
+                qk_dim: dim,
+                vo_dim: dim,
+                window_left: -1,
+            };
+            bench_specs(
+                device,
+                &format!("bf16_d{dim}_l{WIDE_LANES}_h{history}_wide"),
+                "fa3",
+                default.launch(device, ptrs, geom, sm_scale)?,
+                wide.launch(device, ptrs, geom, sm_scale)?,
+                &owners,
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn run() -> Result<()> {
         let (device, arch) = Device::open(0)?;
         let name = device.name()?;
@@ -865,7 +989,12 @@ mod bench {
         let fa2_mod = device.load_image(
             flashinfer_prefill_image().ok_or_else(|| Error::unsupported("no fa2 image"))?,
         )?;
+        let wide_mod = device.load_image(
+            flash_attention_3_sm90a_image().ok_or_else(|| Error::unsupported("no wide image"))?,
+        )?;
         run_parity_suite(&device, &fa3_mod, &cut_mod)?;
+        wide_parity_suite(&device, &wide_mod)?;
+        bench_wide_suite(&device, &fa3_mod, &wide_mod)?;
         let mut table = Vec::with_capacity(BENCH_CAPACITY / 32);
         for page in 0..(BENCH_CAPACITY / 32) {
             table.push(i32_of(page)?);

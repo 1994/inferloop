@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "repo": "https://github.com/sgl-project/sgl-attn.git",
+  "rev": "fc8cbad6b6b90220cf6ef8121c29e299a3ba7d9a",
+  "commit": "fc8cbad6b6b90220cf6ef8121c29e299a3ba7d9a",
+  "files": {
+    "LICENSE": "8c9ccb96c065e706135b6cbad279b721da6156e51f3a5f27c6b3329af9416d73",
+    "hopper/block.h": "4c9b132fdbff869716ca673f087cf2ede20f041fa8923c2f181394b716981083",
+    "hopper/cuda_check.h": "f93a4a55e528edaa3b51a26e26e33f6b52e2b26a30b8e325b2c5121db70d8df0",
+    "hopper/epilogue_fwd.hpp": "e49e5df2affe0b4eead15ea4e2bb8ca649f2379a9e87c8927598075ebd7db746",
+    "hopper/flash_fwd_kernel_sm90.h": "1d1e955e208b7830127573beece10d06416953b65143013a8ee7e57189967ea6",
+    "hopper/mainloop_fwd_sm90_tma_gmma_ws.hpp": "4c39acafad4acc8931a873037c223dfc6ecfd1ede3af38c75ef3608acac8afdb",
+    "hopper/mask.h": "03db16230794b5a29ec5baa28afd58c217cb487b7a47ad43eaf29cb11750ce03",
+    "hopper/named_barrier.hpp": "878b7ba54627d26f5efd45fef9532e258baa3da997ecc382bd2888b5e24ca2fa",
+    "hopper/pack_gqa.h": "63bbceac009290ca0cb1d9f8a69f58a1a12862922a26c0c7cb7df96e37d75966",
+    "hopper/paged_kv.h": "178f9833cec3173fe5320f1cbdaac26eed5334052a0c97dd01f514e3c58b251c",
+    "hopper/rotary.h": "13b0b2abf945a23ebd6c8aab864e6fef6c94bffa01524bb92f3ccd5d33f8bf0b",
+    "hopper/seqlen.h": "75af0f30fda8649f97344cfc64d4365fb87a7862402de7e15f57a071d0f7d1d7",
+    "hopper/sm90_pipeline_no_cluster.hpp": "47ac659da0942736792bcd8386876464722336a4b626dc4fa565bbe8bbafdbd3",
+    "hopper/softmax.h": "0c1b7dd42c5886a7f3ddd180834fb01b5efddcaf12411df13c45aa875514bd1c",
+    "hopper/tile_scheduler.hpp": "2c76165f4f41bc861674bcccec6289e6e1593bba0a74c2efa51ebce426bb42d8",
+    "hopper/tile_size.h": "f7f70ff6e7cd23366811c7dadf2dc7b480babb00f474e2c913f3e773c3eeb0d0",
+    "hopper/utils.h": "8d5302d0554abda2095c23d589bf84e514bbe73e3cf4a263aa3bacbcb53313bc"
+  }
+}

@@ -8,6 +8,7 @@ pub mod catalog;
 pub mod draft;
 pub mod encoder;
 pub mod fa3;
+pub mod fa3_wide;
 pub mod geometry;
 pub mod grouped_int;
 pub mod stream_residual;
