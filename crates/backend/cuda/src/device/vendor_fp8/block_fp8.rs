@@ -457,12 +457,12 @@ impl State {
         };
         let library = capture_block_candidate_graph(context, device, scratch, gemm, &prepared)?
             .ok_or_else(|| error("cuBLASLt declined its own algorithm"))?;
-        let read = |graph: &Graph| -> Result<Vec<f32>> {
+        let read = |graph: &Graph, product: &Allocation<bf16>| -> Result<Vec<f32>> {
             device.tile().sync(graph.launch())?;
-            let values = device.runtime().read(&output)?;
+            let values = device.runtime().read(product)?;
             Ok(values.into_iter().map(bf16::to_f32).collect())
         };
-        let expected = read(&library)?;
+        let expected = read(&library, &output)?;
         let mut comparison = BlockComparison {
             extents,
             library_ms: f32::NAN,
@@ -477,11 +477,17 @@ impl State {
             )));
         }
         for kernel in tiles {
+            // Its own buffer, without a value any product has: rows a tile skips must not pass.
+            let product = device.runtime().upload(vec![bf16::NAN; m * n])?;
+            let gemm = fixture.gemm(BlockOutput::Bf16(product.operand()));
             let Some(graph) = kernel.capture(device, gemm)? else {
                 continue;
             };
-            let outcome =
-                check_probe_numerics(&read(&graph)?, &expected, VERIFY_RELATIVE_TOLERANCE_BF16);
+            let outcome = check_probe_numerics(
+                &read(&graph, &product)?,
+                &expected,
+                VERIFY_RELATIVE_TOLERANCE_BF16,
+            );
             if !outcome.is_supported() {
                 return Err(Error::invariant(format!(
                     "block FP8 tile {:?} on {m}x{n}x{k}: {}",
@@ -496,6 +502,11 @@ impl State {
                 ms: paired.candidate_median_ms,
                 speedup: paired.speedup,
             });
+        }
+        if comparison.tiles.is_empty() {
+            return Err(Error::unsupported(format!(
+                "no tile kernel computes a {m}x{n}x{k} product"
+            )));
         }
         Ok(comparison)
     }
@@ -788,10 +799,8 @@ fn select_best_candidate(
     let Some((prepared, speedup, _)) = best else {
         return Ok(None);
     };
-    let tile = baseline_graph
-        .map(|baseline| fastest_tile(device, gemm, tiles, &baseline, speedup))
-        .transpose()?
-        .flatten();
+    let tile =
+        baseline_graph.and_then(|baseline| fastest_tile(device, gemm, tiles, &baseline, speedup));
     Ok(Some(tile.map_or(Engine::Library(prepared), Engine::Tile)))
 }
 
@@ -803,13 +812,29 @@ fn fastest_tile(
     tiles: &[Arc<TileKernel>],
     baseline: &Graph,
     library_speedup: f32,
-) -> Result<Option<Arc<TileKernel>>> {
+) -> Option<Arc<TileKernel>> {
     let mut best: Option<(&Arc<TileKernel>, f32)> = None;
     for kernel in tiles {
-        let Some(graph) = kernel.capture(device, gemm)? else {
-            continue;
+        let timed = kernel.capture(device, gemm).and_then(|graph| {
+            graph
+                .map(|graph| measure_streaming(device, baseline, &graph))
+                .transpose()
+        });
+        let speedup = match timed {
+            Ok(Some(paired)) => paired.speedup,
+            Ok(None) => continue,
+            Err(cause) => {
+                let [rows, outputs] = kernel.extents();
+                tracing::warn!(
+                    target: "infer::tuning",
+                    rows,
+                    outputs,
+                    error = %cause,
+                    "could not time a block FP8 tile kernel; cuBLASLt stays a candidate"
+                );
+                continue;
+            }
         };
-        let speedup = measure_streaming(device, baseline, &graph)?.speedup;
         let bar = best.map_or(library_speedup * MIN_BLOCK_FP8_SPEEDUP, |(_, best)| best);
         if speedup > bar {
             best = Some((kernel, speedup));
@@ -826,7 +851,7 @@ fn fastest_tile(
         library_speedup,
         "chose the block FP8 product kernel"
     );
-    Ok(best.map(|(kernel, _)| Arc::clone(kernel)))
+    best.map(|(kernel, _)| Arc::clone(kernel))
 }
 
 struct GemmFp8Block {

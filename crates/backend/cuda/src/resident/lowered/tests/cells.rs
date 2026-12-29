@@ -9,6 +9,7 @@ use crate::resident::lowered::facts::{
     ModelFacts, PrefillAttentionPrepared, PreparedFacts, ProjectionFact, StateBacking,
 };
 use crate::resident::lowered::{LoweredGraph, LoweringMode, VerifySection};
+use crate::resident::weights::activation::ActivationDtype;
 use crate::resident::weights::format::Format;
 use crate::strategy::LinearTiling;
 use crate::tuning::attention::Choice as AttentionChoice;
@@ -347,15 +348,21 @@ fn projection_fixture() -> Result<(DataflowGraph, ModelFacts)> {
 }
 
 #[test]
-fn a_tile_kernel_is_reported_only_for_the_shape_it_computes() -> Result<()> {
-    let (graph, model) = projection_fixture()?;
+fn a_tile_kernel_is_reported_only_for_the_product_it_computes() -> Result<()> {
+    let (graph, mut model) = projection_fixture()?;
+    model.cell_target = Some(CellTarget::cuda_architecture(SM90));
+    let weight = graph.nodes[3].inputs[1];
     let mut prep = default_prepared();
-    prep.fp8_block_tile_shapes
-        .insert([PROMPT_LANES, HIDDEN, HIDDEN]);
-    for (lanes, expected) in [
-        (PROMPT_LANES, PROJECTION_FP8_BLOCK_DEEPGEMM.id()),
-        (WIDE_PROMPT_LANES, PROJECTION_FP8_BLOCK_CUBLASLT.id()),
+    prep.fp8_block_tiles.insert((weight, PROMPT_LANES));
+    let tile = PROJECTION_FP8_BLOCK_DEEPGEMM.id();
+    let library = PROJECTION_FP8_BLOCK_CUBLASLT.id();
+    for (dtype, lanes, expected) in [
+        (ActivationDtype::Bf16, PROMPT_LANES, tile),
+        (ActivationDtype::Bf16, WIDE_PROMPT_LANES, library),
+        // An F32 arena records the F32 product, which no tile computes.
+        (ActivationDtype::F32, PROMPT_LANES, library),
     ] {
+        model.activation_dtype = dtype;
         let prompt = LoweredGraph::lower(
             &graph,
             &model,
@@ -371,7 +378,11 @@ fn a_tile_kernel_is_reported_only_for_the_shape_it_computes() -> Result<()> {
                 retained: None,
             },
         )?;
-        assert_eq!(prompt.cell(3).map(|p| p.cell.id()), Some(expected));
+        let cell = prompt
+            .cell(3)
+            .ok_or_else(|| Error::invariant("missing block FP8 cell"))?;
+        assert_eq!(cell.cell.id(), expected);
+        assert_ne!(cell.source, CellSource::Ineligible);
     }
     Ok(())
 }

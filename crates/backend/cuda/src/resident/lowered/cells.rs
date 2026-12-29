@@ -100,6 +100,22 @@ fn resolve_node_cell(
     None
 }
 
+/// Whether a projection node multiplies BF16 rows without widening them first.
+const fn reads_bf16(plan: NodePlan) -> bool {
+    matches!(
+        plan,
+        NodePlan::Projection(
+            ProjectionPlan::Prompt { bf16_input: true }
+                | ProjectionPlan::Slots {
+                    bf16_input: true,
+                    ..
+                }
+        ) | NodePlan::Fused(FusedLaunch::MlpDown {
+            kind: MlpDownKind::SwigluFp8Bf16
+        })
+    )
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Resolves one linear projection cell from pure lowered plan, model, and catalog inputs"
@@ -114,10 +130,8 @@ fn resolve_projection_cell(
     catalog: &KernelCatalog,
     target: &CellTarget,
 ) -> Option<CellProvenance> {
-    let &fact = node
-        .inputs
-        .get(1)
-        .and_then(|id| model.projections.get(id))?;
+    let weight = node.inputs.get(1)?;
+    let &fact = model.projections.get(weight)?;
     let profile = fact.numeric_profile();
     let (proj_mode, rows, phase) = projection_mode(plan, mode);
     let [outputs, _] = fact.shape;
@@ -157,7 +171,7 @@ fn resolve_projection_cell(
         narrow,
         vendor,
         block_fp8_lt,
-        block_fp8_tile: prepared.fp8_block_tile_shapes.contains(&shape),
+        block_fp8_tile: reads_bf16(plan) && prepared.fp8_block_tiles.contains(&(*weight, rows)),
         library_fp4,
         has_experts: model.has_experts(),
     });
