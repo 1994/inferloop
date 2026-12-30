@@ -30,7 +30,7 @@ use infer_cuda_kernels::contract::catalog::{
 use infer_cuda_kernels::contract::{
     Attention, DecodeBf16Buffers, DecodeBuffers, DecodePlan, Partials as ContractPartials,
     Recording, SparseQsaScratch, SplitDecodePlan, VerifyDecodeBf16Buffers, VerifyDecodeBuffers,
-    qsa_partial_rows,
+    qsa_partial_rows, qsa_selection_partials,
 };
 use infer_ir::DataflowGraph;
 use std::collections::BTreeMap;
@@ -159,6 +159,11 @@ struct SparseSpec {
     qsa_topk_tokens: usize,
 }
 
+fn multiprocessors(profile: &DeviceProfile) -> Result<usize> {
+    usize::try_from(profile.multiprocessors)
+        .map_err(|_| Error::invalid("CUDA multiprocessor count"))
+}
+
 /// Scratch for block-pooled sparse indexed attention (`selected_blocks` and `selected_counts`).
 struct SparseScratch {
     selected_blocks: Allocation<i32>,
@@ -171,8 +176,10 @@ struct SparseScratch {
 impl SparseScratch {
     fn new(device: &CudaDevice, rows: usize, spec: SparseSpec) -> Result<Self> {
         let runtime = device.runtime();
+        let multiprocessors = multiprocessors(device.profile()?)?;
         let total = rows
-            .checked_mul(spec.top_blocks)
+            .checked_add(qsa_selection_partials(multiprocessors, rows))
+            .and_then(|lists| lists.checked_mul(spec.top_blocks))
             .ok_or_else(|| Error::invalid("sparse attention scratch overflow"))?;
         let qsa_enabled = spec.qsa_query_heads > 0
             && SPARSE_ATTENTION_FLASHINFER_QSA.runs_on(&device.cell_target());
@@ -230,6 +237,7 @@ pub fn sparse_scratch_bytes(
     profile: &DeviceProfile,
 ) -> Result<usize> {
     let rows = rows.max(1);
+    let multiprocessors = multiprocessors(profile)?;
     let mut plan = ScratchPlan::default();
     for attention in AttentionKind::all(graph) {
         let AttentionKind::Sparse(sparse) = attention else {
@@ -248,12 +256,10 @@ pub fn sparse_scratch_bytes(
                 head_dim: 0,
                 top_blocks: node_top,
                 topk_tokens: 0,
-                partial_rows: 0,
+                partial_rows: qsa_selection_partials(multiprocessors, rows),
             },
         )?;
         if sparse.head_dim == QSA_HEAD_DIM {
-            let multiprocessors = usize::try_from(profile.multiprocessors)
-                .map_err(|_| Error::invalid("CUDA multiprocessor count"))?;
             let topk_tokens = node_top.saturating_mul(compress).saturating_add(compress);
             let partial_rows = qsa_partial_rows(multiprocessors, rows, sparse.kv_heads);
             plan.add_sparse(
