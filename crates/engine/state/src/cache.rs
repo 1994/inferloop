@@ -343,6 +343,11 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
         }
         Ok(self.budget != 0 && bytes <= self.budget)
     }
+    /// Whether an entry of `bytes` fits beside the others without evicting any.
+    #[must_use]
+    pub fn has_room(&self, bytes: u64) -> bool {
+        self.bytes.saturating_add(bytes) <= self.budget && self.len() < self.max_entries
+    }
     /// Configure the eviction strategy over unpinned entries (default: [`EvictionPolicy::Lru`]).
     #[must_use]
     pub const fn with_eviction_policy(mut self, eviction: EvictionPolicy) -> Self {

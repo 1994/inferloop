@@ -14,7 +14,7 @@ use crate::diagnostics::{PrefillReplayTiming, duration_us};
 use crate::loading::LoadedModel;
 use crate::resident::HiddenReadout;
 use infer_core::{Error, Result};
-use infer_executor::{draft_window_end, is_compact_readout, task_token_reach};
+use infer_executor::{draft_window_end, is_compact_readout, task_token_reach, window_boundary};
 use infer_ir::{ExecutionInput, ExecutionTask, IdleCause, OutputReadout, TaskOutput};
 use infer_spi::media::mrope::ROTARY_AXES;
 use std::mem::swap;
@@ -138,6 +138,13 @@ impl CudaExecutor {
     ) -> Result<()> {
         let inside = self.keeps_rows_inside_replay();
         let task = &tasks[index];
+        if let Some(state) = self.states.get(&task.state)
+            && let (Some(slot), Some(pool)) = (state.home, self.slots.as_ref())
+        {
+            let rows = task_token_reach(task, 1, state.record.capacity);
+            let missing = pool.pages_missing(Some(slot), rows);
+            self.park_prefixes_for(missing);
+        }
         let state = self
             .states
             .get_mut(&task.state)
@@ -378,7 +385,7 @@ impl Sequence {
             self.record.readout == OutputReadout::Full || (ctx.speculate && !device_prime);
         let boundary = self.boundary_rows(ctx.publish, (position, count), ctx.chunk_total_end);
         let window_end = draft_window_end(
-            ctx.publish,
+            window_boundary(ctx.publish, ctx.task.next_prefix, position + count),
             position + count,
             ctx.prompt_end,
             ctx.granularity,

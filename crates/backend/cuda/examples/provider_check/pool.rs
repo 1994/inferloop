@@ -36,6 +36,7 @@ pub fn check(
         backend,
         program,
         &[ExecutionTask {
+            next_prefix: None,
             generated_tokens: 0,
             plain_greedy: false,
             publish_prefix: None,
@@ -121,6 +122,7 @@ fn verify(
         backend,
         program,
         &[ExecutionTask {
+            next_prefix: None,
             generated_tokens: 0,
             plain_greedy: false,
             publish_prefix: None,

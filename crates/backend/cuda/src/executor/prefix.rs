@@ -3,7 +3,8 @@ use super::{
     Sequence,
     drafter::{DraftModelEngine, DraftRingSnapshot, HostDraftRingSnapshot},
     prefix_state::{
-        DraftSnapshot, HostDraftSnapshot, HostProgramSnapshot, HostSink, ProgramSnapshot,
+        DraftSnapshot, HostDraftSnapshot, HostProgramSnapshot, HostPublishedKv, HostSink, PageFill,
+        ProgramSnapshot,
     },
 };
 use crate::device::host_memory::{available_bytes, pinned_ahead};
@@ -87,7 +88,15 @@ impl Snapshot {
 
 impl HostSnapshot {
     fn to_device(&self, device: &CudaDevice) -> Result<Snapshot> {
-        let target = self.target.to_device(device)?;
+        self.promote(self.target.to_device(device)?, device)
+    }
+
+    /// [`Self::to_device`] for a target whose KV is back in published pages.
+    fn to_device_paged(&self, device: &CudaDevice) -> Result<Snapshot> {
+        self.promote(self.target.to_device_paged(device)?, device)
+    }
+
+    fn promote(&self, target: ProgramSnapshot, device: &CudaDevice) -> Result<Snapshot> {
         let draft = self
             .draft
             .as_ref()
@@ -124,11 +133,42 @@ struct HostDemoter<'a> {
 }
 
 impl HostDemoter<'_> {
-    /// Whether gathering the pages of a `tokens`-long prefix is worth its device memory: the host
-    /// tier can keep the copy beside the snapshot's `unpaged` bytes, and the ledger has room.
+    /// Whether the pages of a `tokens`-long prefix can be copied out: the host tier can keep the
+    /// copy beside the snapshot's `unpaged` bytes, and the ledger has room for one cache at a time.
     fn can_gather(&self, pool: &SlotPool, tokens: usize, unpaged: u64) -> bool {
-        let bytes = pool.gathered_bytes(tokens);
-        bytes.saturating_add(unpaged) <= self.limit && bytes <= self.available_bytes
+        let (total, largest) = pool.gathered_bytes(tokens);
+        total.saturating_add(unpaged) <= self.limit && largest <= self.available_bytes
+    }
+
+    /// Copy the published pages of `tokens` out cache by cache. The gathered copies in flight
+    /// stay within the ledger's room: beyond it, later gathers reuse the memory of earlier ones
+    /// once their copies have run, which the device waits for and the host does not.
+    fn copy_pages(
+        &mut self,
+        sink: &mut HostSink<'_>,
+        tokens: &[u32],
+    ) -> Result<Option<HostPublishedKv>> {
+        let (device, room) = (self.device, self.available_bytes);
+        let Some(pool) = self.slots.as_deref_mut() else {
+            return Ok(None);
+        };
+        let (total, largest) = pool.gathered_bytes(tokens.len());
+        if total > room {
+            // Copies of prefixes parked before this one have usually finished by now.
+            device.tile().reuse_dropped()?;
+        }
+        let mut published = HostPublishedKv::default();
+        let mut in_flight = 0_u64;
+        let found = pool.export_published_kv(tokens, device, |id, cache| {
+            in_flight = in_flight.saturating_add(published.take(sink, id, &cache)?);
+            drop(cache);
+            if in_flight.saturating_add(largest) > room {
+                device.tile().reuse_dropped()?;
+                in_flight = 0;
+            }
+            Ok(())
+        })?;
+        Ok(found.then_some(published))
     }
 }
 
@@ -169,40 +209,56 @@ fn on_demote_capacity(tokens: usize, error: &Error) {
 impl PrefixDemote<Snapshot, HostSnapshot> for HostDemoter<'_> {
     type Error = Error;
 
+    /// Copy `hot` out and return its KV pages to the ledger: without the snapshot nothing can
+    /// reuse them, whether or not the copy succeeded.
     fn demote(
         &mut self,
         tokens: &[u32],
         hot: Snapshot,
     ) -> StdResult<Option<(HostSnapshot, u64)>, Error> {
-        let device = self.device;
+        let paged = hot.target.pages();
+        let copied = self.copy_out(tokens, hot);
+        if paged && let Some(pool) = self.slots.as_deref_mut() {
+            pool.drop_prefix_pages(tokens)?;
+        }
+        copied
+    }
+}
+
+impl HostDemoter<'_> {
+    fn copy_out(
+        &mut self,
+        tokens: &[u32],
+        hot: Snapshot,
+    ) -> StdResult<Option<(HostSnapshot, u64)>, Error> {
         let token_count = tokens.len();
         let mut sink = HostSink::Parked(self.shelf.pack());
         if hot.target.pages()
             && let Some(pool) = self.slots.as_deref()
             && !self.can_gather(pool, token_count, hot.bytes())
         {
+            tracing::debug!(
+                target: "infer::cuda",
+                tokens = token_count,
+                gathered_bytes = pool.gathered_bytes(token_count).0,
+                available_bytes = self.available_bytes,
+                "dropping GPU prefix: no room to gather its pages"
+            );
             return Ok(None);
         }
         let published_kv = if hot.target.pages() {
-            match self.slots.as_deref_mut() {
-                Some(pool) => {
-                    handle_demote_result(pool.export_published_kv(tokens, device), |error| {
-                        on_demote_capacity(token_count, error);
-                        Ok(())
-                    })?
-                }
-                None => return Ok(None),
-            }
+            handle_demote_result(self.copy_pages(&mut sink, tokens), |error| {
+                on_demote_capacity(token_count, error);
+                Ok(())
+            })?
         } else {
             None
         };
-        let Some(target) = handle_demote_result(
-            hot.target.to_host(&mut sink, published_kv.as_ref()),
-            |error| {
+        let Some(target) =
+            handle_demote_result(hot.target.to_host(&mut sink, published_kv), |error| {
                 on_demote_capacity(token_count, error);
                 Ok(())
-            },
-        )?
+            })?
         else {
             return Ok(None);
         };
@@ -303,6 +359,18 @@ impl PrefixStore {
             );
         }
         pruned
+    }
+
+    /// Return pages the ledger keeps for prefixes without a page-backed snapshot here: nothing
+    /// could reuse them, and they would make the pool look full. Must not run while a step holds
+    /// snapshots it has not published yet.
+    /// # Errors
+    /// Propagates ledger ownership errors.
+    pub fn release_unheld_pages(&self, pool: &mut SlotPool) -> Result<()> {
+        let hot = self.cache.hot();
+        pool.retain_prefix_pages(|tokens| {
+            hot.contains_where(tokens, |snapshot| snapshot.target.pages())
+        })
     }
 
     /// Drop one hot-tier snapshot directly under VRAM pressure with zero temporary GPU allocation.
@@ -499,8 +567,10 @@ impl PrefixStore {
 /// Why a matching host snapshot was left alone: nothing was restored or uploaded.
 #[derive(Clone, Copy)]
 pub(super) enum Refusal {
-    /// The slot's pools could not lease the rows it covers.
-    Pages,
+    /// The target pool could not lease this many more pages without those cached prefixes hold.
+    Pages(usize),
+    /// The draft's own pool has no pages for the rows it covers.
+    DraftPages,
     /// The device has less than this many bytes to spare for its upload.
     Memory(u64),
 }
@@ -516,10 +586,18 @@ pub(super) struct Restore<'a> {
     pub reserved: u64,
     /// Available device bytes reported by the memory ledger.
     pub available_bytes: u64,
+    /// Whether leasing rows may take the pages of cached prefixes, which then are lost.
+    pub takes_cached_pages: bool,
     /// Set when the hook failed before restoring anything; the prompt can prefill instead.
     pub refusal: Option<Refusal>,
 }
 impl Restore<'_> {
+    /// Whether KV may be copied in. A slot-resident sequence that already holds tokens may share
+    /// their pages with others, so its rows are never overwritten.
+    const fn takes_copied_rows(&self) -> bool {
+        self.sequence.home.is_none() || self.sequence.record.tokens.is_empty()
+    }
+
     /// Lease the slot pages a copied (not page-backed) target or draft snapshot's rows land in,
     /// before anything is restored or uploaded.
     /// # Errors
@@ -534,6 +612,18 @@ impl Restore<'_> {
         else {
             return Ok(());
         };
+        if target_copied {
+            // An empty sequence may still map pages it shared before a reset.
+            target.shed_pages(slot)?;
+        }
+        let missing = target.pages_missing(Some(slot), target_rows);
+        if target_copied && !self.takes_cached_pages && target.lease_reclaims(missing) {
+            self.refusal = Some(Refusal::Pages(missing));
+            return Err(Error::new(
+                ErrorCode::Capacity,
+                "cached prefixes hold the pages a restored prefix needs",
+            ));
+        }
         let target_leased = !target_copied || target.grow(slot, target_rows, self.device)?;
         let draft_leased = match draft_pool.as_deref_mut() {
             Some(pool) if draft_copied => pool.grow(slot, draft_rows, self.device)?,
@@ -543,11 +633,66 @@ impl Restore<'_> {
         if target_leased && draft_leased {
             return Ok(());
         }
-        self.refusal = Some(Refusal::Pages);
+        self.refusal = Some(if target_leased {
+            Refusal::DraftPages
+        } else {
+            Refusal::Pages(missing)
+        });
         Err(Error::new(
             ErrorCode::Capacity,
             "slot pages for a restored prefix are exhausted",
         ))
+    }
+
+    /// Bring a page-backed snapshot back into `slot`'s own pages cache by cache, then reuse it as
+    /// one, so a card nearly full of KV needs room for the unpaged state and one cache only.
+    fn reuse_cold_paged(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        cold: &HostSnapshot,
+    ) -> Result<ColdRestore<usize, Snapshot>> {
+        let rows = tokens.len();
+        let unpaged = cold.bytes.saturating_sub(cold.target.published_bytes());
+        let largest = match self.pools.as_ref() {
+            Some((target, _)) => target.gathered_bytes(rows).1,
+            None => return Err(Error::invariant("slot-resident restore pool")),
+        };
+        self.spare(unpaged.saturating_add(largest))?;
+        self.lease_copied_rows(
+            (true, cold.draft.is_some()),
+            (rows, rows.saturating_sub(MTP_KV_OFFSET)),
+        )?;
+        let room = self
+            .available_bytes
+            .saturating_sub(self.reserved.saturating_add(unpaged));
+        let device = self.device;
+        let Some((target, _)) = self.pools.as_mut() else {
+            return Err(Error::invariant("slot-resident restore pool"));
+        };
+        let promoted = cold
+            .target
+            .fill_pages(&PageFill {
+                device,
+                pool: target,
+                slot,
+                rows,
+                room,
+            })
+            .and_then(|()| cold.to_device_paged(device))
+            .inspect_err(|error| {
+                if classify_best_effort_prefix_error(error) {
+                    self.refusal = Some(Refusal::Memory(unpaged.saturating_add(largest)));
+                }
+            })?;
+        if !target.publish_pages(slot, tokens)? {
+            return Err(Error::invariant("restored prefix pages were not published"));
+        }
+        let output = self.reuse(tokens, &promoted)?;
+        Ok(ColdRestore {
+            output,
+            promoted: Some((promoted, unpaged)),
+        })
     }
 
     /// Check that the ledger has room for `bytes` more without taking memory promised to others.
@@ -587,7 +732,8 @@ impl PrefixReuse<Snapshot> for Restore<'_> {
             (None, None) => true,
             _ => false,
         };
-        pages
+        (snapshot.target.pages() || self.takes_copied_rows())
+            && pages
             && tokens.len() > self.sequence.record.tokens.len()
             && tokens.len() <= self.sequence.record.capacity
             && self.sequence.speculation.is_some() == snapshot.draft.is_some()
@@ -711,7 +857,8 @@ impl PrefixTier<Snapshot, HostSnapshot> for Restore<'_> {
             (None, None) => true,
             _ => false,
         };
-        tokens.len() > self.sequence.record.tokens.len()
+        self.takes_copied_rows()
+            && tokens.len() > self.sequence.record.tokens.len()
             && tokens.len() <= self.sequence.record.capacity
             && self.sequence.speculation.is_some() == cold.draft.is_some()
             && ring_matches
@@ -726,6 +873,11 @@ impl PrefixTier<Snapshot, HostSnapshot> for Restore<'_> {
         tokens: &[u32],
         cold: &HostSnapshot,
     ) -> Result<ColdRestore<usize, Snapshot>> {
+        if let Some(slot) = self.sequence.home
+            && cold.target.published_bytes() > 0
+        {
+            return self.reuse_cold_paged(slot, tokens, cold);
+        }
         // A host snapshot restores by copy: reserve what it needs before uploading it.
         self.spare(cold.bytes)?;
         let matched = tokens.len();

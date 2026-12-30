@@ -9,6 +9,10 @@ use infer_executor::logical_kv_blocks as platform_logical_kv_blocks;
 use infer_ir::{KvCacheInspection, OutputReadout, PageGrowth, TokenBuffer};
 use std::result::Result as StdResult;
 
+/// Tries to restore a prefix: one as things are, one after freeing device memory, and one after
+/// freeing pages.
+const RESTORE_ATTEMPTS: usize = 3;
+
 impl CudaExecutor {
     pub(super) fn prepare_state_reservation(
         &mut self,
@@ -189,28 +193,39 @@ impl CudaExecutor {
             .get(&state)
             .is_none_or(|sequence| sequence.home.is_none());
         let scratch = self.loaded.pending_prompt_scratch_bytes(private)?;
-        let refusal = match self.restore_prefix(state, tokens, maximum, scratch)? {
-            Ok(matched) => return Ok(matched),
-            Err(refusal) => refusal,
-        };
-        // Older prefixes make room for the one a request wants now.
-        if let Refusal::Memory(bytes) = refusal
-            && self.free_prefix_memory(scratch.saturating_add(bytes))?
-        {
-            let restored = self.restore_prefix(state, tokens, maximum, scratch)?;
-            return Ok(restored.unwrap_or(0));
+        // Older prefixes make room for the one a request wants now: first for its upload, then
+        // for its pages, and what could not be parked is given up last.
+        let mut takes_cached_pages = false;
+        for _ in 0..RESTORE_ATTEMPTS {
+            match self.restore_prefix(state, tokens, maximum, (scratch, takes_cached_pages))? {
+                Ok(matched) => {
+                    self.release_unheld_pages()?;
+                    return Ok(matched);
+                }
+                Err(Refusal::Memory(bytes))
+                    if self.free_prefix_memory(scratch.saturating_add(bytes))? =>
+                {
+                    self.loaded.device().tile().reuse_dropped()?;
+                }
+                Err(Refusal::Pages(pages)) if !takes_cached_pages => {
+                    self.park_prefixes_for(pages);
+                    takes_cached_pages = true;
+                }
+                Err(Refusal::Memory(_) | Refusal::Pages(_) | Refusal::DraftPages) => break,
+            }
         }
         Ok(0)
     }
 
     /// Restore the longest cached prefix, keeping `scratch` device bytes free beside the
-    /// headroom, or say why the match could not be restored.
+    /// headroom, or say why the match could not be restored. `takes_cached_pages` lets it reclaim
+    /// pages of cached prefixes that were not parked.
     fn restore_prefix(
         &mut self,
         state: StateId,
         tokens: &TokenBuffer,
         maximum: usize,
-        scratch: u64,
+        (scratch, takes_cached_pages): (u64, bool),
     ) -> Result<StdResult<usize, Refusal>> {
         self.sync_ledger_dynamic();
         let available_bytes = self.ledger.available_bytes();
@@ -240,6 +255,7 @@ impl CudaExecutor {
             draft_model,
             reserved: scratch,
             available_bytes,
+            takes_cached_pages,
             refusal: None,
         };
         match self.prefix.reuse(tokens, maximum, &mut restore) {

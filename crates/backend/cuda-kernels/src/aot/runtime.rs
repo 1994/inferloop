@@ -630,6 +630,15 @@ impl Device {
         self.driver.release_unused()
     }
 
+    /// Let stream-ordered allocations made from here on reuse the memory of buffers already
+    /// parked, restored or copied and dropped. Kernels queued afterwards wait for those copies on
+    /// the device; the host does not.
+    /// # Errors
+    /// Fails while the stream captures or when the driver refuses the ordering.
+    pub fn reuse_dropped(&self) -> Result<()> {
+        self.driver.follow_bulk_copies()
+    }
+
     /// Release any transfer owners whose stream batch has already completed.
     /// # Errors
     /// Returns driver event-query errors or a poisoned queue error.

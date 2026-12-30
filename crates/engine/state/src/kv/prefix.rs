@@ -179,6 +179,30 @@ impl<P: KvPrefix> KvPages<P> {
             }
         }
     }
+    /// Forget the cached prefix of exactly `tokens` and return the pages only it held.
+    /// # Errors
+    /// Returns stale-lease or reference underflow errors if page ownership is inconsistent.
+    pub fn drop_prefix(&mut self, tokens: &[u32]) -> Result<()> {
+        self.retain_prefixes(|cached| cached != tokens)
+    }
+    /// Forget every cached prefix `keep` refuses and return the pages only those held.
+    /// # Errors
+    /// Returns stale-lease or reference underflow errors if page ownership is inconsistent.
+    pub fn retain_prefixes(&mut self, keep: impl Fn(&[u32]) -> bool) -> Result<()> {
+        // Prefixes of one conversation share pages, and a release names each page once.
+        let mut dropped = Vec::new();
+        let _ = self.prefixes.retain_entries(|cached, prefix| {
+            let kept = keep(cached);
+            if !kept {
+                dropped.push(prefix.blocks().to_vec());
+            }
+            kept
+        });
+        self.coalesce_pins.retain(|pinned| keep(pinned));
+        dropped
+            .iter()
+            .try_for_each(|blocks| self.pool.release(blocks))
+    }
     /// Pin an exact cached prefix so cold eviction skips it.
     pub fn pin_prefix(&mut self, tokens: &[u32]) -> bool {
         self.prefixes.pin(tokens)

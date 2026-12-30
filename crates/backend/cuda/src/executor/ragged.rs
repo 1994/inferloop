@@ -340,6 +340,13 @@ impl CudaExecutor {
         tasks: &[ExecutionTask],
         selected: &[RaggedItem],
     ) -> Result<Vec<OwnedSegment>> {
+        if let Some(pool) = self.slots.as_ref() {
+            let missing = selected
+                .iter()
+                .map(|item| pool.pages_missing(Some(item.slot), item.start_pos + item.token_count))
+                .sum();
+            self.park_prefixes_for(missing);
+        }
         let device = self.loaded.device();
         let mut owned = Vec::with_capacity(selected.len());
         for item in selected {

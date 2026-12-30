@@ -307,6 +307,10 @@ impl<Hot, Cold, M: PrefixPolicy> TieredPrefixCache<Hot, Cold, M> {
         for victim in outcome.evicted {
             let victim_session = victim.session;
             let victim = victim.snapshot;
+            // A newer snapshot of the same prefix replaced this one and may share its storage.
+            if self.hot.contains(&victim.tokens) {
+                continue;
+            }
             if let Some((cold_value, cold_bytes)) = demoter.demote(&victim.tokens, victim.value)?
                 && self.cold.can_publish(&victim.tokens, cold_bytes)?
             {
@@ -476,7 +480,10 @@ impl<Hot, Cold, M: PrefixPolicy> TieredPrefixCache<Hot, Cold, M> {
             return Ok(None);
         };
         self.cold_hits = self.cold_hits.saturating_add(1);
+        // The host tier keeps its copy, so a promotion must not push out a hot entry, which has
+        // none.
         if let Some((hot_value, hot_bytes)) = promoted
+            && self.hot.has_room(hot_bytes)
             && self
                 .hot
                 .can_publish(&adapter.matched_tokens, hot_bytes)

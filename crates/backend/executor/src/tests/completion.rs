@@ -12,6 +12,7 @@ use std::thread;
 
 fn task(request: u64, state: u64) -> Result<ExecutionTask> {
     Ok(ExecutionTask {
+        next_prefix: None,
         plain_greedy: false,
         publish_prefix: None,
         request: RequestId::new(request)?,

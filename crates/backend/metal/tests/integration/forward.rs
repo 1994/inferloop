@@ -165,6 +165,7 @@ fn complete_task(
         program,
         &Arc::new(step),
         &[ExecutionTask {
+            next_prefix: None,
             generated_tokens: 0,
             plain_greedy,
             publish_prefix: None,

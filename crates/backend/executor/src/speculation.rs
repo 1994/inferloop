@@ -398,6 +398,19 @@ pub const fn draft_ingest_skip(position: usize, count: usize, ingest_from: usize
     if end < count { end } else { count }
 }
 
+/// The next snapshot boundary at or after `chunk_end`: the one its task publishes, or, once that
+/// is behind, the one a later task of the prompt will.
+#[must_use]
+pub fn window_boundary(
+    publish: Option<usize>,
+    next_prefix: Option<usize>,
+    chunk_end: usize,
+) -> Option<usize> {
+    publish
+        .filter(|&boundary| boundary >= chunk_end)
+        .or(next_prefix)
+}
+
 /// The next position at or after `chunk_end` whose draft ring window this chunk must fill: an
 /// explicit snapshot `boundary`, an opportunistic `granularity` checkpoint, or the prompt's own
 /// end `total_end`.
@@ -409,7 +422,7 @@ pub fn draft_window_end(
     granularity: Option<usize>,
 ) -> usize {
     let mut target = boundary
-        .filter(|&boundary| boundary > chunk_end)
+        .filter(|&boundary| boundary >= chunk_end)
         .map_or(total_end, |boundary| boundary.min(total_end));
     if let Some(step) = granularity
         && step > 0

@@ -75,6 +75,7 @@ fn greedy(logits: &[f32]) -> Result<u32> {
 
 fn task(state: StateId, tokens: ExecutionInput) -> ExecutionTask {
     ExecutionTask {
+        next_prefix: None,
         generated_tokens: 0,
         plain_greedy: false,
         publish_prefix: None,

@@ -1,6 +1,7 @@
 use crate::{
     SpeculationSession, TargetRollback, VerifyTransition, committed_len_after_verify,
     draft_ingest_skip, draft_window_end, settle_verify, unaccepted_tail, verified_model_output,
+    window_boundary,
 };
 use infer_core::{RequestId, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask, OutputReadout, Sampling, TokenBuffer};
@@ -8,6 +9,7 @@ use infer_speculation::TargetDecisions;
 
 fn decode_task(token: u32, position: usize, sampling: Option<Sampling>) -> ExecutionTask {
     ExecutionTask {
+        next_prefix: None,
         plain_greedy: sampling
             .as_ref()
             .is_some_and(|params| params.temperature == 0.0),
@@ -131,6 +133,7 @@ fn draft_candidates_enforces_alignment_capacity_cooldown_and_reset() -> Result<(
     // Prefill never proposes.
     let buffer = TokenBuffer::from(vec![1, 2, 3, 4]);
     let prefill = ExecutionTask {
+        next_prefix: None,
         plain_greedy: false,
         publish_prefix: None,
         request: RequestId::ONE,
@@ -331,4 +334,26 @@ fn draft_ingest_skip_and_window_end_cover_ring_windows_and_boundaries() {
     assert_eq!(draft_window_end(None, 1024, 10_000, Some(4096)), 4096);
     assert_eq!(draft_window_end(None, 5120, 10_000, Some(4096)), 8192);
     assert_eq!(draft_window_end(None, 9000, 10_000, Some(4096)), 10_000);
+}
+
+/// A prompt's last snapshot sits a few rows before its end, often one task after the chunk that
+/// starts the draft window it copies.
+#[test]
+fn a_task_before_the_last_boundary_keeps_the_rows_its_snapshot_copies() {
+    const RING: usize = 2048;
+    for (total, boundary) in [(24_156, 24_128), (24_421, 24_416), (23_898, 23_872)] {
+        let mut kept = vec![false; total];
+        for (start, end) in [(20_480, 22_528), (22_528, total)] {
+            let publish = (start + 1..=end).contains(&boundary).then_some(boundary);
+            let next = (boundary > end).then_some(boundary);
+            let ahead = window_boundary(publish, next, end);
+            let window_end = draft_window_end(ahead, end, total, Some(4096));
+            let skip = draft_ingest_skip(start, end - start, window_end - RING);
+            kept[start + skip..end].fill(true);
+        }
+        assert!(kept[boundary - RING..boundary].iter().all(|&row| row));
+        // A chunk that stops exactly at the boundary fills the whole window by itself.
+        let ahead = window_boundary(Some(boundary), Some(boundary + 1), boundary);
+        assert_eq!(draft_window_end(ahead, boundary, total, None), boundary);
+    }
 }
