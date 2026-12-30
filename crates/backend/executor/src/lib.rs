@@ -29,7 +29,8 @@ pub use completion::{
 pub use concurrency::{
     EncoderConcurrency, MAX_ENCODER_CONCURRENT_SEQS, PoolCaptureFallback, candidate_pool_capacity,
     derive_encoder_concurrency, effective_pool_envelope, logical_kv_blocks, pool_capture_fallback,
-    pool_retry_budget, pooled_envelope, roofline_concurrency_bound, should_restore_baseline_pool,
+    pool_retry_budget, pooled_envelope, prefix_reserve, roofline_concurrency_bound,
+    should_restore_baseline_pool, widest_self_funded,
 };
 pub use executor::{Executor, ModelBinding, RuntimeState};
 pub use flight::{CompletedStep, FlightId, StepCommit, StepFlight, StepPoll, StepTicket};

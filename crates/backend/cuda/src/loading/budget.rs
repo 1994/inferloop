@@ -16,7 +16,8 @@ use infer_core::{Error, Result};
 use infer_ir::{DataflowGraph, OutputReadout, StateRecipe};
 use infer_speculation::DraftPooling;
 use std::array::from_fn;
-use std::sync::OnceLock;
+use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock};
 
 /// Maximum share (`1/8 = 12.5%`) of the funded serving envelope that a prompt worker wider than
 /// [`BASE_WIDEST_PREFILL_LANES`] may consume in total worker, prompt scratch, and graph headroom.
@@ -225,6 +226,42 @@ pub(super) struct SequencePrices([[OnceLock<SequencePrice>; 2]; 2]);
 impl Default for SequencePrices {
     fn default() -> Self {
         Self(from_fn(|_| from_fn(|_| OnceLock::new())))
+    }
+}
+
+/// Pooled quotes already computed, by width, capacity, KV tokens and prompt width.
+///
+/// A quote walks the whole graph and depends on nothing else that changes after loading, while a
+/// plan compares many shapes: a large model spends seconds of host time on one plan otherwise, and
+/// a conversation that outgrows its pool waits for it.
+#[derive(Default)]
+pub(super) struct PooledQuotes(Mutex<BTreeMap<PoolShape, PooledServingQuote>>);
+
+/// Slots, tokens per slot, shared KV tokens and prompt rows of a quoted pool.
+pub(super) type PoolShape = (usize, usize, usize, usize);
+
+impl PooledQuotes {
+    /// Shapes kept before starting over; one plan compares far fewer.
+    const CAPACITY: usize = 4096;
+
+    /// The quote for `shape`, computed at most once while it is kept.
+    pub(super) fn get(
+        &self,
+        shape: PoolShape,
+        quote: impl FnOnce() -> Result<PooledServingQuote>,
+    ) -> Result<PooledServingQuote> {
+        let poisoned = |_| Error::invariant("pooled quote cache poisoned");
+        if let Some(known) = self.0.lock().map_err(poisoned)?.get(&shape) {
+            return Ok(*known);
+        }
+        let computed = quote()?;
+        let mut quotes = self.0.lock().map_err(poisoned)?;
+        if quotes.len() >= Self::CAPACITY {
+            quotes.clear();
+        }
+        quotes.insert(shape, computed);
+        drop(quotes);
+        Ok(computed)
     }
 }
 
@@ -688,7 +725,14 @@ impl LoadedModel {
                 .map(|draft| draft.weights().tree_budget),
             ragged_eligible: self.ragged_pool_prompt_width(prompt_width).is_some(),
         };
-        pooled_serving_quote_for(&model, profile, (width, capacity, kv_tokens, prompt_width))
+        self.pooled_quotes
+            .get((width, capacity, kv_tokens, prompt_width), || {
+                pooled_serving_quote_for(
+                    &model,
+                    profile,
+                    (width, capacity, kv_tokens, prompt_width),
+                )
+            })
     }
 
     /// Prompt width for quoting the pool's unified ragged batch program, or `None` when
