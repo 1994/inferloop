@@ -189,16 +189,19 @@ impl<P: KvPrefix> KvPages<P> {
     /// # Errors
     /// Returns stale-lease or reference underflow errors if page ownership is inconsistent.
     pub fn retain_prefixes(&mut self, keep: impl Fn(&[u32]) -> bool) -> Result<()> {
-        let mut blocks = Vec::new();
+        // Prefixes of one conversation share pages, and a release names each page once.
+        let mut dropped = Vec::new();
         let _ = self.prefixes.retain_entries(|cached, prefix| {
             let kept = keep(cached);
             if !kept {
-                blocks.extend_from_slice(prefix.blocks());
+                dropped.push(prefix.blocks().to_vec());
             }
             kept
         });
         self.coalesce_pins.retain(|pinned| keep(pinned));
-        self.pool.release(&blocks)
+        dropped
+            .iter()
+            .try_for_each(|blocks| self.pool.release(blocks))
     }
     /// Pin an exact cached prefix so cold eviction skips it.
     pub fn pin_prefix(&mut self, tokens: &[u32]) -> bool {

@@ -41,6 +41,7 @@ impl CudaExecutor {
                 .await
                 .map(|outputs| cut.outputs(outputs))
         };
+        let has_snapshots = !snapshots.is_empty();
         let step_snapshot_bytes = snapshots.iter().fold(0_u64, |sum, pending| {
             sum.saturating_add(pending.snapshot.bytes)
         });
@@ -94,7 +95,11 @@ impl CudaExecutor {
                     },
                     || {
                         profiling::idle_cause(IdleCause::Memory, || {
-                            self.relieve_prefix_pressure(step_snapshot_bytes)
+                            self.relieve_prefix_pressure(step_snapshot_bytes)?;
+                            if has_snapshots {
+                                self.release_unheld_pages()?;
+                            }
+                            Ok(())
                         })
                     },
                 )
@@ -115,7 +120,6 @@ impl CudaExecutor {
             return Ok(());
         }
         self.ensure_slot_pool();
-        self.release_unheld_pages()?;
         for state in self.states.values_mut() {
             state.program.release_retired_verification();
             if !state.poisoned {

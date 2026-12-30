@@ -1916,13 +1916,6 @@ impl SlotPool {
             .map_or(Ok(()), |paging| paging.pages.drop_prefix(tokens))
     }
 
-    /// Published prefixes the ledger holds.
-    pub(crate) fn published_prefixes(&self) -> usize {
-        self.paging
-            .as_ref()
-            .map_or(0, |paging| paging.pages.prefix_count())
-    }
-
     /// Return the pages of every published prefix `keep` refuses.
     /// # Errors
     /// Propagates ledger ownership errors.

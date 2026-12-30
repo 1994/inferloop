@@ -368,10 +368,6 @@ impl PrefixStore {
     /// Propagates ledger ownership errors.
     pub fn release_unheld_pages(&self, pool: &mut SlotPool) -> Result<()> {
         let hot = self.cache.hot();
-        let backed = hot.values().filter(|snapshot| snapshot.target.pages());
-        if pool.published_prefixes() <= backed.count() {
-            return Ok(());
-        }
         pool.retain_prefix_pages(|tokens| {
             hot.contains_where(tokens, |snapshot| snapshot.target.pages())
         })
@@ -596,6 +592,12 @@ pub(super) struct Restore<'a> {
     pub refusal: Option<Refusal>,
 }
 impl Restore<'_> {
+    /// Whether KV may be copied in. A slot-resident sequence that already holds tokens may share
+    /// their pages with others, so its rows are never overwritten.
+    const fn takes_copied_rows(&self) -> bool {
+        self.sequence.home.is_none() || self.sequence.record.tokens.is_empty()
+    }
+
     /// Lease the slot pages a copied (not page-backed) target or draft snapshot's rows land in,
     /// before anything is restored or uploaded.
     /// # Errors
@@ -610,6 +612,10 @@ impl Restore<'_> {
         else {
             return Ok(());
         };
+        if target_copied {
+            // An empty sequence may still map pages it shared before a reset.
+            target.shed_pages(slot)?;
+        }
         let missing = target.pages_missing(Some(slot), target_rows);
         if target_copied && !self.takes_cached_pages && target.lease_reclaims(missing) {
             self.refusal = Some(Refusal::Pages(missing));
@@ -726,7 +732,8 @@ impl PrefixReuse<Snapshot> for Restore<'_> {
             (None, None) => true,
             _ => false,
         };
-        pages
+        (snapshot.target.pages() || self.takes_copied_rows())
+            && pages
             && tokens.len() > self.sequence.record.tokens.len()
             && tokens.len() <= self.sequence.record.capacity
             && self.sequence.speculation.is_some() == snapshot.draft.is_some()
@@ -850,12 +857,7 @@ impl PrefixTier<Snapshot, HostSnapshot> for Restore<'_> {
             (None, None) => true,
             _ => false,
         };
-        // Paged KV is written into the slot's own pages, which a sequence that already holds
-        // tokens may share with others.
-        let writable = cold.target.published_bytes() == 0
-            || self.sequence.home.is_none()
-            || self.sequence.record.tokens.is_empty();
-        writable
+        self.takes_copied_rows()
             && tokens.len() > self.sequence.record.tokens.len()
             && tokens.len() <= self.sequence.record.capacity
             && self.sequence.speculation.is_some() == cold.draft.is_some()

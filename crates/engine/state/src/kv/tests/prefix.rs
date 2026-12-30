@@ -82,3 +82,30 @@ fn dropping_a_prefix_returns_only_its_own_pages() {
     manager.release(&held.blocks).unwrap();
     assert_eq!(manager.free_blocks(), 4);
 }
+
+/// Two turns of one conversation are cached over the same first page.
+#[test]
+fn prefixes_that_share_pages_are_dropped_together() {
+    let mut manager = KvPages::new(KvCacheConfig {
+        namespace: b"pages".to_vec(),
+        block_size: 2,
+        blocks: 4,
+        bytes_per_block: 4,
+        prefix_bytes: 64,
+        max_prefixes: 4,
+    })
+    .unwrap();
+    let blocks = manager.allocate(2).unwrap();
+    for (tokens, count) in [(vec![1, 2], 1), (vec![1, 2, 3, 4], 2)] {
+        manager
+            .publish_prefix(PageSnapshot {
+                tokens,
+                blocks: blocks[..count].to_vec(),
+            })
+            .unwrap();
+    }
+    manager.release(&blocks).unwrap();
+    assert_eq!((manager.free_blocks(), manager.prefix_count()), (2, 2));
+    manager.retain_prefixes(|_| false).unwrap();
+    assert_eq!((manager.free_blocks(), manager.prefix_count()), (4, 0));
+}
