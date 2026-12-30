@@ -421,7 +421,10 @@ impl CudaExecutor {
             // that request before it is submitted instead of quarantining the engine.
             media_prefill: false,
         };
-        let state_budget = hosted_embedding::fund_slots(
+        let hosted_embedding::StateFunding {
+            budget: state_budget,
+            states: maximum_states,
+        } = hosted_embedding::fund_slots(
             &mut loaded,
             state_budget,
             maximum_states,

@@ -33,6 +33,7 @@ use infer_ir::{DType, TensorNode, TensorSpec};
 use infer_ir::{
     DataflowGraph, DeviceTimingMode, OutputReadout, StateKind, TensorOp, TensorStorage,
 };
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -1479,5 +1480,41 @@ fn nvfp4_legacy_split_cell_formula_matches_prefill_split_k_layout() -> Result<()
     plan.add_projection(&PROJECTION_NVFP4_LEGACY_SPLIT, shape_b)?;
     let expected = (PREFILL_SPLIT_K * 32 * (256 + 512)) as u64 * F32;
     assert_eq!(plan.quote()?.fixed_bytes, expected);
+    Ok(())
+}
+
+#[test]
+fn a_pool_shape_is_quoted_once() -> Result<()> {
+    let quotes = PooledQuotes::default();
+    let computed = Cell::new(0);
+    let quote = |shape: PoolShape| {
+        quotes.get(shape, || {
+            computed.set(computed.get() + 1);
+            Ok(PooledServingQuote {
+                width: shape.0,
+                capacity: shape.1,
+                kv_tokens: shape.2,
+                prompt_width: shape.3,
+                target_pool: PoolStorage::default(),
+                target_pool_bytes: 0,
+                draft_pool_bytes: 0,
+                target_worker_bytes: 0,
+                draft_worker_bytes: 0,
+                target_homes_bytes: 0,
+                draft_homes_bytes: 0,
+                graph_headroom_bytes: 0,
+                total_bytes: 0,
+            })
+        })
+    };
+    for _ in 0..2 {
+        assert_eq!(quote((4, 8192, 0, 1024))?.width, 4);
+        assert_eq!(quote((4, 8192, 0, 2048))?.prompt_width, 2048);
+        assert_eq!(quote((8, 8192, 0, 1024))?.width, 8);
+    }
+    assert_eq!(computed.get(), 3);
+    let failing = quotes.get((1, 1, 1, 1), || Err(Error::invalid("no quote")));
+    assert!(failing.is_err());
+    assert_eq!(quote((1, 1, 1, 1))?.width, 1, "a failure is not kept");
     Ok(())
 }

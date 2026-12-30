@@ -317,6 +317,8 @@ impl Drafter {
     pub(super) const fn pooling_of(loaded: &LoadedModel) -> DraftPooling {
         if loaded.block_draft().is_some() {
             BlockDraftStrategy::POOLING
+        } else if loaded.self_draft().is_some() {
+            SelfDraftStrategy::POOLING
         } else if loaded.mtp_depth() > 0 {
             MtpHeadStrategy::POOLING
         } else {
