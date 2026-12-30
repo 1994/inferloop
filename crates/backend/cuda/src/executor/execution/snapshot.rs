@@ -482,6 +482,17 @@ impl CudaExecutor {
         Ok(true)
     }
 
+    /// Return pages cached for prefixes whose snapshots are gone. See
+    /// `release_unheld_pages` of the prefix store.
+    ///
+    /// # Errors
+    /// Propagates ledger ownership errors.
+    pub(in crate::executor) fn release_unheld_pages(&mut self) -> Result<()> {
+        self.slots
+            .as_mut()
+            .map_or(Ok(()), |pool| self.prefix.release_unheld_pages(pool))
+    }
+
     /// Park cached prefixes in host memory until slots can lease `pages` more without taking
     /// theirs. The page ledger would reclaim them on its own, but then the prefixes are lost and
     /// their conversations prefill again. Snapshots taken earlier in this step stay.

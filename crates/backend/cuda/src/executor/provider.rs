@@ -199,11 +199,14 @@ impl CudaExecutor {
         for _ in 0..RESTORE_ATTEMPTS {
             match self.restore_prefix(state, tokens, maximum, (scratch, takes_cached_pages))? {
                 Ok(matched) => {
-                    self.forget_unheld_pages(tokens, matched)?;
+                    self.release_unheld_pages()?;
                     return Ok(matched);
                 }
                 Err(Refusal::Memory(bytes))
-                    if self.free_prefix_memory(scratch.saturating_add(bytes))? => {}
+                    if self.free_prefix_memory(scratch.saturating_add(bytes))? =>
+                {
+                    self.loaded.device().tile().reuse_dropped()?;
+                }
                 Err(Refusal::Pages(pages)) if !takes_cached_pages => {
                     self.park_prefixes_for(pages);
                     takes_cached_pages = true;
@@ -212,20 +215,6 @@ impl CudaExecutor {
             }
         }
         Ok(0)
-    }
-
-    /// Drop the ledger entry of a prefix restored from the host whose snapshot did not enter the
-    /// hot tier: nothing could reuse those pages through it. The sequence keeps its own.
-    fn forget_unheld_pages(&mut self, tokens: &TokenBuffer, matched: usize) -> Result<()> {
-        let Some(prefix) = tokens.get(..matched).filter(|prefix| !prefix.is_empty()) else {
-            return Ok(());
-        };
-        if self.prefix.holds_hot(prefix) {
-            return Ok(());
-        }
-        self.slots
-            .as_mut()
-            .map_or(Ok(()), |pool| pool.drop_prefix_pages(prefix))
     }
 
     /// Restore the longest cached prefix, keeping `scratch` device bytes free beside the

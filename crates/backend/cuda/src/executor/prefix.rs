@@ -152,7 +152,11 @@ impl HostDemoter<'_> {
         let Some(pool) = self.slots.as_deref_mut() else {
             return Ok(None);
         };
-        let (_, largest) = pool.gathered_bytes(tokens.len());
+        let (total, largest) = pool.gathered_bytes(tokens.len());
+        if total > room {
+            // Copies of prefixes parked before this one have usually finished by now.
+            device.tile().reuse_dropped()?;
+        }
         let mut published = HostPublishedKv::default();
         let mut in_flight = 0_u64;
         let found = pool.export_published_kv(tokens, device, |id, cache| {
@@ -357,10 +361,20 @@ impl PrefixStore {
         pruned
     }
 
-    /// Whether the hot tier holds a snapshot of exactly `tokens`.
-    #[must_use]
-    pub fn holds_hot(&self, tokens: &[u32]) -> bool {
-        self.cache.hot().contains(tokens)
+    /// Return pages the ledger keeps for prefixes without a page-backed snapshot here: nothing
+    /// could reuse them, and they would make the pool look full. Must not run while a step holds
+    /// snapshots it has not published yet.
+    /// # Errors
+    /// Propagates ledger ownership errors.
+    pub fn release_unheld_pages(&self, pool: &mut SlotPool) -> Result<()> {
+        let hot = self.cache.hot();
+        let backed = hot.values().filter(|snapshot| snapshot.target.pages());
+        if pool.published_prefixes() <= backed.count() {
+            return Ok(());
+        }
+        pool.retain_prefix_pages(|tokens| {
+            hot.contains_where(tokens, |snapshot| snapshot.target.pages())
+        })
     }
 
     /// Drop one hot-tier snapshot directly under VRAM pressure with zero temporary GPU allocation.
@@ -836,7 +850,13 @@ impl PrefixTier<Snapshot, HostSnapshot> for Restore<'_> {
             (None, None) => true,
             _ => false,
         };
-        tokens.len() > self.sequence.record.tokens.len()
+        // Paged KV is written into the slot's own pages, which a sequence that already holds
+        // tokens may share with others.
+        let writable = cold.target.published_bytes() == 0
+            || self.sequence.home.is_none()
+            || self.sequence.record.tokens.is_empty();
+        writable
+            && tokens.len() > self.sequence.record.tokens.len()
             && tokens.len() <= self.sequence.record.capacity
             && self.sequence.speculation.is_some() == cold.draft.is_some()
             && ring_matches

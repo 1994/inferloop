@@ -249,6 +249,38 @@ fn tiered_prefix_cache_demotes_hot_victims_and_promotes_cold_hits() {
     assert_eq!(tiered.hot_hits, 1);
 }
 
+/// Republishing a prefix replaces its hot snapshot in place. The replaced one is not demoted: a
+/// demoter would release storage the new snapshot shares with it.
+#[test]
+fn republishing_a_prefix_does_not_demote_the_snapshot_it_replaces() {
+    struct Demoted(Vec<Vec<u32>>);
+    impl PrefixDemote<u32, u32> for Demoted {
+        type Error = infer_core::Error;
+        fn demote(&mut self, tokens: &[u32], hot: u32) -> Result<Option<(u32, u64)>, Self::Error> {
+            self.0.push(tokens.to_vec());
+            Ok(Some((hot, 10)))
+        }
+    }
+    let mut tiered =
+        TieredPrefixCache::with_policy(b"tier", 4, (100, 4), (100, 4), SnapshotScan).unwrap();
+    let mut demoted = Demoted(Vec::new());
+    for value in [1, 2] {
+        let _ = tiered
+            .publish_with(
+                PrefixSnapshot {
+                    tokens: vec![1, 2, 3, 4],
+                    value,
+                    bytes: 10,
+                },
+                &mut demoted,
+            )
+            .unwrap();
+    }
+    assert_eq!(demoted.0, Vec::<Vec<u32>>::new());
+    assert_eq!(tiered.hot().values().collect::<Vec<_>>(), [&2]);
+    assert_eq!(tiered.cold().len(), 0);
+}
+
 #[test]
 fn reuse_aware_eviction_prefers_evicting_shorter_cold_prefix_over_longer_prefix() {
     let mut cache = PrefixCache::with_policy(b"cost-aware", 4, 300, 2, SnapshotScan)

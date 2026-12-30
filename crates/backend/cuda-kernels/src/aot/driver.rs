@@ -951,10 +951,10 @@ impl Buffer {
         self.bytes
     }
 
-    /// Whether dropping the buffer queues its free behind the work already on both streams.
+    /// Whether dropping the buffer queues its free behind the work already on `device`'s streams.
     #[must_use]
-    pub const fn freed_in_order(&self) -> bool {
-        self.ordered
+    pub fn freed_in_order(&self, device: &Device) -> bool {
+        self.ordered && Arc::ptr_eq(&self.session, &device.session)
     }
 }
 

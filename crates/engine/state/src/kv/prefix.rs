@@ -183,15 +183,21 @@ impl<P: KvPrefix> KvPages<P> {
     /// # Errors
     /// Returns stale-lease or reference underflow errors if page ownership is inconsistent.
     pub fn drop_prefix(&mut self, tokens: &[u32]) -> Result<()> {
+        self.retain_prefixes(|cached| cached != tokens)
+    }
+    /// Forget every cached prefix `keep` refuses and return the pages only those held.
+    /// # Errors
+    /// Returns stale-lease or reference underflow errors if page ownership is inconsistent.
+    pub fn retain_prefixes(&mut self, keep: impl Fn(&[u32]) -> bool) -> Result<()> {
         let mut blocks = Vec::new();
         let _ = self.prefixes.retain_entries(|cached, prefix| {
-            let kept = cached != tokens;
+            let kept = keep(cached);
             if !kept {
                 blocks.extend_from_slice(prefix.blocks());
             }
             kept
         });
-        self.coalesce_pins.retain(|pinned| pinned != tokens);
+        self.coalesce_pins.retain(|pinned| keep(pinned));
         self.pool.release(&blocks)
     }
     /// Pin an exact cached prefix so cold eviction skips it.

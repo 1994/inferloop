@@ -115,6 +115,7 @@ impl CudaExecutor {
             return Ok(());
         }
         self.ensure_slot_pool();
+        self.release_unheld_pages()?;
         for state in self.states.values_mut() {
             state.program.release_retired_verification();
             if !state.poisoned {

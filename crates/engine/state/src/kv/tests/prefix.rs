@@ -75,5 +75,10 @@ fn dropping_a_prefix_returns_only_its_own_pages() {
     manager.drop_prefix(&[1, 2]).unwrap();
     assert_eq!((manager.free_blocks(), manager.prefix_count()), (3, 1));
     assert!(manager.attach_prefix(&[1, 2], 2).unwrap().is_none());
-    assert!(manager.attach_prefix(&[3, 4], 2).unwrap().is_some());
+    let held = manager.attach_prefix(&[3, 4], 2).unwrap().unwrap();
+    // Pages a sequence still maps outlive the cached prefix.
+    manager.retain_prefixes(|_| false).unwrap();
+    assert_eq!((manager.free_blocks(), manager.prefix_count()), (3, 0));
+    manager.release(&held.blocks).unwrap();
+    assert_eq!(manager.free_blocks(), 4);
 }

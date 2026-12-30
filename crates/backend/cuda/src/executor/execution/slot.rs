@@ -26,11 +26,11 @@ pub(in crate::executor) fn pages_exhausted() -> Error {
 /// rows `reach` gives each task.
 fn segment_pages<'a>(
     pool: &SlotPool,
-    bound: impl Iterator<Item = &'a (usize, usize)> + Clone,
+    bound: impl Iterator<Item = &'a (usize, usize)>,
     unbound: &[usize],
     reach: impl Fn(usize) -> usize,
 ) -> usize {
-    let free = pool.width().saturating_sub(bound.clone().count());
+    let free = pool.free_slots();
     bound
         .map(|&(index, slot)| (index, Some(slot)))
         .chain(unbound.iter().take(free).map(|&index| (index, None)))

@@ -307,6 +307,10 @@ impl<Hot, Cold, M: PrefixPolicy> TieredPrefixCache<Hot, Cold, M> {
         for victim in outcome.evicted {
             let victim_session = victim.session;
             let victim = victim.snapshot;
+            // A newer snapshot of the same prefix replaced this one and may share its storage.
+            if self.hot.contains(&victim.tokens) {
+                continue;
+            }
             if let Some((cold_value, cold_bytes)) = demoter.demote(&victim.tokens, victim.value)?
                 && self.cold.can_publish(&victim.tokens, cold_bytes)?
             {

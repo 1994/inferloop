@@ -130,7 +130,7 @@ impl<'a> Transfers<'a> {
             // sees them finish would only keep later copies from reusing it.
             if owner
                 .downcast_ref::<Memory>()
-                .is_some_and(Memory::freed_in_order)
+                .is_some_and(|memory| memory.freed_in_order(&self.device.driver))
             {
                 continue;
             }

@@ -504,11 +504,12 @@ impl Device {
         self.reap()
     }
 
-    /// The default build orders its copy stream here; parking in this build waits for its copy.
+    /// Let later allocations reuse the memory of buffers already copied and dropped. The default
+    /// build orders that on the device; this build waits for the copies.
     /// # Errors
-    /// Returns a device failure the completion query reports.
+    /// Returns device failures.
     pub fn reuse_dropped(&self) -> Result<()> {
-        self.reap()
+        self.release_unused()
     }
 
     /// Release what finished transfers retained, without waiting; a fence or synchronization of

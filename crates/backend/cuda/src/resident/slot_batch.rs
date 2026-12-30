@@ -1916,6 +1916,22 @@ impl SlotPool {
             .map_or(Ok(()), |paging| paging.pages.drop_prefix(tokens))
     }
 
+    /// Published prefixes the ledger holds.
+    pub(crate) fn published_prefixes(&self) -> usize {
+        self.paging
+            .as_ref()
+            .map_or(0, |paging| paging.pages.prefix_count())
+    }
+
+    /// Return the pages of every published prefix `keep` refuses.
+    /// # Errors
+    /// Propagates ledger ownership errors.
+    pub(crate) fn retain_prefix_pages(&mut self, keep: impl Fn(&[u32]) -> bool) -> Result<()> {
+        self.paging
+            .as_mut()
+            .map_or(Ok(()), |paging| paging.pages.retain_prefixes(keep))
+    }
+
     /// Whether the ledger still holds exactly this prefix's pages.
     pub(crate) fn holds_pages(&self, tokens: &[u32]) -> bool {
         self.paging.as_ref().is_some_and(|paging| {
