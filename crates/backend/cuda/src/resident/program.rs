@@ -1674,7 +1674,13 @@ impl DeviceProgram {
         rotary: Option<&[[usize; ROTARY_AXES]]>,
         read_logits: bool,
     ) -> Result<super::BatchOutput> {
-        block_on(self.prefill_media_chunk_async(tokens, position, media, rotary, read_logits))
+        block_on(self.prefill_media_chunk_async(
+            tokens,
+            position,
+            media,
+            rotary,
+            (read_logits, batch::HiddenReadout::None),
+        ))
     }
 
     pub(crate) async fn prefill_media_chunk_async(
@@ -1683,7 +1689,7 @@ impl DeviceProgram {
         position: usize,
         media: MediaRows<'_>,
         rotary: Option<&[[usize; ROTARY_AXES]]>,
-        read_logits: bool,
+        (read_logits, hidden_readout): (bool, batch::HiddenReadout),
     ) -> Result<super::BatchOutput> {
         let MediaRows {
             embeddings,
@@ -1745,7 +1751,7 @@ impl DeviceProgram {
                 &self.device,
                 tokens,
                 position,
-                read_logits,
+                (read_logits, hidden_readout),
                 batch::PromptOverrides {
                     lanes: &overrides,
                     rotary,

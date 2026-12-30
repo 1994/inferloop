@@ -74,11 +74,7 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
             .begin_resource(infer_spi::ResourceCommand::Prefix {
                 state,
                 tokens: record.prefix_key().clone(),
-                maximum: record
-                    .context
-                    .len()
-                    .saturating_sub(1)
-                    .min(record.context.prompt.len()),
+                maximum: record.reusable_prefix_limit(),
             }) {
             Ok(ticket) => ticket,
             Err(error) if error.code == infer_core::ErrorCode::Capacity => return Ok(()),

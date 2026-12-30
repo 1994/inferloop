@@ -190,7 +190,8 @@ impl CudaExecutor {
     }
 
     /// Reserve a sequence whose prompt carries media: a slot when one fits it, charged for the
-    /// encoded rows the request owns until its prompt is done. Media prompts do not speculate.
+    /// encoded rows the request owns until its prompt is done. In a slot a block draft follows
+    /// it; a draft head, which would embed the media tokens itself, does not.
     pub(super) fn reserve_media(
         &mut self,
         id: StateId,
@@ -253,7 +254,8 @@ impl CudaExecutor {
         self.resolve_request_pool(id, capacity, readout)?;
         let media_bytes = self.media_footprint(media)?;
         self.prepare_reservation_for(capacity, readout, media_bytes)?;
-        if self.reserve_home(id, capacity, readout, allow_speculation, media_bytes)? {
+        let drafts = allow_speculation || media.is_some() && self.drafter.follows_media();
+        if self.reserve_home(id, capacity, readout, drafts, media_bytes)? {
             return Ok(());
         }
         let private_verification =
@@ -329,6 +331,7 @@ impl CudaExecutor {
                 record: SequenceRecord::new(capacity, readout),
                 budget,
                 media_budget: media_bytes,
+                media_pending: media_bytes,
                 hidden: Vec::new(),
                 media: None,
                 rotary_base: 0,
@@ -440,6 +443,7 @@ impl CudaExecutor {
         state.verification_priced = private_verification;
         state.budget = budget;
         state.media_budget = media_budget;
+        state.media_pending = media_budget;
         state.hidden.clear();
         state.media = None;
         state.rotary_base = 0;
@@ -676,6 +680,7 @@ impl CudaExecutor {
         state.media = None;
         state.budget = retained_budget;
         state.media_budget = 0;
+        state.media_pending = 0;
         if let (Some(draft), Some(engine)) = (state.draft.take(), self.drafter.model()) {
             engine.release(&draft.cursor);
         }
@@ -850,6 +855,7 @@ impl CudaExecutor {
                 // The pool paid for the slot's storage and programs when it was built.
                 budget: media_bytes,
                 media_budget: media_bytes,
+                media_pending: media_bytes,
                 hidden: Vec::new(),
                 media: None,
                 rotary_base: 0,

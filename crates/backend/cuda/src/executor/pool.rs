@@ -215,6 +215,11 @@ impl CudaExecutor {
     pub(super) fn make_room(&mut self, needed: u64, scratch: u64) -> Result<()> {
         self.prefix.prune_orphaned_paged(self.slots.as_ref());
         let active = self.active_budget()?;
+        // Admitted media that is not encoded yet has a claim on memory the driver still calls free.
+        let pending = self
+            .states
+            .values()
+            .fold(0_u64, |sum, state| sum.saturating_add(state.media_pending));
         loop {
             let facts = RoomFacts {
                 needed,
@@ -223,7 +228,7 @@ impl CudaExecutor {
                 cached: self.pool.bytes,
                 prefix: self.prefix.bytes(),
                 budget: self.budget,
-                physical: self.physical_available()?,
+                physical: self.physical_available()?.saturating_sub(pending),
                 sequences: self.states.len() + self.pool.entries.len(),
                 maximum_sequences: self.maximum_states,
                 has_cached: !self.pool.entries.is_empty(),

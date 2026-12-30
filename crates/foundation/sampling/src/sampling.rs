@@ -1,7 +1,7 @@
 //! Deterministic sampling reuses worker-local storage and selects only the requested top K.
 use crate::draft::DraftDistribution;
 use infer_core::{Error, Result};
-use infer_ir::Sampling;
+use infer_ir::{Sampling, is_media_key};
 use std::cmp::Ordering;
 
 mod mask;
@@ -88,7 +88,8 @@ pub fn sample_reusing(
 ///
 /// `generated` is the committed output and `pending` the tokens proposed after it in the same
 /// step (a draft chain or the verified prefix so far). Both count as output, so callers pass the
-/// two slices instead of concatenating them.
+/// two slices instead of concatenating them. Media positions of `prompt` may hold their
+/// [`infer_ir::MediaPlan`] keys, which name no token and are not penalized.
 #[derive(Default, Clone, Copy)]
 pub struct SamplingHistory<'a> {
     pub prompt: &'a [u32],
@@ -367,7 +368,7 @@ fn penalties(
         (history.generated, output),
         (history.pending, output),
     ] {
-        for token in tokens {
+        for token in tokens.iter().filter(|&&token| !is_media_key(token)) {
             let index =
                 usize::try_from(*token).map_err(|_| Error::invalid("history token overflow"))?;
             let mark = scratch

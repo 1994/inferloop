@@ -645,6 +645,45 @@ fn memory_blocked_decode_preempts_even_when_another_request_is_feasible() {
     }
 }
 
+/// Only prompt steps carry the media plan, so a preempted media request that resumes from a cached
+/// prefix must run a prompt token again; a text request may resume right after its prompt.
+#[test]
+fn a_resumed_media_request_keeps_a_prompt_token_to_run() -> Result<()> {
+    const PROMPT: usize = 4;
+    for with_media in [false, true] {
+        let mut engine = Engine::new(
+            backend().multimodal(),
+            support::model(ModelId::ONE),
+            PrecisionPlan::f32(),
+            &registry(),
+            RuntimeConfig::default(),
+        )?;
+        let mut asked = request(1, PROMPT);
+        asked.workload = Workload::Generate { max_new_tokens: 4 };
+        if with_media && let RequestInput::Sequence { media, .. } = &mut asked.input {
+            media.push(MediaInput {
+                id: MediaId::ONE,
+                modality: Modality::Image,
+                content_digest: "fixture".into(),
+                item: Some(MediaItem {
+                    modality: Modality::Image,
+                    pixels: Arc::<[f32]>::from([0.5]).into(),
+                    grid: (1, 1, 1),
+                    span: 0..1,
+                }),
+            });
+        }
+        engine.submit(asked.clone())?;
+        engine.tick(0)?;
+        engine.quiesce(1)?;
+        let record = engine.request(asked.id)?;
+        assert!(record.context.len() > PROMPT);
+        let kept = usize::from(with_media);
+        assert_eq!(record.reusable_prefix_limit(), PROMPT - kept);
+    }
+    Ok(())
+}
+
 #[test]
 fn media_payload_remains_available_and_charged_when_prefill_is_replayed() -> Result<()> {
     use std::sync::Arc;

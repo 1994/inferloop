@@ -146,6 +146,8 @@ struct Sequence {
     budget: u64,
     /// Request-owned vision working set, released after the device drains.
     media_budget: u64,
+    /// The part of `media_budget` not allocated yet: all of it until the media is encoded.
+    media_pending: u64,
     poisoned: bool,
     slot: Option<SlotLease>,
     /// Whether `budget` included private verification storage; a slot-lease credit and a

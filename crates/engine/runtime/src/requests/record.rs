@@ -134,6 +134,18 @@ impl RequestRecord {
             .as_ref()
             .map_or(&self.context.prompt, |media| media.identity())
     }
+    /// The longest cached prefix this request may resume from: one token of its context stays to
+    /// run. For media that is a prompt token, since the positions of all that follows come from
+    /// the media plan, which only prompt steps carry.
+    #[must_use]
+    pub fn reusable_prefix_limit(&self) -> usize {
+        let prompt = self.context.prompt.len();
+        if self.media.is_some() {
+            prompt.saturating_sub(1)
+        } else {
+            self.context.len().saturating_sub(1).min(prompt)
+        }
+    }
     /// Where the next prompt chunk must stop: the prefix stop while it is still ahead, then the
     /// end of the prompt, then the end of the context.
     #[must_use]

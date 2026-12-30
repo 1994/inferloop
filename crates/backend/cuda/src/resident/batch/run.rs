@@ -846,7 +846,7 @@ impl BatchGraph {
         device: &CudaDevice,
         tokens: &[u32],
         position: usize,
-        read_logits: bool,
+        (read_logits, hidden_readout): (bool, HiddenReadout),
         overrides: PromptOverrides<'_>,
     ) -> Result<BatchOutput> {
         if overrides.lanes.len() != tokens.len() {
@@ -857,7 +857,7 @@ impl BatchGraph {
             tokens,
             position,
             Some(read_logits),
-            HiddenReadout::None,
+            hidden_readout,
             overrides,
         )
         .await

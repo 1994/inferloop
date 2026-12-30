@@ -286,7 +286,7 @@ impl Sequence {
     ) -> Result<ModelOutput> {
         self.passed = None;
         if let Some(plan) = task.media.as_ref() {
-            return self.run_media(task, plan, loaded).await;
+            return self.run_media(task, plan, loaded, engine).await;
         }
         let tokens = task.tokens.delta(self.record.tokens.len())?;
         let readout = task.tokens.readout();

@@ -6,6 +6,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 mod identity;
+pub use identity::is_media_key;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Modality {

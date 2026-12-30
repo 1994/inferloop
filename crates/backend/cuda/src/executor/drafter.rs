@@ -413,6 +413,12 @@ impl Drafter {
         }
     }
 
+    /// Whether the draft can follow a prompt with media: a block draft reads only the target's
+    /// feature rows, while a head embeds each prompt token itself.
+    pub(super) const fn follows_media(&self) -> bool {
+        matches!(self, Self::Model(_))
+    }
+
     /// Read-only access to the draft model for prefix snapshot export and restoration.
     pub(super) fn model_ref(&self) -> Option<&Engine> {
         match self {
