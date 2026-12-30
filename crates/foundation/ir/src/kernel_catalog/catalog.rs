@@ -1,9 +1,9 @@
 //! A backend's validated set of cells, and the one resolution rule every consumer shares.
-use super::cell::{CellFamily, CellId, KernelCell};
-use super::evaluate::{CellScenario, CellTarget, Rejection};
+use super::cell::{CellFamily, CellId, KernelCell, Phase};
+use super::evaluate::{AttentionGeometry, CellScenario, CellTarget, Rejection};
 use super::provenance::{CellProvenance, CellSource};
 use super::selection::{AttentionConstraints, SelectionGroup};
-use crate::hardware::{KernelCompatibilityEntry, KernelTierStatus};
+use crate::hardware::{KernelCompatibilityEntry, KernelTierStatus, KvCacheEncoding};
 use infer_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -161,6 +161,25 @@ impl KernelCatalog {
     #[must_use]
     pub fn by_id(&self, id: CellId) -> Option<&'static KernelCell> {
         self.cells.iter().copied().find(|cell| cell.id() == id)
+    }
+
+    /// Whether some cell of `family` that runs on `target` reads a `kv` cache for `shape` in
+    /// `phase`, under any numeric profile.
+    #[must_use]
+    pub fn reads_kv(
+        &self,
+        (family, phase): (CellFamily, Phase),
+        kv: KvCacheEncoding,
+        shape: &AttentionGeometry,
+        target: &CellTarget,
+    ) -> bool {
+        self.cells().iter().any(|cell| {
+            cell.family() == family
+                && cell.phases().contains(phase)
+                && cell.reads_kv_heads(kv, shape.head_dim)
+                && cell.geometry().accepts(shape)
+                && cell.runs_on(target)
+        })
     }
 
     /// Every cell of `scenario.family` that passes all scenario and device hard constraints on

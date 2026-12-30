@@ -90,7 +90,7 @@ pub(super) fn load(
     match options.kv_cache {
         Some(KvCacheEncoding::Fp8E4m3) => {
             let kv_phase = phase::Phase::start("kv_scales", "uploading KV scales");
-            weights.kv_scales = kv_scales::load(package)?;
+            weights.kv_scales = fp8_scales(package)?;
             kv_phase.finish();
         }
         Some(encoding @ (KvCacheEncoding::F16 | KvCacheEncoding::Bf16)) => {
@@ -630,24 +630,31 @@ fn draft_kv_scales(graph: &DataflowGraph) -> BTreeMap<TensorId, [f32; 2]> {
     unit_kv_scales(graph)
 }
 
-/// Unit scales for every attention state of `graph`.
-/// Per-tensor global scales of NVFP4 KV: a calibrated FP8 scale maps the tensor's range onto
-/// E4M3's maximum, so dividing it by E2M1's maximum lets the block scales span the same range;
-/// an uncalibrated checkpoint multiplies by one.
-fn nvfp4_global_scales(package: &mut QuantizedPackage) -> Result<BTreeMap<TensorId, [f32; 2]>> {
+/// FP8 KV scales: the calibrated ones a checkpoint declares, else one, as vLLM stores FP8 KV of
+/// an uncalibrated checkpoint.
+fn fp8_scales(package: &mut QuantizedPackage) -> Result<BTreeMap<TensorId, [f32; 2]>> {
     if package.declared_kv_cache()? == Some(KvCacheEncoding::Fp8E4m3) {
-        let mut scales = kv_scales::load(package)?;
-        for pair in scales.values_mut() {
-            for scale in pair {
-                *scale /= E2M1_MAX;
-            }
-        }
-        Ok(scales)
+        kv_scales::load(package)
     } else {
         Ok(unit_kv_scales(&package.graph))
     }
 }
 
+/// Per-tensor global scales of NVFP4 KV: a calibrated FP8 scale maps the tensor's range onto
+/// E4M3's maximum, so dividing it by E2M1's maximum lets the block scales span the same range;
+/// an uncalibrated checkpoint multiplies by one.
+fn nvfp4_global_scales(package: &mut QuantizedPackage) -> Result<BTreeMap<TensorId, [f32; 2]>> {
+    let calibrated = package.declared_kv_cache()? == Some(KvCacheEncoding::Fp8E4m3);
+    let mut scales = fp8_scales(package)?;
+    if calibrated {
+        for scale in scales.values_mut().flatten() {
+            *scale /= E2M1_MAX;
+        }
+    }
+    Ok(scales)
+}
+
+/// Unit scales for every attention state of `graph`.
 fn unit_kv_scales(graph: &DataflowGraph) -> BTreeMap<TensorId, [f32; 2]> {
     graph
         .nodes

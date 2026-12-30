@@ -110,16 +110,12 @@ const FLASHINFER_BF16_KV: &[KvCacheEncoding] = &[
     KvCacheEncoding::Fp8E4m3,
     KvCacheEncoding::NvFp4,
 ];
-/// The scalar paged KV encodings; the paged sparse kernel reads each natively.
+/// Head widths whose NVFP4 rows keep the eight-value loads of the paged kernels word aligned: a
+/// 64-value row is 36 bytes.
+const NVFP4_HEAD_DIMS: DimSet = DimSet::OneOf(&[64, 128, 256]);
+/// Every paged KV encoding, block-quantized NVFP4 included; the canonical dense paged attention
+/// and the paged sparse attention read each natively.
 const PAGED_KV: &[KvCacheEncoding] = &[
-    KvCacheEncoding::F32,
-    KvCacheEncoding::F16,
-    KvCacheEncoding::Bf16,
-    KvCacheEncoding::Fp8E4m3,
-];
-/// Every paged KV encoding, block-quantized NVFP4 included; the canonical dense paged
-/// attention reads each natively.
-const DENSE_PAGED_KV: &[KvCacheEncoding] = &[
     KvCacheEncoding::F32,
     KvCacheEncoding::F16,
     KvCacheEncoding::Bf16,
@@ -131,7 +127,11 @@ pub const QSA_HEAD_DIM: usize = 256;
 /// Most query heads one KV head of the QSA kernel serves.
 pub const QSA_MAX_QUERY_GROUP: usize = 16;
 /// Cache encodings the QSA kernel reads; others run the paged sparse kernel.
-const QSA_KV: &[KvCacheEncoding] = &[KvCacheEncoding::Fp8E4m3, KvCacheEncoding::Bf16];
+const QSA_KV: &[KvCacheEncoding] = &[
+    KvCacheEncoding::NvFp4,
+    KvCacheEncoding::Fp8E4m3,
+    KvCacheEncoding::Bf16,
+];
 /// The FP16 `FlashInfer` profile serves FP8 target caches only.
 const FLASHINFER_F16_KV: &[KvCacheEncoding] = &[KvCacheEncoding::Fp8E4m3];
 
@@ -680,7 +680,8 @@ pub const ATTENTION_PREFILL_CANONICAL: KernelCell = KernelCell::new(
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
 )
 .serves(PREFILL, CANONICAL_PROFILES)
-.reads_kv(DENSE_PAGED_KV)
+.reads_kv(PAGED_KV)
+.limits_kv(KvCacheEncoding::NvFp4, NVFP4_HEAD_DIMS)
 .accepts(CANONICAL_GEOMETRY);
 
 /// Paged split-KV decode, one row per sequence or per lane of a lane batch.
@@ -695,7 +696,8 @@ pub const ATTENTION_DECODE_SPLIT_KV: KernelCell = KernelCell::new(
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
 )
 .serves(DECODE, CANONICAL_PROFILES)
-.reads_kv(DENSE_PAGED_KV)
+.reads_kv(PAGED_KV)
+.limits_kv(KvCacheEncoding::NvFp4, NVFP4_HEAD_DIMS)
 .accepts(CANONICAL_GEOMETRY)
 .allocates(DECODE_PARTIALS);
 
@@ -708,7 +710,8 @@ pub const ATTENTION_DECODE_SINGLE_BLOCK: KernelCell = KernelCell::new(
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
 )
 .serves(DECODE, CANONICAL_PROFILES)
-.reads_kv(DENSE_PAGED_KV)
+.reads_kv(PAGED_KV)
+.limits_kv(KvCacheEncoding::NvFp4, NVFP4_HEAD_DIMS)
 .accepts(CellGeometry {
     lanes: DimSet::OneOf(&[1]),
     ..CANONICAL_GEOMETRY
@@ -723,7 +726,8 @@ pub const ATTENTION_DECODE_LANES: KernelCell = KernelCell::new(
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
 )
 .serves(DECODE, CANONICAL_PROFILES)
-.reads_kv(DENSE_PAGED_KV)
+.reads_kv(PAGED_KV)
+.limits_kv(KvCacheEncoding::NvFp4, NVFP4_HEAD_DIMS)
 .accepts(CellGeometry {
     query_group: DimSet::UpTo(GROUPED_ROWS),
     ..CANONICAL_GEOMETRY
@@ -761,7 +765,8 @@ pub const ATTENTION_VERIFY_GROUPED: KernelCell = KernelCell::new(
     cuda(CudaCellRequirements::portable(FATBIN_SM80, CUDA_11_8)),
 )
 .serves(VERIFY, CANONICAL_PROFILES)
-.reads_kv(DENSE_PAGED_KV)
+.reads_kv(PAGED_KV)
+.limits_kv(KvCacheEncoding::NvFp4, NVFP4_HEAD_DIMS)
 .accepts(CellGeometry {
     lanes: DimSet::OneOf(&[VERIFY_LANES]),
     query_group: DimSet::UpTo(STACKED_LANE_ROWS),
@@ -810,7 +815,7 @@ pub const fn grouped_verify_geometry(
     }
 }
 
-/// `FlashInfer` sparse attention: one head width, a bounded query group, FP8 or BF16 caches.
+/// `FlashInfer` sparse attention: one head width, a bounded query group, NVFP4, FP8 or BF16 caches.
 pub const SPARSE_ATTENTION_FLASHINFER_QSA: KernelCell = KernelCell::new(
     CellId::new("sparse_attention.flashinfer_qsa"),
     CellFamily::SPARSE_ATTENTION,
@@ -837,6 +842,7 @@ pub const SPARSE_ATTENTION_PAGED: KernelCell = KernelCell::new(
 )
 .serves(SPARSE_PHASES, BF16)
 .reads_kv(PAGED_KV)
+.limits_kv(KvCacheEncoding::NvFp4, NVFP4_HEAD_DIMS)
 .allocates(SPARSE_SELECTION_SCRATCH);
 
 pub const DRAFT_FUSION_BATCHED: KernelCell = KernelCell::new(

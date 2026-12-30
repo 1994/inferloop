@@ -6,6 +6,7 @@
 #include "common/math.cuh"
 #include "common/pdl.cuh"
 #include "common/reduce.cuh"
+#include "infer_kv_nvfp4.h"
 
 namespace {
 

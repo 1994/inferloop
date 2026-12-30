@@ -35,23 +35,36 @@ __device__ __forceinline__ bool qsa_better(float sa, int ia, float sb, int ib) {
     return (sa > sb) || (sa == sb && ia < ib);
 }
 
-__device__ __forceinline__ float qsa_load_f32(const float* p, int64_t idx, float) {
-    return p[idx];
+// Each loader reads value `d` of KV row `row`, `dim` values wide.
+__device__ __forceinline__ float qsa_load_f32(
+    const float* p, int64_t row, int dim, int d, float) {
+    return p[row * dim + d];
 }
 
-__device__ __forceinline__ float qsa_load_f16(const uint16_t* p, int64_t idx, float) {
-    return f16_to_f32(p[idx]);
+__device__ __forceinline__ float qsa_load_f16(
+    const uint16_t* p, int64_t row, int dim, int d, float) {
+    return f16_to_f32(p[row * dim + d]);
 }
 
-__device__ __forceinline__ float qsa_load_bf16(const uint16_t* p, int64_t idx, float) {
-    return bf16_to_f32(p[idx]);
+__device__ __forceinline__ float qsa_load_bf16(
+    const uint16_t* p, int64_t row, int dim, int d, float) {
+    return bf16_to_f32(p[row * dim + d]);
 }
 
-__device__ __forceinline__ float qsa_load_fp8(const uint8_t* p, int64_t idx, float scale) {
-    return e4m3_to_f32(p[idx]) * scale;
+__device__ __forceinline__ float qsa_load_fp8(
+    const uint8_t* p, int64_t row, int dim, int d, float scale) {
+    return e4m3_to_f32(p[row * dim + d]) * scale;
 }
 
-template <typename KvT, float (*LoadFn)(const KvT*, int64_t, float)>
+__device__ __forceinline__ float qsa_load_nvfp4(
+    const uint8_t* p, int64_t row, int dim, int d, float scale) {
+    const uint8_t* bytes = p + row * infer_nvfp4_row_bytes(dim);
+    const uint32_t code = bytes[d / 2] >> ((d & 1) * INFER_NIBBLE_BITS);
+    const float half_scale = infer_ue4m3_value(bytes[dim / 2 + d / INFER_NVFP4_BLOCK]) * 0.5f;
+    return infer_e2m1_value(code, half_scale) * scale;
+}
+
+template <typename KvT, float (*LoadFn)(const KvT*, int64_t, int, int, float)>
 __device__ void qsa_attend_impl(
     float* __restrict__ out,
     const float* __restrict__ query,
@@ -106,13 +119,13 @@ __device__ void qsa_attend_impl(
     const int64_t kv_head_base = static_cast<int64_t>(kv_head) * cache_rows;
 
     auto attend_phys = [&](int phys_row) {
-        const int64_t kv_base = (kv_head_base + phys_row) * head_dim;
+        const int64_t kv_row = kv_head_base + phys_row;
         float part = 0.0f;
 #pragma unroll
         for (int i = 0; i < QSA_MAX_HEAD_DIM_PER_LANE; ++i) {
             const int d = lane + i * WARP;
             if (d < head_dim) {
-                part += q_reg[i] * LoadFn(keys, kv_base + d, key_scale);
+                part += q_reg[i] * LoadFn(keys, kv_row, head_dim, d, key_scale);
             }
         }
         const float score = warp_sum(part) * attn_scale;
@@ -123,7 +136,7 @@ __device__ void qsa_attend_impl(
         for (int i = 0; i < QSA_MAX_HEAD_DIM_PER_LANE; ++i) {
             const int d = lane + i * WARP;
             if (d < head_dim) {
-                acc[i] = acc[i] * alpha + beta * LoadFn(values, kv_base + d, value_scale);
+                acc[i] = acc[i] * alpha + beta * LoadFn(values, kv_row, head_dim, d, value_scale);
             }
         }
         l = l * alpha + beta;
@@ -321,6 +334,37 @@ __global__ void qsa_attend_fp8(
     int table_width) {
     await_predecessor();
     qsa_attend_impl<uint8_t, qsa_load_fp8>(
+        out, query, keys, values, selected_blocks, selected_counts, metadata, table, rule, rows,
+        query_heads, kv_heads, head_dim, window, compress, top_blocks, kv_block, cache_rows,
+        attn_scale, key_scale, value_scale, group_rows, table_width);
+}
+
+__global__ void qsa_attend_nvfp4(
+    float* __restrict__ out,
+    const float* __restrict__ query,
+    const uint8_t* __restrict__ keys,
+    const uint8_t* __restrict__ values,
+    const int* __restrict__ selected_blocks,
+    const int* __restrict__ selected_counts,
+    const int* __restrict__ metadata,
+    const int* __restrict__ table,
+    int rule,
+    int rows,
+    int query_heads,
+    int kv_heads,
+    int head_dim,
+    int window,
+    int compress,
+    int top_blocks,
+    int kv_block,
+    int cache_rows,
+    float attn_scale,
+    float key_scale,
+    float value_scale,
+    int group_rows,
+    int table_width) {
+    await_predecessor();
+    qsa_attend_impl<uint8_t, qsa_load_nvfp4>(
         out, query, keys, values, selected_blocks, selected_counts, metadata, table, rule, rows,
         query_heads, kv_heads, head_dim, window, compress, top_blocks, kv_block, cache_rows,
         attn_scale, key_scale, value_scale, group_rows, table_width);

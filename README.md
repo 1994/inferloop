@@ -61,7 +61,7 @@ The `model` field must match the ID returned by `GET /v1/models` (customizable v
 
 - **Safetensors:** weights are memory-mapped and loaded directly. Tokenizer and chat template are read from the same directory.
 - **GGUF:** decoder quantized weights remain quantized in VRAM and execute on custom grouped-integer and fused MoE CUDA kernels; encoder GGUF weights bind into resident BF16 storage at load. Tokenizer and chat template are reconstructed from GGUF metadata.
-- **KV cache:** `f32`, `f16`, or `fp8` via `--kv-cache-dtype`. GGUF models default to `f16`; Safetensors models follow the checkpoint unless overridden.
+- **KV cache:** `f32`, `f16`, `bf16`, `fp8`, or `nvfp4` via `--kv-cache-dtype`. On CUDA the default follows the weights: NVFP4 checkpoints store NVFP4 (4-bit) KV, FP8 checkpoints store FP8 KV, GGUF models store `f16`, and the rest store what the checkpoint declares or `bf16`.
 
 Unsupported architectures fail explicitly at load. Validate a checkpoint before serving with `infer inspect-package --package <path>`.
 
@@ -102,7 +102,7 @@ Performance is an acceptance criterion for every change. The [performance tuning
 | `--max-model-len TOKENS` | Context per sequence (prompt + output); defaults to the model limit |
 | `--max-num-seqs N` | Cap on concurrent sequences |
 | `--gpu-memory-utilization F` | Fraction of device memory the engine may use |
-| `--kv-cache-dtype f32\|f16\|fp8` | KV cache storage dtype |
+| `--kv-cache-dtype f32\|f16\|bf16\|fp8\|nvfp4` | KV cache storage dtype |
 | `--quantize-projections off\|fp8\|nvfp4` | Re-encode large floating-point projections as FP8 or NVFP4 while loading: faster, lossy, off by default (CUDA) |
 | `--num-speculative-tokens N\|auto` | MTP draft depth; `0` disables MTP |
 | `--draft-model PATH` | Separate `DFlash2` draft package (CUDA) |
