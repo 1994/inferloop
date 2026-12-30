@@ -156,12 +156,12 @@ fn query_maps_describe_the_copies_upstream_encodes() -> Result<()> {
     let bf16 = kernel(Fa3Precision::Bf16, 64, false)?.query_map(&operands(16, 4, -1));
     assert_eq!(bf16.element, TensorMapElement::Bf16);
     assert_eq!(bf16.extents, [64, 512, 16]);
-    assert_eq!(bf16.strides, [2048, 128]);
+    assert_eq!(bf16.strides, [2, 2048, 128]);
     assert_eq!(bf16.tile, [64, 192, 1]);
     let fp8 = kernel(Fa3Precision::Fp8, 256, false)?.query_map(&operands(8, 2, -1));
     assert_eq!(fp8.element, TensorMapElement::Byte);
     assert_eq!(fp8.extents, [256, 512, 8]);
-    assert_eq!(fp8.strides, [2048, 256]);
+    assert_eq!(fp8.strides, [1, 2048, 256]);
     assert_eq!(fp8.tile, [128, 128, 1]);
     Ok(())
 }

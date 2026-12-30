@@ -27,6 +27,7 @@ pub const FLASHINFER_PREFILL_ARTIFACT: &str = "flashinfer-prefill";
 pub const FLASHINFER_FA3_ARTIFACT: &str = "flashinfer-fa3-sm90a";
 /// Name of the Hopper `sm_90a` build artifact holding the wide-tile FA3 prefill kernels.
 pub const FLASH_ATTENTION_3_ARTIFACT: &str = "flash-attention-3-sm90a";
+pub const DEEPGEMM_ARTIFACT: &str = "deepgemm-sm90a";
 /// Name of the Hopper `sm_90a` build artifact holding the CUTLASS WGMMA FMHA kernels.
 pub const CUTLASS_FMHA_SM90A_ARTIFACT: &str = "cutlass-fmha-sm90a";
 /// Head dimensions instantiated by the Hopper `sm_90a` FA3 BF16 prefill kernels.
@@ -370,6 +371,21 @@ pub const PROJECTION_FP8_BLOCK_CUBLASLT: KernelCell = KernelCell::new(
     ..CellGeometry::ANY
 });
 
+/// The Hopper tile kernels that replace `cublasLt` for the block-128 FP8 shapes they run faster.
+pub const PROJECTION_FP8_BLOCK_DEEPGEMM: KernelCell = KernelCell::new(
+    CellId::new("projection.fp8_block.deepgemm_sm90a"),
+    CellFamily::PROJECTION,
+    KernelFramework::DeepGemm,
+    "sm90_fp8_gemm_1d2d",
+    cuda(CudaCellRequirements::specialized(SM90A, CUDA_12_4).calls(VendorLib::CublasLt)),
+)
+.serves(PREFILL_OR_DECODE, FP8_BLOCK)
+.accepts(CellGeometry {
+    columns: DimSet::MultipleOf(FP8_BLOCK_GEMV_ALIGN),
+    ..CellGeometry::ANY
+})
+.loads(DEEPGEMM_ARTIFACT);
+
 pub const PROJECTION_FP8_CHANNEL_CUBLASLT: KernelCell = KernelCell::new(
     CellId::new("projection.fp8_channel.cublaslt"),
     CellFamily::PROJECTION,
@@ -539,6 +555,24 @@ pub const ATTENTION_PREFILL_FA3_WIDE: KernelCell = KernelCell::new(
     CellFamily::ATTENTION,
     KernelFramework::FlashAttention,
     "FlashAttnFwdSm90 (FA3 BF16 paged, wide KV tile)",
+    cuda(CudaCellRequirements::specialized(SM90A, CUDA_12_0)),
+)
+.serves(PREFILL, BF16)
+.reads_kv(&[KvCacheEncoding::Bf16])
+.accepts(CellGeometry {
+    head_dims: DimSet::OneOf(&[FA3_WIDE_HEAD_DIM]),
+    ..FA3_BF16_GEOMETRY
+})
+.loads(FLASH_ATTENTION_3_ARTIFACT)
+.allocates(FA3_STAGING);
+
+/// The wide KV tile over rows gathered into the program's staging first, where hardware tensor
+/// copies load them.
+pub const ATTENTION_PREFILL_FA3_GATHERED: KernelCell = KernelCell::new(
+    CellId::new("attention.prefill.fa3_sm90a_gathered"),
+    CellFamily::ATTENTION,
+    KernelFramework::FlashAttention,
+    "FlashAttnFwdSm90 (FA3 BF16 gathered KV, wide KV tile)",
     cuda(CudaCellRequirements::specialized(SM90A, CUDA_12_0)),
 )
 .serves(PREFILL, BF16)
@@ -888,6 +922,7 @@ pub static CELLS: &[&KernelCell] = &[
     &PROJECTION_FP8_BLOCK_NATIVE,
     &PROJECTION_FP8_BLOCK_WMMA,
     &PROJECTION_FP8_BLOCK_CUBLASLT,
+    &PROJECTION_FP8_BLOCK_DEEPGEMM,
     &PROJECTION_FP8_CHANNEL_CUBLASLT,
     &PROJECTION_FP8_CHANNEL_MMA,
     &PROJECTION_NVFP4_GEMV,
@@ -899,6 +934,7 @@ pub static CELLS: &[&KernelCell] = &[
     &ATTENTION_PREFILL_FA3_BF16,
     &ATTENTION_PREFILL_FA3_FP8,
     &ATTENTION_PREFILL_FA3_WIDE,
+    &ATTENTION_PREFILL_FA3_GATHERED,
     &ATTENTION_PREFILL_CUTLASS_FMHA_SM90A,
     &ATTENTION_PREFILL_FLASHINFER_BF16,
     &ATTENTION_PREFILL_FLASHINFER_F16,

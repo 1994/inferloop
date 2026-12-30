@@ -4,8 +4,8 @@ use infer_core::{Error, Result};
 use infer_cuda_kernels::contract::Arch;
 use infer_cuda_kernels::contract::catalog::{
     ATTENTION_PREFILL_CUTLASS_FMHA_SM90A, ATTENTION_PREFILL_FA3_BF16, ATTENTION_PREFILL_FA3_FP8,
-    ATTENTION_PREFILL_FA3_WIDE, ATTENTION_PREFILL_FLASHINFER_BF16, KV_PAGE_TOKENS,
-    catalog as cuda_catalog,
+    ATTENTION_PREFILL_FA3_GATHERED, ATTENTION_PREFILL_FA3_WIDE, ATTENTION_PREFILL_FLASHINFER_BF16,
+    KV_PAGE_TOKENS, catalog as cuda_catalog,
 };
 use infer_ir::kernel_catalog::{
     AttentionGeometry, CellFamily, CellScenario, CellTarget, KernelCatalog, KernelCell,
@@ -73,6 +73,8 @@ pub enum Variant {
     FlashInferFa3,
     /// FA3 with the wide KV tile, for 256-column heads over a BF16 cache.
     Fa3Wide,
+    /// The wide tile over cache rows gathered into contiguous staging first.
+    Fa3Gathered,
     CutlassFmha,
 }
 
@@ -83,6 +85,7 @@ impl Variant {
             Self::FlashInfer => "flashinfer",
             Self::FlashInferFa3 => "flashinfer-fa3",
             Self::Fa3Wide => "fa3-wide",
+            Self::Fa3Gathered => "fa3-gathered",
             Self::CutlassFmha => "cutlass-fmha",
         }
     }
@@ -94,6 +97,7 @@ impl Variant {
             Self::FlashInfer => &ATTENTION_PREFILL_FLASHINFER_BF16,
             Self::FlashInferFa3 => &ATTENTION_PREFILL_FA3_BF16,
             Self::Fa3Wide => &ATTENTION_PREFILL_FA3_WIDE,
+            Self::Fa3Gathered => &ATTENTION_PREFILL_FA3_GATHERED,
             Self::CutlassFmha => &ATTENTION_PREFILL_CUTLASS_FMHA_SM90A,
         }
     }
@@ -106,6 +110,8 @@ impl Variant {
             Some(Self::FlashInferFa3)
         } else if id == ATTENTION_PREFILL_FA3_WIDE.id() {
             Some(Self::Fa3Wide)
+        } else if id == ATTENTION_PREFILL_FA3_GATHERED.id() {
+            Some(Self::Fa3Gathered)
         } else if id == ATTENTION_PREFILL_CUTLASS_FMHA_SM90A.id() {
             Some(Self::CutlassFmha)
         } else if id == ATTENTION_PREFILL_FLASHINFER_BF16.id() {

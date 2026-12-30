@@ -864,6 +864,22 @@ impl Support {
             .can_record_shape(self.scratch.as_ref(), extents, bf16_output)
     }
 
+    /// Time the Hopper tile kernels against `cublasLt` on a synthetic product of `extents`.
+    pub(crate) fn compare_block(&mut self, extents: [usize; GEMM_RANK]) -> Result<BlockComparison> {
+        self.block_fp8.compare(
+            self.context.as_ref(),
+            &self.device,
+            &self.kernels,
+            &mut self.scratch,
+            extents,
+        )
+    }
+
+    /// Whether a Hopper tile kernel, not `cublasLt`, computes the BF16 block product of this shape.
+    pub(crate) fn uses_block_tile(&self, extents: [usize; GEMM_RANK]) -> bool {
+        self.block_fp8.uses_tile(extents)
+    }
+
     pub(crate) fn can_record_block(&self, gemm: BlockGemm<'_>) -> bool {
         self.block_fp8.can_record(self.scratch.as_ref(), gemm)
     }
@@ -1274,7 +1290,7 @@ fn ensure_workspace_slot(
 mod block_fp8;
 pub mod dense_bf16;
 pub mod nvfp4;
-pub use block_fp8::{BlockGemm, BlockOutput};
+pub use block_fp8::{BlockComparison, BlockGemm, BlockOutput, TileTime};
 
 /// Probe and cache once per device whether `cublasLt` block-scaled FP8 passes self-verification.
 pub fn probe_block_fp8(device: &CudaDevice) -> bool {

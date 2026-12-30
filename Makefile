@@ -23,7 +23,7 @@ help:
 	@echo '  make local-build                     # native release CLI with auto-discovered host SDK/CUDA'
 	@echo '  make local-build CUDA_ARCH=native    # fast single-SM CUDA build for the local GPU (e.g. sm_90a)'
 	@echo '  make check-env                       # verify host toolchain, CUDA/CMake/Ninja|Make/Python/g++, SDK, and optional Zig'
-	@echo '  make check-hopper                    # build and run sm_90a hopper-attention-check'
+	@echo '  make check-hopper                    # build and run the sm_90a attention and projection checks'
 	@echo 'Target & packaging pipelines (Linux/CUDA or macOS/Metal):'
 	@echo '  make build TARGET=<rust-target>[.<glibc>]'
 	@echo '  make test-package | package TARGET=<rust-target>[.<glibc>]'
@@ -64,6 +64,8 @@ check-env:
 check-hopper:
 	$(CARGO) run --locked --quiet -p infer-build -- local-build --cuda-arch sm_90a --package infer-backend-cuda --example hopper-attention-check $(LOCAL_BUILD_ARGS)
 	"$${CARGO_TARGET_DIR:-target}/release/examples/hopper-attention-check"
+	$(CARGO) run --locked --quiet -p infer-build -- local-build --cuda-arch sm_90a --package infer-backend-cuda --example hopper-projection-check $(LOCAL_BUILD_ARGS)
+	"$${CARGO_TARGET_DIR:-target}/release/examples/hopper-projection-check"
 
 # Recursive Make expansion is deliberately avoided: each package action sequences
 # target checks -> Zig release -> archive -> integrity/native smoke -> publication.

@@ -2,9 +2,10 @@ use crate::launch::attention_mma::Arithmetic;
 use crate::launch::attention_mma::catalog::*;
 use infer_core::Result;
 use infer_cuda_kernels::contract::catalog::{
-    ATTENTION_PREFILL_CUTLASS_FMHA_SM90A, ATTENTION_PREFILL_FA3_BF16, ATTENTION_PREFILL_FA3_WIDE,
-    ATTENTION_PREFILL_FLASHINFER_BF16, CUTLASS_FMHA_SM90A_ARTIFACT, FLASH_ATTENTION_3_ARTIFACT,
-    FLASHINFER_FA3_ARTIFACT, FLASHINFER_PREFILL_ARTIFACT, KV_PAGE_TOKENS,
+    ATTENTION_PREFILL_CUTLASS_FMHA_SM90A, ATTENTION_PREFILL_FA3_BF16,
+    ATTENTION_PREFILL_FA3_GATHERED, ATTENTION_PREFILL_FA3_WIDE, ATTENTION_PREFILL_FLASHINFER_BF16,
+    CUTLASS_FMHA_SM90A_ARTIFACT, FLASH_ATTENTION_3_ARTIFACT, FLASHINFER_FA3_ARTIFACT,
+    FLASHINFER_PREFILL_ARTIFACT, KV_PAGE_TOKENS,
 };
 use infer_ir::kernel_catalog::{
     ArtifactSet, AttentionGeometry, CellTarget, CudaTarget, MeasuredEvidence, TargetDevice,
@@ -24,6 +25,7 @@ fn hardware_candidates_cover_sm80_plus_architectures() {
         &[
             Variant::FlashInferFa3,
             Variant::Fa3Wide,
+            Variant::Fa3Gathered,
             Variant::CutlassFmha,
             Variant::FlashInfer,
         ]
@@ -86,7 +88,7 @@ fn query_heads() -> [AttentionGeometry; 2] {
 }
 
 #[test]
-fn only_measured_evidence_puts_the_wide_tile_ahead_of_the_default() {
+fn only_measured_evidence_puts_a_wide_tile_ahead_of_the_default() {
     let hopper = hopper();
     let [dim256, dim128] = query_heads();
     let bf16 = Some(KvCacheEncoding::Bf16);
@@ -95,13 +97,20 @@ fn only_measured_evidence_puts_the_wide_tile_ahead_of_the_default() {
         vec![
             Variant::FlashInferFa3,
             Variant::Fa3Wide,
+            Variant::Fa3Gathered,
             Variant::FlashInfer
         ]
     );
-    assert!(!Variant::eligible_on(&hopper, Some(dim128), bf16).contains(&Variant::Fa3Wide));
+    let narrow = Variant::eligible_on(&hopper, Some(dim128), bf16);
+    assert!(!narrow.contains(&Variant::Fa3Wide) && !narrow.contains(&Variant::Fa3Gathered));
     assert_eq!(
         Variant::resolve_on(&hopper, Some(dim256), bf16, &[]),
         Some(Variant::FlashInferFa3)
+    );
+    let gathered = MeasuredEvidence::for_cell(&ATTENTION_PREFILL_FA3_GATHERED, &hopper).unwrap();
+    assert_eq!(
+        Variant::resolve_on(&hopper, Some(dim256), bf16, &[gathered]),
+        Some(Variant::Fa3Gathered)
     );
     let wide = MeasuredEvidence::for_cell(&ATTENTION_PREFILL_FA3_WIDE, &hopper).unwrap();
     assert_eq!(

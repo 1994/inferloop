@@ -6,6 +6,7 @@ set(INFER_KERNELS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/kernels")
 set(INFER_KERNEL_API_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../kernel-api/include")
 set(INFER_FLASHINFER_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/flashinfer/include")
 set(INFER_FLASH_ATTENTION_3_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/flash-attention-3")
+set(INFER_DEEPGEMM_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/deepgemm/deep_gemm/include")
 set(INFER_CUTLASS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cutlass")
 set(INFER_NVCC_COMPILE_SCRIPT "${INFER_REPO_ROOT}/tools/cuda/nvcc_compile.py")
 
@@ -315,7 +316,7 @@ endfunction()
 
 function(infer_add_fatbin)
     cmake_parse_arguments(ARG
-        "SM90_PTX;ONLY_SM90A;INCLUDE_KERNEL_API;NO_ASSERT;FLASHINFER;FLASH_ATTENTION_3;CUTLASS"
+        "SM90_PTX;ONLY_SM90A;INCLUDE_KERNEL_API;NO_ASSERT;FLASHINFER;FLASH_ATTENTION_3;DEEPGEMM;CUTLASS"
         "NAME;SOURCE;MIN_SM;FP_MODE;SPILL_BYTES"
         ""
         ${ARGN}
@@ -348,6 +349,9 @@ function(infer_add_fatbin)
         # Third-party vendored FlashInfer (`d64` on `sm_100a`) allocates a single 8B local reload slot.
         set(_target_spill_limit "8")
         list(APPEND _flags --use_fast_math "-Xptxas=-v")
+    elseif(ARG_FP_MODE STREQUAL "PROD" AND ARG_SPILL_BYTES)
+        # Warnings are errors here, so a target with a stated spill limit leaves it to the script.
+        list(APPEND _flags "-Xptxas=-v" "${_infer_host_strict_flag}")
     elseif(ARG_FP_MODE STREQUAL "PROD")
         list(APPEND _flags "-Xptxas=-v,--warn-on-spills" "${_infer_host_strict_flag}")
     else()
@@ -366,6 +370,9 @@ function(infer_add_fatbin)
     endif()
     if(ARG_FLASH_ATTENTION_3)
         list(APPEND _flags -isystem "${INFER_FLASH_ATTENTION_3_DIR}")
+    endif()
+    if(ARG_DEEPGEMM)
+        list(APPEND _flags --expt-extended-lambda -isystem "${INFER_DEEPGEMM_INCLUDE_DIR}")
     endif()
     if(ARG_NO_ASSERT)
         # A device `assert` is a call, and `ptxas` serializes every asynchronous tensor-core
@@ -457,8 +464,12 @@ infer_add_fatbin(NAME cutlass-fmha SOURCE "cutlass-fmha/cutlass_fmha.cu" MIN_SM 
 
 # Upstream's own `d128` kernels hold four 4B values on the stack, with upstream's scheduler as well.
 infer_add_fatbin(NAME flashinfer-fa3-sm90a SOURCE "flashinfer-fa3/flashinfer_fa3_sm90a.cu" MIN_SM 90 FP_MODE FAST_MATH SPILL_BYTES 16 ONLY_SM90A NO_ASSERT FLASHINFER CUTLASS)
-infer_add_fatbin(NAME flash-attention-3-sm90a SOURCE "flash-attention-3/flash_attention_3_sm90a.cu" MIN_SM 90 FP_MODE FAST_MATH ONLY_SM90A NO_ASSERT FLASH_ATTENTION_3 CUTLASS)
+# The producer threads of the gathered kernels keep up to 72 bytes on the stack between tiles: upstream
+# gives them 24 registers. The threads that compute spill nothing.
+infer_add_fatbin(NAME flash-attention-3-sm90a SOURCE "flash-attention-3/flash_attention_3_sm90a.cu" MIN_SM 90 FP_MODE FAST_MATH SPILL_BYTES 72 ONLY_SM90A NO_ASSERT FLASH_ATTENTION_3 CUTLASS)
 infer_add_fatbin(NAME cutlass-fmha-sm90a SOURCE "cutlass-fmha-sm90a/cutlass_fmha_sm90a.cu" MIN_SM 90 FP_MODE PROD ONLY_SM90A CUTLASS)
+# The 256x128 tile accumulates twice in every math thread and keeps 36 bytes on the stack.
+infer_add_fatbin(NAME deepgemm-sm90a SOURCE "deepgemm-sm90a/block_fp8.cu" MIN_SM 90 FP_MODE PROD SPILL_BYTES 36 ONLY_SM90A NO_ASSERT DEEPGEMM CUTLASS)
 
 # Compile-check all shared CUDA device headers across target architectures without embedding an
 # extra fatbin into Rust or `fatbins.txt`.

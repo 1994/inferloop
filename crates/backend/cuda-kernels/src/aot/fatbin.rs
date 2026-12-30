@@ -182,6 +182,8 @@ pub mod embedded {
         include_bytes!(concat!(env!("OUT_DIR"), "/flashinfer-fa3-sm90a.fatbin"));
     pub const FLASH_ATTENTION_3_SM90A: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/flash-attention-3-sm90a.fatbin"));
+    pub const DEEPGEMM_SM90A: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/deepgemm-sm90a.fatbin"));
     pub const CUTLASS_FMHA_SM90A: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/cutlass-fmha-sm90a.fatbin"));
 }

@@ -144,7 +144,9 @@ pub fn driver_version() -> Result<u32> {
 /// as it is while a recording is open.
 /// # Errors
 /// Fails when the driver predates tensor maps or rejects the shape.
-pub fn encode_tensor_map(map: &TensorMap) -> Result<[u64; TENSOR_MAP_WORDS]> {
+pub fn encode_tensor_map<const RANK: usize>(
+    map: &TensorMap<RANK>,
+) -> Result<[u64; TENSOR_MAP_WORDS]> {
     driver_source::encode_tensor_map(map)
 }
 

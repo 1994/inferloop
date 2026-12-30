@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "repo": "https://github.com/deepseek-ai/DeepGEMM.git",
+  "rev": "09e7d8e7edfb12b84042526bff814844b2c1dbbf",
+  "commit": "09e7d8e7edfb12b84042526bff814844b2c1dbbf",
+  "files": {
+    "LICENSE": "6c73a30c14a2938abaa6afe98ebb19e6d81dac5bd4ace0cb05c61c20afa37b85",
+    "deep_gemm/include/deep_gemm/comm/barrier.cuh": "eaebe2b7ea1481c9086a2d8e19808379ebefedfbbff819d0bc987f5f42dd6df0",
+    "deep_gemm/include/deep_gemm/common/compile.cuh": "a13373053608b286c1ac39ce771cdd6ab133f44ec4f016bd6fcbc5032132a1a9",
+    "deep_gemm/include/deep_gemm/common/exception.cuh": "ab6b2bd75c06c054fbbe97d5897efa7909d380ad531620770c031b3debdf2123",
+    "deep_gemm/include/deep_gemm/common/math.cuh": "fc3856d8b77f11f2508e8ff033aa65711c4c0f7019c7643a709a45ef96ca7f08",
+    "deep_gemm/include/deep_gemm/common/packing.cuh": "7b216c4a4f94e6691e2f553b204f697257eac1312b71fd7d24e7b420815c67b8",
+    "deep_gemm/include/deep_gemm/common/tma_copy.cuh": "fc70f7a6548720e9e3f04355f1c54184658685297a20270f3ff559fff9ece5d9",
+    "deep_gemm/include/deep_gemm/common/types.cuh": "515797d6459c97cc49ab917ff6352194f7990af13746d7e02dfb1671370ab1f1",
+    "deep_gemm/include/deep_gemm/common/utils.cuh": "9fd0fdb872bb1d037370cab53918535c5e049b2936dd5e8b8af51648dfb843f2",
+    "deep_gemm/include/deep_gemm/impls/sm90_fp8_gemm_1d2d.cuh": "fe9a88b1a2cca65beebb3ea6103bbb5224c448c3a27d8351de1e3fc4baff787e",
+    "deep_gemm/include/deep_gemm/layout/sym_buffer.cuh": "b157512fd62a20bf09a8fab489d4dc209751d0560c1343829e78374dbf6578cb",
+    "deep_gemm/include/deep_gemm/mma/sm90.cuh": "548fe0c63d7f36527a3d2b87d5ee8f1330c6fb5cc98bec1bc4bd9e20735482ff",
+    "deep_gemm/include/deep_gemm/ptx/ld_st.cuh": "ea23b9113c57989585c90618e104afb3a779f2aca1ba559520825ec327e5c7c9",
+    "deep_gemm/include/deep_gemm/ptx/math.cuh": "c3f46a225dc7fd18812dc66991091a59f88083def303b8bc74127da497e3643f",
+    "deep_gemm/include/deep_gemm/ptx/utils.cuh": "a2323fcb3ab2d1b98e655c75072c360c8f2d37e222685a088761af82f0c68a81",
+    "deep_gemm/include/deep_gemm/ptx/wgmma.cuh": "dad341b3c4d2a1ea3a68c6028b454c72c6ce6105e86dfcdea6aaef243164ec1b",
+    "deep_gemm/include/deep_gemm/scheduler/gemm.cuh": "bf25eec12eaf9151e8b0c5331005a495f7cc3451a02a47164c37bcc8030e5894"
+  }
+}

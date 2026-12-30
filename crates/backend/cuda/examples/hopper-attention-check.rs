@@ -4,7 +4,8 @@
 //! (shuffled page tables, GQA, causal masking with and without a sliding window, GPU-resident
 //! `used`, launches sized for more rows than are in use, and base-e `logsumexp`), then runs paired
 //! CUDA-Graph AB-BA timings against `FlashInfer` FA2 across `history = [0, 8192, 32768]`, and of the
-//! wide-tile FA3 kernel against the default one at full prompt width up to 61440 cached tokens.
+//! wide-tile FA3 kernel, over the paged cache and over a gathered one, against the default one at
+//! full prompt width up to 61440 cached tokens.
 
 #[cfg(cuda_backend)]
 mod bench {
@@ -19,7 +20,9 @@ mod bench {
         ATTENTION_PREFILL_CUTLASS_FMHA_SM90A, ATTENTION_PREFILL_FA3_BF16,
     };
     use infer_cuda_kernels::contract::fa3::{Fa3Kernel, Fa3Operands, Fa3Precision};
-    use infer_cuda_kernels::contract::fa3_wide::{FA3_WIDE_HEAD_DIM, Fa3WideKernel};
+    use infer_cuda_kernels::contract::fa3_wide::{
+        CacheRows, FA3_WIDE_HEAD_DIM, Fa3WideKernel, GatherOperands,
+    };
     use infer_ir::kernel_catalog::CellTarget;
     use std::f64::consts::LN_2;
     use std::sync::Arc;
@@ -54,6 +57,7 @@ mod bench {
     const WIDE_LANES: usize = 4096;
     const WIDE_HEADS: usize = 24;
     const WIDE_KV_HEADS: usize = 4;
+    const WIDE_PARITY_CAPACITY: usize = 1024;
     const WIDE_HISTORIES: [usize; 5] = [0, 4096, 12_288, 28_672, 61_440];
     const BENCH_HISTORIES: [usize; 3] = [0, 8192, 32_768];
 
@@ -84,7 +88,17 @@ mod bench {
     enum Candidate {
         Fa3(Fa3Kernel, Arc<Function>),
         Wide(Fa3WideKernel, Arc<Function>),
+        /// The wide tile after the launch that gathers the cache into the staging held here.
+        Gathered(Fa3WideKernel, Arc<Function>, Gather),
         Cutlass(Arc<Function>, u32),
+    }
+
+    /// The gathering kernel and the contiguous keys and values it fills.
+    #[derive(Clone)]
+    struct Gather {
+        function: Arc<Function>,
+        keys: Arc<Allocation<bf16>>,
+        values: Arc<Allocation<bf16>>,
     }
 
     impl Candidate {
@@ -101,9 +115,29 @@ mod bench {
         }
 
         fn wide(module: &Module, windowed: bool) -> Result<Self> {
-            let kernel = Fa3WideKernel::new(windowed);
+            let kernel = Fa3WideKernel::new(windowed, CacheRows::Paged);
             let function = load_fn(module, kernel.symbol(), kernel.shared_memory())?;
             Ok(Self::Wide(kernel, function))
+        }
+
+        /// `capacity` is the cache's, in rows of each KV head.
+        fn gathered(
+            device: &Device,
+            module: &Module,
+            windowed: bool,
+            capacity: usize,
+        ) -> Result<Self> {
+            let kernel = Fa3WideKernel::new(windowed, CacheRows::Gathered);
+            let function = load_fn(module, kernel.symbol(), kernel.shared_memory())?;
+            let elements = capacity * WIDE_KV_HEADS * FA3_WIDE_HEAD_DIM;
+            // A masked row must not matter whatever an earlier launch left in it.
+            let stale = || device.upload(vec![bf16::NAN; elements]).map(Arc::new);
+            let gather = Gather {
+                function: module.function(GatherOperands::SYMBOL).map(Arc::new)?,
+                keys: stale()?,
+                values: stale()?,
+            };
+            Ok(Self::Gathered(kernel, function, gather))
         }
 
         /// Base-e log-sum-exp of the rows in use, `[row][head]`: `FlashInfer`'s FA3 writes base 2,
@@ -111,13 +145,13 @@ mod bench {
         fn natural_lse(&self, lse: &[f32], geom: CaseGeom) -> Vec<f64> {
             let base = match self {
                 Self::Fa3(..) => LN_2,
-                Self::Wide(..) | Self::Cutlass(..) => 1.0,
+                Self::Wide(..) | Self::Gathered(..) | Self::Cutlass(..) => 1.0,
             };
             (0..geom.q_len * geom.heads)
                 .map(|index| {
                     let (row, head) = (index / geom.heads, index % geom.heads);
                     let stored = match self {
-                        Self::Wide(..) => head * geom.lanes + row,
+                        Self::Wide(..) | Self::Gathered(..) => head * geom.lanes + row,
                         Self::Fa3(..) | Self::Cutlass(..) => index,
                     };
                     f64::from(lse[stored]) * base
@@ -131,7 +165,7 @@ mod bench {
             ptrs: Ptrs,
             geom: CaseGeom,
             sm_scale: f32,
-        ) -> Result<LaunchSpec> {
+        ) -> Result<Vec<LaunchSpec>> {
             let lanes = u32_of(geom.lanes)?;
             let (heads, kv_heads) = (u32_of(geom.heads)?, u32_of(geom.kv_heads)?);
             let operands = Fa3Operands {
@@ -149,18 +183,39 @@ mod bench {
                 window_left: geom.window_left,
                 sm_scale,
             };
+            let multiprocessors = device.attribute(Attribute::Multiprocessors)?;
+            let mut specs = Vec::new();
             let spec = match self {
                 Self::Wide(kernel, function) => {
-                    let grid =
-                        kernel.grid(device.attribute(Attribute::Multiprocessors)?, &operands);
+                    let grid = kernel.grid(multiprocessors, &operands);
                     LaunchSpec::grid_1d(Arc::clone(function), grid, kernel.threads(), vec![])
                         .with_shared_mem(kernel.shared_memory())
-                        .with_struct_argument(kernel.parameters(&operands))
+                        .with_struct_argument(kernel.parameters(&operands, None))
+                }
+                Self::Gathered(kernel, function, gather) => {
+                    let gathered = Fa3Operands {
+                        keys: gather.keys.buffer().address(),
+                        values: gather.values.buffer().address(),
+                        pages: 0,
+                        ..operands
+                    };
+                    specs.push(
+                        gather
+                            .launch(&operands, multiprocessors)
+                            .pinned_to_stream(device.stream_id()),
+                    );
+                    let [keys, values] = kernel
+                        .cache_maps(&gathered)
+                        .ok_or_else(|| Error::invariant("gathered kernel without copies"))?;
+                    let copies = [encode_tensor_map(&keys)?, encode_tensor_map(&values)?];
+                    let grid = kernel.grid(multiprocessors, &gathered);
+                    LaunchSpec::grid_1d(Arc::clone(function), grid, kernel.threads(), vec![])
+                        .with_shared_mem(kernel.shared_memory())
+                        .with_struct_argument(kernel.parameters(&gathered, Some(&copies)))
                 }
                 Self::Fa3(kernel, function) => {
                     let descriptor = encode_tensor_map(&kernel.query_map(&operands))?;
-                    let grid =
-                        kernel.grid(device.attribute(Attribute::Multiprocessors)?, lanes, heads);
+                    let grid = kernel.grid(multiprocessors, lanes, heads);
                     let launch =
                         LaunchSpec::grid_1d(Arc::clone(function), grid, kernel.threads(), vec![])
                             .with_shared_mem(kernel.shared_memory());
@@ -181,7 +236,36 @@ mod bench {
                 )
                 .with_shared_mem(*smem),
             };
-            Ok(spec.pinned_to_stream(device.stream_id()))
+            specs.push(spec.pinned_to_stream(device.stream_id()));
+            Ok(specs)
+        }
+    }
+
+    impl Gather {
+        /// Gather the paged cache of `operands`.
+        fn launch(&self, operands: &Fa3Operands, multiprocessors: u32) -> LaunchSpec {
+            let shape = GatherOperands {
+                source_capacity: operands.capacity,
+                capacity: operands.capacity,
+                kv_heads: operands.kv_heads,
+            };
+            LaunchSpec::grid_1d(
+                Arc::clone(&self.function),
+                shape.grid(multiprocessors),
+                GatherOperands::THREADS,
+                vec![
+                    Argument::Address(operands.keys),
+                    Argument::Address(operands.values),
+                    Argument::Address(operands.pages),
+                    Argument::Address(operands.used),
+                    Argument::Address(self.keys.buffer().address()),
+                    Argument::Address(self.values.buffer().address()),
+                    Argument::U32(shape.source_capacity),
+                    Argument::U32(shape.capacity),
+                    Argument::U32(shape.kv_heads),
+                    Argument::I32(operands.window_left),
+                ],
+            )
         }
     }
 
@@ -369,8 +453,9 @@ mod bench {
         Ok((out, lse))
     }
 
-    fn run_single(device: &Device, spec: LaunchSpec, owners: Vec<Owner>) -> Result<()> {
-        let graph = device.capture(|recording| spec.record(recording, owners))?;
+    fn run_single(device: &Device, specs: Vec<LaunchSpec>, owners: Vec<Owner>) -> Result<()> {
+        let graph =
+            device.capture(|recording| LaunchSpec::record_sequence(specs, recording, owners))?;
         device.submit(&graph)?;
         device.synchronize()
     }
@@ -477,7 +562,7 @@ mod bench {
         let o_dev: Allocation<bf16> = device.zeros(geom.lanes * geom.heads * geom.vo_dim)?;
         let lse_dev: Allocation<f32> = device.zeros(geom.lanes * geom.heads)?;
         let used_dev = device.upload(vec![i32_of(geom.q_len)?, i32_of(geom.kv_len)?])?;
-        let spec = candidate.launch(
+        let specs = candidate.launch(
             device,
             Ptrs {
                 q: q_dev.buffer().address(),
@@ -500,7 +585,7 @@ mod bench {
             lse_dev.buffer().owner(),
             used_dev.buffer().owner(),
         ]);
-        run_single(device, spec, owners)?;
+        run_single(device, specs, owners)?;
         let o_out: Vec<f64> = device
             .read(&o_dev)?
             .into_iter()
@@ -554,7 +639,7 @@ mod bench {
         let o_dev: Allocation<bf16> = device.zeros(geom.lanes * geom.heads * geom.vo_dim)?;
         let lse_dev: Allocation<f32> = device.zeros(geom.lanes * geom.heads)?;
         let used_dev = device.upload(vec![i32_of(geom.q_len)?, i32_of(geom.kv_len)?])?;
-        let spec = candidate.launch(
+        let specs = candidate.launch(
             device,
             Ptrs {
                 q: q_dev.buffer().address(),
@@ -577,7 +662,7 @@ mod bench {
             lse_dev.buffer().owner(),
             used_dev.buffer().owner(),
         ]);
-        run_single(device, spec, owners)?;
+        run_single(device, specs, owners)?;
         let o_out: Vec<f64> = device
             .read(&o_dev)?
             .into_iter()
@@ -598,7 +683,7 @@ mod bench {
         label: &str,
         base_fn: &Arc<Function>,
         base: LaunchShape,
-        cand_spec: LaunchSpec,
+        candidate: Vec<LaunchSpec>,
         owners: &[Owner],
     ) -> Result<()> {
         let grid_z = u32_of(BENCH_KV_HEADS)?;
@@ -610,19 +695,21 @@ mod bench {
         )
         .pinned_to_stream(device.stream_id())
         .with_shared_mem(base.smem);
-        bench_specs(device, label, "fa2", base_spec, cand_spec, owners)
+        bench_specs(device, label, "fa2", vec![base_spec], candidate, owners)
     }
 
     fn bench_specs(
         device: &Device,
         label: &str,
         base_name: &str,
-        base_spec: LaunchSpec,
-        cand_spec: LaunchSpec,
+        baseline: Vec<LaunchSpec>,
+        candidate: Vec<LaunchSpec>,
         owners: &[Owner],
     ) -> Result<()> {
-        let g_base = device.capture(|r| base_spec.record(r, owners.to_vec()))?;
-        let g_cand = device.capture(|r| cand_spec.record(r, owners.to_vec()))?;
+        let g_base =
+            device.capture(|r| LaunchSpec::record_sequence(baseline, r, owners.to_vec()))?;
+        let g_cand =
+            device.capture(|r| LaunchSpec::record_sequence(candidate, r, owners.to_vec()))?;
         let timing = Timing {
             warmup: Duration::from_millis(5),
             rep: Duration::from_millis(20),
@@ -886,13 +973,20 @@ mod bench {
     /// packed row group, with and without cached history and a window.
     fn wide_parity_suite(device: &Device, wide_mod: &Module) -> Result<()> {
         for window_left in [-1, 191] {
-            let candidate = Candidate::wide(wide_mod, window_left >= 0)?;
+            let windowed = window_left >= 0;
+            let candidates = [
+                ("wide", Candidate::wide(wide_mod, windowed)?),
+                (
+                    "gathered",
+                    Candidate::gathered(device, wide_mod, windowed, WIDE_PARITY_CAPACITY)?,
+                ),
+            ];
             for (q_len, kv_len) in [(256, 256), (1, 1), (21, 53), (107, 640), (256, 1000)] {
                 let geom = CaseGeom {
                     q_len,
                     lanes: 256,
                     kv_len,
-                    capacity: 1024,
+                    capacity: WIDE_PARITY_CAPACITY,
                     page_size: 32,
                     heads: WIDE_HEADS,
                     kv_heads: WIDE_KV_HEADS,
@@ -900,8 +994,10 @@ mod bench {
                     vo_dim: FA3_WIDE_HEAD_DIM,
                     window_left,
                 };
-                let name = format!("fa3_wide_q{q_len}_kv{kv_len}_w{window_left}");
-                check_bf16_kernel(device, &name, &candidate, geom)?;
+                for (label, candidate) in &candidates {
+                    let name = format!("fa3_{label}_q{q_len}_kv{kv_len}_w{window_left}");
+                    check_bf16_kernel(device, &name, candidate, geom)?;
+                }
             }
         }
         Ok(())
@@ -912,7 +1008,13 @@ mod bench {
         let dim = FA3_WIDE_HEAD_DIM;
         let capacity = WIDE_HISTORIES.into_iter().max().unwrap_or(0) + WIDE_LANES;
         let default = Candidate::fa3(fa3_mod, Fa3Precision::Bf16, dim, false)?;
-        let wide = Candidate::wide(wide_mod, false)?;
+        let candidates = [
+            ("wide", Candidate::wide(wide_mod, false)?),
+            (
+                "gathered",
+                Candidate::gathered(device, wide_mod, false, capacity)?,
+            ),
+        ];
         let rows = WIDE_LANES * WIDE_HEADS;
         let queries: Allocation<bf16> = device.zeros(rows * dim)?;
         let keys: Allocation<bf16> = device.zeros(capacity * WIDE_KV_HEADS * dim)?;
@@ -954,14 +1056,16 @@ mod bench {
                 vo_dim: dim,
                 window_left: -1,
             };
-            bench_specs(
-                device,
-                &format!("bf16_d{dim}_l{WIDE_LANES}_h{history}_wide"),
-                "fa3",
-                default.launch(device, ptrs, geom, sm_scale)?,
-                wide.launch(device, ptrs, geom, sm_scale)?,
-                &owners,
-            )?;
+            for (label, candidate) in &candidates {
+                bench_specs(
+                    device,
+                    &format!("bf16_d{dim}_l{WIDE_LANES}_h{history}_{label}"),
+                    "fa3",
+                    default.launch(device, ptrs, geom, sm_scale)?,
+                    candidate.launch(device, ptrs, geom, sm_scale)?,
+                    &owners,
+                )?;
+            }
         }
         Ok(())
     }

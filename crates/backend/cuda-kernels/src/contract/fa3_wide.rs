@@ -3,8 +3,15 @@
 //! `kernels/flash-attention-3` instantiates the vendored kernel templates for 256-column BF16 heads.
 //! A launch passes the single parameter struct upstream's host code would build; this module writes
 //! those bytes without a C++ host, at the offsets `params.cuh` checks when the kernels compile.
+//!
+//! The paged kernels load the cache through its page table with one consumer-visible copy per
+//! 16 bytes. The gathered ones load whole KV tiles with hardware tensor copies, which need the rows
+//! to be contiguous: [`GatherOperands`] describes the launch that puts them so.
 use super::catalog::KV_PAGE_TOKENS;
-use super::fa3::Fa3Operands;
+use super::fa3::{
+    Fa3Operands, L2Promotion, SWIZZLE_ROW_BYTES, Swizzle, TENSOR_MAP_WORDS, TensorMap,
+    TensorMapElement,
+};
 use std::f32::consts::LOG2_E;
 
 /// `sizeof(Params)`, and where its mainloop, epilogue and schedule members start.
@@ -20,6 +27,15 @@ const THREADS: u32 = 384;
 /// `sizeof(SharedStorage)` with the 80-column causal tile and the 64-column windowed one.
 const CAUSAL_SHARED: u32 = 232_448;
 const WINDOWED_SHARED: u32 = 199_680;
+/// KV columns of the causal tile and of the windowed one, which one tensor copy loads.
+const CAUSAL_TILE_KEYS: u32 = 80;
+const WINDOWED_TILE_KEYS: u32 = 64;
+/// Dimensions of upstream's `(column, row, head, batch)` cache tensors.
+const CACHE_RANK: usize = 4;
+/// Threads of one gathering block.
+const GATHER_THREADS: u32 = 256;
+/// Gathering blocks resident on one multiprocessor.
+const GATHER_BLOCKS_PER_SM: u32 = 8;
 /// Bits below the reciprocal upstream's `FastDivmod` keeps, and the word its product drops.
 const RECIPROCAL_BITS: u32 = 31;
 const WORD_BITS: u32 = 32;
@@ -38,6 +54,8 @@ mod load {
     pub const PACKED_VALUE_QUERY_SHAPE: usize = 304;
     pub const PAGES: usize = 408;
     pub const DIVISORS: usize = 432;
+    pub const KEY_COPY: usize = 768;
+    pub const VALUE_COPY: usize = 1024;
     pub const SCORE_SCALE: usize = 1800;
     pub const WINDOW: usize = 1884;
     pub const SPLITS: usize = 1904;
@@ -57,25 +75,61 @@ mod store {
     pub const USED_ROWS: usize = 392;
 }
 
-/// One of the two instantiated kernels.
+/// How a kernel reads the cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheRows {
+    /// In place, each row through the page table.
+    Paged,
+    /// From contiguous rows, `[kv_heads][capacity][dim]` in logical order.
+    Gathered,
+}
+
+/// One of the instantiated kernels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fa3WideKernel {
     windowed: bool,
+    rows: CacheRows,
+}
+
+/// Device operands of the launch that gathers the rows an attention launch reads.
+#[derive(Clone, Copy, Debug)]
+pub struct GatherOperands {
+    /// Rows each KV head stores in the paged cache.
+    pub source_capacity: u32,
+    /// Rows each KV head holds in the gathered one.
+    pub capacity: u32,
+    pub kv_heads: u32,
+}
+
+impl GatherOperands {
+    pub const SYMBOL: &'static str = "infer_fa3_gather_kv_bf16_256";
+    pub const THREADS: u32 = GATHER_THREADS;
+
+    /// Blocks of a persistent grid over `multiprocessors`: each walks its share of the pages.
+    #[must_use]
+    pub fn grid(self, multiprocessors: u32) -> u32 {
+        self.capacity
+            .div_ceil(PAGE)
+            .saturating_mul(self.kv_heads)
+            .min(multiprocessors.saturating_mul(GATHER_BLOCKS_PER_SM))
+            .max(1)
+    }
 }
 
 impl Fa3WideKernel {
     /// The causal kernel, or the one that also bounds how far left a query attends.
     #[must_use]
-    pub const fn new(windowed: bool) -> Self {
-        Self { windowed }
+    pub const fn new(windowed: bool, rows: CacheRows) -> Self {
+        Self { windowed, rows }
     }
 
     #[must_use]
     pub const fn symbol(self) -> &'static str {
-        if self.windowed {
-            "infer_fa3_wide_bf16_256_window"
-        } else {
-            "infer_fa3_wide_bf16_256_causal"
+        match (self.rows, self.windowed) {
+            (CacheRows::Paged, false) => "infer_fa3_wide_bf16_256_causal",
+            (CacheRows::Paged, true) => "infer_fa3_wide_bf16_256_window",
+            (CacheRows::Gathered, false) => "infer_fa3_gathered_bf16_256_causal",
+            (CacheRows::Gathered, true) => "infer_fa3_gathered_bf16_256_window",
         }
     }
 
@@ -108,12 +162,58 @@ impl Fa3WideKernel {
             .max(1)
     }
 
-    /// The parameter struct. `operands.lse` must address `lanes * heads` F32 values: these kernels
-    /// always store the base-e log-sum-exp, one query head after another.
+    /// The key and value copies whose descriptors [`Self::parameters`] takes, or `None` for a
+    /// kernel that reads pages.
     #[must_use]
-    pub fn parameters(self, operands: &Fa3Operands) -> Vec<u8> {
+    pub fn cache_maps(self, operands: &Fa3Operands) -> Option<[TensorMap<CACHE_RANK>; 2]> {
+        if self.rows == CacheRows::Paged {
+            return None;
+        }
+        let element = size_of::<u16>() as u64;
+        let row_bytes = u64::from(DIM) * element;
+        let head_bytes = row_bytes * u64::from(operands.capacity);
+        let tile_keys = if self.windowed {
+            WINDOWED_TILE_KEYS
+        } else {
+            CAUSAL_TILE_KEYS
+        };
+        Some([operands.keys, operands.values].map(|address| TensorMap {
+            element: TensorMapElement::Bf16,
+            address,
+            extents: [
+                u64::from(DIM),
+                u64::from(operands.capacity),
+                u64::from(operands.kv_heads),
+                1,
+            ],
+            strides: [
+                element,
+                row_bytes,
+                head_bytes,
+                head_bytes * u64::from(operands.kv_heads),
+            ],
+            tile: [SWIZZLE_COLUMNS, tile_keys, 1, 1],
+            swizzle: Swizzle::Bytes128,
+            promotion: L2Promotion::Bytes128,
+        }))
+    }
+
+    /// The parameter struct. `operands.lse` must address `lanes * heads` F32 values: these kernels
+    /// always store the base-e log-sum-exp, one query head after another. `copies` holds the
+    /// encoded [`Self::cache_maps`]; without them a gathered kernel must not be launched, and
+    /// `operands.pages` is not read when they are given.
+    #[must_use]
+    pub fn parameters(
+        self,
+        operands: &Fa3Operands,
+        copies: Option<&[[u64; TENSOR_MAP_WORDS]; 2]>,
+    ) -> Vec<u8> {
         let group = group(operands);
         let mut params = Params(vec![0; PARAMS_BYTES]);
+        if let Some([keys, values]) = copies {
+            params.at(load::KEY_COPY).u64s(keys);
+            params.at(load::VALUE_COPY).u64s(values);
+        }
         self.mainloop(&mut params, operands, group);
         epilogue(&mut params, operands, group);
         params
@@ -127,9 +227,12 @@ impl Fa3WideKernel {
     fn mainloop(self, params: &mut Params, operands: &Fa3Operands, group: u32) {
         let dim = u64::from(DIM);
         let (lanes, heads, kv_heads) = (operands.lanes, operands.heads, operands.kv_heads);
-        let pages = operands.capacity / PAGE;
         let head_stride = dim * u64::from(operands.capacity);
-        let page_stride = dim * u64::from(PAGE);
+        // Upstream's cache tensors are batches of rows: pages of one cache, or one whole cache.
+        let (rows, batches, batch_stride) = match self.rows {
+            CacheRows::Paged => (PAGE, operands.capacity / PAGE, dim * u64::from(PAGE)),
+            CacheRows::Gathered => (operands.capacity, 1, 0),
+        };
         let packed = [group, lanes, DIM, kv_heads, 1];
 
         // Queries `[lanes][heads][dim]`, then the same rows with the heads of a group packed.
@@ -146,29 +249,38 @@ impl Fa3WideKernel {
             dim * u64::from(heads),
             dim * u64::from(group),
         ]);
-        // Paged keys and values: row, head and page strides.
+        // Keys and values: row, head and batch strides.
         params
             .at(load::KEYS)
             .u64(operands.keys)
-            .u32s(&[PAGE, DIM, kv_heads, pages]);
+            .u32s(&[rows, DIM, kv_heads, batches]);
         params
             .at(load::KEY_STRIDES)
-            .u64s(&[dim, head_stride, page_stride]);
+            .u64s(&[dim, head_stride, batch_stride]);
         params.at(load::VALUES).u64(operands.values).u32(DIM);
         params
             .at(load::VALUE_STRIDES)
-            .u64s(&[dim, head_stride, page_stride]);
+            .u64s(&[dim, head_stride, batch_stride]);
         // Extents of the appended keys and of the separate value queries, which upstream fills even
         // for kernels that take neither.
         params
             .at(load::APPENDED_KEY_SHAPE)
             .u32s(&[0, DIM, kv_heads, 1]);
         params.at(load::PACKED_VALUE_QUERY_SHAPE).u32s(&packed);
-        // One page table of `pages` entries.
-        params.at(load::PAGES).u64(operands.pages).u32s(&[1, pages]);
+        // One page table, and the rows of a page or one where there is no table.
+        let page_rows = match self.rows {
+            CacheRows::Paged => {
+                params
+                    .at(load::PAGES)
+                    .u64(operands.pages)
+                    .u32s(&[1, batches]);
+                PAGE
+            }
+            CacheRows::Gathered => 1,
+        };
         params
             .at(load::DIVISORS)
-            .divisor(PAGE)
+            .divisor(page_rows)
             .divisor(1)
             .divisor(group);
         params.at(load::SCORE_SCALE).f32(operands.sm_scale * LOG2_E);
@@ -231,6 +343,12 @@ const DIM: u32 = FA3_WIDE_HEAD_DIM as u32;
     reason = "both constants are far below the 32-bit fields upstream stores them in"
 )]
 const PAGE: u32 = KV_PAGE_TOKENS as u32;
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a swizzled row holds 64 elements"
+)]
+const SWIZZLE_COLUMNS: u32 = (SWIZZLE_ROW_BYTES / size_of::<u16>()) as u32;
 
 /// The zeroed parameter struct, written at upstream's member offsets.
 struct Params(Vec<u8>);

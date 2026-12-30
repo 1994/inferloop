@@ -9,13 +9,13 @@ use super::catalog::KV_PAGE_TOKENS;
 /// 64-bit words of the driver's opaque tensor-map descriptor.
 pub const TENSOR_MAP_WORDS: usize = 16;
 /// Dimensions of a head-interleaved `[head][row][column]` tensor.
-pub const TENSOR_RANK: usize = 3;
+const QUERY_RANK: usize = 3;
 /// Alignment of upstream's load parameters, which start their descriptor on a fresh boundary.
 const DESCRIPTOR_ALIGN: usize = 128;
 /// Bytes of upstream's `TMA_Q`: the descriptor plus its stateless coordinate strides, aligned.
 const TILED_COPY_BYTES: usize = 2 * DESCRIPTOR_ALIGN;
 /// Bytes of a swizzled shared-memory row, and so of one tensor-map copy.
-const SWIZZLE_ROW_BYTES: usize = 128;
+pub const SWIZZLE_ROW_BYTES: usize = 128;
 /// Bytes of the load, store and schedule structs.
 const LOAD_BYTES: usize = 512;
 const STORE_BYTES: usize = 64;
@@ -48,18 +48,59 @@ pub enum TensorMapElement {
     Byte,
     /// `CU_TENSOR_MAP_DATA_TYPE_BFLOAT16`.
     Bf16,
+    /// `CU_TENSOR_MAP_DATA_TYPE_FLOAT32`.
+    Float,
 }
 
-/// A `[head][row][column]` device tensor and the box one hardware copy moves from it into
-/// 128-byte-swizzled shared memory. Extents run from the contiguous dimension outwards.
+/// Bytes of the rows each swizzle pattern permutes.
+const SWIZZLE_32: u32 = 32;
+const SWIZZLE_64: u32 = 64;
+const SWIZZLE_128: u32 = 128;
+
+/// How a hardware copy spreads each row of its box over the banks of shared memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TensorMap {
+pub enum Swizzle {
+    /// Rows as they are.
+    None,
+    Bytes32,
+    Bytes64,
+    Bytes128,
+}
+
+impl Swizzle {
+    /// Bytes of the rows the pattern permutes, zero for none.
+    #[must_use]
+    pub const fn bytes(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Bytes32 => SWIZZLE_32,
+            Self::Bytes64 => SWIZZLE_64,
+            Self::Bytes128 => SWIZZLE_128,
+        }
+    }
+}
+
+/// Granularity at which the second-level cache fetches what a hardware copy reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum L2Promotion {
+    Bytes128,
+    Bytes256,
+}
+
+/// A device tensor and the box one hardware copy moves between it and shared memory.
+///
+/// Dimensions run from the contiguous one outwards, and a kernel copies by coordinates of the rank
+/// it was compiled for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TensorMap<const RANK: usize> {
     pub element: TensorMapElement,
     pub address: u64,
-    pub extents: [u64; TENSOR_RANK],
-    /// Byte strides of the two outer dimensions.
-    pub strides: [u64; TENSOR_RANK - 1],
-    pub tile: [u32; TENSOR_RANK],
+    pub extents: [u64; RANK],
+    /// Bytes between neighbours in each dimension; the first is one element.
+    pub strides: [u64; RANK],
+    pub tile: [u32; RANK],
+    pub swizzle: Swizzle,
+    pub promotion: L2Promotion,
 }
 
 /// Arithmetic one FA3 kernel attends in.
@@ -180,7 +221,7 @@ impl Fa3Kernel {
 
     /// The query copy whose descriptor [`Self::parameters`] takes.
     #[must_use]
-    pub fn query_map(self, operands: &Fa3Operands) -> TensorMap {
+    pub fn query_map(self, operands: &Fa3Operands) -> TensorMap<QUERY_RANK> {
         let (element, bytes) = self.element();
         let head_bytes = widen(self.head_dim * bytes);
         TensorMap {
@@ -191,8 +232,14 @@ impl Fa3Kernel {
                 u64::from(operands.lanes),
                 u64::from(operands.heads),
             ],
-            strides: [head_bytes * u64::from(operands.heads), head_bytes],
+            strides: [
+                widen(bytes),
+                head_bytes * u64::from(operands.heads),
+                head_bytes,
+            ],
             tile: [narrow(SWIZZLE_ROW_BYTES / bytes), self.tile_rows, 1],
+            swizzle: Swizzle::Bytes128,
+            promotion: L2Promotion::Bytes128,
         }
     }
 

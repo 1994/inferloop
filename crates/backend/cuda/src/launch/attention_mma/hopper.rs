@@ -10,7 +10,9 @@ use infer_cuda_kernels::contract::catalog::{
     ATTENTION_PREFILL_CUTLASS_FMHA_SM90A, ATTENTION_PREFILL_FA3_BF16, ATTENTION_PREFILL_FA3_WIDE,
 };
 use infer_cuda_kernels::contract::fa3::{Fa3Kernel, Fa3Operands, Fa3Precision};
-use infer_cuda_kernels::contract::fa3_wide::{FA3_WIDE_HEAD_DIM, Fa3WideKernel};
+use infer_cuda_kernels::contract::fa3_wide::{
+    CacheRows, FA3_WIDE_HEAD_DIM, Fa3WideKernel, GatherOperands,
+};
 use std::sync::Arc;
 
 /// Head dimensions instantiated by Hopper `sm_90a` CUTLASS FMHA kernels.
@@ -27,11 +29,21 @@ pub struct Fa3Kernels {
     multiprocessors: u32,
 }
 
-/// The wide-tile FA3 paged prefill kernels, causal and windowed.
+/// The wide-tile FA3 prefill kernels, causal and windowed, over a paged and over a gathered cache.
 #[derive(Clone)]
 pub struct Fa3WideKernels {
-    kernels: [(Fa3WideKernel, Arc<Function>); 2],
+    kernels: Vec<(Fa3WideKernel, Arc<Function>)>,
+    gather: Arc<Function>,
     multiprocessors: u32,
+}
+
+/// Contiguous rows a launch may overwrite with the cache it attends.
+#[derive(Clone, Copy, Debug)]
+pub struct GatheredCache {
+    pub keys: u64,
+    pub values: u64,
+    /// Rows each KV head holds.
+    pub capacity: u32,
 }
 
 /// Loaded Hopper `sm_90a` CUTLASS FMHA kernels for `(64,64)`, `(128,128)`, and `(192,128)`.
@@ -152,15 +164,69 @@ impl Fa3WideKernels {
             return Ok(None);
         };
         let module = device.tile().load_image(image).map_err(device_error)?;
-        let load = |windowed| -> Result<_> {
-            let kernel = Fa3WideKernel::new(windowed);
-            let function = load_fn(&module, kernel.symbol(), kernel.shared_memory())?;
-            Ok((kernel, function))
-        };
+        let kernels = [CacheRows::Paged, CacheRows::Gathered]
+            .into_iter()
+            .flat_map(|rows| [false, true].map(|windowed| Fa3WideKernel::new(windowed, rows)))
+            .map(|kernel| {
+                let function = load_fn(&module, kernel.symbol(), kernel.shared_memory())?;
+                Ok((kernel, function))
+            })
+            .collect::<Result<_>>()?;
         Ok(Some(Self {
-            kernels: [load(false)?, load(true)?],
+            kernels,
+            gather: module
+                .function(GatherOperands::SYMBOL)
+                .map(Arc::new)
+                .map_err(device_error)?,
             multiprocessors: device.profile()?.multiprocessors,
         }))
+    }
+
+    /// Build the launches that gather the attended rows of a paged BF16 cache into `gathered` and
+    /// attend them there. Call it while the recording that takes the launches is open: encoding the
+    /// cache copies needs the device context.
+    ///
+    /// # Errors
+    /// Rejects what [`Self::build_launch`] rejects, or a failed encoding.
+    pub fn build_gathered_launches(
+        &self,
+        stream: usize,
+        dim: usize,
+        args: PagedLaunchArgs,
+        gathered: GatheredCache,
+    ) -> Result<[LaunchSpec; 2]> {
+        let operands = GatherOperands {
+            source_capacity: args.capacity,
+            capacity: gathered.capacity,
+            kv_heads: args.head_counts()?.1,
+        };
+        let gather = LaunchSpec::grid_1d(
+            Arc::clone(&self.gather),
+            operands.grid(self.multiprocessors),
+            GatherOperands::THREADS,
+            vec![
+                Argument::Address(args.k_ptr),
+                Argument::Address(args.v_ptr),
+                Argument::Address(args.page_table_ptr),
+                Argument::Address(args.used_ptr),
+                Argument::Address(gathered.keys),
+                Argument::Address(gathered.values),
+                Argument::U32(operands.source_capacity),
+                Argument::U32(operands.capacity),
+                Argument::U32(operands.kv_heads),
+                Argument::I32(args.window_left),
+            ],
+        )
+        .pinned_to_stream(stream);
+        let contiguous = PagedLaunchArgs {
+            k_ptr: gathered.keys,
+            v_ptr: gathered.values,
+            page_table_ptr: 0,
+            capacity: gathered.capacity,
+            ..args
+        };
+        let attend = self.build(stream, dim, contiguous, CacheRows::Gathered)?;
+        Ok([gather, attend])
     }
 
     /// Build the launch over a BF16 cache in pages of the catalog's KV page size.
@@ -174,6 +240,16 @@ impl Fa3WideKernels {
         dim: usize,
         args: PagedLaunchArgs,
     ) -> Result<LaunchSpec> {
+        self.build(stream, dim, args, CacheRows::Paged)
+    }
+
+    fn build(
+        &self,
+        stream: usize,
+        dim: usize,
+        args: PagedLaunchArgs,
+        rows: CacheRows,
+    ) -> Result<LaunchSpec> {
         if dim != FA3_WIDE_HEAD_DIM {
             return Err(Error::unsupported(format!("no wide FA3 kernel for {dim}")));
         }
@@ -181,18 +257,22 @@ impl Fa3WideKernels {
             return Err(Error::invalid("wide FA3 needs a log-sum-exp buffer"));
         }
         let operands = args.operands()?;
-        let [causal, windowed] = &self.kernels;
-        let (kernel, function) = if args.window_left >= 0 {
-            windowed
-        } else {
-            causal
+        let wanted = Fa3WideKernel::new(args.window_left >= 0, rows);
+        let (kernel, function) = self
+            .kernels
+            .iter()
+            .find(|(kernel, _)| *kernel == wanted)
+            .ok_or_else(|| Error::invariant("a wide FA3 kernel was not loaded"))?;
+        let copies = match kernel.cache_maps(&operands) {
+            Some([keys, values]) => Some([encode_tensor_map(&keys)?, encode_tensor_map(&values)?]),
+            None => None,
         };
         let grid = kernel.grid(self.multiprocessors, &operands);
         Ok(
             LaunchSpec::grid_1d(Arc::clone(function), grid, kernel.threads(), Vec::new())
                 .pinned_to_stream(stream)
                 .with_shared_mem(kernel.shared_memory())
-                .with_struct_argument(kernel.parameters(&operands)),
+                .with_struct_argument(kernel.parameters(&operands, copies.as_ref())),
         )
     }
 }
