@@ -1,7 +1,8 @@
 use crate::{
     EncoderConcurrency, MAX_ENCODER_CONCURRENT_SEQS, PoolCaptureFallback, candidate_pool_capacity,
     derive_encoder_concurrency, effective_pool_envelope, logical_kv_blocks, pool_capture_fallback,
-    pool_retry_budget, pooled_envelope, roofline_concurrency_bound, should_restore_baseline_pool,
+    pool_retry_budget, pooled_envelope, prefix_reserve, roofline_concurrency_bound,
+    should_restore_baseline_pool, widest_self_funded,
 };
 use infer_core::Result;
 use infer_ir::OutputReadout;
@@ -131,4 +132,54 @@ fn pool_capacity_envelope_retry_and_fallback_policies_hold() {
     assert_eq!(logical_kv_blocks(5000, None, 32_768, 32), 5000);
     assert_eq!(logical_kv_blocks(0, None, 32_768, 32), 1024);
     assert_eq!(logical_kv_blocks(42, Some((4, 64)), 64, 0), 42);
+}
+
+/// A pool of up to eight 100-byte slots (four-slot ladder) sharing 1000 bytes of funding.
+fn slots_of(slot: u64) -> impl Fn(u64) -> Option<(usize, usize)> {
+    move |funding| {
+        [8_usize, 4, 1]
+            .into_iter()
+            .find(|width| *width as u64 * slot <= funding)
+            .map(|width| (width, 2048))
+    }
+}
+
+#[test]
+fn a_prefix_reserve_that_costs_no_slot_is_kept_whole() {
+    assert_eq!(prefix_reserve((200, 20), 1000, true, slots_of(100)), 200);
+    assert_eq!(prefix_reserve((200, 20), 1000, false, slots_of(100)), 200);
+}
+
+#[test]
+fn a_prefix_reserve_halves_before_it_narrows_the_pool() {
+    // 8 * 115 = 920 leaves 80: 200 -> 100 -> 60, three snapshots.
+    assert_eq!(prefix_reserve((200, 20), 1000, true, slots_of(115)), 60);
+}
+
+#[test]
+fn only_a_long_request_narrows_the_pool_for_a_working_cache() {
+    // Eight slots leave room for one snapshot, or for none.
+    assert_eq!(prefix_reserve((200, 20), 1000, true, slots_of(122)), 60);
+    assert_eq!(prefix_reserve((200, 20), 1000, false, slots_of(124)), 0);
+    // A short request settles for the one.
+    assert_eq!(prefix_reserve((200, 20), 1000, false, slots_of(122)), 20);
+}
+
+#[test]
+fn no_prefix_reserve_leaves_a_request_without_a_pool() {
+    // One slot takes all the memory there is.
+    let single = |funding: u64| (funding >= 1000).then_some((1, 2048));
+    assert_eq!(prefix_reserve((200, 20), 1000, true, single), 0);
+    assert_eq!(prefix_reserve((0, 0), 1000, true, slots_of(100)), 0);
+}
+
+#[test]
+fn states_are_bounded_by_the_slots_their_own_reservations_leave() -> Result<()> {
+    // Each state reserves 40 bytes and each slot takes 60 of 1000.
+    let beside = |budget: usize| move |states: usize| Ok(budget.saturating_sub(states * 40) / 60);
+    assert_eq!(widest_self_funded(62, beside(1000))?, 10);
+    assert_eq!(widest_self_funded(8, beside(1000))?, 8);
+    assert_eq!(widest_self_funded(62, beside(50))?, 0);
+    assert_eq!(widest_self_funded(0, beside(1000))?, 0);
+    Ok(())
 }

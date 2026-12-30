@@ -183,7 +183,12 @@ impl CudaExecutor {
         if self.loaded.is_encoder() {
             return Ok(0);
         }
-        let scratch = self.loaded.pending_prompt_scratch_bytes(true)?;
+        // A slot-resident prompt runs on the pool's worker, whose scratch the pool already holds.
+        let private = self
+            .states
+            .get(&state)
+            .is_none_or(|sequence| sequence.home.is_none());
+        let scratch = self.loaded.pending_prompt_scratch_bytes(private)?;
         let refusal = match self.restore_prefix(state, tokens, maximum, scratch)? {
             Ok(matched) => return Ok(matched),
             Err(refusal) => refusal,

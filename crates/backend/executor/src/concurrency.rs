@@ -253,3 +253,72 @@ pub const fn logical_kv_blocks(
         private_blocks
     }
 }
+
+/// Prefix snapshots a conversation needs device room for: the one it resumes from, the one its
+/// prompt publishes, and the copy in flight while the older one is demoted.
+const MIN_HOT_PREFIX_SNAPSHOTS: u64 = 3;
+
+/// Bytes of `funding` to keep out of the pool for prefix snapshots.
+///
+/// Each takes `snapshot` bytes, and together they get at most `target`. `shape` plans a pool from
+/// what is left; `long` requests keep a working cache even when it narrows the pool.
+#[must_use]
+pub fn prefix_reserve(
+    (target, snapshot): (u64, u64),
+    funding: u64,
+    long: bool,
+    shape: impl Fn(u64) -> Option<(usize, usize)>,
+) -> u64 {
+    if target == 0 || target >= funding {
+        return 0;
+    }
+    let Some(full) = shape(funding) else {
+        return 0;
+    };
+    let working = snapshot
+        .saturating_mul(MIN_HOT_PREFIX_SNAPSHOTS)
+        .min(target);
+    let mut reserve = target;
+    loop {
+        let planned = shape(funding - reserve);
+        if planned == Some(full) || (long && reserve <= working && planned.is_some()) {
+            return reserve;
+        }
+        let floor = if reserve > working {
+            working
+        } else {
+            snapshot.min(target)
+        };
+        if reserve <= floor {
+            return 0;
+        }
+        reserve = (reserve / 2).max(floor);
+    }
+}
+
+/// The most states, up to `maximum`, whose own reservations leave room for a slot each.
+///
+/// `slots_beside(states)` is the pool width that fits beside the reservations of `states`
+/// sequences: it only shrinks as `states` grows, so the crossing is found by bisection.
+///
+/// # Errors
+/// Returns the first failure of `slots_beside`.
+pub fn widest_self_funded(
+    maximum: usize,
+    slots_beside: impl Fn(usize) -> Result<usize>,
+) -> Result<usize> {
+    if maximum == 0 || slots_beside(maximum)? >= maximum {
+        return Ok(maximum);
+    }
+    // `served` states fit; `short` states do not.
+    let (mut served, mut short) = (0, maximum);
+    while short - served > 1 {
+        let states = served.midpoint(short);
+        if slots_beside(states)? >= states {
+            served = states;
+        } else {
+            short = states;
+        }
+    }
+    Ok(served)
+}

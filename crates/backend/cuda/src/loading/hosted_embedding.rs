@@ -1,4 +1,5 @@
 //! The loaded model's token embedding, and moving it to host RAM.
+use super::budget::PooledQuotes;
 use super::{LoadedBlockDraft, LoadedModel};
 use crate::kernel_source::runtime::{Allocation, bf16};
 use infer_core::{Error, Result};
@@ -63,6 +64,7 @@ impl LoadedModel {
                 }
             }
         }
+        self.pooled_quotes = PooledQuotes::default();
         // The quote shares the draft's weights, so it has to let go of the old table too.
         self.draft_quote = None;
         self.block_draft = self

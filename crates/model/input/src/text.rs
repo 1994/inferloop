@@ -1,6 +1,9 @@
 use crate::constants::MIB;
 use crate::constraint::GrammarCache;
-use crate::tool::{MAX_TOOL_CALLS, ToolCall, ToolDialect};
+use crate::tool::{
+    MAX_TOOL_CALLS, REASONING_CLOSE, REASONING_OPEN, TOOL_CALL_CLOSE, TOOL_CALL_OPEN, ToolCall,
+    ToolDialect,
+};
 use infer_core::digest::lower_hex;
 use infer_core::{Error, ErrorCode, Result};
 use minijinja::value::Serde;
@@ -248,8 +251,7 @@ impl TextAssets {
         let mut hash = Sha256::new();
         let mut special = BTreeMap::new();
         hash.update(raw.tokenizer_json);
-        let mut tokenizer =
-            Tokenizer::from_bytes(raw.tokenizer_json).map_err(|e| Error::invalid(e.to_string()))?;
+        let mut tokenizer = load_tokenizer(raw.tokenizer_json)?;
         tokenizer
             .with_truncation(None)
             .map_err(|e| Error::invalid(e.to_string()))?;
@@ -463,6 +465,45 @@ fn byte_level_decoder(bytes: &[u8]) -> bool {
         .ok()
         .and_then(|probe| probe.decoder)
         .is_some_and(|decoder| decoder.kind == "ByteLevel")
+}
+
+/// Tags that structure a reply: the parser splits it at them, and tool grammars spell them out.
+const REPLY_TAGS: [&str; 4] = [
+    REASONING_OPEN,
+    REASONING_CLOSE,
+    TOOL_CALL_OPEN,
+    TOOL_CALL_CLOSE,
+];
+
+/// Load a tokenizer whose [`REPLY_TAGS`] are ordinary added tokens.
+///
+/// Packages disagree on whether these tags are special. Decoding drops special tokens, which would
+/// join the reasoning to the answer and hide every tool call, so they lose the flag here. Encoding
+/// matches an added token the same way with or without it.
+fn load_tokenizer(json: &[u8]) -> Result<Tokenizer> {
+    let load = |json: &[u8]| Tokenizer::from_bytes(json).map_err(|e| Error::invalid(e.to_string()));
+    let tokenizer = load(json)?;
+    let hidden = |content: &str, special: bool| special && REPLY_TAGS.contains(&content);
+    if !tokenizer
+        .get_added_tokens_decoder()
+        .values()
+        .any(|token| hidden(&token.content, token.special))
+    {
+        return Ok(tokenizer);
+    }
+    let mut value: serde_json::Value =
+        serde_json::from_slice(json).map_err(|e| Error::invalid(e.to_string()))?;
+    let added = value
+        .get_mut("added_tokens")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or_else(|| Error::invalid("tokenizer added tokens"))?;
+    for token in added {
+        let content = token.get("content").and_then(serde_json::Value::as_str);
+        if content.is_some_and(|content| hidden(content, true)) {
+            token["special"] = serde_json::Value::Bool(false);
+        }
+    }
+    load(&serde_json::to_vec(&value).map_err(|e| Error::invalid(e.to_string()))?)
 }
 
 /// Incremental detokenizer over committed tokens.
