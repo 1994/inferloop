@@ -26,6 +26,7 @@ fn fixture() -> (Arc<StepPlan>, Vec<ExecutionTask>) {
         stage: infer_core::StageId::ONE,
     });
     let tasks = vec![ExecutionTask {
+        next_prefix: None,
         generated_tokens: 0,
         plain_greedy: false,
         publish_prefix: None,

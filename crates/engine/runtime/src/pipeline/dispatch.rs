@@ -118,6 +118,9 @@ impl<B: BackendProvider, P: SchedulingPolicy> Engine<B, P> {
                 publish_prefix: (!is_downstream && work.role != ExecutionRole::Decode)
                     .then(|| record.chunk_prefix_publish(work.token_count))
                     .flatten(),
+                next_prefix: (!is_downstream && work.role != ExecutionRole::Decode)
+                    .then(|| record.next_prefix_publish(work.token_count))
+                    .flatten(),
                 request: work.request,
                 state: work.state,
                 tokens,

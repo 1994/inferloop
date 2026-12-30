@@ -90,6 +90,7 @@ fn check_foreign_ticket<B: BackendProvider>(
         stage: StageId::ONE,
     };
     let tasks = vec![ExecutionTask {
+        next_prefix: None,
         generated_tokens: 0,
         request: RequestId::ONE,
         state,
@@ -409,6 +410,7 @@ fn submit_prefill<B: BackendProvider>(
         stage: StageId::ONE,
     };
     let tasks = vec![ExecutionTask {
+        next_prefix: None,
         generated_tokens: 0,
         request: RequestId::ONE,
         state,
@@ -591,6 +593,7 @@ fn run_task_step<B: BackendProvider>(
         stage: StageId::ONE,
     };
     let tasks = vec![ExecutionTask {
+        next_prefix: None,
         generated_tokens: 0,
         request: RequestId::ONE,
         state,

@@ -407,6 +407,22 @@ mod gpu {
             .unwrap_or(0)
     }
 
+    /// An unsampled first-stage text task of the test's one request.
+    fn task(tokens: ExecutionInput, generated_tokens: usize) -> ExecutionTask {
+        ExecutionTask {
+            next_prefix: None,
+            generated_tokens,
+            plain_greedy: false,
+            publish_prefix: None,
+            request: RequestId::ONE,
+            state: StateId::ONE,
+            tokens,
+            sampling: None,
+            media: None,
+            stage: infer_core::StageId::ONE,
+        }
+    }
+
     fn exercise_readout(backend: &mut CudaBackend, readout: OutputReadout) -> Result<()> {
         let program = backend.compile(ProgramId::ONE)?;
         let state = StateId::ONE;
@@ -421,20 +437,13 @@ mod gpu {
             },
         )?;
         let prompt = TokenBuffer::from(PROMPT.to_vec());
-        let prefill = ExecutionTask {
-            generated_tokens: 0,
-            plain_greedy: false,
-            publish_prefix: None,
-            request: RequestId::ONE,
-            state,
-            tokens: ExecutionInput::Prefill {
+        let prefill = task(
+            ExecutionInput::Prefill {
                 span: prompt.span(0..PROMPT.len())?,
                 readout,
             },
-            sampling: None,
-            media: None,
-            stage: infer_core::StageId::ONE,
-        };
+            0,
+        );
         let initial = run_one(backend, &program, 1, ExecutionRole::Prefill, prefill)?;
         let snapshot = backend
             .capture_execution_state()?
@@ -449,6 +458,7 @@ mod gpu {
                 u64::try_from(step + 2).unwrap_or(2),
                 ExecutionRole::Decode,
                 ExecutionTask {
+                    next_prefix: None,
                     generated_tokens: step + 1,
                     plain_greedy: false,
                     publish_prefix: None,
@@ -488,6 +498,7 @@ mod gpu {
                 u64::try_from(step + 10).unwrap_or(10),
                 ExecutionRole::Decode,
                 ExecutionTask {
+                    next_prefix: None,
                     generated_tokens: step + 1,
                     plain_greedy: false,
                     publish_prefix: None,
@@ -557,6 +568,7 @@ mod gpu {
         let tasks: Vec<_> = cursors
             .iter()
             .map(|cursor| ExecutionTask {
+                next_prefix: None,
                 generated_tokens: cursor.generated,
                 plain_greedy: true,
                 publish_prefix: None,
@@ -630,6 +642,7 @@ mod gpu {
                 index + 1,
                 ExecutionRole::Prefill,
                 ExecutionTask {
+                    next_prefix: None,
                     generated_tokens: 0,
                     plain_greedy: true,
                     publish_prefix: None,

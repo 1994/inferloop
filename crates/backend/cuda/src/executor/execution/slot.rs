@@ -253,26 +253,32 @@ impl CudaExecutor {
         segment: Range<usize>,
         outputs: &mut [Option<TaskOutput>],
     ) -> Result<Vec<usize>> {
+        let (mut participants, homed, unbound) = partition_segment(&self.states, tasks, segment)?;
         let pool = self
             .slots
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| Error::invariant("CUDA slot pool"))?;
-        let (mut participants, homed, unbound) = partition_segment(&self.states, tasks, segment)?;
-        // Slots lease pages as their sequences reach them, so every bound sequence first grows
-        // to cover this step's rows.
         let lanes = pool
             .verify()
             .or_else(|| pool.self_draft_budget())
             .unwrap_or(1);
-        let device = self.loaded.device();
         let self_draft_cap = pool.has_self_draft().then(|| pool.capacity());
+        let reach = |states: &BTreeMap<StateId, Sequence>, index: usize| {
+            let capacity = states[&tasks[index].state].record.capacity;
+            task_token_reach(&tasks[index], lanes, self_draft_cap.unwrap_or(capacity))
+        };
         for &(index, slot) in participants.iter().chain(&homed) {
-            let state = &self.states[&tasks[index].state];
-            let tokens = task_token_reach(
-                &tasks[index],
-                lanes,
-                self_draft_cap.unwrap_or(state.record.capacity),
-            );
+            self.park_prefixes_for(slot, reach(&self.states, index))?;
+        }
+        let pool = self
+            .slots
+            .as_mut()
+            .ok_or_else(|| Error::invariant("CUDA slot pool"))?;
+        // Slots lease pages as their sequences reach them, so every bound sequence first grows
+        // to cover this step's rows.
+        let device = self.loaded.device();
+        for &(index, slot) in participants.iter().chain(&homed) {
+            let tokens = reach(&self.states, index);
             if !pool.grow(slot, tokens, device)?
                 || !self.drafter.grow_pages(slot, tokens, device)?
             {

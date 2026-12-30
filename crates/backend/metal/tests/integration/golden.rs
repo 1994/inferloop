@@ -128,6 +128,7 @@ fn check_prefix_within(
         program,
         &Arc::new(step),
         &[ExecutionTask {
+            next_prefix: None,
             generated_tokens: 0,
             plain_greedy: false,
             publish_prefix: None,

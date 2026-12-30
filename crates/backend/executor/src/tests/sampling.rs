@@ -17,6 +17,7 @@ fn decode_task(
 ) -> Result<ExecutionTask> {
     let plain_greedy = sampling.as_ref().is_some_and(Sampling::uses_plain_greedy);
     Ok(ExecutionTask {
+        next_prefix: None,
         plain_greedy,
         publish_prefix: None,
         request: RequestId::new(id)?,

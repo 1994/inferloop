@@ -20,6 +20,7 @@ fn greedy() -> Sampling {
 
 fn decode(token: u32, position: usize, sampling: Option<Sampling>) -> Result<ExecutionTask> {
     Ok(ExecutionTask {
+        next_prefix: None,
         generated_tokens: 0,
         plain_greedy: true,
         publish_prefix: None,

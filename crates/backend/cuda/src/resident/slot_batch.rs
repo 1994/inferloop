@@ -1875,6 +1875,24 @@ impl SlotPool {
         })
     }
 
+    /// Whether growing `slot` to `rows` positions takes pages that only cached prefixes hold.
+    pub(crate) fn growth_reclaims(&self, slot: usize, rows: usize) -> bool {
+        self.paging.as_ref().is_some_and(|paging| {
+            let owned = paging.owned.get(slot).map_or(0, Vec::len);
+            let more = rows.div_ceil(KV_BLOCK_TOKENS).saturating_sub(owned);
+            more > paging.pages.free_blocks() && paging.pages.prefix_count() > 0
+        })
+    }
+
+    /// Return the pages of every published prefix whose tokens `keep` rejects.
+    /// # Errors
+    /// Propagates ledger ownership errors.
+    pub(crate) fn retain_prefix_pages(&mut self, keep: impl FnMut(&[u32]) -> bool) -> Result<()> {
+        self.paging
+            .as_mut()
+            .map_or(Ok(()), |paging| paging.pages.retain_prefixes(keep))
+    }
+
     /// Whether the ledger still holds exactly this prefix's pages.
     pub(crate) fn holds_pages(&self, tokens: &[u32]) -> bool {
         self.paging.as_ref().is_some_and(|paging| {

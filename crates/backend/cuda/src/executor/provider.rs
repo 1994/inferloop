@@ -189,28 +189,37 @@ impl CudaExecutor {
             .get(&state)
             .is_none_or(|sequence| sequence.home.is_none());
         let scratch = self.loaded.pending_prompt_scratch_bytes(private)?;
-        let refusal = match self.restore_prefix(state, tokens, maximum, scratch)? {
+        let refusal = match self.restore_prefix(state, tokens, maximum, (scratch, false))? {
             Ok(matched) => return Ok(matched),
             Err(refusal) => refusal,
         };
         // Older prefixes make room for the one a request wants now.
-        if let Refusal::Memory(bytes) = refusal
-            && self.free_prefix_memory(scratch.saturating_add(bytes))?
-        {
-            let restored = self.restore_prefix(state, tokens, maximum, scratch)?;
-            return Ok(restored.unwrap_or(0));
+        let freed = match refusal {
+            Refusal::Memory(bytes) => self.free_prefix_memory(scratch.saturating_add(bytes))?,
+            Refusal::Pages(rows) => {
+                let home = self.states.get(&state).and_then(|sequence| sequence.home);
+                if let Some(slot) = home {
+                    self.park_prefixes_for(slot, rows)?;
+                }
+                home.is_some()
+            }
+        };
+        if !freed {
+            return Ok(0);
         }
-        Ok(0)
+        let restored = self.restore_prefix(state, tokens, maximum, (scratch, true))?;
+        Ok(restored.unwrap_or(0))
     }
 
     /// Restore the longest cached prefix, keeping `scratch` device bytes free beside the
-    /// headroom, or say why the match could not be restored.
+    /// headroom, or say why the match could not be restored. `takes_cached_pages` lets it reclaim
+    /// pages of cached prefixes that were not parked.
     fn restore_prefix(
         &mut self,
         state: StateId,
         tokens: &TokenBuffer,
         maximum: usize,
-        scratch: u64,
+        (scratch, takes_cached_pages): (u64, bool),
     ) -> Result<StdResult<usize, Refusal>> {
         self.sync_ledger_dynamic();
         let available_bytes = self.ledger.available_bytes();
@@ -240,6 +249,7 @@ impl CudaExecutor {
             draft_model,
             reserved: scratch,
             available_bytes,
+            takes_cached_pages,
             refusal: None,
         };
         match self.prefix.reuse(tokens, maximum, &mut restore) {

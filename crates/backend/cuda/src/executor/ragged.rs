@@ -340,6 +340,9 @@ impl CudaExecutor {
         tasks: &[ExecutionTask],
         selected: &[RaggedItem],
     ) -> Result<Vec<OwnedSegment>> {
+        for item in selected {
+            self.park_prefixes_for(item.slot, item.start_pos + item.token_count)?;
+        }
         let device = self.loaded.device();
         let mut owned = Vec::with_capacity(selected.len());
         for item in selected {

@@ -28,6 +28,7 @@ fn decode_task(
     plain_greedy: bool,
 ) -> Result<ExecutionTask> {
     Ok(ExecutionTask {
+        next_prefix: None,
         generated_tokens: 0,
         plain_greedy,
         publish_prefix: None,

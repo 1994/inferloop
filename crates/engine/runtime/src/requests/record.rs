@@ -172,6 +172,16 @@ impl RequestRecord {
                 && (self.prefill_done + 1..=end).contains(stop)
         })
     }
+    /// The nearest prefix publish boundary a prompt chunk of `count` tokens does not reach yet.
+    #[must_use]
+    pub fn next_prefix_publish(&self, count: usize) -> Option<usize> {
+        let end = self.prefill_done.checked_add(count)?;
+        [self.coalesce_stop, self.prefix_stop]
+            .into_iter()
+            .flatten()
+            .filter(|stop| *stop > end)
+            .min()
+    }
 }
 
 /// Prompt storage is shared; generated payload has one mutable owner in `RequestRecord`.

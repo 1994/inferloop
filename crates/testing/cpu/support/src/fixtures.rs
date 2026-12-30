@@ -160,6 +160,9 @@ pub struct ProtocolTicket {
     states: Vec<StateId>,
 }
 
+/// `(chunk end, next_prefix)` per prompt task.
+pub type ChunkBoundaries = Vec<(usize, Option<usize>)>;
+
 pub struct ProtocolBackend {
     profile: Option<infer_ir::ExecutionProfileInspection>,
     description: BackendDescription,
@@ -173,6 +176,8 @@ pub struct ProtocolBackend {
     media_tasks: Arc<AtomicUsize>,
     /// Sequence lengths at which a submitted chunk asked the backend to keep its prefix.
     published_prefixes: Arc<Mutex<Vec<usize>>>,
+    /// `(chunk end, next_prefix)` of every prompt task submitted, in submission order.
+    next_prefixes: Arc<Mutex<ChunkBoundaries>>,
     /// Sequence length after every prompt chunk, in submission order.
     chunk_ends: Arc<Mutex<Vec<usize>>>,
     media_reservations: Arc<AtomicUsize>,
@@ -311,6 +316,7 @@ impl ProtocolBackend {
             media_tasks: Arc::new(AtomicUsize::new(0)),
             chunk_ends: Arc::new(Mutex::new(Vec::new())),
             published_prefixes: Arc::new(Mutex::new(Vec::new())),
+            next_prefixes: Arc::new(Mutex::new(Vec::new())),
             media_reservations: Arc::new(AtomicUsize::new(0)),
             media_quotes: Arc::new(AtomicUsize::new(0)),
             normal_quotes: Arc::new(AtomicUsize::new(0)),
@@ -371,6 +377,11 @@ impl ProtocolBackend {
     #[must_use]
     pub fn published_prefixes(&self) -> Arc<Mutex<Vec<usize>>> {
         self.published_prefixes.clone()
+    }
+    /// `(chunk end, next_prefix)` of every prompt task submitted so far, shared across clones.
+    #[must_use]
+    pub fn next_prefixes(&self) -> Arc<Mutex<ChunkBoundaries>> {
+        self.next_prefixes.clone()
     }
     /// Number of media-specific reservations that suppressed speculative state.
     #[must_use]
@@ -670,6 +681,10 @@ impl BackendProvider for ProtocolBackend {
                     .lock()
                     .map_err(|_| Error::invariant("chunk log poisoned"))?
                     .push(rows);
+                self.next_prefixes
+                    .lock()
+                    .map_err(|_| Error::invariant("next prefix log poisoned"))?
+                    .push((rows, task.next_prefix));
             }
             if let Some(boundary) = task.publish_prefix {
                 if boundary > rows || (boundary < rows && !self.description.snapshots_inside_chunk)

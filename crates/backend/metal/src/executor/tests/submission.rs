@@ -56,6 +56,7 @@ fn compile_fixture(backend: &MetalBackend) -> Result<ExecutionProgram> {
 
 fn plain_task(request: RequestId, state: StateId, tokens: Vec<u32>) -> ExecutionTask {
     ExecutionTask {
+        next_prefix: None,
         generated_tokens: 0,
         plain_greedy: false,
         publish_prefix: None,

@@ -11,6 +11,7 @@ const VOCABULARY: usize = 100;
 
 fn task(tokens: ExecutionInput) -> ExecutionTask {
     ExecutionTask {
+        next_prefix: None,
         plain_greedy: false,
         publish_prefix: None,
         request: RequestId::ONE,

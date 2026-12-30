@@ -61,6 +61,7 @@ fn chunk(
     let end = tokens.len();
     backend.prepare_execution()?;
     let result = block_on(backend.execute(&[ExecutionTask {
+        next_prefix: None,
         generated_tokens: 0,
         plain_greedy: false,
         publish_prefix: publish_prefix.then_some(end),

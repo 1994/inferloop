@@ -60,6 +60,7 @@ fn state(index: usize) -> Result<StateId> {
 
 fn prefill_task(id: StateId, buf: &TokenBuffer, plain_greedy: bool) -> Result<ExecutionTask> {
     Ok(ExecutionTask {
+        next_prefix: None,
         generated_tokens: 0,
         plain_greedy,
         publish_prefix: None,
@@ -77,6 +78,7 @@ fn prefill_task(id: StateId, buf: &TokenBuffer, plain_greedy: bool) -> Result<Ex
 
 const fn decode_task(id: StateId, token: u32, position: usize, generated: usize) -> ExecutionTask {
     ExecutionTask {
+        next_prefix: None,
         generated_tokens: generated,
         plain_greedy: false,
         publish_prefix: None,

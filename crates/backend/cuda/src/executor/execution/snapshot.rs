@@ -481,4 +481,40 @@ impl CudaExecutor {
         }
         Ok(true)
     }
+
+    /// Park cached prefixes in host memory until `slot` can grow to `rows` positions without
+    /// taking their pages. The page ledger would reclaim them on its own, but then the prefixes
+    /// are lost and their conversations prefill again.
+    ///
+    /// # Errors
+    /// Propagates page ownership errors.
+    pub(in crate::executor) fn park_prefixes_for(
+        &mut self,
+        slot: usize,
+        rows: usize,
+    ) -> Result<()> {
+        loop {
+            let Some(pool) = self.slots.as_mut() else {
+                return Ok(());
+            };
+            if !pool.growth_reclaims(slot, rows) {
+                return Ok(());
+            }
+            // Pages whose snapshot already left the device serve nobody.
+            let prefix = &self.prefix;
+            pool.retain_prefix_pages(|tokens| prefix.holds_hot(tokens))?;
+            if !pool.growth_reclaims(slot, rows) {
+                return Ok(());
+            }
+            self.sync_ledger_dynamic();
+            let available = self.ledger.available_bytes();
+            let device = self.loaded.device();
+            if !self
+                .prefix
+                .evict_hot(device, self.slots.as_mut(), available)
+            {
+                return Ok(());
+            }
+        }
+    }
 }

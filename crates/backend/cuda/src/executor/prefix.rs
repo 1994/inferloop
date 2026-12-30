@@ -305,6 +305,12 @@ impl PrefixStore {
         pruned
     }
 
+    /// Whether the hot tier holds a snapshot of exactly `tokens`.
+    #[must_use]
+    pub fn holds_hot(&self, tokens: &[u32]) -> bool {
+        self.cache.hot().contains(tokens)
+    }
+
     /// Drop one hot-tier snapshot directly under VRAM pressure with zero temporary GPU allocation.
     pub fn evict_hot_under_pressure(&mut self) -> bool {
         self.cache.drop_oldest_hot()
@@ -499,8 +505,8 @@ impl PrefixStore {
 /// Why a matching host snapshot was left alone: nothing was restored or uploaded.
 #[derive(Clone, Copy)]
 pub(super) enum Refusal {
-    /// The slot's pools could not lease the rows it covers.
-    Pages,
+    /// The slot's pools could not lease this many rows without pages cached prefixes hold.
+    Pages(usize),
     /// The device has less than this many bytes to spare for its upload.
     Memory(u64),
 }
@@ -516,6 +522,8 @@ pub(super) struct Restore<'a> {
     pub reserved: u64,
     /// Available device bytes reported by the memory ledger.
     pub available_bytes: u64,
+    /// Whether leasing rows may take the pages of cached prefixes, which then are lost.
+    pub takes_cached_pages: bool,
     /// Set when the hook failed before restoring anything; the prompt can prefill instead.
     pub refusal: Option<Refusal>,
 }
@@ -534,6 +542,13 @@ impl Restore<'_> {
         else {
             return Ok(());
         };
+        if target_copied && !self.takes_cached_pages && target.growth_reclaims(slot, target_rows) {
+            self.refusal = Some(Refusal::Pages(target_rows));
+            return Err(Error::new(
+                ErrorCode::Capacity,
+                "cached prefixes hold the pages a restored prefix needs",
+            ));
+        }
         let target_leased = !target_copied || target.grow(slot, target_rows, self.device)?;
         let draft_leased = match draft_pool.as_deref_mut() {
             Some(pool) if draft_copied => pool.grow(slot, draft_rows, self.device)?,
@@ -543,7 +558,7 @@ impl Restore<'_> {
         if target_leased && draft_leased {
             return Ok(());
         }
-        self.refusal = Some(Refusal::Pages);
+        self.refusal = Some(Refusal::Pages(target_rows));
         Err(Error::new(
             ErrorCode::Capacity,
             "slot pages for a restored prefix are exhausted",

@@ -45,6 +45,7 @@ fn fixture() -> Result<CudaExecutor> {
 fn step(backend: &mut CudaExecutor, state: StateId, tokens: ExecutionInput) -> Result<()> {
     backend.prepare_execution()?;
     let result = block_on(backend.execute(&[ExecutionTask {
+        next_prefix: None,
         generated_tokens: 0,
         plain_greedy: false,
         publish_prefix: None,
@@ -318,6 +319,7 @@ fn chunk(
 ) -> Result<Vec<f32>> {
     backend.prepare_execution()?;
     let result = block_on(backend.execute(&[ExecutionTask {
+        next_prefix: None,
         generated_tokens: 0,
         plain_greedy: false,
         publish_prefix,
@@ -471,6 +473,7 @@ fn cold_dflash2_keeps_its_draft_timeline() -> Result<()> {
     assert!(!draft.stale);
     backend.prepare_execution()?;
     let result = block_on(backend.execute(&[ExecutionTask {
+        next_prefix: None,
         generated_tokens: 0,
         plain_greedy: true,
         publish_prefix: None,

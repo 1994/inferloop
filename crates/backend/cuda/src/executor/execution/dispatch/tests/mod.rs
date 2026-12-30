@@ -29,6 +29,7 @@ const VERIFY_POOL: SlotPoolDispatch = SlotPoolDispatch {
 
 fn decode_task(id: u64, position: usize) -> Result<ExecutionTask> {
     Ok(ExecutionTask {
+        next_prefix: None,
         generated_tokens: 1,
         request: RequestId::new(id)?,
         state: StateId::new(id)?,
@@ -47,6 +48,7 @@ fn decode_task(id: u64, position: usize) -> Result<ExecutionTask> {
 fn prefill_task(id: u64, length: usize, readout: OutputReadout) -> Result<ExecutionTask> {
     let buffer = TokenBuffer::from(vec![7u32; length]);
     Ok(ExecutionTask {
+        next_prefix: None,
         generated_tokens: 0,
         request: RequestId::new(id)?,
         state: StateId::new(id)?,

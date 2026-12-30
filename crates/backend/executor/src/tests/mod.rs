@@ -474,6 +474,7 @@ fn grow_pages_emits_cow_copies_and_rollback_restores_the_table() -> Result<()> {
     arena.fork_sequence(&device, StateId::ONE, second, 8)?;
     while arena.transfers_pending(&device)? {}
     let task = ExecutionTask {
+        next_prefix: None,
         plain_greedy: false,
         publish_prefix: None,
         request: RequestId::ONE,
@@ -736,6 +737,7 @@ fn flight_commits_and_completes_one_ticket_with_cleanup() -> Result<()> {
     let sequence = arena.empty(&device, 8, OutputReadout::Full)?;
     arena.insert_sequence(StateId::ONE, sequence)?;
     let task = ExecutionTask {
+        next_prefix: None,
         plain_greedy: false,
         publish_prefix: None,
         request: RequestId::ONE,
