@@ -9,6 +9,7 @@ use crate::resident::lowered::facts::{
     ModelFacts, PrefillAttentionPrepared, PreparedFacts, ProjectionFact, StateBacking,
 };
 use crate::resident::lowered::{LoweredGraph, LoweringMode, VerifySection};
+use crate::resident::weights::activation::ActivationDtype;
 use crate::resident::weights::format::Format;
 use crate::strategy::LinearTiling;
 use crate::tuning::attention::Choice as AttentionChoice;
@@ -20,10 +21,10 @@ use infer_cuda_kernels::contract::catalog::{
     ATTENTION_PREFILL_FA3_FP8, ATTENTION_PREFILL_FLASHINFER_BF16,
     ATTENTION_PREFILL_VECTOR_COMBINED, ATTENTION_VERIFY_GROUPED, ATTENTION_VERIFY_POOLED,
     DRAFT_FUSION_BATCHED, PROJECTION_BF16_CUBLAS, PROJECTION_BF16_GEMV, PROJECTION_BF16_NARROW,
-    PROJECTION_BF16_SKINNY, PROJECTION_FP8_BLOCK_CUBLASLT, PROJECTION_FP8_BLOCK_NATIVE,
-    PROJECTION_FP8_GEMV_NATIVE, PROJECTION_GROUPED_INT_GEMV, PROJECTION_GROUPED_INT_ROWS,
-    PROJECTION_NVFP4_GEMV, PROJECTION_NVFP4_MMA, SPARSE_ATTENTION_FLASHINFER_QSA,
-    SPARSE_ATTENTION_PAGED,
+    PROJECTION_BF16_SKINNY, PROJECTION_FP8_BLOCK_CUBLASLT, PROJECTION_FP8_BLOCK_DEEPGEMM,
+    PROJECTION_FP8_BLOCK_NATIVE, PROJECTION_FP8_GEMV_NATIVE, PROJECTION_GROUPED_INT_GEMV,
+    PROJECTION_GROUPED_INT_ROWS, PROJECTION_NVFP4_GEMV, PROJECTION_NVFP4_MMA,
+    SPARSE_ATTENTION_FLASHINFER_QSA, SPARSE_ATTENTION_PAGED,
 };
 use infer_ir::kernel_catalog::{CellSource, CellTarget};
 use infer_ir::{
@@ -344,6 +345,46 @@ fn projection_fixture() -> Result<(DataflowGraph, ModelFacts)> {
         .projections
         .insert(w_logits, dense_fact(FUSION_ROWS, HIDDEN));
     Ok((graph, model))
+}
+
+#[test]
+fn a_tile_kernel_is_reported_only_for_the_product_it_computes() -> Result<()> {
+    let (graph, mut model) = projection_fixture()?;
+    model.cell_target = Some(CellTarget::cuda_architecture(SM90));
+    let weight = graph.nodes[3].inputs[1];
+    let mut prep = default_prepared();
+    prep.fp8_block_tiles.insert((weight, PROMPT_LANES));
+    let tile = PROJECTION_FP8_BLOCK_DEEPGEMM.id();
+    let library = PROJECTION_FP8_BLOCK_CUBLASLT.id();
+    for (dtype, lanes, expected) in [
+        (ActivationDtype::Bf16, PROMPT_LANES, tile),
+        (ActivationDtype::Bf16, WIDE_PROMPT_LANES, library),
+        // An F32 arena records the F32 product, which no tile computes.
+        (ActivationDtype::F32, PROMPT_LANES, library),
+    ] {
+        model.activation_dtype = dtype;
+        let prompt = LoweredGraph::lower(
+            &graph,
+            &model,
+            &prep,
+            &LoweringMode::Prompt {
+                lanes,
+                include_logits: false,
+                profiled: false,
+                single_row_logits: false,
+                has_external_rows: false,
+                external_rows_len: 0,
+                has_media_features: false,
+                retained: None,
+            },
+        )?;
+        let cell = prompt
+            .cell(3)
+            .ok_or_else(|| Error::invariant("missing block FP8 cell"))?;
+        assert_eq!(cell.cell.id(), expected);
+        assert_ne!(cell.source, CellSource::Ineligible);
+    }
+    Ok(())
 }
 
 #[test]

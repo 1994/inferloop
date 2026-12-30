@@ -48,9 +48,46 @@ pub enum TensorMapElement {
     Byte,
     /// `CU_TENSOR_MAP_DATA_TYPE_BFLOAT16`.
     Bf16,
+    /// `CU_TENSOR_MAP_DATA_TYPE_FLOAT32`.
+    Float,
 }
 
-/// A device tensor and the box one hardware copy moves from it into swizzled shared memory.
+/// Bytes of the rows each swizzle pattern permutes.
+const SWIZZLE_32: u32 = 32;
+const SWIZZLE_64: u32 = 64;
+const SWIZZLE_128: u32 = 128;
+
+/// How a hardware copy spreads each row of its box over the banks of shared memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Swizzle {
+    /// Rows as they are.
+    None,
+    Bytes32,
+    Bytes64,
+    Bytes128,
+}
+
+impl Swizzle {
+    /// Bytes of the rows the pattern permutes, zero for none.
+    #[must_use]
+    pub const fn bytes(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Bytes32 => SWIZZLE_32,
+            Self::Bytes64 => SWIZZLE_64,
+            Self::Bytes128 => SWIZZLE_128,
+        }
+    }
+}
+
+/// Granularity at which the second-level cache fetches what a hardware copy reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum L2Promotion {
+    Bytes128,
+    Bytes256,
+}
+
+/// A device tensor and the box one hardware copy moves between it and shared memory.
 ///
 /// Dimensions run from the contiguous one outwards, and a kernel copies by coordinates of the rank
 /// it was compiled for.
@@ -62,6 +99,8 @@ pub struct TensorMap<const RANK: usize> {
     /// Bytes between neighbours in each dimension; the first is one element.
     pub strides: [u64; RANK],
     pub tile: [u32; RANK],
+    pub swizzle: Swizzle,
+    pub promotion: L2Promotion,
 }
 
 /// Arithmetic one FA3 kernel attends in.
@@ -199,6 +238,8 @@ impl Fa3Kernel {
                 head_bytes,
             ],
             tile: [narrow(SWIZZLE_ROW_BYTES / bytes), self.tile_rows, 1],
+            swizzle: Swizzle::Bytes128,
+            promotion: L2Promotion::Bytes128,
         }
     }
 

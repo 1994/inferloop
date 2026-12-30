@@ -8,7 +8,10 @@
 //! 16 bytes. The gathered ones load whole KV tiles with hardware tensor copies, which need the rows
 //! to be contiguous: [`GatherOperands`] describes the launch that puts them so.
 use super::catalog::KV_PAGE_TOKENS;
-use super::fa3::{Fa3Operands, SWIZZLE_ROW_BYTES, TENSOR_MAP_WORDS, TensorMap, TensorMapElement};
+use super::fa3::{
+    Fa3Operands, L2Promotion, SWIZZLE_ROW_BYTES, Swizzle, TENSOR_MAP_WORDS, TensorMap,
+    TensorMapElement,
+};
 use std::f32::consts::LOG2_E;
 
 /// `sizeof(Params)`, and where its mainloop, epilogue and schedule members start.
@@ -190,6 +193,8 @@ impl Fa3WideKernel {
                 head_bytes * u64::from(operands.kv_heads),
             ],
             tile: [SWIZZLE_COLUMNS, tile_keys, 1, 1],
+            swizzle: Swizzle::Bytes128,
+            promotion: L2Promotion::Bytes128,
         }))
     }
 

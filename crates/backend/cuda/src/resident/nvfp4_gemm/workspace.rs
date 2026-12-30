@@ -780,6 +780,11 @@ impl Workspace {
         self.uses_vendor_fp8_block_for_output(has_compact_scale, shape, true)
     }
 
+    /// Whether a prepared BF16 block-FP8 projection runs on a Hopper tile kernel.
+    pub(crate) fn uses_fp8_block_tile(&self, shape: ProjectionShape) -> bool {
+        self.uses_vendor_fp8_block_bf16_shape(true, shape) && self.vendor_fp8.uses_block_tile(shape)
+    }
+
     fn uses_vendor_fp8_block_for_output(
         &self,
         has_compact_scale: bool,
