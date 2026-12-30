@@ -593,6 +593,7 @@ pub const ATTENTION_PREFILL_CUTLASS_FMHA_SM90A: KernelCell = KernelCell::new(
 )
 .serves(PREFILL, BF16)
 .reads_kv(FLASHINFER_BF16_KV)
+.limits_kv(KvCacheEncoding::NvFp4, NVFP4_HEAD_DIMS)
 .accepts(CUTLASS_FMHA_SM90A_GEOMETRY)
 .loads(CUTLASS_FMHA_SM90A_ARTIFACT)
 .allocates(FA3_STAGING);
@@ -785,6 +786,7 @@ pub const ATTENTION_VERIFY_POOLED: KernelCell = KernelCell::new(
 )
 .serves(VERIFY, CANONICAL_PROFILES)
 .reads_kv(POOLED_VERIFY_KV)
+.limits_kv(KvCacheEncoding::NvFp4, NVFP4_HEAD_DIMS)
 .accepts(CellGeometry {
     head_dims: DimSet::Range {
         min: POOLED_VERIFY_MIN_HEAD_DIM,
@@ -833,6 +835,9 @@ pub const SPARSE_ATTENTION_FLASHINFER_QSA: KernelCell = KernelCell::new(
 .loads(FLASHINFER_QSA_ARTIFACT)
 .allocates(SPARSE_QSA_SCRATCH);
 
+/// Widest head the paged sparse kernels hold on the stack (`QSA_MAX_HEAD_DIM`).
+const PAGED_QSA_MAX_HEAD_DIM: usize = 256;
+
 pub const SPARSE_ATTENTION_PAGED: KernelCell = KernelCell::new(
     CellId::new("sparse_attention.paged"),
     CellFamily::SPARSE_ATTENTION,
@@ -843,6 +848,10 @@ pub const SPARSE_ATTENTION_PAGED: KernelCell = KernelCell::new(
 .serves(SPARSE_PHASES, BF16)
 .reads_kv(PAGED_KV)
 .limits_kv(KvCacheEncoding::NvFp4, NVFP4_HEAD_DIMS)
+.accepts(CellGeometry {
+    head_dims: DimSet::UpTo(PAGED_QSA_MAX_HEAD_DIM),
+    ..CellGeometry::ANY
+})
 .allocates(SPARSE_SELECTION_SCRATCH);
 
 pub const DRAFT_FUSION_BATCHED: KernelCell = KernelCell::new(

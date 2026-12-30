@@ -291,6 +291,14 @@ fn malformed_or_duplicate_declarations_are_rejected() {
     static EMPTY_ARTIFACT: KernelCell = portable("attention.empty_artifact")
         .serves(Phases::ALL, BF16)
         .loads("");
+    static EMPTY_KV_LIMIT: KernelCell = portable("attention.empty_kv_limit")
+        .serves(Phases::ALL, BF16)
+        .reads_kv(ALL_KV)
+        .limits_kv(KvCacheEncoding::Bf16, DimSet::UpTo(0));
+    static UNREAD_KV_LIMIT: KernelCell = portable("attention.unread_kv_limit")
+        .serves(Phases::ALL, BF16)
+        .reads_kv(ALL_KV)
+        .limits_kv(KvCacheEncoding::NvFp4, DimSet::UpTo(256));
     assert!(KernelCatalog::new(DUPLICATE.iter().copied()).is_err());
     for cell in [
         &UPPERCASE,
@@ -301,6 +309,8 @@ fn malformed_or_duplicate_declarations_are_rejected() {
         &ZERO_BOUND,
         &ZERO_MEMBER,
         &EMPTY_ARTIFACT,
+        &EMPTY_KV_LIMIT,
+        &UNREAD_KV_LIMIT,
     ] {
         assert!(KernelCatalog::new([cell]).is_err(), "{:?}", cell.id());
     }

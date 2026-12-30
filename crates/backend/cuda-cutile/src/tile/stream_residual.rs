@@ -1037,6 +1037,10 @@ impl QsaFormat<'_> {
         } else {
             (rows, heads)
         };
+        // CUDA launches at most 65,535 blocks along y and z.
+        if y > u32::from(u16::MAX) || splits > usize::from(u16::MAX) {
+            return Err(Error::invalid("qsa grid exceeds the launch limit"));
+        }
         Ok((x, y, u32_of(splits)?))
     }
 }

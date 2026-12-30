@@ -236,6 +236,16 @@ impl DimSet {
                 Self::MultipleOf(step) => value.is_multiple_of(step),
             }
     }
+
+    /// Whether the set holds a positive value and only positive ones.
+    fn well_formed(self) -> bool {
+        match self {
+            Self::OneOf(values) => !values.is_empty() && !values.contains(&0),
+            Self::UpTo(bound) | Self::AtLeast(bound) | Self::MultipleOf(bound) => bound > 0,
+            Self::Range { min, max } => min > 0 && min <= max,
+            Self::Any => true,
+        }
+    }
 }
 
 /// Shapes a cell accepts. Launch geometry (tiles, grids) stays inside the implementation;
@@ -290,12 +300,7 @@ impl CellGeometry {
             self.page_tokens,
         ]
         .into_iter()
-        .all(|set| match set {
-            DimSet::OneOf(values) => !values.is_empty() && !values.contains(&0),
-            DimSet::UpTo(bound) | DimSet::AtLeast(bound) | DimSet::MultipleOf(bound) => bound > 0,
-            DimSet::Range { min, max } => min > 0 && min <= max,
-            DimSet::Any => true,
-        })
+        .all(DimSet::well_formed)
     }
 }
 
@@ -571,6 +576,12 @@ impl KernelCell {
             && self
                 .kv_heads
                 .is_none_or(|(limited, dims)| limited != encoding || dims.contains(head_dim))
+    }
+
+    /// Whether a per-encoding limit, if any, names an encoding the cell reads and a usable set.
+    pub(super) fn kv_heads_well_formed(&self) -> bool {
+        self.kv_heads
+            .is_none_or(|(encoding, dims)| self.kv.contains(&encoding) && dims.well_formed())
     }
 
     #[must_use]

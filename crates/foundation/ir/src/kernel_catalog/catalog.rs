@@ -531,6 +531,7 @@ fn validate(cell: &KernelCell) -> Result<()> {
         || cell.profiles().is_empty()
         || cell.phases().is_empty()
         || !cell.geometry().well_formed()
+        || !cell.kv_heads_well_formed()
         || cell.artifact().is_some_and(str::is_empty)
     {
         return Err(Error::invalid(format!("malformed kernel cell {id:?}")));
