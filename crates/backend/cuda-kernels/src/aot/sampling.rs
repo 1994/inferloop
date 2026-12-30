@@ -14,7 +14,9 @@ const GREEDY_THREADS: u32 = 256;
 /// Threads per CTA of `core_sample_rows`, which decides one row per CTA.
 const SAMPLE_THREADS: u32 = 512;
 /// Words in one kernel-ABI `SampleRow` parameter block.
-pub(super) const SAMPLE_ROW_WORDS: usize = 10;
+pub(super) const SAMPLE_ROW_WORDS: usize = 11;
+/// Words in one row's draft block: the token ids, then their probabilities.
+pub(super) const SAMPLE_DRAFT_WORDS: usize = 32;
 /// Words per decided row: the token, then its status code.
 pub(super) const SAMPLE_RESULT_WORDS: usize = 2;
 
@@ -162,7 +164,7 @@ impl Sampling for FatbinSampling {
         &self,
         recording: &Recording<'_>,
         plan: &SamplePlan,
-        params: Buffer<'_, u32>,
+        (params, drafts): (Buffer<'_, u32>, Buffer<'_, u32>),
         logits: Buffer<'_, f32>,
         output: Buffer<'_, u32>,
     ) -> Result<()> {
@@ -175,8 +177,10 @@ impl Sampling for FatbinSampling {
             .ok_or_else(|| Error::invalid("sample logits extent overflow"))?;
         let _ = logits.require("sample logits", logits_len)?;
         require_rows(params, plan, SAMPLE_ROW_WORDS, "sample params")?;
+        require_rows(drafts, plan, SAMPLE_DRAFT_WORDS, "sample drafts")?;
         require_rows(output, plan, SAMPLE_RESULT_WORDS, "sample output")?;
         recording.retain(params);
+        recording.retain(drafts);
         recording.retain(logits);
         recording.retain(output);
 
@@ -191,6 +195,7 @@ impl Sampling for FatbinSampling {
             vec![
                 Argument::buffer(output),
                 Argument::buffer(params),
+                Argument::buffer(drafts),
                 Argument::buffer(logits),
                 Argument::I32(idx(plan.rows)?),
                 Argument::I32(idx(plan.vocabulary)?),

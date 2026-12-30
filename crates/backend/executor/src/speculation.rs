@@ -6,8 +6,7 @@
 use infer_core::{Error, Result};
 use infer_ir::{ExecutionInput, ExecutionTask, ModelOutput, Sampling};
 use infer_speculation::{
-    AdaptiveSpeculation, ProposalGate, SequenceSampler, TargetChoices, TargetDecisions, Timeline,
-    Verdict, decide,
+    AdaptiveSpeculation, ProposalGate, SequenceSampler, TargetChoices, Timeline, Verdict, decide,
 };
 
 /// Default break-even threshold (in milli-candidates accepted per step) for a single-layer draft
@@ -231,21 +230,11 @@ impl SpeculationSession {
         &mut self,
         task: &ExecutionTask,
         committed_history: &mut Vec<u32>,
-        chain: &'a [u32],
-        decided: TargetDecisions<'a>,
-        logits: impl Fn(usize) -> &'a [f32],
+        target: TargetChoices<'a, impl Fn(usize) -> &'a [f32]>,
     ) -> Result<Verdict> {
-        let verdict = decide(
-            task,
-            committed_history,
-            Some(&mut self.timeline),
-            TargetChoices {
-                chain,
-                decided,
-                logits,
-            },
-        )?;
-        let proposed = chain.len().saturating_sub(1);
+        let lanes = target.chain.len();
+        let verdict = decide(task, committed_history, Some(&mut self.timeline), target)?;
+        let proposed = lanes.saturating_sub(1);
         self.adaptive.observe(proposed, verdict.accepted.len());
         Ok(verdict)
     }
@@ -345,25 +334,15 @@ pub fn settle_verify<'a>(
     session: Option<&mut SpeculationSession>,
     task: &ExecutionTask,
     committed_history: &mut Vec<u32>,
-    chain: &'a [u32],
-    decided: TargetDecisions<'a>,
-    logits: impl Fn(usize) -> &'a [f32],
+    target: TargetChoices<'a, impl Fn(usize) -> &'a [f32]>,
 ) -> Result<(Verdict, VerifyTransition)> {
     let start_position = committed_history.len();
+    let lanes = target.chain.len();
     let verdict = match session {
-        Some(session) => session.settle(task, committed_history, chain, decided, logits)?,
-        None => decide(
-            task,
-            committed_history,
-            None,
-            TargetChoices {
-                chain,
-                decided,
-                logits,
-            },
-        )?,
+        Some(session) => session.settle(task, committed_history, target)?,
+        None => decide(task, committed_history, None, target)?,
     };
-    let transition = VerifyTransition::from_verdict(start_position, chain.len(), &verdict);
+    let transition = VerifyTransition::from_verdict(start_position, lanes, &verdict);
     Ok((verdict, transition))
 }
 

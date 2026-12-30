@@ -39,6 +39,8 @@ MTP（模型内置的多 token 预测头）与独立块草稿模型（DFlash2、
 
 随机采样只在 provider 能提供实际有效的提议分布时开放。采样契约统一 repetition penalty、词表过滤、grammar、EOS、tie-break 与随机数索引；没有实现相同语义的设备路径显式拒绝。CPU 上的拒绝采样实现（`infer-speculation` 的 `verify_draft`）是随机接受规则的正确性参考。
 
+候选从草稿自己的分布 q 里抽取时，q 随候选一起交给验证：目标分布为 p，按 `min(1, p/q)` 接受，拒绝后从归一化的 `max(p − q, 0)` 抽取，输出分布仍严格等于 p。每条验证 lane 的 q 是一小组 token 与概率（`DraftTable`），设备判定与主机回退读同一份；没有 q 的候选（贪心提议、MTP）等价于概率全在候选上，两条路径共用一条规则（`verify_drafted`）。块草稿在 walk 里按请求的温度与 top-p 从选择器候选中抽取；抽取用 `draft_uniform`，与接受、纠正的随机流分开，否则分布不再精确。温度为 0 的请求仍取最高分候选。
+
 后端可以在设备上替主机判定验证 lane，经 `TargetDecisions` 交给 `decide`：plain-greedy 任务给出每条 lane 的目标 token；无 penalty 的采样任务给出每条 lane 的 `LaneDecision`（接受、替换、抽取或回退）：随机任务的候选 lane 只能接受、替换或回退，贪心任务的 lane 和最后一条 lane 只能抽取或回退，`decide` 在改动历史前拒绝矛盾的判定。回退的 lane 由主机读取该 lane 的 logits 判定；链最后一条 lane（位于所有候选之后）的抽取成为下一个 token，回退时仍由输出阶段采样。设备使用与主机相同的随机数：候选验证取 `verification_uniforms`，下一个 token 取输出阶段的采样索引，即派发时请求已生成的 token 数（`ExecutionTask.generated_tokens`），所以重算抢占后也不变。
 
 ## 9.3 验证与提交

@@ -153,7 +153,24 @@ pub struct DraftTop<'a> {
     pub top_k: usize,
 }
 
+/// How a [`DraftWalk`] draws its tokens and where it leaves the distributions it drew from.
+#[derive(Clone, Copy, Debug)]
+pub struct DraftDraws<'a> {
+    /// F32 bits per slot; zero takes the best candidate.
+    pub temperatures: Buffer<'a, i32>,
+    /// F32 bits per slot: the mass of the best candidates a draw keeps.
+    pub top_ps: Buffer<'a, i32>,
+    /// F32 bits per row, uniform in `[0, 1]`.
+    pub uniforms: Buffer<'a, i32>,
+    /// `[rows, 2, top_k]`: candidate ids, then the bits of their F32 probabilities.
+    pub support: Buffer<'a, i32>,
+}
+
 /// The selector's walk over the candidates, one block per slot.
+///
+/// A row whose token was not drawn from a distribution has no positive probability in
+/// [`DraftDraws::support`]. A launcher that only takes the best candidate leaves the support
+/// untouched, which the caller keeps zeroed for it.
 #[derive(Clone, Copy, Debug)]
 pub struct DraftWalk<'a> {
     pub tokens: Buffer<'a, i32>,
@@ -163,6 +180,7 @@ pub struct DraftWalk<'a> {
     pub predecessor: Buffer<'a, Bf16>,
     pub successor: Buffer<'a, Bf16>,
     pub anchors: Buffer<'a, i32>,
+    pub draws: DraftDraws<'a>,
     pub rows: usize,
     pub slots: usize,
     pub rank: usize,

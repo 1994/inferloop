@@ -8,7 +8,7 @@
 use infer_core::{Error, ErrorCode, RequestId, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask, Sampling};
 use infer_sampling::{
-    OneHotOutcome, SamplingHistory, SamplingWorkspace, probabilities, sampling_uniform,
+    DraftLanes, OneHotOutcome, SamplingHistory, SamplingWorkspace, probabilities, sampling_uniform,
     verify_one_hot,
 };
 use infer_speculation::{
@@ -122,6 +122,7 @@ fn stochastic_decide_is_deterministic_per_request_seed_and_independent_across_re
             Some(&mut timeline),
             TargetChoices {
                 chain: &chain,
+                drafts: DraftLanes::default(),
                 decided: TargetDecisions::Host,
                 logits: |lane| logits[lane].as_slice(),
             },
@@ -171,6 +172,7 @@ fn constrained_and_non_speculative_paths_fail_closed_without_accepting_drafts() 
         Some(&mut timeline),
         TargetChoices {
             chain: &[2, 0, 0],
+            drafts: DraftLanes::default(),
             decided: TargetDecisions::Host,
             logits: |lane| logits[lane].as_slice(),
         },
@@ -198,6 +200,7 @@ fn constrained_and_non_speculative_paths_fail_closed_without_accepting_drafts() 
         Some(&mut Timeline::default()),
         TargetChoices {
             chain: &[2, 0],
+            drafts: DraftLanes::default(),
             decided: TargetDecisions::Host,
             logits: |lane| logits[lane].as_slice(),
         },
@@ -224,6 +227,7 @@ fn constrained_and_non_speculative_paths_fail_closed_without_accepting_drafts() 
         Some(&mut Timeline::default()),
         TargetChoices {
             chain: &[2, 0],
+            drafts: DraftLanes::default(),
             decided: TargetDecisions::Greedy(&[Some(0), Some(1)]),
             logits: |_| -> &[f32] { &[] },
         },

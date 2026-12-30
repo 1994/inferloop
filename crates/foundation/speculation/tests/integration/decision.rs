@@ -1,9 +1,9 @@
 use infer_core::{ErrorCode, RequestId, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask, Sampling};
-use infer_sampling::sampling_uniform;
+use infer_sampling::{DraftLanes, DraftTable, sampling_uniform};
 use infer_speculation::{
     AdaptiveSpeculation, LaneDecision, ProposalGate, SharedProposal, StepTimingCalibrator,
-    TargetChoices, TargetDecisions, Timeline, Verdict, decide, settle_shared,
+    TargetChoices, TargetDecisions, Timeline, Verdict, decide, draft_uniform, settle_shared,
     verification_uniforms,
 };
 use std::cell::RefCell;
@@ -102,6 +102,7 @@ fn device_selection_keeps_the_agreeing_prefix_and_reports_the_target_token() -> 
         Some(&mut timeline),
         TargetChoices {
             chain: &[10, 11, 12, 14],
+            drafts: DraftLanes::default(),
             decided: TargetDecisions::Greedy(&selected),
             logits: |_| -> &[f32] { &[] },
         },
@@ -130,6 +131,7 @@ fn host_sampling_reads_each_lane_and_leaves_the_replacement_to_the_output_stage(
         Some(&mut timeline),
         TargetChoices {
             chain: &[10, 11, 12],
+            drafts: DraftLanes::default(),
             decided: TargetDecisions::Host,
             logits: |lane| logits[lane].as_slice(),
         },
@@ -152,6 +154,7 @@ fn an_end_token_stops_acceptance() -> Result<()> {
         Some(&mut Timeline::default()),
         TargetChoices {
             chain: &[10, EOS, 12],
+            drafts: DraftLanes::default(),
             decided: TargetDecisions::Host,
             logits: |lane| logits[lane].as_slice(),
         },
@@ -171,6 +174,7 @@ fn a_sequence_without_a_draft_commits_only_its_submitted_token() -> Result<()> {
         None,
         TargetChoices {
             chain: &[10, 11],
+            drafts: DraftLanes::default(),
             decided: TargetDecisions::Host,
             logits: |lane| logits[lane].as_slice(),
         },
@@ -194,6 +198,7 @@ fn device_selection_is_rejected_for_sampling_it_cannot_reproduce() -> Result<()>
         Some(&mut Timeline::default()),
         TargetChoices {
             chain: &[10, 11],
+            drafts: DraftLanes::default(),
             decided: TargetDecisions::Greedy(&[Some(11), Some(12)]),
             logits: |_| -> &[f32] { &[] },
         },
@@ -214,6 +219,7 @@ fn a_selection_missing_a_lane_is_an_invariant_failure() -> Result<()> {
         Some(&mut Timeline::default()),
         TargetChoices {
             chain: &[10, 11, 12],
+            drafts: DraftLanes::default(),
             decided: TargetDecisions::Greedy(&[Some(11), None, Some(4)]),
             logits: |_| -> &[f32] { &[] },
         },
@@ -266,6 +272,7 @@ fn stochastic_verification_accepts_peaked_candidates_and_returns_residual_replac
         Some(&mut timeline),
         TargetChoices {
             chain: &[10, 11, 12],
+            drafts: DraftLanes::default(),
             decided: TargetDecisions::Host,
             logits: |lane| logits[lane].as_slice(),
         },
@@ -288,6 +295,7 @@ fn stochastic_verification_accepts_peaked_candidates_and_returns_residual_replac
         Some(&mut full_timeline),
         TargetChoices {
             chain: &[10, 11, 12],
+            drafts: DraftLanes::default(),
             decided: TargetDecisions::Host,
             logits: |lane| full_logits[lane].as_slice(),
         },
@@ -394,6 +402,7 @@ fn decide_warm(
         Some(&mut timeline),
         TargetChoices {
             chain,
+            drafts: DraftLanes::default(),
             decided: TargetDecisions::Sampled(decided),
             logits: |lane| {
                 read.borrow_mut().push(lane);
@@ -468,6 +477,39 @@ fn fallback_lanes_are_verified_on_the_host_from_their_logits() -> Result<()> {
 }
 
 #[test]
+fn a_chain_drawn_from_the_targets_own_distribution_is_kept_whole() -> Result<()> {
+    let logits = vec![vec![0.0; VOCABULARY]; 4];
+    let chain = [3, 4, 5, 6];
+    let mut drafts = DraftTable::new(8, VOCABULARY);
+    let even = 1.0 / f32::from(u8::try_from(VOCABULARY).unwrap_or(u8::MAX));
+    for lane in 4..7 {
+        drafts.set(lane, (0..16).map(|token| (token, even)))?;
+    }
+    let accepted = |drafts: DraftLanes<'_>| -> Result<usize> {
+        let mut history = vec![1, 2];
+        let verdict = decide(
+            &stochastic(chain[0], 2, warm())?,
+            &mut history,
+            Some(&mut Timeline::default()),
+            TargetChoices {
+                chain: &chain,
+                drafts,
+                decided: TargetDecisions::Host,
+                logits: |lane| logits[lane].as_slice(),
+            },
+        )?;
+        Ok(verdict.accepted.len())
+    };
+    assert_eq!(accepted(drafts.lanes(4..8))?, 3);
+    assert_eq!(
+        accepted(drafts.lanes(0..4))?,
+        0,
+        "lanes without a distribution"
+    );
+    Ok(())
+}
+
+#[test]
 fn an_accepted_end_token_takes_the_next_lanes_decision_as_the_next_token() -> Result<()> {
     let accepted = [
         LaneDecision::Accepted,
@@ -509,6 +551,7 @@ fn greedy_tasks_take_drawn_lanes_as_the_targets_own_tokens() -> Result<()> {
         Some(&mut timeline),
         TargetChoices {
             chain: &[10, 11, 12],
+            drafts: DraftLanes::default(),
             decided: TargetDecisions::Sampled(&decided),
             logits: |_| -> &[f32] { &[] },
         },
@@ -536,6 +579,7 @@ fn assert_refused(
         Some(&mut timeline),
         TargetChoices {
             chain,
+            drafts: DraftLanes::default(),
             decided: TargetDecisions::Sampled(decided),
             logits: |_| -> &[f32] { &[] },
         },
@@ -616,6 +660,7 @@ fn penalized_or_unparameterized_tasks_may_only_defer_to_the_host() -> Result<()>
         None,
         TargetChoices {
             chain: &[10],
+            drafts: DraftLanes::default(),
             decided: TargetDecisions::Sampled(&[Drawn(6)]),
             logits: |_| -> &[f32] { &[] },
         },
@@ -632,6 +677,8 @@ fn verification_streams_are_separate_from_each_other_and_from_draws() {
     let (acceptance, correction) = verification_uniforms(3, 7, 9);
     assert_ne!(acceptance, correction);
     assert_ne!(acceptance, sampling_uniform(3, 7, 9));
+    let drafted = draft_uniform(3, 7, 9);
+    assert!(![acceptance, correction, sampling_uniform(3, 7, 9)].contains(&drafted));
     assert_eq!(verification_uniforms(3, 7, 9), (acceptance, correction));
 }
 

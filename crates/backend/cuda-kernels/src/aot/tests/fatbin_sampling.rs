@@ -1,12 +1,13 @@
 //! `core_sample_rows` against host sampling and an independent F64 reference.
-use super::super::sampling::{SAMPLE_RESULT_WORDS, SAMPLE_ROW_WORDS};
+use super::super::sampling::{SAMPLE_DRAFT_WORDS, SAMPLE_RESULT_WORDS, SAMPLE_ROW_WORDS};
 use crate::aot::kernels;
 use crate::aot::runtime::Device;
 use crate::contract::plan::SamplePlan;
 use infer_ir::Sampling;
 use infer_kernel_api::abi::{self, SampleRow, SampleStatus};
 use infer_sampling::{
-    OneHotOutcome, SamplingHistory, SamplingWorkspace, sample, sampling_uniform, verify_one_hot,
+    DraftTable, OneHotOutcome, SamplingHistory, SamplingWorkspace, sample, sampling_uniform,
+    verify_drafted, verify_one_hot,
 };
 
 /// Qwen3.5's vocabulary: wide enough that the ranked prefix is a small part of the row.
@@ -50,9 +51,22 @@ fn launch(
     params: &[SampleRow],
     offset: usize,
 ) -> Vec<u32> {
+    let drafts = vec![UNTOUCHED; params.len() * SAMPLE_DRAFT_WORDS];
+    launch_drafted(device, logits, vocabulary, (params, drafts), offset)
+}
+
+/// [`launch`] with the draft blocks of rows drawn from a distribution.
+fn launch_drafted(
+    device: &Device,
+    logits: &[f32],
+    vocabulary: usize,
+    (params, drafts): (&[SampleRow], Vec<u32>),
+    offset: usize,
+) -> Vec<u32> {
     let words: Vec<u32> = params.iter().flat_map(SampleRow::words).collect();
     let d_logits = device.upload(logits.to_vec()).expect("logits");
     let d_params = device.upload(words).expect("params");
+    let d_drafts = device.upload(drafts).expect("drafts");
     let d_output = device
         .upload(vec![UNTOUCHED; params.len() * SAMPLE_RESULT_WORDS])
         .expect("output");
@@ -66,7 +80,7 @@ fn launch(
             kernels(0).sampling.sample_rows(
                 recording,
                 &plan,
-                d_params.buffer(),
+                (d_params.buffer(), d_drafts.buffer()),
                 d_logits.buffer(),
                 d_output.buffer(),
             )
@@ -83,7 +97,11 @@ fn run_rows(
     vocabulary: usize,
     rows: &[SampleRow],
 ) -> Vec<(u32, SampleStatus)> {
-    launch(device, logits, vocabulary, rows, 0)
+    outcomes(&launch(device, logits, vocabulary, rows, 0))
+}
+
+fn outcomes(words: &[u32]) -> Vec<(u32, SampleStatus)> {
+    words
         .chunks(SAMPLE_RESULT_WORDS)
         .map(|pair| {
             let status =
@@ -321,6 +339,10 @@ impl Tally {
 #[test]
 fn sample_row_blocks_match_the_kernel_abi() {
     assert_eq!(SAMPLE_ROW_WORDS, SampleRow::WORDS);
+    assert_eq!(
+        SAMPLE_DRAFT_WORDS,
+        2 * usize::try_from(abi::SAMPLE_DRAFT_TOKENS).expect("words")
+    );
     assert_eq!(
         SAMPLE_RESULT_WORDS,
         usize::try_from(abi::SAMPLE_RESULT_WORDS).expect("words")
@@ -608,6 +630,114 @@ fn verification_emits_the_target_distribution() {
         .sum::<f64>()
         / 2.0;
     assert!(variation < 2.0 / cells, "total variation {variation}");
+}
+
+/// Reference probability of each token under `params`.
+fn probabilities(values: &[f32], params: &Sampling) -> impl Fn(u32) -> f64 {
+    let reference = reference(values, params);
+    move |token| {
+        reference
+            .retained
+            .iter()
+            .find(|&&(retained, _)| retained == token)
+            .map_or(0.0, |&(_, weight)| weight / reference.sum)
+    }
+}
+
+/// Every candidate of a draft distribution over a grid of uniforms: together they emit the
+/// target's distribution and keep the mass both share. Checked against host verification, for
+/// filters the ranked prefix covers and for none.
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn candidates_drawn_from_a_draft_emit_the_target_distribution() {
+    const GRID: usize = 48;
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let values = lm_logits(ODD_VOCABULARY, 5);
+    let cells = f64::from(u32::try_from(GRID).expect("grid"));
+    let grid = |step: usize| (f64::from(u32::try_from(step).expect("step")) + 0.5) / cells;
+    for target in [
+        sampling(1.0, Some(20), 0.95, 0.0),
+        sampling(1.0, None, 1.0, 0.0),
+    ] {
+        let mut tokens: Vec<u32> = [0, 1, 2, 5, 12]
+            .map(|rank| ranked_token(&values, rank))
+            .into();
+        tokens.push(ranked_token(&values, 600));
+        let listed = [0.5f32, 0.0625, 0.125, 0.125, 0.0625, 0.125];
+        let mut table = DraftTable::new(1, listed.len());
+        table
+            .set(0, tokens.iter().copied().zip(listed))
+            .expect("draft");
+        let mut block = [0u32; SAMPLE_DRAFT_WORDS];
+        for (at, (&token, probability)) in tokens.iter().zip(listed).enumerate() {
+            block[at] = token;
+            block[SAMPLE_DRAFT_WORDS / 2 + at] = probability.to_bits();
+        }
+        let mut emitted = vec![0.0; ODD_VOCABULARY];
+        let mut kept = 0.0;
+        let mut scratch = SamplingWorkspace::default();
+        for (&candidate, proposed) in tokens.iter().zip(listed) {
+            let uniforms = |cell: usize| (grid(cell / GRID), grid(cell % GRID));
+            let rows: Vec<SampleRow> = (0..GRID * GRID)
+                .map(|cell| {
+                    SampleRow::verify(&target, candidate, uniforms(cell))
+                        .and_then(|row| row.drawn_from(listed.len()))
+                        .expect("row")
+                })
+                .collect();
+            let logits: Vec<f32> = rows.iter().flat_map(|_| values.iter().copied()).collect();
+            let words = launch_drafted(
+                &device,
+                &logits,
+                ODD_VOCABULARY,
+                (&rows, block.repeat(rows.len())),
+                0,
+            );
+            let mut disagreements = 0;
+            for (cell, &(token, status)) in outcomes(&words).iter().enumerate() {
+                let host = verify_drafted(
+                    &values,
+                    &target,
+                    SamplingHistory::default(),
+                    candidate,
+                    table.row(0),
+                    uniforms(cell),
+                    &mut scratch,
+                )
+                .expect("host verification");
+                disagreements += usize::from(device_outcome(token, status) != Some(host));
+                let mass = f64::from(proposed) / (cells * cells);
+                let token = match host {
+                    OneHotOutcome::Accepted => {
+                        kept += mass;
+                        candidate
+                    }
+                    OneHotOutcome::Replaced(token) => token,
+                };
+                emitted[usize::try_from(token).expect("token")] += mass;
+            }
+            // Only a uniform within rounding of a boundary may decide differently.
+            assert!(
+                disagreements <= 2,
+                "{disagreements} device decisions differ"
+            );
+        }
+        let probability = probabilities(&values, &target);
+        let variation: f64 = (0..ODD_VOCABULARY)
+            .map(|token| (emitted[token] - probability(u32::try_from(token).expect("token"))).abs())
+            .sum::<f64>()
+            / 2.0;
+        assert!(variation < 3.0 / cells, "total variation {variation}");
+        let shared: f64 = tokens
+            .iter()
+            .zip(listed)
+            .map(|(&token, q)| f64::from(q).min(probability(token)))
+            .sum();
+        assert!(
+            (kept - shared).abs() < 1.0 / cells,
+            "kept {kept}, shared {shared}"
+        );
+    }
 }
 
 #[test]

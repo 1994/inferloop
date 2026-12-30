@@ -2,6 +2,22 @@
 #pragma once
 
 // infer-allow-fp64-begin: sampling totals, cumulative masses and uniforms follow host F64 semantics.
+// The probability the draft proposed `token` with: all of it lies on the candidate unless the row
+// lists a distribution.
+__device__ __forceinline__ double sample_drafted(const SampleShared& s, const SampleRow& p, infer_u32 token) {
+    if (p.support == 0u) {
+        return token == p.candidate ? 1.0 : 0.0;
+    }
+    for (infer_u32 k = 0u; k < p.support; ++k) {
+        if (s.draft_tokens[k] == token) {
+            return static_cast<double>(s.draft_probabilities[k]);
+        }
+    }
+    return 0.0;
+}
+
+// Exact rejection sampling of a candidate drawn from q: accept it with min(1, p / q), else draw
+// from max(p - q, 0). All masses are in units of the filtered weights, whose total is f.sum.
 __device__ SampleDecision sample_verify(
     SampleShared& s,
     const SampleFiltered& f,
@@ -9,43 +25,58 @@ __device__ SampleDecision sample_verify(
     const float* values,
     int vocab,
     float maximum) {
-    const bool known = p.candidate < static_cast<uint32_t>(vocab);
-    // An index outside the vocabulary matches no ranked entry.
-    const int candidate = known ? static_cast<int>(p.candidate) : -1;
-    double candidate_weight = 0.0;
-    if (f.covers) {
-        const int at = sample_find(s, f.length, false, [&](int i) {
-            return sample_ranked_index(s.ranked[i]) == candidate;
-        });
-        if (at != SAMPLE_NONE) {
-            candidate_weight = s.weight[at];
+    // The weight the filters retain of one token; every thread calls it alike.
+    auto retained = [&](infer_u32 token) -> double {
+        if (token >= static_cast<infer_u32>(vocab)) {
+            return 0.0;
         }
-    } else if (known) {
-        const double weight = static_cast<double>(expf((values[candidate] - maximum) / p.temperature));
-        candidate_weight = weight >= static_cast<double>(p.min_p) ? weight : 0.0;
-    }
+        if (f.covers) {
+            const int at = sample_find(s, f.length, false, [&](int i) {
+                return sample_ranked_index(s.ranked[i]) == static_cast<int>(token);
+            });
+            return at == SAMPLE_NONE ? 0.0 : s.weight[at];
+        }
+        const double weight = static_cast<double>(expf((values[token] - maximum) / p.temperature));
+        return weight >= static_cast<double>(p.min_p) ? weight : 0.0;
+    };
     const SampleDecision accepted{static_cast<int>(p.candidate), INFER_SAMPLE_STATUS_ACCEPTED};
-    if (sample_uniform(p.uniform_low, p.uniform_high) < candidate_weight / f.sum) {
+    const double candidate_weight = retained(p.candidate);
+    if (sample_uniform(p.uniform_low, p.uniform_high) * sample_drafted(s, p, p.candidate) <
+        candidate_weight / f.sum) {
         return accepted;
     }
-    const double residual = f.sum - candidate_weight;
+    // The mass p and q share; the rest of p is the residual.
+    double covered = 0.0;
+    if (p.support == 0u) {
+        covered = candidate_weight;
+    } else {
+        for (infer_u32 k = 0u; k < p.support; ++k) {
+            const double drafted = static_cast<double>(s.draft_probabilities[k]) * f.sum;
+            if (drafted > 0.0) {
+                covered += fmin(retained(s.draft_tokens[k]), drafted);
+            }
+        }
+    }
+    const double residual = f.sum - covered;
     if (!(residual > 0.0)) {
         return accepted;
     }
     const double threshold = sample_uniform(p.correction_low, p.correction_high) * residual;
-    auto eligible = [&](int i) {
-        return sample_ranked_index(s.ranked[i]) != candidate && s.weight[i] > 0.0;
-    };
     const int first = static_cast<int>(threadIdx.x) * SAMPLE_PER_THREAD;
+    double excess[SAMPLE_PER_THREAD];
 #pragma unroll
     for (int k = 0; k < SAMPLE_PER_THREAD; ++k) {
         const int i = first + k;
+        excess[k] = 0.0;
         if (i < f.length) {
-            s.cumulative[i] = eligible(i) ? s.weight[i] : 0.0;
+            const infer_u32 token = static_cast<infer_u32>(sample_ranked_index(s.ranked[i]));
+            excess[k] = fmax(s.weight[i] - sample_drafted(s, p, token) * f.sum, 0.0);
+            s.cumulative[i] = excess[k];
         }
     }
     __syncthreads();
     sample_scan(s, s.cumulative, s.cumulative, f.length);
+    auto eligible = [&](int i) { return excess[i - first] > 0.0; };
     const int replaced = sample_find(s, f.length, false, [&](int i) {
         return eligible(i) && threshold < s.cumulative[i];
     });
@@ -57,7 +88,8 @@ __device__ SampleDecision sample_verify(
     }
     const int final_eligible = sample_find(s, f.length, true, eligible);
     if (final_eligible < 0) {
-        return sample_fallback();
+        // Rounding left a residual no token holds.
+        return accepted;
     }
     return {sample_ranked_index(s.ranked[final_eligible]), INFER_SAMPLE_STATUS_REPLACED};
 }
@@ -118,11 +150,13 @@ __device__ SampleDecision sample_decide(SampleShared& s, const SampleRow& p, con
     return sample_draw(s, filtered, sample_uniform(p.uniform_low, p.uniform_high));
 }
 
-// Decide rows [0, rows) of logits [rows, vocab] with params and output rows offset..offset+rows.
+// Decide rows [0, rows) of logits [rows, vocab] with params, drafts and output rows
+// offset..offset+rows. A row's draft block is read only when its support is not zero.
 // One CTA per row leaves occupancy irrelevant: give ptxas the full register budget.
 extern "C" __global__ void __launch_bounds__(SAMPLE_THREADS, 1) core_sample_rows(
     infer_u32* __restrict__ output,
     const SampleRow* __restrict__ params,
+    const infer_u32* __restrict__ drafts,
     const float* __restrict__ logits,
     int rows,
     int vocab,
@@ -148,6 +182,11 @@ extern "C" __global__ void __launch_bounds__(SAMPLE_THREADS, 1) core_sample_rows
     if (tid == 0) {
         s.pivot = static_cast<uint32_t>(SAMPLE_BINS);
         s.ranked_count = 0;
+        const infer_u32* draft = drafts + slot * 2 * INFER_SAMPLE_DRAFT_TOKENS;
+        for (infer_u32 k = 0u; k < p.support; ++k) {
+            s.draft_tokens[k] = draft[k];
+            s.draft_probabilities[k] = __uint_as_float(draft[INFER_SAMPLE_DRAFT_TOKENS + k]);
+        }
     }
     __syncthreads();
     uint32_t key = 0u;

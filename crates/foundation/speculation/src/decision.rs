@@ -2,7 +2,7 @@
 use crate::Timeline;
 use infer_core::{Error, Result};
 use infer_ir::ExecutionTask;
-use infer_sampling::OneHotOutcome;
+use infer_sampling::{DraftLanes, OneHotOutcome};
 
 /// One verify lane's decision, made by device sampling for the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +37,9 @@ pub enum TargetDecisions<'a> {
 pub struct TargetChoices<'a, L: Fn(usize) -> &'a [f32]> {
     /// The submitted token followed by the draft's candidates, one verify lane each.
     pub chain: &'a [u32],
+    /// The distributions the candidates were drawn from, by verify lane. A device that already
+    /// decided a lane verified with the same ones.
+    pub drafts: DraftLanes<'a>,
     /// What the device already decided.
     pub decided: TargetDecisions<'a>,
     /// Logits of verify lane `offset`, for lanes the host decides.
@@ -82,6 +85,7 @@ pub fn decide<'a>(
 ) -> Result<Verdict> {
     let TargetChoices {
         chain,
+        drafts,
         decided,
         logits,
     } = target;
@@ -106,6 +110,7 @@ pub fn decide<'a>(
                     &mut sampler,
                     &Lanes {
                         candidates,
+                        drafts,
                         decided,
                         logits: &logits,
                     },
@@ -252,9 +257,10 @@ pub fn accepted_prefix(
     Ok(accepted)
 }
 
-/// The chain's candidates, what the device decided for their lanes, and their logits.
+/// The chain's candidates, their draft distributions, what the device decided for their lanes, and their logits.
 struct Lanes<'l, 'a, L: Fn(usize) -> &'a [f32]> {
     candidates: &'l [u32],
+    drafts: DraftLanes<'l>,
     decided: TargetDecisions<'l>,
     logits: &'l L,
 }
@@ -283,6 +289,7 @@ fn verify_stochastic<'a>(
                 position + offset + 1,
                 pending,
                 candidate,
+                lanes.drafts.row(offset),
             )?,
         };
         match outcome {

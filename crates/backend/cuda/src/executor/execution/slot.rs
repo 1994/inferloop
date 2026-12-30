@@ -216,7 +216,7 @@ async fn slot_replay(
     })?;
     let lane_readout = match &draws {
         _ if plain_greedy => LaneReadout::PlainGreedy,
-        Some(draws) => LaneReadout::Sample(draws),
+        Some(draws) => LaneReadout::Sample(draws, None),
         None => LaneReadout::Host,
     };
     let readout = profiling::phase_async(

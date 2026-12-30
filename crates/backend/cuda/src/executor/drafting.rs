@@ -94,7 +94,7 @@ pub(super) async fn propose(
         };
         let lane_readout = match &draws {
             _ if greedy => LaneReadout::PlainGreedy,
-            Some(draws) => LaneReadout::Sample(draws),
+            Some(draws) => LaneReadout::Sample(draws, None),
             None => LaneReadout::Host,
         };
         let hidden_readout = if step + 1 < max_steps {

@@ -9,12 +9,16 @@ use crate::{
     device::CudaDevice,
     loading::LoadedModel,
     resident::{
-        block_draft::{BlockRequest, Cursor, Engine, HostRingSnapshot, RingSnapshot, VerifiedRows},
+        block_draft::{
+            BlockRequest, BlockSampling, Blocks, Cursor, Engine, HostRingSnapshot, RingSnapshot,
+            VerifiedRows,
+        },
         slot_batch::SlotPool,
     },
 };
 use infer_core::{Error, Fault, Result, StateId};
 use infer_ir::{ExecutionInput, ExecutionTask, TaskOutput};
+use infer_sampling::DraftTable;
 use infer_speculation::{DraftPooling, ProposalGate, SharedProposal, settle_shared};
 use std::collections::BTreeMap;
 use std::mem::take;
@@ -250,6 +254,8 @@ pub(super) struct Verified<'a> {
 /// Candidate chains for one pooled verify step: each starts with the submitted token.
 pub(super) struct Proposal {
     pub(super) chains: Vec<Vec<u32>>,
+    /// The distributions the candidates were drawn from, by verify lane.
+    pub(super) drafts: DraftTable,
     /// The draft rebuilds its timelines once after verification instead of per sequence.
     pub(super) settles_after: bool,
 }
@@ -509,21 +515,21 @@ impl Drafter {
         participants: &[(usize, usize)],
         width: usize,
     ) -> Result<Option<Proposal>> {
+        let mut drafts = DraftTable::default();
         let (chains, settles_after) = match self {
-            Self::Model(strategy) if strategy.engine.attached() => (
-                Some(
-                    model_chains(
-                        &mut strategy.engine,
-                        states,
-                        device,
-                        tasks,
-                        participants,
-                        width,
-                    )
-                    .await?,
-                ),
-                strategy.settles_after_verify(),
-            ),
+            Self::Model(strategy) if strategy.engine.attached() => {
+                let (chains, drawn) = model_chains(
+                    &mut strategy.engine,
+                    states,
+                    device,
+                    tasks,
+                    participants,
+                    width,
+                )
+                .await?;
+                drafts = drawn;
+                (Some(chains), strategy.settles_after_verify())
+            }
             Self::Head(strategy) => (
                 match strategy.pool.as_deref_mut() {
                     Some(pool) => {
@@ -537,6 +543,7 @@ impl Drafter {
         };
         Ok(chains.map(|chains| Proposal {
             chains,
+            drafts,
             settles_after,
         }))
     }
@@ -585,15 +592,35 @@ fn next_blocks(
         }
         .candidates(task.sampling.as_ref());
         if candidates > 0 {
-            requests.push((slot, draft.cursor.ring, token, position));
+            requests.push(BlockRequest {
+                slot,
+                ring: draft.cursor.ring,
+                anchor: token,
+                position,
+                sampling: block_sampling(task),
+            });
         }
     }
     Ok(requests)
 }
 
+/// How `task` draws its draft tokens: at its own temperature and nucleus, so they follow the distribution
+/// the target samples from.
+fn block_sampling(task: &ExecutionTask) -> Option<BlockSampling> {
+    task.sampling
+        .as_ref()
+        .filter(|sampling| sampling.temperature > 0.0)
+        .map(|sampling| BlockSampling {
+            temperature: sampling.temperature,
+            top_p: sampling.top_p,
+            seed: sampling.seed,
+            request: task.request.get(),
+        })
+}
+
 /// One draft-model block per eligible participant: the submitted token followed by the draft's
 /// proposals, cut to the sequence's remaining capacity. Other participants verify their
-/// submitted token alone.
+/// submitted token alone. Returns the chains and the distributions sampled tokens came from.
 async fn model_chains(
     engine: &mut Engine,
     states: &mut BTreeMap<StateId, Sequence>,
@@ -601,7 +628,7 @@ async fn model_chains(
     tasks: &[ExecutionTask],
     participants: &[(usize, usize)],
     width: usize,
-) -> Result<Vec<Vec<u32>>> {
+) -> Result<(Vec<Vec<u32>>, DraftTable)> {
     let mut chains = Vec::with_capacity(participants.len());
     let mut rows = Vec::with_capacity(participants.len());
     let mut proposals = Vec::with_capacity(participants.len());
@@ -631,7 +658,16 @@ async fn model_chains(
             aligned: !draft.stale && draft.cursor.context == position,
         }
         .candidates(task.sampling.as_ref());
-        rows.push((row, (slot, draft.cursor.ring, token, position)));
+        rows.push((
+            row,
+            BlockRequest {
+                slot,
+                ring: draft.cursor.ring,
+                anchor: token,
+                position,
+                sampling: block_sampling(task),
+            },
+        ));
         proposals.push(SharedProposal { candidates, paused });
     }
     settle_shared(&mut proposals);
@@ -644,11 +680,14 @@ async fn model_chains(
         }
     }
     if requests.is_empty() {
-        return Ok(chains);
+        return Ok((chains, DraftTable::default()));
     }
-    let proposals = engine.propose(device, &requests).await?;
+    let Blocks {
+        tokens: proposals,
+        drafts,
+    } = engine.propose(device, &requests).await?;
     for ((row, count), proposal) in lengths.into_iter().zip(proposals) {
         chains[row].extend_from_slice(&proposal[..count.min(proposal.len())]);
     }
-    Ok(chains)
+    Ok((chains, drafts))
 }

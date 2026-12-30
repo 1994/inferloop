@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 
 pub use codebooks::{CODEBOOK_HEADER, codebook_header};
 pub use lowering::{EXPERT_BANK_SLOT, EXPERT_SCALE_SLOT, NodeArgs, PageGeometry};
-pub use sampling::{SAMPLE_RESULT_WORDS, SampleMode, SampleStatus};
+pub use sampling::{SAMPLE_DRAFT_TOKENS, SAMPLE_RESULT_WORDS, SampleMode, SampleStatus};
 
 /// Bits one input slot's [`StorageEncoding`] occupies in a packed `encodings` word.
 pub const ENCODING_BITS: u32 = 5;
@@ -548,7 +548,10 @@ parameter_blocks! {
     /// the row keeps the `top_k` greatest logits (zero keeps every token), then applies `min_p`
     /// and `top_p` in host sampling's order. `uniform_*` holds the draw's F64 uniform in `[0, 1)`
     /// as low and high words; a verify row reads it as the acceptance draw of `candidate`, and
-    /// `correction_*` as the draw from the residual distribution.
+    /// `correction_*` as the draw from the residual distribution. `support` counts the tokens of
+    /// the distribution `candidate` was drawn from, in the row's draft block of
+    /// [`SAMPLE_DRAFT_TOKENS`] token ids and as many F32 probabilities; zero puts all of that
+    /// distribution on the candidate.
     SampleRow {
         mode: u32,
         candidate: u32,
@@ -560,6 +563,7 @@ parameter_blocks! {
         uniform_high: u32,
         correction_low: u32,
         correction_high: u32,
+        support: u32,
     }
 }
 
@@ -831,6 +835,7 @@ pub fn header() -> String {
         define(&mut out, status.macro_name(), status.code());
     }
     define(&mut out, "INFER_SAMPLE_RESULT_WORDS", SAMPLE_RESULT_WORDS);
+    define(&mut out, "INFER_SAMPLE_DRAFT_TOKENS", SAMPLE_DRAFT_TOKENS);
     declare_blocks(&mut out);
     out.push_str("#endif\n");
     out

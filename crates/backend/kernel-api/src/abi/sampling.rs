@@ -6,6 +6,10 @@ use infer_ir::Sampling;
 /// Output words per sampled row: the token, then its [`SampleStatus`] code.
 pub const SAMPLE_RESULT_WORDS: u32 = 2;
 
+/// Most tokens one row's draft distribution lists; its block holds this many token ids, then as
+/// many F32 probabilities.
+pub const SAMPLE_DRAFT_TOKENS: u32 = 16;
+
 /// What the sampling kernel decides for one row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SampleMode {
@@ -13,7 +17,7 @@ pub enum SampleMode {
     Skip,
     /// Draw one token from the filtered distribution.
     Draw,
-    /// Accept or replace a speculative candidate by one-hot verification.
+    /// Accept or replace a speculative candidate by exact rejection sampling.
     Verify,
 }
 impl SampleMode {
@@ -95,8 +99,8 @@ impl SampleRow {
         Ok(row)
     }
 
-    /// A row that verifies `candidate` against `sampling`'s distribution, with the acceptance
-    /// and correction uniforms host one-hot verification draws.
+    /// A row that verifies `candidate`, chosen outright by the draft, against `sampling`'s
+    /// distribution, with the acceptance and correction uniforms host verification draws.
     ///
     /// # Errors
     /// Rejects invalid sampling parameters, uniforms outside `[0, 1)`, and penalties, which the
@@ -112,6 +116,18 @@ impl SampleRow {
         (row.uniform_low, row.uniform_high) = words(acceptance)?;
         (row.correction_low, row.correction_high) = words(correction)?;
         Ok(row)
+    }
+
+    /// This verify row for a candidate drawn from the leading `support` tokens of its draft block.
+    ///
+    /// # Errors
+    /// Rejects an empty support and one past [`SAMPLE_DRAFT_TOKENS`].
+    pub fn drawn_from(mut self, support: usize) -> Result<Self> {
+        self.support = u32::try_from(support)
+            .ok()
+            .filter(|support| (1..=SAMPLE_DRAFT_TOKENS).contains(support))
+            .ok_or_else(|| Error::unsupported("draft distribution past the sampling kernel's"))?;
+        Ok(self)
     }
 
     fn filtered(sampling: &Sampling) -> Result<Self> {

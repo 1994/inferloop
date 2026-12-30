@@ -1,4 +1,5 @@
 //! Deterministic sampling reuses worker-local storage and selects only the requested top K.
+use crate::draft::DraftDistribution;
 use infer_core::{Error, Result};
 use infer_ir::Sampling;
 use std::cmp::Ordering;
@@ -442,12 +443,12 @@ pub fn probabilities_constrained(
     Ok(probabilities)
 }
 
-/// Outcome of exact point-mass speculative verification for one candidate token.
+/// Outcome of exact speculative verification for one candidate token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OneHotOutcome {
-    /// Target accepted the proposed candidate with probability `p(candidate)`.
+    /// Target accepted the proposed candidate.
     Accepted,
-    /// Target rejected the candidate and drew a replacement from normalized `p \ {candidate}`.
+    /// Target rejected the candidate and drew a replacement from the residual distribution.
     Replaced(u32),
 }
 
@@ -465,6 +466,28 @@ pub fn verify_one_hot(
     sampling: &Sampling,
     history: SamplingHistory<'_>,
     candidate: u32,
+    uniforms: (f64, f64),
+    scratch: &mut SamplingWorkspace,
+) -> Result<OneHotOutcome> {
+    verify_drafted(
+        logits, sampling, history, candidate, None, uniforms, scratch,
+    )
+}
+
+/// Exact lossless speculative verification for a candidate drawn from the distribution `draft`.
+///
+/// Accepts `candidate` with probability `min(1, p(candidate) / q(candidate))`; on rejection draws
+/// from the normalized `max(p - q, 0)`. For a candidate drawn from `q` independently of the
+/// uniforms, the emitted token distribution equals `p` identically. Without `draft` all of `q`
+/// lies on the candidate, which is [`verify_one_hot`].
+/// # Errors
+/// As [`verify_one_hot`].
+pub fn verify_drafted(
+    logits: &[f32],
+    sampling: &Sampling,
+    history: SamplingHistory<'_>,
+    candidate: u32,
+    draft: Option<DraftDistribution<'_>>,
     (acceptance, correction): (f64, f64),
     scratch: &mut SamplingWorkspace,
 ) -> Result<OneHotOutcome> {
@@ -497,34 +520,53 @@ pub fn verify_one_hot(
     if !filtered.sum.is_finite() || filtered.sum <= 0.0 {
         return Err(Error::invalid("empty sampling probability mass"));
     }
-    let candidate_weight = usize::try_from(candidate)
-        .ok()
-        .and_then(|candidate| {
-            scratch
-                .candidates
-                .iter()
-                .find(|(index, _)| *index == candidate)
-        })
-        .map_or(0.0, |(_, logit)| filtered.weight(*logit));
-    if acceptance < candidate_weight / filtered.sum {
+    let proposal = Drafted { candidate, draft };
+    let mut candidate_weight = 0.0;
+    let mut covered = 0.0;
+    for &(index, logit) in &scratch.candidates {
+        let token = token(index)?;
+        let probability = proposal.probability(token);
+        if probability > 0.0 {
+            covered += filtered.weight(logit).min(probability * filtered.sum);
+        }
+        if token == candidate {
+            candidate_weight = filtered.weight(logit);
+        }
+    }
+    if acceptance * proposal.probability(candidate) < candidate_weight / filtered.sum {
         return Ok(OneHotOutcome::Accepted);
     }
-    let residual_sum = filtered.sum - candidate_weight;
+    let residual_sum = filtered.sum - covered;
     if !residual_sum.is_finite() || residual_sum <= 0.0 {
         return Ok(OneHotOutcome::Accepted);
     }
-    draw_excluding(scratch, filtered, candidate, correction * residual_sum)
-        .map(OneHotOutcome::Replaced)
+    draw_residual(scratch, filtered, proposal, correction * residual_sum)
+        .map(|token| token.map_or(OneHotOutcome::Accepted, OneHotOutcome::Replaced))
 }
 
-/// Draw from the filtered distribution without `excluded`, at `threshold` of the residual mass.
-fn draw_excluding(
+/// A candidate and the distribution it was drawn from, if it was drawn.
+#[derive(Clone, Copy)]
+struct Drafted<'a> {
+    candidate: u32,
+    draft: Option<DraftDistribution<'a>>,
+}
+
+impl Drafted<'_> {
+    /// The probability the draft proposed `token` with.
+    fn probability(self, token: u32) -> f64 {
+        let chosen = if token == self.candidate { 1.0 } else { 0.0 };
+        self.draft.map_or(chosen, |draft| draft.probability(token))
+    }
+}
+
+/// Draw from the filtered distribution's mass above the draft's, at `threshold` of that residual
+/// mass, or `None` when rounding left no token any.
+fn draw_residual(
     scratch: &mut SamplingWorkspace,
     mut filtered: Filtered,
-    excluded: u32,
+    proposal: Drafted<'_>,
     threshold: f64,
-) -> Result<u32> {
-    let excluded = usize::try_from(excluded).ok();
+) -> Result<Option<u32>> {
     let candidates = &mut scratch.candidates;
     let mut cumulative = 0.0;
     let mut last = None;
@@ -532,18 +574,20 @@ fn draw_excluding(
     while rank_through(candidates, &mut filtered.ranked, position) {
         let (index, logit) = candidates[position];
         position += 1;
-        let weight = filtered.weight(logit);
-        if excluded == Some(index) || weight <= 0.0 {
+        let token = token(index)?;
+        let weight = proposal
+            .probability(token)
+            .mul_add(-filtered.sum, filtered.weight(logit));
+        if weight <= 0.0 {
             continue;
         }
-        last = Some(index);
+        last = Some(token);
         cumulative += weight;
         if threshold < cumulative {
-            return token(index);
+            break;
         }
     }
-    last.ok_or_else(|| Error::invariant("nonempty residual distribution"))
-        .and_then(token)
+    Ok(last)
 }
 
 /// Deterministic independent random streams for draft, acceptance and correction.

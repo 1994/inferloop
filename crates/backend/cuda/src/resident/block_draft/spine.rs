@@ -481,7 +481,7 @@ pub(super) fn record_candidates(
         .causal_walk(
             r.recording,
             DraftCausalWalk {
-                tokens: buffer(&w.tokens)?,
+                tokens: w.tokens()?,
                 anchors,
                 candidates,
                 scores,

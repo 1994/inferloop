@@ -17,8 +17,9 @@ use infer_executor::{
 };
 use infer_ir::{ExecutionInput, ExecutionTask, IdleCause, OutputReadout, TaskOutput};
 use infer_kernel_api::abi::SampleRow;
+use infer_sampling::{DraftLanes, DraftTable};
 use infer_speculation::{
-    DraftTree, ProposalGate, SequenceSampler, StepTimingCalibrator, TargetDecisions,
+    DraftTree, ProposalGate, SequenceSampler, StepTimingCalibrator, TargetChoices, TargetDecisions,
 };
 use std::collections::BTreeMap;
 use std::mem::take;
@@ -199,15 +200,16 @@ pub(super) async fn slot_speculate(
     let settles_after = proposal
         .as_ref()
         .is_some_and(|proposal| proposal.settles_after);
-    let candidates = if let Some(proposal) = proposal {
-        proposal.chains
+    let (candidates, drafts) = if let Some(proposal) = proposal {
+        (proposal.chains, proposal.drafts)
     } else {
         restore_device_hidden_for_serial(drafter, states, device, tasks, participants).await?;
-        profiling::phase_async(
+        let chains = profiling::phase_async(
             ExecutionPhase::DraftPropose,
             serial_candidates(states, tasks, participants, width),
         )
-        .await?
+        .await?;
+        (chains, DraftTable::default())
     };
     let any_proposed = candidates.iter().any(|chain| chain.len() > 1);
     let (lanes, plain_greedy, sample_rows) = prepare_verify_inputs(
@@ -216,7 +218,7 @@ pub(super) async fn slot_speculate(
         states,
         tasks,
         participants,
-        &candidates,
+        (&candidates, &drafts),
         width,
     )?;
     // The device starts on the layers before the n-gram rows while the host looks the rows up.
@@ -227,7 +229,7 @@ pub(super) async fn slot_speculate(
     }
     let verify_readout = match (plain_greedy, sample_rows.as_deref()) {
         (true, _) => LaneReadout::PlainGreedy,
-        (false, Some(rows)) => LaneReadout::Sample(rows),
+        (false, Some(rows)) => LaneReadout::Sample(rows, Some(&drafts)),
         (false, None) => LaneReadout::Host,
     };
     let has_speculation = participants.iter().any(|&(index, _)| {
@@ -256,7 +258,7 @@ pub(super) async fn slot_speculate(
             participants,
             outputs,
         },
-        candidates,
+        (candidates, &drafts),
         &mut readout,
         (width, settles_after, any_proposed),
     )
@@ -321,7 +323,7 @@ async fn finish_verify_step(
         participants,
         outputs,
     }: VerifyStepBatch<'_>,
-    candidates: Vec<Vec<u32>>,
+    (candidates, drafts): (Vec<Vec<u32>>, &DraftTable),
     readout: &mut BatchReadout,
     (width, settles_after, any_proposed): (usize, bool, bool),
 ) -> Result<()> {
@@ -333,15 +335,16 @@ async fn finish_verify_step(
             .get_mut(&tasks[index].state)
             .ok_or_else(|| Error::invariant("slot speculation state"))?;
         let position = state.record.tokens.len();
+        let lanes = slot * width..slot * width + chain.len();
         let output = state
             .slot_decide(
                 &tasks[index],
-                &chain,
-                &mut rows[slot * width..][..chain.len()],
+                (&chain, drafts.lanes(lanes.clone())),
+                &mut rows[lanes.clone()],
                 verify_target_decisions(
                     readout.tokens.as_deref(),
                     readout.decisions.as_deref(),
-                    slot * width..slot * width + chain.len(),
+                    lanes,
                 ),
                 settles_after,
             )
@@ -383,7 +386,7 @@ fn prepare_verify_inputs(
     states: &BTreeMap<StateId, Sequence>,
     tasks: &[ExecutionTask],
     participants: &[(usize, usize)],
-    candidates: &[Vec<u32>],
+    (candidates, drafts): (&[Vec<u32>], &DraftTable),
     width: usize,
 ) -> Result<(Vec<VerifyLane>, bool, Option<Vec<SampleRow>>)> {
     profiling::idle_cause(IdleCause::InputPreparation, || {
@@ -394,7 +397,7 @@ fn prepare_verify_inputs(
         let sample_rows = if plain_greedy || !pool.samples_on_device() {
             None
         } else {
-            verify_sample_rows(tasks, participants, candidates, width, |state| {
+            verify_sample_rows(tasks, participants, (candidates, drafts), width, |state| {
                 states
                     .get(&state)
                     .map(|seq| seq.record.tokens.len())
@@ -578,7 +581,7 @@ impl Sequence {
     async fn slot_decide(
         &mut self,
         task: &ExecutionTask,
-        chain: &[u32],
+        (chain, drafts): (&[u32], DraftLanes<'_>),
         rows: &mut [(Vec<f32>, Vec<f32>)],
         decided: TargetDecisions<'_>,
         settles_after: bool,
@@ -597,9 +600,12 @@ impl Sequence {
                 session,
                 task,
                 &mut self.record.tokens,
-                chain,
-                decided,
-                |lane| rows[lane].1.as_slice(),
+                TargetChoices {
+                    chain,
+                    drafts,
+                    decided,
+                    logits: |lane| rows[lane].1.as_slice(),
+                },
             )
         })?;
         let next = transition.next_lane;
@@ -934,7 +940,7 @@ impl Sequence {
         let output = self
             .slot_decide(
                 task,
-                &chain,
+                (&chain, DraftLanes::default()),
                 &mut readout.rows,
                 verify_target_decisions(
                     readout.tokens.as_deref(),

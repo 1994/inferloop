@@ -20,7 +20,8 @@ use infer_ir::{
 };
 use infer_kernel_api::abi::{LinearArgs, NormArgs, RowSpan, StorageEncoding};
 use infer_models::{DeviceWeight, QuantizedPackage, WeightLoadPlan, convert_float_bytes};
-use infer_speculation::TargetDecisions;
+use infer_sampling::DraftLanes;
+use infer_speculation::{TargetChoices, TargetDecisions};
 use infer_spi::DraftHead;
 use metal::Buffer;
 use objc::rc::autoreleasepool;
@@ -983,9 +984,12 @@ impl MetalBackend {
                 Some(spec),
                 task,
                 &mut seq.record.tokens,
-                &chain,
-                TargetDecisions::Host,
-                |idx| &verify_logits[idx],
+                TargetChoices {
+                    chain: &chain,
+                    drafts: DraftLanes::default(),
+                    decided: TargetDecisions::Host,
+                    logits: |idx| &verify_logits[idx],
+                },
             )?
         };
         let extra_dispatches = self.rollback_and_refresh_draft(
@@ -1089,9 +1093,12 @@ impl MetalBackend {
                 Some(spec),
                 task,
                 &mut seq.record.tokens,
-                &chain,
-                TargetDecisions::Host,
-                |idx| &verify_logits[idx],
+                TargetChoices {
+                    chain: &chain,
+                    drafts: DraftLanes::default(),
+                    decided: TargetDecisions::Host,
+                    logits: |idx| &verify_logits[idx],
+                },
             )?
         };
         let extra_dispatches =

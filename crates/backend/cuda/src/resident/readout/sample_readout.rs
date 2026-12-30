@@ -1,4 +1,4 @@
-//! Device sampling decisions for verify, draft and decode lanes: draws and one-hot verification read
+//! Device sampling decisions for verify, draft and decode lanes: draws and verification read
 //! only a token and a status per lane instead of the lane's logits.
 use crate::buffers::buffer;
 use crate::device::{CudaDevice, PinnedUpload, ReadbackSource, Readbacks};
@@ -7,8 +7,11 @@ use crate::resident::extent::{bytes_of, elements};
 use crate::resident::readout::activations::BatchOutput;
 use infer_core::{Error, ErrorCode, Result};
 use infer_cuda_kernels::contract::SamplePlan;
-use infer_executor::{decode_sample_decisions, pack_sample_rows_into};
+use infer_executor::{
+    SAMPLE_DRAFT_WORDS, decode_sample_decisions, pack_draft_rows_into, pack_sample_rows_into,
+};
 use infer_kernel_api::abi::{SAMPLE_RESULT_WORDS, SampleRow};
+use infer_sampling::DraftTable;
 use infer_speculation::LaneDecision;
 
 /// The `(token, status)` words the kernel writes per lane.
@@ -27,6 +30,10 @@ pub struct SampleReadout {
     params: Allocation<u32>,
     upload: Vec<u32>,
     staging: PinnedUpload<u32>,
+    /// The distributions verified candidates were drawn from, read for rows with a support.
+    drafts: Allocation<u32>,
+    draft_upload: Vec<u32>,
+    draft_staging: PinnedUpload<u32>,
     results: Allocation<u32>,
     readbacks: Readbacks<u32>,
     rows: usize,
@@ -34,20 +41,21 @@ pub struct SampleReadout {
 }
 
 impl SampleReadout {
-    /// Parameter and result words of `rows` lanes.
-    fn extents(rows: usize) -> Result<[usize; 2]> {
-        Ok([
+    /// Parameter, draft and result words of `rows` lanes.
+    fn extents(rows: usize) -> Result<(usize, usize, usize)> {
+        Ok((
             elements(&[rows, SampleRow::WORDS])?,
+            elements(&[rows, SAMPLE_DRAFT_WORDS])?,
             elements(&[rows, RESULT_WORDS])?,
-        ])
+        ))
     }
 
-    /// Bytes [`Self::new`] retains for `rows` lanes: both buffers and their pinned host copies.
+    /// Bytes [`Self::new`] retains for `rows` lanes: the buffers and their pinned host copies.
     /// # Errors
     /// Rejects a size past the byte range.
     pub fn required_bytes(rows: usize) -> Result<u64> {
-        let [params, results] = Self::extents(rows)?;
-        bytes_of::<u32>([params, results, params, results])
+        let (params, drafts, results) = Self::extents(rows)?;
+        bytes_of::<u32>([params, drafts, results, params, drafts, results])
     }
 
     /// Capture sampling over `rows` contiguous logits rows, or `None` when the kernel source
@@ -68,8 +76,9 @@ impl SampleReadout {
         }
         let vocabulary = logits.len() / rows;
         let runtime = device.runtime();
-        let [param_words, result_words] = Self::extents(rows)?;
+        let (param_words, draft_words, result_words) = Self::extents(rows)?;
         let params = runtime.zeros(param_words)?;
+        let drafts = runtime.zeros(draft_words)?;
         let results = runtime.zeros(result_words)?;
         let plan = SamplePlan {
             rows,
@@ -81,7 +90,7 @@ impl SampleReadout {
             kernels.sampling.sample_rows(
                 scope,
                 &plan,
-                buffer(&params)?,
+                (buffer(&params)?, buffer(&drafts)?),
                 buffer(logits)?,
                 buffer(&results)?,
             )
@@ -97,6 +106,9 @@ impl SampleReadout {
             params,
             upload: Vec::with_capacity(param_words),
             staging: PinnedUpload::single(device, param_words)?,
+            drafts,
+            draft_upload: Vec::with_capacity(draft_words),
+            draft_staging: PinnedUpload::single(device, draft_words)?,
             results,
             readbacks: Readbacks::allocated(device, result_words)?,
             rows,
@@ -104,16 +116,23 @@ impl SampleReadout {
         }))
     }
 
-    /// Enqueue the upload of `rows`' parameters, ordered before the next replay on the stream.
+    /// Enqueue the upload of `rows`' parameters and of the draft distributions they verify against,
+    /// ordered before the next replay on the stream.
     /// Lanes past `rows` and lanes `active` rejects are skipped.
     /// # Errors
     /// Rejects more rows than the launch covers and fails as the upload does.
     pub(in crate::resident) fn upload(
         &mut self,
         device: &CudaDevice,
-        rows: &[SampleRow],
+        (rows, drafts): (&[SampleRow], Option<&DraftTable>),
         active: impl Fn(usize) -> bool,
     ) -> Result<()> {
+        let none = DraftTable::default();
+        pack_draft_rows_into(rows, drafts.unwrap_or(&none), &mut self.draft_upload)?;
+        if !self.draft_upload.is_empty() {
+            self.draft_staging
+                .copy(device, &self.drafts, &self.draft_upload)?;
+        }
         pack_sample_rows_into(rows, self.rows, active, &mut self.upload)?;
         self.staging.copy(device, &self.params, &self.upload)
     }

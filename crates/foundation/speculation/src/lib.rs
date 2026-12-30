@@ -19,7 +19,7 @@ pub use decision::{
 };
 pub use pooling::DraftPooling;
 pub use rejection::{Verification, draw_distribution, verify_draft};
-pub use timeline::{SequenceSampler, Timeline, verification_uniforms};
+pub use timeline::{SequenceSampler, Timeline, draft_uniform, verification_uniforms};
 pub use tree::{
     DraftTree, LatticeShape, LatticeWeights, MAX_TREE_NODES, build_best_first_tree,
     score_lattice_reference,

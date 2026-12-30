@@ -1255,9 +1255,11 @@ impl SlotVerifyGraph {
     ) -> Result<BatchReadout> {
         let device_tokens =
             matches!(readout, LaneReadout::PlainGreedy) && self.token_readout.is_some();
-        let sample_rows = match readout {
-            LaneReadout::Sample(rows) if self.sample_readout.is_some() => Some(rows),
-            LaneReadout::Host | LaneReadout::PlainGreedy | LaneReadout::Sample(_) => None,
+        let sample = match readout {
+            LaneReadout::Sample(rows, drafts) if self.sample_readout.is_some() => {
+                Some((rows, drafts))
+            }
+            LaneReadout::Host | LaneReadout::PlainGreedy | LaneReadout::Sample(..) => None,
         };
         let needs_widen = hidden_readout != HiddenReadout::None || self.features.is_some();
         let reads_hidden = hidden_readout == HiddenReadout::Host;
@@ -1268,8 +1270,8 @@ impl SlotVerifyGraph {
             None => self.launch_lead(device, &per_lane)?,
         }
         let total = self.slots * self.verify;
-        if let (Some(rows), Some(sample)) = (sample_rows, self.sample_readout.as_mut()) {
-            sample.upload(device, rows, |lane| per_lane[lane].is_some())?;
+        if let (Some(lanes), Some(readout)) = (sample, self.sample_readout.as_mut()) {
+            readout.upload(device, lanes, |lane| per_lane[lane].is_some())?;
         }
         let hidden_size = self.hidden.len() / total;
         let vocabulary = self.logits.len() / total;
@@ -1281,14 +1283,14 @@ impl SlotVerifyGraph {
                     .then(|| ReadbackSource::slice(&self.hidden, lane * hidden_size, hidden_size)),
             );
             sources.push(
-                (active && !device_tokens && sample_rows.is_none())
+                (active && !device_tokens && sample.is_none())
                     .then(|| ReadbackSource::slice(&self.logits, lane * vocabulary, vocabulary)),
             );
         }
         if let Some(opening) = &self.opening {
             device.runtime().submit(opening)?;
         }
-        if let Some(rows) = sample_rows {
+        if let Some((rows, _)) = sample {
             return self
                 .sample_verify(device, &sources, (lanes, rows), &per_lane, needs_widen)
                 .await;

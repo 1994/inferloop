@@ -1,8 +1,8 @@
 use crate::aot::kernels;
 use crate::aot::runtime::{Allocation, Device, bf16, f8e4m3fn};
 use crate::contract::draft::{
-    DRAFT_ROW_TILE, DraftAddNorm, DraftAttention, DraftConv, DraftNorm, DraftProjection,
-    DraftRingStore, DraftRope, DraftSplit, DraftTop, DraftWalk,
+    DRAFT_ROW_TILE, DraftAddNorm, DraftAttention, DraftConv, DraftDraws, DraftNorm,
+    DraftProjection, DraftRingStore, DraftRope, DraftSplit, DraftTop, DraftWalk,
 };
 use crate::contract::kernels::{ExpertWeight, Moe};
 use crate::contract::plan::{
@@ -1157,6 +1157,10 @@ fn fatbin_draft_ops() {
         .upload(vec![bf16::from_f32(0.1); VOCAB * RANK])
         .expect("succ");
     let d_anc = device.upload(vec![0i32; SLOTS]).expect("anc");
+    let d_temperatures = device.zeros::<i32>(SLOTS).expect("temperatures");
+    let d_top_ps = device.zeros::<i32>(SLOTS).expect("top_p");
+    let d_uniforms = device.zeros::<i32>(rows).expect("uniforms");
+    let d_support = device.zeros::<i32>(rows * 2 * TOP_K).expect("support");
 
     run_graph(&device, |rec| {
         draft.top_candidates(
@@ -1183,6 +1187,12 @@ fn fatbin_draft_ops() {
                 predecessor: d_pred.bf16_buffer(),
                 successor: d_succ.bf16_buffer(),
                 anchors: d_anc.buffer(),
+                draws: DraftDraws {
+                    temperatures: d_temperatures.buffer(),
+                    top_ps: d_top_ps.buffer(),
+                    uniforms: d_uniforms.buffer(),
+                    support: d_support.buffer(),
+                },
                 rows,
                 slots: SLOTS,
                 rank: RANK,
@@ -1193,6 +1203,94 @@ fn fatbin_draft_ops() {
     })
     .expect("draft top + walk");
     assert_eq!(device.read(&d_tokens).expect("read walk"), vec![0, 1, 3]);
+}
+
+/// Four slots over the same scores: one takes the best candidate, two draw at both ends of the
+/// distribution and one from its nucleus, and each drawn row leaves the softmax it drew from.
+#[test]
+#[ignore = "cuda-device: requires a CUDA device"]
+fn the_draft_walk_draws_from_the_softmax_of_its_scores() {
+    const SLOTS: usize = 4;
+    const BLOCK: usize = 2;
+    const TOP_K: usize = 3;
+    const TEMPERATURE: f32 = 0.5;
+    let (device, _) = Device::open(0).expect("open CUDA device 0");
+    let rows = SLOTS * BLOCK;
+    let scores = [1.0f32, 2.0, 1.5];
+    let d_tokens = device.zeros::<i32>(rows).expect("tokens");
+    let d_candidates = device
+        .upload([4i32, 2, 5].repeat(rows))
+        .expect("candidates");
+    let d_unary = device.upload(scores.repeat(rows)).expect("unary");
+    let d_selector = device.zeros::<f32>(rows).expect("selector");
+    let d_pairs = device.upload(vec![bf16::ZERO; 6]).expect("pairs");
+    let d_anchors = device.upload(vec![1i32; SLOTS]).expect("anchors");
+    let bits = |value: f32| value.to_bits().cast_signed();
+    let d_temperatures = device
+        .upload([[0].as_slice(), &[bits(TEMPERATURE); SLOTS - 1]].concat())
+        .expect("temperatures");
+    let d_top_ps = device
+        .upload([1.0, 1.0, 1.0, 0.8].map(bits).to_vec())
+        .expect("top_p");
+    let d_uniforms = device
+        .upload(vec![0, 0, 0, bits(0.0), 0, bits(1.0), 0, bits(0.0)])
+        .expect("uniforms");
+    let d_support = device
+        .upload(vec![bits(0.5); rows * 2 * TOP_K])
+        .expect("support");
+    run_graph(&device, |rec| {
+        kernels(0).draft.walk(
+            rec,
+            DraftWalk {
+                tokens: d_tokens.buffer(),
+                candidates: d_candidates.buffer(),
+                unary: d_unary.buffer(),
+                selector: d_selector.buffer(),
+                predecessor: d_pairs.bf16_buffer(),
+                successor: d_pairs.bf16_buffer(),
+                anchors: d_anchors.buffer(),
+                draws: DraftDraws {
+                    temperatures: d_temperatures.buffer(),
+                    top_ps: d_top_ps.buffer(),
+                    uniforms: d_uniforms.buffer(),
+                    support: d_support.buffer(),
+                },
+                rows,
+                slots: SLOTS,
+                rank: 1,
+                top_k: TOP_K,
+                block: BLOCK,
+            },
+        )
+    })
+    .expect("draft walk");
+    assert_eq!(
+        device.read(&d_tokens).expect("tokens"),
+        [1, 2, 1, 4, 1, 5, 1, 2],
+        "best, first and last candidate, first of the nucleus"
+    );
+    let support = device.read(&d_support).expect("support");
+    let row = |slot: usize| {
+        let (ids, words) = support[(slot * BLOCK + 1) * 2 * TOP_K..][..2 * TOP_K].split_at(TOP_K);
+        let probabilities: Vec<f32> = words
+            .iter()
+            .map(|word| f32::from_bits(word.cast_unsigned()))
+            .collect();
+        (ids.to_vec(), probabilities)
+    };
+    assert_eq!(row(0).1, [0.0; TOP_K], "the best candidate was not drawn");
+    let weights = scores.map(|score| (f64::from(score) / f64::from(TEMPERATURE)).exp());
+    let total: f64 = weights.iter().sum();
+    // The two best candidates reach a mass of 0.8 together; neither does alone.
+    let nucleus = [0.0, weights[1], weights[2]];
+    let cut = weights[1] + weights[2];
+    for (slot, weights, total) in [(1, weights, total), (2, weights, total), (3, nucleus, cut)] {
+        let (ids, probabilities) = row(slot);
+        assert_eq!(ids, [4, 2, 5]);
+        for (probability, weight) in probabilities.iter().zip(weights) {
+            assert!((f64::from(*probability) - weight / total).abs() < 1e-6);
+        }
+    }
 }
 
 /// The best `k` columns of `row`, best first, lower columns first among equals.
