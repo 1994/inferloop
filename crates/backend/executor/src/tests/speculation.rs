@@ -352,5 +352,8 @@ fn a_task_before_the_last_boundary_keeps_the_rows_its_snapshot_copies() {
             kept[start + skip..end].fill(true);
         }
         assert!(kept[boundary - RING..boundary].iter().all(|&row| row));
+        // A chunk that stops exactly at the boundary fills the whole window by itself.
+        let ahead = window_boundary(Some(boundary), Some(boundary + 1), boundary);
+        assert_eq!(draft_window_end(ahead, boundary, total, None), boundary);
     }
 }

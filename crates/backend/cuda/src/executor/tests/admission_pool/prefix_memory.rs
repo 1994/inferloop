@@ -54,3 +54,50 @@ fn a_host_prefix_is_restored_only_into_spare_memory() -> Result<()> {
     }
     Ok(())
 }
+
+/// A page-backed prefix parked in host memory gives its pages back, and restoring it into fresh
+/// pages continues to exactly the logits the device snapshot gives.
+#[test]
+#[ignore = "cuda-model: real CUDA/MTP2 checkpoint; run under safe-run with an explicit fixture"]
+fn a_parked_prefix_continues_like_the_device_snapshot() -> Result<()> {
+    let mut backend = fixture()?;
+    backend.capture_funded_pool();
+    let prompt = TokenBuffer::from((1000_u32..).take(PROMPT).collect::<Vec<u32>>());
+    let boundary = (PROMPT / KV_BLOCK_TOKENS - 1) * KV_BLOCK_TOKENS;
+    let first = StateId::ONE;
+    backend.reserve_state_for(first, CAPACITY, OutputReadout::Logits)?;
+    let span = |range| -> Result<ExecutionInput> {
+        Ok(ExecutionInput::Prefill {
+            span: prompt.span(range)?,
+            readout: OutputReadout::Logits,
+        })
+    };
+    chunk(&mut backend, first, span(0..PROMPT)?, Some(boundary))?;
+    backend.release_state(first)?;
+
+    let mut resumed = Vec::new();
+    for (id, parked) in [(2, false), (3, true)] {
+        if parked {
+            let available = backend.ledger.available_bytes();
+            while backend.prefix.evict_hot(
+                backend.loaded.device(),
+                backend.slots.as_mut(),
+                available,
+            ) {}
+            assert!(backend.prefix.is_empty(), "the snapshot is in host memory");
+            let pool = backend
+                .slots
+                .as_ref()
+                .ok_or_else(|| Error::invariant("slot pool"))?;
+            assert!(!pool.holds_pages(&prompt[..boundary]), "its pages are free");
+        }
+        let state = StateId::new(id)?;
+        backend.reserve_state_for(state, CAPACITY, OutputReadout::Logits)?;
+        assert_eq!(backend.reuse_prefix(state, &prompt, PROMPT - 1)?, boundary);
+        resumed.push(chunk(&mut backend, state, span(boundary..PROMPT)?, None)?);
+        backend.release_state(state)?;
+    }
+    assert!(resumed[0].iter().all(|logit| logit.is_finite()));
+    assert_eq!(resumed[0], resumed[1]);
+    Ok(())
+}

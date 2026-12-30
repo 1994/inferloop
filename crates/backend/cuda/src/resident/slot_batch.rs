@@ -421,6 +421,21 @@ fn gather_kv(
     Ok(dst)
 }
 
+/// One cache of a published prefix, gathered from its pages into contiguous device memory.
+pub enum PublishedKv {
+    Narrow(NarrowState),
+    Sparse(StateTensor),
+}
+
+impl PublishedKv {
+    pub(crate) fn bytes(&self) -> u64 {
+        match self {
+            Self::Narrow(cache) => cache.bytes(),
+            Self::Sparse(pool) => pool.bytes(),
+        }
+    }
+}
+
 /// [`gather_kv`] into a new narrow cache of `rows` positions and the same element.
 fn gather_narrow(
     src: &NarrowState,
@@ -1875,22 +1890,30 @@ impl SlotPool {
         })
     }
 
-    /// Whether growing `slot` to `rows` positions takes pages that only cached prefixes hold.
-    pub(crate) fn growth_reclaims(&self, slot: usize, rows: usize) -> bool {
-        self.paging.as_ref().is_some_and(|paging| {
-            let owned = paging.owned.get(slot).map_or(0, Vec::len);
-            let more = rows.div_ceil(KV_BLOCK_TOKENS).saturating_sub(owned);
-            more > paging.pages.free_blocks() && paging.pages.prefix_count() > 0
+    /// Pages `slot`, or a slot that owns none yet, still needs to cover `rows` positions.
+    pub(crate) fn pages_missing(&self, slot: Option<usize>, rows: usize) -> usize {
+        self.paging.as_ref().map_or(0, |paging| {
+            let owned = slot
+                .and_then(|slot| paging.owned.get(slot))
+                .map_or(0, Vec::len);
+            rows.div_ceil(KV_BLOCK_TOKENS).max(1).saturating_sub(owned)
         })
     }
 
-    /// Return the pages of every published prefix whose tokens `keep` rejects.
+    /// Whether leasing `pages` more takes pages that only cached prefixes hold.
+    pub(crate) fn lease_reclaims(&self, pages: usize) -> bool {
+        self.paging.as_ref().is_some_and(|paging| {
+            pages > paging.pages.free_blocks() && paging.pages.prefix_count() > 0
+        })
+    }
+
+    /// Return the pages only the published prefix of exactly `tokens` holds.
     /// # Errors
     /// Propagates ledger ownership errors.
-    pub(crate) fn retain_prefix_pages(&mut self, keep: impl FnMut(&[u32]) -> bool) -> Result<()> {
+    pub(crate) fn drop_prefix_pages(&mut self, tokens: &[u32]) -> Result<()> {
         self.paging
             .as_mut()
-            .map_or(Ok(()), |paging| paging.pages.retain_prefixes(keep))
+            .map_or(Ok(()), |paging| paging.pages.drop_prefix(tokens))
     }
 
     /// Whether the ledger still holds exactly this prefix's pages.
@@ -1933,10 +1956,11 @@ impl SlotPool {
         self.upload_table(slot, device)
     }
 
-    /// Device bytes [`Self::export_published_kv`] gathers for `tokens` positions.
-    pub(crate) fn gathered_bytes(&self, tokens: usize) -> u64 {
+    /// Bytes [`Self::export_published_kv`] gathers for `tokens` positions: all of them, and the
+    /// most one cache takes.
+    pub(crate) fn gathered_bytes(&self, tokens: usize) -> (u64, u64) {
         let (Some(caches), Some(paging)) = (self.fp8.first(), self.paging.as_ref()) else {
-            return 0;
+            return (0, 0);
         };
         let rows = caches
             .values()
@@ -1944,23 +1968,30 @@ impl SlotPool {
             .map_or(1, |cache| cache.layout().rows);
         let narrow = caches.values().map(NarrowState::bytes);
         let sparse = paging.shared_sparse.values().map(StateTensor::bytes);
-        let whole = narrow.chain(sparse).fold(0_u64, u64::saturating_add);
-        (whole / rows.max(1) as u64).saturating_mul(tokens as u64)
+        narrow
+            .chain(sparse)
+            .map(|whole| (whole / rows.max(1) as u64).saturating_mul(tokens as u64))
+            .fold((0, 0), |(total, largest), bytes| {
+                (total.saturating_add(bytes), largest.max(bytes))
+            })
     }
 
     /// Gather published narrow KV pages for `tokens` into contiguous device buffers so a
     /// page-backed prefix snapshot can be demoted to host RAM before its pool evicts or retires.
-    /// Returns `Ok(None)` when the pool is unpaged or the ledger has already reclaimed those pages.
+    /// Each cache is handed to `each` before the next one is gathered, so only what `each` keeps
+    /// takes device memory. `false` when the pool is unpaged or the ledger has already reclaimed
+    /// those pages.
     /// # Errors
-    /// Propagates ledger, gather-copy, or drain failures.
+    /// Propagates ledger, gather-copy, or drain failures and those of `each`.
     pub(crate) fn export_published_kv(
         &mut self,
         tokens: &[u32],
         device: &CudaDevice,
-    ) -> Result<Option<SharedPagedKv>> {
+        mut each: impl FnMut(TensorId, PublishedKv) -> Result<()>,
+    ) -> Result<bool> {
         self.wait_pending_commits(device)?;
         let Some(paging) = self.paging.as_mut() else {
-            return Ok(None);
+            return Ok(false);
         };
         let Some(prefix) = paging
             .pages
@@ -1968,7 +1999,7 @@ impl SlotPool {
                 prefix.tokens.len() == tokens.len()
             })?
         else {
-            return Ok(None);
+            return Ok(false);
         };
         let blocks: Vec<i32> = prefix
             .blocks
@@ -1979,8 +2010,6 @@ impl SlotPool {
             .fp8
             .first()
             .ok_or_else(|| Error::invariant("slot pool has no slot caches"))?;
-        let mut out_fp8 = NarrowCaches::new();
-        let mut out_sparse = BTreeMap::new();
         let gathered = (|| -> Result<()> {
             for (id, copy) in &self.plan {
                 match *copy {
@@ -1988,10 +2017,8 @@ impl SlotPool {
                         let cache = caches
                             .get(id)
                             .ok_or_else(|| Error::invariant("slot export fp8 cache"))?;
-                        out_fp8.insert(
-                            *id,
-                            gather_narrow(cache, tokens.len(), Some(&blocks), device)?,
-                        );
+                        let gathered = gather_narrow(cache, tokens.len(), Some(&blocks), device)?;
+                        each(*id, PublishedKv::Narrow(gathered))?;
                     }
                     SlotCopy::SparseIndex { compress_ratio } => {
                         let pool = paging
@@ -2005,7 +2032,7 @@ impl SlotPool {
                             Some(&blocks),
                             device,
                         )?;
-                        out_sparse.insert(*id, StateTensor::Bf16(gathered_pool));
+                        each(*id, PublishedKv::Sparse(StateTensor::Bf16(gathered_pool)))?;
                     }
                     SlotCopy::Kv | SlotCopy::Whole => {}
                 }
@@ -2016,7 +2043,53 @@ impl SlotPool {
         // after the gathers.
         paging.pages.release(&prefix.blocks)?;
         gathered?;
-        Ok(Some((out_fp8, out_sparse)))
+        Ok(true)
+    }
+
+    /// Copy one gathered cache's first `rows` positions into the pages `slot` owns: the inverse
+    /// of [`Self::export_published_kv`].
+    /// # Errors
+    /// Rejects unpaged pools, unknown caches and rows beyond the slot's pages, and propagates
+    /// copy failures.
+    pub(crate) fn fill_pages(
+        &self,
+        slot: usize,
+        (id, cache): (TensorId, &PublishedKv),
+        rows: usize,
+        device: &CudaDevice,
+    ) -> Result<()> {
+        self.wait_pending_commits(device)?;
+        let blocks = self
+            .paging
+            .as_ref()
+            .and_then(|paging| paging.owned.get(slot))
+            .ok_or_else(|| Error::invariant("page fill of an unpaged slot"))?;
+        device.enqueue(|transfers| match cache {
+            PublishedKv::Narrow(from) => {
+                let to = self
+                    .fp8
+                    .get(slot)
+                    .and_then(|caches| caches.get(&id))
+                    .ok_or_else(|| Error::invariant("page fill target cache"))?;
+                Self::scatter_narrow(to, from, (rows, blocks), transfers)
+            }
+            PublishedKv::Sparse(from) => {
+                let ratio = self.plan.iter().find_map(|(planned, copy)| match *copy {
+                    SlotCopy::SparseIndex { compress_ratio } if *planned == id => {
+                        Some(compress_ratio)
+                    }
+                    _ => None,
+                });
+                let to = self
+                    .states
+                    .get(slot)
+                    .and_then(|states| states.get(&id)?.get(1));
+                let (Some(ratio), Some(to)) = (ratio, to) else {
+                    return Err(Error::invariant("page fill target sparse pool"));
+                };
+                Self::copy_sparse_pool(to, from, (rows, ratio), Some(blocks), transfers)
+            }
+        })
     }
 
     /// Point a slot's table at the pages it owns.
@@ -2083,8 +2156,10 @@ impl SlotPool {
             block_size: block,
             blocks,
             bytes_per_block,
-            // Every page may hold a cached prefix; allocation reclaims them before refusing.
-            prefix_bytes: bytes_per_block.saturating_mul(blocks as u64),
+            // Every page may hold a cached prefix; allocation reclaims them before refusing. The
+            // pages themselves are the bound: a limit on the entries' summed bytes would count
+            // the pages a conversation's snapshots share once per snapshot and evict early.
+            prefix_bytes: u64::MAX,
             max_prefixes: blocks,
         })?
         .with_eviction_policy(EvictionPolicy::ReuseAware);
@@ -2849,6 +2924,16 @@ impl SlotPool {
         let to = dst
             .get(&id)
             .ok_or_else(|| Error::invariant("slot bind target narrow cache"))?;
+        Self::scatter_narrow(to, from, (rows, blocks), transfers)
+    }
+
+    /// [`Self::scatter_kv_narrow`] for one cache.
+    fn scatter_narrow(
+        to: &NarrowState,
+        from: &NarrowState,
+        (rows, blocks): (usize, &[i32]),
+        transfers: &Transfers<'_>,
+    ) -> Result<()> {
         match (to, from) {
             (NarrowState::Fp8(to), NarrowState::Fp8(from)) => {
                 Self::scatter_typed(to, from, (rows, blocks), transfers)
@@ -2866,7 +2951,7 @@ impl SlotPool {
         }
     }
 
-    /// [`Self::scatter_kv_narrow`] for one element type.
+    /// [`Self::scatter_narrow`] for one element type.
     fn scatter_typed<T: KvStore>(
         to: &KvState<T>,
         from: &KvState<T>,
@@ -3033,6 +3118,23 @@ impl SlotPool {
         let src_pool = src_tensors
             .get(1)
             .ok_or_else(|| Error::invariant("slot bind source sparse pool"))?;
+        Self::copy_sparse_pool(
+            dst_pool,
+            src_pool,
+            (rows, compress_ratio),
+            blocks,
+            transfers,
+        )
+    }
+
+    /// Copy the pooled keys of the first `rows` positions, into `blocks` when paged.
+    fn copy_sparse_pool(
+        dst_pool: &StateTensor,
+        src_pool: &StateTensor,
+        (rows, compress_ratio): (usize, usize),
+        blocks: Option<&[i32]>,
+        transfers: &Transfers<'_>,
+    ) -> Result<()> {
         if dst_pool.same_memory(src_pool) {
             return Ok(());
         }

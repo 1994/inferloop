@@ -504,6 +504,13 @@ impl Device {
         self.reap()
     }
 
+    /// The default build orders its copy stream here; parking in this build waits for its copy.
+    /// # Errors
+    /// Returns a device failure the completion query reports.
+    pub fn reuse_dropped(&self) -> Result<()> {
+        self.reap()
+    }
+
     /// Release what finished transfers retained, without waiting; a fence or synchronization of
     /// this stream beforehand makes that everything enqueued until then.
     /// # Errors

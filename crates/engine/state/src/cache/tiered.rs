@@ -476,7 +476,10 @@ impl<Hot, Cold, M: PrefixPolicy> TieredPrefixCache<Hot, Cold, M> {
             return Ok(None);
         };
         self.cold_hits = self.cold_hits.saturating_add(1);
+        // The host tier keeps its copy, so a promotion must not push out a hot entry, which has
+        // none.
         if let Some((hot_value, hot_bytes)) = promoted
+            && self.hot.has_room(hot_bytes)
             && self
                 .hot
                 .can_publish(&adapter.matched_tokens, hot_bytes)

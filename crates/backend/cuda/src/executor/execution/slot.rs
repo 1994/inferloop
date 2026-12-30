@@ -22,6 +22,22 @@ pub(in crate::executor) fn pages_exhausted() -> Error {
     Error::new(ErrorCode::Capacity, "slot KV pages exhausted")
 }
 
+/// Pages the `bound` slots, and the free slots `unbound` tasks can take, still need to cover the
+/// rows `reach` gives each task.
+fn segment_pages<'a>(
+    pool: &SlotPool,
+    bound: impl Iterator<Item = &'a (usize, usize)> + Clone,
+    unbound: &[usize],
+    reach: impl Fn(usize) -> usize,
+) -> usize {
+    let free = pool.width().saturating_sub(bound.clone().count());
+    bound
+        .map(|&(index, slot)| (index, Some(slot)))
+        .chain(unbound.iter().take(free).map(|&index| (index, None)))
+        .map(|(index, slot)| pool.pages_missing(slot, reach(index)))
+        .sum()
+}
+
 /// Lease free slots, with their target and draft pages, to the `unbound` tasks while the pool
 /// has room beside its `bound` sequences, stopping at the first whose pages are not free.
 fn lease_slots(
@@ -267,9 +283,10 @@ impl CudaExecutor {
             let capacity = states[&tasks[index].state].record.capacity;
             task_token_reach(&tasks[index], lanes, self_draft_cap.unwrap_or(capacity))
         };
-        for &(index, slot) in participants.iter().chain(&homed) {
-            self.park_prefixes_for(slot, reach(&self.states, index))?;
-        }
+        let missing = segment_pages(pool, participants.iter().chain(&homed), &unbound, |index| {
+            reach(&self.states, index)
+        });
+        self.park_prefixes_for(missing);
         let pool = self
             .slots
             .as_mut()

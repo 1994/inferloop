@@ -9,6 +9,10 @@ use infer_executor::logical_kv_blocks as platform_logical_kv_blocks;
 use infer_ir::{KvCacheInspection, OutputReadout, PageGrowth, TokenBuffer};
 use std::result::Result as StdResult;
 
+/// Tries to restore a prefix: one as things are, one after freeing device memory, and one after
+/// freeing pages.
+const RESTORE_ATTEMPTS: usize = 3;
+
 impl CudaExecutor {
     pub(super) fn prepare_state_reservation(
         &mut self,
@@ -189,26 +193,39 @@ impl CudaExecutor {
             .get(&state)
             .is_none_or(|sequence| sequence.home.is_none());
         let scratch = self.loaded.pending_prompt_scratch_bytes(private)?;
-        let refusal = match self.restore_prefix(state, tokens, maximum, (scratch, false))? {
-            Ok(matched) => return Ok(matched),
-            Err(refusal) => refusal,
-        };
-        // Older prefixes make room for the one a request wants now.
-        let freed = match refusal {
-            Refusal::Memory(bytes) => self.free_prefix_memory(scratch.saturating_add(bytes))?,
-            Refusal::Pages(rows) => {
-                let home = self.states.get(&state).and_then(|sequence| sequence.home);
-                if let Some(slot) = home {
-                    self.park_prefixes_for(slot, rows)?;
+        // Older prefixes make room for the one a request wants now: first for its upload, then
+        // for its pages, and what could not be parked is given up last.
+        let mut takes_cached_pages = false;
+        for _ in 0..RESTORE_ATTEMPTS {
+            match self.restore_prefix(state, tokens, maximum, (scratch, takes_cached_pages))? {
+                Ok(matched) => {
+                    self.forget_unheld_pages(tokens, matched)?;
+                    return Ok(matched);
                 }
-                home.is_some()
+                Err(Refusal::Memory(bytes))
+                    if self.free_prefix_memory(scratch.saturating_add(bytes))? => {}
+                Err(Refusal::Pages(pages)) if !takes_cached_pages => {
+                    self.park_prefixes_for(pages);
+                    takes_cached_pages = true;
+                }
+                Err(Refusal::Memory(_) | Refusal::Pages(_) | Refusal::DraftPages) => break,
             }
-        };
-        if !freed {
-            return Ok(0);
         }
-        let restored = self.restore_prefix(state, tokens, maximum, (scratch, true))?;
-        Ok(restored.unwrap_or(0))
+        Ok(0)
+    }
+
+    /// Drop the ledger entry of a prefix restored from the host whose snapshot did not enter the
+    /// hot tier: nothing could reuse those pages through it. The sequence keeps its own.
+    fn forget_unheld_pages(&mut self, tokens: &TokenBuffer, matched: usize) -> Result<()> {
+        let Some(prefix) = tokens.get(..matched).filter(|prefix| !prefix.is_empty()) else {
+            return Ok(());
+        };
+        if self.prefix.holds_hot(prefix) {
+            return Ok(());
+        }
+        self.slots
+            .as_mut()
+            .map_or(Ok(()), |pool| pool.drop_prefix_pages(prefix))
     }
 
     /// Restore the longest cached prefix, keeping `scratch` device bytes free beside the

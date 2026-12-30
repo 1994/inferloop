@@ -139,10 +139,11 @@ impl CudaExecutor {
         let inside = self.keeps_rows_inside_replay();
         let task = &tasks[index];
         if let Some(state) = self.states.get(&task.state)
-            && let Some(slot) = state.home
+            && let (Some(slot), Some(pool)) = (state.home, self.slots.as_ref())
         {
             let rows = task_token_reach(task, 1, state.record.capacity);
-            self.park_prefixes_for(slot, rows)?;
+            let missing = pool.pages_missing(Some(slot), rows);
+            self.park_prefixes_for(missing);
         }
         let state = self
             .states

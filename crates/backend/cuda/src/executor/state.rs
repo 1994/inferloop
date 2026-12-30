@@ -783,7 +783,11 @@ impl CudaExecutor {
             return busy;
         }
         // A home leases pages as its prompt and decode reach them; one page to start.
+        self.park_prefixes_for(1);
         let device = self.loaded.device();
+        let Some(pool) = self.slots.as_mut() else {
+            return Ok(false);
+        };
         let assigned = pool
             .assign(slot, 1, device)
             .and_then(|assigned| Ok(assigned && self.drafter.assign_pages(slot, 1, device)?));

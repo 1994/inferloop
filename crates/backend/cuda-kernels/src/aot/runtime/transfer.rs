@@ -5,6 +5,7 @@
 )]
 use super::super::driver;
 use super::Device;
+use super::hosted::Memory;
 use crate::contract::buffer::{Buffer, Owner, Width};
 use infer_core::{Error, Result};
 use std::cell::RefCell;
@@ -125,6 +126,14 @@ impl<'a> Transfers<'a> {
     pub(super) fn retain(&self, owners: [Option<&Owner>; 2]) {
         let mut retained = self.owners.borrow_mut();
         for owner in owners.into_iter().flatten() {
+            // Stream-ordered memory frees itself behind the copies; holding it until the host
+            // sees them finish would only keep later copies from reusing it.
+            if owner
+                .downcast_ref::<Memory>()
+                .is_some_and(Memory::freed_in_order)
+            {
+                continue;
+            }
             // Loops copy many ranges of one buffer; one reference keeps it alive.
             if !retained.last().is_some_and(|last| Arc::ptr_eq(last, owner)) {
                 retained.push(Arc::clone(owner));

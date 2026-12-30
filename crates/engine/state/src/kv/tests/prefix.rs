@@ -49,7 +49,7 @@ fn stale_page_acquisition_does_not_commit_a_cache_hit() {
     assert_eq!((manager.prefix_count(), manager.prefix_bytes()), (1, 4));
 }
 #[test]
-fn retaining_prefixes_returns_only_the_pages_of_rejected_ones() {
+fn dropping_a_prefix_returns_only_its_own_pages() {
     let mut manager = KvPages::new(KvCacheConfig {
         namespace: b"pages".to_vec(),
         block_size: 2,
@@ -70,7 +70,9 @@ fn retaining_prefixes_returns_only_the_pages_of_rejected_ones() {
         manager.release(&blocks).unwrap();
     }
     assert_eq!((manager.free_blocks(), manager.prefix_count()), (2, 2));
-    manager.retain_prefixes(|tokens| tokens == [3, 4]).unwrap();
+    manager.drop_prefix(&[1, 2]).unwrap();
+    // A prefix the ledger no longer knows changes nothing.
+    manager.drop_prefix(&[1, 2]).unwrap();
     assert_eq!((manager.free_blocks(), manager.prefix_count()), (3, 1));
     assert!(manager.attach_prefix(&[1, 2], 2).unwrap().is_none());
     assert!(manager.attach_prefix(&[3, 4], 2).unwrap().is_some());

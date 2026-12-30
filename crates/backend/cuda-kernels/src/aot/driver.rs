@@ -950,6 +950,12 @@ impl Buffer {
     pub const fn len_bytes(&self) -> usize {
         self.bytes
     }
+
+    /// Whether dropping the buffer queues its free behind the work already on both streams.
+    #[must_use]
+    pub const fn freed_in_order(&self) -> bool {
+        self.ordered
+    }
 }
 
 impl Drop for Buffer {
