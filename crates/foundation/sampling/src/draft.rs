@@ -50,7 +50,8 @@ impl DraftTable {
         }
     }
 
-    /// Set the row of `lane` to the leading `entries`; the rest of the row lists nothing.
+    /// Set the row of `lane` to `entries`, which name distinct tokens; the rest of the row lists
+    /// nothing.
     /// # Errors
     /// Rejects a lane outside the table, more entries than its width, and entries that are not
     /// probabilities summing to a positive total.

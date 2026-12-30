@@ -127,12 +127,11 @@ impl SampleReadout {
         (rows, drafts): (&[SampleRow], Option<&DraftTable>),
         active: impl Fn(usize) -> bool,
     ) -> Result<()> {
-        if let Some(drafts) = drafts {
-            pack_draft_rows_into(rows, drafts, &mut self.draft_upload)?;
-            if !self.draft_upload.is_empty() {
-                self.draft_staging
-                    .copy(device, &self.drafts, &self.draft_upload)?;
-            }
+        let none = DraftTable::default();
+        pack_draft_rows_into(rows, drafts.unwrap_or(&none), &mut self.draft_upload)?;
+        if !self.draft_upload.is_empty() {
+            self.draft_staging
+                .copy(device, &self.drafts, &self.draft_upload)?;
         }
         pack_sample_rows_into(rows, self.rows, active, &mut self.upload)?;
         self.staging.copy(device, &self.params, &self.upload)
