@@ -468,3 +468,38 @@ fn a_prefix_that_requests_branch_from_outlives_the_steps_past_it() {
     }
     assert!(cache.contains(&[1, 2]));
 }
+
+#[test]
+fn the_next_turn_replaces_its_own_conversation_first() {
+    let mut cache = PrefixCache::new(b"turns", 2, 3, 64).unwrap();
+    for lead in [10, 20, 30] {
+        cache.insert(vec![lead, lead], lead, 1).unwrap();
+    }
+    assert_eq!(cache.insert(vec![30, 30, 1, 1], 31, 1).unwrap(), vec![30]);
+    assert!(cache.contains(&[10, 10]) && cache.contains(&[20, 20]));
+}
+
+#[test]
+fn a_shared_prefix_spared_by_an_eviction_is_not_the_next_victim() {
+    let mut cache = PrefixCache::new(b"spared", 2, 100, 64)
+        .unwrap()
+        .with_eviction_policy(EvictionPolicy::ReuseAware);
+    cache.insert(vec![1, 2], 0, 1).unwrap();
+    cache.lookup(&[1, 2, 3, 3], 4).unwrap();
+    cache.lookup(&[1, 2, 4, 4], 4).unwrap();
+    cache.insert(vec![1, 2, 3, 3], 3, 1).unwrap();
+    cache.insert(vec![1, 2, 4, 4], 4, 1).unwrap();
+    cache.evict_oldest().unwrap();
+    cache.evict_oldest().unwrap();
+    assert!(cache.contains(&[1, 2]));
+}
+
+#[test]
+fn a_prefix_whose_longer_snapshot_is_gone_is_an_end_again() {
+    let mut cache = PrefixCache::new(b"gone", 2, 100, 64).unwrap();
+    cache.insert(vec![7, 7], 7, 1).unwrap();
+    cache.insert(vec![1, 2], 0, 1).unwrap();
+    cache.insert(vec![1, 2, 3, 4], 1, 1).unwrap();
+    cache.retain_entries(|tokens, _| tokens.len() == 2);
+    assert_eq!(cache.evict_oldest(), Some(7));
+}

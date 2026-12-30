@@ -39,6 +39,15 @@ pub enum EvictionPolicy {
     ReuseAware,
 }
 
+/// Whether `longer` strictly extends `prefix`.
+fn extends(longer: &[u32], prefix: &[u32]) -> bool {
+    let end = prefix.len();
+    // The last token rejects most pairs before the full comparison.
+    end < longer.len()
+        && prefix.last() == longer.get(end.wrapping_sub(1))
+        && longer.starts_with(prefix)
+}
+
 struct Entry<V> {
     tokens: Vec<u32>,
     value: V,
@@ -470,12 +479,16 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
         self.evict_oldest_retired().map(|entry| entry.snapshot)
     }
     pub(super) fn evict_oldest_retired(&mut self) -> Option<RetiredSnapshot<V>> {
+        self.evict_oldest_for(None)
+    }
+    /// Evict one entry, to make room for `incoming` when a publication needs it.
+    fn evict_oldest_for(&mut self, incoming: Option<&[u32]>) -> Option<RetiredSnapshot<V>> {
         if self.entries.is_empty() {
             return None;
         }
         // One long prompt leaves many steps, and dropping whole conversations for them costs each
         // a full prefill.
-        if let Some(key) = self.oldest_passed() {
+        if let Some(key) = self.oldest_passed(incoming) {
             if let Some(entry) = self.entries.get(&key) {
                 self.lru.remove(PrefixId(key), entry.touched);
             }
@@ -486,21 +499,30 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
             EvictionPolicy::ReuseAware => self.evict_reuse_aware_unpinned(),
         }
     }
-    fn oldest_passed(&self) -> Option<Fingerprint> {
-        self.entries
-            .iter()
-            .filter(|(_, entry)| entry.passed())
-            .min_by_key(|(_, entry)| entry.touched)
-            .map(|(key, _)| *key)
+    /// The oldest snapshot whose prompt or conversation moved on to a longer one that is still
+    /// resident, or is `incoming`.
+    fn oldest_passed(&mut self, incoming: Option<&[u32]>) -> Option<Fingerprint> {
+        loop {
+            let (key, tokens) = self
+                .entries
+                .iter()
+                .filter(|(_, entry)| entry.passed())
+                .min_by_key(|(_, entry)| entry.touched)
+                .map(|(key, entry)| (*key, &entry.tokens))?;
+            if incoming.is_some_and(|longer| extends(longer, tokens))
+                || self.entries.values().any(|e| extends(&e.tokens, tokens))
+            {
+                return Some(key);
+            }
+            // The longer one is gone, so this is the end of what the cache knows.
+            self.entries.get_mut(&key)?.covered = false;
+        }
     }
-    /// Mark the resident prefixes that `tokens` strictly extends.
-    fn cover_prefixes_of(&mut self, tokens: &[u32]) {
+    /// Mark the resident prefixes that `tokens` strictly extends, except another session's own.
+    fn cover_prefixes_of(&mut self, tokens: &[u32], session: Option<SessionId>) {
         for entry in self.entries.values_mut() {
-            let end = entry.tokens.len();
-            // The last token rejects most entries before the full comparison.
-            entry.covered |= end < tokens.len()
-                && entry.tokens.last() == tokens.get(end.wrapping_sub(1))
-                && tokens.starts_with(&entry.tokens);
+            let foreign = entry.session.is_some() && session.is_some() && entry.session != session;
+            entry.covered |= !foreign && extends(tokens, &entry.tokens);
         }
     }
     fn requeue_entry(&mut self, key: Fingerprint, decay_heat: bool) {
@@ -508,6 +530,8 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
         if let Some(entry) = self.entries.get_mut(&key) {
             if decay_heat {
                 entry.hits /= REUSE_HEAT_DECAY_DIVISOR;
+                // Spared for its reuse, which the lower count no longer shows.
+                entry.covered = false;
             }
             entry.touched = tick;
             self.lru.insert(PrefixId(key), tick);
@@ -688,8 +712,9 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
         let superseded = session.map_or_else(Vec::new, |sid| {
             self.retire_superseded_for_session(sid, &tokens)
         });
+        self.cover_prefixes_of(&tokens, session);
         while self.entries.len() >= self.max_entries || self.bytes > self.budget - bytes {
-            let Some(victim) = self.evict_oldest_retired() else {
+            let Some(victim) = self.evict_oldest_for(Some(&tokens)) else {
                 // Every resident entry is actively pinned: reject this publication without
                 // disturbing pinned prefixes.
                 self.pin_rejections = self.pin_rejections.saturating_add(1);
@@ -708,7 +733,6 @@ impl<V, M: PrefixPolicy> PrefixCache<V, M> {
             };
             evicted.push(victim);
         }
-        self.cover_prefixes_of(&tokens);
         let touched = self.tick();
         self.bytes += bytes;
         self.cached_tokens += tokens.len();

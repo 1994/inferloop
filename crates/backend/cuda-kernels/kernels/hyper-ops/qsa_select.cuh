@@ -277,10 +277,12 @@ __device__ __forceinline__ void qsa_select_range(
     // Stream remaining blocks: only candidates beating the current top_blocks-th threshold enter
     // the candidate half, eliminating >90% of bitonic sorts with bit-exact results.
     int cur = k_pad;
+    // The count every thread agrees on: read only between barriers, never while a batch adds to it.
+    int held = 0;
     while (cur < count) {
         const float thresh_s = s_score[top_blocks - 1];
         const int thresh_i = s_idx[top_blocks - 1];
-        const int avail = k_pad - s_cand_count;
+        const int avail = k_pad - held;
         const int batch = (count - cur < avail) ? (count - cur) : avail;
         score_batch(cur, batch, [&](int b, float score) {
             if (qsa_better(score, first + b, thresh_s, thresh_i)) {
@@ -291,10 +293,13 @@ __device__ __forceinline__ void qsa_select_range(
         });
         cur += batch;
         __syncthreads();
+        held = s_cand_count;
+        __syncthreads();
         // Merging at half full keeps the batches wide: a nearly full half would shrink them, and
         // the scan would synchronize for every few blocks.
-        if (s_cand_count > k_pad / 2 || (cur >= count && s_cand_count > 0)) {
-            qsa_merge_candidates(s_score, s_idx, k_pad, s_cand_count);
+        if (held > k_pad / 2 || (cur >= count && held > 0)) {
+            qsa_merge_candidates(s_score, s_idx, k_pad, held);
+            held = 0;
             if (tid == 0) {
                 s_cand_count = 0;
             }

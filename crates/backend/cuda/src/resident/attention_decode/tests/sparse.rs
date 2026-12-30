@@ -60,13 +60,15 @@ fn sparse_scratch_is_priced_for_every_prompt_row() -> Result<()> {
     let partial = (256 + 1) * 4;
     // The causal launch's length header, eight words whatever the rows.
     let header = 8 * 4;
+    // Split selection: a block and a score list of two words for each of the eight splits.
+    let selection = 2 * 8 * 2 * 4;
     assert_eq!(
         sparse_scratch_bytes(&graph, 2, &profile)?,
-        2 * row + 10 * partial + header
+        2 * row + 10 * partial + header + selection
     );
     assert_eq!(
         sparse_scratch_bytes(&graph, 2048, &profile)?,
-        2048 * (row + 2 * partial) + header
+        2048 * (row + 2 * partial) + header + selection
     );
     assert_eq!(
         sparse_scratch_bytes(&DataflowGraph::default(), 2048, &profile)?,
@@ -104,10 +106,11 @@ fn sparse_scratch_handles_non_qsa_only_and_heterogeneous_layers() -> Result<()> 
     mixed.nodes.push(wide_sel);
     let profile = four_sm_device();
     let base_qsa = sparse_scratch_bytes(&sparse_graph()?, 2, &profile)?;
-    // Selection grows from 2 blocks to 4 blocks (+2 i32 words per row = +16 bytes across 2 rows).
+    // Selection grows from 2 blocks to 4: 2 more words in each row's list and in the block and
+    // score lists of the eight splits.
     assert_eq!(
         sparse_scratch_bytes(&mixed, 2, &profile)?,
-        base_qsa + 2 * 2 * 4
+        base_qsa + (2 + 2 * 8) * 2 * 4
     );
     Ok(())
 }
