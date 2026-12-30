@@ -32,6 +32,17 @@ impl PrefixReuse<Snapshot> for ReadTokens {
     }
 }
 #[test]
+fn the_host_tier_follows_host_memory_rather_than_the_device() {
+    const GIB: u64 = 1 << 30;
+    let budget = |state, host| host_prefix_cache_bytes(1, state, host);
+    // The same device beside more host memory keeps more conversations.
+    assert_eq!(budget(4 * GIB, Some(64 << 30)), 16 * GIB);
+    assert_eq!(budget(4 * GIB, Some(512 << 30)), 128 * GIB);
+    // An unreadable host falls back to the device, and no hot cache means no host tier.
+    assert_eq!(budget(4 * GIB, None), 8 * GIB);
+    assert_eq!(host_prefix_cache_bytes(0, 4 * GIB, Some(64 << 30)), 0);
+}
+#[test]
 fn restores_only_complete_snapshots_within_the_cap() {
     let mut cache = cache(1024).unwrap();
     cache.publish(entry(&[1, 2, 3, 4], 10)).unwrap();
