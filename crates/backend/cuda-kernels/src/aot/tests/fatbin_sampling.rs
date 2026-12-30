@@ -632,6 +632,18 @@ fn verification_emits_the_target_distribution() {
     assert!(variation < 2.0 / cells, "total variation {variation}");
 }
 
+/// Reference probability of each token under `params`.
+fn probabilities(values: &[f32], params: &Sampling) -> impl Fn(u32) -> f64 {
+    let reference = reference(values, params);
+    move |token| {
+        reference
+            .retained
+            .iter()
+            .find(|&&(retained, _)| retained == token)
+            .map_or(0.0, |&(_, weight)| weight / reference.sum)
+    }
+}
+
 /// Every candidate of a draft distribution over a grid of uniforms: together they emit the
 /// target's distribution and keep the mass both share. Checked against host verification, for
 /// filters the ranked prefix covers and for none.
@@ -654,17 +666,9 @@ fn candidates_drawn_from_a_draft_emit_the_target_distribution() {
         let listed = [0.5f32, 0.0625, 0.125, 0.125, 0.0625, 0.125];
         let mut table = DraftTable::new(1, listed.len());
         table
-            .set(
-                0,
-                tokens
-                    .iter()
-                    .copied()
-                    .zip(listed)
-                    .collect::<Vec<_>>()
-                    .into_iter(),
-            )
+            .set(0, tokens.iter().copied().zip(listed))
             .expect("draft");
-        let mut block = vec![0u32; SAMPLE_DRAFT_WORDS];
+        let mut block = [0u32; SAMPLE_DRAFT_WORDS];
         for (at, (&token, probability)) in tokens.iter().zip(listed).enumerate() {
             block[at] = token;
             block[SAMPLE_DRAFT_WORDS / 2 + at] = probability.to_bits();
@@ -718,14 +722,7 @@ fn candidates_drawn_from_a_draft_emit_the_target_distribution() {
                 "{disagreements} device decisions differ"
             );
         }
-        let reference = reference(&values, &target);
-        let probability = |token: u32| {
-            reference
-                .retained
-                .iter()
-                .find(|&&(retained, _)| retained == token)
-                .map_or(0.0, |&(_, weight)| weight / reference.sum)
-        };
+        let probability = probabilities(&values, &target);
         let variation: f64 = (0..ODD_VOCABULARY)
             .map(|token| (emitted[token] - probability(u32::try_from(token).expect("token"))).abs())
             .sum::<f64>()
